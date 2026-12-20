@@ -1,10 +1,10 @@
+import type { components, OutpostApiClient } from '@outpost/api-client';
 import {
-  newIdempotencyKey,
-  requireData,
-  type components,
-  type OutpostApiClient,
-} from '@outpost/api-client';
-import { normalizeTag, parseQuickAddInput } from '@outpost/tasks-quick-add';
+  normalizeTag,
+  parseQuickAddInput,
+  type QuickAddKnownContact,
+  type QuickAddParserExtension,
+} from '@outpost/tasks-quick-add';
 import type { QueryClient } from '@tanstack/react-query';
 
 import { PREFERENCES_QUERY_KEY } from '../calendar-primitives/calendars';
@@ -14,10 +14,10 @@ import {
   isValidCivilDate,
   weekdayOfCivilDate,
 } from '../calendar-primitives/wall-clock';
+import type { TaskLinkInputPayload, TaskLinkKind } from '../queue';
 
 export type WorkbenchTaskResource = components['schemas']['TaskResource'];
 export type WorkbenchStageResource = components['schemas']['ColumnResource'];
-export type WorkbenchCompleteTaskResource = components['schemas']['CompleteTaskResource'];
 
 /** Minimum tablet window width (pt) where Workbench stays open across navigating taps. */
 export const WORKBENCH_STAY_OPEN_MIN_WIDTH = 1024;
@@ -25,6 +25,7 @@ export const MAX_WORKBENCH_TASK_TAGS = 20;
 
 const WORKBENCH_DRAG_DEFAULT_ROW_HEIGHT = 56;
 const WORKBENCH_DRAG_DEFAULT_HEADER_HEIGHT = 36;
+const WORKBENCH_DRAG_DEFAULT_FOOTER_HEIGHT = 34;
 
 export type WorkbenchTaskScope = ServerPreferences['workbench_task_scope'];
 
@@ -317,6 +318,38 @@ export function resolveWorkbenchFilterState(
   };
 }
 
+/**
+ * True when `taskTags` satisfies the active Workbench `#tag` OR filter
+ * (including hierarchical descendants like `#work/q4` matching `#work`).
+ */
+export function taskMatchesAnyWorkbenchTagFilter(
+  taskTags: readonly string[] | null | undefined,
+  activeFilterTags: readonly string[],
+): boolean {
+  if (activeFilterTags.length === 0) {
+    return true;
+  }
+  if (!taskTags || taskTags.length === 0) {
+    return false;
+  }
+  const normalizedFilters = activeFilterTags
+    .map((t) => normalizeTag(t))
+    .filter((t): t is string => Boolean(t));
+  if (normalizedFilters.length === 0) {
+    return true;
+  }
+  for (const raw of taskTags) {
+    const tag = normalizeTag(raw);
+    if (!tag) {
+      continue;
+    }
+    if (normalizedFilters.some((f) => tag === f || tag.startsWith(`${f}/`))) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function extractErrorDetail(error: unknown, fallback: string): string {
   if (error && typeof error === 'object') {
     const rec = error as Record<string, unknown>;
@@ -431,17 +464,28 @@ export async function patchWorkbenchTaskFilterPreferences(input: {
 }
 
 /**
- * Pure hit-test resolver for Workbench long-press drag between non-Done `Stage`s
- * (supporting reordering within a Stage and moving into populated or empty Stages).
+ * Pure hit-test resolver for Workbench long-press drag between non-Done `Stage`s,
+ * accounting for measured section headers, section footers (`+ Add task` / inline form),
+ * variable row heights, and Inset & Cards inter-row `rowGap` spacing.
  */
 export function resolveWorkbenchDragTarget(input: {
   readonly sourceTask: WorkbenchTaskResource;
   readonly sections: readonly WorkbenchSection[];
   readonly rowHeights: ReadonlyMap<string, number>;
   readonly headerHeights: ReadonlyMap<string, number>;
+  readonly footerHeights?: ReadonlyMap<string, number>;
+  readonly rowGap?: number;
   readonly translationY: number;
 }): WorkbenchDragTarget | null {
-  const { sourceTask, sections, rowHeights, headerHeights, translationY } = input;
+  const {
+    sourceTask,
+    sections,
+    rowHeights,
+    headerHeights,
+    footerHeights,
+    rowGap = 0,
+    translationY,
+  } = input;
 
   type TimelineEntry =
     | {
@@ -455,6 +499,14 @@ export function resolveWorkbenchDragTarget(input: {
         readonly kind: 'row';
         readonly task: WorkbenchTaskResource;
         readonly stage: WorkbenchStageResource;
+        readonly top: number;
+        readonly mid: number;
+        readonly bottom: number;
+      }
+    | {
+        readonly kind: 'footer';
+        readonly stage: WorkbenchStageResource;
+        readonly lastTask: WorkbenchTaskResource | null;
         readonly top: number;
         readonly bottom: number;
       };
@@ -477,21 +529,39 @@ export function resolveWorkbenchDragTarget(input: {
     });
     cursorY += headerH;
 
-    for (const task of sec.data) {
+    for (let i = 0; i < sec.data.length; i += 1) {
+      const task = sec.data[i]!;
       const rowH = rowHeights.get(task.id) ?? WORKBENCH_DRAG_DEFAULT_ROW_HEIGHT;
+      const gap = i < sec.data.length - 1 ? rowGap : 0;
       const top = cursorY;
-      const bottom = cursorY + rowH;
+      const mid = top + rowH / 2;
+      const bottom = top + rowH + gap;
       if (task.id === sourceTask.id) {
-        sourceMidY = (top + bottom) / 2;
+        sourceMidY = mid;
       }
       entries.push({
         kind: 'row',
         task,
         stage: sec.stage,
         top,
+        mid,
         bottom,
       });
       cursorY = bottom;
+    }
+
+    if (sec.showInlineAdd) {
+      const footerH = footerHeights?.get(sec.key) ?? WORKBENCH_DRAG_DEFAULT_FOOTER_HEIGHT;
+      if (footerH > 0) {
+        entries.push({
+          kind: 'footer',
+          stage: sec.stage,
+          lastTask: sec.data[sec.data.length - 1] ?? null,
+          top: cursorY,
+          bottom: cursorY + footerH,
+        });
+        cursorY += footerH;
+      }
     }
   }
 
@@ -525,11 +595,28 @@ export function resolveWorkbenchDragTarget(input: {
     };
   }
 
+  if (hit.kind === 'footer') {
+    if (hit.stage.id === sourceTask.column_id) {
+      if (!hit.lastTask || hit.lastTask.id === sourceTask.id) {
+        return null;
+      }
+      return {
+        targetStage: hit.stage,
+        targetTask: hit.lastTask,
+        edge: 'after',
+      };
+    }
+    return {
+      targetStage: hit.stage,
+      targetTask: hit.lastTask,
+      edge: hit.lastTask ? 'after' : 'before',
+    };
+  }
+
   if (hit.task.id === sourceTask.id) {
     return null;
   }
-  const mid = (hit.top + hit.bottom) / 2;
-  const edge: 'before' | 'after' = pointerY < mid ? 'before' : 'after';
+  const edge: 'before' | 'after' = pointerY < hit.mid ? 'before' : 'after';
   return {
     targetStage: hit.stage,
     targetTask: hit.task,
@@ -537,174 +624,157 @@ export function resolveWorkbenchDragTarget(input: {
   };
 }
 
+function matchSingleTokenContact(
+  rawToken: string,
+  contacts: readonly QuickAddKnownContact[],
+): { label: string; contactQuery: string; contactId: string } | null {
+  const clean = rawToken.replace(/^@+/, '').trim();
+  if (!clean || contacts.length === 0) {
+    return null;
+  }
+  const lower = clean.toLowerCase();
+  const exactFull = contacts.find((c) => c.label.trim().toLowerCase() === lower);
+  if (exactFull) {
+    return {
+      label: `@${exactFull.label.trim()}`,
+      contactQuery: exactFull.label.trim(),
+      contactId: exactFull.id,
+    };
+  }
+  const firstMatches = contacts.filter((c) => {
+    const first = c.label.trim().split(/\s+/)[0]?.toLowerCase();
+    return first === lower;
+  });
+  if (firstMatches.length === 1 && firstMatches[0]) {
+    const chosen = firstMatches[0];
+    return {
+      label: `@${chosen.label.trim()}`,
+      contactQuery: chosen.label.trim(),
+      contactId: chosen.id,
+    };
+  }
+  return null;
+}
+
+/**
+ * Builds `@outpost/tasks-quick-add` parser extensions for Workbench inline `+ Add task`
+ * matching `TasksQuickAddSheet` and web (`@contact` matched against known Contacts,
+ * `[[T-12]]` / `[[Task title]]` matched against loaded Tasks; unmatched tokens stay
+ * verbatim in the title).
+ */
+export function buildWorkbenchQuickAddExtensions(
+  knownContacts: readonly QuickAddKnownContact[],
+  knownTasks: readonly WorkbenchTaskResource[],
+): QuickAddParserExtension {
+  const linkLookup = new Map<
+    string,
+    { readonly kind: TaskLinkKind; readonly targetId: string; readonly label: string }
+  >();
+  for (const task of knownTasks) {
+    if (task.deleted_at || task.archived_at) {
+      continue;
+    }
+    const entry = {
+      kind: 'task' as const,
+      targetId: task.id,
+      label: task.ref,
+    };
+    if (task.ref?.trim()) {
+      linkLookup.set(task.ref.trim().toLowerCase(), entry);
+      const numMatch = /^t-0*(\d+)$/i.exec(task.ref.trim());
+      if (numMatch?.[1]) {
+        linkLookup.set(`t-${numMatch[1]}`, entry);
+      }
+    }
+    if (task.title?.trim()) {
+      const titleKey = task.title.trim().toLowerCase();
+      if (!linkLookup.has(titleKey)) {
+        linkLookup.set(titleKey, {
+          kind: 'task' as const,
+          targetId: task.id,
+          label: task.title.trim(),
+        });
+      }
+    }
+  }
+
+  return {
+    knownContacts,
+    parseContact: (rawToken) => matchSingleTokenContact(rawToken, knownContacts),
+    parseLink: (rawInner) => {
+      const clean = rawInner.trim();
+      if (!clean) {
+        return null;
+      }
+      const found = linkLookup.get(clean.toLowerCase());
+      if (!found) {
+        return null;
+      }
+      return {
+        label: found.label,
+        linkTarget: clean,
+        linkKind: found.kind,
+        targetId: found.targetId,
+      };
+    },
+  };
+}
+
 export interface WorkbenchInlineQuickAddPayload {
   readonly title: string;
   readonly tags: readonly string[];
+  readonly links: readonly TaskLinkInputPayload[];
   readonly dueDate?: string;
   readonly dueTime?: string;
 }
 
 /**
  * Parses Workbench inline `+ Add task` input via `@outpost/tasks-quick-add`
- * and merges active Workbench tag filters, returning `null` for empty or token-only input.
+ * with optional `@contact` and `[[link]]` extensions.
+ * Never injects active `#tag` filters onto newly created tasks (matching web).
  */
 export function parseWorkbenchInlineQuickAdd(input: {
   readonly rawText: string;
   readonly today: string;
-  readonly activeFilterTags?: readonly string[];
+  readonly extensions?: QuickAddParserExtension;
   readonly defaultDueDate?: string;
 }): WorkbenchInlineQuickAddPayload | null {
   const trimmed = input.rawText.trim();
   if (!trimmed) {
     return null;
   }
-  const parsed = parseQuickAddInput(trimmed, { today: input.today });
+  const parsed = parseQuickAddInput(trimmed, {
+    today: input.today,
+    extensions: input.extensions,
+  });
   if (parsed.tokenOnly || !parsed.title.trim()) {
     return null;
   }
-  const tags = Array.from(
-    new Set([
-      ...parsed.tags,
-      ...(input.activeFilterTags ?? []).map((t) => normalizeTag(t)).filter((t): t is string => Boolean(t)),
-    ]),
-  );
+
+  const seenLinks = new Set<string>();
+  const links: TaskLinkInputPayload[] = [];
+  for (const chip of parsed.chips) {
+    if (chip.kind === 'contact' && chip.contactId) {
+      const key = `contact:${chip.contactId}`;
+      if (!seenLinks.has(key)) {
+        seenLinks.add(key);
+        links.push({ kind: 'contact', target_id: chip.contactId });
+      }
+    } else if (chip.kind === 'link' && chip.targetId) {
+      const kind: TaskLinkKind = chip.linkKind ?? 'task';
+      const key = `${kind}:${chip.targetId}`;
+      if (!seenLinks.has(key)) {
+        seenLinks.add(key);
+        links.push({ kind, target_id: chip.targetId });
+      }
+    }
+  }
+
   return {
     title: parsed.title.trim(),
-    tags,
+    tags: parsed.tags,
+    links,
     dueDate: parsed.dueDate ?? input.defaultDueDate,
     dueTime: parsed.dueTime,
   };
-}
-
-/**
- * Node-safe live API helper for Workbench inline `+ Add task` per Stage.
- */
-export async function createWorkbenchInlineTask(input: {
-  readonly apiClient: OutpostApiClient;
-  readonly rawText: string;
-  readonly stageId: string;
-  readonly today: string;
-  readonly timezone: string;
-  readonly activeFilterTags?: readonly string[];
-  readonly defaultDueDate?: string;
-}): Promise<WorkbenchTaskResource> {
-  const payload = parseWorkbenchInlineQuickAdd({
-    rawText: input.rawText,
-    today: input.today,
-    activeFilterTags: input.activeFilterTags,
-    defaultDueDate: input.defaultDueDate,
-  });
-  if (!payload) {
-    throw new Error('Add a task title alongside tags or dates.');
-  }
-  return requireData(
-    await input.apiClient.POST('/api/v1/tasks', {
-      params: {
-        query: { timezone: input.timezone },
-        header: { 'Idempotency-Key': newIdempotencyKey() },
-      },
-      body: {
-        title: payload.title,
-        column_id: input.stageId,
-        ...(payload.tags.length > 0 ? { tags: [...payload.tags] } : {}),
-        ...(payload.dueDate ? { due_date: payload.dueDate } : {}),
-        ...(payload.dueDate && payload.dueTime ? { due_time: payload.dueTime } : {}),
-      },
-    }),
-  );
-}
-
-/** Node-safe live API helper for Workbench Stage drag move (`POST /api/v1/tasks/{id}/move`). */
-export async function moveWorkbenchTaskToStage(input: {
-  readonly apiClient: OutpostApiClient;
-  readonly task: Pick<WorkbenchTaskResource, 'id' | 'etag'>;
-  readonly targetStageId: string;
-  readonly beforeId?: string;
-  readonly afterId?: string;
-  readonly timezone: string;
-}): Promise<WorkbenchCompleteTaskResource> {
-  return requireData(
-    await input.apiClient.POST('/api/v1/tasks/{id}/move', {
-      params: {
-        path: { id: input.task.id },
-        query: { timezone: input.timezone },
-        header: {
-          'Idempotency-Key': newIdempotencyKey(),
-          ...(input.task.etag ? { 'If-Match': input.task.etag } : {}),
-        },
-      },
-      body: {
-        column_id: input.targetStageId,
-        ...(input.beforeId ? { before_id: input.beforeId } : {}),
-        ...(input.afterId ? { after_id: input.afterId } : {}),
-      },
-    }),
-  );
-}
-
-/** Node-safe live API helper for Workbench swipe-complete (`POST /api/v1/tasks/{id}/complete`). */
-export async function completeWorkbenchTask(input: {
-  readonly apiClient: OutpostApiClient;
-  readonly task: Pick<WorkbenchTaskResource, 'id' | 'etag'>;
-  readonly timezone: string;
-}): Promise<WorkbenchCompleteTaskResource> {
-  return requireData(
-    await input.apiClient.POST('/api/v1/tasks/{id}/complete', {
-      params: {
-        path: { id: input.task.id },
-        query: { timezone: input.timezone },
-        header: {
-          'Idempotency-Key': newIdempotencyKey(),
-          ...(input.task.etag ? { 'If-Match': input.task.etag } : {}),
-        },
-      },
-    }),
-  );
-}
-
-/** Node-safe live API helper for Workbench complete Undo (`POST /api/v1/tasks/{id}/uncomplete`). */
-export async function uncompleteWorkbenchTask(input: {
-  readonly apiClient: OutpostApiClient;
-  readonly task: Pick<WorkbenchTaskResource, 'id' | 'etag'>;
-  readonly timezone: string;
-}): Promise<WorkbenchTaskResource> {
-  return requireData(
-    await input.apiClient.POST('/api/v1/tasks/{id}/uncomplete', {
-      params: {
-        path: { id: input.task.id },
-        query: { timezone: input.timezone },
-        header: {
-          'Idempotency-Key': newIdempotencyKey(),
-          ...(input.task.etag ? { 'If-Match': input.task.etag } : {}),
-        },
-      },
-      body: {},
-    }),
-  );
-}
-
-/** Node-safe live API helper for Workbench Snooze (`POST /api/v1/tasks/{id}/snooze`). */
-export async function snoozeWorkbenchTask(input: {
-  readonly apiClient: OutpostApiClient;
-  readonly task: Pick<WorkbenchTaskResource, 'id' | 'etag'>;
-  readonly dueDate: string;
-  readonly dueTime?: string;
-  readonly timezone: string;
-}): Promise<WorkbenchTaskResource> {
-  return requireData(
-    await input.apiClient.POST('/api/v1/tasks/{id}/snooze', {
-      params: {
-        path: { id: input.task.id },
-        query: { timezone: input.timezone },
-        header: {
-          'Idempotency-Key': newIdempotencyKey(),
-          ...(input.task.etag ? { 'If-Match': input.task.etag } : {}),
-        },
-      },
-      body: {
-        due_date: input.dueDate,
-        ...(input.dueTime !== undefined ? { due_time: input.dueTime } : {}),
-      },
-    }),
-  );
 }

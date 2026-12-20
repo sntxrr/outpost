@@ -10,26 +10,30 @@ import { addCivilDays } from '../../src/calendar-primitives/wall-clock';
 import type { AuthSessionState, RefreshTokenResult } from '../../src/core/contracts';
 import {
   activeWorkbenchStages,
-  completeWorkbenchTask,
-  createWorkbenchInlineTask,
+  buildWorkbenchQuickAddExtensions,
   hasActiveWorkbenchTaskFilter,
-  moveWorkbenchTaskToStage,
   parseWorkbenchInlineQuickAdd,
   patchWorkbenchTaskFilterPreferences,
   resolveSelectedWorkbenchStageIds,
   resolveWorkbenchFilterState,
-  snoozeWorkbenchTask,
+  taskMatchesAnyWorkbenchTagFilter,
   toggleWorkbenchStageFilter,
   toggleWorkbenchTagFilter,
-  uncompleteWorkbenchTask,
 } from '../../src/navigation/workbench-helpers';
 import {
   createPendingChangesEngine,
   createPendingChangesRegistry,
-  enqueueTaskCreate,
-  enqueueTaskMove,
   registerTaskReplayRules,
 } from '../../src/queue';
+import {
+  executeTaskComplete,
+  executeTaskCreate,
+  executeTaskDelete,
+  executeTaskMove,
+  executeTaskRestore,
+  executeTaskSnooze,
+  executeTaskUncomplete,
+} from '../../src/screens/tasks/task-mutations';
 import { createDurableWave2StagingStore, openMobileStorage } from '../../src/storage';
 import {
   createNodeSqliteDriver,
@@ -238,10 +242,12 @@ describe('Wave 2 live tablet Workbench integration against real outpost binary (
     );
   });
 
-  it('executes live Workbench inline Task create, Stage move, Snooze, Complete + Undo, and offline Pending Changes replay against real outpost', async (t) => {
+  it('executes live Workbench inline Task create (with @contact/[[link]] shorthand), Stage move, Snooze, Complete + Undo, Delete + Restore, and offline Pending Changes replay via real production execute* helpers', async (t) => {
     const server = await startTestOutpostServer({ signal: t.signal });
     const tempRoots = await createTempMobileStorageRoots();
+    const queryClient = new QueryClient();
     t.after(async () => {
+      queryClient.clear();
       await tempRoots.cleanup();
       await server.stop();
     });
@@ -269,9 +275,40 @@ describe('Wave 2 live tablet Workbench integration against real outpost binary (
       }),
     );
     const stages = stagesRes.items ?? [];
+    queryClient.setQueryData(['tasks', 'stages', timezone], stages);
     const inboxStage = stages.find((s) => s.role === 'inbox')!;
     const doneStage = stages.find((s) => s.role === 'done')!;
     assert.ok(inboxStage && doneStage);
+
+    // Create a real Contact + baseline Task so inline shorthand `@contact` and `[[T-...]]` resolve against real server IDs.
+    const addressBook = requireData(
+      await session.apiClient.POST('/api/v1/address-books', {
+        params: { header: { 'Idempotency-Key': newIdempotencyKey() } },
+        body: { name: 'Workbench Contacts' },
+      }),
+    );
+    const contact = requireData(
+      await session.apiClient.POST('/api/v1/address-books/{id}/contacts', {
+        params: {
+          path: { id: addressBook.id },
+          header: { 'Idempotency-Key': newIdempotencyKey() },
+        },
+        body: {
+          first_name: 'Ada',
+          last_name: 'Lovelace',
+        },
+      }),
+    );
+    const anchorCreateRes = await executeTaskCreate({
+      apiClient: session.apiClient,
+      isOffline: false,
+      queryClient,
+      title: 'Release checklist anchor',
+      columnId: inboxStage.id,
+      timezone,
+    });
+    assert.equal(anchorCreateRes.status, 'sent');
+    const anchorTask = anchorCreateRes.data!;
 
     // 1. Token-only inline quick-add input is rejected cleanly.
     assert.equal(
@@ -279,57 +316,129 @@ describe('Wave 2 live tablet Workbench integration against real outpost binary (
       null,
     );
 
-    // 2. Live inline + Add task in Inbox with shorthand #tag, natural date, and active Workbench tag filter.
-    const created = await createWorkbenchInlineTask({
-      apiClient: session.apiClient,
-      rawText: 'Prepare release notes #release tomorrow',
-      stageId: inboxStage.id,
+    // 2. Live inline + Add task in Inbox with #tag, natural date, matched @contact, matched [[T-...]],
+    // and unmatched @nobody kept in title. Active tag filter ('workbench') is NOT silently injected!
+    const extensions = buildWorkbenchQuickAddExtensions(
+      [{ id: contact.id, label: 'Ada Lovelace' }],
+      [anchorTask],
+    );
+    const parsedInline = parseWorkbenchInlineQuickAdd({
+      rawText: `Prepare release notes @Ada [[${anchorTask.ref}]] @nobody #release tomorrow`,
       today,
-      timezone,
-      activeFilterTags: ['workbench'],
+      extensions,
     });
-    assert.equal(created.title, 'Prepare release notes');
+    assert.ok(parsedInline, 'expected valid parsed inline quick-add payload');
+    assert.equal(parsedInline.title, 'Prepare release notes @nobody');
+    assert.equal(parsedInline.dueDate, tomorrow);
+    assert.deepEqual(parsedInline.tags, ['release']);
+    assert.equal(taskMatchesAnyWorkbenchTagFilter(parsedInline.tags, ['workbench']), false);
+    assert.deepEqual(parsedInline.links, [
+      { kind: 'contact', target_id: contact.id },
+      { kind: 'task', target_id: anchorTask.id },
+    ]);
+
+    const createRes = await executeTaskCreate({
+      apiClient: session.apiClient,
+      isOffline: false,
+      queryClient,
+      title: parsedInline.title,
+      columnId: inboxStage.id,
+      dueDate: parsedInline.dueDate,
+      dueTime: parsedInline.dueTime,
+      tags: parsedInline.tags,
+      links: parsedInline.links,
+      timezone,
+    });
+    assert.equal(createRes.status, 'sent');
+    const created = createRes.data!;
+    assert.equal(created.title, 'Prepare release notes @nobody');
     assert.equal(created.column_id, inboxStage.id);
     assert.equal(created.due_date, tomorrow);
-    assert.ok(created.tags?.includes('release'));
-    assert.ok(created.tags?.includes('workbench'));
+    assert.deepEqual(created.tags, ['release']);
+    assert.equal(
+      created.links?.some((l) => l.kind === 'contact' && l.target_id === contact.id),
+      true,
+      'expected matched @contact link saved on created Task',
+    );
+    assert.equal(
+      created.links?.some((l) => l.kind === 'task' && l.target_id === anchorTask.id),
+      true,
+      'expected matched [[T-...]] task link saved on created Task',
+    );
 
-    // 3. Move task between non-Done Stages (Inbox -> Next Up) via moveWorkbenchTaskToStage.
-    const moved = await moveWorkbenchTaskToStage({
+    // 3. Move task between non-Done Stages (Inbox -> Next Up) via production executeTaskMove.
+    const moveRes = await executeTaskMove({
       apiClient: session.apiClient,
+      isOffline: false,
+      queryClient,
       task: created,
-      targetStageId: nextUpStage.id,
+      columnId: nextUpStage.id,
       timezone,
     });
+    assert.equal(moveRes.status, 'sent');
+    const moved = moveRes.data!;
     assert.equal(moved.column_id, nextUpStage.id);
 
-    // 4. Snooze task to +3 days via snoozeWorkbenchTask.
-    const snoozed = await snoozeWorkbenchTask({
+    // 4. Snooze task to +3 days via production executeTaskSnooze.
+    const snoozeRes = await executeTaskSnooze({
       apiClient: session.apiClient,
+      isOffline: false,
+      queryClient,
       task: moved,
       dueDate: in3Days,
       timezone,
     });
+    assert.equal(snoozeRes.status, 'sent');
+    const snoozed = snoozeRes.data!;
     assert.equal(snoozed.due_date, in3Days);
 
-    // 5. Complete task (right swipe) + Undo (uncomplete) via completeWorkbenchTask / uncompleteWorkbenchTask.
-    const completed = await completeWorkbenchTask({
+    // 5. Complete task (right swipe) + Undo (uncomplete) via production executeTaskComplete / executeTaskUncomplete.
+    const completeRes = await executeTaskComplete({
       apiClient: session.apiClient,
+      isOffline: false,
+      queryClient,
       task: snoozed,
       timezone,
     });
+    assert.equal(completeRes.status, 'sent');
+    const completed = completeRes.data!;
     assert.equal(completed.column_id, doneStage.id);
     assert.ok(completed.completed_at);
 
-    const reopened = await uncompleteWorkbenchTask({
+    const uncompleteRes = await executeTaskUncomplete({
       apiClient: session.apiClient,
+      isOffline: false,
+      queryClient,
       task: completed,
       timezone,
     });
+    assert.equal(uncompleteRes.status, 'sent');
+    const reopened = uncompleteRes.data!;
     assert.equal(reopened.column_id, nextUpStage.id);
     assert.equal(reopened.completed_at, undefined);
 
-    // 6. Offline Workbench inline create + Stage move replay cleanly via PendingChangesEngine!
+    // 6. Soft-delete task (left swipe Delete) + Undo restore (skipIfMatch: true) via production executeTaskDelete / executeTaskRestore.
+    const deleteRes = await executeTaskDelete({
+      apiClient: session.apiClient,
+      isOffline: false,
+      queryClient,
+      task: reopened,
+    });
+    assert.equal(deleteRes.status, 'sent');
+
+    const restoreRes = await executeTaskRestore({
+      apiClient: session.apiClient,
+      isOffline: false,
+      queryClient,
+      task: reopened,
+      skipIfMatch: true,
+    });
+    assert.equal(restoreRes.status, 'sent');
+    assert.equal(restoreRes.data?.id, reopened.id);
+    assert.equal(restoreRes.data?.column_id, nextUpStage.id);
+
+    // 7. Offline Workbench inline create + Stage move via real production executeTaskCreate / executeTaskMove
+    // replay cleanly through PendingChangesEngine against real outpost!
     const storage = await openMobileStorage({
       roots: tempRoots.roots,
       scope: { instanceUrl: server.baseUrl, userId: session.userId },
@@ -347,21 +456,31 @@ describe('Wave 2 live tablet Workbench integration against real outpost binary (
     });
 
     try {
-      const queuedCreate = await enqueueTaskCreate(engine, stagingStore, {
-        task: {
-          title: 'Offline Workbench capture',
-          column_id: inboxStage.id,
-          tags: ['offline-wb'],
-        },
+      const offlineCreate = await executeTaskCreate({
+        apiClient: session.apiClient,
+        queueEngine: engine,
+        stagingStore,
+        isOffline: true,
+        queryClient,
+        title: 'Offline Workbench capture',
+        columnId: inboxStage.id,
+        tags: ['offline-wb'],
         timezone,
-        displayLabel: 'Create "Offline Workbench capture"',
       });
-      await enqueueTaskMove(engine, stagingStore, {
-        localTaskId: queuedCreate.localTaskId,
+      assert.equal(offlineCreate.status, 'queued');
+      assert.ok(offlineCreate.data?.id.startsWith('local_tsk_'));
+
+      const offlineMove = await executeTaskMove({
+        apiClient: session.apiClient,
+        queueEngine: engine,
+        stagingStore,
+        isOffline: true,
+        queryClient,
+        task: offlineCreate.data!,
         columnId: nextUpStage.id,
         timezone,
-        displayLabel: 'Move "Offline Workbench capture" to Next Up',
       });
+      assert.equal(offlineMove.status, 'queued');
 
       await engine.start();
       const snap = await engine.flush();

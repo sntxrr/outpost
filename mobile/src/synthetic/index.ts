@@ -11,7 +11,6 @@ export {
   syntheticUser,
 } from './workspace';
 export type {
-  SyntheticCalendarEvent,
   SyntheticContact,
   SyntheticDriveItem,
   SyntheticMailAddress,
@@ -27,7 +26,6 @@ export type {
   SyntheticTaskPriority,
   SyntheticTaskSubtask,
   SyntheticUserProfile,
-  SyntheticWorkbenchData,
   SyntheticWorkspaceSummary,
 } from './types';
 

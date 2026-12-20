@@ -590,12 +590,18 @@ export function AppShell({
 
   const activeRouteRef = useRef<ShellRouteId>(activeRoute);
   const onNavigateRef = useRef(onNavigate);
+  const shouldAutoCloseWorkbenchRef = useRef(
+    shouldAutoCloseWorkbenchOnNavigate(layout.windowWidth),
+  );
 
   useLayoutEffect(() => {
     activeRouteRef.current = activeRoute;
     onNavigateRef.current = onNavigate;
+    shouldAutoCloseWorkbenchRef.current = shouldAutoCloseWorkbenchOnNavigate(
+      layout.windowWidth,
+    );
     routeStore.setActiveRoute(activeRoute);
-  }, [activeRoute, onNavigate, routeStore]);
+  }, [activeRoute, layout.windowWidth, onNavigate, routeStore]);
 
   const workbenchOpen = layout.canShowWorkbench && workbenchRequested;
 
@@ -610,6 +616,9 @@ export function AppShell({
       if (route === activeRouteRef.current) {
         reselectBus.emit(route);
       }
+      if (shouldAutoCloseWorkbenchRef.current) {
+        setWorkbenchRequested(false);
+      }
       onNavigateRef.current(route);
     },
     [reselectBus],
@@ -620,7 +629,9 @@ export function AppShell({
   }, []);
 
   const handleNavigateToCalendar = useCallback(() => {
-    handleNavigate('calendar');
+    if (activeRouteRef.current !== 'calendar') {
+      handleNavigate('calendar');
+    }
   }, [handleNavigate]);
 
   const handleSelectApp = useCallback(

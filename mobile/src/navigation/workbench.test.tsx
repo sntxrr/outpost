@@ -36,7 +36,7 @@ import {
   type SurfaceStyle,
 } from '@/theme';
 
-import { AppShell } from './AppShell';
+import { AppShell, useShellRouteReselect } from './AppShell';
 import type { ShellRouteId } from './apps';
 import {
   WORKBENCH_STAY_OPEN_MIN_WIDTH,
@@ -276,6 +276,11 @@ function createStatefulWorkbenchApi(initial: {
   readonly stages?: TaskColumnResource[];
   readonly tasks?: TaskResource[];
   readonly tags?: TaskTagCountResource[];
+  readonly contacts?: readonly {
+    readonly id: string;
+    readonly display_name: string;
+    readonly email?: string;
+  }[];
   readonly prefs?: Partial<ServerPreferences>;
 }) {
   const stages = initial.stages ?? [
@@ -285,6 +290,7 @@ function createStatefulWorkbenchApi(initial: {
   ];
   let tasks: TaskResource[] = [...(initial.tasks ?? [])];
   const tags: TaskTagCountResource[] = [...(initial.tags ?? [])];
+  const contacts = [...(initial.contacts ?? [])];
   let prefs: ServerPreferences = makePreferences(initial.prefs);
   let prefSeq = 1;
   let nextTaskNum = 50;
@@ -302,13 +308,22 @@ function createStatefulWorkbenchApi(initial: {
     if (route === '/api/v1/tags') {
       return okResponse({ items: tags.map((t) => ({ name: t.path, count: t.count })) });
     }
+    if (route === '/api/v1/contacts') {
+      return okResponse({ items: contacts });
+    }
     if (route === '/api/v1/tasks') {
       const view = init?.params?.query?.view;
+      const filterTags = init?.params?.query?.tag ?? [];
       let items = [...tasks];
       if (view === 'today') {
         items = items.filter((t) => t.due_date && t.due_date <= '2026-12-20');
       } else if (view === 'upcoming') {
         items = items.filter((t) => Boolean(t.start_date || t.return_date));
+      }
+      if (filterTags.length > 0) {
+        items = items.filter((t) =>
+          (t.tags ?? []).some((tag) => filterTags.includes(tag.toLowerCase())),
+        );
       }
       return okResponse({ items, has_more: false, next_cursor: null });
     }
@@ -466,6 +481,11 @@ describe('Live tablet Workbench — Slice 1: pure helpers, synced filter prefs &
     expect(getIsoWeekNumber('2026-12-20')).toBe(51);
     expect(getIsoWeekNumber('2026-12-21')).toBe(52);
     expect(getIsoWeekNumber('2026-01-01')).toBe(1);
+    // ISO-8601 year-boundary edge cases (N5):
+    expect(getIsoWeekNumber('2021-01-01')).toBe(53);
+    expect(getIsoWeekNumber('2026-12-31')).toBe(53);
+    expect(getIsoWeekNumber('2027-01-01')).toBe(53);
+    expect(getIsoWeekNumber('2024-12-30')).toBe(1);
 
     const sunGrid = buildMiniCalendarMonthGrid({
       monthDate: '2026-12-20',
@@ -614,36 +634,149 @@ describe('Live tablet Workbench — Slice 1: pure helpers, synced filter prefs &
     queryClient.clear();
   });
 
-  it('resolves cross-Stage drag targets cleanly across populated and empty non-Done Stages', () => {
+  it('resolves cross-Stage drag targets accurately including measured section footer heights and Inset rowGap across multiple Stages', () => {
     const inbox = makeStage({ id: 'col_inbox', name: 'Inbox', role: 'inbox' });
     const next = makeStage({ id: 'col_next', name: 'Next', role: undefined });
+    const later = makeStage({ id: 'col_later', name: 'Later', role: undefined });
     const t1 = makeTask({ id: 'tsk_1', column_id: 'col_inbox' });
+    const t1b = makeTask({ id: 'tsk_1b', column_id: 'col_inbox' });
     const t2 = makeTask({ id: 'tsk_2', column_id: 'col_next' });
+    const t3 = makeTask({ id: 'tsk_3', column_id: 'col_later' });
 
-    const targetIntoPopulated = resolveWorkbenchDragTarget({
+    // With footer heights (expanded inline-add form 96pt in Inbox, 36pt in Next/Later) and rowGap=8 (Inset):
+    // col_inbox header: 0..36
+    // tsk_1: 36..104 (60 + 8 gap, mid = 66)
+    // tsk_1b: 104..164 (60 + 0 gap since last in section, mid = 134)
+    // col_inbox footer: 164..260 (96pt)
+    // col_next header: 260..296
+    // tsk_2: 296..356 (60 + 0 gap, mid = 326)
+    // col_next footer: 356..392 (36pt)
+    // col_later header: 392..428
+    // tsk_3: 428..488 (60 + 0 gap, mid = 458)
+    const sections = [
+      {
+        key: inbox.id,
+        title: inbox.name,
+        stage: inbox,
+        totalCount: 2,
+        collapsed: false,
+        showInlineAdd: true,
+        data: [t1, t1b],
+      },
+      {
+        key: next.id,
+        title: next.name,
+        stage: next,
+        totalCount: 1,
+        collapsed: false,
+        showInlineAdd: true,
+        data: [t2],
+      },
+      {
+        key: later.id,
+        title: later.name,
+        stage: later,
+        totalCount: 1,
+        collapsed: false,
+        showInlineAdd: true,
+        data: [t3],
+      },
+    ];
+    const rowHeights = new Map([
+      ['tsk_1', 60],
+      ['tsk_1b', 60],
+      ['tsk_2', 60],
+      ['tsk_3', 60],
+    ]);
+    const headerHeights = new Map([
+      ['col_inbox', 36],
+      ['col_next', 36],
+      ['col_later', 36],
+    ]);
+    const footerHeights = new Map([
+      ['col_inbox', 96],
+      ['col_next', 36],
+      ['col_later', 36],
+    ]);
+
+    // Dragging +160pt from tsk_1 (mid=66 -> targetY=226) lands inside col_inbox's tall 96pt footer (164..260),
+    // so it stays in Inbox (after tsk_1b), NOT prematurely jumping to Next!
+    const insideTallFooter = resolveWorkbenchDragTarget({
       sourceTask: t1,
-      sections: [
-        { key: inbox.id, title: inbox.name, stage: inbox, totalCount: 1, collapsed: false, data: [t1] },
-        { key: next.id, title: next.name, stage: next, totalCount: 1, collapsed: false, data: [t2] },
-      ],
-      rowHeights: new Map([['tsk_1', 60], ['tsk_2', 60]]),
-      headerHeights: new Map([['col_inbox', 36], ['col_next', 36]]),
-      translationY: 110,
+      sections,
+      rowHeights,
+      headerHeights,
+      footerHeights,
+      rowGap: 8,
+      translationY: 160,
     });
-    expect(targetIntoPopulated).toMatchObject({
+    expect(insideTallFooter).toEqual({
+      targetStage: inbox,
+      targetTask: t1b,
+      edge: 'after',
+    });
+
+    // Dragging +270pt (targetY = 336) lands cleanly on tsk_2 (after midpoint 326) in Next Stage.
+    const intoNext = resolveWorkbenchDragTarget({
+      sourceTask: t1,
+      sections,
+      rowHeights,
+      headerHeights,
+      footerHeights,
+      rowGap: 8,
+      translationY: 270,
+    });
+    expect(intoNext).toEqual({
       targetStage: next,
       targetTask: t2,
+      edge: 'after',
     });
 
+    // Dragging +380pt (targetY = 446) lands cleanly on tsk_3 (before midpoint 458) in Later Stage.
+    const intoLater = resolveWorkbenchDragTarget({
+      sourceTask: t1,
+      sections,
+      rowHeights,
+      headerHeights,
+      footerHeights,
+      rowGap: 8,
+      translationY: 380,
+    });
+    expect(intoLater).toEqual({
+      targetStage: later,
+      targetTask: t3,
+      edge: 'before',
+    });
+
+    // Dropping into an empty Stage targets the empty Stage header (targetTask: null).
+    // col_inbox header 0..36, tsk_1 36..96 (mid=66), col_inbox footer 96..130, col_next header 130..166.
     const targetIntoEmpty = resolveWorkbenchDragTarget({
       sourceTask: t1,
       sections: [
-        { key: inbox.id, title: inbox.name, stage: inbox, totalCount: 1, collapsed: false, data: [t1] },
-        { key: next.id, title: next.name, stage: next, totalCount: 0, collapsed: false, data: [] },
+        {
+          key: inbox.id,
+          title: inbox.name,
+          stage: inbox,
+          totalCount: 1,
+          collapsed: false,
+          showInlineAdd: true,
+          data: [t1],
+        },
+        {
+          key: next.id,
+          title: next.name,
+          stage: next,
+          totalCount: 0,
+          collapsed: false,
+          showInlineAdd: true,
+          data: [],
+        },
       ],
       rowHeights: new Map([['tsk_1', 60]]),
       headerHeights: new Map([['col_inbox', 36], ['col_next', 36]]),
-      translationY: 50,
+      footerHeights: new Map([['col_inbox', 34], ['col_next', 34]]),
+      rowGap: 8,
+      translationY: 85,
     });
     expect(targetIntoEmpty).toEqual({
       targetStage: next,
@@ -1130,6 +1263,250 @@ describe('Live tablet Workbench — Slice 2: grouped Stages, synced filters, inl
 
     queryClient.clear();
   });
+
+  it('locks SectionList scroll while lifted during drag and highlights empty/collapsed Stage headers as drop targets (S2, N3)', async () => {
+    const initialMetrics = mockViewport(1024, 768);
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: 0 } },
+    });
+    const tokens = getPaletteTokens('graphite', 'light').colors;
+
+    const api = createStatefulWorkbenchApi({
+      tasks: [
+        makeTask({ id: 'tsk_1', ref: 'T-01', column_id: 'col_inbox', title: 'Alpha task' }),
+      ],
+    });
+
+    await render(
+      <QueryClientProvider client={queryClient}>
+        <SafeAreaProvider initialMetrics={initialMetrics}>
+          <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+            <WorkbenchDrawer
+              activeRoute="email"
+              onClose={jest.fn()}
+              apiClient={api.apiClient}
+              now={() => new Date('2026-12-20T15:00:00Z')}
+              timezone="UTC"
+            />
+          </ThemeProvider>
+        </SafeAreaProvider>
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('workbench-task-row-tsk_1')).toBeTruthy();
+      expect(screen.getByTestId('workbench-stage-header-col_next')).toBeTruthy();
+    });
+
+    // Normally SectionList scrolling is enabled.
+    expect(screen.getByTestId('workbench-tasks-section-list').props.scrollEnabled).toBe(true);
+
+    const dragGesture = getMockGesture('workbench-task-drag-tsk_1');
+    await act(async () => {
+      dragGesture.handlers.onStart?.({
+        x: 120,
+        y: 64,
+        absoluteX: 120,
+        absoluteY: 64,
+        translationX: 0,
+        translationY: 0,
+        velocityX: 0,
+        velocityY: 0,
+      });
+    });
+
+    // While lifted, SectionList scrolling MUST be locked (S2).
+    expect(screen.getByTestId('workbench-tasks-section-list').props.scrollEnabled).toBe(false);
+
+    // Drag over empty Next Stage header -> highlights Next Stage header (N3).
+    await act(async () => {
+      dragGesture.handlers.onUpdate?.({
+        x: 120,
+        y: 160,
+        absoluteX: 120,
+        absoluteY: 160,
+        translationX: 0,
+        translationY: 95,
+        velocityX: 0,
+        velocityY: 0,
+      });
+    });
+
+    const nextHeaderStyle = StyleSheet.flatten(
+      screen.getByTestId('workbench-stage-header-col_next').props.style,
+    );
+    expect(nextHeaderStyle.backgroundColor).toBe(tokens.selectionBg);
+    expect(nextHeaderStyle.borderBottomColor).toBe(tokens.accent);
+    expect(nextHeaderStyle.borderBottomWidth).toBe(2);
+
+    // Finalize drag -> unlocks SectionList scrolling cleanly.
+    await act(async () => {
+      dragGesture.handlers.onFinalize?.({
+        x: 120,
+        y: 160,
+        absoluteX: 120,
+        absoluteY: 160,
+        translationX: 0,
+        translationY: 95,
+        velocityX: 0,
+        velocityY: 0,
+      });
+    });
+    expect(screen.getByTestId('workbench-tasks-section-list').props.scrollEnabled).toBe(true);
+
+    queryClient.clear();
+  });
+
+  it('parses @contact and [[link]] inline shorthand, keeps unmatched @text in title, and does NOT silently inject active #tag filters onto new tasks (S4, S5)', async () => {
+    const initialMetrics = mockViewport(1024, 768);
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: 0 } },
+    });
+
+    const api = createStatefulWorkbenchApi({
+      tasks: [
+        makeTask({
+          id: 'tsk_ref_10',
+          ref: 'T-10',
+          column_id: 'col_inbox',
+          title: 'Launch checklist',
+          tags: ['release'],
+        }),
+      ],
+      tags: [
+        { path: 'release', count: 1 },
+        { path: 'ops', count: 1 },
+      ],
+      contacts: [
+        { id: 'cnt_ada', display_name: 'Ada Lovelace', email: 'ada@example.test' },
+      ],
+      prefs: {
+        workbench_task_tags: ['release'],
+      },
+    });
+
+    await render(
+      <QueryClientProvider client={queryClient}>
+        <SafeAreaProvider initialMetrics={initialMetrics}>
+          <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+            <WorkbenchDrawer
+              activeRoute="email"
+              onClose={jest.fn()}
+              apiClient={api.apiClient}
+              now={() => new Date('2026-12-20T15:00:00Z')}
+              timezone="UTC"
+            />
+          </ThemeProvider>
+        </SafeAreaProvider>
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('workbench-stage-add-col_inbox')).toBeTruthy();
+    });
+
+    await fireEvent.press(screen.getByTestId('workbench-stage-add-col_inbox'));
+    // Wait for contacts query to resolve so @Ada matches cnt_ada.
+    await waitFor(() => {
+      expect(api.getMock).toHaveBeenCalledWith('/api/v1/contacts', expect.anything());
+    });
+
+    const input = screen.getByTestId('workbench-inline-add-input-col_inbox');
+    await fireEvent.changeText(input, 'Email @Ada about [[T-10]] with @nobody #ops tomorrow');
+
+    // Live chips render parsed date, #ops tag, @Ada contact, and [[T-10]] link.
+    const chipsContainer = screen.getByTestId('workbench-inline-add-chips-col_inbox');
+    expect(chipsContainer).toBeTruthy();
+    expect(screen.getByText('#ops')).toBeTruthy();
+    expect(screen.getByText('@Ada Lovelace')).toBeTruthy();
+
+    await fireEvent.press(screen.getByTestId('workbench-inline-add-submit-col_inbox'));
+
+    // POST /api/v1/tasks must carry ONLY user-typed tags (['ops'], NOT 'release'!), matched links, and unmatched @nobody preserved in title!
+    await waitFor(() => {
+      expect(api.postMock).toHaveBeenCalledWith(
+        '/api/v1/tasks',
+        expect.objectContaining({
+          body: expect.objectContaining({
+            title: 'Email about with @nobody',
+            column_id: 'col_inbox',
+            due_date: '2026-12-21',
+            tags: ['ops'],
+            links: [
+              { kind: 'contact', target_id: 'cnt_ada' },
+              { kind: 'task', target_id: 'tsk_ref_10' },
+            ],
+          }),
+        }),
+      );
+    });
+
+    // Because active #tag filter ['release'] hides the newly created '#ops' task, show calm notice!
+    await waitFor(() => {
+      expect(screen.getByTestId('workbench-undo-banner')).toBeTruthy();
+      expect(screen.getByText(/Hidden by active tag filter/)).toBeTruthy();
+    });
+
+    queryClient.clear();
+  });
+
+  it('queues offline Workbench filter changes locally and replays PATCH /api/v1/me/preferences automatically on reconnect (S7)', async () => {
+    const initialMetrics = mockViewport(1024, 768);
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: Infinity } },
+    });
+
+    const api = createStatefulWorkbenchApi({
+      tasks: [makeTask({ id: 'tsk_1', column_id: 'col_inbox', title: 'Alpha task' })],
+      tags: [{ path: 'ops', count: 1 }],
+    });
+    // Pre-populate cached stages, tasks, and preferences so offline rendering works immediately.
+    queryClient.setQueryData(PREFERENCES_QUERY_KEY, api.getPrefs());
+    queryClient.setQueryData(['tasks', 'stages', 'UTC'], [
+      makeStage({ id: 'col_inbox', name: 'Inbox', role: 'inbox' }),
+      makeStage({ id: 'col_next', name: 'Next', role: undefined }),
+    ]);
+    queryClient.setQueryData(['tasks', 'list', 'all', 'UTC'], api.getTasks());
+
+    const renderOfflineAware = (isOffline: boolean) => (
+      <QueryClientProvider client={queryClient}>
+        <SafeAreaProvider initialMetrics={initialMetrics}>
+          <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+            <WorkbenchDrawer
+              activeRoute="email"
+              onClose={jest.fn()}
+              apiClient={api.apiClient}
+              isOffline={isOffline}
+              now={() => new Date('2026-12-20T15:00:00Z')}
+              timezone="UTC"
+            />
+          </ThemeProvider>
+        </SafeAreaProvider>
+      </QueryClientProvider>
+    );
+
+    const view = await render(renderOfflineAware(true));
+
+    await fireEvent.press(screen.getByTestId('workbench-tasks-filter-trigger'));
+    await fireEvent.press(screen.getByTestId('workbench-filter-scope-today'));
+
+    // While offline: no PATCH sent yet, calm notice explains it will sync when online.
+    expect(api.patchMock).not.toHaveBeenCalled();
+    expect(screen.getByText(/Saved locally — will sync when online/)).toBeTruthy();
+
+    // Reconnect (isOffline: true -> false): pending filter patch replays automatically!
+    await view.rerender(renderOfflineAware(false));
+    await waitFor(() => {
+      expect(api.patchMock).toHaveBeenCalledWith(
+        '/api/v1/me/preferences',
+        expect.objectContaining({
+          body: { workbench_task_scope: 'today' },
+        }),
+      );
+    });
+
+    queryClient.clear();
+  });
 });
 
 describe('Live tablet Workbench — Slice 3: AppShell responsive rules & 3 tablet Surface styles (Light & Dark)', () => {
@@ -1254,6 +1631,101 @@ describe('Live tablet Workbench — Slice 3: AppShell responsive rules & 3 table
     expect(screen.getByTestId('wb-overlay-task-T-77')).toBeTruthy();
     expect(screen.getByTestId('overlay-detail-tablet-sheet')).toBeTruthy();
 
+    await act(async () => {
+      Dimensions.set({ window: initialWindow, screen: initialWindow });
+    });
+    queryClient.clear();
+  });
+
+  it('tapping a Mini Calendar day while already on Calendar jumps to that date WITHOUT firing calendar reselectBus (B1), and Navigation Rail App navigation auto-closes Workbench at 834pt while staying open at 1024pt (S6)', async () => {
+    const initialWindow = Dimensions.get('window');
+    let currentWindow = { width: 834, height: 1112, scale: 2, fontScale: 1 };
+    const setViewport = async (width: number, height: number) => {
+      currentWindow = { width, height, scale: 2, fontScale: 1 };
+      await act(async () => {
+        Dimensions.set({ window: currentWindow, screen: currentWindow });
+      });
+    };
+    await setViewport(834, 1112);
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: Infinity } },
+    });
+    const tz = resolveTimeZone(getDeviceTimeZone());
+    queryClient.setQueryData(['tasks', 'stages', tz], [
+      makeStage({ id: 'col_inbox', name: 'Inbox', role: 'inbox' }),
+    ]);
+    queryClient.setQueryData(['tasks', 'list', 'all', tz], []);
+    queryClient.setQueryData(PREFERENCES_QUERY_KEY, makePreferences({ calendar_timezone: tz }));
+
+    const calendarReselectSpy = jest.fn();
+    function CalendarReselectProbe() {
+      useShellRouteReselect('calendar', calendarReselectSpy);
+      return <View testID="calendar-reselect-probe" />;
+    }
+
+    const navEvents: CalendarNavigationRequest[] = [];
+    const unsubCal = subscribeCalendarNavigationRequests((req) => navEvents.push(req));
+    const onNavigate = jest.fn();
+
+    const renderShell = (activeRoute: ShellRouteId) => (
+      <QueryClientProvider client={queryClient}>
+        <SafeAreaProvider
+          initialMetrics={{
+            frame: { x: 0, y: 0, width: currentWindow.width, height: currentWindow.height },
+            insets: { top: 20, right: 0, bottom: 20, left: 0 },
+          }}
+        >
+          <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+            <AppShell activeRoute={activeRoute} onNavigate={onNavigate}>
+              <CalendarReselectProbe />
+            </AppShell>
+          </ThemeProvider>
+        </SafeAreaProvider>
+      </QueryClientProvider>
+    );
+
+    const view = await render(renderShell('calendar'));
+
+    // B1: Open Workbench while already on Calendar at 834pt, then tap a Mini Calendar day.
+    await fireEvent.press(screen.getByTestId('shell-workbench-toggle'));
+    expect(screen.getByTestId('workbench-drawer')).toBeTruthy();
+
+    const targetDayBtn = screen.getAllByTestId(/^workbench-cal-day-/)[15]!;
+    const targetDate = String(targetDayBtn.props.testID).replace('workbench-cal-day-', '');
+    await fireEvent.press(targetDayBtn);
+
+    // Must publish jumpCalendarToDate, auto-close Workbench at 834pt, and NEVER fire calendar reselectBus or onNavigate('calendar')!
+    expect(navEvents).toEqual([
+      expect.objectContaining({
+        date: targetDate,
+        source: 'workbench-mini-calendar',
+      }),
+    ]);
+    expect(calendarReselectSpy).not.toHaveBeenCalled();
+    expect(onNavigate).not.toHaveBeenCalled();
+    expect(screen.queryByTestId('workbench-drawer')).toBeNull();
+
+    // S6 at 834pt (768–1023pt): reopen Workbench, then tap another App in NavigationRail -> auto-closes Workbench!
+    await fireEvent.press(screen.getByTestId('shell-workbench-toggle'));
+    expect(screen.getByTestId('workbench-drawer')).toBeTruthy();
+
+    await fireEvent.press(screen.getByTestId('nav-rail-email'));
+    expect(onNavigate).toHaveBeenCalledWith('email');
+    expect(screen.queryByTestId('workbench-drawer')).toBeNull();
+
+    // S6 at 1024pt (>= 1024pt): open Workbench, then tap another App in NavigationRail -> Workbench STAYS open!
+    await setViewport(1024, 768);
+    await view.rerender(renderShell('email'));
+
+    await fireEvent.press(screen.getByTestId('shell-workbench-toggle'));
+    expect(screen.getByTestId('workbench-drawer')).toBeTruthy();
+
+    await fireEvent.press(screen.getByTestId('nav-rail-contacts'));
+    expect(onNavigate).toHaveBeenCalledWith('contacts');
+    expect(screen.getByTestId('workbench-drawer')).toBeTruthy();
+
+    unsubCal();
     await act(async () => {
       Dimensions.set({ window: initialWindow, screen: initialWindow });
     });

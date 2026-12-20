@@ -74,6 +74,7 @@ import {
   executeTaskUncomplete,
   executeUndoOfflineTaskDelete,
   useLocalToday,
+  useQuickAddContactsQuery,
   useTaskPreferencesQuery,
   useTaskStagesQuery,
   useTaskTagsQuery,
@@ -114,6 +115,7 @@ import {
   WORKBENCH_STAY_OPEN_MIN_WIDTH,
   activeWorkbenchStages,
   buildMiniCalendarMonthGrid,
+  buildWorkbenchQuickAddExtensions,
   getIsoWeekNumber,
   hasActiveWorkbenchTaskFilter,
   parseWorkbenchInlineQuickAdd,
@@ -122,6 +124,7 @@ import {
   resolveWorkbenchDragTarget,
   resolveWorkbenchFilterState,
   shouldAutoCloseWorkbenchOnNavigate,
+  taskMatchesAnyWorkbenchTagFilter,
   toggleWorkbenchStageFilter,
   toggleWorkbenchTagFilter,
   type MiniCalendarDayCell,
@@ -140,6 +143,7 @@ export {
   WORKBENCH_STAY_OPEN_MIN_WIDTH,
   activeWorkbenchStages,
   buildMiniCalendarMonthGrid,
+  buildWorkbenchQuickAddExtensions,
   getIsoWeekNumber,
   hasActiveWorkbenchTaskFilter,
   parseWorkbenchInlineQuickAdd,
@@ -148,6 +152,7 @@ export {
   resolveWorkbenchDragTarget,
   resolveWorkbenchFilterState,
   shouldAutoCloseWorkbenchOnNavigate,
+  taskMatchesAnyWorkbenchTagFilter,
   toggleWorkbenchStageFilter,
   toggleWorkbenchTagFilter,
   type MiniCalendarDayCell,
@@ -760,9 +765,22 @@ function WorkbenchDrawerInner({
   );
   const today = useLocalToday(timezone, { now: explicitNow });
 
-  // Mini Calendar browsing state
+  // Mini Calendar browsing state (advances cleanly on local midnight rollover if tracking previous today)
   const [browsingMonthDate, setBrowsingMonthDate] = useState<string>(today);
   const [selectedCalDate, setSelectedCalDate] = useState<string>(today);
+  const prevTodayRef = useRef<string>(today);
+
+  useEffect(() => {
+    const prevToday = prevTodayRef.current;
+    if (prevToday === today) {
+      return;
+    }
+    prevTodayRef.current = today;
+    setSelectedCalDate((prev) => (prev === prevToday ? today : prev));
+    setBrowsingMonthDate((prev) =>
+      prev.slice(0, 7) === prevToday.slice(0, 7) ? today : prev,
+    );
+  }, [today]);
 
   const monthGrid = useMemo(
     () =>
@@ -812,11 +830,13 @@ function WorkbenchDrawerInner({
   );
   const [liftedTaskId, setLiftedTaskId] = useState<string | null>(null);
   const [dropTarget, setDropTarget] = useState<{
-    readonly taskId: string;
+    readonly stageId: string;
+    readonly taskId: string | null;
     readonly edge: 'before' | 'after';
   } | null>(null);
   const rowHeightsRef = useRef<Map<string, number>>(new Map());
   const headerHeightsRef = useRef<Map<string, number>>(new Map());
+  const footerHeightsRef = useRef<Map<string, number>>(new Map());
 
   useEffect(() => {
     if (!banner) {
@@ -974,6 +994,56 @@ function WorkbenchDrawerInner({
     return merged;
   }, [filter.tags, taskTags]);
 
+  const flushPendingFilterPatch = useCallback(() => {
+    if (!apiClient || isOffline) {
+      return;
+    }
+    filterSaveChainRef.current = filterSaveChainRef.current.then(async () => {
+      const snapshot: WorkbenchTaskFilterPatch = { ...unsavedFilterRef.current };
+      const keys = Object.keys(snapshot) as (keyof WorkbenchTaskFilterPatch)[];
+      if (keys.length === 0) {
+        return;
+      }
+      const res = await patchWorkbenchTaskFilterPreferences({
+        apiClient,
+        queryClient,
+        patch: snapshot,
+      });
+      if (!mountedRef.current) {
+        return;
+      }
+      if (res.status === 'ok') {
+        const remaining: Record<string, unknown> = { ...unsavedFilterRef.current };
+        for (const key of keys) {
+          const cur = remaining[key];
+          const sent = snapshot[key];
+          const same =
+            cur === sent ||
+            (Array.isArray(cur) &&
+              Array.isArray(sent) &&
+              cur.length === sent.length &&
+              cur.every((v, idx) => v === sent[idx]));
+          if (same) {
+            delete remaining[key];
+          }
+        }
+        unsavedFilterRef.current = remaining as WorkbenchTaskFilterPatch;
+        setPendingFilterPatch({ ...unsavedFilterRef.current });
+      } else {
+        unsavedFilterRef.current = {};
+        setPendingFilterPatch({});
+        setBanner({ kind: 'notice', message: res.message, isError: true });
+      }
+    });
+  }, [apiClient, isOffline, queryClient]);
+
+  // Replay any offline filter changes automatically as soon as connectivity returns.
+  useEffect(() => {
+    if (!isOffline && apiClient && Object.keys(unsavedFilterRef.current).length > 0) {
+      flushPendingFilterPatch();
+    }
+  }, [apiClient, flushPendingFilterPatch, isOffline]);
+
   const persistFilterPatch = useCallback(
     (patch: WorkbenchTaskFilterPatch) => {
       unsavedFilterRef.current = {
@@ -990,49 +1060,20 @@ function WorkbenchDrawerInner({
       };
       setPendingFilterPatch({ ...unsavedFilterRef.current });
 
-      if (!apiClient || isOffline) {
+      if (isOffline) {
+        setBanner({
+          kind: 'notice',
+          message: 'Saved locally — will sync when online',
+        });
+        return;
+      }
+      if (!apiClient) {
         return;
       }
 
-      filterSaveChainRef.current = filterSaveChainRef.current.then(async () => {
-        const snapshot: WorkbenchTaskFilterPatch = { ...unsavedFilterRef.current };
-        const keys = Object.keys(snapshot) as (keyof WorkbenchTaskFilterPatch)[];
-        if (keys.length === 0) {
-          return;
-        }
-        const res = await patchWorkbenchTaskFilterPreferences({
-          apiClient,
-          queryClient,
-          patch: snapshot,
-        });
-        if (!mountedRef.current) {
-          return;
-        }
-        if (res.status === 'ok') {
-          const remaining: Record<string, unknown> = { ...unsavedFilterRef.current };
-          for (const key of keys) {
-            const cur = remaining[key];
-            const sent = snapshot[key];
-            const same =
-              cur === sent ||
-              (Array.isArray(cur) &&
-                Array.isArray(sent) &&
-                cur.length === sent.length &&
-                cur.every((v, idx) => v === sent[idx]));
-            if (same) {
-              delete remaining[key];
-            }
-          }
-          unsavedFilterRef.current = remaining as WorkbenchTaskFilterPatch;
-          setPendingFilterPatch({ ...unsavedFilterRef.current });
-        } else {
-          unsavedFilterRef.current = {};
-          setPendingFilterPatch({});
-          setBanner({ kind: 'notice', message: res.message, isError: true });
-        }
-      });
+      flushPendingFilterPatch();
     },
-    [apiClient, isOffline, queryClient],
+    [apiClient, flushPendingFilterPatch, isOffline],
   );
 
   const handleChangeScope = useCallback(
@@ -1110,12 +1151,16 @@ function WorkbenchDrawerInner({
       setSelectedCalDate(date);
       setBrowsingMonthDate(date);
       jumpCalendarToDate(date, { source: 'workbench-mini-calendar' });
-      onNavigateToCalendar?.();
+      // When already on Calendar, jump directly via calendar-nav-bus without re-tapping
+      // the Calendar tab (which emits tab-reselect and snaps back to Today).
+      if (activeRoute !== 'calendar') {
+        onNavigateToCalendar?.();
+      }
       if (autoCloseOnNavigate) {
         onClose();
       }
     },
-    [autoCloseOnNavigate, onClose, onNavigateToCalendar],
+    [activeRoute, autoCloseOnNavigate, onClose, onNavigateToCalendar],
   );
 
   // Task actions
@@ -1367,9 +1412,25 @@ function WorkbenchDrawerInner({
   }, [apiClient, banner, isOffline, queryClient, queueEngine, stagingStore, timezone]);
 
   // Inline `+ Add task` per Stage (powered by `@outpost/tasks-quick-add` + `executeTaskCreate`)
+  const quickAddContactsQuery = useQuickAddContactsQuery(
+    apiClient,
+    showTasksPanel && !isOffline && addingStageId !== null,
+  );
+  const inlineQuickAddExtensions = useMemo(
+    () =>
+      buildWorkbenchQuickAddExtensions(
+        quickAddContactsQuery.data ?? [],
+        tasksQuery.data ?? [],
+      ),
+    [quickAddContactsQuery.data, tasksQuery.data],
+  );
   const parsedInlineAdd = useMemo(
-    () => parseQuickAddInput(inlineAddText, { today }),
-    [inlineAddText, today],
+    () =>
+      parseQuickAddInput(inlineAddText, {
+        today,
+        extensions: inlineQuickAddExtensions,
+      }),
+    [inlineAddText, inlineQuickAddExtensions, today],
   );
 
   const handleStartInlineAdd = useCallback((stageId: string) => {
@@ -1405,7 +1466,7 @@ function WorkbenchDrawerInner({
       const payload = parseWorkbenchInlineQuickAdd({
         rawText: trimmed,
         today,
-        activeFilterTags: filter.tags,
+        extensions: inlineQuickAddExtensions,
         defaultDueDate,
       });
       if (!payload) {
@@ -1423,6 +1484,7 @@ function WorkbenchDrawerInner({
           title: payload.title,
           columnId: stageId,
           tags: payload.tags.length > 0 ? payload.tags : undefined,
+          links: payload.links.length > 0 ? payload.links : undefined,
           dueDate: payload.dueDate,
           dueTime: payload.dueTime,
           timezone,
@@ -1432,10 +1494,21 @@ function WorkbenchDrawerInner({
         if (res.status === 'sent' || res.status === 'queued') {
           setInlineAddText('');
           setAddingStageId(null);
+          const createdTags = res.data?.tags ?? payload.tags;
+          const hiddenByTagFilter =
+            filter.tags.length > 0 &&
+            !taskMatchesAnyWorkbenchTagFilter(createdTags, filter.tags);
           if (res.status === 'queued') {
             setBanner({
               kind: 'notice',
-              message: `Queued offline · ${payload.title}`,
+              message: hiddenByTagFilter
+                ? `Queued offline · ${payload.title} · Hidden by active tag filter`
+                : `Queued offline · ${payload.title}`,
+            });
+          } else if (hiddenByTagFilter) {
+            setBanner({
+              kind: 'notice',
+              message: `Added · ${payload.title} · Hidden by active tag filter`,
             });
           }
         } else {
@@ -1454,6 +1527,7 @@ function WorkbenchDrawerInner({
       handleCancelInlineAdd,
       inlineAddSubmitting,
       inlineAddText,
+      inlineQuickAddExtensions,
       isOffline,
       queryClient,
       queueEngine,
@@ -1491,6 +1565,15 @@ function WorkbenchDrawerInner({
     }
   }, []);
 
+  const handleFooterLayout = useCallback((sectionKey: string, event: LayoutChangeEvent) => {
+    const h = event.nativeEvent.layout.height;
+    if (h > 0) {
+      footerHeightsRef.current.set(sectionKey, h);
+    }
+  }, []);
+
+  const dragRowGap = metrics.itemUsesCard ? metrics.itemGap : 0;
+
   const handleDragLift = useCallback((task: TaskResource) => {
     setOpenSwipeRow(null);
     setLiftedTaskId(task.id);
@@ -1504,15 +1587,21 @@ function WorkbenchDrawerInner({
         sections,
         rowHeights: rowHeightsRef.current,
         headerHeights: headerHeightsRef.current,
+        footerHeights: footerHeightsRef.current,
+        rowGap: dragRowGap,
         translationY,
       });
-      if (!resolved || !resolved.targetTask) {
+      if (!resolved) {
         setDropTarget(null);
         return;
       }
-      setDropTarget({ taskId: resolved.targetTask.id, edge: resolved.edge });
+      setDropTarget({
+        stageId: resolved.targetStage.id,
+        taskId: resolved.targetTask?.id ?? null,
+        edge: resolved.edge,
+      });
     },
-    [sections],
+    [dragRowGap, sections],
   );
 
   const handleDragCancel = useCallback(() => {
@@ -1529,6 +1618,8 @@ function WorkbenchDrawerInner({
         sections,
         rowHeights: rowHeightsRef.current,
         headerHeights: headerHeightsRef.current,
+        footerHeights: footerHeightsRef.current,
+        rowGap: dragRowGap,
         translationY,
       });
       if (!resolved) {
@@ -1564,6 +1655,7 @@ function WorkbenchDrawerInner({
     },
     [
       apiClient,
+      dragRowGap,
       explicitNow,
       isOffline,
       queryClient,
@@ -1663,74 +1755,99 @@ function WorkbenchDrawerInner({
   const dayPillRadius = surface === 'flat' ? radii.xs : 12;
 
   const renderSectionHeader = useCallback(
-    ({ section }: { readonly section: WorkbenchSection }) => (
-      <Pressable
-        testID={
-          section.stage
-            ? `workbench-stage-header-${section.stage.id}`
-            : `workbench-section-header-${section.key}`
-        }
-        onLayout={(event) => handleHeaderLayout(section.key, event)}
-        onPress={() => handleToggleSectionCollapsed(section.key)}
-        accessibilityRole="button"
-        accessibilityLabel={`${section.title}, ${section.totalCount} tasks`}
-        accessibilityState={{ expanded: !section.collapsed }}
-        style={[
-          styles.sectionHeader,
-          {
-            backgroundColor:
-              surface === 'inset'
-                ? colors.bgSubtle
-                : surface === 'flat'
-                  ? colors.bgSidebar
-                  : colors.bgCanvas,
-            borderBottomColor: colors.borderHairline,
-            paddingHorizontal: spacing.md,
-          },
-        ]}
-      >
-        <View style={styles.sectionHeaderLeft}>
-          {section.collapsed ? (
-            <ChevronRight size={13} color={colors.textMuted} />
-          ) : (
-            <ChevronDown size={13} color={colors.textMuted} />
-          )}
-          <Text
-            numberOfLines={1}
-            style={[
-              typography.caption,
-              {
-                color:
-                  section.tone === 'overdue' ? colors.statusErr : colors.textSecondary,
-                fontWeight: '600',
-              },
-            ]}
-          >
-            {section.title}
-          </Text>
-        </View>
-        <View
+    ({ section }: { readonly section: WorkbenchSection }) => {
+      const isStageDropHighlight = Boolean(
+        liftedTaskId &&
+          section.stage &&
+          dropTarget?.stageId === section.stage.id &&
+          dropTarget.taskId === null,
+      );
+      return (
+        <Pressable
+          testID={
+            section.stage
+              ? `workbench-stage-header-${section.stage.id}`
+              : `workbench-section-header-${section.key}`
+          }
+          onLayout={(event) => handleHeaderLayout(section.key, event)}
+          onPress={() => handleToggleSectionCollapsed(section.key)}
+          accessibilityRole="button"
+          accessibilityLabel={`${section.title}, ${section.totalCount} tasks`}
+          accessibilityState={{ expanded: !section.collapsed }}
           style={[
-            styles.countBadge,
+            styles.sectionHeader,
             {
-              backgroundColor: colors.badgeBg,
-              borderRadius: surface === 'flat' ? radii.xs : radii.pill,
+              backgroundColor: isStageDropHighlight
+                ? colors.selectionBg
+                : surface === 'inset'
+                  ? colors.bgSubtle
+                  : surface === 'flat'
+                    ? colors.bgSidebar
+                    : colors.bgCanvas,
+              borderBottomColor: isStageDropHighlight
+                ? colors.accent
+                : colors.borderHairline,
+              borderBottomWidth: isStageDropHighlight ? 2 : 1,
+              paddingHorizontal: spacing.md,
             },
           ]}
         >
-          <Text
+          <View style={styles.sectionHeaderLeft}>
+            {section.collapsed ? (
+              <ChevronRight size={13} color={colors.textMuted} />
+            ) : (
+              <ChevronDown size={13} color={colors.textMuted} />
+            )}
+            <Text
+              numberOfLines={1}
+              style={[
+                typography.caption,
+                {
+                  color: isStageDropHighlight
+                    ? colors.accentText
+                    : section.tone === 'overdue'
+                      ? colors.statusErr
+                      : colors.textSecondary,
+                  fontWeight: '600',
+                },
+              ]}
+            >
+              {section.title}
+            </Text>
+          </View>
+          <View
             style={[
-              typography.micro,
-              styles.tabular,
-              { color: colors.badgeText },
+              styles.countBadge,
+              {
+                backgroundColor: colors.badgeBg,
+                borderRadius: surface === 'flat' ? radii.xs : radii.pill,
+              },
             ]}
           >
-            {section.totalCount}
-          </Text>
-        </View>
-      </Pressable>
-    ),
-    [colors, handleHeaderLayout, handleToggleSectionCollapsed, radii, spacing.md, surface, typography],
+            <Text
+              style={[
+                typography.micro,
+                styles.tabular,
+                { color: colors.badgeText },
+              ]}
+            >
+              {section.totalCount}
+            </Text>
+          </View>
+        </Pressable>
+      );
+    },
+    [
+      colors,
+      dropTarget,
+      handleHeaderLayout,
+      handleToggleSectionCollapsed,
+      liftedTaskId,
+      radii,
+      spacing.md,
+      surface,
+      typography,
+    ],
   );
 
   const renderSectionFooter = useCallback(
@@ -1744,6 +1861,7 @@ function WorkbenchDrawerInner({
         return (
           <Pressable
             testID={`workbench-stage-add-${stage.id}`}
+            onLayout={(event) => handleFooterLayout(section.key, event)}
             onPress={() => handleStartInlineAdd(stage.id)}
             accessibilityRole="button"
             accessibilityLabel={`Add task to ${stage.name}`}
@@ -1767,6 +1885,7 @@ function WorkbenchDrawerInner({
       return (
         <View
           testID={`workbench-inline-add-form-${stage.id}`}
+          onLayout={(event) => handleFooterLayout(section.key, event)}
           style={[
             styles.inlineAddBox,
             {
@@ -1883,6 +2002,7 @@ function WorkbenchDrawerInner({
       addingStageId,
       colors,
       handleCancelInlineAdd,
+      handleFooterLayout,
       handleRemoveInlineChip,
       handleStartInlineAdd,
       handleSubmitInlineAdd,
@@ -2447,6 +2567,7 @@ function WorkbenchDrawerInner({
               <SectionList<TaskResource, WorkbenchSection>
                 testID="workbench-tasks-section-list"
                 sections={sections}
+                scrollEnabled={liftedTaskId === null}
                 extraData={{
                   addingStageId,
                   inlineAddText,
