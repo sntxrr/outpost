@@ -43,6 +43,7 @@ import {
   SHEET_ACTIVE_OFFSET_Y,
   SHEET_CLOSE_SPRING_CONFIG,
   SHEET_FAIL_OFFSET_X,
+  SHEET_OFFSCREEN_MARGIN,
   SHEET_OPEN_SPRING_CONFIG,
   SHEET_SETTLE_SPRING_CONFIG,
   computeSheetDragFrame,
@@ -208,7 +209,9 @@ function SwipeDismissSheetHost({
   const { colors, radii, shadows, spacing } = theme;
   const layout = useResponsiveLayout();
   const insets = useSafeAreaInsets();
-  const keyboardHeight = useKeyboardHeight();
+  const rawKeyboardHeight = useKeyboardHeight();
+  // A sheet that opts out of keyboard avoidance keeps its full size and padding.
+  const keyboardHeight = avoidKeyboard ? rawKeyboardHeight : 0;
   const isBottomSheet = presentation === 'sheet' || layout.isPhone;
 
   const maxHeight = computeSheetMaxHeight({
@@ -233,11 +236,24 @@ function SwipeDismissSheetHost({
   const nextHeight =
     hasDetents && currentIndex < detentCount - 1 ? (detentHeights[currentIndex + 1] ?? null) : null;
 
-  const offscreen = layout.windowHeight;
-  const translateY = useSharedValue(offscreen);
+  const windowHeight = layout.windowHeight;
+  // A bottom sheet only needs to travel its own height (plus a little) to leave the screen,
+  // so it opens and closes in step with the finger instead of flying a whole window height.
+  // A centered tablet card travels from the middle of the screen, so it uses the window.
+  const offscreenFor = useCallback(
+    (sheetHeight: number) =>
+      isBottomSheet ? Math.min(windowHeight, sheetHeight + SHEET_OFFSCREEN_MARGIN) : windowHeight,
+    [isBottomSheet, windowHeight],
+  );
+  const translateY = useSharedValue(offscreenFor(baseHeight ?? maxHeight));
   const heightSV = useSharedValue(baseHeight ?? 0);
   const sheetHeightSV = useSharedValue(baseHeight ?? maxHeight);
+  // The detent height the sheet last settled on (or is springing to), so the detent effect
+  // can tell a gesture-driven change it already animated from one it still has to animate.
+  const settledHeightSV = useSharedValue(baseHeight ?? -1);
+  const mountedSV = useSharedValue(true);
   const isDraggingSV = useSharedValue(false);
+  const dragInScrollSV = useSharedValue(false);
   const effectiveDySV = useSharedValue(0);
   const scrollBaselineSV = useSharedValue(0);
   const touchInScrollSV = useSharedValue(false);
@@ -257,19 +273,35 @@ function SwipeDismissSheetHost({
     };
   }, []);
 
-  // Spring in on open.
+  // Spring in on open; stop every animation on unmount so nothing calls back into a sheet
+  // that is gone.
   useEffect(() => {
+    writeSV(mountedSV, true);
     writeSV(translateY, withSpring(0, SHEET_OPEN_SPRING_CONFIG));
-  }, [translateY]);
+    return () => {
+      writeSV(mountedSV, false);
+      cancelAnimation(translateY);
+      cancelAnimation(heightSV);
+    };
+  }, [heightSV, mountedSV, translateY]);
 
-  // Settle on the current detent whenever it (or its resolved height) changes.
+  // Bumped every time a gesture asks for a new detent. A controlled parent that keeps the
+  // old index still re-runs the effect below, which springs the sheet back to that index.
+  const [detentRequest, setDetentRequest] = useState(0);
+
+  // Settle on the current detent whenever it (or its resolved height) changes. A gesture
+  // that already sprang to this height (with the finger's velocity) is left alone.
   useEffect(() => {
     if (baseHeight === null || isDraggingSV.value) {
       return;
     }
-    writeSV(heightSV, withSpring(baseHeight, SHEET_SETTLE_SPRING_CONFIG));
     writeSV(sheetHeightSV, baseHeight);
-  }, [baseHeight, heightSV, isDraggingSV, sheetHeightSV]);
+    if (settledHeightSV.value === baseHeight) {
+      return;
+    }
+    writeSV(settledHeightSV, baseHeight);
+    writeSV(heightSV, withSpring(baseHeight, SHEET_SETTLE_SPRING_CONFIG));
+  }, [baseHeight, detentRequest, heightSV, isDraggingSV, settledHeightSV, sheetHeightSV]);
 
   const settle = useCallback(() => {
     writeSV(translateY, withSpring(0, SHEET_SETTLE_SPRING_CONFIG));
@@ -283,9 +315,12 @@ function SwipeDismissSheetHost({
   // modal blocking touches.
   const [dismissCount, setDismissCount] = useState(0);
   const handleDismissFinished = useCallback(() => {
+    if (!mountedSV.value) {
+      return;
+    }
     setDismissCount((n) => n + 1);
     onDismiss();
-  }, [onDismiss]);
+  }, [mountedSV, onDismiss]);
 
   useEffect(() => {
     if (dismissCount === 0) {
@@ -303,15 +338,18 @@ function SwipeDismissSheetHost({
       writeSV(dismissingSV, true);
       writeSV(
         translateY,
-        withSpring(offscreen, { ...SHEET_CLOSE_SPRING_CONFIG, velocity }, (finished) => {
+        withSpring(offscreenFor(sheetHeightSV.value), { ...SHEET_CLOSE_SPRING_CONFIG, velocity }, (finished) => {
           'worklet';
           if (finished) {
             scheduleOnRN(handleDismissFinished);
+          } else {
+            // Something else took over the sheet mid-close: let it be dismissed again.
+            writeSV(dismissingSV, false);
           }
         }),
       );
     },
-    [dismissingSV, handleDismissFinished, offscreen, translateY],
+    [dismissingSV, handleDismissFinished, offscreenFor, sheetHeightSV, translateY],
   );
 
   const requestDismiss = useCallback(
@@ -329,6 +367,10 @@ function SwipeDismissSheetHost({
         } finally {
           writeSV(confirmingSV, false);
         }
+        if (!mountedSV.value) {
+          // The parent closed the sheet while the prompt was up.
+          return;
+        }
         if (!ok) {
           settle();
           return;
@@ -336,7 +378,7 @@ function SwipeDismissSheetHost({
       }
       animateOutThenDismiss(velocity);
     },
-    [animateOutThenDismiss, confirmDismiss, confirmingSV, dismissingSV, settle],
+    [animateOutThenDismiss, confirmDismiss, confirmingSV, dismissingSV, mountedSV, settle],
   );
 
   const dismiss = useCallback(() => {
@@ -355,6 +397,7 @@ function SwipeDismissSheetHost({
       if (!isIndexControlled) {
         setInternalIndex(nextIndex);
       }
+      setDetentRequest((n) => n + 1);
       onDetentIndexChange?.(nextIndex);
     },
     [isIndexControlled, onDetentIndexChange],
@@ -391,7 +434,13 @@ function SwipeDismissSheetHost({
       })
       .onStart(() => {
         'worklet';
+        // Never grab a sheet that is already closing or waiting on the unsaved-changes
+        // prompt: cancelling the close spring would strand it half off screen.
+        if (dismissingSV.value || confirmingSV.value) {
+          return;
+        }
         writeSV(isDraggingSV, true);
+        writeSV(dragInScrollSV, touchInScrollSV.value);
         cancelAnimation(translateY);
         cancelAnimation(heightSV);
       })
@@ -401,10 +450,11 @@ function SwipeDismissSheetHost({
           return;
         }
         let dy = event.translationY;
-        if (touchInScrollSV.value) {
+        if (dragInScrollSV.value) {
           // Inside scrollable content: the sheet only follows once the content sits at the
           // top, measured from the moment it got there (scroll-at-top-then-swipe-down).
-          if (scrollOffsetSV.value > 0.5 && translateY.value <= 0.5) {
+          // Once the sheet itself has started to follow, it keeps following.
+          if (scrollOffsetSV.value > 0.5 && effectiveDySV.value <= 0.5) {
             writeSV(scrollBaselineSV, event.translationY);
             writeSV(effectiveDySV, 0);
             return;
@@ -430,7 +480,7 @@ function SwipeDismissSheetHost({
         }
         writeSV(isDraggingSV, false);
         const dy = effectiveDySV.value;
-        const velocityY = touchInScrollSV.value && dy === 0 ? 0 : event.velocityY;
+        const velocityY = dragInScrollSV.value && dy === 0 ? 0 : event.velocityY;
 
         if (!success) {
           settleWorklet(velocityY);
@@ -466,6 +516,7 @@ function SwipeDismissSheetHost({
               withSpring(target, { ...SHEET_SETTLE_SPRING_CONFIG, velocity: -velocityY }),
             );
             writeSV(sheetHeightSV, target);
+            writeSV(settledHeightSV, target);
           }
           scheduleOnRN(handleDetentChange, release.targetIndex);
           return;
@@ -479,6 +530,7 @@ function SwipeDismissSheetHost({
       .onFinalize(() => {
         'worklet';
         writeSV(touchInScrollSV, false);
+        writeSV(dragInScrollSV, false);
         if (!isDraggingSV.value) {
           return;
         }
@@ -491,9 +543,12 @@ function SwipeDismissSheetHost({
   }, [
     baseHeight,
     canSwipeUp,
+    confirmingSV,
     currentIndex,
     detentCount,
     detentHeights,
+    dismissingSV,
+    dragInScrollSV,
     effectiveDySV,
     handleDetentChange,
     handleGestureDismiss,
@@ -506,6 +561,7 @@ function SwipeDismissSheetHost({
     scrollBaselineSV,
     scrollGestures,
     scrollOffsetSV,
+    settledHeightSV,
     sheetHeightSV,
     swipeEnabled,
     testID,
@@ -693,12 +749,20 @@ function useSheetScrollable(
     if (!touchInScrollSV || !scrollOffsetSV || !activeScrollIdSV) {
       return null;
     }
-    const native = Gesture.Native().onBegin(() => {
-      'worklet';
-      writeSV(touchInScrollSV, true);
-      writeSV(activeScrollIdSV, id);
-      writeSV(scrollOffsetSV, ownOffsetSV.value);
-    });
+    const native = Gesture.Native()
+      .onBegin(() => {
+        'worklet';
+        writeSV(touchInScrollSV, true);
+        writeSV(activeScrollIdSV, id);
+        writeSV(scrollOffsetSV, ownOffsetSV.value);
+      })
+      .onFinalize(() => {
+        'worklet';
+        // The sheet pan copies this flag when it starts, so clearing it here never cuts a
+        // drag short; it only stops a stale flag leaking into the next touch when the sheet
+        // pan never ran (for example `swipeEnabled={false}`).
+        writeSV(touchInScrollSV, false);
+      });
     native.withTestId(gestureTestID ?? `${sheetTestID ?? 'swipe-dismiss-sheet'}-scroll-${id}`);
     return native;
   }, [activeScrollIdSV, gestureTestID, id, ownOffsetSV, scrollOffsetSV, sheetTestID, touchInScrollSV]);
@@ -788,13 +852,16 @@ const styles = StyleSheet.create({
   rootCentered: {
     justifyContent: 'center',
     alignItems: 'center',
-    padding: 24,
+    // Keyboard avoidance owns the bottom padding, so the bottom gap lives on the card.
+    paddingHorizontal: 24,
+    paddingTop: 24,
   },
   wrapperBottom: {
     width: '100%',
   },
   wrapperCentered: {
     width: '100%',
+    marginBottom: 24,
   },
   sheet: {
     overflow: 'hidden',

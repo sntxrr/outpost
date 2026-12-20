@@ -2,12 +2,14 @@ import { act, fireEvent, render, screen } from '@testing-library/react-native';
 import React from 'react';
 import { Alert, Dimensions, Pressable, StyleSheet, Text } from 'react-native';
 import * as GestureHandler from 'react-native-gesture-handler';
+import * as Reanimated from 'react-native-reanimated';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 
 import { getPaletteTokens, ThemeProvider, type SurfaceStyle } from '@/theme';
 
 import {
   SwipeDismissSheet,
+  SwipeDismissSheetFlatList,
   SwipeDismissSheetScrollView,
   confirmDiscardChanges,
   useSwipeDismissSheet,
@@ -77,9 +79,14 @@ async function dragSheet(
 
 async function renderSheet(
   ui: React.ReactElement,
-  options: { readonly width?: number; readonly height?: number; readonly surface?: SurfaceStyle } = {},
+  options: {
+    readonly width?: number;
+    readonly height?: number;
+    readonly surface?: SurfaceStyle;
+    readonly mode?: 'light' | 'dark';
+  } = {},
 ) {
-  const { width = 390, height = 844, surface = 'flat' } = options;
+  const { width = 390, height = 844, surface = 'flat', mode = 'light' } = options;
   jest.spyOn(Dimensions, 'get').mockReturnValue({ width, height, scale: 2, fontScale: 1 });
   const wrap = (node: React.ReactElement) => (
     <SafeAreaProvider
@@ -88,7 +95,7 @@ async function renderSheet(
         insets: { top: 47, right: 0, bottom: 34, left: 0 },
       }}
     >
-      <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface={surface}>
+      <ThemeProvider initialPaletteId="graphite" initialMode={mode} initialSurface={surface}>
         {node}
       </ThemeProvider>
     </SafeAreaProvider>
@@ -360,12 +367,156 @@ describe('SwipeDismissSheet', () => {
     expect(screen.getByTestId('sheet-sheet')).toBeTruthy();
   });
 
-  it.each<SurfaceStyle>(['inset', 'hybrid', 'flat'])(
-    'renders a centered card on tablets in the %s Surface style',
-    async (surface) => {
-      await renderSheet(<Sheet />, { width: 1024, height: 768, surface });
+  it('ignores a grab while it is closing, and can be dismissed again if the close is interrupted', async () => {
+    const mocked = Reanimated as unknown as {
+      readonly withSpring: jest.Mock;
+      readonly cancelAnimation: jest.Mock;
+    };
+    const original = mocked.withSpring.getMockImplementation();
+    const heldCloses: ((finished: boolean) => void)[] = [];
+    mocked.withSpring.mockImplementation(
+      (toValue: number, config?: { overshootClamping?: boolean }, callback?: (finished: boolean) => void) => {
+        if (config?.overshootClamping && callback) {
+          // Hold the close spring "in flight".
+          heldCloses.push(callback);
+          return toValue;
+        }
+        callback?.(true);
+        return toValue;
+      },
+    );
+    try {
+      const onDismiss = jest.fn();
+      await renderSheet(<Sheet onDismiss={onDismiss} />);
+
+      await fireEvent.press(screen.getByTestId('sheet-backdrop'));
+      expect(heldCloses).toHaveLength(1);
+
+      // Grabbing the sheet mid-close must not cancel the close spring.
+      mocked.cancelAnimation.mockClear();
+      await dragSheet('sheet', { updates: [40, 200], end: 200 });
+      expect(mocked.cancelAnimation).not.toHaveBeenCalled();
+      expect(onDismiss).not.toHaveBeenCalled();
+
+      // Something else interrupts the close: the sheet can still be dismissed afterwards.
+      await act(async () => {
+        heldCloses[0]?.(false);
+      });
+      mocked.withSpring.mockImplementation(original);
+      await fireEvent.press(screen.getByTestId('sheet-backdrop'));
+      expect(onDismiss).toHaveBeenCalledTimes(1);
+    } finally {
+      mocked.withSpring.mockImplementation(original);
+    }
+  });
+
+  it('never calls onDismiss when the parent closes the sheet while the unsaved-changes prompt is up', async () => {
+    const onDismiss = jest.fn();
+    let answer: (ok: boolean) => void = () => {};
+    const confirmDismiss = jest.fn(
+      () =>
+        new Promise<boolean>((resolve) => {
+          answer = resolve;
+        }),
+    );
+    const view = await renderSheet(<Sheet onDismiss={onDismiss} confirmDismiss={confirmDismiss} />);
+
+    await dragSheet('sheet', { updates: [200], end: 200 });
+    expect(confirmDismiss).toHaveBeenCalledTimes(1);
+
+    await view.rerenderSheet(<Sheet visible={false} onDismiss={onDismiss} confirmDismiss={confirmDismiss} />);
+    await act(async () => {
+      answer(true);
+    });
+    expect(onDismiss).not.toHaveBeenCalled();
+  });
+
+  it('follows one continuous drag that scrolls content to the top and then pulls the sheet down', async () => {
+    const onDetentIndexChange = jest.fn();
+    await renderSheet(
+      <Sheet detents={[320, 'max']} initialDetentIndex={1} onDetentIndexChange={onDetentIndexChange}>
+        <SwipeDismissSheetScrollView testID="sheet-scroll" gestureTestID="sheet-scroll-native">
+          <Text>Long content</Text>
+        </SwipeDismissSheetScrollView>
+      </Sheet>,
+    );
+    const native = getMockGesture('sheet-scroll-native');
+    const pan = getMockGesture('sheet-pan');
+    const scrollTo = (y: number) =>
+      screen.getByTestId('sheet-scroll').props.onScroll({ nativeEvent: { contentOffset: { x: 0, y } } });
+
+    await act(async () => {
+      scrollTo(240);
+      pan.handlers.onBegin?.(yEvent(0));
+      native.handlers.onBegin?.({});
+      pan.handlers.onStart?.(yEvent(0));
+      // The first part of the drag scrolls the content back to the top.
+      pan.handlers.onUpdate?.(yEvent(60));
+      pan.handlers.onUpdate?.(yEvent(120));
+      scrollTo(0);
+      // From here the sheet follows, and a stray scroll report no longer freezes it.
+      pan.handlers.onUpdate?.(yEvent(200));
+      scrollTo(10);
+      pan.handlers.onUpdate?.(yEvent(520));
+      const end = yEvent(520);
+      pan.handlers.onEnd?.(end, true);
+      pan.handlers.onFinalize?.(end, true);
+    });
+    expect(onDetentIndexChange).toHaveBeenLastCalledWith(0);
+  });
+
+  it('lets a FlatList inside the sheet hand a top-of-list drag to the sheet', async () => {
+    const onDismiss = jest.fn();
+    await renderSheet(
+      <Sheet onDismiss={onDismiss}>
+        <SwipeDismissSheetFlatList
+          testID="sheet-list"
+          gestureTestID="sheet-list-native"
+          data={['a', 'b']}
+          keyExtractor={(item) => item}
+          renderItem={({ item }) => <Text>{item}</Text>}
+        />
+      </Sheet>,
+    );
+    const native = getMockGesture('sheet-list-native');
+    expect(getMockGesture('sheet-pan').config.simultaneousWith).toContain(native);
+
+    await dragSheet('sheet', {
+      afterBegin: () => native.handlers.onBegin?.({}),
+      updates: [80, 220],
+      end: 220,
+    });
+    expect(onDismiss).toHaveBeenCalledTimes(1);
+  });
+
+  it('springs back to the controlled detent when the parent keeps the old index', async () => {
+    const onDetentIndexChange = jest.fn();
+    const view = await renderSheet(
+      <Sheet detents={[320, 'max']} detentIndex={0} onDetentIndexChange={onDetentIndexChange} />,
+    );
+
+    await dragSheet('sheet', { updates: [-40, -120], end: -120 });
+    expect(onDetentIndexChange).toHaveBeenLastCalledWith(1);
+
+    await view.rerenderSheet(
+      <Sheet detents={[320, 'max']} detentIndex={0} onDetentIndexChange={onDetentIndexChange} />,
+    );
+    expect(StyleSheet.flatten(screen.getByTestId('sheet-sheet').props.style).height).toBe(320);
+  });
+
+  it.each<[SurfaceStyle, 'light' | 'dark']>([
+    ['inset', 'light'],
+    ['hybrid', 'light'],
+    ['flat', 'light'],
+    ['inset', 'dark'],
+    ['hybrid', 'dark'],
+    ['flat', 'dark'],
+  ])(
+    'renders a centered card on tablets in the %s Surface style (%s)',
+    async (surface, mode) => {
+      await renderSheet(<Sheet />, { width: 1024, height: 768, surface, mode });
       const style = StyleSheet.flatten(screen.getByTestId('sheet-sheet').props.style);
-      const colors = getPaletteTokens('graphite', 'light').colors;
+      const colors = getPaletteTokens('graphite', mode).colors;
       expect(style.borderWidth).toBe(1);
       if (surface === 'inset') {
         expect(style.borderRadius).toBe(12);

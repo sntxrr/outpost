@@ -26,6 +26,9 @@ export const SHEET_CLOSE_SPRING_CONFIG = {
   overshootClamping: true,
 } as const;
 
+/** Extra distance (pt) past its own height that a bottom sheet travels to leave the screen. */
+export const SHEET_OFFSCREEN_MARGIN = 48;
+
 /** Vertical distance (pt) before the sheet's pan activates. */
 export const SHEET_ACTIVE_OFFSET_Y = 8;
 
