@@ -5,8 +5,11 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 
 import {
+  NATIVE_DEPENDENCY_LICENSES,
   checkMobileLicenses,
+  checkNativeDependencyLicenses,
   collectFirstPartyPackages,
+  collectNativeDependencies,
   isFirstPartyPackage,
   isLicenseExpressionAllowed,
 } from './check-licenses.mjs';
@@ -204,5 +207,91 @@ describe('mobile/scripts/check-licenses.mjs', () => {
     });
     expect(failed.status).toBe(1);
     expect(failed.stderr).toContain('bad-copyleft@1.0.0: AGPL-3.0 requires review under ADR-0001');
+  });
+
+  it('collects native pods, Swift packages, and Gradle artifacts declared by local Expo modules, ignoring repo-internal and test-only entries', () => {
+    const repo = makeTempRepo();
+    const iosDir = path.join(repo, 'mobile', 'modules', 'outpost-tus', 'ios');
+    const androidDir = path.join(repo, 'mobile', 'modules', 'outpost-tus', 'android');
+    mkdirSync(iosDir, { recursive: true });
+    mkdirSync(androidDir, { recursive: true });
+    const authStoreIos = path.join(repo, 'mobile', 'modules', 'outpost-auth-store', 'ios');
+    mkdirSync(authStoreIos, { recursive: true });
+    writeFileSync(
+      path.join(authStoreIos, 'OutpostAuthStore.podspec'),
+      "Pod::Spec.new do |s|\n  s.name = 'OutpostAuthStore'\nend\n",
+    );
+    writeFileSync(
+      path.join(iosDir, 'OutpostTus.podspec'),
+      [
+        "Pod::Spec.new do |s|",
+        "  s.dependency 'ExpoModulesCore'",
+        "  s.dependency 'OutpostAuthStore/Core'",
+        "  s.dependency 'SomePod', '1.2.3'",
+        "  spm_dependency(s, url: 'https://github.com/tus/TUSKit.git', requirement: { kind: 'exactVersion', version: '3.7.1' }, products: ['TUSKit'])",
+        'end',
+      ].join('\n'),
+    );
+    writeFileSync(
+      path.join(androidDir, 'build.gradle'),
+      [
+        'dependencies {',
+        "  implementation project(':outpost-auth-store')",
+        "  implementation 'io.tus.android.client:tus-android-client:0.1.12'",
+        '  api "androidx.work:work-runtime:2.10.0"',
+        "  testImplementation 'junit:junit:4.13.2'",
+        "  androidTestImplementation 'androidx.test:runner:1.6.2'",
+        '}',
+      ].join('\n'),
+    );
+
+    const deps = collectNativeDependencies(path.join(repo, 'mobile'));
+    expect(deps.map((d) => `${d.ecosystem}:${d.name}@${d.version}`)).toEqual([
+      'cocoapods:SomePod@1.2.3',
+      'maven:androidx.work:work-runtime@2.10.0',
+      'maven:io.tus.android.client:tus-android-client@0.1.12',
+      'spm:https://github.com/tus/TUSKit@3.7.1',
+    ]);
+
+    const result = checkNativeDependencyLicenses(path.join(repo, 'mobile'));
+    expect(result.checkedCount).toBe(4);
+    // SomePod has no reviewed license entry, so it fails closed; work-runtime 2.10.0 is
+    // a version nobody read the license for.
+    expect(result.violations).toEqual([
+      expect.objectContaining({ name: 'SomePod', version: '1.2.3', license: 'unreviewed native dependency' }),
+      expect.objectContaining({
+        name: 'androidx.work:work-runtime',
+        version: '2.10.0',
+        license: 'license reviewed only for 2.11.2',
+      }),
+    ]);
+  });
+
+  it('requires every reviewed native license entry to be allowed and to cite a primary source', () => {
+    for (const [key, entry] of Object.entries(NATIVE_DEPENDENCY_LICENSES)) {
+      expect(isLicenseExpressionAllowed(entry.license)).toBe(true);
+      expect(entry.source).toMatch(/^https:\/\//);
+      expect(entry.versions.length).toBeGreaterThan(0);
+      expect(key).toMatch(/^(cocoapods|spm|maven):/);
+    }
+    expect(NATIVE_DEPENDENCY_LICENSES['spm:https://github.com/tus/TUSKit']?.license).toBe('MIT');
+    expect(
+      NATIVE_DEPENDENCY_LICENSES['maven:io.tus.android.client:tus-android-client']?.license,
+    ).toBe('MIT');
+  });
+
+  it('audits the real outpost-tus native dependencies (TUSKit, tus-android-client) through the CLI', () => {
+    const scriptPath = path.resolve(__dirname, 'check-licenses.mjs');
+    const output = execFileSync(process.execPath, [scriptPath], { encoding: 'utf8' });
+    expect(output).toMatch(/Checked \d+ mobile dependency licenses \(\d+ npm, \d+ native\)/);
+
+    const native = collectNativeDependencies(path.resolve(__dirname, '..')).map((d) => d.name);
+    expect(native).toEqual(
+      expect.arrayContaining([
+        'https://github.com/tus/TUSKit',
+        'io.tus.android.client:tus-android-client',
+        'io.tus.java.client:tus-java-client',
+      ]),
+    );
   });
 });

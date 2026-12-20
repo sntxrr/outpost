@@ -5,38 +5,16 @@ import expo.modules.kotlin.Promise
 import expo.modules.kotlin.exception.Exceptions
 import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
-import java.io.File
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 
 class OutpostAuthStoreModule : Module() {
   private val executor: ExecutorService = Executors.newCachedThreadPool()
 
-  @Volatile
-  private var storeInstance: OutpostAuthStoreCore? = null
-
   private val context: Context
     get() = appContext.reactContext ?: throw Exceptions.ReactContextLost()
 
-  private fun getOrCreateStore(): OutpostAuthStoreCore {
-    storeInstance?.let { return it }
-    synchronized(this) {
-      storeInstance?.let { return it }
-      val appContext = context.applicationContext
-      val baseDir = appContext.noBackupFilesDir ?: appContext.filesDir
-      val storageDir = File(baseDir, "outpost-auth")
-      val created = OutpostAuthStoreCore(
-        credentialStorage = EncryptedCredentialStorage(
-          storageDir = storageDir,
-          cipher = AndroidKeyStoreAuthCipher()
-        ),
-        signInMarkerStorage = FileSignInMarkerStorage(storageDir),
-        installMarkerStorage = FileInstallMarkerStorage(storageDir)
-      )
-      storeInstance = created
-      return created
-    }
-  }
+  private fun getOrCreateStore(): OutpostAuthStoreCore = OutpostAuthStoreProvider.get(context)
 
   override fun definition() = ModuleDefinition {
     Name("OutpostAuthStore")

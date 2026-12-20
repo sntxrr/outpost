@@ -17,6 +17,8 @@ export function validateAndroidManifestPermissions(
   variant: AppVariant,
 ): string[];
 
+export function validateNativeModuleAndroidManifest(moduleName: string, xml: string): string[];
+
 export function validateAndroidNetworkSecurityXml(xml: string, variant: AppVariant): string[];
 
 export function validateBackupExclusionXml(
