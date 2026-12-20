@@ -1,5 +1,6 @@
 import {
   checkResponse,
+  isAPIError,
   newIdempotencyKey,
   requireData,
   type components,
@@ -29,6 +30,7 @@ import {
   enqueueTaskComplete,
   enqueueTaskCreate,
   enqueueTaskDelete,
+  enqueueTaskDescriptionUpdate,
   enqueueTaskListOps,
   enqueueTaskMove,
   enqueueTaskScalarPatch,
@@ -36,9 +38,15 @@ import {
   enqueueTaskUnarchive,
   enqueueTaskUncomplete,
   type PendingChangesEngine,
+  type TaskFollowInputPayload,
   type TaskLinkInputPayload,
+  type TaskLinkListOps,
+  type TaskRecurrenceInputPayload,
+  type TaskReminderInputPayload,
   type TaskScalarPatchFieldsPayload,
+  type TaskTagListOps,
   type TaskWaitingOnInputPayload,
+  type TaskWaitingOnListOps,
 } from '@/queue';
 import {
   buildStorageLayout,
@@ -67,13 +75,16 @@ import {
   type BulkTaskAction,
   type BulkTasksResultResource,
   type CompleteTaskResource,
+  type ResolveTaskLinkResultResource,
   type TaskColumnResource,
   type TaskCountsResource,
+  type TaskLinkResource,
   type TaskListPreferences,
   type TaskPriority,
   type TaskResource,
   type TasksPageResource,
   type TaskTagCountResource,
+  type TaskWaitingOnResource,
 } from './types';
 
 export type TasksStageMetaMap =
@@ -157,14 +168,19 @@ export async function fetchTaskPreferences(
   );
 }
 
+export interface TaskContactLookupItem extends QuickAddKnownContact {
+  readonly email?: string | null;
+  readonly photoUrl?: string | null;
+}
+
 /**
- * Fetches existing Contacts for Quick-Add `@contact` resolution (`B3`),
- * returning `{ id, label }` pairs matching web Quick-Add's existing-contacts rule.
+ * Fetches existing Contacts for Quick-Add `@contact` resolution (`B3`) and
+ * Task Detail `Waiting On` `@Contact` avatars (`PersonAvatar`).
  */
 export async function fetchQuickAddContacts(
   apiClient: OutpostApiClient,
   options?: { readonly signal?: AbortSignal },
-): Promise<readonly QuickAddKnownContact[]> {
+): Promise<readonly TaskContactLookupItem[]> {
   try {
     const data = requireData(
       await apiClient.GET('/api/v1/contacts', {
@@ -172,7 +188,7 @@ export async function fetchQuickAddContacts(
         params: { query: { limit: 200 } },
       }),
     );
-    const out: QuickAddKnownContact[] = [];
+    const out: TaskContactLookupItem[] = [];
     for (const item of data.items ?? []) {
       const displayName =
         item.display_name?.trim() ||
@@ -180,7 +196,12 @@ export async function fetchQuickAddContacts(
         item.email?.trim() ||
         '';
       if (item.id && displayName) {
-        out.push({ id: item.id, label: displayName });
+        out.push({
+          id: item.id,
+          label: displayName,
+          email: item.email ?? null,
+          photoUrl: item.photo_url ?? null,
+        });
       }
     }
     return out;
@@ -297,6 +318,60 @@ export async function fetchPagedTasksPage(
   };
 }
 
+export async function fetchTaskDetail(
+  apiClient: OutpostApiClient,
+  options: {
+    readonly idOrRef: string;
+    readonly timezone: string;
+    readonly signal?: AbortSignal;
+    readonly cacheStore?: CacheStore | null;
+    readonly stageMetaById?: TasksStageMetaMap;
+  },
+): Promise<TaskResource> {
+  const task = requireData(
+    await apiClient.GET('/api/v1/tasks/{id}', {
+      signal: options.signal,
+      params: {
+        path: { id: options.idOrRef },
+        query: { timezone: options.timezone },
+      },
+    }),
+  );
+  if (options.cacheStore) {
+    await upsertTasksFromResources(options.cacheStore, [task], {
+      columnMetaById: options.stageMetaById,
+    }).catch(() => undefined);
+  }
+  return task;
+}
+
+export function useTaskDetailQuery(
+  apiClient: OutpostApiClient | null,
+  options: {
+    readonly idOrRef: string | null | undefined;
+    readonly timezone: string;
+    readonly cacheStore?: CacheStore | null;
+    readonly stageMetaById?: TasksStageMetaMap;
+    readonly enabled?: boolean;
+  },
+): UseQueryResult<TaskResource, Error> {
+  const { idOrRef, timezone, cacheStore, stageMetaById, enabled = true } = options;
+  const cleanId = idOrRef?.trim() ?? '';
+  return useQuery({
+    queryKey: TASKS_QUERY_KEYS.detail(cleanId),
+    enabled: Boolean(apiClient) && Boolean(cleanId) && enabled,
+    placeholderData: keepPreviousData,
+    queryFn: ({ signal }) =>
+      fetchTaskDetail(apiClient!, {
+        idOrRef: cleanId,
+        timezone,
+        signal,
+        cacheStore,
+        stageMetaById,
+      }),
+  });
+}
+
 /* -------------------------------------------------------------------------- */
 /* TanStack Query Hooks                                                       */
 /* -------------------------------------------------------------------------- */
@@ -354,7 +429,7 @@ export function useTaskPreferencesQuery(
 export function useQuickAddContactsQuery(
   apiClient: OutpostApiClient | null,
   enabled = true,
-): UseQueryResult<readonly QuickAddKnownContact[], Error> {
+): UseQueryResult<readonly TaskContactLookupItem[], Error> {
   return useQuery({
     queryKey: TASKS_QUERY_KEYS.quickAddContacts,
     enabled: Boolean(apiClient) && enabled,
@@ -518,8 +593,19 @@ export function useLocalToday(
 
 export type TaskMutationOutcome<T = TaskResource | void> =
   | { readonly status: 'sent'; readonly data?: T }
-  | { readonly status: 'queued'; readonly record: PendingChangeRecord | null }
+  | { readonly status: 'queued'; readonly record: PendingChangeRecord | null; readonly data?: T }
   | { readonly status: 'offline_blocked'; readonly message: string }
+  | { readonly status: 'error'; readonly message: string };
+
+export type TaskDescriptionUpdateOutcome =
+  | { readonly status: 'sent'; readonly data: TaskResource }
+  | { readonly status: 'queued'; readonly record: PendingChangeRecord | null }
+  | {
+      readonly status: 'conflict';
+      readonly serverDescription: string;
+      readonly serverEtag: string | null;
+      readonly serverTask: TaskResource | null;
+    }
   | { readonly status: 'error'; readonly message: string };
 
 function isLikelyNetworkError(err: unknown): boolean {
@@ -552,6 +638,27 @@ function patchTaskAcrossListCaches(
   taskId: string,
   updater: (task: TaskResource) => TaskResource | null,
 ): void {
+  const applyToTask = (item: TaskResource): TaskResource | null => {
+    if (item.id === taskId) {
+      return updater(item);
+    }
+    if (item.subtasks && item.subtasks.some((sub) => sub.id === taskId)) {
+      const nextSubtasks: TaskResource[] = [];
+      for (const sub of item.subtasks) {
+        if (sub.id === taskId) {
+          const updatedSub = updater(sub);
+          if (updatedSub) {
+            nextSubtasks.push(updatedSub);
+          }
+        } else {
+          nextSubtasks.push(sub);
+        }
+      }
+      return { ...item, subtasks: nextSubtasks };
+    }
+    return item;
+  };
+
   queryClient.setQueriesData<readonly TaskResource[]>(
     { queryKey: ['tasks', 'list'] },
     (prev) => {
@@ -560,16 +667,23 @@ function patchTaskAcrossListCaches(
       }
       const next: TaskResource[] = [];
       for (const item of prev) {
-        if (item.id === taskId) {
-          const updated = updater(item);
-          if (updated) {
-            next.push(updated);
-          }
-        } else {
-          next.push(item);
+        const updated = applyToTask(item);
+        if (updated) {
+          next.push(updated);
         }
       }
       return next;
+    },
+  );
+
+  queryClient.setQueriesData<TaskResource | undefined>(
+    { queryKey: ['tasks', 'detail'] },
+    (prev) => {
+      if (!prev) {
+        return prev;
+      }
+      const updated = applyToTask(prev);
+      return updated ?? prev;
     },
   );
 }
@@ -1052,6 +1166,71 @@ export async function executeTaskScalarPatch(
     queryClient,
   } = input;
 
+  const applyOptimisticScalarPatch = () => {
+    patchTaskAcrossListCaches(queryClient, task.id, (prev) => ({
+      ...prev,
+      ...(patch.title !== undefined ? { title: patch.title } : {}),
+      ...(patch.priority !== undefined ? { priority: patch.priority } : {}),
+      ...(patch.column_id !== undefined ? { column_id: patch.column_id } : {}),
+      ...(patch.due_date !== undefined ? { due_date: patch.due_date || undefined } : {}),
+      ...(patch.due_time !== undefined ? { due_time: patch.due_time || undefined } : {}),
+      ...(patch.start_date !== undefined ? { start_date: patch.start_date || undefined } : {}),
+      ...(patch.recurrence !== undefined
+        ? patch.recurrence.frequency === 'none'
+          ? { has_recurrence: false, recurrence: undefined }
+          : {
+              has_recurrence: true,
+              recurrence: {
+                frequency: patch.recurrence.frequency,
+                interval: patch.recurrence.interval ?? 1,
+                ...(patch.recurrence.weekdays ? { weekdays: [...patch.recurrence.weekdays] } : {}),
+                ...(patch.recurrence.show_days_before_due !== undefined &&
+                patch.recurrence.show_days_before_due !== null
+                  ? { show_days_before_due: patch.recurrence.show_days_before_due }
+                  : {}),
+              },
+            }
+        : {}),
+      ...(patch.reminder !== undefined
+        ? patch.reminder.kind === 'none'
+          ? { reminder: undefined }
+          : {
+              reminder: {
+                kind: patch.reminder.kind as NonNullable<TaskResource['reminder']>['kind'],
+                ...(typeof patch.reminder.offset_minutes === 'number'
+                  ? { offset_minutes: patch.reminder.offset_minutes }
+                  : {}),
+                ...(typeof patch.reminder.time === 'string'
+                  ? { time: patch.reminder.time }
+                  : {}),
+              },
+            }
+        : {}),
+      ...(patch.follow !== undefined
+        ? patch.follow.kind === 'none'
+          ? { follow: undefined }
+          : {
+              follow: {
+                kind: patch.follow.kind,
+                ...(typeof patch.follow.event_id === 'string'
+                  ? { event_id: patch.follow.event_id }
+                  : {}),
+                ...(typeof patch.follow.contact_id === 'string'
+                  ? { contact_id: patch.follow.contact_id }
+                  : {}),
+                ...(typeof patch.follow.show_days_before === 'number'
+                  ? { show_days_before: patch.follow.show_days_before }
+                  : typeof patch.follow.show_days_before_due === 'number'
+                    ? { show_days_before: patch.follow.show_days_before_due }
+                    : {}),
+                ...(prev.follow?.target_title ? { target_title: prev.follow.target_title } : {}),
+                ...(prev.follow?.repeating !== undefined ? { repeating: prev.follow.repeating } : {}),
+              },
+            }
+        : {}),
+    }));
+  };
+
   const enqueueOffline = async (): Promise<TaskMutationOutcome<TaskResource>> => {
     if (!queueEngine || !stagingStore) {
       return { status: 'error', message: 'Offline queue is unavailable.' };
@@ -1063,6 +1242,7 @@ export async function executeTaskScalarPatch(
       timezone,
       displayLabel: displayLabel ?? `Update "${task.title}"`,
     });
+    applyOptimisticScalarPatch();
     return { status: 'queued', record };
   };
 
@@ -1161,6 +1341,546 @@ export async function executeTaskScalarPatch(
     return {
       status: 'error',
       message: err instanceof Error ? err.message : 'Could not update task.',
+    };
+  }
+}
+
+function mergeTagsWithOps(
+  baseTags: readonly string[] | null | undefined,
+  ops: TaskTagListOps,
+): string[] {
+  const set = new Set(normalizeTagList(baseTags));
+  for (const tag of normalizeTagList(ops.add)) {
+    set.add(tag);
+  }
+  for (const tag of normalizeTagList(ops.remove)) {
+    set.delete(tag);
+  }
+  return [...set].sort((a, b) => a.localeCompare(b));
+}
+
+function mergeLinksWithOps(
+  baseLinks: readonly TaskLinkResource[] | null | undefined,
+  ops: TaskLinkListOps,
+  optimisticMeta?: ReadonlyMap<string, Partial<TaskLinkResource>>,
+): { readonly inputs: TaskLinkInputPayload[]; readonly optimistic: TaskLinkResource[] } {
+  const removeKeys = new Set(
+    (ops.remove ?? []).map((item) => `${item.kind}:${item.target_id.trim()}`),
+  );
+  const optimistic: TaskLinkResource[] = [];
+  const seen = new Set<string>();
+  for (const existing of baseLinks ?? []) {
+    const key = `${existing.kind}:${existing.target_id}`;
+    if (removeKeys.has(key) || seen.has(key)) {
+      continue;
+    }
+    seen.add(key);
+    optimistic.push(existing);
+  }
+  for (const added of ops.add ?? []) {
+    const id = added.target_id.trim();
+    if (!id) continue;
+    const key = `${added.kind}:${id}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const meta = optimisticMeta?.get(key);
+    optimistic.push({
+      kind: added.kind,
+      target_id: id,
+      title: meta?.title ?? id,
+      status: meta?.status ?? 'live',
+      ...(meta?.task_ref ? { task_ref: meta.task_ref } : {}),
+      ...(meta?.account_id ? { account_id: meta.account_id } : {}),
+      ...(meta?.thread_id ? { thread_id: meta.thread_id } : {}),
+      ...(meta?.calendar_id ? { calendar_id: meta.calendar_id } : {}),
+    });
+  }
+  const inputs: TaskLinkInputPayload[] = optimistic.map((item) => ({
+    kind: item.kind,
+    target_id: item.target_id,
+  }));
+  return { inputs, optimistic };
+}
+
+function waitingOnKey(item: {
+  readonly kind: string;
+  readonly target_id?: string;
+  readonly label?: string;
+}): string {
+  const target = (item.target_id ?? item.label ?? '').trim();
+  return `${item.kind}:${item.kind === 'tag' ? target.toLowerCase() : target}`;
+}
+
+function mergeWaitingOnWithOps(
+  baseItems: readonly TaskWaitingOnResource[] | null | undefined,
+  ops: TaskWaitingOnListOps,
+  optimisticMeta?: ReadonlyMap<string, Partial<TaskWaitingOnResource>>,
+): { readonly inputs: TaskWaitingOnInputPayload[]; readonly optimistic: TaskWaitingOnResource[] } {
+  const removeKeys = new Set((ops.remove ?? []).map((item) => waitingOnKey(item)));
+  const optimistic: TaskWaitingOnResource[] = [];
+  const seen = new Set<string>();
+  for (const existing of baseItems ?? []) {
+    const key = waitingOnKey(existing);
+    if (removeKeys.has(key) || seen.has(key)) {
+      continue;
+    }
+    seen.add(key);
+    optimistic.push(existing);
+  }
+  for (const added of ops.add ?? []) {
+    const key = waitingOnKey(added);
+    const targetId = (added.target_id ?? added.label ?? '').trim();
+    if (!targetId || seen.has(key)) continue;
+    seen.add(key);
+    const meta = optimisticMeta?.get(key);
+    optimistic.push({
+      kind: added.kind,
+      target_id: targetId,
+      label: meta?.label ?? added.label?.trim() ?? targetId,
+      status: meta?.status ?? 'live',
+      ...(meta?.task_ref ? { task_ref: meta.task_ref } : {}),
+    });
+  }
+  const inputs: TaskWaitingOnInputPayload[] = optimistic.map((item) =>
+    item.kind === 'text'
+      ? { kind: 'text', target_id: item.target_id, label: item.label }
+      : { kind: item.kind, target_id: item.target_id },
+  );
+  return { inputs, optimistic };
+}
+
+/**
+ * Autosaves list-typed fields (`tags`, `links`, `waiting_on`):
+ * - Online: exact `PATCH /api/v1/tasks/{id}` with `If-Match`.
+ * - Offline (or network drop): op-based `#1117` `enqueueTaskListOps` (`add`/`remove`)
+ *   so concurrent additions on another device survive `412` replay without wipeout.
+ */
+export async function executeTaskListOps(
+  input: TaskMutationRuntimeDeps & {
+    readonly task: TaskResource;
+    readonly tags?: TaskTagListOps;
+    readonly links?: TaskLinkListOps;
+    readonly waitingOn?: TaskWaitingOnListOps;
+    readonly optimisticLinkMeta?: ReadonlyMap<string, Partial<TaskLinkResource>>;
+    readonly optimisticWaitingMeta?: ReadonlyMap<string, Partial<TaskWaitingOnResource>>;
+    readonly timezone?: string;
+    readonly displayLabel?: string;
+  },
+): Promise<TaskMutationOutcome<TaskResource>> {
+  const {
+    apiClient,
+    queueEngine,
+    stagingStore,
+    isOffline,
+    task,
+    tags,
+    links,
+    waitingOn,
+    optimisticLinkMeta,
+    optimisticWaitingMeta,
+    timezone,
+    displayLabel,
+    queryClient,
+  } = input;
+
+  const mergedTags = tags ? mergeTagsWithOps(task.tags, tags) : undefined;
+  const mergedLinks = links
+    ? mergeLinksWithOps(task.links, links, optimisticLinkMeta)
+    : undefined;
+  const mergedWaiting = waitingOn
+    ? mergeWaitingOnWithOps(task.waiting_on, waitingOn, optimisticWaitingMeta)
+    : undefined;
+
+  const applyOptimistic = () => {
+    patchTaskAcrossListCaches(queryClient, task.id, (prev) => ({
+      ...prev,
+      ...(mergedTags !== undefined ? { tags: mergedTags } : {}),
+      ...(mergedLinks !== undefined ? { links: mergedLinks.optimistic } : {}),
+      ...(mergedWaiting !== undefined
+        ? {
+            waiting_on: mergedWaiting.optimistic,
+            is_blocked: mergedWaiting.optimistic.length > 0,
+          }
+        : {}),
+    }));
+  };
+
+  const enqueueOffline = async (): Promise<TaskMutationOutcome<TaskResource>> => {
+    if (!queueEngine || !stagingStore) {
+      return { status: 'error', message: 'Offline queue is unavailable.' };
+    }
+    const baseLinks: TaskLinkInputPayload[] = (task.links ?? []).map((l) => ({
+      kind: l.kind,
+      target_id: l.target_id,
+    }));
+    const baseWaiting: TaskWaitingOnInputPayload[] = (task.waiting_on ?? []).map((w) =>
+      w.kind === 'text'
+        ? { kind: 'text', target_id: w.target_id, label: w.label }
+        : { kind: w.kind, target_id: w.target_id },
+    );
+    const record = await enqueueTaskListOps(queueEngine, stagingStore, {
+      serverTaskId: task.id,
+      ifMatch: task.etag ?? null,
+      ...(tags ? { tags, baseTags: task.tags ?? [] } : {}),
+      ...(links ? { links, baseLinks } : {}),
+      ...(waitingOn ? { waitingOn, baseWaitingOn: baseWaiting } : {}),
+      timezone,
+      displayLabel: displayLabel ?? `Update "${task.title}"`,
+    });
+    applyOptimistic();
+    return { status: 'queued', record };
+  };
+
+  if (isOffline) {
+    return enqueueOffline();
+  }
+  if (!apiClient) {
+    return { status: 'error', message: 'Not connected to Instance.' };
+  }
+
+  try {
+    const body: components['schemas']['UpdateTaskInputBody'] = {
+      ...(mergedTags !== undefined ? { tags: mergedTags } : {}),
+      ...(mergedLinks !== undefined ? { links: mergedLinks.inputs } : {}),
+      ...(mergedWaiting !== undefined ? { waiting_on: mergedWaiting.inputs } : {}),
+    };
+    const updated = requireData(
+      await apiClient.PATCH('/api/v1/tasks/{id}', {
+        params: {
+          path: { id: task.id },
+          ...(timezone ? { query: { timezone } } : {}),
+          header: {
+            ...(task.etag ? { 'If-Match': task.etag } : {}),
+          },
+        },
+        body,
+      }),
+    );
+    patchTaskAcrossListCaches(queryClient, task.id, (prev) => ({
+      ...updated,
+      subtasks: updated.subtasks ?? prev.subtasks,
+    }));
+    invalidateTasksQueries(queryClient, { includeTags: Boolean(tags) });
+    return { status: 'sent', data: updated };
+  } catch (err) {
+    if (isLikelyNetworkError(err) && queueEngine && stagingStore) {
+      return enqueueOffline();
+    }
+    if (isAPIError(err) && err.code === 'task_dependency_cycle') {
+      return {
+        status: 'error',
+        message: "Can't add that task: it would create a dependency cycle.",
+      };
+    }
+    return {
+      status: 'error',
+      message: err instanceof Error ? err.message : 'Could not update task.',
+    };
+  }
+}
+
+/**
+ * Autosaves a `Task`'s Markdown `description`:
+ * - Online: conditional `PATCH /api/v1/tasks/{id}` with `If-Match`. On `412`,
+ *   fetches the latest server version and returns `status: 'conflict'` so
+ *   `TaskDescriptionConflictModal` presents both versions without losing prose.
+ * - Offline (or network drop): enqueues `#1117` `enqueueTaskDescriptionUpdate`
+ *   with `ifMatch` and `baseDescription` so replay detects `412` conflicts durably.
+ */
+export async function executeTaskDescriptionUpdate(
+  input: TaskMutationRuntimeDeps & {
+    readonly task: TaskResource;
+    readonly description: string;
+    readonly baseDescription?: string | null;
+    readonly ifMatchOverride?: string | null;
+    readonly timezone?: string;
+  },
+): Promise<TaskDescriptionUpdateOutcome> {
+  const {
+    apiClient,
+    queueEngine,
+    stagingStore,
+    isOffline,
+    task,
+    description,
+    baseDescription,
+    ifMatchOverride,
+    timezone,
+    queryClient,
+  } = input;
+
+  const effectiveIfMatch =
+    ifMatchOverride !== undefined ? ifMatchOverride : (task.etag || null);
+
+  const enqueueOffline = async (): Promise<TaskDescriptionUpdateOutcome> => {
+    if (!queueEngine || !stagingStore) {
+      return { status: 'error', message: 'Offline queue is unavailable.' };
+    }
+    const record = await enqueueTaskDescriptionUpdate(queueEngine, stagingStore, {
+      serverTaskId: task.id,
+      ifMatch: effectiveIfMatch,
+      description,
+      baseDescription: baseDescription !== undefined ? baseDescription : task.description,
+      timezone,
+      displayLabel: `Update description of "${task.title}"`,
+    });
+    patchTaskAcrossListCaches(queryClient, task.id, (prev) => ({
+      ...prev,
+      description,
+    }));
+    return { status: 'queued', record };
+  };
+
+  if (isOffline) {
+    return enqueueOffline();
+  }
+  if (!apiClient) {
+    return { status: 'error', message: 'Not connected to Instance.' };
+  }
+
+  try {
+    const updated = requireData(
+      await apiClient.PATCH('/api/v1/tasks/{id}', {
+        params: {
+          path: { id: task.id },
+          ...(timezone ? { query: { timezone } } : {}),
+          header: {
+            ...(effectiveIfMatch ? { 'If-Match': effectiveIfMatch } : {}),
+          },
+        },
+        body: { description },
+      }),
+    );
+    patchTaskAcrossListCaches(queryClient, task.id, (prev) => ({
+      ...updated,
+      subtasks: updated.subtasks ?? prev.subtasks,
+    }));
+    invalidateTasksQueries(queryClient);
+    return { status: 'sent', data: updated };
+  } catch (err) {
+    if (isAPIError(err) && (err.status === 412 || err.status === 428)) {
+      let serverTask: TaskResource | null = null;
+      try {
+        serverTask = await fetchTaskDetail(apiClient, {
+          idOrRef: task.id,
+          timezone: timezone ?? 'UTC',
+        });
+      } catch {
+        serverTask = null;
+      }
+      return {
+        status: 'conflict',
+        serverDescription: serverTask?.description ?? task.description,
+        serverEtag: serverTask?.etag ?? null,
+        serverTask,
+      };
+    }
+    if (isLikelyNetworkError(err) && queueEngine && stagingStore) {
+      return enqueueOffline();
+    }
+    return {
+      status: 'error',
+      message: err instanceof Error ? err.message : 'Could not save description.',
+    };
+  }
+}
+
+export async function executeTaskStopRepeating(
+  input: TaskMutationRuntimeDeps & {
+    readonly task: TaskResource;
+    readonly timezone: string;
+  },
+): Promise<TaskMutationOutcome<TaskResource>> {
+  const { apiClient, queueEngine, stagingStore, isOffline, task, timezone, queryClient } =
+    input;
+
+  if (isOffline) {
+    return executeTaskScalarPatch({
+      apiClient,
+      queueEngine,
+      stagingStore,
+      isOffline: true,
+      task,
+      patch: { recurrence: { frequency: 'none' } },
+      timezone,
+      displayLabel: `Stop repeating "${task.title}"`,
+      queryClient,
+    });
+  }
+  if (!apiClient) {
+    return { status: 'error', message: 'Not connected to Instance.' };
+  }
+
+  try {
+    const updated = requireData(
+      await apiClient.POST('/api/v1/tasks/{id}/stop-repeating', {
+        params: {
+          path: { id: task.id },
+          query: { timezone },
+          header: {
+            'Idempotency-Key': newIdempotencyKey(),
+            ...(task.etag ? { 'If-Match': task.etag } : {}),
+          },
+        },
+      }),
+    );
+    patchTaskAcrossListCaches(queryClient, task.id, (prev) => ({
+      ...updated,
+      subtasks: updated.subtasks ?? prev.subtasks,
+    }));
+    invalidateTasksQueries(queryClient);
+    return { status: 'sent', data: updated };
+  } catch (err) {
+    if (isLikelyNetworkError(err) && queueEngine && stagingStore) {
+      return executeTaskScalarPatch({
+        apiClient,
+        queueEngine,
+        stagingStore,
+        isOffline: true,
+        task,
+        patch: { recurrence: { frequency: 'none' } },
+        timezone,
+        displayLabel: `Stop repeating "${task.title}"`,
+        queryClient,
+      });
+    }
+    return {
+      status: 'error',
+      message: err instanceof Error ? err.message : 'Could not stop repeating.',
+    };
+  }
+}
+
+export async function executeTaskKeepAfterEventDeleted(
+  input: Omit<TaskMutationRuntimeDeps, 'queueEngine' | 'stagingStore'> & {
+    readonly task: TaskResource;
+    readonly timezone: string;
+  },
+): Promise<TaskMutationOutcome<TaskResource>> {
+  const { apiClient, isOffline, task, timezone, queryClient } = input;
+  if (isOffline) {
+    return {
+      status: 'offline_blocked',
+      message: 'Keeping a task after its followed event was deleted requires a connection.',
+    };
+  }
+  if (!apiClient) {
+    return { status: 'error', message: 'Not connected to Instance.' };
+  }
+
+  try {
+    const updated = requireData(
+      await apiClient.POST('/api/v1/tasks/{id}/keep-after-event-deleted', {
+        params: {
+          path: { id: task.id },
+          query: { timezone },
+          header: {
+            'Idempotency-Key': newIdempotencyKey(),
+            ...(task.etag ? { 'If-Match': task.etag } : {}),
+          },
+        },
+      }),
+    );
+    patchTaskAcrossListCaches(queryClient, task.id, (prev) => ({
+      ...updated,
+      subtasks: updated.subtasks ?? prev.subtasks,
+    }));
+    invalidateTasksQueries(queryClient);
+    return { status: 'sent', data: updated };
+  } catch (err) {
+    return {
+      status: 'error',
+      message: err instanceof Error ? err.message : 'Could not keep task.',
+    };
+  }
+}
+
+export async function executeTaskDismissDeletedBlocker(
+  input: Omit<TaskMutationRuntimeDeps, 'queueEngine' | 'stagingStore'> & {
+    readonly task: TaskResource;
+    readonly targetId?: string;
+  },
+): Promise<TaskMutationOutcome<TaskResource>> {
+  const { apiClient, isOffline, task, targetId, queryClient } = input;
+  if (isOffline) {
+    return {
+      status: 'offline_blocked',
+      message: 'Dismissing a deleted blocker requires a connection.',
+    };
+  }
+  if (!apiClient) {
+    return { status: 'error', message: 'Not connected to Instance.' };
+  }
+
+  try {
+    const updated = requireData(
+      await apiClient.POST('/api/v1/tasks/{id}/dismiss-deleted-blocker', {
+        params: {
+          path: { id: task.id },
+          header: {
+            'Idempotency-Key': newIdempotencyKey(),
+            ...(task.etag ? { 'If-Match': task.etag } : {}),
+          },
+        },
+        ...(targetId ? { body: { target_id: targetId } } : {}),
+      }),
+    );
+    patchTaskAcrossListCaches(queryClient, task.id, (prev) => ({
+      ...updated,
+      subtasks: updated.subtasks ?? prev.subtasks,
+    }));
+    invalidateTasksQueries(queryClient);
+    return { status: 'sent', data: updated };
+  } catch (err) {
+    return {
+      status: 'error',
+      message: err instanceof Error ? err.message : 'Could not dismiss blocker.',
+    };
+  }
+}
+
+export async function executeTaskResolveLink(
+  input: Omit<TaskMutationRuntimeDeps, 'queueEngine' | 'stagingStore'> & {
+    readonly taskId: string;
+    readonly kind: TaskLinkResource['kind'];
+    readonly targetId: string;
+  },
+): Promise<TaskMutationOutcome<ResolveTaskLinkResultResource>> {
+  const { apiClient, isOffline, taskId, kind, targetId, queryClient } = input;
+  if (isOffline) {
+    return {
+      status: 'offline_blocked',
+      message: 'Resolving linked items requires a connection.',
+    };
+  }
+  if (!apiClient) {
+    return { status: 'error', message: 'Not connected to Instance.' };
+  }
+
+  try {
+    const result = requireData(
+      await apiClient.POST('/api/v1/tasks/{id}/resolve-link', {
+        params: {
+          path: { id: taskId },
+          header: { 'Idempotency-Key': newIdempotencyKey() },
+        },
+        body: { kind, target_id: targetId },
+      }),
+    );
+    if (result.healed || result.link.status === 'deleted') {
+      patchTaskAcrossListCaches(queryClient, taskId, (prev) => ({
+        ...prev,
+        links: (prev.links ?? []).map((item) =>
+          item.kind === kind && item.target_id === targetId ? result.link : item,
+        ),
+      }));
+      invalidateTasksQueries(queryClient);
+    }
+    return { status: 'sent', data: result };
+  } catch (err) {
+    return {
+      status: 'error',
+      message: err instanceof Error ? err.message : 'Could not resolve linked item.',
     };
   }
 }
@@ -1952,10 +2672,16 @@ export async function executeBulkTasks(
 export async function executeTaskCreate(
   input: TaskMutationRuntimeDeps & {
     readonly title: string;
+    readonly description?: string;
     readonly columnId?: string;
+    readonly parentId?: string;
     readonly priority?: TaskPriority;
     readonly dueDate?: string;
     readonly dueTime?: string;
+    readonly startDate?: string;
+    readonly recurrence?: TaskRecurrenceInputPayload;
+    readonly reminder?: TaskReminderInputPayload;
+    readonly follow?: TaskFollowInputPayload;
     readonly tags?: readonly string[];
     readonly links?: readonly TaskLinkInputPayload[];
     readonly waitingOn?: readonly TaskWaitingOnInputPayload[];
@@ -1969,10 +2695,16 @@ export async function executeTaskCreate(
     stagingStore,
     isOffline,
     title,
+    description,
     columnId,
+    parentId,
     priority,
     dueDate,
     dueTime,
+    startDate,
+    recurrence,
+    reminder,
+    follow,
     tags,
     links,
     waitingOn,
@@ -2005,6 +2737,20 @@ export async function executeTaskCreate(
     return '';
   };
 
+  const insertCreatedIntoCaches = (created: TaskResource) => {
+    if (parentId) {
+      patchTaskAcrossListCaches(queryClient, parentId, (parent) => ({
+        ...parent,
+        subtasks: [...(parent.subtasks ?? []), created],
+      }));
+      return;
+    }
+    queryClient.setQueriesData<readonly TaskResource[]>(
+      { queryKey: ['tasks', 'list', 'all'] },
+      (prev) => (prev ? [created, ...prev] : [created]),
+    );
+  };
+
   const enqueueOffline = async (): Promise<TaskMutationOutcome<TaskResource>> => {
     if (!queueEngine || !stagingStore) {
       return { status: 'error', message: 'Offline queue is unavailable.' };
@@ -2014,16 +2760,24 @@ export async function executeTaskCreate(
       idempotencyKey,
       task: {
         title: trimmedTitle,
-        ...(resolvedColumnId ? { column_id: resolvedColumnId } : {}),
+        ...(description ? { description } : {}),
+        ...(parentId ? { parent_id: parentId } : {}),
+        ...(resolvedColumnId && !parentId ? { column_id: resolvedColumnId } : {}),
         ...(priority ? { priority } : {}),
         ...(dueDate ? { due_date: dueDate } : {}),
         ...(dueDate && dueTime ? { due_time: dueTime } : {}),
+        ...(startDate ? { start_date: startDate } : {}),
+        ...(recurrence ? { recurrence } : {}),
+        ...(reminder ? { reminder } : {}),
+        ...(follow ? { follow } : {}),
         ...(normalizedTags.length > 0 ? { tags: normalizedTags } : {}),
         ...(links && links.length > 0 ? { links } : {}),
         ...(waitingOn && waitingOn.length > 0 ? { waiting_on: waitingOn } : {}),
       },
       timezone,
-      displayLabel: `Create "${trimmedTitle}"`,
+      displayLabel: parentId
+        ? `Add subtask "${trimmedTitle}"`
+        : `Create "${trimmedTitle}"`,
     });
     const ts = nowIso ?? new Date().toISOString();
     const optimisticTask: TaskResource = {
@@ -2031,24 +2785,44 @@ export async function executeTaskCreate(
       task_number: 0,
       ref: 'T-NEW',
       column_id: resolvedColumnId,
+      ...(parentId ? { parent_id: parentId } : {}),
       title: trimmedTitle,
-      description: '',
+      description: description ?? '',
       priority: priority ?? 'none',
       position: '0',
-      has_recurrence: false,
+      has_recurrence: Boolean(recurrence && recurrence.frequency !== 'none'),
       ...(dueDate ? { due_date: dueDate } : {}),
       ...(dueDate && dueTime ? { due_time: dueTime } : {}),
+      ...(startDate ? { start_date: startDate } : {}),
       ...(normalizedTags.length > 0 ? { tags: normalizedTags } : {}),
+      ...(links && links.length > 0
+        ? {
+            links: links.map((l) => ({
+              kind: l.kind,
+              target_id: l.target_id,
+              title: l.target_id,
+              status: 'live' as const,
+            })),
+          }
+        : {}),
+      ...(waitingOn && waitingOn.length > 0
+        ? {
+            is_blocked: true,
+            waiting_on: waitingOn.map((w) => ({
+              kind: w.kind,
+              target_id: w.target_id ?? w.label ?? '',
+              label: w.label ?? w.target_id ?? '',
+              status: 'live' as const,
+            })),
+          }
+        : {}),
       created_at: ts,
       updated_at: ts,
       version: 1,
       etag: '',
     };
-    queryClient.setQueriesData<readonly TaskResource[]>(
-      { queryKey: ['tasks', 'list', 'all'] },
-      (prev) => (prev ? [optimisticTask, ...prev] : [optimisticTask]),
-    );
-    return { status: 'queued', record: res.record };
+    insertCreatedIntoCaches(optimisticTask);
+    return { status: 'queued', record: res.record, data: optimisticTask };
   };
 
   if (isOffline) {
@@ -2067,20 +2841,64 @@ export async function executeTaskCreate(
         },
         body: {
           title: trimmedTitle,
-          ...(columnId ? { column_id: columnId } : {}),
+          ...(description ? { description } : {}),
+          ...(parentId ? { parent_id: parentId } : {}),
+          ...(columnId && !parentId ? { column_id: columnId } : {}),
           ...(priority ? { priority } : {}),
           ...(dueDate ? { due_date: dueDate } : {}),
           ...(dueDate && dueTime ? { due_time: dueTime } : {}),
+          ...(startDate ? { start_date: startDate } : {}),
+          ...(recurrence
+            ? {
+                recurrence: {
+                  frequency: recurrence.frequency,
+                  ...(recurrence.interval !== undefined ? { interval: recurrence.interval } : {}),
+                  ...(recurrence.weekdays !== undefined
+                    ? { weekdays: recurrence.weekdays ? [...recurrence.weekdays] : null }
+                    : {}),
+                  ...(recurrence.show_days_before_due !== undefined &&
+                  recurrence.show_days_before_due !== null
+                    ? { show_days_before_due: recurrence.show_days_before_due }
+                    : {}),
+                },
+              }
+            : {}),
+          ...(reminder
+            ? {
+                reminder: {
+                  kind: reminder.kind as NonNullable<
+                    components['schemas']['CreateTaskInputBody']['reminder']
+                  >['kind'],
+                  ...(typeof reminder.offset_minutes === 'number'
+                    ? { offset_minutes: reminder.offset_minutes }
+                    : {}),
+                  ...(typeof reminder.time === 'string' ? { time: reminder.time } : {}),
+                },
+              }
+            : {}),
+          ...(follow
+            ? {
+                follow: {
+                  kind: follow.kind,
+                  ...(typeof follow.event_id === 'string' ? { event_id: follow.event_id } : {}),
+                  ...(typeof follow.contact_id === 'string'
+                    ? { contact_id: follow.contact_id }
+                    : {}),
+                  ...(typeof follow.show_days_before === 'number'
+                    ? { show_days_before: follow.show_days_before }
+                    : typeof follow.show_days_before_due === 'number'
+                      ? { show_days_before: follow.show_days_before_due }
+                      : {}),
+                },
+              }
+            : {}),
           ...(normalizedTags.length > 0 ? { tags: normalizedTags } : {}),
           ...(links && links.length > 0 ? { links: [...links] } : {}),
           ...(waitingOn && waitingOn.length > 0 ? { waiting_on: [...waitingOn] } : {}),
         },
       }),
     );
-    queryClient.setQueriesData<readonly TaskResource[]>(
-      { queryKey: ['tasks', 'list', 'all'] },
-      (prev) => (prev ? [created, ...prev] : [created]),
-    );
+    insertCreatedIntoCaches(created);
     invalidateTasksQueries(queryClient, { includeTags: normalizedTags.length > 0 });
     return { status: 'sent', data: created };
   } catch (err) {
