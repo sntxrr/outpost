@@ -61,6 +61,8 @@ export interface StorageLayout {
   readonly durableFilesDir: string;
   readonly availableOfflineDir: string;
   readonly pendingUploadsDir: string;
+  /** Backup-excluded staging for resumable (tus) Drive uploads, inside `durableFilesDir`. */
+  readonly tusStagingDir: string;
   readonly handoffDir: string;
   readonly backupExcluded: true;
 }
@@ -204,6 +206,7 @@ export function buildStorageLayout(
     durableFilesDir,
     availableOfflineDir: joinStoragePath(durableFilesDir, 'available-offline'),
     pendingUploadsDir: joinStoragePath(durableFilesDir, 'pending-uploads'),
+    tusStagingDir: joinStoragePath(durableFilesDir, 'tus-staging'),
     handoffDir,
     backupExcluded: true,
   };

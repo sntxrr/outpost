@@ -1819,3 +1819,168 @@ test.describe('Phone Surface parity sideways (844×390 touch)', () => {
     await walkPhoneSurfaceParity(page, context, origin, surfaceWalks.admin, ids);
   });
 });
+
+test('User Settings external_lookups_enabled and Admin -> General Privacy opt-out work end-to-end across all 3 Surface styles, Light/Dark, and Phone look', async ({
+  page,
+  context,
+  origin,
+}) => {
+  await turnMotionOff(page);
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await post(context, origin, '/auth/setup', admin);
+
+  // Ctrl+K jumps straight to User Settings -> Security #external-lookups.
+  await page.goto('/settings/profile');
+  await expect(page.getByTestId('profile-settings')).toBeVisible();
+  await page.keyboard.press('Control+k');
+  const searchInput = page.getByTestId('header-search-input');
+  await searchInput.fill('external lookups');
+  await page.getByTestId('header-search-dropdown').getByRole('option', { name: /Allow optional external lookups/ }).click();
+  await expect(page).toHaveURL(`${origin}/settings/security#external-lookups`);
+
+  const privacySection = page.getByTestId('privacy-settings');
+  const userSwitch = privacySection.getByRole('switch', { name: 'Allow optional external lookups' });
+  await expect(userSwitch).toBeVisible();
+  await expect(userSwitch).toBeChecked();
+  await expect(userSwitch).toBeEnabled();
+
+  // Turning off persists in /api/v1/me/preferences across reload.
+  const saveOff = page.waitForResponse(
+    (r) => r.url().endsWith('/api/v1/me/preferences') && r.request().method() === 'PATCH' && r.ok(),
+  );
+  await userSwitch.click();
+  await saveOff;
+  await expect(userSwitch).not.toBeChecked();
+  await expect.poll(async () => {
+    const res = await context.request.get(`${origin}/api/v1/me/preferences`);
+    const body = (await res.json()) as { external_lookups_enabled: boolean };
+    return body.external_lookups_enabled;
+  }).toBe(false);
+
+  await page.reload();
+  await expect(userSwitch).not.toBeChecked();
+
+  // Turn back ON.
+  const saveOn = page.waitForResponse(
+    (r) => r.url().endsWith('/api/v1/me/preferences') && r.request().method() === 'PATCH' && r.ok(),
+  );
+  await userSwitch.click();
+  await saveOn;
+  await expect(userSwitch).toBeChecked();
+
+  // Verify User Settings Privacy section across all 3 Surface styles (Light & Dark) and Phone look.
+  const userSurfaceReadings = await readInEverySurfaceStyle(page, { privacy: '[data-testid="privacy-settings"]' });
+  expect(userSurfaceReadings.privacy.inset).not.toBe(userSurfaceReadings.privacy.hybrid);
+  for (const surface of surfaceStyles) {
+    for (const mode of ['light', 'dark'] as const) {
+      await page.evaluate(([s, m]) => {
+        document.documentElement.dataset.surface = s;
+        document.documentElement.dataset.mode = m;
+      }, [surface, mode] as const);
+      await expect(privacySection).toBeVisible();
+      const overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
+      expect(overflow, `/settings/security ${surface}/${mode} overflow`).toBeLessThanOrEqual(1);
+    }
+  }
+  await page.evaluate(() => { delete document.documentElement.dataset.mode; });
+
+  // Admin -> General: toggle external_lookups.enabled OFF and confirm User Settings shows Admin-disabled state.
+  await page.goto('/admin/general');
+  const adminPrivacy = page.getByTestId('admin-general-privacy');
+  await expect(adminPrivacy).toBeVisible();
+  const adminSwitch = adminPrivacy.getByTestId('external-lookups-switch');
+  const oneClickBtn = adminPrivacy.getByTestId('disable-optional-external-calls-button');
+  await expect(adminSwitch).toBeChecked();
+  await expect(oneClickBtn).toBeEnabled();
+
+  // Verify Admin -> General Privacy section across all 3 Surface styles (Light & Dark).
+  const adminSurfaceReadings = await readInEverySurfaceStyle(page, { privacy: '[data-testid="admin-general-privacy"]' });
+  expect(adminSurfaceReadings.privacy.inset).not.toBe(adminSurfaceReadings.privacy.hybrid);
+  for (const surface of surfaceStyles) {
+    for (const mode of ['light', 'dark'] as const) {
+      await page.evaluate(([s, m]) => {
+        document.documentElement.dataset.surface = s;
+        document.documentElement.dataset.mode = m;
+      }, [surface, mode] as const);
+      await expect(adminPrivacy).toBeVisible();
+      const overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
+      expect(overflow, `/admin/general ${surface}/${mode} overflow`).toBeLessThanOrEqual(1);
+    }
+  }
+  await page.evaluate(() => { delete document.documentElement.dataset.mode; });
+
+  // Turn off Instance-level external lookups -> User Settings reflects Admin-disabled state clearly.
+  await adminSwitch.click();
+  await expect(page.getByText('Optional external lookups are off')).toBeVisible();
+  await expect(adminSwitch).not.toBeChecked();
+
+  await page.goto('/settings/security');
+  await expect(privacySection).toHaveAttribute('data-admin-disabled', 'true');
+  await expect(privacySection).toContainText('Disabled by your Admin for this Instance.');
+  await expect(userSwitch).toBeDisabled();
+  await expect(userSwitch).not.toBeChecked();
+
+  // Re-enable external lookups, then exercise the one-click "Disable optional external calls" action.
+  await page.goto('/admin/general');
+  await adminSwitch.click();
+  await expect(page.getByText('Optional external lookups are on')).toBeVisible();
+  await expect(adminSwitch).toBeChecked();
+
+  await oneClickBtn.click();
+  await expect(page.getByText('Optional external calls disabled')).toBeVisible();
+  await expect(oneClickBtn).toBeDisabled();
+  await expect(adminPrivacy).toContainText('All optional external calls are off.');
+
+  const adminSettingsRes = await context.request.get(`${origin}/api/v1/admin/settings`);
+  await expect(adminSettingsRes).toBeOK();
+  const settingsList = ((await adminSettingsRes.json()) as { settings: { key: string; value: unknown }[] }).settings;
+  const byKey = new Map(settingsList.map((s) => [s.key, s.value]));
+  expect(byKey.get('external_lookups.enabled')).toBe(false);
+  expect(byKey.get('mail.dkim_dns_verification')).toBe(false);
+  expect(byKey.get('web_push.enabled')).toBe(false);
+  expect(byKey.get('mail.remote_image_proxy')).toBe(true);
+  expect(byKey.get('shares.enabled')).toBe(true);
+
+  // Re-enable external lookups and verify 409 managed_by_config is surfaced cleanly on one-click disable.
+  await adminSwitch.click();
+  await expect(adminSwitch).toBeChecked();
+  await expect(oneClickBtn).toBeEnabled();
+
+  const patchSettingsURL = (url: URL) => url.pathname === '/api/v1/admin/settings';
+  await page.route(patchSettingsURL, async (route) => {
+    if (route.request().method() === 'PATCH') {
+      await route.fulfill({
+        status: 409,
+        contentType: 'application/problem+json',
+        body: JSON.stringify({ code: 'managed_by_config', detail: 'setting is managed by config: external_lookups.enabled' }),
+      });
+      return;
+    }
+    await route.continue();
+  });
+  try {
+    await oneClickBtn.click();
+    await expect(adminPrivacy.getByTestId('disable-optional-external-calls-error')).toContainText('managed by config');
+  } finally {
+    await page.unroute(patchSettingsURL);
+  }
+
+  // Phone look check for both User Settings Privacy and Admin -> General Privacy in Light & Dark modes.
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(page.locator('html')).toHaveAttribute('data-surface', 'phone');
+  for (const mode of ['light', 'dark'] as const) {
+    await page.evaluate((m) => { document.documentElement.dataset.mode = m; }, mode);
+    await expect(adminPrivacy).toBeVisible();
+    const adminOverflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
+    expect(adminOverflow, `/admin/general phone/${mode} overflow`).toBeLessThanOrEqual(1);
+  }
+
+  await page.goto('/settings/security');
+  await expect(page.locator('html')).toHaveAttribute('data-surface', 'phone');
+  for (const mode of ['light', 'dark'] as const) {
+    await page.evaluate((m) => { document.documentElement.dataset.mode = m; }, mode);
+    await expect(privacySection).toBeVisible();
+    const userOverflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
+    expect(userOverflow, `/settings/security phone/${mode} overflow`).toBeLessThanOrEqual(1);
+  }
+});

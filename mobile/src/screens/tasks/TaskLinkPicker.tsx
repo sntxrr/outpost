@@ -14,26 +14,24 @@ import {
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   ActivityIndicator,
-  Modal,
   Pressable,
-  ScrollView,
   StyleSheet,
   Text,
-  TextInput,
   View,
 } from 'react-native';
-import { KeyboardAvoidingView } from 'react-native-keyboard-controller';
-import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { addCivilDays } from '@/calendar-primitives';
 import { useResponsiveLayout } from '@/layout';
 import { openInAppLink } from '@/navigation';
 import type { TaskLinkInputPayload, TaskLinkKind } from '@/queue';
 import { useCalendarOccurrencesQuery } from '@/screens/calendar';
-import { MODAL_SUPPORTED_ORIENTATIONS, shadowTokenToStyle } from '@/surfaces';
+import {
+  SingleLineSearchInput,
+  SwipeDismissSheet,
+  SwipeDismissSheetScrollView,
+} from '@/surfaces';
 import {
   chromeMetrics as designChromeMetrics,
-  overlayScrim,
   useTheme,
 } from '@/theme';
 
@@ -124,9 +122,8 @@ export function TaskLinkPicker({
   testID = 'task-links-section',
 }: TaskLinkPickerProps) {
   const layout = useResponsiveLayout();
-  const insets = useSafeAreaInsets();
   const { theme, surface } = useTheme();
-  const { colors, colorMode, radii, shadows, spacing, typography } = theme;
+  const { colors, radii, typography } = theme;
   const effectiveSurface = layout.isPhone ? 'phone' : surface;
 
   const [pickerOpen, setPickerOpen] = useState(false);
@@ -360,10 +357,6 @@ export function TaskLinkPicker({
         ? radii.sm
         : radii.pill;
   const controlRadius = effectiveSurface === 'flat' ? radii.xs : radii.md;
-  const modalShadow =
-    effectiveSurface === 'inset' || effectiveSurface === 'hybrid'
-      ? shadowTokenToStyle(shadows.shadowOverlay)
-      : undefined;
 
   return (
     <View testID={testID} style={styles.section}>
@@ -502,208 +495,154 @@ export function TaskLinkPicker({
         </Text>
       )}
 
-      {/* + Add Link Picker Modal */}
-      <Modal
+      {/* + Add Link picker: swipe down, tap outside, or Back to close. */}
+      <SwipeDismissSheet
         visible={pickerOpen}
-        transparent
-        animationType="fade"
-        supportedOrientations={MODAL_SUPPORTED_ORIENTATIONS}
-        onRequestClose={() => setPickerOpen(false)}
+        onDismiss={() => setPickerOpen(false)}
+        backdropAccessibilityLabel="Close Add link picker"
+        testID="task-link-picker"
+        sheetTestID="task-link-picker-modal"
       >
-        <KeyboardAvoidingView behavior="padding" style={styles.keyboardRoot}>
-          <Pressable
-            testID="task-link-picker-backdrop"
-            onPress={() => setPickerOpen(false)}
+        <View
+          style={[styles.modalHeader, { borderBottomColor: colors.borderHairline }]}
+        >
+          <Link2 size={16} color={colors.accentText} strokeWidth={2} />
+          <Text
             style={[
-              styles.backdrop,
-              layout.isPhone ? styles.backdropPhone : styles.backdropTablet,
-              { backgroundColor: overlayScrim[colorMode] },
+              typography.bodySemibold,
+              { color: colors.textPrimary, flex: 1 },
             ]}
           >
-            <Pressable
-              testID="task-link-picker-modal"
-              onPress={(e) => e.stopPropagation()}
-              style={[
-                styles.sheet,
-                layout.isPhone ? styles.sheetPhone : styles.sheetTablet,
-                {
-                  backgroundColor:
-                    effectiveSurface === 'inset' ? colors.bgElevated : colors.bgCanvas,
-                  borderColor:
-                    effectiveSurface === 'flat'
-                      ? colors.borderStrong
-                      : colors.borderHairline,
-                  borderTopLeftRadius: effectiveSurface === 'flat' ? radii.xs : radii.sheet,
-                  borderTopRightRadius: effectiveSurface === 'flat' ? radii.xs : radii.sheet,
-                  borderBottomLeftRadius: layout.isPhone
-                    ? 0
-                    : effectiveSurface === 'flat'
-                      ? radii.xs
-                      : radii.sheet,
-                  borderBottomRightRadius: layout.isPhone
-                    ? 0
-                    : effectiveSurface === 'flat'
-                      ? radii.xs
-                      : radii.sheet,
-                  paddingBottom: layout.isPhone
-                    ? Math.max(spacing.md, insets.bottom)
-                    : spacing.md,
-                },
-                modalShadow,
-              ]}
-            >
-              <View
-                style={[styles.modalHeader, { borderBottomColor: colors.borderHairline }]}
-              >
-                <Link2 size={16} color={colors.accentText} strokeWidth={2} />
-                <Text
-                  style={[
-                    typography.bodySemibold,
-                    { color: colors.textPrimary, flex: 1 },
-                  ]}
-                >
-                  Add link
-                </Text>
-                <Pressable
-                  testID="task-link-picker-close"
-                  onPress={() => setPickerOpen(false)}
-                  hitSlop={10}
-                  accessibilityRole="button"
-                  accessibilityLabel="Close Add link picker"
-                >
-                  <X size={18} color={colors.textMuted} strokeWidth={2} />
-                </Pressable>
-              </View>
+            Add link
+          </Text>
+        </View>
 
-              <View style={styles.tabsRow}>
-                {LINK_PICKER_TABS.map((tab) => {
-                  const active = activeTab === tab.id;
-                  return (
-                    <Pressable
-                      key={tab.id}
-                      testID={`task-link-tab-${tab.id}`}
-                      onPress={() => setActiveTab(tab.id)}
-                      accessibilityRole="tab"
-                      accessibilityState={{ selected: active }}
-                      style={[
-                        styles.tabPill,
-                        {
-                          borderRadius: chipRadius,
-                          borderColor: active
-                            ? colors.selectionBorder
-                            : colors.borderHairline,
-                          backgroundColor: active
-                            ? colors.selectionBg
-                            : colors.bgSubtle,
-                        },
-                      ]}
-                    >
-                      <Text
-                        style={[
-                          typography.caption,
-                          { color: active ? colors.accentText : colors.textSecondary },
-                        ]}
-                      >
-                        {tab.label}
-                      </Text>
-                    </Pressable>
-                  );
-                })}
-              </View>
-
-              <View
+        <View style={styles.tabsRow}>
+          {LINK_PICKER_TABS.map((tab) => {
+            const active = activeTab === tab.id;
+            return (
+              <Pressable
+                key={tab.id}
+                testID={`task-link-tab-${tab.id}`}
+                onPress={() => setActiveTab(tab.id)}
+                accessibilityRole="tab"
+                accessibilityState={{ selected: active }}
                 style={[
-                  styles.searchBox,
+                  styles.tabPill,
                   {
-                    backgroundColor: colors.bgSubtle,
-                    borderColor: colors.borderHairline,
-                    borderRadius: controlRadius,
+                    borderRadius: chipRadius,
+                    borderColor: active
+                      ? colors.selectionBorder
+                      : colors.borderHairline,
+                    backgroundColor: active
+                      ? colors.selectionBg
+                      : colors.bgSubtle,
                   },
                 ]}
               >
-                <Search size={15} color={colors.textMuted} strokeWidth={2} />
-                <TextInput
-                  testID="task-link-search-input"
-                  value={query}
-                  onChangeText={setQuery}
-                  placeholder={`Search ${LINK_PICKER_TABS.find((t) => t.id === activeTab)?.label ?? 'items'}…`}
-                  placeholderTextColor={colors.textMuted}
-                  autoFocus
-                  style={[typography.body, styles.searchInput, { color: colors.textPrimary }]}
-                />
-              </View>
+                <Text
+                  style={[
+                    typography.caption,
+                    { color: active ? colors.accentText : colors.textSecondary },
+                  ]}
+                >
+                  {tab.label}
+                </Text>
+              </Pressable>
+            );
+          })}
+        </View>
 
-              <ScrollView
-                style={styles.resultsList}
-                contentContainerStyle={styles.resultsContent}
-                keyboardShouldPersistTaps="handled"
+        <View
+          style={[
+            styles.searchBox,
+            {
+              backgroundColor: colors.bgSubtle,
+              borderColor: colors.borderHairline,
+              borderRadius: controlRadius,
+            },
+          ]}
+        >
+          <Search size={15} color={colors.textMuted} strokeWidth={2} />
+          <SingleLineSearchInput
+            testID="task-link-search-input"
+            value={query}
+            onChangeText={setQuery}
+            placeholder={`Search ${LINK_PICKER_TABS.find((t) => t.id === activeTab)?.label ?? 'items'}…`}
+            placeholderTextColor={colors.textMuted}
+            autoFocus
+            style={[typography.body, { color: colors.textPrimary }]}
+          />
+        </View>
+
+        <SwipeDismissSheetScrollView
+          style={styles.resultsList}
+          contentContainerStyle={styles.resultsContent}
+          keyboardShouldPersistTaps="handled"
+        >
+          {loadingRemote || occurrencesQuery.isLoading ? (
+            <View style={styles.emptyWrap}>
+              <ActivityIndicator size="small" color={colors.accent} />
+            </View>
+          ) : candidates.length > 0 ? (
+            candidates.map((cand) => (
+              <Pressable
+                key={`${cand.kind}:${cand.targetId}`}
+                testID={`task-link-option-${cand.kind}-${cand.targetId}`}
+                onPress={() => {
+                  void onAddLink(
+                    { kind: cand.kind, target_id: cand.targetId },
+                    {
+                      title: cand.title,
+                      status: 'live',
+                      ...(cand.taskRef ? { task_ref: cand.taskRef } : {}),
+                      ...(cand.accountId ? { account_id: cand.accountId } : {}),
+                      ...(cand.threadId ? { thread_id: cand.threadId } : {}),
+                      ...(cand.calendarId ? { calendar_id: cand.calendarId } : {}),
+                    },
+                  );
+                  setPickerOpen(false);
+                }}
+                accessibilityRole="button"
+                accessibilityLabel={`Link ${cand.title}`}
+                style={({ pressed }) => [
+                  styles.optionRow,
+                  {
+                    borderRadius: controlRadius,
+                    backgroundColor: pressed ? colors.bgHover : 'transparent',
+                  },
+                ]}
               >
-                {loadingRemote || occurrencesQuery.isLoading ? (
-                  <View style={styles.emptyWrap}>
-                    <ActivityIndicator size="small" color={colors.accent} />
-                  </View>
-                ) : candidates.length > 0 ? (
-                  candidates.map((cand) => (
-                    <Pressable
-                      key={`${cand.kind}:${cand.targetId}`}
-                      testID={`task-link-option-${cand.kind}-${cand.targetId}`}
-                      onPress={() => {
-                        void onAddLink(
-                          { kind: cand.kind, target_id: cand.targetId },
-                          {
-                            title: cand.title,
-                            status: 'live',
-                            ...(cand.taskRef ? { task_ref: cand.taskRef } : {}),
-                            ...(cand.accountId ? { account_id: cand.accountId } : {}),
-                            ...(cand.threadId ? { thread_id: cand.threadId } : {}),
-                            ...(cand.calendarId ? { calendar_id: cand.calendarId } : {}),
-                          },
-                        );
-                        setPickerOpen(false);
-                      }}
-                      accessibilityRole="button"
-                      accessibilityLabel={`Link ${cand.title}`}
-                      style={({ pressed }) => [
-                        styles.optionRow,
-                        {
-                          borderRadius: controlRadius,
-                          backgroundColor: pressed ? colors.bgHover : 'transparent',
-                        },
-                      ]}
+                {renderLinkIcon(cand.kind, colors.accentText, 15)}
+                <View style={styles.optionCopy}>
+                  <Text
+                    numberOfLines={1}
+                    style={[typography.body, { color: colors.textPrimary }]}
+                  >
+                    {cand.taskRef ? `${cand.taskRef} · ${cand.title}` : cand.title}
+                  </Text>
+                  {cand.subtitle ? (
+                    <Text
+                      numberOfLines={1}
+                      style={[typography.micro, { color: colors.textMuted }]}
                     >
-                      {renderLinkIcon(cand.kind, colors.accentText, 15)}
-                      <View style={styles.optionCopy}>
-                        <Text
-                          numberOfLines={1}
-                          style={[typography.body, { color: colors.textPrimary }]}
-                        >
-                          {cand.taskRef ? `${cand.taskRef} · ${cand.title}` : cand.title}
-                        </Text>
-                        {cand.subtitle ? (
-                          <Text
-                            numberOfLines={1}
-                            style={[typography.micro, { color: colors.textMuted }]}
-                          >
-                            {cand.subtitle}
-                          </Text>
-                        ) : null}
-                      </View>
-                    </Pressable>
-                  ))
-                ) : (
-                  <View style={styles.emptyWrap}>
-                    <Text style={[typography.caption, { color: colors.textMuted }]}>
-                      {activeTab === 'email' && !query.trim()
-                        ? 'Type to search emails'
-                        : 'No matching items found'}
+                      {cand.subtitle}
                     </Text>
-                  </View>
-                )}
-              </ScrollView>
-            </Pressable>
-          </Pressable>
-        </KeyboardAvoidingView>
-      </Modal>
+                  ) : null}
+                </View>
+              </Pressable>
+            ))
+          ) : (
+            <View style={styles.emptyWrap}>
+              <Text style={[typography.caption, { color: colors.textMuted }]}>
+                {activeTab === 'email' && !query.trim()
+                  ? 'Type to search emails'
+                  : 'No matching items found'}
+              </Text>
+            </View>
+          )}
+        </SwipeDismissSheetScrollView>
+      </SwipeDismissSheet>
     </View>
   );
 }
@@ -762,32 +701,6 @@ const styles = StyleSheet.create({
   removeBtn: {
     padding: 2,
   },
-  keyboardRoot: {
-    flex: 1,
-  },
-  backdrop: {
-    flex: 1,
-  },
-  backdropPhone: {
-    justifyContent: 'flex-end',
-  },
-  backdropTablet: {
-    justifyContent: 'center',
-    alignItems: 'center',
-    padding: 24,
-  },
-  sheet: {
-    borderWidth: 1,
-    overflow: 'hidden',
-    maxHeight: '82%',
-  },
-  sheetPhone: {
-    width: '100%',
-  },
-  sheetTablet: {
-    width: '100%',
-    maxWidth: 480,
-  },
   modalHeader: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -819,10 +732,6 @@ const styles = StyleSheet.create({
     paddingHorizontal: 10,
     borderWidth: 1,
     minHeight: designChromeMetrics.touchTargetMin,
-  },
-  searchInput: {
-    flex: 1,
-    paddingVertical: 8,
   },
   resultsList: {
     maxHeight: 320,

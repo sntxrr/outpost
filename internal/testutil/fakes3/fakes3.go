@@ -64,6 +64,14 @@ type Server struct {
 // registers server shutdown on t.Cleanup.
 func New(t testing.TB, accessKey, secretKey, region string, buckets ...string) *Server {
 	t.Helper()
+	f := NewServer(accessKey, secretKey, region, buckets...)
+	t.Cleanup(f.Close)
+	return f
+}
+
+// NewServer starts a fake S3 server on a loopback port outside a Go test, for
+// standalone harnesses such as cmd/outpost-fakes3. The caller must Close it.
+func NewServer(accessKey, secretKey, region string, buckets ...string) *Server {
 	f := &Server{
 		accessKey:   accessKey,
 		secretKey:   secretKey,
@@ -75,9 +83,11 @@ func New(t testing.TB, accessKey, secretKey, region string, buckets ...string) *
 		f.buckets[b] = make(map[string]object)
 	}
 	f.server = httptest.NewServer(http.HandlerFunc(f.serveHTTP))
-	t.Cleanup(f.server.Close)
 	return f
 }
+
+// Close shuts the server down and waits for in-flight requests.
+func (f *Server) Close() { f.server.Close() }
 
 func (f *Server) URL() string          { return f.server.URL }
 func (f *Server) Client() *http.Client { return f.server.Client() }

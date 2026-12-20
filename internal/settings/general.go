@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -13,19 +15,31 @@ import (
 	"github.com/tumbleweedlabs/outpost/internal/db/sqlcgen"
 )
 
+// optionalExternalCallSettingKeys lists the runtime Instance settings disabled
+// together by a one-click "Disable optional external calls" action. Core
+// configured Mail Accounts, Sync Connections, and mail remote-image proxying
+// (which hides reader IP addresses from mail senders) are intentionally excluded.
+var optionalExternalCallSettingKeys = []string{
+	config.ExternalLookupsEnabledKey,
+	config.MailDKIMDNSVerificationKey,
+	config.WebPushEnabledKey,
+}
+
 type GeneralSettingsPatch struct {
-	StorageLocalRoot       *string `json:"storage_local_root,omitempty" maxLength:"4096"`
-	InstanceName           *string `json:"instance_name,omitempty" minLength:"1" maxLength:"128"`
-	SharesEnabled          *bool   `json:"shares_enabled,omitempty"`
-	SharesMaxLifetimeHours *int    `json:"shares_max_lifetime_hours,omitempty" minimum:"0" doc:"Maximum Share Link lifetime in hours from creation or edit. Zero disables the cap."`
-	MailRemoteImageProxy    *bool   `json:"mail_remote_image_proxy,omitempty" doc:"Load the remote images of HTML mail through the Instance's image proxy. When false, images a User chooses to load come straight from the sender's servers, with no referrer."`
-	MailDKIMDNSVerification *bool   `json:"mail_dkim_dns_verification,omitempty" doc:"Verify DKIM signatures directly via DNS when a Mail Account's receiving server does not write a recognized Authentication-Results header, and use those checks to learn the account's inbound mail filter."`
-	WebPushEnabled          *bool   `json:"web_push_enabled,omitempty" doc:"Send desktop notifications through browser push services when no Outpost tab is open."`
-	RegistrationMode       *string `json:"registration_mode,omitempty" enum:"invite_only,open"`
-	SessionIdleDays        *int    `json:"session_idle_days,omitempty" minimum:"1"`
-	SessionMaxDays         *int    `json:"session_max_days,omitempty" minimum:"1"`
-	RefreshIdleDays        *int    `json:"refresh_idle_days,omitempty" minimum:"1"`
-	RefreshMaxDays         *int    `json:"refresh_max_days,omitempty" minimum:"1"`
+	StorageLocalRoot             *string `json:"storage_local_root,omitempty" maxLength:"4096"`
+	InstanceName                 *string `json:"instance_name,omitempty" minLength:"1" maxLength:"128"`
+	SharesEnabled                *bool   `json:"shares_enabled,omitempty"`
+	SharesMaxLifetimeHours       *int    `json:"shares_max_lifetime_hours,omitempty" minimum:"0" doc:"Maximum Share Link lifetime in hours from creation or edit. Zero disables the cap."`
+	MailRemoteImageProxy         *bool   `json:"mail_remote_image_proxy,omitempty" doc:"Load the remote images of HTML mail through the Instance's image proxy. When false, images a User chooses to load come straight from the sender's servers, with no referrer."`
+	MailDKIMDNSVerification      *bool   `json:"mail_dkim_dns_verification,omitempty" doc:"Verify DKIM signatures directly via DNS when a Mail Account's receiving server does not write a recognized Authentication-Results header, and use those checks to learn the account's inbound mail filter."`
+	WebPushEnabled               *bool   `json:"web_push_enabled,omitempty" doc:"Send desktop notifications through browser push services when no Outpost tab is open."`
+	ExternalLookupsEnabled       *bool   `json:"external_lookups_enabled,omitempty" doc:"Allow optional external lookups and handoffs across clients (such as opening Calendar event locations in Maps)."`
+	DisableOptionalExternalCalls *bool   `json:"disable_optional_external_calls,omitempty" doc:"One-click opt-out: when true, disables optional external calls Instance-wide (external_lookups_enabled, mail_dkim_dns_verification, and web_push_enabled) in one atomic update. False is ignored; use the individual settings to turn them back on."`
+	RegistrationMode             *string `json:"registration_mode,omitempty" enum:"invite_only,open"`
+	SessionIdleDays              *int    `json:"session_idle_days,omitempty" minimum:"1"`
+	SessionMaxDays               *int    `json:"session_max_days,omitempty" minimum:"1"`
+	RefreshIdleDays              *int    `json:"refresh_idle_days,omitempty" minimum:"1"`
+	RefreshMaxDays               *int    `json:"refresh_max_days,omitempty" minimum:"1"`
 }
 
 type GeneralSetting struct {
@@ -39,7 +53,7 @@ type GeneralSetting struct {
 
 func GeneralSettings(cfg *config.Config) []GeneralSetting {
 	keys := []string{
-		"instance.name", "shares.enabled", config.SharesMaxLifetimeHoursKey, config.MailRemoteImageProxyKey, config.MailDKIMDNSVerificationKey, config.WebPushEnabledKey, "server.public_url", "auth.login_mode", "auth.registration_mode",
+		"instance.name", "shares.enabled", config.SharesMaxLifetimeHoursKey, config.MailRemoteImageProxyKey, config.MailDKIMDNSVerificationKey, config.WebPushEnabledKey, config.ExternalLookupsEnabledKey, "server.public_url", "auth.login_mode", "auth.registration_mode",
 		"auth.session_idle_days", "auth.session_max_days", "auth.refresh_idle_days", "auth.refresh_max_days", "api.docs_enabled", "storage.local_root",
 	}
 	settings := make([]GeneralSetting, 0, len(keys))
@@ -59,46 +73,57 @@ func (s *Service) UpdateGeneralSettings(ctx context.Context, p *authctx.Principa
 	if s.applyConfig == nil {
 		return nil, errors.New("settings: runtime configuration updates are unavailable")
 	}
-	changes := make(map[string]string, 10)
+	disableOptionalCalls := patch.DisableOptionalExternalCalls != nil && *patch.DisableOptionalExternalCalls
+	if disableOptionalCalls {
+		if (patch.ExternalLookupsEnabled != nil && *patch.ExternalLookupsEnabled) ||
+			(patch.MailDKIMDNSVerification != nil && *patch.MailDKIMDNSVerification) ||
+			(patch.WebPushEnabled != nil && *patch.WebPushEnabled) {
+			return nil, fmt.Errorf("%w: disable_optional_external_calls cannot be combined with enabling an optional external-call setting", ErrValidation)
+		}
+	}
+	baseChanges := make(map[string]string, 12)
 	if patch.StorageLocalRoot != nil {
-		changes["storage.local_root"] = *patch.StorageLocalRoot
+		baseChanges["storage.local_root"] = *patch.StorageLocalRoot
 	}
 	if patch.InstanceName != nil {
 		name := strings.TrimSpace(*patch.InstanceName)
 		if name == "" || len(name) > 128 {
 			return nil, fmt.Errorf("%w: instance name must be between 1 and 128 bytes", ErrValidation)
 		}
-		changes["instance.name"] = name
+		baseChanges["instance.name"] = name
 	}
 	if patch.SharesEnabled != nil {
-		changes["shares.enabled"] = strconv.FormatBool(*patch.SharesEnabled)
+		baseChanges["shares.enabled"] = strconv.FormatBool(*patch.SharesEnabled)
 	}
 	if patch.SharesMaxLifetimeHours != nil {
-		changes[config.SharesMaxLifetimeHoursKey] = strconv.Itoa(*patch.SharesMaxLifetimeHours)
+		baseChanges[config.SharesMaxLifetimeHoursKey] = strconv.Itoa(*patch.SharesMaxLifetimeHours)
 	}
 	if patch.MailRemoteImageProxy != nil {
-		changes[config.MailRemoteImageProxyKey] = strconv.FormatBool(*patch.MailRemoteImageProxy)
+		baseChanges[config.MailRemoteImageProxyKey] = strconv.FormatBool(*patch.MailRemoteImageProxy)
 	}
 	if patch.MailDKIMDNSVerification != nil {
-		changes[config.MailDKIMDNSVerificationKey] = strconv.FormatBool(*patch.MailDKIMDNSVerification)
+		baseChanges[config.MailDKIMDNSVerificationKey] = strconv.FormatBool(*patch.MailDKIMDNSVerification)
 	}
 	if patch.WebPushEnabled != nil {
-		changes[config.WebPushEnabledKey] = strconv.FormatBool(*patch.WebPushEnabled)
+		baseChanges[config.WebPushEnabledKey] = strconv.FormatBool(*patch.WebPushEnabled)
+	}
+	if patch.ExternalLookupsEnabled != nil {
+		baseChanges[config.ExternalLookupsEnabledKey] = strconv.FormatBool(*patch.ExternalLookupsEnabled)
 	}
 	if patch.RegistrationMode != nil {
-		changes["auth.registration_mode"] = *patch.RegistrationMode
+		baseChanges["auth.registration_mode"] = *patch.RegistrationMode
 	}
 	if patch.SessionIdleDays != nil {
-		changes["auth.session_idle_days"] = strconv.Itoa(*patch.SessionIdleDays)
+		baseChanges["auth.session_idle_days"] = strconv.Itoa(*patch.SessionIdleDays)
 	}
 	if patch.SessionMaxDays != nil {
-		changes["auth.session_max_days"] = strconv.Itoa(*patch.SessionMaxDays)
+		baseChanges["auth.session_max_days"] = strconv.Itoa(*patch.SessionMaxDays)
 	}
 	if patch.RefreshIdleDays != nil {
-		changes["auth.refresh_idle_days"] = strconv.Itoa(*patch.RefreshIdleDays)
+		baseChanges["auth.refresh_idle_days"] = strconv.Itoa(*patch.RefreshIdleDays)
 	}
 	if patch.RefreshMaxDays != nil {
-		changes["auth.refresh_max_days"] = strconv.Itoa(*patch.RefreshMaxDays)
+		baseChanges["auth.refresh_max_days"] = strconv.Itoa(*patch.RefreshMaxDays)
 	}
 
 	s.settingsMu.Lock()
@@ -109,6 +134,21 @@ func (s *Service) UpdateGeneralSettings(ctx context.Context, p *authctx.Principa
 			return err
 		}
 		previous := s.cfgFn()
+		changes := maps.Clone(baseChanges)
+		if disableOptionalCalls {
+			for _, key := range optionalExternalCallSettingKeys {
+				if _, explicit := changes[key]; explicit {
+					continue
+				}
+				if setting, ok := previous.Setting(key); ok && setting.Locked {
+					if enabled, isBool := setting.Value.(bool); isBool && !enabled {
+						// Already disabled via env or outpost.toml; skip cleanly.
+						continue
+					}
+				}
+				changes[key] = "false"
+			}
+		}
 		var err error
 		resolved, err = previous.WithOperationalSettings(changes)
 		if errors.Is(err, config.ErrSettingLocked) {
@@ -153,7 +193,7 @@ func (s *Service) UpdateGeneralSettings(ctx context.Context, p *authctx.Principa
 				return err
 			}
 		}
-		if patch.WebPushEnabled != nil && resolved.WebPushEnabled != previous.WebPushEnabled {
+		if resolved.WebPushEnabled != previous.WebPushEnabled {
 			action := "admin.web_push_disabled"
 			if resolved.WebPushEnabled {
 				action = "admin.web_push_enabled"
@@ -166,9 +206,30 @@ func (s *Service) UpdateGeneralSettings(ctx context.Context, p *authctx.Principa
 				return err
 			}
 		}
+		if resolved.ExternalLookupsEnabled != previous.ExternalLookupsEnabled {
+			action := "admin.external_lookups_disabled"
+			if resolved.ExternalLookupsEnabled {
+				action = "admin.external_lookups_enabled"
+			}
+			if err := insertAuditLog(ctx, q, now, auditEntry{
+				WorkspaceID: p.WorkspaceID, ActorType: "user", ActorID: p.UserID,
+				Action: action, TargetType: "instance", ClientIP: clientIP,
+				Metadata: map[string]any{"external_lookups_enabled": resolved.ExternalLookupsEnabled},
+			}); err != nil {
+				return err
+			}
+		}
+		var generalMeta map[string]any
+		if disableOptionalCalls {
+			generalMeta = map[string]any{
+				"disable_optional_external_calls": true,
+				"keys":                            slices.Sorted(maps.Keys(changes)),
+			}
+		}
 		return insertAuditLog(ctx, q, now, auditEntry{
 			WorkspaceID: p.WorkspaceID, ActorType: "user", ActorID: p.UserID,
 			Action: "admin.general_settings_updated", TargetType: "instance", ClientIP: clientIP,
+			Metadata: generalMeta,
 		})
 	})
 	if err != nil {

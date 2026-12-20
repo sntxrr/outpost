@@ -189,6 +189,24 @@ describe('OfflineIndicator', () => {
     expect(onRetry).toHaveBeenCalledTimes(1);
   });
 
+  it('shows the concise "Offline" / "No internet connection" banner that wraps instead of truncating', async () => {
+    await renderWithTheme(
+      <OfflineIndicator
+        reachability={{ status: 'offline', lastReachableAt: null, reason: 'network_offline' }}
+        onRetry={jest.fn()}
+      />,
+    );
+
+    const banner = screen.getByTestId('offline-indicator');
+    expect(banner.props.accessibilityLabel).toBe('Offline. No internet connection.');
+    const title = screen.getByText('Offline');
+    const detail = screen.getByText('No internet connection');
+    // Never cut off mid-sentence on narrow phones or with large text: lines wrap.
+    expect(title.props.numberOfLines).toBeUndefined();
+    expect(detail.props.numberOfLines).toBeUndefined();
+    expect(screen.queryByText(/showing offline data/i)).toBeNull();
+  });
+
   it('renders distinct copy for network_offline, server_error, tls_error, and opt-in reconnecting', async () => {
     const cases: {
       readonly state: InstanceReachabilityState;

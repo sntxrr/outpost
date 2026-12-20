@@ -98,21 +98,32 @@ func (q *Queries) DeleteTaskWaitingOnOne(ctx context.Context, arg DeleteTaskWait
 
 const insertTaskWaitingOn = `-- name: InsertTaskWaitingOn :exec
 INSERT INTO task_waiting_on (
-    workspace_id, task_id, kind, target_id, position, last_known_label, created_at, updated_at
+    workspace_id,
+    task_id,
+    kind,
+    target_id,
+    position,
+    last_known_label,
+    mail_message_id_header,
+    mail_account_id,
+    created_at,
+    updated_at
 ) VALUES (
-    ?, ?, ?, ?, ?, ?, ?, ?
+    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
 )
 `
 
 type InsertTaskWaitingOnParams struct {
-	WorkspaceID    string `json:"workspace_id"`
-	TaskID         string `json:"task_id"`
-	Kind           string `json:"kind"`
-	TargetID       string `json:"target_id"`
-	Position       int64  `json:"position"`
-	LastKnownLabel string `json:"last_known_label"`
-	CreatedAt      string `json:"created_at"`
-	UpdatedAt      string `json:"updated_at"`
+	WorkspaceID         string `json:"workspace_id"`
+	TaskID              string `json:"task_id"`
+	Kind                string `json:"kind"`
+	TargetID            string `json:"target_id"`
+	Position            int64  `json:"position"`
+	LastKnownLabel      string `json:"last_known_label"`
+	MailMessageIDHeader string `json:"mail_message_id_header"`
+	MailAccountID       string `json:"mail_account_id"`
+	CreatedAt           string `json:"created_at"`
+	UpdatedAt           string `json:"updated_at"`
 }
 
 func (q *Queries) InsertTaskWaitingOn(ctx context.Context, arg InsertTaskWaitingOnParams) error {
@@ -123,6 +134,8 @@ func (q *Queries) InsertTaskWaitingOn(ctx context.Context, arg InsertTaskWaiting
 		arg.TargetID,
 		arg.Position,
 		arg.LastKnownLabel,
+		arg.MailMessageIDHeader,
+		arg.MailAccountID,
 		arg.CreatedAt,
 		arg.UpdatedAt,
 	)
@@ -249,7 +262,7 @@ func (q *Queries) ListTaskIDsWaitingOnTask(ctx context.Context, arg ListTaskIDsW
 }
 
 const listTaskWaitingOnByTask = `-- name: ListTaskWaitingOnByTask :many
-SELECT workspace_id, task_id, kind, target_id, position, last_known_label, created_at, updated_at
+SELECT workspace_id, task_id, kind, target_id, position, last_known_label, mail_message_id_header, mail_account_id, created_at, updated_at
 FROM task_waiting_on
 WHERE workspace_id = ? AND task_id = ?
 ORDER BY position ASC, created_at ASC, kind ASC, target_id ASC
@@ -276,6 +289,8 @@ func (q *Queries) ListTaskWaitingOnByTask(ctx context.Context, arg ListTaskWaiti
 			&i.TargetID,
 			&i.Position,
 			&i.LastKnownLabel,
+			&i.MailMessageIDHeader,
+			&i.MailAccountID,
 			&i.CreatedAt,
 			&i.UpdatedAt,
 		); err != nil {
@@ -293,7 +308,7 @@ func (q *Queries) ListTaskWaitingOnByTask(ctx context.Context, arg ListTaskWaiti
 }
 
 const listTaskWaitingOnByTaskIDs = `-- name: ListTaskWaitingOnByTaskIDs :many
-SELECT w.workspace_id, w.task_id, w.kind, w.target_id, w.position, w.last_known_label, w.created_at, w.updated_at
+SELECT w.workspace_id, w.task_id, w.kind, w.target_id, w.position, w.last_known_label, w.mail_message_id_header, w.mail_account_id, w.created_at, w.updated_at
 FROM task_waiting_on w
 WHERE w.workspace_id = ?1
   AND w.task_id IN (SELECT value FROM json_each(?2))
@@ -321,6 +336,8 @@ func (q *Queries) ListTaskWaitingOnByTaskIDs(ctx context.Context, arg ListTaskWa
 			&i.TargetID,
 			&i.Position,
 			&i.LastKnownLabel,
+			&i.MailMessageIDHeader,
+			&i.MailAccountID,
 			&i.CreatedAt,
 			&i.UpdatedAt,
 		); err != nil {
@@ -474,6 +491,246 @@ func (q *Queries) ListTasksWaitingOnContact(ctx context.Context, arg ListTasksWa
 			&i.UpdatedAt,
 			&i.RecurrenceAnchorDate,
 			&i.FollowTimezone,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listTasksWaitingOnEmail = `-- name: ListTasksWaitingOnEmail :many
+SELECT t.id, t.workspace_id, t.task_number, t.parent_id, t.column_id, t.previous_column_id, t.position, t.title, t.description, t.priority, t.due_date, t.due_time, t.scheduled_due_date, t.scheduled_due_time, t.start_date, t.recurrence_freq, t.recurrence_interval, t.recurrence_weekdays, t.show_days_before_due, t.return_date, t.reminder_kind, t.reminder_offset_minutes, t.reminder_time, t.follow_kind, t.follow_event_id, t.follow_event_uid, t.follow_contact_id, t.follow_show_days_before, t.follow_event_deleted, t.completed_at, t.archived_at, t.deleted_at, t.version, t.created_at, t.updated_at, t.recurrence_anchor_date, t.follow_timezone
+FROM tasks t
+WHERE t.workspace_id = ?1
+  AND t.archived_at IS NULL
+  AND t.deleted_at IS NULL
+  AND t.id IN (
+      SELECT w.task_id
+      FROM task_waiting_on w
+      WHERE w.workspace_id = ?1
+        AND w.kind = 'email'
+        AND w.target_id = ?2
+      UNION
+      SELECT w.task_id
+      FROM task_waiting_on w
+      WHERE w.workspace_id = ?1
+        AND w.kind = 'email'
+        AND w.mail_message_id_header <> ''
+        AND w.mail_message_id_header = ?3
+  )
+ORDER BY (t.completed_at IS NOT NULL) ASC, t.updated_at DESC, t.id ASC
+`
+
+type ListTasksWaitingOnEmailParams struct {
+	WorkspaceID         string `json:"workspace_id"`
+	TargetID            string `json:"target_id"`
+	MailMessageIDHeader string `json:"mail_message_id_header"`
+}
+
+func (q *Queries) ListTasksWaitingOnEmail(ctx context.Context, arg ListTasksWaitingOnEmailParams) ([]Task, error) {
+	rows, err := q.db.QueryContext(ctx, listTasksWaitingOnEmail, arg.WorkspaceID, arg.TargetID, arg.MailMessageIDHeader)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []Task{}
+	for rows.Next() {
+		var i Task
+		if err := rows.Scan(
+			&i.ID,
+			&i.WorkspaceID,
+			&i.TaskNumber,
+			&i.ParentID,
+			&i.ColumnID,
+			&i.PreviousColumnID,
+			&i.Position,
+			&i.Title,
+			&i.Description,
+			&i.Priority,
+			&i.DueDate,
+			&i.DueTime,
+			&i.ScheduledDueDate,
+			&i.ScheduledDueTime,
+			&i.StartDate,
+			&i.RecurrenceFreq,
+			&i.RecurrenceInterval,
+			&i.RecurrenceWeekdays,
+			&i.ShowDaysBeforeDue,
+			&i.ReturnDate,
+			&i.ReminderKind,
+			&i.ReminderOffsetMinutes,
+			&i.ReminderTime,
+			&i.FollowKind,
+			&i.FollowEventID,
+			&i.FollowEventUid,
+			&i.FollowContactID,
+			&i.FollowShowDaysBefore,
+			&i.FollowEventDeleted,
+			&i.CompletedAt,
+			&i.ArchivedAt,
+			&i.DeletedAt,
+			&i.Version,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+			&i.RecurrenceAnchorDate,
+			&i.FollowTimezone,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listWaitingMailMessagesByIDsInWorkspace = `-- name: ListWaitingMailMessagesByIDsInWorkspace :many
+SELECT m.id,
+       m.mail_account_id,
+       m.folder_id,
+       m.thread_id,
+       m.message_id_header,
+       m.subject,
+       m.from_name,
+       m.from_address,
+       m.sent_at,
+       m.received_at,
+       f.role AS folder_role
+FROM mail_messages m
+JOIN mail_folders f ON f.workspace_id = m.workspace_id AND f.id = m.folder_id
+WHERE m.workspace_id = ?1
+  AND m.id IN (SELECT value FROM json_each(?2))
+`
+
+type ListWaitingMailMessagesByIDsInWorkspaceParams struct {
+	WorkspaceID    string      `json:"workspace_id"`
+	MessageIdsJson interface{} `json:"message_ids_json"`
+}
+
+type ListWaitingMailMessagesByIDsInWorkspaceRow struct {
+	ID              string `json:"id"`
+	MailAccountID   string `json:"mail_account_id"`
+	FolderID        string `json:"folder_id"`
+	ThreadID        string `json:"thread_id"`
+	MessageIDHeader string `json:"message_id_header"`
+	Subject         string `json:"subject"`
+	FromName        string `json:"from_name"`
+	FromAddress     string `json:"from_address"`
+	SentAt          string `json:"sent_at"`
+	ReceivedAt      string `json:"received_at"`
+	FolderRole      string `json:"folder_role"`
+}
+
+func (q *Queries) ListWaitingMailMessagesByIDsInWorkspace(ctx context.Context, arg ListWaitingMailMessagesByIDsInWorkspaceParams) ([]ListWaitingMailMessagesByIDsInWorkspaceRow, error) {
+	rows, err := q.db.QueryContext(ctx, listWaitingMailMessagesByIDsInWorkspace, arg.WorkspaceID, arg.MessageIdsJson)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListWaitingMailMessagesByIDsInWorkspaceRow{}
+	for rows.Next() {
+		var i ListWaitingMailMessagesByIDsInWorkspaceRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.MailAccountID,
+			&i.FolderID,
+			&i.ThreadID,
+			&i.MessageIDHeader,
+			&i.Subject,
+			&i.FromName,
+			&i.FromAddress,
+			&i.SentAt,
+			&i.ReceivedAt,
+			&i.FolderRole,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listWaitingMailMessagesByMessageIDHeadersInWorkspace = `-- name: ListWaitingMailMessagesByMessageIDHeadersInWorkspace :many
+SELECT m.id,
+       m.mail_account_id,
+       m.folder_id,
+       m.thread_id,
+       m.message_id_header,
+       m.subject,
+       m.from_name,
+       m.from_address,
+       m.sent_at,
+       m.received_at,
+       f.role AS folder_role
+FROM mail_messages m
+JOIN mail_folders f ON f.workspace_id = m.workspace_id AND f.id = m.folder_id
+WHERE m.workspace_id = ?1
+  AND m.message_id_header <> ''
+  AND m.message_id_header IN (SELECT value FROM json_each(?2))
+ORDER BY
+    CASE WHEN f.role = 'trash' THEN 1 ELSE 0 END ASC,
+    CASE WHEN f.role = 'spam' THEN 1 ELSE 0 END ASC,
+    m.received_at DESC,
+    m.id DESC
+`
+
+type ListWaitingMailMessagesByMessageIDHeadersInWorkspaceParams struct {
+	WorkspaceID          string      `json:"workspace_id"`
+	MessageIDHeadersJson interface{} `json:"message_id_headers_json"`
+}
+
+type ListWaitingMailMessagesByMessageIDHeadersInWorkspaceRow struct {
+	ID              string `json:"id"`
+	MailAccountID   string `json:"mail_account_id"`
+	FolderID        string `json:"folder_id"`
+	ThreadID        string `json:"thread_id"`
+	MessageIDHeader string `json:"message_id_header"`
+	Subject         string `json:"subject"`
+	FromName        string `json:"from_name"`
+	FromAddress     string `json:"from_address"`
+	SentAt          string `json:"sent_at"`
+	ReceivedAt      string `json:"received_at"`
+	FolderRole      string `json:"folder_role"`
+}
+
+func (q *Queries) ListWaitingMailMessagesByMessageIDHeadersInWorkspace(ctx context.Context, arg ListWaitingMailMessagesByMessageIDHeadersInWorkspaceParams) ([]ListWaitingMailMessagesByMessageIDHeadersInWorkspaceRow, error) {
+	rows, err := q.db.QueryContext(ctx, listWaitingMailMessagesByMessageIDHeadersInWorkspace, arg.WorkspaceID, arg.MessageIDHeadersJson)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListWaitingMailMessagesByMessageIDHeadersInWorkspaceRow{}
+	for rows.Next() {
+		var i ListWaitingMailMessagesByMessageIDHeadersInWorkspaceRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.MailAccountID,
+			&i.FolderID,
+			&i.ThreadID,
+			&i.MessageIDHeader,
+			&i.Subject,
+			&i.FromName,
+			&i.FromAddress,
+			&i.SentAt,
+			&i.ReceivedAt,
+			&i.FolderRole,
 		); err != nil {
 			return nil, err
 		}

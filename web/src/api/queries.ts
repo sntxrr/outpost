@@ -44,6 +44,12 @@ export function useCapabilities(userID: string) {
   return useQuery(capabilitiesQuery(userID));
 }
 
+export function useExternalLookupsAllowed(userID: string): boolean {
+  const { data: capabilities } = useCapabilities(userID);
+  const { data: prefs } = useQuery(preferencesQuery(userID));
+  return capabilities?.features.external_lookups !== false && prefs?.external_lookups_enabled !== false;
+}
+
 export async function endSession(queryClient: QueryClient, signedOutUserID: string) {
   const authQuery = { queryKey: profileQuery.queryKey };
   await queryClient.cancelQueries(authQuery);

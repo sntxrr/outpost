@@ -1513,6 +1513,115 @@ func TestSQLMigrationBackfills(t *testing.T) {
 	}
 	_ = s.Close()
 
+	// -------------------------------------------------------------------------
+	// 33. task_waiting_on_email: rebuilds task_waiting_on allowing 'email' kind
+	//     and adding mail_message_id_header / mail_account_id fallback columns
+	//     while preserving existing rows, indexes, and ON DELETE CASCADE FKs.
+	// -------------------------------------------------------------------------
+	s = migrateBefore("task_waiting_on_email")
+	mustExec(s, `INSERT INTO tasks (id, workspace_id, task_number, column_id, position, title, description, created_at, updated_at) VALUES
+		('tsk_wait_cascade', ?, 2, ?, 'a1', 'Cascade task', '', ?, ?)`, wsID, firstColID, now, now)
+	mustExec(s, `INSERT INTO task_waiting_on (workspace_id, task_id, kind, target_id, position, last_known_label, created_at, updated_at) VALUES
+		(?, 'tsk_1', 'task', 'tsk_wait_cascade', 0, 'Cascade task', ?, ?),
+		(?, 'tsk_1', 'contact', 'cnt_CARD1', 1, 'Grace Hopper', ?, ?),
+		(?, 'tsk_1', 'tag', 'finance/q4', 2, 'finance/q4', ?, ?),
+		(?, 'tsk_1', 'text', 'Wire transfer', 3, 'Wire transfer', ?, ?),
+		(?, 'tsk_wait_cascade', 'text', 'Cascade check', 0, 'Cascade check', ?, ?)`,
+		wsID, now, now,
+		wsID, now, now,
+		wsID, now, now,
+		wsID, now, now,
+		wsID, now, now,
+	)
+	// Pre-migration schema rejects kind = 'email'.
+	if _, err := s.Writer().ExecContext(ctx,
+		`INSERT INTO task_waiting_on (workspace_id, task_id, kind, target_id, position, last_known_label, created_at, updated_at)
+		 VALUES (?, 'tsk_1', 'email', 'msg_1', 4, 'Quarterly Budget', ?, ?)`,
+		wsID, now, now,
+	); err == nil {
+		t.Fatal("expected pre-migration task_waiting_on to reject kind = 'email'")
+	}
+	_ = s.Close()
+
+	s = migrateThrough("task_waiting_on_email")
+	// Existing rows survive intact with empty fallback columns.
+	type waitRow struct {
+		kind, targetID, label, msgID, acctID string
+		pos                                  int64
+	}
+	wRows, err := s.Reader().QueryContext(ctx,
+		`SELECT kind, target_id, position, last_known_label, mail_message_id_header, mail_account_id
+		 FROM task_waiting_on
+		 WHERE workspace_id = ? AND task_id = 'tsk_1'
+		 ORDER BY position ASC`, wsID)
+	if err != nil {
+		t.Fatalf("query migrated task_waiting_on: %v", err)
+	}
+	var gotWait []waitRow
+	for wRows.Next() {
+		var r waitRow
+		if err := wRows.Scan(&r.kind, &r.targetID, &r.pos, &r.label, &r.msgID, &r.acctID); err != nil {
+			t.Fatal(err)
+		}
+		gotWait = append(gotWait, r)
+	}
+	_ = wRows.Close()
+	wantWait := []waitRow{
+		{kind: "task", targetID: "tsk_wait_cascade", pos: 0, label: "Cascade task"},
+		{kind: "contact", targetID: "cnt_CARD1", pos: 1, label: "Grace Hopper"},
+		{kind: "tag", targetID: "finance/q4", pos: 2, label: "finance/q4"},
+		{kind: "text", targetID: "Wire transfer", pos: 3, label: "Wire transfer"},
+	}
+	if len(gotWait) != len(wantWait) {
+		t.Fatalf("task_waiting_on_email preserved rows = %+v, want %+v", gotWait, wantWait)
+	}
+	for i := range wantWait {
+		if gotWait[i] != wantWait[i] {
+			t.Fatalf("task_waiting_on_email row[%d] = %+v, want %+v", i, gotWait[i], wantWait[i])
+		}
+	}
+	// Post-migration schema accepts 'email' with fallback columns and still rejects unknown kinds.
+	mustExec(s, `INSERT INTO task_waiting_on (workspace_id, task_id, kind, target_id, position, last_known_label, mail_message_id_header, mail_account_id, created_at, updated_at)
+		VALUES (?, 'tsk_1', 'email', 'msg_1', 4, 'Quarterly Budget', 'm1@example.test', 'mac_a', ?, ?),
+		       (?, 'tsk_wait_cascade', 'email', 'msg_1', 1, 'Quarterly Budget', 'm1@example.test', 'mac_a', ?, ?)`,
+		wsID, now, now, wsID, now, now)
+	if _, err := s.Writer().ExecContext(ctx,
+		`INSERT INTO task_waiting_on (workspace_id, task_id, kind, target_id, position, last_known_label, created_at, updated_at)
+		 VALUES (?, 'tsk_1', 'bogus', 'x', 5, 'x', ?, ?)`,
+		wsID, now, now,
+	); err == nil {
+		t.Fatal("expected post-migration task_waiting_on to reject unknown kind 'bogus'")
+	}
+	// Verify all three indexes exist after rebuild.
+	for _, idxName := range []string{
+		"idx_task_waiting_on_workspace_task",
+		"idx_task_waiting_on_workspace_target",
+		"idx_task_waiting_on_workspace_message_id",
+	} {
+		var found int
+		if err := s.Reader().QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?`, idxName,
+		).Scan(&found); err != nil || found != 1 {
+			t.Fatalf("task_waiting_on_email missing index %q (count=%d, err=%v)", idxName, found, err)
+		}
+	}
+	// Verify ON DELETE CASCADE on task_id still fires cleanly after rebuild.
+	mustExec(s, `DELETE FROM tasks WHERE id = 'tsk_wait_cascade'`)
+	var cascadeLeft int
+	if err := s.Reader().QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM task_waiting_on WHERE task_id = 'tsk_wait_cascade'`,
+	).Scan(&cascadeLeft); err != nil || cascadeLeft != 0 {
+		t.Fatalf("task_waiting_on_email post-rebuild task cascade count = (%d, %v), want 0", cascadeLeft, err)
+	}
+	// Verify tsk_1's rows (including the new 'email' row) remain intact.
+	var tsk1WaitCount int
+	if err := s.Reader().QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM task_waiting_on WHERE task_id = 'tsk_1'`,
+	).Scan(&tsk1WaitCount); err != nil || tsk1WaitCount != 5 {
+		t.Fatalf("task_waiting_on_email tsk_1 row count = (%d, %v), want 5", tsk1WaitCount, err)
+	}
+	_ = s.Close()
+
 	// Finish walking to HEAD so we also prove the mutated database upgrades cleanly all the way to latest.
 	s = migrateUpTo(len(allMigs))
 	if _, err := filepath.Glob(filepath.Join(s.PreMigrationBackupDir(), "outpost-pre-migration-*.db")); err != nil {

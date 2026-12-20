@@ -132,6 +132,7 @@ export async function openMobileStorage(
     filesystem.ensureDir(layout.automaticCacheDir),
     filesystem.ensureDir(layout.availableOfflineDir),
     filesystem.ensureDir(layout.pendingUploadsDir),
+    filesystem.ensureDir(layout.tusStagingDir),
     filesystem.ensureDir(layout.handoffDir),
   ]);
 

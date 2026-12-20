@@ -705,6 +705,8 @@
   .calendar-attendee-suggestions { @apply grid max-h-56 gap-0.5 overflow-y-auto rounded-md p-1; border: 1px solid var(--border-hairline); }
   .calendar-attendee-suggestions:empty { display: none; }
   .calendar-attendee-suggestion { @apply grid min-w-0 cursor-pointer gap-0.5 rounded px-2 py-1.5; overflow-wrap: anywhere; }
+  .calendar-attendee-suggestion-row { @apply flex min-w-0 items-center gap-2.5; }
+  .calendar-attendee-suggestion-text { @apply grid min-w-0 flex-1 gap-0.5; }
   .calendar-attendee-suggestion[data-highlighted] {
     background: var(--selection-bg);
     outline: 1px solid var(--accent-text);

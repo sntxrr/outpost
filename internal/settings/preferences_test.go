@@ -1582,3 +1582,101 @@ func TestMailSwipePreferences(t *testing.T) {
 		t.Fatalf("legacy fallback swipe = (%q, %q), want (archive, toggle_read)", legacyPrefs.MailSwipeLeft, legacyPrefs.MailSwipeRight)
 	}
 }
+
+func TestExternalLookupsEnabledPreferenceDefaultPatchAndDeltaSync(t *testing.T) {
+	t.Parallel()
+
+	env := newPrefTestEnv(t)
+	ctx := t.Context()
+	alice := env.createWorkspace(t, "alice-ext")
+
+	// Fresh workspace defaults to true.
+	initial, err := env.svc.Preferences(ctx, alice.WorkspaceID)
+	if err != nil {
+		t.Fatalf("Preferences(initial): %v", err)
+	}
+	if !initial.ExternalLookupsEnabled {
+		t.Fatal("default ExternalLookupsEnabled = false, want true")
+	}
+
+	// Patching to false persists, rotates ETag, advances LatestSeq, and records a delta-sync row.
+	disabled := false
+	updated, err := env.svc.UpdatePreferences(ctx, alice, initial.ETag, PreferencePatch{
+		ExternalLookupsEnabled: &disabled,
+	}, nil)
+	if err != nil {
+		t.Fatalf("UpdatePreferences(false): %v", err)
+	}
+	if updated.ExternalLookupsEnabled {
+		t.Fatal("updated ExternalLookupsEnabled = true, want false")
+	}
+	if updated.ETag == initial.ETag {
+		t.Fatalf("ETag did not change: %q", updated.ETag)
+	}
+	if updated.LatestSeq <= initial.LatestSeq {
+		t.Fatalf("LatestSeq = %d, want > %d", updated.LatestSeq, initial.LatestSeq)
+	}
+
+	reloaded, err := env.svc.Preferences(ctx, alice.WorkspaceID)
+	if err != nil {
+		t.Fatalf("Preferences(reloaded): %v", err)
+	}
+	if reloaded.ExternalLookupsEnabled || reloaded.ETag != updated.ETag || reloaded.LatestSeq != updated.LatestSeq {
+		t.Fatalf("reloaded = (ext=%v etag=%q seq=%d), want (false, %q, %d)",
+			reloaded.ExternalLookupsEnabled, reloaded.ETag, reloaded.LatestSeq, updated.ETag, updated.LatestSeq)
+	}
+
+	var pillar, resType, resID, etag string
+	if err := env.store.Reader().QueryRowContext(ctx,
+		`SELECT pillar, resource_type, resource_id, etag FROM workspace_changes WHERE workspace_id = ? AND seq = ?`,
+		alice.WorkspaceID, updated.LatestSeq,
+	).Scan(&pillar, &resType, &resID, &etag); err != nil {
+		t.Fatalf("query workspace_changes: %v", err)
+	}
+	if pillar != "settings" || resType != "preferences" || resID != alice.UserID || etag != updated.ETag {
+		t.Fatalf("workspace_changes row = (%q, %q, %q, %q), want (settings, preferences, %q, %q)",
+			pillar, resType, resID, etag, alice.UserID, updated.ETag)
+	}
+
+	// Patching an unrelated field keeps external_lookups_enabled=false.
+	cobalt := "cobalt"
+	afterTheme, err := env.svc.UpdatePreferences(ctx, alice, updated.ETag, PreferencePatch{
+		Theme: &cobalt,
+	}, nil)
+	if err != nil {
+		t.Fatalf("UpdatePreferences(theme): %v", err)
+	}
+	if afterTheme.ExternalLookupsEnabled || afterTheme.Theme != "cobalt" {
+		t.Fatalf("afterTheme = (ext=%v theme=%q), want (false, cobalt)", afterTheme.ExternalLookupsEnabled, afterTheme.Theme)
+	}
+
+	// Stale If-Match returns PreferenceConflict without mutating state.
+	enabled := true
+	var conflict *PreferenceConflict
+	if _, err := env.svc.UpdatePreferences(ctx, alice, initial.ETag, PreferencePatch{
+		ExternalLookupsEnabled: &enabled,
+	}, nil); !errors.As(err, &conflict) {
+		t.Fatalf("stale If-Match err = %v, want *PreferenceConflict", err)
+	}
+
+	// Re-enabling with current ETag succeeds and advances LatestSeq again.
+	reEnabled, err := env.svc.UpdatePreferences(ctx, alice, afterTheme.ETag, PreferencePatch{
+		ExternalLookupsEnabled: &enabled,
+	}, nil)
+	if err != nil {
+		t.Fatalf("UpdatePreferences(true): %v", err)
+	}
+	if !reEnabled.ExternalLookupsEnabled || reEnabled.LatestSeq <= afterTheme.LatestSeq {
+		t.Fatalf("reEnabled = (ext=%v seq=%d), want (true, >%d)", reEnabled.ExternalLookupsEnabled, reEnabled.LatestSeq, afterTheme.LatestSeq)
+	}
+
+	// Legacy stored document without external_lookups_enabled defaults to true.
+	env.saveRawPreferences(t, alice.WorkspaceID, `{"theme":"stone"}`, 42)
+	legacy, err := env.svc.Preferences(ctx, alice.WorkspaceID)
+	if err != nil {
+		t.Fatalf("Preferences(legacy): %v", err)
+	}
+	if !legacy.ExternalLookupsEnabled {
+		t.Fatal("legacy ExternalLookupsEnabled = false, want true")
+	}
+}

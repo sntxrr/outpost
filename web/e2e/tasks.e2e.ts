@@ -1,4 +1,4 @@
-import { admin, expect, post, setPreferences, test } from './instance';
+import { admin, connectLocalBridgeMailAccount, expect, post, setPreferences, test } from './instance';
 
 test.use({ preSeedAdmin: true });
 
@@ -869,4 +869,123 @@ test('Landscape touch phone (844x390) uses phone look in Tasks with bar navigati
   } finally {
     await context.close();
   }
+});
+
+const SQUARE_PNG_DATA_URI =
+  'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+
+test('Tasks Waiting On supports email tab, mail search, click-through to Mail, and Contact photos with initials and load-error fallback', async ({
+  page,
+  context,
+  origin,
+  fakeMail,
+}) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await post(context, origin, '/auth/setup', admin);
+
+  await fakeMail.deliverMessage({
+    from: 'Dana Rivera <dana@example.test>',
+    to: [fakeMail.username],
+    subject: 'Re: Vendor contract review',
+    body: 'Attached are our final redlines for the vendor contract.',
+    headers: { 'Message-ID': '<vendor-contract-1143@example.test>' },
+    date: '2026-12-10T14:30:00Z',
+  });
+  await connectLocalBridgeMailAccount(context, origin, fakeMail, { name: 'Personal', color: '#3b82f6' });
+
+  await page.goto('/mail');
+  await expect(page.getByText('Re: Vendor contract review')).toBeVisible();
+
+  let msgID = '';
+  await expect
+    .poll(async () => {
+      const res = await context.request.get(`${origin}/api/v1/search?q=Vendor&kinds=email`);
+      if (!res.ok()) return '';
+      const body = (await res.json()) as { mail?: { id: string }[] };
+      msgID = body.mail?.[0]?.id ?? '';
+      return msgID;
+    })
+    .not.toBe('');
+
+  const booksRes = await context.request.get(`${origin}/api/v1/address-books`);
+  await expect(booksRes).toBeOK();
+  const bookID = ((await booksRes.json()) as { items: { id: string }[] }).items[0]!.id;
+
+  const dana = await post<{ id: string }>(context, origin, `/address-books/${bookID}/contacts`, {
+    first_name: 'Dana',
+    last_name: 'Rivera',
+    photo: SQUARE_PNG_DATA_URI,
+    details: [{ kind: 'EMAIL', line: -1, label: 'Work', value: 'dana@example.test' }],
+  });
+  const brokenPhotoContact = await post<{ id: string }>(context, origin, `/address-books/${bookID}/contacts`, {
+    first_name: 'Sam',
+    last_name: 'Patel',
+    photo: SQUARE_PNG_DATA_URI,
+    details: [{ kind: 'EMAIL', line: -1, label: 'Work', value: 'sam@example.test' }],
+  });
+  const alex = await post<{ id: string }>(context, origin, `/address-books/${bookID}/contacts`, {
+    first_name: 'Alex',
+    last_name: 'Morgan',
+    details: [{ kind: 'EMAIL', line: -1, label: 'Work', value: 'alex@example.test' }],
+  });
+
+  // Simulate a broken photo response for Sam Patel so onError fallback to initials is verified in Chromium.
+  const brokenPhotoURL = (url: URL) => url.pathname === `/api/v1/contacts/${brokenPhotoContact.id}/photo`;
+  await page.route(brokenPhotoURL, (route) => route.fulfill({ status: 404, body: '' }));
+
+  const task = await post<{ id: string; ref: string }>(context, origin, '/tasks', {
+    title: 'Finalize vendor rollout',
+  });
+
+  await page.goto(`/tasks/${task.ref}`);
+  const dialog = page.getByTestId('task-dialog');
+  await expect(dialog).toBeVisible();
+
+  const waitingInput = dialog.getByTestId('task-waiting-input');
+  await waitingInput.focus();
+
+  // Contact search inside Waiting On renders real Contact photo when photo_url is present,
+  // falls back to colored initials when a photo fails to load, and renders initials when absent.
+  await dialog.getByTestId('task-waiting-tab-contact').click();
+  await waitingInput.fill('Dana');
+  const danaOption = dialog.getByTestId(`task-waiting-option-contact-${dana.id}`);
+  await expect(danaOption).toBeVisible();
+  const danaImg = danaOption.locator('img');
+  await expect(danaImg).toHaveAttribute('src', `/api/v1/contacts/${dana.id}/photo?v=1`);
+  await expect.poll(() => danaImg.evaluate((el: HTMLImageElement) => el.complete && el.naturalWidth > 0)).toBe(true);
+
+  await waitingInput.fill('Sam');
+  const samOption = dialog.getByTestId(`task-waiting-option-contact-${brokenPhotoContact.id}`);
+  await expect(samOption).toBeVisible();
+  await expect(samOption.locator('[data-avatar-source="initials"]')).toHaveText('SP');
+  await expect(samOption.locator('img')).toHaveCount(0);
+
+  await waitingInput.fill('Alex');
+  const alexOption = dialog.getByTestId(`task-waiting-option-contact-${alex.id}`);
+  await expect(alexOption).toBeVisible();
+  await expect(alexOption.locator('[data-avatar-source="initials"]')).toHaveText('AM');
+
+  // Switch to Email tab, search, and add the email as a Waiting On blocker.
+  await dialog.getByTestId('task-waiting-tab-email').click();
+  await waitingInput.fill('Vendor');
+  const emailOption = dialog.getByTestId(`task-waiting-option-email-${msgID}`);
+  await expect(emailOption).toBeVisible();
+  await expect(emailOption).toContainText('Re: Vendor contract review');
+  await emailOption.click();
+
+  const emailChip = dialog.getByTestId(`task-waiting-chip-email-${msgID}`);
+  await expect(emailChip).toBeVisible();
+  await expect(emailChip).toContainText('Re: Vendor contract review');
+
+  // Close the Task dialog and verify the Board Card shows the Waiting On email line.
+  await dialog.getByTestId('task-dialog-close').click();
+  await expect(dialog).toBeHidden();
+  await expect(page.getByTestId(`task-waiting-${task.ref}`)).toContainText('Re: Vendor contract review');
+
+  // Reopen the Task dialog and click the email chip to navigate straight to the message in Mail.
+  await page.getByTestId(`task-card-${task.ref}`).dblclick();
+  await expect(dialog).toBeVisible();
+  await dialog.getByTestId(`task-waiting-open-email-${msgID}`).click();
+  await expect(page).toHaveURL(/\/mail/);
+  await expect(page.getByTestId('mail-message-body')).toContainText('Attached are our final redlines for the vendor contract.');
 });

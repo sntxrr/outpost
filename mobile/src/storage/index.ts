@@ -48,6 +48,33 @@ export {
   type UpsertPendingMailDraftLinkInput,
 } from './durable-staging';
 export {
+  ACTIVE_DOWNLOAD_JOB_STATUSES,
+  createDurableAvailableOfflineStore,
+  type AvailableOfflineFile,
+  type AvailableOfflineFileSyncStatus,
+  type AvailableOfflineItemKind,
+  type AvailableOfflineMark,
+  type CreateDurableAvailableOfflineStoreOptions,
+  type DownloadJob,
+  type DownloadJobStatus,
+  type DurableAvailableOfflineStore,
+  type EnqueueDownloadJobInput,
+  type RemoveAvailableOfflineMarkResult,
+  type UpdateDownloadJobPatch,
+  type UpsertAvailableOfflineFileInput,
+  type UpsertAvailableOfflineMarkInput,
+} from './available-offline-store';
+export {
+  createDurableNotesStagingStore,
+  type CreateDurableNotesStagingStoreOptions,
+  type DurableNotesStagingStore,
+  type NoteConflictSnapshot,
+  type NoteConflictTargetKind,
+  type PendingNoteLink,
+  type SaveNoteConflictInput,
+  type UpsertPendingNoteLinkInput,
+} from './durable-notes-staging';
+export {
   createDurableWave2StagingStore,
   type CreateDurableWave2StagingStoreOptions,
   type DurableWave2StagingStore,

@@ -1,27 +1,14 @@
-import { UserRound } from 'lucide-react';
 import { useEffect, useId, useLayoutEffect, useRef, useState, type CSSProperties } from 'react';
+import { ContactAvatar } from '../components/ui/contact-avatar';
 import { PHONE_OVERLAY_CLASSES, usePhoneNativeDialog } from '../components/ui/use-phone-native-dialog';
 import './contacts.css';
+
+export { ContactAvatar };
 
 const cropSize = 384;
 const invalidPhoto = 'Choose a valid JPEG or PNG image.';
 const maxSourceBytes = 10 * 1024 * 1024;
 const pngSignature = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
-
-export function ContactAvatar({ src, size, label, initials, style }: {
-  src?: string; size: number; label?: string; initials?: string; style?: CSSProperties;
-}) {
-  const [failed, setFailed] = useState('');
-  const photo = src && failed !== src;
-  return (
-    <span className="contact-avatar" data-initials={!photo && initials ? '' : undefined}
-      style={{ ...style, inlineSize: size, blockSize: size, fontSize: size * .4 }}>
-      {photo
-        ? <img key={src} src={src} alt={label ?? ''} width={size} height={size} draggable={false} onError={() => setFailed(src)} />
-        : initials ? <span aria-hidden="true">{initials}</span> : <UserRound size={size / 2} aria-hidden="true" />}
-    </span>
-  );
-}
 
 // ContactPhotoEditor shows the avatar; clicking it picks a photo when the
 // Address Book takes photos.

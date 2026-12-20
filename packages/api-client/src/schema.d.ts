@@ -2187,6 +2187,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/drive/items/{id}/summary": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Count everything inside a Drive folder
+         * @description Returns live recursive file and folder counts and total file bytes for a folder, from the Drive index. Trash is never counted; hidden files and tool folders count only with show_hidden.
+         */
+        get: operations["getDriveFolderSummary"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/drive/items/{id}/tags": {
         parameters: {
             query?: never;
@@ -4721,6 +4741,26 @@ export interface paths {
         put?: never;
         /** Create a Markdown note in the Workspace Notes tree */
         post: operations["createNote"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/notes/batch": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Read the full content of several Markdown notes
+         * @description Returns notes in request order with their content, pin state, title, tags and headings. A response carries at most 8 MiB of note content: notes past that budget are listed in truncated_ids to request again. The first note returned is always whole, up to the 10 MiB note limit, so each request makes progress. IDs that are not readable Markdown notes in this Workspace are listed in missing_ids.
+         */
+        post: operations["getNotesBatch"];
         delete?: never;
         options?: never;
         head?: never;
@@ -7739,6 +7779,8 @@ export interface components {
             name_highlight: components["schemas"]["HighlightedText"];
             /** @description The Contact's company, or empty, so a hit can show it as the Contact list does. */
             organization: string;
+            /** @description Same-origin URL of the Contact's embedded photo. Omitted when the Contact has no supported photo or the match came from Trash. */
+            photo_url?: string;
             snippet?: components["schemas"]["HighlightedText"];
             /** @description True when this match came from Contacts Trash (via in:trash). */
             trashed?: boolean;
@@ -8221,7 +8263,7 @@ export interface components {
             tags?: string[] | null;
             /** @description Plain-text task title. */
             title: string;
-            /** @description Optional Waiting On blockers (task, contact, tag, or text) to attach to the new Task. */
+            /** @description Optional Waiting On blockers (task, contact, tag, text, or email) to attach to the new Task. */
             waiting_on?: components["schemas"]["TaskWaitingOnInput"][] | null;
         };
         CreateWikilinkInputBody: {
@@ -8694,6 +8736,8 @@ export interface components {
             dav: boolean;
             drive: boolean;
             drive_write: boolean;
+            /** @description True when optional external lookups and handoffs (such as opening Calendar event locations in Maps) are allowed on this Instance. */
+            external_lookups: boolean;
             /** @description True when Email, including Email search, is available. */
             mail: boolean;
             previews: boolean;
@@ -8736,6 +8780,23 @@ export interface components {
              */
             role: "sent" | "drafts" | "archive" | "trash" | "spam" | "snoozed";
         };
+        FolderSummary: {
+            /**
+             * Format: int64
+             * @description Files anywhere inside the folder.
+             */
+            file_count: number;
+            /**
+             * Format: int64
+             * @description Folders anywhere inside the folder, not counting the folder itself.
+             */
+            folder_count: number;
+            /**
+             * Format: int64
+             * @description Total size in bytes of those files, as currently indexed.
+             */
+            total_bytes: number;
+        };
         GeneralSetting: {
             key: string;
             locked: boolean;
@@ -8745,6 +8806,10 @@ export interface components {
             value: unknown;
         };
         GeneralSettingsPatch: {
+            /** @description One-click opt-out: when true, disables optional external calls Instance-wide (external_lookups_enabled, mail_dkim_dns_verification, and web_push_enabled) in one atomic update. False is ignored; use the individual settings to turn them back on. */
+            disable_optional_external_calls?: boolean;
+            /** @description Allow optional external lookups and handoffs across clients (such as opening Calendar event locations in Maps). */
+            external_lookups_enabled?: boolean;
             instance_name?: string;
             /** @description Verify DKIM signatures directly via DNS when a Mail Account's receiving server does not write a recognized Authentication-Results header, and use those checks to learn the account's inbound mail filter. */
             mail_dkim_dns_verification?: boolean;
@@ -11268,6 +11333,50 @@ export interface components {
             /** @description Shortest unambiguous wikilink target for an item ID, if it can be represented in wiki syntax. */
             wiki_target?: string;
         };
+        NoteBatch: {
+            /** @description Requested notes in request order, each with its full content. */
+            items: components["schemas"]["NoteBatchItem"][];
+            /** @description Requested IDs that are not readable Markdown notes in this Workspace: unknown, trashed, not Markdown, not valid UTF-8, or larger than the 10 MiB note limit. */
+            missing_ids: string[];
+            /** @description Requested IDs left out of this response by the 8 MiB byte budget, or because the note changed while it was read. Request them again. */
+            truncated_ids: string[];
+        };
+        NoteBatchInputBody: {
+            /** @description Note IDs to read, in the order to return them. Duplicates are read once. */
+            item_ids: string[];
+        };
+        NoteBatchItem: {
+            /** @description Exact UTF-8 Markdown document bytes. */
+            content: string;
+            /** @description Current strong ETag from live storage. */
+            etag: string;
+            /** @description Markdown headings parsed from content, in document order. */
+            headings: components["schemas"]["Heading"][];
+            /** @description Shared Drive/Notes item ID. */
+            id: string;
+            /** @description True when the Markdown file belongs to a registered Note Folder. */
+            in_note_folder: boolean;
+            /** Format: date-time */
+            modified_at: string;
+            /** @description Filename including the .md extension. */
+            name: string;
+            /** @description Owning registered Note Folder ID, if inside one. */
+            note_folder_id?: string;
+            /** @description Immediate parent folder ID. */
+            parent_id?: string;
+            /** @description Workspace-relative item path. */
+            path: string;
+            /** @description True when the note is pinned in Notes. */
+            pinned: boolean;
+            /** @description Path relative to the owning Note Folder. */
+            rel_path?: string;
+            /** Format: int64 */
+            size_bytes: number;
+            /** @description Normalized explicit tags without a leading hash, parsed from content. */
+            tags: string[];
+            /** @description YAML title when provided, otherwise the filename without its .md extension. */
+            title: string;
+        };
         NoteDocument: {
             /** @description Exact UTF-8 Markdown document bytes. */
             content: string;
@@ -11852,6 +11961,8 @@ export interface components {
             drive_layout?: "list" | "grid";
             /** @enum {string} */
             drive_root_layout?: "default" | "list" | "grid";
+            /** @description Allow optional external lookups and handoffs (such as opening Calendar event locations in Maps). */
+            external_lookups_enabled?: boolean;
             /**
              * @description Deprecated synced alias for badge_mode.
              * @enum {string}
@@ -11993,6 +12104,8 @@ export interface components {
              */
             drive_root_layout: "default" | "list" | "grid";
             etag: string;
+            /** @description Allow optional external lookups and handoffs (such as opening Calendar event locations in Maps). */
+            external_lookups_enabled: boolean;
             /**
              * @description Deprecated synced alias for badge_mode.
              * @enum {string}
@@ -14340,32 +14453,38 @@ export interface components {
         };
         TaskWaitingOnInput: {
             /**
-             * @description Blocker kind (task, contact, tag, or text).
+             * @description Blocker kind (task, contact, tag, text, or email).
              * @enum {string}
              */
-            kind: "task" | "contact" | "tag" | "text";
+            kind: "task" | "contact" | "tag" | "text" | "email";
             /** @description Optional plain-text blocker label when kind is text (or tag path when target_id is omitted). */
             label?: string;
-            /** @description Target identifier: tsk_ or T- ref (task), cnt_ ID (contact), tag path (tag), or plain text (text; falls back to label if omitted). */
+            /** @description Target identifier: tsk_ or T- ref (task), cnt_ ID (contact), msg_ ID (email), tag path (tag), or plain text (text; falls back to label if omitted). */
             target_id?: string;
         };
         TaskWaitingOnResource: {
+            /** @description Resolved or stored Mail Account ID (email blockers). */
+            account_id?: string;
+            /** @description Resolved Mail Folder ID for navigation (live email blockers). */
+            folder_id?: string;
             /**
-             * @description Blocker kind (task, contact, tag, or text).
+             * @description Blocker kind (task, contact, tag, text, or email when task_waiting_on_email is advertised).
              * @enum {string}
              */
             kind: "task" | "contact" | "tag" | "text";
-            /** @description Display label (live title/name/tag/text, or last-known snapshot when deleted). */
+            /** @description Display label (live title/name/subject/tag/text, or last-known snapshot when deleted). */
             label: string;
             /**
-             * @description Live resolution status: live, or deleted when a blocking Task is in Trash/purged or a Contact was deleted.
+             * @description Live resolution status: live, or deleted when a blocking Task is in Trash/purged, a Contact was deleted, or a blocking Email is in Trash/deleted.
              * @enum {string}
              */
             status: "live" | "deleted";
-            /** @description Canonical target identifier (tsk_ ID, cnt_ ID, normalized tag path, or plain text). */
+            /** @description Canonical target identifier (tsk_ ID, cnt_ ID, msg_ ID, normalized tag path, or plain text). */
             target_id: string;
             /** @description Formatted T- reference when kind is task. */
             task_ref?: string;
+            /** @description Resolved email conversation/thread ID for navigation (live email blockers). */
+            thread_id?: string;
         };
         TestMailAccountInputBody: {
             /** @description IMAP server hostname or loopback address. */
@@ -27255,6 +27374,69 @@ export interface operations {
                 headers: {
                     /** @description Seconds until the next attempt when the queue is full or Drive is indexing. */
                     "Retry-After"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    getDriveFolderSummary: {
+        parameters: {
+            query?: {
+                /** @description Count discovered dotfiles and tool folders, and allow a folder shown only when hidden files are included. Internal Trash and transient files are always excluded. */
+                show_hidden?: boolean;
+            };
+            header?: never;
+            path: {
+                /** @description Type-prefixed Drive folder ID. */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    "Cache-Control"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FolderSummary"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
                     [name: string]: unknown;
                 };
                 content: {
@@ -43741,6 +43923,7 @@ export interface operations {
             200: {
                 headers: {
                     "Cache-Control"?: string;
+                    "X-Outpost-Latest-Seq"?: string;
                     [name: string]: unknown;
                 };
                 content: {
@@ -43837,6 +44020,59 @@ export interface operations {
                 };
                 content: {
                     "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    getNotesBatch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["NoteBatchInputBody"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    "Cache-Control"?: string;
+                    "X-Outpost-Latest-Seq"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NoteBatch"];
                 };
             };
             /** @description Unprocessable Entity */

@@ -271,6 +271,54 @@ describe('Crash-resilient terminal device wipe (#1047 / ADR-0036)', () => {
     }
   });
 
+  it('removes Available Offline files, automatic cache, upload and tus staging, and native transfer staging on revocation (#1140)', async () => {
+    const temp = await createTempRoots();
+    const driver = createNodeSqliteDriver();
+    const filesystem = createNodeStorageFilesystem();
+    try {
+      const coordinator = createTestWipeCoordinator();
+      const storage = await openMobileStorage({
+        roots: temp.roots,
+        scope: { instanceUrl: 'https://outpost.example.test', userId: 'usr_revoked' },
+        driver,
+        filesystem,
+      });
+      // Native background-transfer staging lives outside every Outpost namespace.
+      const nativeStagingDir = path.join(temp.dir, 'os-temp', 'outpost-transfers');
+      await filesystem.ensureDir(nativeStagingDir);
+      const files = [
+        path.join(storage.layout.automaticCacheDir, 'thumb.webp'),
+        path.join(storage.layout.availableOfflineDir, 'itm_1', 'manual.pdf'),
+        path.join(storage.layout.pendingUploadsDir, 'photo.heic'),
+        path.join(storage.layout.tusStagingDir, 'upl_1.part'),
+        path.join(nativeStagingDir, 'upl_1.chunk'),
+      ];
+      for (const file of files) {
+        await filesystem.ensureDir(path.dirname(file));
+        await writeFile(file, 'user-bytes');
+      }
+
+      const unregister = registerDeviceWipeParticipants({
+        wipeCoordinator: coordinator,
+        roots: temp.roots,
+        filesystem,
+        getActiveStorage: () => storage,
+        getTransferStagingDirs: () => [nativeStagingDir],
+      });
+
+      await coordinator.triggerWipe({ reason: 'auth_revoked' });
+
+      for (const file of files) {
+        expect(await filesystem.exists(file)).toBe(false);
+      }
+      expect(await filesystem.exists(storage.layout.tusStagingDir)).toBe(false);
+      expect(await filesystem.exists(nativeStagingDir)).toBe(false);
+      unregister();
+    } finally {
+      await temp.cleanup();
+    }
+  });
+
   it('resumes an incomplete durable wipe-in-progress marker on startup before signed-in UI mounts', async () => {
     const temp = await createTempRoots();
     const driver = createNodeSqliteDriver();

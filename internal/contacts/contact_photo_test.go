@@ -197,3 +197,49 @@ func TestContactPhotoRoundTrip(t *testing.T) {
 		})
 	}
 }
+
+func TestContactSearchHitPhotoURL(t *testing.T) {
+	t.Parallel()
+	f := newSingleUserContactsFixture(t)
+	headers := apiclient.SameOriginHeaders(f.TI)
+	resp, body := apiclient.DoJSON(t, f.TI, "POST", addressBooksPath, map[string]string{"name": "Photos"}, f.AliceCookie, headers)
+	apiclient.AssertStatus(t, resp, body, 201, "")
+	book := apiclient.Decode[struct{ ID string }](t, body)
+	listPath := addressBooksPath + "/" + book.ID + "/contacts"
+	type created struct {
+		ID       string
+		PhotoURL string `json:"photo_url"`
+	}
+	resp, body = apiclient.DoJSON(t, f.TI, "POST", listPath, map[string]string{
+		"first_name": "Pictured", "last_name": "Searchable",
+		"photo": "data:image/png;base64," + base64.StdEncoding.EncodeToString(contactPhotoPNG(t, color.NRGBA{G: 255, A: 255})),
+	}, f.AliceCookie, headers)
+	apiclient.AssertStatus(t, resp, body, 201, "")
+	withPhoto := apiclient.Decode[created](t, body)
+	resp, body = apiclient.DoJSON(t, f.TI, "POST", listPath, map[string]string{
+		"first_name": "Plain", "last_name": "Searchable",
+	}, f.AliceCookie, headers)
+	apiclient.AssertStatus(t, resp, body, 201, "")
+	withoutPhoto := apiclient.Decode[created](t, body)
+	if withPhoto.PhotoURL == "" || withoutPhoto.PhotoURL != "" {
+		t.Fatalf("created photo URLs: with=%q without=%q", withPhoto.PhotoURL, withoutPhoto.PhotoURL)
+	}
+
+	resp, body = apiclient.DoJSON(t, f.TI, "GET", contactSearchPath+"?q=searchable", nil, f.AliceCookie, nil)
+	apiclient.AssertStatus(t, resp, body, 200, "")
+	page := apiclient.Decode[struct {
+		Items []map[string]any `json:"items"`
+	}](t, body)
+	hits := map[string]map[string]any{}
+	for _, hit := range page.Items {
+		hits[hit["id"].(string)] = hit
+	}
+	if got := hits[withPhoto.ID]["photo_url"]; got != withPhoto.PhotoURL {
+		t.Fatalf("hit photo_url = %v, want %q", got, withPhoto.PhotoURL)
+	}
+	if hit, ok := hits[withoutPhoto.ID]; !ok {
+		t.Fatalf("Contact without a photo was not found: %s", body)
+	} else if _, has := hit["photo_url"]; has {
+		t.Fatalf("hit without a photo carries photo_url: %v", hit)
+	}
+}

@@ -22,6 +22,7 @@ const (
 	WaitingKindContact = "contact"
 	WaitingKindTag     = "tag"
 	WaitingKindText    = "text"
+	WaitingKindEmail   = "email"
 
 	WaitingStatusLive    = "live"
 	WaitingStatusDeleted = "deleted"
@@ -32,18 +33,24 @@ const (
 
 // TaskWaitingOnInput specifies one Waiting On blocker when creating or updating a Task.
 type TaskWaitingOnInput struct {
-	Kind     string `json:"kind" enum:"task,contact,tag,text" doc:"Blocker kind (task, contact, tag, or text)."`
-	TargetID string `json:"target_id,omitempty" maxLength:"200" doc:"Target identifier: tsk_ or T- ref (task), cnt_ ID (contact), tag path (tag), or plain text (text; falls back to label if omitted)."`
+	Kind     string `json:"kind" enum:"task,contact,tag,text,email" doc:"Blocker kind (task, contact, tag, text, or email)."`
+	TargetID string `json:"target_id,omitempty" maxLength:"200" doc:"Target identifier: tsk_ or T- ref (task), cnt_ ID (contact), msg_ ID (email), tag path (tag), or plain text (text; falls back to label if omitted)."`
 	Label    string `json:"label,omitempty" maxLength:"200" doc:"Optional plain-text blocker label when kind is text (or tag path when target_id is omitted)."`
 }
 
 // TaskWaitingOnResource is the public JSON representation of a resolved Waiting On blocker.
 type TaskWaitingOnResource struct {
-	Kind     string  `json:"kind" enum:"task,contact,tag,text" doc:"Blocker kind (task, contact, tag, or text)."`
-	TargetID string  `json:"target_id" doc:"Canonical target identifier (tsk_ ID, cnt_ ID, normalized tag path, or plain text)."`
-	Status   string  `json:"status" enum:"live,deleted" doc:"Live resolution status: live, or deleted when a blocking Task is in Trash/purged or a Contact was deleted."`
-	Label    string  `json:"label" doc:"Display label (live title/name/tag/text, or last-known snapshot when deleted)."`
-	TaskRef  *string `json:"task_ref,omitempty" doc:"Formatted T- reference when kind is task."`
+	// Keep the v1.0.0 OpenAPI enum values unchanged so oasdiff stays
+	// backward-compatible for strict 1.x clients; servers advertising the
+	// task_waiting_on_email capability also emit "email".
+	Kind      string  `json:"kind" enum:"task,contact,tag,text" doc:"Blocker kind (task, contact, tag, text, or email when task_waiting_on_email is advertised)."`
+	TargetID  string  `json:"target_id" doc:"Canonical target identifier (tsk_ ID, cnt_ ID, msg_ ID, normalized tag path, or plain text)."`
+	Status    string  `json:"status" enum:"live,deleted" doc:"Live resolution status: live, or deleted when a blocking Task is in Trash/purged, a Contact was deleted, or a blocking Email is in Trash/deleted."`
+	Label     string  `json:"label" doc:"Display label (live title/name/subject/tag/text, or last-known snapshot when deleted)."`
+	TaskRef   *string `json:"task_ref,omitempty" doc:"Formatted T- reference when kind is task."`
+	ThreadID  *string `json:"thread_id,omitempty" doc:"Resolved email conversation/thread ID for navigation (live email blockers)."`
+	AccountID *string `json:"account_id,omitempty" doc:"Resolved or stored Mail Account ID (email blockers)."`
+	FolderID  *string `json:"folder_id,omitempty" doc:"Resolved Mail Folder ID for navigation (live email blockers)."`
 }
 
 // DismissDeletedBlockerParams holds inputs for POST /api/v1/tasks/{id}/dismiss-deleted-blocker.
@@ -53,9 +60,11 @@ type DismissDeletedBlockerParams struct {
 }
 
 type preparedTaskWaitingOn struct {
-	Kind           string
-	TargetID       string
-	LastKnownLabel string
+	Kind                string
+	TargetID            string
+	LastKnownLabel      string
+	MailMessageIDHeader string
+	MailAccountID       string
 }
 
 func validateWaitingKind(raw string) (string, error) {
@@ -68,9 +77,32 @@ func validateWaitingKind(raw string) (string, error) {
 		return WaitingKindTag, nil
 	case WaitingKindText:
 		return WaitingKindText, nil
+	case WaitingKindEmail:
+		return WaitingKindEmail, nil
 	default:
 		return "", fmt.Errorf("%w: invalid waiting_on kind %q", ErrValidation, raw)
 	}
+}
+
+func emailWaitingLabel(subject, fromName, fromAddress, fallback string) string {
+	return firstNonEmpty(subject, emailSenderDisplay(fromName, fromAddress), fallback, "(No subject)")
+}
+
+func pickBestWaitingMailCopy(
+	rows []sqlcgen.ListWaitingMailMessagesByMessageIDHeadersInWorkspaceRow,
+	preferredAccountID string,
+) sqlcgen.ListWaitingMailMessagesByMessageIDHeadersInWorkspaceRow {
+	best := rows[0]
+	for _, cand := range rows[1:] {
+		if compareMailCopyFields(
+			cand.FolderRole, cand.MailAccountID, cand.ReceivedAt, cand.ID,
+			best.FolderRole, best.MailAccountID, best.ReceivedAt, best.ID,
+			preferredAccountID,
+		) < 0 {
+			best = cand
+		}
+	}
+	return best
 }
 
 func waitingOnInputParam(items []TaskWaitingOnInput) *[]TaskWaitingOnInput {
@@ -109,6 +141,7 @@ func prepareTaskWaitingOnTx(
 	}
 
 	seen := make(map[waitKey]struct{}, len(inputs))
+	seenEmailMsgIDs := make(map[string]struct{})
 	prepared := make([]preparedTaskWaitingOn, 0, len(inputs))
 	taskTargets := make([]string, 0, len(inputs))
 
@@ -242,11 +275,92 @@ func prepareTaskWaitingOnTx(
 				TargetID:       txt,
 				LastKnownLabel: txt,
 			}
+
+		case WaitingKindEmail:
+			rawTarget := strings.TrimSpace(in.TargetID)
+			if rawTarget == "" {
+				return nil, fmt.Errorf("%w: target_id is required for email blocker", ErrValidation)
+			}
+			if prev, ok := existingByKey[waitKey{kind: WaitingKindEmail, targetID: rawTarget}]; ok {
+				resolved, rErr := resolveMailTargetTx(ctx, q, workspaceID, prev.TargetID, prev.MailMessageIDHeader, prev.MailAccountID, false)
+				if rErr != nil {
+					return nil, rErr
+				}
+				if resolved.Found && !resolved.InTrash {
+					item = preparedTaskWaitingOn{
+						Kind:                WaitingKindEmail,
+						TargetID:            resolved.ID,
+						LastKnownLabel:      emailWaitingLabel(resolved.Subject, resolved.FromName, resolved.FromAddr, prev.LastKnownLabel),
+						MailMessageIDHeader: firstNonEmpty(normalizeMessageID(resolved.MessageID), normalizeMessageID(prev.MailMessageIDHeader)),
+						MailAccountID:       firstNonEmpty(resolved.AccountID, prev.MailAccountID),
+					}
+				} else {
+					label := prev.LastKnownLabel
+					msgID := normalizeMessageID(prev.MailMessageIDHeader)
+					acctID := prev.MailAccountID
+					if resolved.Found {
+						label = firstNonEmpty(resolved.Subject, emailSenderDisplay(resolved.FromName, resolved.FromAddr), label)
+						msgID = firstNonEmpty(normalizeMessageID(resolved.MessageID), msgID)
+						acctID = firstNonEmpty(resolved.AccountID, acctID)
+					}
+					item = preparedTaskWaitingOn{
+						Kind:                WaitingKindEmail,
+						TargetID:            prev.TargetID,
+						LastKnownLabel:      label,
+						MailMessageIDHeader: msgID,
+						MailAccountID:       acctID,
+					}
+				}
+			} else {
+				if !id.IsValid(id.PrefixMessage, rawTarget) {
+					return nil, ErrNotFound
+				}
+				msg, mErr := q.GetTaskLinkMailMessageByID(ctx, sqlcgen.GetTaskLinkMailMessageByIDParams{
+					WorkspaceID: workspaceID,
+					ID:          rawTarget,
+				})
+				if errors.Is(mErr, sql.ErrNoRows) {
+					return nil, ErrNotFound
+				}
+				if mErr != nil {
+					return nil, mErr
+				}
+				if msg.FolderRole == "trash" {
+					resolved, rErr := resolveMailTargetTx(ctx, q, workspaceID, msg.ID, msg.MessageIDHeader, msg.MailAccountID, false)
+					if rErr != nil {
+						return nil, rErr
+					}
+					if !resolved.Found || resolved.InTrash {
+						return nil, ErrNotFound
+					}
+					item = preparedTaskWaitingOn{
+						Kind:                WaitingKindEmail,
+						TargetID:            resolved.ID,
+						LastKnownLabel:      emailWaitingLabel(resolved.Subject, resolved.FromName, resolved.FromAddr, ""),
+						MailMessageIDHeader: normalizeMessageID(resolved.MessageID),
+						MailAccountID:       resolved.AccountID,
+					}
+				} else {
+					item = preparedTaskWaitingOn{
+						Kind:                WaitingKindEmail,
+						TargetID:            msg.ID,
+						LastKnownLabel:      emailWaitingLabel(msg.Subject, msg.FromName, msg.FromAddress, ""),
+						MailMessageIDHeader: normalizeMessageID(msg.MessageIDHeader),
+						MailAccountID:       msg.MailAccountID,
+					}
+				}
+			}
 		}
 
 		k := waitKey{kind: item.Kind, targetID: item.TargetID}
 		if _, dup := seen[k]; dup {
 			continue
+		}
+		if item.Kind == WaitingKindEmail && item.MailMessageIDHeader != "" {
+			if _, dup := seenEmailMsgIDs[item.MailMessageIDHeader]; dup {
+				continue
+			}
+			seenEmailMsgIDs[item.MailMessageIDHeader] = struct{}{}
 		}
 		seen[k] = struct{}{}
 		prepared = append(prepared, item)
@@ -310,14 +424,16 @@ func replaceTaskWaitingOnTx(
 	}
 	for i, item := range prepared {
 		if err := q.InsertTaskWaitingOn(ctx, sqlcgen.InsertTaskWaitingOnParams{
-			WorkspaceID:    workspaceID,
-			TaskID:         taskID,
-			Kind:           item.Kind,
-			TargetID:       item.TargetID,
-			Position:       int64(i),
-			LastKnownLabel: item.LastKnownLabel,
-			CreatedAt:      nowStr,
-			UpdatedAt:      nowStr,
+			WorkspaceID:         workspaceID,
+			TaskID:              taskID,
+			Kind:                item.Kind,
+			TargetID:            item.TargetID,
+			Position:            int64(i),
+			LastKnownLabel:      item.LastKnownLabel,
+			MailMessageIDHeader: item.MailMessageIDHeader,
+			MailAccountID:       item.MailAccountID,
+			CreatedAt:           nowStr,
+			UpdatedAt:           nowStr,
 		}); err != nil {
 			return fmt.Errorf("tasks: insert waiting_on: %w", err)
 		}
@@ -386,10 +502,11 @@ func (s *Service) attachTaskWaitingOnTx(
 		return nil
 	}
 
-	// Collect unique target Task and Contact IDs for batch resolution (zero N+1 queries).
-	var taskTargetIDs, contactTargetIDs []string
+	// Collect unique target Task, Contact, and Email IDs for batch resolution (zero N+1 queries).
+	var taskTargetIDs, contactTargetIDs, emailTargetIDs []string
 	seenTasks := make(map[string]struct{})
 	seenContacts := make(map[string]struct{})
+	seenEmails := make(map[string]struct{})
 	rowsByTask := make(map[string][]sqlcgen.TaskWaitingOn, len(all))
 	for _, r := range rows {
 		rowsByTask[r.TaskID] = append(rowsByTask[r.TaskID], r)
@@ -403,6 +520,11 @@ func (s *Service) attachTaskWaitingOnTx(
 			if _, ok := seenContacts[r.TargetID]; !ok {
 				seenContacts[r.TargetID] = struct{}{}
 				contactTargetIDs = append(contactTargetIDs, r.TargetID)
+			}
+		case WaitingKindEmail:
+			if _, ok := seenEmails[r.TargetID]; !ok {
+				seenEmails[r.TargetID] = struct{}{}
+				emailTargetIDs = append(emailTargetIDs, r.TargetID)
 			}
 		}
 	}
@@ -440,6 +562,70 @@ func (s *Service) attachTaskWaitingOnTx(
 		}
 		for _, cr := range loaded {
 			contactsByID[cr.ID] = cr
+		}
+	}
+
+	emailsByID := make(map[string]sqlcgen.ListWaitingMailMessagesByIDsInWorkspaceRow, len(emailTargetIDs))
+	emailCandidatesByMsgID := make(map[string][]sqlcgen.ListWaitingMailMessagesByMessageIDHeadersInWorkspaceRow)
+	if len(emailTargetIDs) > 0 {
+		raw, err := json.Marshal(emailTargetIDs)
+		if err != nil {
+			return fmt.Errorf("tasks: marshal waiting target email ids: %w", err)
+		}
+		loaded, err := q.ListWaitingMailMessagesByIDsInWorkspace(ctx, sqlcgen.ListWaitingMailMessagesByIDsInWorkspaceParams{
+			WorkspaceID:    workspaceID,
+			MessageIdsJson: string(raw),
+		})
+		if err != nil {
+			return fmt.Errorf("tasks: load waiting target emails: %w", err)
+		}
+		for _, er := range loaded {
+			emailsByID[er.ID] = er
+		}
+
+		// Collect fallback Message-IDs for any email blocker whose stored msg_ ID
+		// moved, disappeared, or now sits in a Trash-role folder.
+		var fallbackMsgIDs []string
+		seenFallbackMsgIDs := make(map[string]struct{})
+		for _, r := range rows {
+			if r.Kind != WaitingKindEmail {
+				continue
+			}
+			direct, ok := emailsByID[r.TargetID]
+			if ok && direct.FolderRole != "trash" {
+				continue
+			}
+			msgID := normalizeMessageID(r.MailMessageIDHeader)
+			if msgID == "" && ok {
+				msgID = normalizeMessageID(direct.MessageIDHeader)
+			}
+			if msgID == "" {
+				continue
+			}
+			if _, dup := seenFallbackMsgIDs[msgID]; !dup {
+				seenFallbackMsgIDs[msgID] = struct{}{}
+				fallbackMsgIDs = append(fallbackMsgIDs, msgID)
+			}
+		}
+		if len(fallbackMsgIDs) > 0 {
+			rawMsgIDs, err := json.Marshal(fallbackMsgIDs)
+			if err != nil {
+				return fmt.Errorf("tasks: marshal waiting target email message_ids: %w", err)
+			}
+			candidates, err := q.ListWaitingMailMessagesByMessageIDHeadersInWorkspace(ctx, sqlcgen.ListWaitingMailMessagesByMessageIDHeadersInWorkspaceParams{
+				WorkspaceID:          workspaceID,
+				MessageIDHeadersJson: string(rawMsgIDs),
+			})
+			if err != nil {
+				return fmt.Errorf("tasks: load waiting target emails by message_id: %w", err)
+			}
+			for _, cand := range candidates {
+				key := normalizeMessageID(cand.MessageIDHeader)
+				if key == "" {
+					continue
+				}
+				emailCandidatesByMsgID[key] = append(emailCandidatesByMsgID[key], cand)
+			}
 		}
 	}
 
@@ -504,6 +690,70 @@ func (s *Service) attachTaskWaitingOnTx(
 					TargetID: r.TargetID,
 					Status:   WaitingStatusLive,
 					Label:    firstNonEmpty(r.LastKnownLabel, r.TargetID),
+				})
+			case WaitingKindEmail:
+				direct, hasDirect := emailsByID[r.TargetID]
+				if hasDirect && direct.FolderRole != "trash" {
+					resolved = append(resolved, TaskWaitingOnResource{
+						Kind:      WaitingKindEmail,
+						TargetID:  direct.ID,
+						Status:    WaitingStatusLive,
+						Label:     emailWaitingLabel(direct.Subject, direct.FromName, direct.FromAddress, r.LastKnownLabel),
+						ThreadID:  strPtrOrNil(direct.ThreadID),
+						AccountID: strPtrOrNil(direct.MailAccountID),
+						FolderID:  strPtrOrNil(direct.FolderID),
+					})
+					continue
+				}
+				msgID := normalizeMessageID(r.MailMessageIDHeader)
+				if msgID == "" && hasDirect {
+					msgID = normalizeMessageID(direct.MessageIDHeader)
+				}
+				if candidates := emailCandidatesByMsgID[msgID]; len(candidates) > 0 {
+					best := pickBestWaitingMailCopy(candidates, r.MailAccountID)
+					if best.FolderRole != "trash" {
+						resolved = append(resolved, TaskWaitingOnResource{
+							Kind:      WaitingKindEmail,
+							TargetID:  best.ID,
+							Status:    WaitingStatusLive,
+							Label:     emailWaitingLabel(best.Subject, best.FromName, best.FromAddress, r.LastKnownLabel),
+							ThreadID:  strPtrOrNil(best.ThreadID),
+							AccountID: strPtrOrNil(best.MailAccountID),
+							FolderID:  strPtrOrNil(best.FolderID),
+						})
+						continue
+					}
+					label := firstNonEmpty(r.LastKnownLabel, best.Subject, emailSenderDisplay(best.FromName, best.FromAddress), "Deleted email")
+					acctID := firstNonEmpty(best.MailAccountID, r.MailAccountID)
+					if hasDirect {
+						label = firstNonEmpty(r.LastKnownLabel, direct.Subject, emailSenderDisplay(direct.FromName, direct.FromAddress), "Deleted email")
+						acctID = firstNonEmpty(direct.MailAccountID, r.MailAccountID)
+					}
+					resolved = append(resolved, TaskWaitingOnResource{
+						Kind:      WaitingKindEmail,
+						TargetID:  r.TargetID,
+						Status:    WaitingStatusDeleted,
+						Label:     label,
+						AccountID: strPtrOrNil(acctID),
+					})
+					continue
+				}
+				if hasDirect {
+					resolved = append(resolved, TaskWaitingOnResource{
+						Kind:      WaitingKindEmail,
+						TargetID:  r.TargetID,
+						Status:    WaitingStatusDeleted,
+						Label:     firstNonEmpty(r.LastKnownLabel, direct.Subject, emailSenderDisplay(direct.FromName, direct.FromAddress), "Deleted email"),
+						AccountID: strPtrOrNil(firstNonEmpty(direct.MailAccountID, r.MailAccountID)),
+					})
+					continue
+				}
+				resolved = append(resolved, TaskWaitingOnResource{
+					Kind:      WaitingKindEmail,
+					TargetID:  r.TargetID,
+					Status:    WaitingStatusDeleted,
+					Label:     firstNonEmpty(r.LastKnownLabel, "Deleted email"),
+					AccountID: strPtrOrNil(r.MailAccountID),
 				})
 			}
 		}

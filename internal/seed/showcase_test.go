@@ -3,14 +3,18 @@ package seed_test
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"image/jpeg"
+	"image/png"
 	"io"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -25,8 +29,10 @@ import (
 	"github.com/tumbleweedlabs/outpost/internal/drive"
 	"github.com/tumbleweedlabs/outpost/internal/fts"
 	"github.com/tumbleweedlabs/outpost/internal/mail"
+	"github.com/tumbleweedlabs/outpost/internal/mail/bimi"
 	"github.com/tumbleweedlabs/outpost/internal/seed"
 	"github.com/tumbleweedlabs/outpost/internal/shares"
+	wsync "github.com/tumbleweedlabs/outpost/internal/sync"
 	"github.com/tumbleweedlabs/outpost/internal/tasks"
 )
 
@@ -126,14 +132,14 @@ func TestRunShowcaseWorkspace(t *testing.T) {
 	if c.Tasks != 17 || c.TasksFTSRows != 17 {
 		t.Errorf("unexpected task counts: tasks=%d fts=%d", c.Tasks, c.TasksFTSRows)
 	}
-	if c.Notes != 10 || c.NotesFTSRows != 10 {
+	if c.Notes != 12 || c.NotesFTSRows != 12 {
 		t.Errorf("unexpected note counts: notes=%d fts=%d", c.Notes, c.NotesFTSRows)
 	}
-	if c.DriveFiles != 7 || c.DriveFTSRows == 0 {
+	if c.DriveFiles != 13 || c.DriveFTSRows == 0 {
 		t.Errorf("unexpected drive counts: files=%d fts=%d", c.DriveFiles, c.DriveFTSRows)
 	}
-	if c.ShareLinks != 1 {
-		t.Errorf("ShareLinks = %d, want 1", c.ShareLinks)
+	if c.ShareLinks != 2 {
+		t.Errorf("ShareLinks = %d, want 2", c.ShareLinks)
 	}
 
 	// Boot a real Instance over the seeded data directory pinned to the Showcase
@@ -611,17 +617,84 @@ func TestRunShowcaseWorkspace(t *testing.T) {
 		t.Errorf("T-17 Follow = %+v, want event-following task", t17.Follow)
 	}
 
-	// 3. Notes: Kyoto Autumn Trip pinned + wikilink + Scratchpad content.
-	notesPage, err := inst.Drive().ListNotes(t.Context(), res.WorkspaceID, drive.NoteListOptions{Limit: 20})
+	// 3. Notes: Kyoto Autumn Trip pinned + wikilink + Notes/Templates + notes_templates_folder_id + Scratchpad content.
+	notesPage, err := inst.Drive().ListNotes(t.Context(), res.WorkspaceID, drive.NoteListOptions{Limit: 30})
 	if err != nil {
 		t.Fatalf("ListNotes: %v", err)
 	}
-	if len(notesPage.Items) != 10 {
-		t.Fatalf("ListNotes count = %d, want 10", len(notesPage.Items))
+	if len(notesPage.Items) != 12 {
+		t.Fatalf("ListNotes count = %d, want 12", len(notesPage.Items))
 	}
 	if !notesPage.Items[0].Pinned || notesPage.Items[0].Title != "Kyoto Autumn Trip" {
 		t.Errorf("first note = (%q, pinned=%v), want Kyoto Autumn Trip pinned", notesPage.Items[0].Title, notesPage.Items[0].Pinned)
 	}
+	noteTitlesByPath := make(map[string]string, len(notesPage.Items))
+	for _, n := range notesPage.Items {
+		noteTitlesByPath[n.Path] = n.Title
+	}
+	if noteTitlesByPath["Notes/Templates/Meeting Notes.md"] != "Meeting Notes" ||
+		noteTitlesByPath["Notes/Templates/Trip Plan.md"] != "Trip Plan" {
+		t.Errorf("template note titles = (%q, %q), want (Meeting Notes, Trip Plan)",
+			noteTitlesByPath["Notes/Templates/Meeting Notes.md"], noteTitlesByPath["Notes/Templates/Trip Plan.md"])
+	}
+	prefs, err := inst.Settings().Preferences(t.Context(), res.WorkspaceID)
+	if err != nil {
+		t.Fatalf("Settings.Preferences: %v", err)
+	}
+	if prefs.NotesTemplatesFolderID == "" || prefs.ETag != `"preferences-1"` {
+		t.Fatalf("preferences = (templates=%q, etag=%q), want non-empty templates folder and etag \"preferences-1\"", prefs.NotesTemplatesFolderID, prefs.ETag)
+	}
+	prefChanges, err := inst.Sync().ListChanges(t.Context(), wsync.ListParams{
+		WorkspaceID: res.WorkspaceID,
+		Pillars:     []string{"settings"},
+		Limit:       20,
+	})
+	if err != nil {
+		t.Fatalf("Sync.ListChanges(settings): %v", err)
+	}
+	var sawPrefChange bool
+	for _, ch := range prefChanges.Items {
+		if ch.ResourceType == "preferences" && ch.ETag != nil && *ch.ETag == `"preferences-1"` {
+			sawPrefChange = true
+		}
+	}
+	if !sawPrefChange {
+		t.Errorf("settings sync changes missing preferences-1 upsert: %+v", prefChanges.Items)
+	}
+	templatesFolder, err := inst.Drive().Get(t.Context(), res.WorkspaceID, prefs.NotesTemplatesFolderID)
+	if err != nil {
+		t.Fatalf("GetItem(notes_templates_folder_id): %v", err)
+	}
+	if templatesFolder.Path != "Notes/Templates" || templatesFolder.Kind != "folder" {
+		t.Errorf("notes_templates_folder_id item = (%q, %q), want (Notes/Templates, folder)", templatesFolder.Path, templatesFolder.Kind)
+	}
+	tplListing, err := inst.Drive().List(t.Context(), res.WorkspaceID, templatesFolder.ID, false, "", 20)
+	if err != nil {
+		t.Fatalf("List(Notes/Templates): %v", err)
+	}
+	tplByName := make(map[string]drive.Item, len(tplListing.Items))
+	for _, item := range tplListing.Items {
+		tplByName[item.Name] = item
+	}
+	for _, wantTpl := range []string{"Meeting Notes.md", "Trip Plan.md"} {
+		if _, ok := tplByName[wantTpl]; !ok {
+			t.Errorf("missing template %q in Notes/Templates (got %+v)", wantTpl, tplListing.Items)
+		}
+	}
+	if meetingTpl, ok := tplByName["Meeting Notes.md"]; ok {
+		rendered, err := inst.Drive().RenderNoteTemplate(t.Context(), res.WorkspaceID, notesPage.Items[0].ID, drive.NoteTemplate{
+			ID:       meetingTpl.ID,
+			FolderID: prefs.NotesTemplatesFolderID,
+			At:       anchor,
+		})
+		if err != nil {
+			t.Fatalf("RenderNoteTemplate(Meeting Notes.md): %v", err)
+		}
+		if !strings.Contains(rendered, "Kyoto Autumn Trip") || !strings.Contains(rendered, "2026-12-08") {
+			t.Errorf("rendered template missing expanded placeholders:\n%s", rendered)
+		}
+	}
+
 	var noteLinksCount int
 	if err := inst.DB().Reader().QueryRowContext(t.Context(), `SELECT COUNT(*) FROM note_links WHERE workspace_id = ?`, res.WorkspaceID).Scan(&noteLinksCount); err != nil {
 		t.Fatalf("count note_links: %v", err)
@@ -639,20 +712,183 @@ func TestRunShowcaseWorkspace(t *testing.T) {
 		}
 	}
 
-	// 4. Drive + Share Link + SVG.
+	// 4. Drive + Share Links (unpassworded & password-protected) + Wave 3 media + stars/tags + Trash.
 	sharePage, err := inst.Shares().List(t.Context(), res.WorkspaceID, res.UserID, shares.ListOptions{Limit: 10})
 	if err != nil {
 		t.Fatalf("Shares.List: %v", err)
 	}
-	if len(sharePage.Items) != 1 || sharePage.Items[0].Label != "Kyoto walking itinerary (Sam & Elena)" || sharePage.Items[0].Status != shares.StatusActive {
-		t.Fatalf("ShareLinks = %+v", sharePage.Items)
+	if len(sharePage.Items) != 2 {
+		t.Fatalf("ShareLinks count = %d, want 2 (%+v)", len(sharePage.Items), sharePage.Items)
 	}
+	var openShare, protectedShare *shares.ShareLink
+	for i := range sharePage.Items {
+		sh := &sharePage.Items[i]
+		if sh.Status != shares.StatusActive {
+			t.Errorf("Share Link %q status = %q, want active", sh.Label, sh.Status)
+		}
+		if sh.PasswordProtected {
+			protectedShare = sh
+		} else {
+			openShare = sh
+		}
+	}
+	if openShare == nil || openShare.Label != "Kyoto walking itinerary (Sam & Elena)" || openShare.ItemPath != "Travel/Kyoto-Walking-Plan.csv" || openShare.CanRevealPassword {
+		t.Errorf("unexpected unpassworded Share Link: %+v", openShare)
+	}
+	if protectedShare == nil || protectedShare.Label != "Q4 family budget (Hannah)" || protectedShare.ItemPath != "Finance/Q4-Family-Budget.csv" || !protectedShare.CanRevealPassword {
+		t.Errorf("unexpected password-protected Share Link: %+v", protectedShare)
+	} else {
+		freshStepUp := anchor.UTC()
+		revealed, err := inst.Shares().RevealPassword(t.Context(), &authctx.Principal{
+			UserID:      res.UserID,
+			WorkspaceID: res.WorkspaceID,
+			StepUpAt:    &freshStepUp,
+			AuthKind:    authctx.AuthKindSession,
+		}, protectedShare.ID)
+		if err != nil {
+			t.Fatalf("RevealPassword(protectedShare): %v", err)
+		}
+		if revealed != seed.ShowcaseSharePassword {
+			t.Errorf("RevealPassword = %q, want %q", revealed, seed.ShowcaseSharePassword)
+		}
+	}
+
+	// Starred and explicitly tagged Drive items.
+	starredListing, err := inst.Drive().ListView(t.Context(), res.WorkspaceID, drive.ListOptions{View: "starred", Limit: 50})
+	if err != nil {
+		t.Fatalf("ListView(starred): %v", err)
+	}
+	starredByPath := make(map[string]drive.Item, len(starredListing.Items))
+	for _, it := range starredListing.Items {
+		if !it.Starred {
+			t.Errorf("starred listing item %q has Starred=false", it.Path)
+		}
+		starredByPath[it.Path] = it
+	}
+	for _, wantPath := range []string{
+		"Travel/Kyoto-Walking-Plan.csv",
+		"Travel/Kyoto-Guesthouse-Booking.pdf",
+		"Photos/Arashiyama-Bamboo-Grove.jpg",
+	} {
+		it, ok := starredByPath[wantPath]
+		if !ok {
+			t.Errorf("missing starred Drive item %q", wantPath)
+			continue
+		}
+		if len(it.ExplicitTags) == 0 {
+			t.Errorf("starred Drive item %q missing explicit tags", wantPath)
+		}
+	}
+	driveTagsPage, err := inst.Drive().ListDriveTags(t.Context(), res.WorkspaceID, drive.DriveTagListOptions{Limit: 50})
+	if err != nil {
+		t.Fatalf("ListDriveTags: %v", err)
+	}
+	driveTagSet := make(map[string]int, len(driveTagsPage.Items))
+	for _, tg := range driveTagsPage.Items {
+		driveTagSet[tg.Path] = tg.Count
+	}
+	for _, wantTag := range []string{"travel/kyoto", "finance", "home", "photos", "receipts"} {
+		if driveTagSet[wantTag] == 0 {
+			t.Errorf("missing explicit Drive tag %q in %+v", wantTag, driveTagSet)
+		}
+	}
+
+	// Drive Trash & Notes Recently deleted.
+	allTrash, err := inst.Drive().ListTrash(t.Context(), res.WorkspaceID, "", "", 20)
+	if err != nil {
+		t.Fatalf("ListTrash(all): %v", err)
+	}
+	if len(allTrash.Items) != 2 {
+		t.Fatalf("Drive Trash count = %d, want 2 (%+v)", len(allTrash.Items), allTrash.Items)
+	}
+	trashPaths := make(map[string]bool, len(allTrash.Items))
+	for _, ti := range allTrash.Items {
+		trashPaths[ti.OriginalPath] = true
+	}
+	for _, wantTrash := range []string{"Projects/Old-Shed-Sketch-v1.txt", "Notes/Projects/Old Shed Notes.md"} {
+		if !trashPaths[wantTrash] {
+			t.Errorf("missing trashed item %q in %+v", wantTrash, allTrash.Items)
+		}
+	}
+	notesTrash, err := inst.Drive().ListTrash(t.Context(), res.WorkspaceID, "Notes", "", 20)
+	if err != nil {
+		t.Fatalf("ListTrash(Notes): %v", err)
+	}
+	if len(notesTrash.Items) != 1 || notesTrash.Items[0].OriginalPath != "Notes/Projects/Old Shed Notes.md" {
+		t.Errorf("Notes Recently deleted = %+v, want [Notes/Projects/Old Shed Notes.md]", notesTrash.Items)
+	}
+
+	// Verify existing SVG + all Wave 3 generated media files (JPEG, PNG, PDF, WAV, MP3, MP4).
 	svgBytes, err := os.ReadFile(filepath.Join(wsRoot, "Photos", "Higashiyama-Sunset.svg"))
 	if err != nil {
 		t.Fatalf("read Higashiyama-Sunset.svg: %v", err)
 	}
 	if !strings.Contains(string(svgBytes), `viewBox="0 0 1200 800"`) || !strings.Contains(string(svgBytes), "Higashiyama Sunset") {
 		t.Errorf("unexpected SVG content: %q", string(svgBytes[:min(len(svgBytes), 200)]))
+	}
+
+	verifyShowcaseMediaFiles(t, inst, res.WorkspaceID, wsRoot)
+
+	// Verify BIMI sender fixture (Cedar Roasters): DB auth columns, remote-image allowlist,
+	// and end-to-end LookupSenderPhotos + GetMessageBIMILogo using ShowcaseBIMIResolver.
+	var cedarMsgID string
+	for _, conv := range convs.Items {
+		if conv.Subject == "Your monthly bean subscription has shipped" {
+			cedarMsgID = conv.LatestID
+			break
+		}
+	}
+	if cedarMsgID == "" {
+		t.Fatal("missing Cedar Roasters BIMI fixture message in Inbox")
+	}
+	var dmarcPass, senderVerified int
+	var bimiSelector string
+	if err := inst.DB().Reader().QueryRowContext(t.Context(),
+		`SELECT auth_dmarc_pass, auth_bimi_selector, auth_sender_verified FROM mail_messages WHERE workspace_id = ? AND id = ?`,
+		res.WorkspaceID, cedarMsgID,
+	).Scan(&dmarcPass, &bimiSelector, &senderVerified); err != nil {
+		t.Fatalf("query Cedar Roasters auth columns: %v", err)
+	}
+	if dmarcPass != 1 || bimiSelector != seed.ShowcaseBIMISelector || senderVerified != 1 {
+		t.Errorf("Cedar Roasters auth = dmarc:%d selector:%q verified:%d, want 1/%q/1",
+			dmarcPass, bimiSelector, senderVerified, seed.ShowcaseBIMISelector)
+	}
+	allowedSendersPage, err := inst.Mail().ListRemoteImageSenders(t.Context(), res.WorkspaceID, "", 50)
+	if err != nil {
+		t.Fatalf("ListRemoteImageSenders: %v", err)
+	}
+	var sawCedarAllowed bool
+	for _, s := range allowedSendersPage.Items {
+		if s.Address == seed.ShowcaseBIMISenderAddress {
+			sawCedarAllowed = true
+		}
+	}
+	if !sawCedarAllowed {
+		t.Errorf("remote image allowlist missing %q: %+v", seed.ShowcaseBIMISenderAddress, allowedSendersPage.Items)
+	}
+	bimiResolver, err := seed.NewShowcaseBIMIResolver(clock.NewFake(anchor))
+	if err != nil {
+		t.Fatalf("NewShowcaseBIMIResolver: %v", err)
+	}
+	inst.Mail().SetBIMIResolver(bimiResolver)
+	senderPhotos, err := inst.Mail().LookupSenderPhotos(t.Context(), res.WorkspaceID, nil, []string{cedarMsgID})
+	if err != nil {
+		t.Fatalf("LookupSenderPhotos(BIMI): %v", err)
+	}
+	if len(senderPhotos) != 1 || senderPhotos[0].Source != mail.SenderPhotoSourceBIMI ||
+		senderPhotos[0].Email != seed.ShowcaseBIMISenderAddress || senderPhotos[0].MessageID != cedarMsgID ||
+		!strings.Contains(senderPhotos[0].PhotoURL, "/bimi-logo") {
+		t.Fatalf("LookupSenderPhotos(BIMI) = %+v, want verified BIMI entry for %s", senderPhotos, cedarMsgID)
+	}
+	bimiLogo, err := inst.Mail().GetMessageBIMILogo(t.Context(), res.WorkspaceID, cedarMsgID)
+	if err != nil {
+		t.Fatalf("GetMessageBIMILogo: %v", err)
+	}
+	if bimiLogo.ContentType != bimi.SVGContentType {
+		t.Errorf("BIMI logo ContentType = %q, want %q", bimiLogo.ContentType, bimi.SVGContentType)
+	}
+	if err := bimi.ValidateSVG(bimiLogo.SVG); err != nil {
+		t.Errorf("BIMI logo failed SVG Tiny P/S validation: %v", err)
 	}
 
 	// 5. FTS5 search hits for "Kyoto" across every searchable App and zero unfinished jobs.
@@ -733,33 +969,50 @@ func TestRunShowcaseDeterministic(t *testing.T) {
 }
 
 type showcaseSnapshot struct {
-	mailThreads    []string
-	calendarEvents []string
-	addressBooks   []string
-	contactNames   []string
-	contactGroups  []string
-	taskSummaries  []string
-	noteSummaries  []string
-	driveFiles     map[string][]byte
-	shareLabels    []string
-	scratchpad     string
+	mailThreads         []string
+	bimiAllowedSenders  []string
+	bimiMessageAuth     []string
+	calendarEvents      []string
+	addressBooks        []string
+	contactNames        []string
+	contactGroups       []string
+	taskSummaries       []string
+	noteSummaries       []string
+	templatesFolderPath string
+	driveFiles          map[string][]byte
+	starredDrivePaths   []string
+	driveExplicitTags   []string
+	trashItems          map[string][]byte
+	shareLabels         []string
+	scratchpad          string
 }
 
 func (a showcaseSnapshot) equal(b showcaseSnapshot) bool {
 	if !slices.Equal(a.mailThreads, b.mailThreads) ||
+		!slices.Equal(a.bimiAllowedSenders, b.bimiAllowedSenders) ||
+		!slices.Equal(a.bimiMessageAuth, b.bimiMessageAuth) ||
 		!slices.Equal(a.calendarEvents, b.calendarEvents) ||
 		!slices.Equal(a.addressBooks, b.addressBooks) ||
 		!slices.Equal(a.contactNames, b.contactNames) ||
 		!slices.Equal(a.contactGroups, b.contactGroups) ||
 		!slices.Equal(a.taskSummaries, b.taskSummaries) ||
 		!slices.Equal(a.noteSummaries, b.noteSummaries) ||
+		a.templatesFolderPath != b.templatesFolderPath ||
+		!slices.Equal(a.starredDrivePaths, b.starredDrivePaths) ||
+		!slices.Equal(a.driveExplicitTags, b.driveExplicitTags) ||
 		!slices.Equal(a.shareLabels, b.shareLabels) ||
 		a.scratchpad != b.scratchpad ||
-		len(a.driveFiles) != len(b.driveFiles) {
+		len(a.driveFiles) != len(b.driveFiles) ||
+		len(a.trashItems) != len(b.trashItems) {
 		return false
 	}
 	for k, va := range a.driveFiles {
 		if vb, ok := b.driveFiles[k]; !ok || !bytes.Equal(va, vb) {
+			return false
+		}
+	}
+	for k, va := range a.trashItems {
+		if vb, ok := b.trashItems[k]; !ok || !bytes.Equal(va, vb) {
 			return false
 		}
 	}
@@ -772,6 +1025,7 @@ func captureShowcaseSnapshot(t *testing.T, inst *app.Instance, res seed.Result) 
 
 	var snap showcaseSnapshot
 	snap.driveFiles = make(map[string][]byte)
+	snap.trashItems = make(map[string][]byte)
 
 	convs, err := inst.Mail().ListConversations(ctx, res.WorkspaceID, mail.ListConversationsParams{
 		AccountID: res.MailAccountID,
@@ -905,8 +1159,14 @@ func captureShowcaseSnapshot(t *testing.T, inst *app.Instance, res seed.Result) 
 	}
 	wsRoot := filepath.Join(inst.Config().LocalStorageRoot(), "users", slug)
 	if err := filepath.WalkDir(wsRoot, func(p string, d os.DirEntry, walkErr error) error {
-		if walkErr != nil || d.IsDir() {
+		if walkErr != nil {
 			return walkErr
+		}
+		if d.IsDir() {
+			if d.Name() == ".trash" {
+				return filepath.SkipDir
+			}
+			return nil
 		}
 		rel, err := filepath.Rel(wsRoot, p)
 		if err != nil {
@@ -922,12 +1182,89 @@ func captureShowcaseSnapshot(t *testing.T, inst *app.Instance, res seed.Result) 
 		t.Fatalf("walk workspace files: %v", err)
 	}
 
+	prefs, err := inst.Settings().Preferences(ctx, res.WorkspaceID)
+	if err != nil {
+		t.Fatalf("Settings.Preferences: %v", err)
+	}
+	if prefs.NotesTemplatesFolderID != "" {
+		tplFolder, err := inst.Drive().Get(ctx, res.WorkspaceID, prefs.NotesTemplatesFolderID)
+		if err != nil {
+			t.Fatalf("GetItem(NotesTemplatesFolderID): %v", err)
+		}
+		snap.templatesFolderPath = tplFolder.Path
+	}
+
+	starred, err := inst.Drive().ListView(ctx, res.WorkspaceID, drive.ListOptions{View: "starred", Limit: 50})
+	if err != nil {
+		t.Fatalf("ListView(starred): %v", err)
+	}
+	for _, it := range starred.Items {
+		snap.starredDrivePaths = append(snap.starredDrivePaths, it.Path)
+	}
+	slices.Sort(snap.starredDrivePaths)
+
+	tagRows, err := inst.DB().Reader().QueryContext(ctx, `
+		SELECT di.rel_path || '|' || dt.tag
+		FROM drive_item_tags dt
+		JOIN drive_items di ON di.workspace_id = dt.workspace_id AND di.id = dt.item_id
+		WHERE dt.workspace_id = ? AND dt.source = 'explicit'
+		ORDER BY di.rel_path, dt.tag`, res.WorkspaceID)
+	if err != nil {
+		t.Fatalf("query drive explicit tags: %v", err)
+	}
+	defer tagRows.Close()
+	for tagRows.Next() {
+		var s string
+		if err := tagRows.Scan(&s); err != nil {
+			t.Fatalf("scan drive explicit tag: %v", err)
+		}
+		snap.driveExplicitTags = append(snap.driveExplicitTags, s)
+	}
+
+	trashPage, err := inst.Drive().ListTrash(ctx, res.WorkspaceID, "", "", 50)
+	if err != nil {
+		t.Fatalf("ListTrash: %v", err)
+	}
+	for _, ti := range trashPage.Items {
+		b, err := os.ReadFile(filepath.Join(wsRoot, ".trash", ti.ID))
+		if err != nil {
+			t.Fatalf("read trashed item %s (%s): %v", ti.ID, ti.OriginalPath, err)
+		}
+		snap.trashItems[ti.OriginalPath+"|"+ti.Kind] = b
+	}
+
+	allowedSenders, err := inst.Mail().ListRemoteImageSenders(ctx, res.WorkspaceID, "", 50)
+	if err != nil {
+		t.Fatalf("ListRemoteImageSenders: %v", err)
+	}
+	for _, s := range allowedSenders.Items {
+		snap.bimiAllowedSenders = append(snap.bimiAllowedSenders, s.Address)
+	}
+	slices.Sort(snap.bimiAllowedSenders)
+
+	authRows, err := inst.DB().Reader().QueryContext(ctx, `
+		SELECT subject || '|' || from_address || '|' || auth_dmarc_pass || '|' || auth_bimi_selector || '|' || auth_sender_verified
+		FROM mail_messages
+		WHERE workspace_id = ?
+		ORDER BY subject, from_address`, res.WorkspaceID)
+	if err != nil {
+		t.Fatalf("query mail auth results: %v", err)
+	}
+	defer authRows.Close()
+	for authRows.Next() {
+		var s string
+		if err := authRows.Scan(&s); err != nil {
+			t.Fatalf("scan mail auth row: %v", err)
+		}
+		snap.bimiMessageAuth = append(snap.bimiMessageAuth, s)
+	}
+
 	sharePage, err := inst.Shares().List(ctx, res.WorkspaceID, res.UserID, shares.ListOptions{Limit: 20})
 	if err != nil {
 		t.Fatalf("Shares.List: %v", err)
 	}
 	for _, sh := range sharePage.Items {
-		snap.shareLabels = append(snap.shareLabels, sh.Label+"|"+sh.ItemPath+"|"+sh.Status)
+		snap.shareLabels = append(snap.shareLabels, fmt.Sprintf("%s|%s|%s|pw=%v", sh.Label, sh.ItemPath, sh.Status, sh.PasswordProtected))
 	}
 	slices.Sort(snap.shareLabels)
 
@@ -1046,4 +1383,191 @@ func (w *testSSESyncWriter) Write(p []byte) (int, error) {
 		}
 	}
 	return len(p), nil
+}
+
+func verifyShowcaseMediaFiles(t *testing.T, inst *app.Instance, workspaceID, wsRoot string) {
+	t.Helper()
+	ctx := t.Context()
+
+	itemIDByPath := func(relPath string) string {
+		var id string
+		err := inst.DB().Reader().QueryRowContext(ctx,
+			`SELECT id FROM drive_items WHERE workspace_id = ? AND rel_path = ?`,
+			workspaceID, relPath,
+		).Scan(&id)
+		if err != nil {
+			t.Fatalf("lookup drive item %q: %v", relPath, err)
+		}
+		return id
+	}
+
+	// 1. Valid JPEG raster photo.
+	jpgPath := filepath.Join(wsRoot, "Photos", "Arashiyama-Bamboo-Grove.jpg")
+	jpgBytes, err := os.ReadFile(jpgPath)
+	if err != nil {
+		t.Fatalf("read %s: %v", jpgPath, err)
+	}
+	if !bytes.HasPrefix(jpgBytes, []byte{0xff, 0xd8, 0xff}) {
+		t.Fatalf("JPEG missing SOI magic bytes: %x", jpgBytes[:min(len(jpgBytes), 8)])
+	}
+	jpgImg, err := jpeg.Decode(bytes.NewReader(jpgBytes))
+	if err != nil {
+		t.Fatalf("jpeg.Decode(Arashiyama-Bamboo-Grove.jpg): %v", err)
+	}
+	if b := jpgImg.Bounds(); b.Dx() != 640 || b.Dy() != 480 {
+		t.Errorf("JPEG dimensions = %dx%d, want 640x480", b.Dx(), b.Dy())
+	}
+	jpgMeta, err := inst.Drive().InspectPreview(ctx, workspaceID, itemIDByPath("Photos/Arashiyama-Bamboo-Grove.jpg"), false)
+	if err != nil {
+		t.Fatalf("InspectPreview(JPEG): %v", err)
+	}
+	if jpgMeta.Handler != "image" || jpgMeta.MediaType != "image/jpeg" || !jpgMeta.ThumbnailSupported ||
+		jpgMeta.Width == nil || *jpgMeta.Width != 640 || jpgMeta.Height == nil || *jpgMeta.Height != 480 {
+		t.Errorf("unexpected JPEG preview metadata: %+v", jpgMeta)
+	}
+
+	// 2. Valid PNG raster photo.
+	pngPath := filepath.Join(wsRoot, "Photos", "Philosophers-Path-Canal.png")
+	pngBytes, err := os.ReadFile(pngPath)
+	if err != nil {
+		t.Fatalf("read %s: %v", pngPath, err)
+	}
+	if !bytes.HasPrefix(pngBytes, []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}) {
+		t.Fatalf("PNG missing signature: %x", pngBytes[:min(len(pngBytes), 8)])
+	}
+	pngImg, err := png.Decode(bytes.NewReader(pngBytes))
+	if err != nil {
+		t.Fatalf("png.Decode(Philosophers-Path-Canal.png): %v", err)
+	}
+	if b := pngImg.Bounds(); b.Dx() != 640 || b.Dy() != 480 {
+		t.Errorf("PNG dimensions = %dx%d, want 640x480", b.Dx(), b.Dy())
+	}
+	pngMeta, err := inst.Drive().InspectPreview(ctx, workspaceID, itemIDByPath("Photos/Philosophers-Path-Canal.png"), false)
+	if err != nil {
+		t.Fatalf("InspectPreview(PNG): %v", err)
+	}
+	if pngMeta.Handler != "image" || pngMeta.MediaType != "image/png" || !pngMeta.ThumbnailSupported ||
+		pngMeta.Width == nil || *pngMeta.Width != 640 || pngMeta.Height == nil || *pngMeta.Height != 480 {
+		t.Errorf("unexpected PNG preview metadata: %+v", pngMeta)
+	}
+
+	// 3. Valid PDF document (header, exact xref offset, trailer, %%EOF, preview handler).
+	pdfPath := filepath.Join(wsRoot, "Travel", "Kyoto-Guesthouse-Booking.pdf")
+	pdfBytes, err := os.ReadFile(pdfPath)
+	if err != nil {
+		t.Fatalf("read %s: %v", pdfPath, err)
+	}
+	if !bytes.HasPrefix(pdfBytes, []byte("%PDF-1.4\n")) || !bytes.HasSuffix(pdfBytes, []byte("%%EOF\n")) {
+		t.Fatalf("PDF missing %%PDF-1.4 header or %%%%EOF trailer")
+	}
+	startxrefIdx := bytes.LastIndex(pdfBytes, []byte("startxref\n"))
+	if startxrefIdx < 0 {
+		t.Fatal("PDF missing startxref")
+	}
+	afterStart := pdfBytes[startxrefIdx+len("startxref\n"):]
+	nl := bytes.IndexByte(afterStart, '\n')
+	if nl <= 0 {
+		t.Fatal("PDF malformed startxref line")
+	}
+	xrefOffset, err := strconv.Atoi(strings.TrimSpace(string(afterStart[:nl])))
+	if err != nil || xrefOffset <= 0 || xrefOffset >= len(pdfBytes) || !bytes.HasPrefix(pdfBytes[xrefOffset:], []byte("xref\n")) {
+		t.Fatalf("PDF startxref offset %d does not point to xref table", xrefOffset)
+	}
+	pdfMeta, err := inst.Drive().InspectPreview(ctx, workspaceID, itemIDByPath("Travel/Kyoto-Guesthouse-Booking.pdf"), false)
+	if err != nil {
+		t.Fatalf("InspectPreview(PDF): %v", err)
+	}
+	if pdfMeta.Handler != "pdf" || pdfMeta.MediaType != "application/pdf" {
+		t.Errorf("unexpected PDF preview metadata: %+v", pdfMeta)
+	}
+
+	// 4. Valid WAV audio clip (RIFF/WAVE, PCM fmt, non-empty data, LIST/INFO metadata).
+	wavPath := filepath.Join(wsRoot, "Travel", "Kyoto-Temple-Chime.wav")
+	wavBytes, err := os.ReadFile(wavPath)
+	if err != nil {
+		t.Fatalf("read %s: %v", wavPath, err)
+	}
+	if len(wavBytes) < 44 || string(wavBytes[0:4]) != "RIFF" || string(wavBytes[8:12]) != "WAVE" {
+		t.Fatalf("WAV missing RIFF/WAVE header")
+	}
+	if riffSize := binary.LittleEndian.Uint32(wavBytes[4:8]); int(riffSize)+8 != len(wavBytes) {
+		t.Errorf("WAV RIFF chunk size = %d, want %d", riffSize, len(wavBytes)-8)
+	}
+	wavMeta, err := inst.Drive().InspectPreview(ctx, workspaceID, itemIDByPath("Travel/Kyoto-Temple-Chime.wav"), false)
+	if err != nil {
+		t.Fatalf("InspectPreview(WAV): %v", err)
+	}
+	if wavMeta.Handler != "audio" || wavMeta.MediaType != "audio/wav" || wavMeta.Audio == nil ||
+		wavMeta.Audio.Title != "Kyoto Temple Chime" || wavMeta.Audio.Artist != "Maya Lin" || wavMeta.Audio.Album != "Kyoto Autumn Field Notes" {
+		t.Errorf("unexpected WAV preview metadata: %+v", wavMeta)
+	}
+
+	// 5. Valid MP3 audio clip (ID3v2.3 + MPEG-1 Layer III frames + ID3 metadata).
+	mp3Path := filepath.Join(wsRoot, "Travel", "Kyoto-Walking-Note.mp3")
+	mp3Bytes, err := os.ReadFile(mp3Path)
+	if err != nil {
+		t.Fatalf("read %s: %v", mp3Path, err)
+	}
+	if len(mp3Bytes) < 10 || string(mp3Bytes[:3]) != "ID3" {
+		t.Fatalf("MP3 missing ID3v2 header")
+	}
+	id3Size := int(mp3Bytes[6])<<21 | int(mp3Bytes[7])<<14 | int(mp3Bytes[8])<<7 | int(mp3Bytes[9])
+	frameStart := 10 + id3Size
+	if frameStart+4 > len(mp3Bytes) || mp3Bytes[frameStart] != 0xff || mp3Bytes[frameStart+1]&0xe0 != 0xe0 {
+		t.Fatalf("MP3 missing MPEG frame sync after ID3v2 tag at offset %d", frameStart)
+	}
+	mp3Meta, err := inst.Drive().InspectPreview(ctx, workspaceID, itemIDByPath("Travel/Kyoto-Walking-Note.mp3"), false)
+	if err != nil {
+		t.Fatalf("InspectPreview(MP3): %v", err)
+	}
+	if mp3Meta.Handler != "audio" || mp3Meta.MediaType != "audio/mpeg" || mp3Meta.Audio == nil ||
+		mp3Meta.Audio.Title != "Kyoto Walking Audio Note" || mp3Meta.Audio.Artist != "Maya Lin" || mp3Meta.Audio.Album != "Kyoto Autumn Field Notes" {
+		t.Errorf("unexpected MP3 preview metadata: %+v", mp3Meta)
+	}
+
+	// 6. Valid MP4 video clip (ISO BMFF ftyp + moov with avc1/avcC + mdat with H.264 IDR frames).
+	mp4Path := filepath.Join(wsRoot, "Photos", "Arashiyama-River-Clip.mp4")
+	mp4Bytes, err := os.ReadFile(mp4Path)
+	if err != nil {
+		t.Fatalf("read %s: %v", mp4Path, err)
+	}
+	var topBoxes []string
+	var mdatOffset int
+	for off := 0; off+8 <= len(mp4Bytes); {
+		sz := int(binary.BigEndian.Uint32(mp4Bytes[off : off+4]))
+		if sz < 8 || off+sz > len(mp4Bytes) {
+			t.Fatalf("MP4 invalid top-level box size %d at offset %d (len=%d)", sz, off, len(mp4Bytes))
+		}
+		boxType := string(mp4Bytes[off+4 : off+8])
+		topBoxes = append(topBoxes, boxType)
+		if boxType == "mdat" {
+			mdatOffset = off
+		}
+		off += sz
+	}
+	if !slices.Equal(topBoxes, []string{"ftyp", "moov", "mdat"}) {
+		t.Fatalf("MP4 top-level boxes = %v, want [ftyp moov mdat]", topBoxes)
+	}
+	for _, needle := range []string{"mvhd", "trak", "avc1", "avcC", "stco"} {
+		if !bytes.Contains(mp4Bytes, []byte(needle)) {
+			t.Errorf("MP4 missing required box %q", needle)
+		}
+	}
+	stcoIdx := bytes.Index(mp4Bytes, []byte("stco"))
+	if stcoIdx < 4 || stcoIdx+16 > len(mp4Bytes) {
+		t.Fatalf("MP4 malformed stco box at index %d", stcoIdx)
+	}
+	chunkOffset := int(binary.BigEndian.Uint32(mp4Bytes[stcoIdx+12 : stcoIdx+16]))
+	if wantOffset := mdatOffset + 8; chunkOffset != wantOffset {
+		t.Errorf("MP4 stco chunk offset = %d, want mdat payload offset %d", chunkOffset, wantOffset)
+	} else if chunkOffset+5 > len(mp4Bytes) || mp4Bytes[chunkOffset+4] != 0x65 {
+		t.Errorf("MP4 mdat payload at %d does not start with H.264 IDR slice NAL (0x65)", chunkOffset)
+	}
+	mp4Meta, err := inst.Drive().InspectPreview(ctx, workspaceID, itemIDByPath("Photos/Arashiyama-River-Clip.mp4"), false)
+	if err != nil {
+		t.Fatalf("InspectPreview(MP4): %v", err)
+	}
+	if mp4Meta.Handler != "video" || mp4Meta.MediaType != "video/mp4" {
+		t.Errorf("unexpected MP4 preview metadata: %+v", mp4Meta)
+	}
 }

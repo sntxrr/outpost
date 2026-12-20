@@ -134,14 +134,14 @@ func TestOutpostSeedCLIShowcaseJSON(t *testing.T) {
 	if res.Mode != "showcase" {
 		t.Errorf("Mode = %q, want showcase", res.Mode)
 	}
-	if res.Email != seed.ShowcaseUserEmail || res.Username != seed.ShowcaseUsername || res.Password != seed.ShowcasePassword {
-		t.Errorf("credentials = (%q, %q, %q)", res.Email, res.Username, res.Password)
+	if res.Email != seed.ShowcaseUserEmail || res.Username != seed.ShowcaseUsername || res.Password != seed.ShowcasePassword || res.ShareLinkPassword != seed.ShowcaseSharePassword {
+		t.Errorf("credentials = (%q, %q, %q, share=%q)", res.Email, res.Username, res.Password, res.ShareLinkPassword)
 	}
 	if res.Anchor != "2026-12-08T09:00:00-08:00" {
 		t.Errorf("Anchor = %q, want 2026-12-08T09:00:00-08:00", res.Anchor)
 	}
 	if res.Counts.MailMessages != 8 || res.Counts.CalendarEvents != 17 || res.Counts.AddressBooks != 3 || res.Counts.Contacts != 34 || res.Counts.ContactGroups != 5 ||
-		res.Counts.Tasks != 17 || res.Counts.Notes != 10 || res.Counts.DriveFiles != 7 || res.Counts.ShareLinks != 1 {
+		res.Counts.Tasks != 17 || res.Counts.Notes != 12 || res.Counts.DriveFiles != 13 || res.Counts.ShareLinks != 2 {
 		t.Fatalf("unexpected showcase counts: %+v", res.Counts)
 	}
 	if res.SQLiteBusyLogs != 0 {
@@ -174,7 +174,7 @@ func TestOutpostSeedCLIShowcaseTextAndPasswordOverride(t *testing.T) {
 		"maya",
 		"custom-showcase-pass",
 		"Tasks: 17 tasks",
-		"Share Links: 1 active",
+		"Share Links: 2 active (password-protected Share Link password: " + seed.ShowcaseSharePassword + ")",
 		"SQLite busy logs: 0",
 	} {
 		if !strings.Contains(out, want) {
