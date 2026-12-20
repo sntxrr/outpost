@@ -1,0 +1,682 @@
+import {
+  newIdempotencyKey,
+  requireData,
+  type OutpostApiClient,
+} from '@outpost/api-client';
+import {
+  keepPreviousData,
+  useQuery,
+  type UseQueryResult,
+} from '@tanstack/react-query';
+import { useEffect, useMemo, useSyncExternalStore } from 'react';
+
+import {
+  addCivilDays,
+  CALENDARS_QUERY_KEY,
+  fetchCalendars,
+  isValidCivilDate,
+  PREFERENCES_QUERY_KEY,
+  type CalendarResource,
+  type ServerPreferences,
+} from '@/calendar-primitives';
+import { useOptionalMobileRuntime } from '@/core';
+import {
+  buildStorageLayout,
+  createExpoTextFileStore,
+  joinStoragePath,
+  upsertCalendarOccurrences,
+  upsertTasksFromResources,
+  type CacheStore,
+  type NormalizedStorageScope,
+  type StorageLayout,
+  type StorageRootPaths,
+  type StorageScope,
+  type TextFileStore,
+} from '@/storage';
+
+import {
+  isCalendarViewMode,
+  resolveCalendarViewForLayout,
+  type BirthdayOccurrence,
+  type CalendarEventResource,
+  type CalendarTaskResource,
+  type CalendarViewMode,
+} from './calendar-projection';
+
+/**
+ * TanStack Query keys rooted under `['calendar', ...]`, `['calendar-birthdays', ...]`,
+ * and `['tasks', ...]` so `mobile/src/sync/invalidation.ts` refreshes them automatically
+ * on SSE `item.changed` and `/api/v1/sync/changes` delta catch-up.
+ */
+export const CALENDAR_QUERY_KEYS = {
+  root: ['calendar'] as const,
+  calendars: CALENDARS_QUERY_KEY,
+  occurrences: (start: string, end: string, timezone: string) =>
+    ['calendar', 'occurrences', start, end, timezone] as const,
+  birthdaysRoot: ['calendar-birthdays'] as const,
+  birthdays: (from: string, to: string) => ['calendar-birthdays', from, to] as const,
+  tasksRoot: ['tasks'] as const,
+  tasks: (from: string, to: string, timezone: string) =>
+    ['tasks', 'calendar', from, to, timezone] as const,
+  preferences: PREFERENCES_QUERY_KEY,
+} as const;
+
+/** Max days per `/api/v1/calendar/occurrences` request (API limit is 93). */
+const MAX_OCCURRENCE_CHUNK_DAYS = 90;
+/** Max inclusive span per `/api/v1/calendar/birthdays` request (API limit is 61 days after `from`). */
+const MAX_BIRTHDAY_CHUNK_DAYS = 60;
+const CALENDAR_TASKS_PAGE_LIMIT = 200;
+
+export interface CalendarOccurrencesRangeResult {
+  readonly items: readonly CalendarEventResource[];
+  readonly incomplete: boolean;
+}
+
+export interface FetchCalendarOccurrencesRangeOptions {
+  /** Inclusive start civil date (`YYYY-MM-DD`). */
+  readonly start: string;
+  /** Exclusive end civil date (`YYYY-MM-DD`). */
+  readonly end: string;
+  /** IANA timezone in which range bounds are interpreted. */
+  readonly timezone: string;
+  readonly signal?: AbortSignal;
+  /** Optional cache.db store hydrated with fetched occurrences for offline FTS5 search. */
+  readonly cacheStore?: CacheStore | null;
+  readonly calendarNameById?: ReadonlyMap<string, string> | Readonly<Record<string, string>>;
+}
+
+function buildOccurrenceChunks(
+  start: string,
+  end: string,
+): readonly { readonly start: string; readonly end: string }[] {
+  if (!isValidCivilDate(start) || !isValidCivilDate(end) || start >= end) {
+    return [];
+  }
+  const chunks: { readonly start: string; readonly end: string }[] = [];
+  let cursor = start;
+  while (cursor < end) {
+    const candidateEnd = addCivilDays(cursor, MAX_OCCURRENCE_CHUNK_DAYS);
+    const chunkEnd = candidateEnd && candidateEnd < end ? candidateEnd : end;
+    chunks.push({ start: cursor, end: chunkEnd });
+    if (chunkEnd === end) {
+      break;
+    }
+    cursor = chunkEnd;
+  }
+  return chunks;
+}
+
+function buildBirthdayChunks(
+  from: string,
+  to: string,
+): readonly { readonly from: string; readonly to: string }[] {
+  if (!isValidCivilDate(from) || !isValidCivilDate(to) || from > to) {
+    return [];
+  }
+  const chunks: { readonly from: string; readonly to: string }[] = [];
+  let cursor = from;
+  while (cursor <= to) {
+    const candidateTo = addCivilDays(cursor, MAX_BIRTHDAY_CHUNK_DAYS);
+    const chunkTo = candidateTo && candidateTo < to ? candidateTo : to;
+    chunks.push({ from: cursor, to: chunkTo });
+    if (chunkTo === to) {
+      break;
+    }
+    cursor = addCivilDays(chunkTo, 1);
+  }
+  return chunks;
+}
+
+/**
+ * Fetches all Calendar event occurrences across `[start, end)` in chunks respecting
+ * the API's 93-day window limit, paginates every chunk, deduplicates occurrences,
+ * and hydrates `cache.db`'s FTS5 `calendar_search_items` table.
+ */
+export async function fetchCalendarOccurrencesRange(
+  apiClient: OutpostApiClient,
+  options: FetchCalendarOccurrencesRangeOptions,
+): Promise<CalendarOccurrencesRangeResult> {
+  const chunks = buildOccurrenceChunks(options.start, options.end);
+  if (chunks.length === 0) {
+    return { items: [], incomplete: false };
+  }
+
+  const seen = new Set<string>();
+  const items: CalendarEventResource[] = [];
+  let incomplete = false;
+
+  for (const chunk of chunks) {
+    let after: string | undefined;
+    do {
+      const result = await apiClient.GET('/api/v1/calendar/occurrences', {
+        signal: options.signal,
+        params: {
+          query: {
+            start: chunk.start,
+            end: chunk.end,
+            timezone: options.timezone,
+            ...(after ? { after } : {}),
+          },
+        },
+      });
+      const page = requireData(result);
+      incomplete ||= Boolean(page.incomplete);
+      for (const item of page.items ?? []) {
+        const dedupeKey = `${item.id}::${item.recurrence_id ?? ''}::${item.start}`;
+        if (!seen.has(dedupeKey)) {
+          seen.add(dedupeKey);
+          items.push(item);
+        }
+      }
+      after = page.next_cursor ?? undefined;
+    } while (after);
+  }
+
+  if (options.cacheStore && items.length > 0) {
+    await upsertCalendarOccurrences(options.cacheStore, items, {
+      calendarNameById: options.calendarNameById,
+    }).catch(() => undefined);
+  }
+
+  return { items, incomplete };
+}
+
+export interface FetchBirthdayOccurrencesRangeOptions {
+  /** Inclusive first civil date (`YYYY-MM-DD`). */
+  readonly from: string;
+  /** Inclusive last civil date (`YYYY-MM-DD`). */
+  readonly to: string;
+  readonly signal?: AbortSignal;
+}
+
+/**
+ * Fetches read-only Birthdays Calendar occurrences across `[from, to]` in <= 60-day
+ * chunks, always following `next_cursor` even when a page returns empty items.
+ */
+export async function fetchBirthdayOccurrencesRange(
+  apiClient: OutpostApiClient,
+  options: FetchBirthdayOccurrencesRangeOptions,
+): Promise<readonly BirthdayOccurrence[]> {
+  const chunks = buildBirthdayChunks(options.from, options.to);
+  if (chunks.length === 0) {
+    return [];
+  }
+
+  const seen = new Set<string>();
+  const items: BirthdayOccurrence[] = [];
+
+  for (const chunk of chunks) {
+    let after: string | undefined;
+    do {
+      const result = await apiClient.GET('/api/v1/calendar/birthdays', {
+        signal: options.signal,
+        params: {
+          query: {
+            from: chunk.from,
+            to: chunk.to,
+            ...(after ? { after } : {}),
+          },
+        },
+      });
+      const page = requireData(result);
+      for (const item of page.items ?? []) {
+        const dedupeKey = `${item.contact_id}::${item.date}`;
+        if (!seen.has(dedupeKey)) {
+          seen.add(dedupeKey);
+          items.push(item);
+        }
+      }
+      after = page.next_cursor ?? undefined;
+    } while (after);
+  }
+
+  return items;
+}
+
+export interface FetchCalendarTasksRangeOptions {
+  /** Inclusive `due_from` civil date (`YYYY-MM-DD`). */
+  readonly from: string;
+  /** Inclusive `due_to` civil date (`YYYY-MM-DD`). */
+  readonly to: string;
+  /** Viewer timezone for due-date interpretation. */
+  readonly timezone: string;
+  readonly signal?: AbortSignal;
+  /** Optional cache.db store hydrated with fetched Tasks for offline FTS5 search. */
+  readonly cacheStore?: CacheStore | null;
+}
+
+/**
+ * Fetches Tasks due within `[from, to]` for the `Tasks calendar` projection and
+ * hydrates `cache.db`'s FTS5 `tasks_search_items` table.
+ */
+export async function fetchCalendarTasksRange(
+  apiClient: OutpostApiClient,
+  options: FetchCalendarTasksRangeOptions,
+): Promise<readonly CalendarTaskResource[]> {
+  if (!isValidCivilDate(options.from) || !isValidCivilDate(options.to) || options.from > options.to) {
+    return [];
+  }
+
+  const seen = new Set<string>();
+  const items: CalendarTaskResource[] = [];
+  let after: string | undefined;
+
+  for (;;) {
+    const result = await apiClient.GET('/api/v1/tasks', {
+      signal: options.signal,
+      params: {
+        query: {
+          due_from: options.from,
+          due_to: options.to,
+          timezone: options.timezone,
+          limit: CALENDAR_TASKS_PAGE_LIMIT,
+          ...(after ? { after } : {}),
+        },
+      },
+    });
+    const page = requireData(result);
+    for (const item of page.items ?? []) {
+      if (!seen.has(item.id)) {
+        seen.add(item.id);
+        items.push(item);
+      }
+    }
+    if (!page.has_more || !page.next_cursor) {
+      break;
+    }
+    after = page.next_cursor;
+  }
+
+  if (options.cacheStore && items.length > 0) {
+    await upsertTasksFromResources(options.cacheStore, items).catch(() => undefined);
+  }
+
+  return items;
+}
+
+/**
+ * Checks off or unchecks a `Tasks calendar` item in place via `/api/v1/tasks/{id}/complete`
+ * or `/uncomplete` with an `Idempotency-Key` and optimistic ETag precondition.
+ */
+export async function toggleCalendarTaskCompletion(
+  apiClient: OutpostApiClient,
+  options: {
+    readonly task: Pick<CalendarTaskResource, 'id' | 'etag'>;
+    readonly nextDone: boolean;
+    readonly timezone: string;
+    readonly idempotencyKey?: string;
+  },
+): Promise<void> {
+  const key = options.idempotencyKey ?? newIdempotencyKey();
+  const headers: { 'Idempotency-Key': string; 'If-Match'?: string } = {
+    'Idempotency-Key': key,
+    ...(options.task.etag ? { 'If-Match': options.task.etag } : {}),
+  };
+
+  if (options.nextDone) {
+    const result = await apiClient.POST('/api/v1/tasks/{id}/complete', {
+      params: {
+        path: { id: options.task.id },
+        query: { timezone: options.timezone },
+        header: headers,
+      },
+    });
+    requireData(result);
+    return;
+  }
+
+  const result = await apiClient.POST('/api/v1/tasks/{id}/uncomplete', {
+    params: {
+      path: { id: options.task.id },
+      query: { timezone: options.timezone },
+      header: headers,
+    },
+    body: {},
+  });
+  requireData(result);
+}
+
+/** Fetches synced user preferences (`/api/v1/me/preferences`). */
+export async function fetchCalendarPreferences(
+  apiClient: OutpostApiClient,
+  options?: { readonly signal?: AbortSignal },
+): Promise<ServerPreferences> {
+  const result = await apiClient.GET('/api/v1/me/preferences', {
+    signal: options?.signal,
+  });
+  return requireData(result);
+}
+
+export function useCalendarCalendarsQuery(
+  apiClient: OutpostApiClient | null,
+  enabled = true,
+): UseQueryResult<readonly CalendarResource[], Error> {
+  return useQuery({
+    queryKey: CALENDAR_QUERY_KEYS.calendars,
+    enabled: Boolean(apiClient) && enabled,
+    queryFn: ({ signal }) => fetchCalendars(apiClient!, { signal }),
+  });
+}
+
+export function useCalendarPreferencesQuery(
+  apiClient: OutpostApiClient | null,
+  enabled = true,
+): UseQueryResult<ServerPreferences, Error> {
+  return useQuery({
+    queryKey: CALENDAR_QUERY_KEYS.preferences,
+    enabled: Boolean(apiClient) && enabled,
+    queryFn: ({ signal }) => fetchCalendarPreferences(apiClient!, { signal }),
+  });
+}
+
+export function useCalendarOccurrencesQuery(
+  apiClient: OutpostApiClient | null,
+  options: {
+    readonly start: string;
+    readonly end: string;
+    readonly timezone: string;
+    readonly cacheStore?: CacheStore | null;
+    readonly calendarNameById?: ReadonlyMap<string, string> | Readonly<Record<string, string>>;
+    readonly enabled?: boolean;
+  },
+): UseQueryResult<CalendarOccurrencesRangeResult, Error> {
+  const { start, end, timezone, cacheStore, calendarNameById, enabled = true } = options;
+  return useQuery({
+    queryKey: CALENDAR_QUERY_KEYS.occurrences(start, end, timezone),
+    enabled: Boolean(apiClient) && enabled && isValidCivilDate(start) && isValidCivilDate(end) && start < end,
+    placeholderData: keepPreviousData,
+    queryFn: ({ signal }) =>
+      fetchCalendarOccurrencesRange(apiClient!, {
+        start,
+        end,
+        timezone,
+        signal,
+        cacheStore,
+        calendarNameById,
+      }),
+  });
+}
+
+export function useCalendarBirthdaysQuery(
+  apiClient: OutpostApiClient | null,
+  options: {
+    readonly from: string;
+    readonly to: string;
+    readonly enabled?: boolean;
+  },
+): UseQueryResult<readonly BirthdayOccurrence[], Error> {
+  const { from, to, enabled = true } = options;
+  return useQuery({
+    queryKey: CALENDAR_QUERY_KEYS.birthdays(from, to),
+    enabled: Boolean(apiClient) && enabled && isValidCivilDate(from) && isValidCivilDate(to) && from <= to,
+    placeholderData: keepPreviousData,
+    queryFn: ({ signal }) => fetchBirthdayOccurrencesRange(apiClient!, { from, to, signal }),
+  });
+}
+
+export function useCalendarTasksQuery(
+  apiClient: OutpostApiClient | null,
+  options: {
+    readonly from: string;
+    readonly to: string;
+    readonly timezone: string;
+    readonly cacheStore?: CacheStore | null;
+    readonly enabled?: boolean;
+  },
+): UseQueryResult<readonly CalendarTaskResource[], Error> {
+  const { from, to, timezone, cacheStore, enabled = true } = options;
+  return useQuery({
+    queryKey: CALENDAR_QUERY_KEYS.tasks(from, to, timezone),
+    enabled: Boolean(apiClient) && enabled && isValidCivilDate(from) && isValidCivilDate(to) && from <= to,
+    placeholderData: keepPreviousData,
+    queryFn: ({ signal }) =>
+      fetchCalendarTasksRange(apiClient!, {
+        from,
+        to,
+        timezone,
+        signal,
+        cacheStore,
+      }),
+  });
+}
+
+/* -------------------------------------------------------------------------- */
+/* Per-device remembered Calendar view store                                  */
+/* -------------------------------------------------------------------------- */
+
+export interface CalendarViewPreferences {
+  readonly phoneView: CalendarViewMode;
+  readonly tabletView: CalendarViewMode;
+}
+
+export const CALENDAR_VIEW_PREFERENCES_FILENAME = 'outpost-calendar-view-prefs.json';
+
+export const DEFAULT_CALENDAR_VIEW_PREFERENCES: CalendarViewPreferences = {
+  phoneView: 'agenda',
+  tabletView: 'week',
+};
+
+export interface CalendarViewPreferencesStore {
+  readonly filePath: string;
+  readonly scope: NormalizedStorageScope;
+  read(): Promise<CalendarViewPreferences | null>;
+  write(prefs: CalendarViewPreferences): Promise<void>;
+  clear(): Promise<void>;
+}
+
+function parseCalendarViewPreferencesJson(raw: string): CalendarViewPreferences | null {
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return null;
+    }
+    const rec = parsed as Record<string, unknown>;
+    const phoneView = isCalendarViewMode(rec.phoneView)
+      ? resolveCalendarViewForLayout(rec.phoneView, false)
+      : DEFAULT_CALENDAR_VIEW_PREFERENCES.phoneView;
+    const tabletView = isCalendarViewMode(rec.tabletView)
+      ? resolveCalendarViewForLayout(rec.tabletView, true)
+      : DEFAULT_CALENDAR_VIEW_PREFERENCES.tabletView;
+    return { phoneView, tabletView };
+  } catch {
+    return null;
+  }
+}
+
+export function createCalendarViewPreferencesStore(
+  layoutOrConfig:
+    | Pick<StorageLayout, 'persistentScopeDir' | 'scope'>
+    | { readonly roots: StorageRootPaths; readonly scope: StorageScope },
+  textFiles: TextFileStore = createExpoTextFileStore(),
+): CalendarViewPreferencesStore {
+  const resolved =
+    'persistentScopeDir' in layoutOrConfig
+      ? layoutOrConfig
+      : buildStorageLayout(layoutOrConfig.roots, layoutOrConfig.scope);
+  const filePath = joinStoragePath(
+    resolved.persistentScopeDir,
+    CALENDAR_VIEW_PREFERENCES_FILENAME,
+  );
+
+  return {
+    filePath,
+    scope: resolved.scope,
+    async read(): Promise<CalendarViewPreferences | null> {
+      const raw = await textFiles.readText(filePath);
+      if (raw === null) {
+        return null;
+      }
+      return parseCalendarViewPreferencesJson(raw);
+    },
+    async write(prefs: CalendarViewPreferences): Promise<void> {
+      const normalized: CalendarViewPreferences = {
+        phoneView: resolveCalendarViewForLayout(prefs.phoneView, false),
+        tabletView: resolveCalendarViewForLayout(prefs.tabletView, true),
+      };
+      await textFiles.writeText(filePath, JSON.stringify(normalized));
+    },
+    async clear(): Promise<void> {
+      await textFiles.deleteFile(filePath);
+    },
+  };
+}
+
+let currentViewPrefs: CalendarViewPreferences = DEFAULT_CALENDAR_VIEW_PREFERENCES;
+let boundViewStore: CalendarViewPreferencesStore | null = null;
+let viewStoreGeneration = 0;
+let viewMutationSeq = 0;
+let viewWriteQueue: Promise<void> = Promise.resolve();
+let defaultViewTextFiles: TextFileStore | null = null;
+const viewPrefListeners = new Set<() => void>();
+
+function getDefaultViewTextFiles(): TextFileStore {
+  if (!defaultViewTextFiles) {
+    defaultViewTextFiles = createExpoTextFileStore();
+  }
+  return defaultViewTextFiles;
+}
+
+export function setCalendarViewPreferencesTextFileStore(textFiles: TextFileStore | null): void {
+  defaultViewTextFiles = textFiles;
+}
+
+function notifyViewPrefListeners(): void {
+  for (const listener of [...viewPrefListeners]) {
+    if (viewPrefListeners.has(listener)) {
+      listener();
+    }
+  }
+}
+
+function enqueueViewPrefsPersist(
+  targetStore: CalendarViewPreferencesStore | null,
+  snapshot: CalendarViewPreferences,
+): void {
+  if (!targetStore) {
+    return;
+  }
+  const gen = viewStoreGeneration;
+  viewWriteQueue = viewWriteQueue.then(async () => {
+    if (gen !== viewStoreGeneration) {
+      return;
+    }
+    try {
+      await targetStore.write(snapshot);
+    } catch {
+      // Best-effort local persistence.
+    }
+  });
+}
+
+export function getCalendarViewPreferences(): CalendarViewPreferences {
+  return currentViewPrefs;
+}
+
+export function setRememberedCalendarView(isTablet: boolean, view: CalendarViewMode): void {
+  const normalized = resolveCalendarViewForLayout(view, isTablet);
+  if (isTablet) {
+    if (currentViewPrefs.tabletView === normalized) return;
+    viewMutationSeq += 1;
+    currentViewPrefs = { ...currentViewPrefs, tabletView: normalized };
+  } else {
+    if (currentViewPrefs.phoneView === normalized) return;
+    viewMutationSeq += 1;
+    currentViewPrefs = { ...currentViewPrefs, phoneView: normalized };
+  }
+  enqueueViewPrefsPersist(boundViewStore, currentViewPrefs);
+  notifyViewPrefListeners();
+}
+
+export async function hydrateCalendarViewPreferences(
+  store: CalendarViewPreferencesStore,
+): Promise<CalendarViewPreferences> {
+  const scopeChanged = boundViewStore?.filePath !== store.filePath;
+  boundViewStore = store;
+  if (scopeChanged) {
+    viewStoreGeneration += 1;
+    viewMutationSeq += 1;
+    currentViewPrefs = DEFAULT_CALENDAR_VIEW_PREFERENCES;
+    notifyViewPrefListeners();
+  }
+
+  const readGen = viewStoreGeneration;
+  const readSeq = viewMutationSeq;
+  let persisted: CalendarViewPreferences | null = null;
+  try {
+    persisted = await store.read();
+  } catch {
+    persisted = null;
+  }
+  if (readGen !== viewStoreGeneration || readSeq !== viewMutationSeq) {
+    return currentViewPrefs;
+  }
+  const next = persisted ?? DEFAULT_CALENDAR_VIEW_PREFERENCES;
+  if (
+    next.phoneView !== currentViewPrefs.phoneView ||
+    next.tabletView !== currentViewPrefs.tabletView
+  ) {
+    currentViewPrefs = next;
+    notifyViewPrefListeners();
+  }
+  return currentViewPrefs;
+}
+
+export async function flushCalendarViewPreferencesWrites(): Promise<void> {
+  await viewWriteQueue;
+}
+
+export function resetCalendarViewPreferences(): void {
+  viewStoreGeneration += 1;
+  viewMutationSeq += 1;
+  boundViewStore = null;
+  currentViewPrefs = DEFAULT_CALENDAR_VIEW_PREFERENCES;
+  notifyViewPrefListeners();
+}
+
+function subscribeViewPrefs(listener: () => void): () => void {
+  viewPrefListeners.add(listener);
+  return () => {
+    viewPrefListeners.delete(listener);
+  };
+}
+
+export function useCalendarViewPreference(
+  isTablet: boolean,
+  options?: { readonly store?: CalendarViewPreferencesStore | null },
+): {
+  readonly view: CalendarViewMode;
+  readonly setView: (next: CalendarViewMode) => void;
+} {
+  const mobileRuntime = useOptionalMobileRuntime();
+  const storageLayout = mobileRuntime?.storage?.layout ?? null;
+  const explicitStore = options?.store;
+
+  const autoStore = useMemo<CalendarViewPreferencesStore | null>(() => {
+    if (explicitStore !== undefined) {
+      return explicitStore;
+    }
+    if (!storageLayout) {
+      return null;
+    }
+    return createCalendarViewPreferencesStore(storageLayout, getDefaultViewTextFiles());
+  }, [explicitStore, storageLayout]);
+
+  useEffect(() => {
+    if (!autoStore) {
+      return;
+    }
+    void hydrateCalendarViewPreferences(autoStore);
+  }, [autoStore]);
+
+  const prefs = useSyncExternalStore(
+    subscribeViewPrefs,
+    getCalendarViewPreferences,
+    getCalendarViewPreferences,
+  );
+
+  const view = isTablet ? prefs.tabletView : prefs.phoneView;
+  return {
+    view,
+    setView: (next: CalendarViewMode) => setRememberedCalendarView(isTablet, next),
+  };
+}
