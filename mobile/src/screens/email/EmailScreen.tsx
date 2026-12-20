@@ -1,5 +1,6 @@
 import type { OutpostApiClient } from '@outpost/api-client';
 import {
+  keepPreviousData,
   QueryClient,
   QueryClientContext,
   QueryClientProvider,
@@ -72,6 +73,7 @@ import { useMailPreferences } from './mail-preferences';
 import {
   accountHasArchiveFolder,
   applyMailViewManualOverride,
+  buildSenderPhotoBatchKey,
   createCustomMailFolder,
   defaultMailSelection,
   deleteCustomMailFolder,
@@ -468,19 +470,6 @@ function EmailScreenInner({
     },
   });
 
-  const remoteImageSendersQuery = useQuery({
-    queryKey: MAIL_QUERY_KEYS.remoteImageSenders,
-    enabled: Boolean(apiClient) && showAvatars,
-    staleTime: 60_000,
-    queryFn: async ({ signal }) => {
-      if (!apiClient) {
-        return [];
-      }
-      const res = await apiClient.GET('/api/v1/mail/remote-image-senders', { signal });
-      return res.response.ok && res.data?.items ? res.data.items : [];
-    },
-  });
-
   const accounts = useMemo(() => accountsQuery.data ?? [], [accountsQuery.data]);
   const folders = useMemo(() => foldersQuery.data ?? [], [foldersQuery.data]);
   const views = useMemo(() => viewsQuery.data ?? [], [viewsQuery.data]);
@@ -628,29 +617,22 @@ function EmailScreenInner({
     return out;
   }, [listQuery.data?.pages, optimisticPatches, optimisticRemovedIds]);
 
-  const remoteImageAllowlist = useMemo(() => {
-    const set = new Set<string>();
-    for (const entry of remoteImageSendersQuery.data ?? []) {
-      if (entry.address) {
-        set.add(entry.address.trim().toLowerCase());
-      }
-    }
-    return set;
-  }, [remoteImageSendersQuery.data]);
-
   const senderPhotoBatchKey = useMemo(
     () =>
-      visibleItems
-        .slice(0, 100)
-        .map((i) => `${i.latestMessageId}:${i.from?.address ?? ''}`)
-        .join('|'),
+      buildSenderPhotoBatchKey(
+        visibleItems.map((i) => ({
+          email: i.from?.address,
+          messageId: i.latestMessageId,
+        })),
+      ),
     [visibleItems],
   );
 
   const senderPhotosQuery = useQuery({
     queryKey: MAIL_QUERY_KEYS.senderPhotos(senderPhotoBatchKey),
-    enabled: Boolean(apiClient) && showAvatars && visibleItems.length > 0,
+    enabled: Boolean(apiClient) && showAvatars && senderPhotoBatchKey.length > 0,
     staleTime: 30_000,
+    placeholderData: keepPreviousData,
     queryFn: async ({ signal }) => {
       if (!apiClient) {
         return new Map();
@@ -1224,7 +1206,6 @@ function EmailScreenInner({
       followUpsWaiting={followUpsQuery.data?.waiting ?? []}
       waitingToSendItems={waitingToSendItems}
       senderPhotos={senderPhotosQuery.data}
-      remoteImageAllowlist={remoteImageAllowlist}
       instanceUrl={instanceUrl}
       selectedItemId={selectedItem?.id ?? null}
       selectedIds={selectedIds}
@@ -1407,6 +1388,7 @@ function EmailScreenInner({
             threadId={selectedItem.threadId}
             messageId={selectedItem.latestMessageId}
             item={selectedItem}
+            senderPhotos={senderPhotosQuery.data}
             folderRole={activeFolderRole}
             accounts={accounts}
             folders={folders}
@@ -1440,6 +1422,7 @@ function EmailScreenInner({
             mode={explicitDetailTarget.mode}
             threadId={explicitDetailTarget.threadId}
             messageId={explicitDetailTarget.messageId}
+            senderPhotos={senderPhotosQuery.data}
             folderRole={activeFolderRole}
             accounts={accounts}
             folders={folders}

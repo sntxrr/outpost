@@ -16,6 +16,7 @@ import {
   DurableStagingPathError,
   UnsupportedInlineImageTypeError,
 } from './durable-staging';
+import { createDurableWave2StagingStore } from './durable-wave2-staging';
 import {
   createNodeBinaryFileStore,
   createNodeSqliteDriver,
@@ -238,6 +239,194 @@ INSERT INTO upload_jobs (
 PRAGMA user_version = 2;
 `;
 
+/**
+ * Independent frozen Wave 1 (v3) durable database fixture written by schema version 3
+ * (before migration 4 added `wave2_pending_entity_links` and
+ * `task_description_conflicts`). Kept as a frozen literal independent of
+ * DURABLE_MIGRATIONS so the upgrade test genuinely proves forward-only migration
+ * compatibility from Wave 1 -> Wave 2 (ADR-0036).
+ */
+const FROZEN_V3_FIXTURE_SQL = `
+PRAGMA journal_mode = WAL;
+PRAGMA synchronous = FULL;
+PRAGMA foreign_keys = ON;
+
+CREATE TABLE schema_migrations (
+  version INTEGER PRIMARY KEY,
+  name TEXT NOT NULL,
+  applied_at TEXT NOT NULL
+);
+
+CREATE TABLE pending_changes (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  id TEXT NOT NULL UNIQUE,
+  item_key TEXT NOT NULL,
+  entity_type TEXT NOT NULL,
+  entity_id TEXT NOT NULL,
+  action TEXT NOT NULL,
+  payload_json TEXT NOT NULL,
+  idempotency_key TEXT NOT NULL UNIQUE,
+  if_match TEXT,
+  status TEXT NOT NULL CHECK (status IN ('pending', 'in_flight', 'failed', 'conflict', 'waiting_user')),
+  attempt_count INTEGER NOT NULL DEFAULT 0,
+  last_error TEXT,
+  last_error_code TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  last_attempt_at TEXT,
+  next_retry_at TEXT,
+  display_label TEXT
+);
+
+CREATE INDEX idx_pending_changes_item_seq ON pending_changes (item_key, seq);
+CREATE INDEX idx_pending_changes_status_seq ON pending_changes (status, seq);
+CREATE INDEX idx_pending_changes_status_retry ON pending_changes (status, next_retry_at, seq);
+
+CREATE TABLE available_offline_marks (
+  item_id TEXT PRIMARY KEY,
+  item_kind TEXT NOT NULL CHECK (item_kind IN ('file', 'folder')),
+  local_rel_path TEXT,
+  etag TEXT,
+  marked_at TEXT NOT NULL,
+  synced_at TEXT
+);
+
+CREATE TABLE upload_jobs (
+  id TEXT PRIMARY KEY,
+  local_rel_path TEXT NOT NULL,
+  target_parent_id TEXT,
+  filename TEXT NOT NULL,
+  mime_type TEXT,
+  byte_size INTEGER NOT NULL,
+  bytes_uploaded INTEGER NOT NULL DEFAULT 0,
+  tus_upload_url TEXT,
+  idempotency_key TEXT NOT NULL UNIQUE,
+  status TEXT NOT NULL CHECK (status IN ('queued', 'uploading', 'paused', 'failed', 'completed')),
+  attempt_count INTEGER NOT NULL DEFAULT 0,
+  last_error TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE INDEX idx_upload_jobs_status_created ON upload_jobs (status, created_at);
+
+CREATE TABLE mail_pending_drafts (
+  local_draft_id TEXT PRIMARY KEY,
+  server_draft_id TEXT,
+  etag TEXT,
+  etag_trusted INTEGER NOT NULL DEFAULT 0 CHECK (etag_trusted IN (0, 1)),
+  create_dispatched INTEGER NOT NULL DEFAULT 0 CHECK (create_dispatched IN (0, 1)),
+  create_idempotency_key TEXT,
+  send_idempotency_key TEXT,
+  has_calendar_invite INTEGER NOT NULL DEFAULT 0 CHECK (has_calendar_invite IN (0, 1)),
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE UNIQUE INDEX idx_mail_pending_drafts_server_id
+  ON mail_pending_drafts (server_draft_id)
+  WHERE server_draft_id IS NOT NULL;
+
+CREATE TABLE mail_staged_attachments (
+  id TEXT PRIMARY KEY,
+  draft_local_key TEXT NOT NULL,
+  pending_change_id TEXT,
+  placeholder_id TEXT,
+  local_rel_path TEXT NOT NULL UNIQUE,
+  filename TEXT NOT NULL,
+  content_type TEXT NOT NULL,
+  byte_size INTEGER NOT NULL CHECK (byte_size >= 0),
+  is_inline INTEGER NOT NULL DEFAULT 0 CHECK (is_inline IN (0, 1)),
+  width INTEGER,
+  height INTEGER,
+  server_draft_id TEXT,
+  server_attachment_id TEXT,
+  server_content_url TEXT,
+  status TEXT NOT NULL DEFAULT 'staged' CHECK (status IN ('staged', 'uploading', 'uploaded', 'failed')),
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE INDEX idx_mail_staged_attachments_draft
+  ON mail_staged_attachments (draft_local_key, created_at);
+CREATE INDEX idx_mail_staged_attachments_pending
+  ON mail_staged_attachments (pending_change_id);
+
+INSERT INTO schema_migrations (version, name, applied_at) VALUES
+  (1, '0001_initial_pending_changes', '2026-11-01T08:00:00.000Z'),
+  (2, '0002_durable_retry_and_offline_tables', '2026-12-01T09:00:00.000Z'),
+  (3, '0003_wave1_mail_pending_staging', '2026-12-19T12:00:00.000Z');
+
+INSERT INTO pending_changes (
+  id, item_key, entity_type, entity_id, action, payload_json,
+  idempotency_key, if_match, status, attempt_count, last_error, last_error_code,
+  last_attempt_at, next_retry_at, display_label, created_at, updated_at
+) VALUES
+  (
+    'chg_v3_mail_archive',
+    'mail_msg:msg_101',
+    'mail_message',
+    'msg_101',
+    'mail.triage.archive',
+    '{"messageIds":["msg_101"]}',
+    '33333333-3333-4333-8333-333333333333',
+    NULL,
+    'pending',
+    0,
+    NULL,
+    NULL,
+    NULL,
+    NULL,
+    'Archive message',
+    '2026-12-19T15:00:00.000Z',
+    '2026-12-19T15:00:00.000Z'
+  );
+
+INSERT INTO mail_pending_drafts (
+  local_draft_id, server_draft_id, etag, etag_trusted, create_dispatched,
+  create_idempotency_key, send_idempotency_key, has_calendar_invite,
+  created_at, updated_at
+) VALUES (
+  'local_drf_v3_1',
+  'drf_srv_v3_1',
+  '"etag-drf-1"',
+  1,
+  1,
+  '44444444-4444-4444-8444-444444444444',
+  '55555555-5555-4555-8555-555555555555',
+  0,
+  '2026-12-19T15:01:00.000Z',
+  '2026-12-19T15:02:00.000Z'
+);
+
+INSERT INTO mail_staged_attachments (
+  id, draft_local_key, pending_change_id, placeholder_id, local_rel_path,
+  filename, content_type, byte_size, is_inline, width, height,
+  server_draft_id, server_attachment_id, server_content_url, status,
+  created_at, updated_at
+) VALUES (
+  'stg_v3_att_1',
+  'local_drf_v3_1',
+  NULL,
+  'outpost-staged://stg_v3_att_1',
+  'mail-attachments/drf_v3/stg_v3_att_1.jpg',
+  'inline.jpg',
+  'image/jpeg',
+  2048,
+  1,
+  320,
+  240,
+  'drf_srv_v3_1',
+  NULL,
+  NULL,
+  'staged',
+  '2026-12-19T15:01:00.000Z',
+  '2026-12-19T15:01:00.000Z'
+);
+
+PRAGMA user_version = 3;
+`;
+
 describe('Durable SQLite database and forward-only migrations (ADR-0036)', () => {
   let tempDir: string;
 
@@ -360,15 +549,16 @@ describe('Durable SQLite database and forward-only migrations (ADR-0036)', () =>
     }
 
     const driver = createNodeSqliteDriver();
+    const v3Migrations = DURABLE_MIGRATIONS.slice(0, 3);
     const upgraded = await openDurableDatabase({
       dbPath: durablePath,
       driver,
+      migrations: v3Migrations,
       now: () => '2026-12-19T12:00:00.000Z',
     });
 
     try {
       expect(upgraded.schemaVersion).toBe(3);
-      expect(CURRENT_DURABLE_SCHEMA_VERSION).toBe(3);
       const userVersion = await upgraded.db.getFirst<{ user_version: number }>(
         'PRAGMA user_version',
       );
@@ -437,9 +627,206 @@ describe('Durable SQLite database and forward-only migrations (ADR-0036)', () =>
     }
 
     // Re-opening after v2 -> v3 upgrade is idempotent.
-    const reopened = await openDurableDatabase({ dbPath: durablePath, driver });
+    const reopened = await openDurableDatabase({
+      dbPath: durablePath,
+      driver,
+      migrations: v3Migrations,
+    });
     try {
       expect(reopened.schemaVersion).toBe(3);
+      expect(await reopened.countPendingChanges()).toBe(1);
+    } finally {
+      await reopened.close();
+    }
+  });
+
+  it('upgrades a frozen Wave 1 (v3) fixture durable DB cleanly to v4 without data loss', async () => {
+    const durablePath = path.join(tempDir, 'durable-v3-fixture.db');
+    const rawFixture = new DatabaseSync(durablePath);
+    try {
+      rawFixture.exec(FROZEN_V3_FIXTURE_SQL);
+    } finally {
+      rawFixture.close();
+    }
+
+    const driver = createNodeSqliteDriver();
+    const upgraded = await openDurableDatabase({
+      dbPath: durablePath,
+      driver,
+      now: () => '2026-12-20T06:30:00.000Z',
+    });
+
+    try {
+      expect(upgraded.schemaVersion).toBe(4);
+      expect(CURRENT_DURABLE_SCHEMA_VERSION).toBe(4);
+      const userVersion = await upgraded.db.getFirst<{ user_version: number }>(
+        'PRAGMA user_version',
+      );
+      expect(userVersion?.user_version).toBe(4);
+
+      const migrations = await upgraded.getAppliedMigrations();
+      expect(migrations).toEqual([
+        {
+          version: 1,
+          name: '0001_initial_pending_changes',
+          appliedAt: '2026-11-01T08:00:00.000Z',
+        },
+        {
+          version: 2,
+          name: '0002_durable_retry_and_offline_tables',
+          appliedAt: '2026-12-01T09:00:00.000Z',
+        },
+        {
+          version: 3,
+          name: '0003_wave1_mail_pending_staging',
+          appliedAt: '2026-12-19T12:00:00.000Z',
+        },
+        {
+          version: 4,
+          name: '0004_wave2_calendar_tasks_pending',
+          appliedAt: '2026-12-20T06:30:00.000Z',
+        },
+      ]);
+
+      // All v3 rows across pending_changes, mail_pending_drafts, and mail_staged_attachments remain intact.
+      const pending = await upgraded.listPendingChanges();
+      expect(pending).toHaveLength(1);
+      expect(pending[0]).toMatchObject({
+        id: 'chg_v3_mail_archive',
+        itemKey: 'mail_msg:msg_101',
+        action: 'mail.triage.archive',
+        idempotencyKey: '33333333-3333-4333-8333-333333333333',
+      });
+
+      const mailDraft = await upgraded.db.getFirst<{
+        local_draft_id: string;
+        server_draft_id: string;
+      }>('SELECT local_draft_id, server_draft_id FROM mail_pending_drafts WHERE local_draft_id = ?', [
+        'local_drf_v3_1',
+      ]);
+      expect(mailDraft).toEqual({
+        local_draft_id: 'local_drf_v3_1',
+        server_draft_id: 'drf_srv_v3_1',
+      });
+
+      const stagedAtt = await upgraded.db.getFirst<{ id: string; filename: string }>(
+        'SELECT id, filename FROM mail_staged_attachments WHERE id = ?',
+        ['stg_v3_att_1'],
+      );
+      expect(stagedAtt).toEqual({
+        id: 'stg_v3_att_1',
+        filename: 'inline.jpg',
+      });
+
+      // Verify v4 tables exist and work through createDurableWave2StagingStore.
+      const v4Tables = await upgraded.db.getAll<{ name: string }>(
+        `SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('wave2_pending_entity_links', 'task_description_conflicts') ORDER BY name`,
+      );
+      expect(v4Tables.map((t) => t.name)).toEqual([
+        'task_description_conflicts',
+        'wave2_pending_entity_links',
+      ]);
+
+      const wave2Staging = createDurableWave2StagingStore({
+        durableStore: upgraded,
+        now: () => '2026-12-20T06:35:00.000Z',
+      });
+
+      const calLink = await wave2Staging.upsertEntityLink({
+        entityType: 'calendar_event',
+        localId: 'local_evt_1',
+        createDispatched: true,
+        createIdempotencyKey: '66666666-6666-4666-8666-666666666666',
+      });
+      expect(calLink).toMatchObject({
+        entityType: 'calendar_event',
+        localId: 'local_evt_1',
+        serverId: null,
+        etag: null,
+        etagTrusted: false,
+        createDispatched: true,
+      });
+
+      const boundCal = await wave2Staging.upsertEntityLink({
+        entityType: 'calendar_event',
+        localId: 'local_evt_1',
+        serverId: 'evt_srv_101',
+        etag: '"evt-v1"',
+        etagTrusted: true,
+      });
+      expect(boundCal.serverId).toBe('evt_srv_101');
+      expect(boundCal.etag).toBe('"evt-v1"');
+      expect(boundCal.etagTrusted).toBe(true);
+      expect(
+        (await wave2Staging.getEntityLinkByServerId('calendar_event', 'evt_srv_101'))?.localId,
+      ).toBe('local_evt_1');
+      expect(await wave2Staging.resolveServerId('calendar_event', 'local_evt_1')).toBe(
+        'evt_srv_101',
+      );
+
+      // Task links and Calendar links do not collide on localId/serverId namespaces.
+      const taskLink = await wave2Staging.upsertEntityLink({
+        entityType: 'task',
+        localId: 'local_tsk_1',
+        serverId: 'tsk_srv_1',
+        etag: '"tsk-v1"',
+        etagTrusted: true,
+      });
+      expect(taskLink.entityType).toBe('task');
+      expect(await wave2Staging.listEntityLinks('calendar_event')).toHaveLength(1);
+      expect(await wave2Staging.listEntityLinks('task')).toHaveLength(1);
+      expect(await wave2Staging.listEntityLinks()).toHaveLength(2);
+
+      // Task Markdown description 412 conflict snapshot persists across reads/updates.
+      const conflict = await wave2Staging.saveTaskDescriptionConflict({
+        taskId: 'tsk_srv_1',
+        pendingChangeId: 'chg_tsk_desc_1',
+        baseEtag: '"tsk-v1"',
+        serverEtag: '"tsk-v2"',
+        localDescription: '# My offline notes\n- Do not lose this prose',
+        serverDescription: '# Server notes\n- Edited on desktop',
+        baseDescription: '# Original notes',
+      });
+      expect(conflict).toMatchObject({
+        taskId: 'tsk_srv_1',
+        pendingChangeId: 'chg_tsk_desc_1',
+        baseEtag: '"tsk-v1"',
+        serverEtag: '"tsk-v2"',
+        localDescription: '# My offline notes\n- Do not lose this prose',
+        serverDescription: '# Server notes\n- Edited on desktop',
+        baseDescription: '# Original notes',
+      });
+      expect(await wave2Staging.getTaskDescriptionConflict('tsk_srv_1')).toEqual(conflict);
+      expect(
+        await wave2Staging.getTaskDescriptionConflictByPendingChangeId('chg_tsk_desc_1'),
+      ).toEqual(conflict);
+      expect(await wave2Staging.listTaskDescriptionConflicts()).toHaveLength(1);
+
+      expect(await wave2Staging.deleteTaskDescriptionConflict('tsk_srv_1')).toBe(true);
+      expect(await wave2Staging.getTaskDescriptionConflict('tsk_srv_1')).toBeNull();
+
+      await wave2Staging.saveTaskDescriptionConflict({
+        taskId: 'tsk_srv_2',
+        pendingChangeId: 'chg_tsk_desc_2',
+        baseEtag: '"tsk-2-v1"',
+        serverEtag: '"tsk-2-v2"',
+        localDescription: 'Local v2',
+        serverDescription: 'Server v2',
+      });
+      expect(
+        await wave2Staging.deleteTaskDescriptionConflictByPendingChangeId('chg_tsk_desc_2'),
+      ).toBe(true);
+      expect(await wave2Staging.getTaskDescriptionConflict('tsk_srv_2')).toBeNull();
+      expect(await wave2Staging.deleteEntityLink('calendar_event', 'local_evt_1')).toBe(true);
+      expect(await wave2Staging.getEntityLink('calendar_event', 'local_evt_1')).toBeNull();
+    } finally {
+      await upgraded.close();
+    }
+
+    // Re-opening after v3 -> v4 upgrade is idempotent.
+    const reopened = await openDurableDatabase({ dbPath: durablePath, driver });
+    try {
+      expect(reopened.schemaVersion).toBe(4);
       expect(await reopened.countPendingChanges()).toBe(1);
     } finally {
       await reopened.close();

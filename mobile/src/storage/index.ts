@@ -48,6 +48,16 @@ export {
   type UpsertPendingMailDraftLinkInput,
 } from './durable-staging';
 export {
+  createDurableWave2StagingStore,
+  type CreateDurableWave2StagingStoreOptions,
+  type DurableWave2StagingStore,
+  type PendingWave2EntityLink,
+  type SaveTaskDescriptionConflictInput,
+  type TaskDescriptionConflictSnapshot,
+  type UpsertPendingWave2EntityLinkInput,
+  type Wave2PendingEntityType,
+} from './durable-wave2-staging';
+export {
   createExpoBinaryFileStore,
   createExpoSqliteDriver,
   createExpoStorageFilesystem,

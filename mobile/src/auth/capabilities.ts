@@ -19,6 +19,8 @@ export const MOBILE_CAPABILITIES = {
   MAIL_SWIPE_PREFERENCES: 'mail_swipe_preferences',
   UNIFIED_CONTACTS: 'unified_contacts',
   ADDRESS_BOOK_COLORS: 'address_book_colors',
+  // Wave 2 additive server capabilities
+  CALENDAR_RESPONSE_IDEMPOTENCY: 'calendar_response_idempotency',
 } as const;
 
 export type KnownMobileCapability =
@@ -45,6 +47,7 @@ export const CAPABILITY_MIN_SERVER_VERSION: Readonly<Record<KnownMobileCapabilit
   [MOBILE_CAPABILITIES.MAIL_SWIPE_PREFERENCES]: '1.1.0',
   [MOBILE_CAPABILITIES.UNIFIED_CONTACTS]: '1.1.0',
   [MOBILE_CAPABILITIES.ADDRESS_BOOK_COLORS]: '1.1.0',
+  [MOBILE_CAPABILITIES.CALENDAR_RESPONSE_IDEMPOTENCY]: '1.1.0',
 } as const;
 
 /**

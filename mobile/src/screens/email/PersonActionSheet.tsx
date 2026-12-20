@@ -5,14 +5,21 @@ import React, { useCallback, useState } from 'react';
 import { Modal, Pressable, StyleSheet, Text, View } from 'react-native';
 
 import { openComposer } from '@/navigation';
-import { shadowTokenToStyle } from '@/surfaces';
+import {
+  PersonAvatar,
+  shadowTokenToStyle,
+  type PersonAvatarPhotoSource,
+} from '@/surfaces';
 import { chromeMetrics as designChromeMetrics, useTheme } from '@/theme';
 
-import { senderAvatarHue, senderInitials, type MailAddress } from './mail-queries';
+import type { MailAddress } from './mail-queries';
 
 export interface PersonActionSheetProps {
   readonly visible: boolean;
   readonly person: MailAddress | null;
+  readonly photoUrl?: string | null;
+  readonly photoSource?: PersonAvatarPhotoSource;
+  readonly instanceUrl?: string | null;
   readonly isVip: boolean;
   readonly vipId?: string | null;
   readonly isOffline?: boolean;
@@ -56,6 +63,9 @@ function splitDisplayName(rawName: string | undefined, email: string): {
 export function PersonActionSheet({
   visible,
   person,
+  photoUrl,
+  photoSource = 'contact',
+  instanceUrl,
   isVip,
   vipId,
   isOffline = false,
@@ -218,8 +228,6 @@ export function PersonActionSheet({
   }
 
   const displayName = person.name?.trim() || person.address;
-  const initials = senderInitials(person);
-  const avatarBg = `hsl(${senderAvatarHue(person.address || displayName)}, 62%, 42%)`;
   const onlineActionsDisabled = isOffline || busyAction !== null;
 
   return (
@@ -250,9 +258,17 @@ export function PersonActionSheet({
           ]}
         >
           <View style={styles.headerRow}>
-            <View style={[styles.avatar, { backgroundColor: avatarBg }]}>
-              <Text style={styles.avatarText}>{initials}</Text>
-            </View>
+            <PersonAvatar
+              testID="person-sheet-avatar"
+              imageTestID="person-sheet-avatar-image"
+              initialsTestID="person-sheet-avatar-initials"
+              name={person.name}
+              email={person.address}
+              photoUrl={photoUrl}
+              photoSource={photoSource}
+              instanceUrl={instanceUrl}
+              size={40}
+            />
             <View style={styles.identityCol}>
               <Text
                 numberOfLines={1}
@@ -408,18 +424,6 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: 12,
-  },
-  avatar: {
-    width: 40,
-    height: 40,
-    borderRadius: 20,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  avatarText: {
-    color: '#FFFFFF',
-    fontSize: 15,
-    fontWeight: '700',
   },
   identityCol: {
     flex: 1,
