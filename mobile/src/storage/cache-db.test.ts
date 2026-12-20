@@ -129,6 +129,23 @@ describe('Cache SQLite database and TanStack Query persistence (ADR-0036)', () =
       await v2.store.close();
     }
 
+    // Rebuilding from v2 -> v3 (CACHE_SCHEMA_VERSION) clears cache again while preserving durable DB.
+    const v3 = await openCacheDatabase({
+      dbPath: cachePath,
+      driver,
+    });
+    expect(v3.rebuilt).toBe(true);
+    expect(v3.previousSchemaVersion).toBe(2);
+    expect(v3.store.schemaVersion).toBe(3);
+    try {
+      expect(await v3.store.getSyncCursor()).toBeNull();
+      expect(await v3.store.listQuerySnapshots()).toEqual([]);
+      await v3.store.setSyncCursor('305');
+      expect((await v3.store.getSyncCursor())?.lastSeq).toBe('305');
+    } finally {
+      await v3.store.close();
+    }
+
     // Sibling durable DB is completely intact.
     const durableCheck = await driver.open(durablePath);
     try {

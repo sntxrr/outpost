@@ -7,7 +7,7 @@ import type {
   SqliteTransaction,
 } from './types';
 
-export const CACHE_SCHEMA_VERSION = 2;
+export const CACHE_SCHEMA_VERSION = 3;
 
 const REQUIRED_CACHE_TABLES = [
   'query_snapshots',
@@ -17,6 +17,10 @@ const REQUIRED_CACHE_TABLES = [
   'mail_search_fts',
   'contacts_search_items',
   'contacts_search_fts',
+  'calendar_search_items',
+  'calendar_search_fts',
+  'tasks_search_items',
+  'tasks_search_fts',
   'recent_searches',
   'recent_opened_items',
 ] as const;
@@ -197,6 +201,203 @@ CREATE TRIGGER IF NOT EXISTS trg_contacts_search_items_ad
 AFTER DELETE ON contacts_search_items
 BEGIN
   DELETE FROM contacts_search_fts WHERE rowid = OLD.fts_rowid;
+END;
+
+CREATE TABLE IF NOT EXISTS calendar_search_items (
+  fts_rowid INTEGER PRIMARY KEY AUTOINCREMENT,
+  event_id TEXT NOT NULL,
+  recurrence_id TEXT NOT NULL DEFAULT '',
+  calendar_id TEXT NOT NULL,
+  calendar_name TEXT NOT NULL DEFAULT '',
+  summary TEXT NOT NULL DEFAULT '',
+  location TEXT NOT NULL DEFAULT '',
+  description TEXT NOT NULL DEFAULT '',
+  attendees_json TEXT NOT NULL DEFAULT '[]',
+  attendees_text TEXT NOT NULL DEFAULT '',
+  starts_at TEXT NOT NULL DEFAULT '',
+  ends_at TEXT NOT NULL DEFAULT '',
+  wall_start TEXT NOT NULL DEFAULT '',
+  wall_end TEXT NOT NULL DEFAULT '',
+  timezone TEXT NOT NULL DEFAULT '',
+  all_day INTEGER NOT NULL DEFAULT 0 CHECK (all_day IN (0, 1)),
+  recurring INTEGER NOT NULL DEFAULT 0 CHECK (recurring IN (0, 1)),
+  recurrence_json TEXT,
+  excluded_dates_json TEXT NOT NULL DEFAULT '[]',
+  etag TEXT,
+  indexed_at TEXT NOT NULL,
+  UNIQUE (event_id, recurrence_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_calendar_search_items_event
+  ON calendar_search_items (event_id);
+
+CREATE INDEX IF NOT EXISTS idx_calendar_search_items_calendar
+  ON calendar_search_items (calendar_id);
+
+CREATE INDEX IF NOT EXISTS idx_calendar_search_items_starts
+  ON calendar_search_items (starts_at, event_id);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS calendar_search_fts USING fts5(
+  summary,
+  location,
+  attendees,
+  description,
+  tokenize = 'unicode61 remove_diacritics 2',
+  prefix = '2 3'
+);
+
+CREATE TRIGGER IF NOT EXISTS trg_calendar_search_items_ai
+AFTER INSERT ON calendar_search_items
+BEGIN
+  INSERT INTO calendar_search_fts (
+    rowid,
+    summary,
+    location,
+    attendees,
+    description
+  )
+  VALUES (
+    NEW.fts_rowid,
+    NEW.summary,
+    NEW.location,
+    NEW.attendees_text,
+    NEW.description
+  );
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_calendar_search_items_au
+AFTER UPDATE OF summary, location, attendees_text, description ON calendar_search_items
+WHEN OLD.summary IS NOT NEW.summary
+  OR OLD.location IS NOT NEW.location
+  OR OLD.attendees_text IS NOT NEW.attendees_text
+  OR OLD.description IS NOT NEW.description
+BEGIN
+  DELETE FROM calendar_search_fts WHERE rowid = OLD.fts_rowid;
+  INSERT INTO calendar_search_fts (
+    rowid,
+    summary,
+    location,
+    attendees,
+    description
+  )
+  VALUES (
+    NEW.fts_rowid,
+    NEW.summary,
+    NEW.location,
+    NEW.attendees_text,
+    NEW.description
+  );
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_calendar_search_items_ad
+AFTER DELETE ON calendar_search_items
+BEGIN
+  DELETE FROM calendar_search_fts WHERE rowid = OLD.fts_rowid;
+END;
+
+CREATE TABLE IF NOT EXISTS tasks_search_items (
+  fts_rowid INTEGER PRIMARY KEY AUTOINCREMENT,
+  task_id TEXT NOT NULL UNIQUE,
+  task_number INTEGER NOT NULL DEFAULT 0,
+  task_ref TEXT NOT NULL DEFAULT '',
+  task_ref_search TEXT NOT NULL DEFAULT '',
+  parent_id TEXT,
+  parent_title TEXT NOT NULL DEFAULT '',
+  column_id TEXT NOT NULL DEFAULT '',
+  column_name TEXT NOT NULL DEFAULT '',
+  column_role TEXT NOT NULL DEFAULT '',
+  title TEXT NOT NULL DEFAULT '',
+  description TEXT NOT NULL DEFAULT '',
+  priority TEXT NOT NULL DEFAULT 'none',
+  due_date TEXT,
+  due_time TEXT,
+  start_date TEXT,
+  return_date TEXT,
+  completed_at TEXT,
+  archived_at TEXT,
+  deleted_at TEXT,
+  has_recurrence INTEGER NOT NULL DEFAULT 0 CHECK (has_recurrence IN (0, 1)),
+  is_blocked INTEGER NOT NULL DEFAULT 0 CHECK (is_blocked IN (0, 1)),
+  tags_json TEXT NOT NULL DEFAULT '[]',
+  tags_text TEXT NOT NULL DEFAULT '',
+  waiting_on_json TEXT NOT NULL DEFAULT '[]',
+  waiting_on_text TEXT NOT NULL DEFAULT '',
+  etag TEXT,
+  updated_at TEXT NOT NULL DEFAULT '',
+  indexed_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_tasks_search_items_column
+  ON tasks_search_items (column_id);
+
+CREATE INDEX IF NOT EXISTS idx_tasks_search_items_parent
+  ON tasks_search_items (parent_id);
+
+CREATE INDEX IF NOT EXISTS idx_tasks_search_items_lifecycle
+  ON tasks_search_items (deleted_at, archived_at, due_date);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS tasks_search_fts USING fts5(
+  task_ref,
+  title,
+  tags,
+  description,
+  waiting_on,
+  tokenize = 'unicode61 remove_diacritics 2',
+  prefix = '2 3'
+);
+
+CREATE TRIGGER IF NOT EXISTS trg_tasks_search_items_ai
+AFTER INSERT ON tasks_search_items
+BEGIN
+  INSERT INTO tasks_search_fts (
+    rowid,
+    task_ref,
+    title,
+    tags,
+    description,
+    waiting_on
+  )
+  VALUES (
+    NEW.fts_rowid,
+    NEW.task_ref_search,
+    NEW.title,
+    NEW.tags_text,
+    NEW.description,
+    NEW.waiting_on_text
+  );
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_tasks_search_items_au
+AFTER UPDATE OF task_ref_search, title, tags_text, description, waiting_on_text ON tasks_search_items
+WHEN OLD.task_ref_search IS NOT NEW.task_ref_search
+  OR OLD.title IS NOT NEW.title
+  OR OLD.tags_text IS NOT NEW.tags_text
+  OR OLD.description IS NOT NEW.description
+  OR OLD.waiting_on_text IS NOT NEW.waiting_on_text
+BEGIN
+  DELETE FROM tasks_search_fts WHERE rowid = OLD.fts_rowid;
+  INSERT INTO tasks_search_fts (
+    rowid,
+    task_ref,
+    title,
+    tags,
+    description,
+    waiting_on
+  )
+  VALUES (
+    NEW.fts_rowid,
+    NEW.task_ref_search,
+    NEW.title,
+    NEW.tags_text,
+    NEW.description,
+    NEW.waiting_on_text
+  );
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_tasks_search_items_ad
+AFTER DELETE ON tasks_search_items
+BEGIN
+  DELETE FROM tasks_search_fts WHERE rowid = OLD.fts_rowid;
 END;
 
 CREATE TABLE IF NOT EXISTS recent_searches (
