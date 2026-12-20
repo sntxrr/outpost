@@ -82,6 +82,7 @@ import {
   createWaitingMailReminderController,
   defineBackgroundMailSendTask,
   registerBackgroundMailSendTask,
+  registerCalendarReplayRules,
   registerMailReplayRules,
   setActiveBackgroundMailSendProvider,
   unregisterBackgroundMailSendTask,
@@ -94,6 +95,7 @@ import {
 import {
   attachQueryCachePersistence,
   createDurableMailStagingStore,
+  createDurableWave2StagingStore,
   createExpoBinaryFileStore,
   createExpoSqliteDriver,
   createExpoStorageFilesystem,
@@ -103,6 +105,7 @@ import {
   openMobileStorage,
   type BinaryFileStore,
   type DurableMailStagingStore,
+  type DurableWave2StagingStore,
   type MobileStorage,
   type QueryCachePersistenceHandle,
   type SqliteDatabaseDriver,
@@ -735,6 +738,8 @@ export function RootProviders({
   const [liveStorage, setLiveStorage] = useState<MobileStorage | null>(null);
   const [liveMailStagingStore, setLiveMailStagingStore] =
     useState<DurableMailStagingStore | null>(null);
+  const [liveWave2StagingStore, setLiveWave2StagingStore] =
+    useState<DurableWave2StagingStore | null>(null);
   const [liveSyncEngine, setLiveSyncEngine] = useState<MobileSyncEngine | null>(null);
   const [liveQueueEngine, setLiveQueueEngine] = useState<PendingChangesEngine | null>(null);
   const [liveWaitingMailReminder, setLiveWaitingMailReminder] =
@@ -746,6 +751,7 @@ export function RootProviders({
   const liveAuthStoreRef = useRef<OutpostAuthStore | null>(null);
   const liveStorageRef = useRef<MobileStorage | null>(null);
   const liveMailStagingStoreRef = useRef<DurableMailStagingStore | null>(null);
+  const liveWave2StagingStoreRef = useRef<DurableWave2StagingStore | null>(null);
   const livePersistenceRef = useRef<QueryCachePersistenceHandle | null>(null);
   const liveSyncEngineRef = useRef<MobileSyncEngine | null>(null);
   const liveQueueEngineRef = useRef<PendingChangesEngine | null>(null);
@@ -1689,7 +1695,9 @@ export function RootProviders({
     let cancelled = false;
     let openedStorage: MobileStorage | null = null;
     let mailStagingStore: DurableMailStagingStore | null = null;
+    let wave2StagingStore: DurableWave2StagingStore | null = null;
     let unregisterMailRules: (() => void) | null = null;
+    let unregisterCalendarRules: (() => void) | null = null;
     let detachWaitingReminder: (() => void) | null = null;
     let waitingReminder: WaitingMailReminderController | null = null;
     let persistenceHandle: QueryCachePersistenceHandle | null = null;
@@ -1801,6 +1809,19 @@ export function RootProviders({
         getAppState: () => foregroundLifecycleSource.getState(),
       });
 
+      wave2StagingStore = createDurableWave2StagingStore({
+        durableStore: storage.durable,
+      });
+      unregisterCalendarRules = registerCalendarReplayRules(queueRegistry, {
+        durableStore: storage.durable,
+        stagingStore: wave2StagingStore,
+        getCapabilities: () => {
+          const authState = liveAuthStore.getState();
+          return authState.status === 'signed_in' ? authState.capabilities : [];
+        },
+        getAppState: () => foregroundLifecycleSource.getState(),
+      });
+
       const notificationsAdapter =
         cfg?.notificationsAdapter ?? createExpoNotificationsAdapter();
       waitingReminder = createWaitingMailReminderController({
@@ -1823,11 +1844,13 @@ export function RootProviders({
       });
 
       liveMailStagingStoreRef.current = mailStagingStore;
+      liveWave2StagingStoreRef.current = wave2StagingStore;
       liveWaitingMailReminderRef.current = waitingReminder;
       liveSyncEngineRef.current = syncEngine;
       liveQueueEngineRef.current = queueEngine;
       setLiveStorage(storage);
       setLiveMailStagingStore(mailStagingStore);
+      setLiveWave2StagingStore(wave2StagingStore);
       setLiveWaitingMailReminder(waitingReminder);
       setLiveSyncEngine(syncEngine);
       setLiveQueueEngine(queueEngine);
@@ -1905,6 +1928,8 @@ export function RootProviders({
         setActiveBackgroundMailSendProvider(null);
         detachWaitingReminder?.();
         detachWaitingReminder = null;
+        unregisterCalendarRules?.();
+        unregisterCalendarRules = null;
         unregisterMailRules?.();
         unregisterMailRules = null;
 
@@ -1913,6 +1938,7 @@ export function RootProviders({
         const persistenceToDispose = persistenceHandle;
         const storageToClose = openedStorage;
         const stagingToClear = mailStagingStore;
+        const wave2StagingToClear = wave2StagingStore;
         const reminderToClear = waitingReminder;
 
         if (liveSyncEngineRef.current === syncToStop) {
@@ -1926,6 +1952,10 @@ export function RootProviders({
         if (liveMailStagingStoreRef.current === stagingToClear) {
           liveMailStagingStoreRef.current = null;
           setLiveMailStagingStore(null);
+        }
+        if (liveWave2StagingStoreRef.current === wave2StagingToClear) {
+          liveWave2StagingStoreRef.current = null;
+          setLiveWave2StagingStore(null);
         }
         if (liveWaitingMailReminderRef.current === reminderToClear) {
           liveWaitingMailReminderRef.current = null;
@@ -2111,6 +2141,7 @@ export function RootProviders({
       signOutController: liveSignOutController,
       storage: liveStorage,
       mailStagingStore: liveMailStagingStore,
+      wave2StagingStore: liveWave2StagingStore,
       syncEngine: liveSyncEngine,
       queueEngine: liveQueueEngine,
       queueRegistry,
@@ -2127,6 +2158,7 @@ export function RootProviders({
       liveSignOutController,
       liveStorage,
       liveMailStagingStore,
+      liveWave2StagingStore,
       liveSyncEngine,
       liveQueueEngine,
       queueRegistry,
