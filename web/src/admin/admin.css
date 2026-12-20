@@ -21,6 +21,8 @@
   .admin-setting-value { grid-area: value; @apply grid min-w-0 justify-items-start gap-1; overflow-wrap: anywhere; }
   .admin-setting-action { grid-area: action; @apply flex items-center justify-end gap-2; }
   .admin-setting-action > a.secondary-button { @apply inline-flex items-center no-underline; }
+  .admin-external-calls-action { @apply grid justify-items-end gap-1.5; }
+  .admin-external-calls-error { @apply max-w-xs text-end text-xs; }
   @media (width >= 640px) {
     .admin-setting-row {
       grid-template-columns: minmax(9rem, 13rem) minmax(0, 1fr) auto;
@@ -370,7 +372,7 @@
   :root[data-surface="phone"] :is(
     .admin-instant select,
     .admin-quiet-button,
-    .admin-setting-action > button,
+    .admin-setting-action button,
     .admin-setting-action > a.secondary-button
   ) {
     min-block-size: var(--phone-row-min-height);

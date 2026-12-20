@@ -2,6 +2,7 @@ import { Combobox } from '@base-ui/react/combobox';
 import { skipToken, useQuery } from '@tanstack/react-query';
 import { X } from 'lucide-react';
 import { useId, useState } from 'react';
+import { ContactAvatar, contactAvatarLook } from '../components/ui/contact-avatar';
 import { searchContactsRequest } from '../contacts/search';
 import { addAttendees, attendeeKey, attendeeOptions, filterMatchingAttendeeHits, splitAddresses } from './attendees';
 
@@ -119,10 +120,19 @@ export function AttendeeField({ userID, attendees, text, setAttendees, setText }
             const option = byEmail.get(email);
             return (
               <Combobox.Item key={email} value={email} className="calendar-attendee-suggestion">
-                {option?.name ? <>
-                  <bdi>{option.name}</bdi>
-                  <small><bdi>{email}</bdi>{option.addressBook && <> · <bdi>{option.addressBook}</bdi></>}</small>
-                </> : <bdi>Add {email}</bdi>}
+                {option?.name ? (
+                  <span className="calendar-attendee-suggestion-row">
+                    <ContactAvatar
+                      src={option.photoURL}
+                      size={28}
+                      {...contactAvatarLook(option.contactID ?? email, option.name)}
+                    />
+                    <span className="calendar-attendee-suggestion-text">
+                      <bdi>{option.name}</bdi>
+                      <small><bdi>{email}</bdi>{option.addressBook && <> · <bdi>{option.addressBook}</bdi></>}</small>
+                    </span>
+                  </span>
+                ) : <bdi>Add {email}</bdi>}
               </Combobox.Item>
             );
           }}

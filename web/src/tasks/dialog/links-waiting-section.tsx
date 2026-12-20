@@ -6,7 +6,7 @@ import { removeRecentItem } from '../../shell/recent-items';
 import { dismissDeletedBlockerRequest, toTaskLinkInputs, useResolveTaskLink } from '../api/links';
 import { patchTaskRequest } from '../api/mutations';
 import { getTaskRequest } from '../api/queries';
-import type { Task, TaskDialogSlots, TaskLink, TaskWaitingOnInput } from '../api/types';
+import type { Task, TaskDialogSlots, TaskLink, TaskWaitingOn, TaskWaitingOnInput } from '../api/types';
 import { linkKey, TaskLinksSection, type LinkCandidate } from '../link-picker';
 import { TaskWaitingOnEditor } from '../waiting-picker';
 import type { TaskDialogAutosave } from './use-task-dialog-autosave';
@@ -217,6 +217,7 @@ export function TaskDialogWaitingSection({
   autosave,
   waitingInputRef,
   slots,
+  onClose,
 }: {
   userID: string;
   task: Task;
@@ -224,8 +225,11 @@ export function TaskDialogWaitingSection({
   autosave: TaskDialogAutosave;
   waitingInputRef: RefObject<HTMLInputElement | null>;
   slots?: TaskDialogSlots;
+  onClose: (overrideTask?: Task | null) => void;
 }) {
   const waitingLabelID = useId();
+  const navigate = useNavigate();
+  const pathname = useLocation({ select: (loc) => loc.pathname });
   const {
     conflict,
     latestTaskRef,
@@ -314,6 +318,25 @@ export function TaskDialogWaitingSection({
     ],
   );
 
+  const handleOpenBlocker = useCallback(
+    (blocker: TaskWaitingOn): Promise<void> => {
+      if (blocker.kind !== 'email' || blocker.status === 'deleted') return Promise.resolve();
+      if (conflictRef.current || deletedRef.current) return Promise.resolve();
+      settleTitleAndFlush();
+      const run = inFlightRef.current.then(() => {
+        if (conflictRef.current || deletedRef.current) return;
+        const onTasksRoute = pathname === '/tasks' || pathname.startsWith('/tasks/');
+        if (!onTasksRoute) {
+          onClose(null);
+        }
+        void navigate({ to: '/mail', search: { message: blocker.target_id } });
+      });
+      inFlightRef.current = run;
+      return run;
+    },
+    [conflictRef, deletedRef, inFlightRef, navigate, onClose, pathname, settleTitleAndFlush],
+  );
+
   return (
     <div className="task-field" role="group" aria-labelledby={waitingLabelID}>
       <span id={waitingLabelID} className="task-field-label">Waiting on</span>
@@ -328,6 +351,7 @@ export function TaskDialogWaitingSection({
             disabled={conflict || Boolean(task.archived_at || task.deleted_at)}
             onSaveWaitingOn={handleSaveWaitingOn}
             onDismissDeletedBlocker={handleDismissDeletedBlocker}
+            onOpenBlocker={handleOpenBlocker}
           />
         )}
       </div>

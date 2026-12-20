@@ -1,8 +1,10 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { useNavigate } from '@tanstack/react-router';
 import {
   ContactRound,
   Hash,
   Hourglass,
+  Mail,
   MessageSquareText,
   SquareCheckBig,
   X,
@@ -18,12 +20,14 @@ import {
   type RefObject,
 } from 'react';
 import { apiClient } from '../api/client';
+import { useCapabilities } from '../api/queries';
 import { APIError, requireData } from '../api/result';
 import { useSharedTags } from '../api/tags';
+import { ContactAvatar, contactAvatarLook } from '../components/ui/contact-avatar';
 import { Dialog } from '../components/ui/dialog';
 import { searchContactsRequest } from '../contacts/search';
 import { useTasksTimezone } from './api/counts';
-import { toTaskWaitingOnInputs, useDismissDeletedBlocker } from './api/links';
+import { searchWorkspaceLinks, toTaskWaitingOnInputs, useDismissDeletedBlocker } from './api/links';
 import { patchTaskRequest } from './api/mutations';
 import { useTask } from './api/queries';
 import type { Task, TaskWaitingOn, TaskWaitingOnInput, TaskWaitingOnKind } from './api/types';
@@ -36,6 +40,7 @@ const WAITING_KIND_TABS: readonly { value: WaitingKindTab; label: string }[] = [
   { value: 'all', label: 'All' },
   { value: 'task', label: 'Task' },
   { value: 'contact', label: 'Contact' },
+  { value: 'email', label: 'Email' },
   { value: 'tag', label: 'Tag' },
   { value: 'text', label: 'Text' },
 ];
@@ -47,6 +52,7 @@ interface WaitingOption {
   label: string;
   subtitle?: string;
   taskRef?: string;
+  photoURL?: string;
 }
 
 export function isTaskBlocked(task: Pick<Task, 'is_blocked' | 'waiting_on'>): boolean {
@@ -137,9 +143,23 @@ export function WaitingLine({
               >
                 {blocker.label}
               </span>
+            ) : blocker.kind === 'email' && blocker.status === 'deleted' ? (
+              <span
+                className="task-waiting-inline-deleted"
+                data-deleted-email="true"
+                data-testid={`task-waiting-deleted-email-${task.ref}`}
+                title="Deleted email"
+              >
+                {blocker.label}
+              </span>
             ) : blocker.kind === 'task' ? (
               <span className="task-waiting-item" title={blocker.label}>
                 {blocker.task_ref || blocker.label}
+              </span>
+            ) : blocker.kind === 'email' ? (
+              <span className="task-waiting-item task-waiting-item-email" title={blocker.label}>
+                <Mail size={10} aria-hidden="true" className="task-waiting-item-icon" />
+                {blocker.label}
               </span>
             ) : blocker.kind === 'tag' ? (
               <span className="task-waiting-item">#{blocker.label}</span>
@@ -160,6 +180,8 @@ function WaitingChipIcon({ kind }: { kind: TaskWaitingOnKind }) {
       return <SquareCheckBig size={11} aria-hidden="true" />;
     case 'contact':
       return <ContactRound size={11} aria-hidden="true" />;
+    case 'email':
+      return <Mail size={11} aria-hidden="true" />;
     case 'tag':
       return <Hash size={11} aria-hidden="true" />;
     case 'text':
@@ -192,6 +214,7 @@ export function TaskWaitingOnEditor({
   autoOpen = false,
   onSaveWaitingOn,
   onDismissDeletedBlocker,
+  onOpenBlocker,
 }: {
   userID: string;
   task: Task;
@@ -200,13 +223,23 @@ export function TaskWaitingOnEditor({
   autoOpen?: boolean;
   onSaveWaitingOn: (next: TaskWaitingOnInput[]) => Promise<void>;
   onDismissDeletedBlocker: (targetID: string) => Promise<void>;
+  onOpenBlocker?: (blocker: TaskWaitingOn) => void | Promise<void>;
 }) {
   const timezone = useTasksTimezone(userID);
+  const { data: capabilities } = useCapabilities(userID);
+  const emailAllowed = capabilities
+    ? capabilities.features.mail !== false && (capabilities.capabilities?.includes('task_waiting_on_email') ?? true)
+    : true;
+  const visibleTabs = useMemo(
+    () => (emailAllowed ? WAITING_KIND_TABS : WAITING_KIND_TABS.filter((item) => item.value !== 'email')),
+    [emailAllowed],
+  );
   const listboxID = useId();
   const internalInputRef = useRef<HTMLInputElement | null>(null);
   const inputRef = externalInputRef ?? internalInputRef;
 
   const [tab, setTab] = useState<WaitingKindTab>('all');
+  const activeTab: WaitingKindTab = tab === 'email' && !emailAllowed ? 'all' : tab;
   const [query, setQuery] = useState('');
   const [debouncedQuery, setDebouncedQuery] = useState('');
   const [open, setOpen] = useState(autoOpen);
@@ -233,11 +266,11 @@ export function TaskWaitingOnEditor({
 
   // Prefix-aware routing when in "All" mode: @ searches Contacts only, # searches Tags only.
   const effectiveMode: WaitingKindTab = useMemo(() => {
-    if (tab !== 'all') return tab;
+    if (activeTab !== 'all') return activeTab;
     if (query.startsWith('@')) return 'contact';
     if (query.startsWith('#')) return 'tag';
     return 'all';
-  }, [query, tab]);
+  }, [activeTab, query]);
 
   const strippedQuery = useMemo(() => {
     const q = debouncedQuery;
@@ -248,6 +281,7 @@ export function TaskWaitingOnEditor({
 
   const wantsTasks = open && !disabled && (effectiveMode === 'all' || effectiveMode === 'task');
   const wantsContacts = open && !disabled && (effectiveMode === 'all' || effectiveMode === 'contact');
+  const wantsEmails = open && !disabled && emailAllowed && (effectiveMode === 'all' || effectiveMode === 'email');
   const wantsTags = open && !disabled && (effectiveMode === 'all' || effectiveMode === 'tag');
 
   // Browse active Board tasks when input is empty; search Tasks when typing.
@@ -285,7 +319,7 @@ export function TaskWaitingOnEditor({
     staleTime: 15_000,
     queryFn: async ({ signal }) => {
       const books = requireData(await apiClient.GET('/api/v1/address-books', { signal }));
-      const collected: Array<{ id: string; name: string; subtitle?: string }> = [];
+      const collected: Array<{ id: string; name: string; subtitle?: string; photoURL?: string }> = [];
       for (const book of (books.items ?? []).slice(0, 3)) {
         const page = requireData(
           await apiClient.GET('/api/v1/address-books/{id}/contacts', {
@@ -300,6 +334,7 @@ export function TaskWaitingOnEditor({
             id: c.id,
             name,
             subtitle: c.email && c.email !== name ? c.email : c.organization || undefined,
+            photoURL: c.photo_url,
           });
           if (collected.length >= 8) return collected;
         }
@@ -314,6 +349,39 @@ export function TaskWaitingOnEditor({
     staleTime: 10_000,
     queryFn: async ({ signal }) =>
       searchContactsRequest({ q: strippedQuery, limit: 8 }, signal),
+  });
+
+  const browseEmailsQuery = useQuery({
+    queryKey: ['tasks', userID, 'waiting-picker-emails-browse'],
+    enabled: wantsEmails && strippedQuery.length === 0,
+    staleTime: 15_000,
+    queryFn: async ({ signal }) => {
+      const page = requireData(
+        await apiClient.GET('/api/v1/mail/messages', {
+          signal,
+          params: { query: { view: 'all_inboxes', limit: 8 } },
+        }),
+      );
+      const collected: Array<{ id: string; subject: string; subtitle?: string }> = [];
+      for (const msg of page.items ?? []) {
+        if (msg.is_draft || msg.id.startsWith('drf_')) continue;
+        const sender = msg.from?.name?.trim() || msg.from?.address?.trim();
+        collected.push({
+          id: msg.id,
+          subject: msg.subject?.trim() || '(No subject)',
+          subtitle: sender || undefined,
+        });
+      }
+      return collected;
+    },
+  });
+
+  const searchEmailsQuery = useQuery({
+    queryKey: ['tasks', userID, 'waiting-picker-emails-search', timezone, strippedQuery],
+    enabled: wantsEmails && strippedQuery.length > 0,
+    staleTime: 10_000,
+    queryFn: async ({ signal }) =>
+      searchWorkspaceLinks({ q: strippedQuery, kinds: ['email'], limit: 8, timezone }, signal),
   });
 
   const sharedTagsQuery = useSharedTags(userID, strippedQuery, {
@@ -368,6 +436,7 @@ export function TaskWaitingOnEditor({
             targetID: hit.id,
             label: name,
             subtitle: hit.emails?.[0] && hit.emails[0] !== name ? hit.emails[0] : hit.organization || undefined,
+            photoURL: hit.photo_url,
           });
         }
       } else {
@@ -379,6 +448,36 @@ export function TaskWaitingOnEditor({
             targetID: c.id,
             label: c.name,
             subtitle: c.subtitle,
+            photoURL: c.photoURL,
+          });
+        }
+      }
+    }
+
+    if (wantsEmails) {
+      if (strippedQuery.length > 0) {
+        for (const hit of searchEmailsQuery.data?.mail ?? []) {
+          if (hit.is_draft || hit.id.startsWith('drf_')) continue;
+          if (existingKeys.has(`email:${hit.id}`)) continue;
+          const sender = hit.from?.name?.trim() || hit.from?.address?.trim();
+          out.push({
+            key: `email:${hit.id}`,
+            kind: 'email',
+            targetID: hit.id,
+            label: hit.subject?.trim() || hit.subject_highlight?.text?.trim() || '(No subject)',
+            subtitle: [sender, hit.folder_name].filter(Boolean).join(' · ') || undefined,
+          });
+        }
+      } else {
+        const limit = effectiveMode === 'email' ? 8 : 4;
+        for (const m of (browseEmailsQuery.data ?? []).slice(0, limit)) {
+          if (existingKeys.has(`email:${m.id}`)) continue;
+          out.push({
+            key: `email:${m.id}`,
+            kind: 'email',
+            targetID: m.id,
+            label: m.subject,
+            subtitle: m.subtitle,
           });
         }
       }
@@ -433,17 +532,20 @@ export function TaskWaitingOnEditor({
   }, [
     boardTasksQuery.data,
     browseContactsQuery.data,
+    browseEmailsQuery.data,
     disabled,
     effectiveMode,
     existingKeys,
     open,
     query,
     searchContactsQuery.data?.items,
+    searchEmailsQuery.data?.mail,
     searchTasksQuery.data?.items,
     sharedTagsQuery.data,
     strippedQuery.length,
     task.id,
     wantsContacts,
+    wantsEmails,
     wantsTags,
     wantsTasks,
   ]);
@@ -527,6 +629,15 @@ export function TaskWaitingOnEditor({
           {blockers.map((blocker) => {
             const isDeletedTask = blocker.kind === 'task' && blocker.status === 'deleted';
             const isDeletedContact = blocker.kind === 'contact' && blocker.status === 'deleted';
+            const isDeletedEmail = blocker.kind === 'email' && blocker.status === 'deleted';
+            const canOpenEmail = blocker.kind === 'email' && blocker.status !== 'deleted' && Boolean(onOpenBlocker);
+            const chipText = isDeletedTask
+              ? 'Blocker deleted'
+              : blocker.kind === 'task'
+                ? `${blocker.task_ref ?? ''}${blocker.label ? ` · ${blocker.label}` : ''}`
+                : blocker.kind === 'tag'
+                  ? `#${blocker.label}`
+                  : blocker.label;
             return (
               <span
                 key={`${blocker.kind}:${blocker.target_id}`}
@@ -540,21 +651,30 @@ export function TaskWaitingOnEditor({
                     ? `Blocker deleted (${blocker.task_ref ? `${blocker.task_ref} · ` : ''}${blocker.label})`
                     : isDeletedContact
                       ? `Deleted contact: ${blocker.label}`
-                      : blocker.kind === 'task'
-                        ? `${blocker.task_ref ?? ''} ${blocker.label}`.trim()
-                        : blocker.label
+                      : isDeletedEmail
+                        ? `Deleted email: ${blocker.label}`
+                        : blocker.kind === 'task'
+                          ? `${blocker.task_ref ?? ''} ${blocker.label}`.trim()
+                          : blocker.label
                 }
               >
-                <WaitingChipIcon kind={blocker.kind} />
-                <span className="task-waiting-chip-label">
-                  {isDeletedTask
-                    ? 'Blocker deleted'
-                    : blocker.kind === 'task'
-                      ? `${blocker.task_ref ?? ''}${blocker.label ? ` · ${blocker.label}` : ''}`
-                      : blocker.kind === 'tag'
-                        ? `#${blocker.label}`
-                        : blocker.label}
-                </span>
+                {canOpenEmail ? (
+                  <button
+                    type="button"
+                    className="task-waiting-chip-open"
+                    aria-label={`Open email: ${blocker.label}`}
+                    data-testid={`task-waiting-open-email-${blocker.target_id}`}
+                    onClick={() => void onOpenBlocker?.(blocker)}
+                  >
+                    <WaitingChipIcon kind={blocker.kind} />
+                    <span className="task-waiting-chip-label">{chipText}</span>
+                  </button>
+                ) : (
+                  <>
+                    <WaitingChipIcon kind={blocker.kind} />
+                    <span className="task-waiting-chip-label">{chipText}</span>
+                  </>
+                )}
                 {!disabled &&
                   (isDeletedTask ? (
                     <button
@@ -598,15 +718,19 @@ export function TaskWaitingOnEditor({
               readOnly={saving}
               aria-busy={saving || undefined}
               placeholder={
-                tab === 'task'
+                activeTab === 'task'
                   ? 'Search tasks by title or T- number…'
-                  : tab === 'contact'
+                  : activeTab === 'contact'
                     ? 'Search existing contacts…'
-                    : tab === 'tag'
-                      ? 'Search or type #tag…'
-                      : tab === 'text'
-                        ? 'Type what you’re waiting on…'
-                        : 'Add task, @contact, #tag, or text…'
+                    : activeTab === 'email'
+                      ? 'Search emails by subject or sender…'
+                      : activeTab === 'tag'
+                        ? 'Search or type #tag…'
+                        : activeTab === 'text'
+                          ? 'Type what you’re waiting on…'
+                          : emailAllowed
+                            ? 'Add task, @contact, email, #tag, or text…'
+                            : 'Add task, @contact, #tag, or text…'
               }
               aria-label="Add Waiting On blocker"
               role="combobox"
@@ -663,11 +787,11 @@ export function TaskWaitingOnEditor({
           {open && (
             <div className="task-waiting-panel">
               <div className="task-waiting-tabs" role="group" aria-label="Filter blocker kind">
-                {WAITING_KIND_TABS.map((item) => (
+                {visibleTabs.map((item) => (
                   <button
                     key={item.value}
                     type="button"
-                    aria-pressed={tab === item.value}
+                    aria-pressed={activeTab === item.value}
                     className="task-waiting-tab"
                     data-testid={`task-waiting-tab-${item.value}`}
                     onMouseDown={(event) => event.preventDefault()}
@@ -693,9 +817,11 @@ export function TaskWaitingOnEditor({
                     <li className="task-waiting-empty" role="status">
                       {effectiveMode === 'contact'
                         ? 'No matching contacts'
-                        : effectiveMode === 'task'
-                          ? 'No matching tasks'
-                          : 'No matches'}
+                        : effectiveMode === 'email'
+                          ? 'No matching emails'
+                          : effectiveMode === 'task'
+                            ? 'No matching tasks'
+                            : 'No matches'}
                     </li>
                   ) : (
                     options.map((opt, idx) => (
@@ -713,7 +839,15 @@ export function TaskWaitingOnEditor({
                         }}
                         onMouseEnter={() => setActiveIndex(idx)}
                       >
-                        <WaitingChipIcon kind={opt.kind} />
+                        {opt.kind === 'contact' ? (
+                          <ContactAvatar
+                            src={opt.photoURL}
+                            size={20}
+                            {...contactAvatarLook(opt.targetID, opt.label)}
+                          />
+                        ) : (
+                          <WaitingChipIcon kind={opt.kind} />
+                        )}
                         {opt.taskRef && <span className="task-waiting-opt-ref">{opt.taskRef}</span>}
                         <span className="task-waiting-opt-label">
                           {opt.kind === 'tag'
@@ -756,11 +890,21 @@ export function WaitingOnDialog({
   close: () => void;
 }) {
   const queryClient = useQueryClient();
+  const navigate = useNavigate();
   const timezone = useTasksTimezone(userID);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const { data: freshTask } = useTask(userID, task.id);
   const activeTask = freshTask ?? task;
   const dismissDeletedBlocker = useDismissDeletedBlocker(userID);
+
+  const handleOpenBlocker = useCallback(
+    (blocker: TaskWaitingOn) => {
+      if (blocker.kind !== 'email' || blocker.status === 'deleted') return;
+      close();
+      void navigate({ to: '/mail', search: { message: blocker.target_id } });
+    },
+    [close, navigate],
+  );
 
   const handleSaveWaitingOn = useCallback(
     async (next: TaskWaitingOnInput[]) => {
@@ -800,6 +944,7 @@ export function WaitingOnDialog({
           autoOpen
           onSaveWaitingOn={handleSaveWaitingOn}
           onDismissDeletedBlocker={handleDismissDeletedBlocker}
+          onOpenBlocker={handleOpenBlocker}
         />
       </div>
     </Dialog>

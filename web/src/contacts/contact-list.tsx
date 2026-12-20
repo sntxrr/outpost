@@ -12,7 +12,7 @@ import {
 } from 'react';
 import type { components } from '../api/schema';
 import type { SelectionController, SelectionItemProps } from '../components/selection';
-import { ContactAvatar } from './contact-photo';
+import { ContactAvatar, contactAvatarLook } from '../components/ui/contact-avatar';
 import { LetterRail } from './letter-rail';
 import type { ContactIndexSection, WindowAnchor } from './use-contacts-window';
 
@@ -65,23 +65,9 @@ export function indexLetter(key: string): string {
   return '#';
 }
 
-function initials(name: string) {
-  const words = stripTag(name).split(/\s+/).filter((word) => /^[\p{L}\p{N}]/u.test(word));
-  if (!words.length) return undefined;
-  const firstChar = (word = '') => (Array.from(word)[0] ?? '').toUpperCase();
-  return words.length > 1 ? firstChar(words[0]) + firstChar(words.at(-1)) : firstChar(words[0]);
-}
-
-// A steady hue per Contact, so its initials keep their colour.
-function hue(id: string) {
-  let hash = 0;
-  for (const char of id) hash = (hash * 31 + char.charCodeAt(0)) | 0;
-  return (Math.abs(hash) % 12) * 30;
-}
-
 // avatarLook gives a Contact without a photo its coloured initials.
 export function avatarLook(id: string, name: string) {
-  return { initials: initials(name), style: { '--avatar-hue': hue(id) } as CSSProperties };
+  return contactAvatarLook(id, name);
 }
 
 // The second line tells two people with the same name apart: their
