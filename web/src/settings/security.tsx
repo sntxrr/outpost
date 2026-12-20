@@ -28,6 +28,7 @@ import {
   startPairingCountdown,
 } from './devices';
 import { buildMobilePairingQR } from './mobile-pairing-qr';
+import { PrivacySettings } from './privacy';
 import { userMCPKey } from '../mcp/query-keys';
 import './security.css';
 
@@ -40,6 +41,7 @@ const systemNow = () => Date.now();
 export function Security({ user }: { user: Profile }) {
   return <>
     <SignIn user={user} />
+    <PrivacySettings userID={user.id} />
     <SignedInDevices userID={user.id} />
     <RecentActivity userID={user.id} />
   </>;

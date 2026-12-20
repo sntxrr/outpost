@@ -2924,3 +2924,76 @@ test('Calendar pickers honor date_format, 24h, weekStart, non-zero seconds, and 
   await expect(searchDatePopover).toBeHidden();
   await expect(search).toBeVisible();
 });
+
+const ATTENDEE_SQUARE_PNG =
+  'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+
+test('Calendar attendee search renders Contact photos with initials and photo-error fallback', async ({
+  page,
+  context,
+  origin,
+}) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await post(context, origin, '/auth/setup', admin);
+
+  const booksRes = await context.request.get(`${origin}/api/v1/address-books`);
+  await expect(booksRes).toBeOK();
+  const bookID = ((await booksRes.json()) as { items: { id: string }[] }).items[0]!.id;
+
+  const dana = await post<{ id: string }>(context, origin, `/address-books/${bookID}/contacts`, {
+    first_name: 'Dana',
+    last_name: 'Rivera',
+    photo: ATTENDEE_SQUARE_PNG,
+    details: [{ kind: 'EMAIL', line: -1, label: 'Work', value: 'dana@example.test' }],
+  });
+  const sam = await post<{ id: string }>(context, origin, `/address-books/${bookID}/contacts`, {
+    first_name: 'Sam',
+    last_name: 'Patel',
+    photo: ATTENDEE_SQUARE_PNG,
+    details: [{ kind: 'EMAIL', line: -1, label: 'Work', value: 'sam@example.test' }],
+  });
+  await post(context, origin, `/address-books/${bookID}/contacts`, {
+    first_name: 'Alex',
+    last_name: 'Morgan',
+    details: [{ kind: 'EMAIL', line: -1, label: 'Work', value: 'alex@example.test' }],
+  });
+
+  await page.route((url) => url.pathname === `/api/v1/contacts/${sam.id}/photo`, (route) =>
+    route.fulfill({ status: 404, body: '' }),
+  );
+
+  const calendar = await post<{ id: string }>(context, origin, '/calendars', { name: 'Personal' });
+  await post(context, origin, '/calendar/events', {
+    calendar_id: calendar.id,
+    summary: 'Vendor kickoff',
+    start: '2027-03-14T09:00:00',
+    end: '2027-03-14T09:30:00',
+    timezone: 'UTC',
+  });
+
+  await page.goto('/calendar?view=agenda&date=2027-03-14');
+  await page.getByRole('button', { name: 'Vendor kickoff', exact: true }).press('Enter');
+  await page.getByRole('dialog', { name: 'Vendor kickoff' }).getByRole('button', { name: 'Edit event' }).press('Enter');
+  const editor = page.getByRole('dialog', { name: 'Edit event' });
+  await editor.getByRole('button', { name: 'More options' }).press('Enter');
+  const attendeeInput = editor.getByRole('combobox', { name: 'Add attendee' });
+  const attendeeList = editor.getByRole('listbox');
+
+  await attendeeInput.fill('Dana');
+  const danaOpt = attendeeList.getByRole('option').filter({ hasText: 'Dana Rivera' });
+  await expect(danaOpt).toBeVisible();
+  const danaImg = danaOpt.locator('img');
+  await expect(danaImg).toHaveAttribute('src', `/api/v1/contacts/${dana.id}/photo?v=1`);
+  await expect.poll(() => danaImg.evaluate((el: HTMLImageElement) => el.complete && el.naturalWidth > 0)).toBe(true);
+
+  await attendeeInput.fill('Sam');
+  const samOpt = attendeeList.getByRole('option').filter({ hasText: 'Sam Patel' });
+  await expect(samOpt).toBeVisible();
+  await expect(samOpt.locator('[data-avatar-source="initials"]')).toHaveText('SP');
+  await expect(samOpt.locator('img')).toHaveCount(0);
+
+  await attendeeInput.fill('Alex');
+  const alexOpt = attendeeList.getByRole('option').filter({ hasText: 'Alex Morgan' });
+  await expect(alexOpt).toBeVisible();
+  await expect(alexOpt.locator('[data-avatar-source="initials"]')).toHaveText('AM');
+});

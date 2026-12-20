@@ -238,7 +238,7 @@ export function ContactSearch({ userID, activeBook, draft, setDraft, books, allB
             >
               <button type="button" disabled={disabled} aria-current={selected === hit.id || undefined}
                 onClick={() => onSelect(hit.id, hit.address_book_id, hit.trashed)}>
-                <ContactAvatar size={36} {...avatarLook(hit.id, name)} />
+                <ContactAvatar src={hit.photo_url} size={36} {...avatarLook(hit.id, name)} />
                 <span className="contact-list-text">
                   <bdi className="contact-list-name"><HighlightedTextView value={hit.name_highlight} /></bdi>
                   {line.length > 0 && <bdi className="contact-list-detail contacts-hit-line">

@@ -2,6 +2,7 @@ import { useQuery } from '@tanstack/react-query';
 import { ChevronLeft, Copy, Ellipsis, Mail, Pencil, Phone } from 'lucide-react';
 import { useRef, useState, type ReactNode, type Ref, type RefObject } from 'react';
 import { apiClient } from '../api/client';
+import { useExternalLookupsAllowed } from '../api/queries';
 import { requireData } from '../api/result';
 import type { components } from '../api/schema';
 import { Dialog } from '../components/ui/dialog';
@@ -110,13 +111,20 @@ function compose(address: string, name: string) {
 }
 
 // What a field shows, and what its copy button copies.
-function fieldValue(detail: Detail, name: string, dateTimePrefs?: DateTimePrefsInput): { node: ReactNode; text: string } {
+export function formatContactFieldValue(
+  detail: Detail,
+  name: string,
+  dateTimePrefs?: DateTimePrefsInput,
+  externalLookupsAllowed = true,
+): { node: ReactNode; text: string } {
   if (detail.address) {
     const text = addressText(detail);
     return {
       text,
-      node: <a className="contact-link" href={'https://www.openstreetmap.org/search?query=' + encodeURIComponent(text.replaceAll('\n', ', '))}
-        target="_blank" rel="noreferrer">{text}</a>,
+      node: externalLookupsAllowed
+        ? <a className="contact-link" href={'https://www.openstreetmap.org/search?query=' + encodeURIComponent(text.replaceAll('\n', ', '))}
+            target="_blank" rel="noreferrer">{text}</a>
+        : text,
     };
   }
   const text = detail.value;
@@ -197,6 +205,7 @@ export function ContactCard({ userID, card, readOnly, busy, trashed = false, bac
   move?: () => void;
 }) {
   const dateTimePrefs = useDateTimePreferences(userID);
+  const externalLookupsAllowed = useExternalLookupsAllowed(userID);
   const name = displayName(card);
   const more = useRef<HTMLButtonElement>(null);
   const [dialog, setDialog] = useState<'vcard' | 'groups'>();
@@ -271,7 +280,7 @@ export function ContactCard({ userID, card, readOnly, busy, trashed = false, bac
             assigning={dialog === 'groups'} doneAssigning={() => setDialog(undefined)} finalFocus={more} />
           {fields.length > 0 && <dl className="contact-fields">{fields.map((detail) => {
             const label = detailName(detail);
-            const { node, text } = fieldValue(detail, name, dateTimePrefs);
+            const { node, text } = formatContactFieldValue(detail, name, dateTimePrefs, externalLookupsAllowed);
             return (
               <div key={detail.line} className="contact-field">
                 <dt>{label}{detail.label && <span> · {detail.label}</span>}</dt>

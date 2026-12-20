@@ -95,4 +95,12 @@ describe('settings search index', () => {
     expect(tasks?.keywords).toContain('stages');
     expect(tasks?.keywords).not.toContain('columns');
   });
+
+  it('indexes Allow optional external lookups under Security', () => {
+    const control = settingsControls.find((entry) => entry.hash === 'external-lookups');
+    expect(control).toBeDefined();
+    expect(control?.section).toBe('security');
+    expect(settingsSearchText(control!)).toContain('external lookups');
+    expect(settingsSearchText(control!)).toContain('privacy');
+  });
 });

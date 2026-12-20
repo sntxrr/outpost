@@ -1,6 +1,6 @@
 import type { components } from '../api/schema';
 
-type ContactHit = Pick<components['schemas']['ContactSearchHit'], 'id' | 'address_book' | 'emails' | 'name_highlight'> & {
+type ContactHit = Pick<components['schemas']['ContactSearchHit'], 'id' | 'address_book' | 'emails' | 'name_highlight' | 'photo_url'> & {
   organization?: string;
 };
 
@@ -37,6 +37,8 @@ export type AttendeeOption = {
   email: string;
   name?: string;
   addressBook?: string;
+  contactID?: string;
+  photoURL?: string;
 };
 
 // The server decides which addresses are valid. This only spots typed text
@@ -79,7 +81,14 @@ export function attendeeOptions(text: string, chosen: string[], hits: ContactHit
       const key = attendeeKey(email);
       if (seen.has(key)) continue;
       seen.add(key);
-      options.push({ key: hit.id + ':' + email, email, name: hit.name_highlight.text, addressBook: hit.address_book });
+      options.push({
+        key: hit.id + ':' + email,
+        email,
+        name: hit.name_highlight.text,
+        addressBook: hit.address_book,
+        contactID: hit.id,
+        photoURL: hit.photo_url,
+      });
     }
   }
   return options;
