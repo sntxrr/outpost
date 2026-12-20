@@ -24,8 +24,9 @@ import {
 } from '@/calendar-primitives';
 import { useOptionalMobileRuntime } from '@/core';
 import {
+  EMPTY_SENDER_PHOTOS,
   lookupMailSenderPhotosBatch,
-  type SenderPhoto,
+  type SenderPhotoRecord,
 } from '@/screens/email';
 import {
   buildStorageLayout,
@@ -729,7 +730,7 @@ export async function fetchCalendarAttendeePhotos(
   apiClient: OutpostApiClient,
   addresses: readonly string[],
   signal?: AbortSignal,
-): Promise<ReadonlyMap<string, SenderPhoto>> {
+): Promise<SenderPhotoRecord> {
   const seen = new Set<string>();
   const batchItems: { readonly from: { readonly address: string }; readonly latestMessageId: string }[] = [];
   for (const raw of addresses) {
@@ -744,7 +745,7 @@ export async function fetchCalendarAttendeePhotos(
     });
   }
   if (batchItems.length === 0) {
-    return new Map();
+    return EMPTY_SENDER_PHOTOS;
   }
   return lookupMailSenderPhotosBatch(apiClient, batchItems, signal);
 }
@@ -829,7 +830,7 @@ export function useCalendarAttendeePhotosQuery(
   apiClient: OutpostApiClient | null,
   addresses: readonly string[],
   enabled = true,
-): UseQueryResult<ReadonlyMap<string, SenderPhoto>, Error> {
+): UseQueryResult<SenderPhotoRecord, Error> {
   const normalized = useMemo(() => {
     const unique = Array.from(
       new Set(

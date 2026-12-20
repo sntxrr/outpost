@@ -21,7 +21,6 @@ import React, { useCallback, useMemo, useState } from 'react';
 import {
   ActivityIndicator,
   FlatList,
-  Modal,
   Pressable,
   SectionList,
   StyleSheet,
@@ -36,6 +35,8 @@ import {
 import {
   HairlineDivider,
   SwipeableRow,
+  SwipeDismissSheet,
+  SwipeDismissSheetScrollView,
   shadowTokenToStyle,
   type SwipeableRowAction,
 } from '@/surfaces';
@@ -73,7 +74,7 @@ import {
   type MailViewResource,
   type MailWeekStart,
   type ResolvedSwipeAction,
-  type SenderPhoto,
+  type SenderPhotoRecord,
   type WaitingToSendItemSummary,
 } from './mail-queries';
 
@@ -89,7 +90,7 @@ export interface EmailListPaneProps {
   readonly followUpsDue?: readonly MailFollowUpResource[];
   readonly followUpsWaiting?: readonly MailFollowUpResource[];
   readonly waitingToSendItems?: readonly WaitingToSendItemSummary[];
-  readonly senderPhotos?: ReadonlyMap<string, SenderPhoto>;
+  readonly senderPhotos?: SenderPhotoRecord;
   readonly remoteImageAllowlist?: ReadonlySet<string>;
   readonly instanceUrl?: string | null;
   readonly selectedItemId: string | null;
@@ -799,6 +800,49 @@ export function EmailListPane({
     [listBranchKey, selection],
   );
 
+  // VirtualizedList (SectionList & FlatList) shallow-compares `data`/`sections` and
+  // `extraData`, so passing `senderPhotos`, selection, and swipe state via `extraData`
+  // guarantees newly added/updated Contact photos backfill immediately across already-mounted rows.
+  const listExtraData = useMemo(
+    () => ({
+      senderPhotos,
+      selectedItemId,
+      selectedIds,
+      openSwipe,
+      rowDensity,
+      showAvatars,
+      showAccountColorBar,
+      isOffline,
+      isDark,
+      swipeLeftConfig,
+      swipeRightConfig,
+      collapsedSections,
+    }),
+    [
+      collapsedSections,
+      isDark,
+      isOffline,
+      openSwipe,
+      rowDensity,
+      selectedIds,
+      selectedItemId,
+      senderPhotos,
+      showAccountColorBar,
+      showAvatars,
+      swipeLeftConfig,
+      swipeRightConfig,
+    ],
+  );
+
+  const draftsExtraData = useMemo(
+    () => ({
+      openSwipe,
+      isOffline,
+      showAccountColorBar,
+    }),
+    [isOffline, openSwipe, showAccountColorBar],
+  );
+
   const renderActiveList = () => {
     // 1. Local "Waiting to send" (Pending Changes) — visually distinct from server Outbox
     if (selection.kind === 'waiting_to_send') {
@@ -1179,6 +1223,7 @@ export function EmailListPane({
         <FlatList
           testID="email-drafts-list"
           data={scopedDrafts}
+          extraData={draftsExtraData}
           keyExtractor={(item) => `${item.kind}:${item.id}`}
           refreshControl={typedRefreshControl}
           onScrollBeginDrag={handleCloseAllSwipes}
@@ -1215,6 +1260,7 @@ export function EmailListPane({
         <SectionList<EmailListItem, EmailListSection>
           testID="email-section-list"
           sections={sections}
+          extraData={listExtraData}
           keyExtractor={(item) => item.id}
           renderItem={renderChronologicalItem}
           renderSectionHeader={renderSectionHeader}
@@ -1250,6 +1296,7 @@ export function EmailListPane({
       <FlatList
         testID="email-flat-list"
         data={items}
+        extraData={listExtraData}
         keyExtractor={(item) => item.id}
         renderItem={({ item, index }) => renderStandardRow(item, index === items.length - 1)}
         refreshControl={typedRefreshControl}
@@ -1342,214 +1389,167 @@ export function EmailListPane({
         </View>
       ) : null}
 
-      {/* Snooze preset picker modal */}
-      <Modal
+      {/* Snooze preset picker sheet */}
+      <SwipeDismissSheet
         visible={snoozeModalTarget !== null}
-        transparent
-        animationType="fade"
-        onRequestClose={() => setSnoozeModalTarget(null)}
+        onDismiss={() => setSnoozeModalTarget(null)}
+        testID="email-snooze"
+        sheetTestID="email-snooze-modal"
+        backdropAccessibilityLabel="Close snooze picker"
+        tabletMaxWidth={360}
       >
-        <Pressable
-          testID="email-snooze-backdrop"
-          onPress={() => setSnoozeModalTarget(null)}
-          style={[styles.modalBackdrop, { backgroundColor: colors.overlayScrim }]}
-        >
-          <View
-            testID="email-snooze-modal"
-            style={[
-              styles.modalCard,
-              {
-                backgroundColor: colors.bgElevated,
-                borderColor: colors.borderHairline,
-                borderRadius: radii.md,
-              },
-              shadowTokenToStyle(shadows.shadowOverlay),
+        <Text style={[typography.bodyMedium, styles.modalTitle, { color: colors.textPrimary }]}>
+          Snooze until
+        </Text>
+        {snoozePresets.map((preset) => (
+          <Pressable
+            key={preset.id}
+            testID={`email-snooze-preset-${preset.id}`}
+            onPress={() => {
+              const target = snoozeModalTarget;
+              setSnoozeModalTarget(null);
+              if (!target) {
+                return;
+              }
+              onBulkAction('snooze', {
+                wakeAt: preset.wakeAt,
+                ...(target.kind === 'single' ? { targetItem: target.item } : {}),
+              });
+            }}
+            accessibilityRole="button"
+            style={({ pressed }) => [
+              styles.modalRow,
+              pressed && { backgroundColor: colors.bgHover },
             ]}
           >
-            <Text style={[typography.bodyMedium, styles.modalTitle, { color: colors.textPrimary }]}>
-              Snooze until
-            </Text>
-            {snoozePresets.map((preset) => (
-              <Pressable
-                key={preset.id}
-                testID={`email-snooze-preset-${preset.id}`}
-                onPress={() => {
-                  const target = snoozeModalTarget;
-                  setSnoozeModalTarget(null);
-                  if (!target) {
-                    return;
-                  }
-                  onBulkAction('snooze', {
-                    wakeAt: preset.wakeAt,
-                    ...(target.kind === 'single' ? { targetItem: target.item } : {}),
-                  });
-                }}
-                accessibilityRole="button"
-                style={({ pressed }) => [
-                  styles.modalRow,
-                  pressed && { backgroundColor: colors.bgHover },
-                ]}
-              >
-                <Clock size={16} color={colors.accentText} strokeWidth={1.85} />
-                <View style={styles.modalRowCopy}>
-                  <Text style={[typography.body, { color: colors.textPrimary }]}>
-                    {preset.label}
-                  </Text>
-                  <Text style={[typography.micro, { color: colors.textMuted }]}>
-                    {preset.subtitle}
-                  </Text>
-                </View>
-              </Pressable>
-            ))}
-          </View>
-        </Pressable>
-      </Modal>
-
-      {/* Move to folder picker modal */}
-      <Modal
-        visible={moveModalTarget !== null}
-        transparent
-        animationType="fade"
-        onRequestClose={() => setMoveModalTarget(null)}
-      >
-        <Pressable
-          testID="email-move-backdrop"
-          onPress={() => setMoveModalTarget(null)}
-          style={[styles.modalBackdrop, { backgroundColor: colors.overlayScrim }]}
-        >
-          <View
-            testID="email-move-modal"
-            style={[
-              styles.modalCard,
-              {
-                backgroundColor: colors.bgElevated,
-                borderColor: colors.borderHairline,
-                borderRadius: radii.md,
-              },
-              shadowTokenToStyle(shadows.shadowOverlay),
-            ]}
-          >
-            <Text style={[typography.bodyMedium, styles.modalTitle, { color: colors.textPrimary }]}>
-              Move to folder
-            </Text>
-            {isMultiAccountBulkMove ? (
-              <Text
-                testID="email-move-multi-account-notice"
-                style={[typography.secondary, { color: colors.textSecondary, padding: spacing.md }]}
-              >
-                Select messages from a single account to move them to a folder.
+            <Clock size={16} color={colors.accentText} strokeWidth={1.85} />
+            <View style={styles.modalRowCopy}>
+              <Text style={[typography.body, { color: colors.textPrimary }]}>
+                {preset.label}
               </Text>
-            ) : null}
-            {moveCandidateFolders.map((folder) => (
-              <Pressable
-                key={folder.id}
-                testID={`email-move-folder-${folder.id}`}
-                onPress={() => {
-                  const target = moveModalTarget;
-                  setMoveModalTarget(null);
-                  onBulkAction('move', {
-                    destinationFolderId: folder.id,
-                    ...(target?.kind === 'single' ? { targetItem: target.item } : {}),
-                  });
-                }}
-                accessibilityRole="button"
-                style={({ pressed }) => [
-                  styles.modalRow,
-                  pressed && { backgroundColor: colors.bgHover },
-                ]}
-              >
-                <Folder size={16} color={colors.textSecondary} strokeWidth={1.85} />
-                <Text style={[typography.body, { color: colors.textPrimary }]}>
-                  {folderDisplayLabel(folder)}
-                </Text>
-              </Pressable>
-            ))}
-          </View>
-        </Pressable>
-      </Modal>
+              <Text style={[typography.micro, { color: colors.textMuted }]}>
+                {preset.subtitle}
+              </Text>
+            </View>
+          </Pressable>
+        ))}
+      </SwipeDismissSheet>
 
-      {/* Mail Views manual override picker (excludes VIP, which is sender-managed) */}
-      <Modal
-        visible={viewsModalOpen}
-        transparent
-        animationType="fade"
-        onRequestClose={() => setViewsModalOpen(false)}
+      {/* Move to folder picker sheet */}
+      <SwipeDismissSheet
+        visible={moveModalTarget !== null}
+        onDismiss={() => setMoveModalTarget(null)}
+        testID="email-move"
+        sheetTestID="email-move-modal"
+        backdropAccessibilityLabel="Close move picker"
+        tabletMaxWidth={380}
       >
-        <Pressable
-          testID="email-views-picker-backdrop"
-          onPress={() => setViewsModalOpen(false)}
-          style={[styles.modalBackdrop, { backgroundColor: colors.overlayScrim }]}
-        >
-          <View
-            testID="email-views-picker-modal"
-            style={[
-              styles.modalCard,
-              {
-                backgroundColor: colors.bgElevated,
-                borderColor: colors.borderHairline,
-                borderRadius: radii.md,
-              },
-              shadowTokenToStyle(shadows.shadowOverlay),
-            ]}
-          >
-            <Text style={[typography.bodyMedium, styles.modalTitle, { color: colors.textPrimary }]}>
-              Mail Views
-            </Text>
+        <Text style={[typography.bodyMedium, styles.modalTitle, { color: colors.textPrimary }]}>
+          Move to folder
+        </Text>
+        <SwipeDismissSheetScrollView>
+          {isMultiAccountBulkMove ? (
             <Text
-              style={[
-                typography.micro,
-                { color: colors.textMuted, paddingHorizontal: 16, paddingBottom: 6 },
+              testID="email-move-multi-account-notice"
+              style={[typography.secondary, { color: colors.textSecondary, padding: spacing.md }]}
+            >
+              Select messages from a single account to move them to a folder.
+            </Text>
+          ) : null}
+          {moveCandidateFolders.map((folder) => (
+            <Pressable
+              key={folder.id}
+              testID={`email-move-folder-${folder.id}`}
+              onPress={() => {
+                const target = moveModalTarget;
+                setMoveModalTarget(null);
+                onBulkAction('move', {
+                  destinationFolderId: folder.id,
+                  ...(target?.kind === 'single' ? { targetItem: target.item } : {}),
+                });
+              }}
+              accessibilityRole="button"
+              style={({ pressed }) => [
+                styles.modalRow,
+                pressed && { backgroundColor: colors.bgHover },
               ]}
             >
-              Add or remove selected mail from a view. VIP is managed per sender.
-            </Text>
-            <HairlineDivider />
-            {overrideableViews.map((view) => {
-              const ids = selectedItems.flatMap((i) => i.messageIds);
-              return (
-                <View key={view.id} style={styles.viewOverrideRow}>
-                  <Layers size={15} color={colors.textSecondary} strokeWidth={1.8} />
-                  <Text
-                    numberOfLines={1}
-                    style={[typography.body, { color: colors.textPrimary, flex: 1 }]}
-                  >
-                    {view.name}
-                  </Text>
-                  <Pressable
-                    testID={`email-view-override-add-${view.id}`}
-                    onPress={() => {
-                      setViewsModalOpen(false);
-                      onApplyViewOverride?.(view.id, 'manual_add', ids);
-                    }}
-                    accessibilityRole="button"
-                    style={[
-                      styles.pillActionOutline,
-                      { borderColor: colors.accentText, borderRadius: radii.xs },
-                    ]}
-                  >
-                    <Check size={12} color={colors.accentText} strokeWidth={2.2} />
-                    <Text style={[typography.micro, { color: colors.accentText }]}>Add</Text>
-                  </Pressable>
-                  <Pressable
-                    testID={`email-view-override-remove-${view.id}`}
-                    onPress={() => {
-                      setViewsModalOpen(false);
-                      onApplyViewOverride?.(view.id, 'manual_remove', ids);
-                    }}
-                    accessibilityRole="button"
-                    style={[
-                      styles.pillActionOutline,
-                      { borderColor: colors.borderStrong, borderRadius: radii.xs },
-                    ]}
-                  >
-                    <Text style={[typography.micro, { color: colors.textSecondary }]}>Remove</Text>
-                  </Pressable>
-                </View>
-              );
-            })}
-          </View>
-        </Pressable>
-      </Modal>
+              <Folder size={16} color={colors.textSecondary} strokeWidth={1.85} />
+              <Text style={[typography.body, { color: colors.textPrimary }]}>
+                {folderDisplayLabel(folder)}
+              </Text>
+            </Pressable>
+          ))}
+        </SwipeDismissSheetScrollView>
+      </SwipeDismissSheet>
+
+      {/* Mail Views manual override picker (excludes VIP, which is sender-managed) */}
+      <SwipeDismissSheet
+        visible={viewsModalOpen}
+        onDismiss={() => setViewsModalOpen(false)}
+        testID="email-views-picker"
+        sheetTestID="email-views-picker-modal"
+        backdropAccessibilityLabel="Close Mail Views picker"
+        tabletMaxWidth={380}
+      >
+        <Text style={[typography.bodyMedium, styles.modalTitle, { color: colors.textPrimary }]}>
+          Mail Views
+        </Text>
+        <Text
+          style={[
+            typography.micro,
+            { color: colors.textMuted, paddingHorizontal: 16, paddingBottom: 6 },
+          ]}
+        >
+          Add or remove selected mail from a view. VIP is managed per sender.
+        </Text>
+        <HairlineDivider />
+        <SwipeDismissSheetScrollView>
+          {overrideableViews.map((view) => {
+            const ids = selectedItems.flatMap((i) => i.messageIds);
+            return (
+              <View key={view.id} style={styles.viewOverrideRow}>
+                <Layers size={15} color={colors.textSecondary} strokeWidth={1.8} />
+                <Text
+                  numberOfLines={1}
+                  style={[typography.body, { color: colors.textPrimary, flex: 1 }]}
+                >
+                  {view.name}
+                </Text>
+                <Pressable
+                  testID={`email-view-override-add-${view.id}`}
+                  onPress={() => {
+                    setViewsModalOpen(false);
+                    onApplyViewOverride?.(view.id, 'manual_add', ids);
+                  }}
+                  accessibilityRole="button"
+                  style={[
+                    styles.pillActionOutline,
+                    { borderColor: colors.accentText, borderRadius: radii.xs },
+                  ]}
+                >
+                  <Check size={12} color={colors.accentText} strokeWidth={2.2} />
+                  <Text style={[typography.micro, { color: colors.accentText }]}>Add</Text>
+                </Pressable>
+                <Pressable
+                  testID={`email-view-override-remove-${view.id}`}
+                  onPress={() => {
+                    setViewsModalOpen(false);
+                    onApplyViewOverride?.(view.id, 'manual_remove', ids);
+                  }}
+                  accessibilityRole="button"
+                  style={[
+                    styles.pillActionOutline,
+                    { borderColor: colors.borderStrong, borderRadius: radii.xs },
+                  ]}
+                >
+                  <Text style={[typography.micro, { color: colors.textSecondary }]}>Remove</Text>
+                </Pressable>
+              </View>
+            );
+          })}
+        </SwipeDismissSheetScrollView>
+      </SwipeDismissSheet>
     </View>
   );
 }
@@ -1665,19 +1665,6 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: 8,
-  },
-  modalBackdrop: {
-    flex: 1,
-    justifyContent: 'center',
-    alignItems: 'center',
-    padding: 24,
-  },
-  modalCard: {
-    width: '100%',
-    maxWidth: 340,
-    borderWidth: 1,
-    paddingVertical: 8,
-    overflow: 'hidden',
   },
   modalTitle: {
     paddingHorizontal: 16,

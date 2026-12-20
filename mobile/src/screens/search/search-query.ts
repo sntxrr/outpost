@@ -30,6 +30,8 @@ export type SearchCalendarEventDocument = components['schemas']['CalendarEventDo
 export type SearchTaskResource = components['schemas']['TaskResource'];
 export type MailRemoteSearchResult = components['schemas']['MailRemoteSearchResult'];
 export type MailRemoteSearchAccount = components['schemas']['MailRemoteSearchAccount'];
+export type SearchSenderPhoto = components['schemas']['SenderPhoto'];
+export type SearchSenderPhotosRecord = Readonly<Record<string, SearchSenderPhoto>>;
 export type HighlightedText = components['schemas']['HighlightedText'];
 
 /**
