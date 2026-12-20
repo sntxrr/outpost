@@ -556,6 +556,21 @@ func TestMCPCrossAppSearchTool(t *testing.T) {
 	}
 
 	drive1 := successfulUpload(t, m.isolationFixture, "", "cobalt-spec.txt", []byte("cobalt architecture overview"), nil)
+	// Wait for the async Drive content extractor to populate drive_fts.body_text
+	// so search() can return a body excerpt alongside the filename match.
+	waitUntilApp(t, func() bool {
+		var body string
+		err := m.ti.DB.Reader().QueryRowContext(
+			t.Context(),
+			`SELECT COALESCE(f.body_text, '')
+			 FROM drive_fts_entries AS e
+			 JOIN drive_fts AS f ON f.rowid = e.fts_rowid
+			 WHERE e.workspace_id = ? AND e.item_id = ?`,
+			m.alice.WorkspaceID,
+			drive1.Item.ID,
+		).Scan(&body)
+		return err == nil && strings.Contains(strings.ToLower(body), "cobalt")
+	}, "drive1 body indexed in drive_fts")
 	tResp, tRaw := doJSONReq(t, m.ti, http.MethodPut, "/api/v1/drive/items/"+drive1.Item.ID+"/tags", map[string]any{
 		"tags": []string{"cobalt-tag", "design"},
 	}, m.aliceCookie, m.headers())
