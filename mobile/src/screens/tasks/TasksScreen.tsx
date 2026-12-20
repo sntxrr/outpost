@@ -2262,6 +2262,7 @@ function TasksScreenInner({
                 scrollEnabled={liftedListTaskId === null}
                 stickySectionHeadersEnabled={false}
                 refreshControl={refreshControl}
+                removeClippedSubviews={false}
                 onScrollBeginDrag={() => {
                   if (openSwipeRow) {
                     setOpenSwipeRow(null);

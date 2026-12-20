@@ -427,6 +427,7 @@ export function ContactsTrashView({
         keyExtractor={(item) => item.id}
         renderItem={renderItem}
         refreshControl={refreshControl}
+        removeClippedSubviews={false}
         contentContainerStyle={items.length === 0 ? styles.emptyContainer : undefined}
         ListEmptyComponent={
           isLoading ? (

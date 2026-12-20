@@ -17,6 +17,7 @@
     "test": "jest",
     "test:integration": "node --import ./scripts/node-resolve-mobile.mjs --import tsx --test tests/integration/*.test.ts",
     "check:manifest": "node scripts/check-manifest.js",
+    "check:licenses": "node scripts/check-licenses.mjs",
     "tokens:generate": "node ../packages/design-tokens/scripts/generate.mjs",
     "tokens:check": "node ../packages/design-tokens/scripts/generate.mjs --check",
     "tokens:test": "node --test ../packages/design-tokens/scripts/generate.test.mjs"
