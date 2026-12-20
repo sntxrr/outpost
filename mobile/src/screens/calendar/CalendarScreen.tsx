@@ -28,6 +28,7 @@ import React, {
 import {
   AppState,
   Linking,
+  Modal,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -38,6 +39,7 @@ import {
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
+import type { CapabilitySource } from '@/auth/capabilities';
 import {
   addCivilDays,
   calendarDateTimePrefsFromServer,
@@ -65,7 +67,8 @@ import {
   useShellRouteReselect,
   type ShellHeaderSlotConfig,
 } from '@/navigation';
-import type { CacheStore } from '@/storage';
+import type { PendingChangesEngine } from '@/queue';
+import type { CacheStore, DurableWave2StagingStore } from '@/storage';
 import { shadowTokenToStyle } from '@/surfaces';
 import {
   chromeMetrics as designChromeMetrics,
@@ -78,7 +81,13 @@ import {
   type AgendaScrollRequest,
 } from './CalendarAgendaView';
 import { CalendarDrawerContent } from './CalendarDrawerContent';
+import { CalendarEventDetailPane } from './CalendarEventDetailPane';
+import {
+  CalendarEventEditorSheet,
+  type CalendarEventEditorDraft,
+} from './CalendarEventEditorSheet';
 import { CalendarMonthView } from './CalendarMonthView';
+import { CalendarQuickCreateSheet } from './CalendarQuickCreateSheet';
 import {
   CalendarTimeGrid,
   type TimeGridDragPreview,
@@ -133,6 +142,7 @@ import {
   useCalendarTasksQuery,
   useCalendarTrashQuery,
   useCalendarViewPreference,
+  type CalendarEventDocument,
   type CalendarViewPreferencesStore,
 } from './calendar-queries';
 
@@ -240,6 +250,14 @@ export interface CalendarScreenProps {
   readonly instanceUrl?: string | null;
   /** Optional offline override (defaults to `CoreRuntime.reachability.status === 'offline'`). */
   readonly isOffline?: boolean;
+  /** Optional Pending Changes engine override (defaults to `MobileRuntime.queueEngine`). */
+  readonly queueEngine?: PendingChangesEngine | null;
+  /** Optional Wave 2 durable staging store override (defaults to `MobileRuntime.wave2StagingStore`). */
+  readonly wave2StagingStore?: DurableWave2StagingStore | null;
+  /** Optional server capabilities override (defaults to signed-in `CoreRuntime` session capabilities). */
+  readonly capabilities?: CapabilitySource;
+  /** Optional linked Tasks slot renderer for Event Detail (#1126 seam). */
+  readonly renderEventLinkedTasks?: (item: ProjectedEventItem) => React.ReactNode;
   /** Injectable browser opener for Sync Conflict & Sync Connection web Settings links. */
   readonly openWebBrowser?: (url: string) => Promise<void>;
   /** Optional cache store override for FTS5 hydration (defaults to `MobileRuntime.storage.cache`). */
@@ -466,6 +484,10 @@ function CalendarScreenInner({
   apiClient: explicitApiClient,
   instanceUrl: explicitInstanceUrl,
   isOffline: explicitIsOffline,
+  queueEngine: explicitQueueEngine,
+  wave2StagingStore: explicitStagingStore,
+  capabilities: explicitCapabilities,
+  renderEventLinkedTasks,
   openWebBrowser = defaultOpenWebBrowser,
   cacheStore: explicitCacheStore,
   queryClient,
@@ -526,6 +548,17 @@ function CalendarScreenInner({
 
   const [inTrash, setInTrash] = useState(false);
   const [selectedItemKey, setSelectedItemKey] = useState<string | null>(null);
+  const [phoneDetailEvent, setPhoneDetailEvent] = useState<ProjectedEventItem | null>(null);
+  const [quickCreateOpen, setQuickCreateOpen] = useState(false);
+  const [editorState, setEditorState] = useState<
+    | { readonly mode: 'create'; readonly initialDraft: CalendarEventEditorDraft }
+    | {
+        readonly mode: 'edit';
+        readonly eventDocument: CalendarEventDocument;
+        readonly recurrenceId?: string | null;
+      }
+    | null
+  >(null);
   const [drawerBusy, setDrawerBusy] = useState(false);
   const [drawerError, setDrawerError] = useState<string | null>(null);
   const [pendingCalendarIds, setPendingCalendarIds] = useState<ReadonlySet<string>>(
@@ -868,6 +901,8 @@ function CalendarScreenInner({
     (item: ProjectedEventItem) => {
       if (isTabletCalendar) {
         setSelectedItemKey(item.key);
+      } else {
+        setPhoneDetailEvent(item);
       }
       onSelectEvent?.(item);
     },
@@ -1011,8 +1046,42 @@ function CalendarScreenInner({
       onPressNewEvent({ date: anchorDate, view: activeView });
       return;
     }
-    setInlineNotice('Quick event creation connects in Calendar Part 3.');
+    setQuickCreateOpen(true);
   }, [activeView, anchorDate, onPressNewEvent]);
+
+  const handleOpenEditEvent = useCallback((doc: CalendarEventDocument) => {
+    setPhoneDetailEvent(null);
+    setEditorState({
+      mode: 'edit',
+      eventDocument: doc,
+      recurrenceId: doc.recurrence_id ?? null,
+    });
+  }, []);
+
+  const handleEventDeleted = useCallback(
+    (info: { readonly eventId: string; readonly queuedOffline: boolean }) => {
+      setSelectedItemKey(null);
+      setPhoneDetailEvent(null);
+      if (info.queuedOffline) {
+        setInlineNotice('Event delete queued in Pending Changes.');
+      }
+    },
+    [],
+  );
+
+  const handleQuickCreateMoreOptions = useCallback((draft: CalendarEventEditorDraft) => {
+    setQuickCreateOpen(false);
+    setEditorState({ mode: 'create', initialDraft: draft });
+  }, []);
+
+  const handleEditorOrQuickSaved = useCallback(
+    (info: { readonly queuedOffline: boolean }) => {
+      if (info.queuedOffline) {
+        setInlineNotice('Event saved to Pending Changes.');
+      }
+    },
+    [],
+  );
 
   const headerTitleNode = useMemo(
     () => (
@@ -1696,7 +1765,29 @@ function CalendarScreenInner({
   const detailPanelBody = detailPanelContext
     ? renderDetailPanel
       ? renderDetailPanel(detailPanelContext)
-      : <CalendarDetailPanelFrame {...detailPanelContext} />
+      : detailPanelContext.item.kind === 'event'
+        ? (
+            <CalendarEventDetailPane
+              item={detailPanelContext.item}
+              calendars={effectiveCalendars}
+              dualTimeZone={dualTimeZone}
+              dateTimePrefs={dateTimePrefs}
+              apiClient={apiClient}
+              queueEngine={explicitQueueEngine}
+              wave2StagingStore={explicitStagingStore}
+              capabilities={explicitCapabilities}
+              isOffline={isOffline}
+              instanceUrl={instanceUrl}
+              openWebBrowser={openWebBrowser}
+              linkedTasksSlot={renderEventLinkedTasks?.(detailPanelContext.item)}
+              presentation="panel"
+              onEdit={handleOpenEditEvent}
+              onDeleted={handleEventDeleted}
+              onClose={detailPanelContext.onClose}
+              closeButtonTestID="calendar-detail-panel-close"
+            />
+          )
+        : <CalendarDetailPanelFrame {...detailPanelContext} />
     : null;
 
   const isInsetSeparateDetail = showTabletDetailPanel && effectiveSurface === 'inset';
@@ -2050,6 +2141,77 @@ function CalendarScreenInner({
           )}
         </View>
       </AppDrawer>
+
+      {/* Phone full-screen Event Detail modal (#1120) */}
+      <Modal
+        visible={Boolean(phoneDetailEvent && !isTabletCalendar)}
+        animationType="slide"
+        onRequestClose={() => setPhoneDetailEvent(null)}
+      >
+        {phoneDetailEvent ? (
+          <View
+            testID="calendar-event-detail-modal"
+            style={[styles.root, { backgroundColor: colors.bgCanvas }]}
+          >
+            <CalendarEventDetailPane
+              item={phoneDetailEvent}
+              calendars={effectiveCalendars}
+              dualTimeZone={dualTimeZone}
+              dateTimePrefs={dateTimePrefs}
+              apiClient={apiClient}
+              queueEngine={explicitQueueEngine}
+              wave2StagingStore={explicitStagingStore}
+              capabilities={explicitCapabilities}
+              isOffline={isOffline}
+              instanceUrl={instanceUrl}
+              openWebBrowser={openWebBrowser}
+              linkedTasksSlot={renderEventLinkedTasks?.(phoneDetailEvent)}
+              presentation="sheet"
+              onEdit={handleOpenEditEvent}
+              onDeleted={handleEventDeleted}
+              onClose={() => setPhoneDetailEvent(null)}
+              closeButtonTestID="calendar-event-detail-modal-close"
+            />
+          </View>
+        ) : null}
+      </Modal>
+
+      {/* + New Quick-Create sheet (#1120) */}
+      <CalendarQuickCreateSheet
+        visible={quickCreateOpen}
+        initialDate={anchorDate}
+        defaultCalendarId={serverPrefs?.calendar_default_id}
+        calendars={effectiveCalendars}
+        dateTimePrefs={dateTimePrefs}
+        deviceTimeZone={dualTimeZone.deviceZone}
+        now={referenceInstant}
+        apiClient={apiClient}
+        queueEngine={explicitQueueEngine}
+        wave2StagingStore={explicitStagingStore}
+        isOffline={isOffline}
+        onMoreOptions={handleQuickCreateMoreOptions}
+        onSaved={handleEditorOrQuickSaved}
+        onClose={() => setQuickCreateOpen(false)}
+      />
+
+      {/* Full web-parity Event Editor sheet (#1120) */}
+      <CalendarEventEditorSheet
+        visible={editorState !== null}
+        mode={editorState?.mode ?? 'create'}
+        eventDocument={editorState?.mode === 'edit' ? editorState.eventDocument : null}
+        recurrenceId={editorState?.mode === 'edit' ? editorState.recurrenceId : null}
+        initialDraft={editorState?.mode === 'create' ? editorState.initialDraft : null}
+        calendars={effectiveCalendars}
+        defaultCalendarId={serverPrefs?.calendar_default_id}
+        dateTimePrefs={dateTimePrefs}
+        deviceTimeZone={dualTimeZone.deviceZone}
+        apiClient={apiClient}
+        queueEngine={explicitQueueEngine}
+        wave2StagingStore={explicitStagingStore}
+        isOffline={isOffline}
+        onSaved={handleEditorOrQuickSaved}
+        onClose={() => setEditorState(null)}
+      />
     </View>
   );
 }
