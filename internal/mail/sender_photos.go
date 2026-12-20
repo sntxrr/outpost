@@ -24,8 +24,8 @@ const (
 	maxSenderPhotoBatch        = 100
 	maxSenderPhotoAddressBytes = 320
 	senderPhotoFTSChunkSize    = 25
-	bimiBatchLookupConcurrency = 4
-	bimiBatchLookupTimeout     = 2 * time.Second
+	bimiBatchLookupConcurrency = 8
+	bimiBatchLookupTimeout     = 5 * time.Second
 )
 
 var (

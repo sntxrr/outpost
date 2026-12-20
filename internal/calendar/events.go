@@ -380,18 +380,55 @@ func validateResponseScope(scope EventScope) (EventScope, error) {
 	return scope, nil
 }
 
+// RespondEventOptions carries optional hooks that run inside the same write
+// transaction as RespondToEventWithOptions so callers can check and record
+// idempotency responses atomically with the event mutation.
+type RespondEventOptions struct {
+	// LoadReplay runs as the very first step inside the write transaction —
+	// before loading the event or checking If-Match / ETag — so retrying a
+	// queued RSVP with a stale If-Match after a dropped response returns the
+	// saved 200 instead of 412. When replayed is true, RespondToEventWithOptions
+	// returns without modifying state or invoking Remember.
+	LoadReplay func(ctx context.Context, q *sqlcgen.Queries) (replayed bool, err error)
+	// Remember runs after the mutation and after building the post-mutation
+	// EventDetail inside the same write transaction.
+	Remember func(ctx context.Context, q *sqlcgen.Queries, detail EventDetail) error
+}
+
 // RespondToEvent answers an invitation on a synced Calendar or a local event
 // saved from an email invitation, for the whole series (default) or a single
 // occurrence.
 func (s *Service) RespondToEvent(ctx context.Context, p *authctx.Principal, origin Origin, eventID, ifMatch, status string, scope EventScope) (EventDetail, error) {
+	detail, _, err := s.RespondToEventWithOptions(ctx, p, origin, eventID, ifMatch, status, scope, RespondEventOptions{})
+	return detail, err
+}
+
+// RespondToEventWithOptions is RespondToEvent with optional single-transaction
+// pre-ETag idempotency replay/remember hooks. It returns the post-mutation
+// EventDetail (empty when replayed) and whether LoadReplay short-circuited the
+// transaction.
+func (s *Service) RespondToEventWithOptions(ctx context.Context, p *authctx.Principal, origin Origin, eventID, ifMatch, status string, scope EventScope, opts RespondEventOptions) (EventDetail, bool, error) {
 	if err := origin.Validate(); err != nil {
-		return EventDetail{}, err
+		return EventDetail{}, false, err
 	}
 	if origin.Kind() == OriginKindMCP {
-		return EventDetail{}, ErrMCPAttendeesForbidden
+		return EventDetail{}, false, ErrMCPAttendeesForbidden
 	}
-	var out EventDetail
+	var (
+		out      EventDetail
+		replayed bool
+	)
 	err := s.writeTx(ctx, p, func(ctx context.Context, q *sqlcgen.Queries, workspace string) error {
+		if opts.LoadReplay != nil {
+			hit, err := opts.LoadReplay(ctx, q)
+			if err != nil {
+				return err
+			}
+			if hit {
+				replayed = true
+				return nil
+			}
+		}
 		row, err := q.GetCalendarEvent(ctx, sqlcgen.GetCalendarEventParams{WorkspaceID: workspace, ID: eventID})
 		if err != nil {
 			return err
@@ -480,9 +517,17 @@ func (s *Service) RespondToEvent(ctx context.Context, p *authctx.Principal, orig
 			return err
 		}
 		out.LinkedEmail, err = resolveEventEmailLinkTx(ctx, q, workspace, result.ID)
-		return err
+		if err != nil {
+			return err
+		}
+		if opts.Remember != nil {
+			if err := opts.Remember(ctx, q, out); err != nil {
+				return err
+			}
+		}
+		return nil
 	})
-	return out, err
+	return out, replayed, err
 }
 
 // CounterEvent proposes a new time for a local Calendar event saved from an

@@ -406,6 +406,17 @@ func TestHybridDKIMAndLearnedFilterEndToEnd(t *testing.T) {
 	if len(listPage.Items) != 10 {
 		t.Fatalf("expected 10 synced messages, got %d", len(listPage.Items))
 	}
+	// All 10 messages in the learning batch (not only the 10th that crossed the
+	// promotion threshold) must have auth_dmarc_pass=1 persisted in SQLite.
+	var batchDMARCCount int
+	if err := store.Reader().QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM mail_messages WHERE workspace_id = ? AND mail_account_id = ? AND auth_dmarc_pass = 1`,
+		ws, dhAcct.ID).Scan(&batchDMARCCount); err != nil {
+		t.Fatal(err)
+	}
+	if batchDMARCCount != 10 {
+		t.Fatalf("learning batch auth_dmarc_pass=1 count = %d, want 10 (earlier batch messages must be re-evaluated on mid-batch promotion)", batchDMARCCount)
+	}
 	detail0, err := svc.GetMessage(ctx, ws, listPage.Items[0].ID)
 	if err != nil {
 		t.Fatalf("GetMessage: %v", err)

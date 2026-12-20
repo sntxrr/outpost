@@ -94,21 +94,39 @@ func ValidateSVG(raw []byte) error {
 	if len(raw) > MaxSVGBytes {
 		return fmt.Errorf("%w: SVG exceeds %d bytes", ErrInvalidSVG, MaxSVGBytes)
 	}
-	if !utf8.Valid(raw) {
-		return fmt.Errorf("%w: invalid UTF-8", ErrInvalidSVG)
-	}
 	if bytes.IndexByte(raw, 0) >= 0 {
 		return fmt.Errorf("%w: NUL byte not permitted", ErrInvalidSVG)
 	}
 
-	dec := xml.NewDecoder(bytes.NewReader(raw))
+	parsed := bytes.TrimPrefix(raw, []byte{0xEF, 0xBB, 0xBF})
+	hasLeadingXMLDecl := bytes.HasPrefix(parsed, []byte("<?xml"))
+	declaredLatin1 := false
+
+	dec := xml.NewDecoder(bytes.NewReader(parsed))
 	dec.Strict = true
 	dec.AutoClose = nil
 	dec.Entity = nil
+	dec.CharsetReader = func(charset string, input io.Reader) (io.Reader, error) {
+		if !hasLeadingXMLDecl {
+			return nil, fmt.Errorf("XML encoding declaration must appear at start of document")
+		}
+		switch strings.ToLower(strings.TrimSpace(charset)) {
+		case "utf-8", "utf8":
+			return input, nil
+		case "us-ascii", "ascii":
+			return &asciiCheckingReader{r: input}, nil
+		case "iso-8859-1", "iso_8859-1", "iso8859-1", "latin1", "latin-1":
+			declaredLatin1 = true
+			return &iso88591Reader{r: input}, nil
+		default:
+			return nil, fmt.Errorf("unsupported XML encoding %q", charset)
+		}
+	}
 
 	var (
-		seenRoot    bool
-		rootClosed  bool
+		seenAnyToken bool
+		seenRoot     bool
+		rootClosed   bool
 		depth       int
 		elemCount   int
 		useCount    int
@@ -138,14 +156,20 @@ func ValidateSVG(raw []byte) error {
 			if strings.ToLower(t.Target) != "xml" {
 				return fmt.Errorf("%w: processing instruction <?%s?> is forbidden", ErrInvalidSVG, t.Target)
 			}
-			if seenRoot {
-				return fmt.Errorf("%w: <?xml?> declaration must precede root element", ErrInvalidSVG)
+			if seenAnyToken || !hasLeadingXMLDecl {
+				return fmt.Errorf("%w: <?xml?> declaration must appear at start of document", ErrInvalidSVG)
 			}
+			seenAnyToken = true
 
 		case xml.Comment:
-			// Comments are benign static XML comments; ignore.
+			// Comments are benign static XML comments; ignore, but record that
+			// a token preceded any subsequent <?xml?> declaration.
+			seenAnyToken = true
 
 		case xml.CharData:
+			if len(t) > 0 {
+				seenAnyToken = true
+			}
 			if !seenRoot || rootClosed {
 				if len(bytes.TrimSpace(t)) > 0 {
 					return fmt.Errorf("%w: unexpected text outside root <svg>", ErrInvalidSVG)
@@ -157,6 +181,7 @@ func ValidateSVG(raw []byte) error {
 			}
 
 		case xml.StartElement:
+			seenAnyToken = true
 			if rootClosed {
 				return fmt.Errorf("%w: trailing element after </svg>", ErrInvalidSVG)
 			}
@@ -231,6 +256,9 @@ func ValidateSVG(raw []byte) error {
 		}
 	}
 
+	if !declaredLatin1 && !utf8.Valid(parsed) {
+		return fmt.Errorf("%w: invalid UTF-8", ErrInvalidSVG)
+	}
 	if !seenRoot || !rootClosed {
 		return fmt.Errorf("%w: missing or unclosed root <svg>", ErrInvalidSVG)
 	}
@@ -495,4 +523,60 @@ func stripASCIIControlAndSpace(s string) string {
 		b.WriteByte(c)
 	}
 	return b.String()
+}
+
+type asciiCheckingReader struct {
+	r io.Reader
+}
+
+func (a *asciiCheckingReader) Read(p []byte) (int, error) {
+	n, err := a.r.Read(p)
+	for i := 0; i < n; i++ {
+		if p[i] >= 0x80 {
+			return 0, fmt.Errorf("non-ASCII byte 0x%02x in US-ASCII XML", p[i])
+		}
+	}
+	return n, err
+}
+
+// iso88591Reader transcodes ISO-8859-1 bytes (0x00..0xFF) to UTF-8 code points
+// U+0000..U+00FF so Go's strict encoding/xml parser can validate real-world
+// BIMI SVG Tiny P/S assets exported with <?xml version="1.0" encoding="iso-8859-1"?>.
+type iso88591Reader struct {
+	r   io.Reader
+	buf [256]byte
+	out []byte
+}
+
+func (l *iso88591Reader) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	if len(l.out) == 0 {
+		n, err := l.r.Read(l.buf[:])
+		if n > 0 {
+			encoded := make([]byte, 0, n*2)
+			for i := 0; i < n; i++ {
+				b := l.buf[i]
+				if b < 0x80 {
+					encoded = append(encoded, b)
+				} else {
+					encoded = append(encoded, 0xC0|(b>>6), 0x80|(b&0x3F))
+				}
+			}
+			l.out = encoded
+		}
+		if len(l.out) == 0 {
+			return 0, err
+		}
+		copied := copy(p, l.out)
+		l.out = l.out[copied:]
+		if len(l.out) == 0 {
+			return copied, err
+		}
+		return copied, nil
+	}
+	copied := copy(p, l.out)
+	l.out = l.out[copied:]
+	return copied, nil
 }

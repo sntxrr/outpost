@@ -84,8 +84,8 @@ func TestVerifyRealWorldDigiCertVMC(t *testing.T) {
 
 func TestDefaultRootsLoaded(t *testing.T) {
 	t.Parallel()
-	if got := DefaultRootCount(); got != 5 {
-		t.Fatalf("DefaultRootCount() = %d, want 5", got)
+	if got := DefaultRootCount(); got != 6 {
+		t.Fatalf("DefaultRootCount() = %d, want 6", got)
 	}
 	r1 := DefaultRoots()
 	r2 := DefaultRoots()
@@ -242,6 +242,18 @@ func TestVerifyCertificate(t *testing.T) {
 		}
 		if vc.Kind != CertKindVMC {
 			t.Errorf("Kind = %q, want vmc", vc.Kind)
+		}
+
+		// Subdomain publishing its own BIMI TXT record (RecordDomain == author subdomain)
+		// pointing to the organizational domain's VMC (e.g. email.apple.com -> apple.com VMC)
+		// must also verify cleanly.
+		if vcSubRec, err := VerifyCertificate(leaf, inter, VerifyOptions{
+			Domain:       "email.example.com",
+			RecordDomain: "email.example.com",
+			Roots:        pki.roots,
+			Now:          fixtureBaseTime,
+		}); err != nil || vcSubRec.Kind != CertKindVMC {
+			t.Errorf("subdomain record using org-domain VMC failed: vc=%+v err=%v", vcSubRec, err)
 		}
 
 		// Org-domain record fallback where cert SAN lists only the author subdomain also matches.

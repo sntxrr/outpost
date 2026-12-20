@@ -422,3 +422,54 @@ func TestHTTPFetcherAndSSRFPolicy(t *testing.T) {
 		t.Errorf("404 err = %v, want ErrFetchUnavailable", err)
 	}
 }
+
+func TestResolverFetchesCertAndSVGConcurrently(t *testing.T) {
+	t.Parallel()
+
+	pki := newTestPKI(t)
+	_, _, pemBytes := pki.issueLeaf(t, leafOptions{
+		dnsNames:    []string{"example.com"},
+		compressSVG: true,
+	})
+	dns := newFakeDNS(map[string][]string{
+		"default._bimi.example.com": {
+			"v=BIMI1; l=https://cdn.example.com/logo.svg; a=https://cdn.example.com/vmc.pem",
+		},
+	})
+	fetcher := newFakeFetcher(map[string]fakeResponse{
+		"https://cdn.example.com/vmc.pem":  {body: pemBytes},
+		"https://cdn.example.com/logo.svg": {body: []byte(validSampleSVG), contentType: SVGContentType},
+	})
+
+	// Barrier: both cert and SVG fetches must enter Fetch concurrently before
+	// either proceeds. A sequential implementation will never release the barrier.
+	certEntered := make(chan struct{})
+	svgEntered := make(chan struct{})
+	fetcher.hook = func(ctx context.Context, rawURL string) {
+		switch rawURL {
+		case "https://cdn.example.com/vmc.pem":
+			close(certEntered)
+			select {
+			case <-svgEntered:
+			case <-ctx.Done():
+			}
+		case "https://cdn.example.com/logo.svg":
+			close(svgEntered)
+			select {
+			case <-certEntered:
+			case <-ctx.Done():
+			}
+		}
+	}
+
+	res := NewResolver(Config{
+		DNS:     dns,
+		Fetcher: fetcher,
+		Roots:   pki.roots,
+		Clock:   clock.NewFake(fixtureBaseTime),
+	})
+	got := res.Lookup(t.Context(), "example.com", "")
+	if got.Status != StatusVerified || got.Err != nil {
+		t.Fatalf("concurrent cert+SVG lookup failed: %+v", got)
+	}
+}
