@@ -21,6 +21,7 @@ export {
 export {
   CalendarEventEditorSheet,
   buildCalendarEventPatchDelta,
+  buildCalendarRecurrencePatchField,
   type CalendarEditorFormState,
   type CalendarEventEditorDraft,
   type CalendarEventEditorSheetProps,
@@ -161,6 +162,7 @@ export {
   fetchCalendarSyncConnections,
   fetchCalendarTasksRange,
   fetchCalendarTrashPage,
+  filterSendingIdentitiesForOrganizer,
   flushCalendarViewPreferencesWrites,
   getCalendarViewPreferences,
   hydrateCalendarViewPreferences,

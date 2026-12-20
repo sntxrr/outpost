@@ -41,11 +41,17 @@ import {
 import {
   CalendarEventEditorSheet,
   buildCalendarEventPatchDelta,
+  buildCalendarRecurrencePatchField,
   type CalendarEventEditorDraft,
 } from './CalendarEventEditorSheet';
 import { CalendarQuickCreateSheet } from './CalendarQuickCreateSheet';
 import { CalendarScreen } from './CalendarScreen';
-import { resetCalendarViewPreferences } from './calendar-queries';
+import {
+  CALENDAR_QUERY_KEYS,
+  fetchCalendarSendingIdentities,
+  filterSendingIdentitiesForOrganizer,
+  resetCalendarViewPreferences,
+} from './calendar-queries';
 import {
   resolveDualTimeZoneContext,
   type CalendarEventResource,
@@ -1071,6 +1077,13 @@ describe('Slice 5: CalendarScreen end-to-end wiring + 3 tablet Surface styles & 
     expect(screen.getByTestId('calendar-detail-panel')).toBeTruthy();
     expect(screen.getByTestId('calendar-event-detail-pane')).toBeTruthy();
 
+    // Wait for full EventDocument to load so Edit enables (B1/B2 safety guard)
+    await waitFor(() => {
+      expect(
+        screen.getByTestId('calendar-detail-edit-button').props.accessibilityState?.disabled,
+      ).toBe(false);
+    });
+
     // Tap Edit from detail pane -> opens full CalendarEventEditorSheet in edit mode
     await fireEvent.press(screen.getByTestId('calendar-detail-edit-button'));
     expect(screen.getByTestId('calendar-event-editor-sheet')).toBeTruthy();
@@ -1265,6 +1278,12 @@ describe('Slice 5: CalendarScreen end-to-end wiring + 3 tablet Surface styles & 
         </SafeAreaProvider>,
       );
 
+      const detailPaneStyle = StyleSheet.flatten(
+        screen.getByTestId('calendar-event-detail-pane').props.style,
+      );
+      expect(detailPaneStyle.paddingLeft).toBe(expectedEditorPadLeft);
+      expect(detailPaneStyle.paddingRight).toBe(insets.right);
+
       const detailSectionStyle = StyleSheet.flatten(
         screen.getByTestId('calendar-detail-schedule-section').props.style,
       );
@@ -1279,4 +1298,422 @@ describe('Slice 5: CalendarScreen end-to-end wiring + 3 tablet Surface styles & 
       expect(editorSheetStyle.paddingLeft).toBe(expectedEditorPadLeft);
     },
   );
+});
+
+describe('Slice 6: Critic settlement regressions (B1/B2 partial stand-in, B3 recurrence edit/removal, S1 organizer/zero-sendable, S4 freshness, N1 series delete scope, N2 stable Idempotency-Key)', () => {
+  it('B1/B2: disables Edit and Delete on partial offline fallback stand-in, and enables them cleanly when full EventDocument is cached', async () => {
+    const doc = makeEventDocument({
+      id: 'evt_partial_guard',
+      summary: 'Board Prep',
+      attendees: ['ceo@outpost.example'],
+      following_task_count: 2,
+    });
+    const item = makeProjectedItem(doc);
+    const onEdit = jest.fn();
+
+    // 1) Offline with NO cached full EventDocument -> Edit & Delete disabled with clear notice
+    await renderWithProviders(
+      <CalendarEventDetailPane
+        item={item}
+        calendars={[WORK_CAL]}
+        isOffline
+        onEdit={onEdit}
+      />,
+    );
+
+    expect(screen.getByTestId('calendar-detail-partial-notice')).toBeTruthy();
+    expect(screen.getByText('Full event details required to edit or delete.')).toBeTruthy();
+    expect(
+      screen.getByTestId('calendar-detail-edit-button').props.accessibilityState?.disabled,
+    ).toBe(true);
+    expect(
+      screen.getByTestId('calendar-detail-delete-button').props.accessibilityState?.disabled,
+    ).toBe(true);
+    await fireEvent.press(screen.getByTestId('calendar-detail-edit-button'));
+    expect(onEdit).not.toHaveBeenCalled();
+
+    await cleanup();
+
+    // 2) Offline WITH full EventDocument cached in TanStack Query -> Edit & Delete enabled & 3-way prompt works!
+    const cachedClient = new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: Infinity } },
+    });
+    cachedClient.setQueryData(CALENDAR_QUERY_KEYS.eventDetail(doc.id, doc.recurrence_id), doc);
+
+    await renderWithProviders(
+      <CalendarEventDetailPane
+        item={item}
+        calendars={[WORK_CAL]}
+        isOffline
+        onEdit={onEdit}
+      />,
+      { queryClient: cachedClient },
+    );
+
+    expect(screen.queryByTestId('calendar-detail-partial-notice')).toBeNull();
+    expect(
+      screen.getByTestId('calendar-detail-edit-button').props.accessibilityState?.disabled,
+    ).toBe(false);
+    expect(
+      screen.getByTestId('calendar-detail-delete-button').props.accessibilityState?.disabled,
+    ).toBe(false);
+    await fireEvent.press(screen.getByTestId('calendar-detail-delete-button'));
+    expect(screen.getByTestId('calendar-delete-event-and-tasks')).toBeTruthy();
+  });
+
+  it('B3: omits recurrence on "This event" occurrence edits and sends { frequency: "none" } when removing repeat on a series', async () => {
+    const recurringDoc = makeEventDocument({
+      id: 'evt_weekly_1',
+      summary: 'Weekly Standup',
+      recurring: true,
+      recurrence_id: '2026-12-09T14:00:00Z',
+      recurrence: { frequency: 'weekly', weekdays: ['WE'] },
+      attendees: [],
+      attendee_statuses: [],
+    });
+
+    // Pure delta check: unchanged recurrence returns undefined, occurrence scope returns undefined,
+    // removing repeat on series returns { frequency: 'none' }
+    expect(
+      buildCalendarRecurrencePatchField(
+        recurringDoc,
+        { frequency: 'weekly', weekdays: ['WE'] },
+        'occurrence',
+      ),
+    ).toBeUndefined();
+    expect(
+      buildCalendarRecurrencePatchField(recurringDoc, { frequency: 'none' }, 'series'),
+    ).toEqual({ frequency: 'none' });
+
+    const patchCalls: { path: string; opts: unknown }[] = [];
+    const apiClient = {
+      PATCH: jest.fn(async (reqPath: string, opts: unknown) => {
+        patchCalls.push({ path: reqPath, opts });
+        return {
+          data: { ...recurringDoc, summary: 'Standup (Moved)' },
+          response: { ok: true, status: 200, headers: new Headers() },
+        };
+      }),
+    } as unknown as OutpostApiClient;
+
+    // (a) Editing "This event" (default occurrence scope when recurrenceId is provided) omits recurrence
+    await renderWithProviders(
+      <CalendarEventEditorSheet
+        visible
+        mode="edit"
+        eventDocument={recurringDoc}
+        recurrenceId="2026-12-09T14:00:00Z"
+        calendars={[WORK_CAL]}
+        apiClient={apiClient}
+        isOffline={false}
+        onClose={jest.fn()}
+      />,
+    );
+
+    await fireEvent.changeText(screen.getByTestId('calendar-editor-title'), 'Standup (Moved)');
+    await fireEvent.press(screen.getByTestId('calendar-editor-save'));
+
+    await waitFor(() => {
+      expect(patchCalls).toHaveLength(1);
+    });
+    expect(patchCalls[0]!.opts).toMatchObject({
+      body: { summary: 'Standup (Moved)' },
+      params: expect.objectContaining({
+        query: expect.objectContaining({
+          scope: 'occurrence',
+          recurrence_id: '2026-12-09T14:00:00Z',
+        }),
+      }),
+    });
+    expect(
+      Object.prototype.hasOwnProperty.call(
+        (patchCalls[0]!.opts as { body: Record<string, unknown> }).body,
+        'recurrence',
+      ),
+    ).toBe(false);
+
+    await cleanup();
+
+    // (b) Switching scope to "All events" and setting repeat to "None" sends recurrence: { frequency: 'none' }
+    patchCalls.length = 0;
+    await renderWithProviders(
+      <CalendarEventEditorSheet
+        visible
+        mode="edit"
+        eventDocument={recurringDoc}
+        recurrenceId="2026-12-09T14:00:00Z"
+        calendars={[WORK_CAL]}
+        apiClient={apiClient}
+        isOffline={false}
+        onClose={jest.fn()}
+      />,
+    );
+
+    await fireEvent.press(screen.getByTestId('calendar-editor-scope-series'));
+    await fireEvent.press(screen.getByTestId('calendar-editor-recurrence-toggle'));
+    await fireEvent.press(screen.getByTestId('calendar-editor-recurrence-freq-none'));
+    await fireEvent.press(screen.getByTestId('calendar-editor-save'));
+
+    await waitFor(() => {
+      expect(patchCalls).toHaveLength(1);
+    });
+    expect(patchCalls[0]!.opts).toMatchObject({
+      body: { recurrence: { frequency: 'none' } },
+      params: expect.objectContaining({
+        query: expect.objectContaining({ scope: 'series' }),
+      }),
+    });
+  });
+
+  it('S1: returns zero identities when no mail accounts can send, filters Send-from by organizer, and skips guest email prompt when user is not organizer', async () => {
+    const noSendClient = {
+      GET: jest.fn(async (reqPath: string) => {
+        if (reqPath === '/api/v1/mail/accounts') {
+          return {
+            data: { items: [{ id: 'acc_err', has_smtp: false, state: 'error' }] },
+            response: { ok: true, status: 200, headers: new Headers() },
+          };
+        }
+        if (reqPath === '/api/v1/mail/identities') {
+          return {
+            data: {
+              items: [
+                {
+                  id: 'sid_1',
+                  account_id: 'acc_err',
+                  email: 'maya@outpost.example',
+                  is_primary: true,
+                },
+              ],
+            },
+            response: { ok: true, status: 200, headers: new Headers() },
+          };
+        }
+        return { data: undefined, response: { ok: false, status: 404, headers: new Headers() } };
+      }),
+    } as unknown as OutpostApiClient;
+
+    // Zero sendable accounts MUST return [] (never fail open to all identities)
+    expect(await fetchCalendarSendingIdentities(noSendClient)).toEqual([]);
+
+    // Organizer filtering matches case-insensitively on domain
+    const filtered = filterSendingIdentitiesForOrganizer(
+      [
+        { id: 'sid_maya', accountId: 'a1', email: 'maya@outpost.example', isPrimary: true },
+        { id: 'sid_work', accountId: 'a2', email: 'ops@outpost.example', isPrimary: false },
+      ],
+      'ops@OUTPOST.EXAMPLE',
+    );
+    expect(filtered.map((i) => i.id)).toEqual(['sid_work']);
+
+    // Editing a local event organized by someone else skips the guest-email confirmation prompt!
+    const patchCalls: unknown[] = [];
+    const nonOrgClient = {
+      GET: jest.fn(async (reqPath: string) => {
+        if (reqPath === '/api/v1/mail/accounts') {
+          return {
+            data: { items: [{ id: 'acc_1', has_smtp: true, state: 'ready' }] },
+            response: { ok: true, status: 200, headers: new Headers() },
+          };
+        }
+        if (reqPath === '/api/v1/mail/identities') {
+          return {
+            data: {
+              items: [
+                {
+                  id: 'sid_maya',
+                  account_id: 'acc_1',
+                  email: 'maya@outpost.example',
+                  is_primary: true,
+                },
+              ],
+            },
+            response: { ok: true, status: 200, headers: new Headers() },
+          };
+        }
+        return { data: undefined, response: { ok: false, status: 404, headers: new Headers() } };
+      }),
+      PATCH: jest.fn(async (_path: string, opts: unknown) => {
+        patchCalls.push(opts);
+        return {
+          data: makeEventDocument({ summary: 'External Invite (Note)' }),
+          response: { ok: true, status: 200, headers: new Headers() },
+        };
+      }),
+    } as unknown as OutpostApiClient;
+
+    const foreignOrgDoc = makeEventDocument({
+      id: 'evt_other_org',
+      organizer: 'someone-else@external.example',
+      attendees: ['maya@outpost.example', 'peer@external.example'],
+    });
+
+    await renderWithProviders(
+      <CalendarEventEditorSheet
+        visible
+        mode="edit"
+        eventDocument={foreignOrgDoc}
+        calendars={[WORK_CAL]}
+        apiClient={nonOrgClient}
+        isOffline={false}
+        onClose={jest.fn()}
+      />,
+    );
+
+    // Wait for sending identities to resolve so non-organizer status is known
+    await waitFor(() => {
+      expect(nonOrgClient.GET).toHaveBeenCalledWith('/api/v1/mail/identities', expect.anything());
+    });
+
+    await fireEvent.changeText(
+      screen.getByTestId('calendar-editor-title'),
+      'External Invite (Note)',
+    );
+    await fireEvent.press(screen.getByTestId('calendar-editor-save'));
+
+    // Saves directly without guest-email confirmation modal and without send_invitations_from
+    expect(screen.queryByTestId('calendar-guest-confirm-modal')).toBeNull();
+    await waitFor(() => {
+      expect(patchCalls).toHaveLength(1);
+    });
+    expect(patchCalls[0]).not.toMatchObject({
+      params: { query: { send_invitations_from: expect.any(String) } },
+    });
+  });
+
+  it('S4: does not let sticky RSVP override mask subsequent EventDocument edits in TanStack Query cache', async () => {
+    const baseDoc = makeEventDocument({
+      id: 'evt_fresh_1',
+      summary: 'Initial Sync',
+      participation: 'needs_action',
+    });
+    const rsvpDoc = { ...baseDoc, participation: 'accepted' as const, etag: '"e2"' };
+    const editedDoc = { ...rsvpDoc, summary: 'Renamed Sync', etag: '"e3"' };
+
+    let fetchCount = 0;
+    const apiClient = {
+      GET: jest.fn(async (reqPath: string) => {
+        if (reqPath === '/api/v1/calendar/events/{id}') {
+          fetchCount += 1;
+          return {
+            data: fetchCount === 1 ? baseDoc : editedDoc,
+            response: { ok: true, status: 200, headers: new Headers() },
+          };
+        }
+        return { data: { items: [] }, response: { ok: true, status: 200, headers: new Headers() } };
+      }),
+      POST: jest.fn(async (reqPath: string) => {
+        if (reqPath === '/api/v1/calendar/events/{id}/response') {
+          return { data: rsvpDoc, response: { ok: true, status: 200, headers: new Headers() } };
+        }
+        return { data: { items: [] }, response: { ok: true, status: 200, headers: new Headers() } };
+      }),
+    } as unknown as OutpostApiClient;
+
+    const { queryClient } = await renderWithProviders(
+      <CalendarEventDetailPane
+        eventId="evt_fresh_1"
+        calendars={[WORK_CAL]}
+        apiClient={apiClient}
+        isOffline={false}
+        capabilities={[MOBILE_CAPABILITIES.CALENDAR_RESPONSE_IDEMPOTENCY]}
+      />,
+    );
+
+    expect(await screen.findByText('Initial Sync')).toBeTruthy();
+
+    // RSVP sets optimistic override, then subsequent edit refreshes query data -> detail immediately shows Renamed Sync!
+    await fireEvent.press(screen.getByTestId('calendar-rsvp-accepted'));
+    await waitFor(() => {
+      expect(screen.getByText('Renamed Sync')).toBeTruthy();
+    });
+    expect(queryClient.getQueryData(CALENDAR_QUERY_KEYS.eventDetail('evt_fresh_1', null))).toMatchObject({
+      summary: 'Renamed Sync',
+    });
+  });
+
+  it('N1 & N2: passes scope="series" when deleting recurring event without recurrence_id, and reuses stable Idempotency-Key across Quick-Create retries', async () => {
+    // N1: recurring delete with no recurrence_id passes scope: 'series'
+    const deleteCalls: unknown[] = [];
+    const deleteClient = {
+      DELETE: jest.fn(async (_path: string, opts: unknown) => {
+        deleteCalls.push(opts);
+        return { data: undefined, response: { ok: true, status: 204, headers: new Headers() } };
+      }),
+    } as unknown as OutpostApiClient;
+
+    const recurringNoRid = makeEventDocument({
+      id: 'evt_rec_norid',
+      recurring: true,
+      recurrence_id: undefined,
+      attendees: [],
+      attendee_statuses: [],
+      following_task_count: 0,
+    });
+
+    await renderWithProviders(
+      <CalendarEventDetailPane
+        eventDocument={recurringNoRid}
+        calendars={[WORK_CAL]}
+        apiClient={deleteClient}
+        isOffline={false}
+      />,
+    );
+
+    await fireEvent.press(screen.getByTestId('calendar-detail-delete-button'));
+    await fireEvent.press(screen.getByTestId('calendar-delete-confirm'));
+
+    await waitFor(() => {
+      expect(deleteCalls).toHaveLength(1);
+    });
+    expect(deleteCalls[0]).toMatchObject({
+      params: expect.objectContaining({
+        query: expect.objectContaining({ scope: 'series' }),
+      }),
+    });
+
+    await cleanup();
+
+    // N2: Quick-Create retries reuse identical Idempotency-Key; changing title rotates it
+    const observedKeys: string[] = [];
+    let attempt = 0;
+    const retryClient = {
+      POST: jest.fn(async (_path: string, opts: { params?: { header?: Record<string, string> } }) => {
+        observedKeys.push(opts.params?.header?.['Idempotency-Key'] ?? '');
+        attempt += 1;
+        if (attempt === 1) {
+          throw new Error('Temporary network blip');
+        }
+        return {
+          data: makeEventDocument({ id: 'evt_retry_ok' }),
+          response: { ok: true, status: 201, headers: new Headers() },
+        };
+      }),
+    } as unknown as OutpostApiClient;
+
+    await renderWithProviders(
+      <CalendarQuickCreateSheet
+        visible
+        initialDate="2026-12-10"
+        defaultCalendarId="cal_work"
+        calendars={[WORK_CAL]}
+        apiClient={retryClient}
+        isOffline={false}
+        onMoreOptions={jest.fn()}
+        onClose={jest.fn()}
+      />,
+    );
+
+    await fireEvent.changeText(screen.getByTestId('calendar-quick-create-title'), 'Retry Test');
+    await fireEvent.press(screen.getByTestId('calendar-quick-create-save'));
+    expect(await screen.findByText('Temporary network blip')).toBeTruthy();
+
+    // Retry same draft -> exact same Idempotency-Key!
+    await fireEvent.press(screen.getByTestId('calendar-quick-create-save'));
+    await waitFor(() => {
+      expect(observedKeys).toHaveLength(2);
+    });
+    expect(observedKeys[0]).toBeTruthy();
+    expect(observedKeys[1]).toBe(observedKeys[0]);
+  });
 });

@@ -33,6 +33,7 @@ import {
   TextInput,
   View,
 } from 'react-native';
+import { KeyboardAvoidingView } from 'react-native-keyboard-controller';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import {
@@ -93,6 +94,7 @@ import {
   CALENDAR_QUERY_KEYS,
   counterCalendarEvent,
   deleteCalendarEvent,
+  filterSendingIdentitiesForOrganizer,
   respondToCalendarEvent,
   useCalendarAttendeePhotosQuery,
   useCalendarEventDetailQuery,
@@ -405,19 +407,33 @@ export function CalendarEventDetailPane({
 
   const [updatedDocOverride, setUpdatedDocOverride] = useState<{
     readonly key: string;
+    readonly dataUpdatedAt: number;
     readonly doc: CalendarEventDocument;
   } | null>(null);
   const docScopeKey = `${resolvedEventId ?? ''}:${resolvedRecurrenceId ?? ''}`;
 
+  // S4: Only prefer optimistic override while it is at least as fresh as detailQuery.data;
+  // when a subsequent edit invalidates/refetches detailQuery, fresh server data wins immediately.
+  const activeOverrideDoc =
+    updatedDocOverride &&
+    updatedDocOverride.key === docScopeKey &&
+    detailQuery.dataUpdatedAt <= updatedDocOverride.dataUpdatedAt
+      ? updatedDocOverride.doc
+      : null;
+
+  // B1/B2: Distinguish a full EventDocument (preloaded, freshly fetched, or cached in TanStack Query
+  // offline) from the partial occurrence list fallback stand-in which lacks attendees/reminders/following_task_count.
+  const hasFullEventDocument = Boolean(
+    activeOverrideDoc || providedDocument || detailQuery.data,
+  );
+
   const activeDoc = useMemo<CalendarEventDocument | null>(() => {
-    if (updatedDocOverride && updatedDocOverride.key === docScopeKey) {
-      return updatedDocOverride.doc;
-    }
+    if (activeOverrideDoc) return activeOverrideDoc;
     if (providedDocument) return providedDocument;
     if (detailQuery.data) return detailQuery.data;
     if (item) return buildFallbackDocumentFromItem(item);
     return null;
-  }, [detailQuery.data, docScopeKey, item, providedDocument, updatedDocOverride]);
+  }, [activeOverrideDoc, detailQuery.data, item, providedDocument]);
 
   const calendar = useMemo(() => {
     const calId = activeDoc?.calendar_id ?? item?.event.calendar_id;
@@ -634,9 +650,39 @@ export function CalendarEventDetailPane({
   const hasExternalAttendees = attendeeRows.length > 0;
   const sendingIdentitiesQuery = useCalendarSendingIdentitiesQuery(
     apiClient,
-    Boolean(apiClient && deletePromptMode === 'guest_cancel' && !isOffline && !isSyncedCalendar),
+    Boolean(
+      apiClient &&
+        !isOffline &&
+        !isSyncedCalendar &&
+        hasFullEventDocument &&
+        hasExternalAttendees,
+    ),
   );
-  const sendingIdentities = sendingIdentitiesQuery.data ?? EMPTY_SENDING_IDENTITIES;
+  const rawSendingIdentities = sendingIdentitiesQuery.data ?? EMPTY_SENDING_IDENTITIES;
+  const sendingIdentities = useMemo(
+    () => filterSendingIdentitiesForOrganizer(rawSendingIdentities, activeDoc?.organizer),
+    [activeDoc?.organizer, rawSendingIdentities],
+  );
+  // S1: Match web (`event-dialog.tsx`): on a local calendar, only the organizer emails
+  // attendees; if an event names an organizer and none of the user's sendable identities
+  // match that organizer (after identities load), skip the guest-email prompt.
+  const userOrganizesLocalEvent = useMemo(() => {
+    if (isSyncedCalendar) return false;
+    if (!activeDoc?.organizer?.trim()) return true;
+    if (isOffline || !apiClient || sendingIdentitiesQuery.isLoading) {
+      return true;
+    }
+    return sendingIdentities.length > 0;
+  }, [
+    activeDoc?.organizer,
+    apiClient,
+    isOffline,
+    isSyncedCalendar,
+    sendingIdentities.length,
+    sendingIdentitiesQuery.isLoading,
+  ]);
+  const shouldPromptGuestCancel =
+    hasExternalAttendees && (isSyncedCalendar || userOrganizesLocalEvent);
   const effectiveSenderId = useMemo(() => {
     if (selectedSenderId && sendingIdentities.some((s) => s.id === selectedSenderId)) {
       return selectedSenderId;
@@ -715,7 +761,17 @@ export function CalendarEventDetailPane({
           ...(hasResponseIdempotency ? { idempotencyKey: newIdempotencyKey() } : {}),
         });
         setQueuedRsvp(null);
-        setUpdatedDocOverride({ key: docScopeKey, doc: updated });
+        if (queryClient) {
+          queryClient.setQueryData(
+            CALENDAR_QUERY_KEYS.eventDetail(activeDoc.id, resolvedRecurrenceId),
+            updated,
+          );
+        }
+        setUpdatedDocOverride({
+          key: docScopeKey,
+          dataUpdatedAt: detailQuery.dataUpdatedAt,
+          doc: updated,
+        });
         setStatusMessage(
           status === 'accepted'
             ? 'Responded Yes.'
@@ -741,12 +797,14 @@ export function CalendarEventDetailPane({
       apiClient,
       busyAction,
       capabilities,
+      detailQuery.dataUpdatedAt,
       docScopeKey,
       hasResponseIdempotency,
       invalidateCalendar,
       isOffline,
       isRecurring,
       onResponded,
+      queryClient,
       queueEngine,
       resolvedRecurrenceId,
       wave2StagingStore,
@@ -828,7 +886,17 @@ export function CalendarEventDetailPane({
         { ifMatch: activeDoc.etag },
       );
       setCounterOpen(false);
-      setUpdatedDocOverride({ key: docScopeKey, doc: updated });
+      if (queryClient) {
+        queryClient.setQueryData(
+          CALENDAR_QUERY_KEYS.eventDetail(activeDoc.id, resolvedRecurrenceId),
+          updated,
+        );
+      }
+      setUpdatedDocOverride({
+        key: docScopeKey,
+        dataUpdatedAt: detailQuery.dataUpdatedAt,
+        doc: updated,
+      });
       setStatusMessage('New time proposal sent to the organizer.');
       await invalidateCalendar();
       onResponded?.({
@@ -853,10 +921,12 @@ export function CalendarEventDetailPane({
     counterStartDate,
     counterStartTime,
     counterTimezone,
+    detailQuery.dataUpdatedAt,
     docScopeKey,
     invalidateCalendar,
     isOffline,
     onResponded,
+    queryClient,
     resolvedRecurrenceId,
   ]);
 
@@ -914,9 +984,12 @@ export function CalendarEventDetailPane({
           setErrorMessage('Calendar service unavailable.');
           return;
         }
+        // N1: Deleting a recurring event without an explicit recurrenceId targets the series.
+        const resolvedDeleteScope: CalendarEventEditScope | undefined =
+          options.scope ?? (isRecurring ? 'series' : undefined);
         await deleteCalendarEvent(apiClient, activeDoc.id, {
           ifMatch: activeDoc.etag,
-          scope: options.scope,
+          scope: resolvedDeleteScope,
           recurrenceId: resolvedRecurrenceId,
           followingTasksAction: options.followingTasksAction,
           sendInvitationsFrom: options.sendInvitationsFrom,
@@ -959,25 +1032,26 @@ export function CalendarEventDetailPane({
 
   const advanceDeleteFlow = useCallback(
     (scope?: CalendarEventEditScope, followingAction?: CalendarFollowingTasksDeleteAction) => {
-      const deletingWholeEvent = !isRecurring || scope === 'series';
+      const effectiveScope = scope ?? (isRecurring ? 'series' : undefined);
+      const deletingWholeEvent = !isRecurring || effectiveScope === 'series';
       if (deletingWholeEvent && followingTaskCount > 0 && !followingAction) {
-        setPendingDeleteScope(scope);
+        setPendingDeleteScope(effectiveScope);
         setDeletePromptMode('following_tasks');
         return;
       }
-      if (hasExternalAttendees) {
-        setPendingDeleteScope(scope);
+      if (shouldPromptGuestCancel) {
+        setPendingDeleteScope(effectiveScope);
         setPendingFollowingAction(followingAction);
         setDeletePromptMode('guest_cancel');
         return;
       }
-      void performDelete({ scope, followingTasksAction: followingAction });
+      void performDelete({ scope: effectiveScope, followingTasksAction: followingAction });
     },
-    [followingTaskCount, hasExternalAttendees, isRecurring, performDelete],
+    [followingTaskCount, isRecurring, performDelete, shouldPromptGuestCancel],
   );
 
   const handleRequestDelete = useCallback(() => {
-    if (!activeDoc || isReadOnly || busyAction) return;
+    if (!activeDoc || !hasFullEventDocument || isReadOnly || busyAction) return;
     setErrorMessage(null);
     if (isOffline && isRecurring) {
       setErrorMessage('Connect to delete recurring events.');
@@ -987,24 +1061,29 @@ export function CalendarEventDetailPane({
       setDeletePromptMode('recurring_scope');
       return;
     }
+    const defaultScope: CalendarEventEditScope | undefined = isRecurring ? 'series' : undefined;
     if (followingTaskCount > 0) {
+      setPendingDeleteScope(defaultScope);
       setDeletePromptMode('following_tasks');
       return;
     }
-    if (hasExternalAttendees) {
+    if (shouldPromptGuestCancel) {
+      setPendingDeleteScope(defaultScope);
       setDeletePromptMode('guest_cancel');
       return;
     }
+    setPendingDeleteScope(defaultScope);
     setDeletePromptMode('confirm');
   }, [
     activeDoc,
     busyAction,
     followingTaskCount,
-    hasExternalAttendees,
+    hasFullEventDocument,
     isOffline,
     isReadOnly,
     isRecurring,
     resolvedRecurrenceId,
+    shouldPromptGuestCancel,
   ]);
 
   // Surface-style framing tokens (3 distinct tablet Surface styles + single Phone look)
@@ -1044,6 +1123,8 @@ export function CalendarEventDetailPane({
     );
   }
 
+  const applyHorizontalSafeArea = layout.isPhone || presentation === 'sheet';
+
   return (
     <View
       testID={testID}
@@ -1052,6 +1133,8 @@ export function CalendarEventDetailPane({
         {
           backgroundColor: colors.bgCanvas,
           paddingTop: presentation === 'sheet' ? insets.top : 0,
+          paddingLeft: applyHorizontalSafeArea ? insets.left : 0,
+          paddingRight: applyHorizontalSafeArea ? insets.right : 0,
         },
       ]}
     >
@@ -1079,14 +1162,20 @@ export function CalendarEventDetailPane({
           {!isReadOnly && onEdit ? (
             <Pressable
               testID="calendar-detail-edit-button"
-              onPress={() => onEdit(activeDoc, calendar)}
+              disabled={!hasFullEventDocument}
+              onPress={() => {
+                if (hasFullEventDocument) {
+                  onEdit(activeDoc, calendar);
+                }
+              }}
               accessibilityRole="button"
               accessibilityLabel="Edit event"
+              accessibilityState={{ disabled: !hasFullEventDocument }}
               hitSlop={6}
               style={({ pressed }) => [
                 styles.iconButton,
-                { borderRadius: radii.sm },
-                pressed && { backgroundColor: colors.bgHover },
+                { borderRadius: radii.sm, opacity: hasFullEventDocument ? 1 : 0.4 },
+                pressed && hasFullEventDocument && { backgroundColor: colors.bgHover },
               ]}
             >
               <Pencil size={16} color={colors.textSecondary} strokeWidth={1.9} />
@@ -1095,15 +1184,19 @@ export function CalendarEventDetailPane({
           {!isReadOnly ? (
             <Pressable
               testID="calendar-detail-delete-button"
-              disabled={Boolean(busyAction)}
+              disabled={!hasFullEventDocument || Boolean(busyAction)}
               onPress={handleRequestDelete}
               accessibilityRole="button"
               accessibilityLabel="Delete event"
+              accessibilityState={{ disabled: !hasFullEventDocument || Boolean(busyAction) }}
               hitSlop={6}
               style={({ pressed }) => [
                 styles.iconButton,
-                { borderRadius: radii.sm },
-                pressed && { backgroundColor: colors.bgHover },
+                {
+                  borderRadius: radii.sm,
+                  opacity: !hasFullEventDocument || Boolean(busyAction) ? 0.4 : 1,
+                },
+                pressed && hasFullEventDocument && { backgroundColor: colors.bgHover },
               ]}
             >
               <Trash2 size={16} color={colors.statusErr} strokeWidth={1.9} />
@@ -1139,6 +1232,26 @@ export function CalendarEventDetailPane({
           },
         ]}
       >
+        {!hasFullEventDocument && !isReadOnly ? (
+          <View
+            testID="calendar-detail-partial-notice"
+            style={[
+              styles.partialNotice,
+              {
+                backgroundColor: colors.bgSubtle,
+                borderColor: colors.borderHairline,
+                borderRadius: radii.sm,
+              },
+            ]}
+          >
+            <Text style={[typography.caption, { color: colors.textMuted }]}>
+              {isOffline
+                ? 'Full event details required to edit or delete.'
+                : 'Loading full event details…'}
+            </Text>
+          </View>
+        ) : null}
+
         {/* Primary schedule card/section */}
         <View
           testID="calendar-detail-schedule-section"
@@ -1750,7 +1863,11 @@ export function CalendarEventDetailPane({
         animationType="fade"
         onRequestClose={() => setCounterOpen(false)}
       >
-        <View testID="calendar-counter-modal" style={styles.modalBackdrop}>
+        <KeyboardAvoidingView
+          testID="calendar-counter-modal"
+          behavior="padding"
+          style={styles.modalBackdrop}
+        >
           <Pressable
             onPress={() => setCounterOpen(false)}
             style={[StyleSheet.absoluteFill, { backgroundColor: colors.overlayScrim }]}
@@ -1972,7 +2089,7 @@ export function CalendarEventDetailPane({
               </View>
             </ScrollView>
           </View>
-        </View>
+        </KeyboardAvoidingView>
       </Modal>
 
       <CalendarDatePickerModal
@@ -2287,7 +2404,7 @@ export function CalendarEventDetailPane({
                   <Pressable
                     testID="calendar-delete-confirm"
                     disabled={busyAction === 'delete'}
-                    onPress={() => void performDelete({})}
+                    onPress={() => void performDelete({ scope: pendingDeleteScope })}
                     style={[
                       styles.actionPill,
                       {
@@ -2358,6 +2475,11 @@ const styles = StyleSheet.create({
   },
   scrollBody: {
     flexGrow: 1,
+  },
+  partialNotice: {
+    borderWidth: 1,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
   },
   sectionBox: {
     gap: 10,

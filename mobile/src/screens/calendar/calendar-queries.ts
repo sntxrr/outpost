@@ -738,6 +738,31 @@ export async function fetchCalendarAttendeePhotos(
   return lookupMailSenderPhotosBatch(apiClient, batchItems, signal);
 }
 
+function normalizeOrganizerEmailKey(email: string): string {
+  const trimmed = email.trim();
+  const at = trimmed.lastIndexOf('@') + 1;
+  return at > 0 ? trimmed.slice(0, at) + trimmed.slice(at).toLowerCase() : trimmed.toLowerCase();
+}
+
+/**
+ * Filters sendable Mail Identities for emailing Calendar invitations.
+ * When `organizer` is present on an existing event, only identities matching
+ * that organizer address are eligible (web parity with `useInvitationSenders`).
+ */
+export function filterSendingIdentitiesForOrganizer(
+  identities: readonly CalendarSendingIdentity[],
+  organizer?: string | null,
+): readonly CalendarSendingIdentity[] {
+  const trimmed = organizer?.trim();
+  if (!trimmed) {
+    return identities;
+  }
+  const targetKey = normalizeOrganizerEmailKey(trimmed);
+  return identities.filter(
+    (identity) => normalizeOrganizerEmailKey(identity.email) === targetKey,
+  );
+}
+
 /** Fetches active Mail Sending Identities capable of emailing Calendar invitations. */
 export async function fetchCalendarSendingIdentities(
   apiClient: OutpostApiClient,
@@ -755,8 +780,11 @@ export async function fetchCalendarSendingIdentities(
         .filter((acc) => acc.has_smtp && acc.state === 'ready')
         .map((acc) => acc.id),
     );
+    if (sendableAccountIds.size === 0) {
+      return [];
+    }
     return identities
-      .filter((identity) => sendableAccountIds.size === 0 || sendableAccountIds.has(identity.account_id))
+      .filter((identity) => sendableAccountIds.has(identity.account_id))
       .map((identity) => ({
         id: identity.id,
         accountId: identity.account_id,

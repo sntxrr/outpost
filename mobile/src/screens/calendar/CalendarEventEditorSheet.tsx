@@ -1,4 +1,4 @@
-import type { OutpostApiClient } from '@outpost/api-client';
+import { newIdempotencyKey, type OutpostApiClient } from '@outpost/api-client';
 import { QueryClientContext } from '@tanstack/react-query';
 import {
   Bell,
@@ -10,9 +10,7 @@ import {
 } from 'lucide-react-native';
 import React, { useCallback, useContext, useMemo, useRef, useState } from 'react';
 import {
-  KeyboardAvoidingView,
   Modal,
-  Platform,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -21,6 +19,7 @@ import {
   TextInput,
   View,
 } from 'react-native';
+import { KeyboardAvoidingView } from 'react-native-keyboard-controller';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import {
@@ -37,6 +36,7 @@ import {
   getDeviceTimeZone,
   instantToWallClock,
   isValidTimeZone,
+  normalizeRecurrenceRule,
   parseApiRecurrenceRule,
   serializeRecurrenceRuleToApi,
   shiftEndForStartChange,
@@ -76,6 +76,7 @@ import {
   CALENDAR_QUERY_KEYS,
   createCalendarEvent,
   editCalendarEvent,
+  filterSendingIdentitiesForOrganizer,
   useCalendarSendingIdentitiesQuery,
   type CalendarCreateEventBody,
   type CalendarEditEventBody,
@@ -302,6 +303,36 @@ function buildInitialEditorState(options: {
 }
 
 /**
+ * Computes the recurrence field delta for an online `PATCH /api/v1/calendar/events/{id}`:
+ * - Never sends `recurrence` for `'occurrence'` or `'following'` scopes (server rejects it).
+ * - Omits `recurrence` when the rule is unchanged from `original.recurrence`.
+ * - Sends `{ frequency: 'none' }` (`includeNone: true`) when removing repeat on a
+ *   previously recurring series.
+ */
+export function buildCalendarRecurrencePatchField(
+  original: CalendarEventDocument,
+  nextRecurrence: RecurrenceRule | undefined,
+  scope?: CalendarEventEditScope,
+): RecurrenceRule | undefined {
+  if (original.recurring && scope && scope !== 'series') {
+    return undefined;
+  }
+  const origNormalized = normalizeRecurrenceRule(
+    original.recurrence ? parseApiRecurrenceRule(original.recurrence) : null,
+  );
+  const nextNormalized = normalizeRecurrenceRule(nextRecurrence);
+  if (JSON.stringify(origNormalized) === JSON.stringify(nextNormalized)) {
+    return undefined;
+  }
+  if (nextNormalized.frequency === 'none') {
+    return original.recurring
+      ? serializeRecurrenceRuleToApi(nextNormalized, { includeNone: true })
+      : undefined;
+  }
+  return serializeRecurrenceRuleToApi(nextNormalized);
+}
+
+/**
  * Pure field-delta builder comparing an existing `CalendarEventDocument` with edited
  * form state so both online `PATCH` and offline `#1113` `enqueueCalendarEventPatch`
  * transmit strictly changed fields (never whole-object overwrites).
@@ -483,7 +514,9 @@ export function CalendarEventEditorSheet({
   const [rememberedTimedWindow, setRememberedTimedWindow] =
     useState<RememberedTimedWindow | null>(null);
   const [attendeeInput, setAttendeeInput] = useState('');
-  const [editScope, setEditScope] = useState<CalendarEventEditScope>('series');
+  const [editScope, setEditScope] = useState<CalendarEventEditScope>(() =>
+    eventDocument?.recurring && recurrenceId ? 'occurrence' : 'series',
+  );
   const [picker, setPicker] = useState<
     null | 'startDate' | 'endDate' | 'startTime' | 'endTime'
   >(null);
@@ -491,6 +524,11 @@ export function CalendarEventEditorSheet({
   const [selectedSenderId, setSelectedSenderId] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  // N2: Stable per-draft Idempotency-Key reused across retry attempts of the same create submit.
+  const createIdempotencyKeyRef = useRef<{
+    readonly fingerprint: string;
+    readonly key: string;
+  } | null>(null);
 
   const initSignature = visible
     ? `${mode}:${eventDocument?.id ?? ''}:${eventDocument?.etag ?? ''}:${initialDraft?.summary ?? ''}:${initialDraft?.startDate ?? ''}:${initialDraft?.calendarId ?? ''}`
@@ -528,12 +566,35 @@ export function CalendarEventEditorSheet({
   const isSyncedCalendar = Boolean(selectedCalendar?.sync_connection_id);
   const isEditingRecurring = mode === 'edit' && Boolean(eventDocument?.recurring);
   const hasNewRecurrence = Boolean(form.recurrence && form.recurrence.frequency !== 'none');
+  const eventOrganizer = mode === 'edit' ? eventDocument?.organizer : undefined;
 
   const sendingIdentitiesQuery = useCalendarSendingIdentitiesQuery(
     apiClient,
     Boolean(apiClient && visible && !isOffline && !isSyncedCalendar),
   );
-  const sendingIdentities = sendingIdentitiesQuery.data ?? EMPTY_SENDING_IDENTITIES;
+  const rawSendingIdentities = sendingIdentitiesQuery.data ?? EMPTY_SENDING_IDENTITIES;
+  const sendingIdentities = useMemo(
+    () => filterSendingIdentitiesForOrganizer(rawSendingIdentities, eventOrganizer),
+    [eventOrganizer, rawSendingIdentities],
+  );
+  // S1: Match web (`event-dialog.tsx:540`): on a local calendar, only the organizer emails
+  // attendees; if an existing event names an organizer and none of the user's sendable
+  // identities match that organizer (once loaded), skip the guest-email prompt.
+  const userOrganizesLocalEvent = useMemo(() => {
+    if (isSyncedCalendar) return false;
+    if (!eventOrganizer?.trim()) return true;
+    if (isOffline || !apiClient || sendingIdentitiesQuery.isLoading) {
+      return true;
+    }
+    return sendingIdentities.length > 0;
+  }, [
+    apiClient,
+    eventOrganizer,
+    isOffline,
+    isSyncedCalendar,
+    sendingIdentities.length,
+    sendingIdentitiesQuery.isLoading,
+  ]);
   const effectiveSenderId = useMemo(() => {
     if (selectedSenderId && sendingIdentities.some((s) => s.id === selectedSenderId)) {
       return selectedSenderId;
@@ -558,7 +619,8 @@ export function CalendarEventEditorSheet({
   }, [eventDocument, form, mode]);
 
   const hasExternalGuestsAffected =
-    isPlanNonEmpty(guestPlan) || (isSyncedCalendar && form.attendees.length > 0);
+    (isSyncedCalendar && form.attendees.length > 0) ||
+    (!isSyncedCalendar && userOrganizesLocalEvent && isPlanNonEmpty(guestPlan));
 
   const handleToggleAllDay = useCallback(
     (nextAllDay: boolean) => {
@@ -675,6 +737,15 @@ export function CalendarEventEditorSheet({
     return null;
   }, [form, hasNewRecurrence, isEditingRecurring, isOffline, selectedCalendar]);
 
+  const createDraftFingerprint = useMemo(
+    () =>
+      JSON.stringify({
+        sig: initSignature,
+        form,
+      }),
+    [form, initSignature],
+  );
+
   const commitSave = useCallback(
     async (options: { readonly notifyAttendees: boolean; readonly sendFrom?: string }) => {
       if (busy || !selectedCalendar) return;
@@ -690,6 +761,20 @@ export function CalendarEventEditorSheet({
         const alarms = serializeReminders(form.reminders);
         const recipients = allPlanRecipients(guestPlan);
 
+        let createIdempotencyKey: string | undefined;
+        if (mode === 'create') {
+          if (
+            !createIdempotencyKeyRef.current ||
+            createIdempotencyKeyRef.current.fingerprint !== createDraftFingerprint
+          ) {
+            createIdempotencyKeyRef.current = {
+              fingerprint: createDraftFingerprint,
+              key: newIdempotencyKey(),
+            };
+          }
+          createIdempotencyKey = createIdempotencyKeyRef.current.key;
+        }
+
         if (isOffline) {
           if (!queueEngine || !wave2StagingStore) {
             setErrorMessage('Pending Changes unavailable.');
@@ -697,6 +782,7 @@ export function CalendarEventEditorSheet({
           }
           if (mode === 'create') {
             const queued = await enqueueCalendarEventCreate(queueEngine, wave2StagingStore, {
+              idempotencyKey: createIdempotencyKey,
               event: {
                 calendar_id: selectedCalendar.id,
                 summary: form.summary.trim(),
@@ -722,6 +808,7 @@ export function CalendarEventEditorSheet({
                 options.notifyAttendees && recipients.length > 0 ? recipients : undefined,
               displayLabel: `Create "${form.summary.trim()}"`,
             });
+            createIdempotencyKeyRef.current = null;
             setGuestConfirmOpen(false);
             onSaved?.({ queuedOffline: true, localEventId: queued.localEventId });
             onClose();
@@ -763,12 +850,11 @@ export function CalendarEventEditorSheet({
           return;
         }
 
-        const apiRecurrence =
-          form.recurrence && form.recurrence.frequency !== 'none'
-            ? serializeRecurrenceRuleToApi(form.recurrence)
-            : undefined;
-
         if (mode === 'create') {
+          const createRecurrence =
+            form.recurrence && form.recurrence.frequency !== 'none'
+              ? serializeRecurrenceRuleToApi(form.recurrence)
+              : undefined;
           const createBody: CalendarCreateEventBody = {
             calendar_id: selectedCalendar.id,
             summary: form.summary.trim(),
@@ -782,9 +868,10 @@ export function CalendarEventEditorSheet({
             availability: form.availability,
             ...(form.attendees.length > 0 ? { attendees: [...form.attendees] } : {}),
             ...(alarms.length > 0 ? { alarm_offsets: alarms } : {}),
-            ...(apiRecurrence ? { recurrence: apiRecurrence } : {}),
+            ...(createRecurrence ? { recurrence: createRecurrence } : {}),
           };
           const created = await createCalendarEvent(apiClient, createBody, {
+            idempotencyKey: createIdempotencyKey,
             sendInvitationsFrom:
               options.notifyAttendees && !isSyncedCalendar ? options.sendFrom : undefined,
             sendInvitationsTo:
@@ -792,6 +879,7 @@ export function CalendarEventEditorSheet({
                 ? recipients
                 : undefined,
           });
+          createIdempotencyKeyRef.current = null;
           if (queryClient) {
             await queryClient.invalidateQueries({ queryKey: CALENDAR_QUERY_KEYS.root });
           }
@@ -805,10 +893,16 @@ export function CalendarEventEditorSheet({
           setErrorMessage('Event details missing.');
           return;
         }
+        const effectiveEditScope = isEditingRecurring ? editScope : undefined;
         const patchDelta = buildCalendarEventPatchDelta(eventDocument, form);
+        const recurrencePatch = buildCalendarRecurrencePatchField(
+          eventDocument,
+          form.recurrence,
+          effectiveEditScope,
+        );
         const editBody: CalendarEditEventBody = {
           ...(patchDelta as CalendarEditEventBody),
-          ...(apiRecurrence ? { recurrence: apiRecurrence } : {}),
+          ...(recurrencePatch ? { recurrence: recurrencePatch } : {}),
         };
         if (Object.keys(editBody).length === 0) {
           setGuestConfirmOpen(false);
@@ -817,7 +911,7 @@ export function CalendarEventEditorSheet({
         }
         const updated = await editCalendarEvent(apiClient, eventDocument.id, editBody, {
           ifMatch: eventDocument.etag,
-          scope: isEditingRecurring ? editScope : undefined,
+          scope: effectiveEditScope,
           recurrenceId,
           sendInvitationsFrom:
             options.notifyAttendees && !isSyncedCalendar ? options.sendFrom : undefined,
@@ -827,6 +921,10 @@ export function CalendarEventEditorSheet({
               : undefined,
         });
         if (queryClient) {
+          queryClient.setQueryData(
+            CALENDAR_QUERY_KEYS.eventDetail(eventDocument.id, recurrenceId),
+            updated,
+          );
           await queryClient.invalidateQueries({ queryKey: CALENDAR_QUERY_KEYS.root });
         }
         setGuestConfirmOpen(false);
@@ -845,6 +943,7 @@ export function CalendarEventEditorSheet({
     [
       apiClient,
       busy,
+      createDraftFingerprint,
       editScope,
       eventDocument,
       form,
@@ -893,7 +992,7 @@ export function CalendarEventEditorSheet({
   return (
     <Modal visible={visible} transparent animationType="fade" onRequestClose={onClose}>
       <KeyboardAvoidingView
-        behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+        behavior="padding"
         style={[
           styles.backdrop,
           layout.isPhone ? styles.backdropPhone : styles.backdropTablet,
@@ -1164,11 +1263,15 @@ export function CalendarEventEditorSheet({
                 dateFormat={dateTimePrefs.dateFormat}
                 collapsible
                 defaultExpanded={false}
-                disabled={isOffline}
+                disabled={isOffline || (isEditingRecurring && editScope !== 'series')}
               />
               {isOffline ? (
                 <Text style={[typography.micro, { color: colors.textMuted }]}>
                   Recurring schedules require a connection.
+                </Text>
+              ) : isEditingRecurring && editScope !== 'series' ? (
+                <Text style={[typography.micro, { color: colors.textMuted }]}>
+                  Repeat schedule can only be changed for All events.
                 </Text>
               ) : null}
 

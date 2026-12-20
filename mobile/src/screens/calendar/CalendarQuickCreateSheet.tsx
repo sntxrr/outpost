@@ -1,12 +1,10 @@
-import type { OutpostApiClient } from '@outpost/api-client';
+import { newIdempotencyKey, type OutpostApiClient } from '@outpost/api-client';
 import { QueryClientContext } from '@tanstack/react-query';
 import { Check, ChevronDown, SlidersHorizontal, X } from 'lucide-react-native';
-import React, { useCallback, useContext, useMemo, useState } from 'react';
+import React, { useCallback, useContext, useMemo, useRef, useState } from 'react';
 import {
   FlatList,
-  KeyboardAvoidingView,
   Modal,
-  Platform,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -15,6 +13,7 @@ import {
   TextInput,
   View,
 } from 'react-native';
+import { KeyboardAvoidingView } from 'react-native-keyboard-controller';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import {
@@ -30,6 +29,7 @@ import {
   nextWholeHourWallRange,
   shiftEndForStartChange,
   splitWallDateTime,
+  validateAllDayRange,
   validateTimedRange,
   type CalendarDateTimePreferences,
   type CalendarResource,
@@ -422,6 +422,12 @@ export function CalendarQuickCreateSheet({
   const [picker, setPicker] = useState<null | 'date' | 'startTime' | 'endTime'>(null);
   const [busy, setBusy] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  // N2: Stable per-draft Idempotency-Key reused across retry attempts of the same submit,
+  // reset whenever the sheet opens/re-opens or any draft field changes.
+  const idempotencyKeyRef = useRef<{ readonly fingerprint: string; readonly key: string } | null>(
+    null,
+  );
+  const draftFingerprint = `${openKey}|${draft.summary.trim()}|${draft.calendarId}|${draft.allDay}|${draft.startDate}|${draft.startTime}|${draft.endDate}|${draft.endTime}|${draft.timezone}`;
 
   const writableCalendars = useMemo(() => filterWritableCalendars(calendars), [calendars]);
   const effectiveCalendarId = useMemo(() => {
@@ -474,6 +480,11 @@ export function CalendarQuickCreateSheet({
     if (draft.allDay) {
       start = draft.startDate;
       end = allDayInclusiveEndToExclusive(draft.endDate || draft.startDate);
+      const allDayValidation = validateAllDayRange(start, end);
+      if (!allDayValidation.valid) {
+        setErrorMessage(allDayValidation.error);
+        return;
+      }
     } else {
       const startWall = combineWallDateTime(draft.startDate, draft.startTime);
       const endWall = combineWallDateTime(draft.endDate || draft.startDate, draft.endTime);
@@ -486,6 +497,17 @@ export function CalendarQuickCreateSheet({
       end = endWall.length === 16 ? `${endWall}:00` : endWall;
     }
 
+    if (
+      !idempotencyKeyRef.current ||
+      idempotencyKeyRef.current.fingerprint !== draftFingerprint
+    ) {
+      idempotencyKeyRef.current = {
+        fingerprint: draftFingerprint,
+        key: newIdempotencyKey(),
+      };
+    }
+    const idempotencyKey = idempotencyKeyRef.current.key;
+
     setBusy(true);
     setErrorMessage(null);
     try {
@@ -495,6 +517,7 @@ export function CalendarQuickCreateSheet({
           return;
         }
         const queued = await enqueueCalendarEventCreate(queueEngine, wave2StagingStore, {
+          idempotencyKey,
           event: {
             calendar_id: effectiveCalendarId,
             summary,
@@ -506,6 +529,7 @@ export function CalendarQuickCreateSheet({
           isSyncedCalendar: Boolean(selectedCalendar?.sync_connection_id),
           displayLabel: `Create "${summary}"`,
         });
+        idempotencyKeyRef.current = null;
         onSaved?.({ queuedOffline: true, localEventId: queued.localEventId });
         onClose();
         return;
@@ -515,13 +539,18 @@ export function CalendarQuickCreateSheet({
         setErrorMessage('Calendar service unavailable.');
         return;
       }
-      const created = await createCalendarEvent(apiClient, {
-        calendar_id: effectiveCalendarId,
-        summary,
-        start,
-        end,
-        ...(!draft.allDay ? { timezone: draft.timezone } : {}),
-      });
+      const created = await createCalendarEvent(
+        apiClient,
+        {
+          calendar_id: effectiveCalendarId,
+          summary,
+          start,
+          end,
+          ...(!draft.allDay ? { timezone: draft.timezone } : {}),
+        },
+        { idempotencyKey },
+      );
+      idempotencyKeyRef.current = null;
       if (queryClient) {
         await queryClient.invalidateQueries({ queryKey: CALENDAR_QUERY_KEYS.root });
       }
@@ -540,6 +569,7 @@ export function CalendarQuickCreateSheet({
     apiClient,
     busy,
     draft,
+    draftFingerprint,
     effectiveCalendarId,
     isOffline,
     onClose,
@@ -572,7 +602,7 @@ export function CalendarQuickCreateSheet({
   return (
     <Modal visible={visible} transparent animationType="fade" onRequestClose={onClose}>
       <KeyboardAvoidingView
-        behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+        behavior="padding"
         style={[
           styles.backdrop,
           layout.isPhone ? styles.backdropPhone : styles.backdropTablet,
