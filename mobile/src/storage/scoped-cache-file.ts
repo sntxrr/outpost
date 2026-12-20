@@ -1,10 +1,33 @@
 import { Directory, File, Paths } from 'expo-file-system';
 
+import {
+  normalizeAutomaticCacheRelativePath,
+  type AutomaticFileCache,
+  type PutAutomaticCacheFileResult,
+} from './automatic-file-cache';
 import { STORAGE_ROOT_NAMESPACE } from './paths';
 
 function normalizeDirUri(dir: string | { readonly uri: string }): string {
   const raw = typeof dir === 'string' ? dir : dir.uri;
   return raw.replace(/\/+$/u, '');
+}
+
+function normalizeScopedSegment(value: string, label: string): string {
+  const clean = value.replace(/^\/+|\/+$/gu, '');
+  if (!clean) {
+    throw new Error(`Scoped cache ${label} must not be empty`);
+  }
+  return clean;
+}
+
+export function buildScopedCacheRelativePath(subDir: string, filename: string): string {
+  const cleanSubDir = normalizeScopedSegment(subDir, 'subDir');
+  const cleanFilename = normalizeScopedSegment(filename, 'filename');
+  return normalizeAutomaticCacheRelativePath(`${cleanSubDir}/${cleanFilename}`);
+}
+
+export function buildScopedCacheKey(subDir: string, filename: string): string {
+  return `scoped:${buildScopedCacheRelativePath(subDir, filename)}`;
 }
 
 /**
@@ -36,6 +59,254 @@ export function resolveScopedCacheTargetFile(
   }
 
   return new File(baseDir, filename);
+}
+
+export interface WriteScopedCacheFileOptions {
+  readonly automaticCache?: AutomaticFileCache | null;
+  readonly automaticCacheDir?: string | null;
+  readonly subDir: string;
+  readonly filename: string;
+  /** Optional explicit cache key (defaults to `buildScopedCacheKey(subDir, filename)`). */
+  readonly cacheKey?: string;
+  readonly bytes: Uint8Array;
+  readonly contentEtag?: string | null;
+  readonly mimeType?: string | null;
+}
+
+export interface WriteScopedCacheFileResult {
+  readonly uri: string;
+  readonly file: File | null;
+  readonly evictedKeys: readonly string[];
+}
+
+/**
+ * Writes bytes into the shared `2 GiB` LRU automatic file cache when
+ * `automaticCache` is available, falling back to `resolveScopedCacheTargetFile`
+ * before live storage mounts.
+ */
+export async function writeScopedCacheFile(
+  options: WriteScopedCacheFileOptions,
+): Promise<WriteScopedCacheFileResult> {
+  const relativePath = buildScopedCacheRelativePath(options.subDir, options.filename);
+  if (options.automaticCache) {
+    const cacheKey = options.cacheKey ?? buildScopedCacheKey(options.subDir, options.filename);
+    const stored = await options.automaticCache.put({
+      cacheKey,
+      bytes: options.bytes,
+      contentEtag: options.contentEtag,
+      category: options.subDir,
+      relativePath,
+      mimeType: options.mimeType,
+    });
+    const uri = stored.entry.absolutePath;
+    let file: File | null = null;
+    if (typeof File === 'function') {
+      try {
+        file = new File(uri);
+      } catch {
+        file = null;
+      }
+    }
+    return {
+      uri,
+      file,
+      evictedKeys: stored.evictedKeys,
+    };
+  }
+
+  const file = resolveScopedCacheTargetFile(
+    options.automaticCacheDir,
+    options.subDir,
+    options.filename,
+  );
+  file.write(options.bytes);
+  return {
+    uri: file.uri,
+    file,
+    evictedKeys: [],
+  };
+}
+
+export interface DownloadScopedCacheFileOptions {
+  readonly automaticCache?: AutomaticFileCache | null;
+  readonly automaticCacheDir?: string | null;
+  readonly subDir: string;
+  readonly filename: string;
+  readonly url: string;
+  readonly headers?: Readonly<Record<string, string>>;
+  readonly expectedContentEtag?: string | null;
+  readonly fetchImpl?: typeof fetch;
+  readonly signal?: AbortSignal;
+  /**
+   * When true and no custom `fetchImpl` is passed, streams directly to disk via
+   * `File.downloadFileAsync` on cache miss (avoiding JS heap buffering for large
+   * attachments) and registers the resulting file in `automaticCache`.
+   */
+  readonly streamToDisk?: boolean;
+  /** Fallback byte size if `File.size` is unavailable in a test double. */
+  readonly fallbackSizeBytes?: number;
+  readonly mimeType?: string | null;
+}
+
+export interface DownloadScopedCacheFileResult {
+  readonly status: 'hit' | 'revalidated' | 'downloaded';
+  readonly uri: string;
+  readonly file: File;
+  readonly evictedKeys: readonly string[];
+}
+
+/**
+ * Downloads (or revalidates via `If-None-Match` `304`) a remote resource into
+ * the shared `2 GiB` LRU automatic file cache when `automaticCache` is wired,
+ * or falls back to `File.downloadFileAsync` into the scoped cache directory.
+ */
+export async function downloadScopedCacheFile(
+  options: DownloadScopedCacheFileOptions,
+): Promise<DownloadScopedCacheFileResult> {
+  const relativePath = buildScopedCacheRelativePath(options.subDir, options.filename);
+  const cacheKey = buildScopedCacheKey(options.subDir, options.filename);
+
+  if (
+    options.streamToDisk &&
+    !options.fetchImpl &&
+    typeof File === 'function' &&
+    typeof File.downloadFileAsync === 'function'
+  ) {
+    if (options.automaticCache) {
+      const cached = await options.automaticCache.get(cacheKey, {
+        expectedContentEtag: options.expectedContentEtag,
+        touch: true,
+      });
+      if (cached) {
+        const file = new File(cached.absolutePath);
+        return {
+          status: 'hit',
+          uri: cached.absolutePath,
+          file,
+          evictedKeys: [],
+        };
+      }
+    }
+
+    const effectiveDir = options.automaticCache?.automaticCacheDir ?? options.automaticCacheDir;
+    const targetFile = resolveScopedCacheTargetFile(effectiveDir, options.subDir, options.filename);
+    const downloaded = await File.downloadFileAsync(options.url, targetFile, {
+      headers: options.headers ? { ...options.headers } : undefined,
+      idempotent: true,
+    });
+    const sizeBytes =
+      typeof downloaded.size === 'number' && downloaded.size > 0
+        ? downloaded.size
+        : Math.max(0, Math.floor(options.fallbackSizeBytes ?? 0));
+    const registered = await registerScopedCacheFile({
+      automaticCache: options.automaticCache,
+      subDir: options.subDir,
+      filename: options.filename,
+      sizeBytes,
+      contentEtag: options.expectedContentEtag,
+      mimeType: options.mimeType,
+    });
+    return {
+      status: 'downloaded',
+      uri: downloaded.uri,
+      file: downloaded,
+      evictedKeys: registered?.evictedKeys ?? [],
+    };
+  }
+
+  if (options.automaticCache) {
+    const result = await options.automaticCache.fetchOrRevalidate({
+      cacheKey,
+      url: options.url,
+      category: options.subDir,
+      relativePath,
+      headers: options.headers,
+      expectedContentEtag: options.expectedContentEtag,
+      fetchImpl: options.fetchImpl,
+      signal: options.signal,
+    });
+    if (!('entry' in result)) {
+      throw new Error(`Cache download failed with HTTP ${result.httpStatus}`);
+    }
+    const uri = result.entry.absolutePath;
+    const file =
+      typeof File === 'function'
+        ? new File(uri)
+        : ({ uri } as unknown as File);
+    return {
+      status: result.status,
+      uri,
+      file,
+      evictedKeys: result.evictedKeys,
+    };
+  }
+
+  const targetFile = resolveScopedCacheTargetFile(
+    options.automaticCacheDir,
+    options.subDir,
+    options.filename,
+  );
+  const downloaded = await File.downloadFileAsync(options.url, targetFile, {
+    headers: options.headers ? { ...options.headers } : undefined,
+    idempotent: true,
+  });
+  return {
+    status: 'downloaded',
+    uri: downloaded.uri,
+    file: downloaded,
+    evictedKeys: [],
+  };
+}
+
+export interface RegisterScopedCacheFileOptions {
+  readonly automaticCache?: AutomaticFileCache | null;
+  readonly subDir: string;
+  readonly filename: string;
+  readonly sizeBytes: number;
+  readonly contentEtag?: string | null;
+  readonly mimeType?: string | null;
+}
+
+/**
+ * Registers an already-written file inside `<automaticCacheDir>/<subDir>/<filename>`
+ * into `automatic_cache_entries` and enforces the shared `2 GiB` LRU budget.
+ */
+export async function registerScopedCacheFile(
+  options: RegisterScopedCacheFileOptions,
+): Promise<PutAutomaticCacheFileResult | null> {
+  if (!options.automaticCache) {
+    return null;
+  }
+  const relativePath = buildScopedCacheRelativePath(options.subDir, options.filename);
+  const cacheKey = buildScopedCacheKey(options.subDir, options.filename);
+  return options.automaticCache.registerExistingFile({
+    cacheKey,
+    relativePath,
+    sizeBytes: options.sizeBytes,
+    contentEtag: options.contentEtag,
+    category: options.subDir,
+    mimeType: options.mimeType,
+  });
+}
+
+export interface RemoveScopedCacheFileOptions {
+  readonly automaticCache?: AutomaticFileCache | null;
+  readonly subDir: string;
+  readonly filename: string;
+  readonly file?: File | null;
+}
+
+/**
+ * Removes a scoped cache file from both the LRU index and disk.
+ */
+export async function removeScopedCacheFile(
+  options: RemoveScopedCacheFileOptions,
+): Promise<void> {
+  if (options.automaticCache) {
+    const cacheKey = buildScopedCacheKey(options.subDir, options.filename);
+    await options.automaticCache.remove(cacheKey);
+  }
+  safeDeleteExpoFile(options.file);
 }
 
 /**

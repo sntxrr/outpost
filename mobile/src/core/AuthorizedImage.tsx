@@ -10,7 +10,8 @@ import {
 } from 'react-native';
 import { parse as parseSvgXml, SvgXml } from 'react-native-svg';
 
-import { resolveScopedCacheTargetFile } from '../storage/scoped-cache-file';
+import type { AutomaticFileCache } from '../storage/automatic-file-cache';
+import { writeScopedCacheFile } from '../storage/scoped-cache-file';
 import { MOBILE_PROTOCOL_HEADER, normalizeInstanceUrl } from './http';
 import { useOptionalMobileRuntime } from './mobile-runtime-context';
 import { useOptionalCoreRuntime } from './root-providers';
@@ -425,6 +426,7 @@ export interface UseAuthorizedImageUriOptions {
   readonly instanceUrl?: string | null;
   readonly getAccessToken?: () => Promise<string | null>;
   readonly automaticCacheDir?: string | null;
+  readonly automaticFileCache?: AutomaticFileCache | null;
   readonly fetchImpl?: typeof fetch;
 }
 
@@ -464,6 +466,10 @@ export function useAuthorizedImageUri(options: UseAuthorizedImageUriOptions): {
     options.automaticCacheDir !== undefined
       ? options.automaticCacheDir
       : mobileRuntime?.storage?.layout.automaticCacheDir ?? null;
+  const automaticFileCache =
+    options.automaticFileCache !== undefined
+      ? options.automaticFileCache
+      : mobileRuntime?.automaticFileCache ?? null;
   const fetchFn = options.fetchImpl ?? globalThis.fetch;
 
   const target = useMemo(
@@ -525,6 +531,39 @@ export function useAuthorizedImageUri(options: UseAuthorizedImageUriOptions): {
       }
 
       const promise = (async (): Promise<ResolvedAuthorizedMedia | null> => {
+        const urlHash = sha256Hex(urlToFetch).slice(0, 32);
+        const diskCacheKey = `scoped:auth-images/${urlHash}`;
+        const existingDiskEntry = automaticFileCache
+          ? await automaticFileCache.get(diskCacheKey, { touch: false }).catch(() => null)
+          : null;
+
+        const resolveCachedDiskMedia = async (): Promise<ResolvedAuthorizedMedia | null> => {
+          if (!existingDiskEntry || !automaticFileCache) {
+            return null;
+          }
+          const touched =
+            (await automaticFileCache.get(diskCacheKey, { touch: true }).catch(() => null)) ??
+            existingDiskEntry;
+          if (touched.mimeType && isSvgContentType(touched.mimeType)) {
+            const cachedBytes = await automaticFileCache
+              .readBytes(diskCacheKey, { touch: false })
+              .catch(() => null);
+            if (!cachedBytes || cachedBytes.byteLength === 0 || cachedBytes.byteLength > MAX_SVG_BYTES) {
+              return null;
+            }
+            const sanitized = sanitizeSvgXml(decodeSvgBytes(cachedBytes, touched.mimeType));
+            if (!sanitized) {
+              return null;
+            }
+            const media: ResolvedAuthorizedMedia = { kind: 'svg', xml: sanitized };
+            setBoundedCache(urlToFetch, media);
+            return media;
+          }
+          const media: ResolvedAuthorizedMedia = { kind: 'raster', uri: touched.absolutePath };
+          setBoundedCache(urlToFetch, media);
+          return media;
+        };
+
         try {
           const token = await getAccessToken();
           const headers: Record<string, string> = {
@@ -533,11 +572,20 @@ export function useAuthorizedImageUri(options: UseAuthorizedImageUriOptions): {
           if (token) {
             headers.Authorization = `Bearer ${token}`;
           }
+          if (existingDiskEntry?.contentEtag) {
+            headers['If-None-Match'] = existingDiskEntry.contentEtag;
+          }
           const res = await fetchFn(urlToFetch, {
             method: 'GET',
             headers,
           });
+          if (res.status === 304 && existingDiskEntry) {
+            return resolveCachedDiskMedia();
+          }
           if (!res.ok) {
+            if (res.status === 404 && existingDiskEntry && automaticFileCache) {
+              await automaticFileCache.remove(diskCacheKey).catch(() => undefined);
+            }
             return null;
           }
           const rawContentType = res.headers.get('content-type');
@@ -558,6 +606,18 @@ export function useAuthorizedImageUri(options: UseAuthorizedImageUriOptions): {
             if (!sanitized) {
               return null;
             }
+            if (automaticFileCache) {
+              await writeScopedCacheFile({
+                automaticCache: automaticFileCache,
+                automaticCacheDir,
+                subDir: 'auth-images',
+                filename: `${urlHash}.svg`,
+                cacheKey: diskCacheKey,
+                bytes,
+                contentEtag: res.headers.get('etag'),
+                mimeType: contentType,
+              }).catch(() => undefined);
+            }
             const media: ResolvedAuthorizedMedia = { kind: 'svg', xml: sanitized };
             setBoundedCache(urlToFetch, media);
             return media;
@@ -567,17 +627,26 @@ export function useAuthorizedImageUri(options: UseAuthorizedImageUriOptions): {
           if (bytes.byteLength <= INLINE_DATA_URI_MAX_BYTES) {
             localUri = `data:${contentType};base64,${encodeBytesBase64(bytes)}`;
           } else {
-            const filename = `${sha256Hex(urlToFetch).slice(0, 32)}${extensionForMime(contentType)}`;
-            const file = resolveScopedCacheTargetFile(automaticCacheDir, 'auth-images', filename);
-            file.write(bytes);
-            localUri = file.uri;
+            const filename = `${urlHash}${extensionForMime(contentType)}`;
+            const written = await writeScopedCacheFile({
+              automaticCache: automaticFileCache,
+              automaticCacheDir,
+              subDir: 'auth-images',
+              filename,
+              cacheKey: diskCacheKey,
+              bytes,
+              contentEtag: res.headers.get('etag'),
+              mimeType: contentType,
+            });
+            localUri = written.uri;
           }
 
           const media: ResolvedAuthorizedMedia = { kind: 'raster', uri: localUri };
           setBoundedCache(urlToFetch, media);
           return media;
         } catch {
-          return null;
+          // Offline / transient network error: serve verified LRU disk copy when present.
+          return resolveCachedDiskMedia();
         }
       })();
 
@@ -603,7 +672,7 @@ export function useAuthorizedImageUri(options: UseAuthorizedImageUriOptions): {
     return () => {
       cancelled = true;
     };
-  }, [automaticCacheDir, epoch, fetchFn, getAccessToken, needsAsyncAuthFetch, target]);
+  }, [automaticCacheDir, automaticFileCache, epoch, fetchFn, getAccessToken, needsAsyncAuthFetch, target]);
 
   if (!target) {
     return { resolvedUri: null, svgXml: null, failed: false };
@@ -640,6 +709,7 @@ export interface AuthorizedImageProps extends Omit<ImageProps, 'source'> {
   readonly instanceUrl?: string | null;
   readonly getAccessToken?: () => Promise<string | null>;
   readonly automaticCacheDir?: string | null;
+  readonly automaticFileCache?: AutomaticFileCache | null;
   readonly fetchImpl?: typeof fetch;
   readonly style?: StyleProp<ImageStyle>;
   readonly fallback?: React.ReactNode;
@@ -657,6 +727,7 @@ export function AuthorizedImage({
   instanceUrl,
   getAccessToken,
   automaticCacheDir,
+  automaticFileCache,
   fetchImpl,
   fallback = null,
   onError,
@@ -670,6 +741,7 @@ export function AuthorizedImage({
     instanceUrl,
     getAccessToken,
     automaticCacheDir,
+    automaticFileCache,
     fetchImpl,
   });
   const [imageErrorUri, setImageErrorUri] = useState<string | null>(null);

@@ -22,9 +22,12 @@ import {
   evictCalendarSearchItems,
   evictCalendarSearchItemsByCalendar,
   evictContactSearchItems,
+  evictDriveSearchItems,
   evictMailSearchItems,
+  evictOfflineNotes,
   evictTaskSearchItems,
   evictTaskSearchItemsByColumn,
+  getOfflineNoteText,
   listRecentOpenedItems,
   listRecentSearches,
   openCacheDatabase,
@@ -36,7 +39,9 @@ import {
   removeRecentSearch,
   searchCalendarOffline,
   searchContactsOffline,
+  searchDriveOffline,
   searchMailOffline,
+  searchNotesOffline,
   searchOfflineUnified,
   searchTasksOffline,
   upsertCalendarEventsFromDocuments,
@@ -45,9 +50,11 @@ import {
   upsertContactFromDetail,
   upsertContactSearchItems,
   upsertContactsFromSummaries,
+  upsertDriveItemsFromListing,
   upsertMailConversationsFromSummaries,
   upsertMailMessagesFromSummaries,
   upsertMailSearchItems,
+  upsertNotesOfflineText,
   upsertTaskSearchItems,
   upsertTasksFromResources,
 } from './index';
@@ -74,51 +81,51 @@ describe('Wave 2 offline FTS5 search index & recent activity (cache.db v3)', () 
     await rm(tempDir, { recursive: true, force: true });
   });
 
-  it('bumps CACHE_SCHEMA_VERSION to 3 and triggers clean cache-only rebuild from v2 without touching durable.db', async () => {
-    expect(CACHE_SCHEMA_VERSION).toBe(3);
+  it('bumps CACHE_SCHEMA_VERSION to 4 and triggers clean cache-only rebuild from v3 without touching durable.db', async () => {
+    expect(CACHE_SCHEMA_VERSION).toBe(4);
 
     const driver = createNodeSqliteDriver();
     const filesystem = createNodeStorageFilesystem();
     const scope = { instanceUrl: 'https://outpost.example.test', userId: 'usr_maya' };
-
-    const v2 = await openMobileStorage({
-      roots,
-      scope,
-      driver,
-      filesystem,
-      cacheSchemaVersion: 2,
-    });
-    try {
-      await v2.durable.enqueuePendingChange({
-        id: 'chg_durable_v2_survives',
-        itemKey: 'mail:draft_1',
-        entityType: 'mail_draft',
-        entityId: 'draft_1',
-        action: 'mail.send',
-        payload: { subject: 'Must survive cache v2->v3 rebuild' },
-        idempotencyKey: 'idem-v2-v3',
-      });
-      await v2.cache.setSyncCursor('55');
-    } finally {
-      await v2.close();
-    }
 
     const v3 = await openMobileStorage({
       roots,
       scope,
       driver,
       filesystem,
+      cacheSchemaVersion: 3,
     });
     try {
-      expect(v3.cacheRebuiltOnOpen).toBe(true);
-      expect(v3.previousCacheSchemaVersion).toBe(2);
-      expect(v3.cache.schemaVersion).toBe(3);
-      expect(await v3.cache.getSyncCursor()).toBeNull();
-      expect((await v3.durable.getPendingChangeById('chg_durable_v2_survives'))?.id).toBe(
-        'chg_durable_v2_survives',
+      await v3.durable.enqueuePendingChange({
+        id: 'chg_durable_v3_survives',
+        itemKey: 'mail:draft_1',
+        entityType: 'mail_draft',
+        entityId: 'draft_1',
+        action: 'mail.send',
+        payload: { subject: 'Must survive cache v3->v4 rebuild' },
+        idempotencyKey: 'idem-v3-v4',
+      });
+      await v3.cache.setSyncCursor('55');
+    } finally {
+      await v3.close();
+    }
+
+    const v4 = await openMobileStorage({
+      roots,
+      scope,
+      driver,
+      filesystem,
+    });
+    try {
+      expect(v4.cacheRebuiltOnOpen).toBe(true);
+      expect(v4.previousCacheSchemaVersion).toBe(3);
+      expect(v4.cache.schemaVersion).toBe(4);
+      expect(await v4.cache.getSyncCursor()).toBeNull();
+      expect((await v4.durable.getPendingChangeById('chg_durable_v3_survives'))?.id).toBe(
+        'chg_durable_v3_survives',
       );
 
-      const tables = await v3.cache.withDatabase(async (db) => {
+      const tables = await v4.cache.withDatabase(async (db) => {
         const rows = await db.getAll<{ name: string }>(
           `SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'`,
         );
@@ -128,6 +135,11 @@ describe('Wave 2 offline FTS5 search index & recent activity (cache.db v3)', () 
         expect.arrayContaining([
           'mail_search_items',
           'mail_search_fts',
+          'notes_offline_text',
+          'notes_search_fts',
+          'drive_search_items',
+          'drive_search_fts',
+          'automatic_cache_entries',
           'contacts_search_items',
           'contacts_search_fts',
           'calendar_search_items',
@@ -569,13 +581,15 @@ describe('Wave 2 offline FTS5 search index & recent activity (cache.db v3)', () 
       expect(tasksOnly.calendar).toEqual([]);
       expect(tasksOnly.tasks.map((t) => t.taskId)).toEqual(['tsk_solstice']);
 
-      // Empty query with no filters returns empty arrays for all 4 scopes.
+      // Empty query with no filters returns empty arrays for all 6 scopes.
       expect(await searchOfflineUnified(store, '   ')).toEqual({
         query: '',
         mail: [],
         contacts: [],
         calendar: [],
         tasks: [],
+        notes: [],
+        drive: [],
       });
 
       // Empty query WITH explicit Calendar or Task filters still returns matching hits.
@@ -2096,6 +2110,300 @@ describe('Wave 2 offline FTS5 search index & recent activity (cache.db v3)', () 
       expect(
         queryClient.getQueryState(['mail', 'sender-photos', 'alice@example.test'])?.isInvalidated,
       ).toBe(true);
+    } finally {
+      queryClient.clear();
+      await store.close();
+    }
+  });
+
+  it('indexes Mail snippet text, full Note Markdown, and Drive names/paths/tags in cache.db v4 FTS5 and reconciles Notes/Drive tombstones and moves', async () => {
+    const driver = createNodeSqliteDriver();
+    const { store } = await openCacheDatabase({
+      dbPath: path.join(tempDir, 'cache-v4-fts5.db'),
+      driver,
+    });
+    const queryClient = new QueryClient();
+
+    try {
+      // 1. Mail snippet FTS5: word "boat" appears ONLY in snippet (not subject or sender).
+      await upsertMailSearchItems(store, [
+        {
+          messageId: 'msg_boat',
+          threadId: 'thr_boat',
+          accountId: 'acc_1',
+          folderId: 'fld_inbox',
+          subject: 'Weekend plans',
+          senderName: 'Sam Rivera',
+          senderAddress: 'sam@example.test',
+          snippet: 'Remember to bring life jackets for the boat on Saturday morning.',
+          date: '2026-12-20T09:00:00Z',
+          isRead: false,
+          isStarred: false,
+          hasAttachments: false,
+        },
+      ]);
+      expect((await searchMailOffline(store, 'boat')).map((h) => h.messageId)).toEqual([
+        'msg_boat',
+      ]);
+
+      // Updating snippet replaces FTS tokens cleanly.
+      await upsertMailSearchItems(store, [
+        {
+          messageId: 'msg_boat',
+          threadId: 'thr_boat',
+          accountId: 'acc_1',
+          folderId: 'fld_inbox',
+          subject: 'Weekend plans',
+          senderName: 'Sam Rivera',
+          senderAddress: 'sam@example.test',
+          snippet: 'Switched plans to mountain hiking trail.',
+          date: '2026-12-20T09:05:00Z',
+          isRead: false,
+          isStarred: false,
+          hasAttachments: false,
+        },
+      ]);
+      expect(await searchMailOffline(store, 'boat')).toEqual([]);
+      expect((await searchMailOffline(store, 'hiking')).map((h) => h.messageId)).toEqual([
+        'msg_boat',
+      ]);
+
+      // 2. Notes FTS5: full body text, tags, paths, and filters.
+      await upsertNotesOfflineText(store, [
+        {
+          noteId: 'nt_harbor',
+          title: 'Harbor Maintenance',
+          name: 'Harbor Maintenance.md',
+          path: 'Notes/Marine/Harbor Maintenance.md',
+          relPath: 'Marine/Harbor Maintenance.md',
+          parentId: 'fld_marine',
+          noteFolderId: 'fld_notes',
+          pinned: true,
+          tags: ['sailing/rigging', 'ops'],
+          content: '# Harbor Maintenance\nInspect the keel bolts and bilge pump before spring launch.',
+          etag: '"nt-1"',
+          modifiedAt: '2026-12-20T10:00:00Z',
+        },
+        {
+          noteId: 'nt_delete',
+          title: 'Temporary Scratch',
+          name: 'Temporary Scratch.md',
+          path: 'Notes/Marine/Temporary Scratch.md',
+          parentId: 'fld_marine',
+          noteFolderId: 'fld_notes',
+          pinned: false,
+          tags: ['temp'],
+          content: 'Disposable note about keel paint.',
+          etag: '"nt-2"',
+          modifiedAt: '2026-12-19T10:00:00Z',
+        },
+      ]);
+
+      expect((await searchNotesOffline(store, 'bilge pump')).map((h) => h.noteId)).toEqual([
+        'nt_harbor',
+      ]);
+      expect(
+        (await searchNotesOffline(store, '', { tag: 'sailing', pinnedOnly: true })).map(
+          (h) => h.noteId,
+        ),
+      ).toEqual(['nt_harbor']);
+
+      // 3. Drive FTS5: names, paths, tags, extensions, and hidden exclusion.
+      await upsertDriveItemsFromListing(store, [
+        {
+          id: 'fld_marine',
+          kind: 'folder',
+          name: 'Marine',
+          path: 'Projects/Marine',
+          size_bytes: 0,
+          starred: false,
+          hidden: false,
+          tags: ['ops'],
+        },
+        {
+          id: 'drv_manual',
+          parent_id: 'fld_marine',
+          kind: 'file',
+          name: 'Outboard-Manual.pdf',
+          path: 'Projects/Marine/Outboard-Manual.pdf',
+          size_bytes: 4096,
+          starred: true,
+          hidden: false,
+          tags: ['marine/engine'],
+          modified_at: '2026-12-20T08:00:00Z',
+        },
+        {
+          id: 'drv_hidden',
+          parent_id: 'fld_marine',
+          kind: 'file',
+          name: '.outboard-secret.pdf',
+          path: 'Projects/Marine/.outboard-secret.pdf',
+          size_bytes: 128,
+          starred: false,
+          hidden: true,
+          tags: [],
+        },
+        {
+          id: 'drv_move',
+          parent_id: 'fld_marine',
+          kind: 'file',
+          name: 'Rigging-Spec.xlsx',
+          path: 'Projects/Marine/Rigging-Spec.xlsx',
+          size_bytes: 2048,
+          starred: false,
+          hidden: false,
+          tags: ['rigging'],
+        },
+      ]);
+
+      // Hidden dotfiles excluded by default, included when includeHidden=true.
+      expect((await searchDriveOffline(store, 'outboard')).map((h) => h.itemId)).toEqual([
+        'drv_manual',
+      ]);
+      expect(
+        (await searchDriveOffline(store, 'outboard', { includeHidden: true }))
+          .map((h) => h.itemId)
+          .sort(),
+      ).toEqual(['drv_hidden', 'drv_manual']);
+      expect(
+        (await searchDriveOffline(store, '', { tag: 'marine', starredOnly: true })).map(
+          (h) => h.itemId,
+        ),
+      ).toEqual(['drv_manual']);
+
+      // Unified search covers all 6 scopes including notes & drive.
+      const unified = await searchOfflineUnified(store, 'rigging');
+      expect(unified.notes.map((n) => n.noteId)).toEqual(['nt_harbor']);
+      expect(unified.drive.map((d) => d.itemId)).toEqual(['drv_move']);
+
+      // 4. Delta sync invalidation & tombstones for Notes and Drive:
+      await recordRecentOpenedItem(store, {
+        pillar: 'notes',
+        itemId: 'nt_delete',
+        title: 'Temporary Scratch',
+      });
+      await recordRecentOpenedItem(store, {
+        pillar: 'drive',
+        itemId: 'drv_manual',
+        title: 'Outboard-Manual.pdf',
+      });
+
+      queryClient.setQueryData(['notes', 'list'], []);
+      queryClient.setQueryData(['drive', 'list'], []);
+      const registry = createSearchIndexInvalidationRegistry(store);
+
+      await invalidateQueriesForChanges(
+        queryClient,
+        [
+          // Unpinning a note (`note_pin` delete) toggles `pinned` in place without deleting the note!
+          {
+            seq: 1,
+            pillar: 'notes',
+            resource_type: 'note_pin',
+            resource_id: 'nt_harbor',
+            op: 'delete',
+          },
+          // Moving `nt_delete` to Trash (`trash_item` upsert) evicts it + its recent item.
+          {
+            seq: 2,
+            pillar: 'drive',
+            resource_type: 'trash_item',
+            resource_id: 'nt_delete',
+            op: 'upsert',
+          },
+          // Moving `drv_move` to another folder (`parent_id` changed) evicts stale path row.
+          {
+            seq: 3,
+            pillar: 'drive',
+            resource_type: 'item',
+            resource_id: 'drv_move',
+            parent_id: 'fld_archive',
+            op: 'upsert',
+          },
+          // Deleting `drv_manual` evicts it + its recent item.
+          {
+            seq: 4,
+            pillar: 'drive',
+            resource_type: 'item',
+            resource_id: 'drv_manual',
+            op: 'delete',
+          },
+        ],
+        registry,
+      );
+
+      expect((await getOfflineNoteText(store, 'nt_harbor'))?.pinned).toBe(false);
+      expect(await getOfflineNoteText(store, 'nt_delete')).toBeNull();
+      expect(await searchNotesOffline(store, 'disposable')).toEqual([]);
+      expect(await searchDriveOffline(store, 'rigging')).toEqual([]);
+      expect(await searchDriveOffline(store, 'outboard')).toEqual([]);
+      expect(await listRecentOpenedItems(store)).toEqual([]);
+      expect(queryClient.getQueryState(['notes', 'list'])?.isInvalidated).toBe(true);
+      expect(queryClient.getQueryState(['drive', 'list'])?.isInvalidated).toBe(true);
+
+      // Clean direct evict helpers also work cleanly.
+      expect(await evictOfflineNotes(store, ['nt_harbor'])).toBe(1);
+      expect(await evictDriveSearchItems(store, ['fld_marine'])).toBe(1);
+
+      // 5. Moving a Drive file to the Workspace root omits `parent_id` (Go `omitempty`)
+      //    and must still evict the stale subfolder entry; deleting an unindexed folder
+      //    must cascade-evict nested subfolder notes by derived path prefix.
+      await upsertDriveItemsFromListing(store, [
+        {
+          id: 'drv_to_root',
+          parent_id: 'fld_sub',
+          kind: 'file',
+          name: 'MoveToRoot.pdf',
+          path: 'Sub/MoveToRoot.pdf',
+          size_bytes: 512,
+          starred: false,
+          hidden: false,
+        },
+      ]);
+      await upsertNotesOfflineText(store, [
+        {
+          noteId: 'nt_direct_child',
+          title: 'Direct Child',
+          name: 'Direct Child.md',
+          path: 'Notes/Team/Direct Child.md',
+          parentId: 'fld_unindexed_team',
+          noteFolderId: 'fld_notes',
+          content: 'Direct child note inside deleted folder.',
+          etag: '"dc-1"',
+          modifiedAt: '2026-12-20T10:00:00Z',
+        },
+        {
+          noteId: 'nt_nested_descendant',
+          title: 'Nested Descendant',
+          name: 'Nested Descendant.md',
+          path: 'Notes/Team/Deep/Nested Descendant.md',
+          parentId: 'fld_deep',
+          noteFolderId: 'fld_notes',
+          content: 'Deeply nested note inside deleted folder.',
+          etag: '"nd-1"',
+          modifiedAt: '2026-12-20T10:01:00Z',
+        },
+      ]);
+
+      await reconcileSearchIndexForSyncChanges(store, [
+        {
+          pillar: 'drive',
+          resource_type: 'item',
+          resource_id: 'drv_to_root',
+          // parent_id intentionally omitted (moved to Workspace root)
+          op: 'upsert',
+        },
+        {
+          pillar: 'drive',
+          resource_type: 'item',
+          resource_id: 'fld_unindexed_team',
+          op: 'delete',
+        },
+      ]);
+
+      expect(await searchDriveOffline(store, 'MoveToRoot')).toEqual([]);
+      expect(await getOfflineNoteText(store, 'nt_direct_child')).toBeNull();
+      expect(await getOfflineNoteText(store, 'nt_nested_descendant')).toBeNull();
     } finally {
       queryClient.clear();
       await store.close();

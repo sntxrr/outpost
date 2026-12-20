@@ -269,7 +269,8 @@ describe('Mobile two-file SQLite storage against live TLS Outpost server', () =>
         await storage1.close();
       }
 
-      // Bump cache schema version -> rebuilds ONLY cache.db; durable rows survive untouched.
+      // Bump cache schema version -> rebuilds cache.db AND clears automatic-cache/ so no orphans
+      // escape the 2 GiB LRU cap, while durable.db, available-offline/, and handoff/ stay untouched.
       const storage2 = await openMobileStorage({
         roots: device.roots,
         scope,
@@ -283,6 +284,9 @@ describe('Mobile two-file SQLite storage against live TLS Outpost server', () =>
         assert.equal(storage2.previousCacheSchemaVersion, CACHE_SCHEMA_VERSION);
         assert.equal(await storage2.cache.getSyncCursor(), null);
         assert.deepEqual(await storage2.cache.listQuerySnapshots(), []);
+        assert.equal(await filesystem.exists(autoFile), false);
+        assert.equal(await filesystem.exists(offlineFile), true);
+        assert.equal(await filesystem.exists(handoffFile), true);
 
         const pendingRows = await storage2.durable.listPendingChanges();
         assert.deepEqual(
@@ -290,7 +294,7 @@ describe('Mobile two-file SQLite storage against live TLS Outpost server', () =>
           ['chg_live_1', 'chg_live_crash'],
         );
 
-        // Populate cache again from live TLS response, then run clearCache().
+        // Populate cache and automatic-cache/ again from live TLS response, then run clearCache().
         const prefsData = requireData(await session.apiClient.GET('/api/v1/me/preferences'));
         await storage2.cache.saveQuerySnapshot({
           queryHash: hashKey(['me', 'preferences']),
@@ -301,6 +305,7 @@ describe('Mobile two-file SQLite storage against live TLS Outpost server', () =>
           latestSeq: null,
           persistedAt: new Date().toISOString(),
         });
+        await writeFile(autoFile, Buffer.alloc(1024, 7));
 
         const usageBefore = await storage2.getStorageUsage();
         assert.equal(usageBefore.automaticCacheBytes, 1024);

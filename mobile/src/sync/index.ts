@@ -16,6 +16,7 @@ export {
 } from './engine';
 export {
   composeInvalidationRegistries,
+  createNotesHydratorInvalidationRegistry,
   createPreferencesInvalidationRegistry,
   createSearchIndexInvalidationRegistry,
   defaultQueryKeysForChange,
