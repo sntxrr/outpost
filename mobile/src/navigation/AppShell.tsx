@@ -29,7 +29,10 @@ import {
   useActiveShellHeaderSlot,
 } from './ShellHeaderSlot';
 import { SidewaysIconStrip } from './SidewaysIconStrip';
-import { WorkbenchDrawer } from './WorkbenchDrawer';
+import {
+  WorkbenchDrawer,
+  shouldAutoCloseWorkbenchOnNavigate,
+} from './WorkbenchDrawer';
 
 export interface ShellSearchTriggerContext {
   readonly activeRoute: ShellRouteId;
@@ -612,6 +615,14 @@ export function AppShell({
     [reselectBus],
   );
 
+  const handleCloseWorkbench = useCallback(() => {
+    setWorkbenchRequested(false);
+  }, []);
+
+  const handleNavigateToCalendar = useCallback(() => {
+    handleNavigate('calendar');
+  }, [handleNavigate]);
+
   const handleSelectApp = useCallback(
     (appId: AppId) => {
       handleNavigate(appId);
@@ -700,7 +711,12 @@ export function AppShell({
           {children}
         </View>
         {workbenchOpen ? (
-          <WorkbenchDrawer onClose={() => setWorkbenchRequested(false)} />
+          <WorkbenchDrawer
+            activeRoute={activeRoute}
+            autoCloseOnNavigate={shouldAutoCloseWorkbenchOnNavigate(layout.windowWidth)}
+            onNavigateToCalendar={handleNavigateToCalendar}
+            onClose={handleCloseWorkbench}
+          />
         ) : null}
       </View>
       {!isUprightPhone ? <ConnectedMinimizeBarSlot /> : null}

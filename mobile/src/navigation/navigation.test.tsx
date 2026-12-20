@@ -330,13 +330,11 @@ describe('Unified six-App AppShell navigator', () => {
       expect(StyleSheet.flatten(drawer.props.style).position).toBe('absolute');
       expect(screen.getByTestId('workbench-micro-calendar')).toBeTruthy();
       expect(screen.getByTestId('workbench-tasks-pane')).toBeTruthy();
+      expect(screen.queryByTestId('workbench-tab-scratchpad')).toBeNull();
+      expect(screen.queryByTestId('workbench-pin-button')).toBeNull();
       expect(screen.getByTestId('shell-workbench-toggle').props.accessibilityState).toEqual({
         expanded: true,
       });
-
-      // Switch to Scratchpad tab inside Workbench.
-      await fireEvent.press(screen.getByTestId('workbench-tab-scratchpad'));
-      expect(screen.getByTestId('workbench-scratchpad-input')).toBeTruthy();
 
       await fireEvent.press(screen.getByTestId('workbench-close-button'));
       expect(screen.queryByTestId('workbench-drawer')).toBeNull();
