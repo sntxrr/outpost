@@ -291,7 +291,7 @@ Copy and fill in this section when posting results on GitHub issue `#1130` (for 
 | 1B | Calendar grids drag-vs-scroll (create, drag, resize, Week/Month, Tasks calendar) | PASS / FAIL | PASS / FAIL | PASS / FAIL | |
 | 1C | Tasks list multi-select vs drag (clipping) & tablet `Board` auto-scroll / `"Make subtask"` | PASS / FAIL | PASS / FAIL | PASS / FAIL | |
 | 2 | Contact photo avatars (5 Apps), verified BIMI SVG logos (web + mobile), photo cropper & Android EXIF | PASS / FAIL | PASS / FAIL | PASS / FAIL | |
-| 3 | `MarkdownEditorDom` (`surface="task"`): CJK/Gboard IME, `<KeyboardStickyView>`, `>=44pt` autocomplete flip, Styled/Raw, renderer-kill recovery | PASS / FAIL | PASS / FAIL | PASS / FAIL | |
+| 3 | `MarkdownEditorDom` (`surface="task"`): CJK/Gboard IME, `<KeyboardStickyView>`, `>=44pt` autocomplete flip, Styled/Raw, renderer-kill recovery | PASS / FAIL | N/A | PASS / FAIL | |
 | 4 | Sideways phone Week hour grid, `SidewaysIconStrip` + live badges, `shortSide < 600pt` phone guardrail | PASS / FAIL | N/A | PASS / FAIL | |
 | 5 | Offline `Task` `description` `412` compare, held `"Send updated invitations?"`, Sync issues `404`, live badges | PASS / FAIL | PASS / FAIL | PASS / FAIL | |
 | 6 | iPad 3-`Surface style` Light/Dark parity & responsive `Workbench` | N/A | PASS / FAIL | N/A | |

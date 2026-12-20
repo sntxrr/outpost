@@ -334,28 +334,50 @@ const ShellChromeSlotsContext = createContext<ShellChromeSlotsStore | null>(null
 
 interface ShellBadgesStore {
   readonly getSnapshot: () => ShellBadgeSnapshot;
+  readonly getHeaderSnapshot: () => ShellBadgeSnapshot;
   readonly setSnapshot: (next: ShellBadgeSnapshot) => void;
   readonly subscribe: (listener: () => void) => () => void;
+  readonly subscribeHeader: (listener: () => void) => () => void;
 }
 
 function createShellBadgesStore(initial: ShellBadgeSnapshot): ShellBadgesStore {
   let current: ShellBadgeSnapshot = initial;
+  let currentHeader: ShellBadgeSnapshot = {
+    mode: initial.mode,
+    mailUnread: 0,
+    tasksDue: initial.tasksDue,
+  };
   const listeners = new Set<() => void>();
+  const headerListeners = new Set<() => void>();
 
   return {
     getSnapshot: () => current,
+    getHeaderSnapshot: () => currentHeader,
     setSnapshot: (next) => {
-      if (
-        current.mode === next.mode &&
-        current.mailUnread === next.mailUnread &&
-        current.tasksDue === next.tasksDue
-      ) {
+      const headerChanged =
+        current.mode !== next.mode || current.tasksDue !== next.tasksDue;
+      const anyChanged = headerChanged || current.mailUnread !== next.mailUnread;
+      if (!anyChanged) {
         return;
       }
       current = next;
+      if (headerChanged) {
+        currentHeader = {
+          mode: next.mode,
+          mailUnread: 0,
+          tasksDue: next.tasksDue,
+        };
+      }
       for (const listener of [...listeners]) {
         if (listeners.has(listener)) {
           listener();
+        }
+      }
+      if (headerChanged) {
+        for (const listener of [...headerListeners]) {
+          if (headerListeners.has(listener)) {
+            listener();
+          }
         }
       }
     },
@@ -363,6 +385,12 @@ function createShellBadgesStore(initial: ShellBadgeSnapshot): ShellBadgesStore {
       listeners.add(listener);
       return () => {
         listeners.delete(listener);
+      };
+    },
+    subscribeHeader: (listener) => {
+      headerListeners.add(listener);
+      return () => {
+        headerListeners.delete(listener);
       };
     },
   };
@@ -375,6 +403,21 @@ function useShellBadgesSnapshot(): ShellBadgeSnapshot {
   const subscribe = store ? store.subscribe : NOOP_SUBSCRIBE;
   const getSnapshot = useCallback(
     () => (store ? store.getSnapshot() : EMPTY_SHELL_BADGES),
+    [store],
+  );
+  return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+}
+
+/**
+ * Header-scoped badge subscription that ignores Mail unread updates so
+ * `ShellHeader` (which renders only the tablet Workbench Tasks badge) never
+ * re-renders when Mail unread counts tick.
+ */
+function useShellHeaderBadgesSnapshot(): ShellBadgeSnapshot {
+  const store = useContext(ShellBadgesContext);
+  const subscribe = store ? store.subscribeHeader : NOOP_SUBSCRIBE;
+  const getSnapshot = useCallback(
+    () => (store ? store.getHeaderSnapshot() : EMPTY_SHELL_BADGES),
     [store],
   );
   return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
@@ -416,7 +459,7 @@ function ConnectedShellHeader({
 }) {
   const activeSlot = useActiveShellHeaderSlot(props.activeRoute);
   const chromeSlots = useContext(ShellChromeSlotsContext);
-  const badges = useShellBadgesSnapshot();
+  const badges = useShellHeaderBadgesSnapshot();
 
   const subscribeSearch = chromeSlots ? chromeSlots.subscribeSearchTrigger : NOOP_SUBSCRIBE;
   const getHasSearch = useCallback(

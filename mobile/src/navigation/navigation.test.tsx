@@ -15,7 +15,7 @@ import {
   invalidateQueriesForChanges,
   invalidateQueriesForOperationalEvent,
 } from '../sync/invalidation';
-import { ThemeProvider, type ResolvedColorMode } from '../theme';
+import { ThemeProvider, getPaletteTokens, type ResolvedColorMode } from '../theme';
 import type { ShellBadgeMode, ShellBadgeSnapshot } from './badge-counts';
 import {
   AppShell,
@@ -1501,6 +1501,13 @@ describe('Live shell badges across BottomTabBar, NavigationRail, SidewaysIconStr
   it.each(badgeModeMatrix)(
     'renders BottomTabBar Mail & Tasks badges in $colorMode mode with badge_mode=$badgeMode (including 99+ cap)',
     async ({ colorMode, badgeMode }) => {
+      const expectedColors = getPaletteTokens('graphite', colorMode).colors;
+      const otherColors = getPaletteTokens(
+        'graphite',
+        colorMode === 'light' ? 'dark' : 'light',
+      ).colors;
+      expect(expectedColors.bgRail).not.toBe(otherColors.bgRail);
+
       await renderBadgedShell(
         { width: 375, height: 667, insets: { top: 20, right: 0, bottom: 20, left: 0 } },
         colorMode,
@@ -1511,17 +1518,35 @@ describe('Live shell badges across BottomTabBar, NavigationRail, SidewaysIconStr
       const tasksTab = screen.getByTestId('nav-tab-tasks');
 
       if (badgeMode === 'dot') {
-        expect(screen.getByTestId('nav-tab-email-badge-dot')).toBeTruthy();
-        expect(screen.getByTestId('nav-tab-tasks-badge-dot')).toBeTruthy();
+        const emailDot = screen.getByTestId('nav-tab-email-badge-dot');
+        const tasksDot = screen.getByTestId('nav-tab-tasks-badge-dot');
+        expect(StyleSheet.flatten(emailDot.props.style)).toMatchObject({
+          backgroundColor: expectedColors.accent,
+          borderColor: expectedColors.bgRail,
+        });
+        expect(StyleSheet.flatten(tasksDot.props.style)).toMatchObject({
+          backgroundColor: expectedColors.accent,
+          borderColor: expectedColors.bgRail,
+        });
         expect(screen.queryByTestId('nav-tab-email-badge-count')).toBeNull();
         expect(screen.queryByTestId('nav-tab-tasks-badge-count')).toBeNull();
         expect(emailTab.props.accessibilityLabel).toBe('Email, unread mail');
         expect(tasksTab.props.accessibilityLabel).toBe('Tasks, tasks due today');
       } else if (badgeMode === 'count') {
-        expect(screen.getByTestId('nav-tab-email-badge-count')).toBeTruthy();
-        expect(screen.getByTestId('nav-tab-tasks-badge-count')).toBeTruthy();
-        expect(screen.getByText('99+')).toBeTruthy();
-        expect(screen.getByText('4')).toBeTruthy();
+        const emailBadge = screen.getByTestId('nav-tab-email-badge-count');
+        const tasksBadge = screen.getByTestId('nav-tab-tasks-badge-count');
+        expect(StyleSheet.flatten(emailBadge.props.style)).toMatchObject({
+          backgroundColor: expectedColors.accent,
+          borderColor: expectedColors.bgRail,
+        });
+        expect(StyleSheet.flatten(tasksBadge.props.style)).toMatchObject({
+          backgroundColor: expectedColors.accent,
+          borderColor: expectedColors.bgRail,
+        });
+        const mailCountText = screen.getByText('99+');
+        const tasksCountText = screen.getByText('4');
+        expect(StyleSheet.flatten(mailCountText.props.style).color).toBe(expectedColors.accentFg);
+        expect(StyleSheet.flatten(tasksCountText.props.style).color).toBe(expectedColors.accentFg);
         expect(screen.queryByTestId('nav-tab-email-badge-dot')).toBeNull();
         expect(emailTab.props.accessibilityLabel).toBe('Email, 120 unread');
         expect(tasksTab.props.accessibilityLabel).toBe('Tasks, 4 due today');
@@ -1539,6 +1564,8 @@ describe('Live shell badges across BottomTabBar, NavigationRail, SidewaysIconStr
   it.each(badgeModeMatrix)(
     'renders SidewaysIconStrip Mail & Tasks badges in $colorMode mode with badge_mode=$badgeMode',
     async ({ colorMode, badgeMode }) => {
+      const expectedColors = getPaletteTokens('graphite', colorMode).colors;
+
       await renderBadgedShell(
         { width: 568, height: 320, insets: { top: 0, right: 0, bottom: 0, left: 44 } },
         colorMode,
@@ -1549,15 +1576,39 @@ describe('Live shell badges across BottomTabBar, NavigationRail, SidewaysIconStr
       const tasksStrip = screen.getByTestId('nav-strip-tasks');
 
       if (badgeMode === 'dot') {
-        expect(screen.getByTestId('nav-strip-email-badge-dot')).toBeTruthy();
-        expect(screen.getByTestId('nav-strip-tasks-badge-dot')).toBeTruthy();
+        expect(
+          StyleSheet.flatten(screen.getByTestId('nav-strip-email-badge-dot').props.style),
+        ).toMatchObject({
+          backgroundColor: expectedColors.accent,
+          borderColor: expectedColors.bgRail,
+        });
+        expect(
+          StyleSheet.flatten(screen.getByTestId('nav-strip-tasks-badge-dot').props.style),
+        ).toMatchObject({
+          backgroundColor: expectedColors.accent,
+          borderColor: expectedColors.bgRail,
+        });
         expect(emailStrip.props.accessibilityLabel).toBe('Email, unread mail');
         expect(tasksStrip.props.accessibilityLabel).toBe('Tasks, tasks due today');
       } else if (badgeMode === 'count') {
-        expect(screen.getByTestId('nav-strip-email-badge-count')).toBeTruthy();
-        expect(screen.getByTestId('nav-strip-tasks-badge-count')).toBeTruthy();
-        expect(screen.getByText('7')).toBeTruthy();
-        expect(screen.getByText('99+')).toBeTruthy();
+        expect(
+          StyleSheet.flatten(screen.getByTestId('nav-strip-email-badge-count').props.style),
+        ).toMatchObject({
+          backgroundColor: expectedColors.accent,
+          borderColor: expectedColors.bgRail,
+        });
+        expect(
+          StyleSheet.flatten(screen.getByTestId('nav-strip-tasks-badge-count').props.style),
+        ).toMatchObject({
+          backgroundColor: expectedColors.accent,
+          borderColor: expectedColors.bgRail,
+        });
+        expect(StyleSheet.flatten(screen.getByText('7').props.style).color).toBe(
+          expectedColors.accentFg,
+        );
+        expect(StyleSheet.flatten(screen.getByText('99+').props.style).color).toBe(
+          expectedColors.accentFg,
+        );
         expect(emailStrip.props.accessibilityLabel).toBe('Email, 7 unread');
         expect(tasksStrip.props.accessibilityLabel).toBe('Tasks, 105 due today');
       } else {
@@ -1574,6 +1625,8 @@ describe('Live shell badges across BottomTabBar, NavigationRail, SidewaysIconStr
   it.each(badgeModeMatrix)(
     'renders NavigationRail (Mail, Tasks, Workbench) and ShellHeader Workbench badges on tablet in $colorMode mode with badge_mode=$badgeMode',
     async ({ colorMode, badgeMode }) => {
+      const expectedColors = getPaletteTokens('graphite', colorMode).colors;
+
       await renderBadgedShell(
         { width: 1024, height: 768 },
         colorMode,
@@ -1586,21 +1639,49 @@ describe('Live shell badges across BottomTabBar, NavigationRail, SidewaysIconStr
       const headerWorkbench = screen.getByTestId('shell-workbench-toggle');
 
       if (badgeMode === 'dot') {
-        expect(screen.getByTestId('nav-rail-email-badge-dot')).toBeTruthy();
-        expect(screen.getByTestId('nav-rail-tasks-badge-dot')).toBeTruthy();
-        expect(screen.getByTestId('rail-workbench-badge-dot')).toBeTruthy();
-        expect(screen.getByTestId('shell-workbench-badge-dot')).toBeTruthy();
+        for (const id of [
+          'nav-rail-email-badge-dot',
+          'nav-rail-tasks-badge-dot',
+          'rail-workbench-badge-dot',
+        ] as const) {
+          expect(StyleSheet.flatten(screen.getByTestId(id).props.style)).toMatchObject({
+            backgroundColor: expectedColors.accent,
+            borderColor: expectedColors.bgRail,
+          });
+        }
+        expect(
+          StyleSheet.flatten(screen.getByTestId('shell-workbench-badge-dot').props.style),
+        ).toMatchObject({
+          backgroundColor: expectedColors.accent,
+        });
         expect(railEmail.props.accessibilityLabel).toBe('Email, unread mail');
         expect(railTasks.props.accessibilityLabel).toBe('Tasks, tasks due today');
         expect(railWorkbench.props.accessibilityLabel).toBe('Workbench, tasks due today');
         expect(headerWorkbench.props.accessibilityLabel).toBe('Workbench, tasks due today');
       } else if (badgeMode === 'count') {
-        expect(screen.getByTestId('nav-rail-email-badge-count')).toBeTruthy();
-        expect(screen.getByTestId('nav-rail-tasks-badge-count')).toBeTruthy();
-        expect(screen.getByTestId('rail-workbench-badge-count')).toBeTruthy();
-        expect(screen.getByTestId('shell-workbench-badge-count')).toBeTruthy();
-        expect(screen.getByText('9')).toBeTruthy();
-        expect(screen.getAllByText('5').length).toBe(3);
+        for (const id of [
+          'nav-rail-email-badge-count',
+          'nav-rail-tasks-badge-count',
+          'rail-workbench-badge-count',
+        ] as const) {
+          expect(StyleSheet.flatten(screen.getByTestId(id).props.style)).toMatchObject({
+            backgroundColor: expectedColors.accent,
+            borderColor: expectedColors.bgRail,
+          });
+        }
+        expect(
+          StyleSheet.flatten(screen.getByTestId('shell-workbench-badge-count').props.style),
+        ).toMatchObject({
+          backgroundColor: expectedColors.accent,
+        });
+        expect(StyleSheet.flatten(screen.getByText('9').props.style).color).toBe(
+          expectedColors.accentFg,
+        );
+        const fiveNodes = screen.getAllByText('5');
+        expect(fiveNodes.length).toBe(3);
+        for (const node of fiveNodes) {
+          expect(StyleSheet.flatten(node.props.style).color).toBe(expectedColors.accentFg);
+        }
         expect(railEmail.props.accessibilityLabel).toBe('Email, 9 unread');
         expect(railTasks.props.accessibilityLabel).toBe('Tasks, 5 due today');
         expect(railWorkbench.props.accessibilityLabel).toBe('Workbench, 5 tasks due today');

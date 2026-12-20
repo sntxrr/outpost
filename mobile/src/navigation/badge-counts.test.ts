@@ -12,7 +12,6 @@ import {
   SHELL_BADGE_QUERY_KEYS,
   computeMailInboxUnreadCount,
   computeTasksDueCountFromCounts,
-  computeTasksDueCountFromList,
   formatShellBadge,
   formatShellBadgeAccessibilityLabel,
   msUntilNextLocalMidnight,
@@ -83,7 +82,7 @@ describe('badge-counts pure helpers', () => {
     });
   });
 
-  describe('computeTasksDueCountFromCounts & computeTasksDueCountFromList', () => {
+  describe('computeTasksDueCountFromCounts', () => {
     it('reads authoritative today_count from /api/v1/tasks/counts and falls back to due_today_count + overdue_count', () => {
       expect(
         computeTasksDueCountFromCounts({
@@ -103,34 +102,6 @@ describe('badge-counts pure helpers', () => {
 
       expect(computeTasksDueCountFromCounts({ today_count: -2 })).toBe(0);
       expect(computeTasksDueCountFromCounts(null)).toBe(0);
-    });
-
-    it('calculates open due+overdue top-level tasks and subtasks as today rolls across local midnight', () => {
-      const tasks = [
-        { id: 't1', due_date: '2026-12-19' },
-        { id: 't2', due_date: '2026-12-20' },
-        { id: 't3', due_date: '2026-12-21' },
-        { id: 't4', due_date: '2026-12-20', completed_at: '2026-12-20T09:00:00Z' },
-        {
-          id: 't5',
-          due_date: '2026-12-21',
-          completed_at: '2026-12-14T10:00:00Z',
-          return_date: '2026-12-21',
-        },
-        { id: 't6', due_date: '2026-12-19', archived_at: '2026-12-19T12:00:00Z' },
-        { id: 't7', due_date: '2026-12-19', deleted_at: '2026-12-19T12:00:00Z' },
-        {
-          id: 't8',
-          subtasks: [
-            { id: 's1', due_date: '2026-12-20' },
-            { id: 's2', due_date: '2026-12-21' },
-            { id: 's3', due_date: '2026-12-19', completed_at: '2026-12-19T15:00:00Z' },
-          ],
-        },
-      ];
-
-      expect(computeTasksDueCountFromList(tasks, '2026-12-20')).toBe(3);
-      expect(computeTasksDueCountFromList(tasks, '2026-12-21')).toBe(6);
     });
   });
 
@@ -410,6 +381,62 @@ describe('useShellBadgeCounts hook, sync invalidation & local midnight rollover'
       expect(calledPaths).toContain('/api/v1/me/preferences');
       expect(calledPaths).not.toContain('/api/v1/mail/folders');
       expect(calledPaths).not.toContain('/api/v1/tasks/counts');
+    } finally {
+      await cleanup();
+      queryClient.clear();
+    }
+  });
+
+  it('keeps mailUnread at 0 when /api/v1/mail/accounts fails so excluded accounts never leak into the badge', async () => {
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: 0 } },
+    });
+
+    const apiClient = {
+      GET: jest.fn(async (path: string) => {
+        if (path === '/api/v1/me/preferences') {
+          return {
+            response: { status: 200, ok: true },
+            data: { badge_mode: 'count', calendar_timezone: 'UTC' },
+          };
+        }
+        if (path === '/api/v1/mail/accounts') {
+          return { response: { status: 500, ok: false }, error: { status: 500 } };
+        }
+        if (path === '/api/v1/mail/folders') {
+          return {
+            response: { status: 200, ok: true },
+            data: {
+              items: [{ id: 'mfl_excluded', account_id: 'mac_excluded', role: 'inbox', unread_count: 19 }],
+            },
+          };
+        }
+        if (path === '/api/v1/tasks/counts') {
+          return {
+            response: { status: 200, ok: true },
+            data: { today_count: 3, due_today_count: 3, overdue_count: 0, upcoming_count: 0 },
+          };
+        }
+        return { response: { status: 404, ok: false }, error: { status: 404 } };
+      }),
+    } as unknown as OutpostApiClient;
+
+    try {
+      await render(
+        React.createElement(
+          QueryClientProvider,
+          { client: queryClient },
+          React.createElement(BadgeProbe, {
+            apiClient,
+            now: () => new Date('2026-12-20T12:00:00Z'),
+            timeZone: 'UTC',
+          }),
+        ),
+      );
+
+      await waitFor(() => {
+        expect(screen.getByTestId('badge-probe').props.children).toBe('count|0|3|2026-12-20');
+      });
     } finally {
       await cleanup();
       queryClient.clear();

@@ -71,15 +71,6 @@ export interface BadgeMailFolderLike {
 
 export type BadgeTaskCountsLike = Partial<components['schemas']['CountsResource']>;
 
-export interface BadgeTaskLike {
-  readonly due_date?: string | null;
-  readonly completed_at?: string | null;
-  readonly return_date?: string | null;
-  readonly archived_at?: string | null;
-  readonly deleted_at?: string | null;
-  readonly subtasks?: readonly BadgeTaskLike[] | null;
-}
-
 function isShellBadgeMode(value: unknown): value is ShellBadgeMode {
   return value === 'dot' || value === 'count' || value === 'off';
 }
@@ -165,55 +156,6 @@ export function computeTasksDueCountFromCounts(
   return (
     clampNonNegativeInt(counts.due_today_count) + clampNonNegativeInt(counts.overdue_count)
   );
-}
-
-function isTaskOpenOnDay(task: BadgeTaskLike, todayKey: string): boolean {
-  if (task.archived_at || task.deleted_at) {
-    return false;
-  }
-  if (!task.completed_at) {
-    return true;
-  }
-  return Boolean(
-    task.return_date && isValidCivilDate(task.return_date) && task.return_date <= todayKey,
-  );
-}
-
-/**
- * Pure local calculation of open Tasks and Subtasks due on or before `todayKey`
- * (`YYYY-MM-DD`). Mirrors `/api/v1/tasks/counts` `today_count` when evaluating
- * cached task lists across local midnight rollover.
- */
-export function computeTasksDueCountFromList(
-  tasks: readonly BadgeTaskLike[] | null | undefined,
-  todayKey: string,
-): number {
-  if (!tasks || tasks.length === 0 || !isValidCivilDate(todayKey)) {
-    return 0;
-  }
-  let total = 0;
-  const countNode = (task: BadgeTaskLike) => {
-    if (task.archived_at || task.deleted_at) {
-      return;
-    }
-    if (
-      isTaskOpenOnDay(task, todayKey) &&
-      task.due_date &&
-      isValidCivilDate(task.due_date) &&
-      task.due_date <= todayKey
-    ) {
-      total += 1;
-    }
-    if (task.subtasks && task.subtasks.length > 0) {
-      for (const subtask of task.subtasks) {
-        countNode(subtask);
-      }
-    }
-  };
-  for (const task of tasks) {
-    countNode(task);
-  }
-  return total;
 }
 
 /**
@@ -418,11 +360,7 @@ export function useShellBadgeCounts(
     queryClient,
   );
 
-  const fallbackSettingsPrefs = hasQueryClient
-    ? queryClient.getQueryData<BadgeModePreferencesLike>(['settings', 'preferences'])
-    : undefined;
-  const resolvedPrefs: BadgeModePreferencesLike | null | undefined =
-    prefsQuery.data ?? fallbackSettingsPrefs;
+  const resolvedPrefs: BadgeModePreferencesLike | null | undefined = prefsQuery.data;
 
   const modeReady = !canFetch || resolvedPrefs !== undefined || prefsQuery.isError;
   const mode: ShellBadgeMode = resolvedPrefs
@@ -586,20 +524,13 @@ export function useShellBadgeCounts(
     if (!canUseBadges || !badgesActive) {
       return 0;
     }
-    const accountsForUnread =
-      accountsQuery.data !== undefined
-        ? accountsQuery.data
-        : accountsQuery.fetchStatus === 'fetching'
-          ? []
-          : undefined;
-    return computeMailInboxUnreadCount(foldersQuery.data, accountsForUnread);
-  }, [
-    accountsQuery.data,
-    accountsQuery.fetchStatus,
-    badgesActive,
-    canUseBadges,
-    foldersQuery.data,
-  ]);
+    // Match web's `allInboxesUnread`: wait until accounts have loaded so an
+    // account-fetch failure never leaks excluded-account Inbox counts.
+    if (!accountsQuery.data || !foldersQuery.data) {
+      return 0;
+    }
+    return computeMailInboxUnreadCount(foldersQuery.data, accountsQuery.data);
+  }, [accountsQuery.data, badgesActive, canUseBadges, foldersQuery.data]);
 
   const tasksDue = useMemo(() => {
     if (!canUseBadges || !badgesActive) {

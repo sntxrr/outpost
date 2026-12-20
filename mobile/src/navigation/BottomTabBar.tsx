@@ -96,11 +96,7 @@ export function BottomTabBar({
         const accessibilityLabel = badgeTarget
           ? formatShellBadgeAccessibilityLabel(app.label, badgeTarget, badgeCount, badges.mode)
           : app.label;
-        const badgeRingColor = hovered
-          ? colors.accentSoft
-          : selected
-            ? colors.selectionBg
-            : colors.bgRail;
+        const badgeRingColor = colors.bgRail;
 
         return (
           <Pressable

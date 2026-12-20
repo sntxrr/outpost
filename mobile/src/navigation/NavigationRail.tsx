@@ -59,7 +59,7 @@ export function NavigationRail({
     badges.tasksDue,
     badges.mode,
   );
-  const workbenchBadgeRingColor = workbenchOpen ? colors.selectionBg : colors.bgRail;
+  const workbenchBadgeRingColor = colors.bgRail;
 
   const {
     setContainerNode,
@@ -128,11 +128,7 @@ export function NavigationRail({
             const accessibilityLabel = badgeTarget
               ? formatShellBadgeAccessibilityLabel(app.label, badgeTarget, badgeCount, badges.mode)
               : app.label;
-            const badgeRingColor = hovered
-              ? colors.accentSoft
-              : selected
-                ? colors.selectionBg
-                : colors.bgRail;
+            const badgeRingColor = colors.bgRail;
 
             return (
               <Pressable
