@@ -24,9 +24,11 @@ const {
   ANDROID_NETWORK_SECURITY_CONFIG_RESOURCE,
   ANDROID_NETWORK_SECURITY_DEBUG_XML_RELATIVE_PATH,
   ANDROID_NETWORK_SECURITY_XML_RELATIVE_PATH,
+  ANDROID_REQUIRED_PERMISSIONS,
   APPLE_TEAM_ID_PATTERN,
   IOS_ALLOWED_BACKGROUND_MODES,
   IOS_BACKGROUND_MAIL_TASK_IDENTIFIER,
+  IOS_MAPS_QUERY_SCHEMES,
   IOS_BACKUP_EXCLUSION_SWIFT_FILENAME,
   buildIosHelperTargetConfig,
   loadIdentityManifest,
@@ -43,6 +45,7 @@ const REQUIRED_STAGE_B_PACKAGES = [
   '@tanstack/react-query',
   'eventsource-parser',
   'expo-application',
+  'expo-audio',
   'expo-auth-session',
   'expo-background-task',
   'expo-camera',
@@ -59,9 +62,14 @@ const REQUIRED_STAGE_B_PACKAGES = [
   'expo-sharing',
   'expo-sqlite',
   'expo-task-manager',
+  'expo-video',
   'expo-web-browser',
   'openapi-fetch',
 ];
+
+const EXPO_AUDIO_PLAYBACK_SERVICE = 'expo.modules.audio.service.AudioControlsService';
+const OUTPOST_TUS_JOB_SERVICE = 'com.tumbleweedlabs.outpost.tus.OutpostTransferJobService';
+const WORK_MANAGER_FOREGROUND_SERVICE = 'androidx.work.impl.foreground.SystemForegroundService';
 
 // Matches Expo SDK 58's generated Swift AppDelegate template.
 const EXPO_SDK_58_APP_DELEGATE_SWIFT = [
@@ -103,6 +111,18 @@ function createBaseAndroidManifest() {
           $: {
             'android:name': '.MainApplication',
           },
+          // expo-video's plugin edits the launcher activity, as in a real prebuild.
+          activity: [
+            {
+              $: { 'android:name': '.MainActivity' },
+              'intent-filter': [
+                {
+                  action: [{ $: { 'android:name': 'android.intent.action.MAIN' } }],
+                  category: [{ $: { 'android:name': 'android.intent.category.LAUNCHER' } }],
+                },
+              ],
+            },
+          ],
         },
       ],
     },
@@ -338,8 +358,10 @@ function validateIosBackupExclusionSwift(swiftSource, appGroup) {
 function validateIosWave1InfoPlist(infoPlist, variant) {
   const errors = [];
   const bgModes = Array.isArray(infoPlist?.UIBackgroundModes) ? infoPlist.UIBackgroundModes : [];
-  if (!bgModes.includes('processing')) {
-    errors.push(`${variant} iOS Info.plist UIBackgroundModes must include "processing"`);
+  for (const required of IOS_ALLOWED_BACKGROUND_MODES) {
+    if (!bgModes.includes(required)) {
+      errors.push(`${variant} iOS Info.plist UIBackgroundModes must include "${required}"`);
+    }
   }
   const allowedModes = new Set(IOS_ALLOWED_BACKGROUND_MODES);
   for (const mode of bgModes) {
@@ -357,6 +379,15 @@ function validateIosWave1InfoPlist(infoPlist, variant) {
     );
   }
 
+  const querySchemes = Array.isArray(infoPlist?.LSApplicationQueriesSchemes)
+    ? infoPlist.LSApplicationQueriesSchemes
+    : [];
+  for (const scheme of IOS_MAPS_QUERY_SCHEMES) {
+    if (!querySchemes.includes(scheme)) {
+      errors.push(`${variant} iOS Info.plist LSApplicationQueriesSchemes must include "${scheme}" for the Maps chooser`);
+    }
+  }
+
   if (typeof infoPlist?.NSCameraUsageDescription !== 'string' || infoPlist.NSCameraUsageDescription.trim() === '') {
     errors.push(`${variant} iOS Info.plist must set a non-empty NSCameraUsageDescription`);
   }
@@ -366,8 +397,12 @@ function validateIosWave1InfoPlist(infoPlist, variant) {
   ) {
     errors.push(`${variant} iOS Info.plist must set a non-empty NSPhotoLibraryUsageDescription`);
   }
-  if (infoPlist?.NSMicrophoneUsageDescription !== undefined) {
-    errors.push(`${variant} iOS Info.plist must not declare NSMicrophoneUsageDescription`);
+  const micUsage = infoPlist?.NSMicrophoneUsageDescription;
+  if (typeof micUsage !== 'string' || micUsage.trim() === '') {
+    errors.push(`${variant} iOS Info.plist must set a non-empty NSMicrophoneUsageDescription for Drive video capture`);
+  } else if (!/video/i.test(micUsage) || !/Drive/.test(micUsage)) {
+    // Library defaults ("Allow $(PRODUCT_NAME) to access your microphone") are not contextual.
+    errors.push(`${variant} iOS Info.plist NSMicrophoneUsageDescription must explain Drive video capture`);
   }
 
   return errors;
@@ -409,26 +444,116 @@ function validateAndroidManifestPermissions(androidManifest, variant) {
     }
   }
 
+  const activeNames = new Set(
+    usesPermissions
+      .filter((entry) => entry?.$?.['tools:node'] !== 'remove')
+      .map((entry) => entry?.$?.['android:name'])
+      .filter(Boolean),
+  );
+  for (const permission of ANDROID_REQUIRED_PERMISSIONS) {
+    if (!activeNames.has(permission)) {
+      errors.push(`${variant} AndroidManifest must declare "${permission}"`);
+    }
+  }
+
   const queryBlocks = Array.isArray(androidManifest?.manifest?.queries)
     ? androidManifest.manifest.queries
     : [];
-  const hasActionDial = queryBlocks.some(
-    (block) =>
-      Array.isArray(block?.intent) &&
-      block.intent.some(
-        (intent) =>
-          Array.isArray(intent.action) &&
-          intent.action.some((a) => a?.$?.['android:name'] === 'android.intent.action.DIAL') &&
-          Array.isArray(intent.data) &&
-          intent.data.some((d) => d?.$?.['android:scheme'] === 'tel'),
-      ),
-  );
-  if (!hasActionDial) {
+  const hasIntentQuery = (action, scheme) =>
+    queryBlocks.some(
+      (block) =>
+        Array.isArray(block?.intent) &&
+        block.intent.some(
+          (intent) =>
+            Array.isArray(intent.action) &&
+            intent.action.some((a) => a?.$?.['android:name'] === action) &&
+            Array.isArray(intent.data) &&
+            intent.data.some((d) => d?.$?.['android:scheme'] === scheme),
+        ),
+    );
+  if (!hasIntentQuery('android.intent.action.DIAL', 'tel')) {
     errors.push(
       `${variant} AndroidManifest <queries> must declare ACTION_DIAL (android.intent.action.DIAL with tel: scheme)`,
     );
   }
+  if (!hasIntentQuery('android.intent.action.VIEW', 'geo')) {
+    errors.push(
+      `${variant} AndroidManifest <queries> must declare ACTION_VIEW with geo: scheme for the Maps chooser`,
+    );
+  }
 
+  const services = androidManifest?.manifest?.application?.[0]?.service ?? [];
+  const audioService = services.find((svc) => svc?.$?.['android:name'] === EXPO_AUDIO_PLAYBACK_SERVICE);
+  if (audioService?.$?.['android:foregroundServiceType'] !== 'mediaPlayback') {
+    errors.push(
+      `${variant} AndroidManifest must declare ${EXPO_AUDIO_PLAYBACK_SERVICE} with foregroundServiceType="mediaPlayback"`,
+    );
+  }
+
+  return errors;
+}
+
+function parseXmlTags(xml, tagName) {
+  const tags = [];
+  const pattern = new RegExp(`<${tagName}(?=[\\s/>])([^>]*?)/?>`, 'g');
+  for (const match of xml.matchAll(pattern)) {
+    const attrs = {};
+    for (const attr of match[1].matchAll(/([\w:.-]+)\s*=\s*"([^"]*)"/g)) {
+      attrs[attr[1]] = attr[2];
+    }
+    tags.push(attrs);
+  }
+  return tags;
+}
+
+/**
+ * Checks a local Expo module's library AndroidManifest.xml, which Gradle merges
+ * into the app after prebuild (so app.config mods never see it).
+ */
+function validateNativeModuleAndroidManifest(moduleName, xml) {
+  const errors = [];
+  const label = `modules/${moduleName} AndroidManifest.xml`;
+  const blockedSet = new Set(ANDROID_BLOCKED_PERMISSIONS);
+  for (const tag of ['uses-permission', 'uses-permission-sdk-23']) {
+    for (const attrs of parseXmlTags(xml, tag)) {
+      const name = attrs['android:name'];
+      if (name && blockedSet.has(name) && attrs['tools:node'] !== 'remove') {
+        errors.push(`${label} must not request restricted permission "${name}"`);
+      }
+    }
+  }
+
+  if (moduleName === 'outpost-tus') {
+    const services = parseXmlTags(xml, 'service');
+    const jobService = services.find((svc) => svc['android:name'] === OUTPOST_TUS_JOB_SERVICE);
+    if (!jobService || jobService['android:permission'] !== 'android.permission.BIND_JOB_SERVICE') {
+      errors.push(`${label} must declare ${OUTPOST_TUS_JOB_SERVICE} guarded by android.permission.BIND_JOB_SERVICE`);
+    }
+    if (jobService && jobService['android:exported'] !== 'false') {
+      errors.push(`${label} must declare ${OUTPOST_TUS_JOB_SERVICE} with android:exported="false"`);
+    }
+    const workService = services.find((svc) => svc['android:name'] === WORK_MANAGER_FOREGROUND_SERVICE);
+    if (workService?.['android:foregroundServiceType'] !== 'dataSync') {
+      errors.push(
+        `${label} must merge ${WORK_MANAGER_FOREGROUND_SERVICE} with foregroundServiceType="dataSync" for the pre-Android 14 transfer fallback`,
+      );
+    }
+  }
+
+  return errors;
+}
+
+function validateNativeModuleAndroidManifests(mobileRoot) {
+  const errors = [];
+  const modulesRoot = path.join(mobileRoot, 'modules');
+  for (const moduleName of fs.readdirSync(modulesRoot).sort()) {
+    const manifestPath = path.join(modulesRoot, moduleName, 'android', 'src', 'main', 'AndroidManifest.xml');
+    if (fs.existsSync(manifestPath)) {
+      errors.push(...validateNativeModuleAndroidManifest(moduleName, fs.readFileSync(manifestPath, 'utf8')));
+    } else if (moduleName === 'outpost-tus') {
+      errors.push('modules/outpost-tus must ship android/src/main/AndroidManifest.xml');
+    }
+  }
   return errors;
 }
 
@@ -837,6 +962,7 @@ async function runAllChecks({
   const errors = [
     ...validateManifestInvariants(manifest, { requireTeamId }),
     ...validateStandaloneDependencies(mobileRoot),
+    ...validateNativeModuleAndroidManifests(mobileRoot),
     ...(await validateEvaluatedVariant(mobileRoot, manifest, 'production')),
     ...(await validateEvaluatedVariant(mobileRoot, manifest, 'development')),
   ];
@@ -858,7 +984,7 @@ if (require.main === module) {
         process.exit(1);
       }
       console.log(
-        'mobile manifest check passed (identity parity, backup exclusion, Android release user-CA config, helper target, standalone deps).',
+        'mobile manifest check passed (identity parity, backup exclusion, Android release user-CA config, helper target, permissions, native module manifests, standalone deps).',
       );
     })
     .catch((error) => {
@@ -876,5 +1002,6 @@ module.exports = {
   validateIosBackupExclusionSwift,
   validateIosWave1InfoPlist,
   validateManifestInvariants,
+  validateNativeModuleAndroidManifest,
   validateStandaloneDependencies,
 };

@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
@@ -35,6 +35,127 @@ const BUILD_TOOL_ONLY_EXCEPTIONS = [
     license: 'CC-BY-4.0',
   },
 ];
+
+// Native libraries that local Expo modules (`mobile/modules/*`) pull straight
+// from CocoaPods, Swift Package Manager, or Maven. npm lockfiles never list
+// them, so each one needs a reviewed SPDX license here with a primary source.
+// Keys are `<ecosystem>:<name>`; a native dependency missing from this map
+// fails the check until someone reviews it.
+export const NATIVE_DEPENDENCY_LICENSES = {
+  // `versions` lists the releases whose license was read at `source`. A version bump
+  // fails the check until someone re-reads the license and adds the new version here.
+  'spm:https://github.com/tus/TUSKit': {
+    license: 'MIT',
+    versions: ['3.7.1'],
+    source: 'https://github.com/tus/TUSKit/blob/3.7.1/LICENSE',
+  },
+  'maven:io.tus.android.client:tus-android-client': {
+    license: 'MIT',
+    versions: ['0.1.12'],
+    source:
+      'https://repo1.maven.org/maven2/io/tus/android/client/tus-android-client/0.1.12/tus-android-client-0.1.12.pom',
+  },
+  'maven:io.tus.java.client:tus-java-client': {
+    license: 'MIT',
+    versions: ['0.5.1'],
+    source: 'https://repo1.maven.org/maven2/io/tus/java/client/tus-java-client/0.5.1/tus-java-client-0.5.1.pom',
+  },
+  'maven:androidx.work:work-runtime': {
+    license: 'Apache-2.0',
+    versions: ['2.11.2'],
+    source: 'https://dl.google.com/android/maven2/androidx/work/work-runtime/2.11.2/work-runtime-2.11.2.pom',
+  },
+};
+
+// Pods that come from npm packages (already checked through the lockfile).
+const NPM_BACKED_PODS = new Set(['ExpoModulesCore', 'React-Core']);
+
+function compareNativeDeps(a, b) {
+  return `${a.ecosystem}:${a.name}@${a.version}`.localeCompare(`${b.ecosystem}:${b.name}@${b.version}`);
+}
+
+function listModuleFiles(moduleDir, subdir, predicate) {
+  const dir = join(moduleDir, subdir);
+  if (!existsSync(dir)) return [];
+  return readdirSync(dir)
+    .filter(predicate)
+    .map((file) => join(dir, file));
+}
+
+/**
+ * Lists native dependencies declared by local Expo modules:
+ * - podspec `dependency 'Name', 'version'` (skipping npm-backed and in-repo pods),
+ * - podspec `spm_dependency(s, url: ..., requirement: {...})` Swift packages,
+ * - Android `build.gradle` `implementation`/`api` Maven coordinates (test-only
+ *   configurations and `project(...)` links are skipped).
+ */
+export function collectNativeDependencies(mobileRoot) {
+  const modulesRoot = join(mobileRoot, 'modules');
+  if (!existsSync(modulesRoot)) return [];
+  const localPods = new Set();
+  const moduleDirs = readdirSync(modulesRoot)
+    .map((name) => join(modulesRoot, name))
+    .filter((dir) => existsSync(join(dir, 'expo-module.config.json')) || existsSync(join(dir, 'ios')) || existsSync(join(dir, 'android')));
+
+  const podspecs = moduleDirs.flatMap((dir) => listModuleFiles(dir, 'ios', (f) => f.endsWith('.podspec')));
+  for (const podspec of podspecs) {
+    const match = readFileSync(podspec, 'utf8').match(/\.name\s*=\s*['"]([^'"]+)['"]/);
+    if (match) localPods.add(match[1]);
+  }
+
+  const deps = [];
+  for (const podspec of podspecs) {
+    const source = podspec.slice(mobileRoot.length + 1);
+    const text = readFileSync(podspec, 'utf8');
+    for (const match of text.matchAll(/\.dependency\s+['"]([^'"]+)['"](?:\s*,\s*['"]([^'"]+)['"])?/g)) {
+      const name = match[1];
+      const rootPod = name.split('/')[0];
+      if (NPM_BACKED_PODS.has(rootPod) || localPods.has(rootPod)) continue;
+      deps.push({ ecosystem: 'cocoapods', name, version: match[2] ?? '', source });
+    }
+    for (const match of text.matchAll(/spm_dependency\(([\s\S]*?)\)\s*$/gm)) {
+      const args = match[1];
+      const url = args.match(/url:\s*['"]([^'"]+)['"]/)?.[1];
+      if (!url) continue;
+      const version = args.match(/(?:minimumVersion|version):\s*['"]([^'"]+)['"]/)?.[1] ?? '';
+      deps.push({ ecosystem: 'spm', name: url.replace(/\.git$/, ''), version, source });
+    }
+  }
+
+  const gradleFiles = moduleDirs.flatMap((dir) =>
+    listModuleFiles(dir, 'android', (f) => f === 'build.gradle' || f === 'build.gradle.kts'),
+  );
+  for (const gradle of gradleFiles) {
+    const source = gradle.slice(mobileRoot.length + 1);
+    const text = readFileSync(gradle, 'utf8');
+    for (const match of text.matchAll(/^\s*(implementation|api)\s*\(?\s*['"]([^'":]+):([^'":]+):([^'"]+)['"]/gm)) {
+      deps.push({ ecosystem: 'maven', name: `${match[2]}:${match[3]}`, version: match[4], source });
+    }
+  }
+
+  return deps.sort(compareNativeDeps);
+}
+
+export function checkNativeDependencyLicenses(mobileRoot) {
+  const deps = collectNativeDependencies(mobileRoot);
+  const violations = [];
+  for (const dep of deps) {
+    const entry = NATIVE_DEPENDENCY_LICENSES[`${dep.ecosystem}:${dep.name}`];
+    if (!entry) {
+      violations.push({ name: dep.name, version: dep.version, license: 'unreviewed native dependency', lockKey: dep.source });
+    } else if (!isLicenseExpressionAllowed(entry.license)) {
+      violations.push({ name: dep.name, version: dep.version, license: entry.license, lockKey: dep.source });
+    } else if (!entry.versions.includes(dep.version)) {
+      violations.push({
+        name: dep.name,
+        version: dep.version,
+        license: `license reviewed only for ${entry.versions.join(', ')}`,
+        lockKey: dep.source,
+      });
+    }
+  }
+  return { checkedCount: deps.length, violations };
+}
 
 /**
  * Returns `name@version` keys for private local `file:` dependencies declared
@@ -240,13 +361,16 @@ function main() {
   const mobileRoot = process.argv[2]
     ? resolve(process.argv[2])
     : resolve(dirname(fileURLToPath(import.meta.url)), '..');
-  const { checkedCount, violations } = checkMobileLicenses(mobileRoot);
-  for (const { name, version, license } of violations) {
+  const npm = checkMobileLicenses(mobileRoot);
+  const native = checkNativeDependencyLicenses(mobileRoot);
+  for (const { name, version, license } of [...npm.violations, ...native.violations]) {
     console.error(`${name}@${version}: ${license} requires review under ADR-0001`);
     process.exitCode = 1;
   }
   if (!process.exitCode) {
-    console.log(`Checked ${checkedCount} mobile dependency licenses`);
+    console.log(
+      `Checked ${npm.checkedCount + native.checkedCount} mobile dependency licenses (${npm.checkedCount} npm, ${native.checkedCount} native)`,
+    );
   }
 }
 

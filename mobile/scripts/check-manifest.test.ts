@@ -3,11 +3,14 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import path from 'node:path';
 
 import {
+  ANDROID_REQUIRED_PERMISSIONS,
+  applyIosBackgroundAndPermissionInfoPlist,
   loadIdentityManifest,
   type IdentityManifest,
 } from '../plugins';
 import {
   validateAndroidManifestPermissions,
+  validateNativeModuleAndroidManifest,
   validateAndroidNetworkSecurityXml,
   validateBackupExclusionXml,
   validateIosBackupExclusionSwift,
@@ -141,11 +144,11 @@ describe('check-manifest drift guard', () => {
       {
         UIBackgroundModes: ['fetch'],
         BGTaskSchedulerPermittedIdentifiers: [],
-        NSMicrophoneUsageDescription: 'unexpected mic usage',
       },
       'production',
     );
-    expect(errors.some((err: string) => err.includes('processing'))).toBe(true);
+    expect(errors.some((err: string) => err.includes('"processing"'))).toBe(true);
+    expect(errors.some((err: string) => err.includes('"audio"'))).toBe(true);
     expect(errors.some((err: string) => err.includes('fetch'))).toBe(true);
     expect(errors.some((err: string) => err.includes('BGTaskSchedulerPermittedIdentifiers'))).toBe(
       true,
@@ -153,6 +156,25 @@ describe('check-manifest drift guard', () => {
     expect(errors.some((err: string) => err.includes('NSCameraUsageDescription'))).toBe(true);
     expect(errors.some((err: string) => err.includes('NSPhotoLibraryUsageDescription'))).toBe(true);
     expect(errors.some((err: string) => err.includes('NSMicrophoneUsageDescription'))).toBe(true);
+    expect(errors.some((err: string) => err.includes('comgooglemaps'))).toBe(true);
+    expect(errors.some((err: string) => err.includes('waze'))).toBe(true);
+  });
+
+  it('rejects a generic microphone string and accepts the plugin output', () => {
+    const generic = validateIosWave1InfoPlist(
+      {
+        ...applyIosBackgroundAndPermissionInfoPlist({}),
+        NSMicrophoneUsageDescription: 'Allow $(PRODUCT_NAME) to access your microphone',
+      },
+      'production',
+    );
+    expect(generic).toEqual([
+      expect.stringContaining('NSMicrophoneUsageDescription must explain Drive video capture'),
+    ]);
+
+    expect(validateIosWave1InfoPlist(applyIosBackgroundAndPermissionInfoPlist({}), 'production')).toEqual(
+      [],
+    );
   });
 
   it('rejects AndroidManifest with active restricted storage permissions, missing blockers, or missing ACTION_DIAL query', () => {
@@ -163,6 +185,7 @@ describe('check-manifest drift guard', () => {
           'uses-permission': [
             { $: { 'android:name': 'android.permission.READ_EXTERNAL_STORAGE' } },
             { $: { 'android:name': 'android.permission.MANAGE_EXTERNAL_STORAGE' } },
+            { $: { 'android:name': 'android.permission.RECORD_AUDIO' } },
           ],
           queries: [],
           application: [{ $: { 'android:name': '.MainApplication' } }],
@@ -172,7 +195,48 @@ describe('check-manifest drift guard', () => {
     );
     expect(errors.some((err: string) => err.includes('READ_EXTERNAL_STORAGE'))).toBe(true);
     expect(errors.some((err: string) => err.includes('MANAGE_EXTERNAL_STORAGE'))).toBe(true);
+    expect(errors).toContain(
+      'production AndroidManifest must not request restricted permission "android.permission.RECORD_AUDIO"',
+    );
     expect(errors.some((err: string) => err.includes('tools:node="remove"'))).toBe(true);
     expect(errors.some((err: string) => err.includes('ACTION_DIAL'))).toBe(true);
+    expect(errors.some((err: string) => err.includes('geo:'))).toBe(true);
+    for (const required of ANDROID_REQUIRED_PERMISSIONS) {
+      expect(errors).toContain(`production AndroidManifest must declare "${required}"`);
+    }
+    expect(errors.some((err: string) => err.includes('mediaPlayback'))).toBe(true);
+  });
+
+  it('validates the outpost-tus library manifest: UIDT JobService, dataSync WorkManager service, and no restricted permissions', () => {
+    const good = `<manifest xmlns:android="http://schemas.android.com/apk/res/android" xmlns:tools="http://schemas.android.com/tools">
+  <application>
+    <service android:name="com.tumbleweedlabs.outpost.tus.OutpostTransferJobService" android:permission="android.permission.BIND_JOB_SERVICE" android:exported="false" />
+    <service android:name="androidx.work.impl.foreground.SystemForegroundService" android:foregroundServiceType="dataSync" tools:node="merge" />
+  </application>
+</manifest>`;
+    expect(validateNativeModuleAndroidManifest('outpost-tus', good)).toEqual([]);
+
+    const bad = `<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+  <uses-permission android:name="android.permission.READ_MEDIA_VIDEO" />
+  <application>
+    <service android:name="com.tumbleweedlabs.outpost.tus.OutpostTransferJobService" android:exported="true" />
+    <service android:name="androidx.work.impl.foreground.SystemForegroundService" android:foregroundServiceType="mediaPlayback" />
+  </application>
+</manifest>`;
+    const errors = validateNativeModuleAndroidManifest('outpost-tus', bad);
+    expect(errors).toContain(
+      'modules/outpost-tus AndroidManifest.xml must not request restricted permission "android.permission.READ_MEDIA_VIDEO"',
+    );
+    expect(errors.some((err: string) => err.includes('BIND_JOB_SERVICE'))).toBe(true);
+    expect(errors.some((err: string) => err.includes('exported="false"'))).toBe(true);
+    expect(errors.some((err: string) => err.includes('dataSync'))).toBe(true);
+
+    // Other modules only get the restricted-permission scan.
+    expect(
+      validateNativeModuleAndroidManifest(
+        'outpost-pdf-viewer',
+        '<manifest xmlns:android="http://schemas.android.com/apk/res/android" />',
+      ),
+    ).toEqual([]);
   });
 });

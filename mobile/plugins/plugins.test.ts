@@ -9,7 +9,9 @@ import { paletteIds as TOKEN_PALETTE_IDS } from '@outpost/design-tokens';
 import {
   ANDROID_BLOCKED_PERMISSIONS,
   ANDROID_PROGUARD_RULES_MARKER,
+  ANDROID_REQUIRED_PERMISSIONS,
   IOS_BACKGROUND_MAIL_TASK_IDENTIFIER,
+  IOS_MICROPHONE_USAGE_DESCRIPTION,
   PALETTE_IDS,
   applyAndroidBackupExclusionManifest,
   applyAndroidNetworkSecurityManifest,
@@ -47,6 +49,18 @@ function createEmptyAndroidManifest(): AndroidManifest {
           $: {
             'android:name': '.MainApplication',
           },
+          // expo-video's plugin edits the launcher activity, as in a real prebuild.
+          activity: [
+            {
+              $: { 'android:name': '.MainActivity' },
+              'intent-filter': [
+                {
+                  action: [{ $: { 'android:name': 'android.intent.action.MAIN' } }],
+                  category: [{ $: { 'android:name': 'android.intent.category.LAUNCHER' } }],
+                },
+              ],
+            },
+          ],
         },
       ],
     },
@@ -271,15 +285,17 @@ describe('Theme-aware iOS AppIcon asset catalog plugin', () => {
   });
 });
 
-describe('Wave 1 iOS background task and permission hygiene plugin', () => {
-  it('configures iOS UIBackgroundModes processing, BGTaskSchedulerPermittedIdentifiers, and camera/photo usage strings idempotently', () => {
+describe('iOS background mode and Android permission hygiene plugin', () => {
+  it('configures iOS UIBackgroundModes, BGTaskSchedulerPermittedIdentifiers, Maps query schemes, and camera/photo/microphone usage strings idempotently', () => {
     const infoPlist = applyIosBackgroundAndPermissionInfoPlist({
       UIBackgroundModes: [],
       BGTaskSchedulerPermittedIdentifiers: [],
+      LSApplicationQueriesSchemes: ['comgooglemaps'],
       NSMicrophoneUsageDescription: 'stale microphone string',
     });
 
-    expect(infoPlist.UIBackgroundModes).toEqual(['processing']);
+    expect(infoPlist.UIBackgroundModes).toEqual(['processing', 'audio']);
+    expect(infoPlist.LSApplicationQueriesSchemes).toEqual(['comgooglemaps', 'waze']);
     expect(infoPlist.BGTaskSchedulerPermittedIdentifiers).toEqual([
       IOS_BACKGROUND_MAIL_TASK_IDENTIFIER,
     ]);
@@ -291,11 +307,15 @@ describe('Wave 1 iOS background task and permission hygiene plugin', () => {
     expect(infoPlist.NSCameraUsageDescription).toMatch(/photo/i);
     expect(typeof infoPlist.NSPhotoLibraryUsageDescription).toBe('string');
     expect(infoPlist.NSPhotoLibraryUsageDescription).toMatch(/photo/i);
-    expect(infoPlist.NSMicrophoneUsageDescription).toBeUndefined();
+    // Contextual: only Drive video capture records sound.
+    expect(infoPlist.NSMicrophoneUsageDescription).toBe(IOS_MICROPHONE_USAGE_DESCRIPTION);
+    expect(infoPlist.NSMicrophoneUsageDescription).toMatch(/video/i);
+    expect(infoPlist.NSMicrophoneUsageDescription).toMatch(/Drive/);
 
     // Idempotent when applied twice (no duplicate entries).
     const appliedAgain = applyIosBackgroundAndPermissionInfoPlist(infoPlist);
-    expect(appliedAgain.UIBackgroundModes).toEqual(['processing']);
+    expect(appliedAgain.UIBackgroundModes).toEqual(['processing', 'audio']);
+    expect(appliedAgain.LSApplicationQueriesSchemes).toEqual(['comgooglemaps', 'waze']);
     expect(appliedAgain.BGTaskSchedulerPermittedIdentifiers).toEqual([
       'com.expo.modules.backgroundtask.processing',
     ]);
@@ -325,7 +345,13 @@ describe('Wave 1 iOS background task and permission hygiene plugin', () => {
       .filter((entry) => entry.$['tools:node'] === 'remove')
       .map((entry) => entry.$['android:name']);
 
-    expect(activePermissions).toEqual(['android.permission.CAMERA']);
+    expect(activePermissions).toEqual([
+      'android.permission.CAMERA',
+      ...ANDROID_REQUIRED_PERMISSIONS,
+    ]);
+    expect(activePermissions).toContain('android.permission.RUN_USER_INITIATED_JOBS');
+    expect(activePermissions).toContain('android.permission.FOREGROUND_SERVICE_DATA_SYNC');
+    expect(activePermissions).toContain('android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK');
     for (const blocked of ANDROID_BLOCKED_PERMISSIONS) {
       expect(activePermissions).not.toContain(blocked);
       expect(removedPermissions).toContain(blocked);
@@ -356,9 +382,15 @@ describe('Wave 1 iOS background task and permission hygiene plugin', () => {
         intent.action?.[0]?.$['android:name'] === 'android.intent.action.SENDTO' &&
         intent.data?.[0]?.$['android:scheme'] === 'mailto',
     );
+    const hasGeo = queryIntents.some(
+      (intent) =>
+        intent.action?.[0]?.$['android:name'] === 'android.intent.action.VIEW' &&
+        intent.data?.[0]?.$['android:scheme'] === 'geo',
+    );
     expect(hasDialTel).toBe(true);
     expect(hasSmsTo).toBe(true);
     expect(hasMailTo).toBe(true);
+    expect(hasGeo).toBe(true);
 
     // Idempotent when applied twice (no duplicate blockers or queries).
     const cleanedAgain = applyAndroidPermissionHygieneManifest(cleaned);
@@ -366,7 +398,7 @@ describe('Wave 1 iOS background task and permission hygiene plugin', () => {
     expect(cleanedAgain.manifest.queries?.[0]?.intent).toHaveLength(queryIntents.length);
   });
 
-  it('evaluates app.config.ts end-to-end with BGTaskSchedulerPermittedIdentifiers and clean Android manifest', async () => {
+  it('evaluates app.config.ts end-to-end: background audio, contextual microphone string, and Android transfer/media permissions with restricted permissions still blocked', async () => {
     const mobileRoot = path.resolve(__dirname, '..');
     const prevVariant = process.env.APP_VARIANT;
     try {
@@ -393,13 +425,20 @@ describe('Wave 1 iOS background task and permission hygiene plugin', () => {
         modResults: {},
         modRawConfig: exp,
       });
-      expect(infoPlistRes.modResults.UIBackgroundModes).toEqual(['processing']);
+      // expo-audio/expo-video plugins run too; their microphonePermission:false
+      // must not strip Outpost's contextual Drive video-capture string.
+      expect(infoPlistRes.modResults.UIBackgroundModes).toEqual(['processing', 'audio']);
+      expect(infoPlistRes.modResults.LSApplicationQueriesSchemes).toEqual(
+        expect.arrayContaining(['comgooglemaps', 'waze']),
+      );
       expect(infoPlistRes.modResults.BGTaskSchedulerPermittedIdentifiers).toContain(
         'com.expo.modules.backgroundtask.processing',
       );
       expect(infoPlistRes.modResults.NSCameraUsageDescription).toBeTruthy();
       expect(infoPlistRes.modResults.NSPhotoLibraryUsageDescription).toBeTruthy();
-      expect(infoPlistRes.modResults.NSMicrophoneUsageDescription).toBeUndefined();
+      expect(infoPlistRes.modResults.NSMicrophoneUsageDescription).toBe(
+        IOS_MICROPHONE_USAGE_DESCRIPTION,
+      );
 
       const entitlementsMod = exp.mods?.ios?.entitlements;
       expect(typeof entitlementsMod).toBe('function');
@@ -447,8 +486,22 @@ describe('Wave 1 iOS background task and permission hygiene plugin', () => {
       expect(activeNames).not.toContain('android.permission.MANAGE_EXTERNAL_STORAGE');
       expect(activeNames).not.toContain('android.permission.READ_MEDIA_IMAGES');
       expect(activeNames).not.toContain('android.permission.CALL_PHONE');
+      expect(activeNames).not.toContain('android.permission.RECORD_AUDIO');
       expect(removedNames).toContain('android.permission.READ_EXTERNAL_STORAGE');
       expect(removedNames).toContain('android.permission.MANAGE_EXTERNAL_STORAGE');
+      expect(removedNames).toContain('android.permission.RECORD_AUDIO');
+      for (const required of ANDROID_REQUIRED_PERMISSIONS) {
+        expect(activeNames).toContain(required);
+      }
+      const services =
+        manifestRes.modResults.manifest.application?.[0]?.service ?? [];
+      expect(
+        services.some(
+          (service) =>
+            service.$['android:name'] === 'expo.modules.audio.service.AudioControlsService' &&
+            service.$['android:foregroundServiceType'] === 'mediaPlayback',
+        ),
+      ).toBe(true);
 
       const queryIntents = manifestRes.modResults.manifest.queries?.[0]?.intent ?? [];
       expect(
