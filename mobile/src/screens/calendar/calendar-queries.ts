@@ -6,7 +6,10 @@ import {
 } from '@outpost/api-client';
 import {
   keepPreviousData,
+  useInfiniteQuery,
   useQuery,
+  type InfiniteData,
+  type UseInfiniteQueryResult,
   type UseQueryResult,
 } from '@tanstack/react-query';
 import { useEffect, useMemo, useSyncExternalStore } from 'react';
@@ -523,11 +526,14 @@ export function useCalendarSyncConnectionsQuery(
 export function useCalendarTrashQuery(
   apiClient: OutpostApiClient | null,
   enabled = true,
-): UseQueryResult<CalendarTrashPageResult, Error> {
-  return useQuery({
+): UseInfiniteQueryResult<InfiniteData<CalendarTrashPageResult, string | undefined>, Error> {
+  return useInfiniteQuery({
     queryKey: CALENDAR_QUERY_KEYS.trash,
     enabled: Boolean(apiClient) && enabled,
-    queryFn: ({ signal }) => fetchCalendarTrashPage(apiClient!, { signal }),
+    initialPageParam: undefined as string | undefined,
+    queryFn: ({ pageParam, signal }) =>
+      fetchCalendarTrashPage(apiClient!, { cursor: pageParam, signal }),
+    getNextPageParam: (page) => (page.hasMore && page.nextCursor ? page.nextCursor : undefined),
   });
 }
 

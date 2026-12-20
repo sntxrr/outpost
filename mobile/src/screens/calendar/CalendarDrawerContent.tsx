@@ -9,6 +9,7 @@ import {
   Pencil,
   Plus,
   Trash2,
+  WifiOff,
   X,
 } from 'lucide-react-native';
 import React, { useMemo, useState } from 'react';
@@ -60,6 +61,8 @@ export interface CalendarDrawerContentProps {
   readonly inTrash: boolean;
   readonly busy?: boolean;
   readonly isOffline?: boolean;
+  readonly pendingCalendarIds?: ReadonlySet<string>;
+  readonly pendingBuiltInVisibility?: boolean;
   readonly errorMessage?: string | null;
   readonly onToggleCalendar: (calendar: CalendarResource) => void | Promise<void>;
   readonly onToggleBirthdays: () => void | Promise<void>;
@@ -67,12 +70,12 @@ export interface CalendarDrawerContentProps {
   readonly onCreateCalendar?: (input: {
     readonly name: string;
     readonly color: string;
-  }) => void | Promise<void>;
+  }) => boolean | void | Promise<boolean | void>;
   readonly onUpdateCalendar?: (
     calendar: CalendarResource,
     patch: { readonly name?: string; readonly color?: string },
-  ) => void | Promise<void>;
-  readonly onDeleteCalendar?: (calendar: CalendarResource) => void | Promise<void>;
+  ) => boolean | void | Promise<boolean | void>;
+  readonly onDeleteCalendar?: (calendar: CalendarResource) => boolean | void | Promise<boolean | void>;
   readonly onOpenSyncSettings?: (connectionId?: string) => void;
   readonly onOpenTrash: () => void;
   readonly testID?: string;
@@ -98,6 +101,8 @@ export function CalendarDrawerContent({
   inTrash,
   busy = false,
   isOffline = false,
+  pendingCalendarIds,
+  pendingBuiltInVisibility = false,
   errorMessage = null,
   onToggleCalendar,
   onToggleBirthdays,
@@ -195,44 +200,56 @@ export function CalendarDrawerContent({
     if (!formState || mutationsDisabled) {
       return;
     }
-    if (formState.mode === 'create') {
-      const trimmed = formState.name.trim();
-      if (!trimmed || !onCreateCalendar) {
+    try {
+      if (formState.mode === 'create') {
+        const trimmed = formState.name.trim();
+        if (!trimmed || !onCreateCalendar) {
+          return;
+        }
+        const ok = await onCreateCalendar({ name: trimmed, color: formState.color });
+        if (ok !== false) {
+          setFormState(null);
+        }
         return;
       }
-      await onCreateCalendar({ name: trimmed, color: formState.color });
-      setFormState(null);
-      return;
-    }
-    if (formState.mode === 'edit-local') {
-      const trimmed = formState.name.trim();
-      if (!trimmed || !onUpdateCalendar) {
+      if (formState.mode === 'edit-local') {
+        const trimmed = formState.name.trim();
+        if (!trimmed || !onUpdateCalendar) {
+          return;
+        }
+        const ok = await onUpdateCalendar(formState.calendar, {
+          name: trimmed,
+          color: formState.color,
+        });
+        if (ok !== false) {
+          setFormState(null);
+          setExpandedCalendarId(null);
+        }
         return;
       }
-      await onUpdateCalendar(formState.calendar, {
-        name: trimmed,
-        color: formState.color,
-      });
-      setFormState(null);
-      setExpandedCalendarId(null);
-      return;
-    }
-    if (formState.mode === 'edit-color') {
-      if (!onUpdateCalendar) {
+      if (formState.mode === 'edit-color') {
+        if (!onUpdateCalendar) {
+          return;
+        }
+        const ok = await onUpdateCalendar(formState.calendar, { color: formState.color });
+        if (ok !== false) {
+          setFormState(null);
+          setExpandedCalendarId(null);
+        }
         return;
       }
-      await onUpdateCalendar(formState.calendar, { color: formState.color });
-      setFormState(null);
-      setExpandedCalendarId(null);
-      return;
-    }
-    if (formState.mode === 'confirm-delete') {
-      if (!onDeleteCalendar) {
-        return;
+      if (formState.mode === 'confirm-delete') {
+        if (!onDeleteCalendar) {
+          return;
+        }
+        const ok = await onDeleteCalendar(formState.calendar);
+        if (ok !== false) {
+          setFormState(null);
+          setExpandedCalendarId(null);
+        }
       }
-      await onDeleteCalendar(formState.calendar);
-      setFormState(null);
-      setExpandedCalendarId(null);
+    } catch {
+      // Keep the inline form open with the user's input so they can retry or fix it.
     }
   };
 
@@ -263,25 +280,154 @@ export function CalendarDrawerContent({
     </View>
   );
 
+  const renderInlineFormCard = (activeForm: NonNullable<CalendarFormState>) => (
+    <View
+      testID={
+        activeForm.mode === 'confirm-delete'
+          ? 'calendar-drawer-delete-confirm'
+          : 'calendar-drawer-form'
+      }
+      style={[
+        styles.formCard,
+        {
+          backgroundColor: colors.bgElevated,
+          borderColor:
+            activeForm.mode === 'confirm-delete' ? colors.statusErr : colors.borderStrong,
+          borderRadius: radii.md,
+          padding: spacing.md,
+          gap: spacing.sm,
+        },
+      ]}
+    >
+      <View style={styles.formHeader}>
+        <Text style={[typography.secondary, styles.formTitle, { color: colors.textPrimary }]}>
+          {activeForm.mode === 'create'
+            ? 'New calendar'
+            : activeForm.mode === 'edit-local'
+              ? `Rename ${activeForm.calendar.name}`
+              : activeForm.mode === 'edit-color'
+                ? `Color for ${activeForm.calendar.name}`
+                : `Delete ${activeForm.calendar.name}?`}
+        </Text>
+        <Pressable
+          testID="calendar-drawer-form-cancel-icon"
+          onPress={() => setFormState(null)}
+          accessibilityRole="button"
+          accessibilityLabel="Cancel"
+          hitSlop={8}
+        >
+          <X size={16} color={colors.textMuted} strokeWidth={2} />
+        </Pressable>
+      </View>
+
+      {activeForm.mode === 'create' || activeForm.mode === 'edit-local' ? (
+        <TextInput
+          testID="calendar-drawer-name-input"
+          value={activeForm.name}
+          onChangeText={(nextName) => setFormState({ ...activeForm, name: nextName })}
+          placeholder="Calendar name"
+          placeholderTextColor={colors.textMuted}
+          maxLength={128}
+          style={[
+            typography.secondary,
+            styles.textInput,
+            {
+              color: colors.textPrimary,
+              backgroundColor: colors.bgCanvas,
+              borderColor: colors.borderStrong,
+              borderRadius: radii.sm,
+            },
+          ]}
+        />
+      ) : null}
+
+      {activeForm.mode === 'create' ||
+      activeForm.mode === 'edit-local' ||
+      activeForm.mode === 'edit-color'
+        ? renderColorSwatches(activeForm.color, (nextColor) =>
+            setFormState({ ...activeForm, color: nextColor }),
+          )
+        : null}
+
+      {activeForm.mode === 'confirm-delete' ? (
+        <Text style={[typography.caption, { color: colors.textSecondary }]}>
+          This removes the local calendar and its events. This cannot be undone.
+        </Text>
+      ) : null}
+
+      <View style={styles.formActions}>
+        <Pressable
+          testID="calendar-drawer-form-cancel"
+          onPress={() => setFormState(null)}
+          accessibilityRole="button"
+          style={({ pressed }) => [
+            styles.formBtn,
+            {
+              borderRadius: radii.sm,
+              borderColor: colors.borderHairline,
+              backgroundColor: pressed ? colors.bgHover : colors.bgSubtle,
+            },
+          ]}
+        >
+          <Text style={[typography.caption, { color: colors.textPrimary }]}>Cancel</Text>
+        </Pressable>
+        <Pressable
+          testID="calendar-drawer-form-submit"
+          disabled={
+            mutationsDisabled ||
+            ((activeForm.mode === 'create' || activeForm.mode === 'edit-local') &&
+              !activeForm.name.trim())
+          }
+          onPress={() => void handleSubmitForm()}
+          accessibilityRole="button"
+          style={({ pressed }) => [
+            styles.formBtn,
+            {
+              borderRadius: radii.sm,
+              borderColor:
+                activeForm.mode === 'confirm-delete' ? colors.statusErr : colors.accent,
+              backgroundColor:
+                activeForm.mode === 'confirm-delete' ? colors.statusErr : colors.accent,
+              opacity: pressed ? 0.85 : mutationsDisabled ? 0.5 : 1,
+            },
+          ]}
+        >
+          <Text style={[typography.caption, { color: colors.accentFg, fontWeight: '600' }]}>
+            {activeForm.mode === 'confirm-delete' ? 'Delete' : 'Save'}
+          </Text>
+        </Pressable>
+      </View>
+    </View>
+  );
+
   const renderCalendarRow = (calendar: CalendarResource, isLocal: boolean) => {
     const visible = !calendar.hidden;
     const isExpanded = expandedCalendarId === calendar.id;
     const swatchColor = calendar.color || colors.accent;
     const canManage = Boolean(onUpdateCalendar || (isLocal && onDeleteCalendar));
+    const toggleDisabled = mutationsDisabled || Boolean(pendingCalendarIds?.has(calendar.id));
+    const inlineFormForRow =
+      formState && formState.mode !== 'create' && formState.calendar.id === calendar.id
+        ? formState
+        : null;
 
     return (
-      <View key={calendar.id} style={styles.calendarRowGroup}>
+      <View
+        key={calendar.id}
+        testID={`calendar-drawer-row-${calendar.id}`}
+        style={styles.calendarRowGroup}
+      >
         <View style={styles.calendarRow}>
           <Pressable
             testID={`calendar-drawer-cal-${calendar.id}`}
             onPress={() => void onToggleCalendar(calendar)}
-            disabled={busy}
+            disabled={toggleDisabled}
             accessibilityRole="checkbox"
-            accessibilityState={{ checked: visible, disabled: busy }}
+            accessibilityState={{ checked: visible, disabled: toggleDisabled }}
             accessibilityLabel={`${calendar.name}${calendar.read_only ? ', read only' : ''}`}
             style={({ pressed }) => [
               styles.calendarRowToggle,
-              { borderRadius: radii.sm },
+              { borderRadius: radii.sm, opacity: toggleDisabled ? 0.55 : 1 },
               pressed && { backgroundColor: colors.bgHover },
             ]}
           >
@@ -413,6 +559,8 @@ export function CalendarDrawerContent({
             ) : null}
           </View>
         ) : null}
+
+        {inlineFormForRow ? renderInlineFormCard(inlineFormForRow) : null}
       </View>
     );
   };
@@ -424,6 +572,25 @@ export function CalendarDrawerContent({
       contentContainerStyle={[styles.content, { padding: spacing.md, gap: spacing.md }]}
       showsVerticalScrollIndicator={false}
     >
+      {isOffline ? (
+        <View
+          testID="calendar-drawer-offline"
+          style={[
+            styles.offlineBanner,
+            {
+              backgroundColor: colors.bgSubtle,
+              borderColor: colors.borderHairline,
+              borderRadius: radii.sm,
+            },
+          ]}
+        >
+          <WifiOff size={14} color={colors.textMuted} strokeWidth={1.9} />
+          <Text style={[typography.caption, { color: colors.textSecondary, flex: 1 }]}>
+            Connect to manage calendars or change visibility.
+          </Text>
+        </View>
+      ) : null}
+
       {errorMessage ? (
         <View
           testID="calendar-drawer-error"
@@ -438,127 +605,6 @@ export function CalendarDrawerContent({
           ]}
         >
           <Text style={[typography.caption, { color: colors.statusErr }]}>{errorMessage}</Text>
-        </View>
-      ) : null}
-
-      {/* Active inline CRUD / color / delete-confirmation form */}
-      {formState ? (
-        <View
-          testID={
-            formState.mode === 'confirm-delete'
-              ? 'calendar-drawer-delete-confirm'
-              : 'calendar-drawer-form'
-          }
-          style={[
-            styles.formCard,
-            {
-              backgroundColor: colors.bgElevated,
-              borderColor:
-                formState.mode === 'confirm-delete' ? colors.statusErr : colors.borderStrong,
-              borderRadius: radii.md,
-              padding: spacing.md,
-              gap: spacing.sm,
-            },
-          ]}
-        >
-          <View style={styles.formHeader}>
-            <Text style={[typography.secondary, styles.formTitle, { color: colors.textPrimary }]}>
-              {formState.mode === 'create'
-                ? 'New calendar'
-                : formState.mode === 'edit-local'
-                  ? `Rename ${formState.calendar.name}`
-                  : formState.mode === 'edit-color'
-                    ? `Color for ${formState.calendar.name}`
-                    : `Delete ${formState.calendar.name}?`}
-            </Text>
-            <Pressable
-              testID="calendar-drawer-form-cancel-icon"
-              onPress={() => setFormState(null)}
-              accessibilityRole="button"
-              accessibilityLabel="Cancel"
-              hitSlop={8}
-            >
-              <X size={16} color={colors.textMuted} strokeWidth={2} />
-            </Pressable>
-          </View>
-
-          {formState.mode === 'create' || formState.mode === 'edit-local' ? (
-            <TextInput
-              testID="calendar-drawer-name-input"
-              value={formState.name}
-              onChangeText={(nextName) => setFormState({ ...formState, name: nextName })}
-              placeholder="Calendar name"
-              placeholderTextColor={colors.textMuted}
-              maxLength={128}
-              style={[
-                typography.secondary,
-                styles.textInput,
-                {
-                  color: colors.textPrimary,
-                  backgroundColor: colors.bgCanvas,
-                  borderColor: colors.borderStrong,
-                  borderRadius: radii.sm,
-                },
-              ]}
-            />
-          ) : null}
-
-          {formState.mode === 'create' ||
-          formState.mode === 'edit-local' ||
-          formState.mode === 'edit-color'
-            ? renderColorSwatches(formState.color, (nextColor) =>
-                setFormState({ ...formState, color: nextColor }),
-              )
-            : null}
-
-          {formState.mode === 'confirm-delete' ? (
-            <Text style={[typography.caption, { color: colors.textSecondary }]}>
-              This removes the local calendar and its events. This cannot be undone.
-            </Text>
-          ) : null}
-
-          <View style={styles.formActions}>
-            <Pressable
-              testID="calendar-drawer-form-cancel"
-              onPress={() => setFormState(null)}
-              accessibilityRole="button"
-              style={({ pressed }) => [
-                styles.formBtn,
-                {
-                  borderRadius: radii.sm,
-                  borderColor: colors.borderHairline,
-                  backgroundColor: pressed ? colors.bgHover : colors.bgSubtle,
-                },
-              ]}
-            >
-              <Text style={[typography.caption, { color: colors.textPrimary }]}>Cancel</Text>
-            </Pressable>
-            <Pressable
-              testID="calendar-drawer-form-submit"
-              disabled={
-                mutationsDisabled ||
-                ((formState.mode === 'create' || formState.mode === 'edit-local') &&
-                  !formState.name.trim())
-              }
-              onPress={() => void handleSubmitForm()}
-              accessibilityRole="button"
-              style={({ pressed }) => [
-                styles.formBtn,
-                {
-                  borderRadius: radii.sm,
-                  borderColor:
-                    formState.mode === 'confirm-delete' ? colors.statusErr : colors.accent,
-                  backgroundColor:
-                    formState.mode === 'confirm-delete' ? colors.statusErr : colors.accent,
-                  opacity: pressed ? 0.85 : mutationsDisabled ? 0.5 : 1,
-                },
-              ]}
-            >
-              <Text style={[typography.caption, { color: colors.accentFg, fontWeight: '600' }]}>
-                {formState.mode === 'confirm-delete' ? 'Delete' : 'Save'}
-              </Text>
-            </Pressable>
-          </View>
         </View>
       ) : null}
 
@@ -591,6 +637,7 @@ export function CalendarDrawerContent({
             </Pressable>
           ) : null}
         </View>
+        {formState?.mode === 'create' ? renderInlineFormCard(formState) : null}
         {localCalendars.length === 0 ? (
           <Text style={[typography.caption, styles.emptySectionHint, { color: colors.textMuted }]}>
             No local calendars
@@ -615,19 +662,29 @@ export function CalendarDrawerContent({
               {connection.name}
             </Text>
             {needsAttention ? (
-              <Pressable
-                testID={`calendar-drawer-sync-warning-${connection.id}`}
-                onPress={() => onOpenSyncSettings?.(connection.id)}
-                accessibilityRole="button"
-                accessibilityLabel={`Sync needs attention for ${connection.name}: ${attentionReason}. Open web Settings.`}
-                style={({ pressed }) => [
-                  styles.iconActionBtn,
-                  { borderRadius: radii.sm },
-                  pressed && { backgroundColor: colors.bgHover },
-                ]}
-              >
-                <AlertTriangle size={15} color={colors.statusWarn} strokeWidth={2} />
-              </Pressable>
+              onOpenSyncSettings ? (
+                <Pressable
+                  testID={`calendar-drawer-sync-warning-${connection.id}`}
+                  onPress={() => onOpenSyncSettings(connection.id)}
+                  accessibilityRole="button"
+                  accessibilityLabel={`Sync needs attention for ${connection.name}: ${attentionReason}. Open web Settings.`}
+                  style={({ pressed }) => [
+                    styles.iconActionBtn,
+                    { borderRadius: radii.sm },
+                    pressed && { backgroundColor: colors.bgHover },
+                  ]}
+                >
+                  <AlertTriangle size={15} color={colors.statusWarn} strokeWidth={2} />
+                </Pressable>
+              ) : (
+                <View
+                  testID={`calendar-drawer-sync-warning-${connection.id}`}
+                  accessibilityLabel={`Sync needs attention for ${connection.name}: ${attentionReason}`}
+                  style={styles.iconActionBtn}
+                >
+                  <AlertTriangle size={15} color={colors.statusWarn} strokeWidth={2} />
+                </View>
+              )
             ) : null}
           </View>
           {accountCalendars.map((cal) => renderCalendarRow(cal, false))}
@@ -654,19 +711,29 @@ export function CalendarDrawerContent({
               Subscriptions
             </Text>
             {subscriptionsAttention ? (
-              <Pressable
-                testID="calendar-drawer-subscriptions-warning"
-                onPress={() => onOpenSyncSettings?.(subscriptionsAttention.connectionId)}
-                accessibilityRole="button"
-                accessibilityLabel={`Sync needs attention for Subscriptions: ${subscriptionsAttention.reason}. Open web Settings.`}
-                style={({ pressed }) => [
-                  styles.iconActionBtn,
-                  { borderRadius: radii.sm },
-                  pressed && { backgroundColor: colors.bgHover },
-                ]}
-              >
-                <AlertTriangle size={15} color={colors.statusWarn} strokeWidth={2} />
-              </Pressable>
+              onOpenSyncSettings ? (
+                <Pressable
+                  testID="calendar-drawer-subscriptions-warning"
+                  onPress={() => onOpenSyncSettings(subscriptionsAttention.connectionId)}
+                  accessibilityRole="button"
+                  accessibilityLabel={`Sync needs attention for Subscriptions: ${subscriptionsAttention.reason}. Open web Settings.`}
+                  style={({ pressed }) => [
+                    styles.iconActionBtn,
+                    { borderRadius: radii.sm },
+                    pressed && { backgroundColor: colors.bgHover },
+                  ]}
+                >
+                  <AlertTriangle size={15} color={colors.statusWarn} strokeWidth={2} />
+                </Pressable>
+              ) : (
+                <View
+                  testID="calendar-drawer-subscriptions-warning"
+                  accessibilityLabel={`Sync needs attention for Subscriptions: ${subscriptionsAttention.reason}`}
+                  style={styles.iconActionBtn}
+                >
+                  <AlertTriangle size={15} color={colors.statusWarn} strokeWidth={2} />
+                </View>
+              )
             ) : null}
           </View>
           {subscriptionCalendars.map((cal) => renderCalendarRow(cal, false))}
@@ -687,13 +754,19 @@ export function CalendarDrawerContent({
               <Pressable
                 testID="calendar-drawer-builtin-birthdays"
                 onPress={() => void onToggleBirthdays()}
-                disabled={busy}
+                disabled={mutationsDisabled || pendingBuiltInVisibility}
                 accessibilityRole="checkbox"
-                accessibilityState={{ checked: showBirthdays, disabled: busy }}
+                accessibilityState={{
+                  checked: showBirthdays,
+                  disabled: mutationsDisabled || pendingBuiltInVisibility,
+                }}
                 accessibilityLabel="Birthdays, read only"
                 style={({ pressed }) => [
                   styles.calendarRowToggle,
-                  { borderRadius: radii.sm },
+                  {
+                    borderRadius: radii.sm,
+                    opacity: mutationsDisabled || pendingBuiltInVisibility ? 0.55 : 1,
+                  },
                   pressed && { backgroundColor: colors.bgHover },
                 ]}
               >
@@ -731,13 +804,19 @@ export function CalendarDrawerContent({
               <Pressable
                 testID="calendar-drawer-builtin-tasks"
                 onPress={() => void onToggleTasks()}
-                disabled={busy}
+                disabled={mutationsDisabled || pendingBuiltInVisibility}
                 accessibilityRole="checkbox"
-                accessibilityState={{ checked: showTasks, disabled: busy }}
+                accessibilityState={{
+                  checked: showTasks,
+                  disabled: mutationsDisabled || pendingBuiltInVisibility,
+                }}
                 accessibilityLabel="Tasks calendar, read only"
                 style={({ pressed }) => [
                   styles.calendarRowToggle,
-                  { borderRadius: radii.sm },
+                  {
+                    borderRadius: radii.sm,
+                    opacity: mutationsDisabled || pendingBuiltInVisibility ? 0.55 : 1,
+                  },
                   pressed && { backgroundColor: colors.bgHover },
                 ]}
               >
@@ -822,6 +901,14 @@ const styles = StyleSheet.create({
     paddingBottom: 24,
   },
   noticeBox: {
+    borderWidth: 1,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+  },
+  offlineBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
     borderWidth: 1,
     paddingHorizontal: 10,
     paddingVertical: 8,

@@ -1,6 +1,6 @@
 import type { OutpostApiClient } from '@outpost/api-client';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react-native';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react-native';
 import React from 'react';
 import { Dimensions, StyleSheet } from 'react-native';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
@@ -122,6 +122,24 @@ describe('Slice 1: overlap layout, palette, sync banner, HTTPS URL validation, a
     expect(byId.get('e4')).toMatchObject({ startMinutes: 720, endMinutes: 780, column: 0, columnCount: 1 });
     // Timed task at 14:15 gets minimum 30 min block
     expect(byId.get('t_timed')).toMatchObject({ startMinutes: 855, endMinutes: 885, column: 0, columnCount: 1 });
+
+    // Nit 11: late-night event (23:45-23:55) keeps exact startMinutes (1425) and clamps end to 1440
+    const lateProjected = projectScheduleItems({
+      events: [
+        makeEvent({
+          id: 'e_late',
+          summary: 'Late Deploy',
+          start: '2026-12-09T23:45:00Z',
+          end: '2026-12-09T23:55:00Z',
+        }),
+      ],
+      calendars: [WORK_CAL],
+      today: '2026-12-09',
+      displayTimeZone: 'UTC',
+    });
+    const lateBlocks = layoutTimedGridItems(lateProjected, '2026-12-09');
+    expect(lateBlocks).toHaveLength(1);
+    expect(lateBlocks[0]).toMatchObject({ startMinutes: 1425, endMinutes: 1440 });
   });
 
   it('picks next unused calendar palette color and wraps cleanly', () => {
@@ -1071,6 +1089,9 @@ describe('Slice 6: CalendarScreen Part 2 integration', () => {
     expect(screen.queryByTestId('calendar-view-tab-work-week')).toBeNull();
     expect(screen.getByTestId('calendar-view-tab-week').props.accessibilityState?.selected).toBe(true);
     expect(screen.queryByTestId('calendar-detail-panel')).toBeNull();
+    // Narrowed portrait tablet (< 768pt) switches cleanly to portrait stacked Week view (not squeezed 7-col grid)
+    expect(screen.getByTestId('calendar-week-stacked-view')).toBeTruthy();
+    expect(screen.queryByTestId('calendar-time-grid')).toBeNull();
   });
 
   it('wires App Drawer CRUD/visibility/colors, Calendar Trash browse+restore, and Sync Conflict web Settings banner end-to-end', async () => {
@@ -1345,4 +1366,236 @@ describe('Slice 6: CalendarScreen Part 2 integration', () => {
       }
     },
   );
+
+  it('paginates Calendar Trash beyond 50 items, guards offline visibility & rapid double-taps, keeps failed forms open inline, and blocks non-HTTPS sync links', async () => {
+    const subCal: CalendarResource = {
+      ...WORK_CAL,
+      id: 'cal_sub',
+      name: 'Holidays',
+      color: '#64748b',
+      sync_connection_id: 'sync_err',
+      read_only: true,
+    };
+
+    let trashCalls = 0;
+    let failCreate = true;
+    let resolveVisibilityPatch!: (value: unknown) => void;
+    let visibilityPatchCalls = 0;
+
+    const apiClient = {
+      GET: jest.fn(async (path: string, opts?: { params?: { query?: { cursor?: string } } }) => {
+        if (path === '/api/v1/calendars') {
+          return {
+            data: { items: [WORK_CAL, subCal], next_cursor: null },
+            response: new Response(null, { status: 200 }),
+          };
+        }
+        if (path === '/api/v1/me/preferences') {
+          return {
+            data: {
+              calendar_timezone: '',
+              calendar_time_format: '12h',
+              calendar_week_start: 'sunday',
+              date_format: 'mdy',
+              calendar_birthdays_enabled: true,
+              calendar_birthdays_visible: true,
+              calendar_tasks_enabled: true,
+              calendar_tasks_visible: true,
+              etag: '"prefs-1"',
+            },
+            response: new Response(null, { status: 200 }),
+          };
+        }
+        if (path === '/api/v1/calendar/occurrences') {
+          return {
+            data: {
+              items: [
+                makeEvent({
+                  id: 'evt_sprint',
+                  summary: 'Sprint Planning',
+                  start: '2026-12-09T10:00:00Z',
+                  end: '2026-12-09T11:00:00Z',
+                }),
+              ],
+              incomplete: false,
+              next_cursor: null,
+            },
+            response: new Response(null, { status: 200 }),
+          };
+        }
+        if (path === '/api/v1/calendar/birthdays') {
+          return { data: { items: [], next_cursor: null }, response: new Response(null, { status: 200 }) };
+        }
+        if (path === '/api/v1/tasks') {
+          return { data: { items: [], has_more: false, next_cursor: null }, response: new Response(null, { status: 200 }) };
+        }
+        if (path === '/api/v1/sync/connections') {
+          return {
+            data: {
+              items: [
+                {
+                  id: 'sync_err',
+                  name: 'Broken Google',
+                  kind: 'google',
+                  origin: 'https://www.googleapis.com',
+                  calendar_id: '',
+                  state: 'error',
+                  refreshable: true,
+                  conflicts: 1,
+                },
+              ],
+              has_more: false,
+              next_cursor: null,
+            },
+            response: new Response(null, { status: 200 }),
+          };
+        }
+        if (path === '/api/v1/calendar/trash') {
+          trashCalls += 1;
+          const cursor = opts?.params?.query?.cursor;
+          if (!cursor) {
+            return {
+              data: {
+                items: [
+                  {
+                    id: 'evt_trash_page1',
+                    calendar_id: 'cal_work',
+                    calendar_name: 'Work',
+                    calendar_color: '#3b82f6',
+                    summary: 'Page One Event',
+                    starts_at: '2026-12-08T10:00:00Z',
+                    deleted_at: '2026-12-09T08:00:00Z',
+                  },
+                ],
+                has_more: true,
+                next_cursor: 'cursor_page_2',
+                retention_days: 30,
+              },
+              response: new Response(null, { status: 200 }),
+            };
+          }
+          return {
+            data: {
+              items: [
+                {
+                  id: 'evt_trash_page2',
+                  calendar_id: 'cal_work',
+                  calendar_name: 'Work',
+                  calendar_color: '#3b82f6',
+                  summary: 'Page Two Event',
+                  starts_at: '2026-12-07T10:00:00Z',
+                  deleted_at: '2026-12-09T07:00:00Z',
+                },
+              ],
+              has_more: false,
+              next_cursor: null,
+              retention_days: 30,
+            },
+            response: new Response(null, { status: 200 }),
+          };
+        }
+        throw new Error(`Unexpected GET ${path}`);
+      }),
+      POST: jest.fn(async (path: string) => {
+        if (path === '/api/v1/calendars' && failCreate) {
+          throw new Error('Calendar name already exists');
+        }
+        throw new Error(`Unexpected POST ${path}`);
+      }),
+      PATCH: jest.fn(async (path: string) => {
+        if (path === '/api/v1/calendars/{id}') {
+          visibilityPatchCalls += 1;
+          return new Promise((resolve) => {
+            resolveVisibilityPatch = resolve;
+          });
+        }
+        throw new Error(`Unexpected PATCH ${path}`);
+      }),
+    } as unknown as OutpostApiClient;
+
+    const openWebBrowser = jest.fn(async () => undefined);
+
+    // 1) Offline mode: visibility toggle is disabled and never drifts local state or sends PATCH
+    await renderCalendarUi(
+      <CalendarScreen
+        apiClient={apiClient}
+        instanceUrl="http://insecure.example.com"
+        openWebBrowser={openWebBrowser}
+        isOffline
+        now={new Date('2026-12-09T10:30:00Z')}
+        deviceTimeZone="UTC"
+      />,
+      { width: 1024, height: 768, surface: 'flat', mode: 'light' },
+    );
+
+    expect(await screen.findByTestId('calendar-drawer-offline')).toBeTruthy();
+    expect(await screen.findByText('Sprint Planning')).toBeTruthy();
+    expect(screen.getByTestId('calendar-drawer-cal-cal_work').props.accessibilityState?.disabled).toBe(true);
+    await fireEvent.press(screen.getByTestId('calendar-drawer-cal-cal_work'));
+    // Event stays visible and zero PATCH calls sent
+    expect(screen.getByText('Sprint Planning')).toBeTruthy();
+    expect(visibilityPatchCalls).toBe(0);
+
+    // Non-HTTPS instanceUrl hides banner web-link button & renders drawer warning icon non-interactive
+    expect(await screen.findByTestId('calendar-sync-conflict-banner')).toBeTruthy();
+    expect(screen.queryByTestId('calendar-sync-conflict-open-web')).toBeNull();
+    const warningNode = screen.getByTestId('calendar-drawer-sync-warning-sync_err');
+    expect(warningNode.props.accessibilityRole).toBeUndefined();
+    expect(openWebBrowser).not.toHaveBeenCalled();
+
+    await cleanup();
+
+    // 2) Online mode: failed create keeps form open with typed text; inline row edit renders inside row;
+    // rapid double-tap sends only 1 visibility PATCH; Calendar Trash loads page 2 when has_more is true
+    await renderCalendarUi(
+      <CalendarScreen
+        apiClient={apiClient}
+        instanceUrl="https://outpost.example.com"
+        openWebBrowser={openWebBrowser}
+        now={new Date('2026-12-09T10:30:00Z')}
+        deviceTimeZone="UTC"
+      />,
+      { width: 1024, height: 768, surface: 'flat', mode: 'light' },
+    );
+
+    expect(await screen.findByTestId('calendar-drawer-cal-cal_work')).toBeTruthy();
+
+    // Failed create keeps form open with typed text intact and renders error
+    await fireEvent.press(screen.getByTestId('calendar-drawer-new-calendar'));
+    await fireEvent.changeText(screen.getByTestId('calendar-drawer-name-input'), 'Duplicate Cal');
+    await fireEvent.press(screen.getByTestId('calendar-drawer-form-submit'));
+    expect(await screen.findByTestId('calendar-drawer-error')).toBeTruthy();
+    expect(screen.getByTestId('calendar-drawer-form')).toBeTruthy();
+    expect(screen.getByTestId('calendar-drawer-name-input').props.value).toBe('Duplicate Cal');
+    await fireEvent.press(screen.getByTestId('calendar-drawer-form-cancel'));
+    failCreate = false;
+
+    // Inline color form for lower synced calendar renders directly inside that row's container
+    await fireEvent.press(screen.getByTestId('calendar-drawer-actions-cal_sub'));
+    await fireEvent.press(screen.getByTestId('calendar-drawer-color-cal_sub'));
+    const subRow = screen.getByTestId('calendar-drawer-row-cal_sub');
+    expect(within(subRow).getByTestId('calendar-drawer-form')).toBeTruthy();
+    await fireEvent.press(screen.getByTestId('calendar-drawer-form-cancel'));
+
+    // Rapid double-tap on calendar visibility toggle sends only ONE in-flight PATCH
+    await fireEvent.press(screen.getByTestId('calendar-drawer-cal-cal_work'));
+    await fireEvent.press(screen.getByTestId('calendar-drawer-cal-cal_work'));
+    expect(visibilityPatchCalls).toBe(1);
+    await act(async () => {
+      resolveVisibilityPatch({
+        data: { ...WORK_CAL, hidden: true, etag: '"cal-work-2"' },
+        response: new Response(null, { status: 200 }),
+      });
+    });
+
+    // Calendar Trash pagination: loads page 1, then loads page 2 via Load more when has_more is true
+    await fireEvent.press(screen.getByTestId('calendar-drawer-trash'));
+    expect(await screen.findByText('Page One Event')).toBeTruthy();
+    expect(screen.getByTestId('calendar-trash-load-more')).toBeTruthy();
+    await fireEvent.press(screen.getByTestId('calendar-trash-load-more'));
+    expect(await screen.findByText('Page Two Event')).toBeTruthy();
+    expect(screen.getByText('Page One Event')).toBeTruthy();
+    expect(trashCalls).toBe(2);
+    expect(screen.queryByTestId('calendar-trash-load-more')).toBeNull();
+  });
 });

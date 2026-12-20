@@ -146,6 +146,16 @@ const TABLET_CALENDAR_MIN_WIDTH = 768;
 
 const EMPTY_CALENDARS: readonly CalendarResource[] = [];
 const EMPTY_SYNC_CONNECTIONS: readonly CalendarSyncConnection[] = [];
+const inFlightVisibilityKeys = new WeakMap<QueryClient, Set<string>>();
+
+function getInFlightVisibilitySet(queryClient: QueryClient): Set<string> {
+  let set = inFlightVisibilityKeys.get(queryClient);
+  if (!set) {
+    set = new Set<string>();
+    inFlightVisibilityKeys.set(queryClient, set);
+  }
+  return set;
+}
 
 async function defaultOpenWebBrowser(url: string): Promise<void> {
   try {
@@ -509,14 +519,19 @@ function CalendarScreenInner({
   // >= 768pt width AND shortSide >= 600pt (`!layout.isPhone`). Narrowing < 768pt
   // switches cleanly to the phone view set.
   const isTabletCalendar = layout.isTablet && layout.windowWidth >= TABLET_CALENDAR_MIN_WIDTH;
-  const isSidewaysPhone = layout.isPhone && layout.windowWidth > layout.windowHeight;
   const effectiveSurface = layout.isPhone ? 'phone' : surface;
   const surfaceMetrics = allSurfaceMetrics[effectiveSurface];
+  const isRouteActive = useIsShellRouteActive('calendar');
+  const canOpenSyncSettings = Boolean(buildCalendarSyncSettingsUrl(instanceUrl));
 
   const [inTrash, setInTrash] = useState(false);
   const [selectedItemKey, setSelectedItemKey] = useState<string | null>(null);
   const [drawerBusy, setDrawerBusy] = useState(false);
   const [drawerError, setDrawerError] = useState<string | null>(null);
+  const [pendingCalendarIds, setPendingCalendarIds] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
+  const [pendingBuiltInVisibility, setPendingBuiltInVisibility] = useState(false);
   const [trashBusy, setTrashBusy] = useState(false);
   const [trashError, setTrashError] = useState<string | null>(null);
 
@@ -524,6 +539,22 @@ function CalendarScreenInner({
   const calendarsQuery = useCalendarCalendarsQuery(apiClient);
   const syncConnectionsQuery = useCalendarSyncConnectionsQuery(apiClient);
   const trashQuery = useCalendarTrashQuery(apiClient, inTrash);
+
+  const trashItems = useMemo<readonly CalendarTrashItemResource[]>(() => {
+    const pages = trashQuery.data?.pages ?? [];
+    const seen = new Set<string>();
+    const out: CalendarTrashItemResource[] = [];
+    for (const page of pages) {
+      for (const item of page.items) {
+        if (!seen.has(item.id)) {
+          seen.add(item.id);
+          out.push(item);
+        }
+      }
+    }
+    return out;
+  }, [trashQuery.data?.pages]);
+  const trashRetentionDays = trashQuery.data?.pages[0]?.retentionDays ?? 30;
 
   const serverPrefs = preferencesQuery.data;
   const dateTimePrefs = useMemo<CalendarDateTimePreferences>(
@@ -533,10 +564,11 @@ function CalendarScreenInner({
 
   const [liveNow, setLiveNow] = useState<Date>(() => now ?? new Date());
 
-  // Refresh live clock on AppState 'active' transitions and local midnight rollover
-  // when running with the real device clock (skipped when tests inject a deterministic `now`).
+  // Refresh live clock every minute while Calendar is active (keeping the red
+  // current-time line and midnight rollover live) plus on AppState 'active' resume.
+  // Bypassed when tests inject a deterministic `now` prop.
   useEffect(() => {
-    if (now !== undefined) {
+    if (now !== undefined || !isRouteActive) {
       return;
     }
     const refreshNow = () => setLiveNow(new Date());
@@ -546,27 +578,37 @@ function CalendarScreenInner({
       }
     });
 
-    const current = new Date();
-    const nextMidnight = new Date(
-      current.getFullYear(),
-      current.getMonth(),
-      current.getDate() + 1,
-      0,
-      0,
-      1,
-      0,
-    );
-    const msUntilMidnight = Math.max(1_000, nextMidnight.getTime() - current.getTime());
-    const timer = setTimeout(refreshNow, msUntilMidnight);
-    if (typeof timer === 'object' && timer && 'unref' in timer && typeof timer.unref === 'function') {
-      timer.unref();
+    let minuteInterval: ReturnType<typeof setInterval> | null = null;
+    const msUntilNextMinute = Math.max(1_000, 60_000 - (Date.now() % 60_000) + 50);
+    const alignTimer = setTimeout(() => {
+      refreshNow();
+      minuteInterval = setInterval(refreshNow, 60_000);
+      if (
+        typeof minuteInterval === 'object' &&
+        minuteInterval &&
+        'unref' in minuteInterval &&
+        typeof minuteInterval.unref === 'function'
+      ) {
+        minuteInterval.unref();
+      }
+    }, msUntilNextMinute);
+    if (
+      typeof alignTimer === 'object' &&
+      alignTimer &&
+      'unref' in alignTimer &&
+      typeof alignTimer.unref === 'function'
+    ) {
+      alignTimer.unref();
     }
 
     return () => {
       appStateSub.remove();
-      clearTimeout(timer);
+      clearTimeout(alignTimer);
+      if (minuteInterval !== null) {
+        clearInterval(minuteInterval);
+      }
     };
-  }, [now, liveNow]);
+  }, [isRouteActive, now]);
 
   const referenceInstant = now ?? liveNow;
   const dualTimeZone = useMemo(
@@ -869,7 +911,6 @@ function CalendarScreenInner({
   }, [drawerOpen, setDrawerOpen]);
 
   // Keep Android tab-switching guardrail: auto-close overlay drawer when route blurs.
-  const isRouteActive = useIsShellRouteActive('calendar');
   const [prevRouteActive, setPrevRouteActive] = useState(isRouteActive);
   if (prevRouteActive !== isRouteActive) {
     setPrevRouteActive(isRouteActive);
@@ -1141,12 +1182,23 @@ function CalendarScreenInner({
   // Calendar drawer mutations wired to real /api/v1/calendars & /api/v1/me/preferences
   const handleToggleCalendarVisibility = useCallback(
     async (calendar: CalendarResource) => {
+      const inFlight = getInFlightVisibilitySet(queryClient);
+      const flightKey = `cal:${calendar.id}`;
+      if (isOffline || inFlight.has(flightKey)) {
+        return;
+      }
       const nextHidden = !calendar.hidden;
       setDrawerError(null);
       setHiddenOverrides((prev) => ({ ...prev, [calendar.id]: nextHidden }));
-      if (!apiClient || typeof apiClient.PATCH !== 'function' || isOffline) {
+      if (!apiClient || typeof apiClient.PATCH !== 'function') {
         return;
       }
+      inFlight.add(flightKey);
+      setPendingCalendarIds((prev) => {
+        const next = new Set(prev);
+        next.add(calendar.id);
+        return next;
+      });
       try {
         await updateCalendar(apiClient, calendar, { hidden: nextHidden });
         await queryClient.invalidateQueries({ queryKey: CALENDAR_QUERY_KEYS.calendars });
@@ -1163,6 +1215,14 @@ function CalendarScreenInner({
           return next;
         });
         setDrawerError(getErrorMessage(error, 'Could not update calendar visibility.'));
+      } finally {
+        inFlight.delete(flightKey);
+        setPendingCalendarIds((prev) => {
+          if (!prev.has(calendar.id)) return prev;
+          const next = new Set(prev);
+          next.delete(calendar.id);
+          return next;
+        });
       }
     },
     [apiClient, isOffline, queryClient],
@@ -1179,12 +1239,19 @@ function CalendarScreenInner({
   );
 
   const handleToggleBirthdays = useCallback(async () => {
+    const inFlight = getInFlightVisibilitySet(queryClient);
+    const flightKey = 'builtin:prefs';
+    if (isOffline || inFlight.has(flightKey)) {
+      return;
+    }
     const nextVisible = !showBirthdays;
     setDrawerError(null);
     setBirthdaysVisibleOverride(nextVisible);
-    if (!apiClient || typeof apiClient.PATCH !== 'function' || !serverPrefs || isOffline) {
+    if (!apiClient || typeof apiClient.PATCH !== 'function' || !serverPrefs) {
       return;
     }
+    inFlight.add(flightKey);
+    setPendingBuiltInVisibility(true);
     try {
       await patchCalendarBuiltInVisibility(apiClient, serverPrefs, {
         calendar_birthdays_visible: nextVisible,
@@ -1194,16 +1261,26 @@ function CalendarScreenInner({
     } catch (error) {
       setBirthdaysVisibleOverride(null);
       setDrawerError(getErrorMessage(error, 'Could not update Birthdays visibility.'));
+    } finally {
+      inFlight.delete(flightKey);
+      setPendingBuiltInVisibility(false);
     }
   }, [apiClient, isOffline, queryClient, serverPrefs, showBirthdays]);
 
   const handleToggleTasks = useCallback(async () => {
+    const inFlight = getInFlightVisibilitySet(queryClient);
+    const flightKey = 'builtin:prefs';
+    if (isOffline || inFlight.has(flightKey)) {
+      return;
+    }
     const nextVisible = !showTasks;
     setDrawerError(null);
     setTasksVisibleOverride(nextVisible);
-    if (!apiClient || typeof apiClient.PATCH !== 'function' || !serverPrefs || isOffline) {
+    if (!apiClient || typeof apiClient.PATCH !== 'function' || !serverPrefs) {
       return;
     }
+    inFlight.add(flightKey);
+    setPendingBuiltInVisibility(true);
     try {
       await patchCalendarBuiltInVisibility(apiClient, serverPrefs, {
         calendar_tasks_visible: nextVisible,
@@ -1213,21 +1290,26 @@ function CalendarScreenInner({
     } catch (error) {
       setTasksVisibleOverride(null);
       setDrawerError(getErrorMessage(error, 'Could not update Tasks calendar visibility.'));
+    } finally {
+      inFlight.delete(flightKey);
+      setPendingBuiltInVisibility(false);
     }
   }, [apiClient, isOffline, queryClient, serverPrefs, showTasks]);
 
   const handleCreateCalendar = useCallback(
-    async (input: { readonly name: string; readonly color: string }) => {
+    async (input: { readonly name: string; readonly color: string }): Promise<boolean> => {
       if (!apiClient || isOffline) {
-        return;
+        return false;
       }
       setDrawerBusy(true);
       setDrawerError(null);
       try {
         await createLocalCalendar(apiClient, input);
         await queryClient.invalidateQueries({ queryKey: CALENDAR_QUERY_KEYS.root });
+        return true;
       } catch (error) {
         setDrawerError(getErrorMessage(error, 'Could not create calendar.'));
+        return false;
       } finally {
         setDrawerBusy(false);
       }
@@ -1239,17 +1321,19 @@ function CalendarScreenInner({
     async (
       calendar: CalendarResource,
       patch: { readonly name?: string; readonly color?: string },
-    ) => {
+    ): Promise<boolean> => {
       if (!apiClient || isOffline) {
-        return;
+        return false;
       }
       setDrawerBusy(true);
       setDrawerError(null);
       try {
         await updateCalendar(apiClient, calendar, patch);
         await queryClient.invalidateQueries({ queryKey: CALENDAR_QUERY_KEYS.root });
+        return true;
       } catch (error) {
         setDrawerError(getErrorMessage(error, 'Could not update calendar.'));
+        return false;
       } finally {
         setDrawerBusy(false);
       }
@@ -1354,6 +1438,8 @@ function CalendarScreenInner({
         inTrash={inTrash}
         busy={drawerBusy}
         isOffline={isOffline}
+        pendingCalendarIds={pendingCalendarIds}
+        pendingBuiltInVisibility={pendingBuiltInVisibility}
         errorMessage={drawerError}
         onToggleCalendar={handleToggleCalendarVisibility}
         onToggleBirthdays={handleToggleBirthdays}
@@ -1361,13 +1447,14 @@ function CalendarScreenInner({
         onCreateCalendar={apiClient ? handleCreateCalendar : undefined}
         onUpdateCalendar={apiClient && typeof apiClient.PATCH === 'function' ? handleUpdateCalendar : undefined}
         onDeleteCalendar={onDeleteCalendar}
-        onOpenSyncSettings={handleOpenSyncSettings}
+        onOpenSyncSettings={canOpenSyncSettings ? handleOpenSyncSettings : undefined}
         onOpenTrash={handleOpenTrash}
       />
     );
   }, [
     apiClient,
     birthdaysEnabled,
+    canOpenSyncSettings,
     drawerBusy,
     drawerError,
     effectiveCalendars,
@@ -1383,6 +1470,8 @@ function CalendarScreenInner({
     inTrash,
     isOffline,
     onDeleteCalendar,
+    pendingBuiltInVisibility,
+    pendingCalendarIds,
     renderDrawerContent,
     setDrawerOpen,
     showBirthdays,
@@ -1439,11 +1528,13 @@ function CalendarScreenInner({
     if (inTrash) {
       return (
         <CalendarTrashView
-          items={trashQuery.data?.items ?? []}
-          retentionDays={trashQuery.data?.retentionDays ?? 30}
+          items={trashItems}
+          retentionDays={trashRetentionDays}
           timezone={dualTimeZone.deviceZone}
           dateTimePrefs={dateTimePrefs}
           isLoading={trashQuery.isLoading}
+          hasMore={Boolean(trashQuery.hasNextPage)}
+          isLoadingMore={trashQuery.isFetchingNextPage}
           isOffline={isOffline}
           busy={trashBusy}
           errorMessage={
@@ -1453,6 +1544,11 @@ function CalendarScreenInner({
           refreshControl={refreshControl}
           onBack={() => setInTrash(false)}
           onRetry={() => void trashQuery.refetch()}
+          onLoadMore={() => {
+            if (trashQuery.hasNextPage && !trashQuery.isFetchingNextPage) {
+              void trashQuery.fetchNextPage();
+            }
+          }}
           onRestore={handleRestoreTrashItem}
           onPermanentDelete={handleDeleteTrashItem}
           onEmptyTrash={handleEmptyTrash}
@@ -1538,8 +1634,9 @@ function CalendarScreenInner({
       return renderWeekView(extensionContext);
     }
 
-    // Portrait phone Week stacks all 7 days; sideways phone Week & tablet Week/Work week use the hour grid
-    if (activeView === 'week' && layout.isPhone && !isSidewaysPhone) {
+    // Portrait phone OR narrowed portrait tablet (< 768pt) Week stacks all 7 days;
+    // sideways phone Week & wide tablet (>= 768pt) Week/Work week use the hour grid
+    if (activeView === 'week' && !isTabletCalendar && layout.windowWidth <= layout.windowHeight) {
       return (
         <CalendarWeekStackedView
           days={visibleDays}

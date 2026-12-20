@@ -1025,7 +1025,7 @@ export function layoutTimedGridItems(
     if (item.firstDay !== day) {
       continue;
     }
-    const startMinutes = Math.min(MINUTES_PER_DAY - MIN_TIMED_BLOCK_MINUTES, wallClockMinutes(item.start));
+    const startMinutes = Math.min(MINUTES_PER_DAY - 1, wallClockMinutes(item.start));
     const rawEnd =
       item.end.slice(0, 10) === day ? wallClockMinutes(item.end) : MINUTES_PER_DAY;
     const endMinutes = Math.min(

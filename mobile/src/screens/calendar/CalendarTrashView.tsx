@@ -133,12 +133,15 @@ export interface CalendarTrashViewProps {
   readonly timezone: string;
   readonly dateTimePrefs: Partial<CalendarDateTimePreferences>;
   readonly isLoading: boolean;
+  readonly hasMore?: boolean;
+  readonly isLoadingMore?: boolean;
   readonly isOffline?: boolean;
   readonly busy?: boolean;
   readonly errorMessage?: string | null;
   readonly refreshControl?: React.ReactElement;
   readonly onBack: () => void;
   readonly onRetry?: () => void;
+  readonly onLoadMore?: () => void;
   readonly onRestore: (item: CalendarTrashItemResource) => void | Promise<void>;
   readonly onPermanentDelete: (item: CalendarTrashItemResource) => void | Promise<void>;
   readonly onEmptyTrash: () => void | Promise<void>;
@@ -204,12 +207,15 @@ export function CalendarTrashView({
   timezone,
   dateTimePrefs,
   isLoading,
+  hasMore = false,
+  isLoadingMore = false,
   isOffline = false,
   busy = false,
   errorMessage = null,
   refreshControl,
   onBack,
   onRetry,
+  onLoadMore,
   onRestore,
   onPermanentDelete,
   onEmptyTrash,
@@ -627,6 +633,43 @@ export function CalendarTrashView({
           keyExtractor={(item) => item.id}
           renderItem={renderItem}
           refreshControl={refreshControl as React.ReactElement<RefreshControlProps> | undefined}
+          onEndReached={() => {
+            if (hasMore && !isLoadingMore) {
+              onLoadMore?.();
+            }
+          }}
+          onEndReachedThreshold={0.4}
+          ListFooterComponent={
+            isLoadingMore ? (
+              <View testID="calendar-trash-loading-more" style={styles.footerWrap}>
+                <ActivityIndicator size="small" color={colors.accent} />
+                <Text style={[typography.caption, { color: colors.textSecondary }]}>
+                  Loading more trashed events…
+                </Text>
+              </View>
+            ) : hasMore && onLoadMore ? (
+              <View style={styles.footerWrap}>
+                <Pressable
+                  testID="calendar-trash-load-more"
+                  onPress={onLoadMore}
+                  accessibilityRole="button"
+                  accessibilityLabel="Load more trashed events"
+                  style={({ pressed }) => [
+                    styles.actionBtn,
+                    {
+                      borderRadius: radii.sm,
+                      borderColor: colors.borderStrong,
+                      backgroundColor: pressed ? colors.bgHover : colors.bgElevated,
+                    },
+                  ]}
+                >
+                  <Text style={[typography.caption, { color: colors.textPrimary, fontWeight: '600' }]}>
+                    Load more
+                  </Text>
+                </Pressable>
+              </View>
+            ) : undefined
+          }
           removeClippedSubviews
           contentContainerStyle={styles.listContent}
         />
@@ -762,5 +805,12 @@ const styles = StyleSheet.create({
     minHeight: 34,
     paddingHorizontal: 10,
     borderWidth: 1,
+  },
+  footerWrap: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 8,
+    paddingVertical: 14,
   },
 });

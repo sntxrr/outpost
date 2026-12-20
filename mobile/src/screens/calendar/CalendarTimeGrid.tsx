@@ -680,7 +680,9 @@ function CalendarTimeGridInner({
 
                     const eventItem = block.item;
                     const startLabel = formatWallTime(eventItem.start, dateTimePrefs);
-                    const showTimeLine = durationHeight >= 42;
+                    const remainingHeight = Math.max(15, 24 * HOUR_HEIGHT_PT - top);
+                    const blockHeight = Math.min(remainingHeight, Math.max(26, durationHeight));
+                    const showTimeLine = blockHeight >= 42;
                     return (
                       <Pressable
                         key={eventItem.key}
@@ -697,7 +699,7 @@ function CalendarTimeGridInner({
                           styles.timedBlock,
                           {
                             top,
-                            height: Math.max(26, durationHeight),
+                            height: blockHeight,
                             left: leftPct,
                             width: widthPct,
                             borderRadius: blockRadius,
