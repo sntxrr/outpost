@@ -108,11 +108,29 @@ func TestNotesBatchReturnsFullNotesMissingIDsAndLatestSeq(t *testing.T) {
 		t.Fatalf("batch document %+v differs from GET %+v", batchDoc, single)
 	}
 
-	for name, ids := range map[string][]string{"empty": {}, "over 100": slices.Repeat([]string{alpha.ID}, drive.MaxNoteBatchItems+1)} {
+	// A pinned note moved out of the Notes tree is a standalone Markdown file
+	// and no longer pinned; a trashed note is missing.
+	moved := createNoteHTTP(t, f, map[string]any{"name": "Moved.md", "content": "moved out"}, nil)
+	trashed := createNoteHTTP(t, f, map[string]any{"name": "Trashed.md", "content": "trashed"}, nil)
+	resp, raw = apiclient.DoJSON(t, f.TI, http.MethodPut, notesBasePath+"/"+moved.ID+"/pin",
+		map[string]bool{"pinned": true}, f.AliceCookie, apiclient.SameOriginHeaders(f.TI))
+	apiclient.AssertStatus(t, resp, raw, http.StatusNoContent, "")
+	driveTransfer(t, f, "", "move", []string{moved.ID})
+	trashDriveSelection(t, f, trashed.ID)
+	_, batch = postNotesBatch(t, f, moved.ID, trashed.ID)
+	if len(batch.Items) != 1 || batch.Items[0].ID != moved.ID || batch.Items[0].InNoteFolder || batch.Items[0].Pinned {
+		t.Fatalf("moved-out note = %+v, want one standalone unpinned item", batch.Items)
+	}
+	if !slices.Equal(batch.MissingIDs, []string{trashed.ID}) {
+		t.Fatalf("missing = %v, want the trashed note", batch.MissingIDs)
+	}
+
+	for name, ids := range map[string][]string{"empty": {}, "null": nil, "over 100": slices.Repeat([]string{alpha.ID}, drive.MaxNoteBatchItems+1)} {
 		resp, raw := apiclient.DoJSON(t, f.TI, http.MethodPost, notesBatchPath,
 			map[string]any{"item_ids": ids}, f.AliceCookie, apiclient.SameOriginHeaders(f.TI))
-		if resp.StatusCode != http.StatusUnprocessableEntity {
-			t.Fatalf("%s item_ids: status %d, want 422: %s", name, resp.StatusCode, raw)
+		// Request validation rejects these before the service sees them.
+		if resp.StatusCode != http.StatusUnprocessableEntity || strings.Contains(string(raw), "invalid_selection") {
+			t.Fatalf("%s item_ids: status %d, want a 422 validation error: %s", name, resp.StatusCode, raw)
 		}
 	}
 }
@@ -161,6 +179,7 @@ func TestNotesBatchByteBudgetAlwaysReturnsFirstNoteWhole(t *testing.T) {
 		{"everything after the cutoff waits in order", []string{"FiveA.md", "FiveB.md", "Small.md"}, []string{"FiveA.md"}, nil, []string{"FiveB.md", "Small.md"}},
 		{"a missing first ID still lets the next note through whole", []string{"unknown", "Nine.md", "Small.md"}, []string{"Nine.md"}, []string{"unknown"}, []string{"Small.md"}},
 		{"a note over the 10 MiB limit is missing", []string{"Oversized.md", "Small.md"}, []string{"Small.md"}, []string{"Oversized.md"}, nil},
+		{"a note over the 10 MiB limit does not hold back later notes", []string{"Small.md", "Oversized.md", "FiveA.md"}, []string{"Small.md", "FiveA.md"}, []string{"Oversized.md"}, nil},
 	}
 	resolve := func(names []string) []string {
 		out := []string{}

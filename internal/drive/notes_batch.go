@@ -47,6 +47,7 @@ func (s *Service) GetNotesBatch(ctx context.Context, workspaceID string, itemIDs
 		return batch, ErrInvalidSelection
 	}
 
+	s.TouchWorkspace(workspaceID)
 	unlock := s.lockWorkspace(workspaceID)
 	if err := s.workspaceStatus(workspaceID); err != nil {
 		unlock()
@@ -101,7 +102,12 @@ func (s *Service) GetNotesBatch(ctx context.Context, workspaceID string, itemIDs
 			batch.MissingIDs = append(batch.MissingIDs, itemID)
 			continue
 		}
-		if len(batch.Items) > 0 && int64(used)+row.SizeBytes > NoteBatchByteBudget {
+		if row.SizeBytes > MaxNoteBytes {
+			// Never readable here, so it must not hold back the notes after it.
+			batch.MissingIDs = append(batch.MissingIDs, itemID)
+			continue
+		}
+		if len(batch.Items) > 0 && row.SizeBytes > int64(NoteBatchByteBudget-used) {
 			batch.TruncatedIDs = append(batch.TruncatedIDs, ids[i:]...)
 			break
 		}
@@ -130,7 +136,8 @@ func (s *Service) GetNotesBatch(ctx context.Context, workspaceID string, itemIDs
 			break
 		}
 		used += len(doc.Content)
-		batch.Items = append(batch.Items, noteBatchItem(doc, pinned[itemID]))
+		// A pin outlives a move out of the Notes tree but no longer counts.
+		batch.Items = append(batch.Items, noteBatchItem(doc, doc.InNoteFolder && pinned[itemID]))
 	}
 	return batch, nil
 }

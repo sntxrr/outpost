@@ -2,6 +2,7 @@ package drive_test
 
 import (
 	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -46,7 +47,12 @@ func TestDriveFolderSummaryCountsLiveDescendants(t *testing.T) {
 	} {
 		apiclient.WriteFixtureFile(t, filepath.Join(storage, filepath.FromSlash(rel)), []byte(strings.Repeat("x", size)))
 	}
+	if err := os.MkdirAll(filepath.Join(storage, "Empty"), 0o750); err != nil {
+		t.Fatal(err)
+	}
 	scanDriveDownloads(t, f.TI)
+	empty := driveItemNamed(t, listDrive(t, f.TI, f.AliceCookie, "").Items, "Empty")
+	assertFolderSummary(t, f, empty.ID, "", drive.FolderSummary{})
 	projects := driveItemNamed(t, listDrive(t, f.TI, f.AliceCookie, "").Items, "Projects")
 	sub := driveItemNamed(t, listDrive(t, f.TI, f.AliceCookie, "?parent_id="+projects.ID).Items, "Sub")
 	file := driveItemNamed(t, listDrive(t, f.TI, f.AliceCookie, "?parent_id="+projects.ID).Items, "a.txt")

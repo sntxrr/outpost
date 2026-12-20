@@ -44,7 +44,7 @@ type listNotesOutput struct {
 
 type noteBatchInput struct {
 	Body struct {
-		ItemIDs []string `json:"item_ids" minItems:"1" maxItems:"100" doc:"Note IDs to read, in the order to return them. Duplicates are read once."`
+		ItemIDs []string `json:"item_ids" minItems:"1" maxItems:"100" nullable:"false" doc:"Note IDs to read, in the order to return them. Duplicates are read once."`
 	}
 }
 

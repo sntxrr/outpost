@@ -11337,7 +11337,7 @@ export interface components {
         };
         NoteBatchInputBody: {
             /** @description Note IDs to read, in the order to return them. Duplicates are read once. */
-            item_ids: string[] | null;
+            item_ids: string[];
         };
         NoteBatchItem: {
             /** @description Exact UTF-8 Markdown document bytes. */
