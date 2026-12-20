@@ -579,46 +579,37 @@ async function executeDomainPreferencesPatch<TSynced>(
     });
   };
 
+  const loadConflictResult = async () => {
+    const refreshed = await fetchRawPreferences(apiClient, domainLabel, {
+      queryClient: options.queryClient,
+      queryKey: options.queryKey,
+    });
+    const latestSynced = refreshed.ok
+      ? normalize(refreshed.preferences, refreshed.responseEtag)
+      : null;
+    return {
+      status: 'conflict' as const,
+      latest: latestSynced,
+      latestPreferences: refreshed.ok ? refreshed.preferences : null,
+      etag: latestSynced?.etag ?? null,
+      message: `${domainLabel} preferences changed in another session. Reloaded latest settings — try again.`,
+    };
+  };
+
   try {
     let result = await sendPatch(options.ifMatch);
 
     if (result.response.status === 412) {
-      const refreshed = await fetchRawPreferences(apiClient, domainLabel, {
-        queryClient: options.queryClient,
-        queryKey: options.queryKey,
-      });
-      const latestSynced = refreshed.ok
-        ? normalize(refreshed.preferences, refreshed.responseEtag)
-        : null;
-
-      if (options.retryOnConflict && latestSynced?.etag) {
-        result = await sendPatch(latestSynced.etag);
+      const conflict = await loadConflictResult();
+      if (options.retryOnConflict && conflict.etag) {
+        result = await sendPatch(conflict.etag);
       } else {
-        return {
-          status: 'conflict',
-          latest: latestSynced,
-          latestPreferences: refreshed.ok ? refreshed.preferences : null,
-          etag: latestSynced?.etag ?? null,
-          message: `${domainLabel} preferences changed in another session. Reloaded latest settings — try again.`,
-        };
+        return conflict;
       }
     }
 
     if (result.response.status === 412) {
-      const refreshed = await fetchRawPreferences(apiClient, domainLabel, {
-        queryClient: options.queryClient,
-        queryKey: options.queryKey,
-      });
-      const latestSynced = refreshed.ok
-        ? normalize(refreshed.preferences, refreshed.responseEtag)
-        : null;
-      return {
-        status: 'conflict',
-        latest: latestSynced,
-        latestPreferences: refreshed.ok ? refreshed.preferences : null,
-        etag: latestSynced?.etag ?? null,
-        message: `${domainLabel} preferences changed in another session. Reloaded latest settings — try again.`,
-      };
+      return await loadConflictResult();
     }
 
     if (!result.response.ok || !result.data) {

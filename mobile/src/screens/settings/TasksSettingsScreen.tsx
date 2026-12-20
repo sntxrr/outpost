@@ -1,7 +1,7 @@
 import type { OutpostApiClient } from '@outpost/api-client';
 import { useQueryClient } from '@tanstack/react-query';
 import * as Haptics from 'expo-haptics';
-import { Check, ChevronDown, ChevronUp, Clock } from 'lucide-react-native';
+import { Check, ChevronDown, ChevronUp, CircleAlert, Clock } from 'lucide-react-native';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 
@@ -69,18 +69,38 @@ export function TasksSettingsScreen({
   const [syncedPrefs, setSyncedPrefs] = useState<SyncedTasksPreferences>(
     DEFAULT_SYNCED_TASKS_PREFERENCES,
   );
-  const [loadedForClient, setLoadedForClient] = useState<OutpostApiClient | null>(null);
+  const [prefsFetchState, setPrefsFetchState] = useState<{
+    readonly status: 'loading' | 'ready' | 'error';
+    readonly errorMessage: string | null;
+    readonly forClient: OutpostApiClient | null;
+    readonly forToken: number;
+  }>({
+    status: 'loading',
+    errorMessage: null,
+    forClient: null,
+    forToken: 0,
+  });
+  const [prefsReloadToken, setPrefsReloadToken] = useState(0);
   const [syncNotice, setSyncNotice] = useState<string | null>(null);
   const [timedPickerExpanded, setTimedPickerExpanded] = useState(false);
   const [timeModalVisible, setTimeModalVisible] = useState(false);
 
-  const loadingSynced = Boolean(apiClient) && loadedForClient !== apiClient;
+  const prefsLoadState: 'idle' | 'loading' | 'ready' | 'error' = !apiClient
+    ? 'idle'
+    : prefsFetchState.forClient === apiClient && prefsFetchState.forToken === prefsReloadToken
+      ? prefsFetchState.status
+      : 'loading';
+
+  const loadErrorMessage =
+    prefsLoadState === 'error' ? prefsFetchState.errorMessage : null;
 
   const mountedRef = useRef(true);
+  const prefsReadyRef = useRef(false);
   const etagRef = useRef<string | null>(null);
   const syncedPrefsRef = useRef<SyncedTasksPreferences>(DEFAULT_SYNCED_TASKS_PREFERENCES);
   const confirmedPrefsRef = useRef<SyncedTasksPreferences>(DEFAULT_SYNCED_TASKS_PREFERENCES);
   const mutationSeqRef = useRef(0);
+  const conflictEpochRef = useRef(0);
   const mutationChainRef = useRef<Promise<void>>(Promise.resolve());
 
   useEffect(() => {
@@ -92,11 +112,15 @@ export function TasksSettingsScreen({
 
   useEffect(() => {
     if (!apiClient) {
+      prefsReadyRef.current = false;
+      etagRef.current = null;
       return;
     }
 
     const controller = new AbortController();
+    const token = prefsReloadToken;
     const startSeq = mutationSeqRef.current;
+    prefsReadyRef.current = false;
 
     void fetchTasksSettingsPreferences(apiClient, {
       signal: controller.signal,
@@ -106,33 +130,48 @@ export function TasksSettingsScreen({
         return;
       }
 
-      if (prefsRes.status === 'ok' && mutationSeqRef.current === startSeq) {
-        etagRef.current = prefsRes.etag;
-        syncedPrefsRef.current = prefsRes.tasks;
-        confirmedPrefsRef.current = prefsRes.tasks;
-        setSyncedPrefs(prefsRes.tasks);
+      if (prefsRes.status === 'ok') {
+        if (mutationSeqRef.current === startSeq) {
+          etagRef.current = prefsRes.etag;
+          syncedPrefsRef.current = prefsRes.tasks;
+          confirmedPrefsRef.current = prefsRes.tasks;
+          setSyncedPrefs(prefsRes.tasks);
+        }
+        prefsReadyRef.current = true;
         setSyncNotice(null);
-      } else if (prefsRes.status === 'error') {
-        setSyncNotice(prefsRes.message);
+        setPrefsFetchState({
+          status: 'ready',
+          errorMessage: null,
+          forClient: apiClient,
+          forToken: token,
+        });
+      } else {
+        prefsReadyRef.current = false;
+        etagRef.current = null;
+        setPrefsFetchState({
+          status: 'error',
+          errorMessage: prefsRes.message,
+          forClient: apiClient,
+          forToken: token,
+        });
       }
-
-      setLoadedForClient(apiClient);
     });
 
     return () => {
       controller.abort();
     };
-  }, [apiClient, queryClient]);
+  }, [apiClient, queryClient, prefsReloadToken]);
 
   const enqueuePatch = useCallback(
     (
       optimisticUpdate: (prev: SyncedTasksPreferences) => SyncedTasksPreferences,
       patch: TasksPreferencePatch,
     ) => {
-      if (!apiClient) {
+      if (!apiClient || !prefsReadyRef.current) {
         return;
       }
       const thisMutationSeq = ++mutationSeqRef.current;
+      const batchEpoch = conflictEpochRef.current;
       const previous = syncedPrefsRef.current;
       const nextOptimistic = optimisticUpdate(previous);
       syncedPrefsRef.current = nextOptimistic;
@@ -140,7 +179,7 @@ export function TasksSettingsScreen({
       setSyncNotice(null);
 
       mutationChainRef.current = mutationChainRef.current.then(async () => {
-        if (!mountedRef.current) {
+        if (!mountedRef.current || batchEpoch !== conflictEpochRef.current) {
           return;
         }
         const result = await patchTasksPreferences(apiClient, {
@@ -148,7 +187,7 @@ export function TasksSettingsScreen({
           ifMatch: etagRef.current,
           queryClient: queryClient ?? undefined,
         });
-        if (!mountedRef.current) {
+        if (!mountedRef.current || batchEpoch !== conflictEpochRef.current) {
           return;
         }
         if (result.status === 'ok') {
@@ -167,6 +206,10 @@ export function TasksSettingsScreen({
           return;
         }
         if (result.status === 'conflict') {
+          // Advance the conflict epoch so any earlier queued edits based on the
+          // stale pre-conflict view are aborted instead of overwriting or hiding
+          // this conflict notice.
+          conflictEpochRef.current += 1;
           etagRef.current = result.etag;
           if (result.latest) {
             syncedPrefsRef.current = result.latest;
@@ -243,7 +286,7 @@ export function TasksSettingsScreen({
     [syncedPrefs.dateReminderTime, syncedPrefs.timeFormat],
   );
 
-  const syncedDisabled = !apiClient || loadingSynced;
+  const syncedDisabled = !apiClient || prefsLoadState !== 'ready';
   const horizontalPadding = surfaceMetrics.itemUsesCard
     ? spacing.md
     : surfaceMetrics.contentPaddingHorizontal;
@@ -258,6 +301,39 @@ export function TasksSettingsScreen({
         }}
         showsVerticalScrollIndicator={false}
       >
+        {loadErrorMessage ? (
+          <View
+            testID="tasks-settings-load-error"
+            accessibilityRole="alert"
+            style={[
+              styles.noticeBanner,
+              styles.loadErrorRow,
+              {
+                paddingHorizontal: horizontalPadding,
+                paddingVertical: spacing.sm,
+                backgroundColor: colors.bgSubtle,
+                borderBottomColor: colors.statusErr,
+              },
+            ]}
+          >
+            <CircleAlert size={16} color={colors.statusErr} />
+            <Text style={[typography.caption, styles.metaCopy, { color: colors.statusErr }]}>
+              {loadErrorMessage}
+            </Text>
+            <Pressable
+              testID="tasks-settings-load-retry"
+              onPress={() => setPrefsReloadToken((n) => n + 1)}
+              accessibilityRole="button"
+              accessibilityLabel="Retry loading Tasks preferences"
+              style={styles.inlineLinkButton}
+            >
+              <Text style={[typography.caption, { color: colors.accentText, fontWeight: '600' }]}>
+                Try again
+              </Text>
+            </Pressable>
+          </View>
+        ) : null}
+
         {syncNotice ? (
           <View
             testID="tasks-settings-sync-notice"
@@ -551,6 +627,20 @@ const styles = StyleSheet.create({
   noticeBanner: {
     borderBottomWidth: 1,
     marginBottom: 8,
+  },
+  loadErrorRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  metaCopy: {
+    flex: 1,
+    minWidth: 0,
+  },
+  inlineLinkButton: {
+    minHeight: 32,
+    justifyContent: 'center',
+    paddingHorizontal: 4,
   },
   controlLabel: {
     fontWeight: '500',

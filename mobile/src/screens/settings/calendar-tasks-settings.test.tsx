@@ -8,7 +8,15 @@ import { MOBILE_CAPABILITIES } from '@/auth';
 import type { CalendarResource } from '@/calendar-primitives';
 import type { AuthSessionProvider } from '@/core';
 import { requestSettingsSection, resetSettingsSectionRequest } from '@/navigation';
-import { ThemeProvider, type ModePreference, type PaletteId, type SurfaceStyle } from '@/theme';
+import {
+  surfaceMetrics,
+  ThemeProvider,
+  type EffectiveSurface,
+  type ModePreference,
+  type PaletteId,
+  type SurfaceStyle,
+} from '@/theme';
+import * as themeTokens from '@/theme/tokens';
 
 import {
   buildCalendarPreferencePatchBody,
@@ -86,8 +94,10 @@ interface MockPrefsApiState {
   prefs: Record<string, unknown>;
   calendars: CalendarResource[];
   patchCalls: { ifMatch?: string; body: Record<string, unknown> }[];
+  failNextPrefsGet: boolean;
   conflictNextPatch: boolean;
   conflictServerOverrides: Partial<Record<string, unknown>>;
+  nextPatchGate: Promise<void> | null;
   nextEtagVersion: number;
 }
 
@@ -98,19 +108,43 @@ function createMockPrefsApiClient(initial?: Partial<MockPrefsApiState>): {
   const state: MockPrefsApiState = {
     prefs: makeServerPreferences(),
     calendars: [
-      makeCalendar({ id: 'cal_personal', name: 'Personal', color: '#3b82f6', order: 0 }),
-      makeCalendar({ id: 'cal_work', name: 'Work', color: '#10b981', order: 1 }),
+      makeCalendar({
+        id: 'cal_hidden_local',
+        name: 'Hidden Local',
+        slug: 'hidden-local',
+        color: '#64748b',
+        hidden: true,
+        order: 0,
+      }),
+      makeCalendar({
+        id: 'cal_google',
+        name: 'Google Work',
+        slug: 'google-work',
+        color: '#10b981',
+        sync_connection_id: 'sc_google',
+        order: 1,
+      }),
+      makeCalendar({
+        id: 'cal_personal',
+        name: 'Personal',
+        slug: 'personal',
+        color: '#3b82f6',
+        order: 2,
+      }),
       makeCalendar({
         id: 'cal_holidays',
         name: 'Holidays',
+        slug: 'holidays',
         color: '#f59e0b',
         read_only: true,
-        order: 2,
+        order: 3,
       }),
     ],
     patchCalls: [],
+    failNextPrefsGet: false,
     conflictNextPatch: false,
     conflictServerOverrides: {},
+    nextPatchGate: null,
     nextEtagVersion: 2,
     ...initial,
   };
@@ -118,6 +152,13 @@ function createMockPrefsApiClient(initial?: Partial<MockPrefsApiState>): {
   const apiClient = {
     GET: jest.fn(async (reqPath: string) => {
       if (reqPath === '/api/v1/me/preferences') {
+        if (state.failNextPrefsGet) {
+          state.failNextPrefsGet = false;
+          return {
+            error: { title: 'Service Unavailable', detail: 'Server temporarily unavailable.' },
+            response: new Response(null, { status: 503 }),
+          };
+        }
         return {
           data: { ...state.prefs },
           response: new Response(null, {
@@ -142,6 +183,11 @@ function createMockPrefsApiClient(initial?: Partial<MockPrefsApiState>): {
         _reqPath: string,
         opts: { params?: { header?: { 'If-Match'?: string } }; body: Record<string, unknown> },
       ) => {
+        if (state.nextPatchGate) {
+          const gate = state.nextPatchGate;
+          state.nextPatchGate = null;
+          await gate;
+        }
         state.patchCalls.push({
           ifMatch: opts.params?.header?.['If-Match'],
           body: { ...opts.body },
@@ -428,7 +474,11 @@ describe('Settings -> CalendarSettingsScreen', () => {
       expect(screen.getByTestId('calendar-settings-tasks-switch').props.value).toBe(true);
     });
 
-    // Mounting with Automatic default calendar must not fire a spurious PATCH.
+    // Automatic resolves to the first visible writable calendar (including synced Google Work,
+    // skipping hidden local calendars) and never fires a spurious PATCH on mount.
+    expect(screen.getByTestId('calendar-settings-default-calendar-value').props.children).toBe(
+      'Automatic (Google Work)',
+    );
     expect(state.patchCalls).toHaveLength(0);
 
     // 1. Time zone via Wave 1 TimeZonePicker -> Europe/Berlin, then reset to device zone ('').
@@ -448,12 +498,27 @@ describe('Settings -> CalendarSettingsScreen', () => {
     // 4. Date format -> DD/MM/YYYY.
     await fireEvent.press(screen.getByTestId('calendar-settings-date-format-dmy'));
 
-    // 5. Default calendar via Wave 1 WritableCalendarPicker -> Work, then reset to Automatic ('').
+    // 5. Default calendar lists Automatic + all writable calendars (local & synced) and omits read-only.
     await fireEvent.press(screen.getByTestId('calendar-settings-default-calendar-picker-trigger'));
+    expect(screen.getByTestId('calendar-settings-default-calendar-picker-option-auto')).toBeTruthy();
+    expect(
+      screen.getByTestId('calendar-settings-default-calendar-picker-option-cal_google'),
+    ).toBeTruthy();
+    expect(
+      screen.getByTestId('calendar-settings-default-calendar-picker-option-cal_personal'),
+    ).toBeTruthy();
+    expect(
+      screen.queryByTestId('calendar-settings-default-calendar-picker-option-cal_holidays'),
+    ).toBeNull();
+
+    // Pick synced writable calendar Google Work, then reset to Automatic ('').
     await fireEvent.press(
-      screen.getByTestId('calendar-settings-default-calendar-picker-option-cal_work'),
+      screen.getByTestId('calendar-settings-default-calendar-picker-option-cal_google'),
     );
     await waitFor(() => {
+      expect(screen.getByTestId('calendar-settings-default-calendar-value').props.children).toBe(
+        'Google Work',
+      );
       expect(screen.getByTestId('calendar-settings-default-calendar-reset')).toBeTruthy();
     });
     await fireEvent.press(screen.getByTestId('calendar-settings-default-calendar-reset'));
@@ -474,7 +539,7 @@ describe('Settings -> CalendarSettingsScreen', () => {
       { calendar_week_start: 'monday' },
       { calendar_time_format: '24h' },
       { date_format: 'dmy' },
-      { calendar_default_id: 'cal_work' },
+      { calendar_default_id: 'cal_google' },
       { calendar_default_id: '' },
       { calendar_birthdays_enabled: false },
       { calendar_tasks_enabled: false },
@@ -563,6 +628,97 @@ describe('Settings -> CalendarSettingsScreen', () => {
     expect(state.patchCalls[1]).toEqual({
       ifMatch: '"prefs-v2"',
       body: { calendar_week_start: 'monday' },
+    });
+  });
+
+  it('keeps controls disabled and blocks unguarded PATCHes when initial GET fails until retry succeeds', async () => {
+    const { apiClient, state } = createMockPrefsApiClient({
+      failNextPrefsGet: true,
+    });
+    const authSession = makeSignedInSession();
+
+    await renderCalendarSettings({ apiClient, authSession });
+
+    await waitFor(() => {
+      expect(screen.getByTestId('calendar-settings-load-error')).toBeTruthy();
+    });
+
+    expect(
+      screen.getByTestId('calendar-settings-week-start-monday').props.accessibilityState,
+    ).toMatchObject({ disabled: true });
+    await fireEvent.press(screen.getByTestId('calendar-settings-week-start-monday'));
+    expect(state.patchCalls).toHaveLength(0);
+
+    // Pressing Try again reloads preferences and unlocks guarded If-Match saves.
+    await fireEvent.press(screen.getByTestId('calendar-settings-load-retry'));
+    await waitFor(() => {
+      expect(screen.queryByTestId('calendar-settings-load-error')).toBeNull();
+      expect(
+        screen.getByTestId('calendar-settings-week-start-monday').props.accessibilityState,
+      ).toMatchObject({ disabled: false });
+    });
+
+    await fireEvent.press(screen.getByTestId('calendar-settings-week-start-monday'));
+    await waitFor(() => {
+      expect(state.patchCalls).toHaveLength(1);
+    });
+    expect(state.patchCalls[0]).toEqual({
+      ifMatch: '"prefs-v1"',
+      body: { calendar_week_start: 'monday' },
+    });
+  });
+
+  it('aborts queued stale edits after a 412 conflict so the conflict notice is never silently cleared', async () => {
+    const { apiClient, state } = createMockPrefsApiClient();
+    const authSession = makeSignedInSession();
+
+    await renderCalendarSettings({ apiClient, authSession });
+
+    await waitFor(() => {
+      expect(
+        screen.getByTestId('calendar-settings-week-start-sunday').props.accessibilityState,
+      ).toMatchObject({ selected: true, disabled: false });
+    });
+
+    let releaseFirstPatch!: () => void;
+    state.nextPatchGate = new Promise<void>((resolve) => {
+      releaseFirstPatch = resolve;
+    });
+    state.conflictNextPatch = true;
+    state.conflictServerOverrides = { calendar_time_format: '24h' };
+
+    // Enqueue edit A (in flight) and edit B (queued behind A) before A resolves with 412.
+    await fireEvent.press(screen.getByTestId('calendar-settings-week-start-monday'));
+    await fireEvent.press(screen.getByTestId('calendar-settings-birthdays-row'));
+
+    await act(async () => {
+      releaseFirstPatch();
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId('calendar-settings-sync-notice')).toBeTruthy();
+      expect(
+        screen.getByTestId('calendar-settings-time-format-24h').props.accessibilityState,
+      ).toMatchObject({ selected: true });
+      expect(screen.getByTestId('calendar-settings-birthdays-switch').props.value).toBe(true);
+    });
+
+    // Queued edit B was aborted — only edit A hit the network, and conflict notice stays visible.
+    expect(state.patchCalls).toHaveLength(1);
+    expect(state.patchCalls[0]).toEqual({
+      ifMatch: '"prefs-v1"',
+      body: { calendar_week_start: 'monday' },
+    });
+
+    // A fresh user tap after the conflict succeeds with refreshed ETag `"prefs-v2"` and clears notice.
+    await fireEvent.press(screen.getByTestId('calendar-settings-birthdays-row'));
+    await waitFor(() => {
+      expect(state.patchCalls).toHaveLength(2);
+      expect(screen.queryByTestId('calendar-settings-sync-notice')).toBeNull();
+    });
+    expect(state.patchCalls[1]).toEqual({
+      ifMatch: '"prefs-v2"',
+      body: { calendar_birthdays_enabled: false },
     });
   });
 });
@@ -731,6 +887,67 @@ describe('Settings -> TasksSettingsScreen', () => {
       body: { tasks_auto_archive: '1w' },
     });
   });
+
+  it('keeps controls disabled when initial GET fails until retry succeeds and aborts queued stale edits on 412', async () => {
+    const { apiClient, state } = createMockPrefsApiClient({
+      failNextPrefsGet: true,
+    });
+
+    await renderTasksSettings({ apiClient });
+
+    await waitFor(() => {
+      expect(screen.getByTestId('tasks-settings-load-error')).toBeTruthy();
+    });
+
+    expect(
+      screen.getByTestId('tasks-settings-auto-archive-1w').props.accessibilityState,
+    ).toMatchObject({ disabled: true });
+    await fireEvent.press(screen.getByTestId('tasks-settings-auto-archive-1w'));
+    expect(state.patchCalls).toHaveLength(0);
+
+    // Retry initial load -> succeeds and unlocks controls.
+    await fireEvent.press(screen.getByTestId('tasks-settings-load-retry'));
+    await waitFor(() => {
+      expect(screen.queryByTestId('tasks-settings-load-error')).toBeNull();
+      expect(
+        screen.getByTestId('tasks-settings-auto-archive-1w').props.accessibilityState,
+      ).toMatchObject({ disabled: false });
+    });
+
+    // Enqueue edit A (in flight -> 412) and edit B (queued behind A); B must abort and keep notice visible.
+    let releaseFirstPatch!: () => void;
+    state.nextPatchGate = new Promise<void>((resolve) => {
+      releaseFirstPatch = resolve;
+    });
+    state.conflictNextPatch = true;
+    state.conflictServerOverrides = { tasks_auto_archive: 'never' };
+
+    await fireEvent.press(screen.getByTestId('tasks-settings-auto-archive-1w'));
+    await fireEvent.press(screen.getByTestId('tasks-settings-date-reminder-on_day'));
+
+    await act(async () => {
+      releaseFirstPatch();
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId('tasks-settings-sync-notice')).toBeTruthy();
+      expect(
+        screen.getByTestId('tasks-settings-auto-archive-never').props.accessibilityState,
+      ).toMatchObject({ selected: true });
+    });
+    expect(state.patchCalls).toHaveLength(1);
+
+    // Fresh user edit after conflict uses refreshed ETag `"prefs-v2"` and clears notice.
+    await fireEvent.press(screen.getByTestId('tasks-settings-date-reminder-on_day'));
+    await waitFor(() => {
+      expect(state.patchCalls).toHaveLength(2);
+      expect(screen.queryByTestId('tasks-settings-sync-notice')).toBeNull();
+    });
+    expect(state.patchCalls[1]).toEqual({
+      ifMatch: '"prefs-v2"',
+      body: { tasks_default_date_reminder: 'on_day' },
+    });
+  });
 });
 
 describe('Settings -> SettingsScreen Calendar & Tasks wiring and Surface parity', () => {
@@ -886,5 +1103,193 @@ describe('Settings -> SettingsScreen Calendar & Tasks wiring and Surface parity'
     expect(lightBgs.length).toBeGreaterThan(0);
     expect(darkBgs.length).toBeGreaterThan(0);
     expect(lightBgs[0]).not.toBe(darkBgs[0]);
+  });
+
+  it('differentiates Inset & Cards, Inset & Flat, Flat Architectural, and Phone look geometry in Light and Dark modes', async () => {
+    const realResolveTheme = themeTokens.resolveTheme;
+    const cases: readonly {
+      readonly effectiveSurface: EffectiveSurface;
+      readonly width: number;
+      readonly height: number;
+      readonly mode: ModePreference;
+      readonly expectedMargin: number;
+      readonly expectedSurfaceRadius: number;
+      readonly expectedRowRadius: number;
+      readonly expectedRowPaddingHorizontal: number;
+      readonly expectedRowCardBorderWidth: number | undefined;
+    }[] = [
+      {
+        effectiveSurface: 'inset',
+        width: 1024,
+        height: 768,
+        mode: 'light',
+        expectedMargin: 12,
+        expectedSurfaceRadius: 10,
+        expectedRowRadius: 10,
+        expectedRowPaddingHorizontal: 16,
+        expectedRowCardBorderWidth: 1,
+      },
+      {
+        effectiveSurface: 'inset',
+        width: 1024,
+        height: 768,
+        mode: 'dark',
+        expectedMargin: 12,
+        expectedSurfaceRadius: 10,
+        expectedRowRadius: 10,
+        expectedRowPaddingHorizontal: 16,
+        expectedRowCardBorderWidth: 1,
+      },
+      {
+        effectiveSurface: 'hybrid',
+        width: 1024,
+        height: 768,
+        mode: 'light',
+        expectedMargin: 12,
+        expectedSurfaceRadius: 10,
+        expectedRowRadius: 0,
+        expectedRowPaddingHorizontal: 16,
+        expectedRowCardBorderWidth: undefined,
+      },
+      {
+        effectiveSurface: 'hybrid',
+        width: 1024,
+        height: 768,
+        mode: 'dark',
+        expectedMargin: 12,
+        expectedSurfaceRadius: 10,
+        expectedRowRadius: 0,
+        expectedRowPaddingHorizontal: 16,
+        expectedRowCardBorderWidth: undefined,
+      },
+      {
+        effectiveSurface: 'flat',
+        width: 1024,
+        height: 768,
+        mode: 'light',
+        expectedMargin: 0,
+        expectedSurfaceRadius: 0,
+        expectedRowRadius: 0,
+        expectedRowPaddingHorizontal: 16,
+        expectedRowCardBorderWidth: undefined,
+      },
+      {
+        effectiveSurface: 'flat',
+        width: 1024,
+        height: 768,
+        mode: 'dark',
+        expectedMargin: 0,
+        expectedSurfaceRadius: 0,
+        expectedRowRadius: 0,
+        expectedRowPaddingHorizontal: 16,
+        expectedRowCardBorderWidth: undefined,
+      },
+      {
+        effectiveSurface: 'phone',
+        width: 375,
+        height: 812,
+        mode: 'light',
+        expectedMargin: 0,
+        expectedSurfaceRadius: 0,
+        expectedRowRadius: 0,
+        expectedRowPaddingHorizontal: 12,
+        expectedRowCardBorderWidth: undefined,
+      },
+      {
+        effectiveSurface: 'phone',
+        width: 375,
+        height: 812,
+        mode: 'dark',
+        expectedMargin: 0,
+        expectedSurfaceRadius: 0,
+        expectedRowRadius: 0,
+        expectedRowPaddingHorizontal: 12,
+        expectedRowCardBorderWidth: undefined,
+      },
+    ];
+
+    const resolvedBackgrounds = new Map<string, string>();
+
+    for (const c of cases) {
+      jest.spyOn(Dimensions, 'get').mockReturnValue({
+        width: c.width,
+        height: c.height,
+        scale: 2,
+        fontScale: 1,
+      });
+      jest.spyOn(themeTokens, 'resolveTheme').mockImplementation((input) => {
+        const base = realResolveTheme(input);
+        return {
+          ...base,
+          effectiveSurface: c.effectiveSurface,
+          surfaceMetrics: surfaceMetrics[c.effectiveSurface],
+        };
+      });
+
+      const calView = await render(
+        <SafeAreaProvider
+          initialMetrics={{
+            frame: { x: 0, y: 0, width: c.width, height: c.height },
+            insets: { top: 20, right: 0, bottom: 20, left: 0 },
+          }}
+        >
+          <ThemeProvider
+            initialPaletteId="graphite"
+            initialMode={c.mode}
+            initialSurface={c.effectiveSurface === 'phone' ? 'inset' : c.effectiveSurface}
+          >
+            <CalendarSettingsScreen />
+          </ThemeProvider>
+        </SafeAreaProvider>,
+      );
+
+      const calSurfaceStyle = StyleSheet.flatten(
+        screen.getByTestId('calendar-settings-screen').props.style,
+      );
+      expect(calSurfaceStyle.margin).toBe(c.expectedMargin);
+      expect(calSurfaceStyle.borderRadius).toBe(c.expectedSurfaceRadius);
+      resolvedBackgrounds.set(c.mode, String(calSurfaceStyle.backgroundColor));
+
+      const birthdaysRowStyle = StyleSheet.flatten(
+        screen.getByTestId('calendar-settings-birthdays-row').props.style,
+      );
+      expect(birthdaysRowStyle.borderRadius).toBe(c.expectedRowRadius);
+      expect(birthdaysRowStyle.paddingHorizontal).toBe(c.expectedRowPaddingHorizontal);
+      expect(birthdaysRowStyle.borderWidth).toBe(c.expectedRowCardBorderWidth);
+      await calView.unmount();
+
+      const tasksView = await render(
+        <SafeAreaProvider
+          initialMetrics={{
+            frame: { x: 0, y: 0, width: c.width, height: c.height },
+            insets: { top: 20, right: 0, bottom: 20, left: 0 },
+          }}
+        >
+          <ThemeProvider
+            initialPaletteId="graphite"
+            initialMode={c.mode}
+            initialSurface={c.effectiveSurface === 'phone' ? 'inset' : c.effectiveSurface}
+          >
+            <TasksSettingsScreen />
+          </ThemeProvider>
+        </SafeAreaProvider>,
+      );
+
+      const tasksSurfaceStyle = StyleSheet.flatten(
+        screen.getByTestId('tasks-settings-screen').props.style,
+      );
+      expect(tasksSurfaceStyle.margin).toBe(c.expectedMargin);
+      expect(tasksSurfaceStyle.borderRadius).toBe(c.expectedSurfaceRadius);
+
+      const timedRowStyle = StyleSheet.flatten(
+        screen.getByTestId('tasks-settings-timed-reminder-row').props.style,
+      );
+      expect(timedRowStyle.borderRadius).toBe(c.expectedRowRadius);
+      expect(timedRowStyle.paddingHorizontal).toBe(c.expectedRowPaddingHorizontal);
+      expect(timedRowStyle.borderWidth).toBe(c.expectedRowCardBorderWidth);
+      await tasksView.unmount();
+    }
+
+    expect(resolvedBackgrounds.get('light')).not.toBe(resolvedBackgrounds.get('dark'));
   });
 });
