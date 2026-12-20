@@ -17,7 +17,6 @@ module.exports = {
     '^@outpost/mail-composer-core$': '<rootDir>/../packages/mail-composer-core/src/index.ts',
     '^@outpost/mail-composer-core/(.*)$': '<rootDir>/../packages/mail-composer-core/src/$1',
     '^@outpost/tasks-quick-add$': '<rootDir>/../packages/tasks-quick-add/src/index.ts',
-    '^@outpost/tasks-quick-add/(.*)$': '<rootDir>/../packages/tasks-quick-add/src/$1',
     '^@/(.*)$': '<rootDir>/src/$1',
     '^lucide-react-native$': '<rootDir>/node_modules/lucide-react-native/dist/cjs/lucide-react-native.js',
     '^lucide-react-native/icons/(.*)$': '<rootDir>/node_modules/lucide-react-native/dist/cjs/icons/$1.js',

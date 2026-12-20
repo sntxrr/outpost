@@ -23,9 +23,6 @@
       "@outpost/tasks-quick-add": [
         "../packages/tasks-quick-add/src/index.ts"
       ],
-      "@outpost/tasks-quick-add/*": [
-        "../packages/tasks-quick-add/src/*"
-      ],
       "@tanstack/react-query": [
         "./node_modules/@tanstack/react-query/build/modern/index.d.ts"
       ],

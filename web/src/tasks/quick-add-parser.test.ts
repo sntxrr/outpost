@@ -34,6 +34,9 @@ describe('normalizeTag', () => {
     expect(normalizeTag('a'.repeat(257))).toBeNull();
     expect(normalizeTag('é'.repeat(128))).toBe('é'.repeat(128));
     expect(normalizeTag('é'.repeat(129))).toBeNull();
+    // 64 * 4-byte UTF-8 letters (U+10400 Deseret Capital Letter Long I) = 256 bytes
+    expect(normalizeTag('𐐀'.repeat(64))).toBe('𐐨'.repeat(64));
+    expect(normalizeTag('𐐀'.repeat(65))).toBeNull();
   });
 });
 

@@ -11,7 +11,6 @@
       "@outpost/mail-composer-core": ["../packages/mail-composer-core/src/index.ts"],
       "@outpost/mail-composer-core/*": ["../packages/mail-composer-core/src/*"],
       "@outpost/tasks-quick-add": ["../packages/tasks-quick-add/src/index.ts"],
-      "@outpost/tasks-quick-add/*": ["../packages/tasks-quick-add/src/*"],
       "@tanstack/react-query": ["./node_modules/@tanstack/react-query"],
       "@tiptap/core": ["./node_modules/@tiptap/core"],
       "@tiptap/pm/*": ["./node_modules/@tiptap/pm/*"],
