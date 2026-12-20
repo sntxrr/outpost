@@ -84,6 +84,7 @@ import {
   registerBackgroundMailSendTask,
   registerCalendarReplayRules,
   registerMailReplayRules,
+  registerTaskReplayRules,
   setActiveBackgroundMailSendProvider,
   unregisterBackgroundMailSendTask,
   type BackgroundMailSendTaskAdapter,
@@ -1698,6 +1699,7 @@ export function RootProviders({
     let wave2StagingStore: DurableWave2StagingStore | null = null;
     let unregisterMailRules: (() => void) | null = null;
     let unregisterCalendarRules: (() => void) | null = null;
+    let unregisterTaskRules: (() => void) | null = null;
     let detachWaitingReminder: (() => void) | null = null;
     let waitingReminder: WaitingMailReminderController | null = null;
     let persistenceHandle: QueryCachePersistenceHandle | null = null;
@@ -1820,6 +1822,10 @@ export function RootProviders({
         },
         getAppState: () => foregroundLifecycleSource.getState(),
       });
+      unregisterTaskRules = registerTaskReplayRules(queueRegistry, {
+        stagingStore: wave2StagingStore,
+        durableStore: storage.durable,
+      });
 
       const notificationsAdapter =
         cfg?.notificationsAdapter ?? createExpoNotificationsAdapter();
@@ -1927,6 +1933,8 @@ export function RootProviders({
         setActiveBackgroundMailSendProvider(null);
         detachWaitingReminder?.();
         detachWaitingReminder = null;
+        unregisterTaskRules?.();
+        unregisterTaskRules = null;
         unregisterCalendarRules?.();
         unregisterCalendarRules = null;
         unregisterMailRules?.();
