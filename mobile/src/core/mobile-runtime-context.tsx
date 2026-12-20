@@ -10,7 +10,11 @@ import type {
   PendingChangesRegistry,
   WaitingMailReminderController,
 } from '../queue';
-import type { DurableMailStagingStore, MobileStorage } from '../storage';
+import type {
+  DurableMailStagingStore,
+  DurableWave2StagingStore,
+  MobileStorage,
+} from '../storage';
 import type { MobileSyncEngine } from '../sync';
 
 export interface MobileUserProfile {
@@ -31,6 +35,7 @@ export interface MobileRuntimeContextValue {
   readonly signOutController: AuthSignOutController | null;
   readonly storage: MobileStorage | null;
   readonly mailStagingStore?: DurableMailStagingStore | null;
+  readonly wave2StagingStore?: DurableWave2StagingStore | null;
   readonly syncEngine: MobileSyncEngine | null;
   readonly queueEngine: PendingChangesEngine | null;
   readonly queueRegistry: PendingChangesRegistry | null;
