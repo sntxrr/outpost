@@ -44,6 +44,7 @@ export interface TasksArchiveViewProps {
   readonly hasMore?: boolean;
   readonly isLoadingMore?: boolean;
   readonly busy?: boolean;
+  readonly pendingTaskIds?: ReadonlySet<string>;
   readonly errorMessage?: string | null;
   readonly refreshControl?: React.ReactElement<RefreshControlProps> | React.ReactElement;
   readonly onRetry?: () => void;
@@ -69,6 +70,7 @@ export const TasksArchiveView = memo(function TasksArchiveView({
   hasMore = false,
   isLoadingMore = false,
   busy = false,
+  pendingTaskIds,
   errorMessage = null,
   refreshControl,
   onRetry,
@@ -204,18 +206,18 @@ export const TasksArchiveView = memo(function TasksArchiveView({
 
           <Pressable
             testID={`tasks-unarchive-${item.id}`}
-            disabled={busy}
+            disabled={busy || Boolean(pendingTaskIds?.has(item.id))}
             onPress={() => void onUnarchive(item)}
             accessibilityRole="button"
             accessibilityLabel={`Unarchive ${item.title}`}
-            accessibilityState={{ disabled: busy }}
+            accessibilityState={{ disabled: busy || Boolean(pendingTaskIds?.has(item.id)) }}
             style={({ pressed }) => [
               styles.actionButton,
               {
                 borderRadius: effectiveSurface === 'flat' ? radii.xs : radii.sm,
                 borderColor: colors.borderHairline,
                 backgroundColor: pressed ? colors.bgHover : colors.bgSubtle,
-                opacity: busy ? 0.5 : 1,
+                opacity: busy || pendingTaskIds?.has(item.id) ? 0.5 : 1,
               },
             ]}
           >
@@ -244,6 +246,7 @@ export const TasksArchiveView = memo(function TasksArchiveView({
       metrics.itemRadius,
       onSelectTask,
       onUnarchive,
+      pendingTaskIds,
       radii.sm,
       radii.xs,
       spacing.lg,
@@ -371,6 +374,7 @@ export interface TasksTrashViewProps {
   readonly isLoadingMore?: boolean;
   readonly isOffline?: boolean;
   readonly busy?: boolean;
+  readonly pendingTaskIds?: ReadonlySet<string>;
   readonly errorMessage?: string | null;
   readonly refreshControl?: React.ReactElement<RefreshControlProps> | React.ReactElement;
   readonly onRetry?: () => void;
@@ -403,6 +407,7 @@ export const TasksTrashView = memo(function TasksTrashView({
   isLoadingMore = false,
   isOffline = false,
   busy = false,
+  pendingTaskIds,
   errorMessage = null,
   refreshControl,
   onRetry,
@@ -445,6 +450,7 @@ export const TasksTrashView = memo(function TasksTrashView({
         dateTimePrefs,
       );
       const subCount = item.subtasks?.length ?? 0;
+      const rowActionsDisabled = actionsDisabled || Boolean(pendingTaskIds?.has(item.id));
 
       return (
         <View
@@ -504,18 +510,18 @@ export const TasksTrashView = memo(function TasksTrashView({
           <View style={styles.trashActionsRow}>
             <Pressable
               testID={`tasks-trash-restore-${item.id}`}
-              disabled={actionsDisabled}
+              disabled={rowActionsDisabled}
               onPress={() => void onRestore(item)}
               accessibilityRole="button"
               accessibilityLabel={`Restore ${item.title}`}
-              accessibilityState={{ disabled: actionsDisabled }}
+              accessibilityState={{ disabled: rowActionsDisabled }}
               style={({ pressed }) => [
                 styles.actionButton,
                 {
                   borderRadius: effectiveSurface === 'flat' ? radii.xs : radii.sm,
                   borderColor: colors.borderHairline,
                   backgroundColor: pressed ? colors.bgHover : colors.bgSubtle,
-                  opacity: actionsDisabled ? 0.45 : 1,
+                  opacity: rowActionsDisabled ? 0.45 : 1,
                 },
               ]}
             >
@@ -525,18 +531,18 @@ export const TasksTrashView = memo(function TasksTrashView({
 
             <Pressable
               testID={`tasks-trash-delete-forever-${item.id}`}
-              disabled={actionsDisabled}
+              disabled={rowActionsDisabled}
               onPress={() => setConfirmState({ kind: 'item', task: item })}
               accessibilityRole="button"
               accessibilityLabel={`Delete ${item.title} permanently`}
-              accessibilityState={{ disabled: actionsDisabled }}
+              accessibilityState={{ disabled: rowActionsDisabled }}
               style={({ pressed }) => [
                 styles.actionButton,
                 {
                   borderRadius: effectiveSurface === 'flat' ? radii.xs : radii.sm,
                   borderColor: colors.statusErr,
                   backgroundColor: pressed ? colors.bgHover : 'transparent',
-                  opacity: actionsDisabled ? 0.45 : 1,
+                  opacity: rowActionsDisabled ? 0.45 : 1,
                 },
               ]}
             >
@@ -568,6 +574,7 @@ export const TasksTrashView = memo(function TasksTrashView({
       metrics.itemGap,
       metrics.itemRadius,
       onRestore,
+      pendingTaskIds,
       radii.sm,
       radii.xs,
       spacing.lg,

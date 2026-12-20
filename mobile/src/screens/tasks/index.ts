@@ -36,6 +36,7 @@ export {
   executeTaskSnooze,
   executeTaskUnarchive,
   executeTaskUncomplete,
+  executeUndoOfflineTaskDelete,
   fetchPagedTasksPage,
   fetchTaskCounts,
   fetchTaskPreferences,

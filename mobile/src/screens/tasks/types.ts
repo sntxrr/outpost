@@ -385,9 +385,31 @@ export function formatIsoTimestampDay(
   return formatTaskShortDate(day, today, dateTimePrefs);
 }
 
+function tagsMatchAnySelected(
+  tags: readonly string[] | null | undefined,
+  normalizedSelected: readonly string[],
+): boolean {
+  if (!tags || tags.length === 0) {
+    return false;
+  }
+  for (const rawTaskTag of tags) {
+    const taskTag = normalizeTag(rawTaskTag);
+    if (!taskTag) {
+      continue;
+    }
+    for (const wanted of normalizedSelected) {
+      if (taskTag === wanted || taskTag.startsWith(`${wanted}/`)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 /**
  * Multi-select OR tag filter supporting nested descendants (`work` matches `work`
- * and `work/q4`), matching server `GET /api/v1/tasks?tag=...` semantics.
+ * and `work/q4`) across both the task itself and any nested subtasks, matching
+ * server `GET /api/v1/tasks?tag=...` semantics (`internal/tasks/list.go`).
  */
 export function filterTasksByTagsOr(
   tasks: readonly TaskResource[],
@@ -404,19 +426,12 @@ export function filterTasksByTagsOr(
     return tasks;
   }
   return tasks.filter((task) => {
-    const taskTags = task.tags ?? [];
-    if (taskTags.length === 0) {
-      return false;
+    if (tagsMatchAnySelected(task.tags, normalizedSelected)) {
+      return true;
     }
-    for (const rawTaskTag of taskTags) {
-      const taskTag = normalizeTag(rawTaskTag);
-      if (!taskTag) {
-        continue;
-      }
-      for (const wanted of normalizedSelected) {
-        if (taskTag === wanted || taskTag.startsWith(`${wanted}/`)) {
-          return true;
-        }
+    for (const subtask of task.subtasks ?? []) {
+      if (tagsMatchAnySelected(subtask.tags, normalizedSelected)) {
+        return true;
       }
     }
     return false;
@@ -795,7 +810,11 @@ export function groupArchivedTasksByMonth(
     }
   }
   return [...buckets.entries()]
-    .sort(([a], [b]) => b.localeCompare(a))
+    .sort(([a], [b]) => {
+      if (a === 'unknown' && b !== 'unknown') return 1;
+      if (b === 'unknown' && a !== 'unknown') return -1;
+      return b.localeCompare(a);
+    })
     .map(([key, grouped]) => ({
       key,
       label: formatArchiveMonthLabel(key),

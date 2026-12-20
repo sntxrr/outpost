@@ -15,7 +15,7 @@ import {
   type UseInfiniteQueryResult,
   type UseQueryResult,
 } from '@tanstack/react-query';
-import { useEffect, useMemo, useState, useSyncExternalStore } from 'react';
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { AppState } from 'react-native';
 
 import {
@@ -399,6 +399,7 @@ export function useLocalToday(
   const [today, setToday] = useState(() =>
     todayDateKeyInTimeZone(timeZone, getNow ? getNow() : new Date()),
   );
+  const todayRef = useRef(today);
 
   useEffect(() => {
     const syncToday = () => {
@@ -406,13 +407,11 @@ export function useLocalToday(
         timeZone,
         getNow ? getNow() : new Date(),
       );
-      setToday((prev) => {
-        if (prev !== nextToday) {
-          void queryClient.invalidateQueries({ queryKey: TASKS_QUERY_KEYS.root });
-          return nextToday;
-        }
-        return prev;
-      });
+      if (nextToday !== todayRef.current) {
+        todayRef.current = nextToday;
+        setToday(nextToday);
+        void queryClient.invalidateQueries({ queryKey: TASKS_QUERY_KEYS.root });
+      }
     };
 
     syncToday();
@@ -427,6 +426,9 @@ export function useLocalToday(
         syncToday();
         schedule();
       }, delay);
+      if (typeof timer === 'object' && timer !== null && 'unref' in timer) {
+        (timer as { unref?: () => void }).unref?.();
+      }
     };
     schedule();
 
@@ -641,6 +643,7 @@ export async function executeTaskUncomplete(
   input: TaskMutationRuntimeDeps & {
     readonly task: TaskResource;
     readonly restoreSubtaskIds?: readonly string[];
+    readonly expectedCompletionCount?: number;
     readonly timezone: string;
   },
 ): Promise<TaskMutationOutcome<TaskResource>> {
@@ -651,6 +654,7 @@ export async function executeTaskUncomplete(
     isOffline,
     task,
     restoreSubtaskIds,
+    expectedCompletionCount,
     timezone,
     queryClient,
   } = input;
@@ -671,7 +675,7 @@ export async function executeTaskUncomplete(
       serverTaskId: task.id,
       ifMatch: task.etag ?? null,
       restoreSubtaskIds,
-      expectedCompletionCount: task.completion_count,
+      expectedCompletionCount: expectedCompletionCount ?? task.completion_count,
       timezone,
       displayLabel: `Reopen "${task.title}"`,
     });
@@ -775,6 +779,7 @@ export async function executeTaskSnooze(
       await apiClient.POST('/api/v1/tasks/{id}/snooze', {
         params: {
           path: { id: task.id },
+          query: { timezone },
           header: {
             'Idempotency-Key': newIdempotencyKey(),
             ...(task.etag ? { 'If-Match': task.etag } : {}),
@@ -1177,12 +1182,53 @@ export async function executeTaskShowNow(
   }
 }
 
+/**
+ * Cancels a queued offline Task delete (`PendingChangesEngine.discardItem`)
+ * when the user taps Undo before replay begins, and re-inserts the task into
+ * cached list queries so it reappears immediately.
+ */
+export async function executeUndoOfflineTaskDelete(input: {
+  readonly queueEngine: PendingChangesEngine | null | undefined;
+  readonly recordId: string;
+  readonly task: TaskResource;
+  readonly queryClient: QueryClient;
+}): Promise<TaskMutationOutcome<void>> {
+  const { queueEngine, recordId, task, queryClient } = input;
+  if (!queueEngine) {
+    return { status: 'error', message: 'Offline queue is unavailable.' };
+  }
+  const snap = await queueEngine.refreshSnapshot();
+  const pending = snap.items.find((item) => item.id === recordId);
+  if (!pending) {
+    return { status: 'error', message: 'Delete was already synced.' };
+  }
+  if (pending.status === 'in_flight') {
+    return { status: 'error', message: 'Delete is currently syncing.' };
+  }
+  await queueEngine.discardItem(recordId);
+  queryClient.setQueriesData<readonly TaskResource[]>(
+    { queryKey: ['tasks', 'list'] },
+    (prev) => {
+      if (!prev) {
+        return prev;
+      }
+      if (prev.some((item) => item.id === task.id)) {
+        return prev;
+      }
+      return [task, ...prev];
+    },
+  );
+  return { status: 'sent' };
+}
+
 export async function executeTaskRestore(
   input: Omit<TaskMutationRuntimeDeps, 'queueEngine' | 'stagingStore'> & {
     readonly task: TaskResource;
+    /** Omit `If-Match` when undoing a fresh soft-delete whose 204 bumped server ETag. */
+    readonly skipIfMatch?: boolean;
   },
 ): Promise<TaskMutationOutcome<TaskResource>> {
-  const { apiClient, isOffline, task, queryClient } = input;
+  const { apiClient, isOffline, task, skipIfMatch = false, queryClient } = input;
   if (isOffline) {
     return {
       status: 'offline_blocked',
@@ -1200,7 +1246,7 @@ export async function executeTaskRestore(
           path: { id: task.id },
           header: {
             'Idempotency-Key': newIdempotencyKey(),
-            ...(task.etag ? { 'If-Match': task.etag } : {}),
+            ...(!skipIfMatch && task.etag ? { 'If-Match': task.etag } : {}),
           },
         },
       }),

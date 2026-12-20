@@ -12,7 +12,7 @@ import {
   Undo2,
   X,
 } from 'lucide-react-native';
-import React, { memo, useCallback, useContext, useMemo, useState } from 'react';
+import React, { memo, useCallback, useContext, useEffect, useMemo, useState } from 'react';
 import {
   ActivityIndicator,
   FlatList,
@@ -75,6 +75,7 @@ import {
   executeTaskSnooze,
   executeTaskUnarchive,
   executeTaskUncomplete,
+  executeUndoOfflineTaskDelete,
   useLocalToday,
   usePagedTasksQuery,
   useTaskCountsQuery,
@@ -156,18 +157,22 @@ type BannerState =
       readonly kind: 'complete_undo';
       readonly task: TaskResource;
       readonly restoreSubtaskIds?: readonly string[];
+      readonly expectedCompletionCount?: number;
       readonly queued: boolean;
     }
   | {
       readonly kind: 'delete_undo';
       readonly task: TaskResource;
       readonly queued: boolean;
+      readonly queuedRecordId?: string;
     }
   | {
       readonly kind: 'notice';
       readonly message: string;
       readonly isError?: boolean;
     };
+
+const BANNER_AUTO_DISMISS_MS = 6000;
 
 const VIEW_TITLES: Readonly<Record<TasksNavView, string>> = {
   all: 'All Tasks',
@@ -440,7 +445,49 @@ function TasksScreenInner({
   const [snoozeTarget, setSnoozeTarget] = useState<TaskResource | null>(null);
   const [customSnoozePickerOpen, setCustomSnoozePickerOpen] = useState(false);
   const [banner, setBanner] = useState<BannerState | null>(null);
-  const [mutationBusy, setMutationBusy] = useState(false);
+  const [pendingTaskIds, setPendingTaskIds] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
+  const [emptyTrashBusy, setEmptyTrashBusy] = useState(false);
+
+  const runWithTaskPending = useCallback(
+    async <T,>(taskId: string, fn: () => Promise<T>): Promise<T> => {
+      setPendingTaskIds((prev) => {
+        const next = new Set(prev);
+        next.add(taskId);
+        return next;
+      });
+      try {
+        return await fn();
+      } finally {
+        setPendingTaskIds((prev) => {
+          if (!prev.has(taskId)) {
+            return prev;
+          }
+          const next = new Set(prev);
+          next.delete(taskId);
+          return next;
+        });
+      }
+    },
+    [],
+  );
+
+  // Auto-dismiss transient feedback/undo banners cleanly with unref() so timers never leak.
+  useEffect(() => {
+    if (!banner) {
+      return;
+    }
+    const timer = setTimeout(() => {
+      setBanner((current) => (current === banner ? null : current));
+    }, BANNER_AUTO_DISMISS_MS);
+    if (typeof timer === 'object' && timer !== null && 'unref' in timer) {
+      (timer as { unref?: () => void }).unref?.();
+    }
+    return () => {
+      clearTimeout(timer);
+    };
+  }, [banner]);
 
   const { prefs: listPrefs, setPrefs: setListPrefs } = useTasksListPreferences({
     store: preferencesStore,
@@ -597,8 +644,7 @@ function TasksScreenInner({
     async (task: TaskResource) => {
       setOpenSwipeRow(null);
       const currentlyDone = isTaskEffectivelyDone(task, today);
-      setMutationBusy(true);
-      try {
+      await runWithTaskPending(task.id, async () => {
         if (currentlyDone) {
           const res = await executeTaskUncomplete({
             apiClient,
@@ -636,17 +682,26 @@ function TasksScreenInner({
             setBanner({
               kind: 'complete_undo',
               task,
+              expectedCompletionCount: (task.completion_count ?? 0) + 1,
               queued: true,
             });
           } else if (res.status === 'error') {
             setBanner({ kind: 'notice', message: res.message, isError: true });
           }
         }
-      } finally {
-        setMutationBusy(false);
-      }
+      });
     },
-    [apiClient, explicitNow, isOffline, queryClient, queueEngine, stagingStore, timezone, today],
+    [
+      apiClient,
+      explicitNow,
+      isOffline,
+      queryClient,
+      queueEngine,
+      runWithTaskPending,
+      stagingStore,
+      timezone,
+      today,
+    ],
   );
 
   const handleUndoBanner = useCallback(async () => {
@@ -656,36 +711,65 @@ function TasksScreenInner({
     if (banner.kind === 'complete_undo') {
       const target = banner.task;
       const restoreSubtaskIds = banner.restoreSubtaskIds;
+      const expectedCompletionCount = banner.expectedCompletionCount;
       setBanner(null);
-      const res = await executeTaskUncomplete({
-        apiClient,
-        queueEngine,
-        stagingStore,
-        isOffline,
-        task: target,
-        restoreSubtaskIds,
-        timezone,
-        queryClient,
+      await runWithTaskPending(target.id, async () => {
+        const res = await executeTaskUncomplete({
+          apiClient,
+          queueEngine,
+          stagingStore,
+          isOffline,
+          task: target,
+          restoreSubtaskIds,
+          expectedCompletionCount,
+          timezone,
+          queryClient,
+        });
+        if (res.status === 'error') {
+          setBanner({ kind: 'notice', message: res.message, isError: true });
+        }
       });
-      if (res.status === 'error') {
-        setBanner({ kind: 'notice', message: res.message, isError: true });
-      }
       return;
     }
     if (banner.kind === 'delete_undo') {
       const target = banner.task;
+      const queuedRecordId = banner.queuedRecordId;
       setBanner(null);
-      const res = await executeTaskRestore({
-        apiClient,
-        isOffline,
-        task: target,
-        queryClient,
+      await runWithTaskPending(target.id, async () => {
+        if (banner.queued && queuedRecordId) {
+          const res = await executeUndoOfflineTaskDelete({
+            queueEngine,
+            recordId: queuedRecordId,
+            task: target,
+            queryClient,
+          });
+          if (res.status === 'error') {
+            setBanner({ kind: 'notice', message: res.message, isError: true });
+          }
+          return;
+        }
+        const res = await executeTaskRestore({
+          apiClient,
+          isOffline,
+          task: target,
+          skipIfMatch: true,
+          queryClient,
+        });
+        if (res.status === 'error' || res.status === 'offline_blocked') {
+          setBanner({ kind: 'notice', message: res.message, isError: true });
+        }
       });
-      if (res.status === 'error' || res.status === 'offline_blocked') {
-        setBanner({ kind: 'notice', message: res.message, isError: true });
-      }
     }
-  }, [apiClient, banner, isOffline, queryClient, queueEngine, stagingStore, timezone]);
+  }, [
+    apiClient,
+    banner,
+    isOffline,
+    queryClient,
+    queueEngine,
+    runWithTaskPending,
+    stagingStore,
+    timezone,
+  ]);
 
   const handleOpenSnooze = useCallback((task: TaskResource) => {
     setOpenSwipeRow(null);
@@ -700,8 +784,7 @@ function TasksScreenInner({
       const target = snoozeTarget;
       setSnoozeTarget(null);
       setCustomSnoozePickerOpen(false);
-      setMutationBusy(true);
-      try {
+      await runWithTaskPending(target.id, async () => {
         const res = await executeTaskSnooze({
           apiClient,
           queueEngine,
@@ -723,18 +806,24 @@ function TasksScreenInner({
         } else if (res.status === 'error') {
           setBanner({ kind: 'notice', message: res.message, isError: true });
         }
-      } finally {
-        setMutationBusy(false);
-      }
+      });
     },
-    [apiClient, isOffline, queryClient, queueEngine, snoozeTarget, stagingStore, timezone],
+    [
+      apiClient,
+      isOffline,
+      queryClient,
+      queueEngine,
+      runWithTaskPending,
+      snoozeTarget,
+      stagingStore,
+      timezone,
+    ],
   );
 
   const handleDeleteTask = useCallback(
     async (task: TaskResource) => {
       setOpenSwipeRow(null);
-      setMutationBusy(true);
-      try {
+      await runWithTaskPending(task.id, async () => {
         const res = await executeTaskDelete({
           apiClient,
           queueEngine,
@@ -746,21 +835,27 @@ function TasksScreenInner({
         if (res.status === 'sent') {
           setBanner({ kind: 'delete_undo', task, queued: false });
         } else if (res.status === 'queued') {
-          setBanner({ kind: 'notice', message: `Queued delete · ${task.title}` });
+          if (res.record) {
+            setBanner({
+              kind: 'delete_undo',
+              task,
+              queued: true,
+              queuedRecordId: res.record.id,
+            });
+          } else {
+            setBanner({ kind: 'notice', message: `Removed draft · ${task.title}` });
+          }
         } else if (res.status === 'error') {
           setBanner({ kind: 'notice', message: res.message, isError: true });
         }
-      } finally {
-        setMutationBusy(false);
-      }
+      });
     },
-    [apiClient, isOffline, queryClient, queueEngine, stagingStore],
+    [apiClient, isOffline, queryClient, queueEngine, runWithTaskPending, stagingStore],
   );
 
   const handleShowNow = useCallback(
     async (task: TaskResource) => {
-      setMutationBusy(true);
-      try {
+      await runWithTaskPending(task.id, async () => {
         const res = await executeTaskShowNow({
           apiClient,
           queueEngine,
@@ -777,17 +872,14 @@ function TasksScreenInner({
         } else if (res.status === 'offline_blocked' || res.status === 'error') {
           setBanner({ kind: 'notice', message: res.message, isError: true });
         }
-      } finally {
-        setMutationBusy(false);
-      }
+      });
     },
-    [apiClient, isOffline, queryClient, queueEngine, stagingStore, timezone],
+    [apiClient, isOffline, queryClient, queueEngine, runWithTaskPending, stagingStore, timezone],
   );
 
   const handleUnarchive = useCallback(
     async (task: TaskResource) => {
-      setMutationBusy(true);
-      try {
+      await runWithTaskPending(task.id, async () => {
         const res = await executeTaskUnarchive({
           apiClient,
           queueEngine,
@@ -803,17 +895,14 @@ function TasksScreenInner({
         } else if (res.status === 'error') {
           setBanner({ kind: 'notice', message: res.message, isError: true });
         }
-      } finally {
-        setMutationBusy(false);
-      }
+      });
     },
-    [apiClient, isOffline, queryClient, queueEngine, stagingStore],
+    [apiClient, isOffline, queryClient, queueEngine, runWithTaskPending, stagingStore],
   );
 
   const handleRestore = useCallback(
     async (task: TaskResource) => {
-      setMutationBusy(true);
-      try {
+      await runWithTaskPending(task.id, async () => {
         const res = await executeTaskRestore({
           apiClient,
           isOffline,
@@ -825,17 +914,14 @@ function TasksScreenInner({
         } else if (res.status === 'offline_blocked' || res.status === 'error') {
           setBanner({ kind: 'notice', message: res.message, isError: true });
         }
-      } finally {
-        setMutationBusy(false);
-      }
+      });
     },
-    [apiClient, isOffline, queryClient],
+    [apiClient, isOffline, queryClient, runWithTaskPending],
   );
 
   const handlePermanentDelete = useCallback(
     async (task: TaskResource) => {
-      setMutationBusy(true);
-      try {
+      await runWithTaskPending(task.id, async () => {
         const res = await executeTaskPermanentDelete({
           apiClient,
           isOffline,
@@ -847,15 +933,13 @@ function TasksScreenInner({
         } else if (res.status === 'offline_blocked' || res.status === 'error') {
           setBanner({ kind: 'notice', message: res.message, isError: true });
         }
-      } finally {
-        setMutationBusy(false);
-      }
+      });
     },
-    [apiClient, isOffline, queryClient],
+    [apiClient, isOffline, queryClient, runWithTaskPending],
   );
 
   const handleEmptyTrash = useCallback(async () => {
-    setMutationBusy(true);
+    setEmptyTrashBusy(true);
     try {
       const res = await executeEmptyTaskTrash({
         apiClient,
@@ -868,7 +952,7 @@ function TasksScreenInner({
         setBanner({ kind: 'notice', message: res.message, isError: true });
       }
     } finally {
-      setMutationBusy(false);
+      setEmptyTrashBusy(false);
     }
   }, [apiClient, isOffline, queryClient]);
 
@@ -1159,6 +1243,7 @@ function TasksScreenInner({
           : undefined;
       const rowOpenSide =
         openSwipeRow?.taskId === item.id ? openSwipeRow.side : null;
+      const isRowPending = pendingTaskIds.has(item.id);
 
       return (
         <TaskListRow
@@ -1168,7 +1253,7 @@ function TasksScreenInner({
           dateTimePrefs={dateTimePrefs}
           stageName={showStagePill}
           isLast={isLast}
-          disabled={mutationBusy}
+          disabled={isRowPending}
           openSwipeSide={rowOpenSide}
           onOpenSwipeSideChange={(nextSide) => {
             if (nextSide) {
@@ -1185,7 +1270,7 @@ function TasksScreenInner({
             activeView === 'upcoming' ? (
               <Pressable
                 testID={`tasks-show-now-${item.id}`}
-                disabled={mutationBusy}
+                disabled={isRowPending}
                 onPress={(event) => {
                   event.stopPropagation();
                   void handleShowNow(item);
@@ -1224,9 +1309,9 @@ function TasksScreenInner({
       handleShowNow,
       handleToggleComplete,
       listPrefs.groupBy,
-      mutationBusy,
       onSelectTask,
       openSwipeRow,
+      pendingTaskIds,
       radii.sm,
       radii.xs,
       stageMetaById,
@@ -1342,7 +1427,6 @@ function TasksScreenInner({
         styles.root,
         {
           backgroundColor: colors.bgChrome,
-          paddingRight: layout.isPhone && layout.isCompactLandscape ? insets.right : 0,
         },
       ]}
     >
@@ -1418,7 +1502,7 @@ function TasksScreenInner({
                 isLoading={archiveQuery.isLoading}
                 hasMore={Boolean(archiveQuery.hasNextPage)}
                 isLoadingMore={archiveQuery.isFetchingNextPage}
-                busy={mutationBusy}
+                pendingTaskIds={pendingTaskIds}
                 errorMessage={archiveQuery.error?.message ?? null}
                 refreshControl={refreshControl}
                 onRetry={() => void archiveQuery.refetch()}
@@ -1436,7 +1520,8 @@ function TasksScreenInner({
                 hasMore={Boolean(trashQuery.hasNextPage)}
                 isLoadingMore={trashQuery.isFetchingNextPage}
                 isOffline={isOffline}
-                busy={mutationBusy}
+                busy={emptyTrashBusy}
+                pendingTaskIds={pendingTaskIds}
                 errorMessage={trashQuery.error?.message ?? null}
                 refreshControl={refreshControl}
                 onRetry={() => void trashQuery.refetch()}
@@ -1555,7 +1640,7 @@ function TasksScreenInner({
                   {banner.kind === 'complete_undo'
                     ? `${banner.queued ? 'Queued complete' : 'Completed'} · ${banner.task.title}`
                     : banner.kind === 'delete_undo'
-                      ? `Moved to Trash · ${banner.task.title}`
+                      ? `${banner.queued ? 'Queued delete' : 'Moved to Trash'} · ${banner.task.title}`
                       : banner.message}
                 </Text>
 

@@ -496,9 +496,29 @@ describe('Tasks Slice 1: domain helpers, live queries, FTS5 hydration, prefs per
     expect(stageSections[1]?.collapsible).toBe(true);
     expect(stageSections[0]?.data.map((t) => t.id)).toEqual(['tsk_overdue', 'tsk_today_open']);
 
-    // OR multi-select tag filter with nested descendant support.
-    const orFiltered = filterTasksByTagsOr([overdueTask, todayOpen, todayDone], ['finance', 'work']);
-    expect(orFiltered.map((t) => t.id)).toEqual(['tsk_overdue', 'tsk_today_open']);
+    // OR multi-select tag filter with nested descendant support AND matching subtask tags.
+    const parentWithUrgentSubtask = makeTask({
+      id: 'tsk_parent_subtag',
+      title: 'Parent without direct tag',
+      tags: [],
+      subtasks: [
+        makeTask({
+          id: 'sub_urgent',
+          parent_id: 'tsk_parent_subtag',
+          title: 'Urgent child',
+          tags: ['urgent'],
+        }),
+      ],
+    });
+    const orFiltered = filterTasksByTagsOr(
+      [overdueTask, todayOpen, todayDone, parentWithUrgentSubtask],
+      ['finance', 'work', 'urgent'],
+    );
+    expect(orFiltered.map((t) => t.id)).toEqual([
+      'tsk_overdue',
+      'tsk_today_open',
+      'tsk_parent_subtag',
+    ]);
 
     // Upcoming grouping: both future start_date and returning recurring task.
     const upcomingStart = makeTask({
@@ -516,7 +536,7 @@ describe('Tasks Slice 1: domain helpers, live queries, FTS5 hydration, prefs per
     const upSections = buildUpcomingSections([upcomingStart, upcomingRecurring], today);
     expect(upSections.map((s) => s.key)).toEqual(['2026-12-21', '2026-12-23']);
 
-    // Archive grouped by month (newest month first).
+    // Archive grouped by month (newest month first, with invalid/unknown dates sorted last).
     const decArchived = makeTask({
       id: 'tsk_a1',
       completed_at: '2026-12-15T10:00:00Z',
@@ -527,8 +547,14 @@ describe('Tasks Slice 1: domain helpers, live queries, FTS5 hydration, prefs per
       completed_at: '2026-11-10T10:00:00Z',
       archived_at: '2026-11-11T10:00:00Z',
     });
-    const archGroups = groupArchivedTasksByMonth([novArchived, decArchived], 'UTC');
-    expect(archGroups.map((g) => g.key)).toEqual(['2026-12', '2026-11']);
+    const unknownArchived = makeTask({
+      id: 'tsk_a3',
+      completed_at: undefined,
+      archived_at: undefined,
+      updated_at: 'not-a-date',
+    });
+    const archGroups = groupArchivedTasksByMonth([unknownArchived, novArchived, decArchived], 'UTC');
+    expect(archGroups.map((g) => g.key)).toEqual(['2026-12', '2026-11', 'unknown']);
 
     // Snooze presets include Later today (at 10am), Tomorrow, Next week (Monday).
     const presets = buildTaskSnoozePresets({
@@ -980,7 +1006,17 @@ function createMockTasksApi(opts: MockTasksServerOptions = {}) {
     throw new Error(`Unexpected GET ${route}`);
   });
 
-  const postMock = jest.fn(async (route: string, req?: { params?: { path?: { id?: string } }; body?: Record<string, unknown> }) => {
+  const postMock = jest.fn(async (
+    route: string,
+    req?: {
+      params?: {
+        path?: { id?: string };
+        query?: Record<string, unknown>;
+        header?: Record<string, string>;
+      };
+      body?: Record<string, unknown>;
+    },
+  ) => {
     calls.push({ method: 'POST', route, params: req?.params, body: req?.body });
     const id = req?.params?.path?.id ?? '';
     const existing =
@@ -1023,6 +1059,17 @@ function createMockTasksApi(opts: MockTasksServerOptions = {}) {
       return okResponse({ ...existing, archived_at: undefined });
     }
     if (route === '/api/v1/tasks/{id}/restore') {
+      // Simulate real server behavior: a stale pre-delete If-Match ETag is rejected with 412!
+      if (req?.params?.header?.['If-Match'] && req.params.header['If-Match'] === existing.etag && existing.deleted_at === undefined) {
+        return {
+          data: undefined,
+          error: { title: 'Precondition Failed', status: 412 },
+          response: new Response(JSON.stringify({ title: 'Precondition Failed', status: 412 }), {
+            status: 412,
+            headers: { 'Content-Type': 'application/json' },
+          }),
+        };
+      }
       return okResponse({ ...existing, deleted_at: undefined });
     }
     if (route === '/api/v1/tasks/trash/empty') {
@@ -1262,11 +1309,16 @@ describe('Tasks Slice 5: Full TasksScreen integration, views, swipes, offline, m
     await waitFor(() => {
       expect(mockApi.postMock).toHaveBeenCalledWith(
         '/api/v1/tasks/{id}/snooze',
-        expect.objectContaining({ body: { due_date: '2026-12-21' } }),
+        expect.objectContaining({
+          params: expect.objectContaining({
+            query: { timezone: 'UTC' },
+          }),
+          body: { due_date: '2026-12-21' },
+        }),
       );
     });
 
-    // Swipe left -> Delete calls DELETE /api/v1/tasks/{id}.
+    // Swipe left -> Delete calls DELETE /api/v1/tasks/{id} -> Undo restores WITHOUT stale pre-delete If-Match!
     await simulatePan('task-row-pan-tsk_1', {
       beginX: 300,
       updates: [{ translationX: -120, velocityX: -300 }],
@@ -1278,7 +1330,20 @@ describe('Tasks Slice 5: Full TasksScreen integration, views, swipes, offline, m
         '/api/v1/tasks/{id}',
         expect.anything(),
       );
+      expect(screen.getByTestId('tasks-undo-banner')).toBeTruthy();
     });
+    await fireEvent.press(screen.getByTestId('tasks-undo-button'));
+    await waitFor(() => {
+      expect(mockApi.postMock).toHaveBeenCalledWith(
+        '/api/v1/tasks/{id}/restore',
+        expect.anything(),
+      );
+    });
+    const restoreCall = mockApi.calls.find(
+      (c) => c.method === 'POST' && c.route === '/api/v1/tasks/{id}/restore',
+    );
+    const restoreHeaders = (restoreCall?.params as { header?: Record<string, string> } | undefined)?.header;
+    expect(restoreHeaders?.['If-Match']).toBeUndefined();
 
     // Change Group by -> Priority and Sort by -> Due date; verify persisted per device.
     await fireEvent.press(screen.getByTestId('tasks-toolbar-group-trigger'));
@@ -1442,6 +1507,8 @@ describe('Tasks Slice 5: Full TasksScreen integration, views, swipes, offline, m
       ref: 'T-20',
       title: 'Offline swipe task',
       due_date: '2026-12-20',
+      has_recurrence: true,
+      completion_count: 3,
       etag: '"off-etag-1"',
     });
     const queryClient = new QueryClient({
@@ -1491,12 +1558,36 @@ describe('Tasks Slice 5: Full TasksScreen integration, views, swipes, offline, m
     });
     await fireEvent.press(screen.getByTestId('tasks-snooze-preset-tomorrow'));
 
+    // Swipe left -> Delete while offline -> Undo discards the queued delete and restores the row!
+    await simulatePan('task-row-pan-tsk_off_ui', {
+      beginX: 300,
+      updates: [{ translationX: -120, velocityX: -300 }],
+      end: { translationX: -120, velocityX: -300 },
+    });
+    await fireEvent.press(screen.getByTestId('task-swipe-delete-tsk_off_ui'));
+    await waitFor(() => {
+      expect(screen.getByTestId('tasks-undo-banner')).toBeTruthy();
+      expect(screen.queryByTestId('task-list-row-tsk_off_ui')).toBeNull();
+    });
+    await fireEvent.press(screen.getByTestId('tasks-undo-button'));
+    await waitFor(() => {
+      expect(screen.getByTestId('task-list-row-tsk_off_ui')).toBeTruthy();
+    });
+
     const snap = await queueEngine.refreshSnapshot();
     expect(snap.items.map((item) => item.action)).toEqual([
       TASK_PENDING_ACTIONS.TASK_COMPLETE,
       TASK_PENDING_ACTIONS.TASK_UNCOMPLETE,
       TASK_PENDING_ACTIONS.TASK_SNOOZE,
     ]);
+    // Verify offline recurring complete Undo carried post-completion count (3 + 1 = 4).
+    const uncompleteRecord = snap.items.find(
+      (item) => item.action === TASK_PENDING_ACTIONS.TASK_UNCOMPLETE,
+    );
+    expect(
+      (uncompleteRecord?.payload as { expectedCompletionCount?: number } | undefined)
+        ?.expectedCompletionCount,
+    ).toBe(4);
   });
 
   it('renders concrete per-style visual diffs across all 3 tablet Surface styles and single Phone look in Light & Dark modes, and honors renderBoardView seam', async () => {
@@ -1590,6 +1681,10 @@ describe('Tasks Slice 5: Full TasksScreen integration, views, swipes, offline, m
       const phoneRow = StyleSheet.flatten(
         screen.getByTestId('task-list-row-tsk_surf').props.style,
       );
+      const phoneRoot = StyleSheet.flatten(
+        screen.getByTestId('tasks-screen').props.style,
+      );
+      expect(phoneRoot.paddingRight).toBeUndefined();
       expect(phoneSurface.margin).toBe(0);
       expect(phoneSurface.borderRadius).toBe(0);
       expect(phoneRow.borderRadius).toBe(0);
