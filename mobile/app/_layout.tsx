@@ -43,7 +43,23 @@ function RootNavigator({ fontsReady }: { readonly fontsReady: boolean }) {
       </>
     );
   }
-  const isDevGate2Harness = __DEV__ && pathname === '/dev-composer-gate2';
+  // Dev-only Gate 1 Markdown editor verification harness bypasses AuthGate so
+  // simulator/emulator checks can run without a signed-in Instance.
+  if (__DEV__ && process.env.EXPO_PUBLIC_GATE1_MARKDOWN_HARNESS === '1') {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const { Gate1MarkdownHarness } = require('../src/markdown-editor/Gate1MarkdownHarness') as {
+      Gate1MarkdownHarness: React.ComponentType<{ readonly autoVerify?: boolean }>;
+    };
+    return (
+      <>
+        <StatusBar style={theme.colorMode === 'dark' ? 'light' : 'dark'} />
+        <Gate1MarkdownHarness autoVerify />
+      </>
+    );
+  }
+  const isDevHarnessRoute =
+    __DEV__ &&
+    (pathname === '/dev-composer-gate2' || pathname === '/dev-markdown-gate1');
 
   const stack = (
     <Stack
@@ -56,13 +72,14 @@ function RootNavigator({ fontsReady }: { readonly fontsReady: boolean }) {
       <Stack.Screen name="(tabs)" />
       <Stack.Screen name="sign-in" />
       {__DEV__ ? <Stack.Screen name="dev-composer-gate2" /> : null}
+      {__DEV__ ? <Stack.Screen name="dev-markdown-gate1" /> : null}
     </Stack>
   );
 
   return (
     <>
       <StatusBar style={theme.colorMode === 'dark' ? 'light' : 'dark'} />
-      {isDevGate2Harness ? stack : <AuthGate>{stack}</AuthGate>}
+      {isDevHarnessRoute ? stack : <AuthGate>{stack}</AuthGate>}
     </>
   );
 }
