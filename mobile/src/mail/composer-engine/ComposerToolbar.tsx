@@ -11,18 +11,13 @@ import {
   Check,
   ChevronDown,
   Code,
-  Ellipsis,
-  Heading,
   ImagePlus,
   Italic,
   Link2,
-  List,
   ListIndentDecrease,
   ListIndentIncrease,
-  ListOrdered,
   Paperclip,
   PenLine,
-  Quote,
   Strikethrough,
   Trash2,
   Underline,
@@ -57,73 +52,67 @@ import type {
 export const COMPOSER_TOOLBAR_HEIGHT = 44;
 export const COMPOSER_TOOLBAR_COMPACT_HEIGHT = 40;
 
-interface FormatControlDef {
+interface TextStyleChoiceDef {
+  readonly key: string;
+  readonly command: ComposerFormatCommand;
+  readonly label: string;
+  readonly active: (state: ComposerToolbarState) => boolean;
+}
+
+interface InlineStyleChoiceDef {
+  readonly key: string;
   readonly command: ComposerFormatCommand;
   readonly label: string;
   readonly icon: LucideIcon;
-  readonly isActive: (state: ComposerToolbarState) => boolean;
-  readonly isDisabled?: (state: ComposerToolbarState) => boolean;
+  readonly active: (state: ComposerToolbarState) => boolean;
 }
 
-interface HeadingChoiceDef {
-  readonly level: 0 | 1 | 2 | 3 | 4;
-  readonly command: ComposerFormatCommand;
-  readonly label: string;
-  readonly shortLabel: string;
+function isBodyBlockState(state: ComposerToolbarState): boolean {
+  return (
+    state.headingLevel === 0 &&
+    !state.bulletList &&
+    !state.orderedList &&
+    !state.blockquote &&
+    !state.codeBlock
+  );
 }
 
-const HEADING_CHOICES: readonly HeadingChoiceDef[] = [
-  { level: 0, command: 'paragraph', label: 'Normal', shortLabel: 'Normal' },
-  { level: 1, command: 'heading1', label: 'Heading 1', shortLabel: 'H1' },
-  { level: 2, command: 'heading2', label: 'Heading 2', shortLabel: 'H2' },
-  { level: 3, command: 'heading3', label: 'Heading 3', shortLabel: 'H3' },
-  { level: 4, command: 'heading4', label: 'Heading 4', shortLabel: 'H4' },
+const TEXT_STYLE_CHOICES: readonly TextStyleChoiceDef[] = [
+  { key: 'title', command: 'heading1', label: 'Title', active: (s) => s.headingLevel === 1 },
+  { key: 'heading', command: 'heading2', label: 'Heading', active: (s) => s.headingLevel === 2 },
+  {
+    key: 'subheading',
+    command: 'heading3',
+    label: 'Subheading',
+    active: (s) => s.headingLevel === 3,
+  },
+  { key: 'body', command: 'paragraph', label: 'Body', active: isBodyBlockState },
+  { key: 'bullets', command: 'bulletList', label: 'Bullets', active: (s) => s.bulletList },
+  { key: 'numbered', command: 'orderedList', label: 'Numbered', active: (s) => s.orderedList },
+  { key: 'quote', command: 'blockquote', label: 'Quote', active: (s) => s.blockquote },
 ] as const;
 
-const MORE_FORMAT_CONTROLS: readonly FormatControlDef[] = [
+const INLINE_TEXT_STYLE_CHOICES: readonly InlineStyleChoiceDef[] = [
   {
+    key: 'underline',
     command: 'underline',
     label: 'Underline',
     icon: Underline,
-    isActive: (state) => state.underline,
+    active: (s) => s.underline,
   },
   {
+    key: 'strike',
     command: 'strike',
-    label: 'Strike',
+    label: 'Strikethrough',
     icon: Strikethrough,
-    isActive: (state) => state.strike,
+    active: (s) => s.strike,
   },
   {
-    command: 'orderedList',
-    label: 'Numbered',
-    icon: ListOrdered,
-    isActive: (state) => state.orderedList,
-  },
-  {
-    command: 'indent',
-    label: 'Indent',
-    icon: ListIndentIncrease,
-    isActive: () => false,
-    isDisabled: (state) => !state.canIndent,
-  },
-  {
-    command: 'outdent',
-    label: 'Outdent',
-    icon: ListIndentDecrease,
-    isActive: () => false,
-    isDisabled: (state) => !state.canOutdent,
-  },
-  {
-    command: 'blockquote',
-    label: 'Quote',
-    icon: Quote,
-    isActive: (state) => state.blockquote,
-  },
-  {
+    key: 'code',
     command: 'code',
     label: 'Code',
     icon: Code,
-    isActive: (state) => state.code,
+    active: (s) => s.code,
   },
 ] as const;
 
@@ -148,6 +137,9 @@ export interface ComposerToolbarProps {
  * Native React Native `<KeyboardStickyView>` formatting & inline-image resize
  * toolbar driving Tiptap inside `ComposeEditorDom` via `useDOMImperativeHandle`.
  *
+ * - Mirrors `MarkdownFormattingBar`'s single-stage layout with a unified `Aa`
+ *   Text Style popup (Title, Heading, Subheading, Body, Bullets, Numbered,
+ *   Quote, Underline, Strike, Code) and pinned Dismiss keyboard control.
  * - Keeps WebView focus steady via non-TextInput `<Pressable>` buttons and
  *   `keyboardShouldPersistTaps="always"`.
  * - Swaps smoothly into a contextual inline-image resize bar whenever a user
@@ -176,10 +168,9 @@ export function ComposerToolbar({
   const { theme } = useTheme();
   const { colors, radii, spacing, typography } = theme;
 
+  const [textStyleOpen, setTextStyleOpen] = useState(false);
   const [linkOpen, setLinkOpen] = useState(false);
   const [linkDraft, setLinkDraft] = useState('');
-  const [headingOpen, setHeadingOpen] = useState(false);
-  const [moreOpen, setMoreOpen] = useState(false);
   const [altOpenForSrc, setAltOpenForSrc] = useState<string | null>(null);
   const [altDraft, setAltDraft] = useState('');
 
@@ -190,20 +181,31 @@ export function ComposerToolbar({
   const buttonSize = isCompact ? 34 : 36;
   const iconSize = isCompact ? 16 : 18;
   const closedBottomPadding = keyboardVisible ? 0 : insets.bottom;
-  const inList = toolbarState.bulletList || toolbarState.orderedList;
+
+  const hasActiveTextStyle =
+    !isBodyBlockState(toolbarState) ||
+    toolbarState.underline ||
+    toolbarState.strike ||
+    toolbarState.code;
 
   const handleCommandPress = (
     command: ComposerFormatCommand,
-    disabled: boolean,
+    disabled = false,
     closePopups = false,
   ) => {
     if (disabled) return;
     void Haptics.selectionAsync().catch(() => undefined);
     onCommand(command);
     if (closePopups) {
-      setHeadingOpen(false);
-      setMoreOpen(false);
+      setTextStyleOpen(false);
+      setLinkOpen(false);
     }
+  };
+
+  const handleToggleTextStyle = () => {
+    void Haptics.selectionAsync().catch(() => undefined);
+    setLinkOpen(false);
+    setTextStyleOpen((prev) => !prev);
   };
 
   const handleApplyLink = () => {
@@ -218,6 +220,12 @@ export function ComposerToolbar({
   const handleSaveAlt = () => {
     onUpdateImageAlt(altDraft.trim());
     setAltOpenForSrc(null);
+  };
+
+  const handleDismiss = () => {
+    setTextStyleOpen(false);
+    setLinkOpen(false);
+    onDismissKeyboard();
   };
 
   const activeImagePreset = selectedImage ? activePresetForWidth(selectedImage.width) : null;
@@ -291,13 +299,13 @@ export function ComposerToolbar({
         </View>
       ) : null}
 
-      {!selectedImage && headingOpen ? (
+      {!selectedImage && textStyleOpen ? (
         <View
-          testID="composer-heading-picker"
+          testID="composer-text-style-tray"
           accessibilityRole="menu"
-          accessibilityLabel="Heading level picker"
+          accessibilityLabel="Text styles"
           style={[
-            styles.popupTray,
+            styles.tray,
             {
               backgroundColor: colors.bgElevated,
               borderTopColor: colors.borderHairline,
@@ -313,91 +321,60 @@ export function ComposerToolbar({
               { paddingHorizontal: spacing.sm, gap: spacing.xs },
             ]}
           >
-            {HEADING_CHOICES.map((choice) => {
-              const selected = toolbarState.headingLevel === choice.level;
+            {TEXT_STYLE_CHOICES.map((choice) => {
+              const active = choice.active(toolbarState);
               return (
                 <Pressable
-                  key={choice.command}
-                  testID={`composer-tool-${choice.command}`}
+                  key={choice.key}
+                  testID={`composer-style-${choice.key}`}
                   onPress={() => handleCommandPress(choice.command, false, true)}
                   accessibilityRole="button"
                   accessibilityLabel={choice.label}
-                  accessibilityState={{ selected }}
+                  accessibilityState={{ selected: active }}
                   style={({ pressed }) => [
-                    styles.trayItem,
+                    styles.styleChip,
                     {
                       borderRadius: radii.sm,
-                      backgroundColor: selected
-                        ? colors.selectionBg
-                        : pressed
-                          ? colors.bgHover
-                          : 'transparent',
+                      backgroundColor:
+                        active || pressed ? colors.selectionBg : colors.bgSubtle,
+                      borderColor: active ? colors.selectionBorder : colors.borderHairline,
                     },
                   ]}
                 >
                   <Text
                     style={[
-                      typography.secondary,
+                      typography.caption,
                       {
-                        color: selected ? colors.accentText : colors.textPrimary,
-                        fontWeight: choice.level > 0 || selected ? '700' : '500',
+                        color: active ? colors.accentText : colors.textPrimary,
+                        fontWeight: active ? '600' : '500',
                       },
                     ]}
                   >
-                    {choice.shortLabel}
+                    {choice.label}
                   </Text>
                 </Pressable>
               );
             })}
-          </ScrollView>
-        </View>
-      ) : null}
 
-      {!selectedImage && moreOpen ? (
-        <View
-          testID="composer-more-menu"
-          accessibilityRole="menu"
-          accessibilityLabel="More formatting tools"
-          style={[
-            styles.popupTray,
-            {
-              backgroundColor: colors.bgElevated,
-              borderTopColor: colors.borderHairline,
-            },
-          ]}
-        >
-          <ScrollView
-            horizontal
-            showsHorizontalScrollIndicator={false}
-            keyboardShouldPersistTaps="always"
-            contentContainerStyle={[
-              styles.actionsTrack,
-              { paddingHorizontal: spacing.sm, gap: spacing.xs },
-            ]}
-          >
-            {MORE_FORMAT_CONTROLS.map((control) => {
-              const Icon = control.icon;
-              const active = control.isActive(toolbarState);
-              const disabled = control.isDisabled ? control.isDisabled(toolbarState) : false;
+            <HairlineDivider orientation="vertical" style={styles.trayDivider} />
+
+            {INLINE_TEXT_STYLE_CHOICES.map((choice) => {
+              const Icon = choice.icon;
+              const active = choice.active(toolbarState);
               return (
                 <Pressable
-                  key={control.command}
-                  testID={`composer-tool-${control.command}`}
-                  disabled={disabled}
-                  onPress={() => handleCommandPress(control.command, disabled, true)}
+                  key={choice.key}
+                  testID={`composer-style-${choice.key}`}
+                  onPress={() => handleCommandPress(choice.command, false, true)}
                   accessibilityRole="button"
-                  accessibilityLabel={control.label}
-                  accessibilityState={{ selected: active, disabled }}
+                  accessibilityLabel={choice.label}
+                  accessibilityState={{ selected: active }}
                   style={({ pressed }) => [
-                    styles.trayItem,
+                    styles.iconChip,
                     {
                       borderRadius: radii.sm,
-                      backgroundColor: active
-                        ? colors.selectionBg
-                        : pressed
-                          ? colors.bgHover
-                          : 'transparent',
-                      opacity: disabled ? 0.35 : 1,
+                      backgroundColor:
+                        active || pressed ? colors.selectionBg : 'transparent',
                     },
                   ]}
                 >
@@ -409,28 +386,6 @@ export function ComposerToolbar({
                 </Pressable>
               );
             })}
-
-            {onAttach ? (
-              <Pressable
-                testID="composer-tool-attach"
-                onPress={() => {
-                  void Haptics.selectionAsync().catch(() => undefined);
-                  setMoreOpen(false);
-                  onAttach();
-                }}
-                accessibilityRole="button"
-                accessibilityLabel="Attach file"
-                style={({ pressed }) => [
-                  styles.trayItem,
-                  {
-                    borderRadius: radii.sm,
-                    backgroundColor: pressed ? colors.bgHover : 'transparent',
-                  },
-                ]}
-              >
-                <Paperclip size={iconSize} color={colors.textPrimary} strokeWidth={1.9} />
-              </Pressable>
-            ) : null}
           </ScrollView>
         </View>
       ) : null}
@@ -681,187 +636,145 @@ export function ComposerToolbar({
                 },
               ]}
             >
+              {/* Text Style (Aa) */}
+              <Pressable
+                testID="composer-tool-textStyle"
+                onPress={handleToggleTextStyle}
+                accessibilityRole="button"
+                accessibilityLabel="Text style"
+                accessibilityState={{
+                  expanded: textStyleOpen,
+                  selected: hasActiveTextStyle,
+                }}
+                style={({ pressed }) => [
+                  styles.actionButton,
+                  {
+                    minWidth: buttonSize + 6,
+                    minHeight: buttonSize,
+                    borderRadius: radii.sm,
+                    backgroundColor:
+                      textStyleOpen || hasActiveTextStyle || pressed
+                        ? colors.selectionBg
+                        : 'transparent',
+                  },
+                ]}
+              >
+                <Text
+                  style={[
+                    styles.textStyleGlyph,
+                    {
+                      color:
+                        textStyleOpen || hasActiveTextStyle
+                          ? colors.accentText
+                          : colors.textPrimary,
+                    },
+                  ]}
+                >
+                  Aa
+                </Text>
+              </Pressable>
+
               {/* Bold */}
               <Pressable
                 testID="composer-tool-bold"
-                onPress={() => handleCommandPress('bold', false)}
+                onPress={() => handleCommandPress('bold')}
                 accessibilityRole="button"
                 accessibilityLabel="Bold"
                 accessibilityState={{ selected: toolbarState.bold }}
                 style={({ pressed }) => [
                   styles.actionButton,
                   {
-                    minWidth: buttonSize + 2,
+                    minWidth: buttonSize + 4,
                     minHeight: buttonSize,
                     borderRadius: radii.sm,
-                    backgroundColor: toolbarState.bold
-                      ? colors.selectionBg
-                      : pressed
-                        ? colors.bgHover
-                        : 'transparent',
+                    backgroundColor:
+                      toolbarState.bold || pressed ? colors.selectionBg : 'transparent',
                   },
                 ]}
               >
                 <Bold
                   size={iconSize}
                   color={toolbarState.bold ? colors.accentText : colors.textPrimary}
-                  strokeWidth={1.9}
+                  strokeWidth={2.1}
                 />
               </Pressable>
 
               {/* Italic */}
               <Pressable
                 testID="composer-tool-italic"
-                onPress={() => handleCommandPress('italic', false)}
+                onPress={() => handleCommandPress('italic')}
                 accessibilityRole="button"
                 accessibilityLabel="Italic"
                 accessibilityState={{ selected: toolbarState.italic }}
                 style={({ pressed }) => [
                   styles.actionButton,
                   {
-                    minWidth: buttonSize + 2,
+                    minWidth: buttonSize + 4,
                     minHeight: buttonSize,
                     borderRadius: radii.sm,
-                    backgroundColor: toolbarState.italic
-                      ? colors.selectionBg
-                      : pressed
-                        ? colors.bgHover
-                        : 'transparent',
+                    backgroundColor:
+                      toolbarState.italic || pressed ? colors.selectionBg : 'transparent',
                   },
                 ]}
               >
                 <Italic
                   size={iconSize}
                   color={toolbarState.italic ? colors.accentText : colors.textPrimary}
-                  strokeWidth={1.9}
+                  strokeWidth={2}
                 />
               </Pressable>
 
-              {/* Heading picker trigger (H -> H1, H2, H3, H4, Normal) */}
+              {/* Indent */}
               <Pressable
-                testID="composer-tool-heading"
-                onPress={() => {
-                  void Haptics.selectionAsync().catch(() => undefined);
-                  setMoreOpen(false);
-                  setLinkOpen(false);
-                  setHeadingOpen((prev) => !prev);
-                }}
+                testID="composer-tool-indent"
+                disabled={!toolbarState.canIndent}
+                onPress={() => handleCommandPress('indent', !toolbarState.canIndent)}
                 accessibilityRole="button"
-                accessibilityLabel="Heading"
-                accessibilityState={{
-                  selected: toolbarState.headingLevel > 0,
-                  expanded: headingOpen,
-                }}
+                accessibilityLabel="Indent"
+                accessibilityState={{ disabled: !toolbarState.canIndent }}
                 style={({ pressed }) => [
                   styles.actionButton,
                   {
-                    minWidth: buttonSize + 2,
+                    minWidth: buttonSize + 4,
                     minHeight: buttonSize,
                     borderRadius: radii.sm,
-                    backgroundColor:
-                      headingOpen || toolbarState.headingLevel > 0
-                        ? colors.selectionBg
-                        : pressed
-                          ? colors.bgHover
-                          : 'transparent',
+                    opacity: toolbarState.canIndent ? 1 : 0.4,
+                    backgroundColor: pressed ? colors.selectionBg : 'transparent',
                   },
                 ]}
               >
-                {toolbarState.headingLevel > 0 ? (
-                  <Text
-                    style={[
-                      typography.caption,
-                      {
-                        color: colors.accentText,
-                        fontWeight: '700',
-                        fontSize: 13,
-                      },
-                    ]}
-                  >
-                    {`H${toolbarState.headingLevel}`}
-                  </Text>
-                ) : (
-                  <Heading
-                    size={iconSize}
-                    color={headingOpen ? colors.accentText : colors.textPrimary}
-                    strokeWidth={1.9}
-                  />
-                )}
-              </Pressable>
-
-              {/* Bulleted list */}
-              <Pressable
-                testID="composer-tool-bulletList"
-                onPress={() => handleCommandPress('bulletList', false)}
-                accessibilityRole="button"
-                accessibilityLabel="Bulleted list"
-                accessibilityState={{ selected: toolbarState.bulletList }}
-                style={({ pressed }) => [
-                  styles.actionButton,
-                  {
-                    minWidth: buttonSize + 2,
-                    minHeight: buttonSize,
-                    borderRadius: radii.sm,
-                    backgroundColor: toolbarState.bulletList
-                      ? colors.selectionBg
-                      : pressed
-                        ? colors.bgHover
-                        : 'transparent',
-                  },
-                ]}
-              >
-                <List
+                <ListIndentIncrease
                   size={iconSize}
-                  color={toolbarState.bulletList ? colors.accentText : colors.textPrimary}
+                  color={colors.textPrimary}
                   strokeWidth={1.9}
                 />
               </Pressable>
 
-              {/* Contextual quick Indent / Outdent right beside list when editing a list */}
-              {inList ? (
-                <>
-                  <Pressable
-                    testID="composer-tool-quick-indent"
-                    disabled={!toolbarState.canIndent}
-                    onPress={() => handleCommandPress('indent', !toolbarState.canIndent)}
-                    accessibilityRole="button"
-                    accessibilityLabel="Indent list item"
-                    accessibilityState={{ disabled: !toolbarState.canIndent }}
-                    style={({ pressed }) => [
-                      styles.actionButton,
-                      {
-                        minWidth: buttonSize + 2,
-                        minHeight: buttonSize,
-                        borderRadius: radii.sm,
-                        backgroundColor: pressed ? colors.bgHover : 'transparent',
-                        opacity: toolbarState.canIndent ? 1 : 0.35,
-                      },
-                    ]}
-                  >
-                    <ListIndentIncrease size={iconSize} color={colors.textPrimary} strokeWidth={1.9} />
-                  </Pressable>
-                  <Pressable
-                    testID="composer-tool-quick-outdent"
-                    disabled={!toolbarState.canOutdent}
-                    onPress={() => handleCommandPress('outdent', !toolbarState.canOutdent)}
-                    accessibilityRole="button"
-                    accessibilityLabel="Outdent list item"
-                    accessibilityState={{ disabled: !toolbarState.canOutdent }}
-                    style={({ pressed }) => [
-                      styles.actionButton,
-                      {
-                        minWidth: buttonSize + 2,
-                        minHeight: buttonSize,
-                        borderRadius: radii.sm,
-                        backgroundColor: pressed ? colors.bgHover : 'transparent',
-                        opacity: toolbarState.canOutdent ? 1 : 0.35,
-                      },
-                    ]}
-                  >
-                    <ListIndentDecrease size={iconSize} color={colors.textPrimary} strokeWidth={1.9} />
-                  </Pressable>
-                </>
-              ) : null}
+              {/* Outdent */}
+              <Pressable
+                testID="composer-tool-outdent"
+                disabled={!toolbarState.canOutdent}
+                onPress={() => handleCommandPress('outdent', !toolbarState.canOutdent)}
+                accessibilityRole="button"
+                accessibilityLabel="Outdent"
+                accessibilityState={{ disabled: !toolbarState.canOutdent }}
+                style={({ pressed }) => [
+                  styles.actionButton,
+                  {
+                    minWidth: buttonSize + 4,
+                    minHeight: buttonSize,
+                    borderRadius: radii.sm,
+                    opacity: toolbarState.canOutdent ? 1 : 0.4,
+                    backgroundColor: pressed ? colors.selectionBg : 'transparent',
+                  },
+                ]}
+              >
+                <ListIndentDecrease
+                  size={iconSize}
+                  color={colors.textPrimary}
+                  strokeWidth={1.9}
+                />
+              </Pressable>
 
               {/* Link */}
               <Pressable
@@ -869,10 +782,11 @@ export function ComposerToolbar({
                 onPress={() => {
                   void Haptics.selectionAsync().catch(() => undefined);
                   if (toolbarState.link) {
+                    setTextStyleOpen(false);
+                    setLinkOpen(false);
                     onCommand('unsetLink');
                   } else {
-                    setHeadingOpen(false);
-                    setMoreOpen(false);
+                    setTextStyleOpen(false);
                     setLinkOpen((prev) => !prev);
                   }
                 }}
@@ -882,15 +796,13 @@ export function ComposerToolbar({
                 style={({ pressed }) => [
                   styles.actionButton,
                   {
-                    minWidth: buttonSize + 2,
+                    minWidth: buttonSize + 4,
                     minHeight: buttonSize,
                     borderRadius: radii.sm,
                     backgroundColor:
-                      toolbarState.link || linkOpen
+                      toolbarState.link || linkOpen || pressed
                         ? colors.selectionBg
-                        : pressed
-                          ? colors.bgHover
-                          : 'transparent',
+                        : 'transparent',
                   },
                 ]}
               >
@@ -907,8 +819,7 @@ export function ComposerToolbar({
                   testID="composer-tool-photo"
                   onPress={() => {
                     void Haptics.selectionAsync().catch(() => undefined);
-                    setHeadingOpen(false);
-                    setMoreOpen(false);
+                    setTextStyleOpen(false);
                     setLinkOpen(false);
                     onInsertPhoto();
                   }}
@@ -917,10 +828,10 @@ export function ComposerToolbar({
                   style={({ pressed }) => [
                     styles.actionButton,
                     {
-                      minWidth: buttonSize + 2,
+                      minWidth: buttonSize + 4,
                       minHeight: buttonSize,
                       borderRadius: radii.sm,
-                      backgroundColor: pressed ? colors.bgHover : 'transparent',
+                      backgroundColor: pressed ? colors.selectionBg : 'transparent',
                     },
                   ]}
                 >
@@ -928,14 +839,39 @@ export function ComposerToolbar({
                 </Pressable>
               ) : null}
 
-              {/* Signature moved directly into the main formatting bar */}
+              {/* Attach file */}
+              {onAttach ? (
+                <Pressable
+                  testID="composer-tool-attach"
+                  onPress={() => {
+                    void Haptics.selectionAsync().catch(() => undefined);
+                    setTextStyleOpen(false);
+                    setLinkOpen(false);
+                    onAttach();
+                  }}
+                  accessibilityRole="button"
+                  accessibilityLabel="Attach file"
+                  style={({ pressed }) => [
+                    styles.actionButton,
+                    {
+                      minWidth: buttonSize + 4,
+                      minHeight: buttonSize,
+                      borderRadius: radii.sm,
+                      backgroundColor: pressed ? colors.selectionBg : 'transparent',
+                    },
+                  ]}
+                >
+                  <Paperclip size={iconSize} color={colors.textPrimary} strokeWidth={1.9} />
+                </Pressable>
+              ) : null}
+
+              {/* Signature */}
               {onPickSignature ? (
                 <Pressable
                   testID="composer-tool-signature"
                   onPress={() => {
                     void Haptics.selectionAsync().catch(() => undefined);
-                    setHeadingOpen(false);
-                    setMoreOpen(false);
+                    setTextStyleOpen(false);
                     setLinkOpen(false);
                     onPickSignature();
                   }}
@@ -944,10 +880,10 @@ export function ComposerToolbar({
                   style={({ pressed }) => [
                     styles.actionButton,
                     {
-                      minWidth: buttonSize + 2,
+                      minWidth: buttonSize + 4,
                       minHeight: buttonSize,
                       borderRadius: radii.sm,
-                      backgroundColor: pressed ? colors.bgHover : 'transparent',
+                      backgroundColor: pressed ? colors.selectionBg : 'transparent',
                     },
                   ]}
                 >
@@ -960,39 +896,11 @@ export function ComposerToolbar({
 
             <View style={[styles.pinnedRightSlot, { paddingHorizontal: spacing.xs }]}>
               <Pressable
-                testID="composer-tool-more"
-                onPress={() => {
-                  void Haptics.selectionAsync().catch(() => undefined);
-                  setHeadingOpen(false);
-                  setLinkOpen(false);
-                  setMoreOpen((prev) => !prev);
-                }}
-                accessibilityRole="button"
-                accessibilityLabel="More formatting tools"
-                accessibilityState={{ expanded: moreOpen }}
-                style={({ pressed }) => [
-                  styles.actionButton,
-                  {
-                    minWidth: buttonSize + 2,
-                    minHeight: buttonSize,
-                    borderRadius: radii.sm,
-                    backgroundColor:
-                      moreOpen || pressed ? colors.selectionBg : 'transparent',
-                  },
-                ]}
-              >
-                <Ellipsis
-                  size={iconSize}
-                  color={moreOpen ? colors.accentText : colors.textPrimary}
-                  strokeWidth={1.9}
-                />
-              </Pressable>
-
-              <Pressable
                 testID="composer-tool-dismiss-keyboard"
-                onPress={onDismissKeyboard}
+                onPress={handleDismiss}
                 accessibilityRole="button"
                 accessibilityLabel="Dismiss keyboard"
+                accessibilityHint="Hides the keyboard and formatting bar"
                 style={({ pressed }) => [
                   styles.actionButton,
                   {
@@ -1032,18 +940,32 @@ const styles = StyleSheet.create({
   bar: {
     borderTopWidth: 1,
   },
-  popupTray: {
+  tray: {
     borderTopWidth: 1,
-    paddingVertical: 4,
+    paddingVertical: 6,
   },
-  trayItem: {
-    flexDirection: 'row',
+  textStyleGlyph: {
+    fontSize: 15,
+    fontWeight: '600',
+    letterSpacing: -0.3,
+  },
+  styleChip: {
+    borderWidth: 1,
+    minHeight: 34,
+    paddingHorizontal: 10,
     alignItems: 'center',
     justifyContent: 'center',
-    minWidth: 38,
-    minHeight: 36,
-    paddingHorizontal: 8,
-    paddingVertical: 6,
+  },
+  iconChip: {
+    minWidth: 36,
+    minHeight: 34,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 6,
+  },
+  trayDivider: {
+    marginVertical: 4,
+    height: 22,
   },
   keyboardSkirt: {
     position: 'absolute',
@@ -1105,6 +1027,5 @@ const styles = StyleSheet.create({
   pinnedRightSlot: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 2,
   },
 });

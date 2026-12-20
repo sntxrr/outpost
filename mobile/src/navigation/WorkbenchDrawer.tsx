@@ -2576,6 +2576,7 @@ function WorkbenchDrawerInner({
                 renderSectionFooter={renderSectionFooter}
                 stickySectionHeadersEnabled={false}
                 keyboardShouldPersistTaps="handled"
+                removeClippedSubviews={false}
                 onScrollBeginDrag={() => setOpenSwipeRow(null)}
                 contentContainerStyle={[
                   styles.sectionListContent,
