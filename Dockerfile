@@ -2,11 +2,13 @@ FROM --platform=$BUILDPLATFORM node:26-trixie-slim AS web-build
 WORKDIR /src/web
 COPY packages/api-client/package.json /src/packages/api-client/package.json
 COPY packages/mail-composer-core/package.json /src/packages/mail-composer-core/package.json
+COPY packages/notes-editor-core/package.json /src/packages/notes-editor-core/package.json
 COPY packages/tasks-quick-add/package.json /src/packages/tasks-quick-add/package.json
 COPY web/package.json web/package-lock.json ./
 RUN npm ci
 COPY packages/api-client/src/ /src/packages/api-client/src/
 COPY packages/mail-composer-core/src/ /src/packages/mail-composer-core/src/
+COPY packages/notes-editor-core/src/ /src/packages/notes-editor-core/src/
 COPY packages/tasks-quick-add/src/ /src/packages/tasks-quick-add/src/
 COPY web/index.html web/tsconfig.json web/vite.config.ts ./
 COPY web/public/ ./public/

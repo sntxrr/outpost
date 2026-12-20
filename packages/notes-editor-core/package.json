@@ -1,0 +1,34 @@
+{
+  "name": "@outpost/notes-editor-core",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "main": "./src/index.ts",
+  "types": "./src/index.ts",
+  "exports": {
+    ".": "./src/index.ts",
+    "./emoji": "./src/emoji-data.ts",
+    "./codemirror-emoji": "./src/codemirror-emoji.ts",
+    "./session": "./src/note-session.ts",
+    "./styles.css": "./src/styles/editor.css",
+    "./styles/external-links.css": "./src/external-links.css",
+    "./styles/item-links.css": "./src/item-links.css",
+    "./styles/table-editor.css": "./src/table-editor.css",
+    "./styles/emoji.css": "./src/emoji.css"
+  },
+  "peerDependencies": {
+    "@codemirror/autocomplete": "^6.0.0",
+    "@codemirror/commands": "^6.0.0",
+    "@codemirror/lang-markdown": "^6.0.0",
+    "@codemirror/lang-yaml": "^6.0.0",
+    "@codemirror/language": "^6.0.0",
+    "@codemirror/search": "^6.0.0",
+    "@codemirror/state": "^6.0.0",
+    "@codemirror/view": "^6.0.0",
+    "@lezer/common": "^1.0.0",
+    "@lezer/highlight": "^1.0.0",
+    "@lezer/markdown": "^1.0.0",
+    "emojibase-data": "^18.0.0",
+    "unicode-case-folding": "^2.0.0"
+  }
+}

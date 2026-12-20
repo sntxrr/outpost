@@ -3,6 +3,7 @@
  * per-item editor cursor and scroll positions kept in this browser, and
  * clean-up for a new note that was left empty.
  */
+import type { PositionStoreAdapter } from '@outpost/notes-editor-core';
 import { apiClient } from '../api/client';
 import { APIError, checkResponse, requireData } from '../api/result';
 import { getNoteRequest, type ListedNote } from './api';
@@ -157,6 +158,11 @@ export function saveEditorPosition(
     // Storage can be blocked or full; skip persisting position silently.
   }
 }
+
+export const webPositionStoreAdapter: PositionStoreAdapter = {
+  read: (userID, itemKey) => readEditorPosition(userID, itemKey),
+  save: (userID, itemKey, position) => saveEditorPosition(userID, itemKey, position),
+};
 
 export function clampSelectionOffset(offset: number, docLength: number, minOffset = 0): number {
   const max = Math.max(0, Math.floor(docLength));
