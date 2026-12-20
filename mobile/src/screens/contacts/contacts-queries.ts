@@ -110,7 +110,6 @@ export const contactsQueryKeys = {
   detail: (contactId: string) => ['contacts', 'detail', contactId] as const,
   memberships: (contactId: string) => ['contacts', 'memberships', contactId] as const,
   recentMail: (query: string) => ['contacts', 'recent-mail', query] as const,
-  linkedTasks: (contactId: string) => ['contacts', 'linked-tasks', contactId] as const,
   mailAccounts: () => ['contacts', 'mail-accounts'] as const,
   mailVips: () => ['mail', 'vips'] as const,
   syncConnections: () => ['contacts', 'sync-connections'] as const,
@@ -1660,24 +1659,6 @@ export async function fetchRecentMailForContact(
     .slice(0, RECENT_MAIL_LIMIT);
 }
 
-export async function fetchContactLinkedTasks(
-  apiClient: OutpostApiClient,
-  contactId: string,
-): Promise<TaskResource[]> {
-  try {
-    const res = await apiClient.GET('/api/v1/tasks/linked', {
-      params: { query: { kind: 'contact', target_id: contactId } },
-    });
-    const data = requireData(res);
-    return data.items ?? [];
-  } catch (err) {
-    if (isAPIError(err) && err.status === 404) {
-      return [];
-    }
-    throw err;
-  }
-}
-
 export async function exportContactVCard(
   apiClient: OutpostApiClient,
   contactId: string,
@@ -2051,19 +2032,6 @@ export function useRecentMailForContactQuery(
     queryKey: contactsQueryKeys.recentMail(cardQuery),
     queryFn: () => fetchRecentMailForContact(apiClient!, cardQuery),
     enabled: apiClient !== null && enabled && cardQuery.length > 0,
-    retry: false,
-  });
-}
-
-export function useContactLinkedTasksQuery(
-  apiClient: OutpostApiClient | null,
-  contactId: string | null,
-  enabled = true,
-) {
-  return useQuery({
-    queryKey: contactsQueryKeys.linkedTasks(contactId ?? ''),
-    queryFn: () => fetchContactLinkedTasks(apiClient!, contactId!),
-    enabled: apiClient !== null && Boolean(contactId) && enabled,
     retry: false,
   });
 }

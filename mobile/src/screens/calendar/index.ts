@@ -34,6 +34,7 @@ export {
   CalendarQuickCreateSheet,
   resolveDefaultWritableCalendarId,
   type AllWritableCalendarPickerProps,
+  type CalendarLinkedEmailSeed,
   type CalendarQuickCreateSheetProps,
 } from './CalendarQuickCreateSheet';
 

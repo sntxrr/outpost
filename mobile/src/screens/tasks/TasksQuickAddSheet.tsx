@@ -36,6 +36,7 @@ import type { CalendarDateTimePreferences } from '@/calendar-primitives';
 import { useResponsiveLayout } from '@/layout';
 import type {
   PendingChangesEngine,
+  TaskFollowInputPayload,
   TaskLinkInputPayload,
   TaskLinkKind,
   TaskWaitingOnInputPayload,
@@ -84,7 +85,88 @@ export interface TasksQuickAddExpandDraft {
   readonly links: readonly string[];
   readonly resolvedLinks: readonly TaskLinkInputPayload[];
   readonly waitingOn?: readonly TaskWaitingOnInputPayload[];
+  readonly follow?: TaskFollowInputPayload;
   readonly chips: readonly QuickAddParsedChip[];
+}
+
+export const FOLLOW_QUICK_ADD_LEAD_OPTIONS: readonly {
+  readonly days: number;
+  readonly label: string;
+  readonly chipLabel: string;
+}[] = [
+  { days: 1, label: '1 day before', chipLabel: 'Shows 1 day before' },
+  { days: 3, label: '3 days before', chipLabel: 'Shows 3 days before' },
+  { days: 7, label: '1 week before', chipLabel: 'Shows 1 week before' },
+  { days: 14, label: '2 weeks before', chipLabel: 'Shows 2 weeks before' },
+];
+
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+export function cleanPrefilledWaitingTitle(
+  title: string,
+  waitingContacts: readonly TaskWaitingOnInputPayload[],
+): string {
+  let out = title;
+  for (const item of waitingContacts) {
+    if (item.kind !== 'contact') continue;
+    const label = item.label?.trim();
+    if (!label) continue;
+    const re = new RegExp(`(^|\\s)@(${escapeRegExp(label)})(?=$|\\s|[,.;:!?])`, 'gi');
+    out = out.replace(re, '$1$2');
+  }
+  return out.replace(/\s+/g, ' ').trim();
+}
+
+function prefilledWaitingMentionRanges(
+  rawValue: string,
+  waitingContacts: readonly TaskWaitingOnInputPayload[],
+): readonly { readonly start: number; readonly end: number }[] {
+  const ranges: { start: number; end: number }[] = [];
+  for (const item of waitingContacts) {
+    if (item.kind !== 'contact') continue;
+    const label = item.label?.trim();
+    if (!label) continue;
+    const re = new RegExp(`(^|\\s)(@${escapeRegExp(label)})(?=$|\\s|[,.;:!?])`, 'gi');
+    for (const m of rawValue.matchAll(re)) {
+      const start = (m.index ?? 0) + m[1]!.length;
+      const end = start + m[2]!.length;
+      ranges.push({ start, end });
+    }
+  }
+  return ranges;
+}
+
+function formatShowsChipLabel(days: number): string {
+  const preset = FOLLOW_QUICK_ADD_LEAD_OPTIONS.find((opt) => opt.days === days);
+  if (preset) return preset.chipLabel;
+  if (days <= 0) return 'Shows on the day';
+  if (days === 1) return 'Shows 1 day before';
+  return `Shows ${days} days before`;
+}
+
+function sanitizeWaitingOnForApi(
+  items: readonly TaskWaitingOnInputPayload[] | undefined,
+): TaskWaitingOnInputPayload[] | undefined {
+  if (!items || items.length === 0) {
+    return undefined;
+  }
+  const out: TaskWaitingOnInputPayload[] = [];
+  for (const item of items) {
+    if (item.kind === 'text') {
+      const label = (item.label ?? item.target_id ?? '').trim();
+      if (label) {
+        out.push({ kind: 'text', target_id: label, label });
+      }
+    } else {
+      const targetId = (item.target_id ?? '').trim();
+      if (targetId) {
+        out.push({ kind: item.kind, target_id: targetId });
+      }
+    }
+  }
+  return out.length > 0 ? out : undefined;
 }
 
 export interface TasksQuickAddSheetProps {
@@ -92,6 +174,14 @@ export interface TasksQuickAddSheetProps {
   readonly stages: readonly TaskColumnResource[];
   readonly initialStageId?: string;
   readonly initialText?: string;
+  /** Optional pre-attached due date (`YYYY-MM-DD`, e.g. from Calendar event or Birthday). */
+  readonly initialDueDate?: string;
+  /** Optional pre-attached due time (`HH:MM`, e.g. from timed Calendar event). */
+  readonly initialDueTime?: string;
+  /** Optional pre-attached one-way schedule following (Calendar event or Birthday). */
+  readonly initialFollow?: TaskFollowInputPayload;
+  /** Optional human-readable badge label for pre-attached source item. */
+  readonly initialAttachmentLabel?: string;
   readonly today: string;
   readonly timezone: string;
   readonly dateTimePrefs?: Partial<CalendarDateTimePreferences>;
@@ -301,6 +391,10 @@ export const TasksQuickAddSheet = memo(function TasksQuickAddSheet({
   stages,
   initialStageId,
   initialText = '',
+  initialDueDate,
+  initialDueTime,
+  initialFollow,
+  initialAttachmentLabel,
   today,
   timezone,
   dateTimePrefs,
@@ -334,6 +428,14 @@ export const TasksQuickAddSheet = memo(function TasksQuickAddSheet({
 
   const [inputText, setInputText] = useState(initialText);
   const [selectedStageId, setSelectedStageId] = useState<string | undefined>(defaultStageId);
+  const [prefilledDue, setPrefilledDue] = useState<{
+    readonly dueDate: string;
+    readonly dueTime?: string;
+  } | null>(() => (initialDueDate ? { dueDate: initialDueDate, dueTime: initialDueTime } : null));
+  const [activeFollow, setActiveFollow] = useState<TaskFollowInputPayload | null>(
+    () => initialFollow ?? null,
+  );
+  const [showsPickerOpen, setShowsPickerOpen] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
@@ -341,19 +443,47 @@ export const TasksQuickAddSheet = memo(function TasksQuickAddSheet({
     if (visible) {
       setInputText(initialText);
       setSelectedStageId(defaultStageId);
+      setPrefilledDue(
+        initialDueDate ? { dueDate: initialDueDate, dueTime: initialDueTime } : null,
+      );
+      setActiveFollow(initialFollow ?? null);
+      setShowsPickerOpen(false);
       setErrorMessage(null);
       setSubmitting(false);
     }
-  }, [defaultStageId, initialText, visible]);
+  }, [defaultStageId, initialDueDate, initialDueTime, initialFollow, initialText, visible]);
+
+  const waitingOnList = initialWaitingOn ?? EMPTY_WAITING_ON;
 
   const linkLookup = useMemo(
     () => buildLinkLookup(knownTasks, knownLinks),
     [knownLinks, knownTasks],
   );
 
+  // Exclude prefilled Waiting On contact names from inline @contact stripping so
+  // "Waiting on @Ada Lovelace" keeps the person's name cleanly in the title.
+  const parserContacts = useMemo(() => {
+    if (waitingOnList.length === 0) {
+      return knownContacts;
+    }
+    const waitingIds = new Set(
+      waitingOnList
+        .filter((w) => w.kind === 'contact' && w.target_id)
+        .map((w) => w.target_id!),
+    );
+    const waitingLabels = new Set(
+      waitingOnList
+        .filter((w) => w.kind === 'contact' && w.label)
+        .map((w) => w.label!.trim().toLowerCase()),
+    );
+    return knownContacts.filter(
+      (c) => !waitingIds.has(c.id) && !waitingLabels.has(c.label.trim().toLowerCase()),
+    );
+  }, [knownContacts, waitingOnList]);
+
   const parserExtensions = useMemo<QuickAddParserExtension>(
-    () => buildParserExtensions(knownContacts, linkLookup),
-    [knownContacts, linkLookup],
+    () => buildParserExtensions(parserContacts, linkLookup),
+    [linkLookup, parserContacts],
   );
 
   const parsed = useMemo(
@@ -394,6 +524,10 @@ export const TasksQuickAddSheet = memo(function TasksQuickAddSheet({
     setErrorMessage(null);
   }, []);
 
+  const effectiveDueDate = parsed.dueDate ?? prefilledDue?.dueDate;
+  const effectiveDueTime = parsed.dueDate ? parsed.dueTime : prefilledDue?.dueTime;
+  const effectiveFollow = parsed.dueDate ? null : activeFollow;
+
   const handleExpand = useCallback(() => {
     if (!onExpandToFullSheet) {
       return;
@@ -401,26 +535,31 @@ export const TasksQuickAddSheet = memo(function TasksQuickAddSheet({
     const normalizedTags = parsed.tags
       .map((t) => normalizeTag(t))
       .filter((t): t is string => Boolean(t));
+    const cleanedTitle = cleanPrefilledWaitingTitle(parsed.title, waitingOnList);
     onExpandToFullSheet({
       rawInput: inputText,
-      title: parsed.title,
+      title: cleanedTitle,
       stageId: selectedStageId,
       tags: normalizedTags,
-      dueDate: parsed.dueDate,
-      dueTime: parsed.dueTime,
+      dueDate: effectiveDueDate,
+      dueTime: effectiveDueTime,
       contacts: parsed.contacts,
       links: parsed.links,
       resolvedLinks: collectResolvedLinksFromChips(parsed.chips, initialLinks),
-      waitingOn: initialWaitingOn,
+      waitingOn: sanitizeWaitingOnForApi(waitingOnList),
+      follow: effectiveFollow ?? undefined,
       chips: parsed.chips,
     });
   }, [
+    effectiveDueDate,
+    effectiveDueTime,
+    effectiveFollow,
     initialLinks,
-    initialWaitingOn,
     inputText,
     onExpandToFullSheet,
     parsed,
     selectedStageId,
+    waitingOnList,
   ]);
 
   const handleSubmit = useCallback(async () => {
@@ -441,11 +580,15 @@ export const TasksQuickAddSheet = memo(function TasksQuickAddSheet({
     try {
       // Best-effort online resolution of unpicked [[...]] / @mention tokens,
       // matching web `resolveTypedTokensOnSubmit` (`web/src/tasks/quick-add/submit.ts`).
-      const extraContacts: QuickAddKnownContact[] = [...knownContacts];
+      const extraContacts: QuickAddKnownContact[] = [...parserContacts];
       const extraLinkLookup = new Map(linkLookup);
+      const waitingRanges = prefilledWaitingMentionRanges(inputText, waitingOnList);
 
       if (!isOffline && apiClient) {
-        const chipRanges = parsed.chips.map((c) => ({ start: c.start, end: c.end }));
+        const chipRanges = [
+          ...parsed.chips.map((c) => ({ start: c.start, end: c.end })),
+          ...waitingRanges,
+        ];
         const overlaps = (start: number, end: number) =>
           chipRanges.some((r) => start < r.end && end > r.start);
 
@@ -534,7 +677,8 @@ export const TasksQuickAddSheet = memo(function TasksQuickAddSheet({
         extensions: buildParserExtensions(extraContacts, extraLinkLookup),
       });
 
-      if (finalParsed.tokenOnly || !finalParsed.title.trim()) {
+      const cleanedTitle = cleanPrefilledWaitingTitle(finalParsed.title, waitingOnList);
+      if (finalParsed.tokenOnly || !cleanedTitle) {
         setErrorMessage('Add a task title alongside your tags, people, links, or due date.');
         return;
       }
@@ -544,19 +688,24 @@ export const TasksQuickAddSheet = memo(function TasksQuickAddSheet({
         .filter((t): t is string => Boolean(t));
 
       const resolvedLinks = collectResolvedLinksFromChips(finalParsed.chips, initialLinks);
+      const submitDueDate = finalParsed.dueDate ?? prefilledDue?.dueDate;
+      const submitDueTime = finalParsed.dueDate ? finalParsed.dueTime : prefilledDue?.dueTime;
+      const submitFollow = finalParsed.dueDate ? undefined : (activeFollow ?? undefined);
+      const sanitizedWaitingOn = sanitizeWaitingOnForApi(waitingOnList);
 
       const outcome = await executeTaskCreate({
         apiClient,
         queueEngine,
         stagingStore,
         isOffline,
-        title: finalParsed.title,
+        title: cleanedTitle,
         columnId: selectedStageId,
-        dueDate: finalParsed.dueDate,
-        dueTime: finalParsed.dueTime,
+        dueDate: submitDueDate,
+        dueTime: submitDueTime,
+        follow: submitFollow,
         tags: normalizedTags,
         links: resolvedLinks.length > 0 ? resolvedLinks : undefined,
-        waitingOn: initialWaitingOn && initialWaitingOn.length > 0 ? initialWaitingOn : undefined,
+        waitingOn: sanitizedWaitingOn,
         timezone,
         queryClient,
       });
@@ -573,17 +722,18 @@ export const TasksQuickAddSheet = memo(function TasksQuickAddSheet({
       setSubmitting(false);
     }
   }, [
+    activeFollow,
     apiClient,
     initialLinks,
-    initialWaitingOn,
     inputText,
     isOffline,
     isTokenOnly,
-    knownContacts,
     linkLookup,
     onClose,
     onCreated,
     parsed,
+    parserContacts,
+    prefilledDue,
     queryClient,
     queueEngine,
     selectedStageId,
@@ -591,6 +741,7 @@ export const TasksQuickAddSheet = memo(function TasksQuickAddSheet({
     submitting,
     timezone,
     today,
+    waitingOnList,
   ]);
 
   const sheetShadow =
@@ -752,9 +903,119 @@ export const TasksQuickAddSheet = memo(function TasksQuickAddSheet({
                 ]}
               />
 
-              {/* Live removable token chips */}
-              {parsed.chips.length > 0 ? (
+              {/* Live removable token chips + pre-attached source / Shows follow chips */}
+              {parsed.chips.length > 0 ||
+              effectiveFollow ||
+              prefilledDue ||
+              initialAttachmentLabel ? (
                 <View testID="tasks-quick-add-chips" style={styles.chipsWrap}>
+                  {initialAttachmentLabel ? (
+                    <View
+                      testID="tasks-quick-add-chip-attachment"
+                      style={[
+                        styles.chip,
+                        {
+                          borderRadius: chipRadius,
+                          borderColor: colors.borderHairline,
+                          backgroundColor: colors.bgSubtle,
+                        },
+                      ]}
+                    >
+                      <Link2 size={11} color={colors.accentText} strokeWidth={2} />
+                      <Text
+                        numberOfLines={1}
+                        style={[typography.caption, { color: colors.textSecondary }]}
+                      >
+                        {initialAttachmentLabel}
+                      </Text>
+                    </View>
+                  ) : null}
+
+                  {!parsed.dueDate && prefilledDue ? (
+                    <View
+                      testID="tasks-quick-add-chip-prefilled-due"
+                      style={[
+                        styles.chip,
+                        {
+                          borderRadius: chipRadius,
+                          borderColor: colors.selectionBorder,
+                          backgroundColor: colors.selectionBg,
+                        },
+                      ]}
+                    >
+                      <Calendar size={11} color={colors.accentText} strokeWidth={2} />
+                      <Text
+                        numberOfLines={1}
+                        style={[typography.caption, { color: colors.accentText }]}
+                      >
+                        {formatTaskDueLabel(
+                          prefilledDue.dueDate,
+                          prefilledDue.dueTime,
+                          today,
+                          dateTimePrefs,
+                        ) ?? prefilledDue.dueDate}
+                      </Text>
+                      <Pressable
+                        testID="tasks-quick-add-chip-remove-prefilled-due"
+                        onPress={() => {
+                          setPrefilledDue(null);
+                          setActiveFollow(null);
+                          setShowsPickerOpen(false);
+                        }}
+                        hitSlop={6}
+                        accessibilityRole="button"
+                        accessibilityLabel="Remove due date"
+                      >
+                        <X size={12} color={colors.textMuted} strokeWidth={2.2} />
+                      </Pressable>
+                    </View>
+                  ) : null}
+
+                  {effectiveFollow ? (
+                    <View
+                      style={[
+                        styles.chip,
+                        {
+                          borderRadius: chipRadius,
+                          borderColor: colors.selectionBorder,
+                          backgroundColor: colors.selectionBg,
+                        },
+                      ]}
+                    >
+                      <Pressable
+                        testID="tasks-quick-add-chip-shows"
+                        onPress={() => setShowsPickerOpen((prev) => !prev)}
+                        accessibilityRole="button"
+                        accessibilityLabel="Change when task appears before event"
+                        style={styles.showsChipBtn}
+                      >
+                        <Calendar size={11} color={colors.accentText} strokeWidth={2} />
+                        <Text
+                          numberOfLines={1}
+                          style={[typography.caption, { color: colors.accentText }]}
+                        >
+                          {formatShowsChipLabel(
+                            typeof effectiveFollow.show_days_before === 'number'
+                              ? effectiveFollow.show_days_before
+                              : 1,
+                          )}
+                        </Text>
+                      </Pressable>
+                      <Pressable
+                        testID="tasks-quick-add-chip-remove-shows"
+                        onPress={() => {
+                          setActiveFollow(null);
+                          setShowsPickerOpen(false);
+                        }}
+                        hitSlop={6}
+                        accessibilityRole="button"
+                        accessibilityLabel="Stop following schedule"
+                      >
+                        <X size={12} color={colors.textMuted} strokeWidth={2.2} />
+                      </Pressable>
+                    </View>
+                  ) : null}
+
                   {parsed.chips.map((chip, idx) => {
                     const removeKey = buildChipRemoveKey(chip, idx);
                     const chipLabel =
@@ -823,6 +1084,58 @@ export const TasksQuickAddSheet = memo(function TasksQuickAddSheet({
                           <X size={12} color={colors.textMuted} strokeWidth={2.2} />
                         </Pressable>
                       </View>
+                    );
+                  })}
+                </View>
+              ) : null}
+
+              {/* Inline "Shows" lead-time picker for event/birthday following */}
+              {showsPickerOpen && effectiveFollow ? (
+                <View
+                  testID="tasks-quick-add-shows-picker"
+                  style={[
+                    styles.showsPickerRow,
+                    {
+                      backgroundColor: colors.bgSubtle,
+                      borderColor: colors.borderHairline,
+                      borderRadius: effectiveSurface === 'flat' ? radii.none : radii.sm,
+                    },
+                  ]}
+                >
+                  {FOLLOW_QUICK_ADD_LEAD_OPTIONS.map((opt) => {
+                    const selected = (effectiveFollow.show_days_before ?? 1) === opt.days;
+                    return (
+                      <Pressable
+                        key={opt.days}
+                        testID={`tasks-quick-add-shows-option-${opt.days}`}
+                        onPress={() => {
+                          setActiveFollow({
+                            ...effectiveFollow,
+                            show_days_before: opt.days,
+                          });
+                          setShowsPickerOpen(false);
+                        }}
+                        accessibilityRole="button"
+                        accessibilityLabel={opt.chipLabel}
+                        accessibilityState={{ selected }}
+                        style={[
+                          styles.showsOptionPill,
+                          {
+                            borderRadius: chipRadius,
+                            borderColor: selected ? colors.selectionBorder : colors.borderHairline,
+                            backgroundColor: selected ? colors.selectionBg : colors.bgElevated,
+                          },
+                        ]}
+                      >
+                        <Text
+                          style={[
+                            typography.caption,
+                            { color: selected ? colors.accentText : colors.textPrimary },
+                          ]}
+                        >
+                          {opt.label}
+                        </Text>
+                      </Pressable>
                     );
                   })}
                 </View>
@@ -961,6 +1274,7 @@ const EMPTY_CONTACTS: readonly QuickAddKnownContact[] = [];
 const EMPTY_TASKS: readonly TaskResource[] = [];
 const EMPTY_LINKS: readonly TasksQuickAddKnownLink[] = [];
 const EMPTY_LINK_INPUTS: readonly TaskLinkInputPayload[] = [];
+const EMPTY_WAITING_ON: readonly TaskWaitingOnInputPayload[] = [];
 
 const styles = StyleSheet.create({
   keyboardRoot: {
@@ -1033,6 +1347,25 @@ const styles = StyleSheet.create({
     paddingHorizontal: 8,
     paddingVertical: 4,
     maxWidth: '100%',
+  },
+  showsChipBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+  },
+  showsPickerRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 6,
+    borderWidth: 1,
+    padding: 8,
+  },
+  showsOptionPill: {
+    minHeight: 30,
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+    borderWidth: 1,
+    justifyContent: 'center',
   },
   stageRow: {
     flexDirection: 'row',

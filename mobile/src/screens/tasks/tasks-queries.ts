@@ -40,6 +40,7 @@ import {
   type PendingChangesEngine,
   type TaskFollowInputPayload,
   type TaskLinkInputPayload,
+  type TaskLinkKind,
   type TaskLinkListOps,
   type TaskRecurrenceInputPayload,
   type TaskReminderInputPayload,
@@ -64,6 +65,21 @@ import {
 } from '@/storage';
 import { normalizeTagList } from '@/tags';
 
+import {
+  MAX_MULTI_LINKED_TARGET_IDS,
+  appendTaskLink,
+  doesMultiLinkedQueryContainTarget,
+  executeAddToTaskLink,
+  executeUndoAddToTaskLink,
+  fetchLinkedTasks,
+  fetchMultiLinkedTasks,
+  normalizeTaskLinkInputs,
+  partitionLinkedTasks,
+  removeTaskLink,
+  selectLinkedTargetIds,
+  type AddToTaskLinkOutcome,
+  type PartitionedLinkedTasks,
+} from './cross-app-helpers';
 import {
   DEFAULT_TASK_LIST_PREFERENCES,
   isTaskListGroupBy,
@@ -109,6 +125,12 @@ export const TASKS_QUERY_KEYS = {
   paged: (view: 'archive' | 'trash', timezone: string, limit: number) =>
     ['tasks', 'paged', view, timezone, limit] as const,
   detail: (idOrRef: string) => ['tasks', 'detail', idOrRef] as const,
+  linked: (kind: TaskLinkKind, targetId: string) =>
+    ['tasks', 'linked', kind, targetId] as const,
+  linkedMulti: (kind: TaskLinkKind, targetIdsKey: string) =>
+    ['tasks', 'linked', kind, 'multi', targetIdsKey] as const,
+  search: (query: string, timezone: string) =>
+    ['tasks', 'search', query, timezone] as const,
   quickAddContacts: ['tasks', 'quick-add-contacts'] as const,
   preferences: PREFERENCES_QUERY_KEY,
 } as const;
@@ -660,6 +682,23 @@ function patchTaskAcrossListCaches(
 
   queryClient.setQueriesData<readonly TaskResource[]>(
     { queryKey: ['tasks', 'list'] },
+    (prev) => {
+      if (!prev) {
+        return prev;
+      }
+      const next: TaskResource[] = [];
+      for (const item of prev) {
+        const updated = applyToTask(item);
+        if (updated) {
+          next.push(updated);
+        }
+      }
+      return next;
+    },
+  );
+
+  queryClient.setQueriesData<readonly TaskResource[]>(
+    { queryKey: ['tasks', 'linked'] },
     (prev) => {
       if (!prev) {
         return prev;
@@ -2766,6 +2805,42 @@ export async function executeTaskCreate(
       { queryKey: ['tasks', 'list', 'all'] },
       (prev) => (prev ? [created, ...prev] : [created]),
     );
+    const matchingTargets = new Set<string>();
+    for (const link of created.links ?? []) {
+      if (link.target_id.trim()) {
+        matchingTargets.add(`${link.kind}:${link.target_id.trim()}`);
+      }
+    }
+    for (const blocker of created.waiting_on ?? []) {
+      if (blocker.kind === 'contact' && blocker.target_id.trim()) {
+        matchingTargets.add(`contact:${blocker.target_id.trim()}`);
+      }
+    }
+    for (const entry of matchingTargets) {
+      const sep = entry.indexOf(':');
+      const kind = entry.slice(0, sep) as TaskLinkKind;
+      const targetId = entry.slice(sep + 1);
+      queryClient.setQueryData<readonly TaskResource[]>(
+        TASKS_QUERY_KEYS.linked(kind, targetId),
+        (prev) => {
+          if (!prev) return [created];
+          if (prev.some((t) => t.id === created.id)) return prev;
+          return [created, ...prev];
+        },
+      );
+      queryClient.setQueriesData<readonly TaskResource[]>(
+        {
+          queryKey: ['tasks', 'linked', kind, 'multi'],
+          predicate: (query) =>
+            doesMultiLinkedQueryContainTarget(query.queryKey, kind, targetId),
+        },
+        (prev) => {
+          if (!prev) return prev;
+          if (prev.some((t) => t.id === created.id)) return prev;
+          return [created, ...prev];
+        },
+      );
+    }
   };
 
   const enqueueOffline = async (): Promise<TaskMutationOutcome<TaskResource>> => {
@@ -3171,4 +3246,102 @@ export function useTasksListPreferences(options?: {
     prefs,
     setPrefs: setTasksListPreferences,
   };
+}
+
+/* -------------------------------------------------------------------------- */
+/* Cross-App Linked Tasks & Add-to-Task Link Helpers (#1126)                  */
+/* -------------------------------------------------------------------------- */
+
+export {
+  MAX_MULTI_LINKED_TARGET_IDS,
+  appendTaskLink,
+  doesMultiLinkedQueryContainTarget,
+  executeAddToTaskLink,
+  executeUndoAddToTaskLink,
+  fetchLinkedTasks,
+  fetchMultiLinkedTasks,
+  normalizeTaskLinkInputs,
+  partitionLinkedTasks,
+  removeTaskLink,
+  selectLinkedTargetIds,
+  type AddToTaskLinkOutcome,
+  type PartitionedLinkedTasks,
+};
+
+export type TaskSearchHitResource = components['schemas']['TaskSearchHit'];
+
+export function useLinkedTasksQuery(
+  apiClient: OutpostApiClient | null,
+  options: {
+    readonly kind: TaskLinkKind;
+    readonly targetId?: string | null;
+    readonly targetIds?: readonly string[];
+    readonly primaryTargetId?: string | null;
+    readonly enabled?: boolean;
+  },
+): UseQueryResult<readonly TaskResource[], Error> {
+  const uniqueTargetIds = useMemo(() => {
+    const rawList =
+      options.targetIds && options.targetIds.length > 0
+        ? options.targetIds
+        : options.targetId
+          ? [options.targetId]
+          : [];
+    return selectLinkedTargetIds(rawList, options.primaryTargetId);
+  }, [options.primaryTargetId, options.targetId, options.targetIds]);
+
+  const isMulti = Boolean(options.targetIds && options.targetIds.length > 0);
+  const multiKey = uniqueTargetIds.join(',');
+  const queryKey = isMulti
+    ? TASKS_QUERY_KEYS.linkedMulti(options.kind, multiKey)
+    : TASKS_QUERY_KEYS.linked(options.kind, uniqueTargetIds[0] ?? '');
+
+  return useQuery<readonly TaskResource[], Error>({
+    queryKey,
+    enabled: (options.enabled ?? true) && Boolean(apiClient) && uniqueTargetIds.length > 0,
+    staleTime: 30_000,
+    retry: false,
+    queryFn: ({ signal }) => {
+      if (!apiClient) {
+        return [];
+      }
+      return isMulti
+        ? fetchMultiLinkedTasks(
+            apiClient,
+            options.kind,
+            uniqueTargetIds,
+            signal,
+            options.primaryTargetId,
+          )
+        : fetchLinkedTasks(apiClient, options.kind, uniqueTargetIds[0] ?? '', signal);
+    },
+  });
+}
+
+export async function searchTasksOnline(
+  apiClient: OutpostApiClient,
+  options: {
+    readonly q: string;
+    readonly timezone: string;
+    readonly limit?: number;
+    readonly signal?: AbortSignal;
+  },
+): Promise<readonly TaskSearchHitResource[]> {
+  const trimmed = options.q.trim();
+  if (!trimmed) {
+    return [];
+  }
+  const data = requireData(
+    await apiClient.GET('/api/v1/tasks/search', {
+      signal: options.signal,
+      params: {
+        query: {
+          q: trimmed,
+          timezone: options.timezone,
+          limit: options.limit ?? 20,
+        },
+      },
+    }),
+  );
+  return data.items ?? [];
 }

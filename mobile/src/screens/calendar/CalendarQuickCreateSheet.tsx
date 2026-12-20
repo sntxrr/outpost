@@ -1,6 +1,6 @@
 import { newIdempotencyKey, type OutpostApiClient } from '@outpost/api-client';
 import { QueryClientContext } from '@tanstack/react-query';
-import { Check, ChevronDown, SlidersHorizontal, X } from 'lucide-react-native';
+import { Check, ChevronDown, Link2, Mail, MapPin, SlidersHorizontal, X } from 'lucide-react-native';
 import React, { useCallback, useContext, useMemo, useRef, useState } from 'react';
 import {
   FlatList,
@@ -12,6 +12,7 @@ import {
   Text,
   TextInput,
   View,
+  type ModalProps,
 } from 'react-native';
 import { KeyboardAvoidingView } from 'react-native-keyboard-controller';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -55,6 +56,21 @@ import {
   type CalendarEventDocument,
 } from './calendar-queries';
 
+const MODAL_SUPPORTED_ORIENTATIONS: NonNullable<ModalProps['supportedOrientations']> = [
+  'portrait',
+  'portrait-upside-down',
+  'landscape',
+  'landscape-left',
+  'landscape-right',
+];
+
+/** Optional private Outpost-only Linked Email seed from Mail "Add to calendar" (#1126). */
+export interface CalendarLinkedEmailSeed {
+  readonly messageId: string;
+  readonly subject?: string;
+  readonly sender?: string;
+}
+
 /** Shared draft shape handed off from Quick-Create (`"More options"`) into Full Event Editor. */
 export interface CalendarEventEditorDraft {
   readonly summary: string;
@@ -65,6 +81,9 @@ export interface CalendarEventEditorDraft {
   readonly endDate: string;
   readonly endTime: string;
   readonly timezone: string;
+  readonly location?: string;
+  readonly url?: string;
+  readonly linkedEmail?: CalendarLinkedEmailSeed | null;
 }
 
 function safeSwatchColor(color?: string | null): string {
@@ -288,12 +307,24 @@ export function AllWritableCalendarPicker({
 
 export interface CalendarQuickCreateSheetProps {
   readonly visible: boolean;
+  /** Optional pre-filled event title (e.g. from Email "Add to calendar"). */
+  readonly initialSummary?: string;
+  /** Optional pre-filled all-day flag (e.g. from Email calendar suggestion). */
+  readonly initialAllDay?: boolean;
   /** Anchor civil date (`YYYY-MM-DD`) used to seed the new event date. */
   readonly initialDate?: string;
+  /** Optional pre-filled inclusive end civil date (`YYYY-MM-DD`). */
+  readonly initialEndDate?: string;
   /** Optional pre-filled start time (`HH:MM`) from long-pressing a grid slot (#1122). */
   readonly initialStartTime?: string;
   /** Optional pre-filled end time (`HH:MM`) from long-pressing a grid slot (#1122). */
   readonly initialEndTime?: string;
+  /** Optional pre-filled location from Email calendar suggestion (#1126). */
+  readonly initialLocation?: string;
+  /** Optional pre-filled URL from Email calendar suggestion (#1126). */
+  readonly initialUrl?: string;
+  /** Optional private Outpost-only Linked Email seeded from Mail "Add to calendar" (#1126). */
+  readonly initialLinkedEmail?: CalendarLinkedEmailSeed | null;
   /** Optional default calendar ID (`calendar_default_id`). */
   readonly defaultCalendarId?: string | null;
   /** Available Workspace Calendars (filtered via `filterWritableCalendars`). */
@@ -325,9 +356,15 @@ function isValidHHMM(value?: string): value is string {
 }
 
 function buildInitialQuickDraft(options: {
+  readonly initialSummary?: string;
+  readonly initialAllDay?: boolean;
   readonly initialDate?: string;
+  readonly initialEndDate?: string;
   readonly initialStartTime?: string;
   readonly initialEndTime?: string;
+  readonly initialLocation?: string;
+  readonly initialUrl?: string;
+  readonly initialLinkedEmail?: CalendarLinkedEmailSeed | null;
   readonly defaultCalendarId?: string | null;
   readonly calendars: readonly CalendarResource[];
   readonly timezone: string;
@@ -340,6 +377,10 @@ function buildInitialQuickDraft(options: {
     options.initialDate && isValidCivilDate(options.initialDate)
       ? options.initialDate
       : startParts.date || '2026-12-09';
+  const endDate =
+    options.initialEndDate && isValidCivilDate(options.initialEndDate)
+      ? options.initialEndDate
+      : date;
   const startTime = isValidHHMM(options.initialStartTime)
     ? options.initialStartTime.trim()
     : startParts.time || '09:00';
@@ -349,14 +390,17 @@ function buildInitialQuickDraft(options: {
       ? endParts.time
       : '10:00';
   return {
-    summary: '',
+    summary: options.initialSummary ?? '',
     calendarId: resolveDefaultWritableCalendarId(options.calendars, options.defaultCalendarId),
-    allDay: false,
+    allDay: Boolean(options.initialAllDay),
     startDate: date,
     startTime,
-    endDate: date,
+    endDate,
     endTime,
     timezone: options.timezone,
+    ...(options.initialLocation ? { location: options.initialLocation } : {}),
+    ...(options.initialUrl ? { url: options.initialUrl } : {}),
+    ...(options.initialLinkedEmail ? { linkedEmail: options.initialLinkedEmail } : {}),
   };
 }
 
@@ -369,9 +413,15 @@ function buildInitialQuickDraft(options: {
  */
 export function CalendarQuickCreateSheet({
   visible,
+  initialSummary,
+  initialAllDay,
   initialDate,
+  initialEndDate,
   initialStartTime,
   initialEndTime,
+  initialLocation,
+  initialUrl,
+  initialLinkedEmail,
   defaultCalendarId,
   calendars,
   dateTimePrefs = {},
@@ -413,9 +463,15 @@ export function CalendarQuickCreateSheet({
 
   const [draft, setDraft] = useState<CalendarEventEditorDraft>(() =>
     buildInitialQuickDraft({
+      initialSummary,
+      initialAllDay,
       initialDate,
+      initialEndDate,
       initialStartTime,
       initialEndTime,
+      initialLocation,
+      initialUrl,
+      initialLinkedEmail,
       defaultCalendarId,
       calendars,
       timezone: resolvedTz,
@@ -424,15 +480,21 @@ export function CalendarQuickCreateSheet({
   );
   const [openKey, setOpenKey] = useState('');
   const nextOpenKey = visible
-    ? `${initialDate ?? ''}:${initialStartTime ?? ''}:${initialEndTime ?? ''}:${defaultCalendarId ?? ''}`
+    ? `${initialSummary ?? ''}:${initialAllDay ? '1' : '0'}:${initialDate ?? ''}:${initialEndDate ?? ''}:${initialStartTime ?? ''}:${initialEndTime ?? ''}:${initialLinkedEmail?.messageId ?? ''}:${defaultCalendarId ?? ''}`
     : '';
   if (visible && openKey !== nextOpenKey) {
     setOpenKey(nextOpenKey);
     setDraft(
       buildInitialQuickDraft({
+        initialSummary,
+        initialAllDay,
         initialDate,
+        initialEndDate,
         initialStartTime,
         initialEndTime,
+        initialLocation,
+        initialUrl,
+        initialLinkedEmail,
         defaultCalendarId,
         calendars,
         timezone: resolvedTz,
@@ -451,7 +513,7 @@ export function CalendarQuickCreateSheet({
   const idempotencyKeyRef = useRef<{ readonly fingerprint: string; readonly key: string } | null>(
     null,
   );
-  const draftFingerprint = `${openKey}|${draft.summary.trim()}|${draft.calendarId}|${draft.allDay}|${draft.startDate}|${draft.startTime}|${draft.endDate}|${draft.endTime}|${draft.timezone}`;
+  const draftFingerprint = `${openKey}|${draft.summary.trim()}|${draft.calendarId}|${draft.allDay}|${draft.startDate}|${draft.startTime}|${draft.endDate}|${draft.endTime}|${draft.timezone}|${draft.linkedEmail?.messageId ?? ''}`;
 
   const writableCalendars = useMemo(() => filterWritableCalendars(calendars), [calendars]);
   const effectiveCalendarId = useMemo(() => {
@@ -548,6 +610,11 @@ export function CalendarQuickCreateSheet({
             start,
             end,
             ...(!draft.allDay ? { timezone: draft.timezone } : {}),
+            ...(draft.location?.trim() ? { location: draft.location.trim() } : {}),
+            ...(draft.url?.trim() ? { url: draft.url.trim() } : {}),
+            ...(draft.linkedEmail?.messageId
+              ? { linked_email_id: draft.linkedEmail.messageId }
+              : {}),
           },
           isRecurring: false,
           isSyncedCalendar: Boolean(selectedCalendar?.sync_connection_id),
@@ -571,6 +638,11 @@ export function CalendarQuickCreateSheet({
           start,
           end,
           ...(!draft.allDay ? { timezone: draft.timezone } : {}),
+          ...(draft.location?.trim() ? { location: draft.location.trim() } : {}),
+          ...(draft.url?.trim() ? { url: draft.url.trim() } : {}),
+          ...(draft.linkedEmail?.messageId
+            ? { linked_email_id: draft.linkedEmail.messageId }
+            : {}),
         },
         { idempotencyKey },
       );
@@ -624,7 +696,13 @@ export function CalendarQuickCreateSheet({
   if (!visible) return null;
 
   return (
-    <Modal visible={visible} transparent animationType="fade" onRequestClose={onClose}>
+    <Modal
+      visible={visible}
+      transparent
+      animationType="fade"
+      supportedOrientations={MODAL_SUPPORTED_ORIENTATIONS}
+      onRequestClose={onClose}
+    >
       <KeyboardAvoidingView
         behavior="padding"
         style={[
@@ -810,6 +888,110 @@ export function CalendarQuickCreateSheet({
               calendars={calendars}
               onChange={(calId) => setDraft((prev) => ({ ...prev, calendarId: calId }))}
             />
+
+            {draft.location?.trim() ? (
+              <View
+                testID="calendar-quick-location"
+                style={[
+                  styles.linkedEmailRow,
+                  {
+                    backgroundColor: colors.bgSubtle,
+                    borderColor: colors.borderHairline,
+                    borderRadius: radii.sm,
+                  },
+                ]}
+              >
+                <MapPin size={14} color={colors.textSecondary} strokeWidth={1.9} />
+                <View style={styles.linkedEmailTextCol}>
+                  <Text style={[typography.micro, { color: colors.textMuted }]}>Location</Text>
+                  <Text
+                    numberOfLines={1}
+                    style={[typography.caption, { color: colors.textPrimary }]}
+                  >
+                    {draft.location.trim()}
+                  </Text>
+                </View>
+                <Pressable
+                  testID="calendar-quick-remove-location"
+                  onPress={() => setDraft((prev) => ({ ...prev, location: undefined }))}
+                  hitSlop={6}
+                  accessibilityRole="button"
+                  accessibilityLabel="Remove suggested location"
+                >
+                  <X size={14} color={colors.textMuted} strokeWidth={2} />
+                </Pressable>
+              </View>
+            ) : null}
+
+            {draft.url?.trim() ? (
+              <View
+                testID="calendar-quick-url"
+                style={[
+                  styles.linkedEmailRow,
+                  {
+                    backgroundColor: colors.bgSubtle,
+                    borderColor: colors.borderHairline,
+                    borderRadius: radii.sm,
+                  },
+                ]}
+              >
+                <Link2 size={14} color={colors.textSecondary} strokeWidth={1.9} />
+                <View style={styles.linkedEmailTextCol}>
+                  <Text style={[typography.micro, { color: colors.textMuted }]}>Link</Text>
+                  <Text
+                    numberOfLines={1}
+                    style={[typography.caption, { color: colors.textPrimary }]}
+                  >
+                    {draft.url.trim()}
+                  </Text>
+                </View>
+                <Pressable
+                  testID="calendar-quick-remove-url"
+                  onPress={() => setDraft((prev) => ({ ...prev, url: undefined }))}
+                  hitSlop={6}
+                  accessibilityRole="button"
+                  accessibilityLabel="Remove suggested link"
+                >
+                  <X size={14} color={colors.textMuted} strokeWidth={2} />
+                </Pressable>
+              </View>
+            ) : null}
+
+            {draft.linkedEmail ? (
+              <View
+                testID="calendar-quick-linked-email"
+                style={[
+                  styles.linkedEmailRow,
+                  {
+                    backgroundColor: colors.bgSubtle,
+                    borderColor: colors.borderHairline,
+                    borderRadius: radii.sm,
+                  },
+                ]}
+              >
+                <Mail size={14} color={colors.textSecondary} strokeWidth={1.9} />
+                <View style={styles.linkedEmailTextCol}>
+                  <Text style={[typography.micro, { color: colors.textMuted }]}>
+                    Linked email (private)
+                  </Text>
+                  <Text
+                    numberOfLines={1}
+                    style={[typography.caption, { color: colors.textPrimary }]}
+                  >
+                    {draft.linkedEmail.subject || draft.linkedEmail.sender || draft.linkedEmail.messageId}
+                  </Text>
+                </View>
+                <Pressable
+                  testID="calendar-quick-unlink-email"
+                  onPress={() => setDraft((prev) => ({ ...prev, linkedEmail: null }))}
+                  hitSlop={6}
+                  accessibilityRole="button"
+                  accessibilityLabel="Remove linked email"
+                >
+                  <X size={14} color={colors.textMuted} strokeWidth={2} />
+                </Pressable>
+              </View>
+            ) : null}
 
             {errorMessage ? (
               <Text
@@ -1032,6 +1214,19 @@ const styles = StyleSheet.create({
   timeRow: {
     flexDirection: 'row',
     gap: 10,
+  },
+  linkedEmailRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    borderWidth: 1,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+  },
+  linkedEmailTextCol: {
+    flex: 1,
+    minWidth: 0,
+    gap: 1,
   },
   footer: {
     flexDirection: 'row',
