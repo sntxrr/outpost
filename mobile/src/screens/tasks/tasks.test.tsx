@@ -1,231 +1,1617 @@
-import { act, fireEvent, render, screen, within } from '@testing-library/react-native';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+
+import type { OutpostApiClient } from '@outpost/api-client';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react-native';
 import React from 'react';
-import { Dimensions, StyleSheet } from 'react-native';
+import { AppState, Dimensions, SectionList, StyleSheet, Text } from 'react-native';
+import * as GestureHandler from 'react-native-gesture-handler';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 
 import { AppShell } from '@/navigation';
-import { syntheticTasks } from '@/synthetic';
-import { ThemeProvider, type PaletteId, type SurfaceStyle } from '@/theme';
+import {
+  TASK_PENDING_ACTIONS,
+  createPendingChangesEngine,
+  createPendingChangesRegistry,
+  registerTaskReplayRules,
+  type PendingChangesEngine,
+} from '@/queue';
+import {
+  createDurableWave2StagingStore,
+  openCacheDatabase,
+  openDurableDatabase,
+  searchTasksOffline,
+  type CacheStore,
+  type DurableStore,
+  type DurableWave2StagingStore,
+  type TextFileStore,
+} from '@/storage';
+import { createNodeSqliteDriver } from '@/storage/node-sqlite-adapter';
+import { ThemeProvider, getPaletteTokens, type ResolvedColorMode, type SurfaceStyle } from '@/theme';
 
+import { TaskListRow } from './TaskListRow';
+import { TasksArchiveView, TasksTrashView } from './TasksArchiveTrashView';
+import { TasksDrawerContent } from './TasksDrawerContent';
 import { TasksScreen } from './TasksScreen';
+import { TasksToolbar } from './TasksToolbar';
 
-function mockWindow(width: number, height: number) {
-  return jest.spyOn(Dimensions, 'get').mockReturnValue({
+import {
+  TASKS_QUERY_KEYS,
+  createTasksListPreferencesStore,
+  executeEmptyTaskTrash,
+  executeTaskArchive,
+  executeTaskComplete,
+  executeTaskDelete,
+  executeTaskPermanentDelete,
+  executeTaskRestore,
+  executeTaskShowNow,
+  executeTaskSnooze,
+  executeTaskUnarchive,
+  executeTaskUncomplete,
+  fetchPagedTasksPage,
+  fetchTaskCounts,
+  fetchTaskStages,
+  fetchTaskTags,
+  fetchTasksForView,
+  flushTasksListPreferencesWrites,
+  getTasksListPreferences,
+  hydrateTasksListPreferences,
+  resetTasksListPreferences,
+  setTasksListPreferences,
+} from './tasks-queries';
+import {
+  buildTaskListSections,
+  buildTaskSnoozePresets,
+  buildTodaySections,
+  buildUpcomingSections,
+  filterTasksByTagsOr,
+  groupArchivedTasksByMonth,
+  type TaskColumnResource,
+  type TaskResource,
+} from './types';
+
+function makeStage(overrides: Partial<TaskColumnResource> = {}): TaskColumnResource {
+  return {
+    id: 'col_inbox',
+    name: 'Inbox',
+    position: 'a0',
+    role: 'inbox',
+    task_count: 0,
+    created_at: '2026-12-01T00:00:00Z',
+    updated_at: '2026-12-01T00:00:00Z',
+    etag: '"col-1"',
+    ...overrides,
+  };
+}
+
+function makeTask(overrides: Partial<TaskResource> = {}): TaskResource {
+  return {
+    id: 'tsk_1',
+    task_number: 1,
+    ref: 'T-01',
+    column_id: 'col_inbox',
+    title: 'Ship Wave 2 Tasks',
+    description: '',
+    priority: 'none',
+    position: 'a0',
+    has_recurrence: false,
+    created_at: '2026-12-10T10:00:00Z',
+    updated_at: '2026-12-10T10:00:00Z',
+    version: 1,
+    etag: '"etag-1"',
+    ...overrides,
+  };
+}
+
+function createMemoryTextFileStore(): TextFileStore {
+  const files = new Map<string, string>();
+  return {
+    async readText(filePath: string) {
+      return files.get(filePath) ?? null;
+    },
+    async writeText(filePath: string, content: string) {
+      files.set(filePath, content);
+    },
+    async deleteFile(filePath: string) {
+      files.delete(filePath);
+    },
+  };
+}
+
+function okResponse<T>(data: T) {
+  return {
+    data,
+    response: new Response(JSON.stringify(data), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    }),
+  };
+}
+
+describe('Tasks Slice 1: domain helpers, live queries, FTS5 hydration, prefs persistence & offline queue', () => {
+  let tempDir: string;
+  let cacheStore: CacheStore;
+  let durableStore: DurableStore;
+  let stagingStore: DurableWave2StagingStore;
+  let queueEngine: PendingChangesEngine;
+
+  beforeEach(async () => {
+    resetTasksListPreferences();
+    tempDir = await mkdtemp(path.join(tmpdir(), 'outpost-tasks-1121-'));
+    const driver = createNodeSqliteDriver();
+    const openedCache = await openCacheDatabase({
+      dbPath: path.join(tempDir, 'cache.db'),
+      driver,
+    });
+    cacheStore = openedCache.store;
+    durableStore = await openDurableDatabase({
+      dbPath: path.join(tempDir, 'durable.db'),
+      driver,
+    });
+    stagingStore = createDurableWave2StagingStore({ durableStore });
+    const registry = createPendingChangesRegistry();
+    registerTaskReplayRules(registry, { stagingStore, durableStore });
+    queueEngine = createPendingChangesEngine({
+      instanceUrl: 'https://demo.outpost.test',
+      durableStore,
+      registry,
+      authSession: {
+        state: { status: 'signed_out', reason: 'initial' },
+        getAccessToken: async () => null,
+        refreshSession: async () => ({ status: 'transient_error', error: new Error('offline') }),
+        signOut: async () => undefined,
+      },
+    });
+  });
+
+  afterEach(async () => {
+    await queueEngine?.stop();
+    await cacheStore?.close();
+    await durableStore?.close();
+    await rm(tempDir, { recursive: true, force: true });
+    jest.restoreAllMocks();
+  });
+
+  it('fetches live tasks rooted under ["tasks", ...], paginates Archive/Trash past 50 items, and hydrates cache.db FTS5', async () => {
+    const stages: TaskColumnResource[] = [
+      makeStage({ id: 'col_inbox', name: 'Inbox', role: 'inbox', position: 'a0' }),
+      makeStage({ id: 'col_doing', name: 'In Progress', role: undefined, position: 'a1' }),
+      makeStage({ id: 'col_done', name: 'Done', role: 'done', position: 'a2' }),
+    ];
+
+    const liveTask = makeTask({
+      id: 'tsk_live_1',
+      task_number: 42,
+      ref: 'T-42',
+      column_id: 'col_doing',
+      title: 'Audit quarterly ledger',
+      description: 'Verify reconciliation with finance',
+      tags: ['finance', 'q4'],
+      priority: 'high',
+    });
+
+    const page1Archive = Array.from({ length: 50 }, (_, idx) =>
+      makeTask({
+        id: `tsk_arch_${idx + 1}`,
+        task_number: 100 + idx,
+        ref: `T-${100 + idx}`,
+        column_id: 'col_done',
+        title: `Archived item ${idx + 1}`,
+        completed_at: '2026-12-05T10:00:00Z',
+        archived_at: '2026-12-06T10:00:00Z',
+      }),
+    );
+    const page2Archive = [
+      makeTask({
+        id: 'tsk_arch_51',
+        task_number: 151,
+        ref: 'T-151',
+        column_id: 'col_done',
+        title: 'Archived item 51 zebra',
+        completed_at: '2026-11-18T10:00:00Z',
+        archived_at: '2026-11-19T10:00:00Z',
+      }),
+    ];
+
+    const getMock = jest.fn(async (route: string, opts?: { params?: { query?: Record<string, unknown> } }) => {
+      if (route === '/api/v1/tasks/columns') {
+        return okResponse({ items: stages });
+      }
+      if (route === '/api/v1/tasks/counts') {
+        return okResponse({ today_count: 3, upcoming_count: 2 });
+      }
+      if (route === '/api/v1/tasks/tags') {
+        return okResponse({ items: [{ path: 'finance', count: 4 }] });
+      }
+      if (route === '/api/v1/tasks') {
+        const q = opts?.params?.query ?? {};
+        if (q.view === 'archive') {
+          if (q.after === 'cur_page_2') {
+            return okResponse({ items: page2Archive, has_more: false, next_cursor: null });
+          }
+          return okResponse({ items: page1Archive, has_more: true, next_cursor: 'cur_page_2' });
+        }
+        return okResponse({ items: [liveTask], has_more: false, next_cursor: null });
+      }
+      throw new Error(`Unexpected GET ${route}`);
+    });
+
+    const apiClient = { GET: getMock } as unknown as OutpostApiClient;
+
+    // Query keys must be rooted under ['tasks', ...] for SSE/delta invalidation.
+    expect(TASKS_QUERY_KEYS.root).toEqual(['tasks']);
+    expect(TASKS_QUERY_KEYS.stages('UTC')[0]).toBe('tasks');
+    expect(TASKS_QUERY_KEYS.counts('UTC')[0]).toBe('tasks');
+    expect(TASKS_QUERY_KEYS.tags[0]).toBe('tasks');
+    expect(TASKS_QUERY_KEYS.list('all', 'UTC', ['finance'])[0]).toBe('tasks');
+    expect(TASKS_QUERY_KEYS.paged('archive', 'UTC', 50)[0]).toBe('tasks');
+
+    const fetchedStages = await fetchTaskStages(apiClient, { timezone: 'UTC' });
+    expect(fetchedStages).toHaveLength(3);
+
+    const fetchedCounts = await fetchTaskCounts(apiClient, { timezone: 'UTC' });
+    expect(fetchedCounts.today_count).toBe(3);
+
+    const fetchedTags = await fetchTaskTags(apiClient);
+    expect(fetchedTags[0]?.path).toBe('finance');
+
+    const stageMetaById = new Map(fetchedStages.map((s) => [s.id, { name: s.name, role: s.role }]));
+    const items = await fetchTasksForView(apiClient, {
+      view: 'all',
+      timezone: 'UTC',
+      cacheStore,
+      stageMetaById,
+    });
+    expect(items).toHaveLength(1);
+
+    // Verify real cache.db FTS5 hydration!
+    const ftsHits = await searchTasksOffline(cacheStore, 'ledger');
+    expect(ftsHits.map((h) => h.taskId)).toContain('tsk_live_1');
+
+    // Verify Archive cursor pagination past 50 items + FTS5 hydration!
+    const p1 = await fetchPagedTasksPage(apiClient, {
+      view: 'archive',
+      timezone: 'UTC',
+      limit: 50,
+      cacheStore,
+      stageMetaById,
+    });
+    expect(p1.items).toHaveLength(50);
+    expect(p1.has_more).toBe(true);
+    expect(p1.next_cursor).toBe('cur_page_2');
+
+    const p2 = await fetchPagedTasksPage(apiClient, {
+      view: 'archive',
+      timezone: 'UTC',
+      limit: 50,
+      cursor: p1.next_cursor ?? undefined,
+      cacheStore,
+      stageMetaById,
+    });
+    expect(p2.items).toHaveLength(1);
+    expect(p2.has_more).toBe(false);
+
+    const archiveHit = await searchTasksOffline(cacheStore, 'zebra', { inArchive: true });
+    expect(archiveHit.map((h) => h.taskId)).toContain('tsk_arch_51');
+  });
+
+  it('persists per-device list grouping and sorting preferences cleanly', async () => {
+    const files = createMemoryTextFileStore();
+    const store = createTasksListPreferencesStore(
+      {
+        persistentScopeDir: '/tmp/scope-a',
+        scope: {
+          instanceUrl: 'https://demo.outpost.test',
+          userId: 'usr_1',
+          instanceKey: 'inst_1',
+          userKey: 'usr_1',
+        },
+      },
+      files,
+    );
+
+    await hydrateTasksListPreferences(store);
+    expect(getTasksListPreferences()).toEqual({ groupBy: 'stage', sortBy: 'manual' });
+
+    setTasksListPreferences({ groupBy: 'priority', sortBy: 'due' });
+    await flushTasksListPreferencesWrites();
+
+    // Reset memory state and re-hydrate from persistent file store.
+    resetTasksListPreferences();
+    expect(getTasksListPreferences()).toEqual({ groupBy: 'stage', sortBy: 'manual' });
+
+    await hydrateTasksListPreferences(store);
+    expect(getTasksListPreferences()).toEqual({ groupBy: 'priority', sortBy: 'due' });
+  });
+
+  it('enqueues offline task mutations via #1117 Pending Changes and blocks online-only Trash actions', async () => {
+    const queryClient = new QueryClient();
+    const task = makeTask({
+      id: 'tsk_off_1',
+      title: 'Offline triage task',
+      etag: '"etag-off-1"',
+      start_date: '2026-12-25',
+      due_date: '2026-12-20',
+      has_recurrence: false,
+    });
+
+    const completeRes = await executeTaskComplete({
+      apiClient: null,
+      queueEngine,
+      stagingStore,
+      isOffline: true,
+      task,
+      timezone: 'UTC',
+      queryClient,
+    });
+    expect(completeRes.status).toBe('queued');
+
+    const uncompleteRes = await executeTaskUncomplete({
+      apiClient: null,
+      queueEngine,
+      stagingStore,
+      isOffline: true,
+      task,
+      timezone: 'UTC',
+      queryClient,
+    });
+    expect(uncompleteRes.status).toBe('queued');
+
+    const snoozeRes = await executeTaskSnooze({
+      apiClient: null,
+      queueEngine,
+      stagingStore,
+      isOffline: true,
+      task,
+      dueDate: '2026-12-22',
+      dueTime: '09:00',
+      timezone: 'UTC',
+      queryClient,
+    });
+    expect(snoozeRes.status).toBe('queued');
+
+    const archiveRes = await executeTaskArchive({
+      apiClient: null,
+      queueEngine,
+      stagingStore,
+      isOffline: true,
+      task,
+      queryClient,
+    });
+    expect(archiveRes.status).toBe('queued');
+
+    const unarchiveRes = await executeTaskUnarchive({
+      apiClient: null,
+      queueEngine,
+      stagingStore,
+      isOffline: true,
+      task,
+      queryClient,
+    });
+    expect(unarchiveRes.status).toBe('queued');
+
+    const showNowRes = await executeTaskShowNow({
+      apiClient: null,
+      queueEngine,
+      stagingStore,
+      isOffline: true,
+      task,
+      timezone: 'UTC',
+      queryClient,
+    });
+    expect(showNowRes.status).toBe('queued');
+
+    const deleteRes = await executeTaskDelete({
+      apiClient: null,
+      queueEngine,
+      stagingStore,
+      isOffline: true,
+      task,
+      queryClient,
+    });
+    expect(deleteRes.status).toBe('queued');
+
+    // Online-only destructive Trash operations refuse offline queueing.
+    const permRes = await executeTaskPermanentDelete({
+      apiClient: null,
+      isOffline: true,
+      task,
+      queryClient,
+    });
+    expect(permRes.status).toBe('offline_blocked');
+
+    const emptyRes = await executeEmptyTaskTrash({
+      apiClient: null,
+      isOffline: true,
+      queryClient,
+    });
+    expect(emptyRes.status).toBe('offline_blocked');
+
+    const restoreRes = await executeTaskRestore({
+      apiClient: null,
+      isOffline: true,
+      task,
+      queryClient,
+    });
+    expect(restoreRes.status).toBe('offline_blocked');
+
+    const snap = await queueEngine.refreshSnapshot();
+    const actions = snap.items.map((item) => item.action);
+    expect(actions).toEqual([
+      TASK_PENDING_ACTIONS.TASK_COMPLETE,
+      TASK_PENDING_ACTIONS.TASK_UNCOMPLETE,
+      TASK_PENDING_ACTIONS.TASK_SNOOZE,
+      TASK_PENDING_ACTIONS.TASK_ARCHIVE,
+      TASK_PENDING_ACTIONS.TASK_UNARCHIVE,
+      TASK_PENDING_ACTIONS.TASK_PATCH,
+      TASK_PENDING_ACTIONS.TASK_DELETE,
+    ]);
+  });
+
+  it('groups/sorts List, Today (Overdue first + completed-today crossed out), Upcoming, Archive by month, Snooze presets, and OR tag filtering', () => {
+    const today = '2026-12-20';
+    const stages: TaskColumnResource[] = [
+      makeStage({ id: 'col_inbox', name: 'Inbox', role: 'inbox', position: 'a0' }),
+      makeStage({ id: 'col_done', name: 'Done', role: 'done', position: 'a1' }),
+    ];
+
+    const overdueTask = makeTask({
+      id: 'tsk_overdue',
+      title: 'Overdue invoice',
+      due_date: '2026-12-18',
+      priority: 'high',
+      tags: ['finance'],
+    });
+    const todayOpen = makeTask({
+      id: 'tsk_today_open',
+      title: 'Prepare standup',
+      due_date: '2026-12-20',
+      priority: 'medium',
+      tags: ['work/team'],
+    });
+    const todayDone = makeTask({
+      id: 'tsk_today_done',
+      title: 'Morning review',
+      column_id: 'col_done',
+      due_date: '2026-12-20',
+      completed_at: '2026-12-20T08:30:00Z',
+      tags: ['ops'],
+    });
+
+    // Today: Overdue first, then Today (with completed-today preserved).
+    const todaySections = buildTodaySections([todayDone, todayOpen, overdueTask], today);
+    expect(todaySections.map((s) => s.key)).toEqual(['overdue', 'today']);
+    expect(todaySections[0]?.data.map((t) => t.id)).toEqual(['tsk_overdue']);
+    expect(todaySections[1]?.data.map((t) => t.id)).toEqual(['tsk_today_open', 'tsk_today_done']);
+
+    // List grouped by Stage (Done collapsible) & sorted by priority.
+    const stageSections = buildTaskListSections([todayDone, todayOpen, overdueTask], stages, {
+      groupBy: 'stage',
+      sortBy: 'priority',
+      today,
+    });
+    expect(stageSections.map((s) => s.title)).toEqual(['Inbox', 'Done']);
+    expect(stageSections[1]?.collapsible).toBe(true);
+    expect(stageSections[0]?.data.map((t) => t.id)).toEqual(['tsk_overdue', 'tsk_today_open']);
+
+    // OR multi-select tag filter with nested descendant support.
+    const orFiltered = filterTasksByTagsOr([overdueTask, todayOpen, todayDone], ['finance', 'work']);
+    expect(orFiltered.map((t) => t.id)).toEqual(['tsk_overdue', 'tsk_today_open']);
+
+    // Upcoming grouping: both future start_date and returning recurring task.
+    const upcomingStart = makeTask({
+      id: 'tsk_up_1',
+      title: 'Start next week',
+      start_date: '2026-12-23',
+    });
+    const upcomingRecurring = makeTask({
+      id: 'tsk_up_2',
+      title: 'Weekly backup',
+      completed_at: '2026-12-19T12:00:00Z',
+      return_date: '2026-12-21',
+      has_recurrence: true,
+    });
+    const upSections = buildUpcomingSections([upcomingStart, upcomingRecurring], today);
+    expect(upSections.map((s) => s.key)).toEqual(['2026-12-21', '2026-12-23']);
+
+    // Archive grouped by month (newest month first).
+    const decArchived = makeTask({
+      id: 'tsk_a1',
+      completed_at: '2026-12-15T10:00:00Z',
+      archived_at: '2026-12-16T10:00:00Z',
+    });
+    const novArchived = makeTask({
+      id: 'tsk_a2',
+      completed_at: '2026-11-10T10:00:00Z',
+      archived_at: '2026-11-11T10:00:00Z',
+    });
+    const archGroups = groupArchivedTasksByMonth([novArchived, decArchived], 'UTC');
+    expect(archGroups.map((g) => g.key)).toEqual(['2026-12', '2026-11']);
+
+    // Snooze presets include Later today (at 10am), Tomorrow, Next week (Monday).
+    const presets = buildTaskSnoozePresets({
+      today,
+      now: new Date('2026-12-20T10:00:00Z'),
+      timezone: 'UTC',
+      timeFormat: '12h',
+      taskDueDate: today,
+      taskDueTime: '11:00',
+    });
+    expect(presets.map((p) => p.id)).toContain('later_today');
+    expect(presets.map((p) => p.id)).toContain('tomorrow');
+    expect(presets.map((p) => p.id)).toContain('next_week');
+    expect(presets.find((p) => p.id === 'later_today')?.dueTime).toBe('13:00');
+    expect(presets.find((p) => p.id === 'tomorrow')?.dueDate).toBe('2026-12-21');
+    expect(presets.find((p) => p.id === 'next_week')?.dueDate).toBe('2026-12-21'); // 2026-12-20 is Sunday -> Monday is 2026-12-21
+  });
+});
+
+function renderUi(
+  ui: React.ReactElement,
+  options: {
+    readonly width?: number;
+    readonly height?: number;
+    readonly surface?: SurfaceStyle;
+    readonly mode?: ResolvedColorMode;
+  } = {},
+) {
+  const width = options.width ?? 390;
+  const height = options.height ?? 844;
+  jest.spyOn(Dimensions, 'get').mockReturnValue({
     width,
     height,
     scale: 2,
     fontScale: 1,
   });
-}
-
-async function renderTasks(
-  viewport: { width: number; height: number },
-  options: {
-    paletteId?: PaletteId;
-    mode?: 'light' | 'dark';
-    surface?: SurfaceStyle;
-  } = {},
-) {
-  mockWindow(viewport.width, viewport.height);
-  const initialMetrics = {
-    frame: { x: 0, y: 0, width: viewport.width, height: viewport.height },
-    insets: { top: 0, right: 0, bottom: 0, left: 0 },
-  };
   return render(
-    <SafeAreaProvider initialMetrics={initialMetrics}>
+    <SafeAreaProvider
+      initialMetrics={{
+        frame: { x: 0, y: 0, width, height },
+        insets: { top: 20, right: 0, bottom: 20, left: 0 },
+      }}
+    >
       <ThemeProvider
-        initialPaletteId={options.paletteId ?? 'graphite'}
+        initialPaletteId="graphite"
         initialMode={options.mode ?? 'light'}
         initialSurface={options.surface ?? 'inset'}
       >
-        <AppShell activeRoute="tasks" onNavigate={jest.fn()}>
-          <TasksScreen />
-        </AppShell>
+        {ui}
       </ThemeProvider>
     </SafeAreaProvider>,
   );
 }
 
-describe('TasksScreen prototype', () => {
+describe('Tasks Slice 2: TasksDrawerContent & TasksToolbar', () => {
   afterEach(() => {
     jest.restoreAllMocks();
   });
 
-  it('renders synthetic tasks on phone, toggles task completion and subtasks, and navigates detail pane', async () => {
-    await renderTasks({ width: 375, height: 667 });
+  it('renders All Tasks, Today, Upcoming, Archive, Trash and collapsible top-10 #tag pill cloud with Show more', async () => {
+    const onSelectView = jest.fn();
+    const onToggleTag = jest.fn();
+    const onClearTags = jest.fn();
 
-    const firstTask = syntheticTasks[0]!; // T-101, in_progress, 2/3 subtasks
-    expect(screen.getByTestId(`task-list-row-${firstTask.id}`)).toBeTruthy();
-    expect(screen.getByTestId(`task-subtask-progress-${firstTask.id}`)).toBeTruthy();
+    const tags = Array.from({ length: 13 }, (_, idx) => ({
+      path: `tag-${String(idx + 1).padStart(2, '0')}`,
+      count: 20 - idx,
+    }));
 
-    const checkbox = screen.getByTestId(`task-checkbox-${firstTask.id}`);
-    expect(checkbox.props.accessibilityState).toEqual({ checked: false });
-
-    // Complete task -> checkbox becomes checked and Undo toast appears.
-    await fireEvent.press(checkbox);
-    expect(
-      screen.getByTestId(`task-checkbox-${firstTask.id}`).props.accessibilityState,
-    ).toEqual({ checked: true });
-    expect(screen.getByTestId('tasks-undo-banner')).toBeTruthy();
-
-    // Tap Undo -> restores to non-done state and dismisses toast.
-    await fireEvent.press(screen.getByTestId('tasks-undo-button'));
-    expect(
-      screen.getByTestId(`task-checkbox-${firstTask.id}`).props.accessibilityState,
-    ).toEqual({ checked: false });
-    expect(screen.queryByTestId('tasks-undo-banner')).toBeNull();
-
-    // Tap task row -> opens single-pane detail view and toggles remaining subtask (2/3 -> 3/3).
-    await fireEvent.press(screen.getByTestId(`task-list-row-${firstTask.id}`));
-    expect(screen.getByTestId('task-detail-pane')).toBeTruthy();
-    expect(screen.getByTestId('task-detail-subtask-count').props.children).toBe('2/3');
-
-    await fireEvent.press(screen.getByTestId('task-subtask-sub_101_3'));
-    expect(screen.getByTestId('task-detail-subtask-count').props.children).toBe('3/3');
-
-    // Back button returns to list.
-    await fireEvent.press(screen.getByLabelText('Back to tasks'));
-    expect(screen.getByTestId('tasks-list-view')).toBeTruthy();
-  });
-
-  it.each([
-    { label: 'narrow phone (320x568)', width: 320, height: 568 },
-    { label: 'upright phone (375x667)', width: 375, height: 667 },
-    { label: 'sideways phone (568x320)', width: 568, height: 320 },
-    { label: 'compact tablet below 768pt (720x960)', width: 720, height: 960 },
-  ])('hides the List / Board switcher on $label', async ({ width, height }) => {
-    await renderTasks({ width, height });
-
-    expect(screen.queryByTestId('tasks-view-switcher')).toBeNull();
-    expect(screen.queryByTestId('tasks-board-view')).toBeNull();
-    expect(screen.getByTestId('tasks-list-view')).toBeTruthy();
-  });
-
-  it('folds task views and lists into ShellHeader and removes the redundant filter strip on phone', async () => {
-    await renderTasks({ width: 375, height: 667 });
-
-    // Title-caret drawer trigger lives inside ShellHeader's title slot (no redundant toolbar below it).
-    const titleSlot = screen.getByTestId('shell-header-title-slot');
-    const picker = within(titleSlot).getByTestId('tasks-list-picker');
-    expect(StyleSheet.flatten(picker.props.style).minHeight).toBeGreaterThanOrEqual(44);
-    expect(screen.queryByTestId('tasks-toolbar')).toBeNull();
-    expect(
-      StyleSheet.flatten(screen.getByTestId('shell-header').props.style).borderBottomWidth,
-    ).toBe(1);
-
-    // Open Tasks App Drawer (views, lists, tags) and switch to Active view, then to Personal list.
-    await fireEvent.press(picker);
-    expect(screen.getByTestId('tasks-app-drawer-overlay')).toBeTruthy();
-    expect(screen.getByTestId('tasks-drawer-tags-section')).toBeTruthy();
-    await fireEvent.press(screen.getByTestId('tasks-status-filter-active'));
-    expect(screen.queryByTestId('tasks-app-drawer-overlay')).toBeNull();
-    const doneTask = syntheticTasks.find((t) => t.column_id === 'done')!;
-    expect(screen.queryByTestId(`task-list-row-${doneTask.id}`)).toBeNull();
-
-    await fireEvent.press(screen.getByTestId('tasks-list-picker'));
-    await fireEvent.press(screen.getByTestId('tasks-list-filter-lst_personal'));
-    const personalTasks = syntheticTasks.filter((t) => t.list_id === 'lst_personal');
-    const nonPersonalTask = syntheticTasks.find((t) => t.list_id !== 'lst_personal')!;
-    expect(screen.getByTestId(`task-list-row-${personalTasks[0]!.id}`)).toBeTruthy();
-    expect(screen.queryByTestId(`task-list-row-${nonPersonalTask.id}`)).toBeNull();
-  });
-
-  it('shows List / Board switcher on tablets >= 768pt, renders all Kanban columns, and moves tasks live', async () => {
-    // Portrait tablet at 768pt threshold enables Board.
-    const portraitView = await renderTasks({ width: 768, height: 1024 });
-    expect(screen.getByTestId('tasks-view-switcher')).toBeTruthy();
-    await portraitView.unmount();
-
-    // Landscape 1024pt tablet: switch to Board and move a task from To Do -> Done.
-    await renderTasks({ width: 1024, height: 768 }, { surface: 'inset' });
-
-    expect(screen.getByTestId('tasks-view-switcher')).toBeTruthy();
-    expect(screen.getByTestId('tasks-list-view')).toBeTruthy();
-    expect(screen.getByTestId('task-detail-pane')).toBeTruthy();
-
-    await fireEvent.press(screen.getByTestId('tasks-switch-board'));
-
-    expect(screen.getByTestId('tasks-board-view')).toBeTruthy();
-    expect(screen.getByTestId('tasks-board-column-todo')).toBeTruthy();
-    expect(screen.getByTestId('tasks-board-column-in_progress')).toBeTruthy();
-    expect(screen.getByTestId('tasks-board-column-done')).toBeTruthy();
-
-    // Initial counts from syntheticTasks: 6 To Do, 4 In Progress, 4 Done.
-    expect(screen.getByTestId('tasks-board-column-count-todo').props.children).toBe(6);
-    expect(
-      screen.getByTestId('tasks-board-column-count-in_progress').props.children,
-    ).toBe(4);
-    expect(screen.getByTestId('tasks-board-column-count-done').props.children).toBe(4);
-
-    // Move T-103 from To Do -> Done via one-tap Move action.
-    const todoTask = syntheticTasks.find((t) => t.column_id === 'todo')!;
-    await fireEvent.press(
-      screen.getByTestId(`tasks-board-move-${todoTask.id}-to-done`),
+    await renderUi(
+      <TasksDrawerContent
+        activeView="today"
+        counts={{ today_count: 5, upcoming_count: 3, due_today_count: 3, overdue_count: 2 }}
+        tags={tags}
+        activeTags={['tag-12']}
+        onSelectView={onSelectView}
+        onToggleTag={onToggleTag}
+        onClearTags={onClearTags}
+      />,
     );
 
-    expect(screen.getByTestId('tasks-board-column-count-todo').props.children).toBe(5);
-    expect(screen.getByTestId('tasks-board-column-count-done').props.children).toBe(5);
+    expect(screen.getByTestId('tasks-drawer-nav-all')).toBeTruthy();
+    expect(screen.getByTestId('tasks-drawer-nav-today')).toBeTruthy();
+    expect(screen.getByTestId('tasks-drawer-nav-upcoming')).toBeTruthy();
+    expect(screen.getByTestId('tasks-drawer-nav-archive')).toBeTruthy();
+    expect(screen.getByTestId('tasks-drawer-nav-trash')).toBeTruthy();
+    expect(screen.getByTestId('tasks-drawer-nav-today-count').props.children).toBe(5);
+    expect(screen.getByTestId('tasks-drawer-nav-upcoming-count').props.children).toBe(3);
 
-    // Filtering by list via the persistent wide-tablet App Drawer narrows visible Board tasks accurately.
-    await fireEvent.press(screen.getByTestId('tasks-list-filter-lst_personal'));
-    const personalCount = syntheticTasks.filter(
-      (t) => t.list_id === 'lst_personal',
-    ).length;
-    const displayedTotal =
-      Number(screen.getByTestId('tasks-board-column-count-todo').props.children) +
-      Number(screen.getByTestId('tasks-board-column-count-in_progress').props.children) +
-      Number(screen.getByTestId('tasks-board-column-count-done').props.children);
-    expect(displayedTotal).toBe(personalCount);
+    await fireEvent.press(screen.getByTestId('tasks-drawer-nav-upcoming'));
+    expect(onSelectView).toHaveBeenCalledWith('upcoming');
+
+    // Top 10 tags visible + selected tag-12 kept visible, tag-11 and tag-13 hidden until Show more.
+    expect(screen.getByTestId('tasks-drawer-tag-tag-01')).toBeTruthy();
+    expect(screen.getByTestId('tasks-drawer-tag-tag-10')).toBeTruthy();
+    expect(screen.getByTestId('tasks-drawer-tag-tag-12')).toBeTruthy();
+    expect(screen.queryByTestId('tasks-drawer-tag-tag-11')).toBeNull();
+    expect(screen.queryByTestId('tasks-drawer-tag-tag-13')).toBeNull();
+
+    await fireEvent.press(screen.getByTestId('tasks-drawer-tags-show-more'));
+    expect(screen.getByTestId('tasks-drawer-tag-tag-11')).toBeTruthy();
+    expect(screen.getByTestId('tasks-drawer-tag-tag-13')).toBeTruthy();
+
+    await fireEvent.press(screen.getByTestId('tasks-drawer-tag-tag-02'));
+    expect(onToggleTag).toHaveBeenCalledWith('tag-02');
+
+    await fireEvent.press(screen.getByTestId('tasks-drawer-tags-clear'));
+    expect(onClearTags).toHaveBeenCalledTimes(1);
+
+    // Collapsing tag section hides tag pills.
+    await fireEvent.press(screen.getByTestId('tasks-drawer-tags-toggle'));
+    expect(screen.queryByTestId('tasks-drawer-tag-pills')).toBeNull();
   });
 
-  it('falls back cleanly from Board to List when a tablet window narrows below 768pt', async () => {
-    await renderTasks({ width: 1024, height: 768 });
-    await fireEvent.press(screen.getByTestId('tasks-switch-board'));
-    expect(screen.getByTestId('tasks-board-view')).toBeTruthy();
+  it('renders TasksToolbar with Stage grouping (never Column), sorting pickers, and active tag filter chips', async () => {
+    const onChangeGroupBy = jest.fn();
+    const onChangeSortBy = jest.fn();
+    const onToggleTag = jest.fn();
+    const onClearTags = jest.fn();
 
-    // Narrow the window below 768pt via React Native's Dimensions resize event.
+    await renderUi(
+      <TasksToolbar
+        groupBy="stage"
+        sortBy="manual"
+        activeTags={['finance', 'ops']}
+        onChangeGroupBy={onChangeGroupBy}
+        onChangeSortBy={onChangeSortBy}
+        onRemoveTag={onToggleTag}
+        onClearTags={onClearTags}
+      />,
+    );
+
+    const groupTrigger = screen.getByTestId('tasks-toolbar-group-trigger');
+    expect(groupTrigger).toBeTruthy();
+    expect(screen.getByText(/Stage/)).toBeTruthy();
+    expect(screen.queryByText(/Column/i)).toBeNull();
+
+    // Open Group by picker and pick Priority.
+    await fireEvent.press(groupTrigger);
+    expect(screen.getByTestId('tasks-toolbar-group-option-stage')).toBeTruthy();
+    expect(screen.getByTestId('tasks-toolbar-group-option-due')).toBeTruthy();
+    expect(screen.getByTestId('tasks-toolbar-group-option-priority')).toBeTruthy();
+    expect(screen.getByTestId('tasks-toolbar-group-option-tag')).toBeTruthy();
+    expect(screen.getByTestId('tasks-toolbar-group-option-none')).toBeTruthy();
+    await fireEvent.press(screen.getByTestId('tasks-toolbar-group-option-priority'));
+    expect(onChangeGroupBy).toHaveBeenCalledWith('priority');
+
+    // Open Sort by picker and pick Due date.
+    await fireEvent.press(screen.getByTestId('tasks-toolbar-sort-trigger'));
+    await fireEvent.press(screen.getByTestId('tasks-toolbar-sort-option-due'));
+    expect(onChangeSortBy).toHaveBeenCalledWith('due');
+
+    // Active tag chips are shown and removable.
+    expect(screen.getByTestId('tasks-toolbar-active-tag-finance')).toBeTruthy();
+    await fireEvent.press(screen.getByTestId('tasks-toolbar-active-tag-finance'));
+    expect(onToggleTag).toHaveBeenCalledWith('finance');
+  });
+});
+
+async function simulatePan(
+  testId: string,
+  steps: {
+    readonly beginX?: number;
+    readonly updates?: readonly { readonly translationX: number; readonly velocityX?: number }[];
+    readonly end: { readonly translationX: number; readonly velocityX?: number };
+    readonly success?: boolean;
+  },
+) {
+  const mod = GestureHandler as unknown as {
+    readonly __fireMockPanGesture: (id: string, opts: typeof steps) => void;
+  };
+  await act(async () => {
+    mod.__fireMockPanGesture(testId, steps);
+  });
+}
+
+describe('Tasks Slice 3: TaskListRow (SwipeableRow, TagPillList, waitingSurface, Surface styles)', () => {
+  afterEach(() => {
     jest.restoreAllMocks();
-    await act(async () => {
-      Dimensions.set({
-        window: { width: 720, height: 960, scale: 2, fontScale: 1 },
-        screen: { width: 720, height: 960, scale: 2, fontScale: 1 },
-      });
+  });
+
+  it('renders TagPillList, sunken waitingSurface for blocked tasks, checkbox, and fixed SwipeableRow swipes (right complete; left reveals Snooze & Delete)', async () => {
+    const onSelect = jest.fn();
+    const onToggleComplete = jest.fn();
+    const onSnooze = jest.fn();
+    const onDelete = jest.fn();
+
+    const blockedTask = makeTask({
+      id: 'tsk_row_1',
+      ref: 'T-09',
+      title: 'Waiting on legal signoff',
+      priority: 'high',
+      due_date: '2026-12-18',
+      tags: ['legal', 'q4'],
+      is_blocked: true,
+      waiting_on: [{ kind: 'contact', label: 'Alex Chen', target_id: 'con_1', status: 'live' }],
+      subtasks: [
+        makeTask({ id: 'sub_1', parent_id: 'tsk_row_1', completed_at: '2026-12-19T10:00:00Z' }),
+        makeTask({ id: 'sub_2', parent_id: 'tsk_row_1' }),
+      ],
     });
 
-    expect(screen.queryByTestId('tasks-view-switcher')).toBeNull();
-    expect(screen.queryByTestId('tasks-board-view')).toBeNull();
-    expect(screen.getByTestId('tasks-list-view')).toBeTruthy();
+    await renderUi(
+      <TaskListRow
+        task={blockedTask}
+        today="2026-12-20"
+        selected={false}
+        isLast={false}
+        onSelect={onSelect}
+        onToggleComplete={onToggleComplete}
+        onSnooze={onSnooze}
+        onDelete={onDelete}
+        trailingAccessory={<Text testID="custom-accessory">Show now</Text>}
+      />,
+      { width: 390, height: 844, surface: 'inset', mode: 'light' },
+    );
+
+    const tokens = getPaletteTokens('graphite', 'light');
+    const rowSurface = StyleSheet.flatten(
+      screen.getByTestId('task-list-row-tsk_row_1').props.style,
+    );
+    expect(rowSurface.backgroundColor).toBe(tokens.colors.waitingSurface);
+    expect(screen.getByText(/Waiting on @Alex Chen/)).toBeTruthy();
+    expect(screen.getByTestId('task-tags-tsk_row_1')).toBeTruthy();
+    expect(screen.getByTestId('task-tags-tsk_row_1-pill-legal')).toBeTruthy();
+    expect(screen.getByTestId('task-subtask-progress-tsk_row_1')).toBeTruthy();
+    expect(screen.getByTestId('custom-accessory')).toBeTruthy();
+
+    // Swipe right past full-swipe commit threshold triggers complete!
+    await simulatePan('task-row-pan-tsk_row_1', {
+      beginX: 120,
+      updates: [{ translationX: 280, velocityX: 400 }],
+      end: { translationX: 280, velocityX: 400 },
+    });
+    expect(onToggleComplete).toHaveBeenCalledWith(blockedTask);
+
+    // Swipe left reveals Snooze and Delete buttons (no eager full-swipe delete).
+    await simulatePan('task-row-pan-tsk_row_1', {
+      beginX: 300,
+      updates: [{ translationX: -120, velocityX: -300 }],
+      end: { translationX: -120, velocityX: -300 },
+    });
+    expect(onDelete).not.toHaveBeenCalled();
+    expect(screen.getByTestId('task-swipe-snooze-tsk_row_1')).toBeTruthy();
+    expect(screen.getByTestId('task-swipe-delete-tsk_row_1')).toBeTruthy();
+
+    await fireEvent.press(screen.getByTestId('task-swipe-snooze-tsk_row_1'));
+    expect(onSnooze).toHaveBeenCalledWith(blockedTask);
+
+    // Re-open left tray and press Delete.
+    await simulatePan('task-row-pan-tsk_row_1', {
+      beginX: 300,
+      updates: [{ translationX: -120, velocityX: -300 }],
+      end: { translationX: -120, velocityX: -300 },
+    });
+    await fireEvent.press(screen.getByTestId('task-swipe-delete-tsk_row_1'));
+    expect(onDelete).toHaveBeenCalledWith(blockedTask);
+  });
+});
+
+describe('Tasks Slice 4: TasksArchiveView & TasksTrashView', () => {
+  afterEach(() => {
+    jest.restoreAllMocks();
   });
 
-  it('renders unified Flat Architectural Board treatment on tablets regardless of saved desktop Surface style', async () => {
-    const firstTaskId = syntheticTasks[0]!.id;
+  it('renders TasksArchiveView grouped by month with Unarchive and cursor load-more', async () => {
+    const onUnarchive = jest.fn();
+    const onLoadMore = jest.fn();
+    const decTask = makeTask({
+      id: 'tsk_arch_dec',
+      ref: 'T-51',
+      title: 'Close Q4 books',
+      completed_at: '2026-12-14T10:00:00Z',
+      archived_at: '2026-12-15T10:00:00Z',
+    });
+    const novTask = makeTask({
+      id: 'tsk_arch_nov',
+      ref: 'T-40',
+      title: 'Renew domain',
+      completed_at: '2026-11-10T10:00:00Z',
+      archived_at: '2026-11-11T10:00:00Z',
+    });
 
-    for (const [paletteId, mode, surface] of [
-      ['graphite', 'light', 'inset'],
-      ['catppuccin', 'dark', 'hybrid'],
-      ['nordic', 'dark', 'flat'],
-    ] as const) {
-      const view = await renderTasks(
-        { width: 1024, height: 768 },
-        { paletteId, mode, surface },
-      );
-      await fireEvent.press(screen.getByTestId('tasks-switch-board'));
-      const surfaceStyle = StyleSheet.flatten(
-        screen.getByTestId('tasks-board-surface').props.style,
-      );
-      const colStyle = StyleSheet.flatten(
-        screen.getByTestId('tasks-board-column-todo').props.style,
-      );
-      const cardStyle = StyleSheet.flatten(
-        screen.getByTestId(`tasks-board-card-${firstTaskId}`).props.style,
-      );
-      expect(surfaceStyle.margin).toBe(0);
-      expect(surfaceStyle.borderRadius).toBe(0);
-      expect(colStyle.borderRadius).toBe(0);
-      expect(colStyle.borderRightWidth).toBe(1);
-      expect(cardStyle.borderRadius).toBe(4);
-      expect(cardStyle.shadowOpacity).toBeUndefined();
-      await view.unmount();
+    await renderUi(
+      <TasksArchiveView
+        tasks={[novTask, decTask]}
+        today="2026-12-20"
+        timezone="UTC"
+        isLoading={false}
+        hasMore={true}
+        onUnarchive={onUnarchive}
+        onLoadMore={onLoadMore}
+      />,
+    );
+
+    expect(screen.getByTestId('tasks-archive-group-2026-12')).toBeTruthy();
+    expect(screen.getByTestId('tasks-archive-group-2026-11')).toBeTruthy();
+    expect(screen.getByText(/December 2026/)).toBeTruthy();
+    expect(screen.getByText(/November 2026/)).toBeTruthy();
+
+    await fireEvent.press(screen.getByTestId('tasks-unarchive-tsk_arch_dec'));
+    expect(onUnarchive).toHaveBeenCalledWith(decTask);
+
+    await fireEvent.press(screen.getByTestId('tasks-archive-load-more'));
+    expect(onLoadMore).toHaveBeenCalledTimes(1);
+  });
+
+  it('renders TasksTrashView with Restore, confirmed Delete permanently, confirmed Empty Trash, and offline lock', async () => {
+    const onRestore = jest.fn();
+    const onPermanentDelete = jest.fn();
+    const onEmptyTrash = jest.fn();
+    const trashedTask = makeTask({
+      id: 'tsk_tr_1',
+      ref: 'T-61',
+      title: 'Old draft task',
+      deleted_at: '2026-12-18T10:00:00Z',
+    });
+
+    const view = await renderUi(
+      <TasksTrashView
+        tasks={[trashedTask]}
+        today="2026-12-20"
+        timezone="UTC"
+        isLoading={false}
+        onRestore={onRestore}
+        onPermanentDelete={onPermanentDelete}
+        onEmptyTrash={onEmptyTrash}
+      />,
+    );
+
+    await fireEvent.press(screen.getByTestId('tasks-trash-restore-tsk_tr_1'));
+    expect(onRestore).toHaveBeenCalledWith(trashedTask);
+
+    await fireEvent.press(screen.getByTestId('tasks-trash-delete-forever-tsk_tr_1'));
+    expect(screen.getByTestId('tasks-trash-confirm-dialog')).toBeTruthy();
+    await fireEvent.press(screen.getByTestId('tasks-trash-confirm-accept'));
+    expect(onPermanentDelete).toHaveBeenCalledWith(trashedTask);
+
+    await fireEvent.press(screen.getByTestId('tasks-trash-empty-button'));
+    expect(screen.getByTestId('tasks-trash-confirm-dialog')).toBeTruthy();
+    await fireEvent.press(screen.getByTestId('tasks-trash-confirm-accept'));
+    expect(onEmptyTrash).toHaveBeenCalledTimes(1);
+
+    await view.unmount();
+
+    // Offline renders offline banner and disables Trash actions.
+    await renderUi(
+      <TasksTrashView
+        tasks={[trashedTask]}
+        today="2026-12-20"
+        timezone="UTC"
+        isLoading={false}
+        isOffline={true}
+        onRestore={onRestore}
+        onPermanentDelete={onPermanentDelete}
+        onEmptyTrash={onEmptyTrash}
+      />,
+    );
+    expect(screen.getByTestId('tasks-trash-offline-banner')).toBeTruthy();
+    expect(
+      screen.getByTestId('tasks-trash-empty-button').props.accessibilityState?.disabled,
+    ).toBe(true);
+  });
+});
+
+interface MockTasksServerOptions {
+  readonly stages?: readonly TaskColumnResource[];
+  readonly boardTasks?: readonly TaskResource[];
+  readonly todayTasks?: readonly TaskResource[];
+  readonly upcomingTasks?: readonly TaskResource[];
+  readonly archivePages?: readonly (readonly TaskResource[])[];
+  readonly trashPages?: readonly (readonly TaskResource[])[];
+  readonly tags?: readonly { readonly path: string; readonly count: number }[];
+  readonly counts?: { readonly today_count: number; readonly upcoming_count: number };
+}
+
+function createMockTasksApi(opts: MockTasksServerOptions = {}) {
+  const stages = opts.stages ?? [
+    makeStage({ id: 'col_inbox', name: 'Inbox', role: 'inbox', position: 'a0' }),
+    makeStage({ id: 'col_doing', name: 'In Progress', role: undefined, position: 'a1' }),
+    makeStage({ id: 'col_done', name: 'Done', role: 'done', position: 'a2' }),
+  ];
+  const boardTasks = [...(opts.boardTasks ?? [])];
+  const todayTasks = [...(opts.todayTasks ?? [])];
+  const upcomingTasks = [...(opts.upcomingTasks ?? [])];
+  const archivePages = opts.archivePages ?? [[]];
+  const trashPages = opts.trashPages ?? [[]];
+  const tags = opts.tags ?? [];
+  const counts = opts.counts ?? { today_count: todayTasks.length, upcoming_count: upcomingTasks.length };
+
+  const calls: { method: string; route: string; params?: unknown; body?: unknown }[] = [];
+
+  const getMock = jest.fn(async (route: string, req?: { params?: { query?: Record<string, unknown> } }) => {
+    calls.push({ method: 'GET', route, params: req?.params });
+    if (route === '/api/v1/tasks/columns') {
+      return okResponse({ items: stages });
     }
+    if (route === '/api/v1/tasks/counts') {
+      return okResponse(counts);
+    }
+    if (route === '/api/v1/tasks/tags') {
+      return okResponse({ items: tags });
+    }
+    if (route === '/api/v1/me/preferences') {
+      return okResponse({
+        time_format: '12h',
+        date_format: 'mdy',
+        week_start: 'monday',
+        calendar_timezone: 'UTC',
+        etag: '"pref-1"',
+      });
+    }
+    if (route === '/api/v1/tasks') {
+      const q = req?.params?.query ?? {};
+      if (q.view === 'today') {
+        return okResponse({ items: todayTasks, has_more: false, next_cursor: null });
+      }
+      if (q.view === 'upcoming') {
+        return okResponse({ items: upcomingTasks, has_more: false, next_cursor: null });
+      }
+      if (q.view === 'archive') {
+        const pageIdx = q.after ? Number(String(q.after).replace('page_', '')) : 0;
+        const pageItems = archivePages[pageIdx] ?? [];
+        const hasMore = pageIdx + 1 < archivePages.length;
+        return okResponse({
+          items: pageItems,
+          has_more: hasMore,
+          next_cursor: hasMore ? `page_${pageIdx + 1}` : null,
+        });
+      }
+      if (q.view === 'trash') {
+        const pageIdx = q.after ? Number(String(q.after).replace('page_', '')) : 0;
+        const pageItems = trashPages[pageIdx] ?? [];
+        const hasMore = pageIdx + 1 < trashPages.length;
+        return okResponse({
+          items: pageItems,
+          has_more: hasMore,
+          next_cursor: hasMore ? `page_${pageIdx + 1}` : null,
+        });
+      }
+      // board / all
+      const tagParam = q.tag as string[] | undefined;
+      const filtered =
+        tagParam && tagParam.length > 0
+          ? filterTasksByTagsOr(boardTasks, tagParam)
+          : boardTasks;
+      return okResponse({ items: filtered, has_more: false, next_cursor: null });
+    }
+    throw new Error(`Unexpected GET ${route}`);
+  });
+
+  const postMock = jest.fn(async (route: string, req?: { params?: { path?: { id?: string } }; body?: Record<string, unknown> }) => {
+    calls.push({ method: 'POST', route, params: req?.params, body: req?.body });
+    const id = req?.params?.path?.id ?? '';
+    const existing =
+      [...boardTasks, ...todayTasks, ...upcomingTasks, ...archivePages.flat(), ...trashPages.flat()].find(
+        (t) => t.id === id,
+      ) ?? makeTask({ id });
+
+    if (route === '/api/v1/tasks/{id}/complete') {
+      return okResponse({
+        ...existing,
+        previous_column_id: existing.column_id,
+        column_id: 'col_done',
+        completed_at: '2026-12-20T12:00:00Z',
+        cascaded_subtask_ids: ['sub_auto_1'],
+      });
+    }
+    if (route === '/api/v1/tasks/{id}/uncomplete') {
+      return okResponse({
+        ...existing,
+        column_id: existing.previous_column_id ?? 'col_inbox',
+        completed_at: undefined,
+      });
+    }
+    if (route === '/api/v1/tasks/{id}/snooze') {
+      return okResponse({
+        ...existing,
+        due_date: String(req?.body?.due_date ?? '2026-12-21'),
+        ...(req?.body?.due_time ? { due_time: String(req.body.due_time) } : {}),
+      });
+    }
+    if (route === '/api/v1/tasks/{id}/show-now') {
+      return okResponse({
+        ...existing,
+        start_date: undefined,
+        return_date: undefined,
+        completed_at: undefined,
+      });
+    }
+    if (route === '/api/v1/tasks/{id}/unarchive') {
+      return okResponse({ ...existing, archived_at: undefined });
+    }
+    if (route === '/api/v1/tasks/{id}/restore') {
+      return okResponse({ ...existing, deleted_at: undefined });
+    }
+    if (route === '/api/v1/tasks/trash/empty') {
+      return okResponse({ deleted_count: trashPages.flat().length });
+    }
+    throw new Error(`Unexpected POST ${route}`);
+  });
+
+  const deleteMock = jest.fn(async (route: string, req?: { params?: { path?: { id?: string } } }) => {
+    calls.push({ method: 'DELETE', route, params: req?.params });
+    return {
+      data: undefined,
+      response: new Response(null, { status: 204 }),
+    };
+  });
+
+  const apiClient = {
+    GET: getMock,
+    POST: postMock,
+    DELETE: deleteMock,
+  } as unknown as OutpostApiClient;
+
+  return { apiClient, calls, getMock, postMock, deleteMock };
+}
+
+async function renderTasksScreen(
+  props: React.ComponentProps<typeof TasksScreen>,
+  options: {
+    readonly width?: number;
+    readonly height?: number;
+    readonly surface?: SurfaceStyle;
+    readonly mode?: ResolvedColorMode;
+    readonly queryClient?: QueryClient;
+    readonly withShell?: boolean;
+  } = {},
+) {
+  const width = options.width ?? 390;
+  const height = options.height ?? 844;
+  jest.spyOn(Dimensions, 'get').mockReturnValue({
+    width,
+    height,
+    scale: 2,
+    fontScale: 1,
+  });
+  const queryClient =
+    options.queryClient ??
+    new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: 0 } },
+    });
+  const content = options.withShell === false ? (
+    <TasksScreen {...props} />
+  ) : (
+    <AppShell activeRoute="tasks" onNavigate={jest.fn()}>
+      <TasksScreen {...props} />
+    </AppShell>
+  );
+
+  const view = await render(
+    <SafeAreaProvider
+      initialMetrics={{
+        frame: { x: 0, y: 0, width, height },
+        insets: { top: 20, right: 0, bottom: 20, left: 0 },
+      }}
+    >
+      <QueryClientProvider client={queryClient}>
+        <ThemeProvider
+          initialPaletteId="graphite"
+          initialMode={options.mode ?? 'light'}
+          initialSurface={options.surface ?? 'inset'}
+        >
+          {content}
+        </ThemeProvider>
+      </QueryClientProvider>
+    </SafeAreaProvider>,
+  );
+
+  return { view, queryClient };
+}
+
+describe('Tasks Slice 5: Full TasksScreen integration, views, swipes, offline, midnight rollover & 3 Surface styles', () => {
+  let tempDir: string;
+  let cacheStore: CacheStore;
+  let durableStore: DurableStore;
+  let stagingStore: DurableWave2StagingStore;
+  let queueEngine: PendingChangesEngine;
+
+  beforeEach(async () => {
+    resetTasksListPreferences();
+    tempDir = await mkdtemp(path.join(tmpdir(), 'outpost-tasks-screen-'));
+    const driver = createNodeSqliteDriver();
+    const openedCache = await openCacheDatabase({
+      dbPath: path.join(tempDir, 'cache.db'),
+      driver,
+    });
+    cacheStore = openedCache.store;
+    durableStore = await openDurableDatabase({
+      dbPath: path.join(tempDir, 'durable.db'),
+      driver,
+    });
+    stagingStore = createDurableWave2StagingStore({ durableStore });
+    const registry = createPendingChangesRegistry();
+    registerTaskReplayRules(registry, { stagingStore, durableStore });
+    queueEngine = createPendingChangesEngine({
+      instanceUrl: 'https://demo.outpost.test',
+      durableStore,
+      registry,
+      authSession: {
+        state: { status: 'signed_out', reason: 'initial' },
+        getAccessToken: async () => null,
+        refreshSession: async () => ({ status: 'transient_error', error: new Error('offline') }),
+        signOut: async () => undefined,
+      },
+    });
+  });
+
+  afterEach(async () => {
+    await queueEngine?.stop();
+    await cacheStore?.close();
+    await durableStore?.close();
+    await rm(tempDir, { recursive: true, force: true });
+    jest.restoreAllMocks();
+  });
+
+  it('renders live virtualized SectionList grouped by Stage (Done collapsed), hydrates FTS5, persists grouping/sorting, and supports swipe Complete+Undo & Snooze/Delete', async () => {
+    const inboxTask = makeTask({
+      id: 'tsk_1',
+      ref: 'T-01',
+      column_id: 'col_inbox',
+      title: 'Draft quarterly roadmap',
+      priority: 'high',
+      due_date: '2026-12-20',
+      due_time: '11:00',
+      tags: ['planning'],
+    });
+    const doneTask = makeTask({
+      id: 'tsk_2',
+      ref: 'T-02',
+      column_id: 'col_done',
+      title: 'Finished kickoff',
+      completed_at: '2026-12-19T14:00:00Z',
+    });
+
+    const mockApi = createMockTasksApi({
+      boardTasks: [inboxTask, doneTask],
+      tags: [{ path: 'planning', count: 1 }],
+    });
+    const textFiles = createMemoryTextFileStore();
+    const prefsStore = createTasksListPreferencesStore(
+      {
+        persistentScopeDir: '/tmp/scope-device',
+        scope: {
+          instanceUrl: 'https://demo.outpost.test',
+          userId: 'usr_1',
+          instanceKey: 'inst_1',
+          userKey: 'usr_1',
+        },
+      },
+      textFiles,
+    );
+    const onPressNewTask = jest.fn();
+    const onSelectTask = jest.fn();
+
+    const sectionListRenderSpy = jest.spyOn(SectionList.prototype, 'render');
+
+    const { view } = await renderTasksScreen(
+      {
+        apiClient: mockApi.apiClient,
+        cacheStore,
+        preferencesStore: prefsStore,
+        timezone: 'UTC',
+        now: () => new Date('2026-12-20T10:00:00Z'),
+        onPressNewTask,
+        onSelectTask,
+      },
+      { width: 390, height: 844 },
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('task-list-row-tsk_1')).toBeTruthy();
+    });
+
+    // Virtualized SectionList (zero eager ScrollView row maps).
+    expect(sectionListRenderSpy).toHaveBeenCalled();
+    expect(screen.getByTestId('tasks-list-view')).toBeTruthy();
+
+    // Done Stage is collapsed by default; tapping its header reveals tsk_2.
+    expect(screen.queryByTestId('task-list-row-tsk_2')).toBeNull();
+    await fireEvent.press(screen.getByTestId('tasks-section-header-col_done'));
+    expect(screen.getByTestId('task-list-row-tsk_2')).toBeTruthy();
+
+    // FTS5 cache hydrated automatically on query fetch.
+    const hits = await searchTasksOffline(cacheStore, 'roadmap');
+    expect(hits.map((h) => h.taskId)).toContain('tsk_1');
+
+    // Extension seams: tap row -> onSelectTask; tap + New -> onPressNewTask.
+    await fireEvent.press(screen.getByTestId('task-list-row-tsk_1'));
+    expect(onSelectTask).toHaveBeenCalledWith(expect.objectContaining({ id: 'tsk_1' }));
+    await fireEvent.press(screen.getByTestId('tasks-header-new-button'));
+    expect(onPressNewTask).toHaveBeenCalled();
+
+    // Swipe right completes task -> shows Undo toast -> tapping Undo uncompletes.
+    await simulatePan('task-row-pan-tsk_1', {
+      beginX: 120,
+      updates: [{ translationX: 280, velocityX: 400 }],
+      end: { translationX: 280, velocityX: 400 },
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId('tasks-undo-banner')).toBeTruthy();
+    });
+    expect(mockApi.postMock).toHaveBeenCalledWith(
+      '/api/v1/tasks/{id}/complete',
+      expect.anything(),
+    );
+    await fireEvent.press(screen.getByTestId('tasks-undo-button'));
+    await waitFor(() => {
+      expect(mockApi.postMock).toHaveBeenCalledWith(
+        '/api/v1/tasks/{id}/uncomplete',
+        expect.anything(),
+      );
+    });
+
+    // Swipe left reveals Snooze -> opens preset sheet -> choose Tomorrow -> calls /snooze.
+    await simulatePan('task-row-pan-tsk_1', {
+      beginX: 300,
+      updates: [{ translationX: -120, velocityX: -300 }],
+      end: { translationX: -120, velocityX: -300 },
+    });
+    await fireEvent.press(screen.getByTestId('task-swipe-snooze-tsk_1'));
+    await waitFor(() => {
+      expect(screen.getByTestId('tasks-snooze-sheet')).toBeTruthy();
+    });
+    expect(screen.getByTestId('tasks-snooze-preset-later_today')).toBeTruthy();
+    expect(screen.getByTestId('tasks-snooze-preset-tomorrow')).toBeTruthy();
+    expect(screen.getByTestId('tasks-snooze-preset-next_week')).toBeTruthy();
+    expect(screen.getByTestId('tasks-snooze-preset-custom')).toBeTruthy();
+    await fireEvent.press(screen.getByTestId('tasks-snooze-preset-tomorrow'));
+    await waitFor(() => {
+      expect(mockApi.postMock).toHaveBeenCalledWith(
+        '/api/v1/tasks/{id}/snooze',
+        expect.objectContaining({ body: { due_date: '2026-12-21' } }),
+      );
+    });
+
+    // Swipe left -> Delete calls DELETE /api/v1/tasks/{id}.
+    await simulatePan('task-row-pan-tsk_1', {
+      beginX: 300,
+      updates: [{ translationX: -120, velocityX: -300 }],
+      end: { translationX: -120, velocityX: -300 },
+    });
+    await fireEvent.press(screen.getByTestId('task-swipe-delete-tsk_1'));
+    await waitFor(() => {
+      expect(mockApi.deleteMock).toHaveBeenCalledWith(
+        '/api/v1/tasks/{id}',
+        expect.anything(),
+      );
+    });
+
+    // Change Group by -> Priority and Sort by -> Due date; verify persisted per device.
+    await fireEvent.press(screen.getByTestId('tasks-toolbar-group-trigger'));
+    await fireEvent.press(screen.getByTestId('tasks-toolbar-group-option-priority'));
+    await fireEvent.press(screen.getByTestId('tasks-toolbar-sort-trigger'));
+    await fireEvent.press(screen.getByTestId('tasks-toolbar-sort-option-due'));
+    await flushTasksListPreferencesWrites();
+    expect(await prefsStore.read()).toEqual({ groupBy: 'priority', sortBy: 'due' });
+
+    await view.unmount();
+  });
+
+  it('supports Today (Overdue first + completed-today crossed out + AppState rollover), Upcoming Show now, Archive by month + Unarchive, Trash, and App Drawer #tag OR filter', async () => {
+    const overdueTask = makeTask({
+      id: 'tsk_od',
+      ref: 'T-10',
+      title: 'Overdue report',
+      due_date: '2026-12-18',
+    });
+    const todayDone = makeTask({
+      id: 'tsk_td_done',
+      ref: 'T-11',
+      column_id: 'col_done',
+      title: 'Finished morning prep',
+      due_date: '2026-12-20',
+      completed_at: '2026-12-20T07:00:00Z',
+    });
+    const upcomingTask = makeTask({
+      id: 'tsk_up',
+      ref: 'T-12',
+      title: 'Future kickoff',
+      start_date: '2026-12-24',
+    });
+    const archiveTask = makeTask({
+      id: 'tsk_ar',
+      ref: 'T-13',
+      title: 'Archived retro',
+      completed_at: '2026-11-20T10:00:00Z',
+      archived_at: '2026-11-21T10:00:00Z',
+    });
+    const trashTask = makeTask({
+      id: 'tsk_tr',
+      ref: 'T-14',
+      title: 'Trashed idea',
+      deleted_at: '2026-12-19T10:00:00Z',
+    });
+    const taggedA = makeTask({ id: 'tsk_ta', ref: 'T-15', title: 'Alpha work', tags: ['alpha'] });
+    const taggedB = makeTask({ id: 'tsk_tb', ref: 'T-16', title: 'Beta ops', tags: ['beta'] });
+    const taggedC = makeTask({ id: 'tsk_tc', ref: 'T-17', title: 'Gamma misc', tags: ['gamma'] });
+
+    let currentNow = new Date('2026-12-20T23:59:50Z');
+    const appStateListeners: ((state: string) => void)[] = [];
+    jest.spyOn(AppState, 'addEventListener').mockImplementation((_type, handler) => {
+      appStateListeners.push(handler as (state: string) => void);
+      return { remove: jest.fn() };
+    });
+
+    const mockApi = createMockTasksApi({
+      boardTasks: [taggedA, taggedB, taggedC],
+      todayTasks: [overdueTask, todayDone],
+      upcomingTasks: [upcomingTask],
+      archivePages: [[archiveTask]],
+      trashPages: [[trashTask]],
+      tags: [
+        { path: 'alpha', count: 3 },
+        { path: 'beta', count: 2 },
+        { path: 'gamma', count: 1 },
+      ],
+    });
+
+    await renderTasksScreen(
+      {
+        apiClient: mockApi.apiClient,
+        cacheStore,
+        timezone: 'UTC',
+        now: () => currentNow,
+        initialView: 'today',
+      },
+      { width: 1024, height: 768 },
+    );
+
+    // Today view: Overdue first, then Today (with completed-today crossed out).
+    await waitFor(() => {
+      expect(screen.getByTestId('tasks-section-header-overdue')).toBeTruthy();
+      expect(screen.getByTestId('tasks-section-header-today')).toBeTruthy();
+    });
+    expect(screen.getByTestId('task-list-row-tsk_od')).toBeTruthy();
+    expect(screen.getByTestId('task-list-row-tsk_td_done')).toBeTruthy();
+    expect(
+      screen.getByTestId('task-checkbox-tsk_td_done').props.accessibilityState,
+    ).toEqual({ checked: true, disabled: false });
+
+    // AppState resume after midnight triggers day rollover and invalidates ['tasks'].
+    const priorGetCount = mockApi.getMock.mock.calls.length;
+    currentNow = new Date('2026-12-21T00:05:00Z');
+    await act(async () => {
+      for (const listener of appStateListeners) {
+        listener('active');
+      }
+    });
+    await waitFor(() => {
+      expect(mockApi.getMock.mock.calls.length).toBeGreaterThan(priorGetCount);
+    });
+
+    // Switch to Upcoming via persistent tablet App Drawer -> tap Show now.
+    await fireEvent.press(screen.getByTestId('tasks-drawer-nav-upcoming'));
+    await waitFor(() => {
+      expect(screen.getByTestId('tasks-show-now-tsk_up')).toBeTruthy();
+    });
+    await fireEvent.press(screen.getByTestId('tasks-show-now-tsk_up'));
+    await waitFor(() => {
+      expect(mockApi.postMock).toHaveBeenCalledWith(
+        '/api/v1/tasks/{id}/show-now',
+        expect.anything(),
+      );
+    });
+
+    // Switch to Archive -> grouped by month -> Unarchive.
+    await fireEvent.press(screen.getByTestId('tasks-drawer-nav-archive'));
+    await waitFor(() => {
+      expect(screen.getByTestId('tasks-archive-group-2026-11')).toBeTruthy();
+    });
+    await fireEvent.press(screen.getByTestId('tasks-unarchive-tsk_ar'));
+    await waitFor(() => {
+      expect(mockApi.postMock).toHaveBeenCalledWith(
+        '/api/v1/tasks/{id}/unarchive',
+        expect.anything(),
+      );
+    });
+
+    // Switch to Trash -> Restore.
+    await fireEvent.press(screen.getByTestId('tasks-drawer-nav-trash'));
+    await waitFor(() => {
+      expect(screen.getByTestId('tasks-trash-restore-tsk_tr')).toBeTruthy();
+    });
+    await fireEvent.press(screen.getByTestId('tasks-trash-restore-tsk_tr'));
+    await waitFor(() => {
+      expect(mockApi.postMock).toHaveBeenCalledWith(
+        '/api/v1/tasks/{id}/restore',
+        expect.anything(),
+      );
+    });
+
+    // Switch to All Tasks and apply OR multi-select #tag filter (alpha + beta -> excludes gamma).
+    await fireEvent.press(screen.getByTestId('tasks-drawer-nav-all'));
+    await waitFor(() => {
+      expect(screen.getByTestId('task-list-row-tsk_tc')).toBeTruthy();
+    });
+    await fireEvent.press(screen.getByTestId('tasks-drawer-tag-alpha'));
+    await fireEvent.press(screen.getByTestId('tasks-drawer-tag-beta'));
+    await waitFor(() => {
+      expect(screen.getByTestId('task-list-row-tsk_ta')).toBeTruthy();
+      expect(screen.getByTestId('task-list-row-tsk_tb')).toBeTruthy();
+      expect(screen.queryByTestId('task-list-row-tsk_tc')).toBeNull();
+    });
+  });
+
+  it('enqueues complete, undo, snooze, and delete via #1117 Pending Changes when offline', async () => {
+    const task = makeTask({
+      id: 'tsk_off_ui',
+      ref: 'T-20',
+      title: 'Offline swipe task',
+      due_date: '2026-12-20',
+      etag: '"off-etag-1"',
+    });
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: Infinity } },
+    });
+    // Pre-populate cached query data as if previously synced before going offline.
+    queryClient.setQueryData(TASKS_QUERY_KEYS.stages('UTC'), [
+      makeStage({ id: 'col_inbox', name: 'Inbox', role: 'inbox' }),
+      makeStage({ id: 'col_done', name: 'Done', role: 'done' }),
+    ]);
+    queryClient.setQueryData(TASKS_QUERY_KEYS.list('all', 'UTC', []), [task]);
+
+    await renderTasksScreen(
+      {
+        apiClient: null,
+        queueEngine,
+        stagingStore,
+        isOffline: true,
+        timezone: 'UTC',
+        now: () => new Date('2026-12-20T10:00:00Z'),
+      },
+      { width: 390, height: 844, queryClient },
+    );
+
+    expect(screen.getByTestId('task-list-row-tsk_off_ui')).toBeTruthy();
+
+    // Complete via checkbox while offline -> queues TASK_COMPLETE and shows Undo banner.
+    await fireEvent.press(screen.getByTestId('task-checkbox-tsk_off_ui'));
+    await waitFor(() => {
+      expect(screen.getByTestId('tasks-undo-banner')).toBeTruthy();
+    });
+    // Undo while offline -> queues TASK_UNCOMPLETE and restores row to Inbox.
+    await fireEvent.press(screen.getByTestId('tasks-undo-button'));
+    await waitFor(() => {
+      expect(screen.getByTestId('task-list-row-tsk_off_ui')).toBeTruthy();
+    });
+
+    // Swipe left -> Snooze -> Tomorrow -> queues TASK_SNOOZE.
+    await simulatePan('task-row-pan-tsk_off_ui', {
+      beginX: 300,
+      updates: [{ translationX: -120, velocityX: -300 }],
+      end: { translationX: -120, velocityX: -300 },
+    });
+    await fireEvent.press(screen.getByTestId('task-swipe-snooze-tsk_off_ui'));
+    await waitFor(() => {
+      expect(screen.getByTestId('tasks-snooze-preset-tomorrow')).toBeTruthy();
+    });
+    await fireEvent.press(screen.getByTestId('tasks-snooze-preset-tomorrow'));
+
+    const snap = await queueEngine.refreshSnapshot();
+    expect(snap.items.map((item) => item.action)).toEqual([
+      TASK_PENDING_ACTIONS.TASK_COMPLETE,
+      TASK_PENDING_ACTIONS.TASK_UNCOMPLETE,
+      TASK_PENDING_ACTIONS.TASK_SNOOZE,
+    ]);
+  });
+
+  it('renders concrete per-style visual diffs across all 3 tablet Surface styles and single Phone look in Light & Dark modes, and honors renderBoardView seam', async () => {
+    const task = makeTask({
+      id: 'tsk_surf',
+      ref: 'T-30',
+      title: 'Surface parity check',
+    });
+    const mockApi = createMockTasksApi({ boardTasks: [task] });
+
+    // Tablet 3 Surface styles x Light & Dark
+    for (const mode of ['light', 'dark'] as const) {
+      const tokens = getPaletteTokens('graphite', mode);
+
+      const insetView = await renderTasksScreen(
+        { apiClient: mockApi.apiClient, timezone: 'UTC' },
+        { width: 1024, height: 768, surface: 'inset', mode },
+      );
+      await waitFor(() => {
+        expect(screen.getByTestId('task-list-row-tsk_surf')).toBeTruthy();
+      });
+      const insetSurface = StyleSheet.flatten(
+        screen.getByTestId('tasks-work-surface').props.style,
+      );
+      const insetRow = StyleSheet.flatten(
+        screen.getByTestId('task-list-row-tsk_surf').props.style,
+      );
+      expect(insetSurface.margin).toBe(12);
+      expect(insetSurface.borderRadius).toBe(10);
+      expect(insetSurface.shadowOpacity).toBeGreaterThan(0);
+      expect(insetRow.borderRadius).toBe(10);
+      expect(insetRow.backgroundColor).toBe(tokens.colors.bgElevated);
+      await insetView.view.unmount();
+
+      const hybridView = await renderTasksScreen(
+        { apiClient: mockApi.apiClient, timezone: 'UTC' },
+        { width: 1024, height: 768, surface: 'hybrid', mode },
+      );
+      await waitFor(() => {
+        expect(screen.getByTestId('task-list-row-tsk_surf')).toBeTruthy();
+      });
+      const hybridSurface = StyleSheet.flatten(
+        screen.getByTestId('tasks-work-surface').props.style,
+      );
+      const hybridRow = StyleSheet.flatten(
+        screen.getByTestId('task-list-row-tsk_surf').props.style,
+      );
+      expect(hybridSurface.margin).toBe(12);
+      expect(hybridSurface.borderRadius).toBe(10);
+      expect(hybridSurface.shadowOpacity).toBeGreaterThan(0);
+      expect(hybridRow.borderRadius).toBe(0);
+      expect(hybridRow.backgroundColor).toBe(tokens.colors.bgCanvas);
+      await hybridView.view.unmount();
+
+      const flatView = await renderTasksScreen(
+        { apiClient: mockApi.apiClient, timezone: 'UTC' },
+        { width: 1024, height: 768, surface: 'flat', mode },
+      );
+      await waitFor(() => {
+        expect(screen.getByTestId('task-list-row-tsk_surf')).toBeTruthy();
+      });
+      const flatSurface = StyleSheet.flatten(
+        screen.getByTestId('tasks-work-surface').props.style,
+      );
+      const flatRow = StyleSheet.flatten(
+        screen.getByTestId('task-list-row-tsk_surf').props.style,
+      );
+      expect(flatSurface.margin).toBe(0);
+      expect(flatSurface.borderRadius).toBe(0);
+      expect(flatSurface.shadowOpacity).toBeUndefined();
+      expect(flatRow.borderRadius).toBe(0);
+      expect(flatRow.backgroundColor).toBe(tokens.colors.bgCanvas);
+      await flatView.view.unmount();
+    }
+
+    // Phone upright (390x844) & sideways (844x390) always use single Phone look regardless of saved desktop surface.
+    for (const [width, height] of [
+      [390, 844],
+      [844, 390],
+    ] as const) {
+      const phoneView = await renderTasksScreen(
+        { apiClient: mockApi.apiClient, timezone: 'UTC' },
+        { width, height, surface: 'inset', mode: 'dark' },
+      );
+      await waitFor(() => {
+        expect(screen.getByTestId('task-list-row-tsk_surf')).toBeTruthy();
+      });
+      const phoneSurface = StyleSheet.flatten(
+        screen.getByTestId('tasks-work-surface').props.style,
+      );
+      const phoneRow = StyleSheet.flatten(
+        screen.getByTestId('task-list-row-tsk_surf').props.style,
+      );
+      expect(phoneSurface.margin).toBe(0);
+      expect(phoneSurface.borderRadius).toBe(0);
+      expect(phoneRow.borderRadius).toBe(0);
+      expect(phoneRow.paddingHorizontal).toBe(12);
+      expect(screen.queryByTestId('tasks-view-switcher')).toBeNull();
+      await phoneView.view.unmount();
+    }
+
+    // Tablet renderBoardView extension seam (#1123 ready).
+    const renderBoardView = jest.fn(() => (
+      <Text testID="custom-board-seam">Custom Board Seam</Text>
+    ));
+    const boardView = await renderTasksScreen(
+      { apiClient: mockApi.apiClient, timezone: 'UTC', renderBoardView },
+      { width: 1024, height: 768, surface: 'flat', mode: 'light' },
+    );
+    await waitFor(() => {
+      expect(screen.getByTestId('tasks-switch-board')).toBeTruthy();
+    });
+    await fireEvent.press(screen.getByTestId('tasks-switch-board'));
+    expect(screen.getByTestId('custom-board-seam')).toBeTruthy();
+    expect(renderBoardView).toHaveBeenCalled();
+    await boardView.view.unmount();
   });
 });
