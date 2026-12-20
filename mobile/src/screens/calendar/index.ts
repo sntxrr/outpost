@@ -5,6 +5,11 @@ export {
 } from './CalendarAgendaView';
 
 export {
+  CalendarDrawerContent,
+  type CalendarDrawerContentProps,
+} from './CalendarDrawerContent';
+
+export {
   CalendarMonthView,
   type CalendarMonthViewProps,
 } from './CalendarMonthView';
@@ -12,10 +17,31 @@ export {
 export {
   CalendarScreen,
   resolveCalendarSwipeDirection,
+  type CalendarDetailPanelContext,
   type CalendarScreenProps,
   type CalendarSwipeEvaluationInput,
   type CalendarViewExtensionContext,
 } from './CalendarScreen';
+
+export {
+  CalendarTimeGrid,
+  HOUR_HEIGHT_PT,
+  type CalendarTimeGridProps,
+  type TimeGridDragPreview,
+  type TimeGridSlotTarget,
+} from './CalendarTimeGrid';
+
+export {
+  CalendarSyncConflictBanner,
+  CalendarTrashView,
+  type CalendarSyncConflictBannerProps,
+  type CalendarTrashViewProps,
+} from './CalendarTrashView';
+
+export {
+  CalendarWeekStackedView,
+  type CalendarWeekStackedViewProps,
+} from './CalendarWeekStackedView';
 
 export {
   consumeCalendarNavigationRequest,
@@ -33,6 +59,7 @@ export {
 
 export {
   BIRTHDAYS_CALENDAR_COLOR,
+  CALENDAR_COLOR_PALETTE,
   CALENDAR_VIEW_LABELS,
   DEFAULT_CALENDAR_COLOR,
   MONTH_ACCESSIBILITY_BAR_FONT_SCALE,
@@ -41,18 +68,25 @@ export {
   TASK_CHIP_FIXED_HEIGHT,
   TASKS_CALENDAR_COLOR,
   buildAgendaSections,
+  buildCalendarSyncSettingsUrl,
   buildMonthGridWeeks,
+  deriveCalendarSyncBanner,
   firstOfWorkWeek,
   formatCalendarPeriodTitle,
   formatDualEventTime,
   formatDualHourRow,
+  isAllDayStripItem,
   isCalendarViewMode,
+  layoutTimedGridItems,
+  nextCalendarColor,
   projectScheduleItems,
   resolveCalendarViewForLayout,
   resolveDualTimeZoneContext,
   shouldUseMonthBarFallback,
   sortItemsForDay,
   stepCalendarDate,
+  syncAttentionReason,
+  syncConnectionNeedsAttention,
   todayForCalendarView,
   visibleDaysForView,
   type AgendaDaySection,
@@ -60,8 +94,12 @@ export {
   type BirthdayOccurrence,
   type BuildAgendaSectionsInput,
   type BuildMonthGridWeeksInput,
+  type CalendarColorOption,
   type CalendarEventResource,
+  type CalendarSyncBannerInfo,
+  type CalendarSyncConnection,
   type CalendarTaskResource,
+  type CalendarTrashItemResource,
   type CalendarViewMode,
   type DualEventTimeInput,
   type DualEventTimeLabel,
@@ -72,6 +110,7 @@ export {
   type ProjectedEventItem,
   type ProjectedScheduleItem,
   type ProjectedTaskItem,
+  type TimedGridBlock,
 } from './calendar-projection';
 
 export {
@@ -79,24 +118,35 @@ export {
   CALENDAR_VIEW_PREFERENCES_FILENAME,
   DEFAULT_CALENDAR_VIEW_PREFERENCES,
   createCalendarViewPreferencesStore,
+  createLocalCalendar,
+  deleteCalendarTrashItem,
+  emptyCalendarTrash,
   fetchBirthdayOccurrencesRange,
   fetchCalendarOccurrencesRange,
   fetchCalendarPreferences,
+  fetchCalendarSyncConnections,
   fetchCalendarTasksRange,
+  fetchCalendarTrashPage,
   flushCalendarViewPreferencesWrites,
   getCalendarViewPreferences,
   hydrateCalendarViewPreferences,
+  patchCalendarBuiltInVisibility,
   resetCalendarViewPreferences,
+  restoreCalendarTrashItem,
   setCalendarViewPreferencesTextFileStore,
   setRememberedCalendarView,
   toggleCalendarTaskCompletion,
+  updateCalendar,
   useCalendarBirthdaysQuery,
   useCalendarCalendarsQuery,
   useCalendarOccurrencesQuery,
   useCalendarPreferencesQuery,
+  useCalendarSyncConnectionsQuery,
   useCalendarTasksQuery,
+  useCalendarTrashQuery,
   useCalendarViewPreference,
   type CalendarOccurrencesRangeResult,
+  type CalendarTrashPageResult,
   type CalendarViewPreferences,
   type CalendarViewPreferencesStore,
   type FetchBirthdayOccurrencesRangeOptions,

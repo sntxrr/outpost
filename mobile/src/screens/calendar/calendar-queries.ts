@@ -1,4 +1,5 @@
 import {
+  checkResponse,
   newIdempotencyKey,
   requireData,
   type OutpostApiClient,
@@ -39,7 +40,9 @@ import {
   resolveCalendarViewForLayout,
   type BirthdayOccurrence,
   type CalendarEventResource,
+  type CalendarSyncConnection,
   type CalendarTaskResource,
+  type CalendarTrashItemResource,
   type CalendarViewMode,
 } from './calendar-projection';
 
@@ -51,6 +54,8 @@ import {
 export const CALENDAR_QUERY_KEYS = {
   root: ['calendar'] as const,
   calendars: CALENDARS_QUERY_KEY,
+  syncConnections: ['calendar', 'sync-connections'] as const,
+  trash: ['calendar', 'trash'] as const,
   occurrences: (start: string, end: string, timezone: string) =>
     ['calendar', 'occurrences', start, end, timezone] as const,
   birthdaysRoot: ['calendar-birthdays'] as const,
@@ -345,6 +350,185 @@ export async function fetchCalendarPreferences(
     signal: options?.signal,
   });
   return requireData(result);
+}
+
+/** Creates a local Outpost calendar (`POST /api/v1/calendars`) with `Idempotency-Key`. */
+export async function createLocalCalendar(
+  apiClient: OutpostApiClient,
+  input: {
+    readonly name: string;
+    readonly color?: string;
+    readonly idempotencyKey?: string;
+  },
+): Promise<CalendarResource> {
+  const name = input.name.trim();
+  const body = {
+    name,
+    ...(input.color ? { color: input.color } : {}),
+  };
+  const result = await apiClient.POST('/api/v1/calendars', {
+    body,
+    params: {
+      header: {
+        'Idempotency-Key': input.idempotencyKey ?? newIdempotencyKey(),
+      },
+    },
+  });
+  return requireData(result);
+}
+
+/** Updates a Calendar's display name, color, visibility, or DAV exposure (`PATCH /api/v1/calendars/{id}` with `If-Match`). */
+export async function updateCalendar(
+  apiClient: OutpostApiClient,
+  calendar: Pick<CalendarResource, 'id' | 'etag'>,
+  patch: {
+    readonly name?: string;
+    readonly color?: string;
+    readonly hidden?: boolean;
+    readonly dav_exposed?: boolean;
+  },
+): Promise<CalendarResource> {
+  const result = await apiClient.PATCH('/api/v1/calendars/{id}', {
+    body: patch,
+    params: {
+      path: { id: calendar.id },
+      header: calendar.etag ? { 'If-Match': calendar.etag } : {},
+    },
+  });
+  return requireData(result);
+}
+
+/** Updates Birthdays or `Tasks calendar` visibility on `/api/v1/me/preferences` with `If-Match`. */
+export async function patchCalendarBuiltInVisibility(
+  apiClient: OutpostApiClient,
+  prefs: Pick<ServerPreferences, 'etag'>,
+  patch: {
+    readonly calendar_birthdays_visible?: boolean;
+    readonly calendar_tasks_visible?: boolean;
+  },
+): Promise<ServerPreferences> {
+  const result = await apiClient.PATCH('/api/v1/me/preferences', {
+    body: patch,
+    params: {
+      header: prefs.etag ? { 'If-Match': prefs.etag } : {},
+    },
+  });
+  return requireData(result);
+}
+
+/** Lists Calendar Sync Connections (`/api/v1/sync/connections`) across pages. */
+export async function fetchCalendarSyncConnections(
+  apiClient: OutpostApiClient,
+  options?: { readonly signal?: AbortSignal },
+): Promise<readonly CalendarSyncConnection[]> {
+  const items: CalendarSyncConnection[] = [];
+  const seen = new Set<string>();
+  let after: string | undefined;
+
+  for (;;) {
+    const result = await apiClient.GET('/api/v1/sync/connections', {
+      signal: options?.signal,
+      params: {
+        query: {
+          limit: 100,
+          ...(after ? { after } : {}),
+        },
+      },
+    });
+    const page = requireData(result);
+    for (const item of page.items ?? []) {
+      if (!seen.has(item.id)) {
+        seen.add(item.id);
+        items.push(item);
+      }
+    }
+    if (!page.has_more || !page.next_cursor) {
+      break;
+    }
+    after = page.next_cursor;
+  }
+
+  return items;
+}
+
+export interface CalendarTrashPageResult {
+  readonly items: readonly CalendarTrashItemResource[];
+  readonly retentionDays: number;
+  readonly hasMore: boolean;
+  readonly nextCursor: string | null;
+}
+
+/** Lists one page of Calendar Trash (`/api/v1/calendar/trash`). */
+export async function fetchCalendarTrashPage(
+  apiClient: OutpostApiClient,
+  options?: { readonly cursor?: string; readonly limit?: number; readonly signal?: AbortSignal },
+): Promise<CalendarTrashPageResult> {
+  const result = await apiClient.GET('/api/v1/calendar/trash', {
+    signal: options?.signal,
+    params: {
+      query: {
+        limit: options?.limit ?? 50,
+        ...(options?.cursor ? { cursor: options.cursor } : {}),
+      },
+    },
+  });
+  const body = requireData(result);
+  return {
+    items: body.items ?? [],
+    retentionDays: body.retention_days ?? 30,
+    hasMore: Boolean(body.has_more),
+    nextCursor: body.next_cursor ?? null,
+  };
+}
+
+/** Restores a trashed Calendar event (`POST /api/v1/calendar/trash/{id}/restore`). */
+export async function restoreCalendarTrashItem(
+  apiClient: OutpostApiClient,
+  eventId: string,
+): Promise<void> {
+  const result = await apiClient.POST('/api/v1/calendar/trash/{id}/restore', {
+    params: { path: { id: eventId } },
+  });
+  requireData(result);
+}
+
+/** Permanently deletes a trashed Calendar event (`DELETE /api/v1/calendar/trash/{id}`). */
+export async function deleteCalendarTrashItem(
+  apiClient: OutpostApiClient,
+  eventId: string,
+): Promise<void> {
+  const result = await apiClient.DELETE('/api/v1/calendar/trash/{id}', {
+    params: { path: { id: eventId } },
+  });
+  checkResponse(result);
+}
+
+/** Empties Calendar Trash (`POST /api/v1/calendar/trash/empty`). */
+export async function emptyCalendarTrash(apiClient: OutpostApiClient): Promise<void> {
+  const result = await apiClient.POST('/api/v1/calendar/trash/empty', {});
+  requireData(result);
+}
+
+export function useCalendarSyncConnectionsQuery(
+  apiClient: OutpostApiClient | null,
+  enabled = true,
+): UseQueryResult<readonly CalendarSyncConnection[], Error> {
+  return useQuery({
+    queryKey: CALENDAR_QUERY_KEYS.syncConnections,
+    enabled: Boolean(apiClient) && enabled,
+    queryFn: ({ signal }) => fetchCalendarSyncConnections(apiClient!, { signal }),
+  });
+}
+
+export function useCalendarTrashQuery(
+  apiClient: OutpostApiClient | null,
+  enabled = true,
+): UseQueryResult<CalendarTrashPageResult, Error> {
+  return useQuery({
+    queryKey: CALENDAR_QUERY_KEYS.trash,
+    enabled: Boolean(apiClient) && enabled,
+    queryFn: ({ signal }) => fetchCalendarTrashPage(apiClient!, { signal }),
+  });
 }
 
 export function useCalendarCalendarsQuery(

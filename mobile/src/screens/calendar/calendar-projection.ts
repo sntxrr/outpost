@@ -27,6 +27,36 @@ import {
 export type CalendarEventResource = components['schemas']['CalendarEventResource'];
 export type BirthdayOccurrence = components['schemas']['BirthdayOccurrence'];
 export type CalendarTaskResource = components['schemas']['TaskResource'];
+export type CalendarSyncConnection = components['schemas']['SyncConnectionResource'];
+export type CalendarTrashItemResource = components['schemas']['CalendarTrashItemResource'];
+
+export interface CalendarColorOption {
+  readonly color: string;
+  readonly name: string;
+}
+
+/** Outpost Calendar color palette (shared order with server `internal/calendar/palette.go` and web). */
+export const CALENDAR_COLOR_PALETTE: readonly CalendarColorOption[] = [
+  { color: '#3b82f6', name: 'Blue' },
+  { color: '#16a34a', name: 'Green' },
+  { color: '#ea580c', name: 'Orange' },
+  { color: '#db2777', name: 'Pink' },
+  { color: '#0d9488', name: 'Teal' },
+  { color: '#ca8a04', name: 'Amber' },
+  { color: '#dc2626', name: 'Red' },
+  { color: '#64748b', name: 'Slate' },
+] as const;
+
+/** Returns the first palette color not currently used by any Calendar. */
+export function nextCalendarColor(used: readonly string[]): string {
+  const taken = new Set(used.map((color) => color.trim().toLowerCase()));
+  const free = CALENDAR_COLOR_PALETTE.find(({ color }) => !taken.has(color));
+  return (
+    free ??
+    CALENDAR_COLOR_PALETTE[used.length % CALENDAR_COLOR_PALETTE.length] ??
+    CALENDAR_COLOR_PALETTE[0]!
+  ).color;
+}
 
 /**
  * Mobile Calendar view modes (strictly excludes 3-Day view per spec #1104 / ADR-0035).
@@ -932,4 +962,312 @@ export function buildMonthGridWeeks({
     weeks.push(cells.slice(i, i + 7));
   }
   return weeks;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Day / Week time-grid overlap layout & Sync Connection attention helpers    */
+/* -------------------------------------------------------------------------- */
+
+const MINUTES_PER_DAY = 24 * 60;
+const MIN_TIMED_BLOCK_MINUTES = 30;
+
+export interface TimedGridBlock {
+  readonly item: ProjectedEventItem | ProjectedTaskItem;
+  readonly startMinutes: number;
+  readonly endMinutes: number;
+  readonly column: number;
+  readonly columnCount: number;
+}
+
+function wallClockMinutes(wall: string): number {
+  if (wall.length < 16) {
+    return 0;
+  }
+  const hour = Number(wall.slice(11, 13));
+  const minute = Number(wall.slice(14, 16));
+  if (!Number.isFinite(hour) || !Number.isFinite(minute)) {
+    return 0;
+  }
+  return Math.max(0, Math.min(MINUTES_PER_DAY, hour * 60 + minute));
+}
+
+/**
+ * Splits items for a single day into all-day/multi-day strip items (including
+ * Birthdays and all-day Tasks) vs. single-day timed items placed on the 24h grid.
+ */
+export function isAllDayStripItem(item: ProjectedScheduleItem): boolean {
+  return item.kind === 'birthday' || item.allDay || item.firstDay !== item.lastDay;
+}
+
+/**
+ * Computes non-overlapping horizontal columns for single-day timed events and
+ * timed `Tasks calendar` items on `day`, clustering overlapping spans into
+ * connected components so sibling blocks divide available column width evenly.
+ */
+export function layoutTimedGridItems(
+  items: readonly ProjectedScheduleItem[],
+  day: string,
+): readonly TimedGridBlock[] {
+  if (!isValidCivilDate(day)) {
+    return [];
+  }
+
+  const timed: {
+    readonly item: ProjectedEventItem | ProjectedTaskItem;
+    readonly startMinutes: number;
+    readonly endMinutes: number;
+  }[] = [];
+
+  for (const item of items) {
+    if (item.kind === 'birthday' || isAllDayStripItem(item)) {
+      continue;
+    }
+    if (item.firstDay !== day) {
+      continue;
+    }
+    const startMinutes = Math.min(MINUTES_PER_DAY - MIN_TIMED_BLOCK_MINUTES, wallClockMinutes(item.start));
+    const rawEnd =
+      item.end.slice(0, 10) === day ? wallClockMinutes(item.end) : MINUTES_PER_DAY;
+    const endMinutes = Math.min(
+      MINUTES_PER_DAY,
+      Math.max(startMinutes + MIN_TIMED_BLOCK_MINUTES, rawEnd),
+    );
+    timed.push({ item, startMinutes, endMinutes });
+  }
+
+  timed.sort(
+    (a, b) =>
+      a.startMinutes - b.startMinutes ||
+      b.endMinutes - a.endMinutes ||
+      a.item.title.localeCompare(b.item.title) ||
+      a.item.key.localeCompare(b.item.key),
+  );
+
+  const result: TimedGridBlock[] = [];
+  let clusterStart = 0;
+  let clusterMaxEnd = -1;
+
+  const flushCluster = (startIdx: number, endIdx: number) => {
+    const columnEnds: number[] = [];
+    const assigned: {
+      readonly entry: (typeof timed)[number];
+      readonly column: number;
+    }[] = [];
+
+    for (let i = startIdx; i < endIdx; i += 1) {
+      const entry = timed[i]!;
+      let col = columnEnds.findIndex((endMin) => endMin <= entry.startMinutes);
+      if (col === -1) {
+        col = columnEnds.length;
+        columnEnds.push(entry.endMinutes);
+      } else {
+        columnEnds[col] = entry.endMinutes;
+      }
+      assigned.push({ entry, column: col });
+    }
+
+    const columnCount = Math.max(1, columnEnds.length);
+    for (const { entry, column } of assigned) {
+      result.push({
+        item: entry.item,
+        startMinutes: entry.startMinutes,
+        endMinutes: entry.endMinutes,
+        column,
+        columnCount,
+      });
+    }
+  };
+
+  for (let i = 0; i < timed.length; i += 1) {
+    const entry = timed[i]!;
+    if (i === clusterStart) {
+      clusterMaxEnd = entry.endMinutes;
+      continue;
+    }
+    if (entry.startMinutes < clusterMaxEnd) {
+      clusterMaxEnd = Math.max(clusterMaxEnd, entry.endMinutes);
+    } else {
+      flushCluster(clusterStart, i);
+      clusterStart = i;
+      clusterMaxEnd = entry.endMinutes;
+    }
+  }
+  if (clusterStart < timed.length) {
+    flushCluster(clusterStart, timed.length);
+  }
+
+  return result;
+}
+
+function isSyncConnectionRunning(connection: CalendarSyncConnection): boolean {
+  return connection.job_status === 'queued' || connection.job_status === 'running';
+}
+
+function hasFailingFollowedCollection(connection: CalendarSyncConnection): boolean {
+  return Boolean(
+    connection.collections?.some(
+      (collection) =>
+        collection.followed &&
+        (collection.state === 'error' || collection.state === 'empty_guard'),
+    ),
+  );
+}
+
+/**
+ * Returns true when a Sync Connection needs the User's attention and should show
+ * a warning icon in the Calendar `App Drawer` (matching web `sidebar-sync.ts`).
+ */
+export function syncConnectionNeedsAttention(connection: CalendarSyncConnection): boolean {
+  if (connection.state === 'reauthorization_required') {
+    return true;
+  }
+  if ((connection.conflicts ?? 0) > 0) {
+    return true;
+  }
+  if (isSyncConnectionRunning(connection)) {
+    return false;
+  }
+  return (
+    connection.state === 'error' ||
+    connection.state === 'empty_guard' ||
+    connection.job_status === 'failed' ||
+    hasFailingFollowedCollection(connection)
+  );
+}
+
+/** Concise reason describing why a Sync Connection needs attention. */
+export function syncAttentionReason(connection: CalendarSyncConnection): string {
+  if (connection.state === 'reauthorization_required') {
+    return 'Reauthorize to resume sync';
+  }
+  if (connection.state === 'empty_guard') {
+    return 'Empty feed · events kept';
+  }
+  if (connection.state === 'error' || connection.job_status === 'failed') {
+    return 'Sync failed';
+  }
+  const conflicts = connection.conflicts ?? 0;
+  if (conflicts > 0) {
+    return `${conflicts} ${conflicts === 1 ? 'conflict' : 'conflicts'} to review`;
+  }
+  if (
+    connection.collections?.some(
+      (collection) => collection.followed && collection.state === 'empty_guard',
+    )
+  ) {
+    return 'Reported empty · events kept';
+  }
+  return 'Sync needs attention';
+}
+
+export interface CalendarSyncBannerInfo {
+  readonly conflictCount: number;
+  readonly attentionCount: number;
+  readonly headline: string;
+  readonly detail: string;
+  readonly connectionId?: string;
+}
+
+/**
+ * Summarizes Calendar sync conflicts and connection errors into a non-blocking
+ * banner linking to web Settings -> Calendar & Contacts, or `null` when healthy.
+ */
+export function deriveCalendarSyncBanner(
+  connections: readonly CalendarSyncConnection[],
+): CalendarSyncBannerInfo | null {
+  let conflictCount = 0;
+  let attentionCount = 0;
+  let firstProblemId: string | undefined;
+  let firstDetail: string | undefined;
+
+  for (const conn of connections) {
+    const conflicts = conn.conflicts ?? 0;
+    const needsOtherAttention =
+      conn.state === 'reauthorization_required' ||
+      (!isSyncConnectionRunning(conn) &&
+        (conn.state === 'error' ||
+          conn.state === 'empty_guard' ||
+          conn.job_status === 'failed' ||
+          hasFailingFollowedCollection(conn)));
+
+    if (conflicts > 0) {
+      conflictCount += conflicts;
+      firstProblemId ??= conn.id;
+    }
+    if (needsOtherAttention) {
+      attentionCount += 1;
+      firstProblemId ??= conn.id;
+      if (!firstDetail && conn.detail?.trim()) {
+        firstDetail = conn.detail.trim();
+      }
+    }
+  }
+
+  if (conflictCount === 0 && attentionCount === 0) {
+    return null;
+  }
+
+  const singleProblem =
+    connections.filter((conn) => syncConnectionNeedsAttention(conn)).length === 1;
+  const connectionId = singleProblem ? firstProblemId : undefined;
+
+  if (conflictCount > 0 && attentionCount > 0) {
+    return {
+      conflictCount,
+      attentionCount,
+      headline: `${conflictCount} sync ${conflictCount === 1 ? 'conflict' : 'conflicts'} & ${attentionCount} sync ${attentionCount === 1 ? 'issue' : 'issues'}`,
+      detail: 'Open web Settings → Calendar & Contacts to review.',
+      connectionId,
+    };
+  }
+
+  if (conflictCount > 0) {
+    return {
+      conflictCount,
+      attentionCount: 0,
+      headline: `${conflictCount} sync ${conflictCount === 1 ? 'conflict' : 'conflicts'} need review`,
+      detail: 'Open web Settings → Calendar & Contacts to resolve.',
+      connectionId,
+    };
+  }
+
+  return {
+    conflictCount: 0,
+    attentionCount,
+    headline:
+      attentionCount === 1
+        ? 'Calendar sync connection needs attention'
+        : `${attentionCount} calendar sync connections need attention`,
+    detail: firstDetail ?? 'Open web Settings → Calendar & Contacts to reconnect.',
+    connectionId,
+  };
+}
+
+/**
+ * Builds a strictly HTTPS-validated URL to web `Settings → Calendar & Contacts`
+ * (optionally deep-linking to a specific Sync Connection). Rejects `http:`,
+ * `javascript:`, embedded credentials, and malformed URLs.
+ */
+export function buildCalendarSyncSettingsUrl(
+  instanceUrl: string | null | undefined,
+  connectionId?: string | null,
+): string | null {
+  const trimmed = instanceUrl?.trim();
+  if (!trimmed) {
+    return null;
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== 'https:' || parsed.username || parsed.password) {
+    return null;
+  }
+  const cleanId = connectionId?.trim();
+  if (cleanId) {
+    return `${parsed.origin}/settings/calendar-contacts/${encodeURIComponent(cleanId)}`;
+  }
+  return `${parsed.origin}/settings/calendar-contacts`;
 }

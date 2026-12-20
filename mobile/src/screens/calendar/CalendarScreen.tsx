@@ -4,15 +4,17 @@ import {
   QueryClientContext,
   QueryClientProvider,
 } from '@tanstack/react-query';
+import * as WebBrowser from 'expo-web-browser';
 import {
   AlertCircle,
   Cake,
   Check,
-  CheckSquare,
   ChevronLeft,
   ChevronRight,
   Clock,
   Lock,
+  MapPin,
+  Repeat,
   X,
 } from 'lucide-react-native';
 import React, {
@@ -25,14 +27,14 @@ import React, {
 } from 'react';
 import {
   AppState,
-  FlatList,
+  Linking,
   Pressable,
+  ScrollView,
   StyleSheet,
   Text,
   View,
   type GestureResponderEvent,
   type LayoutChangeEvent,
-  type ListRenderItemInfo,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
@@ -75,27 +77,38 @@ import {
   CalendarAgendaView,
   type AgendaScrollRequest,
 } from './CalendarAgendaView';
+import { CalendarDrawerContent } from './CalendarDrawerContent';
 import { CalendarMonthView } from './CalendarMonthView';
+import {
+  CalendarTimeGrid,
+  type TimeGridDragPreview,
+  type TimeGridSlotTarget,
+} from './CalendarTimeGrid';
+import {
+  CalendarSyncConflictBanner,
+  CalendarTrashView,
+} from './CalendarTrashView';
+import { CalendarWeekStackedView } from './CalendarWeekStackedView';
 import {
   useCalendarNavigationListener,
   type CalendarNavigationRequest,
 } from './calendar-nav-bus';
 import {
-  BIRTHDAYS_CALENDAR_COLOR,
   CALENDAR_VIEW_LABELS,
   PHONE_CALENDAR_VIEWS,
   TABLET_CALENDAR_VIEWS,
-  TASK_CHIP_FIXED_HEIGHT,
-  TASKS_CALENDAR_COLOR,
+  buildCalendarSyncSettingsUrl,
+  deriveCalendarSyncBanner,
   formatCalendarPeriodTitle,
   formatDualEventTime,
   projectScheduleItems,
   resolveCalendarViewForLayout,
   resolveDualTimeZoneContext,
-  sortItemsForDay,
   stepCalendarDate,
   todayForCalendarView,
   visibleDaysForView,
+  type CalendarSyncConnection,
+  type CalendarTrashItemResource,
   type CalendarViewMode,
   type DualTimeZoneContext,
   type ProjectedBirthdayItem,
@@ -105,12 +118,20 @@ import {
 } from './calendar-projection';
 import {
   CALENDAR_QUERY_KEYS,
+  createLocalCalendar,
+  deleteCalendarTrashItem,
+  emptyCalendarTrash,
+  patchCalendarBuiltInVisibility,
+  restoreCalendarTrashItem,
   toggleCalendarTaskCompletion,
+  updateCalendar,
   useCalendarBirthdaysQuery,
   useCalendarCalendarsQuery,
   useCalendarOccurrencesQuery,
   useCalendarPreferencesQuery,
+  useCalendarSyncConnectionsQuery,
   useCalendarTasksQuery,
+  useCalendarTrashQuery,
   useCalendarViewPreference,
   type CalendarViewPreferencesStore,
 } from './calendar-queries';
@@ -121,8 +142,25 @@ const AGENDA_EXPAND_STEP_DAYS = 45;
 const SWIPE_COMMIT_DISTANCE_PT = 48;
 const SWIPE_COMMIT_VELOCITY = 0.45;
 const SWIPE_HORIZONTAL_RATIO = 1.5;
+const TABLET_CALENDAR_MIN_WIDTH = 768;
 
 const EMPTY_CALENDARS: readonly CalendarResource[] = [];
+const EMPTY_SYNC_CONNECTIONS: readonly CalendarSyncConnection[] = [];
+
+async function defaultOpenWebBrowser(url: string): Promise<void> {
+  try {
+    await WebBrowser.openBrowserAsync(url);
+  } catch {
+    await Linking.openURL(url);
+  }
+}
+
+function getErrorMessage(error: unknown, fallback: string): string {
+  if (error instanceof Error && error.message.trim()) {
+    return error.message.trim();
+  }
+  return fallback;
+}
 
 export interface CalendarSwipeEvaluationInput {
   readonly dx: number;
@@ -176,9 +214,24 @@ export interface CalendarViewExtensionContext {
   readonly onToggleTask?: (item: ProjectedTaskItem, nextDone: boolean) => void;
 }
 
+export interface CalendarDetailPanelContext {
+  readonly item: ProjectedScheduleItem;
+  readonly dualTimeZone: DualTimeZoneContext;
+  readonly dateTimePrefs: Partial<CalendarDateTimePreferences>;
+  readonly pendingTaskIds: ReadonlySet<string>;
+  readonly onToggleTask?: (item: ProjectedTaskItem, nextDone: boolean) => void;
+  readonly onClose: () => void;
+}
+
 export interface CalendarScreenProps {
   /** Optional API client override for tests (defaults to `CoreRuntime.apiClient`). */
   readonly apiClient?: OutpostApiClient | null;
+  /** Optional Instance base URL for HTTPS web Settings links (defaults to active auth session). */
+  readonly instanceUrl?: string | null;
+  /** Optional offline override (defaults to `CoreRuntime.reachability.status === 'offline'`). */
+  readonly isOffline?: boolean;
+  /** Injectable browser opener for Sync Conflict & Sync Connection web Settings links. */
+  readonly openWebBrowser?: (url: string) => Promise<void>;
   /** Optional cache store override for FTS5 hydration (defaults to `MobileRuntime.storage.cache`). */
   readonly cacheStore?: CacheStore | null;
   /** Optional explicit QueryClient (defaults to enclosing `QueryClientProvider`). */
@@ -199,11 +252,27 @@ export interface CalendarScreenProps {
   readonly onSelectTask?: (item: ProjectedTaskItem) => void;
   readonly onSelectBirthday?: (item: ProjectedBirthdayItem) => void;
   readonly onToggleTask?: (item: ProjectedTaskItem, nextDone: boolean) => void;
-  /** Extension seam for Part 2 Day hourly grid view. */
+  /** Optional handler for deleting a local calendar when supported. */
+  readonly onDeleteCalendar?: (calendar: CalendarResource) => void | Promise<void>;
+  /** Touch-editing seam (#1122): long-pressing an empty hourly slot in `CalendarTimeGrid`. */
+  readonly onLongPressSlot?: (slot: TimeGridSlotTarget) => void;
+  /** Touch-editing seam (#1122): long-pressing an event in time grid or stacked Week view. */
+  readonly onLongPressEvent?: (item: ProjectedEventItem, day?: string) => void;
+  /** Touch-editing seam (#1122): starting a bottom-edge resize drag on a timed event. */
+  readonly onResizeEventStart?: (item: ProjectedEventItem) => void;
+  /** Touch-editing seam (#1122): long-pressing a `Tasks calendar` item to drag/snooze it. */
+  readonly onLongPressTask?: (item: ProjectedTaskItem, day?: string) => void;
+  /** Optional active drag/create ghost preview rendered in `CalendarTimeGrid` (#1122). */
+  readonly activeDragPreview?: TimeGridDragPreview | null;
+  /** Optional highlighted drop day rendered in `CalendarWeekStackedView` (#1122). */
+  readonly dragTargetDay?: string | null;
+  /** Extension seam for custom Day hourly grid view. */
   readonly renderDayView?: (ctx: CalendarViewExtensionContext) => React.ReactNode;
-  /** Extension seam for Part 2 Week / Work week view (portrait stack / landscape grid). */
+  /** Extension seam for custom Week / Work week view. */
   readonly renderWeekView?: (ctx: CalendarViewExtensionContext) => React.ReactNode;
-  /** Extension seam for Part 2 full Calendar App Drawer (CRUD, Trash, Sync Conflict banner). */
+  /** Extension seam for custom tablet right-hand detail panel (#1120 / #1122). */
+  readonly renderDetailPanel?: (ctx: CalendarDetailPanelContext) => React.ReactNode;
+  /** Extension seam for custom Calendar App Drawer. */
   readonly renderDrawerContent?: (ctx: {
     readonly calendars: readonly CalendarResource[];
     readonly hiddenCalendarIds: ReadonlySet<string>;
@@ -216,274 +285,178 @@ export interface CalendarScreenProps {
   }) => React.ReactNode;
 }
 
-type DrawerRowItem =
-  | { readonly kind: 'heading'; readonly key: string; readonly label: string }
-  | {
-      readonly kind: 'calendar';
-      readonly key: string;
-      readonly calendar: CalendarResource;
-      readonly visible: boolean;
-    }
-  | {
-      readonly kind: 'builtin';
-      readonly key: string;
-      readonly id: 'birthdays' | 'tasks';
-      readonly label: string;
-      readonly color: string;
-      readonly readOnly: boolean;
-      readonly visible: boolean;
-    };
-
-interface ScheduleFallbackRow {
-  readonly kind: 'day-header' | 'item' | 'empty';
-  readonly key: string;
-  readonly day: string;
-  readonly item?: ProjectedScheduleItem;
-}
-
-const CalendarDayWeekFallback = React.memo(function CalendarDayWeekFallback({
-  view,
-  days,
-  today,
-  items,
+const CalendarDetailPanelFrame = React.memo(function CalendarDetailPanelFrame({
+  item,
   dualTimeZone,
   dateTimePrefs,
-  onOpenDay,
-  onSelectEvent,
-  onSelectTask,
-  onSelectBirthday,
+  pendingTaskIds,
   onToggleTask,
-}: {
-  readonly view: 'day' | 'week' | 'work-week';
-  readonly days: readonly string[];
-  readonly today: string;
-  readonly items: readonly ProjectedScheduleItem[];
-  readonly dualTimeZone: DualTimeZoneContext;
-  readonly dateTimePrefs: Partial<CalendarDateTimePreferences>;
-  readonly onOpenDay: (date: string) => void;
-  readonly onSelectEvent?: (item: ProjectedEventItem) => void;
-  readonly onSelectTask?: (item: ProjectedTaskItem) => void;
-  readonly onSelectBirthday?: (item: ProjectedBirthdayItem) => void;
-  readonly onToggleTask?: (item: ProjectedTaskItem, nextDone: boolean) => void;
-}) {
-  const layout = useResponsiveLayout();
-  const { theme, surface } = useTheme();
+  onClose,
+}: CalendarDetailPanelContext) {
+  const { theme } = useTheme();
   const { colors, radii, spacing, typography } = theme;
-  const effectiveSurface = layout.isPhone ? 'phone' : surface;
-  const metrics = allSurfaceMetrics[effectiveSurface];
-  const isCard = metrics.itemUsesCard;
+  const timeLabel = formatDualEventTime(item, dualTimeZone, dateTimePrefs);
+  const dateLabel = formatWallDate(item.firstDay, dateTimePrefs, 'full');
+  const accentColor =
+    item.kind === 'task' && item.isOverdue ? colors.statusErr : item.color;
 
-  const rows = useMemo<readonly ScheduleFallbackRow[]>(() => {
-    const out: ScheduleFallbackRow[] = [];
-    for (const day of days) {
-      out.push({ kind: 'day-header', key: `hdr:${day}`, day });
-      const dayItems = sortItemsForDay(
-        items.filter((item) => item.firstDay <= day && item.lastDay >= day),
-      );
-      if (dayItems.length === 0) {
-        out.push({ kind: 'empty', key: `empty:${day}`, day });
-      } else {
-        for (const item of dayItems) {
-          out.push({ kind: 'item', key: `${day}::${item.key}`, day, item });
-        }
-      }
-    }
-    return out;
-  }, [days, items]);
-
-  const renderRow = useCallback(
-    ({ item: row }: ListRenderItemInfo<ScheduleFallbackRow>) => {
-      if (row.kind === 'day-header') {
-        const isToday = row.day === today;
-        const label = formatWallDate(row.day, dateTimePrefs, 'full');
-        return (
-          <Pressable
-            testID={`calendar-schedule-day-${row.day}`}
-            onPress={() => {
-              if (view !== 'day') {
-                onOpenDay(row.day);
-              }
-            }}
-            accessibilityRole={view === 'day' ? 'header' : 'button'}
-            style={[
-              styles.fallbackDayHeader,
-              {
-                backgroundColor: isToday ? colors.bgSubtle : colors.bgCanvas,
-                borderBottomColor: colors.borderHairline,
-                paddingHorizontal: metrics.contentPaddingHorizontal,
-              },
-            ]}
-          >
-            <Text
-              numberOfLines={1}
-              style={[
-                typography.caption,
-                styles.fallbackDayHeaderText,
-                { color: isToday ? colors.accentText : colors.textSecondary },
-              ]}
-            >
-              {isToday ? `Today · ${label}` : label}
-            </Text>
-          </Pressable>
-        );
-      }
-
-      if (row.kind === 'empty') {
-        return (
-          <View
-            style={[
-              styles.fallbackEmptyRow,
-              {
-                paddingHorizontal: metrics.contentPaddingHorizontal,
-                borderBottomColor: colors.borderHairline,
-                borderBottomWidth: isCard ? 0 : 1,
-                backgroundColor: colors.bgCanvas,
-              },
-            ]}
-          >
-            <Text style={[typography.secondary, { color: colors.textMuted }]}>
-              No events
-            </Text>
-          </View>
-        );
-      }
-
-      const scheduleItem = row.item!;
-      const timeLabel = formatDualEventTime(scheduleItem, dualTimeZone, dateTimePrefs);
-      const accentColor =
-        scheduleItem.kind === 'task' && scheduleItem.isOverdue
-          ? colors.statusErr
-          : scheduleItem.color;
-      const rowSurfaceStyle = isCard
-        ? {
-            marginHorizontal: spacing.md,
-            marginVertical: spacing.xs,
-            borderRadius: metrics.itemRadius,
-            borderWidth: 1,
-            borderColor: colors.borderHairline,
-            backgroundColor: colors.bgElevated,
-            paddingHorizontal: spacing.lg,
-          }
-        : {
-            marginHorizontal: 0,
-            borderRadius: 0,
-            borderBottomWidth: 1,
+  return (
+    <View style={styles.detailPanelInner}>
+      <View
+        style={[
+          styles.detailHeader,
+          {
             borderBottomColor: colors.borderHairline,
-            backgroundColor: colors.bgCanvas,
-            paddingHorizontal: metrics.contentPaddingHorizontal,
-          };
-
-      return (
+            paddingHorizontal: spacing.lg,
+            paddingVertical: spacing.md,
+          },
+        ]}
+      >
+        <View style={[styles.detailColorDot, { backgroundColor: accentColor }]} />
+        <Text
+          numberOfLines={2}
+          style={[typography.body, styles.detailTitle, { color: colors.textPrimary }]}
+        >
+          {item.title}
+        </Text>
         <Pressable
-          onPress={() => {
-            if (scheduleItem.kind === 'event') onSelectEvent?.(scheduleItem);
-            else if (scheduleItem.kind === 'task') onSelectTask?.(scheduleItem);
-            else onSelectBirthday?.(scheduleItem);
-          }}
+          testID="calendar-detail-panel-close"
+          onPress={onClose}
           accessibilityRole="button"
-          accessibilityLabel={`${scheduleItem.title}, ${timeLabel.primary}`}
+          accessibilityLabel="Close details"
+          hitSlop={8}
           style={({ pressed }) => [
-            styles.fallbackItemRow,
-            rowSurfaceStyle,
+            styles.detailCloseBtn,
+            { borderRadius: radii.sm },
             pressed && { backgroundColor: colors.bgHover },
           ]}
         >
-          <View style={[styles.fallbackColorBar, { backgroundColor: accentColor }]} />
-          {scheduleItem.kind === 'task' ? (
-            <Pressable
-              onPress={(e) => {
-                e.stopPropagation?.();
-                onToggleTask?.(scheduleItem, !scheduleItem.isCompletedToday);
-              }}
-              hitSlop={8}
-              accessibilityRole="checkbox"
-              accessibilityState={{ checked: scheduleItem.isCompletedToday }}
-              style={[
-                styles.fallbackCheckbox,
-                {
-                  borderColor: scheduleItem.isCompletedToday ? colors.accent : accentColor,
-                  backgroundColor: scheduleItem.isCompletedToday ? colors.accent : 'transparent',
-                  borderRadius: radii.xs,
-                },
-              ]}
-            >
-              {scheduleItem.isCompletedToday ? (
-                <Check size={12} color={colors.accentFg} strokeWidth={2.5} />
-              ) : null}
-            </Pressable>
-          ) : null}
-          <View style={styles.fallbackItemContent}>
-            <Text
-              numberOfLines={1}
-              style={[
-                typography.body,
-                {
-                  color:
-                    scheduleItem.kind === 'task' && scheduleItem.isOverdue
-                      ? colors.statusErr
-                      : scheduleItem.kind === 'task' && scheduleItem.isCompletedToday
-                        ? colors.textMuted
-                        : colors.textPrimary,
-                  textDecorationLine:
-                    scheduleItem.kind === 'task' && scheduleItem.isCompletedToday
-                      ? 'line-through'
-                      : 'none',
-                  fontWeight: '500',
-                },
-              ]}
-            >
-              {scheduleItem.title}
+          <X size={16} color={colors.textSecondary} strokeWidth={2} />
+        </Pressable>
+      </View>
+
+      <ScrollView
+        contentContainerStyle={[
+          styles.detailBody,
+          { padding: spacing.lg, gap: spacing.md },
+        ]}
+      >
+        <View style={styles.detailMetaRow}>
+          <Clock size={15} color={colors.textSecondary} strokeWidth={1.9} />
+          <View style={styles.detailMetaContent}>
+            <Text style={[typography.secondary, { color: colors.textPrimary }]}>
+              {dateLabel}
             </Text>
-            <Text numberOfLines={1} style={[typography.caption, { color: colors.textSecondary }]}>
-              {timeLabel.primary} · {scheduleItem.calendarName}
+            <Text style={[typography.caption, { color: colors.textSecondary }]}>
+              {timeLabel.primary}
             </Text>
             {timeLabel.secondary ? (
-              <Text numberOfLines={1} style={[typography.caption, styles.secondaryTime, { color: colors.textMuted }]}>
+              <Text style={[typography.caption, { color: colors.textMuted }]}>
                 {timeLabel.secondary}
               </Text>
             ) : null}
+            {timeLabel.sourceZoneNote ? (
+              <Text style={[typography.caption, { color: colors.textMuted }]}>
+                Event time zone: {timeLabel.sourceZoneNote}
+              </Text>
+            ) : null}
           </View>
-        </Pressable>
-      );
-    },
-    [
-      colors,
-      dateTimePrefs,
-      dualTimeZone,
-      isCard,
-      metrics.contentPaddingHorizontal,
-      metrics.itemRadius,
-      onOpenDay,
-      onSelectBirthday,
-      onSelectEvent,
-      onSelectTask,
-      onToggleTask,
-      radii.xs,
-      spacing.lg,
-      spacing.md,
-      spacing.xs,
-      today,
-      typography.body,
-      typography.caption,
-      typography.secondary,
-      view,
-    ],
-  );
+        </View>
 
-  return (
-    <FlatList
-      testID={view === 'day' ? 'calendar-day-view' : 'calendar-week-view'}
-      data={rows}
-      keyExtractor={(row) => row.key}
-      renderItem={renderRow}
-      removeClippedSubviews
-      style={[styles.fallbackList, { backgroundColor: isCard ? colors.bgSubtle : colors.bgCanvas }]}
-    />
+        {item.kind === 'event' ? (
+          <>
+            <View style={styles.detailMetaRow}>
+              <View style={[styles.detailColorDot, { backgroundColor: item.color }]} />
+              <Text style={[typography.secondary, { color: colors.textPrimary, flex: 1 }]}>
+                {item.calendarName}
+              </Text>
+              {item.readOnly ? (
+                <Lock size={14} color={colors.textMuted} strokeWidth={1.85} />
+              ) : null}
+            </View>
+            {item.location ? (
+              <View style={styles.detailMetaRow}>
+                <MapPin size={15} color={colors.textSecondary} strokeWidth={1.9} />
+                <Text style={[typography.secondary, { color: colors.textPrimary, flex: 1 }]}>
+                  {item.location}
+                </Text>
+              </View>
+            ) : null}
+            {item.recurring ? (
+              <View style={styles.detailMetaRow}>
+                <Repeat size={15} color={colors.textSecondary} strokeWidth={1.9} />
+                <Text style={[typography.caption, { color: colors.textSecondary }]}>
+                  Repeating event
+                </Text>
+              </View>
+            ) : null}
+          </>
+        ) : item.kind === 'birthday' ? (
+          <View style={styles.detailMetaRow}>
+            <Cake size={15} color={item.color} strokeWidth={1.9} />
+            <Text style={[typography.secondary, { color: colors.textSecondary, flex: 1 }]}>
+              Birthdays · Read only
+            </Text>
+            <Lock size={14} color={colors.textMuted} strokeWidth={1.85} />
+          </View>
+        ) : (
+          <View style={styles.detailTaskActions}>
+            <Pressable
+              testID={`calendar-detail-task-check-${item.task.ref}`}
+              disabled={Boolean(pendingTaskIds.has(item.task.id)) || !onToggleTask}
+              onPress={() => onToggleTask?.(item, !item.isCompletedToday)}
+              accessibilityRole="checkbox"
+              accessibilityState={{ checked: item.isCompletedToday }}
+              style={[
+                styles.detailTaskToggle,
+                {
+                  borderRadius: radii.sm,
+                  borderColor: colors.borderHairline,
+                  backgroundColor: colors.bgSubtle,
+                },
+              ]}
+            >
+              <View
+                style={[
+                  styles.detailCheckbox,
+                  {
+                    borderColor: item.isCompletedToday ? colors.accent : accentColor,
+                    backgroundColor: item.isCompletedToday ? colors.accent : 'transparent',
+                    borderRadius: radii.xs,
+                  },
+                ]}
+              >
+                {item.isCompletedToday ? (
+                  <Check size={12} color={colors.accentFg} strokeWidth={2.5} />
+                ) : null}
+              </View>
+              <Text
+                style={[
+                  typography.secondary,
+                  {
+                    color: item.isOverdue ? colors.statusErr : colors.textPrimary,
+                    textDecorationLine: item.isCompletedToday ? 'line-through' : 'none',
+                  },
+                ]}
+              >
+                {item.isCompletedToday ? 'Completed today' : item.isOverdue ? 'Overdue task' : 'Mark complete'}
+              </Text>
+            </Pressable>
+            <Text style={[typography.caption, { color: colors.textSecondary }]}>
+              Tasks calendar · {item.task.ref}
+            </Text>
+          </View>
+        )}
+      </ScrollView>
+    </View>
   );
 });
 
 function CalendarScreenInner({
   apiClient: explicitApiClient,
+  instanceUrl: explicitInstanceUrl,
+  isOffline: explicitIsOffline,
+  openWebBrowser = defaultOpenWebBrowser,
   cacheStore: explicitCacheStore,
   queryClient,
   viewPrefsStore,
@@ -496,8 +469,16 @@ function CalendarScreenInner({
   onSelectTask,
   onSelectBirthday,
   onToggleTask,
+  onDeleteCalendar,
+  onLongPressSlot,
+  onLongPressEvent,
+  onResizeEventStart,
+  onLongPressTask,
+  activeDragPreview,
+  dragTargetDay,
   renderDayView,
   renderWeekView,
+  renderDetailPanel,
   renderDrawerContent,
 }: CalendarScreenProps & { readonly queryClient: QueryClient }) {
   const coreRuntime = useOptionalCoreRuntime();
@@ -505,21 +486,44 @@ function CalendarScreenInner({
   const layout = useResponsiveLayout();
   const insets = useSafeAreaInsets();
   const { theme, surface } = useTheme();
-  const { colors, chromeMetrics, radii, shadows, typography } = theme;
+  const { colors, chromeMetrics, radii, shadows, spacing, typography } = theme;
 
   const apiClient =
     explicitApiClient !== undefined ? explicitApiClient : (coreRuntime?.apiClient ?? null);
+  const isOffline =
+    explicitIsOffline !== undefined
+      ? explicitIsOffline
+      : coreRuntime?.reachability.status === 'offline';
+  const sessionInstanceUrl =
+    coreRuntime?.authSession.state.status === 'signed_in' ||
+    coreRuntime?.authSession.state.status === 'app_too_old'
+      ? coreRuntime.authSession.state.instanceUrl
+      : null;
+  const instanceUrl = explicitInstanceUrl !== undefined ? explicitInstanceUrl : sessionInstanceUrl;
   const cacheStore =
     explicitCacheStore !== undefined
       ? explicitCacheStore
       : (mobileRuntime?.storage?.cache ?? null);
 
+  // ADR-0035 + #1118: tablet Calendar views & right-hand detail panel require
+  // >= 768pt width AND shortSide >= 600pt (`!layout.isPhone`). Narrowing < 768pt
+  // switches cleanly to the phone view set.
+  const isTabletCalendar = layout.isTablet && layout.windowWidth >= TABLET_CALENDAR_MIN_WIDTH;
+  const isSidewaysPhone = layout.isPhone && layout.windowWidth > layout.windowHeight;
   const effectiveSurface = layout.isPhone ? 'phone' : surface;
   const surfaceMetrics = allSurfaceMetrics[effectiveSurface];
-  const isTablet = layout.isTablet;
+
+  const [inTrash, setInTrash] = useState(false);
+  const [selectedItemKey, setSelectedItemKey] = useState<string | null>(null);
+  const [drawerBusy, setDrawerBusy] = useState(false);
+  const [drawerError, setDrawerError] = useState<string | null>(null);
+  const [trashBusy, setTrashBusy] = useState(false);
+  const [trashError, setTrashError] = useState<string | null>(null);
 
   const preferencesQuery = useCalendarPreferencesQuery(apiClient);
   const calendarsQuery = useCalendarCalendarsQuery(apiClient);
+  const syncConnectionsQuery = useCalendarSyncConnectionsQuery(apiClient);
+  const trashQuery = useCalendarTrashQuery(apiClient, inTrash);
 
   const serverPrefs = preferencesQuery.data;
   const dateTimePrefs = useMemo<CalendarDateTimePreferences>(
@@ -580,7 +584,7 @@ function CalendarScreenInner({
     [dualTimeZone.deviceZone, referenceInstant],
   );
 
-  const { view: rememberedView, setView: persistView } = useCalendarViewPreference(isTablet, {
+  const { view: rememberedView, setView: persistView } = useCalendarViewPreference(isTabletCalendar, {
     store: viewPrefsStore,
   });
 
@@ -588,17 +592,18 @@ function CalendarScreenInner({
     initialView ?? null,
   );
   const activeView = useMemo(
-    () => resolveCalendarViewForLayout(explicitViewOverride ?? rememberedView, isTablet),
-    [explicitViewOverride, isTablet, rememberedView],
+    () => resolveCalendarViewForLayout(explicitViewOverride ?? rememberedView, isTabletCalendar),
+    [explicitViewOverride, isTabletCalendar, rememberedView],
   );
 
   const handleSelectView = useCallback(
     (next: CalendarViewMode) => {
-      const normalized = resolveCalendarViewForLayout(next, isTablet);
+      const normalized = resolveCalendarViewForLayout(next, isTabletCalendar);
+      setInTrash(false);
       setExplicitViewOverride(normalized);
       persistView(normalized);
     },
-    [isTablet, persistView],
+    [isTabletCalendar, persistView],
   );
 
   const resolvedInitialDate =
@@ -636,6 +641,7 @@ function CalendarScreenInner({
       if (!isValidCivilDate(targetDate)) {
         return;
       }
+      setInTrash(false);
       setAnchorDate(targetDate);
       setVisibleAgendaDate(null);
       ensureAgendaCoversDate(targetDate);
@@ -658,6 +664,7 @@ function CalendarScreenInner({
   );
 
   const handleJumpToday = useCallback(() => {
+    setInTrash(false);
     const target = todayForCalendarView(today, activeView);
     setAnchorDate(target);
     setVisibleAgendaDate(null);
@@ -721,6 +728,12 @@ function CalendarScreenInner({
   }, [activeView, agendaWindow.end, agendaWindow.start, anchorDate, visibleDays]);
 
   const calendars = calendarsQuery.data ?? EMPTY_CALENDARS;
+  const syncConnections = syncConnectionsQuery.data ?? EMPTY_SYNC_CONNECTIONS;
+  const syncBanner = useMemo(
+    () => deriveCalendarSyncBanner(syncConnections),
+    [syncConnections],
+  );
+
   const calendarNameById = useMemo(() => {
     const map = new Map<string, string>();
     for (const cal of calendars) {
@@ -729,7 +742,7 @@ function CalendarScreenInner({
     return map;
   }, [calendars]);
 
-  // Local drawer visibility overrides (synced mutation arrives in Part 2)
+  // Optimistic visibility overrides reconciled with PATCH /api/v1/calendars/{id} and /api/v1/me/preferences
   const [hiddenOverrides, setHiddenOverrides] = useState<Readonly<Record<string, boolean>>>({});
   const [birthdaysVisibleOverride, setBirthdaysVisibleOverride] = useState<boolean | null>(null);
   const [tasksVisibleOverride, setTasksVisibleOverride] = useState<boolean | null>(null);
@@ -763,12 +776,13 @@ function CalendarScreenInner({
     timezone: dualTimeZone.deviceZone,
     cacheStore,
     calendarNameById,
+    enabled: !inTrash,
   });
 
   const birthdaysQuery = useCalendarBirthdaysQuery(apiClient, {
     from: queryRange.from,
     to: queryRange.to,
-    enabled: showBirthdays,
+    enabled: showBirthdays && !inTrash,
   });
 
   const tasksQuery = useCalendarTasksQuery(apiClient, {
@@ -776,7 +790,7 @@ function CalendarScreenInner({
     to: queryRange.to,
     timezone: dualTimeZone.deviceZone,
     cacheStore,
-    enabled: showTasks,
+    enabled: showTasks && !inTrash,
   });
 
   const projectedItems = useMemo(
@@ -801,6 +815,41 @@ function CalendarScreenInner({
       tasksQuery.data,
       today,
     ],
+  );
+
+  const selectedItem = useMemo(
+    () => (selectedItemKey ? (projectedItems.find((item) => item.key === selectedItemKey) ?? null) : null),
+    [projectedItems, selectedItemKey],
+  );
+
+  const handleSelectEventInternal = useCallback(
+    (item: ProjectedEventItem) => {
+      if (isTabletCalendar) {
+        setSelectedItemKey(item.key);
+      }
+      onSelectEvent?.(item);
+    },
+    [isTabletCalendar, onSelectEvent],
+  );
+
+  const handleSelectTaskInternal = useCallback(
+    (item: ProjectedTaskItem) => {
+      if (isTabletCalendar) {
+        setSelectedItemKey(item.key);
+      }
+      onSelectTask?.(item);
+    },
+    [isTabletCalendar, onSelectTask],
+  );
+
+  const handleSelectBirthdayInternal = useCallback(
+    (item: ProjectedBirthdayItem) => {
+      if (isTabletCalendar) {
+        setSelectedItemKey(item.key);
+      }
+      onSelectBirthday?.(item);
+    },
+    [isTabletCalendar, onSelectBirthday],
   );
 
   const drawerMode = resolveAppDrawerMode(layout.windowWidth, layout.isPhone);
@@ -880,10 +929,11 @@ function CalendarScreenInner({
       (!showTasks || !tasksQuery.isLoading));
 
   const hasLoadError =
-    calendarsQuery.isError ||
-    occurrencesQuery.isError ||
-    (showBirthdays && birthdaysQuery.isError) ||
-    (showTasks && tasksQuery.isError);
+    !inTrash &&
+    (calendarsQuery.isError ||
+      occurrencesQuery.isError ||
+      (showBirthdays && birthdaysQuery.isError) ||
+      (showTasks && tasksQuery.isError));
 
   const handleRetryFailedQueries = useCallback(() => {
     setInlineNotice(null);
@@ -903,23 +953,24 @@ function CalendarScreenInner({
   const headerDisplayDate =
     activeView === 'agenda' && visibleAgendaDate ? visibleAgendaDate : anchorDate;
 
-  const periodTitle = useMemo(
-    () =>
-      formatCalendarPeriodTitle(
-        headerDisplayDate,
-        activeView,
-        dateTimePrefs.weekStart,
-        dateTimePrefs,
-      ),
-    [activeView, dateTimePrefs, headerDisplayDate],
-  );
+  const periodTitle = useMemo(() => {
+    if (inTrash) {
+      return 'Trash';
+    }
+    return formatCalendarPeriodTitle(
+      headerDisplayDate,
+      activeView,
+      dateTimePrefs.weekStart,
+      dateTimePrefs,
+    );
+  }, [activeView, dateTimePrefs, headerDisplayDate, inTrash]);
 
   const handlePressNew = useCallback(() => {
     if (onPressNewEvent) {
       onPressNewEvent({ date: anchorDate, view: activeView });
       return;
     }
-    setInlineNotice('Quick event creation connects in Calendar Part 2.');
+    setInlineNotice('Quick event creation connects in Calendar Part 3.');
   }, [activeView, anchorDate, onPressNewEvent]);
 
   const headerTitleNode = useMemo(
@@ -1039,8 +1090,6 @@ function CalendarScreenInner({
 
   const handleResponderGrant = useCallback((evt: GestureResponderEvent) => {
     const { pageX, pageY, timestamp } = evt.nativeEvent;
-    // Preserve the true touch origin recorded in onTouchStart / onMoveShouldSetResponder;
-    // only initialize when invoked directly (e.g. synthetic responder events).
     if (!swipeStartRef.current) {
       swipeStartRef.current = { x: pageX, y: pageY, time: timestamp };
     }
@@ -1063,7 +1112,7 @@ function CalendarScreenInner({
       const endTime = evt.nativeEvent?.timestamp ?? swipeLastRef.current?.time ?? 0;
       swipeStartRef.current = null;
       swipeLastRef.current = null;
-      if (!start) {
+      if (!start || inTrash) {
         return;
       }
       const dx = endX - start.x;
@@ -1081,7 +1130,7 @@ function CalendarScreenInner({
         handleStepPeriod(direction);
       }
     },
-    [handleStepPeriod],
+    [handleStepPeriod, inTrash],
   );
 
   const handleResponderTerminate = useCallback(() => {
@@ -1089,177 +1138,197 @@ function CalendarScreenInner({
     swipeLastRef.current = null;
   }, []);
 
+  // Calendar drawer mutations wired to real /api/v1/calendars & /api/v1/me/preferences
   const handleToggleCalendarVisibility = useCallback(
+    async (calendar: CalendarResource) => {
+      const nextHidden = !calendar.hidden;
+      setDrawerError(null);
+      setHiddenOverrides((prev) => ({ ...prev, [calendar.id]: nextHidden }));
+      if (!apiClient || typeof apiClient.PATCH !== 'function' || isOffline) {
+        return;
+      }
+      try {
+        await updateCalendar(apiClient, calendar, { hidden: nextHidden });
+        await queryClient.invalidateQueries({ queryKey: CALENDAR_QUERY_KEYS.calendars });
+        setHiddenOverrides((prev) => {
+          if (!Object.hasOwn(prev, calendar.id)) return prev;
+          const next = { ...prev };
+          delete next[calendar.id];
+          return next;
+        });
+      } catch (error) {
+        setHiddenOverrides((prev) => {
+          const next = { ...prev };
+          delete next[calendar.id];
+          return next;
+        });
+        setDrawerError(getErrorMessage(error, 'Could not update calendar visibility.'));
+      }
+    },
+    [apiClient, isOffline, queryClient],
+  );
+
+  const handleToggleCalendarById = useCallback(
     (calendarId: string) => {
-      setHiddenOverrides((prev) => {
-        const current = Object.hasOwn(prev, calendarId)
-          ? Boolean(prev[calendarId])
-          : Boolean(calendars.find((c) => c.id === calendarId)?.hidden);
-        return { ...prev, [calendarId]: !current };
+      const cal = effectiveCalendars.find((c) => c.id === calendarId);
+      if (cal) {
+        void handleToggleCalendarVisibility(cal);
+      }
+    },
+    [effectiveCalendars, handleToggleCalendarVisibility],
+  );
+
+  const handleToggleBirthdays = useCallback(async () => {
+    const nextVisible = !showBirthdays;
+    setDrawerError(null);
+    setBirthdaysVisibleOverride(nextVisible);
+    if (!apiClient || typeof apiClient.PATCH !== 'function' || !serverPrefs || isOffline) {
+      return;
+    }
+    try {
+      await patchCalendarBuiltInVisibility(apiClient, serverPrefs, {
+        calendar_birthdays_visible: nextVisible,
       });
+      await queryClient.invalidateQueries({ queryKey: CALENDAR_QUERY_KEYS.preferences });
+      setBirthdaysVisibleOverride(null);
+    } catch (error) {
+      setBirthdaysVisibleOverride(null);
+      setDrawerError(getErrorMessage(error, 'Could not update Birthdays visibility.'));
+    }
+  }, [apiClient, isOffline, queryClient, serverPrefs, showBirthdays]);
+
+  const handleToggleTasks = useCallback(async () => {
+    const nextVisible = !showTasks;
+    setDrawerError(null);
+    setTasksVisibleOverride(nextVisible);
+    if (!apiClient || typeof apiClient.PATCH !== 'function' || !serverPrefs || isOffline) {
+      return;
+    }
+    try {
+      await patchCalendarBuiltInVisibility(apiClient, serverPrefs, {
+        calendar_tasks_visible: nextVisible,
+      });
+      await queryClient.invalidateQueries({ queryKey: CALENDAR_QUERY_KEYS.preferences });
+      setTasksVisibleOverride(null);
+    } catch (error) {
+      setTasksVisibleOverride(null);
+      setDrawerError(getErrorMessage(error, 'Could not update Tasks calendar visibility.'));
+    }
+  }, [apiClient, isOffline, queryClient, serverPrefs, showTasks]);
+
+  const handleCreateCalendar = useCallback(
+    async (input: { readonly name: string; readonly color: string }) => {
+      if (!apiClient || isOffline) {
+        return;
+      }
+      setDrawerBusy(true);
+      setDrawerError(null);
+      try {
+        await createLocalCalendar(apiClient, input);
+        await queryClient.invalidateQueries({ queryKey: CALENDAR_QUERY_KEYS.root });
+      } catch (error) {
+        setDrawerError(getErrorMessage(error, 'Could not create calendar.'));
+      } finally {
+        setDrawerBusy(false);
+      }
     },
-    [calendars],
+    [apiClient, isOffline, queryClient],
   );
 
-  const handleToggleBirthdays = useCallback(() => {
-    setBirthdaysVisibleOverride((prev) => !(prev ?? (serverPrefs?.calendar_birthdays_visible ?? true)));
-  }, [serverPrefs?.calendar_birthdays_visible]);
-
-  const handleToggleTasks = useCallback(() => {
-    setTasksVisibleOverride((prev) => !(prev ?? (serverPrefs?.calendar_tasks_visible ?? true)));
-  }, [serverPrefs?.calendar_tasks_visible]);
-
-  const drawerRows = useMemo<readonly DrawerRowItem[]>(() => {
-    const out: DrawerRowItem[] = [];
-    const local = effectiveCalendars.filter((c) => !c.sync_connection_id && !c.read_only);
-    const synced = effectiveCalendars.filter((c) => Boolean(c.sync_connection_id));
-    const subscriptions = effectiveCalendars.filter((c) => !c.sync_connection_id && c.read_only);
-
-    if (local.length > 0) {
-      out.push({ kind: 'heading', key: 'hdr:local', label: 'Local' });
-      for (const cal of local) {
-        out.push({ kind: 'calendar', key: `cal:${cal.id}`, calendar: cal, visible: !cal.hidden });
+  const handleUpdateCalendar = useCallback(
+    async (
+      calendar: CalendarResource,
+      patch: { readonly name?: string; readonly color?: string },
+    ) => {
+      if (!apiClient || isOffline) {
+        return;
       }
-    }
-    if (synced.length > 0) {
-      out.push({ kind: 'heading', key: 'hdr:synced', label: 'Synced' });
-      for (const cal of synced) {
-        out.push({ kind: 'calendar', key: `cal:${cal.id}`, calendar: cal, visible: !cal.hidden });
+      setDrawerBusy(true);
+      setDrawerError(null);
+      try {
+        await updateCalendar(apiClient, calendar, patch);
+        await queryClient.invalidateQueries({ queryKey: CALENDAR_QUERY_KEYS.root });
+      } catch (error) {
+        setDrawerError(getErrorMessage(error, 'Could not update calendar.'));
+      } finally {
+        setDrawerBusy(false);
       }
-    }
-    if (subscriptions.length > 0) {
-      out.push({ kind: 'heading', key: 'hdr:subs', label: 'Subscriptions' });
-      for (const cal of subscriptions) {
-        out.push({ kind: 'calendar', key: `cal:${cal.id}`, calendar: cal, visible: !cal.hidden });
-      }
-    }
-    if (birthdaysEnabled || tasksEnabled) {
-      out.push({ kind: 'heading', key: 'hdr:from-apps', label: 'From apps' });
-      if (birthdaysEnabled) {
-        out.push({
-          kind: 'builtin',
-          key: 'builtin:birthdays',
-          id: 'birthdays',
-          label: 'Birthdays',
-          color: BIRTHDAYS_CALENDAR_COLOR,
-          readOnly: true,
-          visible: showBirthdays,
-        });
-      }
-      if (tasksEnabled) {
-        out.push({
-          kind: 'builtin',
-          key: 'builtin:tasks',
-          id: 'tasks',
-          label: 'Tasks calendar',
-          color: TASKS_CALENDAR_COLOR,
-          readOnly: false,
-          visible: showTasks,
-        });
-      }
-    }
-    return out;
-  }, [birthdaysEnabled, effectiveCalendars, showBirthdays, showTasks, tasksEnabled]);
-
-  const renderDrawerRow = useCallback(
-    ({ item }: ListRenderItemInfo<DrawerRowItem>) => {
-      if (item.kind === 'heading') {
-        return (
-          <View style={styles.drawerSectionHeader}>
-            <Text style={[typography.caption, styles.drawerSectionLabel, { color: colors.textMuted }]}>
-              {item.label}
-            </Text>
-          </View>
-        );
-      }
-
-      if (item.kind === 'builtin') {
-        const Icon = item.id === 'birthdays' ? Cake : CheckSquare;
-        return (
-          <Pressable
-            testID={`calendar-drawer-builtin-${item.id}`}
-            onPress={item.id === 'birthdays' ? handleToggleBirthdays : handleToggleTasks}
-            accessibilityRole="checkbox"
-            accessibilityState={{ checked: item.visible }}
-            accessibilityLabel={item.label}
-            style={({ pressed }) => [
-              styles.drawerItemRow,
-              pressed && { backgroundColor: colors.bgHover },
-            ]}
-          >
-            <View
-              style={[
-                styles.drawerSwatch,
-                {
-                  borderColor: item.color,
-                  backgroundColor: item.visible ? item.color : 'transparent',
-                },
-              ]}
-            >
-              {item.visible ? <Check size={11} color={colors.accentFg} strokeWidth={2.5} /> : null}
-            </View>
-            <Icon size={15} color={item.color} strokeWidth={1.9} />
-            <Text
-              numberOfLines={1}
-              style={[typography.secondary, styles.drawerItemLabel, { color: colors.textPrimary }]}
-            >
-              {item.label}
-            </Text>
-            {item.readOnly ? (
-              <Lock size={13} color={colors.textMuted} strokeWidth={1.85} />
-            ) : null}
-          </Pressable>
-        );
-      }
-
-      return (
-        <Pressable
-          testID={`calendar-drawer-cal-${item.calendar.id}`}
-          onPress={() => handleToggleCalendarVisibility(item.calendar.id)}
-          accessibilityRole="checkbox"
-          accessibilityState={{ checked: item.visible }}
-          accessibilityLabel={item.calendar.name}
-          style={({ pressed }) => [
-            styles.drawerItemRow,
-            pressed && { backgroundColor: colors.bgHover },
-          ]}
-        >
-          <View
-            style={[
-              styles.drawerSwatch,
-              {
-                borderColor: item.calendar.color || colors.accent,
-                backgroundColor: item.visible ? item.calendar.color || colors.accent : 'transparent',
-              },
-            ]}
-          >
-            {item.visible ? <Check size={11} color={colors.accentFg} strokeWidth={2.5} /> : null}
-          </View>
-          <Text
-            numberOfLines={1}
-            style={[typography.secondary, styles.drawerItemLabel, { color: colors.textPrimary }]}
-          >
-            {item.calendar.name}
-          </Text>
-          {item.calendar.read_only ? (
-            <Lock size={13} color={colors.textMuted} strokeWidth={1.85} />
-          ) : null}
-        </Pressable>
-      );
     },
-    [
-      colors.accent,
-      colors.accentFg,
-      colors.bgHover,
-      colors.textMuted,
-      colors.textPrimary,
-      handleToggleBirthdays,
-      handleToggleCalendarVisibility,
-      handleToggleTasks,
-      typography.caption,
-      typography.secondary,
-    ],
+    [apiClient, isOffline, queryClient],
   );
+
+  const handleOpenSyncSettings = useCallback(
+    (connectionId?: string) => {
+      const targetUrl = buildCalendarSyncSettingsUrl(instanceUrl, connectionId);
+      if (targetUrl) {
+        void openWebBrowser(targetUrl);
+      }
+    },
+    [instanceUrl, openWebBrowser],
+  );
+
+  const handleOpenTrash = useCallback(() => {
+    setInTrash(true);
+    setSelectedItemKey(null);
+    setTrashError(null);
+    if (drawerMode === 'overlay') {
+      setDrawerOpen(false);
+    }
+  }, [drawerMode, setDrawerOpen]);
+
+  const handleRestoreTrashItem = useCallback(
+    async (item: CalendarTrashItemResource) => {
+      if (!apiClient || isOffline) {
+        return;
+      }
+      setTrashBusy(true);
+      setTrashError(null);
+      try {
+        await restoreCalendarTrashItem(apiClient, item.id);
+        await queryClient.invalidateQueries({ queryKey: CALENDAR_QUERY_KEYS.root });
+      } catch (error) {
+        setTrashError(getErrorMessage(error, 'Could not restore event.'));
+      } finally {
+        setTrashBusy(false);
+      }
+    },
+    [apiClient, isOffline, queryClient],
+  );
+
+  const handleDeleteTrashItem = useCallback(
+    async (item: CalendarTrashItemResource) => {
+      if (!apiClient || isOffline) {
+        return;
+      }
+      setTrashBusy(true);
+      setTrashError(null);
+      try {
+        await deleteCalendarTrashItem(apiClient, item.id);
+        await queryClient.invalidateQueries({ queryKey: CALENDAR_QUERY_KEYS.trash });
+      } catch (error) {
+        setTrashError(getErrorMessage(error, 'Could not permanently delete event.'));
+      } finally {
+        setTrashBusy(false);
+      }
+    },
+    [apiClient, isOffline, queryClient],
+  );
+
+  const handleEmptyTrash = useCallback(async () => {
+    if (!apiClient || isOffline) {
+      return;
+    }
+    setTrashBusy(true);
+    setTrashError(null);
+    try {
+      await emptyCalendarTrash(apiClient);
+      await queryClient.invalidateQueries({ queryKey: CALENDAR_QUERY_KEYS.trash });
+    } catch (error) {
+      setTrashError(getErrorMessage(error, 'Could not empty Calendar Trash.'));
+    } finally {
+      setTrashBusy(false);
+    }
+  }, [apiClient, isOffline, queryClient]);
 
   const drawerContent = useMemo(() => {
     if (renderDrawerContent) {
@@ -1268,36 +1337,61 @@ function CalendarScreenInner({
         hiddenCalendarIds,
         showBirthdays,
         showTasks,
-        onToggleCalendar: handleToggleCalendarVisibility,
-        onToggleBirthdays: handleToggleBirthdays,
-        onToggleTasks: handleToggleTasks,
+        onToggleCalendar: handleToggleCalendarById,
+        onToggleBirthdays: () => void handleToggleBirthdays(),
+        onToggleTasks: () => void handleToggleTasks(),
         onCloseDrawer: () => setDrawerOpen(false),
       });
     }
     return (
-      <FlatList
-        testID="calendar-drawer-list"
-        data={drawerRows}
-        keyExtractor={(row) => row.key}
-        renderItem={renderDrawerRow}
-        contentContainerStyle={styles.drawerListContent}
+      <CalendarDrawerContent
+        calendars={effectiveCalendars}
+        syncConnections={syncConnections}
+        birthdaysEnabled={birthdaysEnabled}
+        showBirthdays={showBirthdays}
+        tasksEnabled={tasksEnabled}
+        showTasks={showTasks}
+        inTrash={inTrash}
+        busy={drawerBusy}
+        isOffline={isOffline}
+        errorMessage={drawerError}
+        onToggleCalendar={handleToggleCalendarVisibility}
+        onToggleBirthdays={handleToggleBirthdays}
+        onToggleTasks={handleToggleTasks}
+        onCreateCalendar={apiClient ? handleCreateCalendar : undefined}
+        onUpdateCalendar={apiClient && typeof apiClient.PATCH === 'function' ? handleUpdateCalendar : undefined}
+        onDeleteCalendar={onDeleteCalendar}
+        onOpenSyncSettings={handleOpenSyncSettings}
+        onOpenTrash={handleOpenTrash}
       />
     );
   }, [
-    drawerRows,
+    apiClient,
+    birthdaysEnabled,
+    drawerBusy,
+    drawerError,
     effectiveCalendars,
+    handleCreateCalendar,
+    handleOpenSyncSettings,
+    handleOpenTrash,
     handleToggleBirthdays,
+    handleToggleCalendarById,
     handleToggleCalendarVisibility,
     handleToggleTasks,
+    handleUpdateCalendar,
     hiddenCalendarIds,
+    inTrash,
+    isOffline,
+    onDeleteCalendar,
     renderDrawerContent,
-    renderDrawerRow,
     setDrawerOpen,
     showBirthdays,
     showTasks,
+    syncConnections,
+    tasksEnabled,
   ]);
 
-  const viewTabs = isTablet ? TABLET_CALENDAR_VIEWS : PHONE_CALENDAR_VIEWS;
+  const viewTabs = isTabletCalendar ? TABLET_CALENDAR_VIEWS : PHONE_CALENDAR_VIEWS;
 
   const extensionContext = useMemo<CalendarViewExtensionContext>(
     () => ({
@@ -1311,9 +1405,9 @@ function CalendarScreenInner({
       dateTimePrefs,
       onSelectDate: (date) => handleJumpDate(date),
       onOpenDay: (date) => handleJumpDate(date, 'day'),
-      onSelectEvent,
-      onSelectTask,
-      onSelectBirthday,
+      onSelectEvent: handleSelectEventInternal,
+      onSelectTask: handleSelectTaskInternal,
+      onSelectBirthday: handleSelectBirthdayInternal,
       onToggleTask: handleToggleTaskInternal,
     }),
     [
@@ -1323,10 +1417,10 @@ function CalendarScreenInner({
       dualTimeZone,
       effectiveCalendars,
       handleJumpDate,
+      handleSelectBirthdayInternal,
+      handleSelectEventInternal,
+      handleSelectTaskInternal,
       handleToggleTaskInternal,
-      onSelectBirthday,
-      onSelectEvent,
-      onSelectTask,
       projectedItems,
       today,
       visibleDays,
@@ -1338,6 +1432,203 @@ function CalendarScreenInner({
     : undefined;
   const hasSurfaceRadius = surfaceMetrics.workSurfaceRadius > 0;
   const isCompactHeader = layout.isPhone || layout.isCompactLandscape;
+  const showTabletDetailPanel = isTabletCalendar && !inTrash && Boolean(selectedItem);
+  const detailPanelWidth = Math.min(360, Math.max(300, Math.round(layout.windowWidth * 0.34)));
+
+  const renderPrimaryContent = () => {
+    if (inTrash) {
+      return (
+        <CalendarTrashView
+          items={trashQuery.data?.items ?? []}
+          retentionDays={trashQuery.data?.retentionDays ?? 30}
+          timezone={dualTimeZone.deviceZone}
+          dateTimePrefs={dateTimePrefs}
+          isLoading={trashQuery.isLoading}
+          isOffline={isOffline}
+          busy={trashBusy}
+          errorMessage={
+            trashError ??
+            (trashQuery.isError ? 'Could not load Calendar Trash.' : null)
+          }
+          refreshControl={refreshControl}
+          onBack={() => setInTrash(false)}
+          onRetry={() => void trashQuery.refetch()}
+          onRestore={handleRestoreTrashItem}
+          onPermanentDelete={handleDeleteTrashItem}
+          onEmptyTrash={handleEmptyTrash}
+        />
+      );
+    }
+
+    if (activeView === 'agenda') {
+      return (
+        <CalendarAgendaView
+          items={projectedItems}
+          today={today}
+          anchorDate={anchorDate}
+          scrollRequest={scrollRequest}
+          windowStart={agendaWindow.start}
+          windowEnd={agendaWindow.end}
+          dualTimeZone={dualTimeZone}
+          dateTimePrefs={dateTimePrefs}
+          isDataReady={isAgendaDataReady}
+          isFetching={isScheduleFetching}
+          pendingTaskIds={pendingTaskIds}
+          refreshControl={refreshControl}
+          onExpandPast={handleExpandAgendaPast}
+          onExpandFuture={handleExpandAgendaFuture}
+          onVisibleDateChange={handleVisibleAgendaDateChange}
+          onSelectEvent={handleSelectEventInternal}
+          onSelectTask={handleSelectTaskInternal}
+          onSelectBirthday={handleSelectBirthdayInternal}
+          onToggleTask={handleToggleTaskInternal}
+        />
+      );
+    }
+
+    if (activeView === 'month') {
+      return (
+        <CalendarMonthView
+          anchorDate={anchorDate}
+          today={today}
+          weekStart={dateTimePrefs.weekStart}
+          items={projectedItems}
+          dualTimeZone={dualTimeZone}
+          dateTimePrefs={dateTimePrefs}
+          pendingTaskIds={pendingTaskIds}
+          onOpenDay={(date) => handleJumpDate(date, 'day')}
+          onSelectEvent={handleSelectEventInternal}
+          onSelectTask={handleSelectTaskInternal}
+          onSelectBirthday={handleSelectBirthdayInternal}
+          onToggleTask={handleToggleTaskInternal}
+        />
+      );
+    }
+
+    if (activeView === 'day') {
+      return renderDayView ? (
+        renderDayView(extensionContext)
+      ) : (
+        <CalendarTimeGrid
+          view="day"
+          days={visibleDays}
+          today={today}
+          now={referenceInstant}
+          items={projectedItems}
+          dualTimeZone={dualTimeZone}
+          dateTimePrefs={dateTimePrefs}
+          pendingTaskIds={pendingTaskIds}
+          selectedItemKey={selectedItemKey}
+          refreshControl={refreshControl}
+          onOpenDay={(date) => handleJumpDate(date, 'day')}
+          onSelectEvent={handleSelectEventInternal}
+          onSelectTask={handleSelectTaskInternal}
+          onSelectBirthday={handleSelectBirthdayInternal}
+          onToggleTask={handleToggleTaskInternal}
+          onLongPressSlot={onLongPressSlot}
+          onLongPressEvent={onLongPressEvent ? (item) => onLongPressEvent(item) : undefined}
+          onResizeEventStart={onResizeEventStart}
+          onLongPressTask={onLongPressTask ? (item) => onLongPressTask(item) : undefined}
+          activeDragPreview={activeDragPreview}
+        />
+      );
+    }
+
+    if (renderWeekView) {
+      return renderWeekView(extensionContext);
+    }
+
+    // Portrait phone Week stacks all 7 days; sideways phone Week & tablet Week/Work week use the hour grid
+    if (activeView === 'week' && layout.isPhone && !isSidewaysPhone) {
+      return (
+        <CalendarWeekStackedView
+          days={visibleDays}
+          today={today}
+          items={projectedItems}
+          dualTimeZone={dualTimeZone}
+          dateTimePrefs={dateTimePrefs}
+          refreshControl={refreshControl}
+          dragTargetDay={dragTargetDay}
+          onOpenDay={(date) => handleJumpDate(date, 'day')}
+          onSelectEvent={handleSelectEventInternal}
+          onSelectTask={handleSelectTaskInternal}
+          onSelectBirthday={handleSelectBirthdayInternal}
+          onLongPressEvent={onLongPressEvent}
+          onLongPressTask={onLongPressTask}
+        />
+      );
+    }
+
+    return (
+      <CalendarTimeGrid
+        view={activeView === 'work-week' ? 'work-week' : 'week'}
+        days={visibleDays}
+        today={today}
+        now={referenceInstant}
+        items={projectedItems}
+        dualTimeZone={dualTimeZone}
+        dateTimePrefs={dateTimePrefs}
+        pendingTaskIds={pendingTaskIds}
+        selectedItemKey={selectedItemKey}
+        refreshControl={refreshControl}
+        onOpenDay={(date) => handleJumpDate(date, 'day')}
+        onSelectEvent={handleSelectEventInternal}
+        onSelectTask={handleSelectTaskInternal}
+        onSelectBirthday={handleSelectBirthdayInternal}
+        onToggleTask={handleToggleTaskInternal}
+        onLongPressSlot={onLongPressSlot}
+        onLongPressEvent={onLongPressEvent ? (item) => onLongPressEvent(item) : undefined}
+        onResizeEventStart={onResizeEventStart}
+        onLongPressTask={onLongPressTask ? (item) => onLongPressTask(item) : undefined}
+        activeDragPreview={activeDragPreview}
+      />
+    );
+  };
+
+  const detailPanelContext: CalendarDetailPanelContext | null = selectedItem
+    ? {
+        item: selectedItem,
+        dualTimeZone,
+        dateTimePrefs,
+        pendingTaskIds,
+        onToggleTask: handleToggleTaskInternal,
+        onClose: () => setSelectedItemKey(null),
+      }
+    : null;
+
+  const detailPanelBody = detailPanelContext
+    ? renderDetailPanel
+      ? renderDetailPanel(detailPanelContext)
+      : <CalendarDetailPanelFrame {...detailPanelContext} />
+    : null;
+
+  const isInsetSeparateDetail = showTabletDetailPanel && effectiveSurface === 'inset';
+
+  const swipeViewport = (
+    <View
+      testID="calendar-swipe-viewport"
+      onLayout={handleViewportLayout}
+      onTouchStart={handleTouchStart}
+      onTouchEnd={handleTouchEndOrCancel}
+      onTouchCancel={handleTouchEndOrCancel}
+      onStartShouldSetResponder={() => false}
+      onMoveShouldSetResponder={handleMoveShouldSetResponder}
+      onResponderTerminationRequest={() => true}
+      onResponderGrant={handleResponderGrant}
+      onResponderMove={handleResponderMove}
+      onResponderRelease={handleResponderRelease}
+      onResponderTerminate={handleResponderTerminate}
+      style={[
+        styles.workSurfaceInner,
+        hasSurfaceRadius && {
+          borderRadius: surfaceMetrics.workSurfaceRadius,
+          overflow: 'hidden',
+        },
+      ]}
+    >
+      {renderPrimaryContent()}
+    </View>
+  );
 
   return (
     <View testID="calendar-screen" style={[styles.root, { backgroundColor: colors.bgChrome }]}>
@@ -1384,86 +1675,97 @@ function CalendarScreenInner({
         drawerContent={drawerContent}
       >
         <View style={[styles.mainColumn, { backgroundColor: colors.bgChrome }]}>
-          {/* Attached Calendar view tabs strip (always visible, NO 3-Day tab) */}
-          <View
-            testID="calendar-view-tabs"
-            style={[
-              styles.tabsBar,
-              {
-                backgroundColor: colors.bgChrome,
-                borderBottomColor: colors.borderHairline,
-                paddingHorizontal: surfaceMetrics.contentPaddingHorizontal,
-              },
-            ]}
-          >
-            <View style={styles.tabsList} accessibilityRole="tablist">
-              {viewTabs.map((tab) => {
-                const selected = activeView === tab;
-                return (
-                  <Pressable
-                    key={tab}
-                    testID={`calendar-view-tab-${tab}`}
-                    onPress={() => handleSelectView(tab)}
-                    accessibilityRole="tab"
-                    accessibilityState={{ selected }}
-                    accessibilityLabel={CALENDAR_VIEW_LABELS[tab]}
-                    style={({ pressed }) => [
-                      styles.tabButton,
-                      {
-                        borderBottomColor: selected ? colors.accent : 'transparent',
-                        backgroundColor: pressed ? colors.bgHover : 'transparent',
-                      },
-                    ]}
-                  >
-                    <Text
-                      numberOfLines={1}
-                      style={[
-                        typography.caption,
-                        styles.tabLabel,
-                        { color: selected ? colors.accentText : colors.textSecondary },
+          {/* Attached Calendar view tabs strip (always visible outside Trash, NO 3-Day tab) */}
+          {!inTrash ? (
+            <View
+              testID="calendar-view-tabs"
+              style={[
+                styles.tabsBar,
+                {
+                  backgroundColor: colors.bgChrome,
+                  borderBottomColor: colors.borderHairline,
+                  paddingHorizontal: surfaceMetrics.contentPaddingHorizontal,
+                },
+              ]}
+            >
+              <View style={styles.tabsList} accessibilityRole="tablist">
+                {viewTabs.map((tab) => {
+                  const selected = activeView === tab;
+                  return (
+                    <Pressable
+                      key={tab}
+                      testID={`calendar-view-tab-${tab}`}
+                      onPress={() => handleSelectView(tab)}
+                      accessibilityRole="tab"
+                      accessibilityState={{ selected }}
+                      accessibilityLabel={CALENDAR_VIEW_LABELS[tab]}
+                      style={({ pressed }) => [
+                        styles.tabButton,
+                        {
+                          borderBottomColor: selected ? colors.accent : 'transparent',
+                          backgroundColor: pressed ? colors.bgHover : 'transparent',
+                        },
                       ]}
                     >
-                      {CALENDAR_VIEW_LABELS[tab]}
-                    </Text>
-                  </Pressable>
-                );
-              })}
-            </View>
-
-            {isTablet ? (
-              <View style={styles.periodSteppers}>
-                <Pressable
-                  testID="calendar-prev-period"
-                  onPress={() => handleStepPeriod(-1)}
-                  accessibilityRole="button"
-                  accessibilityLabel="Previous period"
-                  style={({ pressed }) => [
-                    styles.stepperButton,
-                    { borderRadius: radii.sm },
-                    pressed && { backgroundColor: colors.bgHover },
-                  ]}
-                >
-                  <ChevronLeft size={18} color={colors.textSecondary} strokeWidth={1.9} />
-                </Pressable>
-                <Pressable
-                  testID="calendar-next-period"
-                  onPress={() => handleStepPeriod(1)}
-                  accessibilityRole="button"
-                  accessibilityLabel="Next period"
-                  style={({ pressed }) => [
-                    styles.stepperButton,
-                    { borderRadius: radii.sm },
-                    pressed && { backgroundColor: colors.bgHover },
-                  ]}
-                >
-                  <ChevronRight size={18} color={colors.textSecondary} strokeWidth={1.9} />
-                </Pressable>
+                      <Text
+                        numberOfLines={1}
+                        style={[
+                          typography.caption,
+                          styles.tabLabel,
+                          { color: selected ? colors.accentText : colors.textSecondary },
+                        ]}
+                      >
+                        {CALENDAR_VIEW_LABELS[tab]}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
               </View>
-            ) : null}
-          </View>
+
+              {isTabletCalendar ? (
+                <View style={styles.periodSteppers}>
+                  <Pressable
+                    testID="calendar-prev-period"
+                    onPress={() => handleStepPeriod(-1)}
+                    accessibilityRole="button"
+                    accessibilityLabel="Previous period"
+                    style={({ pressed }) => [
+                      styles.stepperButton,
+                      { borderRadius: radii.sm },
+                      pressed && { backgroundColor: colors.bgHover },
+                    ]}
+                  >
+                    <ChevronLeft size={18} color={colors.textSecondary} strokeWidth={1.9} />
+                  </Pressable>
+                  <Pressable
+                    testID="calendar-next-period"
+                    onPress={() => handleStepPeriod(1)}
+                    accessibilityRole="button"
+                    accessibilityLabel="Next period"
+                    style={({ pressed }) => [
+                      styles.stepperButton,
+                      { borderRadius: radii.sm },
+                      pressed && { backgroundColor: colors.bgHover },
+                    ]}
+                  >
+                    <ChevronRight size={18} color={colors.textSecondary} strokeWidth={1.9} />
+                  </Pressable>
+                </View>
+              ) : null}
+            </View>
+          ) : null}
+
+          {/* Non-blocking Sync Conflict / Sync attention banner linking to HTTPS web Settings */}
+          {syncBanner && !inTrash ? (
+            <CalendarSyncConflictBanner
+              banner={syncBanner}
+              instanceUrl={instanceUrl}
+              onOpenWebSettings={openWebBrowser}
+            />
+          ) : null}
 
           {/* Dual time-zone banner naming both zones whenever traveling */}
-          {dualTimeZone.isDual && dualTimeZone.headerLabel ? (
+          {!inTrash && dualTimeZone.isDual && dualTimeZone.headerLabel ? (
             <View
               testID="calendar-dual-timezone-banner"
               style={[
@@ -1558,114 +1860,97 @@ function CalendarScreenInner({
             </View>
           ) : null}
 
-          {/* Work surface honoring all 3 tablet Surface styles + single Phone look */}
-          <View
-            testID="calendar-work-surface"
-            style={[
-              styles.workSurfaceOuter,
-              {
-                backgroundColor: colors.bgCanvas,
-                margin: surfaceMetrics.workSurfaceMargin,
-                borderRadius: surfaceMetrics.workSurfaceRadius,
-              },
-              workSurfaceShadow,
-            ]}
-          >
+          {/* Work surface + optional tablet right-hand detail panel frame across all 3 Surface styles */}
+          {isInsetSeparateDetail ? (
+            <View style={[styles.insetSplitRow, { gap: spacing.md }]}>
+              <View
+                testID="calendar-work-surface"
+                style={[
+                  styles.workSurfaceOuter,
+                  {
+                    backgroundColor: colors.bgCanvas,
+                    margin: surfaceMetrics.workSurfaceMargin,
+                    marginRight: 0,
+                    borderRadius: surfaceMetrics.workSurfaceRadius,
+                  },
+                  workSurfaceShadow,
+                ]}
+              >
+                {swipeViewport}
+              </View>
+              <View
+                testID="calendar-detail-panel"
+                style={[
+                  styles.insetDetailSheet,
+                  {
+                    width: detailPanelWidth,
+                    backgroundColor: colors.bgCanvas,
+                    margin: surfaceMetrics.workSurfaceMargin,
+                    marginLeft: 0,
+                    borderRadius: surfaceMetrics.workSurfaceRadius,
+                  },
+                  workSurfaceShadow,
+                ]}
+              >
+                <View
+                  style={[
+                    styles.workSurfaceInner,
+                    { borderRadius: surfaceMetrics.workSurfaceRadius, overflow: 'hidden' },
+                  ]}
+                >
+                  {detailPanelBody}
+                </View>
+              </View>
+            </View>
+          ) : (
             <View
-              testID="calendar-swipe-viewport"
-              onLayout={handleViewportLayout}
-              onTouchStart={handleTouchStart}
-              onTouchEnd={handleTouchEndOrCancel}
-              onTouchCancel={handleTouchEndOrCancel}
-              onStartShouldSetResponder={() => false}
-              onMoveShouldSetResponder={handleMoveShouldSetResponder}
-              onResponderTerminationRequest={() => true}
-              onResponderGrant={handleResponderGrant}
-              onResponderMove={handleResponderMove}
-              onResponderRelease={handleResponderRelease}
-              onResponderTerminate={handleResponderTerminate}
+              testID="calendar-work-surface"
               style={[
-                styles.workSurfaceInner,
-                hasSurfaceRadius && {
+                styles.workSurfaceOuter,
+                {
+                  backgroundColor: colors.bgCanvas,
+                  margin: surfaceMetrics.workSurfaceMargin,
                   borderRadius: surfaceMetrics.workSurfaceRadius,
-                  overflow: 'hidden',
                 },
+                workSurfaceShadow,
               ]}
             >
-              {activeView === 'agenda' ? (
-                <CalendarAgendaView
-                  items={projectedItems}
-                  today={today}
-                  anchorDate={anchorDate}
-                  scrollRequest={scrollRequest}
-                  windowStart={agendaWindow.start}
-                  windowEnd={agendaWindow.end}
-                  dualTimeZone={dualTimeZone}
-                  dateTimePrefs={dateTimePrefs}
-                  isDataReady={isAgendaDataReady}
-                  isFetching={isScheduleFetching}
-                  pendingTaskIds={pendingTaskIds}
-                  refreshControl={refreshControl}
-                  onExpandPast={handleExpandAgendaPast}
-                  onExpandFuture={handleExpandAgendaFuture}
-                  onVisibleDateChange={handleVisibleAgendaDateChange}
-                  onSelectEvent={onSelectEvent}
-                  onSelectTask={onSelectTask}
-                  onSelectBirthday={onSelectBirthday}
-                  onToggleTask={handleToggleTaskInternal}
-                />
-              ) : activeView === 'month' ? (
-                <CalendarMonthView
-                  anchorDate={anchorDate}
-                  today={today}
-                  weekStart={dateTimePrefs.weekStart}
-                  items={projectedItems}
-                  dualTimeZone={dualTimeZone}
-                  dateTimePrefs={dateTimePrefs}
-                  pendingTaskIds={pendingTaskIds}
-                  onOpenDay={(date) => handleJumpDate(date, 'day')}
-                  onSelectEvent={onSelectEvent}
-                  onSelectTask={onSelectTask}
-                  onSelectBirthday={onSelectBirthday}
-                  onToggleTask={handleToggleTaskInternal}
-                />
-              ) : activeView === 'day' ? (
-                renderDayView ? (
-                  renderDayView(extensionContext)
-                ) : (
-                  <CalendarDayWeekFallback
-                    view="day"
-                    days={visibleDays}
-                    today={today}
-                    items={projectedItems}
-                    dualTimeZone={dualTimeZone}
-                    dateTimePrefs={dateTimePrefs}
-                    onOpenDay={(date) => handleJumpDate(date, 'day')}
-                    onSelectEvent={onSelectEvent}
-                    onSelectTask={onSelectTask}
-                    onSelectBirthday={onSelectBirthday}
-                    onToggleTask={handleToggleTaskInternal}
-                  />
-                )
-              ) : renderWeekView ? (
-                renderWeekView(extensionContext)
-              ) : (
-                <CalendarDayWeekFallback
-                  view={activeView}
-                  days={visibleDays}
-                  today={today}
-                  items={projectedItems}
-                  dualTimeZone={dualTimeZone}
-                  dateTimePrefs={dateTimePrefs}
-                  onOpenDay={(date) => handleJumpDate(date, 'day')}
-                  onSelectEvent={onSelectEvent}
-                  onSelectTask={onSelectTask}
-                  onSelectBirthday={onSelectBirthday}
-                  onToggleTask={handleToggleTaskInternal}
-                />
-              )}
+              <View
+                style={[
+                  styles.workSurfaceSplitBody,
+                  hasSurfaceRadius && {
+                    borderRadius: surfaceMetrics.workSurfaceRadius,
+                    overflow: 'hidden',
+                  },
+                ]}
+              >
+                {swipeViewport}
+                {showTabletDetailPanel ? (
+                  <>
+                    <View
+                      testID="calendar-detail-divider"
+                      style={[
+                        styles.detailDivider,
+                        { backgroundColor: colors.borderHairline },
+                      ]}
+                    />
+                    <View
+                      testID="calendar-detail-panel"
+                      style={[
+                        styles.inlineDetailPane,
+                        {
+                          width: detailPanelWidth,
+                          backgroundColor: colors.bgCanvas,
+                        },
+                      ]}
+                    >
+                      {detailPanelBody}
+                    </View>
+                  </>
+                ) : null}
+              </View>
             </View>
-          </View>
+          )}
         </View>
       </AppDrawer>
     </View>
@@ -1673,16 +1958,19 @@ function CalendarScreenInner({
 }
 
 /**
- * Outpost Mobile Wave 2 Calendar screen (#1114):
+ * Outpost Mobile Wave 2 Calendar screen (#1114 + #1118):
  * - Live TanStack queries rooted under `['calendar', ...]`, `['calendar-birthdays', ...]`,
  *   and `['tasks', ...]` hydrating `cache.db` FTS5
- * - Unified `Workspace Header` (watchtower mark, inline title-caret `App Drawer`, shared
- *   `+ New` accent pill, `Today` jump button) + always-visible text tabs (no 3-Day tab)
- * - Endless bidirectional Agenda view with sticky day headers & skipped empty days except today
- * - Full-screen Month grid with `"+N more"`, accessibility bar fallback, and day bottom sheet
- * - Dual time-zone display whenever device zone differs from `calendar_timezone`
- * - `calendar-nav-bus` integration for tablet `Workbench` Mini Calendar date jumps
- * - Full 3 tablet Surface style (`inset`, `hybrid`, `flat`) & single `Phone look` parity
+ * - Unified `Workspace Header`, always-visible text tabs (no 3-Day), `Today` jump, sideways swipe
+ * - Phone views: Agenda (default), Day hour grid, Week (portrait 7-day stack / sideways hour grid),
+ *   Month + day bottom sheet
+ * - Tablet views (`>= 768pt` with `shortSide >= 600pt`): Day, Work week, Week (default), Month,
+ *   Agenda with right-hand detail panel frame keeping the grid visible, and `< 768pt` fallback
+ * - Dual time-zone header + second hour-label column preserving fractional zones
+ * - Full Calendar `App Drawer` (grouped Local, Synced accounts, Subscriptions, `"From apps"`,
+ *   visibility, color picker, create/rename, sync attention links), Calendar Trash browse/restore,
+ *   and non-blocking `Sync Conflict` banner linking to HTTPS-validated web Settings
+ * - Full 3 tablet Surface style (`inset`, `hybrid`, `flat`) & single `Phone look` parity (Light & Dark)
  */
 export function CalendarScreen(props: CalendarScreenProps = {}) {
   const existingQueryClient = useContext(QueryClientContext);
@@ -1806,8 +2094,24 @@ const styles = StyleSheet.create({
   retryLabel: {
     fontWeight: '600',
   },
+  insetSplitRow: {
+    flex: 1,
+    flexDirection: 'row',
+    minHeight: 0,
+    minWidth: 0,
+  },
+  insetDetailSheet: {
+    flexShrink: 0,
+    minHeight: 0,
+  },
   workSurfaceOuter: {
     flex: 1,
+    minHeight: 0,
+    minWidth: 0,
+  },
+  workSurfaceSplitBody: {
+    flex: 1,
+    flexDirection: 'row',
     minHeight: 0,
     minWidth: 0,
   },
@@ -1816,79 +2120,68 @@ const styles = StyleSheet.create({
     minHeight: 0,
     minWidth: 0,
   },
-  drawerListContent: {
-    paddingVertical: 8,
+  detailDivider: {
+    width: StyleSheet.hairlineWidth || 1,
+    alignSelf: 'stretch',
   },
-  drawerSectionHeader: {
-    paddingHorizontal: 14,
-    paddingTop: 12,
-    paddingBottom: 4,
+  inlineDetailPane: {
+    flexShrink: 0,
+    minHeight: 0,
   },
-  drawerSectionLabel: {
-    fontWeight: '600',
-    letterSpacing: 0.4,
-    textTransform: 'uppercase',
+  detailPanelInner: {
+    flex: 1,
+    minHeight: 0,
   },
-  drawerItemRow: {
+  detailHeader: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 10,
-    minHeight: 44,
-    paddingHorizontal: 14,
-  },
-  drawerSwatch: {
-    width: 18,
-    height: 18,
-    borderRadius: 4,
-    borderWidth: 1.75,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  drawerItemLabel: {
-    flex: 1,
-    minWidth: 0,
-  },
-  fallbackList: {
-    flex: 1,
-  },
-  fallbackDayHeader: {
-    paddingVertical: 8,
     borderBottomWidth: 1,
   },
-  fallbackDayHeaderText: {
+  detailColorDot: {
+    width: 10,
+    height: 10,
+    borderRadius: 5,
+    flexShrink: 0,
+  },
+  detailTitle: {
+    flex: 1,
     fontWeight: '600',
   },
-  fallbackEmptyRow: {
-    minHeight: 44,
-    justifyContent: 'center',
-    paddingVertical: 10,
-  },
-  fallbackItemRow: {
-    flexDirection: 'row',
+  detailCloseBtn: {
+    width: 30,
+    height: 30,
     alignItems: 'center',
-    minHeight: 50,
-    paddingVertical: 10,
+    justifyContent: 'center',
+  },
+  detailBody: {
+    flexGrow: 1,
+  },
+  detailMetaRow: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
     gap: 10,
   },
-  fallbackColorBar: {
-    width: 3.5,
-    alignSelf: 'stretch',
-    minHeight: TASK_CHIP_FIXED_HEIGHT,
-    borderRadius: 2,
+  detailMetaContent: {
+    flex: 1,
+    gap: 2,
   },
-  fallbackCheckbox: {
-    width: 20,
-    height: 20,
+  detailTaskActions: {
+    gap: 8,
+  },
+  detailTaskToggle: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    borderWidth: 1,
+    paddingHorizontal: 10,
+    paddingVertical: 10,
+  },
+  detailCheckbox: {
+    width: 18,
+    height: 18,
     borderWidth: 1.75,
     alignItems: 'center',
     justifyContent: 'center',
-  },
-  fallbackItemContent: {
-    flex: 1,
-    minWidth: 0,
-    gap: 2,
-  },
-  secondaryTime: {
-    fontSize: 11,
   },
 });
