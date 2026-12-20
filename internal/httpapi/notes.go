@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strconv"
 
 	"github.com/danielgtaylor/huma/v2"
 
@@ -37,7 +38,20 @@ type listNotesInput struct {
 
 type listNotesOutput struct {
 	CacheControl string `header:"Cache-Control"`
+	LatestSeq    string `header:"X-Outpost-Latest-Seq" doc:"Latest workspace_changes sequence number visible in this listing snapshot."`
 	Body         drive.NoteList
+}
+
+type noteBatchInput struct {
+	Body struct {
+		ItemIDs []string `json:"item_ids" minItems:"1" maxItems:"100" doc:"Note IDs to read, in the order to return them. Duplicates are read once."`
+	}
+}
+
+type noteBatchOutput struct {
+	CacheControl string `header:"Cache-Control"`
+	LatestSeq    string `header:"X-Outpost-Latest-Seq" doc:"Latest workspace_changes sequence number visible before these notes were read."`
+	Body         drive.NoteBatch
 }
 
 type getNoteInput struct {
@@ -173,7 +187,33 @@ func registerNotes(api huma.API, deps Dependencies) {
 		if err != nil {
 			return nil, mapNoteError(ctx, deps, err)
 		}
-		return &listNotesOutput{CacheControl: "private, no-store", Body: listing}, nil
+		return &listNotesOutput{
+			CacheControl: "private, no-store",
+			LatestSeq:    strconv.FormatInt(listing.LatestSeq, 10),
+			Body:         listing,
+		}, nil
+	})
+
+	batchOp := accountOperation("getNotesBatch", http.MethodPost, notesBasePath+"/batch", "Read the full content of several Markdown notes", "Notes")
+	batchOp.Description = "Returns notes in request order with their content, pin state, title, tags and headings. " +
+		"A response carries at most 8 MiB of note content: notes past that budget are listed in truncated_ids to request again. " +
+		"The first note returned is always whole, up to the 10 MiB note limit, so each request makes progress. " +
+		"IDs that are not readable Markdown notes in this Workspace are listed in missing_ids."
+	batchOp.Errors = append(batchOp.Errors, http.StatusUnprocessableEntity, http.StatusServiceUnavailable)
+	huma.Register(api, batchOp, func(ctx context.Context, input *noteBatchInput) (*noteBatchOutput, error) {
+		svc, principal, err := driveRequest(ctx, deps)
+		if err != nil {
+			return nil, err
+		}
+		batch, err := svc.GetNotesBatch(ctx, principal.WorkspaceID, input.Body.ItemIDs)
+		if err != nil {
+			return nil, mapNoteError(ctx, deps, err)
+		}
+		return &noteBatchOutput{
+			CacheControl: "private, no-store",
+			LatestSeq:    strconv.FormatInt(batch.LatestSeq, 10),
+			Body:         batch,
+		}, nil
 	})
 
 	createOp := accountOperation("createNote", http.MethodPost, notesBasePath, "Create a Markdown note in the Workspace Notes tree", "Notes")

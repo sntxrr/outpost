@@ -47,6 +47,16 @@ type driveItemGetOutput struct {
 	Body         drive.Item
 }
 
+type driveFolderSummaryInput struct {
+	ID         string `path:"id" doc:"Type-prefixed Drive folder ID."`
+	ShowHidden bool   `query:"show_hidden" doc:"Count discovered dotfiles and tool folders, and allow a folder shown only when hidden files are included. Internal Trash and transient files are always excluded."`
+}
+
+type driveFolderSummaryOutput struct {
+	CacheControl string `header:"Cache-Control"`
+	Body         drive.FolderSummary
+}
+
 type driveItemOutput struct {
 	CacheControl string `header:"Cache-Control"`
 	Body         drive.Item
@@ -120,6 +130,22 @@ func registerDrive(api huma.API, deps Dependencies) {
 			LatestSeq:    strconv.FormatInt(item.LatestSeq, 10),
 			Body:         item,
 		}, nil
+	})
+
+	summary := accountOperation("getDriveFolderSummary", http.MethodGet, driveItemsPath+"/{id}/summary", "Count everything inside a Drive folder", "Drive")
+	summary.Description = "Returns live recursive file and folder counts and total file bytes for a folder, from the Drive index. " +
+		"Trash is never counted; hidden files and tool folders count only with show_hidden."
+	summary.Errors = append(summary.Errors, http.StatusNotFound, http.StatusUnprocessableEntity, http.StatusServiceUnavailable)
+	huma.Register(api, summary, func(ctx context.Context, input *driveFolderSummaryInput) (*driveFolderSummaryOutput, error) {
+		svc, principal, err := driveRequest(ctx, deps)
+		if err != nil {
+			return nil, err
+		}
+		totals, err := svc.FolderSummary(ctx, principal.WorkspaceID, input.ID, input.ShowHidden)
+		if err != nil {
+			return nil, mapDriveError(ctx, deps, err)
+		}
+		return &driveFolderSummaryOutput{CacheControl: "private, no-store", Body: totals}, nil
 	})
 
 	registerDriveWatch(api, deps)
@@ -255,6 +281,8 @@ func mapDriveError(ctx context.Context, deps Dependencies, err error) error {
 		}
 	case errors.Is(err, drive.ErrInvalidName):
 		problem = NewProblem(http.StatusUnprocessableEntity, "invalid_name", "Choose a filename that works across Windows, macOS, and Linux")
+	case errors.Is(err, drive.ErrNotFolder):
+		problem = NewProblem(http.StatusUnprocessableEntity, "not_a_folder", "Choose a folder")
 	case errors.Is(err, drive.ErrInvalidSelection):
 		problem = NewProblem(http.StatusUnprocessableEntity, "invalid_selection", "Select distinct items without including their descendants")
 	case errors.Is(err, drive.ErrInvalidDestination):

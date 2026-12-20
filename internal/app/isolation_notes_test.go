@@ -6,6 +6,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -37,6 +38,22 @@ func init() {
 				assertAccountStatus(t, resp, body, http.StatusOK, "")
 				got := decodeIsolation[tasks.ItemLinkResolution](t, body)
 				assertDeletedItemLinkNoMetadataLeak(t, "cross-Workspace resolve-item-link", got, "note", got.TargetID, "outpost-item://note/"+got.TargetID)
+			},
+		},
+		{http.MethodPost, notesBasePath + "/batch"}: {
+			target: func(t *testing.T, f isolationFixture) isolationTarget {
+				note := createNoteHTTP(t, f, map[string]any{"name": "Isolation Batch.md", "content": "# Secret batch"}, nil)
+				return isolationTarget{id: note.ID, payload: map[string][]string{"item_ids": {note.ID}}}
+			},
+			allowed: http.StatusOK,
+			// Another Workspace's note reads as missing, never as content.
+			assertDenied: func(t *testing.T, resp *http.Response, body []byte) {
+				t.Helper()
+				assertAccountStatus(t, resp, body, http.StatusOK, "")
+				got := decodeIsolation[drive.NoteBatch](t, body)
+				if len(got.Items) != 0 || len(got.MissingIDs) != 1 || len(got.TruncatedIDs) != 0 || strings.Contains(string(body), "Secret batch") {
+					t.Fatalf("cross-Workspace notes batch leaked or misreported the note: %s", body)
+				}
 			},
 		},
 		{http.MethodGet, notesSearchPath}: {

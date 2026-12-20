@@ -29,6 +29,7 @@ type contactSearchHit struct {
 	Emails        []string             `json:"emails" nullable:"false" doc:"The Contact's usable email addresses in card order, without duplicates."`
 	Trashed       bool                 `json:"trashed,omitempty" doc:"True when this match came from Contacts Trash (via in:trash)."`
 	DeletedAt     string               `json:"deleted_at,omitempty" doc:"UTC timestamp when the Contact was moved to Trash."`
+	PhotoURL      string               `json:"photo_url,omitempty" doc:"Same-origin URL of the Contact's embedded photo. Omitted when the Contact has no supported photo or the match came from Trash."`
 }
 
 type contactSearchResults struct {
@@ -73,6 +74,7 @@ func contactSearchResultsFromDomain(res contacts.SearchResults) contactSearchRes
 			Emails:        hit.Emails,
 			Trashed:       hit.Trashed,
 			DeletedAt:     hit.DeletedAt,
+			PhotoURL:      hit.PhotoURL,
 		})
 	}
 	return contactSearchResults{

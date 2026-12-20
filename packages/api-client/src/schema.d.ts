@@ -2187,6 +2187,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/drive/items/{id}/summary": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Count everything inside a Drive folder
+         * @description Returns live recursive file and folder counts and total file bytes for a folder, from the Drive index. Trash is never counted; hidden files and tool folders count only with show_hidden.
+         */
+        get: operations["getDriveFolderSummary"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/drive/items/{id}/tags": {
         parameters: {
             query?: never;
@@ -4721,6 +4741,26 @@ export interface paths {
         put?: never;
         /** Create a Markdown note in the Workspace Notes tree */
         post: operations["createNote"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/notes/batch": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Read the full content of several Markdown notes
+         * @description Returns notes in request order with their content, pin state, title, tags and headings. A response carries at most 8 MiB of note content: notes past that budget are listed in truncated_ids to request again. The first note returned is always whole, up to the 10 MiB note limit, so each request makes progress. IDs that are not readable Markdown notes in this Workspace are listed in missing_ids.
+         */
+        post: operations["getNotesBatch"];
         delete?: never;
         options?: never;
         head?: never;
@@ -7739,6 +7779,8 @@ export interface components {
             name_highlight: components["schemas"]["HighlightedText"];
             /** @description The Contact's company, or empty, so a hit can show it as the Contact list does. */
             organization: string;
+            /** @description Same-origin URL of the Contact's embedded photo. Omitted when the Contact has no supported photo or the match came from Trash. */
+            photo_url?: string;
             snippet?: components["schemas"]["HighlightedText"];
             /** @description True when this match came from Contacts Trash (via in:trash). */
             trashed?: boolean;
@@ -8735,6 +8777,23 @@ export interface components {
              * @enum {string}
              */
             role: "sent" | "drafts" | "archive" | "trash" | "spam" | "snoozed";
+        };
+        FolderSummary: {
+            /**
+             * Format: int64
+             * @description Files anywhere inside the folder.
+             */
+            file_count: number;
+            /**
+             * Format: int64
+             * @description Folders anywhere inside the folder, not counting the folder itself.
+             */
+            folder_count: number;
+            /**
+             * Format: int64
+             * @description Total size in bytes of those files, as currently indexed.
+             */
+            total_bytes: number;
         };
         GeneralSetting: {
             key: string;
@@ -11267,6 +11326,50 @@ export interface components {
             tags?: string[] | null;
             /** @description Shortest unambiguous wikilink target for an item ID, if it can be represented in wiki syntax. */
             wiki_target?: string;
+        };
+        NoteBatch: {
+            /** @description Requested notes in request order, each with its full content. */
+            items: components["schemas"]["NoteBatchItem"][];
+            /** @description Requested IDs that are not readable Markdown notes in this Workspace: unknown, trashed, not Markdown, not valid UTF-8, or larger than the 10 MiB note limit. */
+            missing_ids: string[];
+            /** @description Requested IDs left out of this response by the 8 MiB byte budget, or because the note changed while it was read. Request them again. */
+            truncated_ids: string[];
+        };
+        NoteBatchInputBody: {
+            /** @description Note IDs to read, in the order to return them. Duplicates are read once. */
+            item_ids: string[] | null;
+        };
+        NoteBatchItem: {
+            /** @description Exact UTF-8 Markdown document bytes. */
+            content: string;
+            /** @description Current strong ETag from live storage. */
+            etag: string;
+            /** @description Markdown headings parsed from content, in document order. */
+            headings: components["schemas"]["Heading"][];
+            /** @description Shared Drive/Notes item ID. */
+            id: string;
+            /** @description True when the Markdown file belongs to a registered Note Folder. */
+            in_note_folder: boolean;
+            /** Format: date-time */
+            modified_at: string;
+            /** @description Filename including the .md extension. */
+            name: string;
+            /** @description Owning registered Note Folder ID, if inside one. */
+            note_folder_id?: string;
+            /** @description Immediate parent folder ID. */
+            parent_id?: string;
+            /** @description Workspace-relative item path. */
+            path: string;
+            /** @description True when the note is pinned in Notes. */
+            pinned: boolean;
+            /** @description Path relative to the owning Note Folder. */
+            rel_path?: string;
+            /** Format: int64 */
+            size_bytes: number;
+            /** @description Normalized explicit tags without a leading hash, parsed from content. */
+            tags: string[];
+            /** @description YAML title when provided, otherwise the filename without its .md extension. */
+            title: string;
         };
         NoteDocument: {
             /** @description Exact UTF-8 Markdown document bytes. */
@@ -27255,6 +27358,69 @@ export interface operations {
                 headers: {
                     /** @description Seconds until the next attempt when the queue is full or Drive is indexing. */
                     "Retry-After"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    getDriveFolderSummary: {
+        parameters: {
+            query?: {
+                /** @description Count discovered dotfiles and tool folders, and allow a folder shown only when hidden files are included. Internal Trash and transient files are always excluded. */
+                show_hidden?: boolean;
+            };
+            header?: never;
+            path: {
+                /** @description Type-prefixed Drive folder ID. */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    "Cache-Control"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FolderSummary"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
                     [name: string]: unknown;
                 };
                 content: {
@@ -43741,6 +43907,7 @@ export interface operations {
             200: {
                 headers: {
                     "Cache-Control"?: string;
+                    "X-Outpost-Latest-Seq"?: string;
                     [name: string]: unknown;
                 };
                 content: {
@@ -43837,6 +44004,59 @@ export interface operations {
                 };
                 content: {
                     "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    getNotesBatch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["NoteBatchInputBody"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    "Cache-Control"?: string;
+                    "X-Outpost-Latest-Seq"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NoteBatch"];
                 };
             };
             /** @description Unprocessable Entity */
