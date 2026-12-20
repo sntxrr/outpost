@@ -84,6 +84,7 @@ import {
   registerBackgroundMailSendTask,
   registerCalendarReplayRules,
   registerMailReplayRules,
+  registerNoteReplayRules,
   registerTaskReplayRules,
   setActiveBackgroundMailSendProvider,
   unregisterBackgroundMailSendTask,
@@ -96,6 +97,7 @@ import {
 import {
   attachQueryCachePersistence,
   createDurableMailStagingStore,
+  createDurableNotesStagingStore,
   createDurableWave2StagingStore,
   createExpoBinaryFileStore,
   createExpoSqliteDriver,
@@ -106,6 +108,7 @@ import {
   openMobileStorage,
   type BinaryFileStore,
   type DurableMailStagingStore,
+  type DurableNotesStagingStore,
   type DurableWave2StagingStore,
   type MobileStorage,
   type QueryCachePersistenceHandle,
@@ -742,6 +745,8 @@ export function RootProviders({
     useState<DurableMailStagingStore | null>(null);
   const [liveWave2StagingStore, setLiveWave2StagingStore] =
     useState<DurableWave2StagingStore | null>(null);
+  const [liveNotesStagingStore, setLiveNotesStagingStore] =
+    useState<DurableNotesStagingStore | null>(null);
   const [liveSyncEngine, setLiveSyncEngine] = useState<MobileSyncEngine | null>(null);
   const [liveQueueEngine, setLiveQueueEngine] = useState<PendingChangesEngine | null>(null);
   const [liveWaitingMailReminder, setLiveWaitingMailReminder] =
@@ -754,6 +759,7 @@ export function RootProviders({
   const liveStorageRef = useRef<MobileStorage | null>(null);
   const liveMailStagingStoreRef = useRef<DurableMailStagingStore | null>(null);
   const liveWave2StagingStoreRef = useRef<DurableWave2StagingStore | null>(null);
+  const liveNotesStagingStoreRef = useRef<DurableNotesStagingStore | null>(null);
   const livePersistenceRef = useRef<QueryCachePersistenceHandle | null>(null);
   const liveSyncEngineRef = useRef<MobileSyncEngine | null>(null);
   const liveQueueEngineRef = useRef<PendingChangesEngine | null>(null);
@@ -1698,9 +1704,11 @@ export function RootProviders({
     let openedStorage: MobileStorage | null = null;
     let mailStagingStore: DurableMailStagingStore | null = null;
     let wave2StagingStore: DurableWave2StagingStore | null = null;
+    let notesStagingStore: DurableNotesStagingStore | null = null;
     let unregisterMailRules: (() => void) | null = null;
     let unregisterCalendarRules: (() => void) | null = null;
     let unregisterTaskRules: (() => void) | null = null;
+    let unregisterNoteRules: (() => void) | null = null;
     let detachWaitingReminder: (() => void) | null = null;
     let waitingReminder: WaitingMailReminderController | null = null;
     let persistenceHandle: QueryCachePersistenceHandle | null = null;
@@ -1827,6 +1835,13 @@ export function RootProviders({
         stagingStore: wave2StagingStore,
         durableStore: storage.durable,
       });
+      notesStagingStore = createDurableNotesStagingStore({
+        durableStore: storage.durable,
+      });
+      unregisterNoteRules = registerNoteReplayRules(queueRegistry, {
+        stagingStore: notesStagingStore,
+        durableStore: storage.durable,
+      });
 
       const notificationsAdapter =
         cfg?.notificationsAdapter ?? createExpoNotificationsAdapter();
@@ -1851,12 +1866,14 @@ export function RootProviders({
 
       liveMailStagingStoreRef.current = mailStagingStore;
       liveWave2StagingStoreRef.current = wave2StagingStore;
+      liveNotesStagingStoreRef.current = notesStagingStore;
       liveWaitingMailReminderRef.current = waitingReminder;
       liveSyncEngineRef.current = syncEngine;
       liveQueueEngineRef.current = queueEngine;
       setLiveStorage(storage);
       setLiveMailStagingStore(mailStagingStore);
       setLiveWave2StagingStore(wave2StagingStore);
+      setLiveNotesStagingStore(notesStagingStore);
       setLiveWaitingMailReminder(waitingReminder);
       setLiveSyncEngine(syncEngine);
       setLiveQueueEngine(queueEngine);
@@ -1936,6 +1953,8 @@ export function RootProviders({
         detachWaitingReminder = null;
         unregisterTaskRules?.();
         unregisterTaskRules = null;
+        unregisterNoteRules?.();
+        unregisterNoteRules = null;
         unregisterCalendarRules?.();
         unregisterCalendarRules = null;
         unregisterMailRules?.();
@@ -1947,6 +1966,7 @@ export function RootProviders({
         const storageToClose = openedStorage;
         const stagingToClear = mailStagingStore;
         const wave2StagingToClear = wave2StagingStore;
+        const notesStagingToClear = notesStagingStore;
         const reminderToClear = waitingReminder;
 
         if (liveSyncEngineRef.current === syncToStop) {
@@ -1964,6 +1984,10 @@ export function RootProviders({
         if (liveWave2StagingStoreRef.current === wave2StagingToClear) {
           liveWave2StagingStoreRef.current = null;
           setLiveWave2StagingStore(null);
+        }
+        if (liveNotesStagingStoreRef.current === notesStagingToClear) {
+          liveNotesStagingStoreRef.current = null;
+          setLiveNotesStagingStore(null);
         }
         if (liveWaitingMailReminderRef.current === reminderToClear) {
           liveWaitingMailReminderRef.current = null;
@@ -2099,8 +2123,9 @@ export function RootProviders({
       onRetry: liveSyncEngine ? () => liveSyncEngine.triggerSyncNow() : undefined,
       queueEngine: liveQueueEngine,
       stagingStore: liveWave2StagingStore,
+      notesStagingStore: liveNotesStagingStore,
     });
-  }, [isLiveMode, liveSyncEngine, liveQueueEngine, liveWave2StagingStore]);
+  }, [isLiveMode, liveSyncEngine, liveQueueEngine, liveWave2StagingStore, liveNotesStagingStore]);
 
   const effectiveRenderOfflineIndicator =
     providedRenderOfflineIndicator ?? wiredOfflineIndicatorRenderer;
@@ -2152,6 +2177,7 @@ export function RootProviders({
       storage: liveStorage,
       mailStagingStore: liveMailStagingStore,
       wave2StagingStore: liveWave2StagingStore,
+      notesStagingStore: liveNotesStagingStore,
       syncEngine: liveSyncEngine,
       queueEngine: liveQueueEngine,
       queueRegistry,
@@ -2169,6 +2195,7 @@ export function RootProviders({
       liveStorage,
       liveMailStagingStore,
       liveWave2StagingStore,
+      liveNotesStagingStore,
       liveSyncEngine,
       liveQueueEngine,
       queueRegistry,
