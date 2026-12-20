@@ -1,4 +1,3 @@
-import * as Haptics from 'expo-haptics';
 import {
   AlarmClock,
   AlertTriangle,
@@ -18,10 +17,9 @@ import {
   UploadCloud,
   X,
 } from 'lucide-react-native';
-import React, { useCallback, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useMemo, useState } from 'react';
 import {
   ActivityIndicator,
-  Animated,
   FlatList,
   Modal,
   Pressable,
@@ -29,14 +27,18 @@ import {
   StyleSheet,
   Text,
   View,
-  type GestureResponderEvent,
   type ListRenderItemInfo,
   type RefreshControlProps,
   type SectionListData,
   type SectionListRenderItemInfo,
 } from 'react-native';
 
-import { HairlineDivider, shadowTokenToStyle } from '@/surfaces';
+import {
+  HairlineDivider,
+  SwipeableRow,
+  shadowTokenToStyle,
+  type SwipeableRowAction,
+} from '@/surfaces';
 import { useTheme } from '@/theme';
 
 import {
@@ -149,6 +151,8 @@ function SwipeableDraftRow({
   showAccountColorBar,
   isOffline,
   horizontalPadding,
+  openSwipeSide,
+  onOpenSwipeChange,
   now,
   onOpen,
   onDiscard,
@@ -158,211 +162,97 @@ function SwipeableDraftRow({
   readonly showAccountColorBar: boolean;
   readonly isOffline: boolean;
   readonly horizontalPadding: number;
+  readonly openSwipeSide: 'left' | 'right' | null;
+  readonly onOpenSwipeChange: (rowId: string, side: 'left' | 'right' | null) => void;
   readonly now?: Date;
   readonly onOpen: () => void;
   readonly onDiscard?: () => void;
 }) {
   const { theme } = useTheme();
   const { colors, typography } = theme;
-  const [translateX] = useState(() => new Animated.Value(0));
-  const [trayVisible, setTrayVisible] = useState(false);
-  const [armed, setArmed] = useState(false);
-  const gestureRef = useRef<{
-    startX: number;
-    startY: number;
-    baseOffset: number;
-    lastDx: number;
-    armed: boolean;
-  } | null>(null);
-  const openRef = useRef(false);
+  const rowKey = `${item.kind}:${item.id}`;
 
-  const animateTo = useCallback(
-    (target: number, onDone?: () => void) => {
-      Animated.spring(translateX, {
-        toValue: target,
-        useNativeDriver: true,
-        damping: 24,
-        stiffness: 280,
-        mass: 0.85,
-        overshootClamping: true,
-      }).start(({ finished }) => {
-        if (finished) {
-          onDone?.();
-        }
-      });
+  const handleOpenSideChange = useCallback(
+    (side: 'left' | 'right' | null) => {
+      onOpenSwipeChange(rowKey, side);
     },
-    [translateX],
+    [onOpenSwipeChange, rowKey],
   );
 
-  const triggerDiscard = useCallback(() => {
-    openRef.current = false;
-    setArmed(false);
-    animateTo(0, () => setTrayVisible(false));
-    if (!isOffline) {
-      void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => undefined);
-      onDiscard?.();
+  const leftActions = useMemo<readonly SwipeableRowAction[]>(() => {
+    if (!onDiscard) {
+      return [];
     }
-  }, [animateTo, isOffline, onDiscard]);
-
-  const handleTouchStart = useCallback((evt: GestureResponderEvent) => {
-    const { pageX, pageY } = evt.nativeEvent;
-    const baseOffset = openRef.current ? -84 : 0;
-    gestureRef.current = { startX: pageX, startY: pageY, baseOffset, lastDx: baseOffset, armed: false };
-  }, []);
-
-  const handleMoveShouldSetResponder = useCallback(
-    (evt: GestureResponderEvent) => {
-      if (!onDiscard) {
-        return false;
-      }
-      const s = gestureRef.current;
-      if (!s || s.startX < 20) {
-        return false;
-      }
-      const dx = evt.nativeEvent.pageX - s.startX;
-      const dy = evt.nativeEvent.pageY - s.startY;
-      return Math.abs(dx) > 10 && Math.abs(dx) > Math.abs(dy) * 1.4 && (dx < 0 || openRef.current);
-    },
-    [onDiscard],
-  );
-
-  const handleResponderMove = useCallback(
-    (evt: GestureResponderEvent) => {
-      const s = gestureRef.current;
-      if (!s) {
-        return;
-      }
-      const raw = s.baseOffset + (evt.nativeEvent.pageX - s.startX);
-      let smoothed = raw;
-      if (raw < -132) {
-        smoothed = -132 + (raw + 132) * 0.45;
-      }
-      const clamped = Math.max(-210, Math.min(0, smoothed));
-      s.lastDx = clamped;
-      translateX.setValue(clamped);
-      if (clamped < -4 && !trayVisible) {
-        setTrayVisible(true);
-      }
-      const nextArmed = clamped <= -132;
-      if (nextArmed !== s.armed) {
-        s.armed = nextArmed;
-        setArmed(nextArmed);
-        if (nextArmed) {
-          void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => undefined);
-        }
-      }
-    },
-    [translateX, trayVisible],
-  );
-
-  const handleResponderRelease = useCallback(
-    (evt: GestureResponderEvent) => {
-      const s = gestureRef.current;
-      gestureRef.current = null;
-      const dx = s ? s.baseOffset + (evt.nativeEvent.pageX - s.startX) : 0;
-      const eff = s ? s.lastDx : dx;
-      setArmed(false);
-      if (dx <= -132 || eff <= -132) {
-        triggerDiscard();
-        return;
-      }
-      if (eff <= -36) {
-        openRef.current = true;
-        setTrayVisible(true);
-        animateTo(-84);
-        return;
-      }
-      openRef.current = false;
-      animateTo(0, () => setTrayVisible(false));
-    },
-    [animateTo, triggerDiscard],
-  );
+    const label = item.kind === 'draft' ? 'Discard' : 'Trash';
+    return [
+      {
+        key: 'discard',
+        label,
+        tone: 'danger',
+        disabled: isOffline,
+        accessibilityLabel: item.kind === 'draft' ? 'Discard draft' : 'Move draft to Trash',
+        testID: `email-draft-swipe-discard-${item.id}`,
+        commitTestID: `email-draft-swipe-commit-${item.id}`,
+        icon: (fg) => <Trash2 size={16} color={fg} strokeWidth={1.9} />,
+        onPress: onDiscard,
+      },
+    ];
+  }, [isOffline, item.id, item.kind, onDiscard]);
 
   return (
-    <View style={styles.draftSwipeContainer}>
-      {trayVisible ? (
-        <View
-          testID={`email-draft-swipe-tray-${item.id}`}
-          style={[styles.draftSwipeTray, { backgroundColor: colors.statusErr }]}
-        >
-          <Pressable
-            testID={`email-draft-swipe-discard-${item.id}`}
-            disabled={isOffline}
-            onPress={triggerDiscard}
-            accessibilityRole="button"
-            accessibilityLabel={item.kind === 'draft' ? 'Discard draft' : 'Move draft to Trash'}
-            style={[
-              styles.draftSwipeAction,
-              armed && styles.draftSwipeActionArmed,
-              { opacity: isOffline ? 0.45 : 1 },
-            ]}
-          >
-            <Trash2 size={16} color={colors.accentFg} strokeWidth={1.9} />
-            <Text style={[typography.micro, { color: colors.accentFg, fontWeight: '600' }]}>
-              {item.kind === 'draft' ? 'Discard' : 'Trash'}
-            </Text>
-          </Pressable>
-        </View>
-      ) : null}
-
-      <Animated.View
-        testID={`email-draft-swipe-foreground-${item.id}`}
-        onTouchStart={handleTouchStart}
-        onMoveShouldSetResponder={handleMoveShouldSetResponder}
-        onResponderMove={handleResponderMove}
-        onResponderRelease={handleResponderRelease}
-        onResponderTerminate={() => {
-          gestureRef.current = null;
-          setArmed(false);
-          openRef.current = false;
-          animateTo(0, () => setTrayVisible(false));
+    <SwipeableRow
+      testID={`email-draft-swipe-container-${item.id}`}
+      trayTestID={`email-draft-swipe-tray-${item.id}`}
+      foregroundTestID={`email-draft-swipe-foreground-${item.id}`}
+      panTestID={`email-draft-swipe-pan-${item.id}`}
+      leftActions={leftActions}
+      actionWidth={84}
+      openSide={openSwipeSide}
+      onOpenSideChange={handleOpenSideChange}
+      enabled={Boolean(onDiscard)}
+      foregroundStyle={{ backgroundColor: colors.bgCanvas }}
+    >
+      <Pressable
+        testID={`email-draft-row-${item.id}`}
+        onPress={() => {
+          if (openSwipeSide !== null) {
+            onOpenSwipeChange(rowKey, null);
+            return;
+          }
+          onOpen();
         }}
-        onResponderTerminationRequest={() => true}
-        style={{ transform: [{ translateX }] }}
+        accessibilityRole="button"
+        style={({ pressed }) => [
+          styles.specialRow,
+          {
+            borderBottomColor: colors.borderHairline,
+            paddingHorizontal: horizontalPadding,
+            backgroundColor: pressed ? colors.bgHover : colors.bgCanvas,
+            borderLeftWidth: showAccountColorBar && color ? 3 : 0,
+            borderLeftColor: color,
+          },
+        ]}
       >
-        <Pressable
-          testID={`email-draft-row-${item.id}`}
-          onPress={() => {
-            if (openRef.current) {
-              openRef.current = false;
-              animateTo(0, () => setTrayVisible(false));
-              return;
-            }
-            onOpen();
-          }}
-          accessibilityRole="button"
-          style={({ pressed }) => [
-            styles.specialRow,
-            {
-              borderBottomColor: colors.borderHairline,
-              paddingHorizontal: horizontalPadding,
-              backgroundColor: pressed ? colors.bgHover : colors.bgCanvas,
-              borderLeftWidth: showAccountColorBar && color ? 3 : 0,
-              borderLeftColor: color,
-            },
-          ]}
-        >
-          <View style={styles.specialRowTop}>
-            <FileEdit size={14} color={colors.statusErr} strokeWidth={1.9} />
-            <Text
-              numberOfLines={1}
-              style={[typography.bodyMedium, { color: colors.textPrimary, flex: 1 }]}
-            >
-              {item.subject || '(No subject)'}
-            </Text>
-            <Text style={[typography.micro, { color: colors.textMuted }]}>
-              {formatEmailTimestamp(item.date, now)}
-            </Text>
-          </View>
-          <Text numberOfLines={1} style={[typography.caption, { color: colors.textSecondary }]}>
-            {item.snippet ||
-              (item.to && item.to.length > 0
-                ? `To: ${item.to.map((r) => r.name || r.address).join(', ')}`
-                : 'Draft')}
+        <View style={styles.specialRowTop}>
+          <FileEdit size={14} color={colors.statusErr} strokeWidth={1.9} />
+          <Text
+            numberOfLines={1}
+            style={[typography.bodyMedium, { color: colors.textPrimary, flex: 1 }]}
+          >
+            {item.subject || '(No subject)'}
           </Text>
-        </Pressable>
-      </Animated.View>
-    </View>
+          <Text style={[typography.micro, { color: colors.textMuted }]}>
+            {formatEmailTimestamp(item.date, now)}
+          </Text>
+        </View>
+        <Text numberOfLines={1} style={[typography.caption, { color: colors.textSecondary }]}>
+          {item.snippet ||
+            (item.to && item.to.length > 0
+              ? `To: ${item.to.map((r) => r.name || r.address).join(', ')}`
+              : 'Draft')}
+        </Text>
+      </Pressable>
+    </SwipeableRow>
   );
 }
 
@@ -568,6 +458,10 @@ export function EmailListPane({
     },
     [],
   );
+
+  const handleCloseAllSwipes = useCallback(() => {
+    setOpenSwipe((prev) => (prev === null ? prev : null));
+  }, []);
 
   const handleRowSwipeAction = useCallback(
     (item: EmailListItem, action: ResolvedSwipeAction) => {
@@ -1260,23 +1154,29 @@ export function EmailListPane({
           data={scopedDrafts}
           keyExtractor={(item) => `${item.kind}:${item.id}`}
           refreshControl={typedRefreshControl}
+          onScrollBeginDrag={handleCloseAllSwipes}
           ListHeaderComponent={listHeaderBanners}
           ListEmptyComponent={renderEmptyState(
             'No drafts',
             'Unsent drafts across your accounts appear here.',
           )}
-          renderItem={({ item }: ListRenderItemInfo<MailDraftsViewItem>) => (
-            <SwipeableDraftRow
-              item={item}
-              color={accountColorMap.get(item.account_id)}
-              showAccountColorBar={showAccountColorBar}
-              isOffline={isOffline}
-              horizontalPadding={surfaceMetrics.contentPaddingHorizontal}
-              now={now}
-              onOpen={() => onOpenDraft?.(item.id, item.account_id)}
-              onDiscard={onDiscardDraftItem ? () => onDiscardDraftItem(item) : undefined}
-            />
-          )}
+          renderItem={({ item }: ListRenderItemInfo<MailDraftsViewItem>) => {
+            const draftKey = `${item.kind}:${item.id}`;
+            return (
+              <SwipeableDraftRow
+                item={item}
+                color={accountColorMap.get(item.account_id)}
+                showAccountColorBar={showAccountColorBar}
+                isOffline={isOffline}
+                horizontalPadding={surfaceMetrics.contentPaddingHorizontal}
+                openSwipeSide={openSwipe?.rowId === draftKey ? openSwipe.side : null}
+                onOpenSwipeChange={handleOpenSwipeChange}
+                now={now}
+                onOpen={() => onOpenDraft?.(item.id, item.account_id)}
+                onDiscard={onDiscardDraftItem ? () => onDiscardDraftItem(item) : undefined}
+              />
+            );
+          }}
         />
       );
     }
@@ -1292,6 +1192,7 @@ export function EmailListPane({
           renderSectionHeader={renderSectionHeader}
           stickySectionHeadersEnabled={false}
           refreshControl={typedRefreshControl}
+          onScrollBeginDrag={handleCloseAllSwipes}
           ListHeaderComponent={listHeaderBanners}
           ListFooterComponent={listFooter}
           ListEmptyComponent={
@@ -1324,6 +1225,7 @@ export function EmailListPane({
         keyExtractor={(item) => item.id}
         renderItem={({ item, index }) => renderStandardRow(item, index === items.length - 1)}
         refreshControl={typedRefreshControl}
+        onScrollBeginDrag={handleCloseAllSwipes}
         ListHeaderComponent={listHeaderBanners}
         ListFooterComponent={listFooter}
         ListEmptyComponent={renderEmptyState(
@@ -1672,34 +1574,6 @@ const styles = StyleSheet.create({
   specialRowTop: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 8,
-  },
-  draftSwipeContainer: {
-    position: 'relative',
-    overflow: 'hidden',
-  },
-  draftSwipeTray: {
-    position: 'absolute',
-    top: 0,
-    right: 0,
-    bottom: 0,
-    left: 0,
-    flexDirection: 'row',
-    justifyContent: 'flex-end',
-    alignItems: 'stretch',
-  },
-  draftSwipeAction: {
-    width: 84,
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 4,
-    paddingHorizontal: 8,
-  },
-  draftSwipeActionArmed: {
-    flex: 1,
-    flexDirection: 'row',
-    justifyContent: 'flex-end',
-    paddingHorizontal: 22,
     gap: 8,
   },
   specialActionsRow: {

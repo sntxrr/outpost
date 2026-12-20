@@ -1,7 +1,8 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react-native';
 import React from 'react';
-import { Dimensions, StyleSheet } from 'react-native';
+import { Animated, Dimensions, PanResponder, StyleSheet } from 'react-native';
+import * as GestureHandler from 'react-native-gesture-handler';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 
 import { AppShell } from '@/navigation';
@@ -54,6 +55,66 @@ type MailConversationSummary = components['schemas']['MailConversationSummary'];
 type MailMessageSummary = components['schemas']['MailMessageSummary'];
 type MailViewResource = components['schemas']['MailViewResource'];
 type SenderPhoto = components['schemas']['SenderPhoto'];
+
+interface MockPanGesture {
+  readonly config: Record<string, unknown>;
+  readonly handlers: {
+    readonly onBegin?: (event: Record<string, unknown>) => void;
+    readonly onStart?: (event: Record<string, unknown>) => void;
+    readonly onUpdate?: (event: Record<string, unknown>) => void;
+    readonly onEnd?: (event: Record<string, unknown>, success: boolean) => void;
+    readonly onFinalize?: (event: Record<string, unknown>, success: boolean) => void;
+  };
+}
+
+function getMockPanGesture(testId: string): MockPanGesture {
+  const mod = GestureHandler as unknown as {
+    readonly __getMockGestureByTestId: (id: string) => MockPanGesture | undefined;
+  };
+  const found = mod.__getMockGestureByTestId(testId);
+  if (!found) {
+    throw new Error(`Expected mock Gesture.Pan with testId "${testId}"`);
+  }
+  return found;
+}
+
+async function simulateRowPan(
+  testId: string,
+  steps: {
+    readonly beginX?: number;
+    readonly translationX: number;
+    readonly velocityX?: number;
+  },
+) {
+  const gesture = getMockPanGesture(testId);
+  const startX = steps.beginX ?? 120;
+  await act(async () => {
+    gesture.handlers.onBegin?.({ x: startX, y: 24, absoluteX: startX, absoluteY: 120 });
+    gesture.handlers.onStart?.({
+      x: startX,
+      y: 24,
+      absoluteX: startX,
+      absoluteY: 120,
+      translationX: 0,
+      translationY: 0,
+      velocityX: 0,
+      velocityY: 0,
+    });
+    const endEvent = {
+      x: startX + steps.translationX,
+      y: 24,
+      absoluteX: startX + steps.translationX,
+      absoluteY: 120,
+      translationX: steps.translationX,
+      translationY: 0,
+      velocityX: steps.velocityX ?? 0,
+      velocityY: 0,
+    };
+    gesture.handlers.onUpdate?.(endEvent);
+    gesture.handlers.onEnd?.(endEvent, true);
+    gesture.handlers.onFinalize?.(endEvent, true);
+  });
+}
 
 function makeConversation(
   overrides: Partial<MailConversationSummary> = {},
@@ -466,7 +527,13 @@ describe('Wave 1 Email list domain logic (mail-queries)', () => {
 });
 
 describe('EmailRow (virtualized row, avatars, density, account color bar, configurable swipes)', () => {
-  it('renders 3px account color bar, ThreadDraftCard, density, avatar source, and contextual swipe reveals without per-row PanResponder', async () => {
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  it('renders 3px account color bar, ThreadDraftCard, density, avatar source, and contextual swipe reveals without per-row PanResponder or RN Animated.Value', async () => {
+    const panResponderSpy = jest.spyOn(PanResponder, 'create');
+    const animatedSpringSpy = jest.spyOn(Animated, 'spring');
 
     const item = normalizeConversationSummary(
       makeConversation({
@@ -514,6 +581,14 @@ describe('EmailRow (virtualized row, avatars, density, account color bar, config
       </ThemeProvider>,
     );
 
+    // Zero per-row PanResponder or RN Animated.spring allocations
+    expect(panResponderSpy).not.toHaveBeenCalled();
+    expect(animatedSpringSpy).not.toHaveBeenCalled();
+
+    // Native RNGH Gesture.Pan registered with 20pt left bezel exclusion
+    const pan = getMockPanGesture('email-swipe-pan-thr_row_1');
+    expect(pan.config.hitSlop).toEqual({ left: -20 });
+
     // 3px left-edge account color bar
     const colorBarStyle = StyleSheet.flatten(
       screen.getByTestId('email-account-color-bar-thr_row_1').props.style,
@@ -536,6 +611,45 @@ describe('EmailRow (virtualized row, avatars, density, account color bar, config
     expect(screen.getByTestId('email-swipe-action-thr_row_1-trash')).toBeTruthy();
     expect(screen.queryByTestId('email-swipe-action-thr_row_1-mark_read')).toBeNull();
 
+    // Sliding open 3-action (204pt) tray back toward closed NEVER fires Archive/Delete
+    await simulateRowPan('email-swipe-pan-thr_row_1', {
+      beginX: 160,
+      translationX: 90,
+      velocityX: 180,
+    });
+    expect(onExecuteSwipeAction).not.toHaveBeenCalled();
+    expect(onOpenSwipeChange).toHaveBeenLastCalledWith('thr_row_1', null);
+
+    // Re-open tray and tap primary Archive button explicitly
+    await view.rerender(
+      <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+        <EmailRow
+          item={item}
+          selected={false}
+          checked={false}
+          selectionMode={false}
+          isLast={false}
+          rowDensity="comfortable"
+          showAvatar
+          avatar={{
+            kind: 'bimi',
+            url: 'https://mail.example.com/api/v1/mail/messages/msg_row_1/bimi-logo',
+          }}
+          showAccountColorBar
+          accountColor="#2563EB"
+          folderRole="inbox"
+          swipeLeftConfig="archive"
+          swipeRightConfig="toggle_read"
+          openSwipeSide="left"
+          onOpenSwipeChange={onOpenSwipeChange}
+          onPress={jest.fn()}
+          onLongPress={jest.fn()}
+          onToggleCheck={jest.fn()}
+          onOpenDraft={onOpenDraft}
+          onExecuteSwipeAction={onExecuteSwipeAction}
+        />
+      </ThemeProvider>,
+    );
     await fireEvent.press(screen.getByTestId('email-swipe-action-thr_row_1-archive'));
     expect(onExecuteSwipeAction).toHaveBeenCalledWith(
       item,
@@ -931,6 +1045,79 @@ describe('EmailListPane (virtualized SectionList/FlatList, collapsible buckets, 
 
     await wtsView.unmount();
   });
+
+  it('migrates SwipeableDraftRow onto SwipeableRow and closes open rows on list scroll without RN Animated.spring', async () => {
+    const animatedSpringSpy = jest.spyOn(Animated, 'spring');
+    const onDiscardDraftItem = jest.fn();
+    const onOpenDraft = jest.fn();
+    const draftItem: components['schemas']['MailDraftsViewItem'] = {
+      kind: 'draft',
+      id: 'drf_swipe_1',
+      account_id: 'mac_1',
+      subject: 'Draft Roadmap',
+      snippet: 'Working notes',
+      to: [{ name: 'Alex', address: 'alex@example.com' }],
+      date: '2026-12-19T14:00:00Z',
+    };
+
+    const view = await render(
+      <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+        <EmailListPane
+          selection={{ kind: 'unified', id: 'drafts' }}
+          items={[]}
+          accounts={[]}
+          folders={[]}
+          views={[]}
+          draftsViewItems={[draftItem]}
+          selectedItemId={null}
+          selectedIds={new Set()}
+          rowDensity="comfortable"
+          showAvatars
+          swipeLeftConfig="archive"
+          swipeRightConfig="toggle_read"
+          isOffline={false}
+          isLoading={false}
+          hasMore={false}
+          onSelectItem={jest.fn()}
+          onToggleCheck={jest.fn()}
+          onLongPressItem={jest.fn()}
+          onClearSelection={jest.fn()}
+          onSelectAll={jest.fn()}
+          onOpenDraft={onOpenDraft}
+          onDiscardDraftItem={onDiscardDraftItem}
+          onExecuteSwipeAction={jest.fn()}
+          onBulkAction={jest.fn()}
+        />
+      </ThemeProvider>,
+    );
+
+    expect(animatedSpringSpy).not.toHaveBeenCalled();
+
+    // Short left swipe opens the Discard tray without discarding immediately
+    await simulateRowPan('email-draft-swipe-pan-drf_swipe_1', {
+      beginX: 280,
+      translationX: -80,
+      velocityX: -120,
+    });
+    expect(onDiscardDraftItem).not.toHaveBeenCalled();
+    expect(screen.getByTestId('email-draft-swipe-discard-drf_swipe_1')).toBeTruthy();
+
+    // Scrolling the drafts list springs the open tray closed
+    await fireEvent(screen.getByTestId('email-drafts-list'), 'scrollBeginDrag');
+    expect(screen.queryByTestId('email-draft-swipe-discard-drf_swipe_1')).toBeNull();
+    expect(onDiscardDraftItem).not.toHaveBeenCalled();
+
+    // Deliberate full left swipe past proportional threshold (>= 241.8pt on 390pt row) discards draft
+    await simulateRowPan('email-draft-swipe-pan-drf_swipe_1', {
+      beginX: 320,
+      translationX: -270,
+      velocityX: -120,
+    });
+    expect(onDiscardDraftItem).toHaveBeenCalledWith(draftItem);
+
+    animatedSpringSpy.mockRestore();
+    await view.unmount();
+  });
 });
 
 function createMockMailApiClient(options: {
@@ -1207,11 +1394,12 @@ describe('EmailScreen live integration (grouped vs flat, Pending Changes swipes,
         expect(hits.map((h) => h.messageId)).toEqual(['msg_live_1']);
       });
 
-      // Swipe right (full swipe past 104pt starting outside 20pt left bezel) -> enqueues explicit message_ids + absolute mark_read
-      const rowForeground = screen.getByTestId('email-swipe-foreground-thr_live_1');
-      await fireEvent(rowForeground, 'touchStart', { nativeEvent: { pageX: 60, pageY: 120 } });
-      await fireEvent(rowForeground, 'responderMove', { nativeEvent: { pageX: 200, pageY: 122 } });
-      await fireEvent(rowForeground, 'responderRelease', { nativeEvent: { pageX: 200, pageY: 122 } });
+      // Swipe right (full swipe past proportional commit threshold starting outside 20pt left bezel) -> enqueues explicit message_ids + absolute mark_read
+      await simulateRowPan('email-swipe-pan-thr_live_1', {
+        beginX: 60,
+        translationX: 280,
+        velocityX: 120,
+      });
 
       await waitFor(() => {
         const queued = queueEngine.getSnapshot().items;
