@@ -235,7 +235,7 @@ export default defineConfig({
     ],
   },
   optimizeDeps: {
-    exclude: ['@outpost/api-client', '@outpost/mail-composer-core'],
+    exclude: ['@outpost/api-client', '@outpost/mail-composer-core', '@outpost/tasks-quick-add'],
   },
   build: {
     outDir: 'build',
