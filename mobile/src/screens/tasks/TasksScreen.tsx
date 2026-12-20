@@ -1,285 +1,969 @@
-import { CheckSquare, Columns3, List, Undo2, X } from 'lucide-react-native';
-import React, { useCallback, useMemo, useState } from 'react';
-import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
+import type { OutpostApiClient } from '@outpost/api-client';
+import { QueryClient, QueryClientContext, QueryClientProvider, useQueryClient } from '@tanstack/react-query';
+import {
+  CalendarClock,
+  CheckSquare,
+  ChevronDown,
+  ChevronRight,
+  Clock,
+  Columns3,
+  List,
+  Sun,
+  Undo2,
+  X,
+} from 'lucide-react-native';
+import React, { memo, useCallback, useContext, useEffect, useMemo, useState } from 'react';
+import {
+  ActivityIndicator,
+  FlatList,
+  Modal,
+  Pressable,
+  SectionList,
+  StyleSheet,
+  Text,
+  View,
+  type ListRenderItemInfo,
+  type SectionListRenderItemInfo,
+} from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
-import { usePullToRefresh } from '@/core';
+import {
+  CalendarDatePickerModal,
+  calendarDateTimePrefsFromServer,
+  getDeviceTimeZone,
+  resolveTimeZone,
+  type CalendarDateTimePreferences,
+} from '@/calendar-primitives';
+import {
+  useOptionalCoreRuntime,
+  useOptionalMobileRuntime,
+  usePullToRefresh,
+} from '@/core';
 import { useResponsiveLayout } from '@/layout';
 import {
   AppDrawer,
   AppDrawerTitleTrigger,
+  ShellHeaderNewButton,
   resolveAppDrawerMode,
   useIsShellRouteActive,
   useShellHeaderSlot,
   useShellRouteReselect,
   type ShellHeaderSlotConfig,
 } from '@/navigation';
-import { SurfaceSection, TwoPaneLayout } from '@/surfaces';
+import type { PendingChangesEngine } from '@/queue';
+import type { CacheStore, DurableWave2StagingStore } from '@/storage';
+import { shadowTokenToStyle, type SwipeSide } from '@/surfaces';
+import { normalizeTag } from '@/tags';
 import {
-  syntheticTaskColumns,
-  syntheticTaskLists,
-  syntheticTasks,
-  type SyntheticTask,
-  type SyntheticTaskColumnId,
-} from '@/synthetic';
-import { useTheme } from '@/theme';
+  chromeMetrics as designChromeMetrics,
+  overlayScrim,
+  surfaceMetrics as allSurfaceMetrics,
+  useTheme,
+} from '@/theme';
 
-import { TaskDetailPane } from './TaskDetailPane';
-import { TaskListRow } from './TaskListRow';
-import { TasksBoardView } from './TasksBoardView';
-import { TasksDrawerContent, type TasksTagCount } from './TasksDrawerContent';
+import { TaskListRow, type TaskListRowExtensionProps } from './TaskListRow';
+import { TasksArchiveView, TasksTrashView } from './TasksArchiveTrashView';
+import { TasksDrawerContent } from './TasksDrawerContent';
 import { TasksToolbar } from './TasksToolbar';
 import {
-  filterTasks,
-  getTaskListCounts,
-  type TasksStatusFilter,
+  executeEmptyTaskTrash,
+  executeTaskComplete,
+  executeTaskDelete,
+  executeTaskPermanentDelete,
+  executeTaskRestore,
+  executeTaskShowNow,
+  executeTaskSnooze,
+  executeTaskUnarchive,
+  executeTaskUncomplete,
+  executeUndoOfflineTaskDelete,
+  useLocalToday,
+  usePagedTasksQuery,
+  useTaskCountsQuery,
+  useTaskPreferencesQuery,
+  useTaskStagesQuery,
+  useTaskTagsQuery,
+  useTasksListPreferences,
+  useTasksViewQuery,
+  type TasksListPreferencesStore,
+} from './tasks-queries';
+import {
+  buildTaskListSections,
+  buildTaskSnoozePresets,
+  buildTodaySections,
+  buildUpcomingSections,
+  filterTasksByTagsOr,
+  isTaskEffectivelyDone,
+  type TaskColumnResource,
+  type TaskListSection,
+  type TaskResource,
+  type TasksNavView,
   type TasksViewMode,
 } from './types';
 
+export interface TasksBoardRenderContext {
+  readonly stages: readonly TaskColumnResource[];
+  readonly tasks: readonly TaskResource[];
+  readonly today: string;
+  readonly timezone: string;
+  readonly dateTimePrefs: Partial<CalendarDateTimePreferences>;
+  readonly isOffline: boolean;
+  readonly refreshing: boolean;
+  readonly onRefresh: () => void | Promise<void>;
+  readonly onSelectTask?: (task: TaskResource) => void;
+  readonly onToggleComplete: (task: TaskResource) => void;
+  readonly onSnoozeTask: (task: TaskResource) => void;
+  readonly onDeleteTask: (task: TaskResource) => void;
+  readonly onPressAddInStage?: (stageId: string) => void;
+}
+
 export interface TasksScreenProps {
-  readonly initialTasks?: readonly SyntheticTask[];
+  /** Optional explicit API client override (defaults to `CoreRuntime.apiClient`). */
+  readonly apiClient?: OutpostApiClient | null;
+  /** Optional explicit `cache.db` override (defaults to `MobileRuntime.storage.cache`). */
+  readonly cacheStore?: CacheStore | null;
+  /** Optional explicit Pending Changes engine override (defaults to `MobileRuntime.queueEngine`). */
+  readonly queueEngine?: PendingChangesEngine | null;
+  /** Optional explicit Wave 2 staging store override (defaults to `MobileRuntime.wave2StagingStore`). */
+  readonly stagingStore?: DurableWave2StagingStore | null;
+  /** Optional per-device list preferences store override. */
+  readonly preferencesStore?: TasksListPreferencesStore | null;
+  /** Optional offline override (defaults to `CoreRuntime.reachability.status === 'offline'`). */
+  readonly isOffline?: boolean;
+  /** Optional clock override for deterministic tests. */
+  readonly now?: () => Date;
+  /** Optional IANA timezone override (defaults to user `calendar_timezone` or device timezone). */
+  readonly timezone?: string;
+  /** Initial navigation view (defaults to `'all'`). */
+  readonly initialView?: TasksNavView;
+  /** Initial display mode on tablets (defaults to `'list'`). */
+  readonly initialDisplayMode?: TasksViewMode;
+  /** Extension seam for #1123: tablet Kanban Board renderer. */
+  readonly renderBoardView?: (ctx: TasksBoardRenderContext) => React.ReactNode;
+  /** Extension seam for #1123: `+ New` quick-add sheet trigger. */
+  readonly onPressNewTask?: (context: {
+    readonly view: TasksNavView;
+    readonly stageId?: string;
+  }) => void;
+  /** Extension seam for #1124: Task sheet open handler. */
+  readonly onSelectTask?: (task: TaskResource) => void;
+  /** Extension seam for #1123: custom per-row gesture & multi-select props. */
+  readonly getRowExtensionProps?: (task: TaskResource) => Partial<TaskListRowExtensionProps>;
+  /** Optional bottom overlay slot (e.g. #1123 multi-select bulk bar). */
+  readonly renderBottomOverlay?: () => React.ReactNode;
+}
+
+type BannerState =
+  | {
+      readonly kind: 'complete_undo';
+      readonly task: TaskResource;
+      readonly restoreSubtaskIds?: readonly string[];
+      readonly expectedCompletionCount?: number;
+      readonly queued: boolean;
+    }
+  | {
+      readonly kind: 'delete_undo';
+      readonly task: TaskResource;
+      readonly queued: boolean;
+      readonly queuedRecordId?: string;
+    }
+  | {
+      readonly kind: 'notice';
+      readonly message: string;
+      readonly isError?: boolean;
+    };
+
+const BANNER_AUTO_DISMISS_MS = 6000;
+
+const VIEW_TITLES: Readonly<Record<TasksNavView, string>> = {
+  all: 'All Tasks',
+  today: 'Today',
+  upcoming: 'Upcoming',
+  archive: 'Archive',
+  trash: 'Trash',
+};
+
+interface FallbackBoardStageColumnProps {
+  readonly stage: TaskColumnResource;
+  readonly tasks: readonly TaskResource[];
+  readonly today: string;
+  readonly dateTimePrefs: Partial<CalendarDateTimePreferences>;
+  readonly onSelectTask?: (task: TaskResource) => void;
+  readonly onToggleComplete: (task: TaskResource) => void;
+  readonly onSnoozeTask: (task: TaskResource) => void;
+  readonly onDeleteTask: (task: TaskResource) => void;
 }
 
 /**
- * Outpost Mobile Wave 0 Tasks prototype screen:
- * - List view on every size (phone upright, phone sideways, and tablet) with interactive completion,
- *   list/status filters, subtask progress, and 2-pane inspector on wide tablets (>= 800pt)
- * - Segmented `List | Board` switch strictly on tablets >= 768pt (`layout.canShowTasksBoard`),
- *   falling back cleanly to List if the window narrows below 768pt
+ * Lightweight virtualized live Stage board preview rendered on tablets >=768pt
+ * when the user switches to Board before #1123 supplies `renderBoardView`.
+ * Uses nested `FlatList`s (zero eager `<ScrollView>` row maps).
  */
-interface CompletedUndoState {
-  readonly taskId: string;
-  readonly title: string;
-  readonly previousColumn: SyntheticTaskColumnId;
-}
-
-export function TasksScreen({ initialTasks = syntheticTasks }: TasksScreenProps) {
+const FallbackLiveBoardView = memo(function FallbackLiveBoardView({
+  stages,
+  tasks,
+  today,
+  dateTimePrefs,
+  onSelectTask,
+  onToggleComplete,
+  onSnoozeTask,
+  onDeleteTask,
+}: {
+  readonly stages: readonly TaskColumnResource[];
+  readonly tasks: readonly TaskResource[];
+  readonly today: string;
+  readonly dateTimePrefs: Partial<CalendarDateTimePreferences>;
+  readonly onSelectTask?: (task: TaskResource) => void;
+  readonly onToggleComplete: (task: TaskResource) => void;
+  readonly onSnoozeTask: (task: TaskResource) => void;
+  readonly onDeleteTask: (task: TaskResource) => void;
+}) {
   const layout = useResponsiveLayout();
-  const { theme, effectiveSurface } = useTheme();
-  const { colors, radii, spacing, typography } = theme;
-  const drawerMode = resolveAppDrawerMode(layout.windowWidth, layout.isPhone);
+  const { theme, surface } = useTheme();
+  const { colors, spacing, typography } = theme;
+  const effectiveSurface = layout.isPhone ? 'phone' : surface;
 
-  const [tasks, setTasks] = useState<readonly SyntheticTask[]>(initialTasks);
-  const [previousColumnById, setPreviousColumnById] = useState<
-    Readonly<Record<string, SyntheticTaskColumnId>>
-  >({});
-  const [listFilter, setListFilter] = useState<string>('all');
-  const [statusFilter, setStatusFilter] = useState<TasksStatusFilter>('all');
+  const tasksByStage = useMemo(() => {
+    const map = new Map<string, TaskResource[]>();
+    for (const stage of stages) {
+      map.set(stage.id, []);
+    }
+    for (const task of tasks) {
+      if (task.parent_id || task.deleted_at || task.archived_at) {
+        continue;
+      }
+      map.get(task.column_id)?.push(task);
+    }
+    return map;
+  }, [stages, tasks]);
+
+  const renderStageColumn = useCallback(
+    ({ item: stage }: ListRenderItemInfo<TaskColumnResource>) => {
+      const stageTasks = tasksByStage.get(stage.id) ?? [];
+      return (
+        <FallbackBoardStageColumn
+          stage={stage}
+          tasks={stageTasks}
+          today={today}
+          dateTimePrefs={dateTimePrefs}
+          onSelectTask={onSelectTask}
+          onToggleComplete={onToggleComplete}
+          onSnoozeTask={onSnoozeTask}
+          onDeleteTask={onDeleteTask}
+        />
+      );
+    },
+    [
+      dateTimePrefs,
+      onDeleteTask,
+      onSelectTask,
+      onSnoozeTask,
+      onToggleComplete,
+      tasksByStage,
+      today,
+    ],
+  );
+
+  return (
+    <FlatList<TaskColumnResource>
+      testID="tasks-board-view"
+      horizontal
+      data={stages}
+      keyExtractor={(stage) => stage.id}
+      renderItem={renderStageColumn}
+      showsHorizontalScrollIndicator={false}
+      contentContainerStyle={{
+        paddingHorizontal: effectiveSurface === 'inset' ? spacing.md : 0,
+        gap: effectiveSurface === 'inset' ? spacing.md : 0,
+      }}
+      ListEmptyComponent={
+        <View style={styles.emptyState}>
+          <Text style={[typography.secondary, { color: colors.textSecondary }]}>
+            No stages available yet.
+          </Text>
+        </View>
+      }
+    />
+  );
+});
+
+const FallbackBoardStageColumn = memo(function FallbackBoardStageColumn({
+  stage,
+  tasks,
+  today,
+  dateTimePrefs,
+  onSelectTask,
+  onToggleComplete,
+  onSnoozeTask,
+  onDeleteTask,
+}: FallbackBoardStageColumnProps) {
+  const layout = useResponsiveLayout();
+  const { theme, surface } = useTheme();
+  const { colors, radii, spacing, typography } = theme;
+  const effectiveSurface = layout.isPhone ? 'phone' : surface;
+
+  return (
+    <View
+      testID={`tasks-board-stage-${stage.id}`}
+      style={[
+        styles.boardColumn,
+        effectiveSurface === 'inset'
+          ? {
+              borderRadius: radii.sheet,
+              borderWidth: 1,
+              borderColor: colors.borderHairline,
+              backgroundColor: colors.bgSubtle,
+              marginVertical: spacing.sm,
+            }
+          : {
+              borderRightWidth: 1,
+              borderRightColor: colors.borderHairline,
+              backgroundColor: colors.bgCanvas,
+            },
+      ]}
+    >
+      <View
+        style={[
+          styles.boardColumnHeader,
+          { borderBottomColor: colors.borderHairline },
+        ]}
+      >
+        <Text
+          numberOfLines={1}
+          style={[typography.bodySemibold, { color: colors.textPrimary, flex: 1 }]}
+        >
+          {stage.name}
+        </Text>
+        <Text
+          testID={`tasks-board-stage-count-${stage.id}`}
+          style={[typography.monoSmall, styles.tabular, { color: colors.textMuted }]}
+        >
+          {tasks.length}
+        </Text>
+      </View>
+
+      <FlatList<TaskResource>
+        data={tasks}
+        keyExtractor={(t) => t.id}
+        renderItem={({ item, index }) => (
+          <TaskListRow
+            task={item}
+            today={today}
+            dateTimePrefs={dateTimePrefs}
+            isLast={index === tasks.length - 1}
+            swipeEnabled={false}
+            onSelect={onSelectTask}
+            onToggleComplete={onToggleComplete}
+            onSnooze={onSnoozeTask}
+            onDelete={onDeleteTask}
+          />
+        )}
+        contentContainerStyle={{ paddingBottom: spacing.xl }}
+      />
+    </View>
+  );
+});
+
+function TasksScreenInner({
+  apiClient: explicitApiClient,
+  cacheStore: explicitCacheStore,
+  queueEngine: explicitQueueEngine,
+  stagingStore: explicitStagingStore,
+  preferencesStore,
+  isOffline: explicitOffline,
+  now: explicitNow,
+  timezone: explicitTimezone,
+  initialView = 'all',
+  initialDisplayMode = 'list',
+  renderBoardView,
+  onPressNewTask,
+  onSelectTask,
+  getRowExtensionProps,
+  renderBottomOverlay,
+}: TasksScreenProps) {
+  const layout = useResponsiveLayout();
+  const insets = useSafeAreaInsets();
+  const { theme, surface } = useTheme();
+  const { colors, colorMode, radii, shadows, spacing, typography } = theme;
+  const queryClient = useQueryClient();
+  const coreRuntime = useOptionalCoreRuntime();
+  const mobileRuntime = useOptionalMobileRuntime();
+
+  const apiClient =
+    explicitApiClient !== undefined
+      ? explicitApiClient
+      : (coreRuntime?.apiClient ?? null);
+  const cacheStore =
+    explicitCacheStore !== undefined
+      ? explicitCacheStore
+      : (mobileRuntime?.storage?.cache ?? null);
+  const queueEngine =
+    explicitQueueEngine !== undefined
+      ? explicitQueueEngine
+      : (mobileRuntime?.queueEngine ?? null);
+  const stagingStore =
+    explicitStagingStore !== undefined
+      ? explicitStagingStore
+      : (mobileRuntime?.wave2StagingStore ?? null);
+  const isOffline =
+    explicitOffline !== undefined
+      ? explicitOffline
+      : coreRuntime?.reachability.status === 'offline';
+
+  const effectiveSurface = layout.isPhone ? 'phone' : surface;
+  const surfaceMetrics = allSurfaceMetrics[effectiveSurface];
+  const drawerMode = resolveAppDrawerMode(layout.windowWidth, layout.isPhone);
+  const isRouteActive = useIsShellRouteActive('tasks');
+
+  const preferencesQuery = useTaskPreferencesQuery(apiClient, !isOffline);
+  const timezone = useMemo(
+    () =>
+      resolveTimeZone(
+        explicitTimezone ??
+          preferencesQuery.data?.calendar_timezone ??
+          getDeviceTimeZone(),
+      ),
+    [explicitTimezone, preferencesQuery.data?.calendar_timezone],
+  );
+  const dateTimePrefs = useMemo(
+    () => calendarDateTimePrefsFromServer(preferencesQuery.data),
+    [preferencesQuery.data],
+  );
+  const today = useLocalToday(timezone, { now: explicitNow });
+
+  const [activeView, setActiveView] = useState<TasksNavView>(initialView);
   const [activeTags, setActiveTags] = useState<readonly string[]>([]);
   const [drawerOpen, setDrawerOpen] = useState<boolean>(
     () => drawerMode === 'persistent',
   );
-  const [requestedViewMode, setRequestedViewMode] = useState<TasksViewMode>('list');
-  const [selectedTaskId, setSelectedTaskId] = useState<string>(initialTasks[0]?.id ?? '');
-  const [detailOpen, setDetailOpen] = useState(false);
-  const [undoBanner, setUndoBanner] = useState<CompletedUndoState | null>(null);
+  const [requestedDisplayMode, setRequestedDisplayMode] =
+    useState<TasksViewMode>(initialDisplayMode);
+  const [doneExpanded, setDoneExpanded] = useState<boolean>(false);
+  const [openSwipeRow, setOpenSwipeRow] = useState<{
+    readonly taskId: string;
+    readonly side: SwipeSide;
+  } | null>(null);
+  const [snoozeTarget, setSnoozeTarget] = useState<TaskResource | null>(null);
+  const [customSnoozePickerOpen, setCustomSnoozePickerOpen] = useState(false);
+  const [banner, setBanner] = useState<BannerState | null>(null);
+  const [pendingTaskIds, setPendingTaskIds] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
+  const [emptyTrashBusy, setEmptyTrashBusy] = useState(false);
 
-  const isRouteActive = useIsShellRouteActive('tasks');
+  const runWithTaskPending = useCallback(
+    async <T,>(taskId: string, fn: () => Promise<T>): Promise<T> => {
+      setPendingTaskIds((prev) => {
+        const next = new Set(prev);
+        next.add(taskId);
+        return next;
+      });
+      try {
+        return await fn();
+      } finally {
+        setPendingTaskIds((prev) => {
+          if (!prev.has(taskId)) {
+            return prev;
+          }
+          const next = new Set(prev);
+          next.delete(taskId);
+          return next;
+        });
+      }
+    },
+    [],
+  );
+
+  // Auto-dismiss transient feedback/undo banners cleanly with unref() so timers never leak.
+  useEffect(() => {
+    if (!banner) {
+      return;
+    }
+    const timer = setTimeout(() => {
+      setBanner((current) => (current === banner ? null : current));
+    }, BANNER_AUTO_DISMISS_MS);
+    if (typeof timer === 'object' && timer !== null && 'unref' in timer) {
+      (timer as { unref?: () => void }).unref?.();
+    }
+    return () => {
+      clearTimeout(timer);
+    };
+  }, [banner]);
+
+  const { prefs: listPrefs, setPrefs: setListPrefs } = useTasksListPreferences({
+    store: preferencesStore,
+  });
+
+  // Android tab-switching guardrail: dismiss overlay App Drawer when switching away from Tasks.
   const [prevRouteActive, setPrevRouteActive] = useState(isRouteActive);
   if (prevRouteActive !== isRouteActive) {
     setPrevRouteActive(isRouteActive);
     if (!isRouteActive && drawerMode === 'overlay') {
       setDrawerOpen(false);
     }
+    if (!isRouteActive) {
+      setOpenSwipeRow(null);
+    }
   }
 
   const handleReselect = useCallback(() => {
-    setDetailOpen(false);
-  }, []);
+    setOpenSwipeRow(null);
+    setSnoozeTarget(null);
+    if (drawerMode === 'overlay') {
+      setDrawerOpen(false);
+    }
+  }, [drawerMode]);
   useShellRouteReselect('tasks', handleReselect);
 
-  // Enforce ADR-0035: Board is strictly a tablet >= 768pt view.
-  const activeViewMode: TasksViewMode = layout.canShowTasksBoard
-    ? requestedViewMode
+  // ADR-0035: Board is strictly a tablet >= 768pt view in All Tasks.
+  const canShowBoard = layout.canShowTasksBoard && activeView === 'all';
+  const activeDisplayMode: TasksViewMode = canShowBoard
+    ? requestedDisplayMode
     : 'list';
 
-  const listCounts = useMemo(
-    () => getTaskListCounts(tasks, syntheticTaskLists),
-    [tasks],
+  // Live TanStack queries rooted under ['tasks', ...]
+  const stagesQuery = useTaskStagesQuery(apiClient, timezone, !isOffline);
+  const countsQuery = useTaskCountsQuery(apiClient, timezone, !isOffline);
+  const tagsQuery = useTaskTagsQuery(apiClient, !isOffline);
+
+  const stages = useMemo<readonly TaskColumnResource[]>(
+    () => stagesQuery.data ?? [],
+    [stagesQuery.data],
+  );
+  const stageMetaById = useMemo(() => {
+    const map = new Map<string, { readonly name: string; readonly role?: string | null }>();
+    for (const stage of stages) {
+      map.set(stage.id, { name: stage.name, role: stage.role });
+    }
+    return map;
+  }, [stages]);
+
+  const isPagedView = activeView === 'archive' || activeView === 'trash';
+  const listViewKind: 'all' | 'today' | 'upcoming' = isPagedView ? 'all' : activeView;
+
+  const listTasksQuery = useTasksViewQuery(apiClient, {
+    view: listViewKind,
+    timezone,
+    tags: activeView === 'all' ? activeTags : [],
+    cacheStore,
+    stageMetaById,
+    enabled: !isPagedView && !isOffline,
+  });
+
+  const archiveQuery = usePagedTasksQuery(apiClient, {
+    view: 'archive',
+    timezone,
+    cacheStore,
+    stageMetaById,
+    enabled: activeView === 'archive' && !isOffline,
+  });
+
+  const trashQuery = usePagedTasksQuery(apiClient, {
+    view: 'trash',
+    timezone,
+    cacheStore,
+    stageMetaById,
+    enabled: activeView === 'trash' && !isOffline,
+  });
+
+  const rawListTasks = useMemo<readonly TaskResource[]>(
+    () => listTasksQuery.data ?? [],
+    [listTasksQuery.data],
   );
 
-  const visibleTasks = useMemo(() => {
-    const base = filterTasks(tasks, listFilter, statusFilter);
+  // Client-side OR tag filter guarantees immediate response even while offline or switching cached queries.
+  const filteredTasks = useMemo<readonly TaskResource[]>(() => {
     if (activeTags.length === 0) {
-      return base;
+      return rawListTasks;
     }
-    return base.filter((task) =>
-      activeTags.every((tag) => task.tags.includes(tag)),
-    );
-  }, [tasks, listFilter, statusFilter, activeTags]);
+    return filterTasksByTagsOr(rawListTasks, activeTags);
+  }, [activeTags, rawListTasks]);
 
-  const tagCounts = useMemo<readonly TasksTagCount[]>(() => {
+  const archiveTasks = useMemo<readonly TaskResource[]>(
+    () => archiveQuery.data?.pages.flatMap((page) => page.items ?? []) ?? [],
+    [archiveQuery.data],
+  );
+
+  const trashTasks = useMemo<readonly TaskResource[]>(
+    () => trashQuery.data?.pages.flatMap((page) => page.items ?? []) ?? [],
+    [trashQuery.data],
+  );
+
+  const sections = useMemo<readonly TaskListSection[]>(() => {
+    if (activeView === 'today') {
+      return buildTodaySections(filteredTasks, today);
+    }
+    if (activeView === 'upcoming') {
+      return buildUpcomingSections(filteredTasks, today, dateTimePrefs);
+    }
+    return buildTaskListSections(filteredTasks, stages, {
+      groupBy: listPrefs.groupBy,
+      sortBy: listPrefs.sortBy,
+      today,
+    });
+  }, [
+    activeView,
+    dateTimePrefs,
+    filteredTasks,
+    listPrefs.groupBy,
+    listPrefs.sortBy,
+    stages,
+    today,
+  ]);
+
+  // Keep collapsed Done section header visible while passing empty data array so SectionList renders the header cleanly.
+  const displayedSections = useMemo<readonly TaskListSection[]>(
+    () =>
+      sections.map((section) =>
+        section.collapsible && !doneExpanded
+          ? { ...section, data: [] }
+          : section,
+      ),
+    [doneExpanded, sections],
+  );
+
+  const sectionTotalCountByKey = useMemo(() => {
     const map = new Map<string, number>();
-    for (const task of tasks) {
-      for (const tag of task.tags) {
-        map.set(tag, (map.get(tag) ?? 0) + 1);
-      }
+    for (const section of sections) {
+      map.set(section.key, section.data.length);
     }
-    return [...map.entries()]
-      .map(([tag, count]) => ({ tag, count }))
-      .sort((a, b) => b.count - a.count || a.tag.localeCompare(b.tag));
-  }, [tasks]);
+    return map;
+  }, [sections]);
 
-  const selectedTask = useMemo(() => {
-    const exact = visibleTasks.find((t) => t.id === selectedTaskId);
-    if (exact) {
-      return exact;
-    }
-    return visibleTasks[0] ?? null;
-  }, [visibleTasks, selectedTaskId]);
+  const { refreshControl, refreshing, onRefresh } = usePullToRefresh({
+    testID: 'tasks-refresh-control',
+    onRefresh: async () => {
+      await queryClient.invalidateQueries({ queryKey: ['tasks'] });
+    },
+  });
+
+  /* ------------------------------------------------------------------------ */
+  /* Mutations                                                                */
+  /* ------------------------------------------------------------------------ */
 
   const handleToggleComplete = useCallback(
-    (taskId: string) => {
-      const target = tasks.find((t) => t.id === taskId);
-      if (!target) {
-        return;
-      }
-
-      if (target.column_id === 'done') {
-        const restoreCol = previousColumnById[taskId] ?? 'todo';
-        setTasks((prev) =>
-          prev.map((task) =>
-            task.id === taskId
-              ? { ...task, column_id: restoreCol, completed_at: null }
-              : task,
-          ),
-        );
-        if (undoBanner?.taskId === taskId) {
-          setUndoBanner(null);
+    async (task: TaskResource) => {
+      setOpenSwipeRow(null);
+      const currentlyDone = isTaskEffectivelyDone(task, today);
+      await runWithTaskPending(task.id, async () => {
+        if (currentlyDone) {
+          const res = await executeTaskUncomplete({
+            apiClient,
+            queueEngine,
+            stagingStore,
+            isOffline,
+            task,
+            timezone,
+            queryClient,
+          });
+          if (res.status === 'error') {
+            setBanner({ kind: 'notice', message: res.message, isError: true });
+          } else {
+            setBanner(null);
+          }
+        } else {
+          const res = await executeTaskComplete({
+            apiClient,
+            queueEngine,
+            stagingStore,
+            isOffline,
+            task,
+            timezone,
+            nowIso: (explicitNow ? explicitNow() : new Date()).toISOString(),
+            queryClient,
+          });
+          if (res.status === 'sent') {
+            setBanner({
+              kind: 'complete_undo',
+              task: res.data ?? task,
+              restoreSubtaskIds: res.data?.cascaded_subtask_ids ?? undefined,
+              queued: false,
+            });
+          } else if (res.status === 'queued') {
+            setBanner({
+              kind: 'complete_undo',
+              task,
+              expectedCompletionCount: (task.completion_count ?? 0) + 1,
+              queued: true,
+            });
+          } else if (res.status === 'error') {
+            setBanner({ kind: 'notice', message: res.message, isError: true });
+          }
         }
-      } else {
-        setPreviousColumnById((prev) => ({ ...prev, [taskId]: target.column_id }));
-        setTasks((prev) =>
-          prev.map((task) =>
-            task.id === taskId
-              ? {
-                  ...task,
-                  column_id: 'done',
-                  completed_at: '2026-12-18T18:00:00Z',
-                }
-              : task,
-          ),
-        );
-        setUndoBanner({
-          taskId: target.id,
-          title: target.title,
-          previousColumn: target.column_id,
-        });
-      }
+      });
     },
-    [previousColumnById, tasks, undoBanner],
+    [
+      apiClient,
+      explicitNow,
+      isOffline,
+      queryClient,
+      queueEngine,
+      runWithTaskPending,
+      stagingStore,
+      timezone,
+      today,
+    ],
   );
 
-  const handleUndoComplete = useCallback(() => {
-    if (!undoBanner) {
+  const handleUndoBanner = useCallback(async () => {
+    if (!banner) {
       return;
     }
-    const { taskId, previousColumn } = undoBanner;
-    setTasks((prev) =>
-      prev.map((task) =>
-        task.id === taskId
-          ? { ...task, column_id: previousColumn, completed_at: null }
-          : task,
-      ),
-    );
-    setUndoBanner(null);
-  }, [undoBanner]);
-
-  const handleMoveToColumn = useCallback(
-    (taskId: string, nextColumnId: SyntheticTaskColumnId) => {
-      const target = tasks.find((t) => t.id === taskId);
-      if (!target) {
-        return;
-      }
-      if (target.column_id !== 'done' && nextColumnId === 'done') {
-        setPreviousColumnById((map) => ({ ...map, [taskId]: target.column_id }));
-        setUndoBanner({
-          taskId: target.id,
-          title: target.title,
-          previousColumn: target.column_id,
+    if (banner.kind === 'complete_undo') {
+      const target = banner.task;
+      const restoreSubtaskIds = banner.restoreSubtaskIds;
+      const expectedCompletionCount = banner.expectedCompletionCount;
+      setBanner(null);
+      await runWithTaskPending(target.id, async () => {
+        const res = await executeTaskUncomplete({
+          apiClient,
+          queueEngine,
+          stagingStore,
+          isOffline,
+          task: target,
+          restoreSubtaskIds,
+          expectedCompletionCount,
+          timezone,
+          queryClient,
         });
-      } else if (undoBanner?.taskId === taskId && nextColumnId !== 'done') {
-        setUndoBanner(null);
-      }
-      setTasks((prev) =>
-        prev.map((task) =>
-          task.id === taskId
-            ? {
-                ...task,
-                column_id: nextColumnId,
-                completed_at: nextColumnId === 'done' ? '2026-12-18T18:00:00Z' : null,
-              }
-            : task,
-        ),
-      );
-    },
-    [tasks, undoBanner],
-  );
+        if (res.status === 'error') {
+          setBanner({ kind: 'notice', message: res.message, isError: true });
+        }
+      });
+      return;
+    }
+    if (banner.kind === 'delete_undo') {
+      const target = banner.task;
+      const queuedRecordId = banner.queuedRecordId;
+      setBanner(null);
+      await runWithTaskPending(target.id, async () => {
+        if (banner.queued && queuedRecordId) {
+          const res = await executeUndoOfflineTaskDelete({
+            queueEngine,
+            recordId: queuedRecordId,
+            task: target,
+            queryClient,
+          });
+          if (res.status === 'error') {
+            setBanner({ kind: 'notice', message: res.message, isError: true });
+          }
+          return;
+        }
+        const res = await executeTaskRestore({
+          apiClient,
+          isOffline,
+          task: target,
+          skipIfMatch: true,
+          queryClient,
+        });
+        if (res.status === 'error' || res.status === 'offline_blocked') {
+          setBanner({ kind: 'notice', message: res.message, isError: true });
+        }
+      });
+    }
+  }, [
+    apiClient,
+    banner,
+    isOffline,
+    queryClient,
+    queueEngine,
+    runWithTaskPending,
+    stagingStore,
+    timezone,
+  ]);
 
-  const handleToggleSubtask = useCallback((taskId: string, subtaskId: string) => {
-    setTasks((prev) =>
-      prev.map((task) =>
-        task.id === taskId
-          ? {
-              ...task,
-              subtasks: task.subtasks.map((sub) =>
-                sub.id === subtaskId ? { ...sub, completed: !sub.completed } : sub,
-              ),
-            }
-          : task,
-      ),
-    );
+  const handleOpenSnooze = useCallback((task: TaskResource) => {
+    setOpenSwipeRow(null);
+    setSnoozeTarget(task);
   }, []);
 
-  const activeCount = useMemo(
-    () => tasks.filter((task) => task.column_id !== 'done').length,
-    [tasks],
-  );
-  const highCount = useMemo(
-    () =>
-      tasks.filter((task) => task.priority === 'high' && task.column_id !== 'done')
-        .length,
-    [tasks],
-  );
-  const doneCount = useMemo(
-    () => tasks.filter((task) => task.column_id === 'done').length,
-    [tasks],
-  );
-
-  const selectedViewOptionId = useMemo(() => {
-    if (listFilter !== 'all') {
-      return `list:${listFilter}`;
-    }
-    return `view:${statusFilter}`;
-  }, [listFilter, statusFilter]);
-
-  const activeScopeTitle = useMemo(() => {
-    if (listFilter !== 'all') {
-      return syntheticTaskLists.find((l) => l.id === listFilter)?.name ?? 'Tasks';
-    }
-    switch (statusFilter) {
-      case 'active':
-        return 'Active';
-      case 'high':
-        return 'High Priority';
-      case 'done':
-        return 'Completed';
-      default:
-        return 'All Tasks';
-    }
-  }, [listFilter, statusFilter]);
-
-  const handleSelectHeaderOption = useCallback(
-    (optionId: string) => {
-      if (optionId.startsWith('view:')) {
-        const nextStatus = optionId.slice('view:'.length) as TasksStatusFilter;
-        setListFilter('all');
-        setStatusFilter(nextStatus);
-      } else if (optionId.startsWith('list:')) {
-        const nextListId = optionId.slice('list:'.length);
-        setListFilter(nextListId);
-        setStatusFilter('all');
+  const handleApplySnooze = useCallback(
+    async (dueDate: string, dueTime?: string) => {
+      if (!snoozeTarget) {
+        return;
       }
-      setDetailOpen(false);
+      const target = snoozeTarget;
+      setSnoozeTarget(null);
+      setCustomSnoozePickerOpen(false);
+      await runWithTaskPending(target.id, async () => {
+        const res = await executeTaskSnooze({
+          apiClient,
+          queueEngine,
+          stagingStore,
+          isOffline,
+          task: target,
+          dueDate,
+          dueTime,
+          timezone,
+          queryClient,
+        });
+        if (res.status === 'sent') {
+          setBanner({ kind: 'notice', message: `Snoozed · ${target.title}` });
+        } else if (res.status === 'queued') {
+          setBanner({
+            kind: 'notice',
+            message: `Queued snooze · ${target.title}`,
+          });
+        } else if (res.status === 'error') {
+          setBanner({ kind: 'notice', message: res.message, isError: true });
+        }
+      });
+    },
+    [
+      apiClient,
+      isOffline,
+      queryClient,
+      queueEngine,
+      runWithTaskPending,
+      snoozeTarget,
+      stagingStore,
+      timezone,
+    ],
+  );
+
+  const handleDeleteTask = useCallback(
+    async (task: TaskResource) => {
+      setOpenSwipeRow(null);
+      await runWithTaskPending(task.id, async () => {
+        const res = await executeTaskDelete({
+          apiClient,
+          queueEngine,
+          stagingStore,
+          isOffline,
+          task,
+          queryClient,
+        });
+        if (res.status === 'sent') {
+          setBanner({ kind: 'delete_undo', task, queued: false });
+        } else if (res.status === 'queued') {
+          if (res.record) {
+            setBanner({
+              kind: 'delete_undo',
+              task,
+              queued: true,
+              queuedRecordId: res.record.id,
+            });
+          } else {
+            setBanner({ kind: 'notice', message: `Removed draft · ${task.title}` });
+          }
+        } else if (res.status === 'error') {
+          setBanner({ kind: 'notice', message: res.message, isError: true });
+        }
+      });
+    },
+    [apiClient, isOffline, queryClient, queueEngine, runWithTaskPending, stagingStore],
+  );
+
+  const handleShowNow = useCallback(
+    async (task: TaskResource) => {
+      await runWithTaskPending(task.id, async () => {
+        const res = await executeTaskShowNow({
+          apiClient,
+          queueEngine,
+          stagingStore,
+          isOffline,
+          task,
+          timezone,
+          queryClient,
+        });
+        if (res.status === 'sent') {
+          setBanner({ kind: 'notice', message: `Showing now · ${task.title}` });
+        } else if (res.status === 'queued') {
+          setBanner({ kind: 'notice', message: `Queued show now · ${task.title}` });
+        } else if (res.status === 'offline_blocked' || res.status === 'error') {
+          setBanner({ kind: 'notice', message: res.message, isError: true });
+        }
+      });
+    },
+    [apiClient, isOffline, queryClient, queueEngine, runWithTaskPending, stagingStore, timezone],
+  );
+
+  const handleUnarchive = useCallback(
+    async (task: TaskResource) => {
+      await runWithTaskPending(task.id, async () => {
+        const res = await executeTaskUnarchive({
+          apiClient,
+          queueEngine,
+          stagingStore,
+          isOffline,
+          task,
+          queryClient,
+        });
+        if (res.status === 'sent') {
+          setBanner({ kind: 'notice', message: `Unarchived · ${task.title}` });
+        } else if (res.status === 'queued') {
+          setBanner({ kind: 'notice', message: `Queued unarchive · ${task.title}` });
+        } else if (res.status === 'error') {
+          setBanner({ kind: 'notice', message: res.message, isError: true });
+        }
+      });
+    },
+    [apiClient, isOffline, queryClient, queueEngine, runWithTaskPending, stagingStore],
+  );
+
+  const handleRestore = useCallback(
+    async (task: TaskResource) => {
+      await runWithTaskPending(task.id, async () => {
+        const res = await executeTaskRestore({
+          apiClient,
+          isOffline,
+          task,
+          queryClient,
+        });
+        if (res.status === 'sent') {
+          setBanner({ kind: 'notice', message: `Restored · ${task.title}` });
+        } else if (res.status === 'offline_blocked' || res.status === 'error') {
+          setBanner({ kind: 'notice', message: res.message, isError: true });
+        }
+      });
+    },
+    [apiClient, isOffline, queryClient, runWithTaskPending],
+  );
+
+  const handlePermanentDelete = useCallback(
+    async (task: TaskResource) => {
+      await runWithTaskPending(task.id, async () => {
+        const res = await executeTaskPermanentDelete({
+          apiClient,
+          isOffline,
+          task,
+          queryClient,
+        });
+        if (res.status === 'sent') {
+          setBanner({ kind: 'notice', message: `Deleted permanently · ${task.title}` });
+        } else if (res.status === 'offline_blocked' || res.status === 'error') {
+          setBanner({ kind: 'notice', message: res.message, isError: true });
+        }
+      });
+    },
+    [apiClient, isOffline, queryClient, runWithTaskPending],
+  );
+
+  const handleEmptyTrash = useCallback(async () => {
+    setEmptyTrashBusy(true);
+    try {
+      const res = await executeEmptyTaskTrash({
+        apiClient,
+        isOffline,
+        queryClient,
+      });
+      if (res.status === 'sent') {
+        setBanner({ kind: 'notice', message: 'Trash emptied' });
+      } else if (res.status === 'offline_blocked' || res.status === 'error') {
+        setBanner({ kind: 'notice', message: res.message, isError: true });
+      }
+    } finally {
+      setEmptyTrashBusy(false);
+    }
+  }, [apiClient, isOffline, queryClient]);
+
+  /* ------------------------------------------------------------------------ */
+  /* Navigation & Header Slot                                                 */
+  /* ------------------------------------------------------------------------ */
+
+  const handleSelectView = useCallback(
+    (nextView: TasksNavView) => {
+      setActiveView(nextView);
+      setOpenSwipeRow(null);
       if (drawerMode === 'overlay') {
         setDrawerOpen(false);
       }
@@ -287,11 +971,13 @@ export function TasksScreen({ initialTasks = syntheticTasks }: TasksScreenProps)
     [drawerMode],
   );
 
-  const handleToggleTag = useCallback((tag: string) => {
+  const handleToggleTag = useCallback((rawTag: string) => {
+    const normalized = normalizeTag(rawTag) ?? rawTag;
     setActiveTags((prev) =>
-      prev.includes(tag) ? prev.filter((item) => item !== tag) : [...prev, tag],
+      prev.includes(normalized)
+        ? prev.filter((item) => item !== normalized)
+        : [...prev, normalized],
     );
-    setDetailOpen(false);
   }, []);
 
   const handleClearTags = useCallback(() => {
@@ -302,114 +988,140 @@ export function TasksScreen({ initialTasks = syntheticTasks }: TasksScreenProps)
     setDrawerOpen((prev) => !prev);
   }, []);
 
+  const handlePressNew = useCallback(() => {
+    onPressNewTask?.({ view: activeView });
+  }, [activeView, onPressNewTask]);
+
   const headerSlot = useMemo<ShellHeaderSlotConfig>(
     () => ({
       title: (
         <AppDrawerTitleTrigger
           testID="tasks-list-picker"
-          title={activeScopeTitle}
+          title={VIEW_TITLES[activeView]}
           open={drawerOpen}
           onPress={handleToggleDrawer}
-          accessibilityLabel={`Tasks: ${activeScopeTitle}`}
+          accessibilityLabel={`Tasks: ${VIEW_TITLES[activeView]}`}
         />
       ),
-      rightActions: layout.canShowTasksBoard ? (
-        <View
-          testID="tasks-view-switcher"
-          style={[
-            styles.headerViewSwitch,
-            {
-              borderRadius: radii.xs,
-              borderColor: colors.borderHairline,
-              backgroundColor: colors.bgHover,
-            },
-          ]}
-        >
-          <Pressable
-            testID="tasks-switch-list"
-            onPress={() => setRequestedViewMode('list')}
-            hitSlop={{ top: 8, bottom: 8, left: 4, right: 4 }}
-            accessibilityRole="button"
-            accessibilityLabel="List view"
-            accessibilityState={{ selected: activeViewMode === 'list' }}
-            style={[
-              styles.headerViewSwitchBtn,
-              {
-                borderRadius: radii.xs,
-                backgroundColor:
-                  activeViewMode === 'list' ? colors.bgElevated : 'transparent',
-              },
-            ]}
-          >
-            <List
-              size={14}
-              color={
-                activeViewMode === 'list' ? colors.accentText : colors.textSecondary
-              }
-              strokeWidth={2}
-            />
-            <Text
+      rightActions: (
+        <View style={styles.headerRightGroup}>
+          {canShowBoard ? (
+            <View
+              testID="tasks-view-switcher"
+              accessibilityRole="tablist"
               style={[
-                typography.caption,
+                styles.headerViewSwitch,
                 {
-                  color:
-                    activeViewMode === 'list' ? colors.accentText : colors.textSecondary,
+                  borderRadius: effectiveSurface === 'flat' ? radii.xs : radii.sm,
+                  borderColor: colors.borderHairline,
+                  backgroundColor: colors.bgHover,
                 },
               ]}
             >
-              List
-            </Text>
-          </Pressable>
-          <Pressable
-            testID="tasks-switch-board"
-            onPress={() => setRequestedViewMode('board')}
-            hitSlop={{ top: 8, bottom: 8, left: 4, right: 4 }}
-            accessibilityRole="button"
-            accessibilityLabel="Board view"
-            accessibilityState={{ selected: activeViewMode === 'board' }}
-            style={[
-              styles.headerViewSwitchBtn,
-              {
-                borderRadius: radii.xs,
-                backgroundColor:
-                  activeViewMode === 'board' ? colors.bgElevated : 'transparent',
-              },
-            ]}
-          >
-            <Columns3
-              size={14}
-              color={
-                activeViewMode === 'board' ? colors.accentText : colors.textSecondary
-              }
-              strokeWidth={2}
-            />
-            <Text
-              style={[
-                typography.caption,
-                {
-                  color:
-                    activeViewMode === 'board' ? colors.accentText : colors.textSecondary,
-                },
-              ]}
-            >
-              Board
-            </Text>
-          </Pressable>
+              <Pressable
+                testID="tasks-switch-list"
+                onPress={() => setRequestedDisplayMode('list')}
+                hitSlop={{ top: 8, bottom: 8, left: 4, right: 4 }}
+                accessibilityRole="tab"
+                accessibilityLabel="List view"
+                accessibilityState={{ selected: activeDisplayMode === 'list' }}
+                style={[
+                  styles.headerViewSwitchBtn,
+                  {
+                    borderRadius: effectiveSurface === 'flat' ? radii.xs : radii.xs,
+                    backgroundColor:
+                      activeDisplayMode === 'list' ? colors.bgElevated : 'transparent',
+                  },
+                ]}
+              >
+                <List
+                  size={14}
+                  color={
+                    activeDisplayMode === 'list'
+                      ? colors.accentText
+                      : colors.textSecondary
+                  }
+                  strokeWidth={2}
+                />
+                <Text
+                  style={[
+                    typography.caption,
+                    {
+                      color:
+                        activeDisplayMode === 'list'
+                          ? colors.accentText
+                          : colors.textSecondary,
+                    },
+                  ]}
+                >
+                  List
+                </Text>
+              </Pressable>
+              <Pressable
+                testID="tasks-switch-board"
+                onPress={() => setRequestedDisplayMode('board')}
+                hitSlop={{ top: 8, bottom: 8, left: 4, right: 4 }}
+                accessibilityRole="tab"
+                accessibilityLabel="Board view"
+                accessibilityState={{ selected: activeDisplayMode === 'board' }}
+                style={[
+                  styles.headerViewSwitchBtn,
+                  {
+                    borderRadius: effectiveSurface === 'flat' ? radii.xs : radii.xs,
+                    backgroundColor:
+                      activeDisplayMode === 'board' ? colors.bgElevated : 'transparent',
+                  },
+                ]}
+              >
+                <Columns3
+                  size={14}
+                  color={
+                    activeDisplayMode === 'board'
+                      ? colors.accentText
+                      : colors.textSecondary
+                  }
+                  strokeWidth={2}
+                />
+                <Text
+                  style={[
+                    typography.caption,
+                    {
+                      color:
+                        activeDisplayMode === 'board'
+                          ? colors.accentText
+                          : colors.textSecondary,
+                    },
+                  ]}
+                >
+                  Board
+                </Text>
+              </Pressable>
+            </View>
+          ) : null}
+
+          <ShellHeaderNewButton
+            testID="tasks-header-new-button"
+            accessibilityLabel="New task"
+            onPress={handlePressNew}
+          />
         </View>
-      ) : undefined,
+      ),
       hasAttachedStrip: false,
     }),
     [
-      activeScopeTitle,
-      activeViewMode,
+      activeDisplayMode,
+      activeView,
+      canShowBoard,
       colors.accentText,
       colors.bgElevated,
       colors.bgHover,
       colors.borderHairline,
       colors.textSecondary,
       drawerOpen,
+      effectiveSurface,
+      handlePressNew,
       handleToggleDrawer,
-      layout.canShowTasksBoard,
+      radii.sm,
       radii.xs,
       typography.caption,
     ],
@@ -417,165 +1129,307 @@ export function TasksScreen({ initialTasks = syntheticTasks }: TasksScreenProps)
 
   const inShellHeader = useShellHeaderSlot('tasks', headerSlot);
 
-  const handleSelectTask = useCallback((taskId: string) => {
-    setSelectedTaskId(taskId);
-    setDetailOpen(true);
-  }, []);
+  /* ------------------------------------------------------------------------ */
+  /* Virtualized SectionList renderers                                        */
+  /* ------------------------------------------------------------------------ */
 
-  const { refreshControl, refreshing, onRefresh } = usePullToRefresh({
-    testID: 'tasks-refresh-control',
-  });
+  const renderSectionHeader = useCallback(
+    ({ section }: { readonly section: TaskListSection }) => {
+      if (section.hideHeader) {
+        return null;
+      }
+      const totalCount = sectionTotalCountByKey.get(section.key) ?? section.data.length;
+      const isOverdue = section.tone === 'overdue';
+      const isCollapsible = Boolean(section.collapsible);
+      const headerBg =
+        effectiveSurface === 'inset' ? colors.bgChrome : colors.bgSubtle;
 
-  const listPane =
-    visibleTasks.length === 0 ? (
-      <ScrollView
-        testID="tasks-empty-state"
-        alwaysBounceVertical
-        refreshControl={refreshControl}
-        contentContainerStyle={[styles.emptyState, { padding: spacing.xxl }]}
-        showsVerticalScrollIndicator={false}
-      >
-        <CheckSquare size={26} color={colors.textMuted} strokeWidth={1.6} />
-        <Text style={[typography.bodyMedium, { color: colors.textPrimary }]}>
-          No matching tasks
-        </Text>
-        <Text style={[typography.secondary, styles.emptyCopy, { color: colors.textSecondary }]}>
-          Try clearing the list or status filter.
-        </Text>
-        <Pressable
-          testID="tasks-empty-reset-button"
-          onPress={() => {
-            setListFilter('all');
-            setStatusFilter('all');
-          }}
-          accessibilityRole="button"
-          accessibilityLabel="Reset task filters"
-          style={({ pressed }) => [
-            styles.resetButton,
+      if (isCollapsible) {
+        return (
+          <Pressable
+            testID={`tasks-section-header-${section.key}`}
+            onPress={() => setDoneExpanded((prev) => !prev)}
+            accessibilityRole="button"
+            accessibilityLabel={`${section.title}, ${totalCount}`}
+            accessibilityState={{ expanded: doneExpanded }}
+            style={[
+              styles.sectionHeader,
+              {
+                backgroundColor: headerBg,
+                borderBottomColor: colors.borderHairline,
+                paddingHorizontal: surfaceMetrics.contentPaddingHorizontal,
+              },
+            ]}
+          >
+            {doneExpanded ? (
+              <ChevronDown size={14} color={colors.textMuted} strokeWidth={2} />
+            ) : (
+              <ChevronRight size={14} color={colors.textMuted} strokeWidth={2} />
+            )}
+            <Text
+              style={[
+                typography.caption,
+                styles.sectionTitle,
+                { color: colors.textSecondary },
+              ]}
+            >
+              {section.title}
+            </Text>
+            <Text
+              style={[typography.monoSmall, styles.tabular, { color: colors.textMuted }]}
+            >
+              {totalCount}
+            </Text>
+          </Pressable>
+        );
+      }
+
+      return (
+        <View
+          testID={`tasks-section-header-${section.key}`}
+          style={[
+            styles.sectionHeader,
             {
-              borderRadius: effectiveSurface === 'flat' ? radii.xs : radii.md,
-              borderColor: colors.borderHairline,
-              backgroundColor: pressed ? colors.bgHover : colors.bgElevated,
+              backgroundColor: headerBg,
+              borderBottomColor: colors.borderHairline,
+              paddingHorizontal: surfaceMetrics.contentPaddingHorizontal,
             },
           ]}
         >
-          <Text style={[typography.caption, { color: colors.accentText }]}>
-            Show all tasks
+          <Text
+            style={[
+              typography.caption,
+              styles.sectionTitle,
+              { color: isOverdue ? colors.statusErr : colors.textSecondary },
+            ]}
+          >
+            {section.title}
           </Text>
-        </Pressable>
-      </ScrollView>
-    ) : (
-      <ScrollView
-        testID="tasks-list-view"
-        alwaysBounceVertical
-        refreshControl={refreshControl}
-        contentContainerStyle={{ paddingBottom: spacing.xxl }}
-        showsVerticalScrollIndicator={false}
-      >
-        {syntheticTaskColumns.map((column) => {
-          const items = visibleTasks.filter((t) => t.column_id === column.id);
-          if (items.length === 0) {
-            return null;
-          }
-          return (
-            <SurfaceSection
-              key={column.id}
-              testID={`tasks-list-section-${column.id}`}
-              title={`${column.title} (${items.length})`}
-            >
-              {items.map((task, idx) => (
-                <TaskListRow
-                  key={task.id}
-                  task={task}
-                  selected={selectedTask?.id === task.id}
-                  isLast={idx === items.length - 1}
-                  onSelect={handleSelectTask}
-                  onToggleComplete={handleToggleComplete}
-                />
-              ))}
-            </SurfaceSection>
-          );
-        })}
-      </ScrollView>
-    );
-
-  const emptyDetail = (
-    <View testID="tasks-empty-detail" style={[styles.emptyState, { padding: spacing.xxl }]}>
-      <CheckSquare size={26} color={colors.textMuted} strokeWidth={1.6} />
-      <Text style={[typography.bodyMedium, { color: colors.textPrimary }]}>
-        Select a task
-      </Text>
-      <Text style={[typography.secondary, styles.emptyCopy, { color: colors.textSecondary }]}>
-        Choose a task from the list to view notes, status, and subtasks.
-      </Text>
-    </View>
+          <Text
+            style={[
+              typography.monoSmall,
+              styles.tabular,
+              { color: isOverdue ? colors.statusErr : colors.textMuted },
+            ]}
+          >
+            {totalCount}
+          </Text>
+        </View>
+      );
+    },
+    [
+      colors.bgChrome,
+      colors.bgSubtle,
+      colors.borderHairline,
+      colors.statusErr,
+      colors.textMuted,
+      colors.textSecondary,
+      doneExpanded,
+      effectiveSurface,
+      sectionTotalCountByKey,
+      surfaceMetrics.contentPaddingHorizontal,
+      typography.caption,
+      typography.monoSmall,
+    ],
   );
 
-  const detailPane = selectedTask ? (
-    <TaskDetailPane
-      task={selectedTask}
-      columns={syntheticTaskColumns}
-      onToggleComplete={handleToggleComplete}
-      onMoveToColumn={handleMoveToColumn}
-      onToggleSubtask={handleToggleSubtask}
-    />
-  ) : (
-    emptyDetail
+  const renderTaskItem = useCallback(
+    ({ item, index, section }: SectionListRenderItemInfo<TaskResource, TaskListSection>) => {
+      const isLast = index === section.data.length - 1;
+      const extProps = getRowExtensionProps?.(item);
+      const showStagePill =
+        activeView === 'all' && listPrefs.groupBy !== 'stage'
+          ? stageMetaById.get(item.column_id)?.name
+          : undefined;
+      const rowOpenSide =
+        openSwipeRow?.taskId === item.id ? openSwipeRow.side : null;
+      const isRowPending = pendingTaskIds.has(item.id);
+
+      return (
+        <TaskListRow
+          {...extProps}
+          task={item}
+          today={today}
+          dateTimePrefs={dateTimePrefs}
+          stageName={showStagePill}
+          isLast={isLast}
+          disabled={isRowPending}
+          openSwipeSide={rowOpenSide}
+          onOpenSwipeSideChange={(nextSide) => {
+            if (nextSide) {
+              setOpenSwipeRow({ taskId: item.id, side: nextSide });
+            } else if (openSwipeRow?.taskId === item.id) {
+              setOpenSwipeRow(null);
+            }
+          }}
+          onSelect={onSelectTask}
+          onToggleComplete={(t) => void handleToggleComplete(t)}
+          onSnooze={handleOpenSnooze}
+          onDelete={(t) => void handleDeleteTask(t)}
+          trailingAccessory={
+            activeView === 'upcoming' ? (
+              <Pressable
+                testID={`tasks-show-now-${item.id}`}
+                disabled={isRowPending}
+                onPress={(event) => {
+                  event.stopPropagation();
+                  void handleShowNow(item);
+                }}
+                accessibilityRole="button"
+                accessibilityLabel={`Show ${item.title} now`}
+                style={({ pressed }) => [
+                  styles.showNowButton,
+                  {
+                    borderRadius: effectiveSurface === 'flat' ? radii.xs : radii.sm,
+                    borderColor: colors.borderHairline,
+                    backgroundColor: pressed ? colors.bgHover : colors.bgSubtle,
+                  },
+                ]}
+              >
+                <Text style={[typography.caption, { color: colors.accentText }]}>
+                  Show now
+                </Text>
+              </Pressable>
+            ) : undefined
+          }
+        />
+      );
+    },
+    [
+      activeView,
+      colors.accentText,
+      colors.bgHover,
+      colors.bgSubtle,
+      colors.borderHairline,
+      dateTimePrefs,
+      effectiveSurface,
+      getRowExtensionProps,
+      handleDeleteTask,
+      handleOpenSnooze,
+      handleShowNow,
+      handleToggleComplete,
+      listPrefs.groupBy,
+      onSelectTask,
+      openSwipeRow,
+      pendingTaskIds,
+      radii.sm,
+      radii.xs,
+      stageMetaById,
+      today,
+      typography.caption,
+    ],
+  );
+
+  /* ------------------------------------------------------------------------ */
+  /* Snooze Preset Sheet                                                      */
+  /* ------------------------------------------------------------------------ */
+
+  const snoozePresets = useMemo(
+    () =>
+      snoozeTarget
+        ? buildTaskSnoozePresets({
+            today,
+            now: explicitNow ? explicitNow() : new Date(),
+            timezone,
+            timeFormat: dateTimePrefs.timeFormat ?? '12h',
+            dateFormat: dateTimePrefs.dateFormat,
+            taskDueDate: snoozeTarget.due_date,
+            taskDueTime: snoozeTarget.due_time,
+          })
+        : [],
+    [
+      dateTimePrefs.dateFormat,
+      dateTimePrefs.timeFormat,
+      explicitNow,
+      snoozeTarget,
+      timezone,
+      today,
+    ],
   );
 
   const drawerContent = useMemo(
     () => (
       <TasksDrawerContent
-        selectedScopeId={selectedViewOptionId}
-        totalCount={listCounts.all ?? 0}
-        activeCount={activeCount}
-        highCount={highCount}
-        doneCount={doneCount}
-        lists={syntheticTaskLists}
-        listCounts={listCounts}
-        tags={tagCounts}
+        activeView={activeView}
+        counts={countsQuery.data ?? null}
+        tags={tagsQuery.data ?? []}
         activeTags={activeTags}
-        onSelectScope={handleSelectHeaderOption}
+        isLoadingTags={tagsQuery.isLoading}
+        isTagsError={tagsQuery.isError}
+        onRetryTags={() => void tagsQuery.refetch()}
+        onSelectView={handleSelectView}
         onToggleTag={handleToggleTag}
         onClearTags={handleClearTags}
       />
     ),
     [
-      activeCount,
       activeTags,
-      doneCount,
+      activeView,
+      countsQuery.data,
       handleClearTags,
-      handleSelectHeaderOption,
+      handleSelectView,
       handleToggleTag,
-      highCount,
-      listCounts,
-      selectedViewOptionId,
-      tagCounts,
+      tagsQuery,
     ],
   );
+
+  const sheetShadow = surfaceMetrics.workSurfaceUsesShadow
+    ? shadowTokenToStyle(shadows.shadowSheet)
+    : undefined;
+  const modalShadow =
+    effectiveSurface === 'inset' || effectiveSurface === 'hybrid'
+      ? shadowTokenToStyle(shadows.shadowOverlay)
+      : undefined;
+
+  const isListLoading = listTasksQuery.isLoading && rawListTasks.length === 0;
+  const totalSectionTasks = sections.reduce((acc, sec) => acc + sec.data.length, 0);
+
+  const emptyIcon =
+    activeView === 'today' ? (
+      <Sun size={26} color={colors.textMuted} strokeWidth={1.6} />
+    ) : activeView === 'upcoming' ? (
+      <CalendarClock size={26} color={colors.textMuted} strokeWidth={1.6} />
+    ) : (
+      <CheckSquare size={26} color={colors.textMuted} strokeWidth={1.6} />
+    );
+
+  const emptyHeadline =
+    activeView === 'today'
+      ? 'Nothing due today'
+      : activeView === 'upcoming'
+        ? 'No upcoming tasks'
+        : activeTags.length > 0
+          ? 'No tasks match those tags'
+          : 'No tasks yet';
+
+  const boardContext: TasksBoardRenderContext = {
+    stages,
+    tasks: filteredTasks,
+    today,
+    timezone,
+    dateTimePrefs,
+    isOffline,
+    refreshing,
+    onRefresh,
+    onSelectTask,
+    onToggleComplete: (t) => void handleToggleComplete(t),
+    onSnoozeTask: handleOpenSnooze,
+    onDeleteTask: (t) => void handleDeleteTask(t),
+    onPressAddInStage: onPressNewTask
+      ? (stageId) => onPressNewTask({ view: 'all', stageId })
+      : undefined,
+  };
 
   return (
     <View
       testID="tasks-screen"
-      style={[styles.root, { backgroundColor: colors.bgChrome }]}
+      style={[
+        styles.root,
+        {
+          backgroundColor: colors.bgChrome,
+        },
+      ]}
     >
-      {!inShellHeader ? (
-        <TasksToolbar
-          lists={syntheticTaskLists}
-          listFilter={listFilter}
-          listCounts={listCounts}
-          statusFilter={statusFilter}
-          viewMode={activeViewMode}
-          canShowBoard={layout.canShowTasksBoard}
-          onSelectListFilter={(nextListId) => {
-            setListFilter(nextListId);
-            setDetailOpen(false);
-          }}
-          onSelectStatusFilter={setStatusFilter}
-          onSelectViewMode={setRequestedViewMode}
-        />
-      ) : null}
-
       <AppDrawer
         testID="tasks-app-drawer"
         title="Tasks"
@@ -583,80 +1437,403 @@ export function TasksScreen({ initialTasks = syntheticTasks }: TasksScreenProps)
         onOpenChange={setDrawerOpen}
         drawerContent={drawerContent}
       >
-        <View style={styles.body}>
-          {activeViewMode === 'board' ? (
-            <TasksBoardView
-              columns={syntheticTaskColumns}
-              tasks={visibleTasks}
-              onToggleComplete={handleToggleComplete}
-              onMoveToColumn={handleMoveToColumn}
-              onToggleSubtask={handleToggleSubtask}
-              refreshing={refreshing}
-              onRefresh={onRefresh}
-            />
-          ) : (
-            <TwoPaneLayout
-              testID="tasks-list-layout"
-              listPane={listPane}
-              detailPane={detailPane}
-              emptyDetail={emptyDetail}
-              hasSelection={Boolean(selectedTask)}
-              isDetailOpen={detailOpen}
-              onBack={() => setDetailOpen(false)}
-              backLabel="Back to tasks"
-            />
-          )}
+        <View
+          testID="tasks-work-surface"
+          style={[
+            styles.workSurface,
+            {
+              backgroundColor:
+                effectiveSurface === 'inset' ? colors.bgChrome : colors.bgCanvas,
+              margin: surfaceMetrics.workSurfaceMargin,
+              borderRadius: surfaceMetrics.workSurfaceRadius,
+              borderWidth: surfaceMetrics.workSurfaceBorderWidth,
+              borderColor:
+                surfaceMetrics.workSurfaceBorderWidth > 0
+                  ? colors.borderHairline
+                  : 'transparent',
+            },
+            sheetShadow,
+          ]}
+        >
+          <View
+            style={[
+              styles.workSurfaceInner,
+              surfaceMetrics.workSurfaceRadius > 0
+                ? {
+                    borderRadius: surfaceMetrics.workSurfaceRadius,
+                    overflow: 'hidden',
+                  }
+                : undefined,
+            ]}
+          >
+            {activeView === 'all' && activeDisplayMode === 'list' ? (
+              <TasksToolbar
+                groupBy={listPrefs.groupBy}
+                sortBy={listPrefs.sortBy}
+                activeTags={activeTags}
+                showListControls={true}
+                viewMode={activeDisplayMode}
+                canShowBoard={!inShellHeader && canShowBoard}
+                onChangeGroupBy={(next) => setListPrefs({ groupBy: next })}
+                onChangeSortBy={(next) => setListPrefs({ sortBy: next })}
+                onRemoveTag={handleToggleTag}
+                onClearTags={handleClearTags}
+                onSelectViewMode={setRequestedDisplayMode}
+              />
+            ) : activeTags.length > 0 && !isPagedView ? (
+              <TasksToolbar
+                groupBy={listPrefs.groupBy}
+                sortBy={listPrefs.sortBy}
+                activeTags={activeTags}
+                showListControls={false}
+                onChangeGroupBy={(next) => setListPrefs({ groupBy: next })}
+                onChangeSortBy={(next) => setListPrefs({ sortBy: next })}
+                onRemoveTag={handleToggleTag}
+                onClearTags={handleClearTags}
+              />
+            ) : null}
 
-          {undoBanner ? (
+            {activeView === 'archive' ? (
+              <TasksArchiveView
+                tasks={archiveTasks}
+                today={today}
+                timezone={timezone}
+                dateTimePrefs={dateTimePrefs}
+                isLoading={archiveQuery.isLoading}
+                hasMore={Boolean(archiveQuery.hasNextPage)}
+                isLoadingMore={archiveQuery.isFetchingNextPage}
+                pendingTaskIds={pendingTaskIds}
+                errorMessage={archiveQuery.error?.message ?? null}
+                refreshControl={refreshControl}
+                onRetry={() => void archiveQuery.refetch()}
+                onLoadMore={() => void archiveQuery.fetchNextPage()}
+                onSelectTask={onSelectTask}
+                onUnarchive={handleUnarchive}
+              />
+            ) : activeView === 'trash' ? (
+              <TasksTrashView
+                tasks={trashTasks}
+                today={today}
+                timezone={timezone}
+                dateTimePrefs={dateTimePrefs}
+                isLoading={trashQuery.isLoading}
+                hasMore={Boolean(trashQuery.hasNextPage)}
+                isLoadingMore={trashQuery.isFetchingNextPage}
+                isOffline={isOffline}
+                busy={emptyTrashBusy}
+                pendingTaskIds={pendingTaskIds}
+                errorMessage={trashQuery.error?.message ?? null}
+                refreshControl={refreshControl}
+                onRetry={() => void trashQuery.refetch()}
+                onLoadMore={() => void trashQuery.fetchNextPage()}
+                onRestore={handleRestore}
+                onPermanentDelete={handlePermanentDelete}
+                onEmptyTrash={handleEmptyTrash}
+              />
+            ) : activeDisplayMode === 'board' ? (
+              renderBoardView ? (
+                renderBoardView(boardContext)
+              ) : (
+                <FallbackLiveBoardView
+                  stages={stages}
+                  tasks={filteredTasks}
+                  today={today}
+                  dateTimePrefs={dateTimePrefs}
+                  onSelectTask={onSelectTask}
+                  onToggleComplete={(t) => void handleToggleComplete(t)}
+                  onSnoozeTask={handleOpenSnooze}
+                  onDeleteTask={(t) => void handleDeleteTask(t)}
+                />
+              )
+            ) : isListLoading ? (
+              <View testID="tasks-list-loading" style={styles.emptyState}>
+                <ActivityIndicator color={colors.accent} />
+                <Text style={[typography.secondary, { color: colors.textSecondary }]}>
+                  Loading tasks…
+                </Text>
+              </View>
+            ) : totalSectionTasks === 0 ? (
+              <View testID="tasks-empty-state" style={styles.emptyState}>
+                {emptyIcon}
+                <Text style={[typography.bodyMedium, { color: colors.textPrimary }]}>
+                  {emptyHeadline}
+                </Text>
+                {activeTags.length > 0 ? (
+                  <Pressable
+                    testID="tasks-empty-reset-button"
+                    onPress={handleClearTags}
+                    accessibilityRole="button"
+                    accessibilityLabel="Clear tag filters"
+                    style={[
+                      styles.resetButton,
+                      {
+                        borderRadius: effectiveSurface === 'flat' ? radii.xs : radii.md,
+                        borderColor: colors.borderHairline,
+                        backgroundColor: colors.bgElevated,
+                      },
+                    ]}
+                  >
+                    <Text style={[typography.caption, { color: colors.accentText }]}>
+                      Clear tag filters
+                    </Text>
+                  </Pressable>
+                ) : null}
+              </View>
+            ) : (
+              <SectionList<TaskResource, TaskListSection>
+                testID="tasks-list-view"
+                sections={displayedSections}
+                keyExtractor={(item) => item.id}
+                renderSectionHeader={renderSectionHeader}
+                renderItem={renderTaskItem}
+                stickySectionHeadersEnabled={false}
+                refreshControl={refreshControl}
+                onScrollBeginDrag={() => {
+                  if (openSwipeRow) {
+                    setOpenSwipeRow(null);
+                  }
+                }}
+                contentContainerStyle={{
+                  paddingTop: effectiveSurface === 'inset' ? spacing.xs : 0,
+                  paddingBottom: spacing.xxxl + insets.bottom,
+                }}
+              />
+            )}
+
+            {renderBottomOverlay?.()}
+
+            {banner ? (
+              <View
+                testID={
+                  banner.kind === 'complete_undo' || banner.kind === 'delete_undo'
+                    ? 'tasks-undo-banner'
+                    : 'tasks-notice-banner'
+                }
+                accessibilityRole="alert"
+                style={[
+                  styles.undoBanner,
+                  {
+                    backgroundColor: colors.bgElevated,
+                    borderColor:
+                      banner.kind === 'notice' && banner.isError
+                        ? colors.statusErr
+                        : colors.borderStrong,
+                    borderRadius: effectiveSurface === 'flat' ? radii.xs : radii.md,
+                    margin: spacing.md,
+                  },
+                  modalShadow,
+                ]}
+              >
+                <Text
+                  numberOfLines={1}
+                  style={[
+                    typography.secondary,
+                    styles.undoLabel,
+                    {
+                      color:
+                        banner.kind === 'notice' && banner.isError
+                          ? colors.statusErr
+                          : colors.textPrimary,
+                    },
+                  ]}
+                >
+                  {banner.kind === 'complete_undo'
+                    ? `${banner.queued ? 'Queued complete' : 'Completed'} · ${banner.task.title}`
+                    : banner.kind === 'delete_undo'
+                      ? `${banner.queued ? 'Queued delete' : 'Moved to Trash'} · ${banner.task.title}`
+                      : banner.message}
+                </Text>
+
+                {banner.kind === 'complete_undo' || banner.kind === 'delete_undo' ? (
+                  <Pressable
+                    testID="tasks-undo-button"
+                    onPress={() => void handleUndoBanner()}
+                    accessibilityRole="button"
+                    accessibilityLabel="Undo"
+                    style={({ pressed }) => [
+                      styles.undoAction,
+                      {
+                        borderRadius: radii.xs,
+                        backgroundColor: pressed ? colors.bgHover : colors.selectionBg,
+                      },
+                    ]}
+                  >
+                    <Undo2 size={13} color={colors.accentText} strokeWidth={2} />
+                    <Text style={[typography.caption, { color: colors.accentText }]}>
+                      Undo
+                    </Text>
+                  </Pressable>
+                ) : null}
+
+                <Pressable
+                  testID="tasks-undo-dismiss"
+                  onPress={() => setBanner(null)}
+                  hitSlop={8}
+                  accessibilityRole="button"
+                  accessibilityLabel="Dismiss notice"
+                >
+                  <X size={15} color={colors.textMuted} strokeWidth={1.8} />
+                </Pressable>
+              </View>
+            ) : null}
+          </View>
+        </View>
+      </AppDrawer>
+
+      {/* Snooze preset sheet */}
+      <Modal
+        visible={snoozeTarget !== null && !customSnoozePickerOpen}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setSnoozeTarget(null)}
+      >
+        <Pressable
+          testID="tasks-snooze-backdrop"
+          onPress={() => setSnoozeTarget(null)}
+          style={[
+            styles.modalBackdrop,
+            { backgroundColor: overlayScrim[colorMode] },
+          ]}
+        >
+          <Pressable
+            testID="tasks-snooze-sheet"
+            onPress={(e) => e.stopPropagation()}
+            style={[
+              styles.snoozeSheet,
+              {
+                backgroundColor: colors.bgElevated,
+                borderColor: colors.borderStrong,
+                borderRadius: effectiveSurface === 'flat' ? radii.sm : radii.sheet,
+              },
+              modalShadow,
+            ]}
+          >
             <View
-              testID="tasks-undo-banner"
-              accessibilityRole="alert"
               style={[
-                styles.undoBanner,
-                {
-                  backgroundColor: colors.bgElevated,
-                  borderColor: colors.borderStrong,
-                  borderRadius: effectiveSurface === 'flat' ? radii.xs : radii.md,
-                  margin: spacing.md,
-                },
+                styles.snoozeHeader,
+                { borderBottomColor: colors.borderHairline },
               ]}
             >
+              <Clock size={16} color={colors.statusWarn} strokeWidth={2} />
               <Text
                 numberOfLines={1}
-                style={[typography.secondary, styles.undoLabel, { color: colors.textPrimary }]}
+                style={[
+                  typography.bodySemibold,
+                  styles.snoozeHeaderTitle,
+                  { color: colors.textPrimary },
+                ]}
               >
-                {`Completed · ${undoBanner.title}`}
+                {snoozeTarget ? `Snooze · ${snoozeTarget.title}` : 'Snooze'}
               </Text>
               <Pressable
-                testID="tasks-undo-button"
-                onPress={handleUndoComplete}
+                testID="tasks-snooze-close"
+                onPress={() => setSnoozeTarget(null)}
+                hitSlop={10}
                 accessibilityRole="button"
-                accessibilityLabel="Undo complete task"
+                accessibilityLabel="Close Snooze"
+              >
+                <X size={18} color={colors.textMuted} strokeWidth={2} />
+              </Pressable>
+            </View>
+
+            {snoozePresets.map((preset) => (
+              <Pressable
+                key={preset.id}
+                testID={`tasks-snooze-preset-${preset.id}`}
+                disabled={preset.disabled || !preset.dueDate}
+                onPress={() => {
+                  if (preset.dueDate) {
+                    void handleApplySnooze(preset.dueDate, preset.dueTime);
+                  }
+                }}
+                accessibilityRole="button"
+                accessibilityLabel={`${preset.label}, ${preset.hint}`}
+                accessibilityState={{ disabled: Boolean(preset.disabled) }}
                 style={({ pressed }) => [
-                  styles.undoAction,
+                  styles.snoozeRow,
                   {
-                    borderRadius: radii.xs,
-                    backgroundColor: pressed ? colors.bgHover : colors.selectionBg,
+                    backgroundColor: pressed ? colors.bgHover : 'transparent',
+                    opacity: preset.disabled ? 0.45 : 1,
                   },
                 ]}
               >
-                <Undo2 size={13} color={colors.accentText} strokeWidth={2} />
-                <Text style={[typography.caption, { color: colors.accentText }]}>Undo</Text>
+                <Text style={[typography.bodyMedium, { color: colors.textPrimary }]}>
+                  {preset.label}
+                </Text>
+                <Text style={[typography.caption, { color: colors.textMuted }]}>
+                  {preset.hint}
+                </Text>
               </Pressable>
-              <Pressable
-                testID="tasks-undo-dismiss"
-                onPress={() => setUndoBanner(null)}
-                hitSlop={8}
-                accessibilityRole="button"
-                accessibilityLabel="Dismiss notice"
-              >
-                <X size={15} color={colors.textMuted} strokeWidth={1.8} />
-              </Pressable>
-            </View>
-          ) : null}
-        </View>
-      </AppDrawer>
+            ))}
+
+            <Pressable
+              testID="tasks-snooze-preset-custom"
+              onPress={() => setCustomSnoozePickerOpen(true)}
+              accessibilityRole="button"
+              accessibilityLabel="Custom snooze date"
+              style={({ pressed }) => [
+                styles.snoozeRow,
+                styles.snoozeCustomRow,
+                {
+                  borderTopColor: colors.borderHairline,
+                  backgroundColor: pressed ? colors.bgHover : 'transparent',
+                },
+              ]}
+            >
+              <Text style={[typography.bodyMedium, { color: colors.accentText }]}>
+                Custom…
+              </Text>
+              <Text style={[typography.caption, { color: colors.textMuted }]}>
+                Pick a date
+              </Text>
+            </Pressable>
+          </Pressable>
+        </Pressable>
+      </Modal>
+
+      <CalendarDatePickerModal
+        visible={customSnoozePickerOpen && snoozeTarget !== null}
+        value={snoozeTarget?.due_date ?? today}
+        title="Snooze until"
+        weekStart={dateTimePrefs.weekStart}
+        onSelect={(date) => void handleApplySnooze(date)}
+        onClose={() => {
+          setCustomSnoozePickerOpen(false);
+          setSnoozeTarget(null);
+        }}
+      />
     </View>
+  );
+}
+
+/**
+ * Outpost Mobile Wave 2 Live Tasks screen (#1121):
+ * - Replaces Wave 0 synthetic prototype with live virtualized queries rooted under
+ *   `['tasks', ...]` hydrating `cache.db` FTS5
+ * - Views: All Tasks (List with per-device persisted grouping/sorting + tablet Board seam),
+ *   Today (Overdue first, completed-today crossed out, live midnight/AppState refresh),
+ *   Upcoming (future Start dates & returning recurring tasks with `"Show now"`),
+ *   Archive (grouped by month + Unarchive, cursor-paginated past 50), and
+ *   Trash (Restore, Delete permanently, Empty Trash, cursor-paginated past 50)
+ * - Fixed `SwipeableRow` swipes (right complete+Undo; left `Snooze` preset sheet & Delete),
+ *   offline enqueueing via #1117, and full 3 tablet Surface style + `Phone look` parity.
+ */
+export function TasksScreen(props: TasksScreenProps = {}) {
+  const existingQueryClient = useContext(QueryClientContext);
+  const [fallbackQueryClient] = useState(
+    () =>
+      new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      }),
+  );
+
+  if (existingQueryClient) {
+    return <TasksScreenInner {...props} />;
+  }
+  return (
+    <QueryClientProvider client={fallbackQueryClient}>
+      <TasksScreenInner {...props} />
+    </QueryClientProvider>
   );
 }
 
@@ -665,6 +1842,22 @@ const styles = StyleSheet.create({
     flex: 1,
     minHeight: 0,
     minWidth: 0,
+  },
+  workSurface: {
+    flex: 1,
+    minHeight: 0,
+    minWidth: 0,
+  },
+  workSurfaceInner: {
+    flex: 1,
+    minHeight: 0,
+    minWidth: 0,
+    position: 'relative',
+  },
+  headerRightGroup: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
   },
   headerViewSwitch: {
     flexDirection: 'row',
@@ -680,11 +1873,51 @@ const styles = StyleSheet.create({
     paddingHorizontal: 8,
     minHeight: 28,
   },
-  body: {
+  sectionHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingVertical: 8,
+    borderBottomWidth: 1,
+  },
+  sectionTitle: {
+    fontWeight: '600',
+    flex: 1,
+  },
+  tabular: {
+    fontVariant: ['tabular-nums'],
+  },
+  showNowButton: {
+    minHeight: 32,
+    paddingHorizontal: 10,
+    justifyContent: 'center',
+    borderWidth: 1,
+  },
+  boardColumn: {
+    width: 300,
     flex: 1,
     minHeight: 0,
-    minWidth: 0,
-    position: 'relative',
+  },
+  boardColumnHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    paddingHorizontal: 14,
+    paddingVertical: 10,
+    borderBottomWidth: 1,
+  },
+  emptyState: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    padding: 24,
+    gap: 8,
+  },
+  resetButton: {
+    marginTop: 6,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    borderWidth: 1,
   },
   undoBanner: {
     position: 'absolute',
@@ -710,19 +1943,39 @@ const styles = StyleSheet.create({
     paddingHorizontal: 9,
     paddingVertical: 5,
   },
-  emptyState: {
+  modalBackdrop: {
     flex: 1,
-    alignItems: 'center',
     justifyContent: 'center',
-    gap: 8,
+    alignItems: 'center',
+    padding: 24,
   },
-  emptyCopy: {
-    textAlign: 'center',
-  },
-  resetButton: {
-    marginTop: 6,
-    paddingHorizontal: 12,
-    paddingVertical: 8,
+  snoozeSheet: {
+    width: '100%',
+    maxWidth: 360,
     borderWidth: 1,
+    overflow: 'hidden',
+  },
+  snoozeHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    paddingHorizontal: 16,
+    paddingVertical: 12,
+    borderBottomWidth: 1,
+  },
+  snoozeHeaderTitle: {
+    flex: 1,
+    minWidth: 0,
+  },
+  snoozeRow: {
+    minHeight: designChromeMetrics.touchTargetMin,
+    paddingHorizontal: 16,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 12,
+  },
+  snoozeCustomRow: {
+    borderTopWidth: 1,
   },
 });
