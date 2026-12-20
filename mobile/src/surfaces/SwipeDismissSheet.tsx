@@ -836,6 +836,8 @@ export function SwipeDismissSheetFlatList<T>({
       scrollEventThrottle={16}
       keyboardShouldPersistTaps="handled"
       {...rest}
+      // Always off: Fabric's clipping view manager crashes with it on (#1103).
+      removeClippedSubviews={false}
       onScroll={handleScroll}
     />
   );
