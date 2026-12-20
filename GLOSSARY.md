@@ -53,7 +53,7 @@ The collapsible sidebar on the left side of the active App (toggled with `Ctrl+[
 _Avoid_: Left sidebar, folder pane, pillar sidebar
 
 **Workbench**:
-The non-modal, resizable right-edge drawer toggled with `Ctrl+]` holding cross-App day-to-day tools: a mini calendar month view, a grouped Tasks list with account-synced filters, and the Scratchpad. Floats over the active App by default without shifting layout, with an optional Pin-to-Dock mode on wide monitors (`≥1440px`) that docks Workbench beside the active App and pushes it aside (distinct from docked Mail Compose). Available on desktop and on tablets; never on phones.
+The non-modal, resizable right-edge drawer toggled with `Ctrl+]` holding cross-App day-to-day tools: a mini calendar month view, a grouped Tasks list with account-synced filters, and the Scratchpad. Floats over the active App by default without shifting layout, with an optional Pin-to-Dock mode on wide monitors (`≥1440px`) and wide tablets (`≥1024pt`) that docks Workbench beside the active App and pushes it aside (distinct from docked Mail Compose). Available on desktop and on tablets; never on phones.
 _Avoid_: Companion panel, productivity pane, right rail, sidecar, task drawer
 
 **Scratchpad**:
