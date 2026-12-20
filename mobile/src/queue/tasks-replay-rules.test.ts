@@ -37,6 +37,7 @@ import {
   registerTaskReplayRules,
   resolveTaskDescriptionConflictOverwrite,
   resolveTaskDescriptionConflictReloadLatest,
+  resolveTaskRecurringCompletionForceComplete,
   resolveTaskSyncIssueDiscard,
   resolveTaskSyncIssueSaveAsNew,
 } from './tasks-replay-rules';
@@ -888,6 +889,7 @@ describe('Wave 2 Tasks Pending Changes replay rules (#1117)', () => {
     });
     const draftEdit = await enqueueTaskDescriptionUpdate(engine, stagingStore, {
       localTaskId: draftTask.localTaskId,
+      baseDescription: '',
       description: 'Never hits server',
     });
     await stagingStore.saveTaskDescriptionConflict({
@@ -1158,5 +1160,358 @@ describe('Wave 2 Tasks Pending Changes replay rules (#1117)', () => {
     expect(snap3.counts.failed).toBe(2);
     const childRow = snap3.items.find((i) => i.id === childSub.record.id);
     expect(childRow?.lastErrorCode).toBe(TASK_QUEUE_ERROR_CODES.PARENT_NOT_CREATED);
+  });
+
+  it('guards recurring complete and move-to-Done without ifMatch past 24h, preserves rescheduled recurring completions via completion_count/last_completed_at, and resolves ambiguous conflicts with resolveTaskRecurringCompletionForceComplete', async () => {
+    const postCalls: { path: string; ifMatch: string | null }[] = [];
+
+    responder = (req) => {
+      // 1. Recurring task with NO ifMatch past 24h that ALREADY completed on server -> must GET first and NEVER POST /complete!
+      if (req.url.includes('/api/v1/tasks/tsk_no_etag_done')) {
+        if (req.method === 'GET') {
+          return jsonResponse(
+            {
+              id: 'tsk_no_etag_done',
+              has_recurrence: true,
+              due_date: '2026-12-27',
+              completed_at: null,
+              completion_count: 3,
+              last_completed_at: '2026-12-20T09:00:00Z',
+              etag: '"ned_v2"',
+            },
+            200,
+            { ETag: '"ned_v2"' },
+          );
+        }
+        postCalls.push({ path: req.url, ifMatch: req.headers.get('If-Match') });
+        return jsonResponse({ detail: 'must not post blind!' }, 500);
+      }
+
+      // 2. Rescheduled recurring task: due_date moved Dec 20 -> Dec 22 on web, but completion_count & last_completed_at unchanged -> MUST retry and complete!
+      if (req.url.includes('/api/v1/tasks/tsk_rescheduled')) {
+        if (req.method === 'GET') {
+          return jsonResponse(
+            {
+              id: 'tsk_rescheduled',
+              has_recurrence: true,
+              due_date: '2026-12-22',
+              scheduled_due_date: '2026-12-22',
+              completed_at: null,
+              completion_count: 2,
+              last_completed_at: '2026-12-13T09:00:00Z',
+              etag: '"rs_v2"',
+            },
+            200,
+            { ETag: '"rs_v2"' },
+          );
+        }
+        if (req.method === 'POST' && req.url.endsWith('/complete')) {
+          postCalls.push({ path: req.url, ifMatch: req.headers.get('If-Match') });
+          if (req.headers.get('If-Match') === '"rs_v1"') {
+            return jsonResponse({ code: 'version_conflict', current_etag: '"rs_v2"' }, 412);
+          }
+          expect(req.headers.get('If-Match')).toBe('"rs_v2"');
+          return jsonResponse(
+            { id: 'tsk_rescheduled', due_date: '2026-12-29', completion_count: 3, etag: '"rs_v3"' },
+            200,
+            { ETag: '"rs_v3"' },
+          );
+        }
+      }
+
+      // 3. No-ifMatch recurring move-to-Done past 24h without history baseline -> fails closed to conflict, then resolves cleanly via resolveTaskRecurringCompletionForceComplete!
+      if (req.url.includes('/api/v1/tasks/tsk_move_no_etag')) {
+        if (req.method === 'GET') {
+          return jsonResponse(
+            {
+              id: 'tsk_move_no_etag',
+              has_recurrence: true,
+              due_date: '2026-12-27',
+              completed_at: null,
+              completion_count: 1,
+              etag: '"mne_v2"',
+            },
+            200,
+            { ETag: '"mne_v2"' },
+          );
+        }
+        if (req.method === 'POST' && req.url.endsWith('/move')) {
+          postCalls.push({ path: req.url, ifMatch: req.headers.get('If-Match') });
+          expect(req.headers.get('If-Match')).toBe('"mne_v2"');
+          return jsonResponse(
+            { id: 'tsk_move_no_etag', due_date: '2027-01-03', completion_count: 2, etag: '"mne_v3"' },
+            200,
+            { ETag: '"mne_v3"' },
+          );
+        }
+      }
+
+      return jsonResponse({ detail: 'unexpected' }, 500);
+    };
+
+    await enqueueTaskComplete(engine, stagingStore, {
+      serverTaskId: 'tsk_no_etag_done',
+      // Intentionally NO ifMatch!
+      isRecurring: true,
+      expectedDueDate: '2026-12-20',
+      expectedCompletionCount: 2,
+      expectedLastCompletedAt: '2026-12-13T09:00:00Z',
+    });
+    await enqueueTaskComplete(engine, stagingStore, {
+      serverTaskId: 'tsk_rescheduled',
+      ifMatch: '"rs_v1"',
+      isRecurring: true,
+      expectedDueDate: '2026-12-20',
+      expectedCompletionCount: 2,
+      expectedLastCompletedAt: '2026-12-13T09:00:00Z',
+    });
+    const moveConflictRec = await enqueueTaskMove(engine, stagingStore, {
+      serverTaskId: 'tsk_move_no_etag',
+      // Intentionally NO ifMatch and NO history baseline (only expectedDueDate moved)!
+      columnId: 'col_done',
+      movesIntoDone: true,
+      isRecurring: true,
+      expectedDueDate: '2026-12-20',
+    });
+
+    clock.advanceMs(25 * 60 * 60 * 1000);
+    await engine.start();
+    const snap1 = await engine.flush();
+
+    // tsk_no_etag_done NEVER posted /complete!
+    expect(postCalls.filter((c) => c.path.includes('tsk_no_etag_done'))).toHaveLength(0);
+    // tsk_rescheduled saw 412 then retried with "rs_v2" and completed!
+    expect(postCalls.filter((c) => c.path.includes('tsk_rescheduled'))).toHaveLength(2);
+    // tsk_move_no_etag did NOT post blind — failed closed into conflict!
+    expect(postCalls.filter((c) => c.path.includes('tsk_move_no_etag'))).toHaveLength(0);
+    expect(snap1.counts.conflict).toBe(1);
+    expect(snap1.items[0]?.id).toBe(moveConflictRec.id);
+    expect(snap1.items[0]?.lastErrorCode).toBe(
+      TASK_QUEUE_ERROR_CODES.RECURRING_COMPLETION_AMBIGUOUS,
+    );
+
+    // User explicitly confirms force-complete -> posts with fresh ETag "mne_v2" and succeeds!
+    await resolveTaskRecurringCompletionForceComplete(engine, moveConflictRec.id);
+    const snap2 = await engine.flush();
+    expect(snap2.counts.total).toBe(0);
+    expect(postCalls.filter((c) => c.path.includes('tsk_move_no_etag'))).toHaveLength(1);
+  });
+
+  it('prevents earlier queue ETag bumps from masking concurrent description edits or list additions, enforces description enqueue/overwrite guards, and waits on cross-task local dependencies', async () => {
+    // 1. Enqueue rejects description update missing BOTH ifMatch and baseDescription.
+    await expect(
+      enqueueTaskDescriptionUpdate(engine, stagingStore, {
+        serverTaskId: 'tsk_guard',
+        description: 'Unsafe blind write',
+      }),
+    ).rejects.toThrow(/ifMatch or baseDescription/);
+
+    // 2. Earlier scalar PATCH bumping link.etag MUST NOT mask concurrent server description edit OR concurrent server tag addition!
+    await stagingStore.upsertEntityLink({
+      entityType: 'task',
+      localId: 'local_tsk_combo',
+      serverId: 'tsk_combo',
+      etag: '"c_v1"',
+      etagTrusted: true,
+      createDispatched: true,
+    });
+    const serverCombo = {
+      etag: '"c_v2"', // Another device already edited description AND added tag 'web-tag'!
+      priority: 'low',
+      description: 'Concurrent server prose (v2)',
+      tags: ['init', 'web-tag'],
+    };
+
+    // 3. Cross-task local dependency: Task B links to & waits on offline-created Task A (which retries once before creating).
+    let targetCreateAttempts = 0;
+    const seenTaskBLinks: unknown[] = [];
+
+    responder = (req) => {
+      if (req.url.endsWith('/api/v1/tasks/tsk_combo')) {
+        if (req.method === 'GET') {
+          return jsonResponse(
+            {
+              id: 'tsk_combo',
+              title: 'Combo',
+              priority: serverCombo.priority,
+              description: serverCombo.description,
+              tags: serverCombo.tags,
+              etag: serverCombo.etag,
+            },
+            200,
+            { ETag: serverCombo.etag },
+          );
+        }
+        if (req.method === 'PATCH') {
+          if (req.headers.get('If-Match') !== serverCombo.etag) {
+            return jsonResponse(
+              { code: 'version_conflict', current_etag: serverCombo.etag },
+              412,
+            );
+          }
+          const body = req.body as Record<string, unknown>;
+          if (typeof body.priority === 'string') {
+            serverCombo.priority = body.priority;
+            serverCombo.etag = '"c_v3"';
+          }
+          if (Array.isArray(body.tags)) {
+            serverCombo.tags = body.tags as string[];
+            serverCombo.etag = '"c_v4"';
+          }
+          if (typeof body.description === 'string') {
+            serverCombo.description = body.description;
+            serverCombo.etag = '"c_v5"';
+          }
+          return jsonResponse(
+            {
+              id: 'tsk_combo',
+              priority: serverCombo.priority,
+              description: serverCombo.description,
+              tags: serverCombo.tags,
+              etag: serverCombo.etag,
+            },
+            200,
+            { ETag: serverCombo.etag },
+          );
+        }
+      }
+
+      if (req.method === 'POST' && req.url.endsWith('/api/v1/tasks')) {
+        const body = req.body as Record<string, unknown>;
+        if (body.title === 'Target Task A') {
+          targetCreateAttempts += 1;
+          if (targetCreateAttempts === 1) {
+            return jsonResponse({ detail: 'transient' }, 503);
+          }
+          return jsonResponse(
+            { id: 'tsk_target_a', title: 'Target Task A', etag: '"ta_v1"' },
+            201,
+            { ETag: '"ta_v1"' },
+          );
+        }
+        if (body.title === 'Dependent Task B') {
+          seenTaskBLinks.push({ links: body.links, waiting_on: body.waiting_on });
+          // MUST NEVER receive raw 'local_tsk_target_a'!
+          expect(body.links).toEqual([{ kind: 'task', target_id: 'tsk_target_a' }]);
+          expect(body.waiting_on).toEqual([{ kind: 'task', target_id: 'tsk_target_a' }]);
+          return jsonResponse(
+            { id: 'tsk_dep_b', title: 'Dependent Task B', etag: '"db_v1"' },
+            201,
+            { ETag: '"db_v1"' },
+          );
+        }
+      }
+
+      return jsonResponse({ detail: 'unexpected' }, 500);
+    };
+
+    // Queue scalar PATCH (bumps link.etag to "c_v3"), then list_ops (no ifMatch, stale baseTags), then description_update (no ifMatch, baseDescription 'Initial v1')!
+    await enqueueTaskScalarPatch(engine, stagingStore, {
+      localTaskId: 'local_tsk_combo',
+      ifMatch: '"c_v1"',
+      patch: { priority: 'high' },
+    });
+    await enqueueTaskListOps(engine, stagingStore, {
+      localTaskId: 'local_tsk_combo',
+      baseTags: ['init'], // Stale baseline — does NOT contain 'web-tag'!
+      tags: { add: ['mobile-tag'] },
+    });
+    const descRec = await enqueueTaskDescriptionUpdate(engine, stagingStore, {
+      localTaskId: 'local_tsk_combo',
+      baseDescription: 'Initial v1',
+      description: 'Mobile prose',
+    });
+
+    // Queue offline Task A (fails once with 503) and Task B referencing Task A's localTaskId!
+    const targetA = await enqueueTaskCreate(engine, stagingStore, {
+      localTaskId: 'local_tsk_target_a',
+      task: { title: 'Target Task A' },
+    });
+    await enqueueTaskCreate(engine, stagingStore, {
+      localTaskId: 'local_tsk_dep_b',
+      task: {
+        title: 'Dependent Task B',
+        links: [{ kind: 'task', target_id: targetA.localTaskId }],
+        waiting_on: [{ kind: 'task', target_id: targetA.localTaskId }],
+      },
+    });
+
+    await engine.start();
+    const pass1 = await engine.flush();
+
+    // Scalar PATCH succeeded, list_ops fetched fresh server lists and PRESERVED 'web-tag',
+    // and description_update detected the concurrent server prose conflict instead of using link.etag!
+    expect(serverCombo.priority).toBe('high');
+    expect(serverCombo.tags).toEqual(['init', 'web-tag', 'mobile-tag']);
+    expect(serverCombo.description).toBe('Concurrent server prose (v2)');
+    expect(pass1.counts.conflict).toBe(1);
+    expect(pass1.items.find((i) => i.id === descRec.id)?.status).toBe('conflict');
+
+    // Task B waited (did NOT send raw local_tsk_target_a to server)!
+    expect(seenTaskBLinks).toHaveLength(0);
+    const depRow = pass1.items.find((i) => i.entityId === 'local_tsk_dep_b');
+    expect(depRow?.lastErrorCode).toBe(TASK_QUEUE_ERROR_CODES.DEPENDENCY_NOT_CREATED);
+
+    // Retry pass: Task A succeeds -> Task B resolves tsk_target_a and succeeds!
+    await engine.flush({ ignoreBackoff: true });
+    expect(seenTaskBLinks).toHaveLength(1);
+    expect(await stagingStore.resolveServerId('task', 'local_tsk_dep_b')).toBe('tsk_dep_b');
+
+    // Overwrite rejects empty/null serverEtag!
+    await expect(
+      resolveTaskDescriptionConflictOverwrite(engine, stagingStore, descRec.id, {
+        // @ts-expect-error runtime guard rejects null serverEtag
+        serverEtag: null,
+      }),
+    ).rejects.toThrow(/serverEtag/);
+    await resolveTaskDescriptionConflictReloadLatest(engine, stagingStore, descRec.id);
+  });
+
+  it('does not take the local delete shortcut while create is currently in_flight', async () => {
+    let releaseCreate!: () => void;
+    let createStarted!: () => void;
+    const createStartedPromise = new Promise<void>((resolve) => {
+      createStarted = resolve;
+    });
+    const createGate = new Promise<void>((resolve) => {
+      releaseCreate = resolve;
+    });
+    let deleteSent = false;
+
+    responder = async (req) => {
+      if (req.method === 'POST' && req.url.endsWith('/api/v1/tasks')) {
+        createStarted();
+        await createGate;
+        return jsonResponse(
+          { id: 'tsk_inflight_1', title: 'In-flight task', etag: '"if_v1"' },
+          201,
+          { ETag: '"if_v1"' },
+        );
+      }
+      if (req.method === 'DELETE' && req.url.endsWith('/api/v1/tasks/tsk_inflight_1')) {
+        deleteSent = true;
+        return new Response(null, { status: 204 });
+      }
+      return jsonResponse({ detail: 'unexpected' }, 500);
+    };
+
+    const created = await enqueueTaskCreate(engine, stagingStore, {
+      localTaskId: 'local_tsk_inflight',
+      task: { title: 'In-flight task' },
+    });
+    await engine.start();
+    await createStartedPromise;
+
+    // Delete while create is in_flight MUST queue a real DELETE instead of returning null!
+    const deleteRecord = await enqueueTaskDelete(engine, stagingStore, {
+      localTaskId: created.localTaskId,
+    });
+    expect(deleteRecord).not.toBeNull();
+    expect(deleteRecord?.action).toBe(TASK_PENDING_ACTIONS.TASK_DELETE);
+
+    releaseCreate();
+    const afterDrain = await engine.flush();
+    expect(afterDrain.counts.total).toBe(0);
+    expect(deleteSent).toBe(true);
   });
 });

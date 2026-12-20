@@ -645,8 +645,11 @@ describe('Wave 2 Tasks Pending Changes integration against live outpost (#1117)'
     t.after(() => engine.stop());
 
     // 1. Recurring Task complete:
-    // (a) Non-completion 412 (title edit on another device) retries and completes once.
-    // (b) Post-24h 412 when occurrence was ALREADY completed NEVER advances a second time!
+    // (a) Non-completion 412 (another device rescheduled due_date from Sep 6 -> Sep 8 without
+    //     completing!) still retries and completes once because completion_count/last_completed_at
+    //     still match the baseline.
+    // (b) Post-24h 412 WITH stale ifMatch AND post-24h replay WITHOUT ifMatch when occurrence
+    //     was ALREADY completed NEVER advance a second time!
     const recurring = requireData(
       await session.apiClient.POST('/api/v1/tasks', {
         body: {
@@ -662,7 +665,10 @@ describe('Wave 2 Tasks Pending Changes integration against live outpost (#1117)'
         path: { id: recurring.id },
         header: { 'If-Match': staleRecEtag },
       },
-      body: { title: 'Weekly backup check (renamed on web)' },
+      body: {
+        title: 'Weekly backup check (rescheduled on web)',
+        due_date: '2027-09-08',
+      },
     });
 
     await enqueueTaskComplete(engine, stagingStore, {
@@ -684,16 +690,24 @@ describe('Wave 2 Tasks Pending Changes integration against live outpost (#1117)'
       }),
     );
     assert.equal(recAfterFirst.completion_count, 1);
-    assert.equal(recAfterFirst.due_date, '2027-09-13');
+    assert.ok(recAfterFirst.last_completed_at, 'Expected last_completed_at recorded');
+    assert.equal(recAfterFirst.due_date, '2027-09-15');
 
-    // Now simulate a SECOND device (or post-24h expired Idempotency-Key replay!) trying to
-    // complete the SAME '2027-09-06' occurrence with stale ETag & a brand-new Idempotency-Key
-    // (as if the server's 24-hour idempotency key had already expired).
+    // Simulate post-24h expired Idempotency-Key replay WITH stale ETag AND WITHOUT ifMatch!
     clock.advanceMs(25 * 60 * 60 * 1000);
     await enqueueTaskComplete(engine, stagingStore, {
       serverTaskId: recurring.id,
       idempotencyKey: newIdempotencyKey(),
       ifMatch: staleRecEtag,
+      isRecurring: true,
+      expectedDueDate: '2027-09-06',
+      expectedCompletionCount: 0,
+      expectedLastCompletedAt: null,
+    });
+    await enqueueTaskComplete(engine, stagingStore, {
+      serverTaskId: recurring.id,
+      idempotencyKey: newIdempotencyKey(),
+      // Intentionally NO ifMatch: must pre-flight GET and NEVER post blind!
       isRecurring: true,
       expectedDueDate: '2027-09-06',
       expectedCompletionCount: 0,
@@ -710,11 +724,11 @@ describe('Wave 2 Tasks Pending Changes integration against live outpost (#1117)'
     assert.equal(
       recAfterPost24h.completion_count,
       1,
-      'Post-24h 412 replay must NEVER advance a recurring Task a second time',
+      'Post-24h replay (with or without If-Match) must NEVER advance a recurring Task a second time',
     );
-    assert.equal(recAfterPost24h.due_date, '2027-09-13');
+    assert.equal(recAfterPost24h.due_date, '2027-09-15');
 
-    // Uncomplete reopens the recurring task cleanly back to its original occurrence!
+    // Uncomplete reopens the recurring task cleanly back to its rescheduled occurrence!
     await enqueueTaskUncomplete(engine, stagingStore, {
       serverTaskId: recurring.id,
       ifMatch: recAfterPost24h.etag,
@@ -728,7 +742,7 @@ describe('Wave 2 Tasks Pending Changes integration against live outpost (#1117)'
       }),
     );
     assert.equal(recAfterUncomplete.completed_at ?? null, null);
-    assert.equal(recAfterUncomplete.due_date, '2027-09-06');
+    assert.equal(recAfterUncomplete.due_date, '2027-09-08');
 
     // 2. Move, Snooze, Archive, Unarchive, and Delete (real 404 clean success!).
     const lifecycleTask = requireData(

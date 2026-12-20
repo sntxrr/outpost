@@ -61,6 +61,7 @@ export const TASK_QUEUE_ERROR_CODES = {
   STAGE_ONLINE_ONLY: 'tasks_stage_online_only',
   TASK_NOT_CREATED: 'tasks_task_not_created',
   PARENT_NOT_CREATED: 'tasks_parent_not_created',
+  DEPENDENCY_NOT_CREATED: 'tasks_dependency_not_created',
   EMPTY_PATCH: 'tasks_empty_patch',
   NON_SCALAR_PATCH_FIELD: 'tasks_non_scalar_patch_field',
   EMPTY_LIST_OPS: 'tasks_empty_list_ops',
@@ -249,6 +250,11 @@ export interface TaskRecurringOccurrenceBaseline {
 export interface TaskCompletePayload extends TaskRecurringOccurrenceBaseline {
   readonly localTaskId?: string;
   readonly serverTaskId?: string;
+  /**
+   * Set ONLY by `resolveTaskRecurringCompletionForceComplete` after the User
+   * explicitly confirms completing an ambiguous recurring occurrence.
+   */
+  readonly forceCompleteConfirmed?: boolean;
   readonly timezone?: string;
 }
 
@@ -270,6 +276,11 @@ export interface TaskMovePayload extends TaskRecurringOccurrenceBaseline {
   readonly parentId?: string;
   /** True when the move targets the Done Stage (triggers recurring completion guard on 412). */
   readonly movesIntoDone?: boolean;
+  /**
+   * Set ONLY by `resolveTaskRecurringCompletionForceComplete` after the User
+   * explicitly confirms a recurring move into Done.
+   */
+  readonly forceCompleteConfirmed?: boolean;
   readonly timezone?: string;
 }
 
@@ -407,35 +418,55 @@ function linkKey(item: TaskLinkInputPayload): string {
   return `${item.kind}:${item.target_id.trim()}`;
 }
 
+type ResolveLocalEntityIdResult =
+  | { readonly kind: 'resolved'; readonly id: string }
+  | { readonly kind: 'blocked'; readonly outcome: PendingReplayOutcome };
+
+type LocalEntityResolver = (
+  entityType: 'task' | 'calendar_event',
+  rawId: string,
+  options?: { readonly errorCode?: string; readonly requireStaged?: boolean },
+) => Promise<ResolveLocalEntityIdResult>;
+
 async function resolveLinkTargetId(
-  stagingStore: DurableWave2StagingStore,
+  resolveEntityId: LocalEntityResolver,
   item: TaskLinkInputPayload,
-): Promise<TaskLinkInputPayload> {
+): Promise<
+  | { readonly kind: 'resolved'; readonly item: TaskLinkInputPayload }
+  | { readonly kind: 'blocked'; readonly outcome: PendingReplayOutcome }
+> {
   if (item.kind === 'task') {
-    const serverId = await stagingStore.resolveServerId('task', item.target_id);
-    if (serverId) {
-      return { kind: 'task', target_id: serverId };
+    const res = await resolveEntityId('task', item.target_id);
+    if (res.kind === 'blocked') {
+      return res;
     }
-  } else if (item.kind === 'event') {
-    const serverId = await stagingStore.resolveServerId('calendar_event', item.target_id);
-    if (serverId) {
-      return { kind: 'event', target_id: serverId };
-    }
+    return { kind: 'resolved', item: { kind: 'task', target_id: res.id } };
   }
-  return item;
+  if (item.kind === 'event') {
+    const res = await resolveEntityId('calendar_event', item.target_id);
+    if (res.kind === 'blocked') {
+      return res;
+    }
+    return { kind: 'resolved', item: { kind: 'event', target_id: res.id } };
+  }
+  return { kind: 'resolved', item };
 }
 
 async function resolveWaitingOnTargetId(
-  stagingStore: DurableWave2StagingStore,
+  resolveEntityId: LocalEntityResolver,
   item: TaskWaitingOnInputPayload,
-): Promise<TaskWaitingOnInputPayload> {
+): Promise<
+  | { readonly kind: 'resolved'; readonly item: TaskWaitingOnInputPayload }
+  | { readonly kind: 'blocked'; readonly outcome: PendingReplayOutcome }
+> {
   if (item.kind === 'task' && item.target_id) {
-    const serverId = await stagingStore.resolveServerId('task', item.target_id);
-    if (serverId) {
-      return { kind: 'task', target_id: serverId };
+    const res = await resolveEntityId('task', item.target_id);
+    if (res.kind === 'blocked') {
+      return res;
     }
+    return { kind: 'resolved', item: { kind: 'task', target_id: res.id } };
   }
-  return item;
+  return { kind: 'resolved', item };
 }
 
 function applyTagListOps(
@@ -471,16 +502,22 @@ function applyTagListOps(
 }
 
 async function applyLinkListOps(
-  stagingStore: DurableWave2StagingStore,
+  resolveEntityId: LocalEntityResolver,
   current: readonly TaskLinkInputPayload[],
   ops: TaskLinkListOps,
-): Promise<TaskLinkInputPayload[]> {
+): Promise<
+  | { readonly kind: 'resolved'; readonly items: TaskLinkInputPayload[] }
+  | { readonly kind: 'blocked'; readonly outcome: PendingReplayOutcome }
+> {
   const removeKeys = new Set<string>();
   for (const raw of ops.remove ?? []) {
     const norm = normalizeLinkInput(raw);
     if (norm) {
-      const resolved = await resolveLinkTargetId(stagingStore, norm);
-      removeKeys.add(linkKey(resolved));
+      const res = await resolveLinkTargetId(resolveEntityId, norm);
+      if (res.kind === 'blocked') {
+        return res;
+      }
+      removeKeys.add(linkKey(res.item));
       removeKeys.add(linkKey(norm));
     }
   }
@@ -491,41 +528,53 @@ async function applyLinkListOps(
     if (!norm) {
       continue;
     }
-    const resolved = await resolveLinkTargetId(stagingStore, norm);
-    const key = linkKey(resolved);
+    const res = await resolveLinkTargetId(resolveEntityId, norm);
+    if (res.kind === 'blocked') {
+      return res;
+    }
+    const key = linkKey(res.item);
     if (removeKeys.has(key) || seen.has(key)) {
       continue;
     }
     seen.add(key);
-    out.push(resolved);
+    out.push(res.item);
   }
   for (const raw of ops.add ?? []) {
     const norm = normalizeLinkInput(raw);
     if (!norm) {
       continue;
     }
-    const resolved = await resolveLinkTargetId(stagingStore, norm);
-    const key = linkKey(resolved);
+    const res = await resolveLinkTargetId(resolveEntityId, norm);
+    if (res.kind === 'blocked') {
+      return res;
+    }
+    const key = linkKey(res.item);
     if (seen.has(key)) {
       continue;
     }
     seen.add(key);
-    out.push(resolved);
+    out.push(res.item);
   }
-  return out;
+  return { kind: 'resolved', items: out };
 }
 
 async function applyWaitingOnListOps(
-  stagingStore: DurableWave2StagingStore,
+  resolveEntityId: LocalEntityResolver,
   current: readonly TaskWaitingOnInputPayload[],
   ops: TaskWaitingOnListOps,
-): Promise<TaskWaitingOnInputPayload[]> {
+): Promise<
+  | { readonly kind: 'resolved'; readonly items: TaskWaitingOnInputPayload[] }
+  | { readonly kind: 'blocked'; readonly outcome: PendingReplayOutcome }
+> {
   const removeKeys = new Set<string>();
   for (const raw of ops.remove ?? []) {
     const norm = normalizeWaitingOnInput(raw);
     if (norm) {
-      const resolved = await resolveWaitingOnTargetId(stagingStore, norm);
-      removeKeys.add(waitingOnKey(resolved));
+      const res = await resolveWaitingOnTargetId(resolveEntityId, norm);
+      if (res.kind === 'blocked') {
+        return res;
+      }
+      removeKeys.add(waitingOnKey(res.item));
       removeKeys.add(waitingOnKey(norm));
     }
   }
@@ -536,28 +585,34 @@ async function applyWaitingOnListOps(
     if (!norm) {
       continue;
     }
-    const resolved = await resolveWaitingOnTargetId(stagingStore, norm);
-    const key = waitingOnKey(resolved);
+    const res = await resolveWaitingOnTargetId(resolveEntityId, norm);
+    if (res.kind === 'blocked') {
+      return res;
+    }
+    const key = waitingOnKey(res.item);
     if (removeKeys.has(key) || seen.has(key)) {
       continue;
     }
     seen.add(key);
-    out.push(resolved);
+    out.push(res.item);
   }
   for (const raw of ops.add ?? []) {
     const norm = normalizeWaitingOnInput(raw);
     if (!norm) {
       continue;
     }
-    const resolved = await resolveWaitingOnTargetId(stagingStore, norm);
-    const key = waitingOnKey(resolved);
+    const res = await resolveWaitingOnTargetId(resolveEntityId, norm);
+    if (res.kind === 'blocked') {
+      return res;
+    }
+    const key = waitingOnKey(res.item);
     if (seen.has(key)) {
       continue;
     }
     seen.add(key);
-    out.push(resolved);
+    out.push(res.item);
   }
-  return out;
+  return { kind: 'resolved', items: out };
 }
 
 function hasAnyListOps(payload: {
@@ -661,16 +716,27 @@ type RecurringCompletionCheckResult =
   | 'ambiguous_past_window';
 
 /**
- * Verifies after a `412` on `POST /complete` (or a move into Done) whether the
- * intended occurrence of a recurring (or non-recurring) Task was already
- * completed so replaying past the 24-hour `Idempotency-Key` window NEVER
- * advances a recurring Task twice.
+ * Verifies after a `412` (or pre-flight when `If-Match` is missing) on
+ * `POST /complete` or a move into Done whether the intended occurrence of a
+ * recurring (or non-recurring) Task was already completed so replaying past
+ * the 24-hour `Idempotency-Key` window NEVER advances a recurring Task twice.
+ *
+ * Precedence:
+ * 1. `completed_at != null` -> already completed.
+ * 2. Authoritative completion history (`completion_count` and `last_completed_at`):
+ *    if either advanced past the baseline, the occurrence was already completed;
+ *    if a history baseline was provided and neither advanced, it was NOT completed
+ *    even if `due_date` was rescheduled by another device!
+ * 3. Fallback when both history baselines are absent: `last_completed_at >= createdAt`
+ *    confirms completion; otherwise a moved `due_date` or a replay past 24h (or on a
+ *    subsequent attempt) fails closed to `ambiguous_past_window` (`conflict`).
  */
 function evaluateCompletionOn412(
   server: ServerTaskSnapshot,
   baseline: TaskRecurringOccurrenceBaseline,
   recordCreatedAt: string,
   nowMs: number,
+  options: { readonly attemptCount?: number } = {},
 ): RecurringCompletionCheckResult {
   if (server.completedAt !== null) {
     return 'already_completed';
@@ -680,26 +746,19 @@ function evaluateCompletionOn412(
     return 'safe_to_retry';
   }
 
-  if (
-    baseline.expectedCompletionCount !== undefined &&
-    server.completionCount > baseline.expectedCompletionCount
-  ) {
+  const hasCountBaseline = baseline.expectedCompletionCount !== undefined;
+  const hasLastCompletedBaseline = baseline.expectedLastCompletedAt !== undefined;
+
+  if (hasCountBaseline && server.completionCount > baseline.expectedCompletionCount!) {
     return 'already_completed';
   }
 
-  const expectedOccurrenceDate =
-    baseline.expectedScheduledDueDate?.trim() || baseline.expectedDueDate?.trim() || null;
-  const serverOccurrenceDate = server.scheduledDueDate || server.dueDate;
-  if (expectedOccurrenceDate && serverOccurrenceDate && serverOccurrenceDate > expectedOccurrenceDate) {
-    return 'already_completed';
-  }
-
-  if (baseline.expectedLastCompletedAt !== undefined && server.lastCompletedAt !== null) {
+  if (hasLastCompletedBaseline && server.lastCompletedAt !== null) {
     if (baseline.expectedLastCompletedAt === null) {
       return 'already_completed';
     }
     const serverLastMs = Date.parse(server.lastCompletedAt);
-    const expectedLastMs = Date.parse(baseline.expectedLastCompletedAt);
+    const expectedLastMs = Date.parse(baseline.expectedLastCompletedAt!);
     if (
       server.lastCompletedAt !== baseline.expectedLastCompletedAt &&
       (!Number.isFinite(serverLastMs) ||
@@ -710,6 +769,13 @@ function evaluateCompletionOn412(
     }
   }
 
+  // Authoritative history baselines matched: NO completion occurred on the server,
+  // even if another device rescheduled the open occurrence's due_date!
+  if (hasCountBaseline || hasLastCompletedBaseline) {
+    return 'safe_to_retry';
+  }
+
+  // Fallback when neither completion_count nor last_completed_at baseline was provided.
   if (server.lastCompletedAt !== null) {
     const serverLastMs = Date.parse(server.lastCompletedAt);
     const createdMs = Date.parse(recordCreatedAt);
@@ -718,15 +784,20 @@ function evaluateCompletionOn412(
     }
   }
 
-  const hasBaseline =
-    baseline.expectedCompletionCount !== undefined ||
-    Boolean(expectedOccurrenceDate) ||
-    baseline.expectedLastCompletedAt !== undefined;
+  const expectedOccurrenceDate =
+    baseline.expectedScheduledDueDate?.trim() || baseline.expectedDueDate?.trim() || null;
+  const serverOccurrenceDate = server.scheduledDueDate || server.dueDate;
+  if (expectedOccurrenceDate && serverOccurrenceDate && serverOccurrenceDate > expectedOccurrenceDate) {
+    // Cannot distinguish "completed & returned" from "rescheduled" without history baseline.
+    return 'ambiguous_past_window';
+  }
+
   const createdMs = Date.parse(recordCreatedAt);
   const pastIdempotencyWindow =
     Number.isFinite(createdMs) && nowMs - createdMs >= TASK_IDEMPOTENCY_WINDOW_MS;
+  const isRetryAttempt = (options.attemptCount ?? 0) > 0;
 
-  if (!hasBaseline && pastIdempotencyWindow) {
+  if (pastIdempotencyWindow || isRetryAttempt) {
     return 'ambiguous_past_window';
   }
 
@@ -824,27 +895,118 @@ function awaitWithSignal(promise: Promise<void>, signal: AbortSignal): Promise<v
   });
 }
 
-async function resolveOptionalLocalTaskId(
-  stagingStore: DurableWave2StagingStore,
-  rawId: string | undefined,
-): Promise<string | undefined> {
-  const trimmed = rawId?.trim();
-  if (!trimmed) {
-    return undefined;
-  }
-  const link = await stagingStore.getEntityLink('task', trimmed);
-  if (link?.serverId) {
-    return link.serverId;
-  }
-  return trimmed;
-}
-
 export function registerTaskReplayRules(
   registry: PendingChangesRegistry,
   deps: TaskReplayRulesDeps,
 ): () => void {
   const { stagingStore, durableStore } = deps;
   const inFlightCreatesByLocalId = new Map<string, Promise<void>>();
+
+  /**
+   * Resolves a task or calendar event reference that may point to an offline-created
+   * local entity (`wave2_pending_entity_links`). Never leaks raw local placeholder
+   * IDs onto the network: awaits an in-flight sibling create, returns a retryable
+   * wait while the dependency's create is still pending, or permanently fails if
+   * the dependency's create failed or was discarded.
+   */
+  const createDependencyResolver = (signal: AbortSignal): LocalEntityResolver => {
+    return async (entityType, rawId, options = {}) => {
+      const trimmed = rawId.trim();
+      const errorCode = options.errorCode ?? TASK_QUEUE_ERROR_CODES.DEPENDENCY_NOT_CREATED;
+      if (!trimmed) {
+        return { kind: 'resolved', id: trimmed };
+      }
+      let link = await stagingStore.getEntityLink(entityType, trimmed);
+      if (!link) {
+        const looksLocalPlaceholder =
+          options.requireStaged === true ||
+          (entityType === 'task' && trimmed.startsWith('local_tsk_')) ||
+          (entityType === 'calendar_event' && trimmed.startsWith('local_evt_'));
+        if (looksLocalPlaceholder) {
+          return {
+            kind: 'blocked',
+            outcome: {
+              kind: 'permanent_failed',
+              code: errorCode,
+              message: `Referenced ${entityType} "${trimmed}" was not found in local staging.`,
+            },
+          };
+        }
+        return { kind: 'resolved', id: trimmed };
+      }
+
+      if (link.serverId) {
+        return { kind: 'resolved', id: link.serverId };
+      }
+
+      if (entityType === 'task') {
+        const inFlight = inFlightCreatesByLocalId.get(trimmed);
+        if (inFlight) {
+          await awaitWithSignal(inFlight, signal);
+          if (signal.aborted) {
+            return {
+              kind: 'blocked',
+              outcome: {
+                kind: 'retryable',
+                code: 'aborted',
+                message: `Aborted while waiting for ${entityType} "${trimmed}" creation.`,
+                affectsReachability: false,
+              },
+            };
+          }
+          link = await stagingStore.getEntityLink(entityType, trimmed);
+          if (!link) {
+            return {
+              kind: 'blocked',
+              outcome: {
+                kind: 'permanent_failed',
+                code: errorCode,
+                message: `Referenced ${entityType} "${trimmed}" was discarded before creation.`,
+              },
+            };
+          }
+          if (link.serverId) {
+            return { kind: 'resolved', id: link.serverId };
+          }
+        }
+      }
+
+      if (durableStore) {
+        const depItemKey = `${entityType}:${trimmed}`;
+        const depItems = await durableStore.listPendingChanges({ itemKey: depItemKey });
+        const expectedCreateAction =
+          entityType === 'task'
+            ? TASK_PENDING_ACTIONS.TASK_CREATE
+            : 'calendar.event.create';
+        const depCreate = depItems.find((item) => item.action === expectedCreateAction);
+        if (
+          !depCreate ||
+          depCreate.status === 'failed' ||
+          depCreate.status === 'conflict' ||
+          depCreate.status === 'waiting_user'
+        ) {
+          return {
+            kind: 'blocked',
+            outcome: {
+              kind: 'permanent_failed',
+              code: errorCode,
+              message: `Referenced ${entityType} "${trimmed}" could not be created on the server.`,
+            },
+          };
+        }
+      }
+
+      return {
+        kind: 'blocked',
+        outcome: {
+          kind: 'retryable',
+          code: errorCode,
+          message: `Waiting for ${entityType} "${trimmed}" to finish creating.`,
+          affectsReachability: false,
+        },
+      };
+    };
+  };
 
   const rules: PendingActionReplayRule<unknown>[] = [
     // 1. Task / Subtask create (POST /api/v1/tasks with UUID Idempotency-Key)
@@ -853,9 +1015,9 @@ export function registerTaskReplayRules(
       description:
         'Creates a Task or 1-level Subtask via POST /api/v1/tasks with a UUID Idempotency-Key and persists localTaskId -> serverTaskId in durable.db.',
       lateReplayPolicy:
-        'Replays the exact same UUID Idempotency-Key across retries so dropped responses never create duplicate Tasks. Retried creates mark etagTrusted = false so chained edits fetch a fresh ETag via GET before writing. Subtask creation resolves any offline-created localParentTaskId via durable.db before POST.',
+        'Replays the exact same UUID Idempotency-Key across retries so dropped responses never create duplicate Tasks. Retried creates mark etagTrusted = false so chained edits fetch a fresh ETag via GET before writing. Subtask creation and local cross-references (parent_id, before_id, after_id, links, waiting_on) wait for offline-created dependencies to sync before POST.',
       conflictPolicy:
-        '4xx validation or permission errors mark only this item failed without blocking unrelated Tasks. Missing or failed local parent creation fails cleanly with tasks_parent_not_created.',
+        '4xx validation or permission errors mark only this item failed without blocking unrelated Tasks. Missing or failed local parent/dependency creation fails cleanly with tasks_parent_not_created / tasks_dependency_not_created.',
       execute: async (ctx: PendingReplayContext<TaskCreatePayload>) => {
         const payload = ctx.record.payload;
         const localTaskId = payload?.localTaskId?.trim();
@@ -877,67 +1039,77 @@ export function registerTaskReplayRules(
           };
         }
 
-        // Resolve subtask parent_id when referencing an offline-created parent Task.
-        const rawLocalParentId =
-          payload.localParentTaskId?.trim() ||
-          (payload.task.parent_id?.trim()
-            ? (await stagingStore.getEntityLink('task', payload.task.parent_id.trim()))?.localId
-            : undefined);
+        const resolveDep = createDependencyResolver(ctx.signal);
 
-        let resolvedParentId = payload.task.parent_id?.trim() || undefined;
-        if (rawLocalParentId) {
-          let parentLink = await stagingStore.getEntityLink('task', rawLocalParentId);
-          if (!parentLink?.serverId) {
-            const inFlightParent = inFlightCreatesByLocalId.get(rawLocalParentId);
-            if (inFlightParent) {
-              await awaitWithSignal(inFlightParent, ctx.signal);
-              if (ctx.signal.aborted) {
-                return {
-                  kind: 'retryable',
-                  code: 'aborted',
-                  message: 'Aborted while waiting for parent task creation.',
-                  affectsReachability: false,
-                };
-              }
-              parentLink = await stagingStore.getEntityLink('task', rawLocalParentId);
+        // Resolve all local dependencies BEFORE marking createDispatched = true!
+        let resolvedParentId: string | undefined;
+        if (payload.localParentTaskId?.trim()) {
+          const parentRes = await resolveDep('task', payload.localParentTaskId.trim(), {
+            errorCode: TASK_QUEUE_ERROR_CODES.PARENT_NOT_CREATED,
+            requireStaged: true,
+          });
+          if (parentRes.kind === 'blocked') {
+            return parentRes.outcome;
+          }
+          resolvedParentId = parentRes.id;
+        } else if (payload.task.parent_id?.trim()) {
+          const parentRes = await resolveDep('task', payload.task.parent_id.trim(), {
+            errorCode: TASK_QUEUE_ERROR_CODES.PARENT_NOT_CREATED,
+          });
+          if (parentRes.kind === 'blocked') {
+            return parentRes.outcome;
+          }
+          resolvedParentId = parentRes.id;
+        }
+
+        let resolvedBeforeId: string | undefined;
+        if (payload.task.before_id?.trim()) {
+          const beforeRes = await resolveDep('task', payload.task.before_id.trim());
+          if (beforeRes.kind === 'blocked') {
+            return beforeRes.outcome;
+          }
+          resolvedBeforeId = beforeRes.id;
+        }
+
+        let resolvedAfterId: string | undefined;
+        if (payload.task.after_id?.trim()) {
+          const afterRes = await resolveDep('task', payload.task.after_id.trim());
+          if (afterRes.kind === 'blocked') {
+            return afterRes.outcome;
+          }
+          resolvedAfterId = afterRes.id;
+        }
+
+        let resolvedLinks: TaskLinkInputPayload[] | undefined;
+        if (Array.isArray(payload.task.links)) {
+          resolvedLinks = [];
+          for (const rawLink of payload.task.links) {
+            const norm = normalizeLinkInput(rawLink);
+            if (!norm) {
+              continue;
             }
-          }
-          if (!parentLink) {
-            return {
-              kind: 'permanent_failed',
-              code: TASK_QUEUE_ERROR_CODES.PARENT_NOT_CREATED,
-              message: `Parent task "${rawLocalParentId}" was not found in local staging.`,
-            };
-          }
-          if (!parentLink.serverId) {
-            if (durableStore) {
-              const parentItems = await durableStore.listPendingChanges({
-                itemKey: `task:${rawLocalParentId}`,
-              });
-              const parentCreate = parentItems.find(
-                (item) => item.action === TASK_PENDING_ACTIONS.TASK_CREATE,
-              );
-              if (
-                !parentCreate ||
-                parentCreate.status === 'failed' ||
-                parentCreate.status === 'conflict' ||
-                parentCreate.status === 'waiting_user'
-              ) {
-                return {
-                  kind: 'permanent_failed',
-                  code: TASK_QUEUE_ERROR_CODES.PARENT_NOT_CREATED,
-                  message: `Parent task "${rawLocalParentId}" could not be created on the server.`,
-                };
-              }
+            const res = await resolveLinkTargetId(resolveDep, norm);
+            if (res.kind === 'blocked') {
+              return res.outcome;
             }
-            return {
-              kind: 'retryable',
-              code: TASK_QUEUE_ERROR_CODES.PARENT_NOT_CREATED,
-              message: `Waiting for parent task "${rawLocalParentId}" to finish creating.`,
-              affectsReachability: false,
-            };
+            resolvedLinks.push(res.item);
           }
-          resolvedParentId = parentLink.serverId;
+        }
+
+        let resolvedWaiting: TaskWaitingOnInputPayload[] | undefined;
+        if (Array.isArray(payload.task.waiting_on)) {
+          resolvedWaiting = [];
+          for (const rawWait of payload.task.waiting_on) {
+            const norm = normalizeWaitingOnInput(rawWait);
+            if (!norm) {
+              continue;
+            }
+            const res = await resolveWaitingOnTargetId(resolveDep, norm);
+            if (res.kind === 'blocked') {
+              return res.outcome;
+            }
+            resolvedWaiting.push(res.item);
+          }
         }
 
         let settleInFlight!: () => void;
@@ -955,15 +1127,6 @@ export function registerTaskReplayRules(
             createIdempotencyKey: ctx.record.idempotencyKey,
           });
 
-          const resolvedBeforeId = await resolveOptionalLocalTaskId(
-            stagingStore,
-            payload.task.before_id,
-          );
-          const resolvedAfterId = await resolveOptionalLocalTaskId(
-            stagingStore,
-            payload.task.after_id,
-          );
-
           const body: Record<string, unknown> = {
             ...payload.task,
             title,
@@ -977,24 +1140,10 @@ export function registerTaskReplayRules(
           if (resolvedAfterId !== undefined) {
             body.after_id = resolvedAfterId;
           }
-          if (Array.isArray(payload.task.links)) {
-            const resolvedLinks: TaskLinkInputPayload[] = [];
-            for (const rawLink of payload.task.links) {
-              const norm = normalizeLinkInput(rawLink);
-              if (norm) {
-                resolvedLinks.push(await resolveLinkTargetId(stagingStore, norm));
-              }
-            }
+          if (resolvedLinks !== undefined) {
             body.links = resolvedLinks;
           }
-          if (Array.isArray(payload.task.waiting_on)) {
-            const resolvedWaiting: TaskWaitingOnInputPayload[] = [];
-            for (const rawWait of payload.task.waiting_on) {
-              const norm = normalizeWaitingOnInput(rawWait);
-              if (norm) {
-                resolvedWaiting.push(await resolveWaitingOnTargetId(stagingStore, norm));
-              }
-            }
+          if (resolvedWaiting !== undefined) {
             body.waiting_on = resolvedWaiting;
           }
 
@@ -1209,8 +1358,10 @@ export function registerTaskReplayRules(
         const touchesLinks = Boolean(payload.links && ((payload.links.add?.length ?? 0) + (payload.links.remove?.length ?? 0) > 0));
         const touchesWaiting = Boolean(payload.waitingOn && ((payload.waitingOn.add?.length ?? 0) + (payload.waitingOn.remove?.length ?? 0) > 0));
 
-        let effectiveEtag: string | null =
-          ctx.record.ifMatch?.trim() || (link?.etagTrusted ? link.etag : null) || null;
+        // ONLY skip the pre-flight GET when `record.ifMatch` itself was captured
+        // alongside the baseline lists — NEVER pair stale baseline lists with a
+        // newer `link.etag` bumped by an earlier queue operation!
+        let effectiveEtag: string | null = ctx.record.ifMatch?.trim() || null;
         const hasAllBaselines =
           (!touchesTags || Array.isArray(payload.baseTags)) &&
           (!touchesLinks || Array.isArray(payload.baseLinks)) &&
@@ -1219,6 +1370,8 @@ export function registerTaskReplayRules(
         let currentTags: readonly string[] = payload.baseTags ?? [];
         let currentLinks: readonly TaskLinkInputPayload[] = payload.baseLinks ?? [];
         let currentWaiting: readonly TaskWaitingOnInputPayload[] = payload.baseWaitingOn ?? [];
+
+        const resolveDep = createDependencyResolver(ctx.signal);
 
         if (!effectiveEtag || !hasAllBaselines) {
           const fresh = await fetchFreshTask(
@@ -1257,14 +1410,22 @@ export function registerTaskReplayRules(
             patchBody.tags = applyTagListOps(currentTags, payload.tags);
           }
           if (touchesLinks && payload.links) {
-            patchBody.links = await applyLinkListOps(stagingStore, currentLinks, payload.links);
+            const mergedLinks = await applyLinkListOps(resolveDep, currentLinks, payload.links);
+            if (mergedLinks.kind === 'blocked') {
+              return mergedLinks.outcome;
+            }
+            patchBody.links = mergedLinks.items;
           }
           if (touchesWaiting && payload.waitingOn) {
-            patchBody.waiting_on = await applyWaitingOnListOps(
-              stagingStore,
+            const mergedWaiting = await applyWaitingOnListOps(
+              resolveDep,
               currentWaiting,
               payload.waitingOn,
             );
+            if (mergedWaiting.kind === 'blocked') {
+              return mergedWaiting.outcome;
+            }
+            patchBody.waiting_on = mergedWaiting.items;
           }
 
           const response = await ctx.sendRequest(pathWithQuery, {
@@ -1398,8 +1559,11 @@ export function registerTaskReplayRules(
           };
         };
 
-        let effectiveEtag: string | null =
-          ctx.record.ifMatch?.trim() || (link?.etagTrusted ? link.etag : null) || null;
+        // NEVER substitute a newer `link.etag` bumped by an earlier scalar/list op:
+        // only `record.ifMatch` proves no concurrent description edit happened!
+        // When `record.ifMatch` is absent, ALWAYS fetch fresh server state and compare
+        // `baseDescription` against the live server prose (including after Overwrite).
+        let effectiveEtag: string | null = ctx.record.ifMatch?.trim() || null;
 
         if (!effectiveEtag) {
           const fresh = await fetchFreshTask(
@@ -1426,8 +1590,7 @@ export function registerTaskReplayRules(
               };
             }
             if (
-              payload.forceOverwrite !== true &&
-              typeof payload.baseDescription === 'string' &&
+              typeof payload.baseDescription !== 'string' ||
               fresh.task.description !== payload.baseDescription
             ) {
               return saveConflictAndReturn(fresh.task);
@@ -1554,8 +1717,67 @@ export function registerTaskReplayRules(
           linkByLocal ?? (await stagingStore.getEntityLinkByServerId('task', resolvedServerId));
         const effectiveLocalKey = localTaskId || link?.localId || null;
 
-        let effectiveEtag: string | null =
-          ctx.record.ifMatch?.trim() || (link?.etagTrusted ? link.etag : null) || null;
+        // NEVER post blind without If-Match: the server treats If-Match as optional
+        // on POST /complete, so posting without an ETag past 24h (or on retry) would
+        // advance a recurring Task twice without ever triggering 412!
+        let effectiveEtag: string | null = ctx.record.ifMatch?.trim() || null;
+        if (!effectiveEtag) {
+          const fresh = await fetchFreshTask(
+            ctx,
+            stagingStore,
+            resolvedServerId,
+            effectiveLocalKey,
+            { timezone: payload.timezone },
+          );
+          if (fresh.kind === 'failed') {
+            return fresh.outcome;
+          }
+          if (fresh.kind === 'ok') {
+            if (payload.forceCompleteConfirmed === true) {
+              if (fresh.task.completedAt !== null) {
+                return {
+                  kind: 'succeeded',
+                  statusCode: 200,
+                  data: {
+                    ...(fresh.task.raw ?? { id: resolvedServerId }),
+                    alreadyCompleted: true,
+                  },
+                  etag: fresh.task.etag,
+                };
+              }
+            } else {
+              const preflightVerdict = evaluateCompletionOn412(
+                fresh.task,
+                payload,
+                ctx.record.createdAt,
+                ctx.nowMs(),
+                { attemptCount: ctx.record.attemptCount },
+              );
+              if (preflightVerdict === 'already_completed') {
+                return {
+                  kind: 'succeeded',
+                  statusCode: 200,
+                  data: {
+                    ...(fresh.task.raw ?? { id: resolvedServerId }),
+                    alreadyCompleted: true,
+                  },
+                  etag: fresh.task.etag,
+                };
+              }
+              if (preflightVerdict === 'ambiguous_past_window') {
+                return {
+                  kind: 'conflict',
+                  statusCode: 412,
+                  code: TASK_QUEUE_ERROR_CODES.RECURRING_COMPLETION_AMBIGUOUS,
+                  message:
+                    'Recurring task could not be verified as uncompleted without a matching ETag or history baseline; confirm completion explicitly so it does not advance twice.',
+                  currentEtag: fresh.task.etag,
+                };
+              }
+            }
+            effectiveEtag = fresh.task.etag;
+          }
+        }
         const pathWithQuery = appendTimezoneQuery(
           `/api/v1/tasks/${encodeURIComponent(resolvedServerId)}/complete`,
           payload.timezone,
@@ -1604,32 +1826,47 @@ export function registerTaskReplayRules(
               return fresh.outcome;
             }
             if (fresh.kind === 'ok') {
-              const verdict = evaluateCompletionOn412(
-                fresh.task,
-                payload,
-                ctx.record.createdAt,
-                ctx.nowMs(),
-              );
-              if (verdict === 'already_completed') {
-                return {
-                  kind: 'succeeded',
-                  statusCode: 200,
-                  data: {
-                    ...(fresh.task.raw ?? { id: resolvedServerId }),
-                    alreadyCompleted: true,
-                  },
-                  etag: fresh.task.etag,
-                };
-              }
-              if (verdict === 'ambiguous_past_window') {
-                return {
-                  kind: 'conflict',
-                  statusCode: 412,
-                  code: TASK_QUEUE_ERROR_CODES.RECURRING_COMPLETION_AMBIGUOUS,
-                  message:
-                    'Recurring task changed more than 24 hours after offline completion and could not be verified as uncompleted; review before retrying so it does not advance twice.',
-                  currentEtag: fresh.task.etag,
-                };
+              if (payload.forceCompleteConfirmed === true) {
+                if (fresh.task.completedAt !== null) {
+                  return {
+                    kind: 'succeeded',
+                    statusCode: 200,
+                    data: {
+                      ...(fresh.task.raw ?? { id: resolvedServerId }),
+                      alreadyCompleted: true,
+                    },
+                    etag: fresh.task.etag,
+                  };
+                }
+              } else {
+                const verdict = evaluateCompletionOn412(
+                  fresh.task,
+                  payload,
+                  ctx.record.createdAt,
+                  ctx.nowMs(),
+                  { attemptCount: ctx.record.attemptCount + attempt },
+                );
+                if (verdict === 'already_completed') {
+                  return {
+                    kind: 'succeeded',
+                    statusCode: 200,
+                    data: {
+                      ...(fresh.task.raw ?? { id: resolvedServerId }),
+                      alreadyCompleted: true,
+                    },
+                    etag: fresh.task.etag,
+                  };
+                }
+                if (verdict === 'ambiguous_past_window') {
+                  return {
+                    kind: 'conflict',
+                    statusCode: 412,
+                    code: TASK_QUEUE_ERROR_CODES.RECURRING_COMPLETION_AMBIGUOUS,
+                    message:
+                      'Recurring task changed and could not be verified as uncompleted; review before retrying so it does not advance twice.',
+                    currentEtag: fresh.task.etag,
+                  };
+                }
               }
               if (attempt < MAX_CONFLICT_RETRIES && fresh.task.etag) {
                 effectiveEtag = fresh.task.etag;
@@ -1680,14 +1917,20 @@ export function registerTaskReplayRules(
           payload.timezone,
         );
 
+        const resolveDep = createDependencyResolver(ctx.signal);
         let restoreIds: string[] | undefined;
         if (Array.isArray(payload.restoreSubtaskIds) && payload.restoreSubtaskIds.length > 0) {
           restoreIds = [];
           for (const rawSubId of payload.restoreSubtaskIds) {
-            const resolved = await resolveOptionalLocalTaskId(stagingStore, rawSubId);
-            if (resolved) {
-              restoreIds.push(resolved);
+            const trimmed = rawSubId.trim();
+            if (!trimmed) {
+              continue;
             }
+            const res = await resolveDep('task', trimmed);
+            if (res.kind === 'blocked') {
+              return res.outcome;
+            }
+            restoreIds.push(res.id);
           }
         }
         const jsonBody =
@@ -1794,29 +2037,106 @@ export function registerTaskReplayRules(
           linkByLocal ?? (await stagingStore.getEntityLinkByServerId('task', resolvedServerId));
         const effectiveLocalKey = localTaskId || link?.localId || null;
 
-        let effectiveEtag: string | null =
-          ctx.record.ifMatch?.trim() || (link?.etagTrusted ? link.etag : null) || null;
-        const pathWithQuery = appendTimezoneQuery(
-          `/api/v1/tasks/${encodeURIComponent(resolvedServerId)}/move`,
-          payload.timezone,
-        );
-
+        const resolveDep = createDependencyResolver(ctx.signal);
         const moveBody: Record<string, unknown> = {};
         if (payload.columnId !== undefined && payload.columnId.trim().length > 0) {
           moveBody.column_id = payload.columnId.trim();
         }
         if (payload.beforeId !== undefined && payload.beforeId.trim().length > 0) {
-          moveBody.before_id = await resolveOptionalLocalTaskId(stagingStore, payload.beforeId);
+          const res = await resolveDep('task', payload.beforeId.trim());
+          if (res.kind === 'blocked') {
+            return res.outcome;
+          }
+          moveBody.before_id = res.id;
         }
         if (payload.afterId !== undefined && payload.afterId.trim().length > 0) {
-          moveBody.after_id = await resolveOptionalLocalTaskId(stagingStore, payload.afterId);
+          const res = await resolveDep('task', payload.afterId.trim());
+          if (res.kind === 'blocked') {
+            return res.outcome;
+          }
+          moveBody.after_id = res.id;
         }
         if (payload.parentId !== undefined) {
-          moveBody.parent_id =
-            payload.parentId === ''
-              ? ''
-              : (await resolveOptionalLocalTaskId(stagingStore, payload.parentId)) ?? '';
+          if (payload.parentId === '') {
+            moveBody.parent_id = '';
+          } else {
+            const res = await resolveDep('task', payload.parentId.trim());
+            if (res.kind === 'blocked') {
+              return res.outcome;
+            }
+            moveBody.parent_id = res.id;
+          }
         }
+
+        const isDoneMove = payload.movesIntoDone === true;
+        let effectiveEtag: string | null = isDoneMove
+          ? ctx.record.ifMatch?.trim() || null
+          : ctx.record.ifMatch?.trim() || (link?.etagTrusted ? link.etag : null) || null;
+
+        // Moving into Done completes recurring tasks too: NEVER post blind without
+        // If-Match — fetch fresh state and run the occurrence guard first!
+        if (isDoneMove && !effectiveEtag) {
+          const fresh = await fetchFreshTask(
+            ctx,
+            stagingStore,
+            resolvedServerId,
+            effectiveLocalKey,
+            { timezone: payload.timezone },
+          );
+          if (fresh.kind === 'failed') {
+            return fresh.outcome;
+          }
+          if (fresh.kind === 'ok') {
+            if (payload.forceCompleteConfirmed === true) {
+              if (fresh.task.completedAt !== null) {
+                return {
+                  kind: 'succeeded',
+                  statusCode: 200,
+                  data: {
+                    ...(fresh.task.raw ?? { id: resolvedServerId }),
+                    alreadyCompleted: true,
+                  },
+                  etag: fresh.task.etag,
+                };
+              }
+            } else {
+              const preflightVerdict = evaluateCompletionOn412(
+                fresh.task,
+                payload,
+                ctx.record.createdAt,
+                ctx.nowMs(),
+                { attemptCount: ctx.record.attemptCount },
+              );
+              if (preflightVerdict === 'already_completed') {
+                return {
+                  kind: 'succeeded',
+                  statusCode: 200,
+                  data: {
+                    ...(fresh.task.raw ?? { id: resolvedServerId }),
+                    alreadyCompleted: true,
+                  },
+                  etag: fresh.task.etag,
+                };
+              }
+              if (preflightVerdict === 'ambiguous_past_window') {
+                return {
+                  kind: 'conflict',
+                  statusCode: 412,
+                  code: TASK_QUEUE_ERROR_CODES.RECURRING_COMPLETION_AMBIGUOUS,
+                  message:
+                    'Recurring task move into Done could not be verified without a matching ETag or history baseline; confirm completion explicitly so it does not advance twice.',
+                  currentEtag: fresh.task.etag,
+                };
+              }
+            }
+            effectiveEtag = fresh.task.etag;
+          }
+        }
+
+        const pathWithQuery = appendTimezoneQuery(
+          `/api/v1/tasks/${encodeURIComponent(resolvedServerId)}/move`,
+          payload.timezone,
+        );
 
         let lastOutcome: PendingReplayOutcome = {
           kind: 'conflict',
@@ -1862,33 +2182,48 @@ export function registerTaskReplayRules(
               return fresh.outcome;
             }
             if (fresh.kind === 'ok') {
-              if (payload.movesIntoDone === true) {
-                const verdict = evaluateCompletionOn412(
-                  fresh.task,
-                  payload,
-                  ctx.record.createdAt,
-                  ctx.nowMs(),
-                );
-                if (verdict === 'already_completed') {
-                  return {
-                    kind: 'succeeded',
-                    statusCode: 200,
-                    data: {
-                      ...(fresh.task.raw ?? { id: resolvedServerId }),
-                      alreadyCompleted: true,
-                    },
-                    etag: fresh.task.etag,
-                  };
-                }
-                if (verdict === 'ambiguous_past_window') {
-                  return {
-                    kind: 'conflict',
-                    statusCode: 412,
-                    code: TASK_QUEUE_ERROR_CODES.RECURRING_COMPLETION_AMBIGUOUS,
-                    message:
-                      'Recurring task changed more than 24 hours after moving to Done offline; review before retrying so it does not advance twice.',
-                    currentEtag: fresh.task.etag,
-                  };
+              if (isDoneMove) {
+                if (payload.forceCompleteConfirmed === true) {
+                  if (fresh.task.completedAt !== null) {
+                    return {
+                      kind: 'succeeded',
+                      statusCode: 200,
+                      data: {
+                        ...(fresh.task.raw ?? { id: resolvedServerId }),
+                        alreadyCompleted: true,
+                      },
+                      etag: fresh.task.etag,
+                    };
+                  }
+                } else {
+                  const verdict = evaluateCompletionOn412(
+                    fresh.task,
+                    payload,
+                    ctx.record.createdAt,
+                    ctx.nowMs(),
+                    { attemptCount: ctx.record.attemptCount + attempt },
+                  );
+                  if (verdict === 'already_completed') {
+                    return {
+                      kind: 'succeeded',
+                      statusCode: 200,
+                      data: {
+                        ...(fresh.task.raw ?? { id: resolvedServerId }),
+                        alreadyCompleted: true,
+                      },
+                      etag: fresh.task.etag,
+                    };
+                  }
+                  if (verdict === 'ambiguous_past_window') {
+                    return {
+                      kind: 'conflict',
+                      statusCode: 412,
+                      code: TASK_QUEUE_ERROR_CODES.RECURRING_COMPLETION_AMBIGUOUS,
+                      message:
+                        'Recurring task changed after moving to Done offline; review before retrying so it does not advance twice.',
+                      currentEtag: fresh.task.etag,
+                    };
+                  }
                 }
               }
               if (attempt < MAX_CONFLICT_RETRIES && fresh.task.etag) {
@@ -2607,6 +2942,13 @@ export async function enqueueTaskDescriptionUpdate(
   if (typeof input.description !== 'string') {
     throw new Error('enqueueTaskDescriptionUpdate requires a string description.');
   }
+  const hasIfMatch = Boolean(input.ifMatch?.trim());
+  const hasBaseDescription = typeof input.baseDescription === 'string';
+  if (!hasIfMatch && !hasBaseDescription) {
+    throw new Error(
+      'enqueueTaskDescriptionUpdate requires either ifMatch or baseDescription so concurrent prose edits can never be silently overwritten (ADR-0036).',
+    );
+  }
   const target = await resolveCanonicalTaskQueueTarget(stagingStore, {
     localTaskId: input.localTaskId,
     serverTaskId: input.serverTaskId,
@@ -2641,7 +2983,9 @@ export interface ReloadLatestTaskDescriptionResult {
 /**
  * Resolves a Task Markdown `description` `412` conflict via **Reload latest**
  * (ADR-0036): discards the conflicting pending change, deletes the persisted
- * `task_description_conflicts` row, and returns the latest server prose/ETag.
+ * `task_description_conflicts` row, and returns the conflict snapshot's captured
+ * `serverDescription`/`serverEtag`. Callers should also invalidate/refetch the
+ * Task query so the UI reflects any newer server edits made after detection.
  */
 export async function resolveTaskDescriptionConflictReloadLatest(
   engine: PendingChangesEngine,
@@ -2669,16 +3013,16 @@ export async function resolveTaskDescriptionConflictReloadLatest(
 export interface OverwriteTaskDescriptionConflictOptions {
   /** Optional merged/edited prose overriding the conflicted localDescription. */
   readonly description?: string;
-  /** Optional newer ETag overriding the snapshot's serverEtag. */
-  readonly serverEtag?: string | null;
+  /** Optional newer non-empty ETag overriding the snapshot's serverEtag. */
+  readonly serverEtag?: string;
 }
 
 /**
  * Resolves a Task Markdown `description` `412` conflict via **Overwrite**
- * (ADR-0036): retries the pending change against the fresh server ETag with
- * `forceOverwrite: true` and removes the resolved `task_description_conflicts`
- * row from `durable.db` (if a newer concurrent edit causes another 412, replay
- * persists a fresh conflict snapshot).
+ * (ADR-0036): removes the old `task_description_conflicts` row BEFORE retrying
+ * (so a fast subsequent `412` never has its newly persisted snapshot deleted)
+ * and retries the pending change anchored to the reviewed `serverEtag` and
+ * `serverDescription` so any unreviewed third edit raises a fresh conflict.
  */
 export async function resolveTaskDescriptionConflictOverwrite(
   engine: PendingChangesEngine,
@@ -2709,10 +3053,21 @@ export async function resolveTaskDescriptionConflictOverwrite(
 
   const rawPayload = existing.payload as Record<string, unknown>;
   const nextDescription = options?.description ?? snapshot.localDescription;
-  const targetEtag =
+  const rawTargetEtag =
     options?.serverEtag !== undefined ? options.serverEtag : snapshot.serverEtag;
+  const targetEtag = typeof rawTargetEtag === 'string' ? rawTargetEtag.trim() : '';
+  if (!targetEtag) {
+    throw new Error(
+      'resolveTaskDescriptionConflictOverwrite requires a non-empty serverEtag matching the reviewed server version.',
+    );
+  }
 
-  const updated = await engine.retryItem(pendingChangeId, {
+  // Delete the old conflict row BEFORE calling retryItem so a fast concurrent
+  // drain that immediately hits a new 412 (e.g. v3) never has its fresh snapshot
+  // clobbered by a trailing delete.
+  await stagingStore.deleteTaskDescriptionConflictByPendingChangeId(pendingChangeId);
+
+  return engine.retryItem(pendingChangeId, {
     ifMatch: targetEtag,
     payload: {
       ...rawPayload,
@@ -2724,8 +3079,6 @@ export async function resolveTaskDescriptionConflictOverwrite(
       forceOverwrite: true,
     },
   });
-  await stagingStore.deleteTaskDescriptionConflictByPendingChangeId(pendingChangeId);
-  return updated;
 }
 
 export interface CopyTaskDescriptionConflictResult {
@@ -2776,6 +3129,14 @@ export async function enqueueTaskComplete(
   stagingStore: DurableWave2StagingStore,
   input: EnqueueTaskCompleteInput,
 ): Promise<PendingChangeRecord> {
+  if (
+    'forceCompleteConfirmed' in input &&
+    (input as { readonly forceCompleteConfirmed?: unknown }).forceCompleteConfirmed === true
+  ) {
+    throw new Error(
+      'forceCompleteConfirmed cannot be set at enqueue time; call resolveTaskRecurringCompletionForceComplete after reviewing the conflict.',
+    );
+  }
   const target = await resolveCanonicalTaskQueueTarget(stagingStore, {
     localTaskId: input.localTaskId,
     serverTaskId: input.serverTaskId,
@@ -2872,6 +3233,14 @@ export async function enqueueTaskMove(
   stagingStore: DurableWave2StagingStore,
   input: EnqueueTaskMoveInput,
 ): Promise<PendingChangeRecord> {
+  if (
+    'forceCompleteConfirmed' in input &&
+    (input as { readonly forceCompleteConfirmed?: unknown }).forceCompleteConfirmed === true
+  ) {
+    throw new Error(
+      'forceCompleteConfirmed cannot be set at enqueue time; call resolveTaskRecurringCompletionForceComplete after reviewing the conflict.',
+    );
+  }
   const target = await resolveCanonicalTaskQueueTarget(stagingStore, {
     localTaskId: input.localTaskId,
     serverTaskId: input.serverTaskId,
@@ -3055,13 +3424,38 @@ export async function enqueueTaskDelete(
   if (target.link && !target.link.serverId && !target.link.createDispatched) {
     const snap = await engine.refreshSnapshot();
     const localItems = snap.items.filter((row) => row.itemKey === target.itemKey);
-    for (const item of localItems) {
-      await stagingStore.deleteTaskDescriptionConflictByPendingChangeId(item.id);
-      await engine.discardItem(item.id);
+    const hasInFlight = localItems.some((row) => row.status === 'in_flight');
+    const freshLink = await stagingStore.getEntityLink('task', target.link.localId);
+
+    // Never take the local pre-dispatch shortcut while the create row is in_flight
+    // (or once createDispatched/serverId flipped) — queue a real server delete instead.
+    if (freshLink && !freshLink.serverId && !freshLink.createDispatched && !hasInFlight) {
+      for (const item of localItems) {
+        await stagingStore.deleteTaskDescriptionConflictByPendingChangeId(item.id);
+        await engine.discardItem(item.id);
+      }
+      // Re-verify after discarding in case a concurrent worker dispatched right before abort.
+      const postDiscardLink = await stagingStore.getEntityLink('task', target.link.localId);
+      if (!postDiscardLink || (!postDiscardLink.serverId && !postDiscardLink.createDispatched)) {
+        await stagingStore.deleteTaskDescriptionConflict(target.link.localId);
+        await stagingStore.deleteEntityLink('task', target.link.localId);
+        return null;
+      }
+      // Concurrent dispatch occurred: fall through to enqueue a real server DELETE!
+      return engine.enqueue<TaskDeletePayload>({
+        itemKey: target.itemKey,
+        entityType: 'task',
+        entityId: target.canonicalKeyId,
+        action: TASK_PENDING_ACTIONS.TASK_DELETE,
+        ifMatch: input.ifMatch ?? null,
+        payload: {
+          localTaskId: postDiscardLink.localId,
+          ...(postDiscardLink.serverId ? { serverTaskId: postDiscardLink.serverId } : {}),
+        },
+        displayLabel: input.displayLabel ?? 'Delete task',
+        onAfterDurableCommit: input.onAfterDurableCommit,
+      });
     }
-    await stagingStore.deleteTaskDescriptionConflict(target.link.localId);
-    await stagingStore.deleteEntityLink('task', target.link.localId);
-    return null;
   }
 
   return engine.enqueue<TaskDeletePayload>({
@@ -3116,4 +3510,50 @@ export async function resolveTaskSyncIssueSaveAsNew(
   await stagingStore.deleteTaskDescriptionConflictByPendingChangeId(pendingChangeId);
   await engine.discardItem(pendingChangeId);
   return created;
+}
+
+export interface ForceCompleteRecurringTaskOptions {
+  /** Optional fresh server ETag to attach via If-Match on retry. */
+  readonly serverEtag?: string | null;
+}
+
+/**
+ * Resolves a `task_recurring_completion_ambiguous` conflict after the User
+ * explicitly confirms completing the current occurrence of a recurring Task
+ * (works for both `tasks.task.complete` and `tasks.task.move` into Done).
+ */
+export async function resolveTaskRecurringCompletionForceComplete(
+  engine: PendingChangesEngine,
+  pendingChangeId: string,
+  options?: ForceCompleteRecurringTaskOptions,
+): Promise<PendingChangeRecord | null> {
+  let existing = engine.getSnapshot().items.find((row) => row.id === pendingChangeId);
+  if (!existing) {
+    const refreshed = await engine.refreshSnapshot();
+    existing = refreshed.items.find((row) => row.id === pendingChangeId);
+  }
+  if (!existing) {
+    throw new Error(`Pending change "${pendingChangeId}" not found.`);
+  }
+  if (
+    existing.action !== TASK_PENDING_ACTIONS.TASK_COMPLETE &&
+    existing.action !== TASK_PENDING_ACTIONS.TASK_MOVE
+  ) {
+    throw new Error(
+      `Pending change "${pendingChangeId}" has action "${existing.action}", expected "${TASK_PENDING_ACTIONS.TASK_COMPLETE}" or "${TASK_PENDING_ACTIONS.TASK_MOVE}".`,
+    );
+  }
+  const rawPayload = existing.payload as Record<string, unknown>;
+  if (existing.action === TASK_PENDING_ACTIONS.TASK_MOVE && rawPayload.movesIntoDone !== true) {
+    throw new Error(
+      `Pending change "${pendingChangeId}" is a move that does not target Done and cannot use force-complete resolution.`,
+    );
+  }
+  return engine.retryItem(pendingChangeId, {
+    ifMatch: options?.serverEtag ?? null,
+    payload: {
+      ...rawPayload,
+      forceCompleteConfirmed: true,
+    },
+  });
 }
