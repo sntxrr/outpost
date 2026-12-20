@@ -459,7 +459,6 @@ describe('Wave 2 Calendar Pending Changes integration against live outpost + out
     });
     const registry = createPendingChangesRegistry();
     registerCalendarReplayRules(registry, {
-      durableStore: storage.durable,
       stagingStore,
       getCapabilities: () => [MOBILE_CAPABILITIES.CALENDAR_RESPONSE_IDEMPOTENCY],
     });
@@ -530,8 +529,9 @@ describe('Wave 2 Calendar Pending Changes integration against live outpost + out
         description: 'Initial notes',
       },
     });
-    await enqueueCalendarEventPatch(engine, {
+    await enqueueCalendarEventPatch(engine, stagingStore, {
       localEventId: createdQueue.localEventId,
+      isRecurring: false,
       patch: { location: 'Suite 400' },
     });
 
@@ -574,9 +574,10 @@ describe('Wave 2 Calendar Pending Changes integration against live outpost + out
     const etagAfterDesktop = requireData(desktopPatch).etag;
     assert.notEqual(etagAfterDesktop, staleEtag);
 
-    await enqueueCalendarEventPatch(engine, {
+    await enqueueCalendarEventPatch(engine, stagingStore, {
       serverEventId: serverEventId!,
       ifMatch: staleEtag,
+      isRecurring: false,
       patch: { summary: 'Dentist (moved title offline)' },
     });
     const afterLww = await engine.flush();
@@ -606,10 +607,11 @@ describe('Wave 2 Calendar Pending Changes integration against live outpost + out
     });
     assert.equal(delRes.response.status, 204);
 
-    await enqueueCalendarEventDelete(engine, {
+    await enqueueCalendarEventDelete(engine, stagingStore, {
       localEventId: 'local_evt_int_1',
       serverEventId: serverEventId!,
       ifMatch: docAfterLww.etag,
+      isRecurring: false,
     });
     const afterDelete404 = await engine.flush();
     assert.equal(afterDelete404.counts.total, 0);
@@ -620,9 +622,10 @@ describe('Wave 2 Calendar Pending Changes integration against live outpost + out
     );
 
     // 4. PATCH on a deleted event routes to Sync issues (failed) WITHOUT blocking a second event create.
-    await enqueueCalendarEventPatch(engine, {
+    await enqueueCalendarEventPatch(engine, stagingStore, {
       serverEventId: serverEventId!,
       ifMatch: docAfterLww.etag,
+      isRecurring: false,
       patch: { summary: 'Edit on already-deleted event' },
     });
     await enqueueCalendarEventCreate(engine, stagingStore, {
@@ -745,7 +748,6 @@ describe('Wave 2 Calendar Pending Changes integration against live outpost + out
     let activeCapabilities: string[] = [MOBILE_CAPABILITIES.MOBILE_OAUTH];
     const registry = createPendingChangesRegistry();
     registerCalendarReplayRules(registry, {
-      durableStore: storage.durable,
       stagingStore,
       getCapabilities: () => activeCapabilities,
     });
@@ -806,10 +808,11 @@ describe('Wave 2 Calendar Pending Changes integration against live outpost + out
     );
     await assert.rejects(
       () =>
-        enqueueCalendarEventResponse(engine, {
+        enqueueCalendarEventResponse(engine, stagingStore, {
           serverEventId: eventId,
           status: 'accepted',
           ifMatch: staleEtag,
+          isRecurring: false,
           capabilities: activeCapabilities,
         }),
       (err: unknown) =>
@@ -817,10 +820,11 @@ describe('Wave 2 Calendar Pending Changes integration against live outpost + out
         err.notice === 'Needs Outpost server 1.1.0 or later',
     );
 
-    const rsvpRecord = await enqueueCalendarEventResponse(engine, {
+    const rsvpRecord = await enqueueCalendarEventResponse(engine, stagingStore, {
       serverEventId: eventId,
       status: 'accepted',
       ifMatch: staleEtag,
+      isRecurring: false,
     });
 
     await engine.start();
@@ -945,7 +949,6 @@ describe('Wave 2 Calendar Pending Changes integration against live outpost + out
     let appState: ForegroundAppState = 'background';
     const registry = createPendingChangesRegistry();
     registerCalendarReplayRules(registry, {
-      durableStore: storage.durable,
       stagingStore,
       getCapabilities: () => [MOBILE_CAPABILITIES.CALENDAR_RESPONSE_IDEMPOTENCY],
       getAppState: () => appState,
@@ -961,10 +964,12 @@ describe('Wave 2 Calendar Pending Changes integration against live outpost + out
     t.after(() => engine.stop());
 
     // 1. Offline edit with notify_attendees (external guest).
-    const guestEdit = await enqueueCalendarEventPatch(engine, {
+    const guestEdit = await enqueueCalendarEventPatch(engine, stagingStore, {
       serverEventId: seededEvent.id,
       ifMatch: seededEvent.etag,
+      isRecurring: false,
       patch: { location: 'Room 9' },
+      hasExternalAttendees: true,
       notifyAttendees: true,
       sendInvitationsFrom: identity.id,
       sendInvitationsTo: ['bob@external.example'],

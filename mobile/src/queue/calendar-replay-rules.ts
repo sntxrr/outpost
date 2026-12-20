@@ -7,8 +7,11 @@ import {
   type CapabilitySource,
 } from '../auth/capabilities';
 import type { ForegroundAppState } from '../core/contracts';
-import type { DurableStore, PendingChangeRecord } from '../storage/durable-db';
-import type { DurableWave2StagingStore } from '../storage/durable-wave2-staging';
+import type { PendingChangeRecord } from '../storage/durable-db';
+import type {
+  DurableWave2StagingStore,
+  PendingWave2EntityLink,
+} from '../storage/durable-wave2-staging';
 import type { PendingChangesEngine } from './engine';
 import { classifyHttpReplayResponse } from './registry';
 import type {
@@ -135,23 +138,39 @@ export interface CalendarEventCreateFieldsPayload {
   readonly icalendar?: string;
 }
 
-export interface CalendarAttendeeNotificationFields {
+export interface CalendarAttendeeNotificationEnqueueFields {
   /**
-   * Set `true` when this offline create/edit/delete would email external guests
-   * (either via a local Sending Identity or a synced Calendar provider).
-   * Any queued mutation with `notifyAttendees: true` (or `sendInvitationsFrom`)
-   * is held strictly in `waiting_user` until explicitly confirmed while the app
-   * is in the foreground (ADR-0036).
+   * Whether this offline create/edit/delete intends to email external guests.
+   *
+   * Fail-closed policy (ADR-0036):
+   * - Setting `notifyAttendees: true` or `sendInvitationsFrom` ALWAYS holds in
+   *   `waiting_user` until explicitly confirmed in the foreground.
+   * - When attendees are present (non-empty create `attendees`, a patch setting
+   *   `attendees`, or `hasExternalAttendees: true`), omitting `notifyAttendees`
+   *   ALSO holds in `waiting_user` unless `notifyAttendees: false` is explicitly
+   *   passed on a **local** calendar.
+   * - On a synced calendar (`isSyncedCalendar: true`), the remote provider emails
+   *   attendees automatically on save, so attendee-bearing mutations ALWAYS hold
+   *   for foreground confirmation and cannot be resolved via "save without notifying".
    */
   readonly notifyAttendees?: boolean;
+  /** True when the target event being edited or deleted has external attendees. */
+  readonly hasExternalAttendees?: boolean;
+  /** True when the target Calendar is synced (CalDAV/Google/iCloud) and emails guests server-side. */
+  readonly isSyncedCalendar?: boolean;
   /** Optional local Sending Identity (`sid_...`) passed as `send_invitations_from`. */
   readonly sendInvitationsFrom?: string;
   /** Optional explicit attendee subset passed as repeated `send_invitations_to`. */
   readonly sendInvitationsTo?: readonly string[];
+}
+
+export interface CalendarAttendeeNotificationFields
+  extends CalendarAttendeeNotificationEnqueueFields {
   /**
    * Explicit user confirmation captured while the app is in the foreground.
-   * Required alongside `getAppState() === 'foreground'` before replaying any
-   * attendee-notifying mutation.
+   * May ONLY be set by `confirmForegroundAttendeeNotification` (never at offline
+   * enqueue time). Required alongside `getAppState() === 'foreground'` before
+   * replaying any attendee-notifying mutation.
    */
   readonly foregroundNotifyConfirmed?: boolean;
 }
@@ -184,7 +203,7 @@ export interface CalendarEventPatchPayload extends CalendarAttendeeNotificationF
   readonly serverEventId?: string;
   /** Strictly the field delta changed offline (never full-object overwrite). */
   readonly patch: CalendarEventPatchFieldsPayload;
-  /** Must be false or omitted; recurring event edits stay online-only. */
+  /** Must be false; recurring event edits stay online-only. */
   readonly isRecurring?: false;
 }
 
@@ -194,7 +213,7 @@ export interface CalendarEventDeletePayload extends CalendarAttendeeNotification
   readonly localEventId?: string;
   readonly serverEventId?: string;
   readonly followingTasksAction?: CalendarFollowingTasksAction;
-  /** Must be false or omitted; recurring event deletes stay online-only. */
+  /** Must be false; recurring event deletes stay online-only. */
   readonly isRecurring?: false;
 }
 
@@ -204,12 +223,11 @@ export interface CalendarEventRespondPayload {
   readonly localEventId?: string;
   readonly serverEventId?: string;
   readonly status: CalendarEventResponseStatus;
-  /** Must be false or omitted; recurring event RSVPs stay online-only. */
+  /** Must be false; recurring event RSVPs stay online-only. */
   readonly isRecurring?: false;
 }
 
 export interface CalendarReplayRulesDeps {
-  readonly durableStore: DurableStore;
   readonly stagingStore: DurableWave2StagingStore;
   readonly getCapabilities: () => CapabilitySource;
   /**
@@ -271,15 +289,59 @@ function hasRecurringGuardViolation(payload: unknown, fields?: unknown): boolean
   return false;
 }
 
-function hasAttendeeNotificationIntent(payload: CalendarAttendeeNotificationFields): boolean {
-  return Boolean(payload.notifyAttendees) || Boolean(payload.sendInvitationsFrom?.trim());
+function hasNonEmptyAttendees(attendees: readonly string[] | null | undefined): boolean {
+  return Array.isArray(attendees) && attendees.some((entry) => typeof entry === 'string' && entry.trim().length > 0);
+}
+
+function createHasAttendees(payload: CalendarEventCreatePayload): boolean {
+  return Boolean(payload.hasExternalAttendees) || hasNonEmptyAttendees(payload.event?.attendees);
+}
+
+function patchTouchesOrHasAttendees(payload: CalendarEventPatchPayload): boolean {
+  if (payload.hasExternalAttendees) {
+    return true;
+  }
+  const patch = payload.patch;
+  if (!patch || typeof patch !== 'object') {
+    return false;
+  }
+  // Modifying attendees (including clearing them to cancel invites) can email guests.
+  return 'attendees' in patch && patch.attendees !== undefined;
+}
+
+function deleteHasAttendees(payload: CalendarEventDeletePayload): boolean {
+  return Boolean(payload.hasExternalAttendees);
+}
+
+/**
+ * Fail-closed check determining whether an offline Calendar create/edit/delete
+ * may notify external attendees and therefore requires explicit foreground
+ * confirmation (ADR-0036).
+ */
+function requiresAttendeeForegroundConfirmation(
+  payload: CalendarAttendeeNotificationFields,
+  hasAttendees: boolean,
+): boolean {
+  if (payload.notifyAttendees === true || Boolean(payload.sendInvitationsFrom?.trim())) {
+    return true;
+  }
+  if (!hasAttendees) {
+    return false;
+  }
+  // Synced calendar providers notify attendees server-side even without send_invitations_from.
+  if (payload.isSyncedCalendar === true) {
+    return true;
+  }
+  // Fail closed on local calendars unless the caller explicitly opted out with notifyAttendees: false.
+  return payload.notifyAttendees !== false;
 }
 
 function checkForegroundAttendeeHold(
   payload: CalendarAttendeeNotificationFields,
+  hasAttendees: boolean,
   getAppState: () => ForegroundAppState,
 ): PendingReplayOutcome | null {
-  if (!hasAttendeeNotificationIntent(payload)) {
+  if (!requiresAttendeeForegroundConfirmation(payload, hasAttendees)) {
     return null;
   }
   if (!payload.foregroundNotifyConfirmed || getAppState() !== 'foreground') {
@@ -293,16 +355,34 @@ function checkForegroundAttendeeHold(
   return null;
 }
 
+function assertNotPreconfirmedAtEnqueue(input: unknown): void {
+  if (
+    input &&
+    typeof input === 'object' &&
+    'foregroundNotifyConfirmed' in input &&
+    (input as { readonly foregroundNotifyConfirmed?: unknown }).foregroundNotifyConfirmed === true
+  ) {
+    throw new Error(
+      'foregroundNotifyConfirmed cannot be set at enqueue time; call confirmForegroundAttendeeNotification while Outpost is in the foreground.',
+    );
+  }
+}
+
 function appendCalendarQueryParams(
   basePath: string,
   options: {
     readonly notify?: CalendarAttendeeNotificationFields;
+    readonly hasAttendees?: boolean;
     readonly followingTasksAction?: CalendarFollowingTasksAction;
   } = {},
 ): string {
   const params = new URLSearchParams();
   const notify = options.notify;
-  if (notify && hasAttendeeNotificationIntent(notify) && notify.foregroundNotifyConfirmed) {
+  if (
+    notify &&
+    requiresAttendeeForegroundConfirmation(notify, Boolean(options.hasAttendees)) &&
+    notify.foregroundNotifyConfirmed
+  ) {
     const fromId = notify.sendInvitationsFrom?.trim();
     if (fromId) {
       params.set('send_invitations_from', fromId);
@@ -420,8 +500,8 @@ async function fetchFreshCalendarEvent(
  * - Single-event RSVP (`POST /api/v1/calendar/events/{id}/response` with UUID `Idempotency-Key`,
  *   capability-gated on `calendar_response_idempotency`; on `412`, re-reads the event and retries
  *   with the new ETag and the **same** `Idempotency-Key`)
- * - Strict foreground-only `waiting_user` hold on any offline mutation with `notify_attendees`
- *   (external guests) so reconnect never silently emails attendees
+ * - Strict fail-closed foreground-only `waiting_user` hold on any offline mutation that would
+ *   notify external attendees so reconnect never silently emails attendees
  * - Online-only guard rejecting recurring edits, recurring RSVPs, and counter-proposals
  */
 export function registerCalendarReplayRules(
@@ -460,7 +540,8 @@ export function registerCalendarReplayRules(
           };
         }
 
-        const hold = checkForegroundAttendeeHold(payload, getAppState);
+        const hasAttendees = createHasAttendees(payload);
+        const hold = checkForegroundAttendeeHold(payload, hasAttendees, getAppState);
         if (hold) {
           return hold;
         }
@@ -485,6 +566,7 @@ export function registerCalendarReplayRules(
 
         const pathWithQuery = appendCalendarQueryParams('/api/v1/calendar/events', {
           notify: payload,
+          hasAttendees,
         });
         const response = await ctx.sendRequest(pathWithQuery, {
           method: 'POST',
@@ -550,7 +632,8 @@ export function registerCalendarReplayRules(
           };
         }
 
-        const hold = checkForegroundAttendeeHold(payload, getAppState);
+        const hasAttendees = patchTouchesOrHasAttendees(payload);
+        const hold = checkForegroundAttendeeHold(payload, hasAttendees, getAppState);
         if (hold) {
           return hold;
         }
@@ -576,7 +659,9 @@ export function registerCalendarReplayRules(
 
         let effectiveEtag: string | null =
           ctx.record.ifMatch?.trim() || (link?.etagTrusted ? link.etag : null) || null;
-        if (!effectiveEtag) {
+        // If `isRecurring` was not explicitly confirmed as `false` at enqueue time,
+        // verify non-recurring against the live server before mutating even when ETag is present.
+        if (!effectiveEtag || payload.isRecurring !== false) {
           const fresh = await fetchFreshCalendarEvent(
             ctx,
             stagingStore,
@@ -586,14 +671,14 @@ export function registerCalendarReplayRules(
           if (fresh.kind === 'failed') {
             return fresh.outcome;
           }
-          if (fresh.kind === 'ok') {
+          if (fresh.kind === 'ok' && !effectiveEtag) {
             effectiveEtag = fresh.etag;
           }
         }
 
         const pathWithQuery = appendCalendarQueryParams(
           `/api/v1/calendar/events/${encodeURIComponent(resolvedServerId)}`,
-          { notify: payload },
+          { notify: payload, hasAttendees },
         );
 
         let lastOutcome: PendingReplayOutcome = {
@@ -604,7 +689,7 @@ export function registerCalendarReplayRules(
         };
 
         for (let attempt = 0; attempt <= MAX_LWW_CONFLICT_RETRIES; attempt += 1) {
-          const recheckHold = checkForegroundAttendeeHold(payload, getAppState);
+          const recheckHold = checkForegroundAttendeeHold(payload, hasAttendees, getAppState);
           if (recheckHold) {
             return recheckHold;
           }
@@ -688,7 +773,8 @@ export function registerCalendarReplayRules(
           };
         }
 
-        const hold = checkForegroundAttendeeHold(payload, getAppState);
+        const hasAttendees = deleteHasAttendees(payload);
+        const hold = checkForegroundAttendeeHold(payload, hasAttendees, getAppState);
         if (hold) {
           return hold;
         }
@@ -723,7 +809,7 @@ export function registerCalendarReplayRules(
 
         let effectiveEtag: string | null =
           ctx.record.ifMatch?.trim() || (link?.etagTrusted ? link.etag : null) || null;
-        if (!effectiveEtag) {
+        if (!effectiveEtag || payload.isRecurring !== false) {
           const fresh = await fetchFreshCalendarEvent(
             ctx,
             stagingStore,
@@ -744,13 +830,16 @@ export function registerCalendarReplayRules(
           if (fresh.kind === 'failed') {
             return fresh.outcome;
           }
-          effectiveEtag = fresh.etag;
+          if (!effectiveEtag) {
+            effectiveEtag = fresh.etag;
+          }
         }
 
         const pathWithQuery = appendCalendarQueryParams(
           `/api/v1/calendar/events/${encodeURIComponent(resolvedServerId)}`,
           {
             notify: payload,
+            hasAttendees,
             followingTasksAction: payload.followingTasksAction,
           },
         );
@@ -763,7 +852,7 @@ export function registerCalendarReplayRules(
         };
 
         for (let attempt = 0; attempt <= MAX_LWW_CONFLICT_RETRIES; attempt += 1) {
-          const recheckHold = checkForegroundAttendeeHold(payload, getAppState);
+          const recheckHold = checkForegroundAttendeeHold(payload, hasAttendees, getAppState);
           if (recheckHold) {
             return recheckHold;
           }
@@ -898,7 +987,7 @@ export function registerCalendarReplayRules(
 
         let effectiveEtag: string | null =
           ctx.record.ifMatch?.trim() || (link?.etagTrusted ? link.etag : null) || null;
-        if (!effectiveEtag) {
+        if (!effectiveEtag || payload.isRecurring !== false) {
           const fresh = await fetchFreshCalendarEvent(
             ctx,
             stagingStore,
@@ -908,7 +997,7 @@ export function registerCalendarReplayRules(
           if (fresh.kind === 'failed') {
             return fresh.outcome;
           }
-          if (fresh.kind === 'ok') {
+          if (fresh.kind === 'ok' && !effectiveEtag) {
             effectiveEtag = fresh.etag;
           }
         }
@@ -983,7 +1072,69 @@ export function registerCalendarReplayRules(
   };
 }
 
-export interface EnqueueCalendarEventCreateInput extends CalendarAttendeeNotificationFields {
+interface ResolvedCalendarQueueTarget {
+  readonly canonicalKeyId: string;
+  readonly itemKey: string;
+  readonly localEventId?: string;
+  readonly serverEventId?: string;
+  readonly link: PendingWave2EntityLink | null;
+}
+
+/**
+ * Resolves the canonical per-event FIFO lane so mutations keyed by `serverEventId`
+ * after an offline create serialize on the exact same `calendar_event:${link.localId}`
+ * lane as pre-create edits.
+ */
+async function resolveCanonicalEventQueueTarget(
+  stagingStore: DurableWave2StagingStore,
+  ids: { readonly localEventId?: string; readonly serverEventId?: string },
+): Promise<ResolvedCalendarQueueTarget> {
+  const rawLocalId = ids.localEventId?.trim() || undefined;
+  const rawServerId = ids.serverEventId?.trim() || undefined;
+  if (!rawLocalId && !rawServerId) {
+    throw new Error('Calendar event operation requires either localEventId or serverEventId.');
+  }
+
+  let link: PendingWave2EntityLink | null = null;
+  if (rawLocalId) {
+    link = await stagingStore.getEntityLink('calendar_event', rawLocalId);
+  }
+  if (!link && rawServerId) {
+    link = await stagingStore.getEntityLinkByServerId('calendar_event', rawServerId);
+  }
+
+  const canonicalLocalId = rawLocalId ?? link?.localId;
+  const canonicalServerId = rawServerId ?? link?.serverId ?? undefined;
+  const canonicalKeyId = canonicalLocalId ?? canonicalServerId!;
+  return {
+    canonicalKeyId,
+    itemKey: `calendar_event:${canonicalKeyId}`,
+    ...(canonicalLocalId ? { localEventId: canonicalLocalId } : {}),
+    ...(canonicalServerId ? { serverEventId: canonicalServerId } : {}),
+    link,
+  };
+}
+
+function buildAttendeeEnqueueFields(
+  input: CalendarAttendeeNotificationEnqueueFields,
+): CalendarAttendeeNotificationEnqueueFields {
+  return {
+    ...(input.notifyAttendees !== undefined ? { notifyAttendees: input.notifyAttendees } : {}),
+    ...(input.hasExternalAttendees !== undefined
+      ? { hasExternalAttendees: input.hasExternalAttendees }
+      : {}),
+    ...(input.isSyncedCalendar !== undefined ? { isSyncedCalendar: input.isSyncedCalendar } : {}),
+    ...(input.sendInvitationsFrom?.trim()
+      ? { sendInvitationsFrom: input.sendInvitationsFrom.trim() }
+      : {}),
+    ...(input.sendInvitationsTo !== undefined
+      ? { sendInvitationsTo: [...input.sendInvitationsTo] }
+      : {}),
+  };
+}
+
+export interface EnqueueCalendarEventCreateInput
+  extends CalendarAttendeeNotificationEnqueueFields {
   readonly localEventId?: string;
   readonly idempotencyKey?: string;
   readonly event: CalendarEventCreateFieldsPayload;
@@ -1004,6 +1155,7 @@ export async function enqueueCalendarEventCreate(
   stagingStore: DurableWave2StagingStore,
   input: EnqueueCalendarEventCreateInput,
 ): Promise<EnqueueCalendarEventCreateResult> {
+  assertNotPreconfirmedAtEnqueue(input);
   if (hasRecurringGuardViolation(input, input.event)) {
     throw new OnlineOnlyCalendarActionError(
       'calendar.event.create_recurring',
@@ -1034,16 +1186,7 @@ export async function enqueueCalendarEventCreate(
       localEventId,
       event: input.event,
       isRecurring: false,
-      ...(input.notifyAttendees !== undefined ? { notifyAttendees: input.notifyAttendees } : {}),
-      ...(input.sendInvitationsFrom?.trim()
-        ? { sendInvitationsFrom: input.sendInvitationsFrom.trim() }
-        : {}),
-      ...(input.sendInvitationsTo !== undefined
-        ? { sendInvitationsTo: [...input.sendInvitationsTo] }
-        : {}),
-      ...(input.foregroundNotifyConfirmed !== undefined
-        ? { foregroundNotifyConfirmed: input.foregroundNotifyConfirmed }
-        : {}),
+      ...buildAttendeeEnqueueFields(input),
     },
     displayLabel:
       input.displayLabel ??
@@ -1059,112 +1202,119 @@ export async function enqueueCalendarEventCreate(
   };
 }
 
-export interface EnqueueCalendarEventPatchInput extends CalendarAttendeeNotificationFields {
+export interface EnqueueCalendarEventPatchInput
+  extends CalendarAttendeeNotificationEnqueueFields {
   readonly localEventId?: string;
   readonly serverEventId?: string;
   readonly ifMatch?: string | null;
   readonly patch: CalendarEventPatchFieldsPayload;
-  readonly isRecurring?: false;
+  /** Caller MUST explicitly verify and pass `isRecurring: false` before queueing offline. */
+  readonly isRecurring: boolean;
   readonly displayLabel?: string | null;
   readonly onAfterDurableCommit?: (record: PendingChangeRecord) => void | Promise<void>;
 }
 
 export async function enqueueCalendarEventPatch(
   engine: PendingChangesEngine,
+  stagingStore: DurableWave2StagingStore,
   input: EnqueueCalendarEventPatchInput,
 ): Promise<PendingChangeRecord> {
-  if (hasRecurringGuardViolation(input, input.patch)) {
+  assertNotPreconfirmedAtEnqueue(input);
+  if (input.isRecurring !== false || hasRecurringGuardViolation(input, input.patch)) {
     throw new OnlineOnlyCalendarActionError(
       'calendar.event.patch_recurring',
-      'Recurring Calendar event edits are online-only and cannot be queued offline.',
+      'Recurring Calendar event edits are online-only and cannot be queued offline (pass isRecurring: false for verified single events).',
     );
   }
   const sanitizedPatch = sanitizeFieldDeltaPatch(input.patch);
   if (!sanitizedPatch) {
     throw new Error('enqueueCalendarEventPatch requires at least one changed field.');
   }
-  const localEventId = input.localEventId?.trim();
-  const serverEventId = input.serverEventId?.trim();
-  const keyId = localEventId || serverEventId;
-  if (!keyId) {
-    throw new Error('enqueueCalendarEventPatch requires either localEventId or serverEventId.');
-  }
+
+  const target = await resolveCanonicalEventQueueTarget(stagingStore, {
+    localEventId: input.localEventId,
+    serverEventId: input.serverEventId,
+  });
 
   return engine.enqueue<CalendarEventPatchPayload>({
-    itemKey: `calendar_event:${keyId}`,
+    itemKey: target.itemKey,
     entityType: 'calendar_event',
-    entityId: keyId,
+    entityId: target.canonicalKeyId,
     action: CALENDAR_PENDING_ACTIONS.EVENT_PATCH,
     ifMatch: input.ifMatch ?? null,
     payload: {
-      ...(localEventId ? { localEventId } : {}),
-      ...(serverEventId ? { serverEventId } : {}),
+      ...(target.localEventId ? { localEventId: target.localEventId } : {}),
+      ...(target.serverEventId ? { serverEventId: target.serverEventId } : {}),
       patch: sanitizedPatch as CalendarEventPatchFieldsPayload,
       isRecurring: false,
-      ...(input.notifyAttendees !== undefined ? { notifyAttendees: input.notifyAttendees } : {}),
-      ...(input.sendInvitationsFrom?.trim()
-        ? { sendInvitationsFrom: input.sendInvitationsFrom.trim() }
-        : {}),
-      ...(input.sendInvitationsTo !== undefined
-        ? { sendInvitationsTo: [...input.sendInvitationsTo] }
-        : {}),
-      ...(input.foregroundNotifyConfirmed !== undefined
-        ? { foregroundNotifyConfirmed: input.foregroundNotifyConfirmed }
-        : {}),
+      ...buildAttendeeEnqueueFields(input),
     },
     displayLabel: input.displayLabel ?? 'Update event',
     onAfterDurableCommit: input.onAfterDurableCommit,
   });
 }
 
-export interface EnqueueCalendarEventDeleteInput extends CalendarAttendeeNotificationFields {
+export interface EnqueueCalendarEventDeleteInput
+  extends CalendarAttendeeNotificationEnqueueFields {
   readonly localEventId?: string;
   readonly serverEventId?: string;
   readonly ifMatch?: string | null;
   readonly followingTasksAction?: CalendarFollowingTasksAction;
-  readonly isRecurring?: false;
+  /** Caller MUST explicitly verify and pass `isRecurring: false` before queueing offline. */
+  readonly isRecurring: boolean;
   readonly displayLabel?: string | null;
   readonly onAfterDurableCommit?: (record: PendingChangeRecord) => void | Promise<void>;
 }
 
+/**
+ * Enqueues a single non-recurring Calendar event delete.
+ *
+ * If the target is an offline-created event whose `POST` was never dispatched
+ * (`createDispatched === false` and `serverId === null`), immediately cancels
+ * and discards its queued local create + patches and removes its staging link
+ * locally — returning `null` so reconnect never creates, emails, and deletes
+ * an event the User already deleted offline.
+ */
 export async function enqueueCalendarEventDelete(
   engine: PendingChangesEngine,
+  stagingStore: DurableWave2StagingStore,
   input: EnqueueCalendarEventDeleteInput,
-): Promise<PendingChangeRecord> {
-  if (hasRecurringGuardViolation(input)) {
+): Promise<PendingChangeRecord | null> {
+  assertNotPreconfirmedAtEnqueue(input);
+  if (input.isRecurring !== false || hasRecurringGuardViolation(input)) {
     throw new OnlineOnlyCalendarActionError(
       'calendar.event.delete_recurring',
-      'Recurring Calendar event deletes are online-only and cannot be queued offline.',
+      'Recurring Calendar event deletes are online-only and cannot be queued offline (pass isRecurring: false for verified single events).',
     );
   }
-  const localEventId = input.localEventId?.trim();
-  const serverEventId = input.serverEventId?.trim();
-  const keyId = localEventId || serverEventId;
-  if (!keyId) {
-    throw new Error('enqueueCalendarEventDelete requires either localEventId or serverEventId.');
+
+  const target = await resolveCanonicalEventQueueTarget(stagingStore, {
+    localEventId: input.localEventId,
+    serverEventId: input.serverEventId,
+  });
+
+  if (target.link && !target.link.serverId && !target.link.createDispatched) {
+    const snap = await engine.refreshSnapshot();
+    const localItems = snap.items.filter((row) => row.itemKey === target.itemKey);
+    for (const item of localItems) {
+      await engine.discardItem(item.id);
+    }
+    await stagingStore.deleteEntityLink('calendar_event', target.link.localId);
+    return null;
   }
 
   return engine.enqueue<CalendarEventDeletePayload>({
-    itemKey: `calendar_event:${keyId}`,
+    itemKey: target.itemKey,
     entityType: 'calendar_event',
-    entityId: keyId,
+    entityId: target.canonicalKeyId,
     action: CALENDAR_PENDING_ACTIONS.EVENT_DELETE,
     ifMatch: input.ifMatch ?? null,
     payload: {
-      ...(localEventId ? { localEventId } : {}),
-      ...(serverEventId ? { serverEventId } : {}),
+      ...(target.localEventId ? { localEventId: target.localEventId } : {}),
+      ...(target.serverEventId ? { serverEventId: target.serverEventId } : {}),
       ...(input.followingTasksAction ? { followingTasksAction: input.followingTasksAction } : {}),
       isRecurring: false,
-      ...(input.notifyAttendees !== undefined ? { notifyAttendees: input.notifyAttendees } : {}),
-      ...(input.sendInvitationsFrom?.trim()
-        ? { sendInvitationsFrom: input.sendInvitationsFrom.trim() }
-        : {}),
-      ...(input.sendInvitationsTo !== undefined
-        ? { sendInvitationsTo: [...input.sendInvitationsTo] }
-        : {}),
-      ...(input.foregroundNotifyConfirmed !== undefined
-        ? { foregroundNotifyConfirmed: input.foregroundNotifyConfirmed }
-        : {}),
+      ...buildAttendeeEnqueueFields(input),
     },
     displayLabel: input.displayLabel ?? 'Delete event',
     onAfterDurableCommit: input.onAfterDurableCommit,
@@ -1176,7 +1326,8 @@ export interface EnqueueCalendarEventResponseInput {
   readonly serverEventId?: string;
   readonly status: CalendarEventResponseStatus;
   readonly ifMatch?: string | null;
-  readonly isRecurring?: false;
+  /** Caller MUST explicitly verify and pass `isRecurring: false` before queueing offline. */
+  readonly isRecurring: boolean;
   /**
    * Optional server capability set; when supplied and `calendar_response_idempotency`
    * is absent, throws `CalendarResponseCapabilityRequiredError` with
@@ -1190,12 +1341,13 @@ export interface EnqueueCalendarEventResponseInput {
 
 export async function enqueueCalendarEventResponse(
   engine: PendingChangesEngine,
+  stagingStore: DurableWave2StagingStore,
   input: EnqueueCalendarEventResponseInput,
 ): Promise<PendingChangeRecord> {
-  if (hasRecurringGuardViolation(input)) {
+  if (input.isRecurring !== false || hasRecurringGuardViolation(input)) {
     throw new OnlineOnlyCalendarActionError(
       'calendar.event.respond_recurring',
-      'Recurring Calendar invitation replies are online-only and cannot be queued offline.',
+      'Recurring Calendar invitation replies are online-only and cannot be queued offline (pass isRecurring: false for verified single events).',
     );
   }
   if (input.capabilities !== undefined) {
@@ -1207,22 +1359,21 @@ export async function enqueueCalendarEventResponse(
       throw new CalendarResponseCapabilityRequiredError(notice);
     }
   }
-  const localEventId = input.localEventId?.trim();
-  const serverEventId = input.serverEventId?.trim();
-  const keyId = localEventId || serverEventId;
-  if (!keyId) {
-    throw new Error('enqueueCalendarEventResponse requires either localEventId or serverEventId.');
-  }
+
+  const target = await resolveCanonicalEventQueueTarget(stagingStore, {
+    localEventId: input.localEventId,
+    serverEventId: input.serverEventId,
+  });
 
   return engine.enqueue<CalendarEventRespondPayload>({
-    itemKey: `calendar_event:${keyId}`,
+    itemKey: target.itemKey,
     entityType: 'calendar_event',
-    entityId: keyId,
+    entityId: target.canonicalKeyId,
     action: CALENDAR_PENDING_ACTIONS.EVENT_RESPOND,
     ifMatch: input.ifMatch ?? null,
     payload: {
-      ...(localEventId ? { localEventId } : {}),
-      ...(serverEventId ? { serverEventId } : {}),
+      ...(target.localEventId ? { localEventId: target.localEventId } : {}),
+      ...(target.serverEventId ? { serverEventId: target.serverEventId } : {}),
       status: input.status,
       isRecurring: false,
     },
@@ -1291,19 +1442,30 @@ export async function confirmForegroundAttendeeNotification(
 }
 
 /**
- * Resolves a held `notify_attendees` Calendar mutation by clearing its
+ * Resolves a held `notify_attendees` local-Calendar mutation by clearing its
  * attendee-notification flags so the change saves without emailing guests.
+ *
+ * Refuses synced-calendar events (`isSyncedCalendar === true`) because the
+ * external provider automatically emails attendees on save regardless of
+ * `send_invitations_from` — callers must either confirm foreground notification
+ * or discard the queued change.
  */
 export async function confirmSaveWithoutNotifyingAttendees(
   engine: PendingChangesEngine,
   recordId: string,
 ): Promise<PendingChangeRecord | null> {
   const existing = requireAttendeeNotifyingCalendarItem(engine, recordId);
+  const rawPayload = existing.payload as Record<string, unknown>;
+  if (rawPayload.isSyncedCalendar === true) {
+    throw new Error(
+      'Cannot save a synced-calendar event without notifying attendees because the remote provider automatically emails guests. Confirm foreground notification or discard instead.',
+    );
+  }
   const {
     sendInvitationsFrom: _removedFrom,
     sendInvitationsTo: _removedTo,
     ...rest
-  } = existing.payload as Record<string, unknown>;
+  } = rawPayload;
   return engine.retryItem(recordId, {
     payload: {
       ...rest,

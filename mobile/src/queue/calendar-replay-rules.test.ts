@@ -139,7 +139,6 @@ describe('Wave 2 Calendar Pending Changes replay rules (#1113)', () => {
 
     const registry = createPendingChangesRegistry();
     registerCalendarReplayRules(registry, {
-      durableStore,
       stagingStore,
       getCapabilities: () => capabilities,
       getAppState: () => appState,
@@ -178,7 +177,7 @@ describe('Wave 2 Calendar Pending Changes replay rules (#1113)', () => {
     await rm(tempDir, { recursive: true, force: true });
   });
 
-  it('enforces online-only guard for recurring edits, recurring RSVPs, and counter-proposals', async () => {
+  it('enforces online-only guard for recurring edits, recurring RSVPs, omitted isRecurring, and counter-proposals', async () => {
     for (const action of ONLINE_ONLY_CALENDAR_ACTIONS) {
       expect(isOnlineOnlyCalendarAction(action)).toBe(true);
       expect(() => assertCalendarActionQueueable(action)).toThrow(OnlineOnlyCalendarActionError);
@@ -209,52 +208,99 @@ describe('Wave 2 Calendar Pending Changes replay rules (#1113)', () => {
     ).rejects.toThrow(OnlineOnlyCalendarActionError);
 
     await expect(
-      enqueueCalendarEventPatch(engine, {
+      enqueueCalendarEventPatch(engine, stagingStore, {
         serverEventId: 'evt_rec_1',
-        // @ts-expect-error runtime guard rejects recurring edits
         isRecurring: true,
         patch: { summary: 'Moved' },
       }),
     ).rejects.toThrow(OnlineOnlyCalendarActionError);
 
+    // Omitting isRecurring at runtime MUST also be rejected on PATCH, DELETE, and RSVP.
     await expect(
-      enqueueCalendarEventDelete(engine, {
+      enqueueCalendarEventPatch(engine, stagingStore, {
+        serverEventId: 'evt_rec_unknown',
+        patch: { summary: 'Moved' },
+      } as unknown as Parameters<typeof enqueueCalendarEventPatch>[2]),
+    ).rejects.toThrow(OnlineOnlyCalendarActionError);
+
+    await expect(
+      enqueueCalendarEventDelete(engine, stagingStore, {
         serverEventId: 'evt_rec_1',
-        // @ts-expect-error runtime guard rejects recurring deletes
         isRecurring: true,
       }),
     ).rejects.toThrow(OnlineOnlyCalendarActionError);
 
     await expect(
-      enqueueCalendarEventResponse(engine, {
+      enqueueCalendarEventDelete(engine, stagingStore, {
+        serverEventId: 'evt_rec_unknown',
+      } as unknown as Parameters<typeof enqueueCalendarEventDelete>[2]),
+    ).rejects.toThrow(OnlineOnlyCalendarActionError);
+
+    await expect(
+      enqueueCalendarEventResponse(engine, stagingStore, {
         serverEventId: 'evt_rec_1',
         status: 'accepted',
-        // @ts-expect-error runtime guard rejects recurring RSVPs
         isRecurring: true,
       }),
     ).rejects.toThrow(OnlineOnlyCalendarActionError);
 
-    // Also guard at replay time if a persisted row carries recurring flags.
+    await expect(
+      enqueueCalendarEventResponse(engine, stagingStore, {
+        serverEventId: 'evt_rec_unknown',
+        status: 'accepted',
+      } as unknown as Parameters<typeof enqueueCalendarEventResponse>[2]),
+    ).rejects.toThrow(OnlineOnlyCalendarActionError);
+
+    // Replay-time guard:
+    // 1) Explicit isRecurring: true fails with zero HTTP requests.
+    // 2) Persisted row with ETag present but isRecurring omitted verifies via GET before
+    //    mutating so a recurring series can never be accidentally RSVP'd or edited!
+    responder = (req) => {
+      if (req.method === 'GET' && req.url.endsWith('/api/v1/calendar/events/evt_rec_unverified')) {
+        return jsonResponse(
+          { id: 'evt_rec_unverified', etag: '"rec-etag-1"', recurring: true },
+          200,
+          { ETag: '"rec-etag-1"' },
+        );
+      }
+      throw new Error(`Unexpected mutation on recurring event: ${req.method} ${req.url}`);
+    };
+
     await engine.enqueue({
       itemKey: 'calendar_event:evt_rec_persisted',
       entityType: 'calendar_event',
       entityId: 'evt_rec_persisted',
       action: CALENDAR_PENDING_ACTIONS.EVENT_RESPOND,
+      ifMatch: '"rec-etag-0"',
       payload: {
         serverEventId: 'evt_rec_persisted',
         status: 'accepted',
         isRecurring: true,
       } as unknown as CalendarEventRespondPayload,
     });
+    await engine.enqueue({
+      itemKey: 'calendar_event:evt_rec_unverified',
+      entityType: 'calendar_event',
+      entityId: 'evt_rec_unverified',
+      action: CALENDAR_PENDING_ACTIONS.EVENT_RESPOND,
+      ifMatch: '"rec-etag-1"',
+      payload: {
+        serverEventId: 'evt_rec_unverified',
+        status: 'accepted',
+      } as CalendarEventRespondPayload,
+    });
 
     await engine.start();
     const snap = await engine.flush();
-    expect(requests).toHaveLength(0);
-    expect(snap.counts.failed).toBe(1);
-    expect(snap.items[0]?.lastErrorCode).toBe(CALENDAR_QUEUE_ERROR_CODES.RECURRING_ONLINE_ONLY);
+    expect(snap.counts.failed).toBe(2);
+    expect(snap.items.every((i) => i.lastErrorCode === CALENDAR_QUEUE_ERROR_CODES.RECURRING_ONLINE_ONLY)).toBe(true);
+    // Only the verification GET ran; ZERO POST /response requests ever fired!
+    expect(requests.map((r) => `${r.method} ${new URL(r.url).pathname}`)).toEqual([
+      'GET /api/v1/calendar/events/evt_rec_unverified',
+    ]);
   });
 
-  it('creates a single event with Idempotency-Key, maps local->server ID durably, and chains a field-delta PATCH with fresh GET ETag after replayed create', async () => {
+  it('creates a single event with Idempotency-Key, maps local->server ID durably, chains field-delta PATCH with fresh GET ETag, and unifies post-create serverEventId edits onto the canonical local lane', async () => {
     let createCalls = 0;
     responder = (req) => {
       if (req.method === 'POST' && req.url.endsWith('/api/v1/calendar/events')) {
@@ -277,7 +323,6 @@ describe('Wave 2 Calendar Pending Changes replay rules (#1113)', () => {
         );
       }
       if (req.method === 'PATCH' && req.url.endsWith('/api/v1/calendar/events/evt_srv_42')) {
-        expect(req.headers.get('If-Match')).toBe('"evt_srv_42-v2"');
         return jsonResponse(
           { id: 'evt_srv_42', etag: '"evt_srv_42-v3"', recurring: false },
           200,
@@ -299,11 +344,13 @@ describe('Wave 2 Calendar Pending Changes replay rules (#1113)', () => {
     });
     expect(isValidUuid(created.record.idempotencyKey)).toBe(true);
 
-    // Chained offline field-delta PATCH against the same localEventId.
-    await enqueueCalendarEventPatch(engine, {
+    // Pre-create chained offline field-delta PATCH against localEventId.
+    const preCreatePatch = await enqueueCalendarEventPatch(engine, stagingStore, {
       localEventId: 'local_evt_chain_1',
+      isRecurring: false,
       patch: { location: 'Suite 400' },
     });
+    expect(preCreatePatch.itemKey).toBe('calendar_event:local_evt_chain_1');
 
     await engine.start();
     const afterDrop = await engine.flush();
@@ -326,6 +373,7 @@ describe('Wave 2 Calendar Pending Changes replay rules (#1113)', () => {
     // Both POST attempts used the exact same UUID Idempotency-Key.
     expect(requests[0]?.headers.get('Idempotency-Key')).toBe(created.record.idempotencyKey);
     expect(requests[1]?.headers.get('Idempotency-Key')).toBe(created.record.idempotencyKey);
+    expect(requests[3]?.headers.get('If-Match')).toBe('"evt_srv_42-v2"');
     // PATCH sent ONLY the changed field (field-delta).
     expect(requests[3]?.body).toEqual({ location: 'Suite 400' });
 
@@ -335,6 +383,21 @@ describe('Wave 2 Calendar Pending Changes replay rules (#1113)', () => {
       serverId: 'evt_srv_42',
       etag: '"evt_srv_42-v3"',
       etagTrusted: true,
+    });
+
+    // Post-create PATCH keyed ONLY by serverEventId MUST serialize onto the exact same
+    // canonical `calendar_event:local_evt_chain_1` lane (zero dual-lane races!).
+    await engine.stop();
+    const postCreatePatch = await enqueueCalendarEventPatch(engine, stagingStore, {
+      serverEventId: 'evt_srv_42',
+      isRecurring: false,
+      patch: { summary: 'Dentist updated by serverId' },
+    });
+    expect(postCreatePatch.itemKey).toBe(preCreatePatch.itemKey);
+    expect(postCreatePatch.entityId).toBe('local_evt_chain_1');
+    expect(postCreatePatch.payload).toMatchObject({
+      localEventId: 'local_evt_chain_1',
+      serverEventId: 'evt_srv_42',
     });
   });
 
@@ -383,14 +446,16 @@ describe('Wave 2 Calendar Pending Changes replay rules (#1113)', () => {
       throw new Error(`Unexpected request: ${req.method} ${req.url}`);
     };
 
-    await enqueueCalendarEventPatch(engine, {
+    await enqueueCalendarEventPatch(engine, stagingStore, {
       serverEventId: 'evt_deleted',
       ifMatch: '"etag-del-1"',
+      isRecurring: false,
       patch: { summary: 'Edit on deleted event' },
     });
-    await enqueueCalendarEventPatch(engine, {
+    await enqueueCalendarEventPatch(engine, stagingStore, {
       serverEventId: 'evt_lww',
       ifMatch: '"etag-v1"',
+      isRecurring: false,
       patch: { summary: 'Offline title' },
     });
 
@@ -425,14 +490,16 @@ describe('Wave 2 Calendar Pending Changes replay rules (#1113)', () => {
       throw new Error(`Unexpected request: ${req.method} ${req.url}`);
     };
 
-    await enqueueCalendarEventDelete(engine, {
+    await enqueueCalendarEventDelete(engine, stagingStore, {
       serverEventId: 'evt_gone_404',
       ifMatch: '"etag-404"',
+      isRecurring: false,
       followingTasksAction: 'delete',
     });
-    await enqueueCalendarEventDelete(engine, {
+    await enqueueCalendarEventDelete(engine, stagingStore, {
       serverEventId: 'evt_gone_410',
       ifMatch: '"etag-410"',
+      isRecurring: false,
     });
 
     await engine.start();
@@ -440,6 +507,89 @@ describe('Wave 2 Calendar Pending Changes replay rules (#1113)', () => {
     expect(snap.counts.total).toBe(0);
     expect(snap.counts.failed).toBe(0);
     expect(snap.counts.stuck).toBe(0);
+  });
+
+  it('short-circuits deleting an offline-created event that was never dispatched (pending, waiting_user, or failed) without sending any HTTP requests or invite emails', async () => {
+    // Case A: Offline create + chained patch (pending, never dispatched) -> deleted offline.
+    const pendingCreate = await enqueueCalendarEventCreate(engine, stagingStore, {
+      localEventId: 'local_cancel_pending',
+      event: {
+        calendar_id: 'cal_1',
+        summary: 'Draft meeting',
+        start: '2026-12-26T10:00:00',
+        end: '2026-12-26T11:00:00',
+      },
+    });
+    await enqueueCalendarEventPatch(engine, stagingStore, {
+      localEventId: pendingCreate.localEventId,
+      isRecurring: false,
+      patch: { location: 'Room 2' },
+    });
+
+    const delPending = await enqueueCalendarEventDelete(engine, stagingStore, {
+      localEventId: pendingCreate.localEventId,
+      isRecurring: false,
+    });
+    expect(delPending).toBeNull();
+    expect(await durableStore.listPendingChangesForItem(pendingCreate.itemKey)).toEqual([]);
+    expect(await stagingStore.getEntityLink('calendar_event', pendingCreate.localEventId)).toBeNull();
+
+    // Case B: Offline attendee-notifying create held in `waiting_user` -> deleted offline.
+    const heldCreate = await enqueueCalendarEventCreate(engine, stagingStore, {
+      localEventId: 'local_cancel_waiting',
+      event: {
+        calendar_id: 'cal_1',
+        summary: 'Cancelled invite dinner',
+        start: '2026-12-27T19:00:00',
+        end: '2026-12-27T21:00:00',
+        attendees: ['guest@example.org'],
+      },
+      notifyAttendees: true,
+      sendInvitationsFrom: 'sid_alice_1',
+    });
+
+    await engine.start();
+    const heldSnap = await engine.flush();
+    expect(heldSnap.counts.waitingUser).toBe(1);
+    expect(requests).toHaveLength(0);
+
+    const delWaiting = await enqueueCalendarEventDelete(engine, stagingStore, {
+      localEventId: heldCreate.localEventId,
+      isRecurring: false,
+    });
+    expect(delWaiting).toBeNull();
+    expect(await durableStore.listPendingChangesForItem(heldCreate.itemKey)).toEqual([]);
+    expect(await stagingStore.getEntityLink('calendar_event', heldCreate.localEventId)).toBeNull();
+
+    // Case C: Offline create that failed before dispatch (`createDispatched === false`) -> deleted offline.
+    await engine.stop();
+    const failedCreate = await enqueueCalendarEventCreate(engine, stagingStore, {
+      localEventId: 'local_cancel_failed',
+      event: {
+        calendar_id: 'cal_1',
+        summary: 'Pre-dispatch failed event',
+        start: '2026-12-28T10:00:00',
+        end: '2026-12-28T11:00:00',
+      },
+    });
+    await durableStore.updatePendingChange(failedCreate.record.id, {
+      status: 'failed',
+      lastError: 'local pre-dispatch failure',
+      lastErrorCode: 'validation_failed',
+    });
+    await engine.start();
+
+    const delFailed = await enqueueCalendarEventDelete(engine, stagingStore, {
+      localEventId: failedCreate.localEventId,
+      isRecurring: false,
+    });
+    expect(delFailed).toBeNull();
+    expect(await durableStore.listPendingChangesForItem(failedCreate.itemKey)).toEqual([]);
+    expect(await stagingStore.getEntityLink('calendar_event', failedCreate.localEventId)).toBeNull();
+
+    const finalSnap = await engine.flush();
+    expect(finalSnap.counts.total).toBe(0);
+    expect(requests).toHaveLength(0);
   });
 
   it('gates single-event RSVP on calendar_response_idempotency with "Needs Outpost server 1.1.0 or later" and retries 412 after re-reading with new ETag and the SAME Idempotency-Key', async () => {
@@ -450,20 +600,22 @@ describe('Wave 2 Calendar Pending Changes replay rules (#1113)', () => {
       'Needs Outpost server 1.1.0 or later',
     );
     await expect(
-      enqueueCalendarEventResponse(engine, {
+      enqueueCalendarEventResponse(engine, stagingStore, {
         serverEventId: 'evt_inv_1',
         status: 'accepted',
         ifMatch: '"inv-v1"',
+        isRecurring: false,
         capabilities,
       }),
     ).rejects.toThrow(CalendarResponseCapabilityRequiredError);
 
     // If an RSVP was already queued and capabilities later lack calendar_response_idempotency,
     // replay holds in waiting_user with the exact version notice and sends ZERO requests.
-    const rsvpRecord = await enqueueCalendarEventResponse(engine, {
+    const rsvpRecord = await enqueueCalendarEventResponse(engine, stagingStore, {
       serverEventId: 'evt_inv_1',
       status: 'accepted',
       ifMatch: '"inv-v1"',
+      isRecurring: false,
     });
     expect(isValidUuid(rsvpRecord.idempotencyKey)).toBe(true);
 
@@ -545,17 +697,19 @@ describe('Wave 2 Calendar Pending Changes replay rules (#1113)', () => {
       throw new Error(`Unexpected request: ${req.method} ${req.url}`);
     };
 
-    const guestEdit = await enqueueCalendarEventPatch(engine, {
+    const guestEdit = await enqueueCalendarEventPatch(engine, stagingStore, {
       serverEventId: 'evt_guests',
       ifMatch: '"g-v1"',
+      isRecurring: false,
       patch: { summary: 'Updated with guests', location: 'Room 9' },
       notifyAttendees: true,
       sendInvitationsFrom: 'sid_alice_1',
       sendInvitationsTo: ['bob@example.org', 'cy@example.org'],
     });
-    await enqueueCalendarEventPatch(engine, {
+    await enqueueCalendarEventPatch(engine, stagingStore, {
       serverEventId: 'evt_private',
       ifMatch: '"p-v1"',
+      isRecurring: false,
       patch: { summary: 'Private edit' },
     });
 
@@ -613,7 +767,113 @@ describe('Wave 2 Calendar Pending Changes replay rules (#1113)', () => {
     ]);
   });
 
-  it('allows resolving a notify_attendees waiting_user hold by saving without notifying attendees', async () => {
+  it('fails closed when attendees are present without notifyAttendees, forbids pre-confirmation at enqueue, and refuses confirmSaveWithoutNotifyingAttendees on synced calendars', async () => {
+    // Disallow setting foregroundNotifyConfirmed: true directly at enqueue time (Nit 7).
+    await expect(
+      enqueueCalendarEventPatch(engine, stagingStore, {
+        serverEventId: 'evt_preconfirm',
+        ifMatch: '"e1"',
+        isRecurring: false,
+        patch: { location: 'Room 5' },
+        notifyAttendees: true,
+        foregroundNotifyConfirmed: true,
+      } as unknown as Parameters<typeof enqueueCalendarEventPatch>[2]),
+    ).rejects.toThrow(/foregroundNotifyConfirmed/i);
+
+    // 1. Create with non-empty attendees and OMITTED notifyAttendees -> MUST fail-closed into waiting_user!
+    const implicitAttendeeCreate = await enqueueCalendarEventCreate(engine, stagingStore, {
+      localEventId: 'local_fail_closed_create',
+      event: {
+        calendar_id: 'cal_local_1',
+        summary: 'Team lunch',
+        start: '2026-12-29T12:00:00',
+        end: '2026-12-29T13:00:00',
+        attendees: ['bob@example.org'],
+      },
+    });
+
+    // 2. Patch modifying attendees with OMITTED notifyAttendees -> MUST fail-closed into waiting_user!
+    const implicitAttendeePatch = await enqueueCalendarEventPatch(engine, stagingStore, {
+      serverEventId: 'evt_implicit_patch',
+      ifMatch: '"ip-v1"',
+      isRecurring: false,
+      patch: { attendees: ['carol@example.org'] },
+    });
+
+    // 3. Delete with hasExternalAttendees: true and OMITTED notifyAttendees -> MUST fail-closed!
+    const implicitAttendeeDelete = await enqueueCalendarEventDelete(engine, stagingStore, {
+      serverEventId: 'evt_implicit_delete',
+      ifMatch: '"id-v1"',
+      isRecurring: false,
+      hasExternalAttendees: true,
+    });
+
+    // 4. Synced calendar event with attendees even when notifyAttendees: false -> MUST still hold!
+    const syncedPatch = await enqueueCalendarEventPatch(engine, stagingStore, {
+      serverEventId: 'evt_synced_guests',
+      ifMatch: '"sg-v1"',
+      isRecurring: false,
+      patch: { location: 'New synced room' },
+      hasExternalAttendees: true,
+      isSyncedCalendar: true,
+      notifyAttendees: false,
+    });
+
+    // 5. Local calendar event with attendees and EXPLICIT notifyAttendees: false -> allowed without hold!
+    responder = (req) => {
+      if (req.method === 'POST' && req.url.endsWith('/api/v1/calendar/events')) {
+        return jsonResponse(
+          { id: 'evt_local_silent', etag: '"ls-v1"', recurring: false },
+          201,
+          { ETag: '"ls-v1"' },
+        );
+      }
+      if (req.method === 'PATCH' && req.url.endsWith('/api/v1/calendar/events/evt_synced_guests')) {
+        return jsonResponse({ id: 'evt_synced_guests', etag: '"sg-v2"' }, 200, { ETag: '"sg-v2"' });
+      }
+      throw new Error(`Unexpected request: ${req.method} ${req.url}`);
+    };
+
+    await enqueueCalendarEventCreate(engine, stagingStore, {
+      localEventId: 'local_explicit_silent_create',
+      event: {
+        calendar_id: 'cal_local_1',
+        summary: 'Local note with guest list (no email)',
+        start: '2026-12-29T15:00:00',
+        end: '2026-12-29T16:00:00',
+        attendees: ['bob@example.org'],
+      },
+      notifyAttendees: false,
+    });
+
+    await engine.start();
+    const snap = await engine.flush();
+
+    // Only the explicit-silent local create drained; all 4 fail-closed items held in waiting_user!
+    expect(requests.map((r) => `${r.method} ${new URL(r.url).pathname}`)).toEqual([
+      'POST /api/v1/calendar/events',
+    ]);
+    expect(snap.counts.waitingUser).toBe(4);
+    const heldIds = new Set(snap.items.map((i) => i.id));
+    expect(heldIds.has(implicitAttendeeCreate.record.id)).toBe(true);
+    expect(heldIds.has(implicitAttendeePatch.id)).toBe(true);
+    expect(heldIds.has(implicitAttendeeDelete!.id)).toBe(true);
+    expect(heldIds.has(syncedPatch.id)).toBe(true);
+
+    // Synced calendar event MUST reject confirmSaveWithoutNotifyingAttendees!
+    await expect(
+      confirmSaveWithoutNotifyingAttendees(engine, syncedPatch.id),
+    ).rejects.toThrow(/synced/i);
+
+    // Explicit foreground confirmation DOES allow the synced-calendar edit to flush.
+    await confirmForegroundAttendeeNotification(engine, syncedPatch.id, () => 'foreground');
+    const afterSyncedConfirm = await engine.flush();
+    expect(afterSyncedConfirm.counts.waitingUser).toBe(3);
+    expect(requests).toHaveLength(2);
+    expect(new URL(requests[1]!.url).pathname).toBe('/api/v1/calendar/events/evt_synced_guests');
+  });
+
+  it('allows resolving a local notify_attendees waiting_user hold by saving without notifying attendees', async () => {
     responder = (req) => {
       if (req.method === 'PATCH' && req.url.includes('/api/v1/calendar/events/evt_quiet')) {
         return jsonResponse({ id: 'evt_quiet', etag: '"q-v2"' }, 200, { ETag: '"q-v2"' });
@@ -621,10 +881,12 @@ describe('Wave 2 Calendar Pending Changes replay rules (#1113)', () => {
       throw new Error(`Unexpected request: ${req.method} ${req.url}`);
     };
 
-    const record = await enqueueCalendarEventPatch(engine, {
+    const record = await enqueueCalendarEventPatch(engine, stagingStore, {
       serverEventId: 'evt_quiet',
       ifMatch: '"q-v1"',
+      isRecurring: false,
       patch: { location: 'Quiet room' },
+      hasExternalAttendees: true,
       notifyAttendees: true,
       sendInvitationsFrom: 'sid_alice_1',
     });
@@ -643,7 +905,7 @@ describe('Wave 2 Calendar Pending Changes replay rules (#1113)', () => {
     expect(sentUrl.searchParams.get('send_invitations_from')).toBeNull();
     expect(sentUrl.searchParams.getAll('send_invitations_to')).toEqual([]);
 
-    // Also verify typed payload narrowing compiles cleanly for delete and patch shapes.
+    // Verify typed payload narrowing compiles cleanly for delete and patch shapes.
     const _deleteSample: CalendarEventDeletePayload = {
       serverEventId: 'evt_x',
       followingTasksAction: 'keep',
@@ -656,7 +918,7 @@ describe('Wave 2 Calendar Pending Changes replay rules (#1113)', () => {
     expect(_patchSample.patch.summary).toBe('x');
   });
 
-  it('re-reads on DELETE 412, handles local-only delete as clean no-op, and avoids duplicate POST when create link already has serverId', async () => {
+  it('re-reads on DELETE 412, handles dispatched-link local delete without serverId, and avoids duplicate POST when create link already has serverId', async () => {
     let deleteCount = 0;
     responder = (req) => {
       if (req.method === 'DELETE' && req.url.endsWith('/api/v1/calendar/events/evt_del_lww')) {
@@ -679,19 +941,25 @@ describe('Wave 2 Calendar Pending Changes replay rules (#1113)', () => {
     };
 
     // 1. Delete hitting 412 re-reads and succeeds cleanly.
-    await enqueueCalendarEventDelete(engine, {
+    await enqueueCalendarEventDelete(engine, stagingStore, {
       serverEventId: 'evt_del_lww',
       ifMatch: '"del-v1"',
+      isRecurring: false,
     });
 
-    // 2. Local-only event never created on server deletes cleanly with zero network calls.
+    // 2. Local link that had createDispatched: true but no serverId (uncertain dispatch)
+    // queues delete rather than silently discarding at enqueue, and if still uncreated at
+    // replay resolves cleanly.
     await stagingStore.upsertEntityLink({
       entityType: 'calendar_event',
-      localId: 'local_never_created',
+      localId: 'local_dispatched_no_server',
+      createDispatched: true,
     });
-    await enqueueCalendarEventDelete(engine, {
-      localEventId: 'local_never_created',
+    const queuedDel = await enqueueCalendarEventDelete(engine, stagingStore, {
+      localEventId: 'local_dispatched_no_server',
+      isRecurring: false,
     });
+    expect(queuedDel).not.toBeNull();
 
     // 3. Create whose durable link already has serverId (crash between link write and row delete)
     // short-circuits cleanly without sending a duplicate POST.
@@ -721,7 +989,7 @@ describe('Wave 2 Calendar Pending Changes replay rules (#1113)', () => {
       'DELETE /api/v1/calendar/events/evt_del_lww',
     ]);
     expect(
-      await stagingStore.getEntityLink('calendar_event', 'local_never_created'),
+      await stagingStore.getEntityLink('calendar_event', 'local_dispatched_no_server'),
     ).toBeNull();
   });
 
@@ -740,9 +1008,10 @@ describe('Wave 2 Calendar Pending Changes replay rules (#1113)', () => {
       throw new Error(`Unexpected request: ${req.method} ${req.url}`);
     };
 
-    await enqueueCalendarEventPatch(engine, {
+    await enqueueCalendarEventPatch(engine, stagingStore, {
       serverEventId: 'evt_became_rec',
       ifMatch: '"rec-v1"',
+      isRecurring: false,
       patch: { summary: 'Offline edit' },
     });
     const notifyCreate = await enqueueCalendarEventCreate(engine, stagingStore, {
@@ -756,9 +1025,10 @@ describe('Wave 2 Calendar Pending Changes replay rules (#1113)', () => {
       notifyAttendees: true,
       sendInvitationsFrom: 'sid_alice_1',
     });
-    const notifyDelete = await enqueueCalendarEventDelete(engine, {
+    const notifyDelete = await enqueueCalendarEventDelete(engine, stagingStore, {
       serverEventId: 'evt_cancel_guests',
       ifMatch: '"cg-v1"',
+      isRecurring: false,
       notifyAttendees: true,
       sendInvitationsFrom: 'sid_alice_1',
     });
@@ -774,7 +1044,7 @@ describe('Wave 2 Calendar Pending Changes replay rules (#1113)', () => {
     expect(byId.get(notifyCreate.record.id)?.lastErrorCode).toBe(
       CALENDAR_QUEUE_ERROR_CODES.ATTENDEE_NOTIFY_REQUIRES_FOREGROUND_CONFIRMATION,
     );
-    expect(byId.get(notifyDelete.id)?.lastErrorCode).toBe(
+    expect(byId.get(notifyDelete!.id)?.lastErrorCode).toBe(
       CALENDAR_QUEUE_ERROR_CODES.ATTENDEE_NOTIFY_REQUIRES_FOREGROUND_CONFIRMATION,
     );
   });

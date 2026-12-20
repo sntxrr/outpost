@@ -1813,7 +1813,6 @@ export function RootProviders({
         durableStore: storage.durable,
       });
       unregisterCalendarRules = registerCalendarReplayRules(queueRegistry, {
-        durableStore: storage.durable,
         stagingStore: wave2StagingStore,
         getCapabilities: () => {
           const authState = liveAuthStore.getState();

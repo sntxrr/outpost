@@ -47,6 +47,7 @@ export {
   getCalendarResponseCapabilityNotice,
   isOnlineOnlyCalendarAction,
   registerCalendarReplayRules,
+  type CalendarAttendeeNotificationEnqueueFields,
   type CalendarAttendeeNotificationFields,
   type CalendarEventAlarmOffsetPayload,
   type CalendarEventCreateFieldsPayload,

@@ -804,6 +804,19 @@ describe('Durable SQLite database and forward-only migrations (ADR-0036)', () =>
 
       expect(await wave2Staging.deleteTaskDescriptionConflict('tsk_srv_1')).toBe(true);
       expect(await wave2Staging.getTaskDescriptionConflict('tsk_srv_1')).toBeNull();
+
+      await wave2Staging.saveTaskDescriptionConflict({
+        taskId: 'tsk_srv_2',
+        pendingChangeId: 'chg_tsk_desc_2',
+        baseEtag: '"tsk-2-v1"',
+        serverEtag: '"tsk-2-v2"',
+        localDescription: 'Local v2',
+        serverDescription: 'Server v2',
+      });
+      expect(
+        await wave2Staging.deleteTaskDescriptionConflictByPendingChangeId('chg_tsk_desc_2'),
+      ).toBe(true);
+      expect(await wave2Staging.getTaskDescriptionConflict('tsk_srv_2')).toBeNull();
       expect(await wave2Staging.deleteEntityLink('calendar_event', 'local_evt_1')).toBe(true);
       expect(await wave2Staging.getEntityLink('calendar_event', 'local_evt_1')).toBeNull();
     } finally {
