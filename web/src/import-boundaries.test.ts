@@ -428,9 +428,14 @@ describe('static runtime import boundaries', () => {
   });
 
   it('enforces explicit boundary rules for shared packages/* imports', () => {
-    const allowedWebSharedPackages = new Set(['@outpost/api-client', '@outpost/mail-composer-core']);
+    const allowedWebSharedPackages = new Set([
+      '@outpost/api-client',
+      '@outpost/mail-composer-core',
+      '@outpost/tasks-quick-add',
+    ]);
     const allowedApiClientExternalDeps = new Set(['openapi-fetch', '@tanstack/react-query']);
     const allowedMailComposerCoreExternalDeps = new Set(['@tiptap/core', '@tiptap/pm', '@tiptap/starter-kit']);
+    const allowedTasksQuickAddExternalDeps = new Set<string>();
 
     const walkSourceFiles = (dir: string): string[] => {
       const files: string[] = [];
@@ -543,5 +548,30 @@ describe('static runtime import boundaries', () => {
       }
     }
     expect(mailComposerCoreViolations).toEqual([]);
+
+    const tasksQuickAddSrcRoot = resolve(srcRoot, '../../packages/tasks-quick-add/src');
+    const tasksQuickAddFiles = walkSourceFiles(tasksQuickAddSrcRoot);
+    expect(tasksQuickAddFiles.length).toBeGreaterThan(0);
+
+    const tasksQuickAddViolations: string[] = [];
+    for (const file of tasksQuickAddFiles) {
+      const rel = relative(tasksQuickAddSrcRoot, file).replaceAll('\\', '/');
+      for (const spec of allModuleSpecifiers(file)) {
+        if (spec.startsWith('.')) {
+          const resolved = resolve(dirname(file), spec);
+          const relToPkg = relative(tasksQuickAddSrcRoot, resolved).replaceAll('\\', '/');
+          if (relToPkg.startsWith('..')) {
+            tasksQuickAddViolations.push(`${rel} -> ${spec} (escapes packages/tasks-quick-add/src)`);
+          }
+        } else {
+          const parts = spec.split('/');
+          const pkgName = spec.startsWith('@') && parts[1] ? `${parts[0]}/${parts[1]}` : parts[0]!;
+          if (!allowedTasksQuickAddExternalDeps.has(pkgName)) {
+            tasksQuickAddViolations.push(`${rel} -> ${spec} (external dep ${pkgName} is not allowlisted for packages/tasks-quick-add)`);
+          }
+        }
+      }
+    }
+    expect(tasksQuickAddViolations).toEqual([]);
   });
 });
