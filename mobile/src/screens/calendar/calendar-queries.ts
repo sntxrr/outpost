@@ -2,6 +2,7 @@ import {
   checkResponse,
   newIdempotencyKey,
   requireData,
+  type components,
   type OutpostApiClient,
 } from '@outpost/api-client';
 import {
@@ -24,6 +25,10 @@ import {
   type ServerPreferences,
 } from '@/calendar-primitives';
 import { useOptionalMobileRuntime } from '@/core';
+import {
+  lookupMailSenderPhotosBatch,
+  type SenderPhoto,
+} from '@/screens/email';
 import {
   buildStorageLayout,
   createExpoTextFileStore,
@@ -59,6 +64,11 @@ export const CALENDAR_QUERY_KEYS = {
   calendars: CALENDARS_QUERY_KEY,
   syncConnections: ['calendar', 'sync-connections'] as const,
   trash: ['calendar', 'trash'] as const,
+  eventDetail: (eventId: string, recurrenceId?: string | null) =>
+    ['calendar', 'event', eventId, recurrenceId ?? ''] as const,
+  attendeePhotos: (addressesKey: string) =>
+    ['calendar', 'attendee-photos', addressesKey] as const,
+  sendingIdentities: ['calendar', 'sending-identities'] as const,
   occurrences: (start: string, end: string, timezone: string) =>
     ['calendar', 'occurrences', start, end, timezone] as const,
   birthdaysRoot: ['calendar-birthdays'] as const,
@@ -68,6 +78,24 @@ export const CALENDAR_QUERY_KEYS = {
     ['tasks', 'calendar', from, to, timezone] as const,
   preferences: PREFERENCES_QUERY_KEY,
 } as const;
+
+export type CalendarEventDocument = components['schemas']['CalendarEventDocument'];
+export type CalendarAttendeeStatus = components['schemas']['AttendeeStatus'];
+export type CalendarCreateEventBody = components['schemas']['CreateCalendarEventInputBody'];
+export type CalendarEditEventBody = components['schemas']['EditCalendarEventRequest'];
+export type CalendarCounterEventBody = components['schemas']['CounterCalendarEventRequest'];
+export type CalendarRespondEventBody = components['schemas']['RespondToCalendarEventRequest'];
+export type CalendarEventEditScope = 'series' | 'occurrence' | 'following';
+export type CalendarEventResponseScope = 'series' | 'occurrence';
+export type CalendarFollowingTasksDeleteAction = 'keep' | 'delete';
+
+export interface CalendarSendingIdentity {
+  readonly id: string;
+  readonly accountId: string;
+  readonly email: string;
+  readonly displayName?: string;
+  readonly isPrimary: boolean;
+}
 
 /** Max days per `/api/v1/calendar/occurrences` request (API limit is 93). */
 const MAX_OCCURRENCE_CHUNK_DAYS = 90;
@@ -510,6 +538,314 @@ export async function deleteCalendarTrashItem(
 export async function emptyCalendarTrash(apiClient: OutpostApiClient): Promise<void> {
   const result = await apiClient.POST('/api/v1/calendar/trash/empty', {});
   requireData(result);
+}
+
+/** Fetches the full `CalendarEventDocument` (`GET /api/v1/calendar/events/{id}`). */
+export async function fetchCalendarEventDetail(
+  apiClient: OutpostApiClient,
+  eventId: string,
+  options?: { readonly recurrenceId?: string | null; readonly signal?: AbortSignal },
+): Promise<CalendarEventDocument> {
+  const result = await apiClient.GET('/api/v1/calendar/events/{id}', {
+    signal: options?.signal,
+    params: {
+      path: { id: eventId },
+      ...(options?.recurrenceId ? { query: { recurrence_id: options.recurrenceId } } : {}),
+    },
+  });
+  return requireData(result);
+}
+
+/** Creates a Calendar event online (`POST /api/v1/calendar/events`) with `Idempotency-Key`. */
+export async function createCalendarEvent(
+  apiClient: OutpostApiClient,
+  body: CalendarCreateEventBody,
+  options?: {
+    readonly idempotencyKey?: string;
+    readonly sendInvitationsFrom?: string;
+    readonly sendInvitationsTo?: readonly string[];
+  },
+): Promise<CalendarEventDocument> {
+  const result = await apiClient.POST('/api/v1/calendar/events', {
+    body,
+    params: {
+      header: {
+        'Idempotency-Key': options?.idempotencyKey ?? newIdempotencyKey(),
+      },
+      ...(options?.sendInvitationsFrom
+        ? {
+            query: {
+              send_invitations_from: options.sendInvitationsFrom,
+              ...(options.sendInvitationsTo && options.sendInvitationsTo.length > 0
+                ? { send_invitations_to: [...options.sendInvitationsTo] }
+                : {}),
+            },
+          }
+        : {}),
+    },
+  });
+  return requireData(result);
+}
+
+/** Edits a Calendar event online (`PATCH /api/v1/calendar/events/{id}`) with `If-Match`. */
+export async function editCalendarEvent(
+  apiClient: OutpostApiClient,
+  eventId: string,
+  body: CalendarEditEventBody,
+  options?: {
+    readonly ifMatch?: string | null;
+    readonly scope?: CalendarEventEditScope;
+    readonly recurrenceId?: string | null;
+    readonly sendInvitationsFrom?: string;
+    readonly sendInvitationsTo?: readonly string[];
+  },
+): Promise<CalendarEventDocument> {
+  const query: {
+    scope?: CalendarEventEditScope;
+    recurrence_id?: string;
+    send_invitations_from?: string;
+    send_invitations_to?: string[];
+  } = {};
+  if (options?.scope) query.scope = options.scope;
+  if (options?.recurrenceId && options.scope && options.scope !== 'series') {
+    query.recurrence_id = options.recurrenceId;
+  }
+  if (options?.sendInvitationsFrom) {
+    query.send_invitations_from = options.sendInvitationsFrom;
+    if (options.sendInvitationsTo && options.sendInvitationsTo.length > 0) {
+      query.send_invitations_to = [...options.sendInvitationsTo];
+    }
+  }
+  const result = await apiClient.PATCH('/api/v1/calendar/events/{id}', {
+    body,
+    params: {
+      path: { id: eventId },
+      header: options?.ifMatch ? { 'If-Match': options.ifMatch } : {},
+      ...(Object.keys(query).length > 0 ? { query } : {}),
+    },
+  });
+  return requireData(result);
+}
+
+/** Deletes a Calendar event online (`DELETE /api/v1/calendar/events/{id}`). */
+export async function deleteCalendarEvent(
+  apiClient: OutpostApiClient,
+  eventId: string,
+  options?: {
+    readonly ifMatch?: string | null;
+    readonly scope?: CalendarEventEditScope;
+    readonly recurrenceId?: string | null;
+    readonly followingTasksAction?: CalendarFollowingTasksDeleteAction;
+    readonly sendInvitationsFrom?: string;
+    readonly sendInvitationsTo?: readonly string[];
+  },
+): Promise<void> {
+  const query: {
+    scope?: CalendarEventEditScope;
+    recurrence_id?: string;
+    following_tasks_action?: CalendarFollowingTasksDeleteAction;
+    send_invitations_from?: string;
+    send_invitations_to?: string[];
+  } = {};
+  if (options?.scope) query.scope = options.scope;
+  if (options?.recurrenceId && options.scope && options.scope !== 'series') {
+    query.recurrence_id = options.recurrenceId;
+  }
+  if (options?.followingTasksAction) {
+    query.following_tasks_action = options.followingTasksAction;
+  }
+  if (options?.sendInvitationsFrom) {
+    query.send_invitations_from = options.sendInvitationsFrom;
+    if (options.sendInvitationsTo && options.sendInvitationsTo.length > 0) {
+      query.send_invitations_to = [...options.sendInvitationsTo];
+    }
+  }
+  const result = await apiClient.DELETE('/api/v1/calendar/events/{id}', {
+    params: {
+      path: { id: eventId },
+      header: options?.ifMatch ? { 'If-Match': options.ifMatch } : {},
+      ...(Object.keys(query).length > 0 ? { query } : {}),
+    },
+  });
+  checkResponse(result);
+}
+
+/** Answers a Calendar invitation online (`POST /api/v1/calendar/events/{id}/response`). */
+export async function respondToCalendarEvent(
+  apiClient: OutpostApiClient,
+  eventId: string,
+  body: CalendarRespondEventBody,
+  options?: {
+    readonly ifMatch?: string | null;
+    readonly idempotencyKey?: string;
+  },
+): Promise<CalendarEventDocument> {
+  const header: { 'If-Match'?: string; 'Idempotency-Key'?: string } = {};
+  if (options?.ifMatch) header['If-Match'] = options.ifMatch;
+  if (options?.idempotencyKey) header['Idempotency-Key'] = options.idempotencyKey;
+  const result = await apiClient.POST('/api/v1/calendar/events/{id}/response', {
+    body,
+    params: {
+      path: { id: eventId },
+      ...(Object.keys(header).length > 0 ? { header } : {}),
+    },
+  });
+  return requireData(result);
+}
+
+/** Proposes a new time for a Calendar invitation online (`POST /api/v1/calendar/events/{id}/counter`). */
+export async function counterCalendarEvent(
+  apiClient: OutpostApiClient,
+  eventId: string,
+  body: CalendarCounterEventBody,
+  options?: { readonly ifMatch?: string | null },
+): Promise<CalendarEventDocument> {
+  const result = await apiClient.POST('/api/v1/calendar/events/{id}/counter', {
+    body,
+    params: {
+      path: { id: eventId },
+      header: options?.ifMatch ? { 'If-Match': options.ifMatch } : {},
+    },
+  });
+  return requireData(result);
+}
+
+/**
+ * Looks up Contact photos for Calendar event organizer & attendees via Wave 1's
+ * `lookupMailSenderPhotosBatch` (`/api/v1/mail/sender-photos`).
+ */
+export async function fetchCalendarAttendeePhotos(
+  apiClient: OutpostApiClient,
+  addresses: readonly string[],
+  signal?: AbortSignal,
+): Promise<ReadonlyMap<string, SenderPhoto>> {
+  const seen = new Set<string>();
+  const batchItems: { readonly from: { readonly address: string }; readonly latestMessageId: string }[] = [];
+  for (const raw of addresses) {
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    const key = trimmed.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    batchItems.push({
+      from: { address: trimmed },
+      latestMessageId: '',
+    });
+  }
+  if (batchItems.length === 0) {
+    return new Map();
+  }
+  return lookupMailSenderPhotosBatch(apiClient, batchItems, signal);
+}
+
+function normalizeOrganizerEmailKey(email: string): string {
+  const trimmed = email.trim();
+  const at = trimmed.lastIndexOf('@') + 1;
+  return at > 0 ? trimmed.slice(0, at) + trimmed.slice(at).toLowerCase() : trimmed.toLowerCase();
+}
+
+/**
+ * Filters sendable Mail Identities for emailing Calendar invitations.
+ * When `organizer` is present on an existing event, only identities matching
+ * that organizer address are eligible (web parity with `useInvitationSenders`).
+ */
+export function filterSendingIdentitiesForOrganizer(
+  identities: readonly CalendarSendingIdentity[],
+  organizer?: string | null,
+): readonly CalendarSendingIdentity[] {
+  const trimmed = organizer?.trim();
+  if (!trimmed) {
+    return identities;
+  }
+  const targetKey = normalizeOrganizerEmailKey(trimmed);
+  return identities.filter(
+    (identity) => normalizeOrganizerEmailKey(identity.email) === targetKey,
+  );
+}
+
+/** Fetches active Mail Sending Identities capable of emailing Calendar invitations. */
+export async function fetchCalendarSendingIdentities(
+  apiClient: OutpostApiClient,
+  signal?: AbortSignal,
+): Promise<readonly CalendarSendingIdentity[]> {
+  try {
+    const [accountsRes, identitiesRes] = await Promise.all([
+      apiClient.GET('/api/v1/mail/accounts', { signal }),
+      apiClient.GET('/api/v1/mail/identities', { signal }),
+    ]);
+    const accounts = accountsRes.response.ok ? (accountsRes.data?.items ?? []) : [];
+    const identities = identitiesRes.response.ok ? (identitiesRes.data?.items ?? []) : [];
+    const sendableAccountIds = new Set(
+      accounts
+        .filter((acc) => acc.has_smtp && acc.state === 'ready')
+        .map((acc) => acc.id),
+    );
+    if (sendableAccountIds.size === 0) {
+      return [];
+    }
+    return identities
+      .filter((identity) => sendableAccountIds.has(identity.account_id))
+      .map((identity) => ({
+        id: identity.id,
+        accountId: identity.account_id,
+        email: identity.email,
+        displayName: identity.display_name,
+        isPrimary: Boolean(identity.is_primary),
+      }));
+  } catch {
+    return [];
+  }
+}
+
+export function useCalendarEventDetailQuery(
+  apiClient: OutpostApiClient | null,
+  eventId: string | null | undefined,
+  options?: { readonly recurrenceId?: string | null; readonly enabled?: boolean },
+): UseQueryResult<CalendarEventDocument, Error> {
+  const enabled = Boolean(apiClient && eventId) && (options?.enabled ?? true);
+  return useQuery({
+    queryKey: CALENDAR_QUERY_KEYS.eventDetail(eventId ?? '', options?.recurrenceId),
+    enabled,
+    queryFn: ({ signal }) =>
+      fetchCalendarEventDetail(apiClient!, eventId!, {
+        recurrenceId: options?.recurrenceId,
+        signal,
+      }),
+  });
+}
+
+export function useCalendarAttendeePhotosQuery(
+  apiClient: OutpostApiClient | null,
+  addresses: readonly string[],
+  enabled = true,
+): UseQueryResult<ReadonlyMap<string, SenderPhoto>, Error> {
+  const normalized = useMemo(() => {
+    const unique = Array.from(
+      new Set(
+        addresses
+          .map((addr) => addr.trim().toLowerCase())
+          .filter((addr) => addr.length > 0),
+      ),
+    ).sort();
+    return unique;
+  }, [addresses]);
+  const key = normalized.join('|');
+  return useQuery({
+    queryKey: CALENDAR_QUERY_KEYS.attendeePhotos(key),
+    enabled: Boolean(apiClient) && enabled && normalized.length > 0,
+    queryFn: ({ signal }) => fetchCalendarAttendeePhotos(apiClient!, normalized, signal),
+  });
+}
+
+export function useCalendarSendingIdentitiesQuery(
+  apiClient: OutpostApiClient | null,
+  enabled = true,
+): UseQueryResult<readonly CalendarSendingIdentity[], Error> {
+  return useQuery({
+    queryKey: CALENDAR_QUERY_KEYS.sendingIdentities,
+    enabled: Boolean(apiClient) && enabled,
+    queryFn: ({ signal }) => fetchCalendarSendingIdentities(apiClient!, signal),
+  });
 }
 
 export function useCalendarSyncConnectionsQuery(
