@@ -1166,7 +1166,7 @@ describe('Tasks Part 2 — Slice 4: TasksBulkBar (3-icon + ⋯ bulk bar with sha
     expect(screen.getByTestId('tasks-bulk-tag-picker')).toBeTruthy();
     await fireEvent.press(screen.getByTestId('tasks-bulk-tag-picker-option-release'));
     expect(onTag).toHaveBeenCalledWith(['release'], []);
-    await fireEvent.press(screen.getByTestId('tasks-bulk-tag-picker-close'));
+    await fireEvent.press(screen.getByTestId('tasks-bulk-tag-picker-backdrop'));
 
     // 3. Delete icon button requires two-step inline confirmation (N11): Cancel keeps bar intact, Confirm deletes.
     await fireEvent.press(screen.getByTestId('tasks-bulk-delete'));
@@ -1904,7 +1904,7 @@ describe('Tasks Part 2 — Slice 6: Full TasksScreen integration (tablet Board d
         }),
       );
     });
-    await fireEvent.press(screen.getByTestId('tasks-bulk-tag-picker-close'));
+    await fireEvent.press(screen.getByTestId('tasks-bulk-tag-picker-backdrop'));
     await fireEvent.press(screen.getByTestId('tasks-bulk-clear'));
     expect(screen.queryByTestId('tasks-bulk-bar')).toBeNull();
 
