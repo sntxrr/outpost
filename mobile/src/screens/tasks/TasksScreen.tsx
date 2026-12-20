@@ -8,21 +8,20 @@ import {
   Clock,
   Columns3,
   List,
+  MoreHorizontal,
   Sun,
   Undo2,
   X,
 } from 'lucide-react-native';
-import React, { memo, useCallback, useContext, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
-  FlatList,
   Modal,
   Pressable,
   SectionList,
   StyleSheet,
   Text,
   View,
-  type ListRenderItemInfo,
   type SectionListRenderItemInfo,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -61,14 +60,28 @@ import {
   useTheme,
 } from '@/theme';
 
-import { TaskListRow, type TaskListRowExtensionProps } from './TaskListRow';
+import {
+  TaskListRow,
+  type TaskDragEventPoint,
+  type TaskListRowExtensionProps,
+} from './TaskListRow';
 import { TasksArchiveView, TasksTrashView } from './TasksArchiveTrashView';
+import { TasksBoardView, type BoardTaskMoveEvent } from './TasksBoardView';
+import { TasksBulkBar } from './TasksBulkBar';
 import { TasksDrawerContent } from './TasksDrawerContent';
+import {
+  TasksQuickAddSheet,
+  type TasksQuickAddExpandDraft,
+} from './TasksQuickAddSheet';
+import { TasksStageDialogs, type StageDialogMode } from './TasksStageDialogs';
 import { TasksToolbar } from './TasksToolbar';
 import {
+  executeBulkTasks,
   executeEmptyTaskTrash,
+  executeStageReorder,
   executeTaskComplete,
   executeTaskDelete,
+  executeTaskMove,
   executeTaskPermanentDelete,
   executeTaskRestore,
   executeTaskShowNow,
@@ -78,6 +91,7 @@ import {
   executeUndoOfflineTaskDelete,
   useLocalToday,
   usePagedTasksQuery,
+  useQuickAddContactsQuery,
   useTaskCountsQuery,
   useTaskPreferencesQuery,
   useTaskStagesQuery,
@@ -95,6 +109,7 @@ import {
   isTaskEffectivelyDone,
   type TaskColumnResource,
   type TaskListSection,
+  type TaskPriority,
   type TaskResource,
   type TasksNavView,
   type TasksViewMode,
@@ -135,20 +150,22 @@ export interface TasksScreenProps {
   readonly timezone?: string;
   /** Initial navigation view (defaults to `'all'`). */
   readonly initialView?: TasksNavView;
-  /** Initial display mode on tablets (defaults to `'list'`). */
+  /** Initial display mode on tablets (defaults to `'board'`; phones always render `'list'`). */
   readonly initialDisplayMode?: TasksViewMode;
-  /** Extension seam for #1123: tablet Kanban Board renderer. */
+  /** Extension seam: optional custom tablet Kanban Board renderer override. */
   readonly renderBoardView?: (ctx: TasksBoardRenderContext) => React.ReactNode;
-  /** Extension seam for #1123: `+ New` quick-add sheet trigger. */
+  /** Optional custom `+ New` override; when omitted, opens `TasksQuickAddSheet`. */
   readonly onPressNewTask?: (context: {
     readonly view: TasksNavView;
     readonly stageId?: string;
   }) => void;
+  /** Extension seam for #1124: expand quick-add draft into the full Task sheet. */
+  readonly onExpandQuickAdd?: (draft: TasksQuickAddExpandDraft) => void;
   /** Extension seam for #1124: Task sheet open handler. */
   readonly onSelectTask?: (task: TaskResource) => void;
-  /** Extension seam for #1123: custom per-row gesture & multi-select props. */
+  /** Extension seam: custom per-row gesture & multi-select props. */
   readonly getRowExtensionProps?: (task: TaskResource) => Partial<TaskListRowExtensionProps>;
-  /** Optional bottom overlay slot (e.g. #1123 multi-select bulk bar). */
+  /** Optional bottom overlay slot rendered alongside/above the bulk bar. */
   readonly renderBottomOverlay?: () => React.ReactNode;
 }
 
@@ -182,186 +199,8 @@ const VIEW_TITLES: Readonly<Record<TasksNavView, string>> = {
   trash: 'Trash',
 };
 
-interface FallbackBoardStageColumnProps {
-  readonly stage: TaskColumnResource;
-  readonly tasks: readonly TaskResource[];
-  readonly today: string;
-  readonly dateTimePrefs: Partial<CalendarDateTimePreferences>;
-  readonly onSelectTask?: (task: TaskResource) => void;
-  readonly onToggleComplete: (task: TaskResource) => void;
-  readonly onSnoozeTask: (task: TaskResource) => void;
-  readonly onDeleteTask: (task: TaskResource) => void;
-}
-
-/**
- * Lightweight virtualized live Stage board preview rendered on tablets >=768pt
- * when the user switches to Board before #1123 supplies `renderBoardView`.
- * Uses nested `FlatList`s (zero eager `<ScrollView>` row maps).
- */
-const FallbackLiveBoardView = memo(function FallbackLiveBoardView({
-  stages,
-  tasks,
-  today,
-  dateTimePrefs,
-  onSelectTask,
-  onToggleComplete,
-  onSnoozeTask,
-  onDeleteTask,
-}: {
-  readonly stages: readonly TaskColumnResource[];
-  readonly tasks: readonly TaskResource[];
-  readonly today: string;
-  readonly dateTimePrefs: Partial<CalendarDateTimePreferences>;
-  readonly onSelectTask?: (task: TaskResource) => void;
-  readonly onToggleComplete: (task: TaskResource) => void;
-  readonly onSnoozeTask: (task: TaskResource) => void;
-  readonly onDeleteTask: (task: TaskResource) => void;
-}) {
-  const layout = useResponsiveLayout();
-  const { theme, surface } = useTheme();
-  const { colors, spacing, typography } = theme;
-  const effectiveSurface = layout.isPhone ? 'phone' : surface;
-
-  const tasksByStage = useMemo(() => {
-    const map = new Map<string, TaskResource[]>();
-    for (const stage of stages) {
-      map.set(stage.id, []);
-    }
-    for (const task of tasks) {
-      if (task.parent_id || task.deleted_at || task.archived_at) {
-        continue;
-      }
-      map.get(task.column_id)?.push(task);
-    }
-    return map;
-  }, [stages, tasks]);
-
-  const renderStageColumn = useCallback(
-    ({ item: stage }: ListRenderItemInfo<TaskColumnResource>) => {
-      const stageTasks = tasksByStage.get(stage.id) ?? [];
-      return (
-        <FallbackBoardStageColumn
-          stage={stage}
-          tasks={stageTasks}
-          today={today}
-          dateTimePrefs={dateTimePrefs}
-          onSelectTask={onSelectTask}
-          onToggleComplete={onToggleComplete}
-          onSnoozeTask={onSnoozeTask}
-          onDeleteTask={onDeleteTask}
-        />
-      );
-    },
-    [
-      dateTimePrefs,
-      onDeleteTask,
-      onSelectTask,
-      onSnoozeTask,
-      onToggleComplete,
-      tasksByStage,
-      today,
-    ],
-  );
-
-  return (
-    <FlatList<TaskColumnResource>
-      testID="tasks-board-view"
-      horizontal
-      data={stages}
-      keyExtractor={(stage) => stage.id}
-      renderItem={renderStageColumn}
-      showsHorizontalScrollIndicator={false}
-      contentContainerStyle={{
-        paddingHorizontal: effectiveSurface === 'inset' ? spacing.md : 0,
-        gap: effectiveSurface === 'inset' ? spacing.md : 0,
-      }}
-      ListEmptyComponent={
-        <View style={styles.emptyState}>
-          <Text style={[typography.secondary, { color: colors.textSecondary }]}>
-            No stages available yet.
-          </Text>
-        </View>
-      }
-    />
-  );
-});
-
-const FallbackBoardStageColumn = memo(function FallbackBoardStageColumn({
-  stage,
-  tasks,
-  today,
-  dateTimePrefs,
-  onSelectTask,
-  onToggleComplete,
-  onSnoozeTask,
-  onDeleteTask,
-}: FallbackBoardStageColumnProps) {
-  const layout = useResponsiveLayout();
-  const { theme, surface } = useTheme();
-  const { colors, radii, spacing, typography } = theme;
-  const effectiveSurface = layout.isPhone ? 'phone' : surface;
-
-  return (
-    <View
-      testID={`tasks-board-stage-${stage.id}`}
-      style={[
-        styles.boardColumn,
-        effectiveSurface === 'inset'
-          ? {
-              borderRadius: radii.sheet,
-              borderWidth: 1,
-              borderColor: colors.borderHairline,
-              backgroundColor: colors.bgSubtle,
-              marginVertical: spacing.sm,
-            }
-          : {
-              borderRightWidth: 1,
-              borderRightColor: colors.borderHairline,
-              backgroundColor: colors.bgCanvas,
-            },
-      ]}
-    >
-      <View
-        style={[
-          styles.boardColumnHeader,
-          { borderBottomColor: colors.borderHairline },
-        ]}
-      >
-        <Text
-          numberOfLines={1}
-          style={[typography.bodySemibold, { color: colors.textPrimary, flex: 1 }]}
-        >
-          {stage.name}
-        </Text>
-        <Text
-          testID={`tasks-board-stage-count-${stage.id}`}
-          style={[typography.monoSmall, styles.tabular, { color: colors.textMuted }]}
-        >
-          {tasks.length}
-        </Text>
-      </View>
-
-      <FlatList<TaskResource>
-        data={tasks}
-        keyExtractor={(t) => t.id}
-        renderItem={({ item, index }) => (
-          <TaskListRow
-            task={item}
-            today={today}
-            dateTimePrefs={dateTimePrefs}
-            isLast={index === tasks.length - 1}
-            swipeEnabled={false}
-            onSelect={onSelectTask}
-            onToggleComplete={onToggleComplete}
-            onSnooze={onSnoozeTask}
-            onDelete={onDeleteTask}
-          />
-        )}
-        contentContainerStyle={{ paddingBottom: spacing.xl }}
-      />
-    </View>
-  );
-});
+const LIST_DRAG_DEFAULT_ROW_HEIGHT = 72;
+const LIST_DRAG_DEFAULT_HEADER_HEIGHT = 38;
 
 function TasksScreenInner({
   apiClient: explicitApiClient,
@@ -373,9 +212,10 @@ function TasksScreenInner({
   now: explicitNow,
   timezone: explicitTimezone,
   initialView = 'all',
-  initialDisplayMode = 'list',
+  initialDisplayMode = 'board',
   renderBoardView,
   onPressNewTask,
+  onExpandQuickAdd,
   onSelectTask,
   getRowExtensionProps,
   renderBottomOverlay,
@@ -449,6 +289,24 @@ function TasksScreenInner({
     () => new Set(),
   );
   const [emptyTrashBusy, setEmptyTrashBusy] = useState(false);
+
+  // #1123 Part 2 state: multi-select, bulk ops, Stage management, Quick-Add, List drag
+  const [selectedTaskIds, setSelectedTaskIds] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
+  const [bulkBusy, setBulkBusy] = useState(false);
+  const [stageDialogMode, setStageDialogMode] = useState<StageDialogMode | null>(null);
+  const [quickAddState, setQuickAddState] = useState<{
+    readonly visible: boolean;
+    readonly stageId?: string;
+  }>({ visible: false });
+  const [liftedListTaskId, setLiftedListTaskId] = useState<string | null>(null);
+  const [listDropTarget, setListDropTarget] = useState<{
+    readonly taskId: string;
+    readonly edge: 'before' | 'after';
+  } | null>(null);
+  const listRowHeightsRef = useRef<Map<string, number>>(new Map());
+  const listSectionHeaderHeightsRef = useRef<Map<string, number>>(new Map());
 
   const runWithTaskPending = useCallback(
     async <T,>(taskId: string, fn: () => Promise<T>): Promise<T> => {
@@ -524,6 +382,10 @@ function TasksScreenInner({
   const stagesQuery = useTaskStagesQuery(apiClient, timezone, !isOffline);
   const countsQuery = useTaskCountsQuery(apiClient, timezone, !isOffline);
   const tagsQuery = useTaskTagsQuery(apiClient, !isOffline);
+  const quickAddContactsQuery = useQuickAddContactsQuery(
+    apiClient,
+    !isOffline && quickAddState.visible,
+  );
 
   const stages = useMemo<readonly TaskColumnResource[]>(
     () => stagesQuery.data ?? [],
@@ -964,6 +826,7 @@ function TasksScreenInner({
     (nextView: TasksNavView) => {
       setActiveView(nextView);
       setOpenSwipeRow(null);
+      setSelectedTaskIds(new Set());
       if (drawerMode === 'overlay') {
         setDrawerOpen(false);
       }
@@ -988,9 +851,519 @@ function TasksScreenInner({
     setDrawerOpen((prev) => !prev);
   }, []);
 
+  const handleOpenQuickAdd = useCallback(
+    (stageId?: string) => {
+      if (onPressNewTask) {
+        onPressNewTask({ view: activeView, stageId });
+        return;
+      }
+      setQuickAddState({ visible: true, stageId });
+    },
+    [activeView, onPressNewTask],
+  );
+
   const handlePressNew = useCallback(() => {
-    onPressNewTask?.({ view: activeView });
-  }, [activeView, onPressNewTask]);
+    handleOpenQuickAdd();
+  }, [handleOpenQuickAdd]);
+
+  /* ------------------------------------------------------------------------ */
+  /* #1123 Multi-Select, Bulk Ops, Board/List Drag & Stage Handlers           */
+  /* ------------------------------------------------------------------------ */
+
+  const selectedTasks = useMemo<readonly TaskResource[]>(() => {
+    if (selectedTaskIds.size === 0) {
+      return [];
+    }
+    return filteredTasks.filter((t) => selectedTaskIds.has(t.id));
+  }, [filteredTasks, selectedTaskIds]);
+
+  const handleEnterMultiSelect = useCallback((task: TaskResource) => {
+    setOpenSwipeRow(null);
+    setSelectedTaskIds((prev) => {
+      const next = new Set(prev);
+      next.add(task.id);
+      return next;
+    });
+  }, []);
+
+  const handleToggleMultiSelect = useCallback((task: TaskResource) => {
+    setSelectedTaskIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(task.id)) {
+        next.delete(task.id);
+      } else {
+        next.add(task.id);
+      }
+      return next;
+    });
+  }, []);
+
+  const handleClearMultiSelect = useCallback(() => {
+    setSelectedTaskIds(new Set());
+  }, []);
+
+  const handleBulkMove = useCallback(
+    async (stage: TaskColumnResource) => {
+      if (selectedTasks.length === 0 || bulkBusy) {
+        return;
+      }
+      setBulkBusy(true);
+      try {
+        const res = await executeBulkTasks({
+          apiClient,
+          queueEngine,
+          stagingStore,
+          isOffline,
+          tasks: selectedTasks,
+          action: 'move',
+          columnId: stage.id,
+          movesIntoDone: stage.role === 'done',
+          timezone,
+          queryClient,
+        });
+        if (res.status === 'error' || res.status === 'offline_blocked') {
+          setBanner({ kind: 'notice', message: res.message, isError: true });
+        } else {
+          setSelectedTaskIds(new Set());
+          setBanner({
+            kind: 'notice',
+            message: `Moved ${selectedTasks.length} ${selectedTasks.length === 1 ? 'task' : 'tasks'} to ${stage.name}`,
+          });
+        }
+      } finally {
+        setBulkBusy(false);
+      }
+    },
+    [apiClient, bulkBusy, isOffline, queryClient, queueEngine, selectedTasks, stagingStore, timezone],
+  );
+
+  const handleBulkTag = useCallback(
+    async (addTags: readonly string[], removeTags: readonly string[]) => {
+      if (selectedTasks.length === 0 || (addTags.length === 0 && removeTags.length === 0)) {
+        return;
+      }
+      setBulkBusy(true);
+      try {
+        const res = await executeBulkTasks({
+          apiClient,
+          queueEngine,
+          stagingStore,
+          isOffline,
+          tasks: selectedTasks,
+          action: 'tag',
+          addTags,
+          removeTags,
+          timezone,
+          queryClient,
+        });
+        if (res.status === 'error' || res.status === 'offline_blocked') {
+          setBanner({ kind: 'notice', message: res.message, isError: true });
+        }
+      } finally {
+        setBulkBusy(false);
+      }
+    },
+    [apiClient, isOffline, queryClient, queueEngine, selectedTasks, stagingStore, timezone],
+  );
+
+  const handleBulkPriority = useCallback(
+    async (priority: TaskPriority) => {
+      if (selectedTasks.length === 0 || bulkBusy) {
+        return;
+      }
+      setBulkBusy(true);
+      try {
+        const res = await executeBulkTasks({
+          apiClient,
+          queueEngine,
+          stagingStore,
+          isOffline,
+          tasks: selectedTasks,
+          action: 'priority',
+          priority,
+          timezone,
+          queryClient,
+        });
+        if (res.status === 'error' || res.status === 'offline_blocked') {
+          setBanner({ kind: 'notice', message: res.message, isError: true });
+        } else {
+          setSelectedTaskIds(new Set());
+          setBanner({ kind: 'notice', message: 'Updated priority' });
+        }
+      } finally {
+        setBulkBusy(false);
+      }
+    },
+    [apiClient, bulkBusy, isOffline, queryClient, queueEngine, selectedTasks, stagingStore, timezone],
+  );
+
+  const handleBulkDueDate = useCallback(
+    async (dueDate: string) => {
+      if (selectedTasks.length === 0 || bulkBusy) {
+        return;
+      }
+      setBulkBusy(true);
+      try {
+        const res = await executeBulkTasks({
+          apiClient,
+          queueEngine,
+          stagingStore,
+          isOffline,
+          tasks: selectedTasks,
+          action: 'due_date',
+          dueDate,
+          timezone,
+          queryClient,
+        });
+        if (res.status === 'error' || res.status === 'offline_blocked') {
+          setBanner({ kind: 'notice', message: res.message, isError: true });
+        } else {
+          setSelectedTaskIds(new Set());
+          setBanner({
+            kind: 'notice',
+            message: dueDate ? 'Updated due date' : 'Cleared due date',
+          });
+        }
+      } finally {
+        setBulkBusy(false);
+      }
+    },
+    [apiClient, bulkBusy, isOffline, queryClient, queueEngine, selectedTasks, stagingStore, timezone],
+  );
+
+  const handleBulkArchive = useCallback(async () => {
+    if (selectedTasks.length === 0 || bulkBusy) {
+      return;
+    }
+    setBulkBusy(true);
+    try {
+      const res = await executeBulkTasks({
+        apiClient,
+        queueEngine,
+        stagingStore,
+        isOffline,
+        tasks: selectedTasks,
+        action: 'archive',
+        timezone,
+        queryClient,
+      });
+      if (res.status === 'error' || res.status === 'offline_blocked') {
+        setBanner({ kind: 'notice', message: res.message, isError: true });
+      } else {
+        setSelectedTaskIds(new Set());
+        setBanner({
+          kind: 'notice',
+          message: `Archived ${selectedTasks.length} ${selectedTasks.length === 1 ? 'task' : 'tasks'}`,
+        });
+      }
+    } finally {
+      setBulkBusy(false);
+    }
+  }, [apiClient, bulkBusy, isOffline, queryClient, queueEngine, selectedTasks, stagingStore, timezone]);
+
+  const handleBulkDelete = useCallback(async () => {
+    if (selectedTasks.length === 0 || bulkBusy) {
+      return;
+    }
+    setBulkBusy(true);
+    try {
+      const res = await executeBulkTasks({
+        apiClient,
+        queueEngine,
+        stagingStore,
+        isOffline,
+        tasks: selectedTasks,
+        action: 'delete',
+        timezone,
+        queryClient,
+      });
+      if (res.status === 'error' || res.status === 'offline_blocked') {
+        setBanner({ kind: 'notice', message: res.message, isError: true });
+      } else {
+        setSelectedTaskIds(new Set());
+        setBanner({
+          kind: 'notice',
+          message: `Moved ${selectedTasks.length} ${selectedTasks.length === 1 ? 'task' : 'tasks'} to Trash`,
+        });
+      }
+    } finally {
+      setBulkBusy(false);
+    }
+  }, [apiClient, bulkBusy, isOffline, queryClient, queueEngine, selectedTasks, stagingStore, timezone]);
+
+  const handleBoardMoveTask = useCallback(
+    async (event: BoardTaskMoveEvent) => {
+      await runWithTaskPending(event.task.id, async () => {
+        const res = await executeTaskMove({
+          apiClient,
+          queueEngine,
+          stagingStore,
+          isOffline,
+          task: event.task,
+          columnId: event.targetStage.id,
+          beforeId: event.beforeId,
+          afterId: event.afterId,
+          movesIntoDone: event.movesIntoDone,
+          movesOutOfDone: event.movesOutOfDone,
+          timezone,
+          nowIso: (explicitNow ? explicitNow() : new Date()).toISOString(),
+          queryClient,
+        });
+        if (res.status === 'error' || res.status === 'offline_blocked') {
+          setBanner({ kind: 'notice', message: res.message, isError: true });
+        } else if (event.movesIntoDone) {
+          setBanner({
+            kind: 'complete_undo',
+            task: res.status === 'sent' && res.data ? res.data : event.task,
+            restoreSubtaskIds:
+              res.status === 'sent' ? res.data?.cascaded_subtask_ids ?? undefined : undefined,
+            expectedCompletionCount:
+              res.status === 'queued' ? (event.task.completion_count ?? 0) + 1 : undefined,
+            queued: res.status === 'queued',
+          });
+        }
+      });
+    },
+    [
+      apiClient,
+      explicitNow,
+      isOffline,
+      queryClient,
+      queueEngine,
+      runWithTaskPending,
+      stagingStore,
+      timezone,
+    ],
+  );
+
+  const handleBoardMakeSubtask = useCallback(
+    async (source: TaskResource, targetParent: TaskResource) => {
+      await runWithTaskPending(source.id, async () => {
+        const res = await executeTaskMove({
+          apiClient,
+          queueEngine,
+          stagingStore,
+          isOffline,
+          task: source,
+          parentId: targetParent.id,
+          timezone,
+          queryClient,
+        });
+        if (res.status === 'error' || res.status === 'offline_blocked') {
+          setBanner({ kind: 'notice', message: res.message, isError: true });
+        } else {
+          setBanner({
+            kind: 'notice',
+            message: `Made ${source.ref} a subtask of ${targetParent.ref}`,
+          });
+        }
+      });
+    },
+    [apiClient, isOffline, queryClient, queueEngine, runWithTaskPending, stagingStore, timezone],
+  );
+
+  const handleBoardReorderStage = useCallback(
+    async (
+      stage: TaskColumnResource,
+      neighbor: { readonly before_id?: string; readonly after_id?: string },
+    ) => {
+      const res = await executeStageReorder({
+        apiClient,
+        isOffline,
+        stage,
+        beforeId: neighbor.before_id,
+        afterId: neighbor.after_id,
+        timezone,
+        queryClient,
+      });
+      if (res.status === 'error' || res.status === 'offline_blocked') {
+        setBanner({ kind: 'notice', message: res.message, isError: true });
+      }
+    },
+    [apiClient, isOffline, queryClient, timezone],
+  );
+
+  // S4: List drag target resolution accounting for measured Stage section headers,
+  // variable row heights, cross-Stage boundaries (including empty Stages), and
+  // omitting before/after neighbor IDs on non-manual sorts.
+  const resolveListDragTarget = useCallback(
+    (source: TaskResource, point: TaskDragEventPoint) => {
+      if (activeView !== 'all' || listPrefs.groupBy !== 'stage') {
+        return null;
+      }
+
+      type TimelineEntry =
+        | {
+            readonly kind: 'header';
+            readonly stage: TaskColumnResource;
+            readonly firstTask: TaskResource | null;
+            readonly top: number;
+            readonly bottom: number;
+          }
+        | {
+            readonly kind: 'row';
+            readonly task: TaskResource;
+            readonly stage: TaskColumnResource;
+            readonly top: number;
+            readonly bottom: number;
+          };
+
+      const entries: TimelineEntry[] = [];
+      let cursorY = 0;
+      let sourceMidY: number | null = null;
+
+      for (const sec of displayedSections) {
+        if (!sec.stage) {
+          continue;
+        }
+        const headerH =
+          listSectionHeaderHeightsRef.current.get(sec.key) ??
+          LIST_DRAG_DEFAULT_HEADER_HEIGHT;
+        entries.push({
+          kind: 'header',
+          stage: sec.stage,
+          firstTask: sec.data[0] ?? null,
+          top: cursorY,
+          bottom: cursorY + headerH,
+        });
+        cursorY += headerH;
+
+        for (const task of sec.data) {
+          const rowH =
+            listRowHeightsRef.current.get(task.id) ?? LIST_DRAG_DEFAULT_ROW_HEIGHT;
+          const top = cursorY;
+          const bottom = cursorY + rowH;
+          if (task.id === source.id) {
+            sourceMidY = (top + bottom) / 2;
+          }
+          entries.push({
+            kind: 'row',
+            task,
+            stage: sec.stage,
+            top,
+            bottom,
+          });
+          cursorY = bottom;
+        }
+      }
+
+      if (sourceMidY === null || entries.length === 0) {
+        return null;
+      }
+
+      const pointerY = Math.max(0, Math.min(cursorY - 1, sourceMidY + point.translationY));
+      const hit =
+        entries.find((e) => pointerY >= e.top && pointerY < e.bottom) ??
+        entries[entries.length - 1];
+      if (!hit) {
+        return null;
+      }
+
+      if (hit.kind === 'header') {
+        if (hit.stage.id === source.column_id) {
+          // Dropped on own Stage header -> top of own Stage (if not already first).
+          if (!hit.firstTask || hit.firstTask.id === source.id) {
+            return null;
+          }
+          return {
+            targetStage: hit.stage,
+            targetTask: hit.firstTask,
+            edge: 'before' as const,
+          };
+        }
+        // Cross-Stage drop onto Stage B's header -> top (index 0) of Stage B!
+        return {
+          targetStage: hit.stage,
+          targetTask: hit.firstTask,
+          edge: 'before' as const,
+        };
+      }
+
+      if (hit.task.id === source.id) {
+        return null;
+      }
+      const mid = (hit.top + hit.bottom) / 2;
+      const edge: 'before' | 'after' = pointerY < mid ? 'before' : 'after';
+      return {
+        targetStage: hit.stage,
+        targetTask: hit.task,
+        edge,
+      };
+    },
+    [activeView, displayedSections, listPrefs.groupBy],
+  );
+
+  const handleListRowDragUpdate = useCallback(
+    (task: TaskResource, point: TaskDragEventPoint) => {
+      const resolved = resolveListDragTarget(task, point);
+      if (!resolved) {
+        setListDropTarget(null);
+        return;
+      }
+      if (
+        resolved.targetStage.id === task.column_id &&
+        listPrefs.sortBy !== 'manual'
+      ) {
+        setListDropTarget(null);
+        return;
+      }
+      if (resolved.targetTask) {
+        setListDropTarget({ taskId: resolved.targetTask.id, edge: resolved.edge });
+      } else {
+        setListDropTarget(null);
+      }
+    },
+    [listPrefs.sortBy, resolveListDragTarget],
+  );
+
+  const handleListRowDragEnd = useCallback(
+    (task: TaskResource, point: TaskDragEventPoint) => {
+      setLiftedListTaskId(null);
+      setListDropTarget(null);
+      const resolved = resolveListDragTarget(task, point);
+      if (!resolved) {
+        return;
+      }
+      const sameStage = resolved.targetStage.id === task.column_id;
+      if (sameStage && listPrefs.sortBy !== 'manual') {
+        return;
+      }
+      const sourceStage = stages.find((s) => s.id === task.column_id);
+      const movesIntoDone =
+        resolved.targetStage.role === 'done' && sourceStage?.role !== 'done';
+      const movesOutOfDone =
+        sourceStage?.role === 'done' && resolved.targetStage.role !== 'done';
+
+      // S4: When sortBy !== 'manual', send ONLY column_id on cross-Stage drops
+      // so the server doesn't misinterpret sorted neighbors as manual positions.
+      const includeNeighbors = listPrefs.sortBy === 'manual' && resolved.targetTask !== null;
+      void handleBoardMoveTask({
+        task,
+        targetStage: resolved.targetStage,
+        beforeId:
+          includeNeighbors && resolved.edge === 'before'
+            ? resolved.targetTask?.id
+            : undefined,
+        afterId:
+          includeNeighbors && resolved.edge === 'after'
+            ? resolved.targetTask?.id
+            : undefined,
+        movesIntoDone,
+        movesOutOfDone,
+      });
+    },
+    [handleBoardMoveTask, listPrefs.sortBy, resolveListDragTarget, stages],
+  );
+
+  const stageTaskCounts = useMemo<Readonly<Record<string, number>>>(() => {
+    const counts: Record<string, number> = {};
+    for (const task of filteredTasks) {
+      if (!task.parent_id && !task.deleted_at && !task.archived_at) {
+        counts[task.column_id] = (counts[task.column_id] ?? 0) + 1;
+      }
+    }
+    return counts;
+  }, [filteredTasks]);
 
   const headerSlot = useMemo<ShellHeaderSlotConfig>(
     () => ({
@@ -1146,14 +1519,15 @@ function TasksScreenInner({
 
       if (isCollapsible) {
         return (
-          <Pressable
-            testID={`tasks-section-header-${section.key}`}
-            onPress={() => setDoneExpanded((prev) => !prev)}
-            accessibilityRole="button"
-            accessibilityLabel={`${section.title}, ${totalCount}`}
-            accessibilityState={{ expanded: doneExpanded }}
+          <View
+            onLayout={(event) => {
+              const h = event.nativeEvent.layout.height;
+              if (h > 0) {
+                listSectionHeaderHeightsRef.current.set(section.key, h);
+              }
+            }}
             style={[
-              styles.sectionHeader,
+              styles.sectionHeaderRow,
               {
                 backgroundColor: headerBg,
                 borderBottomColor: colors.borderHairline,
@@ -1161,32 +1535,60 @@ function TasksScreenInner({
               },
             ]}
           >
-            {doneExpanded ? (
-              <ChevronDown size={14} color={colors.textMuted} strokeWidth={2} />
-            ) : (
-              <ChevronRight size={14} color={colors.textMuted} strokeWidth={2} />
-            )}
-            <Text
-              style={[
-                typography.caption,
-                styles.sectionTitle,
-                { color: colors.textSecondary },
-              ]}
+            <Pressable
+              testID={`tasks-section-header-${section.key}`}
+              onPress={() => setDoneExpanded((prev) => !prev)}
+              accessibilityRole="button"
+              accessibilityLabel={`${section.title}, ${totalCount}`}
+              accessibilityState={{ expanded: doneExpanded }}
+              style={styles.sectionHeaderToggle}
             >
-              {section.title}
-            </Text>
-            <Text
-              style={[typography.monoSmall, styles.tabular, { color: colors.textMuted }]}
-            >
-              {totalCount}
-            </Text>
-          </Pressable>
+              {doneExpanded ? (
+                <ChevronDown size={14} color={colors.textMuted} strokeWidth={2} />
+              ) : (
+                <ChevronRight size={14} color={colors.textMuted} strokeWidth={2} />
+              )}
+              <Text
+                style={[
+                  typography.caption,
+                  styles.sectionTitle,
+                  { color: colors.textSecondary },
+                ]}
+              >
+                {section.title}
+              </Text>
+              <Text
+                style={[typography.monoSmall, styles.tabular, { color: colors.textMuted }]}
+              >
+                {totalCount}
+              </Text>
+            </Pressable>
+
+            {section.stage ? (
+              <Pressable
+                testID={`tasks-stage-section-menu-${section.stage.id}`}
+                onPress={() => setStageDialogMode({ kind: 'menu', stage: section.stage! })}
+                hitSlop={8}
+                accessibilityRole="button"
+                accessibilityLabel={`Manage ${section.stage.name} Stage`}
+                style={styles.sectionMenuBtn}
+              >
+                <MoreHorizontal size={15} color={colors.textMuted} strokeWidth={2} />
+              </Pressable>
+            ) : null}
+          </View>
         );
       }
 
       return (
         <View
           testID={`tasks-section-header-${section.key}`}
+          onLayout={(event) => {
+            const h = event.nativeEvent.layout.height;
+            if (h > 0) {
+              listSectionHeaderHeightsRef.current.set(section.key, h);
+            }
+          }}
           style={[
             styles.sectionHeader,
             {
@@ -1214,6 +1616,18 @@ function TasksScreenInner({
           >
             {totalCount}
           </Text>
+          {section.stage ? (
+            <Pressable
+              testID={`tasks-stage-section-menu-${section.stage.id}`}
+              onPress={() => setStageDialogMode({ kind: 'menu', stage: section.stage! })}
+              hitSlop={8}
+              accessibilityRole="button"
+              accessibilityLabel={`Manage ${section.stage.name} Stage`}
+              style={styles.sectionMenuBtn}
+            >
+              <MoreHorizontal size={15} color={colors.textMuted} strokeWidth={2} />
+            </Pressable>
+          ) : null}
         </View>
       );
     },
@@ -1244,16 +1658,25 @@ function TasksScreenInner({
       const rowOpenSide =
         openSwipeRow?.taskId === item.id ? openSwipeRow.side : null;
       const isRowPending = pendingTaskIds.has(item.id);
+      const isMultiSelected = selectedTaskIds.has(item.id);
+      const multiSelectActive = selectedTaskIds.size > 0;
+      const listDragEnabled = activeView === 'all' || activeView === 'today' || activeView === 'upcoming';
+      const rowDropIndicator =
+        listDropTarget?.taskId === item.id ? listDropTarget.edge : null;
 
       return (
         <TaskListRow
-          {...extProps}
           task={item}
           today={today}
           dateTimePrefs={dateTimePrefs}
           stageName={showStagePill}
           isLast={isLast}
           disabled={isRowPending}
+          multiSelected={isMultiSelected}
+          multiSelectActive={multiSelectActive}
+          lifted={liftedListTaskId === item.id}
+          dropIndicator={rowDropIndicator}
+          dragEnabled={listDragEnabled}
           openSwipeSide={rowOpenSide}
           onOpenSwipeSideChange={(nextSide) => {
             if (nextSide) {
@@ -1262,7 +1685,34 @@ function TasksScreenInner({
               setOpenSwipeRow(null);
             }
           }}
-          onSelect={onSelectTask}
+          onSelect={(t) => {
+            if (multiSelectActive) {
+              handleToggleMultiSelect(t);
+              return;
+            }
+            onSelectTask?.(t);
+          }}
+          onLongPressLift={(t) => {
+            setOpenSwipeRow(null);
+            setLiftedListTaskId(t.id);
+          }}
+          onLongPressReleaseWithoutDrag={(t) => {
+            setLiftedListTaskId(null);
+            setListDropTarget(null);
+            handleEnterMultiSelect(t);
+          }}
+          onDragUpdate={handleListRowDragUpdate}
+          onDragEnd={handleListRowDragEnd}
+          onDragCancel={() => {
+            setLiftedListTaskId(null);
+            setListDropTarget(null);
+          }}
+          onRowLayout={(t, event) => {
+            const h = event.nativeEvent.layout.height;
+            if (h > 0) {
+              listRowHeightsRef.current.set(t.id, h);
+            }
+          }}
           onToggleComplete={(t) => void handleToggleComplete(t)}
           onSnooze={handleOpenSnooze}
           onDelete={(t) => void handleDeleteTask(t)}
@@ -1292,6 +1742,7 @@ function TasksScreenInner({
               </Pressable>
             ) : undefined
           }
+          {...extProps}
         />
       );
     },
@@ -1305,15 +1756,22 @@ function TasksScreenInner({
       effectiveSurface,
       getRowExtensionProps,
       handleDeleteTask,
+      handleEnterMultiSelect,
+      handleListRowDragEnd,
+      handleListRowDragUpdate,
       handleOpenSnooze,
       handleShowNow,
       handleToggleComplete,
+      handleToggleMultiSelect,
+      liftedListTaskId,
+      listDropTarget,
       listPrefs.groupBy,
       onSelectTask,
       openSwipeRow,
       pendingTaskIds,
       radii.sm,
       radii.xs,
+      selectedTaskIds,
       stageMetaById,
       today,
       typography.caption,
@@ -1415,9 +1873,7 @@ function TasksScreenInner({
     onToggleComplete: (t) => void handleToggleComplete(t),
     onSnoozeTask: handleOpenSnooze,
     onDeleteTask: (t) => void handleDeleteTask(t),
-    onPressAddInStage: onPressNewTask
-      ? (stageId) => onPressNewTask({ view: 'all', stageId })
-      : undefined,
+    onPressAddInStage: (stageId) => handleOpenQuickAdd(stageId),
   };
 
   return (
@@ -1534,15 +1990,28 @@ function TasksScreenInner({
               renderBoardView ? (
                 renderBoardView(boardContext)
               ) : (
-                <FallbackLiveBoardView
+                <TasksBoardView
                   stages={stages}
                   tasks={filteredTasks}
                   today={today}
                   dateTimePrefs={dateTimePrefs}
+                  selectedTaskIds={selectedTaskIds}
+                  isOffline={isOffline}
+                  refreshing={refreshing}
+                  pendingTaskIds={pendingTaskIds}
+                  onRefresh={onRefresh}
                   onSelectTask={onSelectTask}
                   onToggleComplete={(t) => void handleToggleComplete(t)}
-                  onSnoozeTask={handleOpenSnooze}
-                  onDeleteTask={(t) => void handleDeleteTask(t)}
+                  onMoveTask={(ev) => void handleBoardMoveTask(ev)}
+                  onMakeSubtask={(src, target) => void handleBoardMakeSubtask(src, target)}
+                  onEnterMultiSelect={handleEnterMultiSelect}
+                  onToggleMultiSelect={handleToggleMultiSelect}
+                  onPressAddInStage={(stageId) => handleOpenQuickAdd(stageId)}
+                  onPressStageMenu={(stage) => setStageDialogMode({ kind: 'menu', stage })}
+                  onPressAddStage={() => setStageDialogMode({ kind: 'add' })}
+                  onReorderStage={(stage, neighbor) =>
+                    void handleBoardReorderStage(stage, neighbor)
+                  }
                 />
               )
             ) : isListLoading ? (
@@ -1586,6 +2055,7 @@ function TasksScreenInner({
                 keyExtractor={(item) => item.id}
                 renderSectionHeader={renderSectionHeader}
                 renderItem={renderTaskItem}
+                scrollEnabled={liftedListTaskId === null}
                 stickySectionHeadersEnabled={false}
                 refreshControl={refreshControl}
                 onScrollBeginDrag={() => {
@@ -1599,6 +2069,25 @@ function TasksScreenInner({
                 }}
               />
             )}
+
+            {selectedTasks.length > 0 ? (
+              <TasksBulkBar
+                selectedTasks={selectedTasks}
+                stages={stages}
+                today={today}
+                dateTimePrefs={dateTimePrefs}
+                apiClient={apiClient}
+                isOffline={isOffline}
+                busy={bulkBusy}
+                onMove={handleBulkMove}
+                onTag={handleBulkTag}
+                onPriority={handleBulkPriority}
+                onDueDate={handleBulkDueDate}
+                onArchive={handleBulkArchive}
+                onDelete={handleBulkDelete}
+                onClear={handleClearMultiSelect}
+              />
+            ) : null}
 
             {renderBottomOverlay?.()}
 
@@ -1802,6 +2291,44 @@ function TasksScreenInner({
           setSnoozeTarget(null);
         }}
       />
+
+      {/* #1123 Shared-parser Quick-Add sheet */}
+      <TasksQuickAddSheet
+        visible={quickAddState.visible}
+        stages={stages}
+        initialStageId={quickAddState.stageId}
+        today={today}
+        timezone={timezone}
+        dateTimePrefs={dateTimePrefs}
+        knownContacts={quickAddContactsQuery.data ?? []}
+        knownTasks={filteredTasks}
+        apiClient={apiClient}
+        queueEngine={queueEngine}
+        stagingStore={stagingStore}
+        isOffline={isOffline}
+        onCreated={(outcome) => {
+          if (outcome.status === 'queued') {
+            setBanner({ kind: 'notice', message: 'Task saved offline — will sync when online' });
+          } else if (outcome.status === 'sent' && outcome.data) {
+            setBanner({ kind: 'notice', message: `Added · ${outcome.data.title}` });
+          }
+        }}
+        onExpandToFullSheet={onExpandQuickAdd}
+        onClose={() => setQuickAddState({ visible: false })}
+      />
+
+      {/* #1123 Online-only Stage management dialogs */}
+      <TasksStageDialogs
+        mode={stageDialogMode}
+        stages={stages}
+        stageTaskCounts={stageTaskCounts}
+        timezone={timezone}
+        apiClient={apiClient}
+        isOffline={isOffline}
+        onChangeMode={setStageDialogMode}
+        onNotice={(message, isError) => setBanner({ kind: 'notice', message, isError })}
+        onClose={() => setStageDialogMode(null)}
+      />
     </View>
   );
 }
@@ -1880,6 +2407,28 @@ const styles = StyleSheet.create({
     paddingVertical: 8,
     borderBottomWidth: 1,
   },
+  sectionHeaderRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingVertical: 4,
+    borderBottomWidth: 1,
+  },
+  sectionHeaderToggle: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingVertical: 4,
+    minWidth: 0,
+  },
+  sectionMenuBtn: {
+    width: 30,
+    height: 30,
+    alignItems: 'center',
+    justifyContent: 'center',
+    flexShrink: 0,
+  },
   sectionTitle: {
     fontWeight: '600',
     flex: 1,
@@ -1892,19 +2441,6 @@ const styles = StyleSheet.create({
     paddingHorizontal: 10,
     justifyContent: 'center',
     borderWidth: 1,
-  },
-  boardColumn: {
-    width: 300,
-    flex: 1,
-    minHeight: 0,
-  },
-  boardColumnHeader: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
-    paddingHorizontal: 14,
-    paddingVertical: 10,
-    borderBottomWidth: 1,
   },
   emptyState: {
     flex: 1,

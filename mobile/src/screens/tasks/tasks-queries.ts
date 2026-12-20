@@ -5,6 +5,7 @@ import {
   type components,
   type OutpostApiClient,
 } from '@outpost/api-client';
+import type { QuickAddKnownContact } from '@outpost/tasks-quick-add';
 import {
   keepPreviousData,
   useInfiniteQuery,
@@ -26,13 +27,18 @@ import { useOptionalCoreRuntime, useOptionalMobileRuntime } from '@/core';
 import {
   enqueueTaskArchive,
   enqueueTaskComplete,
+  enqueueTaskCreate,
   enqueueTaskDelete,
+  enqueueTaskListOps,
+  enqueueTaskMove,
   enqueueTaskScalarPatch,
   enqueueTaskSnooze,
   enqueueTaskUnarchive,
   enqueueTaskUncomplete,
   type PendingChangesEngine,
+  type TaskLinkInputPayload,
   type TaskScalarPatchFieldsPayload,
+  type TaskWaitingOnInputPayload,
 } from '@/queue';
 import {
   buildStorageLayout,
@@ -55,11 +61,16 @@ import {
   isTaskListGroupBy,
   isTaskListSortBy,
   msUntilNextMidnightInTimeZone,
+  optimisticallyMoveTaskInList,
   todayDateKeyInTimeZone,
+  type ArchiveDoneResultResource,
+  type BulkTaskAction,
+  type BulkTasksResultResource,
   type CompleteTaskResource,
   type TaskColumnResource,
   type TaskCountsResource,
   type TaskListPreferences,
+  type TaskPriority,
   type TaskResource,
   type TasksPageResource,
   type TaskTagCountResource,
@@ -87,6 +98,7 @@ export const TASKS_QUERY_KEYS = {
   paged: (view: 'archive' | 'trash', timezone: string, limit: number) =>
     ['tasks', 'paged', view, timezone, limit] as const,
   detail: (idOrRef: string) => ['tasks', 'detail', idOrRef] as const,
+  quickAddContacts: ['tasks', 'quick-add-contacts'] as const,
   preferences: PREFERENCES_QUERY_KEY,
 } as const;
 
@@ -143,6 +155,38 @@ export async function fetchTaskPreferences(
       signal: options?.signal,
     }),
   );
+}
+
+/**
+ * Fetches existing Contacts for Quick-Add `@contact` resolution (`B3`),
+ * returning `{ id, label }` pairs matching web Quick-Add's existing-contacts rule.
+ */
+export async function fetchQuickAddContacts(
+  apiClient: OutpostApiClient,
+  options?: { readonly signal?: AbortSignal },
+): Promise<readonly QuickAddKnownContact[]> {
+  try {
+    const data = requireData(
+      await apiClient.GET('/api/v1/contacts', {
+        signal: options?.signal,
+        params: { query: { limit: 200 } },
+      }),
+    );
+    const out: QuickAddKnownContact[] = [];
+    for (const item of data.items ?? []) {
+      const displayName =
+        item.display_name?.trim() ||
+        [item.first_name, item.last_name].filter(Boolean).join(' ').trim() ||
+        item.email?.trim() ||
+        '';
+      if (item.id && displayName) {
+        out.push({ id: item.id, label: displayName });
+      }
+    }
+    return out;
+  } catch {
+    return [];
+  }
 }
 
 export interface FetchTasksForViewOptions {
@@ -304,6 +348,18 @@ export function useTaskPreferencesQuery(
     enabled: Boolean(apiClient) && enabled,
     placeholderData: keepPreviousData,
     queryFn: ({ signal }) => fetchTaskPreferences(apiClient!, { signal }),
+  });
+}
+
+export function useQuickAddContactsQuery(
+  apiClient: OutpostApiClient | null,
+  enabled = true,
+): UseQueryResult<readonly QuickAddKnownContact[], Error> {
+  return useQuery({
+    queryKey: TASKS_QUERY_KEYS.quickAddContacts,
+    enabled: Boolean(apiClient) && enabled,
+    placeholderData: keepPreviousData,
+    queryFn: ({ signal }) => fetchQuickAddContacts(apiClient!, { signal }),
   });
 }
 
@@ -1337,6 +1393,703 @@ export async function executeEmptyTaskTrash(
     return {
       status: 'error',
       message: err instanceof Error ? err.message : 'Could not empty Trash.',
+    };
+  }
+}
+
+/* -------------------------------------------------------------------------- */
+/* #1123 Stage Management (strictly online-only)                              */
+/* -------------------------------------------------------------------------- */
+
+const STAGE_OFFLINE_MESSAGE = 'Managing Stages requires a connection.';
+
+function patchStagesCache(
+  queryClient: QueryClient,
+  updater: (stages: readonly TaskColumnResource[]) => readonly TaskColumnResource[],
+): void {
+  queryClient.setQueriesData<readonly TaskColumnResource[]>(
+    { queryKey: ['tasks', 'stages'] },
+    (prev) => (prev ? updater(prev) : prev),
+  );
+}
+
+export async function executeStageCreate(
+  input: Omit<TaskMutationRuntimeDeps, 'queueEngine' | 'stagingStore'> & {
+    readonly name: string;
+    readonly beforeId?: string;
+    readonly afterId?: string;
+  },
+): Promise<TaskMutationOutcome<TaskColumnResource>> {
+  const { apiClient, isOffline, name, beforeId, afterId, queryClient } = input;
+  const trimmed = name.trim();
+  if (!trimmed) {
+    return { status: 'error', message: 'Enter a Stage name.' };
+  }
+  if (isOffline) {
+    return { status: 'offline_blocked', message: STAGE_OFFLINE_MESSAGE };
+  }
+  if (!apiClient) {
+    return { status: 'error', message: 'Not connected to Instance.' };
+  }
+
+  try {
+    const created = requireData(
+      await apiClient.POST('/api/v1/tasks/columns', {
+        params: { header: { 'Idempotency-Key': newIdempotencyKey() } },
+        body: {
+          name: trimmed,
+          ...(beforeId ? { before_id: beforeId } : {}),
+          ...(afterId ? { after_id: afterId } : {}),
+        },
+      }),
+    );
+    patchStagesCache(queryClient, (prev) => [...prev, created]);
+    invalidateTasksQueries(queryClient);
+    return { status: 'sent', data: created };
+  } catch (err) {
+    return {
+      status: 'error',
+      message: err instanceof Error ? err.message : 'Could not create Stage.',
+    };
+  }
+}
+
+export async function executeStageRename(
+  input: Omit<TaskMutationRuntimeDeps, 'queueEngine' | 'stagingStore'> & {
+    readonly stage: TaskColumnResource;
+    readonly name: string;
+    readonly timezone: string;
+  },
+): Promise<TaskMutationOutcome<TaskColumnResource>> {
+  const { apiClient, isOffline, stage, name, timezone, queryClient } = input;
+  const trimmed = name.trim();
+  if (!trimmed) {
+    return { status: 'error', message: 'Enter a Stage name.' };
+  }
+  if (isOffline) {
+    return { status: 'offline_blocked', message: STAGE_OFFLINE_MESSAGE };
+  }
+  if (!apiClient) {
+    return { status: 'error', message: 'Not connected to Instance.' };
+  }
+
+  try {
+    const updated = requireData(
+      await apiClient.PATCH('/api/v1/tasks/columns/{id}', {
+        params: {
+          path: { id: stage.id },
+          query: { timezone },
+          header: { 'If-Match': stage.etag },
+        },
+        body: { name: trimmed },
+      }),
+    );
+    patchStagesCache(queryClient, (prev) =>
+      prev.map((item) => (item.id === stage.id ? updated : item)),
+    );
+    invalidateTasksQueries(queryClient);
+    return { status: 'sent', data: updated };
+  } catch (err) {
+    return {
+      status: 'error',
+      message: err instanceof Error ? err.message : 'Could not rename Stage.',
+    };
+  }
+}
+
+export async function executeStageReorder(
+  input: Omit<TaskMutationRuntimeDeps, 'queueEngine' | 'stagingStore'> & {
+    readonly stage: TaskColumnResource;
+    readonly beforeId?: string;
+    readonly afterId?: string;
+    readonly timezone: string;
+  },
+): Promise<TaskMutationOutcome<TaskColumnResource>> {
+  const { apiClient, isOffline, stage, beforeId, afterId, timezone, queryClient } = input;
+  if (!beforeId && !afterId) {
+    return { status: 'error', message: 'Choose a destination for this Stage.' };
+  }
+  if (isOffline) {
+    return { status: 'offline_blocked', message: STAGE_OFFLINE_MESSAGE };
+  }
+  if (!apiClient) {
+    return { status: 'error', message: 'Not connected to Instance.' };
+  }
+
+  try {
+    const updated = requireData(
+      await apiClient.PATCH('/api/v1/tasks/columns/{id}', {
+        params: {
+          path: { id: stage.id },
+          query: { timezone },
+          header: { 'If-Match': stage.etag },
+        },
+        body: {
+          ...(beforeId ? { before_id: beforeId } : {}),
+          ...(afterId ? { after_id: afterId } : {}),
+        },
+      }),
+    );
+    patchStagesCache(queryClient, (prev) => {
+      const remaining = prev.filter((item) => item.id !== stage.id);
+      if (beforeId) {
+        const idx = remaining.findIndex((item) => item.id === beforeId);
+        if (idx >= 0) {
+          return [...remaining.slice(0, idx), updated, ...remaining.slice(idx)];
+        }
+      }
+      if (afterId) {
+        const idx = remaining.findIndex((item) => item.id === afterId);
+        if (idx >= 0) {
+          return [...remaining.slice(0, idx + 1), updated, ...remaining.slice(idx + 1)];
+        }
+      }
+      return [...remaining, updated];
+    });
+    invalidateTasksQueries(queryClient);
+    return { status: 'sent', data: updated };
+  } catch (err) {
+    return {
+      status: 'error',
+      message: err instanceof Error ? err.message : 'Could not reorder Stage.',
+    };
+  }
+}
+
+export async function executeStageDelete(
+  input: Omit<TaskMutationRuntimeDeps, 'queueEngine' | 'stagingStore'> & {
+    readonly stage: TaskColumnResource;
+    readonly transferToStageId?: string;
+  },
+): Promise<TaskMutationOutcome<void>> {
+  const { apiClient, isOffline, stage, transferToStageId, queryClient } = input;
+  if (isOffline) {
+    return { status: 'offline_blocked', message: STAGE_OFFLINE_MESSAGE };
+  }
+  if (stage.role === 'inbox' || stage.role === 'done') {
+    return {
+      status: 'error',
+      message: `${stage.name} is a built-in Stage and cannot be deleted.`,
+    };
+  }
+  if (!apiClient) {
+    return { status: 'error', message: 'Not connected to Instance.' };
+  }
+
+  try {
+    checkResponse(
+      await apiClient.DELETE('/api/v1/tasks/columns/{id}', {
+        params: {
+          path: { id: stage.id },
+          query: transferToStageId
+            ? { transfer_to_column_id: transferToStageId }
+            : undefined,
+          header: { 'If-Match': stage.etag },
+        },
+      }),
+    );
+    patchStagesCache(queryClient, (prev) =>
+      prev.filter((item) => item.id !== stage.id),
+    );
+    invalidateTasksQueries(queryClient);
+    return { status: 'sent' };
+  } catch (err) {
+    return {
+      status: 'error',
+      message: err instanceof Error ? err.message : 'Could not delete Stage.',
+    };
+  }
+}
+
+export async function executeStageArchiveDone(
+  input: Omit<TaskMutationRuntimeDeps, 'queueEngine' | 'stagingStore'> & {
+    readonly stage: TaskColumnResource;
+  },
+): Promise<TaskMutationOutcome<ArchiveDoneResultResource>> {
+  const { apiClient, isOffline, stage, queryClient } = input;
+  if (isOffline) {
+    return {
+      status: 'offline_blocked',
+      message: 'Archiving done tasks in a Stage requires a connection.',
+    };
+  }
+  if (!apiClient) {
+    return { status: 'error', message: 'Not connected to Instance.' };
+  }
+
+  try {
+    const res = requireData(
+      await apiClient.POST('/api/v1/tasks/columns/{id}/archive-done', {
+        params: {
+          path: { id: stage.id },
+          header: { 'Idempotency-Key': newIdempotencyKey() },
+        },
+      }),
+    );
+    invalidateTasksQueries(queryClient, { includeTags: true });
+    return { status: 'sent', data: res };
+  } catch (err) {
+    return {
+      status: 'error',
+      message: err instanceof Error ? err.message : 'Could not archive done tasks.',
+    };
+  }
+}
+
+/* -------------------------------------------------------------------------- */
+/* #1123 Task Move / Subtask Nest / Bulk / Quick-Add Create (Online + Offline)*/
+/* -------------------------------------------------------------------------- */
+
+export async function executeTaskMove(
+  input: TaskMutationRuntimeDeps & {
+    readonly task: TaskResource;
+    readonly columnId?: string;
+    readonly beforeId?: string;
+    readonly afterId?: string;
+    readonly parentId?: string;
+    readonly movesIntoDone?: boolean;
+    readonly movesOutOfDone?: boolean;
+    readonly timezone: string;
+    readonly nowIso?: string;
+  },
+): Promise<TaskMutationOutcome<CompleteTaskResource>> {
+  const {
+    apiClient,
+    queueEngine,
+    stagingStore,
+    isOffline,
+    task,
+    columnId,
+    beforeId,
+    afterId,
+    parentId,
+    movesIntoDone = false,
+    movesOutOfDone = false,
+    timezone,
+    nowIso,
+    queryClient,
+  } = input;
+
+  const idempotencyKey = newIdempotencyKey();
+
+  const applyOptimisticMove = () => {
+    queryClient.setQueriesData<readonly TaskResource[]>(
+      { queryKey: ['tasks', 'list'] },
+      (prev) =>
+        prev
+          ? optimisticallyMoveTaskInList(prev, {
+              taskId: task.id,
+              columnId,
+              beforeId,
+              afterId,
+              parentId,
+              movesIntoDone,
+              movesOutOfDone,
+              nowIso,
+            })
+          : prev,
+    );
+  };
+
+  const enqueueOffline = async (
+    alreadyOptimisticallyApplied: boolean,
+  ): Promise<TaskMutationOutcome<CompleteTaskResource>> => {
+    if (!queueEngine || !stagingStore) {
+      return { status: 'error', message: 'Offline queue is unavailable.' };
+    }
+    const record = await enqueueTaskMove(queueEngine, stagingStore, {
+      serverTaskId: task.id,
+      idempotencyKey,
+      ifMatch: task.etag ?? null,
+      columnId,
+      beforeId,
+      afterId,
+      parentId,
+      movesIntoDone,
+      isRecurring: Boolean(task.has_recurrence || task.follow),
+      expectedDueDate: task.due_date ?? null,
+      expectedScheduledDueDate: task.scheduled_due_date ?? null,
+      expectedCompletionCount: task.completion_count,
+      expectedLastCompletedAt: task.last_completed_at ?? null,
+      timezone,
+      displayLabel: parentId
+        ? `Make "${task.title}" a subtask`
+        : `Move "${task.title}"`,
+    });
+    if (!alreadyOptimisticallyApplied) {
+      applyOptimisticMove();
+    }
+    return { status: 'queued', record };
+  };
+
+  if (isOffline) {
+    return enqueueOffline(false);
+  }
+  if (!apiClient) {
+    return { status: 'error', message: 'Not connected to Instance.' };
+  }
+
+  // S7: Apply optimistic move immediately before awaiting server reply, capturing
+  // prior snapshots so we can roll back cleanly on non-network server errors.
+  const priorSnapshots = queryClient.getQueriesData<readonly TaskResource[]>({
+    queryKey: ['tasks', 'list'],
+  });
+  const rollbackOptimisticMove = () => {
+    for (const [key, data] of priorSnapshots) {
+      queryClient.setQueryData(key, data);
+    }
+  };
+  applyOptimisticMove();
+
+  try {
+    const moved = requireData(
+      await apiClient.POST('/api/v1/tasks/{id}/move', {
+        params: {
+          path: { id: task.id },
+          query: { timezone },
+          header: {
+            'Idempotency-Key': idempotencyKey,
+            ...(task.etag ? { 'If-Match': task.etag } : {}),
+          },
+        },
+        body: {
+          ...(columnId !== undefined ? { column_id: columnId } : {}),
+          ...(beforeId !== undefined ? { before_id: beforeId } : {}),
+          ...(afterId !== undefined ? { after_id: afterId } : {}),
+          ...(parentId !== undefined ? { parent_id: parentId } : {}),
+        },
+      }),
+    );
+    invalidateTasksQueries(queryClient);
+    return { status: 'sent', data: moved };
+  } catch (err) {
+    if (isLikelyNetworkError(err) && queueEngine && stagingStore) {
+      return enqueueOffline(true);
+    }
+    rollbackOptimisticMove();
+    return {
+      status: 'error',
+      message: err instanceof Error ? err.message : 'Could not move task.',
+    };
+  }
+}
+
+export async function executeBulkTasks(
+  input: TaskMutationRuntimeDeps & {
+    readonly tasks: readonly TaskResource[];
+    readonly action: BulkTaskAction;
+    readonly columnId?: string;
+    readonly movesIntoDone?: boolean;
+    readonly priority?: TaskPriority;
+    readonly dueDate?: string;
+    readonly dueTime?: string;
+    readonly addTags?: readonly string[];
+    readonly removeTags?: readonly string[];
+    readonly timezone: string;
+  },
+): Promise<TaskMutationOutcome<BulkTasksResultResource>> {
+  const {
+    apiClient,
+    queueEngine,
+    stagingStore,
+    isOffline,
+    tasks,
+    action,
+    columnId,
+    movesIntoDone = false,
+    priority,
+    dueDate,
+    dueTime,
+    addTags,
+    removeTags,
+    timezone,
+    queryClient,
+  } = input;
+
+  if (tasks.length === 0) {
+    return { status: 'error', message: 'Select at least one task.' };
+  }
+  if (tasks.length > 100) {
+    return { status: 'error', message: 'Select up to 100 tasks at a time.' };
+  }
+
+  const normalizedAdd = normalizeTagList(addTags);
+  const normalizedRemove = normalizeTagList(removeTags);
+
+  const enqueueOffline = async (): Promise<TaskMutationOutcome<BulkTasksResultResource>> => {
+    if (!queueEngine || !stagingStore) {
+      return { status: 'error', message: 'Offline queue is unavailable.' };
+    }
+    let lastRecord: PendingChangeRecord | null = null;
+    for (const task of tasks) {
+      if (action === 'move' && columnId) {
+        lastRecord = await enqueueTaskMove(queueEngine, stagingStore, {
+          serverTaskId: task.id,
+          ifMatch: task.etag ?? null,
+          columnId,
+          movesIntoDone,
+          isRecurring: Boolean(task.has_recurrence || task.follow),
+          expectedDueDate: task.due_date ?? null,
+          expectedScheduledDueDate: task.scheduled_due_date ?? null,
+          expectedCompletionCount: task.completion_count,
+          expectedLastCompletedAt: task.last_completed_at ?? null,
+          timezone,
+          displayLabel: `Move "${task.title}"`,
+        });
+        patchTaskAcrossListCaches(queryClient, task.id, (prev) => ({
+          ...prev,
+          column_id: columnId,
+          ...(movesIntoDone && !prev.completed_at
+            ? { completed_at: new Date().toISOString(), previous_column_id: prev.column_id }
+            : {}),
+        }));
+      } else if (action === 'priority' && priority !== undefined) {
+        lastRecord = await enqueueTaskScalarPatch(queueEngine, stagingStore, {
+          serverTaskId: task.id,
+          ifMatch: task.etag ?? null,
+          patch: { priority },
+          timezone,
+          displayLabel: `Set priority on "${task.title}"`,
+        });
+        patchTaskAcrossListCaches(queryClient, task.id, (prev) => ({
+          ...prev,
+          priority,
+        }));
+      } else if (action === 'due_date' && dueDate !== undefined) {
+        lastRecord = await enqueueTaskScalarPatch(queueEngine, stagingStore, {
+          serverTaskId: task.id,
+          ifMatch: task.etag ?? null,
+          patch: {
+            due_date: dueDate,
+            ...(dueTime !== undefined ? { due_time: dueTime } : {}),
+          },
+          timezone,
+          displayLabel: dueDate
+            ? `Set due date on "${task.title}"`
+            : `Clear due date on "${task.title}"`,
+        });
+        patchTaskAcrossListCaches(queryClient, task.id, (prev) => ({
+          ...prev,
+          due_date: dueDate || undefined,
+          ...(dueTime !== undefined ? { due_time: dueTime || undefined } : {}),
+        }));
+      } else if (action === 'tag' && (normalizedAdd.length > 0 || normalizedRemove.length > 0)) {
+        lastRecord = await enqueueTaskListOps(queueEngine, stagingStore, {
+          serverTaskId: task.id,
+          ifMatch: task.etag ?? null,
+          tags: {
+            ...(normalizedAdd.length > 0 ? { add: normalizedAdd } : {}),
+            ...(normalizedRemove.length > 0 ? { remove: normalizedRemove } : {}),
+          },
+          baseTags: task.tags ?? [],
+          timezone,
+          displayLabel: `Update tags on "${task.title}"`,
+        });
+        patchTaskAcrossListCaches(queryClient, task.id, (prev) => {
+          const current = new Set(normalizeTagList(prev.tags));
+          for (const t of normalizedAdd) current.add(t);
+          for (const t of normalizedRemove) current.delete(t);
+          return { ...prev, tags: [...current].sort() };
+        });
+      } else if (action === 'archive') {
+        lastRecord = await enqueueTaskArchive(queueEngine, stagingStore, {
+          serverTaskId: task.id,
+          ifMatch: task.etag ?? null,
+          displayLabel: `Archive "${task.title}"`,
+        });
+        patchTaskAcrossListCaches(queryClient, task.id, () => null);
+      } else if (action === 'delete') {
+        lastRecord = await enqueueTaskDelete(queueEngine, stagingStore, {
+          serverTaskId: task.id,
+          ifMatch: task.etag ?? null,
+          displayLabel: `Delete "${task.title}"`,
+        });
+        patchTaskAcrossListCaches(queryClient, task.id, () => null);
+      }
+    }
+    return { status: 'queued', record: lastRecord };
+  };
+
+  if (isOffline) {
+    return enqueueOffline();
+  }
+  if (!apiClient) {
+    return { status: 'error', message: 'Not connected to Instance.' };
+  }
+
+  try {
+    const res = requireData(
+      await apiClient.POST('/api/v1/tasks/bulk', {
+        params: {
+          query: { timezone },
+          header: { 'Idempotency-Key': newIdempotencyKey() },
+        },
+        body: {
+          task_ids: tasks.map((t) => t.id),
+          action,
+          ...(columnId !== undefined ? { column_id: columnId } : {}),
+          ...(priority !== undefined ? { priority } : {}),
+          ...(dueDate !== undefined ? { due_date: dueDate } : {}),
+          ...(dueTime !== undefined ? { due_time: dueTime } : {}),
+          ...(normalizedAdd.length > 0 ? { add_tags: normalizedAdd } : {}),
+          ...(normalizedRemove.length > 0 ? { remove_tags: normalizedRemove } : {}),
+        },
+      }),
+    );
+    invalidateTasksQueries(queryClient, { includeTags: action === 'tag' || action === 'archive' || action === 'delete' });
+    return { status: 'sent', data: res };
+  } catch (err) {
+    if (isLikelyNetworkError(err) && queueEngine && stagingStore) {
+      return enqueueOffline();
+    }
+    return {
+      status: 'error',
+      message: err instanceof Error ? err.message : 'Could not update selected tasks.',
+    };
+  }
+}
+
+export async function executeTaskCreate(
+  input: TaskMutationRuntimeDeps & {
+    readonly title: string;
+    readonly columnId?: string;
+    readonly priority?: TaskPriority;
+    readonly dueDate?: string;
+    readonly dueTime?: string;
+    readonly tags?: readonly string[];
+    readonly links?: readonly TaskLinkInputPayload[];
+    readonly waitingOn?: readonly TaskWaitingOnInputPayload[];
+    readonly timezone: string;
+    readonly nowIso?: string;
+  },
+): Promise<TaskMutationOutcome<TaskResource>> {
+  const {
+    apiClient,
+    queueEngine,
+    stagingStore,
+    isOffline,
+    title,
+    columnId,
+    priority,
+    dueDate,
+    dueTime,
+    tags,
+    links,
+    waitingOn,
+    timezone,
+    nowIso,
+    queryClient,
+  } = input;
+
+  const trimmedTitle = title.trim();
+  if (!trimmedTitle) {
+    return { status: 'error', message: 'Enter a task title.' };
+  }
+  const normalizedTags = normalizeTagList(tags);
+  // S9: Reuse the exact same Idempotency-Key across online POST and network-error offline fallback.
+  const idempotencyKey = newIdempotencyKey();
+
+  const resolveInboxOrFirstStageId = (): string => {
+    if (columnId) {
+      return columnId;
+    }
+    const stageQueries = queryClient.getQueriesData<readonly TaskColumnResource[]>({
+      queryKey: ['tasks', 'stages'],
+    });
+    for (const [, list] of stageQueries) {
+      const inbox = list?.find((s) => s.role === 'inbox') ?? list?.[0];
+      if (inbox) {
+        return inbox.id;
+      }
+    }
+    return '';
+  };
+
+  const enqueueOffline = async (): Promise<TaskMutationOutcome<TaskResource>> => {
+    if (!queueEngine || !stagingStore) {
+      return { status: 'error', message: 'Offline queue is unavailable.' };
+    }
+    const resolvedColumnId = resolveInboxOrFirstStageId();
+    const res = await enqueueTaskCreate(queueEngine, stagingStore, {
+      idempotencyKey,
+      task: {
+        title: trimmedTitle,
+        ...(resolvedColumnId ? { column_id: resolvedColumnId } : {}),
+        ...(priority ? { priority } : {}),
+        ...(dueDate ? { due_date: dueDate } : {}),
+        ...(dueDate && dueTime ? { due_time: dueTime } : {}),
+        ...(normalizedTags.length > 0 ? { tags: normalizedTags } : {}),
+        ...(links && links.length > 0 ? { links } : {}),
+        ...(waitingOn && waitingOn.length > 0 ? { waiting_on: waitingOn } : {}),
+      },
+      timezone,
+      displayLabel: `Create "${trimmedTitle}"`,
+    });
+    const ts = nowIso ?? new Date().toISOString();
+    const optimisticTask: TaskResource = {
+      id: res.localTaskId,
+      task_number: 0,
+      ref: 'T-NEW',
+      column_id: resolvedColumnId,
+      title: trimmedTitle,
+      description: '',
+      priority: priority ?? 'none',
+      position: '0',
+      has_recurrence: false,
+      ...(dueDate ? { due_date: dueDate } : {}),
+      ...(dueDate && dueTime ? { due_time: dueTime } : {}),
+      ...(normalizedTags.length > 0 ? { tags: normalizedTags } : {}),
+      created_at: ts,
+      updated_at: ts,
+      version: 1,
+      etag: '',
+    };
+    queryClient.setQueriesData<readonly TaskResource[]>(
+      { queryKey: ['tasks', 'list', 'all'] },
+      (prev) => (prev ? [optimisticTask, ...prev] : [optimisticTask]),
+    );
+    return { status: 'queued', record: res.record };
+  };
+
+  if (isOffline) {
+    return enqueueOffline();
+  }
+  if (!apiClient) {
+    return { status: 'error', message: 'Not connected to Instance.' };
+  }
+
+  try {
+    const created = requireData(
+      await apiClient.POST('/api/v1/tasks', {
+        params: {
+          query: { timezone },
+          header: { 'Idempotency-Key': idempotencyKey },
+        },
+        body: {
+          title: trimmedTitle,
+          ...(columnId ? { column_id: columnId } : {}),
+          ...(priority ? { priority } : {}),
+          ...(dueDate ? { due_date: dueDate } : {}),
+          ...(dueDate && dueTime ? { due_time: dueTime } : {}),
+          ...(normalizedTags.length > 0 ? { tags: normalizedTags } : {}),
+          ...(links && links.length > 0 ? { links: [...links] } : {}),
+          ...(waitingOn && waitingOn.length > 0 ? { waiting_on: [...waitingOn] } : {}),
+        },
+      }),
+    );
+    queryClient.setQueriesData<readonly TaskResource[]>(
+      { queryKey: ['tasks', 'list', 'all'] },
+      (prev) => (prev ? [created, ...prev] : [created]),
+    );
+    invalidateTasksQueries(queryClient, { includeTags: normalizedTags.length > 0 });
+    return { status: 'sent', data: created };
+  } catch (err) {
+    if (isLikelyNetworkError(err) && queueEngine && stagingStore) {
+      return enqueueOffline();
+    }
+    return {
+      status: 'error',
+      message: err instanceof Error ? err.message : 'Could not create task.',
     };
   }
 }

@@ -8,12 +8,14 @@ import {
   RotateCcw,
   Trash2,
 } from 'lucide-react-native';
-import React, { memo, useMemo } from 'react';
-import { Pressable, StyleSheet, Text, View } from 'react-native';
+import React, { memo, useMemo, useRef, useState } from 'react';
+import { Pressable, StyleSheet, Text, View, type LayoutChangeEvent } from 'react-native';
+import { Gesture, GestureDetector } from 'react-native-gesture-handler';
 
 import type { CalendarDateTimePreferences } from '@/calendar-primitives';
 import { useResponsiveLayout } from '@/layout';
 import {
+  shadowTokenToStyle,
   SwipeableRow,
   type SwipeableExternalGesture,
   type SwipeableRowAction,
@@ -37,13 +39,43 @@ import {
   type TaskResource,
 } from './types';
 
+export interface TaskDragEventPoint {
+  readonly translationX: number;
+  readonly translationY: number;
+  readonly absoluteX: number;
+  readonly absoluteY: number;
+}
+
+export const TASK_LONG_PRESS_LIFT_MS = 320;
+export const TASK_DRAG_ACTIVATION_DISTANCE = 10;
+
 export interface TaskListRowExtensionProps {
   /** Multi-select highlight (used by #1123 long-press selection mode). */
   readonly multiSelected?: boolean;
+  /** True when multi-select mode is active across the list (#1123). */
+  readonly multiSelectActive?: boolean;
+  /** True while this row is lifted via long-press (#1123). */
+  readonly lifted?: boolean;
+  /** Visual drop-target insertion line during List drag (#1123). */
+  readonly dropIndicator?: 'before' | 'after' | null;
   /** Disables swipe gestures when multi-select mode is active (#1123). */
   readonly swipeEnabled?: boolean;
+  /** Enables the unified long-press lift -> release (multi-select) vs drag gesture (#1123). */
+  readonly dragEnabled?: boolean;
   /** Long-press handler for #1123 multi-select / drag initiation. */
   readonly onLongPress?: (task: TaskResource) => void;
+  /** Fires when long-press lifts the row (#1123). */
+  readonly onLongPressLift?: (task: TaskResource) => void;
+  /** Fires when long-press releases without moving past drag threshold -> enters multi-select (#1123). */
+  readonly onLongPressReleaseWithoutDrag?: (task: TaskResource) => void;
+  /** Fires continuously while dragging after long-press lift (#1123). */
+  readonly onDragUpdate?: (task: TaskResource, point: TaskDragEventPoint) => void;
+  /** Fires when a drag finishes (#1123). */
+  readonly onDragEnd?: (task: TaskResource, point: TaskDragEventPoint) => void;
+  /** Fires when a lifted drag cancels without completing (#1123). */
+  readonly onDragCancel?: (task: TaskResource) => void;
+  /** Optional layout measurement callback for List drag hit-testing (#1123). */
+  readonly onRowLayout?: (task: TaskResource, event: LayoutChangeEvent) => void;
   /** External RNGH gesture(s) allowed to recognize simultaneously with row swipe (#1123). */
   readonly simultaneousWithExternalGesture?:
     | SwipeableExternalGesture
@@ -91,13 +123,23 @@ export const TaskListRow = memo(function TaskListRow({
   stageName,
   selected = false,
   multiSelected = false,
+  multiSelectActive = false,
+  lifted = false,
+  dropIndicator = null,
   isLast = false,
   disabled = false,
   swipeEnabled = true,
+  dragEnabled = false,
   openSwipeSide,
   onOpenSwipeSideChange,
   onSelect,
   onLongPress,
+  onLongPressLift,
+  onLongPressReleaseWithoutDrag,
+  onDragUpdate,
+  onDragEnd,
+  onDragCancel,
+  onRowLayout,
   onToggleComplete,
   onSnooze,
   onDelete,
@@ -108,10 +150,120 @@ export const TaskListRow = memo(function TaskListRow({
 }: TaskListRowProps) {
   const layout = useResponsiveLayout();
   const { theme, surface } = useTheme();
-  const { colors, radii, spacing, typography } = theme;
+  const { colors, radii, shadows, spacing, typography } = theme;
   const effectiveSurface = layout.isPhone ? 'phone' : surface;
   const metrics = allSurfaceMetrics[effectiveSurface];
   const isCardSurface = metrics.itemUsesCard;
+
+  const hasUnifiedLongPressDrag = Boolean(
+    dragEnabled &&
+      !disabled &&
+      (onLongPressLift || onLongPressReleaseWithoutDrag || onDragUpdate || onDragEnd),
+  );
+  const liftedRef = useRef(false);
+  const movedRef = useRef(false);
+  const [dragOffset, setDragOffset] = useState<{ readonly x: number; readonly y: number } | null>(
+    null,
+  );
+  const dragCallbacksRef = useRef({
+    task,
+    onLongPress,
+    onLongPressLift,
+    onLongPressReleaseWithoutDrag,
+    onDragUpdate,
+    onDragEnd,
+    onDragCancel,
+  });
+  dragCallbacksRef.current = {
+    task,
+    onLongPress,
+    onLongPressLift,
+    onLongPressReleaseWithoutDrag,
+    onDragUpdate,
+    onDragEnd,
+    onDragCancel,
+  };
+
+  const longPressDragGesture = useMemo(() => {
+    if (!hasUnifiedLongPressDrag) {
+      return null;
+    }
+    return Gesture.Pan()
+      .withTestId(`task-list-drag-${task.id}`)
+      .activateAfterLongPress(TASK_LONG_PRESS_LIFT_MS)
+      .enabled(true)
+      .runOnJS(true)
+      .onStart(() => {
+        liftedRef.current = true;
+        movedRef.current = false;
+        setDragOffset({ x: 0, y: 0 });
+        void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => undefined);
+        dragCallbacksRef.current.onLongPressLift?.(dragCallbacksRef.current.task);
+      })
+      .onUpdate((event) => {
+        if (!liftedRef.current) {
+          return;
+        }
+        const dist = Math.hypot(event.translationX, event.translationY);
+        if (!movedRef.current && dist >= TASK_DRAG_ACTIVATION_DISTANCE) {
+          movedRef.current = true;
+        }
+        if (movedRef.current) {
+          setDragOffset({ x: event.translationX, y: event.translationY });
+          dragCallbacksRef.current.onDragUpdate?.(dragCallbacksRef.current.task, {
+            translationX: event.translationX,
+            translationY: event.translationY,
+            absoluteX: event.absoluteX,
+            absoluteY: event.absoluteY,
+          });
+        }
+      })
+      .onEnd((event) => {
+        if (!liftedRef.current) {
+          return;
+        }
+        const wasMoved = movedRef.current;
+        liftedRef.current = false;
+        movedRef.current = false;
+        setDragOffset(null);
+        if (!wasMoved) {
+          if (dragCallbacksRef.current.onLongPressReleaseWithoutDrag) {
+            dragCallbacksRef.current.onLongPressReleaseWithoutDrag(
+              dragCallbacksRef.current.task,
+            );
+          } else {
+            dragCallbacksRef.current.onLongPress?.(dragCallbacksRef.current.task);
+          }
+          return;
+        }
+        dragCallbacksRef.current.onDragEnd?.(dragCallbacksRef.current.task, {
+          translationX: event.translationX,
+          translationY: event.translationY,
+          absoluteX: event.absoluteX,
+          absoluteY: event.absoluteY,
+        });
+      })
+      .onFinalize(() => {
+        if (liftedRef.current) {
+          liftedRef.current = false;
+          movedRef.current = false;
+          setDragOffset(null);
+          dragCallbacksRef.current.onDragCancel?.(dragCallbacksRef.current.task);
+        }
+      });
+  }, [hasUnifiedLongPressDrag, task.id]);
+
+  const combinedSimultaneousGestures = useMemo(() => {
+    const base: SwipeableExternalGesture[] = simultaneousWithExternalGesture
+      ? Array.isArray(simultaneousWithExternalGesture)
+        ? [...(simultaneousWithExternalGesture as readonly SwipeableExternalGesture[])]
+        : [simultaneousWithExternalGesture as SwipeableExternalGesture]
+      : [];
+    if (longPressDragGesture) {
+      base.push(longPressDragGesture);
+    }
+    return base.length > 0 ? base : undefined;
+  }, [longPressDragGesture, simultaneousWithExternalGesture]);
 
   const isDone = isTaskEffectivelyDone(task, today);
   const blocked = isTaskBlocked(task);
@@ -204,36 +356,71 @@ export const TaskListRow = memo(function TaskListRow({
       }
     : undefined;
 
+  const isVisuallyLifted = lifted || dragOffset !== null;
+  const liftedShadow = isVisuallyLifted
+    ? shadowTokenToStyle(shadows.shadowOverlay)
+    : undefined;
+  const liftedTransformStyle = isVisuallyLifted
+    ? {
+        transform: [
+          { translateX: dragOffset?.x ?? 0 },
+          { translateY: dragOffset?.y ?? 0 },
+          { scale: 1.015 },
+        ],
+        zIndex: 50,
+      }
+    : undefined;
+
   const rowContent = (
-    <Pressable
-      testID={`task-list-row-${task.id}`}
-      disabled={disabled}
-      onPress={onSelect ? () => onSelect(task) : undefined}
-      onLongPress={onLongPress ? () => onLongPress(task) : undefined}
-      accessibilityRole="button"
-      accessibilityLabel={`${task.title}, ${isDone ? 'Completed' : 'Open'}`}
-      accessibilityState={{ selected: isHighlighted, disabled }}
-      style={({ pressed }) => [
-        styles.rowSurface,
-        isCardSurface
-          ? {
-              borderRadius: metrics.itemRadius,
-              borderWidth: 1,
-              borderColor: isHighlighted ? colors.selectionBorder : colors.borderHairline,
-              backgroundColor: pressed ? colors.bgHover : baseBackgroundColor,
-              paddingHorizontal: spacing.lg,
-              paddingVertical: spacing.md,
-            }
-          : {
-              borderRadius: 0,
-              borderBottomWidth: isLast ? 0 : 1,
-              borderBottomColor: colors.borderHairline,
-              backgroundColor: pressed ? colors.bgHover : baseBackgroundColor,
-              paddingHorizontal: metrics.contentPaddingHorizontal,
-              paddingVertical: spacing.md,
-            },
-      ]}
+    <View
+      onLayout={onRowLayout ? (event) => onRowLayout(task, event) : undefined}
+      style={[styles.rowWrapper, isVisuallyLifted ? styles.rowWrapperLifted : undefined]}
     >
+      {dropIndicator === 'before' ? (
+        <View
+          testID={`task-list-drop-before-${task.id}`}
+          pointerEvents="none"
+          style={[styles.dropLine, styles.dropLineTop, { backgroundColor: colors.accent }]}
+        />
+      ) : null}
+
+      <Pressable
+        testID={`task-list-row-${task.id}`}
+        disabled={disabled}
+        onPress={onSelect ? () => onSelect(task) : undefined}
+        onLongPress={
+          !hasUnifiedLongPressDrag && onLongPress ? () => onLongPress(task) : undefined
+        }
+        accessibilityRole="button"
+        accessibilityLabel={`${task.title}, ${isDone ? 'Completed' : 'Open'}`}
+        accessibilityState={{ selected: isHighlighted, disabled }}
+        style={({ pressed }) => [
+          styles.rowSurface,
+          isCardSurface
+            ? {
+                borderRadius: metrics.itemRadius,
+                borderWidth: 1,
+                borderColor:
+                  isVisuallyLifted || isHighlighted
+                    ? colors.selectionBorder
+                    : colors.borderHairline,
+                backgroundColor: pressed ? colors.bgHover : baseBackgroundColor,
+                paddingHorizontal: spacing.lg,
+                paddingVertical: spacing.md,
+              }
+            : {
+                borderRadius: 0,
+                borderBottomWidth: isLast ? 0 : 1,
+                borderBottomColor: colors.borderHairline,
+                backgroundColor: pressed ? colors.bgHover : baseBackgroundColor,
+                paddingHorizontal: metrics.contentPaddingHorizontal,
+                paddingVertical: spacing.md,
+              },
+          isVisuallyLifted ? styles.rowLifted : undefined,
+          liftedTransformStyle,
+          liftedShadow,
+        ]}
+      >
       {isHighlighted && !isCardSurface ? (
         <View
           pointerEvents="none"
@@ -424,9 +611,18 @@ export const TaskListRow = memo(function TaskListRow({
         ) : null}
       </View>
     </Pressable>
+
+      {dropIndicator === 'after' ? (
+        <View
+          testID={`task-list-drop-after-${task.id}`}
+          pointerEvents="none"
+          style={[styles.dropLine, styles.dropLineBottom, { backgroundColor: colors.accent }]}
+        />
+      ) : null}
+    </View>
   );
 
-  return (
+  const swipeRow = (
     <SwipeableRow
       testID={`task-swipe-row-${task.id}`}
       panTestID={`task-row-pan-${task.id}`}
@@ -436,22 +632,52 @@ export const TaskListRow = memo(function TaskListRow({
       leftActions={leftActions}
       enableFullSwipeRight={true}
       enableFullSwipeLeft={false}
-      enabled={swipeEnabled && !disabled}
+      enabled={swipeEnabled && !multiSelectActive && !isVisuallyLifted && !disabled}
       openSide={openSwipeSide}
       onOpenSideChange={onOpenSwipeSideChange}
-      simultaneousWithExternalGesture={simultaneousWithExternalGesture}
+      simultaneousWithExternalGesture={combinedSimultaneousGestures}
       blocksExternalGesture={blocksExternalGesture}
       containerStyle={rowOuterStyle}
     >
       {rowContent}
     </SwipeableRow>
   );
+
+  if (longPressDragGesture) {
+    return (
+      <GestureDetector gesture={longPressDragGesture}>{swipeRow}</GestureDetector>
+    );
+  }
+  return swipeRow;
 });
 
 const styles = StyleSheet.create({
+  rowWrapper: {
+    position: 'relative',
+  },
+  rowWrapperLifted: {
+    zIndex: 50,
+  },
   rowSurface: {
     position: 'relative',
     minHeight: 44,
+  },
+  rowLifted: {
+    opacity: 0.94,
+  },
+  dropLine: {
+    position: 'absolute',
+    left: 12,
+    right: 12,
+    height: 2,
+    borderRadius: 1,
+    zIndex: 10,
+  },
+  dropLineTop: {
+    top: 0,
+  },
+  dropLineBottom: {
+    bottom: 0,
   },
   activeEdge: {
     position: 'absolute',
