@@ -1938,4 +1938,131 @@ describe('EmailScreen live integration (grouped vs flat, Pending Changes swipes,
       queryClient.clear();
     }
   });
+
+  it('returns smoothly to All Inboxes when re-tapping the Email tab from filtered views (Snoozed, Starred, Drafts, Follow-ups, folder) with removeClippedSubviews={false} and per-view list container keys (#1103)', async () => {
+    jest.spyOn(Dimensions, 'get').mockReturnValue({
+      width: 390,
+      height: 844,
+      scale: 3,
+      fontScale: 1,
+    });
+
+    const apiClient = createMockMailApiClient({ grouping: true });
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: 0 } },
+    });
+
+    const view = await render(
+      <QueryClientProvider client={queryClient}>
+        <SafeAreaProvider
+          initialMetrics={{
+            frame: { x: 0, y: 0, width: 390, height: 844 },
+            insets: { top: 0, right: 0, bottom: 0, left: 0 },
+          }}
+        >
+          <ThemeProvider initialMode="light">
+            <AppShell activeRoute="email" onNavigate={jest.fn()}>
+              <EmailScreen apiClient={apiClient} queryClient={queryClient} />
+            </AppShell>
+          </ThemeProvider>
+        </SafeAreaProvider>
+      </QueryClientProvider>,
+    );
+
+    try {
+      await waitFor(() => {
+        const list = screen.getByTestId('email-section-list');
+        expect(list.props.removeClippedSubviews).toBe(false);
+        expect(screen.getByTestId('email-list-container-chronological:folder:mfl_inbox_1')).toBeTruthy();
+        expect(screen.getByTestId('email-row-thr_live_1')).toBeTruthy();
+      });
+
+      const assertAllInboxesActive = async () => {
+        await waitFor(() => {
+          const list = screen.getByTestId('email-section-list');
+          expect(list.props.removeClippedSubviews).toBe(false);
+          expect(screen.getByTestId('email-list-container-chronological:unified:all_inboxes')).toBeTruthy();
+          expect(screen.getByTestId('email-row-thr_live_1')).toBeTruthy();
+        });
+      };
+
+      // 1. Filtered unified views (Snoozed, Starred/Flagged) -> re-tap Email tab -> All Inboxes
+      for (const [drawerTestId, expectedContainerId] of [
+        ['email-drawer-unified-snoozed', 'email-list-container-chronological:unified:snoozed'],
+        ['email-drawer-unified-flagged', 'email-list-container-chronological:unified:flagged'],
+      ] as const) {
+        await fireEvent.press(screen.getByTestId('email-drawer-toggle'));
+        await waitFor(() => {
+          expect(screen.getByTestId(drawerTestId)).toBeTruthy();
+        });
+        await fireEvent.press(screen.getByTestId(drawerTestId));
+        await waitFor(() => {
+          expect(screen.getByTestId(expectedContainerId)).toBeTruthy();
+          expect(screen.getByTestId('email-section-list').props.removeClippedSubviews).toBe(false);
+        });
+
+        await fireEvent.press(screen.getByTestId('nav-tab-email'));
+        await assertAllInboxesActive();
+      }
+
+      // 2. Drafts (FlatList) -> re-tap Email tab -> All Inboxes (SectionList)
+      await fireEvent.press(screen.getByTestId('email-drawer-toggle'));
+      await waitFor(() => {
+        expect(screen.getByTestId('email-drawer-unified-drafts')).toBeTruthy();
+      });
+      await fireEvent.press(screen.getByTestId('email-drawer-unified-drafts'));
+      await waitFor(() => {
+        expect(screen.getByTestId('email-list-container-drafts:unified:drafts')).toBeTruthy();
+        expect(screen.getByTestId('email-drafts-list').props.removeClippedSubviews).toBe(false);
+      });
+      await fireEvent.press(screen.getByTestId('nav-tab-email'));
+      await assertAllInboxesActive();
+
+      // 3. Follow-ups (specialized SectionList) -> re-tap Email tab -> All Inboxes (chronological SectionList)
+      await fireEvent.press(screen.getByTestId('email-drawer-toggle'));
+      await waitFor(() => {
+        expect(screen.getByTestId('email-drawer-unified-follow_ups')).toBeTruthy();
+      });
+      await fireEvent.press(screen.getByTestId('email-drawer-unified-follow_ups'));
+      await waitFor(() => {
+        expect(screen.getByTestId('email-list-container-follow_ups:follow_ups')).toBeTruthy();
+        expect(screen.getByTestId('email-followups-list').props.removeClippedSubviews).toBe(false);
+      });
+      await fireEvent.press(screen.getByTestId('nav-tab-email'));
+      await assertAllInboxesActive();
+
+      // 4. Account folder view -> re-tap Email tab -> All Inboxes
+      await fireEvent.press(screen.getByTestId('email-drawer-toggle'));
+      await waitFor(() => {
+        expect(screen.getByTestId('email-drawer-account-toggle-mac_1')).toBeTruthy();
+      });
+      await fireEvent.press(screen.getByTestId('email-drawer-account-toggle-mac_1'));
+      await waitFor(() => {
+        expect(screen.getByTestId('email-drawer-folder-mfl_inbox_1')).toBeTruthy();
+      });
+      await fireEvent.press(screen.getByTestId('email-drawer-folder-mfl_inbox_1'));
+      await waitFor(() => {
+        expect(screen.getByTestId('email-list-container-chronological:folder:mfl_inbox_1')).toBeTruthy();
+        expect(screen.getByTestId('email-section-list').props.removeClippedSubviews).toBe(false);
+      });
+      await fireEvent.press(screen.getByTestId('nav-tab-email'));
+      await assertAllInboxesActive();
+
+      // 5. Mail View (VIP) -> re-tap Email tab -> All Inboxes
+      await fireEvent.press(screen.getByTestId('email-drawer-toggle'));
+      await waitFor(() => {
+        expect(screen.getByTestId('email-drawer-view-vip')).toBeTruthy();
+      });
+      await fireEvent.press(screen.getByTestId('email-drawer-view-vip'));
+      await waitFor(() => {
+        expect(screen.getByTestId('email-list-container-chronological:mail_view:vip')).toBeTruthy();
+        expect(screen.getByTestId('email-section-list').props.removeClippedSubviews).toBe(false);
+      });
+      await fireEvent.press(screen.getByTestId('nav-tab-email'));
+      await assertAllInboxesActive();
+    } finally {
+      await view.unmount();
+      queryClient.clear();
+    }
+  });
 });

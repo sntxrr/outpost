@@ -849,6 +849,7 @@ function CalendarMonthViewInner({
                   data={selectedCell.items}
                   keyExtractor={(item) => item.key}
                   renderItem={renderSheetItem}
+                  removeClippedSubviews={false}
                   contentContainerStyle={
                     isCard ? { paddingVertical: spacing.sm } : undefined
                   }

@@ -1127,6 +1127,7 @@ export function CalendarSettingsScreen({
               data={defaultCalendarOptions}
               keyExtractor={(item) => (item.kind === 'automatic' ? '__auto__' : item.id)}
               bounces={false}
+              removeClippedSubviews={false}
               renderItem={({ item, index }) => {
                 const isLast = index === defaultCalendarOptions.length - 1;
                 if (item.kind === 'automatic') {

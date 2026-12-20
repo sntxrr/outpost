@@ -853,6 +853,7 @@ const BoardStageColumn = memo(function BoardStageColumn({
         onScroll={(event) => onStageListScroll(stage.id, event.nativeEvent.contentOffset.y)}
         scrollEventThrottle={16}
         showsVerticalScrollIndicator={false}
+        removeClippedSubviews={false}
         contentContainerStyle={styles.columnCardsContent}
         refreshControl={
           onRefresh ? (
@@ -1596,6 +1597,7 @@ export const TasksBoardView = memo(function TasksBoardView({
           onScroll={handleBoardScroll}
           scrollEventThrottle={16}
           showsHorizontalScrollIndicator={false}
+          removeClippedSubviews={false}
           contentContainerStyle={[
             styles.boardRow,
             isInset
