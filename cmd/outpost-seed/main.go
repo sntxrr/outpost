@@ -166,6 +166,10 @@ func execute(ctx context.Context, args []string, env map[string]string, stdout, 
 		if res.Password != "" {
 			loginLine = fmt.Sprintf("Login: %s (username: %s, password: %s, workspace %s)", res.Email, res.Username, res.Password, res.WorkspaceID)
 		}
+		shareLine := fmt.Sprintf("Share Links: %d active", res.Counts.ShareLinks)
+		if res.ShareLinkPassword != "" {
+			shareLine = fmt.Sprintf("Share Links: %d active (password-protected Share Link password: %s)", res.Counts.ShareLinks, res.ShareLinkPassword)
+		}
 		_, err = fmt.Fprintf(stdout,
 			"Seeded Showcase Workspace in %s\n"+
 				"Anchor: %s\n"+
@@ -176,7 +180,7 @@ func execute(ctx context.Context, args []string, env map[string]string, stdout, 
 				"Contacts: %d contacts across %d address books and %d groups (%d contacts_fts rows)\n"+
 				"Tasks: %d tasks (%d tasks_fts rows)\n"+
 				"Email: %d messages in %d threads across %d folders (%d mail_fts rows, %d cached blobs)\n"+
-				"Share Links: %d active\n"+
+				"%s\n"+
 				"SQLite busy logs: %d | Peak heap: %.1f MiB | Peak sys: %.1f MiB | Total: %dms\n",
 			res.DataDir,
 			res.Anchor,
@@ -187,7 +191,7 @@ func execute(ctx context.Context, args []string, env map[string]string, stdout, 
 			res.Counts.Contacts, res.Counts.AddressBooks, res.Counts.ContactGroups, res.Counts.ContactsFTS,
 			res.Counts.Tasks, res.Counts.TasksFTSRows,
 			res.Counts.MailMessages, res.Counts.MailThreads, res.Counts.MailFolders, res.Counts.MailFTSRows, res.Counts.MailBlobs,
-			res.Counts.ShareLinks,
+			shareLine,
 			res.SQLiteBusyLogs,
 			float64(res.PeakHeapBytes)/(1024*1024),
 			float64(res.PeakSysBytes)/(1024*1024),
