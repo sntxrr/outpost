@@ -20,7 +20,9 @@ export type NativeMarkdownBlock =
   | { readonly kind: 'checkbox'; readonly depth: number; readonly checked: boolean; readonly children: readonly NativeMarkdownInlineNode[]; readonly lineIndex: number }
   | { readonly kind: 'blockquote'; readonly depth: number; readonly children: readonly NativeMarkdownInlineNode[]; readonly lineIndex: number }
   | { readonly kind: 'codeBlock'; readonly language: string; readonly code: string; readonly lineIndex: number }
-  | { readonly kind: 'hr'; readonly lineIndex: number };
+  | { readonly kind: 'hr'; readonly lineIndex: number }
+  /** A run of blank lines between blocks, shown as that many empty lines (like the editor). */
+  | { readonly kind: 'blank'; readonly lines: number; readonly lineIndex: number };
 
 const ASCII_CONTROL_RE = /[\u0000-\u001F\u007F]/;
 const HTTP_SCHEME_RE = /^https?:\/\/[^/\s?#]/i;
@@ -274,12 +276,19 @@ export function parseNativeMarkdownBlocks(markdown: string): NativeMarkdownBlock
   const blocks: NativeMarkdownBlock[] = [];
 
   let i = 0;
+  let blankStart = -1;
   while (i < lines.length) {
     const line = lines[i] ?? '';
     if (!line.trim()) {
+      if (blankStart < 0) blankStart = i;
       i += 1;
       continue;
     }
+    // Blank lines between blocks keep their space; leading and trailing ones add none.
+    if (blankStart >= 0 && blocks.length > 0) {
+      blocks.push({ kind: 'blank', lines: i - blankStart, lineIndex: blankStart });
+    }
+    blankStart = -1;
 
     // Fenced code block
     const fenceMatch = FENCE_LINE_RE.exec(line);

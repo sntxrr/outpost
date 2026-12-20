@@ -1,10 +1,15 @@
 import { CompletionContext } from '@codemirror/autocomplete';
+import { insertNewlineAndIndent } from '@codemirror/commands';
 import { Compartment, EditorSelection, EditorState } from '@codemirror/state';
 import { EditorView, getTooltip, showTooltip } from '@codemirror/view';
 import { describe, expect, it, vi } from 'vitest';
 import {
   attachmentHostAdapter,
   attachmentWidgets,
+  caretInsideCompletionTrigger,
+  isSentenceStartPrefix,
+  markdownReturn,
+  setBlockStyle,
   completeAttachment,
   completeItemLink,
   completeNoteTag,
@@ -806,5 +811,142 @@ describe('@outpost/notes-editor-core: CodeMirror-free emoji and session entry po
     await session.flushSave();
     expect(session.getSnapshot().problem?.kind).toBe('conflict');
     session.dispose();
+  });
+});
+
+describe('@outpost/notes-editor-core: mobile keyboard input', () => {
+  function mobileNoteState(doc: string, anchor: number) {
+    return finishParse(createMarkdownEditorState({
+      doc,
+      mode: 'styled',
+      profile: 'mobile',
+      modeCompartment: new Compartment(),
+      initialSelection: { anchor, head: anchor },
+    }));
+  }
+
+  function runStateCommand(state: EditorState, command: (target: { state: EditorState; dispatch: (tr: import('@codemirror/state').Transaction) => void }) => boolean) {
+    let next = state;
+    const handled = command({ state, dispatch: (tr) => { next = tr.state; } });
+    expect(handled).toBe(true);
+    return finishParse(next);
+  }
+
+  function typeChar(state: EditorState, text: string, userEvent = 'input.type') {
+    const head = state.selection.main.head;
+    return finishParse(state.update({
+      changes: { from: head, insert: text },
+      selection: { anchor: head + text.length },
+      userEvent,
+    }).state);
+  }
+
+  function contentAttribute(state: EditorState, name: string): string | undefined {
+    let value: string | undefined;
+    for (const attrs of [...state.facet(EditorView.contentAttributes)].reverse()) {
+      const resolved = typeof attrs === 'function' ? undefined : attrs;
+      if (resolved && typeof resolved[name] === 'string') value = resolved[name];
+    }
+    return value;
+  }
+
+  it('asks phone keyboards for sentence capitalization on every mobile surface but leaves web untouched', () => {
+    const note = mobileNoteState('Hello', 5);
+    expect(contentAttribute(note, 'autocapitalize')).toBe('sentences');
+    const scratchpad = createStandaloneMarkdownState({ doc: '', surface: 'scratchpad', profile: 'mobile' });
+    expect(contentAttribute(scratchpad, 'autocapitalize')).toBe('sentences');
+    const web = createMarkdownEditorState({ doc: 'Hello', mode: 'styled', modeCompartment: new Compartment() });
+    expect(contentAttribute(web, 'autocapitalize')).toBeUndefined();
+  });
+
+  it('capitalizes the first letter typed after Enter continues a checklist, a bullet, or a new line', () => {
+    const checklist = runStateCommand(mobileNoteState('- [ ] Buy milk', 14), markdownReturn);
+    expect(checklist.doc.toString()).toBe('- [ ] Buy milk\n- [ ] ');
+    expect(typeChar(typeChar(checklist, 'b'), 'r').doc.toString()).toBe('- [ ] Buy milk\n- [ ] Br');
+
+    const bullets = runStateCommand(mobileNoteState('- Eggs', 6), markdownReturn);
+    expect(typeChar(bullets, 'f').doc.toString()).toBe('- Eggs\n- F');
+
+    const paragraph = runStateCommand(mobileNoteState('First line.', 11), insertNewlineAndIndent);
+    expect(typeChar(paragraph, 's').doc.toString()).toBe('First line.\nS');
+  });
+
+  it('capitalizes after a toolbar checklist on an empty line, only once, and never inside code or mid-sentence', () => {
+    const toolbar = runStateCommand(mobileNoteState('', 0), setBlockStyle('checklist'));
+    expect(toolbar.doc.toString()).toBe('- [ ] ');
+    expect(typeChar(toolbar, 'c').doc.toString()).toBe('- [ ] C');
+
+    // Deleting the capital and retyping keeps the user's lowercase choice.
+    const typed = typeChar(toolbar, 'c');
+    const deleted = finishParse(typed.update({ changes: { from: 6, to: 7 }, userEvent: 'delete.backward' }).state);
+    expect(typeChar(deleted, 'c').doc.toString()).toBe('- [ ] c');
+
+    // IME composition text is left to the keyboard.
+    expect(typeChar(toolbar, 'c', 'input.type.compose').doc.toString()).toBe('- [ ] c');
+
+    // Enter that splits a sentence keeps the following text as-is.
+    const split = runStateCommand(mobileNoteState('one two', 3), insertNewlineAndIndent);
+    expect(split.doc.toString()).toBe('one\ntwo');
+    expect(typeChar(split, 'x').doc.toString()).toBe('one\nxtwo');
+
+    // Inside fenced code nothing changes.
+    const fenced = runStateCommand(mobileNoteState('```\ncode', 8), insertNewlineAndIndent);
+    expect(typeChar(fenced, 'v').doc.toString().endsWith('v')).toBe(true);
+
+    expect(isSentenceStartPrefix('  - [x] ')).toBe(true);
+    expect(isSentenceStartPrefix('> 1. ')).toBe(true);
+    expect(isSentenceStartPrefix('- word ')).toBe(false);
+  });
+
+  it('keeps [[ and @ autocomplete open with a hint on mobile when a query has no matches yet, and stays valid only for the same query', async () => {
+    const emptyNotes: WikilinkHostAdapter = {
+      suggestNotes: async () => [],
+      resolveNote: async () => ({ status: 'missing' }),
+      openNote: () => {},
+    };
+    const wikiDoc = 'See [[Meeting no';
+    const mobileWiki = finishParse(createMarkdownEditorState({
+      doc: wikiDoc,
+      mode: 'styled',
+      profile: 'mobile',
+      modeCompartment: new Compartment(),
+      initialSelection: { anchor: wikiDoc.length, head: wikiDoc.length },
+      resourceExtensions: [wikilinkHostAdapter.of(emptyNotes)],
+    }));
+    const wikiHint = await completeWikilink(new CompletionContext(mobileWiki, wikiDoc.length, false));
+    expect(wikiHint?.options.map((o) => o.label)).toEqual(['No matches yet — keep typing']);
+    const validFor = wikiHint?.validFor as (text: string) => boolean;
+    expect(validFor('[[Meeting no]]')).toBe(true);
+    expect(validFor('[[Meeting not')).toBe(false);
+
+    const webWiki = finishParse(createMarkdownEditorState({
+      doc: wikiDoc,
+      mode: 'styled',
+      modeCompartment: new Compartment(),
+      initialSelection: { anchor: wikiDoc.length, head: wikiDoc.length },
+      resourceExtensions: [wikilinkHostAdapter.of(emptyNotes)],
+    }));
+    expect(await completeWikilink(new CompletionContext(webWiki, wikiDoc.length, false))).toBeNull();
+
+    const emptySearch: ItemLinkAutocompleteAdapter = {
+      searchItems: async () => [],
+      resolveCanonicalURI: async () => null,
+    };
+    const atDoc = 'Ask @maya l';
+    const mobileAt = finishParse(createMarkdownEditorState({
+      doc: atDoc,
+      mode: 'styled',
+      profile: 'mobile',
+      modeCompartment: new Compartment(),
+      initialSelection: { anchor: atDoc.length, head: atDoc.length },
+      resourceExtensions: [itemLinkAutocompleteAdapter.of(emptySearch)],
+    }));
+    const atHint = await completeItemLink(new CompletionContext(mobileAt, atDoc.length, true));
+    expect(atHint?.options.map((o) => o.label)).toEqual(['No matches yet — keep typing']);
+    expect((atHint?.validFor as (text: string) => boolean)('@maya l')).toBe(true);
+
+    expect(caretInsideCompletionTrigger(mobileAt)).toBe(true);
+    expect(caretInsideCompletionTrigger(mobileWiki)).toBe(true);
+    expect(caretInsideCompletionTrigger(mobileNoteState('Closed [[Note]] here', 20))).toBe(false);
   });
 });

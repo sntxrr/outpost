@@ -1,8 +1,3 @@
-import {
-  searchEmojis,
-  type EmojiDataset,
-  type EmojiEntry,
-} from '@outpost/notes-editor-core/emoji';
 import * as Haptics from 'expo-haptics';
 import {
   AtSign,
@@ -17,20 +12,15 @@ import {
   ListTodo,
   Minus,
   Paperclip,
-  Redo2,
-  Smile,
   Strikethrough,
   Table2,
-  Undo2,
-  X,
 } from 'lucide-react-native';
-import React, { useMemo, useState } from 'react';
+import React, { useState } from 'react';
 import {
   Pressable,
   ScrollView,
   StyleSheet,
   Text,
-  TextInput,
   View,
 } from 'react-native';
 import {
@@ -43,7 +33,6 @@ import { useResponsiveLayout } from '@/layout';
 import { HairlineDivider } from '@/surfaces';
 import { useTheme } from '@/theme';
 
-import { getMobileEmojiDataset } from './emoji-loader';
 import type {
   MarkdownEditorSurface,
   MarkdownFormatCommand,
@@ -70,30 +59,10 @@ const TEXT_STYLE_CHOICES: readonly TextStyleChoice[] = [
   { command: 'codeBlock', label: 'Code block', active: (s) => s.block === 'code' },
 ] as const;
 
-const QUICK_EMOJI_HEXCODES: readonly string[] = [
-  '1F680', // 🚀
-  '2705',  // ✅
-  '1F525', // 🔥
-  '1F44D', // 👍
-  '2764',  // ❤️
-  '1F389', // 🎉
-  '1F4A1', // 💡
-  '1F4C5', // 📅
-  '1F4DD', // 📝
-  '1F440', // 👀
-  '26A0',  // ⚠️
-  '1F3AF', // 🎯
-  '1F64F', // 🙏
-  '1F60A', // 😊
-  '1F914', // 🤔
-  '2B50',  // ⭐
-];
-
 export interface MarkdownFormattingBarProps {
   readonly surface?: MarkdownEditorSurface;
   readonly formatState: MarkdownFormatState;
   readonly onCommand: (command: MarkdownFormatCommand) => void;
-  readonly onInsertEmoji?: (emoji: string) => void;
   readonly onOpenItemLink?: () => void;
   readonly onAttach?: () => void;
   readonly onDismissKeyboard: () => void;
@@ -105,17 +74,20 @@ export interface MarkdownFormattingBarProps {
  * Native React Native `<KeyboardStickyView>` formatting bar driving the Expo
  * `"use dom"` CodeMirror 6 editor (`MarkdownEditorDom`).
  *
- * - On `surface="task"` (Wave 2): Text Style (`Aa`), Bold, Italic, Checklist,
- *   Indent, Outdent, Link, Emoji, Undo, Redo, and Dismiss keyboard — hiding
- *   `@` Item Link, Attach, Table, and Horizontal Rule.
- * - On `surface="note" | "scratchpad"` (Wave 3): also reveals `@` Item Link,
- *   Attach, Table, and Horizontal Rule.
+ * - On `surface="task"`: Text Style (`Aa`), Bold, Italic, Checklist, Indent,
+ *   Outdent, Link and Dismiss keyboard — no `@` Item Link, Attach, Table or
+ *   Horizontal Rule.
+ * - On Notes, Drive `.md`, `Scratchpad` and `Workbench`: also `@` Item Link,
+ *   Table and Horizontal Rule, plus Attach when the screen supplies `onAttach`.
+ *
+ * There are no Undo, Redo or Emoji buttons: the keyboard's own undo (shake or
+ * three-finger swipe on iOS) covers undo, and `:emoji:` shortcodes still work
+ * from any keyboard.
  */
 export function MarkdownFormattingBar({
   surface = 'task',
   formatState,
   onCommand,
-  onInsertEmoji,
   onOpenItemLink,
   onAttach,
   onDismissKeyboard,
@@ -129,30 +101,6 @@ export function MarkdownFormattingBar({
   const { colors, radii, spacing, typography } = theme;
 
   const [textStyleOpen, setTextStyleOpen] = useState(false);
-  const [emojiOpen, setEmojiOpen] = useState(false);
-  const [emojiQuery, setEmojiQuery] = useState('');
-  const emojiDataset = useMemo<EmojiDataset | null>(
-    () => (emojiOpen ? getMobileEmojiDataset() : null),
-    [emojiOpen],
-  );
-
-  const displayedEmojis = useMemo<readonly EmojiEntry[]>(() => {
-    if (!emojiDataset) return [];
-    const trimmed = emojiQuery.trim();
-    if (trimmed) {
-      return searchEmojis(emojiDataset, trimmed, { limit: 24 });
-    }
-    const quick: EmojiEntry[] = [];
-    for (const hex of QUICK_EMOJI_HEXCODES) {
-      const found =
-        emojiDataset.byHexcode.get(hex) ??
-        emojiDataset.byHexcode.get(`${hex}-FE0F`);
-      if (found) quick.push(found);
-    }
-    if (quick.length > 0) return quick;
-    return emojiDataset.entries.slice(0, 24);
-  }, [emojiDataset, emojiQuery]);
-
   const isCompact = layout.isCompactLandscape;
   const barHeight = isCompact ? MARKDOWN_BAR_COMPACT_HEIGHT : MARKDOWN_BAR_HEIGHT;
   const buttonSize = isCompact ? 34 : 36;
@@ -170,25 +118,11 @@ export function MarkdownFormattingBar({
     onCommand(command);
     if (closeTrays) {
       setTextStyleOpen(false);
-      setEmojiOpen(false);
     }
   };
 
   const handleToggleTextStyle = () => {
-    setEmojiOpen(false);
     setTextStyleOpen((prev) => !prev);
-  };
-
-  const handleToggleEmoji = () => {
-    setTextStyleOpen(false);
-    setEmojiOpen((prev) => !prev);
-  };
-
-  const handlePickEmoji = (emoji: string) => {
-    void Haptics.selectionAsync().catch(() => undefined);
-    onInsertEmoji?.(emoji);
-    setEmojiOpen(false);
-    setEmojiQuery('');
   };
 
   return (
@@ -321,85 +255,6 @@ export function MarkdownFormattingBar({
                 strokeWidth={1.9}
               />
             </Pressable>
-          </ScrollView>
-        </View>
-      ) : null}
-
-      {emojiOpen ? (
-        <View
-          testID="md-emoji-tray"
-          accessibilityLabel="Emoji picker"
-          style={[
-            styles.tray,
-            {
-              backgroundColor: colors.bgElevated,
-              borderTopColor: colors.borderHairline,
-              paddingHorizontal: spacing.sm,
-              paddingVertical: spacing.xs,
-              gap: spacing.xs,
-            },
-          ]}
-        >
-          <View
-            style={[
-              styles.emojiSearchRow,
-              {
-                backgroundColor: colors.bgSubtle,
-                borderColor: colors.borderHairline,
-                borderRadius: radii.sm,
-              },
-            ]}
-          >
-            <TextInput
-              testID="md-emoji-search-input"
-              value={emojiQuery}
-              onChangeText={setEmojiQuery}
-              placeholder="Search emoji…"
-              placeholderTextColor={colors.textMuted}
-              autoCapitalize="none"
-              autoCorrect={false}
-              style={[
-                styles.emojiSearchInput,
-                { color: colors.textPrimary },
-              ]}
-            />
-            {emojiQuery ? (
-              <Pressable
-                testID="md-emoji-search-clear"
-                onPress={() => setEmojiQuery('')}
-                accessibilityRole="button"
-                accessibilityLabel="Clear emoji search"
-                style={styles.emojiClearButton}
-              >
-                <X size={14} color={colors.textMuted} />
-              </Pressable>
-            ) : null}
-          </View>
-
-          <ScrollView
-            horizontal
-            showsHorizontalScrollIndicator={false}
-            keyboardShouldPersistTaps="always"
-            contentContainerStyle={[styles.emojiStrip, { gap: spacing.xxs }]}
-          >
-            {displayedEmojis.map((entry) => (
-              <Pressable
-                key={entry.hexcode}
-                testID={`md-emoji-option-${entry.hexcode}`}
-                onPress={() => handlePickEmoji(entry.unicode)}
-                accessibilityRole="button"
-                accessibilityLabel={entry.label}
-                style={({ pressed }) => [
-                  styles.emojiCell,
-                  {
-                    borderRadius: radii.sm,
-                    backgroundColor: pressed ? colors.bgHover : 'transparent',
-                  },
-                ]}
-              >
-                <Text style={styles.emojiGlyph}>{entry.unicode}</Text>
-              </Pressable>
-            ))}
           </ScrollView>
         </View>
       ) : null}
@@ -631,33 +486,7 @@ export function MarkdownFormattingBar({
               <Link2 size={iconSize} color={colors.textPrimary} strokeWidth={1.9} />
             </Pressable>
 
-            {/* Emoji */}
-            <Pressable
-              testID="md-tool-emoji"
-              disabled={formatState.readOnly}
-              onPress={handleToggleEmoji}
-              accessibilityRole="button"
-              accessibilityLabel="Emoji"
-              accessibilityState={{ expanded: emojiOpen, disabled: formatState.readOnly }}
-              style={({ pressed }) => [
-                styles.actionButton,
-                {
-                  minWidth: buttonSize + 4,
-                  minHeight: buttonSize,
-                  borderRadius: radii.sm,
-                  backgroundColor:
-                    emojiOpen || pressed ? colors.selectionBg : 'transparent',
-                },
-              ]}
-            >
-              <Smile
-                size={iconSize}
-                color={emojiOpen ? colors.accentText : colors.textPrimary}
-                strokeWidth={1.9}
-              />
-            </Pressable>
-
-            {/* Wave 3-only surfaces (`note`, `scratchpad`): @ Item Link, Attach, Table, HR */}
+            {/* Everything but Task descriptions: @ Item Link, Attach, Table, HR */}
             {showWave3Tools ? (
               <>
                 <Pressable
@@ -682,6 +511,7 @@ export function MarkdownFormattingBar({
                   <AtSign size={iconSize} color={colors.textPrimary} strokeWidth={1.9} />
                 </Pressable>
 
+                {onAttach ? (
                 <Pressable
                   testID="md-tool-attach"
                   disabled={formatState.readOnly}
@@ -703,6 +533,7 @@ export function MarkdownFormattingBar({
                 >
                   <Paperclip size={iconSize} color={colors.textPrimary} strokeWidth={1.9} />
                 </Pressable>
+                ) : null}
 
                 <Pressable
                   testID="md-tool-table"
@@ -744,53 +575,6 @@ export function MarkdownFormattingBar({
               </>
             ) : null}
 
-            {/* Undo */}
-            <Pressable
-              testID="md-tool-undo"
-              disabled={formatState.readOnly || !formatState.canUndo}
-              onPress={() => runCommand('undo', !formatState.canUndo)}
-              accessibilityRole="button"
-              accessibilityLabel="Undo"
-              accessibilityState={{
-                disabled: formatState.readOnly || !formatState.canUndo,
-              }}
-              style={({ pressed }) => [
-                styles.actionButton,
-                {
-                  minWidth: buttonSize + 4,
-                  minHeight: buttonSize,
-                  borderRadius: radii.sm,
-                  opacity: formatState.canUndo && !formatState.readOnly ? 1 : 0.4,
-                  backgroundColor: pressed ? colors.selectionBg : 'transparent',
-                },
-              ]}
-            >
-              <Undo2 size={iconSize} color={colors.textPrimary} strokeWidth={1.9} />
-            </Pressable>
-
-            {/* Redo */}
-            <Pressable
-              testID="md-tool-redo"
-              disabled={formatState.readOnly || !formatState.canRedo}
-              onPress={() => runCommand('redo', !formatState.canRedo)}
-              accessibilityRole="button"
-              accessibilityLabel="Redo"
-              accessibilityState={{
-                disabled: formatState.readOnly || !formatState.canRedo,
-              }}
-              style={({ pressed }) => [
-                styles.actionButton,
-                {
-                  minWidth: buttonSize + 4,
-                  minHeight: buttonSize,
-                  borderRadius: radii.sm,
-                  opacity: formatState.canRedo && !formatState.readOnly ? 1 : 0.4,
-                  backgroundColor: pressed ? colors.selectionBg : 'transparent',
-                },
-              ]}
-            >
-              <Redo2 size={iconSize} color={colors.textPrimary} strokeWidth={1.9} />
-            </Pressable>
           </ScrollView>
 
           <HairlineDivider orientation="vertical" style={styles.dismissDivider} />
@@ -884,34 +668,6 @@ const styles = StyleSheet.create({
   trayDivider: {
     marginVertical: 4,
     height: 22,
-  },
-  emojiSearchRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    borderWidth: 1,
-    paddingHorizontal: 8,
-    minHeight: 34,
-  },
-  emojiSearchInput: {
-    flex: 1,
-    fontSize: 14,
-    paddingVertical: 4,
-  },
-  emojiClearButton: {
-    padding: 4,
-  },
-  emojiStrip: {
-    flexDirection: 'row',
-    alignItems: 'center',
-  },
-  emojiCell: {
-    minWidth: 44,
-    minHeight: 44,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  emojiGlyph: {
-    fontSize: 22,
   },
   dismissDivider: {
     marginVertical: 8,

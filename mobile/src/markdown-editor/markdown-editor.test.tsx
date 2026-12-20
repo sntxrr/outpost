@@ -3,6 +3,8 @@ import React from 'react';
 import { Dimensions } from 'react-native';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 
+import { closeAllOverlayDetails, getOverlayDetailStack } from '@/navigation';
+
 import {
   ThemeProvider,
   fontFamilies,
@@ -17,7 +19,7 @@ import {
 } from './autocomplete-position';
 import { Gate1MarkdownHarness } from './Gate1MarkdownHarness';
 import * as MarkdownEditorBarrel from './index';
-import { parseInlineMarkdown, toggleChecklistAtLine } from './markdown-parser';
+import { parseInlineMarkdown, parseNativeMarkdownBlocks, toggleChecklistAtLine } from './markdown-parser';
 import { MarkdownEditorSheet } from './MarkdownEditorSheet';
 import { MarkdownFormattingBar } from './MarkdownFormattingBar';
 import { NativeMarkdownView } from './NativeMarkdownView';
@@ -39,6 +41,10 @@ interface MockDomCallLog {
   readonly setKeyboardInset: number[];
   readonly requestSnapshot: string[];
   readonly simulateComposition: { phase: string; text?: string }[];
+  readonly hostResponses: { requestId: string; responseJson: string }[];
+  readonly revealSourceAt: number[];
+  readonly completeAttachment: { token: string; source: string }[];
+  readonly insertItemLink: { candidate: unknown; siblings: unknown }[];
 }
 
 interface MockDomHarness {
@@ -62,6 +68,10 @@ const mockDomHarness: MockDomHarness = {
     setKeyboardInset: [],
     requestSnapshot: [],
     simulateComposition: [],
+    hostResponses: [],
+    revealSourceAt: [],
+    completeAttachment: [],
+    insertItemLink: [],
   },
   triggerDomReady: () => undefined,
   triggerDocChange: () => undefined,
@@ -165,6 +175,29 @@ jest.mock('./MarkdownEditorDom', () => {
         }
       },
       triggerAutocompleteProbe: () => undefined,
+      deliverHostResponse: (requestId, responseJson) => {
+        if (typeof requestId === 'string' && typeof responseJson === 'string') {
+          mockDomHarness.calls.hostResponses.push({ requestId, responseJson });
+        }
+      },
+      completeAttachment: (token, source) => {
+        if (typeof token === 'string' && typeof source === 'string') {
+          mockDomHarness.calls.completeAttachment.push({ token, source });
+        }
+      },
+      beginAttachmentAtCursor: () => undefined,
+      insertItemLink: (candidateJson, siblingsJson) => {
+        if (typeof candidateJson === 'string') {
+          mockDomHarness.calls.insertItemLink.push({
+            candidate: JSON.parse(candidateJson),
+            siblings: typeof siblingsJson === 'string' ? JSON.parse(siblingsJson) : null,
+          });
+        }
+      },
+      openItemLinkPicker: () => undefined,
+      revealSourceAt: (pos) => {
+        if (typeof pos === 'number') mockDomHarness.calls.revealSourceAt.push(pos);
+      },
     }));
 
     ReactMod.useEffect(() => {
@@ -268,6 +301,26 @@ describe('keyboard-safe autocomplete placement (>= 44pt rows)', () => {
 });
 
 describe('NativeMarkdownView (zero-WebView native RN Markdown renderer)', () => {
+  it('keeps single line breaks inside a paragraph and shows extra blank lines as space', async () => {
+    const markdown = 'Line one\nLine two\n\n\n\nAfter a gap\n- item\n\nTail\n\n';
+    const blocks = parseNativeMarkdownBlocks(markdown);
+    expect(blocks.map((block) => block.kind)).toEqual(['paragraph', 'blank', 'paragraph', 'bullet', 'blank', 'paragraph']);
+    expect(blocks[1]).toMatchObject({ kind: 'blank', lines: 3, lineIndex: 2 });
+    expect(blocks[4]).toMatchObject({ kind: 'blank', lines: 1 });
+    // Trailing blank lines add nothing; leading ones neither.
+    expect(parseNativeMarkdownBlocks('\n\nHello\n\n\n').map((b) => b.kind)).toEqual(['paragraph']);
+
+    await render(
+      <TestProviders>
+        <NativeMarkdownView markdown={markdown} testID="native-md-breaks" />
+      </TestProviders>,
+    );
+    expect(screen.getByText('Line one\nLine two')).toBeTruthy();
+    const spacer = screen.getByTestId('native-md-blank-2', { includeHiddenElements: true });
+    // Three blank lines read as three empty lines (body line height 22).
+    expect(spacer.props.style).toEqual(expect.objectContaining({ height: 66 }));
+  });
+
   it('renders headings, bullets, numbered lists, quotes, code, interactive checkboxes, and tappable links', async () => {
     const onToggleCheckbox = jest.fn();
     const onChangeMarkdown = jest.fn();
@@ -419,9 +472,8 @@ describe('NativeMarkdownView (zero-WebView native RN Markdown renderer)', () => 
 });
 
 describe('MarkdownFormattingBar (<KeyboardStickyView> formatting bar)', () => {
-  it('exposes the exact surface="task" button set and hides @ Item Link, Attach, Table, and Horizontal Rule', async () => {
+  it('exposes the exact surface="task" button set with no Undo, Redo or Emoji buttons', async () => {
     const onCommand = jest.fn();
-    const onInsertEmoji = jest.fn();
     const onDismissKeyboard = jest.fn();
 
     await render(
@@ -436,27 +488,29 @@ describe('MarkdownFormattingBar (<KeyboardStickyView> formatting bar)', () => {
             canOutdent: true,
           }}
           onCommand={onCommand}
-          onInsertEmoji={onInsertEmoji}
           onDismissKeyboard={onDismissKeyboard}
         />
       </TestProviders>,
     );
 
-    // Wave 3-only buttons must be hidden on surface="task"
+    // Hidden on Task descriptions
     expect(screen.queryByTestId('md-tool-itemLink')).toBeNull();
     expect(screen.queryByTestId('md-tool-attach')).toBeNull();
     expect(screen.queryByTestId('md-tool-table')).toBeNull();
     expect(screen.queryByTestId('md-tool-horizontalRule')).toBeNull();
+    // Removed everywhere (`:emoji:` shortcodes still work in the editor itself)
+    expect(screen.queryByTestId('md-tool-undo')).toBeNull();
+    expect(screen.queryByTestId('md-tool-redo')).toBeNull();
+    expect(screen.queryByTestId('md-tool-emoji')).toBeNull();
+    expect(screen.queryByTestId('md-emoji-tray')).toBeNull();
 
-    // Primary surface="task" buttons: Text Style (Aa), Bold, Italic, Checklist, Indent, Outdent, Link, Emoji, Undo, Redo, Dismiss
+    // Text Style (Aa), Bold, Italic, Checklist, Indent, Outdent, Link, Dismiss
     await fireEvent.press(screen.getByTestId('md-tool-bold'));
     await fireEvent.press(screen.getByTestId('md-tool-italic'));
     await fireEvent.press(screen.getByTestId('md-tool-checklist'));
     await fireEvent.press(screen.getByTestId('md-tool-indent'));
     await fireEvent.press(screen.getByTestId('md-tool-outdent'));
     await fireEvent.press(screen.getByTestId('md-tool-link'));
-    await fireEvent.press(screen.getByTestId('md-tool-undo'));
-    await fireEvent.press(screen.getByTestId('md-tool-redo'));
 
     // Text Style (Aa) opens style picker and dispatches block/inline style commands
     expect(screen.queryByTestId('md-text-style-tray')).toBeNull();
@@ -472,18 +526,9 @@ describe('MarkdownFormattingBar (<KeyboardStickyView> formatting bar)', () => {
       'indent',
       'outdent',
       'link',
-      'undo',
-      'redo',
       'heading',
     ]);
 
-    // Emoji button opens native emoji tray backed by @outpost/notes-editor-core/emoji
-    await fireEvent.press(screen.getByTestId('md-tool-emoji'));
-    const rocketBtn = await screen.findByTestId('md-emoji-option-1F680');
-    await fireEvent.press(rocketBtn);
-    expect(onInsertEmoji).toHaveBeenCalledWith('🚀');
-
-    // Dismiss keyboard
     await fireEvent.press(screen.getByTestId('md-tool-dismiss-keyboard'));
     expect(onDismissKeyboard).toHaveBeenCalledTimes(1);
   });
@@ -556,7 +601,282 @@ describe('MarkdownEditorSheet (warm DOM host, Styled/Raw toggle, readOnly sync, 
     mockDomHarness.calls.setKeyboardInset.length = 0;
     mockDomHarness.calls.requestSnapshot.length = 0;
     mockDomHarness.calls.simulateComposition.length = 0;
+    mockDomHarness.calls.hostResponses.length = 0;
+    mockDomHarness.calls.revealSourceAt.length = 0;
+    mockDomHarness.calls.completeAttachment.length = 0;
+    mockDomHarness.calls.insertItemLink.length = 0;
     mockDomHarness.currentDoc = '';
+  });
+
+  it('the toolbar @ opens a native search sheet and inserts the picked item', async () => {
+    const searchItems = jest.fn(async () => [
+      {
+        kind: 'task' as const,
+        items: [
+          { kind: 'task' as const, targetID: 'tsk_9', title: 'Ship the editor', taskRef: 'T-9', subtitle: 'T-9 · Doing' },
+          { kind: 'task' as const, targetID: 'nte_self', title: 'Self', taskRef: 'T-10' },
+        ],
+      },
+    ]);
+    await render(
+      <TestProviders>
+        <MarkdownEditorSheet
+          visible
+          warmImmediately
+          docKey="nte_self"
+          initialMarkdown=""
+          surface="note"
+          currentItemId="nte_self"
+          host={{ searchItems }}
+        />
+      </TestProviders>,
+    );
+    await fireEvent.press(screen.getByTestId('md-tool-itemLink'));
+    await fireEvent.changeText(screen.getByTestId('md-item-link-search-input'), 'ship');
+    const row = await screen.findByTestId('md-item-link-search-item-task:tsk_9:');
+    expect(screen.queryByTestId('md-item-link-search-item-task:nte_self:')).toBeNull();
+    await fireEvent.press(row);
+    expect(mockDomHarness.calls.insertItemLink).toEqual([
+      {
+        candidate: { kind: 'task', targetID: 'tsk_9', title: 'Ship the editor', taskRef: 'T-9', subtitle: 'T-9 · Doing' },
+        siblings: [],
+      },
+    ]);
+    expect(searchItems).toHaveBeenCalledWith(expect.objectContaining({ q: 'ship' }), expect.any(AbortSignal));
+  });
+
+  it('opens with the cursor at the end and the keyboard up', async () => {
+    await render(
+      <TestProviders>
+        <MarkdownEditorSheet visible warmImmediately docKey="nte_1" initialMarkdown="Hello" surface="note" />
+      </TestProviders>,
+    );
+    const first = JSON.parse(mockDomHarness.calls.loadDocument[0]!) as Record<string, unknown>;
+    expect(first).toMatchObject({ docKey: 'nte_1', autoFocus: true, positionKey: 'note:nte_1' });
+    expect(mockDomHarness.lastProps?.dom).toEqual(
+      expect.objectContaining({ keyboardDisplayRequiresUserAction: false }),
+    );
+  });
+
+  it('does not steal focus when autoFocus is off or the editor is read-only, and restores the remembered position instead', async () => {
+    const position = { anchor: 3, head: 3, scrollTop: 120, scrollLeft: 0 };
+    await render(
+      <TestProviders>
+        <MarkdownEditorSheet
+          visible
+          warmImmediately
+          docKey="nte_2"
+          initialMarkdown="Hello world"
+          surface="note"
+          autoFocus={false}
+          positionStore={{ read: (key) => (key === 'note:nte_2' ? position : undefined), save: jest.fn() }}
+        />
+      </TestProviders>,
+    );
+    const first = JSON.parse(mockDomHarness.calls.loadDocument[0]!) as Record<string, unknown>;
+    expect(first.autoFocus).toBe(false);
+    expect(first.rememberedPosition).toEqual(position);
+  });
+
+  it('answers web view requests through the native host and saves positions natively', async () => {
+    const searchNotes = jest.fn(async (query: string) => [{ target: query, label: query }]);
+    const save = jest.fn();
+    await render(
+      <TestProviders>
+        <MarkdownEditorSheet
+          visible
+          warmImmediately
+          docKey="nte_3"
+          initialMarkdown=""
+          surface="note"
+          host={{ searchNotes }}
+          positionStore={{ read: () => undefined, save }}
+        />
+      </TestProviders>,
+    );
+    expect(JSON.parse(String(mockDomHarness.lastProps?.hostFeaturesJson))).toMatchObject({
+      searchNotes: true,
+      searchItems: false,
+    });
+    const onHostRequest = mockDomHarness.lastProps?.onHostRequest as (id: string, kind: string, json: string) => void;
+    await act(async () => {
+      onHostRequest('mdh_1', 'searchNotes', JSON.stringify({ query: 'Plan' }));
+    });
+    await waitFor(() =>
+      expect(mockDomHarness.calls.hostResponses).toEqual([
+        { requestId: 'mdh_1', responseJson: JSON.stringify({ ok: true, value: [{ target: 'Plan', label: 'Plan' }] }) },
+      ]),
+    );
+
+    const onSavePosition = mockDomHarness.lastProps?.onSavePosition as (key: string, json: string) => void;
+    onSavePosition('note:nte_3', JSON.stringify({ anchor: 1, head: 1, scrollTop: 5, scrollLeft: 0 }));
+    onSavePosition('note:nte_3', 'not json');
+    expect(save).toHaveBeenCalledTimes(1);
+    expect(save).toHaveBeenCalledWith('note:nte_3', { anchor: 1, head: 1, scrollTop: 5, scrollLeft: 0 });
+  });
+
+  it('long-pressing an Item Link offers Open, Edit and Copy; Edit reveals the link source', async () => {
+    const onOpenItemLink = jest.fn();
+    await render(
+      <TestProviders>
+        <MarkdownEditorSheet
+          visible
+          warmImmediately
+          docKey="nte_4"
+          initialMarkdown="See [Ship](outpost-item://task/tsk_1)"
+          surface="note"
+          onOpenItemLink={onOpenItemLink}
+        />
+      </TestProviders>,
+    );
+    const longPress = mockDomHarness.lastProps?.onItemLinkLongPress as (
+      uri: string, label: string, source: string, pos: number,
+    ) => void;
+    await act(async () => {
+      longPress('outpost-item://task/tsk_1', 'Ship', '[Ship](outpost-item://task/tsk_1)', 4);
+    });
+    expect(screen.getByTestId('md-item-link-menu-open')).toBeTruthy();
+    expect(screen.getByTestId('md-item-link-menu-copy')).toBeTruthy();
+    await fireEvent.press(screen.getByTestId('md-item-link-menu-edit'));
+    expect(mockDomHarness.calls.revealSourceAt).toEqual([4]);
+
+    await act(async () => {
+      longPress('outpost-item://task/tsk_1', 'Ship', '[Ship](outpost-item://task/tsk_1)', 4);
+    });
+    await fireEvent.press(screen.getByTestId('md-item-link-menu-open'));
+    expect(onOpenItemLink).toHaveBeenCalledWith('outpost-item://task/tsk_1', 'Ship');
+  });
+
+  it('Attach lists the screen\'s sources and inserts what the chosen source returns for that request', async () => {
+    const run = jest.fn(async () => '![[photo.jpg]]');
+    await render(
+      <TestProviders>
+        <MarkdownEditorSheet
+          visible
+          warmImmediately
+          docKey="nte_5"
+          initialMarkdown=""
+          surface="note"
+          attachSources={[{ id: 'library', label: 'Photo library', run }]}
+        />
+      </TestProviders>,
+    );
+    expect(screen.getByTestId('md-tool-attach')).toBeTruthy();
+    const requestAttach = mockDomHarness.lastProps?.onRequestAttach as (token: string, query: string) => void;
+    await act(async () => {
+      requestAttach('att_1', '');
+    });
+    await fireEvent.press(screen.getByTestId('md-attach-menu-source:library'));
+    await waitFor(() =>
+      expect(mockDomHarness.calls.completeAttachment).toEqual([{ token: 'att_1', source: '![[photo.jpg]]' }]),
+    );
+  });
+
+  it('Attach with nowhere to attach from releases the spot instead of opening an empty tray', async () => {
+    await render(
+      <TestProviders>
+        <MarkdownEditorSheet visible warmImmediately docKey="nte_6" initialMarkdown="" surface="note" />
+      </TestProviders>,
+    );
+    expect(mockDomHarness.lastProps?.canAttach).toBe(false);
+    expect(screen.queryByTestId('md-tool-attach')).toBeNull();
+    const requestAttach = mockDomHarness.lastProps?.onRequestAttach as (token: string, query: string) => void;
+    await act(async () => {
+      requestAttach('att_9', '');
+    });
+    expect(mockDomHarness.calls.completeAttachment).toEqual([{ token: 'att_9', source: '' }]);
+    expect(screen.queryByTestId('md-attach-menu')).toBeNull();
+  });
+
+  it('a tapped Item Link is looked up first: deleted items explain themselves, trashed and moved ones open with their status', async () => {
+    closeAllOverlayDetails();
+    const resolveItemLink = jest.fn(async ({ targetID }: { targetID: string }) =>
+      targetID === 'tsk_gone'
+        ? { kind: 'task' as const, status: 'deleted' as const, target_id: 'tsk_gone', title: '', canonical_uri: 'outpost-item://task/tsk_gone' }
+        : targetID === 'tsk_old'
+          ? { kind: 'task' as const, status: 'trashed' as const, target_id: 'tsk_old', title: 'Old', canonical_uri: 'outpost-item://task/tsk_old' }
+          : { kind: 'contact' as const, status: 'live' as const, target_id: 'cnt_new', title: 'Maya Lin', canonical_uri: 'outpost-item://contact/cnt_new' },
+    );
+    await render(
+      <TestProviders>
+        <MarkdownEditorSheet
+          visible
+          warmImmediately
+          docKey="nte_7"
+          initialMarkdown=""
+          surface="note"
+          host={{ resolveItemLink }}
+        />
+      </TestProviders>,
+    );
+    const open = mockDomHarness.lastProps?.onOpenItemLink as (uri: string, label: string) => void;
+    try {
+      await act(async () => {
+        open('outpost-item://task/tsk_gone', 'Gone');
+      });
+      expect(await screen.findByText('This task was deleted.')).toBeTruthy();
+      expect(getOverlayDetailStack()).toHaveLength(0);
+      await fireEvent.press(screen.getByTestId('md-link-notice'));
+      expect(screen.queryByTestId('md-link-notice')).toBeNull();
+
+      await act(async () => {
+        open('outpost-item://task/tsk_old', 'Old');
+      });
+      await waitFor(() => expect(getOverlayDetailStack()).toHaveLength(1));
+      expect(getOverlayDetailStack()[0]).toMatchObject({ status: 'trashed', statusMessage: 'This task is in the trash.' });
+
+      await act(async () => {
+        open('outpost-item://contact/cnt_old', 'Maya');
+      });
+      await waitFor(() => expect(getOverlayDetailStack()).toHaveLength(2));
+      expect(getOverlayDetailStack()[1]!.target).toMatchObject({ id: 'cnt_new', label: 'Maya Lin' });
+      expect(resolveItemLink).toHaveBeenCalledTimes(3);
+    } finally {
+      closeAllOverlayDetails();
+    }
+  });
+
+  it('a pre-warmed sheet opened before its web view is ready still focuses with the keyboard up', async () => {
+    const view = await render(
+      <TestProviders>
+        <MarkdownEditorSheet visible={false} warmImmediately docKey="nte_w" initialMarkdown="Draft" surface="note" />
+      </TestProviders>,
+    );
+    await view.rerender(
+      <TestProviders>
+        <MarkdownEditorSheet visible warmImmediately docKey="nte_w" initialMarkdown="Draft" surface="note" />
+      </TestProviders>,
+    );
+    // The mock web view reports DOM_READY when it mounts, which here is after the sheet was shown.
+    await waitFor(() => expect(mockDomHarness.calls.loadDocument).toHaveLength(1));
+    const load = JSON.parse(mockDomHarness.calls.loadDocument[0]!) as { docKey: string; autoFocus?: boolean };
+    expect(load).toMatchObject({ docKey: 'nte_w', autoFocus: true });
+  });
+
+  it('drops a late edit from the document the warm editor just left', async () => {
+    const onChangeMarkdown = jest.fn();
+    const view = await render(
+      <TestProviders>
+        <MarkdownEditorSheet visible warmImmediately docKey="nte_a" initialMarkdown="A" surface="note" onChangeMarkdown={onChangeMarkdown} />
+      </TestProviders>,
+    );
+    await act(async () => {
+      mockDomHarness.triggerDomReady();
+    });
+    await view.rerender(
+      <TestProviders>
+        <MarkdownEditorSheet visible warmImmediately docKey="nte_b" initialMarkdown="B" surface="note" onChangeMarkdown={onChangeMarkdown} />
+      </TestProviders>,
+    );
+    const onDocChange = mockDomHarness.lastProps?.onDocChange as (doc: string, rev: number, docKey: string | null) => void;
+    await act(async () => {
+      onDocChange('A plus late typing', 1, 'nte_a');
+    });
+    expect(onChangeMarkdown).not.toHaveBeenCalled();
+    await act(async () => {
+      onDocChange('B edited', 1, 'nte_b');
+    });
+    expect(onChangeMarkdown).toHaveBeenCalledWith('B edited');
   });
 
   it('passes secure DOMProps, toggles Styled/Raw without duplicate onModeChange, runs formatting commands, and flushes on Done', async () => {

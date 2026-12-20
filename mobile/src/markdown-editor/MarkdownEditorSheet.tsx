@@ -1,3 +1,6 @@
+import type { ItemLinkCandidate, ItemLinkKind } from '@outpost/notes-editor-core';
+import { KIND_BADGE_LABELS, parseItemLinkURI } from '@outpost/notes-editor-core';
+import * as Clipboard from 'expo-clipboard';
 import { Check, X } from 'lucide-react-native';
 import React, {
   forwardRef,
@@ -23,28 +26,78 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import {
   WarmDomEditorHost,
   createSecureDomProps,
+  useWarmDomHostSlot,
   useWarmDomLifecycle,
 } from '@/editor-dom';
 import { useResponsiveLayout } from '@/layout';
+import { openInAppLink } from '@/navigation';
 import { HairlineDivider, shadowTokenToStyle } from '@/surfaces';
 import { surfaceMetrics, useTheme } from '@/theme';
 
+import { isDocumentSurface, mobilePositionKey } from './dom-adapters';
+import {
+  createNativeHostResponder,
+  markdownHostFeatures,
+  type MarkdownEditorHost,
+  type MarkdownHostRequestKind,
+} from './host-bridge';
+import {
+  planMobileItemLinkOpen,
+  planUnresolvedItemLinkOpen,
+  unopenableItemLinkMessage,
+  type MobileItemLinkOpenPlan,
+} from './item-link-open';
 import MarkdownEditorDom from './MarkdownEditorDom';
 import { MarkdownFormattingBar } from './MarkdownFormattingBar';
+import {
+  MarkdownActionSheet,
+  MarkdownSearchSheet,
+  type MarkdownSearchItem,
+  type MarkdownSearchSection,
+} from './MarkdownPickerSheets';
+import {
+  parseEditorPosition,
+  sharedMarkdownPositionStore,
+  type MarkdownPositionStore,
+} from './position-store';
 import {
   INITIAL_MARKDOWN_FORMAT_STATE,
   resolveMarkdownDomThemeTokens,
   type EditorMode,
   type MarkdownAutocompleteSuggestions,
   type MarkdownDomDiagnostics,
+  type MarkdownDomLoadPayload,
   type MarkdownEditorDomRef,
-  type MarkdownEditorLoadPayload,
   type MarkdownEditorMetrics,
   type MarkdownEditorSheetHandle,
   type MarkdownEditorSurface,
   type MarkdownFormatCommand,
   type MarkdownFormatState,
+  type MarkdownWarmHostSlot,
 } from './types';
+
+/** A screen-provided way to attach a file (photo library, camera, Drive browser). */
+export interface MarkdownAttachSource {
+  readonly id: string;
+  readonly label: string;
+  /** Resolves with the Markdown to insert (`![[photo.jpg]]`), or null when cancelled. */
+  readonly run: (context: { readonly query: string }) => Promise<string | null>;
+}
+
+interface ItemLinkMenuState {
+  readonly uri: string;
+  readonly label: string;
+  readonly source: string;
+  readonly pos: number;
+}
+
+interface ItemSearchItem extends MarkdownSearchItem {
+  readonly candidate: ItemLinkCandidate;
+}
+
+interface ImageSearchItem extends MarkdownSearchItem {
+  readonly id: string;
+}
 
 export interface MarkdownEditorSheetProps {
   readonly visible?: boolean;
@@ -72,8 +125,33 @@ export interface MarkdownEditorSheetProps {
   readonly onOpenTask?: (ref: string) => void;
   readonly onOpenExternalLink?: (href: string) => void;
   readonly onFilterTag?: (tag: string) => void;
-  readonly onOpenItemLink?: () => void;
-  readonly onAttach?: () => void;
+  /** A tapped Item Link. Defaults to opening it in the app (`openInAppLink`). */
+  readonly onOpenItemLink?: (uri: string, label: string) => void;
+  /** A tapped non-image attachment. Defaults to opening the Drive file in the app. */
+  readonly onOpenAttachment?: (id: string, name: string) => void;
+  /**
+   * Native services (search, link resolution, attachment images). Build it
+   * with `createMobileMarkdownEditorHost`. Without one the editor works from
+   * `autocompleteSuggestions` alone.
+   */
+  readonly host?: MarkdownEditorHost;
+  /** Extra Attach options from the screen (photo library, camera, the Drive browser). */
+  readonly attachSources?: readonly MarkdownAttachSource[];
+  /**
+   * Focus the editor when it opens, with the cursor at the end of the text and
+   * the keyboard up (default true). When false, the remembered caret and
+   * scroll for this document come back instead.
+   */
+  readonly autoFocus?: boolean;
+  /** The Note or File being edited, left out of `@` results. */
+  readonly currentItemId?: string;
+  /** False for Drive `.md` files outside `Notes/`. */
+  readonly supportsNoteWikilinks?: boolean;
+  /** Overrides the remembered-position key (defaults from `surface` and `docKey`). */
+  readonly positionKey?: string;
+  readonly positionStore?: MarkdownPositionStore;
+  /** Which warm web view to use; `Workbench` defaults to its own. */
+  readonly hostSlot?: MarkdownWarmHostSlot;
   readonly style?: StyleProp<ViewStyle>;
   readonly testID?: string;
 }
@@ -118,12 +196,30 @@ export const MarkdownEditorSheet = forwardRef<
     onOpenExternalLink,
     onFilterTag,
     onOpenItemLink,
-    onAttach,
+    onOpenAttachment,
+    host,
+    attachSources,
+    autoFocus = true,
+    currentItemId,
+    supportsNoteWikilinks,
+    positionKey: positionKeyOverride,
+    positionStore = sharedMarkdownPositionStore,
+    hostSlot,
     style,
     testID = 'md-editor-sheet',
   },
   ref,
 ) {
+  const positionKey = positionKeyOverride ?? mobilePositionKey(surface, docKey);
+  const openPayloadExtras = useCallback(
+    (posKey: string) => ({
+      autoFocus: autoFocus && visible && !readOnly,
+      positionKey: posKey,
+      rememberedPosition: positionStore.read(posKey),
+      ...(currentItemId ? { currentItemId } : {}),
+    }),
+    [autoFocus, currentItemId, positionStore, readOnly, visible],
+  );
   const { theme } = useTheme();
   const layout = useResponsiveLayout();
   const insets = useSafeAreaInsets();
@@ -131,12 +227,13 @@ export const MarkdownEditorSheet = forwardRef<
 
   const domRef = useRef<MarkdownEditorDomRef | null>(null);
   const revisionCounterRef = useRef(revision ?? 1);
-  const latestPayloadRef = useRef<MarkdownEditorLoadPayload>({
+  const latestPayloadRef = useRef<MarkdownDomLoadPayload>({
     docKey,
     revision: revision ?? 1,
     doc: initialMarkdown,
     mode: initialMode,
     readOnly,
+    ...openPayloadExtras(positionKey),
   });
   const latestMarkdownRef = useRef<string>(initialMarkdown);
   const lastPropDocKeyRef = useRef(docKey);
@@ -202,7 +299,7 @@ export const MarkdownEditorSheet = forwardRef<
   }, []);
 
   const pushDocumentToDom = useCallback(
-    (payload: MarkdownEditorLoadPayload) => {
+    (payload: MarkdownDomLoadPayload) => {
       safeDomCall((target) => target.loadDocument?.(JSON.stringify(payload)));
     },
     [safeDomCall],
@@ -213,8 +310,10 @@ export const MarkdownEditorSheet = forwardRef<
     // the latest React Native draft (preserving intentional empty string "").
     const base = latestPayloadRef.current;
     revisionCounterRef.current += 1;
-    const recoveryPayload: MarkdownEditorLoadPayload = {
+    const recoveryPayload: MarkdownDomLoadPayload = {
       ...base,
+      ...(base.positionKey ? { rememberedPosition: positionStore.read(base.positionKey) } : {}),
+      autoFocus: false,
       revision: revisionCounterRef.current,
       doc: latestMarkdownRef.current,
       mode,
@@ -222,10 +321,13 @@ export const MarkdownEditorSheet = forwardRef<
     };
     latestPayloadRef.current = recoveryPayload;
     pushDocumentToDom(recoveryPayload);
-  }, [mode, pushDocumentToDom, readOnly]);
+  }, [mode, positionStore, pushDocumentToDom, readOnly]);
 
+  const ownsWarmSlot = useWarmDomHostSlot(hostSlot ?? (surface === 'workbench' ? 'workbench' : 'primary'));
   const lifecycle = useWarmDomLifecycle({
-    warmImmediately,
+    // A sheet whose slot is already warm elsewhere mounts its web view on first use instead.
+    warmImmediately: warmImmediately && (ownsWarmSlot || visible),
+    deferMount: !ownsWarmSlot && !visible,
     onRecover: handleRecover,
   });
 
@@ -253,19 +355,342 @@ export const MarkdownEditorSheet = forwardRef<
 
     const incomingRevision = revision ?? revisionCounterRef.current + 1;
     revisionCounterRef.current = Math.max(revisionCounterRef.current + 1, incomingRevision);
-    const nextPayload: MarkdownEditorLoadPayload = {
+    const nextPayload: MarkdownDomLoadPayload = {
       docKey,
       revision: revisionCounterRef.current,
       doc: initialMarkdown,
       mode,
       readOnly,
+      ...(propKeyChanged
+        ? openPayloadExtras(positionKey)
+        : { autoFocus: false, ...(currentItemId ? { currentItemId } : {}) }),
     };
     latestPayloadRef.current = nextPayload;
     latestMarkdownRef.current = initialMarkdown;
     if (lifecycle.domReady) {
       pushDocumentToDom(nextPayload);
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- open-time extras are read when the document changes, not on every focus or visibility change
   }, [docKey, initialMarkdown, lifecycle.domReady, mode, pushDocumentToDom, readOnly, revision]);
+
+  // A warm editor shown again for the same document: focus at the end, keyboard up.
+  const wasVisibleRef = useRef(visible);
+  useEffect(() => {
+    const becameVisible = visible && !wasVisibleRef.current;
+    wasVisibleRef.current = visible;
+    if (!becameVisible || !autoFocus || readOnly) return;
+    if (lifecycle.domReady) {
+      safeDomCall((target) => target.focusEditor?.('end'));
+    } else {
+      // The document goes over on DOM_READY; ask it to focus when it lands.
+      latestPayloadRef.current = { ...latestPayloadRef.current, autoFocus: true };
+    }
+  }, [autoFocus, lifecycle.domReady, readOnly, safeDomCall, visible]);
+
+  // ---- Native services for the web view (search, link resolution, images) ----
+  const hostRef = useRef(host);
+  useEffect(() => {
+    hostRef.current = host;
+  }, [host]);
+  const responderRef = useRef(createNativeHostResponder(() => hostRef.current));
+  useEffect(() => {
+    const responder = responderRef.current;
+    return () => responder.abortAll();
+  }, []);
+  const hostFeaturesJson = useMemo(() => JSON.stringify(markdownHostFeatures(host)), [host]);
+
+  const handleHostRequest = useCallback(
+    (requestId: string, kind: MarkdownHostRequestKind, payloadJson: string) => {
+      void responderRef.current.answer(requestId, kind, payloadJson).then((responseJson) => {
+        safeDomCall((target) => target.deliverHostResponse?.(requestId, responseJson));
+      });
+    },
+    [safeDomCall],
+  );
+
+  const handleSavePosition = useCallback(
+    (itemKey: string, positionJson: string) => {
+      const position = parseEditorPosition(positionJson);
+      if (position) positionStore.save(itemKey, position);
+    },
+    [positionStore],
+  );
+
+  // A short note under the editor when a tapped link cannot open (deleted, in
+  // the trash, or an app this build cannot show yet). Tap to dismiss.
+  const [linkNotice, setLinkNotice] = useState<string | null>(null);
+
+  const openRoutedLink = useCallback(
+    (uri: string, label: string, kind: ItemLinkKind | undefined, extra?: { status?: 'trashed'; message?: string }) => {
+      const result = openInAppLink(uri, {
+        label,
+        ...(extra?.status ? { initialStatus: extra.status } : {}),
+        ...(extra?.message ? { statusMessage: extra.message } : {}),
+      });
+      if (!result.handled) setLinkNotice(extra?.message ?? unopenableItemLinkMessage(kind));
+    },
+    [],
+  );
+
+  const handleOpenAttachment = useCallback(
+    (id: string, name: string) => {
+      if (onOpenAttachment) onOpenAttachment(id, name);
+      else openRoutedLink(`outpost-item://file/${encodeURIComponent(id)}`, name, 'file');
+    },
+    [onOpenAttachment, openRoutedLink],
+  );
+
+  const runItemLinkPlan = useCallback(
+    (plan: MobileItemLinkOpenPlan, kind: ItemLinkKind) => {
+      switch (plan.kind) {
+        case 'notice':
+          setLinkNotice(plan.message);
+          return;
+        case 'note':
+          if (onOpenNote) onOpenNote(plan.id);
+          else openRoutedLink(`outpost-item://note/${encodeURIComponent(plan.id)}`, plan.title, 'note');
+          return;
+        case 'file':
+          handleOpenAttachment(plan.id, plan.title);
+          return;
+        case 'link':
+          openRoutedLink(plan.uri, plan.label, kind, {
+            ...(plan.status ? { status: plan.status } : {}),
+            ...(plan.message ? { message: plan.message } : {}),
+          });
+      }
+    },
+    [handleOpenAttachment, onOpenNote, openRoutedLink],
+  );
+
+  const itemLinkOpenAbortRef = useRef<AbortController | null>(null);
+  useEffect(() => () => itemLinkOpenAbortRef.current?.abort(), []);
+
+  const handleOpenItemLink = useCallback(
+    (uri: string, label: string) => {
+      setLinkNotice(null);
+      if (onOpenItemLink) {
+        onOpenItemLink(uri, label);
+        return;
+      }
+      const parsed = parseItemLinkURI(uri);
+      if (!parsed) {
+        openRoutedLink(uri, label, undefined);
+        return;
+      }
+      const resolve = hostRef.current?.resolveItemLink;
+      if (!resolve) {
+        runItemLinkPlan(planUnresolvedItemLinkOpen(parsed, label), parsed.kind);
+        return;
+      }
+      // Look the link up first (moved, trashed, deleted), like web does.
+      itemLinkOpenAbortRef.current?.abort();
+      const controller = new AbortController();
+      itemLinkOpenAbortRef.current = controller;
+      void resolve(parsed, controller.signal)
+        .then((resolved) =>
+          resolved ? planMobileItemLinkOpen(resolved, parsed, label) : planUnresolvedItemLinkOpen(parsed, label),
+        )
+        // Offline or a server error: open the link as written.
+        .catch(() => planUnresolvedItemLinkOpen(parsed, label))
+        .then((plan) => {
+          if (controller.signal.aborted) return;
+          itemLinkOpenAbortRef.current = null;
+          runItemLinkPlan(plan, parsed.kind);
+        });
+    },
+    [onOpenItemLink, openRoutedLink, runItemLinkPlan],
+  );
+
+  // ---- `@` Item Link search sheet and long-press menu ----
+  const [itemSearchOpen, setItemSearchOpen] = useState(false);
+  const [itemLinkMenu, setItemLinkMenu] = useState<ItemLinkMenuState | null>(null);
+
+  const searchItemLinks = useCallback(
+    async (query: string, signal: AbortSignal): Promise<readonly MarkdownSearchSection<ItemSearchItem>[]> => {
+      const searchItems = hostRef.current?.searchItems;
+      if (!searchItems) return [];
+      const groups = await searchItems(
+        { q: query, kinds: ['note', 'file', 'event', 'email', 'contact', 'task'], limit: 6 },
+        signal,
+      );
+      return groups.map((group) => ({
+        key: group.kind,
+        title: KIND_BADGE_LABELS[group.kind],
+        items: group.items
+          .filter((candidate) => !(currentItemId && candidate.targetID === currentItemId))
+          .map((candidate) => ({
+            key: `${candidate.kind}:${candidate.targetID}:${candidate.recurrenceID ?? ''}`,
+            title: candidate.title,
+            ...(candidate.subtitle ? { subtitle: candidate.subtitle } : {}),
+            candidate,
+          })),
+      }));
+    },
+    [currentItemId],
+  );
+
+  const handlePickItemLink = useCallback(
+    (item: ItemSearchItem, section: MarkdownSearchSection<ItemSearchItem>) => {
+      setItemSearchOpen(false);
+      const siblings = section.key === 'note' ? section.items.map((entry) => entry.candidate) : [];
+      safeDomCall((target) =>
+        target.insertItemLink?.(JSON.stringify(item.candidate), JSON.stringify(siblings)),
+      );
+    },
+    [safeDomCall],
+  );
+
+  const handleToolbarItemLink = useCallback(() => {
+    if (hostRef.current?.searchItems) {
+      setItemSearchOpen(true);
+    } else {
+      safeDomCall((target) => target.openItemLinkPicker?.());
+    }
+  }, [safeDomCall]);
+
+  const handleItemLinkLongPress = useCallback(
+    (uri: string, label: string, source: string, pos: number) => {
+      setItemLinkMenu({ uri, label, source, pos });
+    },
+    [],
+  );
+
+  const handleItemLinkMenuAction = useCallback(
+    (action: string) => {
+      const menu = itemLinkMenu;
+      setItemLinkMenu(null);
+      if (!menu) return;
+      if (action === 'open') handleOpenItemLink(menu.uri, menu.label);
+      if (action === 'edit') safeDomCall((target) => target.revealSourceAt?.(menu.pos));
+      if (action === 'copy') void Clipboard.setStringAsync(menu.source).catch(() => undefined);
+    },
+    [handleOpenItemLink, itemLinkMenu, safeDomCall],
+  );
+
+  // ---- Attach (toolbar, `![[` Browse, pasted files) ----
+  const [attachRequest, setAttachRequest] = useState<{ token: string; query: string } | null>(null);
+  const [imageSearchOpen, setImageSearchOpen] = useState(false);
+  const attachTokenRef = useRef<string | null>(null);
+  const attachAbortRef = useRef<AbortController | null>(null);
+
+  /** Answers one attach request. A request that was already replaced or cancelled is ignored. */
+  const finishAttachment = useCallback(
+    (token: string | null, source: string | null) => {
+      if (!token || attachTokenRef.current !== token) return;
+      attachTokenRef.current = null;
+      attachAbortRef.current?.abort();
+      attachAbortRef.current = null;
+      setAttachRequest(null);
+      setImageSearchOpen(false);
+      safeDomCall((target) => target.completeAttachment?.(token, source ?? ''));
+    },
+    [safeDomCall],
+  );
+
+  const cancelPendingAttachment = useCallback(() => {
+    finishAttachment(attachTokenRef.current, null);
+  }, [finishAttachment]);
+
+  const canAttach =
+    isDocumentSurface(surface) &&
+    !readOnly &&
+    (Boolean(host?.searchImages && host.attachmentSourceForItem) || (attachSources?.length ?? 0) > 0);
+
+  const attachActions = useMemo(
+    () => [
+      ...(host?.searchImages && host.attachmentSourceForItem ? [{ id: 'drive-image', label: 'Image from Drive' }] : []),
+      ...(attachSources ?? []).map((source) => ({ id: `source:${source.id}`, label: source.label })),
+    ],
+    [attachSources, host],
+  );
+
+  const handleRequestAttach = useCallback(
+    (token: string, query: string) => {
+      cancelPendingAttachment();
+      if (attachActions.length === 0) {
+        // Nowhere to attach from: release the spot instead of opening an empty tray.
+        safeDomCall((target) => target.completeAttachment?.(token, ''));
+        return;
+      }
+      attachTokenRef.current = token;
+      setAttachRequest({ token, query });
+    },
+    [attachActions.length, cancelPendingAttachment, safeDomCall],
+  );
+
+  // A pending attach belongs to the document it was started in.
+  useEffect(() => {
+    cancelPendingAttachment();
+    setLinkNotice(null);
+  }, [cancelPendingAttachment, docKey]);
+  useEffect(() => () => attachAbortRef.current?.abort(), []);
+
+  const handleAttachAction = useCallback(
+    (id: string) => {
+      const request = attachRequest;
+      if (!request) return;
+      if (id === 'drive-image') {
+        setImageSearchOpen(true);
+        return;
+      }
+      const source = attachSources?.find((entry) => `source:${entry.id}` === id);
+      if (!source) {
+        finishAttachment(request.token, null);
+        return;
+      }
+      setAttachRequest(null);
+      void source
+        .run({ query: request.query })
+        .then((markdown) => finishAttachment(request.token, markdown))
+        .catch(() => finishAttachment(request.token, null));
+    },
+    [attachRequest, attachSources, finishAttachment],
+  );
+
+  const searchDriveImages = useCallback(
+    async (query: string, signal: AbortSignal): Promise<readonly MarkdownSearchSection<ImageSearchItem>[]> => {
+      const searchImages = hostRef.current?.searchImages;
+      if (!searchImages) return [];
+      const items = await searchImages(query, signal);
+      return [
+        {
+          key: 'images',
+          title: 'Images',
+          items: items.map((item) => ({
+            key: item.id,
+            id: item.id,
+            title: item.name,
+            ...(item.path ? { subtitle: item.path } : {}),
+          })),
+        },
+      ];
+    },
+    [],
+  );
+
+  const handlePickDriveImage = useCallback(
+    (item: ImageSearchItem) => {
+      const token = attachTokenRef.current;
+      const sourceFor = hostRef.current?.attachmentSourceForItem;
+      setImageSearchOpen(false);
+      if (!sourceFor) {
+        finishAttachment(token, null);
+        return;
+      }
+      attachAbortRef.current?.abort();
+      const controller = new AbortController();
+      attachAbortRef.current = controller;
+      void sourceFor(item.id, controller.signal)
+        .then((markdown) => finishAttachment(token, markdown))
+        .catch(() => finishAttachment(token, null));
+    },
+    [finishAttachment],
+  );
+
+  const handleToolbarAttach = useCallback(() => {
+    safeDomCall((target) => target.beginAttachmentAtCursor?.());
+  }, [safeDomCall]);
 
   // Forward post-mount `readOnly` prop changes cleanly into the mounted DOM editor.
   useEffect(() => {
@@ -306,7 +731,10 @@ export const MarkdownEditorSheet = forwardRef<
   ]);
 
   const handleDocChange = useCallback(
-    (doc: string, localRevision: number) => {
+    (doc: string, localRevision: number, changedDocKey?: string | null) => {
+      // A late edit from the document this warm editor just left must never
+      // be saved over the one now open.
+      if (changedDocKey && changedDocKey !== latestPayloadRef.current.docKey) return;
       latestMarkdownRef.current = doc;
       if (localRevision > lastLocalRevisionRef.current) {
         lastLocalRevisionRef.current = localRevision;
@@ -459,12 +887,16 @@ export const MarkdownEditorSheet = forwardRef<
           revisionCounterRef.current + 1,
           payload.revision ?? revisionCounterRef.current + 1,
         );
-        const fullPayload: MarkdownEditorLoadPayload = {
+        const switching = payload.docKey !== latestPayloadRef.current.docKey;
+        const fullPayload: MarkdownDomLoadPayload = {
           docKey: payload.docKey,
           doc: payload.doc,
           revision: payload.revision ?? revisionCounterRef.current,
           mode: payload.mode ?? mode,
           readOnly: payload.readOnly ?? readOnly,
+          ...(switching
+            ? openPayloadExtras(positionKeyOverride ?? mobilePositionKey(surface, payload.docKey))
+            : { autoFocus: false }),
         };
         latestPayloadRef.current = fullPayload;
         latestMarkdownRef.current = fullPayload.doc;
@@ -498,11 +930,14 @@ export const MarkdownEditorSheet = forwardRef<
       insertText,
       lifecycle.domReady,
       mode,
+      openPayloadExtras,
+      positionKeyOverride,
       pushDocumentToDom,
       readOnly,
       requestDiagnostics,
       safeDomCall,
       setMode,
+      surface,
     ],
   );
 
@@ -712,22 +1147,96 @@ export const MarkdownEditorSheet = forwardRef<
                   onOpenTask={onOpenTask}
                   onOpenExternalLink={onOpenExternalLink}
                   onFilterTag={onFilterTag}
+                  hostFeaturesJson={hostFeaturesJson}
+                  supportsNoteWikilinks={supportsNoteWikilinks}
+                  canAttach={canAttach}
+                  onHostRequest={handleHostRequest}
+                  onOpenItemLink={handleOpenItemLink}
+                  onItemLinkLongPress={handleItemLinkLongPress}
+                  onRequestAttach={handleRequestAttach}
+                  onOpenAttachment={handleOpenAttachment}
+                  onSavePosition={handleSavePosition}
                 />
               ) : null}
             </WarmDomEditorHost>
+
+            {visible && linkNotice ? (
+              <Pressable
+                testID="md-link-notice"
+                onPress={() => setLinkNotice(null)}
+                accessibilityRole="button"
+                accessibilityHint="Dismisses this message"
+                accessibilityLiveRegion="polite"
+                style={[
+                  styles.linkNotice,
+                  {
+                    backgroundColor: colors.bgSubtle,
+                    borderTopColor: colors.borderHairline,
+                    paddingHorizontal: spacing.md,
+                    paddingVertical: spacing.sm,
+                  },
+                ]}
+              >
+                <Text style={[typography.caption, { color: colors.textSecondary }]}>{linkNotice}</Text>
+              </Pressable>
+            ) : null}
 
             {visible && showFormattingBar ? (
               <MarkdownFormattingBar
                 surface={surface}
                 formatState={formatState}
                 onCommand={execCommand}
-                onInsertEmoji={insertText}
-                onOpenItemLink={onOpenItemLink}
-                onAttach={onAttach}
+                onOpenItemLink={handleToolbarItemLink}
+                onAttach={canAttach ? handleToolbarAttach : undefined}
                 onDismissKeyboard={handleDismissKeyboard}
               />
             ) : null}
           </View>
+
+          <MarkdownSearchSheet<ItemSearchItem>
+            visible={itemSearchOpen}
+            title="Link an item"
+            placeholder="Search Notes, Files, Events, Emails, Contacts, Tasks…"
+            emptyHint="Type to search everything in this Workspace."
+            search={searchItemLinks}
+            onSelect={handlePickItemLink}
+            onDismiss={() => setItemSearchOpen(false)}
+            testID="md-item-link-search"
+          />
+
+          <MarkdownActionSheet
+            visible={itemLinkMenu !== null}
+            title={itemLinkMenu?.label || 'Item link'}
+            actions={[
+              { id: 'open', label: 'Open' },
+              ...(readOnly ? [] : [{ id: 'edit', label: 'Edit link' }]),
+              { id: 'copy', label: 'Copy link' },
+            ]}
+            onSelect={handleItemLinkMenuAction}
+            onDismiss={() => setItemLinkMenu(null)}
+            testID="md-item-link-menu"
+          />
+
+          <MarkdownActionSheet
+            visible={attachRequest !== null && !imageSearchOpen}
+            title="Attach"
+            actions={attachActions}
+            onSelect={handleAttachAction}
+            onDismiss={cancelPendingAttachment}
+            testID="md-attach-menu"
+          />
+
+          <MarkdownSearchSheet<ImageSearchItem>
+            visible={imageSearchOpen}
+            title="Image from Drive"
+            placeholder="Search Drive images…"
+            initialQuery={attachRequest?.query ?? ''}
+            emptyHint="Type to search images in Drive."
+            search={searchDriveImages}
+            onSelect={handlePickDriveImage}
+            onDismiss={cancelPendingAttachment}
+            testID="md-image-search"
+          />
         </View>
       </View>
     </View>
@@ -735,6 +1244,9 @@ export const MarkdownEditorSheet = forwardRef<
 });
 
 const styles = StyleSheet.create({
+  linkNotice: {
+    borderTopWidth: StyleSheet.hairlineWidth,
+  },
   outer: {
     flex: 1,
     minHeight: 0,

@@ -35,6 +35,7 @@ import {
 } from './item-link-autocomplete';
 import { itemLinkHostAdapter, itemLinkWidgets, type ItemLinkHostAdapter } from './item-links';
 import { listIndentKeymap, markdownReturnKeymap } from './list-editing';
+import { keepTriggerCompletionAlive, mobileSentenceCapitalization } from './mobile-input';
 import { obsidianSyntax } from './obsidian-syntax';
 import { clampEditorSelection, clampSelectionOffset, positionStoreAdapter, type PositionStoreAdapter } from './position-store';
 import { formattingKeys, styledActions, type OpenTemplatePicker } from './styled-actions';
@@ -371,7 +372,9 @@ export function createProfileExtensions(profile: EditorProfile): Extension {
   return [
     editorProfile.of(profile),
     EditorView.editorAttributes.of({ 'data-editor-profile': profile }),
-    ...(profile === 'mobile' ? [mobileTypographyTheme] : []),
+    ...(profile === 'mobile'
+      ? [mobileTypographyTheme, mobileSentenceCapitalization, keepTriggerCompletionAlive]
+      : []),
   ];
 }
 
