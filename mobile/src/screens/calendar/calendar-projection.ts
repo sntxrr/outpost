@@ -388,18 +388,21 @@ export function formatDualEventTime(
   };
 }
 
-function formatHourCompact(
+function formatHourMinuteCompact(
   hour: number,
+  minute: number,
   timeFormat: CalendarTimeFormat,
   locale?: string,
 ): string {
-  const normalized = ((Math.trunc(hour) % 24) + 24) % 24;
+  const normalizedHour = ((Math.trunc(hour) % 24) + 24) % 24;
+  const normalizedMinute = ((Math.trunc(minute) % 60) + 60) % 60;
   if (timeFormat === '24h') {
-    return `${String(normalized).padStart(2, '0')}:00`;
+    return `${String(normalizedHour).padStart(2, '0')}:${String(normalizedMinute).padStart(2, '0')}`;
   }
-  const probe = new Date(Date.UTC(2026, 0, 1, normalized, 0, 0));
+  const probe = new Date(Date.UTC(2026, 0, 1, normalizedHour, normalizedMinute, 0));
   return new Intl.DateTimeFormat(locale ?? 'en-US', {
     hour: 'numeric',
+    ...(normalizedMinute !== 0 ? { minute: '2-digit' } : {}),
     hourCycle: 'h12',
     timeZone: 'UTC',
   })
@@ -410,6 +413,7 @@ function formatHourCompact(
 /**
  * Formats an hour gutter row for Day/Week time grids, returning both the primary
  * device-zone hour label and the secondary Settings-zone hour label when in dual mode.
+ * Preserves non-zero minutes for fractional-offset zones (e.g. `Asia/Kolkata`, `Asia/Kathmandu`).
  */
 export function formatDualHourRow(
   date: string,
@@ -418,7 +422,7 @@ export function formatDualHourRow(
   prefs: Partial<CalendarDateTimePreferences>,
 ): { readonly primaryLabel: string; readonly secondaryLabel: string | null } {
   const timeFormat: CalendarTimeFormat = prefs.timeFormat === '24h' ? '24h' : '12h';
-  const primaryLabel = formatHourCompact(hour, timeFormat, prefs.locale);
+  const primaryLabel = formatHourMinuteCompact(hour, 0, timeFormat, prefs.locale);
   if (!dualTz.isDual || !isValidCivilDate(date)) {
     return { primaryLabel, secondaryLabel: null };
   }
@@ -429,9 +433,15 @@ export function formatDualHourRow(
   }
   const secondaryWall = instantToWallClock(instant, dualTz.settingsZone);
   const secondaryHour = Number(secondaryWall.slice(11, 13));
+  const secondaryMinute = Number(secondaryWall.slice(14, 16));
   return {
     primaryLabel,
-    secondaryLabel: formatHourCompact(secondaryHour, timeFormat, prefs.locale),
+    secondaryLabel: formatHourMinuteCompact(
+      secondaryHour,
+      secondaryMinute,
+      timeFormat,
+      prefs.locale,
+    ),
   };
 }
 

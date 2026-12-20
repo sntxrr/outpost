@@ -129,7 +129,7 @@ export function subscribeCalendarNavigationRequests(
   };
 }
 
-/** Clears pending navigation state (used on sign-out wipe and in test teardown). */
+/** Clears any queued Calendar navigation request (used when resetting session state or in test teardown). */
 export function resetCalendarNavigationBus(): void {
   if (currentRequest === null) {
     return;

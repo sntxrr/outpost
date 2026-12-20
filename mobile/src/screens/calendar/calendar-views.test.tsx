@@ -2,7 +2,7 @@ import type { OutpostApiClient } from '@outpost/api-client';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react-native';
 import React from 'react';
-import { Dimensions, StyleSheet } from 'react-native';
+import { Dimensions, SectionList, StyleSheet } from 'react-native';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 
 import type { CalendarResource } from '@/calendar-primitives';
@@ -205,11 +205,11 @@ describe('CalendarAgendaView', () => {
     expect(screen.queryByTestId('calendar-agenda-header-2026-12-10')).toBeNull();
     expect(screen.getByTestId('calendar-agenda-header-2026-12-11')).toBeTruthy();
 
-    // Overdue task renders in red (statusErr) on its due day with fixed chip height
+    // Overdue task renders in red (statusErr) on its due day with exact fixed chip height
     const lightColors = getPaletteTokens('graphite', 'light').colors;
-    const overdueRow = screen.getByTestId('calendar-agenda-task-T-01');
-    const overdueStyle = StyleSheet.flatten(overdueRow.props.style);
-    expect(overdueStyle.minHeight).toBeGreaterThanOrEqual(TASK_CHIP_FIXED_HEIGHT);
+    const overdueChip = screen.getByTestId('calendar-agenda-task-chip-T-01');
+    const overdueChipStyle = StyleSheet.flatten(overdueChip.props.style);
+    expect(overdueChipStyle.height).toBe(TASK_CHIP_FIXED_HEIGHT);
     const overdueTitle = screen.getByText('Overdue invoice');
     expect(StyleSheet.flatten(overdueTitle.props.style).color).toBe(lightColors.statusErr);
 
@@ -250,7 +250,14 @@ describe('CalendarMonthView', () => {
       ],
       calendars: [WORK_CALENDAR],
       birthdays: [],
-      tasks: [],
+      tasks: [
+        makeTask({
+          id: 'tsk_month_chip',
+          ref: 'T-55',
+          title: 'Month chip task',
+          due_date: '2026-12-10',
+        }),
+      ],
       today: '2026-12-09',
       displayTimeZone: 'UTC',
       showBirthdays: true,
@@ -271,6 +278,10 @@ describe('CalendarMonthView', () => {
       />,
       { width: 390, height: 844, fontScale: 1.0, mode: 'light' },
     );
+
+    // Month Task chip enforces exact fixed chip height
+    const monthTaskChip = screen.getByTestId('calendar-month-task-chip-T-55');
+    expect(StyleSheet.flatten(monthTaskChip.props.style).height).toBe(TASK_CHIP_FIXED_HEIGHT);
 
     // Clipped event titles + "+2 more" on Dec 9 (4 events, maxSlots=3 -> 2 visible + "+2 more")
     expect(screen.getByText('Standup Meeting')).toBeTruthy();
@@ -407,6 +418,21 @@ function createMockCalendarApiClient(options: {
         };
       }
       throw new Error(`Unexpected GET ${path}`);
+    }),
+    POST: jest.fn(async (path: string) => {
+      if (path === '/api/v1/tasks/{id}/complete') {
+        return {
+          data: { task: tasks[0] ?? makeTask({ id: 'tsk_due', ref: 'T-09' }) },
+          response: new Response(null, { status: 200 }),
+        };
+      }
+      if (path === '/api/v1/tasks/{id}/uncomplete') {
+        return {
+          data: tasks[0] ?? makeTask({ id: 'tsk_due', ref: 'T-09' }),
+          response: new Response(null, { status: 200 }),
+        };
+      }
+      throw new Error(`Unexpected POST ${path}`);
     }),
   } as unknown as OutpostApiClient;
 }
@@ -732,5 +758,254 @@ describe('CalendarScreen', () => {
       });
     });
     expect(await screen.findByText('November 2026')).toBeTruthy();
+  });
+
+  it('anchors Agenda to today AFTER past+future data finishes loading and re-scrolls to today on Today press after user scroll', async () => {
+    const scrollSpy = jest
+      .spyOn(SectionList.prototype, 'scrollToLocation')
+      .mockImplementation(() => undefined);
+
+    let resolveOccurrences!: (value: unknown) => void;
+    const deferredOccurrences = new Promise((resolve) => {
+      resolveOccurrences = resolve;
+    });
+
+    const baseClient = createMockCalendarApiClient();
+    const apiClient = {
+      GET: jest.fn(async (path: string, opts?: unknown) => {
+        if (path === '/api/v1/calendar/occurrences') {
+          return deferredOccurrences;
+        }
+        return (baseClient.GET as jest.Mock)(path, opts);
+      }),
+      POST: baseClient.POST,
+    } as unknown as OutpostApiClient;
+
+    await renderWithProviders(
+      <CalendarScreen
+        apiClient={apiClient}
+        now={new Date('2026-12-09T12:00:00Z')}
+        deviceTimeZone="UTC"
+      />,
+      { width: 390, height: 844, mode: 'light' },
+    );
+
+    // Before occurrences resolve, Agenda must NOT prematurely lock scroll at index 0
+    expect(scrollSpy).not.toHaveBeenCalled();
+
+    // Resolve with 2 past days (Dec 5, Dec 7) before Today (Dec 9) -> Today is sectionIndex 2
+    await act(async () => {
+      resolveOccurrences({
+        data: {
+          items: [
+            makeEvent({ id: 'evt_past_1', summary: 'Past 1', start: '2026-12-05T10:00:00Z', end: '2026-12-05T11:00:00Z' }),
+            makeEvent({ id: 'evt_past_2', summary: 'Past 2', start: '2026-12-07T10:00:00Z', end: '2026-12-07T11:00:00Z' }),
+            makeEvent({ id: 'evt_today', summary: 'Sprint Planning', start: '2026-12-09T15:00:00Z', end: '2026-12-09T16:00:00Z' }),
+          ],
+          incomplete: false,
+          next_cursor: null,
+        },
+        response: new Response(null, { status: 200 }),
+      });
+    });
+
+    await waitFor(() => {
+      expect(scrollSpy).toHaveBeenCalledWith(
+        expect.objectContaining({ sectionIndex: 2, itemIndex: 0 }),
+      );
+    });
+
+    // Simulate user scrolling away, then tapping Today -> must fire a fresh scrollToLocation to sectionIndex 2
+    scrollSpy.mockClear();
+    const agendaList = screen.getByTestId('calendar-agenda-view');
+    await fireEvent(agendaList, 'scrollBeginDrag');
+    await fireEvent.press(screen.getByTestId('calendar-today-button'));
+
+    await waitFor(() => {
+      expect(scrollSpy).toHaveBeenCalledWith(
+        expect.objectContaining({ sectionIndex: 2, itemIndex: 0 }),
+      );
+    });
+  });
+
+  it('preserves rendered rows via keepPreviousData when expanding Agenda window and guards duplicate boundary fetches', async () => {
+    let occurrenceCallCount = 0;
+    let resolveExpanded!: (value: unknown) => void;
+    const baseClient = createMockCalendarApiClient();
+    const apiClient = {
+      GET: jest.fn(async (path: string, opts?: unknown) => {
+        if (path === '/api/v1/calendar/occurrences') {
+          occurrenceCallCount += 1;
+          if (occurrenceCallCount === 1) {
+            return (baseClient.GET as jest.Mock)(path, opts);
+          }
+          return new Promise((resolve) => {
+            resolveExpanded = resolve;
+          });
+        }
+        return (baseClient.GET as jest.Mock)(path, opts);
+      }),
+      POST: baseClient.POST,
+    } as unknown as OutpostApiClient;
+
+    await renderWithProviders(
+      <CalendarScreen
+        apiClient={apiClient}
+        now={new Date('2026-12-09T12:00:00Z')}
+        deviceTimeZone="UTC"
+      />,
+      { width: 390, height: 844, mode: 'light' },
+    );
+
+    expect(await screen.findByText('Sprint Planning')).toBeTruthy();
+
+    // Trigger future window expansion -> second request stays pending
+    const list = screen.getByTestId('calendar-agenda-view');
+    await fireEvent(list, 'endReached');
+    // Second duplicate endReached while fetching must be ignored
+    await fireEvent(list, 'endReached');
+
+    // Existing rows stay visible (never blanked while expanded query fetches!)
+    expect(screen.getByText('Sprint Planning')).toBeTruthy();
+    expect(occurrenceCallCount).toBe(2);
+
+    // Cleanly resolve pending query
+    await act(async () => {
+      resolveExpanded({
+        data: { items: [], incomplete: false, next_cursor: null },
+        response: new Response(null, { status: 200 }),
+      });
+    });
+  });
+
+  it('validates full swipe recognizer path (onTouchStart, onMoveShouldSetResponder, vertical scroll cleanup, and edge exclusion)', async () => {
+    const apiClient = createMockCalendarApiClient();
+
+    await renderWithProviders(
+      <CalendarScreen
+        apiClient={apiClient}
+        now={new Date('2026-12-09T12:00:00Z')}
+        deviceTimeZone="UTC"
+        initialView="month"
+      />,
+      { width: 390, height: 844, mode: 'light' },
+    );
+
+    const viewport = screen.getByTestId('calendar-swipe-viewport');
+
+    // 1) Vertical scroll: onMoveShouldSetResponder returns false, and onTouchEnd clears swipeStartRef
+    viewport.props.onTouchStart({ nativeEvent: { pageX: 200, pageY: 200, timestamp: 1 } });
+    expect(
+      viewport.props.onMoveShouldSetResponder({
+        nativeEvent: { pageX: 204, pageY: 280, timestamp: 20 },
+      }),
+    ).toBe(false);
+    viewport.props.onTouchEnd();
+
+    // 2) Rightward drag from left 20pt bezel (pageX=10): onMoveShouldSetResponder returns false
+    viewport.props.onTouchStart({ nativeEvent: { pageX: 10, pageY: 300, timestamp: 100 } });
+    expect(
+      viewport.props.onMoveShouldSetResponder({
+        nativeEvent: { pageX: 80, pageY: 302, timestamp: 120 },
+      }),
+    ).toBe(false);
+    viewport.props.onTouchEnd();
+
+    // 3) Interior leftward swipe: onTouchStart -> onMoveShouldSetResponder(true) -> onResponderGrant (preserves start!) -> onResponderRelease advances month
+    await act(async () => {
+      viewport.props.onTouchStart({ nativeEvent: { pageX: 280, pageY: 300, timestamp: 200 } });
+      expect(
+        viewport.props.onMoveShouldSetResponder({
+          nativeEvent: { pageX: 250, pageY: 302, timestamp: 215 },
+        }),
+      ).toBe(true);
+      // Even when onResponderGrant receives the moved coordinate (250), it keeps original start (280)
+      viewport.props.onResponderGrant({ nativeEvent: { pageX: 250, pageY: 302, timestamp: 216 } });
+      viewport.props.onResponderRelease({ nativeEvent: { pageX: 210, pageY: 304, timestamp: 240 } });
+    });
+
+    expect(await screen.findByText('January 2027')).toBeTruthy();
+  });
+
+  it('closes an open overlay AppDrawer when switching away from the Calendar tab, wires task completion, and recovers from load errors via Try again', async () => {
+    let failOccurrences = true;
+    const baseClient = createMockCalendarApiClient();
+    const apiClient = {
+      GET: jest.fn(async (path: string, opts?: unknown) => {
+        if (path === '/api/v1/calendar/occurrences' && failOccurrences) {
+          throw new Error('Network unavailable');
+        }
+        return (baseClient.GET as jest.Mock)(path, opts);
+      }),
+      POST: baseClient.POST,
+    } as unknown as OutpostApiClient;
+
+    const { view } = await renderWithProviders(
+      <AppShell activeRoute="calendar" onNavigate={jest.fn()}>
+        <CalendarScreen
+          apiClient={apiClient}
+          now={new Date('2026-12-09T12:00:00Z')}
+          deviceTimeZone="UTC"
+        />
+      </AppShell>,
+      { width: 390, height: 844, mode: 'light' },
+    );
+
+    // Error banner appears when occurrences fail, and "Try again" recovers cleanly
+    expect(await screen.findByTestId('calendar-error-banner')).toBeTruthy();
+    failOccurrences = false;
+    await fireEvent.press(screen.getByTestId('calendar-error-retry'));
+    expect(await screen.findByText('Sprint Planning')).toBeTruthy();
+
+    // Default task checkbox toggle invokes POST /api/v1/tasks/{id}/complete with Idempotency-Key
+    const taskCheck = screen.getByTestId('calendar-agenda-task-check-T-09');
+    await fireEvent.press(taskCheck);
+    await waitFor(() => {
+      expect(baseClient.POST as jest.Mock).toHaveBeenCalledWith(
+        '/api/v1/tasks/{id}/complete',
+        expect.objectContaining({
+          params: expect.objectContaining({
+            path: { id: 'tsk_due' },
+            header: expect.objectContaining({
+              'Idempotency-Key': expect.any(String),
+              'If-Match': '"t1"',
+            }),
+          }),
+        }),
+      );
+    });
+
+    // Open overlay AppDrawer, then switch activeRoute away from 'calendar' -> drawer closes
+    await fireEvent.press(screen.getByTestId('calendar-drawer-toggle'));
+    expect(screen.getByTestId('calendar-app-drawer-overlay')).toBeTruthy();
+
+    await view.rerender(
+      <SafeAreaProvider
+        initialMetrics={{
+          frame: { x: 0, y: 0, width: 390, height: 844 },
+          insets: { top: 20, right: 0, bottom: 20, left: 0 },
+        }}
+      >
+        <QueryClientProvider
+          client={
+            new QueryClient({
+              defaultOptions: { queries: { retry: false, gcTime: 0 } },
+            })
+          }
+        >
+          <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+            <AppShell activeRoute="email" onNavigate={jest.fn()}>
+              <CalendarScreen
+                apiClient={apiClient}
+                now={new Date('2026-12-09T12:00:00Z')}
+                deviceTimeZone="UTC"
+              />
+            </AppShell>
+          </ThemeProvider>
+        </QueryClientProvider>
+      </SafeAreaProvider>,
+    );
+
+    expect(screen.queryByTestId('calendar-app-drawer-overlay')).toBeNull();
   });
 });

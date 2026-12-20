@@ -1,5 +1,13 @@
-import { requireData, type OutpostApiClient } from '@outpost/api-client';
-import { useQuery, type UseQueryResult } from '@tanstack/react-query';
+import {
+  newIdempotencyKey,
+  requireData,
+  type OutpostApiClient,
+} from '@outpost/api-client';
+import {
+  keepPreviousData,
+  useQuery,
+  type UseQueryResult,
+} from '@tanstack/react-query';
 import { useEffect, useMemo, useSyncExternalStore } from 'react';
 
 import {
@@ -286,6 +294,48 @@ export async function fetchCalendarTasksRange(
   return items;
 }
 
+/**
+ * Checks off or unchecks a `Tasks calendar` item in place via `/api/v1/tasks/{id}/complete`
+ * or `/uncomplete` with an `Idempotency-Key` and optimistic ETag precondition.
+ */
+export async function toggleCalendarTaskCompletion(
+  apiClient: OutpostApiClient,
+  options: {
+    readonly task: Pick<CalendarTaskResource, 'id' | 'etag'>;
+    readonly nextDone: boolean;
+    readonly timezone: string;
+    readonly idempotencyKey?: string;
+  },
+): Promise<void> {
+  const key = options.idempotencyKey ?? newIdempotencyKey();
+  const headers: { 'Idempotency-Key': string; 'If-Match'?: string } = {
+    'Idempotency-Key': key,
+    ...(options.task.etag ? { 'If-Match': options.task.etag } : {}),
+  };
+
+  if (options.nextDone) {
+    const result = await apiClient.POST('/api/v1/tasks/{id}/complete', {
+      params: {
+        path: { id: options.task.id },
+        query: { timezone: options.timezone },
+        header: headers,
+      },
+    });
+    requireData(result);
+    return;
+  }
+
+  const result = await apiClient.POST('/api/v1/tasks/{id}/uncomplete', {
+    params: {
+      path: { id: options.task.id },
+      query: { timezone: options.timezone },
+      header: headers,
+    },
+    body: {},
+  });
+  requireData(result);
+}
+
 /** Fetches synced user preferences (`/api/v1/me/preferences`). */
 export async function fetchCalendarPreferences(
   apiClient: OutpostApiClient,
@@ -334,6 +384,7 @@ export function useCalendarOccurrencesQuery(
   return useQuery({
     queryKey: CALENDAR_QUERY_KEYS.occurrences(start, end, timezone),
     enabled: Boolean(apiClient) && enabled && isValidCivilDate(start) && isValidCivilDate(end) && start < end,
+    placeholderData: keepPreviousData,
     queryFn: ({ signal }) =>
       fetchCalendarOccurrencesRange(apiClient!, {
         start,
@@ -358,6 +409,7 @@ export function useCalendarBirthdaysQuery(
   return useQuery({
     queryKey: CALENDAR_QUERY_KEYS.birthdays(from, to),
     enabled: Boolean(apiClient) && enabled && isValidCivilDate(from) && isValidCivilDate(to) && from <= to,
+    placeholderData: keepPreviousData,
     queryFn: ({ signal }) => fetchBirthdayOccurrencesRange(apiClient!, { from, to, signal }),
   });
 }
@@ -376,6 +428,7 @@ export function useCalendarTasksQuery(
   return useQuery({
     queryKey: CALENDAR_QUERY_KEYS.tasks(from, to, timezone),
     enabled: Boolean(apiClient) && enabled && isValidCivilDate(from) && isValidCivilDate(to) && from <= to,
+    placeholderData: keepPreviousData,
     queryFn: ({ signal }) =>
       fetchCalendarTasksRange(apiClient!, {
         from,

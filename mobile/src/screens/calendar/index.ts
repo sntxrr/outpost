@@ -1,5 +1,6 @@
 export {
   CalendarAgendaView,
+  type AgendaScrollRequest,
   type CalendarAgendaViewProps,
 } from './CalendarAgendaView';
 
@@ -88,6 +89,7 @@ export {
   resetCalendarViewPreferences,
   setCalendarViewPreferencesTextFileStore,
   setRememberedCalendarView,
+  toggleCalendarTaskCompletion,
   useCalendarBirthdaysQuery,
   useCalendarCalendarsQuery,
   useCalendarOccurrencesQuery,

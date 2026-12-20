@@ -34,18 +34,38 @@ import {
   type ProjectedTaskItem,
 } from './calendar-projection';
 
+const NEAR_TOP_PAST_EXPAND_THRESHOLD_PT = 120;
+const MAX_SCROLL_TO_INDEX_RETRIES = 3;
+const ESTIMATED_ROW_HEIGHT_PT = 56;
+const MAINTAIN_VISIBLE_CONTENT_POSITION = { minIndexForVisible: 0 } as const;
+const AGENDA_VIEWABILITY_CONFIG = { itemVisiblePercentThreshold: 10 } as const;
+
+export interface AgendaScrollRequest {
+  readonly dateKey: string;
+  readonly seq: number;
+}
+
 export interface CalendarAgendaViewProps {
   readonly items: readonly ProjectedScheduleItem[];
   readonly today: string;
   readonly anchorDate: string;
+  /** Explicit monotonic scroll request (incremented by Today, tab re-tap, and Mini Calendar jumps). */
+  readonly scrollRequest?: AgendaScrollRequest;
   readonly windowStart: string;
   readonly windowEnd: string;
   readonly dualTimeZone: DualTimeZoneContext;
   readonly dateTimePrefs: Partial<CalendarDateTimePreferences>;
+  /** True once initial query data has settled (or when offline/no client). */
+  readonly isDataReady?: boolean;
+  /** True while any schedule query is currently in flight (guards runaway boundary fetches). */
+  readonly isFetching?: boolean;
+  /** Back-compat alias for `isFetching`. */
   readonly isLoading?: boolean;
+  readonly pendingTaskIds?: ReadonlySet<string>;
   readonly refreshControl?: React.ReactElement;
   readonly onExpandPast: () => void;
   readonly onExpandFuture: () => void;
+  readonly onVisibleDateChange?: (day: string) => void;
   readonly onSelectEvent?: (item: ProjectedEventItem) => void;
   readonly onSelectTask?: (item: ProjectedTaskItem) => void;
   readonly onSelectBirthday?: (item: ProjectedBirthdayItem) => void;
@@ -57,14 +77,19 @@ function CalendarAgendaViewInner({
   items,
   today,
   anchorDate,
+  scrollRequest,
   windowStart,
   windowEnd,
   dualTimeZone,
   dateTimePrefs,
+  isDataReady = true,
+  isFetching = false,
   isLoading = false,
+  pendingTaskIds,
   refreshControl,
   onExpandPast,
   onExpandFuture,
+  onVisibleDateChange,
   onSelectEvent,
   onSelectTask,
   onSelectBirthday,
@@ -78,10 +103,34 @@ function CalendarAgendaViewInner({
   const effectiveSurface = layout.isPhone ? 'phone' : surface;
   const metrics = allSurfaceMetrics[effectiveSurface];
   const isCard = metrics.itemUsesCard;
+  const busyFetching = isFetching || isLoading;
 
   const listRef = useRef<SectionList<AgendaSectionRow, AgendaDaySection>>(null);
-  const lastScrolledAnchorRef = useRef<string | null>(null);
-  const pastScrollLockRef = useRef<string | null>(null);
+  const initialAnchoredRef = useRef(false);
+  const hasUserScrolledRef = useRef(false);
+  const lastHandledScrollSeqRef = useRef<number>(0);
+  const activeScrollTargetRef = useRef<{
+    readonly sectionIndex: number;
+    readonly seq: number;
+    retriesLeft: number;
+  } | null>(null);
+  const pendingRetryRafRef = useRef<number | null>(null);
+  const lastExpandedPastWindowRef = useRef<string | null>(null);
+  const lastExpandedFutureWindowRef = useRef<string | null>(null);
+  const onVisibleDateChangeRef = useRef(onVisibleDateChange);
+
+  useEffect(() => {
+    onVisibleDateChangeRef.current = onVisibleDateChange;
+  }, [onVisibleDateChange]);
+
+  useEffect(() => {
+    return () => {
+      if (pendingRetryRafRef.current !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(pendingRetryRafRef.current);
+        pendingRetryRafRef.current = null;
+      }
+    };
+  }, []);
 
   const sections = useMemo(
     () =>
@@ -94,44 +143,181 @@ function CalendarAgendaViewInner({
     [items, today, windowEnd, windowStart],
   );
 
-  // Scroll to anchorDate on first open (today) and whenever anchorDate changes explicitly.
-  useEffect(() => {
-    if (!anchorDate || sections.length === 0) {
-      return;
-    }
-    if (lastScrolledAnchorRef.current === anchorDate) {
-      return;
-    }
-    const targetIdx = sections.findIndex((sec) => sec.day >= anchorDate);
-    if (targetIdx < 0) {
-      return;
-    }
-    lastScrolledAnchorRef.current = anchorDate;
-    try {
-      listRef.current?.scrollToLocation({
+  const scrollToDateKey = useCallback(
+    (dateKey: string, seq: number, animated: boolean) => {
+      if (!dateKey || sections.length === 0) {
+        return false;
+      }
+      let targetIdx = sections.findIndex((sec) => sec.day >= dateKey);
+      if (targetIdx < 0) {
+        targetIdx = sections.length - 1;
+      }
+      activeScrollTargetRef.current = {
         sectionIndex: targetIdx,
-        itemIndex: 0,
-        viewOffset: 0,
+        seq,
+        retriesLeft: MAX_SCROLL_TO_INDEX_RETRIES,
+      };
+      try {
+        listRef.current?.scrollToLocation({
+          sectionIndex: targetIdx,
+          itemIndex: 0,
+          viewOffset: 0,
+          animated,
+        });
+      } catch {
+        // Fallback handled by onScrollToIndexFailed if VirtualizedList throws.
+      }
+      return true;
+    },
+    [sections],
+  );
+
+  // 1) Initial anchor to `today` (or initial anchorDate) strictly AFTER initial data settles,
+  //    so past events loaded above today never leave Agenda stuck at the far top.
+  useEffect(() => {
+    if (!isDataReady || initialAnchoredRef.current || hasUserScrolledRef.current) {
+      return;
+    }
+    const targetDate = scrollRequest?.dateKey ?? anchorDate;
+    const seq = scrollRequest?.seq ?? 0;
+    if (scrollToDateKey(targetDate, seq, false)) {
+      initialAnchoredRef.current = true;
+      if (seq > lastHandledScrollSeqRef.current) {
+        lastHandledScrollSeqRef.current = seq;
+      }
+    }
+  }, [anchorDate, isDataReady, scrollRequest?.dateKey, scrollRequest?.seq, scrollToDateKey]);
+
+  // 2) Explicit monotonic scroll requests (Today button, tab re-tap, Mini Calendar jump):
+  //    always scroll even if dateKey hasn't changed since last anchor.
+  useEffect(() => {
+    if (!scrollRequest || scrollRequest.seq <= lastHandledScrollSeqRef.current) {
+      return;
+    }
+    if (!isDataReady && !initialAnchoredRef.current) {
+      return;
+    }
+    if (scrollToDateKey(scrollRequest.dateKey, scrollRequest.seq, true)) {
+      lastHandledScrollSeqRef.current = scrollRequest.seq;
+      initialAnchoredRef.current = true;
+    }
+  }, [isDataReady, scrollRequest, scrollToDateKey]);
+
+  const handleScrollToIndexFailed = useCallback(
+    (info: {
+      readonly index: number;
+      readonly highestMeasuredFrameIndex: number;
+      readonly averageItemLength: number;
+    }) => {
+      const activeTarget = activeScrollTargetRef.current;
+      if (!activeTarget || activeTarget.retriesLeft <= 0) {
+        return;
+      }
+      activeTarget.retriesLeft -= 1;
+
+      const avgHeight =
+        Number.isFinite(info.averageItemLength) && info.averageItemLength > 0
+          ? info.averageItemLength
+          : ESTIMATED_ROW_HEIGHT_PT;
+      const estimatedOffset = Math.max(0, info.index * avgHeight);
+
+      // Access inner scroll responder to pre-scroll near target before retrying scrollToLocation.
+      const listInstance = listRef.current as unknown as {
+        getScrollResponder?: () => {
+          scrollTo?: (opts: { y: number; animated: boolean }) => void;
+        } | null;
+      } | null;
+      listInstance?.getScrollResponder?.()?.scrollTo?.({
+        y: estimatedOffset,
         animated: false,
       });
-    } catch {
-      // Ignore layout-not-ready errors on initial mount; onScrollToIndexFailed handles fallback.
-    }
-  }, [anchorDate, sections]);
 
-  const handleScrollEndDrag = useCallback(
+      const retry = () => {
+        pendingRetryRafRef.current = null;
+        if (activeScrollTargetRef.current?.seq !== activeTarget.seq) {
+          return;
+        }
+        try {
+          listRef.current?.scrollToLocation({
+            sectionIndex: activeTarget.sectionIndex,
+            itemIndex: 0,
+            viewOffset: 0,
+            animated: false,
+          });
+        } catch {
+          // Give up quietly after retry budget is exhausted.
+        }
+      };
+
+      if (typeof requestAnimationFrame === 'function') {
+        pendingRetryRafRef.current = requestAnimationFrame(retry);
+      } else {
+        retry();
+      }
+    },
+    [],
+  );
+
+  const handleScrollBeginDrag = useCallback(() => {
+    hasUserScrolledRef.current = true;
+  }, []);
+
+  const handleScroll = useCallback(
     (event: NativeSyntheticEvent<NativeScrollEvent>) => {
-      if (event.nativeEvent.contentOffset.y <= -16 && pastScrollLockRef.current !== windowStart) {
-        pastScrollLockRef.current = windowStart;
+      const offsetY = event.nativeEvent.contentOffset.y;
+      if (
+        hasUserScrolledRef.current &&
+        !busyFetching &&
+        offsetY <= NEAR_TOP_PAST_EXPAND_THRESHOLD_PT &&
+        lastExpandedPastWindowRef.current !== windowStart
+      ) {
+        lastExpandedPastWindowRef.current = windowStart;
         onExpandPast();
       }
     },
-    [onExpandPast, windowStart],
+    [busyFetching, onExpandPast, windowStart],
   );
 
   const handleEndReached = useCallback(() => {
+    if (busyFetching || lastExpandedFutureWindowRef.current === windowEnd) {
+      return;
+    }
+    lastExpandedFutureWindowRef.current = windowEnd;
     onExpandFuture();
-  }, [onExpandFuture]);
+  }, [busyFetching, onExpandFuture, windowEnd]);
+
+  const handlePressLoadEarlier = useCallback(() => {
+    if (busyFetching) {
+      return;
+    }
+    lastExpandedPastWindowRef.current = windowStart;
+    onExpandPast();
+  }, [busyFetching, onExpandPast, windowStart]);
+
+  const handlePressLoadLater = useCallback(() => {
+    if (busyFetching) {
+      return;
+    }
+    lastExpandedFutureWindowRef.current = windowEnd;
+    onExpandFuture();
+  }, [busyFetching, onExpandFuture, windowEnd]);
+
+  const handleViewableItemsChanged = useCallback(
+    ({ viewableItems }: { readonly viewableItems: readonly { readonly section?: unknown }[] }) => {
+      const callback = onVisibleDateChangeRef.current;
+      if (!callback || viewableItems.length === 0) {
+        return;
+      }
+      for (const token of viewableItems) {
+        const section = token.section as AgendaDaySection | undefined;
+        if (section?.day) {
+          callback(section.day);
+          return;
+        }
+      }
+    },
+    [],
+  );
 
   const renderSectionHeader = useCallback(
     ({ section }: { section: SectionListData<AgendaSectionRow, AgendaDaySection> }) => {
@@ -225,84 +411,116 @@ function CalendarAgendaViewInner({
           : scheduleItem.isCompletedToday
             ? colors.textMuted
             : colors.textPrimary;
+        const isTaskPending = Boolean(pendingTaskIds?.has(scheduleItem.task.id));
+        const canToggle = Boolean(onToggleTask) && !isTaskPending;
 
         return (
           <Pressable
             testID={`calendar-agenda-task-${scheduleItem.task.ref}`}
-            onPress={() => onSelectTask?.(scheduleItem)}
-            accessibilityRole="button"
+            onPress={onSelectTask ? () => onSelectTask(scheduleItem) : undefined}
+            disabled={!onSelectTask && !canToggle}
+            accessibilityRole={onSelectTask ? 'button' : 'summary'}
             accessibilityLabel={`${scheduleItem.title}, Tasks calendar${scheduleItem.isOverdue ? ', Overdue' : ''}${scheduleItem.isCompletedToday ? ', Completed today' : ''}`}
             style={({ pressed }) => [
               styles.rowBase,
-              styles.taskChipRow,
               containerSurfaceStyle,
-              pressed && { backgroundColor: colors.bgHover },
+              pressed && onSelectTask && { backgroundColor: colors.bgHover },
             ]}
           >
-            <View style={[styles.colorBar, { backgroundColor: accentColor }]} />
-            <Pressable
-              testID={`calendar-agenda-task-check-${scheduleItem.task.ref}`}
-              onPress={(e) => {
-                e.stopPropagation?.();
-                onToggleTask?.(scheduleItem, !scheduleItem.isCompletedToday);
-              }}
-              hitSlop={8}
-              accessibilityRole="checkbox"
-              accessibilityState={{ checked: scheduleItem.isCompletedToday }}
-              accessibilityLabel={
-                scheduleItem.isCompletedToday
-                  ? `Mark ${scheduleItem.title} not done`
-                  : `Check off ${scheduleItem.title}`
-              }
+            <View
+              testID={`calendar-agenda-task-chip-${scheduleItem.task.ref}`}
               style={[
-                styles.taskCheckbox,
+                styles.taskChipContainer,
                 {
-                  borderColor: scheduleItem.isCompletedToday ? colors.accent : accentColor,
-                  backgroundColor: scheduleItem.isCompletedToday ? colors.accent : 'transparent',
-                  borderRadius: radii.xs,
+                  height: scheduleItem.fixedChipHeight,
+                  borderRadius: radii.sm,
+                  borderColor: accentColor,
+                  backgroundColor: colors.bgSubtle,
                 },
               ]}
             >
-              {scheduleItem.isCompletedToday ? (
-                <Check size={12} color={colors.accentFg} strokeWidth={2.5} />
-              ) : null}
-            </Pressable>
-
-            <View style={styles.rowContent}>
-              <View style={styles.titleLine}>
-                <Text
-                  numberOfLines={1}
+              <View style={[styles.taskChipAccent, { backgroundColor: accentColor }]} />
+              {onToggleTask ? (
+                <Pressable
+                  testID={`calendar-agenda-task-check-${scheduleItem.task.ref}`}
+                  disabled={!canToggle}
+                  onPress={(e) => {
+                    e.stopPropagation?.();
+                    onToggleTask(scheduleItem, !scheduleItem.isCompletedToday);
+                  }}
+                  hitSlop={8}
+                  accessibilityRole="checkbox"
+                  accessibilityState={{ checked: scheduleItem.isCompletedToday, disabled: !canToggle }}
+                  accessibilityLabel={
+                    scheduleItem.isCompletedToday
+                      ? `Mark ${scheduleItem.title} not done`
+                      : `Check off ${scheduleItem.title}`
+                  }
                   style={[
-                    typography.body,
-                    styles.itemTitle,
+                    styles.taskCheckbox,
                     {
-                      color: titleColor,
-                      textDecorationLine: scheduleItem.isCompletedToday ? 'line-through' : 'none',
+                      borderColor: scheduleItem.isCompletedToday ? colors.accent : accentColor,
+                      backgroundColor: scheduleItem.isCompletedToday ? colors.accent : 'transparent',
+                      borderRadius: radii.xs,
+                      opacity: isTaskPending ? 0.5 : 1,
                     },
                   ]}
                 >
-                  {scheduleItem.title}
-                </Text>
-                {scheduleItem.hasRecurrence ? (
-                  <Repeat size={13} color={colors.textMuted} strokeWidth={1.85} />
-                ) : null}
-              </View>
-
-              <View style={styles.metaLine}>
-                <Text
-                  numberOfLines={1}
+                  {scheduleItem.isCompletedToday ? (
+                    <Check size={11} color={colors.accentFg} strokeWidth={2.5} />
+                  ) : null}
+                </Pressable>
+              ) : (
+                <View
+                  testID={`calendar-agenda-task-check-${scheduleItem.task.ref}`}
                   style={[
-                    typography.caption,
-                    { color: scheduleItem.isOverdue ? colors.statusErr : colors.textSecondary },
+                    styles.taskCheckbox,
+                    {
+                      borderColor: scheduleItem.isCompletedToday ? colors.accent : accentColor,
+                      backgroundColor: scheduleItem.isCompletedToday ? colors.accent : 'transparent',
+                      borderRadius: radii.xs,
+                    },
                   ]}
                 >
-                  {scheduleItem.isOverdue
-                    ? `Overdue · ${timeLabel.primary}`
-                    : scheduleItem.parentTitle
-                      ? `${timeLabel.primary} · ${scheduleItem.parentTitle}`
-                      : `${timeLabel.primary} · Tasks`}
-                </Text>
-              </View>
+                  {scheduleItem.isCompletedToday ? (
+                    <Check size={11} color={colors.accentFg} strokeWidth={2.5} />
+                  ) : null}
+                </View>
+              )}
+
+              <Text
+                numberOfLines={1}
+                ellipsizeMode="tail"
+                style={[
+                  typography.secondary,
+                  styles.taskChipTitle,
+                  {
+                    color: titleColor,
+                    textDecorationLine: scheduleItem.isCompletedToday ? 'line-through' : 'none',
+                  },
+                ]}
+              >
+                {scheduleItem.title}
+              </Text>
+
+              {scheduleItem.hasRecurrence ? (
+                <Repeat size={12} color={colors.textMuted} strokeWidth={1.85} />
+              ) : null}
+
+              <Text
+                numberOfLines={1}
+                style={[
+                  typography.caption,
+                  styles.taskChipMeta,
+                  { color: scheduleItem.isOverdue ? colors.statusErr : colors.textSecondary },
+                ]}
+              >
+                {scheduleItem.isOverdue
+                  ? 'Overdue'
+                  : scheduleItem.parentTitle
+                    ? scheduleItem.parentTitle
+                    : timeLabel.primary}
+              </Text>
             </View>
           </Pressable>
         );
@@ -312,13 +530,13 @@ function CalendarAgendaViewInner({
         return (
           <Pressable
             testID={`calendar-agenda-birthday-${scheduleItem.contactId}`}
-            onPress={() => onSelectBirthday?.(scheduleItem)}
-            accessibilityRole="button"
+            onPress={onSelectBirthday ? () => onSelectBirthday(scheduleItem) : undefined}
+            accessibilityRole={onSelectBirthday ? 'button' : 'summary'}
             accessibilityLabel={`${scheduleItem.title}, Birthdays, Read only`}
             style={({ pressed }) => [
               styles.rowBase,
               containerSurfaceStyle,
-              pressed && { backgroundColor: colors.bgHover },
+              pressed && onSelectBirthday && { backgroundColor: colors.bgHover },
             ]}
           >
             <View style={[styles.colorBar, { backgroundColor: scheduleItem.color }]} />
@@ -345,13 +563,13 @@ function CalendarAgendaViewInner({
       return (
         <Pressable
           testID={`calendar-agenda-event-${scheduleItem.event.id}`}
-          onPress={() => onSelectEvent?.(scheduleItem)}
-          accessibilityRole="button"
+          onPress={onSelectEvent ? () => onSelectEvent(scheduleItem) : undefined}
+          accessibilityRole={onSelectEvent ? 'button' : 'summary'}
           accessibilityLabel={`${scheduleItem.title}, ${timeLabel.primary}, ${scheduleItem.calendarName}`}
           style={({ pressed }) => [
             styles.rowBase,
             containerSurfaceStyle,
-            pressed && { backgroundColor: colors.bgHover },
+            pressed && onSelectEvent && { backgroundColor: colors.bgHover },
           ]}
         >
           <View style={[styles.colorBar, { backgroundColor: scheduleItem.color }]} />
@@ -413,6 +631,8 @@ function CalendarAgendaViewInner({
       onSelectEvent,
       onSelectTask,
       onToggleTask,
+      pendingTaskIds,
+      radii.sm,
       radii.xs,
       spacing.lg,
       spacing.md,
@@ -427,7 +647,8 @@ function CalendarAgendaViewInner({
     () => (
       <Pressable
         testID="calendar-agenda-load-earlier"
-        onPress={onExpandPast}
+        disabled={busyFetching}
+        onPress={handlePressLoadEarlier}
         accessibilityRole="button"
         accessibilityLabel="Load earlier dates"
         style={({ pressed }) => [
@@ -435,6 +656,7 @@ function CalendarAgendaViewInner({
           {
             borderBottomColor: colors.borderHairline,
             backgroundColor: pressed ? colors.bgHover : colors.bgCanvas,
+            opacity: busyFetching ? 0.6 : 1,
           },
         ]}
       >
@@ -444,14 +666,23 @@ function CalendarAgendaViewInner({
         </Text>
       </Pressable>
     ),
-    [colors.bgCanvas, colors.bgHover, colors.borderHairline, colors.textSecondary, onExpandPast, typography.caption],
+    [
+      busyFetching,
+      colors.bgCanvas,
+      colors.bgHover,
+      colors.borderHairline,
+      colors.textSecondary,
+      handlePressLoadEarlier,
+      typography.caption,
+    ],
   );
 
   const listFooter = useMemo(
     () => (
       <Pressable
         testID="calendar-agenda-load-later"
-        onPress={onExpandFuture}
+        disabled={busyFetching}
+        onPress={handlePressLoadLater}
         accessibilityRole="button"
         accessibilityLabel="Load later dates"
         style={({ pressed }) => [
@@ -461,10 +692,11 @@ function CalendarAgendaViewInner({
             borderTopColor: colors.borderHairline,
             borderBottomColor: 'transparent',
             backgroundColor: pressed ? colors.bgHover : colors.bgCanvas,
+            opacity: busyFetching ? 0.6 : 1,
           },
         ]}
       >
-        {isLoading ? (
+        {busyFetching ? (
           <ActivityIndicator size="small" color={colors.textMuted} />
         ) : (
           <ChevronDown size={15} color={colors.textSecondary} strokeWidth={2} />
@@ -474,7 +706,16 @@ function CalendarAgendaViewInner({
         </Text>
       </Pressable>
     ),
-    [colors.bgCanvas, colors.bgHover, colors.borderHairline, colors.textMuted, colors.textSecondary, isLoading, onExpandFuture, typography.caption],
+    [
+      busyFetching,
+      colors.bgCanvas,
+      colors.bgHover,
+      colors.borderHairline,
+      colors.textMuted,
+      colors.textSecondary,
+      handlePressLoadLater,
+      typography.caption,
+    ],
   );
 
   return (
@@ -486,13 +727,18 @@ function CalendarAgendaViewInner({
       renderItem={renderItem}
       renderSectionHeader={renderSectionHeader}
       stickySectionHeadersEnabled
+      maintainVisibleContentPosition={MAINTAIN_VISIBLE_CONTENT_POSITION}
       ListHeaderComponent={listHeader}
       ListFooterComponent={listFooter}
       refreshControl={refreshControl as React.ReactElement<RefreshControlProps> | undefined}
       onEndReached={handleEndReached}
       onEndReachedThreshold={0.4}
-      onScrollEndDrag={handleScrollEndDrag}
-      onScrollToIndexFailed={() => undefined}
+      onScrollBeginDrag={handleScrollBeginDrag}
+      onScroll={handleScroll}
+      scrollEventThrottle={32}
+      onScrollToIndexFailed={handleScrollToIndexFailed}
+      viewabilityConfig={AGENDA_VIEWABILITY_CONFIG}
+      onViewableItemsChanged={handleViewableItemsChanged}
       initialNumToRender={24}
       maxToRenderPerBatch={16}
       windowSize={7}
@@ -537,12 +783,32 @@ const styles = StyleSheet.create({
   rowBase: {
     flexDirection: 'row',
     alignItems: 'center',
-    minHeight: 52,
-    paddingVertical: 10,
+    minHeight: 44,
+    paddingVertical: 8,
     gap: 10,
   },
-  taskChipRow: {
-    minHeight: Math.max(44, TASK_CHIP_FIXED_HEIGHT + 16),
+  taskChipContainer: {
+    flex: 1,
+    height: TASK_CHIP_FIXED_HEIGHT,
+    flexDirection: 'row',
+    alignItems: 'center',
+    borderWidth: 1,
+    paddingRight: 8,
+    gap: 8,
+    overflow: 'hidden',
+  },
+  taskChipAccent: {
+    width: 3.5,
+    height: '100%',
+  },
+  taskChipTitle: {
+    flex: 1,
+    minWidth: 0,
+    fontWeight: '500',
+  },
+  taskChipMeta: {
+    flexShrink: 0,
+    fontSize: 11,
   },
   colorBar: {
     width: 3.5,
@@ -551,8 +817,8 @@ const styles = StyleSheet.create({
     borderRadius: 2,
   },
   taskCheckbox: {
-    width: 20,
-    height: 20,
+    width: 18,
+    height: 18,
     borderWidth: 1.75,
     alignItems: 'center',
     justifyContent: 'center',
@@ -582,11 +848,6 @@ const styles = StyleSheet.create({
   itemTitle: {
     flexShrink: 1,
     fontWeight: '500',
-  },
-  metaLine: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
   },
   boundaryButton: {
     minHeight: 44,

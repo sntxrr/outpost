@@ -205,6 +205,37 @@ describe('calendar-projection: dual time-zone formatting', () => {
     });
     expect(hourRow.primaryLabel).toBe('10 AM');
     expect(hourRow.secondaryLabel).toBe('8 PM');
+
+    // Fractional-offset secondary zones preserve non-zero minutes (Asia/Kolkata UTC+5:30, Asia/Kathmandu UTC+5:45)
+    const kolkataDual = resolveDualTimeZoneContext({
+      deviceTimeZone: 'UTC',
+      settingsTimeZone: 'Asia/Kolkata',
+      at: new Date('2026-12-09T12:00:00Z'),
+    });
+    expect(
+      formatDualHourRow('2026-12-09', 9, kolkataDual, { timeFormat: '12h', locale: 'en-US' }),
+    ).toEqual({
+      primaryLabel: '9 AM',
+      secondaryLabel: '2:30 PM',
+    });
+    expect(
+      formatDualHourRow('2026-12-09', 9, kolkataDual, { timeFormat: '24h', locale: 'en-US' }),
+    ).toEqual({
+      primaryLabel: '09:00',
+      secondaryLabel: '14:30',
+    });
+
+    const kathmanduDual = resolveDualTimeZoneContext({
+      deviceTimeZone: 'UTC',
+      settingsTimeZone: 'Asia/Kathmandu',
+      at: new Date('2026-12-09T12:00:00Z'),
+    });
+    expect(
+      formatDualHourRow('2026-12-09', 9, kathmanduDual, { timeFormat: '12h', locale: 'en-US' }),
+    ).toEqual({
+      primaryLabel: '9 AM',
+      secondaryLabel: '2:45 PM',
+    });
   });
 });
 

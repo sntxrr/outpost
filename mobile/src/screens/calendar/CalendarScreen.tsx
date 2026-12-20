@@ -5,6 +5,7 @@ import {
   QueryClientProvider,
 } from '@tanstack/react-query';
 import {
+  AlertCircle,
   Cake,
   Check,
   CheckSquare,
@@ -12,15 +13,18 @@ import {
   ChevronRight,
   Clock,
   Lock,
+  X,
 } from 'lucide-react-native';
 import React, {
   useCallback,
   useContext,
+  useEffect,
   useMemo,
   useRef,
   useState,
 } from 'react';
 import {
+  AppState,
   FlatList,
   Pressable,
   StyleSheet,
@@ -67,7 +71,10 @@ import {
   useTheme,
 } from '@/theme';
 
-import { CalendarAgendaView } from './CalendarAgendaView';
+import {
+  CalendarAgendaView,
+  type AgendaScrollRequest,
+} from './CalendarAgendaView';
 import { CalendarMonthView } from './CalendarMonthView';
 import {
   useCalendarNavigationListener,
@@ -98,6 +105,7 @@ import {
 } from './calendar-projection';
 import {
   CALENDAR_QUERY_KEYS,
+  toggleCalendarTaskCompletion,
   useCalendarBirthdaysQuery,
   useCalendarCalendarsQuery,
   useCalendarOccurrencesQuery,
@@ -519,7 +527,44 @@ function CalendarScreenInner({
     [serverPrefs],
   );
 
-  const referenceInstant = useMemo(() => now ?? new Date(), [now]);
+  const [liveNow, setLiveNow] = useState<Date>(() => now ?? new Date());
+
+  // Refresh live clock on AppState 'active' transitions and local midnight rollover
+  // when running with the real device clock (skipped when tests inject a deterministic `now`).
+  useEffect(() => {
+    if (now !== undefined) {
+      return;
+    }
+    const refreshNow = () => setLiveNow(new Date());
+    const appStateSub = AppState.addEventListener('change', (nextState) => {
+      if (nextState === 'active') {
+        refreshNow();
+      }
+    });
+
+    const current = new Date();
+    const nextMidnight = new Date(
+      current.getFullYear(),
+      current.getMonth(),
+      current.getDate() + 1,
+      0,
+      0,
+      1,
+      0,
+    );
+    const msUntilMidnight = Math.max(1_000, nextMidnight.getTime() - current.getTime());
+    const timer = setTimeout(refreshNow, msUntilMidnight);
+    if (typeof timer === 'object' && timer && 'unref' in timer && typeof timer.unref === 'function') {
+      timer.unref();
+    }
+
+    return () => {
+      appStateSub.remove();
+      clearTimeout(timer);
+    };
+  }, [now, liveNow]);
+
+  const referenceInstant = now ?? liveNow;
   const dualTimeZone = useMemo(
     () =>
       resolveDualTimeZoneContext({
@@ -556,23 +601,22 @@ function CalendarScreenInner({
     [isTablet, persistView],
   );
 
-  const [anchorDate, setAnchorDate] = useState<string>(() =>
-    initialDate && isValidCivilDate(initialDate) ? initialDate : today,
-  );
+  const resolvedInitialDate =
+    initialDate && isValidCivilDate(initialDate) ? initialDate : today;
+  const [anchorDate, setAnchorDate] = useState<string>(resolvedInitialDate);
+  const [visibleAgendaDate, setVisibleAgendaDate] = useState<string | null>(null);
+  const [scrollRequest, setScrollRequest] = useState<AgendaScrollRequest>(() => ({
+    dateKey: resolvedInitialDate,
+    seq: 1,
+  }));
 
   // Endless Agenda window bounds centered on anchorDate (today on first run)
   const [agendaWindow, setAgendaWindow] = useState<{
     readonly start: string;
     readonly end: string;
   }>(() => ({
-    start: addCivilDays(
-      initialDate && isValidCivilDate(initialDate) ? initialDate : today,
-      -AGENDA_INITIAL_PAST_DAYS,
-    ),
-    end: addCivilDays(
-      initialDate && isValidCivilDate(initialDate) ? initialDate : today,
-      AGENDA_INITIAL_FUTURE_DAYS,
-    ),
+    start: addCivilDays(resolvedInitialDate, -AGENDA_INITIAL_PAST_DAYS),
+    end: addCivilDays(resolvedInitialDate, AGENDA_INITIAL_FUTURE_DAYS),
   }));
 
   const ensureAgendaCoversDate = useCallback((targetDate: string) => {
@@ -593,7 +637,9 @@ function CalendarScreenInner({
         return;
       }
       setAnchorDate(targetDate);
+      setVisibleAgendaDate(null);
       ensureAgendaCoversDate(targetDate);
+      setScrollRequest((prev) => ({ dateKey: targetDate, seq: prev.seq + 1 }));
       if (targetView) {
         handleSelectView(targetView);
       }
@@ -614,21 +660,29 @@ function CalendarScreenInner({
   const handleJumpToday = useCallback(() => {
     const target = todayForCalendarView(today, activeView);
     setAnchorDate(target);
+    setVisibleAgendaDate(null);
     ensureAgendaCoversDate(target);
+    setScrollRequest((prev) => ({ dateKey: target, seq: prev.seq + 1 }));
   }, [activeView, ensureAgendaCoversDate, today]);
 
   useShellRouteReselect('calendar', handleJumpToday);
 
   const handleStepPeriod = useCallback(
     (direction: -1 | 1) => {
-      setAnchorDate((prev) => {
-        const next = stepCalendarDate(prev, activeView, direction);
-        ensureAgendaCoversDate(next);
-        return next;
-      });
+      const next = stepCalendarDate(anchorDate, activeView, direction);
+      setAnchorDate(next);
+      setVisibleAgendaDate(null);
+      ensureAgendaCoversDate(next);
+      setScrollRequest((prev) => ({ dateKey: next, seq: prev.seq + 1 }));
     },
-    [activeView, ensureAgendaCoversDate],
+    [activeView, anchorDate, ensureAgendaCoversDate],
   );
+
+  const handleVisibleAgendaDateChange = useCallback((day: string) => {
+    if (isValidCivilDate(day)) {
+      setVisibleAgendaDate((prev) => (prev === day ? prev : day));
+    }
+  }, []);
 
   const handleExpandAgendaPast = useCallback(() => {
     setAgendaWindow((prev) => ({
@@ -775,13 +829,97 @@ function CalendarScreenInner({
     }
   }
 
+  const [pendingTaskIds, setPendingTaskIds] = useState<ReadonlySet<string>>(() => new Set());
+  const [inlineNotice, setInlineNotice] = useState<string | null>(null);
+
+  const handleToggleTaskInternal = useMemo(() => {
+    if (onToggleTask) {
+      return onToggleTask;
+    }
+    if (!apiClient) {
+      return undefined;
+    }
+    return (item: ProjectedTaskItem, nextDone: boolean) => {
+      setPendingTaskIds((prev) => {
+        const next = new Set(prev);
+        next.add(item.task.id);
+        return next;
+      });
+      void toggleCalendarTaskCompletion(apiClient, {
+        task: item.task,
+        nextDone,
+        timezone: dualTimeZone.deviceZone,
+      })
+        .then(() => {
+          setInlineNotice(null);
+          return queryClient.invalidateQueries({ queryKey: CALENDAR_QUERY_KEYS.tasksRoot });
+        })
+        .catch(() => {
+          setInlineNotice('Could not update task right now. Please try again.');
+        })
+        .finally(() => {
+          setPendingTaskIds((prev) => {
+            if (!prev.has(item.task.id)) return prev;
+            const next = new Set(prev);
+            next.delete(item.task.id);
+            return next;
+          });
+        });
+    };
+  }, [apiClient, dualTimeZone.deviceZone, onToggleTask, queryClient]);
+
+  const isScheduleFetching =
+    occurrencesQuery.isFetching ||
+    (showBirthdays && birthdaysQuery.isFetching) ||
+    (showTasks && tasksQuery.isFetching);
+
+  const isAgendaDataReady =
+    !apiClient ||
+    (!occurrencesQuery.isLoading &&
+      (!showBirthdays || !birthdaysQuery.isLoading) &&
+      (!showTasks || !tasksQuery.isLoading));
+
+  const hasLoadError =
+    calendarsQuery.isError ||
+    occurrencesQuery.isError ||
+    (showBirthdays && birthdaysQuery.isError) ||
+    (showTasks && tasksQuery.isError);
+
+  const handleRetryFailedQueries = useCallback(() => {
+    setInlineNotice(null);
+    if (calendarsQuery.isError) void calendarsQuery.refetch();
+    if (occurrencesQuery.isError) void occurrencesQuery.refetch();
+    if (showBirthdays && birthdaysQuery.isError) void birthdaysQuery.refetch();
+    if (showTasks && tasksQuery.isError) void tasksQuery.refetch();
+  }, [
+    birthdaysQuery,
+    calendarsQuery,
+    occurrencesQuery,
+    showBirthdays,
+    showTasks,
+    tasksQuery,
+  ]);
+
+  const headerDisplayDate =
+    activeView === 'agenda' && visibleAgendaDate ? visibleAgendaDate : anchorDate;
+
   const periodTitle = useMemo(
-    () => formatCalendarPeriodTitle(anchorDate, activeView, dateTimePrefs.weekStart, dateTimePrefs),
-    [activeView, anchorDate, dateTimePrefs],
+    () =>
+      formatCalendarPeriodTitle(
+        headerDisplayDate,
+        activeView,
+        dateTimePrefs.weekStart,
+        dateTimePrefs,
+      ),
+    [activeView, dateTimePrefs, headerDisplayDate],
   );
 
   const handlePressNew = useCallback(() => {
-    onPressNewEvent?.({ date: anchorDate, view: activeView });
+    if (onPressNewEvent) {
+      onPressNewEvent({ date: anchorDate, view: activeView });
+      return;
+    }
+    setInlineNotice('Quick event creation connects in Calendar Part 2.');
   }, [activeView, anchorDate, onPressNewEvent]);
 
   const headerTitleNode = useMemo(
@@ -874,6 +1012,17 @@ function CalendarScreenInner({
     containerLeftRef.current = event.nativeEvent.layout.x;
   }, []);
 
+  const handleTouchStart = useCallback((evt: GestureResponderEvent) => {
+    const { pageX, pageY, timestamp } = evt.nativeEvent;
+    swipeStartRef.current = { x: pageX, y: pageY, time: timestamp };
+    swipeLastRef.current = { x: pageX, y: pageY, time: timestamp };
+  }, []);
+
+  const handleTouchEndOrCancel = useCallback(() => {
+    swipeStartRef.current = null;
+    swipeLastRef.current = null;
+  }, []);
+
   const handleMoveShouldSetResponder = useCallback((evt: GestureResponderEvent) => {
     const { pageX, pageY, timestamp } = evt.nativeEvent;
     if (!swipeStartRef.current) {
@@ -890,7 +1039,11 @@ function CalendarScreenInner({
 
   const handleResponderGrant = useCallback((evt: GestureResponderEvent) => {
     const { pageX, pageY, timestamp } = evt.nativeEvent;
-    swipeStartRef.current = { x: pageX, y: pageY, time: timestamp };
+    // Preserve the true touch origin recorded in onTouchStart / onMoveShouldSetResponder;
+    // only initialize when invoked directly (e.g. synthetic responder events).
+    if (!swipeStartRef.current) {
+      swipeStartRef.current = { x: pageX, y: pageY, time: timestamp };
+    }
     swipeLastRef.current = { x: pageX, y: pageY, time: timestamp };
   }, []);
 
@@ -1161,7 +1314,7 @@ function CalendarScreenInner({
       onSelectEvent,
       onSelectTask,
       onSelectBirthday,
-      onToggleTask,
+      onToggleTask: handleToggleTaskInternal,
     }),
     [
       activeView,
@@ -1170,10 +1323,10 @@ function CalendarScreenInner({
       dualTimeZone,
       effectiveCalendars,
       handleJumpDate,
+      handleToggleTaskInternal,
       onSelectBirthday,
       onSelectEvent,
       onSelectTask,
-      onToggleTask,
       projectedItems,
       today,
       visibleDays,
@@ -1332,6 +1485,79 @@ function CalendarScreenInner({
             </View>
           ) : null}
 
+          {/* Inline error banner when Calendar queries fail (preserves any cached data underneath) */}
+          {hasLoadError ? (
+            <View
+              testID="calendar-error-banner"
+              accessibilityRole="alert"
+              style={[
+                styles.errorBanner,
+                {
+                  backgroundColor: colors.bgElevated,
+                  borderBottomColor: colors.borderHairline,
+                  paddingHorizontal: surfaceMetrics.contentPaddingHorizontal,
+                },
+              ]}
+            >
+              <AlertCircle size={15} color={colors.statusErr} strokeWidth={2} />
+              <Text
+                numberOfLines={2}
+                style={[typography.caption, { color: colors.textPrimary, flex: 1 }]}
+              >
+                Couldn’t load all calendar events.
+              </Text>
+              <Pressable
+                testID="calendar-error-retry"
+                onPress={handleRetryFailedQueries}
+                accessibilityRole="button"
+                accessibilityLabel="Try again"
+                style={({ pressed }) => [
+                  styles.retryButton,
+                  {
+                    borderRadius: radii.sm,
+                    borderColor: colors.borderStrong,
+                    backgroundColor: pressed ? colors.bgHover : colors.bgSubtle,
+                  },
+                ]}
+              >
+                <Text style={[typography.caption, styles.retryLabel, { color: colors.textPrimary }]}>
+                  Try again
+                </Text>
+              </Pressable>
+            </View>
+          ) : null}
+
+          {inlineNotice ? (
+            <View
+              testID="calendar-inline-notice"
+              accessibilityRole="alert"
+              style={[
+                styles.errorBanner,
+                {
+                  backgroundColor: colors.bgSubtle,
+                  borderBottomColor: colors.borderHairline,
+                  paddingHorizontal: surfaceMetrics.contentPaddingHorizontal,
+                },
+              ]}
+            >
+              <Text
+                numberOfLines={2}
+                style={[typography.caption, { color: colors.textSecondary, flex: 1 }]}
+              >
+                {inlineNotice}
+              </Text>
+              <Pressable
+                testID="calendar-inline-notice-dismiss"
+                onPress={() => setInlineNotice(null)}
+                accessibilityRole="button"
+                accessibilityLabel="Dismiss notice"
+                hitSlop={8}
+              >
+                <X size={15} color={colors.textMuted} strokeWidth={2} />
+              </Pressable>
+            </View>
+          ) : null}
+
           {/* Work surface honoring all 3 tablet Surface styles + single Phone look */}
           <View
             testID="calendar-work-surface"
@@ -1348,6 +1574,9 @@ function CalendarScreenInner({
             <View
               testID="calendar-swipe-viewport"
               onLayout={handleViewportLayout}
+              onTouchStart={handleTouchStart}
+              onTouchEnd={handleTouchEndOrCancel}
+              onTouchCancel={handleTouchEndOrCancel}
               onStartShouldSetResponder={() => false}
               onMoveShouldSetResponder={handleMoveShouldSetResponder}
               onResponderTerminationRequest={() => true}
@@ -1368,18 +1597,22 @@ function CalendarScreenInner({
                   items={projectedItems}
                   today={today}
                   anchorDate={anchorDate}
+                  scrollRequest={scrollRequest}
                   windowStart={agendaWindow.start}
                   windowEnd={agendaWindow.end}
                   dualTimeZone={dualTimeZone}
                   dateTimePrefs={dateTimePrefs}
-                  isLoading={occurrencesQuery.isFetching}
+                  isDataReady={isAgendaDataReady}
+                  isFetching={isScheduleFetching}
+                  pendingTaskIds={pendingTaskIds}
                   refreshControl={refreshControl}
                   onExpandPast={handleExpandAgendaPast}
                   onExpandFuture={handleExpandAgendaFuture}
+                  onVisibleDateChange={handleVisibleAgendaDateChange}
                   onSelectEvent={onSelectEvent}
                   onSelectTask={onSelectTask}
                   onSelectBirthday={onSelectBirthday}
-                  onToggleTask={onToggleTask}
+                  onToggleTask={handleToggleTaskInternal}
                 />
               ) : activeView === 'month' ? (
                 <CalendarMonthView
@@ -1389,11 +1622,12 @@ function CalendarScreenInner({
                   items={projectedItems}
                   dualTimeZone={dualTimeZone}
                   dateTimePrefs={dateTimePrefs}
+                  pendingTaskIds={pendingTaskIds}
                   onOpenDay={(date) => handleJumpDate(date, 'day')}
                   onSelectEvent={onSelectEvent}
                   onSelectTask={onSelectTask}
                   onSelectBirthday={onSelectBirthday}
-                  onToggleTask={onToggleTask}
+                  onToggleTask={handleToggleTaskInternal}
                 />
               ) : activeView === 'day' ? (
                 renderDayView ? (
@@ -1410,7 +1644,7 @@ function CalendarScreenInner({
                     onSelectEvent={onSelectEvent}
                     onSelectTask={onSelectTask}
                     onSelectBirthday={onSelectBirthday}
-                    onToggleTask={onToggleTask}
+                    onToggleTask={handleToggleTaskInternal}
                   />
                 )
               ) : renderWeekView ? (
@@ -1427,7 +1661,7 @@ function CalendarScreenInner({
                   onSelectEvent={onSelectEvent}
                   onSelectTask={onSelectTask}
                   onSelectBirthday={onSelectBirthday}
-                  onToggleTask={onToggleTask}
+                  onToggleTask={handleToggleTaskInternal}
                 />
               )}
             </View>
@@ -1554,6 +1788,23 @@ const styles = StyleSheet.create({
     gap: 6,
     paddingVertical: 6,
     borderBottomWidth: 1,
+  },
+  errorBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    paddingVertical: 8,
+    borderBottomWidth: 1,
+  },
+  retryButton: {
+    minHeight: 30,
+    paddingHorizontal: 10,
+    borderWidth: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  retryLabel: {
+    fontWeight: '600',
   },
   workSurfaceOuter: {
     flex: 1,

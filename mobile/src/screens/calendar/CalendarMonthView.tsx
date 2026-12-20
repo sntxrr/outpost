@@ -47,6 +47,7 @@ export interface CalendarMonthViewProps {
   readonly dualTimeZone: DualTimeZoneContext;
   readonly dateTimePrefs: Partial<CalendarDateTimePreferences>;
   readonly onOpenDay: (date: string) => void;
+  readonly pendingTaskIds?: ReadonlySet<string>;
   readonly onSelectEvent?: (item: ProjectedEventItem) => void;
   readonly onSelectTask?: (item: ProjectedTaskItem) => void;
   readonly onSelectBirthday?: (item: ProjectedBirthdayItem) => void;
@@ -62,6 +63,7 @@ function CalendarMonthViewInner({
   dualTimeZone,
   dateTimePrefs,
   onOpenDay,
+  pendingTaskIds,
   onSelectEvent,
   onSelectTask,
   onSelectBirthday,
@@ -161,48 +163,74 @@ function CalendarMonthViewInner({
             ? colors.textMuted
             : colors.textPrimary;
 
+        const isTaskPending = Boolean(pendingTaskIds?.has(item.task.id));
+        const canToggle = Boolean(onToggleTask) && !isTaskPending;
+
         return (
           <Pressable
             testID={`calendar-month-sheet-task-${item.task.ref}`}
-            onPress={() => {
-              setSelectedDay(null);
-              onSelectTask?.(item);
-            }}
-            accessibilityRole="button"
+            onPress={
+              onSelectTask
+                ? () => {
+                    setSelectedDay(null);
+                    onSelectTask(item);
+                  }
+                : undefined
+            }
+            accessibilityRole={onSelectTask ? 'button' : 'summary'}
             accessibilityLabel={`${item.title}, Tasks calendar`}
             style={({ pressed }) => [
               styles.sheetRow,
               rowSurfaceStyle,
-              pressed && { backgroundColor: colors.bgHover },
+              pressed && onSelectTask && { backgroundColor: colors.bgHover },
             ]}
           >
             <View style={[styles.sheetColorBar, { backgroundColor: accentColor }]} />
-            <Pressable
-              onPress={(e) => {
-                e.stopPropagation?.();
-                onToggleTask?.(item, !item.isCompletedToday);
-              }}
-              hitSlop={8}
-              accessibilityRole="checkbox"
-              accessibilityState={{ checked: item.isCompletedToday }}
-              accessibilityLabel={
-                item.isCompletedToday
-                  ? `Mark ${item.title} not done`
-                  : `Check off ${item.title}`
-              }
-              style={[
-                styles.sheetCheckbox,
-                {
-                  borderColor: item.isCompletedToday ? colors.accent : accentColor,
-                  backgroundColor: item.isCompletedToday ? colors.accent : 'transparent',
-                  borderRadius: radii.xs,
-                },
-              ]}
-            >
-              {item.isCompletedToday ? (
-                <Check size={12} color={colors.accentFg} strokeWidth={2.5} />
-              ) : null}
-            </Pressable>
+            {onToggleTask ? (
+              <Pressable
+                disabled={!canToggle}
+                onPress={(e) => {
+                  e.stopPropagation?.();
+                  onToggleTask(item, !item.isCompletedToday);
+                }}
+                hitSlop={8}
+                accessibilityRole="checkbox"
+                accessibilityState={{ checked: item.isCompletedToday, disabled: !canToggle }}
+                accessibilityLabel={
+                  item.isCompletedToday
+                    ? `Mark ${item.title} not done`
+                    : `Check off ${item.title}`
+                }
+                style={[
+                  styles.sheetCheckbox,
+                  {
+                    borderColor: item.isCompletedToday ? colors.accent : accentColor,
+                    backgroundColor: item.isCompletedToday ? colors.accent : 'transparent',
+                    borderRadius: radii.xs,
+                    opacity: isTaskPending ? 0.5 : 1,
+                  },
+                ]}
+              >
+                {item.isCompletedToday ? (
+                  <Check size={12} color={colors.accentFg} strokeWidth={2.5} />
+                ) : null}
+              </Pressable>
+            ) : (
+              <View
+                style={[
+                  styles.sheetCheckbox,
+                  {
+                    borderColor: item.isCompletedToday ? colors.accent : accentColor,
+                    backgroundColor: item.isCompletedToday ? colors.accent : 'transparent',
+                    borderRadius: radii.xs,
+                  },
+                ]}
+              >
+                {item.isCompletedToday ? (
+                  <Check size={12} color={colors.accentFg} strokeWidth={2.5} />
+                ) : null}
+              </View>
+            )}
             <View style={styles.sheetRowContent}>
               <Text
                 numberOfLines={2}
@@ -321,6 +349,7 @@ function CalendarMonthViewInner({
       onSelectEvent,
       onSelectTask,
       onToggleTask,
+      pendingTaskIds,
       radii.xs,
       selectedCell?.items.length,
       spacing.md,
@@ -481,13 +510,21 @@ function CalendarMonthViewInner({
                         return (
                           <View
                             key={item.key}
+                            testID={
+                              item.kind === 'task'
+                                ? `calendar-month-task-chip-${item.task.ref}`
+                                : undefined
+                            }
                             style={[
                               styles.eventChip,
                               {
                                 backgroundColor: chipColor,
                                 borderRadius: radii.xs,
                                 opacity: isDoneTask ? 0.55 : 1,
-                                minHeight: item.kind === 'task' ? Math.min(20, TASK_CHIP_FIXED_HEIGHT) : 16,
+                                height:
+                                  item.kind === 'task'
+                                    ? item.fixedChipHeight
+                                    : 18,
                               },
                             ]}
                           >
@@ -529,7 +566,7 @@ function CalendarMonthViewInner({
       <Modal
         visible={selectedCell !== null}
         transparent
-        animationType="slide"
+        animationType="fade"
         onRequestClose={handleCloseSheet}
       >
         <View style={styles.sheetBackdropWrap}>
