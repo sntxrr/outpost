@@ -223,6 +223,7 @@ export interface CalendarSearchItemInput {
   readonly recurring?: boolean;
   readonly recurrence?: RecurrenceRule | null;
   readonly rrule?: string | null;
+  readonly excludedDates?: readonly string[];
   readonly etag?: string | null;
 }
 
@@ -531,6 +532,7 @@ interface RawCalendarSearchRow {
   readonly all_day: number;
   readonly recurring: number;
   readonly recurrence_json: string | null;
+  readonly excluded_dates_json: string;
   readonly etag: string | null;
   readonly rank: number;
   readonly [key: string]: unknown;
@@ -546,6 +548,7 @@ interface RawExistingCalendarRow {
   readonly wall_end: string;
   readonly timezone: string;
   readonly recurrence_json: string | null;
+  readonly excluded_dates_json: string;
   readonly etag: string | null;
   readonly [key: string]: unknown;
 }
@@ -1308,16 +1311,221 @@ function lookupCalendarName(
   return typeof value === 'string' ? value.trim() : '';
 }
 
-function extractMasterRRuleFromIcalendar(icalendar: string | null | undefined): string | null {
-  if (!icalendar) {
+const COMPACT_ICAL_DATE_RE = /^(\d{4})(\d{2})(\d{2})$/;
+const COMPACT_ICAL_DATETIME_RE = /^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})(Z)?$/i;
+const MONTHLY_ORDINAL_BYDAY_RE = /(?:^|;)BYDAY=(-?[1-5])(SU|MO|TU|WE|TH|FR|SA)(?:;|$)/i;
+const WEEKDAY_INDEX_BY_CODE: Readonly<Record<RecurrenceWeekday, number>> = {
+  SU: 0,
+  MO: 1,
+  TU: 2,
+  WE: 3,
+  TH: 4,
+  FR: 5,
+  SA: 6,
+};
+
+interface StoredRecurrenceRule extends RecurrenceRule {
+  readonly monthly_by_ordinal?: number;
+  readonly monthly_by_weekday?: RecurrenceWeekday;
+}
+
+interface ParsedIcalendarOverride {
+  readonly recurrenceId: string;
+  readonly cancelled: boolean;
+  readonly start: string;
+  readonly end: string;
+  readonly wallStart: string;
+  readonly wallEnd: string;
+  readonly timezone: string;
+  readonly allDay: boolean;
+  readonly summary: string | null;
+  readonly location: string | null;
+  readonly description: string | null;
+  readonly attendees: readonly string[] | null;
+}
+
+interface ParsedIcalendarRecurrenceData {
+  readonly masterRRule: string | null;
+  readonly excludedDates: readonly string[];
+  readonly overrides: readonly ParsedIcalendarOverride[];
+}
+
+function formatRfc3339Utc(ms: number): string {
+  return new Date(ms).toISOString().replace(/\.\d{3}Z$/, 'Z');
+}
+
+function unescapeIcalText(raw: string): string {
+  return raw
+    .replace(/\\n/gi, '\n')
+    .replace(/\\,/g, ',')
+    .replace(/\\;/g, ';')
+    .replace(/\\\\/g, '\\');
+}
+
+function extractIcalParam(header: string, paramName: string): string {
+  const semiIdx = header.indexOf(';');
+  if (semiIdx < 0) {
+    return '';
+  }
+  const target = paramName.toUpperCase();
+  for (const part of header.slice(semiIdx + 1).split(';')) {
+    const eqIdx = part.indexOf('=');
+    if (eqIdx <= 0) {
+      continue;
+    }
+    if (part.slice(0, eqIdx).trim().toUpperCase() === target) {
+      return part.slice(eqIdx + 1).trim().replace(/^"+|"+$/g, '');
+    }
+  }
+  return '';
+}
+
+function normalizeIcalDateTimeValue(
+  rawValue: string,
+  tzid: string,
+): { readonly value: string; readonly wall: string; readonly allDay: boolean; readonly timezone: string } | null {
+  const trimmed = rawValue.trim();
+  const dateMatch = COMPACT_ICAL_DATE_RE.exec(trimmed);
+  if (dateMatch) {
+    const isoDate = `${dateMatch[1]}-${dateMatch[2]}-${dateMatch[3]}`;
+    if (!isValidCivilDate(isoDate)) {
+      return null;
+    }
+    return { value: isoDate, wall: isoDate, allDay: true, timezone: '' };
+  }
+  const dtMatch = COMPACT_ICAL_DATETIME_RE.exec(trimmed);
+  if (!dtMatch) {
     return null;
+  }
+  const isoDate = `${dtMatch[1]}-${dtMatch[2]}-${dtMatch[3]}`;
+  if (!isValidCivilDate(isoDate)) {
+    return null;
+  }
+  const wall = `${isoDate}T${dtMatch[4]}:${dtMatch[5]}:${dtMatch[6]}`;
+  if (dtMatch[7]) {
+    return { value: `${wall}Z`, wall, allDay: false, timezone: 'UTC' };
+  }
+  if (tzid && isValidTimeZone(tzid)) {
+    const zone = normalizeTimeZone(tzid);
+    const ms = wallClockToInstant(wall, zone);
+    if (Number.isFinite(ms)) {
+      return { value: formatRfc3339Utc(ms), wall, allDay: false, timezone: zone };
+    }
+  }
+  return { value: wall, wall, allDay: false, timezone: tzid };
+}
+
+function parseIcalendarRecurrenceData(
+  icalendar: string | null | undefined,
+): ParsedIcalendarRecurrenceData {
+  if (!icalendar) {
+    return { masterRRule: null, excludedDates: [], overrides: [] };
   }
   const unfolded = icalendar.replace(/\r?\n[ \t]/g, '');
   const lines = unfolded.split(/\r?\n/);
   const stack: string[] = [];
-  let inMasterVEvent = false;
-  let currentIsException = false;
-  let candidateRRule: string | null = null;
+
+  let masterRRule: string | null = null;
+  const excludedDates: string[] = [];
+  const overrides: ParsedIcalendarOverride[] = [];
+
+  let inVEvent = false;
+  let veventProps: { readonly header: string; readonly name: string; readonly value: string }[] = [];
+
+  const finalizeVEvent = () => {
+    let recurrenceId: string | null = null;
+    let rrule: string | null = null;
+    let cancelled = false;
+    let dtStart: ReturnType<typeof normalizeIcalDateTimeValue> = null;
+    let dtEnd: ReturnType<typeof normalizeIcalDateTimeValue> = null;
+    let summary: string | null = null;
+    let location: string | null = null;
+    let description: string | null = null;
+    const attendees: string[] = [];
+    const exdates: string[] = [];
+
+    for (const prop of veventProps) {
+      switch (prop.name) {
+        case 'RECURRENCE-ID': {
+          const tzid = extractIcalParam(prop.header, 'TZID');
+          const parsed = normalizeIcalDateTimeValue(prop.value, tzid);
+          if (parsed) {
+            recurrenceId = parsed.value;
+          }
+          break;
+        }
+        case 'RRULE':
+          rrule = prop.value.trim();
+          break;
+        case 'EXDATE': {
+          const tzid = extractIcalParam(prop.header, 'TZID');
+          for (const entry of prop.value.split(',')) {
+            const parsed = normalizeIcalDateTimeValue(entry, tzid);
+            if (parsed) {
+              exdates.push(parsed.value);
+            }
+          }
+          break;
+        }
+        case 'STATUS':
+          if (prop.value.trim().toUpperCase() === 'CANCELLED') {
+            cancelled = true;
+          }
+          break;
+        case 'DTSTART': {
+          const tzid = extractIcalParam(prop.header, 'TZID');
+          dtStart = normalizeIcalDateTimeValue(prop.value, tzid);
+          break;
+        }
+        case 'DTEND': {
+          const tzid = extractIcalParam(prop.header, 'TZID');
+          dtEnd = normalizeIcalDateTimeValue(prop.value, tzid);
+          break;
+        }
+        case 'SUMMARY':
+          summary = unescapeIcalText(prop.value).trim();
+          break;
+        case 'LOCATION':
+          location = unescapeIcalText(prop.value).trim();
+          break;
+        case 'DESCRIPTION':
+          description = unescapeIcalText(prop.value).trim();
+          break;
+        case 'ATTENDEE': {
+          const cn = extractIcalParam(prop.header, 'CN');
+          const addr = prop.value.trim().replace(/^mailto:/i, '');
+          if (cn) attendees.push(cn);
+          if (addr) attendees.push(addr);
+          break;
+        }
+      }
+    }
+
+    if (recurrenceId === null) {
+      if (rrule && !masterRRule) {
+        masterRRule = rrule;
+      }
+      excludedDates.push(...exdates);
+    } else {
+      excludedDates.push(recurrenceId);
+      if (!cancelled && dtStart) {
+        overrides.push({
+          recurrenceId,
+          cancelled: false,
+          start: dtStart.value,
+          end: dtEnd?.value ?? '',
+          wallStart: dtStart.wall,
+          wallEnd: dtEnd?.wall ?? '',
+          timezone: dtStart.timezone,
+          allDay: dtStart.allDay,
+          summary,
+          location,
+          description,
+          attendees: attendees.length > 0 ? dedupeStrings(attendees) : null,
+        });
+      }
+    }
+  };
 
   for (const rawLine of lines) {
     const line = rawLine.trim();
@@ -1329,69 +1537,112 @@ function extractMasterRRuleFromIcalendar(icalendar: string | null | undefined): 
       const comp = upper.slice(6).trim();
       stack.push(comp);
       if (comp === 'VEVENT' && stack.length === 2 && stack[0] === 'VCALENDAR') {
-        inMasterVEvent = true;
-        currentIsException = false;
-        candidateRRule = null;
+        inVEvent = true;
+        veventProps = [];
       }
       continue;
     }
     if (upper.startsWith('END:')) {
       const comp = upper.slice(4).trim();
-      if (inMasterVEvent && comp === 'VEVENT' && stack.length === 2) {
-        if (!currentIsException && candidateRRule) {
-          return candidateRRule;
-        }
-        inMasterVEvent = false;
-        currentIsException = false;
-        candidateRRule = null;
+      if (inVEvent && comp === 'VEVENT' && stack.length === 2) {
+        finalizeVEvent();
+        inVEvent = false;
+        veventProps = [];
       }
       stack.pop();
       continue;
     }
-    if (!inMasterVEvent || stack.length !== 2 || stack[1] !== 'VEVENT') {
+    if (!inVEvent || stack.length !== 2 || stack[1] !== 'VEVENT') {
       continue;
     }
-    if (upper.startsWith('RECURRENCE-ID:') || upper.startsWith('RECURRENCE-ID;')) {
-      currentIsException = true;
-    } else if (upper.startsWith('RRULE:') || upper.startsWith('RRULE;')) {
-      const colonIdx = line.indexOf(':');
-      if (colonIdx > 0) {
-        candidateRRule = line.slice(colonIdx + 1).trim();
-      }
+    const colonIdx = line.indexOf(':');
+    if (colonIdx <= 0) {
+      continue;
     }
+    const header = line.slice(0, colonIdx);
+    const semiIdx = header.indexOf(';');
+    const name = (semiIdx >= 0 ? header.slice(0, semiIdx) : header).trim().toUpperCase();
+    const value = line.slice(colonIdx + 1);
+    veventProps.push({ header, name, value });
   }
-  return null;
+
+  return {
+    masterRRule,
+    excludedDates: dedupeIds(excludedDates),
+    overrides,
+  };
 }
 
 function resolveNormalizedRecurrence(
   rule: RecurrenceRule | null | undefined,
   rrule?: string | null,
   icalendar?: string | null,
-): RecurrenceRule | null {
+): StoredRecurrenceRule | null {
+  const rawRRule = rrule?.trim() || parseIcalendarRecurrenceData(icalendar).masterRRule;
+  const attachMonthlyOrdinal = (base: RecurrenceRule): StoredRecurrenceRule => {
+    if (base.frequency === 'monthly' && base.monthly_by === 'weekday' && rawRRule) {
+      const match = MONTHLY_ORDINAL_BYDAY_RE.exec(rawRRule.replace(/^RRULE:/i, '').trim());
+      if (match) {
+        const ordinal = Number(match[1]);
+        const weekday = match[2]!.toUpperCase() as RecurrenceWeekday;
+        if (Number.isInteger(ordinal) && ordinal >= -5 && ordinal <= 5 && ordinal !== 0) {
+          return {
+            ...base,
+            monthly_by_ordinal: ordinal,
+            monthly_by_weekday: weekday,
+          };
+        }
+      }
+    }
+    return base;
+  };
+
   if (rule) {
     const normalized = normalizeRecurrenceRule(rule);
     if (normalized.frequency !== 'none') {
-      return normalized;
+      return attachMonthlyOrdinal(normalized);
     }
   }
-  const rawRRule = rrule?.trim() || extractMasterRRuleFromIcalendar(icalendar);
   if (rawRRule) {
     const parsed = parseRRuleToRecurrenceRule(rawRRule);
     if (parsed && parsed.frequency !== 'none') {
-      return parsed;
+      return attachMonthlyOrdinal(parsed);
     }
   }
   return null;
 }
 
-function parseStoredRecurrenceRule(raw: string | null): RecurrenceRule | null {
+function parseStoredRecurrenceRule(raw: string | null): StoredRecurrenceRule | null {
   if (!raw) {
     return null;
   }
   try {
     const parsed: unknown = JSON.parse(raw);
     const rule = parseApiRecurrenceRule(parsed);
-    return rule && rule.frequency !== 'none' ? rule : null;
+    if (!rule || rule.frequency === 'none') {
+      return null;
+    }
+    const record = parsed as Record<string, unknown>;
+    const ordinal = record.monthly_by_ordinal;
+    const weekday = record.monthly_by_weekday;
+    if (
+      rule.frequency === 'monthly' &&
+      rule.monthly_by === 'weekday' &&
+      typeof ordinal === 'number' &&
+      Number.isInteger(ordinal) &&
+      ordinal >= -5 &&
+      ordinal <= 5 &&
+      ordinal !== 0 &&
+      typeof weekday === 'string' &&
+      Object.hasOwn(WEEKDAY_INDEX_BY_CODE, weekday)
+    ) {
+      return {
+        ...rule,
+        monthly_by_ordinal: ordinal,
+        monthly_by_weekday: weekday as RecurrenceWeekday,
+      };
+    }
+    return rule;
   } catch {
     return null;
   }
@@ -1414,6 +1665,7 @@ interface NormalizedCalendarRowInput {
   readonly allDay: boolean;
   readonly recurring: boolean;
   readonly recurrenceJson: string | null;
+  readonly excludedDates: readonly string[];
   readonly etag: string | null;
   readonly indexedAt: string;
 }
@@ -1441,9 +1693,10 @@ async function upsertCalendarRowTx(
       all_day,
       recurring,
       recurrence_json,
+      excluded_dates_json,
       etag,
       indexed_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(event_id, recurrence_id) DO UPDATE SET
       calendar_id = excluded.calendar_id,
       calendar_name = excluded.calendar_name,
@@ -1460,6 +1713,7 @@ async function upsertCalendarRowTx(
       all_day = excluded.all_day,
       recurring = excluded.recurring,
       recurrence_json = excluded.recurrence_json,
+      excluded_dates_json = excluded.excluded_dates_json,
       etag = excluded.etag,
       indexed_at = excluded.indexed_at`,
     [
@@ -1480,6 +1734,7 @@ async function upsertCalendarRowTx(
       item.allDay ? 1 : 0,
       item.recurring ? 1 : 0,
       item.recurrenceJson,
+      JSON.stringify(item.excludedDates),
       item.etag,
       item.indexedAt,
     ],
@@ -1537,6 +1792,7 @@ export async function upsertCalendarSearchItems(
         allDay,
         recurring,
         recurrenceJson: recurrenceRule ? JSON.stringify(recurrenceRule) : null,
+        excludedDates: dedupeIds(item.excludedDates),
         etag,
         indexedAt,
       });
@@ -1564,19 +1820,25 @@ export async function upsertCalendarEventsFromDocuments(
         continue;
       }
       const calendarId = event.calendar_id.trim();
+      const calendarName = lookupCalendarName(options?.calendarNameById, calendarId);
       const etag = event.etag?.trim() || null;
       const start = (event.start ?? '').trim();
       const end = (event.end ?? '').trim();
       const allDay = isValidCivilDate(start);
+      const icalData = parseIcalendarRecurrenceData(event.icalendar);
       const recurrenceRule = resolveNormalizedRecurrence(
         event.recurrence,
+        icalData.masterRRule,
         null,
-        event.icalendar,
       );
       const attendees = dedupeStrings([
         ...(event.attendees ?? []),
         event.organizer,
       ]);
+      const summary = (event.summary ?? '').trim();
+      const location = (event.location ?? '').trim();
+      const description = (event.description ?? '').trim();
+      const timezone = (event.timezone ?? event.start_zone ?? '').trim();
 
       if (etag) {
         await tx.run(
@@ -1589,22 +1851,48 @@ export async function upsertCalendarEventsFromDocuments(
         eventId,
         recurrenceId: (event.recurrence_id ?? '').trim(),
         calendarId,
-        calendarName: lookupCalendarName(options?.calendarNameById, calendarId),
-        summary: (event.summary ?? '').trim(),
-        location: (event.location ?? '').trim(),
-        description: (event.description ?? '').trim(),
+        calendarName,
+        summary,
+        location,
+        description,
         attendees,
         startsAt: start,
         endsAt: end,
         wallStart: (event.wall_start ?? '').trim(),
         wallEnd: (event.wall_end ?? '').trim(),
-        timezone: (event.timezone ?? event.start_zone ?? '').trim(),
+        timezone,
         allDay,
         recurring: Boolean(event.recurring || recurrenceRule !== null),
         recurrenceJson: recurrenceRule ? JSON.stringify(recurrenceRule) : null,
+        excludedDates: icalData.excludedDates,
         etag,
         indexedAt,
       });
+
+      // Also index non-cancelled RECURRENCE-ID override VEVENTs at their moved/edited dates.
+      for (const override of icalData.overrides) {
+        await upsertCalendarRowTx(tx, {
+          eventId,
+          recurrenceId: override.recurrenceId,
+          calendarId,
+          calendarName,
+          summary: override.summary ?? summary,
+          location: override.location ?? location,
+          description: override.description ?? description,
+          attendees: override.attendees ?? attendees,
+          startsAt: override.start,
+          endsAt: override.end,
+          wallStart: override.wallStart,
+          wallEnd: override.wallEnd,
+          timezone: override.timezone || timezone,
+          allDay: override.allDay,
+          recurring: true,
+          recurrenceJson: null,
+          excludedDates: [],
+          etag,
+          indexedAt,
+        });
+      }
     }
   });
 }
@@ -1653,6 +1941,7 @@ export async function upsertCalendarOccurrences(
           wall_end,
           timezone,
           recurrence_json,
+          excluded_dates_json,
           etag
          FROM calendar_search_items
          WHERE event_id = ? AND recurrence_id = ?`,
@@ -1700,6 +1989,7 @@ export async function upsertCalendarOccurrences(
         allDay: isValidCivilDate(start),
         recurring: Boolean(occ.recurring),
         recurrenceJson: sameVersion ? existing.recurrence_json : null,
+        excludedDates: sameVersion ? parseJsonStringArray(existing.excluded_dates_json) : [],
         etag: incomingEtag,
         indexedAt,
       });
@@ -1885,8 +2175,8 @@ function buildOccurrenceAtCivilDate(
     if (!timedOverlapsWindow(startMs, endMs, window)) {
       return null;
     }
-    const startIso = new Date(startMs).toISOString();
-    const endIso = new Date(endMs).toISOString();
+    const startIso = formatRfc3339Utc(startMs);
+    const endIso = formatRfc3339Utc(endMs);
     return {
       start: startIso,
       end: endIso,
@@ -1911,19 +2201,35 @@ function buildOccurrenceAtCivilDate(
   };
 }
 
+function isOccurrenceExcluded(
+  candidateDate: string,
+  match: ExpandedOccurrenceMatch,
+  excludedSet: ReadonlySet<string>,
+): boolean {
+  if (excludedSet.size === 0) {
+    return false;
+  }
+  return (
+    excludedSet.has(match.recurrenceId) ||
+    excludedSet.has(match.start) ||
+    excludedSet.has(candidateDate)
+  );
+}
+
 /**
  * Expands a cached repeating Calendar master row using `calendar-primitives/recurrence.ts`
- * and returns the first occurrence overlapping `window` (or `null` if none overlaps).
+ * and returns the first non-excluded occurrence overlapping `window` (or `null` if none overlaps).
  */
 function findFirstRecurringOccurrenceInWindow(
   row: RawCalendarSearchRow,
-  rule: RecurrenceRule,
+  rule: StoredRecurrenceRule,
   window: ResolvedCalendarDateWindow,
 ): ExpandedOccurrenceMatch | null {
   const normalized = normalizeRecurrenceRule(rule);
   if (normalized.frequency === 'none') {
     return null;
   }
+  const excludedSet = new Set(parseJsonStringArray(row.excluded_dates_json));
 
   const allDay = row.all_day === 1 || parseCivilDate(row.starts_at) !== null;
   const eventTimezone =
@@ -2006,7 +2312,7 @@ function findFirstRecurringOccurrenceInWindow(
       window.timezone,
       window,
     );
-    if (match) {
+    if (match && !isOccurrenceExcluded(candidateDate, match, excludedSet)) {
       return { stop: true, match };
     }
     if (maxCount > 0 && emitted >= maxCount) {
@@ -2144,12 +2450,35 @@ function findFirstRecurringOccurrenceInWindow(
 
       let candidate = '';
       if (normalized.monthly_by === 'weekday') {
-        const firstDow = weekdayOfCivilDate(firstOfMonth);
-        if (firstDow >= 0 && startDow >= 0) {
-          const day = 1 + ((startDow - firstDow + 7) % 7) + (startOrdinal - 1) * 7;
-          const maybe = formatCivilDateKey(year, month, day);
-          if (isValidCivilDate(maybe)) {
-            candidate = maybe;
+        const targetDow =
+          rule.monthly_by_weekday !== undefined
+            ? WEEKDAY_INDEX_BY_CODE[rule.monthly_by_weekday]
+            : startDow;
+        const targetOrdinal = rule.monthly_by_ordinal ?? startOrdinal;
+        if (targetDow >= 0) {
+          if (targetOrdinal < 0) {
+            const lastDay = new Date(Date.UTC(year, month, 0)).getUTCDate();
+            const lastOfMonth = formatCivilDateKey(year, month, lastDay);
+            const lastDow = weekdayOfCivilDate(lastOfMonth);
+            if (lastDow >= 0) {
+              const day =
+                lastDay - ((lastDow - targetDow + 7) % 7) - (Math.abs(targetOrdinal) - 1) * 7;
+              if (day >= 1) {
+                const maybe = formatCivilDateKey(year, month, day);
+                if (isValidCivilDate(maybe)) {
+                  candidate = maybe;
+                }
+              }
+            }
+          } else {
+            const firstDow = weekdayOfCivilDate(firstOfMonth);
+            if (firstDow >= 0) {
+              const day = 1 + ((targetDow - firstDow + 7) % 7) + (targetOrdinal - 1) * 7;
+              const maybe = formatCivilDateKey(year, month, day);
+              if (isValidCivilDate(maybe)) {
+                candidate = maybe;
+              }
+            }
           }
         }
       } else {
@@ -2304,6 +2633,7 @@ export async function searchCalendarOffline(
           e.all_day,
           e.recurring,
           e.recurrence_json,
+          e.excluded_dates_json,
           e.etag,
           bm25(calendar_search_fts, 12.0, 5.0, 4.0, 1.0) AS rank
          FROM calendar_search_fts
@@ -2327,6 +2657,7 @@ export async function searchCalendarOffline(
           e.all_day,
           e.recurring,
           e.recurrence_json,
+          e.excluded_dates_json,
           e.etag,
           0 AS rank
          FROM calendar_search_items e
@@ -2511,6 +2842,62 @@ function resolveTaskToday(options?: SearchTasksOptions): string {
 
 function escapeSqlLikePattern(value: string): string {
   return value.replace(/[\\%_]/g, (ch) => `\\${ch}`);
+}
+
+const EXPLICIT_TASK_REF_RE = /^t-(\d+)$/i;
+
+/**
+ * Builds an FTS5 `MATCH` expression for `tasks_search_fts` matching server
+ * column-scoping semantics (`internal/tasks/search_query.go`):
+ * - Ordinary tokens only query `{title tags description waiting_on}` so bare
+ *   numbers (`"7"`) or `"t"` never accidentally match `task_ref`.
+ * - Explicit `T-<digits>` tokens query `task_ref` as well as text columns.
+ */
+function buildTaskFts5MatchQuery(rawQuery: string): string | null {
+  const words = rawQuery.match(/[\p{L}\p{N}]+(?:-[\p{L}\p{N}]+)*/gu);
+  if (!words || words.length === 0) {
+    return null;
+  }
+  const seen = new Set<string>();
+  const clauses: string[] = [];
+
+  for (const word of words) {
+    const refMatch = EXPLICIT_TASK_REF_RE.exec(word);
+    if (refMatch) {
+      const digits = refMatch[1]!;
+      const key = `ref:${digits}`;
+      if (!seen.has(key)) {
+        seen.add(key);
+        clauses.push(
+          `({task_ref} : ("t" "${digits}"*) OR {title tags description waiting_on} : ("t"* "${digits}"*))`,
+        );
+      }
+      if (clauses.length >= MAX_FTS5_QUERY_TOKENS) {
+        break;
+      }
+      continue;
+    }
+
+    for (const part of word.split('-')) {
+      if (!part) {
+        continue;
+      }
+      const key = `txt:${part.toLowerCase()}`;
+      if (seen.has(key)) {
+        continue;
+      }
+      seen.add(key);
+      clauses.push(`{title tags description waiting_on} : "${part}"*`);
+      if (clauses.length >= MAX_FTS5_QUERY_TOKENS) {
+        break;
+      }
+    }
+    if (clauses.length >= MAX_FTS5_QUERY_TOKENS) {
+      break;
+    }
+  }
+
+  return clauses.length > 0 ? clauses.join(' ') : null;
 }
 
 /**
@@ -2709,7 +3096,7 @@ export async function searchTasksOffline(
   query: string,
   options?: SearchTasksOptions,
 ): Promise<TaskSearchHit[]> {
-  const ftsQuery = buildFts5MatchQuery(query);
+  const ftsQuery = buildTaskFts5MatchQuery(query);
   const normalizedTag = normalizeTaskTag(options?.tag);
   const hasExplicitFilter = Boolean(
     options?.dueToday ||
@@ -2940,9 +3327,6 @@ export async function searchOfflineUnified(
 ): Promise<OfflineUnifiedSearchResult> {
   const trimmed = query.trim();
   const scope: OfflineSearchScope = options?.scope ?? 'all';
-  if (!trimmed || !buildFts5MatchQuery(trimmed)) {
-    return { query: trimmed, mail: [], contacts: [], calendar: [], tasks: [] };
-  }
 
   const mailPromise =
     scope === 'all' || scope === 'mail'
@@ -3292,16 +3676,6 @@ export async function reconcileSearchIndexForSyncChanges(
             resourceId,
           ]);
           calendarEvicted += del.changes;
-        } else if (resourceType === 'calendar_trash' && op === 'delete') {
-          const del = await tx.run('DELETE FROM calendar_search_items WHERE event_id = ?', [
-            resourceId,
-          ]);
-          calendarEvicted += del.changes;
-          const rec = await tx.run(
-            `DELETE FROM recent_opened_items WHERE pillar = 'calendar' AND item_id = ?`,
-            [resourceId],
-          );
-          recentItemsRemoved += rec.changes;
         }
       } else if (pillar === 'tasks') {
         if (resourceType === 'task') {

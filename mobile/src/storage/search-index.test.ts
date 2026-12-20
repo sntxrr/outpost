@@ -569,7 +569,7 @@ describe('Wave 2 offline FTS5 search index & recent activity (cache.db v3)', () 
       expect(tasksOnly.calendar).toEqual([]);
       expect(tasksOnly.tasks.map((t) => t.taskId)).toEqual(['tsk_solstice']);
 
-      // Empty query returns empty arrays for all 4 scopes.
+      // Empty query with no filters returns empty arrays for all 4 scopes.
       expect(await searchOfflineUnified(store, '   ')).toEqual({
         query: '',
         mail: [],
@@ -577,6 +577,22 @@ describe('Wave 2 offline FTS5 search index & recent activity (cache.db v3)', () 
         calendar: [],
         tasks: [],
       });
+
+      // Empty query WITH explicit Calendar or Task filters still returns matching hits.
+      const calFilterOnly = await searchOfflineUnified(store, '', {
+        scope: 'calendar',
+        calendar: { calendarId: 'cal_work' },
+      });
+      expect(calFilterOnly.calendar.map((e) => e.eventId)).toEqual(['evt_solstice']);
+      expect(calFilterOnly.mail).toEqual([]);
+      expect(calFilterOnly.tasks).toEqual([]);
+
+      const taskFilterOnly = await searchOfflineUnified(store, '', {
+        scope: 'tasks',
+        tasks: { highPriority: true },
+      });
+      expect(taskFilterOnly.tasks.map((t) => t.taskId)).toEqual(['tsk_solstice']);
+      expect(taskFilterOnly.calendar).toEqual([]);
     } finally {
       await store.close();
     }
@@ -1324,7 +1340,10 @@ describe('Wave 2 offline FTS5 search index & recent activity (cache.db v3)', () 
       });
       expect(standupJan21).toHaveLength(1);
       expect(standupJan21[0]?.eventId).toBe('evt_weekly_standup');
-      expect(standupJan21[0]?.start).toBe('2026-01-21T14:00:00.000Z');
+      expect(standupJan21[0]?.start).toBe('2026-01-21T14:00:00Z');
+      expect(standupJan21[0]?.recurrenceId).toBe('2026-01-21T14:00:00Z');
+      expect(standupJan21[0]?.start).not.toMatch(/\.\d+Z$/);
+      expect(standupJan21[0]?.recurrenceId).not.toMatch(/\.\d+Z$/);
 
       // DST check: after US spring-forward (Mar 8, 2026), 09:00 America/New_York is 13:00Z (EDT), not 14:00Z.
       const standupEdt = await searchCalendarOffline(store, 'standup', {
@@ -1333,7 +1352,8 @@ describe('Wave 2 offline FTS5 search index & recent activity (cache.db v3)', () 
         timezone: 'America/New_York',
       });
       expect(standupEdt).toHaveLength(1);
-      expect(standupEdt[0]?.start).toBe('2026-03-16T13:00:00.000Z');
+      expect(standupEdt[0]?.start).toBe('2026-03-16T13:00:00Z');
+      expect(standupEdt[0]?.recurrenceId).toBe('2026-03-16T13:00:00Z');
 
       // Monthly on the 31st skips February and hits March 31.
       expect(
@@ -1358,7 +1378,7 @@ describe('Wave 2 offline FTS5 search index & recent activity (cache.db v3)', () 
         timezone: 'UTC',
       });
       expect(febBoard).toHaveLength(1);
-      expect(febBoard[0]?.start).toBe('2026-02-10T15:00:00.000Z');
+      expect(febBoard[0]?.start).toBe('2026-02-10T15:00:00Z');
 
       // Count-limited daily rule (Mar 1, 2, 3) matches Mar 3 but NOT Mar 4.
       expect(
@@ -1413,6 +1433,115 @@ describe('Wave 2 offline FTS5 search index & recent activity (cache.db v3)', () 
           })
         ).map((h) => h.start),
       ).toEqual(['2028-02-29']);
+
+      // Imported BYDAY=-1FR (last Friday of every month) starting 2026-01-30 (5th Friday)
+      // hits 2026-02-27 (4th/last Friday of Feb) and 2026-03-27 (4th/last Friday of Mar).
+      await upsertCalendarEventsFromDocuments(store, [
+        {
+          id: 'evt_last_friday',
+          calendar_id: 'cal_work',
+          summary: 'Last Friday Demo',
+          start: '2026-01-30',
+          end: '2026-01-31',
+          wall_start: '2026-01-30',
+          wall_end: '2026-01-31',
+          recurring: true,
+          icalendar:
+            'BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nRRULE:FREQ=MONTHLY;BYDAY=-1FR\r\nEND:VEVENT\r\nEND:VCALENDAR',
+          etag: '"evt_last_friday-1"',
+        },
+        // Series with EXDATE (deleted occurrence on Dec 14) and RECURRENCE-ID override (Dec 21 moved to Dec 23).
+        {
+          id: 'evt_exdate_override',
+          calendar_id: 'cal_work',
+          summary: 'Weekly Operations Sync',
+          start: '2026-12-07T14:00:00Z',
+          end: '2026-12-07T15:00:00Z',
+          wall_start: '2026-12-07T14:00:00',
+          wall_end: '2026-12-07T15:00:00',
+          timezone: 'UTC',
+          recurring: true,
+          recurrence: { frequency: 'weekly', weekdays: ['MO'] },
+          icalendar: [
+            'BEGIN:VCALENDAR',
+            'VERSION:2.0',
+            'BEGIN:VEVENT',
+            'UID:ops-sync@example.test',
+            'DTSTART:20261207T140000Z',
+            'DTEND:20261207T150000Z',
+            'RRULE:FREQ=WEEKLY;BYDAY=MO',
+            'EXDATE:20261214T140000Z',
+            'SUMMARY:Weekly Operations Sync',
+            'END:VEVENT',
+            'BEGIN:VEVENT',
+            'UID:ops-sync@example.test',
+            'RECURRENCE-ID:20261221T140000Z',
+            'DTSTART:20261223T160000Z',
+            'DTEND:20261223T170000Z',
+            'SUMMARY:Weekly Operations Sync (Moved)',
+            'END:VEVENT',
+            'END:VCALENDAR',
+          ].join('\r\n'),
+          etag: '"evt_exdate_override-1"',
+        },
+      ]);
+
+      expect(
+        (
+          await searchCalendarOffline(store, 'Last Friday', {
+            start: '2026-02-01',
+            end: '2026-03-01',
+            timezone: 'UTC',
+          })
+        ).map((h) => h.start),
+      ).toEqual(['2026-02-27']);
+      expect(
+        (
+          await searchCalendarOffline(store, 'Last Friday', {
+            start: '2026-03-01',
+            end: '2026-04-01',
+            timezone: 'UTC',
+          })
+        ).map((h) => h.start),
+      ).toEqual(['2026-03-27']);
+
+      // Deleted (EXDATE) Dec 14 slot does NOT appear.
+      expect(
+        await searchCalendarOffline(store, 'Operations Sync', {
+          start: '2026-12-14',
+          end: '2026-12-15',
+          timezone: 'UTC',
+        }),
+      ).toEqual([]);
+      // Original Dec 21 slot overridden by RECURRENCE-ID does NOT appear on Dec 21.
+      expect(
+        await searchCalendarOffline(store, 'Operations Sync', {
+          start: '2026-12-21',
+          end: '2026-12-22',
+          timezone: 'UTC',
+        }),
+      ).toEqual([]);
+      // Moved override DOES appear on Dec 23 with its original recurrenceId.
+      const movedHit = await searchCalendarOffline(store, 'Operations Sync', {
+        start: '2026-12-23',
+        end: '2026-12-24',
+        timezone: 'UTC',
+      });
+      expect(movedHit).toHaveLength(1);
+      expect(movedHit[0]).toMatchObject({
+        eventId: 'evt_exdate_override',
+        start: '2026-12-23T16:00:00Z',
+        recurrenceId: '2026-12-21T14:00:00Z',
+        summary: 'Weekly Operations Sync (Moved)',
+      });
+      // Subsequent normal slot (Dec 28) still expands cleanly.
+      const dec28Hit = await searchCalendarOffline(store, 'Operations Sync', {
+        start: '2026-12-28',
+        end: '2026-12-29',
+        timezone: 'UTC',
+      });
+      expect(dec28Hit).toHaveLength(1);
+      expect(dec28Hit[0]?.start).toBe('2026-12-28T14:00:00Z');
     } finally {
       await store.close();
     }
@@ -1573,6 +1702,34 @@ describe('Wave 2 offline FTS5 search index & recent activity (cache.db v3)', () 
       expect(
         (await searchTasksOffline(store, 'T-12', { today })).map((h) => h.taskId),
       ).toEqual(['tsk_done_plain']);
+
+      // Ordinary bare numbers ("7") or "t" must NOT match `task_ref` unless explicitly queried as `T-7`
+      // (or actually present in title/tags/description/waiting_on).
+      await upsertTaskSearchItems(store, [
+        {
+          taskId: 'tsk_ref_guard',
+          taskNumber: 9,
+          ref: 'T-09',
+          columnId: 'col_inbox',
+          title: 'Pay electric bill',
+          description: 'Monthly utility invoice',
+          priority: 'low',
+          tags: ['home'],
+        },
+      ]);
+      expect(
+        (await searchTasksOffline(store, '9', { today })).map((h) => h.taskId),
+      ).toEqual([]);
+      expect(
+        (await searchTasksOffline(store, 't', { today })).map((h) => h.taskId),
+      ).not.toContain('tsk_ref_guard');
+      expect(
+        (await searchTasksOffline(store, 'T-9', { today })).map((h) => h.taskId),
+      ).toEqual(['tsk_ref_guard']);
+      expect(
+        (await searchTasksOffline(store, 'T-09', { today })).map((h) => h.taskId),
+      ).toEqual(['tsk_ref_guard']);
+      await evictTaskSearchItems(store, ['tsk_ref_guard']);
 
       // Subtask inherited parentTitle and column metadata.
       const subHit = (await searchTasksOffline(store, 'handouts', { today }))[0];
@@ -1737,12 +1894,12 @@ describe('Wave 2 offline FTS5 search index & recent activity (cache.db v3)', () 
           etag: '"evt_in_doomed_cal-1"',
         },
         {
-          eventId: 'evt_trash_purge',
+          eventId: 'evt_trash_restored',
           calendarId: 'cal_1',
-          summary: 'Delta trash purge',
+          summary: 'Delta restored from trash',
           start: '2026-12-20T15:00:00Z',
           end: '2026-12-20T16:00:00Z',
-          etag: '"evt_trash_purge-1"',
+          etag: '"evt_trash_restored-1"',
         },
       ]);
 
@@ -1799,6 +1956,11 @@ describe('Wave 2 offline FTS5 search index & recent activity (cache.db v3)', () 
         pillar: 'calendar',
         itemId: 'evt_keep',
         title: 'Delta event stays',
+      });
+      await recordRecentOpenedItem(store, {
+        pillar: 'calendar',
+        itemId: 'evt_trash_restored',
+        title: 'Delta restored from trash',
       });
       await recordRecentOpenedItem(store, {
         pillar: 'tasks',
@@ -1868,7 +2030,7 @@ describe('Wave 2 offline FTS5 search index & recent activity (cache.db v3)', () 
             seq: 6,
             pillar: 'calendar',
             resource_type: 'calendar_trash',
-            resource_id: 'evt_trash_purge',
+            resource_id: 'evt_trash_restored',
             op: 'delete',
           },
           {
@@ -1913,8 +2075,10 @@ describe('Wave 2 offline FTS5 search index & recent activity (cache.db v3)', () 
         registry,
       );
 
-      expect((await searchCalendarOffline(store, 'delta')).map((h) => h.eventId)).toEqual([
+      // `calendar_trash` delete (emitted on restore/purge/empty-trash) must NOT wipe a restored live event.
+      expect((await searchCalendarOffline(store, 'delta')).map((h) => h.eventId).sort()).toEqual([
         'evt_keep',
+        'evt_trash_restored',
       ]);
       expect(
         (await searchTasksOffline(store, 'delta', { today: '2026-12-20' })).map((h) => h.taskId),
@@ -1922,6 +2086,7 @@ describe('Wave 2 offline FTS5 search index & recent activity (cache.db v3)', () 
 
       expect((await listRecentOpenedItems(store)).map((i) => i.itemId).sort()).toEqual([
         'evt_keep',
+        'evt_trash_restored',
         'tsk_keep',
       ]);
 

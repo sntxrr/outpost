@@ -222,6 +222,7 @@ CREATE TABLE IF NOT EXISTS calendar_search_items (
   all_day INTEGER NOT NULL DEFAULT 0 CHECK (all_day IN (0, 1)),
   recurring INTEGER NOT NULL DEFAULT 0 CHECK (recurring IN (0, 1)),
   recurrence_json TEXT,
+  excluded_dates_json TEXT NOT NULL DEFAULT '[]',
   etag TEXT,
   indexed_at TEXT NOT NULL,
   UNIQUE (event_id, recurrence_id)

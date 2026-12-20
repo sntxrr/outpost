@@ -1003,7 +1003,8 @@ describe('Wave 1 offline FTS5 search index & recent activity against live TLS Ou
       });
       assert.equal(expandedDec21.length, 1);
       assert.equal(expandedDec21[0]?.eventId, evtRepeatStay.id);
-      assert.equal(expandedDec21[0]?.start, '2026-12-21T14:00:00.000Z');
+      assert.equal(expandedDec21[0]?.start, '2026-12-21T14:00:00Z');
+      assert.equal(expandedDec21[0]?.recurrenceId, '2026-12-21T14:00:00Z');
 
       const today = '2026-12-20';
       assert.equal((await searchTasksOffline(storage.cache, 'cafe', { today })).length, 3);
