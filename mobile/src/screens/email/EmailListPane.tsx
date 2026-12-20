@@ -58,6 +58,7 @@ import {
   isPinnedFirstSelection,
   resolveFolderRole,
   resolveRowAvatar,
+  serializeMailSelection,
   shouldGroupByDate,
   type EmailListItem,
   type EmailListSection,
@@ -770,6 +771,34 @@ export function EmailListPane({
     | React.ReactElement<RefreshControlProps>
     | undefined;
 
+  const isDraftsView =
+    (selection.kind === 'unified' && selection.id === 'drafts') ||
+    (selection.kind === 'folder' && folderRole === 'drafts');
+
+  const listBranchKey = useMemo(() => {
+    if (selection.kind === 'waiting_to_send') {
+      return 'waiting_to_send';
+    }
+    if (selection.kind === 'outbox') {
+      return 'outbox';
+    }
+    if (selection.kind === 'follow_ups') {
+      return 'follow_ups';
+    }
+    if (selection.kind === 'scheduled') {
+      return 'scheduled';
+    }
+    if (isDraftsView) {
+      return 'drafts';
+    }
+    return groupChronologically ? 'chronological' : 'flat';
+  }, [groupChronologically, isDraftsView, selection.kind]);
+
+  const listContainerKey = useMemo(
+    () => `${listBranchKey}:${serializeMailSelection(selection)}`,
+    [listBranchKey, selection],
+  );
+
   const renderActiveList = () => {
     // 1. Local "Waiting to send" (Pending Changes) — visually distinct from server Outbox
     if (selection.kind === 'waiting_to_send') {
@@ -779,6 +808,7 @@ export function EmailListPane({
           data={waitingToSendItems}
           keyExtractor={(item) => item.recordId}
           refreshControl={typedRefreshControl}
+          removeClippedSubviews={false}
           ListHeaderComponent={
             <View
               style={[
@@ -924,6 +954,7 @@ export function EmailListPane({
           data={serverOutboxItems}
           keyExtractor={(item) => item.id}
           refreshControl={typedRefreshControl}
+          removeClippedSubviews={false}
           ListHeaderComponent={listHeaderBanners}
           ListEmptyComponent={renderEmptyState(
             'Server Outbox is clear',
@@ -982,6 +1013,7 @@ export function EmailListPane({
           sections={followUpSections}
           keyExtractor={(item) => item.id}
           refreshControl={typedRefreshControl}
+          removeClippedSubviews={false}
           ListHeaderComponent={listHeaderBanners}
           ListEmptyComponent={renderEmptyState(
             'No follow-up reminders',
@@ -1092,6 +1124,7 @@ export function EmailListPane({
           data={scheduledItems}
           keyExtractor={(item) => item.id}
           refreshControl={typedRefreshControl}
+          removeClippedSubviews={false}
           ListHeaderComponent={listHeaderBanners}
           ListEmptyComponent={renderEmptyState(
             'No scheduled messages',
@@ -1133,10 +1166,7 @@ export function EmailListPane({
     }
 
     // 5. Drafts view (non-chronological FlatList; scoped to account when viewing a single-account Drafts folder)
-    if (
-      (selection.kind === 'unified' && selection.id === 'drafts') ||
-      (selection.kind === 'folder' && folderRole === 'drafts')
-    ) {
+    if (isDraftsView) {
       const targetDraftFolder =
         selection.kind === 'folder'
           ? folders.find((f) => f.id === selection.id) ?? null
@@ -1152,6 +1182,7 @@ export function EmailListPane({
           keyExtractor={(item) => `${item.kind}:${item.id}`}
           refreshControl={typedRefreshControl}
           onScrollBeginDrag={handleCloseAllSwipes}
+          removeClippedSubviews={false}
           ListHeaderComponent={listHeaderBanners}
           ListEmptyComponent={renderEmptyState(
             'No drafts',
@@ -1206,7 +1237,7 @@ export function EmailListPane({
           }
           onEndReached={hasMore ? onLoadMore : undefined}
           onEndReachedThreshold={0.4}
-          removeClippedSubviews
+          removeClippedSubviews={false}
           initialNumToRender={16}
           maxToRenderPerBatch={12}
           windowSize={9}
@@ -1231,7 +1262,7 @@ export function EmailListPane({
         )}
         onEndReached={hasMore ? onLoadMore : undefined}
         onEndReachedThreshold={0.4}
-        removeClippedSubviews
+        removeClippedSubviews={false}
         initialNumToRender={16}
         maxToRenderPerBatch={12}
         windowSize={9}
@@ -1268,7 +1299,13 @@ export function EmailListPane({
         />
       ) : null}
 
-      <View style={styles.listBody}>{renderActiveList()}</View>
+      <View
+        key={listContainerKey}
+        testID={`email-list-container-${listContainerKey}`}
+        style={styles.listBody}
+      >
+        {renderActiveList()}
+      </View>
 
       {statusBanner ? (
         <View

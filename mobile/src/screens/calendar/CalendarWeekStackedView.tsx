@@ -572,7 +572,7 @@ function CalendarWeekStackedViewInner({
         renderItem={renderDay}
         scrollEnabled={activeDrag === null}
         refreshControl={refreshControl as React.ReactElement<RefreshControlProps> | undefined}
-        removeClippedSubviews
+        removeClippedSubviews={false}
         style={[styles.list, { backgroundColor: colors.bgCanvas }]}
         contentContainerStyle={styles.listContent}
       />

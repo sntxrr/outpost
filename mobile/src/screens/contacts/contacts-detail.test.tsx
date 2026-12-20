@@ -930,6 +930,131 @@ describe('ContactDetailPane', () => {
     }
   });
 
+  it('fetches Mail VIPs in parallel with Mail accounts without a serial waterfall while still hiding Mail VIP when no account is connected', async () => {
+    const metrics = mockViewport(390, 844);
+    let resolveMailAccounts!: (response: Response) => void;
+    const mailAccountsPending = new Promise<Response>((resolve) => {
+      resolveMailAccounts = resolve;
+    });
+
+    const baseServer = createFakeDetailServer();
+    const requestPaths: string[] = [];
+    const customFetch: typeof fetch = async (input, init) => {
+      const req = input instanceof Request ? input : new Request(String(input), init);
+      const url = new URL(req.url);
+      requestPaths.push(`${req.method.toUpperCase()} ${url.pathname}`);
+      if (req.method.toUpperCase() === 'GET' && url.pathname === '/api/v1/mail/accounts') {
+        return mailAccountsPending;
+      }
+      if (req.method.toUpperCase() === 'GET' && url.pathname === '/api/v1/mail/vips') {
+        return jsonResponse({ items: [], resolved_emails: [] });
+      }
+      if (req.method.toUpperCase() === 'GET' && url.pathname === '/api/v1/contacts/cnt_ada') {
+        const card = baseServer.detailsById.cnt_ada!;
+        return jsonResponse(card, 200, { ETag: card.etag });
+      }
+      if (req.method.toUpperCase() === 'GET' && url.pathname === '/api/v1/contacts/cnt_ada/groups') {
+        return jsonResponse({ items: [], inline_categories: [], has_more: false, next_cursor: null });
+      }
+      if (req.method.toUpperCase() === 'GET' && url.pathname === '/api/v1/tasks/linked') {
+        return jsonResponse({ items: [] });
+      }
+      if (req.method.toUpperCase() === 'GET' && url.pathname === '/api/v1/mail/search') {
+        return jsonResponse({ items: [], total_count: 0, has_more: false, next_cursor: null });
+      }
+      return jsonResponse({ items: [] });
+    };
+
+    const apiClient = createOutpostClient({
+      baseUrl: 'https://outpost.example.test',
+      fetch: customFetch,
+      auth: { mode: 'bearer', getAccessToken: async () => 'test-token' },
+    });
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: 0 } },
+    });
+
+    const view = await render(
+      <SafeAreaProvider initialMetrics={metrics}>
+        <QueryClientProvider client={queryClient}>
+          <ThemeProvider initialMode="light">
+            <ContactDetailPane
+              contactId="cnt_ada"
+              book={baseServer.books[0]}
+              books={baseServer.books}
+              groupsByBook={baseServer.groupsByBook}
+              apiClient={apiClient}
+            />
+          </ThemeProvider>
+        </QueryClientProvider>
+      </SafeAreaProvider>,
+    );
+
+    try {
+      // While /api/v1/mail/accounts is still pending, /api/v1/mail/vips MUST already be requested in parallel.
+      await waitFor(() => {
+        expect(screen.getByTestId('contact-detail-name').props.children).toBe('Ada Lovelace');
+        expect(requestPaths).toContain('GET /api/v1/mail/accounts');
+        expect(requestPaths).toContain('GET /api/v1/mail/vips');
+      });
+
+      // Toggle stays hidden until mail accounts confirm at least one connected account.
+      expect(screen.queryByTestId('contact-mail-vip-toggle')).toBeNull();
+
+      // Resolving mail accounts immediately unlocks the toggle with zero additional VIP request.
+      const vipCountBeforeResolve = requestPaths.filter((p) => p === 'GET /api/v1/mail/vips').length;
+      await act(async () => {
+        resolveMailAccounts(
+          jsonResponse({
+            items: [
+              {
+                id: 'mac_1',
+                name: 'Work Mail',
+                email: 'me@example.com',
+                color: '#3b82f6',
+                auth_kind: 'password',
+                etag: '"mac-1"',
+                has_pinned_cert: false,
+                has_smtp: true,
+                include_in_all_inboxes: true,
+                local_copy_window: '90d',
+                plain_text_default: false,
+                protocol: 'imap',
+                provider: 'generic',
+                saves_sent_mail: false,
+                search_all_mail: false,
+                smtp_max_message_bytes: 26214400,
+                imap_host: 'imap.example.com',
+                imap_port: 993,
+                imap_security: 'tls',
+                imap_username: 'me@example.com',
+                smtp_host: 'smtp.example.com',
+                smtp_port: 465,
+                smtp_security: 'tls',
+                smtp_username: 'me@example.com',
+                state: 'ready',
+                created_at: '2026-01-01T00:00:00Z',
+                updated_at: '2026-01-01T00:00:00Z',
+              },
+            ],
+            has_more: false,
+            next_cursor: null,
+          }),
+        );
+      });
+
+      await waitFor(() => {
+        expect(screen.getByTestId('contact-mail-vip-toggle')).toBeTruthy();
+      });
+      expect(requestPaths.filter((p) => p === 'GET /api/v1/mail/vips').length).toBe(
+        vipCountBeforeResolve,
+      );
+    } finally {
+      await view.unmount();
+      queryClient.clear();
+    }
+  });
+
   it('hides Mail VIP when trashed or when no Mail Account is connected, and guards mutations offline with "Connect to edit contacts"', async () => {
     const metrics = mockViewport(390, 844);
     const serverNoMail = createFakeDetailServer({ mailAccounts: [] });
