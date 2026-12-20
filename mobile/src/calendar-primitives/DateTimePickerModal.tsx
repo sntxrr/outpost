@@ -144,91 +144,94 @@ export function CalendarDatePickerModal({
         </View>
       </View>
 
-      <View style={styles.monthBar}>
-        <Pressable
-          testID={`${testID}-prev-month`}
-          onPress={() => handleShiftMonth(-1)}
-          accessibilityRole="button"
-          accessibilityLabel="Previous month"
-          style={styles.monthNavBtn}
-        >
-          <ChevronLeft size={18} color={colors.textPrimary} strokeWidth={2} />
-        </Pressable>
-        <Text
-          testID={`${testID}-month-label`}
-          style={[typography.bodySemibold, { color: colors.textPrimary }]}
-        >
-          {`${MONTH_NAMES[viewMonth - 1]} ${viewYear}`}
-        </Text>
-        <Pressable
-          testID={`${testID}-next-month`}
-          onPress={() => handleShiftMonth(1)}
-          accessibilityRole="button"
-          accessibilityLabel="Next month"
-          style={styles.monthNavBtn}
-        >
-          <ChevronRight size={18} color={colors.textPrimary} strokeWidth={2} />
-        </Pressable>
-      </View>
+      {/* Scrolls when a phone on its side leaves less height than the month needs. */}
+      <SwipeDismissSheetScrollView testID={`${testID}-month-scroll`}>
+        <View style={styles.monthBar}>
+          <Pressable
+            testID={`${testID}-prev-month`}
+            onPress={() => handleShiftMonth(-1)}
+            accessibilityRole="button"
+            accessibilityLabel="Previous month"
+            style={styles.monthNavBtn}
+          >
+            <ChevronLeft size={18} color={colors.textPrimary} strokeWidth={2} />
+          </Pressable>
+          <Text
+            testID={`${testID}-month-label`}
+            style={[typography.bodySemibold, { color: colors.textPrimary }]}
+          >
+            {`${MONTH_NAMES[viewMonth - 1]} ${viewYear}`}
+          </Text>
+          <Pressable
+            testID={`${testID}-next-month`}
+            onPress={() => handleShiftMonth(1)}
+            accessibilityRole="button"
+            accessibilityLabel="Next month"
+            style={styles.monthNavBtn}
+          >
+            <ChevronRight size={18} color={colors.textPrimary} strokeWidth={2} />
+          </Pressable>
+        </View>
 
-      <View style={styles.weekdayRow}>
-        {weekdays.map((wd) => (
-          <View key={wd.code} style={styles.weekdayCell}>
-            <Text style={[typography.micro, { color: colors.textMuted, fontWeight: '600' }]}>
-              {wd.short.slice(0, 2)}
-            </Text>
-          </View>
-        ))}
-      </View>
+        <View style={styles.weekdayRow}>
+          {weekdays.map((wd) => (
+            <View key={wd.code} style={styles.weekdayCell}>
+              <Text style={[typography.micro, { color: colors.textMuted, fontWeight: '600' }]}>
+                {wd.short.slice(0, 2)}
+              </Text>
+            </View>
+          ))}
+        </View>
 
-      <View style={styles.daysGrid}>
-        {gridDays.map((dateKey) => {
-          const parts = parseCivilDate(dateKey);
-          if (!parts) return null;
-          const inCurrentMonth = parts.month === viewMonth && parts.year === viewYear;
-          const isSelected = dateKey === value;
-          const isToday = dateKey === todayKey;
-          return (
-            <Pressable
-              key={dateKey}
-              testID={`${testID}-day-${dateKey}`}
-              onPress={() => handlePickDay(dateKey)}
-              accessibilityRole="button"
-              accessibilityLabel={dateKey}
-              accessibilityState={{ selected: isSelected }}
-              style={styles.dayCellWrap}
-            >
-              <View
-                style={[
-                  styles.dayCircle,
-                  {
-                    borderRadius: radii.pill,
-                    backgroundColor: isSelected ? colors.accent : 'transparent',
-                    borderColor: isToday && !isSelected ? colors.accent : 'transparent',
-                    borderWidth: isToday && !isSelected ? 1.5 : 0,
-                  },
-                ]}
+        <View style={styles.daysGrid}>
+          {gridDays.map((dateKey) => {
+            const parts = parseCivilDate(dateKey);
+            if (!parts) return null;
+            const inCurrentMonth = parts.month === viewMonth && parts.year === viewYear;
+            const isSelected = dateKey === value;
+            const isToday = dateKey === todayKey;
+            return (
+              <Pressable
+                key={dateKey}
+                testID={`${testID}-day-${dateKey}`}
+                onPress={() => handlePickDay(dateKey)}
+                accessibilityRole="button"
+                accessibilityLabel={dateKey}
+                accessibilityState={{ selected: isSelected }}
+                style={styles.dayCellWrap}
               >
-                <Text
+                <View
                   style={[
-                    typography.secondary,
+                    styles.dayCircle,
                     {
-                      color: isSelected
-                        ? '#FFFFFF'
-                        : inCurrentMonth
-                          ? colors.textPrimary
-                          : colors.textMuted,
-                      fontWeight: isSelected || isToday ? '700' : '400',
+                      borderRadius: radii.pill,
+                      backgroundColor: isSelected ? colors.accent : 'transparent',
+                      borderColor: isToday && !isSelected ? colors.accent : 'transparent',
+                      borderWidth: isToday && !isSelected ? 1.5 : 0,
                     },
                   ]}
                 >
-                  {parts.day}
-                </Text>
-              </View>
-            </Pressable>
-          );
-        })}
-      </View>
+                  <Text
+                    style={[
+                      typography.secondary,
+                      {
+                        color: isSelected
+                          ? '#FFFFFF'
+                          : inCurrentMonth
+                            ? colors.textPrimary
+                            : colors.textMuted,
+                        fontWeight: isSelected || isToday ? '700' : '400',
+                      },
+                    ]}
+                  >
+                    {parts.day}
+                  </Text>
+                </View>
+              </Pressable>
+            );
+          })}
+        </View>
+      </SwipeDismissSheetScrollView>
     </SwipeDismissSheet>
   );
 }
@@ -407,7 +410,9 @@ const styles = StyleSheet.create({
   },
   dayCellWrap: {
     width: '14.2857%',
-    aspectRatio: 1,
+    // Fixed height (not a square): a full-width sheet on a phone on its side would
+    // otherwise make each row as tall as it is wide and push weeks off screen.
+    height: 44,
     alignItems: 'center',
     justifyContent: 'center',
   },

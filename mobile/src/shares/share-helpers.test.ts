@@ -145,6 +145,22 @@ describe('checkTrashImpact', () => {
     });
   });
 
+  it('passes a cancelled check through instead of treating it as offline', async () => {
+    const controller = new AbortController();
+    const aborting = impactApi(async () => {
+      controller.abort();
+      throw new DOMException('Aborted', 'AbortError');
+    });
+    await expect(
+      checkTrashImpact({
+        apiClient: aborting.client,
+        itemIds: ['itm_note'],
+        cachedActiveShareCount: 1,
+        signal: controller.signal,
+      }),
+    ).rejects.toMatchObject({ name: 'AbortError' });
+  });
+
   it('warns without a count when the server check fails, and reports gone items', async () => {
     const broken = impactApi(async () => ({ status: 503, error: { detail: 'down' } }));
     const check = await checkTrashImpact({ apiClient: broken.client, itemIds: ['itm_note'] });

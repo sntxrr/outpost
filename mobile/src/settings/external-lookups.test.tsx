@@ -54,6 +54,19 @@ describe('resolveExternalLookups', () => {
     ).toBe(true);
   });
 
+  it('honours a saved opt-out and stays off while the capability list is unknown', () => {
+    expect(
+      resolveExternalLookups({
+        capabilities: undefined,
+        features: undefined,
+        preferences: { external_lookups_enabled: false },
+      }),
+    ).toMatchObject({ enabled: false, reason: 'user_opted_out' });
+    expect(
+      resolveExternalLookups({ capabilities: null, features: undefined, preferences: undefined }),
+    ).toMatchObject({ enabled: false, reason: 'unknown' });
+  });
+
   it('stays off on a newer server until both the preference and the ceiling have loaded', () => {
     expect(
       resolveExternalLookups({

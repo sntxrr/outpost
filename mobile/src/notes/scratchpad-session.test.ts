@@ -22,6 +22,10 @@ interface FakeScratchpadServer {
   content: string;
   etag: string;
   online: boolean;
+  /** Refuse Scratchpad saves outright (a permanent failure, not a conflict). */
+  rejectSaves: boolean;
+  /** `GET` reads made through the session's transport. */
+  loads: number;
   readonly createdNotes: { name?: string; content: string }[];
   readonly transport: ScratchpadTransport;
 }
@@ -35,9 +39,12 @@ function installServer(harness: NotesQueueHarness, initial = 'Loaded text'): Fak
     content: initial,
     etag: '"s1"',
     online: true,
+    rejectSaves: false,
+    loads: 0,
     createdNotes: [],
     transport: {
       load: async () => {
+        server.loads += 1;
         if (!server.online) throw new TypeError('Network request failed');
         return { content: server.content, etag: server.etag };
       },
@@ -52,6 +59,9 @@ function installServer(harness: NotesQueueHarness, initial = 'Loaded text'): Fak
         return json({ content: server.content, etag: server.etag }, 200, { ETag: server.etag });
       }
       const sent = harness.requests.at(-1)!;
+      if (server.rejectSaves) {
+        return problem(422, 'validation_failed');
+      }
       if (sent.ifMatch !== server.etag) {
         return problem(412, 'precondition_failed');
       }
@@ -298,6 +308,121 @@ describe('ScratchpadSession', () => {
       expect(server.content).toBe('Idea one\nIdea two');
     } finally {
       session.dispose();
+      await harness.cleanup();
+    }
+  });
+
+  /** Queues two saves while offline, then reconnects so the first hits a 412. */
+  async function conflictWithTrailingSave(harness: NotesQueueHarness, server: FakeScratchpadServer, session: ScratchpadSession) {
+    await session.load();
+    server.online = false;
+    session.setContent('Phone draft one');
+    await session.flush();
+    session.setContent('Phone draft two');
+    await session.flush();
+    await harness.engine.flush();
+    expect(harness.engine.getSnapshot().counts.total).toBe(2);
+    // Meanwhile another device changed it.
+    server.content = 'Laptop version';
+    server.etag = '"s5"';
+    server.online = true;
+    await harness.engine.flush({ ignoreBackoff: true });
+    await until(session, (s) => s.conflict !== null);
+  }
+
+  it('Reload latest also drops saves queued behind the conflict, without a surprise reload', async () => {
+    const { harness, server, session } = await setup();
+    try {
+      await conflictWithTrailingSave(harness, server, session);
+      const loadsBefore = server.loads;
+
+      await session.reloadLatest();
+      expect(session.getSnapshot()).toMatchObject({ content: 'Laptop version', status: 'saved', conflict: null });
+      expect(harness.engine.getSnapshot().counts.total).toBe(0);
+      // Our own resolution is not mistaken for one made from Sync issues.
+      expect(server.loads).toBe(loadsBefore);
+
+      // Typing afterwards saves cleanly over the reloaded version.
+      session.setContent('Laptop version + phone');
+      await session.flush();
+      await harness.engine.flush();
+      await until(session, (s) => s.status === 'saved');
+      expect(server.content).toBe('Laptop version + phone');
+    } finally {
+      session.dispose();
+      await harness.cleanup();
+    }
+  });
+
+  it('Save local copy as Note keeps the newest draft, including edits queued after the conflicted save', async () => {
+    const { harness, server, session } = await setup();
+    try {
+      await conflictWithTrailingSave(harness, server, session);
+
+      await session.saveLocalCopyAsNote();
+      expect(session.getSnapshot()).toMatchObject({ content: 'Laptop version', conflict: null, status: 'saved' });
+      await harness.engine.flush();
+      expect(server.createdNotes.map((note) => note.content)).toEqual(['Phone draft two']);
+      expect(server.content).toBe('Laptop version');
+      expect(harness.engine.getSnapshot().counts.total).toBe(0);
+    } finally {
+      session.dispose();
+      await harness.cleanup();
+    }
+  });
+
+  it('keeps a refused save visible as failed while the User keeps typing, and blocks Save as Note', async () => {
+    const { harness, server, session } = await setup();
+    try {
+      await session.load();
+      server.rejectSaves = true;
+      session.setContent('Too much');
+      await session.flush();
+      await harness.engine.flush();
+      const failed = await until(session, (s) => s.status === 'failed');
+      expect(failed.error).toBeTruthy();
+
+      session.setContent('Too much, and more');
+      expect(session.getSnapshot()).toMatchObject({ status: 'failed', error: failed.error });
+      await expect(session.saveAsNote()).resolves.toEqual({ kind: 'skipped', reason: 'failed' });
+      expect(server.createdNotes).toEqual([]);
+    } finally {
+      session.dispose();
+      await harness.cleanup();
+    }
+  });
+
+  it('shows the queued text when it lands while the first load is still reading the server', async () => {
+    const { harness, server, session } = await setup();
+    try {
+      await session.load();
+      server.online = false;
+      session.setContent('Written offline');
+      await session.flush();
+      await harness.engine.flush();
+      session.dispose();
+
+      // Relaunch: the read returns the old text, but the queued save lands meanwhile.
+      server.online = true;
+      const staleRead = { content: server.content, etag: server.etag };
+      const relaunched = createScratchpadSession({
+        engine: harness.engine,
+        stagingStore: harness.notesStagingStore,
+        transport: {
+          load: async () => {
+            await harness.engine.flush({ ignoreBackoff: true });
+            return staleRead;
+          },
+        },
+      });
+      try {
+        await relaunched.load();
+        expect(server.content).toBe('Written offline');
+        expect(relaunched.getSnapshot()).toMatchObject({ content: 'Written offline', status: 'saved' });
+      } finally {
+        relaunched.dispose();
+      }
+    } finally {
       await harness.cleanup();
     }
   });

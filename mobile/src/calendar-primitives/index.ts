@@ -125,3 +125,20 @@ export {
   safeSwatchColor,
   type WritableCalendarPickerProps,
 } from './WritableCalendarPicker';
+
+export {
+  buildAndroidGeoUrl,
+  buildMapsAppUrl,
+  buildWebMapsUrl,
+  defaultMapsHandoffDeps,
+  listIosMapsApps,
+  normalizeMapsQuery,
+  openLocationInMaps,
+  presentIosMapsChooser,
+  useMapsHandoff,
+  type MapsAppId,
+  type MapsAppOption,
+  type MapsHandoffDeps,
+  type MapsHandoffResult,
+  type UseMapsHandoff,
+} from './maps-handoff';

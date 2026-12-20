@@ -40,7 +40,9 @@ interface FakeServer {
   links: ShareLink[];
 }
 
-function fakeServer(options: { links?: ShareLink[]; shareLinksEnabled?: boolean; maxHours?: number } = {}): FakeServer {
+function fakeServer(
+  options: { links?: ShareLink[]; shareLinksEnabled?: boolean; maxHours?: number; pageSize?: number } = {},
+): FakeServer {
   const server: FakeServer = {
     calls: [],
     links: options.links ?? [],
@@ -59,7 +61,12 @@ function fakeServer(options: { links?: ShareLink[]; shareLinksEnabled?: boolean;
         });
       }
       if (path === '/api/v1/shares') {
-        return ok({ items: server.links, has_more: false, next_cursor: null });
+        const pageSize = options.pageSize ?? server.links.length;
+        const cursor = (init?.params as { query?: { cursor?: string } } | undefined)?.query?.cursor;
+        const start = cursor ? Number(cursor) : 0;
+        const end = start + pageSize;
+        const hasMore = end < server.links.length;
+        return ok({ items: server.links.slice(start, end), has_more: hasMore, next_cursor: hasMore ? String(end) : null });
       }
       return { response: new Response(null, { status: 404 }), data: undefined };
     }),
@@ -162,6 +169,18 @@ describe('ShareLinkSheet', () => {
     // Leaving the "Link ready" view drops the password for good.
     await fireEvent.press(screen.getByTestId('share-link-sheet-done'));
     expect(screen.queryByText(generated)).toBeNull();
+  });
+
+  it('loads further pages of Share Links on request', async () => {
+    const links = ['shr_a', 'shr_b', 'shr_c'].map((id) => shareLink({ id, label: `Link ${id}` }));
+    const server = fakeServer({ links, pageSize: 2 });
+    await renderSheet(server, fakeActions().actions);
+
+    await screen.findByTestId('share-link-sheet-row-shr_b');
+    expect(screen.queryByTestId('share-link-sheet-row-shr_c')).toBeNull();
+    await fireEvent.press(screen.getByTestId('share-link-sheet-load-more'));
+    await screen.findByTestId('share-link-sheet-row-shr_c');
+    expect(screen.queryByTestId('share-link-sheet-load-more')).toBeNull();
   });
 
   it('rejects a short password without calling the server', async () => {

@@ -12,7 +12,6 @@ import {
   enqueueScratchpadSave,
   resolveNoteConflictOverwrite,
   resolveNoteConflictReloadLatest,
-  resolveNoteConflictSaveAsCopy,
   type ScratchpadSavePayload,
 } from '@/queue/notes-replay-rules';
 import type { PendingChangesSnapshot } from '@/queue/types';
@@ -104,7 +103,11 @@ export type SaveScratchpadAsNoteResult =
       /** `true` when edits made during the save were kept instead of clearing. */
       readonly newerEditsKept: boolean;
     }
-  | { readonly kind: 'skipped'; readonly reason: 'empty' | 'busy' | 'conflict' | 'not_ready' };
+  | {
+      readonly kind: 'skipped';
+      /** `failed`: an earlier Scratchpad save was refused; fix it in Sync issues first. */
+      readonly reason: 'empty' | 'busy' | 'conflict' | 'failed' | 'not_ready';
+    };
 
 export interface ScratchpadSession {
   readonly getSnapshot: () => ScratchpadSnapshot;
@@ -217,6 +220,7 @@ function queuedContent(record: PendingChangeRecord): string | null {
 }
 
 const OFFLINE_MESSAGE = 'Scratchpad isn’t on this device yet. Connect to load it.';
+const FAILED_MESSAGE = 'The Scratchpad couldn’t be saved.';
 
 export function createScratchpadSession(deps: ScratchpadSessionDeps): ScratchpadSession {
   const timers = deps.timers ?? DEFAULT_TIMERS;
@@ -236,10 +240,14 @@ export function createScratchpadSession(deps: ScratchpadSessionDeps): Scratchpad
   let serverContent = '';
   /** ETag matching `serverContent`, or `null` once a save moved it (the rule re-reads). */
   let serverEtag: string | null = null;
-  /** Saves this session is watching: id → text it sends. */
+  /** Saves this session is watching, oldest first: id → text it sends. */
   const tracked = new Map<string, string>();
   /** Last status seen per tracked save, to spot a Sync issues resolution. */
   const lastStatus = new Map<string, PendingChangeRecord['status']>();
+  /** Tracked saves the server refused (not a two-version conflict): id → message. */
+  const failedSaves = new Map<string, string>();
+  /** An adopted save landed while `load()` was still reading the server copy. */
+  let landedWhileLoading = false;
   let autosaveTimer: unknown = null;
   let loadPromise: Promise<void> | null = null;
   let chain: Promise<void> = Promise.resolve();
@@ -261,8 +269,16 @@ export function createScratchpadSession(deps: ScratchpadSessionDeps): Scratchpad
 
   const settledStatus = (): ScratchpadSyncStatus => {
     if (snapshot.conflict) return 'conflict';
+    if (failedSaves.size > 0) return 'failed';
     if (snapshot.content !== expectedServerText()) return 'dirty';
     return tracked.size > 0 ? 'syncing' : 'saved';
+  };
+
+  /** Recomputes `status` and keeps `error` in step with it. */
+  const applyStatus = () => {
+    const status = settledStatus();
+    const failures = [...failedSaves.values()];
+    set({ status, error: status === 'failed' ? (failures[failures.length - 1] ?? FAILED_MESSAGE) : null });
   };
 
   const clearAutosave = () => {
@@ -282,15 +298,22 @@ export function createScratchpadSession(deps: ScratchpadSessionDeps): Scratchpad
     return next;
   };
 
+  const forget = (pendingChangeId: string) => {
+    tracked.delete(pendingChangeId);
+    lastStatus.delete(pendingChangeId);
+    failedSaves.delete(pendingChangeId);
+  };
+
   const showConflict = async (record: PendingChangeRecord) => {
     const stored = await deps.stagingStore.getConflictByPendingChangeId(record.id);
-    if (disposed || !tracked.has(record.id)) return;
+    if (disposed || !tracked.has(record.id) || lastStatus.get(record.id) !== 'conflict') return;
     const conflict: ScratchpadConflict = {
       pendingChangeId: record.id,
       serverContent: stored?.serverContent ?? '',
       localContent: stored?.localContent ?? tracked.get(record.id) ?? snapshot.content,
       serverEtag: stored?.serverEtag ?? null,
     };
+    clearAutosave();
     set({ conflict, status: 'conflict', error: null });
   };
 
@@ -301,56 +324,64 @@ export function createScratchpadSession(deps: ScratchpadSessionDeps): Scratchpad
     let externallyResolved = false;
     for (const [id, content] of [...tracked]) {
       const record = present.get(id);
+      const before = lastStatus.get(id);
       if (!record) {
-        const previous = lastStatus.get(id);
-        tracked.delete(id);
-        lastStatus.delete(id);
+        forget(id);
         changed = true;
-        if (previous === 'conflict' || previous === 'failed') {
-          // Resolved (Reload latest / Discard / Save as copy) from Sync issues.
+        if (before === 'conflict' || before === 'failed') {
+          // Resolved (Reload latest / Discard / Save as copy) from Sync issues. The
+          // session's own resolutions forget their saves first, so never land here.
           externallyResolved = true;
         } else {
           serverContent = content;
           serverEtag = null;
+          if (snapshot.loadState === 'loading') landedWhileLoading = true;
         }
         continue;
       }
-      const before = lastStatus.get(id);
+      if (before === record.status) continue;
       lastStatus.set(id, record.status);
-      if (record.status === 'conflict' && before !== 'conflict') {
-        if (record.lastErrorCode === NOTE_QUEUE_ERROR_CODES.SCRATCHPAD_CONFLICT || !record.lastErrorCode) {
-          void showConflict(record);
-        } else {
-          set({ status: 'failed', error: record.lastError ?? 'The Scratchpad couldn’t be saved.' });
-        }
-      } else if (record.status === 'failed' && before !== 'failed') {
-        set({ status: 'failed', error: record.lastError ?? 'The Scratchpad couldn’t be saved.' });
+      changed = true;
+      const isScratchpadConflict =
+        record.status === 'conflict' &&
+        (record.lastErrorCode === NOTE_QUEUE_ERROR_CODES.SCRATCHPAD_CONFLICT || !record.lastErrorCode);
+      if (isScratchpadConflict) {
+        failedSaves.delete(id);
+        void showConflict(record);
+      } else if (record.status === 'conflict' || record.status === 'failed') {
+        failedSaves.set(id, record.lastError ?? FAILED_MESSAGE);
+      } else {
+        // Retried (for example Overwrite from Sync issues): back in the queue.
+        failedSaves.delete(id);
       }
     }
-    if (externallyResolved) {
-      set({ conflict: null, error: null });
-      if (tracked.size === 0) {
-        void reloadFromServer({ replaceDraft: true });
-      }
-      return;
+    const conflictId = snapshot.conflict?.pendingChangeId;
+    if (conflictId && (!tracked.has(conflictId) || lastStatus.get(conflictId) !== 'conflict')) {
+      snapshot = { ...snapshot, conflict: null };
+      changed = true;
     }
-    if (changed && !snapshot.conflict && snapshot.status !== 'failed') {
-      set({ status: settledStatus() });
+    if (!changed || snapshot.loadState !== 'ready') return;
+    applyStatus();
+    if (externallyResolved && tracked.size === 0) {
+      void reloadFromServer({ replaceDraft: true });
     }
   };
 
   const unsubscribeEngine = deps.engine.subscribe(onEngineSnapshot);
 
   const reloadFromServer = async (options: { replaceDraft: boolean }) => {
+    const contentBefore = snapshot.content;
     try {
       const doc = await deps.transport.load();
       if (disposed) return;
       serverContent = doc.content;
       serverEtag = doc.etag || null;
       void deps.cache?.write(doc).catch(() => undefined);
-      const content = options.replaceDraft ? doc.content : snapshot.content;
-      snapshot = { ...snapshot, content, updatedAt: doc.updated_at ?? null, error: null };
-      set({ status: settledStatus() });
+      // Never replace text typed while the request was out.
+      const replace = options.replaceDraft && snapshot.content === contentBefore && tracked.size === 0;
+      const content = replace ? doc.content : snapshot.content;
+      snapshot = { ...snapshot, content, updatedAt: doc.updated_at ?? null };
+      applyStatus();
     } catch {
       // Offline: keep what the editor shows; the next refresh tries again.
     }
@@ -359,54 +390,51 @@ export function createScratchpadSession(deps: ScratchpadSessionDeps): Scratchpad
   const load = (): Promise<void> => {
     if (loadPromise) return loadPromise;
     set({ loadState: 'loading', error: null });
+    landedWhileLoading = false;
     loadPromise = (async () => {
       // Adopt saves still queued from an earlier run (e.g. edited offline, app closed).
+      // Their status is left unseen so the engine snapshot below reports it.
       const engineSnapshot = await deps.engine.refreshSnapshot();
       const queued = engineSnapshot.items.filter(isScratchpadSave);
       for (const record of queued) {
         const content = queuedContent(record);
-        if (content !== null) {
-          tracked.set(record.id, content);
-          lastStatus.set(record.id, record.status);
-        }
+        if (content !== null && !tracked.has(record.id)) tracked.set(record.id, content);
       }
       let doc: ScratchpadDocument | null = null;
+      let fromServer = false;
       try {
         doc = await deps.transport.load();
+        fromServer = true;
         void deps.cache?.write(doc).catch(() => undefined);
-        serverEtag = doc.etag || null;
       } catch {
         doc = (await deps.cache?.read().catch(() => null)) ?? null;
-        // A cached ETag may be stale: let the replay rule re-read before writing.
-        serverEtag = null;
       }
       if (disposed) return;
-      const firstQueued = queued[0];
-      const firstBase = (firstQueued?.payload as Partial<ScratchpadSavePayload> | null)?.baseContent;
-      if (doc) {
+      // Catch up on anything that landed, failed or conflicted while we were reading.
+      onEngineSnapshot(deps.engine.getSnapshot());
+      const firstBase = (queued[0]?.payload as Partial<ScratchpadSavePayload> | null)?.baseContent;
+      if (landedWhileLoading) {
+        // `serverContent` already holds the landed text; the read may predate it.
+        serverEtag = null;
+      } else if (doc) {
         serverContent = doc.content;
+        // A cached ETag may be stale: let the replay rule re-read before writing.
+        serverEtag = fromServer ? doc.etag || null : null;
       } else if (typeof firstBase === 'string') {
         serverContent = firstBase;
+        serverEtag = null;
       } else if (tracked.size === 0) {
         set({ loadState: 'error', error: OFFLINE_MESSAGE });
         loadPromise = null;
         return;
       }
-      const content = tracked.size > 0 ? expectedServerText() : serverContent;
       snapshot = {
         ...snapshot,
         loadState: 'ready',
-        content,
+        content: tracked.size > 0 ? expectedServerText() : serverContent,
         updatedAt: doc?.updated_at ?? null,
-        error: null,
       };
-      set({ status: settledStatus() });
-      for (const record of queued) {
-        if (record.status === 'conflict') void showConflict(record);
-        else if (record.status === 'failed') {
-          set({ status: 'failed', error: record.lastError ?? 'The Scratchpad couldn’t be saved.' });
-        }
-      }
+      applyStatus();
     })();
     return loadPromise;
   };
@@ -416,17 +444,19 @@ export function createScratchpadSession(deps: ScratchpadSessionDeps): Scratchpad
       if (disposed || snapshot.loadState !== 'ready' || snapshot.conflict) return;
       const content = snapshot.content;
       if (content === expectedServerText()) {
-        set({ status: settledStatus() });
+        applyStatus();
         return;
       }
       const record = await enqueueScratchpadSave(deps.engine, {
         ifMatch: tracked.size === 0 ? serverEtag : null,
         content,
-        baseContent: serverContent,
+        baseContent: expectedServerText(),
       });
-      tracked.set(record.id, content);
-      lastStatus.set(record.id, record.status);
-      set({ status: settledStatus(), error: null });
+      if (!tracked.has(record.id)) {
+        tracked.set(record.id, content);
+        lastStatus.set(record.id, record.status);
+      }
+      applyStatus();
       void deps.engine.flush().catch(() => undefined);
     });
 
@@ -435,17 +465,20 @@ export function createScratchpadSession(deps: ScratchpadSessionDeps): Scratchpad
     await enqueueDraft();
   };
 
+  const scheduleAutosave = () => {
+    clearAutosave();
+    if (snapshot.conflict || snapshot.content === expectedServerText()) return;
+    autosaveTimer = timers.setTimeout(() => {
+      autosaveTimer = null;
+      void enqueueDraft();
+    }, autosaveDelayMs);
+  };
+
   const setContent = (content: string) => {
     if (disposed || snapshot.loadState !== 'ready' || content === snapshot.content) return;
     snapshot = { ...snapshot, content };
-    set({ status: settledStatus() });
-    clearAutosave();
-    if (!snapshot.conflict && snapshot.status === 'dirty') {
-      autosaveTimer = timers.setTimeout(() => {
-        autosaveTimer = null;
-        void enqueueDraft();
-      }, autosaveDelayMs);
-    }
+    applyStatus();
+    scheduleAutosave();
   };
 
   const refresh = async () => {
@@ -463,67 +496,108 @@ export function createScratchpadSession(deps: ScratchpadSessionDeps): Scratchpad
     return snapshot.conflict;
   };
 
-  const forget = (pendingChangeId: string) => {
-    tracked.delete(pendingChangeId);
-    lastStatus.delete(pendingChangeId);
+  /**
+   * Drops saves queued behind the conflicted one: their base is the conflicted text,
+   * so they would only raise the same conflict again. Discarded before the head so the
+   * lane never starts one of them mid-resolution.
+   */
+  const discardTrailingSaves = async (conflictId: string) => {
+    const trailing = [...tracked.keys()].filter((id) => id !== conflictId);
+    for (const id of trailing) forget(id);
+    for (const id of trailing) await deps.engine.discardItem(id);
+  };
+
+  /** Stops watching the conflicted save before resolving it, so our own resolution isn't
+   * mistaken for one made from Sync issues. Returns a restore for when it fails. */
+  const detachConflict = (conflict: ScratchpadConflict) => {
+    const content = tracked.get(conflict.pendingChangeId);
+    const status = lastStatus.get(conflict.pendingChangeId);
+    tracked.delete(conflict.pendingChangeId);
+    lastStatus.delete(conflict.pendingChangeId);
+    return () => {
+      if (content === undefined) return;
+      // Put it back at the front: it is still the head of the lane.
+      const rest = [...tracked];
+      tracked.clear();
+      tracked.set(conflict.pendingChangeId, content);
+      for (const [id, text] of rest) tracked.set(id, text);
+      if (status) lastStatus.set(conflict.pendingChangeId, status);
+    };
   };
 
   const reloadLatest = () =>
     serialize(async () => {
       const conflict = requireConflict();
       clearAutosave();
-      const { snapshot: stored } = await resolveNoteConflictReloadLatest(
-        deps.engine,
-        deps.stagingStore,
-        conflict.pendingChangeId,
-      );
-      forget(conflict.pendingChangeId);
-      serverContent = stored.serverContent;
-      serverEtag = stored.serverEtag;
-      snapshot = { ...snapshot, content: stored.serverContent, conflict: null, error: null };
-      set({ status: settledStatus() });
+      const restore = detachConflict(conflict);
+      try {
+        await discardTrailingSaves(conflict.pendingChangeId);
+        const { snapshot: stored } = await resolveNoteConflictReloadLatest(
+          deps.engine,
+          deps.stagingStore,
+          conflict.pendingChangeId,
+        );
+        serverContent = stored.serverContent;
+        serverEtag = stored.serverEtag;
+        snapshot = { ...snapshot, content: stored.serverContent, conflict: null };
+        applyStatus();
+      } catch (error) {
+        restore();
+        throw error;
+      }
     });
 
   const overwrite = () =>
     serialize(async () => {
       const conflict = requireConflict();
-      const draft = snapshot.content;
+      clearAutosave();
       await resolveNoteConflictOverwrite(deps.engine, deps.stagingStore, conflict.pendingChangeId);
-      tracked.set(conflict.pendingChangeId, conflict.localContent);
-      lastStatus.set(conflict.pendingChangeId, 'pending');
-      serverContent = conflict.serverContent;
-      serverEtag = conflict.serverEtag;
-      snapshot = { ...snapshot, conflict: null, error: null };
-      if (draft !== conflict.localContent) {
-        // Edits typed while the conflict was open follow the overwrite.
-        const record = await enqueueScratchpadSave(deps.engine, {
-          content: draft,
-          baseContent: conflict.localContent,
-        });
-        tracked.set(record.id, draft);
-        lastStatus.set(record.id, record.status);
+      if (tracked.has(conflict.pendingChangeId)) {
+        // Still queued (not already landed): it now sends the reviewed draft over the
+        // server version the User saw. Saves queued behind it follow in order.
+        tracked.set(conflict.pendingChangeId, conflict.localContent);
+        lastStatus.set(conflict.pendingChangeId, 'pending');
+        failedSaves.delete(conflict.pendingChangeId);
+        serverContent = conflict.serverContent;
+        serverEtag = conflict.serverEtag;
       }
-      set({ status: settledStatus() });
+      snapshot = { ...snapshot, conflict: null };
+      applyStatus();
       void deps.engine.flush().catch(() => undefined);
-    });
+    }).then(() =>
+      // Edits typed while the conflict was open (and not already queued) follow it.
+      enqueueDraft(),
+    );
 
   const saveLocalCopyAsNote = () =>
     serialize(async () => {
       if (!snapshot.conflict) return null;
       const conflict = snapshot.conflict;
       clearAutosave();
-      const created = await resolveNoteConflictSaveAsCopy(
-        deps.engine,
-        deps.stagingStore,
-        conflict.pendingChangeId,
-      );
-      forget(conflict.pendingChangeId);
+      // The copy keeps everything the User has typed, including edits made after the
+      // conflicted save was queued.
+      const draft = snapshot.content;
+      const restore = detachConflict(conflict);
+      let localNoteId: string;
+      try {
+        await discardTrailingSaves(conflict.pendingChangeId);
+        const created = await enqueueNoteCreate(deps.engine, deps.stagingStore, {
+          title: deriveScratchpadNoteTitle(draft) || FALLBACK_PROMOTED_TITLE,
+          content: draft,
+        });
+        localNoteId = created.localNoteId;
+        await deps.engine.discardItem(conflict.pendingChangeId);
+        await deps.stagingStore.deleteConflictByPendingChangeId(conflict.pendingChangeId);
+      } catch (error) {
+        restore();
+        throw error;
+      }
       serverContent = conflict.serverContent;
       serverEtag = conflict.serverEtag;
-      snapshot = { ...snapshot, content: conflict.serverContent, conflict: null, error: null };
-      set({ status: settledStatus() });
+      snapshot = { ...snapshot, content: conflict.serverContent, conflict: null };
+      applyStatus();
       void deps.engine.flush().catch(() => undefined);
-      return { localNoteId: created.localNoteId };
+      return { localNoteId };
     });
 
   const copyUnsavedText = async (copy?: (text: string) => void | Promise<void>) => {
@@ -532,22 +606,33 @@ export function createScratchpadSession(deps: ScratchpadSessionDeps): Scratchpad
     return text;
   };
 
+  const blockedReason = (): 'conflict' | 'failed' | null => {
+    if (snapshot.conflict) return 'conflict';
+    if (failedSaves.size > 0) return 'failed';
+    return null;
+  };
+
   const saveAsNote = async (): Promise<SaveScratchpadAsNoteResult> => {
     if (snapshot.loadState !== 'ready') return { kind: 'skipped', reason: 'not_ready' };
     if (snapshot.promoting) return { kind: 'skipped', reason: 'busy' };
-    if (snapshot.conflict) return { kind: 'skipped', reason: 'conflict' };
+    const blockedBefore = blockedReason();
+    if (blockedBefore) return { kind: 'skipped', reason: blockedBefore };
     const content = snapshot.content;
     if (!content.trim()) return { kind: 'skipped', reason: 'empty' };
     set({ promoting: true });
     try {
       // Queue pending edits first so the Scratchpad's own history stays in order.
       await flush();
+      const blocked = blockedReason();
+      if (blocked) return { kind: 'skipped', reason: blocked };
       const title = deriveScratchpadNoteTitle(content) || FALLBACK_PROMOTED_TITLE;
       const created = await enqueueNoteCreate(deps.engine, deps.stagingStore, { title, content });
       const newerEditsKept = snapshot.content !== content;
-      if (!newerEditsKept) {
+      if (!newerEditsKept && !snapshot.conflict) {
+        clearAutosave();
         snapshot = { ...snapshot, content: '' };
-        await flush();
+        applyStatus();
+        await enqueueDraft();
       }
       void deps.engine.flush().catch(() => undefined);
       return { kind: 'saved', localNoteId: created.localNoteId, title, newerEditsKept };

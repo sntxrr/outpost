@@ -43,8 +43,10 @@ export interface ResolveExternalLookupsInput {
  * Combines the User's synced `external_lookups_enabled` preference with the Admin
  * `features.external_lookups` ceiling. Either one turning it off wins.
  *
+ * - A saved opt-out wins as soon as it is known.
  * - An older server without the `external_lookups_preference` capability has no
- *   setting at all, so lookups stay on (the shipped default).
+ *   setting at all, so lookups stay on (the shipped default). While the capability
+ *   list itself is unknown (`null`/`undefined`), lookups stay off.
  * - A newer server whose preference or features have not loaded yet resolves to
  *   `unknown` (off): a User who opted out never gets an external call while the
  *   app is still finding that out.
@@ -59,11 +61,16 @@ export function resolveExternalLookups(input: ResolveExternalLookupsInput): Exte
   if (!adminAllowed) {
     return { enabled: false, reason: 'admin_disabled', preferenceSupported, userEnabled, adminAllowed };
   }
-  if (!preferenceSupported) {
-    return { enabled: true, reason: 'enabled', preferenceSupported, userEnabled: true, adminAllowed };
-  }
+  // A saved opt-out always wins, even before the capability list has loaded.
   if (!userEnabled) {
     return { enabled: false, reason: 'user_opted_out', preferenceSupported, userEnabled, adminAllowed };
+  }
+  if (input.capabilities == null) {
+    // We don't yet know whether this server has the setting: stay off until we do.
+    return { enabled: false, reason: 'unknown', preferenceSupported, userEnabled, adminAllowed };
+  }
+  if (!preferenceSupported) {
+    return { enabled: true, reason: 'enabled', preferenceSupported, userEnabled: true, adminAllowed };
   }
   if (!input.preferences || !input.features) {
     return { enabled: false, reason: 'unknown', preferenceSupported, userEnabled, adminAllowed };

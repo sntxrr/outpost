@@ -94,6 +94,10 @@ export async function checkTrashImpact(options: CheckTrashImpactOptions): Promis
   try {
     impact = await fetchTrashImpact(options.apiClient, options.itemIds, options.signal);
   } catch (error) {
+    // The caller cancelled (sheet closed): not an offline answer, so don't warn from cache.
+    if (options.signal?.aborted || (error instanceof Error && error.name === 'AbortError')) {
+      throw error;
+    }
     if (error instanceof TrashImpactRequestError) {
       if (error.status === 404 || error.status === 422) {
         return { kind: 'gone', message: error.message };

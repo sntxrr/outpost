@@ -142,6 +142,7 @@ export function ShareLinkSheet({
   }
   return (
     <ShareLinkSheetBody
+      key={target.id}
       target={target}
       onDismiss={onDismiss}
       apiClient={apiClient}
@@ -177,6 +178,13 @@ function ShareLinkSheetBody({
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const horizontalPad = isPhone ? spacing.md : spacing.lg;
+
+  /** Moves between views; a message from the last view never follows the User. */
+  const goTo = useCallback((next: SheetView) => {
+    setError(null);
+    setNotice(null);
+    setView(next);
+  }, []);
 
   const refresh = useCallback(
     () => queryClient.invalidateQueries({ queryKey: shareLinksQueryKeys.all }),
@@ -381,11 +389,11 @@ function ShareLinkSheetBody({
                   {link.can_copy && link.url
                     ? renderButton({ id: `share-${link.id}`, label: 'Share', onPress: () => void shareLink(link) })
                     : null}
-                  {renderButton({ id: `edit-${link.id}`, label: 'Edit', onPress: () => setView({ kind: 'edit', link }) })}
+                  {renderButton({ id: `edit-${link.id}`, label: 'Edit', onPress: () => goTo({ kind: 'edit', link }) })}
                   {renderButton({
                     id: `password-${link.id}`,
                     label: link.password_protected ? 'Change password' : 'Add password',
-                    onPress: () => setView({ kind: 'password', link }),
+                    onPress: () => goTo({ kind: 'password', link }),
                   })}
                   {link.password_protected
                     ? renderButton({
@@ -404,14 +412,20 @@ function ShareLinkSheetBody({
               </View>
             ))
           )}
+          {linksQuery.hasNextPage
+            ? renderButton({
+                id: 'load-more',
+                label: linksQuery.isFetchingNextPage ? 'Loading…' : 'Load more',
+                disabled: linksQuery.isFetchingNextPage,
+                onPress: () => void linksQuery.fetchNextPage(),
+              })
+            : null}
           {renderButton({
             id: 'new',
             label: links.length > 0 ? 'New Share Link' : 'Create Share Link',
             tone: 'primary',
             onPress: () => {
-              setError(null);
-              setNotice(null);
-              setView({ kind: 'create' });
+              goTo({ kind: 'create' });
             },
           })}
         </SwipeDismissSheetScrollView>
@@ -432,8 +446,7 @@ function ShareLinkSheetBody({
           horizontalPad={horizontalPad}
           renderButton={renderButton}
           onCancel={() => {
-            setError(null);
-            setView({ kind: 'list' });
+            goTo({ kind: 'list' });
           }}
           onError={setError}
           onSubmit={(values) =>
@@ -445,7 +458,7 @@ function ShareLinkSheetBody({
                 if (values.expiry.kind === 'set') body.expires_at = values.expiry.at;
                 await updateShareLink(client, editing.id, body);
                 await refresh();
-                setView({ kind: 'list' });
+                goTo({ kind: 'list' });
                 setNotice('Share Link updated.');
                 return;
               }
@@ -456,7 +469,7 @@ function ShareLinkSheetBody({
                 ...(values.password ? { password: values.password } : {}),
               });
               await refresh();
-              setView({ kind: 'done', link: created, password: values.password, heading: 'Link ready' });
+              goTo({ kind: 'done', link: created, password: values.password, heading: 'Link ready' });
             })
           }
         />
@@ -473,15 +486,14 @@ function ShareLinkSheetBody({
           horizontalPad={horizontalPad}
           renderButton={renderButton}
           onCancel={() => {
-            setError(null);
-            setView({ kind: 'list' });
+            goTo({ kind: 'list' });
           }}
           onError={setError}
           onSubmit={(password) =>
             run('save-password', async () => {
               const updated = await updateShareLink(requireClient(), view.link.id, { password });
               await refresh();
-              setView({ kind: 'done', link: updated, password, heading: 'Password saved' });
+              goTo({ kind: 'done', link: updated, password, heading: 'Password saved' });
             })
           }
         />
@@ -504,7 +516,10 @@ function ShareLinkSheetBody({
           {password ? (
             <View
               testID={`${testID}-password-once`}
-              style={[styles.passwordBox, { borderColor: colors.borderHairline, backgroundColor: colors.bgSubtle }]}
+              style={[
+                styles.passwordBox,
+                { borderColor: colors.borderHairline, backgroundColor: colors.bgSubtle, borderRadius: buttonRadius },
+              ]}
             >
               <Text style={[typography.caption, { color: colors.textSecondary }]}>
                 Password — shown only now. Copy it before you close this.
@@ -535,7 +550,7 @@ function ShareLinkSheetBody({
                   }),
               })
             : null}
-          {renderButton({ id: 'done', label: 'Done', onPress: () => setView({ kind: 'list' }) })}
+          {renderButton({ id: 'done', label: 'Done', onPress: () => goTo({ kind: 'list' }) })}
         </SwipeDismissSheetScrollView>
       </>
     );
@@ -598,8 +613,10 @@ function ShareLinkForm({
   readonly onError: (message: string | null) => void;
   readonly onSubmit: (values: ShareLinkFormValues) => void;
 }) {
-  const { theme } = useTheme();
+  const { theme, surface, isPhone } = useTheme();
   const { colors, spacing, typography, radii } = theme;
+  // Square corners on tablet Flat Architectural, like the sheet's buttons.
+  const controlRadius = !isPhone && surface === 'flat' ? radii.none : radii.sm;
   const [label, setLabel] = useState(editing?.label ?? '');
   const choices = useMemo(() => availableShareExpiryChoices(maxHours), [maxHours]);
   const [choice, setChoice] = useState<ShareExpiryChoice | 'keep'>(editing ? 'keep' : 'longest');
@@ -662,7 +679,7 @@ function ShareLinkForm({
   const inputStyle = [
     typography.body,
     styles.input,
-    { color: colors.textPrimary, borderColor: colors.borderStrong, borderRadius: radii.sm, backgroundColor: colors.bgCanvas },
+    { color: colors.textPrimary, borderColor: colors.borderStrong, borderRadius: controlRadius, backgroundColor: colors.bgCanvas },
   ];
 
   return (
@@ -794,8 +811,10 @@ function PasswordForm({
   readonly onError: (message: string | null) => void;
   readonly onSubmit: (password: string) => void;
 }) {
-  const { theme } = useTheme();
+  const { theme, surface, isPhone } = useTheme();
   const { colors, spacing, typography, radii } = theme;
+  // Square corners on tablet Flat Architectural, like the sheet's buttons.
+  const controlRadius = !isPhone && surface === 'flat' ? radii.none : radii.sm;
   const [password, setPassword] = useState('');
   return (
     <SwipeDismissSheetScrollView
@@ -822,7 +841,7 @@ function PasswordForm({
             typography.body,
             styles.input,
             styles.flex,
-            { color: colors.textPrimary, borderColor: colors.borderStrong, borderRadius: radii.sm, backgroundColor: colors.bgCanvas },
+            { color: colors.textPrimary, borderColor: colors.borderStrong, borderRadius: controlRadius, backgroundColor: colors.bgCanvas },
           ]}
         />
         {renderButton({ id: 'generate', label: 'Generate', onPress: () => setPassword(generateSharePassword()) })}
@@ -916,6 +935,5 @@ const styles = StyleSheet.create({
     padding: 12,
     gap: 8,
     borderWidth: 1,
-    borderRadius: 8,
   },
 });
