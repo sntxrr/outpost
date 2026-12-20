@@ -185,7 +185,7 @@ type createTaskInput struct {
 		Follow      *TaskFollowInput     `json:"follow,omitempty" doc:"Optional one-way Calendar event or Contact birthday schedule to follow; mutually exclusive with manual recurrence."`
 		Tags        []string             `json:"tags,omitempty" maxItems:"50" doc:"Optional tags to attach to the new Task (case-folded, leading # stripped)."`
 		Links       []TaskLinkInput      `json:"links,omitempty" maxItems:"100" doc:"Optional structured cross-Pillar links to attach to the new Task."`
-		WaitingOn   []TaskWaitingOnInput `json:"waiting_on,omitempty" maxItems:"50" doc:"Optional Waiting On blockers (task, contact, tag, or text) to attach to the new Task."`
+		WaitingOn   []TaskWaitingOnInput `json:"waiting_on,omitempty" maxItems:"50" doc:"Optional Waiting On blockers (task, contact, tag, text, or email) to attach to the new Task."`
 		Position    string               `json:"position,omitempty" enum:"top,bottom" doc:"Insert placement in the target Column (default top, or bottom for Subtasks)."`
 		BeforeID    string               `json:"before_id,omitempty" maxLength:"64" doc:"Optional sibling task ID to insert immediately before."`
 		AfterID     string               `json:"after_id,omitempty" maxLength:"64" doc:"Optional sibling task ID to insert immediately after."`

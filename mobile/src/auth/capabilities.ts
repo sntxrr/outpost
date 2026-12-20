@@ -24,6 +24,7 @@ export const MOBILE_CAPABILITIES = {
   // Wave 3 additive server capabilities
   DRIVE_FOLDER_SUMMARY: 'drive_folder_summary',
   NOTES_BATCH_CONTENT: 'notes_batch_content',
+  TASK_WAITING_ON_EMAIL: 'task_waiting_on_email',
 } as const;
 
 export type KnownMobileCapability =
@@ -53,6 +54,7 @@ export const CAPABILITY_MIN_SERVER_VERSION: Readonly<Record<KnownMobileCapabilit
   [MOBILE_CAPABILITIES.CALENDAR_RESPONSE_IDEMPOTENCY]: '1.1.0',
   [MOBILE_CAPABILITIES.DRIVE_FOLDER_SUMMARY]: '1.1.0',
   [MOBILE_CAPABILITIES.NOTES_BATCH_CONTENT]: '1.1.0',
+  [MOBILE_CAPABILITIES.TASK_WAITING_ON_EMAIL]: '1.1.0',
 } as const;
 
 /**
