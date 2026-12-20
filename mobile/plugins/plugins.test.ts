@@ -8,11 +8,13 @@ import { paletteIds as TOKEN_PALETTE_IDS } from '@outpost/design-tokens';
 
 import {
   ANDROID_BLOCKED_PERMISSIONS,
+  ANDROID_PROGUARD_RULES_MARKER,
   IOS_BACKGROUND_MAIL_TASK_IDENTIFIER,
   PALETTE_IDS,
   applyAndroidBackupExclusionManifest,
   applyAndroidNetworkSecurityManifest,
   applyAndroidPermissionHygieneManifest,
+  applyAndroidProguardRules,
   applyIosBackgroundAndPermissionInfoPlist,
   applyIosBackupExclusionToAppDelegate,
   applyIosHelperPodfileTarget,
@@ -463,5 +465,18 @@ describe('Wave 1 iOS background task and permission hygiene plugin', () => {
         process.env.APP_VARIANT = prevVariant;
       }
     }
+  });
+});
+
+describe('Android R8/ProGuard keep rules plugin', () => {
+  it('appends RoomDatabase no-arg constructor keep rule idempotently', () => {
+    const base = '# Default rules\n-keep class com.swmansion.reanimated.** { *; }\n';
+    const first = applyAndroidProguardRules(base);
+    expect(first).toContain(ANDROID_PROGUARD_RULES_MARKER);
+    expect(first).toContain('-keep class * extends androidx.room.RoomDatabase {');
+    expect(first).toContain('<init>();');
+
+    const second = applyAndroidProguardRules(first);
+    expect(second).toBe(first);
   });
 });
