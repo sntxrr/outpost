@@ -27,6 +27,35 @@ export interface DoubleTapCropInput {
   readonly viewportSize: number;
 }
 
+export interface PinchCropInput {
+  readonly startScale: number;
+  readonly startTranslateX: number;
+  readonly startTranslateY: number;
+  readonly gestureScale: number;
+  /** Pinch focal X inside `[0, viewportSize]`. Defaults to viewport center. */
+  readonly focalX?: number;
+  /** Pinch focal Y inside `[0, viewportSize]`. Defaults to viewport center. */
+  readonly focalY?: number;
+  readonly imageWidth: number;
+  readonly imageHeight: number;
+  readonly viewportSize: number;
+}
+
+/**
+ * Normalizes a reported photo dimension so missing or zero dimensions never
+ * collapse to a 1×1 crop plan.
+ */
+export function normalizePositivePhotoDimension(
+  value: number | null | undefined,
+  fallback: number = CONTACT_PHOTO_MAX_OUTPUT_SIZE,
+): number {
+  'worklet';
+  if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
+    return value;
+  }
+  return fallback;
+}
+
 export interface InteractivePhotoCropInput {
   readonly imageWidth: number;
   readonly imageHeight: number;
@@ -107,6 +136,51 @@ export function clampCropTranslation(
   return {
     translateX: translateX === 0 ? 0 : translateX,
     translateY: translateY === 0 ? 0 : translateY,
+  };
+}
+
+/**
+ * Computes focal-point-anchored pinch zoom so the image pixel directly beneath
+ * the user's fingers `(focalX, focalY)` stays pinned under the fingers while
+ * zooming, then clamps translation strictly inside the crop viewport bounds.
+ */
+export function computePinchCropTransform(
+  input: PinchCropInput,
+): CropTransformState {
+  'worklet';
+  const safeStartScale = clampCropScale(input.startScale);
+  const safeGestureScale =
+    Number.isFinite(input.gestureScale) && input.gestureScale > 0 ? input.gestureScale : 1;
+  const nextScale = clampCropScale(safeStartScale * safeGestureScale);
+  const safeViewport =
+    Number.isFinite(input.viewportSize) && input.viewportSize > 0 ? input.viewportSize : 1;
+  const half = safeViewport / 2;
+
+  const fx =
+    (input.focalX !== undefined && Number.isFinite(input.focalX) ? input.focalX : half) - half;
+  const fy =
+    (input.focalY !== undefined && Number.isFinite(input.focalY) ? input.focalY : half) - half;
+
+  const startTx = Number.isFinite(input.startTranslateX) ? input.startTranslateX : 0;
+  const startTy = Number.isFinite(input.startTranslateY) ? input.startTranslateY : 0;
+  const scaleRatio = nextScale / safeStartScale;
+
+  const rawTx = fx - (fx - startTx) * scaleRatio;
+  const rawTy = fy - (fy - startTy) * scaleRatio;
+
+  const clamped = clampCropTranslation({
+    translateX: rawTx,
+    translateY: rawTy,
+    scale: nextScale,
+    imageWidth: input.imageWidth,
+    imageHeight: input.imageHeight,
+    viewportSize: safeViewport,
+  });
+
+  return {
+    scale: nextScale,
+    translateX: clamped.translateX,
+    translateY: clamped.translateY,
   };
 }
 

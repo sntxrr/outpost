@@ -6,6 +6,10 @@ import {
 } from '@outpost/api-client';
 import type { QueryClient } from '@tanstack/react-query';
 
+import {
+  personAvatarHue,
+  personAvatarSwatch,
+} from '../../surfaces/PersonAvatar';
 import { APP_DRAWER_EDGE_SWIPE_WIDTH } from '../../navigation/AppDrawer';
 import {
   MAIL_PENDING_ACTIONS,
@@ -986,43 +990,8 @@ export function senderInitials(addr?: MailAddress | null): string {
 }
 
 export function senderAvatarHue(seed: string): number {
-  const key = seed.trim().toLowerCase();
-  let hash = 0;
-  for (let i = 0; i < key.length; i += 1) {
-    hash = (hash * 31 + key.charCodeAt(i)) | 0;
-  }
-  return (Math.abs(hash) % 12) * 30;
+  return personAvatarHue(seed);
 }
-
-const AVATAR_SWATCHES_LIGHT = [
-  { bg: '#FDE8E8', fg: '#9B1C1C' },
-  { bg: '#FEECDC', fg: '#9A3412' },
-  { bg: '#FEF3C7', fg: '#92400E' },
-  { bg: '#ECFCCB', fg: '#3F6212' },
-  { bg: '#DCFCE7', fg: '#166534' },
-  { bg: '#CCFBF1', fg: '#115E59' },
-  { bg: '#E0F2FE', fg: '#075985' },
-  { bg: '#DBEAFE', fg: '#1E40AF' },
-  { bg: '#E0E7FF', fg: '#3730A3' },
-  { bg: '#EDE9FE', fg: '#5B21B6' },
-  { bg: '#FAE8FF', fg: '#86198F' },
-  { bg: '#FCE7F3', fg: '#9D174D' },
-] as const;
-
-const AVATAR_SWATCHES_DARK = [
-  { bg: '#451A1A', fg: '#FCA5A5' },
-  { bg: '#431407', fg: '#FDBA74' },
-  { bg: '#451A03', fg: '#FCD34D' },
-  { bg: '#1A2E05', fg: '#BEF264' },
-  { bg: '#052E16', fg: '#86EFAC' },
-  { bg: '#042F2E', fg: '#5EEAD4' },
-  { bg: '#082F49', fg: '#7DD3FC' },
-  { bg: '#172554', fg: '#93C5FD' },
-  { bg: '#1E1B4B', fg: '#A5B4FC' },
-  { bg: '#2E1065', fg: '#C4B5FD' },
-  { bg: '#4A044E', fg: '#F0ABFC' },
-  { bg: '#500724', fg: '#F9A8D4' },
-] as const;
 
 export function senderPhotoEmailKey(email: string): string {
   return `email:${normalizeSenderEmail(email)}`;
@@ -1190,9 +1159,7 @@ export function resolveRowAvatar({
   }
 
   const seed = sender?.address?.trim() || sender?.name?.trim() || 'mail';
-  const swatchIdx = Math.floor(senderAvatarHue(seed) / 30) % 12;
-  const palette = isDark ? AVATAR_SWATCHES_DARK : AVATAR_SWATCHES_LIGHT;
-  const swatch = palette[swatchIdx] ?? palette[0];
+  const swatch = personAvatarSwatch(seed, isDark);
 
   return {
     kind: 'initials',
@@ -1891,7 +1858,7 @@ export async function lookupSenderPhotosForTargets(
   if (batches.length === 0) {
     return new Map();
   }
-  const responses = await Promise.all(
+  const settled = await Promise.allSettled(
     batches.map(async (batch) => {
       const res = await apiClient.POST('/api/v1/mail/sender-photos', {
         body: {
@@ -1900,12 +1867,28 @@ export async function lookupSenderPhotosForTargets(
         },
         signal,
       });
-      return res.response.ok && res.data?.items ? res.data.items : [];
+      if (res.response.ok && res.data?.items) {
+        return res.data.items;
+      }
+      // If a combined batch fails (e.g. a deleted message_id caused 404/4xx),
+      // retry with addresses alone so Contact photos still survive.
+      if (batch.addresses.length > 0 && batch.messageIds.length > 0) {
+        const fallbackRes = await apiClient.POST('/api/v1/mail/sender-photos', {
+          body: { addresses: [...batch.addresses] },
+          signal,
+        });
+        if (fallbackRes.response.ok && fallbackRes.data?.items) {
+          return fallbackRes.data.items;
+        }
+      }
+      return [];
     }),
   );
   const merged: SenderPhoto[] = [];
-  for (const items of responses) {
-    merged.push(...items);
+  for (const outcome of settled) {
+    if (outcome.status === 'fulfilled') {
+      merged.push(...outcome.value);
+    }
   }
   return indexSenderPhotos(merged);
 }

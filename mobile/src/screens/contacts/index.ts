@@ -27,11 +27,14 @@ export {
   computeBaseCoverSize,
   computeDoubleTapCropTransform,
   computeInteractivePhotoCropRect,
+  computePinchCropTransform,
+  normalizePositivePhotoDimension,
   type CropTransformState,
   type CropTranslationInput,
   type DoubleTapCropInput,
   type InteractivePhotoCropInput,
   type InteractivePhotoCropRect,
+  type PinchCropInput,
 } from './contact-photo-crop-math';
 export { ContactsBulkBar, type ContactsBulkBarProps } from './ContactsBulkBar';
 export { ContactsDrawerContent, type ContactsDrawerContentProps } from './ContactsDrawerContent';

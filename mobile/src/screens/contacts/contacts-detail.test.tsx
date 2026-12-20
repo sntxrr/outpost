@@ -19,6 +19,7 @@ import { ThemeProvider, type ModePreference, type SurfaceStyle } from '@/theme';
 
 import { ContactDetailPane, registerContactsOverlayRenderer } from './ContactDetailPane';
 import { ContactEditorSheet, cropContactPhotoToSquareDataUri } from './ContactEditorSheet';
+import { ContactPhotoCropModal } from './ContactPhotoCropModal';
 import { ContactsScreen } from './ContactsScreen';
 import { ContactsTrashView } from './ContactsTrashView';
 import {
@@ -1311,6 +1312,122 @@ describe('ContactEditorSheet', () => {
     } finally {
       await view.unmount();
       queryClient.clear();
+    }
+  });
+
+  it('handles simultaneous pinch+pan with 2->1 finger lift without jump, off-center focal zoom, and 0-dimension photo safety', async () => {
+    const metrics = mockViewport(390, 844);
+    const cropCalls: { originX: number; originY: number; width: number; height: number }[] = [];
+    const fakeManipulator = {
+      manipulate: jest.fn(() => ({
+        crop: jest.fn((rect: { originX: number; originY: number; width: number; height: number }) => {
+          cropCalls.push(rect);
+          return {
+            resize: jest.fn((size: { width?: number; height?: number }) => ({
+              renderAsync: jest.fn(async () => ({
+                saveAsync: jest.fn(async () => ({
+                  uri: 'file:///sim.jpg',
+                  width: size.width ?? 512,
+                  height: size.height ?? 512,
+                  base64: 'SIMCROP',
+                })),
+              })),
+            })),
+          };
+        }),
+      })),
+    };
+
+    const onConfirm = jest.fn();
+    const view = await render(
+      <SafeAreaProvider initialMetrics={metrics}>
+        <ThemeProvider initialMode="dark">
+          <ContactPhotoCropModal
+            visible
+            asset={{ uri: 'file:///square.jpg', width: 1000, height: 1000 }}
+            manipulator={fakeManipulator}
+            onCancel={jest.fn()}
+            onConfirm={onConfirm}
+          />
+        </ThemeProvider>
+      </SafeAreaProvider>,
+    );
+
+    try {
+      const getMockGesture = (
+        GestureHandler as unknown as {
+          __getMockGestureByTestId: (id: string) => {
+            handlers: {
+              onStart?: (e: Record<string, unknown>) => void;
+              onUpdate?: (e: Record<string, unknown>) => void;
+              onEnd?: (e: Record<string, unknown>, success: boolean) => void;
+            };
+          } | undefined;
+        }
+      ).__getMockGestureByTestId;
+
+      const pinch = getMockGesture('contact-photo-crop-pinch');
+      const pan = getMockGesture('contact-photo-crop-pan');
+      expect(pinch).toBeDefined();
+      expect(pan).toBeDefined();
+
+      // Viewport width on 390pt phone = min(390 - 48, 320) = 320 (center = 160, 160).
+      // Start simultaneous pinch (centered) + pan right by +40pt, then lift 1 finger (pinch ends),
+      // then continue dragging right to cumulative translationX = +60pt (+20pt more).
+      // Without double-counting, total translationX = +60pt (NOT +40 + 60 = +100pt!).
+      await act(async () => {
+        pinch?.handlers.onStart?.({});
+        pan?.handlers.onStart?.({});
+        pinch?.handlers.onUpdate?.({ scale: 2, focalX: 160, focalY: 160 });
+        pan?.handlers.onUpdate?.({ translationX: 40, translationY: 0 });
+        // Lift 1 finger: pinch finishes while pan continues
+        pinch?.handlers.onEnd?.({ scale: 2, focalX: 160, focalY: 160 }, true);
+        pan?.handlers.onUpdate?.({ translationX: 60, translationY: 0 });
+        pan?.handlers.onEnd?.({ translationX: 60, translationY: 0 }, true);
+      });
+
+      await fireEvent.press(screen.getByTestId('contact-photo-crop-confirm'));
+      await waitFor(() => {
+        expect(onConfirm).toHaveBeenCalledTimes(1);
+      });
+
+      // Exact math check for 1000x1000 at 2x zoom, viewport 320, tx = +60:
+      // effectiveScale = (320 / 1000) * 2 = 0.64; dispW = 640
+      // originX = round(((640 - 320)/2 - 60) / 0.64) = round(100 / 0.64) = 156 (whereas double-counted +100 would yield 94!)
+      expect(cropCalls[0]).toEqual({
+        originX: 156,
+        originY: 250,
+        width: 500,
+        height: 500,
+      });
+
+      // Verify 0-dimension photo never collapses to 1x1 crop
+      await view.rerender(
+        <SafeAreaProvider initialMetrics={metrics}>
+          <ThemeProvider initialMode="dark">
+            <ContactPhotoCropModal
+              visible
+              asset={{ uri: 'file:///zero.jpg', width: 0, height: 0 }}
+              manipulator={fakeManipulator}
+              onCancel={jest.fn()}
+              onConfirm={onConfirm}
+            />
+          </ThemeProvider>
+        </SafeAreaProvider>,
+      );
+
+      await fireEvent.press(screen.getByTestId('contact-photo-crop-confirm'));
+      await waitFor(() => {
+        expect(onConfirm).toHaveBeenCalledTimes(2);
+      });
+      expect(cropCalls[1]).toEqual({
+        originX: 0,
+        originY: 0,
+        width: 512,
+        height: 512,
+      });
+    } finally {
+      await view.unmount();
     }
   });
 

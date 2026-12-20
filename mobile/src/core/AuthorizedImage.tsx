@@ -28,11 +28,12 @@ export type ResolvedAuthorizedMedia =
 const resolvedImageCache = new Map<string, ResolvedAuthorizedMedia>();
 const inFlightImageFetches = new Map<string, Promise<ResolvedAuthorizedMedia | null>>();
 
-let cacheEpoch = 0;
+let clearAllEpoch = 0;
+const evictedKeyEpochs = new Map<string, number>();
+const evictedPathEpochs = new Map<string, number>();
 const cacheListeners = new Set<() => void>();
 
 function notifyCacheListeners(): void {
-  cacheEpoch += 1;
   for (const listener of cacheListeners) {
     listener();
   }
@@ -45,8 +46,28 @@ function subscribeCacheEpoch(listener: () => void): () => void {
   };
 }
 
-function getCacheEpoch(): number {
-  return cacheEpoch;
+function extractUrlPathname(raw: string): string | null {
+  try {
+    if (raw.startsWith('/')) {
+      return new URL(raw, 'https://outpost.invalid').pathname;
+    }
+    if (/^https?:\/\//i.test(raw)) {
+      return new URL(raw).pathname;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function getEvictionVersionForUrl(url: string | null): number {
+  if (!url) {
+    return clearAllEpoch;
+  }
+  const exactEpoch = evictedKeyEpochs.get(url) ?? 0;
+  const pathname = extractUrlPathname(url);
+  const pathEpoch = pathname ? (evictedPathEpochs.get(pathname) ?? 0) : 0;
+  return clearAllEpoch + exactEpoch + pathEpoch;
 }
 
 function encodeBytesBase64(bytes: Uint8Array): string {
@@ -89,15 +110,39 @@ function decodeBase64ToBytes(encoded: string): Uint8Array | null {
   return new Uint8Array(out);
 }
 
-function decodeUtf8Bytes(bytes: Uint8Array): string {
-  if (typeof TextDecoder !== 'undefined') {
-    return new TextDecoder('utf-8').decode(bytes);
-  }
+function decodeLatin1Bytes(bytes: Uint8Array): string {
   let out = '';
   for (let i = 0; i < bytes.length; i += 1) {
     out += String.fromCharCode(bytes[i] ?? 0);
   }
   return out;
+}
+
+function decodeUtf8Bytes(bytes: Uint8Array): string {
+  if (typeof TextDecoder !== 'undefined') {
+    return new TextDecoder('utf-8').decode(bytes);
+  }
+  return decodeLatin1Bytes(bytes);
+}
+
+function isLatin1Declared(bytes: Uint8Array, rawContentType?: string | null): boolean {
+  if (rawContentType && /charset\s*=\s*["']?(?:iso-?8859-1|latin-?1|windows-1252)\b/i.test(rawContentType)) {
+    return true;
+  }
+  // Inspect ASCII prefix for <?xml ... encoding="iso-8859-1"?> (e.g. apple.com BIMI logos).
+  const prefixLen = Math.min(bytes.length, 256);
+  let prefix = '';
+  for (let i = 0; i < prefixLen; i += 1) {
+    prefix += String.fromCharCode(bytes[i] ?? 0);
+  }
+  return /<\?xml[^>]*encoding\s*=\s*["'](?:iso-?8859-1|latin-?1|windows-1252)["']/i.test(prefix);
+}
+
+function decodeSvgBytes(bytes: Uint8Array, rawContentType?: string | null): string {
+  if (isLatin1Declared(bytes, rawContentType)) {
+    return decodeLatin1Bytes(bytes);
+  }
+  return decodeUtf8Bytes(bytes);
 }
 
 function isSvgContentType(contentType: string): boolean {
@@ -268,21 +313,43 @@ export function evictAuthorizedImageCache(
   const target = resolveAuthorizedImageTarget(trimmed, instanceUrl);
   const exactUrl = target?.url ?? null;
   let removed = 0;
+  const evictedKeys = new Set<string>();
 
   for (const key of [...resolvedImageCache.keys()]) {
     if (matchesEvictionTarget(key, trimmed, exactUrl)) {
       resolvedImageCache.delete(key);
+      evictedKeys.add(key);
       removed += 1;
     }
   }
   for (const key of [...inFlightImageFetches.keys()]) {
     if (matchesEvictionTarget(key, trimmed, exactUrl)) {
       inFlightImageFetches.delete(key);
+      evictedKeys.add(key);
       removed += 1;
     }
   }
 
-  if (removed > 0) {
+  // Bump per-key / per-pathname eviction version so ONLY AuthorizedImage instances
+  // matching the evicted target re-fetch (unrelated failed avatars stay untouched).
+  let notified = false;
+  if (trimmed.startsWith('/')) {
+    const pathname = extractUrlPathname(trimmed);
+    if (pathname) {
+      evictedPathEpochs.set(pathname, (evictedPathEpochs.get(pathname) ?? 0) + 1);
+      notified = true;
+    }
+  } else {
+    if (exactUrl) {
+      evictedKeys.add(exactUrl);
+    }
+    for (const key of evictedKeys) {
+      evictedKeyEpochs.set(key, (evictedKeyEpochs.get(key) ?? 0) + 1);
+      notified = true;
+    }
+  }
+
+  if (removed > 0 || notified) {
     notifyCacheListeners();
   }
   return removed;
@@ -290,10 +357,17 @@ export function evictAuthorizedImageCache(
 
 /** Clears the in-memory authenticated image URI cache (called on sign-out / terminal wipe). */
 export function clearAuthorizedImageCache(): void {
-  const hadEntries = resolvedImageCache.size > 0 || inFlightImageFetches.size > 0;
+  const hadEntries =
+    resolvedImageCache.size > 0 ||
+    inFlightImageFetches.size > 0 ||
+    evictedKeyEpochs.size > 0 ||
+    evictedPathEpochs.size > 0;
   resolvedImageCache.clear();
   inFlightImageFetches.clear();
+  evictedKeyEpochs.clear();
+  evictedPathEpochs.clear();
   if (hadEntries) {
+    clearAllEpoch += 1;
     notifyCacheListeners();
   }
 }
@@ -369,7 +443,6 @@ export function useAuthorizedImageUri(options: UseAuthorizedImageUriOptions): {
 } {
   const coreRuntime = useOptionalCoreRuntime();
   const mobileRuntime = useOptionalMobileRuntime();
-  const epoch = useSyncExternalStore(subscribeCacheEpoch, getCacheEpoch, getCacheEpoch);
 
   const instanceUrl =
     options.instanceUrl !== undefined
@@ -396,6 +469,12 @@ export function useAuthorizedImageUri(options: UseAuthorizedImageUriOptions): {
   const target = useMemo(
     () => resolveAuthorizedImageTarget(options.uri, instanceUrl),
     [options.uri, instanceUrl],
+  );
+  const targetUrl = target?.url ?? null;
+  const epoch = useSyncExternalStore(
+    subscribeCacheEpoch,
+    () => getEvictionVersionForUrl(targetUrl),
+    () => 0,
   );
 
   const inlineSvgResult = useMemo(() => {
@@ -461,8 +540,9 @@ export function useAuthorizedImageUri(options: UseAuthorizedImageUriOptions): {
           if (!res.ok) {
             return null;
           }
+          const rawContentType = res.headers.get('content-type');
           const contentType =
-            res.headers.get('content-type')?.split(';')[0]?.trim().toLowerCase() || 'image/jpeg';
+            rawContentType?.split(';')[0]?.trim().toLowerCase() || 'image/jpeg';
           const buffer = await res.arrayBuffer();
           const bytes = new Uint8Array(buffer);
           if (bytes.byteLength === 0) {
@@ -473,7 +553,7 @@ export function useAuthorizedImageUri(options: UseAuthorizedImageUriOptions): {
             if (bytes.byteLength > MAX_SVG_BYTES) {
               return null;
             }
-            const rawXml = decodeUtf8Bytes(bytes);
+            const rawXml = decodeSvgBytes(bytes, rawContentType);
             const sanitized = sanitizeSvgXml(rawXml);
             if (!sanitized) {
               return null;

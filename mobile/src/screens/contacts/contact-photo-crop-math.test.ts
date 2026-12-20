@@ -8,6 +8,8 @@ import {
   computeBaseCoverSize,
   computeDoubleTapCropTransform,
   computeInteractivePhotoCropRect,
+  computePinchCropTransform,
+  normalizePositivePhotoDimension,
 } from './contact-photo-crop-math';
 
 describe('contact-photo-crop-math (#1111)', () => {
@@ -104,6 +106,50 @@ describe('contact-photo-crop-math (#1111)', () => {
       viewportSize: 300,
     });
     expect(reset).toEqual({ scale: 1, translateX: 0, translateY: 0 });
+  });
+
+  it('anchors pinch zoom around an off-center finger focal point so the image pixel stays under the fingers', () => {
+    // 1000x1000 photo in 300x300 viewport (center = 150, 150).
+    // Fingers pinch at (225, 100) -> offset from center = (+75, -50).
+    // Zooming from 1x to 2x should keep image point (+75, -50) right at viewport offset (+75, -50):
+    // vx = px * scale + tx => 75 = 75 * 2 + tx => tx = -75; -50 = -50 * 2 + ty => ty = +50.
+    const next = computePinchCropTransform({
+      startScale: 1,
+      startTranslateX: 0,
+      startTranslateY: 0,
+      gestureScale: 2,
+      focalX: 225,
+      focalY: 100,
+      imageWidth: 1000,
+      imageHeight: 1000,
+      viewportSize: 300,
+    });
+    expect(next).toEqual({ scale: 2, translateX: -75, translateY: 50 });
+
+    // Verify invariant: image point (75, -50) maps back to the exact focal offset (75, -50).
+    expect(75 * next.scale + next.translateX).toBe(75);
+    expect(-50 * next.scale + next.translateY).toBe(-50);
+
+    // Pinching near the far edge clamps cleanly without exposing empty margins.
+    const edgeZoom = computePinchCropTransform({
+      startScale: 1,
+      startTranslateX: 0,
+      startTranslateY: 0,
+      gestureScale: 2,
+      focalX: 300,
+      focalY: 300,
+      imageWidth: 1000,
+      imageHeight: 1000,
+      viewportSize: 300,
+    });
+    expect(edgeZoom).toEqual({ scale: 2, translateX: -150, translateY: -150 });
+  });
+
+  it('normalizes zero or missing photo dimensions safely instead of collapsing to 1x1', () => {
+    expect(normalizePositivePhotoDimension(0)).toBe(512);
+    expect(normalizePositivePhotoDimension(-10)).toBe(512);
+    expect(normalizePositivePhotoDimension(undefined)).toBe(512);
+    expect(normalizePositivePhotoDimension(1200)).toBe(1200);
   });
 
   it('computes exact <=512x512 square crop rectangles across center, edge pans, zoom, and small images', () => {

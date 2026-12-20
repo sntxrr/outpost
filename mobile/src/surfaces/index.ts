@@ -1,5 +1,7 @@
 export { HairlineDivider, type HairlineDividerProps } from './HairlineDivider';
 export {
+  AVATAR_SWATCHES_DARK,
+  AVATAR_SWATCHES_LIGHT,
   PersonAvatar,
   personAvatarHue,
   personAvatarInitials,

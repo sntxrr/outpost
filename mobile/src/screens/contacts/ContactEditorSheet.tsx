@@ -17,6 +17,7 @@ import {
 import React, { useCallback, useContext, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
+  Image,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -40,6 +41,7 @@ import {
   type PhotoManipulatorLike,
   type PickedContactPhotoAsset,
 } from './ContactPhotoCropModal';
+import { normalizePositivePhotoDimension } from './contact-photo-crop-math';
 
 import {
   CONTACT_ADDRESS_FIELD_LABELS,
@@ -107,6 +109,26 @@ export async function cropContactPhotoToSquareDataUri(
   };
 }
 
+function resolveImageSizeFallback(
+  uri: string,
+): Promise<{ readonly width: number; readonly height: number }> {
+  return new Promise((resolve) => {
+    if (typeof Image.getSize !== 'function') {
+      resolve({ width: 512, height: 512 });
+      return;
+    }
+    Image.getSize(
+      uri,
+      (w, h) =>
+        resolve({
+          width: normalizePositivePhotoDimension(w),
+          height: normalizePositivePhotoDimension(h),
+        }),
+      () => resolve({ width: 512, height: 512 }),
+    );
+  });
+}
+
 async function defaultPickPhotoAsset(): Promise<PickedContactPhotoAsset | null> {
   const result = await ImagePicker.launchImageLibraryAsync({
     mediaTypes: ['images'],
@@ -117,10 +139,23 @@ async function defaultPickPhotoAsset(): Promise<PickedContactPhotoAsset | null> 
     return null;
   }
   const asset = result.assets[0];
+  const hasValidDimensions =
+    typeof asset.width === 'number' &&
+    asset.width > 0 &&
+    typeof asset.height === 'number' &&
+    asset.height > 0;
+  if (hasValidDimensions) {
+    return {
+      uri: asset.uri,
+      width: asset.width,
+      height: asset.height,
+    };
+  }
+  const measured = await resolveImageSizeFallback(asset.uri);
   return {
     uri: asset.uri,
-    width: asset.width ?? 512,
-    height: asset.height ?? 512,
+    width: measured.width,
+    height: measured.height,
   };
 }
 

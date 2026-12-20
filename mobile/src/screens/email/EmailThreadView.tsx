@@ -1,5 +1,5 @@
 import type { OutpostApiClient } from '@outpost/api-client';
-import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { keepPreviousData, useQuery, useQueryClient } from '@tanstack/react-query';
 import * as Print from 'expo-print';
 import {
   Archive,
@@ -620,6 +620,7 @@ export function EmailThreadView({
     queryKey: MAIL_QUERY_KEYS.senderPhotos(threadPhotoKey),
     enabled: Boolean(apiClient) && !isOffline && threadPhotoKey.length > 0,
     staleTime: 30_000,
+    placeholderData: keepPreviousData,
     queryFn: async ({ signal }) => {
       if (!apiClient) {
         return new Map();

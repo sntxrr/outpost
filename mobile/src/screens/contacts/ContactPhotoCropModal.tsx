@@ -35,6 +35,8 @@ import {
   computeBaseCoverSize,
   computeDoubleTapCropTransform,
   computeInteractivePhotoCropRect,
+  computePinchCropTransform,
+  normalizePositivePhotoDimension,
   type CropTransformState,
 } from './contact-photo-crop-math';
 
@@ -97,9 +99,11 @@ export async function exportInteractiveContactPhotoCrop(
   viewportSize: number,
   manipulator: PhotoManipulatorLike = ImageManipulator,
 ): Promise<CroppedContactPhoto> {
+  const safeImageWidth = normalizePositivePhotoDimension(asset.width);
+  const safeImageHeight = normalizePositivePhotoDimension(asset.height);
   const plan = computeInteractivePhotoCropRect({
-    imageWidth: asset.width,
-    imageHeight: asset.height,
+    imageWidth: safeImageWidth,
+    imageHeight: safeImageHeight,
     viewportSize,
     scale: transform.scale,
     translateX: transform.translateX,
@@ -163,20 +167,24 @@ function ContactPhotoCropContent({
     [layout.windowWidth],
   );
 
-  const imageWidth = asset.width > 0 ? asset.width : 512;
-  const imageHeight = asset.height > 0 ? asset.height : 512;
+  const imageWidth = normalizePositivePhotoDimension(asset.width);
+  const imageHeight = normalizePositivePhotoDimension(asset.height);
 
   const baseSize = useMemo(
     () => computeBaseCoverSize(imageWidth, imageHeight, viewportSize),
     [imageHeight, imageWidth, viewportSize],
   );
 
+  // `targetScale` tracks the logical zoom target (unaffected by in-flight spring frames),
+  // while `prevPinchScale`, `prevPanX`, `prevPanY` track incremental deltas so simultaneous
+  // pinch + pan and 2->1 finger lifts never jump or double-count translation.
   const scale = useSharedValue(CONTACT_PHOTO_MIN_SCALE);
-  const savedScale = useSharedValue(CONTACT_PHOTO_MIN_SCALE);
+  const targetScale = useSharedValue(CONTACT_PHOTO_MIN_SCALE);
+  const prevPinchScale = useSharedValue(1);
   const translateX = useSharedValue(0);
-  const savedTranslateX = useSharedValue(0);
   const translateY = useSharedValue(0);
-  const savedTranslateY = useSharedValue(0);
+  const prevPanX = useSharedValue(0);
+  const prevPanY = useSharedValue(0);
 
   const [transform, setTransform] = useState<CropTransformState>({
     scale: CONTACT_PHOTO_MIN_SCALE,
@@ -209,21 +217,17 @@ function ContactPhotoCropContent({
         viewportSize,
       });
       writeSharedValue(scale, withSpring(clampedScale, CROP_SPRING_CONFIG));
-      writeSharedValue(savedScale, clampedScale);
+      writeSharedValue(targetScale, clampedScale);
       writeSharedValue(translateX, withSpring(clampedPan.translateX, CROP_SPRING_CONFIG));
-      writeSharedValue(savedTranslateX, clampedPan.translateX);
       writeSharedValue(translateY, withSpring(clampedPan.translateY, CROP_SPRING_CONFIG));
-      writeSharedValue(savedTranslateY, clampedPan.translateY);
       syncTransformToJs(clampedScale, clampedPan.translateX, clampedPan.translateY);
     },
     [
       imageHeight,
       imageWidth,
-      savedScale,
-      savedTranslateX,
-      savedTranslateY,
       scale,
       syncTransformToJs,
+      targetScale,
       translateX,
       translateY,
       viewportSize,
@@ -233,24 +237,39 @@ function ContactPhotoCropContent({
   const composedGesture = useMemo(() => {
     const pinchGesture = Gesture.Pinch()
       .withTestId('contact-photo-crop-pinch')
+      .onStart(() => {
+        'worklet';
+        writeSharedValue(prevPinchScale, 1);
+      })
       .onUpdate((event) => {
         'worklet';
-        const nextScale = clampCropScale(savedScale.value * event.scale);
-        const clamped = clampCropTranslation({
-          translateX: translateX.value,
-          translateY: translateY.value,
-          scale: nextScale,
+        const stepFactor =
+          prevPinchScale.value > 0 && Number.isFinite(event.scale) && event.scale > 0
+            ? event.scale / prevPinchScale.value
+            : 1;
+        if (Number.isFinite(event.scale) && event.scale > 0) {
+          writeSharedValue(prevPinchScale, event.scale);
+        }
+        const next = computePinchCropTransform({
+          startScale: targetScale.value,
+          startTranslateX: translateX.value,
+          startTranslateY: translateY.value,
+          gestureScale: stepFactor,
+          focalX: event.focalX,
+          focalY: event.focalY,
           imageWidth,
           imageHeight,
           viewportSize,
         });
-        writeSharedValue(scale, nextScale);
-        writeSharedValue(translateX, clamped.translateX);
-        writeSharedValue(translateY, clamped.translateY);
+        writeSharedValue(scale, next.scale);
+        writeSharedValue(targetScale, next.scale);
+        writeSharedValue(translateX, next.translateX);
+        writeSharedValue(translateY, next.translateY);
       })
       .onEnd(() => {
         'worklet';
-        const finalScale = clampCropScale(scale.value);
+        writeSharedValue(prevPinchScale, 1);
+        const finalScale = clampCropScale(targetScale.value);
         const clamped = clampCropTranslation({
           translateX: translateX.value,
           translateY: translateY.value,
@@ -260,24 +279,35 @@ function ContactPhotoCropContent({
           viewportSize,
         });
         writeSharedValue(scale, withSpring(finalScale, CROP_SPRING_CONFIG));
-        writeSharedValue(savedScale, finalScale);
+        writeSharedValue(targetScale, finalScale);
         writeSharedValue(translateX, withSpring(clamped.translateX, CROP_SPRING_CONFIG));
-        writeSharedValue(savedTranslateX, clamped.translateX);
         writeSharedValue(translateY, withSpring(clamped.translateY, CROP_SPRING_CONFIG));
-        writeSharedValue(savedTranslateY, clamped.translateY);
         scheduleOnRN(syncTransformToJs, finalScale, clamped.translateX, clamped.translateY);
+      })
+      .onFinalize(() => {
+        'worklet';
+        writeSharedValue(prevPinchScale, 1);
       });
 
     const panGesture = Gesture.Pan()
       .withTestId('contact-photo-crop-pan')
       .minPointers(1)
       .maxPointers(2)
+      .onStart(() => {
+        'worklet';
+        writeSharedValue(prevPanX, 0);
+        writeSharedValue(prevPanY, 0);
+      })
       .onUpdate((event) => {
         'worklet';
+        const dx = event.translationX - prevPanX.value;
+        const dy = event.translationY - prevPanY.value;
+        writeSharedValue(prevPanX, event.translationX);
+        writeSharedValue(prevPanY, event.translationY);
         const clamped = clampCropTranslation({
-          translateX: savedTranslateX.value + event.translationX,
-          translateY: savedTranslateY.value + event.translationY,
-          scale: scale.value,
+          translateX: translateX.value + dx,
+          translateY: translateY.value + dy,
+          scale: targetScale.value,
           imageWidth,
           imageHeight,
           viewportSize,
@@ -287,19 +317,24 @@ function ContactPhotoCropContent({
       })
       .onEnd(() => {
         'worklet';
+        writeSharedValue(prevPanX, 0);
+        writeSharedValue(prevPanY, 0);
         const clamped = clampCropTranslation({
           translateX: translateX.value,
           translateY: translateY.value,
-          scale: scale.value,
+          scale: targetScale.value,
           imageWidth,
           imageHeight,
           viewportSize,
         });
         writeSharedValue(translateX, withSpring(clamped.translateX, CROP_SPRING_CONFIG));
-        writeSharedValue(savedTranslateX, clamped.translateX);
         writeSharedValue(translateY, withSpring(clamped.translateY, CROP_SPRING_CONFIG));
-        writeSharedValue(savedTranslateY, clamped.translateY);
-        scheduleOnRN(syncTransformToJs, scale.value, clamped.translateX, clamped.translateY);
+        scheduleOnRN(syncTransformToJs, targetScale.value, clamped.translateX, clamped.translateY);
+      })
+      .onFinalize(() => {
+        'worklet';
+        writeSharedValue(prevPanX, 0);
+        writeSharedValue(prevPanY, 0);
       });
 
     const doubleTapGesture = Gesture.Tap()
@@ -311,7 +346,7 @@ function ContactPhotoCropContent({
           return;
         }
         const next = computeDoubleTapCropTransform({
-          currentScale: scale.value,
+          currentScale: targetScale.value,
           tapX: event.x,
           tapY: event.y,
           imageWidth,
@@ -319,11 +354,9 @@ function ContactPhotoCropContent({
           viewportSize,
         });
         writeSharedValue(scale, withSpring(next.scale, CROP_SPRING_CONFIG));
-        writeSharedValue(savedScale, next.scale);
+        writeSharedValue(targetScale, next.scale);
         writeSharedValue(translateX, withSpring(next.translateX, CROP_SPRING_CONFIG));
-        writeSharedValue(savedTranslateX, next.translateX);
         writeSharedValue(translateY, withSpring(next.translateY, CROP_SPRING_CONFIG));
-        writeSharedValue(savedTranslateY, next.translateY);
         scheduleOnRN(syncTransformToJs, next.scale, next.translateX, next.translateY);
       });
 
@@ -331,11 +364,12 @@ function ContactPhotoCropContent({
   }, [
     imageHeight,
     imageWidth,
-    savedScale,
-    savedTranslateX,
-    savedTranslateY,
+    prevPanX,
+    prevPanY,
+    prevPinchScale,
     scale,
     syncTransformToJs,
+    targetScale,
     translateX,
     translateY,
     viewportSize,
@@ -445,7 +479,6 @@ function ContactPhotoCropContent({
               {
                 width: viewportSize,
                 height: viewportSize,
-                borderColor: 'rgba(255, 255, 255, 0.25)',
               },
             ]}
           >
@@ -491,6 +524,9 @@ function ContactPhotoCropContent({
                 />
               </Svg>
             </View>
+
+            {/* 1px hairline border rendered as an overlay so inner crop viewport stays exact */}
+            <View pointerEvents="none" style={[StyleSheet.absoluteFill, styles.viewportBorder]} />
           </View>
         </GestureDetector>
 
@@ -653,7 +689,10 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
     backgroundColor: '#111827',
+  },
+  viewportBorder: {
     borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.25)',
   },
   helperCopy: {
     textAlign: 'center',

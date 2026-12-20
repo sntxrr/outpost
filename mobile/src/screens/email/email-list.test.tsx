@@ -447,6 +447,77 @@ describe('Wave 1 Email list domain logic (mail-queries)', () => {
     expect(merged.get('msg:msg_150')?.photo_url).toBe('/api/v1/mail/messages/msg_150/bimi-logo');
   });
 
+  it('preserves healthy sender-photo chunks on partial batch failure and retries addresses alone when a combined chunk returns 404', async () => {
+    const items = Array.from({ length: 220 }, (_, idx) => ({
+      from: { name: `User ${idx}`, address: `user${String(idx).padStart(3, '0')}@example.com` },
+      latestMessageId: `msg_${String(idx).padStart(3, '0')}`,
+    }));
+
+    const fakeClient = {
+      POST: jest.fn(
+        async (
+          _path: string,
+          init?: { body?: { addresses?: string[]; message_ids?: string[] } },
+        ) => {
+          const addresses = init?.body?.addresses ?? [];
+          const messageIds = init?.body?.message_ids ?? [];
+          // Batch 1 (000..099): succeeds cleanly
+          if (addresses.includes('user000@example.com')) {
+            const batchItems: SenderPhoto[] = [
+              {
+                email: 'user000@example.com',
+                contact_id: 'cnt_000',
+                photo_url: '/api/v1/contacts/cnt_000/photo',
+                source: 'contact',
+              },
+            ];
+            return {
+              data: { items: batchItems },
+              error: undefined,
+              response: new Response(JSON.stringify({ items: batchItems }), { status: 200 }),
+            };
+          }
+          // Batch 2 (100..199): network rejection -> must not wipe Batch 1 or Batch 3
+          if (addresses.includes('user100@example.com')) {
+            throw new Error('transient batch failure');
+          }
+          // Batch 3 (200..219): combined request hits 404 (deleted msg_id), retry addresses-only succeeds
+          if (addresses.includes('user200@example.com') && messageIds.length > 0) {
+            return {
+              data: undefined,
+              error: { title: 'Not found' },
+              response: new Response(JSON.stringify({ title: 'Not found' }), { status: 404 }),
+            };
+          }
+          if (addresses.includes('user200@example.com') && messageIds.length === 0) {
+            const batchItems: SenderPhoto[] = [
+              {
+                email: 'user200@example.com',
+                contact_id: 'cnt_200',
+                photo_url: '/api/v1/contacts/cnt_200/photo',
+                source: 'contact',
+              },
+            ];
+            return {
+              data: { items: batchItems },
+              error: undefined,
+              response: new Response(JSON.stringify({ items: batchItems }), { status: 200 }),
+            };
+          }
+          return {
+            data: { items: [] },
+            error: undefined,
+            response: new Response(JSON.stringify({ items: [] }), { status: 200 }),
+          };
+        },
+      ),
+    } as unknown as OutpostApiClient;
+
+    const merged = await lookupMailSenderPhotosBatch(fakeClient, items);
+    expect(merged.get('email:user000@example.com')?.photo_url).toBe('/api/v1/contacts/cnt_000/photo');
+    expect(merged.get('email:user200@example.com')?.photo_url).toBe('/api/v1/contacts/cnt_200/photo');
+  });
+
   it('invalidates ["mail", "sender-photos"] cache via invalidateMailSenderPhotos', async () => {
     const queryClient = new QueryClient();
     const invalidateSpy = jest.spyOn(queryClient, 'invalidateQueries');
@@ -1724,6 +1795,147 @@ describe('EmailScreen live integration (grouped vs flat, Pending Changes swipes,
       expect(bimiSvg.type).toBe('RNSVGSvgView');
     } finally {
       await view.unmount();
+    }
+  });
+
+  it('keeps existing Mail avatars visible via keepPreviousData while a refreshed sender-photos batch is still pending', async () => {
+    jest.spyOn(Dimensions, 'get').mockReturnValue({
+      width: 390,
+      height: 844,
+      scale: 3,
+      fontScale: 1,
+    });
+
+    const contactDataUri = 'data:image/png;base64,iVBORw==';
+    const conv1 = makeConversation({
+      id: 'thr_keep_1',
+      latest_message_id: 'msg_keep_1',
+      from: { name: 'Maya Lin', address: 'maya@example.com' },
+      subject: 'First thread',
+    });
+    const conv2 = makeConversation({
+      id: 'thr_keep_2',
+      latest_message_id: 'msg_keep_2',
+      from: { name: 'Ada Lovelace', address: 'ada@example.com' },
+      subject: 'Second thread',
+    });
+
+    let resolveSecondPhotoBatch: ((val: unknown) => void) | null = null;
+    let photoCalls = 0;
+
+    const apiClient = createMockMailApiClient({ grouping: true });
+    const baseGet = apiClient.GET as jest.Mock;
+    apiClient.GET = jest.fn((path: string, init?: { params?: { query?: { cursor?: string } } }) => {
+      if (path === '/api/v1/mail/conversations') {
+        const cursor = init?.params?.query?.cursor;
+        if (!cursor) {
+          return Promise.resolve({
+            data: { items: [conv1], has_more: true, next_cursor: 'cur_page_2', total_count: 2 },
+            error: undefined,
+            response: new Response(JSON.stringify({ items: [conv1] }), { status: 200 }),
+          });
+        }
+        return Promise.resolve({
+          data: { items: [conv2], has_more: false, next_cursor: null, total_count: 2 },
+          error: undefined,
+          response: new Response(JSON.stringify({ items: [conv2] }), { status: 200 }),
+        });
+      }
+      return baseGet(path, init);
+    }) as unknown as typeof apiClient.GET;
+
+    const basePost = apiClient.POST as jest.Mock;
+    apiClient.POST = jest.fn((path: string, init?: { body?: unknown }) => {
+      if (path === '/api/v1/mail/sender-photos') {
+        photoCalls += 1;
+        if (photoCalls === 1) {
+          const items: SenderPhoto[] = [
+            {
+              email: 'maya@example.com',
+              contact_id: 'cnt_maya',
+              photo_url: contactDataUri,
+              source: 'contact',
+            },
+          ];
+          return Promise.resolve({
+            data: { items },
+            error: undefined,
+            response: new Response(JSON.stringify({ items }), { status: 200 }),
+          });
+        }
+        // Hold second sender-photos batch pending while verifying existing avatar doesn't flash!
+        return new Promise((resolve) => {
+          resolveSecondPhotoBatch = resolve;
+        });
+      }
+      return basePost(path, init);
+    }) as unknown as typeof apiClient.POST;
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: 0 } },
+    });
+
+    const view = await render(
+      <QueryClientProvider client={queryClient}>
+        <SafeAreaProvider
+          initialMetrics={{
+            frame: { x: 0, y: 0, width: 390, height: 844 },
+            insets: { top: 0, right: 0, bottom: 0, left: 0 },
+          }}
+        >
+          <ThemeProvider initialMode="light">
+            <AppShell activeRoute="email" onNavigate={jest.fn()}>
+              <EmailScreen apiClient={apiClient} queryClient={queryClient} />
+            </AppShell>
+          </ThemeProvider>
+        </SafeAreaProvider>
+      </QueryClientProvider>,
+    );
+
+    try {
+      await waitFor(() => {
+        expect(screen.getByTestId('email-avatar-image-thr_keep_1').props.source).toEqual({
+          uri: contactDataUri,
+        });
+      });
+
+      // Load page 2 -> batch key changes and second sender-photos request is in flight.
+      const list = screen.getByTestId('email-section-list');
+      await act(async () => {
+        list.props.onEndReached?.();
+      });
+
+      await waitFor(() => {
+        expect(screen.getByTestId('email-row-thr_keep_2')).toBeTruthy();
+        expect(photoCalls).toBeGreaterThanOrEqual(2);
+      });
+
+      // Maya's avatar MUST remain rendered (no flash back to initials) while batch 2 is pending!
+      expect(screen.getByTestId('email-avatar-image-thr_keep_1').props.source).toEqual({
+        uri: contactDataUri,
+      });
+      expect(screen.queryByTestId('email-avatar-initials-thr_keep_1')).toBeNull();
+
+      // Settle pending promise cleanly before unmount
+      await act(async () => {
+        resolveSecondPhotoBatch?.({
+          data: {
+            items: [
+              {
+                email: 'maya@example.com',
+                contact_id: 'cnt_maya',
+                photo_url: contactDataUri,
+                source: 'contact',
+              },
+            ],
+          },
+          error: undefined,
+          response: new Response(JSON.stringify({ items: [] }), { status: 200 }),
+        });
+      });
+    } finally {
+      await view.unmount();
+      queryClient.clear();
     }
   });
 });

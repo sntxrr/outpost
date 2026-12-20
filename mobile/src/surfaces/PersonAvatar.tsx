@@ -11,7 +11,7 @@ export interface PersonAvatarSwatch {
   readonly fg: string;
 }
 
-const AVATAR_SWATCHES_LIGHT: readonly PersonAvatarSwatch[] = [
+export const AVATAR_SWATCHES_LIGHT: readonly PersonAvatarSwatch[] = [
   { bg: '#FDE8E8', fg: '#9B1C1C' },
   { bg: '#FEECDC', fg: '#9A3412' },
   { bg: '#FEF3C7', fg: '#92400E' },
@@ -26,7 +26,7 @@ const AVATAR_SWATCHES_LIGHT: readonly PersonAvatarSwatch[] = [
   { bg: '#FCE7F3', fg: '#9D174D' },
 ] as const;
 
-const AVATAR_SWATCHES_DARK: readonly PersonAvatarSwatch[] = [
+export const AVATAR_SWATCHES_DARK: readonly PersonAvatarSwatch[] = [
   { bg: '#451A1A', fg: '#FCA5A5' },
   { bg: '#431407', fg: '#FDBA74' },
   { bg: '#451A03', fg: '#FCD34D' },

@@ -1,5 +1,6 @@
 import type { OutpostApiClient } from '@outpost/api-client';
 import {
+  keepPreviousData,
   QueryClient,
   QueryClientContext,
   QueryClientProvider,
@@ -631,6 +632,7 @@ function EmailScreenInner({
     queryKey: MAIL_QUERY_KEYS.senderPhotos(senderPhotoBatchKey),
     enabled: Boolean(apiClient) && showAvatars && senderPhotoBatchKey.length > 0,
     staleTime: 30_000,
+    placeholderData: keepPreviousData,
     queryFn: async ({ signal }) => {
       if (!apiClient) {
         return new Map();
