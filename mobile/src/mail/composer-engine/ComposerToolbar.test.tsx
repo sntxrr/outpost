@@ -67,100 +67,168 @@ async function renderToolbar(overrides: Partial<ComposerToolbarProps> = {}) {
 }
 
 describe('ComposerToolbar (<KeyboardStickyView> formatting & image resize bar)', () => {
-  it('dispatches main bar formatting, H1-H4 picker, overflow tools, photo, attach, signature, and link actions without undo/redo', async () => {
+  it('renders a single-stage bar without the two-stage overflow menu, old heading picker, or undo/redo', async () => {
     const callbacks = await renderToolbar();
 
-    // Undo and Redo are intentionally omitted from the toolbar.
+    // Two-stage overflow (...), old H heading picker, and Undo/Redo are removed.
+    expect(screen.queryByTestId('composer-tool-more')).toBeNull();
+    expect(screen.queryByTestId('composer-more-menu')).toBeNull();
+    expect(screen.queryByTestId('composer-tool-heading')).toBeNull();
+    expect(screen.queryByTestId('composer-heading-picker')).toBeNull();
     expect(screen.queryByTestId('composer-tool-undo')).toBeNull();
     expect(screen.queryByTestId('composer-tool-redo')).toBeNull();
 
-    // Main bar controls (Bold, Italic, Bullet list, Photo, Signature directly on main bar)
+    // Main single-stage bar controls: Aa, Bold, Italic, Indent, Outdent, Link, Photo, Attach, Signature, Dismiss
+    expect(screen.getByTestId('composer-formatting-sticky-view')).toBeTruthy();
+    expect(screen.getByTestId('composer-tool-textStyle')).toBeTruthy();
+
     await fireEvent.press(screen.getByTestId('composer-tool-bold'));
     await fireEvent.press(screen.getByTestId('composer-tool-italic'));
-    await fireEvent.press(screen.getByTestId('composer-tool-bulletList'));
-
-    // Heading picker (H -> Normal, H1, H2, H3, H4)
-    expect(screen.queryByTestId('composer-heading-picker')).toBeNull();
-    await fireEvent.press(screen.getByTestId('composer-tool-heading'));
-    expect(screen.getByTestId('composer-heading-picker')).toBeTruthy();
-    await fireEvent.press(screen.getByTestId('composer-tool-heading1'));
-    expect(screen.queryByTestId('composer-heading-picker')).toBeNull();
-
-    await fireEvent.press(screen.getByTestId('composer-tool-heading'));
-    await fireEvent.press(screen.getByTestId('composer-tool-heading2'));
-    await fireEvent.press(screen.getByTestId('composer-tool-heading'));
-    await fireEvent.press(screen.getByTestId('composer-tool-heading3'));
-    await fireEvent.press(screen.getByTestId('composer-tool-heading'));
-    await fireEvent.press(screen.getByTestId('composer-tool-heading4'));
-    await fireEvent.press(screen.getByTestId('composer-tool-heading'));
-    await fireEvent.press(screen.getByTestId('composer-tool-paragraph'));
-
-    // Overflow (...) menu controls (Underline, Strike, Numbered, Indent, Outdent, Quote, Code, Attach)
-    for (const cmd of [
-      'underline',
-      'strike',
-      'orderedList',
-      'indent',
-      'outdent',
-      'blockquote',
-      'code',
-    ] as const) {
-      await fireEvent.press(screen.getByTestId('composer-tool-more'));
-      expect(screen.getByTestId('composer-more-menu')).toBeTruthy();
-      await fireEvent.press(screen.getByTestId(`composer-tool-${cmd}`));
-    }
+    await fireEvent.press(screen.getByTestId('composer-tool-indent'));
+    await fireEvent.press(screen.getByTestId('composer-tool-outdent'));
 
     expect(callbacks.onCommand.mock.calls.map(([cmd]) => cmd)).toEqual([
       'bold',
       'italic',
-      'bulletList',
-      'heading1',
-      'heading2',
-      'heading3',
-      'heading4',
-      'paragraph',
-      'underline',
-      'strike',
-      'orderedList',
       'indent',
       'outdent',
-      'blockquote',
-      'code',
     ]);
 
-    // Photo & Signature are directly on the main bar; Attach is inside the overflow menu.
+    // Photo, Attach, Signature, and Dismiss keyboard are all directly on the main bar.
     await fireEvent.press(screen.getByTestId('composer-tool-photo'));
-    await fireEvent.press(screen.getByTestId('composer-tool-signature'));
-    await fireEvent.press(screen.getByTestId('composer-tool-more'));
     await fireEvent.press(screen.getByTestId('composer-tool-attach'));
+    await fireEvent.press(screen.getByTestId('composer-tool-signature'));
     await fireEvent.press(screen.getByTestId('composer-tool-dismiss-keyboard'));
 
     expect(callbacks.onInsertPhoto).toHaveBeenCalledTimes(1);
     expect(callbacks.onAttach).toHaveBeenCalledTimes(1);
     expect(callbacks.onPickSignature).toHaveBeenCalledTimes(1);
     expect(callbacks.onDismissKeyboard).toHaveBeenCalledTimes(1);
+  });
 
-    // Link sheet applies URL
+  it('opens the unified Aa Text Style popup with Title, Heading, Subheading, Body, Bullets, Numbered, Quote, Underline, Strike, and Code', async () => {
+    const callbacks = await renderToolbar();
+
+    expect(screen.queryByTestId('composer-text-style-tray')).toBeNull();
+    expect(screen.getByTestId('composer-tool-textStyle').props.accessibilityState?.expanded).toBe(
+      false,
+    );
+
+    const styleChoices = [
+      { testID: 'composer-style-title', label: 'Title', command: 'heading1' },
+      { testID: 'composer-style-heading', label: 'Heading', command: 'heading2' },
+      { testID: 'composer-style-subheading', label: 'Subheading', command: 'heading3' },
+      { testID: 'composer-style-body', label: 'Body', command: 'paragraph' },
+      { testID: 'composer-style-bullets', label: 'Bullets', command: 'bulletList' },
+      { testID: 'composer-style-numbered', label: 'Numbered', command: 'orderedList' },
+      { testID: 'composer-style-quote', label: 'Quote', command: 'blockquote' },
+      { testID: 'composer-style-underline', label: 'Underline', command: 'underline' },
+      { testID: 'composer-style-strike', label: 'Strikethrough', command: 'strike' },
+      { testID: 'composer-style-code', label: 'Code', command: 'code' },
+    ] as const;
+
+    for (const choice of styleChoices) {
+      await fireEvent.press(screen.getByTestId('composer-tool-textStyle'));
+      expect(screen.getByTestId('composer-text-style-tray')).toBeTruthy();
+      expect(screen.getByTestId('composer-tool-textStyle').props.accessibilityState?.expanded).toBe(
+        true,
+      );
+
+      const btn = screen.getByTestId(choice.testID);
+      expect(btn.props.accessibilityLabel).toBe(choice.label);
+      await fireEvent.press(btn);
+
+      // Selecting any choice closes the Aa tray cleanly.
+      expect(screen.queryByTestId('composer-text-style-tray')).toBeNull();
+    }
+
+    expect(callbacks.onCommand.mock.calls.map(([cmd]) => cmd)).toEqual(
+      styleChoices.map((c) => c.command),
+    );
+  });
+
+  it('reflects active block and inline text styles in the Aa button and popup choices', async () => {
+    await renderToolbar({
+      toolbarState: {
+        ...INITIAL_COMPOSER_TOOLBAR_STATE,
+        headingLevel: 2,
+        underline: true,
+        strike: true,
+        code: true,
+      },
+    });
+
+    const aaButton = screen.getByTestId('composer-tool-textStyle');
+    expect(aaButton.props.accessibilityState?.selected).toBe(true);
+
+    await fireEvent.press(aaButton);
+    expect(screen.getByTestId('composer-style-heading').props.accessibilityState?.selected).toBe(
+      true,
+    );
+    expect(screen.getByTestId('composer-style-body').props.accessibilityState?.selected).toBe(
+      false,
+    );
+    expect(screen.getByTestId('composer-style-underline').props.accessibilityState?.selected).toBe(
+      true,
+    );
+    expect(screen.getByTestId('composer-style-strike').props.accessibilityState?.selected).toBe(
+      true,
+    );
+    expect(screen.getByTestId('composer-style-code').props.accessibilityState?.selected).toBe(true);
+  });
+
+  it('keeps Link URL tray and Aa Text Style tray mutually exclusive, applies URLs, and unsets active links', async () => {
+    const callbacks = await renderToolbar();
+
+    // Open Aa tray, then press Link -> Aa closes and Link tray opens
+    await fireEvent.press(screen.getByTestId('composer-tool-textStyle'));
+    expect(screen.getByTestId('composer-text-style-tray')).toBeTruthy();
+
+    await fireEvent.press(screen.getByTestId('composer-tool-link'));
+    expect(screen.queryByTestId('composer-text-style-tray')).toBeNull();
+    expect(screen.getByTestId('composer-link-tray')).toBeTruthy();
+
+    // Opening Aa closes Link tray
+    await fireEvent.press(screen.getByTestId('composer-tool-textStyle'));
+    expect(screen.queryByTestId('composer-link-tray')).toBeNull();
+    expect(screen.getByTestId('composer-text-style-tray')).toBeTruthy();
+
+    // Apply a URL via Link tray
     await fireEvent.press(screen.getByTestId('composer-tool-link'));
     await fireEvent.changeText(screen.getByTestId('composer-link-input'), 'outpost.example/docs');
     await fireEvent.press(screen.getByTestId('composer-link-apply'));
     expect(callbacks.onSetLink).toHaveBeenCalledWith('outpost.example/docs');
+    expect(screen.queryByTestId('composer-link-tray')).toBeNull();
+
+    // When cursor is already in a link, pressing Link dispatches unsetLink without opening the tray
+    const unsetCallbacks = await renderToolbar({
+      toolbarState: {
+        ...INITIAL_COMPOSER_TOOLBAR_STATE,
+        link: true,
+      },
+    });
+    await fireEvent.press(screen.getByTestId('composer-tool-link'));
+    expect(unsetCallbacks.onCommand).toHaveBeenCalledWith('unsetLink');
+    expect(screen.queryByTestId('composer-link-tray')).toBeNull();
   });
 
-  it('shows quick Indent/Outdent controls on the main bar while inside a list', async () => {
+  it('disables Indent and Outdent when the editor cannot indent or outdent', async () => {
     const callbacks = await renderToolbar({
       toolbarState: {
         ...INITIAL_COMPOSER_TOOLBAR_STATE,
-        bulletList: true,
-        canIndent: true,
-        canOutdent: true,
+        canIndent: false,
+        canOutdent: false,
       },
     });
 
-    await fireEvent.press(screen.getByTestId('composer-tool-quick-indent'));
-    await fireEvent.press(screen.getByTestId('composer-tool-quick-outdent'));
+    const indentBtn = screen.getByTestId('composer-tool-indent');
+    const outdentBtn = screen.getByTestId('composer-tool-outdent');
+    expect(indentBtn.props.accessibilityState?.disabled).toBe(true);
+    expect(outdentBtn.props.accessibilityState?.disabled).toBe(true);
 
-    expect(callbacks.onCommand.mock.calls.map(([cmd]) => cmd)).toEqual(['indent', 'outdent']);
+    await fireEvent.press(indentBtn);
+    await fireEvent.press(outdentBtn);
+    expect(callbacks.onCommand).not.toHaveBeenCalled();
   });
 
   it('shows contextual NodeSelection inline-image resize bar and disables presets wider than naturalWidth', async () => {
