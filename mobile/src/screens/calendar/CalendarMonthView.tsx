@@ -1,3 +1,4 @@
+import * as Haptics from 'expo-haptics';
 import { ArrowRight, Cake, Check, Lock, Repeat, X } from 'lucide-react-native';
 import React, { useCallback, useMemo, useState } from 'react';
 import {
@@ -8,8 +9,10 @@ import {
   Text,
   useWindowDimensions,
   View,
+  type LayoutChangeEvent,
   type ListRenderItemInfo,
 } from 'react-native';
+import { Gesture, GestureDetector } from 'react-native-gesture-handler';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import {
@@ -26,6 +29,11 @@ import {
   useTheme,
 } from '@/theme';
 
+import {
+  CALENDAR_LONG_PRESS_MIN_DURATION_MS,
+  canDragScheduleItem,
+  resolveMonthGridDropDate,
+} from './CalendarTouchGestures';
 import {
   buildMonthGridWeeks,
   formatDualEventTime,
@@ -52,8 +60,159 @@ export interface CalendarMonthViewProps {
   readonly onSelectTask?: (item: ProjectedTaskItem) => void;
   readonly onSelectBirthday?: (item: ProjectedBirthdayItem) => void;
   readonly onToggleTask?: (item: ProjectedTaskItem, nextDone: boolean) => void;
+  /** Called when a writable event chip is dragged day-to-day across Month cells (#1122). */
+  readonly onDropEventDay?: (item: ProjectedEventItem, targetDate: string, originDate: string) => void;
+  /** Called when a `Tasks calendar` chip is dragged to another Month cell to Snooze (#1122). */
+  readonly onDropTaskDay?: (item: ProjectedTaskItem, targetDate: string) => void;
+  /** Notifies parent (`CalendarScreen`) to lock horizontal period swipe while dragging. */
+  readonly onDragActiveChange?: (active: boolean) => void;
   readonly testID?: string;
 }
+
+interface ActiveMonthDrag {
+  readonly title: string;
+  readonly kind: 'event' | 'task';
+  readonly targetDate: string;
+}
+
+interface DraggableMonthGridChipProps {
+  readonly item: ProjectedScheduleItem;
+  readonly cellDate: string;
+  readonly weeks: readonly (readonly MonthDayCell[])[];
+  readonly cellWidth: number;
+  readonly cellHeight: number;
+  readonly onDropEventDay?: (item: ProjectedEventItem, targetDate: string, originDate: string) => void;
+  readonly onDropTaskDay?: (item: ProjectedTaskItem, targetDate: string) => void;
+  readonly onActiveDragChange: (drag: ActiveMonthDrag | null) => void;
+}
+
+const DraggableMonthGridChip = React.memo(function DraggableMonthGridChip({
+  item,
+  cellDate,
+  weeks,
+  cellWidth,
+  cellHeight,
+  onDropEventDay,
+  onDropTaskDay,
+  onActiveDragChange,
+}: DraggableMonthGridChipProps) {
+  const { theme } = useTheme();
+  const { colors, radii } = theme;
+  const chipColor = item.kind === 'task' && item.isOverdue ? colors.statusErr : item.color;
+  const isDoneTask = item.kind === 'task' && item.isCompletedToday;
+  const canDrag = canDragScheduleItem(item);
+
+  const dragGesture = useMemo(() => {
+    if (!canDrag) {
+      return null;
+    }
+    if (item.kind === 'event' && !onDropEventDay) {
+      return null;
+    }
+    if (item.kind === 'task' && !onDropTaskDay) {
+      return null;
+    }
+    if (item.kind === 'birthday') {
+      return null;
+    }
+    const testId =
+      item.kind === 'event'
+        ? `calendar-month-event-drag-${item.event.id}`
+        : `calendar-month-task-drag-${item.task.ref}`;
+    const dragKind = item.kind;
+    return Gesture.Pan()
+      .activateAfterLongPress(CALENDAR_LONG_PRESS_MIN_DURATION_MS)
+      .runOnJS(true)
+      .withTestId(testId)
+      .onStart(() => {
+        void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => undefined);
+        onActiveDragChange({ title: item.title, kind: dragKind, targetDate: cellDate });
+      })
+      .onUpdate((evt) => {
+        const targetDate = resolveMonthGridDropDate({
+          weeks,
+          originDate: cellDate,
+          translationX: evt.translationX,
+          translationY: evt.translationY,
+          cellWidth,
+          cellHeight,
+        });
+        onActiveDragChange({ title: item.title, kind: dragKind, targetDate });
+      })
+      .onEnd((evt, success) => {
+        onActiveDragChange(null);
+        if (!success) return;
+        const targetDate = resolveMonthGridDropDate({
+          weeks,
+          originDate: cellDate,
+          translationX: evt.translationX,
+          translationY: evt.translationY,
+          cellWidth,
+          cellHeight,
+        });
+        if (targetDate !== cellDate) {
+          if (item.kind === 'event') {
+            onDropEventDay?.(item, targetDate, cellDate);
+          } else if (item.kind === 'task') {
+            onDropTaskDay?.(item, targetDate);
+          }
+        }
+      })
+      .onFinalize(() => {
+        onActiveDragChange(null);
+      });
+  }, [
+    canDrag,
+    cellDate,
+    cellHeight,
+    cellWidth,
+    item,
+    onActiveDragChange,
+    onDropEventDay,
+    onDropTaskDay,
+    weeks,
+  ]);
+
+  const chip = (
+    <View
+      testID={
+        item.kind === 'task'
+          ? `calendar-month-task-chip-${item.task.ref}`
+          : item.kind === 'event'
+            ? `calendar-month-event-chip-${item.event.id}`
+            : undefined
+      }
+      style={[
+        styles.eventChip,
+        {
+          backgroundColor: chipColor,
+          borderRadius: radii.xs,
+          opacity: isDoneTask ? 0.55 : 1,
+          height: item.kind === 'task' ? item.fixedChipHeight : 18,
+        },
+      ]}
+    >
+      <Text
+        numberOfLines={1}
+        ellipsizeMode="tail"
+        style={[
+          styles.eventChipText,
+          {
+            color: colors.accentFg,
+            textDecorationLine: isDoneTask ? 'line-through' : 'none',
+          },
+        ]}
+      >
+        {item.title}
+      </Text>
+    </View>
+  );
+
+  if (dragGesture) {
+    return <GestureDetector gesture={dragGesture}>{chip}</GestureDetector>;
+  }
+  return chip;
+});
 
 function CalendarMonthViewInner({
   anchorDate,
@@ -68,6 +227,9 @@ function CalendarMonthViewInner({
   onSelectTask,
   onSelectBirthday,
   onToggleTask,
+  onDropEventDay,
+  onDropTaskDay,
+  onDragActiveChange,
   testID = 'calendar-month-view',
 }: CalendarMonthViewProps) {
   const layout = useResponsiveLayout();
@@ -83,6 +245,26 @@ function CalendarMonthViewInner({
   const maxSlots = layout.isCompactLandscape ? 2 : 3;
 
   const [selectedDay, setSelectedDay] = useState<string | null>(null);
+  const [activeDrag, setActiveDrag] = useState<ActiveMonthDrag | null>(null);
+  const [gridSize, setGridSize] = useState<{ readonly width: number; readonly height: number }>({
+    width: 0,
+    height: 0,
+  });
+
+  const handleActiveDragChange = useCallback(
+    (next: ActiveMonthDrag | null) => {
+      setActiveDrag(next);
+      onDragActiveChange?.(next !== null);
+    },
+    [onDragActiveChange],
+  );
+
+  const handleGridLayout = useCallback((event: LayoutChangeEvent) => {
+    const { width, height } = event.nativeEvent.layout;
+    if (width > 0 && height > 0) {
+      setGridSize({ width, height });
+    }
+  }, []);
 
   const weekdays = useMemo(() => getOrderedWeekdays(weekStart), [weekStart]);
 
@@ -389,8 +571,28 @@ function CalendarMonthViewInner({
         ))}
       </View>
 
+      {/* Drag target banner during day-to-day Month drag (#1122) */}
+      {activeDrag ? (
+        <View
+          testID="calendar-month-drag-banner"
+          style={[
+            styles.dragBanner,
+            {
+              backgroundColor: colors.selectionBg,
+              borderBottomColor: colors.accent,
+              paddingHorizontal: metrics.contentPaddingHorizontal,
+            },
+          ]}
+        >
+          <Text numberOfLines={1} style={[typography.caption, { color: colors.accentText, fontWeight: '600' }]}>
+            {activeDrag.kind === 'task' ? 'Snooze' : 'Move'} “{activeDrag.title}” to{' '}
+            {formatWallDate(activeDrag.targetDate, dateTimePrefs, 'medium') || activeDrag.targetDate}
+          </Text>
+        </View>
+      ) : null}
+
       {/* Full-screen week rows */}
-      <View style={styles.gridBody}>
+      <View testID="calendar-month-grid-body" onLayout={handleGridLayout} style={styles.gridBody}>
         {weeks.map((week, weekIdx) => (
           <View
             key={week[0]?.date ?? `week-${weekIdx}`}
@@ -404,6 +606,10 @@ function CalendarMonthViewInner({
           >
             {week.map((cell, dayIdx) => {
               const isSelected = selectedDay === cell.date;
+              const isDropTarget = activeDrag?.targetDate === cell.date;
+              const cellWidth = gridSize.width > 0 ? gridSize.width / 7 : Math.max(48, layout.windowWidth / 7);
+              const cellHeight =
+                gridSize.height > 0 && weeks.length > 0 ? gridSize.height / weeks.length : 84;
               const eventSummary =
                 cell.items.length === 0
                   ? 'No events'
@@ -424,15 +630,16 @@ function CalendarMonthViewInner({
                     {
                       borderRightColor: colors.borderHairline,
                       borderRightWidth: dayIdx === 6 ? 0 : 1,
-                      backgroundColor: isSelected
-                        ? colors.selectionBg
-                        : pressed
-                          ? colors.bgHover
-                          : cell.isCurrentMonth
-                            ? isCard
-                              ? colors.bgElevated
-                              : colors.bgCanvas
-                            : colors.bgSubtle,
+                      backgroundColor:
+                        isSelected || isDropTarget
+                          ? colors.selectionBg
+                          : pressed
+                            ? colors.bgHover
+                            : cell.isCurrentMonth
+                              ? isCard
+                                ? colors.bgElevated
+                                : colors.bgCanvas
+                              : colors.bgSubtle,
                     },
                   ]}
                 >
@@ -500,50 +707,19 @@ function CalendarMonthViewInner({
                     ) : null
                   ) : (
                     <View style={styles.chipsContainer}>
-                      {cell.visibleItems.map((item) => {
-                        const chipColor =
-                          item.kind === 'task' && item.isOverdue
-                            ? colors.statusErr
-                            : item.color;
-                        const isDoneTask =
-                          item.kind === 'task' && item.isCompletedToday;
-                        return (
-                          <View
-                            key={item.key}
-                            testID={
-                              item.kind === 'task'
-                                ? `calendar-month-task-chip-${item.task.ref}`
-                                : undefined
-                            }
-                            style={[
-                              styles.eventChip,
-                              {
-                                backgroundColor: chipColor,
-                                borderRadius: radii.xs,
-                                opacity: isDoneTask ? 0.55 : 1,
-                                height:
-                                  item.kind === 'task'
-                                    ? item.fixedChipHeight
-                                    : 18,
-                              },
-                            ]}
-                          >
-                            <Text
-                              numberOfLines={1}
-                              ellipsizeMode="tail"
-                              style={[
-                                styles.eventChipText,
-                                {
-                                  color: colors.accentFg,
-                                  textDecorationLine: isDoneTask ? 'line-through' : 'none',
-                                },
-                              ]}
-                            >
-                              {item.title}
-                            </Text>
-                          </View>
-                        );
-                      })}
+                      {cell.visibleItems.map((item) => (
+                        <DraggableMonthGridChip
+                          key={item.key}
+                          item={item}
+                          cellDate={cell.date}
+                          weeks={weeks}
+                          cellWidth={cellWidth}
+                          cellHeight={cellHeight}
+                          onDropEventDay={onDropEventDay}
+                          onDropTaskDay={onDropTaskDay}
+                          onActiveDragChange={handleActiveDragChange}
+                        />
+                      ))}
                       {cell.overflowCount > 0 ? (
                         <Text
                           testID={`calendar-month-more-${cell.date}`}
@@ -706,6 +882,10 @@ const styles = StyleSheet.create({
   weekdayLabel: {
     fontWeight: '600',
     letterSpacing: 0.3,
+  },
+  dragBanner: {
+    paddingVertical: 6,
+    borderBottomWidth: 1,
   },
   gridBody: {
     flex: 1,

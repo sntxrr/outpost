@@ -1,13 +1,17 @@
+import * as Haptics from 'expo-haptics';
 import { Cake, Check, Lock, Repeat } from 'lucide-react-native';
-import React, { useMemo, useRef } from 'react';
+import React, { useCallback, useMemo, useRef, useState } from 'react';
 import {
   Pressable,
   ScrollView,
   StyleSheet,
   Text,
   View,
+  type GestureResponderEvent,
+  type LayoutChangeEvent,
   type RefreshControlProps,
 } from 'react-native';
+import { Gesture, GestureDetector } from 'react-native-gesture-handler';
 
 import {
   formatWallTime,
@@ -20,6 +24,15 @@ import { useResponsiveLayout } from '@/layout';
 import { surfaceMetrics as allSurfaceMetrics, useTheme } from '@/theme';
 
 import {
+  CALENDAR_LONG_PRESS_MIN_DURATION_MS,
+  canDragScheduleItem,
+  canResizeScheduleItem,
+  computeTimedEventDragTarget,
+  computeTimedEventResizeTarget,
+  resolveLongPressCreateSlot,
+  resolveTimedEventDurationMinutes,
+} from './CalendarTouchGestures';
+import {
   TASK_CHIP_FIXED_HEIGHT,
   formatDualHourRow,
   isAllDayStripItem,
@@ -30,6 +43,7 @@ import {
   type ProjectedEventItem,
   type ProjectedScheduleItem,
   type ProjectedTaskItem,
+  type TimedGridBlock,
 } from './calendar-projection';
 
 /** Vertical height (in pt) of one hour row in the Day / Week / Work week time grid. */
@@ -52,6 +66,28 @@ export interface TimeGridDragPreview {
   readonly endMinutes: number;
   readonly title: string;
   readonly color: string;
+}
+
+export interface TimeGridEventDropPayload {
+  readonly item: ProjectedEventItem;
+  readonly targetDate: string;
+  readonly startMinutes?: number;
+  readonly endMinutes?: number;
+  readonly isAllDayDrop?: boolean;
+}
+
+export interface TimeGridEventResizePayload {
+  readonly item: ProjectedEventItem;
+  readonly date: string;
+  readonly startMinutes: number;
+  readonly endMinutes: number;
+}
+
+export interface TimeGridTaskDropPayload {
+  readonly item: ProjectedTaskItem;
+  readonly targetDate: string;
+  readonly startMinutes?: number | null;
+  readonly clearDueTime?: boolean;
 }
 
 export interface CalendarTimeGridProps {
@@ -79,10 +115,689 @@ export interface CalendarTimeGridProps {
   readonly onResizeEventStart?: (item: ProjectedEventItem) => void;
   /** Touch-editing seam (#1122): long-pressing a `Tasks calendar` item to drag/snooze it. */
   readonly onLongPressTask?: (item: ProjectedTaskItem) => void;
+  /** Called when an event drag completes on a new day/time slot (#1122). */
+  readonly onDropEvent?: (payload: TimeGridEventDropPayload) => void;
+  /** Called when a bottom-edge resize drag completes on a new end time (#1122). */
+  readonly onResizeEventEnd?: (payload: TimeGridEventResizePayload) => void;
+  /** Called when a `Tasks calendar` chip drag completes to Snooze it (#1122). */
+  readonly onDropTask?: (payload: TimeGridTaskDropPayload) => void;
+  /** Notifies parent (`CalendarScreen`) to lock horizontal period swipe while dragging/resizing. */
+  readonly onDragActiveChange?: (active: boolean) => void;
   /** Optional ghost preview block rendered while dragging or creating an event (#1122). */
   readonly activeDragPreview?: TimeGridDragPreview | null;
   readonly testID?: string;
 }
+
+function triggerDragHaptic(): void {
+  void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => undefined);
+}
+
+interface DraggableTimedEventBlockProps {
+  readonly block: TimedGridBlock;
+  readonly eventItem: ProjectedEventItem;
+  readonly day: string;
+  readonly dayIndex: number;
+  readonly days: readonly string[];
+  readonly columnWidth: number;
+  readonly displayTimeZone: string;
+  readonly dateTimePrefs: Partial<CalendarDateTimePreferences>;
+  readonly isSelected: boolean;
+  readonly blockRadius: number;
+  readonly blockFillBg: string;
+  readonly onSelectEvent?: (item: ProjectedEventItem) => void;
+  readonly onLongPressEvent?: (item: ProjectedEventItem) => void;
+  readonly onResizeEventStart?: (item: ProjectedEventItem) => void;
+  readonly onDropEvent?: (payload: TimeGridEventDropPayload) => void;
+  readonly onResizeEventEnd?: (payload: TimeGridEventResizePayload) => void;
+  readonly onPreviewChange: (preview: TimeGridDragPreview | null) => void;
+  readonly onActiveDragChange: (active: boolean) => void;
+}
+
+const DraggableTimedEventBlock = React.memo(function DraggableTimedEventBlock({
+  block,
+  eventItem,
+  day,
+  dayIndex,
+  days,
+  columnWidth,
+  displayTimeZone,
+  dateTimePrefs,
+  isSelected,
+  blockRadius,
+  blockFillBg,
+  onSelectEvent,
+  onLongPressEvent,
+  onResizeEventStart,
+  onDropEvent,
+  onResizeEventEnd,
+  onPreviewChange,
+  onActiveDragChange,
+}: DraggableTimedEventBlockProps) {
+  const { theme } = useTheme();
+  const { colors, typography } = theme;
+  const canDrag = canDragScheduleItem(eventItem);
+  const canResize = canResizeScheduleItem(eventItem);
+  const durationMinutes = useMemo(
+    () => resolveTimedEventDurationMinutes(eventItem, displayTimeZone),
+    [displayTimeZone, eventItem],
+  );
+
+  const dragGesture = useMemo(() => {
+    if (!canDrag || !onDropEvent) {
+      return null;
+    }
+    return Gesture.Pan()
+      .activateAfterLongPress(CALENDAR_LONG_PRESS_MIN_DURATION_MS)
+      .runOnJS(true)
+      .withTestId(`calendar-grid-event-drag-${eventItem.event.id}`)
+      .onStart(() => {
+        triggerDragHaptic();
+        onActiveDragChange(true);
+        onLongPressEvent?.(eventItem);
+        onPreviewChange({
+          date: day,
+          startMinutes: block.startMinutes,
+          endMinutes: Math.min(24 * 60, block.startMinutes + durationMinutes),
+          title: eventItem.title,
+          color: eventItem.color,
+        });
+      })
+      .onUpdate((evt) => {
+        const target = computeTimedEventDragTarget({
+          days,
+          originDayIndex: dayIndex,
+          originStartMinutes: block.startMinutes,
+          durationMinutes,
+          translationX: evt.translationX,
+          translationY: evt.translationY,
+          columnWidth,
+          hourHeight: HOUR_HEIGHT_PT,
+        });
+        onPreviewChange({
+          date: target.date,
+          startMinutes: target.startMinutes,
+          endMinutes: target.endMinutes,
+          title: eventItem.title,
+          color: eventItem.color,
+        });
+      })
+      .onEnd((evt, success) => {
+        onPreviewChange(null);
+        onActiveDragChange(false);
+        if (!success) {
+          return;
+        }
+        const target = computeTimedEventDragTarget({
+          days,
+          originDayIndex: dayIndex,
+          originStartMinutes: block.startMinutes,
+          durationMinutes,
+          translationX: evt.translationX,
+          translationY: evt.translationY,
+          columnWidth,
+          hourHeight: HOUR_HEIGHT_PT,
+        });
+        if (target.changed) {
+          onDropEvent({
+            item: eventItem,
+            targetDate: target.date,
+            startMinutes: target.startMinutes,
+            endMinutes: target.endMinutes,
+          });
+        }
+      })
+      .onFinalize(() => {
+        onPreviewChange(null);
+        onActiveDragChange(false);
+      });
+  }, [
+    block.startMinutes,
+    canDrag,
+    columnWidth,
+    day,
+    dayIndex,
+    days,
+    durationMinutes,
+    eventItem,
+    onActiveDragChange,
+    onDropEvent,
+    onLongPressEvent,
+    onPreviewChange,
+  ]);
+
+  const resizeGesture = useMemo(() => {
+    if (!canResize || !onResizeEventEnd) {
+      return null;
+    }
+    return Gesture.Pan()
+      .activeOffsetY([-4, 4])
+      .runOnJS(true)
+      .withTestId(`calendar-grid-resize-drag-${eventItem.event.id}`)
+      .onStart(() => {
+        triggerDragHaptic();
+        onActiveDragChange(true);
+        onResizeEventStart?.(eventItem);
+        onPreviewChange({
+          date: day,
+          startMinutes: block.startMinutes,
+          endMinutes: block.endMinutes,
+          title: eventItem.title,
+          color: eventItem.color,
+        });
+      })
+      .onUpdate((evt) => {
+        const target = computeTimedEventResizeTarget({
+          date: day,
+          startMinutes: block.startMinutes,
+          originalEndMinutes: block.endMinutes,
+          translationY: evt.translationY,
+          hourHeight: HOUR_HEIGHT_PT,
+        });
+        onPreviewChange({
+          date: day,
+          startMinutes: target.startMinutes,
+          endMinutes: target.endMinutes,
+          title: eventItem.title,
+          color: eventItem.color,
+        });
+      })
+      .onEnd((evt, success) => {
+        onPreviewChange(null);
+        onActiveDragChange(false);
+        if (!success) {
+          return;
+        }
+        const target = computeTimedEventResizeTarget({
+          date: day,
+          startMinutes: block.startMinutes,
+          originalEndMinutes: block.endMinutes,
+          translationY: evt.translationY,
+          hourHeight: HOUR_HEIGHT_PT,
+        });
+        if (target.changed) {
+          onResizeEventEnd({
+            item: eventItem,
+            date: day,
+            startMinutes: target.startMinutes,
+            endMinutes: target.endMinutes,
+          });
+        }
+      })
+      .onFinalize(() => {
+        onPreviewChange(null);
+        onActiveDragChange(false);
+      });
+  }, [
+    block.endMinutes,
+    block.startMinutes,
+    canResize,
+    day,
+    eventItem,
+    onActiveDragChange,
+    onPreviewChange,
+    onResizeEventEnd,
+    onResizeEventStart,
+  ]);
+
+  const top = (block.startMinutes / 60) * HOUR_HEIGHT_PT;
+  const durationHeight = ((block.endMinutes - block.startMinutes) / 60) * HOUR_HEIGHT_PT;
+  const widthPct = `${(100 / block.columnCount).toFixed(4).replace(/\.?0+$/, '')}%` as `${number}%`;
+  const leftPct = `${((block.column * 100) / block.columnCount).toFixed(4).replace(/\.?0+$/, '')}%` as `${number}%`;
+  const startLabel = formatWallTime(eventItem.start, dateTimePrefs);
+  const remainingHeight = Math.max(15, 24 * HOUR_HEIGHT_PT - top);
+  const blockHeight = Math.min(remainingHeight, Math.max(26, durationHeight));
+  const showTimeLine = blockHeight >= 42;
+
+  const resizeHandleNode =
+    canResize && (onResizeEventStart || onResizeEventEnd) ? (
+      <Pressable
+        testID={`calendar-grid-resize-${eventItem.event.id}`}
+        onPressIn={(e) => {
+          e?.stopPropagation?.();
+          onResizeEventStart?.(eventItem);
+        }}
+        hitSlop={6}
+        accessibilityLabel={`Resize ${eventItem.title}`}
+        style={styles.resizeHandle}
+      >
+        <View style={[styles.resizeHandlePill, { backgroundColor: eventItem.color }]} />
+      </Pressable>
+    ) : null;
+
+  const content = (
+    <Pressable
+      testID={`calendar-grid-event-${eventItem.event.id}`}
+      delayLongPress={CALENDAR_LONG_PRESS_MIN_DURATION_MS}
+      onPress={() => onSelectEvent?.(eventItem)}
+      onLongPress={canDrag && onLongPressEvent ? () => onLongPressEvent(eventItem) : undefined}
+      accessibilityRole="button"
+      accessibilityLabel={`${eventItem.title}, ${startLabel}, ${eventItem.calendarName}`}
+      style={({ pressed }) => [
+        styles.timedBlock,
+        {
+          top,
+          height: blockHeight,
+          left: leftPct,
+          width: widthPct,
+          borderRadius: blockRadius,
+          backgroundColor: pressed ? colors.bgHover : blockFillBg,
+          borderColor: isSelected ? colors.accent : colors.borderHairline,
+          borderWidth: isSelected ? 1.5 : 1,
+          borderLeftWidth: 3.5,
+          borderLeftColor: eventItem.color,
+        },
+      ]}
+    >
+      <View style={styles.timedBlockHeader}>
+        <Text
+          numberOfLines={showTimeLine ? 2 : 1}
+          style={[typography.caption, styles.timedBlockTitle, { color: colors.textPrimary }]}
+        >
+          {eventItem.title}
+        </Text>
+        {eventItem.recurring ? <Repeat size={10} color={colors.textMuted} strokeWidth={2} /> : null}
+        {eventItem.readOnly ? <Lock size={10} color={colors.textMuted} strokeWidth={2} /> : null}
+      </View>
+      {showTimeLine ? (
+        <Text numberOfLines={1} style={[styles.timedBlockTime, { color: colors.textSecondary }]}>
+          {startLabel}
+        </Text>
+      ) : null}
+
+      {resizeHandleNode && resizeGesture ? (
+        <GestureDetector gesture={resizeGesture}>{resizeHandleNode}</GestureDetector>
+      ) : (
+        resizeHandleNode
+      )}
+    </Pressable>
+  );
+
+  if (dragGesture) {
+    return <GestureDetector gesture={dragGesture}>{content}</GestureDetector>;
+  }
+  return content;
+});
+
+interface DraggableTimeGridTaskChipProps {
+  readonly taskItem: ProjectedTaskItem;
+  readonly variant: 'all-day' | 'timed';
+  readonly block?: TimedGridBlock;
+  readonly day: string;
+  readonly dayIndex: number;
+  readonly days: readonly string[];
+  readonly columnWidth: number;
+  readonly isSelected: boolean;
+  readonly canTickTasks: boolean;
+  readonly taskPending: boolean;
+  readonly blockRadius: number;
+  readonly blockFillBg: string;
+  readonly onSelectTask?: (item: ProjectedTaskItem) => void;
+  readonly onToggleTask?: (item: ProjectedTaskItem, nextDone: boolean) => void;
+  readonly onLongPressTask?: (item: ProjectedTaskItem) => void;
+  readonly onDropTask?: (payload: TimeGridTaskDropPayload) => void;
+  readonly onPreviewChange: (preview: TimeGridDragPreview | null) => void;
+  readonly onActiveDragChange: (active: boolean) => void;
+}
+
+const DraggableTimeGridTaskChip = React.memo(function DraggableTimeGridTaskChip({
+  taskItem,
+  variant,
+  block,
+  day,
+  dayIndex,
+  days,
+  columnWidth,
+  isSelected,
+  canTickTasks,
+  taskPending,
+  blockRadius,
+  blockFillBg,
+  onSelectTask,
+  onToggleTask,
+  onLongPressTask,
+  onDropTask,
+  onPreviewChange,
+  onActiveDragChange,
+}: DraggableTimeGridTaskChipProps) {
+  const { theme } = useTheme();
+  const { colors, radii, typography } = theme;
+  const canDrag = canDragScheduleItem(taskItem);
+  const taskColor = taskItem.isOverdue ? colors.statusErr : taskItem.color;
+  const originStartMinutes = variant === 'timed' && block ? block.startMinutes : 9 * 60;
+
+  const dragGesture = useMemo(() => {
+    if (!canDrag || !onDropTask) {
+      return null;
+    }
+    return Gesture.Pan()
+      .activateAfterLongPress(CALENDAR_LONG_PRESS_MIN_DURATION_MS)
+      .runOnJS(true)
+      .withTestId(`calendar-grid-task-drag-${taskItem.task.ref}`)
+      .onStart(() => {
+        triggerDragHaptic();
+        onActiveDragChange(true);
+        onLongPressTask?.(taskItem);
+        if (variant === 'timed') {
+          onPreviewChange({
+            date: day,
+            startMinutes: originStartMinutes,
+            endMinutes: Math.min(24 * 60, originStartMinutes + 30),
+            title: taskItem.title,
+            color: taskColor,
+          });
+        }
+      })
+      .onUpdate((evt) => {
+        if (variant === 'timed' || evt.translationY >= 24) {
+          const baseMinutes = variant === 'timed' ? originStartMinutes : 0;
+          const target = computeTimedEventDragTarget({
+            days,
+            originDayIndex: dayIndex,
+            originStartMinutes: baseMinutes,
+            durationMinutes: 30,
+            translationX: evt.translationX,
+            translationY: evt.translationY,
+            columnWidth,
+            hourHeight: HOUR_HEIGHT_PT,
+          });
+          onPreviewChange({
+            date: target.date,
+            startMinutes: target.startMinutes,
+            endMinutes: target.endMinutes,
+            title: taskItem.title,
+            color: taskColor,
+          });
+        } else {
+          onPreviewChange(null);
+        }
+      })
+      .onEnd((evt, success) => {
+        onPreviewChange(null);
+        onActiveDragChange(false);
+        if (!success) {
+          return;
+        }
+        if (variant === 'all-day' && evt.translationY < 24) {
+          const dayOffset =
+            days.length > 1 && columnWidth > 0 ? Math.round(evt.translationX / columnWidth) : 0;
+          const targetIdx = Math.max(0, Math.min(days.length - 1, dayIndex + dayOffset));
+          const targetDate = days[targetIdx] ?? day;
+          if (targetDate !== day) {
+            onDropTask({
+              item: taskItem,
+              targetDate,
+            });
+          }
+          return;
+        }
+        const baseMinutes = variant === 'timed' ? originStartMinutes : 0;
+        const target = computeTimedEventDragTarget({
+          days,
+          originDayIndex: dayIndex,
+          originStartMinutes: baseMinutes,
+          durationMinutes: 30,
+          translationX: evt.translationX,
+          translationY: evt.translationY,
+          columnWidth,
+          hourHeight: HOUR_HEIGHT_PT,
+        });
+        if (target.changed || variant === 'all-day') {
+          onDropTask({
+            item: taskItem,
+            targetDate: target.date,
+            startMinutes: target.startMinutes,
+          });
+        }
+      })
+      .onFinalize(() => {
+        onPreviewChange(null);
+        onActiveDragChange(false);
+      });
+  }, [
+    canDrag,
+    columnWidth,
+    day,
+    dayIndex,
+    days,
+    onActiveDragChange,
+    onDropTask,
+    onLongPressTask,
+    onPreviewChange,
+    originStartMinutes,
+    taskColor,
+    taskItem,
+    variant,
+  ]);
+
+  const checkboxNode = canTickTasks ? (
+    <Pressable
+      testID={`calendar-grid-task-check-${taskItem.task.ref}`}
+      disabled={taskPending}
+      onPress={() => onToggleTask?.(taskItem, !taskItem.isCompletedToday)}
+      hitSlop={6}
+      accessibilityRole="checkbox"
+      accessibilityState={{ checked: taskItem.isCompletedToday, disabled: taskPending }}
+      accessibilityLabel={
+        taskItem.isCompletedToday
+          ? `Mark ${taskItem.title} not done`
+          : `Complete ${taskItem.title}`
+      }
+      style={[
+        styles.taskCheckbox,
+        {
+          borderColor: taskItem.isCompletedToday ? colors.accent : taskColor,
+          backgroundColor: taskItem.isCompletedToday ? colors.accent : 'transparent',
+          borderRadius: radii.xs,
+          opacity: taskPending ? 0.5 : 1,
+        },
+      ]}
+    >
+      {taskItem.isCompletedToday ? (
+        <Check size={11} color={colors.accentFg} strokeWidth={2.5} />
+      ) : null}
+    </Pressable>
+  ) : null;
+
+  const openPressable = (
+    <Pressable
+      testID={`calendar-grid-task-open-${taskItem.task.ref}`}
+      delayLongPress={CALENDAR_LONG_PRESS_MIN_DURATION_MS}
+      onPress={() => onSelectTask?.(taskItem)}
+      onLongPress={canDrag && onLongPressTask ? () => onLongPressTask(taskItem) : undefined}
+      accessibilityRole="button"
+      accessibilityLabel={`${taskItem.title}, Tasks calendar`}
+      style={variant === 'all-day' ? styles.allDayChipPress : styles.timedTaskOpen}
+    >
+      <Text
+        numberOfLines={1}
+        style={[
+          typography.caption,
+          variant === 'all-day' ? styles.allDayChipText : styles.timedBlockTitle,
+          {
+            color: taskItem.isOverdue
+              ? colors.statusErr
+              : taskItem.isCompletedToday
+                ? colors.textMuted
+                : colors.textPrimary,
+            textDecorationLine: taskItem.isCompletedToday ? 'line-through' : 'none',
+          },
+        ]}
+      >
+        {taskItem.title}
+      </Text>
+      {variant === 'all-day' && taskItem.hasRecurrence ? (
+        <Repeat size={10} color={colors.textMuted} strokeWidth={2} />
+      ) : null}
+    </Pressable>
+  );
+
+  const openNode = dragGesture ? (
+    <GestureDetector gesture={dragGesture}>{openPressable}</GestureDetector>
+  ) : (
+    openPressable
+  );
+
+  if (variant === 'all-day') {
+    return (
+      <View
+        testID={`calendar-grid-task-chip-${taskItem.task.ref}`}
+        style={[
+          styles.allDayTaskChip,
+          {
+            height: TASK_CHIP_FIXED_HEIGHT,
+            borderRadius: blockRadius,
+            backgroundColor: blockFillBg,
+            borderColor: isSelected ? colors.accent : colors.borderHairline,
+            borderLeftColor: taskColor,
+          },
+        ]}
+      >
+        {checkboxNode}
+        {openNode}
+      </View>
+    );
+  }
+
+  const top = block ? (block.startMinutes / 60) * HOUR_HEIGHT_PT : 0;
+  const widthPct = block
+    ? (`${(100 / block.columnCount).toFixed(4).replace(/\.?0+$/, '')}%` as `${number}%`)
+    : ('100%' as const);
+  const leftPct = block
+    ? (`${((block.column * 100) / block.columnCount).toFixed(4).replace(/\.?0+$/, '')}%` as `${number}%`)
+    : ('0%' as const);
+
+  return (
+    <View
+      testID={`calendar-grid-task-chip-${taskItem.task.ref}`}
+      style={[
+        styles.timedBlock,
+        styles.timedTaskBlock,
+        {
+          top,
+          height: TASK_CHIP_FIXED_HEIGHT,
+          left: leftPct,
+          width: widthPct,
+          borderRadius: blockRadius,
+          backgroundColor: blockFillBg,
+          borderColor: isSelected ? colors.accent : colors.borderHairline,
+          borderLeftColor: taskColor,
+        },
+      ]}
+    >
+      {checkboxNode}
+      {openNode}
+    </View>
+  );
+});
+
+interface DraggableAllDayEventChipProps {
+  readonly eventItem: ProjectedEventItem;
+  readonly day: string;
+  readonly dayIndex: number;
+  readonly days: readonly string[];
+  readonly columnWidth: number;
+  readonly isSelected: boolean;
+  readonly blockRadius: number;
+  readonly blockFillBg: string;
+  readonly onSelectEvent?: (item: ProjectedEventItem) => void;
+  readonly onLongPressEvent?: (item: ProjectedEventItem) => void;
+  readonly onDropEvent?: (payload: TimeGridEventDropPayload) => void;
+  readonly onActiveDragChange: (active: boolean) => void;
+}
+
+const DraggableAllDayEventChip = React.memo(function DraggableAllDayEventChip({
+  eventItem,
+  day,
+  dayIndex,
+  days,
+  columnWidth,
+  isSelected,
+  blockRadius,
+  blockFillBg,
+  onSelectEvent,
+  onLongPressEvent,
+  onDropEvent,
+  onActiveDragChange,
+}: DraggableAllDayEventChipProps) {
+  const { theme } = useTheme();
+  const { colors, typography } = theme;
+  const canDrag = canDragScheduleItem(eventItem);
+
+  const dragGesture = useMemo(() => {
+    if (!canDrag || !onDropEvent || days.length <= 1) {
+      return null;
+    }
+    return Gesture.Pan()
+      .activateAfterLongPress(CALENDAR_LONG_PRESS_MIN_DURATION_MS)
+      .runOnJS(true)
+      .withTestId(`calendar-grid-event-drag-${eventItem.event.id}`)
+      .onStart(() => {
+        triggerDragHaptic();
+        onActiveDragChange(true);
+        onLongPressEvent?.(eventItem);
+      })
+      .onEnd((evt, success) => {
+        onActiveDragChange(false);
+        if (!success) return;
+        const dayOffset = columnWidth > 0 ? Math.round(evt.translationX / columnWidth) : 0;
+        const targetIdx = Math.max(0, Math.min(days.length - 1, dayIndex + dayOffset));
+        const targetDate = days[targetIdx] ?? day;
+        if (targetDate !== day) {
+          onDropEvent({
+            item: eventItem,
+            targetDate,
+            isAllDayDrop: true,
+          });
+        }
+      })
+      .onFinalize(() => {
+        onActiveDragChange(false);
+      });
+  }, [
+    canDrag,
+    columnWidth,
+    day,
+    dayIndex,
+    days,
+    eventItem,
+    onActiveDragChange,
+    onDropEvent,
+    onLongPressEvent,
+  ]);
+
+  const chip = (
+    <Pressable
+      testID={`calendar-grid-event-${eventItem.event.id}`}
+      delayLongPress={CALENDAR_LONG_PRESS_MIN_DURATION_MS}
+      onPress={() => onSelectEvent?.(eventItem)}
+      onLongPress={canDrag && onLongPressEvent ? () => onLongPressEvent(eventItem) : undefined}
+      accessibilityRole="button"
+      accessibilityLabel={`${eventItem.title}, All day, ${eventItem.calendarName}`}
+      style={({ pressed }) => [
+        styles.allDayChip,
+        {
+          borderRadius: blockRadius,
+          backgroundColor: pressed ? colors.bgHover : blockFillBg,
+          borderColor: isSelected ? colors.accent : colors.borderHairline,
+          borderLeftColor: eventItem.color,
+        },
+      ]}
+    >
+      <Text
+        numberOfLines={1}
+        style={[typography.caption, styles.allDayChipText, { color: colors.textPrimary }]}
+      >
+        {eventItem.title}
+      </Text>
+      {eventItem.readOnly ? <Lock size={10} color={colors.textMuted} strokeWidth={2} /> : null}
+    </Pressable>
+  );
+
+  if (dragGesture) {
+    return <GestureDetector gesture={dragGesture}>{chip}</GestureDetector>;
+  }
+  return chip;
+});
 
 function nowMinutesInZone(now: Date, zone: string): number {
   const wall = instantToWallClock(now, zone);
@@ -133,12 +848,42 @@ function CalendarTimeGridInner({
   onLongPressEvent,
   onResizeEventStart,
   onLongPressTask,
+  onDropEvent,
+  onResizeEventEnd,
+  onDropTask,
+  onDragActiveChange,
   activeDragPreview,
   testID,
 }: CalendarTimeGridProps) {
   const layout = useResponsiveLayout();
   const { theme, surface } = useTheme();
   const { colors, radii, typography } = theme;
+
+  const [internalDragPreview, setInternalDragPreview] = useState<TimeGridDragPreview | null>(null);
+  const [isInternalDragActive, setIsInternalDragActive] = useState(false);
+  const [columnsRowWidth, setColumnsRowWidth] = useState(0);
+
+  const handleActiveDragChange = useCallback(
+    (active: boolean) => {
+      setIsInternalDragActive(active);
+      onDragActiveChange?.(active);
+    },
+    [onDragActiveChange],
+  );
+
+  const handleColumnsLayout = useCallback((event: LayoutChangeEvent) => {
+    const width = event.nativeEvent.layout.width;
+    if (width > 0) {
+      setColumnsRowWidth(width);
+    }
+  }, []);
+
+  const effectiveDragPreview = activeDragPreview ?? internalDragPreview;
+  const effectiveColumnWidth = useMemo(() => {
+    const fallbackTotal = Math.max(240, layout.windowWidth - PRIMARY_GUTTER_WIDTH);
+    const total = columnsRowWidth > 0 ? columnsRowWidth : fallbackTotal;
+    return days.length > 0 ? total / days.length : total;
+  }, [columnsRowWidth, days.length, layout.windowWidth]);
 
   const effectiveSurface = layout.isPhone ? 'phone' : surface;
   const metrics = allSurfaceMetrics[effectiveSurface];
@@ -318,7 +1063,7 @@ function CalendarTimeGridInner({
             </Text>
           </View>
           <View style={styles.allDayColumns}>
-            {days.map((day) => {
+            {days.map((day, dayIndex) => {
               const stripItems = allDayByDay.map.get(day) ?? [];
               return (
                 <View
@@ -330,80 +1075,27 @@ function CalendarTimeGridInner({
                     const isSelected = selectedItemKey === item.key;
                     if (item.kind === 'task') {
                       const taskPending = Boolean(pendingTaskIds?.has(item.task.id));
-                      const taskColor = item.isOverdue ? colors.statusErr : item.color;
                       return (
-                        <View
+                        <DraggableTimeGridTaskChip
                           key={item.key}
-                          testID={`calendar-grid-task-chip-${item.task.ref}`}
-                          style={[
-                            styles.allDayTaskChip,
-                            {
-                              height: TASK_CHIP_FIXED_HEIGHT,
-                              borderRadius: blockRadius,
-                              backgroundColor: blockFillBg,
-                              borderColor: isSelected ? colors.accent : colors.borderHairline,
-                              borderLeftColor: taskColor,
-                            },
-                          ]}
-                        >
-                          {canTickTasks ? (
-                            <Pressable
-                              testID={`calendar-grid-task-check-${item.task.ref}`}
-                              disabled={taskPending}
-                              onPress={() => onToggleTask?.(item, !item.isCompletedToday)}
-                              hitSlop={6}
-                              accessibilityRole="checkbox"
-                              accessibilityState={{ checked: item.isCompletedToday, disabled: taskPending }}
-                              accessibilityLabel={
-                                item.isCompletedToday
-                                  ? `Mark ${item.title} not done`
-                                  : `Complete ${item.title}`
-                              }
-                              style={[
-                                styles.taskCheckbox,
-                                {
-                                  borderColor: item.isCompletedToday ? colors.accent : taskColor,
-                                  backgroundColor: item.isCompletedToday ? colors.accent : 'transparent',
-                                  borderRadius: radii.xs,
-                                  opacity: taskPending ? 0.5 : 1,
-                                },
-                              ]}
-                            >
-                              {item.isCompletedToday ? (
-                                <Check size={11} color={colors.accentFg} strokeWidth={2.5} />
-                              ) : null}
-                            </Pressable>
-                          ) : null}
-                          <Pressable
-                            testID={`calendar-grid-task-open-${item.task.ref}`}
-                            onPress={() => onSelectTask?.(item)}
-                            onLongPress={onLongPressTask ? () => onLongPressTask(item) : undefined}
-                            accessibilityRole="button"
-                            accessibilityLabel={`${item.title}, Tasks calendar`}
-                            style={styles.allDayChipPress}
-                          >
-                            <Text
-                              numberOfLines={1}
-                              style={[
-                                typography.caption,
-                                styles.allDayChipText,
-                                {
-                                  color: item.isOverdue
-                                    ? colors.statusErr
-                                    : item.isCompletedToday
-                                      ? colors.textMuted
-                                      : colors.textPrimary,
-                                  textDecorationLine: item.isCompletedToday ? 'line-through' : 'none',
-                                },
-                              ]}
-                            >
-                              {item.title}
-                            </Text>
-                            {item.hasRecurrence ? (
-                              <Repeat size={10} color={colors.textMuted} strokeWidth={2} />
-                            ) : null}
-                          </Pressable>
-                        </View>
+                          taskItem={item}
+                          variant="all-day"
+                          day={day}
+                          dayIndex={dayIndex}
+                          days={days}
+                          columnWidth={effectiveColumnWidth}
+                          isSelected={isSelected}
+                          canTickTasks={canTickTasks}
+                          taskPending={taskPending}
+                          blockRadius={blockRadius}
+                          blockFillBg={blockFillBg}
+                          onSelectTask={onSelectTask}
+                          onToggleTask={onToggleTask}
+                          onLongPressTask={onLongPressTask}
+                          onDropTask={onDropTask}
+                          onPreviewChange={setInternalDragPreview}
+                          onActiveDragChange={handleActiveDragChange}
+                        />
                       );
                     }
 
@@ -438,37 +1130,21 @@ function CalendarTimeGridInner({
                     }
 
                     return (
-                      <Pressable
+                      <DraggableAllDayEventChip
                         key={item.key}
-                        testID={`calendar-grid-event-${item.event.id}`}
-                        onPress={() => onSelectEvent?.(item)}
-                        onLongPress={
-                          !item.readOnly && onLongPressEvent
-                            ? () => onLongPressEvent(item)
-                            : undefined
-                        }
-                        accessibilityRole="button"
-                        accessibilityLabel={`${item.title}, All day, ${item.calendarName}`}
-                        style={({ pressed }) => [
-                          styles.allDayChip,
-                          {
-                            borderRadius: blockRadius,
-                            backgroundColor: pressed ? colors.bgHover : blockFillBg,
-                            borderColor: isSelected ? colors.accent : colors.borderHairline,
-                            borderLeftColor: item.color,
-                          },
-                        ]}
-                      >
-                        <Text
-                          numberOfLines={1}
-                          style={[typography.caption, styles.allDayChipText, { color: colors.textPrimary }]}
-                        >
-                          {item.title}
-                        </Text>
-                        {item.readOnly ? (
-                          <Lock size={10} color={colors.textMuted} strokeWidth={2} />
-                        ) : null}
-                      </Pressable>
+                        eventItem={item}
+                        day={day}
+                        dayIndex={dayIndex}
+                        days={days}
+                        columnWidth={effectiveColumnWidth}
+                        isSelected={isSelected}
+                        blockRadius={blockRadius}
+                        blockFillBg={blockFillBg}
+                        onSelectEvent={onSelectEvent}
+                        onLongPressEvent={onLongPressEvent}
+                        onDropEvent={onDropEvent}
+                        onActiveDragChange={handleActiveDragChange}
+                      />
                     );
                   })}
                 </View>
@@ -478,10 +1154,11 @@ function CalendarTimeGridInner({
         </View>
       ) : null}
 
-      {/* Scrollable 24-hour time grid */}
+      {/* Scrollable 24-hour time grid (scrollEnabled locks cleanly while a drag/resize is armed) */}
       <ScrollView
         ref={scrollRef}
         testID="calendar-time-grid"
+        scrollEnabled={!isInternalDragActive}
         refreshControl={refreshControl as React.ReactElement<RefreshControlProps> | undefined}
         onLayout={() => {
           if (!didInitialScrollRef.current) {
@@ -545,12 +1222,14 @@ function CalendarTimeGridInner({
           </View>
 
           {/* Day columns */}
-          <View style={styles.dayColumnsRow}>
-            {days.map((day) => {
+          <View style={styles.dayColumnsRow} onLayout={handleColumnsLayout}>
+            {days.map((day, dayIndex) => {
               const blocks = timedBlocksByDay.get(day) ?? [];
               const isToday = day === today;
               const previewForDay =
-                activeDragPreview && activeDragPreview.date === day ? activeDragPreview : null;
+                effectiveDragPreview && effectiveDragPreview.date === day
+                  ? effectiveDragPreview
+                  : null;
 
               return (
                 <View
@@ -564,19 +1243,29 @@ function CalendarTimeGridInner({
                     },
                   ]}
                 >
-                  {/* 24 hourly slot press targets */}
+                  {/* 24 hourly slot press targets (snaps locationY to 30-min / 15-min slot) */}
                   {HOURS.map((hour) => (
                     <Pressable
                       key={hour}
                       testID={`calendar-grid-slot-${day}-${hour}`}
+                      delayLongPress={CALENDAR_LONG_PRESS_MIN_DURATION_MS}
                       onLongPress={
                         onLongPressSlot
-                          ? () =>
-                              onLongPressSlot({
+                          ? (evt: GestureResponderEvent) => {
+                              const rawLocalY = evt?.nativeEvent?.locationY;
+                              const localY =
+                                typeof rawLocalY === 'number' && Number.isFinite(rawLocalY) && rawLocalY > 0
+                                  ? rawLocalY
+                                  : 0;
+                              const slot = resolveLongPressCreateSlot({
                                 date: day,
-                                startMinutes: hour * 60,
-                                endMinutes: Math.min(24 * 60, (hour + 1) * 60),
-                              })
+                                y: hour * HOUR_HEIGHT_PT + localY,
+                                hourHeight: HOUR_HEIGHT_PT,
+                                snapMinutes: 15,
+                                defaultDurationMinutes: 60,
+                              });
+                              onLongPressSlot(slot);
+                            }
                           : undefined
                       }
                       accessibilityLabel={`${day} hour ${hour}`}
@@ -592,173 +1281,58 @@ function CalendarTimeGridInner({
 
                   {/* Positioned overlapping timed events & timed tasks */}
                   {blocks.map((block) => {
-                    const top = (block.startMinutes / 60) * HOUR_HEIGHT_PT;
-                    const durationHeight = ((block.endMinutes - block.startMinutes) / 60) * HOUR_HEIGHT_PT;
-                    const widthPct = `${(100 / block.columnCount).toFixed(4).replace(/\.?0+$/, '')}%` as `${number}%`;
-                    const leftPct = `${((block.column * 100) / block.columnCount).toFixed(4).replace(/\.?0+$/, '')}%` as `${number}%`;
                     const isSelected = selectedItemKey === block.item.key;
 
                     if (block.item.kind === 'task') {
                       const taskItem = block.item;
                       const taskPending = Boolean(pendingTaskIds?.has(taskItem.task.id));
-                      const taskColor = taskItem.isOverdue ? colors.statusErr : taskItem.color;
                       return (
-                        <View
+                        <DraggableTimeGridTaskChip
                           key={taskItem.key}
-                          testID={`calendar-grid-task-chip-${taskItem.task.ref}`}
-                          style={[
-                            styles.timedBlock,
-                            styles.timedTaskBlock,
-                            {
-                              top,
-                              height: TASK_CHIP_FIXED_HEIGHT,
-                              left: leftPct,
-                              width: widthPct,
-                              borderRadius: blockRadius,
-                              backgroundColor: blockFillBg,
-                              borderColor: isSelected ? colors.accent : colors.borderHairline,
-                              borderLeftColor: taskColor,
-                            },
-                          ]}
-                        >
-                          {canTickTasks ? (
-                            <Pressable
-                              testID={`calendar-grid-task-check-${taskItem.task.ref}`}
-                              disabled={taskPending}
-                              onPress={() => onToggleTask?.(taskItem, !taskItem.isCompletedToday)}
-                              hitSlop={6}
-                              accessibilityRole="checkbox"
-                              accessibilityState={{ checked: taskItem.isCompletedToday, disabled: taskPending }}
-                              accessibilityLabel={
-                                taskItem.isCompletedToday
-                                  ? `Mark ${taskItem.title} not done`
-                                  : `Complete ${taskItem.title}`
-                              }
-                              style={[
-                                styles.taskCheckbox,
-                                {
-                                  borderColor: taskItem.isCompletedToday ? colors.accent : taskColor,
-                                  backgroundColor: taskItem.isCompletedToday ? colors.accent : 'transparent',
-                                  borderRadius: radii.xs,
-                                  opacity: taskPending ? 0.5 : 1,
-                                },
-                              ]}
-                            >
-                              {taskItem.isCompletedToday ? (
-                                <Check size={11} color={colors.accentFg} strokeWidth={2.5} />
-                              ) : null}
-                            </Pressable>
-                          ) : null}
-                          <Pressable
-                            onPress={() => onSelectTask?.(taskItem)}
-                            onLongPress={onLongPressTask ? () => onLongPressTask(taskItem) : undefined}
-                            accessibilityRole="button"
-                            accessibilityLabel={`${taskItem.title}, Tasks calendar`}
-                            style={styles.timedTaskOpen}
-                          >
-                            <Text
-                              numberOfLines={1}
-                              style={[
-                                typography.caption,
-                                styles.timedBlockTitle,
-                                {
-                                  color: taskItem.isOverdue
-                                    ? colors.statusErr
-                                    : taskItem.isCompletedToday
-                                      ? colors.textMuted
-                                      : colors.textPrimary,
-                                  textDecorationLine: taskItem.isCompletedToday ? 'line-through' : 'none',
-                                },
-                              ]}
-                            >
-                              {taskItem.title}
-                            </Text>
-                          </Pressable>
-                        </View>
+                          taskItem={taskItem}
+                          variant="timed"
+                          block={block}
+                          day={day}
+                          dayIndex={dayIndex}
+                          days={days}
+                          columnWidth={effectiveColumnWidth}
+                          isSelected={isSelected}
+                          canTickTasks={canTickTasks}
+                          taskPending={taskPending}
+                          blockRadius={blockRadius}
+                          blockFillBg={blockFillBg}
+                          onSelectTask={onSelectTask}
+                          onToggleTask={onToggleTask}
+                          onLongPressTask={onLongPressTask}
+                          onDropTask={onDropTask}
+                          onPreviewChange={setInternalDragPreview}
+                          onActiveDragChange={handleActiveDragChange}
+                        />
                       );
                     }
 
-                    const eventItem = block.item;
-                    const startLabel = formatWallTime(eventItem.start, dateTimePrefs);
-                    const remainingHeight = Math.max(15, 24 * HOUR_HEIGHT_PT - top);
-                    const blockHeight = Math.min(remainingHeight, Math.max(26, durationHeight));
-                    const showTimeLine = blockHeight >= 42;
                     return (
-                      <Pressable
-                        key={eventItem.key}
-                        testID={`calendar-grid-event-${eventItem.event.id}`}
-                        onPress={() => onSelectEvent?.(eventItem)}
-                        onLongPress={
-                          !eventItem.readOnly && onLongPressEvent
-                            ? () => onLongPressEvent(eventItem)
-                            : undefined
-                        }
-                        accessibilityRole="button"
-                        accessibilityLabel={`${eventItem.title}, ${startLabel}, ${eventItem.calendarName}`}
-                        style={({ pressed }) => [
-                          styles.timedBlock,
-                          {
-                            top,
-                            height: blockHeight,
-                            left: leftPct,
-                            width: widthPct,
-                            borderRadius: blockRadius,
-                            backgroundColor: pressed ? colors.bgHover : blockFillBg,
-                            borderColor: isSelected ? colors.accent : colors.borderHairline,
-                            borderWidth: isSelected ? 1.5 : 1,
-                            borderLeftWidth: 3.5,
-                            borderLeftColor: eventItem.color,
-                          },
-                        ]}
-                      >
-                        <View style={styles.timedBlockHeader}>
-                          <Text
-                            numberOfLines={showTimeLine ? 2 : 1}
-                            style={[
-                              typography.caption,
-                              styles.timedBlockTitle,
-                              { color: colors.textPrimary },
-                            ]}
-                          >
-                            {eventItem.title}
-                          </Text>
-                          {eventItem.recurring ? (
-                            <Repeat size={10} color={colors.textMuted} strokeWidth={2} />
-                          ) : null}
-                          {eventItem.readOnly ? (
-                            <Lock size={10} color={colors.textMuted} strokeWidth={2} />
-                          ) : null}
-                        </View>
-                        {showTimeLine ? (
-                          <Text
-                            numberOfLines={1}
-                            style={[styles.timedBlockTime, { color: colors.textSecondary }]}
-                          >
-                            {startLabel}
-                          </Text>
-                        ) : null}
-
-                        {/* Bottom-edge resize handle seam for #1122 */}
-                        {!eventItem.readOnly && onResizeEventStart ? (
-                          <Pressable
-                            testID={`calendar-grid-resize-${eventItem.event.id}`}
-                            onPressIn={(e) => {
-                              e?.stopPropagation?.();
-                              onResizeEventStart(eventItem);
-                            }}
-                            hitSlop={6}
-                            accessibilityLabel={`Resize ${eventItem.title}`}
-                            style={styles.resizeHandle}
-                          >
-                            <View
-                              style={[
-                                styles.resizeHandlePill,
-                                { backgroundColor: eventItem.color },
-                              ]}
-                            />
-                          </Pressable>
-                        ) : null}
-                      </Pressable>
+                      <DraggableTimedEventBlock
+                        key={block.item.key}
+                        block={block}
+                        eventItem={block.item}
+                        day={day}
+                        dayIndex={dayIndex}
+                        days={days}
+                        columnWidth={effectiveColumnWidth}
+                        displayTimeZone={dualTimeZone.deviceZone}
+                        dateTimePrefs={dateTimePrefs}
+                        isSelected={isSelected}
+                        blockRadius={blockRadius}
+                        blockFillBg={blockFillBg}
+                        onSelectEvent={onSelectEvent}
+                        onLongPressEvent={onLongPressEvent}
+                        onResizeEventStart={onResizeEventStart}
+                        onDropEvent={onDropEvent}
+                        onResizeEventEnd={onResizeEventEnd}
+                        onPreviewChange={setInternalDragPreview}
+                        onActiveDragChange={handleActiveDragChange}
+                      />
                     );
                   })}
 
