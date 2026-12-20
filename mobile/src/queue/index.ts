@@ -5,8 +5,10 @@
  * real-server integration tests (`mobile/tests/integration/queue.test.ts`) can
  * import directly from `@/queue` / `../../src/queue`.
  *
- * For the Flat Architectural React Native row component, import
- * `WaitingToSendRow` from `@/queue/WaitingToSendRow`.
+ * For React Native UI components, import directly from their modules:
+ * - `WaitingToSendRow` from `@/queue/WaitingToSendRow`
+ * - `SyncIssuesSheet` from `@/queue/SyncIssuesSheet`
+ * - `PendingCalendarConfirmPrompt` from `@/queue/PendingCalendarConfirmPrompt`
  */
 export {
   BACKGROUND_MAIL_SEND_TASK_NAME,
@@ -210,6 +212,8 @@ export type {
   QueueClock,
   RetryPendingItemOverrides,
 } from './types';
+export type { PendingCalendarConfirmPromptProps } from './PendingCalendarConfirmPrompt';
+export type { SyncIssueKind, SyncIssuesSheetProps } from './SyncIssuesSheet';
 export {
   WAITING_MAIL_REMINDER_CHANNEL_ID,
   WAITING_MAIL_REMINDER_DELAY_MS,
