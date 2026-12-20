@@ -39,8 +39,10 @@ import {
   buildTaskSnoozeUndoTarget,
   calendarDragReducer,
   canDragScheduleItem,
+  canEditRecurringSeriesOnDrag,
   canResizeScheduleItem,
   computeDayToDayEventMove,
+  computeEventGesturePatch,
   computeTaskSnoozeTarget,
   computeTimedEventDragTarget,
   computeTimedEventResizeTarget,
@@ -49,6 +51,7 @@ import {
   formatMinutesHHMM,
   formatWallClockAtMinutes,
   isCalendarScrollDisabled,
+  resolveAllDayTaskDropMinutes,
   resolveLongPressCreateSlot,
   resolveMonthGridDropDate,
   resolveStackedWeekDropDay,
@@ -468,17 +471,24 @@ describe('Slice 1: CalendarTouchGestures pure math & scroll-vs-drag state machin
     expect(pastMidnight.endWall).toBe('2026-12-10T00:00:00');
   });
 
-  it('preserves original wall-clock time-of-day, overnight duration, and all-day span on day-to-day drags', () => {
-    const timed = makeProjectedEvent({
-      start: '2026-12-09T14:30:00',
-      end: '2026-12-09T15:45:00',
+  it('preserves original wall-clock time-of-day, overnight duration, all-day span, foreign timezone, and floating semantics', () => {
+    // Zoned event preserves its own timezone on day-to-day move
+    const zonedTimed = makeProjectedEvent({
+      start: '2026-12-09T19:30:00Z',
+      end: '2026-12-09T20:45:00Z',
+      start_zone: 'America/New_York',
     });
-    const movedTimed = computeDayToDayEventMove({
-      item: timed,
+    const movedZoned = computeDayToDayEventMove({
+      item: zonedTimed,
       targetDate: '2026-12-12',
-      timezone: 'America/New_York',
+      timezone: 'America/Los_Angeles',
+      document: makeDocFromResource(zonedTimed.event, {
+        wall_start: '2026-12-09T14:30:00',
+        wall_end: '2026-12-09T15:45:00',
+        timezone: 'America/New_York',
+      }),
     });
-    expect(movedTimed).toEqual({
+    expect(movedZoned).toEqual({
       changed: true,
       dayDelta: 3,
       start: '2026-12-12T14:30:00',
@@ -487,6 +497,61 @@ describe('Slice 1: CalendarTouchGestures pure math & scroll-vs-drag state machin
       previousStart: '2026-12-09T14:30:00',
       previousEnd: '2026-12-09T15:45:00',
       previousTimezone: 'America/New_York',
+    });
+
+    // S4: Floating event (no timezone, no Z suffix) omits timezone on day-to-day move, grid move, resize, and Undo
+    const floatingTimed = makeProjectedEvent({
+      start: '2026-12-09T14:30:00',
+      end: '2026-12-09T15:45:00',
+    });
+    const floatingDoc = makeDocFromResource(floatingTimed.event, { timezone: undefined });
+    const movedFloating = computeEventGesturePatch({
+      kind: 'move',
+      item: floatingTimed,
+      targetDate: '2026-12-09',
+      startMinutes: 16 * 60,
+      endMinutes: 17 * 60 + 15,
+      displayTimeZone: 'America/Los_Angeles',
+      document: floatingDoc,
+    });
+    expect(movedFloating).toEqual({
+      changed: true,
+      patch: { start: '2026-12-09T16:00:00', end: '2026-12-09T17:15:00' },
+      previousPatch: { start: '2026-12-09T14:30:00', end: '2026-12-09T15:45:00' },
+    });
+    expect(movedFloating.patch).not.toHaveProperty('timezone');
+    expect(movedFloating.previousPatch).not.toHaveProperty('timezone');
+
+    // S4: Foreign-TZ event (America/New_York) dragged in America/Los_Angeles grid converts back into America/New_York
+    const nyDoc = makeDocFromResource(zonedTimed.event, {
+      start: '2026-12-09T15:00:00Z',
+      end: '2026-12-09T16:00:00Z',
+      wall_start: '2026-12-09T10:00:00',
+      wall_end: '2026-12-09T11:00:00',
+      timezone: 'America/New_York',
+    });
+    // Viewing in LA (PST = UTC-8): dragging to 08:00..09:00 PST => 11:00..12:00 EST (America/New_York)
+    const movedForeign = computeEventGesturePatch({
+      kind: 'move',
+      item: zonedTimed,
+      targetDate: '2026-12-09',
+      startMinutes: 8 * 60,
+      endMinutes: 9 * 60,
+      displayTimeZone: 'America/Los_Angeles',
+      document: nyDoc,
+    });
+    expect(movedForeign).toEqual({
+      changed: true,
+      patch: {
+        start: '2026-12-09T11:00:00',
+        end: '2026-12-09T12:00:00',
+        timezone: 'America/New_York',
+      },
+      previousPatch: {
+        start: '2026-12-09T10:00:00',
+        end: '2026-12-09T11:00:00',
+        timezone: 'America/New_York',
+      },
     });
 
     // Multi-day all-day event (Dec 9..Dec 11 exclusive -> 2-day span) dragged to Dec 14
@@ -510,7 +575,7 @@ describe('Slice 1: CalendarTouchGestures pure math & scroll-vs-drag state machin
       previousTimezone: undefined,
     });
 
-    // Stacked Week & Month drop target resolution
+    // B2: Stacked Week drop resolution uses cumulative heights even when FlatList cells all report y: 0!
     const weekDays = [
       '2026-12-06',
       '2026-12-07',
@@ -523,11 +588,51 @@ describe('Slice 1: CalendarTouchGestures pure math & scroll-vs-drag state machin
     expect(
       resolveStackedWeekDropDay({
         days: weekDays,
-        originDay: '2026-12-09',
-        translationY: 160,
-        defaultDayHeight: 80,
+        originDay: '2026-12-10', // Thursday
+        translationY: 95, // Down 1 row across variable heights
+        dayLayouts: {
+          '2026-12-06': { y: 0, height: 60 },
+          '2026-12-07': { y: 0, height: 120 },
+          '2026-12-08': { y: 0, height: 70 },
+          '2026-12-09': { y: 0, height: 150 },
+          '2026-12-10': { y: 0, height: 90 },
+          '2026-12-11': { y: 0, height: 100 },
+          '2026-12-12': { y: 0, height: 60 },
+        },
       }),
-    ).toBe('2026-12-11');
+    ).toBe('2026-12-11'); // Friday!
+
+    // S5: All-day task dragged into scrolled hour grid accounts for scrollOffsetY + strip height
+    expect(
+      resolveAllDayTaskDropMinutes({
+        translationY: 140, // 20pt strip offset + 120pt into grid (2 hours)
+        scrollOffsetY: 7 * 60, // scrolled to 7:00 AM
+        allDayStripOffset: 20,
+        hourHeight: 60,
+      }),
+    ).toEqual({
+      droppedInGrid: true,
+      startMinutes: 9 * 60, // 9:00 AM (NOT 00:30!)
+    });
+
+    // S7: Recurring series rule guard
+    const fixedWeekdaysDoc = makeDocFromResource(zonedTimed.event, {
+      recurring: true,
+      recurrence: { frequency: 'weekly', interval: 1, weekdays: ['TU', 'TH'] },
+    });
+    expect(
+      canEditRecurringSeriesOnDrag({ kind: 'move', dayChanged: true, document: fixedWeekdaysDoc }),
+    ).toBe(false);
+    expect(
+      canEditRecurringSeriesOnDrag({ kind: 'move', dayChanged: false, document: fixedWeekdaysDoc }),
+    ).toBe(true);
+    expect(
+      canEditRecurringSeriesOnDrag({
+        kind: 'move',
+        dayChanged: false,
+        document: makeDocFromResource(zonedTimed.event, { recurring: true, recurrence: undefined }),
+      }),
+    ).toBe(false);
 
     const monthWeeks = buildMonthGridWeeks({
       anchorDate: '2026-12-09',
@@ -1333,26 +1438,48 @@ describe('Slice 3: Guest-email confirmation, offline attendee hold (#1113), and 
     );
   });
 
-  it('shows "This event / All events" prompt online for repeating events (never sending recurrence) and refuses offline recurring drags', async () => {
+  it('shows "This event / All events" prompt online for repeating events (shifting master date on All events, locking fixed-weekday cross-day moves) and refuses offline recurring drags', async () => {
     const recurringEvt: CalendarEventResource = {
       id: 'evt_rec',
       calendar_id: WORK_CAL.id,
       summary: 'Weekly Sync',
-      start: '2026-12-09T10:00:00',
-      end: '2026-12-09T11:00:00',
+      start: '2026-12-09T10:00:00Z',
+      end: '2026-12-09T11:00:00Z',
       editable_start: true,
       recurring: true,
       recurrence_id: '2026-12-09T10:00:00Z',
       etag: '"rec-1"',
     };
+    // B1: Series master started months earlier (2026-06-03) while user drags Dec 9 occurrence!
+    const masterDoc = makeDocFromResource(recurringEvt, {
+      start: '2026-06-03T10:00:00Z',
+      end: '2026-06-03T11:00:00Z',
+      wall_start: '2026-06-03T10:00:00',
+      wall_end: '2026-06-03T11:00:00',
+      timezone: 'UTC',
+      recurrence: { frequency: 'weekly', interval: 1 },
+    });
+    const occDoc = makeDocFromResource(recurringEvt, {
+      start: '2026-12-09T10:00:00Z',
+      end: '2026-12-09T11:00:00Z',
+      wall_start: '2026-12-09T10:00:00',
+      wall_end: '2026-12-09T11:00:00',
+      timezone: 'UTC',
+      recurrence: { frequency: 'weekly', interval: 1 },
+    });
     const api = createMockCalendarApi({
       events: [recurringEvt],
-      eventDocs: {
-        [recurringEvt.id]: makeDocFromResource(recurringEvt, {
-          recurrence: { frequency: 'weekly', interval: 1 },
-        }),
-      },
+      eventDocs: { [recurringEvt.id]: masterDoc },
     });
+    // Return occurrence doc when recurrence_id is passed, master doc when omitted
+    const origGet = api.client.GET;
+    api.client.GET = jest.fn(async (url: string, init?: { params?: { path?: Record<string, string>; query?: Record<string, string> } }) => {
+      if (url === '/api/v1/calendar/events/{id}' && init?.params?.path?.id === 'evt_rec') {
+        const recId = init?.params?.query?.recurrence_id;
+        return { data: recId ? occDoc : masterDoc, response: { ok: true, status: 200 } };
+      }
+      return (origGet as (...args: unknown[]) => unknown)(url, init);
+    }) as unknown as OutpostApiClient['GET'];
 
     // 1) Online: prompts "This event" vs "All events"
     const onlineRender = await renderCalendarScreen(
@@ -1383,9 +1510,14 @@ describe('Slice 3: Guest-email confirmation, offline attendee hold (#1113), and 
       scope: 'occurrence',
       recurrence_id: '2026-12-09T10:00:00Z',
     });
+    expect(api.patchCalls[0]?.body).toEqual({
+      start: '2026-12-09T11:00:00',
+      end: '2026-12-09T12:00:00',
+      timezone: 'UTC',
+    });
     expect(api.patchCalls[0]?.body).not.toHaveProperty('recurrence');
 
-    // Drag again and choose "All events" -> passes scope=series, no recurrence_id, no `recurrence`
+    // B1: Drag Dec 9 occurrence +2h and choose "All events" -> MUST shift series master's June 3 date (NOT overwrite with Dec 9!)
     await firePan2D('calendar-grid-event-drag-evt_rec', {
       updates: [{ translationY: 120 }],
       end: { translationY: 120 },
@@ -1396,10 +1528,58 @@ describe('Slice 3: Guest-email confirmation, offline attendee hold (#1113), and 
       expect(api.patchCalls).toHaveLength(2);
     });
     expect(api.patchCalls[1]?.query).toEqual({ scope: 'series' });
+    expect(api.patchCalls[1]?.body).toEqual({
+      start: '2026-06-03T12:00:00',
+      end: '2026-06-03T13:00:00',
+      timezone: 'UTC',
+    });
     expect(api.patchCalls[1]?.body).not.toHaveProperty('recurrence');
 
     await cleanup();
     onlineRender.queryClient.clear();
+    clearMockGestures();
+
+    // S7: Cross-day drag on a weekly Tue/Thu series offers ONLY "This event" (hides "All events")
+    const fixedDaysEvt: CalendarEventResource = {
+      id: 'evt_rec_tuth',
+      calendar_id: WORK_CAL.id,
+      summary: 'Tue/Thu Standup',
+      start: '2026-12-08T10:00:00Z',
+      end: '2026-12-08T10:30:00Z',
+      editable_start: true,
+      recurring: true,
+      recurrence_id: '2026-12-08T10:00:00Z',
+      etag: '"tuth-1"',
+    };
+    const fixedDaysApi = createMockCalendarApi({
+      events: [fixedDaysEvt],
+      eventDocs: {
+        [fixedDaysEvt.id]: makeDocFromResource(fixedDaysEvt, {
+          recurrence: { frequency: 'weekly', interval: 1, weekdays: ['TU', 'TH'] },
+        }),
+      },
+    });
+    const fixedDaysRender = await renderCalendarScreen(
+      <CalendarScreen
+        apiClient={fixedDaysApi.client}
+        initialView="week"
+        initialDate="2026-12-09"
+        now={new Date('2026-12-09T08:00:00Z')}
+        deviceTimeZone="UTC"
+      />,
+      { width: 390, height: 844 },
+    );
+    await screen.findByTestId('calendar-week-event-evt_rec_tuth');
+    await firePan2D('calendar-week-event-drag-evt_rec_tuth', {
+      updates: [{ translationY: 84 }],
+      end: { translationY: 84 },
+    });
+    await screen.findByTestId('calendar-recurring-scope-modal');
+    expect(screen.getByTestId('calendar-recurring-scope-occurrence')).toBeTruthy();
+    expect(screen.queryByTestId('calendar-recurring-scope-series')).toBeNull();
+    await fireEvent.press(screen.getByTestId('calendar-recurring-scope-cancel'));
+    await cleanup();
+    fixedDaysRender.queryClient.clear();
     clearMockGestures();
 
     // 2) Offline: refuses recurring drag with calm notice and enqueues ZERO pending changes
@@ -1426,6 +1606,100 @@ describe('Slice 3: Guest-email confirmation, offline attendee hold (#1113), and 
     expect(notice).toHaveTextContent('Connect to move or resize repeating events.');
     expect(screen.queryByTestId('calendar-recurring-scope-modal')).toBeNull();
     expect(await queueHarness.durable.listPendingChanges()).toHaveLength(0);
+  });
+
+  it('S6: honors organizer check offline and passes cached organizer-matched sender when queueing local attendee edits', async () => {
+    const invitedEvt: CalendarEventResource = {
+      id: 'evt_off_non_org',
+      calendar_id: WORK_CAL.id,
+      summary: 'Someone Else Meeting',
+      start: '2026-12-09T10:00:00Z',
+      end: '2026-12-09T11:00:00Z',
+      editable_start: true,
+      recurring: false,
+      etag: '"non-org-1"',
+    };
+    const organizedEvt: CalendarEventResource = {
+      id: 'evt_off_org',
+      calendar_id: WORK_CAL.id,
+      summary: 'Maya Meeting',
+      start: '2026-12-09T13:00:00Z',
+      end: '2026-12-09T14:00:00Z',
+      editable_start: true,
+      recurring: false,
+      etag: '"org-1"',
+    };
+    const nonOrgDoc = makeDocFromResource(invitedEvt, {
+      organizer: 'alice@external.example',
+      attendees: ['maya@outpost.example'],
+    });
+    const orgDoc = makeDocFromResource(organizedEvt, {
+      organizer: 'maya@outpost.example',
+      attendees: ['kenji@partner.example'],
+    });
+    const api = createMockCalendarApi({
+      events: [invitedEvt, organizedEvt],
+      eventDocs: { [invitedEvt.id]: nonOrgDoc, [organizedEvt.id]: orgDoc },
+    });
+
+    queueHarness = await createRealDurableQueueHarness();
+    const offlineQc = new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: 60_000 } },
+    });
+    offlineQc.setQueryData(CALENDAR_QUERY_KEYS.eventDetail(invitedEvt.id, null), nonOrgDoc);
+    offlineQc.setQueryData(CALENDAR_QUERY_KEYS.eventDetail(organizedEvt.id, null), orgDoc);
+    offlineQc.setQueryData(CALENDAR_QUERY_KEYS.sendingIdentities, [
+      {
+        id: 'sid_maya',
+        accountId: 'acc_1',
+        email: 'maya@outpost.example',
+        displayName: 'Maya Lin',
+        isPrimary: true,
+      },
+    ]);
+
+    await renderCalendarScreen(
+      <CalendarScreen
+        apiClient={api.client}
+        queryClient={offlineQc}
+        queueEngine={queueHarness.engine}
+        wave2StagingStore={queueHarness.stagingStore}
+        isOffline
+        initialView="day"
+        initialDate="2026-12-09"
+        now={new Date('2026-12-09T08:00:00Z')}
+        deviceTimeZone="UTC"
+      />,
+      { queryClient: offlineQc },
+    );
+
+    // 1) Event organized by someone else -> skips guest prompt offline and queues with notifyAttendees: false
+    await screen.findByTestId('calendar-grid-event-evt_off_non_org');
+    await firePan2D('calendar-grid-event-drag-evt_off_non_org', {
+      updates: [{ translationY: 60 }],
+      end: { translationY: 60 },
+    });
+    expect(screen.queryByTestId('calendar-gesture-guest-confirm-modal')).toBeNull();
+    await waitFor(async () => {
+      expect(await queueHarness!.durable.listPendingChanges()).toHaveLength(1);
+    });
+    const [firstRec] = await queueHarness.durable.listPendingChanges();
+    expect((firstRec?.payload as Record<string, unknown>).notifyAttendees).toBe(false);
+
+    // 2) Event organized by Maya -> prompts offline and passes cached `sendInvitationsFrom: 'sid_maya'`!
+    await firePan2D('calendar-grid-event-drag-evt_off_org', {
+      updates: [{ translationY: 60 }],
+      end: { translationY: 60 },
+    });
+    await screen.findByTestId('calendar-gesture-guest-confirm-modal');
+    await fireEvent.press(screen.getByTestId('calendar-gesture-guest-confirm-send'));
+    await waitFor(async () => {
+      expect(await queueHarness!.durable.listPendingChanges()).toHaveLength(2);
+    });
+    const records = await queueHarness.durable.listPendingChanges();
+    const orgPayload = records[1]?.payload as Record<string, unknown>;
+    expect(orgPayload.notifyAttendees).toBe(true);
+    expect(orgPayload.sendInvitationsFrom).toBe('sid_maya');
   });
 });
 
@@ -1493,7 +1767,10 @@ describe('Slice 4: Day-to-day drag in portrait Week Stacked and Month views pres
       end: { translationY: 168 },
       onDuringDrag: () => {
         expect(screen.getByTestId('calendar-week-stacked-view').props.scrollEnabled).toBe(false);
-        expect(screen.getByTestId('calendar-week-drag-banner')).toBeTruthy();
+        const banner = screen.getByTestId('calendar-week-drag-banner');
+        expect(banner).toBeTruthy();
+        // S8: Drag banner is an overlay so it never shifts list layout mid-drag
+        expect(banner.props.pointerEvents).toBe('none');
       },
     });
     expect(screen.getByTestId('calendar-week-stacked-view').props.scrollEnabled).toBe(true);
@@ -1572,7 +1849,10 @@ describe('Slice 4: Day-to-day drag in portrait Week Stacked and Month views pres
       updates: [{ translationX: 100, translationY: 80 }],
       end: { translationX: 100, translationY: 80 },
       onDuringDrag: () => {
-        expect(screen.getByTestId('calendar-month-drag-banner')).toBeTruthy();
+        const banner = screen.getByTestId('calendar-month-drag-banner');
+        expect(banner).toBeTruthy();
+        // S8: Drag banner is an overlay so Month cellHeight never shifts mid-drag
+        expect(banner.props.pointerEvents).toBe('none');
       },
     });
 
@@ -1584,6 +1864,152 @@ describe('Slice 4: Day-to-day drag in portrait Week Stacked and Month views pres
       end: '2026-12-18T17:00:00',
       timezone: 'UTC',
     });
+  });
+
+  it('B2: CalendarWeekStackedView FlatList cells reporting y: 0 on onLayout still drop Thursday + 1 row onto Friday', async () => {
+    const thuEvt: CalendarEventResource = {
+      id: 'evt_thu',
+      calendar_id: WORK_CAL.id,
+      summary: 'Thursday Sync',
+      start: '2026-12-10T11:00:00Z',
+      end: '2026-12-10T12:00:00Z',
+      editable_start: true,
+      recurring: false,
+      etag: '"thu-1"',
+    };
+    const api = createMockCalendarApi({
+      events: [thuEvt],
+      eventDocs: { [thuEvt.id]: makeDocFromResource(thuEvt) },
+    });
+
+    await renderCalendarScreen(
+      <CalendarScreen
+        apiClient={api.client}
+        initialView="week"
+        initialDate="2026-12-09"
+        now={new Date('2026-12-09T08:00:00Z')}
+        deviceTimeZone="UTC"
+      />,
+      { width: 390, height: 844 },
+    );
+
+    await screen.findByTestId('calendar-week-event-evt_thu');
+    const heights: Record<string, number> = {
+      '2026-12-06': 60,
+      '2026-12-07': 110,
+      '2026-12-08': 70,
+      '2026-12-09': 140,
+      '2026-12-10': 90,
+      '2026-12-11': 100,
+      '2026-12-12': 60,
+    };
+    // Fire onLayout with y: 0 on EVERY cell (exact FlatList CellRenderer behavior)
+    for (const [day, height] of Object.entries(heights)) {
+      await fireEvent(screen.getByTestId(`calendar-week-day-section-${day}`), 'layout', {
+        nativeEvent: { layout: { x: 0, y: 0, width: 390, height } },
+      });
+    }
+
+    // Drag Thursday down by +95pt (1 row) -> MUST land on Friday 2026-12-11 (not Sunday/Monday!)
+    await firePan2D('calendar-week-event-drag-evt_thu', {
+      updates: [{ translationY: 95 }],
+      end: { translationY: 95 },
+    });
+
+    await waitFor(() => {
+      expect(api.patchCalls).toHaveLength(1);
+    });
+    expect(api.patchCalls[0]?.body).toEqual({
+      start: '2026-12-11T11:00:00',
+      end: '2026-12-11T12:00:00',
+      timezone: 'UTC',
+    });
+  });
+
+  it('B3: dragging the 3rd day chip of a multi-day All-day event in Week TimeGrid shifts by +1 day (not +3)', async () => {
+    // Mon Dec 7 through Wed Dec 9 (exclusive end Thu Dec 10)
+    const multiDayEvt: CalendarEventResource = {
+      id: 'evt_multiday',
+      calendar_id: WORK_CAL.id,
+      summary: 'Offsite Retreat',
+      start: '2026-12-07',
+      end: '2026-12-10',
+      editable_start: true,
+      recurring: false,
+      etag: '"multi-1"',
+    };
+    const api = createMockCalendarApi({
+      events: [multiDayEvt],
+      eventDocs: { [multiDayEvt.id]: makeDocFromResource(multiDayEvt) },
+    });
+
+    // Tablet width renders CalendarTimeGrid for 'week' (Sun Dec 6 .. Sat Dec 12)
+    await renderCalendarScreen(
+      <CalendarScreen
+        apiClient={api.client}
+        initialView="week"
+        initialDate="2026-12-09"
+        now={new Date('2026-12-09T08:00:00Z')}
+        deviceTimeZone="UTC"
+      />,
+      { width: 1024, height: 768 },
+    );
+
+    await screen.findAllByTestId('calendar-grid-event-evt_multiday');
+    // The last registered gesture for evt_multiday is its Wednesday (Dec 9) chip;
+    // drag 1 column right (at ~139pt/col -> +140pt) from Wed Dec 9 to Thu Dec 10 (+1 day)
+    await firePan2D('calendar-grid-event-drag-evt_multiday', {
+      updates: [{ translationX: 140, translationY: 0 }],
+      end: { translationX: 140, translationY: 0 },
+    });
+
+    await waitFor(() => {
+      expect(api.patchCalls).toHaveLength(1);
+    });
+    expect(api.patchCalls[0]?.body).toEqual({
+      start: '2026-12-08',
+      end: '2026-12-11',
+    });
+  });
+
+  it('N9: fires onLongPressEvent strictly once per drag gesture (no duplicate Pressable.onLongPress)', async () => {
+    const evt: CalendarEventResource = {
+      id: 'evt_once',
+      calendar_id: WORK_CAL.id,
+      summary: 'One-shot Drag',
+      start: '2026-12-09T09:00:00Z',
+      end: '2026-12-09T10:00:00Z',
+      editable_start: true,
+      recurring: false,
+      etag: '"once-1"',
+    };
+    const api = createMockCalendarApi({
+      events: [evt],
+      eventDocs: { [evt.id]: makeDocFromResource(evt) },
+    });
+    const onLongPressEvent = jest.fn();
+
+    await renderCalendarScreen(
+      <CalendarScreen
+        apiClient={api.client}
+        initialView="day"
+        initialDate="2026-12-09"
+        now={new Date('2026-12-09T08:00:00Z')}
+        deviceTimeZone="UTC"
+        onLongPressEvent={onLongPressEvent}
+      />,
+    );
+
+    const block = await screen.findByTestId('calendar-grid-event-evt_once');
+    // Pressable itself does not duplicate onLongPress when RNGH Pan gesture is attached
+    await fireEvent(block, 'longPress');
+    expect(onLongPressEvent).toHaveBeenCalledTimes(0);
+
+    await firePan2D('calendar-grid-event-drag-evt_once', {
+      updates: [{ translationY: 60 }],
+      end: { translationY: 60 },
+    });
+    expect(onLongPressEvent).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -1807,6 +2233,30 @@ describe('Slice 5: Interactive Tasks calendar chips — tick in Agenda/Day (onli
       due_time: '09:00',
     });
 
+    // 1b) S5: Drag All-day strip task T-78 into scrolled hour grid (scrolled to 07:00 = 420pt, +140pt down -> 09:00, not 00:30!)
+    await fireEvent(screen.getByTestId('calendar-time-grid-allday-strip'), 'layout', {
+      nativeEvent: { layout: { x: 0, y: 0, width: 390, height: 40 } },
+    });
+    await fireEvent.scroll(screen.getByTestId('calendar-time-grid'), {
+      nativeEvent: {
+        contentOffset: { x: 0, y: 7 * 60 },
+        contentSize: { width: 390, height: 24 * 60 },
+        layoutMeasurement: { width: 390, height: 600 },
+      },
+    });
+    await firePan2D('calendar-grid-task-drag-T-78', {
+      updates: [{ translationX: 0, translationY: 140 }],
+      end: { translationX: 0, translationY: 140 },
+    });
+    await waitFor(() => {
+      expect(api.snoozeCalls).toHaveLength(3);
+    });
+    expect(api.snoozeCalls[2]?.id).toBe('tsk_snooze_2');
+    expect(api.snoozeCalls[2]?.body).toEqual({
+      due_date: '2026-12-09',
+      due_time: '09:00',
+    });
+
     await cleanup();
     dayRender.queryClient.clear();
     clearMockGestures();
@@ -1830,10 +2280,10 @@ describe('Slice 5: Interactive Tasks calendar chips — tick in Agenda/Day (onli
       end: { translationX: 100, translationY: 0 },
     });
     await waitFor(() => {
-      expect(api.snoozeCalls).toHaveLength(3);
+      expect(api.snoozeCalls).toHaveLength(4);
     });
-    expect(api.snoozeCalls[2]?.id).toBe('tsk_snooze_2');
-    expect(api.snoozeCalls[2]?.body).toEqual({ due_date: '2026-12-11' });
+    expect(api.snoozeCalls[3]?.id).toBe('tsk_snooze_2');
+    expect(api.snoozeCalls[3]?.body).toEqual({ due_date: '2026-12-11' });
 
     await cleanup();
     monthRender.queryClient.clear();

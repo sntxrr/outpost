@@ -9,6 +9,8 @@ import {
   View,
   type GestureResponderEvent,
   type LayoutChangeEvent,
+  type NativeScrollEvent,
+  type NativeSyntheticEvent,
   type RefreshControlProps,
 } from 'react-native';
 import { Gesture, GestureDetector } from 'react-native-gesture-handler';
@@ -29,8 +31,10 @@ import {
   canResizeScheduleItem,
   computeTimedEventDragTarget,
   computeTimedEventResizeTarget,
+  resolveAllDayTaskDropMinutes,
   resolveLongPressCreateSlot,
   resolveTimedEventDurationMinutes,
+  type AllDayTaskDropResolution,
 } from './CalendarTouchGestures';
 import {
   TASK_CHIP_FIXED_HEIGHT,
@@ -71,6 +75,8 @@ export interface TimeGridDragPreview {
 export interface TimeGridEventDropPayload {
   readonly item: ProjectedEventItem;
   readonly targetDate: string;
+  /** Specific civil date of the dragged chip (used for multi-day All-day strip drags). */
+  readonly originDate?: string;
   readonly startMinutes?: number;
   readonly endMinutes?: number;
   readonly isAllDayDrop?: boolean;
@@ -369,7 +375,9 @@ const DraggableTimedEventBlock = React.memo(function DraggableTimedEventBlock({
       testID={`calendar-grid-event-${eventItem.event.id}`}
       delayLongPress={CALENDAR_LONG_PRESS_MIN_DURATION_MS}
       onPress={() => onSelectEvent?.(eventItem)}
-      onLongPress={canDrag && onLongPressEvent ? () => onLongPressEvent(eventItem) : undefined}
+      onLongPress={
+        !dragGesture && canDrag && onLongPressEvent ? () => onLongPressEvent(eventItem) : undefined
+      }
       accessibilityRole="button"
       accessibilityLabel={`${eventItem.title}, ${startLabel}, ${eventItem.calendarName}`}
       style={({ pressed }) => [
@@ -435,6 +443,10 @@ interface DraggableTimeGridTaskChipProps {
   readonly onToggleTask?: (item: ProjectedTaskItem, nextDone: boolean) => void;
   readonly onLongPressTask?: (item: ProjectedTaskItem) => void;
   readonly onDropTask?: (payload: TimeGridTaskDropPayload) => void;
+  readonly resolveAllDayTaskDrop: (
+    translationY: number,
+    absoluteY?: number,
+  ) => AllDayTaskDropResolution;
   readonly onPreviewChange: (preview: TimeGridDragPreview | null) => void;
   readonly onActiveDragChange: (active: boolean) => void;
 }
@@ -456,6 +468,7 @@ const DraggableTimeGridTaskChip = React.memo(function DraggableTimeGridTaskChip(
   onToggleTask,
   onLongPressTask,
   onDropTask,
+  resolveAllDayTaskDrop,
   onPreviewChange,
   onActiveDragChange,
 }: DraggableTimeGridTaskChipProps) {
@@ -488,12 +501,11 @@ const DraggableTimeGridTaskChip = React.memo(function DraggableTimeGridTaskChip(
         }
       })
       .onUpdate((evt) => {
-        if (variant === 'timed' || evt.translationY >= 24) {
-          const baseMinutes = variant === 'timed' ? originStartMinutes : 0;
+        if (variant === 'timed') {
           const target = computeTimedEventDragTarget({
             days,
             originDayIndex: dayIndex,
-            originStartMinutes: baseMinutes,
+            originStartMinutes,
             durationMinutes: 30,
             translationX: evt.translationX,
             translationY: evt.translationY,
@@ -507,6 +519,21 @@ const DraggableTimeGridTaskChip = React.memo(function DraggableTimeGridTaskChip(
             title: taskItem.title,
             color: taskColor,
           });
+          return;
+        }
+        const resolved = resolveAllDayTaskDrop(evt.translationY, evt.absoluteY);
+        if (resolved.droppedInGrid && resolved.startMinutes !== null) {
+          const dayOffset =
+            days.length > 1 && columnWidth > 0 ? Math.round(evt.translationX / columnWidth) : 0;
+          const targetIdx = Math.max(0, Math.min(days.length - 1, dayIndex + dayOffset));
+          const targetDate = days[targetIdx] ?? day;
+          onPreviewChange({
+            date: targetDate,
+            startMinutes: resolved.startMinutes,
+            endMinutes: Math.min(24 * 60, resolved.startMinutes + 30),
+            title: taskItem.title,
+            color: taskColor,
+          });
         } else {
           onPreviewChange(null);
         }
@@ -517,12 +544,19 @@ const DraggableTimeGridTaskChip = React.memo(function DraggableTimeGridTaskChip(
         if (!success) {
           return;
         }
-        if (variant === 'all-day' && evt.translationY < 24) {
+        if (variant === 'all-day') {
           const dayOffset =
             days.length > 1 && columnWidth > 0 ? Math.round(evt.translationX / columnWidth) : 0;
           const targetIdx = Math.max(0, Math.min(days.length - 1, dayIndex + dayOffset));
           const targetDate = days[targetIdx] ?? day;
-          if (targetDate !== day) {
+          const resolved = resolveAllDayTaskDrop(evt.translationY, evt.absoluteY);
+          if (resolved.droppedInGrid && resolved.startMinutes !== null) {
+            onDropTask({
+              item: taskItem,
+              targetDate,
+              startMinutes: resolved.startMinutes,
+            });
+          } else if (targetDate !== day) {
             onDropTask({
               item: taskItem,
               targetDate,
@@ -530,18 +564,17 @@ const DraggableTimeGridTaskChip = React.memo(function DraggableTimeGridTaskChip(
           }
           return;
         }
-        const baseMinutes = variant === 'timed' ? originStartMinutes : 0;
         const target = computeTimedEventDragTarget({
           days,
           originDayIndex: dayIndex,
-          originStartMinutes: baseMinutes,
+          originStartMinutes,
           durationMinutes: 30,
           translationX: evt.translationX,
           translationY: evt.translationY,
           columnWidth,
           hourHeight: HOUR_HEIGHT_PT,
         });
-        if (target.changed || variant === 'all-day') {
+        if (target.changed) {
           onDropTask({
             item: taskItem,
             targetDate: target.date,
@@ -564,6 +597,7 @@ const DraggableTimeGridTaskChip = React.memo(function DraggableTimeGridTaskChip(
     onLongPressTask,
     onPreviewChange,
     originStartMinutes,
+    resolveAllDayTaskDrop,
     taskColor,
     taskItem,
     variant,
@@ -603,7 +637,9 @@ const DraggableTimeGridTaskChip = React.memo(function DraggableTimeGridTaskChip(
       testID={`calendar-grid-task-open-${taskItem.task.ref}`}
       delayLongPress={CALENDAR_LONG_PRESS_MIN_DURATION_MS}
       onPress={() => onSelectTask?.(taskItem)}
-      onLongPress={canDrag && onLongPressTask ? () => onLongPressTask(taskItem) : undefined}
+      onLongPress={
+        !dragGesture && canDrag && onLongPressTask ? () => onLongPressTask(taskItem) : undefined
+      }
       accessibilityRole="button"
       accessibilityLabel={`${taskItem.title}, Tasks calendar`}
       style={variant === 'all-day' ? styles.allDayChipPress : styles.timedTaskOpen}
@@ -746,6 +782,7 @@ const DraggableAllDayEventChip = React.memo(function DraggableAllDayEventChip({
           onDropEvent({
             item: eventItem,
             targetDate,
+            originDate: day,
             isAllDayDrop: true,
           });
         }
@@ -770,7 +807,9 @@ const DraggableAllDayEventChip = React.memo(function DraggableAllDayEventChip({
       testID={`calendar-grid-event-${eventItem.event.id}`}
       delayLongPress={CALENDAR_LONG_PRESS_MIN_DURATION_MS}
       onPress={() => onSelectEvent?.(eventItem)}
-      onLongPress={canDrag && onLongPressEvent ? () => onLongPressEvent(eventItem) : undefined}
+      onLongPress={
+        !dragGesture && canDrag && onLongPressEvent ? () => onLongPressEvent(eventItem) : undefined
+      }
       accessibilityRole="button"
       accessibilityLabel={`${eventItem.title}, All day, ${eventItem.calendarName}`}
       style={({ pressed }) => [
@@ -908,7 +947,48 @@ function CalendarTimeGridInner({
   }, [currentMinutes]);
 
   const scrollRef = useRef<React.ComponentRef<typeof ScrollView>>(null);
+  const scrollContainerRef = useRef<React.ComponentRef<typeof View>>(null);
   const didInitialScrollRef = useRef(false);
+  const scrollOffsetYRef = useRef(0);
+  const allDayStripHeightRef = useRef(36);
+  const gridViewportTopRef = useRef<number | null>(null);
+
+  const handleGridScroll = useCallback((event: NativeSyntheticEvent<NativeScrollEvent>) => {
+    scrollOffsetYRef.current = Math.max(0, event.nativeEvent.contentOffset.y);
+  }, []);
+
+  const handleAllDayStripLayout = useCallback((event: LayoutChangeEvent) => {
+    const h = event.nativeEvent.layout.height;
+    if (h > 0) {
+      allDayStripHeightRef.current = h;
+    }
+  }, []);
+
+  const measureGridViewportTop = useCallback(() => {
+    const node = scrollContainerRef.current as unknown as {
+      measureInWindow?: (cb: (x: number, y: number, w: number, h: number) => void) => void;
+    } | null;
+    if (typeof node?.measureInWindow === 'function') {
+      node.measureInWindow((_x, y) => {
+        if (typeof y === 'number' && Number.isFinite(y)) {
+          gridViewportTopRef.current = y;
+        }
+      });
+    }
+  }, []);
+
+  const resolveAllDayTaskDrop = useCallback(
+    (translationY: number, absoluteY?: number) =>
+      resolveAllDayTaskDropMinutes({
+        translationY,
+        absoluteY,
+        gridViewportTop: gridViewportTopRef.current,
+        scrollOffsetY: scrollOffsetYRef.current,
+        allDayStripOffset: Math.max(20, allDayStripHeightRef.current / 2),
+        hourHeight: HOUR_HEIGHT_PT,
+      }),
+    [],
+  );
 
   const hourLabels = useMemo(
     () =>
@@ -1049,6 +1129,7 @@ function CalendarTimeGridInner({
       {allDayByDay.hasAny ? (
         <View
           testID="calendar-time-grid-allday-strip"
+          onLayout={handleAllDayStripLayout}
           style={[
             styles.allDayStrip,
             {
@@ -1093,6 +1174,7 @@ function CalendarTimeGridInner({
                           onToggleTask={onToggleTask}
                           onLongPressTask={onLongPressTask}
                           onDropTask={onDropTask}
+                          resolveAllDayTaskDrop={resolveAllDayTaskDrop}
                           onPreviewChange={setInternalDragPreview}
                           onActiveDragChange={handleActiveDragChange}
                         />
@@ -1155,19 +1237,27 @@ function CalendarTimeGridInner({
       ) : null}
 
       {/* Scrollable 24-hour time grid (scrollEnabled locks cleanly while a drag/resize is armed) */}
-      <ScrollView
-        ref={scrollRef}
-        testID="calendar-time-grid"
-        scrollEnabled={!isInternalDragActive}
-        refreshControl={refreshControl as React.ReactElement<RefreshControlProps> | undefined}
-        onLayout={() => {
-          if (!didInitialScrollRef.current) {
-            didInitialScrollRef.current = true;
-            scrollRef.current?.scrollTo({ y: initialScrollY, animated: false });
-          }
-        }}
-        contentContainerStyle={{ height: 24 * HOUR_HEIGHT_PT }}
+      <View
+        ref={scrollContainerRef}
+        onLayout={measureGridViewportTop}
+        style={styles.gridScrollContainer}
       >
+        <ScrollView
+          ref={scrollRef}
+          testID="calendar-time-grid"
+          scrollEnabled={!isInternalDragActive}
+          onScroll={handleGridScroll}
+          scrollEventThrottle={16}
+          refreshControl={refreshControl as React.ReactElement<RefreshControlProps> | undefined}
+          onLayout={() => {
+            if (!didInitialScrollRef.current) {
+              didInitialScrollRef.current = true;
+              scrollOffsetYRef.current = initialScrollY;
+              scrollRef.current?.scrollTo({ y: initialScrollY, animated: false });
+            }
+          }}
+          contentContainerStyle={{ height: 24 * HOUR_HEIGHT_PT }}
+        >
         <View style={[styles.gridCanvas, { height: 24 * HOUR_HEIGHT_PT }]}>
           {/* Dual time-zone secondary hour-label column (only when device zone != calendar_timezone) */}
           {dualTimeZone.isDual ? (
@@ -1305,6 +1395,7 @@ function CalendarTimeGridInner({
                           onToggleTask={onToggleTask}
                           onLongPressTask={onLongPressTask}
                           onDropTask={onDropTask}
+                          resolveAllDayTaskDrop={resolveAllDayTaskDrop}
                           onPreviewChange={setInternalDragPreview}
                           onActiveDragChange={handleActiveDragChange}
                         />
@@ -1384,7 +1475,8 @@ function CalendarTimeGridInner({
             })}
           </View>
         </View>
-      </ScrollView>
+        </ScrollView>
+      </View>
     </View>
   );
 }
@@ -1506,6 +1598,10 @@ const styles = StyleSheet.create({
     borderWidth: 1.5,
     alignItems: 'center',
     justifyContent: 'center',
+  },
+  gridScrollContainer: {
+    flex: 1,
+    minHeight: 0,
   },
   gridCanvas: {
     flexDirection: 'row',

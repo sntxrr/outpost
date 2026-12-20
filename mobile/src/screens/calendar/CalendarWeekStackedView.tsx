@@ -142,7 +142,9 @@ const DraggableWeekEventBlock = React.memo(function DraggableWeekEventBlock({
       testID={`calendar-week-event-${item.event.id}`}
       delayLongPress={CALENDAR_LONG_PRESS_MIN_DURATION_MS}
       onPress={() => onSelectEvent?.(item)}
-      onLongPress={canDrag && onLongPressEvent ? () => onLongPressEvent(item, day) : undefined}
+      onLongPress={
+        !dragGesture && canDrag && onLongPressEvent ? () => onLongPressEvent(item, day) : undefined
+      }
       accessibilityRole="button"
       accessibilityLabel={`${item.title}, ${timeLabel.primary}, ${item.calendarName}`}
       style={({ pressed }) => [
@@ -249,7 +251,9 @@ const DraggableWeekTaskChip = React.memo(function DraggableWeekTaskChip({
       testID={`calendar-week-task-chip-${item.task.ref}`}
       delayLongPress={CALENDAR_LONG_PRESS_MIN_DURATION_MS}
       onPress={() => onSelectTask?.(item)}
-      onLongPress={canDrag && onLongPressTask ? () => onLongPressTask(item, day) : undefined}
+      onLongPress={
+        !dragGesture && canDrag && onLongPressTask ? () => onLongPressTask(item, day) : undefined
+      }
       accessibilityRole="button"
       accessibilityLabel={`${item.title}, Tasks calendar`}
       style={({ pressed }) => [
@@ -369,6 +373,7 @@ function CalendarWeekStackedViewInner({
 
       return (
         <View
+          testID={`calendar-week-day-section-${entry.day}`}
           onLayout={(evt) => handleDayLayout(entry.day, evt)}
           style={[
             styles.daySection,
@@ -544,6 +549,7 @@ function CalendarWeekStackedViewInner({
       {activeDrag ? (
         <View
           testID="calendar-week-drag-banner"
+          pointerEvents="none"
           style={[
             styles.dragBanner,
             {
@@ -580,8 +586,14 @@ const styles = StyleSheet.create({
   root: {
     flex: 1,
     minHeight: 0,
+    position: 'relative',
   },
   dragBanner: {
+    position: 'absolute',
+    top: 0,
+    left: 0,
+    right: 0,
+    zIndex: 20,
     paddingVertical: 6,
     borderBottomWidth: 1,
   },

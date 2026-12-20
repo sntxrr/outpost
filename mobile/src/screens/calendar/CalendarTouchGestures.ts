@@ -1,12 +1,15 @@
 import {
   addCivilDays,
+  convertWallClock,
   diffCivilDays,
+  instantToWallClock,
   isValidCivilDate,
   isValidTimeZone,
+  parseWallDateTime,
   splitWallDateTime,
   wallClockToInstant,
-  instantToWallClock,
 } from '@/calendar-primitives';
+import type { CalendarEventPatchFieldsPayload } from '@/queue';
 
 import type {
   MonthDayCell,
@@ -14,7 +17,7 @@ import type {
   ProjectedScheduleItem,
   ProjectedTaskItem,
 } from './calendar-projection';
-import type { CalendarEventDocument } from './calendar-queries';
+import type { CalendarEventDocument, CalendarEventEditScope } from './calendar-queries';
 
 /** Long-press hold duration (ms) before a Calendar drag arms (protects normal scroll). */
 export const CALENDAR_LONG_PRESS_MIN_DURATION_MS = 350;
@@ -480,6 +483,8 @@ export interface DayToDayEventMoveResult {
   readonly previousTimezone?: string;
 }
 
+const ZONED_TIMESTAMP_RE = /(Z|[+-]\d{2}:?\d{2})$/i;
+
 function normalizeWallWithSeconds(wall: string): string {
   const trimmed = wall.trim();
   if (trimmed.length === 16) {
@@ -488,12 +493,38 @@ function normalizeWallWithSeconds(wall: string): string {
   return trimmed.slice(0, 19);
 }
 
+/** Converts a wall-clock string (`YYYY-MM-DDTHH:MM:SS`) into pure wall-calendar UTC ms. */
+function wallToCalendarMs(wall: string): number {
+  const parts = parseWallDateTime(wall);
+  if (!parts) {
+    return Number.NaN;
+  }
+  return Date.UTC(parts.year, parts.month - 1, parts.day, parts.hour, parts.minute, parts.second);
+}
+
+/** Formats pure wall-calendar UTC ms back to `YYYY-MM-DDTHH:MM:SS`. */
+function calendarMsToWall(ms: number): string {
+  const d = new Date(ms);
+  const yyyy = String(d.getUTCFullYear()).padStart(4, '0');
+  const mm = String(d.getUTCMonth() + 1).padStart(2, '0');
+  const dd = String(d.getUTCDate()).padStart(2, '0');
+  const hh = String(d.getUTCHours()).padStart(2, '0');
+  const min = String(d.getUTCMinutes()).padStart(2, '0');
+  const sec = String(d.getUTCSeconds()).padStart(2, '0');
+  return `${yyyy}-${mm}-${dd}T${hh}:${min}:${sec}`;
+}
+
+/**
+ * Resolves whether an event is all-day, floating (no timezone and no Z/offset suffix),
+ * or zoned (carrying its own IANA timezone).
+ */
 function resolveDocumentWallBounds(
   item: ProjectedEventItem,
   fallbackZone: string,
   doc?: CalendarEventDocument | null,
 ): {
   readonly allDay: boolean;
+  readonly isFloating: boolean;
   readonly start: string;
   readonly end: string;
   readonly timezone?: string;
@@ -507,26 +538,31 @@ function resolveDocumentWallBounds(
         : addCivilDays(startDay, spanDays);
     return {
       allDay: true,
+      isFloating: false,
       start: startDay,
       end: endDay,
       timezone: undefined,
     };
   }
 
-  const resolvedZone =
+  const explicitZone =
     doc?.timezone && isValidTimeZone(doc.timezone)
       ? doc.timezone
       : doc?.start_zone && isValidTimeZone(doc.start_zone)
         ? doc.start_zone
         : item.sourceZone && isValidTimeZone(item.sourceZone)
           ? item.sourceZone
-          : fallbackZone;
+          : undefined;
+  const rawStart = doc?.start ?? item.rawStart;
+  const hasZonedSuffix = ZONED_TIMESTAMP_RE.test(rawStart.trim());
+  const isFloating = !explicitZone && !hasZonedSuffix;
+  const resolvedZone = isFloating ? undefined : (explicitZone ?? fallbackZone);
 
   const extractWall = (wallCandidate?: string, rawCandidate?: string, fallbackWall?: string) => {
     if (wallCandidate && wallCandidate.trim().length >= 16) {
       return normalizeWallWithSeconds(wallCandidate);
     }
-    if (rawCandidate && /(Z|[+-]\d{2}:?\d{2})$/i.test(rawCandidate)) {
+    if (rawCandidate && ZONED_TIMESTAMP_RE.test(rawCandidate.trim()) && resolvedZone) {
       const ms = Date.parse(rawCandidate);
       if (!Number.isNaN(ms)) {
         return normalizeWallWithSeconds(instantToWallClock(ms, resolvedZone));
@@ -542,9 +578,215 @@ function resolveDocumentWallBounds(
   const end = extractWall(doc?.wall_end, doc?.end, item.end);
   return {
     allDay: false,
+    isFloating,
     start,
     end,
     timezone: resolvedZone,
+  };
+}
+
+/**
+ * Mirrors web (`event-dialog.tsx:529-533`): a recurring drag/resize can target `"All events"`
+ * only when the series has a structured recurrence rule AND a cross-day move does not conflict
+ * with pinned fixed weekdays (e.g., weekly Tue/Thu).
+ */
+export function canEditRecurringSeriesOnDrag(options: {
+  readonly kind: 'move' | 'resize';
+  readonly dayChanged: boolean;
+  readonly document: CalendarEventDocument | null;
+}): boolean {
+  const rec = options.document?.recurrence;
+  if (!rec) {
+    return false;
+  }
+  if (
+    options.kind === 'move' &&
+    options.dayChanged &&
+    Array.isArray(rec.weekdays) &&
+    rec.weekdays.length > 0
+  ) {
+    return false;
+  }
+  return true;
+}
+
+export interface ComputeEventGesturePatchInput {
+  readonly kind: 'move' | 'resize';
+  readonly item: ProjectedEventItem;
+  readonly targetDate: string;
+  readonly originDate?: string;
+  readonly startMinutes?: number;
+  readonly endMinutes?: number;
+  readonly isAllDayDrop?: boolean;
+  readonly isDayToDay?: boolean;
+  /** Viewer grid display IANA timezone. */
+  readonly displayTimeZone: string;
+  /** Scope for recurring events (`'occurrence' | 'series'`), or `undefined` for single events. */
+  readonly scope?: CalendarEventEditScope;
+  /** Event document matching the edit target (series master when `scope === 'series'`, else occurrence/single). */
+  readonly document: CalendarEventDocument | null;
+}
+
+export interface EventGesturePatchResult {
+  readonly changed: boolean;
+  readonly patch: CalendarEventPatchFieldsPayload;
+  readonly previousPatch: CalendarEventPatchFieldsPayload;
+}
+
+function convertGridWallToEventZone(
+  gridWall: string,
+  displayTimeZone: string,
+  eventZone: string | undefined,
+): string {
+  if (!eventZone || eventZone === displayTimeZone) {
+    return normalizeWallWithSeconds(gridWall);
+  }
+  const converted = convertWallClock(gridWall, displayTimeZone, eventZone);
+  return normalizeWallWithSeconds(converted || gridWall);
+}
+
+/**
+ * Builds the exact forward & Undo `PATCH /api/v1/calendar/events/{id}` payloads for any
+ * Calendar touch drag or resize (matching web `event-timing.ts:320-353`):
+ * - Preserves the event's own `timezone` on foreign-TZ events (converts grid wall-clock into event TZ).
+ * - Omits `timezone` on floating events (never injects device TZ).
+ * - For `scope === 'series'`, applies the time shift / day offset / duration delta onto the
+ *   series master's own `start` and `end` rather than overwriting the master's date with the
+ *   dragged occurrence's date!
+ */
+export function computeEventGesturePatch({
+  kind,
+  item,
+  targetDate,
+  originDate,
+  startMinutes,
+  endMinutes,
+  isAllDayDrop,
+  isDayToDay,
+  displayTimeZone,
+  scope,
+  document,
+}: ComputeEventGesturePatchInput): EventGesturePatchResult {
+  const isSeriesEdit = Boolean(item.recurring && scope === 'series');
+  const docBounds = resolveDocumentWallBounds(item, displayTimeZone, document);
+  const tzField = docBounds.timezone ? { timezone: docBounds.timezone } : {};
+
+  // 1) All-day or day-to-day move (Week Stacked, Month, or All-day strip)
+  if (kind === 'move' && (isDayToDay || isAllDayDrop || docBounds.allDay)) {
+    const move = computeDayToDayEventMove({
+      item,
+      targetDate,
+      originDate,
+      timezone: displayTimeZone,
+      document,
+    });
+    if (!move.changed) {
+      return { changed: false, patch: {}, previousPatch: {} };
+    }
+    return {
+      changed: true,
+      patch: {
+        start: move.start,
+        end: move.end,
+        ...(move.timezone ? { timezone: move.timezone } : {}),
+      },
+      previousPatch: {
+        start: move.previousStart,
+        end: move.previousEnd,
+        ...(move.previousTimezone ? { timezone: move.previousTimezone } : {}),
+      },
+    };
+  }
+
+  // 2) Timed resize in CalendarTimeGrid
+  if (kind === 'resize') {
+    const deviceEndWall = formatWallClockAtMinutes(targetDate, endMinutes ?? 0);
+    if (isSeriesEdit) {
+      // Apply the new occurrence duration onto the series master's own start time & zone.
+      const occStartMs = docBounds.isFloating
+        ? wallToCalendarMs(item.start)
+        : wallClockToInstant(item.start, displayTimeZone);
+      const occNewEndMs = docBounds.isFloating
+        ? wallToCalendarMs(deviceEndWall)
+        : wallClockToInstant(deviceEndWall, displayTimeZone);
+      const newDurationMs = Math.max(
+        MIN_EVENT_DURATION_MINUTES * 60_000,
+        Number.isFinite(occNewEndMs - occStartMs) ? occNewEndMs - occStartMs : 60 * 60_000,
+      );
+      let nextMasterEnd: string;
+      if (docBounds.isFloating || !docBounds.timezone) {
+        const masterStartMs = wallToCalendarMs(docBounds.start);
+        nextMasterEnd = calendarMsToWall(masterStartMs + newDurationMs);
+      } else {
+        const masterStartMs = wallClockToInstant(docBounds.start, docBounds.timezone);
+        nextMasterEnd = normalizeWallWithSeconds(
+          instantToWallClock(masterStartMs + newDurationMs, docBounds.timezone),
+        );
+      }
+      if (nextMasterEnd === docBounds.end) {
+        return { changed: false, patch: {}, previousPatch: {} };
+      }
+      return {
+        changed: true,
+        patch: { end: nextMasterEnd, ...tzField },
+        previousPatch: { end: docBounds.end, ...tzField },
+      };
+    }
+
+    const nextEnd = docBounds.isFloating
+      ? normalizeWallWithSeconds(deviceEndWall)
+      : convertGridWallToEventZone(deviceEndWall, displayTimeZone, docBounds.timezone);
+    if (nextEnd === docBounds.end) {
+      return { changed: false, patch: {}, previousPatch: {} };
+    }
+    return {
+      changed: true,
+      patch: { end: nextEnd, ...tzField },
+      previousPatch: { end: docBounds.end, ...tzField },
+    };
+  }
+
+  // 3) Timed move in CalendarTimeGrid
+  const deviceStartWall = formatWallClockAtMinutes(targetDate, startMinutes ?? 0);
+  const deviceEndWall = formatWallClockAtMinutes(targetDate, endMinutes ?? 60);
+
+  if (isSeriesEdit) {
+    // Convert dragged occurrence's original & new start into the series master's own zone,
+    // compute the wall-clock shift, and apply it onto the series master's start & end!
+    const occOrigStartInMasterZone = docBounds.isFloating
+      ? normalizeWallWithSeconds(item.start)
+      : convertGridWallToEventZone(item.start, displayTimeZone, docBounds.timezone);
+    const occNewStartInMasterZone = docBounds.isFloating
+      ? normalizeWallWithSeconds(deviceStartWall)
+      : convertGridWallToEventZone(deviceStartWall, displayTimeZone, docBounds.timezone);
+    const shiftMs =
+      wallToCalendarMs(occNewStartInMasterZone) - wallToCalendarMs(occOrigStartInMasterZone);
+    if (!Number.isFinite(shiftMs) || shiftMs === 0) {
+      return { changed: false, patch: {}, previousPatch: {} };
+    }
+    const nextMasterStart = calendarMsToWall(wallToCalendarMs(docBounds.start) + shiftMs);
+    const nextMasterEnd = calendarMsToWall(wallToCalendarMs(docBounds.end) + shiftMs);
+    return {
+      changed: true,
+      patch: { start: nextMasterStart, end: nextMasterEnd, ...tzField },
+      previousPatch: { start: docBounds.start, end: docBounds.end, ...tzField },
+    };
+  }
+
+  const nextStart = docBounds.isFloating
+    ? normalizeWallWithSeconds(deviceStartWall)
+    : convertGridWallToEventZone(deviceStartWall, displayTimeZone, docBounds.timezone);
+  const nextEnd = docBounds.isFloating
+    ? normalizeWallWithSeconds(deviceEndWall)
+    : convertGridWallToEventZone(deviceEndWall, displayTimeZone, docBounds.timezone);
+
+  if (nextStart === docBounds.start && nextEnd === docBounds.end) {
+    return { changed: false, patch: {}, previousPatch: {} };
+  }
+  return {
+    changed: true,
+    patch: { start: nextStart, end: nextEnd, ...tzField },
+    previousPatch: { start: docBounds.start, end: docBounds.end, ...tzField },
   };
 }
 
@@ -675,28 +917,97 @@ export function resolveStackedWeekDropDay({
   }
   const originIdx = days.indexOf(originDay);
   const safeOriginIdx = originIdx >= 0 ? originIdx : 0;
+  const stepHeight = defaultDayHeight > 0 ? defaultDayHeight : 84;
 
-  if (dayLayouts && dayLayouts[originDay]) {
-    const originLayout = dayLayouts[originDay];
-    const targetY = originLayout.y + originLayout.height / 2 + translationY;
-    for (const day of days) {
-      const layout = dayLayouts[day];
-      if (layout && targetY >= layout.y && targetY <= layout.y + layout.height) {
-        return day;
-      }
-    }
-    const firstDay = days[0]!;
-    const firstLayout = dayLayouts[firstDay];
-    if (firstLayout && targetY < firstLayout.y) {
-      return firstDay;
-    }
-    return days[days.length - 1] ?? originDay;
+  // Build cumulative vertical ranges from each rendered day's measured height in day order.
+  // FlatList wraps each row in a CellRenderer whose child always reports layout.y === 0,
+  // so summing heights guarantees accurate drop targets across variable-height days.
+  let cursorY = 0;
+  const ranges: { readonly day: string; readonly top: number; readonly bottom: number }[] = [];
+  for (const day of days) {
+    const measuredHeight = dayLayouts?.[day]?.height;
+    const height =
+      typeof measuredHeight === 'number' && Number.isFinite(measuredHeight) && measuredHeight > 0
+        ? measuredHeight
+        : stepHeight;
+    ranges.push({ day, top: cursorY, bottom: cursorY + height });
+    cursorY += height;
   }
 
-  const stepHeight = defaultDayHeight > 0 ? defaultDayHeight : 84;
-  const deltaDays = Math.round(translationY / stepHeight);
-  const targetIdx = clamp(safeOriginIdx + deltaDays, 0, days.length - 1);
-  return days[targetIdx] ?? originDay;
+  const originRange = ranges[safeOriginIdx]!;
+  const targetY = (originRange.top + originRange.bottom) / 2 + translationY;
+  if (targetY < 0) {
+    return ranges[0]!.day;
+  }
+  for (const range of ranges) {
+    if (targetY >= range.top && targetY < range.bottom) {
+      return range.day;
+    }
+  }
+  return ranges[ranges.length - 1]!.day;
+}
+
+export interface ResolveAllDayTaskDropMinutesInput {
+  readonly translationY: number;
+  readonly absoluteY?: number;
+  /** Measured screen Y coordinate of the top edge of the scrollable hour-grid viewport. */
+  readonly gridViewportTop?: number | null;
+  /** Current vertical scroll offset of the 24-hour ScrollView (`0..24*hourHeight`). */
+  readonly scrollOffsetY: number;
+  /** Vertical distance from the dragged all-day chip to the top of the hour-grid viewport. */
+  readonly allDayStripOffset?: number;
+  readonly hourHeight: number;
+  readonly snapMinutes?: 15 | 30;
+}
+
+export interface AllDayTaskDropResolution {
+  readonly droppedInGrid: boolean;
+  readonly startMinutes: number | null;
+}
+
+/**
+ * Resolves whether an All-day strip `Tasks calendar` chip was dropped into the scrolled
+ * 24-hour time grid (accounting for BOTH `scrollOffsetY` and strip-to-grid offset) or
+ * kept inside the All-day strip.
+ */
+export function resolveAllDayTaskDropMinutes({
+  translationY,
+  absoluteY,
+  gridViewportTop,
+  scrollOffsetY,
+  allDayStripOffset = 24,
+  hourHeight,
+  snapMinutes = CALENDAR_DRAG_SNAP_MINUTES,
+}: ResolveAllDayTaskDropMinutesInput): AllDayTaskDropResolution {
+  const safeHourHeight = hourHeight > 0 ? hourHeight : 60;
+  const safeScrollY = Math.max(0, Number.isFinite(scrollOffsetY) ? scrollOffsetY : 0);
+
+  let yInGrid: number | null = null;
+  if (
+    typeof gridViewportTop === 'number' &&
+    Number.isFinite(gridViewportTop) &&
+    typeof absoluteY === 'number' &&
+    Number.isFinite(absoluteY)
+  ) {
+    if (absoluteY < gridViewportTop) {
+      return { droppedInGrid: false, startMinutes: null };
+    }
+    yInGrid = absoluteY - gridViewportTop + safeScrollY;
+  } else {
+    const threshold = Math.max(24, allDayStripOffset);
+    if (translationY < threshold) {
+      return { droppedInGrid: false, startMinutes: null };
+    }
+    yInGrid = Math.max(0, translationY - allDayStripOffset) + safeScrollY;
+  }
+
+  const rawMinutes = (yInGrid / safeHourHeight) * 60;
+  const startMinutes = clamp(
+    snapMinutesToIncrement(rawMinutes, snapMinutes),
+    0,
+    DAY_END_MINUTES - MIN_EVENT_DURATION_MINUTES,
+  );
+  return { droppedInGrid: true, startMinutes };
 }
 
 export interface ResolveMonthGridDropDateInput {

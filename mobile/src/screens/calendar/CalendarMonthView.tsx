@@ -571,28 +571,28 @@ function CalendarMonthViewInner({
         ))}
       </View>
 
-      {/* Drag target banner during day-to-day Month drag (#1122) */}
-      {activeDrag ? (
-        <View
-          testID="calendar-month-drag-banner"
-          style={[
-            styles.dragBanner,
-            {
-              backgroundColor: colors.selectionBg,
-              borderBottomColor: colors.accent,
-              paddingHorizontal: metrics.contentPaddingHorizontal,
-            },
-          ]}
-        >
-          <Text numberOfLines={1} style={[typography.caption, { color: colors.accentText, fontWeight: '600' }]}>
-            {activeDrag.kind === 'task' ? 'Snooze' : 'Move'} “{activeDrag.title}” to{' '}
-            {formatWallDate(activeDrag.targetDate, dateTimePrefs, 'medium') || activeDrag.targetDate}
-          </Text>
-        </View>
-      ) : null}
-
       {/* Full-screen week rows */}
       <View testID="calendar-month-grid-body" onLayout={handleGridLayout} style={styles.gridBody}>
+        {/* Overlay drag target banner (position: absolute so cellHeight never shifts mid-drag) */}
+        {activeDrag ? (
+          <View
+            testID="calendar-month-drag-banner"
+            pointerEvents="none"
+            style={[
+              styles.dragBanner,
+              {
+                backgroundColor: colors.selectionBg,
+                borderBottomColor: colors.accent,
+                paddingHorizontal: metrics.contentPaddingHorizontal,
+              },
+            ]}
+          >
+            <Text numberOfLines={1} style={[typography.caption, { color: colors.accentText, fontWeight: '600' }]}>
+              {activeDrag.kind === 'task' ? 'Snooze' : 'Move'} “{activeDrag.title}” to{' '}
+              {formatWallDate(activeDrag.targetDate, dateTimePrefs, 'medium') || activeDrag.targetDate}
+            </Text>
+          </View>
+        ) : null}
         {weeks.map((week, weekIdx) => (
           <View
             key={week[0]?.date ?? `week-${weekIdx}`}
@@ -884,12 +884,18 @@ const styles = StyleSheet.create({
     letterSpacing: 0.3,
   },
   dragBanner: {
+    position: 'absolute',
+    top: 0,
+    left: 0,
+    right: 0,
+    zIndex: 20,
     paddingVertical: 6,
     borderBottomWidth: 1,
   },
   gridBody: {
     flex: 1,
     minHeight: 0,
+    position: 'relative',
   },
   weekRow: {
     flex: 1,

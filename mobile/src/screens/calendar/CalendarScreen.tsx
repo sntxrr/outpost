@@ -43,12 +43,10 @@ import type { CapabilitySource } from '@/auth/capabilities';
 import {
   addCivilDays,
   calendarDateTimePrefsFromServer,
-  convertWallClock,
   formatWallDate,
   formatWallTime,
   instantToWallClock,
   isValidCivilDate,
-  isValidTimeZone,
   type CalendarDateTimePreferences,
   type CalendarResource,
 } from '@/calendar-primitives';
@@ -109,8 +107,9 @@ import {
 import {
   buildTaskSnoozeUndoTarget,
   canDragScheduleItem,
+  canEditRecurringSeriesOnDrag,
   canResizeScheduleItem,
-  computeDayToDayEventMove,
+  computeEventGesturePatch,
   computeTaskSnoozeTarget,
   formatMinutesHHMM,
   formatWallClockAtMinutes,
@@ -183,6 +182,7 @@ const SWIPE_COMMIT_DISTANCE_PT = 48;
 const SWIPE_COMMIT_VELOCITY = 0.45;
 const SWIPE_HORIZONTAL_RATIO = 1.5;
 const TABLET_CALENDAR_MIN_WIDTH = 768;
+const UNDO_TOAST_AUTO_DISMISS_MS = 6_000;
 
 const EMPTY_CALENDARS: readonly CalendarResource[] = [];
 const EMPTY_SYNC_CONNECTIONS: readonly CalendarSyncConnection[] = [];
@@ -212,61 +212,15 @@ interface PendingRecurringScopePrompt {
   readonly endMinutes?: number;
   readonly isAllDayDrop?: boolean;
   readonly isDayToDay?: boolean;
+  /** Whether `"All events"` is valid for this move/resize (S7: structured rule & no fixed-weekday day change). */
+  readonly canApplyToSeries?: boolean;
+  /** Prefetched series master document when prompting scope online. */
+  readonly seriesDocument?: CalendarEventDocument | null;
 }
 
 interface CalendarUndoState {
   readonly message: string;
   readonly undo: () => Promise<void>;
-}
-
-function resolveEventWallBoundsForUndo(
-  item: ProjectedEventItem,
-  doc: CalendarEventDocument | null,
-  fallbackZone: string,
-): {
-  readonly start: string;
-  readonly end: string;
-  readonly timezone?: string;
-} {
-  if (item.allDay) {
-    const start = doc?.start?.slice(0, 10) || item.firstDay;
-    const end =
-      doc?.end && doc.end.trim().length === 10
-        ? doc.end.slice(0, 10)
-        : addCivilDays(item.lastDay, 1);
-    return { start, end };
-  }
-  const tz =
-    doc?.timezone && isValidTimeZone(doc.timezone)
-      ? doc.timezone
-      : doc?.start_zone && isValidTimeZone(doc.start_zone)
-        ? doc.start_zone
-        : item.sourceZone && isValidTimeZone(item.sourceZone)
-          ? item.sourceZone
-          : fallbackZone;
-  const pickWall = (wall?: string, raw?: string, projected?: string) => {
-    if (wall && wall.trim().length >= 16) {
-      const trimmed = wall.trim();
-      return trimmed.length === 16 ? `${trimmed}:00` : trimmed.slice(0, 19);
-    }
-    if (raw && /(Z|[+-]\d{2}:?\d{2})$/i.test(raw)) {
-      const ms = Date.parse(raw);
-      if (!Number.isNaN(ms)) {
-        return instantToWallClock(ms, tz).slice(0, 19);
-      }
-    }
-    if (raw && raw.trim().length >= 16) {
-      const trimmed = raw.trim();
-      return trimmed.length === 16 ? `${trimmed}:00` : trimmed.slice(0, 19);
-    }
-    const proj = (projected ?? item.start).trim();
-    return proj.length === 16 ? `${proj}:00` : proj.slice(0, 19);
-  };
-  return {
-    start: pickWall(doc?.wall_start, doc?.start, item.start),
-    end: pickWall(doc?.wall_end, doc?.end, item.end),
-    timezone: tz,
-  };
 }
 
 function getInFlightVisibilitySet(queryClient: QueryClient): Set<string> {
@@ -677,10 +631,32 @@ function CalendarScreenInner({
   const [undoToast, setUndoToast] = useState<CalendarUndoState | null>(null);
   const [undoBusy, setUndoBusy] = useState(false);
   const [gestureBusy, setGestureBusy] = useState(false);
+  const gestureBusyRef = useRef(false);
   const [recurringPrompt, setRecurringPrompt] = useState<PendingRecurringScopePrompt | null>(null);
   const [guestConfirmPlan, setGuestConfirmPlan] = useState<GestureEventEditPlan | null>(null);
   const [selectedGestureSenderId, setSelectedGestureSenderId] = useState<string | null>(null);
   const activeGestureLockRef = useRef(false);
+
+  // N10: Auto-dismiss Undo toast after 6s with .unref() + cleanup (0 open handles in Jest).
+  useEffect(() => {
+    if (!undoToast) {
+      return;
+    }
+    const timer = setTimeout(() => {
+      setUndoToast((current) => (current === undoToast ? null : current));
+    }, UNDO_TOAST_AUTO_DISMISS_MS);
+    if (
+      typeof timer === 'object' &&
+      timer &&
+      'unref' in timer &&
+      typeof timer.unref === 'function'
+    ) {
+      timer.unref();
+    }
+    return () => {
+      clearTimeout(timer);
+    };
+  }, [undoToast]);
   const [editorState, setEditorState] = useState<
     | { readonly mode: 'create'; readonly initialDraft: CalendarEventEditorDraft }
     | {
@@ -1308,13 +1284,20 @@ function CalendarScreenInner({
     apiClient,
     Boolean(apiClient && !isOffline),
   );
-  const rawSendingIdentities = sendingIdentitiesQuery.data ?? EMPTY_SENDING_IDENTITIES;
+  const cachedSendingIdentities =
+    queryClient.getQueryData<readonly CalendarSendingIdentity[]>(
+      CALENDAR_QUERY_KEYS.sendingIdentities,
+    ) ?? EMPTY_SENDING_IDENTITIES;
+  const rawSendingIdentities =
+    sendingIdentitiesQuery.data ??
+    (cachedSendingIdentities.length > 0 ? cachedSendingIdentities : EMPTY_SENDING_IDENTITIES);
 
   const commitEventGestureEdit = useCallback(
     async (
       plan: GestureEventEditPlan,
       options: { readonly notifyAttendees: boolean; readonly sendFrom?: string },
     ) => {
+      gestureBusyRef.current = true;
       setGestureBusy(true);
       setInlineNotice(null);
       try {
@@ -1415,6 +1398,7 @@ function CalendarScreenInner({
       } catch (err) {
         setInlineNotice(getErrorMessage(err, 'Could not update event.'));
       } finally {
+        gestureBusyRef.current = false;
         setGestureBusy(false);
       }
     },
@@ -1426,6 +1410,9 @@ function CalendarScreenInner({
       req: PendingRecurringScopePrompt,
       chosenScope?: CalendarEventEditScope,
     ) => {
+      if (gestureBusyRef.current || undoBusy) {
+        return;
+      }
       const { item } = req;
       if (req.kind === 'resize' ? !canResizeScheduleItem(item) : !canDragScheduleItem(item)) {
         return;
@@ -1436,8 +1423,41 @@ function CalendarScreenInner({
         return;
       }
 
+      // S7: Before prompting scope for a repeating event online, fetch the series master
+      // so we know whether `"All events"` is valid (structured rule & no fixed-weekday day move).
       if (item.recurring && !chosenScope) {
-        setRecurringPrompt(req);
+        if (!apiClient) {
+          setInlineNotice('Calendar service unavailable.');
+          return;
+        }
+        gestureBusyRef.current = true;
+        setGestureBusy(true);
+        let seriesDoc: CalendarEventDocument | null = null;
+        try {
+          seriesDoc = await fetchCalendarEventDetail(apiClient, item.event.id, {
+            recurrenceId: null,
+          });
+          queryClient.setQueryData(CALENDAR_QUERY_KEYS.eventDetail(item.event.id, null), seriesDoc);
+        } catch (err) {
+          setInlineNotice(getErrorMessage(err, 'Could not load event details before updating.'));
+          gestureBusyRef.current = false;
+          setGestureBusy(false);
+          return;
+        }
+        gestureBusyRef.current = false;
+        setGestureBusy(false);
+
+        const dayChanged = req.targetDate !== (req.originDate ?? item.firstDay);
+        const canApplyToSeries = canEditRecurringSeriesOnDrag({
+          kind: req.kind,
+          dayChanged,
+          document: seriesDoc,
+        });
+        setRecurringPrompt({
+          ...req,
+          canApplyToSeries,
+          seriesDocument: seriesDoc,
+        });
         return;
       }
 
@@ -1452,11 +1472,14 @@ function CalendarScreenInner({
           queryClient.getQueryData<CalendarEventDocument>(
             CALENDAR_QUERY_KEYS.eventDetail(item.event.id, item.event.recurrence_id),
           ) ?? null;
+      } else if (effectiveScope === 'series' && req.seriesDocument) {
+        doc = req.seriesDocument;
       } else {
         if (!apiClient) {
           setInlineNotice('Calendar service unavailable.');
           return;
         }
+        gestureBusyRef.current = true;
         setGestureBusy(true);
         try {
           doc = await fetchCalendarEventDetail(apiClient, item.event.id, {
@@ -1468,70 +1491,42 @@ function CalendarScreenInner({
           );
         } catch (err) {
           setInlineNotice(getErrorMessage(err, 'Could not load event details before updating.'));
+          gestureBusyRef.current = false;
           setGestureBusy(false);
           return;
         }
+        gestureBusyRef.current = false;
         setGestureBusy(false);
       }
 
-      const prevBounds = resolveEventWallBoundsForUndo(item, doc, dualTimeZone.deviceZone);
-      let patch: CalendarEventPatchFieldsPayload;
-      let previousPatch: CalendarEventPatchFieldsPayload;
-      let summaryLabel: string;
+      // B1 + S4: Compute timing patch preserving event timezone, floating semantics, and
+      // series master start/end date when `scope === 'series'`.
+      const computed = computeEventGesturePatch({
+        kind: req.kind,
+        item,
+        targetDate: req.targetDate,
+        originDate: req.originDate,
+        startMinutes: req.startMinutes,
+        endMinutes: req.endMinutes,
+        isAllDayDrop: req.isAllDayDrop,
+        isDayToDay: req.isDayToDay,
+        displayTimeZone: dualTimeZone.deviceZone,
+        scope: effectiveScope,
+        document: doc,
+      });
+      if (!computed.changed) {
+        return;
+      }
 
+      let summaryLabel: string;
       if (req.kind === 'resize') {
         const deviceEndWall = formatWallClockAtMinutes(req.targetDate, req.endMinutes ?? 0);
-        const eventZone = prevBounds.timezone || dualTimeZone.deviceZone;
-        const endWall =
-          eventZone !== dualTimeZone.deviceZone
-            ? convertWallClock(deviceEndWall, dualTimeZone.deviceZone, eventZone) || deviceEndWall
-            : deviceEndWall;
-        patch = {
-          end: endWall,
-          timezone: eventZone,
-        };
-        previousPatch = {
-          end: prevBounds.end,
-          ...(prevBounds.timezone ? { timezone: prevBounds.timezone } : {}),
-        };
-        const endLabel = formatWallTime(deviceEndWall, dateTimePrefs);
-        summaryLabel = `Resized "${item.title}" to ${endLabel}`;
+        summaryLabel = `Resized "${item.title}" to ${formatWallTime(deviceEndWall, dateTimePrefs)}`;
       } else if (req.isDayToDay || req.isAllDayDrop || item.allDay) {
-        const move = computeDayToDayEventMove({
-          item,
-          targetDate: req.targetDate,
-          originDate: req.originDate,
-          timezone: dualTimeZone.deviceZone,
-          document: doc,
-        });
-        if (!move.changed) {
-          return;
-        }
-        patch = {
-          start: move.start,
-          end: move.end,
-          ...(move.timezone ? { timezone: move.timezone } : {}),
-        };
-        previousPatch = {
-          start: move.previousStart,
-          end: move.previousEnd,
-          ...(move.previousTimezone ? { timezone: move.previousTimezone } : {}),
-        };
         summaryLabel = `Moved "${item.title}" to ${formatWallDate(req.targetDate, dateTimePrefs, 'short') || req.targetDate}`;
       } else {
-        const startWall = formatWallClockAtMinutes(req.targetDate, req.startMinutes ?? 0);
-        const endWall = formatWallClockAtMinutes(req.targetDate, req.endMinutes ?? 60);
-        patch = {
-          start: startWall,
-          end: endWall,
-          timezone: dualTimeZone.deviceZone,
-        };
-        previousPatch = {
-          start: prevBounds.start,
-          end: prevBounds.end,
-          ...(prevBounds.timezone ? { timezone: prevBounds.timezone } : {}),
-        };
-        summaryLabel = `Moved "${item.title}" to ${formatWallTime(startWall, dateTimePrefs)}`;
+        const deviceStartWall = formatWallClockAtMinutes(req.targetDate, req.startMinutes ?? 0);
+        summaryLabel = `Moved "${item.title}" to ${formatWallTime(deviceStartWall, dateTimePrefs)}`;
       }
 
       const attendees = doc?.attendees ?? [];
@@ -1542,8 +1537,8 @@ function CalendarScreenInner({
       const plan: GestureEventEditPlan = {
         kind: req.kind,
         item,
-        patch,
-        previousPatch,
+        patch: computed.patch,
+        previousPatch: computed.previousPatch,
         summaryLabel,
         scope: effectiveScope,
         recurrenceId: effectiveRecurrenceId,
@@ -1553,10 +1548,27 @@ function CalendarScreenInner({
         attendees,
       };
 
+      // S6: Apply organizer-matched check BOTH online AND offline (when sending identities are cached)
       if (isOffline) {
         if (hasExternalAttendees) {
-          setGuestConfirmPlan(plan);
-          return;
+          if (isSyncedCalendar) {
+            setGuestConfirmPlan(plan);
+            return;
+          }
+          const organizer = doc?.organizer?.trim();
+          const matchingIdentities = filterSendingIdentitiesForOrganizer(
+            rawSendingIdentities,
+            organizer,
+          );
+          const knownNonOrganizer =
+            Boolean(organizer) &&
+            rawSendingIdentities.length > 0 &&
+            matchingIdentities.length === 0;
+          if (!knownNonOrganizer) {
+            setSelectedGestureSenderId(null);
+            setGuestConfirmPlan(plan);
+            return;
+          }
         }
         await commitEventGestureEdit(plan, { notifyAttendees: false });
         return;
@@ -1593,6 +1605,7 @@ function CalendarScreenInner({
       queryClient,
       rawSendingIdentities,
       sendingIdentitiesQuery.isLoading,
+      undoBusy,
     ],
   );
 
@@ -1602,6 +1615,7 @@ function CalendarScreenInner({
         kind: 'move',
         item: payload.item,
         targetDate: payload.targetDate,
+        originDate: payload.originDate,
         startMinutes: payload.startMinutes,
         endMinutes: payload.endMinutes,
         isAllDayDrop: payload.isAllDayDrop,
@@ -1642,7 +1656,7 @@ function CalendarScreenInner({
       targetDate: string,
       options: { readonly startMinutes?: number | null; readonly clearDueTime?: boolean } = {},
     ) => {
-      if (!canDragScheduleItem(item)) {
+      if (gestureBusyRef.current || undoBusy || !canDragScheduleItem(item)) {
         return;
       }
       const target = computeTaskSnoozeTarget({
@@ -1660,6 +1674,7 @@ function CalendarScreenInner({
         ? `Snoozed "${item.title}" to ${dateLabel} ${target.dueTime}`
         : `Snoozed "${item.title}" to ${dateLabel}`;
 
+      gestureBusyRef.current = true;
       setGestureBusy(true);
       setInlineNotice(null);
       try {
@@ -1736,10 +1751,20 @@ function CalendarScreenInner({
       } catch (err) {
         setInlineNotice(getErrorMessage(err, 'Could not snooze task right now.'));
       } finally {
+        gestureBusyRef.current = false;
         setGestureBusy(false);
       }
     },
-    [apiClient, dateTimePrefs, dualTimeZone.deviceZone, isOffline, queryClient, queueEngine, wave2StagingStore],
+    [
+      apiClient,
+      dateTimePrefs,
+      dualTimeZone.deviceZone,
+      isOffline,
+      queryClient,
+      queueEngine,
+      undoBusy,
+      wave2StagingStore,
+    ],
   );
 
   const handleDropTimeGridTask = useCallback(
@@ -3058,7 +3083,9 @@ function CalendarScreenInner({
                   : 'Move repeating event'}
               </Text>
               <Text style={[typography.secondary, { color: colors.textSecondary }]}>
-                Apply this change to only this occurrence or every event in the series?
+                {recurringPrompt.canApplyToSeries !== false
+                  ? 'Apply this change to only this occurrence or every event in the series?'
+                  : 'Only this event can be moved here because the repeat rule fixes specific days or uses a custom rule.'}
               </Text>
               <View style={styles.confirmActions}>
                 <Pressable
@@ -3082,27 +3109,29 @@ function CalendarScreenInner({
                     This event
                   </Text>
                 </Pressable>
-                <Pressable
-                  testID="calendar-recurring-scope-series"
-                  disabled={gestureBusy}
-                  onPress={() => {
-                    const pending = recurringPrompt;
-                    setRecurringPrompt(null);
-                    void prepareAndApplyEventGesture(pending, 'series');
-                  }}
-                  style={[
-                    styles.confirmBtn,
-                    {
-                      backgroundColor: colors.bgCanvas,
-                      borderColor: colors.borderStrong,
-                      borderRadius: radii.sm,
-                    },
-                  ]}
-                >
-                  <Text style={[typography.bodyMedium, { color: colors.textPrimary }]}>
-                    All events
-                  </Text>
-                </Pressable>
+                {recurringPrompt.canApplyToSeries !== false ? (
+                  <Pressable
+                    testID="calendar-recurring-scope-series"
+                    disabled={gestureBusy}
+                    onPress={() => {
+                      const pending = recurringPrompt;
+                      setRecurringPrompt(null);
+                      void prepareAndApplyEventGesture(pending, 'series');
+                    }}
+                    style={[
+                      styles.confirmBtn,
+                      {
+                        backgroundColor: colors.bgCanvas,
+                        borderColor: colors.borderStrong,
+                        borderRadius: radii.sm,
+                      },
+                    ]}
+                  >
+                    <Text style={[typography.bodyMedium, { color: colors.textPrimary }]}>
+                      All events
+                    </Text>
+                  </Pressable>
+                ) : null}
                 <Pressable
                   testID="calendar-recurring-scope-cancel"
                   onPress={() => setRecurringPrompt(null)}
@@ -3170,7 +3199,7 @@ function CalendarScreenInner({
                 </Text>
               ) : null}
 
-              {!isOffline && !guestConfirmPlan.isSyncedCalendar && gestureMatchingSenders.length > 1 ? (
+              {!guestConfirmPlan.isSyncedCalendar && gestureMatchingSenders.length > 1 ? (
                 <View style={styles.senderGroup}>
                   <Text style={[typography.caption, { color: colors.textSecondary }]}>
                     Send from
@@ -3200,7 +3229,18 @@ function CalendarScreenInner({
                 </View>
               ) : null}
 
-              {!isOffline && !guestConfirmPlan.isSyncedCalendar && sendingIdentitiesQuery.isLoading ? (
+              {isOffline &&
+              !guestConfirmPlan.isSyncedCalendar &&
+              gestureMatchingSenders.length === 0 ? (
+                <Text
+                  testID="calendar-gesture-guest-offline-no-sender"
+                  style={[typography.caption, { color: colors.textMuted }]}
+                >
+                  No sending address is cached offline. Queue to hold in Pending Changes and choose a sender when back online, or queue without emailing.
+                </Text>
+              ) : !isOffline &&
+                !guestConfirmPlan.isSyncedCalendar &&
+                sendingIdentitiesQuery.isLoading ? (
                 <Text style={[typography.caption, { color: colors.textMuted }]}>
                   Loading your sending addresses…
                 </Text>
