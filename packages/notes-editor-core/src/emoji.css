@@ -1,5 +1,3 @@
-@reference "../../styles.css";
-
 @layer components.emoji {
   .popover.emoji-picker-popover {
     inline-size: min(21rem, calc(100vw - 1rem));

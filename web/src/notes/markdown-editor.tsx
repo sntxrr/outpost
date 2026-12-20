@@ -1,58 +1,64 @@
-import {
-  autocompletion,
-  pickedCompletion,
-  type Completion,
-  type CompletionSource,
-} from '@codemirror/autocomplete';
-import { history, historyKeymap, isolateHistory } from '@codemirror/commands';
-import { markdown, markdownLanguage } from '@codemirror/lang-markdown';
-import { syntaxTree } from '@codemirror/language';
-import { Compartment, EditorSelection, EditorState, Facet, Text, type Range } from '@codemirror/state';
-import {
-  Decoration,
-  drawSelection,
-  EditorView,
-  keymap,
-  placeholder as cmPlaceholder,
-  tooltips,
-  ViewPlugin,
-  WidgetType,
-  type ViewUpdate,
-} from '@codemirror/view';
+import { Compartment, EditorSelection, EditorState, Facet, Text } from '@codemirror/state';
+import { EditorView, type ViewUpdate } from '@codemirror/view';
 import { QueryObserver, useQueryClient, type QueryClient } from '@tanstack/react-query';
 import { useNavigate, useSearch } from '@tanstack/react-router';
 import { Info } from 'lucide-react';
 import { lazy, Suspense, useCallback, useDeferredValue, useEffect, useEffectEvent, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+import {
+  completeWikilink,
+  concealedFrontmatterMinPos,
+  createRawExtension,
+  createStandaloneMarkdownState as coreCreateStandaloneMarkdownState,
+  createStyledExtension,
+  defaultEditorAnchor,
+  detectLineSeparator,
+  emojiStorageAdapter,
+  filterTaskWikilinkSuggestions,
+  flushActiveTableEditor,
+  frontmatterRange,
+  isRelativeNoteWikilinkTarget,
+  itemLinkHostAdapter,
+  leadingHeading,
+  noteWikilinkStem,
+  parseTaskWikilinkRef,
+  positionStoreAdapter,
+  propertyEdit,
+  searchHighlight,
+  searchTerms,
+  serializeEditorDoc,
+  standaloneEditorSurface,
+  styledTagOptions,
+  syncEditorDoc,
+  tagAutocompleteAdapter,
+  wikilinkHostAdapter,
+  type EditorMode,
+  type ItemLinkHostAdapter,
+  type OpenTemplatePicker,
+  type StandaloneEditorSurface,
+  type TaskWikilinkCandidate,
+  type TaskWikilinkResolveState,
+  type WikilinkHostAdapter,
+  type WikilinkResolution,
+  type WikilinkResolveState,
+  type WikilinkSuggestion,
+} from '@outpost/notes-editor-core';
+import '@outpost/notes-editor-core/styles.css';
 import { apiClient } from '../api/client';
 import { capabilitiesQuery, preferencesQuery } from '../api/queries';
 import { APIError, requireData } from '../api/result';
 import type { components } from '../api/schema';
-import { emojiShortcodeExtension } from '../components/emoji/codemirror-emoji';
+import { fetchSharedTags } from '../api/tags';
+import { browserEmojiStorage } from '../components/emoji/emoji-data';
 import { IconButton } from '../components/ui/icon-button';
 import { Popover } from '../components/ui/popover';
 import { useDriveUploads } from '../drive/uploads';
 import { useIsPhone } from '../lib/phone';
 import { readRecentItems } from '../shell/recent-items';
 import { searchWorkspaceLinks } from '../tasks/api/links';
-import { canCompleteInMarkdown } from './attachment-actions';
+import type { NoteDocument } from './api';
 import { AttachmentPicker } from './attachment-picker';
-import {
-  concealedFrontmatterMinPos,
-  createEditorEscapeExtension,
-  createMarkdownEditorState,
-  createRawExtension,
-  createStyledExtension,
-  defaultEditorAnchor,
-  detectLineSeparator,
-  editorDefaultKeymap,
-  externalSync,
-  outpostSyntaxTheme,
-  propertyEdit,
-  serializeEditorDoc,
-  syncEditorDoc,
-  type EditorMode,
-} from './editor-buffer';
+import { createMarkdownEditorState } from './editor-buffer';
 import {
   createEditorPositionController,
   readEditorScroll,
@@ -60,56 +66,39 @@ import {
   type EditorPositionController,
 } from './editor-position';
 import { emptyFormatState, FormatBar, readFormatState, sameFormatState, type FormatState } from './format-bar';
-import { frontmatterRange, leadingHeading } from './frontmatter';
-import { idleSourceDecorations, revealSource } from './idle-source';
 import { openItemLink, resolveItemLink, type WorkspaceCapabilities } from './item-link-api';
 import {
-  completeItemLink,
-  guardedCompletionKeymap,
   itemLinkAutocompleteScope,
-  notesAutocompletion,
-  noteWikilinkStem,
   type ItemLinkAutocompleteScope,
 } from './item-link-autocomplete';
-import { itemLinkScope, itemLinkWidgets, type ItemLinkScope } from './item-links';
-import { isPlainLinkClick, noteLinkHref, resolveWikilink, suggestWikilinks } from './link-api';
-import { listIndentKeymap, markdownReturnKeymap } from './list-editing';
+import { noteLinkHref, resolveWikilink, suggestWikilinks } from './link-api';
 import { NoteOutline } from './note-outline';
-import { obsidianSyntax } from './obsidian-syntax';
+import type { SourcePatch } from './note-properties';
 import { NoteLinkedTasks, RelatedNotes } from './related-notes';
 import {
-  clampEditorSelection,
   editorPositionKey,
   readEditorPosition,
   resolveInitialEditorPosition,
+  webPositionStoreAdapter,
   type ResolvedInitialPosition,
 } from './resume';
-import { searchHighlight, searchTerms } from './search-highlight';
-import { formattingKeys, type OpenTemplatePicker } from './styled-actions';
-import { styledMarkdown, styledTagOptions } from './styled-markdown';
-import { flushActiveTableEditor, styledTableEditor, tableWikilinkHandler, type TableWikilinkHandler } from './table-editor';
-import { fetchSharedTags } from '../api/tags';
-import { noteTagAutocompleteScope } from './tag-autocomplete';
 import { useAttachments } from './use-attachments';
-import { wikilinkScope } from './wikilink-editor';
-import type { NoteDocument } from './api';
-import type { SourcePatch } from './note-properties';
+import { createWebWikilinkHostAdapter } from './wikilink-editor';
 import './notes.css';
 
 const NoteProperties = lazy(() => import('./note-properties').then((module) => ({ default: module.NoteProperties })));
 
-type WikilinkResolution = components['schemas']['WikilinkResolution'];
-type WikilinkSuggestion = components['schemas']['WikilinkSuggestion'];
 type TaskResource = components['schemas']['TaskResource'];
 
-export interface TaskWikilinkCandidate {
-  id: string;
-  ref: string;
-  title: string;
-  deleted_at?: string;
-  archived_at?: string;
-  subtasks?: readonly TaskWikilinkCandidate[] | null;
-}
+export {
+  completeWikilink as completeStandaloneWikilink,
+  filterTaskWikilinkSuggestions,
+  isRelativeNoteWikilinkTarget,
+  parseTaskWikilinkRef,
+  standaloneEditorSurface,
+  type StandaloneEditorSurface,
+  type TaskWikilinkCandidate,
+};
 
 export interface StandaloneWikilinkScope {
   queryClient: QueryClient;
@@ -123,326 +112,106 @@ export interface StandaloneWikilinkScope {
   openTask: (ref: string) => void;
 }
 
-export const standaloneWikilinkScope = Facet.define<StandaloneWikilinkScope, StandaloneWikilinkScope | undefined>({
-  combine: (values) => values[0],
-});
-
-/**
- * Returns true when a wikilink target/query depends on a relative Note path or
- * self-heading (`#Heading`, `./foo`, `../bar`), which has no meaning outside a
- * specific Note document.
- */
-export function isRelativeNoteWikilinkTarget(target: string): boolean {
-  const withoutLabel = target.split('|', 1)[0]?.trim() ?? '';
-  return withoutLabel.startsWith('#') || withoutLabel.startsWith('./') || withoutLabel.startsWith('../');
+function hasLiveQueryClient(client: QueryClient | undefined): client is QueryClient {
+  return Boolean(client && typeof client.getQueryCache === 'function' && typeof client.fetchQuery === 'function');
 }
 
-/**
- * Parses a wikilink target into a canonical `T-` ref (e.g. `t-1` -> `T-01`,
- * `T-012|Label` -> `T-12`), or returns null if the target is not a task ref.
- */
-export function parseTaskWikilinkRef(target: string): string | null {
-  const withoutLabel = target.split('|', 1)[0] ?? '';
-  const withoutHeading = withoutLabel.split('#', 1)[0] ?? '';
-  const match = /^t-0*([1-9]\d*)$/i.exec(withoutHeading.trim());
-  if (!match) return null;
-  const num = Number(match[1]);
-  if (!Number.isSafeInteger(num) || num <= 0) return null;
-  return num < 10 ? `T-0${num}` : `T-${num}`;
-}
-
-/**
- * Filters and ranks active Tasks and 1-level Subtasks for `[[` autocomplete.
- * Excludes trashed and archived tasks.
- */
-export function filterTaskWikilinkSuggestions(
-  tasks: readonly TaskWikilinkCandidate[],
-  query: string,
-  limit = 10,
-): TaskWikilinkCandidate[] {
-  const flat: TaskWikilinkCandidate[] = [];
-  const seen = new Set<string>();
-  const push = (item: TaskWikilinkCandidate) => {
-    if (item.deleted_at || item.archived_at || seen.has(item.id)) return;
-    seen.add(item.id);
-    flat.push(item);
-    for (const sub of item.subtasks ?? []) {
-      if (sub.deleted_at || sub.archived_at || seen.has(sub.id)) continue;
-      seen.add(sub.id);
-      flat.push(sub);
-    }
-  };
-  for (const task of tasks) push(task);
-
-  const raw = query.trim().toLowerCase();
-  if (!raw) return flat.slice(0, limit);
-
-  const normalizedQuery = parseTaskWikilinkRef(raw)?.toLowerCase() ?? null;
-  const digitPrefix = /^t-0*(\d+)$/i.exec(raw)?.[1] ?? null;
-
-  const scored: { item: TaskWikilinkCandidate; rank: number; order: number }[] = [];
-  flat.forEach((item, order) => {
-    const refLower = item.ref.toLowerCase();
-    const unpaddedRef = refLower.replace(/^t-0+/, 't-');
-    const titleLower = item.title.toLowerCase();
-    const refDigits = refLower.replace(/^t-0*/, '');
-
-    let rank = -1;
-    if (refLower === raw || unpaddedRef === raw || (normalizedQuery !== null && refLower === normalizedQuery)) {
-      rank = 0;
-    } else if (
-      refLower.startsWith(raw)
-      || unpaddedRef.startsWith(raw)
-      || (digitPrefix !== null && refDigits.startsWith(digitPrefix))
-    ) {
-      rank = 1;
-    } else if (titleLower.startsWith(raw)) {
-      rank = 2;
-    } else if (titleLower.includes(raw) || refLower.includes(raw)) {
-      rank = 3;
-    }
-    if (rank >= 0) scored.push({ item, rank, order });
-  });
-
-  scored.sort((a, b) => a.rank - b.rank || a.order - b.order);
-  return scored.slice(0, limit).map((entry) => entry.item);
-}
-
-function insertWikilinkCompletion(insert: string): Completion['apply'] {
-  return (view, completion, from, to) => {
-    view.dispatch({
-      changes: { from, to, insert },
-      selection: { anchor: from + insert.length },
-      annotations: [pickedCompletion.of(completion), isolateHistory.of('full')],
-      userEvent: 'input.complete',
-      scrollIntoView: true,
-    });
-  };
-}
-
-export const completeStandaloneWikilink: CompletionSource = async (context) => {
-  const { state, pos } = context;
-  const scope = state.facet(standaloneWikilinkScope);
-  if (!scope || !canCompleteInMarkdown(state, pos)) return null;
-  const match = context.matchBefore(/(?<![!\[\\])\[\[[^\][|\r\n]{0,160}/);
-  if (!match) return null;
-
-  const controller = new AbortController();
-  context.addEventListener('abort', () => controller.abort(), { onDocChange: true });
-  const query = match.text.slice(2);
-  const taskPrefixed = /^t-/i.test(query.trim());
-  const skipNotes = isRelativeNoteWikilinkTarget(query);
-
-  const [noteItems, taskItems] = await Promise.all([
-    skipNotes
-      ? Promise.resolve([] as readonly WikilinkSuggestion[])
-      : scope.suggestNotes(query, controller.signal).catch(() => [] as readonly WikilinkSuggestion[]),
-    scope.enableTaskLinks
-      ? scope.suggestTasks(query, controller.signal).catch(() => [] as readonly TaskWikilinkCandidate[])
-      : Promise.resolve([] as readonly TaskWikilinkCandidate[]),
-  ]);
-  if (context.aborted) return null;
-
-  const noteOptions: Completion[] = noteItems.map((item) => ({
-    label: item.label,
-    detail: item.path,
-    type: 'note',
-    apply: insertWikilinkCompletion(`[[${item.target}]]`),
-  }));
-  const taskOptions: Completion[] = taskItems.map((item) => ({
-    label: item.ref,
-    detail: item.title,
-    type: 'task',
-    apply: insertWikilinkCompletion(`[[${item.ref}]]`),
-  }));
-
-  const options = taskPrefixed ? [...taskOptions, ...noteOptions] : [...noteOptions, ...taskOptions];
-  if (options.length === 0) return null;
-
-  const suffix = state.sliceDoc(pos, Math.min(state.doc.length, pos + 2));
+function toStandaloneWikilinkHostAdapter(scope: StandaloneWikilinkScope): WikilinkHostAdapter {
+  const liveClient = hasLiveQueryClient(scope.queryClient) ? scope.queryClient : null;
   return {
-    from: match.from,
-    to: pos + (/^\]{1,2}/.exec(suffix)?.[0].length ?? 0),
-    filter: false,
-    options,
-  };
-};
-
-const disposeStandaloneWidget = new WeakMap<HTMLElement, () => void>();
-
-class StandaloneWikilinkWidget extends WidgetType {
-  constructor(readonly scope: StandaloneWikilinkScope, readonly target: string) {
-    super();
-  }
-
-  eq(other: StandaloneWikilinkWidget) {
-    return other.scope === this.scope && other.target === this.target;
-  }
-
-  toDOM(view: EditorView) {
-    const { scope, target } = this;
-    const doc = view.dom.ownerDocument;
-    const delimiter = target.indexOf('|');
-    const label = (delimiter < 0 ? target : target.slice(delimiter + 1).trim() || target.slice(0, delimiter)).trim();
-    const wrapper = doc.createElement('span');
-    wrapper.className = 'cm-note-wikilink';
-    const edit = doc.createElement('button');
-    edit.type = 'button';
-    edit.className = 'cm-note-wikilink-edit';
-    edit.textContent = 'Edit';
-    edit.setAttribute('aria-label', `Edit wikilink source: ${label}`);
-    edit.addEventListener('click', () => revealSource(view, view.posAtDOM(wrapper)));
-    wrapper.addEventListener('mousedown', (event) => {
-      if (event.button === 0 && event.target instanceof HTMLElement && event.target.closest('button, a')) {
-        event.preventDefault();
-      }
-    });
-
-    const taskRef = scope.enableTaskLinks ? parseTaskWikilinkRef(target) : null;
-    if (taskRef) {
-      const query = new QueryObserver(scope.queryClient, {
-        queryKey: ['tasks', scope.userID, 'wikilink-ref', taskRef],
-        queryFn: ({ signal }) => scope.resolveTask(taskRef, signal),
-        staleTime: 30_000,
-        retry: false,
-      });
-      let rendered = '';
-      const render = ({ data, status }: ReturnType<typeof query.getCurrentResult>) => {
-        const key = JSON.stringify([status, data]);
-        if (key === rendered) return;
-        rendered = key;
-        let control: HTMLElement;
-        if (data) {
-          const link = doc.createElement('a');
-          link.href = `/tasks/${encodeURIComponent(data.ref)}`;
-          link.title = `${data.ref}: ${data.title}`;
-          link.addEventListener('click', (event) => {
-            if (isPlainLinkClick(event)) {
-              event.preventDefault();
-              scope.openTask(data.ref);
-            }
-          });
-          control = link;
-        } else {
-          control = doc.createElement('span');
-          control.className = 'cm-note-wikilink-missing';
-          if (status === 'success') control.title = 'Task unavailable';
-          if (status === 'error') control.title = 'Could not resolve this task link';
+    suggestNotes: scope.suggestNotes,
+    resolveNote: (target, signal) =>
+      liveClient
+        ? liveClient.fetchQuery({
+            queryKey: ['notes', scope.userID, 'standalone-wikilink', target],
+            queryFn: ({ signal: querySignal }) => scope.resolveNote(target, signal ?? querySignal),
+            staleTime: 30_000,
+          })
+        : scope.resolveNote(target, signal),
+    ...(liveClient
+      ? {
+          subscribeResolveNote: (target, onUpdate) => {
+            const observer = new QueryObserver(liveClient, {
+              queryKey: ['notes', scope.userID, 'standalone-wikilink', target],
+              queryFn: ({ signal }) => scope.resolveNote(target, signal),
+              staleTime: 30_000,
+              retry: false,
+            });
+            const emit = (result: ReturnType<typeof observer.getCurrentResult>) => {
+              const state: WikilinkResolveState = {
+                status: result.status,
+                data: result.data,
+              };
+              onUpdate(state);
+            };
+            const unsubscribe = observer.subscribe(emit);
+            emit(observer.getCurrentResult());
+            return unsubscribe;
+          },
         }
-        control.textContent = label;
-        wrapper.replaceChildren(control, edit);
-        view.requestMeasure();
-      };
-      disposeStandaloneWidget.set(wrapper, query.subscribe(render));
-      render(query.getCurrentResult());
-      return wrapper;
-    }
-
-    const query = new QueryObserver(scope.queryClient, {
-      queryKey: ['notes', scope.userID, 'standalone-wikilink', target],
-      queryFn: ({ signal }) => scope.resolveNote(target, signal),
-      staleTime: 30_000,
-      retry: false,
-    });
-    let rendered = '';
-    const render = ({ data, status }: ReturnType<typeof query.getCurrentResult>) => {
-      const key = JSON.stringify([status, data]);
-      if (key === rendered) return;
-      rendered = key;
-      let control: HTMLElement;
-      if (data?.target && data.target.in_note_folder) {
-        const destination = data.target;
-        const link = doc.createElement('a');
-        link.href = noteLinkHref(destination.id, data.heading_line);
-        link.addEventListener('click', (event) => {
-          if (isPlainLinkClick(event)) {
-            event.preventDefault();
-            scope.openNote(destination.id, data.heading_line);
-          }
-        });
-        control = link;
-      } else {
-        control = doc.createElement('span');
-        control.className = 'cm-note-wikilink-missing';
-        if (data?.status === 'ambiguous') control.title = 'Multiple Notes match. Edit the link to use a folder path.';
-        if (data?.status === 'missing') control.title = 'Note unavailable';
-        if (status === 'error') control.title = 'Could not resolve this link';
-      }
-      control.textContent = label;
-      wrapper.replaceChildren(control, edit);
-      view.requestMeasure();
-    };
-    disposeStandaloneWidget.set(wrapper, query.subscribe(render));
-    render(query.getCurrentResult());
-    return wrapper;
-  }
-
-  destroy(dom: HTMLElement) {
-    disposeStandaloneWidget.get(dom)?.();
-    disposeStandaloneWidget.delete(dom);
-  }
+      : {}),
+    openNote: scope.openNote,
+    noteHref: noteLinkHref,
+    allowRelativeTargets: false,
+    allowNonNoteDownloads: false,
+    enableTaskLinks: scope.enableTaskLinks,
+    suggestTasks: scope.suggestTasks,
+    resolveTask: (ref, signal) =>
+      liveClient
+        ? liveClient.fetchQuery({
+            queryKey: ['tasks', scope.userID, 'wikilink-ref', ref],
+            queryFn: ({ signal: querySignal }) => scope.resolveTask(ref, signal ?? querySignal),
+            staleTime: 30_000,
+          })
+        : scope.resolveTask(ref, signal),
+    ...(liveClient
+      ? {
+          subscribeResolveTask: (ref, onUpdate) => {
+            const observer = new QueryObserver(liveClient, {
+              queryKey: ['tasks', scope.userID, 'wikilink-ref', ref],
+              queryFn: ({ signal }) => scope.resolveTask(ref, signal),
+              staleTime: 30_000,
+              retry: false,
+            });
+            const emit = (result: ReturnType<typeof observer.getCurrentResult>) => {
+              const state: TaskWikilinkResolveState = {
+                status: result.status,
+                data: result.data,
+              };
+              onUpdate(state);
+            };
+            const unsubscribe = observer.subscribe(emit);
+            emit(observer.getCurrentResult());
+            return unsubscribe;
+          },
+        }
+      : {}),
+    openTask: scope.openTask,
+    taskHref: (ref) => `/tasks/${encodeURIComponent(ref)}`,
+  };
 }
 
-function collectStandaloneWikilinks(state: EditorState) {
-  const scope = state.facet(standaloneWikilinkScope);
-  const links: Range<Decoration>[] = [];
-  if (!scope) return links;
-  syntaxTree(state).iterate({
-    enter({ name, from, to }) {
-      if (name === 'Table' || name === 'ObsidianComment') return false;
-      if (name !== 'ObsidianWikilink') return;
-      const target = state.sliceDoc(from + 2, to - 2);
-      if (target.length <= 4096 && target.trim()) {
-        links.push(Decoration.replace({ widget: new StandaloneWikilinkWidget(scope, target) }).range(from, to));
-      }
-      return false;
-    },
-  });
-  return links;
-}
-
-const standaloneWikilinkWidgets = idleSourceDecorations(
-  collectStandaloneWikilinks,
-  (before, after) => before.facet(standaloneWikilinkScope) !== after.facet(standaloneWikilinkScope),
-);
-
-const standaloneEditorTheme = EditorView.theme({
-  '.cm-scroller': {
-    fontFamily: 'var(--font-sans)',
-    fontSize: '0.84375rem',
-    lineHeight: '1.55',
-  },
-  '.cm-content': {
-    padding: '0.5rem 0.65rem',
-    minHeight: '5.5rem',
-    caretColor: 'var(--accent)',
-  },
-  '.cm-cursor, .cm-dropCursor': {
-    borderLeftColor: 'var(--accent)',
-  },
-  '.cm-activeLine': {
-    backgroundColor: 'transparent',
-  },
-  '.cm-placeholder': {
-    color: 'var(--text-muted)',
-  },
-  '@media (forced-colors: active)': {
-    '.cm-cursor, .cm-dropCursor': { borderLeftColor: 'CanvasText' },
-    '.cm-content': { caretColor: 'auto' },
-  },
-});
-
-export type StandaloneEditorSurface = 'scratchpad' | 'workbench' | 'task';
-
-export const standaloneEditorSurface = Facet.define<StandaloneEditorSurface, StandaloneEditorSurface>({
-  combine: (values) => values[0] ?? 'task',
+/**
+ * Web compatibility Facet mapping `StandaloneWikilinkScope` onto
+ * `@outpost/notes-editor-core`'s pure `wikilinkHostAdapter` Facet.
+ */
+export const standaloneWikilinkScope = Facet.define<
+  StandaloneWikilinkScope,
+  StandaloneWikilinkScope | undefined
+>({
+  combine: (values) => values[0],
+  enables: (self) =>
+    wikilinkHostAdapter.computeN([self], (state) => {
+      const scope = state.facet(self);
+      return scope ? [toStandaloneWikilinkHostAdapter(scope)] : [];
+    }),
 });
 
 export interface StandaloneMarkdownStateConfig {
   doc: string;
   surface?: StandaloneEditorSurface;
   scope?: StandaloneWikilinkScope;
-  itemLinks?: ItemLinkScope;
+  itemLinks?: ItemLinkHostAdapter;
   itemLinkAutocomplete?: ItemLinkAutocompleteScope;
   onFilterTag?: (tag: string) => void;
   scopeCompartment?: Compartment;
@@ -455,37 +224,6 @@ export interface StandaloneMarkdownStateConfig {
   onBlur?: () => void;
   onFormatStateChange?: (next: FormatState) => void;
   onViewUpdate?: (update: ViewUpdate) => void;
-}
-
-function createStandaloneTableWikilinkHandler(scope: StandaloneWikilinkScope): TableWikilinkHandler {
-  return async (target) => {
-    const taskRef = scope.enableTaskLinks ? parseTaskWikilinkRef(target) : null;
-    if (taskRef) {
-      try {
-        const data = await scope.queryClient.fetchQuery({
-          queryKey: ['tasks', scope.userID, 'wikilink-ref', taskRef],
-          queryFn: ({ signal }) => scope.resolveTask(taskRef, signal),
-          staleTime: 30_000,
-        });
-        if (data) scope.openTask(data.ref);
-      } catch {
-        // Ignore unresolvable task wikilink in standalone table cells.
-      }
-      return;
-    }
-    try {
-      const data = await scope.queryClient.fetchQuery({
-        queryKey: ['notes', scope.userID, 'standalone-wikilink', target],
-        queryFn: ({ signal }) => scope.resolveNote(target, signal),
-        staleTime: 30_000,
-      });
-      if (data?.target && data.target.in_note_folder) {
-        scope.openNote(data.target.id, data.heading_line);
-      }
-    } catch {
-      // Ignore unresolvable note wikilink in standalone table cells.
-    }
-  };
 }
 
 export function createStandaloneMarkdownState({
@@ -506,102 +244,34 @@ export function createStandaloneMarkdownState({
   onFormatStateChange,
   onViewUpdate,
 }: StandaloneMarkdownStateConfig): EditorState {
-  const lineSeparator = detectLineSeparator(doc);
   const enableItemLinks = surface !== 'task';
-  const scopeExtension = [
-    styledTagOptions.of({
-      enabled: enableItemLinks,
-      ...(enableItemLinks && onFilterTag ? { onFilterTag } : {}),
-    }),
-    ...(scope ? [standaloneWikilinkScope.of(scope)] : []),
-    ...(enableItemLinks && scope ? [tableWikilinkHandler.of(createStandaloneTableWikilinkHandler(scope))] : []),
-    ...(enableItemLinks && itemLinks ? [itemLinkScope.of(itemLinks)] : []),
-    ...(enableItemLinks && itemLinkAutocomplete ? [itemLinkAutocompleteScope.of(itemLinkAutocomplete)] : []),
-  ];
-  const readOnlyExtension = [
-    EditorState.readOnly.of(readOnly),
-    EditorView.editable.of(!readOnly),
-  ];
-  const extensions = [
-    standaloneEditorSurface.of(surface),
-    EditorState.lineSeparator.of(lineSeparator),
-    history(),
-    drawSelection(),
-    EditorView.lineWrapping,
-    EditorView.contentAttributes.of({
-      'aria-label': ariaLabel,
-      spellcheck: 'true',
-    }),
-    markdown({
-      base: markdownLanguage,
-      extensions: [obsidianSyntax],
-      addKeymap: false,
-    }),
-    outpostSyntaxTheme,
-    standaloneEditorTheme,
-    styledMarkdown,
-    ...(enableItemLinks ? [styledTableEditor, itemLinkWidgets] : []),
-    formattingKeys,
-    markdownReturnKeymap,
-    ...(surface === 'scratchpad' ? [listIndentKeymap] : []),
-    tooltips({ position: 'fixed' }),
-    enableItemLinks
-      ? notesAutocompletion([completeStandaloneWikilink, completeItemLink])
-      : [
-          autocompletion({ override: [completeStandaloneWikilink], defaultKeymap: false, interactionDelay: 0 }),
-          guardedCompletionKeymap,
-        ],
-    emojiShortcodeExtension({ canComplete: canCompleteInMarkdown }),
-    standaloneWikilinkWidgets,
-    keymap.of([
-      ...editorDefaultKeymap,
-      ...historyKeymap,
-    ]),
-    createEditorEscapeExtension(surface === 'task' ? 'dialog' : surface === 'workbench' ? 'workbench' : 'pane'),
-    ...(onBlur
-      ? [
-          ViewPlugin.fromClass(class {
-            private readonly handleFocusOut = (event: FocusEvent) => {
-              const related = event.relatedTarget;
-              if (related instanceof Node && this.view.dom.contains(related)) return;
-              onBlur?.();
-            };
-
-            constructor(private readonly view: EditorView) {
-              view.dom.addEventListener('focusout', this.handleFocusOut);
-            }
-
-            destroy() {
-              this.view.dom.removeEventListener('focusout', this.handleFocusOut);
-            }
-          }),
-        ]
-      : []),
-    scopeCompartment ? scopeCompartment.of(scopeExtension) : scopeExtension,
-    readOnlyCompartment ? readOnlyCompartment.of(readOnlyExtension) : readOnlyExtension,
-  ];
-  if (placeholder) extensions.push(cmPlaceholder(placeholder));
-  if (onDocChange || onFormatStateChange || onViewUpdate) {
-    extensions.push(
-      EditorView.updateListener.of((update) => {
-        onViewUpdate?.(update);
-        if (onDocChange && update.docChanged && !update.transactions.every((tr) => tr.annotation(externalSync))) {
-          onDocChange(serializeEditorDoc(update.state));
-        }
-        if (onFormatStateChange && (update.docChanged || update.selectionSet || update.focusChanged)) {
-          onFormatStateChange(readFormatState(update.state));
-        }
-      }),
-    );
-  }
-  const text = Text.of(doc.split(lineSeparator));
-  const selection = initialSelection
-    ? (() => {
-        const clamped = clampEditorSelection(initialSelection, text.length, 0);
-        return EditorSelection.single(clamped.anchor, clamped.head);
-      })()
-    : EditorSelection.cursor(0);
-  return EditorState.create({ doc: text, selection, extensions });
+  return coreCreateStandaloneMarkdownState({
+    doc,
+    surface,
+    profile: 'web',
+    wikilinks: scope ? toStandaloneWikilinkHostAdapter(scope) : undefined,
+    itemLinks,
+    positionStore: webPositionStoreAdapter,
+    onFilterTag,
+    scopeCompartment,
+    readOnly,
+    readOnlyCompartment,
+    placeholder,
+    ariaLabel,
+    initialSelection,
+    extraScopeExtensions: enableItemLinks && itemLinkAutocomplete
+      ? itemLinkAutocompleteScope.of(itemLinkAutocomplete)
+      : undefined,
+    resourceExtensions: emojiStorageAdapter.of(browserEmojiStorage()),
+    onDocChange,
+    onBlur,
+    onViewUpdate: (update) => {
+      onViewUpdate?.(update);
+      if (onFormatStateChange && (update.docChanged || update.selectionSet || update.focusChanged)) {
+        onFormatStateChange(readFormatState(update.state));
+      }
+    },
+  });
 }
 
 async function fetchAnchorNoteID(queryClient: QueryClient, userID: string, signal?: AbortSignal, force = false): Promise<string | null> {
@@ -750,7 +420,6 @@ function buildNoteWikilinkResolver({
     const stem = noteWikilinkStem(path || candidate.title);
     if (!stem) return null;
 
-    // 1. Check whether bare `[[stem]]` resolves unambiguously to this exact Note ID.
     try {
       const bare = await resolveNote(stem, signal);
       if (bare.status === 'resolved' && bare.target?.id === candidate.targetID) {
@@ -760,7 +429,6 @@ function buildNoteWikilinkResolver({
       // Fall through to server suggestion / full-path fallback.
     }
 
-    // 2. Ask the server's shortestWikilink algorithm for the exact matching path.
     if (signal && path) {
       try {
         const suggestions = await suggestNotes(stem, signal);
@@ -771,7 +439,6 @@ function buildNoteWikilinkResolver({
       }
     }
 
-    // 3. Fall back to root-qualified Workspace path (resolves uniquely by exact rel_path).
     if (path && /\.(md|markdown)$/i.test(path)) {
       const stripped = path.replace(/\.(md|markdown)$/i, '');
       const fullTarget = /\.(md|markdown)$/i.test(stripped) ? path : stripped;
@@ -959,7 +626,7 @@ function StandaloneMarkdownEditor({
     openTask,
   }), [enableTaskLinks, openNote, openTask, queryClient, userID]);
 
-  const itemLinksScope = useMemo<ItemLinkScope | undefined>(
+  const itemLinksScope = useMemo<ItemLinkHostAdapter | undefined>(
     () => surface === 'task'
       ? undefined
       : { open: (parsed) => openItemLink({ userID, queryClient, navigate, parsed }) },
@@ -1102,8 +769,6 @@ function StandaloneMarkdownEditor({
       }
       return;
     }
-    // Sync server/external description updates (e.g. returning after a prior
-    // save settles or SSE updates) when the editor is not actively focused.
     if (!view.hasFocus && serializeEditorDoc(view.state) !== initialContent) {
       const state = buildStandaloneState(initialContent);
       view.setState(state);
@@ -1117,10 +782,10 @@ function StandaloneMarkdownEditor({
           enabled: surface !== 'task',
           ...(surface !== 'task' ? { onFilterTag: (tag) => filterTagRef.current(tag) } : {}),
         }),
-        standaloneWikilinkScope.of(scope),
-        ...(surface !== 'task' ? [tableWikilinkHandler.of(createStandaloneTableWikilinkHandler(scope))] : []),
-        ...(itemLinksScope ? [itemLinkScope.of(itemLinksScope)] : []),
+        wikilinkHostAdapter.of(toStandaloneWikilinkHostAdapter(scope)),
+        ...(itemLinksScope ? [itemLinkHostAdapter.of(itemLinksScope)] : []),
         ...(itemAutocomplete ? [itemLinkAutocompleteScope.of(itemAutocomplete)] : []),
+        positionStoreAdapter.of(webPositionStoreAdapter),
       ]),
     });
   }, [itemAutocomplete, itemLinksScope, scope, surface]);
@@ -1231,11 +896,12 @@ function NoteMarkdownEditor({
 
   const scopes = useMemo(() => [
     attachments.scope,
+    positionStoreAdapter.of(webPositionStoreAdapter),
     styledTagOptions.of({
       enabled: true,
       onFilterTag: (tag) => filterTagRef.current(tag),
     }),
-    itemLinkScope.of({
+    itemLinkHostAdapter.of({
       open: (parsed) => openItemLink({ userID, queryClient, navigate, parsed }),
     }),
     itemLinkAutocompleteScope.of(buildItemLinkAutocompleteScope(queryClient, userID, {
@@ -1251,14 +917,22 @@ function NoteMarkdownEditor({
           }
         : {}),
     })),
-    noteTagAutocompleteScope.of({
+    tagAutocompleteAdapter.of({
       suggestTags: (prefix, signal) => fetchSharedTags(prefix, 8, signal),
     }),
-    note.in_note_folder ? wikilinkScope.of({
-      queryClient, userID, noteID: note.id, notePath: note.path, canCreate: canWrite,
-      open: openLink, announce: setLinkNotice,
-    }) : [],
+    note.in_note_folder
+      ? wikilinkHostAdapter.of(createWebWikilinkHostAdapter({
+          queryClient,
+          userID,
+          noteID: note.id,
+          notePath: note.path,
+          canCreate: canWrite,
+          open: openLink,
+          announce: setLinkNotice,
+        }))
+      : [],
   ], [attachments.scope, canWrite, navigate, note.id, note.in_note_folder, note.path, openLink, queryClient, userID]);
+
   const scopeCompartment = useRef(new Compartment());
   const readOnlyCompartment = useRef(new Compartment());
   const readOnlyRef = useRef(readOnly);
@@ -1427,8 +1101,6 @@ function NoteMarkdownEditor({
     }
   }, [docKey, editorOrigin, initialContent, liveContent, liveOrigin]);
 
-  // Single-buffer Compartment reconfiguration: preserves cursor, selection,
-  // viewport scroll anchor, undo/redo history, and untouched document bytes.
   useEffect(() => {
     const view = viewRef.current;
     const compartment = modeCompartmentRef.current;

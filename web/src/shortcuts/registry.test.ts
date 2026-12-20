@@ -30,7 +30,7 @@ import {
   TEXT_ENTRY_TARGET_SELECTOR,
   WORKBENCH_TARGET_SELECTOR,
 } from './use-shortcuts';
-import { editorDefaultKeymap } from '../notes/editor-buffer';
+import { editorDefaultKeymap } from '@outpost/notes-editor-core';
 
 type TestActionId = (typeof shortcuts)[number]['id'] | 'email.replyAll';
 

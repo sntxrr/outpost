@@ -1,13 +1,19 @@
-import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { QueryObserver, useQuery, useQueryClient } from '@tanstack/react-query';
 import type { EditorView } from '@codemirror/view';
+import {
+  attachmentHostAdapter,
+  attachmentInput,
+  insertAttachment,
+  trackAttachmentRange,
+  type AttachmentRange,
+  type AttachmentResolveState,
+} from '@outpost/notes-editor-core';
 import { useMemo, useRef, useState } from 'react';
 import { preferencesQuery } from '../api/queries';
+import { contentItemURL, downloadItemURL } from '../drive/download';
 import { useDriveUploads } from '../drive/uploads';
 import type { NoteDocument } from './api';
-import { attachmentActions } from './attachment-actions';
-import { attachmentSource, getAttachmentMetadata, isInlineImage, resolveAttachment, type AttachmentSyntax } from './attachment-api';
-import { attachmentInput, insertAttachment, trackAttachmentRange, type AttachmentRange } from './attachment-input';
-import { attachmentScope } from './attachment-widgets';
+import { attachmentSource, getAttachmentMetadata, isInlineImage, resolveAttachment, searchAttachmentImages, type AttachmentSyntax } from './attachment-api';
 
 type Picker = { view: EditorView; range: AttachmentRange; query: string };
 const errorMessage = (error: unknown) => error instanceof Error ? error.message : 'Try again.';
@@ -131,13 +137,36 @@ export function useAttachments(userID: string, note: NoteDocument) {
   handlers.current = { upload, open, select };
   const extensions = useMemo(() => [
     attachmentInput((...args) => handlers.current.upload(...args)),
-    attachmentActions.of({
-      open: (...args) => handlers.current.open(...args),
-      select: (...args) => void handlers.current.select(...args),
-    }),
   ], []);
-  const scope = useMemo(() => attachmentScope.of({ queryClient, userID, noteID: note.id, notePath: note.path }),
-    [queryClient, userID, note.id, note.path]);
+  const scope = useMemo(() => attachmentHostAdapter.of({
+    openPicker: (...args) => handlers.current.open(...args),
+    selectImage: (...args) => void handlers.current.select(...args),
+    searchImages: async (query, signal) => {
+      const res = await searchAttachmentImages(query, signal);
+      return res.items ?? [];
+    },
+    resolve: (request, signal) =>
+      resolveAttachment(note.id, { target: request.target, syntax: request.syntax }, signal),
+    subscribeResolve: (request, onUpdate) => {
+      const observer = new QueryObserver(queryClient, {
+        queryKey: ['note-attachments', userID, note.id, note.path, request.syntax, request.target],
+        queryFn: ({ signal }) => resolveAttachment(note.id, { target: request.target, syntax: request.syntax }, signal),
+        staleTime: 60_000,
+        retry: false,
+      });
+      const emit = (result: ReturnType<typeof observer.getCurrentResult>) => {
+        const state: AttachmentResolveState = result.status === 'success'
+          ? { status: 'success', data: result.data }
+          : { status: result.status };
+        onUpdate(state);
+      };
+      const unsubscribe = observer.subscribe(emit);
+      emit(observer.getCurrentResult());
+      return unsubscribe;
+    },
+    contentURL: (attachment, versionKey) => contentItemURL(attachment.id) + '?v=' + encodeURIComponent(versionKey),
+    downloadURL: (attachment) => downloadItemURL(attachment.id),
+  }), [queryClient, userID, note.id, note.path]);
 
   return { extensions, scope, notice, picker, pickerError, picking, closePicker, pick };
 }
