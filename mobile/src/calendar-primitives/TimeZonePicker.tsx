@@ -379,6 +379,7 @@ export function TimeZonePicker({
                 initialNumToRender={20}
                 maxToRenderPerBatch={20}
                 windowSize={7}
+                removeClippedSubviews={false}
               />
             )}
           </View>

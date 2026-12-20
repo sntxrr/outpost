@@ -237,6 +237,7 @@ export function AllWritableCalendarPicker({
               data={writable}
               keyExtractor={(cal) => cal.id}
               bounces={false}
+              removeClippedSubviews={false}
               renderItem={({ item, index }) => {
                 const isSelected = item.id === selected?.id;
                 const isLast = index === writable.length - 1;

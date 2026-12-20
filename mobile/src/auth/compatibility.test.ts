@@ -430,4 +430,21 @@ describe('named capability gating (ADR-0037)', () => {
     const withoutCap = createCapabilityGate([MOBILE_CAPABILITIES.MOBILE_OAUTH]);
     expect(withoutCap.has(MOBILE_CAPABILITIES.CALENDAR_RESPONSE_IDEMPOTENCY)).toBe(false);
   });
+
+  it('registers Wave 3 drive_folder_summary and notes_batch_content mapped to Outpost 1.1.0', () => {
+    const wave3Capabilities = [
+      MOBILE_CAPABILITIES.DRIVE_FOLDER_SUMMARY,
+      MOBILE_CAPABILITIES.NOTES_BATCH_CONTENT,
+    ] as const;
+    expect(wave3Capabilities).toEqual(['drive_folder_summary', 'notes_batch_content']);
+
+    for (const cap of wave3Capabilities) {
+      expect(CAPABILITY_MIN_SERVER_VERSION[cap]).toBe('1.1.0');
+      expect(formatCapabilityGateMessage(cap)).toBe('Needs Outpost server 1.1.0 or later');
+    }
+
+    const gate = createCapabilityGate([MOBILE_CAPABILITIES.NOTES_BATCH_CONTENT]);
+    expect(gate.has(MOBILE_CAPABILITIES.NOTES_BATCH_CONTENT)).toBe(true);
+    expect(gate.has(MOBILE_CAPABILITIES.DRIVE_FOLDER_SUMMARY)).toBe(false);
+  });
 });

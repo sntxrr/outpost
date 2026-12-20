@@ -320,7 +320,9 @@ export function ContactDetailPane({
   const membershipsQuery = useContactMembershipsQuery(apiClient, contactId, !isOffline);
   const mailAccountsQuery = useMailAccountsQuery(apiClient, !trashed && !isOffline);
   const hasMailAccount = !trashed && (mailAccountsQuery.data?.length ?? 0) > 0;
-  const mailVipsQuery = useMailVIPsQuery(apiClient, hasMailAccount && !isOffline);
+  // Fetch Mail VIPs in parallel with Mail accounts so the VIP toggle does not wait
+  // on a serial two-hop waterfall (`showMailVip` still gates on `hasMailAccount`).
+  const mailVipsQuery = useMailVIPsQuery(apiClient, !trashed && !isOffline);
 
   const rawDetails = useMemo(
     () => resolvedDetail?.details ?? [],

@@ -651,6 +651,7 @@ function TagPickerView({
           keyExtractor={(item) => item.key}
           renderItem={renderOption}
           keyboardShouldPersistTaps="handled"
+          removeClippedSubviews={false}
           contentContainerStyle={
             isTabletInsetCard ? { paddingVertical: spacing.sm } : undefined
           }

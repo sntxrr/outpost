@@ -3,7 +3,9 @@ package seed
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -20,6 +22,7 @@ import (
 	"github.com/tumbleweedlabs/outpost/internal/app"
 	"github.com/tumbleweedlabs/outpost/internal/authctx"
 	"github.com/tumbleweedlabs/outpost/internal/calendar"
+	"github.com/tumbleweedlabs/outpost/internal/clock"
 	"github.com/tumbleweedlabs/outpost/internal/contacts"
 	"github.com/tumbleweedlabs/outpost/internal/db"
 	"github.com/tumbleweedlabs/outpost/internal/db/sqlcgen"
@@ -28,15 +31,17 @@ import (
 	"github.com/tumbleweedlabs/outpost/internal/mail"
 	"github.com/tumbleweedlabs/outpost/internal/mail/fakemail"
 	"github.com/tumbleweedlabs/outpost/internal/shares"
+	wsync "github.com/tumbleweedlabs/outpost/internal/sync"
 	"github.com/tumbleweedlabs/outpost/internal/tasks"
 )
 
 const (
-	ShowcaseUserEmail    = "maya@linhome.example"
-	ShowcaseUsername     = "maya"
-	ShowcaseDisplayName  = "Maya Lin"
-	ShowcasePassword     = "outpost-showcase-password-123"
-	ShowcaseInstanceName = "Outpost"
+	ShowcaseUserEmail     = "maya@linhome.example"
+	ShowcaseUsername      = "maya"
+	ShowcaseDisplayName   = "Maya Lin"
+	ShowcasePassword      = "outpost-showcase-password-123"
+	ShowcaseInstanceName  = "Outpost"
+	ShowcaseSharePassword = "kyoto-autumn-2026"
 )
 
 // ShowcaseOptions configures one Showcase Workspace seeding run.
@@ -275,20 +280,21 @@ func RunShowcase(ctx context.Context, opts ShowcaseOptions) (Result, error) {
 	}
 
 	return Result{
-		Mode:           "showcase",
-		DataDir:        dataDir,
-		UserID:         user.ID,
-		WorkspaceID:    user.WorkspaceID,
-		Email:          user.Email,
-		Username:       user.Username,
-		Password:       reportedPassword,
-		Anchor:         opts.Anchor.Format(time.RFC3339),
-		MailAccountID:  mailRefs.accountID,
-		Counts:         counts,
-		SQLiteBusyLogs: busyCount.Load(),
-		PeakHeapBytes:  peakHeap,
-		PeakSysBytes:   peakSys,
-		DurationsMS:    durations,
+		Mode:              "showcase",
+		DataDir:           dataDir,
+		UserID:            user.ID,
+		WorkspaceID:       user.WorkspaceID,
+		Email:             user.Email,
+		Username:          user.Username,
+		Password:          reportedPassword,
+		ShareLinkPassword: ShowcaseSharePassword,
+		Anchor:            opts.Anchor.Format(time.RFC3339),
+		MailAccountID:     mailRefs.accountID,
+		Counts:            counts,
+		SQLiteBusyLogs:    busyCount.Load(),
+		PeakHeapBytes:     peakHeap,
+		PeakSysBytes:      peakSys,
+		DurationsMS:       durations,
 	}, nil
 }
 
@@ -350,26 +356,39 @@ func seedShowcaseDriveAndNotes(
 		topFolders[name] = folder
 	}
 
+	if err := loadShowcaseMedia(); err != nil {
+		return showcaseDriveRefs{}, err
+	}
+
 	type driveFileSpec struct {
 		folder  string
 		name    string
 		content []byte
 		mtime   time.Time
 		key     string
+		starred bool
+		tags    []string
 	}
 	sunsetTime := time.Date(anchor.Year(), anchor.Month(), anchor.Day()-2, 20, 20, 0, 0, anchor.Location())
 	kyotoCSV := []byte(showcaseKyotoCSV(anchor))
 	driveFiles := []driveFileSpec{
 		{folder: "Travel", name: "Flight-Confirmation-KA418.txt", content: []byte(showcaseFlightConfirmation), mtime: anchor},
-		{folder: "Travel", name: "Kyoto-Walking-Plan.csv", content: kyotoCSV, mtime: anchor, key: "kyoto_csv"},
+		{folder: "Travel", name: "Kyoto-Walking-Plan.csv", content: kyotoCSV, mtime: anchor, key: "kyoto_csv", starred: true, tags: []string{"travel/kyoto"}},
 		{folder: "Travel", name: "Transit-Notes.md", content: []byte(showcaseTransitNotes), mtime: anchor},
+		{folder: "Travel", name: "Kyoto-Guesthouse-Booking.pdf", content: showcasePDFData, mtime: anchor.Add(-15 * time.Minute), starred: true, tags: []string{"travel/kyoto", "receipts"}},
+		{folder: "Travel", name: "Kyoto-Temple-Chime.wav", content: showcaseWAVData, mtime: anchor.Add(-30 * time.Minute), tags: []string{"travel/kyoto"}},
+		{folder: "Travel", name: "Kyoto-Walking-Note.mp3", content: showcaseMP3Data, mtime: anchor.Add(-45 * time.Minute), tags: []string{"travel/kyoto"}},
 		{folder: "Photos", name: "Higashiyama-Sunset.svg", content: []byte(showcaseHigashiyamaSVG), mtime: sunsetTime},
-		{folder: "Finance", name: "Q4-Family-Budget.csv", content: []byte(showcaseQ4BudgetCSV), mtime: anchor.AddDate(0, 0, -5), key: "q4_budget"},
+		{folder: "Photos", name: "Arashiyama-Bamboo-Grove.jpg", content: showcaseJPEGData, mtime: sunsetTime.Add(-2 * time.Hour), starred: true, tags: []string{"travel/kyoto", "photos"}},
+		{folder: "Photos", name: "Philosophers-Path-Canal.png", content: showcasePNGData, mtime: sunsetTime.Add(-3 * time.Hour), tags: []string{"travel/kyoto", "photos"}},
+		{folder: "Photos", name: "Arashiyama-River-Clip.mp4", content: showcaseMP4Data, mtime: sunsetTime.Add(-4 * time.Hour), tags: []string{"travel/kyoto", "photos"}},
+		{folder: "Finance", name: "Q4-Family-Budget.csv", content: []byte(showcaseQ4BudgetCSV), mtime: anchor.AddDate(0, 0, -5), key: "q4_budget", tags: []string{"finance", "home"}},
 		{folder: "Projects", name: "Cedar-Shed-Dimensions.md", content: []byte(showcaseCedarDimensions), mtime: anchor.AddDate(0, 0, -1)},
 		{folder: "Family", name: "Emergency-Contacts-Card.txt", content: []byte(showcaseEmergencyContactsCard), mtime: anchor.AddDate(0, 0, -3)},
 	}
 
 	var refs showcaseDriveRefs
+	var starredIDs []string
 	var mtimes []struct {
 		relPath string
 		ts      time.Time
@@ -386,13 +405,26 @@ func seedShowcaseDriveAndNotes(
 		if f.key == "q4_budget" {
 			refs.q4BudgetItemID = item.ID
 		}
+		if f.starred {
+			starredIDs = append(starredIDs, item.ID)
+		}
+		if len(f.tags) > 0 {
+			if _, err := driveSvc.SetItemTags(ctx, wsID, item.ID, f.tags, false, allowAll); err != nil {
+				return showcaseDriveRefs{}, fmt.Errorf("tag Drive file %s/%s: %w", f.folder, f.name, err)
+			}
+		}
 		mtimes = append(mtimes, struct {
 			relPath string
 			ts      time.Time
 		}{filepath.Join(f.folder, f.name), f.mtime})
 	}
+	if len(starredIDs) > 0 {
+		if err := driveSvc.SetStars(ctx, wsID, starredIDs, true, false, allowAll); err != nil {
+			return showcaseDriveRefs{}, fmt.Errorf("star Showcase Drive items: %w", err)
+		}
+	}
 
-	// Notes folder and its 5 subfolders.
+	// Notes folder and its 6 subfolders (including Templates).
 	noteFoldersList, err := driveSvc.ListNoteFolders(ctx, wsID)
 	if err != nil {
 		return showcaseDriveRefs{}, fmt.Errorf("list note folders: %w", err)
@@ -412,8 +444,8 @@ func seedShowcaseDriveAndNotes(
 		notesRootID = nf.ID
 	}
 
-	noteSubfolders := make(map[string]string, 5)
-	for _, sub := range []string{"Daily", "Home", "Projects", "Recipes", "Travel"} {
+	noteSubfolders := make(map[string]string, 6)
+	for _, sub := range []string{"Daily", "Home", "Projects", "Recipes", "Templates", "Travel"} {
 		folder, err := createFolder(notesRootID, sub)
 		if err != nil {
 			return showcaseDriveRefs{}, fmt.Errorf("create Notes/%s folder: %w", sub, err)
@@ -443,6 +475,64 @@ func seedShowcaseDriveAndNotes(
 		}{filepath.Join("Notes", n.folder, n.filename), anchor.Add(-time.Duration(i) * time.Second)})
 	}
 
+	// Seed one Drive Trash item and one Notes Recently deleted item.
+	trashedDriveItem, err := driveSvc.CreateFile(ctx, wsID, topFolders["Projects"].ID, "Old-Shed-Sketch-v1.txt", strings.NewReader(showcaseTrashedShedSketch))
+	if err != nil {
+		return showcaseDriveRefs{}, fmt.Errorf("create trashed Drive file: %w", err)
+	}
+	trashedNoteDoc, err := driveSvc.CreateNote(ctx, wsID, noteSubfolders["Projects"], "Old Shed Notes.md", []byte(showcaseTrashedOldShedNote), drive.NoteCreateOptions{})
+	if err != nil {
+		return showcaseDriveRefs{}, fmt.Errorf("create trashed Note: %w", err)
+	}
+	if _, err := driveSvc.Trash(ctx, wsID, []string{trashedDriveItem.ID, trashedNoteDoc.ID}); err != nil {
+		return showcaseDriveRefs{}, fmt.Errorf("move Showcase Trash items to Trash: %w", err)
+	}
+
+	// Configure Notes Templates folder preference (notes_templates_folder_id)
+	// in the same write transaction format as settings.UpdatePreferences,
+	// advancing revision/ETag and recording a settings sync change.
+	anchorUTC := anchor.UTC()
+	var prefChange wsync.Change
+	if err := inst.DB().WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
+		prefs, err := inst.Settings().PreferencesTx(ctx, q, wsID)
+		if err != nil {
+			return fmt.Errorf("load Workspace preferences: %w", err)
+		}
+		var nextRev int64 = 1
+		if existing, err := q.GetPreferences(ctx, wsID); err == nil {
+			nextRev = existing.Revision + 1
+		} else if !errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("read current preference revision: %w", err)
+		}
+		prefs.NotesTemplatesFolderID = noteSubfolders["Templates"]
+		prefs.UpdatedAt = &anchorUTC
+		prefs.ETag = fmt.Sprintf(`"preferences-%d"`, nextRev)
+		prefsJSON, err := json.Marshal(prefs)
+		if err != nil {
+			return fmt.Errorf("marshal Workspace preferences: %w", err)
+		}
+		if err := q.SavePreferences(ctx, sqlcgen.SavePreferencesParams{
+			WorkspaceID: wsID,
+			Document:    string(prefsJSON),
+			Revision:    nextRev,
+			UpdatedAt:   db.FormatTime(anchorUTC),
+		}); err != nil {
+			return err
+		}
+		prefChange, err = wsync.AppendChangeTx(ctx, q, clock.NewFake(anchorUTC), wsync.AppendInput{
+			WorkspaceID:  wsID,
+			Pillar:       "settings",
+			ResourceType: "preferences",
+			ResourceID:   user.ID,
+			Op:           wsync.OpUpsert,
+			ETag:         prefs.ETag,
+		})
+		return err
+	}); err != nil {
+		return showcaseDriveRefs{}, fmt.Errorf("save notes_templates_folder_id preference: %w", err)
+	}
+	inst.Sync().NotifyChange(prefChange)
+
 	// Anchor file mtimes on disk and rescan so drive_items.modified_at is
 	// deterministic while preserving every created item ID.
 	for _, mt := range mtimes {
@@ -464,19 +554,30 @@ func seedShowcaseDriveAndNotes(
 		return showcaseDriveRefs{}, fmt.Errorf("save scratchpad: %w", err)
 	}
 
-	// Active Share Link on Travel/Kyoto-Walking-Plan.csv via Shares service.
+	// Active Share Links: unpassworded on Travel/Kyoto-Walking-Plan.csv and
+	// password-protected on Finance/Q4-Family-Budget.csv via Shares service.
 	principal := &authctx.Principal{
 		UserID:      user.ID,
 		WorkspaceID: wsID,
 	}
+	sharePass := ShowcaseSharePassword
 	if err := inst.Shares().WriteCreation(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
-		_, err := inst.Shares().CreateTx(ctx, q, principal, shares.CreateInput{
+		if _, err := inst.Shares().CreateTx(ctx, q, principal, shares.CreateInput{
 			ItemID: refs.kyotoCSVItemID,
 			Label:  "Kyoto walking itinerary (Sam & Elena)",
-		}, "127.0.0.1")
-		return err
+		}, "127.0.0.1"); err != nil {
+			return fmt.Errorf("create Kyoto Share Link: %w", err)
+		}
+		if _, err := inst.Shares().CreateTx(ctx, q, principal, shares.CreateInput{
+			ItemID:   refs.q4BudgetItemID,
+			Label:    "Q4 family budget (Hannah)",
+			Password: &sharePass,
+		}, "127.0.0.1"); err != nil {
+			return fmt.Errorf("create Q4 budget password-protected Share Link: %w", err)
+		}
+		return nil
 	}); err != nil {
-		return showcaseDriveRefs{}, fmt.Errorf("create Kyoto Share Link: %w", err)
+		return showcaseDriveRefs{}, err
 	}
 
 	return refs, nil
@@ -1374,8 +1475,12 @@ func seedShowcaseMail(
 			Subject: "Your monthly bean subscription has shipped",
 			Date:    cedarDate,
 			Flags:   []imap.Flag{imap.FlagSeen},
-			Headers: map[string]string{"Message-ID": "<cedar-beans-shipped@cedarroasters.example>"},
-			Body:    "Two bags of washed Ethiopian Guji just left the roastery and will be ready for pickup at the shop Friday afternoon. Enjoy the fresh roast!\n\n— Clara & the Cedar Roasters team\n",
+			Headers: map[string]string{
+				"Message-ID":             "<cedar-beans-shipped@cedarroasters.example>",
+				"Authentication-Results": fmt.Sprintf("mx.linhome.example; dmarc=pass header.from=%s; bimi=pass header.d=%s header.selector=%s", ShowcaseBIMIDomain, ShowcaseBIMIDomain, ShowcaseBIMISelector),
+				"BIMI-Selector":          fmt.Sprintf("v=BIMI1; s=%s;", ShowcaseBIMISelector),
+			},
+			Body: "Two bags of washed Ethiopian Guji just left the roastery and will be ready for pickup at the shop Friday afternoon. Enjoy the fresh roast!\n\n— Clara & the Cedar Roasters team\n",
 		},
 		{
 			From:    "Dr. Priya Nair <priya@pinecreekdental.example>",
@@ -1522,16 +1627,43 @@ func seedShowcaseMail(
 		cleanup()
 		return showcaseMailRefs{}, nil, fmt.Errorf("list Inbox conversations: %w", err)
 	}
-	var kyotoConv *mail.MailConversationSummary
+	var kyotoConv, cedarConv *mail.MailConversationSummary
 	for i := range convs.Items {
-		if convs.Items[i].Subject == "Kyoto guesthouse confirmation & walking map" {
+		switch convs.Items[i].Subject {
+		case "Kyoto guesthouse confirmation & walking map":
 			kyotoConv = &convs.Items[i]
-			break
+		case "Your monthly bean subscription has shipped":
+			cedarConv = &convs.Items[i]
 		}
 	}
 	if kyotoConv == nil {
 		cleanup()
 		return showcaseMailRefs{}, nil, errors.New("synced Kyoto conversation not found in Inbox")
+	}
+	if cedarConv == nil {
+		cleanup()
+		return showcaseMailRefs{}, nil, errors.New("synced Cedar Roasters BIMI fixture conversation not found in Inbox")
+	}
+
+	// Mark Cedar Roasters as a verified BIMI sender fixture (DMARC pass, BIMI
+	// selector, and Workspace remote-image allowlist) so BIMI avatars resolve
+	// cleanly against the Showcase BIMI fixture resolver.
+	if err := inst.DB().WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
+		return q.UpdateMailMessageAuthResults(ctx, sqlcgen.UpdateMailMessageAuthResultsParams{
+			AuthDmarcPass:         1,
+			AuthBimiSelector:      ShowcaseBIMISelector,
+			AuthSenderVerified:    1,
+			ListUnsubscribeDkimOk: 0,
+			WorkspaceID:           user.WorkspaceID,
+			ID:                    cedarConv.LatestID,
+		})
+	}); err != nil {
+		cleanup()
+		return showcaseMailRefs{}, nil, fmt.Errorf("mark Cedar Roasters BIMI auth results: %w", err)
+	}
+	if _, _, err := inst.Mail().AllowRemoteImageSender(ctx, user.WorkspaceID, ShowcaseBIMISenderAddress); err != nil {
+		cleanup()
+		return showcaseMailRefs{}, nil, fmt.Errorf("allow Cedar Roasters remote images for BIMI fixture: %w", err)
 	}
 
 	if _, err := inst.Mail().ActOnMessages(ctx, user.WorkspaceID, user.ID, mail.MessageActionParams{

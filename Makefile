@@ -78,6 +78,7 @@ check-bundle:
 check-licenses:
 	CGO_ENABLED=0 GOFLAGS=-tags=webui go run github.com/google/go-licenses/v2@v2.0.1 check --allowed_licenses=$(GO_LICENSES) $(GO_LICENSES_IGNORE) ./cmd/outpost
 	npm --prefix web run check:licenses
+	npm --prefix mobile run check:licenses
 
 .PHONY: generate-notices check-notices check-vulns
 
@@ -329,10 +330,11 @@ check-node-version:
 test-check-node-version:
 	scripts/check-node-version.test.sh
 
-# Mobile Linux CI checks: Node pin sync, design-token drift & unit tests, TypeScript, ESLint, and Jest.
+# Mobile Linux CI checks: Node pin sync, design-token drift & unit tests, licenses, TypeScript, ESLint, and Jest.
 ci-mobile-checks: check-node-version test-check-node-version
 	npm --prefix mobile run tokens:check
 	npm --prefix mobile run tokens:test
+	npm --prefix mobile run check:licenses
 	npm --prefix mobile run typecheck
 	npm --prefix mobile run lint
 	npm --prefix mobile test

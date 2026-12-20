@@ -497,7 +497,7 @@ export function ContactsListPane({
           initialNumToRender={20}
           maxToRenderPerBatch={16}
           windowSize={9}
-          removeClippedSubviews
+          removeClippedSubviews={false}
           keyboardShouldPersistTaps="handled"
           contentContainerStyle={[
             contacts.length === 0 ? styles.emptyContainer : undefined,

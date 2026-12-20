@@ -742,7 +742,7 @@ function CalendarAgendaViewInner({
       initialNumToRender={24}
       maxToRenderPerBatch={16}
       windowSize={7}
-      removeClippedSubviews
+      removeClippedSubviews={false}
       contentContainerStyle={styles.contentContainer}
       style={[styles.list, { backgroundColor: isCard ? colors.bgSubtle : colors.bgCanvas }]}
     />

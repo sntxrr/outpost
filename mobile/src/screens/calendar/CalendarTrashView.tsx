@@ -670,7 +670,7 @@ export function CalendarTrashView({
               </View>
             ) : undefined
           }
-          removeClippedSubviews
+          removeClippedSubviews={false}
           contentContainerStyle={styles.listContent}
         />
       )}
