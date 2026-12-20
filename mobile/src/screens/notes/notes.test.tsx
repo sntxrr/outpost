@@ -228,7 +228,7 @@ describe('NotesScreen & keyboard-attached FormattingBar', () => {
   });
 
   it('anchors FormattingBar with upright phone tab-bar offset and compact 568x320 sideways offset', async () => {
-    // 1. Upright phone (375x667, 34pt bottom inset -> 53 + 34 = 87pt offset).
+    // 1. Upright phone (375x667, 34pt bottom inset -> 57 + 28 = 85pt offset).
     const upright = await renderNotes({
       width: 375,
       height: 667,
@@ -239,7 +239,7 @@ describe('NotesScreen & keyboard-attached FormattingBar', () => {
     await fireEvent(screen.getByTestId('note-body-input'), 'focus');
     expect(screen.getByTestId('notes-formatting-sticky-view').props.offset).toEqual({
       closed: 0,
-      opened: 67,
+      opened: 85,
     });
     await upright.unmount();
 

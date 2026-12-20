@@ -36,6 +36,9 @@ import {
 import { useOptionalCoreRuntime, useOptionalMobileRuntime } from '@/core';
 import { useResponsiveLayout } from '@/layout';
 import {
+  PHONE_BOTTOM_BAR_PADDING_TOP,
+  PHONE_BOTTOM_BAR_SLOT_MIN_HEIGHT,
+  computePhoneBottomBarPaddingBottom,
   openComposer,
   registerOverlayDetailRenderer,
   UnbuiltAppLinkChip,
@@ -820,7 +823,7 @@ export function EmailThreadView({
           {
             backgroundColor: colors.bgRail,
             borderTopColor: colors.borderHairline,
-            paddingBottom: insets.bottom > 0 ? Math.max(insets.bottom - 6, 16) : 8,
+            paddingBottom: computePhoneBottomBarPaddingBottom(insets.bottom),
             paddingHorizontal: 14,
           },
         ]}
@@ -1838,12 +1841,12 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-around',
-    paddingTop: 6,
+    paddingTop: PHONE_BOTTOM_BAR_PADDING_TOP,
     gap: 2,
   },
   phoneSlot: {
     flex: 1,
-    minHeight: 50,
+    minHeight: PHONE_BOTTOM_BAR_SLOT_MIN_HEIGHT,
     alignItems: 'center',
     justifyContent: 'center',
     gap: 3,

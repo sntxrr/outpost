@@ -4,6 +4,11 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { useTheme } from '../theme';
 import { OUTPOST_APPS, type AppId, type ShellRouteId } from './apps';
+import {
+  PHONE_BOTTOM_BAR_PADDING_TOP,
+  PHONE_BOTTOM_BAR_SLOT_MIN_HEIGHT,
+  computePhoneBottomBarPaddingBottom,
+} from './bottom-bar-metrics';
 import type { LongPressNavItem } from './NavLabelOverlay';
 import { useNavScrub } from './useNavScrub';
 
@@ -60,7 +65,7 @@ export function BottomTabBar({
         {
           backgroundColor: colors.bgRail,
           borderTopColor: colors.borderHairline,
-          paddingBottom: insets.bottom > 0 ? Math.max(insets.bottom - 14, 12) : 4,
+          paddingBottom: computePhoneBottomBarPaddingBottom(insets.bottom),
           paddingHorizontal: isNarrowPhone ? 2 : spacing.xs,
         },
       ]}
@@ -142,18 +147,18 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'stretch',
     borderTopWidth: 1,
-    paddingTop: 2,
+    paddingTop: PHONE_BOTTOM_BAR_PADDING_TOP,
     gap: 2,
   },
   tabItem: {
     flex: 1,
     minWidth: 0,
-    minHeight: 44,
+    minHeight: PHONE_BOTTOM_BAR_SLOT_MIN_HEIGHT,
     alignItems: 'center',
     justifyContent: 'center',
     paddingHorizontal: 1,
-    paddingVertical: 2,
-    gap: 2,
+    paddingVertical: 4,
+    gap: 3,
     position: 'relative',
   },
   activeTopIndicator: {

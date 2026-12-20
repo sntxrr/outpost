@@ -1,3 +1,5 @@
+import { computePhoneBottomBarHeight } from '../../navigation/bottom-bar-metrics';
+
 /**
  * Pure Markdown formatting helpers for the Wave 0 prototype Notes editor.
  * Supports inline wrapping/toggling, line-prefix toggling across single or
@@ -352,15 +354,8 @@ export interface FormattingBarOffsetInput {
   readonly navigationMode: 'bottom-tabs' | 'sideways-strip' | 'rail';
   readonly bottomSafeAreaInset: number;
   readonly workSurfaceMargin: number;
+  readonly platformOs?: string;
 }
-
-/**
- * Bottom tab bar base height (1px top border + 2pt top padding + 44pt tab minHeight).
- * Matches `BottomTabBar.tsx` so `KeyboardStickyView` sits flush above the software
- * keyboard with zero gap and zero overlap when `BottomTabBar` is underneath the keyboard.
- */
-const BOTTOM_TAB_BAR_FIXED_HEIGHT = 47;
-const BOTTOM_TAB_BAR_MIN_BOTTOM_PADDING = 4;
 
 /**
  * Computes the `opened` vertical offset for `KeyboardStickyView` so the
@@ -373,11 +368,10 @@ export function computeFormattingBarOpenedOffset(
   input: FormattingBarOffsetInput,
 ): number {
   if (input.navigationMode === 'bottom-tabs') {
-    const bottomPadding =
-      input.bottomSafeAreaInset > 0
-        ? Math.max(input.bottomSafeAreaInset - 14, 12)
-        : BOTTOM_TAB_BAR_MIN_BOTTOM_PADDING;
-    const tabBarHeight = BOTTOM_TAB_BAR_FIXED_HEIGHT + bottomPadding;
+    const tabBarHeight = computePhoneBottomBarHeight(
+      input.bottomSafeAreaInset,
+      input.platformOs,
+    );
     return tabBarHeight + input.workSurfaceMargin;
   }
 
