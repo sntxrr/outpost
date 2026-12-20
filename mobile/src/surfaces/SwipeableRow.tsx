@@ -399,13 +399,33 @@ export const SwipeableRow = memo(function SwipeableRow({
           scheduleOnRN(handleArmedSideChange, step.armedSide);
         }
       })
-      .onEnd((event) => {
+      .onEnd((event, success) => {
         'worklet';
         if (gestureBlockedSV.value || !isDraggingSV.value) {
           gestureBlockedSV.value = false;
           return;
         }
         isDraggingSV.value = false;
+
+        if (armedSideSV.value !== 0) {
+          armedSideSV.value = 0;
+          scheduleOnRN(handleArmedSideChange, null);
+        }
+
+        // Cancelled gestures (incoming call, Notification Center, app backgrounded,
+        // competing gesture takeover) arrive with `success === false`: never commit,
+        // spring cleanly back to the resting position.
+        if (!success) {
+          const fallback = restingOffset;
+          translateX.value = withSpring(fallback, SWIPE_SPRING_CONFIG, (finished) => {
+            'worklet';
+            if (finished && fallback === 0 && !isDraggingSV.value) {
+              activeSideSV.value = 0;
+              scheduleOnRN(handleActiveSideChange, null);
+            }
+          });
+          return;
+        }
 
         const release = resolveSwipeRelease({
           startOffset: startOffsetSV.value,
@@ -418,28 +438,34 @@ export const SwipeableRow = memo(function SwipeableRow({
           canFullSwipeRight,
         });
 
-        if (armedSideSV.value !== 0) {
-          armedSideSV.value = 0;
-          scheduleOnRN(handleArmedSideChange, null);
+        const target = release.targetOffset;
+
+        if (release.outcome === 'commit' && release.commitSide !== null) {
+          // Do not feed outward swipe velocity into the return-to-0 spring after commit,
+          // and clamp overshoot so the row settles crisply without flashing the opposite edge.
+          translateX.value = withSpring(
+            0,
+            {
+              ...SWIPE_SPRING_CONFIG,
+              velocity: 0,
+              overshootClamping: true,
+            },
+            (finished) => {
+              'worklet';
+              if (finished && !isDraggingSV.value) {
+                activeSideSV.value = 0;
+                scheduleOnRN(handleActiveSideChange, null);
+              }
+            },
+          );
+          scheduleOnRN(handleCommitSide, release.commitSide);
+          return;
         }
 
-        const target = release.targetOffset;
         const springConfig = {
           ...SWIPE_SPRING_CONFIG,
           velocity: event.velocityX,
         };
-
-        if (release.outcome === 'commit' && release.commitSide !== null) {
-          translateX.value = withSpring(0, springConfig, (finished) => {
-            'worklet';
-            if (finished && !isDraggingSV.value) {
-              activeSideSV.value = 0;
-              scheduleOnRN(handleActiveSideChange, null);
-            }
-          });
-          scheduleOnRN(handleCommitSide, release.commitSide);
-          return;
-        }
 
         if (release.nextOpenSide !== null) {
           const nextNum = sideToNum(release.nextOpenSide);
@@ -512,6 +538,17 @@ export const SwipeableRow = memo(function SwipeableRow({
     transform: [{ translateX: translateX.value }],
   }));
 
+  // Hide the tray on the UI thread if an underdamped closing spring briefly
+  // overshoots past 0 to the opposite side, preventing wrong-side color flash.
+  const trayAnimatedStyle = useAnimatedStyle(() => {
+    const x = translateX.value;
+    const side = activeSideSV.value;
+    const onMatchingSide = (side === -1 && x < -0.5) || (side === 1 && x > 0.5);
+    return {
+      opacity: onMatchingSide ? 1 : 0,
+    };
+  });
+
   const resolveActionColors = useCallback(
     (action: SwipeableRowAction) => {
       if (action.backgroundColor && action.foregroundColor) {
@@ -555,12 +592,13 @@ export const SwipeableRow = memo(function SwipeableRow({
   return (
     <View testID={testID} onLayout={handleLayout} style={[styles.container, containerStyle]}>
       {activeSide !== null && visibleActions.length > 0 ? (
-        <View
+        <Animated.View
           testID={trayTestID}
           style={[
             styles.trayBackdrop,
             activeSide === 'left' ? styles.trayRightAligned : styles.trayLeftAligned,
             backdropFillColor ? { backgroundColor: backdropFillColor } : null,
+            trayAnimatedStyle,
           ]}
         >
           {commitArmedSide !== null ? (
@@ -624,7 +662,7 @@ export const SwipeableRow = memo(function SwipeableRow({
               );
             })
           )}
-        </View>
+        </Animated.View>
       ) : null}
 
       <GestureDetector gesture={panGesture}>

@@ -51,46 +51,14 @@ async function simulatePan(
     readonly beginX?: number;
     readonly updates?: readonly { readonly translationX: number; readonly velocityX?: number }[];
     readonly end: { readonly translationX: number; readonly velocityX?: number };
+    readonly success?: boolean;
   },
 ) {
-  const gesture = getMockPanGesture(testId);
-  const startX = steps.beginX ?? 120;
+  const mod = GestureHandler as unknown as {
+    readonly __fireMockPanGesture: (id: string, opts: typeof steps) => void;
+  };
   await act(async () => {
-    gesture.handlers.onBegin?.({ x: startX, y: 24, absoluteX: startX, absoluteY: 120 });
-    gesture.handlers.onStart?.({
-      x: startX,
-      y: 24,
-      absoluteX: startX,
-      absoluteY: 120,
-      translationX: 0,
-      translationY: 0,
-      velocityX: 0,
-      velocityY: 0,
-    });
-    for (const update of steps.updates ?? []) {
-      gesture.handlers.onUpdate?.({
-        x: startX + update.translationX,
-        y: 24,
-        absoluteX: startX + update.translationX,
-        absoluteY: 120,
-        translationX: update.translationX,
-        translationY: 0,
-        velocityX: update.velocityX ?? 0,
-        velocityY: 0,
-      });
-    }
-    const endEvent = {
-      x: startX + steps.end.translationX,
-      y: 24,
-      absoluteX: startX + steps.end.translationX,
-      absoluteY: 120,
-      translationX: steps.end.translationX,
-      translationY: 0,
-      velocityX: steps.end.velocityX ?? 0,
-      velocityY: 0,
-    };
-    gesture.handlers.onEnd?.(endEvent, true);
-    gesture.handlers.onFinalize?.(endEvent, true);
+    mod.__fireMockPanGesture(testId, steps);
   });
 }
 
@@ -328,6 +296,35 @@ describe('swipeable-row-math (pure UI-thread swipe physics & guards)', () => {
     expect(commitRelease.commitSide).toBe('left');
     expect(commitRelease.nextOpenSide).toBeNull();
     expect(commitRelease.targetOffset).toBe(0);
+
+    // Deep push from an already-open 204pt tray past commit threshold (-290pt) still commits
+    // cleanly despite tiny thumb lift-off jitter (-10 pt/s in opening direction), while
+    // active closing pull-back (+120 pt/s) or any net closing drag never commits.
+    const openTrayJitterStep = computeSwipeDragStep({
+      ...base,
+      startOffset: -204,
+      translationX: -86,
+      velocityX: 10,
+    });
+    expect(openTrayJitterStep.armedSide).toBe('left');
+
+    const openTrayJitterRelease = resolveSwipeRelease({
+      ...base,
+      startOffset: -204,
+      translationX: -86,
+      velocityX: 10,
+    });
+    expect(openTrayJitterRelease.outcome).toBe('commit');
+    expect(openTrayJitterRelease.commitSide).toBe('left');
+
+    const openTrayPullBackRelease = resolveSwipeRelease({
+      ...base,
+      startOffset: -204,
+      translationX: -86,
+      velocityX: 120,
+    });
+    expect(openTrayPullBackRelease.outcome).not.toBe('commit');
+    expect(openTrayPullBackRelease.commitSide).toBeNull();
 
     // When canFullSwipeLeft is false (e.g., offline-disabled primary action), never arms or commits
     const disabledStep = computeSwipeDragStep({
@@ -593,7 +590,9 @@ describe('SwipeableRow (UI-thread Reanimated + Gesture.Pan primitive)', () => {
     expect(screen.getByTestId('commit-delete')).toBeTruthy();
     expect(hapticSpy).toHaveBeenCalledWith(Haptics.ImpactFeedbackStyle.Medium);
 
-    // Release while armed -> fires primary Delete action and springs closed
+    // Release while armed -> fires primary Delete action and springs back to 0 without outward velocity
+    const withSpringMock = Reanimated.withSpring as unknown as jest.Mock;
+    withSpringMock.mockClear();
     await act(async () => {
       const endEvent = {
         x: 35,
@@ -602,7 +601,7 @@ describe('SwipeableRow (UI-thread Reanimated + Gesture.Pan primitive)', () => {
         absoluteY: 120,
         translationX: -285,
         translationY: 0,
-        velocityX: -80,
+        velocityX: -480,
         velocityY: 0,
       };
       pan.handlers.onEnd?.(endEvent, true);
@@ -610,12 +609,92 @@ describe('SwipeableRow (UI-thread Reanimated + Gesture.Pan primitive)', () => {
     });
 
     expect(onDelete).toHaveBeenCalledTimes(1);
+    expect(withSpringMock).toHaveBeenCalledWith(
+      0,
+      expect.objectContaining({
+        velocity: 0,
+        overshootClamping: true,
+      }),
+      expect.any(Function),
+    );
 
     hapticSpy.mockRestore();
     await view.unmount();
   });
 
-  it('ignores touches starting inside the 20pt outer-left bezel when closed', async () => {
+  it('NEVER fires Delete/Archive when an armed swipe is cancelled (onEnd success=false)', async () => {
+    const onDelete = jest.fn();
+    const withSpringMock = Reanimated.withSpring as unknown as jest.Mock;
+
+    // Case 1: Armed swipe from closed cancelled by OS/takeover -> returns to 0, never fires Delete
+    const closedView = await render(
+      <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+        <SwipeableRow
+          testID="swipe-row-cancel-closed"
+          panTestID="swipe-pan-cancel-closed"
+          leftActions={makeThreeLeftActions(onDelete)}
+        >
+          <Text>Cancellable Row</Text>
+        </SwipeableRow>
+      </ThemeProvider>,
+    );
+    await fireEvent(screen.getByTestId('swipe-row-cancel-closed'), 'layout', {
+      nativeEvent: { layout: { width: 390, height: 72 } },
+    });
+
+    withSpringMock.mockClear();
+    await simulatePan('swipe-pan-cancel-closed', {
+      beginX: 320,
+      updates: [{ translationX: -290, velocityX: -80 }],
+      end: { translationX: -290, velocityX: -80 },
+      success: false,
+    });
+
+    expect(onDelete).not.toHaveBeenCalled();
+    expect(screen.queryByTestId('commit-delete')).toBeNull();
+    expect(withSpringMock).toHaveBeenCalledWith(
+      0,
+      expect.objectContaining({ overshootClamping: false }),
+      expect.any(Function),
+    );
+    await closedView.unmount();
+
+    // Case 2: Armed deep push from already-open tray cancelled -> returns cleanly to -204, never fires Delete
+    const openView = await render(
+      <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+        <SwipeableRow
+          testID="swipe-row-cancel-open"
+          panTestID="swipe-pan-cancel-open"
+          leftActions={makeThreeLeftActions(onDelete)}
+          openSide="left"
+        >
+          <Text>Open Cancellable Row</Text>
+        </SwipeableRow>
+      </ThemeProvider>,
+    );
+    await fireEvent(screen.getByTestId('swipe-row-cancel-open'), 'layout', {
+      nativeEvent: { layout: { width: 390, height: 72 } },
+    });
+
+    withSpringMock.mockClear();
+    await simulatePan('swipe-pan-cancel-open', {
+      beginX: 260,
+      updates: [{ translationX: -90, velocityX: -60 }],
+      end: { translationX: -90, velocityX: -60 },
+      success: false,
+    });
+
+    expect(onDelete).not.toHaveBeenCalled();
+    expect(screen.queryByTestId('commit-delete')).toBeNull();
+    expect(withSpringMock).toHaveBeenCalledWith(
+      -204,
+      expect.objectContaining({ overshootClamping: false }),
+      expect.any(Function),
+    );
+    await openView.unmount();
+  });
+
+  it('excludes touches inside the 20pt outer-left bezel via native hitSlop and defense-in-depth onBegin guard', async () => {
     const onRightAction = jest.fn();
     const view = await render(
       <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
@@ -637,6 +716,12 @@ describe('SwipeableRow (UI-thread Reanimated + Gesture.Pan primitive)', () => {
       </ThemeProvider>,
     );
 
+    // Native RNGH hitSlop prevents recognition before touches ever reach AppDrawer / Android Back
+    expect(getMockPanGesture('swipe-pan-bezel').config.hitSlop).toEqual({
+      left: -SWIPE_LEFT_BEZEL_EXCLUSION,
+    });
+
+    // Defense-in-depth onBegin guard also blocks any simulated touch inside the 20pt left bezel
     await simulatePan('swipe-pan-bezel', {
       beginX: 12,
       updates: [{ translationX: 280, velocityX: 100 }],

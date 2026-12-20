@@ -243,7 +243,7 @@ export function computeSwipeDragStep(input: SwipeGestureInput): SwipeDragStepRes
     canFullSwipe &&
     Math.abs(rawOffset) >= commitThreshold &&
     openVelocity >= -SWIPE_CLOSING_VELOCITY_COMMIT_BLOCK &&
-    (!startedOpenOnSameSide || (movingFurtherOpen && openVelocity >= 0));
+    (!startedOpenOnSameSide || movingFurtherOpen);
 
   return {
     visualOffset,
@@ -299,11 +299,13 @@ export function resolveSwipeRelease(input: SwipeGestureInput): SwipeReleaseResul
   const movingFurtherOpen = translationX * sideSign > 0;
 
   // Strict closing-direction guard: never commit when moving or releasing toward 0.
+  // Allows minor lift-off jitter (up to SWIPE_CLOSING_VELOCITY_COMMIT_BLOCK) once
+  // deliberately pushed past commitThreshold, including from an already-open tray.
   const canCommit =
     canFullSwipe &&
     absRaw >= commitThreshold &&
     openVelocity >= -SWIPE_CLOSING_VELOCITY_COMMIT_BLOCK &&
-    (!startedOpenOnSameSide || (movingFurtherOpen && openVelocity >= 0));
+    (!startedOpenOnSameSide || movingFurtherOpen);
 
   if (canCommit) {
     return {

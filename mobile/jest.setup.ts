@@ -391,6 +391,57 @@ jest.mock('react-native-gesture-handler', () => {
     BorderlessButton: RN.Pressable,
     RawButton: RN.Pressable,
     __getMockGestureByTestId: (testId: string) => registry.get(testId),
+    __fireMockPanGesture: (
+      testId: string,
+      steps: {
+        readonly beginX?: number;
+        readonly updates?: readonly { readonly translationX: number; readonly velocityX?: number }[];
+        readonly end: { readonly translationX: number; readonly velocityX?: number };
+        readonly success?: boolean;
+      },
+    ) => {
+      const gesture = registry.get(testId);
+      if (!gesture) {
+        throw new Error(`Expected mock Gesture.Pan with testId "${testId}"`);
+      }
+      const startX = steps.beginX ?? 120;
+      const success = steps.success ?? true;
+      gesture.handlers.onBegin?.({ x: startX, y: 24, absoluteX: startX, absoluteY: 120 });
+      gesture.handlers.onStart?.({
+        x: startX,
+        y: 24,
+        absoluteX: startX,
+        absoluteY: 120,
+        translationX: 0,
+        translationY: 0,
+        velocityX: 0,
+        velocityY: 0,
+      });
+      for (const update of steps.updates ?? []) {
+        gesture.handlers.onUpdate?.({
+          x: startX + update.translationX,
+          y: 24,
+          absoluteX: startX + update.translationX,
+          absoluteY: 120,
+          translationX: update.translationX,
+          translationY: 0,
+          velocityX: update.velocityX ?? 0,
+          velocityY: 0,
+        });
+      }
+      const endEvent = {
+        x: startX + steps.end.translationX,
+        y: 24,
+        absoluteX: startX + steps.end.translationX,
+        absoluteY: 120,
+        translationX: steps.end.translationX,
+        translationY: 0,
+        velocityX: steps.end.velocityX ?? 0,
+        velocityY: 0,
+      };
+      gesture.handlers.onEnd?.(endEvent, success);
+      gesture.handlers.onFinalize?.(endEvent, success);
+    },
     __clearMockGestures: () => registry.clear(),
   };
 });
