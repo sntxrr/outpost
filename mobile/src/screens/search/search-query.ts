@@ -4,43 +4,64 @@ import {
   type OutpostApiClient,
 } from '@outpost/api-client';
 
-import type { ShellRouteId } from '@/navigation';
-import type {
-  ContactSearchHit as OfflineContactSearchHit,
-  MailSearchHit as OfflineMailSearchHit,
-  RecentSearchScope,
+import type { ShellRouteId, WorkspaceLinkTarget } from '@/navigation';
+import {
+  upsertCalendarSearchItems,
+  upsertTaskSearchItems,
+  type CacheStore,
+  type CalendarSearchHit as OfflineCalendarSearchHit,
+  type ContactSearchHit as OfflineContactSearchHit,
+  type MailSearchHit as OfflineMailSearchHit,
+  type RecentSearchScope,
+  type TaskSearchHit as OfflineTaskSearchHit,
+  type TaskSearchPriority,
 } from '@/storage';
 
 export type OnlineMailSearchHit = components['schemas']['MailSearchHit'];
 export type OnlineMailSearchResults = components['schemas']['MailSearchResults'];
 export type OnlineContactSearchHit = components['schemas']['ContactSearchHit'];
 export type OnlineContactSearchResults = components['schemas']['ContactSearchResults'];
+export type OnlineCalendarSearchHit = components['schemas']['CalendarSearchHit'];
+export type OnlineCalendarSearchResults = components['schemas']['CalendarSearchResults'];
+export type OnlineTaskSearchHit = components['schemas']['TaskSearchHit'];
+export type OnlineTaskSearchResults = components['schemas']['TaskSearchResults'];
+export type SearchCalendarResource = components['schemas']['CalendarResource'];
+export type SearchTaskStageResource = components['schemas']['ColumnResource'];
+export type SearchCalendarEventDocument = components['schemas']['CalendarEventDocument'];
+export type SearchTaskResource = components['schemas']['TaskResource'];
 export type MailRemoteSearchResult = components['schemas']['MailRemoteSearchResult'];
 export type MailRemoteSearchAccount = components['schemas']['MailRemoteSearchAccount'];
 export type HighlightedText = components['schemas']['HighlightedText'];
 
 /**
- * Only shipped Wave 1 Apps appear as Unified Search scopes (`#998` §2.3).
+ * Shipped Wave 2 Apps appearing as Unified Search scopes (`#1127`).
  */
-export type UnifiedSearchScope = 'all' | 'email' | 'contacts';
+export type UnifiedSearchScope = 'all' | 'email' | 'contacts' | 'calendar' | 'tasks';
 
 export const UNIFIED_SEARCH_SCOPES: readonly UnifiedSearchScope[] = [
   'all',
   'email',
   'contacts',
+  'calendar',
+  'tasks',
 ] as const;
 
 export const UNIFIED_SEARCH_SCOPE_LABELS: Readonly<Record<UnifiedSearchScope, string>> = {
   all: 'All',
   email: 'Email',
   contacts: 'Contacts',
+  calendar: 'Calendar',
+  tasks: 'Tasks',
 };
 
 /** Maximum hits shown per App group when the active scope is `All`. */
 export const ALL_SCOPE_PREVIEW_LIMIT = 5;
 
-/** Page size when viewing full Email or Contacts search results. */
+/** Page size when viewing full single-App search results. */
 export const FULL_SCOPE_PAGE_LIMIT = 25;
+
+/** Maximum Calendar date range window accepted by `/api/v1/calendar/search`. */
+export const MAX_CALENDAR_SEARCH_RANGE_DAYS = 93;
 
 export interface MailFilterState {
   readonly unread: boolean;
@@ -64,12 +85,160 @@ export const EMPTY_CONTACTS_FILTERS: ContactsFilterState = {
   groupId: null,
 };
 
+export type CalendarDateRangePreset =
+  | 'any'
+  | 'today'
+  | 'this_week'
+  | 'next_30_days'
+  | 'past_30_days'
+  | 'custom';
+
+export interface CalendarDateRangeOption {
+  readonly id: CalendarDateRangePreset;
+  readonly label: string;
+}
+
+export const CALENDAR_DATE_RANGE_OPTIONS: readonly CalendarDateRangeOption[] = [
+  { id: 'any', label: 'Any time' },
+  { id: 'today', label: 'Today' },
+  { id: 'this_week', label: 'This week' },
+  { id: 'next_30_days', label: 'Next 30 days' },
+  { id: 'past_30_days', label: 'Past 30 days' },
+  { id: 'custom', label: 'Custom' },
+] as const;
+
+export interface CalendarFilterState {
+  readonly calendarId: string | null;
+  readonly dateRange: CalendarDateRangePreset;
+  /** Inclusive custom start date (`YYYY-MM-DD`) when `dateRange === 'custom'`. */
+  readonly customStart: string;
+  /** Inclusive custom end date (`YYYY-MM-DD`) when `dateRange === 'custom'`. */
+  readonly customEnd: string;
+}
+
+export const EMPTY_CALENDAR_FILTERS: CalendarFilterState = {
+  calendarId: null,
+  dateRange: 'any',
+  customStart: '',
+  customEnd: '',
+};
+
+export interface ResolvedCalendarDateRange {
+  readonly range: { readonly start: string; readonly end: string } | null;
+  readonly error: string | null;
+}
+
+export interface TasksFilterState {
+  readonly dueToday: boolean;
+  readonly overdue: boolean;
+  readonly highPriority: boolean;
+  readonly open: boolean;
+  readonly done: boolean;
+  readonly blocked: boolean;
+  readonly recurring: boolean;
+  readonly archive: boolean;
+  readonly trash: boolean;
+}
+
+export type TasksFilterKey = keyof TasksFilterState;
+
+export const EMPTY_TASKS_FILTERS: TasksFilterState = {
+  dueToday: false,
+  overdue: false,
+  highPriority: false,
+  open: false,
+  done: false,
+  blocked: false,
+  recurring: false,
+  archive: false,
+  trash: false,
+};
+
+export interface TasksFilterChipDef {
+  readonly key: TasksFilterKey;
+  readonly label: string;
+  readonly testID: string;
+  readonly operatorToken: string;
+}
+
+export const TASKS_FILTER_CHIPS: readonly TasksFilterChipDef[] = [
+  {
+    key: 'dueToday',
+    label: 'Due today',
+    testID: 'unified-search-filter-task-due-today',
+    operatorToken: 'due:today',
+  },
+  {
+    key: 'overdue',
+    label: 'Overdue',
+    testID: 'unified-search-filter-task-overdue',
+    operatorToken: 'due:overdue',
+  },
+  {
+    key: 'highPriority',
+    label: 'High priority',
+    testID: 'unified-search-filter-task-high-priority',
+    operatorToken: 'priority:high',
+  },
+  {
+    key: 'open',
+    label: 'Open',
+    testID: 'unified-search-filter-task-open',
+    operatorToken: 'is:open',
+  },
+  {
+    key: 'done',
+    label: 'Done',
+    testID: 'unified-search-filter-task-done',
+    operatorToken: 'is:done',
+  },
+  {
+    key: 'blocked',
+    label: 'Blocked',
+    testID: 'unified-search-filter-task-blocked',
+    operatorToken: 'is:blocked',
+  },
+  {
+    key: 'recurring',
+    label: 'Recurring',
+    testID: 'unified-search-filter-task-recurring',
+    operatorToken: 'is:recurring',
+  },
+  {
+    key: 'archive',
+    label: 'Archive',
+    testID: 'unified-search-filter-task-archive',
+    operatorToken: 'in:archive',
+  },
+  {
+    key: 'trash',
+    label: 'Trash',
+    testID: 'unified-search-filter-task-trash',
+    operatorToken: 'in:trash',
+  },
+] as const;
+
 export interface ParsedOfflineMailQuery {
   readonly textQuery: string;
   readonly unreadOnly: boolean;
   readonly starredOnly: boolean;
   readonly hasAttachmentsOnly: boolean;
   readonly fromFilter: string | null;
+}
+
+export interface ParsedOfflineTasksQuery {
+  readonly textQuery: string;
+  readonly dueToday: boolean;
+  readonly overdue: boolean;
+  readonly highPriority: boolean;
+  readonly priority: TaskSearchPriority | undefined;
+  readonly openOnly: boolean;
+  readonly doneOnly: boolean;
+  readonly blockedOnly: boolean;
+  readonly recurringOnly: boolean;
+  readonly inArchive: boolean;
+  readonly inTrash: boolean;
+  readonly tags: readonly string[];
 }
 
 export interface HighlightSegment {
@@ -116,11 +285,84 @@ export interface UnifiedContactResultItem {
   readonly source: 'online' | 'offline';
 }
 
+export interface UnifiedCalendarResultItem {
+  readonly eventId: string;
+  readonly recurrenceId: string;
+  readonly calendarId: string;
+  readonly calendarName: string;
+  readonly summary: string;
+  readonly summaryHighlight?: HighlightedText | null;
+  readonly start: string;
+  readonly end?: string;
+  readonly allDay?: boolean;
+  readonly location?: string;
+  readonly description?: string;
+  readonly snippetHighlight?: HighlightedText | null;
+  readonly recurring: boolean;
+  readonly trashed: boolean;
+  readonly uid?: string;
+  readonly source: 'online' | 'offline';
+}
+
+export interface UnifiedTaskResultItem {
+  readonly taskId: string;
+  readonly taskNumber?: number;
+  readonly ref: string;
+  readonly parentId?: string | null;
+  readonly parentRef?: string | null;
+  readonly parentTitle?: string;
+  readonly columnId: string;
+  readonly columnName: string;
+  readonly columnRole?: string;
+  readonly title: string;
+  readonly titleHighlight?: HighlightedText | null;
+  readonly description?: string;
+  readonly excerptHighlight?: HighlightedText | null;
+  readonly priority: TaskSearchPriority;
+  readonly dueDate?: string | null;
+  readonly dueTime?: string | null;
+  readonly startDate?: string | null;
+  readonly returnDate?: string | null;
+  readonly completedAt?: string | null;
+  readonly archivedAt?: string | null;
+  readonly deletedAt?: string | null;
+  readonly hasRecurrence: boolean;
+  readonly isDone: boolean;
+  readonly isBlocked: boolean;
+  readonly pinned?: boolean;
+  readonly tags: readonly string[];
+  readonly source: 'online' | 'offline';
+}
+
+export interface OnlineUnifiedScopeSlice<T> {
+  readonly items: readonly T[];
+  readonly hasMore: boolean;
+  readonly nextCursor: string | null;
+  readonly incomplete?: boolean;
+}
+
+export interface OnlineUnifiedSearchErrors {
+  readonly email?: string;
+  readonly contacts?: string;
+  readonly calendar?: string;
+  readonly tasks?: string;
+}
+
+export interface OnlineUnifiedSearchResult {
+  readonly mail: OnlineUnifiedScopeSlice<UnifiedMailResultItem>;
+  readonly contacts: OnlineUnifiedScopeSlice<UnifiedContactResultItem>;
+  readonly calendar: OnlineUnifiedScopeSlice<UnifiedCalendarResultItem>;
+  readonly tasks: OnlineUnifiedScopeSlice<UnifiedTaskResultItem>;
+  readonly errors: OnlineUnifiedSearchErrors;
+}
+
 /**
  * Maps the currently active shell route to the default Unified Search scope:
  * - Email -> `email`
  * - Contacts -> `contacts`
- * - Placeholder Apps (Calendar, Tasks, Drive, Notes) & Settings -> `all`
+ * - Calendar -> `calendar`
+ * - Tasks -> `tasks`
+ * - Unbuilt Apps (Drive, Notes) & Settings -> `all`
  */
 export function resolveDefaultSearchScope(activeRoute: ShellRouteId): UnifiedSearchScope {
   if (activeRoute === 'email') {
@@ -128,6 +370,12 @@ export function resolveDefaultSearchScope(activeRoute: ShellRouteId): UnifiedSea
   }
   if (activeRoute === 'contacts') {
     return 'contacts';
+  }
+  if (activeRoute === 'calendar') {
+    return 'calendar';
+  }
+  if (activeRoute === 'tasks') {
+    return 'tasks';
   }
   return 'all';
 }
@@ -139,6 +387,12 @@ export function toRecentSearchScope(scope: UnifiedSearchScope): RecentSearchScop
   if (scope === 'contacts') {
     return 'contacts';
   }
+  if (scope === 'calendar') {
+    return 'calendar';
+  }
+  if (scope === 'tasks') {
+    return 'tasks';
+  }
   return 'all';
 }
 
@@ -149,12 +403,336 @@ export function fromRecentSearchScope(scope: RecentSearchScope): UnifiedSearchSc
   if (scope === 'contacts') {
     return 'contacts';
   }
+  if (scope === 'calendar') {
+    return 'calendar';
+  }
+  if (scope === 'tasks') {
+    return 'tasks';
+  }
   return 'all';
 }
 
 function hasOperatorToken(tokens: readonly string[], targets: readonly string[]): boolean {
   const loweredTargets = new Set(targets.map((t) => t.toLowerCase()));
   return tokens.some((token) => loweredTargets.has(token.toLowerCase()));
+}
+
+const CIVIL_DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
+
+export function isValidCivilDateYmd(value: string): boolean {
+  const match = CIVIL_DATE_RE.exec(value.trim());
+  if (!match) {
+    return false;
+  }
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  if (month < 1 || month > 12 || day < 1 || day > 31) {
+    return false;
+  }
+  const check = new Date(Date.UTC(year, month - 1, day));
+  return (
+    check.getUTCFullYear() === year &&
+    check.getUTCMonth() === month - 1 &&
+    check.getUTCDate() === day
+  );
+}
+
+function parseCivilDateUtcMs(dateYmd: string): number {
+  const match = CIVIL_DATE_RE.exec(dateYmd.trim());
+  if (!match) {
+    return Number.NaN;
+  }
+  return Date.UTC(Number(match[1]), Number(match[2]) - 1, Number(match[3]));
+}
+
+export function addCivilDays(dateYmd: string, deltaDays: number): string {
+  const ms = parseCivilDateUtcMs(dateYmd);
+  if (Number.isNaN(ms)) {
+    return dateYmd;
+  }
+  const next = new Date(ms + deltaDays * 86_400_000);
+  const yyyy = String(next.getUTCFullYear()).padStart(4, '0');
+  const mm = String(next.getUTCMonth() + 1).padStart(2, '0');
+  const dd = String(next.getUTCDate()).padStart(2, '0');
+  return `${yyyy}-${mm}-${dd}`;
+}
+
+function diffCivilDays(startYmd: string, endYmd: string): number {
+  const a = parseCivilDateUtcMs(startYmd);
+  const b = parseCivilDateUtcMs(endYmd);
+  if (Number.isNaN(a) || Number.isNaN(b)) {
+    return 0;
+  }
+  return Math.round((b - a) / 86_400_000);
+}
+
+export function getTodayCivilDate(timezone: string, now: Date = new Date()): string {
+  try {
+    const parts = new Intl.DateTimeFormat('en-CA', {
+      timeZone: timezone,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).formatToParts(now);
+    const year = parts.find((p) => p.type === 'year')?.value;
+    const month = parts.find((p) => p.type === 'month')?.value;
+    const day = parts.find((p) => p.type === 'day')?.value;
+    if (year && month && day) {
+      return `${year}-${month}-${day}`;
+    }
+  } catch {
+    // Fall back to UTC civil date below.
+  }
+  return now.toISOString().slice(0, 10);
+}
+
+/**
+ * Resolves a `CalendarFilterState` date range into an inclusive `start` and
+ * exclusive `end` (`YYYY-MM-DD`) window matching `/api/v1/calendar/search`
+ * (max 93 days).
+ */
+export function resolveCalendarDateRange(
+  filters: CalendarFilterState,
+  todayYmd: string,
+): ResolvedCalendarDateRange {
+  switch (filters.dateRange) {
+    case 'any':
+      return { range: null, error: null };
+    case 'today':
+      return {
+        range: { start: todayYmd, end: addCivilDays(todayYmd, 1) },
+        error: null,
+      };
+    case 'this_week': {
+      // ISO week (Monday through Sunday inclusive -> exclusive end next Monday)
+      const ms = parseCivilDateUtcMs(todayYmd);
+      const dayOfWeek = Number.isNaN(ms) ? 1 : new Date(ms).getUTCDay();
+      const offsetToMonday = (dayOfWeek + 6) % 7;
+      const weekStart = addCivilDays(todayYmd, -offsetToMonday);
+      return {
+        range: { start: weekStart, end: addCivilDays(weekStart, 7) },
+        error: null,
+      };
+    }
+    case 'next_30_days':
+      return {
+        range: { start: todayYmd, end: addCivilDays(todayYmd, 30) },
+        error: null,
+      };
+    case 'past_30_days':
+      return {
+        range: { start: addCivilDays(todayYmd, -29), end: addCivilDays(todayYmd, 1) },
+        error: null,
+      };
+    case 'custom': {
+      const start = filters.customStart.trim();
+      const through = filters.customEnd.trim();
+      if (!start && !through) {
+        return { range: null, error: null };
+      }
+      if (!start || !through) {
+        return { range: null, error: 'Choose both start and end dates.' };
+      }
+      if (!isValidCivilDateYmd(start) || !isValidCivilDateYmd(through)) {
+        return { range: null, error: 'Use YYYY-MM-DD dates.' };
+      }
+      if (through < start) {
+        return { range: null, error: 'End date must be on or after start date.' };
+      }
+      const exclusiveEnd = addCivilDays(through, 1);
+      if (diffCivilDays(start, exclusiveEnd) > MAX_CALENDAR_SEARCH_RANGE_DAYS) {
+        return {
+          range: null,
+          error: `Choose a date range of 1 to ${MAX_CALENDAR_SEARCH_RANGE_DAYS} days.`,
+        };
+      }
+      return {
+        range: { start, end: exclusiveEnd },
+        error: null,
+      };
+    }
+  }
+}
+
+/**
+ * Toggles a Tasks filter chip while enforcing logical mutual exclusivity
+ * between `Open`/`Done` and `Due today`/`Overdue`.
+ */
+export function toggleTasksFilter(
+  filters: TasksFilterState,
+  key: TasksFilterKey,
+): TasksFilterState {
+  const nextValue = !filters[key];
+  const next: TasksFilterState = {
+    ...filters,
+    [key]: nextValue,
+  };
+  if (nextValue) {
+    if (key === 'open') {
+      return { ...next, done: false };
+    }
+    if (key === 'done') {
+      return { ...next, open: false };
+    }
+    if (key === 'dueToday') {
+      return { ...next, overdue: false };
+    }
+    if (key === 'overdue') {
+      return { ...next, dueToday: false };
+    }
+  }
+  return next;
+}
+
+export function hasActiveTasksFilters(filters: TasksFilterState): boolean {
+  return (
+    filters.dueToday ||
+    filters.overdue ||
+    filters.highPriority ||
+    filters.open ||
+    filters.done ||
+    filters.blocked ||
+    filters.recurring ||
+    filters.archive ||
+    filters.trash
+  );
+}
+
+/**
+ * Combines the user's raw search box input (preserving `#tag`, `T-` refs, and
+ * typed operators) with active Tasks filter chips without duplicating operators.
+ */
+export function buildOnlineTasksQuery(rawQuery: string, filters: TasksFilterState): string {
+  const trimmed = rawQuery.trim();
+  const tokens = trimmed ? (trimmed.match(/"[^"]*"|\S+/g) ?? []) : [];
+  const additions: string[] = [];
+
+  for (const chip of TASKS_FILTER_CHIPS) {
+    if (filters[chip.key] && !hasOperatorToken(tokens, [chip.operatorToken])) {
+      additions.push(chip.operatorToken);
+    }
+  }
+
+  if (additions.length === 0) {
+    return trimmed;
+  }
+  return trimmed ? `${trimmed} ${additions.join(' ')}` : additions.join(' ');
+}
+
+function normalizeTagToken(raw: string): string | null {
+  const cleaned = raw.trim().replace(/^#+/, '').replace(/^\/+|\/+$/g, '').toLowerCase();
+  if (!cleaned) {
+    return null;
+  }
+  return cleaned;
+}
+
+/**
+ * Extracts Tasks typed operators (`due:today`, `due:overdue`, `priority:...`,
+ * `is:open|done|blocked|recurring`, `in:archive|trash`, `#tag`, `tag:...`)
+ * alongside active Tasks filter chips for on-device FTS5 search.
+ */
+export function parseOfflineTasksQuery(
+  rawQuery: string,
+  filters: TasksFilterState,
+): ParsedOfflineTasksQuery {
+  const trimmed = rawQuery.trim();
+  const tokens = trimmed ? (trimmed.match(/"[^"]*"|\S+/g) ?? []) : [];
+
+  let dueToday = filters.dueToday;
+  let overdue = filters.overdue;
+  let highPriority = filters.highPriority;
+  let priority: TaskSearchPriority | undefined = filters.highPriority ? 'high' : undefined;
+  let openOnly = filters.open;
+  let doneOnly = filters.done;
+  let blockedOnly = filters.blocked;
+  let recurringOnly = filters.recurring;
+  let inArchive = filters.archive;
+  let inTrash = filters.trash;
+  const tags: string[] = [];
+  const seenTags = new Set<string>();
+  const textParts: string[] = [];
+
+  const pushTag = (rawTag: string) => {
+    const norm = normalizeTagToken(rawTag);
+    if (norm && !seenTags.has(norm)) {
+      seenTags.add(norm);
+      tags.push(norm);
+    }
+  };
+
+  for (const token of tokens) {
+    const lower = token.toLowerCase();
+    if (lower === 'due:today') {
+      dueToday = true;
+      continue;
+    }
+    if (lower === 'due:overdue') {
+      overdue = true;
+      continue;
+    }
+    if (lower === 'priority:high') {
+      highPriority = true;
+      priority = 'high';
+      continue;
+    }
+    if (lower === 'priority:medium' || lower === 'priority:low' || lower === 'priority:none') {
+      priority = lower.slice('priority:'.length) as TaskSearchPriority;
+      continue;
+    }
+    if (lower === 'is:open') {
+      openOnly = true;
+      continue;
+    }
+    if (lower === 'is:done') {
+      doneOnly = true;
+      continue;
+    }
+    if (lower === 'is:blocked') {
+      blockedOnly = true;
+      continue;
+    }
+    if (lower === 'is:recurring') {
+      recurringOnly = true;
+      continue;
+    }
+    if (lower === 'in:archive') {
+      inArchive = true;
+      continue;
+    }
+    if (lower === 'in:trash') {
+      inTrash = true;
+      continue;
+    }
+    if (token.startsWith('#') && token.length > 1) {
+      pushTag(token.slice(1));
+      continue;
+    }
+    if (lower.startsWith('tag:')) {
+      const val = token.slice(4).replace(/^"+|"+$/g, '').trim();
+      if (val) {
+        pushTag(val);
+        continue;
+      }
+    }
+    textParts.push(token);
+  }
+
+  return {
+    textQuery: textParts.join(' ').trim(),
+    dueToday,
+    overdue,
+    highPriority,
+    priority,
+    openOnly,
+    doneOnly,
+    blockedOnly,
+    recurringOnly,
+    inArchive,
+    inTrash,
+    tags,
+  };
 }
 
 /**
@@ -243,12 +821,25 @@ export function hasEffectiveSearchQuery(
   rawQuery: string,
   scope: UnifiedSearchScope,
   mailFilters: MailFilterState,
+  calendarFilters: CalendarFilterState = EMPTY_CALENDAR_FILTERS,
+  tasksFilters: TasksFilterState = EMPTY_TASKS_FILTERS,
+  todayYmd: string = getTodayCivilDate('UTC'),
 ): boolean {
   if (rawQuery.trim().length > 0) {
     return true;
   }
   if (scope === 'email') {
     return mailFilters.unread || mailFilters.starred || mailFilters.hasAttachment;
+  }
+  if (scope === 'calendar') {
+    const resolvedRange = resolveCalendarDateRange(calendarFilters, todayYmd);
+    if (resolvedRange.error) {
+      return false;
+    }
+    return Boolean(calendarFilters.calendarId || resolvedRange.range);
+  }
+  if (scope === 'tasks') {
+    return hasActiveTasksFilters(tasksFilters);
   }
   return false;
 }
@@ -460,6 +1051,350 @@ export function normalizeOfflineContactHit(
   };
 }
 
+export function normalizeOnlineCalendarHit(
+  hit: OnlineCalendarSearchHit,
+): UnifiedCalendarResultItem {
+  return {
+    eventId: hit.id,
+    recurrenceId: hit.recurrence_id ?? '',
+    calendarId: hit.calendar_id,
+    calendarName: hit.calendar,
+    summary: hit.summary_highlight?.text ?? '',
+    summaryHighlight: hit.summary_highlight ?? null,
+    start: hit.start,
+    allDay: isValidCivilDateYmd(hit.start),
+    snippetHighlight: hit.snippet ?? null,
+    recurring: Boolean(hit.recurrence_id),
+    trashed: Boolean(hit.trashed || hit.deleted_at),
+    source: 'online',
+  };
+}
+
+export function normalizeOfflineCalendarHit(
+  hit: OfflineCalendarSearchHit,
+  calendarNameById?: ReadonlyMap<string, string>,
+): UnifiedCalendarResultItem {
+  return {
+    eventId: hit.eventId,
+    recurrenceId: hit.recurrenceId ?? '',
+    calendarId: hit.calendarId,
+    calendarName: hit.calendarName || calendarNameById?.get(hit.calendarId) || '',
+    summary: hit.summary,
+    summaryHighlight: null,
+    start: hit.start,
+    end: hit.end || undefined,
+    allDay: hit.allDay,
+    location: hit.location || undefined,
+    description: hit.description || undefined,
+    snippetHighlight: null,
+    recurring: hit.recurring,
+    trashed: false,
+    source: 'offline',
+  };
+}
+
+function parseTaskNumberFromRef(ref: string | undefined): number | undefined {
+  if (!ref) {
+    return undefined;
+  }
+  const match = /^T-(\d+)$/i.exec(ref.trim());
+  if (!match) {
+    return undefined;
+  }
+  return Number(match[1]);
+}
+
+export function normalizeOnlineTaskHit(hit: OnlineTaskSearchHit): UnifiedTaskResultItem {
+  return {
+    taskId: hit.id,
+    taskNumber: parseTaskNumberFromRef(hit.ref),
+    ref: hit.ref,
+    parentId: hit.parent_id ?? null,
+    parentRef: hit.parent_ref ?? null,
+    parentTitle: hit.parent_title,
+    columnId: hit.column_id,
+    columnName: hit.column_name,
+    columnRole: hit.column_role,
+    title: hit.title,
+    titleHighlight: hit.title_highlight ?? null,
+    excerptHighlight: hit.excerpt ?? null,
+    priority: hit.priority,
+    dueDate: hit.due_date ?? null,
+    dueTime: hit.due_time ?? null,
+    returnDate: hit.return_date ?? null,
+    completedAt: hit.completed_at ?? null,
+    archivedAt: hit.archived_at ?? null,
+    deletedAt: hit.deleted_at ?? null,
+    hasRecurrence: Boolean(hit.has_recurrence),
+    isDone: Boolean(hit.is_done),
+    isBlocked: false,
+    pinned: Boolean(hit.pinned),
+    tags: hit.tags ?? [],
+    source: 'online',
+  };
+}
+
+export function normalizeOfflineTaskHit(hit: OfflineTaskSearchHit): UnifiedTaskResultItem {
+  return {
+    taskId: hit.taskId,
+    taskNumber: hit.taskNumber,
+    ref: hit.ref,
+    parentId: hit.parentId,
+    parentTitle: hit.parentTitle || undefined,
+    columnId: hit.columnId,
+    columnName: hit.columnName,
+    columnRole: hit.columnRole || undefined,
+    title: hit.title,
+    titleHighlight: null,
+    description: hit.description || undefined,
+    excerptHighlight: null,
+    priority: hit.priority,
+    dueDate: hit.dueDate,
+    dueTime: hit.dueTime,
+    startDate: hit.startDate,
+    returnDate: hit.returnDate,
+    completedAt: hit.completedAt,
+    archivedAt: hit.archivedAt,
+    deletedAt: hit.deletedAt,
+    hasRecurrence: hit.hasRecurrence,
+    isDone: hit.isDone,
+    isBlocked: hit.isBlocked,
+    tags: hit.tags,
+    source: 'offline',
+  };
+}
+
+function encodeQueryPairs(entries: readonly (readonly [string, string | undefined])[]): string {
+  const parts: string[] = [];
+  for (const [k, v] of entries) {
+    if (v && v.length > 0) {
+      parts.push(`${encodeURIComponent(k)}=${encodeURIComponent(v)}`);
+    }
+  }
+  return parts.length > 0 ? `?${parts.join('&')}` : '';
+}
+
+export function extractCivilDateFromStart(start: string | undefined, timezone?: string): string | undefined {
+  const trimmed = (start ?? '').trim();
+  if (!trimmed) {
+    return undefined;
+  }
+  if (isValidCivilDateYmd(trimmed.slice(0, 10)) && trimmed.length === 10) {
+    return trimmed;
+  }
+  if (timezone) {
+    const parsed = new Date(trimmed);
+    if (!Number.isNaN(parsed.getTime())) {
+      return getTodayCivilDate(timezone, parsed);
+    }
+  }
+  const prefix = trimmed.slice(0, 10);
+  return isValidCivilDateYmd(prefix) ? prefix : undefined;
+}
+
+/**
+ * Builds a canonical `#1125` `WorkspaceLinkTarget` for opening a Calendar event
+ * search hit on phones via `openInAppLink`.
+ */
+export function buildCalendarEventOverlayTarget(input: {
+  readonly eventId: string;
+  readonly calendarId?: string;
+  readonly summary?: string;
+  readonly recurrenceId?: string;
+  readonly start?: string;
+  readonly date?: string;
+  readonly uid?: string;
+  readonly timezone?: string;
+}): WorkspaceLinkTarget {
+  const date = input.date || extractCivilDateFromStart(input.start, input.timezone);
+  const occurrence = input.recurrenceId?.trim() || undefined;
+  const uid = input.uid?.trim() || undefined;
+  const calendarId = input.calendarId?.trim() || undefined;
+  const label = input.summary?.trim() || 'Untitled event';
+
+  return {
+    kind: 'calendar-event',
+    appId: 'calendar',
+    id: input.eventId,
+    label,
+    ...(calendarId ? { calendarId } : {}),
+    ...(uid ? { uid } : {}),
+    ...(occurrence ? { occurrence } : {}),
+    ...(date ? { date } : {}),
+    canonicalPath: `/calendar/events/${encodeURIComponent(input.eventId)}${encodeQueryPairs([
+      ['uid', uid],
+      ['occ', occurrence],
+      ['date', date],
+    ])}`,
+  };
+}
+
+/**
+ * Builds a canonical `#1125` `WorkspaceLinkTarget` for opening a Task search hit
+ * on phones via `openInAppLink`.
+ */
+export function buildTaskOverlayTarget(input: {
+  readonly taskId: string;
+  readonly ref?: string;
+  readonly title?: string;
+  readonly archivedAt?: string | null;
+  readonly deletedAt?: string | null;
+}): WorkspaceLinkTarget {
+  const targetId = input.ref?.trim() || input.taskId;
+  const label = input.title?.trim() || targetId;
+  const view: 'trash' | 'archive' | undefined = input.deletedAt
+    ? 'trash'
+    : input.archivedAt
+      ? 'archive'
+      : undefined;
+
+  return {
+    kind: 'task',
+    appId: 'tasks',
+    id: targetId,
+    label,
+    ...(view ? { view } : {}),
+    canonicalPath: `/tasks/${encodeURIComponent(targetId)}`,
+  };
+}
+
+/**
+ * Synthesizes an offline fallback `CalendarEventDocument` from a cached
+ * `UnifiedCalendarResultItem` so tablet 2-pane previews render even offline.
+ */
+export function buildFallbackOfflineCalendarDocument(
+  item: UnifiedCalendarResultItem,
+): SearchCalendarEventDocument {
+  const isAllDay = item.allDay ?? isValidCivilDateYmd(item.start);
+  const end = item.end || (isAllDay ? addCivilDays(item.start.slice(0, 10), 1) : item.start);
+  return {
+    id: item.eventId,
+    calendar_id: item.calendarId,
+    summary: item.summary || 'Untitled event',
+    location: item.location,
+    description: item.description,
+    start: item.start,
+    end,
+    availability: 'busy',
+    wall_start: item.start.slice(0, 19),
+    wall_end: end.slice(0, 19),
+    editable_start: false,
+    recurring: item.recurring,
+    ...(item.recurrenceId ? { recurrence_id: item.recurrenceId } : {}),
+    etag: '',
+    icalendar: '',
+    alarm_offsets: null,
+    other_alarms: 0,
+    attendees: null,
+    can_counter: false,
+  };
+}
+
+/**
+ * Synthesizes an offline fallback `TaskResource` from a cached
+ * `UnifiedTaskResultItem` so tablet 2-pane previews render even offline.
+ */
+export function buildFallbackOfflineTaskResource(
+  item: UnifiedTaskResultItem,
+): SearchTaskResource {
+  return {
+    id: item.taskId,
+    task_number: item.taskNumber ?? parseTaskNumberFromRef(item.ref) ?? 0,
+    ref: item.ref || item.taskId,
+    ...(item.parentId ? { parent_id: item.parentId } : {}),
+    ...(item.parentTitle ? { parent_title: item.parentTitle } : {}),
+    column_id: item.columnId,
+    title: item.title,
+    description: item.description ?? '',
+    priority: item.priority,
+    position: '0',
+    ...(item.dueDate ? { due_date: item.dueDate } : {}),
+    ...(item.dueTime ? { due_time: item.dueTime } : {}),
+    ...(item.startDate ? { start_date: item.startDate } : {}),
+    ...(item.returnDate ? { return_date: item.returnDate } : {}),
+    ...(item.completedAt ? { completed_at: item.completedAt } : {}),
+    ...(item.archivedAt ? { archived_at: item.archivedAt } : {}),
+    ...(item.deletedAt ? { deleted_at: item.deletedAt } : {}),
+    has_recurrence: item.hasRecurrence,
+    is_blocked: item.isBlocked,
+    tags: [...item.tags],
+    created_at: '',
+    updated_at: '',
+    version: 1,
+    etag: '',
+  };
+}
+
+export function formatCalendarSearchWhen(
+  start: string,
+  allDay?: boolean,
+  timezone?: string,
+): string {
+  const trimmed = start.trim();
+  if (!trimmed) {
+    return '';
+  }
+  if (allDay || isValidCivilDateYmd(trimmed)) {
+    const ms = parseCivilDateUtcMs(trimmed.slice(0, 10));
+    if (!Number.isNaN(ms)) {
+      try {
+        const formatted = new Intl.DateTimeFormat('en-US', {
+          timeZone: 'UTC',
+          weekday: 'short',
+          month: 'short',
+          day: 'numeric',
+        }).format(new Date(ms));
+        return `${formatted} · All day`;
+      } catch {
+        return `${trimmed.slice(0, 10)} · All day`;
+      }
+    }
+    return `${trimmed} · All day`;
+  }
+  const date = new Date(trimmed);
+  if (Number.isNaN(date.getTime())) {
+    return trimmed;
+  }
+  try {
+    const opts: Intl.DateTimeFormatOptions = {
+      weekday: 'short',
+      month: 'short',
+      day: 'numeric',
+      hour: 'numeric',
+      minute: '2-digit',
+      ...(timezone ? { timeZone: timezone } : {}),
+    };
+    return new Intl.DateTimeFormat('en-US', opts).format(date);
+  } catch {
+    return trimmed.slice(0, 16).replace('T', ' ');
+  }
+}
+
+export function formatTaskSearchDue(
+  dueDate?: string | null,
+  dueTime?: string | null,
+): string | null {
+  const date = dueDate?.trim();
+  if (!date) {
+    return null;
+  }
+  const ms = parseCivilDateUtcMs(date);
+  let dateLabel = date;
+  if (!Number.isNaN(ms)) {
+    try {
+      dateLabel = new Intl.DateTimeFormat('en-US', {
+        timeZone: 'UTC',
+        month: 'short',
+        day: 'numeric',
+      }).format(new Date(ms));
+    } catch {
+      dateLabel = date;
+    }
+  }
+  const time = dueTime?.trim();
+  return time ? `Due ${dateLabel} ${time}` : `Due ${dateLabel}`;
+}
+
 export const SEARCH_QUERY_KEYS = {
   mail: (q: string, timezone: string, limit: number, cursor?: string) =>
     ['unified-search', 'mail', q, timezone, limit, cursor ?? null] as const,
@@ -479,7 +1414,56 @@ export const SEARCH_QUERY_KEYS = {
       limit,
       cursor ?? null,
     ] as const,
+  calendar: (
+    q: string,
+    calendarId: string | null,
+    start: string | null,
+    end: string | null,
+    timezone: string,
+    limit: number,
+    cursor?: string,
+  ) =>
+    [
+      'unified-search',
+      'calendar',
+      q,
+      calendarId ?? null,
+      start ?? null,
+      end ?? null,
+      timezone,
+      limit,
+      cursor ?? null,
+    ] as const,
+  tasks: (q: string, timezone: string, limit: number, cursor?: string) =>
+    ['unified-search', 'tasks', q, timezone, limit, cursor ?? null] as const,
+  calendars: () => ['unified-search', 'calendars'] as const,
+  taskStages: () => ['unified-search', 'task-stages'] as const,
+  senderPhotos: (batchKey: string) => ['unified-search', 'sender-photos', batchKey] as const,
 } as const;
+
+export async function listCalendarsOnline(
+  apiClient: OutpostApiClient,
+  signal?: AbortSignal,
+): Promise<readonly SearchCalendarResource[]> {
+  const page = requireData(
+    await apiClient.GET('/api/v1/calendars', {
+      signal,
+    }),
+  );
+  return page.items ?? [];
+}
+
+export async function listTaskStagesOnline(
+  apiClient: OutpostApiClient,
+  signal?: AbortSignal,
+): Promise<readonly SearchTaskStageResource[]> {
+  const data = requireData(
+    await apiClient.GET('/api/v1/tasks/columns', {
+      signal,
+    }),
+  );
+  return data.items ?? [];
+}
 
 export async function searchMailOnline(
   apiClient: OutpostApiClient,
@@ -533,6 +1517,61 @@ export async function searchContactsOnline(
   );
 }
 
+export async function searchCalendarOnline(
+  apiClient: OutpostApiClient,
+  params: {
+    readonly q: string;
+    readonly calendarId?: string | null;
+    readonly start?: string | null;
+    readonly end?: string | null;
+    readonly timezone: string;
+    readonly limit: number;
+    readonly cursor?: string;
+  },
+  signal?: AbortSignal,
+): Promise<OnlineCalendarSearchResults> {
+  return requireData(
+    await apiClient.GET('/api/v1/calendar/search', {
+      params: {
+        query: {
+          ...(params.q ? { q: params.q } : {}),
+          ...(params.calendarId ? { calendar_id: params.calendarId } : {}),
+          ...(params.start && params.end ? { start: params.start, end: params.end } : {}),
+          timezone: params.timezone,
+          limit: params.limit,
+          ...(params.cursor ? { cursor: params.cursor } : {}),
+        },
+      },
+      signal,
+    }),
+  );
+}
+
+export async function searchTasksOnline(
+  apiClient: OutpostApiClient,
+  params: {
+    readonly q: string;
+    readonly timezone: string;
+    readonly limit: number;
+    readonly cursor?: string;
+  },
+  signal?: AbortSignal,
+): Promise<OnlineTaskSearchResults> {
+  return requireData(
+    await apiClient.GET('/api/v1/tasks/search', {
+      params: {
+        query: {
+          q: params.q,
+          timezone: params.timezone,
+          limit: params.limit,
+          ...(params.cursor ? { cursor: params.cursor } : {}),
+        },
+      },
+      signal,
+    }),
+  );
+}
+
 export async function searchMailRemoteOnline(
   apiClient: OutpostApiClient,
   params: {
@@ -548,4 +1587,243 @@ export async function searchMailRemoteOnline(
       },
     }),
   );
+}
+
+const EMPTY_SLICE: OnlineUnifiedScopeSlice<never> = {
+  items: [],
+  hasMore: false,
+  nextCursor: null,
+};
+
+function formatSearchError(err: unknown, fallback: string): string {
+  if (err instanceof Error && err.message.trim()) {
+    return err.message.trim();
+  }
+  return fallback;
+}
+
+/**
+ * Fans out online Unified Search across each enabled App endpoint in parallel
+ * via `Promise.allSettled`, keeping partial results intact if one App fails.
+ */
+export async function searchOnlineUnified(
+  apiClient: OutpostApiClient,
+  params: {
+    readonly scope: UnifiedSearchScope;
+    readonly rawQuery: string;
+    readonly timezone: string;
+    readonly today: string;
+    readonly mailFilters: MailFilterState;
+    readonly contactsFilters: ContactsFilterState;
+    readonly calendarFilters: CalendarFilterState;
+    readonly tasksFilters: TasksFilterState;
+  },
+  signal?: AbortSignal,
+): Promise<OnlineUnifiedSearchResult> {
+  const { scope, rawQuery, timezone, today } = params;
+  const trimmed = rawQuery.trim();
+  const limit = scope === 'all' ? ALL_SCOPE_PREVIEW_LIMIT : FULL_SCOPE_PAGE_LIMIT;
+
+  const mailQ =
+    scope === 'email' ? buildOnlineMailQuery(rawQuery, params.mailFilters) : trimmed;
+  const runMail = (scope === 'all' || scope === 'email') && mailQ.length > 0;
+
+  const runContacts = (scope === 'all' || scope === 'contacts') && trimmed.length > 0;
+
+  const calRange =
+    scope === 'calendar'
+      ? resolveCalendarDateRange(params.calendarFilters, today)
+      : { range: null, error: null };
+  const calId = scope === 'calendar' ? params.calendarFilters.calendarId : null;
+  const runCalendar =
+    (scope === 'all' || scope === 'calendar') &&
+    !calRange.error &&
+    (trimmed.length > 0 || Boolean(calId) || Boolean(calRange.range));
+
+  const tasksQ =
+    scope === 'tasks' ? buildOnlineTasksQuery(rawQuery, params.tasksFilters) : trimmed;
+  const runTasks = (scope === 'all' || scope === 'tasks') && tasksQ.length > 0;
+
+  const [mailOutcome, contactsOutcome, calendarOutcome, tasksOutcome] =
+    await Promise.allSettled([
+      runMail
+        ? searchMailOnline(apiClient, { q: mailQ, timezone, limit }, signal)
+        : Promise.resolve(null),
+      runContacts
+        ? searchContactsOnline(
+            apiClient,
+            {
+              q: trimmed,
+              addressBookId: scope === 'contacts' ? params.contactsFilters.addressBookId : null,
+              groupId: scope === 'contacts' ? params.contactsFilters.groupId : null,
+              limit,
+            },
+            signal,
+          )
+        : Promise.resolve(null),
+      runCalendar
+        ? searchCalendarOnline(
+            apiClient,
+            {
+              q: trimmed,
+              calendarId: calId,
+              start: calRange.range?.start ?? null,
+              end: calRange.range?.end ?? null,
+              timezone,
+              limit,
+            },
+            signal,
+          )
+        : Promise.resolve(null),
+      runTasks
+        ? searchTasksOnline(apiClient, { q: tasksQ, timezone, limit }, signal)
+        : Promise.resolve(null),
+    ]);
+
+  const errors: {
+    email?: string;
+    contacts?: string;
+    calendar?: string;
+    tasks?: string;
+  } = {};
+
+  let mail: OnlineUnifiedScopeSlice<UnifiedMailResultItem> = EMPTY_SLICE;
+  if (mailOutcome.status === 'fulfilled' && mailOutcome.value) {
+    mail = {
+      items: (mailOutcome.value.items ?? []).map(normalizeOnlineMailHit),
+      hasMore: Boolean(mailOutcome.value.has_more && mailOutcome.value.next_cursor),
+      nextCursor: mailOutcome.value.next_cursor ?? null,
+    };
+  } else if (mailOutcome.status === 'rejected') {
+    errors.email = formatSearchError(mailOutcome.reason, 'Could not search Email.');
+  }
+
+  let contacts: OnlineUnifiedScopeSlice<UnifiedContactResultItem> = EMPTY_SLICE;
+  if (contactsOutcome.status === 'fulfilled' && contactsOutcome.value) {
+    contacts = {
+      items: (contactsOutcome.value.items ?? []).map(normalizeOnlineContactHit),
+      hasMore: Boolean(contactsOutcome.value.has_more && contactsOutcome.value.next_cursor),
+      nextCursor: contactsOutcome.value.next_cursor ?? null,
+    };
+  } else if (contactsOutcome.status === 'rejected') {
+    errors.contacts = formatSearchError(contactsOutcome.reason, 'Could not search Contacts.');
+  }
+
+  let calendar: OnlineUnifiedScopeSlice<UnifiedCalendarResultItem> = EMPTY_SLICE;
+  if (calendarOutcome.status === 'fulfilled' && calendarOutcome.value) {
+    calendar = {
+      items: (calendarOutcome.value.items ?? []).map(normalizeOnlineCalendarHit),
+      hasMore: Boolean(calendarOutcome.value.has_more && calendarOutcome.value.next_cursor),
+      nextCursor: calendarOutcome.value.next_cursor ?? null,
+      incomplete: Boolean(calendarOutcome.value.incomplete),
+    };
+  } else if (calendarOutcome.status === 'rejected') {
+    errors.calendar = formatSearchError(calendarOutcome.reason, 'Could not search Calendar.');
+  }
+
+  let tasks: OnlineUnifiedScopeSlice<UnifiedTaskResultItem> = EMPTY_SLICE;
+  if (tasksOutcome.status === 'fulfilled' && tasksOutcome.value) {
+    tasks = {
+      items: (tasksOutcome.value.items ?? []).map(normalizeOnlineTaskHit),
+      hasMore: Boolean(tasksOutcome.value.has_more && tasksOutcome.value.next_cursor),
+      nextCursor: tasksOutcome.value.next_cursor ?? null,
+    };
+  } else if (tasksOutcome.status === 'rejected') {
+    errors.tasks = formatSearchError(tasksOutcome.reason, 'Could not search Tasks.');
+  }
+
+  return { mail, contacts, calendar, tasks, errors };
+}
+
+/**
+ * Hydrates newly discovered online Calendar & Task search hits into `cache.db`
+ * FTS5 while skipping IDs already cached so richer full-document records
+ * (location, attendees, recurrence, full description, waiting_on) are never
+ * overwritten by summary hits.
+ */
+export async function hydrateOnlineSearchHitsIntoCache(
+  cacheStore: CacheStore,
+  input: {
+    readonly calendarHits?: readonly UnifiedCalendarResultItem[];
+    readonly taskHits?: readonly UnifiedTaskResultItem[];
+  },
+): Promise<void> {
+  const calendarCandidates = (input.calendarHits ?? []).filter(
+    (hit) => !hit.trashed && hit.eventId.trim().length > 0,
+  );
+  const taskCandidates = (input.taskHits ?? []).filter(
+    (hit) => hit.taskId.trim().length > 0,
+  );
+
+  if (calendarCandidates.length > 0) {
+    const uniqueEventIds = [...new Set(calendarCandidates.map((h) => h.eventId))];
+    const existingEventIds = await cacheStore.withDatabase(async (db) => {
+      const placeholders = uniqueEventIds.map(() => '?').join(', ');
+      const rows = await db.getAll<{ readonly event_id: string }>(
+        `SELECT DISTINCT event_id FROM calendar_search_items WHERE event_id IN (${placeholders})`,
+        uniqueEventIds,
+      );
+      return new Set(rows.map((r) => r.event_id));
+    });
+
+    const missingCalendar = calendarCandidates.filter((h) => !existingEventIds.has(h.eventId));
+    if (missingCalendar.length > 0) {
+      await upsertCalendarSearchItems(
+        cacheStore,
+        missingCalendar.map((hit) => ({
+          eventId: hit.eventId,
+          recurrenceId: hit.recurrenceId || undefined,
+          calendarId: hit.calendarId,
+          calendarName: hit.calendarName,
+          summary: hit.summary,
+          start: hit.start,
+          end: hit.end,
+          allDay: hit.allDay,
+          recurring: hit.recurring,
+        })),
+      );
+    }
+  }
+
+  if (taskCandidates.length > 0) {
+    const uniqueTaskIds = [...new Set(taskCandidates.map((h) => h.taskId))];
+    const existingTaskIds = await cacheStore.withDatabase(async (db) => {
+      const placeholders = uniqueTaskIds.map(() => '?').join(', ');
+      const rows = await db.getAll<{ readonly task_id: string }>(
+        `SELECT task_id FROM tasks_search_items WHERE task_id IN (${placeholders})`,
+        uniqueTaskIds,
+      );
+      return new Set(rows.map((r) => r.task_id));
+    });
+
+    const missingTasks = taskCandidates.filter((h) => !existingTaskIds.has(h.taskId));
+    if (missingTasks.length > 0) {
+      await upsertTaskSearchItems(
+        cacheStore,
+        missingTasks.map((hit) => ({
+          taskId: hit.taskId,
+          taskNumber: hit.taskNumber,
+          ref: hit.ref,
+          parentId: hit.parentId,
+          parentTitle: hit.parentTitle,
+          columnId: hit.columnId,
+          columnName: hit.columnName,
+          columnRole: hit.columnRole,
+          title: hit.title,
+          description: hit.description ?? hit.excerptHighlight?.text ?? '',
+          priority: hit.priority,
+          dueDate: hit.dueDate,
+          dueTime: hit.dueTime,
+          startDate: hit.startDate,
+          returnDate: hit.returnDate,
+          completedAt: hit.completedAt,
+          archivedAt: hit.archivedAt,
+          deletedAt: hit.deletedAt,
+          hasRecurrence: hit.hasRecurrence,
+          isBlocked: hit.isBlocked,
+          tags: hit.tags,
+        })),
+      );
+    }
+  }
 }
