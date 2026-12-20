@@ -1191,7 +1191,7 @@ describe('EmailScreen live integration (grouped vs flat, Pending Changes swipes,
 
       // Clean ShellHeader with no redundant filter-pill strip
       expect(screen.queryByTestId('email-filter-bar')).toBeNull();
-      expect(screen.getByTestId('email-mailbox-picker')).toBeTruthy();
+      expect(screen.getByTestId('email-drawer-toggle')).toBeTruthy();
 
       // Pinned section & ThreadDraftCard rendered
       expect(screen.getByTestId('email-section-header-pinned')).toBeTruthy();

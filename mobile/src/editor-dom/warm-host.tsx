@@ -171,15 +171,15 @@ const styles = StyleSheet.create({
     flex: 1,
     opacity: 1,
   },
-  // Parked warm: mounted off-interaction with opacity 0 and minimal non-zero
-  // dimensions so Android WebView keeps its renderer + JS context alive.
+  // Parked warm: mounted offscreen with real layout dimensions and opacity 0
+  // so Fabric/Android WebView keeps its native view tag + JS context alive
+  // without clipping or culling the DomWebView.
   parkedWarmHost: {
     position: 'absolute',
-    left: 0,
-    right: 0,
+    left: -10000,
     top: 0,
-    height: 1,
+    width: '100%',
+    height: 220,
     opacity: 0,
-    overflow: 'hidden',
   },
 });

@@ -487,6 +487,7 @@ export function MailComposerSheet({
         <ScrollView
           horizontal
           showsHorizontalScrollIndicator={false}
+          style={styles.chipsStripScroll}
           contentContainerStyle={[
             styles.chipsStrip,
             { borderBottomColor: colors.borderHairline },
@@ -1038,30 +1039,32 @@ export function MailComposerSheet({
     </View>
   );
 
-  // Keep the sheet & warm Tiptap DOM host mounted across open/minimized/closed
-  // states (parked at 1px opacity 0 when not open) so Minimize -> Restore never
-  // destroys the WebView or incurs cold-start latency.
-  if (!isVisible) {
-    return (
-      <View
-        testID="composer-parked-host"
-        pointerEvents="none"
-        importantForAccessibility="no-hide-descendants"
-        accessibilityElementsHidden
-        style={styles.parkedOverlay}
-      >
-        {sheetBody}
-      </View>
-    );
-  }
-
-  if (isTabletSheet) {
-    return (
-      <View
-        testID="mail-composer-host-open"
-        accessibilityViewIsModal={!modalSubsheetOpen}
-        style={styles.tabletOverlayRoot}
-      >
+  // Keep the sheet & warm Tiptap DOM host at ONE invariant React tree depth
+  // across closed, minimized, phone-open, and tablet-open states so React never
+  // unmounts/remounts `ComposeEditorDom` (which would drop `loadDraft` calls
+  // and throw stale native `DomWebView` tag errors).
+  return (
+    <View
+      testID={isVisible ? 'mail-composer-host-open' : 'composer-parked-host'}
+      pointerEvents={isVisible ? 'auto' : 'none'}
+      importantForAccessibility={isVisible ? 'yes' : 'no-hide-descendants'}
+      accessibilityElementsHidden={!isVisible}
+      accessibilityViewIsModal={isVisible && !modalSubsheetOpen}
+      style={
+        !isVisible
+          ? styles.parkedOverlay
+          : isTabletSheet
+            ? styles.tabletOverlayRoot
+            : [
+                styles.phoneOverlayRoot,
+                {
+                  backgroundColor: colors.bgCanvas,
+                  paddingBottom: insets.bottom,
+                },
+              ]
+      }
+    >
+      {isVisible && isTabletSheet ? (
         <Pressable
           testID="composer-tablet-backdrop"
           onPress={onMinimize}
@@ -1069,43 +1072,35 @@ export function MailComposerSheet({
           accessibilityLabel="Minimize composer"
           style={[styles.backdrop, { backgroundColor: colors.overlayScrim }]}
         />
+      ) : null}
+      <View
+        testID={isTabletSheet ? 'composer-tablet-sheet' : 'composer-phone-sheet'}
+        style={
+          !isVisible
+            ? styles.phoneSheet
+            : isTabletSheet
+              ? [
+                  styles.tabletSheet,
+                  tabletSurfaceStyle,
+                  shadowTokenToStyle(shadows.shadowOverlay),
+                ]
+              : styles.phoneSheet
+        }
+      >
         <View
-          testID="composer-tablet-sheet"
-          style={[
-            styles.tabletSheet,
-            tabletSurfaceStyle,
-            shadowTokenToStyle(shadows.shadowOverlay),
-          ]}
+          style={
+            isVisible && isTabletSheet
+              ? [
+                  styles.tabletSheetInner,
+                  tabletSurfaceStyle.borderRadius
+                    ? { borderRadius: tabletSurfaceStyle.borderRadius, overflow: 'hidden' }
+                    : null,
+                ]
+              : styles.phoneSheet
+          }
         >
-          <View
-            style={[
-              styles.tabletSheetInner,
-              tabletSurfaceStyle.borderRadius
-                ? { borderRadius: tabletSurfaceStyle.borderRadius, overflow: 'hidden' }
-                : null,
-            ]}
-          >
-            {sheetBody}
-          </View>
+          {sheetBody}
         </View>
-      </View>
-    );
-  }
-
-  return (
-    <View
-      testID="mail-composer-host-open"
-      accessibilityViewIsModal={!modalSubsheetOpen}
-      style={[
-        styles.phoneOverlayRoot,
-        {
-          backgroundColor: colors.bgCanvas,
-          paddingBottom: insets.bottom,
-        },
-      ]}
-    >
-      <View testID="composer-phone-sheet" style={styles.phoneSheet}>
-        {sheetBody}
       </View>
     </View>
   );
@@ -1114,12 +1109,11 @@ export function MailComposerSheet({
 const styles = StyleSheet.create({
   parkedOverlay: {
     position: 'absolute',
-    left: 0,
-    right: 0,
+    left: -10000,
     top: 0,
-    height: 1,
+    width: '100%',
+    height: '100%',
     opacity: 0,
-    overflow: 'hidden',
     zIndex: -1,
   },
   phoneOverlayRoot: {
@@ -1243,6 +1237,10 @@ const styles = StyleSheet.create({
     flex: 1,
     minHeight: 38,
     paddingVertical: 6,
+  },
+  chipsStripScroll: {
+    flexGrow: 0,
+    flexShrink: 0,
   },
   chipsStrip: {
     flexDirection: 'row',

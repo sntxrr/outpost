@@ -41,6 +41,10 @@ func readNextFrame(t *testing.T, r *bufio.Reader) (sseFrame, error) {
 		line = strings.TrimRight(line, "\r\n")
 		if line == "" {
 			if frame.ID != "" || frame.Event != "" || frame.Data != "" || frame.Comment != "" {
+				if frame.ID == "" && frame.Event == "" && frame.Data == "" && frame.Comment == "connected" {
+					frame = sseFrame{}
+					continue
+				}
 				return frame, nil
 			}
 			continue

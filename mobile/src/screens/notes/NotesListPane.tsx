@@ -95,7 +95,7 @@ export function NotesListPane({
           >
             <Plus size={15} color={colors.accentFg} strokeWidth={2.25} />
             <Text style={[typography.caption, { color: colors.accentFg }]}>
-              New Note
+              New
             </Text>
           </Pressable>
         </View>

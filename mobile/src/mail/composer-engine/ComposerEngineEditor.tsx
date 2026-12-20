@@ -103,9 +103,27 @@ export const ComposerEngineEditor = forwardRef<ComposerEngineHandle, ComposerEng
       [themeTokens.bgCanvas],
     );
 
-    const pushDraftToDom = useCallback((payload: LoadDraftPayload) => {
-      domRef.current?.loadDraft?.(JSON.stringify(payload));
+    const safeDomCall = useCallback((invoke: (target: ComposeEditorDomRef) => unknown) => {
+      const target = domRef.current;
+      if (!target) {
+        return;
+      }
+      try {
+        const result = invoke(target);
+        if (result && typeof (result as PromiseLike<unknown>).then === 'function') {
+          void Promise.resolve(result).catch(() => undefined);
+        }
+      } catch {
+        // Ignore transient native view detach races; next DOM_READY re-syncs state.
+      }
     }, []);
+
+    const pushDraftToDom = useCallback(
+      (payload: LoadDraftPayload) => {
+        safeDomCall((target) => target.loadDraft?.(JSON.stringify(payload)));
+      },
+      [safeDomCall],
+    );
 
     const handleRecover = useCallback(() => {
       // Renderer process reloaded after OS kill: re-hydrate the latest known draft automatically.
@@ -209,17 +227,26 @@ export const ComposerEngineEditor = forwardRef<ComposerEngineHandle, ComposerEng
       [onSelectedImageChange],
     );
 
-    const execCommand = useCallback((command: ComposerFormatCommand) => {
-      domRef.current?.execCommand?.(command, null);
-    }, []);
+    const execCommand = useCallback(
+      (command: ComposerFormatCommand) => {
+        safeDomCall((target) => target.execCommand?.(command, null));
+      },
+      [safeDomCall],
+    );
 
-    const setLink = useCallback((href: string) => {
-      domRef.current?.setLink?.(href);
-    }, []);
+    const setLink = useCallback(
+      (href: string) => {
+        safeDomCall((target) => target.setLink?.(href));
+      },
+      [safeDomCall],
+    );
 
-    const setSelectedImageWidth = useCallback((width: number | null) => {
-      domRef.current?.setSelectedImageWidth?.(width);
-    }, []);
+    const setSelectedImageWidth = useCallback(
+      (width: number | null) => {
+        safeDomCall((target) => target.setSelectedImageWidth?.(width));
+      },
+      [safeDomCall],
+    );
 
     const setSelectedImagePreset = useCallback(
       (preset: InlineImageSizePreset) => {
@@ -228,22 +255,25 @@ export const ComposerEngineEditor = forwardRef<ComposerEngineHandle, ComposerEng
       [setSelectedImageWidth],
     );
 
-    const setSelectedImageAlt = useCallback((alt: string) => {
-      domRef.current?.setSelectedImageAlt?.(alt);
-    }, []);
+    const setSelectedImageAlt = useCallback(
+      (alt: string) => {
+        safeDomCall((target) => target.setSelectedImageAlt?.(alt));
+      },
+      [safeDomCall],
+    );
 
     const removeSelectedImage = useCallback(() => {
-      domRef.current?.removeSelectedImage?.();
-    }, []);
+      safeDomCall((target) => target.removeSelectedImage?.());
+    }, [safeDomCall]);
 
     const clearImageSelection = useCallback(() => {
-      domRef.current?.clearImageSelection?.();
-    }, []);
+      safeDomCall((target) => target.clearImageSelection?.());
+    }, [safeDomCall]);
 
     const handleDismissKeyboard = useCallback(() => {
-      domRef.current?.blurEditor?.();
+      safeDomCall((target) => target.blurEditor?.());
       Keyboard.dismiss();
-    }, []);
+    }, [safeDomCall]);
 
     useImperativeHandle(
       ref,
@@ -272,7 +302,7 @@ export const ComposerEngineEditor = forwardRef<ComposerEngineHandle, ComposerEng
               },
             };
           }
-          domRef.current?.insertInlineImage?.(JSON.stringify(payload));
+          safeDomCall((target) => target.insertInlineImage?.(JSON.stringify(payload)));
         },
         updatePreviewMap: (previewMap: Record<string, string>) => {
           if (latestDraftRef.current) {
@@ -284,7 +314,7 @@ export const ComposerEngineEditor = forwardRef<ComposerEngineHandle, ComposerEng
               },
             };
           }
-          domRef.current?.updatePreviewMap?.(JSON.stringify(previewMap));
+          safeDomCall((target) => target.updatePreviewMap?.(JSON.stringify(previewMap)));
         },
         setSelectedImagePreset,
         setSelectedImageWidth,
@@ -292,16 +322,16 @@ export const ComposerEngineEditor = forwardRef<ComposerEngineHandle, ComposerEng
         removeSelectedImage,
         clearImageSelection,
         setSignatureHtml: (signatureHtml: string | null) => {
-          domRef.current?.setSignatureHtml?.(signatureHtml);
+          safeDomCall((target) => target.setSignatureHtml?.(signatureHtml));
         },
         focus: (position = 'start') => {
-          domRef.current?.focusEditor?.(position);
+          safeDomCall((target) => target.focusEditor?.(position));
         },
         blur: () => {
-          domRef.current?.blurEditor?.();
+          safeDomCall((target) => target.blurEditor?.());
         },
         selectFirstInlineImage: () => {
-          domRef.current?.selectFirstInlineImage?.();
+          safeDomCall((target) => target.selectFirstInlineImage?.());
         },
         flushHtml: () => {
           if (!lifecycle.domReady || !domRef.current?.requestHtmlSnapshot) {
@@ -320,7 +350,7 @@ export const ComposerEngineEditor = forwardRef<ComposerEngineHandle, ComposerEng
               clearTimeout(timeout);
               resolve(html);
             });
-            domRef.current?.requestHtmlSnapshot?.(requestId);
+            safeDomCall((target) => target.requestHtmlSnapshot?.(requestId));
           });
         },
       }),
@@ -330,6 +360,7 @@ export const ComposerEngineEditor = forwardRef<ComposerEngineHandle, ComposerEng
         lifecycle.domReady,
         pushDraftToDom,
         removeSelectedImage,
+        safeDomCall,
         setLink,
         setSelectedImageAlt,
         setSelectedImagePreset,

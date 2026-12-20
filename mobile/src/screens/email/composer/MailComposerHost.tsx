@@ -240,9 +240,8 @@ export function MailComposerHost({
   );
 
   const [presentation, setPresentation] = useState<ComposerPresentationState>('closed');
-  const [hasMountedSheet, setHasMountedSheet] = useState<boolean>(
-    () => typeof process?.env?.JEST_WORKER_ID === 'undefined',
-  );
+  const [hasMountedSheet, setHasMountedSheet] = useState<boolean>(false);
+  const pendingEditorDraftRef = useRef<ComposerDraftState | null>(null);
   const [draft, setDraft] = useState<ComposerDraftState>(() =>
     makeEmptyDraft(initialBootstrap?.accounts[0], initialBootstrap?.identities[0]),
   );
@@ -306,20 +305,31 @@ export function MailComposerHost({
 
   const loadDraftIntoEditor = useCallback((nextDraft: ComposerDraftState) => {
     if (!nextDraft.plainText) {
+      pendingEditorDraftRef.current = nextDraft;
+      if (!editorRef.current) {
+        return;
+      }
       const dims: Record<string, { naturalWidth: number; naturalHeight: number }> = {};
       for (const img of nextDraft.inlineImages) {
         if (img.contentUrl && img.width && img.height) {
           dims[img.contentUrl] = { naturalWidth: img.width, naturalHeight: img.height };
         }
       }
-      editorRef.current?.loadDraft({
+      editorRef.current.loadDraft({
         draftKey: nextDraft.serverDraftId ?? nextDraft.localDraftId,
         html: nextDraft.bodyHtml || '<p></p>',
         previewMap: { ...nextDraft.previewMap },
         imageDimensions: dims,
       });
+      pendingEditorDraftRef.current = null;
     }
   }, []);
+
+  useEffect(() => {
+    if (hasMountedSheet && editorRef.current && pendingEditorDraftRef.current) {
+      loadDraftIntoEditor(pendingEditorDraftRef.current);
+    }
+  }, [hasMountedSheet, loadDraftIntoEditor, presentation]);
 
   const hydrateAndLoadServerDraft = useCallback(
     async (

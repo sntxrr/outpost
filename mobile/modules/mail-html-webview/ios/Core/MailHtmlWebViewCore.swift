@@ -263,7 +263,10 @@ public final class MailHtmlWebViewCore: UIView, WKNavigationDelegate, WKUIDelega
     if lower.contains("name=\"viewport\"") || lower.contains("name='viewport'") {
       return html
     }
-    let tag = "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\"/>"
+    // Lock WKWebView's internal scrollView zoom to 1.0 so wide newsletter tables
+    // do not get auto-shrunk by WebKit on top of our explicit CSS
+    // `transform: scale(baseScale * userZoom)` fit (preventing double-scaling).
+    let tag = "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0, minimum-scale=1.0, maximum-scale=1.0, user-scalable=no\"/>"
     if let range = html.range(of: "<head>", options: .caseInsensitive) {
       var copy = html
       copy.insert(contentsOf: tag, at: range.upperBound)
@@ -491,6 +494,11 @@ public final class MailHtmlWebViewCore: UIView, WKNavigationDelegate, WKUIDelega
 
           var baseScale = targetWidth > cw + 1 ? (cw / targetWidth) : 1.0;
           var effectiveScale = baseScale * userZoom;
+          // iOS WKWebView automatically zooms its layout viewport to `cw / window.innerWidth`
+          // when wide tables expand `window.innerWidth` beyond `cw`. Divide out WebKit's
+          // built-in scale so CSS `transform: scale(...)` never double-scales wide newsletters.
+          var webkitScale = (window.innerWidth && window.innerWidth > cw + 1) ? (cw / window.innerWidth) : 1.0;
+          var cssScale = effectiveScale / webkitScale;
 
           var clipped = false;
           var clippedReason = null;
@@ -506,10 +514,10 @@ public final class MailHtmlWebViewCore: UIView, WKNavigationDelegate, WKUIDelega
           var scaledHeight = Math.max(\(Self.minHeight), Math.ceil(clampedNaturalHeight * effectiveScale));
 
           if (!scrollable) {
-            if (effectiveScale < 0.999 || userZoom > 1.001 || panX !== 0) {
+            if (Math.abs(cssScale - 1.0) > 0.001 || userZoom > 1.001 || panX !== 0) {
               docEl.style.setProperty(
                 'transform',
-                'translate3d(' + panX + 'px, 0, 0) scale(' + effectiveScale + ')',
+                'translate3d(' + panX + 'px, 0, 0) scale(' + cssScale + ')',
                 'important'
               );
             } else {

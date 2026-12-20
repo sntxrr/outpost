@@ -1,7 +1,7 @@
 import type { OutpostApiClient } from '@outpost/api-client';
 import { useQueryClient } from '@tanstack/react-query';
 import * as WebBrowser from 'expo-web-browser';
-import { AlertTriangle, ContactRound, Plus, RotateCcw, X } from 'lucide-react-native';
+import { AlertTriangle, ContactRound, RotateCcw, X } from 'lucide-react-native';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { FlatList, Linking, Pressable, StyleSheet, Text, View } from 'react-native';
 
@@ -14,7 +14,8 @@ import {
 import { useResponsiveLayout } from '@/layout';
 import {
   AppDrawer,
-  AppDrawerToggleButton,
+  AppDrawerTitleTrigger,
+  ShellHeaderNewButton,
   openComposer,
   resolveAppDrawerMode,
   useOpenInAppTarget,
@@ -393,77 +394,31 @@ export function ContactsScreen({
 
   const newContactButton = useMemo(
     () => (
-      <Pressable
+      <ShellHeaderNewButton
         testID="contacts-new-button"
         disabled={!canCreateContact}
         onPress={handleOpenCreateEditor}
-        accessibilityRole="button"
         accessibilityLabel="New contact"
-        accessibilityState={{ disabled: !canCreateContact }}
-        style={({ pressed }) => [
-          styles.newContactBtn,
-          {
-            borderRadius: radii.sm,
-            borderColor: colors.borderHairline,
-            backgroundColor: pressed ? colors.bgHover : colors.accent,
-            opacity: canCreateContact ? 1 : 0.45,
-          },
-        ]}
-      >
-        <Plus size={14} color={colors.accentFg} strokeWidth={2.2} />
-        <Text style={[typography.caption, { color: colors.accentFg, fontWeight: '600' }]}>
-          New
-        </Text>
-      </Pressable>
+      />
     ),
-    [
-      canCreateContact,
-      colors.accent,
-      colors.accentFg,
-      colors.bgHover,
-      colors.borderHairline,
-      handleOpenCreateEditor,
-      radii.sm,
-      typography.caption,
-    ],
+    [canCreateContact, handleOpenCreateEditor],
   );
 
   const headerSlot = useMemo<ShellHeaderSlotConfig>(
     () => ({
       title: (
-        <View style={styles.headerTitleCluster}>
-          <AppDrawerToggleButton
-            testID="contacts-drawer-toggle"
-            open={drawerOpen}
-            onPress={handleToggleDrawer}
-            accessibilityLabel={drawerOpen ? 'Close Contacts drawer' : 'Open Contacts drawer'}
-          />
-          <Text
-            testID="contacts-scope-title"
-            numberOfLines={1}
-            style={[
-              layout.isCompactLandscape ? typography.heading : typography.title,
-              styles.headerTitleText,
-              { color: colors.textPrimary },
-            ]}
-          >
-            {scopeTitle}
-          </Text>
-        </View>
+        <AppDrawerTitleTrigger
+          testID="contacts-drawer-toggle"
+          title={scopeTitle}
+          open={drawerOpen}
+          onPress={handleToggleDrawer}
+          accessibilityLabel={`Contacts: ${scopeTitle}`}
+        />
       ),
       rightActions: newContactButton,
       hasAttachedStrip: false,
     }),
-    [
-      colors.textPrimary,
-      drawerOpen,
-      handleToggleDrawer,
-      layout.isCompactLandscape,
-      newContactButton,
-      scopeTitle,
-      typography.heading,
-      typography.title,
-    ],
+    [drawerOpen, handleToggleDrawer, newContactButton, scopeTitle],
   );
 
   const inShellHeader = useShellHeaderSlot('contacts', headerSlot);
@@ -1160,19 +1115,15 @@ export function ContactsScreen({
             },
           ]}
         >
-          <AppDrawerToggleButton
-            testID="contacts-drawer-toggle"
-            open={drawerOpen}
-            onPress={handleToggleDrawer}
-            accessibilityLabel={drawerOpen ? 'Close Contacts drawer' : 'Open Contacts drawer'}
-          />
-          <Text
-            testID="contacts-scope-title"
-            numberOfLines={1}
-            style={[typography.heading, styles.headerTitleText, { color: colors.textPrimary }]}
-          >
-            {scopeTitle}
-          </Text>
+          <View style={styles.standaloneTitleSlot}>
+            <AppDrawerTitleTrigger
+              testID="contacts-drawer-toggle"
+              title={scopeTitle}
+              open={drawerOpen}
+              onPress={handleToggleDrawer}
+              accessibilityLabel={`Contacts: ${scopeTitle}`}
+            />
+          </View>
           {newContactButton}
         </View>
       ) : null}
@@ -1436,25 +1387,11 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     gap: 8,
   },
-  headerTitleCluster: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
+  standaloneTitleSlot: {
     flex: 1,
     minWidth: 0,
-  },
-  headerTitleText: {
-    flex: 1,
-    minWidth: 0,
-  },
-  newContactBtn: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 4,
-    borderWidth: 1,
-    paddingHorizontal: 10,
-    paddingVertical: 6,
-    minHeight: 32,
   },
   emptyDetail: {
     flex: 1,

@@ -14,12 +14,14 @@ export {
   APP_DRAWER_PERSISTENT_MIN_WIDTH,
   APP_DRAWER_PHONE_MAX_WIDTH,
   AppDrawer,
+  AppDrawerTitleTrigger,
   AppDrawerToggleButton,
   resolveAppDrawerMode,
   shouldCommitAppDrawerSwipe,
   shouldStartAppDrawerEdgeSwipe,
   type AppDrawerMode,
   type AppDrawerProps,
+  type AppDrawerTitleTriggerProps,
   type AppDrawerToggleButtonProps,
   type ShouldCommitSwipeInput,
   type ShouldStartEdgeSwipeInput,
@@ -132,6 +134,10 @@ export {
   type RequestedSettingsSectionId,
 } from './settings-section-bus';
 export { ShellHeader, type ShellHeaderProps } from './ShellHeader';
+export {
+  ShellHeaderNewButton,
+  type ShellHeaderNewButtonProps,
+} from './ShellHeaderNewButton';
 export {
   ShellHeaderPicker,
   type ShellHeaderPickerOption,

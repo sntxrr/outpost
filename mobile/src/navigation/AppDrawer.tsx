@@ -1,4 +1,5 @@
-import { PanelLeft, PanelLeftClose, X } from 'lucide-react-native';
+import * as Haptics from 'expo-haptics';
+import { ChevronDown, ChevronUp, PanelLeft, PanelLeftClose, X } from 'lucide-react-native';
 import React, { useCallback, useEffect, useState, type ComponentRef } from 'react';
 import {
   BackHandler,
@@ -170,6 +171,70 @@ export function AppDrawerToggleButton({
         color={open ? colors.accentText : colors.textSecondary}
         strokeWidth={1.85}
       />
+    </Pressable>
+  );
+}
+
+export interface AppDrawerTitleTriggerProps {
+  readonly title: string;
+  readonly open: boolean;
+  readonly onPress: () => void;
+  readonly accessibilityLabel?: string;
+  readonly testID?: string;
+  readonly style?: StyleProp<ViewStyle>;
+}
+
+/**
+ * Standard header title + caret trigger (`Title ⌄`) for opening or collapsing
+ * the shared `AppDrawer` inside `ShellHeader` slots across all mobile apps.
+ * Replaces standalone `PanelLeft` sidebar icons with the unified title-caret pattern.
+ */
+export function AppDrawerTitleTrigger({
+  title,
+  open,
+  onPress,
+  accessibilityLabel,
+  testID = 'app-drawer-toggle',
+  style,
+}: AppDrawerTitleTriggerProps) {
+  const layout = useResponsiveLayout();
+  const { theme } = useTheme();
+  const { colors, radii, typography } = theme;
+  const ChevronIcon = open ? ChevronUp : ChevronDown;
+
+  return (
+    <Pressable
+      testID={testID}
+      accessible
+      onPress={() => {
+        void Haptics.selectionAsync().catch(() => undefined);
+        onPress();
+      }}
+      accessibilityRole="button"
+      accessibilityLabel={
+        accessibilityLabel ?? `${title} (${open ? 'close drawer' : 'open drawer'})`
+      }
+      accessibilityState={{ expanded: open }}
+      style={({ pressed }) => [
+        styles.titleTrigger,
+        {
+          borderRadius: radii.xs,
+          backgroundColor: open || pressed ? colors.bgHover : 'transparent',
+        },
+        style,
+      ]}
+    >
+      <Text
+        numberOfLines={1}
+        style={[
+          layout.isCompactLandscape ? typography.heading : typography.title,
+          styles.titleTriggerLabel,
+          { color: colors.textPrimary },
+        ]}
+      >
+        {title}
+      </Text>
+      <ChevronIcon size={16} color={colors.textSecondary} strokeWidth={2} />
     </Pressable>
   );
 }
@@ -456,6 +521,7 @@ export function AppDrawer({
 
       {mode === 'overlay' && isOpen ? (
         <View testID={`${testID}-overlay`} style={styles.overlayRoot}>
+          {drawerPanel}
           <Pressable
             testID={`${testID}-backdrop`}
             onPress={() => setOpen(false)}
@@ -463,7 +529,6 @@ export function AppDrawer({
             accessibilityLabel="Close drawer"
             style={[styles.backdrop, { backgroundColor: colors.overlayScrim }]}
           />
-          {drawerPanel}
         </View>
       ) : null}
     </View>
@@ -502,11 +567,8 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
   },
   backdrop: {
-    position: 'absolute',
-    top: 0,
-    right: 0,
-    bottom: 0,
-    left: 0,
+    flex: 1,
+    height: '100%',
   },
   panel: {
     height: '100%',
@@ -536,6 +598,19 @@ const styles = StyleSheet.create({
     minHeight: designChromeMetrics.touchTargetMin,
     alignItems: 'center',
     justifyContent: 'center',
+  },
+  titleTrigger: {
+    minHeight: designChromeMetrics.touchTargetMin,
+    minWidth: designChromeMetrics.touchTargetMin,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    paddingHorizontal: 6,
+    marginLeft: -6,
+    flexShrink: 1,
+  },
+  titleTriggerLabel: {
+    flexShrink: 1,
   },
   closeButton: {
     minWidth: designChromeMetrics.touchTargetMin,

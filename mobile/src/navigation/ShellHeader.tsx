@@ -73,7 +73,7 @@ export function ShellHeader({
       <View testID="shell-header-row" style={[styles.row, { height: headerHeight }]}>
         <View style={styles.titleCluster}>
           {layout.navigationMode !== 'rail' ? (
-            <OutpostMark size={isCompactHeader ? 18 : 20} testID="header-outpost-mark" />
+            <OutpostMark size={isCompactHeader ? 32 : 36} testID="header-outpost-mark" />
           ) : null}
           {slot?.title ? (
             <View testID="shell-header-title-slot" style={styles.titleSlot}>

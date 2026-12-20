@@ -351,6 +351,7 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			_ = writeTerminalEvent(formatEvent("", EventAuthRevoked, AuthRevokedEvent{Reason: "token_revoked"}))
 		}
 	}
+	wroteAnyFrame := false
 	if err := writeEvent(nil); err != nil {
 		if errors.Is(err, context.Canceled) {
 			emitRevokedIfNeeded()
@@ -405,6 +406,7 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					}
 					return
 				}
+				wroteAnyFrame = true
 			} else {
 				for _, ch := range replay.Items {
 					if err := writeEvent(formatItemChanged(ch)); err != nil {
@@ -413,11 +415,34 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 						}
 						return
 					}
+					wroteAnyFrame = true
 					if ch.Seq > replayedUpToSeq {
 						replayedUpToSeq = ch.Seq
 					}
 				}
 			}
+		}
+	}
+
+	if !wroteAnyFrame {
+		// Check revocation before emitting the initial comment so streams revoked
+		// during replay close cleanly without extra frames.
+		select {
+		case <-sub.done:
+			emitRevokedIfNeeded()
+			return
+		case <-r.Context().Done():
+			return
+		default:
+		}
+		// Write an initial SSE comment frame immediately so HTTP/2 clients such as
+		// iOS URLSession (expo/fetch) and buffering proxies deliver response headers
+		// right away instead of waiting 25s for the first keepalive ping.
+		if err := writeEvent([]byte(": connected\n\n")); err != nil {
+			if errors.Is(err, context.Canceled) {
+				emitRevokedIfNeeded()
+			}
+			return
 		}
 	}
 

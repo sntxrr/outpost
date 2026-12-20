@@ -7,6 +7,7 @@ import { ThemeProvider } from '../theme';
 import {
   APP_DRAWER_EDGE_SWIPE_WIDTH,
   AppDrawer,
+  AppDrawerTitleTrigger,
   AppDrawerToggleButton,
   resolveAppDrawerMode,
   shouldCommitAppDrawerSwipe,
@@ -262,6 +263,55 @@ describe('AppDrawer component responsive modes', () => {
     // Expand again
     await fireEvent.press(screen.getByTestId('wide-drawer-toggle'));
     expect(screen.getByTestId('app-drawer-panel')).toBeTruthy();
+  });
+
+  it('renders AppDrawerTitleTrigger with title, >=44pt touch target, and toggles expanded drawer state without a sidebar icon', async () => {
+    const initialMetrics = mockViewport(390, 844);
+
+    function TitleTriggerHarness() {
+      const [open, setOpen] = useState(false);
+      return (
+        <View style={{ flex: 1 }}>
+          <AppDrawerTitleTrigger
+            testID="title-drawer-trigger"
+            title="All Contacts"
+            open={open}
+            onPress={() => setOpen((prev) => !prev)}
+            accessibilityLabel="Contacts: All Contacts"
+          />
+          <AppDrawer
+            open={open}
+            onOpenChange={setOpen}
+            title="Contacts"
+            drawerContent={<Text testID="title-drawer-content">Address Books</Text>}
+          >
+            <Text testID="title-main-content">Directory</Text>
+          </AppDrawer>
+        </View>
+      );
+    }
+
+    await render(
+      <SafeAreaProvider initialMetrics={initialMetrics}>
+        <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+          <TitleTriggerHarness />
+        </ThemeProvider>
+      </SafeAreaProvider>,
+    );
+
+    const trigger = screen.getByTestId('title-drawer-trigger');
+    expect(trigger.props.accessibilityRole).toBe('button');
+    expect(trigger.props.accessibilityState).toEqual({ expanded: false });
+    const triggerStyle = StyleSheet.flatten(trigger.props.style);
+    expect(triggerStyle.minHeight).toBeGreaterThanOrEqual(44);
+    expect(triggerStyle.minWidth).toBeGreaterThanOrEqual(44);
+    expect(screen.getByText('All Contacts')).toBeTruthy();
+
+    await fireEvent.press(trigger);
+    expect(screen.getByTestId('title-drawer-trigger').props.accessibilityState).toEqual({
+      expanded: true,
+    });
+    expect(screen.getByTestId('title-drawer-content')).toBeTruthy();
   });
 
   it('defaults open in uncontrolled mode on >=1024pt tablets and closed on <1024pt viewports', async () => {

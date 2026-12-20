@@ -1,8 +1,8 @@
-import { Plus } from 'lucide-react-native';
 import React, { useCallback, useMemo, useRef, useState } from 'react';
-import { Pressable, StyleSheet, Text, View } from 'react-native';
+import { StyleSheet, Text, View } from 'react-native';
 
 import {
+  ShellHeaderNewButton,
   ShellHeaderPicker,
   useShellHeaderSlot,
   useShellRouteReselect,
@@ -33,7 +33,7 @@ import {
  */
 export function NotesScreen() {
   const { theme } = useTheme();
-  const { colors, radii, spacing, typography } = theme;
+  const { colors, spacing, typography } = theme;
 
   const [notes, setNotes] = useState<readonly SyntheticNote[]>(() => [
     ...syntheticNotes,
@@ -246,44 +246,15 @@ export function NotesScreen() {
         />
       ),
       rightActions: (
-        <Pressable
+        <ShellHeaderNewButton
           testID="notes-new-button"
-          onPress={handleCreateNote}
-          accessibilityRole="button"
           accessibilityLabel="New note"
-          style={styles.headerNewButtonTarget}
-        >
-          {({ pressed }) => (
-            <View
-              style={[
-                styles.headerNewButtonPill,
-                {
-                  borderRadius: radii.xs,
-                  backgroundColor: pressed ? colors.accentHover : colors.accent,
-                },
-              ]}
-            >
-              <Plus size={15} color={colors.accentFg} strokeWidth={2.25} />
-              <Text style={[typography.caption, { color: colors.accentFg }]}>
-                New Note
-              </Text>
-            </View>
-          )}
-        </Pressable>
+          onPress={handleCreateNote}
+        />
       ),
       hasAttachedStrip: false,
     }),
-    [
-      activeFolderId,
-      colors.accent,
-      colors.accentFg,
-      colors.accentHover,
-      folderPickerOptions,
-      handleCreateNote,
-      handleSelectFolder,
-      radii.xs,
-      typography.caption,
-    ],
+    [activeFolderId, folderPickerOptions, handleCreateNote, handleSelectFolder],
   );
 
   const inShellHeader = useShellHeaderSlot('notes', headerSlot);
@@ -333,19 +304,6 @@ export function NotesScreen() {
 }
 
 const styles = StyleSheet.create({
-  headerNewButtonTarget: {
-    minHeight: 44,
-    minWidth: 44,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  headerNewButtonPill: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 5,
-    paddingHorizontal: 10,
-    height: 32,
-  },
   emptyDetail: {
     flex: 1,
     alignItems: 'center',

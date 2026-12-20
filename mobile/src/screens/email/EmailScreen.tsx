@@ -8,7 +8,7 @@ import {
   type InfiniteData,
 } from '@tanstack/react-query';
 import * as WebBrowser from 'expo-web-browser';
-import { Mail, SquarePen } from 'lucide-react-native';
+import { Mail } from 'lucide-react-native';
 import React, {
   useCallback,
   useContext,
@@ -19,7 +19,6 @@ import React, {
 } from 'react';
 import {
   Linking,
-  Pressable,
   StyleSheet,
   Text,
   View,
@@ -33,7 +32,8 @@ import {
 } from '@/core';
 import {
   AppDrawer,
-  AppDrawerToggleButton,
+  AppDrawerTitleTrigger,
+  ShellHeaderNewButton,
   openComposer,
   resolveAppDrawerMode,
   useOpenInAppTarget,
@@ -51,7 +51,7 @@ import {
 } from '@/queue';
 import { recordRecentOpenedItem, type CacheStore } from '@/storage';
 import { TwoPaneLayout } from '@/surfaces';
-import { chromeMetrics as designChromeMetrics, useTheme } from '@/theme';
+import { useTheme } from '@/theme';
 
 import { APPEARANCE_PREFERENCES_QUERY_KEY } from '../settings/appearance-sync';
 import {
@@ -159,7 +159,7 @@ function EmailScreenInner({
   const mobileRuntime = useOptionalMobileRuntime();
   const layout = useResponsiveLayout();
   const { theme } = useTheme();
-  const { colors, radii, spacing, typography } = theme;
+  const { colors, spacing, typography } = theme;
 
   const apiClient =
     explicitApiClient !== undefined ? explicitApiClient : (coreRuntime?.apiClient ?? null);
@@ -624,60 +624,24 @@ function EmailScreenInner({
   const headerSlot = useMemo<ShellHeaderSlotConfig>(
     () => ({
       title: (
-        <View style={styles.headerTitleCluster}>
-          <AppDrawerToggleButton
-            testID="email-drawer-toggle"
-            open={drawerOpen}
-            onPress={handleToggleDrawer}
-            accessibilityLabel={drawerOpen ? 'Close mail drawer' : 'Open mail drawer'}
-          />
-          <Pressable
-            testID="email-mailbox-picker"
-            onPress={handleToggleDrawer}
-            accessibilityRole="button"
-            accessibilityLabel={`Mailbox: ${headerTitle}`}
-            style={({ pressed }) => [
-              styles.headerTitleButton,
-              { borderRadius: radii.sm },
-              pressed && { backgroundColor: colors.bgHover },
-            ]}
-          >
-            <Text
-              numberOfLines={1}
-              style={[typography.heading, { color: colors.textPrimary }]}
-            >
-              {headerTitle}
-            </Text>
-          </Pressable>
-        </View>
+        <AppDrawerTitleTrigger
+          testID="email-drawer-toggle"
+          title={headerTitle}
+          open={drawerOpen}
+          onPress={handleToggleDrawer}
+          accessibilityLabel={`Mailbox: ${headerTitle}`}
+        />
       ),
       rightActions: (
-        <Pressable
+        <ShellHeaderNewButton
           testID="email-compose-button"
-          onPress={() => openComposer({ mode: 'new', source: 'email' })}
-          accessibilityRole="button"
           accessibilityLabel="Compose new email"
-          style={({ pressed }) => [
-            styles.composeButton,
-            { borderRadius: radii.sm },
-            pressed && { backgroundColor: colors.bgHover },
-          ]}
-        >
-          <SquarePen size={18} color={colors.accentText} strokeWidth={1.9} />
-        </Pressable>
+          onPress={() => openComposer({ mode: 'new', source: 'email' })}
+        />
       ),
       hasAttachedStrip: false,
     }),
-    [
-      colors.accentText,
-      colors.bgHover,
-      colors.textPrimary,
-      drawerOpen,
-      handleToggleDrawer,
-      headerTitle,
-      radii.sm,
-      typography.heading,
-    ],
+    [drawerOpen, handleToggleDrawer, headerTitle],
   );
 
   useShellHeaderSlot('email', headerSlot);
@@ -1379,25 +1343,6 @@ export function EmailScreen(props: EmailScreenProps = {}) {
 }
 
 const styles = StyleSheet.create({
-  headerTitleCluster: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 4,
-    flex: 1,
-    minWidth: 0,
-  },
-  headerTitleButton: {
-    minHeight: designChromeMetrics.touchTargetMin,
-    paddingHorizontal: 6,
-    justifyContent: 'center',
-    flexShrink: 1,
-  },
-  composeButton: {
-    minWidth: designChromeMetrics.touchTargetMin,
-    minHeight: designChromeMetrics.touchTargetMin,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
   emptyDetail: {
     flex: 1,
     alignItems: 'center',

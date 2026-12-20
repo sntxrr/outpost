@@ -78,7 +78,7 @@ export function NavigationRail({
       ]}
     >
       <View style={styles.brandSlot}>
-        <OutpostMark size={26} testID="rail-outpost-mark" />
+        <OutpostMark size={30} testID="rail-outpost-mark" />
       </View>
 
       <ScrollView
