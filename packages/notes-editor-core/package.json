@@ -7,6 +7,7 @@
   "types": "./src/index.ts",
   "exports": {
     ".": "./src/index.ts",
+    "./text": "./src/text.ts",
     "./emoji": "./src/emoji-data.ts",
     "./codemirror-emoji": "./src/codemirror-emoji.ts",
     "./session": "./src/note-session.ts",

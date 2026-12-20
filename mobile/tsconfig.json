@@ -11,6 +11,7 @@
       "@outpost/mail-composer-core": ["../packages/mail-composer-core/src/index.ts"],
       "@outpost/mail-composer-core/*": ["../packages/mail-composer-core/src/*"],
       "@outpost/notes-editor-core": ["../packages/notes-editor-core/src/index.ts"],
+      "@outpost/notes-editor-core/text": ["../packages/notes-editor-core/src/text.ts"],
       "@outpost/notes-editor-core/emoji": ["../packages/notes-editor-core/src/emoji-data.ts"],
       "@outpost/notes-editor-core/codemirror-emoji": ["../packages/notes-editor-core/src/codemirror-emoji.ts"],
       "@outpost/notes-editor-core/session": ["../packages/notes-editor-core/src/note-session.ts"],

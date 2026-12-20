@@ -1,4 +1,3 @@
-import type { EditorState } from '@codemirror/state';
 import type { MarkdownConfig } from '@lezer/markdown';
 import { matchInlineTagAt } from './inline-tags';
 
@@ -112,7 +111,9 @@ export const obsidianSyntax: MarkdownConfig = {
 
 // The YAML language wrapper does not recognize a UTF-8 BOM or a closing '...'.
 // Keep those existing source lines out of Styled Markdown decoration as well.
-export function frontmatterEnd(state: EditorState): number {
+export function frontmatterEnd(state: {
+  doc: { lines: number; line: (n: number) => { text: string; to: number } };
+}): number {
   if (state.doc.line(1).text.replace(/^\uFEFF/, '').trimEnd() !== '---') return 0;
   for (let number = 2; number <= state.doc.lines; number++) {
     const line = state.doc.line(number);

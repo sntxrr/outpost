@@ -108,10 +108,19 @@
   }
 
   .notes-editor-host .cm-note-wikilink a,
+  .notes-editor-host .cm-note-wikilink-task,
   .notes-editor-host .cm-styled-wikilink {
     color: var(--accent-text);
     text-decoration: underline;
     text-underline-offset: 2px;
+  }
+
+  .notes-editor-host .cm-note-wikilink-task {
+    padding: 0;
+    border: 0;
+    background: transparent;
+    font: inherit;
+    cursor: pointer;
   }
 
   .notes-editor-host .cm-styled-tag {

@@ -369,16 +369,31 @@ class WikilinkWidget extends WidgetType {
         rendered = key;
         let control: HTMLElement;
         if (data) {
-          const link = doc.createElement('a');
-          link.href = adapter.taskHref?.(data.ref) ?? `/tasks/${encodeURIComponent(data.ref)}`;
-          link.title = `${data.ref}: ${data.title}`;
-          link.addEventListener('click', (event) => {
-            if (isPlainLinkClick(event)) {
-              event.preventDefault();
-              adapter.openTask?.(data.ref);
-            }
-          });
-          control = link;
+          const taskHref = adapter.taskHref?.(data.ref);
+          if (taskHref) {
+            const link = doc.createElement('a');
+            link.href = taskHref;
+            link.title = `${data.ref}: ${data.title}`;
+            link.addEventListener('click', (event) => {
+              if (isPlainLinkClick(event)) {
+                event.preventDefault();
+                adapter.openTask?.(data.ref);
+              }
+            });
+            control = link;
+          } else {
+            const button = doc.createElement('button');
+            button.type = 'button';
+            button.className = 'cm-note-wikilink-task';
+            button.title = `${data.ref}: ${data.title}`;
+            button.addEventListener('click', (event) => {
+              if (isPlainLinkClick(event)) {
+                event.preventDefault();
+                adapter.openTask?.(data.ref);
+              }
+            });
+            control = button;
+          }
         } else {
           control = doc.createElement('span');
           control.className = 'cm-note-wikilink-missing';

@@ -23,6 +23,9 @@
       "@outpost/notes-editor-core": [
         "../packages/notes-editor-core/src/index.ts"
       ],
+      "@outpost/notes-editor-core/text": [
+        "../packages/notes-editor-core/src/text.ts"
+      ],
       "@outpost/notes-editor-core/emoji": [
         "../packages/notes-editor-core/src/emoji-data.ts"
       ],

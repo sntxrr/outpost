@@ -225,7 +225,24 @@ describe('static runtime import boundaries', () => {
 
     const drawer = collectGraph('workbench/workbench-drawer.tsx');
     expect(drawer.local.filter((f) => /^notes\/(markdown-editor\.tsx|notes\.css)$/.test(f))).toEqual([]);
-    expect(drawer.external.filter((pkg) => pkg.startsWith('@codemirror/'))).toEqual([]);
+    expect(drawer.external.filter((pkg) => pkg.startsWith('@codemirror/') || pkg === '@outpost/notes-editor-core')).toEqual([]);
+
+    for (const nonEditorEntry of [
+      'notes/frontmatter.ts',
+      'notes/preview-text.ts',
+      'notes/markdown-text.ts',
+      'notes/item-link-uri.ts',
+      'notes/resume.ts',
+      'notes/note-preview.tsx',
+      'notes/note-editor-pane.tsx',
+      'notes/use-scratchpad.ts',
+    ]) {
+      const { external } = collectGraph(nonEditorEntry);
+      expect(
+        external.filter((pkg) => pkg.startsWith('@codemirror/') || pkg === '@outpost/notes-editor-core'),
+        `${nonEditorEntry} must stay free of CodeMirror and main @outpost/notes-editor-core`,
+      ).toEqual([]);
+    }
 
     for (const entry of ['notes/editor-buffer.ts', 'notes/markdown-editor.tsx', 'notes/note-editor-pane.tsx']) {
       expect(
@@ -594,14 +611,29 @@ describe('static runtime import boundaries', () => {
     }
     expect(notesEditorCoreViolations).toEqual([]);
 
-    // Separate CodeMirror-free entry points: emoji-data.ts and note-session.ts
-    // must never import @codemirror/* or @lezer/* (so /mail and shell/drive
-    // never pull CodeMirror into their bundles).
+    // Separate CodeMirror-free entry points: emoji-data.ts, note-session.ts,
+    // and text.ts (plus its leaf modules) must never import @codemirror/*.
     for (const cmFreeRel of ['emoji-data.ts', 'note-session.ts', 'link-updates.ts']) {
       const cmFreeSpecs = allModuleSpecifiers(resolve(notesEditorCoreSrcRoot, cmFreeRel));
       expect(
         cmFreeSpecs.filter((spec) => spec.startsWith('@codemirror/') || spec.startsWith('@lezer/')),
         `packages/notes-editor-core/src/${cmFreeRel} must stay free of CodeMirror/Lezer imports`,
+      ).toEqual([]);
+    }
+    for (const textRel of [
+      'text.ts',
+      'frontmatter.ts',
+      'markdown-text.ts',
+      'inline-tags.ts',
+      'preview-text.ts',
+      'item-link-uri.ts',
+      'obsidian-syntax.ts',
+      'position-math.ts',
+    ]) {
+      const textSpecs = allModuleSpecifiers(resolve(notesEditorCoreSrcRoot, textRel));
+      expect(
+        textSpecs.filter((spec) => spec.startsWith('@codemirror/')),
+        `packages/notes-editor-core/src/${textRel} must stay free of CodeMirror imports`,
       ).toEqual([]);
     }
 

@@ -7,4 +7,4 @@ export {
   tokenizeInlineTags,
   type InlineTagMatch,
   type InlineTagToken,
-} from '@outpost/notes-editor-core';
+} from '@outpost/notes-editor-core/text';

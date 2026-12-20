@@ -49,6 +49,7 @@ import { finishParse } from './test-parse';
 function createFakeEditorView(initialState: EditorState, options: { composing?: boolean } = {}) {
   let state = finishParse(initialState);
   let composing = options.composing ?? false;
+  let compositionStarted = options.composing ?? false;
   let focused = false;
   const listeners = new Map<string, Set<EventListener>>();
 
@@ -98,8 +99,12 @@ function createFakeEditorView(initialState: EditorState, options: { composing?: 
     get composing() {
       return composing;
     },
-    setComposing(next: boolean) {
+    get compositionStarted() {
+      return compositionStarted;
+    },
+    setComposing(next: boolean, started = next) {
       composing = next;
+      compositionStarted = started;
     },
     get hasFocus() {
       return focused;
@@ -120,7 +125,7 @@ function createFakeEditorView(initialState: EditorState, options: { composing?: 
   };
 
   return view as unknown as EditorView & {
-    setComposing: (next: boolean) => void;
+    setComposing: (next: boolean, started?: boolean) => void;
     contentDOM: { dispatchEvent: (type: string) => void };
   };
 }
@@ -323,8 +328,13 @@ describe('@outpost/notes-editor-core: pure host-adapter Facets', () => {
     const newDom = decorations[1]!.toDOM(fakeView) as any;
     const taskDom = decorations[2]!.toDOM(fakeView) as any;
 
-    await Promise.resolve();
-    await Promise.resolve();
+    await vi.waitFor(() => {
+      expect(alphaDom.children[0]?.tagName).toBe('A');
+      expect(newDom.children[0]?.tagName).toBe('BUTTON');
+      // Without host taskHref, task wikilink renders a button (no hardcoded web /tasks/ route).
+      expect(taskDom.children[0]?.tagName).toBe('BUTTON');
+      expect(taskDom.children[0]?.href).toBe('');
+    });
 
     let prevented = false;
     alphaDom.children[0].trigger('click', {
@@ -336,10 +346,10 @@ describe('@outpost/notes-editor-core: pure host-adapter Facets', () => {
     expect(openedNotes).toEqual([{ id: 'note_1', line: 4 }]);
 
     newDom.children[0].trigger('click', {});
-    await Promise.resolve();
-    await Promise.resolve();
-    expect(createdTargets).toEqual(['NewNote']);
-    expect(openedNotes).toContainEqual({ id: 'note_created', line: undefined });
+    await vi.waitFor(() => {
+      expect(createdTargets).toEqual(['NewNote']);
+      expect(openedNotes).toContainEqual({ id: 'note_created', line: undefined });
+    });
 
     taskDom.children[0].trigger('click', {
       button: 0,
@@ -440,10 +450,10 @@ describe('@outpost/notes-editor-core: pure host-adapter Facets', () => {
     );
     expect(attWidgets.length).toBeGreaterThanOrEqual(1);
     const dom = attWidgets[0]!.toDOM(fakeView) as any;
-    await Promise.resolve();
-    await Promise.resolve();
+    await vi.waitFor(() => {
+      expect(dom.children[0]?.children[0]?.tagName).toBe('IMG');
+    });
     const img = dom.children[0].children[0];
-    expect(img.tagName).toBe('IMG');
     expect(img.src).toContain('https://cdn.local/items/img_42?v=');
     expect(selected).toEqual([]);
   });
@@ -626,34 +636,50 @@ describe('@outpost/notes-editor-core: MarkdownEditorHandle commands and JSON ser
 });
 
 describe('@outpost/notes-editor-core: IME-safe revision sync', () => {
-  it('ignores stale revisions, defers external updates during active IME composition, and flushes cleanly afterward', () => {
+  it('tracks local vs external revisions separately so local typing never drops genuinely newer remote updates while ignoring echoes and stale revisions', () => {
     const sync = createEditorRevisionSync<string>({ docKey: 'task:1', revision: 1 });
 
-    // Local typing advances revision to 2 -> stale external revision 1 or 2 is ignored.
+    // Local typing advances localRevision independently of lastExternalRevision.
+    expect(sync.recordLocalEdit()).toBe(1);
     expect(sync.recordLocalEdit()).toBe(2);
-    expect(sync.receiveExternal({ docKey: 'task:1', revision: 1, doc: 'stale' })).toBeNull();
-    expect(sync.receiveExternal({ docKey: 'task:1', revision: 2, doc: 'echo' })).toBeNull();
+    expect(sync.recordLocalEdit()).toBe(3);
+    expect(sync.currentLocalRevision()).toBe(3);
+    expect(sync.currentRevision()).toBe(1);
 
-    // Active IME composition defers newer revisions (keeping only the latest).
+    // Stale external revision (<= 1) is ignored.
+    expect(sync.receiveExternal({ docKey: 'task:1', revision: 1, doc: 'stale' })).toBeNull();
+
+    // Echo of our own local edit (echoOfLocalRevision <= localRevision) is ignored,
+    // even when the host bumped its own revision counter for that echo.
+    expect(
+      sync.receiveExternal({ docKey: 'task:1', revision: 2, doc: 'echo', echoOfLocalRevision: 2 }),
+    ).toBeNull();
+    expect(sync.currentRevision()).toBe(2);
+
+    // A genuinely newer remote revision (3 > 2, without echoOfLocalRevision) MUST apply
+    // even though localRevision (3) >= 3!
+    expect(sync.receiveExternal({ docKey: 'task:1', revision: 3, doc: 'remote-v3' })).toEqual({
+      docKey: 'task:1',
+      revision: 3,
+      doc: 'remote-v3',
+    });
+    expect(sync.currentRevision()).toBe(3);
+
+    // Active IME composition defers newer remote revisions (keeping only the highest).
     sync.beginComposition();
     expect(sync.isComposing()).toBe(true);
-    expect(sync.receiveExternal({ docKey: 'task:1', revision: 3, doc: 'external-3' })).toBeNull();
     expect(sync.receiveExternal({ docKey: 'task:1', revision: 4, doc: 'external-4' })).toBeNull();
+    expect(sync.receiveExternal({ docKey: 'task:1', revision: 5, doc: 'external-5' })).toBeNull();
+    expect(sync.receiveExternal({ docKey: 'task:1', revision: 4, doc: 'out-of-order-4' })).toBeNull();
     expect(sync.hasPending()).toBe(true);
 
     // Ending composition flushes the newest pending update.
-    expect(sync.endComposition()).toEqual({ docKey: 'task:1', revision: 4, doc: 'external-4' });
-    expect(sync.currentRevision()).toBe(4);
+    expect(sync.endComposition()).toEqual({ docKey: 'task:1', revision: 5, doc: 'external-5' });
+    expect(sync.currentRevision()).toBe(5);
     expect(sync.hasPending()).toBe(false);
-
-    // If local edits advance past a deferred revision before composition ends, deferred update is discarded.
-    sync.beginComposition();
-    expect(sync.receiveExternal({ docKey: 'task:1', revision: 5, doc: 'old-external-5' })).toBeNull();
-    expect(sync.recordLocalEdit()).toBe(5);
-    expect(sync.endComposition()).toBeNull();
   });
 
-  it('protects live CodeMirror view during view.composing and compositionstart/compositionend events', () => {
+  it('defers held external updates past compositionend until CM6 clears view.composing / view.compositionStarted', async () => {
     const modeCompartment = new Compartment();
     const initialState = createStandaloneMarkdownState({
       doc: 'initial',
@@ -669,13 +695,15 @@ describe('@outpost/notes-editor-core: IME-safe revision sync', () => {
       standalone: true,
     });
 
-    // Simulate local keystroke -> revision becomes 2.
+    // Simulate local keystroke -> localRevision becomes 1, external revision stays 1.
     handle.insertText(' edit');
-    expect(handle.recordLocalEdit()).toBe(2);
+    expect(handle.recordLocalEdit()).toBe(1);
     expect(serializeEditorDoc(view.state)).toBe(' editinitial');
 
-    // Stale echo from native bridge (revision 2) must not overwrite local state.
-    expect(handle.loadDocument({ docKey: 'task:99', revision: 2, doc: 'initial' })).toBe(false);
+    // Echo of our local edit must not overwrite local state.
+    expect(
+      handle.loadDocument({ docKey: 'task:99', revision: 2, doc: 'initial', echoOfLocalRevision: 1 }),
+    ).toBe(false);
     expect(serializeEditorDoc(view.state)).toBe(' editinitial');
 
     // Direct syncEditorDoc respects deferIfComposing when view.composing is true.
@@ -685,17 +713,25 @@ describe('@outpost/notes-editor-core: IME-safe revision sync', () => {
     ).toBe(false);
     expect(serializeEditorDoc(view.state)).toBe(' editinitial');
 
-    // External revision 3 arriving while composing is deferred until compositionend.
+    // External revision 3 arriving while composing is deferred.
     view.contentDOM.dispatchEvent('compositionstart');
     expect(handle.isComposing()).toBe(true);
     expect(handle.loadDocument({ docKey: 'task:99', revision: 3, doc: 'synced after IME' })).toBe(false);
     expect(serializeEditorDoc(view.state)).toBe(' editinitial');
 
-    view.setComposing(false);
+    // Firing compositionend while CM6 still has view.composing=true MUST NOT synchronously
+    // dispatch into CM6 (which would clear CM6's DOMObserver and drop composed text).
     view.contentDOM.dispatchEvent('compositionend');
-    expect(handle.isComposing()).toBe(false);
-    expect(serializeEditorDoc(view.state)).toBe('synced after IME');
-    expect(handle.getRevision()).toBe(3);
+    expect(serializeEditorDoc(view.state)).toBe(' editinitial');
+
+    // Once CM6 flushes composed text and clears view.composing / view.compositionStarted,
+    // the held external update applies cleanly.
+    view.setComposing(false, false);
+    await vi.waitFor(() => {
+      expect(handle.isComposing()).toBe(false);
+      expect(serializeEditorDoc(view.state)).toBe('synced after IME');
+      expect(handle.getRevision()).toBe(3);
+    });
 
     handle.dispose();
   });
@@ -762,10 +798,9 @@ describe('@outpost/notes-editor-core: CodeMirror-free emoji and session entry po
       timers.delete(id);
       cb();
     }
-    await Promise.resolve();
-    await Promise.resolve();
-    await Promise.resolve();
-    expect(session.getSnapshot().doc?.id).toBe('n_1');
+    await vi.waitFor(() => {
+      expect(session.getSnapshot().doc?.id).toBe('n_1');
+    });
 
     session.onChange('v2-local');
     await session.flushSave();

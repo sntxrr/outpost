@@ -187,6 +187,7 @@ function toStandaloneWikilinkHostAdapter(scope: StandaloneWikilinkScope): Wikili
         }
       : {}),
     openTask: scope.openTask,
+    taskHref: (ref) => `/tasks/${encodeURIComponent(ref)}`,
   };
 }
 
@@ -330,13 +331,18 @@ function editorPosition(view: EditorView, source: string, position: number) {
 
 export interface NoteMarkdownEditorProps {
   standalone?: false;
+  /** Identifies whether this note is hosted inside Notes or standalone Drive Markdown. */
   surface?: 'notes' | 'drive';
+  /** Changing docKey replaces the source and its history inside the open editor. */
   docKey: string;
   userID: string;
   note: NoteDocument;
   initialContent: string;
+  /** Live shared-session draft content; syncs edits from sibling editors in the same tab. */
   liveContent?: string;
+  /** Origin ID of the last edit in the shared session, or null for external/programmatic resets. */
   liveOrigin?: string | null;
+  /** Stable origin ID for this mounted editor instance. */
   editorOrigin?: string;
   mode: EditorMode;
   propertiesDisabled?: boolean;
@@ -344,34 +350,50 @@ export interface NoteMarkdownEditorProps {
   onToggleMode: () => void;
   editorViewRef?: React.MutableRefObject<EditorView | null>;
   openTemplate?: OpenTemplatePicker;
+  /** Where the Note info button (Properties, Outline & links) goes, in the editor toolbar. */
   infoSlot?: HTMLElement | null;
+  /** Where the formatting bar goes, in the editor header. Without one it sits above the text. */
   formatSlot?: HTMLElement | null;
+  /** Reports the note's leading `# Heading`, or null when the body does not start with one. */
   onLeadingHeading?: (heading: string | null) => void;
+  /** A Notes search whose words are marked in the text. */
   highlight?: string;
+  /** Optional Notes tag filter triggered by Cmd/Ctrl+Click on inline `#tag` pills. */
   onFilterTag?: (tag: string) => void;
+  /** True when the note was just created or explicitly opened to rename its title. */
   autoFocusTitle?: boolean;
 }
 
 export interface StandaloneMarkdownEditorProps {
   standalone: true;
+  /** Identifies the standalone host surface so capabilities can vary cleanly per host. */
   surface: StandaloneEditorSurface;
+  /** Changing docKey replaces the source and its history inside the open editor. */
   docKey: string;
   userID: string;
   initialContent: string;
+  /** Live shared-session draft content; syncs edits from sibling editors in the same tab. */
   liveContent?: string;
+  /** Origin ID of the last edit in the shared session, or null for external/programmatic resets. */
   liveOrigin?: string | null;
+  /** Stable origin ID for this mounted editor instance. */
   editorOrigin?: string;
+  /** Makes the editor non-editable (e.g. read-only Workspaces). */
   readOnly?: boolean;
   onChange: (nextContent: string) => void;
   placeholder?: string;
   ariaLabel?: string;
+  /** Enables `[[T-` task autocomplete and clickable task wikilinks (never enabled on Note files). */
   enableTaskLinks?: boolean;
   onOpenTask?: (taskRef: string) => void;
   onOpenNote?: (noteID: string, line?: number) => void;
+  /** Optional Notes tag filter triggered by Cmd/Ctrl+Click on inline `#tag` pills. */
   onFilterTag?: (tag: string) => void;
   onBlur?: () => void;
   editorViewRef?: React.MutableRefObject<EditorView | null>;
+  /** Optional portal target for the shared Notes FormatBar (Aa, B, I, Checklist, Link). */
   formatSlot?: HTMLElement | null;
+  /** Renders the shared Notes FormatBar inline above the editor when no formatSlot is supplied. */
   showFormatBar?: boolean;
   className?: string;
   testID?: string;

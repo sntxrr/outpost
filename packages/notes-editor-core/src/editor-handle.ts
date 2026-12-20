@@ -1,6 +1,6 @@
 import { indentLess, indentMore, isolateHistory, redo, redoDepth, undo, undoDepth } from '@codemirror/commands';
 import { Compartment, EditorSelection, EditorState, type StateCommand } from '@codemirror/state';
-import { EditorView } from '@codemirror/view';
+import { EditorView, type ViewUpdate } from '@codemirror/view';
 import {
   createRawExtension,
   createStandaloneModeExtension,
@@ -23,7 +23,7 @@ import {
   type InlineFormat,
 } from './format-commands';
 import { indentListItem, outdentListItem } from './list-editing';
-import { clampEditorSelection } from './position-store';
+import { clampEditorSelection } from './position-math';
 import { createEditorRevisionSync, type EditorRevisionSync } from './revision-sync';
 import type { OpenTemplatePicker } from './styled-actions';
 import { flushActiveTableEditor } from './table-editor';
@@ -72,6 +72,7 @@ export interface MarkdownEditorLoadPayload {
   readonly docKey: string;
   readonly revision: number;
   readonly doc: string;
+  readonly echoOfLocalRevision?: number;
   readonly mode?: EditorMode;
   readonly readOnly?: boolean;
   readonly selection?: { readonly anchor: number; readonly head: number };
@@ -80,6 +81,7 @@ export interface MarkdownEditorLoadPayload {
 export interface MarkdownEditorSnapshot {
   readonly docKey: string;
   readonly revision: number;
+  readonly localRevision: number;
   readonly doc: string;
   readonly formatState: MarkdownFormatState;
 }
@@ -101,10 +103,12 @@ export interface MarkdownEditorHandle {
   readonly getSnapshot: () => MarkdownEditorSnapshot;
   readonly getFormatState: () => MarkdownFormatState;
   readonly getRevision: () => number;
+  readonly getLocalRevision: () => number;
   readonly isComposing: () => boolean;
   readonly beginComposition: () => void;
   readonly endComposition: () => boolean;
   readonly recordLocalEdit: () => number;
+  readonly onViewUpdate: (update: ViewUpdate) => void;
   readonly flushPendingSync: () => boolean;
   readonly dispose: () => void;
 }
@@ -137,6 +141,10 @@ function canRunStateCommand(state: EditorState, cmd: StateCommand): boolean {
     },
   });
   return runnable;
+}
+
+function isViewComposing(view: EditorView): boolean {
+  return Boolean(view.composing || view.compositionStarted);
 }
 
 export function readMarkdownFormatState(
@@ -211,11 +219,21 @@ export function createMarkdownEditorHandle(
   options: CreateMarkdownEditorHandleOptions,
 ): MarkdownEditorHandle {
   let currentMode: EditorMode = options.initialMode ?? 'styled';
+  let disposed = false;
+  let awaitingCompositionFlush = false;
+  let flushTimer: ReturnType<typeof setTimeout> | null = null;
   const sync: EditorRevisionSync<MarkdownEditorLoadPayload> =
     options.revisionSync ?? createEditorRevisionSync<MarkdownEditorLoadPayload>({
       docKey: options.docKey,
       revision: options.revision ?? 0,
     });
+
+  const cancelScheduledFlush = () => {
+    if (flushTimer !== null) {
+      clearTimeout(flushTimer);
+      flushTimer = null;
+    }
+  };
 
   const applyMode = (nextMode: EditorMode) => {
     if (nextMode === currentMode) return;
@@ -283,23 +301,61 @@ export function createMarkdownEditorHandle(
     return changed;
   };
 
-  const flushPendingSync = (): boolean => {
+  const completeCompositionAndFlush = (): boolean => {
+    if (disposed || isViewComposing(view)) return false;
+    awaitingCompositionFlush = false;
+    cancelScheduledFlush();
     const prevKey = sync.currentDocKey();
-    const pending = sync.flushPending({ viewComposing: view.composing });
+    const pending = sync.endComposition();
     if (!pending) return false;
     applyPayloadToView(pending.doc, prevKey !== null && prevKey !== pending.docKey);
     return true;
   };
 
+  const flushPendingSync = (): boolean => {
+    if (disposed || isViewComposing(view)) return false;
+    if (awaitingCompositionFlush) {
+      return completeCompositionAndFlush();
+    }
+    const prevKey = sync.currentDocKey();
+    const pending = sync.flushPending({ viewComposing: isViewComposing(view) });
+    if (!pending) return false;
+    applyPayloadToView(pending.doc, prevKey !== null && prevKey !== pending.docKey);
+    return true;
+  };
+
+  // CodeMirror 6 reads the final composed DOM characters asynchronously after
+  // `compositionend` (via `DOMObserver.flushSoon()` on Android or the next
+  // observation flush on desktop). Dispatching synchronously inside
+  // `compositionend` would clear CM6's DOMObserver and drop the composed text.
+  // Instead, defer applying any held update until CM6 has cleared both
+  // `view.composing` and `view.compositionStarted`.
+  const schedulePostCompositionFlush = (remainingChecks = 20) => {
+    cancelScheduledFlush();
+    if (disposed || !awaitingCompositionFlush) return;
+    const check = () => {
+      flushTimer = null;
+      if (disposed || !awaitingCompositionFlush) return;
+      if (!isViewComposing(view)) {
+        completeCompositionAndFlush();
+        return;
+      }
+      if (remainingChecks > 1) {
+        schedulePostCompositionFlush(remainingChecks - 1);
+      }
+    };
+    flushTimer = setTimeout(check, 0);
+  };
+
   const onCompositionStart = () => {
+    awaitingCompositionFlush = false;
+    cancelScheduledFlush();
     sync.beginComposition();
   };
+
   const onCompositionEnd = () => {
-    const prevKey = sync.currentDocKey();
-    const pending = sync.endComposition();
-    if (pending) {
-      applyPayloadToView(pending.doc, prevKey !== null && prevKey !== pending.docKey);
-    }
+    awaitingCompositionFlush = true;
+    schedulePostCompositionFlush();
   };
 
   const contentDOM = view.contentDOM;
@@ -310,8 +366,15 @@ export function createMarkdownEditorHandle(
     loadDocument(payload) {
       const prevKey = sync.currentDocKey();
       const accepted = sync.receiveExternal(
-        { docKey: payload.docKey, revision: payload.revision, doc: payload },
-        { viewComposing: view.composing },
+        {
+          docKey: payload.docKey,
+          revision: payload.revision,
+          doc: payload,
+          ...(payload.echoOfLocalRevision !== undefined
+            ? { echoOfLocalRevision: payload.echoOfLocalRevision }
+            : {}),
+        },
+        { viewComposing: isViewComposing(view) },
       );
       if (!accepted) return false;
       applyPayloadToView(accepted.doc, prevKey !== null && prevKey !== accepted.docKey);
@@ -399,6 +462,7 @@ export function createMarkdownEditorHandle(
       return {
         docKey: sync.currentDocKey() ?? options.docKey,
         revision: sync.currentRevision(),
+        localRevision: sync.currentLocalRevision(),
         doc: serializeEditorDoc(view.state),
         formatState: readMarkdownFormatState(view.state, {
           mode: currentMode,
@@ -408,24 +472,38 @@ export function createMarkdownEditorHandle(
     },
 
     getRevision: () => sync.currentRevision(),
-    isComposing: () => sync.isComposing() || Boolean(view.composing),
+    getLocalRevision: () => sync.currentLocalRevision(),
+    isComposing: () => sync.isComposing() || isViewComposing(view),
 
     beginComposition() {
+      awaitingCompositionFlush = false;
+      cancelScheduledFlush();
       sync.beginComposition();
     },
 
     endComposition() {
-      const prevKey = sync.currentDocKey();
-      const pending = sync.endComposition();
-      if (!pending) return false;
-      applyPayloadToView(pending.doc, prevKey !== null && prevKey !== pending.docKey);
-      return true;
+      if (isViewComposing(view)) {
+        awaitingCompositionFlush = true;
+        schedulePostCompositionFlush();
+        return false;
+      }
+      return completeCompositionAndFlush();
     },
 
     recordLocalEdit: () => sync.recordLocalEdit(),
+
+    onViewUpdate(_update: ViewUpdate) {
+      if (awaitingCompositionFlush && !isViewComposing(view)) {
+        completeCompositionAndFlush();
+      }
+    },
+
     flushPendingSync,
 
     dispose() {
+      disposed = true;
+      awaitingCompositionFlush = false;
+      cancelScheduledFlush();
       contentDOM?.removeEventListener?.('compositionstart', onCompositionStart);
       contentDOM?.removeEventListener?.('compositionend', onCompositionEnd);
     },

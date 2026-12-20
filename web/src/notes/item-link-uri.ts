@@ -7,4 +7,4 @@ export {
   type ItemLinkKind,
   type ItemLinkURIParams,
   type ParsedItemLinkURI,
-} from '@outpost/notes-editor-core';
+} from '@outpost/notes-editor-core/text';
