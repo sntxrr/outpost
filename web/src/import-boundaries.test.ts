@@ -428,8 +428,9 @@ describe('static runtime import boundaries', () => {
   });
 
   it('enforces explicit boundary rules for shared packages/* imports', () => {
-    const allowedWebSharedPackages = new Set(['@outpost/api-client']);
+    const allowedWebSharedPackages = new Set(['@outpost/api-client', '@outpost/mail-composer-core']);
     const allowedApiClientExternalDeps = new Set(['openapi-fetch', '@tanstack/react-query']);
+    const allowedMailComposerCoreExternalDeps = new Set(['@tiptap/core', '@tiptap/pm', '@tiptap/starter-kit']);
 
     const walkSourceFiles = (dir: string): string[] => {
       const files: string[] = [];
@@ -517,5 +518,30 @@ describe('static runtime import boundaries', () => {
       }
     }
     expect(apiClientViolations).toEqual([]);
+
+    const mailComposerCoreSrcRoot = resolve(srcRoot, '../../packages/mail-composer-core/src');
+    const mailComposerCoreFiles = walkSourceFiles(mailComposerCoreSrcRoot);
+    expect(mailComposerCoreFiles.length).toBeGreaterThan(0);
+
+    const mailComposerCoreViolations: string[] = [];
+    for (const file of mailComposerCoreFiles) {
+      const rel = relative(mailComposerCoreSrcRoot, file).replaceAll('\\', '/');
+      for (const spec of allModuleSpecifiers(file)) {
+        if (spec.startsWith('.')) {
+          const resolved = resolve(dirname(file), spec);
+          const relToPkg = relative(mailComposerCoreSrcRoot, resolved).replaceAll('\\', '/');
+          if (relToPkg.startsWith('..')) {
+            mailComposerCoreViolations.push(`${rel} -> ${spec} (escapes packages/mail-composer-core/src)`);
+          }
+        } else {
+          const parts = spec.split('/');
+          const pkgName = spec.startsWith('@') && parts[1] ? `${parts[0]}/${parts[1]}` : parts[0]!;
+          if (!allowedMailComposerCoreExternalDeps.has(pkgName)) {
+            mailComposerCoreViolations.push(`${rel} -> ${spec} (external dep ${pkgName} is not allowlisted for packages/mail-composer-core)`);
+          }
+        }
+      }
+    }
+    expect(mailComposerCoreViolations).toEqual([]);
   });
 });

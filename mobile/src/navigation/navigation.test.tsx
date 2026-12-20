@@ -1,18 +1,169 @@
-import { fireEvent, render, screen } from '@testing-library/react-native';
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react-native';
 import React, { useMemo } from 'react';
 import { Dimensions, Platform, Pressable, StyleSheet, Text, View } from 'react-native';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 
+import TabsLayout from '../../app/(tabs)/_layout';
 import {
   SignedInCompatibilityBanner,
   resolveSignedInCompatibilityNotice,
 } from '../screens/auth';
 import type { AuthSessionState } from '../core/contracts';
 import { ThemeProvider } from '../theme';
-import { AppShell } from './AppShell';
+import {
+  AppShell,
+  ShellTabScene,
+  dispatchHardwareKeyShortcut,
+  useIsShellRouteActive,
+  useOptionalShell,
+  useShellMinimizeBar,
+  useShellPhoneBottomBar,
+  useShellRouteReselect,
+  useShellSearchTrigger,
+  type ShellSearchTriggerContext,
+} from './AppShell';
 import { OUTPOST_APPS, resolveShellRouteFromPathname, type ShellRouteId } from './apps';
+import { openInAppLink, popOverlayDetail, resetLinkRouter } from './link-router';
 import { ShellHeaderPicker } from './ShellHeaderPicker';
 import { useShellHeaderSlot, type ShellHeaderSlotConfig } from './ShellHeaderSlot';
+
+interface MockTabsCapturedProps {
+  readonly detachInactiveScreens?: boolean;
+  readonly screenOptions?: unknown;
+  readonly hasLayout: boolean;
+  readonly hasScreenLayout: boolean;
+}
+
+const mockRouterNavigate = jest.fn();
+const mockDispatchedActions: unknown[] = [];
+const mockCapturedTabsProps: MockTabsCapturedProps[] = [];
+let mockTabsSceneRenderer: ((routeName: string) => React.ReactNode) | null = null;
+
+jest.mock('expo-router', () => {
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  const ReactMod = require('react') as typeof import('react');
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  const { View: RNView } = require('react-native') as typeof import('react-native');
+
+  const FocusedContext = ReactMod.createContext<boolean>(false);
+
+  function MockTabs(props: {
+    detachInactiveScreens?: boolean;
+    screenOptions?: unknown;
+    tabBar?: () => React.ReactNode;
+    layout?: (args: {
+      state: { key: string; index: number; routes: { key: string; name: string }[] };
+      navigation: { dispatch: (action: unknown) => void };
+      descriptors: Record<string, unknown>;
+      children: React.ReactNode;
+    }) => React.ReactElement;
+    screenLayout?: (args: {
+      route: { key: string; name: string };
+      navigation: { dispatch: (action: unknown) => void };
+      options: unknown;
+      theme: unknown;
+      children: React.ReactNode;
+    }) => React.ReactElement;
+    children?: React.ReactNode;
+  }) {
+    const routeNames = ReactMod.Children.toArray(props.children)
+      .map((child) =>
+        ReactMod.isValidElement<{ name?: string }>(child) ? child.props.name : undefined,
+      )
+      .filter((name): name is string => typeof name === 'string');
+
+    const [index, setIndex] = ReactMod.useState(0);
+    const routeNamesKey = routeNames.join(',');
+    const routes = ReactMod.useMemo(
+      () =>
+        routeNamesKey
+          .split(',')
+          .filter(Boolean)
+          .map((name) => ({ key: `${name}-key`, name })),
+      [routeNamesKey],
+    );
+
+    mockCapturedTabsProps.push({
+      detachInactiveScreens: props.detachInactiveScreens,
+      screenOptions: props.screenOptions,
+      hasLayout: typeof props.layout === 'function',
+      hasScreenLayout: typeof props.screenLayout === 'function',
+    });
+
+    const state = ReactMod.useMemo(
+      () => ({ key: 'tabs-nav-1', index, routes }),
+      [index, routes],
+    );
+
+    const dispatch = ReactMod.useCallback(
+      (action: unknown) => {
+        mockDispatchedActions.push(action);
+        if (
+          action &&
+          typeof action === 'object' &&
+          'type' in action &&
+          (action as { type: unknown }).type === 'JUMP_TO' &&
+          'payload' in action
+        ) {
+          const payload = (action as { payload?: { name?: string } }).payload;
+          const nextIdx = routes.findIndex((r) => r.name === payload?.name);
+          if (nextIdx >= 0) {
+            setIndex(nextIdx);
+          }
+        }
+      },
+      [routes],
+    );
+
+    const navigation = ReactMod.useMemo(() => ({ dispatch }), [dispatch]);
+
+    const scenes = (
+      <RNView testID="mock-tabs-scenes">
+        {routes.map((route, routeIndex) => {
+          const isFocused = routeIndex === index;
+          const rawScene = mockTabsSceneRenderer ? mockTabsSceneRenderer(route.name) : null;
+          const wrappedScene = props.screenLayout
+            ? props.screenLayout({
+                route,
+                navigation,
+                options: props.screenOptions ?? {},
+                theme: {},
+                children: rawScene,
+              })
+            : rawScene;
+
+          return (
+            <FocusedContext.Provider key={route.key} value={isFocused}>
+              <RNView style={{ display: isFocused ? 'flex' : 'none' }}>{wrappedScene}</RNView>
+            </FocusedContext.Provider>
+          );
+        })}
+      </RNView>
+    );
+
+    if (props.layout) {
+      return props.layout({
+        state,
+        navigation,
+        descriptors: {},
+        children: scenes,
+      });
+    }
+
+    return scenes;
+  }
+
+  MockTabs.Screen = function MockTabsScreen() {
+    return null;
+  };
+
+  return {
+    Tabs: MockTabs,
+    useIsFocused: () => ReactMod.useContext(FocusedContext),
+    usePathname: () => '/(tabs)/email',
+    useRouter: () => ({ navigate: mockRouterNavigate }),
+  };
+});
 
 interface ViewportConfig {
   readonly width: number;
@@ -569,4 +720,727 @@ describe('Unified six-App AppShell navigator', () => {
       ).toBe(0);
     },
   );
+
+  it('causes zero re-renders of inactive memoized tab scenes across Email -> Contacts -> Tasks and fires tab-reselect only for the active tab', async () => {
+    jest.spyOn(Dimensions, 'get').mockReturnValue({
+      width: 390,
+      height: 844,
+      scale: 3,
+      fontScale: 1,
+    });
+
+    const initialMetrics = {
+      frame: { x: 0, y: 0, width: 390, height: 844 },
+      insets: { top: 47, right: 0, bottom: 34, left: 0 },
+    };
+
+    const renderCounts: Record<'email' | 'contacts' | 'tasks' | 'settings', number> = {
+      email: 0,
+      contacts: 0,
+      tasks: 0,
+      settings: 0,
+    };
+    const reselectCounts: Record<'email' | 'contacts' | 'tasks', number> = {
+      email: 0,
+      contacts: 0,
+      tasks: 0,
+    };
+
+    const TrackedTabScreen = React.memo(function TrackedTabScreen({
+      route,
+    }: {
+      readonly route: 'email' | 'contacts' | 'tasks';
+    }) {
+      renderCounts[route] += 1;
+      const shell = useOptionalShell();
+      useShellRouteReselect(route, () => {
+        reselectCounts[route] += 1;
+      });
+      return (
+        <Text testID={`tracked-scene-${route}`}>
+          {`${route}:${shell?.canShowWorkbench ? 'wb' : 'phone'}`}
+        </Text>
+      );
+    });
+
+    const TrackedSettingsScreen = React.memo(function TrackedSettingsScreen() {
+      renderCounts.settings += 1;
+      const isSettingsActive = useIsShellRouteActive('settings', false);
+      return <Text testID="tracked-scene-settings">{isSettingsActive ? 'active' : 'inactive'}</Text>;
+    });
+
+    function MultiTabPerfHarness() {
+      const [activeRoute, setActiveRoute] = React.useState<ShellRouteId>('email');
+      return (
+        <AppShell activeRoute={activeRoute} onNavigate={setActiveRoute}>
+          <View style={{ flex: 1, display: activeRoute === 'email' ? 'flex' : 'none' }}>
+            <ShellTabScene isActive={activeRoute === 'email'}>
+              <TrackedTabScreen route="email" />
+            </ShellTabScene>
+          </View>
+          <View style={{ flex: 1, display: activeRoute === 'contacts' ? 'flex' : 'none' }}>
+            <ShellTabScene isActive={activeRoute === 'contacts'}>
+              <TrackedTabScreen route="contacts" />
+            </ShellTabScene>
+          </View>
+          <View style={{ flex: 1, display: activeRoute === 'tasks' ? 'flex' : 'none' }}>
+            <ShellTabScene isActive={activeRoute === 'tasks'}>
+              <TrackedTabScreen route="tasks" />
+            </ShellTabScene>
+          </View>
+          <View style={{ flex: 1, display: activeRoute === 'settings' ? 'flex' : 'none' }}>
+            <ShellTabScene isActive={activeRoute === 'settings'}>
+              <TrackedSettingsScreen />
+            </ShellTabScene>
+          </View>
+        </AppShell>
+      );
+    }
+
+    await render(
+      <SafeAreaProvider initialMetrics={initialMetrics}>
+        <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+          <MultiTabPerfHarness />
+        </ThemeProvider>
+      </SafeAreaProvider>,
+    );
+
+    expect(renderCounts).toEqual({ email: 1, contacts: 1, tasks: 1, settings: 1 });
+    expect(reselectCounts).toEqual({ email: 0, contacts: 0, tasks: 0 });
+
+    // Re-tap active Email tab: fires only Email's reselect callback with zero re-renders anywhere.
+    await fireEvent.press(screen.getByTestId('nav-tab-email'));
+    expect(reselectCounts).toEqual({ email: 1, contacts: 0, tasks: 0 });
+    expect(renderCounts).toEqual({ email: 1, contacts: 1, tasks: 1, settings: 1 });
+
+    // Switch Email -> Contacts: zero re-renders of inactive Email, Tasks, or Settings scenes.
+    await fireEvent.press(screen.getByTestId('nav-tab-contacts'));
+    expect(screen.getByTestId('shell-header-title').props.children).toBe('Contacts');
+    expect(renderCounts.email).toBe(1);
+    expect(renderCounts.tasks).toBe(1);
+    expect(renderCounts.settings).toBe(1);
+    expect(reselectCounts).toEqual({ email: 1, contacts: 0, tasks: 0 });
+
+    // Re-tap active Contacts tab: fires only Contacts' reselect callback.
+    await fireEvent.press(screen.getByTestId('nav-tab-contacts'));
+    expect(reselectCounts).toEqual({ email: 1, contacts: 1, tasks: 0 });
+    expect(renderCounts.email).toBe(1);
+    expect(renderCounts.tasks).toBe(1);
+    expect(renderCounts.settings).toBe(1);
+
+    // Switch Contacts -> Tasks: zero re-renders of inactive Email, Contacts, or Settings scenes.
+    const contactsRendersBeforeTasks = renderCounts.contacts;
+    await fireEvent.press(screen.getByTestId('nav-tab-tasks'));
+    expect(screen.getByTestId('shell-header-title').props.children).toBe('Tasks');
+    expect(renderCounts.email).toBe(1);
+    expect(renderCounts.contacts).toBe(contactsRendersBeforeTasks);
+    expect(renderCounts.settings).toBe(1);
+    expect(reselectCounts).toEqual({ email: 1, contacts: 1, tasks: 0 });
+
+    // Re-tap active Tasks tab: fires only Tasks' reselect callback.
+    await fireEvent.press(screen.getByTestId('nav-tab-tasks'));
+    expect(reselectCounts).toEqual({ email: 1, contacts: 1, tasks: 1 });
+    expect(renderCounts.email).toBe(1);
+    expect(renderCounts.contacts).toBe(contactsRendersBeforeTasks);
+    expect(renderCounts.settings).toBe(1);
+
+    // Switching to Settings updates only Settings' useIsShellRouteActive subscriber, leaving Email/Contacts/Tasks untouched.
+    const tasksRendersBeforeSettings = renderCounts.tasks;
+    await fireEvent.press(screen.getByTestId('shell-user-menu-button'));
+    await fireEvent.press(screen.getByTestId('user-menu-settings'));
+    expect(screen.getByTestId('tracked-scene-settings').props.children).toBe('active');
+    expect(renderCounts.settings).toBe(2);
+    expect(renderCounts.email).toBe(1);
+    expect(renderCounts.contacts).toBe(contactsRendersBeforeTasks);
+    expect(renderCounts.tasks).toBe(tasksRendersBeforeSettings);
+  });
+
+  it('ShellTabScene freezes unmemoized inactive children across parent re-renders and catches up on activation', async () => {
+    let emailRenders = 0;
+    let contactsRenders = 0;
+
+    function PlainEmailChild({ generation }: { readonly generation: number }) {
+      emailRenders += 1;
+      return <Text testID="plain-email">{`email:${generation}`}</Text>;
+    }
+
+    function PlainContactsChild({ generation }: { readonly generation: number }) {
+      contactsRenders += 1;
+      return <Text testID="plain-contacts">{`contacts:${generation}`}</Text>;
+    }
+
+    const renderScenes = (activeRoute: 'email' | 'contacts', generation: number) => (
+      <View>
+        <ShellTabScene isActive={activeRoute === 'email'}>
+          <PlainEmailChild generation={generation} />
+        </ShellTabScene>
+        <ShellTabScene isActive={activeRoute === 'contacts'}>
+          <PlainContactsChild generation={generation} />
+        </ShellTabScene>
+      </View>
+    );
+
+    const view = await render(renderScenes('email', 1));
+    expect(emailRenders).toBe(1);
+    expect(contactsRenders).toBe(1);
+
+    // Parent re-renders while switching to contacts (fresh JSX children passed to both scenes):
+    // Email becomes inactive and must NOT re-render; Contacts becomes active and updates.
+    await view.rerender(renderScenes('contacts', 2));
+    expect(emailRenders).toBe(1);
+    expect(contactsRenders).toBe(2);
+    expect(screen.getByTestId('plain-contacts').props.children).toBe('contacts:2');
+
+    // Another parent update while Email stays inactive -> Email still frozen at 1 render.
+    await view.rerender(renderScenes('contacts', 3));
+    expect(emailRenders).toBe(1);
+    expect(contactsRenders).toBe(3);
+
+    // Switching back to Email lets Email catch up to generation 3 while Contacts freezes at 3.
+    await view.rerender(renderScenes('email', 3));
+    expect(emailRenders).toBe(2);
+    expect(contactsRenders).toBe(3);
+    expect(screen.getByTestId('plain-email').props.children).toBe('email:3');
+  });
+});
+
+describe('TabsLayout Android performance & direct tab switching', () => {
+  const originalOS = Platform.OS;
+
+  beforeEach(() => {
+    mockRouterNavigate.mockClear();
+    mockDispatchedActions.length = 0;
+    mockCapturedTabsProps.length = 0;
+    mockTabsSceneRenderer = null;
+  });
+
+  afterEach(() => {
+    Object.defineProperty(Platform, 'OS', { configurable: true, value: originalOS });
+    jest.restoreAllMocks();
+  });
+
+  it('sets detachInactiveScreens={false} on Android only and preserves default attachment on iOS', async () => {
+    jest.spyOn(Dimensions, 'get').mockReturnValue({
+      width: 390,
+      height: 844,
+      scale: 3,
+      fontScale: 1,
+    });
+    const initialMetrics = {
+      frame: { x: 0, y: 0, width: 390, height: 844 },
+      insets: { top: 47, right: 0, bottom: 34, left: 0 },
+    };
+
+    Object.defineProperty(Platform, 'OS', { configurable: true, value: 'android' });
+    const androidView = await render(
+      <SafeAreaProvider initialMetrics={initialMetrics}>
+        <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+          <TabsLayout />
+        </ThemeProvider>
+      </SafeAreaProvider>,
+    );
+    expect(mockCapturedTabsProps.at(-1)?.detachInactiveScreens).toBe(false);
+    await androidView.unmount();
+
+    mockCapturedTabsProps.length = 0;
+    Object.defineProperty(Platform, 'OS', { configurable: true, value: 'ios' });
+    await render(
+      <SafeAreaProvider initialMetrics={initialMetrics}>
+        <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+          <TabsLayout />
+        </ThemeProvider>
+      </SafeAreaProvider>,
+    );
+    expect(mockCapturedTabsProps.at(-1)?.detachInactiveScreens).not.toBe(false);
+  });
+
+  it('stabilizes screenOptions, dispatches direct JUMP_TO tab switches without router.navigate, and freezes inactive scenes across Email -> Contacts -> Tasks', async () => {
+    Object.defineProperty(Platform, 'OS', { configurable: true, value: 'android' });
+    jest.spyOn(Dimensions, 'get').mockReturnValue({
+      width: 390,
+      height: 844,
+      scale: 3,
+      fontScale: 1,
+    });
+    const initialMetrics = {
+      frame: { x: 0, y: 0, width: 390, height: 844 },
+      insets: { top: 47, right: 0, bottom: 34, left: 0 },
+    };
+
+    const sceneRenders: Record<'email' | 'contacts' | 'tasks', number> = {
+      email: 0,
+      contacts: 0,
+      tasks: 0,
+    };
+    const sceneReselects: Record<'email' | 'contacts' | 'tasks', number> = {
+      email: 0,
+      contacts: 0,
+      tasks: 0,
+    };
+
+    function TabSceneProbe({ route }: { readonly route: 'email' | 'contacts' | 'tasks' }) {
+      sceneRenders[route] += 1;
+      useShellRouteReselect(route, () => {
+        sceneReselects[route] += 1;
+      });
+      return <Text testID={`tabs-probe-${route}`}>{route}</Text>;
+    }
+
+    mockTabsSceneRenderer = (routeName) => {
+      if (routeName === 'email' || routeName === 'contacts' || routeName === 'tasks') {
+        return <TabSceneProbe route={routeName} />;
+      }
+      return null;
+    };
+
+    const renderTree = () => (
+      <SafeAreaProvider initialMetrics={initialMetrics}>
+        <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+          <TabsLayout />
+        </ThemeProvider>
+      </SafeAreaProvider>
+    );
+
+    const view = await render(renderTree());
+    const initialScreenOptions = mockCapturedTabsProps[0]?.screenOptions;
+    expect(initialScreenOptions).toBeDefined();
+
+    // Parent re-render with unchanged theme preserves screenOptions object reference.
+    await view.rerender(renderTree());
+    expect(mockCapturedTabsProps.at(-1)?.screenOptions).toBe(initialScreenOptions);
+
+    const initialEmailRenders = sceneRenders.email;
+    const initialTasksRenders = sceneRenders.tasks;
+
+    // Bottom bar tap: Email -> Contacts uses direct JUMP_TO, never router.navigate.
+    await fireEvent.press(screen.getByTestId('nav-tab-contacts'));
+    expect(mockRouterNavigate).not.toHaveBeenCalled();
+    expect(mockDispatchedActions).toEqual([
+      { type: 'JUMP_TO', payload: { name: 'contacts' }, target: 'tabs-nav-1' },
+    ]);
+    expect(screen.getByTestId('shell-header-title').props.children).toBe('Contacts');
+    expect(sceneRenders.email).toBe(initialEmailRenders);
+    expect(sceneRenders.tasks).toBe(initialTasksRenders);
+
+    // Re-tap active Contacts tab: fires Contacts reselect only, no redundant dispatch.
+    await fireEvent.press(screen.getByTestId('nav-tab-contacts'));
+    expect(mockDispatchedActions).toHaveLength(1);
+    expect(sceneReselects).toEqual({ email: 0, contacts: 1, tasks: 0 });
+    expect(sceneRenders.email).toBe(initialEmailRenders);
+    expect(sceneRenders.tasks).toBe(initialTasksRenders);
+
+    // Switch Contacts -> Tasks: inactive Email and Contacts do not re-render.
+    const contactsRendersBeforeTasks = sceneRenders.contacts;
+    await fireEvent.press(screen.getByTestId('nav-tab-tasks'));
+    expect(mockRouterNavigate).not.toHaveBeenCalled();
+    expect(mockDispatchedActions).toEqual([
+      { type: 'JUMP_TO', payload: { name: 'contacts' }, target: 'tabs-nav-1' },
+      { type: 'JUMP_TO', payload: { name: 'tasks' }, target: 'tabs-nav-1' },
+    ]);
+    expect(screen.getByTestId('shell-header-title').props.children).toBe('Tasks');
+    expect(sceneRenders.email).toBe(initialEmailRenders);
+    expect(sceneRenders.contacts).toBe(contactsRendersBeforeTasks);
+  });
+
+  it.each([
+    { label: 'tablet Navigation Rail', width: 768, height: 1024, targetTestID: 'nav-rail-notes', route: 'notes' },
+    { label: 'sideways icon strip', width: 568, height: 320, targetTestID: 'nav-strip-drive', route: 'drive' },
+  ])(
+    'switches tabs via direct JUMP_TO dispatch without router.navigate on $label taps',
+    async ({ width, height, targetTestID, route }) => {
+      Object.defineProperty(Platform, 'OS', { configurable: true, value: 'android' });
+      jest.spyOn(Dimensions, 'get').mockReturnValue({
+        width,
+        height,
+        scale: 2,
+        fontScale: 1,
+      });
+
+      await render(
+        <SafeAreaProvider
+          initialMetrics={{
+            frame: { x: 0, y: 0, width, height },
+            insets: { top: 0, right: 0, bottom: 0, left: 0 },
+          }}
+        >
+          <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+            <TabsLayout />
+          </ThemeProvider>
+        </SafeAreaProvider>,
+      );
+
+      await fireEvent.press(screen.getByTestId(targetTestID));
+      expect(mockRouterNavigate).not.toHaveBeenCalled();
+      expect(mockDispatchedActions).toEqual([
+        { type: 'JUMP_TO', payload: { name: route }, target: 'tabs-nav-1' },
+      ]);
+    },
+  );
+});
+
+describe('Wave 1 AppShell & ShellHeader extension slots (#1085)', () => {
+  afterEach(async () => {
+    await cleanup();
+    resetLinkRouter();
+    jest.restoreAllMocks();
+  });
+
+  it('supports phone bottom-bar replacement slot on active phone route and restores BottomTabBar cleanly', async () => {
+    jest.spyOn(Dimensions, 'get').mockReturnValue({
+      width: 390,
+      height: 844,
+      scale: 3,
+      fontScale: 1,
+    });
+    const initialMetrics = {
+      frame: { x: 0, y: 0, width: 390, height: 844 },
+      insets: { top: 47, right: 0, bottom: 34, left: 0 },
+    };
+
+    function EmailReaderOverride({ reading }: { readonly reading: boolean }) {
+      const thumbBar = useMemo(
+        () =>
+          reading ? (
+            <View testID="email-reader-5-slot-bar">
+              <Text>Reply Archive Trash</Text>
+            </View>
+          ) : null,
+        [reading],
+      );
+      useShellPhoneBottomBar('email', thumbBar);
+      return <View testID="email-body" />;
+    }
+
+    const renderTree = (activeRoute: ShellRouteId, reading: boolean) => (
+      <SafeAreaProvider initialMetrics={initialMetrics}>
+        <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+          <AppShell activeRoute={activeRoute} onNavigate={jest.fn()}>
+            <EmailReaderOverride reading={reading} />
+          </AppShell>
+        </ThemeProvider>
+      </SafeAreaProvider>
+    );
+
+    const view = await render(renderTree('email', false));
+    expect(screen.getByTestId('shell-bottom-tab-bar')).toBeTruthy();
+    expect(screen.queryByTestId('shell-bottom-bar-override-slot')).toBeNull();
+
+    // Entering Email reader on phone replaces the 6-App bottom tab bar.
+    await view.rerender(renderTree('email', true));
+    expect(screen.queryByTestId('shell-bottom-tab-bar')).toBeNull();
+    expect(screen.getByTestId('shell-bottom-bar-override-slot')).toBeTruthy();
+    expect(screen.getByTestId('email-reader-5-slot-bar')).toBeTruthy();
+
+    // Another tab (Contacts) still gets the standard BottomTabBar.
+    await view.rerender(renderTree('contacts', true));
+    expect(screen.getByTestId('shell-bottom-tab-bar')).toBeTruthy();
+    expect(screen.queryByTestId('email-reader-5-slot-bar')).toBeNull();
+
+    // Returning to Email list restores BottomTabBar.
+    await view.rerender(renderTree('email', false));
+    expect(screen.getByTestId('shell-bottom-tab-bar')).toBeTruthy();
+    expect(screen.queryByTestId('shell-bottom-bar-override-slot')).toBeNull();
+  });
+
+  it('renders persistent composer Minimize bar directly above BottomTabBar and keeps it visible across tab switches', async () => {
+    jest.spyOn(Dimensions, 'get').mockReturnValue({
+      width: 390,
+      height: 844,
+      scale: 3,
+      fontScale: 1,
+    });
+    const initialMetrics = {
+      frame: { x: 0, y: 0, width: 390, height: 844 },
+      insets: { top: 47, right: 0, bottom: 34, left: 0 },
+    };
+
+    function MinimizedDraftHost({ minimized }: { readonly minimized: boolean }) {
+      const bar = useMemo(
+        () =>
+          minimized ? (
+            <View testID="composer-minimize-bar">
+              <Text>Draft: Q4 Update</Text>
+            </View>
+          ) : null,
+        [minimized],
+      );
+      useShellMinimizeBar(bar);
+      return null;
+    }
+
+    function SwitchableShell({ minimized }: { readonly minimized: boolean }) {
+      const [activeRoute, setActiveRoute] = React.useState<ShellRouteId>('email');
+      return (
+        <AppShell activeRoute={activeRoute} onNavigate={setActiveRoute}>
+          <MinimizedDraftHost minimized={minimized} />
+          <Text testID="route-indicator">{activeRoute}</Text>
+        </AppShell>
+      );
+    }
+
+    const view = await render(
+      <SafeAreaProvider initialMetrics={initialMetrics}>
+        <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+          <SwitchableShell minimized />
+        </ThemeProvider>
+      </SafeAreaProvider>,
+    );
+
+    const verticalShell = screen.getByTestId('shell-vertical-container');
+    const childTestIds = (verticalShell.children as { props?: { testID?: string } }[])
+      .map((child) => child?.props?.testID)
+      .filter((id): id is string => typeof id === 'string');
+
+    // Minimize bar sits directly above BottomTabBar in verticalShell.
+    const minimizeIdx = childTestIds.indexOf('shell-minimize-bar-slot');
+    const tabBarIdx = childTestIds.indexOf('shell-bottom-tab-bar');
+    expect(minimizeIdx).toBeGreaterThanOrEqual(0);
+    expect(tabBarIdx).toBe(minimizeIdx + 1);
+    expect(screen.getByTestId('composer-minimize-bar')).toBeTruthy();
+
+    // Switching from Email to Contacts keeps the minimized draft bar visible.
+    await fireEvent.press(screen.getByTestId('nav-tab-contacts'));
+    expect(screen.getByTestId('route-indicator').props.children).toBe('contacts');
+    expect(screen.getByTestId('composer-minimize-bar')).toBeTruthy();
+
+    // Clearing the minimized draft removes the bar cleanly.
+    await view.rerender(
+      <SafeAreaProvider initialMetrics={initialMetrics}>
+        <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+          <SwitchableShell minimized={false} />
+        </ThemeProvider>
+      </SafeAreaProvider>,
+    );
+    expect(screen.queryByTestId('shell-minimize-bar-slot')).toBeNull();
+  });
+
+  it('exposes ShellHeader search icon trigger (>=44pt) and tablet-only Cmd+K / Ctrl+K shortcut hook', async () => {
+    const searchCalls: ShellSearchTriggerContext[] = [];
+
+    function SearchRegistrar() {
+      useShellSearchTrigger((ctx) => {
+        searchCalls.push(ctx);
+      });
+      return null;
+    }
+
+    // 1. Phone: header search button fires with activeRoute; Cmd+K does NOT fire on phones.
+    jest.spyOn(Dimensions, 'get').mockReturnValue({
+      width: 390,
+      height: 844,
+      scale: 3,
+      fontScale: 1,
+    });
+    const phoneView = await render(
+      <SafeAreaProvider
+        initialMetrics={{
+          frame: { x: 0, y: 0, width: 390, height: 844 },
+          insets: { top: 47, right: 0, bottom: 34, left: 0 },
+        }}
+      >
+        <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+          <AppShell activeRoute="email" onNavigate={jest.fn()}>
+            <SearchRegistrar />
+          </AppShell>
+        </ThemeProvider>
+      </SafeAreaProvider>,
+    );
+
+    const phoneSearchBtn = screen.getByTestId('shell-header-search-button');
+    expect(phoneSearchBtn.props.accessibilityRole).toBe('button');
+    expect(phoneSearchBtn.props.accessibilityLabel).toBe('Search');
+    const phoneBtnStyle = StyleSheet.flatten(phoneSearchBtn.props.style);
+    expect(phoneBtnStyle.minHeight).toBeGreaterThanOrEqual(44);
+    expect(phoneBtnStyle.minWidth).toBeGreaterThanOrEqual(44);
+
+    await fireEvent.press(phoneSearchBtn);
+    expect(searchCalls).toEqual([{ activeRoute: 'email', source: 'header-button' }]);
+
+    let phoneShortcutHandled = false;
+    await act(async () => {
+      phoneShortcutHandled = dispatchHardwareKeyShortcut({ key: 'k', metaKey: true });
+    });
+    expect(phoneShortcutHandled).toBe(false);
+    expect(searchCalls).toHaveLength(1);
+    await phoneView.unmount();
+
+    // 2. Tablet: both header search button and Cmd+K / Ctrl+K fire with activeRoute.
+    jest.restoreAllMocks();
+    searchCalls.length = 0;
+    jest.spyOn(Dimensions, 'get').mockReturnValue({
+      width: 1024,
+      height: 768,
+      scale: 2,
+      fontScale: 1,
+    });
+    await render(
+      <SafeAreaProvider
+        initialMetrics={{
+          frame: { x: 0, y: 0, width: 1024, height: 768 },
+          insets: { top: 24, right: 0, bottom: 0, left: 0 },
+        }}
+      >
+        <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+          <AppShell activeRoute="contacts" onNavigate={jest.fn()}>
+            <SearchRegistrar />
+          </AppShell>
+        </ThemeProvider>
+      </SafeAreaProvider>,
+    );
+
+    const preventDefault = jest.fn();
+    let tabletShortcutHandled = false;
+    await act(async () => {
+      tabletShortcutHandled = dispatchHardwareKeyShortcut({
+        key: 'k',
+        metaKey: true,
+        preventDefault,
+      });
+    });
+    expect(tabletShortcutHandled).toBe(true);
+    expect(preventDefault).toHaveBeenCalledTimes(1);
+    expect(searchCalls).toEqual([{ activeRoute: 'contacts', source: 'keyboard-shortcut' }]);
+
+    // Ctrl+K on Android tablets also works.
+    await act(async () => {
+      dispatchHardwareKeyShortcut({ key: 'K', ctrlKey: true });
+    });
+    expect(searchCalls).toEqual([
+      { activeRoute: 'contacts', source: 'keyboard-shortcut' },
+      { activeRoute: 'contacts', source: 'keyboard-shortcut' },
+    ]);
+  });
+
+  it('preserves #1082 inactive-tab render-count guarantees while shell slots update and overlays open/close', async () => {
+    jest.spyOn(Dimensions, 'get').mockReturnValue({
+      width: 390,
+      height: 844,
+      scale: 3,
+      fontScale: 1,
+    });
+    const initialMetrics = {
+      frame: { x: 0, y: 0, width: 390, height: 844 },
+      insets: { top: 47, right: 0, bottom: 34, left: 0 },
+    };
+
+    const renderCounts = { email: 0, contacts: 0, tasks: 0 };
+
+    const TrackedScene = React.memo(function TrackedScene({
+      route,
+    }: {
+      readonly route: 'email' | 'contacts' | 'tasks';
+    }) {
+      renderCounts[route] += 1;
+      useShellSearchTrigger(() => undefined);
+      return <Text testID={`slot-perf-scene-${route}`}>{route}</Text>;
+    });
+
+    function SlotPerfHarness() {
+      const [activeRoute, setActiveRoute] = React.useState<ShellRouteId>('email');
+      const [showMinimize, setShowMinimize] = React.useState(false);
+      const [showBottomOverride, setShowBottomOverride] = React.useState(false);
+
+      const minimizeBar = useMemo(
+        () => (showMinimize ? <Text testID="perf-min-bar">Minimized</Text> : null),
+        [showMinimize],
+      );
+      const bottomOverride = useMemo(
+        () => (showBottomOverride ? <Text testID="perf-bottom-bar">Reader Bar</Text> : null),
+        [showBottomOverride],
+      );
+
+      return (
+        <View style={{ flex: 1 }}>
+          <Pressable
+            testID="toggle-perf-minimize"
+            onPress={() => setShowMinimize((p) => !p)}
+          />
+          <Pressable
+            testID="toggle-perf-override"
+            onPress={() => setShowBottomOverride((p) => !p)}
+          />
+          <AppShell activeRoute={activeRoute} onNavigate={setActiveRoute}>
+            <SlotMutator minimizeBar={minimizeBar} bottomOverride={bottomOverride} />
+            <View style={{ flex: 1, display: activeRoute === 'email' ? 'flex' : 'none' }}>
+              <ShellTabScene isActive={activeRoute === 'email'}>
+                <TrackedScene route="email" />
+              </ShellTabScene>
+            </View>
+            <View style={{ flex: 1, display: activeRoute === 'contacts' ? 'flex' : 'none' }}>
+              <ShellTabScene isActive={activeRoute === 'contacts'}>
+                <TrackedScene route="contacts" />
+              </ShellTabScene>
+            </View>
+            <View style={{ flex: 1, display: activeRoute === 'tasks' ? 'flex' : 'none' }}>
+              <ShellTabScene isActive={activeRoute === 'tasks'}>
+                <TrackedScene route="tasks" />
+              </ShellTabScene>
+            </View>
+          </AppShell>
+        </View>
+      );
+    }
+
+    function SlotMutator({
+      minimizeBar,
+      bottomOverride,
+    }: {
+      readonly minimizeBar: React.ReactNode;
+      readonly bottomOverride: React.ReactNode;
+    }) {
+      useShellMinimizeBar(minimizeBar);
+      useShellPhoneBottomBar('email', bottomOverride);
+      return null;
+    }
+
+    await render(
+      <SafeAreaProvider initialMetrics={initialMetrics}>
+        <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+          <SlotPerfHarness />
+        </ThemeProvider>
+      </SafeAreaProvider>,
+    );
+
+    expect(renderCounts).toEqual({ email: 1, contacts: 1, tasks: 1 });
+
+    // Toggling minimize bar & phone bottom-bar override must NOT re-render inactive Contacts or Tasks.
+    await fireEvent.press(screen.getByTestId('toggle-perf-minimize'));
+    expect(screen.getByTestId('perf-min-bar')).toBeTruthy();
+    expect(renderCounts.contacts).toBe(1);
+    expect(renderCounts.tasks).toBe(1);
+
+    await fireEvent.press(screen.getByTestId('toggle-perf-override'));
+    expect(screen.getByTestId('perf-bottom-bar')).toBeTruthy();
+    expect(renderCounts.contacts).toBe(1);
+    expect(renderCounts.tasks).toBe(1);
+
+    // Clear override so BottomTabBar is visible again and switch Email -> Contacts -> Tasks.
+    await fireEvent.press(screen.getByTestId('toggle-perf-override'));
+    const emailRendersBeforeSwitch = renderCounts.email;
+
+    await fireEvent.press(screen.getByTestId('nav-tab-contacts'));
+    expect(renderCounts.email).toBe(emailRendersBeforeSwitch);
+    expect(renderCounts.tasks).toBe(1);
+
+    const contactsRendersBeforeTasks = renderCounts.contacts;
+    await fireEvent.press(screen.getByTestId('nav-tab-tasks'));
+    expect(renderCounts.email).toBe(emailRendersBeforeSwitch);
+    expect(renderCounts.contacts).toBe(contactsRendersBeforeTasks);
+
+    // Opening and closing an overlay link via AppShell's OverlayDetailHost causes zero tab re-renders.
+    const tasksRendersBeforeOverlay = renderCounts.tasks;
+    await act(async () => {
+      openInAppLink('/contacts/cnt_55', { label: 'Overlay Person' });
+    });
+    expect(screen.getByTestId('overlay-detail-host')).toBeTruthy();
+    await act(async () => {
+      popOverlayDetail();
+    });
+    expect(screen.queryByTestId('overlay-detail-host')).toBeNull();
+    expect(renderCounts).toEqual({
+      email: emailRendersBeforeSwitch,
+      contacts: contactsRendersBeforeTasks,
+      tasks: tasksRendersBeforeOverlay,
+    });
+  });
 });

@@ -1,7 +1,10 @@
 export {
+  CAPABILITY_MIN_SERVER_VERSION,
   MOBILE_CAPABILITIES,
   createCapabilityGate,
   createCapabilitySet,
+  formatCapabilityGateMessage,
+  getCapabilityMinServerVersion,
   hasAllCapabilities,
   hasAnyCapability,
   hasCapability,

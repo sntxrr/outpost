@@ -7,7 +7,8 @@ import { MOBILE_PROTOCOL_HEADER, normalizeInstanceUrl, parseAppTooOld } from '..
 import { createSystemSyncClock, type SyncClock, type SyncTimerHandle } from './types';
 
 export const DEFAULT_SSE_MAX_BUFFER_SIZE = 64 * 1024;
-export const DEFAULT_SSE_OPEN_TIMEOUT_MS = 8_000;
+/** Exceeds the server's 25s ping interval so older servers without an initial comment still open on iOS URLSession. */
+export const DEFAULT_SSE_OPEN_TIMEOUT_MS = 30_000;
 /** Outpost server emits `: ping` keepalives every 25s; 35s silence flags a dead VPN/TCP socket. */
 export const DEFAULT_SSE_HEARTBEAT_TIMEOUT_MS = 35_000;
 

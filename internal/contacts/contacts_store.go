@@ -16,11 +16,13 @@ import (
 	wsync "github.com/tumbleweedlabs/outpost/internal/sync"
 )
 
-// ContactSummary is one projected Contact item returned by Address Book listings.
+// ContactSummary is one projected Contact item returned by Address Book and
+// unified Workspace Contact listings.
 type ContactSummary struct {
-	ID       string
-	ETag     string
-	PhotoURL string
+	ID            string
+	AddressBookID string
+	ETag          string
+	PhotoURL      string
 	Fields
 	Email    string
 	Phone    string
@@ -28,7 +30,8 @@ type ContactSummary struct {
 }
 
 // ListContactsParams configures cursor-paginated Contact listing for an
-// Address Book.
+// Address Book or across all Address Books in a Workspace (when AddressBookID
+// is empty).
 type ListContactsParams struct {
 	AddressBookID string
 	GroupID       string
@@ -141,24 +144,24 @@ func (s *Service) ListContacts(ctx context.Context, workspaceID string, params L
 	}
 	items := make([]ContactSummary, 0, limit+1)
 	err = s.store.ReadTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
-		if err := CheckAddressBookTx(ctx, q, workspaceID, params.AddressBookID); err != nil {
-			return err
-		}
-		if params.GroupID != "" {
-			_, err := q.CheckContactGroupInBook(ctx, sqlcgen.CheckContactGroupInBookParams{
-				WorkspaceID:   workspaceID,
-				AddressBookID: params.AddressBookID,
-				ID:            params.GroupID,
-			})
-			if errors.Is(err, sql.ErrNoRows) {
-				return httpx.NewProblem(404, "not_found", "Contact Group not found")
-			}
-			if err != nil {
+		bookID := params.AddressBookID
+		if bookID != "" {
+			if err := CheckAddressBookTx(ctx, q, workspaceID, bookID); err != nil {
 				return err
 			}
 		}
-		appendSummary := func(contactID string, version int64, firstName, lastName, organization, cardHeader string, photoVersion int64, firstKey, lastKey string) error {
-			item, err := contactListSummaryTx(ctx, q, workspaceID, contactID, version, firstName, lastName, organization, cardHeader, photoVersion, [2]string{firstKey, lastKey})
+		if params.GroupID != "" {
+			group, err := GetContactGroupTx(ctx, q, workspaceID, params.GroupID)
+			if err != nil {
+				return err
+			}
+			if bookID != "" && bookID != group.AddressBookID {
+				return httpx.NewProblem(404, "not_found", "Contact Group not found")
+			}
+			bookID = group.AddressBookID
+		}
+		appendSummary := func(contactID, addressBookID string, version int64, firstName, lastName, organization, cardHeader string, photoVersion int64, firstKey, lastKey string) error {
+			item, err := contactListSummaryTx(ctx, q, workspaceID, contactID, addressBookID, version, firstName, lastName, organization, cardHeader, photoVersion, [2]string{firstKey, lastKey})
 			if err != nil {
 				return err
 			}
@@ -166,11 +169,112 @@ func (s *Service) ListContacts(ctx context.Context, workspaceID string, params L
 			return nil
 		}
 		pageLimit := int64(limit + 1)
+		if bookID == "" {
+			switch {
+			case sortMode == "last" && direction == "before":
+				rows, err := q.ListWorkspaceContactsLastNameBefore(ctx, sqlcgen.ListWorkspaceContactsLastNameBeforeParams{
+					WorkspaceID: workspaceID,
+					FirstCursor: names[0],
+					LastCursor:  names[1],
+					IDCursor:    cursor.ID,
+					PageLimit:   pageLimit,
+				})
+				if err != nil {
+					return err
+				}
+				for _, r := range rows {
+					if err := appendSummary(r.ID, r.AddressBookID, r.Version, r.FirstName, r.LastName, r.Organization, r.CardHeader, r.PhotoVersion, r.FirstKey, r.LastKey); err != nil {
+						return err
+					}
+				}
+			case sortMode == "last" && inclusiveAfter:
+				rows, err := q.ListWorkspaceContactsLastNameFrom(ctx, sqlcgen.ListWorkspaceContactsLastNameFromParams{
+					WorkspaceID: workspaceID,
+					FirstCursor: names[0],
+					LastCursor:  names[1],
+					IDCursor:    cursor.ID,
+					PageLimit:   pageLimit,
+				})
+				if err != nil {
+					return err
+				}
+				for _, r := range rows {
+					if err := appendSummary(r.ID, r.AddressBookID, r.Version, r.FirstName, r.LastName, r.Organization, r.CardHeader, r.PhotoVersion, r.FirstKey, r.LastKey); err != nil {
+						return err
+					}
+				}
+			case sortMode == "last":
+				rows, err := q.ListWorkspaceContactsLastName(ctx, sqlcgen.ListWorkspaceContactsLastNameParams{
+					WorkspaceID: workspaceID,
+					FirstCursor: names[0],
+					LastCursor:  names[1],
+					IDCursor:    cursor.ID,
+					PageLimit:   pageLimit,
+				})
+				if err != nil {
+					return err
+				}
+				for _, r := range rows {
+					if err := appendSummary(r.ID, r.AddressBookID, r.Version, r.FirstName, r.LastName, r.Organization, r.CardHeader, r.PhotoVersion, r.FirstKey, r.LastKey); err != nil {
+						return err
+					}
+				}
+			case direction == "before":
+				rows, err := q.ListWorkspaceContactsFirstNameBefore(ctx, sqlcgen.ListWorkspaceContactsFirstNameBeforeParams{
+					WorkspaceID: workspaceID,
+					FirstCursor: names[0],
+					LastCursor:  names[1],
+					IDCursor:    cursor.ID,
+					PageLimit:   pageLimit,
+				})
+				if err != nil {
+					return err
+				}
+				for _, r := range rows {
+					if err := appendSummary(r.ID, r.AddressBookID, r.Version, r.FirstName, r.LastName, r.Organization, r.CardHeader, r.PhotoVersion, r.FirstKey, r.LastKey); err != nil {
+						return err
+					}
+				}
+			case inclusiveAfter:
+				rows, err := q.ListWorkspaceContactsFirstNameFrom(ctx, sqlcgen.ListWorkspaceContactsFirstNameFromParams{
+					WorkspaceID: workspaceID,
+					FirstCursor: names[0],
+					LastCursor:  names[1],
+					IDCursor:    cursor.ID,
+					PageLimit:   pageLimit,
+				})
+				if err != nil {
+					return err
+				}
+				for _, r := range rows {
+					if err := appendSummary(r.ID, r.AddressBookID, r.Version, r.FirstName, r.LastName, r.Organization, r.CardHeader, r.PhotoVersion, r.FirstKey, r.LastKey); err != nil {
+						return err
+					}
+				}
+			default:
+				rows, err := q.ListWorkspaceContactsFirstName(ctx, sqlcgen.ListWorkspaceContactsFirstNameParams{
+					WorkspaceID: workspaceID,
+					FirstCursor: names[0],
+					LastCursor:  names[1],
+					IDCursor:    cursor.ID,
+					PageLimit:   pageLimit,
+				})
+				if err != nil {
+					return err
+				}
+				for _, r := range rows {
+					if err := appendSummary(r.ID, r.AddressBookID, r.Version, r.FirstName, r.LastName, r.Organization, r.CardHeader, r.PhotoVersion, r.FirstKey, r.LastKey); err != nil {
+						return err
+					}
+				}
+			}
+			return nil
+		}
 		switch {
 		case sortMode == "last" && direction == "before":
 			rows, err := q.ListContactsLastNameBefore(ctx, sqlcgen.ListContactsLastNameBeforeParams{
 				WorkspaceID:   workspaceID,
-				AddressBookID: params.AddressBookID,
+				AddressBookID: bookID,
 				GroupID:       params.GroupID,
 				FirstCursor:   names[0],
 				LastCursor:    names[1],
@@ -181,14 +285,14 @@ func (s *Service) ListContacts(ctx context.Context, workspaceID string, params L
 				return err
 			}
 			for _, r := range rows {
-				if err := appendSummary(r.ID, r.Version, r.FirstName, r.LastName, r.Organization, r.CardHeader, r.PhotoVersion, r.FirstKey, r.LastKey); err != nil {
+				if err := appendSummary(r.ID, r.AddressBookID, r.Version, r.FirstName, r.LastName, r.Organization, r.CardHeader, r.PhotoVersion, r.FirstKey, r.LastKey); err != nil {
 					return err
 				}
 			}
 		case sortMode == "last" && inclusiveAfter:
 			rows, err := q.ListContactsLastNameFrom(ctx, sqlcgen.ListContactsLastNameFromParams{
 				WorkspaceID:   workspaceID,
-				AddressBookID: params.AddressBookID,
+				AddressBookID: bookID,
 				GroupID:       params.GroupID,
 				FirstCursor:   names[0],
 				LastCursor:    names[1],
@@ -199,14 +303,14 @@ func (s *Service) ListContacts(ctx context.Context, workspaceID string, params L
 				return err
 			}
 			for _, r := range rows {
-				if err := appendSummary(r.ID, r.Version, r.FirstName, r.LastName, r.Organization, r.CardHeader, r.PhotoVersion, r.FirstKey, r.LastKey); err != nil {
+				if err := appendSummary(r.ID, r.AddressBookID, r.Version, r.FirstName, r.LastName, r.Organization, r.CardHeader, r.PhotoVersion, r.FirstKey, r.LastKey); err != nil {
 					return err
 				}
 			}
 		case sortMode == "last":
 			rows, err := q.ListContactsLastName(ctx, sqlcgen.ListContactsLastNameParams{
 				WorkspaceID:   workspaceID,
-				AddressBookID: params.AddressBookID,
+				AddressBookID: bookID,
 				GroupID:       params.GroupID,
 				FirstCursor:   names[0],
 				LastCursor:    names[1],
@@ -217,14 +321,14 @@ func (s *Service) ListContacts(ctx context.Context, workspaceID string, params L
 				return err
 			}
 			for _, r := range rows {
-				if err := appendSummary(r.ID, r.Version, r.FirstName, r.LastName, r.Organization, r.CardHeader, r.PhotoVersion, r.FirstKey, r.LastKey); err != nil {
+				if err := appendSummary(r.ID, r.AddressBookID, r.Version, r.FirstName, r.LastName, r.Organization, r.CardHeader, r.PhotoVersion, r.FirstKey, r.LastKey); err != nil {
 					return err
 				}
 			}
 		case direction == "before":
 			rows, err := q.ListContactsFirstNameBefore(ctx, sqlcgen.ListContactsFirstNameBeforeParams{
 				WorkspaceID:   workspaceID,
-				AddressBookID: params.AddressBookID,
+				AddressBookID: bookID,
 				GroupID:       params.GroupID,
 				FirstCursor:   names[0],
 				LastCursor:    names[1],
@@ -235,14 +339,14 @@ func (s *Service) ListContacts(ctx context.Context, workspaceID string, params L
 				return err
 			}
 			for _, r := range rows {
-				if err := appendSummary(r.ID, r.Version, r.FirstName, r.LastName, r.Organization, r.CardHeader, r.PhotoVersion, r.FirstKey, r.LastKey); err != nil {
+				if err := appendSummary(r.ID, r.AddressBookID, r.Version, r.FirstName, r.LastName, r.Organization, r.CardHeader, r.PhotoVersion, r.FirstKey, r.LastKey); err != nil {
 					return err
 				}
 			}
 		case inclusiveAfter:
 			rows, err := q.ListContactsFirstNameFrom(ctx, sqlcgen.ListContactsFirstNameFromParams{
 				WorkspaceID:   workspaceID,
-				AddressBookID: params.AddressBookID,
+				AddressBookID: bookID,
 				GroupID:       params.GroupID,
 				FirstCursor:   names[0],
 				LastCursor:    names[1],
@@ -253,14 +357,14 @@ func (s *Service) ListContacts(ctx context.Context, workspaceID string, params L
 				return err
 			}
 			for _, r := range rows {
-				if err := appendSummary(r.ID, r.Version, r.FirstName, r.LastName, r.Organization, r.CardHeader, r.PhotoVersion, r.FirstKey, r.LastKey); err != nil {
+				if err := appendSummary(r.ID, r.AddressBookID, r.Version, r.FirstName, r.LastName, r.Organization, r.CardHeader, r.PhotoVersion, r.FirstKey, r.LastKey); err != nil {
 					return err
 				}
 			}
 		default:
 			rows, err := q.ListContactsFirstName(ctx, sqlcgen.ListContactsFirstNameParams{
 				WorkspaceID:   workspaceID,
-				AddressBookID: params.AddressBookID,
+				AddressBookID: bookID,
 				GroupID:       params.GroupID,
 				FirstCursor:   names[0],
 				LastCursor:    names[1],
@@ -271,7 +375,7 @@ func (s *Service) ListContacts(ctx context.Context, workspaceID string, params L
 				return err
 			}
 			for _, r := range rows {
-				if err := appendSummary(r.ID, r.Version, r.FirstName, r.LastName, r.Organization, r.CardHeader, r.PhotoVersion, r.FirstKey, r.LastKey); err != nil {
+				if err := appendSummary(r.ID, r.AddressBookID, r.Version, r.FirstName, r.LastName, r.Organization, r.CardHeader, r.PhotoVersion, r.FirstKey, r.LastKey); err != nil {
 					return err
 				}
 			}
@@ -294,7 +398,7 @@ func (s *Service) ListContacts(ctx context.Context, workspaceID string, params L
 	return page, nil
 }
 
-func contactListSummaryTx(ctx context.Context, q *sqlcgen.Queries, workspaceID, contactID string, version int64, firstName, lastName, organization, cardHeader string, photoVersion int64, sortKeys [2]string) (ContactSummary, error) {
+func contactListSummaryTx(ctx context.Context, q *sqlcgen.Queries, workspaceID, contactID, addressBookID string, version int64, firstName, lastName, organization, cardHeader string, photoVersion int64, sortKeys [2]string) (ContactSummary, error) {
 	line := ReadListLine(cardHeader)
 	// A portable vCard can put an embedded PHOTO before FN. Only load the
 	// rest of a card when its header was truncated before what the list
@@ -307,9 +411,10 @@ func contactListSummaryTx(ctx context.Context, q *sqlcgen.Queries, workspaceID, 
 		line = ReadListLine(row.Card)
 	}
 	return ContactSummary{
-		ID:       contactID,
-		ETag:     ContactETag(contactID, version),
-		PhotoURL: PhotoURL(contactID, photoVersion),
+		ID:            contactID,
+		AddressBookID: addressBookID,
+		ETag:          ContactETag(contactID, version),
+		PhotoURL:      PhotoURL(contactID, photoVersion),
 		Fields: Fields{
 			FirstName:    firstName,
 			LastName:     lastName,

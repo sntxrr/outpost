@@ -1,444 +1,1349 @@
-import { Inbox, Mail, Undo2, X } from 'lucide-react-native';
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
-
-import { usePullToRefresh } from '@/core';
+import type { OutpostApiClient } from '@outpost/api-client';
 import {
-  ShellHeaderPicker,
-  useOptionalShell,
+  QueryClient,
+  QueryClientContext,
+  QueryClientProvider,
+  useInfiniteQuery,
+  useQuery,
+  type InfiniteData,
+} from '@tanstack/react-query';
+import * as WebBrowser from 'expo-web-browser';
+import { Mail } from 'lucide-react-native';
+import React, {
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useState,
+  useSyncExternalStore,
+} from 'react';
+import {
+  Linking,
+  StyleSheet,
+  Text,
+  View,
+} from 'react-native';
+
+import { calendarDateTimePrefsFromServer } from '@/calendar-primitives';
+import {
+  useOptionalCoreRuntime,
+  useOptionalMobileRuntime,
+  usePullToRefresh,
+} from '@/core';
+import {
+  AppDrawer,
+  AppDrawerTitleTrigger,
+  ShellHeaderNewButton,
+  openComposer,
+  resolveAppDrawerMode,
+  useOpenInAppTarget,
   useShellHeaderSlot,
-  type ShellHeaderPickerOption,
+  useShellRouteReselect,
   type ShellHeaderSlotConfig,
 } from '@/navigation';
-import { TwoPaneLayout } from '@/surfaces';
+import { useResponsiveLayout } from '@/layout';
 import {
-  syntheticMailThreads,
-  syntheticUser,
-  type SyntheticMailMessage,
-  type SyntheticMailThread,
-} from '@/synthetic';
+  MAIL_PENDING_ACTIONS,
+  confirmExpiredQueuedSend,
+  confirmForegroundCalendarInviteSend,
+  type PendingChangesEngine,
+  type PendingChangesSnapshot,
+} from '@/queue';
+import { recordRecentOpenedItem, type CacheStore } from '@/storage';
+import { TwoPaneLayout } from '@/surfaces';
 import { useTheme } from '@/theme';
 
-import { EmailFilterBar } from './EmailFilterBar';
-import { EmailThreadView } from './EmailThreadView';
-import { useMailPreferences } from './mail-preferences';
-import { SwipeableEmailRow } from './SwipeableEmailRow';
+import { APPEARANCE_PREFERENCES_QUERY_KEY } from '../settings/appearance-sync';
 import {
-  EMAIL_FILTER_OPTIONS,
-  getEmailFilterCounts,
-  matchesEmailFilter,
-  type ArchivedUndoState,
-  type EmailMailboxFilter,
-} from './types';
+  DEFAULT_SYNCED_MAIL_PREFERENCES,
+  normalizeServerMailPreferences,
+} from '../settings/mail-settings-service';
+import { EmailDrawerContent } from './EmailDrawerContent';
+import { EmailListPane } from './EmailListPane';
+import {
+  EmailThreadView,
+  registerEmailOverlayDetailRenderers,
+} from './EmailThreadView';
+import { useMailPreferences } from './mail-preferences';
+import {
+  applyMailViewManualOverride,
+  createCustomMailFolder,
+  defaultMailSelection,
+  deleteCustomMailFolder,
+  emptyTrashOrSpamFolder,
+  executeMailTriageAction,
+  extractWaitingToSendItems,
+  fetchMailListPage,
+  lookupMailSenderPhotosBatch,
+  MAIL_QUERY_KEYS,
+  renameCustomMailFolder,
+  resolveFolderRole,
+  selectionTitle,
+  serializeMailSelection,
+  type EmailListItem,
+  type MailBadgeMode,
+  type MailListPageResult,
+  type MailListSort,
+  type MailSelection,
+  type MailTriageActionKind,
+  type ResolvedSwipeAction,
+  type WaitingToSendItemSummary,
+} from './mail-queries';
 
-export interface EmailScreenProps {
-  readonly initialThreads?: readonly SyntheticMailThread[];
+const EMPTY_QUEUE_SNAPSHOT: PendingChangesSnapshot = {
+  engineState: 'idle',
+  items: [],
+  counts: {
+    total: 0,
+    pending: 0,
+    inFlight: 0,
+    waitingRetry: 0,
+    failed: 0,
+    conflict: 0,
+    waitingUser: 0,
+    stuck: 0,
+  },
+  inFlightCount: 0,
+  nextRetryAt: null,
+  lastDrainAt: null,
+  appTooOldDetails: null,
+};
+
+async function defaultOpenWebBrowser(url: string): Promise<void> {
+  try {
+    await WebBrowser.openBrowserAsync(url);
+  } catch {
+    await Linking.openURL(url);
+  }
 }
 
-/**
- * Outpost Mobile Wave 0 Email prototype screen:
- * - Mailbox filter chips (Inbox, Unread, Starred, Drafts, Archive) with live counts
- * - Tactile horizontal swipe rows (Read/Unread & Archive) + Undo banner
- * - Responsive 2-pane reader on tablets (>= 800pt) and single-pane drill-in on phones
- */
-export function EmailScreen({ initialThreads = syntheticMailThreads }: EmailScreenProps) {
-  const shell = useOptionalShell();
-  const { theme, effectiveSurface } = useTheme();
-  const { colors, radii, spacing, surfaceMetrics, typography } = theme;
+export interface EmailScreenProps {
+  /** Optional explicit API client (defaults to `useOptionalCoreRuntime()?.apiClient`). */
+  readonly apiClient?: OutpostApiClient | null;
+  /** Optional explicit Pending Changes engine (defaults to `useOptionalMobileRuntime()?.queueEngine`). */
+  readonly queueEngine?: PendingChangesEngine | null;
+  /** Optional explicit cache store for FTS5 hydration (defaults to `useOptionalMobileRuntime()?.storage?.cache`). */
+  readonly cacheStore?: CacheStore | null;
+  /** Optional explicit QueryClient (defaults to enclosing `QueryClientProvider`). */
+  readonly queryClient?: QueryClient;
+  /** Optional explicit offline override (defaults to `useOptionalCoreRuntime()?.reachability`). */
+  readonly isOffline?: boolean;
+  /** Optional explicit Instance URL for web reconnect handoff. */
+  readonly instanceUrl?: string | null;
+  /** Optional custom web browser opener for reconnect links. */
+  readonly openWebBrowser?: (url: string) => Promise<void>;
+  /** Optional detail pane renderer seam used by #1092 Mail Reader. */
+  readonly renderDetailPane?: (item: EmailListItem) => React.ReactNode;
+  /** Optional clock override for deterministic tests. */
+  readonly now?: Date;
+}
 
-  const [threads, setThreads] = useState<readonly SyntheticMailThread[]>(initialThreads);
-  const [filter, setFilter] = useState<EmailMailboxFilter>('inbox');
-  const { showAvatars } = useMailPreferences();
-  const [selectedId, setSelectedId] = useState<string>(initialThreads[0]?.id ?? '');
+interface OptimisticRowPatch {
+  readonly isRead?: boolean;
+  readonly isPinned?: boolean;
+  readonly isFlagged?: boolean;
+}
+
+function EmailScreenInner({
+  apiClient: explicitApiClient,
+  queueEngine: explicitQueueEngine,
+  cacheStore: explicitCacheStore,
+  queryClient,
+  isOffline: explicitIsOffline,
+  instanceUrl: explicitInstanceUrl,
+  openWebBrowser = defaultOpenWebBrowser,
+  renderDetailPane,
+  now,
+}: EmailScreenProps & { readonly queryClient: QueryClient }) {
+  const coreRuntime = useOptionalCoreRuntime();
+  const mobileRuntime = useOptionalMobileRuntime();
+  const layout = useResponsiveLayout();
+  const { theme } = useTheme();
+  const { colors, spacing, typography } = theme;
+
+  const apiClient =
+    explicitApiClient !== undefined ? explicitApiClient : (coreRuntime?.apiClient ?? null);
+  const queueEngine =
+    explicitQueueEngine !== undefined
+      ? explicitQueueEngine
+      : (mobileRuntime?.queueEngine ?? null);
+  const cacheStore =
+    explicitCacheStore !== undefined
+      ? explicitCacheStore
+      : (mobileRuntime?.storage?.cache ?? null);
+  const isOffline =
+    explicitIsOffline !== undefined
+      ? explicitIsOffline
+      : coreRuntime?.reachability.status === 'offline';
+
+  const authState = coreRuntime?.authSession.state;
+  const instanceUrl =
+    explicitInstanceUrl !== undefined
+      ? explicitInstanceUrl
+      : authState?.status === 'signed_in' || authState?.status === 'app_too_old'
+        ? authState.instanceUrl
+        : null;
+
+  const { rowDensity, showAvatars } = useMailPreferences();
+
+  const drawerMode = resolveAppDrawerMode(layout.windowWidth, layout.isPhone);
+  const [drawerOpen, setDrawerOpen] = useState<boolean>(() => drawerMode === 'persistent');
+  const [pickedSelection, setPickedSelection] = useState<MailSelection | null>(null);
+  const [sort] = useState<MailListSort>('default');
+  const [selectedItemId, setSelectedItemId] = useState<string | null>(null);
+  const [explicitDetailTarget, setExplicitDetailTarget] = useState<{
+    readonly id: string;
+    readonly mode: 'grouped' | 'flat';
+    readonly threadId?: string;
+    readonly messageId?: string;
+  } | null>(null);
   const [detailOpen, setDetailOpen] = useState(false);
-  const [openSwipeId, setOpenSwipeId] = useState<string | null>(null);
-  const [undoBanner, setUndoBanner] = useState<ArchivedUndoState | null>(null);
+  const [scopedOptimisticRemoved, setScopedOptimisticRemoved] = useState<{
+    readonly scopeKey: string;
+    readonly ids: ReadonlySet<string>;
+  }>(() => ({ scopeKey: '', ids: new Set() }));
+  const [scopedOptimisticPatches, setScopedOptimisticPatches] = useState<{
+    readonly scopeKey: string;
+    readonly patches: Readonly<Record<string, OptimisticRowPatch>>;
+  }>(() => ({ scopeKey: '', patches: {} }));
+  const [scopedSelectedIds, setScopedSelectedIds] = useState<{
+    readonly scopeKey: string;
+    readonly ids: ReadonlySet<string>;
+  }>(() => ({ scopeKey: '', ids: new Set() }));
+  const [statusBanner, setStatusBanner] = useState<string | null>(null);
 
-  const lastReselectRef = useRef(shell?.reselectCount ?? 0);
+  const handleReselect = useCallback(() => {
+    setDetailOpen(false);
+    setScopedSelectedIds({ scopeKey: '', ids: new Set() });
+  }, []);
+  useShellRouteReselect('email', handleReselect);
+
+  // Register unified EmailThreadView with #1085 OverlayDetailHost for in-app mail links
   useEffect(() => {
-    if (
-      shell &&
-      shell.reselectRoute === 'email' &&
-      shell.reselectCount !== lastReselectRef.current
-    ) {
-      lastReselectRef.current = shell.reselectCount;
-      setDetailOpen(false);
+    const unregisterOverlay = registerEmailOverlayDetailRenderers({
+      apiClient,
+      queueEngine,
+      cacheStore,
+      instanceUrl,
+      isOffline,
+    });
+    return () => {
+      unregisterOverlay();
+    };
+  }, [apiClient, cacheStore, instanceUrl, isOffline, queueEngine]);
+
+  // Consume both live and buffered "Open in Email" target promotions
+  useOpenInAppTarget('email', (target) => {
+    if (target.kind === 'email-thread') {
+      setSelectedItemId(target.id);
+      setExplicitDetailTarget({ id: target.id, mode: 'grouped', threadId: target.id });
+      setDetailOpen(true);
+    } else if (target.kind === 'email-message') {
+      setSelectedItemId(target.id);
+      setExplicitDetailTarget({ id: target.id, mode: 'flat', messageId: target.id });
+      setDetailOpen(true);
     }
-  }, [shell]);
+  });
 
-  const counts = useMemo(() => getEmailFilterCounts(threads), [threads]);
-
-  const visibleThreads = useMemo(
-    () => threads.filter((thread) => matchesEmailFilter(thread, filter)),
-    [threads, filter],
+  // Subscribe to PendingChangesEngine for local "Waiting to send" items
+  const subscribeQueue = useCallback(
+    (listener: () => void) => (queueEngine ? queueEngine.subscribe(listener) : () => undefined),
+    [queueEngine],
+  );
+  const getQueueSnapshot = useCallback(
+    () => (queueEngine ? queueEngine.getSnapshot() : EMPTY_QUEUE_SNAPSHOT),
+    [queueEngine],
+  );
+  const queueSnapshot = useSyncExternalStore(
+    subscribeQueue,
+    getQueueSnapshot,
+    getQueueSnapshot,
+  );
+  const waitingToSendItems = useMemo(
+    () => extractWaitingToSendItems(queueSnapshot.items, now?.getTime()),
+    [queueSnapshot.items, now],
+  );
+  const waitingToSendExpiredCount = useMemo(
+    () => waitingToSendItems.filter((item) => item.isExpired24h).length,
+    [waitingToSendItems],
   );
 
-  const selectedThread = useMemo(() => {
-    const exact = visibleThreads.find((t) => t.id === selectedId);
-    if (exact) {
-      return exact;
-    }
-    return visibleThreads[0] ?? null;
-  }, [visibleThreads, selectedId]);
-
-  const handleSelectFilter = useCallback(
-    (nextFilter: EmailMailboxFilter) => {
-      setFilter(nextFilter);
-      setOpenSwipeId(null);
-      setDetailOpen(false);
-      const nextVisible = threads.filter((t) => matchesEmailFilter(t, nextFilter));
-      if (!nextVisible.some((t) => t.id === selectedId)) {
-        setSelectedId(nextVisible[0]?.id ?? '');
+  // Synced User preferences
+  const prefsQuery = useQuery({
+    queryKey: APPEARANCE_PREFERENCES_QUERY_KEY,
+    enabled: Boolean(apiClient),
+    staleTime: 60_000,
+    queryFn: async ({ signal }) => {
+      if (!apiClient) {
+        return null;
       }
+      const res = await apiClient.GET('/api/v1/me/preferences', { signal });
+      return res.response.ok && res.data ? res.data : null;
     },
-    [selectedId, threads],
+  });
+
+  const syncedPrefs = useMemo(
+    () =>
+      prefsQuery.data
+        ? normalizeServerMailPreferences(prefsQuery.data)
+        : DEFAULT_SYNCED_MAIL_PREFERENCES,
+    [prefsQuery.data],
   );
 
-  const mailboxOptions = useMemo<readonly ShellHeaderPickerOption<EmailMailboxFilter>[]>(
-    () =>
-      EMAIL_FILTER_OPTIONS.map((option) => ({
-        id: option.id,
-        label: option.label,
-        count: counts[option.id],
-        testID: `email-mailbox-option-${option.id}`,
-        countTestID: `email-mailbox-count-${option.id}`,
-      })),
-    [counts],
+  const badgeMode: MailBadgeMode = useMemo(() => {
+    const raw = prefsQuery.data?.badge_mode ?? prefsQuery.data?.mail_badge_mode;
+    return raw === 'count' || raw === 'dot' || raw === 'off' ? raw : 'dot';
+  }, [prefsQuery.data]);
+
+  // Accounts, folders, and views
+  const accountsQuery = useQuery({
+    queryKey: MAIL_QUERY_KEYS.accounts,
+    enabled: Boolean(apiClient),
+    staleTime: 30_000,
+    queryFn: async ({ signal }) => {
+      if (!apiClient) {
+        return [];
+      }
+      const res = await apiClient.GET('/api/v1/mail/accounts', { signal });
+      return res.response.ok && res.data?.items ? res.data.items : [];
+    },
+  });
+
+  const foldersQuery = useQuery({
+    queryKey: MAIL_QUERY_KEYS.folders,
+    enabled: Boolean(apiClient),
+    staleTime: 30_000,
+    queryFn: async ({ signal }) => {
+      if (!apiClient) {
+        return [];
+      }
+      const res = await apiClient.GET('/api/v1/mail/folders', { signal });
+      return res.response.ok && res.data?.items ? res.data.items : [];
+    },
+  });
+
+  const viewsQuery = useQuery({
+    queryKey: MAIL_QUERY_KEYS.views,
+    enabled: Boolean(apiClient),
+    staleTime: 30_000,
+    queryFn: async ({ signal }) => {
+      if (!apiClient) {
+        return [];
+      }
+      const res = await apiClient.GET('/api/v1/mail/views', { signal });
+      return res.response.ok && res.data?.items ? res.data.items : [];
+    },
+  });
+
+  const followUpCountsQuery = useQuery({
+    queryKey: MAIL_QUERY_KEYS.followUpCounts,
+    enabled: Boolean(apiClient),
+    staleTime: 30_000,
+    queryFn: async ({ signal }) => {
+      if (!apiClient) {
+        return { due_count: 0, waiting_count: 0 };
+      }
+      const res = await apiClient.GET('/api/v1/mail/follow-ups/counts', { signal });
+      return res.response.ok && res.data
+        ? res.data
+        : { due_count: 0, waiting_count: 0 };
+    },
+  });
+
+  const snoozeCountsQuery = useQuery({
+    queryKey: MAIL_QUERY_KEYS.snoozeCounts,
+    enabled: Boolean(apiClient),
+    staleTime: 30_000,
+    queryFn: async ({ signal }) => {
+      if (!apiClient) {
+        return { conversation_count: 0, message_count: 0 };
+      }
+      const res = await apiClient.GET('/api/v1/mail/snoozes/counts', { signal });
+      return res.response.ok && res.data
+        ? res.data
+        : { conversation_count: 0, message_count: 0 };
+    },
+  });
+
+  const draftsViewQuery = useQuery({
+    queryKey: MAIL_QUERY_KEYS.draftsView,
+    enabled: Boolean(apiClient),
+    staleTime: 30_000,
+    queryFn: async ({ signal }) => {
+      if (!apiClient) {
+        return { items: [], has_more: false, next_cursor: null, total_count: 0 };
+      }
+      const res = await apiClient.GET('/api/v1/mail/drafts/view', { signal });
+      return res.response.ok && res.data
+        ? res.data
+        : { items: [], has_more: false, next_cursor: null, total_count: 0 };
+    },
+  });
+
+  const scheduledQuery = useQuery({
+    queryKey: MAIL_QUERY_KEYS.scheduled,
+    enabled: Boolean(apiClient),
+    staleTime: 30_000,
+    queryFn: async ({ signal }) => {
+      if (!apiClient) {
+        return { items: [], has_more: false, next_cursor: null, total_count: 0 };
+      }
+      const res = await apiClient.GET('/api/v1/mail/scheduled', { signal });
+      return res.response.ok && res.data
+        ? res.data
+        : { items: [], has_more: false, next_cursor: null, total_count: 0 };
+    },
+  });
+
+  const outboxQuery = useQuery({
+    queryKey: MAIL_QUERY_KEYS.outbox,
+    enabled: Boolean(apiClient),
+    staleTime: 15_000,
+    queryFn: async ({ signal }) => {
+      if (!apiClient) {
+        return [];
+      }
+      const res = await apiClient.GET('/api/v1/mail/outbox', { signal });
+      return res.response.ok && res.data?.items ? res.data.items : [];
+    },
+  });
+
+  const remoteImageSendersQuery = useQuery({
+    queryKey: MAIL_QUERY_KEYS.remoteImageSenders,
+    enabled: Boolean(apiClient) && showAvatars,
+    staleTime: 60_000,
+    queryFn: async ({ signal }) => {
+      if (!apiClient) {
+        return [];
+      }
+      const res = await apiClient.GET('/api/v1/mail/remote-image-senders', { signal });
+      return res.response.ok && res.data?.items ? res.data.items : [];
+    },
+  });
+
+  const accounts = useMemo(() => accountsQuery.data ?? [], [accountsQuery.data]);
+  const folders = useMemo(() => foldersQuery.data ?? [], [foldersQuery.data]);
+  const views = useMemo(() => viewsQuery.data ?? [], [viewsQuery.data]);
+
+  const activeSelection = useMemo<MailSelection>(() => {
+    if (pickedSelection) {
+      return pickedSelection;
+    }
+    return defaultMailSelection(accounts, folders, syncedPrefs.startupAccountId);
+  }, [accounts, folders, pickedSelection, syncedPrefs.startupAccountId]);
+
+  const selectionKey = useMemo(
+    () => serializeMailSelection(activeSelection),
+    [activeSelection],
   );
+
+  const isStandardListSelection =
+    activeSelection.kind === 'folder' ||
+    activeSelection.kind === 'mail_view' ||
+    (activeSelection.kind === 'unified' && activeSelection.id !== 'drafts');
+
+  const followUpsQuery = useQuery({
+    queryKey: MAIL_QUERY_KEYS.followUps,
+    enabled: Boolean(apiClient) && activeSelection.kind === 'follow_ups',
+    staleTime: 20_000,
+    queryFn: async ({ signal }) => {
+      if (!apiClient) {
+        return { due: [], waiting: [], due_count: 0, waiting_count: 0 };
+      }
+      const res = await apiClient.GET('/api/v1/mail/follow-ups', { signal });
+      return res.response.ok && res.data
+        ? res.data
+        : { due: [], waiting: [], due_count: 0, waiting_count: 0 };
+    },
+  });
+
+  const listQuery = useInfiniteQuery<
+    MailListPageResult,
+    Error,
+    InfiniteData<MailListPageResult>,
+    ReturnType<typeof MAIL_QUERY_KEYS.list>,
+    string | undefined
+  >({
+    queryKey: MAIL_QUERY_KEYS.list(selectionKey, syncedPrefs.conversationGrouping, sort),
+    enabled: Boolean(apiClient) && isStandardListSelection,
+    initialPageParam: undefined,
+    getNextPageParam: (lastPage) =>
+      lastPage.hasMore && lastPage.nextCursor ? lastPage.nextCursor : undefined,
+    queryFn: async ({ pageParam, signal }) => {
+      if (!apiClient) {
+        return { items: [], nextCursor: null, hasMore: false, totalCount: 0 };
+      }
+      return fetchMailListPage(apiClient, {
+        selection: activeSelection,
+        grouping: syncedPrefs.conversationGrouping,
+        sort,
+        cursor: pageParam,
+        signal,
+        cacheStore,
+        queryClient,
+      });
+    },
+  });
+
+  const scopeKey = `${selectionKey}:${syncedPrefs.conversationGrouping}`;
+
+  const selectedIds = useMemo<ReadonlySet<string>>(
+    () => (scopedSelectedIds.scopeKey === scopeKey ? scopedSelectedIds.ids : new Set()),
+    [scopeKey, scopedSelectedIds],
+  );
+  const optimisticRemovedIds = useMemo<ReadonlySet<string>>(
+    () =>
+      scopedOptimisticRemoved.scopeKey === scopeKey
+        ? scopedOptimisticRemoved.ids
+        : new Set(),
+    [scopeKey, scopedOptimisticRemoved],
+  );
+  const optimisticPatches = useMemo<Readonly<Record<string, OptimisticRowPatch>>>(
+    () =>
+      scopedOptimisticPatches.scopeKey === scopeKey ? scopedOptimisticPatches.patches : {},
+    [scopeKey, scopedOptimisticPatches],
+  );
+
+  const setSelectedIds = useCallback(
+    (
+      updater:
+        | ReadonlySet<string>
+        | ((prev: ReadonlySet<string>) => ReadonlySet<string>),
+    ) => {
+      setScopedSelectedIds((prev) => {
+        const base = prev.scopeKey === scopeKey ? prev.ids : new Set<string>();
+        const next = typeof updater === 'function' ? updater(base) : updater;
+        return { scopeKey, ids: next };
+      });
+    },
+    [scopeKey],
+  );
+
+  const setOptimisticRemovedIds = useCallback(
+    (
+      updater:
+        | ReadonlySet<string>
+        | ((prev: ReadonlySet<string>) => ReadonlySet<string>),
+    ) => {
+      setScopedOptimisticRemoved((prev) => {
+        const base = prev.scopeKey === scopeKey ? prev.ids : new Set<string>();
+        const next = typeof updater === 'function' ? updater(base) : updater;
+        return { scopeKey, ids: next };
+      });
+    },
+    [scopeKey],
+  );
+
+  const setOptimisticPatches = useCallback(
+    (
+      updater:
+        | Readonly<Record<string, OptimisticRowPatch>>
+        | ((
+            prev: Readonly<Record<string, OptimisticRowPatch>>,
+          ) => Readonly<Record<string, OptimisticRowPatch>>),
+    ) => {
+      setScopedOptimisticPatches((prev) => {
+        const base = prev.scopeKey === scopeKey ? prev.patches : {};
+        const next = typeof updater === 'function' ? updater(base) : updater;
+        return { scopeKey, patches: next };
+      });
+    },
+    [scopeKey],
+  );
+
+  const visibleItems = useMemo<readonly EmailListItem[]>(() => {
+    const pages = listQuery.data?.pages ?? [];
+    const out: EmailListItem[] = [];
+    const seen = new Set<string>();
+    for (const page of pages) {
+      for (const row of page.items) {
+        if (seen.has(row.id) || optimisticRemovedIds.has(row.id)) {
+          continue;
+        }
+        seen.add(row.id);
+        const patch = optimisticPatches[row.id];
+        out.push(patch ? { ...row, ...patch } : row);
+      }
+    }
+    return out;
+  }, [listQuery.data?.pages, optimisticPatches, optimisticRemovedIds]);
+
+  const remoteImageAllowlist = useMemo(() => {
+    const set = new Set<string>();
+    for (const entry of remoteImageSendersQuery.data ?? []) {
+      if (entry.address) {
+        set.add(entry.address.trim().toLowerCase());
+      }
+    }
+    return set;
+  }, [remoteImageSendersQuery.data]);
+
+  const senderPhotoBatchKey = useMemo(
+    () =>
+      visibleItems
+        .slice(0, 100)
+        .map((i) => `${i.latestMessageId}:${i.from?.address ?? ''}`)
+        .join('|'),
+    [visibleItems],
+  );
+
+  const senderPhotosQuery = useQuery({
+    queryKey: MAIL_QUERY_KEYS.senderPhotos(senderPhotoBatchKey),
+    enabled: Boolean(apiClient) && showAvatars && visibleItems.length > 0,
+    staleTime: 30_000,
+    queryFn: async ({ signal }) => {
+      if (!apiClient) {
+        return new Map();
+      }
+      return lookupMailSenderPhotosBatch(apiClient, visibleItems, signal);
+    },
+  });
+
+  const selectedItem = useMemo(() => {
+    if (selectedItemId) {
+      const exact = visibleItems.find((i) => i.id === selectedItemId);
+      if (exact) {
+        return exact;
+      }
+      // Never silently fall back to visibleItems[0] when an explicit selection or
+      // promoted deep link is not on the current list page.
+      return null;
+    }
+    return visibleItems[0] ?? null;
+  }, [selectedItemId, visibleItems]);
+
+  const headerTitle = useMemo(
+    () => selectionTitle(activeSelection, folders, views),
+    [activeSelection, folders, views],
+  );
+
+  const handleToggleDrawer = useCallback(() => {
+    setDrawerOpen((prev) => !prev);
+  }, []);
 
   const headerSlot = useMemo<ShellHeaderSlotConfig>(
     () => ({
       title: (
-        <ShellHeaderPicker
-          testID="email-mailbox-picker"
-          menuTitle="Mailboxes"
-          accessibilityPrefix="Mailbox"
-          selectedId={filter}
-          options={mailboxOptions}
-          showTriggerCount
-          triggerCountTestID="email-mailbox-picker-count"
-          onSelect={handleSelectFilter}
+        <AppDrawerTitleTrigger
+          testID="email-drawer-toggle"
+          title={headerTitle}
+          open={drawerOpen}
+          onPress={handleToggleDrawer}
+          accessibilityLabel={`Mailbox: ${headerTitle}`}
+        />
+      ),
+      rightActions: (
+        <ShellHeaderNewButton
+          testID="email-compose-button"
+          accessibilityLabel="Compose new email"
+          onPress={() => openComposer({ mode: 'new', source: 'email' })}
         />
       ),
       hasAttachedStrip: false,
     }),
-    [filter, handleSelectFilter, mailboxOptions],
+    [drawerOpen, handleToggleDrawer, headerTitle],
   );
 
-  const inShellHeader = useShellHeaderSlot('email', headerSlot);
+  useShellHeaderSlot('email', headerSlot);
 
-  const handleSelectThread = useCallback((threadId: string) => {
-    setSelectedId(threadId);
-    setDetailOpen(true);
-    setOpenSwipeId(null);
-    setThreads((prev) =>
-      prev.map((thread) =>
-        thread.id === threadId && !thread.is_read
-          ? {
-              ...thread,
-              is_read: true,
-              unread_count: 0,
-              messages: thread.messages.map((msg) => ({ ...msg, is_read: true })),
+  const handleRefreshMail = useCallback(async () => {
+    await queryClient.invalidateQueries({ queryKey: MAIL_QUERY_KEYS.root });
+  }, [queryClient]);
+
+  const { refreshControl } = usePullToRefresh({
+    testID: 'email-refresh-control',
+    onRefresh: handleRefreshMail,
+  });
+
+  const handleSelectMailbox = useCallback(
+    (next: MailSelection) => {
+      setPickedSelection(next);
+      setDetailOpen(false);
+      setSelectedIds(new Set());
+      if (drawerMode === 'overlay') {
+        setDrawerOpen(false);
+      }
+    },
+    [drawerMode, setSelectedIds],
+  );
+
+  const applyTriageToItems = useCallback(
+    async (
+      targets: readonly EmailListItem[],
+      actionKind: MailTriageActionKind,
+      extra?: { readonly destinationFolderId?: string; readonly wakeAt?: string },
+    ) => {
+      if (targets.length === 0) {
+        return;
+      }
+      // Snapshot ALL thread message_ids in grouped mode (from query cache or conversation endpoint)
+      // rather than acting only on latest_message_id.
+      const resolvedMessageIdSet = new Set<string>();
+      for (const target of targets) {
+        let ids: readonly string[] = target.messageIds;
+        if (target.mode === 'grouped' && target.messageCount > ids.length && target.threadId) {
+          const cachedConv = queryClient.getQueryData<{
+            readonly messages?: readonly { readonly id: string }[];
+          }>(MAIL_QUERY_KEYS.conversation(target.threadId));
+          if (cachedConv?.messages && cachedConv.messages.length > 0) {
+            ids = cachedConv.messages.map((m) => m.id);
+          } else if (!isOffline && apiClient) {
+            try {
+              const res = await apiClient.GET('/api/v1/mail/conversations/{id}', {
+                params: { path: { id: target.threadId } },
+              });
+              const fetchedMsgs = res.data?.messages;
+              if (res.response.ok && fetchedMsgs && fetchedMsgs.length > 0) {
+                ids = fetchedMsgs.map((m) => m.id);
+              }
+            } catch {
+              // Fall back to known messageIds if conversation fetch fails.
             }
-          : thread,
-      ),
-    );
-  }, []);
-
-  const handleToggleStar = useCallback((threadId: string) => {
-    setThreads((prev) =>
-      prev.map((thread) =>
-        thread.id === threadId
-          ? { ...thread, is_flagged: !thread.is_flagged }
-          : thread,
-      ),
-    );
-  }, []);
-
-  const handleToggleRead = useCallback((threadId: string) => {
-    setThreads((prev) =>
-      prev.map((thread) => {
-        if (thread.id !== threadId) {
-          return thread;
+          }
         }
-        const nextRead = !thread.is_read;
-        return {
-          ...thread,
-          is_read: nextRead,
-          unread_count: nextRead ? 0 : 1,
-          messages: thread.messages.map((msg, idx) =>
-            idx === thread.messages.length - 1 ? { ...msg, is_read: nextRead } : msg,
-          ),
-        };
-      }),
-    );
-  }, []);
+        for (const id of ids) {
+          if (id) {
+            resolvedMessageIdSet.add(id);
+          }
+        }
+      }
+      const messageIds = [...resolvedMessageIdSet];
+      const result = await executeMailTriageAction({
+        actionKind,
+        messageIds,
+        destinationFolderId: extra?.destinationFolderId,
+        wakeAt: extra?.wakeAt,
+        displayLabel:
+          targets.length === 1 ? targets[0]!.subject : `${targets.length} messages`,
+        isOffline,
+        queueEngine,
+        apiClient,
+      });
 
-  const handleArchiveToggle = useCallback(
-    (threadId: string) => {
-      const target = threads.find((t) => t.id === threadId);
-      if (!target) {
+      if (result.status === 'offline_blocked' || result.status === 'error') {
+        setStatusBanner(result.message);
         return;
       }
 
-      const nextFolder: SyntheticMailThread['folder'] =
-        target.folder === 'archive' ? 'inbox' : 'archive';
-
-      setThreads((prev) =>
-        prev.map((thread) =>
-          thread.id === threadId ? { ...thread, folder: nextFolder } : thread,
-        ),
-      );
-
-      if (nextFolder === 'archive') {
-        setUndoBanner({
-          threadId: target.id,
-          subject: target.subject,
-          previousFolder: target.folder,
+      // Apply immediate optimistic list update
+      const removingActions = new Set<MailTriageActionKind>([
+        'archive',
+        'trash',
+        'delete',
+        'spam',
+        'not_spam',
+        'move_to_inbox',
+        'move',
+        'snooze',
+      ]);
+      if (removingActions.has(actionKind)) {
+        const removedSet = new Set(targets.map((t) => t.id));
+        setOptimisticRemovedIds((prev) => {
+          const next = new Set(prev);
+          for (const target of targets) {
+            next.add(target.id);
+          }
+          return next;
         });
-      } else if (undoBanner?.threadId === threadId) {
-        setUndoBanner(null);
+        if (selectedItemId && removedSet.has(selectedItemId)) {
+          setSelectedItemId(null);
+          setExplicitDetailTarget(null);
+          if (layout.isPhone || layout.windowWidth < 768) {
+            setDetailOpen(false);
+          }
+        }
+      } else {
+        setOptimisticPatches((prev) => {
+          const next = { ...prev };
+          for (const target of targets) {
+            const cur = next[target.id] ?? {};
+            if (actionKind === 'mark_read') {
+              next[target.id] = { ...cur, isRead: true };
+            } else if (actionKind === 'mark_unread') {
+              next[target.id] = { ...cur, isRead: false };
+            } else if (actionKind === 'pin') {
+              next[target.id] = { ...cur, isPinned: true };
+            } else if (actionKind === 'unpin') {
+              next[target.id] = { ...cur, isPinned: false };
+            } else if (actionKind === 'star') {
+              next[target.id] = { ...cur, isFlagged: true };
+            } else if (actionKind === 'unstar') {
+              next[target.id] = { ...cur, isFlagged: false };
+            }
+          }
+          return next;
+        });
       }
 
-      if (selectedId === threadId) {
-        setDetailOpen(false);
+      if (result.status === 'queued' && isOffline) {
+        setStatusBanner('Saved offline — will sync when connected.');
       }
+      void queryClient.invalidateQueries({ queryKey: MAIL_QUERY_KEYS.root });
     },
-    [selectedId, threads, undoBanner],
+    [
+      apiClient,
+      isOffline,
+      layout.isPhone,
+      layout.windowWidth,
+      queryClient,
+      queueEngine,
+      selectedItemId,
+      setOptimisticPatches,
+      setOptimisticRemovedIds,
+    ],
   );
 
-  const handleUndoArchive = useCallback(() => {
-    if (!undoBanner) {
-      return;
-    }
-    const { threadId, previousFolder } = undoBanner;
-    setThreads((prev) =>
-      prev.map((thread) =>
-        thread.id === threadId ? { ...thread, folder: previousFolder } : thread,
-      ),
-    );
-    setSelectedId(threadId);
-    setUndoBanner(null);
-  }, [undoBanner]);
+  const handleSelectItem = useCallback(
+    (item: EmailListItem) => {
+      setSelectedItemId(item.id);
+      setExplicitDetailTarget(null);
+      setDetailOpen(true);
+      if (cacheStore) {
+        const itemId = item.mode === 'grouped' ? item.threadId : item.latestMessageId;
+        const canonicalPath =
+          item.mode === 'grouped'
+            ? `/mail/threads/${encodeURIComponent(item.threadId)}`
+            : `/mail/messages/${encodeURIComponent(item.latestMessageId)}`;
+        void recordRecentOpenedItem(cacheStore, {
+          pillar: 'mail',
+          itemId,
+          route: canonicalPath,
+          title: item.subject || '(No subject)',
+          subtitle: item.from?.name || item.from?.address || '',
+        }).catch(() => undefined);
+      }
+    },
+    [cacheStore],
+  );
 
-  const handleSendReply = useCallback((threadId: string, body: string) => {
-    setThreads((prev) =>
-      prev.map((thread) => {
-        if (thread.id !== threadId) {
-          return thread;
+  const handleToggleCheck = useCallback(
+    (item: EmailListItem) => {
+      setSelectedIds((prev) => {
+        const next = new Set(prev);
+        if (next.has(item.id)) {
+          next.delete(item.id);
+        } else {
+          next.add(item.id);
         }
-        const newMessage: SyntheticMailMessage = {
-          id: `${threadId}-reply-${thread.messages.length + 1}`,
-          thread_id: threadId,
-          account_id: thread.account_id,
-          folder_id: 'fld_sent',
-          from: {
-            name: syntheticUser.display_name,
-            address: syntheticUser.email,
-          },
-          to: [thread.from],
-          cc: [],
-          subject: thread.subject.startsWith('Re:')
-            ? thread.subject
-            : `Re: ${thread.subject}`,
-          sent_at: '2026-12-18T18:00:00Z',
-          display_time: 'Just now',
-          snippet: body,
-          body_paragraphs: [body],
-          is_read: true,
-          is_flagged: false,
-          has_attachments: false,
-          attachments: [],
-        };
-        return {
-          ...thread,
-          snippet: body,
-          display_time: 'Just now',
-          latest_message_id: newMessage.id,
-          message_count: thread.messages.length + 1,
-          has_draft: false,
-          draft_snippet: undefined,
-          messages: [...thread.messages, newMessage],
-        };
-      }),
-    );
-  }, []);
+        return next;
+      });
+    },
+    [setSelectedIds],
+  );
 
-  const { refreshControl } = usePullToRefresh({ testID: 'email-refresh-control' });
+  const handleLongPressItem = useCallback(
+    (item: EmailListItem) => {
+      setSelectedIds((prev) => {
+        const next = new Set(prev);
+        next.add(item.id);
+        return next;
+      });
+    },
+    [setSelectedIds],
+  );
+
+  const handleExecuteSwipeAction = useCallback(
+    (item: EmailListItem, action: ResolvedSwipeAction) => {
+      void applyTriageToItems([item], action.actionKind);
+    },
+    [applyTriageToItems],
+  );
+
+  const handleBulkAction = useCallback(
+    (
+      actionKind: MailTriageActionKind,
+      extra?: {
+        readonly destinationFolderId?: string;
+        readonly wakeAt?: string;
+        readonly targetItem?: EmailListItem;
+      },
+    ) => {
+      const targets = extra?.targetItem
+        ? [extra.targetItem]
+        : visibleItems.filter((item) => selectedIds.has(item.id));
+      void applyTriageToItems(targets, actionKind, extra).then(() => {
+        if (!extra?.targetItem) {
+          setSelectedIds(new Set());
+        }
+      });
+    },
+    [applyTriageToItems, selectedIds, setSelectedIds, visibleItems],
+  );
+
+  const handleApplyViewOverride = useCallback(
+    (viewId: string, action: 'manual_add' | 'manual_remove', messageIds: readonly string[]) => {
+      if (!apiClient || messageIds.length === 0) {
+        return;
+      }
+      void applyMailViewManualOverride(apiClient, { viewId, action, messageIds })
+        .then(() => {
+          setSelectedIds(new Set());
+          setStatusBanner(
+            action === 'manual_add' ? 'Added to Mail View.' : 'Removed from Mail View.',
+          );
+          void queryClient.invalidateQueries({ queryKey: MAIL_QUERY_KEYS.root });
+        })
+        .catch((err) => {
+          setStatusBanner(err instanceof Error ? err.message : 'Could not update Mail View.');
+        });
+    },
+    [apiClient, queryClient, setSelectedIds],
+  );
+
+  const handleCancelWaitingToSend = useCallback(
+    (recordId: string) => {
+      if (!queueEngine) {
+        return;
+      }
+      void queueEngine.discardItem(recordId).then(() => {
+        setStatusBanner('Cancelled queued send.');
+      });
+    },
+    [queueEngine],
+  );
+
+  const handleEditWaitingToSend = useCallback(
+    (item: WaitingToSendItemSummary) => {
+      // Extract the durable draft payload from Pending Changes BEFORE opening composer;
+      // MailComposerHost cancels the queued send only after hydrating the full draft.
+      const sendRecord = queueSnapshot.items.find((r) => r.id === item.recordId);
+      const createRecord = item.localDraftId
+        ? queueSnapshot.items.find(
+            (r) =>
+              r.action === MAIL_PENDING_ACTIONS.DRAFT_CREATE &&
+              r.entityId === item.localDraftId,
+          )
+        : undefined;
+      const sendPayload =
+        sendRecord?.payload && typeof sendRecord.payload === 'object'
+          ? (sendRecord.payload as Record<string, unknown>)
+          : undefined;
+      const createPayload =
+        createRecord?.payload && typeof createRecord.payload === 'object'
+          ? (createRecord.payload as Record<string, unknown>)
+          : undefined;
+      const localDraftPayload =
+        (sendPayload?.draftForStagedFlush as Record<string, unknown> | undefined) ??
+        (createPayload?.draft as Record<string, unknown> | undefined);
+
+      openComposer({
+        mode: 'draft',
+        ...(item.localDraftId
+          ? {
+              localDraftId: item.localDraftId,
+              pendingSendChangeId: item.recordId,
+              localDraftPayload,
+            }
+          : {
+              draftId: item.serverDraftId ?? undefined,
+            }),
+        subject: item.subject,
+        source: 'draft',
+      });
+    },
+    [queueSnapshot.items],
+  );
+
+  const handleConfirmExpiredWaitingToSend = useCallback(
+    (recordId: string) => {
+      if (!queueEngine) {
+        return;
+      }
+      void confirmExpiredQueuedSend(queueEngine, recordId)
+        .then(() => queueEngine.flush({ ignoreBackoff: true }))
+        .then(() => {
+          setStatusBanner('Confirmed — sending queued email.');
+        })
+        .catch((err) => {
+          setStatusBanner(err instanceof Error ? err.message : 'Could not confirm send.');
+        });
+    },
+    [queueEngine],
+  );
+
+  const handleConfirmCalendarWaitingToSend = useCallback(
+    (recordId: string) => {
+      if (!queueEngine) {
+        return;
+      }
+      void confirmForegroundCalendarInviteSend(queueEngine, recordId, () => 'foreground')
+        .then(() => queueEngine.flush({ ignoreBackoff: true }))
+        .then(() => {
+          setStatusBanner('Confirmed — sending calendar invite email.');
+        })
+        .catch((err) => {
+          setStatusBanner(err instanceof Error ? err.message : 'Could not confirm invite send.');
+        });
+    },
+    [queueEngine],
+  );
+
+  const snoozedCount = syncedPrefs.conversationGrouping
+    ? (snoozeCountsQuery.data?.conversation_count ?? 0)
+    : (snoozeCountsQuery.data?.message_count ?? 0);
+
+  const drawerContent = (
+    <EmailDrawerContent
+      selection={activeSelection}
+      accounts={accounts}
+      folders={folders}
+      views={views}
+      hiddenViews={syncedPrefs.hiddenViews}
+      grouping={syncedPrefs.conversationGrouping}
+      badgeMode={badgeMode}
+      followUpsDueCount={followUpCountsQuery.data?.due_count ?? 0}
+      snoozedCount={snoozedCount}
+      scheduledCount={scheduledQuery.data?.total_count ?? 0}
+      draftsCount={draftsViewQuery.data?.total_count ?? 0}
+      serverOutboxCount={(outboxQuery.data ?? []).length}
+      waitingToSendCount={waitingToSendItems.length}
+      waitingToSendExpiredCount={waitingToSendExpiredCount}
+      isOffline={isOffline}
+      instanceUrl={instanceUrl}
+      onSelect={handleSelectMailbox}
+      onCreateFolder={async (input) => {
+        if (!apiClient) {
+          return;
+        }
+        await createCustomMailFolder(apiClient, input);
+        await queryClient.invalidateQueries({ queryKey: MAIL_QUERY_KEYS.folders });
+      }}
+      onRenameFolder={async (folderId, name) => {
+        if (!apiClient) {
+          return;
+        }
+        await renameCustomMailFolder(apiClient, folderId, name);
+        await queryClient.invalidateQueries({ queryKey: MAIL_QUERY_KEYS.folders });
+      }}
+      onDeleteFolder={async (folderId) => {
+        if (!apiClient) {
+          return;
+        }
+        await deleteCustomMailFolder(apiClient, folderId);
+        await queryClient.invalidateQueries({ queryKey: MAIL_QUERY_KEYS.folders });
+      }}
+      onEmptyFolder={async (folderId) => {
+        if (!apiClient) {
+          return;
+        }
+        await emptyTrashOrSpamFolder(apiClient, folderId, isOffline);
+        await queryClient.invalidateQueries({ queryKey: MAIL_QUERY_KEYS.root });
+      }}
+      onOpenWebReconnect={(url) => {
+        void openWebBrowser(url);
+      }}
+    />
+  );
 
   const listPane = (
-    <View style={styles.listPaneWrap}>
-      {!inShellHeader ? (
-        <EmailFilterBar
-          activeFilter={filter}
-          counts={counts}
-          mode="full"
-          onSelectFilter={handleSelectFilter}
-        />
-      ) : null}
-
-      {visibleThreads.length === 0 ? (
-        <ScrollView
-          testID="email-empty-state"
-          alwaysBounceVertical
-          refreshControl={refreshControl}
-          contentContainerStyle={[styles.emptyState, { padding: spacing.xxl }]}
-          showsVerticalScrollIndicator={false}
-        >
-          <Inbox size={26} color={colors.textMuted} strokeWidth={1.6} />
-          <Text style={[typography.bodyMedium, { color: colors.textPrimary }]}>
-            {`No messages in ${filter.charAt(0).toUpperCase() + filter.slice(1)}`}
-          </Text>
-          <Text style={[typography.secondary, styles.emptyCopy, { color: colors.textSecondary }]}>
-            Everything in this view is clear.
-          </Text>
-          {filter !== 'inbox' ? (
-            <Pressable
-              testID="email-empty-reset-filter"
-              onPress={() => handleSelectFilter('inbox')}
-              accessibilityRole="button"
-              accessibilityLabel="Show Inbox"
-              style={({ pressed }) => [
-                styles.resetButton,
-                {
-                  borderRadius: effectiveSurface === 'flat' ? radii.xs : radii.md,
-                  borderColor: colors.borderHairline,
-                  backgroundColor: pressed ? colors.bgHover : colors.bgElevated,
-                },
-              ]}
-            >
-              <Text style={[typography.caption, { color: colors.accentText }]}>
-                Show Inbox
-              </Text>
-            </Pressable>
-          ) : null}
-        </ScrollView>
-      ) : (
-        <ScrollView
-          testID="email-thread-list"
-          alwaysBounceVertical
-          refreshControl={refreshControl}
-          contentContainerStyle={{
-            paddingVertical: surfaceMetrics.itemUsesCard ? spacing.md : 0,
-            paddingBottom: undoBanner ? 72 : spacing.xxl,
-          }}
-          showsVerticalScrollIndicator={false}
-        >
-          {visibleThreads.map((thread, idx) => (
-            <SwipeableEmailRow
-              key={thread.id}
-              thread={thread}
-              selected={selectedThread?.id === thread.id}
-              isLast={idx === visibleThreads.length - 1}
-              showAvatar={showAvatars}
-              isSwipeOpen={openSwipeId === thread.id}
-              onSwipeOpenChange={(open) => setOpenSwipeId(open ? thread.id : null)}
-              onSelect={handleSelectThread}
-              onToggleStar={handleToggleStar}
-              onToggleRead={handleToggleRead}
-              onArchiveToggle={handleArchiveToggle}
-            />
-          ))}
-        </ScrollView>
-      )}
-
-      {undoBanner ? (
-        <View
-          testID="email-undo-banner"
-          accessibilityRole="alert"
-          style={[
-            styles.undoBanner,
-            {
-              backgroundColor: colors.bgElevated,
-              borderColor: colors.borderStrong,
-              borderRadius: effectiveSurface === 'flat' ? radii.xs : radii.md,
-              margin: spacing.md,
-            },
-          ]}
-        >
-          <Text
-            numberOfLines={1}
-            style={[typography.secondary, styles.undoLabel, { color: colors.textPrimary }]}
-          >
-            {`Archived · ${undoBanner.subject}`}
-          </Text>
-          <Pressable
-            testID="email-undo-button"
-            onPress={handleUndoArchive}
-            accessibilityRole="button"
-            accessibilityLabel="Undo archive"
-            style={({ pressed }) => [
-              styles.undoAction,
-              {
-                borderRadius: radii.xs,
-                backgroundColor: pressed ? colors.bgHover : colors.selectionBg,
-              },
-            ]}
-          >
-            <Undo2 size={13} color={colors.accentText} strokeWidth={2} />
-            <Text style={[typography.caption, { color: colors.accentText }]}>Undo</Text>
-          </Pressable>
-          <Pressable
-            testID="email-undo-dismiss"
-            onPress={() => setUndoBanner(null)}
-            hitSlop={8}
-            accessibilityRole="button"
-            accessibilityLabel="Dismiss notice"
-          >
-            <X size={15} color={colors.textMuted} />
-          </Pressable>
-        </View>
-      ) : null}
-    </View>
+    <EmailListPane
+      selection={activeSelection}
+      items={visibleItems}
+      accounts={accounts}
+      folders={folders}
+      views={views}
+      draftsViewItems={draftsViewQuery.data?.items ?? []}
+      scheduledItems={scheduledQuery.data?.items ?? []}
+      serverOutboxItems={outboxQuery.data ?? []}
+      followUpsDue={followUpsQuery.data?.due ?? []}
+      followUpsWaiting={followUpsQuery.data?.waiting ?? []}
+      waitingToSendItems={waitingToSendItems}
+      senderPhotos={senderPhotosQuery.data}
+      remoteImageAllowlist={remoteImageAllowlist}
+      instanceUrl={instanceUrl}
+      selectedItemId={selectedItem?.id ?? null}
+      selectedIds={selectedIds}
+      sort={sort}
+      rowDensity={rowDensity}
+      showAvatars={showAvatars}
+      swipeLeftConfig={syncedPrefs.swipeLeft}
+      swipeRightConfig={syncedPrefs.swipeRight}
+      isOffline={isOffline}
+      isLoading={listQuery.isPending && visibleItems.length === 0}
+      hasMore={Boolean(listQuery.hasNextPage)}
+      statusBanner={statusBanner}
+      refreshControl={refreshControl}
+      now={now}
+      weekStart={
+        prefsQuery.data?.calendar_week_start === 'monday' ? 'monday' : 'sunday'
+      }
+      timeZone={prefsQuery.data?.calendar_timezone || undefined}
+      onLoadMore={() => {
+        if (listQuery.hasNextPage && !listQuery.isFetchingNextPage) {
+          void listQuery.fetchNextPage();
+        }
+      }}
+      onSelectItem={handleSelectItem}
+      onToggleCheck={handleToggleCheck}
+      onLongPressItem={handleLongPressItem}
+      onClearSelection={() => setSelectedIds(new Set())}
+      onSelectAll={() => setSelectedIds(new Set(visibleItems.map((i) => i.id)))}
+      onOpenDraft={(draftId, accountId) =>
+        openComposer({ mode: 'draft', draftId, accountId, source: 'draft' })
+      }
+      onOpenFollowUp={(followUp) => {
+        if (followUp.thread_id) {
+          setSelectedItemId(followUp.thread_id);
+          setExplicitDetailTarget({
+            id: followUp.thread_id,
+            mode: 'grouped',
+            threadId: followUp.thread_id,
+            messageId: followUp.sent_message_id || undefined,
+          });
+          setDetailOpen(true);
+        } else if (followUp.sent_message_id) {
+          setSelectedItemId(followUp.sent_message_id);
+          setExplicitDetailTarget({
+            id: followUp.sent_message_id,
+            mode: 'flat',
+            messageId: followUp.sent_message_id,
+          });
+          setDetailOpen(true);
+        } else {
+          setStatusBanner('Sent message is still syncing to your account.');
+        }
+      }}
+      onOpenScheduled={(outboxItem) => {
+        if (outboxItem.calendar) {
+          setStatusBanner('Calendar invitation sends cannot be edited as drafts.');
+          return;
+        }
+        if (isOffline || !apiClient) {
+          setStatusBanner('Connect to edit or cancel scheduled messages.');
+          return;
+        }
+        void apiClient
+          .POST('/api/v1/mail/outbox/{id}/undo', {
+            params: { path: { id: outboxItem.id } },
+          })
+          .then((res) => {
+            if (res.response.ok && res.data?.id) {
+              void queryClient.invalidateQueries({ queryKey: MAIL_QUERY_KEYS.root });
+              openComposer({
+                mode: 'draft',
+                draftId: res.data.id,
+                accountId: res.data.account_id,
+                source: 'draft',
+              });
+            } else {
+              setStatusBanner('This scheduled message can no longer be edited.');
+            }
+          })
+          .catch(() => {
+            setStatusBanner('Could not reopen scheduled message.');
+          });
+      }}
+      onOpenOutbox={(outboxItem) => {
+        if (outboxItem.calendar) {
+          setStatusBanner('Calendar invitation is waiting in Outbox.');
+          return;
+        }
+        if (isOffline || !apiClient) {
+          setStatusBanner('Connect to inspect or cancel server Outbox messages.');
+          return;
+        }
+        void apiClient
+          .POST('/api/v1/mail/outbox/{id}/undo', {
+            params: { path: { id: outboxItem.id } },
+          })
+          .then((res) => {
+            if (res.response.ok && res.data?.id) {
+              void queryClient.invalidateQueries({ queryKey: MAIL_QUERY_KEYS.root });
+              openComposer({
+                mode: 'draft',
+                draftId: res.data.id,
+                accountId: res.data.account_id,
+                source: 'draft',
+              });
+            } else {
+              setStatusBanner(outboxItem.last_error || `Outbox status: ${outboxItem.status}`);
+            }
+          })
+          .catch(() => {
+            setStatusBanner(outboxItem.last_error || `Outbox status: ${outboxItem.status}`);
+          });
+      }}
+      onExecuteSwipeAction={handleExecuteSwipeAction}
+      onBulkAction={handleBulkAction}
+      onApplyViewOverride={handleApplyViewOverride}
+      onOpenWaitingToSend={() => handleSelectMailbox({ kind: 'waiting_to_send' })}
+      onCancelWaitingToSend={handleCancelWaitingToSend}
+      onEditWaitingToSend={handleEditWaitingToSend}
+      onConfirmExpiredWaitingToSend={handleConfirmExpiredWaitingToSend}
+      onConfirmCalendarWaitingToSend={handleConfirmCalendarWaitingToSend}
+      onCompleteFollowUp={(followUpId) => {
+        if (!apiClient) {
+          return;
+        }
+        void apiClient
+          .POST('/api/v1/mail/follow-ups/{id}/done', {
+            params: { path: { id: followUpId } },
+          })
+          .then(() => queryClient.invalidateQueries({ queryKey: MAIL_QUERY_KEYS.root }));
+      }}
+      onCancelFollowUp={(followUpId) => {
+        if (!apiClient) {
+          return;
+        }
+        void apiClient
+          .DELETE('/api/v1/mail/follow-ups/{id}', {
+            params: { path: { id: followUpId } },
+          })
+          .then(() => queryClient.invalidateQueries({ queryKey: MAIL_QUERY_KEYS.root }));
+      }}
+      onOpenWebReconnect={(url) => {
+        void openWebBrowser(url);
+      }}
+      onDismissStatusBanner={() => setStatusBanner(null)}
+    />
   );
 
   const emptyDetail = (
-    <View testID="email-empty-detail" style={[styles.emptyState, { padding: spacing.xxl }]}>
+    <View testID="email-empty-detail" style={[styles.emptyDetail, { padding: spacing.xxl }]}>
       <Mail size={26} color={colors.textMuted} strokeWidth={1.6} />
       <Text style={[typography.bodyMedium, { color: colors.textPrimary }]}>
-        Select a conversation
+        Select a message
       </Text>
       <Text style={[typography.secondary, styles.emptyCopy, { color: colors.textSecondary }]}>
-        Choose a thread from the list to read its messages.
+        Choose an item from the list to read it.
       </Text>
     </View>
   );
 
-  const detailPane = selectedThread ? (
-    <EmailThreadView
-      key={selectedThread.id}
-      thread={selectedThread}
-      onToggleStar={handleToggleStar}
-      onToggleRead={handleToggleRead}
-      onArchiveToggle={handleArchiveToggle}
-      onSendReply={handleSendReply}
-    />
-  ) : (
-    emptyDetail
+  const activeFolderRole = useMemo(
+    () => resolveFolderRole(activeSelection, folders),
+    [activeSelection, folders],
+  );
+  const dateTimePrefs = useMemo(
+    () => (prefsQuery.data ? calendarDateTimePrefsFromServer(prefsQuery.data) : undefined),
+    [prefsQuery.data],
   );
 
+  const hasActiveDetail = Boolean(selectedItem || explicitDetailTarget);
+  const isPhoneLayout = layout.isPhone || layout.windowWidth < 768;
+
+  const detailPane = selectedItem
+    ? renderDetailPane
+      ? renderDetailPane(selectedItem)
+      : (
+          <EmailThreadView
+            mode={selectedItem.mode}
+            threadId={selectedItem.threadId}
+            messageId={selectedItem.latestMessageId}
+            item={selectedItem}
+            folderRole={activeFolderRole}
+            accounts={accounts}
+            folders={folders}
+            views={views}
+            mailInviteCalendarId={prefsQuery.data?.mail_invite_calendar_id ?? null}
+            calendarDefaultId={prefsQuery.data?.calendar_default_id ?? null}
+            dateTimePrefs={dateTimePrefs}
+            markReadDelay={syncedPrefs.markReadDelay}
+            registerPhoneBottomBar={detailOpen && isPhoneLayout}
+            apiClient={apiClient}
+            queueEngine={queueEngine}
+            cacheStore={cacheStore}
+            instanceUrl={instanceUrl}
+            isOffline={isOffline}
+            onTriageAction={(actionKind, extra) => {
+              const target =
+                extra?.messageIds && extra.messageIds.length > 0
+                  ? { ...selectedItem, messageIds: extra.messageIds }
+                  : selectedItem;
+              return applyTriageToItems([target], actionKind, extra);
+            }}
+            onApplyViewOverride={(viewId, action, msgIds) =>
+              handleApplyViewOverride(viewId, action, msgIds)
+            }
+            now={now}
+          />
+        )
+    : explicitDetailTarget
+      ? (
+          <EmailThreadView
+            mode={explicitDetailTarget.mode}
+            threadId={explicitDetailTarget.threadId}
+            messageId={explicitDetailTarget.messageId}
+            folderRole={activeFolderRole}
+            accounts={accounts}
+            folders={folders}
+            views={views}
+            mailInviteCalendarId={prefsQuery.data?.mail_invite_calendar_id ?? null}
+            calendarDefaultId={prefsQuery.data?.calendar_default_id ?? null}
+            dateTimePrefs={dateTimePrefs}
+            markReadDelay={syncedPrefs.markReadDelay}
+            registerPhoneBottomBar={detailOpen && isPhoneLayout}
+            apiClient={apiClient}
+            queueEngine={queueEngine}
+            cacheStore={cacheStore}
+            instanceUrl={instanceUrl}
+            isOffline={isOffline}
+            onApplyViewOverride={(viewId, action, msgIds) =>
+              handleApplyViewOverride(viewId, action, msgIds)
+            }
+            now={now}
+          />
+        )
+      : emptyDetail;
+
   return (
-    <TwoPaneLayout
-      testID="email-screen"
-      listPane={listPane}
-      detailPane={detailPane}
-      emptyDetail={emptyDetail}
-      hasSelection={Boolean(selectedThread)}
-      isDetailOpen={detailOpen}
-      onBack={() => setDetailOpen(false)}
-      backLabel="Back to inbox"
-    />
+    <AppDrawer
+      testID="email-app-drawer"
+      open={drawerOpen}
+      onOpenChange={setDrawerOpen}
+      title="Mail"
+      drawerContent={drawerContent}
+    >
+      <TwoPaneLayout
+        testID="email-screen"
+        listPane={listPane}
+        detailPane={detailPane}
+        emptyDetail={emptyDetail}
+        hasSelection={hasActiveDetail}
+        isDetailOpen={detailOpen}
+        onBack={() => setDetailOpen(false)}
+        backLabel={`Back to ${headerTitle}`}
+      />
+    </AppDrawer>
   );
 }
 
+/**
+ * Outpost Mobile Wave 1 live Email screen:
+ * - Virtualized `SectionList`/`FlatList` (no eager ScrollView maps or per-row PanResponder)
+ * - Grouped conversations vs. flat mode honoring synced `mail_conversation_grouping`
+ * - Shared `#1085` `AppDrawer` with unified views, distinct server Outbox vs. local
+ *   `"Waiting to send"`, collapsible `Views`, and per-account folder trees
+ * - Configurable two-sided swipes + Gmail-style multi-select bulk bar
+ * - On-device FTS5 hydration + tablet 2-pane framing across all 3 Surface styles.
+ */
+export function EmailScreen(props: EmailScreenProps = {}) {
+  const enclosingClient = useContext(QueryClientContext);
+  const [fallbackClient] = useState(
+    () =>
+      new QueryClient({
+        defaultOptions: { queries: { retry: false, gcTime: 0 } },
+      }),
+  );
+  useEffect(() => {
+    return () => {
+      fallbackClient.clear();
+    };
+  }, [fallbackClient]);
+  const activeClient = props.queryClient ?? enclosingClient ?? fallbackClient;
+
+  if (!enclosingClient) {
+    return (
+      <QueryClientProvider client={activeClient}>
+        <EmailScreenInner {...props} queryClient={activeClient} />
+      </QueryClientProvider>
+    );
+  }
+  return <EmailScreenInner {...props} queryClient={activeClient} />;
+}
+
 const styles = StyleSheet.create({
-  listPaneWrap: {
-    flex: 1,
-    minHeight: 0,
-    minWidth: 0,
-    position: 'relative',
-  },
-  emptyState: {
+  emptyDetail: {
     flex: 1,
     alignItems: 'center',
     justifyContent: 'center',
@@ -446,33 +1351,5 @@ const styles = StyleSheet.create({
   },
   emptyCopy: {
     textAlign: 'center',
-  },
-  resetButton: {
-    marginTop: 6,
-    paddingHorizontal: 12,
-    paddingVertical: 8,
-    borderWidth: 1,
-  },
-  undoBanner: {
-    position: 'absolute',
-    left: 0,
-    right: 0,
-    bottom: 0,
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 10,
-    borderWidth: 1,
-    paddingHorizontal: 12,
-    paddingVertical: 10,
-  },
-  undoLabel: {
-    flex: 1,
-  },
-  undoAction: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 4,
-    paddingHorizontal: 9,
-    paddingVertical: 5,
   },
 });

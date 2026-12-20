@@ -19,6 +19,7 @@ config.resolver.nodeModulesPaths = [path.resolve(projectRoot, 'node_modules')];
 config.resolver.extraNodeModules = {
   '@outpost/api-client': path.resolve(packagesRoot, 'api-client'),
   '@outpost/design-tokens': path.resolve(packagesRoot, 'design-tokens/src'),
+  '@outpost/mail-composer-core': path.resolve(packagesRoot, 'mail-composer-core'),
 };
 const escapedWebRoot = webRoot.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 const existingBlockList = config.resolver.blockList;

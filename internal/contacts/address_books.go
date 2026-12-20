@@ -23,11 +23,20 @@ type AddressBookView struct {
 	ID               string
 	Name             string
 	Slug             string
+	Color            string
 	Writable         bool
 	SyncConnectionID string
 	DAVExposed       bool
 	PhotosWritable   bool
 	ContactCount     int64
+}
+
+// AddressBookPatch updates an Address Book's name and/or display color. Name
+// edits are refused on synced Address Books; color-only edits succeed on both
+// local and synced Address Books.
+type AddressBookPatch struct {
+	Name  *string
+	Color *string
 }
 
 // LocalAddressBookView builds an AddressBookView without counting Contacts
@@ -38,6 +47,7 @@ func LocalAddressBookView(row sqlcgen.AddressBook, google bool) AddressBookView 
 		ID:               row.ID,
 		Name:             row.Name,
 		Slug:             row.Slug,
+		Color:            row.Color,
 		Writable:         writable,
 		SyncConnectionID: row.SyncConnectionID.String,
 		DAVExposed:       row.DavExposed,
@@ -73,6 +83,31 @@ func (s *Service) ListAddressBooks(ctx context.Context, workspaceID, rawCursor s
 		ID:          cursor.ID,
 		Limit:       int64(limit + 1),
 	})
+	if err != nil && isMissingAddressBookColorColumn(err) {
+		legacyRows, legacyErr := q.ListAddressBooksLegacy(ctx, sqlcgen.ListAddressBooksLegacyParams{
+			WorkspaceID: workspaceID,
+			ID:          cursor.ID,
+			Limit:       int64(limit + 1),
+		})
+		if legacyErr != nil {
+			return pagination.Page[AddressBookView]{}, legacyErr
+		}
+		rows = make([]sqlcgen.AddressBook, 0, len(legacyRows))
+		for _, r := range legacyRows {
+			rows = append(rows, sqlcgen.AddressBook{
+				ID:               r.ID,
+				WorkspaceID:      r.WorkspaceID,
+				Name:             r.Name,
+				Slug:             r.Slug,
+				DavRevision:      r.DavRevision,
+				ReadOnly:         r.ReadOnly,
+				SyncConnectionID: r.SyncConnectionID,
+				DavExposed:       r.DavExposed,
+				Color:            AddressBookPalette[0],
+			})
+		}
+		err = nil
+	}
 	if err != nil {
 		return pagination.Page[AddressBookView]{}, err
 	}
@@ -98,6 +133,28 @@ func GetAddressBookTx(ctx context.Context, q *sqlcgen.Queries, workspaceID, book
 		WorkspaceID: workspaceID,
 		ID:          bookID,
 	})
+	if err != nil && isMissingAddressBookColorColumn(err) {
+		legacy, legacyErr := q.GetAddressBookLegacy(ctx, sqlcgen.GetAddressBookLegacyParams{
+			WorkspaceID: workspaceID,
+			ID:          bookID,
+		})
+		if legacyErr != nil {
+			err = legacyErr
+		} else {
+			row = sqlcgen.AddressBook{
+				ID:               legacy.ID,
+				WorkspaceID:      legacy.WorkspaceID,
+				Name:             legacy.Name,
+				Slug:             legacy.Slug,
+				DavRevision:      legacy.DavRevision,
+				ReadOnly:         legacy.ReadOnly,
+				SyncConnectionID: legacy.SyncConnectionID,
+				DavExposed:       legacy.DavExposed,
+				Color:            AddressBookPalette[0],
+			}
+			err = nil
+		}
+	}
 	if errors.Is(err, sql.ErrNoRows) {
 		return row, httpx.NewProblem(404, "not_found", "Address Book not found")
 	}
@@ -159,7 +216,14 @@ func refuseGooglePhotoTx(ctx context.Context, q *sqlcgen.Queries, workspaceID, b
 	return err
 }
 
-func createAddressBookRowTx(ctx context.Context, q *sqlcgen.Queries, workspaceID, bookID, name string) (sqlcgen.AddressBook, error) {
+func createAddressBookRowTx(ctx context.Context, q *sqlcgen.Queries, workspaceID, bookID, name, color string) (sqlcgen.AddressBook, error) {
+	if color == "" {
+		next, err := NextAddressBookColorTx(ctx, q, workspaceID)
+		if err != nil {
+			return sqlcgen.AddressBook{}, err
+		}
+		color = next
+	}
 	base := strings.Join(strings.FieldsFunc(strings.ToLower(name), func(r rune) bool {
 		return !(r >= 'a' && r <= 'z') && !(r >= '0' && r <= '9')
 	}), "-")
@@ -173,7 +237,32 @@ func createAddressBookRowTx(ctx context.Context, q *sqlcgen.Queries, workspaceID
 			WorkspaceID: workspaceID,
 			Name:        name,
 			Slug:        slug,
+			Color:       color,
 		})
+		if err != nil && isMissingAddressBookColorColumn(err) {
+			legacy, legacyErr := q.CreateAddressBookLegacy(ctx, sqlcgen.CreateAddressBookLegacyParams{
+				ID:          bookID,
+				WorkspaceID: workspaceID,
+				Name:        name,
+				Slug:        slug,
+			})
+			if legacyErr != nil {
+				err = legacyErr
+			} else {
+				row = sqlcgen.AddressBook{
+					ID:               legacy.ID,
+					WorkspaceID:      legacy.WorkspaceID,
+					Name:             legacy.Name,
+					Slug:             legacy.Slug,
+					DavRevision:      legacy.DavRevision,
+					ReadOnly:         legacy.ReadOnly,
+					SyncConnectionID: legacy.SyncConnectionID,
+					DavExposed:       legacy.DavExposed,
+					Color:            color,
+				}
+				err = nil
+			}
+		}
 		if !errors.Is(err, sql.ErrNoRows) {
 			return row, err
 		}
@@ -182,9 +271,16 @@ func createAddressBookRowTx(ctx context.Context, q *sqlcgen.Queries, workspaceID
 }
 
 // CreateAddressBookTx creates an Address Book inside the caller's write
-// transaction and records the Workspace change. When bookID is empty, a fresh
-// Address Book ID is generated.
+// transaction with the next unused palette color and records the Workspace
+// change. When bookID is empty, a fresh Address Book ID is generated.
 func (s *Service) CreateAddressBookTx(ctx context.Context, q *sqlcgen.Queries, origin Origin, workspaceID, bookID, rawName string) (sqlcgen.AddressBook, error) {
+	return s.CreateAddressBookWithColorTx(ctx, q, origin, workspaceID, bookID, rawName, "")
+}
+
+// CreateAddressBookWithColorTx creates an Address Book inside the caller's
+// write transaction and records the Workspace change. When rawColor is empty,
+// it chooses the next unused preset color in workspaceID.
+func (s *Service) CreateAddressBookWithColorTx(ctx context.Context, q *sqlcgen.Queries, origin Origin, workspaceID, bookID, rawName, rawColor string) (sqlcgen.AddressBook, error) {
 	if err := origin.Validate(); err != nil {
 		return sqlcgen.AddressBook{}, err
 	}
@@ -195,6 +291,14 @@ func (s *Service) CreateAddressBookTx(ctx context.Context, q *sqlcgen.Queries, o
 			return sqlcgen.AddressBook{}, httpx.NewProblem(422, "invalid_address_book_name", "Enter an Address Book name")
 		}
 	}
+	color := ""
+	if rawColor != "" {
+		normalized, ok := NormalizeAddressBookColor(rawColor)
+		if !ok {
+			return sqlcgen.AddressBook{}, httpx.NewProblem(422, "invalid_address_book_color", "Color must be a #rrggbb hex value")
+		}
+		color = normalized
+	}
 	if bookID == "" {
 		var err error
 		bookID, err = id.New(id.PrefixAddressBook)
@@ -202,7 +306,7 @@ func (s *Service) CreateAddressBookTx(ctx context.Context, q *sqlcgen.Queries, o
 			return sqlcgen.AddressBook{}, err
 		}
 	}
-	row, err := createAddressBookRowTx(ctx, q, workspaceID, bookID, name)
+	row, err := createAddressBookRowTx(ctx, q, workspaceID, bookID, name, color)
 	if err != nil {
 		return sqlcgen.AddressBook{}, err
 	}
@@ -212,19 +316,21 @@ func (s *Service) CreateAddressBookTx(ctx context.Context, q *sqlcgen.Queries, o
 	return row, nil
 }
 
-// RenameAddressBook renames a local Address Book inside an authorized write
-// transaction.
-func (s *Service) RenameAddressBook(ctx context.Context, p *authctx.Principal, origin Origin, bookID, rawName string) (AddressBookView, error) {
+// UpdateAddressBook updates an Address Book's name and/or display color inside
+// an authorized write transaction. Name edits are refused on synced Address
+// Books with 409 synced_address_book, while color-only updates succeed on both
+// local and synced Address Books.
+func (s *Service) UpdateAddressBook(ctx context.Context, p *authctx.Principal, origin Origin, bookID string, patch AddressBookPatch) (AddressBookView, error) {
 	if err := origin.Validate(); err != nil {
 		return AddressBookView{}, err
 	}
-	name := strings.TrimSpace(rawName)
-	if name == "" {
-		return AddressBookView{}, httpx.NewProblem(422, "invalid_address_book_name", "Enter an Address Book name")
+	validated, err := validateAddressBookPatch(origin, patch)
+	if err != nil {
+		return AddressBookView{}, err
 	}
 	var out AddressBookView
-	err := s.writeTx(ctx, p, func(ctx context.Context, q *sqlcgen.Queries, workspace string) error {
-		row, err := s.RenameAddressBookTx(ctx, q, origin, workspace, bookID, name)
+	err = s.writeTx(ctx, p, func(ctx context.Context, q *sqlcgen.Queries, workspace string) error {
+		row, err := s.UpdateAddressBookTx(ctx, q, origin, workspace, bookID, validated)
 		if err != nil {
 			return err
 		}
@@ -234,37 +340,92 @@ func (s *Service) RenameAddressBook(ctx context.Context, p *authctx.Principal, o
 	return out, err
 }
 
-// RenameAddressBookTx renames an Address Book inside the caller's write
-// transaction. Non-mirror origins refuse synced Address Books.
-func (s *Service) RenameAddressBookTx(ctx context.Context, q *sqlcgen.Queries, origin Origin, workspaceID, bookID, name string) (sqlcgen.AddressBook, error) {
+func validateAddressBookPatch(origin Origin, patch AddressBookPatch) (AddressBookPatch, error) {
+	if patch.Name == nil && patch.Color == nil {
+		return AddressBookPatch{}, httpx.NewProblem(422, "invalid_address_book_settings", "Supply an Address Book name or color")
+	}
+	out := patch
+	if patch.Name != nil && origin.Kind() != OriginKindProviderMirror {
+		trimmed := strings.TrimSpace(*patch.Name)
+		if trimmed == "" || len(trimmed) > 128 {
+			return AddressBookPatch{}, httpx.NewProblem(422, "invalid_address_book_name", "Enter an Address Book name")
+		}
+		out.Name = &trimmed
+	}
+	if patch.Color != nil {
+		normalized, ok := NormalizeAddressBookColor(*patch.Color)
+		if !ok {
+			return AddressBookPatch{}, httpx.NewProblem(422, "invalid_address_book_color", "Color must be a #rrggbb hex value")
+		}
+		out.Color = &normalized
+	}
+	return out, nil
+}
+
+// UpdateAddressBookTx updates an Address Book's name and/or color inside the
+// caller's write transaction. Non-mirror origins refuse name edits on synced
+// Address Books while allowing color-only updates.
+func (s *Service) UpdateAddressBookTx(ctx context.Context, q *sqlcgen.Queries, origin Origin, workspaceID, bookID string, patch AddressBookPatch) (sqlcgen.AddressBook, error) {
 	if err := origin.Validate(); err != nil {
 		return sqlcgen.AddressBook{}, err
 	}
-	var row sqlcgen.AddressBook
-	var err error
-	if origin.Kind() == OriginKindProviderMirror {
-		row, err = GetAddressBookTx(ctx, q, workspaceID, bookID)
-	} else {
-		row, err = localAddressBookForEditTx(ctx, q, workspaceID, bookID)
-	}
+	validated, err := validateAddressBookPatch(origin, patch)
 	if err != nil {
 		return sqlcgen.AddressBook{}, err
 	}
-	if row.Name != name {
+	row, err := GetAddressBookTx(ctx, q, workspaceID, bookID)
+	if err != nil {
+		return sqlcgen.AddressBook{}, err
+	}
+	if validated.Name != nil && origin.Kind() != OriginKindProviderMirror && row.SyncConnectionID.Valid {
+		return sqlcgen.AddressBook{}, httpx.NewProblem(409, "synced_address_book", "This Address Book follows a provider account. Change it there, or disconnect the account in Settings.")
+	}
+	nextName := row.Name
+	if validated.Name != nil {
+		nextName = *validated.Name
+	}
+	nextColor := row.Color
+	if validated.Color != nil {
+		nextColor = *validated.Color
+	}
+	if nextName != row.Name || nextColor != row.Color {
 		// The slug, and so the CardDAV URL, stays the same.
-		if err := q.SetSyncedAddressBookName(ctx, sqlcgen.SetSyncedAddressBookNameParams{
+		row, err = q.UpdateAddressBook(ctx, sqlcgen.UpdateAddressBookParams{
 			WorkspaceID: workspaceID,
 			ID:          row.ID,
-			Name:        name,
-		}); err != nil {
+			Name:        nextName,
+			Color:       nextColor,
+		})
+		if err != nil {
 			return sqlcgen.AddressBook{}, err
 		}
 		if err := s.RecordAddressBookChangeTx(ctx, q, workspaceID, row.ID, wsync.OpUpsert); err != nil {
 			return sqlcgen.AddressBook{}, err
 		}
-		row.Name = name
+	}
+	// Record an explicit user color choice even on a no-op PATCH so the first
+	// sync does not overwrite the chosen color with a provider default.
+	if validated.Color != nil && row.SyncConnectionID.Valid && origin.Kind() != OriginKindProviderMirror {
+		if err := q.SetDAVAddressBookColorPreference(ctx, sqlcgen.SetDAVAddressBookColorPreferenceParams{
+			WorkspaceID:   workspaceID,
+			AddressBookID: sql.NullString{String: row.ID, Valid: true},
+		}); err != nil {
+			return sqlcgen.AddressBook{}, err
+		}
 	}
 	return row, nil
+}
+
+// RenameAddressBook renames a local Address Book inside an authorized write
+// transaction.
+func (s *Service) RenameAddressBook(ctx context.Context, p *authctx.Principal, origin Origin, bookID, rawName string) (AddressBookView, error) {
+	return s.UpdateAddressBook(ctx, p, origin, bookID, AddressBookPatch{Name: &rawName})
+}
+
+// RenameAddressBookTx renames an Address Book inside the caller's write
+// transaction. Non-mirror origins refuse synced Address Books.
+func (s *Service) RenameAddressBookTx(ctx context.Context, q *sqlcgen.Queries, origin Origin, workspaceID, bookID, name string) (sqlcgen.AddressBook, error) {
+	return s.UpdateAddressBookTx(ctx, q, origin, workspaceID, bookID, AddressBookPatch{Name: &name})
 }
 
 // DeleteAddressBook deletes a local Address Book along with its Contacts and

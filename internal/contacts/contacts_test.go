@@ -607,3 +607,257 @@ func TestContactsIndexAndBidirectionalCursor(t *testing.T) {
 	resp, body = apiclient.DoJSON(t, f.TI, "GET", listPath+"?sort=last&direction=before&cursor="+url.QueryEscape(groupIdx.ContactJump.Cursor), nil, f.AliceCookie, nil)
 	apiclient.AssertStatus(t, resp, body, 400, "invalid_cursor")
 }
+
+func TestUnifiedContactsListAndIndexHTTP(t *testing.T) {
+	t.Parallel()
+	f := newContactsFixture(t)
+	headers := apiclient.SameOriginHeaders(f.TI)
+
+	bookA := createAddressBookFor(t, f, f.AliceCookie, "Personal")
+	bookB := createAddressBookFor(t, f, f.AliceCookie, "Work")
+	bobBook := createAddressBookFor(t, f, f.BobCookie, "Bob Book")
+
+	// Seed Bob's contact to verify unified endpoints never leak across Workspaces.
+	resp, body := apiclient.DoJSON(t, f.TI, http.MethodPost, addressBooksPath+"/"+bobBook.ID+"/contacts", map[string]string{
+		"first_name": "BobSecret",
+		"last_name":  "Isolated",
+	}, f.BobCookie, headers)
+	apiclient.AssertStatus(t, resp, body, http.StatusCreated, "")
+	bobContactID := apiclient.Decode[struct{ ID string }](t, body).ID
+
+	resp, body = apiclient.DoJSON(t, f.TI, http.MethodPost, addressBooksPath+"/"+bobBook.ID+"/groups", map[string]string{
+		"name": "Bob Group",
+	}, f.BobCookie, headers)
+	apiclient.AssertStatus(t, resp, body, http.StatusCreated, "")
+	bobGroupID := apiclient.Decode[struct{ ID string }](t, body).ID
+
+	// Seed contacts across both of Alice's books spanning #, A–Z, accented, and non-Latin names.
+	type seeded struct {
+		bookID string
+		first  string
+		last   string
+	}
+	seed := []seeded{
+		{bookA.ID, "411", "Info"},
+		{bookB.ID, "Alice", "Young"},
+		{bookA.ID, "Anna", "Zimmer"},
+		{bookB.ID, "Bob", "Brown"},
+		{bookA.ID, "Clara", "Mills"},
+		{bookB.ID, "Eva", "North"},
+		{bookA.ID, "Zed", "Adams"},
+		{bookB.ID, "Åsa", "Lind"},
+		{bookA.ID, "Élodie", "Dupont"},
+		{bookB.ID, "東京", "Office"},
+	}
+	idsByFirst := map[string]string{}
+	bookByID := map[string]string{}
+	for _, c := range seed {
+		resp, body = apiclient.DoJSON(t, f.TI, http.MethodPost, addressBooksPath+"/"+c.bookID+"/contacts", map[string]string{
+			"first_name": c.first,
+			"last_name":  c.last,
+		}, f.AliceCookie, headers)
+		apiclient.AssertStatus(t, resp, body, http.StatusCreated, "")
+		created := apiclient.Decode[struct {
+			ID            string `json:"id"`
+			AddressBookID string `json:"address_book_id"`
+		}](t, body)
+		if created.AddressBookID != c.bookID {
+			t.Fatalf("created contact address_book_id = %q, want %q", created.AddressBookID, c.bookID)
+		}
+		idsByFirst[c.first] = created.ID
+		bookByID[created.ID] = c.bookID
+	}
+
+	// Create a Contact Group in bookA containing Anna and Zed.
+	resp, body = apiclient.DoJSON(t, f.TI, http.MethodPost, addressBooksPath+"/"+bookA.ID+"/groups", map[string]string{
+		"name": "Inner Circle",
+	}, f.AliceCookie, headers)
+	apiclient.AssertStatus(t, resp, body, http.StatusCreated, "")
+	group := apiclient.Decode[struct{ ID, ETag string }](t, body)
+	patchHeaders := apiclient.SameOriginHeaders(f.TI)
+	patchHeaders["If-Match"] = group.ETag
+	resp, body = apiclient.DoJSON(t, f.TI, http.MethodPatch, "/api/v1/contact-groups/"+group.ID, map[string]any{
+		"add_contact_ids": []string{idsByFirst["Anna"], idsByFirst["Zed"]},
+	}, f.AliceCookie, patchHeaders)
+	apiclient.AssertStatus(t, resp, body, http.StatusOK, "")
+
+	type pagePayload struct {
+		Items []struct {
+			ID            string `json:"id"`
+			AddressBookID string `json:"address_book_id"`
+			FirstName     string `json:"first_name"`
+			LastName      string `json:"last_name"`
+		} `json:"items"`
+		NextCursor *string `json:"next_cursor"`
+		HasMore    bool    `json:"has_more"`
+	}
+
+	// Per-book list responses must also include address_book_id on every ContactSummary.
+	resp, body = apiclient.DoJSON(t, f.TI, http.MethodGet, addressBooksPath+"/"+bookA.ID+"/contacts?limit=50", nil, f.AliceCookie, nil)
+	apiclient.AssertStatus(t, resp, body, http.StatusOK, "")
+	perBookPage := apiclient.Decode[pagePayload](t, body)
+	if len(perBookPage.Items) != 5 {
+		t.Fatalf("per-book len = %d, want 5", len(perBookPage.Items))
+	}
+	for _, it := range perBookPage.Items {
+		if it.AddressBookID != bookA.ID {
+			t.Fatalf("per-book item %s address_book_id = %q, want %q", it.ID, it.AddressBookID, bookA.ID)
+		}
+	}
+
+	unifiedListPath := contactsPath
+	unifiedIndexPath := contactsPath + "/index"
+
+	for _, sortMode := range []string{"first", "last"} {
+		t.Run("sort_"+sortMode, func(t *testing.T) {
+			resp, body := apiclient.DoJSON(t, f.TI, http.MethodGet, unifiedListPath+"?sort="+sortMode+"&limit=50", nil, f.AliceCookie, nil)
+			apiclient.AssertStatus(t, resp, body, http.StatusOK, "")
+			full := apiclient.Decode[pagePayload](t, body)
+			if len(full.Items) != len(seed) {
+				t.Fatalf("unified list len = %d, want %d", len(full.Items), len(seed))
+			}
+			allIDs := make([]string, len(full.Items))
+			for i, it := range full.Items {
+				allIDs[i] = it.ID
+				if it.AddressBookID != bookByID[it.ID] {
+					t.Fatalf("unified item %s address_book_id = %q, want %q", it.ID, it.AddressBookID, bookByID[it.ID])
+				}
+			}
+
+			// Verify cross-book sort order explicitly.
+			if sortMode == "first" {
+				wantFirstOrder := []string{
+					idsByFirst["411"], idsByFirst["Alice"], idsByFirst["Anna"], idsByFirst["Bob"],
+					idsByFirst["Clara"], idsByFirst["Eva"], idsByFirst["Zed"], idsByFirst["Åsa"],
+					idsByFirst["Élodie"], idsByFirst["東京"],
+				}
+				if !slices.Equal(allIDs, wantFirstOrder) {
+					t.Fatalf("sort=first order = %v, want %v", allIDs, wantFirstOrder)
+				}
+			} else {
+				wantLastOrder := []string{
+					idsByFirst["Zed"], idsByFirst["Bob"], idsByFirst["Élodie"], idsByFirst["411"],
+					idsByFirst["Åsa"], idsByFirst["Clara"], idsByFirst["Eva"], idsByFirst["東京"],
+					idsByFirst["Alice"], idsByFirst["Anna"],
+				}
+				if !slices.Equal(allIDs, wantLastOrder) {
+					t.Fatalf("sort=last order = %v, want %v", allIDs, wantLastOrder)
+				}
+			}
+
+			// Fetch unified index with contact_id jump targeting Clara.
+			targetID := idsByFirst["Clara"]
+			resp, body = apiclient.DoJSON(t, f.TI, http.MethodGet, unifiedIndexPath+"?sort="+sortMode+"&contact_id="+url.QueryEscape(targetID), nil, f.AliceCookie, nil)
+			apiclient.AssertStatus(t, resp, body, http.StatusOK, "")
+			idx := apiclient.Decode[contacts.ContactsIndex](t, body)
+			if idx.TotalCount != len(seed) {
+				t.Fatalf("unified index total_count = %d, want %d", idx.TotalCount, len(seed))
+			}
+
+			// Every section start_cursor walks forward and backward across both books.
+			for _, sec := range idx.Sections {
+				var forward []string
+				cur := sec.StartCursor
+				for {
+					resp, body := apiclient.DoJSON(t, f.TI, http.MethodGet, unifiedListPath+"?sort="+sortMode+"&direction=after&limit=2&cursor="+url.QueryEscape(cur), nil, f.AliceCookie, nil)
+					apiclient.AssertStatus(t, resp, body, http.StatusOK, "")
+					p := apiclient.Decode[pagePayload](t, body)
+					for _, it := range p.Items {
+						if it.AddressBookID != bookByID[it.ID] {
+							t.Fatalf("paged item %s address_book_id = %q, want %q", it.ID, it.AddressBookID, bookByID[it.ID])
+						}
+						forward = append(forward, it.ID)
+					}
+					if !p.HasMore {
+						break
+					}
+					cur = *p.NextCursor
+				}
+				if !slices.Equal(forward, allIDs[sec.Offset:]) {
+					t.Fatalf("forward from section %s (offset %d) = %v, want %v", sec.Letter, sec.Offset, forward, allIDs[sec.Offset:])
+				}
+
+				var backward []string
+				cur = sec.StartCursor
+				for {
+					resp, body := apiclient.DoJSON(t, f.TI, http.MethodGet, unifiedListPath+"?sort="+sortMode+"&direction=before&limit=2&cursor="+url.QueryEscape(cur), nil, f.AliceCookie, nil)
+					apiclient.AssertStatus(t, resp, body, http.StatusOK, "")
+					p := apiclient.Decode[pagePayload](t, body)
+					pageIDs := make([]string, len(p.Items))
+					for i, it := range p.Items {
+						pageIDs[i] = it.ID
+					}
+					backward = append(pageIDs, backward...)
+					if !p.HasMore {
+						break
+					}
+					cur = *p.NextCursor
+				}
+				if !slices.Equal(backward, allIDs[:sec.Offset]) {
+					t.Fatalf("backward from section %s (offset %d) = %v, want %v", sec.Letter, sec.Offset, backward, allIDs[:sec.Offset])
+				}
+			}
+
+			// Verify contact_jump cursor lands on targetID (after) and predecessor (before).
+			wantOffset := slices.Index(allIDs, targetID)
+			if idx.ContactJump == nil || idx.ContactJump.Offset != wantOffset || idx.ContactJump.Cursor == "" {
+				t.Fatalf("unified contact_jump = %+v, want offset %d", idx.ContactJump, wantOffset)
+			}
+			resp, body = apiclient.DoJSON(t, f.TI, http.MethodGet, unifiedListPath+"?sort="+sortMode+"&direction=after&limit=1&cursor="+url.QueryEscape(idx.ContactJump.Cursor), nil, f.AliceCookie, nil)
+			apiclient.AssertStatus(t, resp, body, http.StatusOK, "")
+			afterJump := apiclient.Decode[pagePayload](t, body)
+			if len(afterJump.Items) != 1 || afterJump.Items[0].ID != targetID {
+				t.Fatalf("after contact_jump = %+v, want %s", afterJump.Items, targetID)
+			}
+			resp, body = apiclient.DoJSON(t, f.TI, http.MethodGet, unifiedListPath+"?sort="+sortMode+"&direction=before&limit=1&cursor="+url.QueryEscape(idx.ContactJump.Cursor), nil, f.AliceCookie, nil)
+			apiclient.AssertStatus(t, resp, body, http.StatusOK, "")
+			beforeJump := apiclient.Decode[pagePayload](t, body)
+			if len(beforeJump.Items) != 1 || beforeJump.Items[0].ID != allIDs[wantOffset-1] {
+				t.Fatalf("before contact_jump = %+v, want %s", beforeJump.Items, allIDs[wantOffset-1])
+			}
+		})
+	}
+
+	// Group filter on unified list and index.
+	resp, body = apiclient.DoJSON(t, f.TI, http.MethodGet, unifiedIndexPath+"?group_id="+url.QueryEscape(group.ID)+"&contact_id="+url.QueryEscape(idsByFirst["Zed"]), nil, f.AliceCookie, nil)
+	apiclient.AssertStatus(t, resp, body, http.StatusOK, "")
+	groupIdx := apiclient.Decode[contacts.ContactsIndex](t, body)
+	if groupIdx.TotalCount != 2 || groupIdx.ContactJump == nil || groupIdx.ContactJump.Offset != 1 {
+		t.Fatalf("unified group index = %+v, want total=2 jump offset=1", groupIdx)
+	}
+	resp, body = apiclient.DoJSON(t, f.TI, http.MethodGet, unifiedListPath+"?group_id="+url.QueryEscape(group.ID)+"&direction=before&limit=5&cursor="+url.QueryEscape(groupIdx.ContactJump.Cursor), nil, f.AliceCookie, nil)
+	apiclient.AssertStatus(t, resp, body, http.StatusOK, "")
+	groupBefore := apiclient.Decode[pagePayload](t, body)
+	if len(groupBefore.Items) != 1 || groupBefore.Items[0].ID != idsByFirst["Anna"] || groupBefore.Items[0].AddressBookID != bookA.ID {
+		t.Fatalf("unified group before = %+v, want Anna in bookA", groupBefore.Items)
+	}
+
+	// Per-book cursor must not be accepted on unified endpoint and vice versa.
+	resp, body = apiclient.DoJSON(t, f.TI, http.MethodGet, addressBooksPath+"/"+bookA.ID+"/contacts/index", nil, f.AliceCookie, nil)
+	apiclient.AssertStatus(t, resp, body, http.StatusOK, "")
+	perBookIdx := apiclient.Decode[contacts.ContactsIndex](t, body)
+	resp, body = apiclient.DoJSON(t, f.TI, http.MethodGet, unifiedListPath+"?cursor="+url.QueryEscape(perBookIdx.Sections[0].StartCursor), nil, f.AliceCookie, nil)
+	apiclient.AssertStatus(t, resp, body, http.StatusBadRequest, "invalid_cursor")
+
+	resp, body = apiclient.DoJSON(t, f.TI, http.MethodGet, addressBooksPath+"/"+bookA.ID+"/contacts?cursor="+url.QueryEscape(groupIdx.ContactJump.Cursor), nil, f.AliceCookie, nil)
+	apiclient.AssertStatus(t, resp, body, http.StatusBadRequest, "invalid_cursor")
+
+	// Cross-Workspace isolation: Alice cannot pass Bob's group_id or contact_id;
+	// Bob's unified list and index only see Bob's single contact.
+	resp, body = apiclient.DoJSON(t, f.TI, http.MethodGet, unifiedListPath+"?group_id="+url.QueryEscape(bobGroupID), nil, f.AliceCookie, nil)
+	apiclient.AssertStatus(t, resp, body, http.StatusNotFound, "not_found")
+	resp, body = apiclient.DoJSON(t, f.TI, http.MethodGet, unifiedIndexPath+"?contact_id="+url.QueryEscape(bobContactID), nil, f.AliceCookie, nil)
+	apiclient.AssertStatus(t, resp, body, http.StatusNotFound, "not_found")
+
+	resp, body = apiclient.DoJSON(t, f.TI, http.MethodGet, unifiedListPath, nil, f.BobCookie, nil)
+	apiclient.AssertStatus(t, resp, body, http.StatusOK, "")
+	bobUnified := apiclient.Decode[pagePayload](t, body)
+	if len(bobUnified.Items) != 1 || bobUnified.Items[0].ID != bobContactID || bobUnified.Items[0].AddressBookID != bobBook.ID {
+		t.Fatalf("Bob unified contacts leaked Alice's rows: %+v", bobUnified.Items)
+	}
+	resp, body = apiclient.DoJSON(t, f.TI, http.MethodGet, unifiedIndexPath, nil, f.BobCookie, nil)
+	apiclient.AssertStatus(t, resp, body, http.StatusOK, "")
+	if bobIdx := apiclient.Decode[contacts.ContactsIndex](t, body); bobIdx.TotalCount != 1 {
+		t.Fatalf("Bob unified index total_count = %d, want 1", bobIdx.TotalCount)
+	}
+}

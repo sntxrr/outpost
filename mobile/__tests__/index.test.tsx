@@ -99,7 +99,7 @@ describe('App entry and shell integration', () => {
       expect(
         StyleSheet.flatten(screen.getByTestId('shell-header-row').props.style).height,
       ).toBe(44);
-      expect(screen.getByTestId('email-mailbox-picker')).toBeTruthy();
+      expect(screen.getByTestId('email-drawer-toggle')).toBeTruthy();
       expect(screen.queryByTestId('email-filter-bar')).toBeNull();
       expect(screen.queryByTestId('tasks-list-picker')).toBeNull();
       expect(screen.queryByTestId('notes-folder-picker')).toBeNull();
@@ -112,7 +112,7 @@ describe('App entry and shell integration', () => {
       await fireEvent.press(screen.getByTestId('nav-tab-tasks'));
       expect(screen.getByTestId('tasks-list-picker')).toBeTruthy();
       expect(screen.queryByTestId('tasks-toolbar')).toBeNull();
-      expect(screen.queryByTestId('email-mailbox-picker')).toBeNull();
+      expect(screen.queryByTestId('email-drawer-toggle')).toBeNull();
       expect(screen.queryByTestId('notes-folder-picker')).toBeNull();
       expect(screen.queryByTestId('notes-new-button')).toBeNull();
       expect(
@@ -124,7 +124,7 @@ describe('App entry and shell integration', () => {
       expect(screen.getByTestId('notes-folder-picker')).toBeTruthy();
       expect(screen.queryByTestId('notes-folder-strip-bar')).toBeNull();
       expect(screen.getByTestId('notes-new-button')).toBeTruthy();
-      expect(screen.queryByTestId('email-mailbox-picker')).toBeNull();
+      expect(screen.queryByTestId('email-drawer-toggle')).toBeNull();
       expect(screen.queryByTestId('tasks-list-picker')).toBeNull();
       expect(
         StyleSheet.flatten(screen.getByTestId('shell-header').props.style).borderBottomWidth,

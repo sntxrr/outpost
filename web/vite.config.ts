@@ -225,10 +225,17 @@ export default defineConfig({
     appearanceBootstrap(),
   ],
   resolve: {
-    dedupe: ['@tanstack/react-query', 'openapi-fetch'],
+    dedupe: [
+      '@tanstack/react-query',
+      '@tiptap/core',
+      '@tiptap/pm',
+      '@tiptap/react',
+      '@tiptap/starter-kit',
+      'openapi-fetch',
+    ],
   },
   optimizeDeps: {
-    exclude: ['@outpost/api-client'],
+    exclude: ['@outpost/api-client', '@outpost/mail-composer-core'],
   },
   build: {
     outDir: 'build',

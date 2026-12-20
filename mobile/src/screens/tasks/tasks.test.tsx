@@ -104,33 +104,28 @@ describe('TasksScreen prototype', () => {
   it('folds task views and lists into ShellHeader and removes the redundant filter strip on phone', async () => {
     await renderTasks({ width: 375, height: 667 });
 
-    // List/view picker lives inside ShellHeader's title slot (no redundant toolbar below it).
+    // Title-caret drawer trigger lives inside ShellHeader's title slot (no redundant toolbar below it).
     const titleSlot = screen.getByTestId('shell-header-title-slot');
     const picker = within(titleSlot).getByTestId('tasks-list-picker');
     expect(StyleSheet.flatten(picker.props.style).minHeight).toBeGreaterThanOrEqual(44);
-    expect(screen.getByTestId('tasks-list-picker-count').props.children).toBe(
-      syntheticTasks.length,
-    );
     expect(screen.queryByTestId('tasks-toolbar')).toBeNull();
     expect(
       StyleSheet.flatten(screen.getByTestId('shell-header').props.style).borderBottomWidth,
     ).toBe(1);
 
-    // Open header picker and switch to Active view, then to Personal list.
+    // Open Tasks App Drawer (views, lists, tags) and switch to Active view, then to Personal list.
     await fireEvent.press(picker);
+    expect(screen.getByTestId('tasks-app-drawer-overlay')).toBeTruthy();
+    expect(screen.getByTestId('tasks-drawer-tags-section')).toBeTruthy();
     await fireEvent.press(screen.getByTestId('tasks-status-filter-active'));
-    const activeTasks = syntheticTasks.filter((t) => t.column_id !== 'done');
-    expect(screen.getByTestId('tasks-list-picker-count').props.children).toBe(
-      activeTasks.length,
-    );
+    expect(screen.queryByTestId('tasks-app-drawer-overlay')).toBeNull();
+    const doneTask = syntheticTasks.find((t) => t.column_id === 'done')!;
+    expect(screen.queryByTestId(`task-list-row-${doneTask.id}`)).toBeNull();
 
     await fireEvent.press(screen.getByTestId('tasks-list-picker'));
     await fireEvent.press(screen.getByTestId('tasks-list-filter-lst_personal'));
     const personalTasks = syntheticTasks.filter((t) => t.list_id === 'lst_personal');
     const nonPersonalTask = syntheticTasks.find((t) => t.list_id !== 'lst_personal')!;
-    expect(screen.getByTestId('tasks-list-picker-count').props.children).toBe(
-      personalTasks.length,
-    );
     expect(screen.getByTestId(`task-list-row-${personalTasks[0]!.id}`)).toBeTruthy();
     expect(screen.queryByTestId(`task-list-row-${nonPersonalTask.id}`)).toBeNull();
   });
@@ -171,8 +166,7 @@ describe('TasksScreen prototype', () => {
     expect(screen.getByTestId('tasks-board-column-count-todo').props.children).toBe(5);
     expect(screen.getByTestId('tasks-board-column-count-done').props.children).toBe(5);
 
-    // Filtering by list via ShellHeader picker narrows visible Board tasks accurately.
-    await fireEvent.press(screen.getByTestId('tasks-list-picker'));
+    // Filtering by list via the persistent wide-tablet App Drawer narrows visible Board tasks accurately.
     await fireEvent.press(screen.getByTestId('tasks-list-filter-lst_personal'));
     const personalCount = syntheticTasks.filter(
       (t) => t.list_id === 'lst_personal',

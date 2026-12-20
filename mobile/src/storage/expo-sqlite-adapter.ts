@@ -3,6 +3,7 @@ import type { SQLiteBindParams, SQLiteDatabase } from 'expo-sqlite';
 import type { StorageRootPaths } from './paths';
 import {
   SQLITE_SIDECAR_SUFFIXES,
+  type BinaryFileStore,
   type SqliteBindValue,
   type SqliteDatabase,
   type SqliteDatabaseDriver,
@@ -326,6 +327,50 @@ export function createExpoTextFileStore(): TextFileStore {
       if (file.exists) {
         file.delete();
       }
+    },
+  };
+}
+
+/**
+ * Expo binary file store backed by `expo-file-system` for durable unsent
+ * attachment and inline-image bytes in the backup-excluded persistent tier.
+ */
+export function createExpoBinaryFileStore(): BinaryFileStore {
+  return {
+    async readBytes(filePath: string): Promise<Uint8Array | null> {
+      const { File } = await loadExpoFileSystemModule();
+      const file = new File(toFileUri(filePath));
+      if (!file.exists) {
+        return null;
+      }
+      return file.bytes();
+    },
+
+    async writeBytes(filePath: string, bytes: Uint8Array): Promise<void> {
+      const { Directory, File } = await loadExpoFileSystemModule();
+      const trimmed = filePath.replace(/\/+$/, '');
+      const slashIndex = trimmed.lastIndexOf('/');
+      if (slashIndex > 0) {
+        const parentDir = new Directory(toFileUri(trimmed.slice(0, slashIndex)));
+        if (!parentDir.exists) {
+          parentDir.create({ intermediates: true, idempotent: true });
+        }
+      }
+      const file = new File(toFileUri(filePath));
+      file.write(bytes);
+    },
+
+    async deleteFile(filePath: string): Promise<void> {
+      const { File } = await loadExpoFileSystemModule();
+      const file = new File(toFileUri(filePath));
+      if (file.exists) {
+        file.delete();
+      }
+    },
+
+    async exists(filePath: string): Promise<boolean> {
+      const { File } = await loadExpoFileSystemModule();
+      return new File(toFileUri(filePath)).exists;
     },
   };
 }

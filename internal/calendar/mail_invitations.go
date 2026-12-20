@@ -115,115 +115,166 @@ func (s *Service) ReadEmailInvitation(ctx context.Context, workspaceID string, m
 	return view, MapError(err)
 }
 
+// RespondEmailInvitationOptions carries optional hooks that run inside the
+// same write transaction as RespondToEmailInvitationWithOptions so callers can
+// check and record idempotency responses atomically with the event mutation.
+type RespondEmailInvitationOptions struct {
+	// LoadReplay runs before any mutation inside the write transaction. When
+	// replayed is true, RespondToEmailInvitationWithOptions returns without
+	// modifying state or invoking Remember.
+	LoadReplay func(ctx context.Context, q *sqlcgen.Queries) (replayed bool, err error)
+	// Remember runs after the mutation and after recomputing the post-mutation
+	// invitation view inside the same write transaction.
+	Remember func(ctx context.Context, q *sqlcgen.Queries, view EmailInvitationView) error
+}
+
 // RespondToEmailInvitation records status on the saved (or newly saved) event
 // for an email REQUEST invitation and queues the attendee reply when needed.
 // rememberCalendar reports whether a new local event was saved in calendarID
 // and the caller may persist calendarID as the User's preferred invite Calendar.
 func (s *Service) RespondToEmailInvitation(ctx context.Context, p *authctx.Principal, msg EmailInvitationMessage, inv Invitation, status, calendarID string) (bool, error) {
+	remember, _, _, err := s.RespondToEmailInvitationWithOptions(ctx, p, msg, inv, status, calendarID, RespondEmailInvitationOptions{})
+	return remember, err
+}
+
+// RespondToEmailInvitationWithOptions is RespondToEmailInvitation with optional
+// single-transaction idempotency replay/remember hooks. It returns whether the
+// caller should remember calendarID, the post-mutation view (empty when
+// replayed), and whether LoadReplay short-circuited the transaction.
+func (s *Service) RespondToEmailInvitationWithOptions(ctx context.Context, p *authctx.Principal, msg EmailInvitationMessage, inv Invitation, status, calendarID string, opts RespondEmailInvitationOptions) (bool, EmailInvitationView, bool, error) {
 	remember := false
+	replayed := false
+	var postView EmailInvitationView
 	err := s.writeTx(ctx, p, func(ctx context.Context, q *sqlcgen.Queries, workspace string) error {
-		synced, local, err := invitationCopiesTx(ctx, q, workspace, inv, msg.AccountEmail)
+		if opts.LoadReplay != nil {
+			hit, err := opts.LoadReplay(ctx, q)
+			if err != nil {
+				return err
+			}
+			if hit {
+				replayed = true
+				return nil
+			}
+		}
+		if err := s.respondToEmailInvitationTx(ctx, q, p, workspace, msg, inv, status, calendarID, &remember); err != nil {
+			return err
+		}
+		var err error
+		postView, err = invitationViewTx(ctx, q, workspace, msg, inv)
 		if err != nil {
 			return err
 		}
-		if synced != nil {
-			// The provider tells the organizer.
-			if inv.RecurrenceID != "" {
-				if allowed, reason := canReplyEmailInvitation(ctx, EmailInvitationView{}, inv, msg, synced, local); !allowed {
-					return httpx.NewProblem(409, "cannot_reply", reason)
-				}
-				if ParticipationForOccurrence(synced.row.Ical, synced.address, inv.RecurrenceID) == status {
-					return nil
-				}
-				payload, err := respondOccurrence(ctx, synced.row.Ical, synced.address, inv.RecurrenceID, status)
-				if err != nil {
-					return OccurrenceError(err)
-				}
-				_, err = s.ReplaceEventTx(ctx, q, OriginInvitation(), synced.row, synced.row.CalendarID, payload)
+		if opts.Remember != nil {
+			if err := opts.Remember(ctx, q, postView); err != nil {
 				return err
 			}
-			if Participation(synced.row.Ical, synced.address) == status {
+		}
+		return nil
+	})
+	return remember, postView, replayed, err
+}
+
+func (s *Service) respondToEmailInvitationTx(ctx context.Context, q *sqlcgen.Queries, p *authctx.Principal, workspace string, msg EmailInvitationMessage, inv Invitation, status, calendarID string, remember *bool) error {
+	synced, local, err := invitationCopiesTx(ctx, q, workspace, inv, msg.AccountEmail)
+	if err != nil {
+		return err
+	}
+	if synced != nil {
+		// The provider tells the organizer.
+		if inv.RecurrenceID != "" {
+			if allowed, reason := canReplyEmailInvitation(ctx, EmailInvitationView{}, inv, msg, synced, local); !allowed {
+				return httpx.NewProblem(409, "cannot_reply", reason)
+			}
+			if ParticipationForOccurrence(synced.row.Ical, synced.address, inv.RecurrenceID) == status {
 				return nil
 			}
-			payload, err := Respond(synced.row.Ical, synced.address, status)
+			payload, err := respondOccurrence(ctx, synced.row.Ical, synced.address, inv.RecurrenceID, status)
 			if err != nil {
-				return FieldsError(err)
+				return OccurrenceError(err)
 			}
 			_, err = s.ReplaceEventTx(ctx, q, OriginInvitation(), synced.row, synced.row.CalendarID, payload)
 			return err
 		}
-		view := EmailInvitationView{
-			State:   "new",
-			Trusted: sameInvitationAddress(msg.From, inv.Organizer.Address),
+		if Participation(synced.row.Ical, synced.address) == status {
+			return nil
 		}
-		if local != nil {
-			view.State = map[InvitationOrder]string{
-				InvitationNewer: "newer", InvitationSame: "current", InvitationOlder: "outdated",
-			}[CompareInvitation(local.row.Ical, inv)]
-		} else if view.cancelled, err = cancelledInvitationTx(ctx, q, workspace, inv); err != nil {
-			return err
+		payload, err := Respond(synced.row.Ical, synced.address, status)
+		if err != nil {
+			return FieldsError(err)
 		}
-		if allowed, reason := canReplyEmailInvitation(ctx, view, inv, msg, nil, local); !allowed {
-			return httpx.NewProblem(409, "cannot_reply", reason)
-		}
-		var row sqlcgen.CalendarEvent
-		var address string
-		if local != nil {
-			row, address = local.row, local.address
-			if view.State == "newer" && view.Trusted {
-				// Answering a newer invitation from the organizer saves it first.
-				applied, deleted, err := ApplyInvitation(row.Ical, inv)
-				if err != nil {
-					return FieldsError(err)
-				}
-				if !deleted {
-					if row, err = s.ReplaceEventTx(ctx, q, OriginInvitation(), row, row.CalendarID, applied); err != nil {
-						return err
-					}
-				}
-			}
-		} else {
-			cal, err := invitationCalendarTx(ctx, q, workspace, calendarID)
-			if err != nil {
-				return err
-			}
-			payload, err := Inspect(inv.Stored)
+		_, err = s.ReplaceEventTx(ctx, q, OriginInvitation(), synced.row, synced.row.CalendarID, payload)
+		return err
+	}
+	view := EmailInvitationView{
+		State:   "new",
+		Trusted: sameInvitationAddress(msg.From, inv.Organizer.Address),
+	}
+	if local != nil {
+		view.State = map[InvitationOrder]string{
+			InvitationNewer: "newer", InvitationSame: "current", InvitationOlder: "outdated",
+		}[CompareInvitation(local.row.Ical, inv)]
+	} else if view.cancelled, err = cancelledInvitationTx(ctx, q, workspace, inv); err != nil {
+		return err
+	}
+	if allowed, reason := canReplyEmailInvitation(ctx, view, inv, msg, nil, local); !allowed {
+		return httpx.NewProblem(409, "cannot_reply", reason)
+	}
+	var row sqlcgen.CalendarEvent
+	var address string
+	if local != nil {
+		row, address = local.row, local.address
+		if view.State == "newer" && view.Trusted {
+			// Answering a newer invitation from the organizer saves it first.
+			applied, deleted, err := ApplyInvitation(row.Ical, inv)
 			if err != nil {
 				return FieldsError(err)
 			}
-			eventID, err := id.New(id.PrefixEvent)
+			if !deleted {
+				if row, err = s.ReplaceEventTx(ctx, q, OriginInvitation(), row, row.CalendarID, applied); err != nil {
+					return err
+				}
+			}
+		}
+	} else {
+		cal, err := invitationCalendarTx(ctx, q, workspace, calendarID)
+		if err != nil {
+			return err
+		}
+		payload, err := Inspect(inv.Stored)
+		if err != nil {
+			return FieldsError(err)
+		}
+		eventID, err := id.New(id.PrefixEvent)
+		if err != nil {
+			return err
+		}
+		if row, err = s.InsertEventTx(ctx, q, OriginInvitation(), workspace, cal.ID, eventID, "", payload); err != nil {
+			return err
+		}
+		address = msg.AccountEmail
+		if calendarID != "" {
+			prefs, err := invitationCalendarPreferencesTx(ctx, q, workspace)
 			if err != nil {
 				return err
 			}
-			if row, err = s.InsertEventTx(ctx, q, OriginInvitation(), workspace, cal.ID, eventID, "", payload); err != nil {
-				return err
-			}
-			address = msg.AccountEmail
-			if calendarID != "" {
-				prefs, err := invitationCalendarPreferencesTx(ctx, q, workspace)
-				if err != nil {
-					return err
-				}
-				// Don't overwrite the "last picked" fallback when answering into the Default Calendar.
-				remember = calendarID != prefs.CalendarDefaultID
-			}
+			// Don't overwrite the "last picked" fallback when answering into the Default Calendar.
+			*remember = calendarID != prefs.CalendarDefaultID
 		}
-		if err := s.rememberInvitationTx(ctx, q, row, msg, address); err != nil {
-			return err
-		}
-		var scope EventScope
-		if inv.RecurrenceID != "" {
-			scope = EventScope{Scope: "occurrence", RecurrenceID: inv.RecurrenceID}
-			if ParticipationForOccurrence(row.Ical, address, inv.RecurrenceID) == status {
-				return nil
-			}
-		} else if allVEventsHaveParticipation(row.Ical, address, status) {
+	}
+	if err := s.rememberInvitationTx(ctx, q, row, msg, address); err != nil {
+		return err
+	}
+	var scope EventScope
+	if inv.RecurrenceID != "" {
+		scope = EventScope{Scope: "occurrence", RecurrenceID: inv.RecurrenceID}
+		if ParticipationForOccurrence(row.Ical, address, inv.RecurrenceID) == status {
 			return nil
 		}
-		_, err = s.AnswerLocalInvitationTx(ctx, q, OriginInvitation(), p.UserID, row, msg.AccountID, address, status, scope, msg.MessageIDHeader, msg.References)
-		return err
-	})
-	return remember, err
+	} else if allVEventsHaveParticipation(row.Ical, address, status) {
+		return nil
+	}
+	_, err = s.AnswerLocalInvitationTx(ctx, q, OriginInvitation(), p.UserID, row, msg.AccountID, address, status, scope, msg.MessageIDHeader, msg.References)
+	return err
 }
 
 // ApplyEmailInvitation applies an invitation update, cancellation, or attendee

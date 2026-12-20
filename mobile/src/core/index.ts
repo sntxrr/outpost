@@ -1,4 +1,18 @@
 export { AuthGate, type AuthGateProps } from './auth-gate';
+export {
+  AuthorizedImage,
+  clearAuthorizedImageCache,
+  resolveAuthorizedImageTarget,
+  useAuthorizedImageUri,
+  type AuthorizedImageProps,
+  type ResolvedImageTarget,
+  type UseAuthorizedImageUriOptions,
+} from './AuthorizedImage';
+export {
+  CapabilityGateNotice,
+  type CapabilityGateNoticeProps,
+  type CapabilityGateNoticeVariant,
+} from './CapabilityGateNotice';
 export type {
   AppTooOldDetails,
   AuthCredentialRecord,

@@ -1,753 +1,1885 @@
-import * as Haptics from 'expo-haptics';
+import type { OutpostApiClient } from '@outpost/api-client';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
+import * as Print from 'expo-print';
 import {
   Archive,
   ArchiveRestore,
-  ChevronDown,
-  ChevronRight,
-  FileText,
+  Clock,
+  Crown,
+  Ellipsis,
+  FolderInput,
+  Forward,
+  Layers,
   Mail,
   MailOpen,
-  Paperclip,
+  Pin,
+  Printer,
   Reply,
-  Send,
+  ReplyAll,
+  ShieldAlert,
+  ShieldCheck,
   Star,
+  Trash2,
   X,
 } from 'lucide-react-native';
-import React, { useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Modal, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
+
+import type { CapabilitySource } from '@/auth/capabilities';
 import {
-  Pressable,
-  ScrollView,
-  StyleSheet,
-  Text,
-  TextInput,
-  View,
-} from 'react-native';
-
-import { HairlineDivider } from '@/surfaces';
-import type { SyntheticMailMessage, SyntheticMailThread } from '@/synthetic';
-import { useTheme } from '@/theme';
-
+  CALENDARS_QUERY_KEY,
+  fetchCalendars,
+  type CalendarDateTimePreferences,
+  type CalendarResource,
+} from '@/calendar-primitives';
+import { useOptionalCoreRuntime, useOptionalMobileRuntime } from '@/core';
+import { useResponsiveLayout } from '@/layout';
 import {
-  formatAttachmentSize,
-  getInitials,
-  splitInlineCodeSegments,
-} from './types';
+  openComposer,
+  registerOverlayDetailRenderer,
+  UnbuiltAppLinkChip,
+  useShellPhoneBottomBar,
+  type OverlayTargetResolution,
+} from '@/navigation';
+import type { PendingChangesEngine } from '@/queue';
+import type { CacheStore } from '@/storage';
+import { shadowTokenToStyle } from '@/surfaces';
+import { chromeMetrics as designChromeMetrics, useTheme } from '@/theme';
 
-export interface EmailThreadViewProps {
-  readonly thread: SyntheticMailThread;
-  readonly onToggleStar: (threadId: string) => void;
-  readonly onToggleRead: (threadId: string) => void;
-  readonly onArchiveToggle: (threadId: string) => void;
-  readonly onSendReply: (threadId: string, body: string) => void;
+import type { MailMarkReadDelay } from '../settings/mail-settings-service';
+import { MessageReaderCard } from './MessageReaderCard';
+import { PersonActionSheet } from './PersonActionSheet';
+import {
+  buildSnoozePresets,
+  canOverrideMailView,
+  executeMailTriageAction,
+  folderDisplayLabel,
+  MAIL_QUERY_KEYS,
+  normalizeSenderEmail,
+  type EmailListItem,
+  type MailAccountResource,
+  type MailAddress,
+  type MailConversation,
+  type MailConversationMessage,
+  type MailFolderResource,
+  type MailFolderSuggestionsResponse,
+  type MailMessageDetail,
+  type MailTriageActionKind,
+  type MailViewResource,
+} from './mail-queries';
+
+/** Tablet dwell delay before auto-marking an unread selection read when `mail_mark_read_delay === 'short_pause'`. */
+export const SHORT_PAUSE_READ_DELAY_MS = 1500;
+
+interface LinkedTaskSummary {
+  readonly id: string;
+  readonly ref?: string;
+  readonly title: string;
 }
 
-function isMessageDefaultExpanded(
-  message: SyntheticMailMessage,
-  index: number,
-  total: number,
-): boolean {
-  return index === total - 1 || !message.is_read;
+function escapeHtml(text: string): string {
+  return text
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;');
 }
 
-interface MessageItemProps {
-  readonly message: SyntheticMailMessage;
-  readonly expanded: boolean;
-  readonly isLast: boolean;
-  readonly onToggleExpand: (messageId: string) => void;
-}
-
-function MessageItem({
-  message,
-  expanded,
-  isLast,
-  onToggleExpand,
-}: MessageItemProps) {
-  const { theme, effectiveSurface } = useTheme();
-  const { colors, radii, spacing, surfaceMetrics, typography } = theme;
-  const isCard = surfaceMetrics.itemUsesCard;
-  const chipRadius = effectiveSurface === 'flat' ? radii.xs : radii.sm;
-
-  const initials = getInitials(message.from.name);
-  const toLine = message.to.map((addr) => addr.name).join(', ');
-  const ccLine = message.cc.map((addr) => addr.name).join(', ');
-
-  const containerStyle = isCard
-    ? {
-        backgroundColor: colors.bgElevated,
-        borderColor: colors.borderHairline,
-        borderWidth: 1,
-        borderRadius: surfaceMetrics.itemRadius,
-        padding: spacing.lg,
-      }
-    : {
-        paddingVertical: spacing.lg,
-        paddingHorizontal: surfaceMetrics.contentPaddingHorizontal,
-        backgroundColor: colors.bgCanvas,
-      };
+function buildPrintableHtml(params: {
+  readonly subject: string;
+  readonly from: MailAddress | null;
+  readonly receivedAt: string;
+  readonly bodyHtml?: string | null;
+  readonly bodyText?: string | null;
+}): string {
+  const sender = params.from?.name
+    ? `${params.from.name} <${params.from.address}>`
+    : (params.from?.address ?? '');
+  const bodySection = params.bodyHtml
+    ? params.bodyHtml
+    : `<pre style="white-space:pre-wrap;font-family:sans-serif;">${escapeHtml(params.bodyText || '')}</pre>`;
 
   return (
-    <View testID={`email-message-${message.id}`}>
-      <View style={containerStyle}>
-        <Pressable
-          testID={`email-message-toggle-${message.id}`}
-          onPress={() => onToggleExpand(message.id)}
-          accessibilityRole="button"
-          accessibilityLabel={
-            expanded
-              ? `Collapse message from ${message.from.name}`
-              : `Expand message from ${message.from.name}`
+    '<!DOCTYPE html><html><head><meta charset="utf-8"/>' +
+    `<title>${escapeHtml(params.subject)}</title>` +
+    '<style>body{font-family:-apple-system,BlinkMacSystemFont,sans-serif;padding:16px;color:#111;}' +
+    'h1{font-size:18px;margin:0 0 8px;}' +
+    '.meta{font-size:13px;color:#555;margin-bottom:16px;border-bottom:1px solid #ddd;padding-bottom:8px;}</style>' +
+    '</head><body>' +
+    `<h1>${escapeHtml(params.subject)}</h1>` +
+    `<div class="meta"><div><strong>From:</strong> ${escapeHtml(sender)}</div>` +
+    (params.receivedAt ? `<div><strong>Date:</strong> ${escapeHtml(params.receivedAt)}</div>` : '') +
+    '</div>' +
+    bodySection +
+    '</body></html>'
+  );
+}
+
+export interface EmailThreadViewProps {
+  readonly mode: 'grouped' | 'flat';
+  readonly threadId?: string;
+  readonly messageId?: string;
+  readonly item?: EmailListItem;
+  readonly folderRole?: string;
+  readonly accounts?: readonly MailAccountResource[];
+  readonly folders?: readonly MailFolderResource[];
+  readonly views?: readonly MailViewResource[];
+  readonly calendars?: readonly CalendarResource[];
+  readonly mailInviteCalendarId?: string | null;
+  readonly calendarDefaultId?: string | null;
+  readonly dateTimePrefs?: Partial<CalendarDateTimePreferences>;
+  readonly markReadDelay?: MailMarkReadDelay;
+  /** True when mounted as the active Phone Email detail inside `EmailScreen` so it claims `#1085`'s bottom-bar slot. */
+  readonly registerPhoneBottomBar?: boolean;
+  readonly isOverlay?: boolean;
+  readonly apiClient?: OutpostApiClient | null;
+  readonly queueEngine?: PendingChangesEngine | null;
+  readonly cacheStore?: CacheStore | null;
+  readonly workspaceId?: string;
+  readonly instanceUrl?: string | null;
+  readonly getAccessToken?: () => Promise<string | null>;
+  readonly capabilities?: CapabilitySource;
+  readonly isOffline?: boolean;
+  readonly onTriageAction?: (
+    actionKind: MailTriageActionKind,
+    extra?: {
+      readonly destinationFolderId?: string;
+      readonly wakeAt?: string;
+      readonly messageIds?: readonly string[];
+    },
+  ) => Promise<void> | void;
+  readonly onApplyViewOverride?: (
+    viewId: string,
+    action: 'manual_add' | 'manual_remove',
+    messageIds: readonly string[],
+  ) => Promise<void> | void;
+  readonly onPrint?: (html: string) => Promise<void> | void;
+  readonly onOverlayStatus?: (resolution: OverlayTargetResolution) => void;
+  readonly onClose?: () => void;
+  readonly now?: Date;
+  readonly testID?: string;
+}
+
+/**
+ * Unified single-scroll Email reader mounted identically in:
+ * - Grouped conversation mode (`mode="grouped"`)
+ * - Flat single-message mode (`mode="flat"`)
+ * - `#1085` `OverlayDetailHost` (`email-thread` and `email-message` in-app links)
+ *
+ * Uses a single outer `ScrollView` (zero nested vertical scrollbars), adapts
+ * between Phone 5-slot thumb bar (`useShellPhoneBottomBar`) and Tablet top
+ * reading toolbar across all 3 Surface styles (Light & Dark), and enforces
+ * phone vs. tablet `mail_mark_read_delay` timing.
+ */
+export function EmailThreadView({
+  mode,
+  threadId,
+  messageId,
+  item,
+  folderRole,
+  accounts = [],
+  folders = [],
+  views = [],
+  calendars: providedCalendars,
+  mailInviteCalendarId,
+  calendarDefaultId,
+  dateTimePrefs,
+  markReadDelay = 'short_pause',
+  registerPhoneBottomBar = false,
+  isOverlay = false,
+  apiClient: explicitApiClient,
+  queueEngine: explicitQueueEngine,
+  cacheStore: explicitCacheStore,
+  workspaceId: explicitWorkspaceId,
+  instanceUrl: explicitInstanceUrl,
+  getAccessToken: explicitGetAccessToken,
+  capabilities: explicitCapabilities,
+  isOffline: explicitIsOffline,
+  onTriageAction,
+  onApplyViewOverride,
+  onPrint,
+  onOverlayStatus,
+  onClose,
+  now,
+  testID = 'email-thread-view',
+}: EmailThreadViewProps) {
+  const coreRuntime = useOptionalCoreRuntime();
+  const mobileRuntime = useOptionalMobileRuntime();
+  const layout = useResponsiveLayout();
+  const { theme, effectiveSurface } = useTheme();
+  const { colors, radii, shadows, spacing, typography } = theme;
+  const queryClient = useQueryClient();
+
+  const apiClient =
+    explicitApiClient !== undefined ? explicitApiClient : (coreRuntime?.apiClient ?? null);
+  const queueEngine =
+    explicitQueueEngine !== undefined
+      ? explicitQueueEngine
+      : (mobileRuntime?.queueEngine ?? null);
+  const cacheStore =
+    explicitCacheStore !== undefined
+      ? explicitCacheStore
+      : (mobileRuntime?.storage?.cache ?? null);
+  const isOffline =
+    explicitIsOffline !== undefined
+      ? explicitIsOffline
+      : coreRuntime?.reachability.status === 'offline';
+
+  const authState = coreRuntime?.authSession.state;
+  const instanceUrl =
+    explicitInstanceUrl !== undefined
+      ? explicitInstanceUrl
+      : authState?.status === 'signed_in' || authState?.status === 'app_too_old'
+        ? authState.instanceUrl
+        : null;
+  const workspaceId =
+    explicitWorkspaceId ??
+    (authState?.status === 'signed_in' && authState.userId ? authState.userId : 'default');
+  const capabilities =
+    explicitCapabilities !== undefined
+      ? explicitCapabilities
+      : authState?.status === 'signed_in'
+        ? authState.capabilities
+        : undefined;
+  const authSession = coreRuntime?.authSession;
+  const getAccessToken = useCallback(async (): Promise<string | null> => {
+    if (explicitGetAccessToken) {
+      return explicitGetAccessToken();
+    }
+    if (authSession?.getAccessToken) {
+      const tok = await authSession.getAccessToken();
+      return tok ?? null;
+    }
+    return null;
+  }, [authSession, explicitGetAccessToken]);
+
+  const isPhone = layout.isPhone || layout.windowWidth < 768;
+  const targetThreadId = mode === 'grouped' ? (threadId ?? item?.threadId ?? item?.id ?? '') : '';
+  const targetMessageId = messageId ?? item?.latestMessageId ?? (mode === 'flat' ? (item?.id ?? '') : '');
+  const selectionScopeKey = `${mode}:${targetThreadId || targetMessageId}`;
+
+  // Fetch conversation in grouped mode
+  const conversationQuery = useQuery<MailConversation | null>({
+    queryKey: MAIL_QUERY_KEYS.conversation(targetThreadId),
+    enabled: mode === 'grouped' && Boolean(targetThreadId) && Boolean(apiClient),
+    staleTime: 20_000,
+    queryFn: async ({ signal }) => {
+      if (!apiClient || !targetThreadId) {
+        return null;
+      }
+      const res = await apiClient.GET('/api/v1/mail/conversations/{id}', {
+        signal,
+        params: { path: { id: targetThreadId } },
+      });
+      if (!res.response.ok) {
+        if (res.response.status === 404) {
+          onOverlayStatus?.({ status: 'deleted', message: 'This conversation is no longer available.' });
+        }
+        return null;
+      }
+      return res.data ?? null;
+    },
+  });
+
+  // Fetch single message in flat mode
+  const flatMessageQuery = useQuery<MailMessageDetail | null>({
+    queryKey: MAIL_QUERY_KEYS.message(targetMessageId),
+    enabled: mode === 'flat' && Boolean(targetMessageId) && Boolean(apiClient),
+    staleTime: 20_000,
+    queryFn: async ({ signal }) => {
+      if (!apiClient || !targetMessageId) {
+        return null;
+      }
+      const res = await apiClient.GET('/api/v1/mail/messages/{id}', {
+        signal,
+        params: { path: { id: targetMessageId } },
+      });
+      if (!res.response.ok) {
+        if (res.response.status === 404) {
+          onOverlayStatus?.({ status: 'deleted', message: 'This message is no longer available.' });
+        }
+        return null;
+      }
+      return res.data ?? null;
+    },
+  });
+
+  // VIP list query
+  const vipsQuery = useQuery({
+    queryKey: MAIL_QUERY_KEYS.vips,
+    enabled: Boolean(apiClient),
+    staleTime: 60_000,
+    queryFn: async ({ signal }) => {
+      if (!apiClient) {
+        return { items: [], resolved_emails: [] };
+      }
+      const res = await apiClient.GET('/api/v1/mail/vips', { signal });
+      return res.response.ok && res.data ? res.data : { items: [], resolved_emails: [] };
+    },
+  });
+
+  const vipEmails = useMemo(() => {
+    const set = new Set<string>();
+    for (const addr of vipsQuery.data?.resolved_emails ?? []) {
+      const norm = normalizeSenderEmail(addr);
+      if (norm) {
+        set.add(norm);
+      }
+    }
+    for (const entry of vipsQuery.data?.items ?? []) {
+      const norm = normalizeSenderEmail(entry.email_address);
+      if (norm) {
+        set.add(norm);
+      }
+    }
+    return set;
+  }, [vipsQuery.data]);
+
+  const findVipIdForEmail = useCallback(
+    (email?: string | null): string | null => {
+      const norm = normalizeSenderEmail(email);
+      if (!norm) {
+        return null;
+      }
+      const match = (vipsQuery.data?.items ?? []).find(
+        (vip) =>
+          normalizeSenderEmail(vip.email_address) === norm ||
+          (vip.emails ?? []).some((e) => normalizeSenderEmail(e) === norm),
+      );
+      return match?.id ?? null;
+    },
+    [vipsQuery.data?.items],
+  );
+
+  // Calendars for InviteCard when not preloaded
+  const calendarsQuery = useQuery({
+    queryKey: CALENDARS_QUERY_KEY,
+    enabled: providedCalendars === undefined && Boolean(apiClient) && !isOffline,
+    staleTime: 60_000,
+    queryFn: async ({ signal }) => {
+      if (!apiClient) {
+        return [];
+      }
+      return fetchCalendars(apiClient, { signal });
+    },
+  });
+  const effectiveCalendars = providedCalendars ?? calendarsQuery.data ?? [];
+
+  // Normalized ordered messages list (identical card pipeline for grouped & flat)
+  const threadMessages = useMemo<readonly (MailConversationMessage | MailMessageDetail)[]>(() => {
+    if (mode === 'grouped') {
+      const convMsgs = conversationQuery.data?.messages ?? [];
+      if (convMsgs.length > 0) {
+        return convMsgs;
+      }
+      if (item && targetMessageId) {
+        return [
+          {
+            id: targetMessageId,
+            thread_id: targetThreadId || item.threadId,
+            account_id: item.accountId,
+            folder_id: item.folderId,
+            etag: '',
+            uid: 0,
+            subject: item.subject,
+            snippet: item.snippet,
+            from: item.from ?? undefined,
+            to: null,
+            received_at: item.receivedAt,
+            sort_at: item.sortAt,
+            size_bytes: 0,
+            is_read: item.isRead,
+            is_flagged: item.isFlagged,
+            is_pinned: item.isPinned,
+            is_answered: false,
+            is_draft: false,
+            is_sent: folderRole === 'sent',
+            has_attachments: item.hasAttachments,
+            has_html: false,
+            copy_ids: [...item.messageIds],
+          },
+        ];
+      }
+      return [];
+    }
+
+    if (flatMessageQuery.data) {
+      return [flatMessageQuery.data];
+    }
+    if (item && targetMessageId) {
+      return [
+        {
+          id: targetMessageId,
+          thread_id: item.threadId,
+          account_id: item.accountId,
+          folder_id: item.folderId,
+          etag: '',
+          uid: 0,
+          subject: item.subject,
+          snippet: item.snippet,
+          from: item.from ?? undefined,
+          to: null,
+          received_at: item.receivedAt,
+          sort_at: item.sortAt,
+          size_bytes: 0,
+          is_read: item.isRead,
+          is_flagged: item.isFlagged,
+          is_pinned: item.isPinned,
+          is_answered: false,
+          is_draft: false,
+          is_sent: folderRole === 'sent',
+          has_attachments: item.hasAttachments,
+          has_html: false,
+          copy_ids: [...item.messageIds],
+        },
+      ];
+    }
+    return [];
+  }, [conversationQuery.data?.messages, flatMessageQuery.data, folderRole, item, mode, targetMessageId, targetThreadId]);
+
+  const newestMessage = threadMessages[threadMessages.length - 1] ?? null;
+  const activeMessageIds = useMemo<readonly string[]>(() => {
+    if (threadMessages.length > 0) {
+      return threadMessages.map((m) => m.id);
+    }
+    if (item && item.messageIds.length > 0) {
+      return item.messageIds;
+    }
+    return targetMessageId ? [targetMessageId] : [];
+  }, [item, targetMessageId, threadMessages]);
+
+  const primaryMessageId = newestMessage?.id ?? targetMessageId;
+  const activeAccountId =
+    conversationQuery.data?.account_id ??
+    flatMessageQuery.data?.account_id ??
+    newestMessage?.account_id ??
+    item?.accountId ??
+    '';
+  const activeFolderId =
+    newestMessage?.folder_id ?? flatMessageQuery.data?.folder_id ?? item?.folderId ?? '';
+  const resolvedFolderRole = useMemo(() => {
+    if (folderRole) {
+      return folderRole;
+    }
+    return folders.find((f) => f.id === activeFolderId)?.role || undefined;
+  }, [activeFolderId, folderRole, folders]);
+
+  const accountLabel = useMemo(() => {
+    const acc = accounts.find((a) => a.id === activeAccountId);
+    if (!acc) {
+      return undefined;
+    }
+    return acc.name && acc.name !== acc.email ? `${acc.name} (${acc.email})` : acc.email;
+  }, [accounts, activeAccountId]);
+
+  const subject =
+    conversationQuery.data?.subject ??
+    flatMessageQuery.data?.subject ??
+    newestMessage?.subject ??
+    item?.subject ??
+    '(No subject)';
+
+  const primarySender = newestMessage?.from ?? item?.from ?? null;
+  const isUnread = useMemo(() => {
+    if (item) {
+      return !item.isRead;
+    }
+    return threadMessages.some((m) => !m.is_read);
+  }, [item, threadMessages]);
+  const isPinned = item ? item.isPinned : threadMessages.some((m) => m.is_pinned);
+  const isFlagged = item ? item.isFlagged : threadMessages.some((m) => m.is_flagged);
+
+  // Per-message expansion state (grouped mode collapses older read messages; newest + unread expanded)
+  const [scopedExpandedOverrides, setScopedExpandedOverrides] = useState<{
+    readonly scopeKey: string;
+    readonly map: Readonly<Record<string, boolean>>;
+  }>(() => ({ scopeKey: '', map: {} }));
+
+  const isMessageExpanded = useCallback(
+    (msg: MailConversationMessage | MailMessageDetail, index: number, total: number): boolean => {
+      if (mode === 'flat' || total <= 1) {
+        return true;
+      }
+      if (
+        scopedExpandedOverrides.scopeKey === selectionScopeKey &&
+        msg.id in scopedExpandedOverrides.map
+      ) {
+        return Boolean(scopedExpandedOverrides.map[msg.id]);
+      }
+      // Expand newest message and any unread messages by default; collapse older read messages.
+      return index === total - 1 || !msg.is_read;
+    },
+    [mode, scopedExpandedOverrides, selectionScopeKey],
+  );
+
+  const toggleMessageExpanded = useCallback(
+    (msgId: string, currentlyExpanded: boolean) => {
+      setScopedExpandedOverrides((prev) => {
+        const base = prev.scopeKey === selectionScopeKey ? prev.map : {};
+        return {
+          scopeKey: selectionScopeKey,
+          map: { ...base, [msgId]: !currentlyExpanded },
+        };
+      });
+    },
+    [selectionScopeKey],
+  );
+
+  // Linked Tasks query -> rendered strictly as plain read-only UnbuiltAppLinkChip (no Wave 2 Add to Tasks!)
+  const linkedTasksKey = activeMessageIds.join(',');
+  const linkedTasksQuery = useQuery<readonly LinkedTaskSummary[]>({
+    queryKey: MAIL_QUERY_KEYS.linkedTasks(linkedTasksKey),
+    enabled: Boolean(apiClient) && !isOffline && activeMessageIds.length > 0,
+    staleTime: 60_000,
+    queryFn: async ({ signal }) => {
+      if (!apiClient || activeMessageIds.length === 0) {
+        return [];
+      }
+      const seen = new Set<string>();
+      const tasks: LinkedTaskSummary[] = [];
+      for (const msgId of activeMessageIds.slice(0, 10)) {
+        const res = await apiClient.GET('/api/v1/tasks/linked', {
+          signal,
+          params: { query: { kind: 'email', target_id: msgId } },
+        });
+        if (res.response.ok && res.data?.items) {
+          for (const t of res.data.items) {
+            if (!t.id || seen.has(t.id)) {
+              continue;
+            }
+            seen.add(t.id);
+            tasks.push({ id: t.id, ref: t.ref, title: t.title });
           }
-          accessibilityState={{ expanded }}
-          style={styles.messageHeader}
+        }
+      }
+      return tasks;
+    },
+  });
+  const linkedTasks = linkedTasksQuery.data ?? [];
+
+  // Track rendered HTML per message for Print (`expo-print`)
+  const preparedHtmlMapRef = useRef<Record<string, string | null>>({});
+  const handlePreparedHtmlChange = useCallback((msgId: string, html: string | null) => {
+    preparedHtmlMapRef.current[msgId] = html;
+  }, []);
+
+  // Modals / sheets state
+  const [activePerson, setActivePerson] = useState<MailAddress | null>(null);
+  const [moreOpen, setMoreOpen] = useState(false);
+  const [snoozeOpen, setSnoozeOpen] = useState(false);
+  const [moveOpen, setMoveOpen] = useState(false);
+  const [viewsOpen, setViewsOpen] = useState(false);
+  const [actionFeedback, setActionFeedback] = useState<string | null>(null);
+
+  // Folder suggestions (Suggested + Recent) for Move to folder sheet
+  const suggestionsKey = `${activeAccountId}:${activeMessageIds.join(',')}`;
+  const folderSuggestionsQuery = useQuery<MailFolderSuggestionsResponse>({
+    queryKey: MAIL_QUERY_KEYS.folderSuggestions(suggestionsKey),
+    enabled: moveOpen && Boolean(apiClient) && !isOffline && Boolean(activeAccountId),
+    staleTime: 30_000,
+    queryFn: async ({ signal }) => {
+      if (!apiClient || !activeAccountId) {
+        return { suggested: [], recent: [] };
+      }
+      const res = await apiClient.POST('/api/v1/mail/folders/suggestions', {
+        signal,
+        body: {
+          account_id: activeAccountId,
+          message_ids: [...activeMessageIds],
+          ...(activeFolderId ? { source_folder_id: activeFolderId } : {}),
+        },
+      });
+      return res.response.ok && res.data ? res.data : { suggested: [], recent: [] };
+    },
+  });
+
+  // Triage execution helper (delegates to parent `onTriageAction` if provided, else executes directly)
+  const manualUnreadScopeRef = useRef<string | null>(null);
+  const autoMarkedScopeRef = useRef<string | null>(null);
+
+  const runTriage = useCallback(
+    async (
+      actionKind: MailTriageActionKind,
+      extra?: { readonly destinationFolderId?: string; readonly wakeAt?: string },
+    ) => {
+      if (actionKind === 'mark_unread') {
+        manualUnreadScopeRef.current = selectionScopeKey;
+      }
+      if (onTriageAction) {
+        await onTriageAction(actionKind, {
+          ...extra,
+          messageIds: activeMessageIds,
+        });
+        return;
+      }
+      const res = await executeMailTriageAction({
+        actionKind,
+        messageIds: activeMessageIds,
+        destinationFolderId: extra?.destinationFolderId,
+        wakeAt: extra?.wakeAt,
+        displayLabel: subject,
+        isOffline,
+        queueEngine,
+        apiClient,
+      });
+      if (res.status === 'error' || res.status === 'offline_blocked') {
+        setActionFeedback(res.message);
+      } else if (res.status === 'queued' && isOffline) {
+        setActionFeedback('Saved offline — will sync when connected.');
+      }
+      void queryClient.invalidateQueries({ queryKey: MAIL_QUERY_KEYS.root });
+    },
+    [
+      activeMessageIds,
+      apiClient,
+      isOffline,
+      onTriageAction,
+      queryClient,
+      queueEngine,
+      selectionScopeKey,
+      subject,
+    ],
+  );
+
+  // Mark-read timing:
+  // - Phone (<768pt): mark read immediately when opened unless `mail_mark_read_delay === 'manual'`.
+  // - Tablet (>=768pt): full `mail_mark_read_delay` dwell (`immediate` / `short_pause` 1500ms / `manual`).
+  useEffect(() => {
+    if (!isUnread || activeMessageIds.length === 0) {
+      return;
+    }
+    if (markReadDelay === 'manual') {
+      return;
+    }
+    if (
+      manualUnreadScopeRef.current === selectionScopeKey ||
+      autoMarkedScopeRef.current === selectionScopeKey
+    ) {
+      return;
+    }
+
+    if (isPhone || markReadDelay === 'immediate') {
+      let cancelled = false;
+      autoMarkedScopeRef.current = selectionScopeKey;
+      void Promise.resolve().then(() => {
+        if (!cancelled && manualUnreadScopeRef.current !== selectionScopeKey) {
+          void runTriage('mark_read');
+        }
+      });
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    // Tablet short_pause dwell
+    const timer = setTimeout(() => {
+      if (manualUnreadScopeRef.current === selectionScopeKey) {
+        return;
+      }
+      autoMarkedScopeRef.current = selectionScopeKey;
+      void runTriage('mark_read');
+    }, SHORT_PAUSE_READ_DELAY_MS);
+
+    return () => {
+      clearTimeout(timer);
+    };
+  }, [activeMessageIds.length, isPhone, isUnread, markReadDelay, runTriage, selectionScopeKey]);
+
+  const handleCompose = useCallback(
+    (composeMode: 'reply' | 'reply_all' | 'forward') => {
+      const prefix = composeMode === 'forward' ? 'Fwd:' : 'Re:';
+      const normalizedSubject =
+        composeMode === 'forward'
+          ? /^fwd:/i.test(subject)
+            ? subject
+            : `${prefix} ${subject}`
+          : /^re:/i.test(subject)
+            ? subject
+            : `${prefix} ${subject}`;
+      openComposer({
+        mode: composeMode,
+        accountId: activeAccountId || undefined,
+        messageId: primaryMessageId || undefined,
+        threadId: targetThreadId || undefined,
+        to:
+          composeMode !== 'forward' && primarySender?.address
+            ? [
+                {
+                  email: primarySender.address,
+                  ...(primarySender.name ? { name: primarySender.name } : {}),
+                },
+              ]
+            : undefined,
+        subject: normalizedSubject,
+        source: 'email',
+      });
+    },
+    [activeAccountId, primaryMessageId, primarySender, subject, targetThreadId],
+  );
+
+  const handlePrint = useCallback(async () => {
+    setMoreOpen(false);
+    const html = buildPrintableHtml({
+      subject,
+      from: primarySender,
+      receivedAt: newestMessage?.received_at ?? item?.receivedAt ?? '',
+      bodyHtml: primaryMessageId ? preparedHtmlMapRef.current[primaryMessageId] : null,
+      bodyText:
+        (newestMessage as MailMessageDetail | undefined)?.text_body ??
+        newestMessage?.snippet ??
+        item?.snippet ??
+        '',
+    });
+    try {
+      if (onPrint) {
+        await onPrint(html);
+      } else {
+        await Print.printAsync({ html });
+      }
+    } catch {
+      setActionFeedback('Could not start printing.');
+    }
+  }, [item?.receivedAt, item?.snippet, newestMessage, onPrint, primaryMessageId, primarySender, subject]);
+
+  const primarySenderEmail = primarySender?.address ?? '';
+  const primarySenderIsVip = Boolean(
+    primarySenderEmail && vipEmails.has(normalizeSenderEmail(primarySenderEmail)),
+  );
+  const primarySenderVipId = findVipIdForEmail(primarySenderEmail);
+
+  const handleTogglePrimaryVip = useCallback(async () => {
+    setMoreOpen(false);
+    if (!primarySenderEmail || isOffline || !apiClient) {
+      return;
+    }
+    try {
+      if (primarySenderIsVip && primarySenderVipId) {
+        await apiClient.DELETE('/api/v1/mail/vips/{id}', {
+          params: { path: { id: primarySenderVipId } },
+        });
+      } else if (!primarySenderIsVip) {
+        await apiClient.POST('/api/v1/mail/vips', {
+          body: { email_address: normalizeSenderEmail(primarySenderEmail) },
+        });
+      }
+      void queryClient.invalidateQueries({ queryKey: MAIL_QUERY_KEYS.vips });
+    } catch {
+      setActionFeedback('Could not update Mail VIP.');
+    }
+  }, [apiClient, isOffline, primarySenderEmail, primarySenderIsVip, primarySenderVipId, queryClient]);
+
+  // Contextual slot 1 & slot 2 actions
+  const primaryArchiveAction: {
+    readonly kind: MailTriageActionKind;
+    readonly label: string;
+  } =
+    resolvedFolderRole === 'spam'
+      ? { kind: 'not_spam', label: 'Not spam' }
+      : resolvedFolderRole === 'trash' || resolvedFolderRole === 'archive'
+        ? { kind: 'move_to_inbox', label: 'Inbox' }
+        : { kind: 'archive', label: 'Archive' };
+
+  const primaryTrashAction: {
+    readonly kind: MailTriageActionKind;
+    readonly label: string;
+    readonly onlineOnly: boolean;
+  } =
+    resolvedFolderRole === 'trash' || resolvedFolderRole === 'spam'
+      ? { kind: 'delete', label: 'Delete forever', onlineOnly: true }
+      : { kind: 'trash', label: 'Trash', onlineOnly: false };
+
+  const snoozePresets = useMemo(() => buildSnoozePresets(now), [now]);
+  const overrideableViews = useMemo(
+    () => views.filter((v) => canOverrideMailView(v)),
+    [views],
+  );
+  const accountFolders = useMemo(
+    () =>
+      folders.filter(
+        (f) => (!activeAccountId || f.account_id === activeAccountId) && f.id !== activeFolderId,
+      ),
+    [activeAccountId, activeFolderId, folders],
+  );
+
+  // Build Phone 5-slot thumb bar (Archive/contextual · Trash/Delete forever · Snooze · Reply · More)
+  const phoneThumbBar = useMemo(() => {
+    const deleteDisabled = primaryTrashAction.onlineOnly && isOffline;
+    return (
+      <View
+        testID="email-reader-phone-bar"
+        style={[
+          styles.phoneBar,
+          {
+            backgroundColor: colors.bgChrome,
+            borderTopColor: colors.borderHairline,
+          },
+        ]}
+      >
+        <Pressable
+          testID="email-reader-slot-archive"
+          onPress={() => void runTriage(primaryArchiveAction.kind)}
+          accessibilityRole="button"
+          accessibilityLabel={primaryArchiveAction.label}
+          style={({ pressed }) => [
+            styles.phoneSlot,
+            pressed && { backgroundColor: colors.bgHover },
+          ]}
         >
-          <View
-            style={[
-              styles.avatar,
-              {
-                backgroundColor: expanded ? colors.accentSoft : colors.bgSubtle,
-                borderColor: colors.borderHairline,
-              },
-            ]}
-          >
-            <Text
-              style={[
-                typography.caption,
-                { color: expanded ? colors.accentText : colors.textSecondary },
-              ]}
-            >
-              {initials}
-            </Text>
-          </View>
-
-          <View style={styles.senderMeta}>
-            <View style={styles.senderTopLine}>
-              <Text
-                numberOfLines={1}
-                style={[
-                  typography.bodySemibold,
-                  styles.flexShrink,
-                  { color: colors.textPrimary },
-                ]}
-              >
-                {message.from.name}
-              </Text>
-              <Text
-                style={[
-                  typography.monoSmall,
-                  styles.tabular,
-                  { color: colors.textMuted },
-                ]}
-              >
-                {message.display_time}
-              </Text>
-            </View>
-
-            {expanded ? (
-              <Text
-                numberOfLines={1}
-                style={[typography.caption, { color: colors.textMuted }]}
-              >
-                {`<${message.from.address}>`}
-              </Text>
-            ) : (
-              <Text
-                numberOfLines={1}
-                style={[typography.secondary, { color: colors.textSecondary }]}
-              >
-                {message.snippet}
-              </Text>
-            )}
-          </View>
-
-          <View style={styles.chevronWrap}>
-            {expanded ? (
-              <ChevronDown size={15} color={colors.textMuted} strokeWidth={1.9} />
-            ) : (
-              <ChevronRight size={15} color={colors.textMuted} strokeWidth={1.9} />
-            )}
-          </View>
+          {primaryArchiveAction.kind === 'not_spam' ? (
+            <ShieldCheck size={18} color={colors.textPrimary} strokeWidth={1.85} />
+          ) : primaryArchiveAction.kind === 'move_to_inbox' ? (
+            <ArchiveRestore size={18} color={colors.textPrimary} strokeWidth={1.85} />
+          ) : (
+            <Archive size={18} color={colors.textPrimary} strokeWidth={1.85} />
+          )}
+          <Text numberOfLines={1} style={[typography.caption, { color: colors.textSecondary }]}>
+            {primaryArchiveAction.label}
+          </Text>
         </Pressable>
 
-        {expanded ? (
-          <View style={[styles.messageBodyWrap, { marginTop: spacing.md, gap: spacing.md }]}>
+        <Pressable
+          testID="email-reader-slot-trash"
+          disabled={deleteDisabled}
+          onPress={() => void runTriage(primaryTrashAction.kind)}
+          accessibilityRole="button"
+          accessibilityState={{ disabled: deleteDisabled }}
+          accessibilityLabel={primaryTrashAction.label}
+          style={({ pressed }) => [
+            styles.phoneSlot,
+            { opacity: deleteDisabled ? 0.4 : 1 },
+            pressed && !deleteDisabled && { backgroundColor: colors.bgHover },
+          ]}
+        >
+          <Trash2 size={18} color={colors.statusErr} strokeWidth={1.85} />
+          <Text numberOfLines={1} style={[typography.caption, { color: colors.statusErr }]}>
+            {primaryTrashAction.kind === 'delete' ? 'Delete' : 'Trash'}
+          </Text>
+        </Pressable>
+
+        <Pressable
+          testID="email-reader-slot-snooze"
+          onPress={() => setSnoozeOpen(true)}
+          accessibilityRole="button"
+          accessibilityLabel="Snooze"
+          style={({ pressed }) => [
+            styles.phoneSlot,
+            pressed && { backgroundColor: colors.bgHover },
+          ]}
+        >
+          <Clock size={18} color={colors.textPrimary} strokeWidth={1.85} />
+          <Text numberOfLines={1} style={[typography.caption, { color: colors.textSecondary }]}>
+            Snooze
+          </Text>
+        </Pressable>
+
+        <Pressable
+          testID="email-reader-slot-reply"
+          onPress={() => handleCompose('reply')}
+          accessibilityRole="button"
+          accessibilityLabel="Reply"
+          style={({ pressed }) => [
+            styles.phoneSlot,
+            pressed && { backgroundColor: colors.bgHover },
+          ]}
+        >
+          <Reply size={18} color={colors.accentText} strokeWidth={1.9} />
+          <Text numberOfLines={1} style={[typography.caption, { color: colors.accentText }]}>
+            Reply
+          </Text>
+        </Pressable>
+
+        <Pressable
+          testID="email-reader-slot-more"
+          onPress={() => setMoreOpen(true)}
+          accessibilityRole="button"
+          accessibilityLabel="More actions"
+          style={({ pressed }) => [
+            styles.phoneSlot,
+            pressed && { backgroundColor: colors.bgHover },
+          ]}
+        >
+          <Ellipsis size={18} color={colors.textPrimary} strokeWidth={1.85} />
+          <Text numberOfLines={1} style={[typography.caption, { color: colors.textSecondary }]}>
+            More
+          </Text>
+        </Pressable>
+      </View>
+    );
+  }, [
+    colors.accentText,
+    colors.bgChrome,
+    colors.bgHover,
+    colors.borderHairline,
+    colors.statusErr,
+    colors.textPrimary,
+    colors.textSecondary,
+    handleCompose,
+    isOffline,
+    primaryArchiveAction.kind,
+    primaryArchiveAction.label,
+    primaryTrashAction.kind,
+    primaryTrashAction.label,
+    primaryTrashAction.onlineOnly,
+    runTriage,
+    typography.caption,
+  ]);
+
+  const inAppShell = useShellPhoneBottomBar(
+    'email',
+    isPhone && registerPhoneBottomBar ? phoneThumbBar : null,
+  );
+  const showInlinePhoneBar = isPhone && (!registerPhoneBottomBar || !inAppShell);
+
+  // Tablet top reading-pane adaptive action toolbar
+  const tabletToolbar = !isPhone ? (
+    <View
+      testID="email-reader-tablet-toolbar"
+      style={[
+        styles.tabletToolbar,
+        {
+          backgroundColor:
+            effectiveSurface === 'inset' ? colors.bgElevated : colors.bgCanvas,
+          borderBottomColor: colors.borderHairline,
+          paddingHorizontal: spacing.md,
+        },
+      ]}
+    >
+      <View style={styles.toolbarGroup}>
+        <Pressable
+          testID="email-reader-toolbar-archive"
+          onPress={() => void runTriage(primaryArchiveAction.kind)}
+          accessibilityRole="button"
+          accessibilityLabel={primaryArchiveAction.label}
+          style={({ pressed }) => [
+            styles.toolbarBtn,
+            { borderRadius: effectiveSurface === 'flat' ? radii.none : radii.sm },
+            pressed && { backgroundColor: colors.bgHover },
+          ]}
+        >
+          {primaryArchiveAction.kind === 'not_spam' ? (
+            <ShieldCheck size={16} color={colors.textPrimary} strokeWidth={1.85} />
+          ) : primaryArchiveAction.kind === 'move_to_inbox' ? (
+            <ArchiveRestore size={16} color={colors.textPrimary} strokeWidth={1.85} />
+          ) : (
+            <Archive size={16} color={colors.textPrimary} strokeWidth={1.85} />
+          )}
+          <Text style={[typography.caption, { color: colors.textPrimary }]}>
+            {primaryArchiveAction.label}
+          </Text>
+        </Pressable>
+
+        <Pressable
+          testID="email-reader-toolbar-trash"
+          disabled={primaryTrashAction.onlineOnly && isOffline}
+          onPress={() => void runTriage(primaryTrashAction.kind)}
+          accessibilityRole="button"
+          accessibilityState={{ disabled: primaryTrashAction.onlineOnly && isOffline }}
+          accessibilityLabel={primaryTrashAction.label}
+          style={({ pressed }) => [
+            styles.toolbarBtn,
+            {
+              borderRadius: effectiveSurface === 'flat' ? radii.none : radii.sm,
+              opacity: primaryTrashAction.onlineOnly && isOffline ? 0.4 : 1,
+            },
+            pressed && { backgroundColor: colors.bgHover },
+          ]}
+        >
+          <Trash2 size={16} color={colors.statusErr} strokeWidth={1.85} />
+          <Text style={[typography.caption, { color: colors.statusErr }]}>
+            {primaryTrashAction.label}
+          </Text>
+        </Pressable>
+
+        <Pressable
+          testID="email-reader-toolbar-snooze"
+          onPress={() => setSnoozeOpen(true)}
+          accessibilityRole="button"
+          accessibilityLabel="Snooze"
+          style={({ pressed }) => [
+            styles.toolbarBtn,
+            { borderRadius: effectiveSurface === 'flat' ? radii.none : radii.sm },
+            pressed && { backgroundColor: colors.bgHover },
+          ]}
+        >
+          <Clock size={16} color={colors.textPrimary} strokeWidth={1.85} />
+        </Pressable>
+
+        <Pressable
+          testID="email-reader-toolbar-read"
+          onPress={() => void runTriage(isUnread ? 'mark_read' : 'mark_unread')}
+          accessibilityRole="button"
+          accessibilityLabel={isUnread ? 'Mark read' : 'Mark unread'}
+          style={({ pressed }) => [
+            styles.toolbarBtn,
+            { borderRadius: effectiveSurface === 'flat' ? radii.none : radii.sm },
+            pressed && { backgroundColor: colors.bgHover },
+          ]}
+        >
+          {isUnread ? (
+            <MailOpen size={16} color={colors.textPrimary} strokeWidth={1.85} />
+          ) : (
+            <Mail size={16} color={colors.textPrimary} strokeWidth={1.85} />
+          )}
+        </Pressable>
+
+        <Pressable
+          testID="email-reader-toolbar-star"
+          onPress={() => void runTriage(isFlagged ? 'unstar' : 'star')}
+          accessibilityRole="button"
+          accessibilityLabel={isFlagged ? 'Unstar' : 'Star'}
+          style={({ pressed }) => [
+            styles.toolbarBtn,
+            { borderRadius: effectiveSurface === 'flat' ? radii.none : radii.sm },
+            pressed && { backgroundColor: colors.bgHover },
+          ]}
+        >
+          <Star
+            size={16}
+            color={isFlagged ? colors.statusWarn : colors.textPrimary}
+            fill={isFlagged ? colors.statusWarn : 'none'}
+            strokeWidth={1.85}
+          />
+        </Pressable>
+
+        <Pressable
+          testID="email-reader-toolbar-pin"
+          onPress={() => void runTriage(isPinned ? 'unpin' : 'pin')}
+          accessibilityRole="button"
+          accessibilityLabel={isPinned ? 'Unpin' : 'Pin'}
+          style={({ pressed }) => [
+            styles.toolbarBtn,
+            { borderRadius: effectiveSurface === 'flat' ? radii.none : radii.sm },
+            pressed && { backgroundColor: colors.bgHover },
+          ]}
+        >
+          <Pin size={16} color={isPinned ? colors.accentText : colors.textPrimary} strokeWidth={1.85} />
+        </Pressable>
+      </View>
+
+      <View style={styles.toolbarGroup}>
+        <Pressable
+          testID="email-reader-toolbar-reply"
+          onPress={() => handleCompose('reply')}
+          accessibilityRole="button"
+          accessibilityLabel="Reply"
+          style={({ pressed }) => [
+            styles.toolbarBtn,
+            { borderRadius: effectiveSurface === 'flat' ? radii.none : radii.sm },
+            pressed && { backgroundColor: colors.bgHover },
+          ]}
+        >
+          <Reply size={16} color={colors.accentText} strokeWidth={1.9} />
+          <Text style={[typography.caption, { color: colors.accentText, fontWeight: '600' }]}>
+            Reply
+          </Text>
+        </Pressable>
+
+        <Pressable
+          testID="email-reader-toolbar-more"
+          onPress={() => setMoreOpen(true)}
+          accessibilityRole="button"
+          accessibilityLabel="More actions"
+          style={({ pressed }) => [
+            styles.toolbarBtn,
+            { borderRadius: effectiveSurface === 'flat' ? radii.none : radii.sm },
+            pressed && { backgroundColor: colors.bgHover },
+          ]}
+        >
+          <Ellipsis size={16} color={colors.textPrimary} strokeWidth={1.85} />
+        </Pressable>
+      </View>
+    </View>
+  ) : null;
+
+  const isLoadingThread =
+    (mode === 'grouped' && conversationQuery.isPending && threadMessages.length === 0) ||
+    (mode === 'flat' && flatMessageQuery.isPending && threadMessages.length === 0);
+
+  const suggestedFolderEntries = useMemo(() => {
+    const map = new Map(folders.map((f) => [f.id, f]));
+    return (folderSuggestionsQuery.data?.suggested ?? [])
+      .map((s) => ({ folder: map.get(s.folder_id), reason: s.reason }))
+      .filter((entry): entry is { folder: MailFolderResource; reason: typeof entry.reason } =>
+        Boolean(entry.folder),
+      );
+  }, [folderSuggestionsQuery.data?.suggested, folders]);
+
+  const recentFolderEntries = useMemo(() => {
+    const map = new Map(folders.map((f) => [f.id, f]));
+    const suggestedIds = new Set(suggestedFolderEntries.map((s) => s.folder.id));
+    return (folderSuggestionsQuery.data?.recent ?? [])
+      .filter((id) => !suggestedIds.has(id))
+      .map((id) => map.get(id))
+      .filter((f): f is MailFolderResource => Boolean(f));
+  }, [folderSuggestionsQuery.data?.recent, folders, suggestedFolderEntries]);
+
+  return (
+    <View
+      testID={testID}
+      style={[
+        styles.root,
+        { backgroundColor: colors.bgCanvas },
+      ]}
+    >
+      {tabletToolbar}
+
+      <ScrollView
+        testID="email-reader-scroll"
+        style={styles.scroll}
+        contentContainerStyle={[
+          styles.scrollContent,
+          {
+            padding: spacing.md,
+            gap: effectiveSurface === 'flat' ? 0 : spacing.sm,
+          },
+        ]}
+      >
+        {/* Thread / Message Subject Header */}
+        <View style={styles.subjectHeader}>
+          <Text
+            testID="email-reader-subject"
+            style={[typography.heading, { color: colors.textPrimary, flex: 1 }]}
+          >
+            {subject}
+          </Text>
+          {mode === 'grouped' && threadMessages.length > 1 ? (
             <View
               style={[
-                styles.recipientsBox,
+                styles.countPill,
                 {
-                  borderColor: colors.borderHairline,
                   backgroundColor: colors.bgSubtle,
-                  borderRadius: chipRadius,
+                  borderColor: colors.borderHairline,
+                  borderRadius: radii.pill,
                 },
               ]}
             >
               <Text style={[typography.caption, { color: colors.textSecondary }]}>
-                <Text style={{ color: colors.textMuted }}>{'To: '}</Text>
-                {toLine}
+                {threadMessages.length}
               </Text>
-              {ccLine.length > 0 ? (
-                <Text style={[typography.caption, { color: colors.textSecondary }]}>
-                  <Text style={{ color: colors.textMuted }}>{'Cc: '}</Text>
-                  {ccLine}
+            </View>
+          ) : null}
+        </View>
+
+        {actionFeedback ? (
+          <Text
+            testID="email-reader-feedback"
+            style={[typography.caption, { color: colors.textSecondary }]}
+          >
+            {actionFeedback}
+          </Text>
+        ) : null}
+
+        {/* Linked Tasks rendered strictly as plain read-only #1085 UnbuiltAppLinkChip */}
+        {linkedTasks.length > 0 ? (
+          <View testID="email-reader-linked-tasks" style={styles.linkedTasksWrap}>
+            {linkedTasks.map((task) => (
+              <UnbuiltAppLinkChip
+                key={task.id}
+                appId="tasks"
+                label={task.title}
+              />
+            ))}
+          </View>
+        ) : null}
+
+        {/* Loading hydration state for thread/message */}
+        {isLoadingThread ? (
+          <View testID="email-reader-loading" style={styles.loadingWrap}>
+            <Text style={[typography.secondary, { color: colors.textMuted }]}>
+              Loading message…
+            </Text>
+          </View>
+        ) : (
+          threadMessages.map((msg, idx) => {
+            const expanded = isMessageExpanded(msg, idx, threadMessages.length);
+            const isSentMsg =
+              Boolean((msg as MailConversationMessage).is_sent) ||
+              resolvedFolderRole === 'sent';
+            const preloadedDetail =
+              mode === 'flat' && flatMessageQuery.data?.id === msg.id
+                ? flatMessageQuery.data
+                : undefined;
+
+            return (
+              <MessageReaderCard
+                key={msg.id}
+                messageId={msg.id}
+                summary={msg}
+                initialDetail={preloadedDetail}
+                expanded={expanded}
+                onToggleExpand={
+                  mode === 'grouped' && threadMessages.length > 1
+                    ? () => toggleMessageExpanded(msg.id, expanded)
+                    : undefined
+                }
+                isSent={isSentMsg}
+                accountLabel={accountLabel}
+                calendars={effectiveCalendars}
+                mailInviteCalendarId={mailInviteCalendarId}
+                calendarDefaultId={calendarDefaultId}
+                dateTimePrefs={dateTimePrefs}
+                vipEmails={vipEmails}
+                apiClient={apiClient}
+                queueEngine={queueEngine}
+                cacheStore={cacheStore}
+                workspaceId={workspaceId}
+                instanceUrl={instanceUrl}
+                getAccessToken={getAccessToken}
+                capabilities={capabilities}
+                isOffline={isOffline}
+                onPressPerson={setActivePerson}
+                onFollowUpChanged={() => {
+                  void queryClient.invalidateQueries({ queryKey: MAIL_QUERY_KEYS.followUps });
+                  void queryClient.invalidateQueries({ queryKey: MAIL_QUERY_KEYS.followUpCounts });
+                }}
+                onPreparedHtmlChange={handlePreparedHtmlChange}
+                now={now}
+              />
+            );
+          })
+        )}
+
+        {isOverlay && onClose ? (
+          <View style={styles.overlayFooterSpacer} />
+        ) : null}
+      </ScrollView>
+
+      {showInlinePhoneBar ? phoneThumbBar : null}
+
+      {/* PersonActionSheet (Email via #1085 composer bus, Copy, Add to Contacts, Mail VIP) */}
+      <PersonActionSheet
+        visible={activePerson !== null}
+        person={activePerson}
+        isVip={Boolean(
+          activePerson?.address && vipEmails.has(normalizeSenderEmail(activePerson.address)),
+        )}
+        vipId={findVipIdForEmail(activePerson?.address)}
+        isOffline={isOffline}
+        apiClient={apiClient}
+        onClose={() => setActivePerson(null)}
+        onVipChanged={() => {
+          void queryClient.invalidateQueries({ queryKey: MAIL_QUERY_KEYS.vips });
+        }}
+      />
+
+      {/* More (`⋯`) overflow action sheet */}
+      <Modal
+        visible={moreOpen}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setMoreOpen(false)}
+      >
+        <View testID="email-reader-more-sheet" style={styles.modalRoot}>
+          <Pressable
+            onPress={() => setMoreOpen(false)}
+            accessibilityRole="button"
+            accessibilityLabel="Close more actions"
+            style={[styles.modalBackdrop, { backgroundColor: colors.overlayScrim }]}
+          />
+          <View
+            style={[
+              styles.modalCard,
+              {
+                backgroundColor: colors.bgElevated,
+                borderColor: colors.borderHairline,
+                borderRadius: radii.lg,
+                padding: spacing.md,
+              },
+              shadowTokenToStyle(shadows.shadowOverlay),
+            ]}
+          >
+            <View style={styles.modalHeader}>
+              <Text style={[typography.bodyMedium, { color: colors.textPrimary }]}>
+                More actions
+              </Text>
+              <Pressable
+                onPress={() => setMoreOpen(false)}
+                accessibilityRole="button"
+                accessibilityLabel="Close"
+                style={styles.modalCloseBtn}
+              >
+                <X size={18} color={colors.textMuted} strokeWidth={1.85} />
+              </Pressable>
+            </View>
+
+            <OverflowItem
+              testID="email-reader-more-reply-all"
+              icon={<ReplyAll size={16} color={colors.textPrimary} strokeWidth={1.85} />}
+              label="Reply all"
+              onPress={() => {
+                setMoreOpen(false);
+                handleCompose('reply_all');
+              }}
+            />
+            <OverflowItem
+              testID="email-reader-more-forward"
+              icon={<Forward size={16} color={colors.textPrimary} strokeWidth={1.85} />}
+              label="Forward"
+              onPress={() => {
+                setMoreOpen(false);
+                handleCompose('forward');
+              }}
+            />
+            <OverflowItem
+              testID="email-reader-more-move"
+              icon={<FolderInput size={16} color={colors.textPrimary} strokeWidth={1.85} />}
+              label="Move to folder…"
+              onPress={() => {
+                setMoreOpen(false);
+                setMoveOpen(true);
+              }}
+            />
+            {overrideableViews.length > 0 && onApplyViewOverride ? (
+              <OverflowItem
+                testID="email-reader-more-views"
+                icon={<Layers size={16} color={colors.textPrimary} strokeWidth={1.85} />}
+                label="Mail Views…"
+                onPress={() => {
+                  setMoreOpen(false);
+                  setViewsOpen(true);
+                }}
+              />
+            ) : null}
+            {primarySenderEmail ? (
+              <OverflowItem
+                testID="email-reader-more-vip"
+                disabled={isOffline}
+                icon={
+                  <Crown
+                    size={16}
+                    color={primarySenderIsVip ? colors.statusWarn : colors.textPrimary}
+                    strokeWidth={1.85}
+                  />
+                }
+                label={primarySenderIsVip ? 'Remove from VIP' : 'Mark as VIP'}
+                onPress={() => void handleTogglePrimaryVip()}
+              />
+            ) : null}
+            <OverflowItem
+              testID="email-reader-more-pin"
+              icon={<Pin size={16} color={colors.textPrimary} strokeWidth={1.85} />}
+              label={isPinned ? 'Unpin' : 'Pin'}
+              onPress={() => {
+                setMoreOpen(false);
+                void runTriage(isPinned ? 'unpin' : 'pin');
+              }}
+            />
+            <OverflowItem
+              testID="email-reader-more-star"
+              icon={<Star size={16} color={colors.textPrimary} strokeWidth={1.85} />}
+              label={isFlagged ? 'Unstar' : 'Star'}
+              onPress={() => {
+                setMoreOpen(false);
+                void runTriage(isFlagged ? 'unstar' : 'star');
+              }}
+            />
+            <OverflowItem
+              testID="email-reader-more-read"
+              icon={
+                isUnread ? (
+                  <MailOpen size={16} color={colors.textPrimary} strokeWidth={1.85} />
+                ) : (
+                  <Mail size={16} color={colors.textPrimary} strokeWidth={1.85} />
+                )
+              }
+              label={isUnread ? 'Mark read' : 'Mark unread'}
+              onPress={() => {
+                setMoreOpen(false);
+                void runTriage(isUnread ? 'mark_read' : 'mark_unread');
+              }}
+            />
+            <OverflowItem
+              testID="email-reader-more-spam"
+              icon={<ShieldAlert size={16} color={colors.textPrimary} strokeWidth={1.85} />}
+              label={resolvedFolderRole === 'spam' ? 'Not spam' : 'Report spam'}
+              onPress={() => {
+                setMoreOpen(false);
+                void runTriage(resolvedFolderRole === 'spam' ? 'not_spam' : 'spam');
+              }}
+            />
+            <OverflowItem
+              testID="email-reader-more-print"
+              icon={<Printer size={16} color={colors.textPrimary} strokeWidth={1.85} />}
+              label="Print"
+              onPress={() => void handlePrint()}
+            />
+          </View>
+        </View>
+      </Modal>
+
+      {/* Snooze preset modal */}
+      <Modal
+        visible={snoozeOpen}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setSnoozeOpen(false)}
+      >
+        <View testID="email-reader-snooze-sheet" style={styles.modalRoot}>
+          <Pressable
+            onPress={() => setSnoozeOpen(false)}
+            accessibilityRole="button"
+            accessibilityLabel="Close snooze picker"
+            style={[styles.modalBackdrop, { backgroundColor: colors.overlayScrim }]}
+          />
+          <View
+            style={[
+              styles.modalCard,
+              {
+                backgroundColor: colors.bgElevated,
+                borderColor: colors.borderHairline,
+                borderRadius: radii.lg,
+                padding: spacing.md,
+              },
+              shadowTokenToStyle(shadows.shadowOverlay),
+            ]}
+          >
+            <Text style={[typography.bodyMedium, { color: colors.textPrimary }]}>
+              Snooze until
+            </Text>
+            {snoozePresets.map((preset) => (
+              <Pressable
+                key={preset.id}
+                testID={`email-reader-snooze-${preset.id}`}
+                onPress={() => {
+                  setSnoozeOpen(false);
+                  void runTriage('snooze', { wakeAt: preset.wakeAt });
+                }}
+                accessibilityRole="button"
+                style={({ pressed }) => [
+                  styles.modalRow,
+                  { borderRadius: radii.sm },
+                  pressed && { backgroundColor: colors.bgHover },
+                ]}
+              >
+                <Text style={[typography.body, { color: colors.textPrimary }]}>
+                  {preset.label}
                 </Text>
-              ) : null}
+              </Pressable>
+            ))}
+          </View>
+        </View>
+      </Modal>
+
+      {/* Move to folder modal with Suggested & Recent folders */}
+      <Modal
+        visible={moveOpen}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setMoveOpen(false)}
+      >
+        <View testID="email-reader-move-sheet" style={styles.modalRoot}>
+          <Pressable
+            onPress={() => setMoveOpen(false)}
+            accessibilityRole="button"
+            accessibilityLabel="Close move picker"
+            style={[styles.modalBackdrop, { backgroundColor: colors.overlayScrim }]}
+          />
+          <View
+            style={[
+              styles.modalCard,
+              {
+                backgroundColor: colors.bgElevated,
+                borderColor: colors.borderHairline,
+                borderRadius: radii.lg,
+                padding: spacing.md,
+              },
+              shadowTokenToStyle(shadows.shadowOverlay),
+            ]}
+          >
+            <View style={styles.modalHeader}>
+              <Text style={[typography.bodyMedium, { color: colors.textPrimary }]}>
+                Move to folder
+              </Text>
+              <Pressable
+                testID="email-reader-move-close"
+                onPress={() => setMoveOpen(false)}
+                accessibilityRole="button"
+                accessibilityLabel="Close"
+                style={styles.modalCloseBtn}
+              >
+                <X size={18} color={colors.textMuted} strokeWidth={1.85} />
+              </Pressable>
             </View>
 
-            <View style={{ gap: spacing.sm + 2 }}>
-              {message.body_paragraphs.map((paragraph, pIdx) => {
-                const segments = splitInlineCodeSegments(paragraph);
-                return (
-                  <Text
-                    key={`${message.id}-p-${pIdx}`}
-                    style={[typography.body, styles.bodyCopy, { color: colors.textPrimary }]}
-                  >
-                    {segments.map((segment, sIdx) =>
-                      segment.isMono ? (
-                        <Text
-                          key={`${message.id}-p-${pIdx}-s-${sIdx}`}
-                          style={[
-                            typography.mono,
-                            {
-                              color: colors.accentText,
-                              backgroundColor: colors.bgCode,
-                            },
-                          ]}
-                        >
-                          {segment.text}
-                        </Text>
-                      ) : (
-                        <React.Fragment key={`${message.id}-p-${pIdx}-s-${sIdx}`}>
-                          {segment.text}
-                        </React.Fragment>
-                      ),
-                    )}
-                  </Text>
-                );
-              })}
-            </View>
-
-            {message.attachments.length > 0 ? (
-              <View style={styles.attachmentsWrap}>
-                {message.attachments.map((attachment) => (
-                  <View
-                    key={attachment.id}
-                    testID={`email-attachment-chip-${attachment.id}`}
-                    style={[
-                      styles.attachmentChip,
-                      {
-                        backgroundColor: colors.bgSubtle,
-                        borderColor: colors.borderHairline,
-                        borderRadius: chipRadius,
-                      },
+            {suggestedFolderEntries.length > 0 ? (
+              <View style={styles.folderGroup}>
+                <Text style={[typography.caption, { color: colors.textMuted, fontWeight: '600' }]}>
+                  Suggested
+                </Text>
+                {suggestedFolderEntries.map(({ folder }) => (
+                  <Pressable
+                    key={`sug:${folder.id}`}
+                    testID={`email-reader-move-suggested-${folder.id}`}
+                    onPress={() => {
+                      setMoveOpen(false);
+                      void runTriage('move', { destinationFolderId: folder.id });
+                    }}
+                    accessibilityRole="button"
+                    style={({ pressed }) => [
+                      styles.modalRow,
+                      { borderRadius: radii.sm },
+                      pressed && { backgroundColor: colors.bgHover },
                     ]}
                   >
-                    <FileText size={14} color={colors.accentText} strokeWidth={1.85} />
-                    <Text
-                      numberOfLines={1}
-                      style={[
-                        typography.caption,
-                        styles.attachmentName,
-                        { color: colors.textPrimary },
-                      ]}
-                    >
-                      {attachment.filename}
+                    <Text style={[typography.body, { color: colors.textPrimary }]}>
+                      {folderDisplayLabel(folder)}
                     </Text>
-                    <Text
-                      style={[
-                        typography.monoSmall,
-                        styles.tabular,
-                        { color: colors.textMuted },
-                      ]}
-                    >
-                      {formatAttachmentSize(attachment.size_bytes)}
-                    </Text>
-                  </View>
+                  </Pressable>
                 ))}
               </View>
             ) : null}
-          </View>
-        ) : null}
-      </View>
 
-      {!isCard && !isLast ? <HairlineDivider /> : null}
+            {recentFolderEntries.length > 0 ? (
+              <View style={styles.folderGroup}>
+                <Text style={[typography.caption, { color: colors.textMuted, fontWeight: '600' }]}>
+                  Recent
+                </Text>
+                {recentFolderEntries.map((folder) => (
+                  <Pressable
+                    key={`rec:${folder.id}`}
+                    testID={`email-reader-move-recent-${folder.id}`}
+                    onPress={() => {
+                      setMoveOpen(false);
+                      void runTriage('move', { destinationFolderId: folder.id });
+                    }}
+                    accessibilityRole="button"
+                    style={({ pressed }) => [
+                      styles.modalRow,
+                      { borderRadius: radii.sm },
+                      pressed && { backgroundColor: colors.bgHover },
+                    ]}
+                  >
+                    <Text style={[typography.body, { color: colors.textPrimary }]}>
+                      {folderDisplayLabel(folder)}
+                    </Text>
+                  </Pressable>
+                ))}
+              </View>
+            ) : null}
+
+            <View style={styles.folderGroup}>
+              <Text style={[typography.caption, { color: colors.textMuted, fontWeight: '600' }]}>
+                All folders
+              </Text>
+              {accountFolders.map((folder) => (
+                <Pressable
+                  key={folder.id}
+                  testID={`email-reader-move-folder-${folder.id}`}
+                  onPress={() => {
+                    setMoveOpen(false);
+                    void runTriage('move', { destinationFolderId: folder.id });
+                  }}
+                  accessibilityRole="button"
+                  style={({ pressed }) => [
+                    styles.modalRow,
+                    { borderRadius: radii.sm },
+                    pressed && { backgroundColor: colors.bgHover },
+                  ]}
+                >
+                  <Text style={[typography.body, { color: colors.textPrimary }]}>
+                    {folderDisplayLabel(folder)}
+                  </Text>
+                </Pressable>
+              ))}
+            </View>
+          </View>
+        </View>
+      </Modal>
+
+      {/* Mail Views manual override modal (excludes VIP, which is sender-managed) */}
+      <Modal
+        visible={viewsOpen}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setViewsOpen(false)}
+      >
+        <View testID="email-reader-views-sheet" style={styles.modalRoot}>
+          <Pressable
+            onPress={() => setViewsOpen(false)}
+            accessibilityRole="button"
+            accessibilityLabel="Close Mail Views"
+            style={[styles.modalBackdrop, { backgroundColor: colors.overlayScrim }]}
+          />
+          <View
+            style={[
+              styles.modalCard,
+              {
+                backgroundColor: colors.bgElevated,
+                borderColor: colors.borderHairline,
+                borderRadius: radii.lg,
+                padding: spacing.md,
+              },
+              shadowTokenToStyle(shadows.shadowOverlay),
+            ]}
+          >
+            <Text style={[typography.bodyMedium, { color: colors.textPrimary }]}>
+              Mail Views
+            </Text>
+            {overrideableViews.map((view) => (
+              <View key={view.id} style={styles.viewRow}>
+                <Text style={[typography.body, { color: colors.textPrimary, flex: 1 }]}>
+                  {view.name}
+                </Text>
+                <Pressable
+                  testID={`email-reader-view-add-${view.id}`}
+                  onPress={() => {
+                    setViewsOpen(false);
+                    void onApplyViewOverride?.(view.id, 'manual_add', activeMessageIds);
+                  }}
+                  accessibilityRole="button"
+                  style={[
+                    styles.viewChip,
+                    { borderColor: colors.borderHairline, borderRadius: radii.sm },
+                  ]}
+                >
+                  <Text style={[typography.caption, { color: colors.accentText }]}>Add</Text>
+                </Pressable>
+                <Pressable
+                  testID={`email-reader-view-remove-${view.id}`}
+                  onPress={() => {
+                    setViewsOpen(false);
+                    void onApplyViewOverride?.(view.id, 'manual_remove', activeMessageIds);
+                  }}
+                  accessibilityRole="button"
+                  style={[
+                    styles.viewChip,
+                    { borderColor: colors.borderHairline, borderRadius: radii.sm },
+                  ]}
+                >
+                  <Text style={[typography.caption, { color: colors.textSecondary }]}>Remove</Text>
+                </Pressable>
+              </View>
+            ))}
+          </View>
+        </View>
+      </Modal>
     </View>
   );
 }
 
-/**
- * Calm conversation reading view with thread toolbar, expandable messages,
- * attachment chips, and an in-memory quick-reply prototype composer.
- */
-export function EmailThreadView({
-  thread,
-  onToggleStar,
-  onToggleRead,
-  onArchiveToggle,
-  onSendReply,
-}: EmailThreadViewProps) {
-  const { theme, effectiveSurface } = useTheme();
-  const { colors, radii, spacing, surfaceMetrics, typography } = theme;
-
-  const [expandedOverrides, setExpandedOverrides] = useState<
-    Readonly<Record<string, boolean>>
-  >({});
-  const [replyOpen, setReplyOpen] = useState(false);
-  const [replyDraft, setReplyDraft] = useState(thread.draft_snippet ?? '');
-
-  const isCard = surfaceMetrics.itemUsesCard;
-  const isArchived = thread.folder === 'archive';
-  const controlRadius = effectiveSurface === 'flat' ? radii.xs : radii.md;
-
-  const totalAttachments = useMemo(
-    () => thread.messages.reduce((sum, msg) => sum + msg.attachments.length, 0),
-    [thread.messages],
-  );
-
-  const isMessageExpanded = (message: SyntheticMailMessage, index: number): boolean => {
-    const override = expandedOverrides[message.id];
-    if (override !== undefined) {
-      return override;
-    }
-    return isMessageDefaultExpanded(message, index, thread.messages.length);
-  };
-
-  const toggleMessage = (message: SyntheticMailMessage, index: number) => {
-    const current = isMessageExpanded(message, index);
-    setExpandedOverrides((prev) => ({ ...prev, [message.id]: !current }));
-  };
-
-  const handleSubmitReply = () => {
-    const trimmed = replyDraft.trim();
-    if (!trimmed) {
-      return;
-    }
-    void Haptics.selectionAsync().catch(() => undefined);
-    onSendReply(thread.id, trimmed);
-    setReplyDraft('');
-    setReplyOpen(false);
-  };
-
+function OverflowItem({
+  testID,
+  icon,
+  label,
+  disabled = false,
+  onPress,
+}: {
+  readonly testID: string;
+  readonly icon: React.ReactNode;
+  readonly label: string;
+  readonly disabled?: boolean;
+  readonly onPress: () => void;
+}) {
+  const { theme } = useTheme();
+  const { colors, radii, typography } = theme;
   return (
-    <ScrollView
-      testID="email-thread-view"
-      style={{ flex: 1, backgroundColor: colors.bgCanvas }}
-      contentContainerStyle={{ paddingBottom: spacing.xxxl }}
-      showsVerticalScrollIndicator={false}
+    <Pressable
+      testID={testID}
+      disabled={disabled}
+      onPress={onPress}
+      accessibilityRole="button"
+      accessibilityState={{ disabled }}
+      style={({ pressed }) => [
+        styles.modalRow,
+        styles.overflowRow,
+        { borderRadius: radii.sm, opacity: disabled ? 0.45 : 1 },
+        pressed && !disabled && { backgroundColor: colors.bgHover },
+      ]}
     >
-      {/* Thread header & toolbar */}
-      <View
-        style={[
-          styles.threadHeader,
-          {
-            paddingHorizontal: surfaceMetrics.contentPaddingHorizontal,
-            paddingTop: spacing.lg,
-            paddingBottom: spacing.md,
-            borderBottomColor: colors.borderHairline,
-          },
-        ]}
-      >
-        <Text
-          testID="email-thread-subject"
-          accessibilityRole="header"
-          style={[typography.title, { color: colors.textPrimary }]}
-        >
-          {thread.subject}
-        </Text>
-
-        <View style={styles.metaStrip}>
-          <Text style={[typography.monoSmall, styles.tabular, { color: colors.textMuted }]}>
-            {`${thread.messages.length} ${thread.messages.length === 1 ? 'message' : 'messages'}`}
-          </Text>
-          {totalAttachments > 0 ? (
-            <View style={styles.metaPillInline}>
-              <Paperclip size={11} color={colors.textMuted} strokeWidth={2} />
-              <Text style={[typography.monoSmall, styles.tabular, { color: colors.textMuted }]}>
-                {totalAttachments}
-              </Text>
-            </View>
-          ) : null}
-          {thread.labels.map((label) => (
-            <View
-              key={label}
-              style={[
-                styles.headerLabelChip,
-                {
-                  backgroundColor: colors.badgeBg,
-                  borderColor: colors.borderHairline,
-                  borderRadius: effectiveSurface === 'flat' ? radii.xs : radii.sm,
-                },
-              ]}
-            >
-              <Text style={[typography.micro, { color: colors.badgeText }]}>{label}</Text>
-            </View>
-          ))}
-        </View>
-
-        {/* Action toolbar */}
-        <View style={[styles.toolbar, { marginTop: spacing.md, gap: spacing.xs + 2 }]}>
-          <Pressable
-            testID="email-thread-reply-button"
-            onPress={() => setReplyOpen((prev) => !prev)}
-            accessibilityRole="button"
-            accessibilityLabel="Reply"
-            accessibilityState={{ expanded: replyOpen }}
-            style={({ pressed }) => [
-              styles.toolbarBtn,
-              {
-                borderRadius: controlRadius,
-                borderColor: replyOpen ? colors.selectionBorder : colors.borderHairline,
-                backgroundColor: replyOpen
-                  ? colors.selectionBg
-                  : pressed
-                    ? colors.bgHover
-                    : colors.bgElevated,
-              },
-            ]}
-          >
-            <Reply
-              size={14}
-              color={replyOpen ? colors.accentText : colors.textSecondary}
-              strokeWidth={1.9}
-            />
-            <Text
-              style={[
-                typography.caption,
-                { color: replyOpen ? colors.accentText : colors.textPrimary },
-              ]}
-            >
-              Reply
-            </Text>
-          </Pressable>
-
-          <Pressable
-            testID="email-thread-archive-button"
-            onPress={() => {
-              void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => undefined);
-              onArchiveToggle(thread.id);
-            }}
-            accessibilityRole="button"
-            accessibilityLabel={isArchived ? 'Move to inbox' : 'Archive thread'}
-            style={({ pressed }) => [
-              styles.toolbarBtn,
-              {
-                borderRadius: controlRadius,
-                borderColor: colors.borderHairline,
-                backgroundColor: pressed ? colors.bgHover : colors.bgElevated,
-              },
-            ]}
-          >
-            {isArchived ? (
-              <ArchiveRestore size={14} color={colors.accentText} strokeWidth={1.9} />
-            ) : (
-              <Archive size={14} color={colors.textSecondary} strokeWidth={1.9} />
-            )}
-            <Text style={[typography.caption, { color: colors.textPrimary }]}>
-              {isArchived ? 'Inbox' : 'Archive'}
-            </Text>
-          </Pressable>
-
-          <Pressable
-            testID="email-thread-star-button"
-            onPress={() => {
-              void Haptics.selectionAsync().catch(() => undefined);
-              onToggleStar(thread.id);
-            }}
-            accessibilityRole="button"
-            accessibilityLabel={thread.is_flagged ? 'Unstar thread' : 'Star thread'}
-            accessibilityState={{ selected: thread.is_flagged }}
-            style={({ pressed }) => [
-              styles.toolbarBtn,
-              {
-                borderRadius: controlRadius,
-                borderColor: thread.is_flagged ? colors.selectionBorder : colors.borderHairline,
-                backgroundColor: thread.is_flagged
-                  ? colors.selectionBg
-                  : pressed
-                    ? colors.bgHover
-                    : colors.bgElevated,
-              },
-            ]}
-          >
-            <Star
-              size={14}
-              color={thread.is_flagged ? colors.statusWarn : colors.textSecondary}
-              fill={thread.is_flagged ? colors.statusWarn : 'transparent'}
-              strokeWidth={1.9}
-            />
-            <Text style={[typography.caption, { color: colors.textPrimary }]}>
-              {thread.is_flagged ? 'Starred' : 'Star'}
-            </Text>
-          </Pressable>
-
-          <Pressable
-            testID="email-thread-read-button"
-            onPress={() => {
-              void Haptics.selectionAsync().catch(() => undefined);
-              onToggleRead(thread.id);
-            }}
-            accessibilityRole="button"
-            accessibilityLabel={thread.is_read ? 'Mark unread' : 'Mark read'}
-            style={({ pressed }) => [
-              styles.toolbarBtn,
-              {
-                borderRadius: controlRadius,
-                borderColor: colors.borderHairline,
-                backgroundColor: pressed ? colors.bgHover : colors.bgElevated,
-              },
-            ]}
-          >
-            {thread.is_read ? (
-              <Mail size={14} color={colors.textSecondary} strokeWidth={1.9} />
-            ) : (
-              <MailOpen size={14} color={colors.accentText} strokeWidth={1.9} />
-            )}
-            <Text style={[typography.caption, { color: colors.textPrimary }]}>
-              {thread.is_read ? 'Unread' : 'Read'}
-            </Text>
-          </Pressable>
-        </View>
-      </View>
-
-      {/* Optional inline prototype reply composer */}
-      {replyOpen ? (
-        <View
-          testID="email-reply-composer"
-          style={[
-            styles.replyBox,
-            {
-              marginHorizontal: surfaceMetrics.contentPaddingHorizontal,
-              marginTop: spacing.md,
-              backgroundColor: colors.bgSubtle,
-              borderColor: colors.selectionBorder,
-              borderRadius: isCard ? surfaceMetrics.itemRadius : controlRadius,
-              padding: spacing.md,
-              gap: spacing.sm,
-            },
-          ]}
-        >
-          <View style={styles.replyHeader}>
-            <Text style={[typography.caption, { color: colors.textSecondary }]}>
-              {`Replying to ${thread.from.name}`}
-            </Text>
-            <Pressable
-              testID="email-reply-dismiss"
-              onPress={() => setReplyOpen(false)}
-              hitSlop={8}
-              accessibilityRole="button"
-              accessibilityLabel="Close reply"
-            >
-              <X size={15} color={colors.textMuted} />
-            </Pressable>
-          </View>
-          <TextInput
-            testID="email-reply-input"
-            value={replyDraft}
-            onChangeText={setReplyDraft}
-            placeholder="Write a quick reply (local prototype)…"
-            placeholderTextColor={colors.textMuted}
-            multiline
-            style={[
-              typography.body,
-              styles.replyInput,
-              {
-                color: colors.textPrimary,
-                backgroundColor: colors.bgCanvas,
-                borderColor: colors.borderHairline,
-                borderRadius: controlRadius,
-              },
-            ]}
-          />
-          <View style={styles.replyActions}>
-            <Pressable
-              testID="email-reply-send"
-              onPress={handleSubmitReply}
-              disabled={replyDraft.trim().length === 0}
-              accessibilityRole="button"
-              accessibilityLabel="Send reply"
-              style={({ pressed }) => [
-                styles.sendBtn,
-                {
-                  borderRadius: controlRadius,
-                  backgroundColor:
-                    replyDraft.trim().length === 0
-                      ? colors.bgHover
-                      : pressed
-                        ? colors.accentHover
-                        : colors.accent,
-                },
-              ]}
-            >
-              <Send
-                size={13}
-                color={
-                  replyDraft.trim().length === 0 ? colors.textMuted : colors.accentFg
-                }
-                strokeWidth={2}
-              />
-              <Text
-                style={[
-                  typography.caption,
-                  {
-                    color:
-                      replyDraft.trim().length === 0 ? colors.textMuted : colors.accentFg,
-                  },
-                ]}
-              >
-                Send reply
-              </Text>
-            </Pressable>
-          </View>
-        </View>
-      ) : null}
-
-      {/* Conversation messages */}
-      <View
-        style={
-          isCard
-            ? {
-                padding: spacing.md,
-                gap: spacing.sm + 2,
-              }
-            : undefined
-        }
-      >
-        {thread.messages.map((message, idx) => (
-          <MessageItem
-            key={message.id}
-            message={message}
-            expanded={isMessageExpanded(message, idx)}
-            isLast={idx === thread.messages.length - 1}
-            onToggleExpand={() => toggleMessage(message, idx)}
-          />
-        ))}
-      </View>
-    </ScrollView>
+      {icon}
+      <Text style={[typography.body, { color: colors.textPrimary }]}>{label}</Text>
+    </Pressable>
   );
 }
 
+export interface RegisterEmailOverlayDetailOptions {
+  readonly apiClient?: OutpostApiClient | null;
+  readonly queueEngine?: PendingChangesEngine | null;
+  readonly cacheStore?: CacheStore | null;
+  readonly instanceUrl?: string | null;
+  readonly isOffline?: boolean;
+}
+
+/**
+ * Registers the unified `EmailThreadView` reader with `#1085`'s
+ * `OverlayDetailHost` for both `'email-thread'` and `'email-message'` in-app links.
+ */
+export function registerEmailOverlayDetailRenderers(
+  options: RegisterEmailOverlayDetailOptions = {},
+): () => void {
+  const unregisterThread = registerOverlayDetailRenderer(
+    'email-thread',
+    ({ target, onUpdateStatus, onClose }) => (
+      <EmailThreadView
+        mode="grouped"
+        threadId={target.id}
+        isOverlay
+        registerPhoneBottomBar={false}
+        apiClient={options.apiClient}
+        queueEngine={options.queueEngine}
+        cacheStore={options.cacheStore}
+        instanceUrl={options.instanceUrl}
+        isOffline={options.isOffline}
+        onOverlayStatus={onUpdateStatus}
+        onClose={onClose}
+      />
+    ),
+  );
+
+  const unregisterMessage = registerOverlayDetailRenderer(
+    'email-message',
+    ({ target, onUpdateStatus, onClose }) => (
+      <EmailThreadView
+        mode="flat"
+        messageId={target.id}
+        isOverlay
+        registerPhoneBottomBar={false}
+        apiClient={options.apiClient}
+        queueEngine={options.queueEngine}
+        cacheStore={options.cacheStore}
+        instanceUrl={options.instanceUrl}
+        isOffline={options.isOffline}
+        onOverlayStatus={onUpdateStatus}
+        onClose={onClose}
+      />
+    ),
+  );
+
+  return () => {
+    unregisterThread();
+    unregisterMessage();
+  };
+}
+
 const styles = StyleSheet.create({
-  threadHeader: {
-    borderBottomWidth: 1,
+  root: {
+    flex: 1,
+    minHeight: 0,
+    minWidth: 0,
   },
-  metaStrip: {
+  scroll: {
+    flex: 1,
+  },
+  scrollContent: {
+    paddingBottom: 24,
+  },
+  subjectHeader: {
     flexDirection: 'row',
-    flexWrap: 'wrap',
     alignItems: 'center',
     gap: 8,
-    marginTop: 6,
+    marginBottom: 4,
   },
-  metaPillInline: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 3,
-  },
-  headerLabelChip: {
+  countPill: {
     borderWidth: 1,
-    paddingHorizontal: 6,
-    paddingVertical: 1,
+    paddingHorizontal: 8,
+    paddingVertical: 2,
   },
-  toolbar: {
+  linkedTasksWrap: {
     flexDirection: 'row',
     flexWrap: 'wrap',
+    gap: 6,
+    marginBottom: 4,
+  },
+  loadingWrap: {
+    paddingVertical: 24,
     alignItems: 'center',
+  },
+  overlayFooterSpacer: {
+    height: 16,
+  },
+  tabletToolbar: {
+    minHeight: 46,
+    borderBottomWidth: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+  },
+  toolbarGroup: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
   },
   toolbarBtn: {
+    minHeight: 34,
+    minWidth: 34,
+    paddingHorizontal: 8,
     flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
-    minHeight: 36,
-    paddingHorizontal: 10,
-    paddingVertical: 6,
-    borderWidth: 1,
-  },
-  replyBox: {
-    borderWidth: 1,
-  },
-  replyHeader: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-  },
-  replyInput: {
-    minHeight: 76,
-    borderWidth: 1,
-    paddingHorizontal: 10,
-    paddingVertical: 8,
-    textAlignVertical: 'top',
-  },
-  replyActions: {
-    flexDirection: 'row',
-    justifyContent: 'flex-end',
-  },
-  sendBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
-    minHeight: 36,
-    paddingHorizontal: 12,
-    paddingVertical: 6,
-  },
-  messageHeader: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 10,
-  },
-  avatar: {
-    width: 34,
-    height: 34,
-    borderRadius: 999,
-    borderWidth: 1,
     alignItems: 'center',
     justifyContent: 'center',
-    flexShrink: 0,
+    gap: 5,
   },
-  senderMeta: {
+  phoneBar: {
+    minHeight: 56,
+    borderTopWidth: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-around',
+    paddingHorizontal: 4,
+  },
+  phoneSlot: {
     flex: 1,
-    minWidth: 0,
-    gap: 1,
+    minHeight: designChromeMetrics.touchTargetMin,
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 2,
+    paddingVertical: 4,
   },
-  senderTopLine: {
+  modalRoot: {
+    flex: 1,
+    justifyContent: 'center',
+    alignItems: 'center',
+    padding: 20,
+  },
+  modalBackdrop: {
+    position: 'absolute',
+    top: 0,
+    right: 0,
+    bottom: 0,
+    left: 0,
+  },
+  modalCard: {
+    width: '100%',
+    maxWidth: 380,
+    borderWidth: 1,
+    gap: 4,
+  },
+  modalHeader: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    gap: 8,
+    marginBottom: 4,
   },
-  flexShrink: {
-    flexShrink: 1,
+  modalCloseBtn: {
+    minWidth: 36,
+    minHeight: 36,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
-  tabular: {
-    fontVariant: ['tabular-nums'],
-  },
-  chevronWrap: {
-    flexShrink: 0,
-    paddingLeft: 4,
-  },
-  messageBodyWrap: {
-    minWidth: 0,
-  },
-  recipientsBox: {
-    borderWidth: 1,
+  modalRow: {
+    minHeight: designChromeMetrics.touchTargetMin,
     paddingHorizontal: 10,
-    paddingVertical: 6,
-    gap: 2,
+    justifyContent: 'center',
   },
-  bodyCopy: {
-    lineHeight: 22,
-  },
-  attachmentsWrap: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    gap: 8,
-  },
-  attachmentChip: {
+  overflowRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 6,
+    justifyContent: 'flex-start',
+    gap: 10,
+  },
+  folderGroup: {
+    gap: 2,
+    marginTop: 6,
+  },
+  viewRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    paddingVertical: 6,
+  },
+  viewChip: {
     borderWidth: 1,
     paddingHorizontal: 10,
-    paddingVertical: 6,
-    maxWidth: '100%',
-  },
-  attachmentName: {
-    flexShrink: 1,
+    paddingVertical: 5,
   },
 });

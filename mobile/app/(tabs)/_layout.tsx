@@ -1,11 +1,12 @@
-import { Tabs, usePathname, useRouter, type Href } from 'expo-router';
-import React, { useCallback, useState } from 'react';
+import { Tabs, useIsFocused } from 'expo-router';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { Platform } from 'react-native';
 
 import { useOptionalCoreRuntime } from '../../src/core';
 import {
   ALL_SHELL_ROUTES,
   AppShell,
-  getShellRouteDefinition,
+  ShellTabScene,
   resolveShellRouteFromPathname,
   type ShellRouteId,
 } from '../../src/navigation';
@@ -13,13 +14,119 @@ import {
   SignedInCompatibilityBanner,
   resolveSignedInCompatibilityNotice,
 } from '../../src/screens/auth';
+import { registerContactsOverlayRenderer } from '../../src/screens/contacts/ContactDetailPane';
+import { MailComposerHost } from '../../src/screens/email/composer';
+import { registerEmailOverlayDetailRenderers } from '../../src/screens/email/EmailThreadView';
+import { UnifiedSearchHost, openUnifiedSearch } from '../../src/screens/search';
 import { useTheme } from '../../src/theme';
+
+type TabsComponentProps = React.ComponentProps<typeof Tabs>;
+type TabsLayoutRenderer = NonNullable<TabsComponentProps['layout']>;
+type TabsScreenLayoutRenderer = NonNullable<TabsComponentProps['screenLayout']>;
+type TabsScreenOptions = NonNullable<TabsComponentProps['screenOptions']>;
 
 const renderEmptyTabBar = () => null;
 
+const TAB_SCREEN_OPTIONS_BY_ROUTE = Object.fromEntries(
+  ALL_SHELL_ROUTES.map((route) => [
+    route.id,
+    {
+      title: route.label,
+      href: route.id === 'settings' ? null : undefined,
+    },
+  ]),
+) as Readonly<
+  Record<
+    ShellRouteId,
+    {
+      readonly title: string;
+      readonly href: null | undefined;
+    }
+  >
+>;
+
+function TabSceneFreezeBoundary({ children }: { readonly children: React.ReactNode }) {
+  const isFocused = useIsFocused();
+  return <ShellTabScene isActive={isFocused}>{children}</ShellTabScene>;
+}
+
+const renderFrozenTabScreenLayout: TabsScreenLayoutRenderer = ({ children }) => (
+  <TabSceneFreezeBoundary>{children}</TabSceneFreezeBoundary>
+);
+
+interface TabsShellHostProps {
+  readonly activeRoute: ShellRouteId;
+  readonly stateKey: string;
+  readonly dispatch: (action: {
+    readonly type: 'JUMP_TO';
+    readonly payload: { readonly name: ShellRouteId };
+    readonly target?: string;
+  }) => void;
+  readonly topBanner: React.ReactNode;
+  readonly children: React.ReactNode;
+}
+
+const STABLE_SHELL_OVERLAY_HOSTS = (
+  <>
+    <UnifiedSearchHost />
+    <MailComposerHost />
+  </>
+);
+
+function TabsShellHost({
+  activeRoute,
+  stateKey,
+  dispatch,
+  topBanner,
+  children,
+}: TabsShellHostProps) {
+  const latestRef = useRef({ activeRoute, stateKey, dispatch });
+
+  useLayoutEffect(() => {
+    latestRef.current = { activeRoute, stateKey, dispatch };
+  }, [activeRoute, stateKey, dispatch]);
+
+  // Register Email & Contacts overlay detail renderers eagerly at AppShell level
+  // so cross-App links work even before the target lazy tab has ever been visited.
+  useEffect(() => {
+    const unregisterEmail = registerEmailOverlayDetailRenderers();
+    const unregisterContacts = registerContactsOverlayRenderer({
+      onShowAllInMail: (query) => {
+        openUnifiedSearch({ scope: 'email', query });
+      },
+    });
+    return () => {
+      unregisterEmail();
+      unregisterContacts();
+    };
+  }, []);
+
+  const handleNavigate = useCallback((routeId: ShellRouteId) => {
+    const { activeRoute: currentRoute, stateKey: target, dispatch: navDispatch } =
+      latestRef.current;
+    if (routeId === currentRoute) {
+      return;
+    }
+    navDispatch({
+      type: 'JUMP_TO',
+      payload: { name: routeId },
+      target,
+    });
+  }, []);
+
+  return (
+    <AppShell
+      activeRoute={activeRoute}
+      onNavigate={handleNavigate}
+      topBanner={topBanner}
+      overlayHost={STABLE_SHELL_OVERLAY_HOSTS}
+    >
+      {children}
+    </AppShell>
+  );
+}
+
 export default function TabsLayout() {
-  const pathname = usePathname();
-  const router = useRouter();
   const { theme } = useTheme();
   const coreRuntime = useOptionalCoreRuntime();
 
@@ -34,44 +141,59 @@ export default function TabsLayout() {
   const showCompatibilityBanner =
     !bannerDismissed && resolveSignedInCompatibilityNotice(authState) !== null;
 
-  const activeRoute = resolveShellRouteFromPathname(pathname);
-
-  const handleNavigate = useCallback(
-    (routeId: ShellRouteId) => {
-      const def = getShellRouteDefinition(routeId);
-      router.navigate(def.href as Href);
-    },
-    [router],
+  const topBanner = useMemo(
+    () =>
+      showCompatibilityBanner ? (
+        <SignedInCompatibilityBanner onDismiss={() => setDismissedBannerKey(sessionBannerKey)} />
+      ) : null,
+    [sessionBannerKey, showCompatibilityBanner],
   );
 
+  const screenOptions = useMemo<TabsScreenOptions>(
+    () => ({
+      headerShown: false,
+      sceneStyle: { backgroundColor: theme.colors.bgChrome },
+    }),
+    [theme.colors.bgChrome],
+  );
+
+  const renderShellLayout = useCallback<TabsLayoutRenderer>(
+    ({ state, navigation, children }) => {
+      const focusedRouteName = state.routes[state.index]?.name;
+      const activeRoute = resolveShellRouteFromPathname(focusedRouteName);
+      return (
+        <TabsShellHost
+          activeRoute={activeRoute}
+          stateKey={state.key}
+          dispatch={navigation.dispatch}
+          topBanner={topBanner}
+        >
+          {children}
+        </TabsShellHost>
+      );
+    },
+    [topBanner],
+  );
+
+  // Keep the six-App tabs attached on Android so react-native-screens stops
+  // synchronously detaching/re-attaching Android Fragments on every tab switch.
+  const detachInactiveScreens = Platform.OS !== 'android';
+
   return (
-    <AppShell
-      activeRoute={activeRoute}
-      onNavigate={handleNavigate}
-      topBanner={
-        showCompatibilityBanner ? (
-          <SignedInCompatibilityBanner onDismiss={() => setDismissedBannerKey(sessionBannerKey)} />
-        ) : null
-      }
+    <Tabs
+      detachInactiveScreens={detachInactiveScreens}
+      tabBar={renderEmptyTabBar}
+      screenOptions={screenOptions}
+      layout={renderShellLayout}
+      screenLayout={renderFrozenTabScreenLayout}
     >
-      <Tabs
-        tabBar={renderEmptyTabBar}
-        screenOptions={{
-          headerShown: false,
-          sceneStyle: { backgroundColor: theme.colors.bgChrome },
-        }}
-      >
-        {ALL_SHELL_ROUTES.map((route) => (
-          <Tabs.Screen
-            key={route.id}
-            name={route.id}
-            options={{
-              title: route.label,
-              href: route.id === 'settings' ? null : undefined,
-            }}
-          />
-        ))}
-      </Tabs>
-    </AppShell>
+      {ALL_SHELL_ROUTES.map((route) => (
+        <Tabs.Screen
+          key={route.id}
+          name={route.id}
+          options={TAB_SCREEN_OPTIONS_BY_ROUTE[route.id]}
+        />
+      ))}
+    </Tabs>
   );
 }

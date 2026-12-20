@@ -1,6 +1,7 @@
 package app_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
@@ -1854,5 +1855,224 @@ func TestMailInvitationAutoApplyEndToEnd(t *testing.T) {
 	popMsgID := findMessageInFolderBySubject(t, popFixture, popAcct.ID, "INBOX", "POP3 verified update")
 	if v := getMailInvitation(t, popFixture, popMsgID); v == nil || !v.AutoApplied || v.CanApply {
 		t.Fatalf("POP3 auto-applied view = %+v", v)
+	}
+}
+
+func TestMailInvitationResponseIdempotencyHTTP(t *testing.T) {
+	t.Parallel()
+	f := newComposeFixture(t, nil)
+	cal := createCalendarHTTP(t, f.isolationFixture)
+
+	inviteID := f.deliverInvitation(
+		t,
+		"Ada Organizer <ada@example.com>",
+		"Invitation: Design review",
+		"invite-idem-1@example.com",
+		"REQUEST",
+		imipFixture(t, "request-timezone.ics"),
+	)
+	respPath := mailInvitationPath(inviteID) + "/response"
+
+	const key1 = "3f2504e0-4f89-41d3-9a0c-0305e82c3301"
+	const key2 = "6ba7b810-9dad-41d1-80b4-00c04fd430c8"
+	acceptBody := map[string]any{"status": "accepted", "calendar_id": cal.ID}
+	declineBody := map[string]any{"status": "declined", "calendar_id": cal.ID}
+	tentativeBody := map[string]any{"status": "tentative", "calendar_id": cal.ID}
+
+	postWithKey := func(payload any, key string, wantStatus int, wantCode string) *httpapi.MailInvitation {
+		t.Helper()
+		headers := sameOriginHeaders(f.ti)
+		if key != "" {
+			headers["Idempotency-Key"] = key
+		}
+		resp, body := doJSONReq(t, f.ti, http.MethodPost, respPath, payload, f.aliceCookie, headers)
+		assertAccountStatus(t, resp, body, wantStatus, wantCode)
+		if wantStatus != http.StatusOK {
+			return nil
+		}
+		return decodeIsolation[struct {
+			Invitation *httpapi.MailInvitation `json:"invitation"`
+		}](t, body).Invitation
+	}
+
+	// Malformed Idempotency-Key is rejected before modifying anything.
+	postWithKey(acceptBody, "not-a-uuid", http.StatusUnprocessableEntity, "invalid_idempotency_key")
+	if got := countOutbox(t, f.isolationFixture); got != 0 {
+		t.Fatalf("outbox count after invalid key = %d, want 0", got)
+	}
+
+	// Duplicate Idempotency-Key headers are rejected with 422 invalid_idempotency_key.
+	rawAccept, err := json.Marshal(acceptBody)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dupReq, err := http.NewRequestWithContext(t.Context(), http.MethodPost, f.ti.URL+respPath, bytes.NewReader(rawAccept))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dupReq.AddCookie(f.aliceCookie)
+	for k, v := range sameOriginHeaders(f.ti) {
+		dupReq.Header.Set(k, v)
+	}
+	dupReq.Header.Set("Content-Type", "application/json")
+	dupReq.Header.Add("Idempotency-Key", key1)
+	dupReq.Header.Add("Idempotency-Key", key1)
+	dupResp, err := f.ti.Client.Do(dupReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var dupBuf bytes.Buffer
+	_, _ = dupBuf.ReadFrom(dupResp.Body)
+	_ = dupResp.Body.Close()
+	assertAccountStatus(t, dupResp, dupBuf.Bytes(), http.StatusUnprocessableEntity, "invalid_idempotency_key")
+	if got := countOutbox(t, f.isolationFixture); got != 0 {
+		t.Fatalf("outbox count after duplicate header = %d, want 0", got)
+	}
+
+	// First response with key1 saves the event and queues one organizer email.
+	first := postWithKey(acceptBody, key1, http.StatusOK, "")
+	if first == nil || first.Status != "accepted" || first.Saved == nil || first.Saved.CalendarID != cal.ID {
+		t.Fatalf("first response = %+v", first)
+	}
+	waitSendAndFollowupSync(t, f.stream)
+	if got := countOutbox(t, f.isolationFixture); got != 1 {
+		t.Fatalf("outbox count after first response = %d, want 1", got)
+	}
+	if got := len(f.fake.SMTPMessages()); got != 1 {
+		t.Fatalf("SMTP count after first response = %d, want 1", got)
+	}
+
+	// Repeating the same request with key1 within 24h returns the same response
+	// and queues zero duplicate organizer emails.
+	f.ti.Clock.Advance(1 * time.Hour)
+	replayed := postWithKey(acceptBody, key1, http.StatusOK, "")
+	if replayed == nil || replayed.Status != first.Status || replayed.Saved == nil || replayed.Saved.EventID != first.Saved.EventID {
+		t.Fatalf("replayed response = %+v, want %+v", replayed, first)
+	}
+	if got := countOutbox(t, f.isolationFixture); got != 1 {
+		t.Fatalf("outbox count after replay = %d, want 1", got)
+	}
+	if got := len(f.fake.SMTPMessages()); got != 1 {
+		t.Fatalf("SMTP count after replay = %d, want 1", got)
+	}
+
+	// Reusing key1 with a different payload returns 422 idempotency_key_reused
+	// and queues zero additional emails.
+	postWithKey(declineBody, key1, http.StatusUnprocessableEntity, "idempotency_key_reused")
+	if got := countOutbox(t, f.isolationFixture); got != 1 {
+		t.Fatalf("outbox count after conflict = %d, want 1", got)
+	}
+
+	// Changing answer with a new key2 updates the event and sends one new email.
+	declined := postWithKey(declineBody, key2, http.StatusOK, "")
+	if declined == nil || declined.Status != "declined" {
+		t.Fatalf("declined response = %+v", declined)
+	}
+	waitSendAndFollowupSync(t, f.stream)
+	if got := countOutbox(t, f.isolationFixture); got != 2 {
+		t.Fatalf("outbox count after key2 decline = %d, want 2", got)
+	}
+	if got := len(f.fake.SMTPMessages()); got != 2 {
+		t.Fatalf("SMTP count after key2 decline = %d, want 2", got)
+	}
+
+	// A stale mobile retry of key1 (still within 24h) replays the cached key1
+	// response without reverting the event back to accepted or sending a 3rd email.
+	f.ti.Clock.Advance(22*time.Hour + 59*time.Minute)
+	staleReplay := postWithKey(acceptBody, key1, http.StatusOK, "")
+	if staleReplay == nil || staleReplay.Status != "accepted" {
+		t.Fatalf("stale replay = %+v, want cached accepted response", staleReplay)
+	}
+	if got := countOutbox(t, f.isolationFixture); got != 2 {
+		t.Fatalf("outbox count after stale key1 replay = %d, want 2", got)
+	}
+	if got := len(f.fake.SMTPMessages()); got != 2 {
+		t.Fatalf("SMTP count after stale key1 replay = %d, want 2", got)
+	}
+	if live := getMailInvitation(t, f.isolationFixture, inviteID); live == nil || live.Status != "declined" {
+		t.Fatalf("live invitation after stale key1 replay = %+v, want declined", live)
+	}
+
+	// Past 24h from key1 creation, key1 expires cleanly and allows a new response.
+	f.ti.Clock.Advance(2 * time.Minute)
+	afterExpiry := postWithKey(tentativeBody, key1, http.StatusOK, "")
+	if afterExpiry == nil || afterExpiry.Status != "tentative" {
+		t.Fatalf("post-expiry response = %+v, want tentative", afterExpiry)
+	}
+	waitSendAndFollowupSync(t, f.stream)
+	if got := countOutbox(t, f.isolationFixture); got != 3 {
+		t.Fatalf("outbox count after post-expiry response = %d, want 3", got)
+	}
+	if got := len(f.fake.SMTPMessages()); got != 3 {
+		t.Fatalf("SMTP count after post-expiry response = %d, want 3", got)
+	}
+}
+
+func TestMailInvitationResponseIdempotencyWorkspaceIsolationHTTP(t *testing.T) {
+	t.Parallel()
+	f := newComposeIsolationFixture(t, nil)
+	aliceCal := createCalendarHTTP(t, f.isolationFixture)
+
+	inviteID := f.deliverInvitation(
+		t,
+		"Ada Organizer <ada@example.com>",
+		"Invitation: Workspace isolation check",
+		"invite-idem-iso@example.com",
+		"REQUEST",
+		imipFixture(t, "request-timezone.ics"),
+	)
+	respPath := mailInvitationPath(inviteID) + "/response"
+	const sharedKey = "550e8400-e29b-41d4-a716-446655440099"
+
+	// Alice answers with sharedKey.
+	aliceHeaders := sameOriginHeaders(f.ti)
+	aliceHeaders["Idempotency-Key"] = sharedKey
+	resp, body := doJSONReq(t, f.ti, http.MethodPost, respPath, map[string]any{
+		"status":      "accepted",
+		"calendar_id": aliceCal.ID,
+	}, f.aliceCookie, aliceHeaders)
+	assertAccountStatus(t, resp, body, http.StatusOK, "")
+	waitSendAndFollowupSync(t, f.stream)
+
+	// Bob in another Workspace cannot replay Alice's cached response using sharedKey
+	// against Alice's message (must receive 404 not_found, not Alice's cached body).
+	bobHeaders := sameOriginHeaders(f.ti)
+	bobHeaders["Idempotency-Key"] = sharedKey
+	resp, body = doJSONReq(t, f.ti, http.MethodPost, respPath, map[string]any{
+		"status":      "accepted",
+		"calendar_id": aliceCal.ID,
+	}, f.bobCookie, bobHeaders)
+	assertAccountStatus(t, resp, body, http.StatusNotFound, "not_found")
+	if bytes.Contains(body, []byte("Design review")) || bytes.Contains(body, []byte(aliceCal.ID)) {
+		t.Fatalf("cross-Workspace response leaked Alice's cached invitation body: %s", body)
+	}
+
+	// Concurrent duplicate requests with a fresh key in Alice's Workspace serialize
+	// inside the single write transaction and send only one organizer email.
+	const concurrentKey = "550e8400-e29b-41d4-a716-446655440100"
+	const workers = 4
+	results := make(chan int, workers)
+	for range workers {
+		go func() {
+			hdrs := sameOriginHeaders(f.ti)
+			hdrs["Idempotency-Key"] = concurrentKey
+			r, _ := doJSONReq(t, f.ti, http.MethodPost, respPath, map[string]any{
+				"status":      "declined",
+				"calendar_id": aliceCal.ID,
+			}, f.aliceCookie, hdrs)
+			results <- r.StatusCode
+		}()
+	}
+	for range workers {
+		if code := <-results; code != http.StatusOK {
+			t.Fatalf("concurrent idempotent response status = %d, want 200", code)
+		}
+	}
+	waitSendAndFollowupSync(t, f.stream)
+	if got := countOutbox(t, f.isolationFixture); got != 2 {
+		t.Fatalf("outbox count after concurrent duplicate responses = %d, want 2", got)
+	}
+	if got := len(f.fake.SMTPMessages()); got != 2 {
+		t.Fatalf("SMTP count after concurrent duplicate responses = %d, want 2", got)
 	}
 }

@@ -508,9 +508,16 @@ func TestSSEEndpointEndToEndThroughInstance(t *testing.T) {
 	reader := bufio.NewReader(resp.Body)
 	waitUntilApp(t, func() bool { return ti.SSE.WorkspaceConnections("ws_alice") == 1 }, "alice SSE connected")
 
+	// Initial ': connected' preamble flushes response headers immediately for strict HTTP/2 clients.
+	line, err := reader.ReadString('\n')
+	if err != nil || strings.TrimSpace(line) != ": connected" {
+		t.Fatalf("expected ': connected', got (%q, %v)", line, err)
+	}
+	_, _ = reader.ReadString('\n') // blank separator
+
 	// Advance 25s -> receive ': ping'.
 	ti.Clock.Advance(25 * time.Second)
-	line, err := reader.ReadString('\n')
+	line, err = reader.ReadString('\n')
 	if err != nil || strings.TrimSpace(line) != ": ping" {
 		t.Fatalf("expected ': ping', got (%q, %v)", line, err)
 	}

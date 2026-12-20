@@ -1,12 +1,14 @@
-import { Plus } from 'lucide-react-native';
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Pressable, StyleSheet, Text, View } from 'react-native';
+import React, { useCallback, useMemo, useRef, useState } from 'react';
+import { StyleSheet, Text, View } from 'react-native';
 
+import { useResponsiveLayout } from '@/layout';
 import {
-  ShellHeaderPicker,
-  useOptionalShell,
+  AppDrawer,
+  AppDrawerTitleTrigger,
+  ShellHeaderNewButton,
+  resolveAppDrawerMode,
   useShellHeaderSlot,
-  type ShellHeaderPickerOption,
+  useShellRouteReselect,
   type ShellHeaderSlotConfig,
 } from '@/navigation';
 import { TwoPaneLayout } from '@/surfaces';
@@ -20,6 +22,12 @@ import { useTheme } from '@/theme';
 import { deriveNotePreview } from './formatting';
 import { NoteEditorPane } from './NoteEditorPane';
 import {
+  NotesDrawerContent,
+  RECENTLY_DELETED_NOTES_ID,
+  SCRATCHPAD_NOTES_ID,
+  type NotesTagCount,
+} from './NotesDrawerContent';
+import {
   ALL_FOLDERS_ID,
   NotesListPane,
   PINNED_NOTES_ID,
@@ -32,31 +40,29 @@ import {
  * keyboard-attached Markdown formatting bar proof.
  */
 export function NotesScreen() {
-  const shell = useOptionalShell();
+  const layout = useResponsiveLayout();
   const { theme } = useTheme();
-  const { colors, radii, spacing, typography } = theme;
+  const { colors, spacing, typography } = theme;
+  const drawerMode = resolveAppDrawerMode(layout.windowWidth, layout.isPhone);
 
   const [notes, setNotes] = useState<readonly SyntheticNote[]>(() => [
     ...syntheticNotes,
   ]);
   const [activeFolderId, setActiveFolderId] = useState<string>(ALL_FOLDERS_ID);
+  const [activeTags, setActiveTags] = useState<readonly string[]>([]);
+  const [drawerOpen, setDrawerOpen] = useState<boolean>(
+    () => drawerMode === 'persistent',
+  );
   const [selectedNoteId, setSelectedNoteId] = useState<string | null>(
     syntheticNotes[0]?.id ?? null,
   );
   const [detailOpen, setDetailOpen] = useState(false);
   const draftCounterRef = useRef(1);
 
-  const lastReselectRef = useRef(shell?.reselectCount ?? 0);
-  useEffect(() => {
-    if (
-      shell &&
-      shell.reselectRoute === 'notes' &&
-      shell.reselectCount !== lastReselectRef.current
-    ) {
-      lastReselectRef.current = shell.reselectCount;
-      setDetailOpen(false);
-    }
-  }, [shell]);
+  const handleReselect = useCallback(() => {
+    setDetailOpen(false);
+  }, []);
+  useShellRouteReselect('notes', handleReselect);
 
   const folderCounts = useMemo(() => {
     const counts: Record<string, number> = {};
@@ -74,25 +80,50 @@ export function NotesScreen() {
     [notes],
   );
 
-  const visibleNotes = useMemo(() => {
-    if (activeFolderId === PINNED_NOTES_ID) {
-      return notes.filter((n) => n.pinned);
+  const tagCounts = useMemo<readonly NotesTagCount[]>(() => {
+    const map = new Map<string, number>();
+    for (const note of notes) {
+      for (const tag of note.tags) {
+        map.set(tag, (map.get(tag) ?? 0) + 1);
+      }
     }
-    if (activeFolderId === RECENT_NOTES_ID) {
-      return [...notes].sort((a, b) =>
+    return [...map.entries()]
+      .map(([tag, count]) => ({ tag, count }))
+      .sort((a, b) => b.count - a.count || a.tag.localeCompare(b.tag));
+  }, [notes]);
+
+  const visibleNotes = useMemo(() => {
+    if (activeFolderId === RECENTLY_DELETED_NOTES_ID) {
+      return [];
+    }
+    let base: readonly SyntheticNote[];
+    if (activeFolderId === PINNED_NOTES_ID) {
+      base = notes.filter((n) => n.pinned);
+    } else if (activeFolderId === RECENT_NOTES_ID) {
+      base = [...notes].sort((a, b) =>
         b.modified_at.localeCompare(a.modified_at),
       );
-    }
-    const filtered =
-      activeFolderId === ALL_FOLDERS_ID
-        ? notes
-        : notes.filter((n) => n.note_folder_id === activeFolderId);
+    } else if (activeFolderId === SCRATCHPAD_NOTES_ID) {
+      base = notes.slice(0, 1);
+    } else {
+      const filtered =
+        activeFolderId === ALL_FOLDERS_ID
+          ? notes
+          : notes.filter((n) => n.note_folder_id === activeFolderId);
 
-    // Keep pinned notes at the top while preserving relative order.
-    const pinned = filtered.filter((n) => n.pinned);
-    const unpinned = filtered.filter((n) => !n.pinned);
-    return [...pinned, ...unpinned];
-  }, [notes, activeFolderId]);
+      // Keep pinned notes at the top while preserving relative order.
+      const pinned = filtered.filter((n) => n.pinned);
+      const unpinned = filtered.filter((n) => !n.pinned);
+      base = [...pinned, ...unpinned];
+    }
+
+    if (activeTags.length === 0) {
+      return base;
+    }
+    return base.filter((note) =>
+      activeTags.every((tag) => note.tags.includes(tag)),
+    );
+  }, [notes, activeFolderId, activeTags]);
 
   const selectedNote = useMemo(() => {
     if (selectedNoteId) {
@@ -108,12 +139,19 @@ export function NotesScreen() {
     (folderId: string) => {
       setActiveFolderId(folderId);
       setDetailOpen(false);
+      if (drawerMode === 'overlay') {
+        setDrawerOpen(false);
+      }
       const matching =
         folderId === ALL_FOLDERS_ID || folderId === RECENT_NOTES_ID
           ? notes
           : folderId === PINNED_NOTES_ID
             ? notes.filter((n) => n.pinned)
-            : notes.filter((n) => n.note_folder_id === folderId);
+            : folderId === RECENTLY_DELETED_NOTES_ID
+              ? []
+              : folderId === SCRATCHPAD_NOTES_ID
+                ? notes.slice(0, 1)
+                : notes.filter((n) => n.note_folder_id === folderId);
       if (
         matching.length > 0 &&
         !matching.some((n) => n.id === selectedNoteId)
@@ -121,8 +159,23 @@ export function NotesScreen() {
         setSelectedNoteId(matching[0]?.id ?? null);
       }
     },
-    [notes, selectedNoteId],
+    [drawerMode, notes, selectedNoteId],
   );
+
+  const handleToggleTag = useCallback((tag: string) => {
+    setActiveTags((prev) =>
+      prev.includes(tag) ? prev.filter((item) => item !== tag) : [...prev, tag],
+    );
+    setDetailOpen(false);
+  }, []);
+
+  const handleClearTags = useCallback(() => {
+    setActiveTags([]);
+  }, []);
+
+  const handleToggleDrawer = useCallback(() => {
+    setDrawerOpen((prev) => !prev);
+  }, []);
 
   const handleSelectNote = useCallback((noteId: string) => {
     setSelectedNoteId(noteId);
@@ -209,92 +262,80 @@ export function NotesScreen() {
     );
   }, []);
 
-  const folderPickerOptions = useMemo<readonly ShellHeaderPickerOption[]>(
-    () => [
-      {
-        id: ALL_FOLDERS_ID,
-        label: 'All Notes',
-        count: notes.length,
-        testID: 'notes-folder-all',
-      },
-      {
-        id: PINNED_NOTES_ID,
-        label: 'Pinned',
-        count: pinnedCount,
-        testID: 'notes-view-pinned',
-      },
-      {
-        id: RECENT_NOTES_ID,
-        label: 'Recent',
-        count: notes.length,
-        testID: 'notes-view-recent',
-      },
-      ...syntheticNoteFolders.map((folder) => ({
-        id: folder.id,
-        label: folder.name,
-        count: folderCounts[folder.id] ?? 0,
-        testID: `notes-folder-${folder.id}`,
-      })),
-    ],
-    [folderCounts, notes.length, pinnedCount],
-  );
+  const activeScopeTitle = useMemo(() => {
+    if (activeFolderId === ALL_FOLDERS_ID) {
+      return 'All Notes';
+    }
+    if (activeFolderId === PINNED_NOTES_ID) {
+      return 'Pinned';
+    }
+    if (activeFolderId === RECENT_NOTES_ID) {
+      return 'Recent';
+    }
+    if (activeFolderId === SCRATCHPAD_NOTES_ID) {
+      return 'Scratchpad';
+    }
+    if (activeFolderId === RECENTLY_DELETED_NOTES_ID) {
+      return 'Recently deleted';
+    }
+    return (
+      syntheticNoteFolders.find((folder) => folder.id === activeFolderId)?.name ??
+      'Notes'
+    );
+  }, [activeFolderId]);
 
   const headerSlot = useMemo<ShellHeaderSlotConfig>(
     () => ({
       title: (
-        <ShellHeaderPicker
+        <AppDrawerTitleTrigger
           testID="notes-folder-picker"
-          menuTitle="Folders"
-          accessibilityPrefix="Notes folder"
-          selectedId={activeFolderId}
-          options={folderPickerOptions}
-          showTriggerCount
-          triggerCountTestID="notes-folder-picker-count"
-          onSelect={handleSelectFolder}
+          title={activeScopeTitle}
+          open={drawerOpen}
+          onPress={handleToggleDrawer}
+          accessibilityLabel={`Notes: ${activeScopeTitle}`}
         />
       ),
       rightActions: (
-        <Pressable
+        <ShellHeaderNewButton
           testID="notes-new-button"
-          onPress={handleCreateNote}
-          accessibilityRole="button"
           accessibilityLabel="New note"
-          style={styles.headerNewButtonTarget}
-        >
-          {({ pressed }) => (
-            <View
-              style={[
-                styles.headerNewButtonPill,
-                {
-                  borderRadius: radii.xs,
-                  backgroundColor: pressed ? colors.accentHover : colors.accent,
-                },
-              ]}
-            >
-              <Plus size={15} color={colors.accentFg} strokeWidth={2.25} />
-              <Text style={[typography.caption, { color: colors.accentFg }]}>
-                New Note
-              </Text>
-            </View>
-          )}
-        </Pressable>
+          onPress={handleCreateNote}
+        />
       ),
       hasAttachedStrip: false,
     }),
-    [
-      activeFolderId,
-      colors.accent,
-      colors.accentFg,
-      colors.accentHover,
-      folderPickerOptions,
-      handleCreateNote,
-      handleSelectFolder,
-      radii.xs,
-      typography.caption,
-    ],
+    [activeScopeTitle, drawerOpen, handleCreateNote, handleToggleDrawer],
   );
 
   const inShellHeader = useShellHeaderSlot('notes', headerSlot);
+
+  const drawerContent = useMemo(
+    () => (
+      <NotesDrawerContent
+        folders={syntheticNoteFolders}
+        folderCounts={folderCounts}
+        totalCount={notes.length}
+        pinnedCount={pinnedCount}
+        activeScopeId={activeFolderId}
+        tags={tagCounts}
+        activeTags={activeTags}
+        onSelectScope={handleSelectFolder}
+        onToggleTag={handleToggleTag}
+        onClearTags={handleClearTags}
+      />
+    ),
+    [
+      activeFolderId,
+      activeTags,
+      folderCounts,
+      handleClearTags,
+      handleSelectFolder,
+      handleToggleTag,
+      notes.length,
+      pinnedCount,
+      tagCounts,
+    ],
+  );
 
   const listPane = (
     <NotesListPane
@@ -328,32 +369,27 @@ export function NotesScreen() {
   );
 
   return (
-    <TwoPaneLayout
-      testID="notes-screen"
-      listPane={listPane}
-      detailPane={detailPane}
-      hasSelection={Boolean(selectedNote)}
-      isDetailOpen={detailOpen}
-      onBack={() => setDetailOpen(false)}
-      backLabel="Notes"
-    />
+    <AppDrawer
+      testID="notes-app-drawer"
+      title="Notes"
+      open={drawerOpen}
+      onOpenChange={setDrawerOpen}
+      drawerContent={drawerContent}
+    >
+      <TwoPaneLayout
+        testID="notes-screen"
+        listPane={listPane}
+        detailPane={detailPane}
+        hasSelection={Boolean(selectedNote)}
+        isDetailOpen={detailOpen}
+        onBack={() => setDetailOpen(false)}
+        backLabel="Notes"
+      />
+    </AppDrawer>
   );
 }
 
 const styles = StyleSheet.create({
-  headerNewButtonTarget: {
-    minHeight: 44,
-    minWidth: 44,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  headerNewButtonPill: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 5,
-    paddingHorizontal: 10,
-    height: 32,
-  },
   emptyDetail: {
     flex: 1,
     alignItems: 'center',
