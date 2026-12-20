@@ -8,6 +8,7 @@ import {
   resolveIdentity,
   resolveVariantName,
   withAndroidNetworkSecurity,
+  withAndroidProguardRules,
   withBackupExclusion,
   withOutpostAppIcons,
   withOutpostIdentity,
@@ -100,13 +101,15 @@ export default ({ config }: ConfigContext): ExpoConfig => {
     },
   };
 
-  return withOutpostPermissions(
-    withOutpostAppIcons(
-      withBackupExclusion(
-        withAndroidNetworkSecurity(withOutpostIdentity(baseConfig, { identity }), {
-          variant: identity.variant,
-        }),
-        { appGroup: identity.ios.appGroup },
+  return withAndroidProguardRules(
+    withOutpostPermissions(
+      withOutpostAppIcons(
+        withBackupExclusion(
+          withAndroidNetworkSecurity(withOutpostIdentity(baseConfig, { identity }), {
+            variant: identity.variant,
+          }),
+          { appGroup: identity.ios.appGroup },
+        ),
       ),
     ),
   );

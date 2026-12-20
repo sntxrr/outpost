@@ -162,22 +162,34 @@ describe('deriveNotePreview', () => {
 });
 
 describe('computeFormattingBarOpenedOffset', () => {
-  it('compensates for bottom tab bar and safe area on upright phones', () => {
+  it('compensates for bottom tab bar and safe area on upright phones (iOS and Android)', () => {
     expect(
       computeFormattingBarOpenedOffset({
         navigationMode: 'bottom-tabs',
         bottomSafeAreaInset: 34,
         workSurfaceMargin: 0,
+        platformOs: 'ios',
       }),
-    ).toBe(67);
+    ).toBe(85);
 
     expect(
       computeFormattingBarOpenedOffset({
         navigationMode: 'bottom-tabs',
         bottomSafeAreaInset: 0,
         workSurfaceMargin: 0,
+        platformOs: 'ios',
       }),
-    ).toBe(51);
+    ).toBe(65);
+
+    // Android 3-button nav (48dp) never subtracts from bottomSafeAreaInset.
+    expect(
+      computeFormattingBarOpenedOffset({
+        navigationMode: 'bottom-tabs',
+        bottomSafeAreaInset: 48,
+        workSurfaceMargin: 0,
+        platformOs: 'android',
+      }),
+    ).toBe(111);
   });
 
   it('returns zero on sideways phones and workSurfaceMargin on tablets', () => {

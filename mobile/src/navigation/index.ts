@@ -47,6 +47,13 @@ export {
   type ShellSearchTriggerHandler,
   type ShellTabSceneProps,
 } from './AppShell';
+export {
+  PHONE_BOTTOM_BAR_BORDER_TOP,
+  PHONE_BOTTOM_BAR_PADDING_TOP,
+  PHONE_BOTTOM_BAR_SLOT_MIN_HEIGHT,
+  computePhoneBottomBarHeight,
+  computePhoneBottomBarPaddingBottom,
+} from './bottom-bar-metrics';
 export { BottomTabBar, type BottomTabBarProps } from './BottomTabBar';
 export {
   consumeComposerRequest,

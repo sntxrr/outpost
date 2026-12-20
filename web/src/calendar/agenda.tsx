@@ -799,6 +799,7 @@ export function CalendarPage({ pillar, userID, search, onNavigate }: {
     setCalendarForm(undefined);
     setCalendarSeedName('');
     setEventForm(undefined);
+    if (search.event) setDismissedLinkedEvent(search.event);
     if (savedDay.current) {
       onNavigate({ view: search.view, date: savedDay.current });
     } else if (search.event) {
