@@ -46,6 +46,7 @@ export {
   type UseMailPreferencesOptions,
 } from './mail-preferences';
 export {
+  EMPTY_SENDER_PHOTOS,
   MAIL_QUERY_KEYS,
   MAX_SENDER_PHOTO_BATCH,
   UNIFIED_VIEW_ITEMS,
@@ -67,6 +68,7 @@ export {
   folderDisplayLabel,
   followUpDrawerBadge,
   formatEmailTimestamp,
+  getSenderPhotoEntry,
   groupEmailListItems,
   hydrateMailListIntoSearchIndex,
   indexSenderPhotos,
@@ -129,6 +131,7 @@ export {
   type ResolvedSwipeAction,
   type SenderPhoto,
   type SenderPhotoBatch,
+  type SenderPhotoRecord,
   type SenderPhotoTarget,
   type ShouldStartRowSwipeInput,
   type SnoozePreset,

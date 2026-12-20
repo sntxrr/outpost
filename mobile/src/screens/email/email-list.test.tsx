@@ -13,7 +13,9 @@ import {
   registerMailReplayRules,
 } from '@/queue';
 import {
+  attachQueryCachePersistence,
   createDurableMailStagingStore,
+  hydrateQueryClientFromCache,
   openCacheDatabase,
   openDurableDatabase,
   searchMailOffline,
@@ -42,6 +44,7 @@ import {
   followUpDrawerBadge,
   groupEmailListItems,
   hydrateMailListIntoSearchIndex,
+  indexSenderPhotos,
   invalidateMailSenderPhotos,
   isPinnedFirstSelection,
   lookupMailSenderPhotosBatch,
@@ -51,8 +54,11 @@ import {
   resolveConfiguredSwipeAction,
   resolveRowAvatar,
   resolveSecondarySwipeActions,
+  senderPhotoEmailKey,
+  senderPhotoMessageKey,
   shouldStartRowSwipe,
   type EmailListItem,
+  type SenderPhotoRecord,
 } from './mail-queries';
 
 type MailConversationSummary = components['schemas']['MailConversationSummary'];
@@ -348,10 +354,10 @@ describe('Wave 1 Email list domain logic (mail-queries)', () => {
       source: 'bimi',
     };
 
-    const photos = new Map<string, SenderPhoto>([
-      ['email:maya@example.com', contactPhoto],
-      ['msg:msg_bimi', bimiPhoto],
-    ]);
+    const photos: SenderPhotoRecord = {
+      'email:maya@example.com': contactPhoto,
+      'msg:msg_bimi': bimiPhoto,
+    };
 
     // 1. Contact photo takes top priority
     const contactResolved = resolveRowAvatar({
@@ -443,8 +449,8 @@ describe('Wave 1 Email list domain logic (mail-queries)', () => {
       expect((body.addresses ?? []).length).toBeLessThanOrEqual(100);
       expect((body.message_ids ?? []).length).toBeLessThanOrEqual(100);
     }
-    expect(merged.get('email:sender234@example.com')?.photo_url).toBe('/api/v1/contacts/cnt_234/photo');
-    expect(merged.get('msg:msg_150')?.photo_url).toBe('/api/v1/mail/messages/msg_150/bimi-logo');
+    expect(merged['email:sender234@example.com']?.photo_url).toBe('/api/v1/contacts/cnt_234/photo');
+    expect(merged['msg:msg_150']?.photo_url).toBe('/api/v1/mail/messages/msg_150/bimi-logo');
   });
 
   it('preserves healthy sender-photo chunks on partial batch failure and retries addresses alone when a combined chunk returns 404', async () => {
@@ -514,8 +520,8 @@ describe('Wave 1 Email list domain logic (mail-queries)', () => {
     } as unknown as OutpostApiClient;
 
     const merged = await lookupMailSenderPhotosBatch(fakeClient, items);
-    expect(merged.get('email:user000@example.com')?.photo_url).toBe('/api/v1/contacts/cnt_000/photo');
-    expect(merged.get('email:user200@example.com')?.photo_url).toBe('/api/v1/contacts/cnt_200/photo');
+    expect(merged['email:user000@example.com']?.photo_url).toBe('/api/v1/contacts/cnt_000/photo');
+    expect(merged['email:user200@example.com']?.photo_url).toBe('/api/v1/contacts/cnt_200/photo');
   });
 
   it('invalidates ["mail", "sender-photos"] cache via invalidateMailSenderPhotos', async () => {
@@ -527,6 +533,91 @@ describe('Wave 1 Email list domain logic (mail-queries)', () => {
     });
     expect(MAIL_QUERY_KEYS.senderPhotosPrefix).toEqual(['mail', 'sender-photos']);
     queryClient.clear();
+  });
+
+  it('stores sender photos as a JSON-serializable plain record that survives cache.db persistence and rehydration', async () => {
+    const items: SenderPhoto[] = [
+      {
+        email: 'maya@example.com',
+        contact_id: 'cnt_maya',
+        photo_url: '/api/v1/contacts/cnt_maya/photo',
+        source: 'contact',
+      },
+      {
+        email: 'orders@cedarroasters.example',
+        message_id: 'msg_cedar_1',
+        photo_url: '/api/v1/mail/messages/msg_cedar_1/bimi-logo?v=abc123',
+        source: 'bimi',
+      },
+    ];
+    const fakeClient = {
+      POST: jest.fn(async () => ({
+        data: { items },
+        error: undefined,
+        response: new Response(JSON.stringify({ items }), { status: 200 }),
+      })),
+    } as unknown as OutpostApiClient;
+
+    const record = await lookupMailSenderPhotosBatch(fakeClient, [
+      { from: { name: 'Maya Lin', address: 'maya@example.com' }, latestMessageId: 'msg_1' },
+      { from: { name: 'Cedar Roasters', address: 'orders@cedarroasters.example' }, latestMessageId: 'msg_cedar_1' },
+    ]);
+
+    expect(record instanceof Map).toBe(false);
+    expect(Object.getPrototypeOf(record)).toBe(Object.prototype);
+    expect(JSON.parse(JSON.stringify(record))).toEqual(indexSenderPhotos(items));
+
+    const { store: cacheStore } = await openCacheDatabase({
+      dbPath: ':memory:',
+      driver: createNodeSqliteDriver(),
+    });
+    const writerClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const hydratedClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const persistence = attachQueryCachePersistence(writerClient, cacheStore);
+
+    try {
+      const queryKey = MAIL_QUERY_KEYS.senderPhotos('maya@example.com,orders@cedarroasters.example|msg_1,msg_cedar_1');
+      writerClient.setQueryData(queryKey, record);
+      await persistence.flush();
+
+      await hydrateQueryClientFromCache(hydratedClient, cacheStore);
+      const restored = hydratedClient.getQueryData<SenderPhotoRecord>(queryKey);
+      expect(restored).toBeDefined();
+      expect(restored?.[senderPhotoEmailKey('maya@example.com')]?.photo_url).toBe(
+        '/api/v1/contacts/cnt_maya/photo',
+      );
+      expect(restored?.[senderPhotoMessageKey('msg_cedar_1')]?.photo_url).toBe(
+        '/api/v1/mail/messages/msg_cedar_1/bimi-logo?v=abc123',
+      );
+
+      const resolvedContact = resolveRowAvatar({
+        sender: { name: 'Maya Lin', address: 'maya@example.com' },
+        messageId: 'msg_1',
+        photos: restored,
+        isDark: false,
+      });
+      expect(resolvedContact).toEqual({
+        kind: 'contact',
+        url: '/api/v1/contacts/cnt_maya/photo',
+        contactId: 'cnt_maya',
+      });
+
+      const resolvedBimi = resolveRowAvatar({
+        sender: { name: 'Cedar Roasters', address: 'orders@cedarroasters.example' },
+        messageId: 'msg_cedar_1',
+        photos: restored,
+        isDark: false,
+      });
+      expect(resolvedBimi).toEqual({
+        kind: 'bimi',
+        url: '/api/v1/mail/messages/msg_cedar_1/bimi-logo?v=abc123',
+      });
+    } finally {
+      await persistence.dispose();
+      writerClient.clear();
+      hydratedClient.clear();
+      await cacheStore.close();
+    }
   });
 
   it('orders built-in Mail Views honoring hidden views, appends rule views, and computes Follow-ups badge strictly on due_count > 0', () => {
@@ -799,22 +890,29 @@ describe('EmailBulkBar (Gmail-style 3 primary icons + overflow, omitting web-onl
     const onClear = jest.fn();
 
     const view = await render(
-      <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
-        <EmailBulkBar
-          selectedCount={2}
-          totalCount={5}
-          folderRole="inbox"
-          anyUnread
-          allPinned={false}
-          allFlagged={false}
-          isOffline={false}
-          canEditViews
-          onClearSelection={onClear}
-          onSelectAll={jest.fn()}
-          onAction={onAction}
-          onOpenViewsPicker={onOpenViewsPicker}
-        />
-      </ThemeProvider>,
+      <SafeAreaProvider
+        initialMetrics={{
+          frame: { x: 0, y: 0, width: 390, height: 844 },
+          insets: { top: 0, right: 0, bottom: 0, left: 0 },
+        }}
+      >
+        <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+          <EmailBulkBar
+            selectedCount={2}
+            totalCount={5}
+            folderRole="inbox"
+            anyUnread
+            allPinned={false}
+            allFlagged={false}
+            isOffline={false}
+            canEditViews
+            onClearSelection={onClear}
+            onSelectAll={jest.fn()}
+            onAction={onAction}
+            onOpenViewsPicker={onOpenViewsPicker}
+          />
+        </ThemeProvider>
+      </SafeAreaProvider>,
     );
 
     expect(screen.getByTestId('email-bulk-bar')).toBeTruthy();
@@ -830,8 +928,9 @@ describe('EmailBulkBar (Gmail-style 3 primary icons + overflow, omitting web-onl
     await fireEvent.press(screen.getByTestId('email-bulk-primary-mark_read'));
     expect(onAction).toHaveBeenCalledWith('mark_read');
 
-    // Open overflow menu -> secondary actions available, NO Create rule…
+    // Open overflow menu -> mounted on SwipeDismissSheet, secondary actions available, NO Create rule…
     await fireEvent.press(screen.getByTestId('email-bulk-overflow-trigger'));
+    expect(screen.getByTestId('email-bulk-overflow-grab-handle')).toBeTruthy();
     expect(screen.getByTestId('email-bulk-overflow-pin')).toBeTruthy();
     expect(screen.getByTestId('email-bulk-overflow-star')).toBeTruthy();
     expect(screen.getByTestId('email-bulk-overflow-snooze')).toBeTruthy();
@@ -950,32 +1049,39 @@ describe('EmailDrawerContent (unified views, distinct Outbox vs Waiting to send,
     ];
 
     const view = await render(
-      <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
-        <EmailDrawerContent
-          selection={{ kind: 'unified', id: 'all_inboxes' }}
-          accounts={accounts}
-          folders={folders}
-          views={views}
-          hiddenViews={[]}
-          grouping
-          badgeMode="count"
-          followUpsDueCount={2}
-          snoozedCount={1}
-          scheduledCount={3}
-          draftsCount={1}
-          serverOutboxCount={1}
-          waitingToSendCount={2}
-          waitingToSendExpiredCount={1}
-          isOffline={false}
-          instanceUrl="https://outpost.example.com"
-          onSelect={onSelect}
-          onCreateFolder={onCreateFolder}
-          onRenameFolder={onRenameFolder}
-          onDeleteFolder={onDeleteFolder}
-          onEmptyFolder={onEmptyFolder}
-          onOpenWebReconnect={onOpenWebReconnect}
-        />
-      </ThemeProvider>,
+      <SafeAreaProvider
+        initialMetrics={{
+          frame: { x: 0, y: 0, width: 390, height: 844 },
+          insets: { top: 0, right: 0, bottom: 0, left: 0 },
+        }}
+      >
+        <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+          <EmailDrawerContent
+            selection={{ kind: 'unified', id: 'all_inboxes' }}
+            accounts={accounts}
+            folders={folders}
+            views={views}
+            hiddenViews={[]}
+            grouping
+            badgeMode="count"
+            followUpsDueCount={2}
+            snoozedCount={1}
+            scheduledCount={3}
+            draftsCount={1}
+            serverOutboxCount={1}
+            waitingToSendCount={2}
+            waitingToSendExpiredCount={1}
+            isOffline={false}
+            instanceUrl="https://outpost.example.com"
+            onSelect={onSelect}
+            onCreateFolder={onCreateFolder}
+            onRenameFolder={onRenameFolder}
+            onDeleteFolder={onDeleteFolder}
+            onEmptyFolder={onEmptyFolder}
+            onOpenWebReconnect={onOpenWebReconnect}
+          />
+        </ThemeProvider>
+      </SafeAreaProvider>,
     );
 
     // Unified views & Follow-ups badge (due_count > 0)
@@ -1006,16 +1112,19 @@ describe('EmailDrawerContent (unified views, distinct Outbox vs Waiting to send,
     expect(screen.queryByTestId('email-drawer-folder-menu-mfl_custom_1')).toBeNull();
     await fireEvent.press(screen.getByTestId('email-drawer-account-toggle-mac_1'));
 
-    // Custom folder Rename dialog
+    // Custom folder Rename dialog (mounted on SwipeDismissSheet)
     await fireEvent.press(screen.getByTestId('email-drawer-folder-menu-mfl_custom_1'));
+    expect(screen.getByTestId('email-folder-menu-grab-handle')).toBeTruthy();
     await fireEvent.press(screen.getByTestId('email-folder-action-rename'));
+    expect(screen.getByTestId('email-folder-input-grab-handle')).toBeTruthy();
     await fireEvent.changeText(screen.getByTestId('email-folder-dialog-input'), 'Roadmap');
     await fireEvent.press(screen.getByTestId('email-folder-dialog-confirm'));
     expect(onRenameFolder).toHaveBeenCalledWith('mfl_custom_1', 'Roadmap');
 
-    // Online-only Empty Trash confirmation
+    // Online-only Empty Trash confirmation (mounted on SwipeDismissSheet)
     await fireEvent.press(screen.getByTestId('email-drawer-folder-menu-mfl_trash_1'));
     await fireEvent.press(screen.getByTestId('email-folder-action-empty'));
+    expect(screen.getByTestId('email-folder-confirm-grab-handle')).toBeTruthy();
     await fireEvent.press(screen.getByTestId('email-folder-confirm-submit'));
     expect(onEmptyFolder).toHaveBeenCalledWith('mfl_trash_1');
 
@@ -1249,6 +1358,135 @@ describe('EmailListPane (virtualized SectionList/FlatList, collapsible buckets, 
 
     animatedSpringSpy.mockRestore();
     await view.unmount();
+  });
+
+  it('backfills newly added and updated Contact photos across all already-mounted EmailListPane rows via extraData', async () => {
+    const now = new Date('2026-12-19T18:00:00Z');
+    const items: EmailListItem[] = [
+      normalizeConversationSummary(
+        makeConversation({
+          id: 'thr_bf_1',
+          latest_message_id: 'msg_bf_1',
+          from: { name: 'Maya Lin', address: 'maya@example.com' },
+          subject: 'First note from Maya',
+          sort_at: '2026-12-19T16:00:00Z',
+        }),
+      ),
+      normalizeConversationSummary(
+        makeConversation({
+          id: 'thr_bf_2',
+          latest_message_id: 'msg_bf_2',
+          from: { name: 'Maya Lin', address: 'maya@example.com' },
+          subject: 'Second note from Maya',
+          sort_at: '2026-12-19T15:00:00Z',
+        }),
+      ),
+      normalizeConversationSummary(
+        makeConversation({
+          id: 'thr_bf_3',
+          latest_message_id: 'msg_bf_3',
+          from: { name: 'Ada Lovelace', address: 'ada@example.com' },
+          subject: 'Note from Ada',
+          sort_at: '2026-12-19T14:00:00Z',
+        }),
+      ),
+    ];
+
+    const selectedIds = new Set<string>();
+    const renderPane = (senderPhotos?: SenderPhotoRecord) => (
+      <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+        <EmailListPane
+          selection={{ kind: 'unified', id: 'all_inboxes' }}
+          items={items}
+          accounts={[]}
+          folders={[]}
+          views={[]}
+          senderPhotos={senderPhotos}
+          selectedItemId={null}
+          selectedIds={selectedIds}
+          rowDensity="comfortable"
+          showAvatars
+          swipeLeftConfig="archive"
+          swipeRightConfig="toggle_read"
+          isOffline={false}
+          isLoading={false}
+          hasMore={false}
+          now={now}
+          onSelectItem={jest.fn()}
+          onToggleCheck={jest.fn()}
+          onLongPressItem={jest.fn()}
+          onClearSelection={jest.fn()}
+          onSelectAll={jest.fn()}
+          onExecuteSwipeAction={jest.fn()}
+          onBulkAction={jest.fn()}
+        />
+      </ThemeProvider>
+    );
+
+    const view = await render(renderPane({}));
+
+    try {
+      const list = screen.getByTestId('email-section-list');
+      expect(list.props.extraData).toBeDefined();
+      expect(list.props.extraData.senderPhotos).toEqual({});
+      expect(list.props.extraData.selectedIds).toBe(selectedIds);
+      expect(list.props.extraData.selectedItemId).toBeNull();
+      expect(list.props.extraData.openSwipe).toBeNull();
+
+      // Initially all rows render initials (no Contact photos yet).
+      expect(screen.getByTestId('email-avatar-initials-thr_bf_1').props.children).toBe('ML');
+      expect(screen.getByTestId('email-avatar-initials-thr_bf_2').props.children).toBe('ML');
+      expect(screen.getByTestId('email-avatar-initials-thr_bf_3').props.children).toBe('AL');
+      expect(screen.queryByTestId('email-avatar-image-thr_bf_1')).toBeNull();
+      expect(screen.queryByTestId('email-avatar-image-thr_bf_2')).toBeNull();
+
+      // Add a Contact photo for Maya while keeping the EXACT same `items` array reference.
+      const photoV1 = 'data:image/png;base64,iVBORw==';
+      const photosV1: SenderPhotoRecord = {
+        [senderPhotoEmailKey('maya@example.com')]: {
+          email: 'maya@example.com',
+          contact_id: 'cnt_maya',
+          photo_url: photoV1,
+          source: 'contact',
+        },
+      };
+      await view.rerender(renderPane(photosV1));
+
+      expect(screen.getByTestId('email-section-list').props.extraData.senderPhotos).toBe(photosV1);
+      await waitFor(() => {
+        expect(screen.getByTestId('email-avatar-image-thr_bf_1').props.source).toEqual({
+          uri: photoV1,
+        });
+        expect(screen.getByTestId('email-avatar-image-thr_bf_2').props.source).toEqual({
+          uri: photoV1,
+        });
+      });
+      // Ada still has initials.
+      expect(screen.getByTestId('email-avatar-initials-thr_bf_3').props.children).toBe('AL');
+
+      // Change Maya's Contact photo -> all already-mounted rows update immediately.
+      const photoV2 = 'data:image/jpeg;base64,/9j/4A==';
+      const photosV2: SenderPhotoRecord = {
+        [senderPhotoEmailKey('maya@example.com')]: {
+          email: 'maya@example.com',
+          contact_id: 'cnt_maya',
+          photo_url: photoV2,
+          source: 'contact',
+        },
+      };
+      await view.rerender(renderPane(photosV2));
+
+      await waitFor(() => {
+        expect(screen.getByTestId('email-avatar-image-thr_bf_1').props.source).toEqual({
+          uri: photoV2,
+        });
+        expect(screen.getByTestId('email-avatar-image-thr_bf_2').props.source).toEqual({
+          uri: photoV2,
+        });
+      });
+    } finally {
+      await view.unmount();
+    }
   });
 });
 
@@ -2060,6 +2298,110 @@ describe('EmailScreen live integration (grouped vs flat, Pending Changes swipes,
       });
       await fireEvent.press(screen.getByTestId('nav-tab-email'));
       await assertAllInboxesActive();
+    } finally {
+      await view.unmount();
+      queryClient.clear();
+    }
+  });
+
+  it('backfills newly added Contact photos across all already-mounted EmailScreen rows when sender-photos query invalidates', async () => {
+    jest.spyOn(Dimensions, 'get').mockReturnValue({
+      width: 390,
+      height: 844,
+      scale: 3,
+      fontScale: 1,
+    });
+
+    const conv1 = makeConversation({
+      id: 'thr_live_bf_1',
+      latest_message_id: 'msg_live_bf_1',
+      from: { name: 'Maya Lin', address: 'maya@example.com' },
+      subject: 'Thread 1 from Maya',
+    });
+    const conv2 = makeConversation({
+      id: 'thr_live_bf_2',
+      latest_message_id: 'msg_live_bf_2',
+      from: { name: 'Maya Lin', address: 'maya@example.com' },
+      subject: 'Thread 2 from Maya',
+    });
+
+    const apiClient = createMockMailApiClient({ grouping: true });
+    const baseGet = apiClient.GET as jest.Mock;
+    apiClient.GET = jest.fn((path: string, init?: unknown) => {
+      if (path === '/api/v1/mail/conversations') {
+        return Promise.resolve({
+          data: { items: [conv1, conv2], has_more: false, next_cursor: null, total_count: 2 },
+          error: undefined,
+          response: new Response(JSON.stringify({ items: [conv1, conv2] }), { status: 200 }),
+        });
+      }
+      return baseGet(path, init);
+    }) as unknown as typeof apiClient.GET;
+
+    let contactPhotoUrl: string | null = null;
+    const basePost = apiClient.POST as jest.Mock;
+    apiClient.POST = jest.fn((path: string, init?: unknown) => {
+      if (path === '/api/v1/mail/sender-photos') {
+        const items: SenderPhoto[] = contactPhotoUrl
+          ? [
+              {
+                email: 'maya@example.com',
+                contact_id: 'cnt_maya',
+                photo_url: contactPhotoUrl,
+                source: 'contact',
+              },
+            ]
+          : [];
+        return Promise.resolve({
+          data: { items },
+          error: undefined,
+          response: new Response(JSON.stringify({ items }), { status: 200 }),
+        });
+      }
+      return basePost(path, init);
+    }) as unknown as typeof apiClient.POST;
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: 0 } },
+    });
+
+    const view = await render(
+      <QueryClientProvider client={queryClient}>
+        <SafeAreaProvider
+          initialMetrics={{
+            frame: { x: 0, y: 0, width: 390, height: 844 },
+            insets: { top: 0, right: 0, bottom: 0, left: 0 },
+          }}
+        >
+          <ThemeProvider initialMode="light">
+            <AppShell activeRoute="email" onNavigate={jest.fn()}>
+              <EmailScreen apiClient={apiClient} queryClient={queryClient} />
+            </AppShell>
+          </ThemeProvider>
+        </SafeAreaProvider>
+      </QueryClientProvider>,
+    );
+
+    try {
+      await waitFor(() => {
+        expect(screen.getByTestId('email-avatar-initials-thr_live_bf_1').props.children).toBe('ML');
+        expect(screen.getByTestId('email-avatar-initials-thr_live_bf_2').props.children).toBe('ML');
+      });
+
+      // User adds a photo to Maya's Contact -> ContactEditorSheet invalidates sender-photos.
+      contactPhotoUrl = 'data:image/png;base64,iVBORw==';
+      await act(async () => {
+        await invalidateMailSenderPhotos(queryClient);
+      });
+
+      await waitFor(() => {
+        expect(screen.getByTestId('email-avatar-image-thr_live_bf_1').props.source).toEqual({
+          uri: 'data:image/png;base64,iVBORw==',
+        });
+        expect(screen.getByTestId('email-avatar-image-thr_live_bf_2').props.source).toEqual({
+          uri: 'data:image/png;base64,iVBORw==',
+        });
+      });
     } finally {
       await view.unmount();
       queryClient.clear();

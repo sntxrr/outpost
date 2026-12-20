@@ -5,6 +5,7 @@ import * as Print from 'expo-print';
 import * as Sharing from 'expo-sharing';
 import React from 'react';
 import { Dimensions, StyleSheet, View } from 'react-native';
+import * as GestureHandler from 'react-native-gesture-handler';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 
 import { MOBILE_CAPABILITIES } from '@/auth/capabilities';
@@ -134,16 +135,18 @@ describe('PersonActionSheet', () => {
     const onVipChanged = jest.fn();
 
     await render(
-      <ThemeProvider initialMode="light">
-        <PersonActionSheet
-          visible
-          person={{ name: 'Maya Lin', address: 'maya@example.com' }}
-          isVip={false}
-          apiClient={apiClient}
-          onClose={onClose}
-          onVipChanged={onVipChanged}
-        />
-      </ThemeProvider>,
+      <SafeAreaProvider initialMetrics={SAFE_AREA_METRICS}>
+        <ThemeProvider initialMode="light">
+          <PersonActionSheet
+            visible
+            person={{ name: 'Maya Lin', address: 'maya@example.com' }}
+            isVip={false}
+            apiClient={apiClient}
+            onClose={onClose}
+            onVipChanged={onVipChanged}
+          />
+        </ThemeProvider>
+      </SafeAreaProvider>,
     );
 
     expect(screen.getByText('Maya Lin')).toBeTruthy();
@@ -196,17 +199,19 @@ describe('PersonActionSheet', () => {
     const onVipChanged = jest.fn();
 
     const { rerender } = await render(
-      <ThemeProvider initialMode="light">
-        <PersonActionSheet
-          visible
-          person={{ name: 'Maya Lin', address: 'maya@example.com' }}
-          isVip
-          vipId="vip_99"
-          apiClient={apiClient}
-          onClose={jest.fn()}
-          onVipChanged={onVipChanged}
-        />
-      </ThemeProvider>,
+      <SafeAreaProvider initialMetrics={SAFE_AREA_METRICS}>
+        <ThemeProvider initialMode="light">
+          <PersonActionSheet
+            visible
+            person={{ name: 'Maya Lin', address: 'maya@example.com' }}
+            isVip
+            vipId="vip_99"
+            apiClient={apiClient}
+            onClose={jest.fn()}
+            onVipChanged={onVipChanged}
+          />
+        </ThemeProvider>
+      </SafeAreaProvider>,
     );
 
     expect(screen.getByText('Remove from VIP')).toBeTruthy();
@@ -220,17 +225,19 @@ describe('PersonActionSheet', () => {
     expect(onVipChanged).toHaveBeenCalled();
 
     await rerender(
-      <ThemeProvider initialMode="light">
-        <PersonActionSheet
-          visible
-          person={{ name: 'Maya Lin', address: 'maya@example.com' }}
-          isVip
-          vipId="vip_99"
-          isOffline
-          apiClient={apiClient}
-          onClose={jest.fn()}
-        />
-      </ThemeProvider>,
+      <SafeAreaProvider initialMetrics={SAFE_AREA_METRICS}>
+        <ThemeProvider initialMode="light">
+          <PersonActionSheet
+            visible
+            person={{ name: 'Maya Lin', address: 'maya@example.com' }}
+            isVip
+            vipId="vip_99"
+            isOffline
+            apiClient={apiClient}
+            onClose={jest.fn()}
+          />
+        </ThemeProvider>
+      </SafeAreaProvider>,
     );
 
     expect(screen.getByTestId('person-sheet-add-contact').props.accessibilityState?.disabled).toBe(
@@ -239,6 +246,46 @@ describe('PersonActionSheet', () => {
     expect(screen.getByTestId('person-sheet-vip-toggle').props.accessibilityState?.disabled).toBe(
       true,
     );
+  });
+
+  it('presents PersonActionSheet on SwipeDismissSheet and dismisses on downward swipe', async () => {
+    const onClose = jest.fn();
+    await render(
+      <SafeAreaProvider initialMetrics={SAFE_AREA_METRICS}>
+        <ThemeProvider initialMode="light">
+          <PersonActionSheet
+            visible
+            person={{ name: 'Maya Lin', address: 'maya@example.com' }}
+            isVip={false}
+            onClose={onClose}
+          />
+        </ThemeProvider>
+      </SafeAreaProvider>,
+    );
+
+    expect(screen.getByTestId('person-action-sheet-grab-handle')).toBeTruthy();
+
+    const mod = GestureHandler as unknown as {
+      readonly __getMockGestureByTestId: (id: string) =>
+        | {
+            readonly handlers: Partial<
+              Record<'onBegin' | 'onStart' | 'onUpdate' | 'onEnd' | 'onFinalize', (...args: unknown[]) => void>
+            >;
+          }
+        | undefined;
+    };
+    const pan = mod.__getMockGestureByTestId('person-action-sheet-pan');
+    expect(pan).toBeDefined();
+    await act(async () => {
+      const start = { x: 100, y: 40, translationX: 0, translationY: 0, velocityX: 0, velocityY: 0 };
+      const end = { x: 100, y: 260, translationX: 0, translationY: 220, velocityX: 0, velocityY: 900 };
+      pan!.handlers.onBegin?.(start);
+      pan!.handlers.onStart?.(start);
+      pan!.handlers.onUpdate?.(end);
+      pan!.handlers.onEnd?.(end, true);
+      pan!.handlers.onFinalize?.(end, true);
+    });
+    expect(onClose).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -1634,8 +1681,10 @@ describe('EmailThreadView & EmailScreen integration (grouped vs flat, phone 5-sl
     // Open More overflow -> Move to folder shows Suggested & Recent folders, Print calls expo-print
     await fireEvent.press(screen.getByTestId('email-reader-slot-more'));
     expect(screen.getByTestId('email-reader-more-sheet')).toBeTruthy();
+    expect(screen.getByTestId('email-reader-more-sheet-grab-handle')).toBeTruthy();
     await fireEvent.press(screen.getByTestId('email-reader-more-move'));
     await waitFor(() => {
+      expect(screen.getByTestId('email-reader-move-sheet-grab-handle')).toBeTruthy();
       expect(screen.getByText('Suggested')).toBeTruthy();
       expect(screen.getByText('Recent')).toBeTruthy();
       expect(screen.getByTestId('email-reader-move-suggested-mfl_projects')).toBeTruthy();

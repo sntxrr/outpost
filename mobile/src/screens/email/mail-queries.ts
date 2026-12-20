@@ -58,6 +58,9 @@ export type MailVIPListResponse = components['schemas']['MailVIPListResponse'];
 export type MailVIPResource = components['schemas']['MailVIPResource'];
 export type MailViewResource = components['schemas']['MailViewResource'];
 export type SenderPhoto = components['schemas']['SenderPhoto'];
+export type SenderPhotoRecord = Readonly<Record<string, SenderPhoto>>;
+
+export const EMPTY_SENDER_PHOTOS: SenderPhotoRecord = Object.freeze({});
 
 export type MailUnifiedViewId =
   | 'all_inboxes'
@@ -1000,18 +1003,28 @@ export function senderPhotoMessageKey(messageId: string): string {
   return `msg:${messageId.trim()}`;
 }
 
-export function indexSenderPhotos(items: readonly SenderPhoto[]): Map<string, SenderPhoto> {
-  const map = new Map<string, SenderPhoto>();
+export function getSenderPhotoEntry(
+  photos: SenderPhotoRecord | null | undefined,
+  key: string,
+): SenderPhoto | undefined {
+  if (!photos || !Object.prototype.hasOwnProperty.call(photos, key)) {
+    return undefined;
+  }
+  return photos[key];
+}
+
+export function indexSenderPhotos(items: readonly SenderPhoto[]): SenderPhotoRecord {
+  const record: Record<string, SenderPhoto> = {};
   for (const item of items) {
     if (item.source === 'contact' && item.email) {
-      map.set(senderPhotoEmailKey(item.email), item);
+      record[senderPhotoEmailKey(item.email)] = item;
     } else if (item.message_id) {
-      map.set(senderPhotoMessageKey(item.message_id), item);
+      record[senderPhotoMessageKey(item.message_id)] = item;
     } else if (item.email) {
-      map.set(senderPhotoEmailKey(item.email), item);
+      record[senderPhotoEmailKey(item.email)] = item;
     }
   }
-  return map;
+  return record;
 }
 
 export const MAX_SENDER_PHOTO_BATCH = 100;
@@ -1087,7 +1100,7 @@ export async function invalidateMailSenderPhotos(queryClient: QueryClient): Prom
 export interface ResolveRowAvatarInput {
   readonly sender?: MailAddress | null;
   readonly messageId?: string | null;
-  readonly photos?: ReadonlyMap<string, SenderPhoto>;
+  readonly photos?: SenderPhotoRecord | null;
   /**
    * Deprecated client-side allowlist parameter retained for call-site compatibility.
    * Server `/api/v1/mail/sender-photos` enforces BIMI verification and remote-image
@@ -1129,9 +1142,9 @@ export function resolveRowAvatar({
 }: ResolveRowAvatarInput): ResolvedRowAvatar {
   const normEmail = normalizeSenderEmail(sender?.address);
 
-  if (photos && photos.size > 0) {
+  if (photos) {
     if (normEmail) {
-      const contactMatch = photos.get(senderPhotoEmailKey(normEmail));
+      const contactMatch = getSenderPhotoEntry(photos, senderPhotoEmailKey(normEmail));
       if (contactMatch?.source === 'contact' && contactMatch.photo_url) {
         return {
           kind: 'contact',
@@ -1141,12 +1154,14 @@ export function resolveRowAvatar({
       }
     }
 
-    const msgMatch = messageId ? photos.get(senderPhotoMessageKey(messageId)) : undefined;
+    const msgMatch = messageId
+      ? getSenderPhotoEntry(photos, senderPhotoMessageKey(messageId))
+      : undefined;
     const bimiCandidate =
       msgMatch?.source === 'bimi'
         ? msgMatch
         : normEmail
-          ? photos.get(senderPhotoEmailKey(normEmail))
+          ? getSenderPhotoEntry(photos, senderPhotoEmailKey(normEmail))
           : undefined;
 
     if (bimiCandidate?.source === 'bimi' && bimiCandidate.photo_url && dmarcPassed) {
@@ -1852,10 +1867,10 @@ export async function lookupSenderPhotosForTargets(
   apiClient: OutpostApiClient,
   targets: readonly SenderPhotoTarget[],
   signal?: AbortSignal,
-): Promise<ReadonlyMap<string, SenderPhoto>> {
+): Promise<SenderPhotoRecord> {
   const batches = chunkSenderPhotoRequests(targets);
   if (batches.length === 0) {
-    return new Map();
+    return EMPTY_SENDER_PHOTOS;
   }
   const settled = await Promise.allSettled(
     batches.map(async (batch) => {
@@ -1896,7 +1911,7 @@ export async function lookupMailSenderPhotosBatch(
   apiClient: OutpostApiClient,
   items: readonly Pick<EmailListItem, 'from' | 'latestMessageId'>[],
   signal?: AbortSignal,
-): Promise<ReadonlyMap<string, SenderPhoto>> {
+): Promise<SenderPhotoRecord> {
   return lookupSenderPhotosForTargets(
     apiClient,
     items.map((item) => ({
