@@ -1,4 +1,3 @@
-import { normalizeTag } from '@outpost/tasks-quick-add';
 import { X } from 'lucide-react-native';
 import React, { useCallback, useMemo } from 'react';
 import {
@@ -7,12 +6,19 @@ import {
   Text,
   View,
   type GestureResponderEvent,
+  type Insets,
   type StyleProp,
   type ViewStyle,
 } from 'react-native';
 
 import { openUnifiedSearch } from '@/screens/search';
 import { useTheme, type PaletteColors, type SurfaceStyle } from '@/theme';
+
+import { normalizeTagList } from './tags-queries';
+
+const COMPACT_PILL_HIT_SLOP: Insets = { top: 10, bottom: 10, left: 6, right: 6 };
+const REGULAR_PILL_HIT_SLOP: Insets = { top: 7, bottom: 7, left: 4, right: 4 };
+const REMOVE_BUTTON_HIT_SLOP: Insets = { top: 10, bottom: 10, left: 8, right: 10 };
 
 export interface TagPillListProps {
   /** Raw or normalized tag names (with or without leading `#`). */
@@ -30,8 +36,6 @@ export interface TagPillListProps {
   readonly interactive?: boolean;
   /** Visual size variant. Defaults to `'compact'`. */
   readonly size?: 'compact' | 'regular';
-  /** Accessible label for the tag list container. Defaults to `'Tags'`. */
-  readonly accessibilityLabel?: string;
   /** Optional container style override. */
   readonly style?: StyleProp<ViewStyle>;
   readonly testID?: string;
@@ -94,7 +98,6 @@ export function TagPillList({
   onRemoveTag,
   interactive = true,
   size = 'compact',
-  accessibilityLabel = 'Tags',
   style,
   testID = 'tag-pill-list',
   pillTestIDPrefix,
@@ -102,22 +105,7 @@ export function TagPillList({
   const { theme, surface, isPhone } = useTheme();
   const { colors, radii, typography } = theme;
 
-  const uniqueTags = useMemo(() => {
-    if (!tags || tags.length === 0) {
-      return [];
-    }
-    const seen = new Set<string>();
-    const out: string[] = [];
-    for (const raw of tags) {
-      const normalized = normalizeTag(raw);
-      if (!normalized || seen.has(normalized)) {
-        continue;
-      }
-      seen.add(normalized);
-      out.push(normalized);
-    }
-    return out;
-  }, [tags]);
+  const uniqueTags = useMemo(() => normalizeTagList(tags), [tags]);
 
   const handlePillPress = useCallback(
     (tag: string, event?: GestureResponderEvent) => {
@@ -152,14 +140,10 @@ export function TagPillList({
   const prefix = pillTestIDPrefix ?? `${testID}-pill-`;
   const isRegular = size === 'regular';
   const labelStyle = isRegular ? typography.caption : typography.micro;
+  const pillHitSlop = isRegular ? REGULAR_PILL_HIT_SLOP : COMPACT_PILL_HIT_SLOP;
 
   return (
-    <View
-      testID={testID}
-      accessible={false}
-      accessibilityLabel={accessibilityLabel}
-      style={[styles.container, style]}
-    >
+    <View testID={testID} style={[styles.container, style]}>
       {visible.map((tag) => {
         const pillTestID = `${prefix}${tag}`;
         const pillFrameStyle: ViewStyle = {
@@ -202,7 +186,7 @@ export function TagPillList({
               <Pressable
                 testID={pillTestID}
                 onPress={(event) => handlePillPress(tag, event)}
-                hitSlop={4}
+                hitSlop={pillHitSlop}
                 accessibilityRole="button"
                 accessibilityLabel={onTagPress ? `#${tag}` : `Search #${tag}`}
                 style={({ pressed }) => [
@@ -242,7 +226,7 @@ export function TagPillList({
               <Pressable
                 testID={`${pillTestID}-remove`}
                 onPress={(event) => handleRemovePress(tag, event)}
-                hitSlop={6}
+                hitSlop={REMOVE_BUTTON_HIT_SLOP}
                 accessibilityRole="button"
                 accessibilityLabel={`Remove #${tag}`}
                 style={({ pressed }) => [

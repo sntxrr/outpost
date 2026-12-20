@@ -4,7 +4,7 @@ import {
   type OutpostApiClient,
 } from '@outpost/api-client';
 import { normalizeTag } from '@outpost/tasks-quick-add';
-import { useQuery, type UseQueryResult } from '@tanstack/react-query';
+import { keepPreviousData, useQuery, type UseQueryResult } from '@tanstack/react-query';
 
 import { useOptionalCoreRuntime } from '@/core';
 
@@ -86,6 +86,7 @@ export function useSharedTagsQuery(
   return useQuery<SharedTag[], Error>({
     queryKey: tagsQueryKeys.shared(prefix, limit),
     staleTime: 10_000,
+    placeholderData: keepPreviousData,
     enabled,
     queryFn: ({ signal }) => {
       if (!apiClient) {

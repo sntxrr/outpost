@@ -20,7 +20,7 @@ import React, {
 import {
   ActivityIndicator,
   FlatList,
-  KeyboardAvoidingView,
+  Keyboard,
   Modal,
   Platform,
   Pressable,
@@ -30,6 +30,7 @@ import {
   View,
   type ViewStyle,
 } from 'react-native';
+import { KeyboardAvoidingView } from 'react-native-keyboard-controller';
 import {
   useSafeAreaInsets,
   type EdgeInsets,
@@ -91,15 +92,20 @@ export function computePopoverPosition(
   insets: Pick<EdgeInsets, 'top' | 'right' | 'bottom' | 'left'>,
   preferredWidth = POPOVER_DEFAULT_WIDTH,
   preferredMaxHeight = POPOVER_MAX_HEIGHT,
+  keyboardHeight = 0,
 ): TagPickerPopoverPosition {
   const minLeft = insets.left + POPOVER_VIEWPORT_MARGIN;
   const maxRight = viewport.width - insets.right - POPOVER_VIEWPORT_MARGIN;
   const availableWidth = Math.max(220, maxRight - minLeft);
   const width = Math.min(preferredWidth, availableWidth);
 
+  const effectiveBottomInset = Math.max(insets.bottom, Math.max(0, keyboardHeight));
   const minTop = insets.top + POPOVER_VIEWPORT_MARGIN;
-  const maxBottom = viewport.height - insets.bottom - POPOVER_VIEWPORT_MARGIN;
-  const availableHeight = Math.max(180, maxBottom - minTop);
+  const maxBottom = Math.max(
+    minTop + 160,
+    viewport.height - effectiveBottomInset - POPOVER_VIEWPORT_MARGIN,
+  );
+  const availableHeight = Math.max(160, maxBottom - minTop);
 
   if (!anchorRect) {
     const maxHeight = Math.min(preferredMaxHeight, availableHeight);
@@ -238,6 +244,23 @@ function TagPickerView({
 
   const [limitMessage, setLimitMessage] = useState<string | null>(null);
   const [submitInvalid, setSubmitInvalid] = useState(false);
+  const [keyboardHeight, setKeyboardHeight] = useState(0);
+
+  useEffect(() => {
+    const showEvent = Platform.OS === 'ios' ? 'keyboardWillShow' : 'keyboardDidShow';
+    const hideEvent = Platform.OS === 'ios' ? 'keyboardWillHide' : 'keyboardDidHide';
+    const showSub = Keyboard.addListener(showEvent, (event) => {
+      const nextHeight = event?.endCoordinates?.height ?? 0;
+      setKeyboardHeight(nextHeight > 0 ? nextHeight : 0);
+    });
+    const hideSub = Keyboard.addListener(hideEvent, () => {
+      setKeyboardHeight(0);
+    });
+    return () => {
+      showSub.remove();
+      hideSub.remove();
+    };
+  }, []);
 
   const normalizedSelected = useMemo(
     () => normalizeTagList(selectedTags),
@@ -283,7 +306,7 @@ function TagPickerView({
         return;
       }
       setLimitMessage(null);
-      const next = [...normalizedSelected, canonical].sort((a, b) => a.localeCompare(b));
+      const next = [...normalizedSelected, canonical].sort();
       onChange(next);
       onToggleTag?.(canonical, true);
       if (clearQueryOnAdd) {
@@ -316,8 +339,11 @@ function TagPickerView({
             anchorRect,
             { width: layout.windowWidth, height: layout.windowHeight },
             insets,
+            POPOVER_DEFAULT_WIDTH,
+            POPOVER_MAX_HEIGHT,
+            keyboardHeight,
           ),
-    [anchorRect, insets, isPhone, layout.windowHeight, layout.windowWidth],
+    [anchorRect, insets, isPhone, keyboardHeight, layout.windowHeight, layout.windowWidth],
   );
 
   const renderOption = useCallback(
@@ -542,6 +568,7 @@ function TagPickerView({
             autoCapitalize="none"
             autoCorrect={false}
             returnKeyType="done"
+            submitBehavior="submit"
             accessibilityLabel="Search or create tag"
             style={[typography.body, styles.searchInput, { color: colors.textPrimary }]}
           />
@@ -669,21 +696,25 @@ function TagPickerView({
   );
 
   if (isPhone) {
-    const phoneMaxHeight = Math.max(
-      260,
-      Math.round(layout.windowHeight * 0.78),
+    const availablePhoneHeight = Math.max(
+      200,
+      layout.windowHeight - insets.top - keyboardHeight - spacing.lg,
+    );
+    const phoneMaxHeight = Math.min(
+      availablePhoneHeight,
+      Math.max(260, Math.round(layout.windowHeight * 0.78)),
     );
     return (
       <Modal
         visible={visible}
         transparent
-        animationType="slide"
+        animationType="fade"
         onRequestClose={handleClose}
       >
         <KeyboardAvoidingView
           testID={testID}
           accessibilityViewIsModal
-          behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+          behavior="padding"
           style={styles.phoneBackdropWrap}
         >
           <Pressable
@@ -705,6 +736,8 @@ function TagPickerView({
                 borderBottomLeftRadius: 0,
                 borderBottomRightRadius: 0,
                 maxHeight: phoneMaxHeight,
+                paddingLeft: insets.left,
+                paddingRight: insets.right,
                 paddingBottom: Math.max(insets.bottom, spacing.md),
               },
             ]}

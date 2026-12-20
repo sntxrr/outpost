@@ -1,8 +1,8 @@
 import type { OutpostApiClient } from '@outpost/api-client';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { fireEvent, render, screen, waitFor } from '@testing-library/react-native';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react-native';
 import React from 'react';
-import { Dimensions, StyleSheet } from 'react-native';
+import { Dimensions, Keyboard, StyleSheet } from 'react-native';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 
 import {
@@ -46,7 +46,16 @@ function makeSharedTag(path: string, count = 1): SharedTag {
   };
 }
 
-function mockViewport(width: number, height: number) {
+function mockViewport(
+  width: number,
+  height: number,
+  insets: { readonly top: number; readonly right: number; readonly bottom: number; readonly left: number } = {
+    top: 20,
+    right: 0,
+    bottom: 20,
+    left: 0,
+  },
+) {
   jest.spyOn(Dimensions, 'get').mockReturnValue({
     width,
     height,
@@ -55,7 +64,7 @@ function mockViewport(width: number, height: number) {
   });
   return {
     frame: { x: 0, y: 0, width, height },
-    insets: { top: 20, right: 0, bottom: 20, left: 0 },
+    insets,
   };
 }
 
@@ -64,6 +73,7 @@ function renderWithTheme(
   options: {
     readonly width?: number;
     readonly height?: number;
+    readonly insets?: { readonly top: number; readonly right: number; readonly bottom: number; readonly left: number };
     readonly mode?: ResolvedColorMode;
     readonly surface?: SurfaceStyle;
     readonly withQueryClient?: boolean;
@@ -72,11 +82,12 @@ function renderWithTheme(
   const {
     width = 390,
     height = 844,
+    insets,
     mode = 'light',
     surface = 'flat',
     withQueryClient = true,
   } = options;
-  const initialMetrics = mockViewport(width, height);
+  const initialMetrics = mockViewport(width, height, insets);
   const content = (
     <SafeAreaProvider initialMetrics={initialMetrics}>
       <ThemeProvider initialPaletteId="graphite" initialMode={mode} initialSurface={surface}>
@@ -320,6 +331,64 @@ describe('TagPicker — GET /api/v1/tags suggestions & live search', () => {
       expect(screen.getByTestId('tag-picker-option-standalone')).toBeTruthy();
     });
   });
+
+  it('keeps previous suggestions visible while next prefix query is in flight (no blank-list flash)', async () => {
+    let resolveWorkQuery: ((value: unknown) => void) | null = null;
+    const getMock = jest.fn().mockImplementation(
+      (_path: string, init?: { params?: { query?: { prefix?: string } } }) => {
+        const prefix = init?.params?.query?.prefix ?? '';
+        if (prefix === 'work') {
+          return new Promise((resolve) => {
+            resolveWorkQuery = resolve;
+          });
+        }
+        return Promise.resolve({
+          data: {
+            items: [makeSharedTag('urgent', 4), makeSharedTag('home', 2)],
+          },
+          response: makeResponse(200, {}),
+        });
+      },
+    );
+    const apiClient = { GET: getMock } as unknown as OutpostApiClient;
+
+    await renderWithTheme(
+      <TagPicker
+        visible
+        selectedTags={[]}
+        onChange={jest.fn()}
+        onClose={jest.fn()}
+        apiClient={apiClient}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('tag-picker-option-urgent')).toBeTruthy();
+      expect(screen.getByTestId('tag-picker-option-home')).toBeTruthy();
+    });
+
+    // Type next prefix while network response stays pending
+    await fireEvent.changeText(screen.getByTestId('tag-picker-search'), 'work');
+
+    // Previous suggestions remain visible (no loading flash / blank list)
+    expect(screen.getByTestId('tag-picker-option-urgent')).toBeTruthy();
+    expect(screen.getByTestId('tag-picker-option-home')).toBeTruthy();
+    expect(screen.queryByTestId('tag-picker-loading')).toBeNull();
+    expect(screen.queryByTestId('tag-picker-empty')).toBeNull();
+
+    // Once the prefix response arrives, the list updates cleanly
+    await act(async () => {
+      resolveWorkQuery?.({
+        data: { items: [makeSharedTag('work/q2', 3)] },
+        response: makeResponse(200, {}),
+      });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId('tag-picker-option-work/q2')).toBeTruthy();
+      expect(screen.queryByTestId('tag-picker-option-urgent')).toBeNull();
+    });
+  });
 });
 
 describe('TagPicker — toggling ticked tags, canonical normalization & Create #x', () => {
@@ -390,6 +459,7 @@ describe('TagPicker — toggling ticked tags, canonical normalization & Create #
     );
 
     const input = screen.getByTestId('tag-picker-search');
+    expect(input.props.submitBehavior).toBe('submit');
 
     // Leading # + mixed case + nested path + decomposed Unicode NFC normalization
     await fireEvent.changeText(input, '  #Project/Cafe\u0301  ');
@@ -522,16 +592,24 @@ describe('TagPicker & TagPillList — responsive framing and 3 Surface styles in
     readonly label: string;
     readonly width: number;
     readonly height: number;
+    readonly insets?: { readonly top: number; readonly right: number; readonly bottom: number; readonly left: number };
     readonly surface: SurfaceStyle;
     readonly mode: ResolvedColorMode;
   }>([
     { label: 'upright phone inset light', width: 390, height: 844, surface: 'inset', mode: 'light' },
     { label: 'upright phone hybrid dark', width: 390, height: 844, surface: 'hybrid', mode: 'dark' },
     { label: 'upright phone flat light', width: 390, height: 844, surface: 'flat', mode: 'light' },
-    { label: 'sideways phone inset dark', width: 844, height: 390, surface: 'inset', mode: 'dark' },
+    {
+      label: 'sideways phone inset dark',
+      width: 844,
+      height: 390,
+      insets: { top: 0, right: 44, bottom: 21, left: 44 },
+      surface: 'inset',
+      mode: 'dark',
+    },
   ])(
     'renders phone bottom sheet in single Phone look ($label), ignoring saved Surface style',
-    async ({ width, height, surface, mode }) => {
+    async ({ width, height, insets, surface, mode }) => {
       const expectedColors = getPaletteTokens('graphite', mode).colors;
 
       await renderWithTheme(
@@ -545,7 +623,7 @@ describe('TagPicker & TagPillList — responsive framing and 3 Surface styles in
             suggestions={[makeSharedTag('urgent', 2), makeSharedTag('home', 1)]}
           />
         </>,
-        { width, height, surface, mode },
+        { width, height, insets, surface, mode },
       );
 
       // Bottom sheet framing on both upright and sideways phones (never tablet popover)
@@ -561,6 +639,8 @@ describe('TagPicker & TagPillList — responsive framing and 3 Surface styles in
       expect(sheetStyle.borderBottomLeftRadius).toBe(0);
       expect(sheetStyle.borderBottomRightRadius).toBe(0);
       expect(sheetStyle.backgroundColor).toBe(expectedColors.bgCanvas);
+      expect(sheetStyle.paddingLeft).toBe(insets?.left ?? 0);
+      expect(sheetStyle.paddingRight).toBe(insets?.right ?? 0);
 
       // Single Phone look: flat hairline rows with tight 12pt horizontal padding (never cards)
       const rowStyle = StyleSheet.flatten(
@@ -655,7 +735,7 @@ describe('TagPicker & TagPillList — responsive framing and 3 Surface styles in
     },
   );
 
-  it('flips tablet popover above the anchor when near the bottom edge and clamps horizontally within viewport', () => {
+  it('flips tablet popover above the anchor when near the bottom edge or when the software keyboard opens', async () => {
     const pos = computePopoverPosition(
       { x: 900, y: 690, width: 100, height: 36 },
       { width: 1024, height: 768 },
@@ -664,5 +744,49 @@ describe('TagPicker & TagPillList — responsive framing and 3 Surface styles in
     expect(pos.placement).toBe('above');
     expect(pos.top + pos.maxHeight).toBeLessThanOrEqual(690);
     expect(pos.left + pos.width).toBeLessThanOrEqual(1024 - 12);
+
+    // Pure geometry with keyboardHeight: mid-screen anchor flips above when keyboard covers bottom half
+    const keyboardPos = computePopoverPosition(
+      { x: 300, y: 380, width: 120, height: 36 },
+      { width: 1024, height: 768 },
+      { top: 20, right: 0, bottom: 20, left: 0 },
+      340,
+      420,
+      320,
+    );
+    expect(keyboardPos.placement).toBe('above');
+    expect(keyboardPos.top + keyboardPos.maxHeight).toBeLessThanOrEqual(380);
+
+    // Live Keyboard event flips a rendered tablet popover above the anchor cleanly
+    const listeners = new Map<string, (event?: { endCoordinates?: { height: number } }) => void>();
+    jest.spyOn(Keyboard, 'addListener').mockImplementation(((eventName: string, cb: (event?: { endCoordinates?: { height: number } }) => void) => {
+      listeners.set(eventName, cb);
+      return { remove: jest.fn() };
+    }) as typeof Keyboard.addListener);
+
+    await renderWithTheme(
+      <TagPicker
+        visible
+        selectedTags={[]}
+        onChange={jest.fn()}
+        onClose={jest.fn()}
+        anchorRect={{ x: 300, y: 380, width: 120, height: 36 }}
+        suggestions={[makeSharedTag('work', 2)]}
+      />,
+      { width: 1024, height: 768, surface: 'flat', mode: 'light' },
+    );
+
+    const beforeStyle = StyleSheet.flatten(screen.getByTestId('tag-picker-popover').props.style);
+    expect(beforeStyle.top).toBe(422); // below anchor: 380 + 36 + 6
+
+    const showHandler = listeners.get('keyboardWillShow') ?? listeners.get('keyboardDidShow');
+    expect(showHandler).toBeDefined();
+    await act(async () => {
+      showHandler?.({ endCoordinates: { height: 320 } });
+    });
+
+    const afterStyle = StyleSheet.flatten(screen.getByTestId('tag-picker-popover').props.style);
+    expect(afterStyle.top).toBeLessThan(380);
+    expect((afterStyle.top as number) + (afterStyle.maxHeight as number)).toBeLessThanOrEqual(380);
   });
 });
