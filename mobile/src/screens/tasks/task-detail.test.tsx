@@ -44,8 +44,10 @@ import {
   executeTaskDismissDeletedBlocker,
   executeTaskKeepAfterEventDeleted,
   executeTaskListOps,
+  executeTaskScalarPatch,
   executeTaskStopRepeating,
   fetchTaskDetail,
+  isLocalTaskId,
 } from './tasks-queries';
 import {
   FOLLOW_DIALOG_LEAD_OPTIONS,
@@ -73,6 +75,7 @@ const mockMarkdownDom = {
   lastSurface: '' as string,
   triggerDocChange: (_doc: string, _rev: number) => undefined as void,
   triggerDomReady: () => undefined as void,
+  triggerOpenTask: (_ref: string) => undefined as void,
 };
 
 jest.mock('@/markdown-editor/MarkdownEditorDom', () => {
@@ -89,6 +92,7 @@ jest.mock('@/markdown-editor/MarkdownEditorDom', () => {
       readonly onDocChange: (doc: string, localRevision: number) => void;
       readonly onSnapshot: (requestId: string, doc: string) => void;
       readonly onModeChange?: (mode: EditorMode) => void;
+      readonly onOpenTask?: (ref: string) => void;
     }
   >(function MockDom(props, ref) {
     mockMarkdownDom.lastSurface = props.surface ?? '';
@@ -96,6 +100,9 @@ jest.mock('@/markdown-editor/MarkdownEditorDom', () => {
     mockMarkdownDom.triggerDocChange = (doc: string, rev: number) => {
       mockMarkdownDom.currentDoc = doc;
       props.onDocChange(doc, rev);
+    };
+    mockMarkdownDom.triggerOpenTask = (taskRef: string) => {
+      props.onOpenTask?.(taskRef);
     };
 
     const didReadyRef = ReactMod.useRef(false);
@@ -229,6 +236,12 @@ async function renderWithProviders(
   options: {
     readonly width?: number;
     readonly height?: number;
+    readonly insets?: {
+      readonly top: number;
+      readonly left: number;
+      readonly right: number;
+      readonly bottom: number;
+    };
     readonly surface?: SurfaceStyle;
     readonly colorMode?: ResolvedColorMode;
     readonly queryClient?: QueryClient;
@@ -241,7 +254,7 @@ async function renderWithProviders(
   const view = await render(
     <SafeAreaProvider
       initialMetrics={{
-        ...INITIAL_SAFE_AREA_METRICS,
+        insets: options.insets ?? INITIAL_SAFE_AREA_METRICS.insets,
         frame: { x: 0, y: 0, width, height },
       }}
     >
@@ -1739,5 +1752,596 @@ describe('Ticket #1124: Full-parity autosaving Task detail sheet', () => {
       expect(screen.getByTestId('task-detail-back-button')).toBeTruthy();
       await phoneRender.view.unmount();
     }
+  });
+
+  /* ------------------------------------------------------------------------ */
+  /* Critic Review Settlements (B1-B3, S4-S9, N10)                            */
+  /* ------------------------------------------------------------------------ */
+
+  it('B1: serializes overlapping autosaves (title + priority, back-to-back checkboxes) with fresh sequential If-Match ETags', async () => {
+    let serverVersion = 1;
+    let serverEtag = '"etag-1"';
+    let serverTitle = 'Initial';
+    let serverDescription = '- [ ] First\n- [ ] Second';
+    const seenHeaders: string[] = [];
+    const seenBodies: Record<string, unknown>[] = [];
+    let releaseFirstPatch!: () => void;
+    const firstPatchGate = new Promise<void>((resolve) => {
+      releaseFirstPatch = resolve;
+    });
+
+    const task = makeTask({
+      id: 'tsk_b1',
+      ref: 'T-60',
+      title: serverTitle,
+      description: serverDescription,
+      etag: serverEtag,
+      version: serverVersion,
+    });
+
+    const patchMock = jest.fn(
+      async (
+        _url: string,
+        opts: {
+          params?: { header?: Record<string, string> };
+          body?: Record<string, unknown>;
+        },
+      ) => {
+        const ifMatch = opts.params?.header?.['If-Match'] ?? '';
+        seenHeaders.push(ifMatch);
+        seenBodies.push(opts.body ?? {});
+        if (seenHeaders.length === 1) {
+          await firstPatchGate;
+        }
+        if (ifMatch !== serverEtag) {
+          return errorResponse(412, 'precondition_failed', 'Stale ETag');
+        }
+        serverVersion += 1;
+        serverEtag = `"etag-${serverVersion}"`;
+        if (typeof opts.body?.title === 'string') serverTitle = opts.body.title;
+        if (typeof opts.body?.description === 'string') {
+          serverDescription = opts.body.description;
+        }
+        return okResponse({
+          ...task,
+          title: serverTitle,
+          description: serverDescription,
+          priority: (opts.body?.priority as TaskResource['priority']) ?? task.priority,
+          etag: serverEtag,
+          version: serverVersion,
+        });
+      },
+    );
+    const apiClient = { PATCH: patchMock } as unknown as OutpostApiClient;
+
+    const { queryClient } = await renderWithProviders(
+      <TaskDetailPane
+        task={task}
+        today="2026-12-20"
+        timezone="UTC"
+        apiClient={apiClient}
+        isOffline={false}
+      />,
+    );
+    activeQueryClients.push(queryClient);
+
+    // (a) Edit title + blur, immediately tap priority while title PATCH is still in flight
+    const titleInput = screen.getByTestId('task-detail-title-input');
+    await fireEvent.changeText(titleInput, 'Renamed while busy');
+    await fireEvent(titleInput, 'blur');
+    await fireEvent.press(screen.getByTestId('task-detail-priority-high'));
+
+    // Release PATCH #1 and verify PATCH #2 received the fresh "etag-2" sequentially
+    releaseFirstPatch();
+    await waitFor(() => {
+      expect(seenHeaders.length).toBe(2);
+    });
+    expect(seenHeaders).toEqual(['"etag-1"', '"etag-2"']);
+    expect(seenBodies[0]).toEqual(expect.objectContaining({ title: 'Renamed while busy' }));
+    expect(seenBodies[1]).toEqual(expect.objectContaining({ priority: 'high' }));
+
+    // (b) Tick two Markdown checkboxes back-to-back without false self-conflict
+    await fireEvent.press(screen.getByTestId('native-md-checkbox-0'));
+    await fireEvent.press(screen.getByTestId('native-md-checkbox-1'));
+
+    await waitFor(() => {
+      expect(seenHeaders.length).toBe(4);
+    });
+    expect(seenHeaders[2]).toBe('"etag-3"');
+    expect(seenHeaders[3]).toBe('"etag-4"');
+    expect(seenBodies[2]).toEqual({ description: '- [x] First\n- [ ] Second' });
+    expect(seenBodies[3]).toEqual({ description: '- [x] First\n- [x] Second' });
+    expect(screen.queryByTestId('task-desc-conflict-modal')).toBeNull();
+  });
+
+  it('B2: autosaves full-screen MarkdownEditorSheet prose on Close (X) and before [[T- link navigation', async () => {
+    const task1 = makeTask({
+      id: 'tsk_b2_1',
+      ref: 'T-61',
+      description: 'Original prose',
+      etag: '"etag-1"',
+    });
+    const task2 = makeTask({
+      id: 'tsk_b2_2',
+      ref: 'T-62',
+      title: 'Linked Task',
+      description: 'Second task body',
+      etag: '"etag-t2"',
+    });
+
+    let etagCounter = 1;
+    const patchMock = jest.fn(async (_url: string, opts: { body?: Record<string, unknown> }) => {
+      etagCounter += 1;
+      return okResponse({
+        ...task1,
+        description: String(opts.body?.description ?? task1.description),
+        etag: `"etag-${etagCounter}"`,
+        version: etagCounter,
+      });
+    });
+    const getMock = jest.fn(async () => okResponse(task2));
+    const apiClient = { GET: getMock, PATCH: patchMock } as unknown as OutpostApiClient;
+
+    const { queryClient } = await renderWithProviders(
+      <TaskDetailPane
+        task={task1}
+        knownTasks={[task1, task2]}
+        today="2026-12-20"
+        timezone="UTC"
+        apiClient={apiClient}
+        isOffline={false}
+      />,
+    );
+    activeQueryClients.push(queryClient);
+
+    // 1. Edit in MarkdownEditorSheet and close via X (onClose) -> must autosave!
+    await fireEvent.press(screen.getByTestId('task-detail-description-edit'));
+    await waitFor(() => {
+      expect(screen.getByTestId('task-detail-markdown-editor-sheet')).toBeTruthy();
+    });
+    await act(async () => {
+      mockMarkdownDom.triggerDocChange('Saved on X close', 2);
+    });
+    await fireEvent.press(screen.getByTestId('md-sheet-close'));
+    await waitFor(() => {
+      expect(patchMock).toHaveBeenCalledWith(
+        '/api/v1/tasks/{id}',
+        expect.objectContaining({ body: { description: 'Saved on X close' } }),
+      );
+    });
+
+    // 2. Edit in MarkdownEditorSheet and tap [[T-62]] -> must autosave BEFORE navigating!
+    await fireEvent.press(screen.getByTestId('task-detail-description-edit'));
+    await waitFor(() => {
+      expect(screen.getByTestId('task-detail-markdown-editor-sheet')).toBeTruthy();
+    });
+    await act(async () => {
+      mockMarkdownDom.triggerDocChange('Saved before wikilink jump', 3);
+    });
+    await act(async () => {
+      mockMarkdownDom.triggerOpenTask('T-62');
+    });
+    await waitFor(() => {
+      expect(patchMock).toHaveBeenCalledWith(
+        '/api/v1/tasks/{id}',
+        expect.objectContaining({
+          body: { description: 'Saved before wikilink jump' },
+        }),
+      );
+      expect(screen.getByTestId('task-detail-ref').props.children).toBe('T-62');
+    });
+  });
+
+  it('B3: switching TaskDetailPane from Task A to Task B by ID never leaks Task A placeholder data', async () => {
+    const taskA = makeTask({ id: 'tsk_a_only', ref: 'T-70', title: 'Task Alpha' });
+    const getMock = jest.fn(async (_url: string, opts?: { params?: { path?: { id?: string } } }) => {
+      if (opts?.params?.path?.id === 'tsk_a_only') {
+        return okResponse(taskA);
+      }
+      // Task B fails to load (404)
+      return errorResponse(404, 'not_found', 'Not found');
+    });
+    const apiClient = { GET: getMock } as unknown as OutpostApiClient;
+    const queryClient = createTestQueryClient();
+    activeQueryClients.push(queryClient);
+
+    const { view } = await renderWithProviders(
+      <TaskDetailPane
+        taskIdOrRef="tsk_a_only"
+        today="2026-12-20"
+        timezone="UTC"
+        apiClient={apiClient}
+        isOffline={false}
+      />,
+      { queryClient },
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('task-detail-title-input').props.value).toBe('Task Alpha');
+    });
+
+    // Switch to Task B which returns 404: Task Alpha must NEVER stay rendered!
+    await view.rerender(
+      <SafeAreaProvider initialMetrics={INITIAL_SAFE_AREA_METRICS}>
+        <QueryClientProvider client={queryClient}>
+          <ThemeProvider initialSurface="inset" initialMode="light">
+            <TaskDetailPane
+              taskIdOrRef="tsk_b_missing"
+              today="2026-12-20"
+              timezone="UTC"
+              apiClient={apiClient}
+              isOffline={false}
+            />
+          </ThemeProvider>
+        </QueryClientProvider>
+      </SafeAreaProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.queryByTestId('task-detail-title-input')).toBeNull();
+      expect(screen.getByText('Task not found.')).toBeTruthy();
+    });
+  });
+
+  it('S4: editing a navigated Subtask in TasksScreen preserves the parent breadcrumb and Back navigation', async () => {
+    const sub = makeTask({
+      id: 'tsk_sub_s4',
+      ref: 'T-81',
+      parent_id: 'tsk_parent_s4',
+      parent_title: 'Parent Epic',
+      title: 'Child Step',
+      priority: 'none',
+      etag: '"etag-sub-1"',
+    });
+    const parent = makeTask({
+      id: 'tsk_parent_s4',
+      ref: 'T-80',
+      title: 'Parent Epic',
+      subtasks: [sub],
+      etag: '"etag-par-1"',
+    });
+
+    const getMock = jest.fn(async (url: string, opts?: { params?: { path?: { id?: string } } }) => {
+      if (url === '/api/v1/tasks/columns') {
+        return okResponse({ items: [makeStage({ id: 'col_inbox', name: 'Inbox', role: 'inbox' })] });
+      }
+      if (url === '/api/v1/tasks') {
+        return okResponse({ items: [parent], has_more: false, next_cursor: null });
+      }
+      if (url === '/api/v1/tasks/counts') {
+        return okResponse({ all: 1, today: 0, upcoming: 0, archive: 0, trash: 0 });
+      }
+      if (url === '/api/v1/tasks/{id}') {
+        return okResponse(opts?.params?.path?.id === sub.id ? sub : parent);
+      }
+      return okResponse({ items: [] });
+    });
+    const patchMock = jest.fn(async () =>
+      okResponse({ ...sub, priority: 'high', etag: '"etag-sub-2"', version: 2 }),
+    );
+    const apiClient = { GET: getMock, PATCH: patchMock } as unknown as OutpostApiClient;
+
+    const { queryClient } = await renderWithProviders(
+      <AppShell activeRoute="tasks" onNavigate={jest.fn()}>
+        <TasksScreen
+          apiClient={apiClient}
+          timezone="UTC"
+          now={() => new Date('2026-12-20T10:00:00Z')}
+          initialDisplayMode="list"
+        />
+      </AppShell>,
+      { width: 1024, height: 768 },
+    );
+    activeQueryClients.push(queryClient);
+
+    await waitFor(() => {
+      expect(screen.getByTestId('task-list-row-tsk_parent_s4')).toBeTruthy();
+    });
+    await fireEvent.press(screen.getByTestId('task-list-row-tsk_parent_s4'));
+    await waitFor(() => {
+      expect(screen.getByTestId('task-detail-subtask-open-tsk_sub_s4')).toBeTruthy();
+    });
+
+    // Navigate into Subtask in the same sheet
+    await fireEvent.press(screen.getByTestId('task-detail-subtask-open-tsk_sub_s4'));
+    await waitFor(() => {
+      expect(screen.getByTestId('task-detail-ref').props.children).toBe('T-81');
+      expect(screen.getByTestId('task-detail-parent-breadcrumb')).toBeTruthy();
+    });
+
+    // Edit Subtask priority -> parent breadcrumb must remain intact and navigate back to parent!
+    await fireEvent.press(screen.getByTestId('task-detail-priority-high'));
+    await waitFor(() => {
+      expect(patchMock).toHaveBeenCalled();
+    });
+    expect(screen.getByTestId('task-detail-parent-breadcrumb')).toBeTruthy();
+    await fireEvent.press(screen.getByTestId('task-detail-parent-breadcrumb'));
+    await waitFor(() => {
+      expect(screen.getByTestId('task-detail-ref').props.children).toBe('T-80');
+    });
+  });
+
+  it('S5: preserves title and priority edits made while Quick-Add draft create is in flight and flushes them onto the created task', async () => {
+    let resolveCreate!: (val: ReturnType<typeof okResponse<TaskResource>>) => void;
+    const createPromise = new Promise<ReturnType<typeof okResponse<TaskResource>>>(
+      (resolve) => {
+        resolveCreate = resolve;
+      },
+    );
+
+    const postMock = jest.fn(() => createPromise);
+    const patchMock = jest.fn(async (_url: string, opts: { body?: Record<string, unknown> }) =>
+      okResponse(
+        makeTask({
+          id: 'tsk_from_draft',
+          ref: 'T-90',
+          title: String(opts.body?.title ?? 'Draft title'),
+          priority: (opts.body?.priority as TaskResource['priority']) ?? 'none',
+          etag: '"etag-draft-2"',
+          version: 2,
+        }),
+      ),
+    );
+    const apiClient = { POST: postMock, PATCH: patchMock } as unknown as OutpostApiClient;
+
+    const { queryClient } = await renderWithProviders(
+      <TaskDetailPane
+        initialDraft={{
+          rawInput: 'Draft title',
+          title: 'Draft title',
+          stageId: 'col_inbox',
+          tags: [],
+          contacts: [],
+          links: [],
+          resolvedLinks: [],
+          chips: [],
+        }}
+        stages={[makeStage({ id: 'col_inbox', name: 'Inbox', role: 'inbox' })]}
+        today="2026-12-20"
+        timezone="UTC"
+        apiClient={apiClient}
+        isOffline={false}
+      />,
+    );
+    activeQueryClients.push(queryClient);
+
+    // While POST /api/v1/tasks is in flight, user edits title AND taps High priority
+    await waitFor(() => {
+      expect(postMock).toHaveBeenCalledTimes(1);
+    });
+    await fireEvent.changeText(
+      screen.getByTestId('task-detail-title-input'),
+      'Draft title edited while creating',
+    );
+    await fireEvent.press(screen.getByTestId('task-detail-priority-high'));
+
+    // Now resolve the initial create with the older title
+    await act(async () => {
+      resolveCreate(
+        okResponse(
+          makeTask({
+            id: 'tsk_from_draft',
+            ref: 'T-90',
+            title: 'Draft title',
+            etag: '"etag-draft-1"',
+            version: 1,
+          }),
+          201,
+        ),
+      );
+    });
+
+    // Edited title must NOT be overwritten, and delta PATCH must flush automatically!
+    await waitFor(() => {
+      expect(patchMock).toHaveBeenCalledWith(
+        '/api/v1/tasks/{id}',
+        expect.objectContaining({
+          params: expect.objectContaining({ path: { id: 'tsk_from_draft' } }),
+          body: expect.objectContaining({
+            title: 'Draft title edited while creating',
+            priority: 'high',
+          }),
+        }),
+      );
+    });
+    expect(screen.getByTestId('task-detail-title-input').props.value).toBe(
+      'Draft title edited while creating',
+    );
+  });
+
+  it('S6: routes offline edits on local_tsk_... tasks to localTaskId instead of serverTaskId', async () => {
+    const queryClient = createTestQueryClient();
+    activeQueryClients.push(queryClient);
+
+    expect(isLocalTaskId('local_tsk_123')).toBe(true);
+    expect(isLocalTaskId('tsk_123')).toBe(false);
+
+    // First create an offline task so wave2_pending_entity_links has the local ID
+    const created = await executeTaskCreate({
+      apiClient: null,
+      queueEngine,
+      stagingStore,
+      isOffline: true,
+      title: 'Offline local task',
+      timezone: 'UTC',
+      queryClient,
+    });
+    expect(created.status).toBe('queued');
+    const localTask = created.status === 'queued' ? created.data! : makeTask();
+    expect(isLocalTaskId(localTask.id)).toBe(true);
+
+    // Queue offline scalar patch, list ops, and description update on the local task
+    await executeTaskScalarPatch({
+      apiClient: null,
+      queueEngine,
+      stagingStore,
+      isOffline: true,
+      task: localTask,
+      patch: { priority: 'high' },
+      timezone: 'UTC',
+      queryClient,
+    });
+    await executeTaskListOps({
+      apiClient: null,
+      queueEngine,
+      stagingStore,
+      isOffline: true,
+      task: localTask,
+      tags: { add: ['offline'] },
+      timezone: 'UTC',
+      queryClient,
+    });
+    await executeTaskDescriptionUpdate({
+      apiClient: null,
+      queueEngine,
+      stagingStore,
+      isOffline: true,
+      task: localTask,
+      description: 'Offline body',
+      baseDescription: '',
+      timezone: 'UTC',
+      queryClient,
+    });
+
+    const snap = await queueEngine.refreshSnapshot();
+    const followUps = snap.items.filter((i) => i.action !== TASK_PENDING_ACTIONS.TASK_CREATE);
+    expect(followUps).toHaveLength(3);
+    for (const item of followUps) {
+      const payload = item.payload as Record<string, unknown>;
+      expect(item.itemKey).toBe(`task:${localTask.id}`);
+      expect(payload.localTaskId).toBe(localTask.id);
+      expect(payload.serverTaskId).toBeUndefined();
+    }
+  });
+
+  it('S7: flushes pending debounced title edit on phone Modal onRequestClose (Android back)', async () => {
+    const task = makeTask({
+      id: 'tsk_s7',
+      ref: 'T-91',
+      title: 'Before Android back',
+      etag: '"etag-s7-1"',
+    });
+    const getMock = jest.fn(async (url: string) => {
+      if (url === '/api/v1/tasks/columns') {
+        return okResponse({ items: [makeStage({ id: 'col_inbox', name: 'Inbox', role: 'inbox' })] });
+      }
+      if (url === '/api/v1/tasks') {
+        return okResponse({ items: [task], has_more: false, next_cursor: null });
+      }
+      if (url === '/api/v1/tasks/counts') {
+        return okResponse({ all: 1, today: 0, upcoming: 0, archive: 0, trash: 0 });
+      }
+      return okResponse({ items: [] });
+    });
+    const patchMock = jest.fn(async (_url: string, opts: { body?: Record<string, unknown> }) =>
+      okResponse({ ...task, ...(opts.body ?? {}), etag: '"etag-s7-2"', version: 2 }),
+    );
+    const apiClient = { GET: getMock, PATCH: patchMock } as unknown as OutpostApiClient;
+
+    const { queryClient } = await renderWithProviders(
+      <AppShell activeRoute="tasks" onNavigate={jest.fn()}>
+        <TasksScreen
+          apiClient={apiClient}
+          timezone="UTC"
+          now={() => new Date('2026-12-20T10:00:00Z')}
+        />
+      </AppShell>,
+      { width: 390, height: 844 },
+    );
+    activeQueryClients.push(queryClient);
+
+    await waitFor(() => {
+      expect(screen.getByTestId('task-list-row-tsk_s7')).toBeTruthy();
+    });
+    await fireEvent.press(screen.getByTestId('task-list-row-tsk_s7'));
+    await waitFor(() => {
+      expect(screen.getByTestId('tasks-detail-phone-modal')).toBeTruthy();
+    });
+
+    // Type new title WITHOUT blurring (debounced save still pending)
+    await fireEvent.changeText(
+      screen.getByTestId('task-detail-title-input'),
+      'Saved on Android back',
+    );
+    expect(patchMock).not.toHaveBeenCalled();
+
+    // Trigger Android back (Modal onRequestClose) on the visible phone detail modal
+    await fireEvent(screen.getByTestId('tasks-detail-phone-modal-host'), 'requestClose');
+
+    await waitFor(() => {
+      expect(patchMock).toHaveBeenCalledWith(
+        '/api/v1/tasks/{id}',
+        expect.objectContaining({
+          body: expect.objectContaining({ title: 'Saved on Android back' }),
+        }),
+      );
+    });
+  });
+
+  it('S8: returns a retry error instead of fabricating a conflict when fetching latest server copy after 412 fails', async () => {
+    const queryClient = createTestQueryClient();
+    activeQueryClients.push(queryClient);
+
+    const task = makeTask({
+      id: 'tsk_s8',
+      description: 'Local base prose',
+      etag: '"etag-1"',
+    });
+    const apiClient = {
+      PATCH: jest.fn(async () => errorResponse(412, 'precondition_failed', 'Mismatch')),
+      GET: jest.fn(async () => {
+        throw new Error('Transient 503');
+      }),
+    } as unknown as OutpostApiClient;
+
+    const outcome = await executeTaskDescriptionUpdate({
+      apiClient,
+      queueEngine,
+      stagingStore,
+      isOffline: false,
+      task,
+      description: 'Edited prose',
+      baseDescription: 'Local base prose',
+      timezone: 'UTC',
+      queryClient,
+    });
+    expect(outcome).toEqual({
+      status: 'error',
+      message: 'Could not load latest version — try again.',
+    });
+  });
+
+  it('S9 & N10: applies left/right safe-area insets on sideways phone sheet and uses live default date/timezone when omitted', async () => {
+    const task = makeTask({
+      id: 'tsk_s9',
+      ref: 'T-92',
+      due_date: '2026-12-20',
+    });
+    const { queryClient } = await renderWithProviders(
+      <TaskDetailPane
+        task={task}
+        presentation="sheet"
+        now={() => new Date('2027-03-15T12:00:00Z')}
+        onClose={jest.fn()}
+      />,
+      {
+        width: 844,
+        height: 390,
+        insets: { top: 0, left: 44, right: 44, bottom: 21 },
+      },
+    );
+    activeQueryClients.push(queryClient);
+
+    // Sideways phone (short side 390 < 600 -> layout.isPhone === true) gets left & right safe-area padding
+    const paneStyle = StyleSheet.flatten(
+      screen.getByTestId('task-detail-pane').props.style,
+    );
+    expect(paneStyle.paddingLeft).toBe(44);
+    expect(paneStyle.paddingRight).toBe(44);
+
+    // N10: Without explicit today prop, 2026-12-20 is NOT formatted as "Today" when live clock is 2027-03-15
+    expect(screen.getByTestId('task-detail-due-date-value').props.children).not.toBe(
+      'Today',
+    );
   });
 });

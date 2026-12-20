@@ -89,6 +89,7 @@ export {
   getTasksListPreferences,
   hydrateTasksListPreferences,
   invalidateTasksQueries,
+  isLocalTaskId,
   resetTasksListPreferences,
   setTasksListPreferences,
   setTasksListPreferencesTextFileStore,

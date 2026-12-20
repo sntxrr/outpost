@@ -321,6 +321,10 @@ function TasksScreenInner({
   const [activeDetailTaskId, setActiveDetailTaskId] = useState<string | null>(null);
   const [expandedQuickAddDraft, setExpandedQuickAddDraft] =
     useState<TasksQuickAddExpandDraft | null>(null);
+  const detailFlushRef = useRef<(() => void) | null>(null);
+  const handleRegisterDetailFlush = useCallback((fn: (() => void) | null) => {
+    detailFlushRef.current = fn;
+  }, []);
   const [liftedListTaskId, setLiftedListTaskId] = useState<string | null>(null);
   const [listDropTarget, setListDropTarget] = useState<{
     readonly taskId: string;
@@ -1911,6 +1915,7 @@ function TasksScreenInner({
   );
 
   const handleCloseDetailPane = useCallback(() => {
+    detailFlushRef.current?.();
     setActiveDetailTaskId(null);
     setExpandedQuickAddDraft(null);
   }, []);
@@ -2306,10 +2311,11 @@ function TasksScreenInner({
                 isOffline={isOffline}
                 now={explicitNow}
                 onOpenLink={onOpenLink}
-                onTaskUpdated={(updated) => {
+                onDraftCreated={(created) => {
                   setExpandedQuickAddDraft(null);
-                  setActiveDetailTaskId(updated.id);
+                  setActiveDetailTaskId(created.id);
                 }}
+                onRegisterFlush={handleRegisterDetailFlush}
                 onTaskDeleted={() => {
                   handleCloseDetailPane();
                 }}
@@ -2325,6 +2331,7 @@ function TasksScreenInner({
 
       {/* Phone full-height slide-up Task Detail sheet (#1124) */}
       <Modal
+        testID="tasks-detail-phone-modal-host"
         visible={showPhoneDetailModal}
         animationType="fade"
         supportedOrientations={MODAL_SUPPORTED_ORIENTATIONS}
@@ -2354,10 +2361,11 @@ function TasksScreenInner({
               isOffline={isOffline}
               now={explicitNow}
               onOpenLink={onOpenLink}
-              onTaskUpdated={(updated) => {
+              onDraftCreated={(created) => {
                 setExpandedQuickAddDraft(null);
-                setActiveDetailTaskId(updated.id);
+                setActiveDetailTaskId(created.id);
               }}
+              onRegisterFlush={handleRegisterDetailFlush}
               onTaskDeleted={() => {
                 handleCloseDetailPane();
               }}

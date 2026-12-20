@@ -45,6 +45,7 @@ import {
   CalendarTimePickerModal,
   RecurrenceEditor,
   formatWallTime,
+  getDeviceTimeZone,
   type CalendarDateTimePreferences,
   type RecurrenceRule,
   type RecurrenceWeekday,
@@ -55,6 +56,7 @@ import {
   MarkdownEditorSheet,
   NativeMarkdownView,
   type MarkdownAutocompleteSuggestions,
+  type MarkdownEditorSheetHandle,
 } from '@/markdown-editor';
 import type {
   PendingChangesEngine,
@@ -122,6 +124,7 @@ import {
   isTaskEffectivelyDone,
   reminderToSelectValue,
   selectValueToReminderInput,
+  todayDateKeyInTimeZone,
   type DateReminderPreset,
   type ReminderSelectValue,
   type TaskColumnResource,
@@ -191,8 +194,12 @@ export interface TaskDetailPaneProps {
   readonly onOpenNoteLink?: (target: string, alias?: string) => void;
   /** Called when a `#tag` inside description or tag pills is tapped. */
   readonly onPressTag?: (tag: string) => void;
-  /** Called when the task is updated or created (e.g. from Quick-Add expand). */
+  /** Called when a Quick-Add draft materializes into a created Task. */
+  readonly onDraftCreated?: (task: TaskResource) => void;
+  /** Called when the task is updated. */
   readonly onTaskUpdated?: (task: TaskResource) => void;
+  /** Registers a synchronous flush callback (e.g. for host Modal `onRequestClose` / Android back). */
+  readonly onRegisterFlush?: (flush: (() => void) | null) => void;
   /** Called after the task is deleted (so host can close/clear selection). */
   readonly onTaskDeleted?: (task: TaskResource) => void;
   /** Optional notice toast hook surfaced to parent screen. */
@@ -252,6 +259,16 @@ function calendarRuleToTaskRecurrence(
     out.show_days_before_due = existingShowDays;
   }
   return out;
+}
+
+function matchesTaskIdOrRef(
+  task: TaskResource | null | undefined,
+  idOrRef: string | null | undefined,
+): task is TaskResource {
+  if (!task || !idOrRef) return false;
+  const clean = idOrRef.trim();
+  if (!clean) return false;
+  return task.id === clean || task.ref.toLowerCase() === clean.toLowerCase();
 }
 
 function findTaskInKnown(
@@ -348,8 +365,8 @@ export function TaskDetailPane({
   stages = EMPTY_STAGES,
   knownTasks = EMPTY_TASKS,
   knownContacts = EMPTY_CONTACTS,
-  today = '2026-12-20',
-  timezone = 'UTC',
+  today: explicitToday,
+  timezone: explicitTimezone,
   dateTimePrefs,
   reminderDefaults = DEFAULT_REMINDER_DEFAULTS,
   presentation = 'panel',
@@ -364,11 +381,20 @@ export function TaskDetailPane({
   onOpenLink,
   onOpenNoteLink,
   onPressTag,
+  onDraftCreated,
   onTaskUpdated,
+  onRegisterFlush,
   onTaskDeleted,
   onNotice,
   testID = 'task-detail-pane',
 }: TaskDetailPaneProps) {
+  const timezone = explicitTimezone ?? getDeviceTimeZone();
+  const today = useMemo(
+    () =>
+      explicitToday ??
+      todayDateKeyInTimeZone(timezone, explicitNow ? explicitNow() : new Date()),
+    [explicitNow, explicitToday, timezone],
+  );
   const layout = useResponsiveLayout();
   const insets = useSafeAreaInsets();
   const queryClient = useQueryClient();
@@ -415,6 +441,24 @@ export function TaskDetailPane({
     initialDraft,
   );
   const draftMaterializingRef = useRef(false);
+  const pendingDraftEditsRef = useRef<{
+    title?: string;
+    scalarPatch: TaskScalarPatchFieldsPayload;
+    stageId?: string;
+    tags?: string[];
+    description?: string;
+  } | null>(null);
+
+  // Per-task serialized autosave state (B1 + S7)
+  const saveQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const latestTaskByIdRef = useRef<Map<string, TaskResource>>(new Map());
+  const lastSavedTitleByIdRef = useRef<Map<string, string>>(new Map());
+  const lastSavedDescriptionByIdRef = useRef<Map<string, string>>(new Map());
+  const pendingTitleEditRef = useRef<{ readonly task: TaskResource; readonly title: string } | null>(
+    null,
+  );
+  const markdownSheetRef = useRef<MarkdownEditorSheetHandle | null>(null);
+  const liveEditorMarkdownRef = useRef<string>('');
 
   const rootTargetId = externalTask?.id ?? taskIdOrRef ?? null;
 
@@ -433,6 +477,7 @@ export function TaskDetailPane({
   }
   useEffect(() => {
     draftMaterializingRef.current = false;
+    pendingDraftEditsRef.current = null;
   }, [initialDraft]);
 
   const currentNavTargetId =
@@ -453,32 +498,39 @@ export function TaskDetailPane({
       (navStack.length > 0 || !externalTask),
   });
 
-  // Resolve the active TaskResource from local override -> detailQuery -> knownTasks -> externalTask -> draft
+  // Resolve the active TaskResource strictly matching currentNavTargetId (B3: never leak previous task)
   const activeTask = useMemo<TaskResource | null>(() => {
-    if (localTaskOverride && (!currentNavTargetId || localTaskOverride.id === currentNavTargetId)) {
+    if (
+      localTaskOverride &&
+      (!currentNavTargetId || matchesTaskIdOrRef(localTaskOverride, currentNavTargetId))
+    ) {
       return localTaskOverride;
     }
+    const matchedDetail = matchesTaskIdOrRef(detailQuery.data, currentNavTargetId)
+      ? detailQuery.data
+      : null;
+
     if (navStack.length > 0 && currentNavTargetId) {
-      if (detailQuery.data && detailQuery.data.id === currentNavTargetId) {
-        return detailQuery.data;
+      if (matchedDetail) {
+        return matchedDetail;
       }
-      const fromExternalSub = (externalTask?.subtasks ?? []).find(
-        (s) => s.id === currentNavTargetId || s.ref.toLowerCase() === currentNavTargetId.toLowerCase(),
+      const fromExternalSub = (externalTask?.subtasks ?? []).find((s) =>
+        matchesTaskIdOrRef(s, currentNavTargetId),
       );
       if (fromExternalSub) return fromExternalSub;
       const fromKnown = findTaskInKnown(currentNavTargetId, knownTasks);
       if (fromKnown) return fromKnown;
-      if (externalTask && externalTask.id === currentNavTargetId) {
+      if (matchesTaskIdOrRef(externalTask, currentNavTargetId)) {
         return externalTask;
       }
-      return detailQuery.data ?? null;
+      return null;
     }
-    if (detailQuery.data && (!externalTask || detailQuery.data.id === externalTask.id)) {
-      if (!externalTask || detailQuery.data.version >= externalTask.version) {
-        return detailQuery.data;
+    if (matchedDetail && (!externalTask || matchedDetail.id === externalTask.id)) {
+      if (!externalTask || matchedDetail.version >= externalTask.version) {
+        return matchedDetail;
       }
     }
-    if (externalTask) {
+    if (externalTask && (!currentNavTargetId || matchesTaskIdOrRef(externalTask, currentNavTargetId))) {
       return externalTask;
     }
     if (currentNavTargetId) {
@@ -516,55 +568,6 @@ export function TaskDetailPane({
     setLocalTaskOverride(externalTask);
   }
 
-  // Materialize a non-empty Quick-Add expanded draft automatically (no Save button!)
-  useEffect(() => {
-    if (!draftState || !isDraftMode || draftMaterializingRef.current) {
-      return;
-    }
-    if (!draftState.title.trim()) {
-      return;
-    }
-    if (!apiClient && !isOffline) {
-      return;
-    }
-    draftMaterializingRef.current = true;
-    void executeTaskCreate({
-      apiClient,
-      queueEngine,
-      stagingStore,
-      isOffline,
-      title: draftState.title.trim(),
-      columnId: draftState.stageId,
-      dueDate: draftState.dueDate,
-      dueTime: draftState.dueTime,
-      tags: draftState.tags,
-      links: draftState.resolvedLinks,
-      waitingOn: draftState.waitingOn,
-      timezone,
-      nowIso: (explicitNow ? explicitNow() : new Date()).toISOString(),
-      queryClient,
-    }).then((outcome) => {
-      if ((outcome.status === 'sent' || outcome.status === 'queued') && outcome.data) {
-        setLocalTaskOverride(outcome.data);
-        setDraftState(null);
-        onTaskUpdated?.(outcome.data);
-      } else {
-        draftMaterializingRef.current = false;
-      }
-    });
-  }, [
-    apiClient,
-    draftState,
-    explicitNow,
-    isDraftMode,
-    isOffline,
-    onTaskUpdated,
-    queryClient,
-    queueEngine,
-    stagingStore,
-    timezone,
-  ]);
-
   // Parent task lookup for breadcrumb when viewing a Subtask
   const parentTask = useMemo<TaskResource | null>(() => {
     if (!activeTask?.parent_id) return null;
@@ -577,13 +580,11 @@ export function TaskDetailPane({
   // Local editable form state
   const [titleDraft, setTitleDraft] = useState(activeTask?.title ?? '');
   const titleDraftRef = useRef(titleDraft);
-  const lastSavedTitleRef = useRef(activeTask?.title ?? '');
   const titleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const [descriptionDraft, setDescriptionDraft] = useState(
     activeTask?.description ?? '',
   );
-  const lastSavedDescriptionRef = useRef(activeTask?.description ?? '');
 
   useEffect(() => {
     titleDraftRef.current = titleDraft;
@@ -619,16 +620,21 @@ export function TaskDetailPane({
 
   const activeTaskId = activeTask?.id ?? '';
 
-  // Sync local form state when switching tasks (render-time sync, zero effect cascades)
+  // Sync local form state when switching tasks (render-time sync, zero effect cascades).
+  // When transitioning from `__draft__` -> newly created task, preserve any user-typed title
+  // or description edited while create was in flight (S5)!
   const [syncedTaskId, setSyncedTaskId] = useState(activeTaskId);
   const [syncedServerDescription, setSyncedServerDescription] = useState(
     activeTask?.description ?? '',
   );
   if (syncedTaskId !== activeTaskId) {
+    const wasDraft = syncedTaskId === '__draft__';
     setSyncedTaskId(activeTaskId);
     if (activeTask) {
-      setTitleDraft(activeTask.title);
-      setDescriptionDraft(activeTask.description ?? '');
+      if (!wasDraft) {
+        setTitleDraft(activeTask.title);
+        setDescriptionDraft(activeTask.description ?? '');
+      }
       setSyncedServerDescription(activeTask.description ?? '');
       setReturnLeadDaysText(
         activeTask.recurrence?.show_days_before_due !== undefined
@@ -650,16 +656,23 @@ export function TaskDetailPane({
     setDescriptionDraft(activeTask.description ?? '');
   }
 
+  // Keep per-task latest refs seeded without overwriting newer in-flight response ETags
   useEffect(() => {
-    if (!activeTask) return;
-    lastSavedTitleRef.current = activeTask.title;
-    lastSavedDescriptionRef.current = activeTask.description ?? '';
-  }, [activeTaskId]); // eslint-disable-line react-hooks/exhaustive-deps
-
-  useEffect(() => {
-    if (!activeTask || markdownEditorOpen || activeConflict) return;
-    lastSavedDescriptionRef.current = activeTask.description ?? '';
-  }, [activeConflict, activeTask, markdownEditorOpen]);
+    if (!activeTask || activeTask.id === '__draft__') return;
+    const existing = latestTaskByIdRef.current.get(activeTask.id);
+    if (!existing || activeTask.version >= existing.version) {
+      latestTaskByIdRef.current.set(activeTask.id, {
+        ...activeTask,
+        subtasks: activeTask.subtasks ?? existing?.subtasks,
+      });
+    }
+    if (!lastSavedTitleByIdRef.current.has(activeTask.id)) {
+      lastSavedTitleByIdRef.current.set(activeTask.id, activeTask.title);
+    }
+    if (!lastSavedDescriptionByIdRef.current.has(activeTask.id)) {
+      lastSavedDescriptionByIdRef.current.set(activeTask.id, activeTask.description ?? '');
+    }
+  }, [activeTask]);
 
   // Check durable.db for an existing persisted Task description 412 conflict snapshot (#1117)
   useEffect(() => {
@@ -692,15 +705,6 @@ export function TaskDetailPane({
     };
   }, [activeTaskId, stagingStore]);
 
-  // Clear pending title debounce timer on unmount
-  useEffect(() => {
-    return () => {
-      if (titleTimerRef.current) {
-        clearTimeout(titleTimerRef.current);
-      }
-    };
-  }, []);
-
   const reportNotice = useCallback(
     (message: string, isError = false) => {
       setInlineNotice({ message, isError });
@@ -709,16 +713,236 @@ export function TaskDetailPane({
     [onNotice],
   );
 
-  const applyUpdatedTask = useCallback(
-    (updated: TaskResource) => {
-      setLocalTaskOverride((prev) => ({
+  const recordLatestTask = useCallback(
+    (updated: TaskResource, options?: { readonly notifyParent?: boolean }) => {
+      const prevCached = latestTaskByIdRef.current.get(updated.id);
+      const merged: TaskResource = {
         ...updated,
-        subtasks: updated.subtasks ?? (prev?.id === updated.id ? prev.subtasks : undefined),
-      }));
-      onTaskUpdated?.(updated);
+        subtasks: updated.subtasks ?? prevCached?.subtasks,
+      };
+      latestTaskByIdRef.current.set(merged.id, merged);
+      lastSavedTitleByIdRef.current.set(merged.id, merged.title);
+      lastSavedDescriptionByIdRef.current.set(merged.id, merged.description ?? '');
+      setLocalTaskOverride((prev) => {
+        if (!prev || prev.id === merged.id) {
+          return {
+            ...merged,
+            subtasks: merged.subtasks ?? (prev?.id === merged.id ? prev.subtasks : undefined),
+          };
+        }
+        return prev;
+      });
+      if (options?.notifyParent !== false) {
+        onTaskUpdated?.(merged);
+      }
+      return merged;
     },
     [onTaskUpdated],
   );
+
+  /**
+   * Serializes all autosave writes for a task through a single FIFO promise chain
+   * (mirroring web `use-task-dialog-autosave.ts`), always passing the latest
+   * server-updated ETag & Task snapshot to each queued mutation (B1).
+   */
+  const enqueueSerialized = useCallback(
+    <T,>(
+      snapshot: TaskResource,
+      work: (latestTask: TaskResource) => Promise<T>,
+    ): Promise<T> => {
+      const run = saveQueueRef.current.then(async () => {
+        const cached = latestTaskByIdRef.current.get(snapshot.id);
+        const latest =
+          cached && cached.version >= snapshot.version ? cached : snapshot;
+        return work(latest);
+      });
+      saveQueueRef.current = run.then(
+        () => undefined,
+        () => undefined,
+      );
+      return run;
+    },
+    [],
+  );
+
+  const recordPendingDraftEdit = useCallback(
+    (updater: (prev: {
+      title?: string;
+      scalarPatch: TaskScalarPatchFieldsPayload;
+      stageId?: string;
+      tags?: string[];
+      description?: string;
+    }) => void) => {
+      if (!pendingDraftEditsRef.current) {
+        pendingDraftEditsRef.current = { scalarPatch: {} };
+      }
+      updater(pendingDraftEditsRef.current);
+    },
+    [],
+  );
+
+  const flushPendingDraftEditsOnto = useCallback(
+    (created: TaskResource) => {
+      const pending = pendingDraftEditsRef.current;
+      pendingDraftEditsRef.current = null;
+      const latestTypedTitle = titleDraftRef.current.trim();
+      const scalarPatch: TaskScalarPatchFieldsPayload = {
+        ...(pending?.scalarPatch ?? {}),
+        ...(latestTypedTitle && latestTypedTitle !== created.title
+          ? { title: latestTypedTitle }
+          : pending?.title && pending.title !== created.title
+            ? { title: pending.title }
+            : {}),
+      };
+      if (Object.keys(scalarPatch).length > 0) {
+        void enqueueSerialized(created, async (latest) => {
+          const res = await executeTaskScalarPatch({
+            apiClient,
+            queueEngine,
+            stagingStore,
+            isOffline,
+            task: latest,
+            patch: scalarPatch,
+            timezone,
+            queryClient,
+          });
+          if (res.status === 'sent' && res.data) {
+            recordLatestTask(res.data);
+          }
+        });
+      }
+      if (pending?.stageId && pending.stageId !== created.column_id) {
+        const targetStageId = pending.stageId;
+        void enqueueSerialized(created, async (latest) => {
+          const res = await executeTaskMove({
+            apiClient,
+            queueEngine,
+            stagingStore,
+            isOffline,
+            task: latest,
+            columnId: targetStageId,
+            timezone,
+            queryClient,
+          });
+          if (res.status === 'sent' && res.data) {
+            const { cascaded_subtask_ids: _ignored, ...clean } = res.data;
+            recordLatestTask(clean);
+          }
+        });
+      }
+      if (pending?.tags) {
+        const prevSet = new Set(normalizeTagList(created.tags));
+        const nextList = normalizeTagList(pending.tags);
+        const nextSet = new Set(nextList);
+        const add = nextList.filter((t) => !prevSet.has(t));
+        const remove = [...prevSet].filter((t) => !nextSet.has(t));
+        if (add.length > 0 || remove.length > 0) {
+          void enqueueSerialized(created, async (latest) => {
+            const res = await executeTaskListOps({
+              apiClient,
+              queueEngine,
+              stagingStore,
+              isOffline,
+              task: latest,
+              tags: {
+                ...(add.length > 0 ? { add } : {}),
+                ...(remove.length > 0 ? { remove } : {}),
+              },
+              timezone,
+              queryClient,
+            });
+            if (res.status === 'sent' && res.data) {
+              recordLatestTask(res.data);
+            }
+          });
+        }
+      }
+      if (pending?.description !== undefined && pending.description !== created.description) {
+        const nextDesc = pending.description;
+        void enqueueSerialized(created, async (latest) => {
+          const res = await executeTaskDescriptionUpdate({
+            apiClient,
+            queueEngine,
+            stagingStore,
+            isOffline,
+            task: latest,
+            description: nextDesc,
+            baseDescription: latest.description,
+            timezone,
+            queryClient,
+          });
+          if (res.status === 'sent') {
+            recordLatestTask(res.data);
+          }
+        });
+      }
+    },
+    [
+      apiClient,
+      enqueueSerialized,
+      isOffline,
+      queryClient,
+      queueEngine,
+      recordLatestTask,
+      stagingStore,
+      timezone,
+    ],
+  );
+
+  // Materialize a non-empty Quick-Add expanded draft automatically (no Save button!)
+  useEffect(() => {
+    if (!draftState || !isDraftMode || draftMaterializingRef.current) {
+      return;
+    }
+    if (!draftState.title.trim()) {
+      return;
+    }
+    if (!apiClient && !isOffline) {
+      return;
+    }
+    draftMaterializingRef.current = true;
+    void executeTaskCreate({
+      apiClient,
+      queueEngine,
+      stagingStore,
+      isOffline,
+      title: draftState.title.trim(),
+      columnId: draftState.stageId,
+      dueDate: draftState.dueDate,
+      dueTime: draftState.dueTime,
+      tags: draftState.tags,
+      links: draftState.resolvedLinks,
+      waitingOn: draftState.waitingOn,
+      timezone,
+      nowIso: (explicitNow ? explicitNow() : new Date()).toISOString(),
+      queryClient,
+    }).then((outcome) => {
+      if ((outcome.status === 'sent' || outcome.status === 'queued') && outcome.data) {
+        const created = outcome.data;
+        recordLatestTask(created, { notifyParent: false });
+        setDraftState(null);
+        onDraftCreated?.(created);
+        onTaskUpdated?.(created);
+        flushPendingDraftEditsOnto(created);
+      } else {
+        draftMaterializingRef.current = false;
+      }
+    });
+  }, [
+    apiClient,
+    draftState,
+    explicitNow,
+    flushPendingDraftEditsOnto,
+    isDraftMode,
+    isOffline,
+    onDraftCreated,
+    onTaskUpdated,
+    queryClient,
+    queueEngine,
+    recordLatestTask,
+    stagingStore,
+    timezone,
+  ]);
 
   const commitDraftTask = useCallback(
     async (overrideTitle?: string) => {
@@ -743,11 +967,13 @@ export function TaskDetailPane({
         queryClient,
       });
       if ((outcome.status === 'sent' || outcome.status === 'queued') && outcome.data) {
-        setLocalTaskOverride(outcome.data);
+        const created = outcome.data;
+        recordLatestTask(created, { notifyParent: false });
         setDraftState(null);
-        lastSavedTitleRef.current = outcome.data.title;
-        onTaskUpdated?.(outcome.data);
-        return outcome.data;
+        onDraftCreated?.(created);
+        onTaskUpdated?.(created);
+        flushPendingDraftEditsOnto(created);
+        return created;
       }
       draftMaterializingRef.current = false;
       if (outcome.status === 'error') {
@@ -759,18 +985,23 @@ export function TaskDetailPane({
       apiClient,
       draftState,
       explicitNow,
+      flushPendingDraftEditsOnto,
       isOffline,
+      onDraftCreated,
       onTaskUpdated,
       queryClient,
       queueEngine,
+      recordLatestTask,
       reportNotice,
       stagingStore,
       timezone,
     ],
   );
 
+  const applyUpdatedTask = recordLatestTask;
+
   /* ------------------------------------------------------------------------ */
-  /* Autosave Mutation Handlers                                               */
+  /* Autosave Mutation Handlers (all serialized via enqueueSerialized)        */
   /* ------------------------------------------------------------------------ */
 
   const runScalarPatch = useCallback(
@@ -778,44 +1009,51 @@ export function TaskDetailPane({
       patch: TaskScalarPatchFieldsPayload,
       displayLabel?: string,
       optimisticExtra?: Partial<TaskResource>,
+      explicitTarget?: TaskResource,
     ) => {
-      if (!activeTask) return;
-      if (activeTask.id === '__draft__') {
-        setDraftState((prev) =>
-          prev
-            ? {
-                ...prev,
-                ...(patch.title !== undefined ? { title: patch.title } : {}),
-                ...(patch.column_id !== undefined ? { stageId: patch.column_id } : {}),
-                ...(patch.due_date !== undefined
-                  ? { dueDate: patch.due_date || undefined }
-                  : {}),
-                ...(patch.due_time !== undefined
-                  ? { dueTime: patch.due_time || undefined }
-                  : {}),
-              }
-            : prev,
-        );
+      const target = explicitTarget ?? activeTask;
+      if (!target) return;
+      if (target.id === '__draft__') {
+        if (draftMaterializingRef.current) {
+          recordPendingDraftEdit((draft) => {
+            draft.scalarPatch = { ...draft.scalarPatch, ...patch };
+          });
+        } else {
+          setDraftState((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  ...(patch.title !== undefined ? { title: patch.title } : {}),
+                  ...(patch.column_id !== undefined ? { stageId: patch.column_id } : {}),
+                  ...(patch.due_date !== undefined
+                    ? { dueDate: patch.due_date || undefined }
+                    : {}),
+                  ...(patch.due_time !== undefined
+                    ? { dueTime: patch.due_time || undefined }
+                    : {}),
+                }
+              : prev,
+          );
+        }
         return;
       }
-      const res = await executeTaskScalarPatch({
-        apiClient,
-        queueEngine,
-        stagingStore,
-        isOffline,
-        task: activeTask,
-        patch,
-        timezone,
-        displayLabel,
-        queryClient,
-      });
-      if (res.status === 'sent' && res.data) {
-        applyUpdatedTask(res.data);
-      } else if (res.status === 'queued') {
-        setLocalTaskOverride((prev) => {
-          const base = prev ?? activeTask;
-          return {
-            ...base,
+      await enqueueSerialized(target, async (latest) => {
+        const res = await executeTaskScalarPatch({
+          apiClient,
+          queueEngine,
+          stagingStore,
+          isOffline,
+          task: latest,
+          patch,
+          timezone,
+          displayLabel,
+          queryClient,
+        });
+        if (res.status === 'sent' && res.data) {
+          recordLatestTask(res.data);
+        } else if (res.status === 'queued') {
+          const nextLocal: TaskResource = {
+            ...latest,
             ...(patch.title !== undefined ? { title: patch.title } : {}),
             ...(patch.priority !== undefined ? { priority: patch.priority } : {}),
             ...(patch.column_id !== undefined ? { column_id: patch.column_id } : {}),
@@ -878,26 +1116,29 @@ export function TaskDetailPane({
                       ...(typeof patch.follow.show_days_before === 'number'
                         ? { show_days_before: patch.follow.show_days_before }
                         : {}),
-                      ...(base.follow?.target_title
-                        ? { target_title: base.follow.target_title }
+                      ...(latest.follow?.target_title
+                        ? { target_title: latest.follow.target_title }
                         : {}),
                     },
                   }
               : {}),
             ...optimisticExtra,
           };
-        });
-      } else if (res.status === 'error') {
-        reportNotice(res.message, true);
-      }
+          recordLatestTask(nextLocal);
+        } else if (res.status === 'error') {
+          reportNotice(res.message, true);
+        }
+      });
     },
     [
       activeTask,
       apiClient,
-      applyUpdatedTask,
+      enqueueSerialized,
       isOffline,
       queryClient,
       queueEngine,
+      recordLatestTask,
+      recordPendingDraftEdit,
       reportNotice,
       stagingStore,
       timezone,
@@ -905,31 +1146,93 @@ export function TaskDetailPane({
   );
 
   const flushTitleSave = useCallback(
-    async (explicitValue?: string) => {
+    async (explicitValue?: string, explicitTask?: TaskResource) => {
       if (titleTimerRef.current) {
         clearTimeout(titleTimerRef.current);
         titleTimerRef.current = null;
       }
-      if (!activeTask) return;
-      const trimmed = (explicitValue ?? titleDraftRef.current).trim();
-      if (activeTask.id === '__draft__') {
+      const pending = pendingTitleEditRef.current;
+      pendingTitleEditRef.current = null;
+      const target = explicitTask ?? pending?.task ?? activeTask;
+      if (!target) return;
+      const trimmed = (
+        explicitValue ??
+        pending?.title ??
+        titleDraftRef.current
+      ).trim();
+
+      if (target.id === '__draft__') {
+        if (draftMaterializingRef.current) {
+          if (trimmed) {
+            recordPendingDraftEdit((d) => {
+              d.title = trimmed;
+            });
+          }
+          return;
+        }
         if (trimmed) {
           await commitDraftTask(trimmed);
         }
         return;
       }
+
+      const lastSaved =
+        lastSavedTitleByIdRef.current.get(target.id) ?? target.title;
       if (!trimmed) {
-        setTitleDraft(lastSavedTitleRef.current);
+        if (target.id === activeTask?.id) {
+          setTitleDraft(lastSaved);
+        }
         return;
       }
-      if (trimmed === lastSavedTitleRef.current) {
+      if (trimmed === lastSaved) {
         return;
       }
-      lastSavedTitleRef.current = trimmed;
-      await runScalarPatch({ title: trimmed }, `Rename "${trimmed}"`);
+      lastSavedTitleByIdRef.current.set(target.id, trimmed);
+      await runScalarPatch(
+        { title: trimmed },
+        `Rename "${trimmed}"`,
+        undefined,
+        target,
+      );
     },
-    [activeTask, commitDraftTask, runScalarPatch],
+    [activeTask, commitDraftTask, recordPendingDraftEdit, runScalarPatch],
   );
+
+  // Register synchronous flush for host Modal `onRequestClose` (Android Back), task switch, and unmount (S7)
+  const flushTitleSaveRef = useRef(flushTitleSave);
+  useEffect(() => {
+    flushTitleSaveRef.current = flushTitleSave;
+  }, [flushTitleSave]);
+
+  useEffect(() => {
+    const pending = pendingTitleEditRef.current;
+    if (pending && rootTargetId && pending.task.id !== rootTargetId) {
+      void flushTitleSaveRef.current();
+    }
+  }, [rootTargetId]);
+
+  useEffect(() => {
+    if (!onRegisterFlush) return;
+    const trigger = () => {
+      void flushTitleSaveRef.current();
+    };
+    onRegisterFlush(trigger);
+    return () => {
+      onRegisterFlush(null);
+    };
+  }, [onRegisterFlush]);
+
+  useEffect(() => {
+    return () => {
+      if (titleTimerRef.current) {
+        clearTimeout(titleTimerRef.current);
+        titleTimerRef.current = null;
+      }
+      if (pendingTitleEditRef.current) {
+        void flushTitleSaveRef.current();
+      }
+    };
+  }, []);
 
   const handleTitleChange = useCallback(
     (next: string) => {
@@ -937,12 +1240,21 @@ export function TaskDetailPane({
       setTitleDraft(next);
       if (titleTimerRef.current) {
         clearTimeout(titleTimerRef.current);
+        titleTimerRef.current = null;
       }
-      if (activeTask?.id === '__draft__') {
+      if (!activeTask) return;
+      if (activeTask.id === '__draft__') {
+        if (draftMaterializingRef.current) {
+          recordPendingDraftEdit((d) => {
+            d.title = next.trim();
+          });
+        }
         return;
       }
+      const capturedTask = latestTaskByIdRef.current.get(activeTask.id) ?? activeTask;
+      pendingTitleEditRef.current = { task: capturedTask, title: next };
       titleTimerRef.current = setTimeout(() => {
-        void flushTitleSave(next);
+        void flushTitleSave(next, capturedTask);
       }, TITLE_AUTOSAVE_DEBOUNCE_MS);
       if (
         typeof titleTimerRef.current === 'object' &&
@@ -952,63 +1264,68 @@ export function TaskDetailPane({
         (titleTimerRef.current as { unref?: () => void }).unref?.();
       }
     },
-    [activeTask?.id, flushTitleSave],
+    [activeTask, flushTitleSave, recordPendingDraftEdit],
   );
 
   const saveDescription = useCallback(
     async (nextMarkdown: string, ifMatchOverride?: string | null) => {
-      if (!activeTask || activeTask.id === '__draft__') {
-        setDescriptionDraft(nextMarkdown);
-        return;
-      }
+      if (!activeTask) return;
       setDescriptionDraft(nextMarkdown);
-      if (
-        nextMarkdown === lastSavedDescriptionRef.current &&
-        ifMatchOverride === undefined
-      ) {
+      if (activeTask.id === '__draft__') {
+        if (draftMaterializingRef.current) {
+          recordPendingDraftEdit((d) => {
+            d.description = nextMarkdown;
+          });
+        }
         return;
       }
-      const res = await executeTaskDescriptionUpdate({
-        apiClient,
-        queueEngine,
-        stagingStore,
-        isOffline,
-        task: activeTask,
-        description: nextMarkdown,
-        baseDescription: lastSavedDescriptionRef.current,
-        ifMatchOverride,
-        timezone,
-        queryClient,
-      });
-      if (res.status === 'sent') {
-        lastSavedDescriptionRef.current = res.data.description;
-        setDescriptionDraft(res.data.description);
-        applyUpdatedTask(res.data);
-      } else if (res.status === 'queued') {
-        lastSavedDescriptionRef.current = nextMarkdown;
-        setLocalTaskOverride((prev) =>
-          prev ? { ...prev, description: nextMarkdown } : { ...activeTask, description: nextMarkdown },
-        );
-      } else if (res.status === 'conflict') {
-        setActiveConflict({
-          taskId: activeTask.id,
-          localDescription: nextMarkdown,
-          serverDescription: res.serverDescription,
-          serverEtag: res.serverEtag,
-          pendingChangeId: null,
+      const target = activeTask;
+      await enqueueSerialized(target, async (latest) => {
+        const lastSaved =
+          lastSavedDescriptionByIdRef.current.get(latest.id) ?? latest.description ?? '';
+        if (nextMarkdown === lastSaved && ifMatchOverride === undefined) {
+          return;
+        }
+        const res = await executeTaskDescriptionUpdate({
+          apiClient,
+          queueEngine,
+          stagingStore,
+          isOffline,
+          task: latest,
+          description: nextMarkdown,
+          baseDescription: lastSaved,
+          ifMatchOverride,
+          timezone,
+          queryClient,
         });
-        setConflictModalVisible(true);
-      } else if (res.status === 'error') {
-        reportNotice(res.message, true);
-      }
+        if (res.status === 'sent') {
+          recordLatestTask(res.data);
+          setDescriptionDraft(res.data.description);
+        } else if (res.status === 'queued') {
+          recordLatestTask({ ...latest, description: nextMarkdown });
+        } else if (res.status === 'conflict') {
+          setActiveConflict({
+            taskId: latest.id,
+            localDescription: nextMarkdown,
+            serverDescription: res.serverDescription,
+            serverEtag: res.serverEtag,
+            pendingChangeId: null,
+          });
+          setConflictModalVisible(true);
+        } else if (res.status === 'error') {
+          reportNotice(res.message, true);
+        }
+      });
     },
     [
       activeTask,
       apiClient,
-      applyUpdatedTask,
+      enqueueSerialized,
       isOffline,
       queryClient,
       queueEngine,
+      recordLatestTask,
+      recordPendingDraftEdit,
       reportNotice,
       stagingStore,
       timezone,
@@ -1019,88 +1336,111 @@ export function TaskDetailPane({
     async (target: TaskResource) => {
       if (target.id === '__draft__') return;
       void Haptics.selectionAsync().catch(() => undefined);
-      const currentlyDone = isTaskEffectivelyDone(target, today);
-      if (currentlyDone) {
-        const res = await executeTaskUncomplete({
-          apiClient,
-          queueEngine,
-          stagingStore,
-          isOffline,
-          task: target,
-          timezone,
-          queryClient,
-        });
-        if (res.status === 'sent' && res.data) {
-          if (target.id === activeTask?.id) {
-            applyUpdatedTask(res.data);
-          } else if (activeTask && activeTask.subtasks) {
-            setLocalTaskOverride({
-              ...activeTask,
-              subtasks: activeTask.subtasks.map((s) =>
-                s.id === target.id ? res.data! : s,
-              ),
-            });
+      await enqueueSerialized(target, async (latest) => {
+        const currentlyDone = isTaskEffectivelyDone(latest, today);
+        if (currentlyDone) {
+          const res = await executeTaskUncomplete({
+            apiClient,
+            queueEngine,
+            stagingStore,
+            isOffline,
+            task: latest,
+            timezone,
+            queryClient,
+          });
+          if (res.status === 'sent' && res.data) {
+            if (latest.id === activeTask?.id) {
+              applyUpdatedTask(res.data);
+            } else {
+              latestTaskByIdRef.current.set(latest.id, res.data);
+              setLocalTaskOverride((prev) => {
+                const base = prev ?? activeTask;
+                if (!base?.subtasks) return prev;
+                return {
+                  ...base,
+                  subtasks: base.subtasks.map((s) =>
+                    s.id === latest.id ? res.data! : s,
+                  ),
+                };
+              });
+            }
+          } else if (res.status === 'queued') {
+            const nextSub: TaskResource = { ...latest, completed_at: undefined };
+            if (latest.id === activeTask?.id) {
+              applyUpdatedTask(nextSub);
+            } else {
+              latestTaskByIdRef.current.set(latest.id, nextSub);
+              setLocalTaskOverride((prev) => {
+                const base = prev ?? activeTask;
+                if (!base?.subtasks) return prev;
+                return {
+                  ...base,
+                  subtasks: base.subtasks.map((s) =>
+                    s.id === latest.id ? nextSub : s,
+                  ),
+                };
+              });
+            }
+          } else if (res.status === 'error') {
+            reportNotice(res.message, true);
           }
-        } else if (res.status === 'queued') {
-          const nextSub: TaskResource = { ...target, completed_at: undefined };
-          if (target.id === activeTask?.id) {
-            setLocalTaskOverride(nextSub);
-          } else if (activeTask && activeTask.subtasks) {
-            setLocalTaskOverride({
-              ...activeTask,
-              subtasks: activeTask.subtasks.map((s) =>
-                s.id === target.id ? nextSub : s,
-              ),
-            });
+        } else {
+          const nowIso = (explicitNow ? explicitNow() : new Date()).toISOString();
+          const res = await executeTaskComplete({
+            apiClient,
+            queueEngine,
+            stagingStore,
+            isOffline,
+            task: latest,
+            timezone,
+            nowIso,
+            queryClient,
+          });
+          if (res.status === 'sent' && res.data) {
+            const { cascaded_subtask_ids: _ignored, ...clean } = res.data;
+            if (latest.id === activeTask?.id) {
+              applyUpdatedTask(clean);
+            } else {
+              latestTaskByIdRef.current.set(latest.id, clean);
+              setLocalTaskOverride((prev) => {
+                const base = prev ?? activeTask;
+                if (!base?.subtasks) return prev;
+                return {
+                  ...base,
+                  subtasks: base.subtasks.map((s) =>
+                    s.id === latest.id ? clean : s,
+                  ),
+                };
+              });
+            }
+          } else if (res.status === 'queued') {
+            const nextSub: TaskResource = { ...latest, completed_at: nowIso };
+            if (latest.id === activeTask?.id) {
+              applyUpdatedTask(nextSub);
+            } else {
+              latestTaskByIdRef.current.set(latest.id, nextSub);
+              setLocalTaskOverride((prev) => {
+                const base = prev ?? activeTask;
+                if (!base?.subtasks) return prev;
+                return {
+                  ...base,
+                  subtasks: base.subtasks.map((s) =>
+                    s.id === latest.id ? nextSub : s,
+                  ),
+                };
+              });
+            }
+          } else if (res.status === 'error') {
+            reportNotice(res.message, true);
           }
-        } else if (res.status === 'error') {
-          reportNotice(res.message, true);
         }
-      } else {
-        const nowIso = (explicitNow ? explicitNow() : new Date()).toISOString();
-        const res = await executeTaskComplete({
-          apiClient,
-          queueEngine,
-          stagingStore,
-          isOffline,
-          task: target,
-          timezone,
-          nowIso,
-          queryClient,
-        });
-        if (res.status === 'sent' && res.data) {
-          const { cascaded_subtask_ids: _ignored, ...clean } = res.data;
-          if (target.id === activeTask?.id) {
-            applyUpdatedTask(clean);
-          } else if (activeTask && activeTask.subtasks) {
-            setLocalTaskOverride({
-              ...activeTask,
-              subtasks: activeTask.subtasks.map((s) =>
-                s.id === target.id ? clean : s,
-              ),
-            });
-          }
-        } else if (res.status === 'queued') {
-          const nextSub: TaskResource = { ...target, completed_at: nowIso };
-          if (target.id === activeTask?.id) {
-            setLocalTaskOverride(nextSub);
-          } else if (activeTask && activeTask.subtasks) {
-            setLocalTaskOverride({
-              ...activeTask,
-              subtasks: activeTask.subtasks.map((s) =>
-                s.id === target.id ? nextSub : s,
-              ),
-            });
-          }
-        } else if (res.status === 'error') {
-          reportNotice(res.message, true);
-        }
-      }
+      });
     },
     [
       activeTask,
       apiClient,
       applyUpdatedTask,
+      enqueueSerialized,
       explicitNow,
       isOffline,
       queryClient,
@@ -1118,47 +1458,58 @@ export function TaskDetailPane({
         return;
       }
       if (activeTask.id === '__draft__') {
-        setDraftState((prev) => (prev ? { ...prev, stageId: stage.id } : prev));
+        if (draftMaterializingRef.current) {
+          recordPendingDraftEdit((d) => {
+            d.stageId = stage.id;
+          });
+        } else {
+          setDraftState((prev) => (prev ? { ...prev, stageId: stage.id } : prev));
+        }
         return;
       }
       void Haptics.selectionAsync().catch(() => undefined);
-      const currentStage = stages.find((s) => s.id === activeTask.column_id);
-      const res = await executeTaskMove({
-        apiClient,
-        queueEngine,
-        stagingStore,
-        isOffline,
-        task: activeTask,
-        columnId: stage.id,
-        movesIntoDone: stage.role === 'done',
-        movesOutOfDone: currentStage?.role === 'done' && stage.role !== 'done',
-        timezone,
-        nowIso: (explicitNow ? explicitNow() : new Date()).toISOString(),
-        queryClient,
-      });
-      if (res.status === 'sent' && res.data) {
-        const { cascaded_subtask_ids: _ignored, ...clean } = res.data;
-        applyUpdatedTask(clean);
-      } else if (res.status === 'queued') {
-        setLocalTaskOverride({
-          ...activeTask,
-          column_id: stage.id,
-          ...(stage.role === 'done' && !activeTask.completed_at
-            ? { completed_at: (explicitNow ? explicitNow() : new Date()).toISOString() }
-            : {}),
+      await enqueueSerialized(activeTask, async (latest) => {
+        if (stage.id === latest.column_id) return;
+        const currentStage = stages.find((s) => s.id === latest.column_id);
+        const res = await executeTaskMove({
+          apiClient,
+          queueEngine,
+          stagingStore,
+          isOffline,
+          task: latest,
+          columnId: stage.id,
+          movesIntoDone: stage.role === 'done',
+          movesOutOfDone: currentStage?.role === 'done' && stage.role !== 'done',
+          timezone,
+          nowIso: (explicitNow ? explicitNow() : new Date()).toISOString(),
+          queryClient,
         });
-      } else if (res.status === 'error') {
-        reportNotice(res.message, true);
-      }
+        if (res.status === 'sent' && res.data) {
+          const { cascaded_subtask_ids: _ignored, ...clean } = res.data;
+          applyUpdatedTask(clean);
+        } else if (res.status === 'queued') {
+          applyUpdatedTask({
+            ...latest,
+            column_id: stage.id,
+            ...(stage.role === 'done' && !latest.completed_at
+              ? { completed_at: (explicitNow ? explicitNow() : new Date()).toISOString() }
+              : {}),
+          });
+        } else if (res.status === 'error') {
+          reportNotice(res.message, true);
+        }
+      });
     },
     [
       activeTask,
       apiClient,
       applyUpdatedTask,
+      enqueueSerialized,
       explicitNow,
       isOffline,
       queryClient,
       queueEngine,
+      recordPendingDraftEdit,
       reportNotice,
       stages,
       stagingStore,
@@ -1171,44 +1522,54 @@ export function TaskDetailPane({
       if (!activeTask) return;
       const normalizedNext = normalizeTagList(nextTags);
       if (activeTask.id === '__draft__') {
-        setDraftState((prev) => (prev ? { ...prev, tags: normalizedNext } : prev));
+        if (draftMaterializingRef.current) {
+          recordPendingDraftEdit((d) => {
+            d.tags = normalizedNext;
+          });
+        } else {
+          setDraftState((prev) => (prev ? { ...prev, tags: normalizedNext } : prev));
+        }
         return;
       }
-      const prevSet = new Set(normalizeTagList(activeTask.tags));
-      const nextSet = new Set(normalizedNext);
-      const add = normalizedNext.filter((t) => !prevSet.has(t));
-      const remove = [...prevSet].filter((t) => !nextSet.has(t));
-      if (add.length === 0 && remove.length === 0) return;
+      await enqueueSerialized(activeTask, async (latest) => {
+        const prevSet = new Set(normalizeTagList(latest.tags));
+        const nextSet = new Set(normalizedNext);
+        const add = normalizedNext.filter((t) => !prevSet.has(t));
+        const remove = [...prevSet].filter((t) => !nextSet.has(t));
+        if (add.length === 0 && remove.length === 0) return;
 
-      const res = await executeTaskListOps({
-        apiClient,
-        queueEngine,
-        stagingStore,
-        isOffline,
-        task: activeTask,
-        tags: {
-          ...(add.length > 0 ? { add } : {}),
-          ...(remove.length > 0 ? { remove } : {}),
-        },
-        timezone,
-        displayLabel: `Update tags on "${activeTask.title}"`,
-        queryClient,
+        const res = await executeTaskListOps({
+          apiClient,
+          queueEngine,
+          stagingStore,
+          isOffline,
+          task: latest,
+          tags: {
+            ...(add.length > 0 ? { add } : {}),
+            ...(remove.length > 0 ? { remove } : {}),
+          },
+          timezone,
+          displayLabel: `Update tags on "${latest.title}"`,
+          queryClient,
+        });
+        if (res.status === 'sent' && res.data) {
+          applyUpdatedTask(res.data);
+        } else if (res.status === 'queued') {
+          applyUpdatedTask({ ...latest, tags: normalizedNext });
+        } else if (res.status === 'error') {
+          reportNotice(res.message, true);
+        }
       });
-      if (res.status === 'sent' && res.data) {
-        applyUpdatedTask(res.data);
-      } else if (res.status === 'queued') {
-        setLocalTaskOverride({ ...activeTask, tags: normalizedNext });
-      } else if (res.status === 'error') {
-        reportNotice(res.message, true);
-      }
     },
     [
       activeTask,
       apiClient,
       applyUpdatedTask,
+      enqueueSerialized,
       isOffline,
       queryClient,
       queueEngine,
+      recordPendingDraftEdit,
       reportNotice,
       stagingStore,
       timezone,
@@ -1223,47 +1584,50 @@ export function TaskDetailPane({
       if (!activeTask || activeTask.id === '__draft__') return null;
       const key = `${item.kind}:${item.kind === 'tag' ? (item.target_id ?? '').toLowerCase() : (item.target_id ?? item.label ?? '')}`;
       const metaMap = optimisticMeta ? new Map([[key, optimisticMeta]]) : undefined;
-      const res = await executeTaskListOps({
-        apiClient,
-        queueEngine,
-        stagingStore,
-        isOffline,
-        task: activeTask,
-        waitingOn: { add: [item] },
-        optimisticWaitingMeta: metaMap,
-        timezone,
-        displayLabel: `Update Waiting On for "${activeTask.title}"`,
-        queryClient,
-      });
-      if (res.status === 'sent' && res.data) {
-        applyUpdatedTask(res.data);
-        return null;
-      }
-      if (res.status === 'queued') {
-        const added: TaskWaitingOnResource = {
-          kind: item.kind,
-          target_id: item.target_id ?? item.label ?? '',
-          label: optimisticMeta?.label ?? item.label ?? item.target_id ?? '',
-          status: 'live',
-          ...(optimisticMeta?.task_ref ? { task_ref: optimisticMeta.task_ref } : {}),
-        };
-        setLocalTaskOverride({
-          ...activeTask,
-          is_blocked: true,
-          waiting_on: [...(activeTask.waiting_on ?? []), added],
+      return enqueueSerialized(activeTask, async (latest) => {
+        const res = await executeTaskListOps({
+          apiClient,
+          queueEngine,
+          stagingStore,
+          isOffline,
+          task: latest,
+          waitingOn: { add: [item] },
+          optimisticWaitingMeta: metaMap,
+          timezone,
+          displayLabel: `Update Waiting On for "${latest.title}"`,
+          queryClient,
         });
+        if (res.status === 'sent' && res.data) {
+          applyUpdatedTask(res.data);
+          return null;
+        }
+        if (res.status === 'queued') {
+          const added: TaskWaitingOnResource = {
+            kind: item.kind,
+            target_id: item.target_id ?? item.label ?? '',
+            label: optimisticMeta?.label ?? item.label ?? item.target_id ?? '',
+            status: 'live',
+            ...(optimisticMeta?.task_ref ? { task_ref: optimisticMeta.task_ref } : {}),
+          };
+          applyUpdatedTask({
+            ...latest,
+            is_blocked: true,
+            waiting_on: [...(latest.waiting_on ?? []), added],
+          });
+          return null;
+        }
+        if (res.status === 'error') {
+          reportNotice(res.message, true);
+          return res.message;
+        }
         return null;
-      }
-      if (res.status === 'error') {
-        reportNotice(res.message, true);
-        return res.message;
-      }
-      return null;
+      });
     },
     [
       activeTask,
       apiClient,
       applyUpdatedTask,
+      enqueueSerialized,
       isOffline,
       queryClient,
       queueEngine,
@@ -1276,42 +1640,45 @@ export function TaskDetailPane({
   const handleRemoveWaitingOn = useCallback(
     async (existing: TaskWaitingOnResource) => {
       if (!activeTask || activeTask.id === '__draft__') return;
-      const res = await executeTaskListOps({
-        apiClient,
-        queueEngine,
-        stagingStore,
-        isOffline,
-        task: activeTask,
-        waitingOn: {
-          remove: [
-            existing.kind === 'text'
-              ? { kind: 'text', target_id: existing.target_id, label: existing.label }
-              : { kind: existing.kind, target_id: existing.target_id },
-          ],
-        },
-        timezone,
-        displayLabel: `Remove blocker on "${activeTask.title}"`,
-        queryClient,
-      });
-      if (res.status === 'sent' && res.data) {
-        applyUpdatedTask(res.data);
-      } else if (res.status === 'queued') {
-        const nextList = (activeTask.waiting_on ?? []).filter(
-          (w) => !(w.kind === existing.kind && w.target_id === existing.target_id),
-        );
-        setLocalTaskOverride({
-          ...activeTask,
-          is_blocked: nextList.length > 0,
-          waiting_on: nextList,
+      await enqueueSerialized(activeTask, async (latest) => {
+        const res = await executeTaskListOps({
+          apiClient,
+          queueEngine,
+          stagingStore,
+          isOffline,
+          task: latest,
+          waitingOn: {
+            remove: [
+              existing.kind === 'text'
+                ? { kind: 'text', target_id: existing.target_id, label: existing.label }
+                : { kind: existing.kind, target_id: existing.target_id },
+            ],
+          },
+          timezone,
+          displayLabel: `Remove blocker on "${latest.title}"`,
+          queryClient,
         });
-      } else if (res.status === 'error') {
-        reportNotice(res.message, true);
-      }
+        if (res.status === 'sent' && res.data) {
+          applyUpdatedTask(res.data);
+        } else if (res.status === 'queued') {
+          const nextList = (latest.waiting_on ?? []).filter(
+            (w) => !(w.kind === existing.kind && w.target_id === existing.target_id),
+          );
+          applyUpdatedTask({
+            ...latest,
+            is_blocked: nextList.length > 0,
+            waiting_on: nextList,
+          });
+        } else if (res.status === 'error') {
+          reportNotice(res.message, true);
+        }
+      });
     },
     [
       activeTask,
       apiClient,
       applyUpdatedTask,
+      enqueueSerialized,
       isOffline,
       queryClient,
       queueEngine,
@@ -1324,20 +1691,30 @@ export function TaskDetailPane({
   const handleDismissDeletedBlocker = useCallback(
     async (targetId: string) => {
       if (!activeTask || activeTask.id === '__draft__') return;
-      const res = await executeTaskDismissDeletedBlocker({
-        apiClient,
-        isOffline,
-        task: activeTask,
-        targetId,
-        queryClient,
+      await enqueueSerialized(activeTask, async (latest) => {
+        const res = await executeTaskDismissDeletedBlocker({
+          apiClient,
+          isOffline,
+          task: latest,
+          targetId,
+          queryClient,
+        });
+        if (res.status === 'sent' && res.data) {
+          applyUpdatedTask(res.data);
+        } else if (res.status === 'offline_blocked' || res.status === 'error') {
+          reportNotice(res.message, true);
+        }
       });
-      if (res.status === 'sent' && res.data) {
-        applyUpdatedTask(res.data);
-      } else if (res.status === 'offline_blocked' || res.status === 'error') {
-        reportNotice(res.message, true);
-      }
     },
-    [activeTask, apiClient, applyUpdatedTask, isOffline, queryClient, reportNotice],
+    [
+      activeTask,
+      apiClient,
+      applyUpdatedTask,
+      enqueueSerialized,
+      isOffline,
+      queryClient,
+      reportNotice,
+    ],
   );
 
   const handleAddLink = useCallback(
@@ -1348,40 +1725,43 @@ export function TaskDetailPane({
       if (!activeTask || activeTask.id === '__draft__') return;
       const key = `${link.kind}:${link.target_id}`;
       const metaMap = optimisticMeta ? new Map([[key, optimisticMeta]]) : undefined;
-      const res = await executeTaskListOps({
-        apiClient,
-        queueEngine,
-        stagingStore,
-        isOffline,
-        task: activeTask,
-        links: { add: [link] },
-        optimisticLinkMeta: metaMap,
-        timezone,
-        displayLabel: `Add link to "${activeTask.title}"`,
-        queryClient,
-      });
-      if (res.status === 'sent' && res.data) {
-        applyUpdatedTask(res.data);
-      } else if (res.status === 'queued') {
-        const added: TaskLinkResource = {
-          kind: link.kind,
-          target_id: link.target_id,
-          title: optimisticMeta?.title ?? link.target_id,
-          status: 'live',
-          ...(optimisticMeta?.task_ref ? { task_ref: optimisticMeta.task_ref } : {}),
-        };
-        setLocalTaskOverride({
-          ...activeTask,
-          links: [...(activeTask.links ?? []), added],
+      await enqueueSerialized(activeTask, async (latest) => {
+        const res = await executeTaskListOps({
+          apiClient,
+          queueEngine,
+          stagingStore,
+          isOffline,
+          task: latest,
+          links: { add: [link] },
+          optimisticLinkMeta: metaMap,
+          timezone,
+          displayLabel: `Add link to "${latest.title}"`,
+          queryClient,
         });
-      } else if (res.status === 'error') {
-        reportNotice(res.message, true);
-      }
+        if (res.status === 'sent' && res.data) {
+          applyUpdatedTask(res.data);
+        } else if (res.status === 'queued') {
+          const added: TaskLinkResource = {
+            kind: link.kind,
+            target_id: link.target_id,
+            title: optimisticMeta?.title ?? link.target_id,
+            status: 'live',
+            ...(optimisticMeta?.task_ref ? { task_ref: optimisticMeta.task_ref } : {}),
+          };
+          applyUpdatedTask({
+            ...latest,
+            links: [...(latest.links ?? []), added],
+          });
+        } else if (res.status === 'error') {
+          reportNotice(res.message, true);
+        }
+      });
     },
     [
       activeTask,
       apiClient,
       applyUpdatedTask,
+      enqueueSerialized,
       isOffline,
       queryClient,
       queueEngine,
@@ -1394,34 +1774,37 @@ export function TaskDetailPane({
   const handleRemoveLink = useCallback(
     async (link: TaskLinkResource) => {
       if (!activeTask || activeTask.id === '__draft__') return;
-      const res = await executeTaskListOps({
-        apiClient,
-        queueEngine,
-        stagingStore,
-        isOffline,
-        task: activeTask,
-        links: { remove: [{ kind: link.kind, target_id: link.target_id }] },
-        timezone,
-        displayLabel: `Remove link from "${activeTask.title}"`,
-        queryClient,
-      });
-      if (res.status === 'sent' && res.data) {
-        applyUpdatedTask(res.data);
-      } else if (res.status === 'queued') {
-        setLocalTaskOverride({
-          ...activeTask,
-          links: (activeTask.links ?? []).filter(
-            (l) => !(l.kind === link.kind && l.target_id === link.target_id),
-          ),
+      await enqueueSerialized(activeTask, async (latest) => {
+        const res = await executeTaskListOps({
+          apiClient,
+          queueEngine,
+          stagingStore,
+          isOffline,
+          task: latest,
+          links: { remove: [{ kind: link.kind, target_id: link.target_id }] },
+          timezone,
+          displayLabel: `Remove link from "${latest.title}"`,
+          queryClient,
         });
-      } else if (res.status === 'error') {
-        reportNotice(res.message, true);
-      }
+        if (res.status === 'sent' && res.data) {
+          applyUpdatedTask(res.data);
+        } else if (res.status === 'queued') {
+          applyUpdatedTask({
+            ...latest,
+            links: (latest.links ?? []).filter(
+              (l) => !(l.kind === link.kind && l.target_id === link.target_id),
+            ),
+          });
+        } else if (res.status === 'error') {
+          reportNotice(res.message, true);
+        }
+      });
     },
     [
       activeTask,
       apiClient,
       applyUpdatedTask,
+      enqueueSerialized,
       isOffline,
       queryClient,
       queueEngine,
@@ -1552,24 +1935,26 @@ export function TaskDetailPane({
     if (!activeTask || !activeTask.has_recurrence) return;
     setBusyFlag(true);
     try {
-      const res = await executeTaskStopRepeating({
-        apiClient,
-        queueEngine,
-        stagingStore,
-        isOffline,
-        task: activeTask,
-        timezone,
-        queryClient,
+      await enqueueSerialized(activeTask, async (latest) => {
+        const res = await executeTaskStopRepeating({
+          apiClient,
+          queueEngine,
+          stagingStore,
+          isOffline,
+          task: latest,
+          timezone,
+          queryClient,
+        });
+        if (res.status === 'sent' && res.data) {
+          applyUpdatedTask(res.data);
+          reportNotice(`Stopped repeating ${res.data.ref}`);
+        } else if (res.status === 'queued') {
+          applyUpdatedTask({ ...latest, has_recurrence: false, recurrence: undefined });
+          reportNotice('Queued stop repeating');
+        } else if (res.status === 'error') {
+          reportNotice(res.message, true);
+        }
       });
-      if (res.status === 'sent' && res.data) {
-        applyUpdatedTask(res.data);
-        reportNotice(`Stopped repeating ${res.data.ref}`);
-      } else if (res.status === 'queued') {
-        setLocalTaskOverride({ ...activeTask, has_recurrence: false, recurrence: undefined });
-        reportNotice('Queued stop repeating');
-      } else if (res.status === 'error') {
-        reportNotice(res.message, true);
-      }
     } finally {
       setBusyFlag(false);
     }
@@ -1577,6 +1962,7 @@ export function TaskDetailPane({
     activeTask,
     apiClient,
     applyUpdatedTask,
+    enqueueSerialized,
     isOffline,
     queryClient,
     queueEngine,
@@ -1589,19 +1975,21 @@ export function TaskDetailPane({
     if (!activeTask || !activeTask.follow_event_deleted) return;
     setBusyFlag(true);
     try {
-      const res = await executeTaskKeepAfterEventDeleted({
-        apiClient,
-        isOffline,
-        task: activeTask,
-        timezone,
-        queryClient,
+      await enqueueSerialized(activeTask, async (latest) => {
+        const res = await executeTaskKeepAfterEventDeleted({
+          apiClient,
+          isOffline,
+          task: latest,
+          timezone,
+          queryClient,
+        });
+        if (res.status === 'sent' && res.data) {
+          applyUpdatedTask(res.data);
+          reportNotice(`Kept ${res.data.ref}`);
+        } else if (res.status === 'offline_blocked' || res.status === 'error') {
+          reportNotice(res.message, true);
+        }
       });
-      if (res.status === 'sent' && res.data) {
-        applyUpdatedTask(res.data);
-        reportNotice(`Kept ${res.data.ref}`);
-      } else if (res.status === 'offline_blocked' || res.status === 'error') {
-        reportNotice(res.message, true);
-      }
     } finally {
       setBusyFlag(false);
     }
@@ -1609,6 +1997,7 @@ export function TaskDetailPane({
     activeTask,
     apiClient,
     applyUpdatedTask,
+    enqueueSerialized,
     isOffline,
     queryClient,
     reportNotice,
@@ -1619,24 +2008,26 @@ export function TaskDetailPane({
     if (!activeTask) return;
     setBusyFlag(true);
     try {
-      const res = await executeTaskShowNow({
-        apiClient,
-        queueEngine,
-        stagingStore,
-        isOffline,
-        task: activeTask,
-        timezone,
-        queryClient,
+      await enqueueSerialized(activeTask, async (latest) => {
+        const res = await executeTaskShowNow({
+          apiClient,
+          queueEngine,
+          stagingStore,
+          isOffline,
+          task: latest,
+          timezone,
+          queryClient,
+        });
+        if (res.status === 'sent' && res.data) {
+          applyUpdatedTask(res.data);
+          reportNotice(`Moved ${res.data.ref} to Board`);
+        } else if (res.status === 'queued') {
+          applyUpdatedTask({ ...latest, start_date: undefined });
+          reportNotice(`Queued show now · ${latest.title}`);
+        } else if (res.status === 'offline_blocked' || res.status === 'error') {
+          reportNotice(res.message, true);
+        }
       });
-      if (res.status === 'sent' && res.data) {
-        applyUpdatedTask(res.data);
-        reportNotice(`Moved ${res.data.ref} to Board`);
-      } else if (res.status === 'queued') {
-        setLocalTaskOverride({ ...activeTask, start_date: undefined });
-        reportNotice(`Queued show now · ${activeTask.title}`);
-      } else if (res.status === 'offline_blocked' || res.status === 'error') {
-        reportNotice(res.message, true);
-      }
     } finally {
       setBusyFlag(false);
     }
@@ -1644,6 +2035,7 @@ export function TaskDetailPane({
     activeTask,
     apiClient,
     applyUpdatedTask,
+    enqueueSerialized,
     isOffline,
     queryClient,
     queueEngine,
@@ -1657,35 +2049,38 @@ export function TaskDetailPane({
       if (!activeTask || activeTask.id === '__draft__') return;
       setSnoozeModalOpen(false);
       setCustomSnoozeOpen(false);
-      const res = await executeTaskSnooze({
-        apiClient,
-        queueEngine,
-        stagingStore,
-        isOffline,
-        task: activeTask,
-        dueDate,
-        dueTime,
-        timezone,
-        queryClient,
-      });
-      if (res.status === 'sent' && res.data) {
-        applyUpdatedTask(res.data);
-        reportNotice(`Snoozed · ${res.data.title}`);
-      } else if (res.status === 'queued') {
-        setLocalTaskOverride({
-          ...activeTask,
-          due_date: dueDate,
-          ...(dueTime !== undefined ? { due_time: dueTime || undefined } : {}),
+      await enqueueSerialized(activeTask, async (latest) => {
+        const res = await executeTaskSnooze({
+          apiClient,
+          queueEngine,
+          stagingStore,
+          isOffline,
+          task: latest,
+          dueDate,
+          dueTime,
+          timezone,
+          queryClient,
         });
-        reportNotice(`Queued snooze · ${activeTask.title}`);
-      } else if (res.status === 'error') {
-        reportNotice(res.message, true);
-      }
+        if (res.status === 'sent' && res.data) {
+          applyUpdatedTask(res.data);
+          reportNotice(`Snoozed · ${res.data.title}`);
+        } else if (res.status === 'queued') {
+          applyUpdatedTask({
+            ...latest,
+            due_date: dueDate,
+            ...(dueTime !== undefined ? { due_time: dueTime || undefined } : {}),
+          });
+          reportNotice(`Queued snooze · ${latest.title}`);
+        } else if (res.status === 'error') {
+          reportNotice(res.message, true);
+        }
+      });
     },
     [
       activeTask,
       apiClient,
       applyUpdatedTask,
+      enqueueSerialized,
       isOffline,
       queryClient,
       queueEngine,
@@ -1820,6 +2215,37 @@ export function TaskDetailPane({
     void flushTitleSave();
     onClose?.();
   }, [flushTitleSave, onClose]);
+
+  const openMarkdownEditor = useCallback(() => {
+    liveEditorMarkdownRef.current = descriptionDraft;
+    setMarkdownEditorRevision((r) => r + 1);
+    setMarkdownEditorOpen(true);
+  }, [descriptionDraft]);
+
+  /**
+   * Autosaves any edited Markdown whenever the full-screen editor exits via
+   * Done, Close (X), Android Back (`onRequestClose`), or `[[` link taps (B2).
+   */
+  const closeMarkdownEditorAndSave = useCallback(
+    async (explicitMarkdown?: string, afterClose?: () => void) => {
+      let finalMarkdown = explicitMarkdown;
+      if (finalMarkdown === undefined) {
+        try {
+          finalMarkdown =
+            (await markdownSheetRef.current?.flushMarkdown()) ??
+            liveEditorMarkdownRef.current;
+        } catch {
+          finalMarkdown = liveEditorMarkdownRef.current;
+        }
+      }
+      setMarkdownEditorOpen(false);
+      if (finalMarkdown !== undefined) {
+        await saveDescription(finalMarkdown);
+      }
+      afterClose?.();
+    },
+    [saveDescription],
+  );
 
   // Autocomplete suggestions for full-screen MarkdownEditorSheet
   const autocompleteSuggestions = useMemo<MarkdownAutocompleteSuggestions>(
@@ -2040,7 +2466,7 @@ export function TaskDetailPane({
               borderRadius: 0,
             };
 
-  const applyTopInset = presentation === 'sheet' && layout.isPhone;
+  const applyPhoneSafeArea = presentation === 'sheet' && layout.isPhone;
 
   return (
     <KeyboardAvoidingView
@@ -2052,6 +2478,10 @@ export function TaskDetailPane({
         style={[
           styles.root,
           containerSurfaceStyle,
+          applyPhoneSafeArea && {
+            paddingLeft: insets.left,
+            paddingRight: insets.right,
+          },
           presentation === 'panel' && {
             borderLeftWidth: effectiveSurface === 'inset' ? 0 : 1,
             borderWidth: effectiveSurface === 'inset' ? 1 : 0,
@@ -2073,7 +2503,7 @@ export function TaskDetailPane({
                 effectiveSurface === 'flat'
                   ? colors.borderStrong
                   : colors.borderHairline,
-              paddingTop: applyTopInset
+              paddingTop: applyPhoneSafeArea
                 ? Math.max(spacing.sm, insets.top)
                 : spacing.sm,
               paddingHorizontal: activeMetrics.contentPaddingHorizontal,
@@ -2342,10 +2772,7 @@ export function TaskDetailPane({
                 {!readOnlyFields && !isDraftMode ? (
                   <Pressable
                     testID="task-detail-description-edit"
-                    onPress={() => {
-                      setMarkdownEditorRevision((r) => r + 1);
-                      setMarkdownEditorOpen(true);
-                    }}
+                    onPress={openMarkdownEditor}
                     accessibilityRole="button"
                     accessibilityLabel="Edit Markdown description"
                     style={({ pressed }) => [
@@ -2377,12 +2804,7 @@ export function TaskDetailPane({
                 onPressNoteLink={onOpenNoteLink}
                 onPressTag={onPressTag}
                 onPressBody={
-                  !readOnlyFields && !isDraftMode
-                    ? () => {
-                        setMarkdownEditorRevision((r) => r + 1);
-                        setMarkdownEditorOpen(true);
-                      }
-                    : undefined
+                  !readOnlyFields && !isDraftMode ? openMarkdownEditor : undefined
                 }
               />
             </View>,
@@ -3345,10 +3767,11 @@ export function TaskDetailPane({
           visible={markdownEditorOpen}
           animationType="fade"
           supportedOrientations={MODAL_SUPPORTED_ORIENTATIONS}
-          onRequestClose={() => setMarkdownEditorOpen(false)}
+          onRequestClose={() => void closeMarkdownEditorAndSave()}
         >
           {markdownEditorOpen ? (
             <MarkdownEditorSheet
+              ref={markdownSheetRef}
               testID="task-detail-markdown-editor-sheet"
               visible={markdownEditorOpen}
               docKey={`${activeTask.id}:${markdownEditorRevision}`}
@@ -3358,19 +3781,21 @@ export function TaskDetailPane({
               placeholder="Add description in Markdown…"
               surface="task"
               autocompleteSuggestions={autocompleteSuggestions}
-              onDone={(markdown) => {
-                setMarkdownEditorOpen(false);
-                void saveDescription(markdown);
+              onChangeMarkdown={(doc) => {
+                liveEditorMarkdownRef.current = doc;
               }}
-              onClose={() => setMarkdownEditorOpen(false)}
-              onOpenTask={(ref) => {
-                setMarkdownEditorOpen(false);
-                handleNavigateToTask(ref);
-              }}
-              onOpenNote={(id) => {
-                setMarkdownEditorOpen(false);
-                onOpenNoteLink?.(id);
-              }}
+              onDone={(markdown) => void closeMarkdownEditorAndSave(markdown)}
+              onClose={() => void closeMarkdownEditorAndSave()}
+              onOpenTask={(ref) =>
+                void closeMarkdownEditorAndSave(undefined, () =>
+                  handleNavigateToTask(ref),
+                )
+              }
+              onOpenNote={(id) =>
+                void closeMarkdownEditorAndSave(undefined, () =>
+                  onOpenNoteLink?.(id),
+                )
+              }
               onFilterTag={onPressTag}
             />
           ) : null}
@@ -3392,15 +3817,12 @@ export function TaskDetailPane({
           onReloadLatest={async ({ serverDescription, serverEtag }) => {
             setConflictModalVisible(false);
             setActiveConflict(null);
-            lastSavedDescriptionRef.current = serverDescription;
+            lastSavedDescriptionByIdRef.current.set(activeTask.id, serverDescription);
             setDescriptionDraft(serverDescription);
-            setLocalTaskOverride((prev) => {
-              const base = prev ?? activeTask;
-              return {
-                ...base,
-                description: serverDescription,
-                ...(serverEtag ? { etag: serverEtag } : {}),
-              };
+            recordLatestTask({
+              ...activeTask,
+              description: serverDescription,
+              ...(serverEtag ? { etag: serverEtag } : {}),
             });
             if (!isOffline && apiClient) {
               try {
@@ -3409,9 +3831,8 @@ export function TaskDetailPane({
                   timezone,
                   cacheStore,
                 });
-                lastSavedDescriptionRef.current = fresh.description;
                 setDescriptionDraft(fresh.description);
-                applyUpdatedTask(fresh);
+                recordLatestTask(fresh);
                 queryClient.setQueryData(TASKS_QUERY_KEYS.detail(activeTask.id), fresh);
               } catch {
                 // Keep snapshot serverDescription applied above
@@ -3422,20 +3843,16 @@ export function TaskDetailPane({
             const wasPendingDurable = Boolean(activeConflict?.pendingChangeId);
             setConflictModalVisible(false);
             setActiveConflict(null);
-            lastSavedDescriptionRef.current = description;
             setDescriptionDraft(description);
             if (!wasPendingDurable) {
               await saveDescription(description, serverEtag);
             } else {
-              setLocalTaskOverride((prev) =>
-                prev
-                  ? {
-                      ...prev,
-                      description,
-                      ...(serverEtag ? { etag: serverEtag } : {}),
-                    }
-                  : prev,
-              );
+              lastSavedDescriptionByIdRef.current.set(activeTask.id, description);
+              recordLatestTask({
+                ...activeTask,
+                description,
+                ...(serverEtag ? { etag: serverEtag } : {}),
+              });
             }
           }}
           onClose={() => setConflictModalVisible(false)}

@@ -360,7 +360,6 @@ export function useTaskDetailQuery(
   return useQuery({
     queryKey: TASKS_QUERY_KEYS.detail(cleanId),
     enabled: Boolean(apiClient) && Boolean(cleanId) && enabled,
-    placeholderData: keepPreviousData,
     queryFn: ({ signal }) =>
       fetchTaskDetail(apiClient!, {
         idOrRef: cleanId,
@@ -723,6 +722,18 @@ function resolveDoneStageId(queryClient: QueryClient): string | undefined {
   return undefined;
 }
 
+export function isLocalTaskId(id: string | null | undefined): boolean {
+  return typeof id === 'string' && id.startsWith('local_tsk_');
+}
+
+function buildTaskQueueTargetId(
+  taskId: string,
+): { readonly localTaskId: string } | { readonly serverTaskId: string } {
+  return isLocalTaskId(taskId)
+    ? { localTaskId: taskId }
+    : { serverTaskId: taskId };
+}
+
 export interface TaskMutationRuntimeDeps {
   readonly apiClient: OutpostApiClient | null;
   readonly queueEngine?: PendingChangesEngine | null;
@@ -757,7 +768,7 @@ export async function executeTaskComplete(
       return { status: 'error', message: 'Offline queue is unavailable.' };
     }
     const record = await enqueueTaskComplete(queueEngine, stagingStore, {
-      serverTaskId: task.id,
+      ...buildTaskQueueTargetId(task.id),
       ifMatch: task.etag ?? null,
       isRecurring: Boolean(task.has_recurrence || task.follow),
       expectedDueDate: task.due_date ?? null,
@@ -842,7 +853,7 @@ export async function executeTaskUncomplete(
       return { status: 'error', message: 'Offline queue is unavailable.' };
     }
     const record = await enqueueTaskUncomplete(queueEngine, stagingStore, {
-      serverTaskId: task.id,
+      ...buildTaskQueueTargetId(task.id),
       ifMatch: task.etag ?? null,
       restoreSubtaskIds,
       expectedCompletionCount: expectedCompletionCount ?? task.completion_count,
@@ -926,7 +937,7 @@ export async function executeTaskSnooze(
       return { status: 'error', message: 'Offline queue is unavailable.' };
     }
     const record = await enqueueTaskSnooze(queueEngine, stagingStore, {
-      serverTaskId: task.id,
+      ...buildTaskQueueTargetId(task.id),
       ifMatch: task.etag ?? null,
       dueDate,
       dueTime,
@@ -994,7 +1005,7 @@ export async function executeTaskDelete(
       return { status: 'error', message: 'Offline queue is unavailable.' };
     }
     const record = await enqueueTaskDelete(queueEngine, stagingStore, {
-      serverTaskId: task.id,
+      ...buildTaskQueueTargetId(task.id),
       ifMatch: task.etag ?? null,
       displayLabel: `Delete "${task.title}"`,
     });
@@ -1048,7 +1059,7 @@ export async function executeTaskArchive(
       return { status: 'error', message: 'Offline queue is unavailable.' };
     }
     const record = await enqueueTaskArchive(queueEngine, stagingStore, {
-      serverTaskId: task.id,
+      ...buildTaskQueueTargetId(task.id),
       ifMatch: task.etag ?? null,
       displayLabel: `Archive "${task.title}"`,
     });
@@ -1105,7 +1116,7 @@ export async function executeTaskUnarchive(
       return { status: 'error', message: 'Offline queue is unavailable.' };
     }
     const record = await enqueueTaskUnarchive(queueEngine, stagingStore, {
-      serverTaskId: task.id,
+      ...buildTaskQueueTargetId(task.id),
       ifMatch: task.etag ?? null,
       displayLabel: `Unarchive "${task.title}"`,
     });
@@ -1236,7 +1247,7 @@ export async function executeTaskScalarPatch(
       return { status: 'error', message: 'Offline queue is unavailable.' };
     }
     const record = await enqueueTaskScalarPatch(queueEngine, stagingStore, {
-      serverTaskId: task.id,
+      ...buildTaskQueueTargetId(task.id),
       ifMatch: task.etag ?? null,
       patch,
       timezone,
@@ -1519,7 +1530,7 @@ export async function executeTaskListOps(
         : { kind: w.kind, target_id: w.target_id },
     );
     const record = await enqueueTaskListOps(queueEngine, stagingStore, {
-      serverTaskId: task.id,
+      ...buildTaskQueueTargetId(task.id),
       ifMatch: task.etag ?? null,
       ...(tags ? { tags, baseTags: task.tags ?? [] } : {}),
       ...(links ? { links, baseLinks } : {}),
@@ -1617,7 +1628,7 @@ export async function executeTaskDescriptionUpdate(
       return { status: 'error', message: 'Offline queue is unavailable.' };
     }
     const record = await enqueueTaskDescriptionUpdate(queueEngine, stagingStore, {
-      serverTaskId: task.id,
+      ...buildTaskQueueTargetId(task.id),
       ifMatch: effectiveIfMatch,
       description,
       baseDescription: baseDescription !== undefined ? baseDescription : task.description,
@@ -1668,10 +1679,16 @@ export async function executeTaskDescriptionUpdate(
       } catch {
         serverTask = null;
       }
+      if (!serverTask) {
+        return {
+          status: 'error',
+          message: 'Could not load latest version — try again.',
+        };
+      }
       return {
         status: 'conflict',
-        serverDescription: serverTask?.description ?? task.description,
-        serverEtag: serverTask?.etag ?? null,
+        serverDescription: serverTask.description,
+        serverEtag: serverTask.etag || null,
         serverTask,
       };
     }
@@ -1915,7 +1932,7 @@ export async function executeTaskShowNow(
       return { status: 'error', message: 'Offline queue is unavailable.' };
     }
     const record = await enqueueTaskScalarPatch(queueEngine, stagingStore, {
-      serverTaskId: task.id,
+      ...buildTaskQueueTargetId(task.id),
       ifMatch: task.etag ?? null,
       patch: { start_date: '' },
       timezone,
@@ -2418,7 +2435,7 @@ export async function executeTaskMove(
       return { status: 'error', message: 'Offline queue is unavailable.' };
     }
     const record = await enqueueTaskMove(queueEngine, stagingStore, {
-      serverTaskId: task.id,
+      ...buildTaskQueueTargetId(task.id),
       idempotencyKey,
       ifMatch: task.etag ?? null,
       columnId,
@@ -2544,7 +2561,7 @@ export async function executeBulkTasks(
     for (const task of tasks) {
       if (action === 'move' && columnId) {
         lastRecord = await enqueueTaskMove(queueEngine, stagingStore, {
-          serverTaskId: task.id,
+          ...buildTaskQueueTargetId(task.id),
           ifMatch: task.etag ?? null,
           columnId,
           movesIntoDone,
@@ -2565,7 +2582,7 @@ export async function executeBulkTasks(
         }));
       } else if (action === 'priority' && priority !== undefined) {
         lastRecord = await enqueueTaskScalarPatch(queueEngine, stagingStore, {
-          serverTaskId: task.id,
+          ...buildTaskQueueTargetId(task.id),
           ifMatch: task.etag ?? null,
           patch: { priority },
           timezone,
@@ -2577,7 +2594,7 @@ export async function executeBulkTasks(
         }));
       } else if (action === 'due_date' && dueDate !== undefined) {
         lastRecord = await enqueueTaskScalarPatch(queueEngine, stagingStore, {
-          serverTaskId: task.id,
+          ...buildTaskQueueTargetId(task.id),
           ifMatch: task.etag ?? null,
           patch: {
             due_date: dueDate,
@@ -2595,7 +2612,7 @@ export async function executeBulkTasks(
         }));
       } else if (action === 'tag' && (normalizedAdd.length > 0 || normalizedRemove.length > 0)) {
         lastRecord = await enqueueTaskListOps(queueEngine, stagingStore, {
-          serverTaskId: task.id,
+          ...buildTaskQueueTargetId(task.id),
           ifMatch: task.etag ?? null,
           tags: {
             ...(normalizedAdd.length > 0 ? { add: normalizedAdd } : {}),
@@ -2613,14 +2630,14 @@ export async function executeBulkTasks(
         });
       } else if (action === 'archive') {
         lastRecord = await enqueueTaskArchive(queueEngine, stagingStore, {
-          serverTaskId: task.id,
+          ...buildTaskQueueTargetId(task.id),
           ifMatch: task.etag ?? null,
           displayLabel: `Archive "${task.title}"`,
         });
         patchTaskAcrossListCaches(queryClient, task.id, () => null);
       } else if (action === 'delete') {
         lastRecord = await enqueueTaskDelete(queueEngine, stagingStore, {
-          serverTaskId: task.id,
+          ...buildTaskQueueTargetId(task.id),
           ifMatch: task.etag ?? null,
           displayLabel: `Delete "${task.title}"`,
         });
@@ -2758,10 +2775,13 @@ export async function executeTaskCreate(
     const resolvedColumnId = resolveInboxOrFirstStageId();
     const res = await enqueueTaskCreate(queueEngine, stagingStore, {
       idempotencyKey,
+      ...(parentId && isLocalTaskId(parentId)
+        ? { localParentTaskId: parentId }
+        : {}),
       task: {
         title: trimmedTitle,
         ...(description ? { description } : {}),
-        ...(parentId ? { parent_id: parentId } : {}),
+        ...(parentId && !isLocalTaskId(parentId) ? { parent_id: parentId } : {}),
         ...(resolvedColumnId && !parentId ? { column_id: resolvedColumnId } : {}),
         ...(priority ? { priority } : {}),
         ...(dueDate ? { due_date: dueDate } : {}),
