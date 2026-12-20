@@ -1,0 +1,935 @@
+import type { components } from '@outpost/api-client';
+
+import {
+  addCivilDays,
+  addCivilMonths,
+  firstOfWeek,
+  formatCivilDateKey,
+  formatWallDate,
+  formatWallTime,
+  getDeviceTimeZone,
+  instantToWallClock,
+  isValidCivilDate,
+  isValidTimeZone,
+  monthGridDays,
+  normalizeTimeZone,
+  parseCivilDate,
+  projectToViewerWallClock,
+  wallClockToInstant,
+  weekdayOfCivilDate,
+  zoneCity,
+  type CalendarDateTimePreferences,
+  type CalendarResource,
+  type CalendarTimeFormat,
+  type CalendarWeekStart,
+} from '@/calendar-primitives';
+
+export type CalendarEventResource = components['schemas']['CalendarEventResource'];
+export type BirthdayOccurrence = components['schemas']['BirthdayOccurrence'];
+export type CalendarTaskResource = components['schemas']['TaskResource'];
+
+/**
+ * Mobile Calendar view modes (strictly excludes 3-Day view per spec #1104 / ADR-0035).
+ */
+export type CalendarViewMode = 'agenda' | 'day' | 'work-week' | 'week' | 'month';
+
+export const PHONE_CALENDAR_VIEWS: readonly CalendarViewMode[] = [
+  'agenda',
+  'day',
+  'week',
+  'month',
+] as const;
+
+export const TABLET_CALENDAR_VIEWS: readonly CalendarViewMode[] = [
+  'day',
+  'work-week',
+  'week',
+  'month',
+  'agenda',
+] as const;
+
+export const CALENDAR_VIEW_LABELS: Readonly<Record<CalendarViewMode, string>> = {
+  agenda: 'Agenda',
+  day: 'Day',
+  'work-week': 'Work week',
+  week: 'Week',
+  month: 'Month',
+};
+
+export const BIRTHDAYS_CALENDAR_COLOR = '#a855f7';
+export const TASKS_CALENDAR_COLOR = '#0891b2';
+export const DEFAULT_CALENDAR_COLOR = '#3b82f6';
+
+/** Fixed chip height (in pt) for `Tasks calendar` chips across Calendar views. */
+export const TASK_CHIP_FIXED_HEIGHT = 28;
+
+/** Accessibility `fontScale` threshold at which Month cells fall back to colored bars. */
+export const MONTH_ACCESSIBILITY_BAR_FONT_SCALE = 1.5;
+
+const ZONED_SUFFIX_RE = /(Z|[+-]\d{2}:?\d{2})$/i;
+const HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
+
+export function isCalendarViewMode(value: unknown): value is CalendarViewMode {
+  return (
+    value === 'agenda' ||
+    value === 'day' ||
+    value === 'work-week' ||
+    value === 'week' ||
+    value === 'month'
+  );
+}
+
+/**
+ * Resolves the active Calendar view for the current device layout:
+ * - Phones default to `'agenda'` on first run and map `'work-week'` cleanly to `'week'`.
+ * - Tablets default to `'week'` on first run and support all 5 tablet views.
+ */
+export function resolveCalendarViewForLayout(
+  savedView: CalendarViewMode | null | undefined,
+  isTablet: boolean,
+): CalendarViewMode {
+  if (!isTablet) {
+    if (!savedView || !isCalendarViewMode(savedView)) {
+      return 'agenda';
+    }
+    return savedView === 'work-week' ? 'week' : savedView;
+  }
+  if (!savedView || !isCalendarViewMode(savedView)) {
+    return 'week';
+  }
+  return savedView;
+}
+
+/** Monday of the work week containing `date` (Saturday/Sunday advance to upcoming Monday). */
+export function firstOfWorkWeek(date: string): string {
+  const dow = weekdayOfCivilDate(date);
+  if (dow < 0) return '';
+  if (dow === 6) return addCivilDays(date, 2);
+  if (dow === 0) return addCivilDays(date, 1);
+  return addCivilDays(date, -(dow - 1));
+}
+
+/** Where tapping Today lands: on a weekend in Work week, the upcoming Monday. */
+export function todayForCalendarView(today: string, view: CalendarViewMode): string {
+  if (view !== 'work-week') {
+    return today;
+  }
+  const dow = weekdayOfCivilDate(today);
+  return dow === 0 || dow === 6 ? firstOfWorkWeek(today) : today;
+}
+
+/** Advances or rewinds `date` by one period for the active Calendar view. */
+export function stepCalendarDate(
+  date: string,
+  view: CalendarViewMode,
+  direction: -1 | 1,
+): string {
+  if (!isValidCivilDate(date)) {
+    return date;
+  }
+  if (view === 'month') {
+    return addCivilMonths(date, direction);
+  }
+  const deltaDays = view === 'day' ? 1 : 7;
+  return addCivilDays(date, direction * deltaDays);
+}
+
+/** Returns the civil dates displayed by a non-Agenda view (or 7-day window for Agenda). */
+export function visibleDaysForView(
+  date: string,
+  view: CalendarViewMode,
+  weekStart: CalendarWeekStart,
+): readonly string[] {
+  if (!isValidCivilDate(date)) {
+    return [];
+  }
+  if (view === 'day') {
+    return [date];
+  }
+  if (view === 'month') {
+    return monthGridDays(date, weekStart);
+  }
+  if (view === 'work-week') {
+    const first = firstOfWorkWeek(date);
+    return Array.from({ length: 5 }, (_, idx) => addCivilDays(first, idx));
+  }
+  const first = view === 'week' ? firstOfWeek(date, weekStart) : date;
+  return Array.from({ length: 7 }, (_, idx) => addCivilDays(first, idx));
+}
+
+function formatMonthYear(date: string, locale?: string): string {
+  const parts = parseCivilDate(date);
+  if (!parts) return '';
+  const utc = new Date(Date.UTC(parts.year, parts.month - 1, parts.day, 12, 0, 0));
+  return new Intl.DateTimeFormat(locale, {
+    month: 'long',
+    year: 'numeric',
+    timeZone: 'UTC',
+  }).format(utc);
+}
+
+/** Formats the concise Workspace Header title for the active date and view. */
+export function formatCalendarPeriodTitle(
+  date: string,
+  view: CalendarViewMode,
+  weekStart: CalendarWeekStart,
+  prefs: Partial<CalendarDateTimePreferences>,
+): string {
+  if (!isValidCivilDate(date)) {
+    return 'Calendar';
+  }
+  if (view === 'day') {
+    return formatWallDate(date, prefs, 'medium');
+  }
+  if (view === 'month' || view === 'agenda') {
+    return formatMonthYear(date, prefs.locale);
+  }
+  const days = visibleDaysForView(date, view, weekStart);
+  const first = days[0] ?? date;
+  const last = days[days.length - 1] ?? date;
+  if (first.slice(0, 7) === last.slice(0, 7)) {
+    return formatMonthYear(first, prefs.locale);
+  }
+  const firstLabel = formatWallDate(first, prefs, 'short');
+  const lastLabel =
+    first.slice(0, 4) === last.slice(0, 4)
+      ? formatWallDate(last, prefs, 'short')
+      : formatWallDate(last, prefs, 'medium');
+  return `${firstLabel} – ${lastLabel}`;
+}
+
+export interface DualTimeZoneContext {
+  readonly deviceZone: string;
+  readonly settingsZone: string;
+  readonly isDual: boolean;
+  readonly deviceAbbreviation: string;
+  readonly settingsAbbreviation: string;
+  readonly deviceCity: string;
+  readonly settingsCity: string;
+  /** Header text naming both zones when `isDual` is true, or `null` in single-zone mode. */
+  readonly headerLabel: string | null;
+}
+
+function zoneShortAbbreviation(zone: string, at: Date): string {
+  try {
+    const parts = new Intl.DateTimeFormat('en-US', {
+      timeZone: zone,
+      timeZoneName: 'short',
+    }).formatToParts(at);
+    const abbr = parts.find(({ type }) => type === 'timeZoneName')?.value?.trim();
+    return abbr || zoneCity(zone);
+  } catch {
+    return zoneCity(zone);
+  }
+}
+
+/**
+ * Resolves single vs. dual time-zone display context.
+ * When `settingsTimeZone` (`calendar_timezone`) is set to a valid IANA zone that differs
+ * canonically from the device's local zone, dual display activates automatically.
+ */
+export function resolveDualTimeZoneContext(options: {
+  readonly settingsTimeZone?: string | null;
+  readonly deviceTimeZone?: string | null;
+  readonly at?: Date;
+} = {}): DualTimeZoneContext {
+  const at = options.at ?? new Date();
+  const deviceZone = normalizeTimeZone(options.deviceTimeZone, getDeviceTimeZone());
+  const settingsZone = isValidTimeZone(options.settingsTimeZone)
+    ? normalizeTimeZone(options.settingsTimeZone, deviceZone)
+    : deviceZone;
+
+  const isDual = deviceZone !== settingsZone;
+  const deviceCity = zoneCity(deviceZone);
+  const settingsCity = zoneCity(settingsZone);
+  const deviceAbbreviation = zoneShortAbbreviation(deviceZone, at);
+  const settingsAbbreviation = zoneShortAbbreviation(settingsZone, at);
+
+  const headerLabel = isDual
+    ? `${deviceCity} (${deviceAbbreviation}) · ${settingsCity} (${settingsAbbreviation})`
+    : null;
+
+  return {
+    deviceZone,
+    settingsZone,
+    isDual,
+    deviceAbbreviation,
+    settingsAbbreviation,
+    deviceCity,
+    settingsCity,
+    headerLabel,
+  };
+}
+
+export interface DualEventTimeInput {
+  readonly allDay: boolean;
+  readonly start: string;
+  readonly end: string;
+  readonly rawStart: string;
+  readonly rawEnd: string;
+  readonly firstDay: string;
+  readonly lastDay: string;
+  readonly sourceZone: string | null;
+}
+
+export interface DualEventTimeLabel {
+  readonly primary: string;
+  readonly secondary: string | null;
+  readonly sourceZoneNote: string | null;
+}
+
+function formatSingleZoneTimeSpan(
+  startWall: string,
+  endWall: string,
+  prefs: Partial<CalendarDateTimePreferences>,
+): string {
+  const startLabel = formatWallTime(startWall, prefs);
+  if (!endWall || endWall === startWall) {
+    return startLabel;
+  }
+  const endLabel = formatWallTime(endWall, prefs);
+  return `${startLabel} – ${endLabel}`;
+}
+
+function projectRawTimestampToZone(
+  raw: string,
+  fromFallbackZone: string,
+  targetZone: string,
+): { readonly wall: string; readonly at: Date | null } | null {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length === 10) {
+    return null;
+  }
+  if (ZONED_SUFFIX_RE.test(trimmed)) {
+    const parsedMs = Date.parse(trimmed);
+    if (Number.isNaN(parsedMs)) {
+      return null;
+    }
+    return {
+      wall: instantToWallClock(parsedMs, targetZone),
+      at: new Date(parsedMs),
+    };
+  }
+  const instant = wallClockToInstant(trimmed, fromFallbackZone);
+  if (Number.isNaN(instant)) {
+    return null;
+  }
+  return {
+    wall: instantToWallClock(instant, targetZone),
+    at: new Date(instant),
+  };
+}
+
+/**
+ * Formats an event/task time span in the device's local time zone, plus a secondary
+ * Settings-zone line when traveling (`dualTz.isDual`) and an optional source-zone note
+ * for events authored in a third time zone.
+ */
+export function formatDualEventTime(
+  item: DualEventTimeInput,
+  dualTz: DualTimeZoneContext,
+  prefs: Partial<CalendarDateTimePreferences>,
+): DualEventTimeLabel {
+  const sourceZoneNote = (() => {
+    if (!item.sourceZone || !isValidTimeZone(item.sourceZone)) {
+      return null;
+    }
+    const canonicalSource = normalizeTimeZone(item.sourceZone);
+    if (canonicalSource === dualTz.deviceZone || canonicalSource === dualTz.settingsZone) {
+      return null;
+    }
+    const refAt = ZONED_SUFFIX_RE.test(item.rawStart) ? new Date(item.rawStart) : new Date();
+    const safeRef = Number.isNaN(refAt.getTime()) ? new Date() : refAt;
+    return `${zoneCity(canonicalSource)} (${zoneShortAbbreviation(canonicalSource, safeRef)})`;
+  })();
+
+  if (item.allDay) {
+    return {
+      primary: 'All day',
+      secondary: null,
+      sourceZoneNote,
+    };
+  }
+
+  const primary = formatSingleZoneTimeSpan(item.start, item.end, prefs);
+  if (!dualTz.isDual || !ZONED_SUFFIX_RE.test(item.rawStart)) {
+    return {
+      primary,
+      secondary: null,
+      sourceZoneNote,
+    };
+  }
+
+  const secStart = projectRawTimestampToZone(item.rawStart, dualTz.deviceZone, dualTz.settingsZone);
+  if (!secStart) {
+    return { primary, secondary: null, sourceZoneNote };
+  }
+  const secEnd =
+    item.rawEnd && item.rawEnd !== item.rawStart
+      ? projectRawTimestampToZone(item.rawEnd, dualTz.deviceZone, dualTz.settingsZone)
+      : null;
+
+  const secSpan = formatSingleZoneTimeSpan(
+    secStart.wall,
+    secEnd?.wall ?? secStart.wall,
+    prefs,
+  );
+  const secDay = secStart.wall.slice(0, 10);
+  const abbr = zoneShortAbbreviation(dualTz.settingsZone, secStart.at ?? new Date());
+  const secondary =
+    secDay !== item.firstDay
+      ? `${formatWallDate(secDay, prefs, 'short')}, ${secSpan} ${abbr}`
+      : `${secSpan} ${abbr}`;
+
+  return {
+    primary,
+    secondary,
+    sourceZoneNote,
+  };
+}
+
+function formatHourMinuteCompact(
+  hour: number,
+  minute: number,
+  timeFormat: CalendarTimeFormat,
+  locale?: string,
+): string {
+  const normalizedHour = ((Math.trunc(hour) % 24) + 24) % 24;
+  const normalizedMinute = ((Math.trunc(minute) % 60) + 60) % 60;
+  if (timeFormat === '24h') {
+    return `${String(normalizedHour).padStart(2, '0')}:${String(normalizedMinute).padStart(2, '0')}`;
+  }
+  const probe = new Date(Date.UTC(2026, 0, 1, normalizedHour, normalizedMinute, 0));
+  return new Intl.DateTimeFormat(locale ?? 'en-US', {
+    hour: 'numeric',
+    ...(normalizedMinute !== 0 ? { minute: '2-digit' } : {}),
+    hourCycle: 'h12',
+    timeZone: 'UTC',
+  })
+    .format(probe)
+    .replace(/[\u2009\u202f\u00a0]/g, ' ');
+}
+
+/**
+ * Formats an hour gutter row for Day/Week time grids, returning both the primary
+ * device-zone hour label and the secondary Settings-zone hour label when in dual mode.
+ * Preserves non-zero minutes for fractional-offset zones (e.g. `Asia/Kolkata`, `Asia/Kathmandu`).
+ */
+export function formatDualHourRow(
+  date: string,
+  hour: number,
+  dualTz: DualTimeZoneContext,
+  prefs: Partial<CalendarDateTimePreferences>,
+): { readonly primaryLabel: string; readonly secondaryLabel: string | null } {
+  const timeFormat: CalendarTimeFormat = prefs.timeFormat === '24h' ? '24h' : '12h';
+  const primaryLabel = formatHourMinuteCompact(hour, 0, timeFormat, prefs.locale);
+  if (!dualTz.isDual || !isValidCivilDate(date)) {
+    return { primaryLabel, secondaryLabel: null };
+  }
+  const wall = `${date}T${String(((Math.trunc(hour) % 24) + 24) % 24).padStart(2, '0')}:00:00`;
+  const instant = wallClockToInstant(wall, dualTz.deviceZone);
+  if (Number.isNaN(instant)) {
+    return { primaryLabel, secondaryLabel: null };
+  }
+  const secondaryWall = instantToWallClock(instant, dualTz.settingsZone);
+  const secondaryHour = Number(secondaryWall.slice(11, 13));
+  const secondaryMinute = Number(secondaryWall.slice(14, 16));
+  return {
+    primaryLabel,
+    secondaryLabel: formatHourMinuteCompact(
+      secondaryHour,
+      secondaryMinute,
+      timeFormat,
+      prefs.locale,
+    ),
+  };
+}
+
+function safeCalendarColor(color?: string | null, fallback = DEFAULT_CALENDAR_COLOR): string {
+  const trimmed = color?.trim() ?? '';
+  return HEX_COLOR_RE.test(trimmed) ? trimmed : fallback;
+}
+
+export interface ProjectedEventItem {
+  readonly kind: 'event';
+  readonly key: string;
+  readonly event: CalendarEventResource;
+  readonly calendar: CalendarResource;
+  readonly start: string;
+  readonly end: string;
+  readonly rawStart: string;
+  readonly rawEnd: string;
+  readonly firstDay: string;
+  readonly lastDay: string;
+  readonly allDay: boolean;
+  readonly color: string;
+  readonly calendarName: string;
+  readonly title: string;
+  readonly location: string | null;
+  readonly recurring: boolean;
+  readonly readOnly: boolean;
+  readonly sourceZone: string | null;
+  readonly participation?: CalendarEventResource['participation'];
+}
+
+export interface ProjectedBirthdayItem {
+  readonly kind: 'birthday';
+  readonly key: string;
+  readonly contactId: string;
+  readonly birthday: BirthdayOccurrence;
+  readonly start: string;
+  readonly end: string;
+  readonly rawStart: string;
+  readonly rawEnd: string;
+  readonly firstDay: string;
+  readonly lastDay: string;
+  readonly allDay: true;
+  readonly color: string;
+  readonly calendarName: 'Birthdays';
+  readonly title: string;
+  readonly readOnly: true;
+  readonly sourceZone: null;
+}
+
+export interface ProjectedTaskItem {
+  readonly kind: 'task';
+  readonly key: string;
+  readonly task: CalendarTaskResource;
+  readonly start: string;
+  readonly end: string;
+  readonly rawStart: string;
+  readonly rawEnd: string;
+  readonly firstDay: string;
+  readonly lastDay: string;
+  readonly allDay: boolean;
+  readonly color: string;
+  readonly isOverdue: boolean;
+  readonly isCompletedToday: boolean;
+  readonly isSubtask: boolean;
+  readonly parentTitle: string | null;
+  readonly fixedChipHeight: number;
+  readonly calendarName: 'Tasks';
+  readonly title: string;
+  readonly hasRecurrence: boolean;
+  readonly sourceZone: null;
+}
+
+export type ProjectedScheduleItem =
+  | ProjectedEventItem
+  | ProjectedBirthdayItem
+  | ProjectedTaskItem;
+
+function isTaskDoneOn(task: CalendarTaskResource, today: string): boolean {
+  if (!task.completed_at) {
+    return false;
+  }
+  if (task.return_date && today && task.return_date <= today) {
+    return false;
+  }
+  return true;
+}
+
+function completedDayInZone(completedAt: string | undefined, zone: string): string {
+  if (!completedAt) {
+    return '';
+  }
+  const parsed = Date.parse(completedAt);
+  if (Number.isNaN(parsed)) {
+    return '';
+  }
+  return instantToWallClock(parsed, zone).slice(0, 10);
+}
+
+function collectTasksWithSubtasks(
+  tasks: readonly CalendarTaskResource[],
+): CalendarTaskResource[] {
+  const seen = new Set<string>();
+  const flat: CalendarTaskResource[] = [];
+
+  const visit = (task: CalendarTaskResource, fallbackParentTitle?: string) => {
+    if (!task.id || seen.has(task.id)) {
+      return;
+    }
+    seen.add(task.id);
+    if (fallbackParentTitle && !task.parent_title) {
+      flat.push({ ...task, parent_title: fallbackParentTitle });
+    } else {
+      flat.push(task);
+    }
+    if (task.subtasks && task.subtasks.length > 0) {
+      for (const sub of task.subtasks) {
+        visit(sub, task.title);
+      }
+    }
+  };
+
+  for (const task of tasks) {
+    visit(task);
+  }
+  return flat;
+}
+
+export interface ProjectScheduleItemsInput {
+  readonly events: readonly CalendarEventResource[];
+  readonly calendars: readonly CalendarResource[];
+  readonly birthdays?: readonly BirthdayOccurrence[];
+  readonly tasks?: readonly CalendarTaskResource[];
+  /** Reference civil date (`YYYY-MM-DD`) in `displayTimeZone`. */
+  readonly today: string;
+  /** Viewer's primary display IANA time zone (device local zone per spec #12). */
+  readonly displayTimeZone: string;
+  readonly showBirthdays?: boolean;
+  readonly showTasks?: boolean;
+}
+
+/**
+ * Projects live Calendar events, Birthdays, and `Tasks calendar` items into a
+ * normalized, sorted schedule list honoring calendar visibility, overdue/completed-today
+ * Task rules, and fixed chip height.
+ */
+export function projectScheduleItems({
+  events,
+  calendars,
+  birthdays = [],
+  tasks = [],
+  today,
+  displayTimeZone,
+  showBirthdays = true,
+  showTasks = true,
+}: ProjectScheduleItemsInput): readonly ProjectedScheduleItem[] {
+  const zone = normalizeTimeZone(displayTimeZone);
+  const visibleCalendars = new Map(
+    calendars.filter((cal) => !cal.hidden).map((cal) => [cal.id, cal]),
+  );
+
+  const projected: ProjectedScheduleItem[] = [];
+
+  for (const event of events) {
+    const calendar = visibleCalendars.get(event.calendar_id);
+    if (!calendar) {
+      continue;
+    }
+    const rawStart = event.start;
+    const rawEnd = event.end || event.start;
+    const start = projectToViewerWallClock(rawStart, zone);
+    const end = projectToViewerWallClock(rawEnd, zone);
+    const firstDay = start.slice(0, 10);
+    if (!isValidCivilDate(firstDay)) {
+      continue;
+    }
+    const allDay = rawStart.trim().length === 10;
+    const endDay = end.slice(0, 10);
+    const endsAtDayBoundary = allDay || end.slice(11, 19) === '00:00:00';
+    const rawLastDay =
+      isValidCivilDate(endDay) && endDay > firstDay && endsAtDayBoundary
+        ? addCivilDays(endDay, -1)
+        : isValidCivilDate(endDay)
+          ? endDay
+          : firstDay;
+    const lastDay = rawLastDay < firstDay ? firstDay : rawLastDay;
+    const key = event.recurrence_id
+      ? `event:${event.id}/${event.recurrence_id}`
+      : `event:${event.id}:${rawStart}`;
+
+    projected.push({
+      kind: 'event',
+      key,
+      event,
+      calendar,
+      start,
+      end,
+      rawStart,
+      rawEnd,
+      firstDay,
+      lastDay,
+      allDay,
+      color: safeCalendarColor(calendar.color),
+      calendarName: calendar.name || 'Calendar',
+      title: event.summary?.trim() || 'Untitled event',
+      location: event.occurrence_details?.location?.trim() || null,
+      recurring: Boolean(event.recurring),
+      readOnly: Boolean(calendar.read_only),
+      sourceZone: event.start_zone || event.end_zone || null,
+      participation: event.participation,
+    });
+  }
+
+  if (showBirthdays) {
+    for (const birthday of birthdays) {
+      if (!isValidCivilDate(birthday.date)) {
+        continue;
+      }
+      const nextDay = addCivilDays(birthday.date, 1);
+      projected.push({
+        kind: 'birthday',
+        key: `birthday:${birthday.contact_id}/${birthday.date}`,
+        contactId: birthday.contact_id,
+        birthday,
+        start: birthday.date,
+        end: nextDay,
+        rawStart: birthday.date,
+        rawEnd: nextDay,
+        firstDay: birthday.date,
+        lastDay: birthday.date,
+        allDay: true,
+        color: BIRTHDAYS_CALENDAR_COLOR,
+        calendarName: 'Birthdays',
+        title: birthday.summary?.trim() || 'Birthday',
+        readOnly: true,
+        sourceZone: null,
+      });
+    }
+  }
+
+  if (showTasks) {
+    for (const task of collectTasksWithSubtasks(tasks)) {
+      if (!task.due_date || !isValidCivilDate(task.due_date) || task.archived_at || task.deleted_at) {
+        continue;
+      }
+      // Finished repeating task waiting for its next return_date stays hidden until return_date arrives.
+      if (task.completed_at && task.return_date && today && task.return_date > today) {
+        continue;
+      }
+      const done = isTaskDoneOn(task, today);
+      if (done) {
+        if (!today || completedDayInZone(task.completed_at, zone) !== today) {
+          continue;
+        }
+      }
+      const dueTime = task.due_time?.trim() ?? '';
+      const allDay = dueTime === '';
+      const start = allDay ? task.due_date : `${task.due_date}T${dueTime}:00`;
+      const end = allDay ? addCivilDays(task.due_date, 1) : start;
+      const isOverdue = !done && Boolean(today) && task.due_date < today;
+
+      projected.push({
+        kind: 'task',
+        key: `task:${task.id}`,
+        task,
+        start,
+        end,
+        rawStart: start,
+        rawEnd: end,
+        firstDay: task.due_date,
+        lastDay: task.due_date,
+        allDay,
+        color: TASKS_CALENDAR_COLOR,
+        isOverdue,
+        isCompletedToday: done,
+        isSubtask: Boolean(task.parent_id),
+        parentTitle: task.parent_title?.trim() || null,
+        fixedChipHeight: TASK_CHIP_FIXED_HEIGHT,
+        calendarName: 'Tasks',
+        title: task.title?.trim() || 'Untitled task',
+        hasRecurrence: Boolean(task.has_recurrence),
+        sourceZone: null,
+      });
+    }
+  }
+
+  return projected.sort(
+    (a, b) => a.start.localeCompare(b.start) || a.title.localeCompare(b.title) || a.key.localeCompare(b.key),
+  );
+}
+
+/**
+ * Ranks items within a single day so all-day events, Birthdays, and `Tasks calendar`
+ * rows appear at the top of each day, followed by timed events in chronological order.
+ */
+function dayRowRank(item: ProjectedScheduleItem): number {
+  if (item.kind === 'event' && item.allDay) return 0;
+  if (item.kind === 'birthday') return 1;
+  if (item.kind === 'task') return item.allDay ? 2 : 3;
+  return 4;
+}
+
+export function sortItemsForDay(
+  items: readonly ProjectedScheduleItem[],
+): readonly ProjectedScheduleItem[] {
+  return [...items].sort((a, b) => {
+    const rankDiff = dayRowRank(a) - dayRowRank(b);
+    if (rankDiff !== 0) return rankDiff;
+    if (a.kind === 'task' && b.kind === 'task') {
+      if (a.isOverdue !== b.isOverdue) return a.isOverdue ? -1 : 1;
+      if (a.isCompletedToday !== b.isCompletedToday) return a.isCompletedToday ? 1 : -1;
+    }
+    return a.start.localeCompare(b.start) || a.title.localeCompare(b.title) || a.key.localeCompare(b.key);
+  });
+}
+
+export type AgendaSectionRow =
+  | { readonly kind: 'item'; readonly key: string; readonly day: string; readonly item: ProjectedScheduleItem }
+  | { readonly kind: 'empty-today'; readonly key: string; readonly day: string };
+
+export interface AgendaDaySection {
+  readonly day: string;
+  readonly isToday: boolean;
+  readonly data: readonly AgendaSectionRow[];
+}
+
+export interface BuildAgendaSectionsInput {
+  readonly startDate: string;
+  readonly endDate: string;
+  readonly today: string;
+  readonly items: readonly ProjectedScheduleItem[];
+}
+
+/**
+ * Builds Agenda day sections across `[startDate, endDate]`:
+ * - Skips empty days EXCEPT `today` (so today is always present with a sticky header).
+ * - Places all-day events, Birthdays, and `Tasks calendar` rows at the top of each day.
+ */
+export function buildAgendaSections({
+  startDate,
+  endDate,
+  today,
+  items,
+}: BuildAgendaSectionsInput): readonly AgendaDaySection[] {
+  if (!isValidCivilDate(startDate) || !isValidCivilDate(endDate) || startDate > endDate) {
+    return [];
+  }
+
+  const byDay = new Map<string, ProjectedScheduleItem[]>();
+  for (const item of items) {
+    if (item.lastDay < startDate || item.firstDay > endDate) {
+      continue;
+    }
+    const clampedStart = item.firstDay < startDate ? startDate : item.firstDay;
+    const clampedEnd = item.lastDay > endDate ? endDate : item.lastDay;
+    for (let cursor = clampedStart; cursor && cursor <= clampedEnd; ) {
+      let bucket = byDay.get(cursor);
+      if (!bucket) {
+        bucket = [];
+        byDay.set(cursor, bucket);
+      }
+      bucket.push(item);
+      if (cursor === clampedEnd) break;
+      cursor = addCivilDays(cursor, 1);
+    }
+  }
+
+  const sections: AgendaDaySection[] = [];
+  for (let day = startDate; day && day <= endDate; ) {
+    const dayItems = byDay.get(day);
+    const isToday = day === today;
+    if (dayItems && dayItems.length > 0) {
+      const sorted = sortItemsForDay(dayItems);
+      sections.push({
+        day,
+        isToday,
+        data: sorted.map((item) => ({
+          kind: 'item',
+          key: `${day}::${item.key}`,
+          day,
+          item,
+        })),
+      });
+    } else if (isToday) {
+      sections.push({
+        day,
+        isToday: true,
+        data: [{ kind: 'empty-today', key: `empty-today::${day}`, day }],
+      });
+    }
+    if (day === endDate) break;
+    day = addCivilDays(day, 1);
+  }
+
+  return sections;
+}
+
+/**
+ * Returns true when Month cells should fall back from clipped titles to compact
+ * colored bars at the largest accessibility text sizes.
+ */
+export function shouldUseMonthBarFallback(fontScale: number): boolean {
+  return Number.isFinite(fontScale) && fontScale >= MONTH_ACCESSIBILITY_BAR_FONT_SCALE;
+}
+
+export interface MonthDayCell {
+  readonly date: string;
+  readonly dayNumber: number;
+  readonly isCurrentMonth: boolean;
+  readonly isToday: boolean;
+  readonly items: readonly ProjectedScheduleItem[];
+  readonly visibleItems: readonly ProjectedScheduleItem[];
+  readonly overflowCount: number;
+}
+
+export interface BuildMonthGridWeeksInput {
+  readonly anchorDate: string;
+  readonly weekStart: CalendarWeekStart;
+  readonly today: string;
+  readonly items: readonly ProjectedScheduleItem[];
+  /** Total vertical item slots per cell (including the optional `"+N more"` line). Defaults to 3. */
+  readonly maxSlots?: number;
+}
+
+/**
+ * Builds the 7-column week rows for the Month grid covering `anchorDate`'s month.
+ */
+export function buildMonthGridWeeks({
+  anchorDate,
+  weekStart,
+  today,
+  items,
+  maxSlots = 3,
+}: BuildMonthGridWeeksInput): readonly (readonly MonthDayCell[])[] {
+  const anchorParts = parseCivilDate(anchorDate);
+  if (!anchorParts) {
+    return [];
+  }
+  const monthPrefix = formatCivilDateKey(anchorParts.year, anchorParts.month, 1).slice(0, 7);
+  const gridDays = monthGridDays(anchorDate, weekStart);
+  if (gridDays.length === 0) {
+    return [];
+  }
+  const gridStart = gridDays[0]!;
+  const gridEnd = gridDays[gridDays.length - 1]!;
+  const slots = Math.max(1, Math.trunc(maxSlots));
+
+  const byDay = new Map<string, ProjectedScheduleItem[]>();
+  for (const item of items) {
+    if (item.lastDay < gridStart || item.firstDay > gridEnd) {
+      continue;
+    }
+    const start = item.firstDay < gridStart ? gridStart : item.firstDay;
+    const end = item.lastDay > gridEnd ? gridEnd : item.lastDay;
+    for (let cursor = start; cursor && cursor <= end; ) {
+      let bucket = byDay.get(cursor);
+      if (!bucket) {
+        bucket = [];
+        byDay.set(cursor, bucket);
+      }
+      bucket.push(item);
+      if (cursor === end) break;
+      cursor = addCivilDays(cursor, 1);
+    }
+  }
+
+  const cells: MonthDayCell[] = gridDays.map((date) => {
+    const parsed = parseCivilDate(date);
+    const dayItems = sortItemsForDay(byDay.get(date) ?? []);
+    let visibleCount = dayItems.length;
+    if (dayItems.length > slots) {
+      visibleCount = Math.max(1, slots - 1);
+    }
+    const visibleItems = dayItems.slice(0, visibleCount);
+    const overflowCount = Math.max(0, dayItems.length - visibleItems.length);
+    return {
+      date,
+      dayNumber: parsed?.day ?? Number(date.slice(8, 10)),
+      isCurrentMonth: date.startsWith(monthPrefix),
+      isToday: date === today,
+      items: dayItems,
+      visibleItems,
+      overflowCount,
+    };
+  });
+
+  const weeks: MonthDayCell[][] = [];
+  for (let i = 0; i < cells.length; i += 7) {
+    weeks.push(cells.slice(i, i + 7));
+  }
+  return weeks;
+}

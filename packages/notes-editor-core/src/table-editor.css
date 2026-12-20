@@ -1,5 +1,3 @@
-@reference "../styles.css";
-
 @layer components.notes {
   .outpost-cm-styled .cm-content:has(.cm-table-editor) {
     inline-size: 100%;

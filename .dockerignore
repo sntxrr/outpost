@@ -18,6 +18,10 @@
 !packages/mail-composer-core/package.json
 !packages/mail-composer-core/src/
 !packages/mail-composer-core/src/**
+!packages/notes-editor-core/
+!packages/notes-editor-core/package.json
+!packages/notes-editor-core/src/
+!packages/notes-editor-core/src/**
 !packages/tasks-quick-add/
 !packages/tasks-quick-add/package.json
 !packages/tasks-quick-add/src/

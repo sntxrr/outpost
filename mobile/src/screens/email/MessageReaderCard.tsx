@@ -31,7 +31,7 @@ import {
 import { openComposer, parseMailtoUrl } from '@/navigation';
 import type { PendingChangesEngine } from '@/queue';
 import type { CacheStore } from '@/storage';
-import { shadowTokenToStyle } from '@/surfaces';
+import { PersonAvatar, shadowTokenToStyle } from '@/surfaces';
 import { chromeMetrics as designChromeMetrics, useTheme } from '@/theme';
 
 import { AttachmentBar } from './AttachmentBar';
@@ -39,15 +39,16 @@ import { InviteCard } from './InviteCard';
 import {
   MAIL_QUERY_KEYS,
   formatEmailTimestamp,
+  invalidateMailSenderPhotos,
   normalizeSenderEmail,
-  senderAvatarHue,
-  senderInitials,
+  resolveRowAvatar,
   type MailActiveFollowUp,
   type MailAddress,
   type MailConversationMessage,
   type MailInvitation,
   type MailMessageDetail,
   type MailMessageUnsubscribe,
+  type SenderPhoto,
 } from './mail-queries';
 
 const UNSUBSCRIBE_UNDO_DELAY_MS = 5000;
@@ -136,6 +137,7 @@ export interface MessageReaderCardProps {
   readonly calendarDefaultId?: string | null;
   readonly dateTimePrefs?: Partial<CalendarDateTimePreferences>;
   readonly vipEmails?: ReadonlySet<string>;
+  readonly senderPhotos?: ReadonlyMap<string, SenderPhoto>;
   readonly apiClient?: OutpostApiClient | null;
   readonly queueEngine?: PendingChangesEngine | null;
   readonly cacheStore?: CacheStore | null;
@@ -181,6 +183,7 @@ export function MessageReaderCard({
   calendarDefaultId,
   dateTimePrefs,
   vipEmails,
+  senderPhotos,
   apiClient,
   queueEngine,
   cacheStore,
@@ -197,8 +200,9 @@ export function MessageReaderCard({
   now,
   testID,
 }: MessageReaderCardProps) {
-  const { theme, effectiveSurface } = useTheme();
+  const { theme, colorScheme, effectiveSurface } = useTheme();
   const { colors, radii, shadows, spacing, typography } = theme;
+  const isDark = colorScheme === 'dark';
   const queryClient = useQueryClient();
 
   const [detailsOpen, setDetailsOpen] = useState(false);
@@ -371,8 +375,22 @@ export function MessageReaderCard({
   const isSenderVip = Boolean(
     vipEmails && senderEmail && vipEmails.has(normalizeSenderEmail(senderEmail)),
   );
-  const initials = senderInitials(fromAddress);
-  const avatarBg = `hsl(${senderAvatarHue(senderEmail || senderName)}, 62%, 42%)`;
+  const resolvedAvatar = useMemo(
+    () =>
+      resolveRowAvatar({
+        sender: fromAddress,
+        messageId,
+        photos: senderPhotos,
+        instanceUrl,
+        isDark,
+      }),
+    [fromAddress, instanceUrl, isDark, messageId, senderPhotos],
+  );
+  const avatarPhotoUrl =
+    resolvedAvatar.kind === 'contact' || resolvedAvatar.kind === 'bimi'
+      ? resolvedAvatar.url
+      : null;
+  const avatarPhotoSource = resolvedAvatar.kind === 'bimi' ? 'bimi' : 'contact';
 
   // Effective Follow-up Reminder
   const activeFollowUp: MailActiveFollowUp | null =
@@ -486,6 +504,7 @@ export function MessageReaderCard({
       }
       setLoadRemote(true);
       void queryClient.invalidateQueries({ queryKey: MAIL_QUERY_KEYS.remoteImageSenders });
+      void invalidateMailSenderPhotos(queryClient);
     } catch {
       setRemoteError('Could not save allowed sender.');
     } finally {
@@ -782,9 +801,20 @@ export function MessageReaderCard({
           pressed && { backgroundColor: colors.bgHover },
         ]}
       >
-        <View style={[styles.avatarSm, { backgroundColor: avatarBg }]}>
-          <Text style={styles.avatarSmText}>{initials}</Text>
-        </View>
+        <PersonAvatar
+          testID={`message-collapsed-avatar-${messageId}`}
+          imageTestID={`message-collapsed-avatar-image-${messageId}`}
+          initialsTestID={`message-collapsed-avatar-initials-${messageId}`}
+          name={fromAddress?.name}
+          email={fromAddress?.address}
+          initials={resolvedAvatar.kind === 'initials' ? resolvedAvatar.initials : undefined}
+          photoUrl={avatarPhotoUrl}
+          photoSource={avatarPhotoSource}
+          instanceUrl={instanceUrl}
+          getAccessToken={getAccessToken}
+          fetchImpl={fetchImpl}
+          size={30}
+        />
         <View style={styles.collapsedBody}>
           <View style={styles.collapsedTopRow}>
             <Text
@@ -851,9 +881,20 @@ export function MessageReaderCard({
           accessibilityLabel={`Sender ${senderName}`}
           style={styles.senderPressArea}
         >
-          <View style={[styles.avatar, { backgroundColor: avatarBg }]}>
-            <Text style={styles.avatarText}>{initials}</Text>
-          </View>
+          <PersonAvatar
+            testID={`message-avatar-${messageId}`}
+            imageTestID={`message-avatar-image-${messageId}`}
+            initialsTestID={`message-avatar-initials-${messageId}`}
+            name={fromAddress?.name}
+            email={fromAddress?.address}
+            initials={resolvedAvatar.kind === 'initials' ? resolvedAvatar.initials : undefined}
+            photoUrl={avatarPhotoUrl}
+            photoSource={avatarPhotoSource}
+            instanceUrl={instanceUrl}
+            getAccessToken={getAccessToken}
+            fetchImpl={fetchImpl}
+            size={36}
+          />
           <View style={styles.senderMeta}>
             <View style={styles.senderNameRow}>
               <Text
@@ -1534,30 +1575,6 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'flex-start',
     gap: 10,
-  },
-  avatar: {
-    width: 36,
-    height: 36,
-    borderRadius: 18,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  avatarText: {
-    color: '#FFFFFF',
-    fontSize: 14,
-    fontWeight: '700',
-  },
-  avatarSm: {
-    width: 28,
-    height: 28,
-    borderRadius: 14,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  avatarSmText: {
-    color: '#FFFFFF',
-    fontSize: 11,
-    fontWeight: '700',
   },
   senderMeta: {
     flex: 1,
