@@ -38,7 +38,7 @@ import {
 
 import { useOptionalCoreRuntime } from '@/core';
 import { useResponsiveLayout } from '@/layout';
-import { shadowTokenToStyle } from '@/surfaces';
+import { MODAL_SUPPORTED_ORIENTATIONS, shadowTokenToStyle } from '@/surfaces';
 import {
   chromeMetrics as designChromeMetrics,
   useTheme,
@@ -709,6 +709,7 @@ function TagPickerView({
         visible={visible}
         transparent
         animationType="fade"
+        supportedOrientations={MODAL_SUPPORTED_ORIENTATIONS}
         onRequestClose={handleClose}
       >
         <KeyboardAvoidingView
@@ -762,6 +763,7 @@ function TagPickerView({
       visible={visible}
       transparent
       animationType="fade"
+      supportedOrientations={MODAL_SUPPORTED_ORIENTATIONS}
       onRequestClose={handleClose}
     >
       <View

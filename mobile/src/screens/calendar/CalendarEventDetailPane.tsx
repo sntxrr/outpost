@@ -69,6 +69,7 @@ import {
   useOptionalMobileRuntime,
 } from '@/core';
 import { useResponsiveLayout } from '@/layout';
+import { useOptionalShell } from '@/navigation';
 import {
   enqueueCalendarEventDelete,
   enqueueCalendarEventResponse,
@@ -78,7 +79,12 @@ import {
 import { senderPhotoEmailKey, type SenderPhoto } from '@/screens/email';
 import { AddToTasksSheet, LinkedTasksSection } from '@/screens/tasks';
 import type { DurableWave2StagingStore } from '@/storage';
-import { HairlineDivider, PersonAvatar, shadowTokenToStyle } from '@/surfaces';
+import {
+  HairlineDivider,
+  MODAL_SUPPORTED_ORIENTATIONS,
+  PersonAvatar,
+  shadowTokenToStyle,
+} from '@/surfaces';
 import {
   chromeMetrics as designChromeMetrics,
   surfaceMetrics as allSurfaceMetrics,
@@ -372,6 +378,7 @@ export function CalendarEventDetailPane({
   const queryClient = useContext(QueryClientContext);
   const layout = useResponsiveLayout();
   const insets = useSafeAreaInsets();
+  const inAppShell = useOptionalShell() !== null;
   const { theme, surface } = useTheme();
   const { colors, radii, shadows, spacing, typography } = theme;
 
@@ -1113,8 +1120,14 @@ export function CalendarEventDetailPane({
     ? shadowTokenToStyle(shadows.shadowSheet)
     : undefined;
 
-  const rootPaddingBottom = presentation === 'sheet' ? Math.max(insets.bottom, 12) : 0;
-  const applyHorizontalSafeArea = layout.isPhone || presentation === 'sheet';
+  // When presented as an in-shell phone detail view inside AppShell, AppShell already
+  // consumes top/bottom insets (and sideways-strip left/right insets). Avoid double-padding.
+  const sheetTopInset = presentation === 'sheet' && !inAppShell ? insets.top : 0;
+  const rootPaddingBottom =
+    presentation === 'sheet' ? (inAppShell ? 12 : Math.max(insets.bottom, 12)) : 0;
+  const applyHorizontalSafeArea =
+    (layout.isPhone || presentation === 'sheet') &&
+    !(inAppShell && layout.navigationMode === 'sideways-strip');
 
   if (!activeDoc && birthday) {
     const birthdayDate = birthday.birthday.date || birthday.firstDay;
@@ -1136,7 +1149,7 @@ export function CalendarEventDetailPane({
           styles.root,
           {
             backgroundColor: colors.bgCanvas,
-            paddingTop: presentation === 'sheet' ? insets.top : 0,
+            paddingTop: sheetTopInset,
             paddingLeft: applyHorizontalSafeArea ? insets.left : 0,
             paddingRight: applyHorizontalSafeArea ? insets.right : 0,
           },
@@ -1332,7 +1345,7 @@ export function CalendarEventDetailPane({
         styles.root,
         {
           backgroundColor: colors.bgCanvas,
-          paddingTop: presentation === 'sheet' ? insets.top : 0,
+          paddingTop: sheetTopInset,
           paddingLeft: applyHorizontalSafeArea ? insets.left : 0,
           paddingRight: applyHorizontalSafeArea ? insets.right : 0,
         },
@@ -2091,6 +2104,7 @@ export function CalendarEventDetailPane({
         visible={counterOpen}
         transparent
         animationType="fade"
+        supportedOrientations={MODAL_SUPPORTED_ORIENTATIONS}
         onRequestClose={() => setCounterOpen(false)}
       >
         <KeyboardAvoidingView
@@ -2363,6 +2377,7 @@ export function CalendarEventDetailPane({
         visible={deletePromptMode !== null}
         transparent
         animationType="fade"
+        supportedOrientations={MODAL_SUPPORTED_ORIENTATIONS}
         onRequestClose={() => setDeletePromptMode(null)}
       >
         <View testID="calendar-delete-modal" style={styles.modalBackdrop}>

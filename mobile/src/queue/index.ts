@@ -220,6 +220,13 @@ export type {
   SyncIssuesSheetProps,
 } from './SyncIssuesSheet';
 export {
+  LOCAL_TASK_ID_PREFIX,
+  isLocalTaskId,
+  normalizeCanonicalTagKey,
+  waitingOnKey,
+  type WaitingOnKeyInput,
+} from './waiting-on-key';
+export {
   WAITING_MAIL_REMINDER_CHANNEL_ID,
   WAITING_MAIL_REMINDER_DELAY_MS,
   WAITING_MAIL_REMINDER_DELAY_SECONDS,

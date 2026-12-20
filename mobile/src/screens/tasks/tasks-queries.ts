@@ -20,10 +20,7 @@ import {
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { AppState } from 'react-native';
 
-import {
-  PREFERENCES_QUERY_KEY,
-  type ServerPreferences,
-} from '@/calendar-primitives';
+import type { ServerPreferences } from '@/calendar-primitives';
 import { useOptionalCoreRuntime, useOptionalMobileRuntime } from '@/core';
 import {
   enqueueTaskArchive,
@@ -33,6 +30,8 @@ import {
   enqueueTaskMove,
   enqueueTaskScalarPatch,
   enqueueTaskUnarchive,
+  normalizeCanonicalTagKey,
+  waitingOnKey,
   type PendingChangesEngine,
   type TaskLinkInputPayload,
   type TaskLinkKind,
@@ -89,6 +88,7 @@ import {
   type TaskMutationOutcome,
   type TaskMutationRuntimeDeps,
 } from './task-mutations';
+import { TASKS_QUERY_KEYS } from './query-keys';
 import {
   DEFAULT_TASK_LIST_PREFERENCES,
   isTaskListGroupBy,
@@ -128,33 +128,7 @@ export type TasksStageMetaMap =
   | ReadonlyMap<string, { readonly name: string; readonly role?: string | null }>
   | Readonly<Record<string, { readonly name: string; readonly role?: string | null }>>;
 
-/**
- * TanStack Query keys rooted under `['tasks', ...]` so `mobile/src/sync/invalidation.ts`
- * (`case 'tasks': return [['tasks'], ['tags']]`) refreshes automatically via
- * delta sync (`/api/v1/sync/changes`) and foreground SSE (`item.changed`).
- */
-export const TASKS_QUERY_KEYS = {
-  root: ['tasks'] as const,
-  stages: (timezone: string) => ['tasks', 'stages', timezone] as const,
-  counts: (timezone: string) => ['tasks', 'counts', timezone] as const,
-  tags: ['tasks', 'tags'] as const,
-  list: (
-    view: 'all' | 'today' | 'upcoming',
-    timezone: string,
-    tags: readonly string[] = [],
-  ) => ['tasks', 'list', view, timezone, ...tags] as const,
-  paged: (view: 'archive' | 'trash', timezone: string, limit: number) =>
-    ['tasks', 'paged', view, timezone, limit] as const,
-  detail: (idOrRef: string) => ['tasks', 'detail', idOrRef] as const,
-  linked: (kind: TaskLinkKind, targetId: string) =>
-    ['tasks', 'linked', kind, targetId] as const,
-  linkedMulti: (kind: TaskLinkKind, targetIdsKey: string) =>
-    ['tasks', 'linked', kind, 'multi', targetIdsKey] as const,
-  search: (query: string, timezone: string) =>
-    ['tasks', 'search', query, timezone] as const,
-  quickAddContacts: ['tasks', 'quick-add-contacts'] as const,
-  preferences: PREFERENCES_QUERY_KEY,
-} as const;
+export { TASKS_QUERY_KEYS };
 
 export const DEFAULT_PAGED_TASKS_LIMIT = 50;
 const TASKS_LIST_PAGE_LIMIT = 200;
@@ -1014,15 +988,6 @@ function mergeLinksWithOps(
   return { inputs, optimistic };
 }
 
-function waitingOnKey(item: {
-  readonly kind: string;
-  readonly target_id?: string;
-  readonly label?: string;
-}): string {
-  const target = (item.target_id ?? item.label ?? '').trim();
-  return `${item.kind}:${item.kind === 'tag' ? target.toLowerCase() : target}`;
-}
-
 function mergeWaitingOnWithOps(
   baseItems: readonly TaskWaitingOnResource[] | null | undefined,
   ops: TaskWaitingOnListOps,
@@ -1041,7 +1006,10 @@ function mergeWaitingOnWithOps(
   }
   for (const added of ops.add ?? []) {
     const key = waitingOnKey(added);
-    const targetId = (added.target_id ?? added.label ?? '').trim();
+    const targetId =
+      added.kind === 'tag'
+        ? normalizeCanonicalTagKey(added.target_id ?? added.label ?? '')
+        : (added.target_id ?? added.label ?? '').trim();
     if (!targetId || seen.has(key)) continue;
     seen.add(key);
     const meta = optimisticMeta?.get(key);
@@ -2423,7 +2391,7 @@ export function useLinkedTasksQuery(
   });
 }
 
-export async function searchTasksOnline(
+export async function searchTaskTargetsOnline(
   apiClient: OutpostApiClient,
   options: {
     readonly q: string;

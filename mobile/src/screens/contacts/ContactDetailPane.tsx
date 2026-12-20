@@ -33,7 +33,7 @@ import {
   View,
 } from 'react-native';
 
-import { AuthorizedImage, useOptionalCoreRuntime, useOptionalMobileRuntime } from '@/core';
+import { useOptionalCoreRuntime, useOptionalMobileRuntime } from '@/core';
 import {
   openComposer,
   openInAppLink,
@@ -48,6 +48,7 @@ import {
   resolveScopedCacheTargetFile,
   safeDeleteExpoFile,
 } from '@/storage/scoped-cache-file';
+import { PersonAvatar } from '@/surfaces';
 import { useTheme } from '@/theme';
 
 import {
@@ -261,7 +262,6 @@ export function ContactDetailPane({
       ? isOfflineProp
       : coreRuntime?.reachability.status === 'offline';
 
-  const [photoFailedUri, setPhotoFailedUri] = useState<string | null>(null);
   const [quickPicker, setQuickPicker] = useState<QuickPickerState | null>(null);
   const [groupPickerOpen, setGroupPickerOpen] = useState(false);
   const [transferMode, setTransferMode] = useState<'copy' | 'move' | null>(null);
@@ -731,11 +731,6 @@ export function ContactDetailPane({
   }
   const subtitle = subtitleParts.join(' · ');
 
-  const photoUri =
-    resolvedDetail.photo_url && photoFailedUri !== resolvedDetail.photo_url
-      ? resolvedDetail.photo_url
-      : null;
-
   const isCardSurface = surfaceMetrics.itemUsesCard;
   const sectionContainerStyle = isCardSurface
     ? {
@@ -834,30 +829,19 @@ export function ContactDetailPane({
 
         {/* Header: Avatar/initials + name/title/company + Address Book badge */}
         <View style={styles.headerRow}>
-          <View
-            style={[
-              styles.avatar,
-              { backgroundColor: colors.bgSubtle, borderColor: colors.borderHairline },
-            ]}
-          >
-            {photoUri ? (
-              <AuthorizedImage
-                testID="contact-detail-photo"
-                uri={photoUri}
-                style={styles.avatarImage}
-                onError={() => setPhotoFailedUri(photoUri)}
-                fallback={
-                  <Text style={[typography.title, { color: colors.textSecondary }]}>
-                    {getContactInitials(resolvedDetail)}
-                  </Text>
-                }
-              />
-            ) : (
-              <Text style={[typography.title, { color: colors.textSecondary }]}>
-                {getContactInitials(resolvedDetail)}
-              </Text>
-            )}
-          </View>
+          <PersonAvatar
+            testID="contact-detail-avatar"
+            imageTestID="contact-detail-photo"
+            name={displayName}
+            email={
+              rawDetails.find((d) => d.kind === 'EMAIL' && d.value.trim())?.value ??
+              undefined
+            }
+            initials={getContactInitials(resolvedDetail)}
+            colorSeed={resolvedDetail.id || displayName}
+            photoUrl={resolvedDetail.photo_url}
+            size={60}
+          />
 
           <View style={styles.headerTitleCol}>
             <Text
@@ -1730,19 +1714,6 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: 14,
-  },
-  avatar: {
-    width: 60,
-    height: 60,
-    borderRadius: 30,
-    borderWidth: 1,
-    alignItems: 'center',
-    justifyContent: 'center',
-    overflow: 'hidden',
-  },
-  avatarImage: {
-    width: 60,
-    height: 60,
   },
   headerTitleCol: {
     flex: 1,

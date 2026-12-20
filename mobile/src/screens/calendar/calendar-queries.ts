@@ -17,10 +17,8 @@ import { useEffect, useMemo, useSyncExternalStore } from 'react';
 
 import {
   addCivilDays,
-  CALENDARS_QUERY_KEY,
   fetchCalendars,
   isValidCivilDate,
-  PREFERENCES_QUERY_KEY,
   type CalendarResource,
   type ServerPreferences,
 } from '@/calendar-primitives';
@@ -54,30 +52,9 @@ import {
   type CalendarViewMode,
 } from './calendar-projection';
 
-/**
- * TanStack Query keys rooted under `['calendar', ...]`, `['calendar-birthdays', ...]`,
- * and `['tasks', ...]` so `mobile/src/sync/invalidation.ts` refreshes them automatically
- * on SSE `item.changed` and `/api/v1/sync/changes` delta catch-up.
- */
-export const CALENDAR_QUERY_KEYS = {
-  root: ['calendar'] as const,
-  calendars: CALENDARS_QUERY_KEY,
-  syncConnections: ['calendar', 'sync-connections'] as const,
-  trash: ['calendar', 'trash'] as const,
-  eventDetail: (eventId: string, recurrenceId?: string | null) =>
-    ['calendar', 'event', eventId, recurrenceId ?? ''] as const,
-  attendeePhotos: (addressesKey: string) =>
-    ['calendar', 'attendee-photos', addressesKey] as const,
-  sendingIdentities: ['calendar', 'sending-identities'] as const,
-  occurrences: (start: string, end: string, timezone: string) =>
-    ['calendar', 'occurrences', start, end, timezone] as const,
-  birthdaysRoot: ['calendar-birthdays'] as const,
-  birthdays: (from: string, to: string) => ['calendar-birthdays', from, to] as const,
-  tasksRoot: ['tasks'] as const,
-  tasks: (from: string, to: string, timezone: string) =>
-    ['tasks', 'calendar', from, to, timezone] as const,
-  preferences: PREFERENCES_QUERY_KEY,
-} as const;
+import { CALENDAR_QUERY_KEYS } from './query-keys';
+
+export { CALENDAR_QUERY_KEYS };
 
 export type CalendarEventDocument = components['schemas']['CalendarEventDocument'];
 export type CalendarAttendeeStatus = components['schemas']['AttendeeStatus'];

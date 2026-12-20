@@ -19,7 +19,7 @@ import {
   type CalendarDateTimePreferences,
 } from '@/calendar-primitives';
 import { useResponsiveLayout } from '@/layout';
-import { shadowTokenToStyle } from '@/surfaces';
+import { MODAL_SUPPORTED_ORIENTATIONS, shadowTokenToStyle } from '@/surfaces';
 import { normalizeTagList, TagPicker, type SharedTag } from '@/tags';
 import {
   chromeMetrics as designChromeMetrics,
@@ -364,6 +364,7 @@ export const TasksBulkBar = memo(function TasksBulkBar({
         visible={subSheet !== null}
         transparent
         animationType="fade"
+        supportedOrientations={MODAL_SUPPORTED_ORIENTATIONS}
         onRequestClose={() => setSubSheet(null)}
       >
         <Pressable

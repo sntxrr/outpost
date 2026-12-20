@@ -16,7 +16,7 @@ import {
 
 import type { CalendarDateTimePreferences } from '@/calendar-primitives';
 import { useResponsiveLayout } from '@/layout';
-import { shadowTokenToStyle } from '@/surfaces';
+import { MODAL_SUPPORTED_ORIENTATIONS, shadowTokenToStyle } from '@/surfaces';
 import {
   chromeMetrics as designChromeMetrics,
   overlayScrim,
@@ -757,6 +757,7 @@ export const TasksTrashView = memo(function TasksTrashView({
         visible={confirmState !== null}
         transparent
         animationType="fade"
+        supportedOrientations={MODAL_SUPPORTED_ORIENTATIONS}
         onRequestClose={() => setConfirmState(null)}
       >
         <Pressable

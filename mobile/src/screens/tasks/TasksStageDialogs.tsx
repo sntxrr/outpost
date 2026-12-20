@@ -27,7 +27,7 @@ import { KeyboardAvoidingView } from 'react-native-keyboard-controller';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { useResponsiveLayout } from '@/layout';
-import { shadowTokenToStyle } from '@/surfaces';
+import { MODAL_SUPPORTED_ORIENTATIONS, shadowTokenToStyle } from '@/surfaces';
 import {
   chromeMetrics as designChromeMetrics,
   overlayScrim,
@@ -352,6 +352,7 @@ export const TasksStageDialogs = memo(function TasksStageDialogs({
       visible={mode !== null}
       transparent
       animationType="fade"
+      supportedOrientations={MODAL_SUPPORTED_ORIENTATIONS}
       onRequestClose={() => {
         if (!busy) {
           onClose();

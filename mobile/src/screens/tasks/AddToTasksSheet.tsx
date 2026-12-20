@@ -18,7 +18,6 @@ import {
   Text,
   TextInput,
   View,
-  type ModalProps,
 } from 'react-native';
 import { KeyboardAvoidingView } from 'react-native-keyboard-controller';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -37,7 +36,7 @@ import {
   type DurableWave2StagingStore,
   type RecentOpenedItemRecord,
 } from '@/storage';
-import { shadowTokenToStyle } from '@/surfaces';
+import { MODAL_SUPPORTED_ORIENTATIONS, shadowTokenToStyle } from '@/surfaces';
 import {
   chromeMetrics as designChromeMetrics,
   overlayScrim,
@@ -46,6 +45,7 @@ import {
 
 import {
   buildAddToTasksQuickAddPrefill,
+  defaultTargetTitle,
   type AddToTasksQuickAddPrefill,
   type AddToTasksTarget,
   type CrossAppTaskLinkKind,
@@ -58,7 +58,7 @@ import {
   TASKS_QUERY_KEYS,
   executeAddToTaskLink,
   executeUndoAddToTaskLink,
-  searchTasksOnline,
+  searchTaskTargetsOnline,
   useLinkedTasksQuery,
   useLocalToday,
   useTaskStagesQuery,
@@ -71,14 +71,6 @@ import {
   type TaskColumnResource,
   type TaskResource,
 } from './types';
-
-const MODAL_SUPPORTED_ORIENTATIONS: NonNullable<ModalProps['supportedOrientations']> = [
-  'portrait',
-  'portrait-upside-down',
-  'landscape',
-  'landscape-left',
-  'landscape-right',
-];
 
 export {
   buildAddToTasksQuickAddPrefill,
@@ -128,21 +120,6 @@ export interface AddToTasksSheetProps {
   readonly onNotice?: (notice: AddToTasksNotice) => void;
   readonly onClose: () => void;
   readonly testID?: string;
-}
-
-function defaultTargetTitle(kind: CrossAppTaskLinkKind): string {
-  switch (kind) {
-    case 'email':
-      return '(No subject)';
-    case 'event':
-      return 'Untitled event';
-    case 'contact':
-      return 'Unnamed contact';
-    case 'note':
-      return 'Untitled note';
-    case 'file':
-      return 'Untitled file';
-  }
 }
 
 function isActiveNonArchived(task: Pick<TaskResource, 'archived_at' | 'deleted_at'>): boolean {
@@ -331,7 +308,7 @@ export const AddToTasksSheet = memo(function AddToTasksSheet({
   });
 
   const recentOpenedQuery = useQuery<readonly RecentOpenedItemRecord[]>({
-    queryKey: ['tasks', 'recent-opened'],
+    queryKey: TASKS_QUERY_KEYS.recentOpened,
     enabled: pickerActive && Boolean(cacheStore),
     staleTime: 0,
     queryFn: async () => {
@@ -372,7 +349,7 @@ export const AddToTasksSheet = memo(function AddToTasksSheet({
         }
         // Fallback over cached list queries when cacheStore isn't mounted
         const cachedLists = queryClient.getQueriesData<readonly TaskResource[]>({
-          queryKey: ['tasks', 'list'],
+          queryKey: TASKS_QUERY_KEYS.listRoot,
         });
         const lower = trimmedQuery.toLowerCase();
         const seen = new Set<string>();
@@ -392,7 +369,7 @@ export const AddToTasksSheet = memo(function AddToTasksSheet({
         return out;
       }
 
-      const hits = await searchTasksOnline(apiClient, {
+      const hits = await searchTaskTargetsOnline(apiClient, {
         q: trimmedQuery,
         timezone,
         limit: 20,
@@ -434,7 +411,7 @@ export const AddToTasksSheet = memo(function AddToTasksSheet({
       return allQuery.data;
     }
     const entries = queryClient.getQueriesData<readonly TaskResource[]>({
-      queryKey: ['tasks', 'list', 'all'],
+      queryKey: TASKS_QUERY_KEYS.listView('all'),
     });
     for (const [, list] of entries) {
       if (list && list.length > 0) return list;
@@ -447,7 +424,7 @@ export const AddToTasksSheet = memo(function AddToTasksSheet({
       return todayQuery.data;
     }
     const entries = queryClient.getQueriesData<readonly TaskResource[]>({
-      queryKey: ['tasks', 'list', 'today'],
+      queryKey: TASKS_QUERY_KEYS.listView('today'),
     });
     for (const [, list] of entries) {
       if (list && list.length > 0) return list;

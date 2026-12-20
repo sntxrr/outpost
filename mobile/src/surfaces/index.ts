@@ -1,4 +1,5 @@
 export { HairlineDivider, type HairlineDividerProps } from './HairlineDivider';
+export { MODAL_SUPPORTED_ORIENTATIONS } from './modal-orientations';
 export {
   AVATAR_SWATCHES_DARK,
   AVATAR_SWATCHES_LIGHT,

@@ -48,7 +48,7 @@ import type {
   DurableWave2StagingStore,
   TaskDescriptionConflictSnapshot,
 } from '../storage/durable-wave2-staging';
-import { HairlineDivider, shadowTokenToStyle } from '../surfaces';
+import { HairlineDivider, MODAL_SUPPORTED_ORIENTATIONS, shadowTokenToStyle } from '../surfaces';
 import {
   chromeMetrics as designChromeMetrics,
   useTheme,
@@ -68,7 +68,6 @@ import {
 import type { PendingChangesEngine } from './engine';
 import { MAIL_QUEUE_ERROR_CODES } from './mail-replay-rules';
 import {
-  MODAL_SUPPORTED_ORIENTATIONS,
   isHeldAttendeeNotifyCalendarItem,
   isSyncedCalendarPendingItem,
 } from './PendingCalendarConfirmPrompt';

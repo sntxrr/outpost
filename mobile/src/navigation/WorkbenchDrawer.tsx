@@ -47,7 +47,6 @@ import {
   TextInput,
   View,
   type LayoutChangeEvent,
-  type ModalProps,
   type SectionListRenderItemInfo,
   type ViewStyle,
 } from 'react-native';
@@ -96,6 +95,7 @@ import {
   type TaskTagCountResource,
 } from '@/screens/tasks/types';
 import type { CacheStore, DurableWave2StagingStore } from '@/storage';
+import { MODAL_SUPPORTED_ORIENTATIONS } from '@/surfaces/modal-orientations';
 import { shadowTokenToStyle } from '@/surfaces/shadows';
 import { SwipeableRow, type SwipeableRowAction } from '@/surfaces/SwipeableRow';
 import type { SwipeSide } from '@/surfaces/swipeable-row-math';
@@ -174,14 +174,6 @@ export const WORKBENCH_LONG_PRESS_LIFT_MS = 320;
 export const WORKBENCH_DRAG_ACTIVATION_DISTANCE = 10;
 
 const BANNER_AUTO_DISMISS_MS = 6000;
-
-const MODAL_SUPPORTED_ORIENTATIONS: NonNullable<ModalProps['supportedOrientations']> = [
-  'portrait',
-  'portrait-upside-down',
-  'landscape',
-  'landscape-left',
-  'landscape-right',
-];
 
 const SCOPE_OPTIONS: readonly { readonly value: WorkbenchTaskScope; readonly label: string }[] = [
   { value: 'columns', label: 'All' },

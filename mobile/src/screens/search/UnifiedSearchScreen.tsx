@@ -62,6 +62,7 @@ import {
 } from '@/storage';
 import {
   HairlineDivider,
+  MODAL_SUPPORTED_ORIENTATIONS,
   PersonAvatar,
   shadowTokenToStyle,
   TwoPaneLayout,
@@ -3825,6 +3826,7 @@ export function UnifiedSearchScreen({
         visible={pickerModal !== null}
         transparent
         animationType="fade"
+        supportedOrientations={MODAL_SUPPORTED_ORIENTATIONS}
         onRequestClose={() => setPickerModal(null)}
       >
         <View style={styles.pickerBackdropWrap}>

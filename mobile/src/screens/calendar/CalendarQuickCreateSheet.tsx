@@ -12,7 +12,6 @@ import {
   Text,
   TextInput,
   View,
-  type ModalProps,
 } from 'react-native';
 import { KeyboardAvoidingView } from 'react-native-keyboard-controller';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -28,6 +27,7 @@ import {
   getDeviceTimeZone,
   isValidCivilDate,
   nextWholeHourWallRange,
+  safeSwatchColor,
   shiftEndForStartChange,
   splitWallDateTime,
   validateAllDayRange,
@@ -42,27 +42,22 @@ import {
   type PendingChangesEngine,
 } from '@/queue';
 import type { DurableWave2StagingStore } from '@/storage';
-import { HairlineDivider, shadowTokenToStyle } from '@/surfaces';
+import {
+  HairlineDivider,
+  MODAL_SUPPORTED_ORIENTATIONS,
+  shadowTokenToStyle,
+} from '@/surfaces';
 import {
   chromeMetrics as designChromeMetrics,
   surfaceMetrics as allSurfaceMetrics,
   useTheme,
 } from '@/theme';
 
-import { DEFAULT_CALENDAR_COLOR } from './calendar-projection';
 import {
   CALENDAR_QUERY_KEYS,
   createCalendarEvent,
   type CalendarEventDocument,
 } from './calendar-queries';
-
-const MODAL_SUPPORTED_ORIENTATIONS: NonNullable<ModalProps['supportedOrientations']> = [
-  'portrait',
-  'portrait-upside-down',
-  'landscape',
-  'landscape-left',
-  'landscape-right',
-];
 
 /** Optional private Outpost-only Linked Email seed from Mail "Add to calendar" (#1126). */
 export interface CalendarLinkedEmailSeed {
@@ -84,11 +79,6 @@ export interface CalendarEventEditorDraft {
   readonly location?: string;
   readonly url?: string;
   readonly linkedEmail?: CalendarLinkedEmailSeed | null;
-}
-
-function safeSwatchColor(color?: string | null): string {
-  const trimmed = color?.trim() ?? '';
-  return /^#[0-9a-fA-F]{6}$/.test(trimmed) ? trimmed : DEFAULT_CALENDAR_COLOR;
 }
 
 /** Resolves the default writable calendar (local or synced) honoring `calendar_default_id`. */
@@ -200,7 +190,13 @@ export function AllWritableCalendarPicker({
         </Pressable>
       )}
 
-      <Modal visible={open} transparent animationType="fade" onRequestClose={() => setOpen(false)}>
+      <Modal
+        visible={open}
+        transparent
+        animationType="fade"
+        supportedOrientations={MODAL_SUPPORTED_ORIENTATIONS}
+        onRequestClose={() => setOpen(false)}
+      >
         <View style={pickerStyles.backdrop}>
           <Pressable
             onPress={() => setOpen(false)}

@@ -8,6 +8,7 @@ import type { QueryClient } from '@tanstack/react-query';
 import type React from 'react';
 import { useEffect, useLayoutEffect, useRef, useSyncExternalStore } from 'react';
 
+import { CALENDAR_QUERY_KEYS } from '../screens/calendar/query-keys';
 import type { CacheStore } from '../storage';
 import type { AppId } from './apps';
 import { openComposer, parseMailtoUrl, type ComposerSeed } from './composer-bus';
@@ -1104,18 +1105,15 @@ function lookupCalendarEventInQueryCache(
     return null;
   }
 
-  const exact = queryClient.getQueryData<OverlayCalendarEventDocument>([
-    'calendar',
-    'event',
-    target.id,
-    target.occurrence ?? '',
-  ]);
+  const exact = queryClient.getQueryData<OverlayCalendarEventDocument>(
+    CALENDAR_QUERY_KEYS.eventDetail(target.id, target.occurrence),
+  );
   if (isCalendarEventDocumentLike(exact)) {
     return exact;
   }
 
   const detailEntries = queryClient.getQueriesData<OverlayCalendarEventDocument>({
-    queryKey: ['calendar', 'event', target.id],
+    queryKey: CALENDAR_QUERY_KEYS.eventDetailRoot(target.id),
   });
   for (const [, data] of detailEntries) {
     if (isCalendarEventDocumentLike(data)) {
@@ -1126,7 +1124,7 @@ function lookupCalendarEventInQueryCache(
   const occurrenceEntries = queryClient.getQueriesData<{
     readonly items?: readonly components['schemas']['CalendarEventResource'][];
   }>({
-    queryKey: ['calendar', 'occurrences'],
+    queryKey: CALENDAR_QUERY_KEYS.occurrencesRoot,
   });
   for (const [, data] of occurrenceEntries) {
     const items = data?.items;

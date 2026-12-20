@@ -22,7 +22,7 @@ import {
   type CalendarWeekStart,
 } from '@/calendar-primitives';
 import { useResponsiveLayout } from '@/layout';
-import { shadowTokenToStyle } from '@/surfaces';
+import { MODAL_SUPPORTED_ORIENTATIONS, shadowTokenToStyle } from '@/surfaces';
 import {
   chromeMetrics as designChromeMetrics,
   surfaceMetrics as allSurfaceMetrics,
@@ -743,6 +743,7 @@ function CalendarMonthViewInner({
         visible={selectedCell !== null}
         transparent
         animationType="fade"
+        supportedOrientations={MODAL_SUPPORTED_ORIENTATIONS}
         onRequestClose={handleCloseSheet}
       >
         <View style={styles.sheetBackdropWrap}>

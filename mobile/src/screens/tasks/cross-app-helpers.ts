@@ -5,7 +5,7 @@ import {
   type OutpostApiClient,
   type components,
 } from '@outpost/api-client';
-import { normalizeTag } from '@outpost/tasks-quick-add';
+import type { QuickAddKnownContact } from '@outpost/tasks-quick-add';
 import type { QueryClient } from '@tanstack/react-query';
 
 import { getDeviceTimeZone } from '../../calendar-primitives/timezone';
@@ -20,6 +20,7 @@ import {
   enqueueAddToTaskLink,
   enqueueTaskCreate,
   enqueueTaskListOps,
+  isLocalTaskId,
   type PendingChangesEngine,
   type TaskFollowInputPayload,
   type TaskLinkInputPayload,
@@ -27,21 +28,10 @@ import {
   type TaskWaitingOnInputPayload,
 } from '../../queue';
 import type { DurableWave2StagingStore, PendingChangeRecord } from '../../storage';
+import { normalizeTagList } from '../../tags/normalize-tag-list';
 
+import { TASKS_QUERY_KEYS } from './query-keys';
 import type { TaskLinkResource, TaskResource } from './types';
-
-function normalizeTagList(tags: readonly string[] | undefined): string[] {
-  if (!tags || tags.length === 0) return [];
-  const seen = new Set<string>();
-  const out: string[] = [];
-  for (const raw of tags) {
-    const clean = normalizeTag(raw);
-    if (!clean || seen.has(clean)) continue;
-    seen.add(clean);
-    out.push(clean);
-  }
-  return out;
-}
 
 export type CrossAppTaskLinkKind = Exclude<TaskLinkKind, 'task'>;
 export type MailCalendarSuggestionResource = components['schemas']['MailCalendarSuggestionResource'];
@@ -98,14 +88,12 @@ export interface MailCalendarQuickSeed {
 export const MAX_MULTI_LINKED_TARGET_IDS = 15;
 
 export const CROSS_APP_TASKS_QUERY_KEYS = {
-  root: ['tasks'] as const,
-  linked: (kind: TaskLinkKind, targetId: string) =>
-    ['tasks', 'linked', kind, targetId] as const,
-  linkedMulti: (kind: TaskLinkKind, targetIdsKey: string) =>
-    ['tasks', 'linked', kind, 'multi', targetIdsKey] as const,
+  root: TASKS_QUERY_KEYS.root,
+  linked: TASKS_QUERY_KEYS.linked,
+  linkedMulti: TASKS_QUERY_KEYS.linkedMulti,
 } as const;
 
-function defaultTargetTitle(kind: CrossAppTaskLinkKind): string {
+export function defaultTargetTitle(kind: CrossAppTaskLinkKind): string {
   switch (kind) {
     case 'email':
       return '(No subject)';
@@ -120,8 +108,40 @@ function defaultTargetTitle(kind: CrossAppTaskLinkKind): string {
   }
 }
 
-function escapeRegExp(text: string): string {
+export function escapeRegExp(text: string): string {
   return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+export function matchSingleTokenContact(
+  rawToken: string,
+  contacts: readonly QuickAddKnownContact[],
+): { label: string; contactQuery: string; contactId: string } | null {
+  const clean = rawToken.replace(/^@+/, '').trim();
+  if (!clean || contacts.length === 0) {
+    return null;
+  }
+  const lower = clean.toLowerCase();
+  const exactFull = contacts.find((c) => c.label.trim().toLowerCase() === lower);
+  if (exactFull) {
+    return {
+      label: `@${exactFull.label.trim()}`,
+      contactQuery: exactFull.label.trim(),
+      contactId: exactFull.id,
+    };
+  }
+  const firstMatches = contacts.filter((c) => {
+    const first = c.label.trim().split(/\s+/)[0]?.toLowerCase();
+    return first === lower;
+  });
+  if (firstMatches.length === 1 && firstMatches[0]) {
+    const chosen = firstMatches[0];
+    return {
+      label: `@${chosen.label.trim()}`,
+      contactQuery: chosen.label.trim(),
+      contactId: chosen.id,
+    };
+  }
+  return null;
 }
 
 function isLikelyNetworkError(err: unknown): boolean {
@@ -139,10 +159,6 @@ function isLikelyNetworkError(err: unknown): boolean {
     msg.includes('timed out') ||
     msg.includes('connection')
   );
-}
-
-function isLocalTaskId(id: string | null | undefined): boolean {
-  return Boolean(id && id.startsWith('local_tsk_'));
 }
 
 export function cleanPrefilledWaitingTitle(
@@ -443,7 +459,7 @@ function patchTaskAcrossCaches(
     return item;
   };
 
-  for (const keyPrefix of [['tasks', 'list'], ['tasks', 'linked']] as const) {
+  for (const keyPrefix of [TASKS_QUERY_KEYS.listRoot, TASKS_QUERY_KEYS.linkedRoot] as const) {
     queryClient.setQueriesData<readonly TaskResource[]>(
       { queryKey: keyPrefix },
       (prev) => {
@@ -458,7 +474,7 @@ function patchTaskAcrossCaches(
     );
   }
   queryClient.setQueriesData<TaskResource | undefined>(
-    { queryKey: ['tasks', 'detail'] },
+    { queryKey: TASKS_QUERY_KEYS.detailRoot },
     (prev) => {
       if (!prev) return prev;
       return applyToTask(prev) ?? prev;
@@ -517,7 +533,7 @@ export async function executeCrossAppNewTask(
 
   const insertIntoCaches = (created: TaskResource) => {
     queryClient.setQueriesData<readonly TaskResource[]>(
-      { queryKey: ['tasks', 'list', 'all'] },
+      { queryKey: TASKS_QUERY_KEYS.listView('all') },
       (prev) => (prev ? [created, ...prev] : [created]),
     );
     const matchingTargets = new Set<string>();
@@ -543,7 +559,7 @@ export async function executeCrossAppNewTask(
       );
       queryClient.setQueriesData<readonly TaskResource[]>(
         {
-          queryKey: ['tasks', 'linked', kind, 'multi'],
+          queryKey: TASKS_QUERY_KEYS.linkedMultiRoot(kind),
           predicate: (query) =>
             doesMultiLinkedQueryContainTarget(query.queryKey, kind, targetId),
         },
@@ -763,7 +779,7 @@ export async function executeAddToTaskLink(
     );
     queryClient.setQueriesData<readonly TaskResource[]>(
       {
-        queryKey: ['tasks', 'linked', normalizedLink.kind, 'multi'],
+        queryKey: TASKS_QUERY_KEYS.linkedMultiRoot(normalizedLink.kind),
         predicate: (query) =>
           doesMultiLinkedQueryContainTarget(
             query.queryKey,
@@ -924,7 +940,7 @@ export async function executeUndoAddToTaskLink(
     );
     queryClient.setQueriesData<readonly TaskResource[]>(
       {
-        queryKey: ['tasks', 'linked', normalizedLink.kind, 'multi'],
+        queryKey: TASKS_QUERY_KEYS.linkedMultiRoot(normalizedLink.kind),
         predicate: (query) =>
           doesMultiLinkedQueryContainTarget(
             query.queryKey,

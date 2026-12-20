@@ -28,11 +28,11 @@ import {
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
-import { AuthorizedImage, useOptionalCoreRuntime } from '@/core';
+import { useOptionalCoreRuntime } from '@/core';
 import { evictAuthorizedImageCache } from '@/core/AuthorizedImage';
 import { useResponsiveLayout } from '@/layout';
 import type { CacheStore } from '@/storage';
-import { shadowTokenToStyle } from '@/surfaces';
+import { PersonAvatar, shadowTokenToStyle } from '@/surfaces';
 import { useTheme } from '@/theme';
 
 import {
@@ -884,29 +884,19 @@ export function ContactEditorSheet({
 
         {/* Photo section & inline square cropper (<=512x512) */}
         <View style={styles.photoRow}>
-          <View
-            style={[
-              styles.avatar,
-              { backgroundColor: colors.bgSubtle, borderColor: colors.borderHairline },
-            ]}
-          >
-            {currentPhotoUri ? (
-              <AuthorizedImage
-                testID="contact-editor-photo-preview"
-                uri={currentPhotoUri}
-                style={styles.avatarImage}
-                fallback={
-                  <Text style={[typography.title, { color: colors.textSecondary }]}>
-                    {avatarInitials}
-                  </Text>
-                }
-              />
-            ) : (
-              <Text style={[typography.title, { color: colors.textSecondary }]}>
-                {avatarInitials}
-              </Text>
-            )}
-          </View>
+          <PersonAvatar
+            testID="contact-editor-avatar"
+            imageTestID="contact-editor-photo-preview"
+            name={
+              [names.first_name, names.last_name].filter(Boolean).join(' ') ||
+              names.organization ||
+              undefined
+            }
+            initials={avatarInitials}
+            colorSeed={baseline?.id || avatarInitials}
+            photoUrl={currentPhotoUri}
+            size={64}
+          />
 
           <View style={styles.photoControls}>
             {photosWritable ? (
@@ -1525,19 +1515,6 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: 14,
-  },
-  avatar: {
-    width: 64,
-    height: 64,
-    borderRadius: 32,
-    borderWidth: 1,
-    alignItems: 'center',
-    justifyContent: 'center',
-    overflow: 'hidden',
-  },
-  avatarImage: {
-    width: 64,
-    height: 64,
   },
   photoControls: {
     flex: 1,

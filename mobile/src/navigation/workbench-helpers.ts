@@ -15,6 +15,7 @@ import {
   weekdayOfCivilDate,
 } from '../calendar-primitives/wall-clock';
 import type { TaskLinkInputPayload, TaskLinkKind } from '../queue';
+import { matchSingleTokenContact } from '../screens/tasks/cross-app-helpers';
 
 export type WorkbenchTaskResource = components['schemas']['TaskResource'];
 export type WorkbenchStageResource = components['schemas']['ColumnResource'];
@@ -622,38 +623,6 @@ export function resolveWorkbenchDragTarget(input: {
     targetTask: hit.task,
     edge,
   };
-}
-
-function matchSingleTokenContact(
-  rawToken: string,
-  contacts: readonly QuickAddKnownContact[],
-): { label: string; contactQuery: string; contactId: string } | null {
-  const clean = rawToken.replace(/^@+/, '').trim();
-  if (!clean || contacts.length === 0) {
-    return null;
-  }
-  const lower = clean.toLowerCase();
-  const exactFull = contacts.find((c) => c.label.trim().toLowerCase() === lower);
-  if (exactFull) {
-    return {
-      label: `@${exactFull.label.trim()}`,
-      contactQuery: exactFull.label.trim(),
-      contactId: exactFull.id,
-    };
-  }
-  const firstMatches = contacts.filter((c) => {
-    const first = c.label.trim().split(/\s+/)[0]?.toLowerCase();
-    return first === lower;
-  });
-  if (firstMatches.length === 1 && firstMatches[0]) {
-    const chosen = firstMatches[0];
-    return {
-      label: `@${chosen.label.trim()}`,
-      contactQuery: chosen.label.trim(),
-      contactId: chosen.id,
-    };
-  }
-  return null;
 }
 
 /**

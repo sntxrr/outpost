@@ -16,13 +16,13 @@ import {
 import React, { useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
+  BackHandler,
   Modal,
   Pressable,
   SectionList,
   StyleSheet,
   Text,
   View,
-  type ModalProps,
   type SectionListRenderItemInfo,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -44,6 +44,7 @@ import {
   AppDrawer,
   AppDrawerTitleTrigger,
   ShellHeaderNewButton,
+  openInAppLink,
   resolveAppDrawerMode,
   useIsShellRouteActive,
   useOpenInAppTarget,
@@ -54,7 +55,11 @@ import {
 } from '@/navigation';
 import type { PendingChangesEngine } from '@/queue';
 import type { CacheStore, DurableWave2StagingStore } from '@/storage';
-import { shadowTokenToStyle, type SwipeSide } from '@/surfaces';
+import {
+  MODAL_SUPPORTED_ORIENTATIONS,
+  shadowTokenToStyle,
+  type SwipeSide,
+} from '@/surfaces';
 import { normalizeTag } from '@/tags';
 import {
   chromeMetrics as designChromeMetrics,
@@ -122,14 +127,6 @@ import {
   type TasksViewMode,
   type TimedReminderPreset,
 } from './types';
-
-const MODAL_SUPPORTED_ORIENTATIONS: NonNullable<ModalProps['supportedOrientations']> = [
-  'portrait',
-  'portrait-upside-down',
-  'landscape',
-  'landscape-left',
-  'landscape-right',
-];
 
 export interface TasksBoardRenderContext {
   readonly stages: readonly TaskColumnResource[];
@@ -1952,6 +1949,56 @@ function TasksScreenInner({
     setExpandedQuickAddDraft(null);
   }, []);
 
+  const handleDefaultOpenTaskLink = useCallback(
+    (link: TaskLinkResource) => {
+      if (link.status === 'deleted') {
+        setBanner({
+          kind: 'notice',
+          message: 'This linked item was deleted.',
+        });
+        return;
+      }
+      if (link.kind === 'note' || link.kind === 'file') {
+        setBanner({
+          kind: 'notice',
+          message:
+            link.kind === 'note'
+              ? 'Notes opens on the web app for now.'
+              : 'Drive files open on the web app for now.',
+        });
+        return;
+      }
+      const id =
+        link.kind === 'task' ? link.task_ref || link.target_id : link.target_id;
+      if (!id.trim()) {
+        return;
+      }
+      const result = openInAppLink(
+        `outpost-item://${encodeURIComponent(link.kind)}/${encodeURIComponent(id)}`,
+        { label: link.title },
+      );
+      if (!result.handled) {
+        setBanner({
+          kind: 'notice',
+          message:
+            result.reason === 'unbuilt_app'
+              ? 'This item opens on the web app for now.'
+              : 'Could not open this linked item.',
+        });
+      }
+    },
+    [],
+  );
+
+  const resolvedOnOpenLink = onOpenLink ?? handleDefaultOpenTaskLink;
+
+  const handleOpenNoteLink = useCallback(() => {
+    setBanner({
+      kind: 'notice',
+      message: 'Notes opens on the web app for now.',
+    });
+  }, []);
+
   const reminderDefaults = useMemo<TaskReminderDefaults>(
     () => ({
       timed:
@@ -1991,6 +2038,19 @@ function TasksScreenInner({
   const showDetailPane = activeDetailTaskId !== null || expandedQuickAddDraft !== null;
   const showTabletDetailPanel = showDetailPane && !layout.isPhone;
   const showPhoneDetailModal = showDetailPane && layout.isPhone;
+
+  useEffect(() => {
+    if (!showPhoneDetailModal) {
+      return;
+    }
+    const sub = BackHandler.addEventListener('hardwareBackPress', () => {
+      handleCloseDetailPane();
+      return true;
+    });
+    return () => {
+      sub.remove();
+    };
+  }, [handleCloseDetailPane, showPhoneDetailModal]);
 
   const boardContext: TasksBoardRenderContext = {
     stages,
@@ -2343,7 +2403,8 @@ function TasksScreenInner({
                 stagingStore={stagingStore}
                 isOffline={isOffline}
                 now={explicitNow}
-                onOpenLink={onOpenLink}
+                onOpenLink={resolvedOnOpenLink}
+                onOpenNoteLink={handleOpenNoteLink}
                 onDraftCreated={(created) => {
                   setExpandedQuickAddDraft(null);
                   setActiveDetailTaskId(created.id);
@@ -2362,60 +2423,55 @@ function TasksScreenInner({
         </View>
       </AppDrawer>
 
-      {/* Phone full-height slide-up Task Detail sheet (#1124) */}
-      <Modal
-        testID="tasks-detail-phone-modal-host"
-        visible={showPhoneDetailModal}
-        animationType="fade"
-        supportedOrientations={MODAL_SUPPORTED_ORIENTATIONS}
-        onRequestClose={handleCloseDetailPane}
-      >
-        {showPhoneDetailModal ? (
-          <View
-            testID="tasks-detail-phone-modal"
-            style={[styles.root, { backgroundColor: colors.bgCanvas }]}
-          >
-            <TaskDetailPane
-              task={activeDetailTask}
-              taskIdOrRef={activeDetailTaskId}
-              initialDraft={expandedQuickAddDraft}
-              stages={stages}
-              knownTasks={rawListTasks}
-              knownContacts={quickAddContactsQuery.data ?? []}
-              today={today}
-              timezone={timezone}
-              dateTimePrefs={dateTimePrefs}
-              reminderDefaults={reminderDefaults}
-              presentation="sheet"
-              apiClient={apiClient}
-              cacheStore={cacheStore}
-              queueEngine={queueEngine}
-              stagingStore={stagingStore}
-              isOffline={isOffline}
-              now={explicitNow}
-              onOpenLink={onOpenLink}
-              onDraftCreated={(created) => {
-                setExpandedQuickAddDraft(null);
-                setActiveDetailTaskId(created.id);
-              }}
-              onRegisterFlush={handleRegisterDetailFlush}
-              onTaskDeleted={() => {
-                handleCloseDetailPane();
-              }}
-              onNotice={(message, isError) =>
-                setBanner({ kind: 'notice', message, isError })
-              }
-              onClose={handleCloseDetailPane}
-            />
-          </View>
-        ) : null}
-      </Modal>
+      {/* Phone full-screen in-shell Task Detail view (#1124, W2) */}
+      {showPhoneDetailModal ? (
+        <View
+          testID="tasks-detail-phone-modal"
+          accessibilityViewIsModal
+          style={[styles.phoneDetailOverlay, { backgroundColor: colors.bgCanvas }]}
+        >
+          <TaskDetailPane
+            task={activeDetailTask}
+            taskIdOrRef={activeDetailTaskId}
+            initialDraft={expandedQuickAddDraft}
+            stages={stages}
+            knownTasks={rawListTasks}
+            knownContacts={quickAddContactsQuery.data ?? []}
+            today={today}
+            timezone={timezone}
+            dateTimePrefs={dateTimePrefs}
+            reminderDefaults={reminderDefaults}
+            presentation="sheet"
+            apiClient={apiClient}
+            cacheStore={cacheStore}
+            queueEngine={queueEngine}
+            stagingStore={stagingStore}
+            isOffline={isOffline}
+            now={explicitNow}
+            onOpenLink={resolvedOnOpenLink}
+            onOpenNoteLink={handleOpenNoteLink}
+            onDraftCreated={(created) => {
+              setExpandedQuickAddDraft(null);
+              setActiveDetailTaskId(created.id);
+            }}
+            onRegisterFlush={handleRegisterDetailFlush}
+            onTaskDeleted={() => {
+              handleCloseDetailPane();
+            }}
+            onNotice={(message, isError) =>
+              setBanner({ kind: 'notice', message, isError })
+            }
+            onClose={handleCloseDetailPane}
+          />
+        </View>
+      ) : null}
 
       {/* Snooze preset sheet */}
       <Modal
         visible={snoozeTarget !== null && !customSnoozePickerOpen}
         transparent
         animationType="fade"
+        supportedOrientations={MODAL_SUPPORTED_ORIENTATIONS}
         onRequestClose={() => setSnoozeTarget(null)}
       >
         <Pressable
@@ -2767,5 +2823,13 @@ const styles = StyleSheet.create({
   },
   snoozeCustomRow: {
     borderTopWidth: 1,
+  },
+  phoneDetailOverlay: {
+    position: 'absolute',
+    top: 0,
+    right: 0,
+    bottom: 0,
+    left: 0,
+    zIndex: 25,
   },
 });

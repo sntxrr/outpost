@@ -25,6 +25,7 @@ import Svg, { Circle, Defs, Mask, Rect } from 'react-native-svg';
 import { scheduleOnRN } from 'react-native-worklets';
 
 import { useResponsiveLayout } from '@/layout';
+import { MODAL_SUPPORTED_ORIENTATIONS } from '@/surfaces';
 import { useTheme } from '@/theme';
 
 import {
@@ -636,6 +637,7 @@ export function ContactPhotoCropModal({
       visible={visible}
       transparent={false}
       animationType="slide"
+      supportedOrientations={MODAL_SUPPORTED_ORIENTATIONS}
       onRequestClose={onCancel}
     >
       <ContactPhotoCropContent

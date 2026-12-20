@@ -1,3 +1,4 @@
+import { QueryClientContext } from '@tanstack/react-query';
 import {
   AlertTriangle,
   ChevronRight,
@@ -8,6 +9,7 @@ import {
 } from 'lucide-react-native';
 import React, {
   useCallback,
+  useContext,
   useEffect,
   useMemo,
   useRef,
@@ -24,17 +26,25 @@ import {
   type InstanceReachabilityState,
   type OfflineIndicatorRenderer,
 } from '../core';
-import type { PendingChangesEngine, PendingChangesSnapshot } from '../queue';
+import type {
+  PendingChangesEngine,
+  PendingChangesSnapshot,
+  ReloadLatestTaskDescriptionResult,
+} from '../queue';
 import {
-  MODAL_SUPPORTED_ORIENTATIONS,
   PendingCalendarConfirmPrompt,
   listHeldAttendeeNotifyCalendarItems,
 } from '../queue/PendingCalendarConfirmPrompt';
 import { SyncIssuesSheet, listSyncIssueRecords } from '../queue/SyncIssuesSheet';
+import { TASKS_QUERY_KEYS } from '../screens/tasks/query-keys';
 import type { PendingChangeRecord } from '../storage/durable-db';
-import type { DurableWave2StagingStore } from '../storage/durable-wave2-staging';
-import { HairlineDivider } from '../surfaces';
+import type {
+  DurableWave2StagingStore,
+  TaskDescriptionConflictSnapshot,
+} from '../storage/durable-wave2-staging';
+import { HairlineDivider, MODAL_SUPPORTED_ORIENTATIONS } from '../surfaces';
 import { useTheme } from '../theme';
+import { openInAppLink } from './link-router';
 
 const EMPTY_QUEUE_SNAPSHOT: PendingChangesSnapshot = {
   engineState: 'idle',
@@ -210,6 +220,7 @@ export function OfflineIndicator({
 }: OfflineIndicatorProps) {
   const coreRuntime = useOptionalCoreRuntime();
   const mobileRuntime = useOptionalMobileRuntime();
+  const queryClient = useContext(QueryClientContext);
   const { theme } = useTheme();
   const { colors, spacing, typography, radii, surfaceMetrics } = theme;
 
@@ -299,6 +310,44 @@ export function OfflineIndicator({
       setSheetOpen(true);
     },
     [heldCalendarItems],
+  );
+
+  const handleOpenDescriptionConflict = useCallback(
+    (record: PendingChangeRecord, conflict: TaskDescriptionConflictSnapshot | null) => {
+      setSheetOpen(false);
+      const payload =
+        record.payload && typeof record.payload === 'object'
+          ? (record.payload as Record<string, unknown>)
+          : null;
+      const taskId = (
+        conflict?.taskId ||
+        record.entityId ||
+        (typeof payload?.serverTaskId === 'string' ? payload.serverTaskId : '') ||
+        (typeof payload?.localTaskId === 'string' ? payload.localTaskId : '')
+      ).trim();
+      if (!taskId) {
+        return;
+      }
+      openInAppLink(`outpost-item://task/${encodeURIComponent(taskId)}`, {
+        label: record.displayLabel ?? undefined,
+      });
+    },
+    [],
+  );
+
+  const handleTaskDescriptionReloaded = useCallback(
+    (result: ReloadLatestTaskDescriptionResult) => {
+      if (!queryClient) {
+        return;
+      }
+      void queryClient.invalidateQueries({
+        queryKey: TASKS_QUERY_KEYS.detail(result.taskId),
+      });
+      void queryClient.invalidateQueries({
+        queryKey: TASKS_QUERY_KEYS.root,
+      });
+    },
+    [queryClient],
   );
 
   const showOfflineBanner = Boolean(
@@ -506,6 +555,8 @@ export function OfflineIndicator({
               stagingStore={stagingStore}
               snapshot={explicitQueueSnapshot}
               appState={appState}
+              onOpenDescriptionConflict={handleOpenDescriptionConflict}
+              onTaskDescriptionReloaded={handleTaskDescriptionReloaded}
             />
           ) : (
             <PendingCalendarConfirmPrompt
