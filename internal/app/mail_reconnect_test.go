@@ -2,6 +2,7 @@ package app_test
 
 import (
 	"bytes"
+	"encoding/json"
 	"net/http"
 	"runtime"
 	"strings"
@@ -23,11 +24,22 @@ func getMailAccountHTTP(t *testing.T, f isolationFixture, accountID string) (mai
 	return decodeIsolation[mail.MailAccountResource](t, body), body
 }
 
-// postSyncNow asks for an immediate sync and returns the response.
-func postSyncNow(t *testing.T, f isolationFixture, accountID string, wantStatus int, wantCode string) {
+// postSyncNow asks for an immediate sync and returns the accepted job ID when
+// wantStatus is 202 Accepted.
+func postSyncNow(t *testing.T, f isolationFixture, accountID string, wantStatus int, wantCode string) string {
 	t.Helper()
 	resp, body := doJSONReq(t, f.ti, http.MethodPost, mailAccountsPath+"/"+accountID+"/sync", nil, f.aliceCookie, sameOriginHeaders(f.ti))
 	assertAccountStatus(t, resp, body, wantStatus, wantCode)
+	if wantStatus != http.StatusAccepted {
+		return ""
+	}
+	var accepted struct {
+		JobID string `json:"job_id"`
+	}
+	if err := json.Unmarshal(body, &accepted); err != nil {
+		t.Fatalf("decode sync accepted: %v", err)
+	}
+	return accepted.JobID
 }
 
 func reconnectHTTP(t *testing.T, f isolationFixture, accountID string, payload map[string]any, wantStatus int, wantCode string) ([]byte, *http.Response) {
@@ -75,10 +87,10 @@ func TestMailReconnectPauseAndResumeHTTP(t *testing.T) {
 	before, _ := getMailAccountHTTP(t, f.isolationFixture, f.account.ID)
 
 	const rotated = "rotated-app-password"
+	waitForNoPendingJobs(t, f.isolationFixture, mail.KindSyncAccount)
 	f.box.SetPassword(rotated)
-	resp, body := doJSONReq(t, f.ti, http.MethodPost, mailAccountsPath+"/"+f.account.ID+"/sync", nil, f.aliceCookie, sameOriginHeaders(f.ti))
-	assertAccountStatus(t, resp, body, http.StatusAccepted, "")
-	frames := f.stream.collectUntilJob(t, mail.KindSyncAccount, "failed")
+	jobID := postSyncNow(t, f.isolationFixture, f.account.ID, http.StatusAccepted, "")
+	frames := f.stream.collectUntilJobID(t, jobID, mail.KindSyncAccount, "failed")
 	findFrame(t, frames, sse.EventSyncStatus, syncStatus(f.account.ID, "auth_error"))
 
 	paused, raw := getMailAccountHTTP(t, f.isolationFixture, f.account.ID)
@@ -141,7 +153,7 @@ func TestMailReconnectPauseAndResumeHTTP(t *testing.T) {
 	}
 
 	// A stale If-Match is refused before any sign-in.
-	resp, body = doJSONReq(t, f.ti, http.MethodPost, mailAccountsPath+"/"+f.account.ID+"/reconnect",
+	resp, body := doJSONReq(t, f.ti, http.MethodPost, mailAccountsPath+"/"+f.account.ID+"/reconnect",
 		map[string]any{"imap_password": rotated}, f.aliceCookie, f.headers("If-Match", before.ETag))
 	assertAccountStatus(t, resp, body, http.StatusPreconditionFailed, "version_conflict")
 

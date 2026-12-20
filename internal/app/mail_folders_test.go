@@ -21,16 +21,23 @@ import (
 // waiting on one that may never come.
 func (s *mailSSEStream) collectUntilJob(t *testing.T, kind, wantStatus string) []sseFrame {
 	t.Helper()
+	return s.collectUntilJobID(t, "", kind, wantStatus)
+}
+
+// collectUntilJobID reads the stream until the named job (or any job of kind
+// when jobID is empty) finishes and returns every frame up to it.
+func (s *mailSSEStream) collectUntilJobID(t *testing.T, jobID, kind, wantStatus string) []sseFrame {
+	t.Helper()
 	var frames []sseFrame
 	for {
 		select {
 		case <-t.Context().Done():
-			t.Fatalf("test context ended waiting for %s: %v", kind, t.Context().Err())
+			t.Fatalf("test context ended waiting for %s (%s): %v", kind, jobID, t.Context().Err())
 		case err := <-s.errCh:
-			t.Fatalf("SSE stream error waiting for %s: %v", kind, err)
+			t.Fatalf("SSE stream error waiting for %s (%s): %v", kind, jobID, err)
 		case frame, ok := <-s.events:
 			if !ok {
-				t.Fatalf("SSE stream closed before %s finished", kind)
+				t.Fatalf("SSE stream closed before %s (%s) finished", kind, jobID)
 			}
 			frames = append(frames, frame)
 			if frame.Event != sse.EventJobUpdated {
@@ -38,6 +45,9 @@ func (s *mailSSEStream) collectUntilJob(t *testing.T, kind, wantStatus string) [
 			}
 			var ev sse.JobUpdatedEvent
 			if json.Unmarshal([]byte(frame.Data), &ev) != nil || ev.Kind != kind {
+				continue
+			}
+			if jobID != "" && ev.JobID != jobID {
 				continue
 			}
 			switch ev.Status {

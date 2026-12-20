@@ -710,10 +710,11 @@ func TestMailOAuthRevokedPausesUntilReconnectHTTP(t *testing.T) {
 		t.Fatalf("wait for IDLE: %v", err)
 	}
 
+	waitForNoPendingJobs(t, f.isolationFixture, mail.KindSyncAccount)
 	f.token.set(func(e *mailTokenEndpoint) { e.revoked = true })
 	f.box.SetAccessToken("")
-	postSyncNow(t, f.isolationFixture, acct.ID, http.StatusAccepted, "")
-	frames := f.stream.collectUntilJob(t, mail.KindSyncAccount, "failed")
+	jobID := postSyncNow(t, f.isolationFixture, acct.ID, http.StatusAccepted, "")
+	frames := f.stream.collectUntilJobID(t, jobID, mail.KindSyncAccount, "failed")
 	findFrame(t, frames, sse.EventSyncStatus, syncStatus(acct.ID, "auth_error"))
 	paused, raw := getMailAccountHTTP(t, f.isolationFixture, acct.ID)
 	if paused.State != "reauthorization_required" || paused.LastError != mail.ErrMailAuthFailed.Error() {
