@@ -5,6 +5,7 @@ import {
   type components,
   type OutpostApiClient,
 } from '@outpost/api-client';
+import type { QuickAddKnownContact } from '@outpost/tasks-quick-add';
 import {
   keepPreviousData,
   useInfiniteQuery,
@@ -97,6 +98,7 @@ export const TASKS_QUERY_KEYS = {
   paged: (view: 'archive' | 'trash', timezone: string, limit: number) =>
     ['tasks', 'paged', view, timezone, limit] as const,
   detail: (idOrRef: string) => ['tasks', 'detail', idOrRef] as const,
+  quickAddContacts: ['tasks', 'quick-add-contacts'] as const,
   preferences: PREFERENCES_QUERY_KEY,
 } as const;
 
@@ -153,6 +155,38 @@ export async function fetchTaskPreferences(
       signal: options?.signal,
     }),
   );
+}
+
+/**
+ * Fetches existing Contacts for Quick-Add `@contact` resolution (`B3`),
+ * returning `{ id, label }` pairs matching web Quick-Add's existing-contacts rule.
+ */
+export async function fetchQuickAddContacts(
+  apiClient: OutpostApiClient,
+  options?: { readonly signal?: AbortSignal },
+): Promise<readonly QuickAddKnownContact[]> {
+  try {
+    const data = requireData(
+      await apiClient.GET('/api/v1/contacts', {
+        signal: options?.signal,
+        params: { query: { limit: 200 } },
+      }),
+    );
+    const out: QuickAddKnownContact[] = [];
+    for (const item of data.items ?? []) {
+      const displayName =
+        item.display_name?.trim() ||
+        [item.first_name, item.last_name].filter(Boolean).join(' ').trim() ||
+        item.email?.trim() ||
+        '';
+      if (item.id && displayName) {
+        out.push({ id: item.id, label: displayName });
+      }
+    }
+    return out;
+  } catch {
+    return [];
+  }
 }
 
 export interface FetchTasksForViewOptions {
@@ -314,6 +348,18 @@ export function useTaskPreferencesQuery(
     enabled: Boolean(apiClient) && enabled,
     placeholderData: keepPreviousData,
     queryFn: ({ signal }) => fetchTaskPreferences(apiClient!, { signal }),
+  });
+}
+
+export function useQuickAddContactsQuery(
+  apiClient: OutpostApiClient | null,
+  enabled = true,
+): UseQueryResult<readonly QuickAddKnownContact[], Error> {
+  return useQuery({
+    queryKey: TASKS_QUERY_KEYS.quickAddContacts,
+    enabled: Boolean(apiClient) && enabled,
+    placeholderData: keepPreviousData,
+    queryFn: ({ signal }) => fetchQuickAddContacts(apiClient!, { signal }),
   });
 }
 
@@ -1624,6 +1670,8 @@ export async function executeTaskMove(
     queryClient,
   } = input;
 
+  const idempotencyKey = newIdempotencyKey();
+
   const applyOptimisticMove = () => {
     queryClient.setQueriesData<readonly TaskResource[]>(
       { queryKey: ['tasks', 'list'] },
@@ -1643,12 +1691,15 @@ export async function executeTaskMove(
     );
   };
 
-  const enqueueOffline = async (): Promise<TaskMutationOutcome<CompleteTaskResource>> => {
+  const enqueueOffline = async (
+    alreadyOptimisticallyApplied: boolean,
+  ): Promise<TaskMutationOutcome<CompleteTaskResource>> => {
     if (!queueEngine || !stagingStore) {
       return { status: 'error', message: 'Offline queue is unavailable.' };
     }
     const record = await enqueueTaskMove(queueEngine, stagingStore, {
       serverTaskId: task.id,
+      idempotencyKey,
       ifMatch: task.etag ?? null,
       columnId,
       beforeId,
@@ -1665,16 +1716,30 @@ export async function executeTaskMove(
         ? `Make "${task.title}" a subtask`
         : `Move "${task.title}"`,
     });
-    applyOptimisticMove();
+    if (!alreadyOptimisticallyApplied) {
+      applyOptimisticMove();
+    }
     return { status: 'queued', record };
   };
 
   if (isOffline) {
-    return enqueueOffline();
+    return enqueueOffline(false);
   }
   if (!apiClient) {
     return { status: 'error', message: 'Not connected to Instance.' };
   }
+
+  // S7: Apply optimistic move immediately before awaiting server reply, capturing
+  // prior snapshots so we can roll back cleanly on non-network server errors.
+  const priorSnapshots = queryClient.getQueriesData<readonly TaskResource[]>({
+    queryKey: ['tasks', 'list'],
+  });
+  const rollbackOptimisticMove = () => {
+    for (const [key, data] of priorSnapshots) {
+      queryClient.setQueryData(key, data);
+    }
+  };
+  applyOptimisticMove();
 
   try {
     const moved = requireData(
@@ -1683,7 +1748,7 @@ export async function executeTaskMove(
           path: { id: task.id },
           query: { timezone },
           header: {
-            'Idempotency-Key': newIdempotencyKey(),
+            'Idempotency-Key': idempotencyKey,
             ...(task.etag ? { 'If-Match': task.etag } : {}),
           },
         },
@@ -1695,13 +1760,13 @@ export async function executeTaskMove(
         },
       }),
     );
-    applyOptimisticMove();
     invalidateTasksQueries(queryClient);
     return { status: 'sent', data: moved };
   } catch (err) {
     if (isLikelyNetworkError(err) && queueEngine && stagingStore) {
-      return enqueueOffline();
+      return enqueueOffline(true);
     }
+    rollbackOptimisticMove();
     return {
       status: 'error',
       message: err instanceof Error ? err.message : 'Could not move task.',
@@ -1921,6 +1986,8 @@ export async function executeTaskCreate(
     return { status: 'error', message: 'Enter a task title.' };
   }
   const normalizedTags = normalizeTagList(tags);
+  // S9: Reuse the exact same Idempotency-Key across online POST and network-error offline fallback.
+  const idempotencyKey = newIdempotencyKey();
 
   const resolveInboxOrFirstStageId = (): string => {
     if (columnId) {
@@ -1944,6 +2011,7 @@ export async function executeTaskCreate(
     }
     const resolvedColumnId = resolveInboxOrFirstStageId();
     const res = await enqueueTaskCreate(queueEngine, stagingStore, {
+      idempotencyKey,
       task: {
         title: trimmedTitle,
         ...(resolvedColumnId ? { column_id: resolvedColumnId } : {}),
@@ -1995,7 +2063,7 @@ export async function executeTaskCreate(
       await apiClient.POST('/api/v1/tasks', {
         params: {
           query: { timezone },
-          header: { 'Idempotency-Key': newIdempotencyKey() },
+          header: { 'Idempotency-Key': idempotencyKey },
         },
         body: {
           title: trimmedTitle,

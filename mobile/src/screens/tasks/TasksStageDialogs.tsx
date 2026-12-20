@@ -12,7 +12,7 @@ import {
   WifiOff,
   X,
 } from 'lucide-react-native';
-import React, { memo, useCallback, useEffect, useMemo, useState } from 'react';
+import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Modal,
@@ -106,22 +106,38 @@ export const TasksStageDialogs = memo(function TasksStageDialogs({
     return stages.filter((s) => s.id !== mode.stage.id);
   }, [mode, stages]);
 
+  // S8: Key form initialization strictly on dialog mode identity so background
+  // `stages` SSE reloads never wipe typed input or reset `busy`.
+  const modeKey = mode
+    ? 'stage' in mode
+      ? `${mode.kind}:${mode.stage.id}`
+      : mode.kind
+    : null;
+  const latestModeRef = useRef(mode);
+  const latestStagesRef = useRef(stages);
+  latestModeRef.current = mode;
+  latestStagesRef.current = stages;
+
   useEffect(() => {
-    if (!mode) {
+    const activeMode = latestModeRef.current;
+    if (!modeKey || !activeMode) {
       return;
     }
     setErrorMessage(null);
     setBusy(false);
-    if (mode.kind === 'add') {
+    if (activeMode.kind === 'add') {
       setNameInput('');
-    } else if (mode.kind === 'rename') {
-      setNameInput(mode.stage.name);
-    } else if (mode.kind === 'delete') {
-      const inbox = stages.find((s) => s.role === 'inbox' && s.id !== mode.stage.id);
-      const fallback = stages.find((s) => s.id !== mode.stage.id);
+    } else if (activeMode.kind === 'rename') {
+      setNameInput(activeMode.stage.name);
+    } else if (activeMode.kind === 'delete') {
+      const currentStages = latestStagesRef.current;
+      const inbox = currentStages.find(
+        (s) => s.role === 'inbox' && s.id !== activeMode.stage.id,
+      );
+      const fallback = currentStages.find((s) => s.id !== activeMode.stage.id);
       setTransferToStageId(inbox?.id ?? fallback?.id ?? '');
     }
-  }, [mode, stages]);
+  }, [modeKey]);
 
   const handleSubmitName = useCallback(async () => {
     if (!mode || (mode.kind !== 'add' && mode.kind !== 'rename') || busy) {

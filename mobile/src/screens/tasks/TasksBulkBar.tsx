@@ -10,7 +10,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react-native';
-import React, { memo, useMemo, useState } from 'react';
+import React, { memo, useEffect, useMemo, useState } from 'react';
 import { Modal, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
@@ -110,8 +110,14 @@ export const TasksBulkBar = memo(function TasksBulkBar({
   const [subSheet, setSubSheet] = useState<BulkSubSheet>(null);
   const [tagPickerOpen, setTagPickerOpen] = useState(false);
   const [duePickerOpen, setDuePickerOpen] = useState(false);
+  const [confirmingDelete, setConfirmingDelete] = useState(false);
 
   const count = selectedTasks.length;
+
+  // Reset inline delete confirmation whenever selection changes or clears.
+  useEffect(() => {
+    setConfirmingDelete(false);
+  }, [count]);
   const overLimit = count > 100;
   const disabled = busy || overLimit || count === 0;
   const canMove =
@@ -218,91 +224,139 @@ export const TasksBulkBar = memo(function TasksBulkBar({
           ) : null}
         </View>
 
-        {/* 3 primary icon actions: Move, Tag, Delete + ⋯ overflow */}
-        <View style={styles.iconGroup}>
-          <Pressable
-            testID="tasks-bulk-move"
-            disabled={!canMove}
-            onPress={() => setSubSheet('move')}
-            accessibilityRole="button"
-            accessibilityLabel="Move to Stage"
-            accessibilityState={{ disabled: !canMove }}
-            style={({ pressed }) => [
-              styles.iconAction,
-              {
-                borderRadius: buttonRadius,
-                backgroundColor: pressed ? colors.bgHover : colors.bgSubtle,
-                borderColor: colors.borderHairline,
-                opacity: canMove ? 1 : 0.45,
-              },
-            ]}
-          >
-            <ArrowRightLeft size={16} color={colors.textPrimary} strokeWidth={2} />
-          </Pressable>
+        {/* 3 primary icon actions: Move, Tag, Delete (two-step inline confirm) + ⋯ overflow */}
+        {confirmingDelete ? (
+          <View style={styles.confirmGroup}>
+            <Pressable
+              testID="tasks-bulk-delete-cancel"
+              disabled={busy}
+              onPress={() => setConfirmingDelete(false)}
+              accessibilityRole="button"
+              accessibilityLabel="Cancel delete"
+              style={({ pressed }) => [
+                styles.confirmBtn,
+                {
+                  borderRadius: buttonRadius,
+                  borderColor: colors.borderHairline,
+                  backgroundColor: pressed ? colors.bgHover : colors.bgSubtle,
+                },
+              ]}
+            >
+              <Text style={[typography.caption, { color: colors.textSecondary }]}>
+                Cancel
+              </Text>
+            </Pressable>
+            <Pressable
+              testID="tasks-bulk-delete-confirm"
+              disabled={disabled}
+              onPress={() => {
+                setConfirmingDelete(false);
+                void onDelete();
+              }}
+              accessibilityRole="button"
+              accessibilityLabel={`Confirm delete ${count} ${count === 1 ? 'task' : 'tasks'}`}
+              accessibilityState={{ disabled }}
+              style={({ pressed }) => [
+                styles.confirmBtn,
+                {
+                  borderRadius: buttonRadius,
+                  borderColor: colors.statusErr,
+                  backgroundColor: colors.statusErr,
+                  opacity: disabled ? 0.45 : pressed ? 0.85 : 1,
+                },
+              ]}
+            >
+              <Text style={[typography.caption, { color: colors.accentFg, fontWeight: '600' }]}>
+                {`Confirm delete (${count})`}
+              </Text>
+            </Pressable>
+          </View>
+        ) : (
+          <View style={styles.iconGroup}>
+            <Pressable
+              testID="tasks-bulk-move"
+              disabled={!canMove}
+              onPress={() => setSubSheet('move')}
+              accessibilityRole="button"
+              accessibilityLabel="Move to Stage"
+              accessibilityState={{ disabled: !canMove }}
+              style={({ pressed }) => [
+                styles.iconAction,
+                {
+                  borderRadius: buttonRadius,
+                  backgroundColor: pressed ? colors.bgHover : colors.bgSubtle,
+                  borderColor: colors.borderHairline,
+                  opacity: canMove ? 1 : 0.45,
+                },
+              ]}
+            >
+              <ArrowRightLeft size={16} color={colors.textPrimary} strokeWidth={2} />
+            </Pressable>
 
-          <Pressable
-            testID="tasks-bulk-tag"
-            disabled={disabled}
-            onPress={() => {
-              setOptimisticTags(null);
-              setTagPickerOpen(true);
-            }}
-            accessibilityRole="button"
-            accessibilityLabel="Tag selected tasks"
-            accessibilityState={{ disabled }}
-            style={({ pressed }) => [
-              styles.iconAction,
-              {
-                borderRadius: buttonRadius,
-                backgroundColor: pressed ? colors.bgHover : colors.bgSubtle,
-                borderColor: colors.borderHairline,
-                opacity: disabled ? 0.45 : 1,
-              },
-            ]}
-          >
-            <Tag size={16} color={colors.textPrimary} strokeWidth={2} />
-          </Pressable>
+            <Pressable
+              testID="tasks-bulk-tag"
+              disabled={disabled}
+              onPress={() => {
+                setOptimisticTags(null);
+                setTagPickerOpen(true);
+              }}
+              accessibilityRole="button"
+              accessibilityLabel="Tag selected tasks"
+              accessibilityState={{ disabled }}
+              style={({ pressed }) => [
+                styles.iconAction,
+                {
+                  borderRadius: buttonRadius,
+                  backgroundColor: pressed ? colors.bgHover : colors.bgSubtle,
+                  borderColor: colors.borderHairline,
+                  opacity: disabled ? 0.45 : 1,
+                },
+              ]}
+            >
+              <Tag size={16} color={colors.textPrimary} strokeWidth={2} />
+            </Pressable>
 
-          <Pressable
-            testID="tasks-bulk-delete"
-            disabled={disabled}
-            onPress={() => void onDelete()}
-            accessibilityRole="button"
-            accessibilityLabel="Delete selected tasks"
-            accessibilityState={{ disabled }}
-            style={({ pressed }) => [
-              styles.iconAction,
-              {
-                borderRadius: buttonRadius,
-                backgroundColor: pressed ? colors.bgHover : colors.bgSubtle,
-                borderColor: colors.borderHairline,
-                opacity: disabled ? 0.45 : 1,
-              },
-            ]}
-          >
-            <Trash2 size={16} color={colors.statusErr} strokeWidth={2} />
-          </Pressable>
+            <Pressable
+              testID="tasks-bulk-delete"
+              disabled={disabled}
+              onPress={() => setConfirmingDelete(true)}
+              accessibilityRole="button"
+              accessibilityLabel={`Delete ${count} ${count === 1 ? 'task' : 'tasks'}`}
+              accessibilityState={{ disabled }}
+              style={({ pressed }) => [
+                styles.iconAction,
+                {
+                  borderRadius: buttonRadius,
+                  backgroundColor: pressed ? colors.bgHover : colors.bgSubtle,
+                  borderColor: colors.borderHairline,
+                  opacity: disabled ? 0.45 : 1,
+                },
+              ]}
+            >
+              <Trash2 size={16} color={colors.statusErr} strokeWidth={2} />
+            </Pressable>
 
-          <Pressable
-            testID="tasks-bulk-more"
-            disabled={disabled}
-            onPress={() => setSubSheet('more')}
-            accessibilityRole="button"
-            accessibilityLabel="More bulk actions"
-            accessibilityState={{ disabled }}
-            style={({ pressed }) => [
-              styles.iconAction,
-              {
-                borderRadius: buttonRadius,
-                backgroundColor: pressed ? colors.bgHover : colors.bgSubtle,
-                borderColor: colors.borderHairline,
-                opacity: disabled ? 0.45 : 1,
-              },
-            ]}
-          >
-            <MoreHorizontal size={16} color={colors.textPrimary} strokeWidth={2} />
-          </Pressable>
-        </View>
+            <Pressable
+              testID="tasks-bulk-more"
+              disabled={disabled}
+              onPress={() => setSubSheet('more')}
+              accessibilityRole="button"
+              accessibilityLabel="More bulk actions"
+              accessibilityState={{ disabled }}
+              style={({ pressed }) => [
+                styles.iconAction,
+                {
+                  borderRadius: buttonRadius,
+                  backgroundColor: pressed ? colors.bgHover : colors.bgSubtle,
+                  borderColor: colors.borderHairline,
+                  opacity: disabled ? 0.45 : 1,
+                },
+              ]}
+            >
+              <MoreHorizontal size={16} color={colors.textPrimary} strokeWidth={2} />
+            </Pressable>
+          </View>
+        )}
       </View>
 
       {/* Move / Overflow / Priority modal sheet */}
@@ -550,6 +604,18 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: 6,
+  },
+  confirmGroup: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  confirmBtn: {
+    minHeight: 36,
+    paddingHorizontal: 10,
+    borderWidth: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   iconAction: {
     width: 40,

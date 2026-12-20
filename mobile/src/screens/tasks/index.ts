@@ -10,6 +10,7 @@ export {
   type TasksTrashViewProps,
 } from './TasksArchiveTrashView';
 export {
+  BOARD_ADD_STAGE_FOOTER_WIDTH,
   BOARD_EDGE_AUTOSCROLL_MAX_STEP,
   BOARD_EDGE_AUTOSCROLL_ZONE,
   BOARD_NEST_HOLD_MS,
@@ -28,6 +29,7 @@ export {
 export {
   TasksQuickAddSheet,
   type TasksQuickAddExpandDraft,
+  type TasksQuickAddKnownLink,
   type TasksQuickAddSheetProps,
 } from './TasksQuickAddSheet';
 export {
@@ -70,6 +72,7 @@ export {
   executeTaskUncomplete,
   executeUndoOfflineTaskDelete,
   fetchPagedTasksPage,
+  fetchQuickAddContacts,
   fetchTaskCounts,
   fetchTaskPreferences,
   fetchTaskStages,
@@ -84,6 +87,7 @@ export {
   setTasksListPreferencesTextFileStore,
   useLocalToday,
   usePagedTasksQuery,
+  useQuickAddContactsQuery,
   useTaskCountsQuery,
   useTaskPreferencesQuery,
   useTaskStagesQuery,

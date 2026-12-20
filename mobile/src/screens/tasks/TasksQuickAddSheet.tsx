@@ -35,6 +35,8 @@ import type { CalendarDateTimePreferences } from '@/calendar-primitives';
 import { useResponsiveLayout } from '@/layout';
 import type {
   PendingChangesEngine,
+  TaskLinkInputPayload,
+  TaskLinkKind,
   TaskWaitingOnInputPayload,
 } from '@/queue';
 import type { DurableWave2StagingStore } from '@/storage';
@@ -55,6 +57,13 @@ import {
   type TaskResource,
 } from './types';
 
+export interface TasksQuickAddKnownLink {
+  readonly kind: TaskLinkKind;
+  readonly targetId: string;
+  readonly label: string;
+  readonly ref?: string;
+}
+
 export interface TasksQuickAddExpandDraft {
   readonly rawInput: string;
   readonly title: string;
@@ -64,6 +73,8 @@ export interface TasksQuickAddExpandDraft {
   readonly dueTime?: string;
   readonly contacts: readonly string[];
   readonly links: readonly string[];
+  readonly resolvedLinks: readonly TaskLinkInputPayload[];
+  readonly waitingOn?: readonly TaskWaitingOnInputPayload[];
   readonly chips: readonly QuickAddParsedChip[];
 }
 
@@ -75,7 +86,16 @@ export interface TasksQuickAddSheetProps {
   readonly today: string;
   readonly timezone: string;
   readonly dateTimePrefs?: Partial<CalendarDateTimePreferences>;
+  /** Existing Contacts for live `@contact` resolution (matched contacts save as contact links). */
   readonly knownContacts?: readonly QuickAddKnownContact[];
+  /** Loaded Tasks for live `[[T-12]]` / `[[Task title]]` resolution. */
+  readonly knownTasks?: readonly TaskResource[];
+  /** Optional extra workspace link targets (e.g. notes, events, emails) for live `[[...]]` resolution. */
+  readonly knownLinks?: readonly TasksQuickAddKnownLink[];
+  /** Optional pre-attached links (e.g. from #1126 Add to Tasks). */
+  readonly initialLinks?: readonly TaskLinkInputPayload[];
+  /** Optional explicit pre-attached Waiting On items (e.g. #1126 Contact "Waiting on @Name"). */
+  readonly initialWaitingOn?: readonly TaskWaitingOnInputPayload[];
   readonly apiClient?: OutpostApiClient | null;
   readonly queueEngine?: PendingChangesEngine | null;
   readonly stagingStore?: DurableWave2StagingStore | null;
@@ -100,17 +120,167 @@ function buildChipRemoveKey(chip: QuickAddParsedChip, index: number): string {
       .replace(/[^a-z0-9_-]+/g, '-');
     return `contact-${slug}`;
   }
-  const slug = (chip.linkTarget ?? String(index))
+  const slug = (chip.targetId ?? chip.linkTarget ?? String(index))
     .toLowerCase()
     .replace(/[^a-z0-9_-]+/g, '-');
   return `link-${slug}`;
 }
 
+function dedupeTaskLinks(
+  items: readonly TaskLinkInputPayload[],
+): TaskLinkInputPayload[] {
+  const seen = new Set<string>();
+  const out: TaskLinkInputPayload[] = [];
+  for (const item of items) {
+    const key = `${item.kind}:${item.target_id}`;
+    if (!seen.has(key)) {
+      seen.add(key);
+      out.push(item);
+    }
+  }
+  return out;
+}
+
+function matchSingleTokenContact(
+  rawToken: string,
+  contacts: readonly QuickAddKnownContact[],
+): { label: string; contactQuery: string; contactId: string } | null {
+  const clean = rawToken.replace(/^@+/, '').trim();
+  if (!clean || contacts.length === 0) {
+    return null;
+  }
+  const lower = clean.toLowerCase();
+  const exactFull = contacts.find((c) => c.label.trim().toLowerCase() === lower);
+  if (exactFull) {
+    return {
+      label: `@${exactFull.label.trim()}`,
+      contactQuery: exactFull.label.trim(),
+      contactId: exactFull.id,
+    };
+  }
+  const firstMatches = contacts.filter((c) => {
+    const first = c.label.trim().split(/\s+/)[0]?.toLowerCase();
+    return first === lower;
+  });
+  if (firstMatches.length === 1 && firstMatches[0]) {
+    const chosen = firstMatches[0];
+    return {
+      label: `@${chosen.label.trim()}`,
+      contactQuery: chosen.label.trim(),
+      contactId: chosen.id,
+    };
+  }
+  return null;
+}
+
+function buildLinkLookup(
+  knownTasks: readonly TaskResource[],
+  knownLinks: readonly TasksQuickAddKnownLink[],
+): Map<string, { readonly kind: TaskLinkKind; readonly targetId: string; readonly label: string }> {
+  const map = new Map<
+    string,
+    { readonly kind: TaskLinkKind; readonly targetId: string; readonly label: string }
+  >();
+  for (const link of knownLinks) {
+    if (!link.targetId || !link.label.trim()) {
+      continue;
+    }
+    const entry = {
+      kind: link.kind,
+      targetId: link.targetId,
+      label: link.label.trim(),
+    };
+    map.set(link.label.trim().toLowerCase(), entry);
+    if (link.ref?.trim()) {
+      map.set(link.ref.trim().toLowerCase(), entry);
+    }
+  }
+  for (const task of knownTasks) {
+    if (task.deleted_at || task.archived_at) {
+      continue;
+    }
+    const entry = {
+      kind: 'task' as const,
+      targetId: task.id,
+      label: task.ref,
+    };
+    if (task.ref?.trim()) {
+      map.set(task.ref.trim().toLowerCase(), entry);
+      // Also allow unpadded T-12 for T-012 / T-12
+      const numMatch = /^t-0*(\d+)$/i.exec(task.ref.trim());
+      if (numMatch?.[1]) {
+        map.set(`t-${numMatch[1]}`, entry);
+      }
+    }
+    if (task.title?.trim()) {
+      const titleKey = task.title.trim().toLowerCase();
+      if (!map.has(titleKey)) {
+        map.set(titleKey, {
+          kind: 'task' as const,
+          targetId: task.id,
+          label: task.title.trim(),
+        });
+      }
+    }
+  }
+  return map;
+}
+
+function buildParserExtensions(
+  contacts: readonly QuickAddKnownContact[],
+  linkLookup: ReadonlyMap<
+    string,
+    { readonly kind: TaskLinkKind; readonly targetId: string; readonly label: string }
+  >,
+): QuickAddParserExtension {
+  return {
+    knownContacts: contacts,
+    parseContact: (rawToken: string) => matchSingleTokenContact(rawToken, contacts),
+    parseLink: (rawInner: string) => {
+      const parts = rawInner.split('|');
+      const targetKey = (parts[0] ?? '').trim().toLowerCase();
+      if (!targetKey) {
+        return null;
+      }
+      const match = linkLookup.get(targetKey);
+      if (!match) {
+        return null;
+      }
+      const displayLabel = (parts[1] ?? '').trim() || match.label;
+      return {
+        label: displayLabel,
+        linkTarget: `${match.kind}:${match.targetId}`,
+        linkKind: match.kind,
+        targetId: match.targetId,
+      };
+    },
+  };
+}
+
+function collectResolvedLinksFromChips(
+  chips: readonly QuickAddParsedChip[],
+  initialLinks: readonly TaskLinkInputPayload[],
+): TaskLinkInputPayload[] {
+  const links: TaskLinkInputPayload[] = [...initialLinks];
+  for (const chip of chips) {
+    if (chip.kind === 'contact' && chip.contactId) {
+      links.push({ kind: 'contact', target_id: chip.contactId });
+    } else if (chip.kind === 'link' && chip.linkKind && chip.targetId) {
+      links.push({ kind: chip.linkKind, target_id: chip.targetId });
+    }
+  }
+  return dedupeTaskLinks(links);
+}
+
 /**
  * Shared-parser Quick-Add sheet (#1123):
  * - Powered by `@outpost/tasks-quick-add` (`parseQuickAddInput`, `removeQuickAddChip`, `normalizeTag`).
- * - Shows live removable `#tag`, `@contact`, `[[link]]`, and natural date/time chips.
- * - Refuses token-only input cleanly with inline feedback.
+ * - Matches web Quick-Add semantics (`web/src/tasks/quick-add/submit.ts`):
+ *   - Matched `@contact` (existing Contacts only) renders as a live chip and saves in `links`
+ *     (`kind: 'contact'`); unmatched `@word` stays plain text in the title.
+ *   - Resolved `[[link]]` (e.g. `[[T-12]]` or known workspace items) renders as a live chip
+ *     and saves in `links`; unresolved `[[unknown]]` stays intact in the title (never discarded).
+ *   - Refuses token-only input cleanly (including bare `[[...]]` with no title words).
  * - Supports pre-selected `Stage` (using `"Stage"` wording everywhere).
  * - Submits online (`POST /api/v1/tasks` with `Idempotency-Key`) or offline (`enqueueTaskCreate`).
  * - Exposes expand button (`onExpandToFullSheet(draft)`) ready for #1124's full `Task` sheet.
@@ -125,7 +295,11 @@ export const TasksQuickAddSheet = memo(function TasksQuickAddSheet({
   today,
   timezone,
   dateTimePrefs,
-  knownContacts,
+  knownContacts = EMPTY_CONTACTS,
+  knownTasks = EMPTY_TASKS,
+  knownLinks = EMPTY_LINKS,
+  initialLinks = EMPTY_LINK_INPUTS,
+  initialWaitingOn,
   apiClient = null,
   queueEngine = null,
   stagingStore = null,
@@ -163,33 +337,14 @@ export const TasksQuickAddSheet = memo(function TasksQuickAddSheet({
     }
   }, [defaultStageId, initialText, visible]);
 
+  const linkLookup = useMemo(
+    () => buildLinkLookup(knownTasks, knownLinks),
+    [knownLinks, knownTasks],
+  );
+
   const parserExtensions = useMemo<QuickAddParserExtension>(
-    () => ({
-      knownContacts,
-      parseContact: (rawToken: string) => {
-        const clean = rawToken.replace(/^@+/, '').trim();
-        if (!clean) {
-          return null;
-        }
-        return {
-          label: `@${clean}`,
-          contactQuery: clean,
-        };
-      },
-      parseLink: (rawInner: string) => {
-        const parts = rawInner.split('|');
-        const target = (parts[0] ?? '').trim();
-        const label = (parts[1] ?? parts[0] ?? '').trim();
-        if (!target) {
-          return null;
-        }
-        return {
-          label,
-          linkTarget: target,
-        };
-      },
-    }),
-    [knownContacts],
+    () => buildParserExtensions(knownContacts, linkLookup),
+    [knownContacts, linkLookup],
   );
 
   const parsed = useMemo(
@@ -201,7 +356,29 @@ export const TasksQuickAddSheet = memo(function TasksQuickAddSheet({
     [inputText, parserExtensions, today],
   );
 
-  const canSubmit = !submitting && !parsed.tokenOnly && parsed.title.trim().length > 0;
+  // Also reject bare syntax token-only input such as `[[unknown]]` with no title words.
+  const bareSyntaxTokenOnly = useMemo(() => {
+    if (parsed.tokenOnly) {
+      return true;
+    }
+    if (!inputText.includes('[[')) {
+      return false;
+    }
+    const syntaxCheck = parseQuickAddInput(inputText, {
+      today,
+      extensions: {
+        ...parserExtensions,
+        parseLink: (rawInner: string) => {
+          const clean = rawInner.trim();
+          return clean ? { label: clean, linkTarget: clean } : null;
+        },
+      },
+    });
+    return syntaxCheck.tokenOnly;
+  }, [inputText, parsed.tokenOnly, parserExtensions, today]);
+
+  const isTokenOnly = parsed.tokenOnly || bareSyntaxTokenOnly;
+  const canSubmit = !submitting && !isTokenOnly && parsed.title.trim().length > 0;
 
   const handleRemoveChip = useCallback((chip: QuickAddParsedChip) => {
     setInputText((prev) => removeQuickAddChip(prev, chip));
@@ -224,15 +401,24 @@ export const TasksQuickAddSheet = memo(function TasksQuickAddSheet({
       dueTime: parsed.dueTime,
       contacts: parsed.contacts,
       links: parsed.links,
+      resolvedLinks: collectResolvedLinksFromChips(parsed.chips, initialLinks),
+      waitingOn: initialWaitingOn,
       chips: parsed.chips,
     });
-  }, [inputText, onExpandToFullSheet, parsed, selectedStageId]);
+  }, [
+    initialLinks,
+    initialWaitingOn,
+    inputText,
+    onExpandToFullSheet,
+    parsed,
+    selectedStageId,
+  ]);
 
   const handleSubmit = useCallback(async () => {
     if (submitting) {
       return;
     }
-    if (parsed.tokenOnly) {
+    if (isTokenOnly) {
       setErrorMessage('Add a task title alongside your tags, people, links, or due date.');
       return;
     }
@@ -244,33 +430,124 @@ export const TasksQuickAddSheet = memo(function TasksQuickAddSheet({
     setSubmitting(true);
     setErrorMessage(null);
     try {
-      const normalizedTags = parsed.tags
+      // Best-effort online resolution of unpicked [[...]] / @mention tokens,
+      // matching web `resolveTypedTokensOnSubmit` (`web/src/tasks/quick-add/submit.ts`).
+      const extraContacts: QuickAddKnownContact[] = [...knownContacts];
+      const extraLinkLookup = new Map(linkLookup);
+
+      if (!isOffline && apiClient) {
+        const chipRanges = parsed.chips.map((c) => ({ start: c.start, end: c.end }));
+        const overlaps = (start: number, end: number) =>
+          chipRanges.some((r) => start < r.end && end > r.start);
+
+        const unresolvedWikis: string[] = [];
+        for (const m of inputText.matchAll(/\[\[([^\][|\r\n]+(?:\|[^\][\r\n]+)?)\]\]/g)) {
+          const start = m.index ?? 0;
+          const end = start + m[0].length;
+          if (overlaps(start, end)) continue;
+          const targetKey = (m[1]?.split('|')[0] ?? '').trim();
+          if (targetKey && !extraLinkLookup.has(targetKey.toLowerCase())) {
+            unresolvedWikis.push(targetKey);
+          }
+        }
+
+        const unresolvedMentions: string[] = [];
+        for (const m of inputText.matchAll(/(^|\s)(@[\p{L}\p{M}\p{N}._+-]+)/gu)) {
+          const start = (m.index ?? 0) + m[1]!.length;
+          const rawTok = m[2]!;
+          const end = start + rawTok.length;
+          if (overlaps(start, end)) continue;
+          const q = rawTok.slice(1).trim();
+          if (q) {
+            unresolvedMentions.push(q);
+          }
+        }
+
+        await Promise.all([
+          ...unresolvedWikis.map(async (q) => {
+            try {
+              const res = await apiClient.GET('/api/v1/tasks/search', {
+                params: { query: { q, timezone, limit: 5 } },
+              });
+              const items = res.data?.items ?? [];
+              const lower = q.toLowerCase();
+              const exact = items.find(
+                (item) =>
+                  item.ref.toLowerCase() === lower ||
+                  item.title.trim().toLowerCase() === lower,
+              );
+              if (exact) {
+                extraLinkLookup.set(lower, {
+                  kind: 'task',
+                  targetId: exact.id,
+                  label: exact.ref,
+                });
+              }
+            } catch {
+              // Unresolved [[...]] stays intact in the title.
+            }
+          }),
+          ...unresolvedMentions.map(async (q) => {
+            try {
+              const res = await apiClient.GET('/api/v1/contacts/search', {
+                params: { query: { q, limit: 5 } },
+              });
+              const items = res.data?.items ?? [];
+              const lower = q.toLowerCase();
+              const exactFull = items.find((c) => {
+                const name = (c.name_highlight?.text ?? '').trim().toLowerCase();
+                return (
+                  name === lower ||
+                  (c.emails ?? []).some((e) => e.trim().toLowerCase() === lower)
+                );
+              });
+              const firstMatches = items.filter((c) => {
+                const first = (c.name_highlight?.text ?? '')
+                  .trim()
+                  .split(/\s+/)[0]
+                  ?.toLowerCase();
+                return first === lower;
+              });
+              const chosen =
+                exactFull ?? (firstMatches.length === 1 ? firstMatches[0] : undefined);
+              if (chosen && !extraContacts.some((c) => c.id === chosen.id && c.label.toLowerCase() === lower)) {
+                extraContacts.push({ id: chosen.id, label: q });
+              }
+            } catch {
+              // Unknown @text stays plain text in the title.
+            }
+          }),
+        ]);
+      }
+
+      const finalParsed = parseQuickAddInput(inputText, {
+        today,
+        extensions: buildParserExtensions(extraContacts, extraLinkLookup),
+      });
+
+      if (finalParsed.tokenOnly || !finalParsed.title.trim()) {
+        setErrorMessage('Add a task title alongside your tags, people, links, or due date.');
+        return;
+      }
+
+      const normalizedTags = finalParsed.tags
         .map((t) => normalizeTag(t))
         .filter((t): t is string => Boolean(t));
 
-      const waitingOn: TaskWaitingOnInputPayload[] = [];
-      for (const chip of parsed.chips) {
-        if (chip.kind !== 'contact') {
-          continue;
-        }
-        if (chip.contactId) {
-          waitingOn.push({ kind: 'contact', target_id: chip.contactId });
-        } else if (chip.contactQuery) {
-          waitingOn.push({ kind: 'text', label: `@${chip.contactQuery}` });
-        }
-      }
+      const resolvedLinks = collectResolvedLinksFromChips(finalParsed.chips, initialLinks);
 
       const outcome = await executeTaskCreate({
         apiClient,
         queueEngine,
         stagingStore,
         isOffline,
-        title: parsed.title,
+        title: finalParsed.title,
         columnId: selectedStageId,
-        dueDate: parsed.dueDate,
-        dueTime: parsed.dueTime,
+        dueDate: finalParsed.dueDate,
+        dueTime: finalParsed.dueTime,
         tags: normalizedTags,
-        waitingOn: waitingOn.length > 0 ? waitingOn : undefined,
+        links: resolvedLinks.length > 0 ? resolvedLinks : undefined,
+        waitingOn: initialWaitingOn && initialWaitingOn.length > 0 ? initialWaitingOn : undefined,
         timezone,
         queryClient,
       });
@@ -288,7 +565,13 @@ export const TasksQuickAddSheet = memo(function TasksQuickAddSheet({
     }
   }, [
     apiClient,
+    initialLinks,
+    initialWaitingOn,
+    inputText,
     isOffline,
+    isTokenOnly,
+    knownContacts,
+    linkLookup,
     onClose,
     onCreated,
     parsed,
@@ -298,6 +581,7 @@ export const TasksQuickAddSheet = memo(function TasksQuickAddSheet({
     stagingStore,
     submitting,
     timezone,
+    today,
   ]);
 
   const sheetShadow =
@@ -354,10 +638,7 @@ export const TasksQuickAddSheet = memo(function TasksQuickAddSheet({
       animationType="fade"
       onRequestClose={onClose}
     >
-      <KeyboardAvoidingView
-        behavior="padding"
-        style={styles.keyboardRoot}
-      >
+      <KeyboardAvoidingView behavior="padding" style={styles.keyboardRoot}>
         <Pressable
           testID={`${testID}-backdrop`}
           onPress={onClose}
@@ -453,7 +734,7 @@ export const TasksQuickAddSheet = memo(function TasksQuickAddSheet({
                     color: colors.textPrimary,
                     backgroundColor:
                       effectiveSurface === 'inset' ? colors.bgSubtle : colors.bgElevated,
-                    borderColor: parsed.tokenOnly
+                    borderColor: isTokenOnly
                       ? colors.statusErr
                       : colors.borderHairline,
                     borderRadius: effectiveSurface === 'flat' ? radii.xs : radii.md,
@@ -463,10 +744,7 @@ export const TasksQuickAddSheet = memo(function TasksQuickAddSheet({
 
               {/* Live removable token chips */}
               {parsed.chips.length > 0 ? (
-                <View
-                  testID="tasks-quick-add-chips"
-                  style={styles.chipsWrap}
-                >
+                <View testID="tasks-quick-add-chips" style={styles.chipsWrap}>
                   {parsed.chips.map((chip, idx) => {
                     const removeKey = buildChipRemoveKey(chip, idx);
                     const chipLabel =
@@ -505,7 +783,7 @@ export const TasksQuickAddSheet = memo(function TasksQuickAddSheet({
                         {chip.kind === 'tag' ? (
                           <Hash size={11} color={colors.accentText} strokeWidth={2} />
                         ) : chip.kind === 'contact' ? (
-                          <User size={11} color={colors.statusWarn} strokeWidth={2} />
+                          <User size={11} color={colors.accentText} strokeWidth={2} />
                         ) : chip.kind === 'link' ? (
                           <Link2 size={11} color={colors.accentText} strokeWidth={2} />
                         ) : (
@@ -541,7 +819,7 @@ export const TasksQuickAddSheet = memo(function TasksQuickAddSheet({
               ) : null}
 
               {/* Token-only refusal or submit error */}
-              {parsed.tokenOnly ? (
+              {isTokenOnly ? (
                 <Text
                   testID="tasks-quick-add-token-only-error"
                   accessibilityRole="alert"
@@ -668,6 +946,11 @@ export const TasksQuickAddSheet = memo(function TasksQuickAddSheet({
     </Modal>
   );
 });
+
+const EMPTY_CONTACTS: readonly QuickAddKnownContact[] = [];
+const EMPTY_TASKS: readonly TaskResource[] = [];
+const EMPTY_LINKS: readonly TasksQuickAddKnownLink[] = [];
+const EMPTY_LINK_INPUTS: readonly TaskLinkInputPayload[] = [];
 
 const styles = StyleSheet.create({
   keyboardRoot: {

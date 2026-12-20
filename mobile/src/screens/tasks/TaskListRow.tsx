@@ -8,7 +8,7 @@ import {
   RotateCcw,
   Trash2,
 } from 'lucide-react-native';
-import React, { memo, useMemo, useRef } from 'react';
+import React, { memo, useMemo, useRef, useState } from 'react';
 import { Pressable, StyleSheet, Text, View, type LayoutChangeEvent } from 'react-native';
 import { Gesture, GestureDetector } from 'react-native-gesture-handler';
 
@@ -162,6 +162,9 @@ export const TaskListRow = memo(function TaskListRow({
   );
   const liftedRef = useRef(false);
   const movedRef = useRef(false);
+  const [dragOffset, setDragOffset] = useState<{ readonly x: number; readonly y: number } | null>(
+    null,
+  );
   const dragCallbacksRef = useRef({
     task,
     onLongPress,
@@ -193,6 +196,7 @@ export const TaskListRow = memo(function TaskListRow({
       .onStart(() => {
         liftedRef.current = true;
         movedRef.current = false;
+        setDragOffset({ x: 0, y: 0 });
         void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => undefined);
         dragCallbacksRef.current.onLongPressLift?.(dragCallbacksRef.current.task);
       })
@@ -205,6 +209,7 @@ export const TaskListRow = memo(function TaskListRow({
           movedRef.current = true;
         }
         if (movedRef.current) {
+          setDragOffset({ x: event.translationX, y: event.translationY });
           dragCallbacksRef.current.onDragUpdate?.(dragCallbacksRef.current.task, {
             translationX: event.translationX,
             translationY: event.translationY,
@@ -220,6 +225,7 @@ export const TaskListRow = memo(function TaskListRow({
         const wasMoved = movedRef.current;
         liftedRef.current = false;
         movedRef.current = false;
+        setDragOffset(null);
         if (!wasMoved) {
           if (dragCallbacksRef.current.onLongPressReleaseWithoutDrag) {
             dragCallbacksRef.current.onLongPressReleaseWithoutDrag(
@@ -241,6 +247,7 @@ export const TaskListRow = memo(function TaskListRow({
         if (liftedRef.current) {
           liftedRef.current = false;
           movedRef.current = false;
+          setDragOffset(null);
           dragCallbacksRef.current.onDragCancel?.(dragCallbacksRef.current.task);
         }
       });
@@ -349,12 +356,25 @@ export const TaskListRow = memo(function TaskListRow({
       }
     : undefined;
 
-  const liftedShadow = lifted ? shadowTokenToStyle(shadows.shadowOverlay) : undefined;
+  const isVisuallyLifted = lifted || dragOffset !== null;
+  const liftedShadow = isVisuallyLifted
+    ? shadowTokenToStyle(shadows.shadowOverlay)
+    : undefined;
+  const liftedTransformStyle = isVisuallyLifted
+    ? {
+        transform: [
+          { translateX: dragOffset?.x ?? 0 },
+          { translateY: dragOffset?.y ?? 0 },
+          { scale: 1.015 },
+        ],
+        zIndex: 50,
+      }
+    : undefined;
 
   const rowContent = (
     <View
       onLayout={onRowLayout ? (event) => onRowLayout(task, event) : undefined}
-      style={styles.rowWrapper}
+      style={[styles.rowWrapper, isVisuallyLifted ? styles.rowWrapperLifted : undefined]}
     >
       {dropIndicator === 'before' ? (
         <View
@@ -381,7 +401,9 @@ export const TaskListRow = memo(function TaskListRow({
                 borderRadius: metrics.itemRadius,
                 borderWidth: 1,
                 borderColor:
-                  lifted || isHighlighted ? colors.selectionBorder : colors.borderHairline,
+                  isVisuallyLifted || isHighlighted
+                    ? colors.selectionBorder
+                    : colors.borderHairline,
                 backgroundColor: pressed ? colors.bgHover : baseBackgroundColor,
                 paddingHorizontal: spacing.lg,
                 paddingVertical: spacing.md,
@@ -394,7 +416,8 @@ export const TaskListRow = memo(function TaskListRow({
                 paddingHorizontal: metrics.contentPaddingHorizontal,
                 paddingVertical: spacing.md,
               },
-          lifted ? styles.rowLifted : undefined,
+          isVisuallyLifted ? styles.rowLifted : undefined,
+          liftedTransformStyle,
           liftedShadow,
         ]}
       >
@@ -609,7 +632,7 @@ export const TaskListRow = memo(function TaskListRow({
       leftActions={leftActions}
       enableFullSwipeRight={true}
       enableFullSwipeLeft={false}
-      enabled={swipeEnabled && !multiSelectActive && !disabled}
+      enabled={swipeEnabled && !multiSelectActive && !isVisuallyLifted && !disabled}
       openSide={openSwipeSide}
       onOpenSideChange={onOpenSwipeSideChange}
       simultaneousWithExternalGesture={combinedSimultaneousGestures}
@@ -632,12 +655,14 @@ const styles = StyleSheet.create({
   rowWrapper: {
     position: 'relative',
   },
+  rowWrapperLifted: {
+    zIndex: 50,
+  },
   rowSurface: {
     position: 'relative',
     minHeight: 44,
   },
   rowLifted: {
-    transform: [{ scale: 1.015 }],
     opacity: 0.94,
   },
   dropLine: {

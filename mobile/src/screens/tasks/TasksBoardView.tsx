@@ -51,6 +51,7 @@ import {
 } from './types';
 
 export const BOARD_STAGE_COLUMN_WIDTH = 296;
+export const BOARD_ADD_STAGE_FOOTER_WIDTH = 220;
 export const BOARD_EDGE_AUTOSCROLL_ZONE = 64;
 export const BOARD_EDGE_AUTOSCROLL_MAX_STEP = 24;
 export const BOARD_NEST_HOLD_MS = 500;
@@ -130,11 +131,14 @@ interface StageDragState {
   readonly sourceStageId: string;
   readonly targetStageId: string | null;
   readonly edge: 'left' | 'right';
+  readonly offsetX: number;
 }
 
 interface CardDragState {
   readonly task: TaskResource;
   readonly moved: boolean;
+  readonly offsetX: number;
+  readonly offsetY: number;
   readonly targetStageId: string | null;
   readonly dropBeforeTaskId: string | null;
   readonly armedSubtaskTargetId: string | null;
@@ -148,6 +152,7 @@ interface BoardCardItemProps {
   readonly isSelected: boolean;
   readonly multiSelectActive: boolean;
   readonly isLifted: boolean;
+  readonly dragOffset: { readonly x: number; readonly y: number } | null;
   readonly isDropBefore: boolean;
   readonly isArmedSubtaskTarget: boolean;
   readonly disabled: boolean;
@@ -186,6 +191,7 @@ const BoardCardItem = memo(function BoardCardItem({
   isSelected,
   multiSelectActive,
   isLifted,
+  dragOffset,
   isDropBefore,
   isArmedSubtaskTarget,
   disabled,
@@ -286,8 +292,19 @@ const BoardCardItem = memo(function BoardCardItem({
       ? colors.waitingSurface
       : colors.bgElevated;
 
+  const liftedTransformStyle = isLifted
+    ? {
+        transform: [
+          { translateX: dragOffset?.x ?? 0 },
+          { translateY: dragOffset?.y ?? 0 },
+          { scale: 1.02 },
+        ],
+        zIndex: 50,
+      }
+    : undefined;
+
   return (
-    <View style={styles.cardOuter}>
+    <View style={[styles.cardOuter, isLifted ? styles.cardOuterLifted : undefined]}>
       {isDropBefore ? (
         <View
           testID={`tasks-board-drop-before-${task.id}`}
@@ -312,6 +329,7 @@ const BoardCardItem = memo(function BoardCardItem({
               borderWidth: isArmedSubtaskTarget ? 2 : 1,
             },
             isLifted ? styles.cardLifted : undefined,
+            liftedTransformStyle,
             cardShadow,
           ]}
         >
@@ -547,7 +565,7 @@ interface BoardStageColumnProps {
   readonly onStageDragStart: (stage: TaskColumnResource) => void;
   readonly onStageDragUpdate: (
     stage: TaskColumnResource,
-    point: { readonly absoluteX: number },
+    point: { readonly translationX: number; readonly absoluteX: number },
   ) => void;
   readonly onStageDragEnd: (
     stage: TaskColumnResource,
@@ -640,6 +658,7 @@ const BoardStageColumn = memo(function BoardStageColumn({
         })
         .onUpdate((event) => {
           stageCallbacksRef.current.onStageDragUpdate(stageCallbacksRef.current.stage, {
+            translationX: event.translationX,
             absoluteX: event.absoluteX,
           });
         })
@@ -664,6 +683,11 @@ const BoardStageColumn = memo(function BoardStageColumn({
         isSelected={selectedTaskIds.has(item.id)}
         multiSelectActive={multiSelectActive}
         isLifted={cardDrag?.task.id === item.id}
+        dragOffset={
+          cardDrag?.task.id === item.id
+            ? { x: cardDrag.offsetX, y: cardDrag.offsetY }
+            : null
+        }
         isDropBefore={
           Boolean(
             cardDrag?.moved &&
@@ -725,7 +749,12 @@ const BoardStageColumn = memo(function BoardStageColumn({
               borderRightWidth: isLast ? 0 : 1,
               borderRightColor: colors.borderHairline,
             },
-        isStageBeingDragged ? styles.stageDragging : undefined,
+        isStageBeingDragged
+          ? [
+              styles.stageDragging,
+              { transform: [{ translateX: stageDrag?.offsetX ?? 0 }], zIndex: 40 },
+            ]
+          : undefined,
       ]}
     >
       {isStageDropLeft ? (
@@ -820,6 +849,7 @@ const BoardStageColumn = memo(function BoardStageColumn({
         data={tasks}
         keyExtractor={(item) => item.id}
         renderItem={renderCard}
+        scrollEnabled={cardDrag === null && stageDrag === null}
         onScroll={(event) => onStageListScroll(stage.id, event.nativeEvent.contentOffset.y)}
         scrollEventThrottle={16}
         showsVerticalScrollIndicator={false}
@@ -903,11 +933,37 @@ export const TasksBoardView = memo(function TasksBoardView({
   const boardPad = isInset ? spacing.md : 0;
   const stageStep = BOARD_STAGE_COLUMN_WIDTH + columnGap;
 
+  const boardHostRef = useRef<React.ComponentRef<typeof View>>(null);
   const boardListRef = useRef<FlatList<TaskColumnResource>>(null);
   const scrollOffsetRef = useRef(0);
   const stageScrollOffsetsRef = useRef<Map<string, number>>(new Map());
   const boardViewportRef = useRef({ x: 0, y: 0, width: layout.windowWidth });
   const cardRectsRef = useRef<Map<string, Map<string, CardRect>>>(new Map());
+
+  // B1: Measure board origin in window coordinates so absoluteX/absoluteY from RNGH
+  // match exact Stage columns, cards, and edge auto-scroll zones regardless of
+  // NavigationRail, ShellHeader, or TasksToolbar offsets.
+  const refreshBoardViewportFromWindow = useCallback(() => {
+    const node = boardHostRef.current as
+      | {
+          measureInWindow?: (
+            cb: (x: number, y: number, width: number, height: number) => void,
+          ) => void;
+        }
+      | null;
+    if (!node || typeof node.measureInWindow !== 'function') {
+      return;
+    }
+    node.measureInWindow((x, y, width) => {
+      if (Number.isFinite(x) && Number.isFinite(y) && width > 0) {
+        boardViewportRef.current = { x, y, width };
+      }
+    });
+  }, []);
+
+  useEffect(() => {
+    refreshBoardViewportFromWindow();
+  }, [layout.windowHeight, layout.windowWidth, refreshBoardViewportFromWindow]);
 
   const [cardDrag, setCardDrag] = useState<CardDragState | null>(null);
   const cardDragRef = useRef<CardDragState | null>(null);
@@ -963,7 +1019,14 @@ export const TasksBoardView = memo(function TasksBoardView({
         return;
       }
       if (autoScrollTimerRef.current === null) {
-        const maxOffset = Math.max(0, stages.length * stageStep - vp.width + 160);
+        // N10: Include Add Stage footer width and horizontal Inset padding in maxOffset.
+        const footerWidth = onPressAddStage ? BOARD_ADD_STAGE_FOOTER_WIDTH : 0;
+        const contentWidth =
+          boardPad * 2 +
+          stages.length * BOARD_STAGE_COLUMN_WIDTH +
+          Math.max(0, stages.length - 1) * columnGap +
+          footerWidth;
+        const maxOffset = Math.max(0, contentWidth - vp.width);
         const timer = setInterval(() => {
           const step = autoScrollDeltaRef.current;
           if (step === 0) {
@@ -981,7 +1044,7 @@ export const TasksBoardView = memo(function TasksBoardView({
         autoScrollTimerRef.current = timer;
       }
     },
-    [stageStep, stages.length, stopAutoScroll],
+    [boardPad, columnGap, onPressAddStage, stages.length, stopAutoScroll],
   );
 
   const tasksByStage = useMemo(() => {
@@ -1035,9 +1098,14 @@ export const TasksBoardView = memo(function TasksBoardView({
       const stageTasks = tasksByStage.get(stageId) ?? [];
       const stageRects = cardRectsRef.current.get(stageId);
       const stageScrollY = stageScrollOffsetsRef.current.get(stageId) ?? 0;
+      // B1: Account for window origin + Inset top padding + Stage header height.
       const localY = Math.max(
         0,
-        absoluteY - boardViewportRef.current.y - BOARD_STAGE_HEADER_HEIGHT + stageScrollY,
+        absoluteY -
+          boardViewportRef.current.y -
+          boardPad -
+          BOARD_STAGE_HEADER_HEIGHT +
+          stageScrollY,
       );
 
       let dropBeforeTaskId: string | null = null;
@@ -1070,7 +1138,7 @@ export const TasksBoardView = memo(function TasksBoardView({
 
       return { dropBeforeTaskId, nestTargetTask };
     },
-    [tasks, tasksByStage],
+    [boardPad, tasks, tasksByStage],
   );
 
   const handlePressCard = useCallback(
@@ -1086,17 +1154,20 @@ export const TasksBoardView = memo(function TasksBoardView({
 
   const handleCardDragStart = useCallback(
     (task: TaskResource) => {
+      refreshBoardViewportFromWindow();
       clearNestTimer();
       stopAutoScroll();
       updateCardDrag({
         task,
         moved: false,
+        offsetX: 0,
+        offsetY: 0,
         targetStageId: task.column_id,
         dropBeforeTaskId: null,
         armedSubtaskTargetId: null,
       });
     },
-    [clearNestTimer, stopAutoScroll, updateCardDrag],
+    [clearNestTimer, refreshBoardViewportFromWindow, stopAutoScroll, updateCardDrag],
   );
 
   const handleCardDragUpdate = useCallback(
@@ -1141,6 +1212,8 @@ export const TasksBoardView = memo(function TasksBoardView({
             updateCardDrag({
               task,
               moved: true,
+              offsetX: point.translationX,
+              offsetY: point.translationY,
               targetStageId: targetStage.id,
               dropBeforeTaskId,
               armedSubtaskTargetId: nestTargetTask.id,
@@ -1167,6 +1240,8 @@ export const TasksBoardView = memo(function TasksBoardView({
       updateCardDrag({
         ...current,
         moved: true,
+        offsetX: point.translationX,
+        offsetY: point.translationY,
         targetStageId: targetStage.id,
         dropBeforeTaskId,
         armedSubtaskTargetId:
@@ -1306,13 +1381,22 @@ export const TasksBoardView = memo(function TasksBoardView({
       if (isOffline) {
         return;
       }
-      updateStageDrag({ sourceStageId: stage.id, targetStageId: null, edge: 'left' });
+      refreshBoardViewportFromWindow();
+      updateStageDrag({
+        sourceStageId: stage.id,
+        targetStageId: null,
+        edge: 'left',
+        offsetX: 0,
+      });
     },
-    [isOffline, updateStageDrag],
+    [isOffline, refreshBoardViewportFromWindow, updateStageDrag],
   );
 
   const handleStageDragUpdate = useCallback(
-    (stage: TaskColumnResource, point: { readonly absoluteX: number }) => {
+    (
+      stage: TaskColumnResource,
+      point: { readonly translationX: number; readonly absoluteX: number },
+    ) => {
       if (isOffline) {
         return;
       }
@@ -1322,6 +1406,7 @@ export const TasksBoardView = memo(function TasksBoardView({
         sourceStageId: stage.id,
         targetStageId: hit?.targetStageId ?? null,
         edge: hit?.edge ?? 'left',
+        offsetX: point.translationX,
       });
     },
     [isOffline, resolveStageDropEdge, updateEdgeAutoScroll, updateStageDrag],
@@ -1354,10 +1439,16 @@ export const TasksBoardView = memo(function TasksBoardView({
     updateStageDrag(null);
   }, [stopAutoScroll, updateStageDrag]);
 
-  const handleBoardLayout = useCallback((event: LayoutChangeEvent) => {
-    const { x, y, width } = event.nativeEvent.layout;
-    boardViewportRef.current = { x, y, width };
-  }, []);
+  const handleBoardLayout = useCallback(
+    (event: LayoutChangeEvent) => {
+      const { x, y, width } = event.nativeEvent.layout;
+      if (width > 0) {
+        boardViewportRef.current = { x, y, width };
+      }
+      refreshBoardViewportFromWindow();
+    },
+    [refreshBoardViewportFromWindow],
+  );
 
   const handleBoardScroll = useCallback((event: NativeSyntheticEvent<NativeScrollEvent>) => {
     scrollOffsetRef.current = event.nativeEvent.contentOffset.x;
@@ -1488,7 +1579,12 @@ export const TasksBoardView = memo(function TasksBoardView({
 
   return (
     <WorkSurface testID="tasks-board-surface" frameless={isInset}>
-      <View onLayout={handleBoardLayout} style={styles.boardHost}>
+      <View
+        ref={boardHostRef}
+        testID="tasks-board-host"
+        onLayout={handleBoardLayout}
+        style={styles.boardHost}
+      >
         <FlatList<TaskColumnResource>
           ref={boardListRef}
           testID="tasks-board-view"
@@ -1496,6 +1592,7 @@ export const TasksBoardView = memo(function TasksBoardView({
           data={stages}
           keyExtractor={(stage) => stage.id}
           renderItem={renderStage}
+          scrollEnabled={cardDrag === null && stageDrag === null}
           onScroll={handleBoardScroll}
           scrollEventThrottle={16}
           showsHorizontalScrollIndicator={false}
@@ -1610,6 +1707,9 @@ const styles = StyleSheet.create({
   cardOuter: {
     position: 'relative',
   },
+  cardOuterLifted: {
+    zIndex: 50,
+  },
   cardDropLine: {
     position: 'absolute',
     top: -4,
@@ -1624,7 +1724,6 @@ const styles = StyleSheet.create({
     gap: 6,
   },
   cardLifted: {
-    transform: [{ scale: 1.02 }],
     opacity: 0.92,
   },
   makeSubtaskBadge: {

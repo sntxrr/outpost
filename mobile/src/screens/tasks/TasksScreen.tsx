@@ -91,6 +91,7 @@ import {
   executeUndoOfflineTaskDelete,
   useLocalToday,
   usePagedTasksQuery,
+  useQuickAddContactsQuery,
   useTaskCountsQuery,
   useTaskPreferencesQuery,
   useTaskStagesQuery,
@@ -199,6 +200,7 @@ const VIEW_TITLES: Readonly<Record<TasksNavView, string>> = {
 };
 
 const LIST_DRAG_DEFAULT_ROW_HEIGHT = 72;
+const LIST_DRAG_DEFAULT_HEADER_HEIGHT = 38;
 
 function TasksScreenInner({
   apiClient: explicitApiClient,
@@ -304,6 +306,7 @@ function TasksScreenInner({
     readonly edge: 'before' | 'after';
   } | null>(null);
   const listRowHeightsRef = useRef<Map<string, number>>(new Map());
+  const listSectionHeaderHeightsRef = useRef<Map<string, number>>(new Map());
 
   const runWithTaskPending = useCallback(
     async <T,>(taskId: string, fn: () => Promise<T>): Promise<T> => {
@@ -379,6 +382,10 @@ function TasksScreenInner({
   const stagesQuery = useTaskStagesQuery(apiClient, timezone, !isOffline);
   const countsQuery = useTaskCountsQuery(apiClient, timezone, !isOffline);
   const tagsQuery = useTaskTagsQuery(apiClient, !isOffline);
+  const quickAddContactsQuery = useQuickAddContactsQuery(
+    apiClient,
+    !isOffline && quickAddState.visible,
+  );
 
   const stages = useMemo<readonly TaskColumnResource[]>(
     () => stagesQuery.data ?? [],
@@ -1176,56 +1183,114 @@ function TasksScreenInner({
     [apiClient, isOffline, queryClient, timezone],
   );
 
-  // List drag target resolution (enabled when All Tasks List is grouped by Stage).
-  const flatVisibleListItems = useMemo<
-    readonly { readonly task: TaskResource; readonly stage: TaskColumnResource }[]
-  >(() => {
-    if (activeView !== 'all' || listPrefs.groupBy !== 'stage') {
-      return [];
-    }
-    const items: { readonly task: TaskResource; readonly stage: TaskColumnResource }[] = [];
-    for (const sec of displayedSections) {
-      if (!sec.stage) {
-        continue;
-      }
-      for (const task of sec.data) {
-        items.push({ task, stage: sec.stage });
-      }
-    }
-    return items;
-  }, [activeView, displayedSections, listPrefs.groupBy]);
-
+  // S4: List drag target resolution accounting for measured Stage section headers,
+  // variable row heights, cross-Stage boundaries (including empty Stages), and
+  // omitting before/after neighbor IDs on non-manual sorts.
   const resolveListDragTarget = useCallback(
     (source: TaskResource, point: TaskDragEventPoint) => {
-      const idx = flatVisibleListItems.findIndex((entry) => entry.task.id === source.id);
-      if (idx < 0 || flatVisibleListItems.length < 2) {
+      if (activeView !== 'all' || listPrefs.groupBy !== 'stage') {
         return null;
       }
-      const rowHeight =
-        listRowHeightsRef.current.get(source.id) ?? LIST_DRAG_DEFAULT_ROW_HEIGHT;
-      const deltaRows = Math.round(point.translationY / Math.max(40, rowHeight));
-      if (deltaRows === 0) {
+
+      type TimelineEntry =
+        | {
+            readonly kind: 'header';
+            readonly stage: TaskColumnResource;
+            readonly firstTask: TaskResource | null;
+            readonly top: number;
+            readonly bottom: number;
+          }
+        | {
+            readonly kind: 'row';
+            readonly task: TaskResource;
+            readonly stage: TaskColumnResource;
+            readonly top: number;
+            readonly bottom: number;
+          };
+
+      const entries: TimelineEntry[] = [];
+      let cursorY = 0;
+      let sourceMidY: number | null = null;
+
+      for (const sec of displayedSections) {
+        if (!sec.stage) {
+          continue;
+        }
+        const headerH =
+          listSectionHeaderHeightsRef.current.get(sec.key) ??
+          LIST_DRAG_DEFAULT_HEADER_HEIGHT;
+        entries.push({
+          kind: 'header',
+          stage: sec.stage,
+          firstTask: sec.data[0] ?? null,
+          top: cursorY,
+          bottom: cursorY + headerH,
+        });
+        cursorY += headerH;
+
+        for (const task of sec.data) {
+          const rowH =
+            listRowHeightsRef.current.get(task.id) ?? LIST_DRAG_DEFAULT_ROW_HEIGHT;
+          const top = cursorY;
+          const bottom = cursorY + rowH;
+          if (task.id === source.id) {
+            sourceMidY = (top + bottom) / 2;
+          }
+          entries.push({
+            kind: 'row',
+            task,
+            stage: sec.stage,
+            top,
+            bottom,
+          });
+          cursorY = bottom;
+        }
+      }
+
+      if (sourceMidY === null || entries.length === 0) {
         return null;
       }
-      const targetIdx = Math.max(
-        0,
-        Math.min(flatVisibleListItems.length - 1, idx + deltaRows),
-      );
-      if (targetIdx === idx) {
+
+      const pointerY = Math.max(0, Math.min(cursorY - 1, sourceMidY + point.translationY));
+      const hit =
+        entries.find((e) => pointerY >= e.top && pointerY < e.bottom) ??
+        entries[entries.length - 1];
+      if (!hit) {
         return null;
       }
-      const targetEntry = flatVisibleListItems[targetIdx];
-      if (!targetEntry) {
+
+      if (hit.kind === 'header') {
+        if (hit.stage.id === source.column_id) {
+          // Dropped on own Stage header -> top of own Stage (if not already first).
+          if (!hit.firstTask || hit.firstTask.id === source.id) {
+            return null;
+          }
+          return {
+            targetStage: hit.stage,
+            targetTask: hit.firstTask,
+            edge: 'before' as const,
+          };
+        }
+        // Cross-Stage drop onto Stage B's header -> top (index 0) of Stage B!
+        return {
+          targetStage: hit.stage,
+          targetTask: hit.firstTask,
+          edge: 'before' as const,
+        };
+      }
+
+      if (hit.task.id === source.id) {
         return null;
       }
-      const edge: 'before' | 'after' = targetIdx < idx ? 'before' : 'after';
+      const mid = (hit.top + hit.bottom) / 2;
+      const edge: 'before' | 'after' = pointerY < mid ? 'before' : 'after';
       return {
-        targetTask: targetEntry.task,
-        targetStage: targetEntry.stage,
+        targetStage: hit.stage,
+        targetTask: hit.task,
         edge,
       };
     },
-    [flatVisibleListItems],
+    [activeView, displayedSections, listPrefs.groupBy],
   );
 
   const handleListRowDragUpdate = useCallback(
@@ -1235,7 +1300,6 @@ function TasksScreenInner({
         setListDropTarget(null);
         return;
       }
-      // Within-stage reorder only when sorted manually; cross-stage move always allowed when grouped by Stage.
       if (
         resolved.targetStage.id === task.column_id &&
         listPrefs.sortBy !== 'manual'
@@ -1243,7 +1307,11 @@ function TasksScreenInner({
         setListDropTarget(null);
         return;
       }
-      setListDropTarget({ taskId: resolved.targetTask.id, edge: resolved.edge });
+      if (resolved.targetTask) {
+        setListDropTarget({ taskId: resolved.targetTask.id, edge: resolved.edge });
+      } else {
+        setListDropTarget(null);
+      }
     },
     [listPrefs.sortBy, resolveListDragTarget],
   );
@@ -1256,10 +1324,8 @@ function TasksScreenInner({
       if (!resolved) {
         return;
       }
-      if (
-        resolved.targetStage.id === task.column_id &&
-        listPrefs.sortBy !== 'manual'
-      ) {
+      const sameStage = resolved.targetStage.id === task.column_id;
+      if (sameStage && listPrefs.sortBy !== 'manual') {
         return;
       }
       const sourceStage = stages.find((s) => s.id === task.column_id);
@@ -1268,11 +1334,20 @@ function TasksScreenInner({
       const movesOutOfDone =
         sourceStage?.role === 'done' && resolved.targetStage.role !== 'done';
 
+      // S4: When sortBy !== 'manual', send ONLY column_id on cross-Stage drops
+      // so the server doesn't misinterpret sorted neighbors as manual positions.
+      const includeNeighbors = listPrefs.sortBy === 'manual' && resolved.targetTask !== null;
       void handleBoardMoveTask({
         task,
         targetStage: resolved.targetStage,
-        beforeId: resolved.edge === 'before' ? resolved.targetTask.id : undefined,
-        afterId: resolved.edge === 'after' ? resolved.targetTask.id : undefined,
+        beforeId:
+          includeNeighbors && resolved.edge === 'before'
+            ? resolved.targetTask?.id
+            : undefined,
+        afterId:
+          includeNeighbors && resolved.edge === 'after'
+            ? resolved.targetTask?.id
+            : undefined,
         movesIntoDone,
         movesOutOfDone,
       });
@@ -1445,6 +1520,12 @@ function TasksScreenInner({
       if (isCollapsible) {
         return (
           <View
+            onLayout={(event) => {
+              const h = event.nativeEvent.layout.height;
+              if (h > 0) {
+                listSectionHeaderHeightsRef.current.set(section.key, h);
+              }
+            }}
             style={[
               styles.sectionHeaderRow,
               {
@@ -1502,6 +1583,12 @@ function TasksScreenInner({
       return (
         <View
           testID={`tasks-section-header-${section.key}`}
+          onLayout={(event) => {
+            const h = event.nativeEvent.layout.height;
+            if (h > 0) {
+              listSectionHeaderHeightsRef.current.set(section.key, h);
+            }
+          }}
           style={[
             styles.sectionHeader,
             {
@@ -1968,6 +2055,7 @@ function TasksScreenInner({
                 keyExtractor={(item) => item.id}
                 renderSectionHeader={renderSectionHeader}
                 renderItem={renderTaskItem}
+                scrollEnabled={liftedListTaskId === null}
                 stickySectionHeadersEnabled={false}
                 refreshControl={refreshControl}
                 onScrollBeginDrag={() => {
@@ -2212,6 +2300,8 @@ function TasksScreenInner({
         today={today}
         timezone={timezone}
         dateTimePrefs={dateTimePrefs}
+        knownContacts={quickAddContactsQuery.data ?? []}
+        knownTasks={filteredTasks}
         apiClient={apiClient}
         queueEngine={queueEngine}
         stagingStore={stagingStore}
