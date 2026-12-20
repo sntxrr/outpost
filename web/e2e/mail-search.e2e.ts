@@ -508,6 +508,8 @@ test('clears active search and resets header search bar when clicking Inbox, ano
   await expect(page.getByTestId('mail-outbox-row').filter({ hasText: 'Outbox queued note' })).toBeVisible();
 
   // 5. At phone width, opening Mailboxes from an active search and tapping Inbox clears ?q= after history.back().
+  const collapsed = accountNav.locator('.mail-account-toggle[aria-expanded="false"]').first();
+  if ((await collapsed.count()) > 0) await collapsed.click();
   await accountNav.getByRole('button', { name: /^Inbox\b/ }).click();
   await expect(listPane.getByRole('button', { name: /Workshop lunch/ })).toBeVisible();
   await page.setViewportSize({ width: 390, height: 844 });

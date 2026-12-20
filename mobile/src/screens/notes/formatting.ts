@@ -355,11 +355,11 @@ export interface FormattingBarOffsetInput {
 }
 
 /**
- * Bottom tab bar base height (1px top border + 4pt top padding + 48pt tab minHeight).
+ * Bottom tab bar base height (1px top border + 2pt top padding + 44pt tab minHeight).
  * Matches `BottomTabBar.tsx` so `KeyboardStickyView` sits flush above the software
  * keyboard with zero gap and zero overlap when `BottomTabBar` is underneath the keyboard.
  */
-const BOTTOM_TAB_BAR_FIXED_HEIGHT = 53;
+const BOTTOM_TAB_BAR_FIXED_HEIGHT = 47;
 const BOTTOM_TAB_BAR_MIN_BOTTOM_PADDING = 4;
 
 /**
@@ -373,9 +373,11 @@ export function computeFormattingBarOpenedOffset(
   input: FormattingBarOffsetInput,
 ): number {
   if (input.navigationMode === 'bottom-tabs') {
-    const tabBarHeight =
-      BOTTOM_TAB_BAR_FIXED_HEIGHT +
-      Math.max(input.bottomSafeAreaInset, BOTTOM_TAB_BAR_MIN_BOTTOM_PADDING);
+    const bottomPadding =
+      input.bottomSafeAreaInset > 0
+        ? Math.max(input.bottomSafeAreaInset - 14, 12)
+        : BOTTOM_TAB_BAR_MIN_BOTTOM_PADDING;
+    const tabBarHeight = BOTTOM_TAB_BAR_FIXED_HEIGHT + bottomPadding;
     return tabBarHeight + input.workSurfaceMargin;
   }
 

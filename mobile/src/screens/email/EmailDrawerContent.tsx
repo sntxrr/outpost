@@ -209,6 +209,9 @@ export function EmailDrawerContent({
   const { colors, radii, shadows, spacing, typography } = theme;
 
   const [viewsExpanded, setViewsExpanded] = useState(true);
+  const [expandedAccounts, setExpandedAccounts] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
   const [collapsedFolders, setCollapsedFolders] = useState<ReadonlySet<string>>(
     () => new Set(),
   );
@@ -803,12 +806,16 @@ export function EmailDrawerContent({
 
       <HairlineDivider />
 
-      {/* Per-Mail Account folder trees */}
+      {/* Per-Mail Account folder trees (collapsed by default) */}
       {accounts.map((account) => {
         const accountFolders = foldersByAccount.get(account.id) ?? [];
         const tree = buildMailFolderTree(accountFolders);
         const hasSyncError =
           account.state === 'error' || account.state === 'reauthorization_required';
+        const isActiveFolderInAccount =
+          selection.kind === 'folder' &&
+          accountFolders.some((f) => f.id === selection.id);
+        const accountExpanded = expandedAccounts.has(account.id) || isActiveFolderInAccount;
 
         return (
           <View
@@ -817,29 +824,53 @@ export function EmailDrawerContent({
             style={styles.sectionBlock}
           >
             <View style={[styles.accountHeader, { paddingHorizontal: spacing.md }]}>
-              <View
-                testID={`email-drawer-account-swatch-${account.id}`}
-                style={[
-                  styles.accountSwatch,
-                  { backgroundColor: account.color || colors.accent },
-                ]}
-              />
-              <View style={styles.accountTitleWrap}>
-                <Text
-                  numberOfLines={1}
-                  style={[typography.caption, styles.accountName, { color: colors.textPrimary }]}
-                >
-                  {account.name || account.email}
-                </Text>
-                {account.name && account.name !== account.email ? (
+              <Pressable
+                testID={`email-drawer-account-toggle-${account.id}`}
+                onPress={() =>
+                  setExpandedAccounts((prev) => {
+                    const next = new Set(prev);
+                    if (next.has(account.id)) {
+                      next.delete(account.id);
+                    } else {
+                      next.add(account.id);
+                    }
+                    return next;
+                  })
+                }
+                accessibilityRole="button"
+                accessibilityLabel={account.name || account.email}
+                accessibilityState={{ expanded: accountExpanded }}
+                style={styles.accountToggleBtn}
+              >
+                {accountExpanded ? (
+                  <ChevronDown size={13} color={colors.textMuted} strokeWidth={2} />
+                ) : (
+                  <ChevronRight size={13} color={colors.textMuted} strokeWidth={2} />
+                )}
+                <View
+                  testID={`email-drawer-account-swatch-${account.id}`}
+                  style={[
+                    styles.accountSwatch,
+                    { backgroundColor: account.color || colors.accent },
+                  ]}
+                />
+                <View style={styles.accountTitleWrap}>
                   <Text
                     numberOfLines={1}
-                    style={[typography.micro, { color: colors.textMuted }]}
+                    style={[typography.caption, styles.accountName, { color: colors.textPrimary }]}
                   >
-                    {account.email}
+                    {account.name || account.email}
                   </Text>
-                ) : null}
-              </View>
+                  {account.name && account.name !== account.email ? (
+                    <Text
+                      numberOfLines={1}
+                      style={[typography.micro, { color: colors.textMuted }]}
+                    >
+                      {account.email}
+                    </Text>
+                  ) : null}
+                </View>
+              </Pressable>
               <Pressable
                 testID={`email-drawer-new-folder-${account.id}`}
                 onPress={() => openCreateDialog(account.id)}
@@ -899,7 +930,7 @@ export function EmailDrawerContent({
               </Pressable>
             ) : null}
 
-            {tree.map((node) => renderFolderNode(node, 0))}
+            {accountExpanded ? tree.map((node) => renderFolderNode(node, 0)) : null}
           </View>
         );
       })}
@@ -1279,11 +1310,19 @@ const styles = StyleSheet.create({
     fontWeight: '600',
   },
   accountHeader: {
-    minHeight: 36,
+    minHeight: 40,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    marginBottom: 2,
+  },
+  accountToggleBtn: {
+    flex: 1,
+    minHeight: 40,
     flexDirection: 'row',
     alignItems: 'center',
     gap: 8,
-    marginBottom: 2,
+    minWidth: 0,
   },
   accountSwatch: {
     width: 10,

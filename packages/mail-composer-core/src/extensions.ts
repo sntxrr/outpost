@@ -8,7 +8,7 @@ export const ALLOWED_LINK_PATTERN = /^(?:https?:\/\/|mailto:)/iu;
 // editor (scripts, remote images, styles) is dropped as it loads.
 export function messageFormatting() {
   return StarterKit.configure({
-    heading: { levels: [1, 2, 3] },
+    heading: { levels: [1, 2, 3, 4] },
     link: {
       openOnClick: false,
       autolink: true,

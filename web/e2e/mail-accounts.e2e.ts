@@ -364,9 +364,12 @@ test('reorders mail accounts by dragging in the sidebar, keeps the order everywh
   await orderSaved;
   await expect(accountLabels).toHaveText(['Archive', 'Personal', 'Work']);
 
-  // Order persists across reload.
+  // Order persists across reload, and account folder trees start collapsed by default.
   await page.reload();
   await expect(accountLabels).toHaveText(['Archive', 'Personal', 'Work']);
+  await expect(toggleByName('Personal')).toHaveAttribute('aria-expanded', 'false');
+  await toggleByName('Personal').click();
+  await expect(toggleByName('Personal')).toHaveAttribute('aria-expanded', 'true');
 
   // Dragging a mail message onto Trash does not trigger account reorder cues and still moves the message.
   const row = page.getByTestId('mail-list-pane').locator('.mail-message-row', { hasText: 'Reorder separation check' });

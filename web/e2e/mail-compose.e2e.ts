@@ -619,6 +619,7 @@ test('opens on the startup inbox, preserves session views, and resolves default 
   await expect(listPane.getByRole('button', { name: /Personal weekend hike/ })).toHaveCount(0);
 
   // Picking another view in Mail is preserved across Mail -> Drive -> Mail within the session.
+  await personalGroup.locator('> .mail-account-toggle').click();
   await personalGroup.getByRole('button', { name: /^Inbox\b/ }).click();
   await expect(personalGroup.getByRole('button', { name: /^Inbox\b/ })).toHaveAttribute('aria-current', 'page');
   await expect(listPane.getByRole('button', { name: /Personal weekend hike/ })).toBeVisible();
@@ -658,6 +659,8 @@ test('opens on the startup inbox, preserves session views, and resolves default 
   await expect(sheet).toHaveCount(0);
 
   // Replies keep the account that received the message (Personal), not the startup account (Work).
+  const personalCollapsed = personalGroup.locator('> .mail-account-toggle[aria-expanded="false"]');
+  if ((await personalCollapsed.count()) > 0) await personalCollapsed.click();
   await personalGroup.getByRole('button', { name: /^Inbox\b/ }).click();
   await listPane.getByRole('button', { name: /Personal weekend hike/ }).click();
   const reading = page.getByTestId('mail-reading-pane');

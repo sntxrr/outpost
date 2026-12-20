@@ -117,6 +117,7 @@ test('updates rail badge, folder counts, badge mode and tab title live across pa
     body: 'Excluded from All Inboxes badge.',
   });
   const workSection = accountNav.locator('.mail-account-group', { hasText: 'Work' });
+  await workSection.locator('> .mail-account-toggle').click();
   await expect(workSection.getByRole('button', { name: 'Inbox 1' })).toBeVisible();
   await expect(page.getByTestId('mail-rail-dot')).toBeVisible();
 

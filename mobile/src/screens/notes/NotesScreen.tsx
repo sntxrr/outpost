@@ -7,6 +7,7 @@ import {
   AppDrawerTitleTrigger,
   ShellHeaderNewButton,
   resolveAppDrawerMode,
+  useIsShellRouteActive,
   useShellHeaderSlot,
   useShellRouteReselect,
   type ShellHeaderSlotConfig,
@@ -58,6 +59,15 @@ export function NotesScreen() {
   );
   const [detailOpen, setDetailOpen] = useState(false);
   const draftCounterRef = useRef(1);
+
+  const isRouteActive = useIsShellRouteActive('notes');
+  const [prevRouteActive, setPrevRouteActive] = useState(isRouteActive);
+  if (prevRouteActive !== isRouteActive) {
+    setPrevRouteActive(isRouteActive);
+    if (!isRouteActive && drawerMode === 'overlay') {
+      setDrawerOpen(false);
+    }
+  }
 
   const handleReselect = useCallback(() => {
     setDetailOpen(false);

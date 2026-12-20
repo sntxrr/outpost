@@ -8,9 +8,11 @@ export type ComposerFormatCommand =
   | 'italic'
   | 'underline'
   | 'strike'
+  | 'paragraph'
   | 'heading1'
   | 'heading2'
   | 'heading3'
+  | 'heading4'
   | 'headingToggle'
   | 'bulletList'
   | 'orderedList'
@@ -29,7 +31,7 @@ export interface ComposerToolbarState {
   readonly italic: boolean;
   readonly underline: boolean;
   readonly strike: boolean;
-  readonly headingLevel: 0 | 1 | 2 | 3;
+  readonly headingLevel: 0 | 1 | 2 | 3 | 4;
   readonly bulletList: boolean;
   readonly orderedList: boolean;
   readonly canIndent: boolean;

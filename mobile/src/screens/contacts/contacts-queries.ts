@@ -903,6 +903,7 @@ export function useAddressBooksQuery(apiClient: OutpostApiClient | null) {
     queryKey: contactsQueryKeys.addressBooks(),
     queryFn: () => fetchAddressBooks(apiClient!),
     enabled: apiClient !== null,
+    staleTime: 60_000,
   });
 }
 
@@ -915,6 +916,7 @@ export function useAllContactGroupsQuery(
     queryKey: contactsQueryKeys.groups(bookIdsKey),
     queryFn: () => fetchAllContactGroups(apiClient!, books),
     enabled: apiClient !== null && books.length > 0,
+    staleTime: 60_000,
   });
 }
 
@@ -940,6 +942,7 @@ export function useContactsIndexQuery(
         sort,
       }),
     enabled: apiClient !== null && activeScope !== null,
+    staleTime: 60_000,
   });
 }
 
@@ -980,6 +983,7 @@ export function useContactsListQuery(
     getNextPageParam: (lastPage) =>
       lastPage.has_more && lastPage.next_cursor ? lastPage.next_cursor : undefined,
     enabled: apiClient !== null && activeScope !== null,
+    staleTime: 60_000,
   });
 }
 
@@ -1823,8 +1827,185 @@ export function useContactDetailQuery(
     queryKey: contactsQueryKeys.detail(contactId ?? ''),
     queryFn: () => fetchContactDetail(apiClient!, contactId!, cacheStore),
     enabled: apiClient !== null && Boolean(contactId) && enabled,
+    staleTime: 60_000,
     retry: false,
   });
+}
+
+export interface PrefetchAllContactsOptions {
+  readonly apiClient: OutpostApiClient;
+  readonly queryClient: QueryClient;
+  readonly cacheStore?: CacheStore | null;
+  readonly hasUnifiedContacts?: boolean;
+  readonly signal?: AbortSignal;
+  readonly concurrency?: number;
+  readonly maxPagesPerScope?: number;
+}
+
+export interface PrefetchAllContactsResult {
+  readonly booksCount: number;
+  readonly summariesCached: number;
+  readonly detailsHydrated: number;
+  readonly detailsSkippedFresh: number;
+}
+
+/**
+ * Eagerly caches all Address Books, Groups, Contact lists, FTS5 search rows,
+ * and full Contact detail records (`GET /api/v1/contacts/{id}`) into TanStack
+ * Query + SQLite `cache.db` right after sign-in so opening any Contact renders
+ * instantaneously with zero loading state.
+ */
+export async function prefetchAllContactsToCache(
+  options: PrefetchAllContactsOptions,
+): Promise<PrefetchAllContactsResult> {
+  const {
+    apiClient,
+    queryClient,
+    cacheStore = null,
+    hasUnifiedContacts = true,
+    signal,
+    concurrency = 6,
+    maxPagesPerScope = 50,
+  } = options;
+
+  if (signal?.aborted) {
+    return { booksCount: 0, summariesCached: 0, detailsHydrated: 0, detailsSkippedFresh: 0 };
+  }
+
+  let books: AddressBook[];
+  try {
+    books = await fetchAddressBooks(apiClient);
+  } catch {
+    return { booksCount: 0, summariesCached: 0, detailsHydrated: 0, detailsSkippedFresh: 0 };
+  }
+  if (signal?.aborted) {
+    return { booksCount: books.length, summariesCached: 0, detailsHydrated: 0, detailsSkippedFresh: 0 };
+  }
+
+  queryClient.setQueryData(contactsQueryKeys.addressBooks(), books);
+
+  if (books.length === 0) {
+    return { booksCount: 0, summariesCached: 0, detailsHydrated: 0, detailsSkippedFresh: 0 };
+  }
+
+  const bookIdsKey = books.map((b) => b.id).join(',');
+  const groupsByBook = await fetchAllContactGroups(apiClient, books).catch(() => null);
+  if (signal?.aborted) {
+    return { booksCount: books.length, summariesCached: 0, detailsHydrated: 0, detailsSkippedFresh: 0 };
+  }
+  if (groupsByBook) {
+    queryClient.setQueryData(contactsQueryKeys.groups(bookIdsKey), groupsByBook);
+  }
+
+  const defaultScope = resolveDefaultContactsScope(books, hasUnifiedContacts);
+  const scopesToWarm: Exclude<ContactsScope, { readonly kind: 'trash' }>[] = [];
+  if (defaultScope && defaultScope.kind !== 'trash') {
+    scopesToWarm.push(defaultScope);
+  }
+  if (!defaultScope || defaultScope.kind !== 'all') {
+    for (const book of books) {
+      if (!scopesToWarm.some((s) => s.kind === 'book' && s.bookId === book.id)) {
+        scopesToWarm.push({ kind: 'book', bookId: book.id });
+      }
+    }
+  }
+
+  const summariesById = new Map<string, ContactSummary>();
+
+  for (const scope of scopesToWarm) {
+    if (signal?.aborted) {
+      break;
+    }
+    const scopeKey = scope.kind === 'all' ? 'all' : scope.bookId;
+
+    // Warm A-Z index in parallel with paginated directory listing.
+    void fetchContactsIndex(apiClient, { scope, sort: 'first' })
+      .then((index) => {
+        if (!signal?.aborted) {
+          queryClient.setQueryData(contactsQueryKeys.index(scopeKey, 'first', null), index);
+        }
+      })
+      .catch(() => undefined);
+
+    const pages: ContactPageResult[] = [];
+    const pageParams: (string | null)[] = [];
+    let cursor: string | null = null;
+
+    for (let pageIndex = 0; pageIndex < maxPagesPerScope; pageIndex += 1) {
+      if (signal?.aborted) {
+        break;
+      }
+      try {
+        const page = await fetchContactsPage(apiClient, {
+          scope,
+          sort: 'first',
+          cursor,
+          direction: 'after',
+          limit: CONTACTS_PAGE_SIZE,
+          cacheStore,
+        });
+        pages.push(page);
+        pageParams.push(cursor);
+        for (const item of page.items) {
+          summariesById.set(item.id, item);
+        }
+        if (!page.has_more || !page.next_cursor || page.next_cursor === cursor) {
+          break;
+        }
+        cursor = page.next_cursor;
+      } catch {
+        break;
+      }
+    }
+
+    if (pages.length > 0 && !signal?.aborted) {
+      queryClient.setQueryData<InfiniteData<ContactPageResult, string | null>>(
+        contactsQueryKeys.list(scopeKey, 'first', null, null),
+        { pages, pageParams },
+      );
+    }
+  }
+
+  const queue = [...summariesById.values()];
+  let detailsHydrated = 0;
+  let detailsSkippedFresh = 0;
+  let nextIdx = 0;
+  const workerCount = Math.max(1, Math.min(concurrency, queue.length));
+
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (!signal?.aborted) {
+        const currentIndex = nextIdx++;
+        if (currentIndex >= queue.length) {
+          return;
+        }
+        const summary = queue[currentIndex]!;
+        const existing = queryClient.getQueryData<ContactDetailResult>(
+          contactsQueryKeys.detail(summary.id),
+        );
+        if (existing && summary.etag && existing.etag === summary.etag) {
+          detailsSkippedFresh += 1;
+          continue;
+        }
+        try {
+          const detail = await fetchContactDetail(apiClient, summary.id, cacheStore);
+          if (!signal?.aborted) {
+            queryClient.setQueryData(contactsQueryKeys.detail(summary.id), detail);
+            detailsHydrated += 1;
+          }
+        } catch {
+          // Best-effort prefetch; individual failures never abort remaining contacts.
+        }
+      }
+    }),
+  );
+
+  return {
+    booksCount: books.length,
+    summariesCached: summariesById.size,
+    detailsHydrated,
+    detailsSkippedFresh,
+  };
 }
 
 export function useContactMembershipsQuery(

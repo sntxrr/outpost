@@ -1,5 +1,7 @@
 import {
+  clearDraftImagePreviewCache,
   formatByteSize,
+  getCachedDraftImagePreviews,
   hydrateDraftInlineImages,
   prepareInlineImageInsert,
   prepareStagedInlineImageForOffline,
@@ -150,7 +152,8 @@ describe('composer attachment & inline cid: image manager', () => {
       expect(small.initialDisplayWidth).toBeNull();
     });
 
-    it('hydrates authenticated server draft inline image URLs to preview data URLs and reverse-maps cleanly on save', async () => {
+    it('hydrates authenticated server draft inline image URLs to preview data URLs, caches them, and streams callbacks', async () => {
+      clearDraftImagePreviewCache();
       const canonicalUrl = '/api/v1/mail/drafts/drf_1/attachments/att_img1';
       const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
       const fakeFetch: typeof fetch = jest.fn(async (input, init) => {
@@ -163,15 +166,34 @@ describe('composer attachment & inline cid: image manager', () => {
         });
       });
 
+      const streamed: string[] = [];
       const hydrated = await hydrateDraftInlineImages({
         bodyHtml: `<p>Photo:</p><img src="${canonicalUrl}" alt="Sunset" width="480">`,
         instanceUrl: 'https://mail.example',
         accessToken: 'tok_secret_123',
         fetchImpl: fakeFetch,
+        onImageHydrated: (url) => streamed.push(url),
       });
 
+      expect(streamed).toEqual([canonicalUrl]);
       expect(hydrated.previewMap[canonicalUrl]).toMatch(/^data:image\/png;base64,/);
       expect(hydrated.previewMap[canonicalUrl]).not.toContain('tok_secret_123');
+
+      // Second hydration hits the in-memory LRU cache without another network fetch!
+      const cached = getCachedDraftImagePreviews(
+        `<p>Photo:</p><img src="${canonicalUrl}" alt="Sunset">`,
+        'https://mail.example',
+      );
+      expect(cached.missingUrls).toEqual([]);
+      expect(cached.previewMap[canonicalUrl]).toBe(hydrated.previewMap[canonicalUrl]);
+
+      await hydrateDraftInlineImages({
+        bodyHtml: `<p>Photo:</p><img src="${canonicalUrl}" alt="Sunset" width="480">`,
+        instanceUrl: 'https://mail.example',
+        accessToken: 'tok_secret_123',
+        fetchImpl: fakeFetch,
+      });
+      expect(fakeFetch).toHaveBeenCalledTimes(1);
 
       const previewUrl = hydrated.previewMap[canonicalUrl]!;
       const saved = reverseMapBodyHtmlForSave(
@@ -182,6 +204,7 @@ describe('composer attachment & inline cid: image manager', () => {
       expect(saved.canonicalHtml).toBe(
         `<p>Photo:</p><img src="${canonicalUrl}" alt="Sunset" width="480">`,
       );
+      clearDraftImagePreviewCache();
     });
 
     it('stages offline inline photos durably via #1088 DurableMailStagingStore with pending://inline/ placeholders', async () => {

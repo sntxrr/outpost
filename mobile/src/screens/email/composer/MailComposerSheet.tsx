@@ -395,7 +395,10 @@ export function MailComposerSheet({
       <ScrollView
         testID="composer-scroll"
         style={styles.scrollArea}
-        contentContainerStyle={styles.scrollContent}
+        contentContainerStyle={[
+          styles.scrollContent,
+          { paddingBottom: 72 + insets.bottom },
+        ]}
         keyboardShouldPersistTaps="handled"
       >
         {/* From (Sending Identity) row */}
@@ -406,7 +409,10 @@ export function MailComposerSheet({
           accessibilityLabel={`From ${fromLabel}`}
           style={[styles.fieldRow, { borderBottomColor: colors.borderHairline }]}
         >
-          <Text style={[typography.secondary, styles.fieldLabel, { color: colors.textMuted }]}>
+          <Text
+            numberOfLines={1}
+            style={[typography.secondary, styles.fieldLabel, { color: colors.textMuted }]}
+          >
             From
           </Text>
           <View style={styles.fromValueRow}>
@@ -469,7 +475,10 @@ export function MailComposerSheet({
 
         {/* Subject */}
         <View style={[styles.fieldRow, { borderBottomColor: colors.borderHairline }]}>
-          <Text style={[typography.secondary, styles.fieldLabel, { color: colors.textMuted }]}>
+          <Text
+            numberOfLines={1}
+            style={[typography.secondary, styles.fieldLabel, { color: colors.textMuted }]}
+          >
             Subject
           </Text>
           <TextInput
@@ -478,6 +487,10 @@ export function MailComposerSheet({
             onChangeText={onChangeSubject}
             placeholder="Subject"
             placeholderTextColor={colors.textMuted}
+            multiline={false}
+            numberOfLines={1}
+            returnKeyType="next"
+            onSubmitEditing={() => editorRef.current?.focus('start')}
             style={[typography.body, styles.subjectInput, { color: colors.textPrimary }]}
             accessibilityLabel="Subject"
           />
@@ -856,7 +869,7 @@ export function MailComposerSheet({
               ref={editorRef}
               testID="composer-rich-editor"
               visible={isVisible && !draft.plainText}
-              warmImmediately={false}
+              warmImmediately
               placeholder="Write your message"
               showToolbar={false}
               onHtmlChange={(html) => onBodyHtmlChange(html)}
@@ -1059,7 +1072,6 @@ export function MailComposerSheet({
                 styles.phoneOverlayRoot,
                 {
                   backgroundColor: colors.bgCanvas,
-                  paddingBottom: insets.bottom,
                 },
               ]
       }
@@ -1213,7 +1225,7 @@ const styles = StyleSheet.create({
     gap: 8,
   },
   fieldLabel: {
-    width: 56,
+    minWidth: 64,
     flexShrink: 0,
   },
   fromValueRow: {

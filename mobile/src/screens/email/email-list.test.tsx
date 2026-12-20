@@ -756,6 +756,10 @@ describe('EmailDrawerContent (unified views, distinct Outbox vs Waiting to send,
     await fireEvent.press(screen.getByTestId('email-drawer-reconnect-mac_1'));
     expect(onOpenWebReconnect).toHaveBeenCalledWith('https://outpost.example.com/settings/mail');
 
+    // Mailbox folders start collapsed by default; expand account to manage folders
+    expect(screen.queryByTestId('email-drawer-folder-menu-mfl_custom_1')).toBeNull();
+    await fireEvent.press(screen.getByTestId('email-drawer-account-toggle-mac_1'));
+
     // Custom folder Rename dialog
     await fireEvent.press(screen.getByTestId('email-drawer-folder-menu-mfl_custom_1'));
     await fireEvent.press(screen.getByTestId('email-folder-action-rename'));

@@ -36,20 +36,90 @@ const ALLOWED_HYDRATE_MIMES = new Set([
 ]);
 
 const BASE64_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+const MAX_HYDRATED_IMAGE_CACHE_ENTRIES = 48;
+const hydratedDraftImageCache = new Map<string, string>();
+
+function makeImageCacheKey(instanceUrl: string, canonicalUrl: string): string {
+  return `${normalizeInstanceUrl(instanceUrl)}${canonicalUrl}`;
+}
+
+export function cacheDraftImagePreview(
+  instanceUrl: string | null | undefined,
+  canonicalUrl: string,
+  dataUrl: string,
+): void {
+  if (!instanceUrl || !canonicalUrl || !dataUrl) return;
+  const key = makeImageCacheKey(instanceUrl, canonicalUrl);
+  if (hydratedDraftImageCache.has(key)) {
+    hydratedDraftImageCache.delete(key);
+  }
+  hydratedDraftImageCache.set(key, dataUrl);
+  while (hydratedDraftImageCache.size > MAX_HYDRATED_IMAGE_CACHE_ENTRIES) {
+    const oldest = hydratedDraftImageCache.keys().next().value;
+    if (oldest !== undefined) {
+      hydratedDraftImageCache.delete(oldest);
+    } else {
+      break;
+    }
+  }
+}
+
+export function getCachedDraftImagePreviews(
+  bodyHtml: string,
+  instanceUrl: string | null | undefined,
+): {
+  readonly previewMap: Record<string, string>;
+  readonly missingUrls: readonly string[];
+} {
+  const previewMap: Record<string, string> = {};
+  if (!bodyHtml || !instanceUrl) {
+    return { previewMap, missingUrls: [] };
+  }
+  const images = extractCanonicalInlineImageAttrs(bodyHtml);
+  const uniqueDraftUrls = [...new Set(images.map((img) => img.src).filter(isDraftImageURL))];
+  const missingUrls: string[] = [];
+  for (const canonicalUrl of uniqueDraftUrls) {
+    const key = makeImageCacheKey(instanceUrl, canonicalUrl);
+    const cached = hydratedDraftImageCache.get(key);
+    if (cached) {
+      // Refresh LRU recency.
+      hydratedDraftImageCache.delete(key);
+      hydratedDraftImageCache.set(key, cached);
+      previewMap[canonicalUrl] = cached;
+    } else {
+      missingUrls.push(canonicalUrl);
+    }
+  }
+  return { previewMap, missingUrls };
+}
+
+export function clearDraftImagePreviewCache(): void {
+  hydratedDraftImageCache.clear();
+}
 
 function bytesToBase64(bytes: Uint8Array): string {
-  let out = '';
-  for (let i = 0; i < bytes.length; i += 3) {
-    const b0 = bytes[i]!;
-    const b1 = i + 1 < bytes.length ? bytes[i + 1]! : 0;
-    const b2 = i + 2 < bytes.length ? bytes[i + 2]! : 0;
-    const triple = (b0 << 16) | (b1 << 8) | b2;
-    out += BASE64_CHARS[(triple >> 18) & 63];
-    out += BASE64_CHARS[(triple >> 12) & 63];
-    out += i + 1 < bytes.length ? BASE64_CHARS[(triple >> 6) & 63] : '=';
-    out += i + 2 < bytes.length ? BASE64_CHARS[triple & 63] : '=';
+  const chunkSize = 12_288; // Multiple of 3 bytes (16,384 base64 chars per chunk).
+  const chunks: string[] = [];
+  for (let offset = 0; offset < bytes.length; offset += chunkSize) {
+    const end = Math.min(offset + chunkSize, bytes.length);
+    const chars: string[] = [];
+    for (let i = offset; i < end; i += 3) {
+      const b0 = bytes[i]!;
+      const has1 = i + 1 < bytes.length;
+      const has2 = i + 2 < bytes.length;
+      const b1 = has1 ? bytes[i + 1]! : 0;
+      const b2 = has2 ? bytes[i + 2]! : 0;
+      const triple = (b0 << 16) | (b1 << 8) | b2;
+      chars.push(
+        BASE64_CHARS[(triple >> 18) & 63]!,
+        BASE64_CHARS[(triple >> 12) & 63]!,
+        has1 ? BASE64_CHARS[(triple >> 6) & 63]! : '=',
+        has2 ? BASE64_CHARS[triple & 63]! : '=',
+      );
+    }
+    chunks.push(chars.join(''));
   }
-  return out;
+  return chunks.join('');
 }
 
 export function formatByteSize(bytes: number): string {
@@ -194,25 +264,31 @@ export async function hydrateDraftInlineImages(input: {
   readonly protocolRevision?: number;
   readonly fetchImpl?: typeof fetch;
   readonly signal?: AbortSignal;
+  readonly onImageHydrated?: (canonicalUrl: string, dataUrl: string) => void;
 }): Promise<HydrateDraftInlineImagesResult> {
-  const previewMap: Record<string, string> = {};
   if (!input.bodyHtml || !input.instanceUrl || !input.accessToken) {
-    return { previewMap, hydratedCount: 0 };
+    return { previewMap: {}, hydratedCount: 0 };
   }
 
   const normalizedOrigin = normalizeInstanceUrl(input.instanceUrl);
   const fetchFn = input.fetchImpl ?? globalThis.fetch;
   const protocolRevision = input.protocolRevision ?? 1;
-  const images = extractCanonicalInlineImageAttrs(input.bodyHtml);
-  const uniqueDraftUrls = [...new Set(images.map((img) => img.src).filter(isDraftImageURL))];
+  const { previewMap, missingUrls } = getCachedDraftImagePreviews(
+    input.bodyHtml,
+    input.instanceUrl,
+  );
+  let hydratedCount = Object.keys(previewMap).length;
 
-  if (uniqueDraftUrls.length === 0) {
-    return { previewMap, hydratedCount: 0 };
+  for (const [canonicalUrl, dataUrl] of Object.entries(previewMap)) {
+    input.onImageHydrated?.(canonicalUrl, dataUrl);
   }
 
-  let hydratedCount = 0;
+  if (missingUrls.length === 0) {
+    return { previewMap, hydratedCount };
+  }
+
   await Promise.all(
-    uniqueDraftUrls.map(async (canonicalUrl) => {
+    missingUrls.map(async (canonicalUrl) => {
       try {
         const res = await fetchFn(`${normalizedOrigin}${canonicalUrl}`, {
           method: 'GET',
@@ -228,8 +304,11 @@ export async function hydrateDraftInlineImages(input: {
         const buffer = await res.arrayBuffer();
         const bytes = new Uint8Array(buffer);
         if (bytes.byteLength === 0) return;
-        previewMap[canonicalUrl] = `data:${mime};base64,${bytesToBase64(bytes)}`;
+        const dataUrl = `data:${mime};base64,${bytesToBase64(bytes)}`;
+        previewMap[canonicalUrl] = dataUrl;
+        cacheDraftImagePreview(input.instanceUrl, canonicalUrl, dataUrl);
         hydratedCount += 1;
+        input.onImageHydrated?.(canonicalUrl, dataUrl);
       } catch {
         // Ignore per-image hydration errors so the rest of the draft still loads.
       }

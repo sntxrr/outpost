@@ -21,7 +21,9 @@ import {
 import type { PendingChangesEngine, WaitingMailReminderController } from '../../../queue';
 import type { DurableMailStagingStore } from '../../../storage/durable-staging';
 import {
+  cacheDraftImagePreview,
   createDefaultComposerAttachmentPickers,
+  getCachedDraftImagePreviews,
   hydrateDraftInlineImages,
   prepareInlineImageInsert,
   prepareStagedInlineImageForOffline,
@@ -331,18 +333,46 @@ export function MailComposerHost({
     }
   }, [hasMountedSheet, loadDraftIntoEditor, presentation]);
 
+  const streamDraftInlineImages = useCallback(
+    (draftLocalId: string, bodyHtml: string) => {
+      if (!bodyHtml || !instanceUrl) return;
+      void (async () => {
+        const accessToken = await resolveAccessToken();
+        if (!accessToken || draftRef.current.localDraftId !== draftLocalId) return;
+        await hydrateDraftInlineImages({
+          bodyHtml,
+          instanceUrl,
+          accessToken,
+          onImageHydrated: (canonicalUrl, dataUrl) => {
+            if (draftRef.current.localDraftId !== draftLocalId) return;
+            editorRef.current?.updatePreviewMap({ [canonicalUrl]: dataUrl });
+            setDraft((prev) =>
+              prev.localDraftId === draftLocalId
+                ? {
+                    ...prev,
+                    previewMap: {
+                      ...prev.previewMap,
+                      [canonicalUrl]: dataUrl,
+                    },
+                  }
+                : prev,
+            );
+          },
+        });
+      })();
+    },
+    [instanceUrl, resolveAccessToken],
+  );
+
   const hydrateAndLoadServerDraft = useCallback(
-    async (
+    (
       serverDraft: MailDraftResource,
       sigs: readonly MailSignatureResource[],
-    ): Promise<ComposerDraftState> => {
+    ): ComposerDraftState => {
       const extracted = extractEditableBodyAndSignature(serverDraft.body_html ?? '', sigs);
-      const accessToken = await resolveAccessToken();
-      const hydrated = await hydrateDraftInlineImages({
-        bodyHtml: extracted.bodyHtml,
-        instanceUrl,
-        accessToken,
-      });
+      // Immediately populate any already-cached inline images synchronously so the
+      // draft opens on frame 0 without blocking on network image downloads.
+      const { previewMap } = getCachedDraftImagePreviews(extracted.bodyHtml, instanceUrl);
       const allAtts = (serverDraft.attachments ?? []).map(attachmentFromApi);
       const nextDraft: ComposerDraftState = {
         localDraftId: `local_${serverDraft.id}`,
@@ -365,14 +395,14 @@ export function MailComposerHost({
         quoteHtml: serverDraft.quote_html ?? '',
         attachments: allAtts.filter((a) => !a.inline),
         inlineImages: allAtts.filter((a) => a.inline),
-        previewMap: hydrated.previewMap,
+        previewMap,
         calendarInvite: serverDraft.calendar_invite ?? null,
         followUp: serverDraft.follow_up ?? null,
         dirty: false,
       };
       return nextDraft;
     },
-    [instanceUrl, resolveAccessToken],
+    [instanceUrl],
   );
 
   // Launch handler wired to #1085 global composer bus.
@@ -523,11 +553,13 @@ export function MailComposerHost({
               ? await promoteMessageToDraft(apiClient, seed.draftId)
               : await fetchDraftById(apiClient, seed.draftId);
             if (loaded) {
-              const nextDraft = await hydrateAndLoadServerDraft(loaded, boot.signatures);
+              const nextDraft = hydrateAndLoadServerDraft(loaded, boot.signatures);
               setDraft(nextDraft);
+              draftRef.current = nextDraft;
               setHasMountedSheet(true);
               setPresentation('open');
               loadDraftIntoEditor(nextDraft);
+              streamDraftInlineImages(nextDraft.localDraftId, nextDraft.bodyHtml);
               return;
             }
           } catch {
@@ -647,6 +679,7 @@ export function MailComposerHost({
       loadDraftIntoEditor,
       queueEngine,
       stagingStore,
+      streamDraftInlineImages,
       zone,
     ],
   );
@@ -1113,121 +1146,127 @@ export function MailComposerHost({
 
   const handleInsertInlineImage = useCallback(
     async (source: 'camera' | 'library') => {
-      const picked =
-        source === 'camera'
-          ? await pickers.pickPhotoFromCamera()
-          : await pickers.pickPhotoFromLibrary();
-      if (!picked) return;
+      try {
+        const picked =
+          source === 'camera'
+            ? await pickers.pickPhotoFromCamera()
+            : await pickers.pickPhotoFromLibrary();
+        if (!picked) return;
 
-      const current = draftRef.current;
-      const converted = await prepareInlineImageInsert(
-        {
-          uri: picked.uri,
-          mimeType: picked.mimeType,
-          fileName: picked.filename,
-          width: picked.width,
-          height: picked.height,
-        },
-        {
-          sizePreference: preferences.mail_inline_image_size ?? 'large',
-          adapter: imageManipulator,
-        },
-      );
+        const current = draftRef.current;
+        const converted = await prepareInlineImageInsert(
+          {
+            uri: picked.uri,
+            mimeType: picked.mimeType,
+            fileName: picked.filename,
+            width: picked.width,
+            height: picked.height,
+          },
+          {
+            sizePreference: preferences.mail_inline_image_size ?? 'large',
+            adapter: imageManipulator,
+          },
+        );
 
-      const bytes = await pickers.readFileBytes(converted.uploadUri);
-      const accessToken = await resolveAccessToken();
-      const sizeCheck = validateAttachmentAgainstLimit({
-        candidateFilename: converted.fileName,
-        candidateSizeBytes: bytes.byteLength || picked.sizeBytes,
-        existingAttachments: current.attachments,
-        inlineImages: current.inlineImages,
-        plainText: current.plainText,
-        bodyHtml: current.bodyHtml,
-        bodyText: current.bodyText,
-        quoteHtml: current.quoteHtml,
-        smtpMaxMessageBytes: activeAccount?.smtp_max_message_bytes ?? 25 * 1024 * 1024,
-      });
-      if (!sizeCheck.ok) {
-        setSizeError(sizeCheck.errorMessage);
-        return;
-      }
-      setSizeError(null);
-
-      if (isOffline || !apiClient || !instanceUrl || !accessToken) {
-        if (stagingStore) {
-          const staged = await prepareStagedInlineImageForOffline({
-            stagingStore,
-            draftLocalKey: current.localDraftId,
-            converted,
-            bytes,
-          });
-          editorRef.current?.insertInlineImage({
-            src: staged.canonicalSrc,
-            previewDataUrl: staged.previewDataUrl,
-            alt: converted.fileName,
-            width: converted.initialDisplayWidth,
-            naturalWidth: converted.naturalWidth,
-            naturalHeight: converted.naturalHeight,
-          });
-          setDraft((prev) => ({
-            ...prev,
-            inlineImages: [...prev.inlineImages, staged.attachmentItem],
-            previewMap: {
-              ...prev.previewMap,
-              [staged.canonicalSrc]: staged.previewDataUrl,
-            },
-            dirty: true,
-          }));
+        const bytes = await pickers.readFileBytes(converted.uploadUri);
+        const accessToken = await resolveAccessToken();
+        const sizeCheck = validateAttachmentAgainstLimit({
+          candidateFilename: converted.fileName,
+          candidateSizeBytes: bytes.byteLength || picked.sizeBytes,
+          existingAttachments: current.attachments,
+          inlineImages: current.inlineImages,
+          plainText: current.plainText,
+          bodyHtml: current.bodyHtml,
+          bodyText: current.bodyText,
+          quoteHtml: current.quoteHtml,
+          smtpMaxMessageBytes: activeAccount?.smtp_max_message_bytes ?? 25 * 1024 * 1024,
+        });
+        if (!sizeCheck.ok) {
+          setSizeError(sizeCheck.errorMessage);
+          return;
         }
-        return;
+        setSizeError(null);
+
+        if (isOffline || !apiClient || !instanceUrl || !accessToken) {
+          if (stagingStore) {
+            const staged = await prepareStagedInlineImageForOffline({
+              stagingStore,
+              draftLocalKey: current.localDraftId,
+              converted,
+              bytes,
+            });
+            editorRef.current?.insertInlineImage({
+              src: staged.canonicalSrc,
+              previewDataUrl: staged.previewDataUrl,
+              alt: converted.fileName,
+              width: converted.initialDisplayWidth,
+              naturalWidth: converted.naturalWidth,
+              naturalHeight: converted.naturalHeight,
+            });
+            setDraft((prev) => ({
+              ...prev,
+              inlineImages: [...prev.inlineImages, staged.attachmentItem],
+              previewMap: {
+                ...prev.previewMap,
+                [staged.canonicalSrc]: staged.previewDataUrl,
+              },
+              dirty: true,
+            }));
+          }
+          return;
+        }
+
+        const persisted = current.serverDraftId
+          ? current
+          : await persistDraftNow(current, { force: true });
+        if (!persisted.serverDraftId) {
+          setSendError('Could not create draft for inline photo upload.');
+          return;
+        }
+
+        const uploaded = await uploadDraftAttachmentOnline({
+          instanceUrl,
+          accessToken,
+          draftId: persisted.serverDraftId,
+          filename: converted.fileName,
+          contentType: converted.mimeType,
+          bytes,
+          inline: true,
+        });
+
+        cacheDraftImagePreview(instanceUrl, uploaded.content_url, converted.previewDataUrl);
+
+        editorRef.current?.insertInlineImage({
+          src: uploaded.content_url,
+          previewDataUrl: converted.previewDataUrl,
+          alt: converted.fileName,
+          width: converted.initialDisplayWidth,
+          naturalWidth: uploaded.width ?? converted.naturalWidth,
+          naturalHeight: uploaded.height ?? converted.naturalHeight,
+        });
+
+        setDraft((prev) => ({
+          ...prev,
+          inlineImages: [...prev.inlineImages, attachmentFromApi(uploaded)],
+          previewMap: {
+            ...prev.previewMap,
+            [uploaded.content_url]: converted.previewDataUrl,
+          },
+          dirty: true,
+        }));
+      } catch (err) {
+        setSizeError(err instanceof Error ? err.message : 'Failed to insert inline photo.');
       }
-
-      const persisted = current.serverDraftId
-        ? current
-        : await persistDraftNow(current, { force: true });
-      if (!persisted.serverDraftId) {
-        setSendError('Could not create draft for inline photo upload.');
-        return;
-      }
-
-      const uploaded = await uploadDraftAttachmentOnline({
-        instanceUrl,
-        accessToken,
-        draftId: persisted.serverDraftId,
-        filename: converted.fileName,
-        contentType: converted.mimeType,
-        bytes,
-        inline: true,
-      });
-
-      editorRef.current?.insertInlineImage({
-        src: uploaded.content_url,
-        previewDataUrl: converted.previewDataUrl,
-        alt: converted.fileName,
-        width: converted.initialDisplayWidth,
-        naturalWidth: uploaded.width ?? converted.naturalWidth,
-        naturalHeight: uploaded.height ?? converted.naturalHeight,
-      });
-
-      setDraft((prev) => ({
-        ...prev,
-        inlineImages: [...prev.inlineImages, attachmentFromApi(uploaded)],
-        previewMap: {
-          ...prev.previewMap,
-          [uploaded.content_url]: converted.previewDataUrl,
-        },
-        dirty: true,
-      }));
     },
     [
-      activeAccount?.smtp_max_message_bytes,
+      activeAccount,
       apiClient,
       imageManipulator,
       instanceUrl,
       isOffline,
       persistDraftNow,
       pickers,
-      preferences.mail_inline_image_size,
+      preferences,
       resolveAccessToken,
       stagingStore,
     ],
@@ -1390,14 +1429,24 @@ export function MailComposerHost({
         outboxId: targetOutboxId,
         queryClient,
       });
-      const nextDraft = await hydrateAndLoadServerDraft(restored, signatures);
+      const nextDraft = hydrateAndLoadServerDraft(restored, signatures);
       setDraft(nextDraft);
+      draftRef.current = nextDraft;
       setPresentation('open');
       loadDraftIntoEditor(nextDraft);
+      streamDraftInlineImages(nextDraft.localDraftId, nextDraft.bodyHtml);
     } catch (err) {
       setSendError(err instanceof Error ? err.message : 'Could not undo send.');
     }
-  }, [apiClient, hydrateAndLoadServerDraft, loadDraftIntoEditor, queryClient, signatures, undoToast]);
+  }, [
+    apiClient,
+    hydrateAndLoadServerDraft,
+    loadDraftIntoEditor,
+    queryClient,
+    signatures,
+    streamDraftInlineImages,
+    undoToast,
+  ]);
 
   const handleCloseComposer = useCallback(() => {
     const current = draftRef.current;

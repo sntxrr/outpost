@@ -153,6 +153,8 @@ test('undoing a bulk archive in All Inboxes puts each message back in its own ac
   const personal = accountNav.locator('.mail-account-group', { hasText: 'Personal' });
   const workNav = accountNav.locator('.mail-account-group', { hasText: 'Work' });
   for (const [nav, mine] of [[personal, subjects], [workNav, ['Dogwood estimate', 'Elm schedule', 'Fir budget']]] as const) {
+    const toggle = nav.locator('> .mail-account-toggle[aria-expanded="false"]');
+    if ((await toggle.count()) > 0) await toggle.click();
     await nav.getByRole('button', { name: /^Inbox\b/ }).click();
     await expect(rows).toHaveCount(3);
     for (const subject of mine) await expect(listPane.locator('.mail-message-row', { hasText: subject })).toBeVisible();
