@@ -7,6 +7,8 @@ import {
   ALL_SHELL_ROUTES,
   AppShell,
   ShellTabScene,
+  closeAllOverlayDetails,
+  registerLazyWave2OverlayRenderers,
   resolveShellRouteFromPathname,
   type ShellRouteId,
 } from '../../src/navigation';
@@ -17,7 +19,11 @@ import {
 import { registerContactsOverlayRenderer } from '../../src/screens/contacts/ContactDetailPane';
 import { MailComposerHost } from '../../src/screens/email/composer';
 import { registerEmailOverlayDetailRenderers } from '../../src/screens/email/EmailThreadView';
-import { UnifiedSearchHost, openUnifiedSearch } from '../../src/screens/search';
+import {
+  UnifiedSearchHost,
+  openUnifiedSearch,
+  subscribeUnifiedSearchRequests,
+} from '../../src/screens/search';
 import { useTheme } from '../../src/theme';
 
 type TabsComponentProps = React.ComponentProps<typeof Tabs>;
@@ -86,18 +92,47 @@ function TabsShellHost({
     latestRef.current = { activeRoute, stateKey, dispatch };
   }, [activeRoute, stateKey, dispatch]);
 
-  // Register Email & Contacts overlay detail renderers eagerly at AppShell level
-  // so cross-App links work even before the target lazy tab has ever been visited.
+  // Register Email, Contacts, and lazy Calendar/Tasks overlay detail renderers eagerly
+  // at AppShell level so cross-App links work before the target lazy tab has mounted
+  // WITHOUT pulling CalendarEventDetailPane, TaskDetailPane, or the Markdown parser
+  // into cold startup.
   useEffect(() => {
     const unregisterEmail = registerEmailOverlayDetailRenderers();
     const unregisterContacts = registerContactsOverlayRenderer({
       onShowAllInMail: (query) => {
+        closeAllOverlayDetails();
         openUnifiedSearch({ scope: 'email', query });
       },
     });
+    const unregisterWave2 = registerLazyWave2OverlayRenderers({
+      loadCalendarEventDetailPane: () =>
+        import('../../src/screens/calendar/CalendarEventDetailPane').then((mod) => ({
+          default: mod.CalendarEventDetailPane,
+        })),
+      loadTaskDetailPane: () =>
+        import('../../src/screens/tasks/TaskDetailPane').then((mod) => ({
+          default: mod.TaskDetailPane,
+        })),
+      onPressTag: (tag) => {
+        closeAllOverlayDetails();
+        const normalized = tag.trim().replace(/^#+/, '');
+        if (normalized) {
+          openUnifiedSearch({ scope: 'all', query: `#${normalized}` });
+        }
+      },
+    });
+
+    // Close any open detail overlays cleanly whenever Unified Search opens
+    // (e.g. tapping a #tag pill) so UnifiedSearchHost is never obscured underneath.
+    const unsubSearch = subscribeUnifiedSearchRequests(() => {
+      closeAllOverlayDetails();
+    });
+
     return () => {
       unregisterEmail();
       unregisterContacts();
+      unregisterWave2();
+      unsubSearch();
     };
   }, []);
 

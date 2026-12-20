@@ -46,9 +46,11 @@ import {
   ShellHeaderNewButton,
   resolveAppDrawerMode,
   useIsShellRouteActive,
+  useOpenInAppTarget,
   useShellHeaderSlot,
   useShellRouteReselect,
   type ShellHeaderSlotConfig,
+  type WorkspaceLinkTarget,
 } from '@/navigation';
 import type { PendingChangesEngine } from '@/queue';
 import type { CacheStore, DurableWave2StagingStore } from '@/storage';
@@ -396,6 +398,36 @@ function TasksScreenInner({
     }
   }, [drawerMode]);
   useShellRouteReselect('tasks', handleReselect);
+
+  // Listen to "Open in Tasks" / "Open Tasks Trash" promotions from OverlayDetailHost.
+  useOpenInAppTarget(
+    'tasks',
+    useCallback(
+      (target: WorkspaceLinkTarget) => {
+        setSelectedTaskIds(new Set());
+        setOpenSwipeRow(null);
+        setSnoozeTarget(null);
+        setExpandedQuickAddDraft(null);
+        if (drawerMode === 'overlay') {
+          setDrawerOpen(false);
+        }
+        if (target.view === 'trash') {
+          setActiveView('trash');
+          setActiveDetailTaskId(null);
+          return;
+        }
+        if (target.view === 'archive') {
+          setActiveView('archive');
+          setActiveDetailTaskId(target.id || null);
+          return;
+        }
+        setActiveView('all');
+        setActiveTags([]);
+        setActiveDetailTaskId(target.id || null);
+      },
+      [drawerMode],
+    ),
+  );
 
   // ADR-0035: Board is strictly a tablet >= 768pt view in All Tasks.
   const canShowBoard = layout.canShowTasksBoard && activeView === 'all';
@@ -1939,14 +1971,15 @@ function TasksScreenInner({
     if (!activeDetailTaskId) {
       return null;
     }
+    const targetLower = activeDetailTaskId.trim().toLowerCase();
     const pools = [filteredTasks, rawListTasks, archiveTasks, trashTasks];
     for (const pool of pools) {
       for (const t of pool) {
-        if (t.id === activeDetailTaskId) {
+        if (t.id === activeDetailTaskId || t.ref.toLowerCase() === targetLower) {
           return t;
         }
         for (const sub of t.subtasks ?? []) {
-          if (sub.id === activeDetailTaskId) {
+          if (sub.id === activeDetailTaskId || sub.ref.toLowerCase() === targetLower) {
             return sub;
           }
         }
