@@ -21,6 +21,7 @@ import (
 	"github.com/tumbleweedlabs/outpost/internal/db/sqlcgen"
 	"github.com/tumbleweedlabs/outpost/internal/id"
 	"github.com/tumbleweedlabs/outpost/internal/pagination"
+	wsync "github.com/tumbleweedlabs/outpost/internal/sync"
 )
 
 const (
@@ -77,6 +78,7 @@ type ListedNote struct {
 
 type NoteList struct {
 	pagination.Page[ListedNote]
+	LatestSeq int64 `json:"-"`
 }
 
 type NoteDocument struct {
@@ -321,6 +323,9 @@ func (s *Service) ListNotes(ctx context.Context, workspaceID string, opts NoteLi
 	err = s.store.ReadTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
 		folders, err := q.ListRegisteredNoteFolders(ctx, workspaceID)
 		if err != nil {
+			return err
+		}
+		if list.LatestSeq, err = wsync.LatestSeqTx(ctx, q, workspaceID); err != nil {
 			return err
 		}
 		if opts.ParentID != "" {

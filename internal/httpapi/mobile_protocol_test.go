@@ -3,6 +3,7 @@ package httpapi
 import (
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"testing"
 
 	"github.com/tumbleweedlabs/outpost/internal/version"
@@ -217,5 +218,23 @@ func TestNormalizeMobileProtocolPolicyClampsInvariants(t *testing.T) {
 				t.Fatalf("normalizeMobileProtocolPolicy(%+v) = %+v, want %+v", tc.in, got, tc.want)
 			}
 		})
+	}
+}
+
+// Mobile clients gate Wave 3 features on these names, and both discovery
+// endpoints return this list, so it must stay sorted and free of duplicates.
+func TestInstanceCapabilitiesSortedUniqueAndAdvertiseWave3(t *testing.T) {
+	t.Parallel()
+	caps := instanceCapabilities()
+	if !slices.IsSorted(caps) {
+		t.Fatalf("instanceCapabilities() = %v, want sorted", caps)
+	}
+	if compact := slices.Compact(slices.Clone(caps)); len(compact) != len(caps) {
+		t.Fatalf("instanceCapabilities() = %v, has duplicates", caps)
+	}
+	for _, want := range []string{"drive_folder_summary", "notes_batch_content"} {
+		if !slices.Contains(caps, want) {
+			t.Fatalf("instanceCapabilities() = %v, missing %q", caps, want)
+		}
 	}
 }
