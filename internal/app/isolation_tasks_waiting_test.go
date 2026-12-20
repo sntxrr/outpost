@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"net/url"
 	"testing"
+	"time"
 
 	"github.com/tumbleweedlabs/outpost/internal/tasks"
 )
@@ -42,16 +43,43 @@ func init() {
 	})
 }
 
-// TestTasksWaitingCrossWorkspaceIsolation verifies that Waiting On task and
-// contact target IDs (on POST create, PATCH update, dismiss-deleted-blocker,
-// and Contact reverse lookup) strictly enforce Workspace ownership.
+// TestTasksWaitingCrossWorkspaceIsolation verifies that Waiting On task,
+// contact, and email target IDs (on POST create, PATCH update, Message-ID
+// fallback, and reverse lookup) strictly enforce Workspace ownership.
+// (dismiss-deleted-blocker isolation for task blockers is registered in init.)
 func TestTasksWaitingCrossWorkspaceIsolation(t *testing.T) {
 	t.Parallel()
 	f := newIsolationFixture(t)
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
 
 	aliceTask := createTaskHTTP(t, f, f.aliceCookie, map[string]any{"title": "Alice private blocker"})
 	aliceBook := createAddressBookFor(t, f, f.aliceCookie, "Alice People")
 	aliceContactID := createContactWithEmail(t, f, f.aliceCookie, aliceBook.ID, "Dana", "Rivera", "dana@example.test", http.StatusCreated, "")
+
+	const sharedMsgID = "shared-thread-isolation@partner.example.test"
+	aliceMailAcct := createMailAccountHTTP(t, f, f.aliceCookie, map[string]any{
+		"name":          "Alice Mail",
+		"email":         "alice@example.test",
+		"imap_host":     "imap.example.test",
+		"imap_port":     993,
+		"imap_security": "tls",
+		"imap_username": "alice@example.test",
+		"imap_password": "secret-password",
+	})
+	aliceWS, _ := lookupWorkspaceForMailAccount(t, f, aliceMailAcct.ID)
+	aliceEmailID := seedMailMessageInWorkspace(t, f, aliceWS, aliceMailAcct.ID, "INBOX", "inbox", 1, sharedMsgID, "Alice Private Email", "Dana", "dana@example.test", now)
+
+	bobMailAcct := createMailAccountHTTP(t, f, f.bobCookie, map[string]any{
+		"name":          "Bob Mail",
+		"email":         "bob@example.test",
+		"imap_host":     "imap.example.test",
+		"imap_port":     993,
+		"imap_security": "tls",
+		"imap_username": "bob@example.test",
+		"imap_password": "secret-password",
+	})
+	bobWS, _ := lookupWorkspaceForMailAccount(t, f, bobMailAcct.ID)
+	bobSameMsgIDEmail := seedMailMessageInWorkspace(t, f, bobWS, bobMailAcct.ID, "INBOX", "inbox", 1, sharedMsgID, "Bob Same Message-ID Email", "Dana", "dana@example.test", now)
 
 	bobTask := createTaskHTTP(t, f, f.bobCookie, map[string]any{"title": "Bob own task"})
 
@@ -61,6 +89,7 @@ func TestTasksWaitingCrossWorkspaceIsolation(t *testing.T) {
 	}{
 		{"task_id", map[string]string{"kind": "task", "target_id": aliceTask.ID}},
 		{"contact_id", map[string]string{"kind": "contact", "target_id": aliceContactID}},
+		{"email_id", map[string]string{"kind": "email", "target_id": aliceEmailID}},
 	}
 
 	for _, fb := range foreignBlockers {
@@ -89,19 +118,26 @@ func TestTasksWaitingCrossWorkspaceIsolation(t *testing.T) {
 		t.Fatalf("failed foreign waiting_on PATCH mutated Bob's task: %+v", gotBob)
 	}
 
-	// Alice waits on her own Contact + secret plain-text blocker; Bob/Admin cannot
-	// query Alice's Contact reverse links or match Alice's Waiting On search text.
+	// Alice waits on her own Contact, Email, and secret plain-text blocker;
+	// Bob/Admin cannot query Alice's Contact/Email reverse links or match
+	// Alice's Waiting On search text.
 	aliceWaiting := createTaskHTTP(t, f, f.aliceCookie, map[string]any{
 		"title": "Alice waiting on Dana",
 		"waiting_on": []map[string]string{
 			{"kind": "contact", "target_id": aliceContactID},
+			{"kind": "email", "target_id": aliceEmailID},
 			{"kind": "text", "label": "QuarterlyBoardAuditSecret"},
 		},
 	})
 	for _, cookie := range []*http.Cookie{f.bobCookie, f.adminCookie} {
-		q := url.Values{"kind": {"contact"}, "target_id": {aliceContactID}}.Encode()
-		resp, body := doJSONReq(t, f.ti, http.MethodGet, tasksAPIPath+"/linked?"+q, nil, cookie, nil)
-		assertAccountStatus(t, resp, body, http.StatusNotFound, "not_found")
+		for _, pair := range [][2]string{
+			{"contact", aliceContactID},
+			{"email", aliceEmailID},
+		} {
+			q := url.Values{"kind": {pair[0]}, "target_id": {pair[1]}}.Encode()
+			resp, body := doJSONReq(t, f.ti, http.MethodGet, tasksAPIPath+"/linked?"+q, nil, cookie, nil)
+			assertAccountStatus(t, resp, body, http.StatusNotFound, "not_found")
+		}
 
 		for _, searchQuery := range []string{"QuarterlyBoardAuditSecret", "Dana", "is:blocked"} {
 			got := searchTasksHTTP(t, f, cookie, url.Values{"q": {searchQuery}})
@@ -109,6 +145,16 @@ func TestTasksWaitingCrossWorkspaceIsolation(t *testing.T) {
 				t.Fatalf("cross-workspace search %q returned %+v, want empty", searchQuery, got.Items)
 			}
 		}
+	}
+
+	// Bob's reverse lookup on his own email sharing the identical Message-ID
+	// must NEVER return Alice's waiting task.
+	bobLinkedQ := url.Values{"kind": {"email"}, "target_id": {bobSameMsgIDEmail}}.Encode()
+	resp, body := doJSONReq(t, f.ti, http.MethodGet, tasksAPIPath+"/linked?"+bobLinkedQ, nil, f.bobCookie, nil)
+	assertAccountStatus(t, resp, body, http.StatusOK, "")
+	bobLinked := decodeIsolation[tasks.LinkedTasksResult](t, body)
+	if len(bobLinked.Items) != 0 {
+		t.Fatalf("Bob email reverse lookup leaked Alice's waiting task: %+v", bobLinked.Items)
 	}
 
 	// Alice's own search matches her Waiting On text, Contact name, and is:blocked.
@@ -119,12 +165,33 @@ func TestTasksWaitingCrossWorkspaceIsolation(t *testing.T) {
 		}
 	}
 
-	// Alice's own reverse lookup for her Contact includes the task Waiting On Dana.
-	q := url.Values{"kind": {"contact"}, "target_id": {aliceContactID}}.Encode()
-	resp, body := doJSONReq(t, f.ti, http.MethodGet, tasksAPIPath+"/linked?"+q, nil, f.aliceCookie, nil)
-	assertAccountStatus(t, resp, body, http.StatusOK, "")
-	linked := decodeIsolation[tasks.LinkedTasksResult](t, body)
-	if len(linked.Items) != 1 || linked.Items[0].Title != "Alice waiting on Dana" || !linked.Items[0].IsBlocked {
-		t.Fatalf("Alice contact reverse lookup = %+v, want 1 blocked waiting task", linked.Items)
+	// Alice's own reverse lookups for her Contact and Email include the waiting task.
+	for _, pair := range [][2]string{
+		{"contact", aliceContactID},
+		{"email", aliceEmailID},
+	} {
+		q := url.Values{"kind": {pair[0]}, "target_id": {pair[1]}}.Encode()
+		resp, body = doJSONReq(t, f.ti, http.MethodGet, tasksAPIPath+"/linked?"+q, nil, f.aliceCookie, nil)
+		assertAccountStatus(t, resp, body, http.StatusOK, "")
+		linked := decodeIsolation[tasks.LinkedTasksResult](t, body)
+		if len(linked.Items) != 1 || linked.Items[0].Title != "Alice waiting on Dana" || !linked.Items[0].IsBlocked {
+			t.Fatalf("Alice %s reverse lookup = %+v, want 1 blocked waiting task", pair[0], linked.Items)
+		}
+	}
+
+	// Deleting Alice's email while Bob still holds a copy with the identical
+	// Message-ID must mark Alice's blocker deleted and NEVER resolve to Bob's copy.
+	if _, err := f.ti.DB.Writer().ExecContext(t.Context(), `DELETE FROM mail_messages WHERE workspace_id = ? AND id = ?`, aliceWS, aliceEmailID); err != nil {
+		t.Fatalf("delete alice email: %v", err)
+	}
+	afterAliceDel := getTaskHTTP(t, f, f.aliceCookie, aliceWaiting.ID)
+	if len(afterAliceDel.WaitingOn) != 3 {
+		t.Fatalf("Alice waiting_on after email delete = %+v, want 3", afterAliceDel.WaitingOn)
+	}
+	emailBlocker := afterAliceDel.WaitingOn[1]
+	if emailBlocker.Kind != tasks.WaitingKindEmail || emailBlocker.Status != tasks.WaitingStatusDeleted ||
+		emailBlocker.TargetID != aliceEmailID || emailBlocker.Label != "Alice Private Email" ||
+		emailBlocker.ThreadID != nil || emailBlocker.FolderID != nil {
+		t.Fatalf("Alice deleted email blocker leaked cross-workspace copy: %+v", emailBlocker)
 	}
 }

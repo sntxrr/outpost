@@ -1724,14 +1724,16 @@ type TaskTagPath struct {
 }
 
 type TaskWaitingOn struct {
-	WorkspaceID    string `json:"workspace_id"`
-	TaskID         string `json:"task_id"`
-	Kind           string `json:"kind"`
-	TargetID       string `json:"target_id"`
-	Position       int64  `json:"position"`
-	LastKnownLabel string `json:"last_known_label"`
-	CreatedAt      string `json:"created_at"`
-	UpdatedAt      string `json:"updated_at"`
+	WorkspaceID         string `json:"workspace_id"`
+	TaskID              string `json:"task_id"`
+	Kind                string `json:"kind"`
+	TargetID            string `json:"target_id"`
+	Position            int64  `json:"position"`
+	LastKnownLabel      string `json:"last_known_label"`
+	MailMessageIDHeader string `json:"mail_message_id_header"`
+	MailAccountID       string `json:"mail_account_id"`
+	CreatedAt           string `json:"created_at"`
+	UpdatedAt           string `json:"updated_at"`
 }
 
 type TasksFt struct {

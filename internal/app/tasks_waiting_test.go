@@ -545,3 +545,224 @@ func TestTasksWaitingSelfCascadeArchiveContactSyncAndMoveDone(t *testing.T) {
 		t.Fatalf("after contact merge (both): waiting_on = %+v, want deduplicated single live survivor", gotBoth.WaitingOn)
 	}
 }
+
+// TestTasksWaitingEmailResolutionMoveHealingAndDeletedFallback verifies 'email'
+// Waiting On blockers end-to-end:
+//   - Create/GET/List/Subtask live resolution with thread_id, account_id, folder_id, and subject/sender label
+//   - IMAP folder move (new msg_ ID, same Message-ID) resolves live, preserves reverse lookup, and heals on PATCH
+//   - Multi-account preferred mail_account_id tie-breaker and non-Trash over Trash precedence
+//   - Trash-only and permanently deleted (or removed Mail Account) graceful deleted fallback + revival on re-add
+//   - Emails without a Message-ID resolve live by ID and mark deleted when gone
+//   - Validation rejects empty target_id (422) and missing/trashed-only new target_id (404)
+func TestTasksWaitingEmailResolutionMoveHealingAndDeletedFallback(t *testing.T) {
+	t.Parallel()
+	start := time.Date(2026, 12, 10, 15, 0, 0, 0, time.UTC)
+	f := newSingleUserFixture(t, testutil.WithStartTime(start))
+
+	acct1 := createMailAccountHTTP(t, f, f.aliceCookie, map[string]any{
+		"name":          "Primary Mail",
+		"email":         "alice@example.test",
+		"imap_host":     "imap.example.test",
+		"imap_port":     993,
+		"imap_security": "tls",
+		"imap_username": "alice@example.test",
+		"imap_password": "secret-password",
+	})
+	wsID, _ := lookupWorkspaceForMailAccount(t, f, acct1.ID)
+
+	const msgIDHdr = "waiting-contract-42@partner.example.test"
+	msgInbox := seedMailMessageInWorkspace(t, f, wsID, acct1.ID, "INBOX", "inbox", 1, msgIDHdr, "Signed MSA", "Dana", "dana@partner.example.test", start)
+	msgNoSubj := seedMailMessageInWorkspace(t, f, wsID, acct1.ID, "INBOX", "inbox", 2, "no-subj@partner.example.test", "", "Alex Chen", "alex@partner.example.test", start)
+	msgNoHdr := seedMailMessageInWorkspace(t, f, wsID, acct1.ID, "INBOX", "inbox", 3, "", "One-Off Alert", "Alerts", "alerts@example.test", start)
+	msgTrashedNew := seedMailMessageInWorkspace(t, f, wsID, acct1.ID, "Trash", "trash", 4, "already-trashed@partner.example.test", "Old Trash", "Dana", "dana@partner.example.test", start)
+
+	// Validation: empty target_id -> 422, invalid prefix / missing ID / trashed-only new ID -> 404.
+	resp, body := doJSONReq(t, f.ti, http.MethodPost, tasksAPIPath, map[string]any{
+		"title":      "Empty email target",
+		"waiting_on": []map[string]string{{"kind": "email", "target_id": ""}},
+	}, f.aliceCookie, sameOriginHeaders(f.ti))
+	assertAccountStatus(t, resp, body, http.StatusUnprocessableEntity, "validation_failed")
+
+	for _, badID := range []string{"not-a-msg-id", "msg_01950000-0000-7000-8000-000000000999", msgTrashedNew} {
+		resp, body = doJSONReq(t, f.ti, http.MethodPost, tasksAPIPath, map[string]any{
+			"title":      "Bad email target",
+			"waiting_on": []map[string]string{{"kind": "email", "target_id": badID}},
+		}, f.aliceCookie, sameOriginHeaders(f.ti))
+		assertAccountStatus(t, resp, body, http.StatusNotFound, "not_found")
+	}
+
+	// Create parent task and subtask with email Waiting On blockers (including a duplicate to verify deduplication).
+	parent := createTaskHTTP(t, f, f.aliceCookie, map[string]any{
+		"title": "Kick off onboarding",
+		"waiting_on": []map[string]string{
+			{"kind": "email", "target_id": msgInbox},
+			{"kind": "email", "target_id": msgInbox},
+			{"kind": "email", "target_id": msgNoHdr},
+		},
+	})
+	sub := createTaskHTTP(t, f, f.aliceCookie, map[string]any{
+		"title":      "Verify sender details",
+		"parent_id":  parent.ID,
+		"waiting_on": []map[string]string{{"kind": "email", "target_id": msgNoSubj}},
+	})
+
+	if !parent.IsBlocked || len(parent.WaitingOn) != 2 {
+		t.Fatalf("parent waiting_on = %+v (is_blocked=%v), want 2 deduplicated blockers", parent.WaitingOn, parent.IsBlocked)
+	}
+	w0 := parent.WaitingOn[0]
+	if w0.Kind != tasks.WaitingKindEmail || w0.Status != tasks.WaitingStatusLive || w0.TargetID != msgInbox ||
+		w0.Label != "Signed MSA" || w0.ThreadID == nil || *w0.ThreadID == "" ||
+		w0.AccountID == nil || *w0.AccountID != acct1.ID ||
+		w0.FolderID == nil || *w0.FolderID == "" {
+		t.Fatalf("parent waiting_on[0] = %+v", w0)
+	}
+	// Empty subject falls back to sender display name ("Alex Chen").
+	if len(sub.WaitingOn) != 1 || sub.WaitingOn[0].Label != "Alex Chen" || sub.WaitingOn[0].Status != tasks.WaitingStatusLive {
+		t.Fatalf("sub waiting_on = %+v, want sender fallback 'Alex Chen'", sub.WaitingOn)
+	}
+
+	// GET /api/v1/tasks?view=board resolves email blockers on both parent and embedded subtasks.
+	resp, body = doJSONReq(t, f.ti, http.MethodGet, tasksAPIPath+"?view=board", nil, f.aliceCookie, nil)
+	assertAccountStatus(t, resp, body, http.StatusOK, "")
+	listPage := decodeIsolation[struct {
+		Items []tasks.TaskResource `json:"items"`
+	}](t, body)
+	var listedParent *tasks.TaskResource
+	for i := range listPage.Items {
+		if listPage.Items[i].ID == parent.ID {
+			listedParent = &listPage.Items[i]
+			break
+		}
+	}
+	if listedParent == nil || len(listedParent.WaitingOn) != 2 || len(listedParent.Subtasks) != 1 || len(listedParent.Subtasks[0].WaitingOn) != 1 {
+		t.Fatalf("GET /api/v1/tasks?view=board did not resolve email waiting_on on parent/subtask: %+v", listedParent)
+	}
+
+	// 1. IMAP folder move: delete INBOX copy, insert Archive copy with new msg_ ID and same Message-ID.
+	if _, err := f.ti.DB.Writer().ExecContext(t.Context(), `DELETE FROM mail_messages WHERE workspace_id = ? AND id = ?`, wsID, msgInbox); err != nil {
+		t.Fatalf("delete inbox copy: %v", err)
+	}
+	msgArchive := seedMailMessageInWorkspace(t, f, wsID, acct1.ID, "Archive", "archive", 20, msgIDHdr, "Signed MSA (Updated)", "Dana", "dana@partner.example.test", start)
+
+	gotMoved := getTaskHTTP(t, f, f.aliceCookie, parent.ID)
+	if len(gotMoved.WaitingOn) != 2 || gotMoved.WaitingOn[0].Status != tasks.WaitingStatusLive ||
+		gotMoved.WaitingOn[0].TargetID != msgArchive || gotMoved.WaitingOn[0].Label != "Signed MSA (Updated)" ||
+		gotMoved.WaitingOn[0].ThreadID == nil || *gotMoved.WaitingOn[0].ThreadID == "" ||
+		gotMoved.WaitingOn[0].FolderID == nil || *gotMoved.WaitingOn[0].FolderID == *w0.FolderID {
+		t.Fatalf("after IMAP move, waiting_on[0] = %+v, want live %s in new folder", gotMoved.WaitingOn[0], msgArchive)
+	}
+	// Reverse lookup on moved Archive copy finds the waiting task.
+	if linked := listLinkedTasksHTTP(t, f, f.aliceCookie, "email", msgArchive); len(linked) != 1 || linked[0].ID != parent.ID {
+		t.Fatalf("reverse lookup on moved email = %+v, want [%s]", linked, parent.ID)
+	}
+
+	// PATCH supplying the pre-move msgInbox ID heals the stored DB row target_id to msgArchive!
+	healedParent := patchTaskWaitingHTTP(t, f, f.aliceCookie, parent.ID, gotMoved.ETag, []map[string]string{
+		{"kind": "email", "target_id": msgInbox},
+		{"kind": "email", "target_id": msgNoHdr},
+	})
+	var storedTargetID string
+	if err := f.ti.DB.Reader().QueryRowContext(t.Context(),
+		`SELECT target_id FROM task_waiting_on WHERE workspace_id = ? AND task_id = ? AND kind = 'email' AND position = 0`,
+		wsID, parent.ID,
+	).Scan(&storedTargetID); err != nil || storedTargetID != msgArchive {
+		t.Fatalf("stored task_waiting_on.target_id after PATCH heal = (%q, %v), want %q", storedTargetID, err, msgArchive)
+	}
+
+	// 2. Multi-account tie-breaker & Trash-vs-live precedence.
+	acct2 := createMailAccountHTTP(t, f, f.aliceCookie, map[string]any{
+		"name":          "Mirror Mail",
+		"email":         "alice-mirror@example.test",
+		"imap_host":     "imap2.example.test",
+		"imap_port":     993,
+		"imap_security": "tls",
+		"imap_username": "alice-mirror@example.test",
+		"imap_password": "secret-password-2",
+	})
+	msgAcct2Live := seedMailMessageInWorkspace(t, f, wsID, acct2.ID, "INBOX", "inbox", 1, msgIDHdr, "Signed MSA (Mirror)", "Dana", "dana@partner.example.test", start.Add(time.Hour))
+	// Passing two copies of the same email (identical Message-ID across two accounts) deduplicates to one blocker.
+	dedupTask := createTaskHTTP(t, f, f.aliceCookie, map[string]any{
+		"title": "Dedup same Message-ID",
+		"waiting_on": []map[string]string{
+			{"kind": "email", "target_id": msgArchive},
+			{"kind": "email", "target_id": msgAcct2Live},
+		},
+	})
+	if len(dedupTask.WaitingOn) != 1 || dedupTask.WaitingOn[0].TargetID != msgArchive {
+		t.Fatalf("duplicate Message-ID copies did not deduplicate: %+v", dedupTask.WaitingOn)
+	}
+	// Move acct1's copy to Projects (older received_at than acct2) -> acct1 wins via preferred account tie-breaker.
+	if _, err := f.ti.DB.Writer().ExecContext(t.Context(), `DELETE FROM mail_messages WHERE workspace_id = ? AND id = ?`, wsID, msgArchive); err != nil {
+		t.Fatalf("delete archive copy: %v", err)
+	}
+	msgAcct1Projects := seedMailMessageInWorkspace(t, f, wsID, acct1.ID, "Projects", "", 30, msgIDHdr, "Signed MSA (Projects)", "Dana", "dana@partner.example.test", start)
+	gotTie := getTaskHTTP(t, f, f.aliceCookie, parent.ID)
+	if gotTie.WaitingOn[0].Status != tasks.WaitingStatusLive || gotTie.WaitingOn[0].TargetID != msgAcct1Projects ||
+		gotTie.WaitingOn[0].AccountID == nil || *gotTie.WaitingOn[0].AccountID != acct1.ID {
+		t.Fatalf("account tie-breaker failed: %+v, want acct1 %s", gotTie.WaitingOn[0], msgAcct1Projects)
+	}
+
+	// Put acct1 copy in Trash while acct2 still has a live copy -> resolves live via acct2!
+	if _, err := f.ti.DB.Writer().ExecContext(t.Context(), `DELETE FROM mail_messages WHERE workspace_id = ? AND id = ?`, wsID, msgAcct1Projects); err != nil {
+		t.Fatalf("delete projects copy: %v", err)
+	}
+	msgAcct1Trash := seedMailMessageInWorkspace(t, f, wsID, acct1.ID, "Trash", "trash", 40, msgIDHdr, "Signed MSA (Trash)", "Dana", "dana@partner.example.test", start)
+	gotAcct2 := getTaskHTTP(t, f, f.aliceCookie, parent.ID)
+	if gotAcct2.WaitingOn[0].Status != tasks.WaitingStatusLive || gotAcct2.WaitingOn[0].TargetID != msgAcct2Live ||
+		gotAcct2.WaitingOn[0].AccountID == nil || *gotAcct2.WaitingOn[0].AccountID != acct2.ID {
+		t.Fatalf("live acct2 over Trash acct1 failed: %+v, want %s", gotAcct2.WaitingOn[0], msgAcct2Live)
+	}
+
+	// Delete acct2's live copy so only Trash remains -> resolves as status="deleted" without thread/folder IDs.
+	if _, err := f.ti.DB.Writer().ExecContext(t.Context(), `DELETE FROM mail_messages WHERE workspace_id = ? AND id = ?`, wsID, msgAcct2Live); err != nil {
+		t.Fatalf("delete acct2 copy: %v", err)
+	}
+	gotTrashOnly := getTaskHTTP(t, f, f.aliceCookie, parent.ID)
+	if gotTrashOnly.WaitingOn[0].Status != tasks.WaitingStatusDeleted ||
+		gotTrashOnly.WaitingOn[0].ThreadID != nil || gotTrashOnly.WaitingOn[0].FolderID != nil ||
+		gotTrashOnly.WaitingOn[0].Label == "" {
+		t.Fatalf("trash-only email = %+v, want deleted snapshot without thread/folder", gotTrashOnly.WaitingOn[0])
+	}
+
+	// 3. Permanent deletion of all copies (and no-header email): graceful deleted fallback + preservation across PATCH.
+	if _, err := f.ti.DB.Writer().ExecContext(t.Context(), `DELETE FROM mail_messages WHERE workspace_id = ? AND id IN (?, ?)`, wsID, msgAcct1Trash, msgNoHdr); err != nil {
+		t.Fatalf("delete remaining copies: %v", err)
+	}
+	gotDeleted := getTaskHTTP(t, f, f.aliceCookie, parent.ID)
+	if !gotDeleted.IsBlocked || len(gotDeleted.WaitingOn) != 2 {
+		t.Fatalf("deleted emails vanished: %+v", gotDeleted)
+	}
+	if gotDeleted.WaitingOn[0].Status != tasks.WaitingStatusDeleted || gotDeleted.WaitingOn[0].Label != "Signed MSA (Updated)" ||
+		gotDeleted.WaitingOn[0].AccountID == nil || *gotDeleted.WaitingOn[0].AccountID != acct1.ID ||
+		gotDeleted.WaitingOn[0].ThreadID != nil || gotDeleted.WaitingOn[0].FolderID != nil {
+		t.Fatalf("deleted email[0] = %+v", gotDeleted.WaitingOn[0])
+	}
+	if gotDeleted.WaitingOn[1].Status != tasks.WaitingStatusDeleted || gotDeleted.WaitingOn[1].Label != "One-Off Alert" {
+		t.Fatalf("deleted no-header email[1] = %+v", gotDeleted.WaitingOn[1])
+	}
+
+	// Whole-list PATCH adding a tag preserves untouched deleted email blockers.
+	withTag := patchTaskWaitingHTTP(t, f, f.aliceCookie, parent.ID, healedParent.ETag, []map[string]string{
+		{"kind": "email", "target_id": gotDeleted.WaitingOn[0].TargetID},
+		{"kind": "email", "target_id": gotDeleted.WaitingOn[1].TargetID},
+		{"kind": "tag", "target_id": "legal"},
+	})
+	if len(withTag.WaitingOn) != 3 || withTag.WaitingOn[0].Status != tasks.WaitingStatusDeleted || withTag.WaitingOn[2].Kind != tasks.WaitingKindTag {
+		t.Fatalf("PATCH adding tag dropped deleted email blockers: %+v", withTag.WaitingOn)
+	}
+
+	// Re-syncing / restoring the email revives waiting_on[0] back to status="live"!
+	msgRevived := seedMailMessageInWorkspace(t, f, wsID, acct2.ID, "INBOX", "inbox", 55, msgIDHdr, "Signed MSA (Revived)", "Dana", "dana@partner.example.test", start.Add(2*time.Hour))
+	gotRevived := getTaskHTTP(t, f, f.aliceCookie, parent.ID)
+	if gotRevived.WaitingOn[0].Status != tasks.WaitingStatusLive || gotRevived.WaitingOn[0].TargetID != msgRevived ||
+		gotRevived.WaitingOn[0].AccountID == nil || *gotRevived.WaitingOn[0].AccountID != acct2.ID ||
+		gotRevived.WaitingOn[0].ThreadID == nil || *gotRevived.WaitingOn[0].ThreadID == "" {
+		t.Fatalf("revived email = %+v, want live %s", gotRevived.WaitingOn[0], msgRevived)
+	}
+
+	// Clearing waiting_on removes all blockers and flips is_blocked=false.
+	cleared := patchTaskWaitingHTTP(t, f, f.aliceCookie, parent.ID, withTag.ETag, []map[string]string{})
+	if cleared.IsBlocked || len(cleared.WaitingOn) != 0 {
+		t.Fatalf("after clearing email waiting_on: %+v", cleared)
+	}
+}

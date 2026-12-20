@@ -176,12 +176,24 @@ func pickBestMailCopy(rows []sqlcgen.FindTaskLinkMailMessagesByMessageIDRow, pre
 }
 
 func compareMailCopy(a, b sqlcgen.FindTaskLinkMailMessagesByMessageIDRow, preferredAccountID string) int {
+	return compareMailCopyFields(
+		a.FolderRole, a.MailAccountID, a.ReceivedAt, a.ID,
+		b.FolderRole, b.MailAccountID, b.ReceivedAt, b.ID,
+		preferredAccountID,
+	)
+}
+
+func compareMailCopyFields(
+	aFolderRole, aAccountID, aReceivedAt, aID string,
+	bFolderRole, bAccountID, bReceivedAt, bID string,
+	preferredAccountID string,
+) int {
 	aTrash := 0
-	if a.FolderRole == "trash" {
+	if aFolderRole == "trash" {
 		aTrash = 1
 	}
 	bTrash := 0
-	if b.FolderRole == "trash" {
+	if bFolderRole == "trash" {
 		bTrash = 1
 	}
 	if c := cmp.Compare(aTrash, bTrash); c != 0 {
@@ -189,11 +201,11 @@ func compareMailCopy(a, b sqlcgen.FindTaskLinkMailMessagesByMessageIDRow, prefer
 	}
 	if preferredAccountID != "" {
 		aPref := 1
-		if a.MailAccountID == preferredAccountID {
+		if aAccountID == preferredAccountID {
 			aPref = 0
 		}
 		bPref := 1
-		if b.MailAccountID == preferredAccountID {
+		if bAccountID == preferredAccountID {
 			bPref = 0
 		}
 		if c := cmp.Compare(aPref, bPref); c != 0 {
@@ -201,20 +213,20 @@ func compareMailCopy(a, b sqlcgen.FindTaskLinkMailMessagesByMessageIDRow, prefer
 		}
 	}
 	aSpam := 0
-	if a.FolderRole == "spam" {
+	if aFolderRole == "spam" {
 		aSpam = 1
 	}
 	bSpam := 0
-	if b.FolderRole == "spam" {
+	if bFolderRole == "spam" {
 		bSpam = 1
 	}
 	if c := cmp.Compare(aSpam, bSpam); c != 0 {
 		return c
 	}
-	if c := cmp.Compare(b.ReceivedAt, a.ReceivedAt); c != 0 {
+	if c := cmp.Compare(bReceivedAt, aReceivedAt); c != 0 {
 		return c
 	}
-	return cmp.Compare(b.ID, a.ID)
+	return cmp.Compare(bID, aID)
 }
 
 // prepareTaskLinksTx validates a whole-list set of incoming TaskLinkInput entries
@@ -1060,11 +1072,33 @@ func (s *Service) ListLinkedTasks(ctx context.Context, workspaceID, rawKind, raw
 			if mErr != nil {
 				return mErr
 			}
+			normMsgID := normalizeMessageID(msg.MessageIDHeader)
 			rows, err = q.ListTasksLinkedToEmail(ctx, sqlcgen.ListTasksLinkedToEmailParams{
 				WorkspaceID:     workspaceID,
 				TargetID:        msg.ID,
-				MessageIDHeader: normalizeMessageID(msg.MessageIDHeader),
+				MessageIDHeader: normMsgID,
 			})
+			if err == nil && s.taskWaitingEnabled {
+				waitingRows, wErr := q.ListTasksWaitingOnEmail(ctx, sqlcgen.ListTasksWaitingOnEmailParams{
+					WorkspaceID:         workspaceID,
+					TargetID:            msg.ID,
+					MailMessageIDHeader: normMsgID,
+				})
+				if wErr != nil {
+					err = wErr
+				} else if len(waitingRows) > 0 {
+					seen := make(map[string]struct{}, len(rows))
+					for _, r := range rows {
+						seen[r.ID] = struct{}{}
+					}
+					for _, wr := range waitingRows {
+						if _, dup := seen[wr.ID]; !dup {
+							seen[wr.ID] = struct{}{}
+							rows = append(rows, wr)
+						}
+					}
+				}
+			}
 		case LinkKindEvent:
 			evt, eErr := q.GetTaskLinkCalendarEventByID(ctx, sqlcgen.GetTaskLinkCalendarEventByIDParams{
 				WorkspaceID: workspaceID,
