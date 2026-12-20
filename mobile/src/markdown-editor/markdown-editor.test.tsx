@@ -1,0 +1,813 @@
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react-native';
+import React from 'react';
+import { Dimensions } from 'react-native';
+import { SafeAreaProvider } from 'react-native-safe-area-context';
+
+import {
+  ThemeProvider,
+  fontFamilies,
+  resolveTheme,
+  type ResolvedColorMode,
+  type SurfaceStyle,
+} from '@/theme';
+
+import {
+  MIN_AUTOCOMPLETE_ROW_HEIGHT,
+  computeAutocompletePlacement,
+} from './autocomplete-position';
+import { Gate1MarkdownHarness } from './Gate1MarkdownHarness';
+import * as MarkdownEditorBarrel from './index';
+import { parseInlineMarkdown, toggleChecklistAtLine } from './markdown-parser';
+import { MarkdownEditorSheet } from './MarkdownEditorSheet';
+import { MarkdownFormattingBar } from './MarkdownFormattingBar';
+import { NativeMarkdownView } from './NativeMarkdownView';
+import {
+  INITIAL_MARKDOWN_FORMAT_STATE,
+  resolveMarkdownDomThemeTokens,
+  type EditorMode,
+  type MarkdownEditorDomRef,
+  type MarkdownEditorMetrics,
+  type MarkdownEditorSheetHandle,
+} from './types';
+
+interface MockDomCallLog {
+  readonly loadDocument: string[];
+  readonly execCommand: string[];
+  readonly insertText: string[];
+  readonly setMode: string[];
+  readonly setReadOnly: boolean[];
+  readonly setKeyboardInset: number[];
+  readonly requestSnapshot: string[];
+  readonly simulateComposition: { phase: string; text?: string }[];
+}
+
+interface MockDomHarness {
+  lastProps: Record<string, unknown> | null;
+  calls: MockDomCallLog;
+  triggerDomReady: () => void;
+  triggerDocChange: (doc: string, localRevision: number) => void;
+  triggerFormatState: (stateJson: string) => void;
+  triggerModeChangeFromDom: (mode: EditorMode) => void;
+  currentDoc: string;
+}
+
+const mockDomHarness: MockDomHarness = {
+  lastProps: null,
+  calls: {
+    loadDocument: [],
+    execCommand: [],
+    insertText: [],
+    setMode: [],
+    setReadOnly: [],
+    setKeyboardInset: [],
+    requestSnapshot: [],
+    simulateComposition: [],
+  },
+  triggerDomReady: () => undefined,
+  triggerDocChange: () => undefined,
+  triggerFormatState: () => undefined,
+  triggerModeChangeFromDom: () => undefined,
+  currentDoc: '',
+};
+
+jest.mock('./MarkdownEditorDom', () => {
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  const ReactMod = require('react') as typeof import('react');
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  const { View } = require('react-native') as typeof import('react-native');
+
+  const MockMarkdownEditorDom = ReactMod.forwardRef<
+    MarkdownEditorDomRef,
+    {
+      readonly dom?: Record<string, unknown>;
+      readonly themeTokensJson: string;
+      readonly onDomReady: () => void;
+      readonly onDocChange: (doc: string, localRevision: number) => void;
+      readonly onSnapshot: (requestId: string, doc: string) => void;
+      readonly onFormatStateChange: (stateJson: string) => void;
+      readonly onModeChange?: (mode: EditorMode) => void;
+      readonly onDocumentLoaded?: (docKey: string, revision: number, elapsedMs: number) => void;
+    }
+  >(function MockMarkdownEditorDom(props, ref) {
+    mockDomHarness.lastProps = props as unknown as Record<string, unknown>;
+    mockDomHarness.triggerDomReady = props.onDomReady;
+    mockDomHarness.triggerDocChange = (doc: string, localRevision: number) => {
+      mockDomHarness.currentDoc = doc;
+      props.onDocChange(doc, localRevision);
+    };
+    mockDomHarness.triggerFormatState = props.onFormatStateChange;
+    mockDomHarness.triggerModeChangeFromDom = (mode: EditorMode) => {
+      props.onModeChange?.(mode);
+    };
+
+    ReactMod.useImperativeHandle(ref, () => ({
+      loadDocument: (payloadJson) => {
+        if (typeof payloadJson === 'string') {
+          mockDomHarness.calls.loadDocument.push(payloadJson);
+          try {
+            const parsed = JSON.parse(payloadJson) as {
+              docKey?: string;
+              revision?: number;
+              doc?: string;
+            };
+            if (typeof parsed.doc === 'string') {
+              mockDomHarness.currentDoc = parsed.doc;
+            }
+            if (parsed.docKey) {
+              props.onDocumentLoaded?.(parsed.docKey, parsed.revision ?? 1, 1);
+            }
+          } catch {
+            // ignore
+          }
+        }
+      },
+      execCommand: (cmd) => {
+        if (typeof cmd === 'string') {
+          mockDomHarness.calls.execCommand.push(cmd);
+        }
+      },
+      insertText: (text) => {
+        if (typeof text === 'string') {
+          mockDomHarness.calls.insertText.push(text);
+        }
+      },
+      setMode: (mode) => {
+        if (typeof mode === 'string') {
+          mockDomHarness.calls.setMode.push(mode);
+          props.onModeChange?.(mode as EditorMode);
+        }
+      },
+      setReadOnly: (nextReadOnly) => {
+        if (typeof nextReadOnly === 'boolean') {
+          mockDomHarness.calls.setReadOnly.push(nextReadOnly);
+        }
+      },
+      setKeyboardInset: (insetPx) => {
+        if (typeof insetPx === 'number') {
+          mockDomHarness.calls.setKeyboardInset.push(insetPx);
+        }
+      },
+      focusEditor: () => undefined,
+      blurEditor: () => undefined,
+      requestSnapshot: (requestId) => {
+        if (typeof requestId === 'string') {
+          mockDomHarness.calls.requestSnapshot.push(requestId);
+          props.onSnapshot(requestId, mockDomHarness.currentDoc);
+        }
+      },
+      requestDiagnostics: () => undefined,
+      simulateComposition: (phase, text) => {
+        if (typeof phase === 'string') {
+          mockDomHarness.calls.simulateComposition.push({
+            phase,
+            ...(typeof text === 'string' ? { text } : {}),
+          });
+        }
+      },
+      triggerAutocompleteProbe: () => undefined,
+    }));
+
+    ReactMod.useEffect(() => {
+      props.onDomReady();
+    }, []);
+
+    return ReactMod.createElement(View, { testID: 'mock-markdown-editor-dom' });
+  });
+
+  return {
+    __esModule: true,
+    default: MockMarkdownEditorDom,
+  };
+});
+
+const INITIAL_METRICS = {
+  frame: { x: 0, y: 0, width: 390, height: 844 },
+  insets: { top: 47, right: 0, bottom: 34, left: 0 },
+};
+
+function TestProviders({
+  children,
+  mode = 'light',
+  surface = 'flat',
+  metrics = INITIAL_METRICS,
+}: {
+  readonly children: React.ReactNode;
+  readonly mode?: ResolvedColorMode;
+  readonly surface?: SurfaceStyle;
+  readonly metrics?: typeof INITIAL_METRICS;
+}) {
+  return (
+    <SafeAreaProvider initialMetrics={metrics}>
+      <ThemeProvider initialPaletteId="graphite" initialMode={mode} initialSurface={surface}>
+        {children}
+      </ThemeProvider>
+    </SafeAreaProvider>
+  );
+}
+
+describe('keyboard-safe autocomplete placement (>= 44pt rows)', () => {
+  it('places suggestions below the cursor when room above the keyboard is ample', () => {
+    const placement = computeAutocompletePlacement({
+      viewportHeight: 800,
+      keyboardInset: 320,
+      cursorTop: 120,
+      cursorBottom: 144,
+      itemCount: 4,
+    });
+
+    expect(placement.placement).toBe('below');
+    expect(placement.rowHeight).toBeGreaterThanOrEqual(MIN_AUTOCOMPLETE_ROW_HEIGHT);
+    expect(placement.rowHeight).toBeGreaterThanOrEqual(44);
+    expect(placement.top).toBeGreaterThanOrEqual(144);
+    expect(placement.top + placement.maxHeight).toBeLessThanOrEqual(800 - 320);
+  });
+
+  it('flips suggestions cleanly above the cursor when the cursor sits near the keyboard', () => {
+    const placement = computeAutocompletePlacement({
+      viewportHeight: 800,
+      keyboardInset: 340,
+      cursorTop: 410,
+      cursorBottom: 434,
+      itemCount: 5,
+    });
+
+    expect(placement.placement).toBe('above');
+    expect(placement.rowHeight).toBeGreaterThanOrEqual(44);
+    expect(placement.top).toBeGreaterThanOrEqual(8);
+    expect(placement.top + placement.maxHeight).toBeLessThanOrEqual(410);
+  });
+
+  it('enforces >= 44pt minimum row height even if caller passes a smaller value', () => {
+    const placement = computeAutocompletePlacement({
+      viewportHeight: 667,
+      keyboardInset: 300,
+      cursorTop: 310,
+      cursorBottom: 332,
+      itemCount: 3,
+      rowHeight: 28,
+    });
+
+    expect(placement.rowHeight).toBe(44);
+    expect(placement.placement).toBe('above');
+    expect(placement.top + placement.maxHeight).toBeLessThanOrEqual(310);
+  });
+
+  it('keeps flipped popup strictly above the keyboard even if the cursor scrolled below usableBottom', () => {
+    const placement = computeAutocompletePlacement({
+      viewportHeight: 600,
+      keyboardInset: 340,
+      cursorTop: 520,
+      cursorBottom: 544,
+      itemCount: 5,
+    });
+
+    expect(placement.placement).toBe('above');
+    expect(placement.top).toBeGreaterThanOrEqual(8);
+    expect(placement.top + placement.maxHeight).toBeLessThanOrEqual(600 - 340);
+  });
+});
+
+describe('NativeMarkdownView (zero-WebView native RN Markdown renderer)', () => {
+  it('renders headings, bullets, numbered lists, quotes, code, interactive checkboxes, and tappable links', async () => {
+    const onToggleCheckbox = jest.fn();
+    const onChangeMarkdown = jest.fn();
+    const onPressNoteLink = jest.fn();
+    const onPressTaskLink = jest.fn();
+    const onPressExternalLink = jest.fn();
+
+    const sampleMarkdown = [
+      '# Release Notes',
+      '',
+      '- Ship [[Launch Plan]] before Friday',
+      '- Follow up on [[T-12|Fix swipe bug]]',
+      '1. Check [Outpost Docs](https://outpost.example/docs)',
+      '2. Ignore [Unsafe](javascript:alert(1))',
+      '- [ ] Verify iOS Simulator',
+      '- [x] Verify Android Emulator',
+      '> Calm, cohesive mobile experience',
+      '```ts',
+      'const ready = true;',
+      '```',
+    ].join('\n');
+
+    await render(
+      <TestProviders>
+        <NativeMarkdownView
+          markdown={sampleMarkdown}
+          onToggleCheckbox={onToggleCheckbox}
+          onChangeMarkdown={onChangeMarkdown}
+          onPressNoteLink={onPressNoteLink}
+          onPressTaskLink={onPressTaskLink}
+          onPressExternalLink={onPressExternalLink}
+        />
+      </TestProviders>,
+    );
+
+    expect(screen.getByText('Release Notes')).toBeTruthy();
+    expect(screen.getByText('const ready = true;')).toBeTruthy();
+
+    // Toggle unchecked checklist item (line index 6) -> checked
+    const uncheckedBox = screen.getByTestId('native-md-checkbox-6');
+    expect(uncheckedBox.props.accessibilityState?.checked).toBe(false);
+    await fireEvent.press(uncheckedBox);
+    expect(onToggleCheckbox).toHaveBeenCalledWith(
+      6,
+      true,
+      expect.stringContaining('- [x] Verify iOS Simulator'),
+    );
+    expect(onChangeMarkdown).toHaveBeenCalledWith(
+      expect.stringContaining('- [x] Verify iOS Simulator'),
+    );
+
+    // Toggle checked checklist item (line index 7) -> unchecked
+    const checkedBox = screen.getByTestId('native-md-checkbox-7');
+    expect(checkedBox.props.accessibilityState?.checked).toBe(true);
+    await fireEvent.press(checkedBox);
+    expect(onToggleCheckbox).toHaveBeenCalledWith(
+      7,
+      false,
+      expect.stringContaining('- [ ] Verify Android Emulator'),
+    );
+
+    // Tappable [[Note]] wikilink
+    await fireEvent.press(screen.getByTestId('native-md-note-link-Launch Plan'));
+    expect(onPressNoteLink).toHaveBeenCalledWith('Launch Plan', undefined);
+
+    // Tappable [[T-12|Fix swipe bug]] task link
+    await fireEvent.press(screen.getByTestId('native-md-task-link-T-12'));
+    expect(onPressTaskLink).toHaveBeenCalledWith('T-12', 'Fix swipe bug');
+
+    // Tappable safe external link
+    await fireEvent.press(screen.getByTestId('native-md-external-link-https://outpost.example/docs'));
+    expect(onPressExternalLink).toHaveBeenCalledWith('https://outpost.example/docs');
+
+    // Dangerous javascript: link must NOT render as an interactive external link
+    expect(screen.queryByTestId('native-md-external-link-javascript:alert(1)')).toBeNull();
+  });
+
+  it('keeps screen-reader focus on individual checkboxes/links, exposes item text in checkbox labels, and uses static Inter bold fonts for iOS', async () => {
+    const onPressBody = jest.fn();
+    await render(
+      <TestProviders>
+        <NativeMarkdownView
+          markdown={'# Bold Heading\n\nShip **bold text** now\n- [ ] Verify iOS Simulator\n- [x] Verify Android Emulator'}
+          onChangeMarkdown={jest.fn()}
+          onPressBody={onPressBody}
+        />
+      </TestProviders>,
+    );
+
+    // Outer onPressBody wrapper must NOT swallow VoiceOver/TalkBack focus for inner controls
+    const bodyPressable = screen.getByTestId('native-markdown-view-body-pressable');
+    expect(bodyPressable.props.accessible).toBe(false);
+
+    // Checkboxes expose descriptive item text + completion state
+    expect(screen.getByTestId('native-md-checkbox-3').props.accessibilityLabel).toBe(
+      'Verify iOS Simulator, not completed',
+    );
+    expect(screen.getByTestId('native-md-checkbox-4').props.accessibilityLabel).toBe(
+      'Verify Android Emulator, completed',
+    );
+
+    // Headings and bold inline spans use static Inter bold font family (iOS ignores fontWeight on Inter_400Regular)
+    const headingEl = screen.getByText('Bold Heading');
+    const headingStyles = Array.isArray(headingEl.props.style)
+      ? Object.assign({}, ...headingEl.props.style.filter(Boolean))
+      : headingEl.props.style;
+    expect(headingStyles.fontFamily).toBe(fontFamilies.sans.bold);
+
+    const boldEl = screen.getByText('bold text');
+    const boldStyles = Array.isArray(boldEl.props.style)
+      ? Object.assign({}, ...boldEl.props.style.filter(Boolean))
+      : boldEl.props.style;
+    expect(boldStyles.fontFamily).toBe(fontFamilies.sans.bold);
+  });
+
+  it('preserves mixed CRLF/LF endings and exact checkbox whitespace, and handles inline edge cases', () => {
+    // Mixed CRLF/LF + indented tab prefix + multi-space after ]
+    const mixed = '# Title\r\n\t- [ ]   Indented task\r\n- [x] LF task\nTail line';
+    const toggled1 = toggleChecklistAtLine(mixed, 1);
+    expect(toggled1).toBe('# Title\r\n\t- [x]   Indented task\r\n- [x] LF task\nTail line');
+    const toggled2 = toggleChecklistAtLine(toggled1, 2);
+    expect(toggled2).toBe('# Title\r\n\t- [x]   Indented task\r\n- [ ] LF task\nTail line');
+
+    // snake_case_name must NOT be italicized
+    const snakeNodes = parseInlineMarkdown('Keep snake_case_name and _real italic_ distinct');
+    expect(snakeNodes.some((n) => n.kind === 'italic')).toBe(true);
+    expect(
+      snakeNodes.some(
+        (n) =>
+          n.kind === 'italic' &&
+          n.children.some((c) => c.kind === 'text' && c.text.includes('case')),
+      ),
+    ).toBe(false);
+
+    // All-digit #42 must NOT become a tag pill, while #wave2 does
+    const tagNodes = parseInlineMarkdown('Issue #42 tracked under #wave2');
+    expect(tagNodes.filter((n) => n.kind === 'tag')).toEqual([{ kind: 'tag', tag: 'wave2' }]);
+
+    // Balanced parentheses in Markdown URLs work cleanly
+    const wikiNodes = parseInlineMarkdown(
+      'See [Foo](https://en.wikipedia.org/wiki/Foo_(bar)) for details',
+    );
+    expect(wikiNodes).toContainEqual({
+      kind: 'externalLink',
+      href: 'https://en.wikipedia.org/wiki/Foo_(bar)',
+      label: 'Foo',
+    });
+  });
+});
+
+describe('MarkdownFormattingBar (<KeyboardStickyView> formatting bar)', () => {
+  it('exposes the exact surface="task" button set and hides @ Item Link, Attach, Table, and Horizontal Rule', async () => {
+    const onCommand = jest.fn();
+    const onInsertEmoji = jest.fn();
+    const onDismissKeyboard = jest.fn();
+
+    await render(
+      <TestProviders>
+        <MarkdownFormattingBar
+          surface="task"
+          formatState={{
+            ...INITIAL_MARKDOWN_FORMAT_STATE,
+            canUndo: true,
+            canRedo: true,
+            canIndent: true,
+            canOutdent: true,
+          }}
+          onCommand={onCommand}
+          onInsertEmoji={onInsertEmoji}
+          onDismissKeyboard={onDismissKeyboard}
+        />
+      </TestProviders>,
+    );
+
+    // Wave 3-only buttons must be hidden on surface="task"
+    expect(screen.queryByTestId('md-tool-itemLink')).toBeNull();
+    expect(screen.queryByTestId('md-tool-attach')).toBeNull();
+    expect(screen.queryByTestId('md-tool-table')).toBeNull();
+    expect(screen.queryByTestId('md-tool-horizontalRule')).toBeNull();
+
+    // Primary surface="task" buttons: Text Style (Aa), Bold, Italic, Checklist, Indent, Outdent, Link, Emoji, Undo, Redo, Dismiss
+    await fireEvent.press(screen.getByTestId('md-tool-bold'));
+    await fireEvent.press(screen.getByTestId('md-tool-italic'));
+    await fireEvent.press(screen.getByTestId('md-tool-checklist'));
+    await fireEvent.press(screen.getByTestId('md-tool-indent'));
+    await fireEvent.press(screen.getByTestId('md-tool-outdent'));
+    await fireEvent.press(screen.getByTestId('md-tool-link'));
+    await fireEvent.press(screen.getByTestId('md-tool-undo'));
+    await fireEvent.press(screen.getByTestId('md-tool-redo'));
+
+    // Text Style (Aa) opens style picker and dispatches block/inline style commands
+    expect(screen.queryByTestId('md-text-style-tray')).toBeNull();
+    await fireEvent.press(screen.getByTestId('md-tool-textStyle'));
+    expect(screen.getByTestId('md-text-style-tray')).toBeTruthy();
+    await fireEvent.press(screen.getByTestId('md-style-heading'));
+    expect(screen.queryByTestId('md-text-style-tray')).toBeNull();
+
+    expect(onCommand.mock.calls.map(([cmd]) => cmd)).toEqual([
+      'bold',
+      'italic',
+      'checklist',
+      'indent',
+      'outdent',
+      'link',
+      'undo',
+      'redo',
+      'heading',
+    ]);
+
+    // Emoji button opens native emoji tray backed by @outpost/notes-editor-core/emoji
+    await fireEvent.press(screen.getByTestId('md-tool-emoji'));
+    const rocketBtn = await screen.findByTestId('md-emoji-option-1F680');
+    await fireEvent.press(rocketBtn);
+    expect(onInsertEmoji).toHaveBeenCalledWith('🚀');
+
+    // Dismiss keyboard
+    await fireEvent.press(screen.getByTestId('md-tool-dismiss-keyboard'));
+    expect(onDismissKeyboard).toHaveBeenCalledTimes(1);
+  });
+
+  it('reveals @ Item Link, Attach, Table, and Horizontal Rule when surface="note" for Wave 3 readiness', async () => {
+    const onCommand = jest.fn();
+    const onOpenItemLink = jest.fn();
+    const onAttach = jest.fn();
+
+    await render(
+      <TestProviders>
+        <MarkdownFormattingBar
+          surface="note"
+          formatState={INITIAL_MARKDOWN_FORMAT_STATE}
+          onCommand={onCommand}
+          onOpenItemLink={onOpenItemLink}
+          onAttach={onAttach}
+          onDismissKeyboard={jest.fn()}
+        />
+      </TestProviders>,
+    );
+
+    await fireEvent.press(screen.getByTestId('md-tool-itemLink'));
+    await fireEvent.press(screen.getByTestId('md-tool-attach'));
+    await fireEvent.press(screen.getByTestId('md-tool-table'));
+    await fireEvent.press(screen.getByTestId('md-tool-horizontalRule'));
+
+    expect(onOpenItemLink).toHaveBeenCalledTimes(1);
+    expect(onAttach).toHaveBeenCalledTimes(1);
+    expect(onCommand.mock.calls.map(([cmd]) => cmd)).toEqual(['table', 'horizontalRule']);
+  });
+});
+
+describe('production barrel & flat resolved DOM palette tokens', () => {
+  it('excludes the dev-only Gate1MarkdownHarness from the production barrel', () => {
+    expect('Gate1MarkdownHarness' in MarkdownEditorBarrel).toBe(false);
+    expect('GATE1_SAMPLE_MARKDOWN' in MarkdownEditorBarrel).toBe(false);
+    expect('GATE1_SUGGESTIONS' in MarkdownEditorBarrel).toBe(false);
+  });
+
+  it('resolves flat Light and Dark CSS palette tokens without CSS light-dark()', () => {
+    for (const mode of ['light', 'dark'] as const) {
+      const theme = resolveTheme({
+        paletteId: 'graphite',
+        mode,
+        systemColorScheme: mode,
+        surface: 'inset',
+        isPhone: false,
+      });
+      const tokens = resolveMarkdownDomThemeTokens(theme, false);
+      expect(tokens.colorMode).toBe(mode);
+      expect(tokens.surfaceStyle).toBe('inset');
+      expect(tokens.bgCanvas).toBe(theme.colors.bgCanvas);
+      expect(tokens.accentSoft).toBe(theme.colors.accentSoft);
+      for (const value of Object.values(tokens)) {
+        expect(String(value)).not.toContain('light-dark(');
+      }
+    }
+  });
+});
+
+describe('MarkdownEditorSheet (warm DOM host, Styled/Raw toggle, readOnly sync, renderer-kill recovery)', () => {
+  beforeEach(() => {
+    mockDomHarness.lastProps = null;
+    mockDomHarness.calls.loadDocument.length = 0;
+    mockDomHarness.calls.execCommand.length = 0;
+    mockDomHarness.calls.insertText.length = 0;
+    mockDomHarness.calls.setMode.length = 0;
+    mockDomHarness.calls.setReadOnly.length = 0;
+    mockDomHarness.calls.setKeyboardInset.length = 0;
+    mockDomHarness.calls.requestSnapshot.length = 0;
+    mockDomHarness.calls.simulateComposition.length = 0;
+    mockDomHarness.currentDoc = '';
+  });
+
+  it('passes secure DOMProps, toggles Styled/Raw without duplicate onModeChange, runs formatting commands, and flushes on Done', async () => {
+    const onChangeMarkdown = jest.fn();
+    const onModeChange = jest.fn();
+    const onDocumentLoaded = jest.fn();
+    const onDone = jest.fn();
+    const onClose = jest.fn();
+    const sheetRef = React.createRef<MarkdownEditorSheetHandle>();
+
+    await render(
+      <TestProviders mode="dark" surface="hybrid">
+        <MarkdownEditorSheet
+          ref={sheetRef}
+          visible
+          warmImmediately
+          docKey="task-42"
+          title="Task description"
+          initialMarkdown={'# Plan\n- [ ] Ship Gate 1b'}
+          surface="task"
+          onChangeMarkdown={onChangeMarkdown}
+          onModeChange={onModeChange}
+          onDocumentLoaded={onDocumentLoaded}
+          onDone={onDone}
+          onClose={onClose}
+        />
+      </TestProviders>,
+    );
+
+    // Locked-down secure DOMProps from Wave 1 editor-dom foundation
+    const domProps = mockDomHarness.lastProps?.dom as Record<string, unknown>;
+    expect(domProps.useExpoDOMWebView).toBe(true);
+    expect(domProps.unstable_useExpoModulesBridge).toBe(false);
+    expect(domProps.hideKeyboardAccessoryView).toBe(true);
+    expect(domProps.style).toEqual(expect.objectContaining({ flex: 1 }));
+
+    // Flat resolved dark palette tokens with zero light-dark()
+    const tokensJson = String(mockDomHarness.lastProps?.themeTokensJson ?? '');
+    expect(tokensJson).toContain('"colorMode":"dark"');
+    expect(tokensJson).not.toContain('light-dark(');
+
+    // Initial draft loaded on first DOM_READY and notifies onDocumentLoaded
+    expect(mockDomHarness.calls.loadDocument).toHaveLength(1);
+    expect(JSON.parse(mockDomHarness.calls.loadDocument[0]!).doc).toBe('# Plan\n- [ ] Ship Gate 1b');
+    expect(onDocumentLoaded).toHaveBeenCalledWith('task-42', 1, 1);
+
+    // Toggle Styled -> Raw -> Styled: even though mock DOM echoes onModeChange, callback fires ONCE per change
+    await fireEvent.press(screen.getByTestId('md-sheet-mode-raw'));
+    expect(mockDomHarness.calls.setMode).toEqual(['raw']);
+    expect(onModeChange.mock.calls).toEqual([['raw']]);
+
+    await fireEvent.press(screen.getByTestId('md-sheet-mode-styled'));
+    expect(mockDomHarness.calls.setMode).toEqual(['raw', 'styled']);
+    expect(onModeChange.mock.calls).toEqual([['raw'], ['styled']]);
+
+    // Imperative composition bridge forwards start/end cleanly to DOM
+    sheetRef.current?.simulateComposition('start');
+    sheetRef.current?.simulateComposition('end', '日本語');
+    expect(mockDomHarness.calls.simulateComposition).toEqual([
+      { phase: 'start' },
+      { phase: 'end', text: '日本語' },
+    ]);
+
+    // Formatting bar command forwards to DOM bridge
+    await fireEvent.press(screen.getByTestId('md-tool-bold'));
+    expect(mockDomHarness.calls.execCommand).toContain('bold');
+
+    // Edit in DOM and tap Done -> flushes snapshot and calls onDone with latest text
+    await act(async () => {
+      mockDomHarness.triggerDocChange('# Plan\n- [x] Shipped Gate 1b', 1);
+    });
+    expect(onChangeMarkdown).toHaveBeenCalledWith('# Plan\n- [x] Shipped Gate 1b');
+
+    await fireEvent.press(screen.getByTestId('md-sheet-done'));
+    await waitFor(() => {
+      expect(onDone).toHaveBeenCalledWith('# Plan\n- [x] Shipped Gate 1b');
+    });
+    expect(mockDomHarness.calls.requestSnapshot).toHaveLength(1);
+  });
+
+  it('forwards post-mount readOnly prop updates into the mounted DOM editor', async () => {
+    const view = await render(
+      <TestProviders>
+        <MarkdownEditorSheet
+          visible
+          warmImmediately
+          docKey="task-readonly"
+          initialMarkdown="Editable"
+          readOnly={false}
+        />
+      </TestProviders>,
+    );
+
+    expect(mockDomHarness.calls.setReadOnly).toEqual([]);
+
+    await view.rerender(
+      <TestProviders>
+        <MarkdownEditorSheet
+          visible
+          warmImmediately
+          docKey="task-readonly"
+          initialMarkdown="Editable"
+          readOnly
+        />
+      </TestProviders>,
+    );
+    expect(mockDomHarness.calls.setReadOnly).toEqual([true]);
+
+    await view.rerender(
+      <TestProviders>
+        <MarkdownEditorSheet
+          visible
+          warmImmediately
+          docKey="task-readonly"
+          initialMarkdown="Editable"
+          readOnly={false}
+        />
+      </TestProviders>,
+    );
+    expect(mockDomHarness.calls.setReadOnly).toEqual([true, false]);
+  });
+
+  it('recovers unsaved draft automatically when the OS kills and reloads the WebView renderer', async () => {
+    const metricsBox: { current: MarkdownEditorMetrics | null } = { current: null };
+
+    await render(
+      <TestProviders>
+        <MarkdownEditorSheet
+          visible
+          warmImmediately
+          docKey="task-recover"
+          initialMarkdown="Initial text"
+          onMetricsChange={(metrics) => {
+            metricsBox.current = metrics;
+          }}
+        />
+      </TestProviders>,
+    );
+
+    expect(mockDomHarness.calls.loadDocument).toHaveLength(1);
+    expect(metricsBox.current?.recoveryCount).toBe(0);
+
+    // User types new unsaved text inside DOM
+    await act(async () => {
+      mockDomHarness.triggerDocChange('Unsaved text typed before OS renderer kill', 1);
+    });
+
+    // Simulate WebView renderer kill + reload firing a second DOM_READY
+    await act(async () => {
+      mockDomHarness.triggerDomReady();
+    });
+
+    expect(metricsBox.current?.recoveryCount).toBe(1);
+    expect(mockDomHarness.calls.loadDocument).toHaveLength(2);
+    const recoveredPayload = JSON.parse(mockDomHarness.calls.loadDocument[1]!) as {
+      docKey: string;
+      doc: string;
+      revision: number;
+    };
+    expect(recoveredPayload.docKey).toBe('task-recover');
+    expect(recoveredPayload.doc).toBe('Unsaved text typed before OS renderer kill');
+    expect(recoveredPayload.revision).toBeGreaterThan(1);
+
+    // Also confirm intentional empty draft "" is preserved on a subsequent renderer kill
+    await act(async () => {
+      mockDomHarness.triggerDocChange('', 2);
+    });
+    await act(async () => {
+      mockDomHarness.triggerDomReady();
+    });
+
+    expect(metricsBox.current?.recoveryCount).toBe(2);
+    expect(mockDomHarness.calls.loadDocument).toHaveLength(3);
+    expect(JSON.parse(mockDomHarness.calls.loadDocument[2]!).doc).toBe('');
+  });
+
+  it('renders tablet surface styles (Inset & Cards, Inset & Flat, Flat Architectural) distinctly and uses single Phone look on phones', async () => {
+    const originalWindow = Dimensions.get('window');
+    const originalScreen = Dimensions.get('screen');
+    const tabletMetrics = {
+      frame: { x: 0, y: 0, width: 1024, height: 768 },
+      insets: { top: 24, right: 0, bottom: 20, left: 0 },
+    };
+
+    try {
+      await act(async () => {
+        Dimensions.set({
+          window: { width: 1024, height: 768, scale: 2, fontScale: 1 },
+          screen: { width: 1024, height: 768, scale: 2, fontScale: 1 },
+        });
+      });
+
+      for (const surface of ['inset', 'hybrid', 'flat'] as const) {
+        const view = await render(
+          <TestProviders mode="light" surface={surface} metrics={tabletMetrics}>
+            <MarkdownEditorSheet
+              visible
+              warmImmediately
+              docKey={`tablet-${surface}`}
+              initialMarkdown="Surface check"
+            />
+          </TestProviders>,
+        );
+
+        expect(screen.getByTestId('md-editor-sheet')).toBeTruthy();
+        expect(screen.getByTestId(`md-sheet-surface-${surface}`)).toBeTruthy();
+        await view.unmount();
+      }
+
+      // Phone look ignores saved Surface style ('inset') and always renders 'phone'.
+      await act(async () => {
+        Dimensions.set({
+          window: { width: 390, height: 844, scale: 3, fontScale: 1 },
+          screen: { width: 390, height: 844, scale: 3, fontScale: 1 },
+        });
+      });
+      const phoneView = await render(
+        <TestProviders mode="dark" surface="inset">
+          <MarkdownEditorSheet
+            visible
+            warmImmediately
+            docKey="phone-inset-ignored"
+            initialMarkdown="Phone look check"
+          />
+        </TestProviders>,
+      );
+      expect(screen.getByTestId('md-sheet-surface-phone')).toBeTruthy();
+      await phoneView.unmount();
+    } finally {
+      await act(async () => {
+        Dimensions.set({ window: originalWindow, screen: originalScreen });
+      });
+    }
+  });
+});
+
+describe('Gate1MarkdownHarness', () => {
+  it('renders the editor harness and switches cleanly to interactive NativeMarkdownView preview', async () => {
+    await render(
+      <TestProviders>
+        <Gate1MarkdownHarness />
+      </TestProviders>,
+    );
+
+    expect(screen.getByTestId('gate1-status-panel')).toBeTruthy();
+    expect(screen.getByTestId('md-editor-sheet')).toBeTruthy();
+
+    await fireEvent.press(screen.getByTestId('gate1-preview-toggle'));
+    expect(screen.getByTestId('gate1-native-preview-scroll')).toBeTruthy();
+
+    await fireEvent.press(screen.getByTestId('native-md-task-link-T-12'));
+    expect(screen.getByText(/Last link: task:T-12/)).toBeTruthy();
+  });
+});
