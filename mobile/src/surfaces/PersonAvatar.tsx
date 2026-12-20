@@ -1,7 +1,7 @@
 import React, { memo, useState } from 'react';
 import { StyleSheet, Text, View, type StyleProp, type ViewStyle } from 'react-native';
 
-import { AuthorizedImage } from '@/core';
+import { AuthorizedImage, useAuthorizedImageEvictionEpoch } from '@/core';
 import { useTheme } from '@/theme';
 
 export type PersonAvatarPhotoSource = 'contact' | 'bimi' | 'image';
@@ -146,7 +146,7 @@ export const PersonAvatar = memo(function PersonAvatar({
   const { colors } = theme;
   const isDark = colorScheme === 'dark';
 
-  const [failedUrl, setFailedUrl] = useState<string | null>(null);
+  const [failedKey, setFailedKey] = useState<string | null>(null);
 
   const resolvedInitials =
     explicitInitials?.trim() || personAvatarInitials({ name, email });
@@ -154,7 +154,9 @@ export const PersonAvatar = memo(function PersonAvatar({
   const swatch = personAvatarSwatch(seed, isDark);
 
   const trimmedPhotoUrl = photoUrl?.trim() || null;
-  const shouldAttemptImage = Boolean(trimmedPhotoUrl && failedUrl !== trimmedPhotoUrl);
+  const evictionEpoch = useAuthorizedImageEvictionEpoch(trimmedPhotoUrl, instanceUrl);
+  const currentAttemptKey = trimmedPhotoUrl ? `${trimmedPhotoUrl}#${evictionEpoch}` : null;
+  const shouldAttemptImage = Boolean(currentAttemptKey && failedKey !== currentAttemptKey);
   const labelSubject = name?.trim() || email?.trim() || 'person';
   const imageA11yLabel =
     accessibilityLabel ??
@@ -219,7 +221,7 @@ export const PersonAvatar = memo(function PersonAvatar({
               borderRadius: radius,
             },
           ]}
-          onError={() => setFailedUrl(trimmedPhotoUrl)}
+          onError={() => setFailedKey(currentAttemptKey)}
           fallback={fallbackNode}
         />
       ) : (

@@ -76,7 +76,12 @@ import {
   type CalendarEventResponseStatus,
   type PendingChangesEngine,
 } from '@/queue';
-import { senderPhotoEmailKey, type SenderPhoto } from '@/screens/email';
+import {
+  getSenderPhotoEntry,
+  senderPhotoEmailKey,
+  type SenderPhoto,
+  type SenderPhotoRecord,
+} from '@/screens/email';
 import { AddToTasksSheet, LinkedTasksSection } from '@/screens/tasks';
 import type { DurableWave2StagingStore } from '@/storage';
 import {
@@ -249,8 +254,8 @@ export interface CalendarEventDetailPaneProps {
   readonly recurrenceId?: string | null;
   /** Optional preloaded full event document (skips network fetch when provided). */
   readonly eventDocument?: CalendarEventDocument | null;
-  /** Optional preloaded attendee Contact photos map (keyed by `senderPhotoEmailKey`). */
-  readonly attendeePhotos?: ReadonlyMap<string, SenderPhoto>;
+  /** Optional preloaded attendee Contact photos record (keyed by `senderPhotoEmailKey`). */
+  readonly attendeePhotos?: SenderPhotoRecord;
   /** Workspace Calendars list for resolving calendar color, name, synced/read-only state. */
   readonly calendars?: readonly CalendarResource[];
   /** Dual time-zone display context (auto-derived if omitted). */
@@ -508,8 +513,8 @@ export function CalendarEventDetailPane({
     (email: string): SenderPhoto | null => {
       if (!resolvedPhotos) return null;
       return (
-        resolvedPhotos.get(senderPhotoEmailKey(email)) ??
-        resolvedPhotos.get(email.trim().toLowerCase()) ??
+        getSenderPhotoEntry(resolvedPhotos, senderPhotoEmailKey(email)) ??
+        getSenderPhotoEntry(resolvedPhotos, email.trim().toLowerCase()) ??
         null
       );
     },

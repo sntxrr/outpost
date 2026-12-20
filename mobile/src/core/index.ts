@@ -3,6 +3,7 @@ export {
   AuthorizedImage,
   clearAuthorizedImageCache,
   resolveAuthorizedImageTarget,
+  useAuthorizedImageEvictionEpoch,
   useAuthorizedImageUri,
   type AuthorizedImageProps,
   type ResolvedImageTarget,

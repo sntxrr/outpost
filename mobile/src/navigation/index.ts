@@ -2,9 +2,13 @@ export {
   ALL_SHELL_ROUTES,
   OUTPOST_APPS,
   SETTINGS_ROUTE,
+  buildDriveFolderHref,
   getShellRouteDefinition,
+  parseDriveFolderParams,
   resolveShellRouteFromPathname,
   type AppId,
+  type DriveFolderHref,
+  type DriveFolderRouteParams,
   type ShellRouteDefinition,
   type ShellRouteId,
 } from './apps';
