@@ -139,19 +139,6 @@ export interface SyntheticNote {
   readonly content: string;
 }
 
-export interface SyntheticCalendarEvent {
-  readonly id: string;
-  readonly calendar_id: string;
-  readonly calendar_name: string;
-  readonly summary: string;
-  readonly start: string;
-  readonly end: string;
-  readonly display_time: string;
-  readonly start_zone: string;
-  readonly location: string | null;
-  readonly all_day: boolean;
-}
-
 export interface SyntheticContact {
   readonly id: string;
   readonly display_name: string;
@@ -174,12 +161,6 @@ export interface SyntheticDriveItem {
   readonly modified_at: string;
   readonly display_updated: string;
   readonly starred: boolean;
-}
-
-export interface SyntheticWorkbenchData {
-  readonly scratchpad: string;
-  readonly upcoming_events: readonly SyntheticCalendarEvent[];
-  readonly focus_tasks: readonly SyntheticTask[];
 }
 
 export interface SyntheticWorkspaceSummary {

@@ -1,12 +1,9 @@
 import { syntheticMailThreads } from './mail';
 import { syntheticNotes } from './notes';
-import { syntheticTasks } from './tasks';
 import type {
-  SyntheticCalendarEvent,
   SyntheticContact,
   SyntheticDriveItem,
   SyntheticUserProfile,
-  SyntheticWorkbenchData,
   SyntheticWorkspaceSummary,
 } from './types';
 
@@ -20,69 +17,6 @@ export const syntheticUser: SyntheticUserProfile = {
   status: 'active',
   instance_label: 'outpost.northstar.studio',
 };
-
-export const syntheticCalendarEvents: readonly SyntheticCalendarEvent[] = [
-  {
-    id: 'evt_0192a800-0001-7000-8000-000000000001',
-    calendar_id: 'cal_studio',
-    calendar_name: 'Northstar Studio',
-    summary: 'Design critique: Mobile Surface styles',
-    start: '2026-12-18T18:30:00Z',
-    end: '2026-12-18T19:15:00Z',
-    display_time: '10:30 – 11:15 AM',
-    start_zone: 'America/Los_Angeles',
-    location: 'Studio Table / Tailscale Call',
-    all_day: false,
-  },
-  {
-    id: 'evt_0192a800-0002-7000-8000-000000000002',
-    calendar_id: 'cal_studio',
-    calendar_name: 'Northstar Studio',
-    summary: 'Pinecrest Print press check',
-    start: '2026-12-18T21:30:00Z',
-    end: '2026-12-18T22:30:00Z',
-    display_time: '1:30 – 2:30 PM',
-    start_zone: 'America/Los_Angeles',
-    location: 'Pinecrest Print, 412 Alder St',
-    all_day: false,
-  },
-  {
-    id: 'evt_0192a800-0003-7000-8000-000000000003',
-    calendar_id: 'cal_clients',
-    calendar_name: 'Clients',
-    summary: 'Atelier Nord lighting check-in',
-    start: '2026-12-18T23:30:00Z',
-    end: '2026-12-19T00:00:00Z',
-    display_time: '3:30 – 4:00 PM',
-    start_zone: 'America/Los_Angeles',
-    location: 'Video Call',
-    all_day: false,
-  },
-  {
-    id: 'evt_0192a800-0004-7000-8000-000000000004',
-    calendar_id: 'cal_personal',
-    calendar_name: 'Personal',
-    summary: 'Ferry to Bainbridge',
-    start: '2026-12-19T17:45:00Z',
-    end: '2026-12-19T18:20:00Z',
-    display_time: 'Tomorrow, 9:45 AM',
-    start_zone: 'America/Los_Angeles',
-    location: 'Pier 52',
-    all_day: false,
-  },
-  {
-    id: 'evt_0192a800-0005-7000-8000-000000000005',
-    calendar_id: 'cal_studio',
-    calendar_name: 'Northstar Studio',
-    summary: 'Final holiday courier cutoff',
-    start: '2026-12-22T00:00:00Z',
-    end: '2026-12-23T00:00:00Z',
-    display_time: 'Dec 22 · All day',
-    start_zone: 'America/Los_Angeles',
-    location: null,
-    all_day: true,
-  },
-];
 
 export const syntheticContacts: readonly SyntheticContact[] = [
   {
@@ -222,18 +156,11 @@ export const syntheticDriveItems: readonly SyntheticDriveItem[] = [
   },
 ];
 
-export const syntheticWorkbench: SyntheticWorkbenchData = {
-  scratchpad:
-    'Press check at 1:30 PM — ask Marcus to pull one extra sheet on 120gsm uncoated for the studio archive.\n\nConfirm Tokyo Night & Stone hairlines on iPad.',
-  upcoming_events: syntheticCalendarEvents.slice(0, 3),
-  focus_tasks: syntheticTasks.filter((task) => task.column_id === 'in_progress'),
-};
-
 export const syntheticSummary: SyntheticWorkspaceSummary = {
   unreadEmailCount: syntheticMailThreads.reduce((sum, t) => sum + t.unread_count, 0),
-  todayEventCount: 3,
+  todayEventCount: 0,
   contactCount: syntheticContacts.length,
-  openTaskCount: syntheticTasks.filter((t) => t.column_id !== 'done').length,
+  openTaskCount: 0,
   driveItemCount: syntheticDriveItems.length,
   noteCount: syntheticNotes.length,
 };

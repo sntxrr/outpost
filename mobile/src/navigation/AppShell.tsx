@@ -29,7 +29,10 @@ import {
   useActiveShellHeaderSlot,
 } from './ShellHeaderSlot';
 import { SidewaysIconStrip } from './SidewaysIconStrip';
-import { WorkbenchDrawer } from './WorkbenchDrawer';
+import {
+  WorkbenchDrawer,
+  shouldAutoCloseWorkbenchOnNavigate,
+} from './WorkbenchDrawer';
 
 export interface ShellSearchTriggerContext {
   readonly activeRoute: ShellRouteId;
@@ -587,12 +590,18 @@ export function AppShell({
 
   const activeRouteRef = useRef<ShellRouteId>(activeRoute);
   const onNavigateRef = useRef(onNavigate);
+  const shouldAutoCloseWorkbenchRef = useRef(
+    shouldAutoCloseWorkbenchOnNavigate(layout.windowWidth),
+  );
 
   useLayoutEffect(() => {
     activeRouteRef.current = activeRoute;
     onNavigateRef.current = onNavigate;
+    shouldAutoCloseWorkbenchRef.current = shouldAutoCloseWorkbenchOnNavigate(
+      layout.windowWidth,
+    );
     routeStore.setActiveRoute(activeRoute);
-  }, [activeRoute, onNavigate, routeStore]);
+  }, [activeRoute, layout.windowWidth, onNavigate, routeStore]);
 
   const workbenchOpen = layout.canShowWorkbench && workbenchRequested;
 
@@ -607,10 +616,23 @@ export function AppShell({
       if (route === activeRouteRef.current) {
         reselectBus.emit(route);
       }
+      if (shouldAutoCloseWorkbenchRef.current) {
+        setWorkbenchRequested(false);
+      }
       onNavigateRef.current(route);
     },
     [reselectBus],
   );
+
+  const handleCloseWorkbench = useCallback(() => {
+    setWorkbenchRequested(false);
+  }, []);
+
+  const handleNavigateToCalendar = useCallback(() => {
+    if (activeRouteRef.current !== 'calendar') {
+      handleNavigate('calendar');
+    }
+  }, [handleNavigate]);
 
   const handleSelectApp = useCallback(
     (appId: AppId) => {
@@ -700,7 +722,12 @@ export function AppShell({
           {children}
         </View>
         {workbenchOpen ? (
-          <WorkbenchDrawer onClose={() => setWorkbenchRequested(false)} />
+          <WorkbenchDrawer
+            activeRoute={activeRoute}
+            autoCloseOnNavigate={shouldAutoCloseWorkbenchOnNavigate(layout.windowWidth)}
+            onNavigateToCalendar={handleNavigateToCalendar}
+            onClose={handleCloseWorkbench}
+          />
         ) : null}
       </View>
       {!isUprightPhone ? <ConnectedMinimizeBarSlot /> : null}
