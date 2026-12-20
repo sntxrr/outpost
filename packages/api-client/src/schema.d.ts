@@ -8736,6 +8736,8 @@ export interface components {
             dav: boolean;
             drive: boolean;
             drive_write: boolean;
+            /** @description True when optional external lookups and handoffs (such as opening Calendar event locations in Maps) are allowed on this Instance. */
+            external_lookups: boolean;
             /** @description True when Email, including Email search, is available. */
             mail: boolean;
             previews: boolean;
@@ -8804,6 +8806,10 @@ export interface components {
             value: unknown;
         };
         GeneralSettingsPatch: {
+            /** @description One-click opt-out: when true, disables optional external calls Instance-wide (external_lookups_enabled, mail_dkim_dns_verification, and web_push_enabled) in one atomic update. False is ignored; use the individual settings to turn them back on. */
+            disable_optional_external_calls?: boolean;
+            /** @description Allow optional external lookups and handoffs across clients (such as opening Calendar event locations in Maps). */
+            external_lookups_enabled?: boolean;
             instance_name?: string;
             /** @description Verify DKIM signatures directly via DNS when a Mail Account's receiving server does not write a recognized Authentication-Results header, and use those checks to learn the account's inbound mail filter. */
             mail_dkim_dns_verification?: boolean;
@@ -11955,6 +11961,8 @@ export interface components {
             drive_layout?: "list" | "grid";
             /** @enum {string} */
             drive_root_layout?: "default" | "list" | "grid";
+            /** @description Allow optional external lookups and handoffs (such as opening Calendar event locations in Maps). */
+            external_lookups_enabled?: boolean;
             /**
              * @description Deprecated synced alias for badge_mode.
              * @enum {string}
@@ -12096,6 +12104,8 @@ export interface components {
              */
             drive_root_layout: "default" | "list" | "grid";
             etag: string;
+            /** @description Allow optional external lookups and handoffs (such as opening Calendar event locations in Maps). */
+            external_lookups_enabled: boolean;
             /**
              * @description Deprecated synced alias for badge_mode.
              * @enum {string}

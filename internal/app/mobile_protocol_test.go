@@ -61,6 +61,7 @@ func TestMobileProtocolMetaAndCapabilitiesDiscovery(t *testing.T) {
 		"address_book_colors",
 		"calendar_response_idempotency",
 		"drive_folder_summary",
+		"external_lookups_preference",
 		"mail_draft_idempotency",
 		"mail_invitation_idempotency",
 		"mail_swipe_preferences",
@@ -89,7 +90,8 @@ func TestMobileProtocolMetaAndCapabilitiesDiscovery(t *testing.T) {
 
 	var typedCaps struct {
 		Features struct {
-			ShareLinks bool `json:"share_links"`
+			ShareLinks      bool `json:"share_links"`
+			ExternalLookups bool `json:"external_lookups"`
 		} `json:"features"`
 		Capabilities []string `json:"capabilities"`
 	}
@@ -99,24 +101,29 @@ func TestMobileProtocolMetaAndCapabilitiesDiscovery(t *testing.T) {
 	if typedCaps.Capabilities == nil {
 		t.Fatalf("/api/v1/me/capabilities capabilities was null, want non-null array: %s", rawCaps)
 	}
+	if !typedCaps.Features.ExternalLookups {
+		t.Fatalf("expected default features.external_lookups=true: %s", rawCaps)
+	}
 	if !slices.Equal(typedCaps.Capabilities, typedMeta.Capabilities) {
 		t.Fatalf("/api/v1/me/capabilities = %v, want exact server-support match with /api/v1/meta %v", typedCaps.Capabilities, typedMeta.Capabilities)
 	}
-	if slices.Contains(typedCaps.Capabilities, "share_links") || slices.Contains(typedCaps.Capabilities, "mail") {
+	if slices.Contains(typedCaps.Capabilities, "share_links") || slices.Contains(typedCaps.Capabilities, "mail") || slices.Contains(typedCaps.Capabilities, "external_lookups") {
 		t.Fatalf("/api/v1/me/capabilities capabilities must not include Admin feature toggles: %v", typedCaps.Capabilities)
 	}
 
-	// Disabling an Admin toggle (shares_enabled=false) flips features.share_links
-	// to false while keeping server-support capabilities unchanged.
+	// Disabling Admin toggles (shares_enabled=false, external_lookups_enabled=false)
+	// flips features.* booleans to false while keeping server-support capabilities unchanged.
 	noSharesTI := testutil.NewTestInstance(t, testutil.WithEnv(map[string]string{
-		"OUTPOST_SHARES_ENABLED": "false",
+		"OUTPOST_SHARES_ENABLED":           "false",
+		"OUTPOST_EXTERNAL_LOOKUPS_ENABLED": "false",
 	}))
 	_, noSharesSession := setupAdminHTTP(t, noSharesTI, "admin@example.test", "admin", "correct horse battery staple")
 	resp, rawNoShares := doJSONReq(t, noSharesTI, http.MethodGet, "/api/v1/me/capabilities", nil, noSharesSession, nil)
 	assertAccountStatus(t, resp, rawNoShares, http.StatusOK, "")
 	var noSharesCaps struct {
 		Features struct {
-			ShareLinks bool `json:"share_links"`
+			ShareLinks      bool `json:"share_links"`
+			ExternalLookups bool `json:"external_lookups"`
 		} `json:"features"`
 		Capabilities []string `json:"capabilities"`
 	}
@@ -125,6 +132,9 @@ func TestMobileProtocolMetaAndCapabilitiesDiscovery(t *testing.T) {
 	}
 	if noSharesCaps.Features.ShareLinks {
 		t.Fatal("expected features.share_links=false when OUTPOST_SHARES_ENABLED=false")
+	}
+	if noSharesCaps.Features.ExternalLookups {
+		t.Fatal("expected features.external_lookups=false when OUTPOST_EXTERNAL_LOOKUPS_ENABLED=false")
 	}
 	if !slices.Equal(noSharesCaps.Capabilities, typedMeta.Capabilities) {
 		t.Fatalf("capabilities changed when Admin toggle disabled: got %v, want %v", noSharesCaps.Capabilities, typedMeta.Capabilities)

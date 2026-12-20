@@ -251,3 +251,72 @@ func TestValidationRejectsBadInputs(t *testing.T) {
 		}
 	}
 }
+
+func TestExternalLookupsEnabledPrecedenceAndRuntimeLock(t *testing.T) {
+	t.Parallel()
+
+	defCfg, err := config.Resolve(config.Input{})
+	if err != nil {
+		t.Fatalf("Resolve(default): %v", err)
+	}
+	if !defCfg.ExternalLookupsEnabled {
+		t.Fatal("default ExternalLookupsEnabled = false, want true")
+	}
+	setting, ok := defCfg.Setting(config.ExternalLookupsEnabledKey)
+	if !ok || setting.Scope != config.ScopeRuntime || setting.Source != config.SourceDefault || setting.Locked || setting.RestartRequired {
+		t.Fatalf("default %s metadata = %+v, want runtime/default/unlocked/no-restart", config.ExternalLookupsEnabledKey, setting)
+	}
+
+	dbCfg, err := config.Resolve(config.Input{
+		DBSettings: map[string]string{config.ExternalLookupsEnabledKey: "false"},
+	})
+	if err != nil {
+		t.Fatalf("Resolve(db): %v", err)
+	}
+	if dbCfg.ExternalLookupsEnabled {
+		t.Fatal("db ExternalLookupsEnabled = true, want false")
+	}
+	if s, _ := dbCfg.Setting(config.ExternalLookupsEnabledKey); s.Source != config.SourceDB || s.Locked {
+		t.Fatalf("db setting = %+v, want source=db locked=false", s)
+	}
+
+	updated, err := dbCfg.WithOperationalSettings(map[string]string{config.ExternalLookupsEnabledKey: "true"})
+	if err != nil {
+		t.Fatalf("WithOperationalSettings(true): %v", err)
+	}
+	if !updated.ExternalLookupsEnabled {
+		t.Fatal("updated ExternalLookupsEnabled = false, want true")
+	}
+
+	tomlCfg, err := config.Resolve(config.Input{
+		TOMLBytes:  []byte("[external_lookups]\nenabled = false\n"),
+		DBSettings: map[string]string{config.ExternalLookupsEnabledKey: "true"},
+	})
+	if err != nil {
+		t.Fatalf("Resolve(toml): %v", err)
+	}
+	if tomlCfg.ExternalLookupsEnabled {
+		t.Fatal("toml ExternalLookupsEnabled = true, want false")
+	}
+	if s, _ := tomlCfg.Setting(config.ExternalLookupsEnabledKey); s.Source != config.SourceTOML || !s.Locked {
+		t.Fatalf("toml setting = %+v, want source=toml locked=true", s)
+	}
+
+	envCfg, err := config.Resolve(config.Input{
+		Env:        map[string]string{"OUTPOST_EXTERNAL_LOOKUPS_ENABLED": "true"},
+		TOMLBytes:  []byte("[external_lookups]\nenabled = false\n"),
+		DBSettings: map[string]string{config.ExternalLookupsEnabledKey: "false"},
+	})
+	if err != nil {
+		t.Fatalf("Resolve(env): %v", err)
+	}
+	if !envCfg.ExternalLookupsEnabled {
+		t.Fatal("env ExternalLookupsEnabled = false, want true")
+	}
+	if s, _ := envCfg.Setting(config.ExternalLookupsEnabledKey); s.Source != config.SourceEnv || !s.Locked {
+		t.Fatalf("env setting = %+v, want source=env locked=true", s)
+	}
+	if _, err := envCfg.WithOperationalSettings(map[string]string{config.ExternalLookupsEnabledKey: "false"}); !errors.Is(err, config.ErrSettingLocked) {
+		t.Fatalf("WithOperationalSettings(locked) = %v, want ErrSettingLocked", err)
+	}
+}

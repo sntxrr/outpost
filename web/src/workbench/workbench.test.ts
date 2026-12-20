@@ -621,6 +621,7 @@ function makePrefs(overrides?: Partial<Preferences>): Preferences {
     workbench_task_columns: [],
     workbench_task_tags: [],
     show_hidden_files: false,
+    external_lookups_enabled: true,
     shortcuts: {},
     etag: '"prefs-v1"',
     ...overrides,

@@ -23,6 +23,7 @@ var canonicalDocsSections = []docsSection{
 	{prefix: "drive", title: "Drive"},
 	{prefix: "mail", title: "Mail"},
 	{prefix: "shares", title: "Share Links"},
+	{prefix: "external_lookups", title: "External Lookups"},
 	{prefix: "auth", title: "Authentication & OIDC"},
 	{prefix: "smtp", title: "Outbound SMTP"},
 	{prefix: "backup", title: "Backups"},

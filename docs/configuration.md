@@ -124,6 +124,12 @@ Both commands read the database without changing it, and run while Outpost is ru
 | `shares.enabled` | `OUTPOST_SHARES_ENABLED` | `bool` | `true` | `runtime` | No | Allow creating and serving Share Links Instance-wide. Pausing blocks new links and serves unavailable responses on existing routes. |
 | `shares.max_lifetime_hours` | `OUTPOST_SHARES_MAX_LIFETIME_HOURS` | `int` | `0` | `runtime` | No | Maximum lifetime in hours from Share Link creation or edit. Zero disables the cap. |
 
+## External Lookups
+
+| Key | Environment variable | Type | Default | Scope | Restart | Description |
+| --- | --- | --- | --- | --- | --- | --- |
+| `external_lookups.enabled` | `OUTPOST_EXTERNAL_LOOKUPS_ENABLED` | `bool` | `true` | `runtime` | No | Allow optional external lookups and handoffs across clients (such as opening Calendar event locations in Maps). Turn off to enforce an Instance-wide opt-out while keeping core Mail Accounts and Sync Connections working. |
+
 ## Authentication & OIDC
 
 | Key | Environment variable | Type | Default | Scope | Restart | Description |

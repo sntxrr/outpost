@@ -6405,6 +6405,10 @@
           "drive_write": {
             "type": "boolean"
           },
+          "external_lookups": {
+            "description": "True when optional external lookups and handoffs (such as opening Calendar event locations in Maps) are allowed on this Instance.",
+            "type": "boolean"
+          },
           "mail": {
             "description": "True when Email, including Email search, is available.",
             "type": "boolean"
@@ -6439,7 +6443,8 @@
           "soft_quota",
           "calendar_subscriptions",
           "mail",
-          "web_push"
+          "web_push",
+          "external_lookups"
         ],
         "type": "object"
       },
@@ -6604,6 +6609,14 @@
       "GeneralSettingsPatch": {
         "additionalProperties": false,
         "properties": {
+          "disable_optional_external_calls": {
+            "description": "One-click opt-out: when true, disables optional external calls Instance-wide (external_lookups_enabled, mail_dkim_dns_verification, and web_push_enabled) in one atomic update. False is ignored; use the individual settings to turn them back on.",
+            "type": "boolean"
+          },
+          "external_lookups_enabled": {
+            "description": "Allow optional external lookups and handoffs across clients (such as opening Calendar event locations in Maps).",
+            "type": "boolean"
+          },
           "instance_name": {
             "maxLength": 128,
             "minLength": 1,
@@ -15908,6 +15921,10 @@
             ],
             "type": "string"
           },
+          "external_lookups_enabled": {
+            "description": "Allow optional external lookups and handoffs (such as opening Calendar event locations in Maps).",
+            "type": "boolean"
+          },
           "mail_badge_mode": {
             "description": "Deprecated synced alias for badge_mode.",
             "enum": [
@@ -16304,6 +16321,10 @@
           "etag": {
             "type": "string"
           },
+          "external_lookups_enabled": {
+            "description": "Allow optional external lookups and handoffs (such as opening Calendar event locations in Maps).",
+            "type": "boolean"
+          },
           "mail_badge_mode": {
             "description": "Deprecated synced alias for badge_mode.",
             "enum": [
@@ -16643,6 +16664,7 @@
           "workbench_task_columns",
           "workbench_task_tags",
           "show_hidden_files",
+          "external_lookups_enabled",
           "shortcuts",
           "etag"
         ],
