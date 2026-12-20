@@ -50,10 +50,7 @@ export function computeAutocompletePlacement(
   const spaceBelow = Math.max(0, usableBottom - input.cursorBottom - gap - padding);
   const spaceAbove = Math.max(0, effectiveCursorTop - gap - padding);
 
-  const shouldFlipAbove =
-    spaceBelow < desiredHeight &&
-    spaceAbove > spaceBelow &&
-    (spaceBelow < rowHeight + AUTOCOMPLETE_CHROME_PADDING || spaceAbove >= desiredHeight || spaceAbove > spaceBelow);
+  const shouldFlipAbove = spaceBelow < desiredHeight && spaceAbove > spaceBelow;
 
   const placement: 'above' | 'below' = shouldFlipAbove ? 'above' : 'below';
 

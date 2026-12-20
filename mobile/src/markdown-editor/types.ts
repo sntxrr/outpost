@@ -97,6 +97,7 @@ export interface MarkdownDomDiagnostics {
   readonly doc: string;
   readonly docLength: number;
   readonly composing: boolean;
+  readonly viewComposing: boolean;
   readonly localRevision: number;
   readonly externalRevision: number;
   readonly autocompleteVisible: boolean;

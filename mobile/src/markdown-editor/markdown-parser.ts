@@ -93,6 +93,7 @@ function measureIndentDepth(leadingSpaces: string): number {
 }
 
 const CHECKBOX_LINE_RE = /^([ \t]*)([-*+])[ \t]+\[([ xX])\](?:[ \t]+(.*))?$/;
+const CHECKBOX_TOGGLE_RE = /^([ \t]*[-*+][ \t]+\[)([ xX])(\](?:[ \t].*)?)(\r?)$/;
 const BULLET_LINE_RE = /^([ \t]*)([-*+])[ \t]+(.*)$/;
 const ORDERED_LINE_RE = /^([ \t]*)(\d+[.)])[ \t]+(.*)$/;
 const HEADING_LINE_RE = /^[ \t]{0,3}(#{1,6})[ \t]+(.+?)(?:[ \t]+#+[ \t]*)?$/;
@@ -102,28 +103,57 @@ const QUOTE_LINE_RE = /^[ \t]{0,3}((?:>[ \t]?)+)(.*)$/;
 
 /**
  * Toggles the Markdown checkbox `[ ]` <-> `[x]` at `lineIndex` while preserving
- * CRLF/LF line endings and leaving every other line byte-for-byte untouched.
+ * mixed CRLF/LF line endings, exact list prefix/spacing, and every other line
+ * byte-for-byte untouched.
  */
 export function toggleChecklistAtLine(markdown: string, lineIndex: number): string {
-  const lineBreak = markdown.includes('\r\n') && !markdown.replace(/\r\n/g, '').includes('\n')
-    ? '\r\n'
-    : '\n';
-  const lines = markdown.split(lineBreak);
+  const lines = markdown.split('\n');
   const current = lines[lineIndex];
   if (current === undefined) return markdown;
-  const match = CHECKBOX_LINE_RE.exec(current);
+  const match = CHECKBOX_TOGGLE_RE.exec(current);
   if (!match) return markdown;
-  const indent = match[1] ?? '';
-  const marker = match[2] ?? '-';
-  const state = match[3] ?? ' ';
-  const body = match[4];
+  const prefix = match[1] ?? '';
+  const state = match[2] ?? ' ';
+  const suffix = match[3] ?? '';
+  const trailingCr = match[4] ?? '';
   const nextMark = state.toLowerCase() === 'x' ? ' ' : 'x';
-  lines[lineIndex] = body !== undefined ? `${indent}${marker} [${nextMark}] ${body}` : `${indent}${marker} [${nextMark}]`;
-  return lines.join(lineBreak);
+  lines[lineIndex] = `${prefix}${nextMark}${suffix}${trailingCr}`;
+  return lines.join('\n');
 }
 
-const INLINE_TOKEN_RE =
-  /(`+[^`]+`+)|(\[\[[^\]\n]+\]\])|(\[[^\]\n]+\]\([^)\n]+\))|(\*\*[^*\n]+?\*\*|__[^_\n]+?__)|(~~[^~\n]+?~~)|(==[^=\n]+?==)|(\*[^*\n]+?\*|_[^_\n]+?_)|(https?:\/\/[^\s<>"'`]+|mailto:[^\s<>"'`]+)|((?:^|[\s([{'"])#[a-zA-Z0-9][a-zA-Z0-9/_-]*)/g;
+/**
+ * Extracts readable plain text from parsed inline Markdown nodes (used for
+ * screen-reader labels on interactive checklist items).
+ */
+export function flattenNativeInlineText(nodes: readonly NativeMarkdownInlineNode[]): string {
+  let out = '';
+  for (const node of nodes) {
+    switch (node.kind) {
+      case 'text':
+      case 'code':
+        out += node.text;
+        break;
+      case 'bold':
+      case 'italic':
+      case 'strike':
+      case 'highlight':
+        out += flattenNativeInlineText(node.children);
+        break;
+      case 'noteLink':
+      case 'taskLink':
+      case 'externalLink':
+        out += node.label;
+        break;
+      case 'tag':
+        out += `#${node.tag}`;
+        break;
+    }
+  }
+  return out.trim();
+}
+
+const INLINE_TOKEN_SOURCE =
+  '(`+[^`]+`+)|(\\[\\[[^\\]\\n]+\\]\\])|(\\[[^\\]\\n]+\\]\\((?:[^()\\n]+|\\([^()\\n]*\\))+\\))|(\\*\\*[^*\\n]+?\\*\\*|(?:^|[^\\w])__[^_\\n]+?__(?=$|[^\\w]))|(~~[^~\\n]+?~~)|(==[^=\\n]+?==)|(\\*[^*\\n]+?\\*|(?:^|[^\\w])_[^_\\n]+?_(?=$|[^\\w]))|(https?:\\/\\/[^\\s<>"\'`]+|mailto:[^\\s<>"\'`]+)|((?:^|[\\s([{\'" ])#[a-zA-Z0-9/_-]*[a-zA-Z][a-zA-Z0-9/_-]*)';
 
 const TRAILING_URL_PUNCT_RE = /[.,;:!?'"”’»]+$/;
 
@@ -132,16 +162,23 @@ export function parseInlineMarkdown(text: string): NativeMarkdownInlineNode[] {
   const nodes: NativeMarkdownInlineNode[] = [];
   let lastIndex = 0;
 
-  INLINE_TOKEN_RE.lastIndex = 0;
+  // Allocate a fresh RegExp per invocation so recursive calls for nested
+  // bold/italic/strike/highlight never clobber the caller's `lastIndex`.
+  const tokenRe = new RegExp(INLINE_TOKEN_SOURCE, 'g');
   let match: RegExpExecArray | null;
-  while ((match = INLINE_TOKEN_RE.exec(text)) !== null) {
+  while ((match = tokenRe.exec(text)) !== null) {
     const full = match[0];
     let matchStart = match.index;
     const matchEnd = matchStart + full.length;
 
-    // Handle leading boundary character captured by inline tag group.
+    // Handle leading boundary character captured by underscore emphasis or inline tag groups.
     let tokenText = full;
-    if (match[9] && !full.startsWith('#')) {
+    const hasLeadingBoundary =
+      (Boolean(match[4]) && !full.startsWith('*') && !full.startsWith('_')) ||
+      (Boolean(match[7]) && !full.startsWith('*') && !full.startsWith('_')) ||
+      (Boolean(match[9]) && !full.startsWith('#'));
+
+    if (hasLeadingBoundary) {
       const leadingChar = full[0] ?? '';
       if (matchStart >= lastIndex) {
         const prefix = text.slice(lastIndex, matchStart) + leadingChar;
@@ -182,8 +219,8 @@ export function parseInlineMarkdown(text: string): NativeMarkdownInlineNode[] {
         });
       }
     } else if (match[3]) {
-      // [label](url)
-      const linkMatch = /^\[([^\]\n]+)\]\(([^)\n]+)\)$/.exec(tokenText);
+      // [label](url) with balanced single-level parentheses
+      const linkMatch = /^\[([^\]\n]+)\]\(((?:[^()\n]+|\([^()\n]*\))+)\)$/.exec(tokenText);
       if (linkMatch) {
         const label = linkMatch[1] ?? '';
         const rawDest = (linkMatch[2] ?? '').trim().split(/\s+/, 1)[0] ?? '';

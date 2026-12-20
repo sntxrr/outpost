@@ -15,6 +15,7 @@ import {
 import { useTheme } from '@/theme';
 
 import {
+  flattenNativeInlineText,
   parseNativeMarkdownBlocks,
   toggleChecklistAtLine,
   type NativeMarkdownBlock,
@@ -107,12 +108,17 @@ export function NativeMarkdownView({
               {node.text}
             </Text>
           );
-        case 'bold':
+        case 'bold': {
+          const boldStyle: TextStyle = {
+            ...inheritedStyle,
+            fontFamily: fontFamilies.sans.bold,
+          };
           return (
-            <Text key={key} style={[inheritedStyle, styles.bold]}>
-              {renderInlineNodes(node.children, key, inheritedStyle)}
+            <Text key={key} style={boldStyle}>
+              {renderInlineNodes(node.children, key, boldStyle)}
             </Text>
           );
+        }
         case 'italic':
           return (
             <Text key={key} style={[inheritedStyle, styles.italic]}>
@@ -204,6 +210,7 @@ export function NativeMarkdownView({
                 inheritedStyle,
                 styles.tagPill,
                 {
+                  fontFamily: fontFamilies.sans.medium,
                   color: colors.accentText,
                   backgroundColor: colors.accentSoft,
                 },
@@ -227,10 +234,10 @@ export function NativeMarkdownView({
       case 'heading': {
         const fontSize = HEADING_SIZES[block.level];
         const headingStyle: TextStyle = {
-          fontFamily: fontFamilies.sans.regular,
+          fontFamily:
+            block.level <= 2 ? fontFamilies.sans.bold : fontFamilies.sans.semibold,
           fontSize,
           lineHeight: Math.round(fontSize * 1.32),
-          fontWeight: block.level <= 2 ? '700' : '600',
           color: colors.textPrimary,
         };
         return (
@@ -293,6 +300,7 @@ export function NativeMarkdownView({
         const labelStyle: TextStyle = block.checked
           ? { ...baseTextStyle, color: colors.textMuted, textDecorationLine: 'line-through' }
           : baseTextStyle;
+        const itemText = flattenNativeInlineText(block.children) || 'Checklist item';
         return (
           <View
             key={`cb-${block.lineIndex}`}
@@ -308,7 +316,7 @@ export function NativeMarkdownView({
                 checked: block.checked,
                 disabled: !checkboxesInteractive,
               }}
-              accessibilityLabel={`Checklist item ${block.checked ? 'completed' : 'incomplete'}`}
+              accessibilityLabel={`${itemText}, ${block.checked ? 'completed' : 'not completed'}`}
               style={[
                 styles.checkboxTouch,
                 {
@@ -432,9 +440,8 @@ export function NativeMarkdownView({
   return (
     <Pressable
       testID={`${testID}-body-pressable`}
+      accessible={false}
       onPress={onPressBody}
-      accessibilityRole="button"
-      accessibilityLabel="Edit Markdown description"
     >
       {content}
     </Pressable>
@@ -493,9 +500,6 @@ const styles = StyleSheet.create({
     height: 1,
     marginVertical: 6,
   },
-  bold: {
-    fontWeight: '700',
-  },
   italic: {
     fontStyle: 'italic',
   },
@@ -510,6 +514,5 @@ const styles = StyleSheet.create({
   },
   tagPill: {
     fontSize: 13.5,
-    fontWeight: '500',
   },
 });

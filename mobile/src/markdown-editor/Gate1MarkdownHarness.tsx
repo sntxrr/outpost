@@ -57,9 +57,9 @@ export const GATE1_SUGGESTIONS: MarkdownAutocompleteSuggestions = {
   ],
 };
 
-function waitForAnimationTick(): Promise<void> {
+function nextAnimationFrame(): Promise<void> {
   return new Promise((resolve) => {
-    setTimeout(resolve, 180);
+    requestAnimationFrame(() => resolve());
   });
 }
 
@@ -81,6 +81,40 @@ export function Gate1MarkdownHarness({
   const { colors, radii, spacing, typography } = theme;
   const editorRef = useRef<MarkdownEditorSheetHandle | null>(null);
   const autoRunTriggeredRef = useRef(false);
+  const docLoadedResolversRef = useRef<Map<string, () => void>>(new Map());
+
+  const handleDocumentLoaded = useCallback((loadedDocKey: string) => {
+    const resolve = docLoadedResolversRef.current.get(loadedDocKey);
+    if (resolve) {
+      docLoadedResolversRef.current.delete(loadedDocKey);
+      resolve();
+    }
+  }, []);
+
+  const waitForDocumentLoaded = useCallback((expectedDocKey: string): Promise<void> => {
+    return new Promise<void>((resolve) => {
+      docLoadedResolversRef.current.set(expectedDocKey, resolve);
+    });
+  }, []);
+
+  const waitForDiagnostics = useCallback(
+    async (
+      predicate: (diag: MarkdownDomDiagnostics) => boolean,
+      maxAttempts = 30,
+    ): Promise<MarkdownDomDiagnostics | null> => {
+      let last: MarkdownDomDiagnostics | null = null;
+      for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+        const diag = (await editorRef.current?.requestDiagnostics()) ?? null;
+        last = diag;
+        if (diag && predicate(diag)) {
+          return diag;
+        }
+        await nextAnimationFrame();
+      }
+      return last;
+    },
+    [],
+  );
 
   const [metrics, setMetrics] = useState<MarkdownEditorMetrics>({
     domReady: false,
@@ -129,17 +163,19 @@ export function Gate1MarkdownHarness({
   const runCheck2 = useCallback(async (): Promise<boolean> => {
     const editor = editorRef.current;
     if (!editor) return false;
+    const c2Key = `gate1-c2-${Date.now()}`;
+    const loaded = waitForDocumentLoaded(c2Key);
     editor.loadDocument({
-      docKey: `gate1-c2-${Date.now()}`,
+      docKey: c2Key,
       doc: 'Hello world',
       mode: 'styled',
     });
-    await waitForAnimationTick();
+    await loaded;
 
     editor.setMode('raw');
-    const rawDiag = await editor.requestDiagnostics();
+    const rawDiag = await waitForDiagnostics((d) => d.mode === 'raw');
     editor.setMode('styled');
-    const styledDiag = await editor.requestDiagnostics();
+    const styledDiag = await waitForDiagnostics((d) => d.mode === 'styled');
 
     editor.focus('end');
     editor.insertText(' 🚀');
@@ -161,16 +197,19 @@ export function Gate1MarkdownHarness({
         : `raw=${rawDiag?.mode} styled=${styledDiag?.mode} edit="${afterEdit}" undo="${afterUndo}"`,
     });
     return ok;
-  }, []);
+  }, [waitForDiagnostics, waitForDocumentLoaded]);
 
   const runCheck3 = useCallback(async (): Promise<{ ok: boolean; diag: MarkdownDomDiagnostics | null }> => {
     const editor = editorRef.current;
     if (!editor) return { ok: false, diag: null };
 
     editor.triggerAutocompleteProbe('[[', 220);
-    await waitForAnimationTick();
-    await waitForAnimationTick();
-    const diag = await editor.requestDiagnostics();
+    const diag = await waitForDiagnostics(
+      (d) =>
+        d.autocompleteVisible &&
+        d.autocompletePlacement === 'above' &&
+        (d.autocompleteOptionMinHeightPx ?? 0) >= 44,
+    );
 
     const visible = Boolean(diag?.autocompleteVisible);
     const flippedAbove = diag?.autocompletePlacement === 'above';
@@ -193,29 +232,35 @@ export function Gate1MarkdownHarness({
         : `visible=${visible} placement=${diag?.autocompletePlacement} row=${diag?.autocompleteOptionMinHeightPx}px bottom=${diag?.autocompleteBottomPx}px usable=${diag?.usableViewportBottomPx}px`,
     });
     return { ok, diag: diag ?? null };
-  }, []);
+  }, [waitForDiagnostics]);
 
   const runCheck4 = useCallback(async (): Promise<boolean> => {
     const editor = editorRef.current;
     if (!editor) return false;
     const docKey = `gate1-ime-${Date.now()}`;
+    const loaded = waitForDocumentLoaded(docKey);
     editor.loadDocument({ docKey, doc: 'IME: ', revision: 1, mode: 'styled' });
-    await waitForAnimationTick();
+    await loaded;
 
-    // Begin CJK/Gboard composition; a concurrent incoming external revision must be held.
+    // Dispatch real DOM CompositionEvent('compositionstart') on view.contentDOM so
+    // CodeMirror 6 sets view.compositionStarted / view.composing and holds incoming syncs.
     editor.focus('end');
     editor.simulateComposition('start');
     editor.loadDocument({ docKey, doc: 'REMOTE_OVERWRITE_DURING_IME', revision: 2 });
-    const midDiag = await editor.requestDiagnostics();
+    const midDiag = await waitForDiagnostics((d) => d.viewComposing && d.composing);
     const heldDuringIme =
+      Boolean(midDiag?.viewComposing) &&
       Boolean(midDiag?.composing) &&
       midDiag?.doc === 'IME: ';
 
-    // Finish composition with composed CJK text; deferred update flushes cleanly afterward.
+    // Dispatch real DOM CompositionEvent('compositionend') with CJK text; deferred update
+    // flushes cleanly only after CodeMirror clears view.composing / view.compositionStarted.
     editor.simulateComposition('end', '日本語テスト');
-    await waitForAnimationTick();
-    const finalDiag = await editor.requestDiagnostics();
+    const finalDiag = await waitForDiagnostics(
+      (d) => !d.viewComposing && !d.composing && d.doc === 'REMOTE_OVERWRITE_DURING_IME',
+    );
     const restoredAfterIme =
+      finalDiag?.viewComposing === false &&
       finalDiag?.composing === false &&
       finalDiag?.doc === 'REMOTE_OVERWRITE_DURING_IME';
 
@@ -231,11 +276,11 @@ export function Gate1MarkdownHarness({
     setCheck4({
       status: ok ? 'pass' : 'fail',
       detail: ok
-        ? `IME composition guard PASS (external rev held during composition, flushed cleanly after compositionend)`
-        : `heldDuringIme=${heldDuringIme} (midDoc="${midDiag?.doc}", composing=${midDiag?.composing}) restored=${restoredAfterIme} (finalDoc="${finalDiag?.doc}")`,
+        ? `IME CompositionEvent PASS (view.composing=true held external rev, flushed cleanly after compositionend)`
+        : `heldDuringIme=${heldDuringIme} (midDoc="${midDiag?.doc}", viewComposing=${midDiag?.viewComposing}, composing=${midDiag?.composing}) restored=${restoredAfterIme} (finalDoc="${finalDiag?.doc}")`,
     });
     return ok;
-  }, []);
+  }, [waitForDiagnostics, waitForDocumentLoaded]);
 
   const runAllChecks = useCallback(async () => {
     const c1 = await runCheck1();
@@ -475,6 +520,7 @@ export function Gate1MarkdownHarness({
           surface="task"
           autocompleteSuggestions={GATE1_SUGGESTIONS}
           onChangeMarkdown={setMarkdown}
+          onDocumentLoaded={handleDocumentLoaded}
           onMetricsChange={handleMetricsChange}
           onOpenNote={(id) => setLastLinkEvent(`note:${id}`)}
           onOpenTask={(ref) => setLastLinkEvent(`task:${ref}`)}

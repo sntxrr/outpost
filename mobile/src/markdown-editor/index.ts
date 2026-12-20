@@ -10,11 +10,7 @@ export {
 } from './autocomplete-position';
 export { getMobileEmojiDataset } from './emoji-loader';
 export {
-  GATE1_SAMPLE_MARKDOWN,
-  GATE1_SUGGESTIONS,
-  Gate1MarkdownHarness,
-} from './Gate1MarkdownHarness';
-export {
+  flattenNativeInlineText,
   parseInlineMarkdown,
   parseNativeMarkdownBlocks,
   parseNativeTaskWikilinkRef,

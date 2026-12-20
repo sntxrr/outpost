@@ -872,7 +872,22 @@ const MarkdownEditorDom = forwardRef<MarkdownEditorDomRef, MarkdownEditorDomProp
       });
       observer.observe(view.dom, { childList: true, subtree: true });
 
+      const editContext = (
+        view.contentDOM as unknown as { editContext?: EventTarget | null }
+      ).editContext ?? null;
+      const onEditContextCompositionStart = () => {
+        handle.beginComposition();
+      };
+      const onEditContextCompositionEnd = () => {
+        handle.endComposition();
+      };
+      editContext?.addEventListener('compositionstart', onEditContextCompositionStart);
+      editContext?.addEventListener('compositionend', onEditContextCompositionEnd);
+
       const onViewportChange = () => positionActiveAutocomplete();
+      const scrollDom = view.scrollDOM;
+      scrollDom.addEventListener('scroll', onViewportChange, { passive: true });
+      window.addEventListener('resize', onViewportChange, { passive: true });
       window.visualViewport?.addEventListener('resize', onViewportChange);
       window.visualViewport?.addEventListener('scroll', onViewportChange);
 
@@ -884,6 +899,10 @@ const MarkdownEditorDom = forwardRef<MarkdownEditorDomRef, MarkdownEditorDomProp
       return () => {
         clearTimeout(readyTimer);
         observer.disconnect();
+        editContext?.removeEventListener('compositionstart', onEditContextCompositionStart);
+        editContext?.removeEventListener('compositionend', onEditContextCompositionEnd);
+        scrollDom.removeEventListener('scroll', onViewportChange);
+        window.removeEventListener('resize', onViewportChange);
         window.visualViewport?.removeEventListener('resize', onViewportChange);
         window.visualViewport?.removeEventListener('scroll', onViewportChange);
         flusher.cancel();
@@ -986,13 +1005,73 @@ const MarkdownEditorDom = forwardRef<MarkdownEditorDomRef, MarkdownEditorDomProp
           const handle = handleRef.current;
           const view = viewRef.current;
           if (!handle || !view) return;
+          const contentDOM = view.contentDOM;
+          const editContext = (
+            contentDOM as unknown as { editContext?: EventTarget | null }
+          )?.editContext ?? null;
+          const targets: EventTarget[] = [];
+          if (editContext) targets.push(editContext);
+          if (contentDOM) targets.push(contentDOM);
+
           if (phase === 'start') {
-            handle.beginComposition();
-          } else if (phase === 'end') {
-            if (typeof text === 'string' && text.length > 0) {
-              handle.insertText(text);
+            view.focus();
+            if (typeof CompositionEvent !== 'undefined' && targets.length > 0) {
+              for (const target of targets) {
+                target.dispatchEvent(
+                  new CompositionEvent('compositionstart', {
+                    bubbles: true,
+                    cancelable: true,
+                    data: '',
+                  }),
+                );
+                target.dispatchEvent(
+                  new CompositionEvent('compositionupdate', {
+                    bubbles: true,
+                    cancelable: true,
+                    data: typeof text === 'string' && text.length > 0 ? text : 'に',
+                  }),
+                );
+              }
+            } else {
+              handle.beginComposition();
             }
-            handle.endComposition();
+          } else if (phase === 'end') {
+            const composedText = typeof text === 'string' ? text : '';
+            if (typeof CompositionEvent !== 'undefined' && targets.length > 0) {
+              if (composedText.length > 0 && contentDOM && typeof InputEvent !== 'undefined') {
+                contentDOM.dispatchEvent(
+                  new InputEvent('beforeinput', {
+                    bubbles: true,
+                    cancelable: true,
+                    inputType: 'insertCompositionText',
+                    data: composedText,
+                  }),
+                );
+              }
+              for (const target of targets) {
+                if (composedText.length > 0) {
+                  target.dispatchEvent(
+                    new CompositionEvent('compositionupdate', {
+                      bubbles: true,
+                      cancelable: true,
+                      data: composedText,
+                    }),
+                  );
+                }
+                target.dispatchEvent(
+                  new CompositionEvent('compositionend', {
+                    bubbles: true,
+                    cancelable: true,
+                    data: composedText,
+                  }),
+                );
+              }
+            } else {
+              if (composedText.length > 0) {
+                handle.insertText(composedText);
+              }
+              handle.endComposition();
+            }
             emitFormatState(true);
           }
         },
@@ -1089,6 +1168,11 @@ const MarkdownEditorDom = forwardRef<MarkdownEditorDomRef, MarkdownEditorDomProp
             }
 
             const snapshot = handle?.getSnapshot();
+            const viewComposing = Boolean(view?.composing || view?.compositionStarted);
+            if (!viewComposing) {
+              handle?.flushPendingSync();
+            }
+            const flushedSnapshot = handle?.getSnapshot() ?? snapshot;
             const diag: MarkdownDomDiagnostics = {
               cspPolicy: cspMeta?.content ?? null,
               viewportContent,
@@ -1099,10 +1183,11 @@ const MarkdownEditorDom = forwardRef<MarkdownEditorDomRef, MarkdownEditorDomProp
                   : null,
               emojiCount,
               emojiLoadError,
-              mode: snapshot?.formatState.mode ?? initialMode,
-              doc: snapshot?.doc ?? '',
-              docLength: snapshot?.doc.length ?? 0,
+              mode: flushedSnapshot?.formatState.mode ?? initialMode,
+              doc: flushedSnapshot?.doc ?? '',
+              docLength: flushedSnapshot?.doc.length ?? 0,
               composing: handle?.isComposing() ?? false,
+              viewComposing,
               localRevision: handle?.getLocalRevision() ?? 0,
               externalRevision: handle?.getRevision() ?? 0,
               autocompleteVisible: Boolean(tooltip),

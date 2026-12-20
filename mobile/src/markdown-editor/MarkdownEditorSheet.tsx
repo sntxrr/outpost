@@ -66,6 +66,7 @@ export interface MarkdownEditorSheetProps {
   readonly onClose?: () => void;
   readonly onFormatStateChange?: (state: MarkdownFormatState) => void;
   readonly onModeChange?: (mode: EditorMode) => void;
+  readonly onDocumentLoaded?: (docKey: string, revision: number, elapsedMs: number) => void;
   readonly onMetricsChange?: (metrics: MarkdownEditorMetrics) => void;
   readonly onOpenNote?: (id: string, line?: number) => void;
   readonly onOpenTask?: (ref: string) => void;
@@ -110,6 +111,7 @@ export const MarkdownEditorSheet = forwardRef<
     onClose,
     onFormatStateChange,
     onModeChange,
+    onDocumentLoaded,
     onMetricsChange,
     onOpenNote,
     onOpenTask,
@@ -147,6 +149,8 @@ export const MarkdownEditorSheet = forwardRef<
   const requestSeqRef = useRef(0);
 
   const [mode, setModeState] = useState<EditorMode>(initialMode);
+  const modeRef = useRef<EditorMode>(initialMode);
+  const lastReadOnlyRef = useRef<boolean>(readOnly);
   const [formatState, setFormatState] = useState<MarkdownFormatState>({
     ...INITIAL_MARKDOWN_FORMAT_STATE,
     mode: initialMode,
@@ -263,6 +267,20 @@ export const MarkdownEditorSheet = forwardRef<
     }
   }, [docKey, initialMarkdown, lifecycle.domReady, mode, pushDocumentToDom, readOnly, revision]);
 
+  // Forward post-mount `readOnly` prop changes cleanly into the mounted DOM editor.
+  useEffect(() => {
+    if (readOnly === lastReadOnlyRef.current) return;
+    lastReadOnlyRef.current = readOnly;
+    latestPayloadRef.current = {
+      ...latestPayloadRef.current,
+      readOnly,
+    };
+    setFormatState((prev) => (prev.readOnly === readOnly ? prev : { ...prev, readOnly }));
+    if (lifecycle.domReady) {
+      safeDomCall((target) => target.setReadOnly?.(readOnly));
+    }
+  }, [lifecycle.domReady, readOnly, safeDomCall]);
+
   // Forward native keyboard overlap into DOM so autocomplete flips cleanly above keyboard.
   // `editorFill` already reserves `paddingBottom: 46` for `MarkdownFormattingBar`, so the
   // remaining overlap covered by keyboard + bar equals `keyboardHeight`.
@@ -319,10 +337,11 @@ export const MarkdownEditorSheet = forwardRef<
   }, []);
 
   const handleDocumentLoaded = useCallback(
-    (_docKey: string, _revision: number, elapsedMs: number) => {
+    (loadedDocKey: string, loadedRevision: number, elapsedMs: number) => {
       setLastLoadLatencyMs(elapsedMs);
+      onDocumentLoaded?.(loadedDocKey, loadedRevision, elapsedMs);
     },
-    [],
+    [onDocumentLoaded],
   );
 
   const handleFormatStateChange = useCallback(
@@ -330,6 +349,7 @@ export const MarkdownEditorSheet = forwardRef<
       try {
         const parsed = JSON.parse(stateJson) as MarkdownFormatState;
         setFormatState(parsed);
+        modeRef.current = parsed.mode;
         setModeState(parsed.mode);
         onFormatStateChange?.(parsed);
       } catch {
@@ -341,6 +361,10 @@ export const MarkdownEditorSheet = forwardRef<
 
   const handleModeChangeFromDom = useCallback(
     (nextMode: EditorMode) => {
+      if (nextMode === modeRef.current) {
+        return;
+      }
+      modeRef.current = nextMode;
       setModeState(nextMode);
       onModeChange?.(nextMode);
     },
@@ -349,6 +373,10 @@ export const MarkdownEditorSheet = forwardRef<
 
   const setMode = useCallback(
     (nextMode: EditorMode) => {
+      if (nextMode === modeRef.current) {
+        return;
+      }
+      modeRef.current = nextMode;
       setModeState(nextMode);
       safeDomCall((target) => target.setMode?.(nextMode));
       onModeChange?.(nextMode);
