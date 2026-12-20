@@ -6,8 +6,15 @@ import {
   ShieldAlert,
   WifiOff,
 } from 'lucide-react-native';
-import React, { useCallback, useMemo, useState, useSyncExternalStore } from 'react';
-import { Pressable, StyleSheet, Text, View } from 'react-native';
+import React, {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from 'react';
+import { Modal, Pressable, StyleSheet, Text, View } from 'react-native';
 
 import {
   useOptionalCoreRuntime,
@@ -19,6 +26,7 @@ import {
 } from '../core';
 import type { PendingChangesEngine, PendingChangesSnapshot } from '../queue';
 import {
+  MODAL_SUPPORTED_ORIENTATIONS,
   PendingCalendarConfirmPrompt,
   listHeldAttendeeNotifyCalendarItems,
 } from '../queue/PendingCalendarConfirmPrompt';
@@ -230,6 +238,24 @@ export function OfflineIndicator({
     () => new Set(),
   );
 
+  // N2: Clear dismissed prompt IDs when the app returns to foreground after
+  // backgrounding so unresolved held attendee invites re-prompt politely.
+  const sawBackgroundRef = useRef(false);
+  const foregroundSubscribe = coreRuntime?.foregroundLifecycle.subscribe;
+  useEffect(() => {
+    if (!foregroundSubscribe) {
+      return;
+    }
+    return foregroundSubscribe((nextState) => {
+      if (nextState === 'background') {
+        sawBackgroundRef.current = true;
+      } else if (nextState === 'foreground' && sawBackgroundRef.current) {
+        sawBackgroundRef.current = false;
+        setDismissedPromptIds((prev) => (prev.size === 0 ? prev : new Set()));
+      }
+    });
+  }, [foregroundSubscribe]);
+
   const state = explicitReachability ?? coreRuntime?.reachability;
   const appState: ForegroundAppState =
     explicitAppState ?? coreRuntime?.foregroundLifecycle.state ?? 'foreground';
@@ -440,30 +466,60 @@ export function OfflineIndicator({
     );
   }
 
+  const activeModalMode: 'sheet' | 'calendar_prompt' | null = sheetOpen
+    ? 'sheet'
+    : hasUnreviewedHeldCalendar
+      ? 'calendar_prompt'
+      : null;
+
+  const handleModalRequestClose = () => {
+    if (activeModalMode === 'sheet') {
+      setSheetOpen(false);
+    } else if (activeModalMode === 'calendar_prompt') {
+      const nextHeld = heldCalendarItems.find(
+        (item) => !effectiveDismissedPromptIds.has(item.id),
+      );
+      if (nextHeld) {
+        handleReviewHeldCalendarItem(nextHeld);
+      }
+    }
+  };
+
   return (
     <>
       {offlineBanner}
       {syncIssuesBanner}
-      {sheetOpen ? (
-        <SyncIssuesSheet
-          visible={sheetOpen}
-          onClose={() => setSheetOpen(false)}
-          engine={queueEngine}
-          stagingStore={stagingStore}
-          snapshot={explicitQueueSnapshot}
-          appState={appState}
-        />
-      ) : null}
-      {hasUnreviewedHeldCalendar ? (
-        <PendingCalendarConfirmPrompt
-          visible={!sheetOpen}
-          engine={queueEngine}
-          snapshot={explicitQueueSnapshot}
-          isOnline={isOnline}
-          appState={appState}
-          dismissedIds={effectiveDismissedPromptIds}
-          onReview={handleReviewHeldCalendarItem}
-        />
+      {activeModalMode !== null ? (
+        <Modal
+          visible
+          transparent
+          animationType="fade"
+          supportedOrientations={MODAL_SUPPORTED_ORIENTATIONS}
+          onRequestClose={handleModalRequestClose}
+        >
+          {activeModalMode === 'sheet' ? (
+            <SyncIssuesSheet
+              embedded
+              visible
+              onClose={() => setSheetOpen(false)}
+              engine={queueEngine}
+              stagingStore={stagingStore}
+              snapshot={explicitQueueSnapshot}
+              appState={appState}
+            />
+          ) : (
+            <PendingCalendarConfirmPrompt
+              embedded
+              visible
+              engine={queueEngine}
+              snapshot={explicitQueueSnapshot}
+              isOnline={isOnline}
+              appState={appState}
+              dismissedIds={effectiveDismissedPromptIds}
+              onReview={handleReviewHeldCalendarItem}
+            />
+          )}
+        </Modal>
       ) : null}
     </>
   );
@@ -474,20 +530,31 @@ export interface CreateOfflineIndicatorRendererOptions {
   readonly showWhileReconnecting?: boolean;
   readonly queueEngine?: PendingChangesEngine | null;
   readonly stagingStore?: DurableWave2StagingStore | null;
+  readonly queueSnapshot?: PendingChangesSnapshot;
 }
 
 /**
  * Factory producing an `OfflineIndicatorRenderer` compatible with
- * `RootProviders`'s `renderOfflineIndicator` prop. Always mounts
- * `OfflineIndicator` so it stays subscribed to `PendingChangesEngine` while
- * online (surfacing `SyncIssuesSheet` and the reconnect foreground Calendar
- * confirmation prompt cleanly while rendering `null` when online and healthy).
+ * `RootProviders`'s `renderOfflineIndicator` prop.
+ *
+ * Returns `null` when online and healthy (zero sync issues and zero held
+ * Calendar items) so `AppShell` keeps `hasTopBanner = false` (preserving
+ * `ShellHeader`'s attached-strip border omission on Calendar) and omits
+ * `shell-offline-indicator-slot` cleanly. `useOfflineIndicatorSlot` subscribes
+ * to `queueEngine` so the slot wakes up reactively whenever any item enters
+ * `conflict`, `failed`, or `waiting_user`.
  */
 export function createOfflineIndicatorRenderer(
   options: CreateOfflineIndicatorRendererOptions = {},
 ): OfflineIndicatorRenderer {
   const showWhileReconnecting = options.showWhileReconnecting ?? false;
   function renderOfflineIndicator(state: InstanceReachabilityState) {
+    const showOffline = shouldShowOfflineIndicator(state, showWhileReconnecting);
+    const snapshot = options.queueSnapshot ?? options.queueEngine?.getSnapshot();
+    const hasSyncIssues = snapshot ? listSyncIssueRecords(snapshot).length > 0 : false;
+    if (!showOffline && !hasSyncIssues) {
+      return null;
+    }
     return (
       <OfflineIndicator
         reachability={state}
@@ -495,6 +562,7 @@ export function createOfflineIndicatorRenderer(
         showWhileReconnecting={showWhileReconnecting}
         queueEngine={options.queueEngine}
         stagingStore={options.stagingStore}
+        queueSnapshot={options.queueSnapshot}
       />
     );
   }

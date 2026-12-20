@@ -2,6 +2,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react-native';
 import * as Clipboard from 'expo-clipboard';
 import React from 'react';
@@ -30,6 +31,7 @@ import {
   registerCalendarReplayRules,
 } from './calendar-replay-rules';
 import { createPendingChangesEngine, type PendingChangesEngine } from './engine';
+import { MAIL_PENDING_ACTIONS, MAIL_QUEUE_ERROR_CODES } from './mail-replay-rules';
 import { PendingCalendarConfirmPrompt } from './PendingCalendarConfirmPrompt';
 import { createPendingChangesRegistry } from './registry';
 import { SyncIssuesSheet } from './SyncIssuesSheet';
@@ -691,18 +693,24 @@ describe('SyncIssuesSheet', () => {
       ).toBe(TASK_QUEUE_ERROR_CODES.DESCRIPTION_CONFLICT);
 
       const onTaskDescriptionReloaded = jest.fn();
+      const queryClient = new QueryClient({
+        defaultOptions: { queries: { gcTime: 0, retry: false } },
+      });
+      const invalidateSpy = jest.spyOn(queryClient, 'invalidateQueries');
       await render(
-        <SafeAreaProvider initialMetrics={metrics}>
-          <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="inset">
-            <SyncIssuesSheet
-              visible
-              onClose={jest.fn()}
-              engine={harness.engine}
-              stagingStore={harness.stagingStore}
-              onTaskDescriptionReloaded={onTaskDescriptionReloaded}
-            />
-          </ThemeProvider>
-        </SafeAreaProvider>,
+        <QueryClientProvider client={queryClient}>
+          <SafeAreaProvider initialMetrics={metrics}>
+            <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="inset">
+              <SyncIssuesSheet
+                visible
+                onClose={jest.fn()}
+                engine={harness.engine}
+                stagingStore={harness.stagingStore}
+                onTaskDescriptionReloaded={onTaskDescriptionReloaded}
+              />
+            </ThemeProvider>
+          </SafeAreaProvider>
+        </QueryClientProvider>,
       );
 
       // Both versions are displayed for the conflict.
@@ -720,7 +728,7 @@ describe('SyncIssuesSheet', () => {
         await harness.stagingStore.getTaskDescriptionConflictByPendingChangeId(conflictReload.id),
       ).not.toBeNull();
 
-      // Reload latest discards the conflicting pending change & deletes snapshot & calls callback.
+      // Reload latest discards the conflicting pending change & deletes snapshot & invalidates ['tasks'].
       await fireEvent.press(screen.getByTestId(`sync-issue-reload-latest-${conflictReload.id}`));
       await waitFor(() => {
         expect(onTaskDescriptionReloaded).toHaveBeenCalledWith(
@@ -730,11 +738,13 @@ describe('SyncIssuesSheet', () => {
           }),
         );
       });
+      expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['tasks'] });
       expect(
         await harness.stagingStore.getTaskDescriptionConflictByPendingChangeId(conflictReload.id),
       ).toBeNull();
 
-      // Overwrite on the second conflict sends PATCH with local description & reviewed server ETag.
+      // Overwrite on the second conflict sends PATCH with local description & reviewed server ETag & invalidates ['tasks'].
+      invalidateSpy.mockClear();
       acceptOverwrite = true;
       const beforeOverwrite = harness.requests.length;
       await fireEvent.press(screen.getByTestId(`sync-issue-overwrite-${conflictOverwrite.id}`));
@@ -743,6 +753,7 @@ describe('SyncIssuesSheet', () => {
           harness.engine.getSnapshot().items.find((i) => i.id === conflictOverwrite.id),
         ).toBeUndefined();
       });
+      expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['tasks'] });
       const patchCalls = harness.requests
         .slice(beforeOverwrite)
         .filter((r) => r.method === 'PATCH' && r.url.includes('/api/v1/tasks/tsk_desc_2'));
@@ -750,6 +761,7 @@ describe('SyncIssuesSheet', () => {
       expect((patchCalls[0]?.body as Record<string, unknown>)?.description).toBe(
         'My offline architecture notes',
       );
+      queryClient.clear();
     } finally {
       await harness.cleanup();
     }
@@ -876,6 +888,189 @@ describe('SyncIssuesSheet', () => {
       await waitFor(() => {
         expect(
           harness.engine.getSnapshot().items.find((i) => i.id === capRsvp.id),
+        ).toBeUndefined();
+      });
+    } finally {
+      await harness.cleanup();
+    }
+  });
+
+  it('merges cached event fields for Calendar 404 Save as new, hides Save as new when start is unavailable, and invalidates ["calendar"]', async () => {
+    const harness = await createTestHarness();
+    try {
+      const metrics = mockViewport(1024, 768);
+      harness.setFetchHandler(async (url, init) => {
+        const method = (init?.method ?? 'GET').toUpperCase();
+        if (method === 'PATCH' && url.includes('/api/v1/calendar/events/evt_deleted_')) {
+          return jsonResponse(
+            { type: 'about:blank', title: 'Not Found', status: 404, code: 'not_found' },
+            404,
+          );
+        }
+        if (method === 'POST' && url.endsWith('/api/v1/calendar/events')) {
+          return jsonResponse(
+            { id: 'evt_recreated_1', summary: 'Design review (updated)', etag: '"etag-new-evt"' },
+            201,
+            { ETag: '"etag-new-evt"' },
+          );
+        }
+        return jsonResponse({ ok: true }, 200);
+      });
+
+      const cached404 = await enqueueCalendarEventPatch(harness.engine, harness.stagingStore, {
+        serverEventId: 'evt_deleted_cached',
+        ifMatch: '"etag-1"',
+        isRecurring: false,
+        displayLabel: 'Design review',
+        patch: { summary: 'Design review (updated)', location: 'Room 402' },
+      });
+      const uncached404 = await enqueueCalendarEventPatch(harness.engine, harness.stagingStore, {
+        serverEventId: 'evt_deleted_uncached',
+        ifMatch: '"etag-1"',
+        isRecurring: false,
+        displayLabel: 'Mystery meeting',
+        patch: { location: 'Coffee shop' },
+      });
+      await harness.engine.flush();
+
+      // Pre-populate TanStack Query cache with the original cached event for evt_deleted_cached ONLY.
+      const queryClient = new QueryClient({
+        defaultOptions: { queries: { gcTime: 0, retry: false } },
+      });
+      queryClient.setQueryData(['calendar', 'occurrences', '2026-12-20', '2026-12-27', 'UTC'], {
+        items: [
+          {
+            event_id: 'evt_deleted_cached',
+            calendar_id: 'cal_work',
+            summary: 'Design review',
+            start: '2026-12-21T15:00:00Z',
+            end: '2026-12-21T16:00:00Z',
+            timezone: 'America/Los_Angeles',
+            description: 'Original agenda notes',
+          },
+        ],
+      });
+      const invalidateSpy = jest.spyOn(queryClient, 'invalidateQueries');
+
+      await render(
+        <QueryClientProvider client={queryClient}>
+          <SafeAreaProvider initialMetrics={metrics}>
+            <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="hybrid">
+              <SyncIssuesSheet
+                visible
+                onClose={jest.fn()}
+                engine={harness.engine}
+                stagingStore={harness.stagingStore}
+              />
+            </ThemeProvider>
+          </SafeAreaProvider>
+        </QueryClientProvider>,
+      );
+
+      // Cached event has both start + calendar_id -> Save as new is enabled; uncached event has NO start -> Save as new is hidden!
+      await waitFor(() => {
+        expect(screen.getByTestId(`sync-issue-save-as-new-${cached404.id}`)).toBeTruthy();
+      });
+      expect(screen.queryByTestId(`sync-issue-save-as-new-${uncached404.id}`)).toBeNull();
+      expect(screen.getByText(/Original event timing isn’t cached/i)).toBeTruthy();
+
+      // Press Save as new -> POST /api/v1/calendar/events includes merged start, end, calendar_id, untouched description, and patched summary/location!
+      const beforePosts = harness.requests.length;
+      await fireEvent.press(screen.getByTestId(`sync-issue-save-as-new-${cached404.id}`));
+      await waitFor(() => {
+        expect(
+          harness.engine.getSnapshot().items.find((i) => i.id === cached404.id),
+        ).toBeUndefined();
+      });
+
+      const postCalls = harness.requests
+        .slice(beforePosts)
+        .filter((r) => r.method === 'POST' && r.url.endsWith('/api/v1/calendar/events'));
+      expect(postCalls.length).toBeGreaterThanOrEqual(1);
+      const createdBody = postCalls[0]?.body as Record<string, unknown>;
+      expect(createdBody.calendar_id).toBe('cal_work');
+      expect(createdBody.start).toBe('2026-12-21T15:00:00Z');
+      expect(createdBody.end).toBe('2026-12-21T16:00:00Z');
+      expect(createdBody.summary).toBe('Design review (updated)');
+      expect(createdBody.location).toBe('Room 402');
+      expect(createdBody.description).toBe('Original agenda notes');
+      await waitFor(() => {
+        expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['calendar'] });
+      });
+
+      // Uncached 404 item was NOT discarded automatically.
+      expect(
+        harness.engine.getSnapshot().items.find((i) => i.id === uncached404.id),
+      ).toBeDefined();
+      queryClient.clear();
+    } finally {
+      await harness.cleanup();
+    }
+  });
+
+  it('requires inline two-step confirmation for irreversible Discard on mail/generic items and shows accurate snooze-passed copy', async () => {
+    const harness = await createTestHarness();
+    try {
+      const metrics = mockViewport(390, 844);
+
+      await harness.durableStore.enqueuePendingChange({
+        id: 'chg_mail_snooze_passed',
+        itemKey: 'mail:msg_1',
+        entityType: 'mail_message',
+        entityId: 'msg_1',
+        action: MAIL_PENDING_ACTIONS.SNOOZE,
+        payload: { messageIds: ['msg_1'], wakeAt: '2026-12-19T08:00:00Z' },
+        idempotencyKey: '22222222-2222-4222-8222-222222222222',
+        status: 'waiting_user',
+        displayLabel: 'Snooze "Flight receipt"',
+      });
+      await harness.durableStore.updatePendingChange('chg_mail_snooze_passed', {
+        status: 'waiting_user',
+        lastErrorCode: MAIL_QUEUE_ERROR_CODES.SNOOZE_TIME_PASSED,
+        lastError: 'Wake time already passed.',
+      });
+      await harness.engine.refreshSnapshot();
+
+      await render(
+        <SafeAreaProvider initialMetrics={metrics}>
+          <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+            <SyncIssuesSheet
+              visible
+              onClose={jest.fn()}
+              engine={harness.engine}
+              stagingStore={harness.stagingStore}
+            />
+          </ThemeProvider>
+        </SafeAreaProvider>,
+      );
+
+      // Accurate snooze-passed copy & no pointless Retry button.
+      expect(
+        screen.getByText(/Snooze time already passed — discard here and re-snooze from Mail/i),
+      ).toBeTruthy();
+      expect(screen.queryByTestId('sync-issue-retry-chg_mail_snooze_passed')).toBeNull();
+
+      // First tap on Discard does NOT discard yet; reveals Confirm discard + Cancel.
+      await fireEvent.press(screen.getByTestId('sync-issue-discard-chg_mail_snooze_passed'));
+      expect(screen.getByTestId('sync-issue-confirm-discard-chg_mail_snooze_passed')).toBeTruthy();
+      expect(screen.getByTestId('sync-issue-cancel-discard-chg_mail_snooze_passed')).toBeTruthy();
+      expect(
+        harness.engine.getSnapshot().items.find((i) => i.id === 'chg_mail_snooze_passed'),
+      ).toBeDefined();
+
+      // Cancel exits confirmation without discarding.
+      await fireEvent.press(screen.getByTestId('sync-issue-cancel-discard-chg_mail_snooze_passed'));
+      expect(screen.queryByTestId('sync-issue-confirm-discard-chg_mail_snooze_passed')).toBeNull();
+      expect(
+        harness.engine.getSnapshot().items.find((i) => i.id === 'chg_mail_snooze_passed'),
+      ).toBeDefined();
+
+      // Discard -> Confirm discard removes the item cleanly.
+      await fireEvent.press(screen.getByTestId('sync-issue-discard-chg_mail_snooze_passed'));
+      await fireEvent.press(screen.getByTestId('sync-issue-confirm-discard-chg_mail_snooze_passed'));
+      await waitFor(() => {
+        expect(
+          harness.engine.getSnapshot().items.find((i) => i.id === 'chg_mail_snooze_passed'),
         ).toBeUndefined();
       });
     } finally {

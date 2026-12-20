@@ -1,5 +1,13 @@
+import { QueryClientContext } from '@tanstack/react-query';
 import { CalendarClock, Mail, ShieldAlert, Trash2, X } from 'lucide-react-native';
-import React, { useCallback, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import React, {
+  useCallback,
+  useContext,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from 'react';
 import {
   ActivityIndicator,
   Modal,
@@ -8,6 +16,7 @@ import {
   StyleSheet,
   Text,
   View,
+  type ModalProps,
   type ViewStyle,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -40,6 +49,14 @@ const ATTENDEE_NOTIFY_ACTIONS: ReadonlySet<string> = new Set([
   CALENDAR_PENDING_ACTIONS.EVENT_PATCH,
   CALENDAR_PENDING_ACTIONS.EVENT_DELETE,
 ]);
+
+export const MODAL_SUPPORTED_ORIENTATIONS: NonNullable<ModalProps['supportedOrientations']> = [
+  'portrait',
+  'portrait-upside-down',
+  'landscape',
+  'landscape-left',
+  'landscape-right',
+];
 
 const EMPTY_SNAPSHOT: PendingChangesSnapshot = {
   engineState: 'idle',
@@ -172,6 +189,12 @@ export interface PendingCalendarConfirmPromptProps {
   readonly onSavedWithoutEmail?: (record: PendingChangeRecord) => void;
   /** Optional callback fired after **Discard** cancels the queued change. */
   readonly onDiscarded?: (record: PendingChangeRecord) => void;
+  /**
+   * When `true`, renders the backdrop + prompt content without its own `<Modal>`
+   * wrapper so a parent host (`OfflineIndicator`) can swap between this prompt
+   * and `SyncIssuesSheet` inside one shared `<Modal>` cleanly on iOS.
+   */
+  readonly embedded?: boolean;
   readonly testID?: string;
 }
 
@@ -196,10 +219,12 @@ export function PendingCalendarConfirmPrompt({
   onConfirmed,
   onSavedWithoutEmail,
   onDiscarded,
+  embedded = false,
   testID = 'pending-calendar-confirm-prompt',
 }: PendingCalendarConfirmPromptProps) {
   const coreRuntime = useOptionalCoreRuntime();
   const mobileRuntime = useOptionalMobileRuntime();
+  const queryClient = useContext(QueryClientContext);
   const insets = useSafeAreaInsets();
   const { theme, surface, isPhone } = useTheme();
   const { colors, shadows, spacing, radii, typography } = theme;
@@ -256,6 +281,7 @@ export function PendingCalendarConfirmPrompt({
         activeItem.id,
         () => appState,
       );
+      void queryClient?.invalidateQueries({ queryKey: ['calendar'] });
       onConfirmed?.(activeItem);
     } catch (error) {
       setErrorMessage(
@@ -265,7 +291,7 @@ export function PendingCalendarConfirmPrompt({
       busyRef.current = false;
       setBusyAction(null);
     }
-  }, [activeItem, appState, engine, onConfirmed]);
+  }, [activeItem, appState, engine, onConfirmed, queryClient]);
 
   const handleSaveWithoutEmailing = useCallback(async () => {
     if (!activeItem || !engine || busyRef.current) {
@@ -279,6 +305,7 @@ export function PendingCalendarConfirmPrompt({
     setErrorMessage(null);
     try {
       await confirmSaveWithoutNotifyingAttendees(engine, activeItem.id);
+      void queryClient?.invalidateQueries({ queryKey: ['calendar'] });
       onSavedWithoutEmail?.(activeItem);
     } catch (error) {
       setErrorMessage(
@@ -290,7 +317,7 @@ export function PendingCalendarConfirmPrompt({
       busyRef.current = false;
       setBusyAction(null);
     }
-  }, [activeItem, engine, onSavedWithoutEmail]);
+  }, [activeItem, engine, onSavedWithoutEmail, queryClient]);
 
   const handleDiscard = useCallback(async () => {
     if (!activeItem || !engine || busyRef.current) {
@@ -301,6 +328,7 @@ export function PendingCalendarConfirmPrompt({
     setErrorMessage(null);
     try {
       await engine.discardItem(activeItem.id);
+      void queryClient?.invalidateQueries({ queryKey: ['calendar'] });
       onDiscarded?.(activeItem);
     } catch (error) {
       setErrorMessage(
@@ -310,7 +338,7 @@ export function PendingCalendarConfirmPrompt({
       busyRef.current = false;
       setBusyAction(null);
     }
-  }, [activeItem, engine, onDiscarded]);
+  }, [activeItem, engine, onDiscarded, queryClient]);
 
   const handleReview = useCallback(() => {
     if (!activeItem || busyRef.current) {
@@ -561,45 +589,53 @@ export function PendingCalendarConfirmPrompt({
   );
 
   if (isPhone) {
+    const phoneNode = (
+      <View
+        testID={testID}
+        accessibilityViewIsModal
+        style={styles.phoneBackdropWrap}
+      >
+        <Pressable
+          testID="calendar-confirm-backdrop"
+          onPress={handleReview}
+          accessibilityRole="button"
+          accessibilityLabel="Review in Sync issues"
+          style={[StyleSheet.absoluteFill, { backgroundColor: colors.overlayScrim }]}
+        />
+        <View
+          testID="calendar-confirm-phone-sheet"
+          style={[
+            styles.phoneSheet,
+            {
+              backgroundColor: colors.bgCanvas,
+              borderTopColor: colors.borderHairline,
+              borderTopLeftRadius: radii.xl,
+              borderTopRightRadius: radii.xl,
+              borderBottomLeftRadius: 0,
+              borderBottomRightRadius: 0,
+              paddingLeft: insets.left,
+              paddingRight: insets.right,
+              marginTop: insets.top + spacing.xl,
+            },
+          ]}
+        >
+          {promptContent}
+        </View>
+      </View>
+    );
+
+    if (embedded) {
+      return phoneNode;
+    }
     return (
       <Modal
         visible
         transparent
         animationType="fade"
+        supportedOrientations={MODAL_SUPPORTED_ORIENTATIONS}
         onRequestClose={handleReview}
       >
-        <View
-          testID={testID}
-          accessibilityViewIsModal
-          style={styles.phoneBackdropWrap}
-        >
-          <Pressable
-            testID="calendar-confirm-backdrop"
-            onPress={handleReview}
-            accessibilityRole="button"
-            accessibilityLabel="Review in Sync issues"
-            style={[StyleSheet.absoluteFill, { backgroundColor: colors.overlayScrim }]}
-          />
-          <View
-            testID="calendar-confirm-phone-sheet"
-            style={[
-              styles.phoneSheet,
-              {
-                backgroundColor: colors.bgCanvas,
-                borderTopColor: colors.borderHairline,
-                borderTopLeftRadius: radii.xl,
-                borderTopRightRadius: radii.xl,
-                borderBottomLeftRadius: 0,
-                borderBottomRightRadius: 0,
-                paddingLeft: insets.left,
-                paddingRight: insets.right,
-                marginTop: insets.top + spacing.xl,
-              },
-            ]}
-          >
-            {promptContent}
-          </View>
-        </View>
+        {phoneNode}
       </Modal>
     );
   }
@@ -611,40 +647,49 @@ export function PendingCalendarConfirmPrompt({
     radii,
   );
 
+  const tabletNode = (
+    <View
+      testID={testID}
+      accessibilityViewIsModal
+      style={[
+        styles.tabletBackdropWrap,
+        {
+          paddingTop: Math.max(insets.top, spacing.lg),
+          paddingBottom: Math.max(insets.bottom, spacing.lg),
+          paddingLeft: Math.max(insets.left, spacing.lg),
+          paddingRight: Math.max(insets.right, spacing.lg),
+        },
+      ]}
+    >
+      <Pressable
+        testID="calendar-confirm-backdrop"
+        onPress={handleReview}
+        accessibilityRole="button"
+        accessibilityLabel="Review in Sync issues"
+        style={[StyleSheet.absoluteFill, { backgroundColor: colors.overlayScrim }]}
+      />
+      <View
+        testID="calendar-confirm-dialog"
+        style={[styles.tabletDialog, tabletSurfaceStyle]}
+      >
+        {promptContent}
+      </View>
+    </View>
+  );
+
+  if (embedded) {
+    return tabletNode;
+  }
+
   return (
     <Modal
       visible
       transparent
       animationType="fade"
+      supportedOrientations={MODAL_SUPPORTED_ORIENTATIONS}
       onRequestClose={handleReview}
     >
-      <View
-        testID={testID}
-        accessibilityViewIsModal
-        style={[
-          styles.tabletBackdropWrap,
-          {
-            paddingTop: Math.max(insets.top, spacing.lg),
-            paddingBottom: Math.max(insets.bottom, spacing.lg),
-            paddingLeft: Math.max(insets.left, spacing.lg),
-            paddingRight: Math.max(insets.right, spacing.lg),
-          },
-        ]}
-      >
-        <Pressable
-          testID="calendar-confirm-backdrop"
-          onPress={handleReview}
-          accessibilityRole="button"
-          accessibilityLabel="Review in Sync issues"
-          style={[StyleSheet.absoluteFill, { backgroundColor: colors.overlayScrim }]}
-        />
-        <View
-          testID="calendar-confirm-dialog"
-          style={[styles.tabletDialog, tabletSurfaceStyle]}
-        >
-          {promptContent}
-        </View>
-      </View>
+      {tabletNode}
     </Modal>
   );
 }

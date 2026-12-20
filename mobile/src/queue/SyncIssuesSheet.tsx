@@ -1,3 +1,4 @@
+import { QueryClientContext, type QueryClient } from '@tanstack/react-query';
 import * as Clipboard from 'expo-clipboard';
 import {
   AlertTriangle,
@@ -14,7 +15,15 @@ import {
   Trash2,
   X,
 } from 'lucide-react-native';
-import React, { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import React, {
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from 'react';
 import {
   ActivityIndicator,
   Modal,
@@ -33,6 +42,7 @@ import {
   useOptionalMobileRuntime,
   type ForegroundAppState,
 } from '../core';
+import type { CacheStore } from '../storage/cache-db';
 import type { PendingChangeRecord } from '../storage/durable-db';
 import type {
   DurableWave2StagingStore,
@@ -56,7 +66,9 @@ import {
   type EnqueueCalendarEventCreateInput,
 } from './calendar-replay-rules';
 import type { PendingChangesEngine } from './engine';
+import { MAIL_QUEUE_ERROR_CODES } from './mail-replay-rules';
 import {
+  MODAL_SUPPORTED_ORIENTATIONS,
   isHeldAttendeeNotifyCalendarItem,
   isSyncedCalendarPendingItem,
 } from './PendingCalendarConfirmPrompt';
@@ -279,42 +291,274 @@ export function buildDefaultSaveAsNewTaskInput(
   };
 }
 
+export interface CachedCalendarEventSnapshot {
+  readonly calendar_id?: string | null;
+  readonly summary?: string | null;
+  readonly start?: string | null;
+  readonly end?: string | null;
+  readonly timezone?: string | null;
+  readonly description?: string | null;
+  readonly location?: string | null;
+  readonly availability?: 'busy' | 'free' | null;
+  readonly attendees?: readonly string[] | null;
+  readonly conference_url?: string | null;
+  readonly url?: string | null;
+  readonly linked_email_id?: string | null;
+}
+
+export interface BuildSaveAsNewCalendarEventOptions {
+  readonly cachedEvent?: CachedCalendarEventSnapshot | null;
+  readonly fallbackCalendarId?: string | null;
+}
+
+function asNonEmptyString(value: unknown): string | undefined {
+  if (typeof value !== 'string') {
+    return undefined;
+  }
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function parseAttendeesList(raw: unknown): readonly string[] | undefined {
+  if (Array.isArray(raw)) {
+    const out: string[] = [];
+    for (const entry of raw) {
+      if (typeof entry === 'string' && entry.trim()) {
+        out.push(entry.trim());
+      } else if (entry && typeof entry === 'object') {
+        const email = asNonEmptyString((entry as Record<string, unknown>).email);
+        if (email) {
+          out.push(email);
+        }
+      }
+    }
+    return out;
+  }
+  return undefined;
+}
+
+function extractCalendarEventFromObject(
+  candidate: unknown,
+  targetEventIds: ReadonlySet<string>,
+): CachedCalendarEventSnapshot | null {
+  if (!candidate || typeof candidate !== 'object') {
+    return null;
+  }
+  if (Array.isArray(candidate)) {
+    for (const item of candidate) {
+      const found = extractCalendarEventFromObject(item, targetEventIds);
+      if (found) {
+        return found;
+      }
+    }
+    return null;
+  }
+
+  const obj = candidate as Record<string, unknown>;
+  const id = asNonEmptyString(obj.event_id) ?? asNonEmptyString(obj.id);
+  const start = asNonEmptyString(obj.start) ?? asNonEmptyString(obj.starts_at);
+  const calendarId = asNonEmptyString(obj.calendar_id);
+  if (id && targetEventIds.has(id) && (start || calendarId)) {
+    const rawAvailability = obj.availability;
+    const availability =
+      rawAvailability === 'busy' || rawAvailability === 'free' ? rawAvailability : undefined;
+    return {
+      calendar_id: calendarId ?? null,
+      summary: asNonEmptyString(obj.summary) ?? null,
+      start: start ?? null,
+      end: asNonEmptyString(obj.end) ?? asNonEmptyString(obj.ends_at) ?? null,
+      timezone: asNonEmptyString(obj.timezone) ?? null,
+      description: typeof obj.description === 'string' ? obj.description : null,
+      location: typeof obj.location === 'string' ? obj.location : null,
+      availability: availability ?? null,
+      attendees: parseAttendeesList(obj.attendees) ?? null,
+      conference_url: asNonEmptyString(obj.conference_url) ?? null,
+      url: asNonEmptyString(obj.url) ?? null,
+      linked_email_id: asNonEmptyString(obj.linked_email_id) ?? null,
+    };
+  }
+
+  for (const key of ['items', 'events', 'occurrences', 'data', 'event', 'pages'] as const) {
+    if (key in obj && obj[key] && typeof obj[key] === 'object') {
+      const found = extractCalendarEventFromObject(obj[key], targetEventIds);
+      if (found) {
+        return found;
+      }
+    }
+  }
+  return null;
+}
+
+function lookupCachedCalendarEventInQueryClient(
+  queryClient: QueryClient | null | undefined,
+  record: PendingChangeRecord,
+): CachedCalendarEventSnapshot | null {
+  if (!queryClient) {
+    return null;
+  }
+  const payload = record.payload as CalendarEventPatchPayload | null | undefined;
+  const targetIds = new Set<string>();
+  if (payload?.serverEventId?.trim()) {
+    targetIds.add(payload.serverEventId.trim());
+  }
+  if (payload?.localEventId?.trim()) {
+    targetIds.add(payload.localEventId.trim());
+  }
+  if (record.entityId.trim()) {
+    targetIds.add(record.entityId.trim());
+  }
+  if (targetIds.size === 0) {
+    return null;
+  }
+
+  const queries = queryClient.getQueriesData({ queryKey: ['calendar'] });
+  for (const [, data] of queries) {
+    const found = extractCalendarEventFromObject(data, targetIds);
+    if (found) {
+      return found;
+    }
+  }
+  return null;
+}
+
+async function lookupCachedCalendarEventInCacheDb(
+  cacheStore: CacheStore | null | undefined,
+  record: PendingChangeRecord,
+): Promise<CachedCalendarEventSnapshot | null> {
+  if (!cacheStore) {
+    return null;
+  }
+  const payload = record.payload as CalendarEventPatchPayload | null | undefined;
+  const eventId = payload?.serverEventId?.trim() || record.entityId.trim();
+  if (!eventId) {
+    return null;
+  }
+  try {
+    const row = await cacheStore.withDatabase((db) =>
+      db.getFirst<{
+        readonly calendar_id: string;
+        readonly summary: string;
+        readonly location: string;
+        readonly description: string;
+        readonly attendees_json: string;
+        readonly starts_at: string;
+        readonly ends_at: string;
+        readonly timezone: string;
+      }>(
+        `SELECT calendar_id, summary, location, description, attendees_json, starts_at, ends_at, timezone
+         FROM calendar_search_items
+         WHERE event_id = ?
+         ORDER BY recurrence_id ASC
+         LIMIT 1`,
+        [eventId],
+      ),
+    );
+    if (!row) {
+      return null;
+    }
+    let parsedAttendees: readonly string[] | undefined;
+    try {
+      parsedAttendees = parseAttendeesList(JSON.parse(row.attendees_json));
+    } catch {
+      parsedAttendees = undefined;
+    }
+    return {
+      calendar_id: asNonEmptyString(row.calendar_id) ?? null,
+      summary: asNonEmptyString(row.summary) ?? null,
+      start: asNonEmptyString(row.starts_at) ?? null,
+      end: asNonEmptyString(row.ends_at) ?? null,
+      timezone: asNonEmptyString(row.timezone) ?? null,
+      description: row.description || null,
+      location: row.location || null,
+      attendees: parsedAttendees ?? null,
+    };
+  } catch {
+    return null;
+  }
+}
+
 /**
- * Extracts best-effort `EnqueueCalendarEventCreateInput` from a failed `404`
- * Calendar event patch when a target `calendar_id` is available.
+ * Extracts a server-valid `EnqueueCalendarEventCreateInput` from a failed `404`
+ * Calendar event patch by merging the offline field delta onto the cached event.
+ *
+ * Returns `null` unless BOTH `calendar_id` AND `start` are present (the Outpost
+ * API rejects `POST /api/v1/calendar/events` without `summary` and `start`), so
+ * callers never discard a user's offline edit in exchange for an invalid create.
  */
 export function buildDefaultSaveAsNewCalendarEventInput(
   record: PendingChangeRecord,
-  fallbackCalendarId?: string | null,
+  optionsOrFallback?: string | null | BuildSaveAsNewCalendarEventOptions,
 ): EnqueueCalendarEventCreateInput | null {
   if (record.action !== CALENDAR_PENDING_ACTIONS.EVENT_PATCH) {
     return null;
   }
+  const options: BuildSaveAsNewCalendarEventOptions =
+    typeof optionsOrFallback === 'string' || optionsOrFallback == null
+      ? { fallbackCalendarId: optionsOrFallback ?? null }
+      : optionsOrFallback;
+
   const payload = record.payload as CalendarEventPatchPayload | null | undefined;
   const patch = payload?.patch;
-  const calendarId = patch?.calendar_id?.trim() || fallbackCalendarId?.trim() || '';
-  if (!calendarId) {
+  const cached = options.cachedEvent ?? null;
+
+  const calendarId =
+    asNonEmptyString(patch?.calendar_id) ??
+    asNonEmptyString(cached?.calendar_id) ??
+    asNonEmptyString(options.fallbackCalendarId);
+  const start = asNonEmptyString(patch?.start) ?? asNonEmptyString(cached?.start);
+  if (!calendarId || !start) {
     return null;
   }
+
   const summary =
-    (typeof patch?.summary === 'string' && patch.summary.trim()) ||
+    asNonEmptyString(patch?.summary) ??
+    asNonEmptyString(cached?.summary) ??
     cleanDisplayLabelTitle(record.displayLabel, 'Recovered event');
+  const end =
+    patch?.end !== undefined ? patch.end : (asNonEmptyString(cached?.end) ?? undefined);
+  const timezone =
+    patch?.timezone !== undefined
+      ? patch.timezone
+      : (asNonEmptyString(cached?.timezone) ?? undefined);
+  const description =
+    patch?.description !== undefined
+      ? patch.description
+      : (cached?.description ?? undefined);
+  const location =
+    patch?.location !== undefined ? patch.location : (cached?.location ?? undefined);
+  const availability =
+    patch?.availability !== undefined
+      ? patch.availability
+      : (cached?.availability ?? undefined);
+  const attendees =
+    patch?.attendees !== undefined ? patch.attendees : (cached?.attendees ?? undefined);
+  const conferenceUrl =
+    patch?.conference_url !== undefined
+      ? patch.conference_url
+      : (asNonEmptyString(cached?.conference_url) ?? undefined);
+  const url =
+    patch?.url !== undefined ? patch.url : (asNonEmptyString(cached?.url) ?? undefined);
+  const linkedEmailId =
+    patch?.linked_email_id !== undefined
+      ? typeof patch.linked_email_id === 'string'
+        ? patch.linked_email_id
+        : undefined
+      : (asNonEmptyString(cached?.linked_email_id) ?? undefined);
+
   const eventFields: CalendarEventCreateFieldsPayload = {
     calendar_id: calendarId,
     summary,
-    ...(patch?.start !== undefined ? { start: patch.start } : {}),
-    ...(patch?.end !== undefined ? { end: patch.end } : {}),
-    ...(patch?.timezone !== undefined ? { timezone: patch.timezone } : {}),
-    ...(patch?.description !== undefined ? { description: patch.description } : {}),
-    ...(patch?.location !== undefined ? { location: patch.location } : {}),
-    ...(patch?.availability !== undefined ? { availability: patch.availability } : {}),
-    ...(patch?.attendees !== undefined ? { attendees: patch.attendees } : {}),
+    start,
+    ...(end !== undefined ? { end } : {}),
+    ...(timezone !== undefined ? { timezone } : {}),
+    ...(description !== undefined ? { description } : {}),
+    ...(location !== undefined ? { location } : {}),
+    ...(availability !== undefined ? { availability } : {}),
+    ...(attendees !== undefined ? { attendees } : {}),
     ...(patch?.alarm_offsets !== undefined ? { alarm_offsets: patch.alarm_offsets } : {}),
-    ...(patch?.conference_url !== undefined ? { conference_url: patch.conference_url } : {}),
-    ...(patch?.url !== undefined ? { url: patch.url } : {}),
-    ...(typeof patch?.linked_email_id === 'string'
-      ? { linked_email_id: patch.linked_email_id }
-      : {}),
+    ...(conferenceUrl !== undefined ? { conference_url: conferenceUrl } : {}),
+    ...(url !== undefined ? { url } : {}),
+    ...(linkedEmailId !== undefined ? { linked_email_id: linkedEmailId } : {}),
   };
 
   return {
@@ -337,6 +581,24 @@ export function buildDefaultSaveAsNewCalendarEventInput(
       : {}),
     displayLabel: `Create "${summary}"`,
   };
+}
+
+function isSnoozeTimePassedRecord(record: PendingChangeRecord): boolean {
+  return record.lastErrorCode?.trim() === MAIL_QUEUE_ERROR_CODES.SNOOZE_TIME_PASSED;
+}
+
+function requiresDiscardConfirmation(
+  record: PendingChangeRecord,
+  kind: SyncIssueKind,
+): boolean {
+  if (
+    kind === 'generic_failed' ||
+    kind === 'generic_waiting_user' ||
+    kind === 'generic_conflict'
+  ) {
+    return true;
+  }
+  return record.entityType.startsWith('mail') || record.entityType === 'email';
 }
 
 function resolveStatusBadge(
@@ -447,7 +709,12 @@ export interface SyncIssuesSheetProps {
   /** Optional custom builder for 404 Calendar "Save as new" payloads. */
   readonly buildSaveAsNewCalendarEventInput?: (
     record: PendingChangeRecord,
+    cachedEvent?: CachedCalendarEventSnapshot | null,
   ) => EnqueueCalendarEventCreateInput | null;
+  /** Optional resolver supplying cached Calendar event fields (`start`, `calendar_id`, etc.) for 404 merges. */
+  readonly resolveCalendarEventForSaveAsNew?: (
+    record: PendingChangeRecord,
+  ) => CachedCalendarEventSnapshot | null | Promise<CachedCalendarEventSnapshot | null>;
   /** Optional clipboard writer override (defaults to `expo-clipboard`). */
   readonly copyToClipboard?: (text: string) => void | Promise<void>;
   /** Optional jump handler to open a dedicated full-screen description conflict compare view. */
@@ -457,6 +724,12 @@ export interface SyncIssuesSheetProps {
   ) => void;
   /** Optional callback fired after **Reload latest** clears a description conflict so callers can refetch the Task. */
   readonly onTaskDescriptionReloaded?: (result: ReloadLatestTaskDescriptionResult) => void;
+  /**
+   * When `true`, renders the backdrop + sheet content without its own `<Modal>`
+   * wrapper so a parent host (`OfflineIndicator`) can share one `<Modal>` across
+   * `PendingCalendarConfirmPrompt` and `SyncIssuesSheet` cleanly on iOS.
+   */
+  readonly embedded?: boolean;
   readonly testID?: string;
 }
 
@@ -487,13 +760,16 @@ export function SyncIssuesSheet({
   defaultCalendarId,
   buildSaveAsNewTaskInput,
   buildSaveAsNewCalendarEventInput,
+  resolveCalendarEventForSaveAsNew,
   copyToClipboard,
   onOpenDescriptionConflict,
   onTaskDescriptionReloaded,
+  embedded = false,
   testID = 'sync-issues-sheet',
 }: SyncIssuesSheetProps) {
   const coreRuntime = useOptionalCoreRuntime();
   const mobileRuntime = useOptionalMobileRuntime();
+  const queryClient = useContext(QueryClientContext);
   const insets = useSafeAreaInsets();
   const { theme, surface, isPhone } = useTheme();
   const { colors, shadows, spacing, radii, typography } = theme;
@@ -504,6 +780,7 @@ export function SyncIssuesSheet({
     explicitStagingStore !== undefined
       ? explicitStagingStore
       : (mobileRuntime?.wave2StagingStore ?? null);
+  const cacheStore = mobileRuntime?.storage?.cache ?? null;
 
   const subscribe = useCallback(
     (listener: () => void) => (engine ? engine.subscribe(listener) : () => undefined),
@@ -526,10 +803,19 @@ export function SyncIssuesSheet({
   const [loadedConflicts, setLoadedConflicts] = useState<
     Record<string, TaskDescriptionConflictSnapshot>
   >({});
+  const [loadedCalendarEvents, setLoadedCalendarEvents] = useState<
+    Record<string, CachedCalendarEventSnapshot | null>
+  >({});
   const [busyIds, setBusyIds] = useState<Record<string, string>>({});
   const busyIdsRef = useRef<Set<string>>(new Set());
   const [itemErrors, setItemErrors] = useState<Record<string, string>>({});
   const [copiedIds, setCopiedIds] = useState<Record<string, boolean>>({});
+  const [confirmDiscardIds, setConfirmDiscardIds] = useState<Record<string, boolean>>({});
+
+  const issuesRef = useRef(issues);
+  useEffect(() => {
+    issuesRef.current = issues;
+  }, [issues]);
 
   const conflictRelevantIdsKey = useMemo(
     () =>
@@ -543,19 +829,29 @@ export function SyncIssuesSheet({
     [issues],
   );
 
+  const calendar404IdsKey = useMemo(
+    () =>
+      issues
+        .filter((item) => classifySyncIssueKind(item) === 'calendar_404_not_found')
+        .map((item) => `${item.id}:${item.updatedAt}`)
+        .join('|'),
+    [issues],
+  );
+
+  // N1: Depend strictly on `conflictRelevantIdsKey` (not the whole `issues` array)
+  // so unrelated queue updates never re-query `durable.db`.
   useEffect(() => {
     if (!visible || !stagingStore) {
       return;
     }
-    const targetIds = issues
-      .filter((item) => {
-        const kind = classifySyncIssueKind(item);
-        return kind === 'task_description_conflict' || kind === 'task_404_not_found';
-      })
-      .map((item) => item.id);
+    const targetIds = conflictRelevantIdsKey
+      ? conflictRelevantIdsKey
+          .split('|')
+          .map((entry) => entry.slice(0, entry.indexOf(':')))
+          .filter(Boolean)
+      : [];
 
     if (targetIds.length === 0) {
-      setLoadedConflicts({});
       return;
     }
 
@@ -582,7 +878,57 @@ export function SyncIssuesSheet({
     return () => {
       cancelled = true;
     };
-  }, [visible, stagingStore, conflictRelevantIdsKey, issues]);
+  }, [visible, stagingStore, conflictRelevantIdsKey]);
+
+  // B1: Hydrate cached Calendar events (via custom resolver, QueryClient cache, or
+  // cache.db `calendar_search_items`) for any Calendar 404 PATCH items so "Save as new"
+  // merges the offline delta onto the original event's `start` and `calendar_id`.
+  useEffect(() => {
+    if (!visible || !calendar404IdsKey) {
+      return;
+    }
+    const targetIdSet = new Set(
+      calendar404IdsKey
+        .split('|')
+        .map((entry) => entry.slice(0, entry.indexOf(':')))
+        .filter(Boolean),
+    );
+    const targetRecords = issuesRef.current.filter((item) => targetIdSet.has(item.id));
+    if (targetRecords.length === 0) {
+      return;
+    }
+
+    let cancelled = false;
+    void (async () => {
+      const next: Record<string, CachedCalendarEventSnapshot | null> = {};
+      await Promise.all(
+        targetRecords.map(async (record) => {
+          let resolved: CachedCalendarEventSnapshot | null = null;
+          if (resolveCalendarEventForSaveAsNew) {
+            try {
+              resolved = await resolveCalendarEventForSaveAsNew(record);
+            } catch {
+              resolved = null;
+            }
+          }
+          if (!resolved) {
+            resolved = lookupCachedCalendarEventInQueryClient(queryClient, record);
+          }
+          if (!resolved) {
+            resolved = await lookupCachedCalendarEventInCacheDb(cacheStore, record);
+          }
+          next[record.id] = resolved;
+        }),
+      );
+      if (!cancelled) {
+        setLoadedCalendarEvents(next);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [visible, calendar404IdsKey, resolveCalendarEventForSaveAsNew, queryClient, cacheStore]);
 
   const conflictsByPendingId = useMemo(
     () => ({
@@ -630,20 +976,43 @@ export function SyncIssuesSheet({
     [],
   );
 
+  const invalidateDomainQueries = useCallback(
+    (entityType: string) => {
+      if (!queryClient) {
+        return;
+      }
+      if (entityType === 'task') {
+        void queryClient.invalidateQueries({ queryKey: ['tasks'] });
+      } else if (entityType === 'calendar_event' || entityType === 'calendar') {
+        void queryClient.invalidateQueries({ queryKey: ['calendar'] });
+      }
+    },
+    [queryClient],
+  );
+
   const handleDiscard = useCallback(
     (record: PendingChangeRecord) => {
       if (!engine || busyIds[record.id]) {
         return;
       }
+      setConfirmDiscardIds((prev) => {
+        if (!prev[record.id]) {
+          return prev;
+        }
+        const next = { ...prev };
+        delete next[record.id];
+        return next;
+      });
       void runItemAction(record.id, 'discard', async () => {
         if (record.entityType === 'task' && stagingStore) {
           await resolveTaskSyncIssueDiscard(engine, stagingStore, record.id);
         } else {
           await engine.discardItem(record.id);
         }
+        invalidateDomainQueries(record.entityType);
       });
     },
-    [busyIds, engine, runItemAction, stagingStore],
+    [busyIds, engine, invalidateDomainQueries, runItemAction, stagingStore],
   );
 
   const handleSaveAsNewTask = useCallback(
@@ -660,6 +1029,7 @@ export function SyncIssuesSheet({
           throw new Error('Could not build a new task from this offline edit.');
         }
         await resolveTaskSyncIssueSaveAsNew(engine, stagingStore, record.id, input);
+        invalidateDomainQueries('task');
       });
     },
     [
@@ -667,6 +1037,7 @@ export function SyncIssuesSheet({
       busyIds,
       conflictsByPendingId,
       engine,
+      invalidateDomainQueries,
       runItemAction,
       stagingStore,
     ],
@@ -678,14 +1049,24 @@ export function SyncIssuesSheet({
         return;
       }
       void runItemAction(record.id, 'save_as_new', async () => {
+        const cachedEvent =
+          loadedCalendarEvents[record.id] ??
+          lookupCachedCalendarEventInQueryClient(queryClient, record);
         const input =
-          buildSaveAsNewCalendarEventInput?.(record) ??
-          buildDefaultSaveAsNewCalendarEventInput(record, defaultCalendarId);
-        if (!input) {
-          throw new Error('Choose a calendar or discard this offline event edit.');
+          buildSaveAsNewCalendarEventInput?.(record, cachedEvent) ??
+          buildDefaultSaveAsNewCalendarEventInput(record, {
+            cachedEvent,
+            fallbackCalendarId: defaultCalendarId,
+          });
+        if (!input || !input.event.calendar_id?.trim() || !input.event.start?.trim()) {
+          throw new Error(
+            'Original event timing and calendar are unavailable on this device. Discard this edit and recreate the event in Calendar.',
+          );
         }
+        // Enqueue the replacement create durably FIRST; discard the 404 edit ONLY after create succeeds.
         await enqueueCalendarEventCreate(engine, stagingStore, input);
         await engine.discardItem(record.id);
+        invalidateDomainQueries('calendar');
       });
     },
     [
@@ -693,6 +1074,9 @@ export function SyncIssuesSheet({
       busyIds,
       defaultCalendarId,
       engine,
+      invalidateDomainQueries,
+      loadedCalendarEvents,
+      queryClient,
       runItemAction,
       stagingStore,
     ],
@@ -709,10 +1093,18 @@ export function SyncIssuesSheet({
           stagingStore,
           record.id,
         );
+        invalidateDomainQueries('task');
         onTaskDescriptionReloaded?.(result);
       });
     },
-    [busyIds, engine, onTaskDescriptionReloaded, runItemAction, stagingStore],
+    [
+      busyIds,
+      engine,
+      invalidateDomainQueries,
+      onTaskDescriptionReloaded,
+      runItemAction,
+      stagingStore,
+    ],
   );
 
   const handleOverwriteDescription = useCallback(
@@ -722,9 +1114,10 @@ export function SyncIssuesSheet({
       }
       void runItemAction(record.id, 'overwrite', async () => {
         await resolveTaskDescriptionConflictOverwrite(engine, stagingStore, record.id);
+        invalidateDomainQueries('task');
       });
     },
-    [busyIds, engine, runItemAction, stagingStore],
+    [busyIds, engine, invalidateDomainQueries, runItemAction, stagingStore],
   );
 
   const handleCopyUnsavedDescription = useCallback(
@@ -759,9 +1152,10 @@ export function SyncIssuesSheet({
       }
       void runItemAction(record.id, 'complete_anyway', async () => {
         await resolveTaskRecurringCompletionForceComplete(engine, record.id);
+        invalidateDomainQueries('task');
       });
     },
-    [busyIds, engine, runItemAction],
+    [busyIds, engine, invalidateDomainQueries, runItemAction],
   );
 
   const handleSendCalendarUpdates = useCallback(
@@ -771,9 +1165,10 @@ export function SyncIssuesSheet({
       }
       void runItemAction(record.id, 'send_updates', async () => {
         await confirmForegroundAttendeeNotification(engine, record.id, () => appState);
+        invalidateDomainQueries('calendar');
       });
     },
-    [appState, busyIds, engine, runItemAction],
+    [appState, busyIds, engine, invalidateDomainQueries, runItemAction],
   );
 
   const handleSaveCalendarWithoutEmailing = useCallback(
@@ -783,9 +1178,10 @@ export function SyncIssuesSheet({
       }
       void runItemAction(record.id, 'save_silent', async () => {
         await confirmSaveWithoutNotifyingAttendees(engine, record.id);
+        invalidateDomainQueries('calendar');
       });
     },
-    [busyIds, engine, runItemAction],
+    [busyIds, engine, invalidateDomainQueries, runItemAction],
   );
 
   const handleRetryItem = useCallback(
@@ -795,9 +1191,10 @@ export function SyncIssuesSheet({
       }
       void runItemAction(record.id, 'retry', async () => {
         await engine.retryItem(record.id);
+        invalidateDomainQueries(record.entityType);
       });
     },
-    [busyIds, engine, runItemAction],
+    [busyIds, engine, invalidateDomainQueries, runItemAction],
   );
 
   if (!visible) {
@@ -847,12 +1244,27 @@ export function SyncIssuesSheet({
         : '');
     const serverDescriptionPreview = conflict?.serverDescription ?? null;
     const canOverwrite = Boolean(conflict?.serverEtag?.trim());
-    const canSaveCalendarAsNew =
-      kind === 'calendar_404_not_found' &&
-      Boolean(
-        buildSaveAsNewCalendarEventInput?.(record) ??
-          buildDefaultSaveAsNewCalendarEventInput(record, defaultCalendarId),
-      );
+    const cachedCalendarEvent =
+      kind === 'calendar_404_not_found'
+        ? (loadedCalendarEvents[record.id] ??
+          lookupCachedCalendarEventInQueryClient(queryClient, record))
+        : null;
+    const calendarSaveAsNewCandidate =
+      kind === 'calendar_404_not_found'
+        ? (buildSaveAsNewCalendarEventInput?.(record, cachedCalendarEvent) ??
+          buildDefaultSaveAsNewCalendarEventInput(record, {
+            cachedEvent: cachedCalendarEvent,
+            fallbackCalendarId: defaultCalendarId,
+          }))
+        : null;
+    const canSaveCalendarAsNew = Boolean(
+      calendarSaveAsNewCandidate &&
+        calendarSaveAsNewCandidate.event.calendar_id?.trim() &&
+        calendarSaveAsNewCandidate.event.start?.trim(),
+    );
+    const isSnoozeExpired = isSnoozeTimePassedRecord(record);
+    const needsDiscardConfirm = requiresDiscardConfirmation(record, kind);
+    const isConfirmingDiscard = Boolean(confirmDiscardIds[record.id]);
 
     return (
       <View
@@ -902,7 +1314,7 @@ export function SyncIssuesSheet({
             This calendar event was deleted on the server while you were offline.
             {canSaveCalendarAsNew
               ? ' Save your edits as a new event, or discard them.'
-              : ' Discard this offline edit to clear the queue.'}
+              : ' Original event timing isn’t cached on this device. Discard this offline edit and recreate the event in Calendar.'}
           </Text>
         ) : kind === 'task_description_conflict' ? (
           <View style={[styles.conflictCompareWrap, { gap: spacing.sm }]}>
@@ -975,6 +1387,10 @@ export function SyncIssuesSheet({
         ) : kind === 'capability_required' ? (
           <Text style={[typography.caption, { color: colors.textSecondary }]}>
             {resolveCapabilityNotice(record)}
+          </Text>
+        ) : isSnoozeExpired ? (
+          <Text style={[typography.caption, { color: colors.textSecondary }]}>
+            Snooze time already passed — discard here and re-snooze from Mail.
           </Text>
         ) : (
           <Text style={[typography.caption, { color: colors.textSecondary }]}>
@@ -1312,7 +1728,7 @@ export function SyncIssuesSheet({
             </>
           ) : (
             <>
-              {kind !== 'generic_conflict' ? (
+              {kind !== 'generic_conflict' && !isSnoozeExpired ? (
                 <Pressable
                   testID={`sync-issue-retry-${record.id}`}
                   onPress={() => handleRetryItem(record)}
@@ -1337,28 +1753,85 @@ export function SyncIssuesSheet({
                 </Pressable>
               ) : null}
 
-              <Pressable
-                testID={`sync-issue-discard-${record.id}`}
-                onPress={() => handleDiscard(record)}
-                disabled={isBusy || !engine}
-                accessibilityRole="button"
-                accessibilityLabel={`Discard ${title}`}
-                style={({ pressed }) => [
-                  styles.actionBtn,
-                  styles.outlineBtn,
-                  {
-                    borderRadius: buttonRadius,
-                    borderColor: colors.borderHairline,
-                    backgroundColor: pressed ? colors.bgHover : colors.bgElevated,
-                    opacity: isBusy || !engine ? 0.6 : 1,
-                  },
-                ]}
-              >
-                <Trash2 size={14} color={colors.statusErr} strokeWidth={2} />
-                <Text style={[typography.caption, styles.btnTextStrong, { color: colors.statusErr }]}>
-                  Discard
-                </Text>
-              </Pressable>
+              {needsDiscardConfirm && isConfirmingDiscard ? (
+                <>
+                  <Pressable
+                    testID={`sync-issue-confirm-discard-${record.id}`}
+                    onPress={() => handleDiscard(record)}
+                    disabled={isBusy || !engine}
+                    accessibilityRole="button"
+                    accessibilityLabel={`Confirm discard ${title}`}
+                    style={({ pressed }) => [
+                      styles.actionBtn,
+                      {
+                        borderRadius: buttonRadius,
+                        backgroundColor: pressed ? colors.bgHover : colors.statusErr,
+                        opacity: isBusy || !engine ? 0.6 : 1,
+                      },
+                    ]}
+                  >
+                    <Trash2 size={14} color={colors.accentFg} strokeWidth={2} />
+                    <Text style={[typography.caption, styles.btnTextStrong, { color: colors.accentFg }]}>
+                      Confirm discard
+                    </Text>
+                  </Pressable>
+                  <Pressable
+                    testID={`sync-issue-cancel-discard-${record.id}`}
+                    onPress={() =>
+                      setConfirmDiscardIds((prev) => {
+                        const next = { ...prev };
+                        delete next[record.id];
+                        return next;
+                      })
+                    }
+                    disabled={isBusy}
+                    accessibilityRole="button"
+                    accessibilityLabel={`Cancel discard ${title}`}
+                    style={({ pressed }) => [
+                      styles.actionBtn,
+                      styles.outlineBtn,
+                      {
+                        borderRadius: buttonRadius,
+                        borderColor: colors.borderHairline,
+                        backgroundColor: pressed ? colors.bgHover : colors.bgElevated,
+                      },
+                    ]}
+                  >
+                    <Text style={[typography.caption, styles.btnTextStrong, { color: colors.textSecondary }]}>
+                      Cancel
+                    </Text>
+                  </Pressable>
+                </>
+              ) : (
+                <Pressable
+                  testID={`sync-issue-discard-${record.id}`}
+                  onPress={() => {
+                    if (needsDiscardConfirm) {
+                      setConfirmDiscardIds((prev) => ({ ...prev, [record.id]: true }));
+                    } else {
+                      handleDiscard(record);
+                    }
+                  }}
+                  disabled={isBusy || !engine}
+                  accessibilityRole="button"
+                  accessibilityLabel={`Discard ${title}`}
+                  style={({ pressed }) => [
+                    styles.actionBtn,
+                    styles.outlineBtn,
+                    {
+                      borderRadius: buttonRadius,
+                      borderColor: colors.borderHairline,
+                      backgroundColor: pressed ? colors.bgHover : colors.bgElevated,
+                      opacity: isBusy || !engine ? 0.6 : 1,
+                    },
+                  ]}
+                >
+                  <Trash2 size={14} color={colors.statusErr} strokeWidth={2} />
+                  <Text style={[typography.caption, styles.btnTextStrong, { color: colors.statusErr }]}>
+                    Discard
+                  </Text>
+                </Pressable>
+              )}
             </>
           )}
         </View>
@@ -1481,45 +1954,54 @@ export function SyncIssuesSheet({
   );
 
   if (isPhone) {
+    const phoneNode = (
+      <View
+        testID={testID}
+        accessibilityViewIsModal
+        style={styles.phoneBackdropWrap}
+      >
+        <Pressable
+          testID="sync-issues-backdrop"
+          onPress={onClose}
+          accessibilityRole="button"
+          accessibilityLabel="Close Sync issues"
+          style={[StyleSheet.absoluteFill, { backgroundColor: colors.overlayScrim }]}
+        />
+        <View
+          testID="sync-issues-phone-sheet"
+          style={[
+            styles.phoneSheet,
+            {
+              backgroundColor: colors.bgCanvas,
+              borderTopColor: colors.borderHairline,
+              borderTopLeftRadius: radii.xl,
+              borderTopRightRadius: radii.xl,
+              borderBottomLeftRadius: 0,
+              borderBottomRightRadius: 0,
+              marginTop: insets.top + spacing.lg,
+              paddingLeft: insets.left,
+              paddingRight: insets.right,
+            },
+          ]}
+        >
+          {sheetBody}
+        </View>
+      </View>
+    );
+
+    if (embedded) {
+      return phoneNode;
+    }
+
     return (
       <Modal
         visible
         transparent
         animationType="fade"
+        supportedOrientations={MODAL_SUPPORTED_ORIENTATIONS}
         onRequestClose={onClose}
       >
-        <View
-          testID={testID}
-          accessibilityViewIsModal
-          style={styles.phoneBackdropWrap}
-        >
-          <Pressable
-            testID="sync-issues-backdrop"
-            onPress={onClose}
-            accessibilityRole="button"
-            accessibilityLabel="Close Sync issues"
-            style={[StyleSheet.absoluteFill, { backgroundColor: colors.overlayScrim }]}
-          />
-          <View
-            testID="sync-issues-phone-sheet"
-            style={[
-              styles.phoneSheet,
-              {
-                backgroundColor: colors.bgCanvas,
-                borderTopColor: colors.borderHairline,
-                borderTopLeftRadius: radii.xl,
-                borderTopRightRadius: radii.xl,
-                borderBottomLeftRadius: 0,
-                borderBottomRightRadius: 0,
-                marginTop: insets.top + spacing.lg,
-                paddingLeft: insets.left,
-                paddingRight: insets.right,
-              },
-            ]}
-          >
-            {sheetBody}
-          </View>
-        </View>
+        {phoneNode}
       </Modal>
     );
   }
@@ -1531,40 +2013,49 @@ export function SyncIssuesSheet({
     radii,
   );
 
+  const tabletNode = (
+    <View
+      testID={testID}
+      accessibilityViewIsModal
+      style={[
+        styles.tabletBackdropWrap,
+        {
+          paddingTop: Math.max(insets.top, spacing.lg),
+          paddingBottom: Math.max(insets.bottom, spacing.lg),
+          paddingLeft: Math.max(insets.left, spacing.lg),
+          paddingRight: Math.max(insets.right, spacing.lg),
+        },
+      ]}
+    >
+      <Pressable
+        testID="sync-issues-backdrop"
+        onPress={onClose}
+        accessibilityRole="button"
+        accessibilityLabel="Close Sync issues"
+        style={[StyleSheet.absoluteFill, { backgroundColor: colors.overlayScrim }]}
+      />
+      <View
+        testID="sync-issues-tablet-sheet"
+        style={[styles.tabletSheet, tabletSurfaceStyle]}
+      >
+        {sheetBody}
+      </View>
+    </View>
+  );
+
+  if (embedded) {
+    return tabletNode;
+  }
+
   return (
     <Modal
       visible
       transparent
       animationType="fade"
+      supportedOrientations={MODAL_SUPPORTED_ORIENTATIONS}
       onRequestClose={onClose}
     >
-      <View
-        testID={testID}
-        accessibilityViewIsModal
-        style={[
-          styles.tabletBackdropWrap,
-          {
-            paddingTop: Math.max(insets.top, spacing.lg),
-            paddingBottom: Math.max(insets.bottom, spacing.lg),
-            paddingLeft: Math.max(insets.left, spacing.lg),
-            paddingRight: Math.max(insets.right, spacing.lg),
-          },
-        ]}
-      >
-        <Pressable
-          testID="sync-issues-backdrop"
-          onPress={onClose}
-          accessibilityRole="button"
-          accessibilityLabel="Close Sync issues"
-          style={[StyleSheet.absoluteFill, { backgroundColor: colors.overlayScrim }]}
-        />
-        <View
-          testID="sync-issues-tablet-sheet"
-          style={[styles.tabletSheet, tabletSurfaceStyle]}
-        >
-          {sheetBody}
-        </View>
-      </View>
+      {tabletNode}
     </Modal>
   );
 }

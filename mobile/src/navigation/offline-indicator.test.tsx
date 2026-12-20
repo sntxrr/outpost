@@ -263,11 +263,12 @@ describe('OfflineIndicator', () => {
       </SafeAreaProvider>,
     );
 
+    expect(screen.queryByTestId('shell-offline-indicator-slot')).toBeNull();
     expect(screen.queryByTestId('offline-indicator')).toBeNull();
     expect(screen.queryByTestId('sync-issues-banner')).toBeNull();
   });
 
-  it('surfaces Sync issues banner -> SyncIssuesSheet and reconnect "Send updated invitations?" prompt right from AppShell via MobileRuntimeProvider', async () => {
+  it('returns null when online & healthy (no double hairline), wakes up reactively on sync issues, swaps modals cleanly on Review, and re-prompts after returning from background', async () => {
     const tempDir = await mkdtemp(path.join(tmpdir(), 'outpost-offline-indicator-'));
     const { clock } = createManualClock();
     const durableStore = await openDurableDatabase({
@@ -315,27 +316,11 @@ describe('OfflineIndicator', () => {
     await engine.start();
 
     try {
-      // Queue one 404 Task edit + one held Calendar attendee-notifying edit.
-      const failedTask = await enqueueTaskScalarPatch(engine, stagingStore, {
-        serverTaskId: 'tsk_gone',
-        ifMatch: '"etag-1"',
-        displayLabel: 'Update "Deleted task"',
-        patch: { title: 'Deleted task' },
+      const renderOffline = createOfflineIndicatorRenderer({
+        onRetry: jest.fn(),
+        queueEngine: engine,
+        stagingStore,
       });
-      const heldCalendar = await enqueueCalendarEventPatch(engine, stagingStore, {
-        serverEventId: 'evt_guests',
-        ifMatch: '"etag-1"',
-        isRecurring: false,
-        hasExternalAttendees: true,
-        notifyAttendees: true,
-        isSyncedCalendar: false,
-        displayLabel: 'Board call',
-        patch: { summary: 'Board call (moved)' },
-      });
-      await engine.flush();
-      const requestCountBeforeReconnect = requests.length;
-
-      const renderOffline = createOfflineIndicatorRenderer({ onRetry: jest.fn() });
       const mobileRuntime = makeMobileRuntime({
         queueEngine: engine,
         wave2StagingStore: stagingStore,
@@ -352,8 +337,59 @@ describe('OfflineIndicator', () => {
         },
       };
 
-      // 1. While offline: shows offline banner + sync issues banner, does NOT auto-open Send updated invitations? prompt.
+      // 0. Online + healthy (0 sync issues) -> omits shell-offline-indicator-slot completely (hasTopBanner = false)!
       const view = await render(
+        <SafeAreaProvider initialMetrics={initialMetrics}>
+          <RootProviders
+            reachability={{
+              status: 'online',
+              lastReachableAt: '2026-12-19T00:00:00Z',
+              reason: null,
+            }}
+            foregroundLifecycleSource={foregroundSource}
+            renderOfflineIndicator={renderOffline}
+          >
+            <MobileRuntimeProvider value={mobileRuntime}>
+              <AppShell activeRoute="calendar" onNavigate={jest.fn()}>
+                <Text testID="body">Calendar</Text>
+              </AppShell>
+            </MobileRuntimeProvider>
+          </RootProviders>
+        </SafeAreaProvider>,
+      );
+
+      expect(screen.queryByTestId('shell-offline-indicator-slot')).toBeNull();
+      expect(screen.queryByTestId('offline-indicator')).toBeNull();
+      expect(screen.queryByTestId('sync-issues-banner')).toBeNull();
+
+      // 1. Go offline and queue one 404 Task edit + one held Calendar attendee-notifying edit.
+      let failedTaskId = '';
+      let heldCalendarId = '';
+      await act(async () => {
+        const failedTask = await enqueueTaskScalarPatch(engine, stagingStore, {
+          serverTaskId: 'tsk_gone',
+          ifMatch: '"etag-1"',
+          displayLabel: 'Update "Deleted task"',
+          patch: { title: 'Deleted task' },
+        });
+        const heldCalendar = await enqueueCalendarEventPatch(engine, stagingStore, {
+          serverEventId: 'evt_guests',
+          ifMatch: '"etag-1"',
+          isRecurring: false,
+          hasExternalAttendees: true,
+          notifyAttendees: true,
+          isSyncedCalendar: false,
+          displayLabel: 'Board call',
+          patch: { summary: 'Board call (moved)' },
+        });
+        failedTaskId = failedTask.id;
+        heldCalendarId = heldCalendar.id;
+        await engine.flush();
+      });
+      const requestCountBeforeReconnect = requests.length;
+
+      // While offline: shows offline banner + sync issues banner, does NOT auto-open Send updated invitations? prompt.
+      await view.rerender(
         <SafeAreaProvider initialMetrics={initialMetrics}>
           <RootProviders
             reachability={{
@@ -402,30 +438,52 @@ describe('OfflineIndicator', () => {
       expect(screen.getByTestId('sync-issues-banner')).toBeTruthy();
       expect(screen.getByText('Send updated invitations?')).toBeTruthy();
 
-      // Tapping Review dismisses the auto-prompt and opens SyncIssuesSheet with BOTH issues visible!
+      // 3. Tapping Review swaps cleanly to SyncIssuesSheet inside the shared Modal with BOTH issues visible!
       await fireEvent.press(screen.getByTestId('calendar-confirm-review'));
       expect(screen.queryByText('Send updated invitations?')).toBeNull();
       expect(screen.getByTestId('sync-issues-sheet')).toBeTruthy();
-      expect(screen.getByTestId(`sync-issue-save-as-new-${failedTask.id}`)).toBeTruthy();
-      expect(screen.getByTestId(`sync-issue-send-updates-${heldCalendar.id}`)).toBeTruthy();
+      expect(screen.getByTestId(`sync-issue-save-as-new-${failedTaskId}`)).toBeTruthy();
+      expect(screen.getByTestId(`sync-issue-send-updates-${heldCalendarId}`)).toBeTruthy();
 
-      // Discard both items cleanly from SyncIssuesSheet -> no extra network invites sent!
-      await fireEvent.press(screen.getByTestId(`sync-issue-discard-${heldCalendar.id}`));
-      await fireEvent.press(screen.getByTestId(`sync-issue-discard-${failedTask.id}`));
+      // 4. Close SyncIssuesSheet -> does not re-loop prompt immediately while staying foregrounded.
+      await fireEvent.press(screen.getByTestId('sync-issues-close'));
+      expect(screen.queryByTestId('sync-issues-sheet')).toBeNull();
+      expect(screen.queryByText('Send updated invitations?')).toBeNull();
+
+      // 5. N2: Backgrounding and returning to foreground clears dismissedPromptIds so unresolved held invite re-prompts!
+      await act(async () => {
+        appState = 'background';
+        foregroundState = 'background';
+        for (const listener of foregroundListeners) {
+          listener('background');
+        }
+      });
+      expect(screen.queryByText('Send updated invitations?')).toBeNull();
+
+      await act(async () => {
+        appState = 'foreground';
+        foregroundState = 'foreground';
+        for (const listener of foregroundListeners) {
+          listener('foreground');
+        }
+      });
+      expect(screen.getByText('Send updated invitations?')).toBeTruthy();
+
+      // 6. Open SyncIssuesSheet via Review and discard both items -> zero invite emails sent & slot disappears completely!
+      await fireEvent.press(screen.getByTestId('calendar-confirm-review'));
+      await fireEvent.press(screen.getByTestId(`sync-issue-discard-${heldCalendarId}`));
+      await fireEvent.press(screen.getByTestId(`sync-issue-discard-${failedTaskId}`));
       await waitFor(() => {
         expect(engine.getSnapshot().counts.stuck).toBe(0);
       });
       expect(requests.length).toBe(requestCountBeforeReconnect);
-
-      // Close sheet -> banner disappears cleanly now that all issues are resolved.
-      await fireEvent.press(screen.getByTestId('sync-issues-done'));
-      expect(screen.queryByTestId('sync-issues-sheet')).toBeNull();
       expect(screen.queryByTestId('sync-issues-banner')).toBeNull();
+      expect(screen.queryByTestId('shell-offline-indicator-slot')).toBeNull();
 
-      // Verify backgrounded app never auto-opens the prompt.
-      appState = 'background';
-      foregroundState = 'background';
+      // 7. Backgrounded app with a newly held Calendar edit wakes banner reactively but NEVER auto-opens prompt.
       await act(async () => {
+        appState = 'background';
+        foregroundState = 'background';
         for (const listener of foregroundListeners) {
           listener('background');
         }

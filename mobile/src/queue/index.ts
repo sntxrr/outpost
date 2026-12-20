@@ -213,7 +213,12 @@ export type {
   RetryPendingItemOverrides,
 } from './types';
 export type { PendingCalendarConfirmPromptProps } from './PendingCalendarConfirmPrompt';
-export type { SyncIssueKind, SyncIssuesSheetProps } from './SyncIssuesSheet';
+export type {
+  BuildSaveAsNewCalendarEventOptions,
+  CachedCalendarEventSnapshot,
+  SyncIssueKind,
+  SyncIssuesSheetProps,
+} from './SyncIssuesSheet';
 export {
   WAITING_MAIL_REMINDER_CHANNEL_ID,
   WAITING_MAIL_REMINDER_DELAY_MS,
