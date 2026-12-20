@@ -88,11 +88,12 @@ import {
 import {
   buildSenderPhotoBatchKey,
   EmailThreadView,
+  EMPTY_SENDER_PHOTOS,
   formatEmailTimestamp,
+  getSenderPhotoEntry,
   lookupSenderPhotosForTargets,
   resolveRowAvatar,
   senderPhotoEmailKey,
-  type SenderPhoto,
   type SenderPhotoTarget,
 } from '../email';
 import {
@@ -152,6 +153,7 @@ import {
   type MailFilterState,
   type MailRemoteSearchResult,
   type SearchCalendarResource,
+  type SearchSenderPhotosRecord,
   type SearchTaskStageResource,
   type SearchUserPreferences,
   type TasksFilterState,
@@ -198,7 +200,7 @@ const EMPTY_CALENDAR_HITS: readonly UnifiedCalendarResultItem[] = [];
 const EMPTY_TASK_HITS: readonly UnifiedTaskResultItem[] = [];
 const EMPTY_RECENT_SEARCHES: readonly RecentSearchRecord[] = [];
 const EMPTY_RECENT_OPENED: readonly RecentOpenedItemRecord[] = [];
-const EMPTY_PHOTO_MAP: ReadonlyMap<string, SenderPhoto> = new Map();
+const EMPTY_PHOTO_RECORD: SearchSenderPhotosRecord = EMPTY_SENDER_PHOTOS;
 
 type SelectedSearchItem =
   | {
@@ -328,17 +330,17 @@ function metadataStringArray(
   return val.filter((entry): entry is string => typeof entry === 'string');
 }
 
-function resolveContactPhotoFromMap(
+function resolveContactPhotoFromRecord(
   emails: readonly string[],
   contactId: string,
-  photos: ReadonlyMap<string, SenderPhoto>,
+  photos: SearchSenderPhotosRecord,
 ): string | null {
-  if (photos.size === 0 || emails.length === 0) {
+  if (emails.length === 0) {
     return null;
   }
   let fallbackUrl: string | null = null;
   for (const email of emails) {
-    const match = photos.get(senderPhotoEmailKey(email));
+    const match = getSenderPhotoEntry(photos, senderPhotoEmailKey(email));
     if (match?.source === 'contact' && match.photo_url) {
       if (match.contact_id && match.contact_id === contactId) {
         return match.photo_url;
@@ -1197,7 +1199,7 @@ export function UnifiedSearchScreen({
     [senderPhotoTargets],
   );
 
-  const senderPhotosQuery = useQuery({
+  const senderPhotosQuery = useQuery<SearchSenderPhotosRecord>({
     queryKey: SEARCH_QUERY_KEYS.senderPhotos(senderPhotoBatchKey),
     enabled: !isOffline && Boolean(apiClient) && senderPhotoBatchKey.length > 0,
     staleTime: 30_000,
@@ -1205,7 +1207,7 @@ export function UnifiedSearchScreen({
     queryFn: ({ signal }) =>
       lookupSenderPhotosForTargets(apiClient!, senderPhotoTargets, signal),
   });
-  const senderPhotosMap = senderPhotosQuery.data ?? EMPTY_PHOTO_MAP;
+  const senderPhotosRecord = senderPhotosQuery.data ?? EMPTY_PHOTO_RECORD;
 
   const mailNextCursor = activeExtraMail
     ? activeExtraMail.cursor
@@ -1522,10 +1524,10 @@ export function UnifiedSearchScreen({
 
   const handleOpenContactResult = useCallback(
     (item: UnifiedContactResultItem) => {
-      const contactPhotoUrl = resolveContactPhotoFromMap(
+      const contactPhotoUrl = resolveContactPhotoFromRecord(
         item.emails,
         item.contactId,
-        senderPhotosMap,
+        senderPhotosRecord,
       );
       const summary: ContactSummary = {
         id: item.contactId,
@@ -1576,7 +1578,7 @@ export function UnifiedSearchScreen({
         })();
       }
     },
-    [cacheStore, query, refreshRecentActivity, scope, senderPhotosMap],
+    [cacheStore, query, refreshRecentActivity, scope, senderPhotosRecord],
   );
 
   const handleOpenCalendarResult = useCallback(
@@ -1932,7 +1934,7 @@ export function UnifiedSearchScreen({
     const avatar = resolveRowAvatar({
       sender: { name: item.senderName, address: item.senderAddress },
       messageId: item.messageId,
-      photos: senderPhotosMap,
+      photos: senderPhotosRecord,
       instanceUrl: resolvedInstanceUrl,
       isDark,
     });
@@ -2045,10 +2047,10 @@ export function UnifiedSearchScreen({
       organization: item.organization,
       email: item.emails[0],
     });
-    const contactPhotoUrl = resolveContactPhotoFromMap(
+    const contactPhotoUrl = resolveContactPhotoFromRecord(
       item.emails,
       item.contactId,
-      senderPhotosMap,
+      senderPhotosRecord,
     );
     const secondaryParts = [
       item.organization,

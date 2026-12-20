@@ -2,12 +2,13 @@ import { newIdempotencyKey, type OutpostApiClient } from '@outpost/api-client';
 import * as Clipboard from 'expo-clipboard';
 import { Copy, Crown, Mail, UserPlus, X } from 'lucide-react-native';
 import React, { useCallback, useState } from 'react';
-import { Modal, Pressable, StyleSheet, Text, View } from 'react-native';
+import { Pressable, StyleSheet, Text, View } from 'react-native';
 
 import { openComposer } from '@/navigation';
 import {
   PersonAvatar,
-  shadowTokenToStyle,
+  SwipeDismissSheet,
+  useSwipeDismissSheet,
   type PersonAvatarPhotoSource,
 } from '@/surfaces';
 import { chromeMetrics as designChromeMetrics, useTheme } from '@/theme';
@@ -52,6 +53,41 @@ function splitDisplayName(rawName: string | undefined, email: string): {
   };
 }
 
+function PersonSheetCloseButton({
+  onFallbackClose,
+  borderRadius,
+  hoverColor,
+  iconColor,
+}: {
+  readonly onFallbackClose: () => void;
+  readonly borderRadius: number;
+  readonly hoverColor: string;
+  readonly iconColor: string;
+}) {
+  const sheet = useSwipeDismissSheet();
+  return (
+    <Pressable
+      testID="person-sheet-close"
+      onPress={() => {
+        if (sheet) {
+          sheet.dismiss();
+        } else {
+          onFallbackClose();
+        }
+      }}
+      accessibilityRole="button"
+      accessibilityLabel="Close"
+      style={({ pressed }) => [
+        styles.closeButton,
+        { borderRadius },
+        pressed && { backgroundColor: hoverColor },
+      ]}
+    >
+      <X size={18} color={iconColor} strokeWidth={1.85} />
+    </Pressable>
+  );
+}
+
 /**
  * Person action sheet opened when tapping any sender or recipient address in
  * the Email reader header or Message details panel:
@@ -79,7 +115,7 @@ export function PersonActionSheet({
   testID = 'person-action-sheet',
 }: PersonActionSheetProps) {
   const { theme } = useTheme();
-  const { colors, radii, shadows, spacing, typography } = theme;
+  const { colors, radii, spacing, typography } = theme;
   const [busyAction, setBusyAction] = useState<'contact' | 'vip' | null>(null);
   const [feedback, setFeedback] = useState<string | null>(null);
 
@@ -231,193 +267,151 @@ export function PersonActionSheet({
   const onlineActionsDisabled = isOffline || busyAction !== null;
 
   return (
-    <Modal
+    <SwipeDismissSheet
       visible={visible}
-      transparent
-      animationType="fade"
-      onRequestClose={handleClose}
+      onDismiss={handleClose}
+      testID={testID}
+      backdropAccessibilityLabel="Close person sheet"
+      tabletMaxWidth={380}
     >
-      <View testID={testID} style={styles.root}>
-        <Pressable
-          testID="person-sheet-backdrop"
-          onPress={handleClose}
-          accessibilityRole="button"
-          accessibilityLabel="Close person sheet"
-          style={[styles.backdrop, { backgroundColor: colors.overlayScrim }]}
-        />
-        <View
-          style={[
-            styles.sheet,
-            {
-              backgroundColor: colors.bgElevated,
-              borderColor: colors.borderHairline,
-              borderRadius: radii.lg,
-              padding: spacing.lg,
-            },
-            shadowTokenToStyle(shadows.shadowOverlay),
-          ]}
-        >
-          <View style={styles.headerRow}>
-            <PersonAvatar
-              testID="person-sheet-avatar"
-              imageTestID="person-sheet-avatar-image"
-              initialsTestID="person-sheet-avatar-initials"
-              name={person.name}
-              email={person.address}
-              photoUrl={photoUrl}
-              photoSource={photoSource}
-              instanceUrl={instanceUrl}
-              size={40}
-            />
-            <View style={styles.identityCol}>
-              <Text
-                numberOfLines={1}
-                style={[typography.bodyMedium, { color: colors.textPrimary }]}
-              >
-                {displayName}
-              </Text>
-              <Text
-                numberOfLines={1}
-                style={[typography.caption, { color: colors.textMuted }]}
-              >
-                {person.address}
-              </Text>
-            </View>
-            <Pressable
-              testID="person-sheet-close"
-              onPress={handleClose}
-              accessibilityRole="button"
-              accessibilityLabel="Close"
-              style={({ pressed }) => [
-                styles.closeButton,
-                { borderRadius: radii.sm },
-                pressed && { backgroundColor: colors.bgHover },
-              ]}
-            >
-              <X size={18} color={colors.textMuted} strokeWidth={1.85} />
-            </Pressable>
-          </View>
-
-          <View style={[styles.actionsList, { borderTopColor: colors.borderHairline }]}>
-            <Pressable
-              testID="person-sheet-email"
-              onPress={handleEmail}
-              accessibilityRole="button"
-              accessibilityLabel={`Email ${person.address}`}
-              style={({ pressed }) => [
-                styles.actionRow,
-                { borderRadius: radii.sm },
-                pressed && { backgroundColor: colors.bgHover },
-              ]}
-            >
-              <Mail size={18} color={colors.accentText} strokeWidth={1.85} />
-              <Text style={[typography.body, { color: colors.textPrimary }]}>Email</Text>
-            </Pressable>
-
-            <Pressable
-              testID="person-sheet-copy"
-              onPress={() => void handleCopy()}
-              accessibilityRole="button"
-              accessibilityLabel={`Copy ${person.address}`}
-              style={({ pressed }) => [
-                styles.actionRow,
-                { borderRadius: radii.sm },
-                pressed && { backgroundColor: colors.bgHover },
-              ]}
-            >
-              <Copy size={18} color={colors.textSecondary} strokeWidth={1.85} />
-              <Text style={[typography.body, { color: colors.textPrimary }]}>Copy address</Text>
-            </Pressable>
-
-            <Pressable
-              testID="person-sheet-add-contact"
-              disabled={onlineActionsDisabled}
-              onPress={() => void handleAddToContacts()}
-              accessibilityRole="button"
-              accessibilityState={{ disabled: onlineActionsDisabled }}
-              accessibilityLabel="Add to Contacts"
-              style={({ pressed }) => [
-                styles.actionRow,
-                { borderRadius: radii.sm, opacity: onlineActionsDisabled ? 0.45 : 1 },
-                pressed && !onlineActionsDisabled && { backgroundColor: colors.bgHover },
-              ]}
-            >
-              <UserPlus size={18} color={colors.textSecondary} strokeWidth={1.85} />
-              <View style={styles.actionTextCol}>
-                <Text style={[typography.body, { color: colors.textPrimary }]}>
-                  Add to Contacts
-                </Text>
-                {isOffline ? (
-                  <Text style={[typography.caption, { color: colors.textMuted }]}>
-                    Connect to add to Contacts
-                  </Text>
-                ) : null}
-              </View>
-            </Pressable>
-
-            <Pressable
-              testID="person-sheet-vip-toggle"
-              disabled={onlineActionsDisabled}
-              onPress={() => void handleToggleVip()}
-              accessibilityRole="button"
-              accessibilityState={{ disabled: onlineActionsDisabled }}
-              accessibilityLabel={isVip ? 'Remove from VIP' : 'Mark as VIP'}
-              style={({ pressed }) => [
-                styles.actionRow,
-                { borderRadius: radii.sm, opacity: onlineActionsDisabled ? 0.45 : 1 },
-                pressed && !onlineActionsDisabled && { backgroundColor: colors.bgHover },
-              ]}
-            >
-              <Crown
-                size={18}
-                color={isVip ? colors.statusWarn : colors.textSecondary}
-                strokeWidth={1.85}
-              />
-              <View style={styles.actionTextCol}>
-                <Text style={[typography.body, { color: colors.textPrimary }]}>
-                  {isVip ? 'Remove from VIP' : 'Mark as VIP'}
-                </Text>
-                {isOffline ? (
-                  <Text style={[typography.caption, { color: colors.textMuted }]}>
-                    Connect to update Mail VIP
-                  </Text>
-                ) : null}
-              </View>
-            </Pressable>
-          </View>
-
-          {feedback ? (
+      <View style={[styles.sheetBody, { paddingHorizontal: spacing.lg, paddingTop: spacing.xs }]}>
+        <View style={styles.headerRow}>
+          <PersonAvatar
+            testID="person-sheet-avatar"
+            imageTestID="person-sheet-avatar-image"
+            initialsTestID="person-sheet-avatar-initials"
+            name={person.name}
+            email={person.address}
+            photoUrl={photoUrl}
+            photoSource={photoSource}
+            instanceUrl={instanceUrl}
+            size={40}
+          />
+          <View style={styles.identityCol}>
             <Text
-              testID="person-sheet-feedback"
-              style={[typography.caption, styles.feedback, { color: colors.textSecondary }]}
+              numberOfLines={1}
+              style={[typography.bodyMedium, { color: colors.textPrimary }]}
             >
-              {feedback}
+              {displayName}
             </Text>
-          ) : null}
+            <Text
+              numberOfLines={1}
+              style={[typography.caption, { color: colors.textMuted }]}
+            >
+              {person.address}
+            </Text>
+          </View>
+          <PersonSheetCloseButton
+            onFallbackClose={handleClose}
+            borderRadius={radii.sm}
+            hoverColor={colors.bgHover}
+            iconColor={colors.textMuted}
+          />
         </View>
+
+        <View style={[styles.actionsList, { borderTopColor: colors.borderHairline }]}>
+          <Pressable
+            testID="person-sheet-email"
+            onPress={handleEmail}
+            accessibilityRole="button"
+            accessibilityLabel={`Email ${person.address}`}
+            style={({ pressed }) => [
+              styles.actionRow,
+              { borderRadius: radii.sm },
+              pressed && { backgroundColor: colors.bgHover },
+            ]}
+          >
+            <Mail size={18} color={colors.accentText} strokeWidth={1.85} />
+            <Text style={[typography.body, { color: colors.textPrimary }]}>Email</Text>
+          </Pressable>
+
+          <Pressable
+            testID="person-sheet-copy"
+            onPress={() => void handleCopy()}
+            accessibilityRole="button"
+            accessibilityLabel={`Copy ${person.address}`}
+            style={({ pressed }) => [
+              styles.actionRow,
+              { borderRadius: radii.sm },
+              pressed && { backgroundColor: colors.bgHover },
+            ]}
+          >
+            <Copy size={18} color={colors.textSecondary} strokeWidth={1.85} />
+            <Text style={[typography.body, { color: colors.textPrimary }]}>Copy address</Text>
+          </Pressable>
+
+          <Pressable
+            testID="person-sheet-add-contact"
+            disabled={onlineActionsDisabled}
+            onPress={() => void handleAddToContacts()}
+            accessibilityRole="button"
+            accessibilityState={{ disabled: onlineActionsDisabled }}
+            accessibilityLabel="Add to Contacts"
+            style={({ pressed }) => [
+              styles.actionRow,
+              { borderRadius: radii.sm, opacity: onlineActionsDisabled ? 0.45 : 1 },
+              pressed && !onlineActionsDisabled && { backgroundColor: colors.bgHover },
+            ]}
+          >
+            <UserPlus size={18} color={colors.textSecondary} strokeWidth={1.85} />
+            <View style={styles.actionTextCol}>
+              <Text style={[typography.body, { color: colors.textPrimary }]}>
+                Add to Contacts
+              </Text>
+              {isOffline ? (
+                <Text style={[typography.caption, { color: colors.textMuted }]}>
+                  Connect to add to Contacts
+                </Text>
+              ) : null}
+            </View>
+          </Pressable>
+
+          <Pressable
+            testID="person-sheet-vip-toggle"
+            disabled={onlineActionsDisabled}
+            onPress={() => void handleToggleVip()}
+            accessibilityRole="button"
+            accessibilityState={{ disabled: onlineActionsDisabled }}
+            accessibilityLabel={isVip ? 'Remove from VIP' : 'Mark as VIP'}
+            style={({ pressed }) => [
+              styles.actionRow,
+              { borderRadius: radii.sm, opacity: onlineActionsDisabled ? 0.45 : 1 },
+              pressed && !onlineActionsDisabled && { backgroundColor: colors.bgHover },
+            ]}
+          >
+            <Crown
+              size={18}
+              color={isVip ? colors.statusWarn : colors.textSecondary}
+              strokeWidth={1.85}
+            />
+            <View style={styles.actionTextCol}>
+              <Text style={[typography.body, { color: colors.textPrimary }]}>
+                {isVip ? 'Remove from VIP' : 'Mark as VIP'}
+              </Text>
+              {isOffline ? (
+                <Text style={[typography.caption, { color: colors.textMuted }]}>
+                  Connect to update Mail VIP
+                </Text>
+              ) : null}
+            </View>
+          </Pressable>
+        </View>
+
+        {feedback ? (
+          <Text
+            testID="person-sheet-feedback"
+            style={[typography.caption, styles.feedback, { color: colors.textSecondary }]}
+          >
+            {feedback}
+          </Text>
+        ) : null}
       </View>
-    </Modal>
+    </SwipeDismissSheet>
   );
 }
 
 const styles = StyleSheet.create({
-  root: {
-    flex: 1,
-    justifyContent: 'center',
-    alignItems: 'center',
-    padding: 20,
-  },
-  backdrop: {
-    position: 'absolute',
-    top: 0,
-    right: 0,
-    bottom: 0,
-    left: 0,
-  },
-  sheet: {
-    width: '100%',
-    maxWidth: 380,
-    borderWidth: 1,
+  sheetBody: {
     gap: 12,
   },
   headerRow: {

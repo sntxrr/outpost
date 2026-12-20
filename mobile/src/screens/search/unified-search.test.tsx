@@ -1269,6 +1269,17 @@ describe('Wave 2 Unified Search (#1127)', () => {
       // Contacts row 2 (no photo): deterministic initials fallback inside PersonAvatar
       expect(screen.getByTestId('unified-search-contact-avatar-initials-cnt_2')).toBeTruthy();
     });
+
+    // Cached search sender-photos query data must be a plain JSON-serializable record (never a JS Map).
+    const cachedPhotoQueries = qc.getQueriesData<Record<string, unknown>>({
+      queryKey: ['unified-search', 'sender-photos'],
+    });
+    expect(cachedPhotoQueries.length).toBeGreaterThan(0);
+    const cachedRecord = cachedPhotoQueries[0]?.[1];
+    expect(cachedRecord).toBeDefined();
+    expect(cachedRecord instanceof Map).toBe(false);
+    expect(JSON.parse(JSON.stringify(cachedRecord))).toEqual(cachedRecord);
+    expect(Object.keys(cachedRecord ?? {}).length).toBeGreaterThan(0);
   });
 
   it('queries cache.db v3 FTS5 offline across Email, Contacts, Calendar, and Tasks under "Offline: results from this device" including chip-only filter searches', async () => {

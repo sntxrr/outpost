@@ -16,9 +16,9 @@ import {
   X,
 } from 'lucide-react-native';
 import React, { useMemo, useState } from 'react';
-import { Modal, Pressable, StyleSheet, Text, View } from 'react-native';
+import { Pressable, StyleSheet, Text, View } from 'react-native';
 
-import { shadowTokenToStyle } from '@/surfaces';
+import { SwipeDismissSheet, SwipeDismissSheetScrollView } from '@/surfaces';
 import { useTheme } from '@/theme';
 
 import { availableActionsForRole, type MailTriageActionKind } from './mail-queries';
@@ -105,7 +105,7 @@ export function EmailBulkBar({
   onRemoveFromCurrentView,
 }: EmailBulkBarProps) {
   const { theme } = useTheme();
-  const { colors, radii, shadows, spacing, typography } = theme;
+  const { colors, radii, spacing, typography } = theme;
   const [overflowOpen, setOverflowOpen] = useState(false);
 
   const allowed = useMemo(() => availableActionsForRole(folderRole), [folderRole]);
@@ -252,178 +252,164 @@ export function EmailBulkBar({
         </Pressable>
       </View>
 
-      <Modal
+      <SwipeDismissSheet
         visible={overflowOpen}
-        transparent
-        animationType="fade"
-        onRequestClose={() => setOverflowOpen(false)}
+        onDismiss={() => setOverflowOpen(false)}
+        testID="email-bulk-overflow"
+        sheetTestID="email-bulk-overflow-menu"
+        backdropAccessibilityLabel="Close bulk actions"
+        tabletMaxWidth={360}
+        sheetStyle={styles.overflowSheet}
       >
-        <Pressable
-          testID="email-bulk-overflow-backdrop"
-          onPress={() => setOverflowOpen(false)}
-          style={[styles.modalBackdrop, { backgroundColor: colors.overlayScrim }]}
-        >
-          <View
-            testID="email-bulk-overflow-menu"
-            style={[
-              styles.overflowSheet,
-              {
-                backgroundColor: colors.bgElevated,
-                borderColor: colors.borderHairline,
-                borderRadius: radii.md,
-              },
-              shadowTokenToStyle(shadows.shadowOverlay),
-            ]}
-          >
-            {!primaryKinds.has(pinAction) ? (
-              <Pressable
-                testID={`email-bulk-overflow-${pinAction}`}
-                onPress={() => triggerOverflowAction(pinAction)}
-                accessibilityRole="button"
-                style={({ pressed }) => [
-                  styles.menuRow,
-                  pressed && { backgroundColor: colors.bgHover },
-                ]}
-              >
-                <Pin size={16} color={colors.textSecondary} strokeWidth={1.85} />
-                <Text style={[typography.body, { color: colors.textPrimary }]}>
-                  {allPinned ? 'Unpin' : 'Pin'}
-                </Text>
-              </Pressable>
-            ) : null}
+        <SwipeDismissSheetScrollView>
+          {!primaryKinds.has(pinAction) ? (
+            <Pressable
+              testID={`email-bulk-overflow-${pinAction}`}
+              onPress={() => triggerOverflowAction(pinAction)}
+              accessibilityRole="button"
+              style={({ pressed }) => [
+                styles.menuRow,
+                pressed && { backgroundColor: colors.bgHover },
+              ]}
+            >
+              <Pin size={16} color={colors.textSecondary} strokeWidth={1.85} />
+              <Text style={[typography.body, { color: colors.textPrimary }]}>
+                {allPinned ? 'Unpin' : 'Pin'}
+              </Text>
+            </Pressable>
+          ) : null}
 
-            {!primaryKinds.has(starAction) ? (
-              <Pressable
-                testID={`email-bulk-overflow-${starAction}`}
-                onPress={() => triggerOverflowAction(starAction)}
-                accessibilityRole="button"
-                style={({ pressed }) => [
-                  styles.menuRow,
-                  pressed && { backgroundColor: colors.bgHover },
-                ]}
-              >
-                <Star size={16} color={colors.textSecondary} strokeWidth={1.85} />
-                <Text style={[typography.body, { color: colors.textPrimary }]}>
-                  {allFlagged ? 'Unstar' : 'Star'}
-                </Text>
-              </Pressable>
-            ) : null}
+          {!primaryKinds.has(starAction) ? (
+            <Pressable
+              testID={`email-bulk-overflow-${starAction}`}
+              onPress={() => triggerOverflowAction(starAction)}
+              accessibilityRole="button"
+              style={({ pressed }) => [
+                styles.menuRow,
+                pressed && { backgroundColor: colors.bgHover },
+              ]}
+            >
+              <Star size={16} color={colors.textSecondary} strokeWidth={1.85} />
+              <Text style={[typography.body, { color: colors.textPrimary }]}>
+                {allFlagged ? 'Unstar' : 'Star'}
+              </Text>
+            </Pressable>
+          ) : null}
 
-            {allowed.has('snooze') && !primaryKinds.has('snooze') ? (
-              <Pressable
-                testID="email-bulk-overflow-snooze"
-                onPress={() => triggerOverflowAction('snooze')}
-                accessibilityRole="button"
-                style={({ pressed }) => [
-                  styles.menuRow,
-                  pressed && { backgroundColor: colors.bgHover },
-                ]}
-              >
-                <Clock size={16} color={colors.textSecondary} strokeWidth={1.85} />
-                <Text style={[typography.body, { color: colors.textPrimary }]}>
-                  Snooze…
-                </Text>
-              </Pressable>
-            ) : null}
+          {allowed.has('snooze') && !primaryKinds.has('snooze') ? (
+            <Pressable
+              testID="email-bulk-overflow-snooze"
+              onPress={() => triggerOverflowAction('snooze')}
+              accessibilityRole="button"
+              style={({ pressed }) => [
+                styles.menuRow,
+                pressed && { backgroundColor: colors.bgHover },
+              ]}
+            >
+              <Clock size={16} color={colors.textSecondary} strokeWidth={1.85} />
+              <Text style={[typography.body, { color: colors.textPrimary }]}>
+                Snooze…
+              </Text>
+            </Pressable>
+          ) : null}
 
-            {allowed.has('move') ? (
-              <Pressable
-                testID="email-bulk-overflow-move"
-                onPress={() => triggerOverflowAction('move')}
-                accessibilityRole="button"
-                style={({ pressed }) => [
-                  styles.menuRow,
-                  pressed && { backgroundColor: colors.bgHover },
-                ]}
-              >
-                <FolderInput size={16} color={colors.textSecondary} strokeWidth={1.85} />
-                <Text style={[typography.body, { color: colors.textPrimary }]}>
-                  Move to folder…
-                </Text>
-              </Pressable>
-            ) : null}
+          {allowed.has('move') ? (
+            <Pressable
+              testID="email-bulk-overflow-move"
+              onPress={() => triggerOverflowAction('move')}
+              accessibilityRole="button"
+              style={({ pressed }) => [
+                styles.menuRow,
+                pressed && { backgroundColor: colors.bgHover },
+              ]}
+            >
+              <FolderInput size={16} color={colors.textSecondary} strokeWidth={1.85} />
+              <Text style={[typography.body, { color: colors.textPrimary }]}>
+                Move to folder…
+              </Text>
+            </Pressable>
+          ) : null}
 
-            {canEditViews && onOpenViewsPicker ? (
-              <Pressable
-                testID="email-bulk-overflow-views"
-                onPress={() => {
-                  setOverflowOpen(false);
-                  onOpenViewsPicker();
-                }}
-                accessibilityRole="button"
-                style={({ pressed }) => [
-                  styles.menuRow,
-                  pressed && { backgroundColor: colors.bgHover },
-                ]}
-              >
-                <Layers size={16} color={colors.textSecondary} strokeWidth={1.85} />
-                <Text style={[typography.body, { color: colors.textPrimary }]}>
-                  Mail Views…
-                </Text>
-              </Pressable>
-            ) : null}
+          {canEditViews && onOpenViewsPicker ? (
+            <Pressable
+              testID="email-bulk-overflow-views"
+              onPress={() => {
+                setOverflowOpen(false);
+                onOpenViewsPicker();
+              }}
+              accessibilityRole="button"
+              style={({ pressed }) => [
+                styles.menuRow,
+                pressed && { backgroundColor: colors.bgHover },
+              ]}
+            >
+              <Layers size={16} color={colors.textSecondary} strokeWidth={1.85} />
+              <Text style={[typography.body, { color: colors.textPrimary }]}>
+                Mail Views…
+              </Text>
+            </Pressable>
+          ) : null}
 
-            {currentMailViewSupportsOverrides &&
-            currentMailViewName &&
-            onRemoveFromCurrentView ? (
-              <Pressable
-                testID="email-bulk-overflow-remove-view"
-                onPress={() => {
-                  setOverflowOpen(false);
-                  onRemoveFromCurrentView();
-                }}
-                accessibilityRole="button"
-                style={({ pressed }) => [
-                  styles.menuRow,
-                  pressed && { backgroundColor: colors.bgHover },
-                ]}
-              >
-                <Layers size={16} color={colors.statusWarn} strokeWidth={1.85} />
-                <Text style={[typography.body, { color: colors.textPrimary }]}>
-                  {`Remove from ${currentMailViewName}`}
-                </Text>
-              </Pressable>
-            ) : null}
+          {currentMailViewSupportsOverrides &&
+          currentMailViewName &&
+          onRemoveFromCurrentView ? (
+            <Pressable
+              testID="email-bulk-overflow-remove-view"
+              onPress={() => {
+                setOverflowOpen(false);
+                onRemoveFromCurrentView();
+              }}
+              accessibilityRole="button"
+              style={({ pressed }) => [
+                styles.menuRow,
+                pressed && { backgroundColor: colors.bgHover },
+              ]}
+            >
+              <Layers size={16} color={colors.statusWarn} strokeWidth={1.85} />
+              <Text style={[typography.body, { color: colors.textPrimary }]}>
+                {`Remove from ${currentMailViewName}`}
+              </Text>
+            </Pressable>
+          ) : null}
 
-            {allowed.has('spam') && !primaryKinds.has('spam') ? (
-              <Pressable
-                testID="email-bulk-overflow-spam"
-                onPress={() => triggerOverflowAction('spam')}
-                accessibilityRole="button"
-                style={({ pressed }) => [
-                  styles.menuRow,
-                  pressed && { backgroundColor: colors.bgHover },
-                ]}
-              >
-                <ShieldAlert size={16} color={colors.statusErr} strokeWidth={1.85} />
-                <Text style={[typography.body, { color: colors.statusErr }]}>
-                  Report spam
-                </Text>
-              </Pressable>
-            ) : null}
+          {allowed.has('spam') && !primaryKinds.has('spam') ? (
+            <Pressable
+              testID="email-bulk-overflow-spam"
+              onPress={() => triggerOverflowAction('spam')}
+              accessibilityRole="button"
+              style={({ pressed }) => [
+                styles.menuRow,
+                pressed && { backgroundColor: colors.bgHover },
+              ]}
+            >
+              <ShieldAlert size={16} color={colors.statusErr} strokeWidth={1.85} />
+              <Text style={[typography.body, { color: colors.statusErr }]}>
+                Report spam
+              </Text>
+            </Pressable>
+          ) : null}
 
-            {allowed.has('delete') && !primaryKinds.has('delete') ? (
-              <Pressable
-                testID="email-bulk-overflow-delete"
-                disabled={isOffline}
-                onPress={() => triggerOverflowAction('delete')}
-                accessibilityRole="button"
-                accessibilityState={{ disabled: isOffline }}
-                style={({ pressed }) => [
-                  styles.menuRow,
-                  { opacity: isOffline ? 0.45 : 1 },
-                  pressed && { backgroundColor: colors.bgHover },
-                ]}
-              >
-                <Trash2 size={16} color={colors.statusErr} strokeWidth={1.85} />
-                <Text style={[typography.body, { color: colors.statusErr }]}>
-                  {isOffline ? 'Delete forever (online only)' : 'Delete forever'}
-                </Text>
-              </Pressable>
-            ) : null}
-          </View>
-        </Pressable>
-      </Modal>
+          {allowed.has('delete') && !primaryKinds.has('delete') ? (
+            <Pressable
+              testID="email-bulk-overflow-delete"
+              disabled={isOffline}
+              onPress={() => triggerOverflowAction('delete')}
+              accessibilityRole="button"
+              accessibilityState={{ disabled: isOffline }}
+              style={({ pressed }) => [
+                styles.menuRow,
+                { opacity: isOffline ? 0.45 : 1 },
+                pressed && { backgroundColor: colors.bgHover },
+              ]}
+            >
+              <Trash2 size={16} color={colors.statusErr} strokeWidth={1.85} />
+              <Text style={[typography.body, { color: colors.statusErr }]}>
+                {isOffline ? 'Delete forever (online only)' : 'Delete forever'}
+              </Text>
+            </Pressable>
+          ) : null}
+        </SwipeDismissSheetScrollView>
+      </SwipeDismissSheet>
     </View>
   );
 }
@@ -468,18 +454,8 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
-  modalBackdrop: {
-    flex: 1,
-    justifyContent: 'center',
-    alignItems: 'center',
-    padding: 24,
-  },
   overflowSheet: {
-    width: '100%',
-    maxWidth: 320,
-    borderWidth: 1,
-    paddingVertical: 6,
-    overflow: 'hidden',
+    paddingTop: 4,
   },
   menuRow: {
     minHeight: 44,
