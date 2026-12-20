@@ -3,6 +3,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react-native';
 import React from 'react';
 import { Dimensions, Keyboard, StyleSheet } from 'react-native';
+import * as GestureHandler from 'react-native-gesture-handler';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 
 import {
@@ -524,7 +525,7 @@ describe('TagPicker — toggling ticked tags, canonical normalization & Create #
     );
   });
 
-  it('closes via backdrop or close button and resets search and warning state on reopen', async () => {
+  it('closes by swiping down or tapping the backdrop (no close button) and resets search and warning state on reopen', async () => {
     const onClose = jest.fn();
 
     const view = await renderWithTheme(
@@ -541,7 +542,27 @@ describe('TagPicker — toggling ticked tags, canonical normalization & Create #
     await fireEvent.changeText(screen.getByTestId('tag-picker-search'), '#123');
     expect(screen.getByTestId('tag-picker-invalid-hint')).toBeTruthy();
 
-    await fireEvent.press(screen.getByTestId('tag-picker-close'));
+    // Swipe-dismissible sheet: the redundant X button is gone.
+    expect(screen.queryByTestId('tag-picker-close')).toBeNull();
+    expect(screen.queryByLabelText('Close tag picker', { exact: true })).toBeTruthy();
+
+    // A deliberate swipe down on the sheet dismisses it.
+    const pan = (
+      GestureHandler as unknown as {
+        readonly __getMockGestureByTestId: (id: string) =>
+          | { readonly handlers: Record<string, (...args: unknown[]) => void> }
+          | undefined;
+      }
+    ).__getMockGestureByTestId('tag-picker-pan');
+    expect(pan).toBeDefined();
+    await act(async () => {
+      const move = (translationY: number) => ({ translationX: 0, translationY, velocityX: 0, velocityY: 0 });
+      pan?.handlers.onBegin?.(move(0));
+      pan?.handlers.onStart?.(move(0));
+      pan?.handlers.onUpdate?.(move(220));
+      pan?.handlers.onEnd?.(move(220), true);
+      pan?.handlers.onFinalize?.(move(220), true);
+    });
     expect(onClose).toHaveBeenCalledTimes(1);
 
     await fireEvent.press(screen.getByTestId('tag-picker-backdrop'));
@@ -631,6 +652,12 @@ describe('TagPicker & TagPillList — responsive framing and 3 Surface styles in
       expect(sheet).toBeTruthy();
       expect(screen.queryByTestId('tag-picker-popover')).toBeNull();
       expect(screen.getByTestId('tag-picker-grab-handle')).toBeTruthy();
+      expect(screen.queryByTestId('tag-picker-close')).toBeNull();
+
+      // Single-line search stays vertically centered: no inherited multi-line lineHeight.
+      const searchStyle = StyleSheet.flatten(screen.getByTestId('tag-picker-search').props.style);
+      expect(searchStyle.lineHeight).toBeUndefined();
+      expect(searchStyle.alignSelf).toBe('stretch');
 
       const sheetStyle = StyleSheet.flatten(sheet.props.style);
       expect(sheetStyle.width).toBe('100%');

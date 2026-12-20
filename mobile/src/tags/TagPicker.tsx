@@ -19,18 +19,13 @@ import React, {
 } from 'react';
 import {
   ActivityIndicator,
-  FlatList,
-  Keyboard,
   Modal,
-  Platform,
   Pressable,
   StyleSheet,
   Text,
-  TextInput,
   View,
   type ViewStyle,
 } from 'react-native';
-import { KeyboardAvoidingView } from 'react-native-keyboard-controller';
 import {
   useSafeAreaInsets,
   type EdgeInsets,
@@ -38,7 +33,14 @@ import {
 
 import { useOptionalCoreRuntime } from '@/core';
 import { useResponsiveLayout } from '@/layout';
-import { MODAL_SUPPORTED_ORIENTATIONS, shadowTokenToStyle } from '@/surfaces';
+import {
+  MODAL_SUPPORTED_ORIENTATIONS,
+  shadowTokenToStyle,
+  SingleLineSearchInput,
+  SwipeDismissSheet,
+  SwipeDismissSheetFlatList,
+  useKeyboardHeight,
+} from '@/surfaces';
 import {
   chromeMetrics as designChromeMetrics,
   useTheme,
@@ -151,7 +153,7 @@ export interface TagPickerProps {
   readonly selectedTags: readonly string[];
   /** Called with the updated canonical tag list whenever a tag is toggled or created. */
   readonly onChange: (nextTags: string[]) => void;
-  /** Called when the picker closes (backdrop tap, close button, or Android back). */
+  /** Called when the picker closes (swipe down, backdrop tap, or Android back). */
   readonly onClose: () => void;
   /** Optional single-tag toggle callback fired alongside `onChange`. */
   readonly onToggleTag?: (tag: string, nextSelected: boolean) => void;
@@ -244,23 +246,7 @@ function TagPickerView({
 
   const [limitMessage, setLimitMessage] = useState<string | null>(null);
   const [submitInvalid, setSubmitInvalid] = useState(false);
-  const [keyboardHeight, setKeyboardHeight] = useState(0);
-
-  useEffect(() => {
-    const showEvent = Platform.OS === 'ios' ? 'keyboardWillShow' : 'keyboardDidShow';
-    const hideEvent = Platform.OS === 'ios' ? 'keyboardWillHide' : 'keyboardDidHide';
-    const showSub = Keyboard.addListener(showEvent, (event) => {
-      const nextHeight = event?.endCoordinates?.height ?? 0;
-      setKeyboardHeight(nextHeight > 0 ? nextHeight : 0);
-    });
-    const hideSub = Keyboard.addListener(hideEvent, () => {
-      setKeyboardHeight(0);
-    });
-    return () => {
-      showSub.remove();
-      hideSub.remove();
-    };
-  }, []);
+  const keyboardHeight = useKeyboardHeight();
 
   const normalizedSelected = useMemo(
     () => normalizeTagList(selectedTags),
@@ -491,15 +477,6 @@ function TagPickerView({
 
   const pickerBody = (
     <>
-      {isPhone ? (
-        <View style={styles.grabHandleRow}>
-          <View
-            testID={`${testID}-grab-handle`}
-            style={[styles.grabHandle, { backgroundColor: colors.borderStrong }]}
-          />
-        </View>
-      ) : null}
-
       <View
         style={[
           styles.header,
@@ -513,23 +490,11 @@ function TagPickerView({
       >
         <Text
           numberOfLines={1}
+          accessibilityRole="header"
           style={[typography.heading, { color: colors.textPrimary }]}
         >
           {title}
         </Text>
-        <Pressable
-          testID={`${testID}-close`}
-          accessibilityRole="button"
-          accessibilityLabel="Close tag picker"
-          onPress={handleClose}
-          style={({ pressed }) => [
-            styles.closeButton,
-            { borderRadius: radii.sm },
-            pressed && { backgroundColor: colors.bgHover },
-          ]}
-        >
-          <X size={18} color={colors.textSecondary} strokeWidth={2} />
-        </Pressable>
       </View>
 
       <View
@@ -554,7 +519,7 @@ function TagPickerView({
           ]}
         >
           <Search size={15} color={colors.textMuted} strokeWidth={2} />
-          <TextInput
+          <SingleLineSearchInput
             testID={`${testID}-search`}
             value={query}
             onChangeText={(text) => {
@@ -570,7 +535,7 @@ function TagPickerView({
             returnKeyType="done"
             submitBehavior="submit"
             accessibilityLabel="Search or create tag"
-            style={[typography.body, styles.searchInput, { color: colors.textPrimary }]}
+            style={[typography.body, { color: colors.textPrimary }]}
           />
           {query.length > 0 ? (
             <Pressable
@@ -680,7 +645,7 @@ function TagPickerView({
           </Text>
         </View>
       ) : (
-        <FlatList
+        <SwipeDismissSheetFlatList
           testID={`${testID}-list`}
           data={options}
           keyExtractor={(item) => item.key}
@@ -697,57 +662,20 @@ function TagPickerView({
   );
 
   if (isPhone) {
-    const availablePhoneHeight = Math.max(
-      200,
-      layout.windowHeight - insets.top - keyboardHeight - spacing.lg,
-    );
-    const phoneMaxHeight = Math.min(
-      availablePhoneHeight,
-      Math.max(260, Math.round(layout.windowHeight * 0.78)),
-    );
+    // Bottom sheet: swipe down (or scroll to the top of the list, then swipe down), tap the
+    // backdrop, or press Back to close. No redundant close button.
     return (
-      <Modal
+      <SwipeDismissSheet
         visible={visible}
-        transparent
-        animationType="fade"
-        supportedOrientations={MODAL_SUPPORTED_ORIENTATIONS}
-        onRequestClose={handleClose}
+        onDismiss={handleClose}
+        presentation="sheet"
+        maxHeightRatio={0.78}
+        backdropAccessibilityLabel="Close tag picker"
+        testID={testID}
+        sheetTestID={`${testID}-bottom-sheet`}
       >
-        <KeyboardAvoidingView
-          testID={testID}
-          accessibilityViewIsModal
-          behavior="padding"
-          style={styles.phoneBackdropWrap}
-        >
-          <Pressable
-            testID={`${testID}-backdrop`}
-            accessibilityRole="button"
-            accessibilityLabel="Close tag picker"
-            onPress={handleClose}
-            style={[StyleSheet.absoluteFill, { backgroundColor: colors.overlayScrim }]}
-          />
-          <View
-            testID={`${testID}-bottom-sheet`}
-            style={[
-              styles.phoneSheet,
-              {
-                backgroundColor: colors.bgCanvas,
-                borderTopColor: colors.borderHairline,
-                borderTopLeftRadius: radii.xl,
-                borderTopRightRadius: radii.xl,
-                borderBottomLeftRadius: 0,
-                borderBottomRightRadius: 0,
-                maxHeight: phoneMaxHeight,
-                paddingLeft: insets.left,
-                paddingRight: insets.right,
-                paddingBottom: Math.max(insets.bottom, spacing.md),
-              },
-            ]}
-          >
-            {pickerBody}
-          </View>
-        </KeyboardAvoidingView>
-      </Modal>
+        {pickerBody}
+      </SwipeDismissSheet>
     );
   }
 
@@ -941,15 +869,6 @@ export function TagPicker(props: TagPickerProps) {
 }
 
 const styles = StyleSheet.create({
-  phoneBackdropWrap: {
-    flex: 1,
-    justifyContent: 'flex-end',
-  },
-  phoneSheet: {
-    width: '100%',
-    borderTopWidth: 1,
-    overflow: 'hidden',
-  },
   tabletBackdropWrap: {
     flex: 1,
   },
@@ -957,27 +876,11 @@ const styles = StyleSheet.create({
     position: 'absolute',
     overflow: 'hidden',
   },
-  grabHandleRow: {
-    alignItems: 'center',
-    paddingTop: 8,
-    paddingBottom: 2,
-  },
-  grabHandle: {
-    width: 36,
-    height: 4,
-    borderRadius: 2,
-  },
   header: {
     minHeight: 48,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-  },
-  closeButton: {
-    minWidth: designChromeMetrics.touchTargetMin,
-    minHeight: designChromeMetrics.touchTargetMin,
-    alignItems: 'center',
-    justifyContent: 'center',
   },
   searchContainer: {
     paddingVertical: 10,
@@ -990,10 +893,6 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: 8,
-  },
-  searchInput: {
-    flex: 1,
-    paddingVertical: 6,
   },
   clearButton: {
     minWidth: 28,

@@ -1,7 +1,7 @@
 import * as Haptics from 'expo-haptics';
 import { act, fireEvent, render, screen } from '@testing-library/react-native';
 import React from 'react';
-import { Pressable, Text } from 'react-native';
+import { Pressable, StyleSheet, Text } from 'react-native';
 import * as GestureHandler from 'react-native-gesture-handler';
 import * as Reanimated from 'react-native-reanimated';
 
@@ -776,6 +776,174 @@ describe('SwipeableRow (UI-thread Reanimated + Gesture.Pan primitive)', () => {
     );
 
     expect(screen.queryByTestId('action-delete')).toBeNull();
+    await view.unmount();
+  });
+
+  describe('outer-edge left full swipe (Tasks: Snooze | Delete)', () => {
+    function panEvent(translationX: number, velocityX = 0) {
+      return {
+        x: 320 + translationX,
+        y: 24,
+        absoluteX: 320 + translationX,
+        absoluteY: 120,
+        translationX,
+        translationY: 0,
+        velocityX,
+        velocityY: 0,
+      };
+    }
+
+    async function renderTaskRow(onSnooze: jest.Mock, onDelete: jest.Mock) {
+      const view = await render(
+        <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+          <SwipeableRow
+            testID="task-row"
+            panTestID="task-pan"
+            trayTestID="task-tray"
+            enableFullSwipeLeft
+            fullSwipeLeftTarget="outer-edge"
+            leftActions={[
+              {
+                key: 'snooze',
+                label: 'Snooze',
+                tone: 'warn',
+                icon: () => <Text>SnoozeIcon</Text>,
+                testID: 'task-snooze',
+                commitTestID: 'task-commit-snooze',
+                onPress: onSnooze,
+              },
+              {
+                key: 'delete',
+                label: 'Delete',
+                tone: 'danger',
+                icon: () => <Text>DelIcon</Text>,
+                testID: 'task-delete',
+                commitTestID: 'task-commit-delete',
+                onPress: onDelete,
+              },
+            ]}
+          >
+            <Text>Pay rent</Text>
+          </SwipeableRow>
+        </ThemeProvider>,
+      );
+      await fireEvent(screen.getByTestId('task-row'), 'layout', {
+        nativeEvent: { layout: { width: 390, height: 64 } },
+      });
+      return view;
+    }
+
+    it('commits the outer-edge Delete (never the inner Snooze) on a deep left swipe, with haptics', async () => {
+      const onSnooze = jest.fn();
+      const onDelete = jest.fn();
+      const hapticSpy = jest.spyOn(Haptics, 'impactAsync').mockResolvedValue(undefined);
+      const view = await renderTaskRow(onSnooze, onDelete);
+      const pan = getMockPanGesture('task-pan');
+
+      // 2-action tray (136pt) on a 390pt row: threshold = max(136 + 72, 0.62 * 390) = 241.8pt
+      await act(async () => {
+        pan.handlers.onBegin?.(panEvent(0));
+        pan.handlers.onStart?.(panEvent(0));
+        pan.handlers.onUpdate?.(panEvent(-180, -90));
+      });
+
+      // Past the open tray but before the threshold, Delete (outer edge) stretches to fill
+      // the reveal; Snooze keeps its own width.
+      const tray = StyleSheet.flatten(screen.getByTestId('task-tray').props.style);
+      expect(tray.right).toBe(0);
+      expect(tray.left).toBeUndefined();
+      expect(tray.width).toBeGreaterThan(136);
+      expect(StyleSheet.flatten(screen.getByTestId('task-delete').props.style).flexGrow).toBe(1);
+      expect(StyleSheet.flatten(screen.getByTestId('task-snooze').props.style).flexGrow).toBe(0);
+      expect(screen.queryByTestId('task-commit-delete')).toBeNull();
+
+      await act(async () => {
+        pan.handlers.onUpdate?.(panEvent(-260, -90));
+      });
+      expect(screen.getByTestId('task-commit-delete')).toBeTruthy();
+      expect(screen.queryByTestId('task-commit-snooze')).toBeNull();
+      expect(hapticSpy).toHaveBeenCalledWith(Haptics.ImpactFeedbackStyle.Medium);
+
+      await act(async () => {
+        const end = panEvent(-260, -420);
+        pan.handlers.onEnd?.(end, true);
+        pan.handlers.onFinalize?.(end, true);
+      });
+      expect(onDelete).toHaveBeenCalledTimes(1);
+      expect(onSnooze).not.toHaveBeenCalled();
+      expect(hapticSpy).toHaveBeenCalledWith(Haptics.ImpactFeedbackStyle.Light);
+
+      hapticSpy.mockRestore();
+      await view.unmount();
+    });
+
+    it('keeps the closing-direction guard: pulling an open tray back toward closed never deletes', async () => {
+      const onSnooze = jest.fn();
+      const onDelete = jest.fn();
+      const view = await renderTaskRow(onSnooze, onDelete);
+      const pan = getMockPanGesture('task-pan');
+
+      // Open the tray (136pt) with a short swipe.
+      await act(async () => {
+        pan.handlers.onBegin?.(panEvent(0));
+        pan.handlers.onStart?.(panEvent(0));
+        pan.handlers.onUpdate?.(panEvent(-120, -200));
+        const end = panEvent(-120, -200);
+        pan.handlers.onEnd?.(end, true);
+        pan.handlers.onFinalize?.(end, true);
+      });
+      expect(screen.getByTestId('task-delete')).toBeTruthy();
+
+      // From open, push deep past the threshold, then drag back toward closed and release.
+      await act(async () => {
+        pan.handlers.onBegin?.(panEvent(0));
+        pan.handlers.onStart?.(panEvent(0));
+        pan.handlers.onUpdate?.(panEvent(-160, -300));
+        pan.handlers.onUpdate?.(panEvent(-60, 400));
+        const end = panEvent(-60, 400);
+        pan.handlers.onEnd?.(end, true);
+        pan.handlers.onFinalize?.(end, true);
+      });
+      expect(onDelete).not.toHaveBeenCalled();
+      expect(onSnooze).not.toHaveBeenCalled();
+
+      await view.unmount();
+    });
+  });
+
+  it('lets a row lifted for drag reordering draw outside its bounds instead of clipping it', async () => {
+    const view = await render(
+      <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+        <SwipeableRow
+          testID="lift-row"
+          leftActions={makeThreeLeftActions()}
+          containerStyle={{ borderRadius: 10, overflow: 'hidden' }}
+        >
+          <Text>Lifted</Text>
+        </SwipeableRow>
+      </ThemeProvider>,
+    );
+    const resting = StyleSheet.flatten(screen.getByTestId('lift-row').props.style);
+    expect(resting.overflow).toBe('hidden');
+
+    await view.rerender(
+      <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+        <SwipeableRow
+          testID="lift-row"
+          leftActions={makeThreeLeftActions()}
+          containerStyle={{ borderRadius: 10, overflow: 'hidden' }}
+          dragLifted
+        >
+          <Text>Lifted</Text>
+        </SwipeableRow>
+      </ThemeProvider>,
+    );
+    const lifted = StyleSheet.flatten(screen.getByTestId('lift-row').props.style);
+    expect(lifted.overflow).toBe('visible');
+    expect(lifted.zIndex).toBeGreaterThan(0);
+    // Card rounding from the caller is kept.
+    expect(lifted.borderRadius).toBe(10);
+
     await view.unmount();
   });
 });
