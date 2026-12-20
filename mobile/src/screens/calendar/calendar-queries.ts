@@ -372,6 +372,40 @@ export async function toggleCalendarTaskCompletion(
   requireData(result);
 }
 
+/**
+ * Snoozes a `Tasks calendar` item to a new due date (and optional floating clock time)
+ * via `POST /api/v1/tasks/{id}/snooze` without altering its recurrence rule or `scheduled_due_date`.
+ */
+export async function snoozeCalendarTask(
+  apiClient: OutpostApiClient,
+  options: {
+    readonly task: Pick<CalendarTaskResource, 'id' | 'etag'>;
+    readonly dueDate: string;
+    readonly dueTime?: string;
+    readonly timezone: string;
+    readonly idempotencyKey?: string;
+  },
+): Promise<CalendarTaskResource> {
+  const key = options.idempotencyKey ?? newIdempotencyKey();
+  const headers: { 'Idempotency-Key': string; 'If-Match'?: string } = {
+    'Idempotency-Key': key,
+    ...(options.task.etag ? { 'If-Match': options.task.etag } : {}),
+  };
+  const body: { due_date: string; due_time?: string } = {
+    due_date: options.dueDate,
+    ...(options.dueTime !== undefined ? { due_time: options.dueTime } : {}),
+  };
+  const result = await apiClient.POST('/api/v1/tasks/{id}/snooze', {
+    params: {
+      path: { id: options.task.id },
+      query: { timezone: options.timezone },
+      header: headers,
+    },
+    body,
+  });
+  return requireData(result);
+}
+
 /** Fetches synced user preferences (`/api/v1/me/preferences`). */
 export async function fetchCalendarPreferences(
   apiClient: OutpostApiClient,

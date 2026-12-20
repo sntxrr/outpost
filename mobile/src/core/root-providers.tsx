@@ -154,6 +154,7 @@ import {
 } from './http';
 import {
   MobileRuntimeProvider,
+  useOptionalMobileRuntime,
   type MobileRuntimeContextValue,
   type MobileUserProfile,
 } from './mobile-runtime-context';
@@ -2096,8 +2097,10 @@ export function RootProviders({
     }
     return createOfflineIndicatorRenderer({
       onRetry: liveSyncEngine ? () => liveSyncEngine.triggerSyncNow() : undefined,
+      queueEngine: liveQueueEngine,
+      stagingStore: liveWave2StagingStore,
     });
-  }, [isLiveMode, liveSyncEngine]);
+  }, [isLiveMode, liveSyncEngine, liveQueueEngine, liveWave2StagingStore]);
 
   const effectiveRenderOfflineIndicator =
     providedRenderOfflineIndicator ?? wiredOfflineIndicatorRenderer;
@@ -2266,9 +2269,27 @@ export function useInstanceReachability(): InstanceReachabilityState {
 /**
  * Renders the shell offline-indicator slot element from RootProviders when mounted,
  * or returns null when AppShell is rendered standalone outside RootProviders.
+ *
+ * Subscribes to `MobileRuntimeContext`'s `queueEngine` stuck count so `AppShell`
+ * omits `shell-offline-indicator-slot` (and keeps `hasTopBanner = false`) when
+ * online & healthy, while reactively waking up the moment any item enters
+ * `conflict`, `failed`, or `waiting_user`.
  */
 export function useOfflineIndicatorSlot(): React.ReactNode {
   const runtime = useOptionalCoreRuntime();
+  const mobileRuntime = useOptionalMobileRuntime();
+  const queueEngine = mobileRuntime?.queueEngine ?? null;
+
+  const subscribe = useCallback(
+    (listener: () => void) => (queueEngine ? queueEngine.subscribe(listener) : () => undefined),
+    [queueEngine],
+  );
+  const getStuckCount = useCallback(
+    () => (queueEngine ? queueEngine.getSnapshot().counts.stuck : 0),
+    [queueEngine],
+  );
+  useSyncExternalStore(subscribe, getStuckCount, getStuckCount);
+
   if (!runtime) {
     return null;
   }

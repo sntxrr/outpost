@@ -1,14 +1,17 @@
+import * as Haptics from 'expo-haptics';
 import { Cake, Lock, Repeat } from 'lucide-react-native';
-import React, { useCallback, useMemo } from 'react';
+import React, { useCallback, useMemo, useRef, useState } from 'react';
 import {
   FlatList,
   Pressable,
   StyleSheet,
   Text,
   View,
+  type LayoutChangeEvent,
   type ListRenderItemInfo,
   type RefreshControlProps,
 } from 'react-native';
+import { Gesture, GestureDetector } from 'react-native-gesture-handler';
 
 import {
   formatWallDate,
@@ -16,6 +19,12 @@ import {
 } from '@/calendar-primitives';
 import { surfaceMetrics as allSurfaceMetrics, useTheme } from '@/theme';
 
+import {
+  CALENDAR_LONG_PRESS_MIN_DURATION_MS,
+  canDragScheduleItem,
+  resolveStackedWeekDropDay,
+  type DayVerticalLayout,
+} from './CalendarTouchGestures';
 import {
   TASK_CHIP_FIXED_HEIGHT,
   formatDualEventTime,
@@ -45,6 +54,12 @@ export interface CalendarWeekStackedViewProps {
   readonly onLongPressEvent?: (item: ProjectedEventItem, day: string) => void;
   /** Drag seam (#1122): long-pressing a `Tasks calendar` row to snooze it to another day. */
   readonly onLongPressTask?: (item: ProjectedTaskItem, day: string) => void;
+  /** Called when an event block is dropped onto another day (#1122). */
+  readonly onDropEventDay?: (item: ProjectedEventItem, targetDate: string, originDate: string) => void;
+  /** Called when a `Tasks calendar` chip is dropped onto another day to Snooze (#1122). */
+  readonly onDropTaskDay?: (item: ProjectedTaskItem, targetDate: string) => void;
+  /** Notifies parent (`CalendarScreen`) to lock horizontal period swipe while dragging. */
+  readonly onDragActiveChange?: (active: boolean) => void;
   readonly testID?: string;
 }
 
@@ -53,6 +68,231 @@ interface StackedDayEntry {
   readonly isToday: boolean;
   readonly items: readonly ProjectedScheduleItem[];
 }
+
+interface ActiveStackedDrag {
+  readonly title: string;
+  readonly kind: 'event' | 'task';
+  readonly targetDay: string;
+}
+
+function triggerHaptic(): void {
+  void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => undefined);
+}
+
+interface DraggableWeekEventBlockProps {
+  readonly item: ProjectedEventItem;
+  readonly day: string;
+  readonly resolveDropDay: (originDay: string, translationY: number) => string;
+  readonly dualTimeZone: DualTimeZoneContext;
+  readonly dateTimePrefs: Partial<CalendarDateTimePreferences>;
+  readonly onSelectEvent?: (item: ProjectedEventItem) => void;
+  readonly onLongPressEvent?: (item: ProjectedEventItem, day: string) => void;
+  readonly onDropEventDay?: (item: ProjectedEventItem, targetDate: string, originDate: string) => void;
+  readonly onActiveDragChange: (drag: ActiveStackedDrag | null) => void;
+}
+
+const DraggableWeekEventBlock = React.memo(function DraggableWeekEventBlock({
+  item,
+  day,
+  resolveDropDay,
+  dualTimeZone,
+  dateTimePrefs,
+  onSelectEvent,
+  onLongPressEvent,
+  onDropEventDay,
+  onActiveDragChange,
+}: DraggableWeekEventBlockProps) {
+  const { theme } = useTheme();
+  const { colors, radii, typography } = theme;
+  const canDrag = canDragScheduleItem(item);
+  const timeLabel = formatDualEventTime(item, dualTimeZone, dateTimePrefs);
+
+  const dragGesture = useMemo(() => {
+    if (!canDrag || !onDropEventDay) {
+      return null;
+    }
+    return Gesture.Pan()
+      .activateAfterLongPress(CALENDAR_LONG_PRESS_MIN_DURATION_MS)
+      .runOnJS(true)
+      .withTestId(`calendar-week-event-drag-${item.event.id}`)
+      .onStart(() => {
+        triggerHaptic();
+        onLongPressEvent?.(item, day);
+        onActiveDragChange({ title: item.title, kind: 'event', targetDay: day });
+      })
+      .onUpdate((evt) => {
+        const targetDay = resolveDropDay(day, evt.translationY);
+        onActiveDragChange({ title: item.title, kind: 'event', targetDay });
+      })
+      .onEnd((evt, success) => {
+        onActiveDragChange(null);
+        if (!success) return;
+        const targetDay = resolveDropDay(day, evt.translationY);
+        if (targetDay !== day) {
+          onDropEventDay(item, targetDay, day);
+        }
+      })
+      .onFinalize(() => {
+        onActiveDragChange(null);
+      });
+  }, [canDrag, day, item, onActiveDragChange, onDropEventDay, onLongPressEvent, resolveDropDay]);
+
+  const block = (
+    <Pressable
+      testID={`calendar-week-event-${item.event.id}`}
+      delayLongPress={CALENDAR_LONG_PRESS_MIN_DURATION_MS}
+      onPress={() => onSelectEvent?.(item)}
+      onLongPress={
+        !dragGesture && canDrag && onLongPressEvent ? () => onLongPressEvent(item, day) : undefined
+      }
+      accessibilityRole="button"
+      accessibilityLabel={`${item.title}, ${timeLabel.primary}, ${item.calendarName}`}
+      style={({ pressed }) => [
+        styles.eventBlock,
+        {
+          borderRadius: radii.xs,
+          backgroundColor: pressed ? colors.bgHover : colors.bgSubtle,
+          borderColor: colors.borderHairline,
+          borderLeftColor: item.color,
+        },
+      ]}
+    >
+      <View style={styles.eventTitleRow}>
+        <Text
+          numberOfLines={1}
+          style={[typography.secondary, styles.eventTitle, { color: colors.textPrimary }]}
+        >
+          {item.title}
+        </Text>
+        {item.recurring ? <Repeat size={11} color={colors.textMuted} strokeWidth={2} /> : null}
+        {item.readOnly ? <Lock size={11} color={colors.textMuted} strokeWidth={2} /> : null}
+      </View>
+      <Text
+        testID={`calendar-week-event-time-${item.event.id}`}
+        numberOfLines={1}
+        style={[typography.caption, { color: colors.textSecondary }]}
+      >
+        {timeLabel.primary}
+      </Text>
+      {timeLabel.secondary ? (
+        <Text
+          testID={`calendar-week-event-secondary-time-${item.event.id}`}
+          numberOfLines={1}
+          style={[styles.secondaryTime, { color: colors.textMuted }]}
+        >
+          {timeLabel.secondary}
+        </Text>
+      ) : null}
+    </Pressable>
+  );
+
+  if (dragGesture) {
+    return <GestureDetector gesture={dragGesture}>{block}</GestureDetector>;
+  }
+  return block;
+});
+
+interface DraggableWeekTaskChipProps {
+  readonly item: ProjectedTaskItem;
+  readonly day: string;
+  readonly resolveDropDay: (originDay: string, translationY: number) => string;
+  readonly onSelectTask?: (item: ProjectedTaskItem) => void;
+  readonly onLongPressTask?: (item: ProjectedTaskItem, day: string) => void;
+  readonly onDropTaskDay?: (item: ProjectedTaskItem, targetDate: string) => void;
+  readonly onActiveDragChange: (drag: ActiveStackedDrag | null) => void;
+}
+
+const DraggableWeekTaskChip = React.memo(function DraggableWeekTaskChip({
+  item,
+  day,
+  resolveDropDay,
+  onSelectTask,
+  onLongPressTask,
+  onDropTaskDay,
+  onActiveDragChange,
+}: DraggableWeekTaskChipProps) {
+  const { theme } = useTheme();
+  const { colors, radii, typography } = theme;
+  const canDrag = canDragScheduleItem(item);
+  const taskColor = item.isOverdue ? colors.statusErr : item.color;
+
+  const dragGesture = useMemo(() => {
+    if (!canDrag || !onDropTaskDay) {
+      return null;
+    }
+    return Gesture.Pan()
+      .activateAfterLongPress(CALENDAR_LONG_PRESS_MIN_DURATION_MS)
+      .runOnJS(true)
+      .withTestId(`calendar-week-task-drag-${item.task.ref}`)
+      .onStart(() => {
+        triggerHaptic();
+        onLongPressTask?.(item, day);
+        onActiveDragChange({ title: item.title, kind: 'task', targetDay: day });
+      })
+      .onUpdate((evt) => {
+        const targetDay = resolveDropDay(day, evt.translationY);
+        onActiveDragChange({ title: item.title, kind: 'task', targetDay });
+      })
+      .onEnd((evt, success) => {
+        onActiveDragChange(null);
+        if (!success) return;
+        const targetDay = resolveDropDay(day, evt.translationY);
+        if (targetDay !== day) {
+          onDropTaskDay(item, targetDay);
+        }
+      })
+      .onFinalize(() => {
+        onActiveDragChange(null);
+      });
+  }, [canDrag, day, item, onActiveDragChange, onDropTaskDay, onLongPressTask, resolveDropDay]);
+
+  const chip = (
+    <Pressable
+      testID={`calendar-week-task-chip-${item.task.ref}`}
+      delayLongPress={CALENDAR_LONG_PRESS_MIN_DURATION_MS}
+      onPress={() => onSelectTask?.(item)}
+      onLongPress={
+        !dragGesture && canDrag && onLongPressTask ? () => onLongPressTask(item, day) : undefined
+      }
+      accessibilityRole="button"
+      accessibilityLabel={`${item.title}, Tasks calendar`}
+      style={({ pressed }) => [
+        styles.taskRow,
+        {
+          height: TASK_CHIP_FIXED_HEIGHT,
+          borderRadius: radii.xs,
+          backgroundColor: pressed ? colors.bgHover : colors.bgSubtle,
+          borderColor: colors.borderHairline,
+          borderLeftColor: taskColor,
+        },
+      ]}
+    >
+      <Text
+        numberOfLines={1}
+        style={[
+          typography.caption,
+          styles.taskTitle,
+          {
+            color: item.isOverdue
+              ? colors.statusErr
+              : item.isCompletedToday
+                ? colors.textMuted
+                : colors.textPrimary,
+            textDecorationLine: item.isCompletedToday ? 'line-through' : 'none',
+          },
+        ]}
+      >
+        {item.title}
+      </Text>
+      {item.hasRecurrence ? <Repeat size={11} color={colors.textMuted} strokeWidth={2} /> : null}
+    </Pressable>
+  );
+
+  if (dragGesture) {
+    return <GestureDetector gesture={dragGesture}>{chip}</GestureDetector>;
+  }
+  return chip;
+});
 
 /**
  * Portrait phone 7-day stacked Week view:
@@ -76,11 +316,27 @@ function CalendarWeekStackedViewInner({
   onSelectBirthday,
   onLongPressEvent,
   onLongPressTask,
+  onDropEventDay,
+  onDropTaskDay,
+  onDragActiveChange,
   testID = 'calendar-week-stacked-view',
 }: CalendarWeekStackedViewProps) {
   const { theme } = useTheme();
   const { colors, radii, typography } = theme;
   const phoneMetrics = allSurfaceMetrics.phone;
+
+  const dayLayoutsRef = useRef<Record<string, DayVerticalLayout>>({});
+  const [activeDrag, setActiveDrag] = useState<ActiveStackedDrag | null>(null);
+
+  const handleActiveDragChange = useCallback(
+    (next: ActiveStackedDrag | null) => {
+      setActiveDrag(next);
+      onDragActiveChange?.(next !== null);
+    },
+    [onDragActiveChange],
+  );
+
+  const effectiveDragTargetDay = dragTargetDay ?? activeDrag?.targetDay ?? null;
 
   const dayEntries = useMemo<readonly StackedDayEntry[]>(() => {
     return days.map((day) => ({
@@ -92,17 +348,37 @@ function CalendarWeekStackedViewInner({
     }));
   }, [days, items, today]);
 
+  const handleDayLayout = useCallback((day: string, event: LayoutChangeEvent) => {
+    const { y, height } = event.nativeEvent.layout;
+    if (height > 0) {
+      dayLayoutsRef.current[day] = { y, height };
+    }
+  }, []);
+
+  const resolveDropDay = useCallback(
+    (originDay: string, translationY: number) =>
+      resolveStackedWeekDropDay({
+        days,
+        originDay,
+        translationY,
+        dayLayouts: dayLayoutsRef.current,
+      }),
+    [days],
+  );
+
   const renderDay = useCallback(
     ({ item: entry }: ListRenderItemInfo<StackedDayEntry>) => {
       const dayLabel = formatWallDate(entry.day, dateTimePrefs, 'full');
-      const isDropTarget = dragTargetDay === entry.day;
+      const isDropTarget = effectiveDragTargetDay === entry.day;
 
       return (
         <View
+          testID={`calendar-week-day-section-${entry.day}`}
+          onLayout={(evt) => handleDayLayout(entry.day, evt)}
           style={[
             styles.daySection,
             {
-              backgroundColor: isDropTarget ? colors.bgSubtle : colors.bgCanvas,
+              backgroundColor: isDropTarget ? colors.selectionBg : colors.bgCanvas,
               borderBottomColor: colors.borderHairline,
             },
           ]}
@@ -119,9 +395,11 @@ function CalendarWeekStackedViewInner({
                 paddingHorizontal: phoneMetrics.contentPaddingHorizontal,
                 backgroundColor: pressed
                   ? colors.bgHover
-                  : entry.isToday
-                    ? colors.bgSubtle
-                    : colors.bgCanvas,
+                  : isDropTarget
+                    ? colors.selectionBg
+                    : entry.isToday
+                      ? colors.bgSubtle
+                      : colors.bgCanvas,
               },
             ]}
           >
@@ -130,7 +408,7 @@ function CalendarWeekStackedViewInner({
               style={[
                 typography.caption,
                 styles.dayHeaderText,
-                { color: entry.isToday ? colors.accentText : colors.textSecondary },
+                { color: entry.isToday || isDropTarget ? colors.accentText : colors.textSecondary },
               ]}
             >
               {entry.isToday ? `Today · ${dayLabel}` : dayLabel}
@@ -162,51 +440,17 @@ function CalendarWeekStackedViewInner({
             >
               {entry.items.map((scheduleItem) => {
                 if (scheduleItem.kind === 'task') {
-                  const taskColor = scheduleItem.isOverdue ? colors.statusErr : scheduleItem.color;
                   return (
-                    <Pressable
+                    <DraggableWeekTaskChip
                       key={`${entry.day}::${scheduleItem.key}`}
-                      testID={`calendar-week-task-chip-${scheduleItem.task.ref}`}
-                      onPress={() => onSelectTask?.(scheduleItem)}
-                      onLongPress={
-                        onLongPressTask ? () => onLongPressTask(scheduleItem, entry.day) : undefined
-                      }
-                      accessibilityRole="button"
-                      accessibilityLabel={`${scheduleItem.title}, Tasks calendar`}
-                      style={({ pressed }) => [
-                        styles.taskRow,
-                        {
-                          height: TASK_CHIP_FIXED_HEIGHT,
-                          borderRadius: radii.xs,
-                          backgroundColor: pressed ? colors.bgHover : colors.bgSubtle,
-                          borderColor: colors.borderHairline,
-                          borderLeftColor: taskColor,
-                        },
-                      ]}
-                    >
-                      <Text
-                        numberOfLines={1}
-                        style={[
-                          typography.caption,
-                          styles.taskTitle,
-                          {
-                            color: scheduleItem.isOverdue
-                              ? colors.statusErr
-                              : scheduleItem.isCompletedToday
-                                ? colors.textMuted
-                                : colors.textPrimary,
-                            textDecorationLine: scheduleItem.isCompletedToday
-                              ? 'line-through'
-                              : 'none',
-                          },
-                        ]}
-                      >
-                        {scheduleItem.title}
-                      </Text>
-                      {scheduleItem.hasRecurrence ? (
-                        <Repeat size={11} color={colors.textMuted} strokeWidth={2} />
-                      ) : null}
-                    </Pressable>
+                      item={scheduleItem}
+                      day={entry.day}
+                      resolveDropDay={resolveDropDay}
+                      onSelectTask={onSelectTask}
+                      onLongPressTask={onLongPressTask}
+                      onDropTaskDay={onDropTaskDay}
+                      onActiveDragChange={handleActiveDragChange}
+                    />
                   );
                 }
 
@@ -249,64 +493,19 @@ function CalendarWeekStackedViewInner({
                   );
                 }
 
-                const timeLabel = formatDualEventTime(scheduleItem, dualTimeZone, dateTimePrefs);
                 return (
-                  <Pressable
+                  <DraggableWeekEventBlock
                     key={`${entry.day}::${scheduleItem.key}`}
-                    testID={`calendar-week-event-${scheduleItem.event.id}`}
-                    onPress={() => onSelectEvent?.(scheduleItem)}
-                    onLongPress={
-                      !scheduleItem.readOnly && onLongPressEvent
-                        ? () => onLongPressEvent(scheduleItem, entry.day)
-                        : undefined
-                    }
-                    accessibilityRole="button"
-                    accessibilityLabel={`${scheduleItem.title}, ${timeLabel.primary}, ${scheduleItem.calendarName}`}
-                    style={({ pressed }) => [
-                      styles.eventBlock,
-                      {
-                        borderRadius: radii.xs,
-                        backgroundColor: pressed ? colors.bgHover : colors.bgSubtle,
-                        borderColor: colors.borderHairline,
-                        borderLeftColor: scheduleItem.color,
-                      },
-                    ]}
-                  >
-                    <View style={styles.eventTitleRow}>
-                      <Text
-                        numberOfLines={1}
-                        style={[
-                          typography.secondary,
-                          styles.eventTitle,
-                          { color: colors.textPrimary },
-                        ]}
-                      >
-                        {scheduleItem.title}
-                      </Text>
-                      {scheduleItem.recurring ? (
-                        <Repeat size={11} color={colors.textMuted} strokeWidth={2} />
-                      ) : null}
-                      {scheduleItem.readOnly ? (
-                        <Lock size={11} color={colors.textMuted} strokeWidth={2} />
-                      ) : null}
-                    </View>
-                    <Text
-                      testID={`calendar-week-event-time-${scheduleItem.event.id}`}
-                      numberOfLines={1}
-                      style={[typography.caption, { color: colors.textSecondary }]}
-                    >
-                      {timeLabel.primary}
-                    </Text>
-                    {timeLabel.secondary ? (
-                      <Text
-                        testID={`calendar-week-event-secondary-time-${scheduleItem.event.id}`}
-                        numberOfLines={1}
-                        style={[styles.secondaryTime, { color: colors.textMuted }]}
-                      >
-                        {timeLabel.secondary}
-                      </Text>
-                    ) : null}
-                  </Pressable>
+                    item={scheduleItem}
+                    day={entry.day}
+                    resolveDropDay={resolveDropDay}
+                    dualTimeZone={dualTimeZone}
+                    dateTimePrefs={dateTimePrefs}
+                    onSelectEvent={onSelectEvent}
+                    onLongPressEvent={onLongPressEvent}
+                    onDropEventDay={onDropEventDay}
+                    onActiveDragChange={handleActiveDragChange}
+                  />
                 );
               })}
             </View>
@@ -320,13 +519,17 @@ function CalendarWeekStackedViewInner({
       colors.bgHover,
       colors.bgSubtle,
       colors.borderHairline,
-      colors.statusErr,
+      colors.selectionBg,
       colors.textMuted,
       colors.textPrimary,
       colors.textSecondary,
       dateTimePrefs,
-      dragTargetDay,
       dualTimeZone,
+      effectiveDragTargetDay,
+      handleActiveDragChange,
+      handleDayLayout,
+      onDropEventDay,
+      onDropTaskDay,
       onLongPressEvent,
       onLongPressTask,
       onOpenDay,
@@ -335,28 +538,65 @@ function CalendarWeekStackedViewInner({
       onSelectTask,
       phoneMetrics.contentPaddingHorizontal,
       radii.xs,
+      resolveDropDay,
       typography.caption,
       typography.secondary,
     ],
   );
 
   return (
-    <FlatList
-      testID={testID}
-      data={dayEntries}
-      keyExtractor={(entry) => entry.day}
-      renderItem={renderDay}
-      refreshControl={refreshControl as React.ReactElement<RefreshControlProps> | undefined}
-      removeClippedSubviews
-      style={[styles.list, { backgroundColor: colors.bgCanvas }]}
-      contentContainerStyle={styles.listContent}
-    />
+    <View style={styles.root}>
+      {activeDrag ? (
+        <View
+          testID="calendar-week-drag-banner"
+          pointerEvents="none"
+          style={[
+            styles.dragBanner,
+            {
+              backgroundColor: colors.selectionBg,
+              borderBottomColor: colors.accent,
+              paddingHorizontal: phoneMetrics.contentPaddingHorizontal,
+            },
+          ]}
+        >
+          <Text numberOfLines={1} style={[typography.caption, { color: colors.accentText, fontWeight: '600' }]}>
+            {activeDrag.kind === 'task' ? 'Snooze' : 'Move'} “{activeDrag.title}” to{' '}
+            {formatWallDate(activeDrag.targetDay, dateTimePrefs, 'medium') || activeDrag.targetDay}
+          </Text>
+        </View>
+      ) : null}
+      <FlatList
+        testID={testID}
+        data={dayEntries}
+        keyExtractor={(entry) => entry.day}
+        renderItem={renderDay}
+        scrollEnabled={activeDrag === null}
+        refreshControl={refreshControl as React.ReactElement<RefreshControlProps> | undefined}
+        removeClippedSubviews
+        style={[styles.list, { backgroundColor: colors.bgCanvas }]}
+        contentContainerStyle={styles.listContent}
+      />
+    </View>
   );
 }
 
 export const CalendarWeekStackedView = React.memo(CalendarWeekStackedViewInner);
 
 const styles = StyleSheet.create({
+  root: {
+    flex: 1,
+    minHeight: 0,
+    position: 'relative',
+  },
+  dragBanner: {
+    position: 'absolute',
+    top: 0,
+    left: 0,
+    right: 0,
+    zIndex: 20,
+    paddingVertical: 6,
+    borderBottomWidth: 1,
+  },
   list: {
     flex: 1,
   },
