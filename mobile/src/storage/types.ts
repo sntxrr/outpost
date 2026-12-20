@@ -61,6 +61,12 @@ export interface StorageFilesystem {
   clearDirContents(dirPath: string): Promise<void>;
   /** Returns total size in bytes of a file or directory tree (0 if missing). */
   sizeBytes(targetPath: string): Promise<number>;
+  /**
+   * Lists relative POSIX paths of all regular files recursively under `dirPath`
+   * (empty array if `dirPath` is missing). Optional for backwards-compatibility
+   * with minimal test doubles; implemented by both Node and Expo adapters.
+   */
+  listFiles?(dirPath: string): Promise<string[]>;
 }
 
 /**

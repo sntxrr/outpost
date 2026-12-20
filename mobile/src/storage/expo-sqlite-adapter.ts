@@ -290,6 +290,35 @@ export function createExpoStorageFilesystem(): StorageFilesystem {
       };
       return walk(dir);
     },
+
+    async listFiles(dirPath: string): Promise<string[]> {
+      const { Directory } = await loadExpoFileSystemModule();
+      const rootDir = new Directory(toFileUri(dirPath));
+      if (!rootDir.exists) {
+        return [];
+      }
+      const out: string[] = [];
+      const walk = (current: InstanceType<typeof Directory>, prefix: string): void => {
+        for (const entry of current.list()) {
+          const entryName =
+            typeof (entry as { name?: unknown }).name === 'string' &&
+            (entry as { name: string }).name.length > 0
+              ? (entry as { name: string }).name
+              : entry.uri.replace(/\/+$/u, '').split('/').pop() ?? '';
+          if (!entryName) {
+            continue;
+          }
+          const rel = prefix ? `${prefix}/${entryName}` : entryName;
+          if (entry instanceof Directory) {
+            walk(entry, rel);
+          } else {
+            out.push(rel);
+          }
+        }
+      };
+      walk(rootDir, '');
+      return out;
+    },
   };
 }
 

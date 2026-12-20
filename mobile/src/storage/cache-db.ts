@@ -7,7 +7,7 @@ import type {
   SqliteTransaction,
 } from './types';
 
-export const CACHE_SCHEMA_VERSION = 3;
+export const CACHE_SCHEMA_VERSION = 4;
 
 const REQUIRED_CACHE_TABLES = [
   'query_snapshots',
@@ -21,6 +21,11 @@ const REQUIRED_CACHE_TABLES = [
   'calendar_search_fts',
   'tasks_search_items',
   'tasks_search_fts',
+  'notes_offline_text',
+  'notes_search_fts',
+  'drive_search_items',
+  'drive_search_fts',
+  'automatic_cache_entries',
   'recent_searches',
   'recent_opened_items',
 ] as const;
@@ -85,6 +90,7 @@ CREATE VIRTUAL TABLE IF NOT EXISTS mail_search_fts USING fts5(
   subject,
   sender_name,
   sender_address,
+  snippet,
   tokenize = 'unicode61 remove_diacritics 2',
   prefix = '2 3'
 );
@@ -92,19 +98,20 @@ CREATE VIRTUAL TABLE IF NOT EXISTS mail_search_fts USING fts5(
 CREATE TRIGGER IF NOT EXISTS trg_mail_search_items_ai
 AFTER INSERT ON mail_search_items
 BEGIN
-  INSERT INTO mail_search_fts (rowid, subject, sender_name, sender_address)
-  VALUES (NEW.fts_rowid, NEW.subject, NEW.sender_name, NEW.sender_address);
+  INSERT INTO mail_search_fts (rowid, subject, sender_name, sender_address, snippet)
+  VALUES (NEW.fts_rowid, NEW.subject, NEW.sender_name, NEW.sender_address, NEW.snippet);
 END;
 
 CREATE TRIGGER IF NOT EXISTS trg_mail_search_items_au
-AFTER UPDATE OF subject, sender_name, sender_address ON mail_search_items
+AFTER UPDATE OF subject, sender_name, sender_address, snippet ON mail_search_items
 WHEN OLD.subject IS NOT NEW.subject
   OR OLD.sender_name IS NOT NEW.sender_name
   OR OLD.sender_address IS NOT NEW.sender_address
+  OR OLD.snippet IS NOT NEW.snippet
 BEGIN
   DELETE FROM mail_search_fts WHERE rowid = OLD.fts_rowid;
-  INSERT INTO mail_search_fts (rowid, subject, sender_name, sender_address)
-  VALUES (NEW.fts_rowid, NEW.subject, NEW.sender_name, NEW.sender_address);
+  INSERT INTO mail_search_fts (rowid, subject, sender_name, sender_address, snippet)
+  VALUES (NEW.fts_rowid, NEW.subject, NEW.sender_name, NEW.sender_address, NEW.snippet);
 END;
 
 CREATE TRIGGER IF NOT EXISTS trg_mail_search_items_ad
@@ -400,6 +407,154 @@ BEGIN
   DELETE FROM tasks_search_fts WHERE rowid = OLD.fts_rowid;
 END;
 
+CREATE TABLE IF NOT EXISTS notes_offline_text (
+  fts_rowid INTEGER PRIMARY KEY AUTOINCREMENT,
+  note_id TEXT NOT NULL UNIQUE,
+  title TEXT NOT NULL DEFAULT '',
+  name TEXT NOT NULL DEFAULT '',
+  path TEXT NOT NULL DEFAULT '',
+  rel_path TEXT NOT NULL DEFAULT '',
+  parent_id TEXT,
+  note_folder_id TEXT,
+  in_note_folder INTEGER NOT NULL DEFAULT 0 CHECK (in_note_folder IN (0, 1)),
+  pinned INTEGER NOT NULL DEFAULT 0 CHECK (pinned IN (0, 1)),
+  tags_json TEXT NOT NULL DEFAULT '[]',
+  tags_text TEXT NOT NULL DEFAULT '',
+  headings_json TEXT NOT NULL DEFAULT '[]',
+  content TEXT NOT NULL DEFAULT '',
+  content_bytes INTEGER NOT NULL DEFAULT 0 CHECK (content_bytes >= 0),
+  etag TEXT NOT NULL DEFAULT '',
+  modified_at TEXT NOT NULL DEFAULT '',
+  modified_ms INTEGER NOT NULL DEFAULT 0,
+  indexed_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_notes_offline_text_modified
+  ON notes_offline_text (modified_ms DESC, note_id ASC);
+
+CREATE INDEX IF NOT EXISTS idx_notes_offline_text_folder
+  ON notes_offline_text (note_folder_id, parent_id);
+
+CREATE INDEX IF NOT EXISTS idx_notes_offline_text_pinned
+  ON notes_offline_text (pinned DESC, modified_ms DESC, note_id ASC);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS notes_search_fts USING fts5(
+  title,
+  tags,
+  path,
+  content,
+  tokenize = 'unicode61 remove_diacritics 2',
+  prefix = '2 3'
+);
+
+CREATE TRIGGER IF NOT EXISTS trg_notes_offline_text_ai
+AFTER INSERT ON notes_offline_text
+BEGIN
+  INSERT INTO notes_search_fts (rowid, title, tags, path, content)
+  VALUES (NEW.fts_rowid, NEW.title, NEW.tags_text, NEW.path, NEW.content);
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_notes_offline_text_au
+AFTER UPDATE OF title, tags_text, path, content ON notes_offline_text
+WHEN OLD.title IS NOT NEW.title
+  OR OLD.tags_text IS NOT NEW.tags_text
+  OR OLD.path IS NOT NEW.path
+  OR OLD.content IS NOT NEW.content
+BEGIN
+  DELETE FROM notes_search_fts WHERE rowid = OLD.fts_rowid;
+  INSERT INTO notes_search_fts (rowid, title, tags, path, content)
+  VALUES (NEW.fts_rowid, NEW.title, NEW.tags_text, NEW.path, NEW.content);
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_notes_offline_text_ad
+AFTER DELETE ON notes_offline_text
+BEGIN
+  DELETE FROM notes_search_fts WHERE rowid = OLD.fts_rowid;
+END;
+
+CREATE TABLE IF NOT EXISTS drive_search_items (
+  fts_rowid INTEGER PRIMARY KEY AUTOINCREMENT,
+  item_id TEXT NOT NULL UNIQUE,
+  parent_id TEXT,
+  kind TEXT NOT NULL DEFAULT 'file' CHECK (kind IN ('file', 'folder')),
+  name TEXT NOT NULL DEFAULT '',
+  path TEXT NOT NULL DEFAULT '',
+  extension TEXT NOT NULL DEFAULT '',
+  media_type TEXT NOT NULL DEFAULT '',
+  size_bytes INTEGER NOT NULL DEFAULT 0 CHECK (size_bytes >= 0),
+  starred INTEGER NOT NULL DEFAULT 0 CHECK (starred IN (0, 1)),
+  hidden INTEGER NOT NULL DEFAULT 0 CHECK (hidden IN (0, 1)),
+  tags_json TEXT NOT NULL DEFAULT '[]',
+  tags_text TEXT NOT NULL DEFAULT '',
+  modified_at TEXT NOT NULL DEFAULT '',
+  modified_ms INTEGER NOT NULL DEFAULT 0,
+  etag TEXT,
+  indexed_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_drive_search_items_parent
+  ON drive_search_items (parent_id);
+
+CREATE INDEX IF NOT EXISTS idx_drive_search_items_kind_starred
+  ON drive_search_items (kind, starred, hidden, modified_ms DESC);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS drive_search_fts USING fts5(
+  name,
+  path,
+  tags,
+  extension,
+  tokenize = 'unicode61 remove_diacritics 2',
+  prefix = '2 3'
+);
+
+CREATE TRIGGER IF NOT EXISTS trg_drive_search_items_ai
+AFTER INSERT ON drive_search_items
+BEGIN
+  INSERT INTO drive_search_fts (rowid, name, path, tags, extension)
+  VALUES (NEW.fts_rowid, NEW.name, NEW.path, NEW.tags_text, NEW.extension);
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_drive_search_items_au
+AFTER UPDATE OF name, path, tags_text, extension ON drive_search_items
+WHEN OLD.name IS NOT NEW.name
+  OR OLD.path IS NOT NEW.path
+  OR OLD.tags_text IS NOT NEW.tags_text
+  OR OLD.extension IS NOT NEW.extension
+BEGIN
+  DELETE FROM drive_search_fts WHERE rowid = OLD.fts_rowid;
+  INSERT INTO drive_search_fts (rowid, name, path, tags, extension)
+  VALUES (NEW.fts_rowid, NEW.name, NEW.path, NEW.tags_text, NEW.extension);
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_drive_search_items_ad
+AFTER DELETE ON drive_search_items
+BEGIN
+  DELETE FROM drive_search_fts WHERE rowid = OLD.fts_rowid;
+END;
+
+CREATE TABLE IF NOT EXISTS automatic_cache_entries (
+  cache_key TEXT PRIMARY KEY,
+  content_etag TEXT NOT NULL DEFAULT '',
+  category TEXT NOT NULL DEFAULT 'general',
+  relative_path TEXT NOT NULL UNIQUE,
+  mime_type TEXT,
+  size_bytes INTEGER NOT NULL DEFAULT 0 CHECK (size_bytes >= 0),
+  last_accessed_ms INTEGER NOT NULL DEFAULT 0,
+  access_seq INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_automatic_cache_entries_lru
+  ON automatic_cache_entries (last_accessed_ms ASC, access_seq ASC, cache_key ASC);
+
+CREATE INDEX IF NOT EXISTS idx_automatic_cache_entries_etag
+  ON automatic_cache_entries (content_etag)
+  WHERE content_etag <> '';
+
+CREATE INDEX IF NOT EXISTS idx_automatic_cache_entries_category
+  ON automatic_cache_entries (category);
+
 CREATE TABLE IF NOT EXISTS recent_searches (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   normalized_query TEXT NOT NULL UNIQUE,
@@ -451,6 +606,13 @@ export interface OpenCacheDatabaseOptions {
   /** Override schema version in tests to verify cache-only rebuild behavior. */
   readonly schemaVersion?: number;
   readonly now?: () => string;
+  /**
+   * Optional disk-cleanup hook invoked on EVERY cache rebuild (schema bump,
+   * corruption recovery, or explicit `rebuild()` / 410 resync) right after the
+   * old `cache.db` is deleted and before the fresh database is reopened, so
+   * `automatic-cache/` can never accumulate orphan files across rebuilds.
+   */
+  readonly onBeforeRebuildReopen?: () => Promise<void>;
 }
 
 export interface OpenCacheDatabaseResult {
@@ -478,8 +640,13 @@ export interface CacheStore {
   withDatabase<T>(fn: (db: SqliteQueryExecutor) => Promise<T>): Promise<T>;
   /** Executes a transaction serialized against cache lifecycle (`rebuild()`/`close()`). */
   withTransaction<T>(fn: (tx: SqliteTransaction) => Promise<T>): Promise<T>;
-  /** Deletes and recreates ONLY the cache DB file (preserving durable DB untouched). */
+  /**
+   * Deletes and recreates ONLY the cache DB file (plus disk-cleanup hook for
+   * `automatic-cache/`), preserving `durable.db` and `available-offline/` untouched.
+   */
   rebuild(): Promise<void>;
+  /** Subscribes to post-rebuild notifications (e.g. to trigger offline note re-hydration). */
+  onRebuild(listener: () => void): () => void;
   close(): Promise<void>;
 }
 
@@ -576,6 +743,7 @@ async function openAndInitializeCacheHandle(
   dbPath: string,
   driver: SqliteDatabaseDriver,
   schemaVersion: number,
+  onBeforeRebuildReopen?: () => Promise<void>,
 ): Promise<{
   readonly db: SqliteDatabase;
   readonly rebuilt: boolean;
@@ -634,8 +802,12 @@ async function openAndInitializeCacheHandle(
     throw new Error('Unreachable cache initialization state');
   }
 
-  // ADR-0036: Delete ONLY the cache DB file (and its WAL/SHM sidecars), never migrating it.
+  // ADR-0036: Delete ONLY the cache DB file (and its WAL/SHM sidecars), never migrating it,
+  // and clear/reconcile `automatic-cache/` so no orphaned cache files escape the 2 GiB cap.
   await driver.deleteFile(dbPath);
+  if (onBeforeRebuildReopen) {
+    await onBeforeRebuildReopen();
+  }
   const freshDb = await driver.open(dbPath);
   try {
     await configureCachePragmas(freshDb);
@@ -670,6 +842,8 @@ class SqliteCacheStore implements CacheStore {
   readonly schemaVersion: number;
   private readonly driver: SqliteDatabaseDriver;
   private readonly now: () => string;
+  private readonly onBeforeRebuildReopen?: () => Promise<void>;
+  private readonly rebuildListeners = new Set<() => void>();
   private db: SqliteDatabase | null;
   private lifecycleTail: Promise<void> = Promise.resolve();
 
@@ -679,12 +853,14 @@ class SqliteCacheStore implements CacheStore {
     driver: SqliteDatabaseDriver,
     db: SqliteDatabase,
     now: () => string,
+    onBeforeRebuildReopen?: () => Promise<void>,
   ) {
     this.dbPath = dbPath;
     this.schemaVersion = schemaVersion;
     this.driver = driver;
     this.db = db;
     this.now = now;
+    this.onBeforeRebuildReopen = onBeforeRebuildReopen;
   }
 
   private runSerialized<T>(fn: (db: SqliteDatabase) => Promise<T>): Promise<T> {
@@ -889,6 +1065,9 @@ class SqliteCacheStore implements CacheStore {
         this.db = null;
       }
       await this.driver.deleteFile(this.dbPath);
+      if (this.onBeforeRebuildReopen) {
+        await this.onBeforeRebuildReopen();
+      }
       const fresh = await this.driver.open(this.dbPath);
       try {
         await configureCachePragmas(fresh);
@@ -903,7 +1082,25 @@ class SqliteCacheStore implements CacheStore {
       () => undefined,
       () => undefined,
     );
-    return run;
+    return run.then(() => {
+      for (const listener of [...this.rebuildListeners]) {
+        if (!this.rebuildListeners.has(listener)) {
+          continue;
+        }
+        try {
+          listener();
+        } catch {
+          // Never let a post-rebuild listener abort cache rebuild completion.
+        }
+      }
+    });
+  }
+
+  onRebuild(listener: () => void): () => void {
+    this.rebuildListeners.add(listener);
+    return () => {
+      this.rebuildListeners.delete(listener);
+    };
   }
 
   close(): Promise<void> {
@@ -938,8 +1135,16 @@ export async function openCacheDatabase(
     options.dbPath,
     options.driver,
     schemaVersion,
+    options.onBeforeRebuildReopen,
   );
 
-  const store = new SqliteCacheStore(options.dbPath, schemaVersion, options.driver, db, now);
+  const store = new SqliteCacheStore(
+    options.dbPath,
+    schemaVersion,
+    options.driver,
+    db,
+    now,
+    options.onBeforeRebuildReopen,
+  );
   return { store, rebuilt, previousSchemaVersion };
 }

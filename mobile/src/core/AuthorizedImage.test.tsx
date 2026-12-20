@@ -1,7 +1,17 @@
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+
 import { act, render, screen, waitFor } from '@testing-library/react-native';
 import React from 'react';
 import { Text } from 'react-native';
 
+import { createAutomaticFileCache, openMobileStorage } from '../storage';
+import {
+  createNodeBinaryFileStore,
+  createNodeSqliteDriver,
+  createNodeStorageFilesystem,
+} from '../storage/node-sqlite-adapter';
 import {
   AuthorizedImage,
   clearAuthorizedImageCache,
@@ -312,5 +322,107 @@ describe('AuthorizedImage (Spec #13 & #1111)', () => {
     });
     expect(screen.queryByTestId('bimi-tiny-ps-fallback')).toBeNull();
     expect(JSON.stringify(view.toJSON())).not.toContain('"type":"Image"');
+  });
+
+  it('stores large raster images in AutomaticFileCache and revalidates with If-None-Match 304 after memory cache clears', async () => {
+    const tempDir = await mkdtemp(path.join(tmpdir(), 'outpost-auth-img-lru-'));
+    const filesystem = createNodeStorageFilesystem();
+    const binaryFiles = createNodeBinaryFileStore();
+    const storage = await openMobileStorage({
+      roots: {
+        persistentBaseDir: path.join(tempDir, 'persistent'),
+        cacheBaseDir: path.join(tempDir, 'caches'),
+        handoffBaseDir: path.join(tempDir, 'handoff'),
+      },
+      scope: { instanceUrl: 'https://outpost.example.test', userId: 'usr_img' },
+      driver: createNodeSqliteDriver(),
+      filesystem,
+    });
+
+    try {
+      const lru = createAutomaticFileCache({
+        cacheStore: storage.cache,
+        automaticCacheDir: storage.layout.automaticCacheDir,
+        filesystem,
+        binaryFiles,
+        maxBytes: 1024 * 1024,
+      });
+
+      // Exceed INLINE_DATA_URI_MAX_BYTES (256 KiB) so AuthorizedImage persists to the LRU disk cache.
+      const largePng = new Uint8Array(260 * 1024).fill(0x42);
+      const receivedIfNoneMatch: (string | null)[] = [];
+      const fetchMock = jest.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
+        const headers = new Headers(init?.headers);
+        const inm = headers.get('if-none-match');
+        receivedIfNoneMatch.push(inm);
+        if (inm === '"photo-v1"') {
+          return {
+            ok: false,
+            status: 304,
+            headers: { get: (n: string) => (n.toLowerCase() === 'etag' ? '"photo-v1"' : null) },
+            arrayBuffer: async () => new ArrayBuffer(0),
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          headers: {
+            get: (n: string) => {
+              const lower = n.toLowerCase();
+              if (lower === 'content-type') return 'image/jpeg';
+              if (lower === 'etag') return '"photo-v1"';
+              return null;
+            },
+          },
+          arrayBuffer: async () => largePng.buffer,
+        };
+      }) as unknown as typeof fetch;
+
+      const first = await render(
+        <AuthorizedImage
+          testID="large-lru-photo"
+          uri="/api/v1/contacts/cnt_large/photo"
+          instanceUrl="https://outpost.example.test"
+          getAccessToken={async () => 'tok-lru'}
+          automaticFileCache={lru}
+          fetchImpl={fetchMock}
+          fallback={<Text testID="large-fallback">LG</Text>}
+        />,
+      );
+
+      let firstUri = '';
+      await waitFor(() => {
+        const src = screen.getByTestId('large-lru-photo').props.source as { uri: string };
+        expect(src.uri).toContain('auth-images/');
+        firstUri = src.uri;
+      });
+      expect(receivedIfNoneMatch).toEqual([null]);
+      await first.unmount();
+
+      // Simulate cold restart by clearing the in-memory URL cache while keeping the LRU disk cache.
+      clearAuthorizedImageCache();
+
+      const second = await render(
+        <AuthorizedImage
+          testID="large-lru-photo-2"
+          uri="/api/v1/contacts/cnt_large/photo"
+          instanceUrl="https://outpost.example.test"
+          getAccessToken={async () => 'tok-lru'}
+          automaticFileCache={lru}
+          fetchImpl={fetchMock}
+          fallback={<Text testID="large-fallback-2">LG</Text>}
+        />,
+      );
+
+      await waitFor(() => {
+        const src = screen.getByTestId('large-lru-photo-2').props.source as { uri: string };
+        expect(src.uri).toBe(firstUri);
+      });
+      expect(receivedIfNoneMatch).toEqual([null, '"photo-v1"']);
+      await second.unmount();
+    } finally {
+      await storage.close();
+      await rm(tempDir, { recursive: true, force: true });
+    }
   });
 });

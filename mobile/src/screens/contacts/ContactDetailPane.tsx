@@ -45,8 +45,8 @@ import { AddToTasksSheet } from '@/screens/tasks/AddToTasksSheet';
 import { LinkedTasksSection } from '@/screens/tasks/LinkedTasksSection';
 import type { CacheStore } from '@/storage';
 import {
-  resolveScopedCacheTargetFile,
-  safeDeleteExpoFile,
+  removeScopedCacheFile,
+  writeScopedCacheFile,
 } from '@/storage/scoped-cache-file';
 import { PersonAvatar } from '@/surfaces';
 import { useTheme } from '@/theme';
@@ -253,6 +253,7 @@ export function ContactDetailPane({
   const coreRuntime = useOptionalCoreRuntime();
   const mobileRuntime = useOptionalMobileRuntime();
   const automaticCacheDir = mobileRuntime?.storage?.layout.automaticCacheDir;
+  const automaticFileCache = mobileRuntime?.automaticFileCache;
   const queryClient = useQueryClient();
   const { theme } = useTheme();
   const { colors, radii, spacing, surfaceMetrics, typography } = theme;
@@ -627,7 +628,8 @@ export function ContactDetailPane({
     }
     setExportBusy(true);
     setActionError(null);
-    let tempFile: ReturnType<typeof resolveScopedCacheTargetFile> | null = null;
+    let tempFilename: string | null = null;
+    let tempFile: Awaited<ReturnType<typeof writeScopedCacheFile>>['file'] = null;
     try {
       if (exportVCard) {
         await exportVCard(contactId, displayName);
@@ -638,16 +640,19 @@ export function ContactDetailPane({
         return;
       }
       const vcardText = await exportContactVCard(apiClient, contactId);
-      const filename = sanitizeVCardFilename(displayName, contactId);
-      tempFile = resolveScopedCacheTargetFile(
+      tempFilename = sanitizeVCardFilename(displayName, contactId);
+      const written = await writeScopedCacheFile({
+        automaticCache: automaticFileCache,
         automaticCacheDir,
-        'exports',
-        filename,
-      );
-      tempFile.write(vcardText);
+        subDir: 'exports',
+        filename: tempFilename,
+        bytes: new TextEncoder().encode(vcardText),
+        mimeType: 'text/vcard',
+      });
+      tempFile = written.file;
       const available = await Sharing.isAvailableAsync();
       if (available) {
-        await Sharing.shareAsync(tempFile.uri, {
+        await Sharing.shareAsync(written.uri, {
           mimeType: 'text/vcard',
           UTI: 'public.vcard',
           dialogTitle: `Export ${displayName}`,
@@ -656,12 +661,20 @@ export function ContactDetailPane({
     } catch (err) {
       setActionError(err instanceof Error ? err.message : 'Could not export vCard.');
     } finally {
-      safeDeleteExpoFile(tempFile);
+      if (tempFilename) {
+        await removeScopedCacheFile({
+          automaticCache: automaticFileCache,
+          subDir: 'exports',
+          filename: tempFilename,
+          file: tempFile,
+        }).catch(() => undefined);
+      }
       setExportBusy(false);
     }
   }, [
     apiClient,
     automaticCacheDir,
+    automaticFileCache,
     contactId,
     displayName,
     exportBusy,

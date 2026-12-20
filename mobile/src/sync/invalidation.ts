@@ -1,6 +1,7 @@
 import type { QueryClient, QueryKey } from '@tanstack/react-query';
 
 import type { CacheStore } from '../storage/cache-db';
+import type { OfflineNotesHydrator } from '../storage/notes-offline-hydrator';
 import { reconcileSearchIndexForSyncChanges } from '../storage/search-index';
 import type { SyncChangeItem } from './types';
 
@@ -96,9 +97,9 @@ export function createPreferencesInvalidationRegistry(
 
 /**
  * Builds a `SyncPillarInvalidationRegistry` that keeps all default `mail`,
- * `contacts`, `calendar`, and `tasks` TanStack Query invalidations intact while
- * reconciling `cache.db`'s offline FTS5 search tables against delete tombstones,
- * moves, archives, and trash updates.
+ * `contacts`, `calendar`, `tasks`, `notes`, and `drive` TanStack Query
+ * invalidations intact while reconciling `cache.db`'s offline FTS5 search
+ * tables against delete tombstones, moves, archives, and trash updates.
  */
 export function createSearchIndexInvalidationRegistry(
   cacheStore: CacheStore,
@@ -112,6 +113,26 @@ export function createSearchIndexInvalidationRegistry(
     contacts: handleChange,
     calendar: handleChange,
     tasks: handleChange,
+    notes: handleChange,
+    drive: handleChange,
+  };
+}
+
+/**
+ * Builds a `SyncPillarInvalidationRegistry` that keeps default `notes` and
+ * `drive` TanStack Query invalidations intact while coalescing changed note IDs
+ * from a sync batch into a single incremental refresh of `notes_offline_text`.
+ */
+export function createNotesHydratorInvalidationRegistry(
+  hydrator: OfflineNotesHydrator,
+): SyncPillarInvalidationRegistry {
+  const handleChange: SyncPillarInvalidator = (queryClient, change) => {
+    invalidateDefaultQueriesForChange(queryClient, change);
+    hydrator.queueSyncChanges([change]);
+  };
+  return {
+    notes: handleChange,
+    drive: handleChange,
   };
 }
 

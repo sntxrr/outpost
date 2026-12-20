@@ -17,7 +17,7 @@ import { Pressable, StyleSheet, Text, View } from 'react-native';
 
 import { useOptionalMobileRuntime } from '@/core';
 import { MOBILE_PROTOCOL_HEADER, normalizeInstanceUrl } from '@/core/http';
-import { resolveScopedCacheTargetFile } from '@/storage/scoped-cache-file';
+import { downloadScopedCacheFile } from '@/storage/scoped-cache-file';
 import { chromeMetrics as designChromeMetrics, useTheme } from '@/theme';
 
 import type { MailAttachmentMeta } from './mail-queries';
@@ -112,6 +112,8 @@ export function AttachmentBar({
   const { theme } = useTheme();
   const { colors, radii, spacing, typography } = theme;
   const mobileRuntime = useOptionalMobileRuntime();
+  const automaticFileCache = mobileRuntime?.automaticFileCache;
+  const automaticCacheDir = mobileRuntime?.storage?.layout.automaticCacheDir;
   const [busyPartId, setBusyPartId] = useState<string | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
 
@@ -136,17 +138,20 @@ export function AttachmentBar({
       if (token) {
         headers.Authorization = `Bearer ${token}`;
       }
-      const targetFile = resolveScopedCacheTargetFile(
-        mobileRuntime?.storage?.layout.automaticCacheDir,
-        'mail-attachments',
-        sanitizeCacheFilename(messageId, attachment),
-      );
-      return File.downloadFileAsync(partUrl, targetFile, {
+      const downloaded = await downloadScopedCacheFile({
+        automaticCache: automaticFileCache,
+        automaticCacheDir,
+        subDir: 'mail-attachments',
+        filename: sanitizeCacheFilename(messageId, attachment),
+        url: partUrl,
         headers,
-        idempotent: true,
+        streamToDisk: true,
+        fallbackSizeBytes: attachment.size_bytes,
+        mimeType: attachment.content_type || null,
       });
+      return downloaded.file;
     },
-    [getAccessToken, instanceUrl, messageId, mobileRuntime?.storage?.layout.automaticCacheDir],
+    [automaticCacheDir, automaticFileCache, getAccessToken, instanceUrl, messageId],
   );
 
   const handlePreview = useCallback(
