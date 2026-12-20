@@ -8,6 +8,7 @@ import {
   composeInvalidationRegistries,
   createPreferencesInvalidationRegistry,
   createSearchIndexInvalidationRegistry,
+  defaultQueryKeysForChange,
   invalidateQueriesForChanges,
 } from '../sync';
 import {
@@ -18,8 +19,12 @@ import {
   clearRecentActivity,
   clearRecentOpenedItems,
   clearRecentSearches,
+  evictCalendarSearchItems,
+  evictCalendarSearchItemsByCalendar,
   evictContactSearchItems,
   evictMailSearchItems,
+  evictTaskSearchItems,
+  evictTaskSearchItemsByColumn,
   listRecentOpenedItems,
   listRecentSearches,
   openCacheDatabase,
@@ -29,15 +34,22 @@ import {
   recordRecentSearch,
   removeRecentOpenedItem,
   removeRecentSearch,
+  searchCalendarOffline,
   searchContactsOffline,
   searchMailOffline,
   searchOfflineUnified,
+  searchTasksOffline,
+  upsertCalendarEventsFromDocuments,
+  upsertCalendarOccurrences,
+  upsertCalendarSearchItems,
   upsertContactFromDetail,
   upsertContactSearchItems,
   upsertContactsFromSummaries,
   upsertMailConversationsFromSummaries,
   upsertMailMessagesFromSummaries,
   upsertMailSearchItems,
+  upsertTaskSearchItems,
+  upsertTasksFromResources,
 } from './index';
 import {
   createNodeSqliteDriver,
@@ -45,7 +57,7 @@ import {
 } from './node-sqlite-adapter';
 import type { StorageRootPaths } from './paths';
 
-describe('Wave 1 offline FTS5 search index & recent activity (cache.db v2)', () => {
+describe('Wave 2 offline FTS5 search index & recent activity (cache.db v3)', () => {
   let tempDir: string;
   let roots: StorageRootPaths;
 
@@ -62,51 +74,51 @@ describe('Wave 1 offline FTS5 search index & recent activity (cache.db v2)', () 
     await rm(tempDir, { recursive: true, force: true });
   });
 
-  it('bumps CACHE_SCHEMA_VERSION to 2 and triggers clean cache-only rebuild from v1 without touching durable.db', async () => {
-    expect(CACHE_SCHEMA_VERSION).toBe(2);
+  it('bumps CACHE_SCHEMA_VERSION to 3 and triggers clean cache-only rebuild from v2 without touching durable.db', async () => {
+    expect(CACHE_SCHEMA_VERSION).toBe(3);
 
     const driver = createNodeSqliteDriver();
     const filesystem = createNodeStorageFilesystem();
     const scope = { instanceUrl: 'https://outpost.example.test', userId: 'usr_maya' };
-
-    const v1 = await openMobileStorage({
-      roots,
-      scope,
-      driver,
-      filesystem,
-      cacheSchemaVersion: 1,
-    });
-    try {
-      await v1.durable.enqueuePendingChange({
-        id: 'chg_durable_v1_survives',
-        itemKey: 'mail:draft_1',
-        entityType: 'mail_draft',
-        entityId: 'draft_1',
-        action: 'mail.send',
-        payload: { subject: 'Must survive cache v1->v2 rebuild' },
-        idempotencyKey: 'idem-v1-v2',
-      });
-      await v1.cache.setSyncCursor('55');
-    } finally {
-      await v1.close();
-    }
 
     const v2 = await openMobileStorage({
       roots,
       scope,
       driver,
       filesystem,
+      cacheSchemaVersion: 2,
     });
     try {
-      expect(v2.cacheRebuiltOnOpen).toBe(true);
-      expect(v2.previousCacheSchemaVersion).toBe(1);
-      expect(v2.cache.schemaVersion).toBe(2);
-      expect(await v2.cache.getSyncCursor()).toBeNull();
-      expect((await v2.durable.getPendingChangeById('chg_durable_v1_survives'))?.id).toBe(
-        'chg_durable_v1_survives',
+      await v2.durable.enqueuePendingChange({
+        id: 'chg_durable_v2_survives',
+        itemKey: 'mail:draft_1',
+        entityType: 'mail_draft',
+        entityId: 'draft_1',
+        action: 'mail.send',
+        payload: { subject: 'Must survive cache v2->v3 rebuild' },
+        idempotencyKey: 'idem-v2-v3',
+      });
+      await v2.cache.setSyncCursor('55');
+    } finally {
+      await v2.close();
+    }
+
+    const v3 = await openMobileStorage({
+      roots,
+      scope,
+      driver,
+      filesystem,
+    });
+    try {
+      expect(v3.cacheRebuiltOnOpen).toBe(true);
+      expect(v3.previousCacheSchemaVersion).toBe(2);
+      expect(v3.cache.schemaVersion).toBe(3);
+      expect(await v3.cache.getSyncCursor()).toBeNull();
+      expect((await v3.durable.getPendingChangeById('chg_durable_v2_survives'))?.id).toBe(
+        'chg_durable_v2_survives',
       );
 
-      const tables = await v2.cache.withDatabase(async (db) => {
+      const tables = await v3.cache.withDatabase(async (db) => {
         const rows = await db.getAll<{ name: string }>(
           `SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'`,
         );
@@ -118,12 +130,16 @@ describe('Wave 1 offline FTS5 search index & recent activity (cache.db v2)', () 
           'mail_search_fts',
           'contacts_search_items',
           'contacts_search_fts',
+          'calendar_search_items',
+          'calendar_search_fts',
+          'tasks_search_items',
+          'tasks_search_fts',
           'recent_searches',
           'recent_opened_items',
         ]),
       );
     } finally {
-      await v2.close();
+      await v3.close();
     }
   });
 
@@ -131,29 +147,32 @@ describe('Wave 1 offline FTS5 search index & recent activity (cache.db v2)', () 
     const driver = createNodeSqliteDriver();
     const cachePath = path.join(tempDir, 'cache.db');
 
-    const first = await openCacheDatabase({ dbPath: cachePath, driver });
-    try {
-      await first.store.setSyncCursor('12');
-      await first.store.withDatabase(async (db) => {
-        await db.exec('DROP TABLE mail_search_fts');
-      });
-    } finally {
-      await first.store.close();
-    }
+    for (const table of ['mail_search_fts', 'calendar_search_fts', 'tasks_search_fts'] as const) {
+      const first = await openCacheDatabase({ dbPath: cachePath, driver });
+      try {
+        await first.store.setSyncCursor('12');
+        await first.store.withDatabase(async (db) => {
+          await db.exec(`DROP TABLE ${table}`);
+        });
+      } finally {
+        await first.store.close();
+      }
 
-    const reopened = await openCacheDatabase({ dbPath: cachePath, driver });
-    try {
-      expect(reopened.rebuilt).toBe(true);
-      expect(await reopened.store.getSyncCursor()).toBeNull();
-      const hasTable = await reopened.store.withDatabase(async (db) => {
-        const row = await db.getFirst<{ name: string }>(
-          `SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'mail_search_fts'`,
-        );
-        return row?.name ?? null;
-      });
-      expect(hasTable).toBe('mail_search_fts');
-    } finally {
-      await reopened.store.close();
+      const reopened = await openCacheDatabase({ dbPath: cachePath, driver });
+      try {
+        expect(reopened.rebuilt).toBe(true);
+        expect(await reopened.store.getSyncCursor()).toBeNull();
+        const hasTable = await reopened.store.withDatabase(async (db) => {
+          const row = await db.getFirst<{ name: string }>(
+            `SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?`,
+            [table],
+          );
+          return row?.name ?? null;
+        });
+        expect(hasTable).toBe(table);
+      } finally {
+        await reopened.store.close();
+      }
     }
   });
 
@@ -493,18 +512,71 @@ describe('Wave 1 offline FTS5 search index & recent activity (cache.db v2)', () 
           phones: ['+1 206 555 0144'],
         },
       ]);
+      await upsertCalendarSearchItems(store, [
+        {
+          eventId: 'evt_solstice',
+          calendarId: 'cal_work',
+          calendarName: 'Work',
+          summary: 'Solstice Banquet',
+          start: '2026-12-21T18:00:00Z',
+          end: '2026-12-21T20:00:00Z',
+        },
+      ]);
+      await upsertTaskSearchItems(store, [
+        {
+          taskId: 'tsk_solstice',
+          taskNumber: 21,
+          ref: 'T-21',
+          columnId: 'col_inbox',
+          title: 'Confirm Solstice menu',
+          priority: 'high',
+        },
+      ]);
 
       const all = await searchOfflineUnified(store, 'solstice');
       expect(all.mail.map((m) => m.messageId).sort()).toEqual(['msg_1', 'msg_2']);
       expect(all.contacts.map((c) => c.contactId)).toEqual(['cnt_solstice']);
+      expect(all.calendar.map((e) => e.eventId)).toEqual(['evt_solstice']);
+      expect(all.tasks.map((t) => t.taskId)).toEqual(['tsk_solstice']);
 
       const mailOnly = await searchOfflineUnified(store, 'solstice', { scope: 'mail' });
       expect(mailOnly.mail).toHaveLength(2);
       expect(mailOnly.contacts).toEqual([]);
+      expect(mailOnly.calendar).toEqual([]);
+      expect(mailOnly.tasks).toEqual([]);
 
       const contactsOnly = await searchOfflineUnified(store, 'solstice', { scope: 'contacts' });
       expect(contactsOnly.mail).toEqual([]);
       expect(contactsOnly.contacts).toHaveLength(1);
+      expect(contactsOnly.calendar).toEqual([]);
+      expect(contactsOnly.tasks).toEqual([]);
+
+      const calendarOnly = await searchOfflineUnified(store, 'solstice', {
+        scope: 'calendar',
+        calendar: { calendarId: 'cal_work' },
+      });
+      expect(calendarOnly.mail).toEqual([]);
+      expect(calendarOnly.contacts).toEqual([]);
+      expect(calendarOnly.calendar.map((e) => e.eventId)).toEqual(['evt_solstice']);
+      expect(calendarOnly.tasks).toEqual([]);
+
+      const tasksOnly = await searchOfflineUnified(store, 'solstice', {
+        scope: 'tasks',
+        tasks: { highPriority: true },
+      });
+      expect(tasksOnly.mail).toEqual([]);
+      expect(tasksOnly.contacts).toEqual([]);
+      expect(tasksOnly.calendar).toEqual([]);
+      expect(tasksOnly.tasks.map((t) => t.taskId)).toEqual(['tsk_solstice']);
+
+      // Empty query returns empty arrays for all 4 scopes.
+      expect(await searchOfflineUnified(store, '   ')).toEqual({
+        query: '',
+        mail: [],
+        contacts: [],
+        calendar: [],
+        tasks: [],
+      });
     } finally {
       await store.close();
     }
@@ -959,6 +1031,908 @@ describe('Wave 1 offline FTS5 search index & recent activity (cache.db v2)', () 
       });
       expect(starredWithAttachment.map((h) => h.messageId)).toEqual(['msg_unified']);
     } finally {
+      await store.close();
+    }
+  });
+
+  it('indexes Calendar events and occurrences with diacritic-folded FTS5, calendar/date-range filters, and eviction', async () => {
+    const driver = createNodeSqliteDriver();
+    const cachePath = path.join(tempDir, 'cache-calendar.db');
+    const { store } = await openCacheDatabase({ dbPath: cachePath, driver });
+
+    try {
+      await upsertCalendarEventsFromDocuments(
+        store,
+        [
+          {
+            id: 'evt_cafe',
+            calendar_id: 'cal_work',
+            summary: 'Café kickoff & résumé review',
+            location: 'Zürich Studio Room B',
+            description: 'Review Q4 milestones with the design team.',
+            attendees: ['Renée Müller <renee@studio-nord.example>'],
+            start: '2026-12-20T14:00:00Z',
+            end: '2026-12-20T15:00:00Z',
+            wall_start: '2026-12-20T09:00:00',
+            wall_end: '2026-12-20T10:00:00',
+            timezone: 'America/New_York',
+            recurring: false,
+            etag: '"evt_cafe-1"',
+          },
+          {
+            id: 'evt_retreat',
+            calendar_id: 'cal_personal',
+            summary: 'Alpine Retreat',
+            location: 'Chamonix',
+            description: 'Annual winter cabin stay.',
+            attendees: [],
+            start: '2026-12-24',
+            end: '2026-12-27',
+            wall_start: '2026-12-24',
+            wall_end: '2026-12-27',
+            recurring: false,
+            etag: '"evt_retreat-1"',
+          },
+        ],
+        {
+          calendarNameById: {
+            cal_work: 'Work',
+            cal_personal: 'Personal',
+          },
+        },
+      );
+
+      // Re-hydrating evt_cafe via summary/occurrence with the SAME etag keeps richer location/attendees/description.
+      await upsertCalendarOccurrences(
+        store,
+        [
+          {
+            id: 'evt_cafe',
+            calendar_id: 'cal_work',
+            summary: 'Café kickoff & résumé review',
+            start: '2026-12-20T14:00:00Z',
+            end: '2026-12-20T15:00:00Z',
+            recurring: false,
+            etag: '"evt_cafe-1"',
+          },
+          {
+            id: 'evt_occ_only',
+            calendar_id: 'cal_work',
+            summary: 'Solstice Sync',
+            start: '2026-12-21T16:00:00Z',
+            end: '2026-12-21T16:30:00Z',
+            recurring: true,
+            recurrence_id: '2026-12-21T16:00:00Z',
+            etag: '"evt_occ_only-1"',
+            occurrence_details: {
+              location: 'Boardroom 4',
+              description: 'Weekly solstice sync',
+              attendees: ['claire@solstice.example'],
+            },
+          },
+          {
+            id: 'evt_occ_only',
+            calendar_id: 'cal_work',
+            summary: 'Solstice Sync',
+            start: '2026-12-28T16:00:00Z',
+            end: '2026-12-28T16:30:00Z',
+            recurring: true,
+            recurrence_id: '2026-12-28T16:00:00Z',
+            etag: '"evt_occ_only-1"',
+            occurrence_details: {
+              location: 'Boardroom 4',
+              description: 'Weekly solstice sync',
+              attendees: ['claire@solstice.example'],
+            },
+          },
+        ],
+        { calendarNameById: new Map([['cal_work', 'Work']]) },
+      );
+
+      // Diacritic-folded summary, location, attendee, and description queries match.
+      expect((await searchCalendarOffline(store, 'cafe resume')).map((h) => h.eventId)).toEqual([
+        'evt_cafe',
+      ]);
+      expect((await searchCalendarOffline(store, 'zurich')).map((h) => h.eventId)).toEqual([
+        'evt_cafe',
+      ]);
+      expect((await searchCalendarOffline(store, 'renee muller')).map((h) => h.eventId)).toEqual([
+        'evt_cafe',
+      ]);
+      expect((await searchCalendarOffline(store, 'milestones')).map((h) => h.eventId)).toEqual([
+        'evt_cafe',
+      ]);
+
+      // Multiple cached occurrences with identical text deduplicate to one hit per series.
+      const solsticeNoRange = await searchCalendarOffline(store, 'solstice');
+      expect(solsticeNoRange.map((h) => h.eventId)).toEqual(['evt_occ_only']);
+
+      // Date range selects the matching cached occurrence in range.
+      const solsticeLateDec = await searchCalendarOffline(store, 'solstice', {
+        start: '2026-12-27',
+        end: '2026-12-30',
+        timezone: 'UTC',
+      });
+      expect(solsticeLateDec).toHaveLength(1);
+      expect(solsticeLateDec[0]?.start).toBe('2026-12-28T16:00:00Z');
+      expect(solsticeLateDec[0]?.recurrenceId).toBe('2026-12-28T16:00:00Z');
+
+      // Multi-day all-day event overlaps middle day (2026-12-25) and stops before exclusive end (2026-12-27).
+      expect(
+        (
+          await searchCalendarOffline(store, 'retreat', {
+            start: '2026-12-25',
+            end: '2026-12-26',
+            timezone: 'UTC',
+          })
+        ).map((h) => h.eventId),
+      ).toEqual(['evt_retreat']);
+      expect(
+        await searchCalendarOffline(store, 'retreat', {
+          start: '2026-12-27',
+          end: '2026-12-28',
+          timezone: 'UTC',
+        }),
+      ).toEqual([]);
+
+      // Calendar filter + filter-only (empty query) search.
+      expect(
+        (await searchCalendarOffline(store, '', { calendarId: 'cal_personal' })).map(
+          (h) => h.eventId,
+        ),
+      ).toEqual(['evt_retreat']);
+      expect(await searchCalendarOffline(store, '')).toEqual([]);
+
+      // Updating an event replaces FTS5 text cleanly.
+      await upsertCalendarSearchItems(store, [
+        {
+          eventId: 'evt_cafe',
+          calendarId: 'cal_work',
+          calendarName: 'Work',
+          summary: 'Renamed roadmap sync',
+          start: '2026-12-20T14:00:00Z',
+          end: '2026-12-20T15:00:00Z',
+        },
+      ]);
+      expect(await searchCalendarOffline(store, 'cafe')).toEqual([]);
+      expect((await searchCalendarOffline(store, 'roadmap')).map((h) => h.eventId)).toEqual([
+        'evt_cafe',
+      ]);
+
+      // Explicit eviction by eventId and by calendarId.
+      expect(await evictCalendarSearchItems(store, ['evt_occ_only'])).toBe(2);
+      expect(await searchCalendarOffline(store, 'solstice')).toEqual([]);
+      expect(await evictCalendarSearchItemsByCalendar(store, 'cal_work')).toBe(1);
+      expect(await searchCalendarOffline(store, 'roadmap')).toEqual([]);
+    } finally {
+      await store.close();
+    }
+  });
+
+  it('expands repeating Calendar events via calendar-primitives/recurrence when filtering offline by date range', async () => {
+    const driver = createNodeSqliteDriver();
+    const cachePath = path.join(tempDir, 'cache-calendar-recur.db');
+    const { store } = await openCacheDatabase({ dbPath: cachePath, driver });
+
+    try {
+      await upsertCalendarEventsFromDocuments(store, [
+        {
+          id: 'evt_weekly_standup',
+          calendar_id: 'cal_work',
+          summary: 'Engineering Standup',
+          start: '2026-01-05T14:00:00Z', // Monday 09:00 America/New_York (EST)
+          end: '2026-01-05T14:30:00Z',
+          wall_start: '2026-01-05T09:00:00',
+          wall_end: '2026-01-05T09:30:00',
+          timezone: 'America/New_York',
+          recurring: true,
+          recurrence: {
+            frequency: 'weekly',
+            interval: 2,
+            weekdays: ['MO', 'WE'],
+          },
+          etag: '"evt_weekly_standup-1"',
+        },
+        {
+          id: 'evt_monthly_31',
+          calendar_id: 'cal_work',
+          summary: 'Month-End Close',
+          start: '2026-01-31',
+          end: '2026-02-01',
+          wall_start: '2026-01-31',
+          wall_end: '2026-02-01',
+          recurring: true,
+          recurrence: {
+            frequency: 'monthly',
+            monthly_by: 'date',
+          },
+          etag: '"evt_monthly_31-1"',
+        },
+        {
+          id: 'evt_monthly_weekday',
+          calendar_id: 'cal_work',
+          summary: 'Board Governance',
+          start: '2026-01-13T15:00:00Z', // 2nd Tuesday of Jan 2026
+          end: '2026-01-13T16:00:00Z',
+          wall_start: '2026-01-13T15:00:00',
+          wall_end: '2026-01-13T16:00:00',
+          timezone: 'UTC',
+          recurring: true,
+          recurrence: {
+            frequency: 'monthly',
+            monthly_by: 'weekday',
+          },
+          etag: '"evt_monthly_weekday-1"',
+        },
+        {
+          id: 'evt_count_limited',
+          calendar_id: 'cal_work',
+          summary: 'Onboarding Sprint',
+          start: '2026-03-01',
+          end: '2026-03-02',
+          wall_start: '2026-03-01',
+          wall_end: '2026-03-02',
+          recurring: true,
+          recurrence: {
+            frequency: 'daily',
+            count: 3,
+          },
+          etag: '"evt_count_limited-1"',
+        },
+        {
+          id: 'evt_until_limited',
+          calendar_id: 'cal_personal',
+          summary: 'Guitar Lesson',
+          start: '2026-04-02',
+          end: '2026-04-03',
+          wall_start: '2026-04-02',
+          wall_end: '2026-04-03',
+          recurring: true,
+          recurrence: {
+            frequency: 'weekly',
+            until: '2026-04-16',
+          },
+          etag: '"evt_until_limited-1"',
+        },
+        {
+          id: 'evt_yearly_ical',
+          calendar_id: 'cal_personal',
+          summary: 'Founding Anniversary',
+          start: '2024-02-29',
+          end: '2024-03-01',
+          wall_start: '2024-02-29',
+          wall_end: '2024-03-01',
+          recurring: true,
+          icalendar: 'BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nRRULE:FREQ=YEARLY\r\nEND:VEVENT\r\nEND:VCALENDAR',
+          etag: '"evt_yearly_ical-1"',
+        },
+      ]);
+
+      // Bi-weekly MO/WE standup: Jan 5 & 7 (week 0), skip week 1 (Jan 12 & 14), hit week 2 (Jan 19 & 21).
+      expect(
+        await searchCalendarOffline(store, 'standup', {
+          start: '2026-01-12',
+          end: '2026-01-16',
+          timezone: 'America/New_York',
+        }),
+      ).toEqual([]);
+
+      const standupJan21 = await searchCalendarOffline(store, 'standup', {
+        start: '2026-01-20',
+        end: '2026-01-22',
+        timezone: 'America/New_York',
+      });
+      expect(standupJan21).toHaveLength(1);
+      expect(standupJan21[0]?.eventId).toBe('evt_weekly_standup');
+      expect(standupJan21[0]?.start).toBe('2026-01-21T14:00:00.000Z');
+
+      // DST check: after US spring-forward (Mar 8, 2026), 09:00 America/New_York is 13:00Z (EDT), not 14:00Z.
+      const standupEdt = await searchCalendarOffline(store, 'standup', {
+        start: '2026-03-16',
+        end: '2026-03-17',
+        timezone: 'America/New_York',
+      });
+      expect(standupEdt).toHaveLength(1);
+      expect(standupEdt[0]?.start).toBe('2026-03-16T13:00:00.000Z');
+
+      // Monthly on the 31st skips February and hits March 31.
+      expect(
+        await searchCalendarOffline(store, 'Month-End', {
+          start: '2026-02-01',
+          end: '2026-03-01',
+          timezone: 'UTC',
+        }),
+      ).toEqual([]);
+      const mar31 = await searchCalendarOffline(store, 'Month-End', {
+        start: '2026-03-31',
+        end: '2026-04-01',
+        timezone: 'UTC',
+      });
+      expect(mar31).toHaveLength(1);
+      expect(mar31[0]?.start).toBe('2026-03-31');
+
+      // Monthly on the 2nd Tuesday hits Feb 10, 2026.
+      const febBoard = await searchCalendarOffline(store, 'Governance', {
+        start: '2026-02-10',
+        end: '2026-02-11',
+        timezone: 'UTC',
+      });
+      expect(febBoard).toHaveLength(1);
+      expect(febBoard[0]?.start).toBe('2026-02-10T15:00:00.000Z');
+
+      // Count-limited daily rule (Mar 1, 2, 3) matches Mar 3 but NOT Mar 4.
+      expect(
+        (
+          await searchCalendarOffline(store, 'Onboarding', {
+            start: '2026-03-03',
+            end: '2026-03-04',
+            timezone: 'UTC',
+          })
+        ).map((h) => h.start),
+      ).toEqual(['2026-03-03']);
+      expect(
+        await searchCalendarOffline(store, 'Onboarding', {
+          start: '2026-03-04',
+          end: '2026-03-10',
+          timezone: 'UTC',
+        }),
+      ).toEqual([]);
+
+      // Until-limited weekly rule matches Apr 16 (inclusive) but NOT Apr 23.
+      expect(
+        (
+          await searchCalendarOffline(store, 'Guitar', {
+            start: '2026-04-16',
+            end: '2026-04-17',
+            timezone: 'UTC',
+          })
+        ).map((h) => h.start),
+      ).toEqual(['2026-04-16']);
+      expect(
+        await searchCalendarOffline(store, 'Guitar', {
+          start: '2026-04-23',
+          end: '2026-04-24',
+          timezone: 'UTC',
+        }),
+      ).toEqual([]);
+
+      // Yearly Feb 29 (parsed from RRULE in icalendar) skips non-leap 2026 and hits leap 2028.
+      expect(
+        await searchCalendarOffline(store, 'Anniversary', {
+          start: '2026-02-01',
+          end: '2026-03-05',
+          timezone: 'UTC',
+        }),
+      ).toEqual([]);
+      expect(
+        (
+          await searchCalendarOffline(store, 'Anniversary', {
+            start: '2028-02-29',
+            end: '2028-03-01',
+            timezone: 'UTC',
+          })
+        ).map((h) => h.start),
+      ).toEqual(['2028-02-29']);
+    } finally {
+      await store.close();
+    }
+  });
+
+  it('indexes Tasks & Subtasks with diacritic-folded FTS5, T- refs, and all Task filter predicates', async () => {
+    const driver = createNodeSqliteDriver();
+    const cachePath = path.join(tempDir, 'cache-tasks.db');
+    const { store } = await openCacheDatabase({ dbPath: cachePath, driver });
+
+    const today = '2026-12-20';
+
+    try {
+      await upsertTasksFromResources(
+        store,
+        [
+          {
+            id: 'tsk_due_today_high',
+            task_number: 7,
+            ref: 'T-07',
+            column_id: 'col_inbox',
+            title: 'Prepare résumé & café menu',
+            description: 'Finalize the Q4 deck before the meeting.',
+            priority: 'high',
+            due_date: '2026-12-20',
+            due_time: '15:00',
+            has_recurrence: false,
+            is_blocked: true,
+            tags: ['work/planning', 'urgent'],
+            waiting_on: [{ label: 'Renée Müller', target_id: 'cnt_renee' }],
+            etag: '"tsk_due_today_high-1"',
+            updated_at: '2026-12-19T10:00:00Z',
+            subtasks: [
+              {
+                id: 'tsk_sub_1',
+                task_number: 8,
+                ref: 'T-08',
+                parent_id: 'tsk_due_today_high',
+                column_id: 'col_inbox',
+                title: 'Print handouts for café',
+                description: 'Double-sided color copies',
+                priority: 'low',
+                due_date: '2026-12-18',
+                has_recurrence: false,
+                is_blocked: false,
+                tags: ['work/planning'],
+                etag: '"tsk_sub_1-1"',
+                updated_at: '2026-12-19T10:05:00Z',
+              },
+            ],
+          },
+          {
+            id: 'tsk_done_plain',
+            task_number: 12,
+            ref: 'T-12',
+            column_id: 'col_done',
+            title: 'Submit quarterly taxes',
+            description: 'Filed electronically.',
+            priority: 'medium',
+            due_date: '2026-12-15',
+            completed_at: '2026-12-15T18:00:00Z',
+            has_recurrence: false,
+            is_blocked: false,
+            tags: ['finance'],
+            etag: '"tsk_done_plain-1"',
+            updated_at: '2026-12-15T18:00:00Z',
+          },
+          {
+            id: 'tsk_recurring_returned',
+            task_number: 14,
+            ref: 'T-14',
+            column_id: 'col_inbox',
+            title: 'Water office ferns',
+            description: 'Weekly plant care.',
+            priority: 'none',
+            due_date: '2026-12-19',
+            completed_at: '2026-12-12T10:00:00Z',
+            return_date: '2026-12-19', // return_date <= today -> counts as OPEN & OVERDUE!
+            has_recurrence: true,
+            is_blocked: false,
+            tags: ['office'],
+            etag: '"tsk_recurring_returned-1"',
+            updated_at: '2026-12-12T10:00:00Z',
+          },
+          {
+            id: 'tsk_recurring_sleeping',
+            task_number: 15,
+            ref: 'T-15',
+            column_id: 'col_done',
+            title: 'Rotate backup keys',
+            description: 'Monthly key rotation.',
+            priority: 'high',
+            due_date: '2026-12-19',
+            completed_at: '2026-12-19T09:00:00Z',
+            return_date: '2026-12-25', // return_date > today -> still DONE, not overdue!
+            has_recurrence: true,
+            is_blocked: false,
+            tags: ['security'],
+            etag: '"tsk_recurring_sleeping-1"',
+            updated_at: '2026-12-19T09:00:00Z',
+          },
+          {
+            id: 'tsk_archived',
+            task_number: 16,
+            ref: 'T-16',
+            column_id: 'col_done',
+            title: 'Archived café remodel',
+            description: 'Completed last quarter.',
+            priority: 'medium',
+            completed_at: '2026-10-01T12:00:00Z',
+            archived_at: '2026-11-01T12:00:00Z',
+            has_recurrence: false,
+            is_blocked: false,
+            tags: ['work/archive'],
+            etag: '"tsk_archived-1"',
+            updated_at: '2026-11-01T12:00:00Z',
+          },
+          {
+            id: 'tsk_trashed',
+            task_number: 17,
+            ref: 'T-17',
+            column_id: 'col_inbox',
+            title: 'Trashed café draft',
+            description: 'Discarded idea.',
+            priority: 'high',
+            deleted_at: '2026-12-18T12:00:00Z',
+            has_recurrence: false,
+            is_blocked: false,
+            tags: ['work'],
+            etag: '"tsk_trashed-1"',
+            updated_at: '2026-12-18T12:00:00Z',
+          },
+        ],
+        {
+          columnMetaById: {
+            col_inbox: { name: 'Inbox', role: 'inbox' },
+            col_done: { name: 'Done', role: 'done' },
+          },
+        },
+      );
+
+      // Default search excludes Archive and Trash, matches diacritic-folded title, description, tags, waiting_on, and T- refs (both T-7 and T-07).
+      expect(
+        (await searchTasksOffline(store, 'cafe', { today })).map((h) => h.taskId).sort(),
+      ).toEqual(['tsk_due_today_high', 'tsk_sub_1']);
+      expect(
+        (await searchTasksOffline(store, 'resume', { today })).map((h) => h.taskId),
+      ).toEqual(['tsk_due_today_high']);
+      expect(
+        (await searchTasksOffline(store, 'renee muller', { today })).map((h) => h.taskId),
+      ).toEqual(['tsk_due_today_high']);
+      expect(
+        (await searchTasksOffline(store, 'T-7', { today })).map((h) => h.taskId),
+      ).toEqual(['tsk_due_today_high']);
+      expect(
+        (await searchTasksOffline(store, 'T-07', { today })).map((h) => h.taskId),
+      ).toEqual(['tsk_due_today_high']);
+      expect(
+        (await searchTasksOffline(store, 'T-12', { today })).map((h) => h.taskId),
+      ).toEqual(['tsk_done_plain']);
+
+      // Subtask inherited parentTitle and column metadata.
+      const subHit = (await searchTasksOffline(store, 'handouts', { today }))[0];
+      expect(subHit).toMatchObject({
+        taskId: 'tsk_sub_1',
+        parentId: 'tsk_due_today_high',
+        parentTitle: 'Prepare résumé & café menu',
+        columnId: 'col_inbox',
+        columnName: 'Inbox',
+        columnRole: 'inbox',
+      });
+
+      // Every Task filter predicate works accurately (including filter-only empty query).
+      expect(
+        (await searchTasksOffline(store, '', { today, dueToday: true })).map((h) => h.taskId),
+      ).toEqual(['tsk_due_today_high']);
+
+      expect(
+        (await searchTasksOffline(store, '', { today, overdue: true })).map((h) => h.taskId).sort(),
+      ).toEqual(['tsk_recurring_returned', 'tsk_sub_1']);
+
+      expect(
+        (await searchTasksOffline(store, '', { today, highPriority: true }))
+          .map((h) => h.taskId)
+          .sort(),
+      ).toEqual(['tsk_due_today_high', 'tsk_recurring_sleeping']);
+
+      expect(
+        (await searchTasksOffline(store, '', { today, openOnly: true }))
+          .map((h) => h.taskId)
+          .sort(),
+      ).toEqual(['tsk_due_today_high', 'tsk_recurring_returned', 'tsk_sub_1']);
+
+      expect(
+        (await searchTasksOffline(store, '', { today, doneOnly: true }))
+          .map((h) => h.taskId)
+          .sort(),
+      ).toEqual(['tsk_done_plain', 'tsk_recurring_sleeping']);
+
+      expect(
+        (await searchTasksOffline(store, '', { today, blockedOnly: true })).map((h) => h.taskId),
+      ).toEqual(['tsk_due_today_high']);
+
+      expect(
+        (await searchTasksOffline(store, '', { today, recurringOnly: true }))
+          .map((h) => h.taskId)
+          .sort(),
+      ).toEqual(['tsk_recurring_returned', 'tsk_recurring_sleeping']);
+
+      expect(
+        (await searchTasksOffline(store, 'cafe', { today, inArchive: true })).map((h) => h.taskId),
+      ).toEqual(['tsk_archived']);
+
+      expect(
+        (await searchTasksOffline(store, 'cafe', { today, inTrash: true })).map((h) => h.taskId),
+      ).toEqual(['tsk_trashed']);
+
+      expect(
+        (await searchTasksOffline(store, 'cafe', { today, inArchive: true, inTrash: true }))
+          .map((h) => h.taskId)
+          .sort(),
+      ).toEqual(['tsk_archived', 'tsk_trashed']);
+
+      // Nested tag filter (`#work` matches `work/planning`) and Stage (`columnId`) filter.
+      expect(
+        (await searchTasksOffline(store, '', { today, tag: '#work' })).map((h) => h.taskId).sort(),
+      ).toEqual(['tsk_due_today_high', 'tsk_sub_1']);
+      expect(
+        (await searchTasksOffline(store, '', { today, columnId: 'col_done' }))
+          .map((h) => h.taskId)
+          .sort(),
+      ).toEqual(['tsk_done_plain', 'tsk_recurring_sleeping']);
+
+      // Empty query with no filters returns [].
+      expect(await searchTasksOffline(store, '', { today })).toEqual([]);
+
+      // Updating a task reindexes FTS5 cleanly.
+      await upsertTaskSearchItems(store, [
+        {
+          taskId: 'tsk_due_today_high',
+          taskNumber: 7,
+          ref: 'T-07',
+          columnId: 'col_inbox',
+          title: 'Renamed launch checklist',
+          priority: 'high',
+        },
+      ]);
+      expect((await searchTasksOffline(store, 'resume', { today }))).toEqual([]);
+      expect((await searchTasksOffline(store, 'checklist', { today })).map((h) => h.taskId)).toEqual([
+        'tsk_due_today_high',
+      ]);
+
+      // Explicit eviction by taskId and by columnId.
+      expect(await evictTaskSearchItems(store, ['tsk_sub_1'])).toBe(1);
+      expect(await searchTasksOffline(store, 'handouts', { today })).toEqual([]);
+      expect(await evictTaskSearchItemsByColumn(store, 'col_done')).toBe(3); // done_plain, recurring_sleeping, archived
+      expect(await searchTasksOffline(store, 'taxes', { today })).toEqual([]);
+    } finally {
+      await store.close();
+    }
+  });
+
+  it('reconciles Calendar and Task tombstones/moves/archives/trash via sync invalidation and invalidates Mail sender-photos on Contacts changes', async () => {
+    const driver = createNodeSqliteDriver();
+    const cachePath = path.join(tempDir, 'cache-sync-wave2.db');
+    const { store } = await openCacheDatabase({ dbPath: cachePath, driver });
+    const queryClient = new QueryClient();
+
+    try {
+      // Contacts changes must invalidate Mail sender-photos so updated Contact avatars refresh immediately.
+      expect(
+        defaultQueryKeysForChange({
+          seq: 1,
+          pillar: 'contacts',
+          resource_type: 'contact',
+          resource_id: 'cnt_1',
+          op: 'upsert',
+        }),
+      ).toEqual(
+        expect.arrayContaining([['contacts'], ['calendar-birthdays'], ['mail', 'sender-photos']]),
+      );
+
+      await upsertCalendarSearchItems(store, [
+        {
+          eventId: 'evt_delete',
+          calendarId: 'cal_1',
+          summary: 'Delta event delete',
+          start: '2026-12-20T10:00:00Z',
+          end: '2026-12-20T11:00:00Z',
+          etag: '"evt_delete-1"',
+        },
+        {
+          eventId: 'evt_move',
+          calendarId: 'cal_1',
+          summary: 'Delta event move',
+          start: '2026-12-20T11:00:00Z',
+          end: '2026-12-20T12:00:00Z',
+          etag: '"evt_move-1"',
+        },
+        {
+          eventId: 'evt_edited',
+          calendarId: 'cal_1',
+          summary: 'Delta event edited remotely',
+          start: '2026-12-20T12:00:00Z',
+          end: '2026-12-20T13:00:00Z',
+          etag: '"evt_edited-1"',
+        },
+        {
+          eventId: 'evt_keep',
+          calendarId: 'cal_1',
+          summary: 'Delta event stays',
+          start: '2026-12-20T13:00:00Z',
+          end: '2026-12-20T14:00:00Z',
+          etag: '"evt_keep-1"',
+        },
+        {
+          eventId: 'evt_in_doomed_cal',
+          calendarId: 'cal_doomed',
+          summary: 'Delta doomed calendar event',
+          start: '2026-12-20T14:00:00Z',
+          end: '2026-12-20T15:00:00Z',
+          etag: '"evt_in_doomed_cal-1"',
+        },
+        {
+          eventId: 'evt_trash_purge',
+          calendarId: 'cal_1',
+          summary: 'Delta trash purge',
+          start: '2026-12-20T15:00:00Z',
+          end: '2026-12-20T16:00:00Z',
+          etag: '"evt_trash_purge-1"',
+        },
+      ]);
+
+      await upsertTaskSearchItems(store, [
+        {
+          taskId: 'tsk_delete_parent',
+          taskNumber: 1,
+          ref: 'T-01',
+          columnId: 'col_inbox',
+          title: 'Delta task delete parent',
+          etag: '"tsk_delete_parent-1"',
+        },
+        {
+          taskId: 'tsk_delete_child',
+          taskNumber: 2,
+          ref: 'T-02',
+          parentId: 'tsk_delete_parent',
+          columnId: 'col_inbox',
+          title: 'Delta task delete child',
+          etag: '"tsk_delete_child-1"',
+        },
+        {
+          taskId: 'tsk_archived_remotely',
+          taskNumber: 3,
+          ref: 'T-03',
+          columnId: 'col_done',
+          title: 'Delta task archived remotely',
+          etag: '"tsk_archived_remotely-1"',
+        },
+        {
+          taskId: 'tsk_keep',
+          taskNumber: 4,
+          ref: 'T-04',
+          columnId: 'col_inbox',
+          title: 'Delta task stays fresh',
+          etag: '"tsk_keep-1"',
+        },
+        {
+          taskId: 'tsk_in_doomed_col',
+          taskNumber: 5,
+          ref: 'T-05',
+          columnId: 'col_doomed',
+          title: 'Delta task doomed stage',
+          etag: '"tsk_in_doomed_col-1"',
+        },
+      ]);
+
+      await recordRecentOpenedItem(store, {
+        pillar: 'calendar',
+        itemId: 'evt_delete',
+        title: 'Delta event delete',
+      });
+      await recordRecentOpenedItem(store, {
+        pillar: 'calendar',
+        itemId: 'evt_keep',
+        title: 'Delta event stays',
+      });
+      await recordRecentOpenedItem(store, {
+        pillar: 'tasks',
+        itemId: 'tsk_delete_parent',
+        title: 'Delta task delete parent',
+      });
+      await recordRecentOpenedItem(store, {
+        pillar: 'tasks',
+        itemId: 'tsk_keep',
+        title: 'Delta task stays fresh',
+      });
+
+      queryClient.setQueryData(['calendar', 'occurrences'], []);
+      queryClient.setQueryData(['tasks', 'list'], []);
+      queryClient.setQueryData(['tags', 'all'], []);
+      queryClient.setQueryData(['mail', 'sender-photos', 'alice@example.test'], { url: '/photo' });
+
+      // Pass ONLY the search-index invalidation registry (without options.cacheStore) to prove
+      // createSearchIndexInvalidationRegistry wires calendar & tasks reconciliation directly.
+      const registry = createSearchIndexInvalidationRegistry(store);
+
+      await invalidateQueriesForChanges(
+        queryClient,
+        [
+          {
+            seq: 1,
+            pillar: 'calendar',
+            resource_type: 'event',
+            resource_id: 'evt_delete',
+            parent_id: 'cal_1',
+            op: 'delete',
+          },
+          {
+            seq: 2,
+            pillar: 'calendar',
+            resource_type: 'event',
+            resource_id: 'evt_move',
+            parent_id: 'cal_2',
+            op: 'upsert',
+          },
+          {
+            seq: 3,
+            pillar: 'calendar',
+            resource_type: 'event',
+            resource_id: 'evt_edited',
+            parent_id: 'cal_1',
+            etag: '"evt_edited-2"',
+            op: 'upsert',
+          },
+          {
+            seq: 4,
+            pillar: 'calendar',
+            resource_type: 'event',
+            resource_id: 'evt_keep',
+            parent_id: 'cal_1',
+            etag: '"evt_keep-1"',
+            op: 'upsert',
+          },
+          {
+            seq: 5,
+            pillar: 'calendar',
+            resource_type: 'calendar',
+            resource_id: 'cal_doomed',
+            op: 'delete',
+          },
+          {
+            seq: 6,
+            pillar: 'calendar',
+            resource_type: 'calendar_trash',
+            resource_id: 'evt_trash_purge',
+            op: 'delete',
+          },
+          {
+            seq: 7,
+            pillar: 'tasks',
+            resource_type: 'task',
+            resource_id: 'tsk_delete_parent',
+            op: 'delete',
+          },
+          {
+            seq: 8,
+            pillar: 'tasks',
+            resource_type: 'task',
+            resource_id: 'tsk_archived_remotely',
+            etag: '"tsk_archived_remotely-2"',
+            op: 'upsert',
+          },
+          {
+            seq: 9,
+            pillar: 'tasks',
+            resource_type: 'task',
+            resource_id: 'tsk_keep',
+            etag: '"tsk_keep-1"',
+            op: 'upsert',
+          },
+          {
+            seq: 10,
+            pillar: 'tasks',
+            resource_type: 'column',
+            resource_id: 'col_doomed',
+            op: 'delete',
+          },
+          {
+            seq: 11,
+            pillar: 'contacts',
+            resource_type: 'contact',
+            resource_id: 'cnt_photo',
+            parent_id: 'ab_1',
+            op: 'upsert',
+          },
+        ],
+        registry,
+      );
+
+      expect((await searchCalendarOffline(store, 'delta')).map((h) => h.eventId)).toEqual([
+        'evt_keep',
+      ]);
+      expect(
+        (await searchTasksOffline(store, 'delta', { today: '2026-12-20' })).map((h) => h.taskId),
+      ).toEqual(['tsk_keep']);
+
+      expect((await listRecentOpenedItems(store)).map((i) => i.itemId).sort()).toEqual([
+        'evt_keep',
+        'tsk_keep',
+      ]);
+
+      expect(queryClient.getQueryState(['calendar', 'occurrences'])?.isInvalidated).toBe(true);
+      expect(queryClient.getQueryState(['tasks', 'list'])?.isInvalidated).toBe(true);
+      expect(queryClient.getQueryState(['tags', 'all'])?.isInvalidated).toBe(true);
+      expect(
+        queryClient.getQueryState(['mail', 'sender-photos', 'alice@example.test'])?.isInvalidated,
+      ).toBe(true);
+    } finally {
+      queryClient.clear();
       await store.close();
     }
   });
