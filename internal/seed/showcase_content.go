@@ -103,6 +103,16 @@ const showcaseScratchpadContent = `# Quick notes
 - Call Marcus about Friday cedar drop-off window
 `
 
+const showcaseTaskKyotoBagDescription = "## Bag drop-off notes\n\n" +
+	"Confirm early 10:30 AM bag drop-off near Philosopher's Path and save the front-door keypad code offline.\n\n" +
+	"- [x] Verify check-in window with Kenji\n" +
+	"- [ ] Cross-check train times in [[Kyoto Autumn Trip]] and [[Packing Checklist]]\n" +
+	"- [ ] Pair pickup with [[T-01]] at Terminal 1"
+
+const showcaseTaskReturnShuttleDescription = "Double-check Haruka Express departures in [[Kyoto Autumn Trip]] and coordinate luggage seats with [[T-08]]."
+
+const showcaseTaskWalkthroughDescription = "Bring full-size plots for [[Garden Shed Plans]] and review skylight notes with David."
+
 type showcaseNoteDef struct {
 	folder   string
 	filename string

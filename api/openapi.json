@@ -33948,6 +33948,7 @@
     },
     "/api/v1/calendar/events/{id}/response": {
       "post": {
+        "description": "Records the answer on the event. For an event on a synced Calendar, the provider notifies the organizer; for a local event saved from an email invitation, Outpost emails the reply to the organizer. With an Idempotency-Key, a retry within 24 hours returns the saved response (even when If-Match is stale after the event version bumped) and never sends a second email to the organizer.",
         "operationId": "respondToCalendarEvent",
         "parameters": [
           {
@@ -33962,6 +33963,15 @@
             "in": "header",
             "name": "If-Match",
             "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Optional UUID retry key kept for 24 hours. A retry returns the same response (even when If-Match is stale) and never sends a second email to the organizer.",
+            "in": "header",
+            "name": "Idempotency-Key",
+            "schema": {
+              "description": "Optional UUID retry key kept for 24 hours. A retry returns the same response (even when If-Match is stale) and never sends a second email to the organizer.",
               "type": "string"
             }
           }

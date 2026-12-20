@@ -202,17 +202,17 @@ func VerifyCertificate(leaf *x509.Certificate, intermediates *x509.CertPool, opt
 		return nil, err
 	}
 	allowedDomains := []string{authorDomain}
+	org, orgDiffers := OrgDomain(authorDomain)
+	if orgDiffers {
+		allowedDomains = append(allowedDomains, org)
+	}
 	if opts.RecordDomain != "" {
 		recDomain, err := NormalizeDomain(opts.RecordDomain)
 		if err != nil {
 			return nil, err
 		}
-		org, _ := OrgDomain(authorDomain)
 		if recDomain != authorDomain && recDomain != org {
 			return nil, fmt.Errorf("%w: record domain %q is not authorized for author domain %q", ErrDomainMismatch, recDomain, authorDomain)
-		}
-		if recDomain != authorDomain {
-			allowedDomains = append(allowedDomains, recDomain)
 		}
 	}
 

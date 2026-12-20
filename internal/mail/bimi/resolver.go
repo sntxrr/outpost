@@ -333,9 +333,28 @@ func (r *Resolver) resolveUncached(ctx context.Context, domain, selector string)
 		return fail(StatusInvalid, recordDomain, ErrNoAuthority)
 	}
 
-	certPEM, _, err := r.fetcher.Fetch(ctx, rec.AuthorityURL, MaxCertBytes)
-	if err != nil {
-		return fail(StatusInvalid, recordDomain, err)
+	// Fetch the VMC/CMC PEM chain and SVG logo concurrently so cold lookups do
+	// not pay two sequential TLS handshakes and HTTP round trips.
+	var (
+		certPEM    []byte
+		certErr    error
+		fetchedSVG []byte
+		svgErr     error
+		wg         sync.WaitGroup
+	)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		certPEM, _, certErr = r.fetcher.Fetch(ctx, rec.AuthorityURL, MaxCertBytes)
+	}()
+	go func() {
+		defer wg.Done()
+		fetchedSVG, _, svgErr = r.fetcher.Fetch(ctx, rec.LogoURL, MaxSVGBytes)
+	}()
+	wg.Wait()
+
+	if certErr != nil {
+		return fail(StatusInvalid, recordDomain, certErr)
 	}
 	leaf, intermediates, err := ParseCertificateChain(certPEM)
 	if err != nil {
@@ -352,9 +371,8 @@ func (r *Resolver) resolveUncached(ctx context.Context, domain, selector string)
 		return fail(StatusInvalid, recordDomain, err)
 	}
 
-	fetchedSVG, _, err := r.fetcher.Fetch(ctx, rec.LogoURL, MaxSVGBytes)
-	if err != nil {
-		return fail(StatusInvalid, recordDomain, err)
+	if svgErr != nil {
+		return fail(StatusInvalid, recordDomain, svgErr)
 	}
 	if err := ValidateSVG(fetchedSVG); err != nil {
 		return fail(StatusInvalid, recordDomain, err)
