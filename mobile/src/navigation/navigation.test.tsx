@@ -1,15 +1,22 @@
-import { act, cleanup, fireEvent, render, screen } from '@testing-library/react-native';
+import type { OutpostApiClient } from '@outpost/api-client';
+import { QueryClient } from '@tanstack/react-query';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react-native';
 import React, { useMemo } from 'react';
 import { Dimensions, Platform, Pressable, StyleSheet, Text, View } from 'react-native';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 
 import TabsLayout from '../../app/(tabs)/_layout';
+import { RootProviders, type AuthSessionProvider, type AuthSessionState } from '../core';
 import {
   SignedInCompatibilityBanner,
   resolveSignedInCompatibilityNotice,
 } from '../screens/auth';
-import type { AuthSessionState } from '../core/contracts';
-import { ThemeProvider } from '../theme';
+import {
+  invalidateQueriesForChanges,
+  invalidateQueriesForOperationalEvent,
+} from '../sync/invalidation';
+import { ThemeProvider, type ResolvedColorMode } from '../theme';
+import type { ShellBadgeMode, ShellBadgeSnapshot } from './badge-counts';
 import {
   AppShell,
   ShellTabScene,
@@ -1440,5 +1447,355 @@ describe('Wave 1 AppShell & ShellHeader extension slots (#1085)', () => {
       contacts: contactsRendersBeforeTasks,
       tasks: tasksRendersBeforeOverlay,
     });
+  });
+});
+
+describe('Live shell badges across BottomTabBar, NavigationRail, SidewaysIconStrip & Workbench (#1129)', () => {
+  afterEach(async () => {
+    await cleanup();
+    resetLinkRouter();
+    jest.restoreAllMocks();
+  });
+
+  const badgeModeMatrix: readonly {
+    readonly colorMode: ResolvedColorMode;
+    readonly badgeMode: ShellBadgeMode;
+  }[] = [
+    { colorMode: 'light', badgeMode: 'dot' },
+    { colorMode: 'dark', badgeMode: 'dot' },
+    { colorMode: 'light', badgeMode: 'count' },
+    { colorMode: 'dark', badgeMode: 'count' },
+    { colorMode: 'light', badgeMode: 'off' },
+    { colorMode: 'dark', badgeMode: 'off' },
+  ];
+
+  async function renderBadgedShell(
+    viewport: ViewportConfig,
+    colorMode: ResolvedColorMode,
+    badges: ShellBadgeSnapshot,
+    activeRoute: ShellRouteId = 'email',
+  ) {
+    const { width, height, insets = { top: 0, right: 0, bottom: 0, left: 0 } } = viewport;
+    jest.spyOn(Dimensions, 'get').mockReturnValue({
+      width,
+      height,
+      scale: 2,
+      fontScale: 1,
+    });
+    return render(
+      <SafeAreaProvider
+        initialMetrics={{
+          frame: { x: 0, y: 0, width, height },
+          insets,
+        }}
+      >
+        <ThemeProvider initialPaletteId="graphite" initialMode={colorMode} initialSurface="inset">
+          <AppShell activeRoute={activeRoute} onNavigate={jest.fn()} badges={badges}>
+            <Text testID="badged-shell-body">Body</Text>
+          </AppShell>
+        </ThemeProvider>
+      </SafeAreaProvider>,
+    );
+  }
+
+  it.each(badgeModeMatrix)(
+    'renders BottomTabBar Mail & Tasks badges in $colorMode mode with badge_mode=$badgeMode (including 99+ cap)',
+    async ({ colorMode, badgeMode }) => {
+      await renderBadgedShell(
+        { width: 375, height: 667, insets: { top: 20, right: 0, bottom: 20, left: 0 } },
+        colorMode,
+        { mode: badgeMode, mailUnread: 120, tasksDue: 4 },
+      );
+
+      const emailTab = screen.getByTestId('nav-tab-email');
+      const tasksTab = screen.getByTestId('nav-tab-tasks');
+
+      if (badgeMode === 'dot') {
+        expect(screen.getByTestId('nav-tab-email-badge-dot')).toBeTruthy();
+        expect(screen.getByTestId('nav-tab-tasks-badge-dot')).toBeTruthy();
+        expect(screen.queryByTestId('nav-tab-email-badge-count')).toBeNull();
+        expect(screen.queryByTestId('nav-tab-tasks-badge-count')).toBeNull();
+        expect(emailTab.props.accessibilityLabel).toBe('Email, unread mail');
+        expect(tasksTab.props.accessibilityLabel).toBe('Tasks, tasks due today');
+      } else if (badgeMode === 'count') {
+        expect(screen.getByTestId('nav-tab-email-badge-count')).toBeTruthy();
+        expect(screen.getByTestId('nav-tab-tasks-badge-count')).toBeTruthy();
+        expect(screen.getByText('99+')).toBeTruthy();
+        expect(screen.getByText('4')).toBeTruthy();
+        expect(screen.queryByTestId('nav-tab-email-badge-dot')).toBeNull();
+        expect(emailTab.props.accessibilityLabel).toBe('Email, 120 unread');
+        expect(tasksTab.props.accessibilityLabel).toBe('Tasks, 4 due today');
+      } else {
+        expect(screen.queryByTestId('nav-tab-email-badge-dot')).toBeNull();
+        expect(screen.queryByTestId('nav-tab-email-badge-count')).toBeNull();
+        expect(screen.queryByTestId('nav-tab-tasks-badge-dot')).toBeNull();
+        expect(screen.queryByTestId('nav-tab-tasks-badge-count')).toBeNull();
+        expect(emailTab.props.accessibilityLabel).toBe('Email');
+        expect(tasksTab.props.accessibilityLabel).toBe('Tasks');
+      }
+    },
+  );
+
+  it.each(badgeModeMatrix)(
+    'renders SidewaysIconStrip Mail & Tasks badges in $colorMode mode with badge_mode=$badgeMode',
+    async ({ colorMode, badgeMode }) => {
+      await renderBadgedShell(
+        { width: 568, height: 320, insets: { top: 0, right: 0, bottom: 0, left: 44 } },
+        colorMode,
+        { mode: badgeMode, mailUnread: 7, tasksDue: 105 },
+      );
+
+      const emailStrip = screen.getByTestId('nav-strip-email');
+      const tasksStrip = screen.getByTestId('nav-strip-tasks');
+
+      if (badgeMode === 'dot') {
+        expect(screen.getByTestId('nav-strip-email-badge-dot')).toBeTruthy();
+        expect(screen.getByTestId('nav-strip-tasks-badge-dot')).toBeTruthy();
+        expect(emailStrip.props.accessibilityLabel).toBe('Email, unread mail');
+        expect(tasksStrip.props.accessibilityLabel).toBe('Tasks, tasks due today');
+      } else if (badgeMode === 'count') {
+        expect(screen.getByTestId('nav-strip-email-badge-count')).toBeTruthy();
+        expect(screen.getByTestId('nav-strip-tasks-badge-count')).toBeTruthy();
+        expect(screen.getByText('7')).toBeTruthy();
+        expect(screen.getByText('99+')).toBeTruthy();
+        expect(emailStrip.props.accessibilityLabel).toBe('Email, 7 unread');
+        expect(tasksStrip.props.accessibilityLabel).toBe('Tasks, 105 due today');
+      } else {
+        expect(screen.queryByTestId('nav-strip-email-badge-dot')).toBeNull();
+        expect(screen.queryByTestId('nav-strip-email-badge-count')).toBeNull();
+        expect(screen.queryByTestId('nav-strip-tasks-badge-dot')).toBeNull();
+        expect(screen.queryByTestId('nav-strip-tasks-badge-count')).toBeNull();
+        expect(emailStrip.props.accessibilityLabel).toBe('Email');
+        expect(tasksStrip.props.accessibilityLabel).toBe('Tasks');
+      }
+    },
+  );
+
+  it.each(badgeModeMatrix)(
+    'renders NavigationRail (Mail, Tasks, Workbench) and ShellHeader Workbench badges on tablet in $colorMode mode with badge_mode=$badgeMode',
+    async ({ colorMode, badgeMode }) => {
+      await renderBadgedShell(
+        { width: 1024, height: 768 },
+        colorMode,
+        { mode: badgeMode, mailUnread: 9, tasksDue: 5 },
+      );
+
+      const railEmail = screen.getByTestId('nav-rail-email');
+      const railTasks = screen.getByTestId('nav-rail-tasks');
+      const railWorkbench = screen.getByTestId('rail-workbench-toggle');
+      const headerWorkbench = screen.getByTestId('shell-workbench-toggle');
+
+      if (badgeMode === 'dot') {
+        expect(screen.getByTestId('nav-rail-email-badge-dot')).toBeTruthy();
+        expect(screen.getByTestId('nav-rail-tasks-badge-dot')).toBeTruthy();
+        expect(screen.getByTestId('rail-workbench-badge-dot')).toBeTruthy();
+        expect(screen.getByTestId('shell-workbench-badge-dot')).toBeTruthy();
+        expect(railEmail.props.accessibilityLabel).toBe('Email, unread mail');
+        expect(railTasks.props.accessibilityLabel).toBe('Tasks, tasks due today');
+        expect(railWorkbench.props.accessibilityLabel).toBe('Workbench, tasks due today');
+        expect(headerWorkbench.props.accessibilityLabel).toBe('Workbench, tasks due today');
+      } else if (badgeMode === 'count') {
+        expect(screen.getByTestId('nav-rail-email-badge-count')).toBeTruthy();
+        expect(screen.getByTestId('nav-rail-tasks-badge-count')).toBeTruthy();
+        expect(screen.getByTestId('rail-workbench-badge-count')).toBeTruthy();
+        expect(screen.getByTestId('shell-workbench-badge-count')).toBeTruthy();
+        expect(screen.getByText('9')).toBeTruthy();
+        expect(screen.getAllByText('5').length).toBe(3);
+        expect(railEmail.props.accessibilityLabel).toBe('Email, 9 unread');
+        expect(railTasks.props.accessibilityLabel).toBe('Tasks, 5 due today');
+        expect(railWorkbench.props.accessibilityLabel).toBe('Workbench, 5 tasks due today');
+        expect(headerWorkbench.props.accessibilityLabel).toBe('Workbench, 5 tasks due today');
+      } else {
+        expect(screen.queryByTestId('nav-rail-email-badge-dot')).toBeNull();
+        expect(screen.queryByTestId('nav-rail-email-badge-count')).toBeNull();
+        expect(screen.queryByTestId('nav-rail-tasks-badge-dot')).toBeNull();
+        expect(screen.queryByTestId('nav-rail-tasks-badge-count')).toBeNull();
+        expect(screen.queryByTestId('rail-workbench-badge-dot')).toBeNull();
+        expect(screen.queryByTestId('rail-workbench-badge-count')).toBeNull();
+        expect(screen.queryByTestId('shell-workbench-badge-dot')).toBeNull();
+        expect(screen.queryByTestId('shell-workbench-badge-count')).toBeNull();
+        expect(railEmail.props.accessibilityLabel).toBe('Email');
+        expect(railTasks.props.accessibilityLabel).toBe('Tasks');
+        expect(railWorkbench.props.accessibilityLabel).toBe('Workbench');
+        expect(headerWorkbench.props.accessibilityLabel).toBe('Workbench');
+      }
+    },
+  );
+
+  it('wires live AppShell badge queries to SSE/delta sync without re-rendering mounted tab scenes', async () => {
+    jest.spyOn(Dimensions, 'get').mockReturnValue({
+      width: 1024,
+      height: 768,
+      scale: 2,
+      fontScale: 1,
+    });
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: 0 } },
+    });
+
+    let badgeMode: ShellBadgeMode = 'count';
+    let inboxUnread = 3;
+    let tasksDue = 2;
+
+    const apiClient = {
+      GET: jest.fn(async (routePath: string) => {
+        if (routePath === '/api/v1/me/preferences') {
+          return {
+            response: { status: 200, ok: true },
+            data: { badge_mode: badgeMode, calendar_timezone: 'UTC' },
+          };
+        }
+        if (routePath === '/api/v1/mail/accounts') {
+          return {
+            response: { status: 200, ok: true },
+            data: { items: [{ id: 'mac_1', include_in_all_inboxes: true }] },
+          };
+        }
+        if (routePath === '/api/v1/mail/folders') {
+          return {
+            response: { status: 200, ok: true },
+            data: {
+              items: [{ id: 'mfl_1', account_id: 'mac_1', role: 'inbox', unread_count: inboxUnread }],
+            },
+          };
+        }
+        if (routePath === '/api/v1/tasks/counts') {
+          return {
+            response: { status: 200, ok: true },
+            data: {
+              today_count: tasksDue,
+              due_today_count: tasksDue,
+              overdue_count: 0,
+              upcoming_count: 0,
+            },
+          };
+        }
+        return { response: { status: 404, ok: false }, error: { status: 404 } };
+      }),
+    } as unknown as OutpostApiClient;
+
+    const authSession: AuthSessionProvider = {
+      state: {
+        status: 'signed_in',
+        instanceUrl: 'https://outpost.example.test',
+        familyId: 'oaf_badges',
+        userId: 'usr_1',
+        isAdmin: false,
+        protocolStatus: 'compatible',
+        capabilities: [],
+      },
+      getAccessToken: () => 'tok_badges',
+      refreshSession: async () => ({
+        status: 'transient_error',
+        error: new Error('unused'),
+      }),
+      signOut: async () => undefined,
+    };
+
+    const sceneRenders = { email: 0, tasks: 0 };
+    const StableScene = React.memo(function StableScene({
+      route,
+    }: {
+      readonly route: 'email' | 'tasks';
+    }) {
+      sceneRenders[route] += 1;
+      return <Text testID={`live-badge-scene-${route}`}>{route}</Text>;
+    });
+
+    try {
+      await render(
+        <SafeAreaProvider
+          initialMetrics={{
+            frame: { x: 0, y: 0, width: 1024, height: 768 },
+            insets: { top: 0, right: 0, bottom: 0, left: 0 },
+          }}
+        >
+          <RootProviders
+            queryClient={queryClient}
+            authSession={authSession}
+            apiClient={apiClient}
+            initialPaletteId="graphite"
+            initialMode="dark"
+            initialSurface="inset"
+          >
+            <AppShell activeRoute="email" onNavigate={jest.fn()}>
+              <ShellTabScene isActive>
+                <StableScene route="email" />
+              </ShellTabScene>
+              <ShellTabScene isActive={false}>
+                <StableScene route="tasks" />
+              </ShellTabScene>
+            </AppShell>
+          </RootProviders>
+        </SafeAreaProvider>,
+      );
+
+      await waitFor(() => {
+        expect(screen.getByTestId('nav-rail-email').props.accessibilityLabel).toBe(
+          'Email, 3 unread',
+        );
+        expect(screen.getByTestId('nav-rail-tasks').props.accessibilityLabel).toBe(
+          'Tasks, 2 due today',
+        );
+        expect(screen.getByTestId('shell-workbench-toggle').props.accessibilityLabel).toBe(
+          'Workbench, 2 tasks due today',
+        );
+      });
+
+      const rendersAfterLoad = { ...sceneRenders };
+
+      // Live SSE mail count update + delta sync task count update refresh chrome without re-rendering scenes!
+      inboxUnread = 14;
+      tasksDue = 6;
+      await act(async () => {
+        invalidateQueriesForOperationalEvent(queryClient, 'mail.counts_updated', null);
+        await invalidateQueriesForChanges(queryClient, [
+          {
+            seq: 20,
+            pillar: 'tasks',
+            resource_type: 'task',
+            resource_id: 'tsk_2',
+            op: 'upsert',
+            changed_at: '2026-12-20T12:00:00Z',
+          },
+        ]);
+      });
+
+      await waitFor(() => {
+        expect(screen.getByTestId('nav-rail-email').props.accessibilityLabel).toBe(
+          'Email, 14 unread',
+        );
+        expect(screen.getByTestId('shell-workbench-toggle').props.accessibilityLabel).toBe(
+          'Workbench, 6 tasks due today',
+        );
+      });
+
+      // Preference change to 'off' clears every badge cleanly.
+      badgeMode = 'off';
+      await act(async () => {
+        await invalidateQueriesForChanges(queryClient, [
+          {
+            seq: 21,
+            pillar: 'settings',
+            resource_type: 'preferences',
+            resource_id: 'usr_1',
+            op: 'upsert',
+            changed_at: '2026-12-20T12:01:00Z',
+          },
+        ]);
+      });
+
+      await waitFor(() => {
+        expect(screen.queryByTestId('nav-rail-email-badge-count')).toBeNull();
+        expect(screen.queryByTestId('shell-workbench-badge-count')).toBeNull();
+        expect(screen.getByTestId('nav-rail-email').props.accessibilityLabel).toBe('Email');
+      });
+
+      expect(sceneRenders).toEqual(rendersAfterLoad);
+    } finally {
+      await cleanup();
+      queryClient.clear();
+    }
   });
 });

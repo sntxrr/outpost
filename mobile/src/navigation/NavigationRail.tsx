@@ -5,6 +5,12 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { useTheme } from '../theme';
 import { OUTPOST_APPS, SETTINGS_ROUTE, type AppId, type ShellRouteId } from './apps';
+import {
+  EMPTY_SHELL_BADGES,
+  formatShellBadge,
+  formatShellBadgeAccessibilityLabel,
+  type ShellBadgeSnapshot,
+} from './badge-counts';
 import type { LongPressNavItem } from './NavLabelOverlay';
 import { OutpostMark } from './OutpostMark';
 import { useNavScrub } from './useNavScrub';
@@ -13,6 +19,7 @@ export interface NavigationRailProps {
   readonly activeRoute: ShellRouteId;
   readonly canShowWorkbench: boolean;
   readonly workbenchOpen: boolean;
+  readonly badges?: ShellBadgeSnapshot;
   readonly onSelectApp: (appId: AppId) => void;
   readonly onSelectSettings: () => void;
   readonly onToggleWorkbench: () => void;
@@ -32,6 +39,7 @@ export function NavigationRail({
   activeRoute,
   canShowWorkbench,
   workbenchOpen,
+  badges = EMPTY_SHELL_BADGES,
   onSelectApp,
   onSelectSettings,
   onToggleWorkbench,
@@ -44,6 +52,14 @@ export function NavigationRail({
   const SettingsIcon = SETTINGS_ROUTE.icon;
   const settingsSelected = activeRoute === 'settings';
   const WorkbenchIcon = workbenchOpen ? PanelRightClose : PanelRight;
+  const workbenchBadge = formatShellBadge(badges.tasksDue, badges.mode);
+  const workbenchAccessibilityLabel = formatShellBadgeAccessibilityLabel(
+    'Workbench',
+    'workbench',
+    badges.tasksDue,
+    badges.mode,
+  );
+  const workbenchBadgeRingColor = workbenchOpen ? colors.selectionBg : colors.bgRail;
 
   const {
     setContainerNode,
@@ -98,6 +114,25 @@ export function NavigationRail({
             const highlighted = hovered || (hoveredAppId === null && selected);
             const Icon = app.icon;
             const tint = highlighted ? colors.accentText : colors.textSecondary;
+            const badgeCount =
+              app.id === 'email'
+                ? badges.mailUnread
+                : app.id === 'tasks'
+                  ? badges.tasksDue
+                  : 0;
+            const badgeTarget =
+              app.id === 'email' ? 'mail' : app.id === 'tasks' ? 'tasks' : null;
+            const badge = badgeTarget
+              ? formatShellBadge(badgeCount, badges.mode)
+              : { kind: 'none' as const };
+            const accessibilityLabel = badgeTarget
+              ? formatShellBadgeAccessibilityLabel(app.label, badgeTarget, badgeCount, badges.mode)
+              : app.label;
+            const badgeRingColor = hovered
+              ? colors.accentSoft
+              : selected
+                ? colors.selectionBg
+                : colors.bgRail;
 
             return (
               <Pressable
@@ -109,7 +144,7 @@ export function NavigationRail({
                 onLongPress={() => handleItemLongPress(app)}
                 onPressOut={handleItemPressOut}
                 accessibilityRole="tab"
-                accessibilityLabel={app.label}
+                accessibilityLabel={accessibilityLabel}
                 accessibilityHint={`Opens ${app.label}. Hold and scrub up or down to switch Apps.`}
                 accessibilityState={{ selected }}
                 style={({ pressed }) => [
@@ -132,7 +167,48 @@ export function NavigationRail({
                     style={[styles.activeEdge, { backgroundColor: colors.accentText }]}
                   />
                 ) : null}
-                <Icon size={20} color={tint} strokeWidth={highlighted ? 2.15 : 1.75} />
+                <View style={styles.iconWrap}>
+                  <Icon size={20} color={tint} strokeWidth={highlighted ? 2.15 : 1.75} />
+                  {badge.kind === 'dot' ? (
+                    <View
+                      pointerEvents="none"
+                      testID={`nav-rail-${app.id}-badge-dot`}
+                      style={[
+                        styles.badgeDot,
+                        {
+                          backgroundColor: colors.accent,
+                          borderColor: badgeRingColor,
+                        },
+                      ]}
+                    />
+                  ) : badge.kind === 'count' ? (
+                    <View
+                      pointerEvents="none"
+                      testID={`nav-rail-${app.id}-badge-count`}
+                      style={[
+                        styles.badgeCount,
+                        {
+                          backgroundColor: colors.accent,
+                          borderColor: badgeRingColor,
+                        },
+                      ]}
+                    >
+                      <Text
+                        numberOfLines={1}
+                        maxFontSizeMultiplier={1.1}
+                        style={[
+                          styles.badgeCountText,
+                          {
+                            color: colors.accentFg,
+                            fontFamily: fontFamilies.sans.bold,
+                          },
+                        ]}
+                      >
+                        {badge.label}
+                      </Text>
+                    </View>
+                  ) : null}
+                </View>
                 <Text
                   numberOfLines={1}
                   ellipsizeMode="tail"
@@ -165,7 +241,7 @@ export function NavigationRail({
               onLongPressItem({ label: 'Workbench', icon: WorkbenchIcon })
             }
             accessibilityRole="button"
-            accessibilityLabel="Workbench"
+            accessibilityLabel={workbenchAccessibilityLabel}
             accessibilityState={{ expanded: workbenchOpen }}
             style={({ pressed }) => [
               styles.railItem,
@@ -179,11 +255,52 @@ export function NavigationRail({
               },
             ]}
           >
-            <WorkbenchIcon
-              size={19}
-              color={workbenchOpen ? colors.accentText : colors.textSecondary}
-              strokeWidth={1.85}
-            />
+            <View style={styles.iconWrap}>
+              <WorkbenchIcon
+                size={19}
+                color={workbenchOpen ? colors.accentText : colors.textSecondary}
+                strokeWidth={1.85}
+              />
+              {workbenchBadge.kind === 'dot' ? (
+                <View
+                  pointerEvents="none"
+                  testID="rail-workbench-badge-dot"
+                  style={[
+                    styles.badgeDot,
+                    {
+                      backgroundColor: colors.accent,
+                      borderColor: workbenchBadgeRingColor,
+                    },
+                  ]}
+                />
+              ) : workbenchBadge.kind === 'count' ? (
+                <View
+                  pointerEvents="none"
+                  testID="rail-workbench-badge-count"
+                  style={[
+                    styles.badgeCount,
+                    {
+                      backgroundColor: colors.accent,
+                      borderColor: workbenchBadgeRingColor,
+                    },
+                  ]}
+                >
+                  <Text
+                    numberOfLines={1}
+                    maxFontSizeMultiplier={1.1}
+                    style={[
+                      styles.badgeCountText,
+                      {
+                        color: colors.accentFg,
+                        fontFamily: fontFamilies.sans.bold,
+                      },
+                    ]}
+                  >
+                    {workbenchBadge.label}
+                  </Text>
+                </View>
+              ) : null}
+            </View>
             <Text
               numberOfLines={1}
               ellipsizeMode="tail"
@@ -292,6 +409,38 @@ const styles = StyleSheet.create({
     bottom: 9,
     width: 2.5,
     borderRadius: 1,
+  },
+  iconWrap: {
+    position: 'relative',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  badgeDot: {
+    position: 'absolute',
+    top: -2,
+    right: -5,
+    width: 8,
+    height: 8,
+    borderRadius: 4,
+    borderWidth: 1.5,
+  },
+  badgeCount: {
+    position: 'absolute',
+    top: -6,
+    right: -13,
+    minWidth: 16,
+    height: 16,
+    paddingHorizontal: 3.5,
+    borderRadius: 8,
+    borderWidth: 1.5,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  badgeCountText: {
+    fontSize: 9.5,
+    lineHeight: 11,
+    fontVariant: ['tabular-nums'],
+    includeFontPadding: false,
   },
   label: {
     fontSize: 10.5,
