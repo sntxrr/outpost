@@ -10,12 +10,36 @@ export {
   type TasksTrashViewProps,
 } from './TasksArchiveTrashView';
 export {
+  BOARD_EDGE_AUTOSCROLL_MAX_STEP,
+  BOARD_EDGE_AUTOSCROLL_ZONE,
+  BOARD_NEST_HOLD_MS,
+  BOARD_STAGE_COLUMN_WIDTH,
+  TasksBoardView,
+  computeBoardEdgeAutoScrollDelta,
+  type BoardTaskMoveEvent,
+  type TasksBoardViewProps,
+} from './TasksBoardView';
+export { TasksBulkBar, type TasksBulkBarProps } from './TasksBulkBar';
+export {
   INITIAL_VISIBLE_DRAWER_TAGS,
   TasksDrawerContent,
   type TasksDrawerContentProps,
 } from './TasksDrawerContent';
 export {
+  TasksQuickAddSheet,
+  type TasksQuickAddExpandDraft,
+  type TasksQuickAddSheetProps,
+} from './TasksQuickAddSheet';
+export {
+  TasksStageDialogs,
+  type StageDialogMode,
+  type TasksStageDialogsProps,
+} from './TasksStageDialogs';
+export {
+  TASK_DRAG_ACTIVATION_DISTANCE,
+  TASK_LONG_PRESS_LIFT_MS,
   TaskListRow,
+  type TaskDragEventPoint,
   type TaskListRowExtensionProps,
   type TaskListRowProps,
 } from './TaskListRow';
@@ -25,10 +49,18 @@ export {
   TASKS_LIST_PREFERENCES_FILENAME,
   TASKS_QUERY_KEYS,
   createTasksListPreferencesStore,
+  executeBulkTasks,
   executeEmptyTaskTrash,
+  executeStageArchiveDone,
+  executeStageCreate,
+  executeStageDelete,
+  executeStageRename,
+  executeStageReorder,
   executeTaskArchive,
   executeTaskComplete,
+  executeTaskCreate,
   executeTaskDelete,
+  executeTaskMove,
   executeTaskPermanentDelete,
   executeTaskRestore,
   executeTaskScalarPatch,
@@ -74,6 +106,7 @@ export {
   buildTaskSnoozePresets,
   buildTodaySections,
   buildUpcomingSections,
+  canNestTaskAsSubtask,
   effectiveShowDate,
   filterTasks,
   filterTasksByTagsOr,
@@ -91,11 +124,17 @@ export {
   isTaskEffectivelyDone,
   isTaskListGroupBy,
   isTaskListSortBy,
+  moveStageByDelta,
   msUntilNextMidnightInTimeZone,
+  optimisticallyMoveTaskInList,
   resolvePriorityToneColor,
+  resolveStageReorderTarget,
   sortTaskList,
   todayDateKeyInTimeZone,
+  type ArchiveDoneResultResource,
   type ArchiveMonthGroup,
+  type BulkTaskAction,
+  type BulkTasksResultResource,
   type CompleteTaskResource,
   type PriorityMeta,
   type SubtaskProgress,
@@ -116,6 +155,5 @@ export {
   type TasksStatusFilter,
   type TasksViewMode,
 } from './types';
-/* Legacy Wave 0 exports preserved until #1123 and #1124 replace them */
+/* Legacy Wave 0 export preserved until #1124 replaces TaskDetailPane */
 export { TaskDetailPane, type TaskDetailPaneProps } from './TaskDetailPane';
-export { TasksBoardView, type TasksBoardViewProps } from './TasksBoardView';

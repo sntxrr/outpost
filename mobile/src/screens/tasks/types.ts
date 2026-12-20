@@ -28,8 +28,11 @@ export type TaskCountsResource = components['schemas']['CountsResource'];
 export type TaskTagCountResource = components['schemas']['TaskTagCount'];
 export type TasksPageResource = components['schemas']['PageTaskResource'];
 export type CompleteTaskResource = components['schemas']['CompleteTaskResource'];
+export type BulkTasksResultResource = components['schemas']['BulkTasksResult'];
+export type ArchiveDoneResultResource = components['schemas']['ArchiveDoneResult'];
 export type TaskWaitingOnResource = components['schemas']['TaskWaitingOnResource'];
 export type TaskPriority = TaskResource['priority'];
+export type BulkTaskAction = 'move' | 'priority' | 'due_date' | 'tag' | 'archive' | 'delete';
 
 export type TasksNavView = 'all' | 'today' | 'upcoming' | 'archive' | 'trash';
 export type TasksViewMode = 'list' | 'board';
@@ -1013,4 +1016,209 @@ export function getOtherColumns(
   columns: readonly SyntheticTaskColumn[],
 ): readonly SyntheticTaskColumn[] {
   return columns.filter((col) => col.id !== currentColumnId);
+}
+
+/* -------------------------------------------------------------------------- */
+/* #1123 Board / Drag / Subtask / Stage Reorder Pure Helpers                  */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * Checks whether `source` can be nested as a 1-level Subtask under `target`
+ * when holding a dragged Card over another Card on the tablet Board:
+ * - Guards against self-nesting
+ * - Guards against subtasks-of-subtasks (`target.parent_id` or `source.parent_id`)
+ * - Guards against tasks that already have subtasks (either embedded or in `allTasks`)
+ * - Guards against recurring / schedule-following tasks (server forbids recurring subtasks)
+ * - Guards against direct/transitive parent or `waiting_on` blocker cycles
+ */
+export function canNestTaskAsSubtask(
+  source: TaskResource,
+  target: TaskResource,
+  allTasks: readonly TaskResource[] = [],
+): boolean {
+  if (!source || !target) {
+    return false;
+  }
+  if (source.id === target.id) {
+    return false;
+  }
+  if (source.parent_id || target.parent_id) {
+    return false;
+  }
+  if (source.has_recurrence || Boolean(source.follow)) {
+    return false;
+  }
+  if (source.deleted_at || source.archived_at || target.deleted_at || target.archived_at) {
+    return false;
+  }
+  const embeddedActiveSubtasks = (source.subtasks ?? []).filter(
+    (sub) => !sub.deleted_at && !sub.archived_at,
+  );
+  if (embeddedActiveSubtasks.length > 0) {
+    return false;
+  }
+  for (const candidate of allTasks) {
+    if (candidate.parent_id === source.id && !candidate.deleted_at && !candidate.archived_at) {
+      return false;
+    }
+  }
+  // Cycle guard on waiting_on task links between source and target.
+  const sourceWaitsOnTarget = (source.waiting_on ?? []).some(
+    (w) => w.kind === 'task' && (w.target_id === target.id || w.task_ref === target.ref),
+  );
+  if (sourceWaitsOnTarget) {
+    return false;
+  }
+  const targetWaitsOnSource = (target.waiting_on ?? []).some(
+    (w) => w.kind === 'task' && (w.target_id === source.id || w.task_ref === source.ref),
+  );
+  if (targetWaitsOnSource) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Resolves a Stage drag reorder (`edge: 'left' | 'right'` of `targetStageId`)
+ * into `{ before_id }` or `{ after_id }`, or `null` when it is a no-op.
+ */
+export function resolveStageReorderTarget(
+  stages: readonly Pick<TaskColumnResource, 'id'>[],
+  sourceStageId: string,
+  targetStageId: string,
+  edge: 'left' | 'right',
+): { readonly before_id?: string; readonly after_id?: string } | null {
+  if (!sourceStageId || !targetStageId || sourceStageId === targetStageId) {
+    return null;
+  }
+  const targetIdx = stages.findIndex((s) => s.id === targetStageId);
+  if (targetIdx < 0) {
+    return null;
+  }
+  if (edge === 'left') {
+    if (stages[targetIdx - 1]?.id === sourceStageId) {
+      return null;
+    }
+    return { before_id: targetStageId };
+  }
+  if (stages[targetIdx + 1]?.id === sourceStageId) {
+    return null;
+  }
+  return { after_id: targetStageId };
+}
+
+/**
+ * Computes `{ before_id }` or `{ after_id }` to shift `stageId` by `-1` (up/left)
+ * or `+1` (down/right) in the ordered Stage list, or `null` at the boundary.
+ */
+export function moveStageByDelta(
+  stages: readonly Pick<TaskColumnResource, 'id'>[],
+  stageId: string,
+  delta: -1 | 1,
+): { readonly before_id?: string; readonly after_id?: string } | null {
+  const idx = stages.findIndex((s) => s.id === stageId);
+  if (idx < 0) {
+    return null;
+  }
+  const neighborIdx = idx + delta;
+  const neighbor = stages[neighborIdx];
+  if (!neighbor) {
+    return null;
+  }
+  return delta < 0 ? { before_id: neighbor.id } : { after_id: neighbor.id };
+}
+
+/**
+ * Optimistically moves a top-level Task within a cached task array (reorder within
+ * Stage, move across Stages with Done check-off/uncheck, or nest under a parent).
+ */
+export function optimisticallyMoveTaskInList(
+  tasks: readonly TaskResource[],
+  input: {
+    readonly taskId: string;
+    readonly columnId?: string;
+    readonly beforeId?: string;
+    readonly afterId?: string;
+    readonly parentId?: string;
+    readonly movesIntoDone?: boolean;
+    readonly movesOutOfDone?: boolean;
+    readonly nowIso?: string;
+  },
+): TaskResource[] {
+  const source = tasks.find((t) => t.id === input.taskId);
+  if (!source) {
+    return [...tasks];
+  }
+
+  // Nest as 1-level Subtask under parentId.
+  if (input.parentId && input.parentId.length > 0) {
+    const parent = tasks.find((t) => t.id === input.parentId);
+    if (!parent) {
+      return [...tasks];
+    }
+    const nestedChild: TaskResource = {
+      ...source,
+      parent_id: parent.id,
+      parent_title: parent.title,
+      column_id: parent.column_id,
+    };
+    return tasks
+      .filter((t) => t.id !== source.id)
+      .map((t) =>
+        t.id === parent.id
+          ? {
+              ...t,
+              subtasks: [...(t.subtasks ?? []), nestedChild],
+            }
+          : t,
+      );
+  }
+
+  const targetColumnId = input.columnId ?? source.column_id;
+  const crossStage = targetColumnId !== source.column_id;
+  const updated: TaskResource = {
+    ...source,
+    column_id: targetColumnId,
+    ...(input.movesIntoDone && !source.completed_at
+      ? {
+          previous_column_id: source.column_id,
+          completed_at: input.nowIso ?? new Date().toISOString(),
+        }
+      : input.movesOutOfDone && source.completed_at
+        ? {
+            previous_column_id: undefined,
+            completed_at: undefined,
+            return_date: undefined,
+          }
+        : {}),
+  };
+
+  const remaining = tasks.filter((t) => t.id !== source.id);
+
+  if (input.beforeId) {
+    const idx = remaining.findIndex((t) => t.id === input.beforeId);
+    if (idx >= 0) {
+      return [...remaining.slice(0, idx), updated, ...remaining.slice(idx)];
+    }
+  }
+  if (input.afterId) {
+    const idx = remaining.findIndex((t) => t.id === input.afterId);
+    if (idx >= 0) {
+      return [...remaining.slice(0, idx + 1), updated, ...remaining.slice(idx + 1)];
+    }
+  }
+  if (crossStage) {
+    const firstInStage = remaining.findIndex(
+      (t) => !t.parent_id && t.column_id === targetColumnId,
+    );
+    if (firstInStage >= 0) {
+      return [
+        ...remaining.slice(0, firstInStage),
+        updated,
+        ...remaining.slice(firstInStage),
+      ];
+    }
+    return [updated, ...remaining];
+  }
+  return [...remaining, updated];
 }

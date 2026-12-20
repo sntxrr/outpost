@@ -1421,6 +1421,7 @@ describe('Tasks Slice 5: Full TasksScreen integration, views, swipes, offline, m
         timezone: 'UTC',
         now: () => currentNow,
         initialView: 'today',
+        initialDisplayMode: 'list',
       },
       { width: 1024, height: 768 },
     );
@@ -1603,7 +1604,7 @@ describe('Tasks Slice 5: Full TasksScreen integration, views, swipes, offline, m
       const tokens = getPaletteTokens('graphite', mode);
 
       const insetView = await renderTasksScreen(
-        { apiClient: mockApi.apiClient, timezone: 'UTC' },
+        { apiClient: mockApi.apiClient, timezone: 'UTC', initialDisplayMode: 'list' },
         { width: 1024, height: 768, surface: 'inset', mode },
       );
       await waitFor(() => {
@@ -1623,7 +1624,7 @@ describe('Tasks Slice 5: Full TasksScreen integration, views, swipes, offline, m
       await insetView.view.unmount();
 
       const hybridView = await renderTasksScreen(
-        { apiClient: mockApi.apiClient, timezone: 'UTC' },
+        { apiClient: mockApi.apiClient, timezone: 'UTC', initialDisplayMode: 'list' },
         { width: 1024, height: 768, surface: 'hybrid', mode },
       );
       await waitFor(() => {
@@ -1643,7 +1644,7 @@ describe('Tasks Slice 5: Full TasksScreen integration, views, swipes, offline, m
       await hybridView.view.unmount();
 
       const flatView = await renderTasksScreen(
-        { apiClient: mockApi.apiClient, timezone: 'UTC' },
+        { apiClient: mockApi.apiClient, timezone: 'UTC', initialDisplayMode: 'list' },
         { width: 1024, height: 768, surface: 'flat', mode },
       );
       await waitFor(() => {
