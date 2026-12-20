@@ -256,7 +256,9 @@ function OverlayStatusNotice({
       ? OFFLINE_UNAVAILABLE_OVERLAY_MESSAGE
       : entry.status === 'trashed'
         ? `This ${noun} is in Trash.`
-        : `This ${noun} is no longer available.`;
+        : entry.status === 'error'
+          ? `Could not load this ${noun}.`
+          : `This ${noun} is no longer available.`;
 
   const trashApp = entry.status === 'trashed' ? entry.trashView : undefined;
   const trashButtonLabel =
@@ -434,14 +436,12 @@ function LazyCalendarEventOverlayHost({
 
   const [initialTarget] = useState(props.target);
   const [resolvedState, setResolvedState] = useState<{
-    readonly offline: boolean;
-    readonly ready: boolean;
+    readonly phase: 'loading' | 'resolved' | 'offline-blocked' | 'terminal';
     readonly doc: OverlayCalendarEventDocument | null;
     readonly eventId: string;
     readonly recurrenceId: string | null;
   }>({
-    offline: isOffline,
-    ready: false,
+    phase: 'loading',
     doc: null,
     eventId: props.target.id,
     recurrenceId: props.target.occurrence ?? null,
@@ -452,7 +452,15 @@ function LazyCalendarEventOverlayHost({
     onUpdateStatusRef.current = props.onUpdateStatus;
   }, [props.onUpdateStatus]);
 
+  // Run on initial mount, and only re-run if previously offline-blocked and now back online.
+  const shouldFetch =
+    resolvedState.phase === 'loading' ||
+    (resolvedState.phase === 'offline-blocked' && !isOffline);
+
   useEffect(() => {
+    if (!shouldFetch) {
+      return;
+    }
     const controller = new AbortController();
     let active = true;
 
@@ -470,8 +478,7 @@ function LazyCalendarEventOverlayHost({
         }
         if (res.kind === 'live') {
           setResolvedState({
-            offline: isOffline,
-            ready: true,
+            phase: 'resolved',
             doc: res.document,
             eventId: res.resolvedTarget.id,
             recurrenceId: res.resolvedTarget.occurrence ?? null,
@@ -484,8 +491,7 @@ function LazyCalendarEventOverlayHost({
         }
         if (res.kind === 'healed') {
           setResolvedState({
-            offline: isOffline,
-            ready: true,
+            phase: 'resolved',
             doc: res.document,
             eventId: res.resolvedTarget.id,
             recurrenceId: res.resolvedTarget.occurrence ?? null,
@@ -494,14 +500,12 @@ function LazyCalendarEventOverlayHost({
             status: 'moved',
             resolvedTarget: res.resolvedTarget,
             message: res.message,
-            toastMessage: res.message,
           });
           return;
         }
         if (res.kind === 'cached-offline') {
           setResolvedState({
-            offline: isOffline,
-            ready: true,
+            phase: 'resolved',
             doc: res.document,
             eventId: res.resolvedTarget.id,
             recurrenceId: res.resolvedTarget.occurrence ?? null,
@@ -515,22 +519,33 @@ function LazyCalendarEventOverlayHost({
           return;
         }
         if (res.kind === 'trashed') {
+          setResolvedState((prev) => ({ ...prev, phase: 'terminal' }));
           onUpdateStatusRef.current({
             status: 'trashed',
             resolvedTarget: res.resolvedTarget,
             trashView: 'calendar',
-            message: res.message,
             toastMessage: res.message,
+            message: 'Open Calendar Trash to view or restore it.',
           });
           return;
         }
         if (res.kind === 'deleted') {
+          setResolvedState((prev) => ({ ...prev, phase: 'terminal' }));
           onUpdateStatusRef.current({
             status: 'deleted',
             message: res.message,
           });
           return;
         }
+        if (res.kind === 'error') {
+          setResolvedState((prev) => ({ ...prev, phase: 'terminal' }));
+          onUpdateStatusRef.current({
+            status: 'error',
+            message: res.message,
+          });
+          return;
+        }
+        setResolvedState((prev) => ({ ...prev, phase: 'offline-blocked' }));
         onUpdateStatusRef.current({
           status: 'offline',
           message: res.message,
@@ -540,6 +555,7 @@ function LazyCalendarEventOverlayHost({
         if (!active || controller.signal.aborted) {
           return;
         }
+        setResolvedState((prev) => ({ ...prev, phase: 'offline-blocked' }));
         onUpdateStatusRef.current({
           status: 'offline',
           message: OFFLINE_UNAVAILABLE_OVERLAY_MESSAGE,
@@ -550,7 +566,7 @@ function LazyCalendarEventOverlayHost({
       active = false;
       controller.abort();
     };
-  }, [apiClient, cacheStore, initialTarget, isOffline, queryClient]);
+  }, [apiClient, cacheStore, initialTarget, isOffline, queryClient, shouldFetch]);
 
   const cachedCalendars = useMemo(
     () =>
@@ -561,7 +577,7 @@ function LazyCalendarEventOverlayHost({
     [queryClient],
   );
 
-  if (!resolvedState.ready || resolvedState.offline !== isOffline) {
+  if (resolvedState.phase !== 'resolved') {
     return <OverlaySuspenseFallback />;
   }
 
@@ -613,12 +629,10 @@ function LazyTaskOverlayHost({
 
   const [initialTarget] = useState(props.target);
   const [resolvedState, setResolvedState] = useState<{
-    readonly offline: boolean;
-    readonly ready: boolean;
+    readonly phase: 'loading' | 'resolved' | 'offline-blocked' | 'terminal';
     readonly task: OverlayTaskResource | null;
   }>({
-    offline: isOffline,
-    ready: false,
+    phase: 'loading',
     task: null,
   });
 
@@ -627,7 +641,15 @@ function LazyTaskOverlayHost({
     onUpdateStatusRef.current = props.onUpdateStatus;
   }, [props.onUpdateStatus]);
 
+  // Run on initial mount, and only re-run if previously offline-blocked and now back online.
+  const shouldFetch =
+    resolvedState.phase === 'loading' ||
+    (resolvedState.phase === 'offline-blocked' && !isOffline);
+
   useEffect(() => {
+    if (!shouldFetch) {
+      return;
+    }
     const controller = new AbortController();
     let active = true;
 
@@ -645,7 +667,7 @@ function LazyTaskOverlayHost({
           return;
         }
         if (res.kind === 'live') {
-          setResolvedState({ offline: isOffline, ready: true, task: res.task });
+          setResolvedState({ phase: 'resolved', task: res.task });
           onUpdateStatusRef.current({
             status: 'ready',
             resolvedTarget: res.resolvedTarget,
@@ -653,7 +675,7 @@ function LazyTaskOverlayHost({
           return;
         }
         if (res.kind === 'cached-offline') {
-          setResolvedState({ offline: isOffline, ready: true, task: res.task });
+          setResolvedState({ phase: 'resolved', task: res.task });
           onUpdateStatusRef.current({
             status: 'ready',
             resolvedTarget: res.resolvedTarget,
@@ -663,23 +685,34 @@ function LazyTaskOverlayHost({
           return;
         }
         if (res.kind === 'trashed') {
+          setResolvedState((prev) => ({ ...prev, phase: 'terminal' }));
           onUpdateStatusRef.current({
             status: 'trashed',
             resolvedTarget: res.resolvedTarget,
             trashView: 'tasks',
             offlineCached: res.offlineCached,
-            message: res.message,
             toastMessage: res.message,
+            message: 'Open Tasks Trash to view or restore it.',
           });
           return;
         }
         if (res.kind === 'deleted') {
+          setResolvedState((prev) => ({ ...prev, phase: 'terminal' }));
           onUpdateStatusRef.current({
             status: 'deleted',
             message: res.message,
           });
           return;
         }
+        if (res.kind === 'error') {
+          setResolvedState((prev) => ({ ...prev, phase: 'terminal' }));
+          onUpdateStatusRef.current({
+            status: 'error',
+            message: res.message,
+          });
+          return;
+        }
+        setResolvedState((prev) => ({ ...prev, phase: 'offline-blocked' }));
         onUpdateStatusRef.current({
           status: 'offline',
           message: res.message,
@@ -689,6 +722,7 @@ function LazyTaskOverlayHost({
         if (!active || controller.signal.aborted) {
           return;
         }
+        setResolvedState((prev) => ({ ...prev, phase: 'offline-blocked' }));
         onUpdateStatusRef.current({
           status: 'offline',
           message: OFFLINE_UNAVAILABLE_OVERLAY_MESSAGE,
@@ -699,7 +733,7 @@ function LazyTaskOverlayHost({
       active = false;
       controller.abort();
     };
-  }, [apiClient, cacheStore, initialTarget, isOffline, queryClient, timezone]);
+  }, [apiClient, cacheStore, initialTarget, isOffline, queryClient, shouldFetch, timezone]);
 
   const cachedStages = useMemo(
     () =>
@@ -742,7 +776,19 @@ function LazyTaskOverlayHost({
     [options],
   );
 
-  if (!resolvedState.ready || resolvedState.offline !== isOffline) {
+  // TaskDetailPane already calls onClose when deleting a root task (and pops back to parent
+  // when deleting a navigated subtask), so onTaskDeleted only cleans cache — never double-pops!
+  const handleTaskDeleted = useCallback(
+    (deleted: OverlayTaskResource) => {
+      queryClient?.removeQueries({ queryKey: ['tasks', 'detail', deleted.id] });
+      if (deleted.ref) {
+        queryClient?.removeQueries({ queryKey: ['tasks', 'detail', deleted.ref] });
+      }
+    },
+    [queryClient],
+  );
+
+  if (resolvedState.phase !== 'resolved') {
     return <OverlaySuspenseFallback />;
   }
 
@@ -759,7 +805,7 @@ function LazyTaskOverlayHost({
         onClose={props.onClose}
         onOpenLink={handleOpenNestedTaskLink}
         onPressTag={handlePressTag}
-        onTaskDeleted={() => props.onClose()}
+        onTaskDeleted={handleTaskDeleted}
       />
     </Suspense>
   );
@@ -798,6 +844,148 @@ export function registerLazyWave2OverlayRenderers(
     unregisterCalendar();
     unregisterTask();
   };
+}
+
+const OVERLAY_TOAST_AUTO_DISMISS_MS = 4_000;
+
+function OverlayStackLayer({
+  entry,
+  isTop,
+  renderers,
+  onOpenTrash,
+  onPopOne,
+}: {
+  readonly entry: OverlayDetailEntry;
+  readonly isTop: boolean;
+  readonly renderers?: Partial<Record<BuiltLinkTargetKind, OverlayDetailRenderer>>;
+  readonly onOpenTrash: (trashApp: 'calendar' | 'tasks') => void;
+  readonly onPopOne: () => void;
+}) {
+  const { theme } = useTheme();
+  const { colors, spacing, typography } = theme;
+  const [dismissedToastText, setDismissedToastText] = useState<string | null>(null);
+
+  const activeToast =
+    entry.toastMessage && entry.toastMessage !== dismissedToastText
+      ? entry.toastMessage
+      : null;
+
+  useEffect(() => {
+    if (!activeToast) {
+      return;
+    }
+    const timer = setTimeout(() => {
+      setDismissedToastText(activeToast);
+    }, OVERLAY_TOAST_AUTO_DISMISS_MS);
+    if (typeof timer === 'object' && timer !== null && 'unref' in timer) {
+      (timer as { unref?: () => void }).unref?.();
+    }
+    return () => {
+      clearTimeout(timer);
+    };
+  }, [activeToast]);
+
+  const appDef = getShellRouteDefinition(entry.target.appId);
+  const titleText = entry.target.label ?? appDef.label;
+
+  const renderer =
+    (isBuiltLinkTargetKind(entry.target.kind)
+      ? renderers?.[entry.target.kind]
+      : undefined) ?? getOverlayDetailRenderer(entry.target.kind);
+
+  const isBlockingStatus =
+    entry.status === 'deleted' ||
+    entry.status === 'offline' ||
+    entry.status === 'error' ||
+    entry.status === 'loading' ||
+    (entry.status === 'trashed' && Boolean(entry.trashView));
+
+  const showOfflineCachedBanner =
+    Boolean(entry.offlineCached) && entry.status === 'ready';
+
+  return (
+    <View
+      testID={isTop ? 'overlay-detail-active-layer' : `overlay-detail-background-layer-${entry.entryId}`}
+      style={[styles.bodyFill, !isTop && styles.hiddenStackLayer]}
+      pointerEvents={isTop ? 'auto' : 'none'}
+      accessibilityElementsHidden={!isTop}
+      importantForAccessibility={isTop ? 'yes' : 'no-hide-descendants'}
+    >
+      {activeToast ? (
+        <View
+          testID="overlay-detail-toast"
+          style={[
+            styles.toastBanner,
+            {
+              backgroundColor: colors.bgElevated,
+              borderBottomColor: colors.borderHairline,
+              paddingHorizontal: spacing.md,
+              paddingVertical: spacing.sm,
+            },
+          ]}
+        >
+          {entry.status === 'trashed' ? (
+            <Trash2 size={14} color={colors.textSecondary} strokeWidth={1.85} />
+          ) : (
+            <AlertCircle size={14} color={colors.textSecondary} strokeWidth={1.85} />
+          )}
+          <Text style={[typography.caption, { color: colors.textPrimary, flex: 1 }]}>
+            {activeToast}
+          </Text>
+        </View>
+      ) : null}
+
+      {showOfflineCachedBanner ? (
+        <View
+          testID="overlay-detail-offline-cached-banner"
+          style={[
+            styles.movedBanner,
+            {
+              backgroundColor: colors.bgSubtle,
+              borderBottomColor: colors.borderHairline,
+              paddingHorizontal: spacing.md,
+              paddingVertical: spacing.xs,
+            },
+          ]}
+        >
+          <WifiOff size={14} color={colors.textMuted} strokeWidth={1.85} />
+          <Text style={[typography.caption, { color: colors.textSecondary, flex: 1 }]}>
+            {entry.statusMessage ?? 'Showing cached copy offline'}
+          </Text>
+        </View>
+      ) : null}
+
+      {isBlockingStatus ? (
+        <OverlayStatusNotice entry={entry} onOpenTrash={onOpenTrash} />
+      ) : (
+        <View style={styles.bodyFill}>
+          <OverlayStatusNotice entry={entry} onOpenTrash={onOpenTrash} />
+          {renderer ? (
+            renderer({
+              entry,
+              target: entry.target,
+              onUpdateStatus: (resolution) =>
+                updateOverlayDetailStatus(entry.entryId, resolution),
+              onOpenNestedLink: openInAppLink,
+              onClose: onPopOne,
+            })
+          ) : (
+            <View
+              testID="overlay-detail-default-body"
+              style={[styles.defaultBody, { padding: spacing.lg, gap: spacing.xs }]}
+            >
+              <Text style={[typography.heading, { color: colors.textPrimary }]}>
+                {titleText}
+              </Text>
+              <Text style={[typography.caption, { color: colors.textMuted }]}>
+                {entry.target.canonicalPath}
+              </Text>
+            </View>
+          )}
+        </View>
+      )}
+    </View>
+  );
 }
 
 export interface OverlayDetailHostProps {
@@ -888,96 +1076,20 @@ export function OverlayDetailHost({
   const titleText = topEntry.target.label ?? appDef.label;
   const openInAppLabel = `Open in ${appDef.label}`;
 
-  const renderer =
-    (isBuiltLinkTargetKind(topEntry.target.kind)
-      ? renderers?.[topEntry.target.kind]
-      : undefined) ?? getOverlayDetailRenderer(topEntry.target.kind);
-
-  const isBlockingStatus =
-    topEntry.status === 'deleted' ||
-    topEntry.status === 'offline' ||
-    topEntry.status === 'loading' ||
-    (topEntry.status === 'trashed' && Boolean(topEntry.trashView));
-
-  const showToastBanner = Boolean(topEntry.toastMessage);
-  const showOfflineCachedBanner =
-    Boolean(topEntry.offlineCached) && topEntry.status === 'ready';
-
+  // Render every entry in the overlay stack with lower entries hidden via `display: 'none'`
+  // so popping back restores the lower overlay immediately without unmounting or re-fetching.
   const bodyContent = (
     <View style={styles.bodyFill}>
-      {showToastBanner ? (
-        <View
-          testID="overlay-detail-toast"
-          style={[
-            styles.toastBanner,
-            {
-              backgroundColor: colors.bgElevated,
-              borderBottomColor: colors.borderHairline,
-              paddingHorizontal: spacing.md,
-              paddingVertical: spacing.sm,
-            },
-          ]}
-        >
-          {topEntry.status === 'trashed' ? (
-            <Trash2 size={14} color={colors.textSecondary} strokeWidth={1.85} />
-          ) : (
-            <AlertCircle size={14} color={colors.textSecondary} strokeWidth={1.85} />
-          )}
-          <Text style={[typography.caption, { color: colors.textPrimary, flex: 1 }]}>
-            {topEntry.toastMessage}
-          </Text>
-        </View>
-      ) : null}
-
-      {showOfflineCachedBanner ? (
-        <View
-          testID="overlay-detail-offline-cached-banner"
-          style={[
-            styles.movedBanner,
-            {
-              backgroundColor: colors.bgSubtle,
-              borderBottomColor: colors.borderHairline,
-              paddingHorizontal: spacing.md,
-              paddingVertical: spacing.xs,
-            },
-          ]}
-        >
-          <WifiOff size={14} color={colors.textMuted} strokeWidth={1.85} />
-          <Text style={[typography.caption, { color: colors.textSecondary, flex: 1 }]}>
-            {topEntry.statusMessage ?? 'Showing cached copy offline'}
-          </Text>
-        </View>
-      ) : null}
-
-      {isBlockingStatus ? (
-        <OverlayStatusNotice entry={topEntry} onOpenTrash={handleOpenTrash} />
-      ) : (
-        <View style={styles.bodyFill}>
-          <OverlayStatusNotice entry={topEntry} onOpenTrash={handleOpenTrash} />
-          {renderer ? (
-            renderer({
-              entry: topEntry,
-              target: topEntry.target,
-              onUpdateStatus: (resolution) =>
-                updateOverlayDetailStatus(topEntry.entryId, resolution),
-              onOpenNestedLink: openInAppLink,
-              onClose: handlePopOne,
-            })
-          ) : (
-            <View
-              testID="overlay-detail-default-body"
-              style={[styles.defaultBody, { padding: spacing.lg, gap: spacing.xs }]}
-            >
-              <Text style={[typography.heading, { color: colors.textPrimary }]}>
-                {titleText}
-              </Text>
-              <Text style={[typography.caption, { color: colors.textMuted }]}>
-                {topEntry.target.canonicalPath}
-              </Text>
-            </View>
-          )}
-        </View>
-      )}
+      {stack.map((entry, idx) => (
+        <OverlayStackLayer
+          key={entry.entryId}
+          entry={entry}
+          isTop={idx === stack.length - 1}
+          renderers={renderers}
+          onOpenTrash={handleOpenTrash}
+          onPopOne={handlePopOne}
+        />
+      ))}
     </View>
   );
 
@@ -1282,6 +1394,9 @@ const styles = StyleSheet.create({
   bodyFill: {
     flex: 1,
     minHeight: 0,
+  },
+  hiddenStackLayer: {
+    display: 'none',
   },
   defaultBody: {
     flex: 1,

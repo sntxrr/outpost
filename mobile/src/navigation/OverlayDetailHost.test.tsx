@@ -1,3 +1,4 @@
+import { existsSync, statSync } from 'node:fs';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -10,6 +11,7 @@ import { BackHandler, Dimensions, Pressable, StyleSheet, Text, View } from 'reac
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 
 import { CalendarScreen } from '../screens/calendar/CalendarScreen';
+import { TasksScreen } from '../screens/tasks/TasksScreen';
 import { openCacheDatabase, upsertTaskSearchItems } from '../storage';
 import { createNodeSqliteDriver } from '../storage/node-sqlite-adapter';
 import { ThemeProvider, type ResolvedColorMode, type SurfaceStyle } from '../theme';
@@ -604,8 +606,10 @@ describe('OverlayDetailHost & UnbuiltAppLinkChip', () => {
       expect(loadTaskSpy).not.toHaveBeenCalled();
       expect(screen.getByText('evt_moved_healed:Healed Standup')).toBeTruthy();
       expect(screen.getByTestId('overlay-detail-status-moved')).toBeTruthy();
+      // N5: Moved event shows the banner once without a duplicate toast banner.
+      expect(screen.queryByTestId('overlay-detail-toast')).toBeNull();
 
-      // 2) In Trash Calendar event -> toast + "Open Calendar Trash" jump
+      // 2) In Trash Calendar event -> toast + distinct body guidance + "Open Calendar Trash" jump
       await act(async () => {
         closeAllOverlayDetails();
         openInAppLink('outpost-item://event/evt_in_trash', { label: 'Trashed Retro' });
@@ -614,6 +618,8 @@ describe('OverlayDetailHost & UnbuiltAppLinkChip', () => {
         expect(screen.getByTestId('overlay-detail-open-trash-button')).toBeTruthy();
       });
       expect(screen.getByTestId('overlay-detail-toast')).toBeTruthy();
+      expect(screen.getByText('This event is in Trash.')).toBeTruthy();
+      expect(screen.getByText('Open Calendar Trash to view or restore it.')).toBeTruthy();
       await fireEvent.press(screen.getByTestId('overlay-detail-open-trash-button'));
       expect(onNavigateToApp).toHaveBeenCalledWith('calendar');
       expect(promoted.at(-1)).toMatchObject({
@@ -1043,19 +1049,418 @@ describe('OverlayDetailHost & UnbuiltAppLinkChip', () => {
     },
   );
 
-  it('keeps mobile/app/(tabs)/_layout.tsx cold startup free of static Markdown parser / TaskDetailPane / CalendarEventDetailPane imports', async () => {
-    const layoutPath = path.resolve(__dirname, '../../app/(tabs)/_layout.tsx');
-    const source = await readFile(layoutPath, 'utf8');
+  it('routes "Open in Tasks", "Open Tasks Trash", and archived task promotions directly into TasksScreen (B1)', async () => {
+    const initialMetrics = mockViewport(1024, 768);
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: 0 } },
+    });
 
-    // Must eagerly register Wave 2 lazy overlay renderers via registerLazyWave2OverlayRenderers
-    expect(source).toContain('registerLazyWave2OverlayRenderers');
-    expect(source).toContain("import('../../src/screens/calendar/CalendarEventDetailPane')");
-    expect(source).toContain("import('../../src/screens/tasks/TaskDetailPane')");
+    const sampleTask: components['schemas']['TaskResource'] = {
+      id: 'tsk_promo_12',
+      task_number: 12,
+      ref: 'T-12',
+      column_id: 'col_inbox',
+      title: 'Promoted Task T-12',
+      description: 'Opened directly in Tasks',
+      priority: 'medium',
+      position: '10',
+      has_recurrence: false,
+      created_at: '2026-12-18T00:00:00Z',
+      updated_at: '2026-12-19T00:00:00Z',
+      version: 1,
+      etag: '"p12"',
+    };
 
-    // Must NEVER statically import Markdown editor/parser or heavy Wave 2 detail panes at top level!
-    expect(source).not.toMatch(/^\s*import\s+.*markdown-editor/m);
-    expect(source).not.toMatch(/^\s*import\s+.*notes-editor-core/m);
-    expect(source).not.toMatch(/^\s*import\s+.*TaskDetailPane/m);
-    expect(source).not.toMatch(/^\s*import\s+.*CalendarEventDetailPane/m);
+    const apiClient = {
+      GET: jest.fn(async (routePath: string, init?: { params?: { query?: { view?: string } } }) => {
+        if (routePath === '/api/v1/tasks/columns') {
+          return {
+            response: { status: 200, ok: true },
+            data: {
+              items: [
+                { id: 'col_inbox', name: 'Inbox', role: 'inbox', position: 0, task_count: 1 },
+                { id: 'col_done', name: 'Done', role: 'done', position: 1, task_count: 0 },
+              ],
+            },
+          };
+        }
+        if (routePath === '/api/v1/tasks/counts') {
+          return {
+            response: { status: 200, ok: true },
+            data: { overdue: 0, today: 0, upcoming: 0, inbox: 1, total_open: 1 },
+          };
+        }
+        if (routePath === '/api/v1/tasks/tags') {
+          return { response: { status: 200, ok: true }, data: { items: [] } };
+        }
+        if (routePath === '/api/v1/me/preferences') {
+          return { response: { status: 200, ok: true }, data: { calendar_timezone: 'UTC' } };
+        }
+        if (routePath === '/api/v1/tasks') {
+          const view = init?.params?.query?.view;
+          if (view === 'trash') {
+            return {
+              response: { status: 200, ok: true },
+              data: {
+                items: [
+                  {
+                    ...sampleTask,
+                    id: 'tsk_trashed_40',
+                    task_number: 40,
+                    ref: 'T-40',
+                    title: 'Trashed Task 40',
+                    deleted_at: '2026-12-19T12:00:00Z',
+                  },
+                ],
+                has_more: false,
+                next_cursor: null,
+              },
+            };
+          }
+          if (view === 'archive') {
+            return {
+              response: { status: 200, ok: true },
+              data: {
+                items: [
+                  {
+                    ...sampleTask,
+                    id: 'tsk_arch_50',
+                    task_number: 50,
+                    ref: 'T-50',
+                    title: 'Archived Task 50',
+                    archived_at: '2026-12-19T12:00:00Z',
+                  },
+                ],
+                has_more: false,
+                next_cursor: null,
+              },
+            };
+          }
+          return {
+            response: { status: 200, ok: true },
+            data: { items: [sampleTask], has_more: false, next_cursor: null },
+          };
+        }
+        if (routePath === '/api/v1/tasks/{id}') {
+          return { response: { status: 200, ok: true }, data: sampleTask };
+        }
+        return { response: { status: 404, ok: false }, error: { status: 404 } };
+      }),
+    } as unknown as OutpostApiClient;
+
+    try {
+      await render(
+        <QueryClientProvider client={queryClient}>
+          <SafeAreaProvider initialMetrics={initialMetrics}>
+            <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="inset">
+              <TasksScreen
+                apiClient={apiClient}
+                timezone="UTC"
+                now={() => new Date('2026-12-19T12:00:00Z')}
+              />
+            </ThemeProvider>
+          </SafeAreaProvider>
+        </QueryClientProvider>,
+      );
+
+      // 1) "Open Tasks Trash" switches TasksScreen directly into Trash view!
+      await act(async () => {
+        emitOverlayOpenInApp({
+          kind: 'task',
+          appId: 'tasks',
+          id: 'tsk_trashed_40',
+          view: 'trash',
+          canonicalPath: '/tasks/tsk_trashed_40',
+        });
+      });
+      await waitFor(() => {
+        expect(screen.getByTestId('tasks-trash-view')).toBeTruthy();
+      });
+
+      // 2) Archived task promotion switches TasksScreen into Archive view!
+      await act(async () => {
+        emitOverlayOpenInApp({
+          kind: 'task',
+          appId: 'tasks',
+          id: 'tsk_arch_50',
+          view: 'archive',
+          canonicalPath: '/tasks/tsk_arch_50',
+        });
+      });
+      await waitFor(() => {
+        expect(screen.getByTestId('tasks-archive-view')).toBeTruthy();
+      });
+
+      // 3) "Open in Tasks" opens the targeted Task detail panel by T-n ref!
+      await act(async () => {
+        emitOverlayOpenInApp({
+          kind: 'task',
+          appId: 'tasks',
+          id: 'T-12',
+          canonicalPath: '/tasks/T-12',
+        });
+      });
+      await waitFor(() => {
+        expect(screen.getByTestId('tasks-detail-tablet-panel')).toBeTruthy();
+      });
+      expect(screen.getByTestId('task-detail-ref').props.children).toBe('T-12');
+    } finally {
+      await cleanup();
+      queryClient.clear();
+    }
+  });
+
+  it('pops strictly ONE overlay when deleting a Task on a 2-deep stack, preserves lower overlay state across stack/unwind, and keeps mounted overlay alive when flipping offline (S2 + S3 + S4)', async () => {
+    const initialMetrics = mockViewport(390, 844);
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: 0 } },
+    });
+
+    let eventMounts = 0;
+    let eventUnmounts = 0;
+    let taskUnmounts = 0;
+    let eventFetches = 0;
+
+    const apiClient = {
+      GET: jest.fn(async (routePath: string) => {
+        if (routePath === '/api/v1/calendar/events/{id}') {
+          eventFetches += 1;
+          return {
+            response: { status: 200, ok: true },
+            data: {
+              id: 'evt_base',
+              calendar_id: 'cal_work',
+              summary: 'Base Event',
+              start: '2026-12-20T10:00:00Z',
+              end: '2026-12-20T11:00:00Z',
+              wall_start: '2026-12-20T10:00:00',
+              availability: 'busy',
+              editable_start: true,
+              recurring: false,
+              etag: '"e_base"',
+              icalendar: '',
+              alarm_offsets: null,
+              other_alarms: 0,
+              attendees: null,
+              can_counter: false,
+            },
+          };
+        }
+        if (routePath === '/api/v1/tasks/{id}') {
+          return {
+            response: { status: 200, ok: true },
+            data: {
+              id: 'tsk_top',
+              task_number: 88,
+              ref: 'T-88',
+              column_id: 'col_inbox',
+              title: 'Top Overlay Task',
+              description: '',
+              priority: 'none',
+              position: '10',
+              has_recurrence: false,
+              created_at: '2026-12-18T00:00:00Z',
+              updated_at: '2026-12-19T00:00:00Z',
+              version: 1,
+              etag: '"t_top"',
+            },
+          };
+        }
+        return { response: { status: 404, ok: false }, error: { status: 404 } };
+      }),
+    } as unknown as OutpostApiClient;
+
+    let offlineState = false;
+    const unregister = registerLazyWave2OverlayRenderers({
+      loadCalendarEventDetailPane: async () => ({
+        default: function TrackedCalendarPane({
+          eventDocument,
+        }: {
+          readonly eventDocument?: components['schemas']['CalendarEventDocument'] | null;
+        }) {
+          React.useEffect(() => {
+            eventMounts += 1;
+            return () => {
+              eventUnmounts += 1;
+            };
+          }, []);
+          return <Text testID="tracked-calendar-pane">{eventDocument?.summary ?? ''}</Text>;
+        },
+      }),
+      loadTaskDetailPane: async () => ({
+        default: function TrackedTaskPane({
+          task,
+          onTaskDeleted,
+          onClose,
+        }: {
+          readonly task?: components['schemas']['TaskResource'] | null;
+          readonly onTaskDeleted?: (t: components['schemas']['TaskResource']) => void;
+          readonly onClose?: () => void;
+        }) {
+          React.useEffect(() => {
+            return () => {
+              taskUnmounts += 1;
+            };
+          }, []);
+          return (
+            <View testID="tracked-task-pane">
+              <Text testID="tracked-task-title">{task?.title ?? ''}</Text>
+              <Pressable
+                testID="tracked-task-delete-trigger"
+                onPress={() => {
+                  // Simulate real TaskDetailPane.tsx:2168-2172 calling BOTH onTaskDeleted and onClose
+                  if (task) {
+                    onTaskDeleted?.(task);
+                  }
+                  onClose?.();
+                }}
+              >
+                <Text>Delete Task</Text>
+              </Pressable>
+            </View>
+          );
+        },
+      }),
+      apiClient,
+      getIsOffline: () => offlineState,
+    });
+
+    const renderHost = () => (
+      <QueryClientProvider client={queryClient}>
+        <SafeAreaProvider initialMetrics={initialMetrics}>
+          <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+            <OverlayDetailHost />
+          </ThemeProvider>
+        </SafeAreaProvider>
+      </QueryClientProvider>
+    );
+
+    try {
+      const view = await render(renderHost());
+
+      // Open base Calendar event overlay
+      await act(async () => {
+        openInAppLink('outpost-item://event/evt_base', { label: 'Base Event' });
+      });
+      await waitFor(() => {
+        expect(screen.getByTestId('tracked-calendar-pane')).toBeTruthy();
+      });
+      expect(eventMounts).toBe(1);
+      expect(eventUnmounts).toBe(0);
+      expect(eventFetches).toBe(1);
+
+      // Push Task overlay on top -> base Calendar event stays mounted underneath (0 unmounts!)
+      await act(async () => {
+        openInAppLink('outpost-item://task/T-88', { label: 'Top Overlay Task' });
+      });
+      await waitFor(() => {
+        expect(screen.getByTestId('tracked-task-pane')).toBeTruthy();
+      });
+      expect(eventUnmounts).toBe(0);
+
+      // S3: Flip offline while mounted -> Task pane stays alive, zero unmount, zero "Can't open this offline"
+      offlineState = true;
+      await view.rerender(renderHost());
+      expect(screen.getByTestId('tracked-task-pane')).toBeTruthy();
+      expect(screen.queryByTestId('overlay-detail-status-offline')).toBeNull();
+      expect(taskUnmounts).toBe(0);
+
+      // S2 + S4: Deleting Task pops strictly ONE overlay, revealing preserved base Calendar event (no remount, no re-fetch!)
+      await fireEvent.press(screen.getByTestId('tracked-task-delete-trigger'));
+      expect(getOverlayDetailStack()).toHaveLength(1);
+      expect(screen.getByTestId('tracked-calendar-pane')).toBeTruthy();
+      expect(eventMounts).toBe(1);
+      expect(eventUnmounts).toBe(0);
+      expect(eventFetches).toBe(1);
+    } finally {
+      await cleanup();
+      unregister();
+      queryClient.clear();
+    }
+  });
+
+  it('keeps mobile/app/(tabs)/_layout.tsx cold startup transitively free of static Markdown parser / TaskDetailPane / CalendarEventDetailPane imports (N9)', async () => {
+    const mobileRoot = path.resolve(__dirname, '../..');
+    const layoutPath = path.resolve(mobileRoot, 'app/(tabs)/_layout.tsx');
+    const layoutSource = await readFile(layoutPath, 'utf8');
+
+    // Must eagerly register Wave 2 lazy overlay renderers via dynamic import()
+    expect(layoutSource).toContain('registerLazyWave2OverlayRenderers');
+    expect(layoutSource).toContain("import('../../src/screens/calendar/CalendarEventDetailPane')");
+    expect(layoutSource).toContain("import('../../src/screens/tasks/TaskDetailPane')");
+
+    const resolveLocalModule = (fromFile: string, specifier: string): string | null => {
+      let base: string;
+      if (specifier.startsWith('@/')) {
+        base = path.resolve(mobileRoot, 'src', specifier.slice(2));
+      } else if (specifier.startsWith('.')) {
+        base = path.resolve(path.dirname(fromFile), specifier);
+      } else {
+        return null;
+      }
+      const candidates = [
+        base,
+        `${base}.ts`,
+        `${base}.tsx`,
+        path.join(base, 'index.ts'),
+        path.join(base, 'index.tsx'),
+      ];
+      for (const candidate of candidates) {
+        if (existsSync(candidate) && statSync(candidate).isFile()) {
+          return candidate;
+        }
+      }
+      return null;
+    };
+
+    const extractStaticSpecifiers = (code: string): string[] => {
+      // Strip block comments and line comments so commented imports never cause false positives.
+      const stripped = code
+        .replace(/\/\*[\s\S]*?\*\//g, '')
+        .replace(/^\s*\/\/.*$/gm, '');
+      const specifiers: string[] = [];
+      // Match static `import ... from '...'` and `export ... from '...'` (excluding `import type` / `export type`).
+      const staticFromRe =
+        /^\s*(?:import|export)\s+(?!type\b)(?:[\s\S]*?\s+from\s+)?['"]([^'"]+)['"]/gm;
+      let match: RegExpExecArray | null;
+      while ((match = staticFromRe.exec(stripped)) !== null) {
+        if (match[1]) {
+          specifiers.push(match[1]);
+        }
+      }
+      return specifiers;
+    };
+
+    const visited = new Set<string>();
+    const queue: string[] = [layoutPath];
+    const forbiddenHits: string[] = [];
+    const forbiddenPattern =
+      /(?:markdown-editor|notes-editor-core|TaskDetailPane|CalendarEventDetailPane|@codemirror\/|@lezer\/markdown)/;
+
+    while (queue.length > 0) {
+      const current = queue.pop()!;
+      if (visited.has(current)) {
+        continue;
+      }
+      visited.add(current);
+      const code = await readFile(current, 'utf8');
+      for (const spec of extractStaticSpecifiers(code)) {
+        if (forbiddenPattern.test(spec)) {
+          forbiddenHits.push(`${path.relative(mobileRoot, current)} -> ${spec}`);
+        }
+        const resolved = resolveLocalModule(current, spec);
+        if (resolved && !visited.has(resolved)) {
+          if (forbiddenPattern.test(path.relative(mobileRoot, resolved))) {
+            forbiddenHits.push(
+              `${path.relative(mobileRoot, current)} -> ${path.relative(mobileRoot, resolved)}`,
+            );
+          }
+          queue.push(resolved);
+        }
+      }
+    }
+
+    expect(visited.size).toBeGreaterThan(10);
+    expect(forbiddenHits).toEqual([]);
   });
 });

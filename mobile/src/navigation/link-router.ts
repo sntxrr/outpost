@@ -81,7 +81,8 @@ export type OverlayTargetStatus =
   | 'moved'
   | 'trashed'
   | 'deleted'
-  | 'offline';
+  | 'offline'
+  | 'error';
 
 export interface OverlayTargetResolution {
   readonly status: OverlayTargetStatus;
@@ -904,6 +905,11 @@ export type CalendarEventOverlayResolution =
   | {
       readonly kind: 'offline-unavailable';
       readonly message: string;
+    }
+  | {
+      readonly kind: 'error';
+      readonly status?: number;
+      readonly message: string;
     };
 
 export type TaskOverlayResolution =
@@ -933,6 +939,11 @@ export type TaskOverlayResolution =
     }
   | {
       readonly kind: 'offline-unavailable';
+      readonly message: string;
+    }
+  | {
+      readonly kind: 'error';
+      readonly status?: number;
       readonly message: string;
     };
 
@@ -964,14 +975,35 @@ function isAbortError(error: unknown): boolean {
   );
 }
 
-function isHttpStatus(error: unknown, status: number): boolean {
+function getHttpErrorStatus(error: unknown): number | null {
   if (isAPIError(error)) {
-    return error.status === status;
+    return error.status;
   }
-  if (error && typeof error === 'object' && 'status' in error) {
-    return (error as { status?: unknown }).status === status;
+  if (
+    error !== null &&
+    typeof error === 'object' &&
+    'status' in error &&
+    typeof (error as { status?: unknown }).status === 'number'
+  ) {
+    return (error as { status: number }).status;
   }
-  return false;
+  return null;
+}
+
+function getErrorDisplayMessage(error: unknown, fallback: string): string {
+  if (error instanceof Error && error.message.trim()) {
+    return error.message.trim();
+  }
+  if (
+    error !== null &&
+    typeof error === 'object' &&
+    'detail' in error &&
+    typeof (error as { detail?: unknown }).detail === 'string' &&
+    (error as { detail: string }).detail.trim()
+  ) {
+    return (error as { detail: string }).detail.trim();
+  }
+  return fallback;
 }
 
 function extractDateFromIso(raw: string | undefined | null): string | undefined {
@@ -1296,6 +1328,10 @@ export async function resolveCalendarEventOverlayTarget(
       },
     });
     const doc = requireData(directRes);
+    queryClient?.setQueryData(
+      ['calendar', 'event', doc.id, doc.recurrence_id ?? target.occurrence ?? ''],
+      doc,
+    );
     return {
       kind: 'live',
       document: doc,
@@ -1311,8 +1347,16 @@ export async function resolveCalendarEventOverlayTarget(
     if (isAbortError(directError)) {
       throw directError;
     }
-    if (!isHttpStatus(directError, 404)) {
-      // Network or server outage -> serve cached copy if available, else offline notice.
+    const httpStatus = getHttpErrorStatus(directError);
+    if (httpStatus !== null && httpStatus !== 404) {
+      return {
+        kind: 'error',
+        status: httpStatus,
+        message: getErrorDisplayMessage(directError, 'Could not load this event.'),
+      };
+    }
+    if (httpStatus === null) {
+      // Transport/network failure -> serve cached copy if available, else offline notice.
       return lookupCalendarEventOffline(target, queryClient, cacheStore);
     }
   }
@@ -1337,7 +1381,7 @@ export async function resolveCalendarEventOverlayTarget(
     if (isAbortError(resolveError)) {
       throw resolveError;
     }
-    if (!isAPIError(resolveError)) {
+    if (getHttpErrorStatus(resolveError) === null) {
       return lookupCalendarEventOffline(target, queryClient, cacheStore);
     }
   }
@@ -1354,6 +1398,10 @@ export async function resolveCalendarEventOverlayTarget(
         },
       });
       const healedDoc = requireData(healedRes);
+      queryClient?.setQueryData(
+        ['calendar', 'event', healedDoc.id, healedDoc.recurrence_id ?? healedOccurrence ?? ''],
+        healedDoc,
+      );
       const resolvedTarget = enrichCalendarTarget(target, {
         id: healedDoc.id,
         calendarId: itemLinkRes.calendar_id || healedDoc.calendar_id,
@@ -1380,7 +1428,15 @@ export async function resolveCalendarEventOverlayTarget(
       if (isAbortError(healedError)) {
         throw healedError;
       }
-      if (!isAPIError(healedError)) {
+      const healedStatus = getHttpErrorStatus(healedError);
+      if (healedStatus !== null && healedStatus !== 404) {
+        return {
+          kind: 'error',
+          status: healedStatus,
+          message: getErrorDisplayMessage(healedError, 'Could not load this event.'),
+        };
+      }
+      if (healedStatus === null) {
         return lookupCalendarEventOffline(target, queryClient, cacheStore);
       }
     }
@@ -1400,7 +1456,9 @@ export async function resolveCalendarEventOverlayTarget(
     };
   }
 
-  // Check Calendar Trash so trashed events surface a web-parity In Trash toast + Trash view jump.
+  // Server resolveItemLinkEventTx queries only live `calendar_events` and never
+  // inspects `calendar_trash`, so trashed events come back as `status: 'deleted'`.
+  // Check Calendar Trash to distinguish In Trash events from permanently deleted ones.
   try {
     const trashedItem = await findEventInCalendarTrash(apiClient, target.id, signal);
     if (trashedItem) {
@@ -1682,6 +1740,10 @@ export async function resolveTaskOverlayTarget(
       },
     });
     const task = requireData(directRes);
+    queryClient?.setQueryData(['tasks', 'detail', task.id], task);
+    if (task.ref) {
+      queryClient?.setQueryData(['tasks', 'detail', task.ref], task);
+    }
     if (task.deleted_at) {
       return {
         kind: 'trashed',
@@ -1709,7 +1771,15 @@ export async function resolveTaskOverlayTarget(
     if (isAbortError(directError)) {
       throw directError;
     }
-    if (!isHttpStatus(directError, 404)) {
+    const httpStatus = getHttpErrorStatus(directError);
+    if (httpStatus !== null && httpStatus !== 404) {
+      return {
+        kind: 'error',
+        status: httpStatus,
+        message: getErrorDisplayMessage(directError, 'Could not load this task.'),
+      };
+    }
+    if (httpStatus === null) {
       return lookupTaskOffline(target, queryClient, cacheStore);
     }
   }
@@ -1747,6 +1817,10 @@ export async function resolveTaskOverlayTarget(
         },
       });
       const task = requireData(retryRes);
+      queryClient?.setQueryData(['tasks', 'detail', task.id], task);
+      if (task.ref) {
+        queryClient?.setQueryData(['tasks', 'detail', task.ref], task);
+      }
       return {
         kind: 'live',
         task,
@@ -1761,7 +1835,15 @@ export async function resolveTaskOverlayTarget(
     if (isAbortError(resolveError)) {
       throw resolveError;
     }
-    if (!isAPIError(resolveError)) {
+    const resolveStatus = getHttpErrorStatus(resolveError);
+    if (resolveStatus !== null && resolveStatus !== 404 && resolveStatus !== 503) {
+      return {
+        kind: 'error',
+        status: resolveStatus,
+        message: getErrorDisplayMessage(resolveError, 'Could not load this task.'),
+      };
+    }
+    if (resolveStatus === null) {
       return lookupTaskOffline(target, queryClient, cacheStore);
     }
   }

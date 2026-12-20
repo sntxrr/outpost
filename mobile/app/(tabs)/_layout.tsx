@@ -10,14 +10,12 @@ import {
   closeAllOverlayDetails,
   registerLazyWave2OverlayRenderers,
   resolveShellRouteFromPathname,
-  subscribeOverlayOpenInApp,
   type ShellRouteId,
 } from '../../src/navigation';
 import {
   SignedInCompatibilityBanner,
   resolveSignedInCompatibilityNotice,
 } from '../../src/screens/auth';
-import { requestCalendarNavigation } from '../../src/screens/calendar/calendar-nav-bus';
 import { registerContactsOverlayRenderer } from '../../src/screens/contacts/ContactDetailPane';
 import { MailComposerHost } from '../../src/screens/email/composer';
 import { registerEmailOverlayDetailRenderers } from '../../src/screens/email/EmailThreadView';
@@ -130,24 +128,11 @@ function TabsShellHost({
       closeAllOverlayDetails();
     });
 
-    // Bridge "Open in Calendar" promotions to calendar-nav-bus when a civil date is known.
-    const unsubOpenInApp = subscribeOverlayOpenInApp((target) => {
-      if (target.kind === 'calendar-event' && target.view !== 'trash' && target.date) {
-        requestCalendarNavigation({
-          date: target.date,
-          eventId: target.id,
-          recurrenceId: target.occurrence,
-          source: 'overlay-link',
-        });
-      }
-    });
-
     return () => {
       unregisterEmail();
       unregisterContacts();
       unregisterWave2();
       unsubSearch();
-      unsubOpenInApp();
     };
   }, []);
 

@@ -858,11 +858,20 @@ function CalendarScreenInner({
     ),
   );
 
+  const pendingDateLookupAbortRef = useRef<AbortController | null>(null);
+  useEffect(() => {
+    return () => {
+      pendingDateLookupAbortRef.current?.abort();
+    };
+  }, []);
+
   // Listen to "Open in Calendar" / "Open Calendar Trash" promotions from OverlayDetailHost.
   useOpenInAppTarget(
     'calendar',
     useCallback(
       (target: WorkspaceLinkTarget) => {
+        pendingDateLookupAbortRef.current?.abort();
+        pendingDateLookupAbortRef.current = null;
         if (target.view === 'trash') {
           setInTrash(true);
           setSelectedItemKey(null);
@@ -871,22 +880,51 @@ function CalendarScreenInner({
           return;
         }
         setInTrash(false);
+        if (target.kind !== 'calendar-event' || !target.id) {
+          return;
+        }
         if (target.date && isValidCivilDate(target.date)) {
           handleJumpDate(target.date);
-        }
-        if (target.kind === 'calendar-event' && target.id) {
           setPendingFocusEvent({
             eventId: target.id,
             recurrenceId: target.occurrence ?? null,
           });
+          return;
         }
+        // Target had no civil date hint: look up its start date online before arming focus
+        // so we never leave a stale `pendingFocusEvent` stuck across unrelated navigation.
+        if (!apiClient || isOffline) {
+          return;
+        }
+        const controller = new AbortController();
+        pendingDateLookupAbortRef.current = controller;
+        void fetchCalendarEventDetail(apiClient, target.id, {
+          recurrenceId: target.occurrence ?? null,
+          signal: controller.signal,
+        })
+          .then((doc) => {
+            if (controller.signal.aborted) {
+              return;
+            }
+            const rawStart = doc.wall_start || doc.start || '';
+            const day = rawStart.slice(0, 10);
+            if (isValidCivilDate(day)) {
+              handleJumpDate(day);
+              setPendingFocusEvent({
+                eventId: doc.id,
+                recurrenceId: doc.recurrence_id ?? target.occurrence ?? null,
+              });
+            }
+          })
+          .catch(() => undefined);
       },
-      [handleJumpDate],
+      [apiClient, handleJumpDate, isOffline],
     ),
   );
 
   const handleJumpToday = useCallback(() => {
     setInTrash(false);
+    setPendingFocusEvent(null);
     const target = todayForCalendarView(today, activeView);
     setAnchorDate(target);
     setVisibleAgendaDate(null);
@@ -898,6 +936,7 @@ function CalendarScreenInner({
 
   const handleStepPeriod = useCallback(
     (direction: -1 | 1) => {
+      setPendingFocusEvent(null);
       const next = stepCalendarDate(anchorDate, activeView, direction);
       setAnchorDate(next);
       setVisibleAgendaDate(null);

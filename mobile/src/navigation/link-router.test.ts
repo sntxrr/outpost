@@ -775,4 +775,103 @@ describe('web-parity Calendar event & Task overlay target resolution', () => {
       await opened.store.close();
     }
   });
+
+  it('distinguishes online HTTP 403/500 errors from offline mode and caches resolved live items into TanStack Query (S3 + N6)', async () => {
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: 0 } },
+    });
+    const cachedDoc = makeEventDoc({ id: 'evt_500', summary: 'Cached Event' });
+    queryClient.setQueryData(['calendar', 'event', 'evt_500', ''], cachedDoc);
+
+    const apiClient = createFakeApiClient({
+      get: async (routePath, init) => {
+        const id = (init as { params?: { path?: { id?: string } } })?.params?.path?.id;
+        if (routePath === '/api/v1/calendar/events/{id}' && id === 'evt_500') {
+          return {
+            response: { status: 500, ok: false },
+            error: { status: 500, code: 'internal_error', detail: 'Server failed' },
+          };
+        }
+        if (routePath === '/api/v1/tasks/{id}' && id === 'T-403') {
+          return {
+            response: { status: 403, ok: false },
+            error: { status: 403, code: 'forbidden', detail: 'Access denied' },
+          };
+        }
+        if (routePath === '/api/v1/calendar/events/{id}' && id === 'evt_live_cache') {
+          return {
+            response: { status: 200, ok: true },
+            data: makeEventDoc({ id: 'evt_live_cache', summary: 'Live Event Cached' }),
+          };
+        }
+        if (routePath === '/api/v1/tasks/{id}' && id === 'T-12') {
+          return {
+            response: { status: 200, ok: true },
+            data: makeTaskResource({ id: 'tsk_12', ref: 'T-12', title: 'Live Task Cached' }),
+          };
+        }
+        return { response: { status: 404, ok: false }, error: { status: 404 } };
+      },
+    });
+
+    try {
+      const eventErr = await resolveCalendarEventOverlayTarget({
+        target: {
+          kind: 'calendar-event',
+          appId: 'calendar',
+          id: 'evt_500',
+          canonicalPath: '/calendar/events/evt_500',
+        },
+        apiClient,
+        queryClient,
+        isOffline: false,
+      });
+      expect(eventErr).toMatchObject({ kind: 'error', status: 500 });
+
+      const taskErr = await resolveTaskOverlayTarget({
+        target: { kind: 'task', appId: 'tasks', id: 'T-403', canonicalPath: '/tasks/T-403' },
+        apiClient,
+        queryClient,
+        timezone: 'UTC',
+        isOffline: false,
+      });
+      expect(taskErr).toMatchObject({ kind: 'error', status: 403 });
+
+      const liveEvent = await resolveCalendarEventOverlayTarget({
+        target: {
+          kind: 'calendar-event',
+          appId: 'calendar',
+          id: 'evt_live_cache',
+          canonicalPath: '/calendar/events/evt_live_cache',
+        },
+        apiClient,
+        queryClient,
+        isOffline: false,
+      });
+      expect(liveEvent.kind).toBe('live');
+      expect(queryClient.getQueryData(['calendar', 'event', 'evt_live_cache', ''])).toMatchObject({
+        id: 'evt_live_cache',
+        summary: 'Live Event Cached',
+      });
+
+      const liveTask = await resolveTaskOverlayTarget({
+        target: { kind: 'task', appId: 'tasks', id: 'T-12', canonicalPath: '/tasks/T-12' },
+        apiClient,
+        queryClient,
+        timezone: 'UTC',
+        isOffline: false,
+      });
+      expect(liveTask.kind).toBe('live');
+      expect(queryClient.getQueryData(['tasks', 'detail', 'tsk_12'])).toMatchObject({
+        id: 'tsk_12',
+        ref: 'T-12',
+      });
+      expect(queryClient.getQueryData(['tasks', 'detail', 'T-12'])).toMatchObject({
+        id: 'tsk_12',
+        ref: 'T-12',
+      });
+    } finally {
+      queryClient.clear();
+    }
+  });
 });
