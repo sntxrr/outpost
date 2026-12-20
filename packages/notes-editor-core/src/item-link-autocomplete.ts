@@ -28,6 +28,7 @@ import {
   type ItemLinkKind,
   type ItemLinkURIParams,
 } from './item-link-uri';
+import { editorProfile } from './editor-profile';
 import { createItemKindIcon } from './item-links';
 import { frontmatterEnd } from './obsidian-syntax';
 import { hasActiveTableCell, isSelectionInInteractiveTable } from './table-editor';
@@ -666,6 +667,15 @@ const EMPTY_RECENT_HINT: ItemLinkCompletion = {
   },
 };
 
+const NO_ITEM_MATCHES_HINT: ItemLinkCompletion = {
+  label: 'No matches yet — keep typing',
+  type: 'item-link-hint',
+  itemLinkMeta: { isHint: true },
+  apply(view) {
+    closeCompletion(view);
+  },
+};
+
 /**
  * True for the Note or File being edited. `@` never offers it: search matches
  * body text, so a note that mentions "Maya" would otherwise be the top hit for
@@ -847,13 +857,21 @@ export const completeItemLink: CompletionSource = async (context) => {
     }
   }
 
-  if (options.length === 0) return null;
+  const validFor = (text: string) => text === `@${trigger.query}`;
+  if (options.length === 0) {
+    // Phones and tablets: keep the menu (and the `@` trigger, which only
+    // accepts spaces while a completion is active) alive so the next
+    // keystroke runs a fresh live search instead of dropping the query.
+    if (state.facet(editorProfile) !== 'mobile') return null;
+    return { from: trigger.from, to: trigger.to, filter: false, options: [NO_ITEM_MATCHES_HINT], validFor };
+  }
 
   return {
     from: trigger.from,
     to: trigger.to,
     filter: false,
     options,
+    validFor,
   };
 };
 

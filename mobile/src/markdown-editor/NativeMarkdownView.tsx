@@ -251,6 +251,18 @@ export function NativeMarkdownView({
         );
       }
 
+      case 'blank':
+        return (
+          <View
+            key={`blank-${block.lineIndex}`}
+            testID={`native-md-blank-${block.lineIndex}`}
+            accessibilityElementsHidden
+            importantForAccessibility="no-hide-descendants"
+            // Each blank line is one empty body line; the block gap already separates neighbors.
+            style={{ height: block.lines * (baseTextStyle.lineHeight ?? 22) }}
+          />
+        );
+
       case 'paragraph':
         return (
           <Text key={`p-${block.lineIndex}`} style={baseTextStyle}>

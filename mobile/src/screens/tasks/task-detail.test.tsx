@@ -158,6 +158,12 @@ jest.mock('@/markdown-editor/MarkdownEditorDom', () => {
       requestDiagnostics: () => undefined,
       simulateComposition: () => undefined,
       triggerAutocompleteProbe: () => undefined,
+      deliverHostResponse: () => undefined,
+      completeAttachment: () => undefined,
+      beginAttachmentAtCursor: () => undefined,
+      insertItemLink: () => undefined,
+      openItemLinkPicker: () => undefined,
+      revealSourceAt: () => undefined,
     }));
 
     return ReactMod.createElement(View, { testID: 'mock-markdown-editor-dom' });

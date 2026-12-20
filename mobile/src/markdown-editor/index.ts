@@ -8,7 +8,25 @@ export {
   type AutocompletePlacement,
   type AutocompletePlacementInput,
 } from './autocomplete-position';
+export {
+  INLINE_IMAGE_MIME_ALLOWLIST,
+  MAX_INLINE_IMAGE_BYTES,
+  hydrateAttachmentImageDataUrl,
+  isAllowedInlineImageDataUrl,
+} from './attachment-hydration';
+export {
+  attachmentMarkdownSource,
+  createMobileMarkdownEditorHost,
+  mapWorkspaceSearchToItemLinkGroups,
+  type AttachmentSyntax,
+  type MobileMarkdownEditorHostOptions,
+} from './editor-host';
 export { getMobileEmojiDataset } from './emoji-loader';
+export {
+  markdownHostFeatures,
+  type MarkdownEditorHost,
+  type MobileResolvedAttachment,
+} from './host-bridge';
 export {
   flattenNativeInlineText,
   parseInlineMarkdown,
@@ -21,6 +39,7 @@ export {
 } from './markdown-parser';
 export {
   MarkdownEditorSheet,
+  type MarkdownAttachSource,
   type MarkdownEditorSheetProps,
 } from './MarkdownEditorSheet';
 export {
@@ -34,6 +53,11 @@ export {
   type NativeMarkdownViewProps,
 } from './NativeMarkdownView';
 export {
+  createMemoryPositionStore,
+  sharedMarkdownPositionStore,
+  type MarkdownPositionStore,
+} from './position-store';
+export {
   INITIAL_MARKDOWN_FORMAT_STATE,
   resolveMarkdownDomThemeTokens,
   type DomBridgeArg,
@@ -46,6 +70,7 @@ export {
   type MarkdownEditorMetrics,
   type MarkdownEditorSheetHandle,
   type MarkdownEditorSurface,
+  type MarkdownWarmHostSlot,
   type MarkdownFormatCommand,
   type MarkdownFormatState,
   type TagSuggestion,

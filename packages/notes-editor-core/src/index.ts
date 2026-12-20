@@ -184,6 +184,12 @@ export {
   type ItemLinkScope,
 } from './item-links';
 export {
+  caretInsideCompletionTrigger,
+  isSentenceStartPrefix,
+  keepTriggerCompletionAlive,
+  mobileSentenceCapitalization,
+} from './mobile-input';
+export {
   concealedLineMarkers,
   lineQuoteDepth,
   type LineMarkerKind,
