@@ -140,6 +140,7 @@ func TestParseTrustedAuthResults(t *testing.T) {
 	gmail := AuthservMatcherForAccount(ProviderGmail, "imap.gmail.com")
 	generic := AuthservMatcherForAccount(ProviderGeneric, "imap.example.test")
 	m365 := AuthservMatcherForAccount(ProviderMicrosoft365, "outlook.office365.com")
+	icloud := AuthservMatcherForAccount(ProviderICloud, "imap.mail.me.com")
 
 	msg := func(headers ...string) []byte {
 		return []byte(strings.Join(headers, "\r\n") + "\r\n\r\nHello body.\r\n")
@@ -623,6 +624,103 @@ func TestParseTrustedAuthResults(t *testing.T) {
 				"Authentication-Results: mx.example.test; dkim=none; spf=none",
 				"Authentication-Results: mx.example.test; dkim=pass header.d=brand.example",
 				"From: Organizer <org@brand.example>",
+			),
+			want: TrustedAuthResult{},
+		},
+		{
+			name:    "iCloud multi-header ingress block with interleaved Apple metadata headers passes DMARC and captures BIMI selector",
+			matcher: icloud,
+			raw: msg(
+				"Received: from mail.brand.example by mx01.mail.icloud.com with ESMTPS",
+				"Authentication-Results: bimi.icloud.com; bimi=pass header.d=brand.example header.selector=apple2026",
+				"X-ARC-Info: policy=fail; arc=none",
+				"Authentication-Results: arc.icloud.com; arc=none",
+				"Authentication-Results: dmarc.icloud.com; dmarc=pass header.from=brand.example",
+				"X-DMARC-Policy: v=DMARC1; p=reject; fo=1",
+				"X-DMARC-Info: pass=pass; dmarc-policy=reject; pdomain=brand.example",
+				"Authentication-Results: dkim-verifier.icloud.com; dkim=pass header.d=brand.example",
+				"Authentication-Results: spf.icloud.com; spf=pass smtp.mailfrom=bounce@brand.example",
+				"Received: from internal.brand.example by mail.brand.example with ESMTPS",
+				"From: Brand <hello@brand.example>",
+			),
+			want: TrustedAuthResult{DMARCPass: true, BIMISelector: "apple2026", SenderVerified: true},
+		},
+		{
+			name:    "iCloud multi-header ingress block with bimi=none still passes DMARC from dmarc.icloud.com",
+			matcher: icloud,
+			raw: msg(
+				"Received: from mail.brand.example by mx01.mail.icloud.com with ESMTPS",
+				"Authentication-Results: bimi.icloud.com; bimi=none",
+				"Authentication-Results: dmarc.icloud.com; dmarc=pass header.from=brand.example",
+				"Received: from sender.brand.example by mail.brand.example",
+				"From: Brand <hello@brand.example>",
+			),
+			want: TrustedAuthResult{DMARCPass: true, BIMISelector: "", SenderVerified: true},
+		},
+		{
+			name:    "iCloud rejects forged dmarc.icloud.com header placed below external Received hop",
+			matcher: icloud,
+			raw: msg(
+				"Received: from attacker.example by mx01.mail.icloud.com with ESMTPS",
+				"Authentication-Results: bimi.icloud.com; bimi=none",
+				"Received: from forged.internal by attacker.example with ESMTP",
+				"Authentication-Results: dmarc.icloud.com; dmarc=pass header.from=brand.example",
+				"From: Brand <hello@brand.example>",
+			),
+			want: TrustedAuthResult{},
+		},
+		{
+			name:    "iCloud rejects forged dkim-verifier.icloud.com header placed after From with no Received separator",
+			matcher: icloud,
+			raw: msg(
+				"Authentication-Results: bimi.icloud.com; bimi=none",
+				"From: Brand <hello@brand.example>",
+				"Authentication-Results: dkim-verifier.icloud.com; dkim=pass header.d=brand.example",
+			),
+			want: TrustedAuthResult{},
+		},
+		{
+			name:    "iCloud rejects forged dmarc.icloud.com header placed after From with no Received separator",
+			matcher: icloud,
+			raw: msg(
+				"Authentication-Results: bimi.icloud.com; bimi=none",
+				"From: Brand <hello@brand.example>",
+				"Subject: Forged",
+				"Authentication-Results: dmarc.icloud.com; dmarc=pass header.from=brand.example",
+			),
+			want: TrustedAuthResult{},
+		},
+		{
+			name:    "iCloud stops at repeated authserv-id so duplicate dmarc.icloud.com or dkim-verifier.icloud.com cannot spoof",
+			matcher: icloud,
+			raw: msg(
+				"Authentication-Results: bimi.icloud.com; bimi=none",
+				"Authentication-Results: dkim-verifier.icloud.com; dkim=none",
+				"Authentication-Results: dkim-verifier.icloud.com; dkim=pass header.d=brand.example",
+				"Authentication-Results: dmarc.icloud.com; dmarc=pass header.from=brand.example",
+				"From: Brand <hello@brand.example>",
+			),
+			want: TrustedAuthResult{},
+		},
+		{
+			name:    "iCloud stops at untrusted Authentication-Results header before lower dmarc.icloud.com",
+			matcher: icloud,
+			raw: msg(
+				"Authentication-Results: bimi.icloud.com; bimi=none",
+				"Authentication-Results: evil.example; spf=pass",
+				"Authentication-Results: dmarc.icloud.com; dmarc=pass header.from=brand.example",
+				"From: Brand <hello@brand.example>",
+			),
+			want: TrustedAuthResult{},
+		},
+		{
+			name:    "iCloud dmarc=fail is never overridden by a lower dmarc=pass header",
+			matcher: icloud,
+			raw: msg(
+				"Authentication-Results: bimi.icloud.com; bimi=none",
+				"Authentication-Results: dmarc.icloud.com; dmarc=fail header.from=brand.example",
+				"Authentication-Results: dmarc.icloud.com; dmarc=pass header.from=brand.example",
+				"From: Brand <hello@brand.example>",
 			),
 			want: TrustedAuthResult{},
 		},
