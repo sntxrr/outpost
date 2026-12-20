@@ -1,0 +1,736 @@
+import type { OutpostApiClient } from '@outpost/api-client';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react-native';
+import React from 'react';
+import { Dimensions, StyleSheet } from 'react-native';
+import { SafeAreaProvider } from 'react-native-safe-area-context';
+
+import type { CalendarResource } from '@/calendar-primitives';
+import { AppShell } from '@/navigation';
+import {
+  ThemeProvider,
+  getPaletteTokens,
+  type ResolvedColorMode,
+  type SurfaceStyle,
+} from '@/theme';
+
+import { CalendarAgendaView } from './CalendarAgendaView';
+import { CalendarMonthView } from './CalendarMonthView';
+import { CalendarScreen } from './CalendarScreen';
+import { jumpCalendarToDate, resetCalendarNavigationBus } from './calendar-nav-bus';
+import { resetCalendarViewPreferences } from './calendar-queries';
+import {
+  projectScheduleItems,
+  resolveDualTimeZoneContext,
+  TASK_CHIP_FIXED_HEIGHT,
+  type CalendarEventResource,
+  type CalendarTaskResource,
+} from './calendar-projection';
+
+const WORK_CALENDAR: CalendarResource = {
+  id: 'cal_work',
+  name: 'Work',
+  slug: 'work',
+  color: '#3b82f6',
+  order: 0,
+  hidden: false,
+  read_only: false,
+  dav_exposed: true,
+  etag: '"cal-1"',
+};
+
+function makeEvent(overrides: Partial<CalendarEventResource>): CalendarEventResource {
+  return {
+    id: 'evt_1',
+    calendar_id: 'cal_work',
+    summary: 'Design Sync',
+    start: '2026-12-09T15:00:00Z',
+    end: '2026-12-09T16:00:00Z',
+    editable_start: true,
+    recurring: false,
+    etag: '"e1"',
+    ...overrides,
+  };
+}
+
+function makeTask(overrides: Partial<CalendarTaskResource>): CalendarTaskResource {
+  return {
+    id: 'tsk_1',
+    task_number: 1,
+    ref: 'T-01',
+    column_id: 'col_inbox',
+    title: 'Ship release notes',
+    description: '',
+    priority: 'medium',
+    position: 'a0',
+    has_recurrence: false,
+    created_at: '2026-12-01T00:00:00Z',
+    updated_at: '2026-12-01T00:00:00Z',
+    version: 1,
+    etag: '"t1"',
+    ...overrides,
+  };
+}
+
+function mockViewport(width: number, height: number, fontScale = 1) {
+  return jest.spyOn(Dimensions, 'get').mockReturnValue({
+    width,
+    height,
+    scale: 2,
+    fontScale,
+  });
+}
+
+async function renderWithProviders(
+  ui: React.ReactElement,
+  options: {
+    readonly width?: number;
+    readonly height?: number;
+    readonly fontScale?: number;
+    readonly surface?: SurfaceStyle;
+    readonly mode?: ResolvedColorMode;
+    readonly queryClient?: QueryClient;
+  } = {},
+) {
+  const width = options.width ?? 390;
+  const height = options.height ?? 844;
+  const fontScale = options.fontScale ?? 1;
+  mockViewport(width, height, fontScale);
+
+  const queryClient =
+    options.queryClient ??
+    new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: 0 } },
+    });
+
+  const view = await render(
+    <SafeAreaProvider
+      initialMetrics={{
+        frame: { x: 0, y: 0, width, height },
+        insets: { top: 20, right: 0, bottom: 20, left: 0 },
+      }}
+    >
+      <QueryClientProvider client={queryClient}>
+        <ThemeProvider
+          initialPaletteId="graphite"
+          initialMode={options.mode ?? 'light'}
+          initialSurface={options.surface ?? 'flat'}
+        >
+          {ui}
+        </ThemeProvider>
+      </QueryClientProvider>
+    </SafeAreaProvider>,
+  );
+
+  return { view, queryClient };
+}
+
+describe('CalendarAgendaView', () => {
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  it('pins day headers, skips empty days except today, lists all-day/Birthdays/Tasks at top of day, shows dual time zones, and expands endlessly in both directions', async () => {
+    const dualTz = resolveDualTimeZoneContext({
+      deviceTimeZone: 'Asia/Tokyo',
+      settingsTimeZone: 'America/New_York',
+      at: new Date('2026-12-09T01:00:00Z'),
+    });
+
+    const items = projectScheduleItems({
+      events: [
+        makeEvent({
+          id: 'evt_timed',
+          summary: 'Client Demo',
+          start: '2026-12-11T01:00:00Z',
+          end: '2026-12-11T02:00:00Z',
+        }),
+        makeEvent({
+          id: 'evt_allday',
+          summary: 'Studio Offsite',
+          start: '2026-12-11',
+          end: '2026-12-12',
+        }),
+      ],
+      calendars: [WORK_CALENDAR],
+      birthdays: [{ contact_id: 'cnt_maya', summary: "Maya Lin's birthday", date: '2026-12-11' }],
+      tasks: [
+        makeTask({
+          id: 'tsk_overdue',
+          ref: 'T-01',
+          title: 'Overdue invoice',
+          due_date: '2026-12-08',
+        }),
+        makeTask({
+          id: 'tsk_done',
+          ref: 'T-02',
+          title: 'Done today check',
+          due_date: '2026-12-11',
+          completed_at: '2026-12-09T02:00:00Z',
+        }),
+      ],
+      today: '2026-12-09',
+      displayTimeZone: dualTz.deviceZone,
+      showBirthdays: true,
+      showTasks: true,
+    });
+
+    const onExpandPast = jest.fn();
+    const onExpandFuture = jest.fn();
+
+    await renderWithProviders(
+      <CalendarAgendaView
+        items={items}
+        today="2026-12-09"
+        anchorDate="2026-12-09"
+        windowStart="2026-12-07"
+        windowEnd="2026-12-13"
+        dualTimeZone={dualTz}
+        dateTimePrefs={{ timeFormat: '12h', weekStart: 'sunday', dateFormat: 'mdy', locale: 'en-US' }}
+        onExpandPast={onExpandPast}
+        onExpandFuture={onExpandFuture}
+      />,
+      { width: 390, height: 844, mode: 'light' },
+    );
+
+    // Virtualized SectionList with sticky section headers enabled -> populates stickyHeaderIndices
+    const list = screen.getByTestId('calendar-agenda-view');
+    expect(Array.isArray(list.props.stickyHeaderIndices)).toBe(true);
+    expect(list.props.stickyHeaderIndices.length).toBeGreaterThanOrEqual(3);
+
+    // Empty days (2026-12-07, 2026-12-10, 2026-12-12, 2026-12-13) are skipped; today (2026-12-09) is preserved
+    expect(screen.getByTestId('calendar-agenda-header-2026-12-08')).toBeTruthy();
+    expect(screen.getByTestId('calendar-agenda-header-2026-12-09')).toBeTruthy();
+    expect(screen.getByTestId('calendar-agenda-empty-today-2026-12-09')).toBeTruthy();
+    expect(screen.queryByTestId('calendar-agenda-header-2026-12-10')).toBeNull();
+    expect(screen.getByTestId('calendar-agenda-header-2026-12-11')).toBeTruthy();
+
+    // Overdue task renders in red (statusErr) on its due day with fixed chip height
+    const lightColors = getPaletteTokens('graphite', 'light').colors;
+    const overdueRow = screen.getByTestId('calendar-agenda-task-T-01');
+    const overdueStyle = StyleSheet.flatten(overdueRow.props.style);
+    expect(overdueStyle.minHeight).toBeGreaterThanOrEqual(TASK_CHIP_FIXED_HEIGHT);
+    const overdueTitle = screen.getByText('Overdue invoice');
+    expect(StyleSheet.flatten(overdueTitle.props.style).color).toBe(lightColors.statusErr);
+
+    // Completed-today task renders crossed out
+    const doneTitle = screen.getByText('Done today check');
+    expect(StyleSheet.flatten(doneTitle.props.style).textDecorationLine).toBe('line-through');
+
+    // Dual time zone secondary line appears on timed event row
+    expect(screen.getByTestId('calendar-agenda-secondary-time-evt_timed')).toBeTruthy();
+
+    // Endless navigation in both directions: Load earlier + onEndReached future expansion
+    await fireEvent.press(screen.getByTestId('calendar-agenda-load-earlier'));
+    expect(onExpandPast).toHaveBeenCalledTimes(1);
+
+    await fireEvent(list, 'endReached');
+    expect(onExpandFuture).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('CalendarMonthView', () => {
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  it('shows clipped titles and +N more at normal text scale, opens day bottom sheet in full on tap, and jumps to Day view', async () => {
+    const dualTz = resolveDualTimeZoneContext({
+      deviceTimeZone: 'UTC',
+      settingsTimeZone: 'UTC',
+      at: new Date('2026-12-09T12:00:00Z'),
+    });
+
+    const items = projectScheduleItems({
+      events: [
+        makeEvent({ id: 'e1', summary: 'Standup Meeting', start: '2026-12-09T09:00:00Z', end: '2026-12-09T09:30:00Z' }),
+        makeEvent({ id: 'e2', summary: 'Product Review', start: '2026-12-09T11:00:00Z', end: '2026-12-09T12:00:00Z' }),
+        makeEvent({ id: 'e3', summary: 'Architecture Sync', start: '2026-12-09T14:00:00Z', end: '2026-12-09T15:00:00Z' }),
+        makeEvent({ id: 'e4', summary: 'Customer Call', start: '2026-12-09T16:00:00Z', end: '2026-12-09T17:00:00Z' }),
+      ],
+      calendars: [WORK_CALENDAR],
+      birthdays: [],
+      tasks: [],
+      today: '2026-12-09',
+      displayTimeZone: 'UTC',
+      showBirthdays: true,
+      showTasks: true,
+    });
+
+    const onOpenDay = jest.fn();
+
+    await renderWithProviders(
+      <CalendarMonthView
+        anchorDate="2026-12-09"
+        today="2026-12-09"
+        weekStart="sunday"
+        items={items}
+        dualTimeZone={dualTz}
+        dateTimePrefs={{ timeFormat: '12h', weekStart: 'sunday', dateFormat: 'mdy', locale: 'en-US' }}
+        onOpenDay={onOpenDay}
+      />,
+      { width: 390, height: 844, fontScale: 1.0, mode: 'light' },
+    );
+
+    // Clipped event titles + "+2 more" on Dec 9 (4 events, maxSlots=3 -> 2 visible + "+2 more")
+    expect(screen.getByText('Standup Meeting')).toBeTruthy();
+    expect(screen.getByText('Product Review')).toBeTruthy();
+    expect(screen.getByTestId('calendar-month-more-2026-12-09')).toBeTruthy();
+    expect(screen.getByText('+2 more')).toBeTruthy();
+    expect(screen.queryByTestId('calendar-month-bars-2026-12-09')).toBeNull();
+
+    // Tapping Dec 9 slides up day bottom sheet listing all 4 events in full
+    await fireEvent.press(screen.getByTestId('calendar-month-cell-2026-12-09'));
+    expect(screen.getByTestId('calendar-month-day-sheet')).toBeTruthy();
+    expect(screen.getByText('Architecture Sync')).toBeTruthy();
+    expect(screen.getByText('Customer Call')).toBeTruthy();
+
+    // Tapping "Open in Day" closes sheet and jumps to Day view on 2026-12-09
+    await fireEvent.press(screen.getByTestId('calendar-month-sheet-open-day'));
+    expect(onOpenDay).toHaveBeenCalledWith('2026-12-09');
+    expect(screen.queryByTestId('calendar-month-day-sheet')).toBeNull();
+  });
+
+  it('falls back to colored bars at the largest accessibility text sizes (fontScale >= 1.5)', async () => {
+    const dualTz = resolveDualTimeZoneContext({
+      deviceTimeZone: 'UTC',
+      settingsTimeZone: 'UTC',
+      at: new Date('2026-12-09T12:00:00Z'),
+    });
+
+    const items = projectScheduleItems({
+      events: [
+        makeEvent({ id: 'e1', summary: 'Standup Meeting', start: '2026-12-09T09:00:00Z', end: '2026-12-09T09:30:00Z' }),
+        makeEvent({ id: 'e2', summary: 'Product Review', start: '2026-12-09T11:00:00Z', end: '2026-12-09T12:00:00Z' }),
+        makeEvent({ id: 'e3', summary: 'Architecture Sync', start: '2026-12-09T14:00:00Z', end: '2026-12-09T15:00:00Z' }),
+        makeEvent({ id: 'e4', summary: 'Customer Call', start: '2026-12-09T16:00:00Z', end: '2026-12-09T17:00:00Z' }),
+      ],
+      calendars: [WORK_CALENDAR],
+      birthdays: [],
+      tasks: [],
+      today: '2026-12-09',
+      displayTimeZone: 'UTC',
+      showBirthdays: true,
+      showTasks: true,
+    });
+
+    await renderWithProviders(
+      <CalendarMonthView
+        anchorDate="2026-12-09"
+        today="2026-12-09"
+        weekStart="monday"
+        items={items}
+        dualTimeZone={dualTz}
+        dateTimePrefs={{ timeFormat: '12h', weekStart: 'monday', dateFormat: 'mdy', locale: 'en-US' }}
+        onOpenDay={jest.fn()}
+      />,
+      { width: 390, height: 844, fontScale: 1.75, mode: 'dark' },
+    );
+
+    // At fontScale 1.75: colored bars replace clipped titles in the grid cells
+    expect(screen.getByTestId('calendar-month-bars-2026-12-09')).toBeTruthy();
+    expect(screen.queryByText('Standup Meeting')).toBeNull();
+    expect(screen.getByTestId('calendar-month-more-2026-12-09')).toBeTruthy();
+  });
+});
+
+function createMockCalendarApiClient(options: {
+  readonly calendars?: readonly CalendarResource[];
+  readonly events?: readonly CalendarEventResource[];
+  readonly birthdays?: readonly { readonly contact_id: string; readonly summary: string; readonly date: string }[];
+  readonly tasks?: readonly CalendarTaskResource[];
+  readonly preferences?: Record<string, unknown>;
+} = {}): OutpostApiClient {
+  const calendars = options.calendars ?? [WORK_CALENDAR];
+  const events = options.events ?? [
+    makeEvent({
+      id: 'evt_today',
+      summary: 'Sprint Planning',
+      start: '2026-12-09T15:00:00Z',
+      end: '2026-12-09T16:00:00Z',
+    }),
+  ];
+  const birthdays = options.birthdays ?? [
+    { contact_id: 'cnt_maya', summary: "Maya Lin's birthday", date: '2026-12-09' },
+  ];
+  const tasks = options.tasks ?? [
+    makeTask({
+      id: 'tsk_due',
+      ref: 'T-09',
+      title: 'Publish changelog',
+      due_date: '2026-12-09',
+    }),
+  ];
+  const preferences = {
+    calendar_timezone: '',
+    calendar_time_format: '12h',
+    calendar_week_start: 'sunday',
+    date_format: 'mdy',
+    calendar_birthdays_enabled: true,
+    calendar_birthdays_visible: true,
+    calendar_tasks_enabled: true,
+    calendar_tasks_visible: true,
+    etag: '"prefs-1"',
+    ...options.preferences,
+  };
+
+  return {
+    GET: jest.fn(async (path: string) => {
+      if (path === '/api/v1/calendars') {
+        return {
+          data: { items: calendars, next_cursor: null },
+          response: new Response(null, { status: 200 }),
+        };
+      }
+      if (path === '/api/v1/me/preferences') {
+        return {
+          data: preferences,
+          response: new Response(null, { status: 200 }),
+        };
+      }
+      if (path === '/api/v1/calendar/occurrences') {
+        return {
+          data: { items: events, incomplete: false, next_cursor: null },
+          response: new Response(null, { status: 200 }),
+        };
+      }
+      if (path === '/api/v1/calendar/birthdays') {
+        return {
+          data: { items: birthdays, next_cursor: null },
+          response: new Response(null, { status: 200 }),
+        };
+      }
+      if (path === '/api/v1/tasks') {
+        return {
+          data: { items: tasks, has_more: false, next_cursor: null },
+          response: new Response(null, { status: 200 }),
+        };
+      }
+      throw new Error(`Unexpected GET ${path}`);
+    }),
+  } as unknown as OutpostApiClient;
+}
+
+describe('CalendarScreen', () => {
+  afterEach(async () => {
+    await cleanup();
+    jest.restoreAllMocks();
+    resetCalendarNavigationBus();
+    resetCalendarViewPreferences();
+  });
+
+  it('renders unified Workspace Header chrome, always-visible text tabs without 3-Day, handles Today jump, sideways swipe through time, and Mini Calendar nav bus', async () => {
+    const apiClient = createMockCalendarApiClient({
+      preferences: { calendar_timezone: 'America/New_York' },
+    });
+    const onPressNew = jest.fn();
+
+    await renderWithProviders(
+      <AppShell activeRoute="calendar" onNavigate={jest.fn()}>
+        <CalendarScreen
+          apiClient={apiClient}
+          now={new Date('2026-12-09T12:00:00Z')}
+          deviceTimeZone="Asia/Tokyo"
+          onPressNewEvent={onPressNew}
+        />
+      </AppShell>,
+      { width: 390, height: 844, mode: 'light' },
+    );
+
+    // Unified Workspace Header chrome: watchtower mark, inline title-caret App Drawer trigger, shared + New accent pill, Today button
+    expect(screen.getByTestId('header-outpost-mark')).toBeTruthy();
+    expect(screen.getByTestId('calendar-drawer-toggle')).toBeTruthy();
+    expect(screen.getByTestId('calendar-new-event-button')).toBeTruthy();
+    expect(screen.getByTestId('calendar-today-button')).toBeTruthy();
+
+    // Dual timezone header names both zones when traveling
+    const tzBanner = await screen.findByTestId('calendar-dual-timezone-banner');
+    expect(tzBanner).toBeTruthy();
+
+    // Always-visible phone text tabs: Agenda (first-run default), Day, Week, Month — NO 3-Day tab!
+    expect(screen.getByTestId('calendar-view-tab-agenda').props.accessibilityState?.selected).toBe(true);
+    expect(screen.getByTestId('calendar-view-tab-day')).toBeTruthy();
+    expect(screen.getByTestId('calendar-view-tab-week')).toBeTruthy();
+    expect(screen.getByTestId('calendar-view-tab-month')).toBeTruthy();
+    expect(screen.queryByTestId('calendar-view-tab-3day')).toBeNull();
+    expect(screen.queryByText(/3-Day|3 days/i)).toBeNull();
+
+    // Live data renders in Agenda (event, birthday, task)
+    expect(await screen.findByText('Sprint Planning')).toBeTruthy();
+    expect(screen.getByText("Maya Lin's birthday")).toBeTruthy();
+    expect(screen.getByText('Publish changelog')).toBeTruthy();
+
+    // Tapping + New invokes handler
+    await fireEvent.press(screen.getByTestId('calendar-new-event-button'));
+    expect(onPressNew).toHaveBeenCalledTimes(1);
+
+    // Tapping inline title-caret opens App Drawer listing calendars and "From apps"
+    await fireEvent.press(screen.getByTestId('calendar-drawer-toggle'));
+    expect(screen.getByTestId('calendar-app-drawer-overlay')).toBeTruthy();
+    expect(screen.getByText('From apps')).toBeTruthy();
+    await fireEvent.press(screen.getByTestId('calendar-app-drawer-backdrop'));
+
+    // Switch to Month view and swipe sideways left to advance to January 2027, then tap Today to return to December 2026
+    await fireEvent.press(screen.getByTestId('calendar-view-tab-month'));
+    expect(screen.getByTestId('calendar-month-view')).toBeTruthy();
+    expect(screen.getByText('December 2026')).toBeTruthy();
+
+    // Sideways swipe left through time (advances Month -> January 2027)
+    const viewport = screen.getByTestId('calendar-swipe-viewport');
+    await act(async () => {
+      viewport.props.onResponderGrant?.({
+        nativeEvent: { pageX: 280, pageY: 300, locationX: 280, locationY: 300, timestamp: 1, touches: [], changedTouches: [] },
+      });
+      viewport.props.onResponderMove?.({
+        nativeEvent: { pageX: 160, pageY: 304, locationX: 160, locationY: 304, timestamp: 20, touches: [], changedTouches: [] },
+      });
+      viewport.props.onResponderRelease?.({
+        nativeEvent: { pageX: 140, pageY: 305, locationX: 140, locationY: 305, timestamp: 40, touches: [], changedTouches: [] },
+      });
+    });
+    expect(await screen.findByText('January 2027')).toBeTruthy();
+
+    // Tapping Today jumps back to December 2026
+    await fireEvent.press(screen.getByTestId('calendar-today-button'));
+    expect(await screen.findByText('December 2026')).toBeTruthy();
+
+    // Workbench Mini Calendar jump via calendar-nav-bus jumps directly to target date & Day view
+    await act(async () => {
+      jumpCalendarToDate('2027-02-14', { view: 'day' });
+    });
+    expect(await screen.findByTestId('calendar-day-view')).toBeTruthy();
+    expect(screen.getByTestId('calendar-view-tab-day').props.accessibilityState?.selected).toBe(true);
+  });
+
+  it.each<{
+    readonly label: string;
+    readonly width: number;
+    readonly height: number;
+    readonly surface: SurfaceStyle;
+    readonly mode: ResolvedColorMode;
+    readonly expectedSurfaceMargin: number;
+    readonly expectedSurfaceRadius: number;
+    readonly expectedRowRadius: number;
+    readonly expectedRowPaddingH: number;
+    readonly expectedRowCardBorderWidth: number | undefined;
+  }>([
+    {
+      label: 'tablet inset light',
+      width: 1024,
+      height: 768,
+      surface: 'inset',
+      mode: 'light',
+      expectedSurfaceMargin: 12,
+      expectedSurfaceRadius: 10,
+      expectedRowRadius: 10,
+      expectedRowPaddingH: 16,
+      expectedRowCardBorderWidth: 1,
+    },
+    {
+      label: 'tablet inset dark',
+      width: 1024,
+      height: 768,
+      surface: 'inset',
+      mode: 'dark',
+      expectedSurfaceMargin: 12,
+      expectedSurfaceRadius: 10,
+      expectedRowRadius: 10,
+      expectedRowPaddingH: 16,
+      expectedRowCardBorderWidth: 1,
+    },
+    {
+      label: 'tablet hybrid light',
+      width: 1024,
+      height: 768,
+      surface: 'hybrid',
+      mode: 'light',
+      expectedSurfaceMargin: 12,
+      expectedSurfaceRadius: 10,
+      expectedRowRadius: 0,
+      expectedRowPaddingH: 16,
+      expectedRowCardBorderWidth: undefined,
+    },
+    {
+      label: 'tablet hybrid dark',
+      width: 1024,
+      height: 768,
+      surface: 'hybrid',
+      mode: 'dark',
+      expectedSurfaceMargin: 12,
+      expectedSurfaceRadius: 10,
+      expectedRowRadius: 0,
+      expectedRowPaddingH: 16,
+      expectedRowCardBorderWidth: undefined,
+    },
+    {
+      label: 'tablet flat light',
+      width: 1024,
+      height: 768,
+      surface: 'flat',
+      mode: 'light',
+      expectedSurfaceMargin: 0,
+      expectedSurfaceRadius: 0,
+      expectedRowRadius: 0,
+      expectedRowPaddingH: 16,
+      expectedRowCardBorderWidth: undefined,
+    },
+    {
+      label: 'tablet flat dark',
+      width: 1024,
+      height: 768,
+      surface: 'flat',
+      mode: 'dark',
+      expectedSurfaceMargin: 0,
+      expectedSurfaceRadius: 0,
+      expectedRowRadius: 0,
+      expectedRowPaddingH: 16,
+      expectedRowCardBorderWidth: undefined,
+    },
+    {
+      label: 'phone upright inset light -> Phone look',
+      width: 390,
+      height: 844,
+      surface: 'inset',
+      mode: 'light',
+      expectedSurfaceMargin: 0,
+      expectedSurfaceRadius: 0,
+      expectedRowRadius: 0,
+      expectedRowPaddingH: 12,
+      expectedRowCardBorderWidth: undefined,
+    },
+    {
+      label: 'phone sideways inset dark (shortSide < 600pt) -> Phone look',
+      width: 844,
+      height: 390,
+      surface: 'inset',
+      mode: 'dark',
+      expectedSurfaceMargin: 0,
+      expectedSurfaceRadius: 0,
+      expectedRowRadius: 0,
+      expectedRowPaddingH: 12,
+      expectedRowCardBorderWidth: undefined,
+    },
+  ])(
+    'renders concrete visual geometry for $label',
+    async ({
+      width,
+      height,
+      surface,
+      mode,
+      expectedSurfaceMargin,
+      expectedSurfaceRadius,
+      expectedRowRadius,
+      expectedRowPaddingH,
+      expectedRowCardBorderWidth,
+    }) => {
+      const apiClient = createMockCalendarApiClient();
+      const expectedColors = getPaletteTokens('graphite', mode).colors;
+
+      await renderWithProviders(
+        <CalendarScreen
+          apiClient={apiClient}
+          now={new Date('2026-12-09T12:00:00Z')}
+          deviceTimeZone="UTC"
+          initialView="agenda"
+        />,
+        { width, height, surface, mode },
+      );
+
+      await waitFor(() => {
+        expect(screen.getByTestId('calendar-agenda-event-evt_today')).toBeTruthy();
+      });
+
+      const workSurfaceStyle = StyleSheet.flatten(
+        screen.getByTestId('calendar-work-surface').props.style,
+      );
+      expect(workSurfaceStyle.margin).toBe(expectedSurfaceMargin);
+      expect(workSurfaceStyle.borderRadius).toBe(expectedSurfaceRadius);
+      expect(workSurfaceStyle.backgroundColor).toBe(expectedColors.bgCanvas);
+
+      const eventRowStyle = StyleSheet.flatten(
+        screen.getByTestId('calendar-agenda-event-evt_today').props.style,
+      );
+      expect(eventRowStyle.borderRadius).toBe(expectedRowRadius);
+      expect(eventRowStyle.paddingHorizontal).toBe(expectedRowPaddingH);
+      expect(eventRowStyle.borderWidth).toBe(expectedRowCardBorderWidth);
+      expect(eventRowStyle.backgroundColor).toBe(
+        expectedRowCardBorderWidth === 1
+          ? expectedColors.bgElevated
+          : expectedColors.bgCanvas,
+      );
+    },
+  );
+
+  it('defaults tablets to Week with Work week tab (no 3-Day), toggles drawer visibility, and jumps from Month day sheet into Day view', async () => {
+    const apiClient = createMockCalendarApiClient();
+
+    await renderWithProviders(
+      <CalendarScreen
+        apiClient={apiClient}
+        now={new Date('2026-12-09T12:00:00Z')}
+        deviceTimeZone="UTC"
+      />,
+      { width: 1024, height: 768, surface: 'hybrid', mode: 'light' },
+    );
+
+    // Tablet default is Week and exposes Day, Work week, Week, Month, Agenda (NO 3-Day)
+    expect(screen.getByTestId('calendar-view-tab-week').props.accessibilityState?.selected).toBe(true);
+    expect(screen.getByTestId('calendar-view-tab-work-week')).toBeTruthy();
+    expect(screen.queryByTestId('calendar-view-tab-3day')).toBeNull();
+
+    // Persistent App Drawer on >= 1024pt shows Work calendar; toggling hides Sprint Planning
+    expect(await screen.findByText('Sprint Planning')).toBeTruthy();
+    await fireEvent.press(screen.getByTestId('calendar-drawer-cal-cal_work'));
+    expect(screen.queryByText('Sprint Planning')).toBeNull();
+    await fireEvent.press(screen.getByTestId('calendar-drawer-cal-cal_work'));
+    expect(await screen.findByText('Sprint Planning')).toBeTruthy();
+
+    // Switch to Month -> tap Dec 9 -> tap "Open in Day" -> jumps straight to Day view
+    await fireEvent.press(screen.getByTestId('calendar-view-tab-month'));
+    await fireEvent.press(screen.getByTestId('calendar-month-cell-2026-12-09'));
+    expect(screen.getByTestId('calendar-month-day-sheet')).toBeTruthy();
+    await fireEvent.press(screen.getByTestId('calendar-month-sheet-open-day'));
+
+    expect(screen.getByTestId('calendar-day-view')).toBeTruthy();
+    expect(screen.getByTestId('calendar-view-tab-day').props.accessibilityState?.selected).toBe(true);
+  });
+
+  it('ignores rightward swipes starting in the 20pt AppDrawer edge zone and rewinds period on interior rightward swipe', async () => {
+    const apiClient = createMockCalendarApiClient();
+
+    await renderWithProviders(
+      <CalendarScreen
+        apiClient={apiClient}
+        now={new Date('2026-12-09T12:00:00Z')}
+        deviceTimeZone="UTC"
+        initialView="month"
+      />,
+      { width: 390, height: 844, mode: 'light' },
+    );
+
+    expect(screen.getByText('December 2026')).toBeTruthy();
+    const viewport = screen.getByTestId('calendar-swipe-viewport');
+
+    // Right swipe starting inside the 20pt left bezel is ignored (reserved for AppDrawer)
+    await act(async () => {
+      viewport.props.onResponderGrant?.({
+        nativeEvent: { pageX: 8, pageY: 300, locationX: 8, locationY: 300, timestamp: 1, touches: [], changedTouches: [] },
+      });
+      viewport.props.onResponderRelease?.({
+        nativeEvent: { pageX: 160, pageY: 302, locationX: 160, locationY: 302, timestamp: 40, touches: [], changedTouches: [] },
+      });
+    });
+    expect(screen.getByText('December 2026')).toBeTruthy();
+
+    // Right swipe starting in interior rewinds December 2026 -> November 2026
+    await act(async () => {
+      viewport.props.onResponderGrant?.({
+        nativeEvent: { pageX: 80, pageY: 300, locationX: 80, locationY: 300, timestamp: 1, touches: [], changedTouches: [] },
+      });
+      viewport.props.onResponderRelease?.({
+        nativeEvent: { pageX: 220, pageY: 304, locationX: 220, locationY: 304, timestamp: 40, touches: [], changedTouches: [] },
+      });
+    });
+    expect(await screen.findByText('November 2026')).toBeTruthy();
+  });
+});
