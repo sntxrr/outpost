@@ -10,6 +10,8 @@
       "@outpost/design-tokens": ["../packages/design-tokens/src/index.ts"],
       "@outpost/mail-composer-core": ["../packages/mail-composer-core/src/index.ts"],
       "@outpost/mail-composer-core/*": ["../packages/mail-composer-core/src/*"],
+      "@outpost/tasks-quick-add": ["../packages/tasks-quick-add/src/index.ts"],
+      "@outpost/tasks-quick-add/*": ["../packages/tasks-quick-add/src/*"],
       "@tanstack/react-query": ["./node_modules/@tanstack/react-query"],
       "@tiptap/core": ["./node_modules/@tiptap/core"],
       "@tiptap/pm/*": ["./node_modules/@tiptap/pm/*"],
@@ -35,6 +37,7 @@
     "../packages/api-client/src/**/*.ts",
     "../packages/design-tokens/src/**/*.ts",
     "../packages/mail-composer-core/src/**/*.ts",
+    "../packages/tasks-quick-add/src/**/*.ts",
     ".expo/types/**/*.ts",
     "expo-env.d.ts"
   ]

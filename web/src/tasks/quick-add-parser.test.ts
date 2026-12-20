@@ -32,6 +32,8 @@ describe('normalizeTag', () => {
     expect(normalizeTag('#work/')).toBeNull();
     expect(normalizeTag('#bad tag')).toBeNull();
     expect(normalizeTag('a'.repeat(257))).toBeNull();
+    expect(normalizeTag('é'.repeat(128))).toBe('é'.repeat(128));
+    expect(normalizeTag('é'.repeat(129))).toBeNull();
   });
 });
 

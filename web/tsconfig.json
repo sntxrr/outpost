@@ -20,6 +20,12 @@
       "@outpost/mail-composer-core/*": [
         "../packages/mail-composer-core/src/*"
       ],
+      "@outpost/tasks-quick-add": [
+        "../packages/tasks-quick-add/src/index.ts"
+      ],
+      "@outpost/tasks-quick-add/*": [
+        "../packages/tasks-quick-add/src/*"
+      ],
       "@tanstack/react-query": [
         "./node_modules/@tanstack/react-query/build/modern/index.d.ts"
       ],
@@ -43,6 +49,7 @@
     "playwright.config.ts",
     "playwright.docs.config.ts",
     "../packages/api-client/src",
-    "../packages/mail-composer-core/src"
+    "../packages/mail-composer-core/src",
+    "../packages/tasks-quick-add/src"
   ]
 }

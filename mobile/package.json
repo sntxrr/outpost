@@ -27,6 +27,7 @@
     "@expo/metro-runtime": "~58.0.19",
     "@outpost/api-client": "file:../packages/api-client",
     "@outpost/mail-composer-core": "file:../packages/mail-composer-core",
+    "@outpost/tasks-quick-add": "file:../packages/tasks-quick-add",
     "@tanstack/react-query": "5.108.4",
     "@tiptap/core": "3.34.0",
     "@tiptap/extensions": "3.34.0",
