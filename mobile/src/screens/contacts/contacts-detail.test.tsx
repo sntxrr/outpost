@@ -469,6 +469,24 @@ function createFakeDetailServer(options?: {
       has_recurrence: false,
       version: 1,
       etag: '"t1"',
+      links: [{ kind: 'contact', target_id: 'cnt_ada', title: 'Ada Lovelace', status: 'live' }],
+      created_at: '2026-01-01T00:00:00Z',
+      updated_at: '2026-01-01T00:00:00Z',
+    },
+    {
+      id: 'tsk_wait',
+      ref: 'T-43',
+      task_number: 43,
+      title: 'Waiting on Ada Lovelace for notes',
+      description: '',
+      priority: 'medium',
+      column_id: 'col_1',
+      position: 'a1',
+      has_recurrence: false,
+      is_blocked: true,
+      waiting_on: [{ kind: 'contact', target_id: 'cnt_ada', label: 'Ada Lovelace', status: 'live' }],
+      version: 1,
+      etag: '"t2"',
       created_at: '2026-01-01T00:00:00Z',
       updated_at: '2026-01-01T00:00:00Z',
     },
@@ -582,6 +600,51 @@ function createFakeDetailServer(options?: {
       return jsonResponse({ items: linkedTasks });
     }
 
+    if (method === 'GET' && url.pathname === '/api/v1/tasks/columns') {
+      return jsonResponse({
+        items: [
+          { id: 'col_1', name: 'Inbox', role: 'inbox', position: 0 },
+          { id: 'col_done', name: 'Done', role: 'done', position: 1 },
+        ],
+      });
+    }
+
+    if (method === 'POST' && url.pathname === '/api/v1/tasks') {
+      const body = (parsedBody ?? {}) as Record<string, unknown>;
+      const created: TaskResource = {
+        id: 'tsk_created',
+        ref: 'T-44',
+        task_number: 44,
+        title: String(body.title ?? ''),
+        description: '',
+        priority: 'none',
+        column_id: 'col_1',
+        position: 'a2',
+        has_recurrence: false,
+        version: 1,
+        etag: '"t44"',
+        created_at: '2026-12-20T00:00:00Z',
+        updated_at: '2026-12-20T00:00:00Z',
+      };
+      linkedTasks.push(created);
+      return jsonResponse(created, 201);
+    }
+
+    const completeMatch = /^\/api\/v1\/tasks\/([^/]+)\/complete$/.exec(url.pathname);
+    if (method === 'POST' && completeMatch) {
+      const idx = linkedTasks.findIndex((t) => t.id === completeMatch[1]);
+      const target = idx >= 0 ? linkedTasks[idx]! : linkedTasks[0]!;
+      const updated: TaskResource = {
+        ...target,
+        column_id: 'col_done',
+        completed_at: '2026-12-20T10:00:00Z',
+        version: target.version + 1,
+        etag: `"t-done-${target.version + 1}"`,
+      };
+      if (idx >= 0) linkedTasks[idx] = updated;
+      return jsonResponse(updated, 200);
+    }
+
     const bulkMatch = /^\/api\/v1\/address-books\/([^/]+)\/contacts\/bulk$/.exec(url.pathname);
     if (method === 'POST' && bulkMatch) {
       const body = parsedBody as { contacts?: { id: string }[] };
@@ -612,7 +675,7 @@ describe('ContactDetailPane', () => {
     resetLinkRouter();
   });
 
-  it('renders 3-button quick-action bar (Call/SMS/Email + multi-value picker, no Add to Tasks), tap-to-act + Copy on every field, Mail VIP, groups + imported categories, Recent Mail, and read-only Linked Tasks chips', async () => {
+  it('renders 4-button quick-action bar (Call/SMS/Email/Add to Tasks + multi-value picker), tap-to-act + Copy on every field, Mail VIP, groups + imported categories, Recent Mail, and interactive Waiting On & Linked Tasks with inline checkboxes', async () => {
     const metrics = mockViewport(390, 844);
     const server = createFakeDetailServer();
     const openUrl = jest.fn().mockResolvedValue(undefined);
@@ -648,14 +711,16 @@ describe('ContactDetailPane', () => {
         expect(screen.getByTestId('contact-detail-name').props.children).toBe('Ada Lovelace');
         expect(screen.getByTestId('contact-mail-vip-toggle')).toBeTruthy();
         expect(screen.getByText('Engine blueprints')).toBeTruthy();
-        expect(screen.getByTestId('contact-linked-task-tsk_1')).toBeTruthy();
+        expect(screen.getByTestId('linked-task-row-T-42')).toBeTruthy();
+        expect(screen.getByTestId('contact-waiting-on-tasks')).toBeTruthy();
+        expect(screen.getByTestId('linked-task-row-T-43')).toBeTruthy();
       });
 
-      // Strictly 3 quick-action buttons (Call, Message, Email); no Add to Tasks in Wave 1.
+      // Wave 2 4-button quick-action bar (Call, Message, Email, Add to Tasks).
       expect(screen.getByTestId('contact-quick-call')).toBeTruthy();
       expect(screen.getByTestId('contact-quick-sms')).toBeTruthy();
       expect(screen.getByTestId('contact-quick-email')).toBeTruthy();
-      expect(screen.queryByText(/add to tasks/i)).toBeNull();
+      expect(screen.getByTestId('contact-quick-add-to-tasks')).toBeTruthy();
 
       // Multi-phone Call opens quick picker and dials selected number via tel:.
       await fireEvent.press(screen.getByTestId('contact-quick-call'));
@@ -753,10 +818,39 @@ describe('ContactDetailPane', () => {
         'with:"ada@example.com" with:"ada.home@example.net"',
       );
 
-      // Linked Tasks uses plain read-only UnbuiltAppLinkChip (no onPress).
-      const linkedChip = screen.getByTestId('contact-linked-task-tsk_1');
-      expect(linkedChip.props.accessibilityRole).toBe('text');
-      expect(linkedChip.props.onPress).toBeUndefined();
+      // Linked Tasks & Waiting On Tasks have working inline checkboxes (#1126).
+      await fireEvent.press(screen.getByTestId('linked-task-checkbox-T-43'));
+      await waitFor(() => {
+        expect(
+          server.requests.some(
+            (r) => r.method === 'POST' && r.path === '/api/v1/tasks/tsk_wait/complete',
+          ),
+        ).toBe(true);
+      });
+
+      // 4th quick-action button ("Add to Tasks") opens AddToTasksSheet -> New task pre-filled with "Waiting on @Ada Lovelace".
+      await fireEvent.press(screen.getByTestId('contact-quick-add-to-tasks'));
+      await waitFor(() => {
+        expect(screen.getByTestId('add-to-tasks-new-task')).toBeTruthy();
+      });
+      await fireEvent.press(screen.getByTestId('add-to-tasks-new-task'));
+      await waitFor(() => {
+        expect(screen.getByTestId('tasks-quick-add-input').props.value).toBe(
+          'Waiting on @Ada Lovelace',
+        );
+      });
+      await fireEvent.press(screen.getByTestId('tasks-quick-add-submit'));
+      await waitFor(() => {
+        expect(
+          server.requests.some(
+            (r) =>
+              r.method === 'POST' &&
+              r.path === '/api/v1/tasks' &&
+              JSON.stringify(r.body).includes('"waiting_on"') &&
+              JSON.stringify(r.body).includes('cnt_ada'),
+          ),
+        ).toBe(true);
+      });
     } finally {
       await view.unmount();
       queryClient.clear();

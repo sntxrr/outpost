@@ -9,6 +9,7 @@ import {
   Copy,
   Crown,
   FolderPlus,
+  ListPlus,
   Lock,
   Mail,
   MessageSquare,
@@ -34,13 +35,13 @@ import {
 
 import { AuthorizedImage, useOptionalCoreRuntime, useOptionalMobileRuntime } from '@/core';
 import {
-  UnbuiltAppLinkChip,
   openComposer,
   openInAppLink,
   registerOverlayDetailRenderer,
   type OverlayDetailRenderProps,
   type OverlayTargetResolution,
 } from '@/navigation';
+import { AddToTasksSheet, LinkedTasksSection } from '@/screens/tasks';
 import type { CacheStore } from '@/storage';
 import {
   resolveScopedCacheTargetFile,
@@ -72,7 +73,6 @@ import {
   useAddressBooksQuery,
   useAllContactGroupsQuery,
   useContactDetailQuery,
-  useContactLinkedTasksQuery,
   useContactMembershipsQuery,
   useMailAccountsQuery,
   useMailVIPsQuery,
@@ -269,6 +269,7 @@ export function ContactDetailPane({
   const [groupBusy, setGroupBusy] = useState(false);
   const [exportBusy, setExportBusy] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [addToTasksOpen, setAddToTasksOpen] = useState(false);
 
   const detailQuery = useContactDetailQuery(apiClient, contactId, cacheStore, !isOffline);
 
@@ -319,7 +320,6 @@ export function ContactDetailPane({
   const mailAccountsQuery = useMailAccountsQuery(apiClient, !trashed && !isOffline);
   const hasMailAccount = !trashed && (mailAccountsQuery.data?.length ?? 0) > 0;
   const mailVipsQuery = useMailVIPsQuery(apiClient, hasMailAccount && !isOffline);
-  const linkedTasksQuery = useContactLinkedTasksQuery(apiClient, contactId, !isOffline);
 
   const rawDetails = useMemo(
     () => resolvedDetail?.details ?? [],
@@ -758,7 +758,6 @@ export function ContactDetailPane({
       : writableDestinations;
 
   const recentHits = recentMailQuery.data ?? [];
-  const linkedTasks = linkedTasksQuery.data ?? [];
 
   return (
     <View testID="contact-detail-pane" style={[styles.root, { backgroundColor: colors.bgCanvas }]}>
@@ -885,7 +884,7 @@ export function ContactDetailPane({
           </View>
         </View>
 
-        {/* Wave 1 3-button native quick-action bar: Call, Message/SMS, Email (NO Add to Tasks) */}
+        {/* Wave 2 4-button native quick-action bar: Call, Message/SMS, Email, Add to Tasks */}
         <View testID="contact-quick-actions" style={styles.quickActionRow}>
           <Pressable
             testID="contact-quick-call"
@@ -955,6 +954,31 @@ export function ContactDetailPane({
               Email
             </Text>
           </Pressable>
+
+          {!trashed ? (
+            <Pressable
+              testID="contact-quick-add-to-tasks"
+              onPress={() => setAddToTasksOpen(true)}
+              accessibilityRole="button"
+              accessibilityLabel="Add to Tasks"
+              style={({ pressed }) => [
+                styles.quickButton,
+                {
+                  borderRadius: radii.md,
+                  borderColor: colors.borderHairline,
+                  backgroundColor: pressed ? colors.bgHover : colors.bgElevated,
+                },
+              ]}
+            >
+              <ListPlus size={17} color={colors.accentText} strokeWidth={1.9} />
+              <Text
+                numberOfLines={1}
+                style={[typography.caption, { color: colors.textPrimary, fontWeight: '600' }]}
+              >
+                Add to Tasks
+              </Text>
+            </Pressable>
+          ) : null}
         </View>
 
         {/* Secondary actions row: Mail VIP (Crown), Edit, Copy to writable book, Move, Export .vcf, Delete */}
@@ -1567,25 +1591,30 @@ export function ContactDetailPane({
           </View>
         ) : null}
 
-        {/* Linked Tasks rendered strictly as plain read-only #1085 UnbuiltAppLinkChip */}
-        {linkedTasks.length > 0 ? (
-          <View testID="contact-linked-tasks" style={[sectionContainerStyle, { gap: spacing.sm }]}>
-            <Text style={[typography.caption, { color: colors.textMuted, fontWeight: '600' }]}>
-              Linked Tasks
-            </Text>
-            <View style={styles.chipWrap}>
-              {linkedTasks.map((task) => (
-                <UnbuiltAppLinkChip
-                  key={task.id}
-                  testID={`contact-linked-task-${task.id}`}
-                  appId="tasks"
-                  label={task.ref ? `${task.ref} · ${task.title}` : task.title}
-                />
-              ))}
-            </View>
-          </View>
+        {/* Wave 2 interactive Linked Tasks & Waiting On Tasks (#1126) */}
+        {!trashed ? (
+          <LinkedTasksSection
+            testID="contact-linked-tasks"
+            kind="contact"
+            targetId={contactId}
+            contactName={displayName}
+            apiClient={apiClient}
+            cacheStore={cacheStore}
+            isOffline={isOffline}
+          />
         ) : null}
       </ScrollView>
+
+      {!trashed ? (
+        <AddToTasksSheet
+          visible={addToTasksOpen}
+          target={{ kind: 'contact', id: contactId, title: displayName }}
+          apiClient={apiClient}
+          cacheStore={cacheStore}
+          isOffline={isOffline}
+          onClose={() => setAddToTasksOpen(false)}
+        />
+      ) : null}
     </View>
   );
 }

@@ -291,9 +291,9 @@ function buildInitialEditorState(options: {
     endTime: (draft?.endTime ?? '10:00').slice(0, 5),
     timezone: draft?.timezone ?? options.fallbackZone,
     recurrence: undefined,
-    location: '',
+    location: draft?.location ?? '',
     conferenceUrl: '',
-    url: '',
+    url: draft?.url ?? '',
     availability: 'busy',
     attendees: [],
     reminders: [],
@@ -531,7 +531,7 @@ export function CalendarEventEditorSheet({
   } | null>(null);
 
   const initSignature = visible
-    ? `${mode}:${eventDocument?.id ?? ''}:${eventDocument?.etag ?? ''}:${initialDraft?.summary ?? ''}:${initialDraft?.startDate ?? ''}:${initialDraft?.calendarId ?? ''}`
+    ? `${mode}:${eventDocument?.id ?? ''}:${eventDocument?.etag ?? ''}:${initialDraft?.summary ?? ''}:${initialDraft?.startDate ?? ''}:${initialDraft?.calendarId ?? ''}:${initialDraft?.linkedEmail?.messageId ?? ''}`
     : '';
   const [appliedSig, setAppliedSig] = useState(initSignature);
   if (appliedSig !== initSignature) {
@@ -781,6 +781,10 @@ export function CalendarEventEditorSheet({
             return;
           }
           if (mode === 'create') {
+            const createLinkedEmailId =
+              !form.unlinkEmail && initialDraft?.linkedEmail?.messageId
+                ? initialDraft.linkedEmail.messageId
+                : undefined;
             const queued = await enqueueCalendarEventCreate(queueEngine, wave2StagingStore, {
               idempotencyKey: createIdempotencyKey,
               event: {
@@ -795,6 +799,7 @@ export function CalendarEventEditorSheet({
                   : {}),
                 ...(form.url.trim() ? { url: form.url.trim() } : {}),
                 ...(form.description ? { description: form.description } : {}),
+                ...(createLinkedEmailId ? { linked_email_id: createLinkedEmailId } : {}),
                 availability: form.availability,
                 ...(form.attendees.length > 0 ? { attendees: [...form.attendees] } : {}),
                 ...(alarms.length > 0 ? { alarm_offsets: alarms } : {}),
@@ -855,6 +860,10 @@ export function CalendarEventEditorSheet({
             form.recurrence && form.recurrence.frequency !== 'none'
               ? serializeRecurrenceRuleToApi(form.recurrence)
               : undefined;
+          const createLinkedEmailId =
+            !form.unlinkEmail && initialDraft?.linkedEmail?.messageId
+              ? initialDraft.linkedEmail.messageId
+              : undefined;
           const createBody: CalendarCreateEventBody = {
             calendar_id: selectedCalendar.id,
             summary: form.summary.trim(),
@@ -865,6 +874,7 @@ export function CalendarEventEditorSheet({
             ...(form.conferenceUrl.trim() ? { conference_url: form.conferenceUrl.trim() } : {}),
             ...(form.url.trim() ? { url: form.url.trim() } : {}),
             ...(form.description ? { description: form.description } : {}),
+            ...(createLinkedEmailId ? { linked_email_id: createLinkedEmailId } : {}),
             availability: form.availability,
             ...(form.attendees.length > 0 ? { attendees: [...form.attendees] } : {}),
             ...(alarms.length > 0 ? { alarm_offsets: alarms } : {}),
@@ -948,6 +958,7 @@ export function CalendarEventEditorSheet({
       eventDocument,
       form,
       guestPlan,
+      initialDraft,
       isEditingRecurring,
       isOffline,
       isSyncedCalendar,
@@ -1688,7 +1699,8 @@ export function CalendarEventEditorSheet({
             </View>
 
             {/* Linked items */}
-            {(eventDocument?.linked_email && !form.unlinkEmail) || linkedItemsSlot ? (
+            {((eventDocument?.linked_email || initialDraft?.linkedEmail) && !form.unlinkEmail) ||
+            linkedItemsSlot ? (
               <View
                 testID="calendar-editor-linked-items-section"
                 style={[
@@ -1706,14 +1718,18 @@ export function CalendarEventEditorSheet({
                 <Text style={[typography.caption, { color: colors.textSecondary, fontWeight: '600' }]}>
                   Linked items
                 </Text>
-                {eventDocument?.linked_email && !form.unlinkEmail ? (
+                {(eventDocument?.linked_email || initialDraft?.linkedEmail) && !form.unlinkEmail ? (
                   <View style={styles.linkedRow}>
                     <Mail size={14} color={colors.textSecondary} />
                     <Text
                       numberOfLines={1}
                       style={[typography.secondary, { color: colors.textPrimary, flex: 1 }]}
                     >
-                      {eventDocument.linked_email.sender || eventDocument.linked_email.message_id}
+                      {eventDocument?.linked_email
+                        ? eventDocument.linked_email.sender || eventDocument.linked_email.message_id
+                        : initialDraft?.linkedEmail?.subject ||
+                          initialDraft?.linkedEmail?.sender ||
+                          initialDraft?.linkedEmail?.messageId}
                     </Text>
                     <Pressable
                       testID="calendar-editor-unlink-email"

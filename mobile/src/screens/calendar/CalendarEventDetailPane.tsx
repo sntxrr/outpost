@@ -3,6 +3,7 @@ import { QueryClientContext } from '@tanstack/react-query';
 import * as WebBrowser from 'expo-web-browser';
 import {
   Bell,
+  Cake,
   CalendarClock,
   Check,
   Clock,
@@ -10,6 +11,7 @@ import {
   FileText,
   Globe,
   Link2,
+  ListPlus,
   Lock,
   Mail,
   MapPin,
@@ -74,6 +76,7 @@ import {
   type PendingChangesEngine,
 } from '@/queue';
 import { senderPhotoEmailKey, type SenderPhoto } from '@/screens/email';
+import { AddToTasksSheet, LinkedTasksSection } from '@/screens/tasks';
 import type { DurableWave2StagingStore } from '@/storage';
 import { HairlineDivider, PersonAvatar, shadowTokenToStyle } from '@/surfaces';
 import {
@@ -88,6 +91,7 @@ import {
   resolveDualTimeZoneContext,
   type CalendarEventResource,
   type DualTimeZoneContext,
+  type ProjectedBirthdayItem,
   type ProjectedEventItem,
 } from './calendar-projection';
 import {
@@ -231,6 +235,8 @@ function getErrorMessage(error: unknown, fallback: string): string {
 export interface CalendarEventDetailPaneProps {
   /** Projected event item from CalendarScreen views (optional when rendered via overlay host by `eventId`). */
   readonly item?: ProjectedEventItem | null;
+  /** Optional read-only Birthday item (renders Birthday detail + one-way birthday following Add to Tasks + linked Tasks). */
+  readonly birthday?: ProjectedBirthdayItem | null;
   /** Direct event ID for overlay hosting (#1125) when `item` is not supplied. */
   readonly eventId?: string | null;
   /** Optional recurrence occurrence ID when opening a specific occurrence. */
@@ -337,6 +343,7 @@ function buildFallbackDocumentFromItem(item: ProjectedEventItem): CalendarEventD
  */
 export function CalendarEventDetailPane({
   item,
+  birthday,
   eventId: explicitEventId,
   recurrenceId: explicitRecurrenceId,
   eventDocument: providedDocument,
@@ -620,6 +627,7 @@ export function CalendarEventDetailPane({
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [addToTasksOpen, setAddToTasksOpen] = useState(false);
 
   // Counter-proposal modal state
   const [counterOpen, setCounterOpen] = useState(false);
@@ -1106,6 +1114,178 @@ export function CalendarEventDetailPane({
     : undefined;
 
   const rootPaddingBottom = presentation === 'sheet' ? Math.max(insets.bottom, 12) : 0;
+  const applyHorizontalSafeArea = layout.isPhone || presentation === 'sheet';
+
+  if (!activeDoc && birthday) {
+    const birthdayDate = birthday.birthday.date || birthday.firstDay;
+    const birthdayDateLabel = formatWallDate(birthdayDate, dateTimePrefs) || birthdayDate;
+    const birthdayContactName = (birthday.birthday.summary || birthday.title)
+      .replace(/'s birthday$/i, '')
+      .trim();
+    const birthdayTarget = {
+      kind: 'contact' as const,
+      id: birthday.contactId,
+      title: birthday.title,
+      isBirthday: true,
+      dueDate: birthdayDate,
+    };
+    return (
+      <View
+        testID={testID}
+        style={[
+          styles.root,
+          {
+            backgroundColor: colors.bgCanvas,
+            paddingTop: presentation === 'sheet' ? insets.top : 0,
+            paddingLeft: applyHorizontalSafeArea ? insets.left : 0,
+            paddingRight: applyHorizontalSafeArea ? insets.right : 0,
+          },
+        ]}
+      >
+        <View
+          testID="calendar-detail-header"
+          style={[
+            styles.header,
+            {
+              borderBottomColor: colors.borderHairline,
+              paddingHorizontal: metrics.contentPaddingHorizontal,
+              paddingVertical: spacing.md,
+            },
+          ]}
+        >
+          <Cake size={17} color={birthday.color || accentColor} strokeWidth={1.9} />
+          <Text
+            testID="calendar-detail-title"
+            numberOfLines={2}
+            style={[typography.bodySemibold, styles.title, { color: colors.textPrimary }]}
+          >
+            {birthday.title}
+          </Text>
+          <View style={styles.headerActions}>
+            {queryClient ? (
+              <Pressable
+                testID="calendar-birthday-add-to-tasks"
+                onPress={() => setAddToTasksOpen(true)}
+                accessibilityRole="button"
+                accessibilityLabel="Add to Tasks"
+                hitSlop={6}
+                style={({ pressed }) => [
+                  styles.iconButton,
+                  { borderRadius: radii.sm },
+                  pressed && { backgroundColor: colors.bgHover },
+                ]}
+              >
+                <ListPlus size={16} color={colors.accentText} strokeWidth={1.9} />
+              </Pressable>
+            ) : null}
+            {onClose ? (
+              <Pressable
+                testID={closeButtonTestID}
+                onPress={onClose}
+                accessibilityRole="button"
+                accessibilityLabel="Close details"
+                hitSlop={8}
+                style={({ pressed }) => [
+                  styles.iconButton,
+                  { borderRadius: radii.sm },
+                  pressed && { backgroundColor: colors.bgHover },
+                ]}
+              >
+                <X size={17} color={colors.textSecondary} strokeWidth={2} />
+              </Pressable>
+            ) : null}
+          </View>
+        </View>
+
+        <ScrollView
+          contentContainerStyle={[
+            styles.scrollBody,
+            {
+              paddingHorizontal: metrics.contentPaddingHorizontal,
+              paddingVertical: spacing.md,
+              gap: isInsetCardSurface ? spacing.md : spacing.sm,
+            },
+          ]}
+        >
+          <View
+            style={[
+              styles.sectionBox,
+              {
+                backgroundColor: sectionBg,
+                borderRadius: sectionRadius,
+                borderColor: colors.borderHairline,
+                borderWidth: isInsetCardSurface ? 1 : 0,
+                padding: isInsetCardSurface ? spacing.md : spacing.xs,
+              },
+              sectionShadow,
+            ]}
+          >
+            <View style={styles.metaRow}>
+              <Clock size={15} color={colors.textSecondary} strokeWidth={1.9} style={styles.metaIcon} />
+              <Text style={[typography.bodyMedium, { color: colors.textPrimary, flex: 1 }]}>
+                {birthdayDateLabel} · All day
+              </Text>
+            </View>
+            <View style={styles.metaRow}>
+              <Cake size={15} color={birthday.color || accentColor} strokeWidth={1.9} style={styles.metaIcon} />
+              <Text style={[typography.secondary, { color: colors.textSecondary, flex: 1 }]}>
+                Birthdays · Read only
+              </Text>
+              <Lock size={14} color={colors.textMuted} strokeWidth={1.85} />
+            </View>
+          </View>
+
+          {linkedTasksSlot !== undefined ? (
+            linkedTasksSlot ? (
+              <View
+                testID="calendar-detail-linked-tasks-slot"
+                style={[
+                  styles.sectionBox,
+                  {
+                    backgroundColor: sectionBg,
+                    borderRadius: sectionRadius,
+                    borderColor: colors.borderHairline,
+                    borderWidth: isInsetCardSurface ? 1 : 0,
+                    padding: isInsetCardSurface ? spacing.md : spacing.xs,
+                  },
+                  sectionShadow,
+                ]}
+              >
+                {linkedTasksSlot}
+              </View>
+            ) : null
+          ) : queryClient ? (
+            <LinkedTasksSection
+              testID="calendar-birthday-linked-tasks"
+              kind="contact"
+              targetId={birthday.contactId}
+              contactName={birthdayContactName}
+              dateTimePrefs={dateTimePrefs}
+              apiClient={apiClient}
+              cacheStore={mobileRuntime?.storage?.cache ?? null}
+              queueEngine={queueEngine}
+              stagingStore={wave2StagingStore}
+              isOffline={isOffline}
+            />
+          ) : null}
+        </ScrollView>
+
+        {queryClient ? (
+          <AddToTasksSheet
+            visible={addToTasksOpen}
+            target={birthdayTarget}
+            dateTimePrefs={dateTimePrefs}
+            apiClient={apiClient}
+            cacheStore={mobileRuntime?.storage?.cache ?? null}
+            queueEngine={queueEngine}
+            stagingStore={wave2StagingStore}
+            isOffline={isOffline}
+            onClose={() => setAddToTasksOpen(false)}
+          />
+        ) : null}
+      </View>
+    );
+  }
 
   if (!activeDoc) {
     return (
@@ -1123,7 +1303,27 @@ export function CalendarEventDetailPane({
     );
   }
 
-  const applyHorizontalSafeArea = layout.isPhone || presentation === 'sheet';
+  const eventWallStartParts = splitWallDateTime(
+    activeDoc.wall_start ||
+      (activeDoc.start.length === 10
+        ? activeDoc.start
+        : /(Z|[+-]\d{2}:?\d{2})$/i.test(activeDoc.start)
+          ? instantToWallClock(
+              Date.parse(activeDoc.start),
+              activeDoc.timezone || dualTimeZone.deviceZone,
+            )
+          : activeDoc.start),
+  );
+  const eventFollowTarget = {
+    kind: 'event' as const,
+    id: activeDoc.id,
+    title: activeDoc.summary || 'Untitled event',
+    dueDate: eventWallStartParts.date || undefined,
+    dueTime:
+      activeDoc.start.length > 10 && eventWallStartParts.time
+        ? eventWallStartParts.time.slice(0, 5)
+        : undefined,
+  };
 
   return (
     <View
@@ -1159,6 +1359,22 @@ export function CalendarEventDetailPane({
           {activeDoc.summary || '(Untitled event)'}
         </Text>
         <View style={styles.headerActions}>
+          {queryClient ? (
+            <Pressable
+              testID="calendar-detail-add-to-tasks"
+              onPress={() => setAddToTasksOpen(true)}
+              accessibilityRole="button"
+              accessibilityLabel="Add to Tasks"
+              hitSlop={6}
+              style={({ pressed }) => [
+                styles.iconButton,
+                { borderRadius: radii.sm },
+                pressed && { backgroundColor: colors.bgHover },
+              ]}
+            >
+              <ListPlus size={16} color={colors.accentText} strokeWidth={1.9} />
+            </Pressable>
+          ) : null}
           {!isReadOnly && onEdit ? (
             <Pressable
               testID="calendar-detail-edit-button"
@@ -1639,24 +1855,38 @@ export function CalendarEventDetailPane({
           </View>
         ) : null}
 
-        {/* Linked Tasks slot (#1126 seam) */}
-        {linkedTasksSlot ? (
-          <View
-            testID="calendar-detail-linked-tasks-slot"
-            style={[
-              styles.sectionBox,
-              {
-                backgroundColor: sectionBg,
-                borderRadius: sectionRadius,
-                borderColor: colors.borderHairline,
-                borderWidth: isInsetCardSurface ? 1 : 0,
-                padding: isInsetCardSurface ? spacing.md : spacing.xs,
-              },
-              sectionShadow,
-            ]}
-          >
-            {linkedTasksSlot}
-          </View>
+        {/* Linked Tasks slot (#1126 seam — defaults to live inline-checkbox LinkedTasksSection) */}
+        {linkedTasksSlot !== undefined ? (
+          linkedTasksSlot ? (
+            <View
+              testID="calendar-detail-linked-tasks-slot"
+              style={[
+                styles.sectionBox,
+                {
+                  backgroundColor: sectionBg,
+                  borderRadius: sectionRadius,
+                  borderColor: colors.borderHairline,
+                  borderWidth: isInsetCardSurface ? 1 : 0,
+                  padding: isInsetCardSurface ? spacing.md : spacing.xs,
+                },
+                sectionShadow,
+              ]}
+            >
+              {linkedTasksSlot}
+            </View>
+          ) : null
+        ) : queryClient ? (
+          <LinkedTasksSection
+            testID="calendar-detail-linked-tasks"
+            kind="event"
+            targetId={activeDoc.id}
+            dateTimePrefs={dateTimePrefs}
+            apiClient={apiClient}
+            cacheStore={mobileRuntime?.storage?.cache ?? null}
+            queueEngine={queueEngine}
+            stagingStore={wave2StagingStore}
+            isOffline={isOffline}
+          />
         ) : null}
 
         {statusMessage ? (
@@ -2422,6 +2652,20 @@ export function CalendarEventDetailPane({
           </View>
         </View>
       </Modal>
+
+      {queryClient ? (
+        <AddToTasksSheet
+          visible={addToTasksOpen}
+          target={eventFollowTarget}
+          dateTimePrefs={dateTimePrefs}
+          apiClient={apiClient}
+          cacheStore={mobileRuntime?.storage?.cache ?? null}
+          queueEngine={queueEngine}
+          stagingStore={wave2StagingStore}
+          isOffline={isOffline}
+          onClose={() => setAddToTasksOpen(false)}
+        />
+      ) : null}
     </View>
   );
 }

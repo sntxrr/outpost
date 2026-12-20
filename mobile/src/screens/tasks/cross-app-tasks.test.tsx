@@ -1,0 +1,1183 @@
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+
+import type { OutpostApiClient } from '@outpost/api-client';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react-native';
+import React from 'react';
+import { Dimensions } from 'react-native';
+import { SafeAreaProvider } from 'react-native-safe-area-context';
+
+import {
+  TASK_PENDING_ACTIONS,
+  createPendingChangesEngine,
+  createPendingChangesRegistry,
+  registerTaskReplayRules,
+  type PendingChangesEngine,
+} from '@/queue';
+import {
+  createDurableWave2StagingStore,
+  openCacheDatabase,
+  openDurableDatabase,
+  recordRecentOpenedItem,
+  upsertTasksFromResources,
+  type CacheStore,
+  type DurableStore,
+  type DurableWave2StagingStore,
+} from '@/storage';
+import { createNodeSqliteDriver } from '@/storage/node-sqlite-adapter';
+import { ThemeProvider, type ResolvedColorMode, type SurfaceStyle } from '@/theme';
+
+import { CalendarEventDetailPane } from '@/screens/calendar';
+import { AddToTasksSheet } from './AddToTasksSheet';
+import { LinkedTasksSection } from './LinkedTasksSection';
+import { TASKS_QUERY_KEYS } from './tasks-queries';
+import type { TaskColumnResource, TaskResource } from './types';
+
+jest.mock('@/markdown-editor/MarkdownEditorDom', () => {
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  const ReactMod = require('react') as typeof import('react');
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  const { View } = require('react-native') as typeof import('react-native');
+  return {
+    __esModule: true,
+    default: ReactMod.forwardRef(function MockDom(_props: unknown, _ref: unknown) {
+      return ReactMod.createElement(View, { testID: 'mock-markdown-dom' });
+    }),
+  };
+});
+
+const INITIAL_METRICS = {
+  frame: { x: 0, y: 0, width: 390, height: 844 },
+  insets: { top: 47, left: 0, right: 0, bottom: 34 },
+};
+
+const TEST_STAGES: readonly TaskColumnResource[] = [
+  {
+    id: 'col_inbox',
+    name: 'Inbox',
+    role: 'inbox',
+    position: 'a0',
+    task_count: 0,
+    etag: '"c1"',
+    created_at: '2026-12-01T00:00:00Z',
+    updated_at: '2026-12-01T00:00:00Z',
+  },
+  {
+    id: 'col_progress',
+    name: 'In Progress',
+    position: 'a1',
+    task_count: 0,
+    etag: '"c2"',
+    created_at: '2026-12-01T00:00:00Z',
+    updated_at: '2026-12-01T00:00:00Z',
+  },
+  {
+    id: 'col_done',
+    name: 'Done',
+    role: 'done',
+    position: 'a2',
+    task_count: 0,
+    etag: '"c3"',
+    created_at: '2026-12-01T00:00:00Z',
+    updated_at: '2026-12-01T00:00:00Z',
+  },
+];
+
+function makeTask(overrides: Partial<TaskResource> = {}): TaskResource {
+  return {
+    id: 'tsk_12',
+    task_number: 12,
+    ref: 'T-12',
+    column_id: 'col_inbox',
+    position: 'a0',
+    title: 'Send Q4 proposal',
+    description: '',
+    priority: 'medium',
+    has_recurrence: false,
+    version: 1,
+    etag: '"v1"',
+    created_at: '2026-12-10T09:00:00Z',
+    updated_at: '2026-12-10T09:00:00Z',
+    ...overrides,
+  };
+}
+
+async function renderWithProviders(
+  ui: React.ReactElement,
+  options?: {
+    readonly queryClient?: QueryClient;
+    readonly surface?: SurfaceStyle;
+    readonly colorMode?: ResolvedColorMode;
+  },
+) {
+  const queryClient =
+    options?.queryClient ??
+    new QueryClient({
+      defaultOptions: {
+        queries: { retry: false, gcTime: 0 },
+        mutations: { retry: false },
+      },
+    });
+  const view = await render(
+    <SafeAreaProvider initialMetrics={INITIAL_METRICS}>
+      <ThemeProvider
+        initialSurface={options?.surface ?? 'inset'}
+        initialMode={options?.colorMode ?? 'light'}
+      >
+        <QueryClientProvider client={queryClient}>{ui}</QueryClientProvider>
+      </ThemeProvider>
+    </SafeAreaProvider>,
+  );
+  return { ...view, queryClient };
+}
+
+interface OfflineEnv {
+  readonly dir: string;
+  readonly durable: DurableStore;
+  readonly cache: CacheStore;
+  readonly queueEngine: PendingChangesEngine;
+  readonly stagingStore: DurableWave2StagingStore;
+  cleanup: () => Promise<void>;
+}
+
+async function createOfflineEnv(): Promise<OfflineEnv> {
+  const dir = await mkdtemp(path.join(tmpdir(), 'outpost-cross-app-'));
+  const driver = createNodeSqliteDriver();
+  const durable = await openDurableDatabase({ driver, dbPath: path.join(dir, 'durable.db') });
+  const { store: cache } = await openCacheDatabase({ driver, dbPath: path.join(dir, 'cache.db') });
+  const stagingStore = createDurableWave2StagingStore({ durableStore: durable });
+  const registry = createPendingChangesRegistry();
+  registerTaskReplayRules(registry, { stagingStore, durableStore: durable });
+  const queueEngine = createPendingChangesEngine({
+    instanceUrl: 'https://demo.outpost.test',
+    durableStore: durable,
+    registry,
+    authSession: {
+      state: { status: 'signed_out', reason: 'initial' },
+      getAccessToken: async () => null,
+      refreshSession: async () => ({
+        status: 'transient_error',
+        error: new Error('offline'),
+      }),
+      signOut: async () => undefined,
+    },
+  });
+  return {
+    dir,
+    durable,
+    cache,
+    queueEngine,
+    stagingStore,
+    async cleanup() {
+      await queueEngine.stop();
+      await cache.close();
+      await durable.close();
+      await rm(dir, { recursive: true, force: true });
+    },
+  };
+}
+
+describe('LinkedTasksSection (#1126)', () => {
+  beforeEach(() => {
+    jest.spyOn(Dimensions, 'get').mockReturnValue({
+      width: 390,
+      height: 844,
+      scale: 2,
+      fontScale: 1,
+    });
+  });
+
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  it('queries linked Tasks under ["tasks", ...] keys, toggles inline checkboxes online & offline, and opens the Task sheet in one tap', async () => {
+    const t1 = makeTask({
+      id: 'tsk_12',
+      ref: 'T-12',
+      title: 'Finalize Q4 deck',
+      due_date: '2026-12-20',
+      links: [{ kind: 'email', target_id: 'msg_1', title: 'Q4 Deck', status: 'live' }],
+    });
+    const t2 = makeTask({
+      id: 'tsk_15',
+      task_number: 15,
+      ref: 'T-15',
+      title: 'Recurring sync notes',
+      has_recurrence: true,
+      due_date: '2026-12-20',
+      recurrence: { frequency: 'weekly', interval: 1 },
+      links: [{ kind: 'email', target_id: 'msg_2', title: 'Q4 Deck', status: 'live' }],
+    });
+    let currentT1 = { ...t1 };
+
+    const completeCalls: string[] = [];
+    const uncompleteCalls: string[] = [];
+
+    const apiClient = {
+      GET: jest.fn(async (url: string, init?: { params?: { path?: { id?: string }; query?: Record<string, string> } }) => {
+        if (url === '/api/v1/tasks/linked') {
+          const targetId = init?.params?.query?.target_id;
+          if (targetId === 'msg_1') {
+            return { data: { items: [currentT1] }, response: { ok: true, status: 200 } };
+          }
+          if (targetId === 'msg_2') {
+            return { data: { items: [currentT1, t2] }, response: { ok: true, status: 200 } };
+          }
+          return { data: { items: [] }, response: { ok: true, status: 200 } };
+        }
+        if (url === '/api/v1/tasks/{id}') {
+          const id = init?.params?.path?.id;
+          if (id === 'tsk_12' || id === 'T-12') {
+            return { data: currentT1, response: { ok: true, status: 200 } };
+          }
+          return { data: t2, response: { ok: true, status: 200 } };
+        }
+        if (url === '/api/v1/tasks/columns') {
+          return { data: { items: TEST_STAGES }, response: { ok: true, status: 200 } };
+        }
+        return { data: { items: [] }, response: { ok: true, status: 200 } };
+      }),
+      POST: jest.fn(async (url: string, init?: { params?: { path?: { id?: string } } }) => {
+        if (url === '/api/v1/tasks/{id}/complete') {
+          const id = init?.params?.path?.id ?? '';
+          completeCalls.push(id);
+          currentT1 = {
+            ...currentT1,
+            column_id: 'col_done',
+            completed_at: '2026-12-20T10:00:00Z',
+            version: 2,
+            etag: '"v2"',
+          };
+          return { data: currentT1, response: { ok: true, status: 200 } };
+        }
+        if (url === '/api/v1/tasks/{id}/uncomplete') {
+          const id = init?.params?.path?.id ?? '';
+          uncompleteCalls.push(id);
+          currentT1 = {
+            ...currentT1,
+            column_id: 'col_inbox',
+            completed_at: undefined,
+            version: 3,
+            etag: '"v3"',
+          };
+          return { data: currentT1, response: { ok: true, status: 200 } };
+        }
+        return { data: {}, response: { ok: true, status: 200 } };
+      }),
+    } as unknown as OutpostApiClient;
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: 0 }, mutations: { retry: false } },
+    });
+
+    const view = await renderWithProviders(
+      <LinkedTasksSection
+        kind="email"
+        targetIds={['msg_1', 'msg_2']}
+        today="2026-12-20"
+        timezone="UTC"
+        stages={TEST_STAGES}
+        apiClient={apiClient}
+      />,
+      { queryClient },
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('linked-task-row-T-12')).toBeTruthy();
+      expect(screen.getByTestId('linked-task-row-T-15')).toBeTruthy();
+    });
+
+    // Query key lives under ['tasks', ...] so sync/invalidation.ts auto-invalidates it.
+    const cachedKeys = queryClient
+      .getQueryCache()
+      .getAll()
+      .map((q) => q.queryKey);
+    expect(cachedKeys.some((k) => k[0] === TASKS_QUERY_KEYS.root[0] && k[1] === 'linked')).toBe(true);
+
+    // Inline checkbox completes online
+    await fireEvent.press(screen.getByTestId('linked-task-checkbox-T-12'));
+    await waitFor(() => {
+      expect(completeCalls).toEqual(['tsk_12']);
+    });
+
+    // Pressing again uncompletes online
+    await fireEvent.press(screen.getByTestId('linked-task-checkbox-T-12'));
+    await waitFor(() => {
+      expect(uncompleteCalls).toEqual(['tsk_12']);
+    });
+
+    // One-tap opens the Task detail sheet
+    await fireEvent.press(screen.getByTestId('linked-task-open-T-12'));
+    await waitFor(() => {
+      expect(screen.getByTestId('linked-task-detail-modal')).toBeTruthy();
+    });
+    await view.unmount();
+
+    // Now prove offline inline completion queues through #1117 Pending Changes with recurring baseline!
+    const env = await createOfflineEnv();
+    try {
+      const offlineQC = new QueryClient({
+        defaultOptions: { queries: { retry: false, gcTime: 0 }, mutations: { retry: false } },
+      });
+      offlineQC.setQueryData(TASKS_QUERY_KEYS.linked('email', 'msg_2'), [t2]);
+      const offlineView = await renderWithProviders(
+        <LinkedTasksSection
+          kind="email"
+          targetId="msg_2"
+          today="2026-12-20"
+          timezone="UTC"
+          stages={TEST_STAGES}
+          apiClient={apiClient}
+          queueEngine={env.queueEngine}
+          stagingStore={env.stagingStore}
+          isOffline
+        />,
+        { queryClient: offlineQC },
+      );
+
+      await waitFor(() => {
+        expect(screen.getByTestId('linked-task-row-T-15')).toBeTruthy();
+      });
+      await fireEvent.press(screen.getByTestId('linked-task-checkbox-T-15'));
+
+      await waitFor(async () => {
+        const pending = await env.durable.listPendingChanges();
+        expect(pending).toHaveLength(1);
+        expect(pending[0]?.action).toBe(TASK_PENDING_ACTIONS.TASK_COMPLETE);
+        const payload = pending[0]!.payload as Record<string, unknown>;
+        expect(payload.serverTaskId).toBe('tsk_15');
+        expect(payload.isRecurring).toBe(true);
+        expect(payload.expectedDueDate).toBe('2026-12-20');
+      });
+
+      await offlineView.unmount();
+    } finally {
+      await env.cleanup();
+    }
+  });
+
+  it('partitions Contact linked Tasks into Waiting on <Name> and Linked tasks with working inline checkboxes', async () => {
+    const waitingTask = makeTask({
+      id: 'tsk_wait',
+      task_number: 20,
+      ref: 'T-20',
+      title: 'Waiting on Ada Lovelace for blueprints',
+      is_blocked: true,
+      waiting_on: [
+        { kind: 'contact', target_id: 'cnt_ada', label: 'Ada Lovelace', status: 'live' },
+      ],
+    });
+    const directTask = makeTask({
+      id: 'tsk_link',
+      task_number: 21,
+      ref: 'T-21',
+      title: 'Send thank-you note',
+      links: [{ kind: 'contact', target_id: 'cnt_ada', title: 'Ada Lovelace', status: 'live' }],
+    });
+
+    const apiClient = {
+      GET: jest.fn(async (url: string) => {
+        if (url === '/api/v1/tasks/linked') {
+          return {
+            data: { items: [waitingTask, directTask] },
+            response: { ok: true, status: 200 },
+          };
+        }
+        return { data: { items: [] }, response: { ok: true, status: 200 } };
+      }),
+    } as unknown as OutpostApiClient;
+
+    const onOpenTask = jest.fn();
+    const view = await renderWithProviders(
+      <LinkedTasksSection
+        kind="contact"
+        targetId="cnt_ada"
+        contactName="Ada Lovelace"
+        today="2026-12-20"
+        timezone="UTC"
+        stages={TEST_STAGES}
+        apiClient={apiClient}
+        onOpenTask={onOpenTask}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('contact-waiting-on-tasks')).toBeTruthy();
+      expect(screen.getByText('Waiting on Ada Lovelace')).toBeTruthy();
+      expect(screen.getByTestId('linked-task-row-T-20')).toBeTruthy();
+      expect(screen.getByTestId('linked-task-row-T-21')).toBeTruthy();
+    });
+
+    await fireEvent.press(screen.getByTestId('linked-task-open-T-20'));
+    expect(onOpenTask).toHaveBeenCalledWith(expect.objectContaining({ id: 'tsk_wait', ref: 'T-20' }));
+    await view.unmount();
+  });
+});
+
+describe('AddToTasksSheet (#1126)', () => {
+  beforeEach(() => {
+    jest.spyOn(Dimensions, 'get').mockReturnValue({
+      width: 390,
+      height: 844,
+      scale: 2,
+      fontScale: 1,
+    });
+  });
+
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  it('New task from Email attaches email link online & queues offline via Pending Changes', async () => {
+    const postBodies: Record<string, unknown>[] = [];
+    const apiClient = {
+      GET: jest.fn(async (url: string) => {
+        if (url === '/api/v1/tasks/columns') {
+          return { data: { items: TEST_STAGES }, response: { ok: true, status: 200 } };
+        }
+        return { data: { items: [] }, response: { ok: true, status: 200 } };
+      }),
+      POST: jest.fn(async (url: string, init?: { body?: Record<string, unknown> }) => {
+        if (url === '/api/v1/tasks') {
+          postBodies.push(init?.body ?? {});
+          return {
+            data: makeTask({
+              id: 'tsk_new_email',
+              ref: 'T-30',
+              title: String(init?.body?.title ?? ''),
+              links: [{ kind: 'email', target_id: 'msg_42', title: 'Q4 Budget', status: 'live' }],
+            }),
+            response: { ok: true, status: 201 },
+          };
+        }
+        return { data: {}, response: { ok: true, status: 200 } };
+      }),
+    } as unknown as OutpostApiClient;
+
+    const onClose = jest.fn();
+    const view = await renderWithProviders(
+      <AddToTasksSheet
+        visible
+        target={{ kind: 'email', id: 'msg_42', title: 'Q4 Budget Review' }}
+        today="2026-12-20"
+        timezone="UTC"
+        stages={TEST_STAGES}
+        apiClient={apiClient}
+        onClose={onClose}
+      />,
+    );
+
+    await fireEvent.press(screen.getByTestId('add-to-tasks-new-task'));
+    await waitFor(() => {
+      expect(screen.getByTestId('tasks-quick-add-input').props.value).toBe('Q4 Budget Review');
+    });
+
+    await fireEvent.press(screen.getByTestId('tasks-quick-add-submit'));
+    await waitFor(() => {
+      expect(postBodies).toHaveLength(1);
+    });
+    expect(postBodies[0]).toMatchObject({
+      title: 'Q4 Budget Review',
+      links: [{ kind: 'email', target_id: 'msg_42' }],
+    });
+    await view.unmount();
+
+    // Offline New task queues through #1117 enqueueTaskCreate
+    const env = await createOfflineEnv();
+    try {
+      const offlineView = await renderWithProviders(
+        <AddToTasksSheet
+          visible
+          target={{ kind: 'email', id: 'msg_42', title: 'Offline Email Task' }}
+          today="2026-12-20"
+          timezone="UTC"
+          stages={TEST_STAGES}
+          queueEngine={env.queueEngine}
+          stagingStore={env.stagingStore}
+          isOffline
+          onClose={jest.fn()}
+        />,
+      );
+
+      await fireEvent.press(screen.getByTestId('add-to-tasks-new-task'));
+      await waitFor(() => {
+        expect(screen.getByTestId('tasks-quick-add-input').props.value).toBe('Offline Email Task');
+      });
+      await fireEvent.press(screen.getByTestId('tasks-quick-add-submit'));
+
+      await waitFor(async () => {
+        const pending = await env.durable.listPendingChanges();
+        expect(pending).toHaveLength(1);
+        expect(pending[0]?.action).toBe(TASK_PENDING_ACTIONS.TASK_CREATE);
+        const payload = pending[0]!.payload as {
+          task: { title: string; links?: { kind: string; target_id: string }[] };
+        };
+        expect(payload.task.title).toBe('Offline Email Task');
+        expect(payload.task.links).toEqual([{ kind: 'email', target_id: 'msg_42' }]);
+      });
+      await offlineView.unmount();
+    } finally {
+      await env.cleanup();
+    }
+  });
+
+  it('New task from Contact pre-fills "Waiting on @Name" with structured contact waiting_on and contact link', async () => {
+    const postBodies: Record<string, unknown>[] = [];
+    const apiClient = {
+      GET: jest.fn(async () => ({ data: { items: [] }, response: { ok: true, status: 200 } })),
+      POST: jest.fn(async (url: string, init?: { body?: Record<string, unknown> }) => {
+        if (url === '/api/v1/tasks') {
+          postBodies.push(init?.body ?? {});
+          return {
+            data: makeTask({
+              id: 'tsk_wait_ada',
+              ref: 'T-31',
+              title: String(init?.body?.title ?? ''),
+            }),
+            response: { ok: true, status: 201 },
+          };
+        }
+        return { data: {}, response: { ok: true, status: 200 } };
+      }),
+    } as unknown as OutpostApiClient;
+
+    const view = await renderWithProviders(
+      <AddToTasksSheet
+        visible
+        target={{ kind: 'contact', id: 'cnt_ada', title: 'Ada Lovelace' }}
+        today="2026-12-20"
+        timezone="UTC"
+        stages={TEST_STAGES}
+        apiClient={apiClient}
+        onClose={jest.fn()}
+      />,
+    );
+
+    await fireEvent.press(screen.getByTestId('add-to-tasks-new-task'));
+    await waitFor(() => {
+      expect(screen.getByTestId('tasks-quick-add-input').props.value).toBe(
+        'Waiting on @Ada Lovelace',
+      );
+    });
+
+    await fireEvent.press(screen.getByTestId('tasks-quick-add-submit'));
+    await waitFor(() => {
+      expect(postBodies).toHaveLength(1);
+    });
+    expect(postBodies[0]).toMatchObject({
+      title: 'Waiting on Ada Lovelace',
+      links: [{ kind: 'contact', target_id: 'cnt_ada' }],
+      waiting_on: [{ kind: 'contact', target_id: 'cnt_ada' }],
+    });
+    await view.unmount();
+  });
+
+  it('New task from Calendar event and Birthday attaches one-way schedule following with interactive "Shows" chip', async () => {
+    const postBodies: Record<string, unknown>[] = [];
+    const apiClient = {
+      GET: jest.fn(async () => ({ data: { items: [] }, response: { ok: true, status: 200 } })),
+      POST: jest.fn(async (url: string, init?: { body?: Record<string, unknown> }) => {
+        if (url === '/api/v1/tasks') {
+          postBodies.push(init?.body ?? {});
+          return {
+            data: makeTask({ id: `tsk_f_${postBodies.length}`, ref: `T-4${postBodies.length}` }),
+            response: { ok: true, status: 201 },
+          };
+        }
+        return { data: {}, response: { ok: true, status: 200 } };
+      }),
+    } as unknown as OutpostApiClient;
+
+    // 1) Calendar event with default "Shows 1 day before", changed to "Shows 3 days before"
+    const eventView = await renderWithProviders(
+      <AddToTasksSheet
+        visible
+        target={{
+          kind: 'event',
+          id: 'evt_launch',
+          title: 'Product Launch',
+          dueDate: '2026-12-28',
+          dueTime: '14:00',
+        }}
+        today="2026-12-20"
+        timezone="UTC"
+        stages={TEST_STAGES}
+        apiClient={apiClient}
+        onClose={jest.fn()}
+      />,
+    );
+
+    await fireEvent.press(screen.getByTestId('add-to-tasks-new-task'));
+    await waitFor(() => {
+      expect(screen.getByTestId('tasks-quick-add-chip-shows')).toBeTruthy();
+      expect(screen.getByText('Shows 1 day before')).toBeTruthy();
+    });
+
+    // Cycle/pick lead time to 3 days before
+    await fireEvent.press(screen.getByTestId('tasks-quick-add-chip-shows'));
+    await waitFor(() => {
+      expect(screen.getByTestId('tasks-quick-add-shows-option-3')).toBeTruthy();
+    });
+    await fireEvent.press(screen.getByTestId('tasks-quick-add-shows-option-3'));
+    expect(screen.getByText('Shows 3 days before')).toBeTruthy();
+
+    await fireEvent.press(screen.getByTestId('tasks-quick-add-submit'));
+    await waitFor(() => {
+      expect(postBodies).toHaveLength(1);
+    });
+    expect(postBodies[0]).toMatchObject({
+      title: 'Product Launch',
+      due_date: '2026-12-28',
+      due_time: '14:00',
+      links: [{ kind: 'event', target_id: 'evt_launch' }],
+      follow: { kind: 'event', event_id: 'evt_launch', show_days_before: 3 },
+    });
+    await eventView.unmount();
+
+    // 2) Birthday with default "Shows 1 week before" and birthday title (not "Waiting on @")
+    const bdayView = await renderWithProviders(
+      <AddToTasksSheet
+        visible
+        target={{
+          kind: 'contact',
+          id: 'cnt_ada',
+          title: "Ada Lovelace's birthday",
+          isBirthday: true,
+          dueDate: '2026-12-10',
+        }}
+        today="2026-12-01"
+        timezone="UTC"
+        stages={TEST_STAGES}
+        apiClient={apiClient}
+        onClose={jest.fn()}
+      />,
+    );
+
+    await fireEvent.press(screen.getByTestId('add-to-tasks-new-task'));
+    await waitFor(() => {
+      expect(screen.getByTestId('tasks-quick-add-input').props.value).toBe(
+        "Ada Lovelace's birthday",
+      );
+      expect(screen.getByText('Shows 1 week before')).toBeTruthy();
+    });
+
+    await fireEvent.press(screen.getByTestId('tasks-quick-add-submit'));
+    await waitFor(() => {
+      expect(postBodies).toHaveLength(2);
+    });
+    expect(postBodies[1]).toMatchObject({
+      title: "Ada Lovelace's birthday",
+      due_date: '2026-12-10',
+      links: [{ kind: 'contact', target_id: 'cnt_ada' }],
+      follow: { kind: 'birthday', contact_id: 'cnt_ada', show_days_before: 7 },
+    });
+    await bdayView.unmount();
+  });
+
+  it('Add to a task… lists Today, recently opened from cache.db, live search, links online/offline, and shows "Linked to T-12 · Undo" toast', async () => {
+    const env = await createOfflineEnv();
+    try {
+      const tToday = makeTask({
+        id: 'tsk_12',
+        task_number: 12,
+        ref: 'T-12',
+        title: 'Ship Wave 2 release',
+        due_date: '2026-12-20',
+      });
+      const tRecent = makeTask({
+        id: 'tsk_18',
+        task_number: 18,
+        ref: 'T-18',
+        title: 'Review mobile spec',
+      });
+      const tSearchOnly = makeTask({
+        id: 'tsk_29',
+        task_number: 29,
+        ref: 'T-29',
+        title: 'Quarterly tax filing',
+      });
+
+      await recordRecentOpenedItem(env.cache, {
+        pillar: 'tasks',
+        itemId: 'tsk_18',
+        title: 'Review mobile spec',
+        subtitle: 'T-18',
+        metadata: { ref: 'T-18' },
+      });
+      await upsertTasksFromResources(env.cache, [tToday, tRecent, tSearchOnly]);
+
+      const patchBodies: { id: string; body: Record<string, unknown> }[] = [];
+      let currentT12 = { ...tToday };
+
+      const apiClient = {
+        GET: jest.fn(async (url: string, init?: { params?: { path?: { id?: string }; query?: Record<string, string> } }) => {
+          if (url === '/api/v1/tasks') {
+            const viewParam = init?.params?.query?.view;
+            if (viewParam === 'today') {
+              return { data: { items: [currentT12] }, response: { ok: true, status: 200 } };
+            }
+            return { data: { items: [currentT12, tRecent, tSearchOnly] }, response: { ok: true, status: 200 } };
+          }
+          if (url === '/api/v1/tasks/linked') {
+            return { data: { items: [] }, response: { ok: true, status: 200 } };
+          }
+          if (url === '/api/v1/tasks/search') {
+            const q = (init?.params?.query?.q ?? '').toLowerCase();
+            const hits = [currentT12, tRecent, tSearchOnly]
+              .filter((t) => t.title.toLowerCase().includes(q) || t.ref.toLowerCase().includes(q))
+              .map((t) => ({
+                id: t.id,
+                ref: t.ref,
+                title: t.title,
+                column_id: t.column_id,
+                column_name: 'Inbox',
+                is_done: false,
+                due_date: t.due_date,
+              }));
+            return { data: { items: hits, next_cursor: null, total_count: hits.length }, response: { ok: true, status: 200 } };
+          }
+          if (url === '/api/v1/tasks/{id}') {
+            const id = init?.params?.path?.id;
+            if (id === 'tsk_12') {
+              return { data: currentT12, response: { ok: true, status: 200 } };
+            }
+            return { data: tSearchOnly, response: { ok: true, status: 200 } };
+          }
+          return { data: { items: [] }, response: { ok: true, status: 200 } };
+        }),
+        PATCH: jest.fn(async (url: string, init?: { params?: { path?: { id?: string } }; body?: Record<string, unknown> }) => {
+          if (url === '/api/v1/tasks/{id}') {
+            const id = init?.params?.path?.id ?? '';
+            patchBodies.push({ id, body: init?.body ?? {} });
+            const links = (init?.body?.links ?? []) as { kind: 'email'; target_id: string }[];
+            currentT12 = {
+              ...currentT12,
+              etag: `"v${patchBodies.length + 1}"`,
+              links: links.map((l) => ({ ...l, title: 'Status email', status: 'live' as const })),
+            };
+            return { data: currentT12, response: { ok: true, status: 200 } };
+          }
+          return { data: {}, response: { ok: true, status: 200 } };
+        }),
+      } as unknown as OutpostApiClient;
+
+      const notices: { message: string; undo?: () => void }[] = [];
+      const view = await renderWithProviders(
+        <AddToTasksSheet
+          visible
+          target={{ kind: 'email', id: 'msg_99', title: 'Status email' }}
+          today="2026-12-20"
+          timezone="UTC"
+          stages={TEST_STAGES}
+          apiClient={apiClient}
+          cacheStore={env.cache}
+          onNotice={(n) => notices.push(n)}
+          onClose={jest.fn()}
+        />,
+      );
+
+      // Open "Add to a task…" picker
+      await fireEvent.press(screen.getByTestId('add-to-tasks-existing-task'));
+      await waitFor(() => {
+        expect(screen.getByTestId('add-to-task-group-today')).toBeTruthy();
+        expect(screen.getByTestId('add-to-task-option-T-12')).toBeTruthy();
+        expect(screen.getByTestId('add-to-task-group-recent')).toBeTruthy();
+        expect(screen.getByTestId('add-to-task-option-T-18')).toBeTruthy();
+      });
+
+      // Live search finds T-29
+      await fireEvent.changeText(screen.getByTestId('add-to-task-search-input'), 'Quarterly');
+      await waitFor(() => {
+        expect(screen.getByTestId('add-to-task-option-T-29')).toBeTruthy();
+      });
+
+      // Clear search and select T-12
+      await fireEvent.changeText(screen.getByTestId('add-to-task-search-input'), '');
+      await waitFor(() => {
+        expect(screen.getByTestId('add-to-task-option-T-12')).toBeTruthy();
+      });
+      await fireEvent.press(screen.getByTestId('add-to-task-option-T-12'));
+
+      await waitFor(() => {
+        expect(patchBodies).toHaveLength(1);
+        expect(notices).toHaveLength(1);
+      });
+      expect(patchBodies[0]?.body).toEqual({
+        links: [{ kind: 'email', target_id: 'msg_99' }],
+      });
+      expect(notices[0]?.message).toBe('Linked to T-12');
+      expect(typeof notices[0]?.undo).toBe('function');
+
+      // Undo removes the link cleanly
+      notices[0]?.undo?.();
+      await waitFor(() => {
+        expect(patchBodies).toHaveLength(2);
+      });
+      expect(patchBodies[1]?.body).toEqual({ links: [] });
+      await view.unmount();
+
+      // Offline search (FTS5) + enqueueAddToTaskLink + offline Undo
+      const offlineNotices: { message: string; undo?: () => void }[] = [];
+      const offlineView = await renderWithProviders(
+        <AddToTasksSheet
+          visible
+          target={{ kind: 'email', id: 'msg_offline', title: 'Offline memo' }}
+          today="2026-12-20"
+          timezone="UTC"
+          stages={TEST_STAGES}
+          cacheStore={env.cache}
+          queueEngine={env.queueEngine}
+          stagingStore={env.stagingStore}
+          isOffline
+          onNotice={(n) => offlineNotices.push(n)}
+          onClose={jest.fn()}
+        />,
+      );
+
+      await fireEvent.press(screen.getByTestId('add-to-tasks-existing-task'));
+      await fireEvent.changeText(screen.getByTestId('add-to-task-search-input'), 'Quarterly');
+      await waitFor(() => {
+        expect(screen.getByTestId('add-to-task-option-T-29')).toBeTruthy();
+      });
+      await fireEvent.press(screen.getByTestId('add-to-task-option-T-29'));
+
+      await waitFor(async () => {
+        const pending = await env.durable.listPendingChanges();
+        expect(pending).toHaveLength(1);
+        expect(pending[0]?.action).toBe(TASK_PENDING_ACTIONS.TASK_LIST_OPS);
+        const payload = pending[0]!.payload as {
+          serverTaskId?: string;
+          links?: { add?: { kind: string; target_id: string }[] };
+        };
+        expect(payload.serverTaskId).toBe('tsk_29');
+        expect(payload.links?.add).toEqual([{ kind: 'email', target_id: 'msg_offline' }]);
+      });
+      expect(offlineNotices[0]?.message).toBe('Linked to T-29');
+
+      // Offline Undo queues op-based remove
+      offlineNotices[0]?.undo?.();
+      await waitFor(async () => {
+        const pending = await env.durable.listPendingChanges();
+        expect(pending).toHaveLength(2);
+        const payload = pending[1]!.payload as {
+          links?: { remove?: { kind: string; target_id: string }[] };
+        };
+        expect(payload.links?.remove).toEqual([{ kind: 'email', target_id: 'msg_offline' }]);
+      });
+      await offlineView.unmount();
+    } finally {
+      await env.cleanup();
+    }
+  });
+});
+
+describe('CalendarEventDetailPane cross-App flows (#1126)', () => {
+  beforeEach(() => {
+    jest.spyOn(Dimensions, 'get').mockReturnValue({
+      width: 390,
+      height: 844,
+      scale: 2,
+      fontScale: 1,
+    });
+  });
+
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  it('wires Add to Tasks (one-way event following with Shows chip) and default inline-checkbox LinkedTasksSection on Calendar events', async () => {
+    const postBodies: Record<string, unknown>[] = [];
+    const completeCalls: string[] = [];
+    const linkedTask = makeTask({
+      id: 'tsk_evt_1',
+      task_number: 51,
+      ref: 'T-51',
+      title: 'Prepare demo slides',
+      due_date: '2026-12-28',
+      links: [{ kind: 'event', target_id: 'evt_demo', title: 'Demo Day', status: 'live' }],
+    });
+
+    const apiClient = {
+      GET: jest.fn(async (url: string) => {
+        if (url === '/api/v1/tasks/linked') {
+          return { data: { items: [linkedTask] }, response: { ok: true, status: 200 } };
+        }
+        if (url === '/api/v1/tasks/columns') {
+          return { data: { items: TEST_STAGES }, response: { ok: true, status: 200 } };
+        }
+        return { data: { items: [] }, response: { ok: true, status: 200 } };
+      }),
+      POST: jest.fn(async (url: string, init?: { params?: { path?: { id?: string } }; body?: Record<string, unknown> }) => {
+        if (url === '/api/v1/tasks') {
+          postBodies.push(init?.body ?? {});
+          return { data: makeTask({ id: 'tsk_new_evt', ref: 'T-52' }), response: { ok: true, status: 201 } };
+        }
+        if (url === '/api/v1/tasks/{id}/complete') {
+          completeCalls.push(init?.params?.path?.id ?? '');
+          return {
+            data: { ...linkedTask, column_id: 'col_done', completed_at: '2026-12-20T10:00:00Z' },
+            response: { ok: true, status: 200 },
+          };
+        }
+        return { data: {}, response: { ok: true, status: 200 } };
+      }),
+    } as unknown as OutpostApiClient;
+
+    const view = await renderWithProviders(
+      <CalendarEventDetailPane
+        eventDocument={{
+          id: 'evt_demo',
+          calendar_id: 'cal_work',
+          summary: 'Demo Day',
+          start: '2026-12-28T15:00:00',
+          end: '2026-12-28T16:00:00',
+          wall_start: '2026-12-28T15:00:00',
+          wall_end: '2026-12-28T16:00:00',
+          timezone: 'UTC',
+          etag: '"ev1"',
+          recurring: false,
+          availability: 'busy',
+          alarm_offsets: null,
+          attendees: null,
+          can_counter: false,
+          editable_start: true,
+          icalendar: 'BEGIN:VCALENDAR\r\nEND:VCALENDAR',
+          other_alarms: 0,
+        }}
+        calendars={[
+          {
+            id: 'cal_work',
+            name: 'Work',
+            slug: 'work',
+            color: '#2563eb',
+            hidden: false,
+            read_only: false,
+            dav_exposed: true,
+            order: 0,
+            etag: '"c1"',
+          },
+        ]}
+        apiClient={apiClient}
+        onClose={jest.fn()}
+      />,
+    );
+
+    // Default LinkedTasksSection renders and inline checkbox works
+    await waitFor(() => {
+      expect(screen.getByTestId('linked-task-row-T-51')).toBeTruthy();
+    });
+    await fireEvent.press(screen.getByTestId('linked-task-checkbox-T-51'));
+    await waitFor(() => {
+      expect(completeCalls).toEqual(['tsk_evt_1']);
+    });
+
+    // Add to Tasks button opens sheet -> New task with Shows chip & event follow
+    await fireEvent.press(screen.getByTestId('calendar-detail-add-to-tasks'));
+    await waitFor(() => {
+      expect(screen.getByTestId('add-to-tasks-new-task')).toBeTruthy();
+    });
+    await fireEvent.press(screen.getByTestId('add-to-tasks-new-task'));
+    await waitFor(() => {
+      expect(screen.getByTestId('tasks-quick-add-chip-shows')).toBeTruthy();
+      expect(screen.getByText('Shows 1 day before')).toBeTruthy();
+    });
+    await fireEvent.press(screen.getByTestId('tasks-quick-add-submit'));
+    await waitFor(() => {
+      expect(postBodies).toHaveLength(1);
+    });
+    expect(postBodies[0]).toMatchObject({
+      title: 'Demo Day',
+      due_date: '2026-12-28',
+      due_time: '15:00',
+      links: [{ kind: 'event', target_id: 'evt_demo' }],
+      follow: { kind: 'event', event_id: 'evt_demo', show_days_before: 1 },
+    });
+    await view.unmount();
+  });
+
+  it('wires Add to Tasks (one-way birthday following with Shows 1 week before chip) and inline LinkedTasksSection on Birthdays', async () => {
+    const postBodies: Record<string, unknown>[] = [];
+    const linkedTask = makeTask({
+      id: 'tsk_bday_1',
+      task_number: 61,
+      ref: 'T-61',
+      title: 'Buy birthday gift for Ada',
+      links: [{ kind: 'contact', target_id: 'cnt_ada', title: 'Ada Lovelace', status: 'live' }],
+    });
+
+    const apiClient = {
+      GET: jest.fn(async (url: string) => {
+        if (url === '/api/v1/tasks/linked') {
+          return { data: { items: [linkedTask] }, response: { ok: true, status: 200 } };
+        }
+        if (url === '/api/v1/tasks/columns') {
+          return { data: { items: TEST_STAGES }, response: { ok: true, status: 200 } };
+        }
+        return { data: { items: [] }, response: { ok: true, status: 200 } };
+      }),
+      POST: jest.fn(async (url: string, init?: { body?: Record<string, unknown> }) => {
+        if (url === '/api/v1/tasks') {
+          postBodies.push(init?.body ?? {});
+          return { data: makeTask({ id: 'tsk_bday_new', ref: 'T-62' }), response: { ok: true, status: 201 } };
+        }
+        return { data: {}, response: { ok: true, status: 200 } };
+      }),
+    } as unknown as OutpostApiClient;
+
+    const view = await renderWithProviders(
+      <CalendarEventDetailPane
+        birthday={{
+          kind: 'birthday',
+          key: 'bday:cnt_ada:2026-12-10',
+          contactId: 'cnt_ada',
+          birthday: {
+            contact_id: 'cnt_ada',
+            summary: "Ada Lovelace's birthday",
+            date: '2026-12-10',
+          },
+          start: '2026-12-10',
+          end: '2026-12-11',
+          rawStart: '2026-12-10',
+          rawEnd: '2026-12-11',
+          firstDay: '2026-12-10',
+          lastDay: '2026-12-10',
+          allDay: true,
+          calendarName: 'Birthdays',
+          title: "Ada Lovelace's birthday",
+          color: '#ec4899',
+          readOnly: true,
+          sourceZone: null,
+        }}
+        apiClient={apiClient}
+        onClose={jest.fn()}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText('Birthdays · Read only')).toBeTruthy();
+      expect(screen.getByTestId('linked-task-row-T-61')).toBeTruthy();
+    });
+
+    await fireEvent.press(screen.getByTestId('calendar-birthday-add-to-tasks'));
+    await waitFor(() => {
+      expect(screen.getByTestId('add-to-tasks-new-task')).toBeTruthy();
+    });
+    await fireEvent.press(screen.getByTestId('add-to-tasks-new-task'));
+    await waitFor(() => {
+      expect(screen.getByText('Shows 1 week before')).toBeTruthy();
+    });
+    await fireEvent.press(screen.getByTestId('tasks-quick-add-submit'));
+    await waitFor(() => {
+      expect(postBodies).toHaveLength(1);
+    });
+    expect(postBodies[0]).toMatchObject({
+      title: "Ada Lovelace's birthday",
+      due_date: '2026-12-10',
+      links: [{ kind: 'contact', target_id: 'cnt_ada' }],
+      follow: { kind: 'birthday', contact_id: 'cnt_ada', show_days_before: 7 },
+    });
+    await view.unmount();
+  });
+
+  it('renders built-in "Linked to T-12 · Undo" toast when onNotice is omitted and renders cleanly across all 3 tablet Surface styles + Phone look (upright & sideways) in Light & Dark modes', async () => {
+    const t12 = makeTask({
+      id: 'tsk_12',
+      task_number: 12,
+      ref: 'T-12',
+      title: 'Follow up with client',
+      due_date: '2026-12-20',
+    });
+    let currentT12 = { ...t12 };
+    const patchBodies: Record<string, unknown>[] = [];
+    const apiClient = {
+      GET: jest.fn(async (url: string) => {
+        if (url === '/api/v1/tasks') {
+          return { data: { items: [currentT12] }, response: { ok: true, status: 200 } };
+        }
+        if (url === '/api/v1/tasks/{id}') {
+          return { data: currentT12, response: { ok: true, status: 200 } };
+        }
+        if (url === '/api/v1/tasks/linked') {
+          return { data: { items: [] }, response: { ok: true, status: 200 } };
+        }
+        return { data: { items: [] }, response: { ok: true, status: 200 } };
+      }),
+      PATCH: jest.fn(async (_url: string, init?: { body?: Record<string, unknown> }) => {
+        patchBodies.push(init?.body ?? {});
+        const links = (init?.body?.links ?? []) as { kind: 'email'; target_id: string }[];
+        currentT12 = {
+          ...currentT12,
+          etag: `"v${patchBodies.length + 1}"`,
+          links: links.map((l) => ({ ...l, title: 'Contract', status: 'live' as const })),
+        };
+        return { data: currentT12, response: { ok: true, status: 200 } };
+      }),
+    } as unknown as OutpostApiClient;
+
+    // 1) Built-in toast + Undo press without onNotice prop
+    const toastView = await renderWithProviders(
+      <AddToTasksSheet
+        visible
+        initialMode="existing_picker"
+        target={{ kind: 'email', id: 'msg_contract', title: 'Contract PDF' }}
+        today="2026-12-20"
+        timezone="UTC"
+        stages={TEST_STAGES}
+        apiClient={apiClient}
+        onClose={jest.fn()}
+      />,
+    );
+    await waitFor(() => {
+      expect(screen.getByTestId('add-to-task-option-T-12')).toBeTruthy();
+    });
+    await fireEvent.press(screen.getByTestId('add-to-task-option-T-12'));
+    await waitFor(() => {
+      expect(screen.getByTestId('add-to-tasks-toast')).toBeTruthy();
+      expect(screen.getByTestId('add-to-tasks-toast-message').props.children).toBe(
+        'Linked to T-12 · Undo',
+      );
+    });
+    await fireEvent.press(screen.getByTestId('add-to-tasks-toast-undo'));
+    await waitFor(() => {
+      expect(patchBodies).toHaveLength(2);
+      expect(patchBodies[1]).toEqual({ links: [] });
+    });
+    await toastView.unmount();
+
+    // 2) Tablet 3 Surface styles + Phone upright & sideways in Light & Dark
+    const viewports = [
+      { width: 1024, height: 768, surfaces: ['inset', 'hybrid', 'flat'] as const },
+      { width: 390, height: 844, surfaces: ['inset'] as const },
+      { width: 844, height: 390, surfaces: ['inset'] as const },
+    ];
+    for (const vp of viewports) {
+      jest.spyOn(Dimensions, 'get').mockReturnValue({
+        width: vp.width,
+        height: vp.height,
+        scale: 2,
+        fontScale: 1,
+      });
+      for (const surf of vp.surfaces) {
+        for (const mode of ['light', 'dark'] as const) {
+          const v = await renderWithProviders(
+            <AddToTasksSheet
+              visible
+              target={{ kind: 'email', id: 'msg_1', title: 'Matrix check' }}
+              today="2026-12-20"
+              timezone="UTC"
+              stages={TEST_STAGES}
+              apiClient={apiClient}
+              onClose={jest.fn()}
+            />,
+            { surface: surf, colorMode: mode },
+          );
+          expect(screen.getByTestId('add-to-tasks-sheet')).toBeTruthy();
+          await v.unmount();
+        }
+      }
+    }
+  });
+});

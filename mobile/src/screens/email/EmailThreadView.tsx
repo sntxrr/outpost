@@ -4,12 +4,14 @@ import * as Print from 'expo-print';
 import {
   Archive,
   ArchiveRestore,
+  CalendarPlus,
   Clock,
   Crown,
   Ellipsis,
   FolderInput,
   Forward,
   Layers,
+  ListPlus,
   Mail,
   MailOpen,
   Pin,
@@ -29,7 +31,10 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import type { CapabilitySource } from '@/auth/capabilities';
 import {
   CALENDARS_QUERY_KEY,
+  allDayExclusiveEndToInclusive,
   fetchCalendars,
+  getDeviceTimeZone,
+  splitWallDateTime,
   type CalendarDateTimePreferences,
   type CalendarResource,
 } from '@/calendar-primitives';
@@ -41,11 +46,17 @@ import {
   computePhoneBottomBarPaddingBottom,
   openComposer,
   registerOverlayDetailRenderer,
-  UnbuiltAppLinkChip,
   useShellPhoneBottomBar,
   type OverlayTargetResolution,
 } from '@/navigation';
 import type { PendingChangesEngine } from '@/queue';
+import {
+  CalendarEventEditorSheet,
+  CalendarQuickCreateSheet,
+  type CalendarEventEditorDraft,
+  type CalendarLinkedEmailSeed,
+} from '@/screens/calendar';
+import { AddToTasksSheet, LinkedTasksSection } from '@/screens/tasks';
 import type { CacheStore } from '@/storage';
 import { shadowTokenToStyle } from '@/surfaces';
 import { chromeMetrics as designChromeMetrics, useTheme } from '@/theme';
@@ -81,10 +92,17 @@ import {
 /** Tablet dwell delay before auto-marking an unread selection read when `mail_mark_read_delay === 'short_pause'`. */
 export const SHORT_PAUSE_READ_DELAY_MS = 1500;
 
-interface LinkedTaskSummary {
-  readonly id: string;
-  readonly ref?: string;
-  readonly title: string;
+interface MailCalendarQuickSeed {
+  readonly summary: string;
+  readonly allDay?: boolean;
+  readonly date?: string;
+  readonly endDate?: string;
+  readonly startTime?: string;
+  readonly endTime?: string;
+  readonly timezone?: string;
+  readonly location?: string;
+  readonly url?: string;
+  readonly linkedEmail?: CalendarLinkedEmailSeed | null;
 }
 
 function escapeHtml(text: string): string {
@@ -540,38 +558,6 @@ export function EmailThreadView({
     [selectionScopeKey],
   );
 
-  // Linked Tasks query -> rendered strictly as plain read-only UnbuiltAppLinkChip (no Wave 2 Add to Tasks!)
-  const linkedTasksKey = activeMessageIds.join(',');
-  const linkedTasksQuery = useQuery<readonly LinkedTaskSummary[]>({
-    queryKey: MAIL_QUERY_KEYS.linkedTasks(linkedTasksKey),
-    enabled: Boolean(apiClient) && !isOffline && activeMessageIds.length > 0,
-    staleTime: 60_000,
-    queryFn: async ({ signal }) => {
-      if (!apiClient || activeMessageIds.length === 0) {
-        return [];
-      }
-      const seen = new Set<string>();
-      const tasks: LinkedTaskSummary[] = [];
-      for (const msgId of activeMessageIds.slice(0, 10)) {
-        const res = await apiClient.GET('/api/v1/tasks/linked', {
-          signal,
-          params: { query: { kind: 'email', target_id: msgId } },
-        });
-        if (res.response.ok && res.data?.items) {
-          for (const t of res.data.items) {
-            if (!t.id || seen.has(t.id)) {
-              continue;
-            }
-            seen.add(t.id);
-            tasks.push({ id: t.id, ref: t.ref, title: t.title });
-          }
-        }
-      }
-      return tasks;
-    },
-  });
-  const linkedTasks = linkedTasksQuery.data ?? [];
-
   // Track rendered HTML per message for Print (`expo-print`)
   const preparedHtmlMapRef = useRef<Record<string, string | null>>({});
   const handlePreparedHtmlChange = useCallback((msgId: string, html: string | null) => {
@@ -584,6 +570,11 @@ export function EmailThreadView({
   const [snoozeOpen, setSnoozeOpen] = useState(false);
   const [moveOpen, setMoveOpen] = useState(false);
   const [viewsOpen, setViewsOpen] = useState(false);
+  const [addToTasksOpen, setAddToTasksOpen] = useState(false);
+  const [calendarQuickSeed, setCalendarQuickSeed] = useState<MailCalendarQuickSeed | null>(null);
+  const [calendarEditorDraft, setCalendarEditorDraft] = useState<CalendarEventEditorDraft | null>(
+    null,
+  );
   const [actionFeedback, setActionFeedback] = useState<string | null>(null);
 
   // Fetch Contact photos & verified BIMI logos for all messages and people in this thread
@@ -810,6 +801,84 @@ export function EmailThreadView({
     },
     [activeAccountId, primaryMessageId, primarySender, subject, targetThreadId],
   );
+
+  const handleAddToCalendar = useCallback(async () => {
+    setMoreOpen(false);
+    const cleanSubject = subject.trim() || '(No subject)';
+    const senderLabel = primarySender?.name?.trim() || primarySender?.address?.trim() || undefined;
+    const linkedEmail: CalendarLinkedEmailSeed | null = primaryMessageId
+      ? {
+          messageId: primaryMessageId,
+          subject: cleanSubject,
+          ...(senderLabel ? { sender: senderLabel } : {}),
+        }
+      : null;
+    const prefTimezone = dateTimePrefs?.timezone || getDeviceTimeZone();
+
+    let suggestion:
+      | {
+          readonly start?: string;
+          readonly end?: string;
+          readonly all_day?: boolean;
+          readonly timezone?: string;
+          readonly location?: string;
+          readonly url?: string;
+        }
+      | undefined;
+
+    if (apiClient && !isOffline && primaryMessageId) {
+      try {
+        const res = await apiClient.GET('/api/v1/mail/messages/{id}/calendar-suggestion', {
+          params: {
+            path: { id: primaryMessageId },
+            query: prefTimezone ? { timezone: prefTimezone } : undefined,
+          },
+        });
+        if (res.response.ok && res.data) {
+          suggestion = res.data;
+        }
+      } catch {
+        // Graceful fallback to basic subject + private linkedEmail seed.
+      }
+    }
+
+    const startRaw = suggestion?.start?.trim();
+    const endRaw = suggestion?.end?.trim();
+    const isAllDay = Boolean(startRaw && suggestion?.all_day);
+    let date: string | undefined;
+    let endDate: string | undefined;
+    let startTime: string | undefined;
+    let endTime: string | undefined;
+
+    if (startRaw) {
+      if (isAllDay || startRaw.length === 10) {
+        date = startRaw.slice(0, 10);
+        endDate = endRaw ? allDayExclusiveEndToInclusive(endRaw.slice(0, 10)) || date : date;
+      } else {
+        const startParts = splitWallDateTime(startRaw);
+        date = startParts.date || undefined;
+        startTime = startParts.time ? startParts.time.slice(0, 5) : undefined;
+        if (endRaw) {
+          const endParts = splitWallDateTime(endRaw);
+          endDate = endParts.date || date;
+          endTime = endParts.time ? endParts.time.slice(0, 5) : undefined;
+        }
+      }
+    }
+
+    setCalendarQuickSeed({
+      summary: cleanSubject,
+      allDay: isAllDay,
+      date,
+      endDate,
+      startTime,
+      endTime,
+      timezone: !isAllDay ? suggestion?.timezone?.trim() || prefTimezone : prefTimezone,
+      location: suggestion?.location?.trim() || undefined,
+      url: suggestion?.url?.trim() || undefined,
+      linkedEmail,
+    });
+  }, [apiClient, dateTimePrefs?.timezone, isOffline, primaryMessageId, primarySender, subject]);
 
   const handlePrint = useCallback(async () => {
     setMoreOpen(false);
@@ -1165,6 +1234,38 @@ export function EmailThreadView({
         >
           <Pin size={16} color={isPinned ? colors.accentText : colors.textPrimary} strokeWidth={1.85} />
         </Pressable>
+
+        {primaryMessageId ? (
+          <Pressable
+            testID="email-reader-toolbar-add-to-tasks"
+            onPress={() => setAddToTasksOpen(true)}
+            accessibilityRole="button"
+            accessibilityLabel="Add to Tasks"
+            style={({ pressed }) => [
+              styles.toolbarBtn,
+              { borderRadius: effectiveSurface === 'flat' ? radii.none : radii.sm },
+              pressed && { backgroundColor: colors.bgHover },
+            ]}
+          >
+            <ListPlus size={16} color={colors.textPrimary} strokeWidth={1.85} />
+          </Pressable>
+        ) : null}
+
+        {primaryMessageId ? (
+          <Pressable
+            testID="email-reader-toolbar-add-to-calendar"
+            onPress={() => void handleAddToCalendar()}
+            accessibilityRole="button"
+            accessibilityLabel="Add to calendar"
+            style={({ pressed }) => [
+              styles.toolbarBtn,
+              { borderRadius: effectiveSurface === 'flat' ? radii.none : radii.sm },
+              pressed && { backgroundColor: colors.bgHover },
+            ]}
+          >
+            <CalendarPlus size={16} color={colors.textPrimary} strokeWidth={1.85} />
+          </Pressable>
+        ) : null}
       </View>
 
       <View style={styles.toolbarGroup}>
@@ -1280,17 +1381,19 @@ export function EmailThreadView({
           </Text>
         ) : null}
 
-        {/* Linked Tasks rendered strictly as plain read-only #1085 UnbuiltAppLinkChip */}
-        {linkedTasks.length > 0 ? (
-          <View testID="email-reader-linked-tasks" style={styles.linkedTasksWrap}>
-            {linkedTasks.map((task) => (
-              <UnbuiltAppLinkChip
-                key={task.id}
-                appId="tasks"
-                label={task.title}
-              />
-            ))}
-          </View>
+        {/* Wave 2 interactive inline-checkbox Linked Tasks (#1126) */}
+        {activeMessageIds.length > 0 ? (
+          <LinkedTasksSection
+            testID="email-reader-linked-tasks"
+            kind="email"
+            targetIds={activeMessageIds}
+            dateTimePrefs={dateTimePrefs}
+            apiClient={apiClient}
+            cacheStore={cacheStore}
+            queueEngine={queueEngine}
+            stagingStore={mobileRuntime?.wave2StagingStore ?? null}
+            isOffline={isOffline}
+          />
         ) : null}
 
         {/* Loading hydration state for thread/message */}
@@ -1443,6 +1546,25 @@ export function EmailThreadView({
                 handleCompose('forward');
               }}
             />
+            {primaryMessageId ? (
+              <OverflowItem
+                testID="email-reader-more-add-to-tasks"
+                icon={<ListPlus size={16} color={colors.textPrimary} strokeWidth={1.85} />}
+                label="Add to Tasks"
+                onPress={() => {
+                  setMoreOpen(false);
+                  setAddToTasksOpen(true);
+                }}
+              />
+            ) : null}
+            {primaryMessageId ? (
+              <OverflowItem
+                testID="email-reader-more-add-to-calendar"
+                icon={<CalendarPlus size={16} color={colors.textPrimary} strokeWidth={1.85} />}
+                label="Add to calendar"
+                onPress={() => void handleAddToCalendar()}
+              />
+            ) : null}
             <OverflowItem
               testID="email-reader-more-move"
               icon={<FolderInput size={16} color={colors.textPrimary} strokeWidth={1.85} />}
@@ -1776,6 +1898,77 @@ export function EmailThreadView({
           </View>
         </View>
       </Modal>
+
+      {/* Wave 2 "Add to Tasks" sheet (#1126) */}
+      {primaryMessageId ? (
+        <AddToTasksSheet
+          visible={addToTasksOpen}
+          target={{ kind: 'email', id: primaryMessageId, title: subject }}
+          dateTimePrefs={dateTimePrefs}
+          apiClient={apiClient}
+          cacheStore={cacheStore}
+          queueEngine={queueEngine}
+          stagingStore={mobileRuntime?.wave2StagingStore ?? null}
+          isOffline={isOffline}
+          onClose={() => setAddToTasksOpen(false)}
+        />
+      ) : null}
+
+      {/* Wave 2 "Add to calendar" Quick-Create & Full Editor sheets (#1126) */}
+      <CalendarQuickCreateSheet
+        visible={calendarQuickSeed !== null}
+        initialSummary={calendarQuickSeed?.summary}
+        initialAllDay={calendarQuickSeed?.allDay}
+        initialDate={calendarQuickSeed?.date}
+        initialEndDate={calendarQuickSeed?.endDate}
+        initialStartTime={calendarQuickSeed?.startTime}
+        initialEndTime={calendarQuickSeed?.endTime}
+        initialLocation={calendarQuickSeed?.location}
+        initialUrl={calendarQuickSeed?.url}
+        initialLinkedEmail={calendarQuickSeed?.linkedEmail ?? null}
+        defaultCalendarId={calendarDefaultId}
+        calendars={effectiveCalendars}
+        dateTimePrefs={dateTimePrefs}
+        deviceTimeZone={calendarQuickSeed?.timezone}
+        apiClient={apiClient}
+        queueEngine={queueEngine}
+        wave2StagingStore={mobileRuntime?.wave2StagingStore ?? null}
+        isOffline={isOffline}
+        onMoreOptions={(draft) => {
+          setCalendarQuickSeed(null);
+          setCalendarEditorDraft(draft);
+        }}
+        onSaved={({ queuedOffline }) => {
+          setActionFeedback(
+            queuedOffline
+              ? 'Event saved offline — will sync when connected.'
+              : 'Added to Calendar.',
+          );
+        }}
+        onClose={() => setCalendarQuickSeed(null)}
+      />
+
+      <CalendarEventEditorSheet
+        visible={calendarEditorDraft !== null}
+        mode="create"
+        initialDraft={calendarEditorDraft}
+        calendars={effectiveCalendars}
+        defaultCalendarId={calendarDefaultId}
+        dateTimePrefs={dateTimePrefs}
+        deviceTimeZone={calendarEditorDraft?.timezone}
+        apiClient={apiClient}
+        queueEngine={queueEngine}
+        wave2StagingStore={mobileRuntime?.wave2StagingStore ?? null}
+        isOffline={isOffline}
+        onSaved={({ queuedOffline }) => {
+          setActionFeedback(
+            queuedOffline
+              ? 'Event saved offline — will sync when connected.'
+              : 'Added to Calendar.',
+          );
+        }}
+        onClose={() => setCalendarEditorDraft(null)}
+      />
     </View>
   );
 }

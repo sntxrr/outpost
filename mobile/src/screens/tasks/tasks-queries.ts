@@ -26,6 +26,7 @@ import {
 } from '@/calendar-primitives';
 import { useOptionalCoreRuntime, useOptionalMobileRuntime } from '@/core';
 import {
+  enqueueAddToTaskLink,
   enqueueTaskArchive,
   enqueueTaskComplete,
   enqueueTaskCreate,
@@ -40,6 +41,7 @@ import {
   type PendingChangesEngine,
   type TaskFollowInputPayload,
   type TaskLinkInputPayload,
+  type TaskLinkKind,
   type TaskLinkListOps,
   type TaskRecurrenceInputPayload,
   type TaskReminderInputPayload,
@@ -109,6 +111,12 @@ export const TASKS_QUERY_KEYS = {
   paged: (view: 'archive' | 'trash', timezone: string, limit: number) =>
     ['tasks', 'paged', view, timezone, limit] as const,
   detail: (idOrRef: string) => ['tasks', 'detail', idOrRef] as const,
+  linked: (kind: TaskLinkKind, targetId: string) =>
+    ['tasks', 'linked', kind, targetId] as const,
+  linkedMulti: (kind: TaskLinkKind, targetIdsKey: string) =>
+    ['tasks', 'linked', kind, 'multi', targetIdsKey] as const,
+  search: (query: string, timezone: string) =>
+    ['tasks', 'search', query, timezone] as const,
   quickAddContacts: ['tasks', 'quick-add-contacts'] as const,
   preferences: PREFERENCES_QUERY_KEY,
 } as const;
@@ -660,6 +668,23 @@ function patchTaskAcrossListCaches(
 
   queryClient.setQueriesData<readonly TaskResource[]>(
     { queryKey: ['tasks', 'list'] },
+    (prev) => {
+      if (!prev) {
+        return prev;
+      }
+      const next: TaskResource[] = [];
+      for (const item of prev) {
+        const updated = applyToTask(item);
+        if (updated) {
+          next.push(updated);
+        }
+      }
+      return next;
+    },
+  );
+
+  queryClient.setQueriesData<readonly TaskResource[]>(
+    { queryKey: ['tasks', 'linked'] },
     (prev) => {
       if (!prev) {
         return prev;
@@ -2766,6 +2791,38 @@ export async function executeTaskCreate(
       { queryKey: ['tasks', 'list', 'all'] },
       (prev) => (prev ? [created, ...prev] : [created]),
     );
+    const matchingTargets = new Set<string>();
+    for (const link of created.links ?? []) {
+      if (link.target_id.trim()) {
+        matchingTargets.add(`${link.kind}:${link.target_id.trim()}`);
+      }
+    }
+    for (const blocker of created.waiting_on ?? []) {
+      if (blocker.kind === 'contact' && blocker.target_id.trim()) {
+        matchingTargets.add(`contact:${blocker.target_id.trim()}`);
+      }
+    }
+    for (const entry of matchingTargets) {
+      const sep = entry.indexOf(':');
+      const kind = entry.slice(0, sep) as TaskLinkKind;
+      const targetId = entry.slice(sep + 1);
+      queryClient.setQueryData<readonly TaskResource[]>(
+        TASKS_QUERY_KEYS.linked(kind, targetId),
+        (prev) => {
+          if (!prev) return [created];
+          if (prev.some((t) => t.id === created.id)) return prev;
+          return [created, ...prev];
+        },
+      );
+      queryClient.setQueriesData<readonly TaskResource[]>(
+        { queryKey: ['tasks', 'linked', kind, 'multi'] },
+        (prev) => {
+          if (!prev) return prev;
+          if (prev.some((t) => t.id === created.id)) return prev;
+          return [created, ...prev];
+        },
+      );
+    }
   };
 
   const enqueueOffline = async (): Promise<TaskMutationOutcome<TaskResource>> => {
@@ -3171,4 +3228,509 @@ export function useTasksListPreferences(options?: {
     prefs,
     setPrefs: setTasksListPreferences,
   };
+}
+
+/* -------------------------------------------------------------------------- */
+/* Cross-App Linked Tasks & Add-to-Task Link Helpers (#1126)                  */
+/* -------------------------------------------------------------------------- */
+
+export type TaskSearchHitResource = components['schemas']['TaskSearchHit'];
+
+export interface PartitionedLinkedTasks {
+  readonly waitingTasks: readonly TaskResource[];
+  readonly linkedTasks: readonly TaskResource[];
+}
+
+/**
+ * Partitions linked Tasks for a Contact into `"Waiting on <Name>"` blockers
+ * and directly linked Tasks, matching web (`web/src/tasks/linked-tasks.tsx`).
+ */
+export function partitionLinkedTasks(
+  tasks: readonly TaskResource[],
+  kind: TaskLinkKind,
+  targetId?: string | null,
+): PartitionedLinkedTasks {
+  const trimmed = targetId?.trim();
+  if (kind !== 'contact' || !trimmed) {
+    return { waitingTasks: [], linkedTasks: [...tasks] };
+  }
+  const waitingTasks: TaskResource[] = [];
+  const linkedTasks: TaskResource[] = [];
+  for (const task of tasks) {
+    const isWaitingOnTarget = (task.waiting_on ?? []).some(
+      (blocker) => blocker.kind === 'contact' && blocker.target_id === trimmed,
+    );
+    if (isWaitingOnTarget) {
+      waitingTasks.push(task);
+    } else {
+      linkedTasks.push(task);
+    }
+  }
+  return { waitingTasks, linkedTasks };
+}
+
+export function normalizeTaskLinkInputs(
+  links: readonly Pick<TaskLinkInputPayload, 'kind' | 'target_id'>[],
+): TaskLinkInputPayload[] {
+  const seen = new Set<string>();
+  const out: TaskLinkInputPayload[] = [];
+  for (const link of links) {
+    const targetId = link.target_id.trim();
+    if (!targetId) continue;
+    const key = `${link.kind}:${targetId}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ kind: link.kind, target_id: targetId });
+  }
+  return out;
+}
+
+export function appendTaskLink(
+  existing: readonly Pick<TaskLinkInputPayload, 'kind' | 'target_id'>[],
+  addition: TaskLinkInputPayload,
+): { readonly links: TaskLinkInputPayload[]; readonly alreadyPresent: boolean } {
+  const normalized = normalizeTaskLinkInputs(existing);
+  const targetId = addition.target_id.trim();
+  const alreadyPresent = normalized.some(
+    (entry) => entry.kind === addition.kind && entry.target_id === targetId,
+  );
+  if (alreadyPresent || !targetId) {
+    return { links: normalized, alreadyPresent };
+  }
+  return {
+    links: normalizeTaskLinkInputs([...normalized, { kind: addition.kind, target_id: targetId }]),
+    alreadyPresent: false,
+  };
+}
+
+export function removeTaskLink(
+  existing: readonly Pick<TaskLinkInputPayload, 'kind' | 'target_id'>[],
+  target: TaskLinkInputPayload,
+): TaskLinkInputPayload[] {
+  const targetId = target.target_id.trim();
+  return normalizeTaskLinkInputs(
+    existing.filter((entry) => !(entry.kind === target.kind && entry.target_id === targetId)),
+  );
+}
+
+/**
+ * Fetches active Tasks linked to a workspace item (`GET /api/v1/tasks/linked`).
+ * Returns `[]` on 404 (matching web when a target was deleted or not yet indexed).
+ */
+export async function fetchLinkedTasks(
+  apiClient: OutpostApiClient,
+  kind: TaskLinkKind,
+  targetId: string,
+  signal?: AbortSignal,
+): Promise<TaskResource[]> {
+  const trimmed = targetId.trim();
+  if (!trimmed) {
+    return [];
+  }
+  try {
+    const data = requireData(
+      await apiClient.GET('/api/v1/tasks/linked', {
+        signal,
+        params: {
+          query: {
+            kind,
+            target_id: trimmed,
+          },
+        },
+      }),
+    );
+    return data.items ?? [];
+  } catch (err) {
+    if (isAPIError(err) && err.status === 404) {
+      return [];
+    }
+    throw err;
+  }
+}
+
+export async function fetchMultiLinkedTasks(
+  apiClient: OutpostApiClient,
+  kind: TaskLinkKind,
+  targetIds: readonly string[],
+  signal?: AbortSignal,
+): Promise<TaskResource[]> {
+  const uniqueIds = Array.from(
+    new Set(targetIds.map((id) => id.trim()).filter((id) => id.length > 0)),
+  ).slice(0, 15);
+  if (uniqueIds.length === 0) {
+    return [];
+  }
+  const lists = await Promise.all(
+    uniqueIds.map((id) => fetchLinkedTasks(apiClient, kind, id, signal)),
+  );
+  const seen = new Set<string>();
+  const merged: TaskResource[] = [];
+  for (const list of lists) {
+    for (const task of list) {
+      if (seen.has(task.id)) continue;
+      seen.add(task.id);
+      merged.push(task);
+    }
+  }
+  return merged;
+}
+
+export function useLinkedTasksQuery(
+  apiClient: OutpostApiClient | null,
+  options: {
+    readonly kind: TaskLinkKind;
+    readonly targetId?: string | null;
+    readonly targetIds?: readonly string[];
+    readonly enabled?: boolean;
+  },
+): UseQueryResult<readonly TaskResource[], Error> {
+  const uniqueTargetIds = useMemo(() => {
+    const out: string[] = [];
+    const seen = new Set<string>();
+    const rawList =
+      options.targetIds && options.targetIds.length > 0
+        ? options.targetIds
+        : options.targetId
+          ? [options.targetId]
+          : [];
+    for (const raw of rawList) {
+      const trimmed = raw.trim();
+      if (!trimmed || seen.has(trimmed)) continue;
+      seen.add(trimmed);
+      out.push(trimmed);
+    }
+    return out;
+  }, [options.targetId, options.targetIds]);
+
+  const isMulti = Boolean(options.targetIds && options.targetIds.length > 0);
+  const multiKey = uniqueTargetIds.join(',');
+  const queryKey = isMulti
+    ? TASKS_QUERY_KEYS.linkedMulti(options.kind, multiKey)
+    : TASKS_QUERY_KEYS.linked(options.kind, uniqueTargetIds[0] ?? '');
+
+  return useQuery<readonly TaskResource[], Error>({
+    queryKey,
+    enabled: (options.enabled ?? true) && Boolean(apiClient) && uniqueTargetIds.length > 0,
+    staleTime: 30_000,
+    retry: false,
+    queryFn: ({ signal }) => {
+      if (!apiClient) {
+        return [];
+      }
+      return isMulti
+        ? fetchMultiLinkedTasks(apiClient, options.kind, uniqueTargetIds, signal)
+        : fetchLinkedTasks(apiClient, options.kind, uniqueTargetIds[0] ?? '', signal);
+    },
+  });
+}
+
+export async function searchTasksOnline(
+  apiClient: OutpostApiClient,
+  options: {
+    readonly q: string;
+    readonly timezone: string;
+    readonly limit?: number;
+    readonly signal?: AbortSignal;
+  },
+): Promise<readonly TaskSearchHitResource[]> {
+  const trimmed = options.q.trim();
+  if (!trimmed) {
+    return [];
+  }
+  const data = requireData(
+    await apiClient.GET('/api/v1/tasks/search', {
+      signal: options.signal,
+      params: {
+        query: {
+          q: trimmed,
+          timezone: options.timezone,
+          limit: options.limit ?? 20,
+        },
+      },
+    }),
+  );
+  return data.items ?? [];
+}
+
+export type AddToTaskLinkOutcome =
+  | {
+      readonly status: 'sent';
+      readonly task: TaskResource;
+      readonly alreadyPresent: boolean;
+      readonly addedLink: TaskLinkInputPayload;
+    }
+  | {
+      readonly status: 'queued';
+      readonly task: TaskResource;
+      readonly alreadyPresent: boolean;
+      readonly addedLink: TaskLinkInputPayload;
+      readonly record: PendingChangeRecord;
+    }
+  | {
+      readonly status: 'error';
+      readonly message: string;
+    };
+
+/**
+ * Appends a cross-App link to an existing Task online (`PATCH /api/v1/tasks/{id}`)
+ * or offline via `#1117`'s op-based `enqueueAddToTaskLink` so concurrent link edits
+ * on another device are preserved across `412`.
+ */
+export async function executeAddToTaskLink(
+  input: TaskMutationRuntimeDeps & {
+    readonly task: Pick<TaskResource, 'id' | 'ref' | 'title' | 'etag' | 'links' | 'waiting_on'> &
+      Partial<TaskResource>;
+    readonly link: TaskLinkInputPayload;
+    readonly linkTitle?: string;
+    readonly waitingOnAdd?: TaskWaitingOnInputPayload;
+    readonly timezone: string;
+  },
+): Promise<AddToTaskLinkOutcome> {
+  const {
+    apiClient,
+    queueEngine,
+    stagingStore,
+    isOffline,
+    task,
+    link,
+    linkTitle,
+    waitingOnAdd,
+    timezone,
+    queryClient,
+  } = input;
+
+  const targetId = link.target_id.trim();
+  if (!targetId) {
+    return { status: 'error', message: 'Missing link target.' };
+  }
+  const normalizedLink: TaskLinkInputPayload = { kind: link.kind, target_id: targetId };
+
+  const applyOptimisticLink = (baseTask: TaskResource): TaskResource => {
+    const existingLinks = baseTask.links ?? [];
+    const hasLink = existingLinks.some(
+      (entry) => entry.kind === normalizedLink.kind && entry.target_id === normalizedLink.target_id,
+    );
+    const nextLinks: TaskLinkResource[] = hasLink
+      ? [...existingLinks]
+      : [
+          ...existingLinks,
+          {
+            kind: normalizedLink.kind,
+            target_id: normalizedLink.target_id,
+            title: linkTitle?.trim() || normalizedLink.target_id,
+            status: 'live',
+          },
+        ];
+    const updated: TaskResource = { ...baseTask, links: nextLinks };
+    patchTaskAcrossListCaches(queryClient, updated.id, () => updated);
+    queryClient.setQueryData<readonly TaskResource[]>(
+      TASKS_QUERY_KEYS.linked(normalizedLink.kind, normalizedLink.target_id),
+      (prev) => {
+        if (!prev) return [updated];
+        if (prev.some((t) => t.id === updated.id)) {
+          return prev.map((t) => (t.id === updated.id ? updated : t));
+        }
+        return [updated, ...prev];
+      },
+    );
+    queryClient.setQueriesData<readonly TaskResource[]>(
+      { queryKey: ['tasks', 'linked', normalizedLink.kind, 'multi'] },
+      (prev) => {
+        if (!prev) return prev;
+        if (prev.some((t) => t.id === updated.id)) {
+          return prev.map((t) => (t.id === updated.id ? updated : t));
+        }
+        return [updated, ...prev];
+      },
+    );
+    return updated;
+  };
+
+  const enqueueOffline = async (): Promise<AddToTaskLinkOutcome> => {
+    if (!queueEngine || !stagingStore) {
+      return { status: 'error', message: 'Offline queue is unavailable.' };
+    }
+    const baseLinks = normalizeTaskLinkInputs(task.links ?? []);
+    const alreadyPresent = baseLinks.some(
+      (entry) => entry.kind === normalizedLink.kind && entry.target_id === normalizedLink.target_id,
+    );
+    const fullTask: TaskResource = {
+      task_number: 0,
+      column_id: '',
+      description: '',
+      priority: 'none',
+      position: '0',
+      has_recurrence: false,
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+      version: 1,
+      ...task,
+    };
+    if (alreadyPresent) {
+      return {
+        status: 'sent',
+        task: fullTask,
+        alreadyPresent: true,
+        addedLink: normalizedLink,
+      };
+    }
+    const record = await enqueueAddToTaskLink(queueEngine, stagingStore, {
+      ...(isLocalTaskId(task.id) ? { localTaskId: task.id } : { serverTaskId: task.id }),
+      ifMatch: task.etag || null,
+      link: normalizedLink,
+      baseLinks,
+      ...(waitingOnAdd ? { waitingOnAdd } : {}),
+      timezone,
+      displayLabel: `Link to ${task.ref}`,
+    });
+    const optimistic = applyOptimisticLink(fullTask);
+    return {
+      status: 'queued',
+      task: optimistic,
+      alreadyPresent: false,
+      addedLink: normalizedLink,
+      record,
+    };
+  };
+
+  if (isOffline || isLocalTaskId(task.id)) {
+    return enqueueOffline();
+  }
+  if (!apiClient) {
+    return { status: 'error', message: 'Not connected to Instance.' };
+  }
+
+  try {
+    const fresh = await fetchTaskDetail(apiClient, { idOrRef: task.id, timezone });
+    const { links: nextLinks, alreadyPresent } = appendTaskLink(fresh.links ?? [], normalizedLink);
+    if (alreadyPresent) {
+      return {
+        status: 'sent',
+        task: fresh,
+        alreadyPresent: true,
+        addedLink: normalizedLink,
+      };
+    }
+    const updated = requireData(
+      await apiClient.PATCH('/api/v1/tasks/{id}', {
+        params: {
+          path: { id: fresh.id },
+          query: { timezone },
+          header: fresh.etag ? { 'If-Match': fresh.etag } : undefined,
+        },
+        body: {
+          links: nextLinks,
+        },
+      }),
+    );
+    const resolvedLink =
+      (updated.links ?? []).find(
+        (entry) => entry.kind === normalizedLink.kind && entry.target_id === normalizedLink.target_id,
+      ) ?? normalizedLink;
+    applyOptimisticLink(updated);
+    invalidateTasksQueries(queryClient);
+    return {
+      status: 'sent',
+      task: updated,
+      alreadyPresent: false,
+      addedLink: { kind: resolvedLink.kind, target_id: resolvedLink.target_id },
+    };
+  } catch (err) {
+    if (isLikelyNetworkError(err) && queueEngine && stagingStore) {
+      return enqueueOffline();
+    }
+    return {
+      status: 'error',
+      message: err instanceof Error ? err.message : 'Could not link to task.',
+    };
+  }
+}
+
+/**
+ * Undoes an `"Add to a task…"` link both online and offline (via op-based `remove` list op).
+ */
+export async function executeUndoAddToTaskLink(
+  input: TaskMutationRuntimeDeps & {
+    readonly task: Pick<TaskResource, 'id' | 'ref' | 'etag' | 'links'>;
+    readonly link: TaskLinkInputPayload;
+    readonly timezone: string;
+  },
+): Promise<TaskMutationOutcome<TaskResource | void>> {
+  const { apiClient, queueEngine, stagingStore, isOffline, task, link, timezone, queryClient } =
+    input;
+  const targetId = link.target_id.trim();
+  if (!targetId) {
+    return { status: 'error', message: 'Missing link target.' };
+  }
+  const normalizedLink: TaskLinkInputPayload = { kind: link.kind, target_id: targetId };
+
+  const removeOptimisticLink = () => {
+    patchTaskAcrossListCaches(queryClient, task.id, (prev) => ({
+      ...prev,
+      links: (prev.links ?? []).filter(
+        (entry) =>
+          !(entry.kind === normalizedLink.kind && entry.target_id === normalizedLink.target_id),
+      ),
+    }));
+    queryClient.setQueryData<readonly TaskResource[]>(
+      TASKS_QUERY_KEYS.linked(normalizedLink.kind, normalizedLink.target_id),
+      (prev) => prev?.filter((item) => item.id !== task.id),
+    );
+    queryClient.setQueriesData<readonly TaskResource[]>(
+      { queryKey: ['tasks', 'linked', normalizedLink.kind, 'multi'] },
+      (prev) => prev?.filter((item) => item.id !== task.id),
+    );
+  };
+
+  const enqueueOffline = async (): Promise<TaskMutationOutcome<void>> => {
+    if (!queueEngine || !stagingStore) {
+      return { status: 'error', message: 'Offline queue is unavailable.' };
+    }
+    const baseLinks = normalizeTaskLinkInputs(task.links ?? []);
+    const record = await enqueueTaskListOps(queueEngine, stagingStore, {
+      ...(isLocalTaskId(task.id) ? { localTaskId: task.id } : { serverTaskId: task.id }),
+      ifMatch: task.etag || null,
+      links: { remove: [normalizedLink] },
+      baseLinks,
+      timezone,
+      displayLabel: `Remove link from ${task.ref}`,
+    });
+    removeOptimisticLink();
+    return { status: 'queued', record, data: undefined };
+  };
+
+  if (isOffline || isLocalTaskId(task.id)) {
+    return enqueueOffline();
+  }
+  if (!apiClient) {
+    return { status: 'error', message: 'Not connected to Instance.' };
+  }
+
+  try {
+    const latest = await fetchTaskDetail(apiClient, { idOrRef: task.id, timezone });
+    const revertedLinks = removeTaskLink(latest.links ?? [], normalizedLink);
+    const updated = requireData(
+      await apiClient.PATCH('/api/v1/tasks/{id}', {
+        params: {
+          path: { id: latest.id },
+          query: { timezone },
+          header: latest.etag ? { 'If-Match': latest.etag } : undefined,
+        },
+        body: {
+          links: revertedLinks,
+        },
+      }),
+    );
+    removeOptimisticLink();
+    invalidateTasksQueries(queryClient);
+    return { status: 'sent', data: updated };
+  } catch (err) {
+    if (isLikelyNetworkError(err) && queueEngine && stagingStore) {
+      return enqueueOffline();
+    }
+    return {
+      status: 'error',
+      message: err instanceof Error ? err.message : 'Could not undo link.',
+    };
+  }
 }
