@@ -1,5 +1,14 @@
-import React, { useEffect, useMemo, useState } from 'react';
-import { Image, type ImageProps, type ImageStyle, type StyleProp } from 'react-native';
+import React, { useEffect, useMemo, useState, useSyncExternalStore } from 'react';
+import {
+  Image,
+  StyleSheet,
+  View,
+  type ImageProps,
+  type ImageStyle,
+  type StyleProp,
+  type ViewStyle,
+} from 'react-native';
+import { parse as parseSvgXml, SvgXml } from 'react-native-svg';
 
 import { resolveScopedCacheTargetFile } from '../storage/scoped-cache-file';
 import { MOBILE_PROTOCOL_HEADER, normalizeInstanceUrl } from './http';
@@ -9,10 +18,57 @@ import { sha256Hex } from './sha256';
 
 const MAX_MEMORY_CACHE_ENTRIES = 120;
 const INLINE_DATA_URI_MAX_BYTES = 256 * 1024;
+const MAX_SVG_BYTES = 512 * 1024;
 const BASE64_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
 
-const resolvedImageCache = new Map<string, string>();
-const inFlightImageFetches = new Map<string, Promise<string | null>>();
+export type ResolvedAuthorizedMedia =
+  | { readonly kind: 'raster'; readonly uri: string }
+  | { readonly kind: 'svg'; readonly xml: string };
+
+const resolvedImageCache = new Map<string, ResolvedAuthorizedMedia>();
+const inFlightImageFetches = new Map<string, Promise<ResolvedAuthorizedMedia | null>>();
+
+let clearAllEpoch = 0;
+const evictedKeyEpochs = new Map<string, number>();
+const evictedPathEpochs = new Map<string, number>();
+const cacheListeners = new Set<() => void>();
+
+function notifyCacheListeners(): void {
+  for (const listener of cacheListeners) {
+    listener();
+  }
+}
+
+function subscribeCacheEpoch(listener: () => void): () => void {
+  cacheListeners.add(listener);
+  return () => {
+    cacheListeners.delete(listener);
+  };
+}
+
+function extractUrlPathname(raw: string): string | null {
+  try {
+    if (raw.startsWith('/')) {
+      return new URL(raw, 'https://outpost.invalid').pathname;
+    }
+    if (/^https?:\/\//i.test(raw)) {
+      return new URL(raw).pathname;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function getEvictionVersionForUrl(url: string | null): number {
+  if (!url) {
+    return clearAllEpoch;
+  }
+  const exactEpoch = evictedKeyEpochs.get(url) ?? 0;
+  const pathname = extractUrlPathname(url);
+  const pathEpoch = pathname ? (evictedPathEpochs.get(pathname) ?? 0) : 0;
+  return clearAllEpoch + exactEpoch + pathEpoch;
+}
 
 function encodeBytesBase64(bytes: Uint8Array): string {
   let out = '';
@@ -30,6 +86,167 @@ function encodeBytesBase64(bytes: Uint8Array): string {
   return out;
 }
 
+function decodeBase64ToBytes(encoded: string): Uint8Array | null {
+  const clean = encoded.replace(/\s+/g, '');
+  if (!clean || clean.length % 4 === 1) {
+    return null;
+  }
+  const out: number[] = [];
+  for (let i = 0; i < clean.length; i += 4) {
+    const c0 = BASE64_ALPHABET.indexOf(clean[i] ?? '');
+    const c1 = BASE64_ALPHABET.indexOf(clean[i + 1] ?? '');
+    const ch2 = clean[i + 2];
+    const ch3 = clean[i + 3];
+    const c2 = ch2 === '=' || ch2 === undefined ? -1 : BASE64_ALPHABET.indexOf(ch2);
+    const c3 = ch3 === '=' || ch3 === undefined ? -1 : BASE64_ALPHABET.indexOf(ch3);
+    if (c0 < 0 || c1 < 0 || (ch2 !== '=' && ch2 !== undefined && c2 < 0) || (ch3 !== '=' && ch3 !== undefined && c3 < 0)) {
+      return null;
+    }
+    const triple = (c0 << 18) | (c1 << 12) | ((c2 >= 0 ? c2 : 0) << 6) | (c3 >= 0 ? c3 : 0);
+    out.push((triple >> 16) & 0xff);
+    if (c2 >= 0) out.push((triple >> 8) & 0xff);
+    if (c3 >= 0) out.push(triple & 0xff);
+  }
+  return new Uint8Array(out);
+}
+
+function decodeLatin1Bytes(bytes: Uint8Array): string {
+  let out = '';
+  for (let i = 0; i < bytes.length; i += 1) {
+    out += String.fromCharCode(bytes[i] ?? 0);
+  }
+  return out;
+}
+
+function decodeUtf8Bytes(bytes: Uint8Array): string {
+  if (typeof TextDecoder !== 'undefined') {
+    return new TextDecoder('utf-8').decode(bytes);
+  }
+  return decodeLatin1Bytes(bytes);
+}
+
+function isLatin1Declared(bytes: Uint8Array, rawContentType?: string | null): boolean {
+  if (rawContentType && /charset\s*=\s*["']?(?:iso-?8859-1|latin-?1|windows-1252)\b/i.test(rawContentType)) {
+    return true;
+  }
+  // Inspect ASCII prefix for <?xml ... encoding="iso-8859-1"?> (e.g. apple.com BIMI logos).
+  const prefixLen = Math.min(bytes.length, 256);
+  let prefix = '';
+  for (let i = 0; i < prefixLen; i += 1) {
+    prefix += String.fromCharCode(bytes[i] ?? 0);
+  }
+  return /<\?xml[^>]*encoding\s*=\s*["'](?:iso-?8859-1|latin-?1|windows-1252)["']/i.test(prefix);
+}
+
+function decodeSvgBytes(bytes: Uint8Array, rawContentType?: string | null): string {
+  if (isLatin1Declared(bytes, rawContentType)) {
+    return decodeLatin1Bytes(bytes);
+  }
+  return decodeUtf8Bytes(bytes);
+}
+
+function isSvgContentType(contentType: string): boolean {
+  return contentType.includes('image/svg+xml');
+}
+
+/**
+ * Sanitizes and validates an SVG XML payload before rendering via `SvgXml`:
+ * - Strips BOM, XML prolog, DOCTYPE, and comments; rejects entity declarations.
+ * - Removes dangerous elements (`<script>`, `<foreignObject>`, embedded objects/media)
+ *   and inline event-handler attributes / `javascript:` URLs.
+ * - Synthesizes `viewBox` from numeric `width`/`height` when missing so logos scale
+ *   crisply inside circular avatar containers.
+ * - Verifies parseability via `react-native-svg`'s `parse()` with a root `<svg>` tag.
+ */
+export function sanitizeSvgXml(rawXml: string): string | null {
+  if (!rawXml || rawXml.length > MAX_SVG_BYTES) {
+    return null;
+  }
+  let xml = rawXml.replace(/^\uFEFF/, '').trim();
+  if (!xml) {
+    return null;
+  }
+  if (/<!ENTITY\b/i.test(xml)) {
+    return null;
+  }
+
+  xml = xml
+    .replace(/<\?xml[\s\S]*?\?>/gi, '')
+    .replace(/<!DOCTYPE[\s\S]*?>/gi, '')
+    .replace(/<!--[\s\S]*?-->/g, '')
+    .trim();
+
+  // Strip potentially unsafe elements (paired and self-closing).
+  xml = xml
+    .replace(
+      /<\s*(script|foreignObject|iframe|object|embed|audio|video)\b[\s\S]*?<\s*\/\s*\1\s*>/gi,
+      '',
+    )
+    .replace(/<\s*(script|foreignObject|iframe|object|embed|audio|video)\b[^>]*\/\s*>/gi, '');
+
+  // Strip inline event handlers (onload=..., onclick=..., etc.) and javascript: hrefs.
+  xml = xml
+    .replace(/\s+on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '')
+    .replace(
+      /\s+(?:xlink:)?href\s*=\s*(?:"\s*javascript:[^"]*"|'\s*javascript:[^']*')/gi,
+      '',
+    )
+    .trim();
+
+  if (!/^<svg\b/i.test(xml)) {
+    return null;
+  }
+
+  // Synthesize viewBox when an SVG provides only numeric width/height so SvgXml scales cleanly.
+  xml = xml.replace(/^<svg\b([^>]*)>/i, (full, attrs: string) => {
+    if (/\bviewBox\s*=/i.test(attrs)) {
+      return full;
+    }
+    const wMatch = /\bwidth\s*=\s*["']\s*([0-9]+(?:\.[0-9]+)?)(?:px)?\s*["']/i.exec(attrs);
+    const hMatch = /\bheight\s*=\s*["']\s*([0-9]+(?:\.[0-9]+)?)(?:px)?\s*["']/i.exec(attrs);
+    if (!wMatch || !hMatch) {
+      return full;
+    }
+    const w = Number(wMatch[1]);
+    const h = Number(hMatch[1]);
+    if (!Number.isFinite(w) || !Number.isFinite(h) || w <= 0 || h <= 0) {
+      return full;
+    }
+    return `<svg${attrs} viewBox="0 0 ${w} ${h}">`;
+  });
+
+  try {
+    const ast = parseSvgXml(xml);
+    if (!ast || ast.tag.toLowerCase() !== 'svg') {
+      return null;
+    }
+    return xml;
+  } catch {
+    return null;
+  }
+}
+
+function decodeSvgDataUri(uri: string): string | null {
+  const match = /^data:image\/svg\+xml([^,]*),([\s\S]*)$/i.exec(uri.trim());
+  if (!match) {
+    return null;
+  }
+  const meta = (match[1] ?? '').toLowerCase();
+  const payload = match[2] ?? '';
+  try {
+    if (meta.includes(';base64')) {
+      const bytes = decodeBase64ToBytes(payload);
+      if (!bytes) {
+        return null;
+      }
+      return sanitizeSvgXml(decodeUtf8Bytes(bytes));
+    }
+    return sanitizeSvgXml(decodeURIComponent(payload));
+  } catch {
+    return null;
+  }
+}
+
 function extensionForMime(mime: string): string {
   if (mime.includes('png')) return '.png';
   if (mime.includes('webp')) return '.webp';
@@ -38,7 +255,7 @@ function extensionForMime(mime: string): string {
   return '.jpg';
 }
 
-function setBoundedCache(key: string, value: string): void {
+function setBoundedCache(key: string, value: ResolvedAuthorizedMedia): void {
   if (resolvedImageCache.has(key)) {
     resolvedImageCache.delete(key);
   }
@@ -50,10 +267,109 @@ function setBoundedCache(key: string, value: string): void {
   }
 }
 
+function matchesEvictionTarget(
+  cachedKey: string,
+  targetRaw: string,
+  resolvedExactUrl: string | null,
+): boolean {
+  if (cachedKey === targetRaw || (resolvedExactUrl !== null && cachedKey === resolvedExactUrl)) {
+    return true;
+  }
+  // Match relative API paths (e.g. "/api/v1/contacts/cnt_42/photo") against cached full URLs
+  // across any Instance origin, including cache-busted query variants.
+  try {
+    const cachedParsed = new URL(cachedKey);
+    if (targetRaw.startsWith('/')) {
+      const targetUrl = new URL(targetRaw, 'https://outpost.invalid');
+      if (targetUrl.search) {
+        return cachedParsed.pathname === targetUrl.pathname && cachedParsed.search === targetUrl.search;
+      }
+      return cachedParsed.pathname === targetUrl.pathname;
+    }
+    if (resolvedExactUrl && /^https?:\/\//i.test(resolvedExactUrl)) {
+      const targetParsed = new URL(resolvedExactUrl);
+      if (cachedParsed.origin === targetParsed.origin && cachedParsed.pathname === targetParsed.pathname) {
+        return !targetParsed.search || cachedParsed.search === targetParsed.search;
+      }
+    }
+  } catch {
+    // Ignore non-URL keys.
+  }
+  return false;
+}
+
+/**
+ * Evicts a specific Contact photo or API image URL from the in-memory cache and
+ * notifies mounted `AuthorizedImage` instances so updated photos re-fetch immediately.
+ */
+export function evictAuthorizedImageCache(
+  uri: string | null | undefined,
+  instanceUrl?: string | null,
+): number {
+  const trimmed = uri?.trim();
+  if (!trimmed) {
+    return 0;
+  }
+  const target = resolveAuthorizedImageTarget(trimmed, instanceUrl);
+  const exactUrl = target?.url ?? null;
+  let removed = 0;
+  const evictedKeys = new Set<string>();
+
+  for (const key of [...resolvedImageCache.keys()]) {
+    if (matchesEvictionTarget(key, trimmed, exactUrl)) {
+      resolvedImageCache.delete(key);
+      evictedKeys.add(key);
+      removed += 1;
+    }
+  }
+  for (const key of [...inFlightImageFetches.keys()]) {
+    if (matchesEvictionTarget(key, trimmed, exactUrl)) {
+      inFlightImageFetches.delete(key);
+      evictedKeys.add(key);
+      removed += 1;
+    }
+  }
+
+  // Bump per-key / per-pathname eviction version so ONLY AuthorizedImage instances
+  // matching the evicted target re-fetch (unrelated failed avatars stay untouched).
+  let notified = false;
+  if (trimmed.startsWith('/')) {
+    const pathname = extractUrlPathname(trimmed);
+    if (pathname) {
+      evictedPathEpochs.set(pathname, (evictedPathEpochs.get(pathname) ?? 0) + 1);
+      notified = true;
+    }
+  } else {
+    if (exactUrl) {
+      evictedKeys.add(exactUrl);
+    }
+    for (const key of evictedKeys) {
+      evictedKeyEpochs.set(key, (evictedKeyEpochs.get(key) ?? 0) + 1);
+      notified = true;
+    }
+  }
+
+  if (removed > 0 || notified) {
+    notifyCacheListeners();
+  }
+  return removed;
+}
+
 /** Clears the in-memory authenticated image URI cache (called on sign-out / terminal wipe). */
 export function clearAuthorizedImageCache(): void {
+  const hadEntries =
+    resolvedImageCache.size > 0 ||
+    inFlightImageFetches.size > 0 ||
+    evictedKeyEpochs.size > 0 ||
+    evictedPathEpochs.size > 0;
   resolvedImageCache.clear();
   inFlightImageFetches.clear();
+  evictedKeyEpochs.clear();
+  evictedPathEpochs.clear();
+  if (hadEntries) {
+    clearAllEpoch += 1;
+    notifyCacheListeners();
+  }
 }
 
 export interface ResolvedImageTarget {
@@ -114,17 +430,20 @@ export interface UseAuthorizedImageUriOptions {
 
 /**
  * Resolves and fetches Bearer-protected Outpost API images (contact photos,
- * sender avatars, BIMI logos) into memory `data:` URIs (for small images) or
- * Outpost's wipe-scoped `automaticCacheDir` (for larger photos), avoiding 401s
- * from React Native's unauthenticated `<Image>` loader and keeping all bytes
- * strictly within ADR-0036's wipe scope.
+ * sender avatars, BIMI logos) into:
+ * - native sanitized SVG XML strings (`svgXml`) when `image/svg+xml` is returned
+ * - memory `data:` URIs (for small raster images) or Outpost's wipe-scoped
+ *   `automaticCacheDir` (for larger photos), avoiding 401s from React Native's
+ *   unauthenticated `<Image>` loader and keeping all bytes within ADR-0036's wipe scope.
  */
 export function useAuthorizedImageUri(options: UseAuthorizedImageUriOptions): {
   readonly resolvedUri: string | null;
+  readonly svgXml: string | null;
   readonly failed: boolean;
 } {
   const coreRuntime = useOptionalCoreRuntime();
   const mobileRuntime = useOptionalMobileRuntime();
+
   const instanceUrl =
     options.instanceUrl !== undefined
       ? options.instanceUrl
@@ -151,11 +470,28 @@ export function useAuthorizedImageUri(options: UseAuthorizedImageUriOptions): {
     () => resolveAuthorizedImageTarget(options.uri, instanceUrl),
     [options.uri, instanceUrl],
   );
+  const targetUrl = target?.url ?? null;
+  const epoch = useSyncExternalStore(
+    subscribeCacheEpoch,
+    () => getEvictionVersionForUrl(targetUrl),
+    () => 0,
+  );
+
+  const inlineSvgResult = useMemo(() => {
+    if (!target || target.requiresAuth || !/^data:image\/svg\+xml/i.test(target.url)) {
+      return null;
+    }
+    return {
+      xml: decodeSvgDataUri(target.url),
+    };
+  }, [target]);
+
+  const cachedEntry = target?.requiresAuth ? resolvedImageCache.get(target.url) : undefined;
 
   const needsAsyncAuthFetch = Boolean(
     target &&
       target.requiresAuth &&
-      !resolvedImageCache.get(target.url) &&
+      !cachedEntry &&
       getAccessToken &&
       typeof fetchFn === 'function' &&
       /^https?:\/\//iu.test(target.url),
@@ -163,11 +499,13 @@ export function useAuthorizedImageUri(options: UseAuthorizedImageUriOptions): {
 
   const [state, setState] = useState<{
     readonly targetUrl: string | null;
-    readonly resolvedUri: string | null;
+    readonly epoch: number;
+    readonly media: ResolvedAuthorizedMedia | null;
     readonly failed: boolean;
   }>({
     targetUrl: null,
-    resolvedUri: null,
+    epoch: -1,
+    media: null,
     failed: false,
   });
 
@@ -178,14 +516,15 @@ export function useAuthorizedImageUri(options: UseAuthorizedImageUriOptions): {
 
     let cancelled = false;
     const urlToFetch = target.url;
+    const fetchEpoch = epoch;
 
-    const load = async (): Promise<string | null> => {
+    const load = async (): Promise<ResolvedAuthorizedMedia | null> => {
       const existingFlight = inFlightImageFetches.get(urlToFetch);
       if (existingFlight) {
         return existingFlight;
       }
 
-      const promise = (async (): Promise<string | null> => {
+      const promise = (async (): Promise<ResolvedAuthorizedMedia | null> => {
         try {
           const token = await getAccessToken();
           const headers: Record<string, string> = {
@@ -201,12 +540,27 @@ export function useAuthorizedImageUri(options: UseAuthorizedImageUriOptions): {
           if (!res.ok) {
             return null;
           }
+          const rawContentType = res.headers.get('content-type');
           const contentType =
-            res.headers.get('content-type')?.split(';')[0]?.trim().toLowerCase() || 'image/jpeg';
+            rawContentType?.split(';')[0]?.trim().toLowerCase() || 'image/jpeg';
           const buffer = await res.arrayBuffer();
           const bytes = new Uint8Array(buffer);
           if (bytes.byteLength === 0) {
             return null;
+          }
+
+          if (isSvgContentType(contentType)) {
+            if (bytes.byteLength > MAX_SVG_BYTES) {
+              return null;
+            }
+            const rawXml = decodeSvgBytes(bytes, rawContentType);
+            const sanitized = sanitizeSvgXml(rawXml);
+            if (!sanitized) {
+              return null;
+            }
+            const media: ResolvedAuthorizedMedia = { kind: 'svg', xml: sanitized };
+            setBoundedCache(urlToFetch, media);
+            return media;
           }
 
           let localUri: string;
@@ -219,8 +573,9 @@ export function useAuthorizedImageUri(options: UseAuthorizedImageUriOptions): {
             localUri = file.uri;
           }
 
-          setBoundedCache(urlToFetch, localUri);
-          return localUri;
+          const media: ResolvedAuthorizedMedia = { kind: 'raster', uri: localUri };
+          setBoundedCache(urlToFetch, media);
+          return media;
         } catch {
           return null;
         }
@@ -239,34 +594,45 @@ export function useAuthorizedImageUri(options: UseAuthorizedImageUriOptions): {
     void load().then((resolved) => {
       if (cancelled) return;
       if (resolved) {
-        setState({ targetUrl: urlToFetch, resolvedUri: resolved, failed: false });
+        setState({ targetUrl: urlToFetch, epoch: fetchEpoch, media: resolved, failed: false });
       } else {
-        setState({ targetUrl: urlToFetch, resolvedUri: null, failed: true });
+        setState({ targetUrl: urlToFetch, epoch: fetchEpoch, media: null, failed: true });
       }
     });
 
     return () => {
       cancelled = true;
     };
-  }, [automaticCacheDir, fetchFn, getAccessToken, needsAsyncAuthFetch, target]);
+  }, [automaticCacheDir, epoch, fetchFn, getAccessToken, needsAsyncAuthFetch, target]);
 
   if (!target) {
-    return { resolvedUri: null, failed: false };
+    return { resolvedUri: null, svgXml: null, failed: false };
   }
   if (!target.requiresAuth) {
-    return { resolvedUri: target.url, failed: false };
+    if (inlineSvgResult) {
+      return inlineSvgResult.xml
+        ? { resolvedUri: null, svgXml: inlineSvgResult.xml, failed: false }
+        : { resolvedUri: null, svgXml: null, failed: true };
+    }
+    return { resolvedUri: target.url, svgXml: null, failed: false };
   }
-  const cached = resolvedImageCache.get(target.url);
-  if (cached) {
-    return { resolvedUri: cached, failed: false };
+  if (cachedEntry) {
+    return cachedEntry.kind === 'svg'
+      ? { resolvedUri: null, svgXml: cachedEntry.xml, failed: false }
+      : { resolvedUri: cachedEntry.uri, svgXml: null, failed: false };
   }
   if (!needsAsyncAuthFetch) {
-    return { resolvedUri: target.url, failed: false };
+    return { resolvedUri: target.url, svgXml: null, failed: false };
   }
-  if (state.targetUrl === target.url) {
-    return { resolvedUri: state.resolvedUri, failed: state.failed };
+  if (state.targetUrl === target.url && state.epoch === epoch) {
+    if (!state.media) {
+      return { resolvedUri: null, svgXml: null, failed: state.failed };
+    }
+    return state.media.kind === 'svg'
+      ? { resolvedUri: null, svgXml: state.media.xml, failed: false }
+      : { resolvedUri: state.media.uri, svgXml: null, failed: false };
   }
-  return { resolvedUri: null, failed: false };
+  return { resolvedUri: null, svgXml: null, failed: false };
 }
 
 export interface AuthorizedImageProps extends Omit<ImageProps, 'source'> {
@@ -281,8 +647,10 @@ export interface AuthorizedImageProps extends Omit<ImageProps, 'source'> {
 
 /**
  * Drop-in `<Image>` wrapper that transparently authenticates same-origin and
- * relative `/api/v1/...` Outpost image URLs with the active Bearer token and
- * renders `fallback` (or `null`) while loading or on fetch/decode failure.
+ * relative `/api/v1/...` Outpost image URLs with the active Bearer token,
+ * renders `image/svg+xml` responses (such as verified BIMI logos) natively via
+ * `SvgXml` from `react-native-svg`, and renders `fallback` (or `null`) while
+ * loading or on fetch/decode failure.
  */
 export function AuthorizedImage({
   uri,
@@ -292,9 +660,12 @@ export function AuthorizedImage({
   fetchImpl,
   fallback = null,
   onError,
+  style,
+  testID,
+  accessibilityLabel,
   ...rest
 }: AuthorizedImageProps) {
-  const { resolvedUri, failed } = useAuthorizedImageUri({
+  const { resolvedUri, svgXml, failed } = useAuthorizedImageUri({
     uri,
     instanceUrl,
     getAccessToken,
@@ -303,13 +674,41 @@ export function AuthorizedImage({
   });
   const [imageErrorUri, setImageErrorUri] = useState<string | null>(null);
 
-  if (!resolvedUri || failed || imageErrorUri === resolvedUri) {
+  if (failed) {
+    return <>{fallback}</>;
+  }
+
+  if (svgXml) {
+    const flattened = StyleSheet.flatten(style) as ViewStyle | undefined;
+    const fallbackNode = fallback !== null && fallback !== undefined ? <>{fallback}</> : undefined;
+    return (
+      <View style={[styles.svgContainer, flattened]}>
+        <SvgXml
+          xml={svgXml}
+          override={{
+            testID,
+            width: '100%',
+            height: '100%',
+            accessible: Boolean(accessibilityLabel),
+            accessibilityLabel,
+          }}
+          fallback={fallbackNode}
+          onError={() => undefined}
+        />
+      </View>
+    );
+  }
+
+  if (!resolvedUri || imageErrorUri === resolvedUri) {
     return <>{fallback}</>;
   }
 
   return (
     <Image
       {...rest}
+      testID={testID}
+      accessibilityLabel={accessibilityLabel}
+      style={style}
       source={{ uri: resolvedUri }}
       onError={(event) => {
         setImageErrorUri(resolvedUri);
@@ -318,3 +717,11 @@ export function AuthorizedImage({
     />
   );
 }
+
+const styles = StyleSheet.create({
+  svgContainer: {
+    overflow: 'hidden',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+});

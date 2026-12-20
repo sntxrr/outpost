@@ -1,14 +1,16 @@
-import { render, screen, waitFor } from '@testing-library/react-native';
+import { act, render, screen, waitFor } from '@testing-library/react-native';
 import React from 'react';
 import { Text } from 'react-native';
 
 import {
   AuthorizedImage,
   clearAuthorizedImageCache,
+  evictAuthorizedImageCache,
   resolveAuthorizedImageTarget,
+  sanitizeSvgXml,
 } from './AuthorizedImage';
 
-describe('AuthorizedImage (Spec #13)', () => {
+describe('AuthorizedImage (Spec #13 & #1111)', () => {
   beforeEach(() => {
     clearAuthorizedImageCache();
   });
@@ -63,5 +65,252 @@ describe('AuthorizedImage (Spec #13)', () => {
     expect((calledInit.headers as Record<string, string>).Authorization).toBe(
       'Bearer secret-bearer-token',
     );
+  });
+
+  it('detects image/svg+xml BIMI logo responses and renders natively via SvgXml instead of Image', async () => {
+    const svgSource =
+      '<?xml version="1.0" encoding="UTF-8"?>' +
+      '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">' +
+      '<circle cx="32" cy="32" r="28" fill="#1d4ed8"/>' +
+      '</svg>';
+    const svgBytes = new TextEncoder().encode(svgSource);
+    const fetchMock = jest.fn(async () => ({
+      ok: true,
+      headers: {
+        get: (name: string) =>
+          name.toLowerCase() === 'content-type' ? 'image/svg+xml; charset=utf-8' : null,
+      },
+      arrayBuffer: async () => svgBytes.buffer,
+    })) as unknown as typeof fetch;
+
+    const view = await render(
+      <AuthorizedImage
+        testID="bimi-svg-logo"
+        uri="/api/v1/mail/messages/msg_bimi_1/bimi-logo"
+        instanceUrl="https://outpost.example.test"
+        getAccessToken={async () => 'tok-bimi'}
+        fetchImpl={fetchMock}
+        style={{ width: 36, height: 36 }}
+        accessibilityLabel="Verified BIMI logo for Acme"
+        fallback={<Text testID="bimi-fallback">AC</Text>}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('bimi-svg-logo')).toBeTruthy();
+    });
+
+    // Must render via react-native-svg (RNSVGSvgView), never React Native <Image>.
+    const serialized = JSON.stringify(view.toJSON());
+    expect(serialized).not.toContain('"type":"Image"');
+    const svgNode = screen.getByTestId('bimi-svg-logo');
+    expect(svgNode.type).toBe('RNSVGSvgView');
+    expect(screen.queryByTestId('bimi-fallback')).toBeNull();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('sanitizes dangerous SVG markup and falls back cleanly on malformed or non-SVG payloads', async () => {
+    expect(sanitizeSvgXml('not svg at all')).toBeNull();
+    expect(sanitizeSvgXml('<html><body>hi</body></html>')).toBeNull();
+    expect(sanitizeSvgXml('<svg><circle cx="1" cy="1"')).toBeNull();
+    const cleaned = sanitizeSvgXml(
+      '<svg width="48" height="48" onload="alert(1)"><script>alert(1)</script><rect width="48" height="48" fill="#000"/></svg>',
+    );
+    expect(cleaned).not.toBeNull();
+    expect(cleaned).not.toContain('<script');
+    expect(cleaned).not.toContain('onload');
+    expect(cleaned).toContain('viewBox="0 0 48 48"');
+
+    const badBytes = new TextEncoder().encode('<svg><unclosed></svg>');
+    const fetchMock = jest.fn(async () => ({
+      ok: true,
+      headers: {
+        get: (name: string) => (name.toLowerCase() === 'content-type' ? 'image/svg+xml' : null),
+      },
+      arrayBuffer: async () => badBytes.buffer,
+    })) as unknown as typeof fetch;
+
+    await render(
+      <AuthorizedImage
+        testID="malformed-bimi-logo"
+        uri="/api/v1/mail/messages/msg_bad_svg/bimi-logo"
+        instanceUrl="https://outpost.example.test"
+        getAccessToken={async () => 'tok-bimi'}
+        fetchImpl={fetchMock}
+        fallback={<Text testID="malformed-fallback">FB</Text>}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(screen.getByTestId('malformed-fallback')).toBeTruthy();
+    });
+    expect(screen.queryByTestId('malformed-bimi-logo')).toBeNull();
+  });
+
+  it('evicts cached Contact photo URLs and triggers mounted AuthorizedImage instances to re-fetch', async () => {
+    const firstBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47]);
+    const updatedBytes = new Uint8Array([0xff, 0xd8, 0xff, 0xe0]);
+    let callCount = 0;
+
+    const fetchMock = jest.fn(async () => {
+      callCount += 1;
+      const bytes = callCount === 1 ? firstBytes : updatedBytes;
+      const mime = callCount === 1 ? 'image/png' : 'image/jpeg';
+      return {
+        ok: true,
+        headers: {
+          get: (name: string) => (name.toLowerCase() === 'content-type' ? mime : null),
+        },
+        arrayBuffer: async () => bytes.buffer,
+      };
+    }) as unknown as typeof fetch;
+
+    await render(
+      <AuthorizedImage
+        testID="evictable-photo"
+        uri="/api/v1/contacts/cnt_99/photo"
+        instanceUrl="https://outpost.example.test"
+        getAccessToken={async () => 'tok-1'}
+        fetchImpl={fetchMock}
+        fallback={<Text testID="evict-fallback">ML</Text>}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('evictable-photo').props.source).toEqual({
+        uri: 'data:image/png;base64,iVBORw==',
+      });
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // Evict by relative path (without requiring instanceUrl) and verify mounted image re-fetches.
+    await act(async () => {
+      evictAuthorizedImageCache('/api/v1/contacts/cnt_99/photo');
+    });
+
+    await waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect(screen.getByTestId('evictable-photo').props.source).toEqual({
+        uri: 'data:image/jpeg;base64,/9j/4A==',
+      });
+    });
+  });
+
+  it('scopes cache eviction per key so evicting Contact A does not re-fetch an unrelated failed avatar', async () => {
+    const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47]);
+    const callsByUrl: Record<string, number> = {};
+
+    const fetchMock = jest.fn(async (url: RequestInfo | URL) => {
+      const key = String(url);
+      callsByUrl[key] = (callsByUrl[key] ?? 0) + 1;
+      if (key.includes('cnt_b')) {
+        return {
+          ok: false,
+          status: 404,
+          headers: { get: () => null },
+          arrayBuffer: async () => new ArrayBuffer(0),
+        };
+      }
+      return {
+        ok: true,
+        headers: {
+          get: (name: string) => (name.toLowerCase() === 'content-type' ? 'image/png' : null),
+        },
+        arrayBuffer: async () => pngBytes.buffer,
+      };
+    }) as unknown as typeof fetch;
+
+    await render(
+      <>
+        <AuthorizedImage
+          testID="photo-a"
+          uri="/api/v1/contacts/cnt_a/photo"
+          instanceUrl="https://outpost.example.test"
+          getAccessToken={async () => 'tok-1'}
+          fetchImpl={fetchMock}
+          fallback={<Text testID="fallback-a">AA</Text>}
+        />
+        <AuthorizedImage
+          testID="photo-b"
+          uri="/api/v1/contacts/cnt_b/photo"
+          instanceUrl="https://outpost.example.test"
+          getAccessToken={async () => 'tok-1'}
+          fetchImpl={fetchMock}
+          fallback={<Text testID="fallback-b">BB</Text>}
+        />
+      </>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('photo-a')).toBeTruthy();
+      expect(screen.getByTestId('fallback-b')).toBeTruthy();
+    });
+    expect(callsByUrl['https://outpost.example.test/api/v1/contacts/cnt_a/photo']).toBe(1);
+    expect(callsByUrl['https://outpost.example.test/api/v1/contacts/cnt_b/photo']).toBe(1);
+
+    await act(async () => {
+      evictAuthorizedImageCache('/api/v1/contacts/cnt_a/photo');
+    });
+
+    await waitFor(() => {
+      expect(callsByUrl['https://outpost.example.test/api/v1/contacts/cnt_a/photo']).toBe(2);
+    });
+    // Contact B was not evicted, so its failed state must not re-fetch.
+    expect(callsByUrl['https://outpost.example.test/api/v1/contacts/cnt_b/photo']).toBe(1);
+  });
+
+  it('renders realistic BIMI SVG Tiny PS with iso-8859-1 XML encoding, defs/linearGradient, title, and xmlns:xlink', async () => {
+    // Include raw ISO-8859-1 copyright byte 0xA9 inside <title> (invalid UTF-8, valid Latin-1).
+    const prefix =
+      '<?xml version="1.0" encoding="iso-8859-1"?>\n' +
+      '<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" ' +
+      'version="1.2" baseProfile="tiny-ps" viewBox="0 0 100 100">' +
+      '<title>Apple ';
+    const suffix =
+      ' Brand Mark</title>' +
+      '<defs><linearGradient id="g1" x1="0" y1="0" x2="1" y2="1">' +
+      '<stop offset="0%" stop-color="#111827"/><stop offset="100%" stop-color="#4b5563"/>' +
+      '</linearGradient></defs>' +
+      '<rect width="100" height="100" rx="20" fill="url(#g1)"/>' +
+      '<path d="M30 65 L50 28 L70 65 Z" fill="#ffffff"/>' +
+      '</svg>';
+
+    const latin1Bytes = new Uint8Array(prefix.length + 1 + suffix.length);
+    for (let i = 0; i < prefix.length; i += 1) {
+      latin1Bytes[i] = prefix.charCodeAt(i);
+    }
+    latin1Bytes[prefix.length] = 0xa9; // © in ISO-8859-1
+    for (let i = 0; i < suffix.length; i += 1) {
+      latin1Bytes[prefix.length + 1 + i] = suffix.charCodeAt(i);
+    }
+
+    const fetchMock = jest.fn(async () => ({
+      ok: true,
+      headers: {
+        get: (name: string) =>
+          name.toLowerCase() === 'content-type' ? 'image/svg+xml; charset=iso-8859-1' : null,
+      },
+      arrayBuffer: async () => latin1Bytes.buffer,
+    })) as unknown as typeof fetch;
+
+    const view = await render(
+      <AuthorizedImage
+        testID="bimi-tiny-ps-logo"
+        uri="/api/v1/mail/messages/msg_apple_bimi/bimi-logo"
+        instanceUrl="https://outpost.example.test"
+        getAccessToken={async () => 'tok-bimi'}
+        fetchImpl={fetchMock}
+        style={{ width: 36, height: 36 }}
+        fallback={<Text testID="bimi-tiny-ps-fallback">AP</Text>}
+      />,
+    );
+
+    await waitFor(() => {
+      const svgNode = screen.getByTestId('bimi-tiny-ps-logo');
+      expect(svgNode.type).toBe('RNSVGSvgView');
+    });
+    expect(screen.queryByTestId('bimi-tiny-ps-fallback')).toBeNull();
+    expect(JSON.stringify(view.toJSON())).not.toContain('"type":"Image"');
   });
 });

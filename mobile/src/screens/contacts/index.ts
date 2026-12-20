@@ -10,7 +10,32 @@ export {
   type ContactEditorSheetProps,
   type CroppedContactPhoto,
   type PhotoManipulatorLike,
+  type PickedContactPhotoAsset,
 } from './ContactEditorSheet';
+export {
+  ContactPhotoCropModal,
+  exportInteractiveContactPhotoCrop,
+  type ContactPhotoCropModalProps,
+} from './ContactPhotoCropModal';
+export {
+  CONTACT_PHOTO_DOUBLE_TAP_SCALE,
+  CONTACT_PHOTO_MAX_OUTPUT_SIZE,
+  CONTACT_PHOTO_MAX_SCALE,
+  CONTACT_PHOTO_MIN_SCALE,
+  clampCropScale,
+  clampCropTranslation,
+  computeBaseCoverSize,
+  computeDoubleTapCropTransform,
+  computeInteractivePhotoCropRect,
+  computePinchCropTransform,
+  normalizePositivePhotoDimension,
+  type CropTransformState,
+  type CropTranslationInput,
+  type DoubleTapCropInput,
+  type InteractivePhotoCropInput,
+  type InteractivePhotoCropRect,
+  type PinchCropInput,
+} from './contact-photo-crop-math';
 export { ContactsBulkBar, type ContactsBulkBarProps } from './ContactsBulkBar';
 export { ContactsDrawerContent, type ContactsDrawerContentProps } from './ContactsDrawerContent';
 export { ContactsListPane, type ContactsListPaneProps } from './ContactsListPane';
