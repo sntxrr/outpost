@@ -16,7 +16,7 @@ import React, {
   useState,
   useSyncExternalStore,
 } from 'react';
-import { Modal, Pressable, StyleSheet, Text, View } from 'react-native';
+import { Pressable, StyleSheet, Text, View } from 'react-native';
 
 import {
   useOptionalCoreRuntime,
@@ -34,15 +34,17 @@ import type {
 import {
   PendingCalendarConfirmPrompt,
   listHeldAttendeeNotifyCalendarItems,
+  listHeldForegroundPromptItems,
 } from '../queue/PendingCalendarConfirmPrompt';
 import { SyncIssuesSheet, listSyncIssueRecords } from '../queue/SyncIssuesSheet';
 import { TASKS_QUERY_KEYS } from '../screens/tasks/query-keys';
 import type { PendingChangeRecord } from '../storage/durable-db';
+import type { DurableNotesStagingStore } from '../storage/durable-notes-staging';
 import type {
   DurableWave2StagingStore,
   TaskDescriptionConflictSnapshot,
 } from '../storage/durable-wave2-staging';
-import { HairlineDivider, MODAL_SUPPORTED_ORIENTATIONS } from '../surfaces';
+import { HairlineDivider } from '../surfaces';
 import { useTheme } from '../theme';
 import { openInAppLink } from './link-router';
 
@@ -79,6 +81,8 @@ export interface OfflineIndicatorProps {
   readonly queueEngine?: PendingChangesEngine | null;
   /** Optional explicit Wave 2 staging store (defaults to `useOptionalMobileRuntime()?.wave2StagingStore`). */
   readonly stagingStore?: DurableWave2StagingStore | null;
+  /** Optional explicit Notes staging store (defaults to `useOptionalMobileRuntime()?.notesStagingStore`). */
+  readonly notesStagingStore?: DurableNotesStagingStore | null;
   /** Optional explicit queue snapshot override (primarily for tests). */
   readonly queueSnapshot?: PendingChangesSnapshot;
   /** Optional explicit foreground app state (defaults to `useOptionalCoreRuntime()?.foregroundLifecycle.state`). */
@@ -215,6 +219,7 @@ export function OfflineIndicator({
   showWhileReconnecting = false,
   queueEngine: explicitQueueEngine,
   stagingStore: explicitStagingStore,
+  notesStagingStore: explicitNotesStagingStore,
   queueSnapshot: explicitQueueSnapshot,
   appState: explicitAppState,
 }: OfflineIndicatorProps) {
@@ -232,6 +237,10 @@ export function OfflineIndicator({
     explicitStagingStore !== undefined
       ? explicitStagingStore
       : (mobileRuntime?.wave2StagingStore ?? null);
+  const notesStagingStore =
+    explicitNotesStagingStore !== undefined
+      ? explicitNotesStagingStore
+      : (mobileRuntime?.notesStagingStore ?? null);
 
   const subscribe = useCallback(
     (listener: () => void) => (queueEngine ? queueEngine.subscribe(listener) : () => undefined),
@@ -277,6 +286,9 @@ export function OfflineIndicator({
     () => listHeldAttendeeNotifyCalendarItems(snapshot),
     [snapshot],
   );
+  // Held changes that pop the reconnect prompt: guest-emailing Calendar edits and
+  // Note deletes that would break an active Share Link.
+  const heldPromptItems = useMemo(() => listHeldForegroundPromptItems(snapshot), [snapshot]);
   const activeSyncingCount =
     snapshot.counts.pending + snapshot.counts.inFlight + snapshot.counts.waitingRetry;
 
@@ -284,7 +296,7 @@ export function OfflineIndicator({
     if (dismissedPromptIds.size === 0) {
       return dismissedPromptIds;
     }
-    const currentIds = new Set(heldCalendarItems.map((item) => item.id));
+    const currentIds = new Set(heldPromptItems.map((item) => item.id));
     const next = new Set<string>();
     for (const id of dismissedPromptIds) {
       if (currentIds.has(id)) {
@@ -292,11 +304,12 @@ export function OfflineIndicator({
       }
     }
     return next;
-  }, [dismissedPromptIds, heldCalendarItems]);
+  }, [dismissedPromptIds, heldPromptItems]);
 
-  const handleReviewHeldCalendarItem = useCallback(
+  /** Hides the reconnect prompt for `record` until the app next returns from background. */
+  const dismissHeldPromptItem = useCallback(
     (record: PendingChangeRecord) => {
-      const currentIds = new Set(heldCalendarItems.map((item) => item.id));
+      const currentIds = new Set(heldPromptItems.map((item) => item.id));
       setDismissedPromptIds((prev) => {
         const next = new Set<string>();
         for (const id of prev) {
@@ -307,9 +320,16 @@ export function OfflineIndicator({
         next.add(record.id);
         return next;
       });
+    },
+    [heldPromptItems],
+  );
+
+  const handleReviewHeldCalendarItem = useCallback(
+    (record: PendingChangeRecord) => {
+      dismissHeldPromptItem(record);
       setSheetOpen(true);
     },
-    [heldCalendarItems],
+    [dismissHeldPromptItem],
   );
 
   const handleOpenDescriptionConflict = useCallback(
@@ -357,7 +377,7 @@ export function OfflineIndicator({
   const hasUnreviewedHeldCalendar =
     isOnline &&
     appState === 'foreground' &&
-    heldCalendarItems.some((item) => !effectiveDismissedPromptIds.has(item.id));
+    heldPromptItems.some((item) => !effectiveDismissedPromptIds.has(item.id));
 
   if (
     !showOfflineBanner &&
@@ -510,62 +530,35 @@ export function OfflineIndicator({
     );
   }
 
-  const activeModalMode: 'sheet' | 'calendar_prompt' | null = sheetOpen
-    ? 'sheet'
-    : hasUnreviewedHeldCalendar
-      ? 'calendar_prompt'
-      : null;
-
-  const handleModalRequestClose = () => {
-    if (activeModalMode === 'sheet') {
-      setSheetOpen(false);
-    } else if (activeModalMode === 'calendar_prompt') {
-      const nextHeld = heldCalendarItems.find(
-        (item) => !effectiveDismissedPromptIds.has(item.id),
-      );
-      if (nextHeld) {
-        handleReviewHeldCalendarItem(nextHeld);
-      }
-    }
-  };
-
+  // Each sheet presents its own `SwipeDismissSheet`. Only one is ever mounted: opening
+  // Sync issues hides the prompt, and a sheet the parent closes unmounts at once, so
+  // iOS never stacks a modal on one that is still closing.
   return (
     <>
       {offlineBanner}
       {syncIssuesBanner}
-      {activeModalMode !== null ? (
-        <Modal
+      <SyncIssuesSheet
+        visible={sheetOpen}
+        onClose={() => setSheetOpen(false)}
+        engine={queueEngine}
+        stagingStore={stagingStore}
+        notesStagingStore={notesStagingStore}
+        snapshot={explicitQueueSnapshot}
+        appState={appState}
+        onOpenDescriptionConflict={handleOpenDescriptionConflict}
+        onTaskDescriptionReloaded={handleTaskDescriptionReloaded}
+      />
+      {!sheetOpen && hasUnreviewedHeldCalendar ? (
+        <PendingCalendarConfirmPrompt
           visible
-          transparent
-          animationType="fade"
-          supportedOrientations={MODAL_SUPPORTED_ORIENTATIONS}
-          onRequestClose={handleModalRequestClose}
-        >
-          {activeModalMode === 'sheet' ? (
-            <SyncIssuesSheet
-              embedded
-              visible
-              onClose={() => setSheetOpen(false)}
-              engine={queueEngine}
-              stagingStore={stagingStore}
-              snapshot={explicitQueueSnapshot}
-              appState={appState}
-              onOpenDescriptionConflict={handleOpenDescriptionConflict}
-              onTaskDescriptionReloaded={handleTaskDescriptionReloaded}
-            />
-          ) : (
-            <PendingCalendarConfirmPrompt
-              embedded
-              visible
-              engine={queueEngine}
-              snapshot={explicitQueueSnapshot}
-              isOnline={isOnline}
-              appState={appState}
-              dismissedIds={effectiveDismissedPromptIds}
-              onReview={handleReviewHeldCalendarItem}
-            />
-          )}
-        </Modal>
+          engine={queueEngine}
+          snapshot={explicitQueueSnapshot}
+          isOnline={isOnline}
+          appState={appState}
+          dismissedIds={effectiveDismissedPromptIds}
+          onReview={handleReviewHeldCalendarItem}
+          onDismissed={dismissHeldPromptItem}
+        />
       ) : null}
     </>
   );
@@ -576,6 +569,7 @@ export interface CreateOfflineIndicatorRendererOptions {
   readonly showWhileReconnecting?: boolean;
   readonly queueEngine?: PendingChangesEngine | null;
   readonly stagingStore?: DurableWave2StagingStore | null;
+  readonly notesStagingStore?: DurableNotesStagingStore | null;
   readonly queueSnapshot?: PendingChangesSnapshot;
 }
 
@@ -608,6 +602,7 @@ export function createOfflineIndicatorRenderer(
         showWhileReconnecting={showWhileReconnecting}
         queueEngine={options.queueEngine}
         stagingStore={options.stagingStore}
+        notesStagingStore={options.notesStagingStore}
         queueSnapshot={options.queueSnapshot}
       />
     );

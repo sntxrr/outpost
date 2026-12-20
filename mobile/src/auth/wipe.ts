@@ -374,6 +374,13 @@ export interface RegisterDeviceWipeParticipantsOptions {
   readonly unregisterBackgroundTasks?: () => void | Promise<void>;
   /** Cancels all scheduled & presented local notifications (e.g. ~2h waiting-mail reminders) on sign-out/wipe. */
   readonly cancelPendingNotifications?: () => void | Promise<void>;
+  /**
+   * Extra folders that hold a copy of the User's file bytes outside the Outpost storage
+   * namespaces, such as the native transfer module's background upload/download staging
+   * (iOS background `URLSession`, Android WorkManager). Each is removed completely on
+   * sign-out and revocation. Native transfers themselves are cancelled by `stopEngines`.
+   */
+  readonly getTransferStagingDirs?: () => readonly string[] | Promise<readonly string[]>;
   readonly appearanceCacheStore?: PreFirstPaintAppearanceStore | null;
   readonly sessionMetadataStore?: SessionMetadataStore | null;
   readonly userPhotoCacheStore?: UserPhotoCacheStore | null;
@@ -384,8 +391,11 @@ export interface RegisterDeviceWipeParticipantsOptions {
 /**
  * Registers all four ordered terminal-wipe stages on `TerminalWipeCoordinator`:
  * 1. `credentials`: stop live sync/queue engines, clear Keychain/Keystore & shared sign-in marker.
- * 2. `storage`: dispose query persistence, wipe active `MobileStorage` scope, AND wipe all
- *    remaining Outpost storage namespaces (both SQLite DBs, both file tiers, hand-off folder).
+ * 2. `storage`: dispose query persistence, remove the file tiers that hold the User's bytes
+ *    (`automatic-cache/`, `available-offline/`, `pending-uploads/`, `tus-staging/`, plus any
+ *    native transfer staging from `getTransferStagingDirs`), wipe the active `MobileStorage`
+ *    scope, AND wipe all remaining Outpost storage namespaces (both SQLite DBs, both file
+ *    tiers, hand-off folder).
  * 3. `cache`: cancel & clear in-memory `QueryClient`, delete pre-first-paint appearance cache
  *    and cached session metadata.
  * 4. `cleanup`: reset UI theme and notify sign-in transition callback.
@@ -407,6 +417,7 @@ export function registerDeviceWipeParticipants(
     stopEngines,
     unregisterBackgroundTasks,
     cancelPendingNotifications,
+    getTransferStagingDirs,
     appearanceCacheStore,
     sessionMetadataStore,
     userPhotoCacheStore,
@@ -467,8 +478,38 @@ export function registerDeviceWipeParticipants(
       const storage = getActiveStorage?.();
       clearActiveStorageRef?.();
       if (storage) {
+        // The file tiers that hold the User's bytes go first and one by one, so a
+        // failure deleting one (or the DB files) never leaves the others behind.
+        for (const dir of [
+          storage.layout.automaticCacheDir,
+          storage.layout.availableOfflineDir,
+          storage.layout.pendingUploadsDir,
+          storage.layout.tusStagingDir,
+        ]) {
+          try {
+            await filesystem.remove(dir);
+          } catch (error) {
+            errors.push(error);
+          }
+        }
         try {
           await storage.wipeScope();
+        } catch (error) {
+          errors.push(error);
+        }
+      }
+
+      if (getTransferStagingDirs) {
+        try {
+          for (const dir of await getTransferStagingDirs()) {
+            if (dir.trim()) {
+              try {
+                await filesystem.remove(dir);
+              } catch (error) {
+                errors.push(error);
+              }
+            }
+          }
         } catch (error) {
           errors.push(error);
         }

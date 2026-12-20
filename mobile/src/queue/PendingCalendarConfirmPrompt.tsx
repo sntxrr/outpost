@@ -1,5 +1,5 @@
 import { QueryClientContext } from '@tanstack/react-query';
-import { CalendarClock, Mail, ShieldAlert, Trash2, X } from 'lucide-react-native';
+import { CalendarClock, Link2Off, Mail, ShieldAlert, Trash2, X } from 'lucide-react-native';
 import React, {
   useCallback,
   useContext,
@@ -8,17 +8,7 @@ import React, {
   useState,
   useSyncExternalStore,
 } from 'react';
-import {
-  ActivityIndicator,
-  Modal,
-  Pressable,
-  ScrollView,
-  StyleSheet,
-  Text,
-  View,
-  type ViewStyle,
-} from 'react-native';
-import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { ActivityIndicator, Pressable, StyleSheet, Text, View } from 'react-native';
 
 import {
   useOptionalCoreRuntime,
@@ -26,14 +16,8 @@ import {
   type ForegroundAppState,
 } from '../core';
 import type { PendingChangeRecord } from '../storage/durable-db';
-import { MODAL_SUPPORTED_ORIENTATIONS, shadowTokenToStyle } from '../surfaces';
-import {
-  chromeMetrics as designChromeMetrics,
-  useTheme,
-  type PaletteColors,
-  type PaletteShadows,
-  type SurfaceStyle,
-} from '../theme';
+import { SwipeDismissSheet, SwipeDismissSheetScrollView } from '../surfaces';
+import { chromeMetrics as designChromeMetrics, useTheme } from '../theme';
 import {
   CALENDAR_PENDING_ACTIONS,
   CALENDAR_QUEUE_ERROR_CODES,
@@ -41,6 +25,7 @@ import {
   confirmSaveWithoutNotifyingAttendees,
 } from './calendar-replay-rules';
 import type { PendingChangesEngine } from './engine';
+import { confirmNoteDeleteRevokesShares, isHeldNoteDeleteShareItem } from './notes-replay-rules';
 import type { PendingChangesSnapshot } from './types';
 
 const ATTENDEE_NOTIFY_ACTIONS: ReadonlySet<string> = new Set([
@@ -98,6 +83,37 @@ export function listHeldAttendeeNotifyCalendarItems(
   return snapshot.items.filter(isHeldAttendeeNotifyCalendarItem);
 }
 
+/**
+ * Held changes that need a foreground decision as soon as the app is online: Calendar
+ * edits that would email external guests, and Note deletes that would break an active
+ * Share Link.
+ */
+export function isHeldForegroundPromptItem(record: PendingChangeRecord): boolean {
+  return isHeldAttendeeNotifyCalendarItem(record) || isHeldNoteDeleteShareItem(record);
+}
+
+export function listHeldForegroundPromptItems(
+  snapshot: PendingChangesSnapshot,
+): PendingChangeRecord[] {
+  return snapshot.items.filter(isHeldForegroundPromptItem);
+}
+
+function heldShareCount(record: PendingChangeRecord): number {
+  const payload = record.payload as Record<string, unknown> | null | undefined;
+  const observed = payload?.observedActiveShareCount;
+  return typeof observed === 'number' && observed > 0 ? observed : 1;
+}
+
+function resolveNoteItemTitle(record: PendingChangeRecord): string {
+  const label = record.displayLabel?.trim();
+  if (label) {
+    return label;
+  }
+  const payload = record.payload as Record<string, unknown> | null | undefined;
+  const title = typeof payload?.title === 'string' ? payload.title.trim() : '';
+  return title || 'Note';
+}
+
 function describeCalendarHeldAction(record: PendingChangeRecord): string {
   switch (record.action) {
     case CALENDAR_PENDING_ACTIONS.EVENT_CREATE:
@@ -127,38 +143,6 @@ function resolveCalendarItemTitle(record: PendingChangeRecord): string {
   return 'Calendar event';
 }
 
-function resolveTabletDialogSurfaceStyle(
-  surface: SurfaceStyle,
-  colors: PaletteColors,
-  shadows: PaletteShadows,
-  radii: { readonly none: number; readonly sheet: number; readonly lg: number },
-): ViewStyle {
-  if (surface === 'inset') {
-    return {
-      ...shadowTokenToStyle(shadows.shadowOverlay),
-      backgroundColor: colors.bgSubtle,
-      borderRadius: radii.lg,
-      borderWidth: 1,
-      borderColor: colors.borderHairline,
-    };
-  }
-  if (surface === 'hybrid') {
-    return {
-      ...shadowTokenToStyle(shadows.shadowOverlay),
-      backgroundColor: colors.bgCanvas,
-      borderRadius: radii.sheet,
-      borderWidth: 1,
-      borderColor: colors.borderHairline,
-    };
-  }
-  return {
-    backgroundColor: colors.bgCanvas,
-    borderRadius: radii.none,
-    borderWidth: 1,
-    borderColor: colors.borderStrong,
-  };
-}
-
 export interface PendingCalendarConfirmPromptProps {
   /** Live `PendingChangesEngine` (defaults to `useOptionalMobileRuntime()?.queueEngine`). */
   readonly engine?: PendingChangesEngine | null;
@@ -174,18 +158,19 @@ export interface PendingCalendarConfirmPromptProps {
   readonly dismissedIds?: ReadonlySet<string>;
   /** Called when the user taps **Review** (typically opens `SyncIssuesSheet`). */
   readonly onReview?: (record: PendingChangeRecord) => void;
+  /**
+   * Called when the user swipes the prompt away (or taps the backdrop / Android Back).
+   * The held change stays in Sync issues. Defaults to `onReview`.
+   */
+  readonly onDismissed?: (record: PendingChangeRecord) => void;
   /** Optional callback fired after **Send updates** succeeds. */
   readonly onConfirmed?: (record: PendingChangeRecord) => void;
   /** Optional callback fired after **Save without emailing** succeeds (local calendars only). */
   readonly onSavedWithoutEmail?: (record: PendingChangeRecord) => void;
-  /** Optional callback fired after **Discard** cancels the queued change. */
+  /** Optional callback fired after **Discard** / **Keep note** cancels the queued change. */
   readonly onDiscarded?: (record: PendingChangeRecord) => void;
-  /**
-   * When `true`, renders the backdrop + prompt content without its own `<Modal>`
-   * wrapper so a parent host (`OfflineIndicator`) can swap between this prompt
-   * and `SyncIssuesSheet` inside one shared `<Modal>` cleanly on iOS.
-   */
-  readonly embedded?: boolean;
+  /** Optional callback fired after **Delete anyway** releases a held Note delete. */
+  readonly onDeleteConfirmed?: (record: PendingChangeRecord) => void;
   readonly testID?: string;
 }
 
@@ -198,6 +183,10 @@ export interface PendingCalendarConfirmPromptProps {
  * **"Send updated invitations?"** with explicit **Send updates**, **Review**,
  * **Discard** (cancelling cleanly without emailing), and — strictly for local
  * non-synced calendars — **Save without emailing**.
+ *
+ * The same prompt asks **"Delete shared note?"** for an offline Note delete that
+ * reconnect found would break an active Share Link: **Delete anyway**, **Keep note**
+ * (cancels the delete), or **Review**. Presented on the shared `SwipeDismissSheet`.
  */
 export function PendingCalendarConfirmPrompt({
   engine: explicitEngine,
@@ -207,18 +196,18 @@ export function PendingCalendarConfirmPrompt({
   visible = true,
   dismissedIds,
   onReview,
+  onDismissed,
   onConfirmed,
   onSavedWithoutEmail,
   onDiscarded,
-  embedded = false,
+  onDeleteConfirmed,
   testID = 'pending-calendar-confirm-prompt',
 }: PendingCalendarConfirmPromptProps) {
   const coreRuntime = useOptionalCoreRuntime();
   const mobileRuntime = useOptionalMobileRuntime();
   const queryClient = useContext(QueryClientContext);
-  const insets = useSafeAreaInsets();
   const { theme, surface, isPhone } = useTheme();
-  const { colors, shadows, spacing, radii, typography } = theme;
+  const { colors, spacing, radii, typography } = theme;
 
   const engine =
     explicitEngine !== undefined ? explicitEngine : (mobileRuntime?.queueEngine ?? null);
@@ -242,13 +231,13 @@ export function PendingCalendarConfirmPrompt({
     explicitAppState ?? coreRuntime?.foregroundLifecycle.state ?? 'foreground';
 
   const [busyAction, setBusyAction] = useState<
-    null | 'send' | 'save_silent' | 'discard'
+    null | 'send' | 'save_silent' | 'discard' | 'delete_anyway'
   >(null);
   const busyRef = useRef(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
   const heldItems = useMemo(() => {
-    const allHeld = listHeldAttendeeNotifyCalendarItems(snapshot);
+    const allHeld = listHeldForegroundPromptItems(snapshot);
     if (!dismissedIds || dismissedIds.size === 0) {
       return allHeld;
     }
@@ -319,7 +308,9 @@ export function PendingCalendarConfirmPrompt({
     setErrorMessage(null);
     try {
       await engine.discardItem(activeItem.id);
-      void queryClient?.invalidateQueries({ queryKey: ['calendar'] });
+      void queryClient?.invalidateQueries({
+        queryKey: activeItem.entityType === 'note' ? ['notes'] : ['calendar'],
+      });
       onDiscarded?.(activeItem);
     } catch (error) {
       setErrorMessage(
@@ -331,6 +322,25 @@ export function PendingCalendarConfirmPrompt({
     }
   }, [activeItem, engine, onDiscarded, queryClient]);
 
+  const handleDeleteAnyway = useCallback(async () => {
+    if (!activeItem || !engine || busyRef.current) {
+      return;
+    }
+    busyRef.current = true;
+    setBusyAction('delete_anyway');
+    setErrorMessage(null);
+    try {
+      await confirmNoteDeleteRevokesShares(engine, activeItem.id);
+      void queryClient?.invalidateQueries({ queryKey: ['notes'] });
+      onDeleteConfirmed?.(activeItem);
+    } catch (error) {
+      setErrorMessage(error instanceof Error ? error.message : 'Unable to delete this note.');
+    } finally {
+      busyRef.current = false;
+      setBusyAction(null);
+    }
+  }, [activeItem, engine, onDeleteConfirmed, queryClient]);
+
   const handleReview = useCallback(() => {
     if (!activeItem || busyRef.current) {
       return;
@@ -339,15 +349,197 @@ export function PendingCalendarConfirmPrompt({
     onReview?.(activeItem);
   }, [activeItem, onReview]);
 
+  const handleSheetDismiss = useCallback(() => {
+    if (!activeItem) {
+      return;
+    }
+    setErrorMessage(null);
+    (onDismissed ?? onReview)?.(activeItem);
+  }, [activeItem, onDismissed, onReview]);
+
   if (!shouldShow || !activeItem) {
     return null;
+  }
+
+  const isNoteDelete = isHeldNoteDeleteShareItem(activeItem);
+  const buttonRadius = !isPhone && surface === 'flat' ? radii.none : radii.sm;
+  const sheetTestID = isPhone ? 'calendar-confirm-phone-sheet' : 'calendar-confirm-dialog';
+  const sheetStyle = !isPhone && surface === 'inset' ? { backgroundColor: colors.bgSubtle } : undefined;
+
+  if (isNoteDelete) {
+    const shareCount = heldShareCount(activeItem);
+    const noteTitle = resolveNoteItemTitle(activeItem);
+    const noteDeleteCount = heldItems.filter(isHeldNoteDeleteShareItem).length;
+    return (
+      <SwipeDismissSheet
+        visible
+        onDismiss={handleSheetDismiss}
+        testID={testID}
+        sheetTestID={sheetTestID}
+        backdropAccessibilityLabel="Decide later"
+        tabletMaxWidth={480}
+        maxHeightRatio={0.85}
+        avoidKeyboard={false}
+        sheetStyle={sheetStyle}
+      >
+        <SwipeDismissSheetScrollView
+          bounces={false}
+          contentContainerStyle={{
+            paddingHorizontal: isPhone ? spacing.md : spacing.xl,
+            paddingTop: isPhone ? spacing.xs : spacing.lg,
+            paddingBottom: isPhone ? spacing.sm : spacing.md,
+            gap: spacing.md,
+          }}
+        >
+          <View style={styles.headerCopy}>
+            <Text accessibilityRole="header" style={[typography.heading, { color: colors.textPrimary }]}>
+              Delete shared note?
+            </Text>
+            <Text style={[typography.secondary, { color: colors.textSecondary }]}>
+              {`You deleted this note while offline. It has ${
+                shareCount === 1 ? 'an active Share Link' : `${shareCount} active Share Links`
+              }, so deleting it now stops ${shareCount === 1 ? 'that link' : 'those links'} from working.`}
+            </Text>
+          </View>
+
+          <View
+            testID="note-delete-confirm-item-summary"
+            style={[
+              styles.summaryBlock,
+              {
+                backgroundColor: !isPhone && surface === 'inset' ? colors.bgElevated : colors.bgSubtle,
+                borderRadius: !isPhone && surface === 'inset' ? radii.md : buttonRadius,
+                borderWidth: 1,
+                borderColor: colors.borderHairline,
+                paddingHorizontal: spacing.md,
+                paddingVertical: spacing.sm,
+              },
+            ]}
+          >
+            <View style={styles.summaryTitleRow}>
+              <Link2Off size={16} color={colors.statusWarn} strokeWidth={2} />
+              <Text
+                numberOfLines={2}
+                style={[typography.bodyMedium, styles.summaryTitle, { color: colors.textPrimary }]}
+              >
+                {noteTitle}
+              </Text>
+            </View>
+            {noteDeleteCount > 1 ? (
+              <Text style={[typography.caption, { color: colors.textSecondary }]}>
+                {`1 of ${noteDeleteCount} held note deletes`}
+              </Text>
+            ) : null}
+          </View>
+
+          {errorMessage ? (
+            <View
+              testID="calendar-confirm-error"
+              accessibilityRole="alert"
+              style={[
+                styles.errorBox,
+                {
+                  borderRadius: buttonRadius,
+                  borderColor: colors.statusErr,
+                  backgroundColor: colors.bgSubtle,
+                  padding: spacing.sm,
+                },
+              ]}
+            >
+              <Text style={[typography.caption, { color: colors.statusErr }]}>{errorMessage}</Text>
+            </View>
+          ) : null}
+
+          <View style={[styles.actionsStack, { gap: spacing.sm }]}>
+            <Pressable
+              testID="note-delete-confirm-delete-anyway"
+              onPress={() => {
+                void handleDeleteAnyway();
+              }}
+              disabled={isBusy(busyAction) || !engine}
+              accessibilityRole="button"
+              accessibilityLabel="Delete anyway"
+              accessibilityState={{ disabled: isBusy(busyAction) || !engine, busy: busyAction === 'delete_anyway' }}
+              style={({ pressed }) => [
+                styles.actionButton,
+                {
+                  borderRadius: buttonRadius,
+                  backgroundColor: pressed ? colors.bgHover : colors.statusErr,
+                  opacity: isBusy(busyAction) || !engine ? 0.6 : 1,
+                },
+              ]}
+            >
+              {busyAction === 'delete_anyway' ? (
+                <ActivityIndicator size="small" color={colors.accentFg} />
+              ) : (
+                <Trash2 size={16} color={colors.accentFg} strokeWidth={2} />
+              )}
+              <Text style={[typography.bodyMedium, styles.primaryButtonText, { color: colors.accentFg }]}>
+                Delete anyway
+              </Text>
+            </Pressable>
+            <View style={[styles.secondaryRow, { gap: spacing.sm }]}>
+              <Pressable
+                testID="note-delete-confirm-keep-note"
+                onPress={() => {
+                  void handleDiscard();
+                }}
+                disabled={isBusy(busyAction) || !engine}
+                accessibilityRole="button"
+                accessibilityLabel="Keep note"
+                accessibilityState={{ disabled: isBusy(busyAction) || !engine, busy: busyAction === 'discard' }}
+                style={({ pressed }) => [
+                  styles.actionButton,
+                  styles.secondaryButton,
+                  styles.flexButton,
+                  {
+                    borderRadius: buttonRadius,
+                    borderColor: colors.borderHairline,
+                    backgroundColor: pressed ? colors.bgHover : colors.bgCanvas,
+                    opacity: isBusy(busyAction) || !engine ? 0.6 : 1,
+                  },
+                ]}
+              >
+                {busyAction === 'discard' ? (
+                  <ActivityIndicator size="small" color={colors.textPrimary} />
+                ) : null}
+                <Text style={[typography.bodyMedium, { color: colors.textPrimary }]}>Keep note</Text>
+              </Pressable>
+              {onReview ? (
+                <Pressable
+                  testID="calendar-confirm-review"
+                  onPress={handleReview}
+                  disabled={isBusy(busyAction)}
+                  accessibilityRole="button"
+                  accessibilityLabel="Review"
+                  style={({ pressed }) => [
+                    styles.actionButton,
+                    styles.secondaryButton,
+                    styles.flexButton,
+                    {
+                      borderRadius: buttonRadius,
+                      borderColor: colors.borderHairline,
+                      backgroundColor: pressed ? colors.bgHover : colors.bgCanvas,
+                      opacity: isBusy(busyAction) ? 0.6 : 1,
+                    },
+                  ]}
+                >
+                  <Text style={[typography.bodyMedium, { color: colors.accentText }]}>Review</Text>
+                </Pressable>
+              ) : null}
+            </View>
+          </View>
+        </SwipeDismissSheetScrollView>
+      </SwipeDismissSheet>
+    );
   }
 
   const isSynced = isSyncedCalendarPendingItem(activeItem);
   const itemTitle = resolveCalendarItemTitle(activeItem);
   const actionSubtitle = describeCalendarHeldAction(activeItem);
-  const isBusy = busyAction !== null;
+  const isBusyNow = isBusy(busyAction);
   const isInsetTabletCard = !isPhone && surface === 'inset';
+  const calendarHeldCount = heldItems.filter(isHeldAttendeeNotifyCalendarItem).length;
 
   const summaryBlock = (
     <View
@@ -384,7 +576,7 @@ export function PendingCalendarConfirmPrompt({
       </View>
       <Text style={[typography.caption, { color: colors.textSecondary }]}>
         {actionSubtitle}
-        {heldItems.length > 1 ? ` · 1 of ${heldItems.length} held calendar updates` : ''}
+        {calendarHeldCount > 1 ? ` · 1 of ${calendarHeldCount} held calendar updates` : ''}
       </Text>
       {isSynced ? (
         <View style={[styles.syncedNoticeRow, { marginTop: spacing.xs }]}>
@@ -398,13 +590,13 @@ export function PendingCalendarConfirmPrompt({
   );
 
   const promptContent = (
-    <ScrollView
+    <SwipeDismissSheetScrollView
       bounces={false}
       keyboardShouldPersistTaps="handled"
       contentContainerStyle={{
         paddingHorizontal: isPhone ? spacing.md : spacing.xl,
-        paddingTop: isPhone ? spacing.md : spacing.xl,
-        paddingBottom: isPhone ? Math.max(insets.bottom, spacing.md) : spacing.xl,
+        paddingTop: isPhone ? spacing.xs : spacing.lg,
+        paddingBottom: isPhone ? spacing.sm : spacing.md,
         gap: spacing.md,
       }}
     >
@@ -424,7 +616,7 @@ export function PendingCalendarConfirmPrompt({
           <Pressable
             testID="calendar-confirm-close"
             onPress={handleReview}
-            disabled={isBusy}
+            disabled={isBusyNow}
             accessibilityRole="button"
             accessibilityLabel="Review in Sync issues"
             hitSlop={8}
@@ -467,16 +659,16 @@ export function PendingCalendarConfirmPrompt({
           onPress={() => {
             void handleSendUpdates();
           }}
-          disabled={isBusy || !engine}
+          disabled={isBusyNow || !engine}
           accessibilityRole="button"
           accessibilityLabel="Send updates"
-          accessibilityState={{ disabled: isBusy || !engine, busy: busyAction === 'send' }}
+          accessibilityState={{ disabled: isBusyNow || !engine, busy: busyAction === 'send' }}
           style={({ pressed }) => [
             styles.actionButton,
             {
               borderRadius: !isPhone && surface === 'flat' ? radii.none : radii.sm,
               backgroundColor: pressed ? colors.accentHover : colors.accent,
-              opacity: isBusy || !engine ? 0.6 : 1,
+              opacity: isBusyNow || !engine ? 0.6 : 1,
             },
           ]}
         >
@@ -496,11 +688,11 @@ export function PendingCalendarConfirmPrompt({
             onPress={() => {
               void handleSaveWithoutEmailing();
             }}
-            disabled={isBusy || !engine}
+            disabled={isBusyNow || !engine}
             accessibilityRole="button"
             accessibilityLabel="Save without emailing"
             accessibilityState={{
-              disabled: isBusy || !engine,
+              disabled: isBusyNow || !engine,
               busy: busyAction === 'save_silent',
             }}
             style={({ pressed }) => [
@@ -510,7 +702,7 @@ export function PendingCalendarConfirmPrompt({
                 borderRadius: !isPhone && surface === 'flat' ? radii.none : radii.sm,
                 borderColor: colors.borderHairline,
                 backgroundColor: pressed ? colors.bgHover : colors.bgElevated,
-                opacity: isBusy || !engine ? 0.6 : 1,
+                opacity: isBusyNow || !engine ? 0.6 : 1,
               },
             ]}
           >
@@ -527,10 +719,10 @@ export function PendingCalendarConfirmPrompt({
           <Pressable
             testID="calendar-confirm-review"
             onPress={handleReview}
-            disabled={isBusy}
+            disabled={isBusyNow}
             accessibilityRole="button"
             accessibilityLabel="Review"
-            accessibilityState={{ disabled: isBusy }}
+            accessibilityState={{ disabled: isBusyNow }}
             style={({ pressed }) => [
               styles.actionButton,
               styles.secondaryButton,
@@ -539,7 +731,7 @@ export function PendingCalendarConfirmPrompt({
                 borderRadius: !isPhone && surface === 'flat' ? radii.none : radii.sm,
                 borderColor: colors.borderHairline,
                 backgroundColor: pressed ? colors.bgHover : colors.bgCanvas,
-                opacity: isBusy ? 0.6 : 1,
+                opacity: isBusyNow ? 0.6 : 1,
               },
             ]}
           >
@@ -551,10 +743,10 @@ export function PendingCalendarConfirmPrompt({
             onPress={() => {
               void handleDiscard();
             }}
-            disabled={isBusy || !engine}
+            disabled={isBusyNow || !engine}
             accessibilityRole="button"
             accessibilityLabel="Discard"
-            accessibilityState={{ disabled: isBusy || !engine, busy: busyAction === 'discard' }}
+            accessibilityState={{ disabled: isBusyNow || !engine, busy: busyAction === 'discard' }}
             style={({ pressed }) => [
               styles.actionButton,
               styles.secondaryButton,
@@ -563,7 +755,7 @@ export function PendingCalendarConfirmPrompt({
                 borderRadius: !isPhone && surface === 'flat' ? radii.none : radii.sm,
                 borderColor: colors.borderHairline,
                 backgroundColor: pressed ? colors.bgHover : colors.bgCanvas,
-                opacity: isBusy || !engine ? 0.6 : 1,
+                opacity: isBusyNow || !engine ? 0.6 : 1,
               },
             ]}
           >
@@ -576,136 +768,31 @@ export function PendingCalendarConfirmPrompt({
           </Pressable>
         </View>
       </View>
-    </ScrollView>
+    </SwipeDismissSheetScrollView>
   );
-
-  if (isPhone) {
-    const phoneNode = (
-      <View
-        testID={testID}
-        accessibilityViewIsModal
-        style={styles.phoneBackdropWrap}
-      >
-        <Pressable
-          testID="calendar-confirm-backdrop"
-          onPress={handleReview}
-          accessibilityRole="button"
-          accessibilityLabel="Review in Sync issues"
-          style={[StyleSheet.absoluteFill, { backgroundColor: colors.overlayScrim }]}
-        />
-        <View
-          testID="calendar-confirm-phone-sheet"
-          style={[
-            styles.phoneSheet,
-            {
-              backgroundColor: colors.bgCanvas,
-              borderTopColor: colors.borderHairline,
-              borderTopLeftRadius: radii.xl,
-              borderTopRightRadius: radii.xl,
-              borderBottomLeftRadius: 0,
-              borderBottomRightRadius: 0,
-              paddingLeft: insets.left,
-              paddingRight: insets.right,
-              marginTop: insets.top + spacing.xl,
-            },
-          ]}
-        >
-          {promptContent}
-        </View>
-      </View>
-    );
-
-    if (embedded) {
-      return phoneNode;
-    }
-    return (
-      <Modal
-        visible
-        transparent
-        animationType="fade"
-        supportedOrientations={MODAL_SUPPORTED_ORIENTATIONS}
-        onRequestClose={handleReview}
-      >
-        {phoneNode}
-      </Modal>
-    );
-  }
-
-  const tabletSurfaceStyle = resolveTabletDialogSurfaceStyle(
-    surface,
-    colors,
-    shadows,
-    radii,
-  );
-
-  const tabletNode = (
-    <View
-      testID={testID}
-      accessibilityViewIsModal
-      style={[
-        styles.tabletBackdropWrap,
-        {
-          paddingTop: Math.max(insets.top, spacing.lg),
-          paddingBottom: Math.max(insets.bottom, spacing.lg),
-          paddingLeft: Math.max(insets.left, spacing.lg),
-          paddingRight: Math.max(insets.right, spacing.lg),
-        },
-      ]}
-    >
-      <Pressable
-        testID="calendar-confirm-backdrop"
-        onPress={handleReview}
-        accessibilityRole="button"
-        accessibilityLabel="Review in Sync issues"
-        style={[StyleSheet.absoluteFill, { backgroundColor: colors.overlayScrim }]}
-      />
-      <View
-        testID="calendar-confirm-dialog"
-        style={[styles.tabletDialog, tabletSurfaceStyle]}
-      >
-        {promptContent}
-      </View>
-    </View>
-  );
-
-  if (embedded) {
-    return tabletNode;
-  }
 
   return (
-    <Modal
+    <SwipeDismissSheet
       visible
-      transparent
-      animationType="fade"
-      supportedOrientations={MODAL_SUPPORTED_ORIENTATIONS}
-      onRequestClose={handleReview}
+      onDismiss={handleSheetDismiss}
+      testID={testID}
+      sheetTestID={sheetTestID}
+      backdropAccessibilityLabel="Decide later"
+      tabletMaxWidth={480}
+      maxHeightRatio={0.85}
+      avoidKeyboard={false}
+      sheetStyle={sheetStyle}
     >
-      {tabletNode}
-    </Modal>
+      {promptContent}
+    </SwipeDismissSheet>
   );
 }
 
+function isBusy(action: string | null): boolean {
+  return action !== null;
+}
+
 const styles = StyleSheet.create({
-  phoneBackdropWrap: {
-    flex: 1,
-    justifyContent: 'flex-end',
-  },
-  phoneSheet: {
-    width: '100%',
-    borderTopWidth: 1,
-    maxHeight: '85%',
-  },
-  tabletBackdropWrap: {
-    flex: 1,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  tabletDialog: {
-    width: '100%',
-    maxWidth: 480,
-    maxHeight: '85%',
-    overflow: 'hidden',
-  },
   headerRow: {
     flexDirection: 'row',
     alignItems: 'flex-start',

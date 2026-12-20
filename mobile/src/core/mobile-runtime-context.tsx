@@ -12,6 +12,7 @@ import type {
 } from '../queue';
 import type {
   DurableMailStagingStore,
+  DurableNotesStagingStore,
   DurableWave2StagingStore,
   MobileStorage,
 } from '../storage';
@@ -36,6 +37,7 @@ export interface MobileRuntimeContextValue {
   readonly storage: MobileStorage | null;
   readonly mailStagingStore?: DurableMailStagingStore | null;
   readonly wave2StagingStore?: DurableWave2StagingStore | null;
+  readonly notesStagingStore?: DurableNotesStagingStore | null;
   readonly syncEngine: MobileSyncEngine | null;
   readonly queueEngine: PendingChangesEngine | null;
   readonly queueRegistry: PendingChangesRegistry | null;
