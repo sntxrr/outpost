@@ -27,6 +27,7 @@ import {
   Text,
   TextInput,
   View,
+  type ModalProps,
 } from 'react-native';
 import { KeyboardAvoidingView } from 'react-native-keyboard-controller';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -56,6 +57,14 @@ import {
   type TaskColumnResource,
   type TaskResource,
 } from './types';
+
+const MODAL_SUPPORTED_ORIENTATIONS: NonNullable<ModalProps['supportedOrientations']> = [
+  'portrait',
+  'portrait-upside-down',
+  'landscape',
+  'landscape-left',
+  'landscape-right',
+];
 
 export interface TasksQuickAddKnownLink {
   readonly kind: TaskLinkKind;
@@ -636,6 +645,7 @@ export const TasksQuickAddSheet = memo(function TasksQuickAddSheet({
       visible={visible}
       transparent
       animationType="fade"
+      supportedOrientations={MODAL_SUPPORTED_ORIENTATIONS}
       onRequestClose={onClose}
     >
       <KeyboardAvoidingView behavior="padding" style={styles.keyboardRoot}>

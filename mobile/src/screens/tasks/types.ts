@@ -31,6 +31,12 @@ export type CompleteTaskResource = components['schemas']['CompleteTaskResource']
 export type BulkTasksResultResource = components['schemas']['BulkTasksResult'];
 export type ArchiveDoneResultResource = components['schemas']['ArchiveDoneResult'];
 export type TaskWaitingOnResource = components['schemas']['TaskWaitingOnResource'];
+export type TaskLinkResource = components['schemas']['TaskLinkResource'];
+export type TaskFollowResource = components['schemas']['TaskFollow'];
+export type TaskRecurrenceResource = components['schemas']['TaskRecurrence'];
+export type TaskReminderResource = components['schemas']['TaskReminder'];
+export type TaskReminderInputResource = components['schemas']['TaskReminderInput'];
+export type ResolveTaskLinkResultResource = components['schemas']['ResolveTaskLinkResult'];
 export type TaskPriority = TaskResource['priority'];
 export type BulkTaskAction = 'move' | 'priority' | 'due_date' | 'tag' | 'archive' | 'delete';
 
@@ -1221,4 +1227,267 @@ export function optimisticallyMoveTaskInList(
     return [updated, ...remaining];
   }
   return [...remaining, updated];
+}
+
+/* -------------------------------------------------------------------------- */
+/* #1124 Task Detail Helpers: Follow, Reminders, Recurrence History & Cycles  */
+/* -------------------------------------------------------------------------- */
+
+export const FOLLOW_DIALOG_LEAD_OPTIONS: readonly {
+  readonly days: number;
+  readonly label: string;
+}[] = [
+  { days: 0, label: 'On the day' },
+  { days: 1, label: '1 day before' },
+  { days: 3, label: '3 days before' },
+  { days: 7, label: '1 week before' },
+  { days: 14, label: '2 weeks before' },
+];
+
+export function formatFollowLead(days?: number): string {
+  if (!days || days <= 0) return 'On the day';
+  if (days === 1) return '1 day before';
+  if (days === 3) return '3 days before';
+  if (days === 7) return '1 week before';
+  if (days === 14) return '2 weeks before';
+  return `${days} days before`;
+}
+
+export function formatFollowSummary(follow: TaskFollowResource): string {
+  const target =
+    follow.target_title?.trim() || (follow.kind === 'birthday' ? 'birthday' : 'event');
+  return `With ${target} · ${formatFollowLead(follow.show_days_before)}`;
+}
+
+export function followDetachPrompt(follow: TaskFollowResource): string {
+  return follow.kind === 'birthday'
+    ? 'Stop following the birthday and set your own date?'
+    : 'Stop following the event and set your own date?';
+}
+
+export function eventDeletedBannerText(task: Pick<TaskResource, 'links'>): string {
+  const links = task.links ?? [];
+  const hasEventLink = links.some((link) => link.kind === 'event');
+  const hasContactLink = links.some((link) => link.kind === 'contact');
+  if (hasContactLink && !hasEventLink) {
+    return 'Its birthday was deleted';
+  }
+  return 'Its event was deleted';
+}
+
+export function formatRecurrenceHistory(
+  completionCount: number | undefined,
+  lastCompletedAt: string | undefined,
+  formatDate: (isoTimestamp: string) => string,
+): string {
+  const count = Math.max(0, Math.floor(completionCount ?? 0));
+  const times = count === 1 ? '1 time' : `${count} times`;
+  if (count > 0 && lastCompletedAt) {
+    return `Done ${times} · last on ${formatDate(lastCompletedAt)}`;
+  }
+  return `Done ${times}`;
+}
+
+export type TimedReminderPreset = 'at_time' | '5m' | '15m' | '30m' | '60m' | '1d' | 'none';
+export type DateReminderPreset = 'none' | 'on_day' | 'day_before';
+export type ReminderSelectValue = TimedReminderPreset | DateReminderPreset | 'custom';
+
+export interface TaskReminderDefaults {
+  readonly timed: TimedReminderPreset;
+  readonly date: DateReminderPreset;
+  readonly dateTime: string;
+}
+
+export const TIMED_REMINDER_PRESETS: readonly {
+  readonly value: TimedReminderPreset;
+  readonly label: string;
+}[] = [
+  { value: 'at_time', label: 'At the due time' },
+  { value: '5m', label: '5 minutes before' },
+  { value: '15m', label: '15 minutes before' },
+  { value: '30m', label: '30 minutes before' },
+  { value: '60m', label: '60 minutes before' },
+  { value: '1d', label: '1 day before' },
+  { value: 'none', label: 'No reminder' },
+];
+
+export function reminderToSelectValue(
+  reminder: TaskReminderResource | undefined,
+  hasDueTime: boolean,
+  defaultDateTime = '09:00',
+): ReminderSelectValue {
+  if (!reminder || reminder.kind === 'none') return 'none';
+  if (hasDueTime) {
+    switch (reminder.kind) {
+      case 'at_time':
+        return 'at_time';
+      case 'minutes_before':
+        switch (reminder.offset_minutes) {
+          case 5:
+            return '5m';
+          case 15:
+            return '15m';
+          case 30:
+            return '30m';
+          case 60:
+            return '60m';
+          default:
+            return 'custom';
+        }
+      case 'days_before':
+        return !reminder.offset_minutes || reminder.offset_minutes === 1440 ? '1d' : 'custom';
+      default:
+        return 'none';
+    }
+  }
+  switch (reminder.kind) {
+    case 'on_day':
+      return reminder.time && reminder.time !== defaultDateTime ? 'custom' : 'on_day';
+    case 'day_before':
+      return reminder.time && reminder.time !== defaultDateTime ? 'custom' : 'day_before';
+    default:
+      return 'none';
+  }
+}
+
+export function selectValueToReminderInput(
+  value: ReminderSelectValue,
+  customReminder?: TaskReminderResource,
+): TaskReminderInputResource {
+  switch (value) {
+    case 'at_time':
+      return { kind: 'at_time' };
+    case '5m':
+      return { kind: 'minutes_before', offset_minutes: 5 };
+    case '15m':
+      return { kind: 'minutes_before', offset_minutes: 15 };
+    case '30m':
+      return { kind: 'minutes_before', offset_minutes: 30 };
+    case '60m':
+      return { kind: 'minutes_before', offset_minutes: 60 };
+    case '1d':
+      return { kind: 'days_before', offset_minutes: 1440 };
+    case 'on_day':
+      return { kind: 'on_day' };
+    case 'day_before':
+      return { kind: 'day_before' };
+    case 'custom':
+      if (customReminder && customReminder.kind !== 'none') {
+        return {
+          kind: customReminder.kind,
+          ...(customReminder.offset_minutes !== undefined
+            ? { offset_minutes: customReminder.offset_minutes }
+            : {}),
+          ...(customReminder.time !== undefined ? { time: customReminder.time } : {}),
+        };
+      }
+      return { kind: 'none' };
+    case 'none':
+    default:
+      return { kind: 'none' };
+  }
+}
+
+export function formatCustomReminderLabel(
+  reminder: TaskReminderResource,
+  dateTimePrefs?: Partial<CalendarDateTimePreferences>,
+): string {
+  if (reminder.kind === 'on_day' || reminder.kind === 'day_before') {
+    const formatted = formatWallTime(reminder.time || '09:00', dateTimePrefs);
+    return reminder.kind === 'on_day'
+      ? `On the day at ${formatted}`
+      : `The day before at ${formatted}`;
+  }
+  if (reminder.kind === 'days_before') {
+    const days = Math.max(1, Math.round((reminder.offset_minutes ?? 1440) / 1440));
+    return days === 1 ? '1 day before' : `${days} days before`;
+  }
+  const mins = reminder.offset_minutes ?? 0;
+  return mins === 1 ? '1 minute before' : `${mins} minutes before`;
+}
+
+/**
+ * Client-side Waiting On cycle guard:
+ * Refuses self, parent/child ancestor/descendant relationships, and any direct
+ * or transitive `waiting_on` loop (if `candidateTaskId` already waits on `task`
+ * directly or indirectly).
+ */
+export function wouldCreateWaitingCycle(
+  task: Pick<TaskResource, 'id' | 'parent_id' | 'subtasks'>,
+  candidateTaskId: string,
+  knownTasks: readonly TaskResource[],
+): boolean {
+  const cleanCandidateId = candidateTaskId.trim();
+  if (!cleanCandidateId) {
+    return true;
+  }
+  if (cleanCandidateId === task.id) {
+    return true;
+  }
+
+  // Flatten top-level tasks and subtasks into an ID index for graph traversal.
+  const byId = new Map<string, TaskResource>();
+  for (const item of knownTasks) {
+    byId.set(item.id, item);
+    for (const sub of item.subtasks ?? []) {
+      byId.set(sub.id, sub);
+    }
+  }
+
+  // Direct parent/child relationship checks (both directions).
+  if (task.parent_id && task.parent_id === cleanCandidateId) {
+    return true;
+  }
+  if ((task.subtasks ?? []).some((s) => s.id === cleanCandidateId)) {
+    return true;
+  }
+  const candidateNode = byId.get(cleanCandidateId);
+  if (candidateNode?.parent_id && candidateNode.parent_id === task.id) {
+    return true;
+  }
+  if ((candidateNode?.subtasks ?? []).some((s) => s.id === task.id)) {
+    return true;
+  }
+
+  // Traverse ancestor chain from task & candidate to catch any deeper hierarchy.
+  const ancestorsOf = (startId: string): Set<string> => {
+    const set = new Set<string>();
+    let cur = byId.get(startId)?.parent_id;
+    let guard = 0;
+    while (cur && !set.has(cur) && guard < 16) {
+      set.add(cur);
+      cur = byId.get(cur)?.parent_id;
+      guard += 1;
+    }
+    return set;
+  };
+  if (ancestorsOf(task.id).has(cleanCandidateId) || ancestorsOf(cleanCandidateId).has(task.id)) {
+    return true;
+  }
+
+  // BFS/DFS from candidateTaskId along `waiting_on` task edges: if we can reach `task.id`,
+  // adding `task -> candidateTaskId` closes a cycle!
+  const visited = new Set<string>([cleanCandidateId]);
+  const stack: string[] = [cleanCandidateId];
+  while (stack.length > 0) {
+    const currentId = stack.pop()!;
+    const current = byId.get(currentId);
+    if (!current) {
+      continue;
+    }
+    for (const blocker of current.waiting_on ?? []) {
+      if (blocker.kind !== 'task' || !blocker.target_id) {
+        continue;
+      }
+      if (blocker.target_id === task.id) {
+        return true;
+      }
+      if (!visited.has(blocker.target_id)) {
+        visited.add(blocker.target_id);
+        stack.push(blocker.target_id);
+      }
+    }
+  }
+
+  return false;
 }

@@ -22,6 +22,7 @@ import {
   StyleSheet,
   Text,
   View,
+  type ModalProps,
   type SectionListRenderItemInfo,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -60,6 +61,7 @@ import {
   useTheme,
 } from '@/theme';
 
+import { TaskDetailPane } from './TaskDetailPane';
 import {
   TaskListRow,
   type TaskDragEventPoint,
@@ -107,13 +109,25 @@ import {
   buildUpcomingSections,
   filterTasksByTagsOr,
   isTaskEffectivelyDone,
+  type DateReminderPreset,
   type TaskColumnResource,
+  type TaskLinkResource,
   type TaskListSection,
   type TaskPriority,
+  type TaskReminderDefaults,
   type TaskResource,
   type TasksNavView,
   type TasksViewMode,
+  type TimedReminderPreset,
 } from './types';
+
+const MODAL_SUPPORTED_ORIENTATIONS: NonNullable<ModalProps['supportedOrientations']> = [
+  'portrait',
+  'portrait-upside-down',
+  'landscape',
+  'landscape-left',
+  'landscape-right',
+];
 
 export interface TasksBoardRenderContext {
   readonly stages: readonly TaskColumnResource[];
@@ -163,6 +177,8 @@ export interface TasksScreenProps {
   readonly onExpandQuickAdd?: (draft: TasksQuickAddExpandDraft) => void;
   /** Extension seam for #1124: Task sheet open handler. */
   readonly onSelectTask?: (task: TaskResource) => void;
+  /** Optional linked-item opener forwarded to `TaskDetailPane`. */
+  readonly onOpenLink?: (link: TaskLinkResource) => void | Promise<void>;
   /** Extension seam: custom per-row gesture & multi-select props. */
   readonly getRowExtensionProps?: (task: TaskResource) => Partial<TaskListRowExtensionProps>;
   /** Optional bottom overlay slot rendered alongside/above the bulk bar. */
@@ -217,6 +233,7 @@ function TasksScreenInner({
   onPressNewTask,
   onExpandQuickAdd,
   onSelectTask,
+  onOpenLink,
   getRowExtensionProps,
   renderBottomOverlay,
 }: TasksScreenProps) {
@@ -300,6 +317,14 @@ function TasksScreenInner({
     readonly visible: boolean;
     readonly stageId?: string;
   }>({ visible: false });
+  // #1124 Full-parity autosaving Task detail sheet / tablet panel state
+  const [activeDetailTaskId, setActiveDetailTaskId] = useState<string | null>(null);
+  const [expandedQuickAddDraft, setExpandedQuickAddDraft] =
+    useState<TasksQuickAddExpandDraft | null>(null);
+  const detailFlushRef = useRef<(() => void) | null>(null);
+  const handleRegisterDetailFlush = useCallback((fn: (() => void) | null) => {
+    detailFlushRef.current = fn;
+  }, []);
   const [liftedListTaskId, setLiftedListTaskId] = useState<string | null>(null);
   const [listDropTarget, setListDropTarget] = useState<{
     readonly taskId: string;
@@ -384,7 +409,10 @@ function TasksScreenInner({
   const tagsQuery = useTaskTagsQuery(apiClient, !isOffline);
   const quickAddContactsQuery = useQuickAddContactsQuery(
     apiClient,
-    !isOffline && quickAddState.visible,
+    !isOffline &&
+      (quickAddState.visible ||
+        activeDetailTaskId !== null ||
+        expandedQuickAddDraft !== null),
   );
 
   const stages = useMemo<readonly TaskColumnResource[]>(
@@ -850,6 +878,19 @@ function TasksScreenInner({
   const handleToggleDrawer = useCallback(() => {
     setDrawerOpen((prev) => !prev);
   }, []);
+
+  const handleSelectTaskInternal = useCallback(
+    (task: TaskResource) => {
+      if (onSelectTask) {
+        onSelectTask(task);
+        return;
+      }
+      setOpenSwipeRow(null);
+      setExpandedQuickAddDraft(null);
+      setActiveDetailTaskId(task.id);
+    },
+    [onSelectTask],
+  );
 
   const handleOpenQuickAdd = useCallback(
     (stageId?: string) => {
@@ -1690,7 +1731,7 @@ function TasksScreenInner({
               handleToggleMultiSelect(t);
               return;
             }
-            onSelectTask?.(t);
+            handleSelectTaskInternal(t);
           }}
           onLongPressLift={(t) => {
             setOpenSwipeRow(null);
@@ -1760,13 +1801,13 @@ function TasksScreenInner({
       handleListRowDragEnd,
       handleListRowDragUpdate,
       handleOpenSnooze,
+      handleSelectTaskInternal,
       handleShowNow,
       handleToggleComplete,
       handleToggleMultiSelect,
       liftedListTaskId,
       listDropTarget,
       listPrefs.groupBy,
-      onSelectTask,
       openSwipeRow,
       pendingTaskIds,
       radii.sm,
@@ -1860,6 +1901,64 @@ function TasksScreenInner({
           ? 'No tasks match those tags'
           : 'No tasks yet';
 
+  const handleExpandQuickAddInternal = useCallback(
+    (draft: TasksQuickAddExpandDraft) => {
+      if (onExpandQuickAdd) {
+        onExpandQuickAdd(draft);
+        return;
+      }
+      setQuickAddState({ visible: false });
+      setActiveDetailTaskId(null);
+      setExpandedQuickAddDraft(draft);
+    },
+    [onExpandQuickAdd],
+  );
+
+  const handleCloseDetailPane = useCallback(() => {
+    detailFlushRef.current?.();
+    setActiveDetailTaskId(null);
+    setExpandedQuickAddDraft(null);
+  }, []);
+
+  const reminderDefaults = useMemo<TaskReminderDefaults>(
+    () => ({
+      timed:
+        (preferencesQuery.data?.tasks_default_timed_reminder as
+          | TimedReminderPreset
+          | undefined) ?? 'at_time',
+      date:
+        (preferencesQuery.data?.tasks_default_date_reminder as
+          | DateReminderPreset
+          | undefined) ?? 'none',
+      dateTime: preferencesQuery.data?.tasks_date_reminder_time || '09:00',
+    }),
+    [preferencesQuery.data],
+  );
+
+  const activeDetailTask = useMemo<TaskResource | null>(() => {
+    if (!activeDetailTaskId) {
+      return null;
+    }
+    const pools = [filteredTasks, rawListTasks, archiveTasks, trashTasks];
+    for (const pool of pools) {
+      for (const t of pool) {
+        if (t.id === activeDetailTaskId) {
+          return t;
+        }
+        for (const sub of t.subtasks ?? []) {
+          if (sub.id === activeDetailTaskId) {
+            return sub;
+          }
+        }
+      }
+    }
+    return null;
+  }, [activeDetailTaskId, archiveTasks, filteredTasks, rawListTasks, trashTasks]);
+
+  const showDetailPane = activeDetailTaskId !== null || expandedQuickAddDraft !== null;
+  const showTabletDetailPanel = showDetailPane && !layout.isPhone;
+  const showPhoneDetailModal = showDetailPane && layout.isPhone;
+
   const boardContext: TasksBoardRenderContext = {
     stages,
     tasks: filteredTasks,
@@ -1869,7 +1968,7 @@ function TasksScreenInner({
     isOffline,
     refreshing,
     onRefresh,
-    onSelectTask,
+    onSelectTask: handleSelectTaskInternal,
     onToggleComplete: (t) => void handleToggleComplete(t),
     onSnoozeTask: handleOpenSnooze,
     onDeleteTask: (t) => void handleDeleteTask(t),
@@ -1894,23 +1993,35 @@ function TasksScreenInner({
         drawerContent={drawerContent}
       >
         <View
-          testID="tasks-work-surface"
           style={[
-            styles.workSurface,
-            {
-              backgroundColor:
-                effectiveSurface === 'inset' ? colors.bgChrome : colors.bgCanvas,
-              margin: surfaceMetrics.workSurfaceMargin,
-              borderRadius: surfaceMetrics.workSurfaceRadius,
-              borderWidth: surfaceMetrics.workSurfaceBorderWidth,
-              borderColor:
-                surfaceMetrics.workSurfaceBorderWidth > 0
-                  ? colors.borderHairline
-                  : 'transparent',
-            },
-            sheetShadow,
+            styles.tabletSplitRow,
+            showTabletDetailPanel && effectiveSurface === 'inset'
+              ? { gap: spacing.md }
+              : undefined,
           ]}
         >
+          <View
+            testID="tasks-work-surface"
+            style={[
+              styles.workSurface,
+              {
+                backgroundColor:
+                  effectiveSurface === 'inset' ? colors.bgChrome : colors.bgCanvas,
+                margin: surfaceMetrics.workSurfaceMargin,
+                marginRight:
+                  showTabletDetailPanel && effectiveSurface === 'inset'
+                    ? 0
+                    : surfaceMetrics.workSurfaceMargin,
+                borderRadius: surfaceMetrics.workSurfaceRadius,
+                borderWidth: surfaceMetrics.workSurfaceBorderWidth,
+                borderColor:
+                  surfaceMetrics.workSurfaceBorderWidth > 0
+                    ? colors.borderHairline
+                    : 'transparent',
+              },
+              sheetShadow,
+            ]}
+          >
           <View
             style={[
               styles.workSurfaceInner,
@@ -1963,7 +2074,7 @@ function TasksScreenInner({
                 refreshControl={refreshControl}
                 onRetry={() => void archiveQuery.refetch()}
                 onLoadMore={() => void archiveQuery.fetchNextPage()}
-                onSelectTask={onSelectTask}
+                onSelectTask={handleSelectTaskInternal}
                 onUnarchive={handleUnarchive}
               />
             ) : activeView === 'trash' ? (
@@ -2000,7 +2111,7 @@ function TasksScreenInner({
                   refreshing={refreshing}
                   pendingTaskIds={pendingTaskIds}
                   onRefresh={onRefresh}
-                  onSelectTask={onSelectTask}
+                  onSelectTask={handleSelectTaskInternal}
                   onToggleComplete={(t) => void handleToggleComplete(t)}
                   onMoveTask={(ev) => void handleBoardMoveTask(ev)}
                   onMakeSubtask={(src, target) => void handleBoardMakeSubtask(src, target)}
@@ -2166,8 +2277,106 @@ function TasksScreenInner({
               </View>
             ) : null}
           </View>
+          </View>
+
+          {/* Tablet right-hand Task Detail panel (#1124) */}
+          {showTabletDetailPanel ? (
+            <View
+              testID="tasks-detail-tablet-panel"
+              style={[
+                styles.tabletDetailContainer,
+                {
+                  marginTop: surfaceMetrics.workSurfaceMargin,
+                  marginBottom: surfaceMetrics.workSurfaceMargin,
+                  marginRight: surfaceMetrics.workSurfaceMargin,
+                },
+              ]}
+            >
+              <TaskDetailPane
+                task={activeDetailTask}
+                taskIdOrRef={activeDetailTaskId}
+                initialDraft={expandedQuickAddDraft}
+                stages={stages}
+                knownTasks={rawListTasks}
+                knownContacts={quickAddContactsQuery.data ?? []}
+                today={today}
+                timezone={timezone}
+                dateTimePrefs={dateTimePrefs}
+                reminderDefaults={reminderDefaults}
+                presentation="panel"
+                apiClient={apiClient}
+                cacheStore={cacheStore}
+                queueEngine={queueEngine}
+                stagingStore={stagingStore}
+                isOffline={isOffline}
+                now={explicitNow}
+                onOpenLink={onOpenLink}
+                onDraftCreated={(created) => {
+                  setExpandedQuickAddDraft(null);
+                  setActiveDetailTaskId(created.id);
+                }}
+                onRegisterFlush={handleRegisterDetailFlush}
+                onTaskDeleted={() => {
+                  handleCloseDetailPane();
+                }}
+                onNotice={(message, isError) =>
+                  setBanner({ kind: 'notice', message, isError })
+                }
+                onClose={handleCloseDetailPane}
+              />
+            </View>
+          ) : null}
         </View>
       </AppDrawer>
+
+      {/* Phone full-height slide-up Task Detail sheet (#1124) */}
+      <Modal
+        testID="tasks-detail-phone-modal-host"
+        visible={showPhoneDetailModal}
+        animationType="fade"
+        supportedOrientations={MODAL_SUPPORTED_ORIENTATIONS}
+        onRequestClose={handleCloseDetailPane}
+      >
+        {showPhoneDetailModal ? (
+          <View
+            testID="tasks-detail-phone-modal"
+            style={[styles.root, { backgroundColor: colors.bgCanvas }]}
+          >
+            <TaskDetailPane
+              task={activeDetailTask}
+              taskIdOrRef={activeDetailTaskId}
+              initialDraft={expandedQuickAddDraft}
+              stages={stages}
+              knownTasks={rawListTasks}
+              knownContacts={quickAddContactsQuery.data ?? []}
+              today={today}
+              timezone={timezone}
+              dateTimePrefs={dateTimePrefs}
+              reminderDefaults={reminderDefaults}
+              presentation="sheet"
+              apiClient={apiClient}
+              cacheStore={cacheStore}
+              queueEngine={queueEngine}
+              stagingStore={stagingStore}
+              isOffline={isOffline}
+              now={explicitNow}
+              onOpenLink={onOpenLink}
+              onDraftCreated={(created) => {
+                setExpandedQuickAddDraft(null);
+                setActiveDetailTaskId(created.id);
+              }}
+              onRegisterFlush={handleRegisterDetailFlush}
+              onTaskDeleted={() => {
+                handleCloseDetailPane();
+              }}
+              onNotice={(message, isError) =>
+                setBanner({ kind: 'notice', message, isError })
+              }
+              onClose={handleCloseDetailPane}
+            />
+          </View>
+        ) : null}
+      </Modal>
 
       {/* Snooze preset sheet */}
       <Modal
@@ -2313,7 +2522,7 @@ function TasksScreenInner({
             setBanner({ kind: 'notice', message: `Added · ${outcome.data.title}` });
           }
         }}
-        onExpandToFullSheet={onExpandQuickAdd}
+        onExpandToFullSheet={handleExpandQuickAddInternal}
         onClose={() => setQuickAddState({ visible: false })}
       />
 
@@ -2369,6 +2578,18 @@ const styles = StyleSheet.create({
     flex: 1,
     minHeight: 0,
     minWidth: 0,
+  },
+  tabletSplitRow: {
+    flex: 1,
+    flexDirection: 'row',
+    minHeight: 0,
+    minWidth: 0,
+  },
+  tabletDetailContainer: {
+    width: 400,
+    minWidth: 340,
+    maxWidth: 440,
+    minHeight: 0,
   },
   workSurface: {
     flex: 1,
