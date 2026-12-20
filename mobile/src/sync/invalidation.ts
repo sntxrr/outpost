@@ -14,8 +14,9 @@ export type SyncPillarInvalidationRegistry = Readonly<Record<string, SyncPillarI
 export interface InvalidateQueriesForChangesOptions {
   /**
    * When provided, reconciles offline FTS5 search index rows (`mail_search_items`,
-   * `contacts_search_items`) and `recent_opened_items` against delete tombstones
-   * and folder/address-book moves in the same sync step.
+   * `contacts_search_items`, `calendar_search_items`, `tasks_search_items`) and
+   * `recent_opened_items` against delete tombstones, moves, archives, and trash
+   * updates in the same sync step.
    */
   readonly cacheStore?: CacheStore;
 }
@@ -32,7 +33,7 @@ export function defaultQueryKeysForChange(change: SyncChangeItem): readonly Quer
     case 'calendar':
       return [['calendar'], ['calendar-birthdays']];
     case 'contacts':
-      return [['contacts'], ['calendar-birthdays']];
+      return [['contacts'], ['calendar-birthdays'], ['mail', 'sender-photos']];
     case 'tasks':
       return [['tasks'], ['tags']];
     case 'settings':
@@ -94,9 +95,10 @@ export function createPreferencesInvalidationRegistry(
 }
 
 /**
- * Builds a `SyncPillarInvalidationRegistry` that keeps all default `mail` and
- * `contacts` TanStack Query invalidations intact while reconciling `cache.db`'s
- * offline FTS5 search tables against delete tombstones and folder/book moves.
+ * Builds a `SyncPillarInvalidationRegistry` that keeps all default `mail`,
+ * `contacts`, `calendar`, and `tasks` TanStack Query invalidations intact while
+ * reconciling `cache.db`'s offline FTS5 search tables against delete tombstones,
+ * moves, archives, and trash updates.
  */
 export function createSearchIndexInvalidationRegistry(
   cacheStore: CacheStore,
@@ -108,6 +110,8 @@ export function createSearchIndexInvalidationRegistry(
   return {
     mail: handleChange,
     contacts: handleChange,
+    calendar: handleChange,
+    tasks: handleChange,
   };
 }
 

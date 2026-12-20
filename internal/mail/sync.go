@@ -842,7 +842,9 @@ func (s *Service) fetchMessageBatch(
 		}
 	}
 	var wantBody []imap.UID
+	headerByUID := make(map[imap.UID][]byte, len(metas))
 	for _, m := range metas {
+		headerByUID[m.uid] = m.header
 		if insideLocalCopyWindow(m.internalDate, cutoff) && m.rfc822Size <= maxBlobDecompressedBytes {
 			wantBody = append(wantBody, m.uid)
 		}
@@ -870,8 +872,18 @@ func (s *Service) fetchMessageBatch(
 			if obs != nil {
 				_, promoted, _ := workingFilterState.applyObservation(*obs, nowStr)
 				if promoted && workingFilterState.trustedAuthservID != "" {
-					reAuth := ParseTrustedAuthResults(raw, AuthservMatcherForAccountWithLearned(authCtx.provider, authCtx.imapHost, workingFilterState.trustedAuthservID))
+					promotedMatcher := AuthservMatcherForAccountWithLearned(authCtx.provider, authCtx.imapHost, workingFilterState.trustedAuthservID)
+					reAuth := ParseTrustedAuthResults(raw, promotedMatcher)
 					auth = mergeTrustedAuthResults(auth, reAuth)
+					// Also re-evaluate earlier messages already fetched in this
+					// batch so their auth_dmarc_pass / auth_bimi_selector reflect
+					// the newly promoted inbound filter.
+					for prevUID, prevBody := range bodies {
+						if prevHeader := headerByUID[prevUID]; len(prevHeader) > 0 {
+							prevBody.auth = mergeTrustedAuthResults(prevBody.auth, ParseTrustedAuthResults(prevHeader, promotedMatcher))
+							bodies[prevUID] = prevBody
+						}
+					}
 				}
 			}
 			bodies[uid] = fetchedBlob{meta: meta, parsed: parsed, auth: auth, authObs: obs, release: release}

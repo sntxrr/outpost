@@ -28,7 +28,7 @@ import {
   type ShortcodeTriggerMatch,
   type SkinTone,
 } from './emoji-data';
-import './emoji.css';
+import '@outpost/notes-editor-core/styles/emoji.css';
 
 export const DEFAULT_SHORTCODE_LIMIT = 8;
 

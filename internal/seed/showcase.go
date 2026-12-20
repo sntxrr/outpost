@@ -24,6 +24,7 @@ import (
 	"github.com/tumbleweedlabs/outpost/internal/db"
 	"github.com/tumbleweedlabs/outpost/internal/db/sqlcgen"
 	"github.com/tumbleweedlabs/outpost/internal/drive"
+	"github.com/tumbleweedlabs/outpost/internal/id"
 	"github.com/tumbleweedlabs/outpost/internal/mail"
 	"github.com/tumbleweedlabs/outpost/internal/mail/fakemail"
 	"github.com/tumbleweedlabs/outpost/internal/shares"
@@ -189,9 +190,10 @@ func RunShowcase(ctx context.Context, opts ShowcaseOptions) (Result, error) {
 	progressf(opts.Progress, "seeded Drive files, Notes, Scratchpad, and Share Link (%dms)\n", durations["drive_notes"])
 	sampleMem()
 
-	// 2. Calendar (Calendar, Work, Family + week events).
+	// 2. Calendar (Calendar, Work, Family, read-only Studio Holidays + single/all-day/multi-day/recurring events).
 	t0 = time.Now()
-	if err := seedShowcaseCalendar(ctx, inst, user, opts.Anchor); err != nil {
+	calRefs, err := seedShowcaseCalendar(ctx, inst, user, opts.Anchor)
+	if err != nil {
 		return Result{}, fmt.Errorf("seed showcase: calendar: %w", err)
 	}
 	durations["calendar"] = time.Since(t0).Milliseconds()
@@ -220,14 +222,23 @@ func RunShowcase(ctx context.Context, opts ShowcaseOptions) (Result, error) {
 	progressf(opts.Progress, "seeded Personal Mail Account and pinned Kyoto thread (%dms)\n", durations["mail"])
 	sampleMem()
 
-	// 5. Tasks (Board columns, T-01..T-13, subtasks, tags, Waiting On, Workspace links).
+	// 4b. Seed one incoming Calendar invitation saved on Work so Calendar event
+	// detail shows pinned Yes / Maybe / No and "Propose new time" immediately.
+	if err := seedShowcaseCalendarInvitation(ctx, inst, user, opts.DisplayName, opts.Anchor, calRefs.workCalID, mailRefs.accountID); err != nil {
+		return Result{}, fmt.Errorf("seed showcase: calendar invitation: %w", err)
+	}
+
+	// 5. Tasks (Board columns, T-01..T-17, subtasks, tags, Waiting On, overdue/recurring/upcoming/event-following, Workspace links).
 	t0 = time.Now()
 	if err := seedShowcaseTasks(ctx, inst, user, opts.Anchor, showcaseTaskRefs{
-		samContactID:    contactRefs["sam"],
-		marcusContactID: contactRefs["marcus"],
-		kyotoEmailID:    mailRefs.kyotoLatestMsgID,
-		gardenShedNote:  driveRefs.gardenShedNoteID,
-		kyotoCSVFileID:  driveRefs.kyotoCSVItemID,
+		samContactID:        contactRefs["sam"],
+		marcusContactID:     contactRefs["marcus"],
+		kyotoEmailID:        mailRefs.kyotoLatestMsgID,
+		gardenShedNote:      driveRefs.gardenShedNoteID,
+		kyotoCSVFileID:      driveRefs.kyotoCSVItemID,
+		q4BudgetFileID:      driveRefs.q4BudgetItemID,
+		kyotoPackingEventID: calRefs.kyotoPackingEventID,
+		architectureEventID: calRefs.architectureEventID,
 	}); err != nil {
 		return Result{}, fmt.Errorf("seed showcase: tasks: %w", err)
 	}
@@ -304,6 +315,7 @@ func normalizeShowcaseOptions(opts *ShowcaseOptions) {
 
 type showcaseDriveRefs struct {
 	kyotoCSVItemID   string
+	q4BudgetItemID   string
 	gardenShedNoteID string
 }
 
@@ -352,7 +364,7 @@ func seedShowcaseDriveAndNotes(
 		{folder: "Travel", name: "Kyoto-Walking-Plan.csv", content: kyotoCSV, mtime: anchor, key: "kyoto_csv"},
 		{folder: "Travel", name: "Transit-Notes.md", content: []byte(showcaseTransitNotes), mtime: anchor},
 		{folder: "Photos", name: "Higashiyama-Sunset.svg", content: []byte(showcaseHigashiyamaSVG), mtime: sunsetTime},
-		{folder: "Finance", name: "Q4-Family-Budget.csv", content: []byte(showcaseQ4BudgetCSV), mtime: anchor.AddDate(0, 0, -5)},
+		{folder: "Finance", name: "Q4-Family-Budget.csv", content: []byte(showcaseQ4BudgetCSV), mtime: anchor.AddDate(0, 0, -5), key: "q4_budget"},
 		{folder: "Projects", name: "Cedar-Shed-Dimensions.md", content: []byte(showcaseCedarDimensions), mtime: anchor.AddDate(0, 0, -1)},
 		{folder: "Family", name: "Emergency-Contacts-Card.txt", content: []byte(showcaseEmergencyContactsCard), mtime: anchor.AddDate(0, 0, -3)},
 	}
@@ -370,6 +382,9 @@ func seedShowcaseDriveAndNotes(
 		}
 		if f.key == "kyoto_csv" {
 			refs.kyotoCSVItemID = item.ID
+		}
+		if f.key == "q4_budget" {
+			refs.q4BudgetItemID = item.ID
 		}
 		mtimes = append(mtimes, struct {
 			relPath string
@@ -467,21 +482,28 @@ func seedShowcaseDriveAndNotes(
 	return refs, nil
 }
 
-func seedShowcaseCalendar(ctx context.Context, inst *app.Instance, user seedUser, anchor time.Time) error {
+type showcaseCalendarRefs struct {
+	workCalID           string
+	kyotoPackingEventID string
+	architectureEventID string
+}
+
+func seedShowcaseCalendar(ctx context.Context, inst *app.Instance, user seedUser, anchor time.Time) (showcaseCalendarRefs, error) {
 	calSvc := inst.Calendar()
 	wsID := user.WorkspaceID
 
-	// Find default Calendar ("calendar") and create Work (green) and Family (orange).
+	// Find default Calendar ("calendar") and create Work (green), Family (orange),
+	// and a local read-only/subscribed-style Studio Holidays calendar (violet).
 	existing, err := calSvc.ListCalendars(ctx, wsID, "", 50)
 	if err != nil {
-		return fmt.Errorf("list calendars: %w", err)
+		return showcaseCalendarRefs{}, fmt.Errorf("list calendars: %w", err)
 	}
-	calIDs := make(map[string]string, 3)
+	calIDs := make(map[string]string, 4)
 	for _, c := range existing.Items {
 		calIDs[c.Slug] = c.ID
 	}
 	if calIDs["calendar"] == "" {
-		return errors.New("default workspace Calendar not found")
+		return showcaseCalendarRefs{}, errors.New("default workspace Calendar not found")
 	}
 
 	if err := inst.DB().WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
@@ -496,9 +518,15 @@ func seedShowcaseCalendar(ctx context.Context, inst *app.Instance, user seedUser
 			return fmt.Errorf("create Family calendar: %w", err)
 		}
 		calIDs["family"] = family.ID
+
+		holidays, err := calSvc.CreateCalendarTx(ctx, q, wsID, "Studio Holidays", "#8b5cf6")
+		if err != nil {
+			return fmt.Errorf("create Studio Holidays calendar: %w", err)
+		}
+		calIDs["holidays"] = holidays.ID
 		return nil
 	}); err != nil {
-		return err
+		return showcaseCalendarRefs{}, err
 	}
 
 	// Compute Sunday of anchor's week (for Tue Dec 8, 2026 -> Sun Dec 6, 2026).
@@ -509,51 +537,144 @@ func seedShowcaseCalendar(ctx context.Context, inst *app.Instance, user seedUser
 	}
 
 	type eventSpec struct {
+		key         string
 		calSlug     string
-		dayOffset   int // 1=Mon .. 6=Sat
+		dayOffset   int // 1=Mon .. 6=Sat, 8=next Mon ..
+		endOffset   int // >0 for all-day exclusive end day offset
+		allDay      bool
 		startHHMM   string
 		endHHMM     string
 		summary     string
 		location    string
 		description string
+		recurrence  *calendar.RecurrenceRule
 	}
 	events := []eventSpec{
-		{calSlug: "work", dayOffset: 1, startHHMM: "09:30", endHHMM: "10:30", summary: "Weekly Planning & Design Sync", location: "Studio B", description: "Weekly sprint check-in and design priorities."},
+		{calSlug: "work", dayOffset: 1, startHHMM: "09:30", endHHMM: "10:30", summary: "Weekly Planning & Design Sync", location: "Studio B", description: "Weekly sprint check-in and design priorities.", recurrence: &calendar.RecurrenceRule{Frequency: "weekly", Interval: 1, Weekdays: []string{"MO"}}},
 		{calSlug: "work", dayOffset: 1, startHHMM: "14:00", endHHMM: "15:00", summary: "Vendor Review with Marcus", location: "Oak Studio Timber", description: "Walk through cedar siding grades and shed delivery schedule."},
 		{calSlug: "calendar", dayOffset: 2, startHHMM: "10:00", endHHMM: "11:00", summary: "Dental Cleaning — Dr. Nair", location: "Pine Creek Dental", description: "Six-month routine cleaning with Dr. Priya Nair."},
 		{calSlug: "work", dayOffset: 2, startHHMM: "13:00", endHHMM: "14:30", summary: "Design Critique", location: "Studio A", description: "Review navigation and typography polish."},
-		{calSlug: "family", dayOffset: 2, startHHMM: "16:30", endHHMM: "17:45", summary: "Leo Soccer Practice", location: "Laurelhurst Park", description: "Field 2; pack rain shell and water bottle."},
+		{calSlug: "family", dayOffset: 2, startHHMM: "16:30", endHHMM: "17:45", summary: "Leo Soccer Practice", location: "Laurelhurst Park", description: "Field 2; pack rain shell and water bottle.", recurrence: &calendar.RecurrenceRule{Frequency: "weekly", Interval: 1, Weekdays: []string{"TU"}}},
 		{calSlug: "work", dayOffset: 3, startHHMM: "09:00", endHHMM: "10:30", summary: "Delivery Window", location: "Home Driveway", description: "Confirm timber and hardware arrival slot."},
 		{calSlug: "calendar", dayOffset: 3, startHHMM: "12:00", endHHMM: "13:00", summary: "Lunch with Elena", location: "Nong's Khao Man Gai", description: "Catch up and trade Kyoto neighborhood tips."},
 		{calSlug: "work", dayOffset: 4, startHHMM: "10:00", endHHMM: "11:30", summary: "Q4 Budget Wrap-up", location: "Video Call", description: "Review Q4 family and studio spreadsheet with Hannah."},
-		{calSlug: "family", dayOffset: 4, startHHMM: "18:00", endHHMM: "19:30", summary: "Kyoto Packing & Gear Check", location: "Home", description: "Test carry-on bags, chargers, ICOCA balances, and Kyoto walking plan."},
-		{calSlug: "work", dayOffset: 5, startHHMM: "11:00", endHHMM: "12:00", summary: "Architecture Walkthrough", location: "Harbor Architecture", description: "Review studio layout drawings with David Park."},
+		{key: "kyoto_packing", calSlug: "family", dayOffset: 4, startHHMM: "18:00", endHHMM: "19:30", summary: "Kyoto Packing & Gear Check", location: "Home", description: "Test carry-on bags, chargers, ICOCA balances, and Kyoto walking plan."},
+		{key: "architecture", calSlug: "work", dayOffset: 5, startHHMM: "11:00", endHHMM: "12:00", summary: "Architecture Walkthrough", location: "Harbor Architecture", description: "Review studio layout drawings with David Park."},
 		{calSlug: "calendar", dayOffset: 5, startHHMM: "15:30", endHHMM: "16:15", summary: "Pick up Coffee Beans", location: "Cedar Roasters", description: "Grab Ethiopian Guji subscription bags from Clara."},
 		{calSlug: "family", dayOffset: 6, startHHMM: "09:30", endHHMM: "11:00", summary: "Farmers Market & Bakery", location: "PSU Park Blocks", description: "Apples, sourdough, and winter squash for miso soup."},
 		{calSlug: "calendar", dayOffset: 6, startHHMM: "18:00", endHHMM: "20:00", summary: "Dinner with Sam & Elena", location: "Home", description: "Finalize Kyoto itinerary over dinner."},
+		// All-day single-day events on the read-only Studio Holidays calendar.
+		{calSlug: "holidays", dayOffset: 5, endOffset: 6, allDay: true, summary: "Winter Studio Open House", location: "Oak Studio", description: "Annual studio open house and winter portfolio showcase."},
+		{calSlug: "holidays", dayOffset: 15, endOffset: 16, allDay: true, summary: "Winter Solstice — Studio Half Day", location: "Oak Studio", description: "Studio closes at 1:00 PM for winter solstice."},
+		// Multi-day all-day event spanning Mon–Thu of the week following anchor week.
+		{calSlug: "family", dayOffset: 8, endOffset: 12, allDay: true, summary: "Kyoto Autumn Trip", location: "Kyoto & Nara, Japan", description: "Four-day walking itinerary in Higashiyama, Arashiyama, Nara, and Philosopher's Path."},
 	}
+	refs := showcaseCalendarRefs{workCalID: calIDs["work"]}
 	origin := calendar.OriginUser(user.ID, calendar.InvitationOptions{})
-	return inst.DB().WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
+	if err := inst.DB().WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
 		for _, ev := range events {
-			d := dayStr(ev.dayOffset)
-			start := d + "T" + ev.startHHMM + ":00"
-			end := d + "T" + ev.endHHMM + ":00"
+			var start, end string
+			if ev.allDay {
+				start = dayStr(ev.dayOffset)
+				end = dayStr(ev.endOffset)
+			} else {
+				d := dayStr(ev.dayOffset)
+				start = d + "T" + ev.startHHMM + ":00"
+				end = d + "T" + ev.endHHMM + ":00"
+			}
 			summary := ev.summary
 			loc := ev.location
 			desc := ev.description
 			// Floating local wall time (Timezone == nil) keeps events at their
 			// exact wall-clock hours in Week view regardless of host timezone.
-			if _, err := calSvc.CreateEventTx(ctx, q, origin, wsID, calIDs[ev.calSlug], "", calendar.Fields{
+			row, err := calSvc.CreateEventTx(ctx, q, origin, wsID, calIDs[ev.calSlug], "", calendar.Fields{
 				Summary:     &summary,
 				Start:       &start,
 				End:         &end,
 				Location:    &loc,
 				Description: &desc,
-			}); err != nil {
+				Recurrence:  ev.recurrence,
+			})
+			if err != nil {
 				return fmt.Errorf("create event %q: %w", ev.summary, err)
 			}
+			switch ev.key {
+			case "kyoto_packing":
+				refs.kyotoPackingEventID = row.ID
+			case "architecture":
+				refs.architectureEventID = row.ID
+			}
+		}
+		// Mark Studio Holidays read-only to exercise read-only/subscribed-style
+		// Calendar lock states offline without external network calls.
+		if _, err := q.SetCalendarReadOnly(ctx, sqlcgen.SetCalendarReadOnlyParams{
+			ReadOnly:    true,
+			WorkspaceID: wsID,
+			ID:          calIDs["holidays"],
+		}); err != nil {
+			return fmt.Errorf("mark Studio Holidays read-only: %w", err)
 		}
 		return nil
+	}); err != nil {
+		return showcaseCalendarRefs{}, err
+	}
+	return refs, nil
+}
+
+func seedShowcaseCalendarInvitation(
+	ctx context.Context,
+	inst *app.Instance,
+	user seedUser,
+	displayName string,
+	anchor time.Time,
+	workCalID, mailAccountID string,
+) error {
+	anchorDay := time.Date(anchor.Year(), anchor.Month(), anchor.Day(), 0, 0, 0, 0, anchor.Location())
+	weekSunday := anchorDay.AddDate(0, 0, -int(anchorDay.Weekday()))
+	thu := weekSunday.AddDate(0, 0, 4)
+	dateCompact := thu.Format("20060102")
+	rawICS := strings.Join([]string{
+		"BEGIN:VCALENDAR",
+		"VERSION:2.0",
+		"PRODID:-//Oak Studio//Calendar//EN",
+		"BEGIN:VEVENT",
+		"UID:oak-studio-q1-materials@oakstudio.example",
+		"SEQUENCE:0",
+		"DTSTAMP:" + anchor.UTC().Format("20060102T150405Z"),
+		"DTSTART:" + dateCompact + "T140000",
+		"DTEND:" + dateCompact + "T150000",
+		"SUMMARY:Oak Studio Q1 Materials Review",
+		"LOCATION:Oak Studio\\, Conference Room",
+		"DESCRIPTION:Review Q1 cedar\\, stone\\, and lighting sample boards with Hannah.",
+		"ORGANIZER;CN=Hannah Morales:mailto:hannah@oakstudio.example",
+		"ATTENDEE;CN=Hannah Morales;PARTSTAT=ACCEPTED:mailto:hannah@oakstudio.example",
+		fmt.Sprintf("ATTENDEE;CN=%s;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:%s", displayName, user.Email),
+		"END:VEVENT",
+		"END:VCALENDAR",
+		"",
+	}, "\r\n")
+	payload, err := calendar.Inspect(rawICS)
+	if err != nil {
+		return fmt.Errorf("inspect showcase calendar invitation: %w", err)
+	}
+	eventID, err := id.New(id.PrefixEvent)
+	if err != nil {
+		return err
+	}
+	return inst.DB().WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
+		row, err := inst.Calendar().InsertEventTx(ctx, q, calendar.OriginInvitation(), user.WorkspaceID, workCalID, eventID, "", payload)
+		if err != nil {
+			return fmt.Errorf("insert showcase calendar invitation: %w", err)
+		}
+		return q.UpsertCalendarEventInvitation(ctx, sqlcgen.UpsertCalendarEventInvitationParams{
+			EventID:         row.ID,
+			WorkspaceID:     user.WorkspaceID,
+			MailAccountID:   mailAccountID,
+			AttendeeAddress: user.Email,
+			MessageIDHeader: "<oak-studio-q1-materials@oakstudio.example>",
+			ReferencesJson:  "[]",
+			Now:             db.FormatTime(anchor.UTC()),
+		})
 	})
 }
 
@@ -1557,11 +1678,14 @@ func buildShowcaseInviteEmail(userEmail, displayName, userHeader string, anchor,
 }
 
 type showcaseTaskRefs struct {
-	samContactID    string
-	marcusContactID string
-	kyotoEmailID    string
-	gardenShedNote  string
-	kyotoCSVFileID  string
+	samContactID        string
+	marcusContactID     string
+	kyotoEmailID        string
+	gardenShedNote      string
+	kyotoCSVFileID      string
+	q4BudgetFileID      string
+	kyotoPackingEventID string
+	architectureEventID string
 }
 
 func seedShowcaseTasks(
@@ -1589,13 +1713,17 @@ func seedShowcaseTasks(
 	}
 
 	anchorDay := time.Date(anchor.Year(), anchor.Month(), anchor.Day(), 0, 0, 0, 0, anchor.Location())
+	yesterday := anchorDay.AddDate(0, 0, -1).Format(time.DateOnly)
 	today := anchorDay.Format(time.DateOnly)
 	tomorrow := anchorDay.AddDate(0, 0, 1).Format(time.DateOnly)
 	inTwoDays := anchorDay.AddDate(0, 0, 2).Format(time.DateOnly)
+	upcomingStart := anchorDay.AddDate(0, 0, 21).Format(time.DateOnly)
+	upcomingDue := anchorDay.AddDate(0, 0, 25).Format(time.DateOnly)
 	strPtr := func(s string) *string { return &s }
+	intPtr := func(n int) *int { return &n }
 
-	// Tasks are created in exact order T-01..T-13 using default "top" placement
-	// so every T- number and card position matches the Showcase Board screenshots.
+	// Tasks are created in exact order T-01..T-17 using default "top" placement
+	// so every T- number and card position is deterministic.
 	return inst.DB().WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
 		// T-01 (Inbox)
 		if _, err := tasksSvc.CreateTaskTx(ctx, q, wsID, tasks.CreateTaskParams{
@@ -1624,7 +1752,7 @@ func seedShowcaseTasks(
 		// T-03 (To Do) + T-04 (completed subtask) + T-05 (open subtask)
 		t03, err := tasksSvc.CreateTaskTx(ctx, q, wsID, tasks.CreateTaskParams{
 			Title:       "Confirm Kyoto guesthouse luggage drop-off",
-			Description: "Confirm early 10:30 AM bag drop-off near Philosopher's Path and save the front-door keypad code offline.",
+			Description: showcaseTaskKyotoBagDescription,
 			ColumnID:    colByName["To Do"],
 			Priority:    "high",
 			DueDate:     strPtr(today),
@@ -1633,6 +1761,7 @@ func seedShowcaseTasks(
 			Links: []tasks.TaskLinkInput{
 				{Kind: tasks.LinkKindContact, TargetID: refs.samContactID},
 				{Kind: tasks.LinkKindEmail, TargetID: refs.kyotoEmailID},
+				{Kind: tasks.LinkKindEvent, TargetID: refs.kyotoPackingEventID},
 			},
 		})
 		if err != nil {
@@ -1741,6 +1870,66 @@ func seedShowcaseTasks(
 			Tags:     []string{"travel/kyoto"},
 		}); err != nil {
 			return fmt.Errorf("create T-13: %w", err)
+		}
+
+		// T-14 (To Do — overdue relative to anchor)
+		if _, err := tasksSvc.CreateTaskTx(ctx, q, wsID, tasks.CreateTaskParams{
+			Title:    "Submit timber deposit receipt to Q4 budget",
+			ColumnID: colByName["To Do"],
+			Priority: "high",
+			DueDate:  strPtr(yesterday),
+			Tags:     []string{"home", "projects"},
+			Links: []tasks.TaskLinkInput{
+				{Kind: tasks.LinkKindFile, TargetID: refs.q4BudgetFileID},
+				{Kind: tasks.LinkKindNote, TargetID: refs.gardenShedNote},
+			},
+		}); err != nil {
+			return fmt.Errorf("create T-14: %w", err)
+		}
+
+		// T-15 (To Do — recurring weekly task)
+		if _, err := tasksSvc.CreateTaskTx(ctx, q, wsID, tasks.CreateTaskParams{
+			Title:    "Water houseplants & check compost moisture",
+			ColumnID: colByName["To Do"],
+			Priority: "low",
+			DueDate:  strPtr(today),
+			Recurrence: &tasks.TaskRecurrenceInput{
+				Frequency: tasks.RecurrenceWeekly,
+				Interval:  1,
+				Weekdays:  []string{"TU"},
+			},
+			Tags: []string{"home"},
+		}); err != nil {
+			return fmt.Errorf("create T-15: %w", err)
+		}
+
+		// T-16 (To Do — upcoming future StartDate with [[ wikilinks in description)
+		if _, err := tasksSvc.CreateTaskTx(ctx, q, wsID, tasks.CreateTaskParams{
+			Title:       "Confirm Kyoto return shuttle to Kansai Airport",
+			Description: showcaseTaskReturnShuttleDescription,
+			ColumnID:    colByName["To Do"],
+			Priority:    "medium",
+			StartDate:   strPtr(upcomingStart),
+			DueDate:     strPtr(upcomingDue),
+			Tags:        []string{"travel/kyoto"},
+		}); err != nil {
+			return fmt.Errorf("create T-16: %w", err)
+		}
+
+		// T-17 (To Do — event-following task anchored to Architecture Walkthrough)
+		if _, err := tasksSvc.CreateTaskTx(ctx, q, wsID, tasks.CreateTaskParams{
+			Title:       "Print revised layout drawings for walkthrough",
+			Description: showcaseTaskWalkthroughDescription,
+			ColumnID:    colByName["To Do"],
+			Priority:    "medium",
+			Follow: &tasks.TaskFollowInput{
+				Kind:           tasks.FollowKindEvent,
+				EventID:        strPtr(refs.architectureEventID),
+				ShowDaysBefore: intPtr(3),
+			},
+			Tags: []string{"projects"},
+		}); err != nil {
+			return fmt.Errorf("create T-17: %w", err)
 		}
 
 		return nil

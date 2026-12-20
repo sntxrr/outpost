@@ -19,6 +19,7 @@ import (
 	"github.com/tumbleweedlabs/outpost/internal/app"
 	"github.com/tumbleweedlabs/outpost/internal/authctx"
 	"github.com/tumbleweedlabs/outpost/internal/calendar"
+	"github.com/tumbleweedlabs/outpost/internal/clock"
 	"github.com/tumbleweedlabs/outpost/internal/contacts"
 	"github.com/tumbleweedlabs/outpost/internal/db/dbtest"
 	"github.com/tumbleweedlabs/outpost/internal/drive"
@@ -116,13 +117,13 @@ func TestRunShowcaseWorkspace(t *testing.T) {
 	if c.MailAccounts != 1 || c.MailMessages != 8 || c.MailThreads != 7 || c.MailFTSRows != 8 {
 		t.Errorf("unexpected mail counts: accounts=%d messages=%d threads=%d fts=%d", c.MailAccounts, c.MailMessages, c.MailThreads, c.MailFTSRows)
 	}
-	if c.Calendars != 3 || c.CalendarEvents != 13 || c.CalendarFTS < 13 {
+	if c.Calendars != 4 || c.CalendarEvents != 17 || c.CalendarFTS < 17 {
 		t.Errorf("unexpected calendar counts: calendars=%d events=%d fts=%d", c.Calendars, c.CalendarEvents, c.CalendarFTS)
 	}
 	if c.AddressBooks != 3 || c.Contacts != 34 || c.ContactGroups != 5 || c.ContactsFTS != 34 {
 		t.Errorf("unexpected contact counts: books=%d contacts=%d groups=%d fts=%d", c.AddressBooks, c.Contacts, c.ContactGroups, c.ContactsFTS)
 	}
-	if c.Tasks != 13 || c.TasksFTSRows != 13 {
+	if c.Tasks != 17 || c.TasksFTSRows != 17 {
 		t.Errorf("unexpected task counts: tasks=%d fts=%d", c.Tasks, c.TasksFTSRows)
 	}
 	if c.Notes != 10 || c.NotesFTSRows != 10 {
@@ -135,8 +136,9 @@ func TestRunShowcaseWorkspace(t *testing.T) {
 		t.Errorf("ShareLinks = %d, want 1", c.ShareLinks)
 	}
 
-	// Boot a real Instance over the seeded data directory to inspect through Outpost's own services.
-	inst := openSeededInstance(t, dataDir, res.WorkspaceID, &fastArgon)
+	// Boot a real Instance over the seeded data directory pinned to the Showcase
+	// anchor clock so time-sensitive Upcoming/Overdue checks stay deterministic.
+	inst := openSeededInstance(t, dataDir, res.WorkspaceID, &fastArgon, clock.NewFake(anchor))
 
 	// 1. Mail: Personal account, custom folders, Kyoto thread (2 msgs, attachment, pinned, starred, unread), unread count 2.
 	folders, err := inst.Mail().ListFolders(t.Context(), res.WorkspaceID, res.MailAccountID)
@@ -209,13 +211,94 @@ func TestRunShowcaseWorkspace(t *testing.T) {
 		t.Errorf("expected anchor-derived 4-day Kyoto CSV (2026-12-14..2026-12-17), got:\n%s", string(csvBytes))
 	}
 
-	// Verify Calendar occurrences across the anchor week (Sun Dec 6 – Sat Dec 12).
+	// Verify Calendars (4 distinct colors, 3 writable + 1 read-only) and events
+	// spanning single, all-day, multi-day, recurring, and an incoming invitation.
+	calsPage, err := inst.Calendar().ListCalendars(t.Context(), res.WorkspaceID, "", 20)
+	if err != nil {
+		t.Fatalf("ListCalendars: %v", err)
+	}
+	if len(calsPage.Items) != 4 {
+		t.Fatalf("ListCalendars count = %d, want 4", len(calsPage.Items))
+	}
+	seenCalColors := make(map[string]string, len(calsPage.Items))
+	var writableCals, readOnlyCals int
+	var readOnlyCalID string
+	for _, cal := range calsPage.Items {
+		if prev, dup := seenCalColors[strings.ToLower(cal.Color)]; dup {
+			t.Errorf("Calendar %q reuses color %s already used by %q", cal.Name, cal.Color, prev)
+		}
+		seenCalColors[strings.ToLower(cal.Color)] = cal.Name
+		if cal.ReadOnly {
+			readOnlyCals++
+			readOnlyCalID = cal.ID
+		} else {
+			writableCals++
+		}
+	}
+	if writableCals != 3 || readOnlyCals != 1 || readOnlyCalID == "" {
+		t.Errorf("Calendar writability = writable:%d readOnly:%d, want 3/1", writableCals, readOnlyCals)
+	}
+	// Verify the read-only Studio Holidays calendar refuses user-origin mutations.
+	allEvents, err := inst.Calendar().ListEvents(t.Context(), res.WorkspaceID, "", 50)
+	if err != nil {
+		t.Fatalf("ListEvents: %v", err)
+	}
+	var readOnlyEvent calendar.EventSummary
+	for _, ev := range allEvents.Items {
+		if ev.CalendarID == readOnlyCalID {
+			readOnlyEvent = ev
+			break
+		}
+	}
+	if readOnlyEvent.ID == "" {
+		t.Fatalf("read-only calendar %s has 0 events", readOnlyCalID)
+	}
+	blockedSummary := "Blocked Edit"
+	if _, err := inst.Calendar().EditEvent(t.Context(), &authctx.Principal{
+		UserID:      res.UserID,
+		WorkspaceID: res.WorkspaceID,
+	}, calendar.OriginUser(res.UserID, calendar.InvitationOptions{}), readOnlyEvent.ID, readOnlyEvent.ETag, calendar.EventScope{}, calendar.Fields{
+		Summary: &blockedSummary,
+	}, nil); err == nil {
+		t.Errorf("EditEvent on read-only calendar %s succeeded, want error", readOnlyCalID)
+	}
+
+	// Verify Calendar occurrences across the anchor week (Sun Dec 6 – Sat Dec 12):
+	// 13 base week events + 1 all-day event (Winter Studio Open House) + 1 incoming invitation = 15.
 	occ, err := inst.Calendar().ListOccurrences(t.Context(), res.WorkspaceID, "2026-12-06", "2026-12-13", "America/Los_Angeles", "", 50)
 	if err != nil {
 		t.Fatalf("ListOccurrences: %v", err)
 	}
-	if len(occ.Items) != 13 {
-		t.Errorf("anchor week occurrences = %d, want 13", len(occ.Items))
+	if len(occ.Items) != 15 {
+		t.Errorf("anchor week occurrences = %d, want 15", len(occ.Items))
+	}
+
+	var sawAllDay, sawMultiDay, sawRecurring, sawInvitation bool
+	for _, ev := range allEvents.Items {
+		if ev.Recurring {
+			sawRecurring = true
+		}
+		if len(ev.Start) == len(time.DateOnly) && len(ev.End) == len(time.DateOnly) {
+			sawAllDay = true
+			sDate, sErr := time.Parse(time.DateOnly, ev.Start)
+			eDate, eErr := time.Parse(time.DateOnly, ev.End)
+			if sErr == nil && eErr == nil && eDate.Sub(sDate) > 24*time.Hour {
+				sawMultiDay = true
+			}
+		}
+		if ev.Summary == "Oak Studio Q1 Materials Review" {
+			detail, derr := inst.Calendar().GetEvent(t.Context(), res.WorkspaceID, ev.ID, "")
+			if derr != nil {
+				t.Fatalf("GetEvent(incoming invite): %v", derr)
+			}
+			if detail.Participation == calendar.ParticipationNeedsAction && detail.CanCounter {
+				sawInvitation = true
+			}
+		}
+	}
+	if !sawAllDay || !sawMultiDay || !sawRecurring || !sawInvitation {
+		t.Errorf("calendar variety flags = allDay:%v multiDay:%v recurring:%v invitation:%v, want all true",
+			sawAllDay, sawMultiDay, sawRecurring, sawInvitation)
 	}
 
 	// Verify multi-book Contacts: 3 Address Books with distinct colors (2 writable + 1 read-only),
@@ -445,7 +528,8 @@ func TestRunShowcaseWorkspace(t *testing.T) {
 		t.Errorf("invite = method:%q summary:%q organizer:%q location:%q", inv.Method, inv.Event.Summary, inv.Organizer.Address, inv.Event.Location)
 	}
 
-	// 2. Tasks: 4 Board columns, subtasks, tags, Waiting On, links.
+	// 2. Tasks: 4 Board columns, subtasks, tags, Waiting On, links, overdue, recurring,
+	// upcoming, event-following, and Markdown descriptions with [[ links.
 	cols, err := inst.Tasks().ListColumns(t.Context(), res.WorkspaceID, "UTC")
 	if err != nil {
 		t.Fatalf("ListColumns: %v", err)
@@ -454,7 +538,7 @@ func TestRunShowcaseWorkspace(t *testing.T) {
 	for _, col := range cols {
 		colCounts[col.Name] = col.TaskCount
 	}
-	for name, want := range map[string]int64{"Inbox": 2, "To Do": 3, "In Progress": 2, "Done": 2} {
+	for name, want := range map[string]int64{"Inbox": 2, "To Do": 6, "In Progress": 2, "Done": 2} {
 		if colCounts[name] != want {
 			t.Errorf("column %q count = %d, want %d (all: %+v)", name, colCounts[name], want, colCounts)
 		}
@@ -466,8 +550,11 @@ func TestRunShowcaseWorkspace(t *testing.T) {
 	if t03.Title != "Confirm Kyoto guesthouse luggage drop-off" || t03.Priority != "high" {
 		t.Errorf("T-03 = (%q, %q)", t03.Title, t03.Priority)
 	}
-	if len(t03.Links) != 2 {
-		t.Errorf("T-03 links = %d, want 2 (Sam Lin contact + Kyoto email): %+v", len(t03.Links), t03.Links)
+	if !strings.Contains(t03.Description, "[[Kyoto Autumn Trip]]") || !strings.Contains(t03.Description, "[[T-01]]") {
+		t.Errorf("T-03 description missing [[ wikilinks: %q", t03.Description)
+	}
+	if len(t03.Links) != 3 {
+		t.Errorf("T-03 links = %d, want 3 (Sam Lin contact + Kyoto email + Kyoto calendar event): %+v", len(t03.Links), t03.Links)
 	}
 	countDoneSubtasks := func(subtasks []tasks.TaskResource) int {
 		n := 0
@@ -494,6 +581,34 @@ func TestRunShowcaseWorkspace(t *testing.T) {
 	}
 	if len(t11.WaitingOn) != 1 || t11.WaitingOn[0].Kind != tasks.WaitingKindContact || t11.WaitingOn[0].Label != "Marcus Chen" {
 		t.Errorf("T-11 WaitingOn = %+v, want Marcus Chen contact", t11.WaitingOn)
+	}
+	t14, err := inst.Tasks().GetTask(t.Context(), res.WorkspaceID, "T-14")
+	if err != nil {
+		t.Fatalf("GetTask(T-14): %v", err)
+	}
+	if t14.DueDate == nil || *t14.DueDate >= "2026-12-08" {
+		t.Errorf("T-14 DueDate = %v, want overdue (< 2026-12-08)", t14.DueDate)
+	}
+	t15, err := inst.Tasks().GetTask(t.Context(), res.WorkspaceID, "T-15")
+	if err != nil {
+		t.Fatalf("GetTask(T-15): %v", err)
+	}
+	if !t15.HasRecurrence || t15.Recurrence == nil || t15.Recurrence.Frequency != tasks.RecurrenceWeekly {
+		t.Errorf("T-15 recurrence = (%v, %+v), want weekly recurrence", t15.HasRecurrence, t15.Recurrence)
+	}
+	t16, err := inst.Tasks().GetTask(t.Context(), res.WorkspaceID, "T-16")
+	if err != nil {
+		t.Fatalf("GetTask(T-16): %v", err)
+	}
+	if t16.StartDate == nil || *t16.StartDate <= "2026-12-08" {
+		t.Errorf("T-16 StartDate = %v, want upcoming (> 2026-12-08)", t16.StartDate)
+	}
+	t17, err := inst.Tasks().GetTask(t.Context(), res.WorkspaceID, "T-17")
+	if err != nil {
+		t.Fatalf("GetTask(T-17): %v", err)
+	}
+	if t17.Follow == nil || t17.Follow.Kind != tasks.FollowKindEvent || t17.Follow.EventID == nil || *t17.Follow.EventID == "" {
+		t.Errorf("T-17 Follow = %+v, want event-following task", t17.Follow)
 	}
 
 	// 3. Notes: Kyoto Autumn Trip pinned + wikilink + Scratchpad content.
@@ -598,7 +713,7 @@ func TestRunShowcaseDeterministic(t *testing.T) {
 		if err != nil {
 			t.Fatalf("seed.RunShowcase: %v", err)
 		}
-		inst := openSeededInstance(t, dir, res.WorkspaceID, &fastArgon)
+		inst := openSeededInstance(t, dir, res.WorkspaceID, &fastArgon, clock.NewFake(anchor))
 		defer func() { _ = inst.Close() }()
 		return res, captureShowcaseSnapshot(t, inst, res)
 	}
@@ -825,13 +940,14 @@ func captureShowcaseSnapshot(t *testing.T, inst *app.Instance, res seed.Result) 
 	return snap
 }
 
-func openSeededInstance(t *testing.T, dataDir, workspaceID string, fastArgon *app.Argon2Params) *app.Instance {
+func openSeededInstance(t *testing.T, dataDir, workspaceID string, fastArgon *app.Argon2Params, clk clock.Clock) *app.Instance {
 	t.Helper()
 	inst, err := app.New(app.Options{
 		Env: map[string]string{
 			"OUTPOST_DATA_DIR":   dataDir,
 			"OUTPOST_PUBLIC_URL": "http://127.0.0.1:8080",
 		},
+		Clock:            clk,
 		LogSink:          io.Discard,
 		SkipEnvBootstrap: true,
 		Argon2Params:     fastArgon,

@@ -32,6 +32,15 @@ func TestValidateSVG(t *testing.T) {
   </g>
 </svg>`,
 			`<svg xmlns="http://www.w3.org/2000/svg" version="1.2" baseProfile="tiny-ps" viewBox="0,0,64,64" preserveAspectRatio="none"><title>Square</title><rect width="64" height="64" fill="#000"/></svg>`,
+			// Real-world Adobe Illustrator BIMI export (e.g. apple.com) declares iso-8859-1.
+			`<?xml version="1.0" encoding="iso-8859-1"?>
+<svg version="1.2" baseProfile="tiny-ps" id="bimi" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 800" xml:space="preserve"><title>Apple</title><rect fill="#ffffff" width="800" height="800"/></svg>`,
+			// ISO-8859-1 SVG containing a valid Latin-1 byte (© = 0xa9) inside <title>.
+			"<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?>\n<svg xmlns=\"http://www.w3.org/2000/svg\" version=\"1.2\" baseProfile=\"tiny-ps\" viewBox=\"0 0 100 100\"><title>Brand \xa9 2026</title><rect width=\"100\" height=\"100\" fill=\"#000\"/></svg>",
+			// US-ASCII XML declaration.
+			`<?xml version="1.0" encoding="us-ascii"?><svg xmlns="http://www.w3.org/2000/svg" version="1.2" baseProfile="tiny-ps" viewBox="0 0 64 64"><title>ASCII Brand</title><rect width="64" height="64" fill="#000"/></svg>`,
+			// UTF-8 BOM prefix before <?xml declaration.
+			"\xef\xbb\xbf<?xml version=\"1.0\" encoding=\"UTF-8\"?><svg xmlns=\"http://www.w3.org/2000/svg\" version=\"1.2\" baseProfile=\"tiny-ps\" viewBox=\"0 0 64 64\"><title>BOM Brand</title><rect width=\"64\" height=\"64\" fill=\"#000\"/></svg>",
 		}
 		for i, raw := range valid {
 			if err := ValidateSVG([]byte(raw)); err != nil {
@@ -45,7 +54,12 @@ func TestValidateSVG(t *testing.T) {
 		cases := map[string][]byte{
 			"empty":              nil,
 			"exceeds 32 KiB":     []byte(`<svg xmlns="http://www.w3.org/2000/svg" version="1.2" baseProfile="tiny-ps" viewBox="0 0 10 10"><title>Big</title><desc>` + strings.Repeat("a", MaxSVGBytes) + `</desc></svg>`),
-			"invalid utf8":       []byte("<svg xmlns=\"http://www.w3.org/2000/svg\" version=\"1.2\" baseProfile=\"tiny-ps\" viewBox=\"0 0 10 10\"><title>\xff</title></svg>"),
+			"invalid utf8":          []byte("<svg xmlns=\"http://www.w3.org/2000/svg\" version=\"1.2\" baseProfile=\"tiny-ps\" viewBox=\"0 0 10 10\"><title>\xff</title></svg>"),
+			"late xml pi invalid":   []byte("<!-- \xff\xfe --><?xml version=\"1.0\" encoding=\"iso-8859-1\"?><svg xmlns=\"http://www.w3.org/2000/svg\" version=\"1.2\" baseProfile=\"tiny-ps\" viewBox=\"0 0 10 10\"><title>X</title></svg>"),
+			"late xml pi comment":   []byte("<!-- comment --><?xml version=\"1.0\" encoding=\"iso-8859-1\"?><svg xmlns=\"http://www.w3.org/2000/svg\" version=\"1.2\" baseProfile=\"tiny-ps\" viewBox=\"0 0 10 10\"><title>X</title></svg>"),
+			"late xml pi space":     []byte(" <?xml version=\"1.0\" encoding=\"iso-8859-1\"?><svg xmlns=\"http://www.w3.org/2000/svg\" version=\"1.2\" baseProfile=\"tiny-ps\" viewBox=\"0 0 10 10\"><title>X</title></svg>"),
+			"ascii high byte":       []byte("<?xml version=\"1.0\" encoding=\"us-ascii\"?><svg xmlns=\"http://www.w3.org/2000/svg\" version=\"1.2\" baseProfile=\"tiny-ps\" viewBox=\"0 0 10 10\"><title>\xa9</title></svg>"),
+			"unsupported enc":    []byte("<?xml version=\"1.0\" encoding=\"shift_jis\"?><svg xmlns=\"http://www.w3.org/2000/svg\" version=\"1.2\" baseProfile=\"tiny-ps\" viewBox=\"0 0 10 10\"><title>X</title></svg>"),
 			"nul byte":           []byte("<svg xmlns=\"http://www.w3.org/2000/svg\" version=\"1.2\" baseProfile=\"tiny-ps\" viewBox=\"0 0 10 10\"><title>A\x00B</title></svg>"),
 			"doctype entity":     []byte(`<!DOCTYPE svg [<!ENTITY x "boom">]><svg xmlns="http://www.w3.org/2000/svg" version="1.2" baseProfile="tiny-ps" viewBox="0 0 10 10"><title>X</title></svg>`),
 			"xml-stylesheet PI":  []byte(`<?xml-stylesheet type="text/css" href="https://evil.example/a.css"?><svg xmlns="http://www.w3.org/2000/svg" version="1.2" baseProfile="tiny-ps" viewBox="0 0 10 10"><title>X</title></svg>`),
