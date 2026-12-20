@@ -1680,4 +1680,114 @@ describe('EmailThreadView & EmailScreen integration (grouped vs flat, phone 5-sl
     unregister();
     qc.clear();
   });
+
+  it('renders Contact photos and verified BIMI SVGs in collapsed & expanded MessageReaderCard headers and PersonActionSheet, and invalidates sender-photos on Always allow sender', async () => {
+    jest.spyOn(Dimensions, 'get').mockReturnValue({ width: 1024, height: 768, scale: 2, fontScale: 1 });
+    const contactPhotoUri = 'data:image/png;base64,iVBORw==';
+    const bimiSvgUri =
+      'data:image/svg+xml;utf8,' +
+      encodeURIComponent(
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 36 36"><rect width="36" height="36" fill="#16a34a"/></svg>',
+      );
+
+    const baseClient = createReaderApiClient({ grouping: true });
+    const baseGet = baseClient.GET as jest.Mock;
+    baseClient.GET = jest.fn(async (path: string, init?: { params?: Record<string, unknown> }) => {
+      const res = await baseGet(path, init);
+      if (path === '/api/v1/mail/conversations/{id}' && res.data?.messages) {
+        return okResponse({
+          ...res.data,
+          messages: res.data.messages.map((msg: { id: string; from?: { name?: string; address: string } }) =>
+            msg.id === 'msg_older'
+              ? { ...msg, from: { name: 'Acme Billing', address: 'billing@acme.example' } }
+              : msg,
+          ),
+        });
+      }
+      return res;
+    }) as unknown as typeof baseClient.GET;
+
+    const basePost = baseClient.POST as jest.Mock;
+    baseClient.POST = jest.fn((path: string, init?: { body?: unknown }) => {
+      if (path === '/api/v1/mail/sender-photos') {
+        return okResponse({
+          items: [
+            {
+              email: 'digest@news.example',
+              contact_id: 'cnt_digest',
+              photo_url: contactPhotoUri,
+              source: 'contact',
+            },
+            {
+              email: 'billing@acme.example',
+              message_id: 'msg_older',
+              photo_url: bimiSvgUri,
+              source: 'bimi',
+            },
+          ],
+        });
+      }
+      return basePost(path, init);
+    }) as unknown as typeof baseClient.POST;
+
+    const qc = createTestQueryClient();
+    const invalidateSpy = jest.spyOn(qc, 'invalidateQueries');
+
+    const view = await render(
+      <QueryClientProvider client={qc}>
+        <SafeAreaProvider
+          initialMetrics={{
+            frame: { x: 0, y: 0, width: 1024, height: 768 },
+            insets: { top: 0, right: 0, bottom: 0, left: 0 },
+          }}
+        >
+          <ThemeProvider initialMode="light" initialSurface="inset">
+            <EmailThreadView
+              mode="grouped"
+              threadId="thr_100"
+              apiClient={baseClient}
+              instanceUrl="https://mail.outpost.test"
+              calendars={[makeCalendar()]}
+            />
+          </ThemeProvider>
+        </SafeAreaProvider>
+      </QueryClientProvider>,
+    );
+
+    try {
+      // Older read message is collapsed and renders its verified BIMI SVG via SvgXml
+      await waitFor(() => {
+        const collapsedBimi = screen.getByTestId('message-collapsed-avatar-image-msg_older');
+        expect(collapsedBimi.type).toBe('RNSVGSvgView');
+      });
+
+      // Latest message is expanded and renders Contact photo via AuthorizedImage
+      await waitFor(() => {
+        const expandedContact = screen.getByTestId('message-avatar-image-msg_latest');
+        expect(expandedContact.props.source).toEqual({ uri: contactPhotoUri });
+      });
+
+      // Tapping sender opens PersonActionSheet with the Contact photo rendered via PersonAvatar
+      await fireEvent.press(screen.getByTestId('message-sender-press-msg_latest'));
+      await waitFor(() => {
+        const sheetImg = screen.getByTestId('person-sheet-avatar-image');
+        expect(sheetImg.props.source).toEqual({ uri: contactPhotoUri });
+      });
+      await fireEvent.press(screen.getByTestId('person-sheet-close'));
+
+      // Clicking "Always allow sender" invalidates BOTH remote-image-senders AND sender-photos
+      await waitFor(() => {
+        expect(screen.getByTestId('remote-images-always-allow')).toBeTruthy();
+      });
+      await fireEvent.press(screen.getByTestId('remote-images-always-allow'));
+      await waitFor(() => {
+        expect(invalidateSpy).toHaveBeenCalledWith({
+          queryKey: ['mail', 'sender-photos'],
+        });
+      });
+    } finally {
+      await view.unmount();
+      qc.clear();
+    }
+  });
 });

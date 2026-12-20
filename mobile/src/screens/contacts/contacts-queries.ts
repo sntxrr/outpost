@@ -895,7 +895,10 @@ export async function runBulkAddToGroup(
 }
 
 export async function invalidateContactsQueries(queryClient: QueryClient): Promise<void> {
-  await queryClient.invalidateQueries({ queryKey: contactsQueryKeys.all });
+  await Promise.all([
+    queryClient.invalidateQueries({ queryKey: contactsQueryKeys.all }),
+    queryClient.invalidateQueries({ queryKey: ['mail', 'sender-photos'] }),
+  ]);
 }
 
 export function useAddressBooksQuery(apiClient: OutpostApiClient | null) {

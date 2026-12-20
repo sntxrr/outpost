@@ -1,4 +1,5 @@
 import { newIdempotencyKey, type OutpostApiClient } from '@outpost/api-client';
+import { QueryClientContext } from '@tanstack/react-query';
 import { ImageManipulator, SaveFormat } from 'expo-image-manipulator';
 import * as ImagePicker from 'expo-image-picker';
 import {
@@ -13,7 +14,7 @@ import {
   WifiOff,
   X,
 } from 'lucide-react-native';
-import React, { useCallback, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useContext, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Pressable,
@@ -27,10 +28,18 @@ import {
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { AuthorizedImage, useOptionalCoreRuntime } from '@/core';
+import { evictAuthorizedImageCache } from '@/core/AuthorizedImage';
 import { useResponsiveLayout } from '@/layout';
 import type { CacheStore } from '@/storage';
 import { shadowTokenToStyle } from '@/surfaces';
 import { useTheme } from '@/theme';
+
+import {
+  ContactPhotoCropModal,
+  type CroppedContactPhoto,
+  type PhotoManipulatorLike,
+  type PickedContactPhotoAsset,
+} from './ContactPhotoCropModal';
 
 import {
   CONTACT_ADDRESS_FIELD_LABELS,
@@ -56,37 +65,11 @@ import {
   type ContactNameField,
 } from './contacts-queries';
 
-export interface CroppedContactPhoto {
-  readonly dataUri: string;
-  readonly width: number;
-  readonly height: number;
-}
-
-export interface PhotoManipulatorLike {
-  readonly manipulate: (uri: string) => {
-    readonly crop: (rect: {
-      originX: number;
-      originY: number;
-      width: number;
-      height: number;
-    }) => {
-      readonly resize: (size: { width?: number; height?: number }) => {
-        readonly renderAsync: () => Promise<{
-          readonly saveAsync: (options?: {
-            format?: SaveFormat;
-            compress?: number;
-            base64?: boolean;
-          }) => Promise<{
-            readonly uri: string;
-            readonly width: number;
-            readonly height: number;
-            readonly base64?: string;
-          }>;
-        }>;
-      };
-    };
-  };
-}
+export type {
+  CroppedContactPhoto,
+  PhotoManipulatorLike,
+  PickedContactPhotoAsset,
+} from './ContactPhotoCropModal';
 
 /**
  * Crops a picked photo to a centered square and clamps dimensions to `<= 512x512`
@@ -124,7 +107,7 @@ export async function cropContactPhotoToSquareDataUri(
   };
 }
 
-async function defaultPickAndCropPhoto(): Promise<CroppedContactPhoto | null> {
+async function defaultPickPhotoAsset(): Promise<PickedContactPhotoAsset | null> {
   const result = await ImagePicker.launchImageLibraryAsync({
     mediaTypes: ['images'],
     allowsEditing: false,
@@ -134,11 +117,11 @@ async function defaultPickAndCropPhoto(): Promise<CroppedContactPhoto | null> {
     return null;
   }
   const asset = result.assets[0];
-  return cropContactPhotoToSquareDataUri({
+  return {
     uri: asset.uri,
     width: asset.width ?? 512,
     height: asset.height ?? 512,
-  });
+  };
 }
 
 const PRIMARY_NAME_FIELDS: readonly (readonly [ContactNameField, string])[] = [
@@ -203,7 +186,11 @@ export interface ContactEditorSheetProps {
   readonly apiClient: OutpostApiClient | null;
   readonly cacheStore?: CacheStore | null;
   readonly isOffline?: boolean;
-  /** Injectable photo picker/cropper for tests (defaults to `expo-image-picker` + `expo-image-manipulator`). */
+  /** Injectable photo picker returning raw asset metadata to open in `ContactPhotoCropModal`. */
+  readonly pickPhotoAsset?: () => Promise<PickedContactPhotoAsset | null>;
+  /** Injectable image manipulator forwarded to `ContactPhotoCropModal`. */
+  readonly photoManipulator?: PhotoManipulatorLike;
+  /** Legacy injectable pre-cropped photo picker seam (defaults to interactive `ContactPhotoCropModal`). */
   readonly pickAndCropPhoto?: () => Promise<CroppedContactPhoto | null>;
   readonly onSaved: (saved: ContactDetail, etag: string) => void;
   readonly onClose: () => void;
@@ -227,15 +214,22 @@ export function ContactEditorSheet({
   apiClient,
   cacheStore,
   isOffline: isOfflineProp,
-  pickAndCropPhoto = defaultPickAndCropPhoto,
+  pickPhotoAsset = defaultPickPhotoAsset,
+  photoManipulator,
+  pickAndCropPhoto,
   onSaved,
   onClose,
 }: ContactEditorSheetProps) {
   const coreRuntime = useOptionalCoreRuntime();
+  const queryClient = useContext(QueryClientContext);
   const layout = useResponsiveLayout();
   const insets = useSafeAreaInsets();
   const { theme, surface } = useTheme();
   const { colors, radii, shadows, spacing, typography } = theme;
+  const instanceUrl =
+    coreRuntime?.authSession.state.status === 'signed_in'
+      ? coreRuntime.authSession.state.instanceUrl
+      : undefined;
 
   const isOffline =
     isOfflineProp !== undefined
@@ -267,6 +261,7 @@ export function ContactEditorSheet({
   const [rows, setRows] = useState<ContactDraftRow[]>(() => [...initialDraft.rows]);
   const [photo, setPhoto] = useState<string | undefined>(() => initialDraft.photo);
   const [pendingCrop, setPendingCrop] = useState<CroppedContactPhoto | null>(null);
+  const [cropAsset, setCropAsset] = useState<PickedContactPhotoAsset | null>(null);
 
   const [moreNamesOpen, setMoreNamesOpen] = useState<boolean>(() =>
     MORE_NAME_FIELDS.some(([key]) => Boolean(baseline?.[key]?.trim())),
@@ -379,16 +374,29 @@ export function ContactEditorSheet({
     setPhotoBusy(true);
     setSaveError(null);
     try {
-      const cropped = await pickAndCropPhoto();
-      if (cropped) {
-        setPendingCrop(cropped);
+      if (pickAndCropPhoto) {
+        const cropped = await pickAndCropPhoto();
+        if (cropped) {
+          setPendingCrop(cropped);
+        }
+        return;
+      }
+      const asset = await pickPhotoAsset();
+      if (asset) {
+        setCropAsset(asset);
       }
     } catch (err) {
       setSaveError(err instanceof Error ? err.message : 'Could not crop photo.');
     } finally {
       setPhotoBusy(false);
     }
-  }, [isOffline, photoBusy, photosWritable, pickAndCropPhoto]);
+  }, [isOffline, photoBusy, photosWritable, pickAndCropPhoto, pickPhotoAsset]);
+
+  const handleConfirmInteractiveCrop = useCallback((cropped: CroppedContactPhoto) => {
+    setCropAsset(null);
+    setPendingCrop(null);
+    setPhoto(cropped.dataUri);
+  }, []);
 
   const handleConfirmPendingCrop = useCallback(() => {
     if (!pendingCrop) {
@@ -399,9 +407,29 @@ export function ContactEditorSheet({
   }, [pendingCrop]);
 
   const handleRemovePhoto = useCallback(() => {
+    setCropAsset(null);
     setPendingCrop(null);
     setPhoto('');
   }, []);
+
+  const invalidateContactPhotoCaches = useCallback(
+    (saved: ContactDetail, previousPhotoUrl?: string | null) => {
+      const urlsToEvict = new Set<string>([`/api/v1/contacts/${saved.id}/photo`]);
+      if (saved.photo_url) {
+        urlsToEvict.add(saved.photo_url);
+      }
+      if (previousPhotoUrl) {
+        urlsToEvict.add(previousPhotoUrl);
+      }
+      for (const url of urlsToEvict) {
+        evictAuthorizedImageCache(url, instanceUrl);
+      }
+      if (queryClient) {
+        void queryClient.invalidateQueries({ queryKey: ['mail', 'sender-photos'] });
+      }
+    },
+    [instanceUrl, queryClient],
+  );
 
   const executeSave = useCallback(
     async (overrideIfMatch?: string) => {
@@ -446,6 +474,9 @@ export function ContactEditorSheet({
             idempotencyRef.current.key,
             cacheStore,
           );
+          if (payload.photo !== undefined || result.card.photo_url) {
+            invalidateContactPhotoCaches(result.card);
+          }
           onSaved(result.card, result.etag);
           return;
         }
@@ -454,6 +485,7 @@ export function ContactEditorSheet({
           setSaveError('Contact could not be edited.');
           return;
         }
+        const previousPhotoUrl = baseline.photo_url;
         const activeIfMatch = overrideIfMatch ?? ifMatch;
         const result = await editContact(
           apiClient,
@@ -462,6 +494,13 @@ export function ContactEditorSheet({
           payload,
           cacheStore,
         );
+        if (payload.photo !== undefined || previousPhotoUrl || result.card.photo_url) {
+          invalidateContactPhotoCaches(result.card, previousPhotoUrl);
+        }
+        setBaseline(result.card);
+        setIfMatch(result.etag);
+        setPhoto(undefined);
+        setPendingCrop(null);
         setHasConflict(false);
         setConflictEtag(null);
         onSaved(result.card, result.etag);
@@ -484,6 +523,7 @@ export function ContactEditorSheet({
       baseline,
       cacheStore,
       ifMatch,
+      invalidateContactPhotoCaches,
       isOffline,
       mode,
       names,
@@ -1275,6 +1315,14 @@ export function ContactEditorSheet({
           </View>
         ) : null}
       </ScrollView>
+
+      <ContactPhotoCropModal
+        visible={cropAsset !== null}
+        asset={cropAsset}
+        manipulator={photoManipulator}
+        onCancel={() => setCropAsset(null)}
+        onConfirm={handleConfirmInteractiveCrop}
+      />
     </View>
   );
 

@@ -1,4 +1,13 @@
 export { HairlineDivider, type HairlineDividerProps } from './HairlineDivider';
+export {
+  PersonAvatar,
+  personAvatarHue,
+  personAvatarInitials,
+  personAvatarSwatch,
+  type PersonAvatarPhotoSource,
+  type PersonAvatarProps,
+  type PersonAvatarSwatch,
+} from './PersonAvatar';
 export { shadowTokenToStyle } from './shadows';
 export {
   SurfaceCard,

@@ -3,9 +3,11 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react-native';
 import React from 'react';
 import { Dimensions } from 'react-native';
+import * as GestureHandler from 'react-native-gesture-handler';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 
 import { MOBILE_CAPABILITIES } from '@/auth';
+import * as AuthorizedImageModule from '@/core/AuthorizedImage';
 import {
   OverlayDetailHost,
   openInAppLink,
@@ -1104,6 +1106,211 @@ describe('ContactEditorSheet', () => {
       });
     } finally {
       await view.unmount();
+    }
+  });
+
+  it('opens ContactPhotoCropModal, exports pinch/pan custom <=512x512 crop, saves, evicts AuthorizedImage cache, and invalidates ["mail", "sender-photos"]', async () => {
+    const metrics = mockViewport(390, 844);
+    const books = [makeBook({ id: 'ab_personal', writable: true, photos_writable: true })];
+    const original = makeDetail({
+      id: 'cnt_ada',
+      etag: '"etag-ada-v1"',
+      first_name: 'Ada',
+      last_name: 'Lovelace',
+      has_photo: true,
+      photo_url: '/api/v1/contacts/cnt_ada/photo',
+    });
+
+    const requests: RecordedRequest[] = [];
+    const fakeFetch: typeof fetch = async (input, init) => {
+      const req = input instanceof Request ? input : new Request(String(input), init);
+      const url = new URL(req.url);
+      const method = req.method.toUpperCase();
+      const rawBody = method !== 'GET' ? await req.text() : '';
+      const headers: Record<string, string> = {};
+      req.headers.forEach((v, k) => {
+        headers[k.toLowerCase()] = v;
+      });
+      requests.push({
+        method,
+        path: url.pathname,
+        search: url.search,
+        headers,
+        body: rawBody ? JSON.parse(rawBody) : undefined,
+      });
+
+      if (method === 'PATCH' && url.pathname === '/api/v1/contacts/cnt_ada') {
+        const parsedBody = rawBody ? (JSON.parse(rawBody) as { photo?: string }) : {};
+        const removed = parsedBody.photo === '';
+        return jsonResponse(
+          {
+            ...original,
+            etag: removed ? '"etag-ada-v3"' : '"etag-ada-v2"',
+            has_photo: !removed,
+            photo_url: removed ? undefined : '/api/v1/contacts/cnt_ada/photo',
+          },
+          200,
+          { ETag: removed ? '"etag-ada-v3"' : '"etag-ada-v2"' },
+        );
+      }
+      return jsonResponse({ title: 'Not found' }, 404);
+    };
+
+    const apiClient = createOutpostClient({
+      baseUrl: 'https://outpost.example.test',
+      fetch: fakeFetch,
+      auth: { mode: 'bearer', getAccessToken: async () => 'test-token' },
+    });
+
+    const cropCalls: { originX: number; originY: number; width: number; height: number }[] = [];
+    const resizeCalls: { width?: number; height?: number }[] = [];
+    const fakeManipulator = {
+      manipulate: jest.fn(() => ({
+        crop: jest.fn((rect: { originX: number; originY: number; width: number; height: number }) => {
+          cropCalls.push(rect);
+          return {
+            resize: jest.fn((size: { width?: number; height?: number }) => {
+              resizeCalls.push(size);
+              return {
+                renderAsync: jest.fn(async () => ({
+                  saveAsync: jest.fn(async () => ({
+                    uri: 'file:///cropped.jpg',
+                    width: size.width ?? 400,
+                    height: size.height ?? 400,
+                    base64: 'CUSTOMCROP',
+                  })),
+                })),
+              };
+            }),
+          };
+        }),
+      })),
+    };
+
+    const pickPhotoAsset = jest.fn().mockResolvedValue({
+      uri: 'file:///picked-landscape.jpg',
+      width: 1600,
+      height: 800,
+    });
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: 0 } },
+    });
+    const invalidateSpy = jest.spyOn(queryClient, 'invalidateQueries');
+    const evictSpy = jest.spyOn(AuthorizedImageModule, 'evictAuthorizedImageCache');
+    const onSaved = jest.fn();
+
+    const view = await render(
+      <QueryClientProvider client={queryClient}>
+        <SafeAreaProvider initialMetrics={metrics}>
+          <ThemeProvider initialMode="light">
+            <ContactEditorSheet
+              mode="edit"
+              contact={original}
+              etag={original.etag}
+              books={books}
+              apiClient={apiClient}
+              pickPhotoAsset={pickPhotoAsset}
+              photoManipulator={fakeManipulator}
+              onSaved={onSaved}
+              onClose={jest.fn()}
+            />
+          </ThemeProvider>
+        </SafeAreaProvider>
+      </QueryClientProvider>,
+    );
+
+    try {
+      // Pick photo opens interactive ContactPhotoCropModal (not silent center-crop)
+      await fireEvent.press(screen.getByTestId('contact-editor-photo-pick'));
+      await waitFor(() => {
+        expect(screen.getByTestId('contact-photo-crop-modal')).toBeTruthy();
+      });
+
+      // Pinch to 2x zoom and pan right (+200pt) to frame the left-center of the 1600x800 landscape photo
+      const getMockGesture = (
+        GestureHandler as unknown as {
+          __getMockGestureByTestId: (id: string) => {
+            handlers: {
+              onUpdate?: (e: Record<string, unknown>) => void;
+              onEnd?: (e: Record<string, unknown>, success: boolean) => void;
+            };
+          } | undefined;
+        }
+      ).__getMockGestureByTestId;
+
+      const pinchGesture = getMockGesture('contact-photo-crop-pinch');
+      const panGesture = getMockGesture('contact-photo-crop-pan');
+      const doubleTapGesture = getMockGesture('contact-photo-crop-double-tap');
+      expect(pinchGesture).toBeDefined();
+      expect(panGesture).toBeDefined();
+      expect(doubleTapGesture).toBeDefined();
+
+      // Double-tap zooms in to 2.5x and double-tap again resets back to 1.0x
+      await act(async () => {
+        doubleTapGesture?.handlers.onEnd?.({ x: 160, y: 160 }, true);
+      });
+      expect(screen.getByText('2.5×')).toBeTruthy();
+      await act(async () => {
+        doubleTapGesture?.handlers.onEnd?.({ x: 160, y: 160 }, true);
+      });
+      expect(screen.getByText('1.0×')).toBeTruthy();
+
+      await act(async () => {
+        pinchGesture?.handlers.onUpdate?.({ scale: 2 });
+        pinchGesture?.handlers.onEnd?.({ scale: 2 }, true);
+        panGesture?.handlers.onUpdate?.({ translationX: 200, translationY: 0 });
+        panGesture?.handlers.onEnd?.({ translationX: 200, translationY: 0 }, true);
+      });
+
+      // Confirm crop -> exports exact custom square crop <=512x512 (not silent 800x800 center crop!)
+      await fireEvent.press(screen.getByTestId('contact-photo-crop-confirm'));
+      await waitFor(() => {
+        expect(screen.queryByTestId('contact-photo-crop-modal')).toBeNull();
+      });
+
+      expect(cropCalls).toHaveLength(1);
+      // At 2x zoom on 1600x800, crop side is 400x400 (<=512, never upscaled) and shifted left of center (< 600)
+      expect(cropCalls[0]!.width).toBe(400);
+      expect(cropCalls[0]!.height).toBe(400);
+      expect(cropCalls[0]!.originX).toBeLessThan(600);
+      expect(resizeCalls[0]).toEqual({ width: 400, height: 400 });
+
+      // Save contact -> sends custom JPEG, evicts AuthorizedImage cache, invalidates ['mail', 'sender-photos']
+      await fireEvent.press(screen.getByTestId('contact-editor-save'));
+      await waitFor(() => {
+        expect(onSaved).toHaveBeenCalledWith(
+          expect.objectContaining({ id: 'cnt_ada' }),
+          '"etag-ada-v2"',
+        );
+      });
+
+      const patchReq = requests.find(
+        (r) => r.method === 'PATCH' && r.path === '/api/v1/contacts/cnt_ada',
+      );
+      expect(patchReq?.body).toEqual({
+        photo: 'data:image/jpeg;base64,CUSTOMCROP',
+      });
+      expect(evictSpy).toHaveBeenCalledWith('/api/v1/contacts/cnt_ada/photo', undefined);
+      expect(invalidateSpy).toHaveBeenCalledWith({
+        queryKey: ['mail', 'sender-photos'],
+      });
+
+      // Now remove photo and save -> sends photo: "" and also evicts + invalidates sender-photos
+      evictSpy.mockClear();
+      invalidateSpy.mockClear();
+      await fireEvent.press(screen.getByTestId('contact-editor-photo-remove'));
+      await fireEvent.press(screen.getByTestId('contact-editor-save'));
+      await waitFor(() => {
+        expect(onSaved).toHaveBeenCalledTimes(2);
+      });
+      expect(evictSpy).toHaveBeenCalledWith('/api/v1/contacts/cnt_ada/photo', undefined);
+      expect(invalidateSpy).toHaveBeenCalledWith({
+        queryKey: ['mail', 'sender-photos'],
+      });
+    } finally {
+      await view.unmount();
+      queryClient.clear();
     }
   });
 

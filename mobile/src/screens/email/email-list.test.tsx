@@ -38,10 +38,14 @@ import {
 } from './mail-preferences';
 
 import {
+  chunkSenderPhotoRequests,
   followUpDrawerBadge,
   groupEmailListItems,
   hydrateMailListIntoSearchIndex,
+  invalidateMailSenderPhotos,
   isPinnedFirstSelection,
+  lookupMailSenderPhotosBatch,
+  MAIL_QUERY_KEYS,
   normalizeConversationSummary,
   orderMailViews,
   resolveConfiguredSwipeAction,
@@ -330,7 +334,7 @@ describe('Wave 1 Email list domain logic (mail-queries)', () => {
     ).toBe(true);
   });
 
-  it('resolves sender avatar priority: Contact photo -> verified BIMI (DMARC + allowlisted) -> deterministic colored initials', () => {
+  it('resolves sender avatar priority: Contact photo -> server-verified BIMI (no client allowlist race drop) -> deterministic colored initials', () => {
     const contactPhoto: SenderPhoto = {
       email: 'maya@example.com',
       contact_id: 'cnt_1',
@@ -354,25 +358,14 @@ describe('Wave 1 Email list domain logic (mail-queries)', () => {
       sender: { name: 'Maya Lin', address: 'maya@example.com' },
       messageId: 'msg_bimi',
       photos,
-      remoteImageAllowlist: new Set(['maya@example.com']),
       dmarcPassed: true,
       isDark: false,
     });
     expect(contactResolved.kind).toBe('contact');
 
-    // 2. Verified BIMI logo used ONLY when DMARC passed + sender allowlisted
-    const bimiAllowed = resolveRowAvatar({
-      sender: { name: 'Brand Billing', address: 'billing@brand.example' },
-      messageId: 'msg_bimi',
-      photos,
-      remoteImageAllowlist: new Set(['billing@brand.example']),
-      dmarcPassed: true,
-      isDark: false,
-    });
-    expect(bimiAllowed.kind).toBe('bimi');
-
-    // BIMI blocked when sender is not on remote-image allowlist -> falls back to deterministic initials
-    const bimiBlocked = resolveRowAvatar({
+    // 2. Server-verified BIMI logo is trusted immediately without client-side allowlist race drops
+    //    (even when remoteImageAllowlist is empty or still loading).
+    const bimiWithoutAllowlist = resolveRowAvatar({
       sender: { name: 'Brand Billing', address: 'billing@brand.example' },
       messageId: 'msg_bimi',
       photos,
@@ -380,21 +373,89 @@ describe('Wave 1 Email list domain logic (mail-queries)', () => {
       dmarcPassed: true,
       isDark: false,
     });
-    expect(bimiBlocked.kind).toBe('initials');
-    if (bimiBlocked.kind === 'initials') {
-      expect(bimiBlocked.initials).toBe('BB');
-    }
+    expect(bimiWithoutAllowlist).toEqual({
+      kind: 'bimi',
+      url: '/api/v1/mail/messages/msg_bimi/bimi-logo',
+    });
 
-    // BIMI blocked when DMARC did not pass -> falls back to initials
+    // 3. BIMI blocked when DMARC explicitly failed -> falls back to deterministic initials
     const bimiNoDmarc = resolveRowAvatar({
       sender: { name: 'Brand Billing', address: 'billing@brand.example' },
       messageId: 'msg_bimi',
       photos,
-      remoteImageAllowlist: new Set(['billing@brand.example']),
       dmarcPassed: false,
       isDark: false,
     });
     expect(bimiNoDmarc.kind).toBe('initials');
+    if (bimiNoDmarc.kind === 'initials') {
+      expect(bimiNoDmarc.initials).toBe('BB');
+    }
+  });
+
+  it('chunks /api/v1/mail/sender-photos batches past 100 items and merges all results', async () => {
+    const items = Array.from({ length: 235 }, (_, idx) => ({
+      from: { name: `Sender ${idx}`, address: `sender${String(idx).padStart(3, '0')}@example.com` },
+      latestMessageId: `msg_${String(idx).padStart(3, '0')}`,
+    }));
+
+    const chunks = chunkSenderPhotoRequests(
+      items.map((item) => ({ email: item.from.address, messageId: item.latestMessageId })),
+    );
+    expect(chunks).toHaveLength(3);
+    expect(chunks[0]?.addresses).toHaveLength(100);
+    expect(chunks[1]?.addresses).toHaveLength(100);
+    expect(chunks[2]?.addresses).toHaveLength(35);
+    expect(chunks[2]?.messageIds).toHaveLength(35);
+
+    const postBodies: { addresses?: string[]; message_ids?: string[] }[] = [];
+    const fakeClient = {
+      POST: jest.fn(async (_path: string, init?: { body?: { addresses?: string[]; message_ids?: string[] } }) => {
+        const body = init?.body ?? {};
+        postBodies.push(body);
+        const batchItems: SenderPhoto[] = [];
+        if (body.addresses?.includes('sender234@example.com')) {
+          batchItems.push({
+            email: 'sender234@example.com',
+            contact_id: 'cnt_234',
+            photo_url: '/api/v1/contacts/cnt_234/photo',
+            source: 'contact',
+          });
+        }
+        if (body.message_ids?.includes('msg_150')) {
+          batchItems.push({
+            email: 'sender150@example.com',
+            message_id: 'msg_150',
+            photo_url: '/api/v1/mail/messages/msg_150/bimi-logo',
+            source: 'bimi',
+          });
+        }
+        return {
+          data: { items: batchItems },
+          error: undefined,
+          response: new Response(JSON.stringify({ items: batchItems }), { status: 200 }),
+        };
+      }),
+    } as unknown as OutpostApiClient;
+
+    const merged = await lookupMailSenderPhotosBatch(fakeClient, items);
+    expect(postBodies).toHaveLength(3);
+    for (const body of postBodies) {
+      expect((body.addresses ?? []).length).toBeLessThanOrEqual(100);
+      expect((body.message_ids ?? []).length).toBeLessThanOrEqual(100);
+    }
+    expect(merged.get('email:sender234@example.com')?.photo_url).toBe('/api/v1/contacts/cnt_234/photo');
+    expect(merged.get('msg:msg_150')?.photo_url).toBe('/api/v1/mail/messages/msg_150/bimi-logo');
+  });
+
+  it('invalidates ["mail", "sender-photos"] cache via invalidateMailSenderPhotos', async () => {
+    const queryClient = new QueryClient();
+    const invalidateSpy = jest.spyOn(queryClient, 'invalidateQueries');
+    await invalidateMailSenderPhotos(queryClient);
+    expect(invalidateSpy).toHaveBeenCalledWith({
+      queryKey: MAIL_QUERY_KEYS.senderPhotosPrefix,
+    });
+    expect(MAIL_QUERY_KEYS.senderPhotosPrefix).toEqual(['mail', 'sender-photos']);
+    queryClient.clear();
   });
 
   it('orders built-in Mail Views honoring hidden views, appends rule views, and computes Follow-ups badge strictly on due_count > 0', () => {
@@ -1581,6 +1642,88 @@ describe('EmailScreen live integration (grouped vs flat, Pending Changes swipes,
     } finally {
       await phoneView.unmount();
       phoneQueryClient.clear();
+    }
+  });
+
+  it('renders Contact photos and BIMI SVGs via SvgXml in EmailRow without client-side allowlist race drop', async () => {
+    const svgDataUri =
+      'data:image/svg+xml;utf8,' +
+      encodeURIComponent(
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 36 36"><circle cx="18" cy="18" r="16" fill="#2563eb"/></svg>',
+      );
+    const contactDataUri = 'data:image/png;base64,iVBORw==';
+
+    const contactRow = normalizeConversationSummary(
+      makeConversation({
+        id: 'thr_contact_avatar',
+        latest_message_id: 'msg_contact_1',
+        from: { name: 'Maya Lin', address: 'maya@example.com' },
+        subject: 'Contact photo row',
+      }),
+    );
+    const bimiRow = normalizeConversationSummary(
+      makeConversation({
+        id: 'thr_bimi_avatar',
+        latest_message_id: 'msg_bimi_1',
+        from: { name: 'Acme Billing', address: 'billing@acme.example' },
+        subject: 'BIMI SVG row',
+      }),
+    );
+
+    const view = await render(
+      <ThemeProvider initialMode="light">
+        <>
+          <EmailRow
+            item={contactRow}
+            selected={false}
+            checked={false}
+            selectionMode={false}
+            isLast={false}
+            rowDensity="comfortable"
+            showAvatar
+            avatar={{ kind: 'contact', url: contactDataUri, contactId: 'cnt_maya' }}
+            showAccountColorBar={false}
+            swipeLeftConfig="archive"
+            swipeRightConfig="toggle_read"
+            openSwipeSide={null}
+            onOpenSwipeChange={jest.fn()}
+            onPress={jest.fn()}
+            onLongPress={jest.fn()}
+            onToggleCheck={jest.fn()}
+            onExecuteSwipeAction={jest.fn()}
+          />
+          <EmailRow
+            item={bimiRow}
+            selected={false}
+            checked={false}
+            selectionMode={false}
+            isLast
+            rowDensity="comfortable"
+            showAvatar
+            avatar={{ kind: 'bimi', url: svgDataUri }}
+            showAccountColorBar={false}
+            swipeLeftConfig="archive"
+            swipeRightConfig="toggle_read"
+            openSwipeSide={null}
+            onOpenSwipeChange={jest.fn()}
+            onPress={jest.fn()}
+            onLongPress={jest.fn()}
+            onToggleCheck={jest.fn()}
+            onExecuteSwipeAction={jest.fn()}
+          />
+        </>
+      </ThemeProvider>,
+    );
+
+    try {
+      const contactImg = screen.getByTestId('email-avatar-image-thr_contact_avatar');
+      expect(contactImg.props.source).toEqual({ uri: contactDataUri });
+
+      // BIMI SVG must render via SvgXml (RNSVGSvgView), never RN <Image>
+      const bimiSvg = screen.getByTestId('email-avatar-image-thr_bimi_avatar');
+      expect(bimiSvg.type).toBe('RNSVGSvgView');
+    } finally {
+      await view.unmount();
     }
   });
 });

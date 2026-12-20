@@ -54,12 +54,16 @@ import type { MailMarkReadDelay } from '../settings/mail-settings-service';
 import { MessageReaderCard } from './MessageReaderCard';
 import { PersonActionSheet } from './PersonActionSheet';
 import {
+  buildSenderPhotoBatchKey,
   buildSnoozePresets,
   canOverrideMailView,
   executeMailTriageAction,
   folderDisplayLabel,
+  invalidateMailSenderPhotos,
+  lookupSenderPhotosForTargets,
   MAIL_QUERY_KEYS,
   normalizeSenderEmail,
+  resolveRowAvatar,
   type EmailListItem,
   type MailAccountResource,
   type MailAddress,
@@ -70,6 +74,8 @@ import {
   type MailMessageDetail,
   type MailTriageActionKind,
   type MailViewResource,
+  type SenderPhoto,
+  type SenderPhotoTarget,
 } from './mail-queries';
 
 /** Tablet dwell delay before auto-marking an unread selection read when `mail_mark_read_delay === 'short_pause'`. */
@@ -124,6 +130,7 @@ export interface EmailThreadViewProps {
   readonly threadId?: string;
   readonly messageId?: string;
   readonly item?: EmailListItem;
+  readonly senderPhotos?: ReadonlyMap<string, SenderPhoto>;
   readonly folderRole?: string;
   readonly accounts?: readonly MailAccountResource[];
   readonly folders?: readonly MailFolderResource[];
@@ -181,6 +188,7 @@ export function EmailThreadView({
   threadId,
   messageId,
   item,
+  senderPhotos: providedSenderPhotos,
   folderRole,
   accounts = [],
   folders = [],
@@ -212,8 +220,9 @@ export function EmailThreadView({
   const mobileRuntime = useOptionalMobileRuntime();
   const layout = useResponsiveLayout();
   const insets = useSafeAreaInsets();
-  const { theme, effectiveSurface } = useTheme();
+  const { theme, colorScheme, effectiveSurface } = useTheme();
   const { colors, radii, shadows, spacing, typography } = theme;
+  const isDark = colorScheme === 'dark';
   const queryClient = useQueryClient();
 
   const apiClient =
@@ -576,6 +585,80 @@ export function EmailThreadView({
   const [moveOpen, setMoveOpen] = useState(false);
   const [viewsOpen, setViewsOpen] = useState(false);
   const [actionFeedback, setActionFeedback] = useState<string | null>(null);
+
+  // Fetch Contact photos & verified BIMI logos for all messages and people in this thread
+  const threadPhotoTargets = useMemo<readonly SenderPhotoTarget[]>(() => {
+    const targets: SenderPhotoTarget[] = [];
+    for (const msg of threadMessages) {
+      targets.push({
+        email: msg.from?.address,
+        messageId: msg.id,
+      });
+      for (const recipient of msg.to ?? []) {
+        targets.push({ email: recipient.address });
+      }
+      const detailMsg = msg as MailMessageDetail;
+      for (const recipient of detailMsg.cc ?? []) {
+        targets.push({ email: recipient.address });
+      }
+      for (const recipient of detailMsg.bcc ?? []) {
+        targets.push({ email: recipient.address });
+      }
+      for (const recipient of detailMsg.reply_to ?? []) {
+        targets.push({ email: recipient.address });
+      }
+    }
+    return targets;
+  }, [threadMessages]);
+
+  const threadPhotoKey = useMemo(
+    () => buildSenderPhotoBatchKey(threadPhotoTargets),
+    [threadPhotoTargets],
+  );
+
+  const threadSenderPhotosQuery = useQuery<ReadonlyMap<string, SenderPhoto>>({
+    queryKey: MAIL_QUERY_KEYS.senderPhotos(threadPhotoKey),
+    enabled: Boolean(apiClient) && !isOffline && threadPhotoKey.length > 0,
+    staleTime: 30_000,
+    queryFn: async ({ signal }) => {
+      if (!apiClient) {
+        return new Map();
+      }
+      return lookupSenderPhotosForTargets(apiClient, threadPhotoTargets, signal);
+    },
+  });
+
+  const mergedSenderPhotos = useMemo<ReadonlyMap<string, SenderPhoto>>(() => {
+    const fetched = threadSenderPhotosQuery.data;
+    if (!providedSenderPhotos || providedSenderPhotos.size === 0) {
+      return fetched ?? new Map();
+    }
+    if (!fetched || fetched.size === 0) {
+      return providedSenderPhotos;
+    }
+    const merged = new Map(providedSenderPhotos);
+    for (const [key, photo] of fetched) {
+      merged.set(key, photo);
+    }
+    return merged;
+  }, [providedSenderPhotos, threadSenderPhotosQuery.data]);
+
+  const activePersonAvatar = useMemo(() => {
+    if (!activePerson) {
+      return null;
+    }
+    const matchingMsg = threadMessages.find(
+      (m) =>
+        normalizeSenderEmail(m.from?.address) === normalizeSenderEmail(activePerson.address),
+    );
+    return resolveRowAvatar({
+      sender: activePerson,
+      messageId: matchingMsg?.id,
+      photos: mergedSenderPhotos,
+      instanceUrl,
+      isDark,
+    });
+  }, [activePerson, instanceUrl, isDark, mergedSenderPhotos, threadMessages]);
 
   // Folder suggestions (Suggested + Recent) for Move to folder sheet
   const suggestionsKey = `${activeAccountId}:${activeMessageIds.join(',')}`;
@@ -1246,6 +1329,7 @@ export function EmailThreadView({
                 calendarDefaultId={calendarDefaultId}
                 dateTimePrefs={dateTimePrefs}
                 vipEmails={vipEmails}
+                senderPhotos={mergedSenderPhotos}
                 apiClient={apiClient}
                 queueEngine={queueEngine}
                 cacheStore={cacheStore}
@@ -1277,6 +1361,14 @@ export function EmailThreadView({
       <PersonActionSheet
         visible={activePerson !== null}
         person={activePerson}
+        photoUrl={
+          activePersonAvatar &&
+          (activePersonAvatar.kind === 'contact' || activePersonAvatar.kind === 'bimi')
+            ? activePersonAvatar.url
+            : null
+        }
+        photoSource={activePersonAvatar?.kind === 'bimi' ? 'bimi' : 'contact'}
+        instanceUrl={instanceUrl}
         isVip={Boolean(
           activePerson?.address && vipEmails.has(normalizeSenderEmail(activePerson.address)),
         )}
@@ -1284,6 +1376,9 @@ export function EmailThreadView({
         isOffline={isOffline}
         apiClient={apiClient}
         onClose={() => setActivePerson(null)}
+        onContactAdded={() => {
+          void invalidateMailSenderPhotos(queryClient);
+        }}
         onVipChanged={() => {
           void queryClient.invalidateQueries({ queryKey: MAIL_QUERY_KEYS.vips });
         }}

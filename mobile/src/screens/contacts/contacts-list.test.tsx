@@ -19,6 +19,7 @@ import { ThemeProvider, type ModePreference, type SurfaceStyle } from '@/theme';
 import { AlphabetRail, resolveRailLetterAtY } from './AlphabetRail';
 import { ContactsBulkBar } from './ContactsBulkBar';
 import { ContactsDrawerContent } from './ContactsDrawerContent';
+import { ContactsListPane } from './ContactsListPane';
 import { ContactsScreen } from './ContactsScreen';
 import {
   ADDRESS_BOOK_COLOR_PRESETS,
@@ -1386,6 +1387,72 @@ describe('ContactsScreen end-to-end directory integration', () => {
       }
     },
   );
+
+  it('renders contact.photo_url in ContactsListPane directory rows via PersonAvatar with initials fallback', async () => {
+    const book = makeBook({ id: 'ab_personal', name: 'Personal' });
+    const photoUri = 'data:image/jpeg;base64,/9j/4A==';
+    const contactWithPhoto = makeContact({
+      id: 'cnt_maya',
+      first_name: 'Maya',
+      last_name: 'Lin',
+      display_name: 'Maya Lin',
+      email: 'maya@example.com',
+      photo_url: photoUri,
+    });
+    const contactWithoutPhoto = makeContact({
+      id: 'cnt_no_photo',
+      first_name: 'Grace',
+      last_name: 'Hopper',
+      display_name: 'Grace Hopper',
+      email: 'grace@example.com',
+      photo_url: undefined,
+    });
+
+    const view = await render(
+      <ThemeProvider initialMode="light">
+        <ContactsListPane
+          contacts={[contactWithPhoto, contactWithoutPhoto]}
+          books={[book]}
+          groupsByBook={{}}
+          sections={[]}
+          totalCount={2}
+          sort="first"
+          onToggleSort={jest.fn()}
+          showBookColorBar={false}
+          selectedContactId={null}
+          onSelectContact={jest.fn()}
+          selectionMode={false}
+          selectedIds={new Set()}
+          onToggleSelectionMode={jest.fn()}
+          onToggleSelectContact={jest.fn()}
+          onEnterSelectionWithContact={jest.fn()}
+          onClearSelection={jest.fn()}
+          activeLetter={null}
+          isJumped={false}
+          onJumpToLetter={jest.fn()}
+          onJumpToTop={jest.fn()}
+          syncBanner={null}
+          onOpenSyncSettings={jest.fn()}
+          bulkBusy={false}
+          onBulkCopyToBook={jest.fn()}
+          onBulkMoveToBook={jest.fn()}
+          onBulkAddToGroup={jest.fn()}
+          onBulkDelete={jest.fn()}
+        />
+      </ThemeProvider>,
+    );
+
+    try {
+      const img = screen.getByTestId('contact-avatar-image-cnt_maya');
+      expect(img.props.source).toEqual({ uri: photoUri });
+      expect(screen.queryByTestId('contact-avatar-initials-cnt_maya')).toBeNull();
+
+      expect(screen.getByTestId('contact-avatar-initials-cnt_no_photo').props.children).toBe('GH');
+      expect(screen.queryByTestId('contact-avatar-image-cnt_no_photo')).toBeNull();
+    } finally {
+      await view.unmount();
+    }
+  });
 });
 
 
