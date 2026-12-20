@@ -5,10 +5,11 @@ import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { usePullToRefresh } from '@/core';
 import { useResponsiveLayout } from '@/layout';
 import {
-  ShellHeaderPicker,
+  AppDrawer,
+  AppDrawerTitleTrigger,
+  resolveAppDrawerMode,
   useShellHeaderSlot,
   useShellRouteReselect,
-  type ShellHeaderPickerOption,
   type ShellHeaderSlotConfig,
 } from '@/navigation';
 import { SurfaceSection, TwoPaneLayout } from '@/surfaces';
@@ -24,6 +25,7 @@ import { useTheme } from '@/theme';
 import { TaskDetailPane } from './TaskDetailPane';
 import { TaskListRow } from './TaskListRow';
 import { TasksBoardView } from './TasksBoardView';
+import { TasksDrawerContent, type TasksTagCount } from './TasksDrawerContent';
 import { TasksToolbar } from './TasksToolbar';
 import {
   filterTasks,
@@ -53,6 +55,7 @@ export function TasksScreen({ initialTasks = syntheticTasks }: TasksScreenProps)
   const layout = useResponsiveLayout();
   const { theme, effectiveSurface } = useTheme();
   const { colors, radii, spacing, typography } = theme;
+  const drawerMode = resolveAppDrawerMode(layout.windowWidth, layout.isPhone);
 
   const [tasks, setTasks] = useState<readonly SyntheticTask[]>(initialTasks);
   const [previousColumnById, setPreviousColumnById] = useState<
@@ -60,6 +63,10 @@ export function TasksScreen({ initialTasks = syntheticTasks }: TasksScreenProps)
   >({});
   const [listFilter, setListFilter] = useState<string>('all');
   const [statusFilter, setStatusFilter] = useState<TasksStatusFilter>('all');
+  const [activeTags, setActiveTags] = useState<readonly string[]>([]);
+  const [drawerOpen, setDrawerOpen] = useState<boolean>(
+    () => drawerMode === 'persistent',
+  );
   const [requestedViewMode, setRequestedViewMode] = useState<TasksViewMode>('list');
   const [selectedTaskId, setSelectedTaskId] = useState<string>(initialTasks[0]?.id ?? '');
   const [detailOpen, setDetailOpen] = useState(false);
@@ -80,10 +87,27 @@ export function TasksScreen({ initialTasks = syntheticTasks }: TasksScreenProps)
     [tasks],
   );
 
-  const visibleTasks = useMemo(
-    () => filterTasks(tasks, listFilter, statusFilter),
-    [tasks, listFilter, statusFilter],
-  );
+  const visibleTasks = useMemo(() => {
+    const base = filterTasks(tasks, listFilter, statusFilter);
+    if (activeTags.length === 0) {
+      return base;
+    }
+    return base.filter((task) =>
+      activeTags.every((tag) => task.tags.includes(tag)),
+    );
+  }, [tasks, listFilter, statusFilter, activeTags]);
+
+  const tagCounts = useMemo<readonly TasksTagCount[]>(() => {
+    const map = new Map<string, number>();
+    for (const task of tasks) {
+      for (const tag of task.tags) {
+        map.set(tag, (map.get(tag) ?? 0) + 1);
+      }
+    }
+    return [...map.entries()]
+      .map(([tag, count]) => ({ tag, count }))
+      .sort((a, b) => b.count - a.count || a.tag.localeCompare(b.tag));
+  }, [tasks]);
 
   const selectedTask = useMemo(() => {
     const exact = visibleTasks.find((t) => t.id === selectedTaskId);
@@ -215,70 +239,68 @@ export function TasksScreen({ initialTasks = syntheticTasks }: TasksScreenProps)
     if (listFilter !== 'all') {
       return `list:${listFilter}`;
     }
-    return `status:${statusFilter}`;
+    return `view:${statusFilter}`;
   }, [listFilter, statusFilter]);
 
-  const handleSelectHeaderOption = useCallback((optionId: string) => {
-    if (optionId.startsWith('status:')) {
-      const nextStatus = optionId.slice('status:'.length) as TasksStatusFilter;
-      setListFilter('all');
-      setStatusFilter(nextStatus);
-    } else if (optionId.startsWith('list:')) {
-      const nextListId = optionId.slice('list:'.length);
-      setListFilter(nextListId);
-      setStatusFilter('all');
+  const activeScopeTitle = useMemo(() => {
+    if (listFilter !== 'all') {
+      return syntheticTaskLists.find((l) => l.id === listFilter)?.name ?? 'Tasks';
     }
+    switch (statusFilter) {
+      case 'active':
+        return 'Active';
+      case 'high':
+        return 'High Priority';
+      case 'done':
+        return 'Completed';
+      default:
+        return 'All Tasks';
+    }
+  }, [listFilter, statusFilter]);
+
+  const handleSelectHeaderOption = useCallback(
+    (optionId: string) => {
+      if (optionId.startsWith('view:')) {
+        const nextStatus = optionId.slice('view:'.length) as TasksStatusFilter;
+        setListFilter('all');
+        setStatusFilter(nextStatus);
+      } else if (optionId.startsWith('list:')) {
+        const nextListId = optionId.slice('list:'.length);
+        setListFilter(nextListId);
+        setStatusFilter('all');
+      }
+      setDetailOpen(false);
+      if (drawerMode === 'overlay') {
+        setDrawerOpen(false);
+      }
+    },
+    [drawerMode],
+  );
+
+  const handleToggleTag = useCallback((tag: string) => {
+    setActiveTags((prev) =>
+      prev.includes(tag) ? prev.filter((item) => item !== tag) : [...prev, tag],
+    );
     setDetailOpen(false);
   }, []);
 
-  const listPickerOptions = useMemo<readonly ShellHeaderPickerOption[]>(
-    () => [
-      {
-        id: 'status:all',
-        label: 'All Tasks',
-        count: listCounts.all ?? 0,
-        testID: 'tasks-list-filter-all',
-      },
-      {
-        id: 'status:active',
-        label: 'Active',
-        count: activeCount,
-        testID: 'tasks-status-filter-active',
-      },
-      {
-        id: 'status:high',
-        label: 'High priority',
-        count: highCount,
-        testID: 'tasks-status-filter-high',
-      },
-      {
-        id: 'status:done',
-        label: 'Done',
-        count: doneCount,
-        testID: 'tasks-status-filter-done',
-      },
-      ...syntheticTaskLists.map((list) => ({
-        id: `list:${list.id}`,
-        label: list.name,
-        count: listCounts[list.id] ?? 0,
-        testID: `tasks-list-filter-${list.id}`,
-      })),
-    ],
-    [activeCount, doneCount, highCount, listCounts],
-  );
+  const handleClearTags = useCallback(() => {
+    setActiveTags([]);
+  }, []);
+
+  const handleToggleDrawer = useCallback(() => {
+    setDrawerOpen((prev) => !prev);
+  }, []);
 
   const headerSlot = useMemo<ShellHeaderSlotConfig>(
     () => ({
       title: (
-        <ShellHeaderPicker
+        <AppDrawerTitleTrigger
           testID="tasks-list-picker"
-          menuTitle="Tasks"
-          accessibilityPrefix="Tasks view"
-          selectedId={selectedViewOptionId}
-          options={listPickerOptions}
-          showTriggerCount
-          triggerCountTestID="tasks-list-picker-count"
-          onSelect={handleSelectHeaderOption}
+          title={activeScopeTitle}
+          open={drawerOpen}
+          onPress={handleToggleDrawer}
+          accessibilityLabel={`Tasks: ${activeScopeTitle}`}
         />
       ),
       rightActions: layout.canShowTasksBoard ? (
@@ -368,17 +390,17 @@ export function TasksScreen({ initialTasks = syntheticTasks }: TasksScreenProps)
       hasAttachedStrip: false,
     }),
     [
+      activeScopeTitle,
       activeViewMode,
       colors.accentText,
       colors.bgElevated,
       colors.bgHover,
       colors.borderHairline,
       colors.textSecondary,
-      handleSelectHeaderOption,
+      drawerOpen,
+      handleToggleDrawer,
       layout.canShowTasksBoard,
-      listPickerOptions,
       radii.xs,
-      selectedViewOptionId,
       typography.caption,
     ],
   );
@@ -491,6 +513,37 @@ export function TasksScreen({ initialTasks = syntheticTasks }: TasksScreenProps)
     emptyDetail
   );
 
+  const drawerContent = useMemo(
+    () => (
+      <TasksDrawerContent
+        selectedScopeId={selectedViewOptionId}
+        totalCount={listCounts.all ?? 0}
+        activeCount={activeCount}
+        highCount={highCount}
+        doneCount={doneCount}
+        lists={syntheticTaskLists}
+        listCounts={listCounts}
+        tags={tagCounts}
+        activeTags={activeTags}
+        onSelectScope={handleSelectHeaderOption}
+        onToggleTag={handleToggleTag}
+        onClearTags={handleClearTags}
+      />
+    ),
+    [
+      activeCount,
+      activeTags,
+      doneCount,
+      handleClearTags,
+      handleSelectHeaderOption,
+      handleToggleTag,
+      highCount,
+      listCounts,
+      selectedViewOptionId,
+      tagCounts,
+    ],
+  );
+
   return (
     <View
       testID="tasks-screen"
@@ -513,78 +566,86 @@ export function TasksScreen({ initialTasks = syntheticTasks }: TasksScreenProps)
         />
       ) : null}
 
-      <View style={styles.body}>
-        {activeViewMode === 'board' ? (
-          <TasksBoardView
-            columns={syntheticTaskColumns}
-            tasks={visibleTasks}
-            onToggleComplete={handleToggleComplete}
-            onMoveToColumn={handleMoveToColumn}
-            onToggleSubtask={handleToggleSubtask}
-            refreshing={refreshing}
-            onRefresh={onRefresh}
-          />
-        ) : (
-          <TwoPaneLayout
-            testID="tasks-list-layout"
-            listPane={listPane}
-            detailPane={detailPane}
-            emptyDetail={emptyDetail}
-            hasSelection={Boolean(selectedTask)}
-            isDetailOpen={detailOpen}
-            onBack={() => setDetailOpen(false)}
-            backLabel="Back to tasks"
-          />
-        )}
+      <AppDrawer
+        testID="tasks-app-drawer"
+        title="Tasks"
+        open={drawerOpen}
+        onOpenChange={setDrawerOpen}
+        drawerContent={drawerContent}
+      >
+        <View style={styles.body}>
+          {activeViewMode === 'board' ? (
+            <TasksBoardView
+              columns={syntheticTaskColumns}
+              tasks={visibleTasks}
+              onToggleComplete={handleToggleComplete}
+              onMoveToColumn={handleMoveToColumn}
+              onToggleSubtask={handleToggleSubtask}
+              refreshing={refreshing}
+              onRefresh={onRefresh}
+            />
+          ) : (
+            <TwoPaneLayout
+              testID="tasks-list-layout"
+              listPane={listPane}
+              detailPane={detailPane}
+              emptyDetail={emptyDetail}
+              hasSelection={Boolean(selectedTask)}
+              isDetailOpen={detailOpen}
+              onBack={() => setDetailOpen(false)}
+              backLabel="Back to tasks"
+            />
+          )}
 
-        {undoBanner ? (
-          <View
-            testID="tasks-undo-banner"
-            accessibilityRole="alert"
-            style={[
-              styles.undoBanner,
-              {
-                backgroundColor: colors.bgElevated,
-                borderColor: colors.borderStrong,
-                borderRadius: effectiveSurface === 'flat' ? radii.xs : radii.md,
-                margin: spacing.md,
-              },
-            ]}
-          >
-            <Text
-              numberOfLines={1}
-              style={[typography.secondary, styles.undoLabel, { color: colors.textPrimary }]}
-            >
-              {`Completed · ${undoBanner.title}`}
-            </Text>
-            <Pressable
-              testID="tasks-undo-button"
-              onPress={handleUndoComplete}
-              accessibilityRole="button"
-              accessibilityLabel="Undo complete task"
-              style={({ pressed }) => [
-                styles.undoAction,
+          {undoBanner ? (
+            <View
+              testID="tasks-undo-banner"
+              accessibilityRole="alert"
+              style={[
+                styles.undoBanner,
                 {
-                  borderRadius: radii.xs,
-                  backgroundColor: pressed ? colors.bgHover : colors.selectionBg,
+                  backgroundColor: colors.bgElevated,
+                  borderColor: colors.borderStrong,
+                  borderRadius: effectiveSurface === 'flat' ? radii.xs : radii.md,
+                  margin: spacing.md,
                 },
               ]}
             >
-              <Undo2 size={13} color={colors.accentText} strokeWidth={2} />
-              <Text style={[typography.caption, { color: colors.accentText }]}>Undo</Text>
-            </Pressable>
-            <Pressable
-              testID="tasks-undo-dismiss"
-              onPress={() => setUndoBanner(null)}
-              hitSlop={8}
-              accessibilityRole="button"
-              accessibilityLabel="Dismiss notice"
-            >
-              <X size={15} color={colors.textMuted} strokeWidth={1.8} />
-            </Pressable>
-          </View>
-        ) : null}
-      </View>
+              <Text
+                numberOfLines={1}
+                style={[typography.secondary, styles.undoLabel, { color: colors.textPrimary }]}
+              >
+                {`Completed · ${undoBanner.title}`}
+              </Text>
+              <Pressable
+                testID="tasks-undo-button"
+                onPress={handleUndoComplete}
+                accessibilityRole="button"
+                accessibilityLabel="Undo complete task"
+                style={({ pressed }) => [
+                  styles.undoAction,
+                  {
+                    borderRadius: radii.xs,
+                    backgroundColor: pressed ? colors.bgHover : colors.selectionBg,
+                  },
+                ]}
+              >
+                <Undo2 size={13} color={colors.accentText} strokeWidth={2} />
+                <Text style={[typography.caption, { color: colors.accentText }]}>Undo</Text>
+              </Pressable>
+              <Pressable
+                testID="tasks-undo-dismiss"
+                onPress={() => setUndoBanner(null)}
+                hitSlop={8}
+                accessibilityRole="button"
+                accessibilityLabel="Dismiss notice"
+              >
+                <X size={15} color={colors.textMuted} strokeWidth={1.8} />
+              </Pressable>
+            </View>
+          ) : null}
+        </View>
+      </AppDrawer>
     </View>
   );
 }

@@ -72,13 +72,15 @@ describe('NotesScreen & keyboard-attached FormattingBar', () => {
     const titleSlot = screen.getByTestId('shell-header-title-slot');
     const folderPicker = within(titleSlot).getByTestId('notes-folder-picker');
     expect(StyleSheet.flatten(folderPicker.props.style).minHeight).toBeGreaterThanOrEqual(44);
-    expect(screen.getByTestId('notes-folder-picker-count').props.children).toBe(
-      syntheticNotes.length,
-    );
 
-    // Opening the header picker exposes All Notes + every folder.
+    // Opening the header title trigger opens the Notes App Drawer with views, folders, tags, and Recently deleted.
     await fireEvent.press(folderPicker);
+    expect(screen.getByTestId('notes-app-drawer-overlay')).toBeTruthy();
     expect(screen.getByTestId('notes-folder-all')).toBeTruthy();
+    expect(screen.getByTestId('notes-view-pinned')).toBeTruthy();
+    expect(screen.getByTestId('notes-view-scratchpad')).toBeTruthy();
+    expect(screen.getByTestId('notes-drawer-tags-section')).toBeTruthy();
+    expect(screen.getByTestId('notes-view-deleted')).toBeTruthy();
     for (const folder of syntheticNoteFolders) {
       expect(screen.getByTestId(`notes-folder-${folder.id}`)).toBeTruthy();
     }
@@ -87,13 +89,25 @@ describe('NotesScreen & keyboard-attached FormattingBar', () => {
     const firstNote = syntheticNotes[0]!;
     expect(screen.getByTestId(`note-pin-indicator-${firstNote.id}`)).toBeTruthy();
 
-    // Filter to Field Notes folder via header picker.
+    // Filter to Field Notes folder via App Drawer (auto-closes overlay drawer).
     await fireEvent.press(screen.getByTestId('notes-folder-nfd_field_notes'));
+    expect(screen.queryByTestId('notes-app-drawer-overlay')).toBeNull();
     const fieldNotes = syntheticNotes.filter(
       (n) => n.note_folder_id === 'nfd_field_notes',
     );
     expect(screen.getByTestId(`note-row-${fieldNotes[0]!.id}`)).toBeTruthy();
     expect(screen.queryByTestId(`note-row-${firstNote.id}`)).toBeNull();
+
+    // Filter by tag inside the Notes App Drawer.
+    await fireEvent.press(screen.getByTestId('notes-folder-picker'));
+    await fireEvent.press(screen.getByTestId('notes-folder-all'));
+    await fireEvent.press(screen.getByTestId('notes-folder-picker'));
+    await fireEvent.press(screen.getByTestId('notes-drawer-tag-print'));
+    const printNote = syntheticNotes.find((n) => n.tags.includes('print'))!;
+    expect(screen.getByTestId(`note-row-${printNote.id}`)).toBeTruthy();
+    expect(screen.queryByTestId(`note-row-${firstNote.id}`)).toBeNull();
+    await fireEvent.press(screen.getByTestId('notes-drawer-tags-clear'));
+    await fireEvent.press(screen.getByTestId('notes-folder-nfd_field_notes'));
 
     // Open a note into single-pane editor.
     await fireEvent.press(screen.getByTestId(`note-row-${fieldNotes[0]!.id}`));
