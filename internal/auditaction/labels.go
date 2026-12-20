@@ -14,6 +14,8 @@ var labels = map[string]string{
 	"admin.ai_embeddings_tested":                "Tested semantic search connection",
 	"admin.ai_model_deleted":                    "Deleted an AI model file",
 	"admin.ai_model_download_started":           "Started downloading an AI model",
+	"admin.external_lookups_disabled":           "Turned off optional external lookups",
+	"admin.external_lookups_enabled":            "Turned on optional external lookups",
 	"admin.general_settings_updated":            "Changed general settings",
 	"admin.invite_created":                      "Created an invite",
 	"admin.invite_email_failed":                 "Could not email an invite link",

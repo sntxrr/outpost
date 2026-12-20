@@ -431,14 +431,16 @@ describe('named capability gating (ADR-0037)', () => {
     expect(withoutCap.has(MOBILE_CAPABILITIES.CALENDAR_RESPONSE_IDEMPOTENCY)).toBe(false);
   });
 
-  it('registers Wave 3 drive_folder_summary, notes_batch_content, and task_waiting_on_email mapped to Outpost 1.1.0', () => {
+  it('registers Wave 3 drive_folder_summary, external_lookups_preference, notes_batch_content, and task_waiting_on_email mapped to Outpost 1.1.0', () => {
     const wave3Capabilities = [
       MOBILE_CAPABILITIES.DRIVE_FOLDER_SUMMARY,
+      MOBILE_CAPABILITIES.EXTERNAL_LOOKUPS_PREFERENCE,
       MOBILE_CAPABILITIES.NOTES_BATCH_CONTENT,
       MOBILE_CAPABILITIES.TASK_WAITING_ON_EMAIL,
     ] as const;
     expect(wave3Capabilities).toEqual([
       'drive_folder_summary',
+      'external_lookups_preference',
       'notes_batch_content',
       'task_waiting_on_email',
     ]);
@@ -449,9 +451,11 @@ describe('named capability gating (ADR-0037)', () => {
     }
 
     const gate = createCapabilityGate([
+      MOBILE_CAPABILITIES.EXTERNAL_LOOKUPS_PREFERENCE,
       MOBILE_CAPABILITIES.NOTES_BATCH_CONTENT,
       MOBILE_CAPABILITIES.TASK_WAITING_ON_EMAIL,
     ]);
+    expect(gate.has(MOBILE_CAPABILITIES.EXTERNAL_LOOKUPS_PREFERENCE)).toBe(true);
     expect(gate.has(MOBILE_CAPABILITIES.NOTES_BATCH_CONTENT)).toBe(true);
     expect(gate.has(MOBILE_CAPABILITIES.TASK_WAITING_ON_EMAIL)).toBe(true);
     expect(gate.has(MOBILE_CAPABILITIES.DRIVE_FOLDER_SUMMARY)).toBe(false);

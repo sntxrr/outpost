@@ -51,6 +51,7 @@ type capabilityOutput struct {
 			CalendarSubscriptions bool `json:"calendar_subscriptions"`
 			Mail                  bool `json:"mail" doc:"True when Email, including Email search, is available."`
 			WebPush               bool `json:"web_push" doc:"True when background desktop notifications (Web Push) are enabled on this Instance."`
+			ExternalLookups       bool `json:"external_lookups" doc:"True when optional external lookups and handoffs (such as opening Calendar event locations in Maps) are allowed on this Instance."`
 		} `json:"features"`
 		Drive struct {
 			Backend      string                         `json:"backend" enum:"local,s3"`
@@ -123,15 +124,18 @@ func registerPreferences(api huma.API, deps Dependencies) {
 		}
 		sharesEnabled := true
 		webPushEnabled := true
+		externalLookupsEnabled := true
 		if deps.Config != nil {
 			if cfg := deps.Config(); cfg != nil {
 				sharesEnabled = cfg.SharesEnabled
 				webPushEnabled = cfg.WebPushEnabled
+				externalLookupsEnabled = cfg.ExternalLookupsEnabled
 				out.Body.Limits.ShareMaxLifetimeHours = cfg.SharesMaxLifetimeHours
 			}
 		}
 		out.Body.Features.ShareLinks = out.Body.Features.Drive && deps.Shares != nil && deps.Shares() != nil && sharesEnabled
 		out.Body.Features.WebPush = deps.WebPush != nil && deps.WebPush() != nil && webPushEnabled
+		out.Body.Features.ExternalLookups = externalLookupsEnabled
 		out.Body.Capabilities = instanceCapabilities()
 		return out, nil
 	})

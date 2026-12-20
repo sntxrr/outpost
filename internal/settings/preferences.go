@@ -89,6 +89,7 @@ type Preferences struct {
 	WorkbenchTaskColumns                []string                   `json:"workbench_task_columns" nullable:"false" doc:"Selected Task Column IDs for Workbench columns scope. Empty shows all active non-Done Columns."`
 	WorkbenchTaskTags                   []string                   `json:"workbench_task_tags" nullable:"false" doc:"Normalized lowercase task tag filters (without leading #) for Workbench, max 20."`
 	ShowHiddenFiles                     bool                       `json:"show_hidden_files"`
+	ExternalLookupsEnabled              bool                       `json:"external_lookups_enabled" doc:"Allow optional external lookups and handoffs (such as opening Calendar event locations in Maps)."`
 	Shortcuts                           map[string]string          `json:"shortcuts"`
 	ETag                                string                     `json:"etag"`
 	UpdatedAt                           *time.Time                 `json:"updated_at,omitempty"`
@@ -157,6 +158,7 @@ type PreferencePatch struct {
 	WorkbenchTaskColumns                []string                    `json:"workbench_task_columns,omitempty" nullable:"false" maxItems:"100" doc:"Whole-list replacement of selected Task Column IDs for Workbench columns scope; omit to leave unchanged, pass an empty array to show all active non-Done Columns."`
 	WorkbenchTaskTags                   []string                    `json:"workbench_task_tags,omitempty" nullable:"false" maxItems:"20" doc:"Whole-list replacement of Workbench task tag filters (normalized lowercase, leading # stripped, max 20); omit to leave unchanged, pass an empty array to clear."`
 	ShowHiddenFiles                     *bool                       `json:"show_hidden_files,omitempty"`
+	ExternalLookupsEnabled              *bool                       `json:"external_lookups_enabled,omitempty" doc:"Allow optional external lookups and handoffs (such as opening Calendar event locations in Maps)."`
 }
 
 type PreferenceConflict struct {
@@ -208,6 +210,7 @@ func readPreferences(ctx context.Context, q *sqlcgen.Queries, workspaceID string
 		WorkbenchTaskScope:          "columns",
 		WorkbenchTaskColumns:        []string{},
 		WorkbenchTaskTags:           []string{},
+		ExternalLookupsEnabled:      true,
 		Shortcuts:                   map[string]string{}, ETag: preferenceETag(0),
 	}
 	row, err := q.GetPreferences(ctx, workspaceID)
@@ -750,6 +753,9 @@ func (s *Service) UpdatePreferences(ctx context.Context, p *authctx.Principal, i
 		}
 		if patch.ShowHiddenFiles != nil {
 			prefs.ShowHiddenFiles = *patch.ShowHiddenFiles
+		}
+		if patch.ExternalLookupsEnabled != nil {
+			prefs.ExternalLookupsEnabled = *patch.ExternalLookupsEnabled
 		}
 		if shortcuts != nil {
 			prefs.Shortcuts = *shortcuts
