@@ -27,6 +27,8 @@ import {
   fromRecentSearchScope,
   hasEffectiveSearchQuery,
   hydrateOnlineSearchHitsIntoCache,
+  listCachedSearchCalendars,
+  normalizeOnlineTaskHit,
   parseOfflineMailQuery,
   parseOfflineTasksQuery,
   resolveCalendarDateRange,
@@ -451,17 +453,19 @@ describe('Unified Search pure query & highlight engine', () => {
           };
         }
         if (url === '/api/v1/tasks/search') {
-          expect(opts?.params?.query?.q).toBe('#release');
+          expect(String(opts?.params?.query?.q ?? '')).toContain('#release');
           return {
             data: {
               items: [
                 {
                   id: 'tsk_1',
+                  task_number: 12,
                   ref: 'T-12',
                   column_id: 'col_inbox',
                   column_name: 'Inbox',
                   title: 'Ship mobile search',
                   title_highlight: { text: 'Ship mobile search', spans: [] },
+                  start_date: '2026-12-19',
                   priority: 'high',
                   has_recurrence: false,
                   is_done: false,
@@ -504,9 +508,48 @@ describe('Unified Search pure query & highlight engine', () => {
     expect(result.errors.email).toBeUndefined();
     expect(result.errors.calendar).toBeUndefined();
     expect(result.errors.tasks).toBeUndefined();
+    expect(result.tasks.items[0]?.taskNumber).toBe(12);
+    expect(result.tasks.items[0]?.startDate).toBe('2026-12-19');
+
+    // SF2 + N13: When `is:blocked` is active (chip or typed operator), online task hits preserve
+    // server `task_number`, `start_date`, and set `isBlocked: true` without fabricating description.
+    const directNormalized = normalizeOnlineTaskHit(
+      {
+        id: 'tsk_99',
+        task_number: 99,
+        ref: 'T-99',
+        column_id: 'col_inbox',
+        column_name: 'Inbox',
+        title: 'Waiting on vendor',
+        title_highlight: { text: 'Waiting on vendor', spans: [] },
+        excerpt: { text: 'Snippet text must never become description', spans: [] },
+        start_date: '2026-12-20',
+        priority: 'high',
+        has_recurrence: false,
+        is_done: false,
+        tags: ['vendor'],
+      },
+      { impliedBlocked: true },
+    );
+    expect(directNormalized.taskNumber).toBe(99);
+    expect(directNormalized.startDate).toBe('2026-12-20');
+    expect(directNormalized.isBlocked).toBe(true);
+    expect(directNormalized.description).toBeUndefined();
+
+    const blockedSearch = await searchOnlineUnified(apiClient, {
+      scope: 'tasks',
+      rawQuery: '#release',
+      timezone: 'America/Los_Angeles',
+      today: '2026-12-17',
+      mailFilters: EMPTY_MAIL_FILTERS,
+      contactsFilters: { addressBookId: null, groupId: null },
+      calendarFilters: EMPTY_CALENDAR_FILTERS,
+      tasksFilters: { ...EMPTY_TASKS_FILTERS, blocked: true },
+    });
+    expect(blockedSearch.tasks.items[0]?.isBlocked).toBe(true);
   });
 
-  it('hydrates online Calendar & Tasks hits into cache.db FTS5 without clobbering existing richer cached items', async () => {
+  it('atomically hydrates online Calendar & Tasks hits into cache.db FTS5 without clobbering richer cached items or writing search excerpts into description', async () => {
     const tempDir = await mkdtemp(path.join(tmpdir(), 'outpost-search-hydrate-'));
     const opened = await openCacheDatabase({
       driver: createNodeSqliteDriver(),
@@ -559,8 +602,8 @@ describe('Unified Search pure query & highlight engine', () => {
           {
             eventId: 'evt_new',
             recurrenceId: '',
-            calendarId: 'cal_work',
-            calendarName: 'Work',
+            calendarId: 'cal_personal',
+            calendarName: 'Personal',
             summary: 'Quarterly Summit',
             start: '2026-12-22T15:00:00Z',
             recurring: false,
@@ -571,6 +614,7 @@ describe('Unified Search pure query & highlight engine', () => {
         taskHits: [
           {
             taskId: 'tsk_existing',
+            taskNumber: 10,
             ref: 'T-10',
             columnId: 'col_inbox',
             columnName: 'Inbox',
@@ -584,14 +628,17 @@ describe('Unified Search pure query & highlight engine', () => {
           },
           {
             taskId: 'tsk_new',
+            taskNumber: 42,
             ref: 'T-42',
             columnId: 'col_inbox',
             columnName: 'Inbox',
             title: 'Hydrated Sprint Task',
+            excerptHighlight: { text: 'Transient snippet must not be stored as description', spans: [] },
+            startDate: '2026-12-18',
             priority: 'medium',
             hasRecurrence: true,
             isDone: false,
-            isBlocked: false,
+            isBlocked: true,
             tags: ['sprint'],
             source: 'online',
           },
@@ -603,24 +650,33 @@ describe('Unified Search pure query & highlight engine', () => {
       expect(existingCal).toHaveLength(1);
       expect(existingCal[0]?.eventId).toBe('evt_existing');
 
-      const existingTask = await searchTasksOffline(opened.store, 'prototypes', {});
-      expect(existingTask).toHaveLength(0);
       const existingRichTask = await searchTasksOffline(opened.store, 'survive hydration', {
         blockedOnly: true,
       });
       expect(existingRichTask).toHaveLength(1);
       expect(existingRichTask[0]?.taskId).toBe('tsk_existing');
 
-      // New hits are now searchable offline in FTS5!
+      // New hits are now searchable offline in FTS5, preserve startDate & isBlocked, and keep description empty (never excerpt)!
       const newCal = await searchCalendarOffline(opened.store, 'Quarterly Summit');
       expect(newCal).toHaveLength(1);
       expect(newCal[0]?.eventId).toBe('evt_new');
 
       const newTask = await searchTasksOffline(opened.store, 'Hydrated Sprint', {
         recurringOnly: true,
+        blockedOnly: true,
       });
       expect(newTask).toHaveLength(1);
       expect(newTask[0]?.taskId).toBe('tsk_new');
+      expect(newTask[0]?.description).toBe('');
+      expect(newTask[0]?.startDate).toBe('2026-12-18');
+      expect(newTask[0]?.isBlocked).toBe(true);
+
+      // N7: listCachedSearchCalendars reads distinct cached calendars from cache.db for offline picker
+      const cachedCalendars = await listCachedSearchCalendars(opened.store);
+      expect(cachedCalendars.map((c) => `${c.id}:${c.name}`)).toEqual([
+        'cal_personal:Personal',
+        'cal_work:Work',
+      ]);
     } finally {
       await opened.store.close();
       await rm(tempDir, { recursive: true, force: true });

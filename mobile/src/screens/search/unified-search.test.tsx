@@ -279,6 +279,7 @@ function makeCalendarHit(index: number, overrides: Record<string, unknown> = {})
 function makeTaskHit(index: number, overrides: Record<string, unknown> = {}) {
   return {
     id: `tsk_${index}`,
+    task_number: 10 + index,
     ref: `T-${10 + index}`,
     column_id: index === 4 ? 'col_done' : 'col_inbox',
     column_name: index === 4 ? 'Done' : 'Inbox',
@@ -347,6 +348,12 @@ function createEmptyApiClient(): OutpostApiClient {
 
 function createRichSearchApiClient(options?: {
   readonly failCalendar?: boolean;
+  readonly calendarIncomplete?: boolean;
+  readonly calendarHasMore?: boolean;
+  readonly failCalendarLoadMore?: boolean;
+  readonly tasksHasMore?: boolean;
+  readonly failTasksLoadMore?: boolean;
+  readonly calendarTimezone?: string;
 }) {
   const getCalls: { url: string; query?: Record<string, unknown> }[] = [];
   const postCalls: { url: string; body?: Record<string, unknown> }[] = [];
@@ -385,6 +392,16 @@ function createRichSearchApiClient(options?: {
         }
         if (url === '/api/v1/tasks/columns') {
           return { data: { items: TEST_STAGES }, response: new Response(null, { status: 200 }) };
+        }
+        if (url === '/api/v1/me/preferences') {
+          return {
+            data: {
+              calendar_timezone: options?.calendarTimezone ?? 'America/Los_Angeles',
+              calendar_week_start: 'monday',
+              etag: '"pref_1"',
+            },
+            response: new Response(null, { status: 200 }),
+          };
         }
         if (url === '/api/v1/mail/search') {
           const q = String(query?.q ?? '');
@@ -466,6 +483,9 @@ function createRichSearchApiClient(options?: {
           if (options?.failCalendar) {
             throw new Error('Calendar search temporarily unavailable');
           }
+          if (query?.cursor && options?.failCalendarLoadMore) {
+            throw new Error('Calendar pagination failed');
+          }
           const limit = Number(query?.limit ?? 25);
           const calId = query?.calendar_id ? String(query.calendar_id) : null;
           let hits = [
@@ -480,17 +500,21 @@ function createRichSearchApiClient(options?: {
             hits = hits.filter((e) => e.calendar_id === calId);
           }
           const sliced = hits.slice(0, limit);
+          const hasMore = Boolean(options?.calendarHasMore) || hits.length > limit;
           return {
             data: {
               items: sliced,
-              has_more: hits.length > limit,
-              next_cursor: hits.length > limit ? 'cal_cursor_2' : null,
-              incomplete: false,
+              has_more: hasMore,
+              next_cursor: hasMore ? 'cal_cursor_2' : null,
+              incomplete: Boolean(options?.calendarIncomplete),
             },
             response: new Response(null, { status: 200 }),
           };
         }
         if (url === '/api/v1/tasks/search') {
+          if (query?.cursor && options?.failTasksLoadMore) {
+            throw new Error('Tasks pagination failed');
+          }
           const q = String(query?.q ?? '');
           const limit = Number(query?.limit ?? 25);
           let hits = [
@@ -511,11 +535,12 @@ function createRichSearchApiClient(options?: {
             hits = hits.filter((t) => t.has_recurrence);
           }
           const sliced = hits.slice(0, limit);
+          const hasMore = Boolean(options?.tasksHasMore) || hits.length > limit;
           return {
             data: {
               items: sliced,
-              has_more: hits.length > limit,
-              next_cursor: hits.length > limit ? 'tsk_cursor_2' : null,
+              has_more: hasMore,
+              next_cursor: hasMore ? 'tsk_cursor_2' : null,
               total_count: hits.length,
             },
             response: new Response(null, { status: 200 }),
@@ -995,12 +1020,15 @@ describe('Wave 2 Unified Search (#1127)', () => {
     });
 
     await fireEvent.press(screen.getByTestId('unified-search-filter-cal-range-custom'));
-    await fireEvent.changeText(screen.getByTestId('unified-search-cal-custom-start'), '2026-12-20');
-    await fireEvent.changeText(screen.getByTestId('unified-search-cal-custom-end'), '2026-12-10');
+    // SF6: Use native CalendarDatePickerModal for custom start & end dates (inverted range shows validation error).
+    await fireEvent.press(screen.getByTestId('unified-search-cal-custom-start-button'));
+    await fireEvent.press(screen.getByTestId('unified-search-cal-date-picker-modal-day-2026-12-20'));
+    await fireEvent.press(screen.getByTestId('unified-search-cal-custom-end-button'));
+    await fireEvent.press(screen.getByTestId('unified-search-cal-date-picker-modal-day-2026-12-10'));
     expect(screen.getByTestId('unified-search-cal-range-error')).toBeTruthy();
 
-    await fireEvent.changeText(screen.getByTestId('unified-search-cal-custom-start'), '2026-12-01');
-    await fireEvent.changeText(screen.getByTestId('unified-search-cal-custom-end'), '2026-12-10');
+    await fireEvent.press(screen.getByTestId('unified-search-cal-custom-start-button'));
+    await fireEvent.press(screen.getByTestId('unified-search-cal-date-picker-modal-day-2026-12-01'));
     await waitFor(() => {
       expect(screen.queryByTestId('unified-search-cal-range-error')).toBeNull();
       expect(
@@ -1099,6 +1127,77 @@ describe('Wave 2 Unified Search (#1127)', () => {
       expect(screen.getByTestId('unified-search-contact-hit-cnt_1')).toBeTruthy();
       expect(screen.getByTestId('unified-search-task-hit-tsk_1')).toBeTruthy();
       expect(screen.getByTestId('unified-search-section-error-calendar')).toBeTruthy();
+    });
+  });
+
+  it('honors user calendar_timezone from /api/v1/me/preferences, surfaces Calendar incomplete notice, and displays inline errors when Load more fails', async () => {
+    const initialMetrics = setViewport(390, 844);
+    const qc = createTestQueryClient();
+    const { client, getCalls } = createRichSearchApiClient({
+      calendarTimezone: 'Asia/Tokyo',
+      calendarIncomplete: true,
+      calendarHasMore: true,
+      failCalendarLoadMore: true,
+      tasksHasMore: true,
+      failTasksLoadMore: true,
+    });
+
+    await render(
+      <QueryClientProvider client={qc}>
+        <SafeAreaProvider initialMetrics={initialMetrics}>
+          <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+            <UnifiedSearchScreen
+              initialScope="calendar"
+              apiClient={client}
+              cacheStore={cacheStore}
+              calendars={TEST_CALENDARS}
+              debounceMs={0}
+              onClose={jest.fn()}
+            />
+          </ThemeProvider>
+        </SafeAreaProvider>
+      </QueryClientProvider>,
+    );
+
+    // SF3: Wait for /api/v1/me/preferences to resolve Asia/Tokyo, then search Calendar
+    await waitFor(() => {
+      expect(getCalls.some((c) => c.url === '/api/v1/me/preferences')).toBe(true);
+    });
+
+    await fireEvent.changeText(screen.getByTestId('unified-search-input'), 'invoice');
+
+    await waitFor(() => {
+      expect(
+        getCalls.some(
+          (c) => c.url === '/api/v1/calendar/search' && c.query?.timezone === 'Asia/Tokyo',
+        ),
+      ).toBe(true);
+      // SF5: Calendar `incomplete: true` surfaces calm truncation notice
+      expect(screen.getByTestId('unified-search-calendar-incomplete-notice')).toBeTruthy();
+      expect(
+        screen.getByText(
+          'Some recurring results were truncated — narrow the date range to see more.',
+        ),
+      ).toBeTruthy();
+      expect(screen.getByTestId('unified-search-load-more-calendar')).toBeTruthy();
+    });
+
+    // SF4: Failed Calendar "Load more" surfaces inline error instead of unhandled rejection
+    await fireEvent.press(screen.getByTestId('unified-search-load-more-calendar'));
+    await waitFor(() => {
+      expect(screen.getByTestId('unified-search-load-more-error-calendar')).toBeTruthy();
+      expect(screen.getByText('Calendar pagination failed')).toBeTruthy();
+    });
+
+    // SF4: Failed Tasks "Load more" also surfaces inline error cleanly
+    await fireEvent.press(screen.getByTestId('unified-search-scope-tasks'));
+    await waitFor(() => {
+      expect(screen.getByTestId('unified-search-load-more-tasks')).toBeTruthy();
+    });
+    await fireEvent.press(screen.getByTestId('unified-search-load-more-tasks'));
+    await waitFor(() => {
+      expect(screen.getByTestId('unified-search-load-more-error-tasks')).toBeTruthy();
+      expect(screen.getByText('Tasks pagination failed')).toBeTruthy();
     });
   });
 
@@ -1263,7 +1362,6 @@ describe('Wave 2 Unified Search (#1127)', () => {
               accounts={TEST_ACCOUNTS}
               addressBooks={TEST_BOOKS}
               groupsByBook={TEST_GROUPS_BY_BOOK}
-              calendars={TEST_CALENDARS}
               today="2026-12-17"
               timezone="UTC"
               isOffline
@@ -1298,9 +1396,20 @@ describe('Wave 2 Unified Search (#1127)', () => {
       ),
     ).toBe(false);
 
-    // Offline chip-only filter search with EMPTY query text in Calendar scope (Today chip)
+    // Offline chip-only filter search with EMPTY query text in Calendar scope (Today chip + N7 offline Calendar picker populated from cache.db!)
     await fireEvent.press(screen.getByTestId('unified-search-scope-calendar'));
     await fireEvent.changeText(screen.getByTestId('unified-search-input'), '');
+    await fireEvent.press(screen.getByTestId('unified-search-filter-calendar'));
+    await waitFor(() => {
+      expect(screen.getByTestId('unified-search-calendar-option-cal_personal')).toBeTruthy();
+    });
+    await fireEvent.press(screen.getByTestId('unified-search-calendar-option-cal_personal'));
+    await waitFor(() => {
+      expect(screen.getByTestId('unified-search-calendar-hit-evt_off_2')).toBeTruthy();
+      expect(screen.queryByTestId('unified-search-calendar-hit-evt_off_1')).toBeNull();
+    });
+    await fireEvent.press(screen.getByTestId('unified-search-filter-calendar'));
+    await fireEvent.press(screen.getByTestId('unified-search-calendar-option-all'));
     await fireEvent.press(screen.getByTestId('unified-search-filter-cal-range-today'));
     await waitFor(() => {
       expect(screen.getByTestId('unified-search-calendar-hit-evt_off_1')).toBeTruthy();
@@ -1362,7 +1471,9 @@ describe('Wave 2 Unified Search (#1127)', () => {
     await fireEvent.changeText(screen.getByTestId('unified-search-input'), 'invoice');
     await waitFor(() => {
       expect(screen.getByTestId('unified-search-mail-hit-msg_1')).toBeTruthy();
-      expect(screen.getByTestId('unified-search-calendar-hit-evt_1')).toBeTruthy();
+      expect(
+        screen.getByTestId('unified-search-calendar-hit-evt_1-2026-12-21T14:00:00Z'),
+      ).toBeTruthy();
       expect(screen.getByTestId('unified-search-task-hit-tsk_1')).toBeTruthy();
     });
 
@@ -1375,7 +1486,9 @@ describe('Wave 2 Unified Search (#1127)', () => {
     expect(screen.getByTestId('unified-search-input').props.value).toBe('invoice');
 
     // Tapping Calendar event on phone pushes #1125 overlay with id, recurrenceId, date & closes Unified Search!
-    await fireEvent.press(screen.getByTestId('unified-search-calendar-hit-evt_1'));
+    await fireEvent.press(
+      screen.getByTestId('unified-search-calendar-hit-evt_1-2026-12-21T14:00:00Z'),
+    );
     await waitFor(() => {
       expect(screen.getByTestId('phone-cal-overlay-evt_1')).toBeTruthy();
     });
@@ -1489,7 +1602,9 @@ describe('Wave 2 Unified Search (#1127)', () => {
       await waitFor(() => {
         expect(screen.getByTestId('unified-search-mail-hit-msg_1')).toBeTruthy();
         expect(screen.getByTestId('unified-search-contact-hit-cnt_1')).toBeTruthy();
-        expect(screen.getByTestId('unified-search-calendar-hit-evt_1')).toBeTruthy();
+        expect(
+          screen.getByTestId('unified-search-calendar-hit-evt_1-2026-12-21T14:00:00Z'),
+        ).toBeTruthy();
         expect(screen.getByTestId('unified-search-task-hit-tsk_1')).toBeTruthy();
       });
 
@@ -1505,11 +1620,15 @@ describe('Wave 2 Unified Search (#1127)', () => {
       }
 
       // Calendar inline 2-pane preview (lazy-loaded CalendarEventDetailPane)
-      await fireEvent.press(screen.getByTestId('unified-search-calendar-hit-evt_1'));
+      await fireEvent.press(
+        screen.getByTestId('unified-search-calendar-hit-evt_1-2026-12-21T14:00:00Z'),
+      );
       await waitFor(() => {
         expect(screen.getByText('Calendar Detail Event (evt_1)')).toBeTruthy();
       });
-      expect(screen.getByTestId('unified-search-calendar-hit-evt_1')).toBeTruthy();
+      expect(
+        screen.getByTestId('unified-search-calendar-hit-evt_1-2026-12-21T14:00:00Z'),
+      ).toBeTruthy();
 
       // Task inline 2-pane preview (lazy-loaded TaskDetailPane)
       await fireEvent.press(screen.getByTestId('unified-search-task-hit-tsk_1'));

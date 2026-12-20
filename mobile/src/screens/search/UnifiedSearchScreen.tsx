@@ -30,6 +30,7 @@ import {
 import React, { Suspense, useCallback, useEffect, useMemo, useState } from 'react';
 import {
   ActivityIndicator,
+  AppState,
   Modal,
   Pressable,
   ScrollView,
@@ -41,6 +42,7 @@ import {
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
+import { CalendarDatePickerModal } from '@/calendar-primitives/DateTimePickerModal';
 import { useOptionalCoreRuntime, useOptionalMobileRuntime } from '@/core';
 import { useResponsiveLayout } from '@/layout';
 import { openInAppLink } from '@/navigation';
@@ -105,6 +107,7 @@ import {
   EMPTY_CONTACTS_FILTERS,
   EMPTY_MAIL_FILTERS,
   EMPTY_TASKS_FILTERS,
+  fetchSearchUserPreferencesOnline,
   formatCalendarSearchWhen,
   formatRemoteSearchSummary,
   formatTaskSearchDue,
@@ -112,8 +115,10 @@ import {
   FULL_SCOPE_PAGE_LIMIT,
   getTodayCivilDate,
   getViewerTimezone,
+  hasBlockedTaskOperator,
   hasEffectiveSearchQuery,
   hydrateOnlineSearchHitsIntoCache,
+  listCachedSearchCalendars,
   listCalendarsOnline,
   listTaskStagesOnline,
   normalizeOfflineCalendarHit,
@@ -147,6 +152,7 @@ import {
   type MailRemoteSearchResult,
   type SearchCalendarResource,
   type SearchTaskStageResource,
+  type SearchUserPreferences,
   type TasksFilterState,
   type UnifiedCalendarResultItem,
   type UnifiedContactResultItem,
@@ -422,13 +428,46 @@ export function UnifiedSearchScreen({
         ? coreRuntime.authSession.state.instanceUrl
         : null;
 
+  const [nowInstant, setNowInstant] = useState<Date>(() => new Date());
+  useEffect(() => {
+    if (explicitToday) {
+      return;
+    }
+    const sub = AppState.addEventListener('change', (nextState) => {
+      if (nextState === 'active') {
+        setNowInstant(new Date());
+      }
+    });
+    return () => {
+      sub.remove();
+    };
+  }, [explicitToday]);
+
+  const cachedPreferences =
+    queryClient.getQueryData<SearchUserPreferences>(['calendar', 'preferences']) ??
+    queryClient.getQueryData<SearchUserPreferences>(['tasks', 'preferences']);
+
+  const fetchedPreferencesQuery = useQuery({
+    queryKey: SEARCH_QUERY_KEYS.preferences(),
+    enabled: !isOffline && Boolean(apiClient),
+    staleTime: 60_000,
+    initialData: cachedPreferences,
+    queryFn: ({ signal }) => fetchSearchUserPreferencesOnline(apiClient!, signal),
+  });
+  const userPreferences = fetchedPreferencesQuery.data ?? cachedPreferences;
+
   const timezone = useMemo(
-    () => explicitTimezone || getViewerTimezone(),
-    [explicitTimezone],
+    () =>
+      explicitTimezone?.trim() ||
+      userPreferences?.calendar_timezone?.trim() ||
+      getViewerTimezone(),
+    [explicitTimezone, userPreferences?.calendar_timezone],
   );
+  const weekStart: 'sunday' | 'monday' =
+    userPreferences?.calendar_week_start === 'monday' ? 'monday' : 'sunday';
   const todayYmd = useMemo(
-    () => explicitToday || getTodayCivilDate(timezone),
-    [explicitToday, timezone],
+    () => explicitToday || getTodayCivilDate(timezone, nowInstant),
+    [explicitToday, nowInstant, timezone],
   );
 
   const [scope, setScope] = useState<UnifiedSearchScope>(initialScope);
@@ -442,6 +481,9 @@ export function UnifiedSearchScreen({
   const [tasksFilters, setTasksFilters] = useState<TasksFilterState>(EMPTY_TASKS_FILTERS);
 
   const [pickerModal, setPickerModal] = useState<'book' | 'group' | 'calendar' | null>(null);
+  const [customDatePickerTarget, setCustomDatePickerTarget] = useState<'start' | 'end' | null>(
+    null,
+  );
 
   const [selectedItem, setSelectedItem] = useState<SelectedSearchItem | null>(null);
   const [isDetailOpen, setIsDetailOpen] = useState(false);
@@ -454,6 +496,10 @@ export function UnifiedSearchScreen({
     readonly hasMore: boolean;
   } | null>(null);
   const [loadingMoreMail, setLoadingMoreMail] = useState(false);
+  const [loadMoreMailError, setLoadMoreMailError] = useState<{
+    readonly key: string;
+    readonly message: string;
+  } | null>(null);
 
   const [extraContactsState, setExtraContactsState] = useState<{
     readonly key: string;
@@ -462,14 +508,23 @@ export function UnifiedSearchScreen({
     readonly hasMore: boolean;
   } | null>(null);
   const [loadingMoreContacts, setLoadingMoreContacts] = useState(false);
+  const [loadMoreContactsError, setLoadMoreContactsError] = useState<{
+    readonly key: string;
+    readonly message: string;
+  } | null>(null);
 
   const [extraCalendarState, setExtraCalendarState] = useState<{
     readonly key: string;
     readonly items: readonly UnifiedCalendarResultItem[];
     readonly cursor: string | null;
     readonly hasMore: boolean;
+    readonly incomplete?: boolean;
   } | null>(null);
   const [loadingMoreCalendar, setLoadingMoreCalendar] = useState(false);
+  const [loadMoreCalendarError, setLoadMoreCalendarError] = useState<{
+    readonly key: string;
+    readonly message: string;
+  } | null>(null);
 
   const [extraTasksState, setExtraTasksState] = useState<{
     readonly key: string;
@@ -478,6 +533,10 @@ export function UnifiedSearchScreen({
     readonly hasMore: boolean;
   } | null>(null);
   const [loadingMoreTasks, setLoadingMoreTasks] = useState(false);
+  const [loadMoreTasksError, setLoadMoreTasksError] = useState<{
+    readonly key: string;
+    readonly message: string;
+  } | null>(null);
 
   // Remote IMAP search feedback keyed to the query it ran for
   const [remoteSearchOutcome, setRemoteSearchOutcome] = useState<{
@@ -547,13 +606,41 @@ export function UnifiedSearchScreen({
   );
   const groupsByBook = explicitGroupsByBook ?? fetchedGroupsQuery.data ?? EMPTY_GROUPS_BY_BOOK;
 
+  const cachedQueryCalendars = queryClient.getQueryData<readonly SearchCalendarResource[]>([
+    'calendar',
+    'calendars',
+  ]);
   const fetchedCalendarsQuery = useQuery({
     queryKey: SEARCH_QUERY_KEYS.calendars(),
     enabled: explicitCalendars === undefined && !isOffline && Boolean(apiClient),
     staleTime: 60_000,
     queryFn: ({ signal }) => listCalendarsOnline(apiClient!, signal),
   });
-  const calendars = explicitCalendars ?? fetchedCalendarsQuery.data ?? EMPTY_CALENDARS;
+  const cachedDbCalendarsQuery = useQuery({
+    queryKey: SEARCH_QUERY_KEYS.cachedCalendars(cacheStore?.dbPath ?? 'none'),
+    enabled:
+      explicitCalendars === undefined &&
+      Boolean(cacheStore) &&
+      (isOffline || !apiClient || fetchedCalendarsQuery.isError),
+    queryFn: () => listCachedSearchCalendars(cacheStore!),
+  });
+  const calendars = useMemo(() => {
+    if (explicitCalendars !== undefined) {
+      return explicitCalendars;
+    }
+    if (fetchedCalendarsQuery.data && fetchedCalendarsQuery.data.length > 0) {
+      return fetchedCalendarsQuery.data;
+    }
+    if (cachedQueryCalendars && cachedQueryCalendars.length > 0) {
+      return cachedQueryCalendars;
+    }
+    return cachedDbCalendarsQuery.data ?? EMPTY_CALENDARS;
+  }, [
+    cachedDbCalendarsQuery.data,
+    cachedQueryCalendars,
+    explicitCalendars,
+    fetchedCalendarsQuery.data,
+  ]);
 
   const fetchedStagesQuery = useQuery({
     queryKey: SEARCH_QUERY_KEYS.taskStages(),
@@ -881,7 +968,9 @@ export function UnifiedSearchScreen({
                 timezone,
                 dueToday: tasksParsed.dueToday,
                 overdue: tasksParsed.overdue,
-                highPriority: tasksParsed.highPriority,
+                highPriority:
+                  tasksParsed.highPriority &&
+                  (tasksParsed.priority === undefined || tasksParsed.priority === 'high'),
                 priority: tasksParsed.priority,
                 openOnly: tasksParsed.openOnly,
                 doneOnly: tasksParsed.doneOnly,
@@ -1163,12 +1252,34 @@ export function UnifiedSearchScreen({
         tasksNextCursor,
     );
 
+  const calendarIncomplete =
+    !isOffline &&
+    Boolean(onlineUnifiedQuery.data?.calendar.incomplete || activeExtraCalendar?.incomplete);
+
+  const activeMailLoadMoreError =
+    loadMoreMailError && loadMoreMailError.key === mailResetKey
+      ? loadMoreMailError.message
+      : null;
+  const activeContactsLoadMoreError =
+    loadMoreContactsError && loadMoreContactsError.key === contactsResetKey
+      ? loadMoreContactsError.message
+      : null;
+  const activeCalendarLoadMoreError =
+    loadMoreCalendarError && loadMoreCalendarError.key === calendarResetKey
+      ? loadMoreCalendarError.message
+      : null;
+  const activeTasksLoadMoreError =
+    loadMoreTasksError && loadMoreTasksError.key === tasksResetKey
+      ? loadMoreTasksError.message
+      : null;
+
   const handleLoadMoreMail = useCallback(async () => {
     if (!apiClient || !mailNextCursor || loadingMoreMail) {
       return;
     }
     const currentKey = mailResetKey;
     setLoadingMoreMail(true);
+    setLoadMoreMailError(null);
     try {
       const page = await searchMailOnline(apiClient, {
         q: effectiveMailQuery,
@@ -1183,6 +1294,14 @@ export function UnifiedSearchScreen({
         cursor: page.next_cursor ?? null,
         hasMore: Boolean(page.has_more && page.next_cursor),
       }));
+    } catch (err) {
+      setLoadMoreMailError({
+        key: currentKey,
+        message:
+          err instanceof Error && err.message.trim()
+            ? err.message.trim()
+            : 'Could not load more Email results. Try again.',
+      });
     } finally {
       setLoadingMoreMail(false);
     }
@@ -1194,6 +1313,7 @@ export function UnifiedSearchScreen({
     }
     const currentKey = contactsResetKey;
     setLoadingMoreContacts(true);
+    setLoadMoreContactsError(null);
     try {
       const page = await searchContactsOnline(apiClient, {
         q: effectiveContactsQuery,
@@ -1209,6 +1329,14 @@ export function UnifiedSearchScreen({
         cursor: page.next_cursor ?? null,
         hasMore: Boolean(page.has_more && page.next_cursor),
       }));
+    } catch (err) {
+      setLoadMoreContactsError({
+        key: currentKey,
+        message:
+          err instanceof Error && err.message.trim()
+            ? err.message.trim()
+            : 'Could not load more Contacts results. Try again.',
+      });
     } finally {
       setLoadingMoreContacts(false);
     }
@@ -1228,6 +1356,7 @@ export function UnifiedSearchScreen({
     }
     const currentKey = calendarResetKey;
     setLoadingMoreCalendar(true);
+    setLoadMoreCalendarError(null);
     try {
       const page = await searchCalendarOnline(apiClient, {
         q: effectiveCalendarQuery,
@@ -1249,7 +1378,16 @@ export function UnifiedSearchScreen({
         items: prev && prev.key === currentKey ? [...prev.items, ...nextItems] : nextItems,
         cursor: page.next_cursor ?? null,
         hasMore: Boolean(page.has_more && page.next_cursor),
+        incomplete: Boolean(prev?.incomplete || page.incomplete),
       }));
+    } catch (err) {
+      setLoadMoreCalendarError({
+        key: currentKey,
+        message:
+          err instanceof Error && err.message.trim()
+            ? err.message.trim()
+            : 'Could not load more Calendar results. Try again.',
+      });
     } finally {
       setLoadingMoreCalendar(false);
     }
@@ -1271,6 +1409,7 @@ export function UnifiedSearchScreen({
     }
     const currentKey = tasksResetKey;
     setLoadingMoreTasks(true);
+    setLoadMoreTasksError(null);
     try {
       const page = await searchTasksOnline(apiClient, {
         q: effectiveTasksQuery,
@@ -1278,7 +1417,10 @@ export function UnifiedSearchScreen({
         limit: FULL_SCOPE_PAGE_LIMIT,
         cursor: tasksNextCursor,
       });
-      const nextItems = (page.items ?? []).map(normalizeOnlineTaskHit);
+      const impliedBlocked = hasBlockedTaskOperator(effectiveTasksQuery);
+      const nextItems = (page.items ?? []).map((hit) =>
+        normalizeOnlineTaskHit(hit, { impliedBlocked }),
+      );
       if (cacheStore && nextItems.length > 0) {
         void hydrateOnlineSearchHitsIntoCache(cacheStore, {
           taskHits: nextItems,
@@ -1290,6 +1432,14 @@ export function UnifiedSearchScreen({
         cursor: page.next_cursor ?? null,
         hasMore: Boolean(page.has_more && page.next_cursor),
       }));
+    } catch (err) {
+      setLoadMoreTasksError({
+        key: currentKey,
+        message:
+          err instanceof Error && err.message.trim()
+            ? err.message.trim()
+            : 'Could not load more Tasks results. Try again.',
+      });
     } finally {
       setLoadingMoreTasks(false);
     }
@@ -1980,10 +2130,17 @@ export function UnifiedSearchScreen({
       item.recurring ? 'Repeats' : null,
     ].filter(Boolean);
 
+    const rowTestId = item.recurrenceId
+      ? `unified-search-calendar-hit-${item.eventId}-${item.recurrenceId}`
+      : `unified-search-calendar-hit-${item.eventId}`;
+    const barTestId = item.recurrenceId
+      ? `unified-search-calendar-bar-${item.eventId}-${item.recurrenceId}`
+      : `unified-search-calendar-bar-${item.eventId}`;
+
     return (
       <Pressable
         key={`cal-${item.eventId}-${item.recurrenceId}`}
-        testID={`unified-search-calendar-hit-${item.eventId}`}
+        testID={rowTestId}
         onPress={() => handleOpenCalendarResult(item)}
         accessibilityRole="button"
         accessibilityLabel={`${item.summary || 'Untitled event'} ${whenLabel}`}
@@ -1993,7 +2150,7 @@ export function UnifiedSearchScreen({
         ]}
       >
         <View
-          testID={`unified-search-calendar-bar-${item.eventId}`}
+          testID={barTestId}
           style={[styles.colorBar, { backgroundColor: calColor }]}
         />
         <View
@@ -2484,6 +2641,14 @@ export function UnifiedSearchScreen({
                 </Text>
               </Pressable>
             ) : null}
+            {activeMailLoadMoreError ? (
+              <Text
+                testID="unified-search-load-more-error-email"
+                style={[typography.caption, styles.loadMoreErrorText, { color: colors.statusErr }]}
+              >
+                {activeMailLoadMoreError}
+              </Text>
+            ) : null}
           </View>
         ) : null}
 
@@ -2548,6 +2713,14 @@ export function UnifiedSearchScreen({
                 </Text>
               </Pressable>
             ) : null}
+            {activeContactsLoadMoreError ? (
+              <Text
+                testID="unified-search-load-more-error-contacts"
+                style={[typography.caption, styles.loadMoreErrorText, { color: colors.statusErr }]}
+              >
+                {activeContactsLoadMoreError}
+              </Text>
+            ) : null}
           </View>
         ) : null}
 
@@ -2589,6 +2762,23 @@ export function UnifiedSearchScreen({
               </View>
             ) : null}
             {renderSectionError('calendar', onlineErrors?.calendar)}
+            {calendarIncomplete ? (
+              <View
+                testID="unified-search-calendar-incomplete-notice"
+                style={[
+                  styles.sectionErrorBanner,
+                  {
+                    borderBottomColor: colors.borderHairline,
+                    backgroundColor: colors.bgSubtle,
+                  },
+                ]}
+              >
+                <AlertCircle size={14} color={colors.textSecondary} strokeWidth={1.85} />
+                <Text style={[typography.caption, { color: colors.textSecondary, flex: 1 }]}>
+                  Some recurring results were truncated — narrow the date range to see more.
+                </Text>
+              </View>
+            ) : null}
             {visibleCalendar.map(renderCalendarRow)}
             {calendarHasMore ? (
               <Pressable
@@ -2611,6 +2801,14 @@ export function UnifiedSearchScreen({
                   {loadingMoreCalendar ? 'Loading more…' : 'Load more'}
                 </Text>
               </Pressable>
+            ) : null}
+            {activeCalendarLoadMoreError ? (
+              <Text
+                testID="unified-search-load-more-error-calendar"
+                style={[typography.caption, styles.loadMoreErrorText, { color: colors.statusErr }]}
+              >
+                {activeCalendarLoadMoreError}
+              </Text>
             ) : null}
           </View>
         ) : null}
@@ -2675,6 +2873,14 @@ export function UnifiedSearchScreen({
                   {loadingMoreTasks ? 'Loading more…' : 'Load more'}
                 </Text>
               </Pressable>
+            ) : null}
+            {activeTasksLoadMoreError ? (
+              <Text
+                testID="unified-search-load-more-error-tasks"
+                style={[typography.caption, styles.loadMoreErrorText, { color: colors.statusErr }]}
+              >
+                {activeTasksLoadMoreError}
+              </Text>
             ) : null}
           </View>
         ) : null}
@@ -3419,55 +3625,100 @@ export function UnifiedSearchScreen({
             {calendarFilters.dateRange === 'custom' ? (
               <View testID="unified-search-cal-custom-row" style={styles.customRangeWrap}>
                 <View style={styles.customRangeInputs}>
-                  <TextInput
-                    testID="unified-search-cal-custom-start"
-                    value={calendarFilters.customStart}
-                    onChangeText={(value) =>
-                      setCalendarFilters((prev) => ({ ...prev, customStart: value }))
+                  <Pressable
+                    testID="unified-search-cal-custom-start-button"
+                    onPress={() => setCustomDatePickerTarget('start')}
+                    accessibilityRole="button"
+                    accessibilityLabel={
+                      calendarFilters.customStart
+                        ? `Start date: ${calendarFilters.customStart}`
+                        : 'Choose start date'
                     }
-                    placeholder="From (YYYY-MM-DD)"
-                    placeholderTextColor={colors.textMuted}
-                    autoCapitalize="none"
-                    autoCorrect={false}
-                    accessibilityLabel="Start date"
-                    style={[
-                      typography.caption,
-                      styles.customDateInput,
+                    style={({ pressed }) => [
+                      styles.customDateButton,
                       {
-                        color: colors.textPrimary,
-                        backgroundColor: colors.bgElevated,
+                        backgroundColor: pressed ? colors.bgHover : colors.bgElevated,
                         borderColor: resolvedCalendarRange.error
                           ? colors.statusErr
-                          : colors.borderHairline,
+                          : calendarFilters.customStart
+                            ? colors.selectionBorder
+                            : colors.borderHairline,
                         borderRadius: isTabletFlat ? radii.xs : radii.sm,
                       },
                     ]}
-                  />
+                  >
+                    <CalendarDays size={13} color={colors.textMuted} strokeWidth={1.85} />
+                    <Text
+                      numberOfLines={1}
+                      style={[
+                        typography.caption,
+                        {
+                          flex: 1,
+                          color: calendarFilters.customStart
+                            ? colors.textPrimary
+                            : colors.textMuted,
+                        },
+                      ]}
+                    >
+                      {calendarFilters.customStart || 'Start date'}
+                    </Text>
+                  </Pressable>
                   <Text style={[typography.caption, { color: colors.textMuted }]}>to</Text>
-                  <TextInput
-                    testID="unified-search-cal-custom-end"
-                    value={calendarFilters.customEnd}
-                    onChangeText={(value) =>
-                      setCalendarFilters((prev) => ({ ...prev, customEnd: value }))
+                  <Pressable
+                    testID="unified-search-cal-custom-end-button"
+                    onPress={() => setCustomDatePickerTarget('end')}
+                    accessibilityRole="button"
+                    accessibilityLabel={
+                      calendarFilters.customEnd
+                        ? `End date: ${calendarFilters.customEnd}`
+                        : 'Choose end date'
                     }
-                    placeholder="Through (YYYY-MM-DD)"
-                    placeholderTextColor={colors.textMuted}
-                    autoCapitalize="none"
-                    autoCorrect={false}
-                    accessibilityLabel="End date"
-                    style={[
-                      typography.caption,
-                      styles.customDateInput,
+                    style={({ pressed }) => [
+                      styles.customDateButton,
                       {
-                        color: colors.textPrimary,
-                        backgroundColor: colors.bgElevated,
+                        backgroundColor: pressed ? colors.bgHover : colors.bgElevated,
                         borderColor: resolvedCalendarRange.error
                           ? colors.statusErr
-                          : colors.borderHairline,
+                          : calendarFilters.customEnd
+                            ? colors.selectionBorder
+                            : colors.borderHairline,
                         borderRadius: isTabletFlat ? radii.xs : radii.sm,
                       },
                     ]}
-                  />
+                  >
+                    <CalendarDays size={13} color={colors.textMuted} strokeWidth={1.85} />
+                    <Text
+                      numberOfLines={1}
+                      style={[
+                        typography.caption,
+                        {
+                          flex: 1,
+                          color: calendarFilters.customEnd
+                            ? colors.textPrimary
+                            : colors.textMuted,
+                        },
+                      ]}
+                    >
+                      {calendarFilters.customEnd || 'End date'}
+                    </Text>
+                  </Pressable>
+                  {calendarFilters.customStart || calendarFilters.customEnd ? (
+                    <Pressable
+                      testID="unified-search-cal-custom-clear"
+                      onPress={() =>
+                        setCalendarFilters((prev) => ({
+                          ...prev,
+                          customStart: '',
+                          customEnd: '',
+                        }))
+                      }
+                      accessibilityRole="button"
+                      accessibilityLabel="Clear custom dates"
+                      style={styles.clearInputButton}
+                    >
+                      <X size={14} color={colors.textMuted} strokeWidth={1.9} />
+                    </Pressable>
+                  ) : null}
                 </View>
                 {resolvedCalendarRange.error ? (
                   <Text
@@ -3547,6 +3798,27 @@ export function UnifiedSearchScreen({
           />
         )}
       </View>
+
+      {/* Native CalendarDatePickerModal for Custom Calendar date range */}
+      <CalendarDatePickerModal
+        testID="unified-search-cal-date-picker-modal"
+        visible={customDatePickerTarget !== null}
+        title={customDatePickerTarget === 'start' ? 'Start date' : 'End date'}
+        value={
+          customDatePickerTarget === 'start'
+            ? calendarFilters.customStart || todayYmd
+            : calendarFilters.customEnd || calendarFilters.customStart || todayYmd
+        }
+        weekStart={weekStart}
+        onSelect={(dateKey) => {
+          setCalendarFilters((prev) =>
+            customDatePickerTarget === 'start'
+              ? { ...prev, customStart: dateKey }
+              : { ...prev, customEnd: dateKey },
+          );
+        }}
+        onClose={() => setCustomDatePickerTarget(null)}
+      />
 
       {/* Address Book / Contact Group / Calendar picker modal */}
       <Modal
@@ -3825,12 +4097,15 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     gap: 8,
   },
-  customDateInput: {
+  customDateButton: {
     flex: 1,
-    minHeight: 34,
+    minHeight: 36,
     borderWidth: 1,
     paddingHorizontal: 10,
-    paddingVertical: 4,
+    paddingVertical: 6,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
   },
   body: {
     flex: 1,
@@ -3981,6 +4256,11 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
     borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  loadMoreErrorText: {
+    paddingHorizontal: 16,
+    paddingVertical: 6,
+    textAlign: 'center',
   },
   remoteFooter: {
     borderTopWidth: 1,
