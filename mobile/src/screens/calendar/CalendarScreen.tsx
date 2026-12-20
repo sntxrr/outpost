@@ -44,6 +44,7 @@ import {
   addCivilDays,
   calendarDateTimePrefsFromServer,
   formatWallDate,
+  formatWallTime,
   instantToWallClock,
   isValidCivilDate,
   type CalendarDateTimePreferences,
@@ -67,7 +68,14 @@ import {
   useShellRouteReselect,
   type ShellHeaderSlotConfig,
 } from '@/navigation';
-import type { PendingChangesEngine } from '@/queue';
+import {
+  enqueueCalendarEventPatch,
+  enqueueTaskComplete,
+  enqueueTaskSnooze,
+  enqueueTaskUncomplete,
+  type CalendarEventPatchFieldsPayload,
+  type PendingChangesEngine,
+} from '@/queue';
 import type { CacheStore, DurableWave2StagingStore } from '@/storage';
 import { shadowTokenToStyle } from '@/surfaces';
 import {
@@ -91,8 +99,21 @@ import { CalendarQuickCreateSheet } from './CalendarQuickCreateSheet';
 import {
   CalendarTimeGrid,
   type TimeGridDragPreview,
+  type TimeGridEventDropPayload,
+  type TimeGridEventResizePayload,
   type TimeGridSlotTarget,
+  type TimeGridTaskDropPayload,
 } from './CalendarTimeGrid';
+import {
+  buildTaskSnoozeUndoTarget,
+  canDragScheduleItem,
+  canEditRecurringSeriesOnDrag,
+  canResizeScheduleItem,
+  computeEventGesturePatch,
+  computeTaskSnoozeTarget,
+  formatMinutesHHMM,
+  formatWallClockAtMinutes,
+} from './CalendarTouchGestures';
 import {
   CalendarSyncConflictBanner,
   CalendarTrashView,
@@ -129,20 +150,28 @@ import {
   CALENDAR_QUERY_KEYS,
   createLocalCalendar,
   deleteCalendarTrashItem,
+  editCalendarEvent,
   emptyCalendarTrash,
+  fetchCalendarEventDetail,
+  filterSendingIdentitiesForOrganizer,
   patchCalendarBuiltInVisibility,
   restoreCalendarTrashItem,
+  snoozeCalendarTask,
   toggleCalendarTaskCompletion,
   updateCalendar,
   useCalendarBirthdaysQuery,
   useCalendarCalendarsQuery,
   useCalendarOccurrencesQuery,
   useCalendarPreferencesQuery,
+  useCalendarSendingIdentitiesQuery,
   useCalendarSyncConnectionsQuery,
   useCalendarTasksQuery,
   useCalendarTrashQuery,
   useCalendarViewPreference,
+  type CalendarEditEventBody,
   type CalendarEventDocument,
+  type CalendarEventEditScope,
+  type CalendarSendingIdentity,
   type CalendarViewPreferencesStore,
 } from './calendar-queries';
 
@@ -153,10 +182,46 @@ const SWIPE_COMMIT_DISTANCE_PT = 48;
 const SWIPE_COMMIT_VELOCITY = 0.45;
 const SWIPE_HORIZONTAL_RATIO = 1.5;
 const TABLET_CALENDAR_MIN_WIDTH = 768;
+const UNDO_TOAST_AUTO_DISMISS_MS = 6_000;
 
 const EMPTY_CALENDARS: readonly CalendarResource[] = [];
 const EMPTY_SYNC_CONNECTIONS: readonly CalendarSyncConnection[] = [];
+const EMPTY_SENDING_IDENTITIES: readonly CalendarSendingIdentity[] = [];
 const inFlightVisibilityKeys = new WeakMap<QueryClient, Set<string>>();
+
+interface GestureEventEditPlan {
+  readonly kind: 'move' | 'resize';
+  readonly item: ProjectedEventItem;
+  readonly patch: CalendarEventPatchFieldsPayload;
+  readonly previousPatch: CalendarEventPatchFieldsPayload;
+  readonly summaryLabel: string;
+  readonly scope?: CalendarEventEditScope;
+  readonly recurrenceId?: string | null;
+  readonly document: CalendarEventDocument | null;
+  readonly isSyncedCalendar: boolean;
+  readonly hasExternalAttendees: boolean;
+  readonly attendees: readonly string[];
+}
+
+interface PendingRecurringScopePrompt {
+  readonly kind: 'move' | 'resize';
+  readonly item: ProjectedEventItem;
+  readonly targetDate: string;
+  readonly originDate?: string;
+  readonly startMinutes?: number;
+  readonly endMinutes?: number;
+  readonly isAllDayDrop?: boolean;
+  readonly isDayToDay?: boolean;
+  /** Whether `"All events"` is valid for this move/resize (S7: structured rule & no fixed-weekday day change). */
+  readonly canApplyToSeries?: boolean;
+  /** Prefetched series master document when prompting scope online. */
+  readonly seriesDocument?: CalendarEventDocument | null;
+}
+
+interface CalendarUndoState {
+  readonly message: string;
+  readonly undo: () => Promise<void>;
+}
 
 function getInFlightVisibilitySet(queryClient: QueryClient): Set<string> {
   let set = inFlightVisibilityKeys.get(queryClient);
@@ -536,6 +601,14 @@ function CalendarScreenInner({
     explicitCacheStore !== undefined
       ? explicitCacheStore
       : (mobileRuntime?.storage?.cache ?? null);
+  const queueEngine =
+    explicitQueueEngine !== undefined
+      ? explicitQueueEngine
+      : (mobileRuntime?.queueEngine ?? null);
+  const wave2StagingStore =
+    explicitStagingStore !== undefined
+      ? explicitStagingStore
+      : (mobileRuntime?.wave2StagingStore ?? null);
 
   // ADR-0035 + #1118: tablet Calendar views & right-hand detail panel require
   // >= 768pt width AND shortSide >= 600pt (`!layout.isPhone`). Narrowing < 768pt
@@ -550,6 +623,40 @@ function CalendarScreenInner({
   const [selectedItemKey, setSelectedItemKey] = useState<string | null>(null);
   const [phoneDetailEvent, setPhoneDetailEvent] = useState<ProjectedEventItem | null>(null);
   const [quickCreateOpen, setQuickCreateOpen] = useState(false);
+  const [quickCreateSlot, setQuickCreateSlot] = useState<{
+    readonly date: string;
+    readonly startTime: string;
+    readonly endTime: string;
+  } | null>(null);
+  const [undoToast, setUndoToast] = useState<CalendarUndoState | null>(null);
+  const [undoBusy, setUndoBusy] = useState(false);
+  const [gestureBusy, setGestureBusy] = useState(false);
+  const gestureBusyRef = useRef(false);
+  const [recurringPrompt, setRecurringPrompt] = useState<PendingRecurringScopePrompt | null>(null);
+  const [guestConfirmPlan, setGuestConfirmPlan] = useState<GestureEventEditPlan | null>(null);
+  const [selectedGestureSenderId, setSelectedGestureSenderId] = useState<string | null>(null);
+  const activeGestureLockRef = useRef(false);
+
+  // N10: Auto-dismiss Undo toast after 6s with .unref() + cleanup (0 open handles in Jest).
+  useEffect(() => {
+    if (!undoToast) {
+      return;
+    }
+    const timer = setTimeout(() => {
+      setUndoToast((current) => (current === undoToast ? null : current));
+    }, UNDO_TOAST_AUTO_DISMISS_MS);
+    if (
+      typeof timer === 'object' &&
+      timer &&
+      'unref' in timer &&
+      typeof timer.unref === 'function'
+    ) {
+      timer.unref();
+    }
+    return () => {
+      clearTimeout(timer);
+    };
+  }, [undoToast]);
   const [editorState, setEditorState] = useState<
     | { readonly mode: 'create'; readonly initialDraft: CalendarEventEditorDraft }
     | {
@@ -868,13 +975,52 @@ function CalendarScreenInner({
     enabled: showTasks && !inTrash,
   });
 
+  const [optimisticTaskOverrides, setOptimisticTaskOverrides] = useState<
+    Readonly<
+      Record<
+        string,
+        {
+          readonly completed_at?: string;
+          readonly due_date?: string;
+          readonly due_time?: string;
+        }
+      >
+    >
+  >({});
+
+  // Clear local offline task overrides when reconnecting so fresh server state takes over.
+  const prevIsOfflineRef = useRef(isOffline);
+  useEffect(() => {
+    if (prevIsOfflineRef.current && !isOffline) {
+      setOptimisticTaskOverrides({});
+    }
+    prevIsOfflineRef.current = isOffline;
+  }, [isOffline]);
+
+  const effectiveTasks = useMemo(() => {
+    const rawTasks = tasksQuery.data ?? [];
+    if (Object.keys(optimisticTaskOverrides).length === 0) {
+      return rawTasks;
+    }
+    return rawTasks.map((task) => {
+      const patch = optimisticTaskOverrides[task.id];
+      if (!patch) return task;
+      return {
+        ...task,
+        ...(Object.hasOwn(patch, 'completed_at') ? { completed_at: patch.completed_at } : {}),
+        ...(Object.hasOwn(patch, 'due_date') ? { due_date: patch.due_date } : {}),
+        ...(Object.hasOwn(patch, 'due_time') ? { due_time: patch.due_time } : {}),
+      };
+    });
+  }, [optimisticTaskOverrides, tasksQuery.data]);
+
   const projectedItems = useMemo(
     () =>
       projectScheduleItems({
         events: occurrencesQuery.data?.items ?? [],
         calendars: effectiveCalendars,
         birthdays: birthdaysQuery.data ?? [],
-        tasks: tasksQuery.data ?? [],
+        tasks: effectiveTasks,
         today,
         displayTimeZone: dualTimeZone.deviceZone,
         showBirthdays,
@@ -884,10 +1030,10 @@ function CalendarScreenInner({
       birthdaysQuery.data,
       dualTimeZone.deviceZone,
       effectiveCalendars,
+      effectiveTasks,
       occurrencesQuery.data?.items,
       showBirthdays,
       showTasks,
-      tasksQuery.data,
       today,
     ],
   );
@@ -961,7 +1107,7 @@ function CalendarScreenInner({
     if (onToggleTask) {
       return onToggleTask;
     }
-    if (!apiClient) {
+    if (!apiClient && !(queueEngine && wave2StagingStore)) {
       return undefined;
     }
     return (item: ProjectedTaskItem, nextDone: boolean) => {
@@ -970,6 +1116,68 @@ function CalendarScreenInner({
         next.add(item.task.id);
         return next;
       });
+      const finish = () => {
+        setPendingTaskIds((prev) => {
+          if (!prev.has(item.task.id)) return prev;
+          const next = new Set(prev);
+          next.delete(item.task.id);
+          return next;
+        });
+      };
+
+      if (isOffline) {
+        if (!queueEngine || !wave2StagingStore) {
+          setInlineNotice('Pending Changes unavailable.');
+          finish();
+          return;
+        }
+        const op = nextDone
+          ? enqueueTaskComplete(queueEngine, wave2StagingStore, {
+              serverTaskId: item.task.id,
+              ifMatch: item.task.etag ?? null,
+              isRecurring: Boolean(item.task.has_recurrence || item.task.follow),
+              expectedDueDate: item.task.due_date ?? null,
+              expectedScheduledDueDate: item.task.scheduled_due_date ?? null,
+              expectedCompletionCount: item.task.completion_count,
+              expectedLastCompletedAt: item.task.last_completed_at ?? null,
+              timezone: dualTimeZone.deviceZone,
+              displayLabel: `Complete "${item.title}"`,
+            })
+          : enqueueTaskUncomplete(queueEngine, wave2StagingStore, {
+              serverTaskId: item.task.id,
+              ifMatch: item.task.etag ?? null,
+              expectedCompletionCount: item.task.completion_count,
+              timezone: dualTimeZone.deviceZone,
+              displayLabel: `Reopen "${item.title}"`,
+            });
+
+        void op
+          .then(() => {
+            setOptimisticTaskOverrides((prev) => ({
+              ...prev,
+              [item.task.id]: {
+                ...(prev[item.task.id] ?? {}),
+                completed_at: nextDone ? referenceInstant.toISOString() : undefined,
+              },
+            }));
+            setInlineNotice(
+              nextDone
+                ? 'Task completion queued in Pending Changes.'
+                : 'Task reopen queued in Pending Changes.',
+            );
+          })
+          .catch(() => {
+            setInlineNotice('Could not queue task update right now.');
+          })
+          .finally(finish);
+        return;
+      }
+
+      if (!apiClient) {
+        finish();
+        return;
+      }
+
       void toggleCalendarTaskCompletion(apiClient, {
         task: item.task,
         nextDone,
@@ -982,16 +1190,18 @@ function CalendarScreenInner({
         .catch(() => {
           setInlineNotice('Could not update task right now. Please try again.');
         })
-        .finally(() => {
-          setPendingTaskIds((prev) => {
-            if (!prev.has(item.task.id)) return prev;
-            const next = new Set(prev);
-            next.delete(item.task.id);
-            return next;
-          });
-        });
+        .finally(finish);
     };
-  }, [apiClient, dualTimeZone.deviceZone, onToggleTask, queryClient]);
+  }, [
+    apiClient,
+    dualTimeZone.deviceZone,
+    isOffline,
+    onToggleTask,
+    queryClient,
+    queueEngine,
+    referenceInstant,
+    wave2StagingStore,
+  ]);
 
   const isScheduleFetching =
     occurrencesQuery.isFetching ||
@@ -1046,8 +1256,580 @@ function CalendarScreenInner({
       onPressNewEvent({ date: anchorDate, view: activeView });
       return;
     }
+    setQuickCreateSlot(null);
     setQuickCreateOpen(true);
   }, [activeView, anchorDate, onPressNewEvent]);
+
+  const handleLongPressSlotInternal = useCallback(
+    (slot: TimeGridSlotTarget) => {
+      if (onLongPressSlot) {
+        onLongPressSlot(slot);
+        return;
+      }
+      setQuickCreateSlot({
+        date: slot.date,
+        startTime: formatMinutesHHMM(slot.startMinutes),
+        endTime: formatMinutesHHMM(Math.min(24 * 60 - 1, slot.endMinutes)),
+      });
+      setQuickCreateOpen(true);
+    },
+    [onLongPressSlot],
+  );
+
+  const handleDragActiveChange = useCallback((active: boolean) => {
+    activeGestureLockRef.current = active;
+  }, []);
+
+  const sendingIdentitiesQuery = useCalendarSendingIdentitiesQuery(
+    apiClient,
+    Boolean(apiClient && !isOffline),
+  );
+  const cachedSendingIdentities =
+    queryClient.getQueryData<readonly CalendarSendingIdentity[]>(
+      CALENDAR_QUERY_KEYS.sendingIdentities,
+    ) ?? EMPTY_SENDING_IDENTITIES;
+  const rawSendingIdentities =
+    sendingIdentitiesQuery.data ??
+    (cachedSendingIdentities.length > 0 ? cachedSendingIdentities : EMPTY_SENDING_IDENTITIES);
+
+  const commitEventGestureEdit = useCallback(
+    async (
+      plan: GestureEventEditPlan,
+      options: { readonly notifyAttendees: boolean; readonly sendFrom?: string },
+    ) => {
+      gestureBusyRef.current = true;
+      setGestureBusy(true);
+      setInlineNotice(null);
+      try {
+        if (isOffline) {
+          if (!queueEngine || !wave2StagingStore) {
+            setInlineNotice('Pending Changes unavailable.');
+            return;
+          }
+          await enqueueCalendarEventPatch(queueEngine, wave2StagingStore, {
+            serverEventId: plan.item.event.id,
+            ifMatch: plan.document?.etag ?? plan.item.event.etag ?? null,
+            patch: plan.patch,
+            isRecurring: false,
+            isSyncedCalendar: plan.isSyncedCalendar,
+            hasExternalAttendees: plan.hasExternalAttendees,
+            notifyAttendees: options.notifyAttendees,
+            sendInvitationsFrom: options.notifyAttendees ? options.sendFrom : undefined,
+            sendInvitationsTo:
+              options.notifyAttendees && plan.attendees.length > 0 ? plan.attendees : undefined,
+            displayLabel: plan.summaryLabel,
+          });
+          setGuestConfirmPlan(null);
+          setUndoToast({
+            message: `${plan.summaryLabel} (queued)`,
+            undo: async () => {
+              await enqueueCalendarEventPatch(queueEngine, wave2StagingStore, {
+                serverEventId: plan.item.event.id,
+                ifMatch: plan.document?.etag ?? plan.item.event.etag ?? null,
+                patch: plan.previousPatch,
+                isRecurring: false,
+                isSyncedCalendar: plan.isSyncedCalendar,
+                hasExternalAttendees: plan.hasExternalAttendees,
+                notifyAttendees: options.notifyAttendees,
+                sendInvitationsFrom: options.notifyAttendees ? options.sendFrom : undefined,
+                sendInvitationsTo:
+                  options.notifyAttendees && plan.attendees.length > 0 ? plan.attendees : undefined,
+                displayLabel: `Undo ${plan.summaryLabel}`,
+              });
+            },
+          });
+          return;
+        }
+
+        if (!apiClient) {
+          setInlineNotice('Calendar service unavailable.');
+          return;
+        }
+        const effectiveScope = plan.item.recurring ? plan.scope : undefined;
+        const effectiveRecurrenceId =
+          effectiveScope === 'occurrence' ? (plan.recurrenceId ?? plan.item.event.recurrence_id) : undefined;
+        const sendFrom =
+          options.notifyAttendees && !plan.isSyncedCalendar ? options.sendFrom : undefined;
+        const sendTo =
+          options.notifyAttendees && !plan.isSyncedCalendar && plan.attendees.length > 0
+            ? plan.attendees
+            : undefined;
+
+        const updated = await editCalendarEvent(
+          apiClient,
+          plan.item.event.id,
+          plan.patch as CalendarEditEventBody,
+          {
+            ifMatch: plan.document?.etag ?? plan.item.event.etag,
+            scope: effectiveScope,
+            recurrenceId: effectiveRecurrenceId,
+            sendInvitationsFrom: sendFrom,
+            sendInvitationsTo: sendTo,
+          },
+        );
+        queryClient.setQueryData(
+          CALENDAR_QUERY_KEYS.eventDetail(plan.item.event.id, effectiveRecurrenceId),
+          updated,
+        );
+        await queryClient.invalidateQueries({ queryKey: CALENDAR_QUERY_KEYS.root });
+        setGuestConfirmPlan(null);
+        setUndoToast({
+          message: plan.summaryLabel,
+          undo: async () => {
+            const reverted = await editCalendarEvent(
+              apiClient,
+              plan.item.event.id,
+              plan.previousPatch as CalendarEditEventBody,
+              {
+                ifMatch: updated.etag,
+                scope: effectiveScope,
+                recurrenceId: effectiveRecurrenceId,
+                sendInvitationsFrom: sendFrom,
+                sendInvitationsTo: sendTo,
+              },
+            );
+            queryClient.setQueryData(
+              CALENDAR_QUERY_KEYS.eventDetail(plan.item.event.id, effectiveRecurrenceId),
+              reverted,
+            );
+            await queryClient.invalidateQueries({ queryKey: CALENDAR_QUERY_KEYS.root });
+          },
+        });
+      } catch (err) {
+        setInlineNotice(getErrorMessage(err, 'Could not update event.'));
+      } finally {
+        gestureBusyRef.current = false;
+        setGestureBusy(false);
+      }
+    },
+    [apiClient, isOffline, queryClient, queueEngine, wave2StagingStore],
+  );
+
+  const prepareAndApplyEventGesture = useCallback(
+    async (
+      req: PendingRecurringScopePrompt,
+      chosenScope?: CalendarEventEditScope,
+    ) => {
+      if (gestureBusyRef.current || undoBusy) {
+        return;
+      }
+      const { item } = req;
+      if (req.kind === 'resize' ? !canResizeScheduleItem(item) : !canDragScheduleItem(item)) {
+        return;
+      }
+
+      if (item.recurring && isOffline) {
+        setInlineNotice('Connect to move or resize repeating events.');
+        return;
+      }
+
+      // S7: Before prompting scope for a repeating event online, fetch the series master
+      // so we know whether `"All events"` is valid (structured rule & no fixed-weekday day move).
+      if (item.recurring && !chosenScope) {
+        if (!apiClient) {
+          setInlineNotice('Calendar service unavailable.');
+          return;
+        }
+        gestureBusyRef.current = true;
+        setGestureBusy(true);
+        let seriesDoc: CalendarEventDocument | null = null;
+        try {
+          seriesDoc = await fetchCalendarEventDetail(apiClient, item.event.id, {
+            recurrenceId: null,
+          });
+          queryClient.setQueryData(CALENDAR_QUERY_KEYS.eventDetail(item.event.id, null), seriesDoc);
+        } catch (err) {
+          setInlineNotice(getErrorMessage(err, 'Could not load event details before updating.'));
+          gestureBusyRef.current = false;
+          setGestureBusy(false);
+          return;
+        }
+        gestureBusyRef.current = false;
+        setGestureBusy(false);
+
+        const dayChanged = req.targetDate !== (req.originDate ?? item.firstDay);
+        const canApplyToSeries = canEditRecurringSeriesOnDrag({
+          kind: req.kind,
+          dayChanged,
+          document: seriesDoc,
+        });
+        setRecurringPrompt({
+          ...req,
+          canApplyToSeries,
+          seriesDocument: seriesDoc,
+        });
+        return;
+      }
+
+      const effectiveScope = item.recurring ? chosenScope : undefined;
+      const effectiveRecurrenceId =
+        effectiveScope === 'occurrence' ? (item.event.recurrence_id ?? null) : null;
+      const isSyncedCalendar = Boolean(item.calendar.sync_connection_id);
+
+      let doc: CalendarEventDocument | null = null;
+      if (isOffline) {
+        doc =
+          queryClient.getQueryData<CalendarEventDocument>(
+            CALENDAR_QUERY_KEYS.eventDetail(item.event.id, item.event.recurrence_id),
+          ) ?? null;
+      } else if (effectiveScope === 'series' && req.seriesDocument) {
+        doc = req.seriesDocument;
+      } else {
+        if (!apiClient) {
+          setInlineNotice('Calendar service unavailable.');
+          return;
+        }
+        gestureBusyRef.current = true;
+        setGestureBusy(true);
+        try {
+          doc = await fetchCalendarEventDetail(apiClient, item.event.id, {
+            recurrenceId: effectiveRecurrenceId,
+          });
+          queryClient.setQueryData(
+            CALENDAR_QUERY_KEYS.eventDetail(item.event.id, effectiveRecurrenceId),
+            doc,
+          );
+        } catch (err) {
+          setInlineNotice(getErrorMessage(err, 'Could not load event details before updating.'));
+          gestureBusyRef.current = false;
+          setGestureBusy(false);
+          return;
+        }
+        gestureBusyRef.current = false;
+        setGestureBusy(false);
+      }
+
+      // B1 + S4: Compute timing patch preserving event timezone, floating semantics, and
+      // series master start/end date when `scope === 'series'`.
+      const computed = computeEventGesturePatch({
+        kind: req.kind,
+        item,
+        targetDate: req.targetDate,
+        originDate: req.originDate,
+        startMinutes: req.startMinutes,
+        endMinutes: req.endMinutes,
+        isAllDayDrop: req.isAllDayDrop,
+        isDayToDay: req.isDayToDay,
+        displayTimeZone: dualTimeZone.deviceZone,
+        scope: effectiveScope,
+        document: doc,
+      });
+      if (!computed.changed) {
+        return;
+      }
+
+      let summaryLabel: string;
+      if (req.kind === 'resize') {
+        const deviceEndWall = formatWallClockAtMinutes(req.targetDate, req.endMinutes ?? 0);
+        summaryLabel = `Resized "${item.title}" to ${formatWallTime(deviceEndWall, dateTimePrefs)}`;
+      } else if (req.isDayToDay || req.isAllDayDrop || item.allDay) {
+        summaryLabel = `Moved "${item.title}" to ${formatWallDate(req.targetDate, dateTimePrefs, 'short') || req.targetDate}`;
+      } else {
+        const deviceStartWall = formatWallClockAtMinutes(req.targetDate, req.startMinutes ?? 0);
+        summaryLabel = `Moved "${item.title}" to ${formatWallTime(deviceStartWall, dateTimePrefs)}`;
+      }
+
+      const attendees = doc?.attendees ?? [];
+      const hasExternalAttendees = isOffline
+        ? attendees.length > 0 || Boolean(item.participation) || (!doc && isSyncedCalendar)
+        : attendees.length > 0;
+
+      const plan: GestureEventEditPlan = {
+        kind: req.kind,
+        item,
+        patch: computed.patch,
+        previousPatch: computed.previousPatch,
+        summaryLabel,
+        scope: effectiveScope,
+        recurrenceId: effectiveRecurrenceId,
+        document: doc,
+        isSyncedCalendar,
+        hasExternalAttendees,
+        attendees,
+      };
+
+      // S6: Apply organizer-matched check BOTH online AND offline (when sending identities are cached)
+      if (isOffline) {
+        if (hasExternalAttendees) {
+          if (isSyncedCalendar) {
+            setGuestConfirmPlan(plan);
+            return;
+          }
+          const organizer = doc?.organizer?.trim();
+          const matchingIdentities = filterSendingIdentitiesForOrganizer(
+            rawSendingIdentities,
+            organizer,
+          );
+          const knownNonOrganizer =
+            Boolean(organizer) &&
+            rawSendingIdentities.length > 0 &&
+            matchingIdentities.length === 0;
+          if (!knownNonOrganizer) {
+            setSelectedGestureSenderId(null);
+            setGuestConfirmPlan(plan);
+            return;
+          }
+        }
+        await commitEventGestureEdit(plan, { notifyAttendees: false });
+        return;
+      }
+
+      // Online external-guest check matching #1120 organizer-matched & synced-calendar rules
+      if (attendees.length > 0) {
+        if (isSyncedCalendar) {
+          setGuestConfirmPlan(plan);
+          return;
+        }
+        const organizer = doc?.organizer?.trim();
+        const matchingIdentities = filterSendingIdentitiesForOrganizer(
+          rawSendingIdentities,
+          organizer,
+        );
+        const userOrganizesLocalEvent =
+          !organizer || sendingIdentitiesQuery.isLoading || matchingIdentities.length > 0;
+        if (userOrganizesLocalEvent) {
+          setSelectedGestureSenderId(null);
+          setGuestConfirmPlan(plan);
+          return;
+        }
+      }
+
+      await commitEventGestureEdit(plan, { notifyAttendees: false });
+    },
+    [
+      apiClient,
+      commitEventGestureEdit,
+      dateTimePrefs,
+      dualTimeZone.deviceZone,
+      isOffline,
+      queryClient,
+      rawSendingIdentities,
+      sendingIdentitiesQuery.isLoading,
+      undoBusy,
+    ],
+  );
+
+  const handleDropTimeGridEvent = useCallback(
+    (payload: TimeGridEventDropPayload) => {
+      void prepareAndApplyEventGesture({
+        kind: 'move',
+        item: payload.item,
+        targetDate: payload.targetDate,
+        originDate: payload.originDate,
+        startMinutes: payload.startMinutes,
+        endMinutes: payload.endMinutes,
+        isAllDayDrop: payload.isAllDayDrop,
+      });
+    },
+    [prepareAndApplyEventGesture],
+  );
+
+  const handleResizeTimeGridEventEnd = useCallback(
+    (payload: TimeGridEventResizePayload) => {
+      void prepareAndApplyEventGesture({
+        kind: 'resize',
+        item: payload.item,
+        targetDate: payload.date,
+        startMinutes: payload.startMinutes,
+        endMinutes: payload.endMinutes,
+      });
+    },
+    [prepareAndApplyEventGesture],
+  );
+
+  const handleDropDayToDayEvent = useCallback(
+    (item: ProjectedEventItem, targetDate: string, originDate: string) => {
+      void prepareAndApplyEventGesture({
+        kind: 'move',
+        item,
+        targetDate,
+        originDate,
+        isDayToDay: true,
+      });
+    },
+    [prepareAndApplyEventGesture],
+  );
+
+  const commitTaskSnoozeGesture = useCallback(
+    async (
+      item: ProjectedTaskItem,
+      targetDate: string,
+      options: { readonly startMinutes?: number | null; readonly clearDueTime?: boolean } = {},
+    ) => {
+      if (gestureBusyRef.current || undoBusy || !canDragScheduleItem(item)) {
+        return;
+      }
+      const target = computeTaskSnoozeTarget({
+        item,
+        targetDate,
+        targetStartMinutes: options.startMinutes,
+        clearDueTime: options.clearDueTime,
+      });
+      if (!target.changed) {
+        return;
+      }
+      const undoTarget = buildTaskSnoozeUndoTarget(item);
+      const dateLabel = formatWallDate(target.dueDate, dateTimePrefs, 'short') || target.dueDate;
+      const summaryLabel = target.dueTime
+        ? `Snoozed "${item.title}" to ${dateLabel} ${target.dueTime}`
+        : `Snoozed "${item.title}" to ${dateLabel}`;
+
+      gestureBusyRef.current = true;
+      setGestureBusy(true);
+      setInlineNotice(null);
+      try {
+        if (isOffline) {
+          if (!queueEngine || !wave2StagingStore) {
+            setInlineNotice('Pending Changes unavailable.');
+            return;
+          }
+          await enqueueTaskSnooze(queueEngine, wave2StagingStore, {
+            serverTaskId: item.task.id,
+            ifMatch: item.task.etag ?? null,
+            dueDate: target.dueDate,
+            ...(target.dueTime !== undefined ? { dueTime: target.dueTime } : {}),
+            timezone: dualTimeZone.deviceZone,
+            displayLabel: summaryLabel,
+          });
+          setOptimisticTaskOverrides((prev) => ({
+            ...prev,
+            [item.task.id]: {
+              ...(prev[item.task.id] ?? {}),
+              due_date: target.dueDate,
+              ...(target.dueTime !== undefined
+                ? { due_time: target.dueTime === '' ? undefined : target.dueTime }
+                : {}),
+            },
+          }));
+          setUndoToast({
+            message: `${summaryLabel} (queued)`,
+            undo: async () => {
+              await enqueueTaskSnooze(queueEngine, wave2StagingStore, {
+                serverTaskId: item.task.id,
+                ifMatch: item.task.etag ?? null,
+                dueDate: undoTarget.dueDate,
+                dueTime: undoTarget.dueTime,
+                timezone: dualTimeZone.deviceZone,
+                displayLabel: `Undo snooze "${item.title}"`,
+              });
+              setOptimisticTaskOverrides((prev) => ({
+                ...prev,
+                [item.task.id]: {
+                  ...(prev[item.task.id] ?? {}),
+                  due_date: undoTarget.dueDate,
+                  due_time: undoTarget.dueTime || undefined,
+                },
+              }));
+            },
+          });
+          return;
+        }
+
+        if (!apiClient) {
+          setInlineNotice('Tasks service unavailable.');
+          return;
+        }
+        const updated = await snoozeCalendarTask(apiClient, {
+          task: item.task,
+          dueDate: target.dueDate,
+          dueTime: target.dueTime,
+          timezone: dualTimeZone.deviceZone,
+        });
+        await queryClient.invalidateQueries({ queryKey: CALENDAR_QUERY_KEYS.tasksRoot });
+        setUndoToast({
+          message: summaryLabel,
+          undo: async () => {
+            await snoozeCalendarTask(apiClient, {
+              task: { id: item.task.id, etag: updated.etag },
+              dueDate: undoTarget.dueDate,
+              dueTime: undoTarget.dueTime,
+              timezone: dualTimeZone.deviceZone,
+            });
+            await queryClient.invalidateQueries({ queryKey: CALENDAR_QUERY_KEYS.tasksRoot });
+          },
+        });
+      } catch (err) {
+        setInlineNotice(getErrorMessage(err, 'Could not snooze task right now.'));
+      } finally {
+        gestureBusyRef.current = false;
+        setGestureBusy(false);
+      }
+    },
+    [
+      apiClient,
+      dateTimePrefs,
+      dualTimeZone.deviceZone,
+      isOffline,
+      queryClient,
+      queueEngine,
+      undoBusy,
+      wave2StagingStore,
+    ],
+  );
+
+  const handleDropTimeGridTask = useCallback(
+    (payload: TimeGridTaskDropPayload) => {
+      void commitTaskSnoozeGesture(payload.item, payload.targetDate, {
+        startMinutes: payload.startMinutes,
+        clearDueTime: payload.clearDueTime,
+      });
+    },
+    [commitTaskSnoozeGesture],
+  );
+
+  const handleDropDayToDayTask = useCallback(
+    (item: ProjectedTaskItem, targetDate: string) => {
+      void commitTaskSnoozeGesture(item, targetDate);
+    },
+    [commitTaskSnoozeGesture],
+  );
+
+  const handlePressUndoToast = useCallback(async () => {
+    if (!undoToast || undoBusy) {
+      return;
+    }
+    const current = undoToast;
+    setUndoBusy(true);
+    try {
+      await current.undo();
+      setUndoToast(null);
+    } catch (err) {
+      setInlineNotice(getErrorMessage(err, 'Could not undo last change.'));
+    } finally {
+      setUndoBusy(false);
+    }
+  }, [undoBusy, undoToast]);
+
+  const gestureMatchingSenders = useMemo(
+    () =>
+      guestConfirmPlan && !guestConfirmPlan.isSyncedCalendar
+        ? filterSendingIdentitiesForOrganizer(
+            rawSendingIdentities,
+            guestConfirmPlan.document?.organizer,
+          )
+        : EMPTY_SENDING_IDENTITIES,
+    [guestConfirmPlan, rawSendingIdentities],
+  );
+
+  const effectiveGestureSenderId = useMemo(() => {
+    if (
+      selectedGestureSenderId &&
+      gestureMatchingSenders.some((s) => s.id === selectedGestureSenderId)
+    ) {
+      return selectedGestureSenderId;
+    }
+    return (
+      gestureMatchingSenders.find((s) => s.isPrimary)?.id ??
+      gestureMatchingSenders[0]?.id ??
+      null
+    );
+  }, [gestureMatchingSenders, selectedGestureSenderId]);
+
+  const gestureLocalSendBlocked =
+    Boolean(guestConfirmPlan) &&
+    !isOffline &&
+    !guestConfirmPlan?.isSyncedCalendar &&
+    (sendingIdentitiesQuery.isLoading || !effectiveGestureSenderId);
 
   const handleOpenEditEvent = useCallback((doc: CalendarEventDocument) => {
     setPhoneDetailEvent(null);
@@ -1185,6 +1967,9 @@ function CalendarScreenInner({
   }, []);
 
   const handleMoveShouldSetResponder = useCallback((evt: GestureResponderEvent) => {
+    if (activeGestureLockRef.current) {
+      return false;
+    }
     const { pageX, pageY, timestamp } = evt.nativeEvent;
     if (!swipeStartRef.current) {
       swipeStartRef.current = { x: pageX, y: pageY, time: timestamp };
@@ -1666,6 +2451,9 @@ function CalendarScreenInner({
           onSelectTask={handleSelectTaskInternal}
           onSelectBirthday={handleSelectBirthdayInternal}
           onToggleTask={handleToggleTaskInternal}
+          onDropEventDay={handleDropDayToDayEvent}
+          onDropTaskDay={handleDropDayToDayTask}
+          onDragActiveChange={handleDragActiveChange}
         />
       );
     }
@@ -1690,10 +2478,14 @@ function CalendarScreenInner({
           onSelectTask={handleSelectTaskInternal}
           onSelectBirthday={handleSelectBirthdayInternal}
           onToggleTask={handleToggleTaskInternal}
-          onLongPressSlot={onLongPressSlot}
+          onLongPressSlot={handleLongPressSlotInternal}
           onLongPressEvent={onLongPressEvent ? (item) => onLongPressEvent(item) : undefined}
           onResizeEventStart={onResizeEventStart}
           onLongPressTask={onLongPressTask ? (item) => onLongPressTask(item) : undefined}
+          onDropEvent={handleDropTimeGridEvent}
+          onResizeEventEnd={handleResizeTimeGridEventEnd}
+          onDropTask={handleDropTimeGridTask}
+          onDragActiveChange={handleDragActiveChange}
           activeDragPreview={activeDragPreview}
         />
       );
@@ -1721,6 +2513,9 @@ function CalendarScreenInner({
           onSelectBirthday={handleSelectBirthdayInternal}
           onLongPressEvent={onLongPressEvent}
           onLongPressTask={onLongPressTask}
+          onDropEventDay={handleDropDayToDayEvent}
+          onDropTaskDay={handleDropDayToDayTask}
+          onDragActiveChange={handleDragActiveChange}
         />
       );
     }
@@ -1742,10 +2537,14 @@ function CalendarScreenInner({
         onSelectTask={handleSelectTaskInternal}
         onSelectBirthday={handleSelectBirthdayInternal}
         onToggleTask={handleToggleTaskInternal}
-        onLongPressSlot={onLongPressSlot}
+        onLongPressSlot={handleLongPressSlotInternal}
         onLongPressEvent={onLongPressEvent ? (item) => onLongPressEvent(item) : undefined}
         onResizeEventStart={onResizeEventStart}
         onLongPressTask={onLongPressTask ? (item) => onLongPressTask(item) : undefined}
+        onDropEvent={handleDropTimeGridEvent}
+        onResizeEventEnd={handleResizeTimeGridEventEnd}
+        onDropTask={handleDropTimeGridTask}
+        onDragActiveChange={handleDragActiveChange}
         activeDragPreview={activeDragPreview}
       />
     );
@@ -2176,10 +2975,12 @@ function CalendarScreenInner({
         ) : null}
       </Modal>
 
-      {/* + New Quick-Create sheet (#1120) */}
+      {/* + New Quick-Create sheet (#1120 + #1122 long-press slot pre-fill) */}
       <CalendarQuickCreateSheet
         visible={quickCreateOpen}
-        initialDate={anchorDate}
+        initialDate={quickCreateSlot?.date ?? anchorDate}
+        initialStartTime={quickCreateSlot?.startTime}
+        initialEndTime={quickCreateSlot?.endTime}
         defaultCalendarId={serverPrefs?.calendar_default_id}
         calendars={effectiveCalendars}
         dateTimePrefs={dateTimePrefs}
@@ -2191,8 +2992,339 @@ function CalendarScreenInner({
         isOffline={isOffline}
         onMoreOptions={handleQuickCreateMoreOptions}
         onSaved={handleEditorOrQuickSaved}
-        onClose={() => setQuickCreateOpen(false)}
+        onClose={() => {
+          setQuickCreateOpen(false);
+          setQuickCreateSlot(null);
+        }}
       />
+
+      {/* Undo toast on Calendar drag / resize / Task Snooze (#1122) */}
+      {undoToast ? (
+        <View
+          testID="calendar-undo-toast"
+          accessibilityLiveRegion="polite"
+          style={[
+            styles.undoToast,
+            {
+              backgroundColor: colors.bgElevated,
+              borderColor: colors.borderStrong,
+              borderRadius: radii.md,
+              bottom: Math.max(insets.bottom, spacing.md) + 12,
+            },
+            shadowTokenToStyle(shadows.shadowOverlay),
+          ]}
+        >
+          <Text
+            numberOfLines={2}
+            style={[typography.secondary, { color: colors.textPrimary, flex: 1 }]}
+          >
+            {undoToast.message}
+          </Text>
+          <Pressable
+            testID="calendar-undo-button"
+            disabled={undoBusy}
+            onPress={() => void handlePressUndoToast()}
+            accessibilityRole="button"
+            accessibilityLabel="Undo"
+            style={({ pressed }) => [
+              styles.undoActionBtn,
+              {
+                borderRadius: radii.sm,
+                backgroundColor: pressed ? colors.bgHover : colors.selectionBg,
+                opacity: undoBusy ? 0.5 : 1,
+              },
+            ]}
+          >
+            <Text style={[typography.caption, styles.undoActionLabel, { color: colors.accentText }]}>
+              Undo
+            </Text>
+          </Pressable>
+          <Pressable
+            testID="calendar-undo-dismiss"
+            onPress={() => setUndoToast(null)}
+            accessibilityRole="button"
+            accessibilityLabel="Dismiss undo"
+            hitSlop={8}
+          >
+            <X size={15} color={colors.textMuted} strokeWidth={2} />
+          </Pressable>
+        </View>
+      ) : null}
+
+      {/* Online-only "This event / All events" prompt for repeating event drags & resizes (#1122) */}
+      <Modal
+        visible={recurringPrompt !== null}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setRecurringPrompt(null)}
+      >
+        <View testID="calendar-recurring-scope-modal" style={styles.confirmBackdrop}>
+          <Pressable
+            onPress={() => setRecurringPrompt(null)}
+            style={[StyleSheet.absoluteFill, { backgroundColor: colors.overlayScrim }]}
+          />
+          {recurringPrompt ? (
+            <View
+              style={[
+                styles.confirmCard,
+                {
+                  backgroundColor: colors.bgElevated,
+                  borderColor: colors.borderStrong,
+                  borderRadius: radii.md,
+                  padding: spacing.lg,
+                  gap: spacing.md,
+                },
+                shadowTokenToStyle(shadows.shadowOverlay),
+              ]}
+            >
+              <Text style={[typography.heading, { color: colors.textPrimary }]}>
+                {recurringPrompt.kind === 'resize'
+                  ? 'Resize repeating event'
+                  : 'Move repeating event'}
+              </Text>
+              <Text style={[typography.secondary, { color: colors.textSecondary }]}>
+                {recurringPrompt.canApplyToSeries !== false
+                  ? 'Apply this change to only this occurrence or every event in the series?'
+                  : 'Only this event can be moved here because the repeat rule fixes specific days or uses a custom rule.'}
+              </Text>
+              <View style={styles.confirmActions}>
+                <Pressable
+                  testID="calendar-recurring-scope-occurrence"
+                  disabled={gestureBusy}
+                  onPress={() => {
+                    const pending = recurringPrompt;
+                    setRecurringPrompt(null);
+                    void prepareAndApplyEventGesture(pending, 'occurrence');
+                  }}
+                  style={[
+                    styles.confirmBtn,
+                    {
+                      backgroundColor: colors.accent,
+                      borderColor: colors.accent,
+                      borderRadius: radii.sm,
+                    },
+                  ]}
+                >
+                  <Text style={[typography.bodySemibold, { color: colors.accentFg }]}>
+                    This event
+                  </Text>
+                </Pressable>
+                {recurringPrompt.canApplyToSeries !== false ? (
+                  <Pressable
+                    testID="calendar-recurring-scope-series"
+                    disabled={gestureBusy}
+                    onPress={() => {
+                      const pending = recurringPrompt;
+                      setRecurringPrompt(null);
+                      void prepareAndApplyEventGesture(pending, 'series');
+                    }}
+                    style={[
+                      styles.confirmBtn,
+                      {
+                        backgroundColor: colors.bgCanvas,
+                        borderColor: colors.borderStrong,
+                        borderRadius: radii.sm,
+                      },
+                    ]}
+                  >
+                    <Text style={[typography.bodyMedium, { color: colors.textPrimary }]}>
+                      All events
+                    </Text>
+                  </Pressable>
+                ) : null}
+                <Pressable
+                  testID="calendar-recurring-scope-cancel"
+                  onPress={() => setRecurringPrompt(null)}
+                  style={[
+                    styles.confirmBtn,
+                    {
+                      backgroundColor: 'transparent',
+                      borderColor: colors.borderHairline,
+                      borderRadius: radii.sm,
+                    },
+                  ]}
+                >
+                  <Text style={[typography.bodyMedium, { color: colors.textSecondary }]}>
+                    Cancel
+                  </Text>
+                </Pressable>
+              </View>
+            </View>
+          ) : null}
+        </View>
+      </Modal>
+
+      {/* Guest-email confirmation modal for touch drags & resizes (matches #1120 & #1113 rules) */}
+      <Modal
+        visible={guestConfirmPlan !== null}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setGuestConfirmPlan(null)}
+      >
+        <View testID="calendar-gesture-guest-confirm-modal" style={styles.confirmBackdrop}>
+          <Pressable
+            onPress={() => setGuestConfirmPlan(null)}
+            style={[StyleSheet.absoluteFill, { backgroundColor: colors.overlayScrim }]}
+          />
+          {guestConfirmPlan ? (
+            <View
+              style={[
+                styles.confirmCard,
+                {
+                  backgroundColor: colors.bgElevated,
+                  borderColor: colors.borderStrong,
+                  borderRadius: radii.md,
+                  padding: spacing.lg,
+                  gap: spacing.md,
+                },
+                shadowTokenToStyle(shadows.shadowOverlay),
+              ]}
+            >
+              <Text style={[typography.heading, { color: colors.textPrimary }]}>
+                {isOffline
+                  ? 'Confirm offline guest notification'
+                  : 'Email guests about this change?'}
+              </Text>
+              <Text style={[typography.secondary, { color: colors.textSecondary }]}>
+                {isOffline
+                  ? 'Changes that email external guests are held in Pending Changes until you confirm them in the foreground when back online.'
+                  : guestConfirmPlan.isSyncedCalendar
+                    ? 'Saving to your synced calendar will email updates to the attendees.'
+                    : 'Outpost can email attendees so their calendars stay up to date.'}
+              </Text>
+
+              {guestConfirmPlan.attendees.length > 0 ? (
+                <Text style={[typography.caption, { color: colors.textPrimary }]}>
+                  Update: {guestConfirmPlan.attendees.join(', ')}
+                </Text>
+              ) : null}
+
+              {!guestConfirmPlan.isSyncedCalendar && gestureMatchingSenders.length > 1 ? (
+                <View style={styles.senderGroup}>
+                  <Text style={[typography.caption, { color: colors.textSecondary }]}>
+                    Send from
+                  </Text>
+                  {gestureMatchingSenders.map((sender) => {
+                    const active = sender.id === effectiveGestureSenderId;
+                    return (
+                      <Pressable
+                        key={sender.id}
+                        testID={`calendar-gesture-guest-sender-${sender.id}`}
+                        onPress={() => setSelectedGestureSenderId(sender.id)}
+                        style={[
+                          styles.senderRow,
+                          {
+                            borderColor: active ? colors.accent : colors.borderHairline,
+                            backgroundColor: active ? colors.selectionBg : colors.bgCanvas,
+                            borderRadius: radii.sm,
+                          },
+                        ]}
+                      >
+                        <Text style={[typography.caption, { color: colors.textPrimary }]}>
+                          {sender.displayName ? `${sender.displayName} <${sender.email}>` : sender.email}
+                        </Text>
+                      </Pressable>
+                    );
+                  })}
+                </View>
+              ) : null}
+
+              {isOffline &&
+              !guestConfirmPlan.isSyncedCalendar &&
+              gestureMatchingSenders.length === 0 ? (
+                <Text
+                  testID="calendar-gesture-guest-offline-no-sender"
+                  style={[typography.caption, { color: colors.textMuted }]}
+                >
+                  No sending address is cached offline. Queue to hold in Pending Changes and choose a sender when back online, or queue without emailing.
+                </Text>
+              ) : !isOffline &&
+                !guestConfirmPlan.isSyncedCalendar &&
+                sendingIdentitiesQuery.isLoading ? (
+                <Text style={[typography.caption, { color: colors.textMuted }]}>
+                  Loading your sending addresses…
+                </Text>
+              ) : !isOffline &&
+                !guestConfirmPlan.isSyncedCalendar &&
+                gestureMatchingSenders.length === 0 ? (
+                <Text style={[typography.caption, { color: colors.textMuted }]}>
+                  No Mail Account can send mail, so save without emailing guests or add a Mail Account in Settings.
+                </Text>
+              ) : null}
+
+              <View style={styles.confirmActions}>
+                <Pressable
+                  testID="calendar-gesture-guest-confirm-send"
+                  disabled={gestureBusy || gestureLocalSendBlocked}
+                  accessibilityState={{ disabled: gestureBusy || gestureLocalSendBlocked }}
+                  onPress={() =>
+                    void commitEventGestureEdit(guestConfirmPlan, {
+                      notifyAttendees: true,
+                      sendFrom: effectiveGestureSenderId ?? undefined,
+                    })
+                  }
+                  style={[
+                    styles.confirmBtn,
+                    {
+                      backgroundColor: colors.accent,
+                      borderColor: colors.accent,
+                      borderRadius: radii.sm,
+                      opacity: gestureBusy || gestureLocalSendBlocked ? 0.5 : 1,
+                    },
+                  ]}
+                >
+                  <Text style={[typography.bodySemibold, { color: colors.accentFg }]}>
+                    {isOffline
+                      ? 'Queue & confirm when online'
+                      : guestConfirmPlan.isSyncedCalendar
+                        ? 'Save & notify guests'
+                        : 'Send emails & save'}
+                  </Text>
+                </Pressable>
+
+                {!guestConfirmPlan.isSyncedCalendar ? (
+                  <Pressable
+                    testID="calendar-gesture-guest-confirm-no-email"
+                    disabled={gestureBusy}
+                    onPress={() =>
+                      void commitEventGestureEdit(guestConfirmPlan, { notifyAttendees: false })
+                    }
+                    style={[
+                      styles.confirmBtn,
+                      {
+                        backgroundColor: colors.bgCanvas,
+                        borderColor: colors.borderStrong,
+                        borderRadius: radii.sm,
+                      },
+                    ]}
+                  >
+                    <Text style={[typography.bodyMedium, { color: colors.textPrimary }]}>
+                      {isOffline ? 'Queue without emailing' : 'Save without emailing'}
+                    </Text>
+                  </Pressable>
+                ) : null}
+
+                <Pressable
+                  testID="calendar-gesture-guest-confirm-cancel"
+                  onPress={() => setGuestConfirmPlan(null)}
+                  style={[
+                    styles.confirmBtn,
+                    {
+                      backgroundColor: 'transparent',
+                      borderColor: colors.borderHairline,
+                      borderRadius: radii.sm,
+                    },
+                  ]}
+                >
+                  <Text style={[typography.bodyMedium, { color: colors.textSecondary }]}>
+                    Cancel
+                  </Text>
+                </Pressable>
+              </View>
+            </View>
+          ) : null}
+        </View>
+      </Modal>
 
       {/* Full web-parity Event Editor sheet (#1120) */}
       <CalendarEventEditorSheet
@@ -2441,6 +3573,57 @@ const styles = StyleSheet.create({
     height: 18,
     borderWidth: 1.75,
     alignItems: 'center',
+    justifyContent: 'center',
+  },
+  undoToast: {
+    position: 'absolute',
+    left: 16,
+    right: 16,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    paddingHorizontal: 14,
+    paddingVertical: 10,
+    borderWidth: 1,
+    zIndex: 50,
+  },
+  undoActionBtn: {
+    minHeight: 32,
+    paddingHorizontal: 12,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  undoActionLabel: {
+    fontWeight: '700',
+  },
+  confirmBackdrop: {
+    flex: 1,
+    justifyContent: 'center',
+    alignItems: 'center',
+    padding: 20,
+  },
+  confirmCard: {
+    width: '100%',
+    maxWidth: 420,
+    borderWidth: 1,
+  },
+  confirmActions: {
+    gap: 8,
+  },
+  confirmBtn: {
+    minHeight: designChromeMetrics.touchTargetMin,
+    paddingHorizontal: 14,
+    borderWidth: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  senderGroup: {
+    gap: 6,
+  },
+  senderRow: {
+    minHeight: 38,
+    paddingHorizontal: 10,
+    borderWidth: 1,
     justifyContent: 'center',
   },
 });

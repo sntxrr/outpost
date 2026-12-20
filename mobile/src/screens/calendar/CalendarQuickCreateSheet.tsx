@@ -290,6 +290,10 @@ export interface CalendarQuickCreateSheetProps {
   readonly visible: boolean;
   /** Anchor civil date (`YYYY-MM-DD`) used to seed the new event date. */
   readonly initialDate?: string;
+  /** Optional pre-filled start time (`HH:MM`) from long-pressing a grid slot (#1122). */
+  readonly initialStartTime?: string;
+  /** Optional pre-filled end time (`HH:MM`) from long-pressing a grid slot (#1122). */
+  readonly initialEndTime?: string;
   /** Optional default calendar ID (`calendar_default_id`). */
   readonly defaultCalendarId?: string | null;
   /** Available Workspace Calendars (filtered via `filterWritableCalendars`). */
@@ -316,8 +320,14 @@ export interface CalendarQuickCreateSheetProps {
   readonly testID?: string;
 }
 
+function isValidHHMM(value?: string): value is string {
+  return Boolean(value && /^\d{2}:\d{2}$/.test(value.trim()));
+}
+
 function buildInitialQuickDraft(options: {
   readonly initialDate?: string;
+  readonly initialStartTime?: string;
+  readonly initialEndTime?: string;
   readonly defaultCalendarId?: string | null;
   readonly calendars: readonly CalendarResource[];
   readonly timezone: string;
@@ -330,8 +340,14 @@ function buildInitialQuickDraft(options: {
     options.initialDate && isValidCivilDate(options.initialDate)
       ? options.initialDate
       : startParts.date || '2026-12-09';
-  const startTime = startParts.time || '09:00';
-  const endTime = endParts.time && endParts.time > startTime ? endParts.time : '10:00';
+  const startTime = isValidHHMM(options.initialStartTime)
+    ? options.initialStartTime.trim()
+    : startParts.time || '09:00';
+  const endTime = isValidHHMM(options.initialEndTime)
+    ? options.initialEndTime.trim()
+    : endParts.time && endParts.time > startTime
+      ? endParts.time
+      : '10:00';
   return {
     summary: '',
     calendarId: resolveDefaultWritableCalendarId(options.calendars, options.defaultCalendarId),
@@ -354,6 +370,8 @@ function buildInitialQuickDraft(options: {
 export function CalendarQuickCreateSheet({
   visible,
   initialDate,
+  initialStartTime,
+  initialEndTime,
   defaultCalendarId,
   calendars,
   dateTimePrefs = {},
@@ -396,6 +414,8 @@ export function CalendarQuickCreateSheet({
   const [draft, setDraft] = useState<CalendarEventEditorDraft>(() =>
     buildInitialQuickDraft({
       initialDate,
+      initialStartTime,
+      initialEndTime,
       defaultCalendarId,
       calendars,
       timezone: resolvedTz,
@@ -403,12 +423,16 @@ export function CalendarQuickCreateSheet({
     }),
   );
   const [openKey, setOpenKey] = useState('');
-  const nextOpenKey = visible ? `${initialDate ?? ''}:${defaultCalendarId ?? ''}` : '';
+  const nextOpenKey = visible
+    ? `${initialDate ?? ''}:${initialStartTime ?? ''}:${initialEndTime ?? ''}:${defaultCalendarId ?? ''}`
+    : '';
   if (visible && openKey !== nextOpenKey) {
     setOpenKey(nextOpenKey);
     setDraft(
       buildInitialQuickDraft({
         initialDate,
+        initialStartTime,
+        initialEndTime,
         defaultCalendarId,
         calendars,
         timezone: resolvedTz,
