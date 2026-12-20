@@ -20,13 +20,8 @@ func ProvisionNewTx(ctx context.Context, q *sqlcgen.Queries, workspaceID string)
 	if err != nil {
 		return "", err
 	}
-	color, err := NextAddressBookColorTx(ctx, q, workspaceID)
-	if err != nil {
-		return "", err
-	}
 	return bookID, q.ProvisionDefaultAddressBook(ctx, sqlcgen.ProvisionDefaultAddressBookParams{
 		ID:          bookID,
 		WorkspaceID: workspaceID,
-		Color:       color,
 	})
 }

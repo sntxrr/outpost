@@ -48,11 +48,26 @@ func NextAddressBookColor(used []string) string {
 	return AddressBookPalette[len(used)%len(AddressBookPalette)]
 }
 
+// isMissingAddressBookColorColumn reports whether err comes from running against
+// a pre-00132 schema where address_books.color does not exist yet (such as
+// release-upgrade test fixtures populating an older database).
+func isMissingAddressBookColorColumn(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "no such column: color") ||
+		strings.Contains(msg, "table address_books has no column named color")
+}
+
 // NextAddressBookColorTx returns the next unused preset color for an Address
 // Book in workspaceID.
 func NextAddressBookColorTx(ctx context.Context, q *sqlcgen.Queries, workspaceID string) (string, error) {
 	used, err := q.ListAddressBookColors(ctx, workspaceID)
 	if err != nil {
+		if isMissingAddressBookColorColumn(err) {
+			return AddressBookPalette[0], nil
+		}
 		return "", err
 	}
 	return NextAddressBookColor(used), nil

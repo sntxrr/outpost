@@ -2,17 +2,31 @@
 INSERT INTO address_books (id, workspace_id, name, slug, color) VALUES (?, ?, ?, ?, ?)
 ON CONFLICT (workspace_id, slug) DO NOTHING RETURNING *;
 
+-- Pre-00132 fallback used only when upgrade fixtures populate an older schema.
+-- name: CreateAddressBookLegacy :one
+INSERT INTO address_books (id, workspace_id, name, slug) VALUES (?, ?, ?, ?)
+ON CONFLICT (workspace_id, slug) DO NOTHING
+RETURNING id, workspace_id, name, slug, dav_revision, sync_connection_id, read_only, dav_exposed;
+
 -- The Address Book a new Workspace starts with. It names only the columns
--- the table was created with plus its starting palette color; the rest take
--- their defaults: writable and offered to CardDAV.
+-- the table was created with; the rest take their defaults: writable,
+-- offered to CardDAV, and starting palette color '#3b82f6'.
 -- name: ProvisionDefaultAddressBook :exec
-INSERT INTO address_books (id, workspace_id, slug, name, color) VALUES (?, ?, 'contacts', 'Contacts', ?);
+INSERT INTO address_books (id, workspace_id, slug, name) VALUES (?, ?, 'contacts', 'Contacts');
 
 -- name: GetAddressBook :one
 SELECT * FROM address_books WHERE workspace_id = ? AND id = ?;
 
+-- name: GetAddressBookLegacy :one
+SELECT id, workspace_id, name, slug, dav_revision, sync_connection_id, read_only, dav_exposed
+FROM address_books WHERE workspace_id = ? AND id = ?;
+
 -- name: ListAddressBooks :many
 SELECT * FROM address_books WHERE workspace_id = ? AND id > ? ORDER BY id LIMIT ?;
+
+-- name: ListAddressBooksLegacy :many
+SELECT id, workspace_id, name, slug, dav_revision, sync_connection_id, read_only, dav_exposed
+FROM address_books WHERE workspace_id = ? AND id > ? ORDER BY id LIMIT ?;
 
 -- name: ListAddressBookColors :many
 SELECT color FROM address_books WHERE workspace_id = ? ORDER BY id;

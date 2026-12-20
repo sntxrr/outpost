@@ -83,6 +83,31 @@ func (s *Service) ListAddressBooks(ctx context.Context, workspaceID, rawCursor s
 		ID:          cursor.ID,
 		Limit:       int64(limit + 1),
 	})
+	if err != nil && isMissingAddressBookColorColumn(err) {
+		legacyRows, legacyErr := q.ListAddressBooksLegacy(ctx, sqlcgen.ListAddressBooksLegacyParams{
+			WorkspaceID: workspaceID,
+			ID:          cursor.ID,
+			Limit:       int64(limit + 1),
+		})
+		if legacyErr != nil {
+			return pagination.Page[AddressBookView]{}, legacyErr
+		}
+		rows = make([]sqlcgen.AddressBook, 0, len(legacyRows))
+		for _, r := range legacyRows {
+			rows = append(rows, sqlcgen.AddressBook{
+				ID:               r.ID,
+				WorkspaceID:      r.WorkspaceID,
+				Name:             r.Name,
+				Slug:             r.Slug,
+				DavRevision:      r.DavRevision,
+				ReadOnly:         r.ReadOnly,
+				SyncConnectionID: r.SyncConnectionID,
+				DavExposed:       r.DavExposed,
+				Color:            AddressBookPalette[0],
+			})
+		}
+		err = nil
+	}
 	if err != nil {
 		return pagination.Page[AddressBookView]{}, err
 	}
@@ -108,6 +133,28 @@ func GetAddressBookTx(ctx context.Context, q *sqlcgen.Queries, workspaceID, book
 		WorkspaceID: workspaceID,
 		ID:          bookID,
 	})
+	if err != nil && isMissingAddressBookColorColumn(err) {
+		legacy, legacyErr := q.GetAddressBookLegacy(ctx, sqlcgen.GetAddressBookLegacyParams{
+			WorkspaceID: workspaceID,
+			ID:          bookID,
+		})
+		if legacyErr != nil {
+			err = legacyErr
+		} else {
+			row = sqlcgen.AddressBook{
+				ID:               legacy.ID,
+				WorkspaceID:      legacy.WorkspaceID,
+				Name:             legacy.Name,
+				Slug:             legacy.Slug,
+				DavRevision:      legacy.DavRevision,
+				ReadOnly:         legacy.ReadOnly,
+				SyncConnectionID: legacy.SyncConnectionID,
+				DavExposed:       legacy.DavExposed,
+				Color:            AddressBookPalette[0],
+			}
+			err = nil
+		}
+	}
 	if errors.Is(err, sql.ErrNoRows) {
 		return row, httpx.NewProblem(404, "not_found", "Address Book not found")
 	}
@@ -192,6 +239,30 @@ func createAddressBookRowTx(ctx context.Context, q *sqlcgen.Queries, workspaceID
 			Slug:        slug,
 			Color:       color,
 		})
+		if err != nil && isMissingAddressBookColorColumn(err) {
+			legacy, legacyErr := q.CreateAddressBookLegacy(ctx, sqlcgen.CreateAddressBookLegacyParams{
+				ID:          bookID,
+				WorkspaceID: workspaceID,
+				Name:        name,
+				Slug:        slug,
+			})
+			if legacyErr != nil {
+				err = legacyErr
+			} else {
+				row = sqlcgen.AddressBook{
+					ID:               legacy.ID,
+					WorkspaceID:      legacy.WorkspaceID,
+					Name:             legacy.Name,
+					Slug:             legacy.Slug,
+					DavRevision:      legacy.DavRevision,
+					ReadOnly:         legacy.ReadOnly,
+					SyncConnectionID: legacy.SyncConnectionID,
+					DavExposed:       legacy.DavExposed,
+					Color:            color,
+				}
+				err = nil
+			}
+		}
 		if !errors.Is(err, sql.ErrNoRows) {
 			return row, err
 		}

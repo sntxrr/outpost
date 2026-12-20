@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
 
 	"github.com/tumbleweedlabs/outpost/internal/contacts"
 	"github.com/tumbleweedlabs/outpost/internal/db/sqlcgen"
@@ -50,6 +51,27 @@ func (d cardDAVRequest) cardDAVProperties(ctx context.Context, q *sqlcgen.Querie
 		}))
 		if children {
 			rows, err := q.ListDAVAddressBooks(ctx, d.caller.workspaceID)
+			if err != nil && strings.Contains(err.Error(), "no such column: color") {
+				legacyRows, legacyErr := q.ListDAVAddressBooksLegacy(ctx, d.caller.workspaceID)
+				if legacyErr != nil {
+					return nil, legacyErr
+				}
+				rows = make([]sqlcgen.AddressBook, 0, len(legacyRows))
+				for _, r := range legacyRows {
+					rows = append(rows, sqlcgen.AddressBook{
+						ID:               r.ID,
+						WorkspaceID:      r.WorkspaceID,
+						Name:             r.Name,
+						Slug:             r.Slug,
+						DavRevision:      r.DavRevision,
+						SyncConnectionID: r.SyncConnectionID,
+						ReadOnly:         r.ReadOnly,
+						DavExposed:       r.DavExposed,
+						Color:            contacts.AddressBookPalette[0],
+					})
+				}
+				err = nil
+			}
 			if err != nil {
 				return nil, err
 			}

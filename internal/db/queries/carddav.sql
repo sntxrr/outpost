@@ -3,8 +3,17 @@
 -- name: ListDAVAddressBooks :many
 SELECT * FROM address_books WHERE workspace_id = ? AND dav_exposed ORDER BY slug;
 
+-- Pre-00132 fallback used only by upgrade fixtures before address_books.color exists.
+-- name: ListDAVAddressBooksLegacy :many
+SELECT id, workspace_id, name, slug, dav_revision, sync_connection_id, read_only, dav_exposed
+FROM address_books WHERE workspace_id = ? AND dav_exposed ORDER BY slug;
+
 -- name: GetDAVAddressBook :one
 SELECT * FROM address_books WHERE workspace_id = ? AND slug = ? AND dav_exposed;
+
+-- name: GetDAVAddressBookLegacy :one
+SELECT id, workspace_id, name, slug, dav_revision, sync_connection_id, read_only, dav_exposed
+FROM address_books WHERE workspace_id = ? AND slug = ? AND dav_exposed;
 
 -- name: GetDAVContact :one
 SELECT * FROM contacts

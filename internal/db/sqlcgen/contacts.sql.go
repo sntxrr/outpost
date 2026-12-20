@@ -62,6 +62,52 @@ func (q *Queries) CreateAddressBook(ctx context.Context, arg CreateAddressBookPa
 	return i, err
 }
 
+const createAddressBookLegacy = `-- name: CreateAddressBookLegacy :one
+INSERT INTO address_books (id, workspace_id, name, slug) VALUES (?, ?, ?, ?)
+ON CONFLICT (workspace_id, slug) DO NOTHING
+RETURNING id, workspace_id, name, slug, dav_revision, sync_connection_id, read_only, dav_exposed
+`
+
+type CreateAddressBookLegacyParams struct {
+	ID          string `json:"id"`
+	WorkspaceID string `json:"workspace_id"`
+	Name        string `json:"name"`
+	Slug        string `json:"slug"`
+}
+
+type CreateAddressBookLegacyRow struct {
+	ID               string         `json:"id"`
+	WorkspaceID      string         `json:"workspace_id"`
+	Name             string         `json:"name"`
+	Slug             string         `json:"slug"`
+	DavRevision      int64          `json:"dav_revision"`
+	SyncConnectionID sql.NullString `json:"sync_connection_id"`
+	ReadOnly         bool           `json:"read_only"`
+	DavExposed       bool           `json:"dav_exposed"`
+}
+
+// Pre-00132 fallback used only when upgrade fixtures populate an older schema.
+func (q *Queries) CreateAddressBookLegacy(ctx context.Context, arg CreateAddressBookLegacyParams) (CreateAddressBookLegacyRow, error) {
+	row := q.db.QueryRowContext(ctx, createAddressBookLegacy,
+		arg.ID,
+		arg.WorkspaceID,
+		arg.Name,
+		arg.Slug,
+	)
+	var i CreateAddressBookLegacyRow
+	err := row.Scan(
+		&i.ID,
+		&i.WorkspaceID,
+		&i.Name,
+		&i.Slug,
+		&i.DavRevision,
+		&i.SyncConnectionID,
+		&i.ReadOnly,
+		&i.DavExposed,
+	)
+	return i, err
+}
+
 const createContact = `-- name: CreateContact :one
 INSERT INTO contacts (id, workspace_id, address_book_id, first_name, last_name, organization, card, uid, dav_name)
 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id, workspace_id, address_book_id, first_name, last_name, organization, card, version, uid, dav_name, sort_first, sort_last
@@ -145,6 +191,43 @@ func (q *Queries) GetAddressBook(ctx context.Context, arg GetAddressBookParams) 
 		&i.ReadOnly,
 		&i.DavExposed,
 		&i.Color,
+	)
+	return i, err
+}
+
+const getAddressBookLegacy = `-- name: GetAddressBookLegacy :one
+SELECT id, workspace_id, name, slug, dav_revision, sync_connection_id, read_only, dav_exposed
+FROM address_books WHERE workspace_id = ? AND id = ?
+`
+
+type GetAddressBookLegacyParams struct {
+	WorkspaceID string `json:"workspace_id"`
+	ID          string `json:"id"`
+}
+
+type GetAddressBookLegacyRow struct {
+	ID               string         `json:"id"`
+	WorkspaceID      string         `json:"workspace_id"`
+	Name             string         `json:"name"`
+	Slug             string         `json:"slug"`
+	DavRevision      int64          `json:"dav_revision"`
+	SyncConnectionID sql.NullString `json:"sync_connection_id"`
+	ReadOnly         bool           `json:"read_only"`
+	DavExposed       bool           `json:"dav_exposed"`
+}
+
+func (q *Queries) GetAddressBookLegacy(ctx context.Context, arg GetAddressBookLegacyParams) (GetAddressBookLegacyRow, error) {
+	row := q.db.QueryRowContext(ctx, getAddressBookLegacy, arg.WorkspaceID, arg.ID)
+	var i GetAddressBookLegacyRow
+	err := row.Scan(
+		&i.ID,
+		&i.WorkspaceID,
+		&i.Name,
+		&i.Slug,
+		&i.DavRevision,
+		&i.SyncConnectionID,
+		&i.ReadOnly,
+		&i.DavExposed,
 	)
 	return i, err
 }
@@ -291,6 +374,60 @@ func (q *Queries) ListAddressBooks(ctx context.Context, arg ListAddressBooksPara
 			&i.ReadOnly,
 			&i.DavExposed,
 			&i.Color,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listAddressBooksLegacy = `-- name: ListAddressBooksLegacy :many
+SELECT id, workspace_id, name, slug, dav_revision, sync_connection_id, read_only, dav_exposed
+FROM address_books WHERE workspace_id = ? AND id > ? ORDER BY id LIMIT ?
+`
+
+type ListAddressBooksLegacyParams struct {
+	WorkspaceID string `json:"workspace_id"`
+	ID          string `json:"id"`
+	Limit       int64  `json:"limit"`
+}
+
+type ListAddressBooksLegacyRow struct {
+	ID               string         `json:"id"`
+	WorkspaceID      string         `json:"workspace_id"`
+	Name             string         `json:"name"`
+	Slug             string         `json:"slug"`
+	DavRevision      int64          `json:"dav_revision"`
+	SyncConnectionID sql.NullString `json:"sync_connection_id"`
+	ReadOnly         bool           `json:"read_only"`
+	DavExposed       bool           `json:"dav_exposed"`
+}
+
+func (q *Queries) ListAddressBooksLegacy(ctx context.Context, arg ListAddressBooksLegacyParams) ([]ListAddressBooksLegacyRow, error) {
+	rows, err := q.db.QueryContext(ctx, listAddressBooksLegacy, arg.WorkspaceID, arg.ID, arg.Limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListAddressBooksLegacyRow{}
+	for rows.Next() {
+		var i ListAddressBooksLegacyRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.WorkspaceID,
+			&i.Name,
+			&i.Slug,
+			&i.DavRevision,
+			&i.SyncConnectionID,
+			&i.ReadOnly,
+			&i.DavExposed,
 		); err != nil {
 			return nil, err
 		}
@@ -1461,20 +1598,19 @@ func (q *Queries) MoveContact(ctx context.Context, arg MoveContactParams) (Conta
 }
 
 const provisionDefaultAddressBook = `-- name: ProvisionDefaultAddressBook :exec
-INSERT INTO address_books (id, workspace_id, slug, name, color) VALUES (?, ?, 'contacts', 'Contacts', ?)
+INSERT INTO address_books (id, workspace_id, slug, name) VALUES (?, ?, 'contacts', 'Contacts')
 `
 
 type ProvisionDefaultAddressBookParams struct {
 	ID          string `json:"id"`
 	WorkspaceID string `json:"workspace_id"`
-	Color       string `json:"color"`
 }
 
 // The Address Book a new Workspace starts with. It names only the columns
-// the table was created with plus its starting palette color; the rest take
-// their defaults: writable and offered to CardDAV.
+// the table was created with; the rest take their defaults: writable,
+// offered to CardDAV, and starting palette color '#3b82f6'.
 func (q *Queries) ProvisionDefaultAddressBook(ctx context.Context, arg ProvisionDefaultAddressBookParams) error {
-	_, err := q.db.ExecContext(ctx, provisionDefaultAddressBook, arg.ID, arg.WorkspaceID, arg.Color)
+	_, err := q.db.ExecContext(ctx, provisionDefaultAddressBook, arg.ID, arg.WorkspaceID)
 	return err
 }
 

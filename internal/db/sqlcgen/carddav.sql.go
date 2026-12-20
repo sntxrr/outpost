@@ -36,6 +36,43 @@ func (q *Queries) GetDAVAddressBook(ctx context.Context, arg GetDAVAddressBookPa
 	return i, err
 }
 
+const getDAVAddressBookLegacy = `-- name: GetDAVAddressBookLegacy :one
+SELECT id, workspace_id, name, slug, dav_revision, sync_connection_id, read_only, dav_exposed
+FROM address_books WHERE workspace_id = ? AND slug = ? AND dav_exposed
+`
+
+type GetDAVAddressBookLegacyParams struct {
+	WorkspaceID string `json:"workspace_id"`
+	Slug        string `json:"slug"`
+}
+
+type GetDAVAddressBookLegacyRow struct {
+	ID               string         `json:"id"`
+	WorkspaceID      string         `json:"workspace_id"`
+	Name             string         `json:"name"`
+	Slug             string         `json:"slug"`
+	DavRevision      int64          `json:"dav_revision"`
+	SyncConnectionID sql.NullString `json:"sync_connection_id"`
+	ReadOnly         bool           `json:"read_only"`
+	DavExposed       bool           `json:"dav_exposed"`
+}
+
+func (q *Queries) GetDAVAddressBookLegacy(ctx context.Context, arg GetDAVAddressBookLegacyParams) (GetDAVAddressBookLegacyRow, error) {
+	row := q.db.QueryRowContext(ctx, getDAVAddressBookLegacy, arg.WorkspaceID, arg.Slug)
+	var i GetDAVAddressBookLegacyRow
+	err := row.Scan(
+		&i.ID,
+		&i.WorkspaceID,
+		&i.Name,
+		&i.Slug,
+		&i.DavRevision,
+		&i.SyncConnectionID,
+		&i.ReadOnly,
+		&i.DavExposed,
+	)
+	return i, err
+}
+
 const getDAVContact = `-- name: GetDAVContact :one
 SELECT id, workspace_id, address_book_id, first_name, last_name, organization, card, version, uid, dav_name, sort_first, sort_last FROM contacts
 WHERE workspace_id = ?1 AND address_book_id = ?2
@@ -210,6 +247,55 @@ func (q *Queries) ListDAVAddressBooks(ctx context.Context, workspaceID string) (
 			&i.ReadOnly,
 			&i.DavExposed,
 			&i.Color,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listDAVAddressBooksLegacy = `-- name: ListDAVAddressBooksLegacy :many
+SELECT id, workspace_id, name, slug, dav_revision, sync_connection_id, read_only, dav_exposed
+FROM address_books WHERE workspace_id = ? AND dav_exposed ORDER BY slug
+`
+
+type ListDAVAddressBooksLegacyRow struct {
+	ID               string         `json:"id"`
+	WorkspaceID      string         `json:"workspace_id"`
+	Name             string         `json:"name"`
+	Slug             string         `json:"slug"`
+	DavRevision      int64          `json:"dav_revision"`
+	SyncConnectionID sql.NullString `json:"sync_connection_id"`
+	ReadOnly         bool           `json:"read_only"`
+	DavExposed       bool           `json:"dav_exposed"`
+}
+
+// Pre-00132 fallback used only by upgrade fixtures before address_books.color exists.
+func (q *Queries) ListDAVAddressBooksLegacy(ctx context.Context, workspaceID string) ([]ListDAVAddressBooksLegacyRow, error) {
+	rows, err := q.db.QueryContext(ctx, listDAVAddressBooksLegacy, workspaceID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListDAVAddressBooksLegacyRow{}
+	for rows.Next() {
+		var i ListDAVAddressBooksLegacyRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.WorkspaceID,
+			&i.Name,
+			&i.Slug,
+			&i.DavRevision,
+			&i.SyncConnectionID,
+			&i.ReadOnly,
+			&i.DavExposed,
 		); err != nil {
 			return nil, err
 		}

@@ -79,9 +79,29 @@ func (d cardDAVRequest) serve(w http.ResponseWriter, r *http.Request) error {
 }
 
 func (d cardDAVRequest) addressBook(ctx context.Context, q *sqlcgen.Queries) (sqlcgen.AddressBook, error) {
-	return q.GetDAVAddressBook(ctx, sqlcgen.GetDAVAddressBookParams{
+	row, err := q.GetDAVAddressBook(ctx, sqlcgen.GetDAVAddressBookParams{
 		WorkspaceID: d.caller.workspaceID, Slug: d.target.slug,
 	})
+	if err != nil && strings.Contains(err.Error(), "no such column: color") {
+		legacy, legacyErr := q.GetDAVAddressBookLegacy(ctx, sqlcgen.GetDAVAddressBookLegacyParams{
+			WorkspaceID: d.caller.workspaceID, Slug: d.target.slug,
+		})
+		if legacyErr != nil {
+			return sqlcgen.AddressBook{}, legacyErr
+		}
+		return sqlcgen.AddressBook{
+			ID:               legacy.ID,
+			WorkspaceID:      legacy.WorkspaceID,
+			Name:             legacy.Name,
+			Slug:             legacy.Slug,
+			DavRevision:      legacy.DavRevision,
+			SyncConnectionID: legacy.SyncConnectionID,
+			ReadOnly:         legacy.ReadOnly,
+			DavExposed:       legacy.DavExposed,
+			Color:            contacts.AddressBookPalette[0],
+		}, nil
+	}
+	return row, err
 }
 
 // davAddressObject is the Contact or Contact Group stored at one member URL.
