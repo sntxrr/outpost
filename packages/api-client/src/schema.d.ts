@@ -8263,7 +8263,7 @@ export interface components {
             tags?: string[] | null;
             /** @description Plain-text task title. */
             title: string;
-            /** @description Optional Waiting On blockers (task, contact, tag, or text) to attach to the new Task. */
+            /** @description Optional Waiting On blockers (task, contact, tag, text, or email) to attach to the new Task. */
             waiting_on?: components["schemas"]["TaskWaitingOnInput"][] | null;
         };
         CreateWikilinkInputBody: {
@@ -8736,6 +8736,8 @@ export interface components {
             dav: boolean;
             drive: boolean;
             drive_write: boolean;
+            /** @description True when optional external lookups and handoffs (such as opening Calendar event locations in Maps) are allowed on this Instance. */
+            external_lookups: boolean;
             /** @description True when Email, including Email search, is available. */
             mail: boolean;
             previews: boolean;
@@ -8804,6 +8806,10 @@ export interface components {
             value: unknown;
         };
         GeneralSettingsPatch: {
+            /** @description One-click opt-out: when true, disables optional external calls Instance-wide (external_lookups_enabled, mail_dkim_dns_verification, and web_push_enabled) in one atomic update. False is ignored; use the individual settings to turn them back on. */
+            disable_optional_external_calls?: boolean;
+            /** @description Allow optional external lookups and handoffs across clients (such as opening Calendar event locations in Maps). */
+            external_lookups_enabled?: boolean;
             instance_name?: string;
             /** @description Verify DKIM signatures directly via DNS when a Mail Account's receiving server does not write a recognized Authentication-Results header, and use those checks to learn the account's inbound mail filter. */
             mail_dkim_dns_verification?: boolean;
@@ -11955,6 +11961,8 @@ export interface components {
             drive_layout?: "list" | "grid";
             /** @enum {string} */
             drive_root_layout?: "default" | "list" | "grid";
+            /** @description Allow optional external lookups and handoffs (such as opening Calendar event locations in Maps). */
+            external_lookups_enabled?: boolean;
             /**
              * @description Deprecated synced alias for badge_mode.
              * @enum {string}
@@ -12096,6 +12104,8 @@ export interface components {
              */
             drive_root_layout: "default" | "list" | "grid";
             etag: string;
+            /** @description Allow optional external lookups and handoffs (such as opening Calendar event locations in Maps). */
+            external_lookups_enabled: boolean;
             /**
              * @description Deprecated synced alias for badge_mode.
              * @enum {string}
@@ -14443,32 +14453,38 @@ export interface components {
         };
         TaskWaitingOnInput: {
             /**
-             * @description Blocker kind (task, contact, tag, or text).
+             * @description Blocker kind (task, contact, tag, text, or email).
              * @enum {string}
              */
-            kind: "task" | "contact" | "tag" | "text";
+            kind: "task" | "contact" | "tag" | "text" | "email";
             /** @description Optional plain-text blocker label when kind is text (or tag path when target_id is omitted). */
             label?: string;
-            /** @description Target identifier: tsk_ or T- ref (task), cnt_ ID (contact), tag path (tag), or plain text (text; falls back to label if omitted). */
+            /** @description Target identifier: tsk_ or T- ref (task), cnt_ ID (contact), msg_ ID (email), tag path (tag), or plain text (text; falls back to label if omitted). */
             target_id?: string;
         };
         TaskWaitingOnResource: {
+            /** @description Resolved or stored Mail Account ID (email blockers). */
+            account_id?: string;
+            /** @description Resolved Mail Folder ID for navigation (live email blockers). */
+            folder_id?: string;
             /**
-             * @description Blocker kind (task, contact, tag, or text).
+             * @description Blocker kind (task, contact, tag, text, or email when task_waiting_on_email is advertised).
              * @enum {string}
              */
             kind: "task" | "contact" | "tag" | "text";
-            /** @description Display label (live title/name/tag/text, or last-known snapshot when deleted). */
+            /** @description Display label (live title/name/subject/tag/text, or last-known snapshot when deleted). */
             label: string;
             /**
-             * @description Live resolution status: live, or deleted when a blocking Task is in Trash/purged or a Contact was deleted.
+             * @description Live resolution status: live, or deleted when a blocking Task is in Trash/purged, a Contact was deleted, or a blocking Email is in Trash/deleted.
              * @enum {string}
              */
             status: "live" | "deleted";
-            /** @description Canonical target identifier (tsk_ ID, cnt_ ID, normalized tag path, or plain text). */
+            /** @description Canonical target identifier (tsk_ ID, cnt_ ID, msg_ ID, normalized tag path, or plain text). */
             target_id: string;
             /** @description Formatted T- reference when kind is task. */
             task_ref?: string;
+            /** @description Resolved email conversation/thread ID for navigation (live email blockers). */
+            thread_id?: string;
         };
         TestMailAccountInputBody: {
             /** @description IMAP server hostname or loopback address. */

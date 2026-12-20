@@ -347,6 +347,7 @@ export function TaskDialogBody({
             autosave={autosave}
             waitingInputRef={waitingInputRef}
             slots={slots}
+            onClose={onClose}
           />
 
           {fieldSections.map((section) => (

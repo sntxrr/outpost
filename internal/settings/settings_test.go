@@ -801,3 +801,147 @@ func TestStorageUsageAndQuotaWarnings85And100(t *testing.T) {
 		}
 	}
 }
+
+func TestGeneralSettingsExternalLookupsAndOneClickDisable(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	h := newSettingsHarness(t, nil, false)
+
+	// Default GeneralSettings exposes external_lookups.enabled = true.
+	initial := settings.GeneralSettings(h.cfg.Load())
+	extIdx := slices.IndexFunc(initial, func(s settings.GeneralSetting) bool { return s.Key == config.ExternalLookupsEnabledKey })
+	if extIdx < 0 || initial[extIdx].Value != true || initial[extIdx].Locked {
+		t.Fatalf("initial %s metadata = %+v, want value=true unlocked", config.ExternalLookupsEnabledKey, initial)
+	}
+
+	// Individual toggle persists and writes audit logs.
+	rows, err := h.settings.UpdateGeneralSettings(ctx, h.adminPrin, settings.GeneralSettingsPatch{
+		ExternalLookupsEnabled: ptr(false),
+	}, "127.0.0.1")
+	if err != nil {
+		t.Fatalf("UpdateGeneralSettings(external_lookups_enabled=false): %v", err)
+	}
+	if h.cfg.Load().ExternalLookupsEnabled {
+		t.Fatal("live ExternalLookupsEnabled = true, want false")
+	}
+	if idx := slices.IndexFunc(rows, func(s settings.GeneralSetting) bool { return s.Key == config.ExternalLookupsEnabledKey }); idx < 0 || rows[idx].Value != false {
+		t.Fatalf("returned rows missing external_lookups.enabled=false: %+v", rows)
+	}
+	rows, err = h.settings.UpdateGeneralSettings(ctx, h.adminPrin, settings.GeneralSettingsPatch{
+		ExternalLookupsEnabled: ptr(true),
+	}, "127.0.0.1")
+	if err != nil {
+		t.Fatalf("UpdateGeneralSettings(external_lookups_enabled=true): %v", err)
+	}
+	if !h.cfg.Load().ExternalLookupsEnabled {
+		t.Fatal("live ExternalLookupsEnabled = false, want true")
+	}
+	if idx := slices.IndexFunc(rows, func(s settings.GeneralSetting) bool { return s.Key == config.ExternalLookupsEnabledKey }); idx < 0 || rows[idx].Value != true {
+		t.Fatalf("returned rows missing external_lookups.enabled=true: %+v", rows)
+	}
+
+	// disable_optional_external_calls=false is a no-op.
+	if _, err := h.settings.UpdateGeneralSettings(ctx, h.adminPrin, settings.GeneralSettingsPatch{
+		DisableOptionalExternalCalls: ptr(false),
+	}, "127.0.0.1"); err != nil {
+		t.Fatalf("UpdateGeneralSettings(disable_optional_external_calls=false): %v", err)
+	}
+	if !h.cfg.Load().ExternalLookupsEnabled || !h.cfg.Load().MailDKIMDNSVerification || !h.cfg.Load().WebPushEnabled {
+		t.Fatalf("false disable_optional_external_calls unexpectedly mutated settings: %+v", h.cfg.Load())
+	}
+
+	// Contradictory patch (disable + enable an optional external setting) returns ErrValidation.
+	for _, badPatch := range []settings.GeneralSettingsPatch{
+		{DisableOptionalExternalCalls: ptr(true), ExternalLookupsEnabled: ptr(true)},
+		{DisableOptionalExternalCalls: ptr(true), MailDKIMDNSVerification: ptr(true)},
+		{DisableOptionalExternalCalls: ptr(true), WebPushEnabled: ptr(true)},
+	} {
+		if _, err := h.settings.UpdateGeneralSettings(ctx, h.adminPrin, badPatch, "127.0.0.1"); !errors.Is(err, settings.ErrValidation) {
+			t.Fatalf("contradictory patch %+v err = %v, want ErrValidation", badPatch, err)
+		}
+	}
+
+	// One-click disable turns off external_lookups, mail_dkim_dns_verification, and web_push
+	// while keeping mail_remote_image_proxy (privacy-preserving proxy) and shares_enabled intact.
+	rows, err = h.settings.UpdateGeneralSettings(ctx, h.adminPrin, settings.GeneralSettingsPatch{
+		DisableOptionalExternalCalls: ptr(true),
+	}, "127.0.0.1")
+	if err != nil {
+		t.Fatalf("UpdateGeneralSettings(disable_optional_external_calls=true): %v", err)
+	}
+	live := h.cfg.Load()
+	if live.ExternalLookupsEnabled || live.MailDKIMDNSVerification || live.WebPushEnabled {
+		t.Fatalf("optional external settings still enabled after one-click disable: ext=%v dkim=%v webpush=%v",
+			live.ExternalLookupsEnabled, live.MailDKIMDNSVerification, live.WebPushEnabled)
+	}
+	if !live.MailRemoteImageProxy || !live.SharesEnabled {
+		t.Fatalf("non-optional settings unexpectedly disabled: imageProxy=%v shares=%v",
+			live.MailRemoteImageProxy, live.SharesEnabled)
+	}
+	for _, key := range []string{config.ExternalLookupsEnabledKey, config.MailDKIMDNSVerificationKey, config.WebPushEnabledKey} {
+		idx := slices.IndexFunc(rows, func(s settings.GeneralSetting) bool { return s.Key == key })
+		if idx < 0 || rows[idx].Value != false {
+			t.Fatalf("returned general settings %s = %+v, want false", key, rows)
+		}
+	}
+
+	// Audit log recorded external_lookups, web_push, and one-click metadata (including DKIM key).
+	var actions []string
+	var oneClickMeta string
+	auditRows, err := h.store.Reader().QueryContext(ctx, `SELECT action, metadata_json FROM audit_logs ORDER BY id ASC`)
+	if err != nil {
+		t.Fatalf("query audit_logs: %v", err)
+	}
+	defer auditRows.Close()
+	for auditRows.Next() {
+		var action, meta string
+		if err := auditRows.Scan(&action, &meta); err != nil {
+			t.Fatalf("scan audit action: %v", err)
+		}
+		actions = append(actions, action)
+		if action == "admin.general_settings_updated" && strings.Contains(meta, "disable_optional_external_calls") {
+			oneClickMeta = meta
+		}
+	}
+	for _, want := range []string{"admin.external_lookups_disabled", "admin.external_lookups_enabled", "admin.web_push_disabled"} {
+		if !slices.Contains(actions, want) {
+			t.Fatalf("audit actions = %v, missing %q", actions, want)
+		}
+	}
+	for _, wantSubstr := range []string{`"disable_optional_external_calls":true`, config.ExternalLookupsEnabledKey, config.MailDKIMDNSVerificationKey, config.WebPushEnabledKey} {
+		if !strings.Contains(oneClickMeta, wantSubstr) {
+			t.Fatalf("one-click audit metadata = %q, missing %q", oneClickMeta, wantSubstr)
+		}
+	}
+
+	// When one optional setting is already locked FALSE by env, one-click disable succeeds
+	// and disables the remaining unlocked optional settings.
+	lockedFalse := newSettingsHarness(t, map[string]string{
+		"OUTPOST_WEB_PUSH_ENABLED": "false",
+	}, false)
+	if _, err := lockedFalse.settings.UpdateGeneralSettings(ctx, lockedFalse.adminPrin, settings.GeneralSettingsPatch{
+		DisableOptionalExternalCalls: ptr(true),
+	}, "127.0.0.1"); err != nil {
+		t.Fatalf("one-click disable with locked-false web_push: %v", err)
+	}
+	if lockedFalse.cfg.Load().ExternalLookupsEnabled || lockedFalse.cfg.Load().MailDKIMDNSVerification || lockedFalse.cfg.Load().WebPushEnabled {
+		t.Fatalf("locked-false harness still had optional calls enabled: ext=%v dkim=%v webpush=%v",
+			lockedFalse.cfg.Load().ExternalLookupsEnabled, lockedFalse.cfg.Load().MailDKIMDNSVerification, lockedFalse.cfg.Load().WebPushEnabled)
+	}
+
+	// When one optional setting is locked TRUE by env, one-click disable rejects with
+	// ErrSettingLocked and rolls back atomically so no partial state is applied.
+	lockedTrue := newSettingsHarness(t, map[string]string{
+		"OUTPOST_WEB_PUSH_ENABLED": "true",
+	}, false)
+	if _, err := lockedTrue.settings.UpdateGeneralSettings(ctx, lockedTrue.adminPrin, settings.GeneralSettingsPatch{
+		DisableOptionalExternalCalls: ptr(true),
+	}, "127.0.0.1"); !errors.Is(err, config.ErrSettingLocked) {
+		t.Fatalf("one-click disable with locked-true web_push err = %v, want ErrSettingLocked", err)
+	}
+	if !lockedTrue.cfg.Load().ExternalLookupsEnabled || !lockedTrue.cfg.Load().MailDKIMDNSVerification || !lockedTrue.cfg.Load().WebPushEnabled {
+		t.Fatalf("locked-true failure partially mutated live config: ext=%v dkim=%v webpush=%v",
+			lockedTrue.cfg.Load().ExternalLookupsEnabled, lockedTrue.cfg.Load().MailDKIMDNSVerification, lockedTrue.cfg.Load().WebPushEnabled)
+	}
+}

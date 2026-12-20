@@ -1,4 +1,5 @@
 import type { components } from '../api/schema';
+import type { Task } from '../tasks/api/types';
 import {
   addDays,
   addMonths,
@@ -39,7 +40,7 @@ export type CalendarSearch = {
 export type CalendarResource = components['schemas']['CalendarResource'];
 export type CalendarEvent = components['schemas']['CalendarEventResource'];
 export type BirthdayOccurrence = components['schemas']['BirthdayOccurrence'];
-export type CalendarTask = components['schemas']['TaskResource'];
+export type CalendarTask = Task;
 
 const minutesPerDay = 24 * 60;
 

@@ -64,6 +64,15 @@ func detectTableOrView(ctx context.Context, store *db.Store, objectType, name st
 		`SELECT name FROM sqlite_master WHERE type = ? AND name = ?`, objectType, name).Scan(&found) == nil
 }
 
+func detectTableColumn(ctx context.Context, store *db.Store, table, column string) bool {
+	if store == nil || store.Reader() == nil {
+		return false
+	}
+	var count int
+	return store.Reader().QueryRowContext(ctx,
+		`SELECT count(*) FROM pragma_table_info(?) WHERE name = ?`, table, column).Scan(&count) == nil && count > 0
+}
+
 func foldTagKey(raw string) string {
 	trimmed := strings.TrimPrefix(strings.TrimSpace(raw), "#")
 	if trimmed == "" {
