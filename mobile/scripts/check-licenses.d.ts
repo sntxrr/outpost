@@ -20,3 +20,16 @@ export function isLicenseExpressionAllowed(
   allowedSet?: ReadonlySet<string>,
 ): boolean;
 export function checkMobileLicenses(mobileRoot: string): MobileLicenseCheckResult;
+
+export interface NativeDependency {
+  readonly ecosystem: 'cocoapods' | 'spm' | 'maven';
+  readonly name: string;
+  readonly version: string;
+  readonly source: string;
+}
+
+export const NATIVE_DEPENDENCY_LICENSES: Readonly<
+  Record<string, { readonly license: string; readonly versions: readonly string[]; readonly source: string }>
+>;
+export function collectNativeDependencies(mobileRoot: string): NativeDependency[];
+export function checkNativeDependencyLicenses(mobileRoot: string): MobileLicenseCheckResult;

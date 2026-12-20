@@ -1,0 +1,19 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+  xmlns:tools="http://schemas.android.com/tools">
+
+  <application>
+    <!-- Android 14+: tus uploads and Available Offline downloads run as
+         User-Initiated Data Transfer jobs (setUserInitiated(true)). -->
+    <service
+      android:name="com.tumbleweedlabs.outpost.tus.OutpostTransferJobService"
+      android:permission="android.permission.BIND_JOB_SERVICE"
+      android:exported="false" />
+
+    <!-- Below Android 14: WorkManager runs the same transfers as a dataSync
+         foreground service. -->
+    <service
+      android:name="androidx.work.impl.foreground.SystemForegroundService"
+      android:foregroundServiceType="dataSync"
+      tools:node="merge" />
+  </application>
+</manifest>
