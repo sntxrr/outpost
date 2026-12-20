@@ -1,6 +1,6 @@
 import { newIdempotencyKey, type OutpostApiClient } from '@outpost/api-client';
 import { QueryClientContext } from '@tanstack/react-query';
-import { Check, ChevronDown, Mail, SlidersHorizontal, X } from 'lucide-react-native';
+import { Check, ChevronDown, Link2, Mail, MapPin, SlidersHorizontal, X } from 'lucide-react-native';
 import React, { useCallback, useContext, useMemo, useRef, useState } from 'react';
 import {
   FlatList,
@@ -888,6 +888,74 @@ export function CalendarQuickCreateSheet({
               calendars={calendars}
               onChange={(calId) => setDraft((prev) => ({ ...prev, calendarId: calId }))}
             />
+
+            {draft.location?.trim() ? (
+              <View
+                testID="calendar-quick-location"
+                style={[
+                  styles.linkedEmailRow,
+                  {
+                    backgroundColor: colors.bgSubtle,
+                    borderColor: colors.borderHairline,
+                    borderRadius: radii.sm,
+                  },
+                ]}
+              >
+                <MapPin size={14} color={colors.textSecondary} strokeWidth={1.9} />
+                <View style={styles.linkedEmailTextCol}>
+                  <Text style={[typography.micro, { color: colors.textMuted }]}>Location</Text>
+                  <Text
+                    numberOfLines={1}
+                    style={[typography.caption, { color: colors.textPrimary }]}
+                  >
+                    {draft.location.trim()}
+                  </Text>
+                </View>
+                <Pressable
+                  testID="calendar-quick-remove-location"
+                  onPress={() => setDraft((prev) => ({ ...prev, location: undefined }))}
+                  hitSlop={6}
+                  accessibilityRole="button"
+                  accessibilityLabel="Remove suggested location"
+                >
+                  <X size={14} color={colors.textMuted} strokeWidth={2} />
+                </Pressable>
+              </View>
+            ) : null}
+
+            {draft.url?.trim() ? (
+              <View
+                testID="calendar-quick-url"
+                style={[
+                  styles.linkedEmailRow,
+                  {
+                    backgroundColor: colors.bgSubtle,
+                    borderColor: colors.borderHairline,
+                    borderRadius: radii.sm,
+                  },
+                ]}
+              >
+                <Link2 size={14} color={colors.textSecondary} strokeWidth={1.9} />
+                <View style={styles.linkedEmailTextCol}>
+                  <Text style={[typography.micro, { color: colors.textMuted }]}>Link</Text>
+                  <Text
+                    numberOfLines={1}
+                    style={[typography.caption, { color: colors.textPrimary }]}
+                  >
+                    {draft.url.trim()}
+                  </Text>
+                </View>
+                <Pressable
+                  testID="calendar-quick-remove-url"
+                  onPress={() => setDraft((prev) => ({ ...prev, url: undefined }))}
+                  hitSlop={6}
+                  accessibilityRole="button"
+                  accessibilityLabel="Remove suggested link"
+                >
+                  <X size={14} color={colors.textMuted} strokeWidth={2} />
+                </Pressable>
+              </View>
+            ) : null}
 
             {draft.linkedEmail ? (
               <View

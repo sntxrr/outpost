@@ -29,10 +29,16 @@ import {
 import { createNodeSqliteDriver } from '@/storage/node-sqlite-adapter';
 import { ThemeProvider, type ResolvedColorMode, type SurfaceStyle } from '@/theme';
 
-import { CalendarEventDetailPane } from '@/screens/calendar';
+import { CalendarEventDetailPane, CalendarScreen } from '@/screens/calendar';
 import { AddToTasksSheet } from './AddToTasksSheet';
 import { LinkedTasksSection } from './LinkedTasksSection';
-import { TASKS_QUERY_KEYS } from './tasks-queries';
+import {
+  TASKS_QUERY_KEYS,
+  executeAddToTaskLink,
+  executeUndoAddToTaskLink,
+  fetchMultiLinkedTasks,
+  selectLinkedTargetIds,
+} from './tasks-queries';
 import type { TaskColumnResource, TaskResource } from './types';
 
 jest.mock('@/markdown-editor/MarkdownEditorDom', () => {
@@ -1137,8 +1143,9 @@ describe('CalendarEventDetailPane cross-App flows (#1126)', () => {
     await waitFor(() => {
       expect(screen.getByTestId('add-to-tasks-toast')).toBeTruthy();
       expect(screen.getByTestId('add-to-tasks-toast-message').props.children).toBe(
-        'Linked to T-12 · Undo',
+        'Linked to T-12',
       );
+      expect(screen.getByTestId('add-to-tasks-toast-undo')).toBeTruthy();
     });
     await fireEvent.press(screen.getByTestId('add-to-tasks-toast-undo'));
     await waitFor(() => {
@@ -1146,6 +1153,55 @@ describe('CalendarEventDetailPane cross-App flows (#1126)', () => {
       expect(patchBodies[1]).toEqual({ links: [] });
     });
     await toastView.unmount();
+
+    // 1b) Failed Undo displays an error toast instead of silently clearing (S5)
+    let patchAttempt = 0;
+    const failingUndoClient = {
+      GET: apiClient.GET,
+      PATCH: jest.fn(async (_url: string, init?: { body?: Record<string, unknown> }) => {
+        patchAttempt += 1;
+        if (patchAttempt === 1) {
+          const links = (init?.body?.links ?? []) as { kind: 'email'; target_id: string }[];
+          currentT12 = {
+            ...currentT12,
+            etag: '"v-undo-fail"',
+            links: links.map((l) => ({ ...l, title: 'Contract', status: 'live' as const })),
+          };
+          return { data: currentT12, response: { ok: true, status: 200 } };
+        }
+        throw new Error('Server rejected undo');
+      }),
+    } as unknown as OutpostApiClient;
+
+    const failToastView = await renderWithProviders(
+      <AddToTasksSheet
+        visible
+        initialMode="existing_picker"
+        target={{ kind: 'email', id: 'msg_contract_fail', title: 'Contract PDF' }}
+        today="2026-12-20"
+        timezone="UTC"
+        stages={TEST_STAGES}
+        apiClient={failingUndoClient}
+        onClose={jest.fn()}
+      />,
+    );
+    await waitFor(() => {
+      expect(screen.getByTestId('add-to-task-option-T-12')).toBeTruthy();
+    });
+    await fireEvent.press(screen.getByTestId('add-to-task-option-T-12'));
+    await waitFor(() => {
+      expect(screen.getByTestId('add-to-tasks-toast-message').props.children).toBe(
+        'Linked to T-12',
+      );
+    });
+    await fireEvent.press(screen.getByTestId('add-to-tasks-toast-undo'));
+    await waitFor(() => {
+      expect(screen.getByTestId('add-to-tasks-toast')).toBeTruthy();
+      expect(screen.getByTestId('add-to-tasks-toast-message').props.children).toBe(
+        'Server rejected undo',
+      );
+    });
+    await failToastView.unmount();
 
     // 2) Tablet 3 Surface styles + Phone upright & sideways in Light & Dark
     const viewports = [
@@ -1179,5 +1235,243 @@ describe('CalendarEventDetailPane cross-App flows (#1126)', () => {
         }
       }
     }
+  });
+
+  it('S2: isolates optimistic multi-target linked-task cache updates so linking/undoing on thread A never mutates thread B', async () => {
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+    const tExistingB = makeTask({
+      id: 'tsk_b',
+      task_number: 2,
+      ref: 'T-02',
+      title: 'Thread B task',
+    });
+    const tToLink = makeTask({
+      id: 'tsk_a',
+      task_number: 1,
+      ref: 'T-01',
+      title: 'Thread A task',
+    });
+
+    const threadAKey = TASKS_QUERY_KEYS.linkedMulti('email', 'msg_a1,msg_a2');
+    const threadBKey = TASKS_QUERY_KEYS.linkedMulti('email', 'msg_b1,msg_b2');
+    queryClient.setQueryData<readonly TaskResource[]>(threadAKey, []);
+    queryClient.setQueryData<readonly TaskResource[]>(threadBKey, [tExistingB]);
+
+    const env = await createOfflineEnv();
+    try {
+      await executeAddToTaskLink({
+        apiClient: null,
+        queueEngine: env.queueEngine,
+        stagingStore: env.stagingStore,
+        isOffline: true,
+        queryClient,
+        task: tToLink,
+        link: { kind: 'email', target_id: 'msg_a2' },
+        timezone: 'UTC',
+      });
+
+      expect((queryClient.getQueryData<readonly TaskResource[]>(threadAKey) ?? []).map((t) => t.id)).toEqual([
+        'tsk_a',
+      ]);
+      expect((queryClient.getQueryData<readonly TaskResource[]>(threadBKey) ?? []).map((t) => t.id)).toEqual([
+        'tsk_b',
+      ]);
+
+      await executeUndoAddToTaskLink({
+        apiClient: null,
+        queueEngine: env.queueEngine,
+        stagingStore: env.stagingStore,
+        isOffline: true,
+        queryClient,
+        task: tToLink,
+        link: { kind: 'email', target_id: 'msg_a2' },
+        timezone: 'UTC',
+      });
+
+      expect(queryClient.getQueryData<readonly TaskResource[]>(threadAKey)).toEqual([]);
+      expect((queryClient.getQueryData<readonly TaskResource[]>(threadBKey) ?? []).map((t) => t.id)).toEqual([
+        'tsk_b',
+      ]);
+    } finally {
+      queryClient.clear();
+      await env.cleanup();
+    }
+  });
+
+  it('S3: queries the newest 15 messages (and always includes primaryTargetId) in 16+ message Email threads', async () => {
+    const twentyMsgs = Array.from({ length: 20 }, (_, i) => `msg_${i + 1}`);
+    const selected = selectLinkedTargetIds(twentyMsgs, 'msg_20');
+    expect(selected).toHaveLength(15);
+    expect(selected[0]).toBe('msg_6');
+    expect(selected[selected.length - 1]).toBe('msg_20');
+
+    // Even if primaryTargetId is older than the tail 15, it is guaranteed included
+    const selectedWithOldPrimary = selectLinkedTargetIds(twentyMsgs, 'msg_1');
+    expect(selectedWithOldPrimary).toHaveLength(15);
+    expect(selectedWithOldPrimary).toContain('msg_1');
+    expect(selectedWithOldPrimary).toContain('msg_20');
+
+    const queriedIds: string[] = [];
+    const newestTask = makeTask({
+      id: 'tsk_newest_msg',
+      task_number: 88,
+      ref: 'T-88',
+      title: 'Linked to newest message',
+    });
+    const apiClient = {
+      GET: jest.fn(async (url: string, init?: { params?: { query?: { target_id?: string } } }) => {
+        if (url === '/api/v1/tasks/linked') {
+          const targetId = init?.params?.query?.target_id ?? '';
+          queriedIds.push(targetId);
+          return {
+            data: { items: targetId === 'msg_20' ? [newestTask] : [] },
+            response: { ok: true, status: 200 },
+          };
+        }
+        return { data: { items: [] }, response: { ok: true, status: 200 } };
+      }),
+    } as unknown as OutpostApiClient;
+
+    const merged = await fetchMultiLinkedTasks(apiClient, 'email', twentyMsgs, undefined, 'msg_20');
+    expect(queriedIds).toContain('msg_20');
+    expect(merged.map((t) => t.id)).toEqual(['tsk_newest_msg']);
+  });
+
+  it('B1: tapping a Birthday in CalendarScreen opens CalendarEventDetailPane with Add to Tasks on both phone and tablet', async () => {
+    const birthdayResponse = {
+      items: [
+        {
+          contact_id: 'cnt_ada',
+          summary: "Ada Lovelace's birthday",
+          date: '2026-12-20',
+        },
+      ],
+      has_more: false,
+      next_cursor: null,
+    };
+    const apiClient = {
+      GET: jest.fn(async (url: string) => {
+        if (url === '/api/v1/calendars') {
+          return {
+            data: {
+              items: [
+                {
+                  id: 'cal_work',
+                  name: 'Work',
+                  slug: 'work',
+                  color: '#2563eb',
+                  hidden: false,
+                  read_only: false,
+                  dav_exposed: true,
+                  order: 0,
+                  etag: '"c1"',
+                },
+              ],
+            },
+            response: { ok: true, status: 200 },
+          };
+        }
+        if (url === '/api/v1/calendar/birthdays') {
+          return { data: birthdayResponse, response: { ok: true, status: 200 } };
+        }
+        if (url === '/api/v1/calendar/occurrences') {
+          return { data: { items: [], has_more: false, next_cursor: null }, response: { ok: true, status: 200 } };
+        }
+        if (url === '/api/v1/tasks/linked') {
+          return {
+            data: {
+              items: [
+                makeTask({
+                  id: 'tsk_bday_cal',
+                  task_number: 77,
+                  ref: 'T-77',
+                  title: 'Pick up cake for Ada',
+                }),
+              ],
+            },
+            response: { ok: true, status: 200 },
+          };
+        }
+        if (url === '/api/v1/tasks/columns') {
+          return { data: { items: TEST_STAGES }, response: { ok: true, status: 200 } };
+        }
+        if (url === '/api/v1/me/preferences') {
+          return {
+            data: {
+              calendar_birthdays_enabled: true,
+              calendar_birthdays_visible: true,
+              calendar_tasks_enabled: false,
+              calendar_timezone: 'UTC',
+            },
+            response: { ok: true, status: 200 },
+          };
+        }
+        return { data: { items: [] }, response: { ok: true, status: 200 } };
+      }),
+    } as unknown as OutpostApiClient;
+
+    // 1) Phone Agenda -> tap Birthday -> full-screen modal with CalendarEventDetailPane & Add to Tasks
+    jest.spyOn(Dimensions, 'get').mockReturnValue({
+      width: 390,
+      height: 844,
+      scale: 2,
+      fontScale: 1,
+    });
+    const phoneView = await renderWithProviders(
+      <CalendarScreen
+        initialDate="2026-12-20"
+        initialView="agenda"
+        now={new Date('2026-12-20T12:00:00Z')}
+        apiClient={apiClient}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText("Ada Lovelace's birthday")).toBeTruthy();
+    });
+    await fireEvent.press(screen.getByText("Ada Lovelace's birthday"));
+    await waitFor(() => {
+      expect(screen.getByTestId('calendar-birthday-detail-modal')).toBeTruthy();
+      expect(screen.getByTestId('calendar-birthday-add-to-tasks')).toBeTruthy();
+      expect(screen.getByTestId('linked-task-row-T-77')).toBeTruthy();
+    });
+    await fireEvent.press(screen.getByTestId('calendar-birthday-add-to-tasks'));
+    await waitFor(() => {
+      expect(screen.getByTestId('add-to-tasks-new-task')).toBeTruthy();
+    });
+    await fireEvent.press(screen.getByTestId('add-to-tasks-new-task'));
+    await waitFor(() => {
+      expect(screen.getByText('Shows 1 week before')).toBeTruthy();
+    });
+    await phoneView.unmount();
+
+    // 2) Tablet Agenda -> tap Birthday -> right-hand detail panel with CalendarEventDetailPane & Add to Tasks
+    jest.spyOn(Dimensions, 'get').mockReturnValue({
+      width: 1024,
+      height: 768,
+      scale: 2,
+      fontScale: 1,
+    });
+    const tabletView = await renderWithProviders(
+      <CalendarScreen
+        initialDate="2026-12-20"
+        initialView="agenda"
+        now={new Date('2026-12-20T12:00:00Z')}
+        apiClient={apiClient}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText("Ada Lovelace's birthday")).toBeTruthy();
+    });
+    await fireEvent.press(screen.getByText("Ada Lovelace's birthday"));
+    await waitFor(() => {
+      expect(screen.getByTestId('calendar-detail-panel')).toBeTruthy();
+      expect(screen.getByTestId('calendar-birthday-add-to-tasks')).toBeTruthy();
+      expect(screen.getByTestId('linked-task-row-T-77')).toBeTruthy();
+    });
+    await tabletView.unmount();
   });
 });

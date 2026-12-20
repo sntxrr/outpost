@@ -1530,6 +1530,8 @@ describe('EmailThreadView & EmailScreen integration (grouped vs flat, phone 5-sl
     await waitFor(() => {
       expect(screen.getByTestId('calendar-quick-create-sheet')).toBeTruthy();
       expect(screen.getByTestId('calendar-quick-create-title').props.value).toBe('Q4 Launch Sync');
+      expect(screen.getByTestId('calendar-quick-location')).toBeTruthy();
+      expect(screen.getByTestId('calendar-quick-url')).toBeTruthy();
       expect(screen.getByTestId('calendar-quick-linked-email')).toBeTruthy();
     });
     await fireEvent.press(screen.getByTestId('calendar-quick-create-save'));

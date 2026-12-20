@@ -24,17 +24,14 @@ import {
   Trash2,
   X,
 } from 'lucide-react-native';
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Modal, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import type { CapabilitySource } from '@/auth/capabilities';
 import {
   CALENDARS_QUERY_KEY,
-  allDayExclusiveEndToInclusive,
   fetchCalendars,
-  getDeviceTimeZone,
-  splitWallDateTime,
   type CalendarDateTimePreferences,
   type CalendarResource,
 } from '@/calendar-primitives';
@@ -51,12 +48,15 @@ import {
 } from '@/navigation';
 import type { PendingChangesEngine } from '@/queue';
 import {
-  CalendarEventEditorSheet,
   CalendarQuickCreateSheet,
   type CalendarEventEditorDraft,
-  type CalendarLinkedEmailSeed,
-} from '@/screens/calendar';
-import { AddToTasksSheet, LinkedTasksSection } from '@/screens/tasks';
+} from '@/screens/calendar/CalendarQuickCreateSheet';
+import { AddToTasksSheet } from '@/screens/tasks/AddToTasksSheet';
+import { LinkedTasksSection } from '@/screens/tasks/LinkedTasksSection';
+import {
+  prepareMailAddToCalendarSeed,
+  type MailCalendarQuickSeed,
+} from '@/screens/tasks/cross-app-helpers';
 import type { CacheStore } from '@/storage';
 import { shadowTokenToStyle } from '@/surfaces';
 import { chromeMetrics as designChromeMetrics, useTheme } from '@/theme';
@@ -92,18 +92,16 @@ import {
 /** Tablet dwell delay before auto-marking an unread selection read when `mail_mark_read_delay === 'short_pause'`. */
 export const SHORT_PAUSE_READ_DELAY_MS = 1500;
 
-interface MailCalendarQuickSeed {
-  readonly summary: string;
-  readonly allDay?: boolean;
-  readonly date?: string;
-  readonly endDate?: string;
-  readonly startTime?: string;
-  readonly endTime?: string;
-  readonly timezone?: string;
-  readonly location?: string;
-  readonly url?: string;
-  readonly linkedEmail?: CalendarLinkedEmailSeed | null;
-}
+const LazyCalendarEventEditorSheet = React.lazy(async () => {
+  try {
+    const mod = await import('@/screens/calendar/CalendarEventEditorSheet');
+    return { default: mod.CalendarEventEditorSheet };
+  } catch {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const mod = require('@/screens/calendar/CalendarEventEditorSheet') as typeof import('@/screens/calendar/CalendarEventEditorSheet');
+    return { default: mod.CalendarEventEditorSheet };
+  }
+});
 
 function escapeHtml(text: string): string {
   return text
@@ -804,80 +802,16 @@ export function EmailThreadView({
 
   const handleAddToCalendar = useCallback(async () => {
     setMoreOpen(false);
-    const cleanSubject = subject.trim() || '(No subject)';
-    const senderLabel = primarySender?.name?.trim() || primarySender?.address?.trim() || undefined;
-    const linkedEmail: CalendarLinkedEmailSeed | null = primaryMessageId
-      ? {
-          messageId: primaryMessageId,
-          subject: cleanSubject,
-          ...(senderLabel ? { sender: senderLabel } : {}),
-        }
-      : null;
-    const prefTimezone = dateTimePrefs?.timezone || getDeviceTimeZone();
-
-    let suggestion:
-      | {
-          readonly start?: string;
-          readonly end?: string;
-          readonly all_day?: boolean;
-          readonly timezone?: string;
-          readonly location?: string;
-          readonly url?: string;
-        }
-      | undefined;
-
-    if (apiClient && !isOffline && primaryMessageId) {
-      try {
-        const res = await apiClient.GET('/api/v1/mail/messages/{id}/calendar-suggestion', {
-          params: {
-            path: { id: primaryMessageId },
-            query: prefTimezone ? { timezone: prefTimezone } : undefined,
-          },
-        });
-        if (res.response.ok && res.data) {
-          suggestion = res.data;
-        }
-      } catch {
-        // Graceful fallback to basic subject + private linkedEmail seed.
-      }
-    }
-
-    const startRaw = suggestion?.start?.trim();
-    const endRaw = suggestion?.end?.trim();
-    const isAllDay = Boolean(startRaw && suggestion?.all_day);
-    let date: string | undefined;
-    let endDate: string | undefined;
-    let startTime: string | undefined;
-    let endTime: string | undefined;
-
-    if (startRaw) {
-      if (isAllDay || startRaw.length === 10) {
-        date = startRaw.slice(0, 10);
-        endDate = endRaw ? allDayExclusiveEndToInclusive(endRaw.slice(0, 10)) || date : date;
-      } else {
-        const startParts = splitWallDateTime(startRaw);
-        date = startParts.date || undefined;
-        startTime = startParts.time ? startParts.time.slice(0, 5) : undefined;
-        if (endRaw) {
-          const endParts = splitWallDateTime(endRaw);
-          endDate = endParts.date || date;
-          endTime = endParts.time ? endParts.time.slice(0, 5) : undefined;
-        }
-      }
-    }
-
-    setCalendarQuickSeed({
-      summary: cleanSubject,
-      allDay: isAllDay,
-      date,
-      endDate,
-      startTime,
-      endTime,
-      timezone: !isAllDay ? suggestion?.timezone?.trim() || prefTimezone : prefTimezone,
-      location: suggestion?.location?.trim() || undefined,
-      url: suggestion?.url?.trim() || undefined,
-      linkedEmail,
+    const seed = await prepareMailAddToCalendarSeed({
+      apiClient,
+      isOffline,
+      messageId: primaryMessageId,
+      subject,
+      senderName: primarySender?.name,
+      senderAddress: primarySender?.address,
+      timezone: dateTimePrefs?.timezone,
     });
+    setCalendarQuickSeed(seed);
   }, [apiClient, dateTimePrefs?.timezone, isOffline, primaryMessageId, primarySender, subject]);
 
   const handlePrint = useCallback(async () => {
@@ -1387,6 +1321,7 @@ export function EmailThreadView({
             testID="email-reader-linked-tasks"
             kind="email"
             targetIds={activeMessageIds}
+            primaryTargetId={primaryMessageId}
             dateTimePrefs={dateTimePrefs}
             apiClient={apiClient}
             cacheStore={cacheStore}
@@ -1948,27 +1883,31 @@ export function EmailThreadView({
         onClose={() => setCalendarQuickSeed(null)}
       />
 
-      <CalendarEventEditorSheet
-        visible={calendarEditorDraft !== null}
-        mode="create"
-        initialDraft={calendarEditorDraft}
-        calendars={effectiveCalendars}
-        defaultCalendarId={calendarDefaultId}
-        dateTimePrefs={dateTimePrefs}
-        deviceTimeZone={calendarEditorDraft?.timezone}
-        apiClient={apiClient}
-        queueEngine={queueEngine}
-        wave2StagingStore={mobileRuntime?.wave2StagingStore ?? null}
-        isOffline={isOffline}
-        onSaved={({ queuedOffline }) => {
-          setActionFeedback(
-            queuedOffline
-              ? 'Event saved offline — will sync when connected.'
-              : 'Added to Calendar.',
-          );
-        }}
-        onClose={() => setCalendarEditorDraft(null)}
-      />
+      {calendarEditorDraft !== null ? (
+        <Suspense fallback={null}>
+          <LazyCalendarEventEditorSheet
+            visible
+            mode="create"
+            initialDraft={calendarEditorDraft}
+            calendars={effectiveCalendars}
+            defaultCalendarId={calendarDefaultId}
+            dateTimePrefs={dateTimePrefs}
+            deviceTimeZone={calendarEditorDraft.timezone}
+            apiClient={apiClient}
+            queueEngine={queueEngine}
+            wave2StagingStore={mobileRuntime?.wave2StagingStore ?? null}
+            isOffline={isOffline}
+            onSaved={({ queuedOffline }) => {
+              setActionFeedback(
+                queuedOffline
+                  ? 'Event saved offline — will sync when connected.'
+                  : 'Added to Calendar.',
+              );
+            }}
+            onClose={() => setCalendarEditorDraft(null)}
+          />
+        </Suspense>
+      ) : null}
     </View>
   );
 }
@@ -2089,12 +2028,6 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     paddingHorizontal: 8,
     paddingVertical: 2,
-  },
-  linkedTasksWrap: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    gap: 6,
-    marginBottom: 4,
   },
   loadingWrap: {
     paddingVertical: 24,

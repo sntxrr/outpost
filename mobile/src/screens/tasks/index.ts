@@ -35,6 +35,16 @@ export {
   type TasksQuickAddSheetProps,
 } from './TasksQuickAddSheet';
 export {
+  buildCalendarEventBodyFromMailSeed,
+  buildMailCalendarSeedFromSuggestion,
+  createCalendarEventFromMailSeed,
+  executeCrossAppNewTask,
+  prepareMailAddToCalendarSeed,
+  type CrossAppTaskCreateOutcome,
+  type MailCalendarQuickSeed,
+  type MailCalendarSuggestionResource,
+} from './cross-app-helpers';
+export {
   AddToTasksSheet,
   buildAddToTasksQuickAddPrefill,
   type AddToTaskCandidate,
@@ -65,10 +75,12 @@ export {
 export { TasksToolbar, type TasksToolbarProps } from './TasksToolbar';
 export {
   DEFAULT_PAGED_TASKS_LIMIT,
+  MAX_MULTI_LINKED_TARGET_IDS,
   TASKS_LIST_PREFERENCES_FILENAME,
   TASKS_QUERY_KEYS,
   appendTaskLink,
   createTasksListPreferencesStore,
+  doesMultiLinkedQueryContainTarget,
   executeAddToTaskLink,
   executeBulkTasks,
   executeEmptyTaskTrash,
@@ -117,6 +129,7 @@ export {
   removeTaskLink,
   resetTasksListPreferences,
   searchTasksOnline,
+  selectLinkedTargetIds,
   setTasksListPreferences,
   setTasksListPreferencesTextFileStore,
   useLinkedTasksQuery,

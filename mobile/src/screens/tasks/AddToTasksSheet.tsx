@@ -29,13 +29,7 @@ import {
 } from '@/calendar-primitives';
 import { useOptionalCoreRuntime, useOptionalMobileRuntime } from '@/core';
 import { useResponsiveLayout } from '@/layout';
-import type {
-  PendingChangesEngine,
-  TaskFollowInputPayload,
-  TaskLinkInputPayload,
-  TaskLinkKind,
-  TaskWaitingOnInputPayload,
-} from '@/queue';
+import type { PendingChangesEngine } from '@/queue';
 import {
   listRecentOpenedItems,
   searchTasksOffline,
@@ -50,6 +44,12 @@ import {
   useTheme,
 } from '@/theme';
 
+import {
+  buildAddToTasksQuickAddPrefill,
+  type AddToTasksQuickAddPrefill,
+  type AddToTasksTarget,
+  type CrossAppTaskLinkKind,
+} from './cross-app-helpers';
 import {
   TasksQuickAddSheet,
   type TasksQuickAddExpandDraft,
@@ -80,37 +80,21 @@ const MODAL_SUPPORTED_ORIENTATIONS: NonNullable<ModalProps['supportedOrientation
   'landscape-right',
 ];
 
-export type CrossAppTaskLinkKind = Exclude<TaskLinkKind, 'task'>;
-
-export interface AddToTasksTarget {
-  readonly kind: CrossAppTaskLinkKind;
-  readonly id: string;
-  readonly title: string;
-  /** True when triggered from a Calendar Birthday entry (attaches birthday follow & title, not "Waiting on @Name"). */
-  readonly isBirthday?: boolean;
-  /** Optional due date (`YYYY-MM-DD`) for Calendar event or Birthday one-way following. */
-  readonly dueDate?: string;
-  /** Optional due time (`HH:MM`) for timed Calendar event following. */
-  readonly dueTime?: string;
-  /** Optional default `"Shows"` lead time in days (defaults to 1 for events, 7 for birthdays). */
-  readonly followLeadDays?: number;
-}
+export {
+  buildAddToTasksQuickAddPrefill,
+  type AddToTasksQuickAddPrefill,
+  type AddToTasksTarget,
+  type CrossAppTaskLinkKind,
+};
 
 export interface AddToTasksNotice {
   readonly message: string;
   readonly detail?: string;
+  readonly tone?: 'default' | 'error';
   readonly undo?: () => void;
 }
 
-export interface AddToTasksQuickAddPrefill {
-  readonly initialText: string;
-  readonly initialLinks: readonly TaskLinkInputPayload[];
-  readonly initialWaitingOn?: readonly TaskWaitingOnInputPayload[];
-  readonly initialDueDate?: string;
-  readonly initialDueTime?: string;
-  readonly initialFollow?: TaskFollowInputPayload;
-  readonly initialAttachmentLabel: string;
-}
+const TOAST_AUTO_DISMISS_MS = 6000;
 
 export interface AddToTaskCandidate {
   readonly id: string;
@@ -159,56 +143,6 @@ function defaultTargetTitle(kind: CrossAppTaskLinkKind): string {
     case 'file':
       return 'Untitled file';
   }
-}
-
-export function buildAddToTasksQuickAddPrefill(
-  target: AddToTasksTarget,
-): AddToTasksQuickAddPrefill {
-  const cleanTitle = target.title.trim() || defaultTargetTitle(target.kind);
-
-  if (target.kind === 'contact' && !target.isBirthday) {
-    return {
-      initialText: `Waiting on @${cleanTitle}`,
-      initialLinks: [{ kind: 'contact', target_id: target.id }],
-      initialWaitingOn: [{ kind: 'contact', target_id: target.id, label: cleanTitle }],
-      initialAttachmentLabel: `Waiting on @${cleanTitle}`,
-    };
-  }
-
-  if (target.kind === 'contact' && target.isBirthday) {
-    return {
-      initialText: cleanTitle,
-      initialLinks: [{ kind: 'contact', target_id: target.id }],
-      ...(target.dueDate ? { initialDueDate: target.dueDate } : {}),
-      initialFollow: {
-        kind: 'birthday',
-        contact_id: target.id,
-        show_days_before: target.followLeadDays ?? 7,
-      },
-      initialAttachmentLabel: cleanTitle,
-    };
-  }
-
-  if (target.kind === 'event') {
-    return {
-      initialText: cleanTitle,
-      initialLinks: [{ kind: 'event', target_id: target.id }],
-      ...(target.dueDate ? { initialDueDate: target.dueDate } : {}),
-      ...(target.dueDate && target.dueTime ? { initialDueTime: target.dueTime } : {}),
-      initialFollow: {
-        kind: 'event',
-        event_id: target.id,
-        show_days_before: target.followLeadDays ?? 1,
-      },
-      initialAttachmentLabel: cleanTitle,
-    };
-  }
-
-  return {
-    initialText: cleanTitle,
-    initialLinks: [{ kind: target.kind, target_id: target.id }],
-    initialAttachmentLabel: cleanTitle,
-  };
 }
 
 function isActiveNonArchived(task: Pick<TaskResource, 'archived_at' | 'deleted_at'>): boolean {
@@ -335,6 +269,21 @@ export const AddToTasksSheet = memo(function AddToTasksSheet({
   const [linkingId, setLinkingId] = useState<string | null>(null);
   const [pickerError, setPickerError] = useState<string | null>(null);
   const [localToast, setLocalToast] = useState<AddToTasksNotice | null>(null);
+
+  useEffect(() => {
+    if (!localToast) {
+      return;
+    }
+    const timer = setTimeout(() => {
+      setLocalToast(null);
+    }, TOAST_AUTO_DISMISS_MS);
+    if (typeof timer === 'object' && timer !== null && 'unref' in timer && typeof timer.unref === 'function') {
+      timer.unref();
+    }
+    return () => {
+      clearTimeout(timer);
+    };
+  }, [localToast]);
 
   useEffect(() => {
     if (visible) {
@@ -656,16 +605,33 @@ export const AddToTasksSheet = memo(function AddToTasksSheet({
           message: `Linked to ${linkedTask.ref}`,
           detail: linkedTask.title,
           undo: () => {
-            void executeUndoAddToTaskLink({
-              apiClient,
-              queueEngine,
-              stagingStore,
-              isOffline,
-              task: linkedTask,
-              link: addedLink,
-              timezone,
-              queryClient,
-            }).then(() => setLocalToast(null));
+            void (async () => {
+              try {
+                const undoResult = await executeUndoAddToTaskLink({
+                  apiClient,
+                  queueEngine,
+                  stagingStore,
+                  isOffline,
+                  task: linkedTask,
+                  link: addedLink,
+                  timezone,
+                  queryClient,
+                });
+                if (undoResult.status === 'error' || undoResult.status === 'offline_blocked') {
+                  emitNotice({
+                    message: undoResult.message || 'Could not undo link.',
+                    tone: 'error',
+                  });
+                  return;
+                }
+                setLocalToast(null);
+              } catch (err) {
+                emitNotice({
+                  message: err instanceof Error ? err.message : 'Could not undo link.',
+                  tone: 'error',
+                });
+              }
+            })();
           },
         });
       } finally {
@@ -1170,16 +1136,19 @@ export const AddToTasksSheet = memo(function AddToTasksSheet({
         </KeyboardAvoidingView>
       </Modal>
 
-      {/* 4) Built-in "Linked to T-12 · Undo" Toast when caller doesn't supply onNotice */}
+      {/* 4) Built-in "Linked to T-12" + Undo Toast when caller doesn't supply onNotice */}
       {!onNotice && localToast ? (
         <View
           testID="add-to-tasks-toast"
+          accessibilityLiveRegion="polite"
           style={[
             styles.toastBar,
             {
               backgroundColor: colors.bgElevated,
-              borderColor: colors.borderStrong,
+              borderColor: localToast.tone === 'error' ? colors.statusErr : colors.borderStrong,
               borderRadius: effectiveSurface === 'flat' ? radii.none : radii.md,
+              left: Math.max(16, insets.left),
+              right: Math.max(16, insets.right),
               bottom: Math.max(spacing.md, insets.bottom + 8),
             },
             shadowTokenToStyle(shadows.shadowOverlay),
@@ -1188,9 +1157,15 @@ export const AddToTasksSheet = memo(function AddToTasksSheet({
           <Text
             testID="add-to-tasks-toast-message"
             numberOfLines={1}
-            style={[typography.secondary, { color: colors.textPrimary, flex: 1 }]}
+            style={[
+              typography.secondary,
+              {
+                color: localToast.tone === 'error' ? colors.statusErr : colors.textPrimary,
+                flex: 1,
+              },
+            ]}
           >
-            {localToast.undo ? `${localToast.message} · Undo` : localToast.message}
+            {localToast.message}
           </Text>
           {localToast.undo ? (
             <Pressable

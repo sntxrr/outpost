@@ -2,15 +2,99 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
 import { newIdempotencyKey, requireData, type components } from '@outpost/api-client';
+import { QueryClient } from '@tanstack/react-query';
 
-import { connectMobileSseStream } from '../../src/sync';
+import { createMemoryAuthStoreBridge } from '../../modules/outpost-auth-store/src/memory-bridge';
+import type { AuthSessionState, RefreshTokenResult } from '../../src/core/contracts';
+import {
+  createPendingChangesEngine,
+  createPendingChangesRegistry,
+  registerTaskReplayRules,
+} from '../../src/queue';
+import {
+  buildAddToTasksQuickAddPrefill,
+  createCalendarEventFromMailSeed,
+  executeAddToTaskLink,
+  executeCrossAppNewTask,
+  executeUndoAddToTaskLink,
+  fetchLinkedTasks,
+  fetchMultiLinkedTasks,
+  partitionLinkedTasks,
+  prepareMailAddToCalendarSeed,
+} from '../../src/screens/tasks/cross-app-helpers';
+import { createDurableWave2StagingStore, openMobileStorage } from '../../src/storage';
+import {
+  createNodeSqliteDriver,
+  createNodeStorageFilesystem,
+} from '../../src/storage/node-sqlite-adapter';
+import { connectMobileSseStream, type SyncAuthSession } from '../../src/sync';
 import {
   connectFakeMailAccount,
+  createTempMobileStorageRoots,
   startTestFakeMailServer,
   startTestOutpostServer,
   type TestMobileSession,
   type TestOutpostServer,
 } from './harness';
+
+function createSignedInAuthSession(
+  baseUrl: string,
+  session: TestMobileSession,
+): SyncAuthSession {
+  const bridge = createMemoryAuthStoreBridge({
+    initialInstallMarker: true,
+    initialRecord: {
+      instanceUrl: baseUrl,
+      clientId: 'outpost-mobile',
+      familyId: session.familyId,
+      refreshToken: session.refreshToken,
+      accessToken: session.accessToken,
+      accessExpiresAt: new Date(Date.now() + session.expiresIn * 1000).toISOString(),
+      pendingAttemptId: null,
+    },
+  });
+
+  let state: AuthSessionState = {
+    status: 'signed_in',
+    instanceUrl: baseUrl,
+    familyId: session.familyId,
+    userId: session.userId,
+    protocolStatus: 'compatible',
+    capabilities: [],
+  };
+
+  return {
+    get state() {
+      return state;
+    },
+    async getAccessToken() {
+      const read = await bridge.readCredentials();
+      return read.status === 'ok' ? read.record.accessToken : null;
+    },
+    async refreshSession(options): Promise<RefreshTokenResult> {
+      const result = await bridge.refresh({
+        force: options?.force ?? true,
+        staleAccessToken: options?.staleAccessToken ?? null,
+        protocolRevision: 1,
+      });
+      if (result.status === 'ok') {
+        return {
+          status: 'ok',
+          accessToken: result.accessToken,
+          accessExpiresAt: result.accessExpiresAt,
+        };
+      }
+      return {
+        status: 'transient_error',
+        error: new Error(result.status),
+      };
+    },
+    async signOut() {
+      await bridge.clearCredentials();
+      state = { status: 'signed_out', reason: 'user_sign_out' };
+    },
+  };
+}
 
 /**
  * Triggers a Mail Account sync and waits event-driven over the live Mail SSE stream
@@ -135,9 +219,11 @@ async function syncAccountAndWaitFor<T>(
 }
 
 describe('Wave 2 live Cross-App integration against real outpost binary (#1126)', () => {
-  it('verifies live Calendar CRUD + Trash/Restore, Tasks CRUD (Stages, Subtasks, Waiting On, Move, Complete/Uncomplete), and Event & Birthday one-way following', async (t) => {
+  it('verifies live Calendar CRUD + Trash/Restore, Tasks CRUD, and mobile cross-App helpers for Contact Waiting On and Event & Birthday one-way following', async (t) => {
     const server = await startTestOutpostServer({ signal: t.signal });
+    const queryClient = new QueryClient();
     t.after(async () => {
+      queryClient.clear();
       await server.stop();
     });
 
@@ -187,7 +273,6 @@ describe('Wave 2 live Cross-App integration against real outpost binary (#1126)'
       'Created event must appear in live calendar occurrences',
     );
 
-    // Patch event location via If-Match
     const patchedEvent = requireData(
       await session.apiClient.PATCH('/api/v1/calendar/events/{id}', {
         params: {
@@ -199,7 +284,6 @@ describe('Wave 2 live Cross-App integration against real outpost binary (#1126)'
     );
     assert.equal(patchedEvent.location, 'HQ Auditorium');
 
-    // Create a second disposable event to verify Calendar Trash & Restore
     const tempEvent = requireData(
       await session.apiClient.POST('/api/v1/calendar/events', {
         params: { header: { 'Idempotency-Key': newIdempotencyKey() } },
@@ -230,7 +314,7 @@ describe('Wave 2 live Cross-App integration against real outpost binary (#1126)'
     assert.equal(restoreRes.response.status, 200);
 
     // -----------------------------------------------------------------------
-    // 2. Live Tasks CRUD: Stages, Task, Subtask, Waiting On, Move, Complete/Uncomplete
+    // 2. Live Tasks CRUD: Stages, Subtasks, Move, Complete/Uncomplete + Contact Waiting On helper
     // -----------------------------------------------------------------------
     const stagesRes = requireData(
       await session.apiClient.GET('/api/v1/tasks/columns', {
@@ -248,7 +332,6 @@ describe('Wave 2 live Cross-App integration against real outpost binary (#1126)'
     );
     assert.equal(customStage.name, 'In Review');
 
-    // Create a Contact with a birthday for Waiting On + Birthday following
     const addressBook = requireData(
       await session.apiClient.POST('/api/v1/address-books', {
         params: { header: { 'Idempotency-Key': newIdempotencyKey() } },
@@ -269,26 +352,30 @@ describe('Wave 2 live Cross-App integration against real outpost binary (#1126)'
       }),
     );
 
-    // Create a Task waiting on Ada Lovelace
-    const waitingTask = requireData(
-      await session.apiClient.POST('/api/v1/tasks', {
-        params: {
-          query: { timezone: 'UTC' },
-          header: { 'Idempotency-Key': newIdempotencyKey() },
-        },
-        body: {
-          title: 'Waiting on Ada Lovelace for sign-off',
-          column_id: inboxStage.id,
-          priority: 'high',
-          links: [{ kind: 'contact', target_id: contactAda.id }],
-          waiting_on: [{ kind: 'contact', target_id: contactAda.id }],
-        },
-      }),
-    );
+    // Drive real mobile Add-to-Tasks Contact helper ("Waiting on @Ada Lovelace")
+    const contactPrefill = buildAddToTasksQuickAddPrefill({
+      kind: 'contact',
+      id: contactAda.id,
+      title: 'Ada Lovelace',
+    });
+    assert.equal(contactPrefill.initialText, 'Waiting on @Ada Lovelace');
+
+    const waitingOutcome = await executeCrossAppNewTask({
+      apiClient: session.apiClient,
+      queueEngine: null,
+      stagingStore: null,
+      isOffline: false,
+      queryClient,
+      target: { kind: 'contact', id: contactAda.id, title: 'Ada Lovelace' },
+      columnId: inboxStage.id,
+      timezone: 'UTC',
+    });
+    assert.equal(waitingOutcome.status, 'sent');
+    const waitingTask = waitingOutcome.data;
+    assert.equal(waitingTask.title, 'Waiting on Ada Lovelace');
     assert.equal(waitingTask.is_blocked, true);
     assert.equal(waitingTask.waiting_on?.[0]?.target_id, contactAda.id);
 
-    // Add a Subtask under waitingTask
     const subtask = requireData(
       await session.apiClient.POST('/api/v1/tasks', {
         params: {
@@ -303,7 +390,6 @@ describe('Wave 2 live Cross-App integration against real outpost binary (#1126)'
     );
     assert.equal(subtask.parent_id, waitingTask.id);
 
-    // Move waitingTask into the custom Stage
     const movedTask = requireData(
       await session.apiClient.POST('/api/v1/tasks/{id}/move', {
         params: {
@@ -316,7 +402,6 @@ describe('Wave 2 live Cross-App integration against real outpost binary (#1126)'
     );
     assert.equal(movedTask.column_id, customStage.id);
 
-    // Complete & Uncomplete subtask
     const completedSub = requireData(
       await session.apiClient.POST('/api/v1/tasks/{id}/complete', {
         params: {
@@ -340,56 +425,49 @@ describe('Wave 2 live Cross-App integration against real outpost binary (#1126)'
     assert.equal(uncompletedSub.completed_at, undefined);
 
     // -----------------------------------------------------------------------
-    // 3. Event One-Way Following (moving event automatically updates Task dates)
+    // 3. Event One-Way Following via real mobile executeCrossAppNewTask + fetchLinkedTasks
     // -----------------------------------------------------------------------
-    const eventFollowTask = requireData(
-      await session.apiClient.POST('/api/v1/tasks', {
-        params: {
-          query: { timezone: 'UTC' },
-          header: { 'Idempotency-Key': newIdempotencyKey() },
-        },
-        body: {
-          title: 'Prepare launch deck',
-          links: [{ kind: 'event', target_id: patchedEvent.id }],
-          follow: {
-            kind: 'event',
-            event_id: patchedEvent.id,
-            show_days_before: 3,
-          },
-        },
-      }),
-    );
+    const eventTaskOutcome = await executeCrossAppNewTask({
+      apiClient: session.apiClient,
+      queueEngine: null,
+      stagingStore: null,
+      isOffline: false,
+      queryClient,
+      target: {
+        kind: 'event',
+        id: patchedEvent.id,
+        title: patchedEvent.summary,
+        dueDate: '2027-09-10',
+        dueTime: '14:00',
+        followLeadDays: 3,
+      },
+      timezone: 'UTC',
+    });
+    assert.equal(eventTaskOutcome.status, 'sent');
+    const eventFollowTask = eventTaskOutcome.data;
     assert.equal(eventFollowTask.follow?.kind, 'event');
     assert.equal(eventFollowTask.follow?.show_days_before, 3);
     assert.equal(eventFollowTask.due_date, '2027-09-10');
     assert.equal(eventFollowTask.start_date, '2027-09-07');
 
-    // Verify linked-Tasks query for the Calendar event returns eventFollowTask
-    const eventLinked = requireData(
-      await session.apiClient.GET('/api/v1/tasks/linked', {
-        params: { query: { kind: 'event', target_id: patchedEvent.id } },
-      }),
-    );
+    const eventLinked = await fetchLinkedTasks(session.apiClient, 'event', patchedEvent.id);
     assert.ok(
-      eventLinked.items?.some((task) => task.id === eventFollowTask.id),
-      'Event-linked task must be returned by GET /api/v1/tasks/linked?kind=event',
+      eventLinked.some((task) => task.id === eventFollowTask.id),
+      'fetchLinkedTasks(event) must return the event-following task',
     );
 
-    // Move the Calendar event 5 days later -> event-following Task updates one-way!
-    const movedEvent = requireData(
-      await session.apiClient.PATCH('/api/v1/calendar/events/{id}', {
-        params: {
-          path: { id: patchedEvent.id },
-          header: { 'If-Match': patchedEvent.etag },
-        },
-        body: {
-          start: '2027-09-15T14:00:00',
-          end: '2027-09-15T15:00:00',
-          timezone: 'UTC',
-        },
-      }),
-    );
-    assert.equal(movedEvent.id, patchedEvent.id);
+    // Move the Calendar event 5 days later -> event-following Task updates one-way
+    await session.apiClient.PATCH('/api/v1/calendar/events/{id}', {
+      params: {
+        path: { id: patchedEvent.id },
+        header: { 'If-Match': patchedEvent.etag },
+      },
+      body: {
+        start: '2027-09-15T14:00:00',
+        end: '2027-09-15T15:00:00',
+        timezone: 'UTC',
+      },
+    });
 
     const followedAfterMove = requireData(
       await session.apiClient.GET('/api/v1/tasks/{id}', {
@@ -400,53 +478,58 @@ describe('Wave 2 live Cross-App integration against real outpost binary (#1126)'
     assert.equal(followedAfterMove.start_date, '2027-09-12');
 
     // -----------------------------------------------------------------------
-    // 4. Birthday One-Way Following + Contact Linked & Waiting-On Query
+    // 4. Birthday One-Way Following + partitionLinkedTasks on live server results
     // -----------------------------------------------------------------------
     const birthdaysRes = requireData(
       await session.apiClient.GET('/api/v1/calendar/birthdays', {
         params: { query: { from: '2027-08-01', to: '2027-08-31' } },
       }),
     );
-    assert.ok(
-      birthdaysRes.items?.some((b) => b.contact_id === contactAda.id && b.date === '2027-08-14'),
-      'Contact birthday must appear in GET /api/v1/calendar/birthdays',
+    const adaBday = birthdaysRes.items?.find(
+      (b) => b.contact_id === contactAda.id && b.date === '2027-08-14',
     );
+    assert.ok(adaBday, 'Contact birthday must appear in GET /api/v1/calendar/birthdays');
 
-    const birthdayFollowTask = requireData(
-      await session.apiClient.POST('/api/v1/tasks', {
-        params: {
-          query: { timezone: 'UTC' },
-          header: { 'Idempotency-Key': newIdempotencyKey() },
-        },
-        body: {
-          title: "Ada Lovelace's birthday",
-          links: [{ kind: 'contact', target_id: contactAda.id }],
-          follow: {
-            kind: 'birthday',
-            contact_id: contactAda.id,
-            show_days_before: 7,
-          },
-        },
-      }),
-    );
+    const birthdayOutcome = await executeCrossAppNewTask({
+      apiClient: session.apiClient,
+      queueEngine: null,
+      stagingStore: null,
+      isOffline: false,
+      queryClient,
+      target: {
+        kind: 'contact',
+        id: adaBday.contact_id,
+        title: adaBday.summary,
+        isBirthday: true,
+        dueDate: adaBday.date,
+      },
+      timezone: 'UTC',
+    });
+    assert.equal(birthdayOutcome.status, 'sent');
+    const birthdayFollowTask = birthdayOutcome.data;
     assert.equal(birthdayFollowTask.follow?.kind, 'birthday');
     assert.equal(birthdayFollowTask.follow?.show_days_before, 7);
 
-    // GET /api/v1/tasks/linked?kind=contact returns BOTH waitingTask and birthdayFollowTask
-    const contactLinked = requireData(
-      await session.apiClient.GET('/api/v1/tasks/linked', {
-        params: { query: { kind: 'contact', target_id: contactAda.id } },
-      }),
+    const contactTasks = await fetchLinkedTasks(session.apiClient, 'contact', contactAda.id);
+    const partitioned = partitionLinkedTasks(contactTasks, 'contact', contactAda.id);
+    assert.ok(
+      partitioned.waitingTasks.some((task) => task.id === waitingTask.id),
+      'partitionLinkedTasks must place Waiting On task into waitingTasks',
     );
-    const contactTaskIds = new Set((contactLinked.items ?? []).map((item) => item.id));
-    assert.ok(contactTaskIds.has(waitingTask.id), 'Waiting-on task must appear for Contact');
-    assert.ok(contactTaskIds.has(birthdayFollowTask.id), 'Birthday-linked task must appear for Contact');
+    assert.ok(
+      partitioned.linkedTasks.some((task) => task.id === birthdayFollowTask.id),
+      'partitionLinkedTasks must place birthday-linked task into linkedTasks',
+    );
   });
 
-  it('verifies Add to Tasks (New + Add to existing + Undo + linked query) and Add to calendar (calendar-suggestion + private linked_email_id) from a live Email', async (t) => {
+  it('drives real mobile Email cross-App helpers (Add to calendar with live suggestion + Add to Tasks online & offline queue replay + Undo) against live outpost + fakemail', async (t) => {
     const server = await startTestOutpostServer({ signal: t.signal });
     const fakeMail = await startTestFakeMailServer({ signal: t.signal });
+    const device = await createTempMobileStorageRoots();
+    const queryClient = new QueryClient();
     t.after(async () => {
+      queryClient.clear();
+      await device.cleanup();
       await fakeMail.stop();
       await server.stop();
     });
@@ -463,7 +546,7 @@ describe('Wave 2 live Cross-App integration against real outpost binary (#1126)'
       }),
     );
 
-    // Deliver a real email into fake IMAP and wait event-driven via live Mail SSE
+    // Deliver a real email with an explicit date, time, labeled location, and meeting URL
     await fakeMail.deliverMessage({
       from: 'dana@partner.example',
       to: [fakeMail.username],
@@ -490,34 +573,30 @@ describe('Wave 2 live Cross-App integration against real outpost binary (#1126)'
     );
 
     // -----------------------------------------------------------------------
-    // 1. Add to calendar from Email (suggestion + private linked_email_id)
+    // 1. Real mobile Add to calendar helper (prepareMailAddToCalendarSeed + createCalendarEventFromMailSeed)
     // -----------------------------------------------------------------------
-    const suggestionRes = await session.apiClient.GET(
-      '/api/v1/mail/messages/{id}/calendar-suggestion',
-      {
-        params: {
-          path: { id: syncedMsg.id },
-          query: { timezone: 'UTC' },
-        },
-      },
-    );
-    assert.equal(suggestionRes.response.status, 200);
+    const calendarSeed = await prepareMailAddToCalendarSeed({
+      apiClient: session.apiClient,
+      isOffline: false,
+      messageId: syncedMsg.id,
+      subject: syncedMsg.subject,
+      senderName: syncedMsg.from?.name,
+      senderAddress: syncedMsg.from?.address,
+      timezone: 'UTC',
+    });
+    assert.equal(calendarSeed.summary, 'Q4 Board Meeting');
+    assert.equal(calendarSeed.linkedEmail?.messageId, syncedMsg.id);
+    assert.equal(calendarSeed.inferred, true, 'Live server must infer calendar fields from email');
+    assert.equal(calendarSeed.date, '2027-09-20');
+    assert.equal(calendarSeed.startTime, '14:00');
+    assert.equal(calendarSeed.location, 'Conference Room B');
+    assert.equal(calendarSeed.url, 'https://meet.example.test/q4-board');
 
-    const calEventFromEmail = requireData(
-      await session.apiClient.POST('/api/v1/calendar/events', {
-        params: { header: { 'Idempotency-Key': newIdempotencyKey() } },
-        body: {
-          calendar_id: calendar.id,
-          summary: syncedMsg.subject || '(No subject)',
-          start: suggestionRes.data?.start || '2027-09-20T14:00:00',
-          end: suggestionRes.data?.end || '2027-09-20T15:00:00',
-          timezone: suggestionRes.data?.timezone || 'UTC',
-          ...(suggestionRes.data?.location ? { location: suggestionRes.data.location } : {}),
-          ...(suggestionRes.data?.url ? { url: suggestionRes.data.url } : {}),
-          linked_email_id: syncedMsg.id,
-        },
-      }),
-    );
+    const calEventFromEmail = await createCalendarEventFromMailSeed({
+      apiClient: session.apiClient,
+      calendarId: calendar.id,
+      seed: calendarSeed,
+    });
 
     const fetchedCalEvent = requireData(
       await session.apiClient.GET('/api/v1/calendar/events/{id}', {
@@ -525,6 +604,8 @@ describe('Wave 2 live Cross-App integration against real outpost binary (#1126)'
       }),
     );
     assert.equal(fetchedCalEvent.linked_email?.message_id, syncedMsg.id);
+    assert.equal(fetchedCalEvent.location, 'Conference Room B');
+    assert.equal(fetchedCalEvent.url, 'https://meet.example.test/q4-board');
     assert.equal(
       fetchedCalEvent.description ?? '',
       '',
@@ -532,24 +613,22 @@ describe('Wave 2 live Cross-App integration against real outpost binary (#1126)'
     );
 
     // -----------------------------------------------------------------------
-    // 2. Add to Tasks from Email: New task + Add to existing task + Undo
+    // 2. Real mobile Add to Tasks helpers (Online New + Online Link + Undo)
     // -----------------------------------------------------------------------
-    const newTaskFromEmail = requireData(
-      await session.apiClient.POST('/api/v1/tasks', {
-        params: {
-          query: { timezone: 'UTC' },
-          header: { 'Idempotency-Key': newIdempotencyKey() },
-        },
-        body: {
-          title: syncedMsg.subject || '(No subject)',
-          links: [{ kind: 'email', target_id: syncedMsg.id }],
-        },
-      }),
-    );
+    const newTaskOutcome = await executeCrossAppNewTask({
+      apiClient: session.apiClient,
+      queueEngine: null,
+      stagingStore: null,
+      isOffline: false,
+      queryClient,
+      target: { kind: 'email', id: syncedMsg.id, title: syncedMsg.subject || '(No subject)' },
+      timezone: 'UTC',
+    });
+    assert.equal(newTaskOutcome.status, 'sent');
+    const newTaskFromEmail = newTaskOutcome.data;
     assert.equal(newTaskFromEmail.links?.[0]?.kind, 'email');
     assert.equal(newTaskFromEmail.links?.[0]?.target_id, syncedMsg.id);
 
-    // Create a second existing unlinked task, then link it to the email ("Add to a task…")
     const existingTask = requireData(
       await session.apiClient.POST('/api/v1/tasks', {
         params: {
@@ -560,51 +639,116 @@ describe('Wave 2 live Cross-App integration against real outpost binary (#1126)'
       }),
     );
 
-    const linkedExisting = requireData(
-      await session.apiClient.PATCH('/api/v1/tasks/{id}', {
-        params: {
-          path: { id: existingTask.id },
-          query: { timezone: 'UTC' },
-          header: { 'If-Match': existingTask.etag },
-        },
-        body: {
-          links: [{ kind: 'email', target_id: syncedMsg.id }],
-        },
-      }),
-    );
-    assert.equal(linkedExisting.links?.length, 1);
+    const linkOutcome = await executeAddToTaskLink({
+      apiClient: session.apiClient,
+      queueEngine: null,
+      stagingStore: null,
+      isOffline: false,
+      queryClient,
+      task: existingTask,
+      link: { kind: 'email', target_id: syncedMsg.id },
+      linkTitle: syncedMsg.subject || '(No subject)',
+      timezone: 'UTC',
+    });
+    assert.equal(linkOutcome.status, 'sent');
+    assert.equal(linkOutcome.alreadyPresent, false);
 
-    const linkedBeforeUndo = requireData(
-      await session.apiClient.GET('/api/v1/tasks/linked', {
-        params: { query: { kind: 'email', target_id: syncedMsg.id } },
-      }),
+    const linkedBeforeUndo = await fetchMultiLinkedTasks(
+      session.apiClient,
+      'email',
+      [syncedMsg.id],
+      undefined,
+      syncedMsg.id,
     );
-    const linkedIdsBeforeUndo = new Set((linkedBeforeUndo.items ?? []).map((item) => item.id));
-    assert.equal(linkedIdsBeforeUndo.size, 2);
-    assert.ok(linkedIdsBeforeUndo.has(newTaskFromEmail.id));
-    assert.ok(linkedIdsBeforeUndo.has(existingTask.id));
+    assert.equal(linkedBeforeUndo.length, 2);
 
-    // Undo removing the email link from existingTask
-    const undoneExisting = requireData(
-      await session.apiClient.PATCH('/api/v1/tasks/{id}', {
-        params: {
-          path: { id: linkedExisting.id },
-          query: { timezone: 'UTC' },
-          header: { 'If-Match': linkedExisting.etag },
-        },
-        body: { links: [] },
-      }),
-    );
-    assert.equal(undoneExisting.links?.length ?? 0, 0);
+    const undoOutcome = await executeUndoAddToTaskLink({
+      apiClient: session.apiClient,
+      queueEngine: null,
+      stagingStore: null,
+      isOffline: false,
+      queryClient,
+      task: linkOutcome.task,
+      link: linkOutcome.addedLink,
+      timezone: 'UTC',
+    });
+    assert.equal(undoOutcome.status, 'sent');
 
-    const linkedAfterUndo = requireData(
-      await session.apiClient.GET('/api/v1/tasks/linked', {
-        params: { query: { kind: 'email', target_id: syncedMsg.id } },
-      }),
-    );
+    const linkedAfterUndo = await fetchLinkedTasks(session.apiClient, 'email', syncedMsg.id);
     assert.deepEqual(
-      (linkedAfterUndo.items ?? []).map((item) => item.id),
+      linkedAfterUndo.map((item) => item.id),
       [newTaskFromEmail.id],
+    );
+
+    // -----------------------------------------------------------------------
+    // 3. Offline queue + real replay against live outpost via PendingChangesEngine (#1117)
+    // -----------------------------------------------------------------------
+    const storage = await openMobileStorage({
+      roots: device.roots,
+      scope: { instanceUrl: server.baseUrl, userId: session.userId },
+      driver: createNodeSqliteDriver(),
+      filesystem: createNodeStorageFilesystem(),
+    });
+    t.after(() => storage.close());
+
+    const stagingStore = createDurableWave2StagingStore({ durableStore: storage.durable });
+    const registry = createPendingChangesRegistry();
+    registerTaskReplayRules(registry, { stagingStore, durableStore: storage.durable });
+
+    const engine = createPendingChangesEngine({
+      instanceUrl: server.baseUrl,
+      durableStore: storage.durable,
+      cacheStore: storage.cache,
+      registry,
+      authSession: createSignedInAuthSession(server.baseUrl, session),
+    });
+    t.after(() => engine.stop());
+
+    // Queue BOTH an offline New task AND an offline Add-to-a-task link while offline
+    const offlineNew = await executeCrossAppNewTask({
+      apiClient: session.apiClient,
+      queueEngine: engine,
+      stagingStore,
+      isOffline: true,
+      queryClient,
+      target: { kind: 'email', id: syncedMsg.id, title: 'Offline follow-up on board meeting' },
+      timezone: 'UTC',
+    });
+    assert.equal(offlineNew.status, 'queued');
+
+    const refreshedExisting = requireData(
+      await session.apiClient.GET('/api/v1/tasks/{id}', {
+        params: { path: { id: existingTask.id }, query: { timezone: 'UTC' } },
+      }),
+    );
+    const offlineLink = await executeAddToTaskLink({
+      apiClient: session.apiClient,
+      queueEngine: engine,
+      stagingStore,
+      isOffline: true,
+      queryClient,
+      task: refreshedExisting,
+      link: { kind: 'email', target_id: syncedMsg.id },
+      linkTitle: syncedMsg.subject || '(No subject)',
+      timezone: 'UTC',
+    });
+    assert.equal(offlineLink.status, 'queued');
+
+    // Replay queued changes live against the real outpost server!
+    await engine.start();
+    await engine.flush();
+    const remaining = await storage.durable.listPendingChanges();
+    assert.equal(remaining.length, 0, 'All offline cross-App queue items must replay cleanly');
+
+    const linkedAfterReplay = await fetchLinkedTasks(session.apiClient, 'email', syncedMsg.id);
+    assert.equal(linkedAfterReplay.length, 3);
+    assert.ok(
+      linkedAfterReplay.some((item) => item.title === 'Offline follow-up on board meeting'),
+      'Offline-created email task must exist on live server after replay',
+    );
+    assert.ok(
+      linkedAfterReplay.some((item) => item.id === existingTask.id),
+      'Offline-linked existing task must be linked on live server after replay',
     );
   });
 });

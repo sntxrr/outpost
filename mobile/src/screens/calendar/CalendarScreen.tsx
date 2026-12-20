@@ -36,6 +36,7 @@ import {
   View,
   type GestureResponderEvent,
   type LayoutChangeEvent,
+  type ModalProps,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
@@ -186,6 +187,14 @@ const SWIPE_COMMIT_VELOCITY = 0.45;
 const SWIPE_HORIZONTAL_RATIO = 1.5;
 const TABLET_CALENDAR_MIN_WIDTH = 768;
 const UNDO_TOAST_AUTO_DISMISS_MS = 6_000;
+
+const MODAL_SUPPORTED_ORIENTATIONS: NonNullable<ModalProps['supportedOrientations']> = [
+  'portrait',
+  'portrait-upside-down',
+  'landscape',
+  'landscape-left',
+  'landscape-right',
+];
 
 const EMPTY_CALENDARS: readonly CalendarResource[] = [];
 const EMPTY_SYNC_CONNECTIONS: readonly CalendarSyncConnection[] = [];
@@ -625,6 +634,9 @@ function CalendarScreenInner({
   const [inTrash, setInTrash] = useState(false);
   const [selectedItemKey, setSelectedItemKey] = useState<string | null>(null);
   const [phoneDetailEvent, setPhoneDetailEvent] = useState<ProjectedEventItem | null>(null);
+  const [phoneDetailBirthday, setPhoneDetailBirthday] = useState<ProjectedBirthdayItem | null>(
+    null,
+  );
   const [pendingFocusEvent, setPendingFocusEvent] = useState<{
     readonly eventId: string;
     readonly recurrenceId: string | null;
@@ -1127,6 +1139,7 @@ function CalendarScreenInner({
       if (isTabletCalendar) {
         setSelectedItemKey(item.key);
       } else {
+        setPhoneDetailBirthday(null);
         setPhoneDetailEvent(item);
       }
       onSelectEvent?.(item);
@@ -1186,6 +1199,9 @@ function CalendarScreenInner({
     (item: ProjectedBirthdayItem) => {
       if (isTabletCalendar) {
         setSelectedItemKey(item.key);
+      } else {
+        setPhoneDetailEvent(null);
+        setPhoneDetailBirthday(item);
       }
       onSelectBirthday?.(item);
     },
@@ -2703,7 +2719,26 @@ function CalendarScreenInner({
               closeButtonTestID="calendar-detail-panel-close"
             />
           )
-        : <CalendarDetailPanelFrame {...detailPanelContext} />
+        : detailPanelContext.item.kind === 'birthday'
+          ? (
+              <CalendarEventDetailPane
+                birthday={detailPanelContext.item}
+                calendars={effectiveCalendars}
+                dualTimeZone={dualTimeZone}
+                dateTimePrefs={dateTimePrefs}
+                apiClient={apiClient}
+                queueEngine={explicitQueueEngine}
+                wave2StagingStore={explicitStagingStore}
+                capabilities={explicitCapabilities}
+                isOffline={isOffline}
+                instanceUrl={instanceUrl}
+                openWebBrowser={openWebBrowser}
+                presentation="panel"
+                onClose={detailPanelContext.onClose}
+                closeButtonTestID="calendar-detail-panel-close"
+              />
+            )
+          : <CalendarDetailPanelFrame {...detailPanelContext} />
     : null;
 
   const isInsetSeparateDetail = showTabletDetailPanel && effectiveSurface === 'inset';
@@ -3058,11 +3093,15 @@ function CalendarScreenInner({
         </View>
       </AppDrawer>
 
-      {/* Phone full-screen Event Detail modal (#1120) */}
+      {/* Phone full-screen Event / Birthday Detail modal (#1120 + #1126) */}
       <Modal
-        visible={Boolean(phoneDetailEvent && !isTabletCalendar)}
-        animationType="slide"
-        onRequestClose={() => setPhoneDetailEvent(null)}
+        visible={Boolean((phoneDetailEvent || phoneDetailBirthday) && !isTabletCalendar)}
+        animationType="fade"
+        supportedOrientations={MODAL_SUPPORTED_ORIENTATIONS}
+        onRequestClose={() => {
+          setPhoneDetailEvent(null);
+          setPhoneDetailBirthday(null);
+        }}
       >
         {phoneDetailEvent ? (
           <View
@@ -3086,6 +3125,28 @@ function CalendarScreenInner({
               onEdit={handleOpenEditEvent}
               onDeleted={handleEventDeleted}
               onClose={() => setPhoneDetailEvent(null)}
+              closeButtonTestID="calendar-event-detail-modal-close"
+            />
+          </View>
+        ) : phoneDetailBirthday ? (
+          <View
+            testID="calendar-birthday-detail-modal"
+            style={[styles.root, { backgroundColor: colors.bgCanvas }]}
+          >
+            <CalendarEventDetailPane
+              birthday={phoneDetailBirthday}
+              calendars={effectiveCalendars}
+              dualTimeZone={dualTimeZone}
+              dateTimePrefs={dateTimePrefs}
+              apiClient={apiClient}
+              queueEngine={explicitQueueEngine}
+              wave2StagingStore={explicitStagingStore}
+              capabilities={explicitCapabilities}
+              isOffline={isOffline}
+              instanceUrl={instanceUrl}
+              openWebBrowser={openWebBrowser}
+              presentation="sheet"
+              onClose={() => setPhoneDetailBirthday(null)}
               closeButtonTestID="calendar-event-detail-modal-close"
             />
           </View>

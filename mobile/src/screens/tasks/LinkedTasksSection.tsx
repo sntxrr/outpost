@@ -1,7 +1,7 @@
 import type { OutpostApiClient } from '@outpost/api-client';
 import { useQueryClient } from '@tanstack/react-query';
 import { Check, Hourglass, ListTodo, Repeat } from 'lucide-react-native';
-import React, { memo, useCallback, useMemo, useRef, useState } from 'react';
+import React, { Suspense, memo, useCallback, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Modal,
@@ -33,7 +33,6 @@ import {
   useTheme,
 } from '@/theme';
 
-import { TaskDetailPane } from './TaskDetailPane';
 import {
   executeTaskComplete,
   executeTaskUncomplete,
@@ -58,6 +57,17 @@ const MODAL_SUPPORTED_ORIENTATIONS: NonNullable<ModalProps['supportedOrientation
   'landscape-right',
 ];
 
+const LazyTaskDetailPane = React.lazy(async () => {
+  try {
+    const mod = await import('./TaskDetailPane');
+    return { default: mod.TaskDetailPane };
+  } catch {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const mod = require('./TaskDetailPane') as typeof import('./TaskDetailPane');
+    return { default: mod.TaskDetailPane };
+  }
+});
+
 export interface LinkedTaskNotice {
   readonly message: string;
   readonly detail?: string;
@@ -69,6 +79,8 @@ export interface LinkedTasksSectionProps {
   readonly targetId?: string | null;
   /** Optional list of target IDs (e.g. all message IDs in an Email thread). */
   readonly targetIds?: readonly string[];
+  /** Primary/newest target ID guaranteed to be queried even in 16+ item threads. */
+  readonly primaryTargetId?: string | null;
   /** Display name used for the `"Waiting on <Name>"` heading on Contacts. */
   readonly contactName?: string;
   readonly heading?: string;
@@ -257,6 +269,7 @@ export const LinkedTasksSection = memo(function LinkedTasksSection({
   kind,
   targetId,
   targetIds,
+  primaryTargetId,
   contactName,
   heading = 'Linked tasks',
   headerAction,
@@ -313,6 +326,7 @@ export const LinkedTasksSection = memo(function LinkedTasksSection({
     kind,
     targetId,
     targetIds,
+    primaryTargetId,
     enabled: !isOffline,
   });
 
@@ -614,24 +628,32 @@ export const LinkedTasksSection = memo(function LinkedTasksSection({
                 },
               ]}
             >
-              <TaskDetailPane
-                task={activeSheetTask}
-                stages={effectiveStages}
-                today={today}
-                timezone={timezone}
-                dateTimePrefs={dateTimePrefs}
-                presentation="sheet"
-                apiClient={apiClient}
-                cacheStore={cacheStore}
-                queueEngine={queueEngine}
-                stagingStore={stagingStore}
-                isOffline={isOffline}
-                onRegisterFlush={(fn) => {
-                  flushDetailRef.current = fn;
-                }}
-                onClose={handleCloseSheet}
-                onTaskDeleted={handleCloseSheet}
-              />
+              <Suspense
+                fallback={
+                  <View style={styles.loadingRow}>
+                    <ActivityIndicator size="small" color={colors.accent} />
+                  </View>
+                }
+              >
+                <LazyTaskDetailPane
+                  task={activeSheetTask}
+                  stages={effectiveStages}
+                  today={today}
+                  timezone={timezone}
+                  dateTimePrefs={dateTimePrefs}
+                  presentation="sheet"
+                  apiClient={apiClient}
+                  cacheStore={cacheStore}
+                  queueEngine={queueEngine}
+                  stagingStore={stagingStore}
+                  isOffline={isOffline}
+                  onRegisterFlush={(fn) => {
+                    flushDetailRef.current = fn;
+                  }}
+                  onClose={handleCloseSheet}
+                  onTaskDeleted={handleCloseSheet}
+                />
+              </Suspense>
             </View>
           ) : (
             <View
@@ -658,24 +680,32 @@ export const LinkedTasksSection = memo(function LinkedTasksSection({
                     : undefined,
                 ]}
               >
-                <TaskDetailPane
-                  task={activeSheetTask}
-                  stages={effectiveStages}
-                  today={today}
-                  timezone={timezone}
-                  dateTimePrefs={dateTimePrefs}
-                  presentation="overlay"
-                  apiClient={apiClient}
-                  cacheStore={cacheStore}
-                  queueEngine={queueEngine}
-                  stagingStore={stagingStore}
-                  isOffline={isOffline}
-                  onRegisterFlush={(fn) => {
-                    flushDetailRef.current = fn;
-                  }}
-                  onClose={handleCloseSheet}
-                  onTaskDeleted={handleCloseSheet}
-                />
+                <Suspense
+                  fallback={
+                    <View style={styles.loadingRow}>
+                      <ActivityIndicator size="small" color={colors.accent} />
+                    </View>
+                  }
+                >
+                  <LazyTaskDetailPane
+                    task={activeSheetTask}
+                    stages={effectiveStages}
+                    today={today}
+                    timezone={timezone}
+                    dateTimePrefs={dateTimePrefs}
+                    presentation="overlay"
+                    apiClient={apiClient}
+                    cacheStore={cacheStore}
+                    queueEngine={queueEngine}
+                    stagingStore={stagingStore}
+                    isOffline={isOffline}
+                    onRegisterFlush={(fn) => {
+                      flushDetailRef.current = fn;
+                    }}
+                    onClose={handleCloseSheet}
+                    onTaskDeleted={handleCloseSheet}
+                  />
+                </Suspense>
               </View>
             </View>
           )

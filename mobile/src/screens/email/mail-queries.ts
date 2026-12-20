@@ -202,7 +202,6 @@ export const MAIL_QUERY_KEYS = {
   messageHtml: (messageId: string, loadRemote: boolean) =>
     ['mail', 'message-html', messageId, loadRemote ? 'remote' : 'blocked'] as const,
   invitation: (messageId: string) => ['mail', 'invitation', messageId] as const,
-  linkedTasks: (key: string) => ['mail', 'linked-tasks', key] as const,
   folderSuggestions: (key: string) => ['mail', 'folder-suggestions', key] as const,
   list: (
     selectionKey: string,

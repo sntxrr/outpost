@@ -41,7 +41,8 @@ import {
   type OverlayDetailRenderProps,
   type OverlayTargetResolution,
 } from '@/navigation';
-import { AddToTasksSheet, LinkedTasksSection } from '@/screens/tasks';
+import { AddToTasksSheet } from '@/screens/tasks/AddToTasksSheet';
+import { LinkedTasksSection } from '@/screens/tasks/LinkedTasksSection';
 import type { CacheStore } from '@/storage';
 import {
   resolveScopedCacheTargetFile,
