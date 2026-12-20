@@ -15,7 +15,7 @@ import {
   Star,
   Trash2,
 } from 'lucide-react-native';
-import React, { memo, useCallback, useMemo, useState } from 'react';
+import React, { memo, useCallback, useMemo } from 'react';
 import {
   Pressable,
   StyleSheet,
@@ -23,8 +23,8 @@ import {
   View,
 } from 'react-native';
 
-import { AuthorizedImage } from '@/core';
 import {
+  PersonAvatar,
   SurfaceRow,
   SwipeableRow,
   SWIPE_DEFAULT_ACTION_WIDTH,
@@ -145,8 +145,6 @@ export const EmailRow = memo(function EmailRow({
 }: EmailRowProps) {
   const { theme } = useTheme();
   const { colors, radii, spacing, surfaceMetrics, typography } = theme;
-
-  const [imageFailedUrl, setImageFailedUrl] = useState<string | null>(null);
 
   const leftPrimary = useMemo(
     () => resolveConfiguredSwipeAction(swipeLeftConfig, item, folderRole),
@@ -292,10 +290,10 @@ export const EmailRow = memo(function EmailRow({
       );
     }
 
-    const canRenderImage =
-      (avatar.kind === 'contact' || avatar.kind === 'bimi') &&
-      Boolean(avatar.url) &&
-      imageFailedUrl !== avatar.url;
+    const avatarSize = isCompact ? 30 : 36;
+    const photoUrl =
+      avatar.kind === 'contact' || avatar.kind === 'bimi' ? avatar.url : null;
+    const photoSource = avatar.kind === 'bimi' ? 'bimi' : 'contact';
 
     return (
       <Pressable
@@ -307,59 +305,23 @@ export const EmailRow = memo(function EmailRow({
         accessibilityRole="checkbox"
         accessibilityLabel={`Select ${senderLabel}`}
         accessibilityState={{ checked: false }}
-        style={[
-          styles.avatarBase,
-          isCompact ? styles.avatarCompact : styles.avatarComfortable,
-          avatar.kind === 'initials'
-            ? {
-                backgroundColor: avatar.backgroundColor,
-                borderColor: colors.borderHairline,
-              }
-            : {
-                backgroundColor: colors.bgSubtle,
-                borderColor: colors.borderHairline,
-              },
-        ]}
+        style={styles.avatarPress}
       >
-        {canRenderImage && (avatar.kind === 'contact' || avatar.kind === 'bimi') ? (
-          <AuthorizedImage
-            testID={`email-avatar-image-${item.id}`}
-            uri={avatar.url}
-            accessibilityLabel={
-              avatar.kind === 'bimi'
-                ? `Verified BIMI logo for ${senderLabel}`
-                : `Contact photo for ${senderLabel}`
-            }
-            style={styles.avatarImage}
-            onError={() => setImageFailedUrl(avatar.url)}
-            fallback={
-              <Text
-                testID={`email-avatar-initials-${item.id}`}
-                style={[
-                  typography.caption,
-                  styles.avatarInitials,
-                  { color: colors.textPrimary },
-                ]}
-              >
-                {senderLabel.slice(0, 1).toUpperCase()}
-              </Text>
-            }
-          />
-        ) : (
-          <Text
-            testID={`email-avatar-initials-${item.id}`}
-            style={[
-              typography.caption,
-              styles.avatarInitials,
-              {
-                color:
-                  avatar.kind === 'initials' ? avatar.textColor : colors.textPrimary,
-              },
-            ]}
-          >
-            {avatar.kind === 'initials' ? avatar.initials : senderLabel.slice(0, 1).toUpperCase()}
-          </Text>
-        )}
+        <PersonAvatar
+          name={item.from?.name || senderLabel}
+          email={item.from?.address}
+          initials={avatar.kind === 'initials' ? avatar.initials : undefined}
+          photoUrl={photoUrl}
+          photoSource={photoSource}
+          size={avatarSize}
+          imageTestID={`email-avatar-image-${item.id}`}
+          initialsTestID={`email-avatar-initials-${item.id}`}
+          accessibilityLabel={
+            avatar.kind === 'bimi'
+              ? `Verified BIMI logo for ${senderLabel}`
+              : `Contact photo for ${senderLabel}`
+          }
+        />
       </Pressable>
     );
   };
@@ -611,6 +573,10 @@ const styles = StyleSheet.create({
     alignItems: 'flex-start',
     gap: 10,
   },
+  avatarPress: {
+    flexShrink: 0,
+    marginTop: 2,
+  },
   avatarBase: {
     borderWidth: 1,
     alignItems: 'center',
@@ -628,14 +594,6 @@ const styles = StyleSheet.create({
     width: 36,
     height: 36,
     borderRadius: 18,
-  },
-  avatarImage: {
-    width: '100%',
-    height: '100%',
-  },
-  avatarInitials: {
-    fontWeight: '600',
-    letterSpacing: 0.2,
   },
   checkboxBox: {
     width: 22,

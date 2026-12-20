@@ -159,6 +159,43 @@ export const DURABLE_MIGRATIONS: readonly DurableMigration[] = [
         ON mail_staged_attachments (pending_change_id);
     `,
   },
+  {
+    version: 4,
+    name: '0004_wave2_calendar_tasks_pending',
+    sql: `
+      CREATE TABLE IF NOT EXISTS wave2_pending_entity_links (
+        entity_type TEXT NOT NULL CHECK (entity_type IN ('calendar_event', 'task')),
+        local_id TEXT NOT NULL,
+        server_id TEXT,
+        etag TEXT,
+        etag_trusted INTEGER NOT NULL DEFAULT 0 CHECK (etag_trusted IN (0, 1)),
+        create_dispatched INTEGER NOT NULL DEFAULT 0 CHECK (create_dispatched IN (0, 1)),
+        create_idempotency_key TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (entity_type, local_id)
+      );
+
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_wave2_pending_entity_links_server_id
+        ON wave2_pending_entity_links (entity_type, server_id)
+        WHERE server_id IS NOT NULL;
+
+      CREATE TABLE IF NOT EXISTS task_description_conflicts (
+        task_id TEXT PRIMARY KEY,
+        pending_change_id TEXT NOT NULL UNIQUE,
+        base_etag TEXT,
+        server_etag TEXT,
+        local_description TEXT NOT NULL,
+        server_description TEXT NOT NULL,
+        base_description TEXT,
+        detected_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_task_description_conflicts_detected
+        ON task_description_conflicts (detected_at DESC, task_id ASC);
+    `,
+  },
 ] as const;
 
 export const CURRENT_DURABLE_SCHEMA_VERSION =
