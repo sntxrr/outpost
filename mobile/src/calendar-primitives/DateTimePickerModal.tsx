@@ -1,15 +1,14 @@
 import * as Haptics from 'expo-haptics';
-import { Check, ChevronLeft, ChevronRight, X } from 'lucide-react-native';
+import { Check, ChevronLeft, ChevronRight } from 'lucide-react-native';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Modal,
   Pressable,
-  ScrollView,
   StyleSheet,
   Text,
   View,
 } from 'react-native';
 
+import { SwipeDismissSheet, SwipeDismissSheetScrollView } from '../surfaces/SwipeDismissSheet';
 import { useTheme } from '../theme';
 import type { CalendarTimeFormat, CalendarWeekStart } from './types';
 import {
@@ -112,145 +111,125 @@ export function CalendarDatePickerModal({
   if (!visible) return null;
 
   return (
-    <Modal visible={visible} transparent animationType="fade" onRequestClose={onClose}>
-      <View testID={testID} style={styles.backdropWrap}>
+    <SwipeDismissSheet
+      visible={visible}
+      onDismiss={onClose}
+      tabletMaxWidth={380}
+      backdropAccessibilityLabel={`Close ${title}`}
+      testID={testID}
+    >
+      <View style={[styles.header, { borderBottomColor: colors.borderHairline }]}>
+        <Text accessibilityRole="header" style={[typography.heading, { color: colors.textPrimary }]}>
+          {title}
+        </Text>
+        <View style={styles.headerRight}>
+          <Pressable
+            testID={`${testID}-today`}
+            onPress={() => handlePickDay(todayKey)}
+            accessibilityRole="button"
+            accessibilityLabel="Select today"
+            style={[
+              styles.todayChip,
+              {
+                backgroundColor: colors.bgSubtle,
+                borderColor: colors.borderHairline,
+                borderRadius: radii.pill,
+              },
+            ]}
+          >
+            <Text style={[typography.caption, { color: colors.accentText, fontWeight: '600' }]}>
+              Today
+            </Text>
+          </Pressable>
+        </View>
+      </View>
+
+      <View style={styles.monthBar}>
         <Pressable
+          testID={`${testID}-prev-month`}
+          onPress={() => handleShiftMonth(-1)}
           accessibilityRole="button"
-          accessibilityLabel={`Close ${title}`}
-          onPress={onClose}
-          style={[styles.backdrop, { backgroundColor: colors.overlayScrim }]}
-        />
-        <View
-          style={[
-            styles.sheet,
-            {
-              backgroundColor: colors.bgElevated,
-              borderColor: colors.borderHairline,
-              borderRadius: radii.lg,
-            },
-          ]}
+          accessibilityLabel="Previous month"
+          style={styles.monthNavBtn}
         >
-          <View style={[styles.header, { borderBottomColor: colors.borderHairline }]}>
-            <Text style={[typography.heading, { color: colors.textPrimary }]}>{title}</Text>
-            <View style={styles.headerRight}>
-              <Pressable
-                testID={`${testID}-today`}
-                onPress={() => handlePickDay(todayKey)}
-                accessibilityRole="button"
-                accessibilityLabel="Select today"
+          <ChevronLeft size={18} color={colors.textPrimary} strokeWidth={2} />
+        </Pressable>
+        <Text
+          testID={`${testID}-month-label`}
+          style={[typography.bodySemibold, { color: colors.textPrimary }]}
+        >
+          {`${MONTH_NAMES[viewMonth - 1]} ${viewYear}`}
+        </Text>
+        <Pressable
+          testID={`${testID}-next-month`}
+          onPress={() => handleShiftMonth(1)}
+          accessibilityRole="button"
+          accessibilityLabel="Next month"
+          style={styles.monthNavBtn}
+        >
+          <ChevronRight size={18} color={colors.textPrimary} strokeWidth={2} />
+        </Pressable>
+      </View>
+
+      <View style={styles.weekdayRow}>
+        {weekdays.map((wd) => (
+          <View key={wd.code} style={styles.weekdayCell}>
+            <Text style={[typography.micro, { color: colors.textMuted, fontWeight: '600' }]}>
+              {wd.short.slice(0, 2)}
+            </Text>
+          </View>
+        ))}
+      </View>
+
+      <View style={styles.daysGrid}>
+        {gridDays.map((dateKey) => {
+          const parts = parseCivilDate(dateKey);
+          if (!parts) return null;
+          const inCurrentMonth = parts.month === viewMonth && parts.year === viewYear;
+          const isSelected = dateKey === value;
+          const isToday = dateKey === todayKey;
+          return (
+            <Pressable
+              key={dateKey}
+              testID={`${testID}-day-${dateKey}`}
+              onPress={() => handlePickDay(dateKey)}
+              accessibilityRole="button"
+              accessibilityLabel={dateKey}
+              accessibilityState={{ selected: isSelected }}
+              style={styles.dayCellWrap}
+            >
+              <View
                 style={[
-                  styles.todayChip,
+                  styles.dayCircle,
                   {
-                    backgroundColor: colors.bgSubtle,
-                    borderColor: colors.borderHairline,
                     borderRadius: radii.pill,
+                    backgroundColor: isSelected ? colors.accent : 'transparent',
+                    borderColor: isToday && !isSelected ? colors.accent : 'transparent',
+                    borderWidth: isToday && !isSelected ? 1.5 : 0,
                   },
                 ]}
               >
-                <Text style={[typography.caption, { color: colors.accentText, fontWeight: '600' }]}>
-                  Today
-                </Text>
-              </Pressable>
-              <Pressable
-                testID={`${testID}-close`}
-                onPress={onClose}
-                accessibilityRole="button"
-                accessibilityLabel={`Close ${title}`}
-                style={styles.closeBtn}
-              >
-                <X size={18} color={colors.textSecondary} strokeWidth={2} />
-              </Pressable>
-            </View>
-          </View>
-
-          <View style={styles.monthBar}>
-            <Pressable
-              testID={`${testID}-prev-month`}
-              onPress={() => handleShiftMonth(-1)}
-              accessibilityRole="button"
-              accessibilityLabel="Previous month"
-              style={styles.monthNavBtn}
-            >
-              <ChevronLeft size={18} color={colors.textPrimary} strokeWidth={2} />
-            </Pressable>
-            <Text
-              testID={`${testID}-month-label`}
-              style={[typography.bodySemibold, { color: colors.textPrimary }]}
-            >
-              {`${MONTH_NAMES[viewMonth - 1]} ${viewYear}`}
-            </Text>
-            <Pressable
-              testID={`${testID}-next-month`}
-              onPress={() => handleShiftMonth(1)}
-              accessibilityRole="button"
-              accessibilityLabel="Next month"
-              style={styles.monthNavBtn}
-            >
-              <ChevronRight size={18} color={colors.textPrimary} strokeWidth={2} />
-            </Pressable>
-          </View>
-
-          <View style={styles.weekdayRow}>
-            {weekdays.map((wd) => (
-              <View key={wd.code} style={styles.weekdayCell}>
-                <Text style={[typography.micro, { color: colors.textMuted, fontWeight: '600' }]}>
-                  {wd.short.slice(0, 2)}
+                <Text
+                  style={[
+                    typography.secondary,
+                    {
+                      color: isSelected
+                        ? '#FFFFFF'
+                        : inCurrentMonth
+                          ? colors.textPrimary
+                          : colors.textMuted,
+                      fontWeight: isSelected || isToday ? '700' : '400',
+                    },
+                  ]}
+                >
+                  {parts.day}
                 </Text>
               </View>
-            ))}
-          </View>
-
-          <View style={styles.daysGrid}>
-            {gridDays.map((dateKey) => {
-              const parts = parseCivilDate(dateKey);
-              if (!parts) return null;
-              const inCurrentMonth = parts.month === viewMonth && parts.year === viewYear;
-              const isSelected = dateKey === value;
-              const isToday = dateKey === todayKey;
-              return (
-                <Pressable
-                  key={dateKey}
-                  testID={`${testID}-day-${dateKey}`}
-                  onPress={() => handlePickDay(dateKey)}
-                  accessibilityRole="button"
-                  accessibilityLabel={dateKey}
-                  accessibilityState={{ selected: isSelected }}
-                  style={styles.dayCellWrap}
-                >
-                  <View
-                    style={[
-                      styles.dayCircle,
-                      {
-                        borderRadius: radii.pill,
-                        backgroundColor: isSelected ? colors.accent : 'transparent',
-                        borderColor: isToday && !isSelected ? colors.accent : 'transparent',
-                        borderWidth: isToday && !isSelected ? 1.5 : 0,
-                      },
-                    ]}
-                  >
-                    <Text
-                      style={[
-                        typography.secondary,
-                        {
-                          color: isSelected
-                            ? '#FFFFFF'
-                            : inCurrentMonth
-                              ? colors.textPrimary
-                              : colors.textMuted,
-                          fontWeight: isSelected || isToday ? '700' : '400',
-                        },
-                      ]}
-                    >
-                      {parts.day}
-                    </Text>
-                  </View>
-                </Pressable>
-              );
-            })}
-          </View>
-        </View>
+            </Pressable>
+          );
+        })}
       </View>
-    </Modal>
+    </SwipeDismissSheet>
   );
 }
 
@@ -278,8 +257,8 @@ export function CalendarTimePickerModal({
   testID = 'calendar-time-picker-modal',
 }: CalendarTimePickerModalProps) {
   const { theme } = useTheme();
-  const { colors, radii, typography } = theme;
-  const scrollRef = useRef<React.ComponentRef<typeof ScrollView>>(null);
+  const { colors, typography } = theme;
+  const scrollRef = useRef<React.ComponentRef<typeof SwipeDismissSheetScrollView>>(null);
 
   const normalizedValue = useMemo(() => {
     const parsed = parseClockTime(value);
@@ -323,102 +302,61 @@ export function CalendarTimePickerModal({
   if (!visible) return null;
 
   return (
-    <Modal visible={visible} transparent animationType="fade" onRequestClose={onClose}>
-      <View testID={testID} style={styles.backdropWrap}>
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel={`Close ${title}`}
-          onPress={onClose}
-          style={[styles.backdrop, { backgroundColor: colors.overlayScrim }]}
-        />
-        <View
-          style={[
-            styles.sheet,
-            {
-              backgroundColor: colors.bgElevated,
-              borderColor: colors.borderHairline,
-              borderRadius: radii.lg,
-            },
-          ]}
-        >
-          <View style={[styles.header, { borderBottomColor: colors.borderHairline }]}>
-            <Text style={[typography.heading, { color: colors.textPrimary }]}>{title}</Text>
-            <Pressable
-              testID={`${testID}-close`}
-              onPress={onClose}
-              accessibilityRole="button"
-              accessibilityLabel={`Close ${title}`}
-              style={styles.closeBtn}
-            >
-              <X size={18} color={colors.textSecondary} strokeWidth={2} />
-            </Pressable>
-          </View>
-
-          <ScrollView ref={scrollRef} style={styles.timeList}>
-            {timeSlots.map((slot) => {
-              const selected = slot === normalizedValue;
-              const label = formatWallTime(combineWallDateTime('2026-01-01', slot), { timeFormat });
-              return (
-                <Pressable
-                  key={slot}
-                  testID={`${testID}-slot-${slot}`}
-                  onPress={() => handlePickTime(slot)}
-                  accessibilityRole="button"
-                  accessibilityLabel={label}
-                  accessibilityState={{ selected }}
-                  style={({ pressed }) => [
-                    styles.timeRow,
-                    {
-                      borderBottomColor: colors.borderHairline,
-                      backgroundColor: selected
-                        ? colors.selectionBg
-                        : pressed
-                          ? colors.bgHover
-                          : 'transparent',
-                    },
-                  ]}
-                >
-                  <Text
-                    style={[
-                      selected ? typography.bodySemibold : typography.body,
-                      { color: selected ? colors.accentText : colors.textPrimary },
-                    ]}
-                  >
-                    {label}
-                  </Text>
-                  {selected ? <Check size={16} color={colors.accentText} strokeWidth={2.2} /> : null}
-                </Pressable>
-              );
-            })}
-          </ScrollView>
-        </View>
+    <SwipeDismissSheet
+      visible={visible}
+      onDismiss={onClose}
+      tabletMaxWidth={380}
+      backdropAccessibilityLabel={`Close ${title}`}
+      testID={testID}
+    >
+      <View style={[styles.header, { borderBottomColor: colors.borderHairline }]}>
+        <Text accessibilityRole="header" style={[typography.heading, { color: colors.textPrimary }]}>
+          {title}
+        </Text>
       </View>
-    </Modal>
+
+      <SwipeDismissSheetScrollView ref={scrollRef} style={styles.timeList}>
+        {timeSlots.map((slot) => {
+          const selected = slot === normalizedValue;
+          const label = formatWallTime(combineWallDateTime('2026-01-01', slot), { timeFormat });
+          return (
+            <Pressable
+              key={slot}
+              testID={`${testID}-slot-${slot}`}
+              onPress={() => handlePickTime(slot)}
+              accessibilityRole="button"
+              accessibilityLabel={label}
+              accessibilityState={{ selected }}
+              style={({ pressed }) => [
+                styles.timeRow,
+                {
+                  borderBottomColor: colors.borderHairline,
+                  backgroundColor: selected
+                    ? colors.selectionBg
+                    : pressed
+                      ? colors.bgHover
+                      : 'transparent',
+                },
+              ]}
+            >
+              <Text
+                style={[
+                  selected ? typography.bodySemibold : typography.body,
+                  { color: selected ? colors.accentText : colors.textPrimary },
+                ]}
+              >
+                {label}
+              </Text>
+              {selected ? <Check size={16} color={colors.accentText} strokeWidth={2.2} /> : null}
+            </Pressable>
+          );
+        })}
+      </SwipeDismissSheetScrollView>
+    </SwipeDismissSheet>
   );
 }
 
 const styles = StyleSheet.create({
-  backdropWrap: {
-    flex: 1,
-    alignItems: 'center',
-    justifyContent: 'center',
-    padding: 20,
-  },
-  backdrop: {
-    position: 'absolute',
-    top: 0,
-    right: 0,
-    bottom: 0,
-    left: 0,
-  },
-  sheet: {
-    width: '100%',
-    maxWidth: 380,
-    maxHeight: '78%',
-    borderWidth: 1,
-    overflow: 'hidden',
-    zIndex: 2,
-  },
   header: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -436,12 +374,6 @@ const styles = StyleSheet.create({
     paddingHorizontal: 10,
     paddingVertical: 5,
     borderWidth: 1,
-  },
-  closeBtn: {
-    minWidth: 34,
-    minHeight: 34,
-    alignItems: 'center',
-    justifyContent: 'center',
   },
   monthBar: {
     flexDirection: 'row',

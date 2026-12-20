@@ -1,18 +1,16 @@
 import type { OutpostApiClient } from '@outpost/api-client';
 import type { QueryClient } from '@tanstack/react-query';
-import { Check, ChevronDown, CircleAlert, X } from 'lucide-react-native';
+import { Check, ChevronDown, CircleAlert } from 'lucide-react-native';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
-  FlatList,
-  Modal,
   Pressable,
   StyleSheet,
   Text,
   View,
 } from 'react-native';
-import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
+import { SwipeDismissSheet, SwipeDismissSheetFlatList } from '../surfaces/SwipeDismissSheet';
 import { chromeMetrics as designChromeMetrics, useTheme } from '../theme';
 import {
   fetchCalendars,
@@ -81,7 +79,6 @@ export function WritableCalendarPicker({
   testID = 'writable-calendar-picker',
 }: WritableCalendarPickerProps) {
   const { theme } = useTheme();
-  const insets = useSafeAreaInsets();
   const { colors, chromeMetrics, radii, typography } = theme;
 
   const [fetchState, setFetchState] = useState<{
@@ -339,110 +336,81 @@ export function WritableCalendarPicker({
         </Pressable>
       )}
 
-      <Modal
+      <SwipeDismissSheet
         visible={modalOpen}
-        transparent
-        animationType="fade"
-        onRequestClose={() => setModalOpen(false)}
+        onDismiss={() => setModalOpen(false)}
+        maxHeightRatio={0.7}
+        backdropAccessibilityLabel="Close calendar picker"
+        testID={`${testID}-modal`}
+        sheetTestID={`${testID}-sheet`}
       >
-        <View style={styles.modalBackdrop}>
-          <Pressable
-            testID={`${testID}-backdrop`}
-            accessibilityRole="button"
-            accessibilityLabel="Close calendar picker"
-            onPress={() => setModalOpen(false)}
-            style={[StyleSheet.absoluteFill, { backgroundColor: colors.overlayScrim }]}
-          />
-
-          <View
-            testID={`${testID}-sheet`}
-            style={[
-              styles.sheet,
-              {
-                backgroundColor: colors.bgElevated,
-                borderColor: colors.borderStrong,
-                borderRadius: radii.md,
-                paddingBottom: Math.max(insets.bottom, 12),
-              },
-            ]}
-          >
-            <View
-              style={[
-                styles.sheetHeader,
-                { borderBottomColor: colors.borderHairline },
-              ]}
-            >
-              <Text style={[typography.heading, { color: colors.textPrimary }]}>
-                Choose calendar
-              </Text>
-              <Pressable
-                testID={`${testID}-close`}
-                accessibilityRole="button"
-                accessibilityLabel="Close"
-                onPress={() => setModalOpen(false)}
-                style={styles.closeButton}
-              >
-                <X size={18} color={colors.textSecondary} />
-              </Pressable>
-            </View>
-
-            <FlatList
-              data={writableLocal}
-              keyExtractor={(item) => item.id}
-              bounces={false}
-              removeClippedSubviews={false}
-              renderItem={({ item, index }) => {
-                const isSelected = item.id === selectedCalendar?.id;
-                const isLast = index === writableLocal.length - 1;
-                return (
-                  <Pressable
-                    testID={`${testID}-option-${item.id}`}
-                    accessibilityRole="radio"
-                    accessibilityLabel={item.name}
-                    accessibilityState={{ selected: isSelected }}
-                    onPress={() => handleSelect(item)}
-                    style={({ pressed }) => [
-                      styles.optionRow,
-                      !isLast && {
-                        borderBottomWidth: chromeMetrics.hairlineWidth,
-                        borderBottomColor: colors.borderHairline,
-                      },
-                      {
-                        backgroundColor: isSelected
-                          ? colors.selectionBg
-                          : pressed
-                            ? colors.bgHover
-                            : 'transparent',
-                      },
-                    ]}
-                  >
-                    <View
-                      testID={`${testID}-option-swatch-${item.id}`}
-                      style={[
-                        styles.swatch,
-                        { backgroundColor: safeSwatchColor(item.color) },
-                      ]}
-                    />
-                    <Text
-                      numberOfLines={1}
-                      style={[
-                        isSelected ? typography.bodySemibold : typography.body,
-                        styles.optionLabel,
-                        { color: isSelected ? colors.accentText : colors.textPrimary },
-                      ]}
-                    >
-                      {item.name}
-                    </Text>
-                    {isSelected ? (
-                      <Check size={16} color={colors.accentText} strokeWidth={2.2} />
-                    ) : null}
-                  </Pressable>
-                );
-              }}
-            />
-          </View>
+        <View
+          style={[
+            styles.sheetHeader,
+            { borderBottomColor: colors.borderHairline },
+          ]}
+        >
+          <Text accessibilityRole="header" style={[typography.heading, { color: colors.textPrimary }]}>
+            Choose calendar
+          </Text>
         </View>
-      </Modal>
+
+        <SwipeDismissSheetFlatList
+          data={writableLocal}
+          keyExtractor={(item) => item.id}
+          bounces={false}
+          removeClippedSubviews={false}
+          style={styles.list}
+          renderItem={({ item, index }) => {
+            const isSelected = item.id === selectedCalendar?.id;
+            const isLast = index === writableLocal.length - 1;
+            return (
+              <Pressable
+                testID={`${testID}-option-${item.id}`}
+                accessibilityRole="radio"
+                accessibilityLabel={item.name}
+                accessibilityState={{ selected: isSelected }}
+                onPress={() => handleSelect(item)}
+                style={({ pressed }) => [
+                  styles.optionRow,
+                  !isLast && {
+                    borderBottomWidth: chromeMetrics.hairlineWidth,
+                    borderBottomColor: colors.borderHairline,
+                  },
+                  {
+                    backgroundColor: isSelected
+                      ? colors.selectionBg
+                      : pressed
+                        ? colors.bgHover
+                        : 'transparent',
+                  },
+                ]}
+              >
+                <View
+                  testID={`${testID}-option-swatch-${item.id}`}
+                  style={[
+                    styles.swatch,
+                    { backgroundColor: safeSwatchColor(item.color) },
+                  ]}
+                />
+                <Text
+                  numberOfLines={1}
+                  style={[
+                    isSelected ? typography.bodySemibold : typography.body,
+                    styles.optionLabel,
+                    { color: isSelected ? colors.accentText : colors.textPrimary },
+                  ]}
+                >
+                  {item.name}
+                </Text>
+                {isSelected ? (
+                  <Check size={16} color={colors.accentText} strokeWidth={2.2} />
+                ) : null}
+              </Pressable>
+            );
+          }}
+        />
+      </SwipeDismissSheet>
     </View>
   );
 }
@@ -497,29 +465,15 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     paddingHorizontal: 8,
   },
-  modalBackdrop: {
-    flex: 1,
-    justifyContent: 'center',
-    paddingHorizontal: 20,
-  },
-  sheet: {
-    borderWidth: 1,
-    maxHeight: '70%',
-    overflow: 'hidden',
-  },
   sheetHeader: {
     minHeight: 48,
     paddingHorizontal: 16,
     borderBottomWidth: 1,
     flexDirection: 'row',
     alignItems: 'center',
-    justifyContent: 'space-between',
   },
-  closeButton: {
-    minWidth: designChromeMetrics.touchTargetMin,
-    minHeight: designChromeMetrics.touchTargetMin,
-    alignItems: 'flex-end',
-    justifyContent: 'center',
+  list: {
+    flexGrow: 0,
   },
   optionRow: {
     minHeight: designChromeMetrics.touchTargetMin,
