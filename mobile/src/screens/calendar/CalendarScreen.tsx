@@ -62,11 +62,14 @@ import {
   AppDrawerTitleTrigger,
   OutpostMark,
   ShellHeaderNewButton,
+  openInAppLink,
   resolveAppDrawerMode,
   useIsShellRouteActive,
+  useOpenInAppTarget,
   useShellHeaderSlot,
   useShellRouteReselect,
   type ShellHeaderSlotConfig,
+  type WorkspaceLinkTarget,
 } from '@/navigation';
 import {
   enqueueCalendarEventPatch,
@@ -622,6 +625,10 @@ function CalendarScreenInner({
   const [inTrash, setInTrash] = useState(false);
   const [selectedItemKey, setSelectedItemKey] = useState<string | null>(null);
   const [phoneDetailEvent, setPhoneDetailEvent] = useState<ProjectedEventItem | null>(null);
+  const [pendingFocusEvent, setPendingFocusEvent] = useState<{
+    readonly eventId: string;
+    readonly recurrenceId: string | null;
+  } | null>(null);
   const [quickCreateOpen, setQuickCreateOpen] = useState(false);
   const [quickCreateSlot, setQuickCreateSlot] = useState<{
     readonly date: string;
@@ -840,6 +847,39 @@ function CalendarScreenInner({
     useCallback(
       (request: CalendarNavigationRequest) => {
         handleJumpDate(request.date, request.view);
+        if (request.eventId) {
+          setPendingFocusEvent({
+            eventId: request.eventId,
+            recurrenceId: request.recurrenceId ?? null,
+          });
+        }
+      },
+      [handleJumpDate],
+    ),
+  );
+
+  // Listen to "Open in Calendar" / "Open Calendar Trash" promotions from OverlayDetailHost.
+  useOpenInAppTarget(
+    'calendar',
+    useCallback(
+      (target: WorkspaceLinkTarget) => {
+        if (target.view === 'trash') {
+          setInTrash(true);
+          setSelectedItemKey(null);
+          setPhoneDetailEvent(null);
+          setPendingFocusEvent(null);
+          return;
+        }
+        setInTrash(false);
+        if (target.date && isValidCivilDate(target.date)) {
+          handleJumpDate(target.date);
+        }
+        if (target.kind === 'calendar-event' && target.id) {
+          setPendingFocusEvent({
+            eventId: target.id,
+            recurrenceId: target.occurrence ?? null,
+          });
+        }
       },
       [handleJumpDate],
     ),
@@ -1057,13 +1097,51 @@ function CalendarScreenInner({
 
   const handleSelectTaskInternal = useCallback(
     (item: ProjectedTaskItem) => {
-      if (isTabletCalendar) {
-        setSelectedItemKey(item.key);
-      }
+      const taskTargetId = item.task.id || item.task.ref;
+      openInAppLink(
+        {
+          kind: 'task',
+          appId: 'tasks',
+          id: taskTargetId,
+          label: item.title,
+          canonicalPath: `/tasks/${encodeURIComponent(taskTargetId)}`,
+        },
+        { label: item.title },
+      );
       onSelectTask?.(item);
     },
-    [isTabletCalendar, onSelectTask],
+    [onSelectTask],
   );
+
+  // Focus an event promoted via "Open in Calendar" or calendar-nav-bus once its occurrence loads.
+  const pendingFocusMatch = useMemo(() => {
+    if (!pendingFocusEvent || inTrash) {
+      return null;
+    }
+    return (
+      projectedItems.find(
+        (item): item is ProjectedEventItem =>
+          item.kind === 'event' &&
+          item.event.id === pendingFocusEvent.eventId &&
+          (!pendingFocusEvent.recurrenceId ||
+            item.event.recurrence_id === pendingFocusEvent.recurrenceId),
+      ) ??
+      projectedItems.find(
+        (item): item is ProjectedEventItem =>
+          item.kind === 'event' && item.event.id === pendingFocusEvent.eventId,
+      ) ??
+      null
+    );
+  }, [inTrash, pendingFocusEvent, projectedItems]);
+
+  if (pendingFocusMatch) {
+    setPendingFocusEvent(null);
+    if (isTabletCalendar) {
+      setSelectedItemKey(pendingFocusMatch.key);
+    } else {
+      setPhoneDetailEvent(pendingFocusMatch);
+    }
+  }
 
   const handleSelectBirthdayInternal = useCallback(
     (item: ProjectedBirthdayItem) => {

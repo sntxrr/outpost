@@ -1,3 +1,5 @@
+import type { components, OutpostApiClient } from '@outpost/api-client';
+import { QueryClientContext } from '@tanstack/react-query';
 import {
   AlertCircle,
   ArrowLeft,
@@ -6,8 +8,18 @@ import {
   WifiOff,
   X,
 } from 'lucide-react-native';
-import React, { useCallback, useEffect } from 'react';
+import React, {
+  Suspense,
+  useCallback,
+  useContext,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import {
+  ActivityIndicator,
   BackHandler,
   Pressable,
   StyleSheet,
@@ -18,37 +30,47 @@ import {
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
+import { useOptionalCoreRuntime, useOptionalMobileRuntime } from '../core';
 import { useResponsiveLayout } from '../layout';
+import type { CacheStore } from '../storage';
 import { shadowTokenToStyle } from '../surfaces';
 import { chromeMetrics as designChromeMetrics, useTheme } from '../theme';
 import { getShellRouteDefinition, type AppId } from './apps';
 import {
+  OFFLINE_UNAVAILABLE_OVERLAY_MESSAGE,
   closeAllOverlayDetails,
   emitOverlayOpenInApp,
   getOverlayDetailRenderer,
+  isBuiltLinkTargetKind,
   openInAppLink,
   popOverlayDetail,
+  registerOverlayDetailRenderer,
+  resolveCalendarEventOverlayTarget,
+  resolveTaskOverlayTarget,
   updateOverlayDetailStatus,
   useOverlayDetailStack,
   useOverlayRendererRegistryVersion,
   type BuiltLinkTargetKind,
+  type OverlayCalendarEventDocument,
   type OverlayDetailEntry,
+  type OverlayDetailRenderProps,
   type OverlayDetailRenderer,
+  type OverlayTaskResource,
   type WorkspaceLinkTarget,
 } from './link-router';
 
 export interface UnbuiltAppLinkChipProps {
-  /** Unbuilt Wave 2/3 App targeted by the link (`tasks`, `calendar`, `notes`, `drive`). */
+  /** Unbuilt Wave 3 App targeted by the link (`notes`, `drive`). */
   readonly appId: AppId;
-  /** Human-readable item label (e.g. task title, event name, note title, file name). */
+  /** Human-readable item label (e.g. note title, file name). */
   readonly label: string;
   readonly style?: StyleProp<ViewStyle>;
   readonly testID?: string;
 }
 
 /**
- * Shared read-only chip helper for links targeting unbuilt Wave 2/3 Apps
- * (Tasks, Calendar events, Notes, Drive files).
+ * Shared read-only chip helper for links targeting unbuilt Wave 3 Apps
+ * (Notes, Drive files).
  *
  * Renders as a plain non-interactive chip (`View`, no `onPress`) so links to
  * future-wave Apps display cleanly without broken taps.
@@ -93,6 +115,63 @@ export function UnbuiltAppLinkChip({
   );
 }
 
+export interface DeletedAppLinkChipProps {
+  readonly appId: AppId;
+  readonly label: string;
+  readonly style?: StyleProp<ViewStyle>;
+  readonly testID?: string;
+}
+
+/**
+ * Greyed non-interactive chip shown for deleted link targets across Workspace Apps.
+ */
+export function DeletedAppLinkChip({
+  appId,
+  label,
+  style,
+  testID,
+}: DeletedAppLinkChipProps) {
+  const { theme } = useTheme();
+  const { colors, radii, spacing, typography } = theme;
+  const appDef = getShellRouteDefinition(appId);
+  const Icon = appDef.icon;
+
+  return (
+    <View
+      testID={testID ?? `deleted-app-link-chip-${appId}`}
+      accessible
+      accessibilityRole="text"
+      accessibilityLabel={`${label} (Deleted)`}
+      style={[
+        styles.unbuiltChip,
+        styles.deletedChip,
+        {
+          backgroundColor: colors.bgSubtle,
+          borderColor: colors.borderHairline,
+          borderRadius: radii.sm,
+          paddingHorizontal: spacing.sm,
+          paddingVertical: spacing.xs,
+        },
+        style,
+      ]}
+    >
+      <Icon size={13} color={colors.textMuted} strokeWidth={1.85} />
+      <Text
+        numberOfLines={1}
+        style={[
+          typography.caption,
+          styles.unbuiltChipLabel,
+          styles.deletedChipLabel,
+          { color: colors.textMuted },
+        ]}
+      >
+        {label}
+      </Text>
+      <Text style={[typography.micro, { color: colors.textMuted }]}>Deleted</Text>
+    </View>
+  );
+}
+
 function getTargetNoun(target: WorkspaceLinkTarget): string {
   switch (target.kind) {
     case 'email-thread':
@@ -112,10 +191,17 @@ function getTargetNoun(target: WorkspaceLinkTarget): string {
   }
 }
 
-function OverlayStatusNotice({ entry }: { readonly entry: OverlayDetailEntry }) {
+function OverlayStatusNotice({
+  entry,
+  onOpenTrash,
+}: {
+  readonly entry: OverlayDetailEntry;
+  readonly onOpenTrash?: (trashApp: 'calendar' | 'tasks') => void;
+}) {
   const { theme } = useTheme();
   const { colors, radii, spacing, typography } = theme;
   const noun = getTargetNoun(entry.target);
+  const appDef = getShellRouteDefinition(entry.target.appId);
 
   if (entry.status === 'ready') {
     return null;
@@ -125,8 +211,9 @@ function OverlayStatusNotice({ entry }: { readonly entry: OverlayDetailEntry }) 
     return (
       <View
         testID="overlay-detail-status-loading"
-        style={[styles.statusStateBox, { padding: spacing.xl }]}
+        style={[styles.statusStateBox, { padding: spacing.xl, gap: spacing.sm }]}
       >
+        <ActivityIndicator size="small" color={colors.accent} />
         <Text style={[typography.secondary, { color: colors.textMuted }]}>
           {entry.statusMessage ?? `Loading ${noun}…`}
         </Text>
@@ -166,10 +253,18 @@ function OverlayStatusNotice({ entry }: { readonly entry: OverlayDetailEntry }) 
 
   const fallbackText =
     entry.status === 'offline'
-      ? `Unavailable offline — connect to load this ${noun}.`
+      ? OFFLINE_UNAVAILABLE_OVERLAY_MESSAGE
       : entry.status === 'trashed'
         ? `This ${noun} is in Trash.`
         : `This ${noun} is no longer available.`;
+
+  const trashApp = entry.status === 'trashed' ? entry.trashView : undefined;
+  const trashButtonLabel =
+    trashApp === 'calendar'
+      ? 'Open Calendar Trash'
+      : trashApp === 'tasks'
+        ? 'Open Tasks Trash'
+        : null;
 
   return (
     <View
@@ -193,6 +288,13 @@ function OverlayStatusNotice({ entry }: { readonly entry: OverlayDetailEntry }) 
       >
         <Icon size={20} color={colors.textMuted} strokeWidth={1.85} />
       </View>
+      {entry.status === 'deleted' ? (
+        <DeletedAppLinkChip
+          testID="overlay-detail-deleted-chip"
+          appId={entry.target.appId}
+          label={entry.target.label ?? appDef.label}
+        />
+      ) : null}
       <Text
         style={[
           typography.body,
@@ -202,8 +304,500 @@ function OverlayStatusNotice({ entry }: { readonly entry: OverlayDetailEntry }) 
       >
         {entry.statusMessage ?? fallbackText}
       </Text>
+      {trashApp && trashButtonLabel && onOpenTrash ? (
+        <Pressable
+          testID="overlay-detail-open-trash-button"
+          onPress={() => onOpenTrash(trashApp)}
+          accessibilityRole="button"
+          accessibilityLabel={trashButtonLabel}
+          style={({ pressed }) => [
+            styles.trashActionButton,
+            {
+              borderRadius: radii.sm,
+              borderColor: colors.borderHairline,
+              backgroundColor: pressed ? colors.bgHover : colors.bgElevated,
+              paddingHorizontal: spacing.md,
+              marginTop: spacing.xs,
+            },
+          ]}
+        >
+          <Trash2 size={15} color={colors.accentText} strokeWidth={1.9} />
+          <Text style={[typography.bodyMedium, { color: colors.accentText }]}>
+            {trashButtonLabel}
+          </Text>
+        </Pressable>
+      ) : null}
     </View>
   );
+}
+
+// ---------------------------------------------------------------------------
+// Lazy Wave 2 overlay renderer registration (Calendar events & Tasks)
+// Zero static imports of CalendarEventDetailPane, TaskDetailPane, or markdown-editor!
+// ---------------------------------------------------------------------------
+
+export interface CalendarEventDetailOverlayComponentProps {
+  readonly eventId?: string | null;
+  readonly recurrenceId?: string | null;
+  readonly eventDocument?: OverlayCalendarEventDocument | null;
+  readonly calendars?: readonly components['schemas']['CalendarResource'][];
+  readonly apiClient?: OutpostApiClient | null;
+  readonly isOffline?: boolean;
+  readonly presentation?: 'panel' | 'sheet' | 'overlay';
+  readonly onDeleted?: (info: { readonly eventId: string; readonly queuedOffline: boolean }) => void;
+  readonly onClose?: () => void;
+}
+
+export interface TaskDetailOverlayComponentProps {
+  readonly task?: OverlayTaskResource | null;
+  readonly taskIdOrRef?: string | null;
+  readonly stages?: readonly components['schemas']['ColumnResource'][];
+  readonly presentation?: 'panel' | 'sheet' | 'overlay';
+  readonly apiClient?: OutpostApiClient | null;
+  readonly cacheStore?: CacheStore | null;
+  readonly isOffline?: boolean;
+  readonly onClose?: () => void;
+  readonly onOpenLink?: (link: {
+    readonly kind: string;
+    readonly target_id: string;
+    readonly title?: string;
+    readonly status?: string;
+    readonly task_ref?: string;
+  }) => void | Promise<void>;
+  readonly onPressTag?: (tag: string) => void;
+  readonly onTaskDeleted?: (task: OverlayTaskResource) => void;
+}
+
+export interface LazyWave2OverlayRenderersOptions {
+  /** Lazy dynamic loader for `CalendarEventDetailPane` (invoked only when a Calendar event overlay opens). */
+  readonly loadCalendarEventDetailPane: () => Promise<{
+    readonly default: React.ComponentType<CalendarEventDetailOverlayComponentProps>;
+  }>;
+  /** Lazy dynamic loader for `TaskDetailPane` (invoked only when a Task overlay opens). */
+  readonly loadTaskDetailPane: () => Promise<{
+    readonly default: React.ComponentType<TaskDetailOverlayComponentProps>;
+  }>;
+  readonly apiClient?: OutpostApiClient | null;
+  readonly cacheStore?: CacheStore | null;
+  readonly isOffline?: boolean;
+  readonly getIsOffline?: () => boolean;
+  readonly onPressTag?: (tag: string) => void;
+}
+
+function getDeviceTimezoneSafe(): string {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+  } catch {
+    return 'UTC';
+  }
+}
+
+function OverlaySuspenseFallback() {
+  const { theme } = useTheme();
+  return (
+    <View
+      testID="overlay-detail-lazy-fallback"
+      style={[styles.statusStateBox, { padding: theme.spacing.xl }]}
+    >
+      <ActivityIndicator size="small" color={theme.colors.accent} />
+    </View>
+  );
+}
+
+function LazyCalendarEventOverlayHost({
+  props,
+  LazyPane,
+  options,
+}: {
+  readonly props: OverlayDetailRenderProps;
+  readonly LazyPane: React.LazyExoticComponent<
+    React.ComponentType<CalendarEventDetailOverlayComponentProps>
+  >;
+  readonly options: LazyWave2OverlayRenderersOptions;
+}) {
+  const coreRuntime = useOptionalCoreRuntime();
+  const mobileRuntime = useOptionalMobileRuntime();
+  const queryClient = useContext(QueryClientContext);
+
+  const apiClient =
+    options.apiClient !== undefined ? options.apiClient : (coreRuntime?.apiClient ?? null);
+  const cacheStore =
+    options.cacheStore !== undefined
+      ? options.cacheStore
+      : (mobileRuntime?.storage?.cache ?? null);
+  const isOffline =
+    options.getIsOffline !== undefined
+      ? options.getIsOffline()
+      : options.isOffline !== undefined
+        ? options.isOffline
+        : coreRuntime?.reachability.status === 'offline';
+
+  const [initialTarget] = useState(props.target);
+  const [resolvedState, setResolvedState] = useState<{
+    readonly offline: boolean;
+    readonly ready: boolean;
+    readonly doc: OverlayCalendarEventDocument | null;
+    readonly eventId: string;
+    readonly recurrenceId: string | null;
+  }>({
+    offline: isOffline,
+    ready: false,
+    doc: null,
+    eventId: props.target.id,
+    recurrenceId: props.target.occurrence ?? null,
+  });
+
+  const onUpdateStatusRef = useRef(props.onUpdateStatus);
+  useLayoutEffect(() => {
+    onUpdateStatusRef.current = props.onUpdateStatus;
+  }, [props.onUpdateStatus]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    let active = true;
+
+    void resolveCalendarEventOverlayTarget({
+      target: initialTarget,
+      apiClient,
+      queryClient,
+      cacheStore,
+      isOffline,
+      signal: controller.signal,
+    })
+      .then((res) => {
+        if (!active || controller.signal.aborted) {
+          return;
+        }
+        if (res.kind === 'live') {
+          setResolvedState({
+            offline: isOffline,
+            ready: true,
+            doc: res.document,
+            eventId: res.resolvedTarget.id,
+            recurrenceId: res.resolvedTarget.occurrence ?? null,
+          });
+          onUpdateStatusRef.current({
+            status: 'ready',
+            resolvedTarget: res.resolvedTarget,
+          });
+          return;
+        }
+        if (res.kind === 'healed') {
+          setResolvedState({
+            offline: isOffline,
+            ready: true,
+            doc: res.document,
+            eventId: res.resolvedTarget.id,
+            recurrenceId: res.resolvedTarget.occurrence ?? null,
+          });
+          onUpdateStatusRef.current({
+            status: 'moved',
+            resolvedTarget: res.resolvedTarget,
+            message: res.message,
+            toastMessage: res.message,
+          });
+          return;
+        }
+        if (res.kind === 'cached-offline') {
+          setResolvedState({
+            offline: isOffline,
+            ready: true,
+            doc: res.document,
+            eventId: res.resolvedTarget.id,
+            recurrenceId: res.resolvedTarget.occurrence ?? null,
+          });
+          onUpdateStatusRef.current({
+            status: 'ready',
+            resolvedTarget: res.resolvedTarget,
+            offlineCached: true,
+            message: res.message,
+          });
+          return;
+        }
+        if (res.kind === 'trashed') {
+          onUpdateStatusRef.current({
+            status: 'trashed',
+            resolvedTarget: res.resolvedTarget,
+            trashView: 'calendar',
+            message: res.message,
+            toastMessage: res.message,
+          });
+          return;
+        }
+        if (res.kind === 'deleted') {
+          onUpdateStatusRef.current({
+            status: 'deleted',
+            message: res.message,
+          });
+          return;
+        }
+        onUpdateStatusRef.current({
+          status: 'offline',
+          message: res.message,
+        });
+      })
+      .catch(() => {
+        if (!active || controller.signal.aborted) {
+          return;
+        }
+        onUpdateStatusRef.current({
+          status: 'offline',
+          message: OFFLINE_UNAVAILABLE_OVERLAY_MESSAGE,
+        });
+      });
+
+    return () => {
+      active = false;
+      controller.abort();
+    };
+  }, [apiClient, cacheStore, initialTarget, isOffline, queryClient]);
+
+  const cachedCalendars = useMemo(
+    () =>
+      queryClient?.getQueryData<readonly components['schemas']['CalendarResource'][]>([
+        'calendar',
+        'calendars',
+      ]) ?? [],
+    [queryClient],
+  );
+
+  if (!resolvedState.ready || resolvedState.offline !== isOffline) {
+    return <OverlaySuspenseFallback />;
+  }
+
+  return (
+    <Suspense fallback={<OverlaySuspenseFallback />}>
+      <LazyPane
+        eventDocument={resolvedState.doc}
+        eventId={resolvedState.eventId}
+        recurrenceId={resolvedState.recurrenceId}
+        calendars={cachedCalendars}
+        apiClient={apiClient}
+        isOffline={isOffline}
+        presentation="overlay"
+        onDeleted={() => props.onClose()}
+        onClose={props.onClose}
+      />
+    </Suspense>
+  );
+}
+
+function LazyTaskOverlayHost({
+  props,
+  LazyPane,
+  options,
+}: {
+  readonly props: OverlayDetailRenderProps;
+  readonly LazyPane: React.LazyExoticComponent<
+    React.ComponentType<TaskDetailOverlayComponentProps>
+  >;
+  readonly options: LazyWave2OverlayRenderersOptions;
+}) {
+  const coreRuntime = useOptionalCoreRuntime();
+  const mobileRuntime = useOptionalMobileRuntime();
+  const queryClient = useContext(QueryClientContext);
+  const timezone = useMemo(() => getDeviceTimezoneSafe(), []);
+
+  const apiClient =
+    options.apiClient !== undefined ? options.apiClient : (coreRuntime?.apiClient ?? null);
+  const cacheStore =
+    options.cacheStore !== undefined
+      ? options.cacheStore
+      : (mobileRuntime?.storage?.cache ?? null);
+  const isOffline =
+    options.getIsOffline !== undefined
+      ? options.getIsOffline()
+      : options.isOffline !== undefined
+        ? options.isOffline
+        : coreRuntime?.reachability.status === 'offline';
+
+  const [initialTarget] = useState(props.target);
+  const [resolvedState, setResolvedState] = useState<{
+    readonly offline: boolean;
+    readonly ready: boolean;
+    readonly task: OverlayTaskResource | null;
+  }>({
+    offline: isOffline,
+    ready: false,
+    task: null,
+  });
+
+  const onUpdateStatusRef = useRef(props.onUpdateStatus);
+  useLayoutEffect(() => {
+    onUpdateStatusRef.current = props.onUpdateStatus;
+  }, [props.onUpdateStatus]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    let active = true;
+
+    void resolveTaskOverlayTarget({
+      target: initialTarget,
+      apiClient,
+      queryClient,
+      cacheStore,
+      timezone,
+      isOffline,
+      signal: controller.signal,
+    })
+      .then((res) => {
+        if (!active || controller.signal.aborted) {
+          return;
+        }
+        if (res.kind === 'live') {
+          setResolvedState({ offline: isOffline, ready: true, task: res.task });
+          onUpdateStatusRef.current({
+            status: 'ready',
+            resolvedTarget: res.resolvedTarget,
+          });
+          return;
+        }
+        if (res.kind === 'cached-offline') {
+          setResolvedState({ offline: isOffline, ready: true, task: res.task });
+          onUpdateStatusRef.current({
+            status: 'ready',
+            resolvedTarget: res.resolvedTarget,
+            offlineCached: true,
+            message: res.message,
+          });
+          return;
+        }
+        if (res.kind === 'trashed') {
+          onUpdateStatusRef.current({
+            status: 'trashed',
+            resolvedTarget: res.resolvedTarget,
+            trashView: 'tasks',
+            offlineCached: res.offlineCached,
+            message: res.message,
+            toastMessage: res.message,
+          });
+          return;
+        }
+        if (res.kind === 'deleted') {
+          onUpdateStatusRef.current({
+            status: 'deleted',
+            message: res.message,
+          });
+          return;
+        }
+        onUpdateStatusRef.current({
+          status: 'offline',
+          message: res.message,
+        });
+      })
+      .catch(() => {
+        if (!active || controller.signal.aborted) {
+          return;
+        }
+        onUpdateStatusRef.current({
+          status: 'offline',
+          message: OFFLINE_UNAVAILABLE_OVERLAY_MESSAGE,
+        });
+      });
+
+    return () => {
+      active = false;
+      controller.abort();
+    };
+  }, [apiClient, cacheStore, initialTarget, isOffline, queryClient, timezone]);
+
+  const cachedStages = useMemo(
+    () =>
+      queryClient?.getQueryData<readonly components['schemas']['ColumnResource'][]>([
+        'tasks',
+        'stages',
+        timezone,
+      ]) ?? [],
+    [queryClient, timezone],
+  );
+
+  const handleOpenNestedTaskLink = useCallback(
+    (link: {
+      readonly kind: string;
+      readonly target_id: string;
+      readonly title?: string;
+      readonly status?: string;
+      readonly task_ref?: string;
+    }) => {
+      if (link.status === 'deleted') {
+        return;
+      }
+      if (link.kind === 'note' || link.kind === 'file') {
+        return;
+      }
+      const id = link.kind === 'task' ? link.task_ref || link.target_id : link.target_id;
+      props.onOpenNestedLink(
+        `outpost-item://${encodeURIComponent(link.kind)}/${encodeURIComponent(id)}`,
+        { label: link.title },
+      );
+    },
+    [props],
+  );
+
+  const handlePressTag = useCallback(
+    (tag: string) => {
+      closeAllOverlayDetails();
+      options.onPressTag?.(tag);
+    },
+    [options],
+  );
+
+  if (!resolvedState.ready || resolvedState.offline !== isOffline) {
+    return <OverlaySuspenseFallback />;
+  }
+
+  return (
+    <Suspense fallback={<OverlaySuspenseFallback />}>
+      <LazyPane
+        task={resolvedState.task}
+        taskIdOrRef={resolvedState.task ? undefined : props.target.id}
+        stages={cachedStages}
+        presentation="overlay"
+        apiClient={apiClient}
+        cacheStore={cacheStore}
+        isOffline={isOffline}
+        onClose={props.onClose}
+        onOpenLink={handleOpenNestedTaskLink}
+        onPressTag={handlePressTag}
+        onTaskDeleted={() => props.onClose()}
+      />
+    </Suspense>
+  );
+}
+
+/**
+ * Eagerly registers lightweight lazy-loaded Calendar event and Task overlay renderers
+ * at `AppShell` level WITHOUT invoking either dynamic loader (or loading the Markdown
+ * editor/parser) during cold startup.
+ */
+export function registerLazyWave2OverlayRenderers(
+  options: LazyWave2OverlayRenderersOptions,
+): () => void {
+  const LazyCalendarPane = React.lazy(options.loadCalendarEventDetailPane);
+  const LazyTaskPane = React.lazy(options.loadTaskDetailPane);
+
+  const unregisterCalendar = registerOverlayDetailRenderer('calendar-event', (props) => (
+    <LazyCalendarEventOverlayHost
+      key={props.entry.entryId}
+      props={props}
+      LazyPane={LazyCalendarPane}
+      options={options}
+    />
+  ));
+
+  const unregisterTask = registerOverlayDetailRenderer('task', (props) => (
+    <LazyTaskOverlayHost
+      key={props.entry.entryId}
+      props={props}
+      LazyPane={LazyTaskPane}
+      options={options}
+    />
+  ));
+
+  return () => {
+    unregisterCalendar();
+    unregisterTask();
+  };
 }
 
 export interface OverlayDetailHostProps {
@@ -217,9 +811,10 @@ export interface OverlayDetailHostProps {
  * Mounted once inside `AppShell` (or standalone in tests) to display links
  * opened via `openInAppLink(...)` on top of the active screen without unmounting
  * it or losing its scroll position:
- * - Phones (`<768pt`): full-screen sheet with Back + `"Open in <App>"`.
- * - Tablets (`>=768pt`): large centered modal sheet with Close + `"Open in <App>"`,
- *   honoring all 3 Surface styles (`inset`, `hybrid`, `flat`) in Light & Dark modes.
+ * - Phones (`<768pt` or short side `<600pt`): full-screen sheet (`Phone look`)
+ *   respecting top, bottom, left, and right safe-area insets with Back + `"Open in <App>"`.
+ * - Tablets (`>=768pt` & short side `>=600pt`): large centered modal sheet with Close +
+ *   `"Open in <App>"`, honoring all 3 Surface styles (`inset`, `hybrid`, `flat`) in Light & Dark modes.
  * - Stacks nested links and unwinds one at a time back to the exact scroll spot.
  */
 export function OverlayDetailHost({
@@ -241,14 +836,34 @@ export function OverlayDetailHost({
   const topEntry = stack[stack.length - 1] ?? null;
 
   const handleOpenInApp = useCallback(() => {
-    if (!topEntry) {
+    if (!topEntry || topEntry.status === 'deleted') {
       return;
     }
-    const target = topEntry.target;
+    const target: WorkspaceLinkTarget =
+      topEntry.status === 'trashed' && topEntry.trashView
+        ? { ...topEntry.target, appId: topEntry.trashView, view: 'trash' }
+        : topEntry.target;
     closeAllOverlayDetails();
     onNavigateToApp?.(target.appId);
     emitOverlayOpenInApp(target);
   }, [topEntry, onNavigateToApp]);
+
+  const handleOpenTrash = useCallback(
+    (trashApp: 'calendar' | 'tasks') => {
+      if (!topEntry) {
+        return;
+      }
+      const target: WorkspaceLinkTarget = {
+        ...topEntry.target,
+        appId: trashApp,
+        view: 'trash',
+      };
+      closeAllOverlayDetails();
+      onNavigateToApp?.(trashApp);
+      emitOverlayOpenInApp(target);
+    },
+    [topEntry, onNavigateToApp],
+  );
 
   // Android hardware Back unwinds one overlay detail at a time.
   useEffect(() => {
@@ -274,42 +889,93 @@ export function OverlayDetailHost({
   const openInAppLabel = `Open in ${appDef.label}`;
 
   const renderer =
-    (topEntry.target.kind === 'email-thread' ||
-    topEntry.target.kind === 'email-message' ||
-    topEntry.target.kind === 'contact'
+    (isBuiltLinkTargetKind(topEntry.target.kind)
       ? renderers?.[topEntry.target.kind]
       : undefined) ?? getOverlayDetailRenderer(topEntry.target.kind);
 
   const isBlockingStatus =
     topEntry.status === 'deleted' ||
     topEntry.status === 'offline' ||
-    topEntry.status === 'loading';
+    topEntry.status === 'loading' ||
+    (topEntry.status === 'trashed' && Boolean(topEntry.trashView));
 
-  const bodyContent = isBlockingStatus ? (
-    <OverlayStatusNotice entry={topEntry} />
-  ) : (
+  const showToastBanner = Boolean(topEntry.toastMessage);
+  const showOfflineCachedBanner =
+    Boolean(topEntry.offlineCached) && topEntry.status === 'ready';
+
+  const bodyContent = (
     <View style={styles.bodyFill}>
-      <OverlayStatusNotice entry={topEntry} />
-      {renderer ? (
-        renderer({
-          entry: topEntry,
-          target: topEntry.target,
-          onUpdateStatus: (resolution) =>
-            updateOverlayDetailStatus(topEntry.entryId, resolution),
-          onOpenNestedLink: openInAppLink,
-          onClose: handlePopOne,
-        })
-      ) : (
+      {showToastBanner ? (
         <View
-          testID="overlay-detail-default-body"
-          style={[styles.defaultBody, { padding: spacing.lg, gap: spacing.xs }]}
+          testID="overlay-detail-toast"
+          style={[
+            styles.toastBanner,
+            {
+              backgroundColor: colors.bgElevated,
+              borderBottomColor: colors.borderHairline,
+              paddingHorizontal: spacing.md,
+              paddingVertical: spacing.sm,
+            },
+          ]}
         >
-          <Text style={[typography.heading, { color: colors.textPrimary }]}>
-            {titleText}
+          {topEntry.status === 'trashed' ? (
+            <Trash2 size={14} color={colors.textSecondary} strokeWidth={1.85} />
+          ) : (
+            <AlertCircle size={14} color={colors.textSecondary} strokeWidth={1.85} />
+          )}
+          <Text style={[typography.caption, { color: colors.textPrimary, flex: 1 }]}>
+            {topEntry.toastMessage}
           </Text>
-          <Text style={[typography.caption, { color: colors.textMuted }]}>
-            {topEntry.target.canonicalPath}
+        </View>
+      ) : null}
+
+      {showOfflineCachedBanner ? (
+        <View
+          testID="overlay-detail-offline-cached-banner"
+          style={[
+            styles.movedBanner,
+            {
+              backgroundColor: colors.bgSubtle,
+              borderBottomColor: colors.borderHairline,
+              paddingHorizontal: spacing.md,
+              paddingVertical: spacing.xs,
+            },
+          ]}
+        >
+          <WifiOff size={14} color={colors.textMuted} strokeWidth={1.85} />
+          <Text style={[typography.caption, { color: colors.textSecondary, flex: 1 }]}>
+            {topEntry.statusMessage ?? 'Showing cached copy offline'}
           </Text>
+        </View>
+      ) : null}
+
+      {isBlockingStatus ? (
+        <OverlayStatusNotice entry={topEntry} onOpenTrash={handleOpenTrash} />
+      ) : (
+        <View style={styles.bodyFill}>
+          <OverlayStatusNotice entry={topEntry} onOpenTrash={handleOpenTrash} />
+          {renderer ? (
+            renderer({
+              entry: topEntry,
+              target: topEntry.target,
+              onUpdateStatus: (resolution) =>
+                updateOverlayDetailStatus(topEntry.entryId, resolution),
+              onOpenNestedLink: openInAppLink,
+              onClose: handlePopOne,
+            })
+          ) : (
+            <View
+              testID="overlay-detail-default-body"
+              style={[styles.defaultBody, { padding: spacing.lg, gap: spacing.xs }]}
+            >
+              <Text style={[typography.heading, { color: colors.textPrimary }]}>
+                {titleText}
+              </Text>
+              <Text style={[typography.caption, { color: colors.textMuted }]}>
+                {topEntry.target.canonicalPath}
+              </Text>
+            </View>
+          )}
         </View>
       )}
     </View>
@@ -324,7 +990,8 @@ export function OverlayDetailHost({
           backgroundColor: colors.bgChrome,
           borderBottomColor: colors.borderHairline,
           paddingTop: isTabletSheet ? 0 : insets.top,
-          paddingHorizontal: spacing.sm,
+          paddingLeft: isTabletSheet ? spacing.sm : Math.max(spacing.sm, insets.left),
+          paddingRight: isTabletSheet ? spacing.sm : Math.max(spacing.sm, insets.right),
         },
       ]}
     >
@@ -389,28 +1056,30 @@ export function OverlayDetailHost({
           {titleText}
         </Text>
 
-        <Pressable
-          testID="overlay-detail-open-in-app"
-          onPress={handleOpenInApp}
-          accessibilityRole="button"
-          accessibilityLabel={openInAppLabel}
-          style={({ pressed }) => [
-            styles.openInAppButton,
-            {
-              borderRadius: radii.sm,
-              backgroundColor: pressed ? colors.bgHover : colors.bgElevated,
-              borderColor: colors.borderHairline,
-            },
-          ]}
-        >
-          <Text
-            numberOfLines={1}
-            style={[typography.caption, { color: colors.accentText, fontWeight: '600' }]}
+        {topEntry.status !== 'deleted' ? (
+          <Pressable
+            testID="overlay-detail-open-in-app"
+            onPress={handleOpenInApp}
+            accessibilityRole="button"
+            accessibilityLabel={openInAppLabel}
+            style={({ pressed }) => [
+              styles.openInAppButton,
+              {
+                borderRadius: radii.sm,
+                backgroundColor: pressed ? colors.bgHover : colors.bgElevated,
+                borderColor: colors.borderHairline,
+              },
+            ]}
           >
-            {openInAppLabel}
-          </Text>
-          <ArrowUpRight size={14} color={colors.accentText} strokeWidth={2} />
-        </Pressable>
+            <Text
+              numberOfLines={1}
+              style={[typography.caption, { color: colors.accentText, fontWeight: '600' }]}
+            >
+              {openInAppLabel}
+            </Text>
+            <ArrowUpRight size={14} color={colors.accentText} strokeWidth={2} />
+          </Pressable>
+        ) : null}
       </View>
     </View>
   );
@@ -442,7 +1111,15 @@ export function OverlayDetailHost({
       <View
         testID="overlay-detail-host"
         accessibilityViewIsModal
-        style={styles.tabletOverlayRoot}
+        style={[
+          styles.tabletOverlayRoot,
+          {
+            paddingTop: Math.max(24, insets.top),
+            paddingBottom: Math.max(24, insets.bottom),
+            paddingLeft: Math.max(24, insets.left),
+            paddingRight: Math.max(24, insets.right),
+          },
+        ]}
       >
         <Pressable
           testID="overlay-detail-backdrop"
@@ -468,7 +1145,10 @@ export function OverlayDetailHost({
             ]}
           >
             {headerBar}
-            <View style={[styles.contentArea, { backgroundColor: colors.bgCanvas }]}>
+            <View
+              testID="overlay-detail-content"
+              style={[styles.contentArea, { backgroundColor: colors.bgCanvas }]}
+            >
               {bodyContent}
             </View>
           </View>
@@ -491,7 +1171,18 @@ export function OverlayDetailHost({
     >
       <View testID="overlay-detail-phone-screen" style={styles.phoneScreen}>
         {headerBar}
-        <View style={styles.contentArea}>{bodyContent}</View>
+        <View
+          testID="overlay-detail-content"
+          style={[
+            styles.contentArea,
+            {
+              paddingLeft: insets.left,
+              paddingRight: insets.right,
+            },
+          ]}
+        >
+          {bodyContent}
+        </View>
       </View>
     </View>
   );
@@ -520,7 +1211,6 @@ const styles = StyleSheet.create({
     zIndex: 40,
     alignItems: 'center',
     justifyContent: 'center',
-    padding: 24,
   },
   backdrop: {
     position: 'absolute',
@@ -596,6 +1286,12 @@ const styles = StyleSheet.create({
   defaultBody: {
     flex: 1,
   },
+  toastBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    borderBottomWidth: 1,
+  },
   movedBanner: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -617,6 +1313,14 @@ const styles = StyleSheet.create({
     textAlign: 'center',
     maxWidth: 320,
   },
+  trashActionButton: {
+    minHeight: designChromeMetrics.touchTargetMin,
+    borderWidth: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 8,
+  },
   unbuiltChip: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -627,5 +1331,12 @@ const styles = StyleSheet.create({
   },
   unbuiltChipLabel: {
     flexShrink: 1,
+  },
+  deletedChip: {
+    opacity: 0.7,
+    alignSelf: 'center',
+  },
+  deletedChipLabel: {
+    textDecorationLine: 'line-through',
   },
 });
