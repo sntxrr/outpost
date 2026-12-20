@@ -15,18 +15,21 @@ import {
   Star,
   Trash2,
 } from 'lucide-react-native';
-import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { memo, useCallback, useMemo, useState } from 'react';
 import {
-  Animated,
   Pressable,
   StyleSheet,
   Text,
   View,
-  type GestureResponderEvent,
 } from 'react-native';
 
 import { AuthorizedImage } from '@/core';
-import { SurfaceRow } from '@/surfaces';
+import {
+  SurfaceRow,
+  SwipeableRow,
+  SWIPE_DEFAULT_ACTION_WIDTH,
+  type SwipeableRowAction,
+} from '@/surfaces';
 import { useTheme } from '@/theme';
 
 import type { MailSwipeAction } from '../settings/mail-settings-service';
@@ -35,17 +38,11 @@ import {
   formatEmailTimestamp,
   resolveConfiguredSwipeAction,
   resolveSecondarySwipeActions,
-  shouldStartRowSwipe,
   type EmailListItem,
   type MailTriageActionKind,
   type ResolvedRowAvatar,
   type ResolvedSwipeAction,
 } from './mail-queries';
-
-const SWIPE_REVEAL_THRESHOLD = 36;
-const SWIPE_COMMIT_THRESHOLD = 132;
-const SWIPE_TRAY_ITEM_WIDTH = 68;
-const SWIPE_MAX_OFFSET = 236;
 
 export interface EmailRowProps {
   readonly item: EmailListItem;
@@ -114,12 +111,13 @@ function formatSenderHeadline(item: EmailListItem): string {
 
 /**
  * High-performance memoized virtualized Email list row:
- * - Zero per-row `PanResponder` or `Animated.Value` allocations (Android perf addendum #1082).
+ * - Zero per-row `PanResponder` or RN `Animated.Value` allocations — swipes run on the
+ *   UI thread via the shared `SwipeableRow` primitive (RNGH `Gesture.Pan` + Reanimated).
  * - Honors local `rowDensity` (`compact` | `comfortable`) and `showAvatar` (#1090).
  * - Avatar priority: Contact photo -> verified BIMI logo -> deterministic colored initials.
  * - 3px left-edge account color bar in multi-account views.
  * - Configurable two-sided horizontal swipes + contextual deduplicated secondary reveals +
- *   ~20pt outer left bezel reserved for `AppDrawer`.
+ *   ~20pt outer left bezel reserved natively for `AppDrawer`.
  */
 export const EmailRow = memo(function EmailRow({
   item,
@@ -148,18 +146,7 @@ export const EmailRow = memo(function EmailRow({
   const { theme } = useTheme();
   const { colors, radii, spacing, surfaceMetrics, typography } = theme;
 
-  const translateX = useRef(new Animated.Value(0)).current;
-  const [activeSwipeSide, setActiveSwipeSide] = useState<'left' | 'right' | null>(openSwipeSide);
-  const [commitArmedSide, setCommitArmedSide] = useState<'left' | 'right' | null>(null);
   const [imageFailedUrl, setImageFailedUrl] = useState<string | null>(null);
-  const gestureRef = useRef<{
-    startX: number;
-    startY: number;
-    baseOffset: number;
-    lastDx: number;
-    armedSide: 'left' | 'right' | null;
-    side: 'left' | 'right' | null;
-  } | null>(null);
 
   const leftPrimary = useMemo(
     () => resolveConfiguredSwipeAction(swipeLeftConfig, item, folderRole),
@@ -192,230 +179,68 @@ export const EmailRow = memo(function EmailRow({
   const senderLabel = formatSenderHeadline(item);
   const timeLabel = formatEmailTimestamp(item.sortAt || item.receivedAt, now);
 
-  const animateTo = useCallback(
-    (target: number, onComplete?: () => void) => {
-      Animated.spring(translateX, {
-        toValue: target,
-        useNativeDriver: true,
-        damping: 24,
-        stiffness: 280,
-        mass: 0.85,
-        overshootClamping: true,
-      }).start(({ finished }) => {
-        if (finished) {
-          onComplete?.();
-        }
-      });
-    },
-    [translateX],
-  );
-
-  // Keep native transform synced with external openSwipeSide changes (e.g. another row opened).
-  useEffect(() => {
-    if (gestureRef.current) {
-      return;
-    }
-    const target =
-      openSwipeSide === 'left'
-        ? -(leftActions.length * SWIPE_TRAY_ITEM_WIDTH)
-        : openSwipeSide === 'right'
-          ? rightActions.length * SWIPE_TRAY_ITEM_WIDTH
-          : 0;
-    if (openSwipeSide !== null) {
-      setActiveSwipeSide(openSwipeSide);
-    }
-    setCommitArmedSide(null);
-    animateTo(target, () => {
-      if (openSwipeSide === null && !gestureRef.current) {
-        setActiveSwipeSide(null);
-      }
-    });
-  }, [animateTo, leftActions.length, openSwipeSide, rightActions.length]);
-
   const triggerAction = useCallback(
     (action: ResolvedSwipeAction) => {
-      setCommitArmedSide(null);
       onOpenSwipeChange(item.id, null);
-      animateTo(0, () => {
-        if (!gestureRef.current) {
-          setActiveSwipeSide(null);
-        }
-      });
       if (action.onlineOnly && isOffline) {
         return;
       }
       void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => undefined);
       onExecuteSwipeAction(item, action);
     },
-    [animateTo, isOffline, item, onExecuteSwipeAction, onOpenSwipeChange],
+    [isOffline, item, onExecuteSwipeAction, onOpenSwipeChange],
   );
 
-  const handleTouchStart = useCallback(
-    (evt: GestureResponderEvent) => {
-      const { pageX, pageY } = evt.nativeEvent;
-      const baseOffset =
-        openSwipeSide === 'left'
-          ? -(leftActions.length * SWIPE_TRAY_ITEM_WIDTH)
-          : openSwipeSide === 'right'
-            ? rightActions.length * SWIPE_TRAY_ITEM_WIDTH
-            : 0;
-      gestureRef.current = {
-        startX: pageX,
-        startY: pageY,
-        baseOffset,
-        lastDx: baseOffset,
-        armedSide: null,
-        side: openSwipeSide,
-      };
+  const handleOpenSideChange = useCallback(
+    (side: 'left' | 'right' | null) => {
+      onOpenSwipeChange(item.id, side);
     },
-    [leftActions.length, openSwipeSide, rightActions.length],
+    [item.id, onOpenSwipeChange],
   );
 
-  const handleMoveShouldSetResponder = useCallback(
-    (evt: GestureResponderEvent): boolean => {
-      if (selectionMode) {
-        return false;
-      }
-      const start = gestureRef.current;
-      if (!start) {
-        return false;
-      }
-      const dx = evt.nativeEvent.pageX - start.startX;
-      const dy = evt.nativeEvent.pageY - start.startY;
-      return shouldStartRowSwipe({
-        startX: start.startX,
-        dx,
-        dy,
-        hasLeftAction: leftActions.length > 0,
-        hasRightAction: rightActions.length > 0,
-      });
-    },
-    [leftActions.length, rightActions.length, selectionMode],
+  const swipeLeftActions = useMemo<readonly SwipeableRowAction[]>(
+    () =>
+      leftActions.map((action) => {
+        const disabled = action.onlineOnly && isOffline;
+        return {
+          key: action.actionKind,
+          label: action.label,
+          shortLabel: action.shortLabel,
+          tone: action.tone,
+          disabled,
+          accessibilityLabel: disabled
+            ? `${action.label} (online only)`
+            : `${action.label}: ${item.subject}`,
+          testID: `email-swipe-action-${item.id}-${action.actionKind}`,
+          commitTestID: `email-swipe-commit-${item.id}-${action.actionKind}`,
+          icon: (fg) => renderSwipeActionIcon(action.actionKind, fg),
+          onPress: () => onExecuteSwipeAction(item, action),
+        };
+      }),
+    [isOffline, item, leftActions, onExecuteSwipeAction],
   );
 
-  const handleResponderMove = useCallback(
-    (evt: GestureResponderEvent) => {
-      const start = gestureRef.current;
-      if (!start) {
-        return;
-      }
-      const raw = start.baseOffset + (evt.nativeEvent.pageX - start.startX);
-      const minOffset = leftActions.length > 0 ? -SWIPE_MAX_OFFSET : 0;
-      const maxOffset = rightActions.length > 0 ? SWIPE_MAX_OFFSET : 0;
-      // Soft rubber-band resistance past the commit threshold for smooth physical feel
-      let smoothed = raw;
-      if (raw < -SWIPE_COMMIT_THRESHOLD && leftActions.length > 0) {
-        const extra = raw + SWIPE_COMMIT_THRESHOLD;
-        smoothed = -SWIPE_COMMIT_THRESHOLD + extra * 0.45;
-      } else if (raw > SWIPE_COMMIT_THRESHOLD && rightActions.length > 0) {
-        const extra = raw - SWIPE_COMMIT_THRESHOLD;
-        smoothed = SWIPE_COMMIT_THRESHOLD + extra * 0.45;
-      }
-      const clamped = Math.max(minOffset, Math.min(maxOffset, smoothed));
-      start.lastDx = clamped;
-      translateX.setValue(clamped);
-
-      const nextSide: 'left' | 'right' | null =
-        clamped < -6 ? 'left' : clamped > 6 ? 'right' : null;
-      if (nextSide !== start.side) {
-        start.side = nextSide;
-        setActiveSwipeSide(nextSide);
-      }
-
-      const nextArmed: 'left' | 'right' | null =
-        clamped <= -SWIPE_COMMIT_THRESHOLD && leftPrimary
-          ? 'left'
-          : clamped >= SWIPE_COMMIT_THRESHOLD && rightPrimary
-            ? 'right'
-            : null;
-      if (nextArmed !== start.armedSide) {
-        start.armedSide = nextArmed;
-        setCommitArmedSide(nextArmed);
-        if (nextArmed !== null) {
-          void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => undefined);
-        }
-      }
-    },
-    [leftActions.length, leftPrimary, rightActions.length, rightPrimary, translateX],
+  const swipeRightActions = useMemo<readonly SwipeableRowAction[]>(
+    () =>
+      rightActions.map((action) => {
+        const disabled = action.onlineOnly && isOffline;
+        return {
+          key: action.actionKind,
+          label: action.label,
+          shortLabel: action.shortLabel,
+          tone: action.tone,
+          disabled,
+          accessibilityLabel: disabled
+            ? `${action.label} (online only)`
+            : `${action.label}: ${item.subject}`,
+          testID: `email-swipe-action-${item.id}-${action.actionKind}`,
+          commitTestID: `email-swipe-commit-${item.id}-${action.actionKind}`,
+          icon: (fg) => renderSwipeActionIcon(action.actionKind, fg),
+          onPress: () => onExecuteSwipeAction(item, action),
+        };
+      }),
+    [isOffline, item, onExecuteSwipeAction, rightActions],
   );
-
-  const handleResponderRelease = useCallback(
-    (evt: GestureResponderEvent) => {
-      const start = gestureRef.current;
-      gestureRef.current = null;
-      const dx = start ? start.baseOffset + (evt.nativeEvent.pageX - start.startX) : 0;
-      const effectiveDx = start ? start.lastDx : dx;
-      setCommitArmedSide(null);
-
-      if ((dx <= -SWIPE_COMMIT_THRESHOLD || effectiveDx <= -SWIPE_COMMIT_THRESHOLD) && leftPrimary) {
-        triggerAction(leftPrimary);
-        return;
-      }
-      if ((dx >= SWIPE_COMMIT_THRESHOLD || effectiveDx >= SWIPE_COMMIT_THRESHOLD) && rightPrimary) {
-        triggerAction(rightPrimary);
-        return;
-      }
-      if (effectiveDx <= -SWIPE_REVEAL_THRESHOLD && leftActions.length > 0) {
-        setActiveSwipeSide('left');
-        onOpenSwipeChange(item.id, 'left');
-        animateTo(-(leftActions.length * SWIPE_TRAY_ITEM_WIDTH));
-        return;
-      }
-      if (effectiveDx >= SWIPE_REVEAL_THRESHOLD && rightActions.length > 0) {
-        setActiveSwipeSide('right');
-        onOpenSwipeChange(item.id, 'right');
-        animateTo(rightActions.length * SWIPE_TRAY_ITEM_WIDTH);
-        return;
-      }
-      onOpenSwipeChange(item.id, null);
-      animateTo(0, () => {
-        if (!gestureRef.current) {
-          setActiveSwipeSide(null);
-        }
-      });
-    },
-    [
-      animateTo,
-      item.id,
-      leftActions.length,
-      leftPrimary,
-      onOpenSwipeChange,
-      rightActions.length,
-      rightPrimary,
-      triggerAction,
-    ],
-  );
-
-  const handleResponderTerminate = useCallback(() => {
-    gestureRef.current = null;
-    setCommitArmedSide(null);
-    const target =
-      openSwipeSide === 'left'
-        ? -(leftActions.length * SWIPE_TRAY_ITEM_WIDTH)
-        : openSwipeSide === 'right'
-          ? rightActions.length * SWIPE_TRAY_ITEM_WIDTH
-          : 0;
-    animateTo(target, () => {
-      if (openSwipeSide === null && !gestureRef.current) {
-        setActiveSwipeSide(null);
-      }
-    });
-  }, [animateTo, leftActions.length, openSwipeSide, rightActions.length]);
-
-  const showTrays = activeSwipeSide !== null;
-
-  const getToneColors = (tone: ResolvedSwipeAction['tone']) => {
-    switch (tone) {
-      case 'danger':
-        return { bg: colors.statusErr, fg: colors.accentFg };
-      case 'warn':
-        return { bg: colors.statusWarn, fg: colors.accentFg };
-      case 'accent':
-        return { bg: colors.accent, fg: colors.accentFg };
-      default:
-        return { bg: colors.bgSubtle, fg: colors.textPrimary };
-    }
-  };
 
   const renderAvatarOrCheckbox = () => {
     if (!showAvatar && !selectionMode && !checked) {
@@ -549,102 +374,20 @@ export const EmailRow = memo(function EmailRow({
     : undefined;
 
   return (
-    <View testID={`email-swipe-container-${item.id}`} style={[styles.container, outerCardStyle]}>
-      {showTrays ? (
-        <View
-          testID={`email-swipe-tray-${item.id}`}
-          style={[
-            styles.trayBackdrop,
-            activeSwipeSide === 'left' ? styles.trayRightAligned : styles.trayLeftAligned,
-          ]}
-        >
-          {commitArmedSide !== null ? (
-            (() => {
-              const primaryAction = commitArmedSide === 'left' ? leftPrimary : rightPrimary;
-              if (!primaryAction) {
-                return null;
-              }
-              const palette = getToneColors(primaryAction.tone);
-              const disabled = primaryAction.onlineOnly && isOffline;
-              return (
-                <View
-                  testID={`email-swipe-commit-${item.id}-${primaryAction.actionKind}`}
-                  style={[
-                    styles.trayCommitFill,
-                    commitArmedSide === 'left'
-                      ? styles.trayCommitRight
-                      : styles.trayCommitLeft,
-                    {
-                      backgroundColor: palette.bg,
-                      opacity: disabled ? 0.45 : 1,
-                    },
-                  ]}
-                >
-                  {renderSwipeActionIcon(primaryAction.actionKind, palette.fg)}
-                  <Text
-                    numberOfLines={1}
-                    style={[typography.secondary, styles.trayCommitLabel, { color: palette.fg }]}
-                  >
-                    {primaryAction.label}
-                  </Text>
-                </View>
-              );
-            })()
-          ) : (
-            (activeSwipeSide === 'left' ? leftActions : rightActions).map((action) => {
-              const palette = getToneColors(action.tone);
-              const disabled = action.onlineOnly && isOffline;
-              return (
-                <Pressable
-                  key={action.actionKind}
-                  testID={`email-swipe-action-${item.id}-${action.actionKind}`}
-                  disabled={disabled}
-                  onPress={() => triggerAction(action)}
-                  accessibilityRole="button"
-                  accessibilityLabel={
-                    disabled
-                      ? `${action.label} (online only)`
-                      : `${action.label}: ${item.subject}`
-                  }
-                  accessibilityState={{ disabled }}
-                  style={[
-                    styles.trayAction,
-                    {
-                      backgroundColor: palette.bg,
-                      opacity: disabled ? 0.45 : 1,
-                    },
-                  ]}
-                >
-                  {renderSwipeActionIcon(action.actionKind, palette.fg)}
-                  <Text
-                    numberOfLines={1}
-                    style={[typography.micro, styles.trayLabel, { color: palette.fg }]}
-                  >
-                    {action.shortLabel}
-                  </Text>
-                </Pressable>
-              );
-            })
-          )}
-        </View>
-      ) : null}
-
-      <Animated.View
-        testID={`email-swipe-foreground-${item.id}`}
-        onTouchStart={handleTouchStart}
-        onMoveShouldSetResponder={handleMoveShouldSetResponder}
-        onResponderMove={handleResponderMove}
-        onResponderRelease={handleResponderRelease}
-        onResponderTerminate={handleResponderTerminate}
-        onResponderTerminationRequest={() => true}
-        style={[
-          styles.foreground,
-          {
-            backgroundColor: colors.bgCanvas,
-            transform: [{ translateX }],
-          },
-        ]}
-      >
+    <SwipeableRow
+      testID={`email-swipe-container-${item.id}`}
+      trayTestID={`email-swipe-tray-${item.id}`}
+      foregroundTestID={`email-swipe-foreground-${item.id}`}
+      panTestID={`email-swipe-pan-${item.id}`}
+      leftActions={swipeLeftActions}
+      rightActions={swipeRightActions}
+      actionWidth={SWIPE_DEFAULT_ACTION_WIDTH}
+      openSide={openSwipeSide}
+      onOpenSideChange={handleOpenSideChange}
+      enabled={!selectionMode}
+      containerStyle={outerCardStyle}
+      foregroundStyle={{ backgroundColor: colors.bgCanvas }}
+    >
         {showAccountColorBar && accountColor ? (
           <View
             testID={`email-account-color-bar-${item.id}`}
@@ -837,19 +580,11 @@ export const EmailRow = memo(function EmailRow({
             </View>
           </View>
         </SurfaceRow>
-      </Animated.View>
-    </View>
+    </SwipeableRow>
   );
 });
 
 const styles = StyleSheet.create({
-  container: {
-    position: 'relative',
-    overflow: 'hidden',
-  },
-  foreground: {
-    position: 'relative',
-  },
   accountColorBar: {
     position: 'absolute',
     left: 0,
@@ -981,47 +716,5 @@ const styles = StyleSheet.create({
   draftSnippet: {
     flex: 1,
     minWidth: 0,
-  },
-  trayBackdrop: {
-    position: 'absolute',
-    top: 0,
-    right: 0,
-    bottom: 0,
-    left: 0,
-    flexDirection: 'row',
-    alignItems: 'stretch',
-  },
-  trayRightAligned: {
-    justifyContent: 'flex-end',
-  },
-  trayLeftAligned: {
-    justifyContent: 'flex-start',
-  },
-  trayAction: {
-    width: SWIPE_TRAY_ITEM_WIDTH,
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 4,
-    paddingHorizontal: 6,
-  },
-  trayCommitFill: {
-    flex: 1,
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
-    paddingHorizontal: 22,
-  },
-  trayCommitRight: {
-    justifyContent: 'flex-end',
-  },
-  trayCommitLeft: {
-    justifyContent: 'flex-start',
-  },
-  trayCommitLabel: {
-    fontWeight: '600',
-  },
-  trayLabel: {
-    fontWeight: '600',
-    textAlign: 'center',
   },
 });
