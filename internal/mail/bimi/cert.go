@@ -183,7 +183,8 @@ func ParseCertificateChain(pemData []byte) (leaf *x509.Certificate, intermediate
 //     in at least one verified chain permits the BIMI EKU.
 //   - Subject carries a recognized VMC or CMC subject:markType attribute.
 //   - SAN dNSName entries contain no wildcards and include an exact match for
-//     Domain or RecordDomain (where RecordDomain must be Domain or OrgDomain(Domain)).
+//     Domain or OrgDomain(Domain) (when Domain is a subdomain). When
+//     RecordDomain is set, it must equal Domain or OrgDomain(Domain).
 //   - Logotype extension (RFC 3709 / RFC 9399) contains a valid, hash-verified
 //     direct SVG data: URI whose decompressed SVG passes SVG Tiny P/S validation.
 //

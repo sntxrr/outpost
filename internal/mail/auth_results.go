@@ -288,6 +288,28 @@ func hostMatchesAny(host string, domains ...string) bool {
 	return false
 }
 
+// isAllowedICloudIngressHeader reports whether name is one of iCloud Mail's
+// documented ingress authentication metadata headers that may sit between
+// consecutive Authentication-Results headers (bimi.icloud.com, arc.icloud.com,
+// dmarc.icloud.com, dkim-verifier.icloud.com, spf.icloud.com). Any other
+// header (including From, To, Subject, Date, Received, or arbitrary X-* headers)
+// terminates the top ingress block immediately.
+func isAllowedICloudIngressHeader(name string) bool {
+	switch strings.ToLower(name) {
+	case "x-arc-info",
+		"x-dmarc-info",
+		"x-dmarc-policy",
+		"x-spf-info",
+		"received-spf",
+		"arc-authentication-results",
+		"arc-message-signature",
+		"arc-seal":
+		return true
+	default:
+		return false
+	}
+}
+
 // ParseTrustedAuthResults extracts the trusted DMARC pass status and optional
 // BIMI selector from raw RFC 5322 message (or header-only) bytes.
 //
@@ -321,17 +343,19 @@ func ParseTrustedAuthResults(raw []byte, trusted AuthservMatcher) TrustedAuthRes
 	}
 
 	// Only the topmost Authentication-Results header is authoritative (or, for
-	// iCloud Mail only, the contiguous block of trusted ingress headers before
-	// the next Received hop or any untrusted/malformed Authentication-Results
-	// header). Any lower Authentication-Results header could be sender-injected.
+	// iCloud Mail only, the contiguous top ingress block of distinct trusted
+	// Authentication-Results headers before any non-ingress header, repeated
+	// authserv-id, or untrusted/malformed Authentication-Results header).
+	// Any lower Authentication-Results header could be sender-injected.
 	var allResults []authResEntry
 	seenAuth := false
+	var seenAuthserv map[string]struct{}
 	for i := range headers {
 		h := &headers[i]
-		if seenAuth && strings.EqualFold(h.name, "Received") {
-			break
-		}
 		if !strings.EqualFold(h.name, "Authentication-Results") {
+			if seenAuth && !isAllowedICloudIngressHeader(h.name) {
+				break
+			}
 			continue
 		}
 		if h.truncated {
@@ -352,6 +376,22 @@ func ParseTrustedAuthResults(raw []byte, trusted AuthservMatcher) TrustedAuthRes
 				return TrustedAuthResult{}
 			}
 			break
+		}
+		if trusted.allowMultiTrustedTopHeaders && !parsed.bare {
+			normHost, ok := normalizeHostname(parsed.authservID)
+			if !ok {
+				if !seenAuth {
+					return TrustedAuthResult{}
+				}
+				break
+			}
+			if seenAuthserv == nil {
+				seenAuthserv = make(map[string]struct{}, 6)
+			}
+			if _, dup := seenAuthserv[normHost]; dup {
+				break
+			}
+			seenAuthserv[normHost] = struct{}{}
 		}
 		seenAuth = true
 		allResults = append(allResults, parsed.results...)

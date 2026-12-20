@@ -99,6 +99,7 @@ func ValidateSVG(raw []byte) error {
 	}
 
 	parsed := bytes.TrimPrefix(raw, []byte{0xEF, 0xBB, 0xBF})
+	hasLeadingXMLDecl := bytes.HasPrefix(parsed, []byte("<?xml"))
 	declaredLatin1 := false
 
 	dec := xml.NewDecoder(bytes.NewReader(parsed))
@@ -106,6 +107,9 @@ func ValidateSVG(raw []byte) error {
 	dec.AutoClose = nil
 	dec.Entity = nil
 	dec.CharsetReader = func(charset string, input io.Reader) (io.Reader, error) {
+		if !hasLeadingXMLDecl {
+			return nil, fmt.Errorf("XML encoding declaration must appear at start of document")
+		}
 		switch strings.ToLower(strings.TrimSpace(charset)) {
 		case "utf-8", "utf8":
 			return input, nil
@@ -120,8 +124,9 @@ func ValidateSVG(raw []byte) error {
 	}
 
 	var (
-		seenRoot    bool
-		rootClosed  bool
+		seenAnyToken bool
+		seenRoot     bool
+		rootClosed   bool
 		depth       int
 		elemCount   int
 		useCount    int
@@ -151,14 +156,20 @@ func ValidateSVG(raw []byte) error {
 			if strings.ToLower(t.Target) != "xml" {
 				return fmt.Errorf("%w: processing instruction <?%s?> is forbidden", ErrInvalidSVG, t.Target)
 			}
-			if seenRoot {
-				return fmt.Errorf("%w: <?xml?> declaration must precede root element", ErrInvalidSVG)
+			if seenAnyToken || !hasLeadingXMLDecl {
+				return fmt.Errorf("%w: <?xml?> declaration must appear at start of document", ErrInvalidSVG)
 			}
+			seenAnyToken = true
 
 		case xml.Comment:
-			// Comments are benign static XML comments; ignore.
+			// Comments are benign static XML comments; ignore, but record that
+			// a token preceded any subsequent <?xml?> declaration.
+			seenAnyToken = true
 
 		case xml.CharData:
+			if len(t) > 0 {
+				seenAnyToken = true
+			}
 			if !seenRoot || rootClosed {
 				if len(bytes.TrimSpace(t)) > 0 {
 					return fmt.Errorf("%w: unexpected text outside root <svg>", ErrInvalidSVG)
@@ -170,6 +181,7 @@ func ValidateSVG(raw []byte) error {
 			}
 
 		case xml.StartElement:
+			seenAnyToken = true
 			if rootClosed {
 				return fmt.Errorf("%w: trailing element after </svg>", ErrInvalidSVG)
 			}

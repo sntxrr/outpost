@@ -19,6 +19,7 @@ import (
 	"github.com/tumbleweedlabs/outpost/internal/app"
 	"github.com/tumbleweedlabs/outpost/internal/authctx"
 	"github.com/tumbleweedlabs/outpost/internal/calendar"
+	"github.com/tumbleweedlabs/outpost/internal/clock"
 	"github.com/tumbleweedlabs/outpost/internal/contacts"
 	"github.com/tumbleweedlabs/outpost/internal/db/dbtest"
 	"github.com/tumbleweedlabs/outpost/internal/drive"
@@ -135,8 +136,9 @@ func TestRunShowcaseWorkspace(t *testing.T) {
 		t.Errorf("ShareLinks = %d, want 1", c.ShareLinks)
 	}
 
-	// Boot a real Instance over the seeded data directory to inspect through Outpost's own services.
-	inst := openSeededInstance(t, dataDir, res.WorkspaceID, &fastArgon)
+	// Boot a real Instance over the seeded data directory pinned to the Showcase
+	// anchor clock so time-sensitive Upcoming/Overdue checks stay deterministic.
+	inst := openSeededInstance(t, dataDir, res.WorkspaceID, &fastArgon, clock.NewFake(anchor))
 
 	// 1. Mail: Personal account, custom folders, Kyoto thread (2 msgs, attachment, pinned, starred, unread), unread count 2.
 	folders, err := inst.Mail().ListFolders(t.Context(), res.WorkspaceID, res.MailAccountID)
@@ -536,14 +538,10 @@ func TestRunShowcaseWorkspace(t *testing.T) {
 	for _, col := range cols {
 		colCounts[col.Name] = col.TaskCount
 	}
-	for name, want := range map[string]int64{"Inbox": 2, "In Progress": 2, "Done": 2} {
+	for name, want := range map[string]int64{"Inbox": 2, "To Do": 6, "In Progress": 2, "Done": 2} {
 		if colCounts[name] != want {
 			t.Errorf("column %q count = %d, want %d (all: %+v)", name, colCounts[name], want, colCounts)
 		}
-	}
-	// T-16 sits in To Do with StartDate=2026-12-29 (Upcoming before that date, active on Board after).
-	if colCounts["To Do"] != 6 && colCounts["To Do"] != 7 {
-		t.Errorf("column \"To Do\" count = %d, want 6 (with T-16 upcoming) or 7 (all: %+v)", colCounts["To Do"], colCounts)
 	}
 	t03, err := inst.Tasks().GetTask(t.Context(), res.WorkspaceID, "T-03")
 	if err != nil {
@@ -715,7 +713,7 @@ func TestRunShowcaseDeterministic(t *testing.T) {
 		if err != nil {
 			t.Fatalf("seed.RunShowcase: %v", err)
 		}
-		inst := openSeededInstance(t, dir, res.WorkspaceID, &fastArgon)
+		inst := openSeededInstance(t, dir, res.WorkspaceID, &fastArgon, clock.NewFake(anchor))
 		defer func() { _ = inst.Close() }()
 		return res, captureShowcaseSnapshot(t, inst, res)
 	}
@@ -942,13 +940,14 @@ func captureShowcaseSnapshot(t *testing.T, inst *app.Instance, res seed.Result) 
 	return snap
 }
 
-func openSeededInstance(t *testing.T, dataDir, workspaceID string, fastArgon *app.Argon2Params) *app.Instance {
+func openSeededInstance(t *testing.T, dataDir, workspaceID string, fastArgon *app.Argon2Params, clk clock.Clock) *app.Instance {
 	t.Helper()
 	inst, err := app.New(app.Options{
 		Env: map[string]string{
 			"OUTPOST_DATA_DIR":   dataDir,
 			"OUTPOST_PUBLIC_URL": "http://127.0.0.1:8080",
 		},
+		Clock:            clk,
 		LogSink:          io.Discard,
 		SkipEnvBootstrap: true,
 		Argon2Params:     fastArgon,

@@ -54,8 +54,11 @@ func TestValidateSVG(t *testing.T) {
 		cases := map[string][]byte{
 			"empty":              nil,
 			"exceeds 32 KiB":     []byte(`<svg xmlns="http://www.w3.org/2000/svg" version="1.2" baseProfile="tiny-ps" viewBox="0 0 10 10"><title>Big</title><desc>` + strings.Repeat("a", MaxSVGBytes) + `</desc></svg>`),
-			"invalid utf8":       []byte("<svg xmlns=\"http://www.w3.org/2000/svg\" version=\"1.2\" baseProfile=\"tiny-ps\" viewBox=\"0 0 10 10\"><title>\xff</title></svg>"),
-			"ascii high byte":    []byte("<?xml version=\"1.0\" encoding=\"us-ascii\"?><svg xmlns=\"http://www.w3.org/2000/svg\" version=\"1.2\" baseProfile=\"tiny-ps\" viewBox=\"0 0 10 10\"><title>\xa9</title></svg>"),
+			"invalid utf8":          []byte("<svg xmlns=\"http://www.w3.org/2000/svg\" version=\"1.2\" baseProfile=\"tiny-ps\" viewBox=\"0 0 10 10\"><title>\xff</title></svg>"),
+			"late xml pi invalid":   []byte("<!-- \xff\xfe --><?xml version=\"1.0\" encoding=\"iso-8859-1\"?><svg xmlns=\"http://www.w3.org/2000/svg\" version=\"1.2\" baseProfile=\"tiny-ps\" viewBox=\"0 0 10 10\"><title>X</title></svg>"),
+			"late xml pi comment":   []byte("<!-- comment --><?xml version=\"1.0\" encoding=\"iso-8859-1\"?><svg xmlns=\"http://www.w3.org/2000/svg\" version=\"1.2\" baseProfile=\"tiny-ps\" viewBox=\"0 0 10 10\"><title>X</title></svg>"),
+			"late xml pi space":     []byte(" <?xml version=\"1.0\" encoding=\"iso-8859-1\"?><svg xmlns=\"http://www.w3.org/2000/svg\" version=\"1.2\" baseProfile=\"tiny-ps\" viewBox=\"0 0 10 10\"><title>X</title></svg>"),
+			"ascii high byte":       []byte("<?xml version=\"1.0\" encoding=\"us-ascii\"?><svg xmlns=\"http://www.w3.org/2000/svg\" version=\"1.2\" baseProfile=\"tiny-ps\" viewBox=\"0 0 10 10\"><title>\xa9</title></svg>"),
 			"unsupported enc":    []byte("<?xml version=\"1.0\" encoding=\"shift_jis\"?><svg xmlns=\"http://www.w3.org/2000/svg\" version=\"1.2\" baseProfile=\"tiny-ps\" viewBox=\"0 0 10 10\"><title>X</title></svg>"),
 			"nul byte":           []byte("<svg xmlns=\"http://www.w3.org/2000/svg\" version=\"1.2\" baseProfile=\"tiny-ps\" viewBox=\"0 0 10 10\"><title>A\x00B</title></svg>"),
 			"doctype entity":     []byte(`<!DOCTYPE svg [<!ENTITY x "boom">]><svg xmlns="http://www.w3.org/2000/svg" version="1.2" baseProfile="tiny-ps" viewBox="0 0 10 10"><title>X</title></svg>`),

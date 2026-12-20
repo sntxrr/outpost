@@ -1740,21 +1740,42 @@ func TestCalendarEventResponseIdempotencyWorkspaceIsolationHTTP(t *testing.T) {
 	// and queue only one organizer email.
 	const concurrentKey = "550e8400-e29b-41d4-a716-446655440300"
 	const workers = 4
-	results := make(chan int, workers)
+	type workerResult struct {
+		status int
+		err    error
+	}
+	results := make(chan workerResult, workers)
 	for range workers {
 		go func() {
-			hdrs := sameOriginHeaders(f.ti)
-			hdrs["If-Match"] = aliceAcceptedETag
-			hdrs["Idempotency-Key"] = concurrentKey
-			r, _ := doJSONReq(t, f.ti, http.MethodPost, aliceRespPath, map[string]any{
-				"status": "declined",
-			}, f.aliceCookie, hdrs)
-			results <- r.StatusCode
+			req, reqErr := http.NewRequestWithContext(t.Context(), http.MethodPost, f.ti.URL+aliceRespPath, strings.NewReader(`{"status":"declined"}`))
+			if reqErr != nil {
+				results <- workerResult{err: reqErr}
+				return
+			}
+			req.AddCookie(f.aliceCookie)
+			for k, v := range sameOriginHeaders(f.ti) {
+				req.Header.Set(k, v)
+			}
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("If-Match", aliceAcceptedETag)
+			req.Header.Set("Idempotency-Key", concurrentKey)
+			r, doErr := f.ti.Client.Do(req)
+			if doErr != nil {
+				results <- workerResult{err: doErr}
+				return
+			}
+			_, _ = io.Copy(io.Discard, r.Body)
+			_ = r.Body.Close()
+			results <- workerResult{status: r.StatusCode}
 		}()
 	}
 	for range workers {
-		if code := <-results; code != http.StatusOK {
-			t.Fatalf("concurrent idempotent calendar response status = %d, want 200", code)
+		res := <-results
+		if res.err != nil {
+			t.Fatalf("concurrent idempotent calendar response request error: %v", res.err)
+		}
+		if res.status != http.StatusOK {
+			t.Fatalf("concurrent idempotent calendar response status = %d, want 200", res.status)
 		}
 	}
 	waitSendAndFollowupSync(t, f.stream)
