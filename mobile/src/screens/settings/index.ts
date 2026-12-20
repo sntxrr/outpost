@@ -1,5 +1,45 @@
 export { AppearancePreviewCard } from './AppearancePreviewCard';
 export { AppearanceScreen, type AppearanceScreenProps } from './AppearanceScreen';
+export {
+  CalendarSettingsScreen,
+  type CalendarSettingsScreenProps,
+} from './CalendarSettingsScreen';
+export {
+  CALENDAR_DATE_FORMAT_OPTIONS,
+  CALENDAR_TIME_FORMAT_OPTIONS,
+  CALENDAR_WEEK_START_OPTIONS,
+  CLOCK_TIME_PATTERN,
+  DEFAULT_SYNCED_CALENDAR_PREFERENCES,
+  DEFAULT_SYNCED_TASKS_PREFERENCES,
+  TASKS_AUTO_ARCHIVE_OPTIONS,
+  TASKS_DEFAULT_DATE_REMINDER_OPTIONS,
+  TASKS_DEFAULT_TIMED_REMINDER_OPTIONS,
+  buildCalendarPreferencePatchBody,
+  buildTasksPreferencePatchBody,
+  buildWebCalendarImportSettingsUrl,
+  buildWebCalendarSyncSettingsUrl,
+  fetchCalendarSettingsPreferences,
+  fetchTasksSettingsPreferences,
+  getTasksTimedReminderLabel,
+  normalizeServerCalendarPreferences,
+  normalizeServerTasksPreferences,
+  patchCalendarPreferences,
+  patchTasksPreferences,
+  type CalendarPreferencePatch,
+  type FetchCalendarSettingsPreferencesResult,
+  type FetchTasksSettingsPreferencesResult,
+  type PatchCalendarPreferencesOptions,
+  type PatchCalendarPreferencesResult,
+  type PatchTasksPreferencesOptions,
+  type PatchTasksPreferencesResult,
+  type SettingsOptionItem,
+  type SyncedCalendarPreferences,
+  type SyncedTasksPreferences,
+  type TasksAutoArchive,
+  type TasksDefaultDateReminder,
+  type TasksDefaultTimedReminder,
+  type TasksPreferencePatch,
+} from './calendar-tasks-settings-service';
 export { MailSettingsScreen, type MailSettingsScreenProps } from './MailSettingsScreen';
 export {
   BUILT_IN_MAIL_VIEWS,
@@ -76,6 +116,7 @@ export {
   type SettingsSectionId,
 } from './SettingsScreen';
 export { StorageScreen, type StorageScreenProps } from './StorageScreen';
+export { TasksSettingsScreen, type TasksSettingsScreenProps } from './TasksSettingsScreen';
 export {
   clearRebuildableCache,
   formatStorageBytes,

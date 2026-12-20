@@ -1,9 +1,11 @@
 import {
   Activity,
+  CalendarDays,
   HardDrive,
   Mail,
   Palette,
   Shield,
+  SquareCheckBig,
   type LucideIcon,
 } from 'lucide-react-native';
 import React, { useEffect, useMemo, useState } from 'react';
@@ -32,13 +34,17 @@ import { syntheticUser } from '@/synthetic';
 import { useTheme } from '@/theme';
 
 import { AppearanceScreen } from './AppearanceScreen';
+import { CalendarSettingsScreen } from './CalendarSettingsScreen';
 import { MailSettingsScreen } from './MailSettingsScreen';
 import { SecurityScreen } from './SecurityScreen';
 import { StorageScreen } from './StorageScreen';
+import { TasksSettingsScreen } from './TasksSettingsScreen';
 
 export type SettingsSectionId =
   | 'appearance'
   | 'mail'
+  | 'calendar'
+  | 'tasks'
   | 'security'
   | 'storage'
   | 'dev-diagnostics';
@@ -57,8 +63,11 @@ export interface SettingsScreenProps {
 }
 
 /**
- * Unified User Settings host (#1047):
+ * Unified User Settings host (#1047, #1090, #1109):
  * - Appearance (Light/Dark/System + 14 palettes synced with `If-Match`, no mobile Surface picker)
+ * - Mail (local display prefs, connected accounts, synced swipe actions & triage, web handoff)
+ * - Calendar (time zone, week start, time/date format, default calendar, Birthdays & Tasks calendar, web handoff)
+ * - Tasks (auto-archive delay & default timed/date reminders)
  * - Security (sign-in status, unified `/api/v1/me/devices` list, remote & local Sign out, web Step-up handoff)
  * - Storage (live rebuildable cache size + Clear cache without signing out)
  * - Dev Diagnostics (visible ONLY when `isDevDiagnosticsEnabled()` is true)
@@ -88,6 +97,18 @@ export function SettingsScreen({
         label: 'Mail',
         subtitle: 'Accounts, swipes, display & triage',
         icon: Mail,
+      },
+      {
+        id: 'calendar',
+        label: 'Calendar',
+        subtitle: 'Time zone, formats & calendars',
+        icon: CalendarDays,
+      },
+      {
+        id: 'tasks',
+        label: 'Tasks',
+        subtitle: 'Auto-archive & default reminders',
+        icon: SquareCheckBig,
       },
       {
         id: 'security',
@@ -207,6 +228,10 @@ export function SettingsScreen({
     switch (activeSection) {
       case 'mail':
         return <MailSettingsScreen />;
+      case 'calendar':
+        return <CalendarSettingsScreen />;
+      case 'tasks':
+        return <TasksSettingsScreen />;
       case 'security':
         return <SecurityScreen />;
       case 'storage':
