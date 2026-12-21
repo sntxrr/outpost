@@ -44,6 +44,8 @@ describe('validateNoteSearch', () => {
   });
 
   it('preserves virtual in views while keeping them out of folder search scope', () => {
+    expect(validateNoteSearch({ in: 'recent' })).toEqual({ in: 'recent' });
+    expect(validateNoteSearch({ in: 'all', folder: 'recent' })).toEqual({ in: 'all' });
     expect(validateNoteSearch({ in: 'pinned' })).toEqual({ in: 'pinned' });
     expect(validateNoteSearch({ in: 'all', folder: 'pinned' })).toEqual({ in: 'all' });
     expect(validateNoteSearch({ folder: 'all' })).toEqual({});
@@ -55,6 +57,7 @@ describe('validateNoteSearch', () => {
 describe('isVirtualInView', () => {
   it('recognizes virtual views and rejects folder IDs or empty values', () => {
     expect(isVirtualInView('all')).toBe(true);
+    expect(isVirtualInView('recent')).toBe(true);
     expect(isVirtualInView('pinned')).toBe(true);
     expect(isVirtualInView('deleted')).toBe(true);
     expect(isVirtualInView('itm_abc123')).toBe(false);

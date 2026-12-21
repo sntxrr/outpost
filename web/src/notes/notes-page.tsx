@@ -4,7 +4,7 @@ import { BookOpen, ChevronDown, ChevronLeft, FolderInput, LayoutTemplate, Pin, S
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { apiClient } from '../api/client';
 import { newIdempotencyKey } from '../api/idempotency';
-import { preferencesQuery } from '../api/queries';
+import { preferencesQuery, useCapabilities } from '../api/queries';
 import { APIError, checkResponse, requireData } from '../api/result';
 import { SelectionCount, useSelectionController } from '../components/selection';
 import { Dialog } from '../components/ui/dialog';
@@ -29,7 +29,8 @@ import { configuredShortcuts, shortcutBinding } from '../shortcuts/registry';
 import { useShortcuts } from '../shortcuts/use-shortcuts';
 import { useAddToTasksController } from '../tasks/add-to-tasks';
 import {
-  createNoteRequest, getNoteRequest, isPinnedNotesListQueryKey, toMarkdownFilename, useNoteFolderStatus, useNotesList,
+  createNoteRequest, getNoteRequest, isNotesListQueryEnabled, isPinnedNotesListQueryKey, orderNotesForView,
+  serverSupportsNotesRecentView, toMarkdownFilename, useNoteFolderStatus, useNotesList,
   type ListedNote, type NoteDocument, type NoteFolder, type NoteList,
 } from './api';
 import { canShareNote, noteToShareableItem, type NoteMenuActions } from './note-actions';
@@ -161,6 +162,8 @@ export function NotesPage({ userID, search }: { userID: string; search: NoteSear
   const [dropTargetID, setDropTargetID] = useState<string>();
 
   const foldersQuery = useNoteFolderStatus(userID);
+  const capabilitiesQuery = useCapabilities(userID);
+  const serverSupportsRecent = serverSupportsNotesRecentView(capabilitiesQuery.data);
   const prefs = useNotesPreferences(userID);
   const folders = foldersQuery.data?.items ?? [];
   const formerFolders = foldersQuery.data?.former_folders ?? [];
@@ -175,6 +178,7 @@ export function NotesPage({ userID, search }: { userID: string; search: NoteSear
   const [openedNote, setOpenedNote] = useState<{ id: string; parent: string; path: string }>();
   const openedParent = noteID && openedNote?.id === noteID ? openedNote.parent : undefined;
   const deletedView = search.in === 'deleted';
+  const recentView = search.in === 'recent';
   const pinnedView = search.in === 'pinned';
   const selectedID = isVirtualInView(search.in) ? undefined : search.in ?? openedParent ?? root?.id;
   const selectedRoot = folders.find((folder) => folder.id === selectedID);
@@ -188,8 +192,14 @@ export function NotesPage({ userID, search }: { userID: string; search: NoteSear
     path: crumbs.map((crumb) => crumb.name).join('/'),
   };
   const ancestors = useMemo(() => new Set(crumbs.slice(0, -1).map((crumb) => crumb.id)), [crumbs]);
-  const view: NotesView = selectedFolder ? { kind: 'folder', folder: selectedFolder } : pinnedView ? { kind: 'pinned' } : { kind: 'all' };
-  const linkIn = selectedFolder ? selectedFolder.id : pinnedView ? 'pinned' : 'all';
+  const view: NotesView = selectedFolder
+    ? { kind: 'folder', folder: selectedFolder }
+    : recentView
+      ? { kind: 'recent' }
+      : pinnedView
+        ? { kind: 'pinned' }
+        : { kind: 'all' };
+  const linkIn = selectedFolder ? selectedFolder.id : recentView ? 'recent' : pinnedView ? 'pinned' : 'all';
   const createParent = deletedView ? undefined : selectedFolder ? (insideNotes ? selectedFolder : undefined) : root;
   // New folder stays in the folders pane while Recently deleted shows, and makes a top-level folder.
   const folderParent = deletedView ? root : createParent;
@@ -203,19 +213,27 @@ export function NotesPage({ userID, search }: { userID: string; search: NoteSear
 
   const listParentID = view.kind === 'folder' ? view.folder.id : undefined;
   const notesQuery = useNotesList(userID, {
-    sort: prefs.sort,
+    view: view.kind === 'recent' ? 'recent' : 'all',
+    sort: view.kind === 'recent' ? 'modified' : prefs.sort,
     parentID: listParentID,
     direct: Boolean(listParentID),
     preview: true,
-    enabled: Boolean(root) && !deletedView,
+    enabled: isNotesListQueryEnabled({
+      hasRoot: Boolean(root),
+      deletedView,
+      viewKind: view.kind,
+      capabilitiesPending: capabilitiesQuery.isPending,
+    }),
     pinned: view.kind === 'pinned',
+    serverRecent: serverSupportsRecent,
   });
   const rawNotes = useMemo(() => notesQuery.data?.pages.flatMap((page) => page.items ?? []) ?? [], [notesQuery.data]);
-  const pinnedNotes = useMemo(() => rawNotes.filter((note) => note.pinned), [rawNotes]);
-  const otherNotes = useMemo(() => rawNotes.filter((note) => !note.pinned), [rawNotes]);
-  const orderedNotes = useMemo(() => [...pinnedNotes, ...otherNotes], [pinnedNotes, otherNotes]);
+  const { ordered: orderedNotes, pinned: pinnedNotes, others: otherNotes } = useMemo(
+    () => orderNotesForView(rawNotes, view.kind, serverSupportsRecent),
+    [rawNotes, view.kind, serverSupportsRecent],
+  );
 
-  const selectionResetKey = `${userID}|${deletedView ? 'deleted' : view.kind === 'folder' ? view.folder.id : view.kind}|${prefs.sort}|${searching ? 'search' : 'list'}`;
+  const selectionResetKey = `${userID}|${deletedView ? 'deleted' : view.kind === 'folder' ? view.folder.id : view.kind}|${view.kind === 'recent' ? 'modified' : prefs.sort}|${searching ? 'search' : 'list'}`;
   const selection = useSelectionController<ListedNote>({
     items: orderedNotes,
     getKey: (note) => note.id,
@@ -1202,6 +1220,8 @@ export function NotesPage({ userID, search }: { userID: string; search: NoteSear
     <NotesFolderPane folders={folders} nav={foldersScreen || scratchpadView ? { ...folderNav, selectedID: undefined } : folderNav}
       allSelected={view.kind === 'all' && !deletedView && !scratchpadView && !foldersScreen} totalCount={totalCount}
       onAll={() => showView('all')}
+      recentSelected={view.kind === 'recent' && !deletedView && !scratchpadView && !foldersScreen}
+      onRecent={() => showView('recent')}
       pinnedSelected={view.kind === 'pinned' && !deletedView && !scratchpadView && !foldersScreen} pinnedCount={pinnedCount}
       onPinned={() => showView('pinned')}
       scratchpadSelected={scratchpadView && !foldersScreen}
@@ -1224,8 +1244,22 @@ export function NotesPage({ userID, search }: { userID: string; search: NoteSear
   );
 
   // While searching, the list shows results, not the selected folder's notes.
-  const title = deletedView ? 'Recently deleted' : searching ? 'Search' : view.kind === 'all' ? 'All notes' : view.kind === 'pinned' ? 'Pinned' : view.folder.name;
-  const count = view.kind === 'all' ? totalCount : view.kind === 'pinned' ? pinnedCount : counts.get(view.folder.id) ?? 0;
+  const title = deletedView
+    ? 'Recently deleted'
+    : searching
+      ? 'Search'
+      : view.kind === 'all'
+        ? 'All notes'
+        : view.kind === 'recent'
+          ? 'Recent'
+          : view.kind === 'pinned'
+            ? 'Pinned'
+            : view.folder.name;
+  const count = view.kind === 'all' || view.kind === 'recent'
+    ? totalCount
+    : view.kind === 'pinned'
+      ? pinnedCount
+      : counts.get(view.folder.id) ?? 0;
   const error = createNote.error ?? pin.error ?? batchPin.error ?? dropMove.error ?? duplicate.error ?? prefs.error;
   const allSelectedPinned = selection.selectedItems.length > 0 && selection.selectedItems.every((note) => note.pinned);
   const settingsFooter = <SidebarSettingsLink to="/settings/notes" label="Notes settings" testID="notes-settings-link" />;
@@ -1281,7 +1315,7 @@ export function NotesPage({ userID, search }: { userID: string; search: NoteSear
         <div className="notes-list-actions">
           {canWrite && prefs.templatesFolderID && createParent && <IconButton icon={LayoutTemplate} label="New from template"
             onClick={() => setTemplateParent(createParent.id)} />}
-          {!deletedView && <NotesViewMenu prefs={prefs} />}
+          {!deletedView && <NotesViewMenu prefs={prefs} showSort={view.kind !== 'recent'} />}
         </div>
       </PillarBar>
       {error && <p className="drive-error" role="alert">{error instanceof APIError ? error.message : error.message || 'The Notes change could not be saved.'}</p>}
