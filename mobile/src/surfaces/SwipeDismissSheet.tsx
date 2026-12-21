@@ -5,7 +5,6 @@ import React, {
   useContext,
   useEffect,
   useMemo,
-  useRef,
   useState,
 } from 'react';
 import {
@@ -224,8 +223,7 @@ function SwipeDismissSheetHost({
   const { theme } = useTheme();
   const { colors, radii, spacing } = theme;
   const reduceMotionMode = reduceMotion ? ReduceMotion.Always : ReduceMotion.System;
-  const reduceMotionModeRef = useRef(reduceMotionMode);
-  reduceMotionModeRef.current = reduceMotionMode;
+  const [initialReduceMotionMode] = useState(reduceMotionMode);
   const layout = useResponsiveLayout();
   const insets = useSafeAreaInsets();
   const rawKeyboardHeight = useKeyboardHeight();
@@ -298,14 +296,14 @@ function SwipeDismissSheetHost({
     writeSV(mountedSV, true);
     writeSV(
       translateY,
-      withSpring(0, { ...SHEET_OPEN_SPRING_CONFIG, reduceMotion: reduceMotionModeRef.current }),
+      withSpring(0, { ...SHEET_OPEN_SPRING_CONFIG, reduceMotion: initialReduceMotionMode }),
     );
     return () => {
       writeSV(mountedSV, false);
       cancelAnimation(translateY);
       cancelAnimation(heightSV);
     };
-  }, [heightSV, mountedSV, translateY]);
+  }, [heightSV, initialReduceMotionMode, mountedSV, translateY]);
 
   // Bumped every time a gesture asks for a new detent. A controlled parent that keeps the
   // old index still re-runs the effect below, which springs the sheet back to that index.
