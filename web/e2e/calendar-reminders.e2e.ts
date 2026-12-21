@@ -424,7 +424,7 @@ test.describe('Calendar reminder Web Push', () => {
     const calSwitch = page.locator('#calendar-reminders').getByRole('switch', { name: 'Desktop notifications' });
     await calSwitch.click();
     await expect(calSwitch).toBeChecked();
-    await expect(page.getByTestId('push-browser-row')).toHaveCount(1);
+    await expect(page.locator('[data-testid="push-device-row"][data-current="true"]')).toHaveCount(1);
 
     const sw = await swPromise;
     registrationId = registrationId || await registrationReady;
