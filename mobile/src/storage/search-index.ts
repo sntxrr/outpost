@@ -22,8 +22,29 @@ import {
   splitWallDateTime,
   weekdayOfCivilDate,
 } from '../calendar-primitives/wall-clock';
-import type { CacheStore } from './cache-db';
+import {
+  DEFAULT_FTS_WRITE_CHUNK_SIZE,
+  serializeCacheFtsWrite,
+  type CacheStore,
+} from './cache-db';
 import type { SqliteBindValue, SqliteTransaction } from './types';
+
+function runChunkedFtsWrite<T>(
+  cache: CacheStore,
+  items: readonly T[],
+  writeChunk: (tx: SqliteTransaction, chunk: readonly T[], isLastChunk: boolean) => Promise<void>,
+): Promise<void> {
+  return serializeCacheFtsWrite(cache, async () => {
+    for (let offset = 0; offset < items.length; offset += DEFAULT_FTS_WRITE_CHUNK_SIZE) {
+      const end = Math.min(items.length, offset + DEFAULT_FTS_WRITE_CHUNK_SIZE);
+      const chunk = items.slice(offset, end);
+      const isLastChunk = end >= items.length;
+      await cache.withTransaction((tx) => writeChunk(tx, chunk, isLastChunk), {
+        priority: 'background',
+      });
+    }
+  });
+}
 
 export const DEFAULT_MAIL_SEARCH_RETENTION_CAP = 5_000;
 export const DEFAULT_OFFLINE_SEARCH_LIMIT = 25;
@@ -922,8 +943,8 @@ export async function upsertMailSearchItems(
   const maxMailItems = normalizeRetentionCap(options?.maxMailItems);
   const indexedAt = options?.now ?? new Date().toISOString();
 
-  await cache.withTransaction(async (tx) => {
-    for (const item of items) {
+  await runChunkedFtsWrite(cache, items, async (tx, chunk, isLastChunk) => {
+    for (const item of chunk) {
       const messageId = item.messageId.trim();
       if (!messageId) {
         continue;
@@ -980,7 +1001,9 @@ export async function upsertMailSearchItems(
       );
     }
 
-    await enforceMailRetentionCapTx(tx, maxMailItems);
+    if (isLastChunk) {
+      await enforceMailRetentionCapTx(tx, maxMailItems);
+    }
   });
 }
 
@@ -1229,8 +1252,8 @@ export async function upsertContactSearchItems(
   }
   const indexedAt = options?.now ?? new Date().toISOString();
 
-  await cache.withTransaction(async (tx) => {
-    for (const item of items) {
+  await runChunkedFtsWrite(cache, items, async (tx, chunk) => {
+    for (const item of chunk) {
       const contactId = item.contactId.trim();
       if (!contactId) {
         continue;
@@ -1274,8 +1297,8 @@ export async function upsertContactsFromSummaries(
   const indexedAt = options?.now ?? new Date().toISOString();
   const contextGroupId = options?.groupId?.trim() || null;
 
-  await cache.withTransaction(async (tx) => {
-    for (const contact of contacts) {
+  await runChunkedFtsWrite(cache, contacts, async (tx, chunk) => {
+    for (const contact of chunk) {
       const contactId = contact.id.trim();
       if (!contactId) {
         continue;
@@ -1364,35 +1387,40 @@ export async function upsertContactFromDetail(
   const lastName = (contact.last_name ?? '').trim();
   const displayName = resolveDisplayName(contact.display_name, firstName, lastName);
 
-  await cache.withTransaction(async (tx) => {
-    let groupIds: string[];
-    if (options?.groupIds !== undefined) {
-      groupIds = dedupeIds(options.groupIds);
-    } else {
-      const existing = await tx.getFirst<{ address_book_id: string; group_ids_json: string }>(
-        'SELECT address_book_id, group_ids_json FROM contacts_search_items WHERE contact_id = ?',
-        [contactId],
-      );
-      groupIds =
-        existing && existing.address_book_id === addressBookId
-          ? parseJsonStringArray(existing.group_ids_json)
-          : [];
-    }
+  await serializeCacheFtsWrite(cache, () =>
+    cache.withTransaction(
+      async (tx) => {
+        let groupIds: string[];
+        if (options?.groupIds !== undefined) {
+          groupIds = dedupeIds(options.groupIds);
+        } else {
+          const existing = await tx.getFirst<{ address_book_id: string; group_ids_json: string }>(
+            'SELECT address_book_id, group_ids_json FROM contacts_search_items WHERE contact_id = ?',
+            [contactId],
+          );
+          groupIds =
+            existing && existing.address_book_id === addressBookId
+              ? parseJsonStringArray(existing.group_ids_json)
+              : [];
+        }
 
-    await upsertContactRowTx(tx, {
-      contactId,
-      addressBookId,
-      groupIds,
-      displayName,
-      firstName,
-      lastName,
-      organization: (contact.organization ?? '').trim(),
-      emails,
-      phones,
-      etag: contact.etag?.trim() || null,
-      indexedAt,
-    });
-  });
+        await upsertContactRowTx(tx, {
+          contactId,
+          addressBookId,
+          groupIds,
+          displayName,
+          firstName,
+          lastName,
+          organization: (contact.organization ?? '').trim(),
+          emails,
+          phones,
+          etag: contact.etag?.trim() || null,
+          indexedAt,
+        });
+      },
+      { priority: 'background' },
+    ),
+  );
 }
 
 /**
@@ -1918,8 +1946,8 @@ export async function upsertCalendarSearchItems(
   }
   const indexedAt = options?.now ?? new Date().toISOString();
 
-  await cache.withTransaction(async (tx) => {
-    for (const item of items) {
+  await runChunkedFtsWrite(cache, items, async (tx, chunk) => {
+    for (const item of chunk) {
       const eventId = item.eventId.trim();
       if (!eventId) {
         continue;
@@ -1976,8 +2004,8 @@ export async function upsertCalendarEventsFromDocuments(
   }
   const indexedAt = options?.now ?? new Date().toISOString();
 
-  await cache.withTransaction(async (tx) => {
-    for (const event of events) {
+  await runChunkedFtsWrite(cache, events, async (tx, chunk) => {
+    for (const event of chunk) {
       const eventId = event.id.trim();
       if (!eventId) {
         continue;
@@ -2076,8 +2104,8 @@ export async function upsertCalendarOccurrences(
   }
   const indexedAt = options?.now ?? new Date().toISOString();
 
-  await cache.withTransaction(async (tx) => {
-    for (const occ of occurrences) {
+  await runChunkedFtsWrite(cache, occurrences, async (tx, chunk) => {
+    for (const occ of chunk) {
       const eventId = occ.id.trim();
       if (!eventId) {
         continue;
@@ -2888,14 +2916,16 @@ export async function evictCalendarSearchItems(
   if (ids.length === 0) {
     return 0;
   }
-  return cache.withTransaction(async (tx) => {
-    let total = 0;
-    for (const id of ids) {
-      const res = await tx.run('DELETE FROM calendar_search_items WHERE event_id = ?', [id]);
-      total += res.changes;
-    }
-    return total;
-  });
+  return serializeCacheFtsWrite(cache, () =>
+    cache.withTransaction(async (tx) => {
+      let total = 0;
+      for (const id of ids) {
+        const res = await tx.run('DELETE FROM calendar_search_items WHERE event_id = ?', [id]);
+        total += res.changes;
+      }
+      return total;
+    }),
+  );
 }
 
 export async function evictCalendarSearchItemsByCalendar(
@@ -2906,10 +2936,12 @@ export async function evictCalendarSearchItemsByCalendar(
   if (!trimmed) {
     return 0;
   }
-  return cache.withDatabase(async (db) => {
-    const res = await db.run('DELETE FROM calendar_search_items WHERE calendar_id = ?', [trimmed]);
-    return res.changes;
-  });
+  return serializeCacheFtsWrite(cache, () =>
+    cache.withDatabase(async (db) => {
+      const res = await db.run('DELETE FROM calendar_search_items WHERE calendar_id = ?', [trimmed]);
+      return res.changes;
+    }),
+  );
 }
 
 function normalizeTaskTag(raw: string | null | undefined): string {
@@ -3077,8 +3109,8 @@ export async function upsertTaskSearchItems(
   }
   const indexedAt = options?.now ?? new Date().toISOString();
 
-  await cache.withTransaction(async (tx) => {
-    for (const item of items) {
+  await runChunkedFtsWrite(cache, items, async (tx, chunk) => {
+    for (const item of chunk) {
       const taskId = item.taskId.trim();
       if (!taskId) {
         continue;
@@ -3455,14 +3487,16 @@ export async function evictTaskSearchItems(
   if (ids.length === 0) {
     return 0;
   }
-  return cache.withTransaction(async (tx) => {
-    let total = 0;
-    for (const id of ids) {
-      const res = await tx.run('DELETE FROM tasks_search_items WHERE task_id = ?', [id]);
-      total += res.changes;
-    }
-    return total;
-  });
+  return serializeCacheFtsWrite(cache, () =>
+    cache.withTransaction(async (tx) => {
+      let total = 0;
+      for (const id of ids) {
+        const res = await tx.run('DELETE FROM tasks_search_items WHERE task_id = ?', [id]);
+        total += res.changes;
+      }
+      return total;
+    }),
+  );
 }
 
 export async function evictTaskSearchItemsByColumn(
@@ -3473,10 +3507,12 @@ export async function evictTaskSearchItemsByColumn(
   if (!trimmed) {
     return 0;
   }
-  return cache.withDatabase(async (db) => {
-    const res = await db.run('DELETE FROM tasks_search_items WHERE column_id = ?', [trimmed]);
-    return res.changes;
-  });
+  return serializeCacheFtsWrite(cache, () =>
+    cache.withDatabase(async (db) => {
+      const res = await db.run('DELETE FROM tasks_search_items WHERE column_id = ?', [trimmed]);
+      return res.changes;
+    }),
+  );
 }
 
 interface RawNoteOfflineRow {
@@ -3647,96 +3683,122 @@ export async function upsertNotesOfflineText(
 
   const indexedAt = options?.now ?? new Date().toISOString();
 
-  return cache.withTransaction(async (tx) => {
-    for (const item of items) {
-      const noteId = item.noteId.trim();
-      if (!noteId) {
-        continue;
-      }
-      const tags = normalizeTaskTags(item.tags);
-      const tagsText = tags.join('\n');
-      const headings = (item.headings ?? []).map((h) => ({
-        level: Number(h.level),
-        text: String(h.text ?? ''),
-      }));
-      const content = item.content ?? '';
-      const contentBytes =
-        item.contentBytes !== undefined && Number.isFinite(item.contentBytes)
-          ? Math.max(0, Math.floor(item.contentBytes))
-          : utf8ByteLength(content);
-      const modifiedAt = (item.modifiedAt ?? '').trim();
-      const modifiedMs = parseDateMs(modifiedAt);
+  return serializeCacheFtsWrite(cache, async () => {
+    let result: { readonly evictedIds: readonly string[]; readonly remainingBytes: number } = {
+      evictedIds: [],
+      remainingBytes: 0,
+    };
 
-      await tx.run(
-        `INSERT INTO notes_offline_text (
-          note_id,
-          title,
-          name,
-          path,
-          rel_path,
-          parent_id,
-          note_folder_id,
-          in_note_folder,
-          pinned,
-          tags_json,
-          tags_text,
-          headings_json,
-          content,
-          content_bytes,
-          etag,
-          modified_at,
-          modified_ms,
-          indexed_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(note_id) DO UPDATE SET
-          title = excluded.title,
-          name = excluded.name,
-          path = excluded.path,
-          rel_path = excluded.rel_path,
-          parent_id = excluded.parent_id,
-          note_folder_id = excluded.note_folder_id,
-          in_note_folder = excluded.in_note_folder,
-          pinned = excluded.pinned,
-          tags_json = excluded.tags_json,
-          tags_text = excluded.tags_text,
-          headings_json = excluded.headings_json,
-          content = excluded.content,
-          content_bytes = excluded.content_bytes,
-          etag = excluded.etag,
-          modified_at = excluded.modified_at,
-          modified_ms = excluded.modified_ms,
-          indexed_at = excluded.indexed_at`,
-        [
-          noteId,
-          (item.title ?? '').trim(),
-          (item.name ?? '').trim(),
-          (item.path ?? '').trim(),
-          (item.relPath ?? '').trim(),
-          item.parentId?.trim() || null,
-          item.noteFolderId?.trim() || null,
-          item.inNoteFolder === false ? 0 : 1,
-          item.pinned ? 1 : 0,
-          JSON.stringify(tags),
-          tagsText,
-          JSON.stringify(headings),
-          content,
-          contentBytes,
-          (item.etag ?? '').trim(),
-          modifiedAt,
-          modifiedMs,
-          indexedAt,
-        ],
+    for (let offset = 0; offset < items.length; offset += DEFAULT_FTS_WRITE_CHUNK_SIZE) {
+      const end = Math.min(items.length, offset + DEFAULT_FTS_WRITE_CHUNK_SIZE);
+      const chunk = items.slice(offset, end);
+      const isLastChunk = end >= items.length;
+
+      const chunkResult = await cache.withTransaction(
+        async (tx) => {
+          for (const item of chunk) {
+            const noteId = item.noteId.trim();
+            if (!noteId) {
+              continue;
+            }
+            const tags = normalizeTaskTags(item.tags);
+            const tagsText = tags.join('\n');
+            const headings = (item.headings ?? []).map((h) => ({
+              level: Number(h.level),
+              text: String(h.text ?? ''),
+            }));
+            const content = item.content ?? '';
+            const contentBytes =
+              item.contentBytes !== undefined && Number.isFinite(item.contentBytes)
+                ? Math.max(0, Math.floor(item.contentBytes))
+                : utf8ByteLength(content);
+            const modifiedAt = (item.modifiedAt ?? '').trim();
+            const modifiedMs = parseDateMs(modifiedAt);
+
+            await tx.run(
+              `INSERT INTO notes_offline_text (
+                note_id,
+                title,
+                name,
+                path,
+                rel_path,
+                parent_id,
+                note_folder_id,
+                in_note_folder,
+                pinned,
+                tags_json,
+                tags_text,
+                headings_json,
+                content,
+                content_bytes,
+                etag,
+                modified_at,
+                modified_ms,
+                indexed_at
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+              ON CONFLICT(note_id) DO UPDATE SET
+                title = excluded.title,
+                name = excluded.name,
+                path = excluded.path,
+                rel_path = excluded.rel_path,
+                parent_id = excluded.parent_id,
+                note_folder_id = excluded.note_folder_id,
+                in_note_folder = excluded.in_note_folder,
+                pinned = excluded.pinned,
+                tags_json = excluded.tags_json,
+                tags_text = excluded.tags_text,
+                headings_json = excluded.headings_json,
+                content = excluded.content,
+                content_bytes = excluded.content_bytes,
+                etag = excluded.etag,
+                modified_at = excluded.modified_at,
+                modified_ms = excluded.modified_ms,
+                indexed_at = excluded.indexed_at`,
+              [
+                noteId,
+                (item.title ?? '').trim(),
+                (item.name ?? '').trim(),
+                (item.path ?? '').trim(),
+                (item.relPath ?? '').trim(),
+                item.parentId?.trim() || null,
+                item.noteFolderId?.trim() || null,
+                item.inNoteFolder === false ? 0 : 1,
+                item.pinned ? 1 : 0,
+                JSON.stringify(tags),
+                tagsText,
+                JSON.stringify(headings),
+                content,
+                contentBytes,
+                (item.etag ?? '').trim(),
+                modifiedAt,
+                modifiedMs,
+                indexedAt,
+              ],
+            );
+          }
+
+          if (!isLastChunk) {
+            return null;
+          }
+
+          if (options?.maxBytes !== undefined) {
+            return evictOfflineNotesToBudgetTx(tx, options.maxBytes);
+          }
+
+          const totalRow = await tx.getFirst<{ total: number }>(
+            'SELECT COALESCE(SUM(content_bytes), 0) AS total FROM notes_offline_text',
+          );
+          return { evictedIds: [], remainingBytes: Number(totalRow?.total ?? 0) };
+        },
+        { priority: 'background' },
       );
+
+      if (chunkResult) {
+        result = chunkResult;
+      }
     }
 
-    if (options?.maxBytes !== undefined) {
-      return evictOfflineNotesToBudgetTx(tx, options.maxBytes);
-    }
-
-    const totalRow = await tx.getFirst<{ total: number }>(
-      'SELECT COALESCE(SUM(content_bytes), 0) AS total FROM notes_offline_text',
-    );
-    return { evictedIds: [], remainingBytes: Number(totalRow?.total ?? 0) };
+    return result;
   });
 }
 
@@ -3857,7 +3919,11 @@ export async function evictOfflineNotesToBudget(
   cache: CacheStore,
   maxBytes: number,
 ): Promise<{ readonly evictedIds: readonly string[]; readonly remainingBytes: number }> {
-  return cache.withTransaction((tx) => evictOfflineNotesToBudgetTx(tx, maxBytes));
+  return serializeCacheFtsWrite(cache, () =>
+    cache.withTransaction((tx) => evictOfflineNotesToBudgetTx(tx, maxBytes), {
+      priority: 'background',
+    }),
+  );
 }
 
 export async function evictOfflineNotes(
@@ -3868,14 +3934,16 @@ export async function evictOfflineNotes(
   if (ids.length === 0) {
     return 0;
   }
-  return cache.withTransaction(async (tx) => {
-    let total = 0;
-    for (const id of ids) {
-      const res = await tx.run('DELETE FROM notes_offline_text WHERE note_id = ?', [id]);
-      total += res.changes;
-    }
-    return total;
-  });
+  return serializeCacheFtsWrite(cache, () =>
+    cache.withTransaction(async (tx) => {
+      let total = 0;
+      for (const id of ids) {
+        const res = await tx.run('DELETE FROM notes_offline_text WHERE note_id = ?', [id]);
+        total += res.changes;
+      }
+      return total;
+    }),
+  );
 }
 
 export async function evictOfflineNotesByFolder(
@@ -3886,13 +3954,15 @@ export async function evictOfflineNotesByFolder(
   if (!trimmed) {
     return 0;
   }
-  return cache.withDatabase(async (db) => {
-    const res = await db.run(
-      'DELETE FROM notes_offline_text WHERE note_folder_id = ? OR parent_id = ?',
-      [trimmed, trimmed],
-    );
-    return res.changes;
-  });
+  return serializeCacheFtsWrite(cache, () =>
+    cache.withDatabase(async (db) => {
+      const res = await db.run(
+        'DELETE FROM notes_offline_text WHERE note_folder_id = ? OR parent_id = ?',
+        [trimmed, trimmed],
+      );
+      return res.changes;
+    }),
+  );
 }
 
 /**
@@ -4026,8 +4096,8 @@ export async function upsertDriveSearchItems(
   }
   const indexedAt = options?.now ?? new Date().toISOString();
 
-  await cache.withTransaction(async (tx) => {
-    for (const item of items) {
+  await runChunkedFtsWrite(cache, items, async (tx, chunk) => {
+    for (const item of chunk) {
       const itemId = item.itemId.trim();
       if (!itemId) {
         continue;
@@ -4266,14 +4336,16 @@ export async function evictDriveSearchItems(
   if (ids.length === 0) {
     return 0;
   }
-  return cache.withTransaction(async (tx) => {
-    let total = 0;
-    for (const id of ids) {
-      const res = await tx.run('DELETE FROM drive_search_items WHERE item_id = ?', [id]);
-      total += res.changes;
-    }
-    return total;
-  });
+  return serializeCacheFtsWrite(cache, () =>
+    cache.withTransaction(async (tx) => {
+      let total = 0;
+      for (const id of ids) {
+        const res = await tx.run('DELETE FROM drive_search_items WHERE item_id = ?', [id]);
+        total += res.changes;
+      }
+      return total;
+    }),
+  );
 }
 
 /**
@@ -4329,10 +4401,12 @@ export async function evictDriveSearchItemsByParent(
   if (!trimmed) {
     return 0;
   }
-  return cache.withDatabase(async (db) => {
-    const res = await db.run('DELETE FROM drive_search_items WHERE parent_id = ?', [trimmed]);
-    return res.changes;
-  });
+  return serializeCacheFtsWrite(cache, () =>
+    cache.withDatabase(async (db) => {
+      const res = await db.run('DELETE FROM drive_search_items WHERE parent_id = ?', [trimmed]);
+      return res.changes;
+    }),
+  );
 }
 
 /**
@@ -4414,14 +4488,16 @@ export async function evictMailSearchItems(
   if (ids.length === 0) {
     return 0;
   }
-  return cache.withTransaction(async (tx) => {
-    let total = 0;
-    for (const id of ids) {
-      const res = await tx.run('DELETE FROM mail_search_items WHERE message_id = ?', [id]);
-      total += res.changes;
-    }
-    return total;
-  });
+  return serializeCacheFtsWrite(cache, () =>
+    cache.withTransaction(async (tx) => {
+      let total = 0;
+      for (const id of ids) {
+        const res = await tx.run('DELETE FROM mail_search_items WHERE message_id = ?', [id]);
+        total += res.changes;
+      }
+      return total;
+    }),
+  );
 }
 
 export async function evictMailSearchItemsByFolder(
@@ -4432,10 +4508,12 @@ export async function evictMailSearchItemsByFolder(
   if (!trimmed) {
     return 0;
   }
-  return cache.withDatabase(async (db) => {
-    const res = await db.run('DELETE FROM mail_search_items WHERE folder_id = ?', [trimmed]);
-    return res.changes;
-  });
+  return serializeCacheFtsWrite(cache, () =>
+    cache.withDatabase(async (db) => {
+      const res = await db.run('DELETE FROM mail_search_items WHERE folder_id = ?', [trimmed]);
+      return res.changes;
+    }),
+  );
 }
 
 export async function evictMailSearchItemsByAccount(
@@ -4446,10 +4524,12 @@ export async function evictMailSearchItemsByAccount(
   if (!trimmed) {
     return 0;
   }
-  return cache.withDatabase(async (db) => {
-    const res = await db.run('DELETE FROM mail_search_items WHERE account_id = ?', [trimmed]);
-    return res.changes;
-  });
+  return serializeCacheFtsWrite(cache, () =>
+    cache.withDatabase(async (db) => {
+      const res = await db.run('DELETE FROM mail_search_items WHERE account_id = ?', [trimmed]);
+      return res.changes;
+    }),
+  );
 }
 
 export async function evictMailSearchItemsByThread(
@@ -4460,10 +4540,12 @@ export async function evictMailSearchItemsByThread(
   if (!trimmed) {
     return 0;
   }
-  return cache.withDatabase(async (db) => {
-    const res = await db.run('DELETE FROM mail_search_items WHERE thread_id = ?', [trimmed]);
-    return res.changes;
-  });
+  return serializeCacheFtsWrite(cache, () =>
+    cache.withDatabase(async (db) => {
+      const res = await db.run('DELETE FROM mail_search_items WHERE thread_id = ?', [trimmed]);
+      return res.changes;
+    }),
+  );
 }
 
 export async function evictContactSearchItems(
@@ -4474,14 +4556,16 @@ export async function evictContactSearchItems(
   if (ids.length === 0) {
     return 0;
   }
-  return cache.withTransaction(async (tx) => {
-    let total = 0;
-    for (const id of ids) {
-      const res = await tx.run('DELETE FROM contacts_search_items WHERE contact_id = ?', [id]);
-      total += res.changes;
-    }
-    return total;
-  });
+  return serializeCacheFtsWrite(cache, () =>
+    cache.withTransaction(async (tx) => {
+      let total = 0;
+      for (const id of ids) {
+        const res = await tx.run('DELETE FROM contacts_search_items WHERE contact_id = ?', [id]);
+        total += res.changes;
+      }
+      return total;
+    }),
+  );
 }
 
 export async function evictContactSearchItemsByAddressBook(
@@ -4492,12 +4576,14 @@ export async function evictContactSearchItemsByAddressBook(
   if (!trimmed) {
     return 0;
   }
-  return cache.withDatabase(async (db) => {
-    const res = await db.run('DELETE FROM contacts_search_items WHERE address_book_id = ?', [
-      trimmed,
-    ]);
-    return res.changes;
-  });
+  return serializeCacheFtsWrite(cache, () =>
+    cache.withDatabase(async (db) => {
+      const res = await db.run('DELETE FROM contacts_search_items WHERE address_book_id = ?', [
+        trimmed,
+      ]);
+      return res.changes;
+    }),
+  );
 }
 
 async function removeContactGroupTx(tx: SqliteTransaction, groupId: string): Promise<number> {
@@ -4527,7 +4613,9 @@ export async function removeContactGroupFromSearchIndex(
   if (!trimmed) {
     return 0;
   }
-  return cache.withTransaction((tx) => removeContactGroupTx(tx, trimmed));
+  return serializeCacheFtsWrite(cache, () =>
+    cache.withTransaction((tx) => removeContactGroupTx(tx, trimmed)),
+  );
 }
 
 function isRelevantSearchIndexChange(change: SearchIndexSyncChange): boolean {
@@ -4664,6 +4752,9 @@ async function evictDriveAndNoteSubtreeTx(
  *   stale cached rows immediately so offline search never returns deleted,
  *   trashed, archived, or moved items under stale state.
  * - `notes`/`note_pin` updates toggle `pinned` in place without evicting the note body.
+ * - Chunked reconciliation is safe across partial-chunk interruption: `sync_cursor`
+ *   only advances in `catch-up.ts` after reconciliation completes, and every delete,
+ *   etag eviction, and pin update in this pass is idempotent on replay.
  */
 export async function reconcileSearchIndexForSyncChanges(
   cache: CacheStore,
@@ -4682,7 +4773,7 @@ export async function reconcileSearchIndexForSyncChanges(
     };
   }
 
-  return cache.withTransaction(async (tx) => {
+  return serializeCacheFtsWrite(cache, async () => {
     let mailEvicted = 0;
     let contactsEvicted = 0;
     let calendarEvicted = 0;
@@ -4691,7 +4782,11 @@ export async function reconcileSearchIndexForSyncChanges(
     let driveEvicted = 0;
     let recentItemsRemoved = 0;
 
-    for (const change of relevant) {
+    for (let offset = 0; offset < relevant.length; offset += DEFAULT_FTS_WRITE_CHUNK_SIZE) {
+      const chunk = relevant.slice(offset, offset + DEFAULT_FTS_WRITE_CHUNK_SIZE);
+      await cache.withTransaction(
+        async (tx) => {
+          for (const change of chunk) {
       const pillar = change.pillar.trim().toLowerCase();
       const resourceType = change.resource_type.trim().toLowerCase();
       const op = change.op.trim().toLowerCase();
@@ -4940,6 +5035,10 @@ export async function reconcileSearchIndexForSyncChanges(
           notesEvicted += del.changes;
         }
       }
+          }
+        },
+        { priority: 'background' },
+      );
     }
 
     return {

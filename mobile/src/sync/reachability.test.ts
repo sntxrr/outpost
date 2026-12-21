@@ -1,7 +1,9 @@
 import type { InstanceReachabilityState } from '../core/contracts';
+import { MOBILE_REQUEST_PRIORITY_HEADER } from '../core/http';
 import {
   DEFAULT_OFFLINE_DEBOUNCE_MS,
   classifyReachabilityFailure,
+  createInstanceHealthProbe,
   createInstanceReachabilityTracker,
 } from './reachability';
 import type { SyncClock, SyncTimerHandle } from './types';
@@ -264,5 +266,96 @@ describe('InstanceReachabilityTracker', () => {
         osNetworkConnected: false,
       }),
     ).toBe('network_offline');
+
+    // Cancelled/aborted requests must never be misattributed as unreachable.
+    const abortErr = new Error('The operation was aborted.');
+    abortErr.name = 'AbortError';
+    expect(
+      classifyReachabilityFailure({
+        error: abortErr,
+        osNetworkConnected: true,
+      }),
+    ).toBeNull();
+  });
+
+  it('runs coalesced critical health probes against /api/v1/meta and attributes outcomes accurately', async () => {
+    const { clock, advanceBy } = createManualClock();
+    const tracker = createInstanceReachabilityTracker({
+      clock,
+      offlineDebounceMs: DEFAULT_OFFLINE_DEBOUNCE_MS,
+    });
+    const seenRequests: { url: string; priority: string | null }[] = [];
+    let nextResolver: ((res: Response) => void) | null = null;
+    let mode: 'deferred' | 'fail' | 'hang' = 'deferred';
+
+    const fetchImpl: typeof fetch = jest.fn(async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const headers = new Headers(init?.headers);
+      seenRequests.push({
+        url,
+        priority: headers.get(MOBILE_REQUEST_PRIORITY_HEADER),
+      });
+      if (mode === 'fail') {
+        throw new TypeError('Network request failed');
+      }
+      if (mode === 'hang') {
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener(
+            'abort',
+            () => {
+              const err = new Error('Aborted');
+              err.name = 'AbortError';
+              reject(err);
+            },
+            { once: true },
+          );
+        });
+      }
+      return new Promise<Response>((resolve) => {
+        nextResolver = resolve;
+      });
+    });
+
+    const healthProbe = createInstanceHealthProbe({
+      instanceUrl: 'https://outpost.example.test/',
+      reachability: tracker,
+      fetchImpl,
+      clock,
+      timeoutMs: 2_000,
+    });
+
+    // Move tracker offline first.
+    tracker.recordFailure('instance_unreachable', { immediate: true });
+    expect(tracker.getState().status).toBe('offline');
+
+    // Two concurrent probes coalesce into a single critical GET /api/v1/meta.
+    const p1 = healthProbe.probe();
+    const p2 = healthProbe.probe();
+    expect(seenRequests).toHaveLength(1);
+    expect(seenRequests[0]).toEqual({
+      url: 'https://outpost.example.test/api/v1/meta',
+      priority: 'critical',
+    });
+
+    nextResolver!(new Response(JSON.stringify({ ok: true }), { status: 200 }));
+    await expect(Promise.all([p1, p2])).resolves.toEqual(['reachable', 'reachable']);
+    expect(tracker.getState().status).toBe('online');
+
+    // A probe timeout records failure and respects the 3s debounce.
+    mode = 'hang';
+    const timedOutProbe = healthProbe.probe();
+    advanceBy(2_000);
+    await expect(timedOutProbe).resolves.toBe('unreachable');
+    expect(tracker.getState().status).toBe('reconnecting');
+    advanceBy(DEFAULT_OFFLINE_DEBOUNCE_MS);
+    expect(tracker.getState().status).toBe('offline');
+
+    // A transport error also reports unreachable.
+    tracker.recordSuccess();
+    mode = 'fail';
+    await expect(healthProbe.probe()).resolves.toBe('unreachable');
+    expect(tracker.getState().status).toBe('reconnecting');
+
+    tracker.dispose();
   });
 });

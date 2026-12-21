@@ -1,4 +1,4 @@
-import { QueryClient } from '@tanstack/react-query';
+import { QueryClient, onlineManager } from '@tanstack/react-query';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -1099,6 +1099,110 @@ describe('MobileSyncEngine', () => {
       expect(catchUpRequests).toBe(catchUpsBeforeRetry + 1);
       expect(streams).toHaveLength(4);
     } finally {
+      engine.stop();
+      sharedReachability.dispose();
+      queryClient.clear();
+      await storage.close();
+      temp.cleanup();
+    }
+  });
+
+  it('continues running foreground health probes while onlineManager is paused offline and triggers immediate recovery once reachable', async () => {
+    const temp = createTempStorage();
+    const storage = await temp.open();
+    const queryClient = new QueryClient();
+    const lifecycle = createFakeForegroundSource('foreground');
+    const { clock, advanceBy } = createManualClock();
+    const sharedReachability = createInstanceReachabilityTracker({
+      clock,
+      offlineDebounceMs: 0,
+    });
+
+    const unsubOnlineBridge = sharedReachability.subscribe((state) => {
+      onlineManager.setOnline(state.status !== 'offline');
+    });
+
+    let serverHealthy = false;
+    let probeCount = 0;
+    const streams: ControllableSseStream[] = [];
+
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (!serverHealthy) {
+        throw new TypeError('Instance unreachable');
+      }
+      if (url.includes('/api/v1/sync/changes')) {
+        return new Response(JSON.stringify({ items: [], latest_seq: 7, has_more: false }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      const stream = createControllableSseStream({}, init?.signal);
+      streams.push(stream);
+      return stream.response;
+    };
+
+    const engine = createMobileSyncEngine({
+      instanceUrl: 'https://outpost.example.test',
+      cacheStore: storage.cache,
+      queryClient,
+      authSession: createAuthSession(),
+      foregroundLifecycle: lifecycle.source,
+      reachability: sharedReachability,
+      clock,
+      fetchImpl,
+      backoff: { initialDelayMs: 30_000, maxDelayMs: 30_000 },
+      healthProbe: {
+        intervalMs: 5_000,
+        probe: async () => {
+          probeCount += 1;
+          if (serverHealthy) {
+            sharedReachability.recordSuccess(clock.nowIso());
+          }
+        },
+      },
+    });
+
+    try {
+      engine.start();
+      await waitForSnapshot(
+        engine,
+        (s) => s.sseState === 'reconnecting' && s.reachability.status === 'offline',
+      );
+      expect(onlineManager.isOnline()).toBe(false);
+
+      // Queries are paused (onlineManager offline) and SSE backoff is 30s,
+      // yet the 5s health probe MUST still fire while in foreground.
+      advanceBy(5_000);
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(probeCount).toBe(1);
+      expect(onlineManager.isOnline()).toBe(false);
+
+      // Server recovers; next 5s probe restores reachability + onlineManager and
+      // immediately reconnects sync without waiting for the 30s backoff!
+      serverHealthy = true;
+      advanceBy(5_000);
+      await waitForSnapshot(
+        engine,
+        (s) => s.sseState === 'connected' && s.reachability.status === 'online',
+      );
+      expect(probeCount).toBe(2);
+      expect(onlineManager.isOnline()).toBe(true);
+      expect(streams).toHaveLength(1);
+
+      // Going offline while SSE still looks connected also arms health probes,
+      // and backgrounding pauses them cleanly.
+      serverHealthy = false;
+      sharedReachability.recordFailure('instance_unreachable', { immediate: true });
+      expect(onlineManager.isOnline()).toBe(false);
+      lifecycle.emit('background');
+      advanceBy(15_000);
+      await Promise.resolve();
+      expect(probeCount).toBe(2);
+    } finally {
+      unsubOnlineBridge();
+      onlineManager.setOnline(true);
       engine.stop();
       sharedReachability.dispose();
       queryClient.clear();
