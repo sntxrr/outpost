@@ -462,13 +462,14 @@ describe('Wave 1 Email list domain logic (mail-queries)', () => {
     expect(merged['msg:msg_150']?.photo_url).toBe('/api/v1/mail/messages/msg_150/bimi-logo');
   });
 
-  it('preserves healthy sender-photo chunks on partial batch failure and retries addresses alone when a combined chunk returns 404', async () => {
+  it('retries addresses alone when a combined chunk returns 404, and rejects mixed-chunk transient failures so partial maps are never cached', async () => {
     const items = Array.from({ length: 220 }, (_, idx) => ({
       from: { name: `User ${idx}`, address: `user${String(idx).padStart(3, '0')}@example.com` },
       latestMessageId: `msg_${String(idx).padStart(3, '0')}`,
     }));
 
-    const fakeClient = {
+    // 1. Combined chunk hits 404 (deleted msg_id) -> addresses-only fallback succeeds and merges with healthy chunks.
+    const fallback404Client = {
       POST: jest.fn(
         async (
           _path: string,
@@ -476,7 +477,6 @@ describe('Wave 1 Email list domain logic (mail-queries)', () => {
         ) => {
           const addresses = init?.body?.addresses ?? [];
           const messageIds = init?.body?.message_ids ?? [];
-          // Batch 1 (000..099): succeeds cleanly
           if (addresses.includes('user000@example.com')) {
             const batchItems: SenderPhoto[] = [
               {
@@ -492,11 +492,6 @@ describe('Wave 1 Email list domain logic (mail-queries)', () => {
               response: new Response(JSON.stringify({ items: batchItems }), { status: 200 }),
             };
           }
-          // Batch 2 (100..199): network rejection -> must not wipe Batch 1 or Batch 3
-          if (addresses.includes('user100@example.com')) {
-            throw new Error('transient batch failure');
-          }
-          // Batch 3 (200..219): combined request hits 404 (deleted msg_id), retry addresses-only succeeds
           if (addresses.includes('user200@example.com') && messageIds.length > 0) {
             return {
               data: undefined,
@@ -528,9 +523,46 @@ describe('Wave 1 Email list domain logic (mail-queries)', () => {
       ),
     } as unknown as OutpostApiClient;
 
-    const merged = await lookupMailSenderPhotosBatch(fakeClient, items);
+    const merged = await lookupMailSenderPhotosBatch(fallback404Client, items);
     expect(merged['email:user000@example.com']?.photo_url).toBe('/api/v1/contacts/cnt_000/photo');
     expect(merged['email:user200@example.com']?.photo_url).toBe('/api/v1/contacts/cnt_200/photo');
+
+    // 2. Mixed-chunk transient failure: Batch 1 returns photos, Batch 2 fails transiently -> MUST reject
+    //    so TanStack Query does not cache/persist a partial map leaving Batch 2 senders stuck as initials.
+    const mixedFailClient = {
+      POST: jest.fn(
+        async (_path: string, init?: { body?: { addresses?: string[] } }) => {
+          const addresses = init?.body?.addresses ?? [];
+          if (addresses.includes('user000@example.com')) {
+            const batchItems: SenderPhoto[] = [
+              {
+                email: 'user000@example.com',
+                contact_id: 'cnt_000',
+                photo_url: '/api/v1/contacts/cnt_000/photo',
+                source: 'contact',
+              },
+            ];
+            return {
+              data: { items: batchItems },
+              error: undefined,
+              response: new Response(JSON.stringify({ items: batchItems }), { status: 200 }),
+            };
+          }
+          if (addresses.includes('user100@example.com')) {
+            throw new Error('transient batch failure');
+          }
+          return {
+            data: { items: [] },
+            error: undefined,
+            response: new Response(JSON.stringify({ items: [] }), { status: 200 }),
+          };
+        },
+      ),
+    } as unknown as OutpostApiClient;
+
+    await expect(lookupMailSenderPhotosBatch(mixedFailClient, items)).rejects.toThrow(
+      'transient batch failure',
+    );
   });
 
   it('throws instead of returning empty {} when sender-photo lookup fails transiently or offline', async () => {

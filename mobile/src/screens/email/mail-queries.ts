@@ -995,6 +995,9 @@ export function buildOwnMailAddressSet(
  * matches `ownAddresses`), selects the most recent external correspondent from
  * `item.participants` (server-ordered oldest-first) so the row displays the
  * correspondent's Contact photo / initials rather than the User's own address.
+ * Note: server conversation summaries expose up to 4 distinct senders in
+ * `participants`, so threads with >4 senders or user-initiated threads with no
+ * replies yet fall back cleanly to what `participants` provides.
  * For flat rows, single-sender rows, or self-only threads, returns `item.from`
  * (or the first participant when `item.from` is absent).
  */
@@ -2012,21 +2015,20 @@ export async function lookupSenderPhotosForTargets(
     }),
   );
   const merged: SenderPhoto[] = [];
-  let succeededCount = 0;
   let firstError: unknown;
   let hasFailure = false;
   for (const outcome of settled) {
     if (outcome.status === 'fulfilled') {
-      succeededCount += 1;
       merged.push(...outcome.value);
     } else if (!hasFailure) {
       hasFailure = true;
       firstError = outcome.reason;
     }
   }
-  // Never resolve empty `{}` when transient/offline failures occurred so TanStack
-  // Query does not cache `{}` or clobber previously loaded avatars.
-  if (succeededCount === 0 || (hasFailure && merged.length === 0)) {
+  // Never resolve a partial or empty map when ANY chunk failed transiently or
+  // offline, so TanStack Query does not cache/persist an incomplete result and
+  // leave senders in the failed chunk stuck as initials.
+  if (hasFailure) {
     throw firstError instanceof Error
       ? firstError
       : new Error(String(firstError ?? 'Sender photo lookup failed'));

@@ -199,6 +199,7 @@ export function attachQueryCachePersistence(
   let disposed = false;
   let pendingTail: Promise<void> = Promise.resolve();
   const lastPersistedVersionByHash = new Map<string, string>();
+  const clearedEmptyPhotoHashes = new Set<string>();
   const pendingSnapshotsByHash = new Map<string, QuerySnapshotRecord>();
   const pendingDeletes = new Set<string>();
   let microtaskFlushScheduled = false;
@@ -270,13 +271,15 @@ export function attachQueryCachePersistence(
         if (
           query.state.status === 'success' &&
           isPhotoRecordKey(query.queryKey) &&
-          isEmptyPhotoRecord(query.state.data) &&
-          lastPersistedVersionByHash.has(query.queryHash)
+          isEmptyPhotoRecord(query.state.data)
         ) {
           lastPersistedVersionByHash.delete(query.queryHash);
           pendingSnapshotsByHash.delete(query.queryHash);
-          pendingDeletes.add(query.queryHash);
-          scheduleMicrotaskFlush();
+          if (!clearedEmptyPhotoHashes.has(query.queryHash)) {
+            clearedEmptyPhotoHashes.add(query.queryHash);
+            pendingDeletes.add(query.queryHash);
+            scheduleMicrotaskFlush();
+          }
         }
         return;
       }
@@ -284,6 +287,7 @@ export function attachQueryCachePersistence(
       if (lastPersistedVersionByHash.get(snapshot.queryHash) === versionKey) {
         return;
       }
+      clearedEmptyPhotoHashes.delete(snapshot.queryHash);
       lastPersistedVersionByHash.set(snapshot.queryHash, versionKey);
       pendingDeletes.delete(snapshot.queryHash);
       pendingSnapshotsByHash.set(snapshot.queryHash, snapshot);
@@ -292,6 +296,7 @@ export function attachQueryCachePersistence(
     }
     if (syncRemovals && event.type === 'removed') {
       const queryHash = event.query.queryHash || hashKey(event.query.queryKey);
+      clearedEmptyPhotoHashes.delete(queryHash);
       lastPersistedVersionByHash.delete(queryHash);
       pendingSnapshotsByHash.delete(queryHash);
       pendingDeletes.add(queryHash);

@@ -10,18 +10,19 @@ import {
 } from 'react-native';
 import { parse as parseSvgXml, SvgXml } from 'react-native-svg';
 
+import { DEFAULT_MOBILE_PROTOCOL_REVISION } from '../../modules/outpost-auth-store/src/types';
 import type { AutomaticFileCache } from '../storage/automatic-file-cache';
 import { writeScopedCacheFile } from '../storage/scoped-cache-file';
 import {
+  clearAuthorizedImageAuthRefreshSuppressed,
   clearAuthorizedImageCache as clearAuthorizedImageCacheImpl,
-  clearAuthorizedImageNotFound,
   clearInFlightAuthorizedImageFetch,
   evictAuthorizedImageCache as evictAuthorizedImageCacheImpl,
   getBoundedAuthorizedImageCache,
   getEvictionOnlyVersionForUrl,
   getInFlightAuthorizedImageFetch,
   getRetryVersionForUrl,
-  markAuthorizedImageNotFound,
+  markAuthorizedImageAuthRefreshSuppressed,
   notifyAuthorizedImageAuthRefreshed as notifyAuthorizedImageAuthRefreshedImpl,
   resolveAuthorizedImageTarget as resolveAuthorizedImageTargetImpl,
   setBoundedAuthorizedImageCache,
@@ -541,7 +542,7 @@ export function useAuthorizedImageUri(options: UseAuthorizedImageUriOptions): {
 
         const cacheIfCurrent = (media: ResolvedAuthorizedMedia): ResolvedAuthorizedMedia => {
           if (getEvictionOnlyVersionForUrl(urlToFetch) === startEvictionVersion) {
-            clearAuthorizedImageNotFound(urlToFetch);
+            clearAuthorizedImageAuthRefreshSuppressed(urlToFetch);
             setBoundedAuthorizedImageCache(urlToFetch, media);
           }
           return media;
@@ -574,7 +575,7 @@ export function useAuthorizedImageUri(options: UseAuthorizedImageUriOptions): {
           const attemptFetch = async (bearerToken: string | null): Promise<Response> => {
             const headers: Record<string, string> = {};
             if (!usedRuntimeApiFetch) {
-              headers[MOBILE_PROTOCOL_HEADER] = '1';
+              headers[MOBILE_PROTOCOL_HEADER] = String(DEFAULT_MOBILE_PROTOCOL_REVISION);
             }
             if (bearerToken) {
               headers.Authorization = `Bearer ${bearerToken}`;
@@ -590,11 +591,14 @@ export function useAuthorizedImageUri(options: UseAuthorizedImageUriOptions): {
 
           const token = (await getAccessToken()) ?? null;
           let res = await attemptFetch(token);
+          // `runtimeApiFetch` (`createRuntimeApiFetch`) already handles one 401 refresh + retry.
+          let attempted401Refresh = usedRuntimeApiFetch;
 
           if (res.status === 401 && !usedRuntimeApiFetch) {
             releaseUnreadResponseBody(res);
             const refreshedToken = await refreshTokenOn401(token);
             if (refreshedToken) {
+              attempted401Refresh = true;
               notifyAuthorizedImageAuthRefreshed();
               res = await attemptFetch(refreshedToken);
             }
@@ -608,13 +612,24 @@ export function useAuthorizedImageUri(options: UseAuthorizedImageUriOptions): {
             releaseUnreadResponseBody(res);
             if (res.status === 404) {
               if (getEvictionOnlyVersionForUrl(urlToFetch) === startEvictionVersion) {
-                markAuthorizedImageNotFound(urlToFetch);
+                markAuthorizedImageAuthRefreshSuppressed(urlToFetch);
               }
               if (existingDiskEntry && automaticFileCache) {
                 await automaticFileCache.remove(diskCacheKey).catch(() => undefined);
               }
-            }
-            if (res.status >= 500 && existingDiskEntry) {
+            } else if (res.status === 401) {
+              // Suppress further auth-refresh retries when a 401 persisted even
+              // after refreshing the token so multiple 401 images cannot ping-pong.
+              if (
+                attempted401Refresh &&
+                getEvictionOnlyVersionForUrl(urlToFetch) === startEvictionVersion
+              ) {
+                markAuthorizedImageAuthRefreshSuppressed(urlToFetch);
+              }
+              if (existingDiskEntry) {
+                return resolveCachedDiskMedia();
+              }
+            } else if ((res.status === 426 || res.status >= 500) && existingDiskEntry) {
               return resolveCachedDiskMedia();
             }
             return null;

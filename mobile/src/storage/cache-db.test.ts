@@ -422,6 +422,33 @@ describe('Cache SQLite database and TanStack Query persistence (ADR-0036)', () =
       expect(reader.getQueryData(mailEmptyObjKey)).toBeUndefined();
       expect(reader.getQueryData(searchEmptyMapKey)).toBeUndefined();
       expect(await store.listQuerySnapshots()).toEqual([]);
+
+      // Cold-start hydration of a non-empty photo snapshot -> later photo removal ({}) must delete
+      // the stale row from cache.db even though the new persistence handle never wrote it itself.
+      await store.saveQuerySnapshot({
+        queryHash: hashKey(nonEmptyKey),
+        queryKey: nonEmptyKey,
+        data: { 'email:ada@example.com': adaEntry },
+        dataUpdatedAt: 1_766_060_020_000,
+        etag: null,
+        latestSeq: null,
+        persistedAt: '2026-12-20T00:01:00.000Z',
+      });
+      const coldClient = new QueryClient();
+      const coldPersistence = attachQueryCachePersistence(coldClient, store);
+      try {
+        await hydrateQueryClientFromCache(coldClient, store);
+        expect(coldClient.getQueryData(nonEmptyKey)).toEqual({
+          'email:ada@example.com': adaEntry,
+        });
+
+        coldClient.setQueryData(nonEmptyKey, {});
+        await coldPersistence.flush();
+        expect(await store.listQuerySnapshots()).toEqual([]);
+      } finally {
+        await coldPersistence.dispose();
+        coldClient.clear();
+      }
     } finally {
       await persistence.dispose().catch(() => undefined);
       writer.clear();

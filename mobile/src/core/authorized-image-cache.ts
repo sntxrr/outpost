@@ -13,8 +13,19 @@ export interface ResolvedImageTarget {
 
 const resolvedImageCache = new Map<string, ResolvedAuthorizedMedia>();
 const inFlightImageFetches = new Map<string, Promise<ResolvedAuthorizedMedia | null>>();
-const notFoundImageUrls = new Set<string>();
+/**
+ * URLs that should NOT auto-retry on routine `notifyAuthorizedImageAuthRefreshed()`
+ * ticks (permanent 404s and 401s that persisted even after a token refresh),
+ * preventing ping-pong refresh loops across multiple unauthorized images.
+ * Cleared on explicit `evictAuthorizedImageCache` or `clearAuthorizedImageCache`.
+ */
+const authRefreshSuppressedAtEpoch = new Map<string, number>();
 
+/**
+ * Single strictly monotonic epoch counter (never resets on clear) so stamped
+ * eviction, auth-refresh, and sign-out versions can never collide or repeat.
+ */
+let nextEpoch = 1;
 let clearAllEpoch = 0;
 let authRefreshEpoch = 0;
 const evictedKeyEpochs = new Map<string, number>();
@@ -59,35 +70,41 @@ export function getEvictionOnlyVersionForUrl(url: string | null): number {
   const exactEpoch = evictedKeyEpochs.get(url) ?? 0;
   const pathname = extractUrlPathname(url);
   const pathEpoch = pathname ? (evictedPathEpochs.get(pathname) ?? 0) : 0;
-  return clearAllEpoch + exactEpoch + pathEpoch;
+  return Math.max(clearAllEpoch, exactEpoch, pathEpoch);
 }
 
 /**
  * Combined retry/eviction epoch for a URL. Includes `authRefreshEpoch` for
  * retryable failures so failed image latches clear when a fresh access token is
- * minted, while permanent 404 URLs wait for explicit cache eviction (e.g. a
- * Contact photo upload or Contacts SSE change) instead of re-fetching on every
- * routine token refresh.
+ * minted, while permanent 404s and post-refresh 401s wait for explicit cache
+ * eviction (e.g. Contact photo upload or Contacts SSE change) or cache clear.
  */
 export function getRetryVersionForUrl(url: string | null): number {
   const evictionVersion = getEvictionOnlyVersionForUrl(url);
-  if (url && notFoundImageUrls.has(url)) {
-    return evictionVersion;
+  if (url) {
+    const suppressedEpoch = authRefreshSuppressedAtEpoch.get(url);
+    if (suppressedEpoch !== undefined) {
+      return Math.max(evictionVersion, suppressedEpoch);
+    }
   }
-  return evictionVersion + authRefreshEpoch;
+  return Math.max(evictionVersion, authRefreshEpoch);
 }
 
-export function markAuthorizedImageNotFound(url: string): void {
-  notFoundImageUrls.add(url);
-  while (notFoundImageUrls.size > MAX_MEMORY_CACHE_ENTRIES) {
-    const oldest = notFoundImageUrls.values().next().value;
+export function markAuthorizedImageAuthRefreshSuppressed(url: string): void {
+  const frozenEpoch = getRetryVersionForUrl(url);
+  if (authRefreshSuppressedAtEpoch.has(url)) {
+    authRefreshSuppressedAtEpoch.delete(url);
+  }
+  authRefreshSuppressedAtEpoch.set(url, frozenEpoch);
+  while (authRefreshSuppressedAtEpoch.size > MAX_MEMORY_CACHE_ENTRIES) {
+    const oldest = authRefreshSuppressedAtEpoch.keys().next().value;
     if (oldest === undefined) break;
-    notFoundImageUrls.delete(oldest);
+    authRefreshSuppressedAtEpoch.delete(oldest);
   }
 }
 
-export function clearAuthorizedImageNotFound(url: string): void {
-  notFoundImageUrls.delete(url);
+export function clearAuthorizedImageAuthRefreshSuppressed(url: string): void {
+  authRefreshSuppressedAtEpoch.delete(url);
 }
 
 export function getBoundedAuthorizedImageCache(key: string): ResolvedAuthorizedMedia | undefined {
@@ -236,28 +253,31 @@ export function evictAuthorizedImageCache(
       removed += 1;
     }
   }
-  for (const key of [...notFoundImageUrls]) {
+  for (const key of [...authRefreshSuppressedAtEpoch.keys()]) {
     if (matchesEvictionTarget(key, trimmed, exactUrl)) {
-      notFoundImageUrls.delete(key);
+      authRefreshSuppressedAtEpoch.delete(key);
       evictedKeys.add(key);
     }
   }
 
-  // Bump per-key / per-pathname eviction version so ONLY AuthorizedImage instances
-  // matching the evicted target re-fetch (unrelated failed avatars stay untouched).
+  // Stamp a strictly monotonic per-key / per-pathname eviction epoch so ONLY
+  // AuthorizedImage instances matching the evicted target re-fetch.
   let notified = false;
   if (trimmed.startsWith('/')) {
     const pathname = extractUrlPathname(trimmed);
     if (pathname) {
-      evictedPathEpochs.set(pathname, (evictedPathEpochs.get(pathname) ?? 0) + 1);
+      evictedPathEpochs.set(pathname, nextEpoch++);
       notified = true;
     }
   } else {
     if (exactUrl) {
       evictedKeys.add(exactUrl);
     }
-    for (const key of evictedKeys) {
-      evictedKeyEpochs.set(key, (evictedKeyEpochs.get(key) ?? 0) + 1);
+    if (evictedKeys.size > 0) {
+      const stamp = nextEpoch++;
+      for (const key of evictedKeys) {
+        evictedKeyEpochs.set(key, stamp);
+      }
       notified = true;
     }
   }
@@ -270,31 +290,30 @@ export function evictAuthorizedImageCache(
 
 /**
  * Notifies mounted `AuthorizedImage` / `PersonAvatar` instances that a fresh
- * access token was obtained (or auth recovered), clearing latched failure states
- * so failed images retry without re-fetching already-cached healthy images.
+ * access token was obtained (or auth recovered), clearing retryable failure
+ * latches without re-fetching already-cached healthy images or suppressed URLs.
  */
 export function notifyAuthorizedImageAuthRefreshed(): void {
-  authRefreshEpoch += 1;
+  authRefreshEpoch = nextEpoch++;
   notifyCacheListeners();
 }
 
 /** Clears the in-memory authenticated image URI cache (called on sign-out / terminal wipe). */
 export function clearAuthorizedImageCache(): void {
-  const hadEntries =
+  const hadState =
     resolvedImageCache.size > 0 ||
     inFlightImageFetches.size > 0 ||
-    notFoundImageUrls.size > 0 ||
+    authRefreshSuppressedAtEpoch.size > 0 ||
     evictedKeyEpochs.size > 0 ||
     evictedPathEpochs.size > 0 ||
-    authRefreshEpoch > 0;
+    authRefreshEpoch > clearAllEpoch;
   resolvedImageCache.clear();
   inFlightImageFetches.clear();
-  notFoundImageUrls.clear();
+  authRefreshSuppressedAtEpoch.clear();
   evictedKeyEpochs.clear();
   evictedPathEpochs.clear();
-  authRefreshEpoch = 0;
-  if (hadEntries) {
-    clearAllEpoch += 1;
+  if (hadState) {
+    clearAllEpoch = nextEpoch++;
     notifyCacheListeners();
   }
 }
