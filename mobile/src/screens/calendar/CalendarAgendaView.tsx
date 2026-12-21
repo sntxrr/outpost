@@ -189,6 +189,9 @@ export interface CalendarAgendaViewProps {
   readonly onSelectEvent?: (item: ProjectedEventItem) => void;
   readonly onSelectTask?: (item: ProjectedTaskItem) => void;
   readonly onSelectBirthday?: (item: ProjectedBirthdayItem) => void;
+  readonly onLongPressEvent?: (item: ProjectedEventItem) => void;
+  readonly onLongPressTask?: (item: ProjectedTaskItem) => void;
+  readonly onLongPressBirthday?: (item: ProjectedBirthdayItem) => void;
   readonly onToggleTask?: (item: ProjectedTaskItem, nextDone: boolean) => void;
   readonly testID?: string;
 }
@@ -213,6 +216,9 @@ function CalendarAgendaViewInner({
   onSelectEvent,
   onSelectTask,
   onSelectBirthday,
+  onLongPressEvent,
+  onLongPressTask,
+  onLongPressBirthday,
   onToggleTask,
   testID = 'calendar-agenda-view',
 }: CalendarAgendaViewProps) {
@@ -594,7 +600,8 @@ function CalendarAgendaViewInner({
           <Pressable
             testID={`calendar-agenda-task-${scheduleItem.task.ref}`}
             onPress={onSelectTask ? () => onSelectTask(scheduleItem) : undefined}
-            disabled={!onSelectTask && !canToggle}
+            onLongPress={onLongPressTask ? () => onLongPressTask(scheduleItem) : undefined}
+            disabled={!onSelectTask && !onLongPressTask && !canToggle}
             accessibilityRole={onSelectTask ? 'button' : 'summary'}
             accessibilityLabel={`${scheduleItem.title}, Tasks calendar${scheduleItem.isOverdue ? ', Overdue' : ''}${scheduleItem.isCompletedToday ? ', Completed today' : ''}`}
             style={({ pressed }) => [
@@ -716,6 +723,9 @@ function CalendarAgendaViewInner({
           <Pressable
             testID={`calendar-agenda-birthday-${scheduleItem.contactId}`}
             onPress={onSelectBirthday ? () => onSelectBirthday(scheduleItem) : undefined}
+            onLongPress={
+              onLongPressBirthday ? () => onLongPressBirthday(scheduleItem) : undefined
+            }
             accessibilityRole={onSelectBirthday ? 'button' : 'summary'}
             accessibilityLabel={`${scheduleItem.title}, Birthdays, Read only`}
             style={({ pressed }) => [
@@ -749,6 +759,7 @@ function CalendarAgendaViewInner({
         <Pressable
           testID={`calendar-agenda-event-${scheduleItem.event.id}`}
           onPress={onSelectEvent ? () => onSelectEvent(scheduleItem) : undefined}
+          onLongPress={onLongPressEvent ? () => onLongPressEvent(scheduleItem) : undefined}
           accessibilityRole={onSelectEvent ? 'button' : 'summary'}
           accessibilityLabel={`${scheduleItem.title}, ${timeLabel.primary}, ${scheduleItem.calendarName}`}
           style={({ pressed }) => [
@@ -812,6 +823,9 @@ function CalendarAgendaViewInner({
       metrics.contentPaddingHorizontal,
       metrics.itemGap,
       metrics.itemRadius,
+      onLongPressBirthday,
+      onLongPressEvent,
+      onLongPressTask,
       onSelectBirthday,
       onSelectEvent,
       onSelectTask,
