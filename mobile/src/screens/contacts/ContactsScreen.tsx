@@ -1,9 +1,17 @@
 import type { OutpostApiClient } from '@outpost/api-client';
 import { useQueryClient } from '@tanstack/react-query';
+import * as Sharing from 'expo-sharing';
 import * as WebBrowser from 'expo-web-browser';
-import { AlertTriangle, ContactRound, RotateCcw, X } from 'lucide-react-native';
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { FlatList, Linking, Pressable, StyleSheet, Text, View } from 'react-native';
+import { ContactRound, Trash2 } from 'lucide-react-native';
+import React, {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from 'react';
+import { FlatList, Linking, StyleSheet, Text, View } from 'react-native';
 
 import { hasCapability, MOBILE_CAPABILITIES, type CapabilitySource } from '@/auth';
 import {
@@ -22,57 +30,91 @@ import {
   useOpenInAppTarget,
   useShellHeaderSlot,
   useShellRouteReselect,
+  type ComposerRecipient,
   type ShellHeaderSlotConfig,
 } from '@/navigation';
+import { CONTACTS_PENDING_ACTIONS, type PendingChangesEngine } from '@/queue';
+import { AddToTasksSheet } from '@/screens/tasks/AddToTasksSheet';
 import { recordRecentOpenedItem, type CacheStore } from '@/storage';
-import { TwoPaneLayout } from '@/surfaces';
+import {
+  removeScopedCacheFile,
+  writeScopedCacheFile,
+} from '@/storage/scoped-cache-file';
+import {
+  ActionSheet,
+  ConfirmSheet,
+  TwoPaneLayout,
+  showToast,
+  type ActionSheetAction,
+} from '@/surfaces';
 import { useTheme } from '@/theme';
 
 import { openUnifiedSearch } from '../search/search-bus';
 
+import {
+  ContactCalendarHandoffSheet,
+  type ContactCalendarHandoffSeed,
+} from './ContactCalendarHandoffSheet';
 import { ContactDetailPane, registerContactsOverlayRenderer } from './ContactDetailPane';
 import { ContactEditorSheet, type CroppedContactPhoto } from './ContactEditorSheet';
 import { ContactsDrawerContent } from './ContactsDrawerContent';
 import { ContactsListPane } from './ContactsListPane';
 import { ContactsTrashView } from './ContactsTrashView';
 import {
+  OFFLINE_CONTACTS_EDIT_MESSAGE,
+  addContactMailVIP,
+  buildPhoneSmsUrl,
+  buildPhoneTelUrl,
   buildWebCalendarContactsSettingsUrl,
+  contactsQueryKeys,
   copyOrMoveSingleContact,
   createAddressBook,
   createContactGroup,
   deleteAddressBook,
-  deleteContact,
   deleteContactGroup,
   deleteContactsTrashItem,
   emptyContactsTrash,
+  exportContactsVCard,
+  fetchContactDetail,
   fetchGroupMemberRecipients,
+  findContactMailVIP,
   formatContactDisplayName,
   getContactsSyncIssues,
   invalidateContactsQueries,
   isSyncedAddressBook,
+  isValidEmailAddress,
+  removeContactMailVIP,
   renameContactGroup,
   resolveDefaultContactsScope,
   resolveDefaultWritableBookId,
   restoreContactsTrashItem,
   runBulkAddToGroup,
   runBulkCopyOrMove,
-  runBulkDelete,
   updateAddressBook,
   useAddressBooksQuery,
   useAllContactGroupsQuery,
   useContactsIndexQuery,
   useContactsListQuery,
   useContactsTrashQuery,
+  useMailAccountsQuery,
+  useMailVIPsQuery,
   useSyncConnectionsQuery,
   type AddressBook,
   type ContactDetail,
+  type ContactDetailResult,
   type ContactIndexSection,
   type ContactSort,
   type ContactSummary,
   type ContactsScope,
   type ContactsTrashSummaryResource,
   type GroupSummary,
+  type MailVIPListResponse,
 } from './contacts-queries';
+import {
+  executeContactsDelete,
+  useLiveContactsConnection,
+  type ContactDeleteTarget,
+} from './contacts-trash-actions';
 
 const EMPTY_BOOKS: readonly AddressBook[] = [];
 const EMPTY_GROUPS_BY_BOOK: Readonly<Record<string, readonly GroupSummary[]>> = {};
@@ -96,6 +138,8 @@ export interface ContactsScreenProps {
   readonly instanceUrl?: string | null;
   /** Optional SQLite CacheStore override for FTS5 indexing (defaults to `MobileRuntime.storage.cache`). */
   readonly cacheStore?: CacheStore | null;
+  /** Optional `PendingChangesEngine` override for offline deletes (defaults to `MobileRuntime.queueEngine`). */
+  readonly queueEngine?: PendingChangesEngine | null;
   /** Explicit offline override for tests (defaults to `CoreRuntime.reachability.status === 'offline'`). */
   readonly isOffline?: boolean;
   /** Injectable URL opener for `tel:`, `sms:`, and Maps links. */
@@ -106,6 +150,8 @@ export interface ContactsScreenProps {
   readonly copyToClipboard?: (text: string) => Promise<void>;
   /** Injectable `.vcf` exporter for Contact detail Export action. */
   readonly exportVCard?: (contactId: string, displayName: string) => Promise<void>;
+  /** Injectable multi-contact `.vcf` exporter for bulk Export action. */
+  readonly exportBatchVCard?: (contacts: readonly ContactSummary[]) => Promise<void>;
   /** Injectable photo picker/cropper for Contact editor tests. */
   readonly pickAndCropPhoto?: () => Promise<CroppedContactPhoto | null>;
   /** Optional handler invoked when tapping `"Show all in Mail"` in Recent Mail. */
@@ -126,6 +172,19 @@ async function defaultOpenWebBrowser(url: string): Promise<void> {
   } catch {
     await Linking.openURL(url);
   }
+}
+
+function sanitizeVCardBundleFilename(contacts: readonly ContactSummary[]): string {
+  if (contacts.length === 1) {
+    const single = contacts[0]!;
+    const name = formatContactDisplayName(single, 'first');
+    const slug = name
+      .trim()
+      .replace(/[^a-zA-Z0-9._-]+/g, '_')
+      .replace(/^_+|_+$/g, '');
+    return `${slug || single.id}.vcf`;
+  }
+  return `contacts-${contacts.length}.vcf`;
 }
 
 function getErrorMessage(error: unknown): string {
@@ -160,22 +219,18 @@ interface PendingDeletePrompt {
   readonly followingTaskCount: number;
 }
 
-interface SingleDeleteUndoToast {
-  readonly contactId: string;
-  readonly displayName: string;
-  readonly deletedTasksNote: boolean;
-}
-
 export function ContactsScreen({
   apiClient: apiClientProp,
   capabilities: capabilitiesProp,
   instanceUrl: instanceUrlProp,
   cacheStore: cacheStoreProp,
+  queueEngine: queueEngineProp,
   isOffline: isOfflineProp,
   openUrl,
   openWebBrowser = defaultOpenWebBrowser,
   copyToClipboard,
   exportVCard,
+  exportBatchVCard,
   pickAndCropPhoto,
   onShowAllInMail,
   renderDetailPane,
@@ -186,13 +241,18 @@ export function ContactsScreen({
   const queryClient = useQueryClient();
   const layout = useResponsiveLayout();
   const { theme } = useTheme();
-  const { colors, radii, spacing, typography } = theme;
+  const { colors, spacing, typography } = theme;
 
   const apiClient = apiClientProp !== undefined ? apiClientProp : (coreRuntime?.apiClient ?? null);
   const isOffline =
     isOfflineProp !== undefined
       ? isOfflineProp
       : coreRuntime?.reachability.status === 'offline';
+  const queueEngine =
+    queueEngineProp !== undefined ? queueEngineProp : (mobileRuntime?.queueEngine ?? null);
+  const automaticCacheDir = mobileRuntime?.storage?.layout.automaticCacheDir;
+  const automaticFileCache = mobileRuntime?.automaticFileCache;
+  const getLiveConnection = useLiveContactsConnection(apiClient, isOffline);
   const sessionCapabilities =
     coreRuntime?.authSession.state.status === 'signed_in'
       ? coreRuntime.authSession.state.capabilities
@@ -234,7 +294,59 @@ export function ContactsScreen({
   const [trashError, setTrashError] = useState<string | null>(null);
   const [editorState, setEditorState] = useState<ContactEditorState | null>(null);
   const [deletePrompt, setDeletePrompt] = useState<PendingDeletePrompt | null>(null);
-  const [undoToast, setUndoToast] = useState<SingleDeleteUndoToast | null>(null);
+  const [bulkSyncedDeleteTargets, setBulkSyncedDeleteTargets] = useState<
+    readonly ContactDeleteTarget[] | null
+  >(null);
+  const [calendarHandoffSeed, setCalendarHandoffSeed] =
+    useState<ContactCalendarHandoffSeed | null>(null);
+  const [bulkAddToTasksTarget, setBulkAddToTasksTarget] = useState<{
+    readonly id: string;
+    readonly title: string;
+  } | null>(null);
+
+  const subscribeQueue = useCallback(
+    (listener: () => void) => (queueEngine ? queueEngine.subscribe(listener) : () => undefined),
+    [queueEngine],
+  );
+  const getQueueSnapshot = useCallback(
+    () => (queueEngine ? queueEngine.getSnapshot() : null),
+    [queueEngine],
+  );
+  const queueSnapshot = useSyncExternalStore(
+    subscribeQueue,
+    getQueueSnapshot,
+    () => null,
+  );
+
+  const hiddenDeleteIds = useMemo<ReadonlySet<string>>(() => {
+    if (!queueSnapshot) {
+      return new Set();
+    }
+    const ids = new Set<string>();
+    for (const item of queueSnapshot.items) {
+      if (item.action === CONTACTS_PENDING_ACTIONS.CONTACT_DELETE && item.entityId) {
+        ids.add(item.entityId);
+      }
+    }
+    return ids;
+  }, [queueSnapshot]);
+
+  const prevQueuedDeleteIdsRef = useRef<ReadonlySet<string>>(hiddenDeleteIds);
+
+  useEffect(() => {
+    const prev = prevQueuedDeleteIdsRef.current;
+    prevQueuedDeleteIdsRef.current = hiddenDeleteIds;
+    let drainedAny = false;
+    for (const id of prev) {
+      if (!hiddenDeleteIds.has(id)) {
+        drainedAny = true;
+        break;
+      }
+    }
+    if (drainedAny && !getLiveConnection().isOffline) {
+      void invalidateContactsQueries(queryClient);
+    }
+  }, [getLiveConnection, hiddenDeleteIds, queryClient]);
 
   const flatListRef = useRef<FlatList<ContactSummary> | null>(null);
 
@@ -332,14 +444,14 @@ export function ContactsScreen({
     const seen = new Set<string>();
     for (const page of listQuery.data.pages) {
       for (const item of page.items) {
-        if (!seen.has(item.id)) {
+        if (!seen.has(item.id) && !hiddenDeleteIds.has(item.id)) {
           seen.add(item.id);
           merged.push(item);
         }
       }
     }
     return merged;
-  }, [listQuery.data]);
+  }, [hiddenDeleteIds, listQuery.data]);
 
   const sections = indexQuery.data?.sections ?? EMPTY_SECTIONS;
   const totalCount = indexQuery.data?.total_count ?? contacts.length;
@@ -532,6 +644,11 @@ export function ContactsScreen({
     setSelectedIds(new Set());
   }, []);
 
+  const handleSelectAllContacts = useCallback(() => {
+    setSelectionMode(true);
+    setSelectedIds(new Set(contacts.map((c) => c.id)));
+  }, [contacts]);
+
   const handleOpenSyncSettings = useCallback(() => {
     const url = buildWebCalendarContactsSettingsUrl(instanceUrl);
     if (!url) {
@@ -686,6 +803,263 @@ export function ContactsScreen({
     [contacts, selectedIds],
   );
 
+  const singleSelectedContact =
+    selectionMode && selectedContactObjects.length === 1 ? selectedContactObjects[0]! : null;
+  const singleBulkMailAccountsQuery = useMailAccountsQuery(
+    apiClient,
+    !isOffline && singleSelectedContact !== null,
+  );
+  const singleBulkMailVipsQuery = useMailVIPsQuery(
+    apiClient,
+    !isOffline && singleSelectedContact !== null,
+  );
+  const singleBulkShowMailVip =
+    (singleBulkMailAccountsQuery.data?.length ?? 0) > 0 &&
+    singleBulkMailVipsQuery.data !== undefined;
+  const singleBulkMailVipItems = singleBulkMailVipsQuery.data?.items;
+  const singleBulkActiveVip = useMemo(
+    () =>
+      singleSelectedContact
+        ? findContactMailVIP(singleBulkMailVipItems, singleSelectedContact.id)
+        : undefined,
+    [singleBulkMailVipItems, singleSelectedContact],
+  );
+
+  const handleCallSingleContact = useCallback(
+    (contact: ContactSummary) => {
+      const uri = contact.phone ? buildPhoneTelUrl(contact.phone) : null;
+      if (!uri) {
+        return;
+      }
+      const launcher = openUrl ?? ((url: string) => Linking.openURL(url));
+      void launcher(uri).catch(() => undefined);
+    },
+    [openUrl],
+  );
+
+  const handleMessageSingleContact = useCallback(
+    (contact: ContactSummary) => {
+      const uri = contact.phone ? buildPhoneSmsUrl(contact.phone) : null;
+      if (!uri) {
+        return;
+      }
+      const launcher = openUrl ?? ((url: string) => Linking.openURL(url));
+      void launcher(uri).catch(() => undefined);
+    },
+    [openUrl],
+  );
+
+  const handleEmailSingleContact = useCallback(
+    (contact: ContactSummary) => {
+      const email = contact.email?.trim() ?? '';
+      if (!isValidEmailAddress(email)) {
+        return;
+      }
+      const name = formatContactDisplayName(contact, 'first');
+      openComposer({
+        mode: 'new',
+        to: [name && name !== email ? { email, name } : { email }],
+        source: 'contacts',
+      });
+    },
+    [],
+  );
+
+  const handleEditSingleContact = useCallback(
+    async (contact: ContactSummary) => {
+      if (!apiClient || isOffline) {
+        showToast({ message: OFFLINE_CONTACTS_EDIT_MESSAGE, tone: 'error' });
+        return;
+      }
+      setMutationBusy(true);
+      try {
+        const cached = queryClient.getQueryData<ContactDetailResult>(
+          contactsQueryKeys.detail(contact.id),
+        );
+        const detail =
+          cached ?? (await fetchContactDetail(apiClient, contact.id, cacheStore));
+        setSelectionMode(false);
+        setSelectedIds(new Set());
+        setEditorState({ mode: 'edit', contact: detail.card, etag: detail.etag });
+      } catch (err) {
+        const message = getErrorMessage(err);
+        setDrawerError(message);
+        showToast({ message, tone: 'error' });
+      } finally {
+        setMutationBusy(false);
+      }
+    },
+    [apiClient, cacheStore, isOffline, queryClient],
+  );
+
+  const handleAddToTasksSingleContact = useCallback((contact: ContactSummary) => {
+    setSelectionMode(false);
+    setSelectedIds(new Set());
+    setBulkAddToTasksTarget({
+      id: contact.id,
+      title: formatContactDisplayName(contact, 'first'),
+    });
+  }, []);
+
+  const handleAddToCalendarSingleContact = useCallback((contact: ContactSummary) => {
+    setSelectionMode(false);
+    setSelectedIds(new Set());
+    setCalendarHandoffSeed({
+      displayName: formatContactDisplayName(contact, 'first'),
+      email: contact.email ?? null,
+    });
+  }, []);
+
+  const handleToggleMailVipSingleContact = useCallback(
+    async (contact: ContactSummary) => {
+      if (!apiClient || isOffline) {
+        showToast({ message: OFFLINE_CONTACTS_EDIT_MESSAGE, tone: 'error' });
+        return;
+      }
+      setMutationBusy(true);
+      try {
+        const existingVip = findContactMailVIP(singleBulkMailVipItems, contact.id);
+        if (existingVip) {
+          await removeContactMailVIP(apiClient, existingVip.id);
+          queryClient.setQueryData<MailVIPListResponse>(
+            contactsQueryKeys.mailVips(),
+            (prev) => {
+              if (!prev) return prev;
+              const items = prev.items.filter((v) => v.id !== existingVip.id);
+              return { items, resolved_emails: items.flatMap((v) => v.emails) };
+            },
+          );
+          showToast({ message: 'Removed from Mail VIP' });
+        } else {
+          const created = await addContactMailVIP(apiClient, contact.id);
+          if (created) {
+            queryClient.setQueryData<MailVIPListResponse>(
+              contactsQueryKeys.mailVips(),
+              (prev) => {
+                if (!prev) return { items: [created], resolved_emails: created.emails };
+                if (prev.items.some((v) => v.id === created.id)) return prev;
+                const items = [created, ...prev.items];
+                return { items, resolved_emails: items.flatMap((v) => v.emails) };
+              },
+            );
+          }
+          showToast({ message: 'Marked as Mail VIP' });
+        }
+        await queryClient.invalidateQueries({ queryKey: contactsQueryKeys.mailVips() });
+      } catch (err) {
+        const message = getErrorMessage(err);
+        setDrawerError(message);
+        showToast({ message, tone: 'error' });
+      } finally {
+        setMutationBusy(false);
+      }
+    },
+    [apiClient, isOffline, queryClient, singleBulkMailVipItems],
+  );
+
+  const handleEmailSelectedContacts = useCallback((selected: readonly ContactSummary[]) => {
+    const recipients: ComposerRecipient[] = [];
+    const seen = new Set<string>();
+    for (const contact of selected) {
+      const email = contact.email?.trim() ?? '';
+      if (!isValidEmailAddress(email)) {
+        continue;
+      }
+      const key = email.toLowerCase();
+      if (seen.has(key)) {
+        continue;
+      }
+      seen.add(key);
+      const name = formatContactDisplayName(contact, 'first');
+      recipients.push(name && name !== email ? { email, name } : { email });
+    }
+    if (recipients.length === 0) {
+      showToast({ message: 'Selected contacts have no email addresses', tone: 'error' });
+      return;
+    }
+    openComposer({
+      mode: 'new',
+      to: recipients,
+      source: 'contacts',
+    });
+  }, []);
+
+  const handleExportSelectedVCard = useCallback(
+    async (selected: readonly ContactSummary[]) => {
+      if (selected.length === 0) {
+        return;
+      }
+      setMutationBusy(true);
+      setDrawerError(null);
+      let tempFilename: string | null = null;
+      let tempFile: Awaited<ReturnType<typeof writeScopedCacheFile>>['file'] = null;
+      try {
+        if (selected.length === 1 && exportVCard) {
+          const only = selected[0]!;
+          await exportVCard(only.id, formatContactDisplayName(only, 'first'));
+          return;
+        }
+        if (exportBatchVCard) {
+          await exportBatchVCard(selected);
+          return;
+        }
+        if (!apiClient || isOffline) {
+          showToast({ message: OFFLINE_CONTACTS_EDIT_MESSAGE, tone: 'error' });
+          return;
+        }
+        const vcardText = await exportContactsVCard(
+          apiClient,
+          selected.map((c) => c.id),
+        );
+        tempFilename = sanitizeVCardBundleFilename(selected);
+        const written = await writeScopedCacheFile({
+          automaticCache: automaticFileCache,
+          automaticCacheDir,
+          subDir: 'exports',
+          filename: tempFilename,
+          bytes: new TextEncoder().encode(vcardText),
+          mimeType: 'text/vcard',
+        });
+        tempFile = written.file;
+        const available = await Sharing.isAvailableAsync();
+        if (available) {
+          await Sharing.shareAsync(written.uri, {
+            mimeType: 'text/vcard',
+            UTI: 'public.vcard',
+            dialogTitle:
+              selected.length === 1
+                ? `Export ${formatContactDisplayName(selected[0]!, 'first')}`
+                : `Export ${selected.length} contacts`,
+          });
+        } else {
+          showToast({ message: 'Sharing is unavailable on this device.', tone: 'error' });
+        }
+      } catch (err) {
+        const message = getErrorMessage(err);
+        setDrawerError(message);
+        showToast({ message, tone: 'error' });
+      } finally {
+        if (tempFilename) {
+          await removeScopedCacheFile({
+            automaticCache: automaticFileCache,
+            subDir: 'exports',
+            filename: tempFilename,
+            file: tempFile,
+          }).catch(() => undefined);
+        }
+        setMutationBusy(false);
+      }
+    },
+    [
+      apiClient,
+      automaticCacheDir,
+      automaticFileCache,
+      exportBatchVCard,
+      exportVCard,
+      isOffline,
+    ],
+  );
+
   const handleBulkCopyToBook = useCallback(
     async (destinationBookId: string) => {
       if (!apiClient || isOffline || selectedContactObjects.length === 0) {
@@ -699,7 +1073,9 @@ export function ContactsScreen({
         setSelectedIds(new Set());
         await invalidateContactsQueries(queryClient);
       } catch (err) {
-        setDrawerError(getErrorMessage(err));
+        const message = getErrorMessage(err);
+        setDrawerError(message);
+        showToast({ message, tone: 'error' });
       } finally {
         setMutationBusy(false);
       }
@@ -720,7 +1096,9 @@ export function ContactsScreen({
         setSelectedIds(new Set());
         await invalidateContactsQueries(queryClient);
       } catch (err) {
-        setDrawerError(getErrorMessage(err));
+        const message = getErrorMessage(err);
+        setDrawerError(message);
+        showToast({ message, tone: 'error' });
       } finally {
         setMutationBusy(false);
       }
@@ -745,7 +1123,9 @@ export function ContactsScreen({
         setSelectedIds(new Set());
         await invalidateContactsQueries(queryClient);
       } catch (err) {
-        setDrawerError(getErrorMessage(err));
+        const message = getErrorMessage(err);
+        setDrawerError(message);
+        showToast({ message, tone: 'error' });
       } finally {
         setMutationBusy(false);
       }
@@ -753,23 +1133,58 @@ export function ContactsScreen({
     [apiClient, isOffline, queryClient, selectedContactObjects],
   );
 
+  const commitBulkDeleteTargets = useCallback(
+    async (targets: readonly ContactDeleteTarget[]) => {
+      if (targets.length === 0) {
+        return;
+      }
+      setBulkSyncedDeleteTargets(null);
+      setDrawerError(null);
+      await executeContactsDelete(targets, {
+        getLiveConnection,
+        queryClient,
+        cacheStore,
+        queueEngine,
+        toastIdPrefix: 'contacts-bulk-delete',
+        onBusyChange: setMutationBusy,
+        onCommitted: (deletedIds) => {
+          setSelectionMode(false);
+          setSelectedIds(new Set());
+          if (selectedContactId && deletedIds.includes(selectedContactId)) {
+            setDetailOpen(false);
+            setSelectedContactId(null);
+          }
+        },
+        onError: (err) => {
+          const message = getErrorMessage(err);
+          setDrawerError(message);
+          showToast({ message, tone: 'error' });
+        },
+      });
+    },
+    [cacheStore, getLiveConnection, queryClient, queueEngine, selectedContactId],
+  );
+
   const handleBulkDelete = useCallback(async () => {
-    if (!apiClient || isOffline || selectedContactObjects.length === 0) {
+    if (selectedContactObjects.length === 0) {
       return;
     }
-    setMutationBusy(true);
-    setDrawerError(null);
-    try {
-      await runBulkDelete(apiClient, selectedContactObjects, cacheStore);
-      setSelectionMode(false);
-      setSelectedIds(new Set());
-      await invalidateContactsQueries(queryClient);
-    } catch (err) {
-      setDrawerError(getErrorMessage(err));
-    } finally {
-      setMutationBusy(false);
+    const targets: ContactDeleteTarget[] = selectedContactObjects.map((c) => ({
+      id: c.id,
+      addressBookId: c.address_book_id,
+      displayName: formatContactDisplayName(c, 'first'),
+      etag: c.etag,
+    }));
+    const hasSynced = selectedContactObjects.some((c) => {
+      const book = booksById.get(c.address_book_id);
+      return book ? isSyncedAddressBook(book) : false;
+    });
+    if (hasSynced) {
+      setBulkSyncedDeleteTargets(targets);
+      return;
     }
-  }, [apiClient, cacheStore, isOffline, queryClient, selectedContactObjects]);
+    await commitBulkDeleteTargets(targets);
+  }, [booksById, commitBulkDeleteTargets, selectedContactObjects]);
 
   const { refreshControl } = usePullToRefresh({
     testID: 'contacts-refresh-control',
@@ -788,35 +1203,47 @@ export function ContactsScreen({
       etag: string,
       followingTasksAction?: 'keep' | 'delete',
     ) => {
-      if (!apiClient || isOffline) {
-        return;
-      }
-      setMutationBusy(true);
       setDeletePrompt(null);
-      try {
-        await deleteContact(apiClient, detail.id, etag, followingTasksAction, cacheStore);
-        setDetailOpen(false);
-        if (selectedContactId === detail.id) {
-          setSelectedContactId(null);
-        }
-        setUndoToast({
-          contactId: detail.id,
-          displayName: formatContactDisplayName(detail, 'first'),
-          deletedTasksNote: followingTasksAction === 'delete',
-        });
-        await invalidateContactsQueries(queryClient);
-      } catch (err) {
-        setDrawerError(getErrorMessage(err));
-      } finally {
-        setMutationBusy(false);
-      }
+      setDrawerError(null);
+      const target: ContactDeleteTarget = {
+        id: detail.id,
+        addressBookId: detail.address_book_id,
+        displayName: formatContactDisplayName(detail, 'first'),
+        etag,
+        followingTasksAction,
+      };
+      await executeContactsDelete([target], {
+        getLiveConnection,
+        queryClient,
+        cacheStore,
+        queueEngine,
+        toastIdPrefix: 'contacts-delete',
+        onBusyChange: setMutationBusy,
+        onCommitted: (deletedIds) => {
+          setDetailOpen(false);
+          if (selectedContactId && deletedIds.includes(selectedContactId)) {
+            setSelectedContactId(null);
+          }
+        },
+        onServerRestored: (restoredIds) => {
+          if (restoredIds[0]) {
+            setSelectedContactId(restoredIds[0]);
+          }
+        },
+        onError: (err) => {
+          const message = getErrorMessage(err);
+          setDrawerError(message);
+          showToast({ message, tone: 'error' });
+        },
+      });
     },
-    [apiClient, cacheStore, isOffline, queryClient, selectedContactId],
+    [cacheStore, getLiveConnection, queryClient, queueEngine, selectedContactId],
   );
 
   const handleRequestDeleteContact = useCallback(
     (detail: ContactDetail, etag: string, book: AddressBook | undefined) => {
-      if (isOffline) {
+      if (isOffline && !queueEngine) {
+        showToast({ message: OFFLINE_CONTACTS_EDIT_MESSAGE, tone: 'error' });
         return;
       }
       const followingCount = detail.following_task_count ?? 0;
@@ -843,26 +1270,8 @@ export function ContactsScreen({
       }
       void executeSingleDelete(detail, etag);
     },
-    [executeSingleDelete, isOffline],
+    [executeSingleDelete, isOffline, queueEngine],
   );
-
-  const handleUndoSingleDelete = useCallback(async () => {
-    if (!apiClient || !undoToast || isOffline) {
-      return;
-    }
-    const targetId = undoToast.contactId;
-    setUndoToast(null);
-    setMutationBusy(true);
-    try {
-      const restored = await restoreContactsTrashItem(apiClient, targetId);
-      setSelectedContactId(restored.id || targetId);
-      await invalidateContactsQueries(queryClient);
-    } catch (err) {
-      setDrawerError(getErrorMessage(err));
-    } finally {
-      setMutationBusy(false);
-    }
-  }, [apiClient, isOffline, queryClient, undoToast]);
 
   const handleCopySingleContact = useCallback(
     async (detail: ContactDetail, etag: string, destinationBookId: string) => {
@@ -1017,6 +1426,7 @@ export function ContactsScreen({
         onToggleSelectionMode={handleToggleSelectionMode}
         onToggleSelectContact={handleToggleSelectContact}
         onEnterSelectionWithContact={handleEnterSelectionWithContact}
+        onSelectAllContacts={handleSelectAllContacts}
         onClearSelection={handleClearSelection}
         activeLetter={activeLetter}
         isJumped={anchorCursor !== null}
@@ -1030,6 +1440,19 @@ export function ContactsScreen({
         showInlineSyncBanner={!drawerOpen}
         onOpenSyncSettings={handleOpenSyncSettings}
         bulkBusy={mutationBusy}
+        isOffline={isOffline}
+        canDeleteOffline={Boolean(queueEngine)}
+        showMailVip={singleBulkShowMailVip}
+        singleSelectedIsVip={Boolean(singleBulkActiveVip)}
+        onCallSingle={handleCallSingleContact}
+        onMessageSingle={handleMessageSingleContact}
+        onEmailSingle={handleEmailSingleContact}
+        onEditSingle={handleEditSingleContact}
+        onAddToTasksSingle={handleAddToTasksSingleContact}
+        onAddToCalendarSingle={handleAddToCalendarSingleContact}
+        onToggleMailVipSingle={handleToggleMailVipSingleContact}
+        onEmailSelected={handleEmailSelectedContacts}
+        onExportVCard={handleExportSelectedVCard}
         onBulkCopyToBook={handleBulkCopyToBook}
         onBulkMoveToBook={handleBulkMoveToBook}
         onBulkAddToGroup={handleBulkAddToGroup}
@@ -1074,7 +1497,14 @@ export function ContactsScreen({
         cacheStore={cacheStore}
         isOffline={isOffline}
         busy={mutationBusy}
+        canDeleteOffline={Boolean(queueEngine)}
         onEdit={(detail, etag) => setEditorState({ mode: 'edit', contact: detail, etag })}
+        onAddToCalendar={(detail, primaryEmail) =>
+          setCalendarHandoffSeed({
+            displayName: formatContactDisplayName(detail, 'first'),
+            email: primaryEmail,
+          })
+        }
         onDelete={handleRequestDeleteContact}
         onCopyToBook={handleCopySingleContact}
         onMoveToBook={handleMoveSingleContact}
@@ -1157,7 +1587,7 @@ export function ContactsScreen({
         />
       </AppDrawer>
 
-      {/* Contact Create / Edit modal sheet */}
+      {/* Contact Create / Edit multi-detent SwipeDismissSheet */}
       {editorState ? (
         <ContactEditorSheet
           mode={editorState.mode}
@@ -1174,212 +1604,134 @@ export function ContactsScreen({
         />
       ) : null}
 
-      {/* 3-way birthday-task delete confirmation OR synced-book upstream warning */}
-      {deletePrompt ? (
-        <View
-          testID={
-            deletePrompt.kind === 'following_tasks'
-              ? 'contact-delete-following-dialog'
-              : 'contact-delete-synced-dialog'
-          }
-          accessibilityViewIsModal
-          style={styles.dialogBackdrop}
-        >
-          <View
-            style={[
-              styles.dialogCard,
-              {
-                backgroundColor: colors.bgElevated,
-                borderColor: colors.borderStrong,
-                borderRadius: radii.lg,
-                padding: spacing.lg,
-                gap: spacing.md,
-              },
-            ]}
-          >
-            <View style={styles.dialogTitleRow}>
-              <AlertTriangle size={18} color={colors.statusWarn} strokeWidth={2} />
-              <Text style={[typography.heading, { color: colors.textPrimary, flex: 1 }]}>
-                {`Delete ${formatContactDisplayName(deletePrompt.contact, 'first')}?`}
-              </Text>
-            </View>
+      {/* Contacts -> Calendar quick handoff opening Calendar's unified multi-detent sheet */}
+      <ContactCalendarHandoffSheet
+        contact={calendarHandoffSeed}
+        apiClient={apiClient}
+        cacheStore={cacheStore}
+        instanceUrl={instanceUrl}
+        isOffline={isOffline}
+        onClose={() => setCalendarHandoffSeed(null)}
+      />
 
-            {deletePrompt.kind === 'following_tasks' ? (
-              <Text style={[typography.secondary, { color: colors.textSecondary }]}>
-                {deletePrompt.followingTaskCount === 1
+      {/* Single-selection tray Add to Tasks handoff */}
+      {bulkAddToTasksTarget ? (
+        <AddToTasksSheet
+          visible
+          target={{
+            kind: 'contact',
+            id: bulkAddToTasksTarget.id,
+            title: bulkAddToTasksTarget.title,
+          }}
+          apiClient={apiClient}
+          cacheStore={cacheStore}
+          isOffline={isOffline}
+          onClose={() => setBulkAddToTasksTarget(null)}
+        />
+      ) : null}
+
+      {/* 3-way birthday-task delete confirmation via shared ActionSheet */}
+      <ActionSheet
+        visible={deletePrompt?.kind === 'following_tasks'}
+        title={
+          deletePrompt
+            ? `Delete ${formatContactDisplayName(deletePrompt.contact, 'first')}?`
+            : undefined
+        }
+        subtitle={
+          deletePrompt?.kind === 'following_tasks'
+            ? [
+                deletePrompt.followingTaskCount === 1
                   ? '1 task follows this contact’s birthday. Deleted tasks move to Trash.'
-                  : `${deletePrompt.followingTaskCount} tasks follow this contact’s birthday. Deleted tasks move to Trash.`}
-              </Text>
-            ) : null}
-
-            {deletePrompt.isSynced ? (
-              <Text style={[typography.secondary, { color: colors.statusWarn }]}>
-                This contact is in a synced Address Book. Deleting it here will also delete it from
-                the connected provider on the next sync.
-              </Text>
-            ) : null}
-
-            {deletePrompt.kind === 'following_tasks' ? (
-              <View style={styles.dialogActions}>
-                <Pressable
-                  testID="contact-delete-following-cancel"
-                  onPress={() => setDeletePrompt(null)}
-                  accessibilityRole="button"
-                  accessibilityLabel="Cancel"
-                  style={[
-                    styles.dialogBtn,
-                    {
-                      borderRadius: radii.sm,
-                      borderColor: colors.borderHairline,
-                      backgroundColor: colors.bgSubtle,
-                    },
-                  ]}
-                >
-                  <Text style={[typography.caption, { color: colors.textPrimary }]}>Cancel</Text>
-                </Pressable>
-                <Pressable
-                  testID="contact-delete-following-keep"
-                  disabled={mutationBusy}
-                  onPress={() =>
-                    void executeSingleDelete(deletePrompt.contact, deletePrompt.etag, 'keep')
-                  }
-                  accessibilityRole="button"
-                  accessibilityLabel="Delete contact only"
-                  style={[
-                    styles.dialogBtn,
-                    {
-                      borderRadius: radii.sm,
-                      borderColor: colors.borderStrong,
-                      backgroundColor: colors.bgSubtle,
-                    },
-                  ]}
-                >
-                  <Text style={[typography.caption, { color: colors.textPrimary, fontWeight: '600' }]}>
-                    Delete contact only
-                  </Text>
-                </Pressable>
-                <Pressable
-                  testID="contact-delete-following-delete"
-                  disabled={mutationBusy}
-                  onPress={() =>
-                    void executeSingleDelete(deletePrompt.contact, deletePrompt.etag, 'delete')
-                  }
-                  accessibilityRole="button"
-                  accessibilityLabel="Delete contact and tasks"
-                  style={[
-                    styles.dialogBtn,
-                    {
-                      borderRadius: radii.sm,
-                      borderColor: colors.statusErr,
-                      backgroundColor: colors.statusErr,
-                    },
-                  ]}
-                >
-                  <Text style={[typography.caption, { color: colors.accentFg, fontWeight: '600' }]}>
-                    {deletePrompt.followingTaskCount === 1
+                  : `${deletePrompt.followingTaskCount} tasks follow this contact’s birthday. Deleted tasks move to Trash.`,
+                deletePrompt.isSynced
+                  ? 'This contact is in a synced Address Book and will also be deleted from the connected provider on the next sync.'
+                  : null,
+              ]
+                .filter(Boolean)
+                .join(' ')
+            : undefined
+        }
+        showCancel
+        onDismiss={() => setDeletePrompt(null)}
+        testID="contact-delete-following"
+        sheetTestID="contact-delete-following-dialog"
+        actions={
+          deletePrompt?.kind === 'following_tasks'
+            ? [
+                {
+                  id: 'keep',
+                  testID: 'contact-delete-following-keep',
+                  label: 'Delete contact only',
+                  disabled: mutationBusy,
+                  onPress: () => {
+                    void executeSingleDelete(deletePrompt.contact, deletePrompt.etag, 'keep');
+                  },
+                },
+                {
+                  id: 'delete',
+                  testID: 'contact-delete-following-delete',
+                  label:
+                    deletePrompt.followingTaskCount === 1
                       ? 'Delete contact & task'
-                      : `Delete contact & ${deletePrompt.followingTaskCount} tasks`}
-                  </Text>
-                </Pressable>
-              </View>
-            ) : (
-              <View style={styles.dialogActions}>
-                <Pressable
-                  testID="contact-delete-synced-cancel"
-                  onPress={() => setDeletePrompt(null)}
-                  accessibilityRole="button"
-                  accessibilityLabel="Cancel"
-                  style={[
-                    styles.dialogBtn,
-                    {
-                      borderRadius: radii.sm,
-                      borderColor: colors.borderHairline,
-                      backgroundColor: colors.bgSubtle,
-                    },
-                  ]}
-                >
-                  <Text style={[typography.caption, { color: colors.textPrimary }]}>Cancel</Text>
-                </Pressable>
-                <Pressable
-                  testID="contact-delete-synced-confirm"
-                  disabled={mutationBusy}
-                  onPress={() => void executeSingleDelete(deletePrompt.contact, deletePrompt.etag)}
-                  accessibilityRole="button"
-                  accessibilityLabel="Delete contact"
-                  style={[
-                    styles.dialogBtn,
-                    {
-                      borderRadius: radii.sm,
-                      borderColor: colors.statusErr,
-                      backgroundColor: colors.statusErr,
-                    },
-                  ]}
-                >
-                  <Text style={[typography.caption, { color: colors.accentFg, fontWeight: '600' }]}>
-                    Delete
-                  </Text>
-                </Pressable>
-              </View>
-            )}
-          </View>
-        </View>
-      ) : null}
+                      : `Delete contact & ${deletePrompt.followingTaskCount} tasks`,
+                  icon: Trash2,
+                  destructive: true,
+                  disabled: mutationBusy,
+                  onPress: () => {
+                    void executeSingleDelete(deletePrompt.contact, deletePrompt.etag, 'delete');
+                  },
+                },
+              ] satisfies ActionSheetAction[]
+            : []
+        }
+      />
 
-      {/* Single-delete Undo toast */}
-      {undoToast ? (
-        <View
-          testID="contact-delete-undo-toast"
-          style={[
-            styles.undoToast,
-            {
-              backgroundColor: colors.bgElevated,
-              borderColor: colors.borderStrong,
-              borderRadius: radii.md,
-              paddingHorizontal: spacing.md,
-              paddingVertical: spacing.sm,
-            },
-          ]}
-        >
-          <View style={{ flex: 1, gap: 2 }}>
-            <Text style={[typography.secondary, { color: colors.textPrimary }]}>
-              {`Moved ${undoToast.displayName} to Trash`}
-            </Text>
-            {undoToast.deletedTasksNote ? (
-              <Text style={[typography.caption, { color: colors.textMuted }]}>
-                Undo restores only the contact; linked tasks stay in Tasks Trash.
-              </Text>
-            ) : null}
-          </View>
-          <Pressable
-            testID="contact-delete-undo-button"
-            disabled={isOffline || mutationBusy}
-            onPress={() => void handleUndoSingleDelete()}
-            accessibilityRole="button"
-            accessibilityLabel="Undo delete"
-            style={[
-              styles.undoBtn,
-              {
-                borderRadius: radii.sm,
-                backgroundColor: colors.selectionBg,
-                borderColor: colors.selectionBorder,
-              },
-            ]}
-          >
-            <RotateCcw size={13} color={colors.accentText} strokeWidth={2} />
-            <Text style={[typography.caption, { color: colors.accentText, fontWeight: '600' }]}>
-              Undo
-            </Text>
-          </Pressable>
-          <Pressable
-            testID="contact-delete-undo-dismiss"
-            onPress={() => setUndoToast(null)}
-            accessibilityRole="button"
-            accessibilityLabel="Dismiss"
-          >
-            <X size={15} color={colors.textMuted} />
-          </Pressable>
-        </View>
-      ) : null}
+      {/* Synced-book upstream-delete warning via shared ConfirmSheet */}
+      <ConfirmSheet
+        visible={deletePrompt?.kind === 'synced_book'}
+        destructive
+        title={
+          deletePrompt
+            ? `Delete ${formatContactDisplayName(deletePrompt.contact, 'first')}?`
+            : 'Delete contact?'
+        }
+        message="This contact is in a synced Address Book. Deleting it here will also delete it from the connected provider on the next sync."
+        confirmLabel="Delete"
+        cancelLabel="Cancel"
+        busy={mutationBusy}
+        onConfirm={() => {
+          if (deletePrompt) {
+            void executeSingleDelete(deletePrompt.contact, deletePrompt.etag);
+          }
+        }}
+        onDismiss={() => setDeletePrompt(null)}
+        testID="contact-delete-synced"
+        sheetTestID="contact-delete-synced-dialog"
+      />
+
+      {/* Bulk synced-book upstream-delete warning via shared ConfirmSheet */}
+      <ConfirmSheet
+        visible={bulkSyncedDeleteTargets !== null}
+        destructive
+        title={
+          bulkSyncedDeleteTargets && bulkSyncedDeleteTargets.length === 1
+            ? `Delete ${bulkSyncedDeleteTargets[0]!.displayName}?`
+            : `Delete ${bulkSyncedDeleteTargets?.length ?? 0} contacts?`
+        }
+        message="Your selection includes contacts in a synced Address Book. Deleting them here will also delete them from the connected provider on the next sync."
+        confirmLabel="Delete"
+        cancelLabel="Cancel"
+        busy={mutationBusy}
+        onConfirm={() => {
+          if (bulkSyncedDeleteTargets) {
+            void commitBulkDeleteTargets(bulkSyncedDeleteTargets);
+          }
+        }}
+        onDismiss={() => setBulkSyncedDeleteTargets(null)}
+        testID="contacts-bulk-delete-synced"
+        sheetTestID="contacts-bulk-delete-synced-dialog"
+      />
     </View>
   );
 }
@@ -1411,57 +1763,5 @@ const styles = StyleSheet.create({
   },
   emptyCopy: {
     textAlign: 'center',
-  },
-  dialogBackdrop: {
-    position: 'absolute',
-    top: 0,
-    right: 0,
-    bottom: 0,
-    left: 0,
-    zIndex: 60,
-    backgroundColor: 'rgba(0,0,0,0.45)',
-    alignItems: 'center',
-    justifyContent: 'center',
-    padding: 20,
-  },
-  dialogCard: {
-    width: '100%',
-    maxWidth: 420,
-    borderWidth: 1,
-  },
-  dialogTitleRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
-  },
-  dialogActions: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    justifyContent: 'flex-end',
-    gap: 8,
-  },
-  dialogBtn: {
-    borderWidth: 1,
-    paddingHorizontal: 12,
-    paddingVertical: 8,
-  },
-  undoToast: {
-    position: 'absolute',
-    left: 16,
-    right: 16,
-    bottom: 16,
-    zIndex: 55,
-    borderWidth: 1,
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 10,
-  },
-  undoBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 5,
-    borderWidth: 1,
-    paddingHorizontal: 10,
-    paddingVertical: 6,
   },
 });

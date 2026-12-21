@@ -12,8 +12,14 @@ import { SafeAreaProvider } from 'react-native-safe-area-context';
 
 import { MOBILE_CAPABILITIES } from '@/auth';
 import { resetComposerBus, takePendingComposerRequest } from '@/navigation';
-import { openCacheDatabase, searchContactsOffline } from '@/storage';
+import {
+  createPendingChangesEngine,
+  createPendingChangesRegistry,
+  registerContactsReplayRules,
+} from '@/queue';
+import { openCacheDatabase, openDurableDatabase, searchContactsOffline } from '@/storage';
 import { createNodeSqliteDriver } from '@/storage/node-sqlite-adapter';
+import { ToastHost, resetToastStore } from '@/surfaces';
 import { ThemeProvider, type ModePreference, type SurfaceStyle } from '@/theme';
 
 import { AlphabetRail, resolveRailLetterAtY } from './AlphabetRail';
@@ -300,6 +306,11 @@ describe('ContactsBulkBar', () => {
     ab_corp: [],
   };
 
+  const safeMetrics = {
+    frame: { x: 0, y: 0, width: 390, height: 844 },
+    insets: { top: 20, right: 0, bottom: 20, left: 0 },
+  };
+
   it('enforces mixed-book guard states, omits manual Contact Merge, and lets Copy pick a writable target book', async () => {
     const onCopyToBook = jest.fn().mockResolvedValue(undefined);
     const onMoveToBook = jest.fn().mockResolvedValue(undefined);
@@ -313,19 +324,21 @@ describe('ContactsBulkBar', () => {
     ];
 
     await render(
-      <ThemeProvider initialMode="light">
-        <ContactsBulkBar
-          selectedContacts={mixedSelection}
-          books={books}
-          groupsByBook={groupsByBook}
-          busy={false}
-          onCopyToBook={onCopyToBook}
-          onMoveToBook={onMoveToBook}
-          onAddToGroup={onAddToGroup}
-          onDelete={onDelete}
-          onClearSelection={onClear}
-        />
-      </ThemeProvider>,
+      <SafeAreaProvider initialMetrics={safeMetrics}>
+        <ThemeProvider initialMode="light">
+          <ContactsBulkBar
+            selectedContacts={mixedSelection}
+            books={books}
+            groupsByBook={groupsByBook}
+            busy={false}
+            onCopyToBook={onCopyToBook}
+            onMoveToBook={onMoveToBook}
+            onAddToGroup={onAddToGroup}
+            onDelete={onDelete}
+            onClearSelection={onClear}
+          />
+        </ThemeProvider>
+      </SafeAreaProvider>,
     );
 
     expect(screen.getByTestId('contacts-bulk-bar')).toBeTruthy();
@@ -334,20 +347,21 @@ describe('ContactsBulkBar', () => {
     // No manual Contact Merge action in Wave 1 (web-only in v1).
     expect(screen.queryByText(/merge/i)).toBeNull();
 
-    // Copy is always enabled.
-    const copyBtn = screen.getByTestId('contacts-bulk-copy');
-    expect(copyBtn.props.accessibilityState?.disabled).toBe(false);
-
-    // Move, Delete, Add to Group are disabled because selection includes read-only + mixed books.
+    // Move and Delete are disabled on the primary bar because selection includes a read-only book.
     expect(screen.getByTestId('contacts-bulk-move').props.accessibilityState?.disabled).toBe(true);
     expect(screen.getByTestId('contacts-bulk-delete').props.accessibilityState?.disabled).toBe(true);
+    expect(screen.getByText(MIXED_BOOK_GROUP_DISABLED_REASON)).toBeTruthy();
+
+    // Open overflow sheet: Copy is always enabled, Group is disabled with mixed-book explanation, no Merge.
+    await fireEvent.press(screen.getByTestId('contacts-bulk-bar-overflow-trigger'));
+    expect(screen.queryByText(/merge/i)).toBeNull();
+    const copyBtn = screen.getByTestId('contacts-bulk-copy');
+    expect(copyBtn.props.accessibilityState?.disabled).toBe(false);
     expect(screen.getByTestId('contacts-bulk-add-to-group').props.accessibilityState?.disabled).toBe(
       true,
     );
-    expect(screen.getByText(MIXED_BOOK_GROUP_DISABLED_REASON)).toBeTruthy();
-    expect(screen.getByText(/writable Address Books/i)).toBeTruthy();
 
-    // Opening Copy picker shows writable books only (not Corp Directory).
+    // Opening Copy picker ActionSheet shows writable books only (not Corp Directory).
     await fireEvent.press(copyBtn);
     expect(screen.getByTestId('contacts-bulk-picker-book-ab_personal')).toBeTruthy();
     expect(screen.getByTestId('contacts-bulk-picker-book-ab_team')).toBeTruthy();
@@ -367,25 +381,29 @@ describe('ContactsBulkBar', () => {
     ];
 
     await render(
-      <ThemeProvider initialMode="light">
-        <ContactsBulkBar
-          selectedContacts={sameBookSelection}
-          books={books}
-          groupsByBook={groupsByBook}
-          busy={false}
-          onCopyToBook={jest.fn()}
-          onMoveToBook={jest.fn()}
-          onAddToGroup={onAddToGroup}
-          onDelete={onDelete}
-          onClearSelection={jest.fn()}
-        />
-      </ThemeProvider>,
+      <SafeAreaProvider initialMetrics={safeMetrics}>
+        <ThemeProvider initialMode="light">
+          <ContactsBulkBar
+            selectedContacts={sameBookSelection}
+            books={books}
+            groupsByBook={groupsByBook}
+            busy={false}
+            onCopyToBook={jest.fn()}
+            onMoveToBook={jest.fn()}
+            onAddToGroup={onAddToGroup}
+            onDelete={onDelete}
+            onClearSelection={jest.fn()}
+          />
+        </ThemeProvider>
+      </SafeAreaProvider>,
     );
 
     expect(screen.getByTestId('contacts-bulk-move').props.accessibilityState?.disabled).toBe(false);
     expect(screen.getByTestId('contacts-bulk-delete').props.accessibilityState?.disabled).toBe(
       false,
     );
+
+    await fireEvent.press(screen.getByTestId('contacts-bulk-bar-overflow-trigger'));
     const addGroupBtn = screen.getByTestId('contacts-bulk-add-to-group');
     expect(addGroupBtn.props.accessibilityState?.disabled).toBe(false);
 
@@ -395,6 +413,129 @@ describe('ContactsBulkBar', () => {
 
     await fireEvent.press(screen.getByTestId('contacts-bulk-delete'));
     expect(onDelete).toHaveBeenCalledTimes(1);
+  });
+
+  it('enforces single-vs-batch action parity and exposes Select all on shared BulkActionBar', async () => {
+    const onSelectAll = jest.fn();
+    const onCallSingle = jest.fn();
+    const onMessageSingle = jest.fn();
+    const onEmailSingle = jest.fn();
+    const onEditSingle = jest.fn();
+    const onAddToTasksSingle = jest.fn();
+    const onAddToCalendarSingle = jest.fn();
+    const onToggleMailVipSingle = jest.fn();
+    const onEmailSelected = jest.fn();
+    const onExportVCard = jest.fn();
+
+    const c1 = makeContact({ id: 'cnt_1', address_book_id: 'ab_personal' });
+    const c2 = makeContact({
+      id: 'cnt_2',
+      address_book_id: 'ab_personal',
+      display_name: 'Alan Turing',
+      first_name: 'Alan',
+      last_name: 'Turing',
+      email: 'alan@example.com',
+    });
+
+    const view = await render(
+      <SafeAreaProvider initialMetrics={safeMetrics}>
+        <ThemeProvider initialMode="light">
+          <ContactsBulkBar
+            selectedContacts={[c1]}
+            totalCount={2}
+            books={books}
+            groupsByBook={groupsByBook}
+            busy={false}
+            showMailVip
+            onSelectAll={onSelectAll}
+            onCallSingle={onCallSingle}
+            onMessageSingle={onMessageSingle}
+            onEmailSingle={onEmailSingle}
+            onEditSingle={onEditSingle}
+            onAddToTasksSingle={onAddToTasksSingle}
+            onAddToCalendarSingle={onAddToCalendarSingle}
+            onToggleMailVipSingle={onToggleMailVipSingle}
+            onEmailSelected={onEmailSelected}
+            onExportVCard={onExportVCard}
+            onCopyToBook={jest.fn()}
+            onMoveToBook={jest.fn()}
+            onAddToGroup={jest.fn()}
+            onDelete={jest.fn()}
+            onClearSelection={jest.fn()}
+          />
+        </ThemeProvider>
+      </SafeAreaProvider>,
+    );
+
+    try {
+      // Single selection exposes Select all + Call/Message/Email primary actions.
+      await fireEvent.press(screen.getByTestId('contacts-bulk-bar-select-all'));
+      expect(onSelectAll).toHaveBeenCalledTimes(1);
+
+      await fireEvent.press(screen.getByTestId('contacts-bulk-call'));
+      expect(onCallSingle).toHaveBeenCalledWith(c1);
+      await fireEvent.press(screen.getByTestId('contacts-bulk-message'));
+      expect(onMessageSingle).toHaveBeenCalledWith(c1);
+      await fireEvent.press(screen.getByTestId('contacts-bulk-email'));
+      expect(onEmailSingle).toHaveBeenCalledWith(c1);
+      expect(screen.queryByTestId('contacts-bulk-email-selected')).toBeNull();
+
+      // Single overflow exposes full detail parity: Edit, Add to Tasks, Add to Calendar, Mail VIP, Export .vcf, Delete.
+      await fireEvent.press(screen.getByTestId('contacts-bulk-bar-overflow-trigger'));
+      expect(screen.getByTestId('contacts-bulk-edit')).toBeTruthy();
+      expect(screen.getByTestId('contacts-bulk-add-to-tasks')).toBeTruthy();
+      expect(screen.getByTestId('contacts-bulk-add-to-calendar')).toBeTruthy();
+      expect(screen.getByTestId('contacts-bulk-mail-vip')).toBeTruthy();
+      expect(screen.getByTestId('contacts-bulk-export-vcf')).toBeTruthy();
+      expect(screen.getByTestId('contacts-bulk-delete')).toBeTruthy();
+
+      await fireEvent.press(screen.getByTestId('contacts-bulk-add-to-calendar'));
+      expect(onAddToCalendarSingle).toHaveBeenCalledWith(c1);
+
+      // Batch selection narrows to batch actions (Email selected, Move, Delete, Copy, Group, Export .vcf) and hides Select all once all selected.
+      await view.rerender(
+        <SafeAreaProvider initialMetrics={safeMetrics}>
+          <ThemeProvider initialMode="light">
+            <ContactsBulkBar
+              selectedContacts={[c1, c2]}
+              totalCount={2}
+              books={books}
+              groupsByBook={groupsByBook}
+              busy={false}
+              showMailVip
+              onSelectAll={onSelectAll}
+              onCallSingle={onCallSingle}
+              onMessageSingle={onMessageSingle}
+              onEmailSingle={onEmailSingle}
+              onEditSingle={onEditSingle}
+              onAddToTasksSingle={onAddToTasksSingle}
+              onAddToCalendarSingle={onAddToCalendarSingle}
+              onToggleMailVipSingle={onToggleMailVipSingle}
+              onEmailSelected={onEmailSelected}
+              onExportVCard={onExportVCard}
+              onCopyToBook={jest.fn()}
+              onMoveToBook={jest.fn()}
+              onAddToGroup={jest.fn()}
+              onDelete={jest.fn()}
+              onClearSelection={jest.fn()}
+            />
+          </ThemeProvider>
+        </SafeAreaProvider>,
+      );
+
+      expect(screen.queryByTestId('contacts-bulk-bar-select-all')).toBeNull();
+      expect(screen.queryByTestId('contacts-bulk-call')).toBeNull();
+      await fireEvent.press(screen.getByTestId('contacts-bulk-email-selected'));
+      expect(onEmailSelected).toHaveBeenCalledWith([c1, c2]);
+
+      await fireEvent.press(screen.getByTestId('contacts-bulk-bar-overflow-trigger'));
+      expect(screen.queryByTestId('contacts-bulk-edit')).toBeNull();
+      expect(screen.queryByTestId('contacts-bulk-add-to-calendar')).toBeNull();
+      await fireEvent.press(screen.getByTestId('contacts-bulk-export-vcf'));
+      expect(onExportVCard).toHaveBeenCalledWith([c1, c2]);
+    } finally {
+      await view.unmount();
+    }
   });
 });
 
@@ -1198,6 +1339,7 @@ describe('ContactsScreen end-to-end directory integration', () => {
       expect(screen.getByText(MIXED_BOOK_GROUP_DISABLED_REASON)).toBeTruthy();
       expect(screen.queryByText(/merge/i)).toBeNull();
 
+      await fireEvent.press(screen.getByTestId('contacts-bulk-bar-overflow-trigger'));
       await fireEvent.press(screen.getByTestId('contacts-bulk-copy'));
       await fireEvent.press(screen.getByTestId('contacts-bulk-picker-book-ab_team'));
 
@@ -1296,6 +1438,7 @@ describe('ContactsScreen end-to-end directory integration', () => {
       await fireEvent.press(screen.getByTestId('contact-row-cnt_ada'));
       await fireEvent.press(screen.getByTestId('contact-row-cnt_411'));
 
+      await fireEvent.press(screen.getByTestId('contacts-bulk-bar-overflow-trigger'));
       await fireEvent.press(screen.getByTestId('contacts-bulk-add-to-group'));
       await fireEvent.press(screen.getByTestId('contacts-bulk-picker-group-grp_family'));
       await waitFor(() => {
@@ -1451,6 +1594,163 @@ describe('ContactsScreen end-to-end directory integration', () => {
       expect(screen.queryByTestId('contact-avatar-image-cnt_no_photo')).toBeNull();
     } finally {
       await view.unmount();
+    }
+  });
+
+  it('supports Email selected, batch Export .vcf, single-select Add to Calendar handoff, and offline cancel-by-ID Undo in ContactsScreen', async () => {
+    resetToastStore();
+    resetComposerBus();
+    const metrics = mockViewport(390, 844);
+    const server = createFakeContactsServer();
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: 0 } },
+    });
+    const exportBatchVCard = jest.fn().mockResolvedValue(undefined);
+
+    const dir = await mkdtemp(path.join(tmpdir(), 'outpost-contacts-screen-offline-'));
+    const driver = createNodeSqliteDriver();
+    const durableStore = await openDurableDatabase({
+      dbPath: path.join(dir, 'durable.db'),
+      driver,
+    });
+    const registry = createPendingChangesRegistry();
+    registerContactsReplayRules(registry);
+    const queueEngine = createPendingChangesEngine({
+      instanceUrl: 'https://outpost.example.test',
+      durableStore,
+      registry,
+      authSession: {
+        state: {
+          status: 'signed_in',
+          instanceUrl: 'https://outpost.example.test',
+          familyId: 'oaf_screen_test',
+          userId: 'usr_1',
+          protocolStatus: 'compatible',
+          capabilities: [],
+        },
+        getAccessToken: async () => 'tok',
+        refreshSession: async () => ({
+          status: 'ok',
+          accessToken: 'tok-2',
+          accessExpiresAt: '2026-12-21T00:00:00Z',
+        }),
+        signOut: async () => undefined,
+      },
+      fetchImpl: async () => new Response(null, { status: 204 }),
+    });
+
+    const view = await render(
+      <SafeAreaProvider initialMetrics={metrics}>
+        <QueryClientProvider client={queryClient}>
+          <ThemeProvider initialMode="light">
+            <ContactsScreen
+              apiClient={server.apiClient}
+              queueEngine={queueEngine}
+              capabilities={[MOBILE_CAPABILITIES.UNIFIED_CONTACTS]}
+              instanceUrl="https://outpost.example.test"
+              exportBatchVCard={exportBatchVCard}
+            />
+            <ToastHost reduceMotion />
+          </ThemeProvider>
+        </QueryClientProvider>
+      </SafeAreaProvider>,
+    );
+
+    try {
+      await waitFor(() => {
+        expect(screen.getByTestId('contact-row-cnt_ada')).toBeTruthy();
+        expect(screen.getByTestId('contact-row-cnt_zoe')).toBeTruthy();
+      });
+
+      // 1) Batch Email selected & Export .vcf
+      await fireEvent.press(screen.getByTestId('contacts-select-mode-toggle'));
+      await fireEvent.press(screen.getByTestId('contact-row-cnt_ada'));
+      await fireEvent.press(screen.getByTestId('contact-row-cnt_zoe'));
+
+      await fireEvent.press(screen.getByTestId('contacts-bulk-email-selected'));
+      const composerReq = takePendingComposerRequest();
+      expect(composerReq?.seed.source).toBe('contacts');
+      expect(composerReq?.seed.to).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ email: 'ada@example.com' }),
+          expect.objectContaining({ email: 'zoe@acme.test' }),
+        ]),
+      );
+
+      await fireEvent.press(screen.getByTestId('contacts-bulk-bar-overflow-trigger'));
+      await fireEvent.press(screen.getByTestId('contacts-bulk-export-vcf'));
+      await waitFor(() => {
+        expect(exportBatchVCard).toHaveBeenCalledWith(
+          expect.arrayContaining([
+            expect.objectContaining({ id: 'cnt_ada' }),
+            expect.objectContaining({ id: 'cnt_zoe' }),
+          ]),
+        );
+      });
+
+      // 2) Single-selection Add to Calendar opens CalendarCreateEventSheet pre-filled with contact name & email.
+      await fireEvent.press(screen.getByTestId('contacts-bulk-bar-clear'));
+      await fireEvent.press(screen.getByTestId('contacts-select-mode-toggle'));
+      await fireEvent.press(screen.getByTestId('contact-row-cnt_ada'));
+      await fireEvent.press(screen.getByTestId('contacts-bulk-bar-overflow-trigger'));
+      await fireEvent.press(screen.getByTestId('contacts-bulk-add-to-calendar'));
+
+      await waitFor(() => {
+        expect(screen.getByTestId('contact-calendar-create-sheet')).toBeTruthy();
+        expect(screen.getByTestId('calendar-quick-create-title').props.value).toBe(
+          'Meeting with Ada Lovelace',
+        );
+        expect(screen.getByTestId('calendar-quick-attendees')).toBeTruthy();
+      });
+      await fireEvent.press(screen.getByTestId('contact-calendar-create-sheet-backdrop'));
+      await waitFor(() => {
+        expect(screen.queryByTestId('contact-calendar-create-sheet')).toBeNull();
+      });
+
+      // 3) Switch offline -> batch delete queues offline with · Offline toast & cancel-by-ID Undo restores list immediately.
+      await view.rerender(
+        <SafeAreaProvider initialMetrics={metrics}>
+          <QueryClientProvider client={queryClient}>
+            <ThemeProvider initialMode="light">
+              <ContactsScreen
+                apiClient={server.apiClient}
+                queueEngine={queueEngine}
+                isOffline
+                capabilities={[MOBILE_CAPABILITIES.UNIFIED_CONTACTS]}
+                instanceUrl="https://outpost.example.test"
+                exportBatchVCard={exportBatchVCard}
+              />
+              <ToastHost reduceMotion />
+            </ThemeProvider>
+          </QueryClientProvider>
+        </SafeAreaProvider>,
+      );
+
+      await fireEvent.press(screen.getByTestId('contacts-select-mode-toggle'));
+      await fireEvent.press(screen.getByTestId('contact-row-cnt_ada'));
+      await fireEvent.press(screen.getByTestId('contacts-bulk-bar-overflow-trigger'));
+      await fireEvent.press(screen.getByTestId('contacts-bulk-delete'));
+
+      await waitFor(() => {
+        expect(screen.queryByTestId('contact-row-cnt_ada')).toBeNull();
+        expect(screen.getByText('Undo')).toBeTruthy();
+      });
+      expect(queueEngine.getSnapshot().items).toHaveLength(1);
+
+      // Tap Undo -> cancels queued delete by ID and brings Ada back into the list.
+      await fireEvent.press(screen.getByText('Undo'));
+      await waitFor(() => {
+        expect(queueEngine.getSnapshot().items).toHaveLength(0);
+        expect(screen.getByTestId('contact-row-cnt_ada')).toBeTruthy();
+      });
+    } finally {
+      await view.unmount();
+      await queueEngine.stop();
+      await durableStore.close();
+      await rm(dir, { recursive: true, force: true });
+      queryClient.clear();
+      resetToastStore();
+      resetComposerBus();
     }
   });
 });

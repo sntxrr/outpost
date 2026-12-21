@@ -11,6 +11,7 @@ import {
 } from 'react-native';
 
 import { useOptionalCoreRuntime } from '@/core';
+import { ConfirmSheet } from '@/surfaces';
 import { useTheme } from '@/theme';
 
 import {
@@ -297,129 +298,31 @@ export function ContactsTrashView({
         </View>
       ) : null}
 
-      {/* Inline confirmation for Delete permanently */}
-      {pendingDeleteItem ? (
-        <View
-          testID="contacts-trash-confirm-delete"
-          style={[
-            styles.confirmCard,
-            {
-              margin: spacing.md,
-              backgroundColor: colors.bgElevated,
-              borderColor: colors.statusErr,
-              borderRadius: radii.md,
-              padding: spacing.md,
-              gap: spacing.sm,
-            },
-          ]}
-        >
-          <Text style={[typography.bodyMedium, { color: colors.textPrimary }]}>
-            {`Delete ${pendingDeleteItem.display_name || 'this contact'} permanently?`}
-          </Text>
-          <Text style={[typography.caption, { color: colors.textSecondary }]}>
-            This contact will be permanently removed and cannot be recovered.
-          </Text>
-          <View style={styles.confirmActions}>
-            <Pressable
-              testID="contacts-trash-confirm-delete-cancel"
-              onPress={() => setPendingDeleteItem(null)}
-              accessibilityRole="button"
-              accessibilityLabel="Cancel permanent delete"
-              style={[
-                styles.actionBtn,
-                {
-                  borderRadius: radii.sm,
-                  borderColor: colors.borderHairline,
-                  backgroundColor: colors.bgSubtle,
-                },
-              ]}
-            >
-              <Text style={[typography.caption, { color: colors.textPrimary }]}>Cancel</Text>
-            </Pressable>
-            <Pressable
-              testID="contacts-trash-confirm-delete-ok"
-              disabled={actionsDisabled}
-              onPress={() => void handleConfirmDelete()}
-              accessibilityRole="button"
-              accessibilityLabel="Confirm delete permanently"
-              style={[
-                styles.actionBtn,
-                {
-                  borderRadius: radii.sm,
-                  borderColor: colors.statusErr,
-                  backgroundColor: colors.statusErr,
-                },
-              ]}
-            >
-              <Text style={[typography.caption, { color: colors.accentFg, fontWeight: '600' }]}>
-                Delete permanently
-              </Text>
-            </Pressable>
-          </View>
-        </View>
-      ) : null}
+      <ConfirmSheet
+        visible={pendingDeleteItem !== null}
+        destructive
+        title={`Delete ${pendingDeleteItem?.display_name || 'this contact'} permanently?`}
+        message="This contact will be permanently removed and cannot be recovered."
+        confirmLabel="Delete permanently"
+        cancelLabel="Cancel"
+        busy={actionsDisabled}
+        onConfirm={handleConfirmDelete}
+        onDismiss={() => setPendingDeleteItem(null)}
+        testID="contacts-trash-confirm-delete"
+      />
 
-      {/* Inline confirmation for Empty Trash */}
-      {confirmEmptyOpen ? (
-        <View
-          testID="contacts-trash-confirm-empty"
-          style={[
-            styles.confirmCard,
-            {
-              margin: spacing.md,
-              backgroundColor: colors.bgElevated,
-              borderColor: colors.statusErr,
-              borderRadius: radii.md,
-              padding: spacing.md,
-              gap: spacing.sm,
-            },
-          ]}
-        >
-          <Text style={[typography.bodyMedium, { color: colors.textPrimary }]}>
-            Empty Contacts Trash?
-          </Text>
-          <Text style={[typography.caption, { color: colors.textSecondary }]}>
-            Every contact in Contacts Trash will be permanently deleted. This cannot be undone.
-          </Text>
-          <View style={styles.confirmActions}>
-            <Pressable
-              testID="contacts-trash-confirm-empty-cancel"
-              onPress={() => setConfirmEmptyOpen(false)}
-              accessibilityRole="button"
-              accessibilityLabel="Cancel empty trash"
-              style={[
-                styles.actionBtn,
-                {
-                  borderRadius: radii.sm,
-                  borderColor: colors.borderHairline,
-                  backgroundColor: colors.bgSubtle,
-                },
-              ]}
-            >
-              <Text style={[typography.caption, { color: colors.textPrimary }]}>Cancel</Text>
-            </Pressable>
-            <Pressable
-              testID="contacts-trash-confirm-empty-ok"
-              disabled={actionsDisabled}
-              onPress={() => void handleConfirmEmpty()}
-              accessibilityRole="button"
-              accessibilityLabel="Confirm empty trash"
-              style={[
-                styles.actionBtn,
-                {
-                  borderRadius: radii.sm,
-                  borderColor: colors.statusErr,
-                  backgroundColor: colors.statusErr,
-                },
-              ]}
-            >
-              <Text style={[typography.caption, { color: colors.accentFg, fontWeight: '600' }]}>
-                Empty Trash
-              </Text>
-            </Pressable>
-          </View>
-        </View>
-      ) : null}
+      <ConfirmSheet
+        visible={confirmEmptyOpen}
+        destructive
+        title="Empty Contacts Trash?"
+        message="Every contact in Contacts Trash will be permanently deleted. This cannot be undone."
+        confirmLabel="Empty Trash"
+        cancelLabel="Cancel"
+        busy={actionsDisabled}
+        onConfirm={handleConfirmEmpty}
+        onDismiss={() => setConfirmEmptyOpen(false)}
+        testID="contacts-trash-confirm-empty"
+      />
 
       <FlatList
         testID="contacts-trash-list"
@@ -476,14 +379,6 @@ const styles = StyleSheet.create({
     borderBottomWidth: 1,
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 8,
-  },
-  confirmCard: {
-    borderWidth: 1,
-  },
-  confirmActions: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
     gap: 8,
   },
   row: {
