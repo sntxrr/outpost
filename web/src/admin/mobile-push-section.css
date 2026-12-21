@@ -110,7 +110,11 @@
     @apply max-w-md;
   }
 
-  .mobile-push-email-field > label {
+  .mobile-push-email-label-row {
+    @apply flex flex-wrap items-center gap-2;
+  }
+
+  .mobile-push-email-label-row > label {
     @apply text-sm font-medium;
     color: var(--text-primary);
   }
@@ -185,31 +189,6 @@
 
   .mobile-push-terms-link {
     @apply inline-flex items-center gap-1 font-medium underline;
-    color: var(--accent-text);
-  }
-
-  /* Collapsed prototype state preview disclosure (omitted once live API state is passed). */
-  .mobile-push-preview {
-    @apply mt-1 pt-2.5 text-xs;
-    border-block-start: 1px dashed var(--border-hairline);
-    color: var(--text-secondary);
-  }
-
-  .mobile-push-preview > summary {
-    @apply cursor-pointer font-medium select-none;
-  }
-
-  .mobile-push-preview-buttons {
-    @apply mt-2 flex flex-wrap gap-1.5;
-  }
-
-  .mobile-push-preview-button {
-    @apply px-2.5 py-1 text-xs;
-  }
-
-  .mobile-push-preview-button[aria-pressed="true"] {
-    background: var(--accent-soft);
-    border-color: var(--selection-border);
     color: var(--accent-text);
   }
 
@@ -294,16 +273,6 @@
 
   :root[data-surface="phone"] .mobile-push-enroll-actions > .primary-button {
     inline-size: 100%;
-    min-block-size: var(--phone-row-min-height);
-  }
-
-  :root[data-surface="phone"] .mobile-push-preview > summary {
-    display: flex;
-    align-items: center;
-    min-block-size: var(--phone-row-min-height);
-  }
-
-  :root[data-surface="phone"] .mobile-push-preview-button {
     min-block-size: var(--phone-row-min-height);
   }
 

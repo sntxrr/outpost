@@ -7,6 +7,7 @@
  */
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useMemo, useRef, useSyncExternalStore } from 'react';
+import { useAdminMobilePush, type AdminMobilePushStatus } from '../admin/mobile-push-queries';
 import { useInstanceUsage, warningCounts } from '../admin/storage-queries';
 import { apiClient } from '../api/client';
 import { instanceQuery, preferencesQuery, useCapabilities } from '../api/queries';
@@ -55,6 +56,7 @@ export type NotificationDestination =
   | { to: '/settings/mail/$accountId'; params: { accountId: string }; hash?: string }
   | { to: '/settings/calendar-contacts/$connectionId'; params: { connectionId: string } }
   | { to: '/settings/storage' }
+  | { to: '/admin/general'; hash?: string }
   | { to: '/admin/storage' }
   | { to: '/admin/system' };
 
@@ -280,6 +282,86 @@ export function buildAdminStorageNotifications(usage?: InstanceStorageUsage): No
     destination: { to: '/admin/storage' },
     testID: 'notification-admin-storage',
   }];
+}
+
+export const ADMIN_MOBILE_PUSH_NOTICE_PREFIX = 'admin:mobile-push-notice:' as const;
+
+const MAX_ADMIN_MOBILE_PUSH_NOTICES = 5;
+const MAX_NOTIFICATION_DISMISSAL_ID_BYTES = 256;
+const GENERIC_REVOKED_REASON_PATTERN =
+  /^(?:instance has been revoked|instance access was revoked by the push relay)\.?$/i;
+
+/** Deterministic compact hex fingerprint for plain-text notice revisions and long IDs. */
+function noticeTextFingerprint(text: string): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  for (let i = 0; i < text.length; i++) {
+    const c = text.charCodeAt(i);
+    h1 = Math.imul(h1 ^ c, 0x01000193) >>> 0;
+    h2 = Math.imul(h2 ^ (c + i), 0x85ebca6b) >>> 0;
+  }
+  return h1.toString(16).padStart(8, '0') + h2.toString(16).padStart(8, '0');
+}
+
+function adminMobilePushNoticeItemID(rawID: string): string {
+  const candidate = `${ADMIN_MOBILE_PUSH_NOTICE_PREFIX}${rawID}`;
+  if (new TextEncoder().encode(candidate).length <= MAX_NOTIFICATION_DISMISSAL_ID_BYTES) {
+    return candidate;
+  }
+  return `${ADMIN_MOBILE_PUSH_NOTICE_PREFIX}h:${noticeTextFingerprint(rawID)}`;
+}
+
+/** Filters out generic relay revocation wire text that merely repeats the headline. */
+export function specificMobilePushRevokedReason(rawReason?: string | null): string | null {
+  const trimmed = rawReason?.trim() ?? '';
+  if (!trimmed || GENERIC_REVOKED_REASON_PATTERN.test(trimmed)) return null;
+  return trimmed;
+}
+
+export function buildAdminMobilePushNotifications(status?: AdminMobilePushStatus): NotificationItem[] {
+  if (!status) return [];
+  const items: NotificationItem[] = [];
+
+  if (status.status === 'revoked') {
+    const reason = specificMobilePushRevokedReason(status.revoked_reason);
+    items.push({
+      id: 'admin:mobile-push-revoked',
+      revision: status.revoked_at ? `revoked:${status.revoked_at}` : 'revoked',
+      group: 'admin',
+      tone: 'error',
+      title: 'Mobile push access revoked',
+      detail: reason
+        ? `Mobile push access was revoked by the Push Relay. ${reason}`
+        : 'Mobile push access was revoked by the Push Relay. Delivery retries are halted.',
+      actionLabel: 'Review mobile push',
+      destination: { to: '/admin/general', hash: 'mobile-push' },
+      testID: 'notification-admin-mobile-push-revoked',
+      dismissible: false,
+    });
+  }
+
+  let addedNotices = 0;
+  for (const notice of status.notices ?? []) {
+    if (addedNotices >= MAX_ADMIN_MOBILE_PUSH_NOTICES) break;
+    const id = typeof notice.id === 'string' ? notice.id.trim() : '';
+    const text = typeof notice.text === 'string' ? notice.text.trim() : '';
+    if (!id || !text) continue;
+    const publishedAt = typeof notice.published_at === 'string' ? notice.published_at.trim() : '';
+    items.push({
+      id: adminMobilePushNoticeItemID(id),
+      revision: `${publishedAt}:${noticeTextFingerprint(text)}`,
+      group: 'admin',
+      tone: 'info',
+      title: 'Push Relay notice',
+      detail: text,
+      actionLabel: 'View in General',
+      destination: { to: '/admin/general', hash: 'mobile-push' },
+      testID: `notification-admin-mobile-push-notice-${id}`,
+    });
+    addedNotices++;
+  }
+
+  return items;
 }
 
 export function buildAdminSystemNotifications(instance?: { insecure_http_warning?: boolean }): NotificationItem[] {
@@ -639,6 +721,9 @@ export function useWorkspaceNotifications(userID: string, isAdmin: boolean) {
   const instance = useQuery({ ...instanceQuery, enabled: isAdmin });
   const workspaceStorage = useStorageUsage(userID);
   const adminStorage = useInstanceUsage(userID, isAdmin);
+  const adminMobilePush = useAdminMobilePush(userID, isAdmin, {
+    refetchInterval: ({ state }) => (state.error ? false : 60_000),
+  });
   const mailAccounts = useOptionalMailAccounts(userID, Boolean(capabilities?.features.mail));
   const mailOutbox = useOutbox(userID, Boolean(capabilities?.features.mail));
   const mailFollowUps = useMailFollowUps(userID, Boolean(capabilities?.features.mail));
@@ -675,6 +760,7 @@ export function useWorkspaceNotifications(userID: string, isAdmin: boolean) {
     ...buildWorkspaceStorageNotifications(workspaceStorage.data),
     ...(isAdmin ? buildAdminStorageNotifications(adminStorage.data) : []),
     ...(isAdmin ? buildAdminSystemNotifications(instance.data) : []),
+    ...(isAdmin ? buildAdminMobilePushNotifications(adminMobilePush.data) : []),
   ], [
     mailOutbox.data,
     mailFollowUps.data?.due,
@@ -689,6 +775,7 @@ export function useWorkspaceNotifications(userID: string, isAdmin: boolean) {
     isAdmin,
     adminStorage.data,
     instance.data,
+    adminMobilePush.data,
   ]);
 
   const loadedStateSources = useMemo<LoadedBellSource[]>(() => {
@@ -698,6 +785,9 @@ export function useWorkspaceNotifications(userID: string, isAdmin: boolean) {
     }
     if (isAdmin && adminStorage.isSuccess && adminStorage.dataUpdatedAt > 0) {
       sources.push({ prefix: 'storage:admin', updatedAt: adminStorage.dataUpdatedAt });
+    }
+    if (isAdmin && adminMobilePush.isSuccess && adminMobilePush.dataUpdatedAt > 0) {
+      sources.push({ prefix: ADMIN_MOBILE_PUSH_NOTICE_PREFIX, updatedAt: adminMobilePush.dataUpdatedAt });
     }
     if (mailAccounts.isSuccess && mailAccounts.dataUpdatedAt > 0) {
       sources.push({ prefix: 'mail:', updatedAt: mailAccounts.dataUpdatedAt });
@@ -712,6 +802,8 @@ export function useWorkspaceNotifications(userID: string, isAdmin: boolean) {
     isAdmin,
     adminStorage.isSuccess,
     adminStorage.dataUpdatedAt,
+    adminMobilePush.isSuccess,
+    adminMobilePush.dataUpdatedAt,
     mailAccounts.isSuccess,
     mailAccounts.dataUpdatedAt,
     syncConnections.isSuccess,
