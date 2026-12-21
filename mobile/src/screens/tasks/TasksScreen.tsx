@@ -58,6 +58,7 @@ import type { PendingChangesEngine } from '@/queue';
 import type { CacheStore, DurableWave2StagingStore } from '@/storage';
 import {
   SwipeDismissSheet,
+  confirmDiscardChanges,
   shadowTokenToStyle,
   type SwipeSide,
 } from '@/surfaces';
@@ -80,6 +81,7 @@ import { TasksDrawerContent } from './TasksDrawerContent';
 import {
   TasksQuickAddSheet,
   formatTaskCreatedUpcomingToast,
+  type QuickAddContactCandidate,
   type TasksQuickAddExpandDraft,
 } from './TasksQuickAddSheet';
 import { TasksStageDialogs, type StageDialogMode } from './TasksStageDialogs';
@@ -107,6 +109,7 @@ import {
   useTaskTagsQuery,
   useTasksListPreferences,
   useTasksViewQuery,
+  type TaskMutationOutcome,
   type TasksListPreferencesStore,
 } from './tasks-queries';
 import {
@@ -315,10 +318,24 @@ function TasksScreenInner({
     readonly visible: boolean;
     readonly stageId?: string;
   }>({ visible: false });
-  // #1124 Full-parity autosaving Task detail sheet / tablet panel state
+  // #1213 Phone unified multi-detent `+ New` sheet (Quick Add 360pt <-> Full draft TaskDetailPane max)
+  const [createSheetState, setCreateSheetState] = useState<{
+    readonly stage: 'quick' | 'full';
+    readonly initialStageId?: string;
+    readonly draft: TasksQuickAddExpandDraft;
+    readonly quickSeedDraft: TasksQuickAddExpandDraft | null;
+    readonly fullSeedDraft: TasksQuickAddExpandDraft | null;
+    readonly submitting: boolean;
+  } | null>(null);
+  const [createMarkdownEditorOpen, setCreateMarkdownEditorOpen] = useState(false);
+  const createCloseMarkdownRef = useRef<(() => Promise<void>) | null>(null);
+  // #1124 / #1213 Full-parity autosaving Task detail sheet / tablet panel state
   const [activeDetailTaskId, setActiveDetailTaskId] = useState<string | null>(null);
   const [expandedQuickAddDraft, setExpandedQuickAddDraft] =
     useState<TasksQuickAddExpandDraft | null>(null);
+  const [phoneDetailDirty, setPhoneDetailDirty] = useState(false);
+  const [phoneDetailMarkdownOpen, setPhoneDetailMarkdownOpen] = useState(false);
+  const phoneDetailCloseMarkdownRef = useRef<(() => Promise<void>) | null>(null);
   const detailFlushRef = useRef<(() => void) | null>(null);
   const handleRegisterDetailFlush = useCallback((fn: (() => void) | null) => {
     detailFlushRef.current = fn;
@@ -439,8 +456,13 @@ function TasksScreenInner({
     apiClient,
     !isOffline &&
       (quickAddState.visible ||
+        createSheetState !== null ||
         activeDetailTaskId !== null ||
         expandedQuickAddDraft !== null),
+  );
+  const quickAddContacts = useMemo<readonly QuickAddContactCandidate[]>(
+    () => quickAddContactsQuery.data ?? EMPTY_QUICK_ADD_CONTACTS,
+    [quickAddContactsQuery.data],
   );
 
   const stages = useMemo<readonly TaskColumnResource[]>(
@@ -926,9 +948,31 @@ function TasksScreenInner({
         onPressNewTask({ view: activeView, stageId });
         return;
       }
+      if (layout.isPhone) {
+        const emptyDraft: TasksQuickAddExpandDraft = {
+          rawInput: '',
+          title: '',
+          stageId,
+          tags: [],
+          contacts: [],
+          links: [],
+          resolvedLinks: [],
+          chips: [],
+        };
+        setCreateMarkdownEditorOpen(false);
+        setCreateSheetState({
+          stage: 'quick',
+          initialStageId: stageId,
+          draft: emptyDraft,
+          quickSeedDraft: null,
+          fullSeedDraft: null,
+          submitting: false,
+        });
+        return;
+      }
       setQuickAddState({ visible: true, stageId });
     },
-    [activeView, onPressNewTask],
+    [activeView, layout.isPhone, onPressNewTask],
   );
 
   const handlePressNew = useCallback(() => {
@@ -1955,17 +1999,139 @@ function TasksScreenInner({
         onExpandQuickAdd(draft);
         return;
       }
+      if (layout.isPhone) {
+        setCreateSheetState((prev) =>
+          prev
+            ? {
+                ...prev,
+                stage: 'full',
+                draft,
+                fullSeedDraft: draft,
+              }
+            : {
+                stage: 'full',
+                initialStageId: draft.stageId,
+                draft,
+                quickSeedDraft: null,
+                fullSeedDraft: draft,
+                submitting: false,
+              },
+        );
+        return;
+      }
       setQuickAddState({ visible: false });
       setActiveDetailTaskId(null);
       setExpandedQuickAddDraft(draft);
     },
-    [onExpandQuickAdd],
+    [layout.isPhone, onExpandQuickAdd],
+  );
+
+  const handleQuickCreateDraftChange = useCallback(
+    (draft: TasksQuickAddExpandDraft) => {
+      setCreateSheetState((prev) =>
+        prev
+          ? {
+              ...prev,
+              draft,
+            }
+          : prev,
+      );
+    },
+    [],
+  );
+
+  const handleFullCreateDraftChange = useCallback(
+    (draft: TasksQuickAddExpandDraft) => {
+      setCreateSheetState((prev) =>
+        prev
+          ? {
+              ...prev,
+              draft,
+            }
+          : prev,
+      );
+    },
+    [],
+  );
+
+  const defaultCreateStageId = useMemo(
+    () => stages.find((s) => s.role === 'inbox')?.id ?? stages[0]?.id,
+    [stages],
+  );
+
+  const isCreateSheetDirty = useMemo(() => {
+    if (!createSheetState) return false;
+    return isCreateTaskDraftDirty(
+      createSheetState.draft,
+      createSheetState.initialStageId,
+      defaultCreateStageId,
+    );
+  }, [createSheetState, defaultCreateStageId]);
+
+  const handleCollapseCreateToQuickAdd = useCallback(() => {
+    setCreateSheetState((prev) =>
+      prev
+        ? {
+            ...prev,
+            stage: 'quick',
+            quickSeedDraft: prev.draft,
+          }
+        : prev,
+    );
+  }, []);
+
+  const handleCloseCreateSheetExplicit = useCallback(() => {
+    if (createMarkdownEditorOpen) {
+      void createCloseMarkdownRef.current?.();
+      return;
+    }
+    if (isCreateSheetDirty) {
+      void confirmDiscardChanges().then((ok) => {
+        if (ok) {
+          setCreateMarkdownEditorOpen(false);
+          setCreateSheetState(null);
+        }
+      });
+      return;
+    }
+    setCreateMarkdownEditorOpen(false);
+    setCreateSheetState(null);
+  }, [createMarkdownEditorOpen, isCreateSheetDirty]);
+
+  const handleCreateSubmittingChange = useCallback((submitting: boolean) => {
+    setCreateSheetState((prev) =>
+      prev && prev.submitting !== submitting ? { ...prev, submitting } : prev,
+    );
+  }, []);
+
+  const handleQuickAddCreated = useCallback(
+    (outcome: TaskMutationOutcome<TaskResource>) => {
+      const createdTask =
+        outcome.status === 'sent' || outcome.status === 'queued'
+          ? outcome.data
+          : undefined;
+      const upcomingMsg = formatTaskCreatedUpcomingToast(
+        createdTask,
+        today,
+        dateTimePrefs,
+      );
+      if (upcomingMsg) {
+        setBanner({ kind: 'notice', message: upcomingMsg });
+      } else if (outcome.status === 'queued') {
+        setBanner({ kind: 'notice', message: 'Task saved offline — will sync when online' });
+      } else if (outcome.status === 'sent' && outcome.data) {
+        setBanner({ kind: 'notice', message: `Added · ${outcome.data.title}` });
+      }
+    },
+    [dateTimePrefs, today],
   );
 
   const handleCloseDetailPane = useCallback(() => {
     detailFlushRef.current?.();
     setActiveDetailTaskId(null);
     setExpandedQuickAddDraft(null);
+    setPhoneDetailDirty(false);
+    setPhoneDetailMarkdownOpen(false);
   }, []);
 
   const handleDefaultOpenTaskLink = useCallback(
@@ -2057,13 +2223,21 @@ function TasksScreenInner({
       return;
     }
     const sub = BackHandler.addEventListener('hardwareBackPress', () => {
+      if (phoneDetailDirty) {
+        void confirmDiscardChanges().then((ok) => {
+          if (ok) {
+            handleCloseDetailPane();
+          }
+        });
+        return true;
+      }
       handleCloseDetailPane();
       return true;
     });
     return () => {
       sub.remove();
     };
-  }, [handleCloseDetailPane, showPhoneDetailModal]);
+  }, [handleCloseDetailPane, phoneDetailDirty, showPhoneDetailModal]);
 
   const boardContext: TasksBoardRenderContext = {
     stages,
@@ -2394,7 +2568,7 @@ function TasksScreenInner({
                 initialDraft={expandedQuickAddDraft}
                 stages={stages}
                 knownTasks={rawListTasks}
-                knownContacts={quickAddContactsQuery.data ?? []}
+                knownContacts={quickAddContacts}
                 today={today}
                 timezone={timezone}
                 dateTimePrefs={dateTimePrefs}
@@ -2426,48 +2600,72 @@ function TasksScreenInner({
         </View>
       </AppDrawer>
 
-      {/* Phone full-screen in-shell Task Detail view (#1124, W2) */}
-      {showPhoneDetailModal ? (
-        <View
-          testID="tasks-detail-phone-modal"
-          accessibilityViewIsModal
-          style={[styles.phoneDetailOverlay, { backgroundColor: colors.bgCanvas }]}
-        >
-          <TaskDetailPane
-            task={activeDetailTask}
-            taskIdOrRef={activeDetailTaskId}
-            initialDraft={expandedQuickAddDraft}
-            stages={stages}
-            knownTasks={rawListTasks}
-            knownContacts={quickAddContactsQuery.data ?? []}
-            today={today}
-            timezone={timezone}
-            dateTimePrefs={dateTimePrefs}
-            reminderDefaults={reminderDefaults}
-            presentation="sheet"
-            apiClient={apiClient}
-            cacheStore={cacheStore}
-            queueEngine={queueEngine}
-            stagingStore={stagingStore}
-            isOffline={isOffline}
-            now={explicitNow}
-            onOpenLink={resolvedOnOpenLink}
-            onOpenNoteLink={handleOpenNoteLink}
-            onDraftCreated={(created) => {
-              setExpandedQuickAddDraft(null);
-              setActiveDetailTaskId(created.id);
-            }}
-            onRegisterFlush={handleRegisterDetailFlush}
-            onTaskDeleted={() => {
-              handleCloseDetailPane();
-            }}
-            onNotice={(message, isError) =>
-              setBanner({ kind: 'notice', message, isError })
-            }
-            onClose={handleCloseDetailPane}
-          />
-        </View>
-      ) : null}
+      {/* Phone full-height in-shell SwipeDismissSheet Task Detail (#1124, W2, #1213) */}
+      <SwipeDismissSheet
+        visible={showPhoneDetailModal}
+        useModal={false}
+        presentation="sheet"
+        detents={['max']}
+        maxHeightRatio={0.94}
+        avoidKeyboard={!phoneDetailMarkdownOpen}
+        swipeEnabled={!phoneDetailMarkdownOpen}
+        dismissOnBackdropPress={!phoneDetailMarkdownOpen}
+        confirmDismiss={
+          phoneDetailMarkdownOpen
+            ? async () => {
+                await phoneDetailCloseMarkdownRef.current?.();
+                return false;
+              }
+            : phoneDetailDirty
+              ? () => confirmDiscardChanges()
+              : undefined
+        }
+        onDismiss={handleCloseDetailPane}
+        backdropAccessibilityLabel="Close task"
+        testID="tasks-detail-phone-sheet"
+        sheetTestID="tasks-detail-phone-modal"
+        sheetStyle={phoneDetailMarkdownOpen ? { paddingBottom: 0 } : undefined}
+      >
+        <TaskDetailPane
+          task={activeDetailTask}
+          taskIdOrRef={activeDetailTaskId}
+          initialDraft={expandedQuickAddDraft}
+          stages={stages}
+          knownTasks={rawListTasks}
+          knownContacts={quickAddContacts}
+          today={today}
+          timezone={timezone}
+          dateTimePrefs={dateTimePrefs}
+          reminderDefaults={reminderDefaults}
+          presentation="sheet"
+          embeddedInSheet
+          apiClient={apiClient}
+          cacheStore={cacheStore}
+          queueEngine={queueEngine}
+          stagingStore={stagingStore}
+          isOffline={isOffline}
+          now={explicitNow}
+          onOpenLink={resolvedOnOpenLink}
+          onOpenNoteLink={handleOpenNoteLink}
+          onDraftCreated={(created) => {
+            setExpandedQuickAddDraft(null);
+            setActiveDetailTaskId(created.id);
+          }}
+          onRegisterFlush={handleRegisterDetailFlush}
+          onRegisterCloseMarkdownEditor={(fn) => {
+            phoneDetailCloseMarkdownRef.current = fn;
+          }}
+          onDirtyChange={setPhoneDetailDirty}
+          onMarkdownEditorOpenChange={setPhoneDetailMarkdownOpen}
+          onTaskDeleted={() => {
+            handleCloseDetailPane();
+          }}
+          onNotice={(message, isError) =>
+            setBanner({ kind: 'notice', message, isError })
+          }
+          onClose={handleCloseDetailPane}
+        />
+      </SwipeDismissSheet>
 
       {/* Snooze preset sheet */}
       <SwipeDismissSheet
@@ -2572,38 +2770,148 @@ function TasksScreenInner({
         }}
       />
 
-      {/* #1123 Shared-parser Quick-Add sheet */}
+      {/* #1213 Phone unified multi-detent `+ New` sheet: Quick Add (360pt) <-> Full draft TaskDetailPane ('max') */}
+      <SwipeDismissSheet
+        visible={layout.isPhone && createSheetState !== null}
+        detents={[360, 'max']}
+        detentIndex={createSheetState?.stage === 'full' ? 1 : 0}
+        onDetentIndexChange={(nextIdx) => {
+          setCreateSheetState((prev) => {
+            if (!prev) return prev;
+            const nextStage = nextIdx === 1 ? 'full' : 'quick';
+            if (nextStage === prev.stage) return prev;
+            return {
+              ...prev,
+              stage: nextStage,
+              ...(nextStage === 'full'
+                ? { fullSeedDraft: prev.draft }
+                : { quickSeedDraft: prev.draft }),
+            };
+          });
+        }}
+        confirmDismiss={
+          createMarkdownEditorOpen
+            ? async () => {
+                await createCloseMarkdownRef.current?.();
+                return false;
+              }
+            : createSheetState?.stage === 'full'
+              ? () => {
+                  handleCollapseCreateToQuickAdd();
+                  return false;
+                }
+              : isCreateSheetDirty
+                ? () => confirmDiscardChanges()
+                : undefined
+        }
+        swipeEnabled={!createSheetState?.submitting && !createMarkdownEditorOpen}
+        dismissOnBackdropPress={!createSheetState?.submitting && !createMarkdownEditorOpen}
+        avoidKeyboard={!createMarkdownEditorOpen}
+        onDismiss={() => {
+          setCreateMarkdownEditorOpen(false);
+          setCreateSheetState(null);
+        }}
+        maxHeightRatio={0.92}
+        backdropAccessibilityLabel="Close new task"
+        testID="tasks-create-sheet"
+        sheetTestID={
+          createSheetState?.stage === 'full'
+            ? 'tasks-create-full-sheet'
+            : 'tasks-quick-add-sheet-surface'
+        }
+        sheetStyle={createMarkdownEditorOpen ? { paddingBottom: 0 } : undefined}
+      >
+        {createSheetState?.stage === 'full' ? (
+          <TaskDetailPane
+            initialDraft={createSheetState.fullSeedDraft ?? createSheetState.draft}
+            deferDraftCreate
+            embeddedInSheet
+            embeddedInModalSheet
+            stages={stages}
+            knownTasks={rawListTasks}
+            knownContacts={quickAddContacts}
+            today={today}
+            timezone={timezone}
+            dateTimePrefs={dateTimePrefs}
+            reminderDefaults={reminderDefaults}
+            presentation="sheet"
+            apiClient={apiClient}
+            cacheStore={cacheStore}
+            queueEngine={queueEngine}
+            stagingStore={stagingStore}
+            isOffline={isOffline}
+            now={explicitNow}
+            onOpenLink={resolvedOnOpenLink}
+            onOpenNoteLink={handleOpenNoteLink}
+            onDraftChange={handleFullCreateDraftChange}
+            onDraftCreated={(created) => {
+              setCreateMarkdownEditorOpen(false);
+              setCreateSheetState(null);
+              const upcomingMsg = formatTaskCreatedUpcomingToast(
+                created,
+                today,
+                dateTimePrefs,
+              );
+              setBanner({
+                kind: 'notice',
+                message: upcomingMsg ?? `Added · ${created.title}`,
+              });
+            }}
+            onCollapseToQuickAdd={handleCollapseCreateToQuickAdd}
+            onRegisterCloseMarkdownEditor={(fn) => {
+              createCloseMarkdownRef.current = fn;
+            }}
+            onMarkdownEditorOpenChange={setCreateMarkdownEditorOpen}
+            onNotice={(message, isError) =>
+              setBanner({ kind: 'notice', message, isError })
+            }
+            onClose={handleCloseCreateSheetExplicit}
+          />
+        ) : createSheetState ? (
+          <TasksQuickAddSheet
+            visible
+            embeddedInSheet
+            stages={stages}
+            initialStageId={createSheetState.initialStageId}
+            draftSeed={createSheetState.quickSeedDraft}
+            extraDraftFields={createSheetState.draft}
+            today={today}
+            timezone={timezone}
+            dateTimePrefs={dateTimePrefs}
+            knownContacts={quickAddContacts}
+            knownTasks={filteredTasks}
+            apiClient={apiClient}
+            queueEngine={queueEngine}
+            stagingStore={stagingStore}
+            isOffline={isOffline}
+            onDraftChange={handleQuickCreateDraftChange}
+            onSubmittingChange={handleCreateSubmittingChange}
+            onCreated={handleQuickAddCreated}
+            onExpandToFullSheet={handleExpandQuickAddInternal}
+            onClose={() => {
+              setCreateMarkdownEditorOpen(false);
+              setCreateSheetState(null);
+            }}
+            testID="tasks-quick-add-sheet"
+          />
+        ) : null}
+      </SwipeDismissSheet>
+
+      {/* #1123 Tablet Quick-Add sheet (expands into right-hand tablet detail panel) */}
       <TasksQuickAddSheet
-        visible={quickAddState.visible}
+        visible={!layout.isPhone && quickAddState.visible}
         stages={stages}
         initialStageId={quickAddState.stageId}
         today={today}
         timezone={timezone}
         dateTimePrefs={dateTimePrefs}
-        knownContacts={quickAddContactsQuery.data ?? []}
+        knownContacts={quickAddContacts}
         knownTasks={filteredTasks}
         apiClient={apiClient}
         queueEngine={queueEngine}
         stagingStore={stagingStore}
         isOffline={isOffline}
-        onCreated={(outcome) => {
-          const createdTask =
-            outcome.status === 'sent' || outcome.status === 'queued'
-              ? outcome.data
-              : undefined;
-          const upcomingMsg = formatTaskCreatedUpcomingToast(
-            createdTask,
-            today,
-            dateTimePrefs,
-          );
-          if (upcomingMsg) {
-            setBanner({ kind: 'notice', message: upcomingMsg });
-          } else if (outcome.status === 'queued') {
-            setBanner({ kind: 'notice', message: 'Task saved offline — will sync when online' });
-          } else if (outcome.status === 'sent' && outcome.data) {
-            setBanner({ kind: 'notice', message: `Added · ${outcome.data.title}` });
-          }
-        }}
+        onCreated={handleQuickAddCreated}
         onExpandToFullSheet={handleExpandQuickAddInternal}
         onClose={() => setQuickAddState({ visible: false })}
       />
@@ -2654,6 +2962,32 @@ export function TasksScreen(props: TasksScreenProps = {}) {
     </QueryClientProvider>
   );
 }
+
+function isCreateTaskDraftDirty(
+  draft: TasksQuickAddExpandDraft,
+  initialStageId: string | undefined,
+  defaultStageId: string | undefined,
+): boolean {
+  const baselineStageId = initialStageId ?? defaultStageId;
+  return Boolean(
+    draft.rawInput.trim() ||
+      draft.title.trim() ||
+      draft.description?.trim() ||
+      (draft.priority && draft.priority !== 'none') ||
+      draft.dueDate ||
+      draft.dueTime ||
+      draft.startDate ||
+      (draft.recurrence && draft.recurrence.frequency !== 'none') ||
+      (draft.reminder && draft.reminder.kind !== 'none') ||
+      draft.tags.length > 0 ||
+      draft.resolvedLinks.length > 0 ||
+      (draft.waitingOn && draft.waitingOn.length > 0) ||
+      draft.follow ||
+      (draft.stageId && baselineStageId && draft.stageId !== baselineStageId),
+  );
+}
+
+const EMPTY_QUICK_ADD_CONTACTS: readonly QuickAddContactCandidate[] = [];
 
 const styles = StyleSheet.create({
   root: {
@@ -2804,13 +3138,5 @@ const styles = StyleSheet.create({
   },
   snoozeCustomRow: {
     borderTopWidth: 1,
-  },
-  phoneDetailOverlay: {
-    position: 'absolute',
-    top: 0,
-    right: 0,
-    bottom: 0,
-    left: 0,
-    zIndex: 25,
   },
 });

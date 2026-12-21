@@ -21,7 +21,7 @@ import {
   User,
   X,
 } from 'lucide-react-native';
-import React, { memo, useCallback, useEffect, useMemo, useState } from 'react';
+import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Pressable,
@@ -38,10 +38,18 @@ import type {
   TaskFollowInputPayload,
   TaskLinkInputPayload,
   TaskLinkKind,
+  TaskRecurrenceInputPayload,
+  TaskReminderInputPayload,
   TaskWaitingOnInputPayload,
 } from '@/queue';
 import type { DurableWave2StagingStore } from '@/storage';
-import { PersonAvatar, SwipeDismissSheet } from '@/surfaces';
+import {
+  PersonAvatar,
+  SwipeDismissSheet,
+  SwipeDismissSheetScrollView,
+  confirmDiscardChanges,
+  useSwipeDismissSheet,
+} from '@/surfaces';
 import { useSharedTagsQuery } from '@/tags';
 import {
   chromeMetrics as designChromeMetrics,
@@ -62,6 +70,7 @@ import {
   formatTaskDueLabel,
   formatTaskShortDate,
   type TaskColumnResource,
+  type TaskPriority,
   type TaskResource,
 } from './types';
 
@@ -77,16 +86,36 @@ export interface TasksQuickAddKnownLink {
 export interface TasksQuickAddExpandDraft {
   readonly rawInput: string;
   readonly title: string;
+  readonly description?: string;
   readonly stageId?: string;
+  readonly priority?: TaskPriority;
   readonly tags: readonly string[];
   readonly dueDate?: string;
   readonly dueTime?: string;
+  readonly startDate?: string;
+  readonly recurrence?: TaskRecurrenceInputPayload;
+  readonly reminder?: TaskReminderInputPayload;
   readonly contacts: readonly string[];
   readonly links: readonly string[];
   readonly resolvedLinks: readonly TaskLinkInputPayload[];
   readonly waitingOn?: readonly TaskWaitingOnInputPayload[];
   readonly follow?: TaskFollowInputPayload;
   readonly chips: readonly QuickAddParsedChip[];
+}
+
+export function buildQuickAddRawInputFromDraft(draft: TasksQuickAddExpandDraft): string {
+  const parts: string[] = [];
+  const trimmedTitle = draft.title.trim();
+  if (trimmedTitle) {
+    parts.push(trimmedTitle);
+  }
+  for (const tag of draft.tags) {
+    const clean = normalizeTag(tag);
+    if (clean) {
+      parts.push(`#${clean}`);
+    }
+  }
+  return parts.join(' ');
 }
 
 export interface QuickAddContactCandidate extends QuickAddKnownContact {
@@ -187,8 +216,23 @@ export interface TasksQuickAddSheetProps {
   readonly queueEngine?: PendingChangesEngine | null;
   readonly stagingStore?: DurableWave2StagingStore | null;
   readonly isOffline?: boolean;
+  /** When `true`, renders content directly inside a parent `SwipeDismissSheet` host. */
+  readonly embeddedInSheet?: boolean;
+  /** Optional seed passed back when collapsing from Full View -> Quick Add. */
+  readonly draftSeed?: TasksQuickAddExpandDraft | null;
+  /** Optional Full-View-only draft fields preserved across collapse/expand and submit. */
+  readonly extraDraftFields?: Partial<
+    Pick<
+      TasksQuickAddExpandDraft,
+      'description' | 'priority' | 'startDate' | 'recurrence' | 'reminder'
+    >
+  > | null;
+  /** Notifies an enclosing multi-detent sheet host whenever the live draft or dirty state changes. */
+  readonly onDraftChange?: (draft: TasksQuickAddExpandDraft, dirty: boolean) => void;
+  /** Notifies an enclosing sheet host while submission is in flight. */
+  readonly onSubmittingChange?: (submitting: boolean) => void;
   readonly onCreated?: (outcome: TaskMutationOutcome<TaskResource>) => void;
-  /** Expand button hook wired to the full Task sheet in #1124. */
+  /** Expand button hook wired to the full Task sheet in #1124 / #1213. */
   readonly onExpandToFullSheet?: (draft: TasksQuickAddExpandDraft) => void;
   readonly onClose: () => void;
   readonly testID?: string;
@@ -285,12 +329,18 @@ export const TasksQuickAddSheet = memo(function TasksQuickAddSheet({
   queueEngine = null,
   stagingStore = null,
   isOffline = false,
+  embeddedInSheet = false,
+  draftSeed = null,
+  extraDraftFields = null,
+  onDraftChange,
+  onSubmittingChange,
   onCreated,
   onExpandToFullSheet,
   onClose,
   testID = 'tasks-quick-add-sheet',
 }: TasksQuickAddSheetProps) {
   const queryClient = useQueryClient();
+  const swipeSheet = useSwipeDismissSheet();
   const { theme, effectiveSurface } = useTheme();
   const { colors, radii, typography } = theme;
 
@@ -301,43 +351,80 @@ export const TasksQuickAddSheet = memo(function TasksQuickAddSheet({
     return stages.find((s) => s.role === 'inbox')?.id ?? stages[0]?.id;
   }, [initialStageId, stages]);
 
-  const [inputText, setInputText] = useState(initialText);
-  const [caret, setCaret] = useState(initialText.length);
+  const seededRawInput = useMemo(() => {
+    if (!draftSeed) return initialText;
+    return buildQuickAddRawInputFromDraft(draftSeed);
+  }, [draftSeed, initialText]);
+
+  const seededStageId = useMemo(() => {
+    if (draftSeed?.stageId && stages.some((s) => s.id === draftSeed.stageId)) {
+      return draftSeed.stageId;
+    }
+    return defaultStageId;
+  }, [defaultStageId, draftSeed?.stageId, stages]);
+
+  const seededDue = useMemo(() => {
+    if (draftSeed) {
+      return draftSeed.dueDate
+        ? { dueDate: draftSeed.dueDate, dueTime: draftSeed.dueTime }
+        : null;
+    }
+    return initialDueDate ? { dueDate: initialDueDate, dueTime: initialDueTime } : null;
+  }, [draftSeed, initialDueDate, initialDueTime]);
+
+  const seededFollow = useMemo(
+    () => (draftSeed ? (draftSeed.follow ?? null) : (initialFollow ?? null)),
+    [draftSeed, initialFollow],
+  );
+
+  const seededLinks = useMemo(
+    () =>
+      draftSeed && draftSeed.resolvedLinks.length > 0
+        ? dedupeTaskLinks([...initialLinks, ...draftSeed.resolvedLinks])
+        : initialLinks,
+    [draftSeed, initialLinks],
+  );
+
+  const [inputText, setInputText] = useState(seededRawInput);
+  const [caret, setCaret] = useState(seededRawInput.length);
   const [pickedContacts, setPickedContacts] = useState<readonly QuickAddContactCandidate[]>([]);
   const [remoteContactState, setRemoteContactState] = useState<{
     readonly query: string;
     readonly items: readonly QuickAddContactCandidate[];
   }>({ query: '', items: [] });
-  const [selectedStageId, setSelectedStageId] = useState<string | undefined>(defaultStageId);
+  const [selectedStageId, setSelectedStageId] = useState<string | undefined>(seededStageId);
   const [prefilledDue, setPrefilledDue] = useState<{
     readonly dueDate: string;
     readonly dueTime?: string;
-  } | null>(() => (initialDueDate ? { dueDate: initialDueDate, dueTime: initialDueTime } : null));
-  const [activeFollow, setActiveFollow] = useState<TaskFollowInputPayload | null>(
-    () => initialFollow ?? null,
-  );
+  } | null>(seededDue);
+  const [activeFollow, setActiveFollow] = useState<TaskFollowInputPayload | null>(seededFollow);
   const [showsPickerOpen, setShowsPickerOpen] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
   useEffect(() => {
     if (visible) {
-      setInputText(initialText);
-      setCaret(initialText.length);
+      setInputText(seededRawInput);
+      setCaret(seededRawInput.length);
       setPickedContacts([]);
       setRemoteContactState({ query: '', items: [] });
-      setSelectedStageId(defaultStageId);
-      setPrefilledDue(
-        initialDueDate ? { dueDate: initialDueDate, dueTime: initialDueTime } : null,
-      );
-      setActiveFollow(initialFollow ?? null);
+      setSelectedStageId(seededStageId);
+      setPrefilledDue(seededDue);
+      setActiveFollow(seededFollow);
       setShowsPickerOpen(false);
       setErrorMessage(null);
       setSubmitting(false);
     }
-  }, [defaultStageId, initialDueDate, initialDueTime, initialFollow, initialText, visible]);
+  }, [seededDue, seededFollow, seededRawInput, seededStageId, visible]);
 
-  const waitingOnList = initialWaitingOn ?? EMPTY_WAITING_ON;
+  useEffect(() => {
+    onSubmittingChange?.(submitting);
+  }, [onSubmittingChange, submitting]);
+
+  const waitingOnList =
+    draftSeed?.waitingOn && draftSeed.waitingOn.length > 0
+      ? draftSeed.waitingOn
+      : (initialWaitingOn ?? EMPTY_WAITING_ON);
 
   const allKnownContacts = useMemo<readonly QuickAddContactCandidate[]>(() => {
     if (pickedContacts.length === 0) {
@@ -540,39 +627,99 @@ export const TasksQuickAddSheet = memo(function TasksQuickAddSheet({
   const effectiveDueTime = parsed.dueDate ? parsed.dueTime : prefilledDue?.dueTime;
   const effectiveFollow = parsed.dueDate ? null : activeFollow;
 
-  const handleExpand = useCallback(() => {
-    if (!onExpandToFullSheet) {
-      return;
-    }
+  const currentDraft = useMemo<TasksQuickAddExpandDraft>(() => {
     const normalizedTags = parsed.tags
       .map((t) => normalizeTag(t))
       .filter((t): t is string => Boolean(t));
     const cleanedTitle = cleanPrefilledWaitingTitle(parsed.title, waitingOnList);
-    onExpandToFullSheet({
+    return {
       rawInput: inputText,
       title: cleanedTitle,
+      ...(extraDraftFields?.description !== undefined
+        ? { description: extraDraftFields.description }
+        : {}),
       stageId: selectedStageId,
+      ...(extraDraftFields?.priority !== undefined
+        ? { priority: extraDraftFields.priority }
+        : {}),
       tags: normalizedTags,
       dueDate: effectiveDueDate,
       dueTime: effectiveDueTime,
+      ...(extraDraftFields?.startDate !== undefined
+        ? { startDate: extraDraftFields.startDate }
+        : {}),
+      ...(extraDraftFields?.recurrence !== undefined
+        ? { recurrence: extraDraftFields.recurrence }
+        : {}),
+      ...(extraDraftFields?.reminder !== undefined
+        ? { reminder: extraDraftFields.reminder }
+        : {}),
       contacts: parsed.contacts,
       links: parsed.links,
-      resolvedLinks: collectResolvedLinksFromChips(parsed.chips, initialLinks),
+      resolvedLinks: collectResolvedLinksFromChips(parsed.chips, seededLinks),
       waitingOn: sanitizeWaitingOnForApi(waitingOnList),
       follow: effectiveFollow ?? undefined,
       chips: parsed.chips,
-    });
+    };
   }, [
     effectiveDueDate,
     effectiveDueTime,
     effectiveFollow,
-    initialLinks,
+    extraDraftFields?.description,
+    extraDraftFields?.priority,
+    extraDraftFields?.recurrence,
+    extraDraftFields?.reminder,
+    extraDraftFields?.startDate,
     inputText,
-    onExpandToFullSheet,
     parsed,
+    seededLinks,
     selectedStageId,
     waitingOnList,
   ]);
+
+  const hasExtraDraftFields = Boolean(
+    extraDraftFields?.description?.trim() ||
+      (extraDraftFields?.priority && extraDraftFields.priority !== 'none') ||
+      extraDraftFields?.startDate ||
+      extraDraftFields?.recurrence ||
+      extraDraftFields?.reminder,
+  );
+  const hasSeededOnlyLinks =
+    Boolean(draftSeed?.resolvedLinks.length) &&
+    seededLinks.length > initialLinks.length;
+  const isDirty =
+    inputText !== initialText ||
+    selectedStageId !== defaultStageId ||
+    (prefilledDue?.dueDate ?? undefined) !== initialDueDate ||
+    (prefilledDue?.dueTime ?? undefined) !== initialDueTime ||
+    (activeFollow?.show_days_before ?? null) !== (initialFollow?.show_days_before ?? null) ||
+    Boolean(activeFollow) !== Boolean(initialFollow) ||
+    hasSeededOnlyLinks ||
+    hasExtraDraftFields;
+
+  const lastReportedRef = useRef<{
+    readonly draft: TasksQuickAddExpandDraft;
+    readonly isDirty: boolean;
+  } | null>(null);
+  useEffect(() => {
+    if (!visible || !onDraftChange) {
+      lastReportedRef.current = null;
+      return;
+    }
+    const prev = lastReportedRef.current;
+    if (prev && isSameQuickAddDraftReport(prev.draft, prev.isDirty, currentDraft, isDirty)) {
+      return;
+    }
+    lastReportedRef.current = { draft: currentDraft, isDirty };
+    onDraftChange(currentDraft, isDirty);
+  }, [currentDraft, isDirty, onDraftChange, visible]);
+
+  const handleExpand = useCallback(() => {
+    if (!onExpandToFullSheet) {
+      return;
+    }
+    onExpandToFullSheet(currentDraft);
+  }, [currentDraft, onExpandToFullSheet]);
 
   const handleSubmit = useCallback(async () => {
     if (submitting) {
@@ -663,7 +810,7 @@ export const TasksQuickAddSheet = memo(function TasksQuickAddSheet({
         .map((t) => normalizeTag(t))
         .filter((t): t is string => Boolean(t));
 
-      const resolvedLinks = collectResolvedLinksFromChips(finalParsed.chips, initialLinks);
+      const resolvedLinks = collectResolvedLinksFromChips(finalParsed.chips, seededLinks);
       const submitDueDate = finalParsed.dueDate ?? prefilledDue?.dueDate;
       const submitDueTime = finalParsed.dueDate ? finalParsed.dueTime : prefilledDue?.dueTime;
       const submitFollow = finalParsed.dueDate ? undefined : (activeFollow ?? undefined);
@@ -675,9 +822,14 @@ export const TasksQuickAddSheet = memo(function TasksQuickAddSheet({
         stagingStore,
         isOffline,
         title: cleanedTitle,
+        description: extraDraftFields?.description,
         columnId: selectedStageId,
+        priority: extraDraftFields?.priority,
         dueDate: submitDueDate,
         dueTime: submitDueTime,
+        startDate: extraDraftFields?.startDate,
+        recurrence: extraDraftFields?.recurrence,
+        reminder: extraDraftFields?.reminder,
         follow: submitFollow,
         tags: normalizedTags,
         links: resolvedLinks.length > 0 ? resolvedLinks : undefined,
@@ -700,7 +852,11 @@ export const TasksQuickAddSheet = memo(function TasksQuickAddSheet({
   }, [
     activeFollow,
     apiClient,
-    initialLinks,
+    extraDraftFields?.description,
+    extraDraftFields?.priority,
+    extraDraftFields?.recurrence,
+    extraDraftFields?.reminder,
+    extraDraftFields?.startDate,
     inputText,
     isOffline,
     isTokenOnly,
@@ -711,6 +867,7 @@ export const TasksQuickAddSheet = memo(function TasksQuickAddSheet({
     prefilledDue,
     queryClient,
     queueEngine,
+    seededLinks,
     selectedStageId,
     stagingStore,
     submitting,
@@ -721,16 +878,16 @@ export const TasksQuickAddSheet = memo(function TasksQuickAddSheet({
 
   const chipRadius = effectiveSurface === 'flat' ? radii.xs : radii.pill;
 
-  return (
-    <SwipeDismissSheet
-      visible={visible}
-      onDismiss={onClose}
-      swipeEnabled={!submitting}
-      dismissOnBackdropPress={!submitting}
-      backdropAccessibilityLabel="Close quick add"
-      testID={testID}
-      sheetTestID={`${testID}-surface`}
-    >
+  const handleCloseButton = useCallback(() => {
+    if (embeddedInSheet && swipeSheet) {
+      swipeSheet.dismiss();
+      return;
+    }
+    onClose();
+  }, [embeddedInSheet, onClose, swipeSheet]);
+
+  const sheetContent = (
+    <>
       {/* Header */}
       <View
         style={[
@@ -769,7 +926,7 @@ export const TasksQuickAddSheet = memo(function TasksQuickAddSheet({
 
         <Pressable
           testID="tasks-quick-add-close"
-          onPress={onClose}
+          onPress={handleCloseButton}
           hitSlop={8}
           accessibilityRole="button"
           accessibilityLabel="Close quick add"
@@ -780,7 +937,11 @@ export const TasksQuickAddSheet = memo(function TasksQuickAddSheet({
       </View>
 
       {/* One-line shorthand input */}
-      <View style={styles.body}>
+      <SwipeDismissSheetScrollView
+        keyboardShouldPersistTaps="handled"
+        showsVerticalScrollIndicator={false}
+        contentContainerStyle={styles.body}
+      >
         <TextInput
           testID="tasks-quick-add-input"
           value={inputText}
@@ -1275,10 +1436,80 @@ export const TasksQuickAddSheet = memo(function TasksQuickAddSheet({
                   )}
                 </Pressable>
               </View>
-            </View>
+      </SwipeDismissSheetScrollView>
+    </>
+  );
+
+  if (embeddedInSheet) {
+    if (!visible) return null;
+    return (
+      <View testID={testID} style={styles.embeddedRoot}>
+        {sheetContent}
+      </View>
+    );
+  }
+
+  return (
+    <SwipeDismissSheet
+      visible={visible}
+      onDismiss={onClose}
+      confirmDismiss={isDirty ? () => confirmDiscardChanges() : undefined}
+      onSwipeUp={onExpandToFullSheet ? handleExpand : undefined}
+      swipeEnabled={!submitting}
+      dismissOnBackdropPress={!submitting}
+      backdropAccessibilityLabel="Close quick add"
+      testID={testID}
+      sheetTestID={`${testID}-surface`}
+    >
+      {sheetContent}
     </SwipeDismissSheet>
   );
 });
+
+function sameStringArray(a: readonly string[], b: readonly string[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+function sameResolvedLinks(
+  a: readonly TaskLinkInputPayload[],
+  b: readonly TaskLinkInputPayload[],
+): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i]?.kind !== b[i]?.kind || a[i]?.target_id !== b[i]?.target_id) return false;
+  }
+  return true;
+}
+
+function isSameQuickAddDraftReport(
+  a: TasksQuickAddExpandDraft,
+  aDirty: boolean,
+  b: TasksQuickAddExpandDraft,
+  bDirty: boolean,
+): boolean {
+  return (
+    aDirty === bDirty &&
+    a.rawInput === b.rawInput &&
+    a.title === b.title &&
+    a.description === b.description &&
+    a.stageId === b.stageId &&
+    a.priority === b.priority &&
+    a.dueDate === b.dueDate &&
+    a.dueTime === b.dueTime &&
+    a.startDate === b.startDate &&
+    a.recurrence === b.recurrence &&
+    a.reminder === b.reminder &&
+    a.follow?.kind === b.follow?.kind &&
+    a.follow?.show_days_before === b.follow?.show_days_before &&
+    sameStringArray(a.tags, b.tags) &&
+    sameResolvedLinks(a.resolvedLinks, b.resolvedLinks) &&
+    (a.waitingOn?.length ?? 0) === (b.waitingOn?.length ?? 0)
+  );
+}
 
 const EMPTY_CONTACTS: readonly QuickAddContactCandidate[] = [];
 const EMPTY_TASKS: readonly TaskResource[] = [];
@@ -1287,6 +1518,10 @@ const EMPTY_LINK_INPUTS: readonly TaskLinkInputPayload[] = [];
 const EMPTY_WAITING_ON: readonly TaskWaitingOnInputPayload[] = [];
 
 const styles = StyleSheet.create({
+  embeddedRoot: {
+    flexShrink: 1,
+    flexGrow: 1,
+  },
   header: {
     flexDirection: 'row',
     alignItems: 'center',

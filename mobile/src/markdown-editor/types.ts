@@ -139,8 +139,12 @@ export interface MarkdownEditorDomRef extends DOMImperativeFactory {
   triggerAutocompleteProbe: (triggerText: DomBridgeArg, keyboardInsetPx?: DomBridgeArg) => void;
   /** Answers a host request the web view made (`{ ok, value }` JSON). */
   deliverHostResponse: (requestId: DomBridgeArg, responseJson: DomBridgeArg) => void;
-  /** Inserts Markdown for a pending attach request, or drops it when `source` is empty. */
-  completeAttachment: (token: DomBridgeArg, source: DomBridgeArg) => void;
+  /**
+   * Inserts Markdown for a pending attach request, or drops it when `source` is empty.
+   * Pass `fallbackOffset` (`>= 0` remembered offset, or `-1` for live caret / append)
+   * ONLY when the WebView reloaded since the request began and wiped its tracked range.
+   */
+  completeAttachment: (token: DomBridgeArg, source: DomBridgeArg, fallbackOffset?: DomBridgeArg) => void;
   /** Starts an attach request at the cursor (toolbar Attach button). */
   beginAttachmentAtCursor: () => void;
   /** Inserts a picked `@` Item Link candidate (JSON) at the cursor. */
