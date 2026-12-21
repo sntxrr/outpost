@@ -4,13 +4,11 @@ import { Check, Hourglass, ListTodo, Repeat } from 'lucide-react-native';
 import React, { Suspense, memo, useCallback, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
-  Modal,
   Pressable,
   StyleSheet,
   Text,
   View,
 } from 'react-native';
-import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import {
   getDeviceTimeZone,
@@ -24,10 +22,9 @@ import {
 } from '@/navigation';
 import type { PendingChangesEngine, TaskLinkKind } from '@/queue';
 import type { CacheStore, DurableWave2StagingStore } from '@/storage';
-import { MODAL_SUPPORTED_ORIENTATIONS } from '@/surfaces';
+import { SwipeDismissSheet, confirmDiscardChanges } from '@/surfaces';
 import {
   chromeMetrics as designChromeMetrics,
-  overlayScrim,
   useTheme,
 } from '@/theme';
 
@@ -276,10 +273,8 @@ export const LinkedTasksSection = memo(function LinkedTasksSection({
   const mobileRuntime = useOptionalMobileRuntime();
   const queryClient = useQueryClient();
   const layout = useResponsiveLayout();
-  const insets = useSafeAreaInsets();
   const { theme, effectiveSurface } = useTheme();
-  const { colors, colorMode, radii, spacing, typography } = theme;
-  const metrics = theme.surfaceMetrics;
+  const { colors, radii, spacing, typography } = theme;
 
   const apiClient =
     explicitApiClient !== undefined ? explicitApiClient : (coreRuntime?.apiClient ?? null);
@@ -315,7 +310,10 @@ export const LinkedTasksSection = memo(function LinkedTasksSection({
   const [pendingTaskIds, setPendingTaskIds] = useState<ReadonlySet<string>>(() => new Set());
   const [inlineNotice, setInlineNotice] = useState<LinkedTaskNotice | null>(null);
   const [activeSheetTask, setActiveSheetTask] = useState<TaskResource | null>(null);
+  const [detailMarkdownOpen, setDetailMarkdownOpen] = useState(false);
+  const [detailDirty, setDetailDirty] = useState(false);
   const flushDetailRef = useRef<(() => void) | null>(null);
+  const closeDetailMarkdownRef = useRef<(() => Promise<void>) | null>(null);
 
   const stagesQuery = useTaskStagesQuery(
     apiClient,
@@ -436,6 +434,8 @@ export const LinkedTasksSection = memo(function LinkedTasksSection({
 
   const handleCloseSheet = useCallback(() => {
     flushDetailRef.current?.();
+    setDetailMarkdownOpen(false);
+    setDetailDirty(false);
     setActiveSheetTask(null);
   }, []);
 
@@ -562,109 +562,66 @@ export const LinkedTasksSection = memo(function LinkedTasksSection({
         </View>
       ) : null}
 
-      {/* Fallback Task sheet modal when no external onOpenTask / overlay renderer is registered */}
-      <Modal
+      {/* Fallback Task sheet when no external onOpenTask / overlay renderer is registered */}
+      <SwipeDismissSheet
         visible={Boolean(activeSheetTask)}
-        transparent={!layout.isPhone}
-        animationType="fade"
-        supportedOrientations={MODAL_SUPPORTED_ORIENTATIONS}
-        onRequestClose={handleCloseSheet}
+        detents={['max']}
+        avoidKeyboard={!detailMarkdownOpen}
+        swipeEnabled={!detailMarkdownOpen}
+        dismissOnBackdropPress={!detailMarkdownOpen}
+        confirmDismiss={
+          detailMarkdownOpen
+            ? async () => {
+                await closeDetailMarkdownRef.current?.();
+                return false;
+              }
+            : detailDirty
+              ? () => confirmDiscardChanges()
+              : undefined
+        }
+        onDismiss={handleCloseSheet}
+        tabletMaxWidth={620}
+        backdropAccessibilityLabel="Close task sheet"
+        testID="linked-task-detail-sheet"
+        sheetTestID="linked-task-detail-modal"
+        sheetStyle={detailMarkdownOpen ? { paddingBottom: 0 } : undefined}
       >
         {activeSheetTask ? (
-          layout.isPhone ? (
-            <View
-              testID="linked-task-detail-modal"
-              style={[
-                styles.phoneModalRoot,
-                {
-                  backgroundColor: colors.bgCanvas,
-                  paddingTop: insets.top,
-                  paddingBottom: insets.bottom,
-                  paddingLeft: insets.left,
-                  paddingRight: insets.right,
-                },
-              ]}
-            >
-              <Suspense
-                fallback={
-                  <View style={styles.loadingRow}>
-                    <ActivityIndicator size="small" color={colors.accent} />
-                  </View>
-                }
-              >
-                <LazyTaskDetailPane
-                  task={activeSheetTask}
-                  stages={effectiveStages}
-                  today={today}
-                  timezone={timezone}
-                  dateTimePrefs={dateTimePrefs}
-                  presentation="sheet"
-                  apiClient={apiClient}
-                  cacheStore={cacheStore}
-                  queueEngine={queueEngine}
-                  stagingStore={stagingStore}
-                  isOffline={isOffline}
-                  onRegisterFlush={(fn) => {
-                    flushDetailRef.current = fn;
-                  }}
-                  onClose={handleCloseSheet}
-                  onTaskDeleted={handleCloseSheet}
-                />
-              </Suspense>
-            </View>
-          ) : (
-            <View
-              testID="linked-task-detail-modal"
-              style={[styles.tabletModalBackdrop, { backgroundColor: overlayScrim[colorMode] }]}
-            >
-              <Pressable
-                onPress={handleCloseSheet}
-                accessibilityRole="button"
-                accessibilityLabel="Close task sheet"
-                style={StyleSheet.absoluteFill}
-              />
-              <View
-                style={[
-                  styles.tabletModalSheet,
-                  {
-                    backgroundColor: colors.bgCanvas,
-                    borderColor: colors.borderStrong,
-                    borderRadius: effectiveSurface === 'flat' ? radii.none : radii.lg,
-                    paddingHorizontal: metrics.contentPaddingHorizontal > 0 ? 0 : 0,
-                  },
-                ]}
-              >
-                <Suspense
-                  fallback={
-                    <View style={styles.loadingRow}>
-                      <ActivityIndicator size="small" color={colors.accent} />
-                    </View>
-                  }
-                >
-                  <LazyTaskDetailPane
-                    task={activeSheetTask}
-                    stages={effectiveStages}
-                    today={today}
-                    timezone={timezone}
-                    dateTimePrefs={dateTimePrefs}
-                    presentation="overlay"
-                    apiClient={apiClient}
-                    cacheStore={cacheStore}
-                    queueEngine={queueEngine}
-                    stagingStore={stagingStore}
-                    isOffline={isOffline}
-                    onRegisterFlush={(fn) => {
-                      flushDetailRef.current = fn;
-                    }}
-                    onClose={handleCloseSheet}
-                    onTaskDeleted={handleCloseSheet}
-                  />
-                </Suspense>
+          <Suspense
+            fallback={
+              <View style={styles.loadingRow}>
+                <ActivityIndicator size="small" color={colors.accent} />
               </View>
-            </View>
-          )
+            }
+          >
+            <LazyTaskDetailPane
+              task={activeSheetTask}
+              stages={effectiveStages}
+              today={today}
+              timezone={timezone}
+              dateTimePrefs={dateTimePrefs}
+              presentation={layout.isPhone ? 'sheet' : 'overlay'}
+              embeddedInSheet
+              embeddedInModalSheet
+              apiClient={apiClient}
+              cacheStore={cacheStore}
+              queueEngine={queueEngine}
+              stagingStore={stagingStore}
+              isOffline={isOffline}
+              onRegisterFlush={(fn) => {
+                flushDetailRef.current = fn;
+              }}
+              onRegisterCloseMarkdownEditor={(fn) => {
+                closeDetailMarkdownRef.current = fn;
+              }}
+              onDirtyChange={setDetailDirty}
+              onMarkdownEditorOpenChange={setDetailMarkdownOpen}
+              onClose={handleCloseSheet}
+              onTaskDeleted={handleCloseSheet}
+            />
+          </Suspense>
         ) : null}
-      </Modal>
+      </SwipeDismissSheet>
     </View>
   );
 });
@@ -747,21 +704,5 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     paddingHorizontal: 10,
     paddingVertical: 7,
-  },
-  phoneModalRoot: {
-    flex: 1,
-  },
-  tabletModalBackdrop: {
-    flex: 1,
-    justifyContent: 'center',
-    alignItems: 'center',
-    padding: 24,
-  },
-  tabletModalSheet: {
-    width: '100%',
-    maxWidth: 620,
-    height: '86%',
-    borderWidth: 1,
-    overflow: 'hidden',
   },
 });

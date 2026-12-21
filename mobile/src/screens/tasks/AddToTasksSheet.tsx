@@ -8,7 +8,7 @@ import {
   Search,
   X,
 } from 'lucide-react-native';
-import React, { memo, useCallback, useEffect, useMemo, useState } from 'react';
+import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Pressable,
@@ -36,6 +36,7 @@ import {
   SingleLineSearchInput,
   SwipeDismissSheet,
   SwipeDismissSheetScrollView,
+  confirmDiscardChanges,
 } from '@/surfaces';
 import {
   chromeMetrics as designChromeMetrics,
@@ -243,7 +244,18 @@ export const AddToTasksSheet = memo(function AddToTasksSheet({
   const [searchText, setSearchText] = useState('');
   const [linkingId, setLinkingId] = useState<string | null>(null);
   const [pickerError, setPickerError] = useState<string | null>(null);
+  const [quickAddDirty, setQuickAddDirty] = useState(false);
+  const [quickAddSubmitting, setQuickAddSubmitting] = useState(false);
+  const latestQuickAddDraftRef = useRef<TasksQuickAddExpandDraft | null>(null);
   const [localToast, setLocalToast] = useState<AddToTasksNotice | null>(null);
+
+  const handleQuickAddDraftChange = useCallback(
+    (draft: TasksQuickAddExpandDraft, dirty: boolean) => {
+      latestQuickAddDraftRef.current = draft;
+      setQuickAddDirty((prev) => (prev === dirty ? prev : dirty));
+    },
+    [],
+  );
 
   useEffect(() => {
     if (!localToast) {
@@ -266,6 +278,8 @@ export const AddToTasksSheet = memo(function AddToTasksSheet({
       setSearchText('');
       setLinkingId(null);
       setPickerError(null);
+      setQuickAddDirty(false);
+      setQuickAddSubmitting(false);
     }
   }, [initialMode, visible]);
 
@@ -640,370 +654,398 @@ export const AddToTasksSheet = memo(function AddToTasksSheet({
       ? searchQuery.isPending
       : !isOffline && todayQuery.isPending && allQuery.isPending && pickerSections.length === 0;
 
+  const sheetBackdropLabel =
+    mode === 'existing_picker'
+      ? 'Close task picker'
+      : mode === 'quick_add'
+        ? 'Close quick add'
+        : 'Close Add to Tasks';
+  const sheetBusy = quickAddSubmitting || Boolean(linkingId);
+
   return (
     <>
-      {/* 1) Choice Sheet ("New task" / "Add to a task…"): swipe down, tap outside, or Back to close. */}
+      {/* Single consolidated SwipeDismissSheet host across menu, quick_add, and existing_picker (#1213) */}
       <SwipeDismissSheet
-        visible={visible && mode === 'menu' && Boolean(target)}
+        visible={visible && Boolean(target)}
         onDismiss={onClose}
-        backdropAccessibilityLabel="Close Add to Tasks"
+        confirmDismiss={
+          mode === 'quick_add' && quickAddDirty
+            ? () => confirmDiscardChanges()
+            : undefined
+        }
+        onSwipeUp={
+          mode === 'quick_add' && onExpandToFullSheet
+            ? () => {
+                if (latestQuickAddDraftRef.current) {
+                  onExpandToFullSheet(latestQuickAddDraftRef.current);
+                }
+              }
+            : undefined
+        }
+        swipeEnabled={!sheetBusy}
+        dismissOnBackdropPress={!sheetBusy}
+        backdropAccessibilityLabel={sheetBackdropLabel}
         testID={testID}
         sheetTestID={`${testID}-surface`}
       >
-        <View style={[styles.header, { borderBottomColor: colors.borderHairline }]}>
-          <View style={styles.headerTitleWrap}>
-            <Text
-              accessibilityRole="header"
-              style={[typography.bodySemibold, { color: colors.textPrimary }]}
-            >
-              Add to Tasks
-            </Text>
-            {target ? (
-              <Text
-                numberOfLines={1}
-                style={[typography.caption, { color: colors.textSecondary }]}
-              >
-                {target.title.trim() || defaultTargetTitle(target.kind)}
-              </Text>
-            ) : null}
-          </View>
-        </View>
-
-        <View style={styles.menuBody}>
-          <Pressable
-            testID="add-to-tasks-new-task"
-            onPress={() => setMode('quick_add')}
-            accessibilityRole="button"
-            accessibilityLabel="New task"
-            style={({ pressed }) => [
-              styles.menuRow,
-              {
-                borderRadius: effectiveSurface === 'flat' ? radii.none : radii.md,
-                backgroundColor: pressed ? colors.bgHover : colors.bgSubtle,
-                borderColor: colors.borderHairline,
-              },
-            ]}
-          >
-            <View
-              style={[
-                styles.menuIconWrap,
-                { backgroundColor: colors.selectionBg, borderRadius: radii.sm },
-              ]}
-            >
-              <Plus size={18} color={colors.accentText} strokeWidth={2.2} />
-            </View>
-            <View style={styles.menuTextCol}>
-              <Text style={[typography.bodyMedium, { color: colors.textPrimary }]}>
-                New task
-              </Text>
-              <Text style={[typography.caption, { color: colors.textSecondary }]}>
-                {target?.kind === 'contact' && !target.isBirthday
-                  ? `Pre-fill "Waiting on @${target.title.trim() || 'contact'}"`
-                  : target?.kind === 'event' || target?.isBirthday
-                    ? 'Create a task following this schedule'
-                    : 'Create a task linked to this item'}
-              </Text>
-            </View>
-          </Pressable>
-
-          <Pressable
-            testID="add-to-tasks-existing-task"
-            onPress={() => setMode('existing_picker')}
-            accessibilityRole="button"
-            accessibilityLabel="Add to a task"
-            style={({ pressed }) => [
-              styles.menuRow,
-              {
-                borderRadius: effectiveSurface === 'flat' ? radii.none : radii.md,
-                backgroundColor: pressed ? colors.bgHover : colors.bgSubtle,
-                borderColor: colors.borderHairline,
-              },
-            ]}
-          >
-            <View
-              style={[
-                styles.menuIconWrap,
-                { backgroundColor: colors.bgElevated, borderRadius: radii.sm },
-              ]}
-            >
-              <ListPlus size={18} color={colors.textPrimary} strokeWidth={2} />
-            </View>
-            <View style={styles.menuTextCol}>
-              <Text style={[typography.bodyMedium, { color: colors.textPrimary }]}>
-                Add to a task…
-              </Text>
-              <Text style={[typography.caption, { color: colors.textSecondary }]}>
-                Link this item to an existing task
-              </Text>
-            </View>
-          </Pressable>
-        </View>
-      </SwipeDismissSheet>
-
-      {/* 2) "New task" Quick-Add Sheet pre-attached to source item */}
-      {prefill ? (
-        <TasksQuickAddSheet
-          visible={visible && mode === 'quick_add'}
-          stages={effectiveStages}
-          initialText={prefill.initialText}
-          initialLinks={prefill.initialLinks}
-          initialWaitingOn={prefill.initialWaitingOn}
-          initialDueDate={prefill.initialDueDate}
-          initialDueTime={prefill.initialDueTime}
-          initialFollow={prefill.initialFollow}
-          initialAttachmentLabel={prefill.initialAttachmentLabel}
-          today={today}
-          timezone={timezone}
-          dateTimePrefs={dateTimePrefs}
-          apiClient={apiClient}
-          queueEngine={queueEngine}
-          stagingStore={stagingStore}
-          isOffline={isOffline}
-          onCreated={(outcome) => {
-            onCreated?.(outcome);
-            if (outcome.status === 'sent' && outcome.data) {
-              const upcomingMsg = formatTaskCreatedUpcomingToast(
-                outcome.data,
-                today,
-                dateTimePrefs,
-              );
-              emitNotice({
-                message: upcomingMsg ?? `Created ${outcome.data.ref}`,
-                detail: outcome.data.title,
-              });
-            } else if (outcome.status === 'queued') {
-              const upcomingMsg = formatTaskCreatedUpcomingToast(
-                outcome.data,
-                today,
-                dateTimePrefs,
-              );
-              emitNotice({
-                message: upcomingMsg ?? 'Task saved offline',
-                detail: upcomingMsg
-                  ? 'Saved offline · will sync when reconnected.'
-                  : 'Will sync when reconnected.',
-              });
-            }
-          }}
-          onExpandToFullSheet={onExpandToFullSheet}
-          onClose={onClose}
-        />
-      ) : null}
-
-      {/* 3) "Add to a task…" Existing Task Picker: swipe down, tap outside, or Back to close. */}
-      <SwipeDismissSheet
-        visible={visible && mode === 'existing_picker' && Boolean(target)}
-        onDismiss={onClose}
-        backdropAccessibilityLabel="Close task picker"
-        testID="add-to-task-picker"
-      >
-        <View style={[styles.header, { borderBottomColor: colors.borderHairline }]}>
-          <View style={styles.headerTitleWrap}>
-            <Text
-              accessibilityRole="header"
-              style={[typography.bodySemibold, { color: colors.textPrimary }]}
-            >
-              Add to a task
-            </Text>
-            {target ? (
-              <Text
-                numberOfLines={1}
-                style={[typography.caption, { color: colors.textSecondary }]}
-              >
-                {target.title.trim() || defaultTargetTitle(target.kind)}
-              </Text>
-            ) : null}
-          </View>
-        </View>
-
-        <View style={styles.pickerBody}>
-          <View
-            style={[
-              styles.searchWrap,
-              {
-                backgroundColor: colors.bgElevated,
-                borderColor: colors.borderHairline,
-                borderRadius: effectiveSurface === 'flat' ? radii.none : radii.md,
-              },
-            ]}
-          >
-            <Search size={15} color={colors.textMuted} strokeWidth={2} />
-            <SingleLineSearchInput
-              testID="add-to-task-search-input"
-              value={searchText}
-              onChangeText={(next) => {
-                setSearchText(next);
-                setPickerError(null);
-              }}
-              placeholder="Search tasks by title or T- number…"
-              placeholderTextColor={colors.textMuted}
-              accessibilityLabel="Search tasks"
-              returnKeyType="search"
-              style={[typography.body, { color: colors.textPrimary }]}
-            />
-            {searchText.length > 0 ? (
-              <Pressable
-                testID="add-to-task-search-clear"
-                onPress={() => setSearchText('')}
-                hitSlop={6}
-                accessibilityRole="button"
-                accessibilityLabel="Clear search"
-              >
-                <X size={14} color={colors.textMuted} strokeWidth={2} />
-              </Pressable>
-            ) : null}
-          </View>
-
-          {isOffline ? (
-            <Text
-              testID="add-to-task-offline-note"
-              style={[typography.caption, { color: colors.textSecondary }]}
-            >
-              Offline — searching tasks on this device; link will sync when reconnected.
-            </Text>
-          ) : null}
-
-          {pickerError ? (
-            <Text
-              testID="add-to-task-picker-error"
-              accessibilityRole="alert"
-              style={[typography.caption, { color: colors.statusErr }]}
-            >
-              {pickerError}
-            </Text>
-          ) : null}
-
-          <SwipeDismissSheetScrollView
-            testID="add-to-task-results"
-            style={styles.resultsScroll}
-            keyboardShouldPersistTaps="handled"
-            contentContainerStyle={styles.resultsContent}
-          >
-            {isPickerLoading ? (
-              <View style={styles.emptyState}>
-                <ActivityIndicator size="small" color={colors.textMuted} />
-                <Text style={[typography.caption, { color: colors.textMuted }]}>
-                  {trimmedQuery.length > 0 ? 'Searching tasks…' : 'Loading tasks…'}
-                </Text>
-              </View>
-            ) : pickerSections.length === 0 ? (
-              <View style={styles.emptyState}>
-                <ListTodo size={18} color={colors.textMuted} strokeWidth={1.8} />
-                <Text style={[typography.caption, { color: colors.textMuted }]}>
-                  {trimmedQuery.length > 0
-                    ? 'No matching active tasks.'
-                    : 'No active tasks yet.'}
-                </Text>
-              </View>
-            ) : (
-              pickerSections.map((section) => (
-                <View
-                  key={section.id}
-                  testID={`add-to-task-group-${section.id}`}
-                  style={styles.sectionBlock}
+        {mode === 'menu' ? (
+          <>
+            <View style={[styles.header, { borderBottomColor: colors.borderHairline }]}>
+              <View style={styles.headerTitleWrap}>
+                <Text
+                  accessibilityRole="header"
+                  style={[typography.bodySemibold, { color: colors.textPrimary }]}
                 >
+                  Add to Tasks
+                </Text>
+                {target ? (
                   <Text
-                    style={[
-                      typography.micro,
-                      styles.sectionHeading,
-                      { color: colors.textMuted },
-                    ]}
+                    numberOfLines={1}
+                    style={[typography.caption, { color: colors.textSecondary }]}
                   >
-                    {section.label}
+                    {target.title.trim() || defaultTargetTitle(target.kind)}
                   </Text>
-                  {section.items.map((candidate) => {
-                    const isBusy = linkingId === candidate.id;
-                    const disabled = candidate.alreadyLinked || Boolean(linkingId);
-                    const subParts = [
-                      candidate.parentTitle
-                        ? `Subtask of ${candidate.parentTitle}`
-                        : undefined,
-                      candidate.stageName,
-                      formatTaskDueLabel(
-                        candidate.dueDate,
-                        candidate.dueTime,
-                        today,
-                        dateTimePrefs,
-                      ) ?? undefined,
-                    ].filter(Boolean);
+                ) : null}
+              </View>
+            </View>
 
-                    return (
-                      <Pressable
-                        key={candidate.id}
-                        testID={`add-to-task-option-${candidate.ref}`}
-                        disabled={disabled}
-                        onPress={() => void handleSelectCandidate(candidate)}
-                        accessibilityRole="button"
-                        accessibilityLabel={`${candidate.ref} ${candidate.title}`}
-                        accessibilityState={{ disabled }}
-                        style={({ pressed }) => [
-                          styles.optionRow,
-                          {
-                            borderRadius:
-                              effectiveSurface === 'flat' ? radii.none : radii.sm,
-                            backgroundColor:
-                              pressed && !disabled ? colors.bgHover : 'transparent',
-                            opacity: candidate.alreadyLinked ? 0.55 : 1,
-                          },
+            <View style={styles.menuBody}>
+              <Pressable
+                testID="add-to-tasks-new-task"
+                onPress={() => {
+                  setQuickAddDirty(false);
+                  setMode('quick_add');
+                }}
+                accessibilityRole="button"
+                accessibilityLabel="New task"
+                style={({ pressed }) => [
+                  styles.menuRow,
+                  {
+                    borderRadius: effectiveSurface === 'flat' ? radii.none : radii.md,
+                    backgroundColor: pressed ? colors.bgHover : colors.bgSubtle,
+                    borderColor: colors.borderHairline,
+                  },
+                ]}
+              >
+                <View
+                  style={[
+                    styles.menuIconWrap,
+                    { backgroundColor: colors.selectionBg, borderRadius: radii.sm },
+                  ]}
+                >
+                  <Plus size={18} color={colors.accentText} strokeWidth={2.2} />
+                </View>
+                <View style={styles.menuTextCol}>
+                  <Text style={[typography.bodyMedium, { color: colors.textPrimary }]}>
+                    New task
+                  </Text>
+                  <Text style={[typography.caption, { color: colors.textSecondary }]}>
+                    {target?.kind === 'contact' && !target.isBirthday
+                      ? `Pre-fill "Waiting on @${target.title.trim() || 'contact'}"`
+                      : target?.kind === 'event' || target?.isBirthday
+                        ? 'Create a task following this schedule'
+                        : 'Create a task linked to this item'}
+                  </Text>
+                </View>
+              </Pressable>
+
+              <Pressable
+                testID="add-to-tasks-existing-task"
+                onPress={() => {
+                  setQuickAddDirty(false);
+                  setMode('existing_picker');
+                }}
+                accessibilityRole="button"
+                accessibilityLabel="Add to a task"
+                style={({ pressed }) => [
+                  styles.menuRow,
+                  {
+                    borderRadius: effectiveSurface === 'flat' ? radii.none : radii.md,
+                    backgroundColor: pressed ? colors.bgHover : colors.bgSubtle,
+                    borderColor: colors.borderHairline,
+                  },
+                ]}
+              >
+                <View
+                  style={[
+                    styles.menuIconWrap,
+                    { backgroundColor: colors.bgElevated, borderRadius: radii.sm },
+                  ]}
+                >
+                  <ListPlus size={18} color={colors.textPrimary} strokeWidth={2} />
+                </View>
+                <View style={styles.menuTextCol}>
+                  <Text style={[typography.bodyMedium, { color: colors.textPrimary }]}>
+                    Add to a task…
+                  </Text>
+                  <Text style={[typography.caption, { color: colors.textSecondary }]}>
+                    Link this item to an existing task
+                  </Text>
+                </View>
+              </Pressable>
+            </View>
+          </>
+        ) : mode === 'quick_add' && prefill ? (
+          <TasksQuickAddSheet
+            visible
+            embeddedInSheet
+            stages={effectiveStages}
+            initialText={prefill.initialText}
+            initialLinks={prefill.initialLinks}
+            initialWaitingOn={prefill.initialWaitingOn}
+            initialDueDate={prefill.initialDueDate}
+            initialDueTime={prefill.initialDueTime}
+            initialFollow={prefill.initialFollow}
+            initialAttachmentLabel={prefill.initialAttachmentLabel}
+            today={today}
+            timezone={timezone}
+            dateTimePrefs={dateTimePrefs}
+            apiClient={apiClient}
+            queueEngine={queueEngine}
+            stagingStore={stagingStore}
+            isOffline={isOffline}
+            onDraftChange={handleQuickAddDraftChange}
+            onSubmittingChange={setQuickAddSubmitting}
+            onCreated={(outcome) => {
+              onCreated?.(outcome);
+              if (outcome.status === 'sent' && outcome.data) {
+                const upcomingMsg = formatTaskCreatedUpcomingToast(
+                  outcome.data,
+                  today,
+                  dateTimePrefs,
+                );
+                emitNotice({
+                  message: upcomingMsg ?? `Created ${outcome.data.ref}`,
+                  detail: outcome.data.title,
+                });
+              } else if (outcome.status === 'queued') {
+                const upcomingMsg = formatTaskCreatedUpcomingToast(
+                  outcome.data,
+                  today,
+                  dateTimePrefs,
+                );
+                emitNotice({
+                  message: upcomingMsg ?? 'Task saved offline',
+                  detail: upcomingMsg
+                    ? 'Saved offline · will sync when reconnected.'
+                    : 'Will sync when reconnected.',
+                });
+              }
+            }}
+            onExpandToFullSheet={onExpandToFullSheet}
+            onClose={onClose}
+          />
+        ) : (
+          <View testID="add-to-task-picker" style={styles.pickerRoot}>
+            <View style={[styles.header, { borderBottomColor: colors.borderHairline }]}>
+              <View style={styles.headerTitleWrap}>
+                <Text
+                  accessibilityRole="header"
+                  style={[typography.bodySemibold, { color: colors.textPrimary }]}
+                >
+                  Add to a task
+                </Text>
+                {target ? (
+                  <Text
+                    numberOfLines={1}
+                    style={[typography.caption, { color: colors.textSecondary }]}
+                  >
+                    {target.title.trim() || defaultTargetTitle(target.kind)}
+                  </Text>
+                ) : null}
+              </View>
+            </View>
+
+            <View style={styles.pickerBody}>
+              <View
+                style={[
+                  styles.searchWrap,
+                  {
+                    backgroundColor: colors.bgElevated,
+                    borderColor: colors.borderHairline,
+                    borderRadius: effectiveSurface === 'flat' ? radii.none : radii.md,
+                  },
+                ]}
+              >
+                <Search size={15} color={colors.textMuted} strokeWidth={2} />
+                <SingleLineSearchInput
+                  testID="add-to-task-search-input"
+                  value={searchText}
+                  onChangeText={(next) => {
+                    setSearchText(next);
+                    setPickerError(null);
+                  }}
+                  placeholder="Search tasks by title or T- number…"
+                  placeholderTextColor={colors.textMuted}
+                  accessibilityLabel="Search tasks"
+                  returnKeyType="search"
+                  style={[typography.body, { color: colors.textPrimary }]}
+                />
+                {searchText.length > 0 ? (
+                  <Pressable
+                    testID="add-to-task-search-clear"
+                    onPress={() => setSearchText('')}
+                    hitSlop={6}
+                    accessibilityRole="button"
+                    accessibilityLabel="Clear search"
+                  >
+                    <X size={14} color={colors.textMuted} strokeWidth={2} />
+                  </Pressable>
+                ) : null}
+              </View>
+
+              {isOffline ? (
+                <Text
+                  testID="add-to-task-offline-note"
+                  style={[typography.caption, { color: colors.textSecondary }]}
+                >
+                  Offline — searching tasks on this device; link will sync when reconnected.
+                </Text>
+              ) : null}
+
+              {pickerError ? (
+                <Text
+                  testID="add-to-task-picker-error"
+                  accessibilityRole="alert"
+                  style={[typography.caption, { color: colors.statusErr }]}
+                >
+                  {pickerError}
+                </Text>
+              ) : null}
+
+              <SwipeDismissSheetScrollView
+                testID="add-to-task-results"
+                style={styles.resultsScroll}
+                keyboardShouldPersistTaps="handled"
+                contentContainerStyle={styles.resultsContent}
+              >
+                {isPickerLoading ? (
+                  <View style={styles.emptyState}>
+                    <ActivityIndicator size="small" color={colors.textMuted} />
+                    <Text style={[typography.caption, { color: colors.textMuted }]}>
+                      {trimmedQuery.length > 0 ? 'Searching tasks…' : 'Loading tasks…'}
+                    </Text>
+                  </View>
+                ) : pickerSections.length === 0 ? (
+                  <View style={styles.emptyState}>
+                    <ListTodo size={18} color={colors.textMuted} strokeWidth={1.8} />
+                    <Text style={[typography.caption, { color: colors.textMuted }]}>
+                      {trimmedQuery.length > 0
+                        ? 'No matching active tasks.'
+                        : 'No active tasks yet.'}
+                    </Text>
+                  </View>
+                ) : (
+                  pickerSections.map((section) => (
+                    <View
+                      key={section.id}
+                      testID={`add-to-task-group-${section.id}`}
+                      style={styles.sectionBlock}
+                    >
+                      <Text
+                        style={[
+                          typography.micro,
+                          styles.sectionHeading,
+                          { color: colors.textMuted },
                         ]}
                       >
-                        <Text
-                          style={[
-                            typography.micro,
-                            styles.optionRef,
-                            {
-                              color: colors.textMuted,
-                              backgroundColor: colors.bgSubtle,
-                              borderRadius: radii.xs,
-                            },
-                          ]}
-                        >
-                          {candidate.ref}
-                        </Text>
-                        <View style={styles.optionMain}>
-                          <Text
-                            numberOfLines={1}
-                            style={[
-                              typography.secondary,
+                        {section.label}
+                      </Text>
+                      {section.items.map((candidate) => {
+                        const isBusy = linkingId === candidate.id;
+                        const disabled = candidate.alreadyLinked || Boolean(linkingId);
+                        const subParts = [
+                          candidate.parentTitle
+                            ? `Subtask of ${candidate.parentTitle}`
+                            : undefined,
+                          candidate.stageName,
+                          formatTaskDueLabel(
+                            candidate.dueDate,
+                            candidate.dueTime,
+                            today,
+                            dateTimePrefs,
+                          ) ?? undefined,
+                        ].filter(Boolean);
+
+                        return (
+                          <Pressable
+                            key={candidate.id}
+                            testID={`add-to-task-option-${candidate.ref}`}
+                            disabled={disabled}
+                            onPress={() => void handleSelectCandidate(candidate)}
+                            accessibilityRole="button"
+                            accessibilityLabel={`${candidate.ref} ${candidate.title}`}
+                            accessibilityState={{ disabled }}
+                            style={({ pressed }) => [
+                              styles.optionRow,
                               {
-                                color: candidate.done
-                                  ? colors.textMuted
-                                  : colors.textPrimary,
-                                textDecorationLine: candidate.done
-                                  ? 'line-through'
-                                  : 'none',
+                                borderRadius:
+                                  effectiveSurface === 'flat' ? radii.none : radii.sm,
+                                backgroundColor:
+                                  pressed && !disabled ? colors.bgHover : 'transparent',
+                                opacity: candidate.alreadyLinked ? 0.55 : 1,
                               },
                             ]}
                           >
-                            {candidate.title}
-                          </Text>
-                          {subParts.length > 0 ? (
                             <Text
-                              numberOfLines={1}
-                              style={[typography.caption, { color: colors.textMuted }]}
+                              style={[
+                                typography.micro,
+                                styles.optionRef,
+                                {
+                                  color: colors.textMuted,
+                                  backgroundColor: colors.bgSubtle,
+                                  borderRadius: radii.xs,
+                                },
+                              ]}
                             >
-                              {subParts.join(' · ')}
+                              {candidate.ref}
                             </Text>
-                          ) : null}
-                        </View>
-                        {candidate.alreadyLinked ? (
-                          <View style={styles.linkedBadge}>
-                            <Check size={12} color={colors.accentText} strokeWidth={2.2} />
-                            <Text style={[typography.micro, { color: colors.accentText }]}>
-                              Linked
-                            </Text>
-                          </View>
-                        ) : isBusy ? (
-                          <ActivityIndicator size="small" color={colors.accent} />
-                        ) : null}
-                      </Pressable>
-                    );
-                  })}
-                </View>
-              ))
-            )}
-          </SwipeDismissSheetScrollView>
-        </View>
+                            <View style={styles.optionMain}>
+                              <Text
+                                numberOfLines={1}
+                                style={[
+                                  typography.secondary,
+                                  {
+                                    color: candidate.done
+                                      ? colors.textMuted
+                                      : colors.textPrimary,
+                                    textDecorationLine: candidate.done
+                                      ? 'line-through'
+                                      : 'none',
+                                  },
+                                ]}
+                              >
+                                {candidate.title}
+                              </Text>
+                              {subParts.length > 0 ? (
+                                <Text
+                                  numberOfLines={1}
+                                  style={[typography.caption, { color: colors.textMuted }]}
+                                >
+                                  {subParts.join(' · ')}
+                                </Text>
+                              ) : null}
+                            </View>
+                            {candidate.alreadyLinked ? (
+                              <View style={styles.linkedBadge}>
+                                <Check size={12} color={colors.accentText} strokeWidth={2.2} />
+                                <Text style={[typography.micro, { color: colors.accentText }]}>
+                                  Linked
+                                </Text>
+                              </View>
+                            ) : isBusy ? (
+                              <ActivityIndicator size="small" color={colors.accent} />
+                            ) : null}
+                          </Pressable>
+                        );
+                      })}
+                    </View>
+                  ))
+                )}
+              </SwipeDismissSheetScrollView>
+            </View>
+          </View>
+        )}
       </SwipeDismissSheet>
 
       {/* 4) Built-in "Linked to T-12" + Undo Toast when caller doesn't supply onNotice */}
@@ -1106,6 +1148,9 @@ const styles = StyleSheet.create({
     flex: 1,
     minWidth: 0,
     gap: 2,
+  },
+  pickerRoot: {
+    flexShrink: 1,
   },
   pickerBody: {
     flexShrink: 1,

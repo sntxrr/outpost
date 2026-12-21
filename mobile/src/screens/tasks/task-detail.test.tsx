@@ -7,7 +7,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react-native';
 import * as Clipboard from 'expo-clipboard';
 import React from 'react';
-import { BackHandler, Dimensions, StyleSheet } from 'react-native';
+import { Alert, BackHandler, Dimensions, StyleSheet } from 'react-native';
 import * as GestureHandler from 'react-native-gesture-handler';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 
@@ -41,6 +41,7 @@ import {
   type ResolvedColorMode,
   type SurfaceStyle,
 } from '@/theme';
+import { tagsQueryKeys } from '@/tags';
 
 import { TaskDescriptionConflictModal } from './TaskDescriptionConflictModal';
 import { TaskDetailPane } from './TaskDetailPane';
@@ -81,12 +82,18 @@ jest.mock('expo-clipboard', () => ({
 const mockMarkdownDom = {
   currentDoc: '',
   lastSurface: '' as string,
+  lastAutoFocus: false,
+  lastHostFeaturesJson: '{}',
   lastNoteSuggestionsJson: '[]',
   lastTaskSuggestionsJson: '[]',
   lastTagSuggestionsJson: '[]',
+  focusEditorCalls: [] as (string | undefined)[],
+  hostResponses: {} as Record<string, string>,
   triggerDocChange: (_doc: string, _rev: number) => undefined as void,
   triggerDomReady: () => undefined as void,
   triggerOpenTask: (_ref: string) => undefined as void,
+  triggerHostRequest: (_requestId: string, _kind: string, _payloadJson: string) =>
+    undefined as void,
 };
 
 jest.mock('@/markdown-editor/MarkdownEditorDom', () => {
@@ -99,6 +106,7 @@ jest.mock('@/markdown-editor/MarkdownEditorDom', () => {
     MarkdownEditorDomRef,
     {
       readonly surface?: string;
+      readonly hostFeaturesJson?: string;
       readonly noteSuggestionsJson?: string;
       readonly taskSuggestionsJson?: string;
       readonly tagSuggestionsJson?: string;
@@ -107,9 +115,11 @@ jest.mock('@/markdown-editor/MarkdownEditorDom', () => {
       readonly onSnapshot: (requestId: string, doc: string) => void;
       readonly onModeChange?: (mode: EditorMode) => void;
       readonly onOpenTask?: (ref: string) => void;
+      readonly onHostRequest?: (requestId: string, kind: string, payloadJson: string) => void;
     }
   >(function MockDom(props, ref) {
     mockMarkdownDom.lastSurface = props.surface ?? '';
+    mockMarkdownDom.lastHostFeaturesJson = props.hostFeaturesJson ?? '{}';
     mockMarkdownDom.lastNoteSuggestionsJson = props.noteSuggestionsJson ?? '[]';
     mockMarkdownDom.lastTaskSuggestionsJson = props.taskSuggestionsJson ?? '[]';
     mockMarkdownDom.lastTagSuggestionsJson = props.tagSuggestionsJson ?? '[]';
@@ -120,6 +130,13 @@ jest.mock('@/markdown-editor/MarkdownEditorDom', () => {
     };
     mockMarkdownDom.triggerOpenTask = (taskRef: string) => {
       props.onOpenTask?.(taskRef);
+    };
+    mockMarkdownDom.triggerHostRequest = (
+      requestId: string,
+      kind: string,
+      payloadJson: string,
+    ) => {
+      props.onHostRequest?.(requestId, kind, payloadJson);
     };
 
     const didReadyRef = ReactMod.useRef(false);
@@ -134,9 +151,12 @@ jest.mock('@/markdown-editor/MarkdownEditorDom', () => {
       loadDocument: (payloadJson) => {
         if (typeof payloadJson !== 'string') return;
         try {
-          const parsed = JSON.parse(payloadJson) as { doc?: string };
+          const parsed = JSON.parse(payloadJson) as { doc?: string; autoFocus?: boolean };
           if (typeof parsed.doc === 'string') {
             mockMarkdownDom.currentDoc = parsed.doc;
+          }
+          if (typeof parsed.autoFocus === 'boolean') {
+            mockMarkdownDom.lastAutoFocus = parsed.autoFocus;
           }
         } catch {
           // ignore
@@ -156,12 +176,20 @@ jest.mock('@/markdown-editor/MarkdownEditorDom', () => {
       insertText: () => undefined,
       setReadOnly: () => undefined,
       setKeyboardInset: () => undefined,
-      focusEditor: () => undefined,
+      focusEditor: (position) => {
+        mockMarkdownDom.focusEditorCalls.push(
+          typeof position === 'string' ? position : undefined,
+        );
+      },
       blurEditor: () => undefined,
       requestDiagnostics: () => undefined,
       simulateComposition: () => undefined,
       triggerAutocompleteProbe: () => undefined,
-      deliverHostResponse: () => undefined,
+      deliverHostResponse: (requestId, responseJson) => {
+        if (typeof requestId === 'string' && typeof responseJson === 'string') {
+          mockMarkdownDom.hostResponses[requestId] = responseJson;
+        }
+      },
       completeAttachment: () => undefined,
       beginAttachmentAtCursor: () => undefined,
       insertItemLink: () => undefined,
@@ -963,26 +991,24 @@ describe('Ticket #1124: Full-parity autosaving Task detail sheet', () => {
     );
     activeQueryClients.push(queryClient);
 
-    // Modal auto-opens with both versions visible
+    // ConflictCompareSheet auto-opens with both versions visible
     await waitFor(() => {
       expect(screen.getByTestId('task-desc-conflict-modal')).toBeTruthy();
     });
-    expect(screen.getByTestId('task-desc-conflict-local-text').props.children).toBe(
-      'My offline prose v2',
-    );
-    expect(screen.getByTestId('task-desc-conflict-server-text').props.children).toBe(
-      'Server prose edited on desktop',
-    );
+    expect(screen.getByTestId('task-desc-conflict-modal-local')).toBeTruthy();
+    expect(screen.getByTestId('task-desc-conflict-modal-remote')).toBeTruthy();
+    expect(screen.getByText('My offline prose v2')).toBeTruthy();
+    expect(screen.getByText('Server prose edited on desktop')).toBeTruthy();
 
     // Copy unsaved text copies via expo-clipboard WITHOUT clearing the durable snapshot
-    await fireEvent.press(screen.getByTestId('task-desc-conflict-copy'));
+    await fireEvent.press(screen.getByTestId('task-desc-conflict-modal-copy-unsaved'));
     await waitFor(() => {
       expect(Clipboard.setStringAsync).toHaveBeenCalledWith('My offline prose v2');
     });
     expect(await stagingStore.getTaskDescriptionConflict(task.id)).not.toBeNull();
 
     // Reload latest discards the pending change and clears the SQLite conflict row
-    await fireEvent.press(screen.getByTestId('task-desc-conflict-reload'));
+    await fireEvent.press(screen.getByTestId('task-desc-conflict-modal-reload'));
     await waitFor(async () => {
       expect(await stagingStore.getTaskDescriptionConflict(task.id)).toBeNull();
     });
@@ -1030,7 +1056,7 @@ describe('Ticket #1124: Full-parity autosaving Task detail sheet', () => {
     );
     activeQueryClients.push(qc2);
 
-    await fireEvent.press(screen.getByTestId('task-desc-conflict-overwrite'));
+    await fireEvent.press(screen.getByTestId('task-desc-conflict-modal-overwrite'));
     await waitFor(() => {
       expect(onOverwrite).toHaveBeenCalledWith({
         description: 'Overwrite local prose v3',
@@ -1360,12 +1386,12 @@ describe('Ticket #1124: Full-parity autosaving Task detail sheet', () => {
     expect(screen.getByText('Stop following the event and set your own date?')).toBeTruthy();
 
     // Cancel keeps follow intact (no PATCH sent)
-    await fireEvent.press(screen.getByTestId('task-follow-detach-cancel'));
+    await fireEvent.press(screen.getByTestId('task-follow-detach-modal-cancel'));
     expect(patchMock).not.toHaveBeenCalled();
 
     // Proceed breaks follow and applies the edit
     await fireEvent.press(screen.getByTestId('task-detail-due-date-clear'));
-    await fireEvent.press(screen.getByTestId('task-follow-detach-proceed'));
+    await fireEvent.press(screen.getByTestId('task-follow-detach-modal-confirm'));
     await waitFor(() => {
       expect(patchMock).toHaveBeenCalledWith(
         '/api/v1/tasks/{id}',
@@ -2501,86 +2527,172 @@ describe('Ticket #1124: Full-parity autosaving Task detail sheet', () => {
     }
   });
 
-  it('M1: populates MarkdownEditorSheet notes, tasks, and shared tags autocomplete suggestions even when knownTasks is omitted', async () => {
+  it('M1 (#1213): wires createMobileMarkdownEditorHost instead of bespoke TanStack suggestion queries and opens MarkdownEditorSheet in-tree with 1-tap focus and unified formatting bar', async () => {
+    mockMarkdownDom.focusEditorCalls = [];
+    mockMarkdownDom.hostResponses = {};
+    mockMarkdownDom.lastAutoFocus = false;
+
     const task = makeTask({
       id: 'tsk_m1',
       ref: 'T-200',
       title: 'Write RFC',
-      description: 'Draft outline',
+      description: '',
       tags: ['rfc'],
     });
-    const serverTask = makeTask({
-      id: 'tsk_m1_other',
-      ref: 'T-201',
-      title: 'Review architecture',
-      tags: ['backend'],
+
+    const getMock = jest.fn(async (url: string) => {
+      if (url === '/api/v1/notes') {
+        return okResponse({
+          items: [{ id: 'note_anchor_1' }],
+          has_more: false,
+          next_cursor: null,
+        });
+      }
+      if (url === '/api/v1/notes/{id}/wikilink-suggestions') {
+        return okResponse({
+          items: [
+            {
+              target: 'Engineering/Architecture',
+              label: 'Architecture',
+              path: 'Engineering/Architecture.md',
+            },
+          ],
+        });
+      }
+      if (url === '/api/v1/search') {
+        return okResponse({
+          tasks: [
+            { id: 'tsk_m1_other', ref: 'T-201', title: 'Review architecture' },
+          ],
+        });
+      }
+      return okResponse({ items: [] });
     });
-
-    const apiClient = {
-      GET: jest.fn(async (url: string) => {
-        if (url === '/api/v1/notes') {
-          return okResponse({
-            items: [
-              {
-                id: 'note_1',
-                name: 'Architecture.md',
-                title: 'Architecture',
-                path: 'Engineering/Architecture.md',
-                rel_path: 'Engineering/Architecture.md',
-                pinned: false,
-                size_bytes: 512,
-                modified_at: '2026-12-20T09:00:00Z',
-              },
-            ],
-            has_more: false,
-            next_cursor: null,
-          });
-        }
-        if (url === '/api/v1/tasks') {
-          return okResponse({ items: [task, serverTask], has_more: false });
-        }
-        if (url === '/api/v1/tags') {
-          return okResponse({
-            items: [
-              { path: 'design', count: 7, note_count: 4, task_count: 3, drive_count: 0 },
-            ],
-          });
-        }
-        return okResponse({ items: [] });
+    const patchMock = jest.fn(async (_url: string, opts?: { body?: Record<string, unknown> }) =>
+      okResponse({
+        ...task,
+        description: String(opts?.body?.description ?? task.description),
+        etag: '"etag-m1-2"',
+        version: 2,
       }),
-      PATCH: jest.fn(async () => okResponse(task)),
-    } as unknown as OutpostApiClient;
-
-    // Render TaskDetailPane WITHOUT passing knownTasks (matching OverlayDetailHost)
-    const { queryClient } = await renderWithProviders(
-      <TaskDetailPane
-        task={task}
-        today="2026-12-20"
-        timezone="UTC"
-        apiClient={apiClient}
-        isOffline={false}
-      />,
     );
-    activeQueryClients.push(queryClient);
+    const apiClient = { GET: getMock, PATCH: patchMock } as unknown as OutpostApiClient;
 
-    // Open full-screen description editor by tapping body
-    await fireEvent.press(screen.getByTestId('task-detail-description-view-body-pressable'));
+    const backHandlers: (() => boolean | null | undefined)[] = [];
+    const backSpy = jest
+      .spyOn(BackHandler, 'addEventListener')
+      .mockImplementation((_eventName, handler) => {
+        const invoke = () => handler({} as never);
+        backHandlers.push(invoke);
+        return {
+          remove: () => {
+            const idx = backHandlers.indexOf(invoke);
+            if (idx >= 0) backHandlers.splice(idx, 1);
+          },
+        };
+      });
 
-    await waitFor(() => {
-      const notes = JSON.parse(mockMarkdownDom.lastNoteSuggestionsJson) as {
-        target: string;
-        label: string;
-      }[];
-      const tasks = JSON.parse(mockMarkdownDom.lastTaskSuggestionsJson) as {
-        ref: string;
-        title: string;
-      }[];
-      const tags = JSON.parse(mockMarkdownDom.lastTagSuggestionsJson) as {
+    try {
+      const { queryClient } = await renderWithProviders(
+        <TaskDetailPane
+          task={task}
+          today="2026-12-20"
+          timezone="UTC"
+          apiClient={apiClient}
+          isOffline={false}
+        />,
+      );
+      activeQueryClients.push(queryClient);
+      await act(async () => {
+        queryClient.setQueryData(tagsQueryKeys.shared('', 8), [
+          { path: 'workspace-tag', count: 9, note_count: 5, task_count: 4, drive_count: 0 },
+        ]);
+      });
+
+      // 1-tap on "Tap to add description" opens MarkdownEditorSheet in-tree (zero raw <Modal>!)
+      await fireEvent.press(screen.getByTestId('task-detail-description-view-body-pressable'));
+      const editorSheet = await screen.findByTestId('task-detail-markdown-editor-sheet');
+
+      // Verify zero raw <Modal> ancestor traps KeyboardStickyView outside KeyboardProvider
+      let ancestor = editorSheet.parent;
+      let wrappedInModal = false;
+      while (ancestor) {
+        if (ancestor.type === 'Modal') {
+          wrappedInModal = true;
+          break;
+        }
+        ancestor = ancestor.parent;
+      }
+      expect(wrappedInModal).toBe(false);
+
+      // Immediately focuses the editor in 1 tap (autoFocus or explicit focusEditor('end'))
+      expect(
+        mockMarkdownDom.lastAutoFocus || mockMarkdownDom.focusEditorCalls.includes('end'),
+      ).toBe(true);
+
+      // Full unified MarkdownFormattingBar for surface="task" (no Attach, no @ Item Link)
+      expect(screen.getByTestId('markdown-formatting-bar')).toBeTruthy();
+      expect(screen.getByTestId('md-tool-bold')).toBeTruthy();
+      expect(screen.getByTestId('md-tool-italic')).toBeTruthy();
+      expect(screen.getByTestId('md-tool-checklist')).toBeTruthy();
+      expect(screen.getByTestId('md-tool-table')).toBeTruthy();
+      expect(screen.getByTestId('md-tool-horizontalRule')).toBeTruthy();
+      expect(screen.getByTestId('md-tool-dismiss-keyboard')).toBeTruthy();
+      expect(screen.queryByTestId('md-tool-attach')).toBeNull();
+      expect(screen.queryByTestId('md-tool-itemLink')).toBeNull();
+
+      // No bespoke eager TanStack suggestion queries fired on editor open
+      expect(getMock).not.toHaveBeenCalledWith('/api/v1/tasks', expect.anything());
+      expect(getMock).not.toHaveBeenCalledWith('/api/v1/tags', expect.anything());
+
+      // Cached Workspace tags merge into #tag suggestions with zero bespoke network queries
+      const cachedTags = JSON.parse(mockMarkdownDom.lastTagSuggestionsJson) as {
         path: string;
         count: number;
       }[];
+      expect(cachedTags).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ path: 'workspace-tag', count: 9 }),
+          expect.objectContaining({ path: 'rfc', count: 1 }),
+        ]),
+      );
 
-      expect(notes).toEqual(
+      // createMobileMarkdownEditorHost services are advertised and respond on demand
+      const hostFeatures = JSON.parse(mockMarkdownDom.lastHostFeaturesJson) as Record<
+        string,
+        boolean
+      >;
+      expect(hostFeatures.searchNotes).toBe(true);
+      expect(hostFeatures.searchTasks).toBe(true);
+      expect(hostFeatures.resolveNote).toBe(true);
+      expect(hostFeatures.searchItems).toBe(true);
+      expect(hostFeatures.resolveCanonicalURI).toBe(true);
+
+      // Live searchTasks and searchNotes route through createMobileMarkdownEditorHost
+      await act(async () => {
+        mockMarkdownDom.triggerHostRequest('req_tasks', 'searchTasks', JSON.stringify({ query: 'arch' }));
+        mockMarkdownDom.triggerHostRequest('req_notes', 'searchNotes', JSON.stringify({ query: 'arch' }));
+      });
+      await waitFor(() => {
+        expect(mockMarkdownDom.hostResponses.req_tasks).toBeDefined();
+        expect(mockMarkdownDom.hostResponses.req_notes).toBeDefined();
+      });
+      const tasksRes = JSON.parse(mockMarkdownDom.hostResponses.req_tasks!) as {
+        ok: boolean;
+        value: { ref: string; title: string }[];
+      };
+      const notesRes = JSON.parse(mockMarkdownDom.hostResponses.req_notes!) as {
+        ok: boolean;
+        value: { target: string; label: string }[];
+      };
+      expect(tasksRes.ok).toBe(true);
+      expect(tasksRes.value).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ ref: 'T-201', title: 'Review architecture' }),
+        ]),
+      );
+      expect(notesRes.ok).toBe(true);
+      expect(notesRes.value).toEqual(
         expect.arrayContaining([
           expect.objectContaining({
             target: 'Engineering/Architecture',
@@ -2588,18 +2700,27 @@ describe('Ticket #1124: Full-parity autosaving Task detail sheet', () => {
           }),
         ]),
       );
-      expect(tasks).toEqual(
-        expect.arrayContaining([
-          expect.objectContaining({ ref: 'T-201', title: 'Review architecture' }),
-        ]),
-      );
-      expect(tags).toEqual(
-        expect.arrayContaining([
-          expect.objectContaining({ path: 'design', count: 7 }),
-          expect.objectContaining({ path: 'rfc', count: 1 }),
-        ]),
-      );
-    });
+
+      // Android hardware Back closes the in-tree Markdown editor and autosaves prose
+      await act(async () => {
+        mockMarkdownDom.triggerDocChange('Saved via Android back', 2);
+      });
+      expect(backHandlers.length).toBeGreaterThan(0);
+      await act(async () => {
+        expect(backHandlers[backHandlers.length - 1]?.()).toBe(true);
+      });
+      await waitFor(() => {
+        expect(screen.queryByTestId('task-detail-markdown-editor-sheet')).toBeNull();
+        expect(patchMock).toHaveBeenCalledWith(
+          '/api/v1/tasks/{id}',
+          expect.objectContaining({
+            body: { description: 'Saved via Android back' },
+          }),
+        );
+      });
+    } finally {
+      backSpy.mockRestore();
+    }
   });
 
   it('#1149: tightens due-date clear X onto date pill, shows formatted due time, removes Edit button and markdown copy, and wraps checkboxes in TaskCheckMotion', async () => {
@@ -2948,5 +3069,626 @@ describe('Ticket #1124: Full-parity autosaving Task detail sheet', () => {
       expect(screen.getByTestId('task-waiting-picker-modal')).toBeTruthy();
     });
     expect(screen.queryByTestId('task-waiting-tab-email')).toBeNull();
+  });
+
+  it('#1213 AC3: wraps phone existing TaskDetailPane in in-shell SwipeDismissSheet with scroll-at-top coordination and unsaved-changes guard', async () => {
+    const task = makeTask({
+      id: 'tsk_swipe_detail',
+      ref: 'T-401',
+      title: 'Swipeable phone task',
+      etag: '"etag-swipe-1"',
+    });
+    const apiClient = {
+      GET: jest.fn(async (url: string) => {
+        if (url === '/api/v1/tasks/columns') {
+          return okResponse({ items: [makeStage({ id: 'col_inbox', name: 'Inbox', role: 'inbox' })] });
+        }
+        if (url === '/api/v1/tasks') {
+          return okResponse({ items: [task], has_more: false, next_cursor: null });
+        }
+        if (url === '/api/v1/tasks/counts') {
+          return okResponse({ all: 1, today: 0, upcoming: 0, archive: 0, trash: 0 });
+        }
+        return okResponse({ items: [] });
+      }),
+      PATCH: jest.fn(async () => okResponse(task)),
+    } as unknown as OutpostApiClient;
+
+    type MockGesture = {
+      readonly config: Record<string, unknown>;
+      readonly handlers: Record<string, (...args: unknown[]) => unknown>;
+    };
+    const getGesture = (id: string): MockGesture => {
+      const g = (
+        GestureHandler as unknown as {
+          readonly __getMockGestureByTestId: (testId: string) => MockGesture | undefined;
+        }
+      ).__getMockGestureByTestId(id);
+      if (!g) throw new Error(`Missing mock gesture "${id}"`);
+      return g;
+    };
+    const dragVertical = async (
+      panId: string,
+      opts: { readonly updates: readonly number[]; readonly end: number; readonly afterBegin?: () => void },
+    ) => {
+      const pan = getGesture(panId);
+      const ev = (y: number) => ({ translationX: 0, translationY: y, velocityX: 0, velocityY: 0 });
+      await act(async () => {
+        pan.handlers.onBegin?.(ev(0));
+        opts.afterBegin?.();
+        pan.handlers.onStart?.(ev(0));
+        for (const y of opts.updates) pan.handlers.onUpdate?.(ev(y));
+        pan.handlers.onEnd?.(ev(opts.end), true);
+        pan.handlers.onFinalize?.(ev(opts.end), true);
+      });
+    };
+
+    const alertSpy = jest.spyOn(Alert, 'alert');
+    try {
+      const { queryClient } = await renderWithProviders(
+        <AppShell activeRoute="tasks" onNavigate={jest.fn()}>
+          <TasksScreen
+            apiClient={apiClient}
+            timezone="UTC"
+            now={() => new Date('2026-12-20T10:00:00Z')}
+          />
+        </AppShell>,
+        { width: 390, height: 844 },
+      );
+      activeQueryClients.push(queryClient);
+
+      await waitFor(() => {
+        expect(screen.getByTestId('task-list-row-tsk_swipe_detail')).toBeTruthy();
+      });
+      await fireEvent.press(screen.getByTestId('task-list-row-tsk_swipe_detail'));
+      await waitFor(() => {
+        expect(screen.getByTestId('tasks-detail-phone-modal')).toBeTruthy();
+        expect(screen.getByTestId('tasks-detail-phone-sheet-grab-handle')).toBeTruthy();
+      });
+
+      // Scroll-at-top coordination: inner scroll gesture is registered with sheet pan
+      const nativeScroll = getGesture('task-detail-scroll-native');
+      expect(getGesture('tasks-detail-phone-sheet-pan').config.simultaneousWith).toContain(
+        nativeScroll,
+      );
+
+      // When scrolled down (y > 0), downward drag scrolls content and does NOT dismiss
+      await fireEvent.scroll(screen.getByTestId('task-detail-scroll'), {
+        nativeEvent: { contentOffset: { x: 0, y: 200 } },
+      });
+      await dragVertical('tasks-detail-phone-sheet-pan', {
+        afterBegin: () => nativeScroll.handlers.onBegin?.({}),
+        updates: [80, 200, 320],
+        end: 320,
+      });
+      expect(screen.getByTestId('tasks-detail-phone-modal')).toBeTruthy();
+
+      // Scroll back to top (y = 0) and type an uncommitted subtask draft -> unsaved guard triggers!
+      await fireEvent.scroll(screen.getByTestId('task-detail-scroll'), {
+        nativeEvent: { contentOffset: { x: 0, y: 0 } },
+      });
+      await fireEvent.changeText(
+        screen.getByTestId('task-detail-add-subtask-input'),
+        'Unsaved subtask note',
+      );
+
+      await dragVertical('tasks-detail-phone-sheet-pan', {
+        afterBegin: () => nativeScroll.handlers.onBegin?.({}),
+        updates: [80, 220, 340],
+        end: 340,
+      });
+      expect(alertSpy).toHaveBeenCalledWith(
+        'Discard changes?',
+        expect.any(String),
+        expect.any(Array),
+        expect.any(Object),
+      );
+
+      // Choosing "Keep editing" keeps the sheet open with draft intact
+      const keepButtons = alertSpy.mock.calls[0]?.[2] ?? [];
+      await act(async () => {
+        keepButtons.find((b) => b.text === 'Keep editing')?.onPress?.();
+      });
+      expect(screen.getByTestId('tasks-detail-phone-modal')).toBeTruthy();
+      expect(screen.getByTestId('task-detail-add-subtask-input').props.value).toBe(
+        'Unsaved subtask note',
+      );
+
+      // Swiping down again and choosing "Discard" dismisses the sheet
+      await dragVertical('tasks-detail-phone-sheet-pan', {
+        afterBegin: () => nativeScroll.handlers.onBegin?.({}),
+        updates: [80, 220, 340],
+        end: 340,
+      });
+      const discardButtons = alertSpy.mock.calls[1]?.[2] ?? [];
+      await act(async () => {
+        discardButtons.find((b) => b.text === 'Discard')?.onPress?.();
+      });
+      await waitFor(() => {
+        expect(screen.queryByTestId('tasks-detail-phone-modal')).toBeNull();
+      });
+    } finally {
+      alertSpy.mockRestore();
+    }
+  });
+
+  it('#1213 AC1: unifies phone + New Quick Add <-> draft TaskDetailPane in one detents={[360, max]} SwipeDismissSheet with flick-up expand, swipe-down collapse, discard confirmation, and full create', async () => {
+    const stages: TaskColumnResource[] = [
+      makeStage({ id: 'col_inbox', name: 'Inbox', role: 'inbox', position: 'a0' }),
+      makeStage({ id: 'col_doing', name: 'In Progress', position: 'a1' }),
+    ];
+    const postBodies: Record<string, unknown>[] = [];
+    const apiClient = {
+      GET: jest.fn(async (url: string) => {
+        if (url === '/api/v1/tasks/columns') return okResponse({ items: stages });
+        if (url === '/api/v1/tasks') return okResponse({ items: [], has_more: false, next_cursor: null });
+        if (url === '/api/v1/tasks/counts') {
+          return okResponse({ all: 0, today: 0, upcoming: 0, archive: 0, trash: 0 });
+        }
+        return okResponse({ items: [] });
+      }),
+      POST: jest.fn(async (url: string, opts?: { body?: Record<string, unknown> }) => {
+        if (url === '/api/v1/tasks') {
+          postBodies.push(opts?.body ?? {});
+          return okResponse(
+            makeTask({
+              id: `tsk_created_${postBodies.length}`,
+              ref: `T-50${postBodies.length}`,
+              title: String(opts?.body?.title ?? ''),
+              description: String(opts?.body?.description ?? ''),
+              column_id: String(opts?.body?.column_id ?? 'col_inbox'),
+            }),
+          );
+        }
+        return okResponse({});
+      }),
+    } as unknown as OutpostApiClient;
+
+    type MockGesture = {
+      readonly config: Record<string, unknown>;
+      readonly handlers: Record<string, (...args: unknown[]) => unknown>;
+    };
+    const getGesture = (id: string): MockGesture => {
+      const g = (
+        GestureHandler as unknown as {
+          readonly __getMockGestureByTestId: (testId: string) => MockGesture | undefined;
+        }
+      ).__getMockGestureByTestId(id);
+      if (!g) throw new Error(`Missing mock gesture "${id}"`);
+      return g;
+    };
+    const dragVertical = async (
+      panId: string,
+      opts: { readonly updates: readonly number[]; readonly end: number; readonly velocityY?: number },
+    ) => {
+      const pan = getGesture(panId);
+      const ev = (y: number, v = 0) => ({ translationX: 0, translationY: y, velocityX: 0, velocityY: v });
+      await act(async () => {
+        pan.handlers.onBegin?.(ev(0));
+        pan.handlers.onStart?.(ev(0));
+        for (const y of opts.updates) pan.handlers.onUpdate?.(ev(y));
+        pan.handlers.onEnd?.(ev(opts.end, opts.velocityY ?? 0), true);
+        pan.handlers.onFinalize?.(ev(opts.end, opts.velocityY ?? 0), true);
+      });
+    };
+
+    const alertSpy = jest.spyOn(Alert, 'alert');
+    try {
+      const { queryClient } = await renderWithProviders(
+        <AppShell activeRoute="tasks" onNavigate={jest.fn()}>
+          <TasksScreen
+            apiClient={apiClient}
+            timezone="UTC"
+            now={() => new Date('2026-12-20T10:00:00Z')}
+          />
+        </AppShell>,
+        { width: 390, height: 844 },
+      );
+      activeQueryClients.push(queryClient);
+
+      await waitFor(() => {
+        expect(screen.getByTestId('tasks-header-new-button')).toBeTruthy();
+      });
+
+      // 1. Open + New on phone -> opens unified multi-detent sheet at 360pt with Quick Add
+      await fireEvent.press(screen.getByTestId('tasks-header-new-button'));
+      await waitFor(() => {
+        expect(screen.getByTestId('tasks-create-sheet')).toBeTruthy();
+        expect(screen.getByTestId('tasks-quick-add-sheet-surface')).toBeTruthy();
+      });
+      expect(
+        StyleSheet.flatten(screen.getByTestId('tasks-quick-add-sheet-surface').props.style).height,
+      ).toBe(360);
+
+      // Clean swipe-down from Quick Add dismisses immediately without discard prompt
+      await dragVertical('tasks-create-sheet-pan', { updates: [100, 220], end: 220 });
+      await waitFor(() => {
+        expect(screen.queryByTestId('tasks-create-sheet')).toBeNull();
+      });
+      expect(alertSpy).not.toHaveBeenCalled();
+
+      // 2. Re-open + New, type shorthand, flick up -> expands in-place to Full draft TaskDetailPane
+      await fireEvent.press(screen.getByTestId('tasks-header-new-button'));
+      await waitFor(() => {
+        expect(screen.getByTestId('tasks-quick-add-input')).toBeTruthy();
+      });
+      await fireEvent.changeText(
+        screen.getByTestId('tasks-quick-add-input'),
+        'Prepare deck #q4 tomorrow',
+      );
+      await dragVertical('tasks-create-sheet-pan', { updates: [-60, -140], end: -140 });
+
+      await waitFor(() => {
+        expect(screen.getByTestId('tasks-create-full-sheet')).toBeTruthy();
+        expect(screen.getByTestId('task-detail-title-input').props.value).toBe('Prepare deck');
+      });
+      // Must NOT prematurely create the task before the user confirms
+      expect(postBodies).toHaveLength(0);
+
+      // Edit title and add description via 1-tap Markdown editor in Full draft view
+      await fireEvent.changeText(
+        screen.getByTestId('task-detail-title-input'),
+        'Prepare Q4 deck',
+      );
+      await fireEvent.press(screen.getByTestId('task-detail-description-view-body-pressable'));
+      await waitFor(() => {
+        expect(screen.getByTestId('task-detail-markdown-editor-sheet')).toBeTruthy();
+      });
+      await act(async () => {
+        mockMarkdownDom.triggerDocChange('Slide notes', 2);
+      });
+      await fireEvent.press(screen.getByTestId('md-sheet-done'));
+      await waitFor(() => {
+        expect(screen.queryByTestId('task-detail-markdown-editor-sheet')).toBeNull();
+      });
+
+      // 3. Swipe down from Full View -> collapses back to Quick Add (does NOT dismiss!)
+      await dragVertical('tasks-create-sheet-pan', { updates: [200, 420], end: 420 });
+      await waitFor(() => {
+        expect(screen.getByTestId('tasks-quick-add-sheet-surface')).toBeTruthy();
+        expect(screen.getByTestId('tasks-quick-add-input').props.value).toContain(
+          'Prepare Q4 deck',
+        );
+      });
+      expect(alertSpy).not.toHaveBeenCalled();
+
+      // 4. Swipe down from Quick Add while dirty -> prompts "Discard changes?"
+      await dragVertical('tasks-create-sheet-pan', { updates: [100, 220], end: 220 });
+      expect(alertSpy).toHaveBeenCalledWith(
+        'Discard changes?',
+        expect.any(String),
+        expect.any(Array),
+        expect.any(Object),
+      );
+      // Keep editing preserves sheet & draft
+      await act(async () => {
+        (alertSpy.mock.calls[0]?.[2] ?? []).find((b) => b.text === 'Keep editing')?.onPress?.();
+      });
+      expect(screen.getByTestId('tasks-quick-add-input').props.value).toContain('Prepare Q4 deck');
+
+      // Discard closes cleanly with zero server POSTs
+      await dragVertical('tasks-create-sheet-pan', { updates: [100, 220], end: 220 });
+      await act(async () => {
+        (alertSpy.mock.calls[1]?.[2] ?? []).find((b) => b.text === 'Discard')?.onPress?.();
+      });
+      await waitFor(() => {
+        expect(screen.queryByTestId('tasks-create-sheet')).toBeNull();
+      });
+      expect(postBodies).toHaveLength(0);
+
+      // 5. Re-open, flick up, add description, and tap "Add task" in Full View -> creates task cleanly
+      await fireEvent.press(screen.getByTestId('tasks-header-new-button'));
+      await fireEvent.changeText(
+        screen.getByTestId('tasks-quick-add-input'),
+        'Launch checklist #release',
+      );
+      await dragVertical('tasks-create-sheet-pan', { updates: [-60, -140], end: -140 });
+      await waitFor(() => {
+        expect(screen.getByTestId('task-detail-draft-create-button')).toBeTruthy();
+      });
+      await fireEvent.press(screen.getByTestId('task-detail-description-view-body-pressable'));
+      await waitFor(() => {
+        expect(screen.getByTestId('task-detail-markdown-editor-sheet')).toBeTruthy();
+      });
+      await act(async () => {
+        mockMarkdownDom.triggerDocChange('Ship it', 3);
+      });
+      await fireEvent.press(screen.getByTestId('md-sheet-done'));
+      await waitFor(() => {
+        expect(screen.queryByTestId('task-detail-markdown-editor-sheet')).toBeNull();
+      });
+
+      await fireEvent.press(screen.getByTestId('task-detail-draft-create-button'));
+      await waitFor(() => {
+        expect(postBodies).toHaveLength(1);
+        expect(screen.queryByTestId('tasks-create-sheet')).toBeNull();
+      });
+      expect(postBodies[0]).toMatchObject({
+        title: 'Launch checklist',
+        description: 'Ship it',
+        tags: ['release'],
+      });
+    } finally {
+      alertSpy.mockRestore();
+    }
+  });
+
+  it('#1213 critic #1, #6, #7: preserves Full due-date clear and @contact links across Full -> Quick Add collapse, steps Android Back Full -> Quick Add -> Dismiss, and resets dirtiness when cleared', async () => {
+    const stages: TaskColumnResource[] = [
+      makeStage({ id: 'col_inbox', name: 'Inbox', role: 'inbox', position: 'a0' }),
+    ];
+    const postBodies: Record<string, unknown>[] = [];
+    const apiClient = {
+      GET: jest.fn(async (url: string) => {
+        if (url === '/api/v1/tasks/columns') return okResponse({ items: stages });
+        if (url === '/api/v1/tasks') return okResponse({ items: [], has_more: false, next_cursor: null });
+        if (url === '/api/v1/tasks/counts') {
+          return okResponse({ all: 0, today: 0, upcoming: 0, archive: 0, trash: 0 });
+        }
+        if (url === '/api/v1/contacts') {
+          return okResponse({
+            items: [{ id: 'cnt_maya', display_name: 'Maya', email: 'maya@example.com' }],
+          });
+        }
+        return okResponse({ items: [] });
+      }),
+      POST: jest.fn(async (url: string, opts?: { body?: Record<string, unknown> }) => {
+        if (url === '/api/v1/tasks') {
+          postBodies.push(opts?.body ?? {});
+          return okResponse(
+            makeTask({
+              id: `tsk_c1_${postBodies.length}`,
+              ref: `T-60${postBodies.length}`,
+              title: String(opts?.body?.title ?? ''),
+            }),
+          );
+        }
+        return okResponse({});
+      }),
+    } as unknown as OutpostApiClient;
+
+    const alertSpy = jest.spyOn(Alert, 'alert');
+    try {
+      const { queryClient } = await renderWithProviders(
+        <AppShell activeRoute="tasks" onNavigate={jest.fn()}>
+          <TasksScreen
+            apiClient={apiClient}
+            timezone="UTC"
+            now={() => new Date('2026-12-20T10:00:00Z')}
+          />
+        </AppShell>,
+        { width: 390, height: 844 },
+      );
+      activeQueryClients.push(queryClient);
+
+      await waitFor(() => {
+        expect(screen.getByTestId('tasks-header-new-button')).toBeTruthy();
+      });
+
+      // 1. Open + New, type @Maya + #work + tomorrow, expand to Full
+      await fireEvent.press(screen.getByTestId('tasks-header-new-button'));
+      await waitFor(() => {
+        expect(screen.getByTestId('tasks-quick-add-input')).toBeTruthy();
+      });
+      await fireEvent.changeText(
+        screen.getByTestId('tasks-quick-add-input'),
+        'Sync with @Maya #work tomorrow',
+      );
+      await waitFor(() => {
+        expect(screen.getByTestId('tasks-quick-add-chip-contact-cnt_maya')).toBeTruthy();
+        expect(screen.getByTestId('tasks-quick-add-chip-due')).toBeTruthy();
+      });
+      await fireEvent.press(screen.getByTestId('tasks-quick-add-expand'));
+      await waitFor(() => {
+        expect(screen.getByTestId('tasks-create-full-sheet')).toBeTruthy();
+      });
+
+      // Edit title and clear due date in Full View
+      await fireEvent.changeText(
+        screen.getByTestId('task-detail-title-input'),
+        'Sync with Maya Lin',
+      );
+      await fireEvent.press(screen.getByTestId('task-detail-due-date-clear'));
+
+      // Critic #6: Android Back (requestClose on Modal) in Full stage steps down to Quick Add first!
+      await fireEvent(screen.getByTestId('tasks-create-sheet'), 'requestClose');
+      await waitFor(() => {
+        expect(screen.getByTestId('tasks-quick-add-sheet-surface')).toBeTruthy();
+      });
+      // Critic #1: Full title edit & cleared due date are preserved (old "tomorrow" NOT re-parsed!)
+      expect(screen.getByTestId('tasks-quick-add-input').props.value).toBe(
+        'Sync with Maya Lin #work',
+      );
+      expect(screen.queryByTestId('tasks-quick-add-chip-due')).toBeNull();
+      expect(screen.queryByTestId('tasks-quick-add-chip-prefilled-due')).toBeNull();
+
+      // Submitting from Quick Add preserves @Maya contact link AND omits cleared due_date
+      await fireEvent.press(screen.getByTestId('tasks-quick-add-submit'));
+      await waitFor(() => {
+        expect(postBodies).toHaveLength(1);
+      });
+      expect(postBodies[0]).toMatchObject({
+        title: 'Sync with Maya Lin',
+        tags: ['work'],
+        links: [{ kind: 'contact', target_id: 'cnt_maya' }],
+      });
+      expect(postBodies[0]?.due_date).toBeUndefined();
+
+      // Critic #7: Typing then clearing back to empty in Full resets dirtiness (no false discard prompt)
+      await fireEvent.press(screen.getByTestId('tasks-header-new-button'));
+      await fireEvent.press(screen.getByTestId('tasks-quick-add-expand'));
+      await waitFor(() => {
+        expect(screen.getByTestId('tasks-create-full-sheet')).toBeTruthy();
+      });
+      await fireEvent.changeText(screen.getByTestId('task-detail-title-input'), 'Temporary');
+      await fireEvent.changeText(screen.getByTestId('task-detail-title-input'), '');
+      // Step Full -> Quick Add, then dismiss -> zero discard alert!
+      await fireEvent.press(screen.getByTestId('task-detail-back-button'));
+      await waitFor(() => {
+        expect(screen.getByTestId('tasks-quick-add-sheet-surface')).toBeTruthy();
+      });
+      await fireEvent.press(screen.getByTestId('tasks-create-sheet-backdrop'));
+      await waitFor(() => {
+        expect(screen.queryByTestId('tasks-create-sheet')).toBeNull();
+      });
+      expect(alertSpy).not.toHaveBeenCalled();
+    } finally {
+      alertSpy.mockRestore();
+    }
+  });
+
+  it('#1213 critic #2: tablet non-deferred empty draft does not POST on first keystroke and commits once on blur', async () => {
+    const postBodies: Record<string, unknown>[] = [];
+    const apiClient = {
+      POST: jest.fn(async (url: string, opts?: { body?: Record<string, unknown> }) => {
+        if (url === '/api/v1/tasks') {
+          postBodies.push(opts?.body ?? {});
+          return okResponse(
+            makeTask({
+              id: 'tsk_tablet_draft',
+              ref: 'T-701',
+              title: String(opts?.body?.title ?? ''),
+            }),
+          );
+        }
+        return okResponse({});
+      }),
+    } as unknown as OutpostApiClient;
+
+    const { queryClient } = await renderWithProviders(
+      <TaskDetailPane
+        initialDraft={{
+          rawInput: '',
+          title: '',
+          stageId: 'col_inbox',
+          tags: [],
+          contacts: [],
+          links: [],
+          resolvedLinks: [],
+          chips: [],
+        }}
+        stages={[makeStage({ id: 'col_inbox', name: 'Inbox', role: 'inbox' })]}
+        presentation="panel"
+        today="2026-12-20"
+        timezone="UTC"
+        apiClient={apiClient}
+        isOffline={false}
+      />,
+      { width: 1024, height: 768 },
+    );
+    activeQueryClients.push(queryClient);
+
+    const input = screen.getByTestId('task-detail-title-input');
+    await fireEvent.changeText(input, 'A');
+    await fireEvent.changeText(input, 'Ab');
+    await fireEvent.changeText(input, 'Abc');
+    expect(postBodies).toHaveLength(0);
+
+    await fireEvent(input, 'blur');
+    await waitFor(() => {
+      expect(postBodies).toHaveLength(1);
+    });
+    expect(postBodies[0]).toMatchObject({ title: 'Abc' });
+  });
+
+  it('#1213 critic #3: blocks backdrop dismiss and saves+closes in-tree Markdown editor first on Back without losing edits', async () => {
+    const task = makeTask({
+      id: 'tsk_md_guard',
+      ref: 'T-801',
+      title: 'Guard markdown edits',
+      description: 'Old copy',
+      etag: '"etag-mdg-1"',
+    });
+    const patchMock = jest.fn(async (_url: string, opts?: { body?: Record<string, unknown> }) =>
+      okResponse({
+        ...task,
+        description: String(opts?.body?.description ?? task.description),
+        etag: '"etag-mdg-2"',
+        version: 2,
+      }),
+    );
+    const apiClient = {
+      GET: jest.fn(async (url: string) => {
+        if (url === '/api/v1/tasks/columns') {
+          return okResponse({ items: [makeStage({ id: 'col_inbox', name: 'Inbox', role: 'inbox' })] });
+        }
+        if (url === '/api/v1/tasks') {
+          return okResponse({ items: [task], has_more: false, next_cursor: null });
+        }
+        if (url === '/api/v1/tasks/counts') {
+          return okResponse({ all: 1, today: 0, upcoming: 0, archive: 0, trash: 0 });
+        }
+        return okResponse({ items: [] });
+      }),
+      PATCH: patchMock,
+    } as unknown as OutpostApiClient;
+
+    const { queryClient } = await renderWithProviders(
+      <AppShell activeRoute="tasks" onNavigate={jest.fn()}>
+        <TasksScreen
+          apiClient={apiClient}
+          timezone="UTC"
+          now={() => new Date('2026-12-20T10:00:00Z')}
+        />
+      </AppShell>,
+      { width: 390, height: 844 },
+    );
+    activeQueryClients.push(queryClient);
+
+    // 1. Existing phone Task sheet: open Markdown editor -> backdrop press MUST NOT dismiss
+    await waitFor(() => {
+      expect(screen.getByTestId('task-list-row-tsk_md_guard')).toBeTruthy();
+    });
+    await fireEvent.press(screen.getByTestId('task-list-row-tsk_md_guard'));
+    await waitFor(() => {
+      expect(screen.getByTestId('tasks-detail-phone-modal')).toBeTruthy();
+    });
+    await fireEvent.press(screen.getByTestId('task-detail-description-view-body-pressable'));
+    await waitFor(() => {
+      expect(screen.getByTestId('task-detail-markdown-editor-sheet')).toBeTruthy();
+    });
+    await act(async () => {
+      mockMarkdownDom.triggerDocChange('Preserved prose', 2);
+    });
+    await fireEvent.press(screen.getByTestId('tasks-detail-phone-sheet-backdrop'));
+    expect(screen.getByTestId('task-detail-markdown-editor-sheet')).toBeTruthy();
+    expect(screen.getByTestId('tasks-detail-phone-modal')).toBeTruthy();
+
+    // Close via Done -> saves prose cleanly
+    await fireEvent.press(screen.getByTestId('md-sheet-done'));
+    await waitFor(() => {
+      expect(patchMock).toHaveBeenCalledWith(
+        '/api/v1/tasks/{id}',
+        expect.objectContaining({ body: { description: 'Preserved prose' } }),
+      );
+      expect(screen.queryByTestId('task-detail-markdown-editor-sheet')).toBeNull();
+    });
+
+    // Dismiss phone existing task sheet cleanly now that editor is closed
+    await fireEvent.press(screen.getByTestId('tasks-detail-phone-sheet-backdrop'));
+    await waitFor(() => {
+      expect(screen.queryByTestId('tasks-detail-phone-modal')).toBeNull();
+    });
+
+    // 2. Phone + New Full sheet: Modal requestClose while Markdown editor is open saves & closes ONLY editor
+    await fireEvent.press(screen.getByTestId('tasks-header-new-button'));
+    await fireEvent.changeText(screen.getByTestId('tasks-quick-add-input'), 'New task');
+    await fireEvent.press(screen.getByTestId('tasks-quick-add-expand'));
+    await waitFor(() => {
+      expect(screen.getByTestId('tasks-create-full-sheet')).toBeTruthy();
+    });
+    await fireEvent.press(screen.getByTestId('task-detail-description-view-body-pressable'));
+    await waitFor(() => {
+      expect(screen.getByTestId('task-detail-markdown-editor-sheet')).toBeTruthy();
+    });
+    await act(async () => {
+      mockMarkdownDom.triggerDocChange('Draft body saved on Back', 3);
+    });
+    await fireEvent(screen.getByTestId('tasks-create-sheet'), 'requestClose');
+    await waitFor(() => {
+      expect(screen.queryByTestId('task-detail-markdown-editor-sheet')).toBeNull();
+      expect(screen.getByTestId('tasks-create-full-sheet')).toBeTruthy();
+      expect(screen.getByText('Draft body saved on Back')).toBeTruthy();
+    });
   });
 });
