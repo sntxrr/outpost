@@ -167,7 +167,7 @@ export interface MessageReaderCardProps {
  *   `"You unsubscribed from this list on <date>"` banner (`I resubscribed` / session Dismiss)
  * - Incoming `.ics` `InviteCard` using `#1086` Calendar primitives
  * - Sent-mail `Follow-up Reminder` pill (arm / reschedule / mark done / cancel)
- * - Per-attachment `AttachmentBar` (native Preview / OS Share; no Save to Drive / `.zip`)
+ * - Per-attachment `AttachmentBar` (native Preview / OS Share / Save to Drive / Save all to Drive; no `.zip`)
  */
 export function MessageReaderCard({
   messageId,
@@ -1332,11 +1332,13 @@ export function MessageReaderCard({
         </Text>
       )}
 
-      {/* Attachments bar (native Preview + OS Share; no Save to Drive / .zip) */}
+      {/* Attachments bar (native Preview + OS Share + Save to Drive; no .zip) */}
       {detail?.attachments && detail.attachments.length > 0 ? (
         <AttachmentBar
           messageId={messageId}
           attachments={detail.attachments}
+          apiClient={apiClient}
+          cacheStore={cacheStore}
           instanceUrl={instanceUrl}
           getAccessToken={getAccessToken}
           isOffline={isOffline}

@@ -1,3 +1,5 @@
+import { createOutpostClient, type components } from '@outpost/api-client';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react-native';
 import React from 'react';
 import { Dimensions } from 'react-native';
@@ -786,6 +788,190 @@ describe('MarkdownEditorSheet (warm DOM host, Styled/Raw toggle, readOnly sync, 
     });
     expect(mockDomHarness.calls.completeAttachment).toEqual([{ token: 'att_9', source: '' }]);
     expect(screen.queryByTestId('md-attach-menu')).toBeNull();
+  });
+
+  it('Attach -> Browse Drive opens DriveFilePickerSheet and inserts Drive images and files respecting notes_attachment_syntax', async () => {
+    const driveRoot: components['schemas']['Item'][] = [
+      {
+        id: 'fld_assets',
+        kind: 'folder',
+        name: 'Assets',
+        path: 'Assets',
+        hidden: false,
+        starred: false,
+        size_bytes: 0,
+      },
+      {
+        id: 'itm_pdf',
+        kind: 'file',
+        name: 'Design Spec.pdf',
+        path: 'Design Spec.pdf',
+        hidden: false,
+        starred: false,
+        size_bytes: 64_000,
+      },
+    ];
+    const driveAssets: components['schemas']['Item'][] = [
+      {
+        id: 'itm_diagram',
+        kind: 'file',
+        name: 'diagram.png',
+        path: 'Assets/diagram.png',
+        hidden: false,
+        starred: false,
+        size_bytes: 18_000,
+      },
+    ];
+
+    const fakeFetch: typeof fetch = async (input) => {
+      const url = new URL(input instanceof Request ? input.url : String(input));
+      if (url.pathname === '/api/v1/drive/items') {
+        const parentId = url.searchParams.get('parent_id');
+        return new Response(
+          JSON.stringify({
+            items: parentId === 'fld_assets' ? driveAssets : driveRoot,
+            has_more: false,
+            next_cursor: null,
+            breadcrumbs: [],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      if (url.pathname === '/api/v1/me/preferences') {
+        return new Response(
+          JSON.stringify({ notes_attachment_syntax: 'markdown' }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      return new Response(JSON.stringify({ title: 'Not found' }), { status: 404 });
+    };
+
+    const apiClient = createOutpostClient({
+      baseUrl: 'https://outpost.example.test',
+      fetch: fakeFetch,
+    });
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    // 1. With host.attachmentSourceForItem (wiki syntax)
+    const attachmentSourceForItem = jest.fn(async (itemId: string) =>
+      itemId === 'itm_diagram' ? '![[diagram.png]]' : '[Design Spec.pdf](../Design%20Spec.pdf)',
+    );
+    const view = await render(
+      <QueryClientProvider client={queryClient}>
+        <TestProviders>
+          <MarkdownEditorSheet
+            visible
+            warmImmediately
+            docKey="nte_drive_wiki"
+            initialMarkdown=""
+            surface="note"
+            apiClient={apiClient}
+            host={{ attachmentSourceForItem }}
+            notePath="Notes/Plan.md"
+            attachmentSyntax="wiki"
+          />
+        </TestProviders>
+      </QueryClientProvider>,
+    );
+
+    expect(screen.getByTestId('md-tool-attach')).toBeTruthy();
+    const requestAttach = mockDomHarness.lastProps?.onRequestAttach as (
+      token: string,
+      query: string,
+    ) => void;
+    await act(async () => {
+      requestAttach('att_wiki_1', '');
+    });
+    await fireEvent.press(screen.getByTestId('md-attach-menu-browse-drive'));
+    await fireEvent.press(await screen.findByTestId('md-drive-file-picker-item-fld_assets'));
+    await fireEvent.press(await screen.findByTestId('md-drive-file-picker-item-itm_diagram'));
+    await fireEvent.press(screen.getByTestId('md-drive-file-picker-confirm'));
+
+    await waitFor(() => {
+      expect(mockDomHarness.calls.completeAttachment).toContainEqual({
+        token: 'att_wiki_1',
+        source: '![[diagram.png]]',
+      });
+    });
+    expect(attachmentSourceForItem).toHaveBeenCalledWith('itm_diagram', expect.any(AbortSignal));
+
+    // 2. Synced notes_attachment_syntax: 'markdown' (fetched from /api/v1/me/preferences when attachmentSyntax prop is omitted)
+    await view.rerender(
+      <QueryClientProvider client={queryClient}>
+        <TestProviders>
+          <MarkdownEditorSheet
+            visible
+            warmImmediately
+            docKey="drv_md_rel"
+            initialMarkdown=""
+            surface="drive"
+            apiClient={apiClient}
+            notePath="Notes/Plan.md"
+          />
+        </TestProviders>
+      </QueryClientProvider>,
+    );
+
+    const requestAttachRel = mockDomHarness.lastProps?.onRequestAttach as (
+      token: string,
+      query: string,
+    ) => void;
+    await act(async () => {
+      requestAttachRel('att_rel_1', '');
+    });
+    await fireEvent.press(screen.getByTestId('md-attach-menu-browse-drive'));
+    await fireEvent.press(await screen.findByTestId('md-drive-file-picker-item-itm_pdf'));
+    await fireEvent.press(screen.getByTestId('md-drive-file-picker-item-fld_assets'));
+    await fireEvent.press(await screen.findByTestId('md-drive-file-picker-item-itm_diagram'));
+    await fireEvent.press(screen.getByTestId('md-drive-file-picker-confirm'));
+
+    await waitFor(() => {
+      expect(mockDomHarness.calls.completeAttachment).toContainEqual({
+        token: 'att_rel_1',
+        source: '[Design Spec.pdf](../Design%20Spec.pdf)\n![](../Assets/diagram.png)',
+      });
+    });
+
+    // 3. Fallback wiki syntax without host.attachmentSourceForItem uses full path to avoid ambiguity
+    await view.rerender(
+      <QueryClientProvider client={queryClient}>
+        <TestProviders>
+          <MarkdownEditorSheet
+            visible
+            warmImmediately
+            docKey="drv_md_wiki_fallback"
+            initialMarkdown=""
+            surface="drive"
+            apiClient={apiClient}
+            notePath="Notes/Plan.md"
+            attachmentSyntax="wiki"
+          />
+        </TestProviders>
+      </QueryClientProvider>,
+    );
+    const requestAttachFallbackWiki = mockDomHarness.lastProps?.onRequestAttach as (
+      token: string,
+      query: string,
+    ) => void;
+    await act(async () => {
+      requestAttachFallbackWiki('att_wiki_fb', '');
+    });
+    await fireEvent.press(screen.getByTestId('md-attach-menu-browse-drive'));
+    await fireEvent.press(await screen.findByTestId('md-drive-file-picker-item-fld_assets'));
+    await fireEvent.press(await screen.findByTestId('md-drive-file-picker-item-itm_diagram'));
+    await fireEvent.press(screen.getByTestId('md-drive-file-picker-confirm'));
+
+    await waitFor(() => {
+      expect(mockDomHarness.calls.completeAttachment).toContainEqual({
+        token: 'att_wiki_fb',
+        source: '![[Assets/diagram.png]]',
+      });
+    });
+
+    await view.unmount();
+    queryClient.clear();
   });
 
   it('a tapped Item Link is looked up first: deleted items explain themselves, trashed and moved ones open with their status', async () => {
