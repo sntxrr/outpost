@@ -659,6 +659,7 @@ describe('Slice 3: 3-way event-following delete prompt (online and offline #1113
       occurrenceStart: '2026-12-09T14:00:00Z',
       queuedOffline: false,
       followingTasksAction: 'delete',
+      movedToTrash: true,
     });
   });
 
@@ -2154,6 +2155,161 @@ describe('Slice 7 (#1148): Hierarchical Quick Create <-> Full Editor <-> Dismiss
     await waitFor(() => {
       expect(screen.queryByTestId('toast-item')).toBeNull();
     });
+  });
+
+  it('shows Trash + Undo toast with linked-tasks detail when deleting online with followingTasksAction=delete, and shows 5s Trash toast without Undo when notifying attendees', async () => {
+    const deleteQueries: (Record<string, unknown> | undefined)[] = [];
+    const restoreCalls: string[] = [];
+
+    const followingDoc = makeEventDocument({
+      id: 'evt_with_tasks',
+      summary: 'Sprint Demo',
+      following_task_count: 2,
+      has_guests: false,
+      attendees: [],
+      attendee_statuses: [],
+      etag: '"tasks-del-1"',
+    });
+    const guestDoc = makeEventDocument({
+      id: 'evt_with_guests',
+      summary: 'Partner Review',
+      has_guests: true,
+      participation: undefined,
+      organizer: 'me@outpost.example',
+      attendees: ['guest@partner.example'],
+      attendee_statuses: [
+        { email: 'me@outpost.example', status: 'accepted', is_self: true },
+        { email: 'guest@partner.example', status: 'accepted', is_self: false },
+      ],
+      etag: '"guests-del-1"',
+    });
+
+    const apiClient = {
+      GET: jest.fn(async (path: string, opts?: { params?: { path?: { id?: string } } }) => {
+        if (path === '/api/v1/calendar/calendars') {
+          return { data: { items: [WORK_CAL] }, response: { ok: true, status: 200, headers: new Headers() } };
+        }
+        if (path === '/api/v1/preferences') {
+          return { data: { calendar_timezone: 'UTC' }, response: { ok: true, status: 200, headers: new Headers() } };
+        }
+        if (path === '/api/v1/mail/accounts') {
+          return {
+            data: {
+              items: [
+                {
+                  id: 'acc_1',
+                  email: 'me@outpost.example',
+                  display_name: 'Me',
+                  is_primary: true,
+                  has_smtp: true,
+                  state: 'ready',
+                },
+              ],
+            },
+            response: { ok: true, status: 200, headers: new Headers() },
+          };
+        }
+        if (path === '/api/v1/mail/identities') {
+          return {
+            data: {
+              items: [
+                {
+                  id: 'id_1',
+                  account_id: 'acc_1',
+                  email: 'me@outpost.example',
+                  display_name: 'Me',
+                  is_primary: true,
+                },
+              ],
+            },
+            response: { ok: true, status: 200, headers: new Headers() },
+          };
+        }
+        if (path === '/api/v1/calendar/events/{id}') {
+          const id = opts?.params?.path?.id;
+          return {
+            data: id === guestDoc.id ? guestDoc : followingDoc,
+            response: { ok: true, status: 200, headers: new Headers() },
+          };
+        }
+        return { data: { items: [] }, response: { ok: true, status: 200, headers: new Headers() } };
+      }),
+      DELETE: jest.fn(async (_path: string, opts?: { params?: { query?: Record<string, unknown> } }) => {
+        deleteQueries.push(opts?.params?.query);
+        return { data: undefined, response: { ok: true, status: 204, headers: new Headers() } };
+      }),
+      POST: jest.fn(async (path: string, opts?: { params?: { path?: { id?: string } } }) => {
+        if (path === '/api/v1/calendar/trash/{id}/restore' && opts?.params?.path?.id) {
+          restoreCalls.push(opts.params.path.id);
+          return { data: followingDoc, response: { ok: true, status: 200, headers: new Headers() } };
+        }
+        return { data: { items: [] }, response: { ok: true, status: 200, headers: new Headers() } };
+      }),
+    } as unknown as OutpostApiClient;
+
+    // 1) Delete with followingTasksAction === 'delete': Trash toast with linked-tasks detail + Undo
+    const first = await renderWithProviders(
+      <CalendarEventDetailPane
+        apiClient={apiClient}
+        eventDocument={followingDoc}
+        calendars={[WORK_CAL]}
+        dateTimePrefs={{ timezone: 'UTC' }}
+        ownEmails={['me@outpost.example']}
+      />,
+      { width: 390, height: 844, surface: 'inset', mode: 'light' },
+    );
+
+    await fireEvent.press(await screen.findByTestId('calendar-detail-delete-button'));
+    await fireEvent.press(await screen.findByTestId('calendar-delete-event-and-tasks'));
+
+    await waitFor(() => {
+      expect(deleteQueries).toHaveLength(1);
+    });
+    expect(deleteQueries[0]).toEqual(
+      expect.objectContaining({ following_tasks_action: 'delete' }),
+    );
+
+    const tasksToast = await screen.findByTestId('toast-item');
+    expect(within(tasksToast).getByLabelText('Moved "Sprint Demo" to Trash')).toBeTruthy();
+    expect(within(tasksToast).getByTestId('toast-detail')).toHaveTextContent(
+      'Linked tasks stay in Tasks Trash; Undo restores only the event.',
+    );
+    await fireEvent.press(within(tasksToast).getByTestId('toast-action'));
+    await waitFor(() => {
+      expect(restoreCalls).toEqual(['evt_with_tasks']);
+    });
+
+    await first.unmount();
+    resetToastStore();
+
+    // 2) Delete with notifyAttendees === true: informational Trash toast without Undo
+    await renderWithProviders(
+      <CalendarEventDetailPane
+        apiClient={apiClient}
+        eventDocument={guestDoc}
+        calendars={[WORK_CAL]}
+        dateTimePrefs={{ timezone: 'UTC' }}
+        ownEmails={['me@outpost.example']}
+      />,
+      { width: 390, height: 844, surface: 'inset', mode: 'light' },
+    );
+
+    await fireEvent.press(await screen.findByTestId('calendar-detail-delete-button'));
+    await fireEvent.press(await screen.findByTestId('calendar-delete-notify-guests'));
+
+    await waitFor(() => {
+      expect(deleteQueries).toHaveLength(2);
+    });
+    expect(deleteQueries[1]).toEqual(
+      expect.objectContaining({
+        send_invitations_from: 'id_1',
+        send_invitations_to: ['guest@partner.example'],
+      }),
+    );
+
+    const notifyToast = await screen.findByTestId('toast-item');
+    expect(within(notifyToast).getByLabelText('Moved "Partner Review" to Trash')).toBeTruthy();
+    expect(within(notifyToast).queryByTestId('toast-action')).toBeNull();
   });
 
   it('searches Contacts (with real photo_url) -> recent emails -> raw typed email on keyboard Return with no + button', async () => {

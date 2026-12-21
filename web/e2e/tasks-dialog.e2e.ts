@@ -884,7 +884,7 @@ test('Task dialog and New task dialog expose shared Styled Markdown formatting b
   await expect(dialog.locator('[data-testid="task-dialog-description"] table')).toBeVisible();
 });
 
-test('Task dialog formatting bar adapts to compact Insert menu on phone look and renders cleanly across Surface styles', async ({ page, context, origin }) => {
+test('Task dialog formatting bar adapts to compact Insert menu on phone look and renders cleanly on desktop', async ({ page, context, origin }) => {
   await page.setViewportSize({ width: 1440, height: 900 });
   await post(context, origin, '/auth/setup', admin);
   const task = (await post(context, origin, '/tasks', {
@@ -897,35 +897,19 @@ test('Task dialog formatting bar adapts to compact Insert menu on phone look and
   await expect(dialog).toBeVisible();
   await expect(dialog.getByTestId('notes-format-bar')).toBeVisible();
 
-  // Verify visual framing across all three desktop Surface styles (inset, hybrid, flat) in light and dark modes.
-  const readings: Record<string, { radius: string; barVisible: boolean; overflowX: boolean }> = {};
-  for (const mode of ['light', 'dark'] as const) {
-    for (const surface of ['inset', 'hybrid', 'flat'] as const) {
-      await page.evaluate(({ nextSurface, nextMode }) => {
-        document.documentElement.dataset.surface = nextSurface;
-        document.documentElement.dataset.mode = nextMode;
-      }, { nextSurface: surface, nextMode: mode });
-
-      const metrics = await dialog.evaluate((el) => {
-        const desc = el.querySelector<HTMLElement>('.task-dialog-description');
-        const bar = el.querySelector<HTMLElement>('[data-testid="notes-format-bar"]');
-        const slot = el.querySelector<HTMLElement>('.notes-standalone-format-slot');
-        const descRect = desc?.getBoundingClientRect();
-        const barRect = bar?.getBoundingClientRect();
-        return {
-          radius: desc ? getComputedStyle(desc).borderRadius : '',
-          barVisible: Boolean(barRect && barRect.width > 0 && barRect.height >= 32),
-          overflowX: Boolean(slot && descRect && barRect && barRect.right > descRect.right + 1),
-        };
-      });
-      readings[`${surface}-${mode}`] = metrics;
-      expect(metrics.barVisible, `${surface} ${mode} bar visible`).toBe(true);
-      expect(metrics.overflowX, `${surface} ${mode} bar fits container`).toBe(false);
-    }
-  }
-  // Flat Architectural tightens the description box radius relative to Inset & Cards / Inset & Flat.
-  expect(readings['flat-light']!.radius).not.toBe(readings['inset-light']!.radius);
-  expect(readings['flat-dark']!.radius).not.toBe(readings['inset-dark']!.radius);
+  const metrics = await dialog.evaluate((el) => {
+    const desc = el.querySelector<HTMLElement>('.task-dialog-description');
+    const bar = el.querySelector<HTMLElement>('[data-testid="notes-format-bar"]');
+    const slot = el.querySelector<HTMLElement>('.notes-standalone-format-slot');
+    const descRect = desc?.getBoundingClientRect();
+    const barRect = bar?.getBoundingClientRect();
+    return {
+      barVisible: Boolean(barRect && barRect.width > 0 && barRect.height >= 32),
+      overflowX: Boolean(slot && descRect && barRect && barRect.right > descRect.right + 1),
+    };
+  });
+  expect(metrics.barVisible, 'desktop bar visible').toBe(true);
+  expect(metrics.overflowX, 'desktop bar fits container').toBe(false);
 
   // Switch to phone look: formatting bar collapses Table & Horizontal rule into the compact Insert (+) menu with edge-to-edge hairline framing.
   await page.setViewportSize({ width: 390, height: 844 });

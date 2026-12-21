@@ -12,7 +12,7 @@ import type { CalendarResource } from '@/calendar-primitives';
 import { AppShell } from '@/navigation';
 import { openCacheDatabase } from '@/storage';
 import { createNodeSqliteDriver } from '@/storage/node-sqlite-adapter';
-import { TASK_CHECK_POP_SCALE } from '@/surfaces';
+import { TASK_CHECK_POP_SCALE, ToastHost, resetToastStore } from '@/surfaces';
 import {
   ThemeProvider,
   getPaletteTokens,
@@ -125,6 +125,7 @@ async function renderWithProviders(
           initialMode={options.mode ?? 'light'}
         >
           {ui}
+          <ToastHost />
         </ThemeProvider>
       </QueryClientProvider>
     </SafeAreaProvider>,
@@ -135,6 +136,7 @@ async function renderWithProviders(
 
 describe('CalendarAgendaView', () => {
   afterEach(() => {
+    resetToastStore();
     jest.restoreAllMocks();
   });
 
@@ -314,6 +316,7 @@ describe('CalendarAgendaView', () => {
 
 describe('CalendarMonthView', () => {
   afterEach(() => {
+    resetToastStore();
     jest.restoreAllMocks();
   });
 
@@ -1358,14 +1361,15 @@ describe('CalendarScreen', () => {
     ).toBe(true);
     expect(attempt).toBe(1);
 
-    // Network failure rolls back the optimistic state cleanly and surfaces an inline notice
+    // Network failure rolls back the optimistic state cleanly and surfaces a global error toast
     await act(async () => {
       rejectComplete(new Error('Server timeout'));
     });
     await waitFor(() => {
       expect(screen.getByTestId('calendar-agenda-task-check-T-09').props.accessibilityState?.checked).toBe(false);
     });
-    expect(screen.getByTestId('calendar-inline-notice')).toBeTruthy();
+    const errorToast = await screen.findByTestId('toast-item');
+    expect(errorToast).toHaveTextContent('Could not update task right now. Please try again.');
 
     // Ticking again succeeds and keeps checked state seamlessly through refetch
     await fireEvent.press(screen.getByTestId('calendar-agenda-task-check-T-09'));

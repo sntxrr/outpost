@@ -297,6 +297,11 @@ describe('Calendar ETag-chaining delete queue', () => {
 
     expect(shown).toHaveLength(1);
     expect(shown[0]!.message).toBe('Moved "Design review" to Trash');
+    expect(shown[0]!.titleParts).toEqual({
+      prefix: 'Moved "',
+      truncate: 'Design review',
+      suffix: '" to Trash',
+    });
     expect(shown[0]!.detail).toBe('Cancellation emails send when this closes.');
     expect(deleteEvent).not.toHaveBeenCalled();
 
@@ -313,6 +318,11 @@ describe('Calendar ETag-chaining delete queue', () => {
     );
     expect(shown).toHaveLength(2);
     expect(shown[1]!.message).toBe('Moved "Weekly sync" series to Trash');
+    expect(shown[1]!.titleParts).toEqual({
+      prefix: 'Moved "',
+      truncate: 'Weekly sync',
+      suffix: '" series to Trash',
+    });
 
     coordinator.dispose();
   });

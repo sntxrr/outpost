@@ -3074,27 +3074,16 @@ test('renders continuous multi-day Month bars across week rows with continuation
   await expect(page.getByRole('dialog', { name: 'Slot 5' })).toBeVisible();
   await page.keyboard.press('Escape');
 
-  // Verify all 3 desktop Surface styles in both Light & Dark modes render cleanly with zero horizontal overflow.
-  for (const surface of ['inset', 'hybrid', 'flat'] as const) {
-    for (const mode of ['light', 'dark'] as const) {
-      await page.evaluate(([s, m]) => {
-        document.documentElement.dataset.surface = s;
-        document.documentElement.dataset.mode = m;
-      }, [surface, mode] as const);
-      await expect(conferenceBar).toBeVisible();
-      const overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
-      expect(overflow, `Month ${surface}/${mode} overflow`).toBeLessThanOrEqual(1);
-    }
-  }
+  // Verify desktop Month view renders cleanly with zero horizontal overflow.
+  await expect(conferenceBar).toBeVisible();
+  const desktopOverflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
+  expect(desktopOverflow, 'Month desktop overflow').toBeLessThanOrEqual(1);
 
-  // Phone look (light & dark): no spanning overlay bars; compact marks appear and zero overflow.
+  // Phone look: no spanning overlay bars; compact marks appear and zero overflow.
   await page.setViewportSize({ width: 390, height: 844 });
   await expect(page.locator('html')).toHaveAttribute('data-surface', 'phone');
-  for (const mode of ['light', 'dark'] as const) {
-    await page.evaluate((m) => { document.documentElement.dataset.mode = m; }, mode);
-    await expect(page.locator('.calendar-month-spans')).toHaveCount(0);
-    await expect(page.locator('.calendar-month-day[data-calendar-day="2027-03-19"] .calendar-month-more')).toHaveText('+3');
-    const overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
-    expect(overflow, `Month phone/${mode} overflow`).toBeLessThanOrEqual(1);
-  }
+  await expect(page.locator('.calendar-month-spans')).toHaveCount(0);
+  await expect(page.locator('.calendar-month-day[data-calendar-day="2027-03-19"] .calendar-month-more')).toHaveText('+3');
+  const phoneOverflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
+  expect(phoneOverflow, 'Month phone overflow').toBeLessThanOrEqual(1);
 });

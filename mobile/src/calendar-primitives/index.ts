@@ -167,3 +167,5 @@ export {
   type MapsHandoffResult,
   type UseMapsHandoff,
 } from './maps-handoff';
+
+export { safeHttpsCalendarUrl } from './url';

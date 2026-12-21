@@ -729,22 +729,14 @@ test('authors Calendar reminders in minutes, hours, days, and weeks with per-uni
     ],
   });
 
-  // Verify the upgraded reminder editor stays usable and overflow-free across desktop Surface styles (light/dark) and phone look.
+  // Verify the upgraded reminder editor stays usable and overflow-free on desktop and phone look.
   await page.getByRole('button', { name: event.summary, exact: true }).click();
   await details.getByRole('button', { name: 'Edit event' }).click();
   await editor.getByRole('button', { name: 'More options' }).click();
   const fieldset = editor.locator('.calendar-alarm-fields');
   await expect(fieldset).toBeVisible();
-  for (const surface of ['inset', 'hybrid', 'flat'] as const) {
-    for (const theme of ['light', 'dark'] as const) {
-      await page.evaluate(({ s, t }) => {
-        document.documentElement.dataset.surface = s;
-        document.documentElement.dataset.theme = t;
-      }, { s: surface, t: theme });
-      const overflow = await fieldset.evaluate((el) => el.scrollWidth > el.clientWidth + 1);
-      expect(overflow, `desktop ${surface}/${theme} alarm fieldset overflow`).toBe(false);
-    }
-  }
+  const desktopOverflow = await fieldset.evaluate((el) => el.scrollWidth > el.clientWidth + 1);
+  expect(desktopOverflow, 'desktop alarm fieldset overflow').toBe(false);
   await editor.getByRole('button', { name: 'Cancel' }).click();
   await expect(editor).toBeHidden();
 

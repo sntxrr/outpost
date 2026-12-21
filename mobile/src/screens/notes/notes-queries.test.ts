@@ -1,6 +1,7 @@
 import type { OutpostApiClient } from '@outpost/api-client';
 
 import { MOBILE_REQUEST_PRIORITY_HEADER } from '@/core/http';
+import { applyInlineNoteTags, extractNoteTagsFromMarkdown } from './note-tags';
 import {
   ALL_NOTES_SCOPE,
   NOTE_FOLDER_LISTING_CONCURRENCY,
@@ -8,14 +9,12 @@ import {
   RECENT_NOTES_SCOPE,
   RECENTLY_DELETED_SCOPE,
   aggregateNoteTags,
-  applyInlineNoteTags,
   buildNotesFolderTree,
   buildNotesListQueryParams,
   compareNotesByRecent,
   deriveNoteFoldersFromItems,
   countNoteItems,
   countNotesFromFolderList,
-  extractNoteTagsFromMarkdown,
   fetchNoteFolderTree,
   fetchNotesPage,
   filterNoteItemsForScope,

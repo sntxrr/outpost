@@ -39,6 +39,10 @@ export interface FormatBulkTrashToastOptions {
   readonly offline?: boolean;
 }
 
+function normalizeTrashTitle(title: string | null | undefined): string {
+  return title ? title.replace(/[\r\n]+/g, ' ').trim() : '';
+}
+
 /**
  * Formats unified single-item Trash toast copy (ADR-0038):
  * - `Moved "<title>" to Trash`
@@ -48,7 +52,7 @@ export interface FormatBulkTrashToastOptions {
 export function formatSingleTrashToast(
   options: FormatSingleTrashToastOptions,
 ): FormattedTrashToast {
-  const trimmed = options.title?.trim() ?? '';
+  const trimmed = normalizeTrashTitle(options.title);
   const offlineSuffix = options.offline ? OFFLINE_TOAST_SUFFIX : '';
 
   if (trimmed.length > 0) {
@@ -86,7 +90,7 @@ export function formatBulkTrashToast(
   options: FormatBulkTrashToastOptions,
 ): FormattedTrashToast {
   const count = Math.max(1, Math.floor(options.count));
-  if (count === 1 && options.singleTitle?.trim()) {
+  if (count === 1 && normalizeTrashTitle(options.singleTitle)) {
     return formatSingleTrashToast({
       title: options.singleTitle,
       series: options.series,

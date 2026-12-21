@@ -16,7 +16,7 @@ import {
   Trash2,
 } from 'lucide-react-native';
 import React, { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
-import { StyleSheet, View } from 'react-native';
+import { Platform, StyleSheet, View } from 'react-native';
 
 import { useOptionalCoreRuntime, useOptionalMobileRuntime, usePullToRefresh } from '@/core';
 import { useResponsiveLayout } from '@/layout';
@@ -132,6 +132,13 @@ import {
 } from './preview-host';
 import type { DriveTransferManager } from './drive-transfer-manager';
 import { DriveTransfersHost, type DriveUploadPickers } from './drive-transfers-extension';
+
+/**
+ * Delay (ms) on iOS between dismissing `PreviewFrame`'s full-screen native `<Modal>`
+ * and presenting a sibling native `<Modal>` sheet (`SwipeDismissSheet`), matching
+ * `IOS_MODAL_DISMISS_HANDOFF_MS` in `MarkdownEditorSheet.tsx`.
+ */
+export const DRIVE_IOS_MODAL_DISMISS_HANDOFF_MS = 340;
 
 const DETAILS_PANEL_WIDTH = 340;
 const EMPTY_ITEMS: readonly DriveItem[] = [];
@@ -333,6 +340,33 @@ export function DriveScreen({
   const [settlingOfflineTrashIds, setSettlingOfflineTrashIds] = useState<ReadonlySet<string>>(
     () => new Set(),
   );
+  const previewHandoffTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const cancelPreviewHandoff = useCallback(() => {
+    if (previewHandoffTimerRef.current !== null) {
+      clearTimeout(previewHandoffTimerRef.current);
+      previewHandoffTimerRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => cancelPreviewHandoff, [cancelPreviewHandoff]);
+
+  const dismissPreviewAndRun = useCallback(
+    (action: () => void) => {
+      cancelPreviewHandoff();
+      setPreview(null);
+      if (Platform.OS === 'ios') {
+        previewHandoffTimerRef.current = setTimeout(() => {
+          previewHandoffTimerRef.current = null;
+          action();
+        }, DRIVE_IOS_MODAL_DISMISS_HANDOFF_MS);
+        return;
+      }
+      action();
+    },
+    [cancelPreviewHandoff],
+  );
+
   const getLiveConnection = useLiveDriveConnection(apiClient, isOffline);
 
   useEffect(() => {
@@ -684,6 +718,7 @@ export function DriveScreen({
       if (isWide) {
         setDetailsId(item.id);
       }
+      cancelPreviewHandoff();
       setPreview({ item, siblings: items.filter((entry) => entry.kind === 'file') });
       if (cacheStore) {
         void recordRecentOpenedItem(cacheStore, {
@@ -694,7 +729,7 @@ export function DriveScreen({
         }).catch(() => undefined);
       }
     },
-    [cacheStore, isWide, items, selectScope, selectionMode],
+    [cacheStore, cancelPreviewHandoff, isWide, items, selectScope, selectionMode],
   );
 
   const startSelection = useCallback((item: DriveItem) => {
@@ -731,6 +766,7 @@ export function DriveScreen({
       queryClient.getQueryData<DriveItem>(driveQueryKeys.item(promoted.id)) ??
       items.find((entry) => entry.id === promoted.id);
     if (cached && cached.kind === 'file') {
+      cancelPreviewHandoff();
       setPreview({ item: cached, siblings: [cached] });
       return;
     }
@@ -741,6 +777,7 @@ export function DriveScreen({
           if (loaded.kind === 'folder') {
             selectScope({ kind: 'folder', folderId: loaded.id });
           } else {
+            cancelPreviewHandoff();
             setPreview({ item: loaded, siblings: [loaded] });
           }
         })
@@ -1311,31 +1348,36 @@ export function DriveScreen({
   const previewItemActions = useMemo<DrivePreviewItemActions>(
     () => ({
       onRename: (item) => {
-        setPreview(null);
-        setNameError(null);
-        setNamePrompt({ kind: 'rename', item });
+        dismissPreviewAndRun(() => {
+          setNameError(null);
+          setNamePrompt({ kind: 'rename', item });
+        });
       },
       onMove: (item) => {
-        setPreview(null);
-        setTransferError(null);
-        setTransfer({ operation: 'move', items: [item] });
+        dismissPreviewAndRun(() => {
+          setTransferError(null);
+          setTransfer({ operation: 'move', items: [item] });
+        });
       },
       onCopy: (item) => {
-        setPreview(null);
-        setTransferError(null);
-        setTransfer({ operation: 'copy', items: [item] });
+        dismissPreviewAndRun(() => {
+          setTransferError(null);
+          setTransfer({ operation: 'copy', items: [item] });
+        });
       },
       onToggleStar: (item) => toggleStar([item], !item.starred),
       onToggleAvailableOffline: async (item) => {
         await toggleAvailableOffline(item);
       },
       onShareLink: (item) => {
-        setPreview(null);
-        setShareTarget({ id: item.id, name: item.name });
+        dismissPreviewAndRun(() => {
+          setShareTarget({ id: item.id, name: item.name });
+        });
       },
       onAddToTasks: (item) => {
-        setPreview(null);
-        setAddToTasksTarget({ kind: 'file', id: item.id, title: item.name });
+        dismissPreviewAndRun(() => {
+          setAddToTasksTarget({ kind: 'file', id: item.id, title: item.name });
+        });
       },
       onTrash: (item) => moveToTrash([item]),
       sharingAvailable,
@@ -1346,6 +1388,7 @@ export function DriveScreen({
     [
       canTrashOffline,
       cancelPreviewConfirmOverlay,
+      dismissPreviewAndRun,
       moveToTrash,
       previewConfirmOverlay,
       sharingAvailable,
@@ -1713,10 +1756,14 @@ export function DriveScreen({
         isOffline={isOffline}
         isAvailableOffline={preview ? offlineMarks.markedIds.has(preview.item.id) : false}
         itemActions={previewItemActions}
-        onClose={() => setPreview(null)}
-        onOpenDetails={(item) => {
+        onClose={() => {
+          cancelPreviewHandoff();
           setPreview(null);
-          openDetails(item);
+        }}
+        onOpenDetails={(item) => {
+          dismissPreviewAndRun(() => {
+            openDetails(item);
+          });
         }}
         onNavigate={(item) => setPreview((prev) => (prev ? { ...prev, item } : prev))}
       />

@@ -177,11 +177,12 @@ export function deleteWithUndo(
   };
   const sendsCancellations = Boolean(item.sendFrom && item.sendTo?.length);
   const movesToTrash = !item.scope || item.scope === 'series';
-  const message = sendsCancellations && movesToTrash
+  const trashCopy = sendsCancellations && movesToTrash
     ? (item.scope === 'series'
-      ? formatSeriesTrashToast(item.title).message
-      : formatSingleTrashToast(item.title, 'event').message)
-    : messages[item.scope ?? 'event'];
+      ? formatSeriesTrashToast(item.title)
+      : formatSingleTrashToast(item.title, 'event'))
+    : undefined;
+  const message = trashCopy?.message ?? messages[item.scope ?? 'event'];
   const detail = sendsCancellations
     ? (item.followingTasksAction === 'delete'
       ? 'Cancellation emails send and linked tasks move to Tasks Trash when this closes.'
@@ -189,6 +190,7 @@ export function deleteWithUndo(
     : undefined;
   coordinator.hold({
     message,
+    ...(trashCopy?.titleParts ? { titleParts: trashCopy.titleParts } : {}),
     ...(detail ? { detail } : {}),
     commit: () => queue.send(item),
     commitSync: () => queue.sendKeepalive(item),

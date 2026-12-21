@@ -15,7 +15,14 @@ import {
   type UseInfiniteQueryResult,
   type UseQueryResult,
 } from '@tanstack/react-query';
-import { useEffect, useMemo, useSyncExternalStore } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useSyncExternalStore,
+} from 'react';
 
 import {
   addCivilDays,
@@ -72,6 +79,27 @@ export type CalendarRespondEventBody = components['schemas']['RespondToCalendarE
 export type CalendarEventEditScope = 'series' | 'occurrence' | 'following';
 export type CalendarEventResponseScope = 'series' | 'occurrence';
 export type CalendarFollowingTasksDeleteAction = 'keep' | 'delete';
+
+export interface LiveCalendarConnection {
+  readonly apiClient: OutpostApiClient | null;
+  readonly isOffline: boolean;
+}
+
+/**
+ * Returns a stable getter reading the latest `{ apiClient, isOffline }` without
+ * writing to refs during render, so async Undo callbacks created while offline
+ * see live reconnected state when invoked later.
+ */
+export function useLiveCalendarConnection(
+  apiClient: OutpostApiClient | null,
+  isOffline: boolean,
+): () => LiveCalendarConnection {
+  const ref = useRef<LiveCalendarConnection>({ apiClient, isOffline });
+  useLayoutEffect(() => {
+    ref.current = { apiClient, isOffline };
+  }, [apiClient, isOffline]);
+  return useCallback(() => ref.current, []);
+}
 
 export interface CalendarSendingIdentity {
   readonly id: string;
