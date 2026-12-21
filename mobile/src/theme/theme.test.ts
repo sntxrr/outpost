@@ -1,8 +1,10 @@
-import { chromeMetrics, paletteIds, palettes, resolveColorMode, resolveTheme } from './tokens';
+import { paletteIds, palettes, resolveColorMode, resolveTheme, surfaceMetrics } from './tokens';
 
 describe('mobile theme token resolution', () => {
-  it('uses the 56pt slim icons-only tablet navigation rail width token', () => {
-    expect(chromeMetrics.navigationRailWidth).toBe(56);
+  it('exposes only phone and flat surfaceMetrics from the mobile theme module', () => {
+    expect(Object.keys(surfaceMetrics).sort()).toEqual(['flat', 'phone']);
+    expect('inset' in surfaceMetrics).toBe(false);
+    expect('hybrid' in surfaceMetrics).toBe(false);
   });
 
   it('resolves all 14 palettes in both light and dark modes with valid colors and shadows', () => {

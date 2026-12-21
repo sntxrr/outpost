@@ -6,7 +6,7 @@ import {
   paletteNames,
   radii,
   spacing,
-  surfaceMetrics,
+  surfaceMetrics as designSurfaceMetrics,
   typography,
   type ModePreference,
   type PaletteColors,
@@ -21,16 +21,13 @@ export {
   chromeMetrics,
   fontFamilies,
   getPaletteTokens,
-  layout,
   overlayScrim,
   paletteIds,
   paletteNames,
   palettes,
   radii,
   spacing,
-  surfaceMetrics,
   typography,
-  type EffectiveSurface,
   type ModePreference,
   type PaletteColors,
   type PaletteDefinition,
@@ -49,6 +46,23 @@ export {
  * phones and `'flat'` (Flat Architectural) on tablets (ADR-0008, ADR-0035).
  */
 export type MobileEffectiveSurface = 'phone' | 'flat';
+
+/**
+ * Mobile surface metrics narrowed strictly to `'phone'` and `'flat'` so desktop
+ * `'inset'` / `'hybrid'` framing cannot be read via `@/theme`.
+ */
+export const surfaceMetrics = {
+  flat: designSurfaceMetrics.flat,
+  phone: designSurfaceMetrics.phone,
+} as const satisfies Record<MobileEffectiveSurface, SurfaceMetrics>;
+
+export const layout = {
+  breakpoints,
+  spacing,
+  radii,
+  chromeMetrics,
+  surfaceMetrics,
+} as const;
 
 export interface ThemeResolutionInput {
   readonly paletteId: PaletteId;

@@ -1,7 +1,4 @@
-import {
-  breakpoints,
-  type SurfaceStyle,
-} from '@outpost/design-tokens';
+import { breakpoints } from '@outpost/design-tokens';
 
 export interface LayoutInput {
   readonly windowWidth: number;
@@ -142,16 +139,4 @@ export function applyWorkspaceWidth(
     presentation: layout.navigationMode === 'rail' && narrowed.paneCount === 1 ? 'rail-one-pane' : narrowed.presentation,
     canShowTasksBoard: narrowed.canShowTasksBoard,
   };
-}
-
-/**
- * Resolves the active Surface style for a layout decision:
- * phones render the edge-to-edge `'phone'` look and tablets render Flat Architectural (`'flat'`),
- * ignoring the desktop web Surface preference while preserving it for server sync.
- */
-export function resolveEffectiveSurface(
-  layout: Pick<ResponsiveLayout, 'isPhone'>,
-  _savedSurface: SurfaceStyle,
-): 'phone' | 'flat' {
-  return layout.isPhone ? 'phone' : 'flat';
 }

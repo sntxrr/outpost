@@ -340,14 +340,24 @@ describe('Unified six-App AppShell navigator', () => {
     expect(within(railSettings).queryByText('Settings')).toBeNull();
 
     // Long-press useNavScrub floating label HUD works on the icons-only rail.
-    expect(screen.queryByTestId('nav-long-press-label')).toBeNull();
-    await fireEvent(screen.getByTestId('nav-rail-notes'), 'longPress');
-    const hud = screen.getByTestId('nav-long-press-label');
-    expect(hud.props.accessibilityRole).toBe('alert');
-    expect(screen.getByText('Notes')).toBeTruthy();
-    await fireEvent(screen.getByTestId('nav-rail-notes'), 'pressOut');
-    expect(screen.queryByTestId('nav-long-press-label')).toBeNull();
-    expect(onNavigate).toHaveBeenCalledWith('notes');
+    const originalOS = Platform.OS;
+    try {
+      Object.defineProperty(Platform, 'OS', { configurable: true, value: 'android' });
+      expect(screen.queryByTestId('nav-long-press-label')).toBeNull();
+      await fireEvent(screen.getByTestId('nav-rail-notes'), 'longPress');
+      const hud = screen.getByTestId('nav-long-press-label');
+      expect(hud.props.accessibilityRole).toBe('alert');
+      expect(screen.getByText('Notes')).toBeTruthy();
+      const backdropStyle = StyleSheet.flatten(
+        screen.getByTestId('nav-long-press-backdrop').props.style,
+      );
+      expect(backdropStyle.paddingLeft).toBe(56 + leftSafeArea + 16);
+      await fireEvent(screen.getByTestId('nav-rail-notes'), 'pressOut');
+      expect(screen.queryByTestId('nav-long-press-label')).toBeNull();
+      expect(onNavigate).toHaveBeenCalledWith('notes');
+    } finally {
+      Object.defineProperty(Platform, 'OS', { configurable: true, value: originalOS });
+    }
   });
 
   it('renders Navigation Rail without Workbench toggle on 600pt tablet', async () => {
