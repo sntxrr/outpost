@@ -11,7 +11,6 @@ import {
 import {
   MOBILE_REQUEST_PRIORITY_HEADER,
   createHostHttpScheduler,
-  createPrioritizedHostFetch,
 } from './http';
 import { createRuntimeApiFetch } from './root-providers';
 
@@ -117,11 +116,8 @@ describe('createRuntimeApiFetch failure attribution & pool-timeout resilience', 
     const healthProbe = createInstanceHealthProbe({
       instanceUrl: 'https://outpost.example.test',
       reachability,
-      fetchImpl: createPrioritizedHostFetch({
-        scheduler,
-        baseFetch,
-        defaultPriority: 'critical',
-      }),
+      fetchImpl: baseFetch,
+      scheduler,
       clock,
       timeoutMs: 3_000,
     });
@@ -206,11 +202,8 @@ describe('createRuntimeApiFetch failure attribution & pool-timeout resilience', 
     const healthProbe = createInstanceHealthProbe({
       instanceUrl: 'https://outpost.example.test',
       reachability,
-      fetchImpl: createPrioritizedHostFetch({
-        scheduler,
-        baseFetch,
-        defaultPriority: 'critical',
-      }),
+      fetchImpl: baseFetch,
+      scheduler,
       clock,
       timeoutMs: 2_000,
     });
@@ -235,8 +228,12 @@ describe('createRuntimeApiFetch failure attribution & pool-timeout resilience', 
       // Advance 4.5s while Request 2 is queued (its 5s timeout must NOT have started yet).
       advanceBy(4_500);
       releaseFirst(new Response(JSON.stringify({ first: true }), { status: 200 }));
-      await expect(p1).resolves.toMatchObject({ status: 200 });
-      await expect(p2).resolves.toMatchObject({ status: 200 });
+      const r1 = await p1;
+      expect(r1.status).toBe(200);
+      await r1.json();
+      const r2 = await p2;
+      expect(r2.status).toBe(200);
+      await r2.json();
 
       // Background request failures/timeouts must NOT latch reachability offline.
       instanceDown = true;
@@ -257,6 +254,91 @@ describe('createRuntimeApiFetch failure attribution & pool-timeout resilience', 
       advanceBy(DEFAULT_OFFLINE_DEBOUNCE_MS);
       expect(reachability.getState().status).toBe('offline');
       expect(onlineManager.isOnline()).toBe(false);
+    } finally {
+      unsubOnline();
+      reachability.dispose();
+    }
+  });
+
+  it('runs a critical health probe immediately on its reserved slot while all foreground slots are saturated by hung endpoints', async () => {
+    const { clock, advanceBy } = createManualClock();
+    const reachability = createInstanceReachabilityTracker({
+      clock,
+      offlineDebounceMs: DEFAULT_OFFLINE_DEBOUNCE_MS,
+    });
+    const unsubOnline = reachability.subscribe((state) => {
+      onlineManager.setOnline(state.status !== 'offline');
+    });
+    reachability.recordSuccess();
+
+    // Default scheduler: 4 per-host slots = 3 foreground/background + 1 reserved critical.
+    const scheduler = createHostHttpScheduler();
+    let probeHits = 0;
+
+    const baseFetch: typeof fetch = jest.fn(async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith('/api/v1/meta')) {
+        probeHits += 1;
+        return new Response(JSON.stringify({ server_version: '1.0.4' }), { status: 200 });
+      }
+      const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
+      return new Promise<Response>((_resolve, reject) => {
+        signal?.addEventListener(
+          'abort',
+          () => {
+            const err = new Error('Aborted');
+            err.name = 'AbortError';
+            reject(err);
+          },
+          { once: true },
+        );
+      });
+    });
+
+    const healthProbe = createInstanceHealthProbe({
+      instanceUrl: 'https://outpost.example.test',
+      reachability,
+      fetchImpl: baseFetch,
+      scheduler,
+      clock,
+      timeoutMs: 3_000,
+    });
+
+    const apiFetch = createRuntimeApiFetch({
+      baseFetch,
+      protocolRevision: 1,
+      reachability,
+      signOutController: createNoopSignOutController(),
+      scheduler,
+      probeHealth: () => healthProbe.probe(),
+      requestTimeoutMs: 8_000,
+      clock,
+    });
+
+    try {
+      // Saturate all 3 non-critical foreground slots with hung requests (plus a 4th queued fg request).
+      const hung = [1, 2, 3, 4].map((n) =>
+        apiFetch(`https://outpost.example.test/api/v1/slow/${n}`).catch(() => 'timed_out'),
+      );
+      await flushMicrotasks();
+      expect(scheduler.getHostStats('https://outpost.example.test')).toEqual({
+        active: 3,
+        activeBackground: 0,
+        queued: 1,
+      });
+
+      // Health probe acquires the 4th reserved `critical` slot immediately without waiting!
+      await expect(healthProbe.probe()).resolves.toBe('reachable');
+      expect(probeHits).toBe(1);
+      expect(reachability.getState().status).toBe('online');
+      expect(onlineManager.isOnline()).toBe(true);
+
+      // Clean up hung requests via timeout.
+      advanceBy(8_000);
+      await flushMicrotasks();
+      advanceBy(8_000);
+      await Promise.all(hung);
+      expect(onlineManager.isOnline()).toBe(true);
     } finally {
       unsubOnline();
       reachability.dispose();

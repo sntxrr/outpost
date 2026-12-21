@@ -18,6 +18,7 @@ import {
   persistQueryToCache,
 } from './query-persistence';
 import {
+  evictOfflineNotes,
   getOfflineNoteText,
   reconcileSearchIndexForSyncChanges,
   upsertDriveSearchItems,
@@ -609,6 +610,160 @@ describe('Cache SQLite database and TanStack Query persistence (ADR-0036)', () =
     } finally {
       await persistence.dispose();
       client.clear();
+      await store.close();
+    }
+  });
+
+  it('enforces rebuild() and close() as strict lifecycle barriers that later normal operations cannot overtake', async () => {
+    const baseDriver = createNodeSqliteDriver();
+    const cachePath = path.join(tempDir, 'barrier-cache.db');
+
+    let pauseFirstWrite = false;
+    let resolveFirstStarted!: () => void;
+    const firstStarted = new Promise<void>((resolve) => {
+      resolveFirstStarted = resolve;
+    });
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+
+    const driver: SqliteDatabaseDriver = {
+      async open(filePath: string): Promise<SqliteDatabase> {
+        const inner = await baseDriver.open(filePath);
+        return {
+          path: inner.path,
+          exec: (sql) => inner.exec(sql),
+          run: (sql, params) => inner.run(sql, params),
+          getFirst: (sql, params) => inner.getFirst(sql, params),
+          getAll: (sql, params) => inner.getAll(sql, params),
+          close: () => inner.close(),
+          async transaction(fn) {
+            return inner.transaction(async (tx) => {
+              if (pauseFirstWrite) {
+                pauseFirstWrite = false;
+                resolveFirstStarted();
+                await firstGate;
+              }
+              return fn(tx);
+            });
+          },
+        };
+      },
+      deleteFile: (filePath) => baseDriver.deleteFile(filePath),
+      fileSizeBytes: (filePath) => baseDriver.fileSizeBytes(filePath),
+    };
+
+    const { store } = await openCacheDatabase({ dbPath: cachePath, driver });
+    try {
+      await store.setValue('k', 'before');
+      const order: string[] = [];
+
+      pauseFirstWrite = true;
+      const inFlight = store.withTransaction(async () => {
+        order.push('in-flight');
+      });
+      await firstStarted;
+
+      // Queue rebuild(), THEN a normal write that MUST run AFTER rebuild() completes!
+      const rebuildPromise = store.rebuild().then(() => {
+        order.push('rebuild');
+      });
+      const postRebuildWrite = store.setValue('k', 'after-rebuild').then(() => {
+        order.push('post-rebuild-write');
+      });
+
+      releaseFirst();
+      await Promise.all([inFlight, rebuildPromise, postRebuildWrite]);
+
+      expect(order).toEqual(['in-flight', 'rebuild', 'post-rebuild-write']);
+      // The post-rebuild write survived on the rebuilt database instead of being wiped by rebuild().
+      expect(await store.getValue('k')).toBe('after-rebuild');
+
+      // Queue close(), THEN a normal read that MUST NOT overtake close()!
+      const closePromise = store.close();
+      const postCloseRead = store.getValue('k');
+      await closePromise;
+      await expect(postCloseRead).rejects.toThrow(/Cache database is closed/i);
+    } finally {
+      await store.close();
+    }
+  });
+
+  it('serializes evictOfflineNotes with chunked upsertNotesOfflineText so a trashed note is never resurrected by a later chunk', async () => {
+    const baseDriver = createNodeSqliteDriver();
+    const cachePath = path.join(tempDir, 'evict-order-cache.db');
+
+    let pauseFirstTx = false;
+    let resolveFirstStarted!: () => void;
+    const firstStarted = new Promise<void>((resolve) => {
+      resolveFirstStarted = resolve;
+    });
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+
+    const driver: SqliteDatabaseDriver = {
+      async open(filePath: string): Promise<SqliteDatabase> {
+        const inner = await baseDriver.open(filePath);
+        return {
+          path: inner.path,
+          exec: (sql) => inner.exec(sql),
+          run: (sql, params) => inner.run(sql, params),
+          getFirst: (sql, params) => inner.getFirst(sql, params),
+          getAll: (sql, params) => inner.getAll(sql, params),
+          close: () => inner.close(),
+          async transaction(fn) {
+            return inner.transaction(async (tx) => {
+              if (pauseFirstTx) {
+                pauseFirstTx = false;
+                resolveFirstStarted();
+                await firstGate;
+              }
+              return fn(tx);
+            });
+          },
+        };
+      },
+      deleteFile: (filePath) => baseDriver.deleteFile(filePath),
+      fileSizeBytes: (filePath) => baseDriver.fileSizeBytes(filePath),
+    };
+
+    const { store } = await openCacheDatabase({ dbPath: cachePath, driver });
+    try {
+      // 40 notes => chunk 1 writes notes 0..24, chunk 2 writes notes 25..39 (including note_35).
+      const bulkNotes = Array.from({ length: 40 }, (_, idx) => ({
+        noteId: `note_${idx}`,
+        title: `Note ${idx}`,
+        name: `note-${idx}.md`,
+        path: `Notes/note-${idx}.md`,
+        relPath: `note-${idx}.md`,
+        parentId: 'fld_notes',
+        noteFolderId: 'fld_notes',
+        inNoteFolder: true,
+        pinned: false,
+        tags: [],
+        headings: [],
+        content: `Body ${idx}`,
+        etag: `"e-${idx}"`,
+        modifiedAt: '2026-12-20T00:00:00.000Z',
+      }));
+
+      pauseFirstTx = true;
+      const bulkWrite = upsertNotesOfflineText(store, bulkNotes);
+      await firstStarted;
+
+      // User trashes note_35 (which is in chunk 2!) while chunk 1 is still in progress.
+      const evictPromise = evictOfflineNotes(store, ['note_35']);
+      releaseFirst();
+
+      await Promise.all([bulkWrite, evictPromise]);
+
+      // note_35 MUST stay evicted — chunk 2 must NOT resurrect it after evictOfflineNotes ran!
+      expect(await getOfflineNoteText(store, 'note_35')).toBeNull();
+      expect((await getOfflineNoteText(store, 'note_34'))?.title).toBe('Note 34');
+    } finally {
       await store.close();
     }
   });

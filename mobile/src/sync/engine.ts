@@ -7,7 +7,7 @@ import type {
   TerminalWipeEvent,
   TerminalWipeReason,
 } from '../core/contracts';
-import { isAbortError, normalizeInstanceUrl } from '../core/http';
+import { isAbortError, normalizeInstanceUrl, type HostHttpScheduler } from '../core/http';
 import type { CacheStore } from '../storage/cache-db';
 import { runDeltaCatchUp } from './catch-up';
 import {
@@ -65,6 +65,8 @@ export interface MobileSyncEngineOptions {
   readonly reachability?: InstanceReachabilityTracker;
   readonly clock?: SyncClock;
   readonly fetchImpl?: typeof fetch;
+  /** Optional shared per-host HTTP scheduler forwarded to delta catch-up requests. */
+  readonly scheduler?: HostHttpScheduler;
   readonly protocolRevision?: number;
   readonly pillars?: readonly string[];
   readonly pageLimit?: number;
@@ -153,6 +155,7 @@ export function createMobileSyncEngine(options: MobileSyncEngineOptions): Mobile
     authSession,
     foregroundLifecycle,
     fetchImpl,
+    scheduler,
     protocolRevision,
     pillars,
     pageLimit,
@@ -196,6 +199,7 @@ export function createMobileSyncEngine(options: MobileSyncEngineOptions): Mobile
   let healthProbeTimer: SyncTimerHandle | null = null;
   let healthProbeController: AbortController | null = null;
   let healthProbeRunning = false;
+  let healthProbeSeq = 0;
   let lastReachabilityStatus = reachability.getState().status;
   let unsubscribeLifecycle: (() => void) | null = null;
   let unsubscribeReachability: (() => void) | null = null;
@@ -252,6 +256,7 @@ export function createMobileSyncEngine(options: MobileSyncEngineOptions): Mobile
   }
 
   function stopHealthProbe(): void {
+    healthProbeSeq += 1;
     if (healthProbeTimer !== null) {
       clock.clearTimeout(healthProbeTimer);
       healthProbeTimer = null;
@@ -287,12 +292,16 @@ export function createMobileSyncEngine(options: MobileSyncEngineOptions): Mobile
       if (!needsForegroundHealthProbe() || !healthProbe) {
         return;
       }
+      const runSeq = ++healthProbeSeq;
       const controller = new AbortController();
       healthProbeController = controller;
       healthProbeRunning = true;
       void Promise.resolve(healthProbe.probe(controller.signal))
         .catch(() => undefined)
         .finally(() => {
+          if (runSeq !== healthProbeSeq) {
+            return;
+          }
           if (healthProbeController === controller) {
             healthProbeController = null;
           }
@@ -433,6 +442,7 @@ export function createMobileSyncEngine(options: MobileSyncEngineOptions): Mobile
             queryClient,
             authSession,
             fetchImpl,
+            scheduler,
             protocolRevision,
             pillars,
             pageLimit,
@@ -544,6 +554,7 @@ export function createMobileSyncEngine(options: MobileSyncEngineOptions): Mobile
       queryClient,
       authSession,
       fetchImpl,
+      scheduler,
       protocolRevision,
       pillars,
       pageLimit,

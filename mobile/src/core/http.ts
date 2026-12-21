@@ -28,18 +28,39 @@ export type HttpRequestPriority = 'critical' | 'foreground' | 'background';
 export const DEFAULT_MAX_CONCURRENT_REQUESTS_PER_HOST = 4;
 
 /**
+ * Per-host slots reserved exclusively for `critical` requests (health probes
+ * and delta sync catch-up) when `maxConcurrentPerHost >= 2`. Keeping 1 slot
+ * dedicated to `critical` ensures health probes run immediately even if all
+ * non-critical foreground slots are saturated by slow endpoints.
+ */
+export const DEFAULT_RESERVED_CRITICAL_SLOTS_PER_HOST = 1;
+
+/**
  * Maximum simultaneous `background`-priority requests per host (eager startup
  * hydrators, Contacts prefetch, Notes offline text hydration, Notes subfolder
- * BFS). Keeping this at 1 leaves 3 of the 4 short-request slots immediately
- * open for active foreground screens and `critical` health probes.
+ * BFS). With 4 short-request slots (1 reserved for `critical`, 3 shared by
+ * `foreground` + `background`), capping background to 2 aligns with hydrator
+ * concurrency=2 while always leaving at least 1 immediate slot for active
+ * foreground screen fetches plus 1 immediate slot for `critical` health probes.
  */
-export const DEFAULT_MAX_BACKGROUND_CONCURRENT_PER_HOST = 1;
+export const DEFAULT_MAX_BACKGROUND_CONCURRENT_PER_HOST = 2;
+
+/**
+ * Safety fallback (ms) to release a held per-host slot if a caller receives a
+ * `Response` with a body and abandons it without ever reading or cancelling it.
+ */
+export const DEFAULT_UNREAD_BODY_RELEASE_MS = 5_000;
 
 export interface HostHttpSchedulerOptions {
   /** Maximum concurrent non-streaming requests per host (default 4). */
   readonly maxConcurrentPerHost?: number;
-  /** Maximum concurrent `background`-priority requests per host (default 1). */
+  /** Maximum concurrent `background`-priority requests per host (default 2). */
   readonly maxBackgroundConcurrentPerHost?: number;
+  /**
+   * Slots reserved exclusively for `critical` requests when
+   * `maxConcurrentPerHost >= 2` (default 1).
+   */
+  readonly reservedCriticalSlotsPerHost?: number;
 }
 
 export interface HostScheduleOptions {
@@ -54,6 +75,12 @@ export interface HostScheduleMeta {
   readonly activeOnHost: number;
 }
 
+export interface HostSlotLease {
+  readonly meta: HostScheduleMeta;
+  /** Idempotent slot release callback. */
+  release(): void;
+}
+
 export interface HostHttpStats {
   readonly active: number;
   readonly activeBackground: number;
@@ -63,6 +90,8 @@ export interface HostHttpStats {
 export interface HostHttpScheduler {
   readonly maxConcurrentPerHost: number;
   readonly maxBackgroundConcurrentPerHost: number;
+  readonly reservedCriticalSlotsPerHost: number;
+  acquire(url: string, options?: HostScheduleOptions): Promise<HostSlotLease>;
   schedule<T>(
     url: string,
     task: (meta: HostScheduleMeta) => Promise<T>,
@@ -75,6 +104,8 @@ export interface CreatePrioritizedHostFetchOptions {
   readonly scheduler: HostHttpScheduler;
   readonly baseFetch: typeof fetch;
   readonly defaultPriority?: HttpRequestPriority;
+  /** Safety fallback (ms) to release an abandoned unread Response body (default 5000ms). */
+  readonly unreadBodyReleaseMs?: number;
 }
 
 const PRIORITY_RANK: Readonly<Record<HttpRequestPriority, number>> = {
@@ -134,6 +165,7 @@ interface QueuedHostTask {
 
 interface HostBucket {
   active: number;
+  activeNonCritical: number;
   activeBackground: number;
   readonly queue: QueuedHostTask[];
 }
@@ -152,13 +184,26 @@ export function createHostHttpScheduler(
     1,
     Math.floor(options.maxConcurrentPerHost ?? DEFAULT_MAX_CONCURRENT_REQUESTS_PER_HOST),
   );
+  const rawReservedCritical =
+    options.reservedCriticalSlotsPerHost ??
+    (maxConcurrentPerHost >= 2 ? DEFAULT_RESERVED_CRITICAL_SLOTS_PER_HOST : 0);
+  const reservedCriticalSlotsPerHost = Math.max(
+    0,
+    Math.min(maxConcurrentPerHost - 1, Math.floor(rawReservedCritical)),
+  );
+  const maxNonCriticalConcurrentPerHost = Math.max(
+    1,
+    maxConcurrentPerHost - reservedCriticalSlotsPerHost,
+  );
+  const defaultBackgroundCap = Math.min(
+    DEFAULT_MAX_BACKGROUND_CONCURRENT_PER_HOST,
+    Math.max(1, maxNonCriticalConcurrentPerHost - 1),
+  );
   const maxBackgroundConcurrentPerHost = Math.max(
     1,
     Math.min(
-      maxConcurrentPerHost,
-      Math.floor(
-        options.maxBackgroundConcurrentPerHost ?? DEFAULT_MAX_BACKGROUND_CONCURRENT_PER_HOST,
-      ),
+      maxNonCriticalConcurrentPerHost,
+      Math.floor(options.maxBackgroundConcurrentPerHost ?? defaultBackgroundCap),
     ),
   );
 
@@ -168,7 +213,7 @@ export function createHostHttpScheduler(
   function getOrCreateBucket(host: string): HostBucket {
     let bucket = buckets.get(host);
     if (!bucket) {
-      bucket = { active: 0, activeBackground: 0, queue: [] };
+      bucket = { active: 0, activeNonCritical: 0, activeBackground: 0, queue: [] };
       buckets.set(host, bucket);
     }
     return bucket;
@@ -184,10 +229,23 @@ export function createHostHttpScheduler(
     if (bucket.active >= maxConcurrentPerHost) {
       return false;
     }
+    if (priority !== 'critical' && bucket.activeNonCritical >= maxNonCriticalConcurrentPerHost) {
+      return false;
+    }
     if (priority === 'background' && bucket.activeBackground >= maxBackgroundConcurrentPerHost) {
       return false;
     }
     return true;
+  }
+
+  function markSlotAcquired(bucket: HostBucket, priority: HttpRequestPriority): void {
+    bucket.active += 1;
+    if (priority !== 'critical') {
+      bucket.activeNonCritical += 1;
+    }
+    if (priority === 'background') {
+      bucket.activeBackground += 1;
+    }
   }
 
   function dequeueNextEligible(bucket: HostBucket): QueuedHostTask | null {
@@ -228,20 +286,56 @@ export function createHostHttpScheduler(
         next.reject(createAbortError());
         continue;
       }
-      bucket.active += 1;
-      if (next.priority === 'background') {
-        bucket.activeBackground += 1;
-      }
+      markSlotAcquired(bucket, next.priority);
       next.grant();
     }
     maybePruneBucket(host, bucket);
   }
 
-  function acquireSlot(
+  function releaseSlot(host: string, priority: HttpRequestPriority): void {
+    const bucket = buckets.get(host);
+    if (!bucket) {
+      return;
+    }
+    bucket.active = Math.max(0, bucket.active - 1);
+    if (priority !== 'critical') {
+      bucket.activeNonCritical = Math.max(0, bucket.activeNonCritical - 1);
+    }
+    if (priority === 'background') {
+      bucket.activeBackground = Math.max(0, bucket.activeBackground - 1);
+    }
+    drainBucket(host, bucket);
+  }
+
+  function createLease(
     host: string,
     priority: HttpRequestPriority,
-    signal: AbortSignal | null | undefined,
-  ): Promise<{ readonly waitedInQueue: boolean; readonly activeOnHost: number }> {
+    waitedInQueue: boolean,
+    activeOnHost: number,
+  ): HostSlotLease {
+    let released = false;
+    return {
+      meta: {
+        host,
+        priority,
+        waitedInQueue,
+        activeOnHost,
+      },
+      release() {
+        if (released) {
+          return;
+        }
+        released = true;
+        releaseSlot(host, priority);
+      },
+    };
+  }
+
+  function acquire(url: string, scheduleOptions?: HostScheduleOptions): Promise<HostSlotLease> {
+    const host = resolveHttpHostKey(url);
+    const priority = scheduleOptions?.priority ?? 'foreground';
+    const signal = scheduleOptions?.signal;
+
     if (signal?.aborted) {
       return Promise.reject(createAbortError());
     }
@@ -252,27 +346,18 @@ export function createHostHttpScheduler(
     );
 
     if (!hasHigherPriorityWaiting && canRunPriority(bucket, priority)) {
-      bucket.active += 1;
-      if (priority === 'background') {
-        bucket.activeBackground += 1;
-      }
-      return Promise.resolve({
-        waitedInQueue: false,
-        activeOnHost: bucket.active,
-      });
+      markSlotAcquired(bucket, priority);
+      return Promise.resolve(createLease(host, priority, false, bucket.active));
     }
 
-    return new Promise((resolve, reject) => {
+    return new Promise<HostSlotLease>((resolve, reject) => {
       const entry: QueuedHostTask = {
         priority,
         seq: nextSeq++,
         signal,
         onAbort: null,
         grant: () => {
-          resolve({
-            waitedInQueue: true,
-            activeOnHost: bucket.active,
-          });
+          resolve(createLease(host, priority, true, bucket.active));
         },
         reject,
       };
@@ -294,41 +379,22 @@ export function createHostHttpScheduler(
     });
   }
 
-  function releaseSlot(host: string, priority: HttpRequestPriority): void {
-    const bucket = buckets.get(host);
-    if (!bucket) {
-      return;
-    }
-    bucket.active = Math.max(0, bucket.active - 1);
-    if (priority === 'background') {
-      bucket.activeBackground = Math.max(0, bucket.activeBackground - 1);
-    }
-    drainBucket(host, bucket);
-  }
-
   return {
     maxConcurrentPerHost,
     maxBackgroundConcurrentPerHost,
+    reservedCriticalSlotsPerHost,
+    acquire,
 
     async schedule<T>(
       url: string,
       task: (meta: HostScheduleMeta) => Promise<T>,
       scheduleOptions?: HostScheduleOptions,
     ): Promise<T> {
-      const host = resolveHttpHostKey(url);
-      const priority = scheduleOptions?.priority ?? 'foreground';
-      const signal = scheduleOptions?.signal;
-
-      const acquired = await acquireSlot(host, priority, signal);
+      const lease = await acquire(url, scheduleOptions);
       try {
-        return await task({
-          host,
-          priority,
-          waitedInQueue: acquired.waitedInQueue,
-          activeOnHost: acquired.activeOnHost,
-        });
+        return await task(lease.meta);
       } finally {
-        releaseSlot(host, priority);
+        lease.release();
       }
     },
 
@@ -354,6 +420,16 @@ function getRequestUrl(input: RequestInfo | URL): string {
     return input.toString();
   }
   return input.url;
+}
+
+function getRequestMethod(input: RequestInfo | URL, init?: RequestInit): string {
+  if (init?.method) {
+    return init.method.toUpperCase();
+  }
+  if (typeof input !== 'string' && !(input instanceof URL) && input.method) {
+    return input.method.toUpperCase();
+  }
+  return 'GET';
 }
 
 function getRequestHeaders(input: RequestInfo | URL, init?: RequestInit): Headers {
@@ -406,17 +482,187 @@ export function extractAndStripPriorityHeader(
   };
 }
 
+const RESPONSE_BODY_CONSUMERS = new Set<string | symbol>([
+  'json',
+  'text',
+  'arrayBuffer',
+  'blob',
+  'bytes',
+  'formData',
+]);
+
+interface ExpoNativeFinalizableResponse {
+  addListener?: (eventName: string, listener: () => void) => { remove?: () => void } | void;
+}
+
+function wrapReadableBodyForLease(
+  body: ReadableStream<Uint8Array>,
+  releaseOnce: () => void,
+): ReadableStream<Uint8Array> {
+  return new Proxy(body, {
+    get(target, prop) {
+      if (prop === 'cancel') {
+        return (...args: Parameters<ReadableStream<Uint8Array>['cancel']>) => {
+          const result = target.cancel(...args);
+          return Promise.resolve(result).finally(releaseOnce);
+        };
+      }
+      if (prop === 'getReader') {
+        return (...args: unknown[]) => {
+          const reader = Reflect.apply(target.getReader, target, args) as ReadableStreamDefaultReader<Uint8Array>;
+          return new Proxy(reader, {
+            get(readerTarget, readerProp) {
+              if (readerProp === 'read') {
+                return () =>
+                  readerTarget.read().then(
+                    (chunk) => {
+                      if (chunk.done) {
+                        releaseOnce();
+                      }
+                      return chunk;
+                    },
+                    (error: unknown) => {
+                      releaseOnce();
+                      throw error;
+                    },
+                  );
+              }
+              if (readerProp === 'cancel') {
+                return (...cancelArgs: Parameters<ReadableStreamDefaultReader<Uint8Array>['cancel']>) =>
+                  readerTarget.cancel(...cancelArgs).finally(releaseOnce);
+              }
+              const value = Reflect.get(readerTarget, readerProp, readerTarget);
+              return typeof value === 'function' ? value.bind(readerTarget) : value;
+            },
+          });
+        };
+      }
+      const value = Reflect.get(target, prop, target);
+      return typeof value === 'function' ? value.bind(target) : value;
+    },
+  });
+}
+
+/**
+ * Holds a `HostSlotLease` until the returned `Response`'s body finishes reading
+ * or is cancelled, matching Android `expo/fetch`'s OkHttp lifecycle where
+ * `NativeResponse` keeps the socket/body pump open until `response.close()`
+ * completes. Bodyless responses (`HEAD`, `204`/`205`/`304`, `body === null`)
+ * release immediately; an `.unref?.()`-ed fallback timer guarantees an abandoned
+ * unread response never leaks a slot permanently.
+ */
+export function attachResponseSlotLease(
+  response: Response,
+  lease: HostSlotLease,
+  options?: {
+    readonly method?: string;
+    readonly unreadBodyReleaseMs?: number;
+  },
+): Response {
+  const method = (options?.method ?? 'GET').toUpperCase();
+  if (
+    method === 'HEAD' ||
+    response.status === 204 ||
+    response.status === 205 ||
+    response.status === 304 ||
+    response.body === null ||
+    response.bodyUsed
+  ) {
+    lease.release();
+    return response;
+  }
+
+  let released = false;
+  let fallbackTimer: ReturnType<typeof setTimeout> | null = null;
+  let expoSub: { remove?: () => void } | null = null;
+
+  const releaseOnce = () => {
+    if (released) {
+      return;
+    }
+    released = true;
+    if (fallbackTimer !== null) {
+      clearTimeout(fallbackTimer);
+      fallbackTimer = null;
+    }
+    try {
+      expoSub?.remove?.();
+    } catch {
+      // Ignore cleanup errors on finalized native responses.
+    }
+    expoSub = null;
+    lease.release();
+  };
+
+  // On real Android/iOS `expo/fetch`, `FetchResponse` emits `readyForJSFinalization`
+  // right after `NativeResponse.kt` closes the OkHttp response body.
+  const maybeExpo = response as unknown as ExpoNativeFinalizableResponse;
+  if (typeof maybeExpo.addListener === 'function') {
+    try {
+      const sub = maybeExpo.addListener('readyForJSFinalization', releaseOnce);
+      if (sub && typeof sub === 'object') {
+        expoSub = sub;
+      }
+    } catch {
+      // Fall back to JS body consumption / fallback timer.
+    }
+  }
+
+  const fallbackMs = options?.unreadBodyReleaseMs ?? DEFAULT_UNREAD_BODY_RELEASE_MS;
+  if (fallbackMs > 0) {
+    fallbackTimer = setTimeout(releaseOnce, fallbackMs);
+    if (typeof (fallbackTimer as { unref?: () => void }).unref === 'function') {
+      (fallbackTimer as { unref: () => void }).unref();
+    }
+  }
+
+  let cachedWrappedBody: ReadableStream<Uint8Array> | null = null;
+
+  return new Proxy(response, {
+    get(target, prop) {
+      if (prop === 'body') {
+        const rawBody = target.body;
+        if (rawBody === null) {
+          releaseOnce();
+          return null;
+        }
+        if (!cachedWrappedBody) {
+          cachedWrappedBody = wrapReadableBodyForLease(rawBody, releaseOnce);
+        }
+        return cachedWrappedBody;
+      }
+      const value = Reflect.get(target, prop, target);
+      if (typeof value !== 'function') {
+        return value;
+      }
+      if (RESPONSE_BODY_CONSUMERS.has(prop)) {
+        return (...args: unknown[]) =>
+          Promise.resolve()
+            .then(() => Reflect.apply(value, target, args))
+            .finally(releaseOnce);
+      }
+      return value.bind(target);
+    },
+  });
+}
+
 /**
  * Wraps `fetch` with a shared `HostHttpScheduler`, stripping the internal
- * `X-Outpost-Request-Priority` hint before dispatch and bypassing short-request
- * slot capping for persistent `text/event-stream` SSE connections.
+ * `X-Outpost-Request-Priority` hint before dispatch, holding the host slot
+ * until the response body finishes reading/cancelling, and bypassing
+ * short-request slot capping for persistent `text/event-stream` SSE connections.
  */
 export function createPrioritizedHostFetch(
   options: CreatePrioritizedHostFetchOptions,
 ): typeof fetch {
-  const { scheduler, baseFetch, defaultPriority = 'foreground' } = options;
+  const {
+    scheduler,
+    baseFetch,
+    defaultPriority = 'foreground',
+    unreadBodyReleaseMs,
+  } = options;
 
-  return (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+  return async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
     const prepared = extractAndStripPriorityHeader(input, init, defaultPriority);
     if (prepared.isSse) {
       return baseFetch(prepared.input, prepared.init);
@@ -426,11 +672,18 @@ export function createPrioritizedHostFetch(
       (typeof prepared.input !== 'string' && !(prepared.input instanceof URL)
         ? prepared.input.signal
         : undefined);
-    return scheduler.schedule(
-      getRequestUrl(prepared.input),
-      () => baseFetch(prepared.input, prepared.init),
-      { priority: prepared.priority, signal },
-    );
+    const method = getRequestMethod(prepared.input, prepared.init);
+    const lease = await scheduler.acquire(getRequestUrl(prepared.input), {
+      priority: prepared.priority,
+      signal,
+    });
+    try {
+      const response = await baseFetch(prepared.input, prepared.init);
+      return attachResponseSlotLease(response, lease, { method, unreadBodyReleaseMs });
+    } catch (error) {
+      lease.release();
+      throw error;
+    }
   };
 }
 

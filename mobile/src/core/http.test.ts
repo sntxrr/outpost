@@ -1,6 +1,7 @@
 import {
   DEFAULT_MAX_BACKGROUND_CONCURRENT_PER_HOST,
   DEFAULT_MAX_CONCURRENT_REQUESTS_PER_HOST,
+  DEFAULT_RESERVED_CRITICAL_SLOTS_PER_HOST,
   MOBILE_REQUEST_PRIORITY_HEADER,
   createHostHttpScheduler,
   createPrioritizedHostFetch,
@@ -29,16 +30,17 @@ function okResponse(label: string): Response {
   });
 }
 
-async function flushMicrotasks(turns = 6): Promise<void> {
+async function flushMicrotasks(turns = 8): Promise<void> {
   for (let i = 0; i < turns; i += 1) {
     await Promise.resolve();
   }
 }
 
 describe('HostHttpScheduler & createPrioritizedHostFetch', () => {
-  it('bounds concurrent per-host requests below Android OkHttp default (5) and isolates distinct hosts', async () => {
+  it('bounds concurrent per-host requests below Android OkHttp default (5), reserves 1 critical slot, and isolates distinct hosts', async () => {
     expect(DEFAULT_MAX_CONCURRENT_REQUESTS_PER_HOST).toBe(4);
-    expect(DEFAULT_MAX_BACKGROUND_CONCURRENT_PER_HOST).toBe(1);
+    expect(DEFAULT_RESERVED_CRITICAL_SLOTS_PER_HOST).toBe(1);
+    expect(DEFAULT_MAX_BACKGROUND_CONCURRENT_PER_HOST).toBe(2);
 
     const inFlightByHost = new Map<string, number>();
     const peakByHost = new Map<string, number>();
@@ -61,28 +63,43 @@ describe('HostHttpScheduler & createPrioritizedHostFetch', () => {
     });
 
     const scheduler = createHostHttpScheduler();
-    const fetchFn = createPrioritizedHostFetch({
+    const fgFetch = createPrioritizedHostFetch({
       scheduler,
       baseFetch,
       defaultPriority: 'foreground',
     });
+    const criticalFetch = createPrioritizedHostFetch({
+      scheduler,
+      baseFetch,
+      defaultPriority: 'critical',
+    });
 
-    // Fire 6 foreground requests to host A and 2 to host B simultaneously.
-    const hostAPromises = Array.from({ length: 6 }, (_, i) =>
-      fetchFn(`https://instance-a.example.test/api/v1/notes/${i}`),
+    // Fire 5 foreground requests to host A and 2 to host B simultaneously.
+    const hostAPromises = Array.from({ length: 5 }, (_, i) =>
+      fgFetch(`https://instance-a.example.test/api/v1/notes/${i}`).then((r) => r.json()),
     );
     const hostBPromises = Array.from({ length: 2 }, (_, i) =>
-      fetchFn(`https://instance-b.example.test/api/v1/notes/${i}`),
+      fgFetch(`https://instance-b.example.test/api/v1/notes/${i}`).then((r) => r.json()),
     );
 
     await flushMicrotasks();
 
-    // Host A is capped at 4 concurrent in-flight requests; Host B proceeds independently with 2.
-    expect(inFlightByHost.get('instance-a.example.test')).toBe(4);
+    // Host A foreground caps at 3 (leaving slot 4 exclusively reserved for `critical`);
+    // Host B proceeds independently with 2.
+    expect(inFlightByHost.get('instance-a.example.test')).toBe(3);
     expect(inFlightByHost.get('instance-b.example.test')).toBe(2);
+    expect(gates).toHaveLength(5);
+
+    // Even while all 3 non-critical foreground slots on Host A are saturated,
+    // a `critical` health probe acquires the 4th reserved slot IMMEDIATELY!
+    const healthPromise = criticalFetch('https://instance-a.example.test/api/v1/meta').then((r) =>
+      r.json(),
+    );
+    await flushMicrotasks();
+    expect(inFlightByHost.get('instance-a.example.test')).toBe(4);
     expect(gates).toHaveLength(6);
 
-    // Resolve the first 6 gates; the 2 queued Host A requests should then run.
+    // Resolve all 6 active gates; consuming `.json()` releases their slots and drains the 2 queued fg requests.
     for (let i = 0; i < 6; i += 1) {
       gates[i]!.resolve(okResponse(`first-${i}`));
     }
@@ -93,7 +110,7 @@ describe('HostHttpScheduler & createPrioritizedHostFetch', () => {
     gates[6]!.resolve(okResponse('queued-6'));
     gates[7]!.resolve(okResponse('queued-7'));
 
-    await Promise.all([...hostAPromises, ...hostBPromises]);
+    await Promise.all([...hostAPromises, ...hostBPromises, healthPromise]);
     expect(peakByHost.get('instance-a.example.test')).toBe(4);
     expect(peakByHost.get('instance-b.example.test')).toBe(2);
   });
@@ -113,7 +130,8 @@ describe('HostHttpScheduler & createPrioritizedHostFetch', () => {
 
     const scheduler = createHostHttpScheduler({
       maxConcurrentPerHost: 4,
-      maxBackgroundConcurrentPerHost: 1,
+      maxBackgroundConcurrentPerHost: 2,
+      reservedCriticalSlotsPerHost: 1,
     });
     const bgFetch = createPrioritizedHostFetch({
       scheduler,
@@ -133,43 +151,33 @@ describe('HostHttpScheduler & createPrioritizedHostFetch', () => {
 
     // Launch a burst of 4 background hydration requests.
     const bgPromises = [1, 2, 3, 4].map((n) =>
-      bgFetch(`https://outpost.example.test/api/v1/contacts/c_${n}`),
+      bgFetch(`https://outpost.example.test/api/v1/contacts/c_${n}`).then((r) => r.json()),
     );
     await flushMicrotasks();
 
-    // Only 1 background request may occupy the host at once; 3 slots stay reserved.
-    expect(started).toEqual(['/api/v1/contacts/c_1']);
+    // Only 2 background requests may occupy the host at once; 1 foreground + 1 critical slot stay open.
+    expect(started).toEqual(['/api/v1/contacts/c_1', '/api/v1/contacts/c_2']);
 
-    // Now foreground screen requests and a health probe arrive while bg #1 is still in flight.
-    const fg1 = fgFetch('https://outpost.example.test/api/v1/notes');
-    const fg2 = fgFetch('https://outpost.example.test/api/v1/drive/items');
-    const health = criticalFetch('https://outpost.example.test/api/v1/meta');
+    // Now a foreground screen request and a critical health probe arrive while bg #1-#2 are in flight.
+    const fg1 = fgFetch('https://outpost.example.test/api/v1/notes').then((r) => r.json());
+    const health = criticalFetch('https://outpost.example.test/api/v1/meta').then((r) => r.json());
     await flushMicrotasks();
 
-    // All three start IMMEDIATELY without waiting for bg #1 or queued bg #2-#4.
+    // Both start IMMEDIATELY without waiting for bg #1-#2 or queued bg #3-#4.
     expect(started).toEqual([
       '/api/v1/contacts/c_1',
+      '/api/v1/contacts/c_2',
       '/api/v1/notes',
-      '/api/v1/drive/items',
       '/api/v1/meta',
     ]);
 
-    for (const [key, gate] of gates) {
-      gate.resolve(okResponse(key));
-    }
-    await flushMicrotasks();
-
-    // Remaining background requests drain one at a time.
-    while (gates.size < 7) {
+    for (let round = 0; round < 6; round += 1) {
       for (const [key, gate] of gates) {
         gate.resolve(okResponse(key));
       }
       await flushMicrotasks();
     }
-    for (const [key, gate] of gates) {
-      gate.resolve(okResponse(key));
-    }
-    await Promise.all([...bgPromises, fg1, fg2, health]);
+    await Promise.all([...bgPromises, fg1, health]);
   });
 
   it('dequeues critical health probes ahead of foreground fetches ahead of background traffic when all host slots are full', async () => {
@@ -188,6 +196,7 @@ describe('HostHttpScheduler & createPrioritizedHostFetch', () => {
     const scheduler = createHostHttpScheduler({
       maxConcurrentPerHost: 2,
       maxBackgroundConcurrentPerHost: 1,
+      reservedCriticalSlotsPerHost: 0,
     });
     const fetchFn = createPrioritizedHostFetch({
       scheduler,
@@ -196,19 +205,19 @@ describe('HostHttpScheduler & createPrioritizedHostFetch', () => {
     });
 
     // Saturate both slots with in-flight foreground requests.
-    const p1 = fetchFn('https://outpost.example.test/api/v1/slot-1');
-    const p2 = fetchFn('https://outpost.example.test/api/v1/slot-2');
+    const p1 = fetchFn('https://outpost.example.test/api/v1/slot-1').then((r) => r.json());
+    const p2 = fetchFn('https://outpost.example.test/api/v1/slot-2').then((r) => r.json());
     await flushMicrotasks();
     expect(started).toEqual(['/api/v1/slot-1', '/api/v1/slot-2']);
 
     // Queue background first, then foreground, then critical health probe.
     const pBg = fetchFn('https://outpost.example.test/api/v1/bg-hydrate', {
       headers: { [MOBILE_REQUEST_PRIORITY_HEADER]: 'background' },
-    });
-    const pFg = fetchFn('https://outpost.example.test/api/v1/fg-screen');
+    }).then((r) => r.json());
+    const pFg = fetchFn('https://outpost.example.test/api/v1/fg-screen').then((r) => r.json());
     const pCrit = fetchFn('https://outpost.example.test/api/v1/meta', {
       headers: { [MOBILE_REQUEST_PRIORITY_HEADER]: 'critical' },
-    });
+    }).then((r) => r.json());
     await flushMicrotasks();
     expect(started).toHaveLength(2);
 
@@ -243,6 +252,60 @@ describe('HostHttpScheduler & createPrioritizedHostFetch', () => {
     await Promise.all([p1, p2, pBg, pFg, pCrit]);
   });
 
+  it('holds the per-host slot until the response body finishes reading or cancels, while releasing bodyless responses immediately', async () => {
+    const started: string[] = [];
+    let bodyController!: ReadableStreamDefaultController<Uint8Array>;
+
+    const baseFetch: typeof fetch = jest.fn(async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const pathname = new URL(url).pathname;
+      started.push(pathname);
+      if (pathname === '/api/v1/streaming-body') {
+        const stream = new ReadableStream<Uint8Array>({
+          start(ctrl) {
+            bodyController = ctrl;
+          },
+        });
+        return new Response(stream, {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (pathname === '/api/v1/no-content') {
+        return new Response(null, { status: 204 });
+      }
+      return okResponse(pathname);
+    });
+
+    const scheduler = createHostHttpScheduler({ maxConcurrentPerHost: 1 });
+    const fetchFn = createPrioritizedHostFetch({
+      scheduler,
+      baseFetch,
+      unreadBodyReleaseMs: 0,
+    });
+
+    // 1. Headers resolve for streaming-body, but the body is still open -> slot stays HELD!
+    const res1 = await fetchFn('https://outpost.example.test/api/v1/streaming-body');
+    const p2 = fetchFn('https://outpost.example.test/api/v1/after-body').then((r) => r.json());
+    await flushMicrotasks();
+    expect(started).toEqual(['/api/v1/streaming-body']);
+    expect(scheduler.getHostStats('https://outpost.example.test').active).toBe(1);
+
+    // Finish streaming the body and consume `.json()` -> slot releases and queued request starts!
+    const textPromise = res1.text();
+    bodyController.enqueue(new TextEncoder().encode('{"ok":true}'));
+    bodyController.close();
+    await expect(textPromise).resolves.toBe('{"ok":true}');
+    await expect(p2).resolves.toEqual({ label: '/api/v1/after-body' });
+    expect(started).toEqual(['/api/v1/streaming-body', '/api/v1/after-body']);
+    expect(scheduler.getHostStats('https://outpost.example.test').active).toBe(0);
+
+    // 2. Bodyless 204 response releases its slot immediately without needing `.text()`.
+    const res204 = await fetchFn('https://outpost.example.test/api/v1/no-content');
+    expect(res204.status).toBe(204);
+    expect(scheduler.getHostStats('https://outpost.example.test').active).toBe(0);
+  });
+
   it('strips internal priority header before dispatching and bypasses short-request slots for SSE streams', async () => {
     const seenHeaders: Headers[] = [];
     const gates: Deferred<Response>[] = [];
@@ -264,7 +327,7 @@ describe('HostHttpScheduler & createPrioritizedHostFetch', () => {
         Authorization: 'Bearer tok',
         [MOBILE_REQUEST_PRIORITY_HEADER]: 'foreground',
       },
-    });
+    }).then((r) => r.json());
     await flushMicrotasks();
     expect(gates).toHaveLength(1);
     expect(seenHeaders[0]!.has(MOBILE_REQUEST_PRIORITY_HEADER)).toBe(false);
@@ -273,7 +336,7 @@ describe('HostHttpScheduler & createPrioritizedHostFetch', () => {
     // SSE stream bypasses short-request slot capping (OkHttp's 5th slot is reserved for SSE).
     const sse = fetchFn('https://outpost.example.test/api/v1/events', {
       headers: { Accept: 'text/event-stream' },
-    });
+    }).then((r) => r.json());
     await flushMicrotasks();
     expect(gates).toHaveLength(2);
 
@@ -295,7 +358,7 @@ describe('HostHttpScheduler & createPrioritizedHostFetch', () => {
     const scheduler = createHostHttpScheduler({ maxConcurrentPerHost: 1 });
     const fetchFn = createPrioritizedHostFetch({ scheduler, baseFetch });
 
-    const active = fetchFn('https://outpost.example.test/api/v1/active');
+    const active = fetchFn('https://outpost.example.test/api/v1/active').then((r) => r.json());
     await flushMicrotasks();
 
     const controller = new AbortController();

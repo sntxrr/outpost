@@ -8,6 +8,8 @@ import {
   isAbortError,
   normalizeInstanceUrl,
   parseAppTooOld,
+  type HostHttpScheduler,
+  type HostSlotLease,
 } from '../core/http';
 import type { CacheStore } from '../storage/cache-db';
 import {
@@ -36,6 +38,12 @@ export interface RunDeltaCatchUpOptions {
   readonly queryClient: QueryClient;
   readonly authSession: SyncAuthSession;
   readonly fetchImpl?: typeof fetch;
+  /**
+   * Optional shared per-host HTTP scheduler. When provided, catch-up acquires a
+   * `critical` slot BEFORE arming `requestTimeoutMs` and holds it until the
+   * JSON page body finishes reading.
+   */
+  readonly scheduler?: HostHttpScheduler;
   readonly protocolRevision?: number;
   readonly pillars?: readonly string[];
   readonly pageLimit?: number;
@@ -197,6 +205,7 @@ export async function runDeltaCatchUp(
 
   const baseUrl = normalizeInstanceUrl(options.instanceUrl);
   const fetchImpl = options.fetchImpl ?? globalThis.fetch;
+  const scheduler = options.scheduler;
   const protocolRevision = options.protocolRevision ?? DEFAULT_MOBILE_PROTOCOL_REVISION;
   const pageLimit = clampPageLimit(options.pageLimit);
   const maxPages = Math.max(1, Math.floor(options.maxPages ?? DEFAULT_CATCH_UP_MAX_PAGES));
@@ -281,48 +290,77 @@ export async function runDeltaCatchUp(
 
     let refreshedThisPage = false;
     let response: Response;
+    let activeLease: HostSlotLease | null = null;
 
-    for (;;) {
-      const url = buildSyncChangesUrl(baseUrl, currentCursor, pageLimit, options.pillars);
-      const reqController = new AbortController();
-      let timedOut = false;
-      const onOuterAbort = () => reqController.abort();
-      if (signal?.aborted) {
-        reqController.abort();
-      } else {
-        signal?.addEventListener('abort', onOuterAbort, { once: true });
-      }
-      const timeoutHandle =
-        requestTimeoutMs > 0 && !reqController.signal.aborted
-          ? clock.setTimeout(() => {
-              timedOut = true;
-              reqController.abort();
-            }, requestTimeoutMs)
-          : null;
+    const releaseActiveLease = () => {
+      activeLease?.release();
+      activeLease = null;
+    };
 
-      try {
-        response = await fetchImpl(url, {
-          method: 'GET',
-          headers: {
-            Accept: 'application/json',
-            Authorization: `Bearer ${activeToken}`,
-            [MOBILE_PROTOCOL_HEADER]: String(protocolRevision),
-          },
-          signal: reqController.signal,
-          cache: 'no-store',
-        });
-      } catch (error) {
-        if (signal?.aborted || (!timedOut && isAbortError(error))) {
-          return { status: 'aborted' };
+    try {
+      for (;;) {
+        const url = buildSyncChangesUrl(baseUrl, currentCursor, pageLimit, options.pillars);
+        releaseActiveLease();
+        if (scheduler) {
+          try {
+            activeLease = await scheduler.acquire(url, { priority: 'critical', signal });
+          } catch (error) {
+            if (signal?.aborted || isAbortError(error)) {
+              return { status: 'aborted' };
+            }
+            throw error;
+          }
         }
-        const effectiveError = timedOut
-          ? new Error('Sync catch-up request timed out')
-          : error;
-        if (timedOut) {
-          if (reachability?.getOsNetworkConnected() === false) {
-            reachability.recordFailure('network_offline');
-          } else if (options.onTimeoutProbe) {
-            void Promise.resolve(options.onTimeoutProbe()).catch(() => undefined);
+
+        const reqController = new AbortController();
+        let timedOut = false;
+        const onOuterAbort = () => reqController.abort();
+        if (signal?.aborted) {
+          reqController.abort();
+        } else {
+          signal?.addEventListener('abort', onOuterAbort, { once: true });
+        }
+        const timeoutHandle =
+          requestTimeoutMs > 0 && !reqController.signal.aborted
+            ? clock.setTimeout(() => {
+                timedOut = true;
+                reqController.abort();
+              }, requestTimeoutMs)
+            : null;
+
+        try {
+          response = await fetchImpl(url, {
+            method: 'GET',
+            headers: {
+              Accept: 'application/json',
+              Authorization: `Bearer ${activeToken}`,
+              [MOBILE_PROTOCOL_HEADER]: String(protocolRevision),
+            },
+            signal: reqController.signal,
+            cache: 'no-store',
+          });
+        } catch (error) {
+          releaseActiveLease();
+          if (signal?.aborted || (!timedOut && isAbortError(error))) {
+            return { status: 'aborted' };
+          }
+          const effectiveError = timedOut
+            ? new Error('Sync catch-up request timed out')
+            : error;
+          if (timedOut) {
+            if (reachability?.getOsNetworkConnected() === false) {
+              reachability.recordFailure('network_offline');
+            } else if (options.onTimeoutProbe) {
+              void Promise.resolve(options.onTimeoutProbe()).catch(() => undefined);
+            } else {
+              const reason = classifyReachabilityFailure({
+                error: effectiveError,
+                osNetworkConnected: reachability?.getOsNetworkConnected(),
+              });
+              if (reason) {
+                reachability?.recordFailure(reason);
+              }
+            }
           } else {
             const reason = classifyReachabilityFailure({
               error: effectiveError,
@@ -332,197 +370,198 @@ export async function runDeltaCatchUp(
               reachability?.recordFailure(reason);
             }
           }
-        } else {
-          const reason = classifyReachabilityFailure({
-            error: effectiveError,
-            osNetworkConnected: reachability?.getOsNetworkConnected(),
-          });
-          if (reason) {
-            reachability?.recordFailure(reason);
-          }
-        }
-        return {
-          status: 'error',
-          retryable: true,
-          error: effectiveError,
-        };
-      } finally {
-        if (timeoutHandle !== null) {
-          clock.clearTimeout(timeoutHandle);
-        }
-        signal?.removeEventListener('abort', onOuterAbort);
-      }
-
-      if (signal?.aborted) {
-        return { status: 'aborted' };
-      }
-
-      // Any non-5xx HTTP response proves the Instance answered over TLS.
-      const httpFailureReason = classifyReachabilityFailure({ status: response.status });
-      if (httpFailureReason) {
-        reachability?.recordFailure(httpFailureReason);
-        return {
-          status: 'error',
-          retryable: true,
-          statusCode: response.status,
-          error: new Error(`Sync catch-up failed with HTTP ${response.status}`),
-        };
-      }
-      reachability?.recordSuccess(nowIso());
-
-      if (response.status === 426) {
-        const body = await readJsonSafe(response);
-        const problem = parseProblemDetails(body);
-        const details = parseAppTooOld(problem);
-        onAppTooOld?.(details);
-        return {
-          status: 'app_too_old',
-          ...details,
-        };
-      }
-
-      if (response.status === 401) {
-        if (refreshedThisPage) {
           return {
             status: 'error',
             retryable: true,
-            statusCode: 401,
-            error: new Error('Sync catch-up remained unauthorized after access token refresh'),
+            error: effectiveError,
           };
+        } finally {
+          if (timeoutHandle !== null) {
+            clock.clearTimeout(timeoutHandle);
+          }
+          signal?.removeEventListener('abort', onOuterAbort);
         }
-        refreshedThisPage = true;
-        const staleToken = activeToken;
-        const refreshed = await authSession.refreshSession({
-          force: true,
-          staleAccessToken: staleToken,
-        });
+
         if (signal?.aborted) {
+          void response.body?.cancel().catch(() => undefined);
           return { status: 'aborted' };
         }
-        switch (refreshed.status) {
-          case 'ok':
-            activeToken = refreshed.accessToken;
-            continue;
-          case 'app_too_old': {
-            const details: AppTooOldDetails = {
-              ...(refreshed.minMobileProtocolRevision !== undefined
-                ? { minMobileProtocolRevision: refreshed.minMobileProtocolRevision }
-                : {}),
-              ...(refreshed.serverVersion !== undefined
-                ? { serverVersion: refreshed.serverVersion }
-                : {}),
-            };
-            onAppTooOld?.(details);
-            return {
-              status: 'app_too_old',
-              ...details,
-            };
-          }
-          case 'terminal_rejected': {
-            const event = buildTerminalWipeEvent(refreshed.reason, baseUrl, authSession);
-            await onTerminalAuthRejection?.(event);
-            return {
-              status: 'terminal_rejected',
-              reason: refreshed.reason,
-              error: refreshed.error,
-            };
-          }
-          case 'transient_error':
+
+        // Any non-5xx HTTP response proves the Instance answered over TLS.
+        const httpFailureReason = classifyReachabilityFailure({ status: response.status });
+        if (httpFailureReason) {
+          void response.body?.cancel().catch(() => undefined);
+          reachability?.recordFailure(httpFailureReason);
+          return {
+            status: 'error',
+            retryable: true,
+            statusCode: response.status,
+            error: new Error(`Sync catch-up failed with HTTP ${response.status}`),
+          };
+        }
+        reachability?.recordSuccess(nowIso());
+
+        if (response.status === 426) {
+          const body = await readJsonSafe(response);
+          const problem = parseProblemDetails(body);
+          const details = parseAppTooOld(problem);
+          onAppTooOld?.(details);
+          return {
+            status: 'app_too_old',
+            ...details,
+          };
+        }
+
+        if (response.status === 401) {
+          void response.body?.cancel().catch(() => undefined);
+          releaseActiveLease();
+          if (refreshedThisPage) {
             return {
               status: 'error',
               retryable: true,
               statusCode: 401,
-              error: refreshed.error,
+              error: new Error('Sync catch-up remained unauthorized after access token refresh'),
             };
+          }
+          refreshedThisPage = true;
+          const staleToken = activeToken;
+          const refreshed = await authSession.refreshSession({
+            force: true,
+            staleAccessToken: staleToken,
+          });
+          if (signal?.aborted) {
+            return { status: 'aborted' };
+          }
+          switch (refreshed.status) {
+            case 'ok':
+              activeToken = refreshed.accessToken;
+              continue;
+            case 'app_too_old': {
+              const details: AppTooOldDetails = {
+                ...(refreshed.minMobileProtocolRevision !== undefined
+                  ? { minMobileProtocolRevision: refreshed.minMobileProtocolRevision }
+                  : {}),
+                ...(refreshed.serverVersion !== undefined
+                  ? { serverVersion: refreshed.serverVersion }
+                  : {}),
+              };
+              onAppTooOld?.(details);
+              return {
+                status: 'app_too_old',
+                ...details,
+              };
+            }
+            case 'terminal_rejected': {
+              const event = buildTerminalWipeEvent(refreshed.reason, baseUrl, authSession);
+              await onTerminalAuthRejection?.(event);
+              return {
+                status: 'terminal_rejected',
+                reason: refreshed.reason,
+                error: refreshed.error,
+              };
+            }
+            case 'transient_error':
+              return {
+                status: 'error',
+                retryable: true,
+                statusCode: 401,
+                error: refreshed.error,
+              };
+          }
+        }
+
+        break;
+      }
+
+      if (response.status === 410) {
+        const body = await readJsonSafe(response);
+        releaseActiveLease();
+        const problem = parseProblemDetails(body);
+        const prunedBeforeSeq = parseNonNegativeSeq(problem?.pruned_before_seq);
+        const latestSeq = parseNonNegativeSeq(problem?.latest_seq);
+        return rebuildCacheOnly('cursor_expired', { prunedBeforeSeq, latestSeq });
+      }
+
+      if (!response.ok) {
+        const body = await readJsonSafe(response);
+        releaseActiveLease();
+        const problem = parseProblemDetails(body);
+        if (problem?.code === 'app_too_old') {
+          const details = parseAppTooOld(problem);
+          onAppTooOld?.(details);
+          return {
+            status: 'app_too_old',
+            ...details,
+          };
+        }
+        return {
+          status: 'error',
+          retryable: response.status === 408 || response.status === 429,
+          statusCode: response.status,
+          error: new Error(problem?.detail ?? `Sync catch-up failed with HTTP ${response.status}`),
+        };
+      }
+
+      const rawBody = (await readJsonSafe(response)) as RawSyncChangesPayload | undefined;
+      releaseActiveLease();
+      if (!rawBody || typeof rawBody !== 'object') {
+        return {
+          status: 'error',
+          retryable: true,
+          error: new Error('Sync catch-up returned malformed JSON payload'),
+        };
+      }
+
+      const items = Array.isArray(rawBody.items) ? rawBody.items : [];
+      const latestSeq = parseNonNegativeSeq(rawBody.latest_seq);
+      const hasMore = Boolean(rawBody.has_more);
+      pagesFetched += 1;
+
+      let maxItemSeq = currentCursor;
+      for (const item of items) {
+        const itemSeq = parseNonNegativeSeq(item.seq);
+        if (itemSeq !== undefined && itemSeq > maxItemSeq) {
+          maxItemSeq = itemSeq;
+        }
+        allChanges.push(item);
+      }
+
+      if (items.length > 0) {
+        await invalidateQueriesForChanges(queryClient, items, invalidationRegistry, { cacheStore });
+        if (signal?.aborted) {
+          return { status: 'aborted' };
         }
       }
 
-      break;
-    }
-
-    if (response.status === 410) {
-      const body = await readJsonSafe(response);
-      const problem = parseProblemDetails(body);
-      const prunedBeforeSeq = parseNonNegativeSeq(problem?.pruned_before_seq);
-      const latestSeq = parseNonNegativeSeq(problem?.latest_seq);
-      return rebuildCacheOnly('cursor_expired', { prunedBeforeSeq, latestSeq });
-    }
-
-    if (!response.ok) {
-      const body = await readJsonSafe(response);
-      const problem = parseProblemDetails(body);
-      if (problem?.code === 'app_too_old') {
-        const details = parseAppTooOld(problem);
-        onAppTooOld?.(details);
-        return {
-          status: 'app_too_old',
-          ...details,
-        };
+      if (hasMore) {
+        if (pagesFetched >= maxPages) {
+          return rebuildCacheOnly('backlog_too_large', { latestSeq: latestSeq ?? maxItemSeq });
+        }
+        if (maxItemSeq <= currentCursor) {
+          // A page reporting `has_more: true` without advancing the cursor cannot be
+          // paginated safely without dropping intermediate changes; rebuild only cache.db.
+          return rebuildCacheOnly('non_advancing_page', { latestSeq: latestSeq ?? currentCursor });
+        }
+        currentCursor = maxItemSeq;
+        await cacheStore.setSyncCursor(currentCursor, nowIso());
+        continue;
       }
-      return {
-        status: 'error',
-        retryable: response.status === 408 || response.status === 429,
-        statusCode: response.status,
-        error: new Error(problem?.detail ?? `Sync catch-up failed with HTTP ${response.status}`),
-      };
-    }
 
-    const rawBody = (await readJsonSafe(response)) as RawSyncChangesPayload | undefined;
-    if (!rawBody || typeof rawBody !== 'object') {
-      return {
-        status: 'error',
-        retryable: true,
-        error: new Error('Sync catch-up returned malformed JSON payload'),
-      };
-    }
-
-    const items = Array.isArray(rawBody.items) ? rawBody.items : [];
-    const latestSeq = parseNonNegativeSeq(rawBody.latest_seq);
-    const hasMore = Boolean(rawBody.has_more);
-    pagesFetched += 1;
-
-    let maxItemSeq = currentCursor;
-    for (const item of items) {
-      const itemSeq = parseNonNegativeSeq(item.seq);
-      if (itemSeq !== undefined && itemSeq > maxItemSeq) {
-        maxItemSeq = itemSeq;
-      }
-      allChanges.push(item);
-    }
-
-    if (items.length > 0) {
-      await invalidateQueriesForChanges(queryClient, items, invalidationRegistry, { cacheStore });
-      if (signal?.aborted) {
-        return { status: 'aborted' };
-      }
-    }
-
-    if (hasMore) {
-      if (pagesFetched >= maxPages) {
-        return rebuildCacheOnly('backlog_too_large', { latestSeq: latestSeq ?? maxItemSeq });
-      }
-      if (maxItemSeq <= currentCursor) {
-        // A page reporting `has_more: true` without advancing the cursor cannot be
-        // paginated safely without dropping intermediate changes; rebuild only cache.db.
-        return rebuildCacheOnly('non_advancing_page', { latestSeq: latestSeq ?? currentCursor });
-      }
-      currentCursor = maxItemSeq;
+      const finalSeq =
+        latestSeq !== undefined && latestSeq > maxItemSeq ? latestSeq : maxItemSeq;
+      currentCursor = finalSeq;
       await cacheStore.setSyncCursor(currentCursor, nowIso());
-      continue;
+
+      return {
+        status: 'caught_up',
+        previousCursor,
+        cursor: currentCursor.toString(),
+        changesApplied: allChanges.length,
+        pagesFetched,
+        changes: allChanges,
+      };
+    } finally {
+      releaseActiveLease();
     }
-
-    const finalSeq =
-      latestSeq !== undefined && latestSeq > maxItemSeq ? latestSeq : maxItemSeq;
-    currentCursor = finalSeq;
-    await cacheStore.setSyncCursor(currentCursor, nowIso());
-
-    return {
-      status: 'caught_up',
-      previousCursor,
-      cursor: currentCursor.toString(),
-      changesApplied: allChanges.length,
-      pagesFetched,
-      changes: allChanges,
-    };
   }
 }

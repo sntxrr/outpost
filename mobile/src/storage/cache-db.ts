@@ -921,12 +921,6 @@ interface QueuedCacheOperation {
   readonly run: () => Promise<void>;
 }
 
-const LANE_PRIORITY: Readonly<Record<InternalCacheQueueLane, number>> = {
-  normal: 0,
-  lifecycle: 1,
-  background: 2,
-};
-
 class SqliteCacheStore implements CacheStore {
   readonly dbPath: string;
   readonly schemaVersion: number;
@@ -958,19 +952,25 @@ class SqliteCacheStore implements CacheStore {
     if (this.pendingQueue.length === 0) {
       return null;
     }
-    let bestIndex = 0;
-    let bestRank = LANE_PRIORITY[this.pendingQueue[0]!.lane];
-    for (let i = 1; i < this.pendingQueue.length; i += 1) {
-      const rank = LANE_PRIORITY[this.pendingQueue[i]!.lane];
-      if (rank < bestRank) {
-        bestRank = rank;
-        bestIndex = i;
-        if (bestRank === 0) {
-          break;
-        }
+    // Treat `lifecycle` (`rebuild()` / `close()`) as a strict barrier:
+    // - No operation queued AFTER a lifecycle barrier may overtake it.
+    // - `normal` operations queued BEFORE the barrier run ahead of it and ahead of `background`.
+    // - If only `background` operations sit ahead of a barrier, run the barrier immediately
+    //   so sign-out/wipe or cache rebuild is never stalled by bulk FTS5 writes.
+    const firstBarrierIndex = this.pendingQueue.findIndex((op) => op.lane === 'lifecycle');
+    if (firstBarrierIndex === 0) {
+      return this.pendingQueue.shift() ?? null;
+    }
+    const searchLimit = firstBarrierIndex >= 0 ? firstBarrierIndex : this.pendingQueue.length;
+    for (let i = 0; i < searchLimit; i += 1) {
+      if (this.pendingQueue[i]!.lane === 'normal') {
+        return this.pendingQueue.splice(i, 1)[0] ?? null;
       }
     }
-    return this.pendingQueue.splice(bestIndex, 1)[0] ?? null;
+    if (firstBarrierIndex > 0) {
+      return this.pendingQueue.splice(firstBarrierIndex, 1)[0] ?? null;
+    }
+    return this.pendingQueue.shift() ?? null;
   }
 
   private pumpQueue(): void {

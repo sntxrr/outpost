@@ -42,8 +42,11 @@ export type {
 export {
   DEFAULT_MAX_BACKGROUND_CONCURRENT_PER_HOST,
   DEFAULT_MAX_CONCURRENT_REQUESTS_PER_HOST,
+  DEFAULT_RESERVED_CRITICAL_SLOTS_PER_HOST,
+  DEFAULT_UNREAD_BODY_RELEASE_MS,
   MOBILE_PROTOCOL_HEADER,
   MOBILE_REQUEST_PRIORITY_HEADER,
+  attachResponseSlotLease,
   createHostHttpScheduler,
   createPrioritizedHostFetch,
   extractAndStripPriorityHeader,
@@ -59,6 +62,7 @@ export {
   type HostHttpStats,
   type HostScheduleMeta,
   type HostScheduleOptions,
+  type HostSlotLease,
   type HttpRequestPriority,
 } from './http';
 export {

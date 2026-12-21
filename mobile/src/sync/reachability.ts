@@ -10,6 +10,7 @@ import {
   MOBILE_REQUEST_PRIORITY_HEADER,
   isAbortError,
   normalizeInstanceUrl,
+  type HostHttpScheduler,
 } from '../core/http';
 import {
   createSystemSyncClock,
@@ -283,6 +284,12 @@ export interface CreateInstanceHealthProbeOptions {
   readonly instanceUrl: string;
   readonly reachability: InstanceReachabilityTracker;
   readonly fetchImpl?: typeof fetch;
+  /**
+   * Optional shared per-host HTTP scheduler. When provided, the health probe
+   * acquires a `critical` slot BEFORE arming `timeoutMs` so timeouts never tick
+   * while waiting in a JS queue.
+   */
+  readonly scheduler?: HostHttpScheduler;
   readonly protocolRevision?: number;
   readonly timeoutMs?: number;
   readonly clock?: SyncClock;
@@ -302,7 +309,7 @@ export function createInstanceHealthProbe(
   options: CreateInstanceHealthProbeOptions,
 ): InstanceHealthProbe {
   const baseUrl = normalizeInstanceUrl(options.instanceUrl);
-  const { reachability } = options;
+  const { reachability, scheduler } = options;
   const fetchImpl = options.fetchImpl ?? globalThis.fetch;
   const protocolRevision = options.protocolRevision ?? DEFAULT_MOBILE_PROTOCOL_REVISION;
   const timeoutMs = Math.max(0, Math.floor(options.timeoutMs ?? DEFAULT_HEALTH_PROBE_TIMEOUT_MS));
@@ -320,28 +327,35 @@ export function createInstanceHealthProbe(
     waiters: number;
   } {
     const controller = new AbortController();
-    let timedOut = false;
-    const timerHandle =
-      timeoutMs > 0
-        ? clock.setTimeout(() => {
-            timedOut = true;
-            controller.abort();
-          }, timeoutMs)
-        : null;
+    const probeUrl = `${baseUrl}/api/v1/meta`;
 
-    const promise = (async (): Promise<InstanceHealthProbeOutcome> => {
+    const executeAttempt = async (): Promise<InstanceHealthProbeOutcome> => {
+      let timedOut = false;
+      const timerHandle =
+        timeoutMs > 0 && !controller.signal.aborted
+          ? clock.setTimeout(() => {
+              timedOut = true;
+              controller.abort();
+            }, timeoutMs)
+          : null;
+
       try {
-        const response = await fetchImpl(`${baseUrl}/api/v1/meta`, {
+        const headers: Record<string, string> = {
+          Accept: 'application/json',
+          [MOBILE_PROTOCOL_HEADER]: String(protocolRevision),
+        };
+        if (!scheduler) {
+          headers[MOBILE_REQUEST_PRIORITY_HEADER] = 'critical';
+        }
+        const response = await fetchImpl(probeUrl, {
           method: 'GET',
-          headers: {
-            Accept: 'application/json',
-            [MOBILE_PROTOCOL_HEADER]: String(protocolRevision),
-            [MOBILE_REQUEST_PRIORITY_HEADER]: 'critical',
-          },
+          headers,
           cache: 'no-store',
           credentials: 'omit',
           signal: controller.signal,
         });
+        // Cancel the unread body immediately so Android OkHttp closes the socket cleanly.
+        void response.body?.cancel().catch(() => undefined);
 
         const failureReason = classifyReachabilityFailure({ status: response.status });
         if (failureReason) {
@@ -369,6 +383,33 @@ export function createInstanceHealthProbe(
         if (timerHandle !== null) {
           clock.clearTimeout(timerHandle);
         }
+      }
+    };
+
+    const promise = (async (): Promise<InstanceHealthProbeOutcome> => {
+      try {
+        if (scheduler) {
+          return await scheduler.schedule(probeUrl, () => executeAttempt(), {
+            priority: 'critical',
+            signal: controller.signal,
+          });
+        }
+        return await executeAttempt();
+      } catch (error) {
+        if (controller.signal.aborted || isAbortError(error)) {
+          return 'aborted';
+        }
+        const reason =
+          classifyReachabilityFailure({
+            error,
+            osNetworkConnected: reachability.getOsNetworkConnected(),
+          }) ??
+          (reachability.getOsNetworkConnected() === false
+            ? 'network_offline'
+            : 'instance_unreachable');
+        reachability.recordFailure(reason);
+        return 'unreachable';
+      } finally {
         if (inFlight?.controller === controller) {
           inFlight = null;
         }

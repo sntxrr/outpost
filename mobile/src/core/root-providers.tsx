@@ -214,13 +214,14 @@ import type {
 } from './contracts';
 import {
   MOBILE_PROTOCOL_HEADER,
+  attachResponseSlotLease,
   createHostHttpScheduler,
-  createPrioritizedHostFetch,
   extractAndStripPriorityHeader,
   isAbortError,
   parseAppTooOldResponse,
   type HostHttpScheduler,
   type HostScheduleMeta,
+  type HostSlotLease,
   type HttpRequestPriority,
 } from './http';
 import {
@@ -624,7 +625,10 @@ export function createRuntimeApiFetch(options: CreateRuntimeApiFetchOptions): ty
     outerSignal: AbortSignal | null | undefined,
     priority: HttpRequestPriority,
   ): Promise<Response> => {
-    const executeAttempt = async (meta?: HostScheduleMeta): Promise<Response> => {
+    const executeAttempt = async (
+      meta?: HostScheduleMeta,
+      lease?: HostSlotLease,
+    ): Promise<Response> => {
       const reqController = new AbortController();
       let timedOut = false;
       const onOuterAbort = () => reqController.abort();
@@ -643,8 +647,13 @@ export function createRuntimeApiFetch(options: CreateRuntimeApiFetchOptions): ty
 
       try {
         const timedReq = new Request(request, { signal: reqController.signal });
-        return await baseFetch(timedReq);
+        const response = await baseFetch(timedReq);
+        if (lease) {
+          return attachResponseSlotLease(response, lease, { method: request.method });
+        }
+        return response;
       } catch (error) {
+        lease?.release();
         if (outerSignal?.aborted || (!timedOut && isAbortError(error))) {
           throw error;
         }
@@ -684,11 +693,8 @@ export function createRuntimeApiFetch(options: CreateRuntimeApiFetchOptions): ty
     };
 
     if (scheduler) {
-      return scheduler.schedule(
-        request.url,
-        (meta) => executeAttempt(meta),
-        { priority, signal: outerSignal },
-      );
+      const lease = await scheduler.acquire(request.url, { priority, signal: outerSignal });
+      return executeAttempt(lease.meta, lease);
     }
     return executeAttempt();
   };
@@ -732,6 +738,9 @@ export function createRuntimeApiFetch(options: CreateRuntimeApiFetchOptions): ty
           { staleAccessToken },
         );
         if (outcome.action === 'retry_with_token') {
+          // Cancel the discarded 401 response body first so its per-host slot
+          // releases immediately before acquiring a slot for the retry.
+          void response.body?.cancel().catch(() => undefined);
           retried = true;
           const retryHeaders = new Headers(retryTemplate.headers);
           retryHeaders.set('Authorization', `Bearer ${outcome.accessToken}`);
@@ -1560,11 +1569,8 @@ export function RootProviders({
     return createInstanceHealthProbe({
       instanceUrl: signedInInstanceUrl,
       reachability: reachabilityTracker,
-      fetchImpl: createPrioritizedHostFetch({
-        scheduler: httpScheduler,
-        baseFetch: wiredFetchImpl,
-        defaultPriority: 'critical',
-      }),
+      fetchImpl: wiredFetchImpl,
+      scheduler: httpScheduler,
       protocolRevision: wiredProtocolRevision,
     });
   }, [
@@ -1884,72 +1890,82 @@ export function RootProviders({
         const { etag: photoEtagToFetch, fallbackDataUri, baseProfile } = pendingPhotoDownload;
         const photoCacheStore = liveUserPhotoCacheRef.current;
         void (async () => {
-          const controller = new AbortController();
-          const timeoutId = setTimeout(
-            () => controller.abort(),
-            DEFAULT_API_REQUEST_TIMEOUT_MS,
-          );
           try {
             const accessToken = await liveAuthStore.getAccessToken();
             if (!accessToken || !isSameSession()) {
               return;
             }
             const photoUrl = `${signedInInstanceUrl.replace(/\/+$/, '')}/api/v1/me/photo?v=${encodeURIComponent(photoEtagToFetch)}`;
-            const photoFetch = createPrioritizedHostFetch({
-              scheduler: httpScheduler,
-              baseFetch: wiredFetchImpl,
-              defaultPriority: 'background',
-            });
-            const photoRes = await photoFetch(photoUrl, {
-              method: 'GET',
-              headers: {
-                Authorization: `Bearer ${accessToken}`,
-                [MOBILE_PROTOCOL_HEADER]: String(wiredProtocolRevision),
+            await httpScheduler.schedule(
+              photoUrl,
+              async () => {
+                if (!isSameSession()) {
+                  return;
+                }
+                const controller = new AbortController();
+                const timeoutId = setTimeout(
+                  () => controller.abort(),
+                  DEFAULT_API_REQUEST_TIMEOUT_MS,
+                );
+                try {
+                  const photoRes = await wiredFetchImpl(photoUrl, {
+                    method: 'GET',
+                    headers: {
+                      Authorization: `Bearer ${accessToken}`,
+                      [MOBILE_PROTOCOL_HEADER]: String(wiredProtocolRevision),
+                    },
+                    cache: 'no-store',
+                    credentials: 'omit',
+                    signal: controller.signal,
+                  });
+                  if (!isSameSession()) {
+                    void photoRes.body?.cancel().catch(() => undefined);
+                    return;
+                  }
+                  if (photoRes.status === 404) {
+                    void photoRes.body?.cancel().catch(() => undefined);
+                    await photoCacheStore?.clear().catch(() => undefined);
+                    if (isSameSession()) {
+                      setLiveUserProfile({ ...baseProfile, photoDataUri: null });
+                    }
+                    return;
+                  }
+                  if (!photoRes.ok) {
+                    void photoRes.body?.cancel().catch(() => undefined);
+                    if (fallbackDataUri !== baseProfile.photoDataUri && isSameSession()) {
+                      setLiveUserProfile({ ...baseProfile, photoDataUri: fallbackDataUri });
+                    }
+                    return;
+                  }
+                  const contentType =
+                    photoRes.headers.get('Content-Type')?.split(';', 1)[0]?.trim() || 'image/png';
+                  if (!contentType.startsWith('image/')) {
+                    void photoRes.body?.cancel().catch(() => undefined);
+                    return;
+                  }
+                  const buf = await photoRes.arrayBuffer();
+                  if (
+                    !isSameSession() ||
+                    buf.byteLength === 0 ||
+                    buf.byteLength > MAX_CACHED_PROFILE_PHOTO_BYTES
+                  ) {
+                    return;
+                  }
+                  const photoDataUri = `data:${contentType};base64,${bytesToBase64(new Uint8Array(buf))}`;
+                  await photoCacheStore
+                    ?.write({ etag: photoEtagToFetch, dataUri: photoDataUri })
+                    .catch(() => undefined);
+                  if (isSameSession()) {
+                    setLiveUserProfile({ ...baseProfile, photoDataUri });
+                  }
+                } finally {
+                  clearTimeout(timeoutId);
+                }
               },
-              cache: 'no-store',
-              credentials: 'omit',
-              signal: controller.signal,
-            });
-            if (!isSameSession()) {
-              return;
-            }
-            if (photoRes.status === 404) {
-              await photoCacheStore?.clear().catch(() => undefined);
-              if (isSameSession()) {
-                setLiveUserProfile({ ...baseProfile, photoDataUri: null });
-              }
-              return;
-            }
-            if (!photoRes.ok) {
-              if (fallbackDataUri !== baseProfile.photoDataUri && isSameSession()) {
-                setLiveUserProfile({ ...baseProfile, photoDataUri: fallbackDataUri });
-              }
-              return;
-            }
-            const contentType =
-              photoRes.headers.get('Content-Type')?.split(';', 1)[0]?.trim() || 'image/png';
-            if (!contentType.startsWith('image/')) {
-              return;
-            }
-            const buf = await photoRes.arrayBuffer();
-            if (
-              !isSameSession() ||
-              buf.byteLength === 0 ||
-              buf.byteLength > MAX_CACHED_PROFILE_PHOTO_BYTES
-            ) {
-              return;
-            }
-            const photoDataUri = `data:${contentType};base64,${bytesToBase64(new Uint8Array(buf))}`;
-            await photoCacheStore
-              ?.write({ etag: photoEtagToFetch, dataUri: photoDataUri })
-              .catch(() => undefined);
-            if (isSameSession()) {
-              setLiveUserProfile({ ...baseProfile, photoDataUri });
-            }
+              { priority: 'background' },
+            );
           } catch {
             // Keep existing cached photo on transient/offline failure.
-          } finally {
-            clearTimeout(timeoutId);
           }
         })();
       }
@@ -2219,11 +2235,6 @@ export function RootProviders({
       const protocolRevision =
         cfg?.protocolPolicy?.protocolRevision ?? DEFAULT_MOBILE_PROTOCOL_REVISION;
       const fetchImpl = cfg?.fetchImpl ?? resolveDefaultMobileFetch();
-      const syncFetchImpl = createPrioritizedHostFetch({
-        scheduler: httpScheduler,
-        baseFetch: fetchImpl,
-        defaultPriority: 'critical',
-      });
 
       const engineAuthSession = {
         get state() {
@@ -2287,7 +2298,8 @@ export function RootProviders({
         authSession: engineAuthSession,
         foregroundLifecycle: foregroundLifecycleSource,
         reachability: reachabilityTracker,
-        fetchImpl: syncFetchImpl,
+        fetchImpl,
+        scheduler: httpScheduler,
         protocolRevision,
         invalidationRegistry: syncInvalidationRegistry,
         healthProbe: instanceHealthProbe
@@ -2619,7 +2631,8 @@ export function RootProviders({
                 cacheStore: storage.cache,
                 queryClient,
                 authSession: { ...engineAuthSession, refreshSession: authSession.refreshSession },
-                fetchImpl: syncFetchImpl,
+                fetchImpl,
+                scheduler: httpScheduler,
                 protocolRevision,
                 signal,
                 reachability: reachabilityTracker,
