@@ -8,14 +8,25 @@ import {
   Wifi,
   X,
 } from 'lucide-react-native';
-import React, { useSyncExternalStore } from 'react';
+import React, { useState, useSyncExternalStore } from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
 
-import type { DownloadJob, UploadJob } from '@/storage';
-import { SwipeDismissSheet, SwipeDismissSheetFlatList } from '@/surfaces';
+import {
+  ACTIVE_DOWNLOAD_JOB_STATUSES,
+  ACTIVE_UPLOAD_JOB_STATUSES,
+  type DownloadJob,
+  type UploadJob,
+} from '@/storage';
+import { AnimatedProgressBar, SwipeDismissSheet, SwipeDismissSheetFlatList } from '@/surfaces';
 import { chromeMetrics, useTheme } from '@/theme';
 
-import { describeOfflineConfirmRequest, type DriveOfflineConfirmRequest } from './drive-offline-handlers';
+import {
+  DRIVE_TRANSFERS_INDICATOR_PROGRESS_KEY,
+  describeOfflineConfirmRequest,
+  driveDownloadProgressKey,
+  driveUploadProgressKey,
+  type DriveOfflineConfirmRequest,
+} from './drive-offline-handlers';
 import { formatDriveSize, pluralize } from './drive-logic';
 import type { DriveTransferManager, DriveTransfersSnapshot } from './drive-transfer-manager';
 
@@ -40,6 +51,31 @@ function transferFraction(done: number, total: number): number {
   return Math.max(0, Math.min(1, done / total));
 }
 
+const ACTIVE_UPLOAD_SET = new Set(ACTIVE_UPLOAD_JOB_STATUSES);
+const ACTIVE_DOWNLOAD_SET = new Set(ACTIVE_DOWNLOAD_JOB_STATUSES);
+
+/**
+ * Stable generation token for the currently active transfer batch. Stays constant
+ * while the same transfer attempts run (preventing stale SQLite snapshots from
+ * stepping the aggregate bar backward) and changes whenever a retry or new transfer
+ * starts so progress resets cleanly.
+ */
+function buildActiveTransfersResetKey(snap: DriveTransfersSnapshot): string {
+  const tokens: string[] = [];
+  for (const job of snap.uploads) {
+    if (ACTIVE_UPLOAD_SET.has(job.status)) {
+      tokens.push(`u:${job.id}:${job.attemptCount}`);
+    }
+  }
+  for (const job of snap.downloads) {
+    if (ACTIVE_DOWNLOAD_SET.has(job.status)) {
+      tokens.push(`d:${job.id}:${job.attemptCount}`);
+    }
+  }
+  tokens.sort();
+  return tokens.join('|');
+}
+
 // --- Inline Drive progress indicator ----------------------------------------
 
 export interface DriveTransfersIndicatorProps {
@@ -56,12 +92,26 @@ export function DriveTransfersIndicator({ manager, onPress }: DriveTransfersIndi
   const { colors, radii, spacing, typography } = theme;
   const snap = useTransfersSnapshot(manager);
 
+  const rawFraction = transferFraction(snap.transferredBytes, snap.totalBytes);
+  const resetKey = buildActiveTransfersResetKey(snap);
+  const [monotonicState, setMonotonicState] = useState<{
+    readonly resetKey: string;
+    readonly value: number;
+  }>(() => ({ resetKey, value: rawFraction }));
+
+  const resetChanged = monotonicState.resetKey !== resetKey;
+  const displayFraction = resetChanged
+    ? rawFraction
+    : Math.max(monotonicState.value, rawFraction);
+  if (resetChanged || displayFraction !== monotonicState.value) {
+    setMonotonicState({ resetKey, value: displayFraction });
+  }
+
   if (snap.activeCount === 0 && snap.attentionCount === 0) {
     return null;
   }
 
-  const fraction = transferFraction(snap.transferredBytes, snap.totalBytes);
-  const percent = Math.round(fraction * 100);
+  const percent = Math.round(displayFraction * 100);
   const headline =
     snap.attentionCount > 0
       ? `${pluralize(snap.attentionCount, 'transfer needs', 'transfers need')} attention`
@@ -107,18 +157,17 @@ export function DriveTransfersIndicator({ manager, onPress }: DriveTransfersIndi
         <Text style={[typography.caption, { color: accent, fontWeight: '600' }]}>View</Text>
       </View>
       {snap.totalBytes > 0 && snap.activeCount > 0 ? (
-        <View style={[styles.track, { backgroundColor: colors.borderHairline, borderRadius: radii.xs }]}>
-          <View
-            style={[
-              styles.fill,
-              {
-                width: `${percent}%`,
-                backgroundColor: accent,
-                borderRadius: radii.xs,
-              },
-            ]}
-          />
-        </View>
+        <AnimatedProgressBar
+          testID="drive-transfers-indicator-progress"
+          progress={displayFraction}
+          progressKey={DRIVE_TRANSFERS_INDICATOR_PROGRESS_KEY}
+          resetKey={resetKey}
+          height={4}
+          trackColor={colors.borderHairline}
+          fillColor={accent}
+          borderRadius={radii.xs}
+          accessibilityLabel={`Transfers progress ${percent}%`}
+        />
       ) : null}
     </Pressable>
   );
@@ -261,7 +310,6 @@ function UploadTransferRow({
   const { theme } = useTheme();
   const { colors, radii, spacing, typography } = theme;
   const fraction = transferFraction(job.bytesUploaded, job.byteSize);
-  const percent = Math.round(fraction * 100);
   const isTerminal = job.status === 'completed' || job.status === 'cancelled';
 
   const statusLine =
@@ -313,14 +361,17 @@ function UploadTransferRow({
       </View>
 
       {job.status === 'uploading' || job.status === 'paused' ? (
-        <View style={[styles.track, { backgroundColor: colors.borderHairline, borderRadius: radii.xs }]}>
-          <View
-            style={[
-              styles.fill,
-              { width: `${percent}%`, backgroundColor: colors.accent, borderRadius: radii.xs },
-            ]}
-          />
-        </View>
+        <AnimatedProgressBar
+          testID={`transfer-upload-${job.id}-progress`}
+          progress={fraction}
+          progressKey={driveUploadProgressKey(job.id)}
+          resetKey={job.attemptCount}
+          height={4}
+          trackColor={colors.borderHairline}
+          fillColor={colors.accent}
+          borderRadius={radii.xs}
+          accessibilityLabel={`Upload progress for ${job.filename}`}
+        />
       ) : null}
 
       {!isTerminal ? (
@@ -396,7 +447,6 @@ function DownloadTransferRow({
   const { theme } = useTheme();
   const { colors, radii, spacing, typography } = theme;
   const fraction = transferFraction(job.bytesDownloaded, job.byteSize);
-  const percent = Math.round(fraction * 100);
   const isTerminal = job.status === 'completed' || job.status === 'cancelled';
 
   const statusLine =
@@ -446,14 +496,17 @@ function DownloadTransferRow({
       </View>
 
       {job.status === 'downloading' || job.status === 'paused' ? (
-        <View style={[styles.track, { backgroundColor: colors.borderHairline, borderRadius: radii.xs }]}>
-          <View
-            style={[
-              styles.fill,
-              { width: `${percent}%`, backgroundColor: colors.accent, borderRadius: radii.xs },
-            ]}
-          />
-        </View>
+        <AnimatedProgressBar
+          testID={`transfer-download-${job.id}-progress`}
+          progress={fraction}
+          progressKey={driveDownloadProgressKey(job.id)}
+          resetKey={job.attemptCount}
+          height={4}
+          trackColor={colors.borderHairline}
+          fillColor={colors.accent}
+          borderRadius={radii.xs}
+          accessibilityLabel={`Offline download progress for ${downloadDisplayName(job)}`}
+        />
       ) : null}
 
       {!isTerminal ? (
@@ -675,13 +728,6 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: 8,
-  },
-  track: {
-    height: 4,
-    overflow: 'hidden',
-  },
-  fill: {
-    height: 4,
   },
   sheetRoot: {
     flex: 1,

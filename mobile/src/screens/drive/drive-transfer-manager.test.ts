@@ -1014,4 +1014,97 @@ describe('DriveTransferManager', () => {
 
     await manager.dispose();
   });
+
+  it('keeps download progress monotonic across stale SQLite snapshots and resets cleanly on retry', async () => {
+    const offlineStore = createDurableAvailableOfflineStore({ durableStore: storage.durable });
+    const uploadStore = createDurableUploadJobsStore({ durableStore: storage.durable });
+    const filesystem = createNodeStorageFilesystem();
+    const binaryFiles = createNodeBinaryFileStore();
+
+    let activeCallbacks: {
+      onProgress?: (bytesTransferred: number, totalBytes: number) => void;
+      onTerminal?: (outcome: {
+        status: 'completed' | 'needs_retry' | 'failed' | 'cancelled' | 'paused';
+        errorMessage?: string;
+      }) => Promise<void> | void;
+    } | null = null;
+
+    const fakeTransport: DriveTransferTransport = {
+      isAsyncNative: true,
+      async startTusUpload() {
+        return undefined;
+      },
+      async startDownload(_req, callbacks) {
+        activeCallbacks = callbacks ?? null;
+        return undefined;
+      },
+      async pauseTransfer() {
+        return true;
+      },
+      async resumeTransfer() {
+        return false;
+      },
+      async cancelTransfer() {
+        return true;
+      },
+      async cancelAllTransfers() {
+        return [];
+      },
+    };
+
+    const fakeFetch: typeof fetch = async () =>
+      new Response(null, {
+        status: 200,
+        headers: { 'content-length': '1000', etag: '"e1"' },
+      });
+
+    const manager = createDriveTransferManager({
+      instanceUrl: INSTANCE_URL,
+      apiClient: createOutpostClient({ baseUrl: INSTANCE_URL, fetch: fakeFetch }),
+      durableStore: storage.durable,
+      availableOfflineStore: offlineStore,
+      uploadJobsStore: uploadStore,
+      availableOfflineDir: storage.layout.availableOfflineDir,
+      tusStagingDir: storage.layout.tusStagingDir,
+      filesystem,
+      binaryFiles,
+      getAccessToken: async () => 'tok_1',
+      transport: fakeTransport,
+      fetchImpl: fakeFetch,
+      // Long persist interval so intermediate ticks stay in memory while SQLite still holds an older value.
+      progressPersistIntervalMs: 60_000,
+    });
+
+    await manager.markAvailableOffline(makeItem('itm_mono', 'Video.mp4', { size_bytes: 1000 }));
+    const jobId = manager.getSnapshot().downloads[0]!.id;
+    expect(activeCallbacks).not.toBeNull();
+
+    // First progress tick persists 100 bytes to SQLite.
+    activeCallbacks!.onProgress?.(100, 1000);
+    // Subsequent throttled ticks advance in-memory snapshot to 700 bytes while SQLite still has 100.
+    activeCallbacks!.onProgress?.(400, 1000);
+    activeCallbacks!.onProgress?.(700, 1000);
+    expect(manager.getSnapshot().downloads[0]!.bytesDownloaded).toBe(700);
+    expect(manager.getSnapshot().transferredBytes).toBe(700);
+
+    // Out-of-order lower tick cannot step progress backward.
+    activeCallbacks!.onProgress?.(350, 1000);
+    expect(manager.getSnapshot().downloads[0]!.bytesDownloaded).toBe(700);
+
+    // Stale SQLite refreshSnapshot() must never regress in-memory progress back to 100.
+    await manager.refreshSnapshot();
+    expect(manager.getSnapshot().downloads[0]!.bytesDownloaded).toBe(700);
+    expect(manager.getSnapshot().transferredBytes).toBe(700);
+
+    // Failing and retrying starts a fresh attempt (attemptCount increments) and resets cleanly.
+    await activeCallbacks!.onTerminal?.({ status: 'needs_retry', errorMessage: 'Connection reset' });
+    await manager.retryDownload(jobId);
+    expect(manager.getSnapshot().downloads[0]!.attemptCount).toBe(2);
+    expect(manager.getSnapshot().downloads[0]!.bytesDownloaded).toBe(0);
+
+    activeCallbacks!.onProgress?.(50, 1000);
+    expect(manager.getSnapshot().downloads[0]!.bytesDownloaded).toBe(50);
+
+    await manager.dispose();
+  });
 });

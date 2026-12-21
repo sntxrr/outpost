@@ -478,6 +478,7 @@ export function MarkdownFilePreview({
       embedded={embedded}
       testID="drive-md-preview"
       frameBody={false}
+      childOwnsBottomSafeArea
     >
       <View style={styles.fill}>{body}</View>
       {conflictOpen && !conflictHidden && conflict && snapshot ? (

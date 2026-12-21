@@ -100,6 +100,18 @@ describe('useDriveFileShare + DriveShareProgressSheet', () => {
       emitProgress?.({ bytesWritten: 1024, totalBytes: 2048 });
     });
     expect(screen.getByTestId('drive-share-progress-label')).toHaveTextContent('1 KB of 2 KB · 50%');
+    expect(screen.getByTestId('drive-share-progress-bar').props.accessibilityRole).toBe('progressbar');
+    expect(screen.getByTestId('drive-share-progress-bar').props.accessibilityValue).toEqual({
+      min: 0,
+      max: 100,
+      now: 50,
+    });
+
+    // Out-of-order lower progress tick never regresses the monotonic bar backward.
+    await act(async () => {
+      emitProgress?.({ bytesWritten: 512, totalBytes: 2048 });
+    });
+    expect(screen.getByTestId('drive-share-progress-bar').props.accessibilityValue.now).toBe(50);
 
     await act(async () => {
       resolveDownload();

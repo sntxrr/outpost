@@ -1,8 +1,14 @@
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react-native';
 import React from 'react';
+import { StyleSheet } from 'react-native';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 
 import type { DownloadJob, UploadJob } from '@/storage';
+import {
+  clearMonotonicProgressStore,
+  getMonotonicProgress,
+  resolveMonotonicProgress,
+} from '@/surfaces';
 import { ThemeProvider } from '@/theme';
 
 import {
@@ -12,6 +18,12 @@ import {
   DriveTransfersSheet,
 } from './DriveTransfersSheet';
 import { getDriveExtensions, resetDriveExtensions } from './drive-extensions';
+import {
+  DRIVE_TRANSFERS_INDICATOR_PROGRESS_KEY,
+  availableOfflineHandlers,
+  driveDownloadProgressKey,
+  driveOfflineMarkProgressKey,
+} from './drive-offline-handlers';
 import type { DriveTransferManager, DriveTransfersSnapshot } from './drive-transfer-manager';
 import { DriveTransfersHost } from './drive-transfers-extension';
 
@@ -132,7 +144,12 @@ function createFakeTransferManager(initial: Partial<DriveTransfersSnapshot> = {}
 }
 
 describe('Drive Transfers UI and extensions', () => {
+  beforeEach(() => {
+    clearMonotonicProgressStore();
+  });
+
   afterEach(() => {
+    clearMonotonicProgressStore();
     resetDriveExtensions();
   });
 
@@ -341,5 +358,249 @@ describe('Drive Transfers UI and extensions', () => {
     await fireEvent.press(screen.getByTestId('drive-collision-replace'));
     expect(onReplace).toHaveBeenCalledTimes(1);
     await view.unmount();
+  });
+
+  it('renders monotonic AnimatedProgressBar for download and upload rows that never regresses on stale SQLite snapshots and resets on retry', async () => {
+    const { manager, setSnapshot } = createFakeTransferManager({
+      uploads: [
+        makeUpload('upl_1', {
+          status: 'uploading',
+          byteSize: 100,
+          bytesUploaded: 50,
+          attemptCount: 1,
+        }),
+      ],
+      downloads: [
+        makeDownload('dl_1', {
+          status: 'downloading',
+          byteSize: 100,
+          bytesDownloaded: 40,
+          attemptCount: 1,
+        }),
+      ],
+      activeCount: 2,
+      activeUploadCount: 1,
+      activeDownloadCount: 1,
+      totalBytes: 200,
+      transferredBytes: 90,
+    });
+
+    const view = await render(
+      <SafeAreaProvider initialMetrics={SAFE_AREA_METRICS}>
+        <ThemeProvider initialMode="light">
+          <DriveTransfersSheet visible manager={manager} onDismiss={() => undefined} />
+        </ThemeProvider>
+      </SafeAreaProvider>,
+    );
+
+    expect(screen.getByTestId('transfer-download-dl_1-progress').props.accessibilityRole).toBe(
+      'progressbar',
+    );
+    expect(screen.getByTestId('transfer-download-dl_1-progress').props.accessibilityValue).toEqual({
+      min: 0,
+      max: 100,
+      now: 40,
+    });
+    expect(screen.getByTestId('transfer-upload-upl_1-progress').props.accessibilityValue).toEqual({
+      min: 0,
+      max: 100,
+      now: 50,
+    });
+
+    // Advance download to 75%.
+    await act(async () => {
+      setSnapshot({
+        ...manager.getSnapshot(),
+        downloads: [
+          makeDownload('dl_1', {
+            status: 'downloading',
+            byteSize: 100,
+            bytesDownloaded: 75,
+            attemptCount: 1,
+          }),
+        ],
+      });
+    });
+    expect(screen.getByTestId('transfer-download-dl_1-progress').props.accessibilityValue.now).toBe(75);
+
+    // Stale SQLite snapshot regresses download (75 -> 55) and upload (50 -> 30): bars hold high-water marks.
+    await act(async () => {
+      setSnapshot({
+        ...manager.getSnapshot(),
+        uploads: [
+          makeUpload('upl_1', {
+            status: 'uploading',
+            byteSize: 100,
+            bytesUploaded: 30,
+            attemptCount: 1,
+          }),
+        ],
+        downloads: [
+          makeDownload('dl_1', {
+            status: 'downloading',
+            byteSize: 100,
+            bytesDownloaded: 55,
+            attemptCount: 1,
+          }),
+        ],
+      });
+    });
+    expect(screen.getByTestId('transfer-download-dl_1-progress').props.accessibilityValue.now).toBe(75);
+    expect(StyleSheet.flatten(screen.getByTestId('transfer-download-dl_1-progress-fill').props.style).width).toBe(
+      '75%',
+    );
+    expect(screen.getByTestId('transfer-upload-upl_1-progress').props.accessibilityValue.now).toBe(50);
+
+    // Closing and reopening the sheet with the stale 55% snapshot still preserves 75%.
+    await view.unmount();
+    const reopened = await render(
+      <SafeAreaProvider initialMetrics={SAFE_AREA_METRICS}>
+        <ThemeProvider initialMode="light">
+          <DriveTransfersSheet visible manager={manager} onDismiss={() => undefined} />
+        </ThemeProvider>
+      </SafeAreaProvider>,
+    );
+    expect(screen.getByTestId('transfer-download-dl_1-progress').props.accessibilityValue.now).toBe(75);
+
+    // Retrying increments attemptCount (1 -> 2): progress resets cleanly to 10%.
+    await act(async () => {
+      setSnapshot({
+        ...manager.getSnapshot(),
+        downloads: [
+          makeDownload('dl_1', {
+            status: 'downloading',
+            byteSize: 100,
+            bytesDownloaded: 10,
+            attemptCount: 2,
+          }),
+        ],
+      });
+    });
+    expect(screen.getByTestId('transfer-download-dl_1-progress').props.accessibilityValue.now).toBe(10);
+    await reopened.unmount();
+  });
+
+  it('keeps DriveTransfersIndicator progress bar and percentage monotonic across stale snapshots and resets for new transfers', async () => {
+    const { manager, setSnapshot } = createFakeTransferManager({
+      downloads: [
+        makeDownload('dl_1', {
+          status: 'downloading',
+          byteSize: 100,
+          bytesDownloaded: 60,
+          attemptCount: 1,
+        }),
+      ],
+      activeCount: 1,
+      activeUploadCount: 0,
+      activeDownloadCount: 1,
+      totalBytes: 100,
+      transferredBytes: 60,
+    });
+
+    const view = await render(
+      <SafeAreaProvider initialMetrics={SAFE_AREA_METRICS}>
+        <ThemeProvider initialMode="light">
+          <DriveTransfersIndicator manager={manager} onPress={() => undefined} />
+        </ThemeProvider>
+      </SafeAreaProvider>,
+    );
+
+    expect(screen.getByTestId('drive-transfers-indicator-progress').props.accessibilityRole).toBe(
+      'progressbar',
+    );
+    expect(
+      screen.getByTestId('drive-transfers-indicator-progress').props.accessibilityValue.now,
+    ).toBe(60);
+    expect(screen.getByText('1 transfer · 60%')).toBeTruthy();
+
+    // Stale SQLite snapshot regresses to 40%: indicator holds 60% without jitter.
+    await act(async () => {
+      setSnapshot({
+        ...manager.getSnapshot(),
+        downloads: [
+          makeDownload('dl_1', {
+            status: 'downloading',
+            byteSize: 100,
+            bytesDownloaded: 40,
+            attemptCount: 1,
+          }),
+        ],
+        totalBytes: 100,
+        transferredBytes: 40,
+      });
+    });
+    expect(
+      screen.getByTestId('drive-transfers-indicator-progress').props.accessibilityValue.now,
+    ).toBe(60);
+    expect(screen.getByText('1 transfer · 60%')).toBeTruthy();
+
+    // New transfer dl_2 replaces dl_1: indicator resets cleanly to 15%.
+    await act(async () => {
+      setSnapshot({
+        ...manager.getSnapshot(),
+        downloads: [
+          makeDownload('dl_2', {
+            status: 'downloading',
+            byteSize: 100,
+            bytesDownloaded: 15,
+            attemptCount: 1,
+          }),
+        ],
+        totalBytes: 100,
+        transferredBytes: 15,
+      });
+    });
+    expect(
+      screen.getByTestId('drive-transfers-indicator-progress').props.accessibilityValue.now,
+    ).toBe(15);
+    expect(screen.getByText('1 transfer · 15%')).toBeTruthy();
+    await view.unmount();
+  });
+
+  it('clears stored monotonic progress keys when an offline item or folder is unmarked or freshly re-marked', () => {
+    const { manager } = createFakeTransferManager({
+      downloads: [
+        makeDownload('dl_folder_child', {
+          markItemId: 'fld_trip',
+          itemId: 'itm_photo_1',
+          status: 'downloading',
+          byteSize: 100,
+          bytesDownloaded: 80,
+        }),
+      ],
+    });
+
+    resolveMonotonicProgress(driveDownloadProgressKey('dl_folder_child'), 0.8);
+    resolveMonotonicProgress(driveOfflineMarkProgressKey('fld_trip'), 0.8);
+    resolveMonotonicProgress(DRIVE_TRANSFERS_INDICATOR_PROGRESS_KEY, 0.8);
+
+    const handlers = availableOfflineHandlers(manager, {
+      getShowHidden: () => false,
+      confirmFolder: async () => true,
+    });
+
+    handlers.onAvailableOfflineUnmarked?.({
+      itemId: 'fld_trip',
+      orphanedLocalRelPaths: [],
+    });
+
+    expect(getMonotonicProgress(driveDownloadProgressKey('dl_folder_child'))).toBeUndefined();
+    expect(getMonotonicProgress(driveOfflineMarkProgressKey('fld_trip'))).toBeUndefined();
+    expect(getMonotonicProgress(DRIVE_TRANSFERS_INDICATOR_PROGRESS_KEY)).toBeUndefined();
+
+    // Re-marking a previously completed item also clears any stale mark progress.
+    resolveMonotonicProgress(driveOfflineMarkProgressKey('itm_single'), 1);
+    handlers.onAvailableOfflineMarked?.({
+      item: { id: 'itm_single', kind: 'file', name: 'Guide.pdf', path: 'Guide.pdf', size_bytes: 500 },
+      mark: {
+        itemId: 'itm_single',
+        itemKind: 'file',
+        localRelPath: null,
+        etag: null,
+        markedAt: NOW,
+        syncedAt: null,
+      },
+    });
+    expect(getMonotonicProgress(driveOfflineMarkProgressKey('itm_single'))).toBeUndefined();
   });
 });

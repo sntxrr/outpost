@@ -13,8 +13,11 @@ import {
 } from 'react-native';
 import { Gesture, GestureDetector } from 'react-native-gesture-handler';
 import Animated, {
+  ReduceMotion,
+  cancelAnimation,
   useAnimatedStyle,
   useSharedValue,
+  withSpring,
   withTiming,
   type SharedValue,
 } from 'react-native-reanimated';
@@ -22,6 +25,19 @@ import { scheduleOnRN } from 'react-native-worklets';
 
 import type { DrivePreviewRenderProps } from '../preview-host';
 import type { DriveItem } from '../drive-logic';
+import {
+  IMAGE_DISMISS_ACTIVE_OFFSET_Y,
+  IMAGE_DISMISS_CLOSE_SPRING_CONFIG,
+  IMAGE_DISMISS_FAIL_OFFSET_X,
+  IMAGE_DISMISS_SETTLE_SPRING_CONFIG,
+  clampImageDismissSettleVelocity,
+  computeImageDismissBackdropOpacity,
+  computeImageDismissChromeOpacity,
+  computeImageDismissCloseVelocity,
+  computeImageDismissOffscreenY,
+  computeImageDismissTranslateY,
+  shouldDismissImageDrag,
+} from './image-pager-dismiss-math';
 import {
   describePreviewError,
   useDriveImage,
@@ -58,13 +74,24 @@ interface ZoomableImageProps {
   readonly uri: string;
   readonly width: number;
   readonly height: number;
+  readonly zoomScaleSV: SharedValue<number>;
+  readonly isPinchingSV: SharedValue<boolean>;
   readonly onZoomChange: (zoomed: boolean) => void;
   readonly onSingleTap: () => void;
   readonly testID: string;
 }
 
 /** Pinch, pan and double-tap zoom over one image (all on the UI thread). */
-function ZoomableImage({ uri, width, height, onZoomChange, onSingleTap, testID }: ZoomableImageProps) {
+function ZoomableImage({
+  uri,
+  width,
+  height,
+  zoomScaleSV,
+  isPinchingSV,
+  onZoomChange,
+  onSingleTap,
+  testID,
+}: ZoomableImageProps) {
   const scale = useSharedValue(1);
   const startScale = useSharedValue(1);
   const tx = useSharedValue(0);
@@ -86,12 +113,14 @@ function ZoomableImage({ uri, width, height, onZoomChange, onSingleTap, testID }
       .withTestId(`${testID}-pinch`)
       .onStart(() => {
         'worklet';
+        write(isPinchingSV, true);
         write(startScale, scale.value);
       })
       .onUpdate((event) => {
         'worklet';
         const next = clampZoom(startScale.value * event.scale);
         write(scale, next);
+        write(zoomScaleSV, next);
         write(tx, clampPan(tx.value, next, width));
         write(ty, clampPan(ty.value, next, height));
       })
@@ -99,12 +128,18 @@ function ZoomableImage({ uri, width, height, onZoomChange, onSingleTap, testID }
         'worklet';
         if (scale.value < 1.05) {
           write(scale, withTiming(1));
+          write(zoomScaleSV, 1);
           write(tx, withTiming(0));
           write(ty, withTiming(0));
           scheduleOnRN(reportZoom, false);
         } else {
+          write(zoomScaleSV, scale.value);
           scheduleOnRN(reportZoom, true);
         }
+      })
+      .onFinalize(() => {
+        'worklet';
+        write(isPinchingSV, false);
       });
 
     // Panning only while zoomed, so a plain swipe still pages between images.
@@ -128,7 +163,9 @@ function ZoomableImage({ uri, width, height, onZoomChange, onSingleTap, testID }
       .onEnd(() => {
         'worklet';
         const zoomIn = scale.value < 1.05;
-        write(scale, withTiming(zoomIn ? DOUBLE_TAP_ZOOM : 1));
+        const nextScale = zoomIn ? DOUBLE_TAP_ZOOM : 1;
+        write(scale, withTiming(nextScale));
+        write(zoomScaleSV, nextScale);
         write(tx, withTiming(0));
         write(ty, withTiming(0));
         scheduleOnRN(reportZoom, zoomIn);
@@ -144,7 +181,22 @@ function ZoomableImage({ uri, width, height, onZoomChange, onSingleTap, testID }
       });
 
     return Gesture.Simultaneous(pinch, pan, Gesture.Exclusive(doubleTap, singleTap));
-  }, [height, onSingleTap, reportZoom, scale, startScale, startTx, startTy, testID, tx, ty, width, zoomed]);
+  }, [
+    height,
+    isPinchingSV,
+    onSingleTap,
+    reportZoom,
+    scale,
+    startScale,
+    startTx,
+    startTy,
+    testID,
+    tx,
+    ty,
+    width,
+    zoomScaleSV,
+    zoomed,
+  ]);
 
   const animatedStyle = useAnimatedStyle(() => ({
     transform: [{ translateX: tx.value }, { translateY: ty.value }, { scale: scale.value }],
@@ -171,11 +223,23 @@ interface ImagePageProps {
   readonly height: number;
   readonly apiClient: DrivePreviewRenderProps['apiClient'];
   readonly isOffline: boolean;
+  readonly zoomScaleSV: SharedValue<number>;
+  readonly isPinchingSV: SharedValue<boolean>;
   readonly onZoomChange: (zoomed: boolean) => void;
   readonly onSingleTap: () => void;
 }
 
-function ImagePage({ item, width, height, apiClient, isOffline, onZoomChange, onSingleTap }: ImagePageProps) {
+function ImagePage({
+  item,
+  width,
+  height,
+  apiClient,
+  isOffline,
+  zoomScaleSV,
+  isPinchingSV,
+  onZoomChange,
+  onSingleTap,
+}: ImagePageProps) {
   const env = useDrivePreviewEnv();
   const gate = useMetadataGate(env, apiClient, item, isOffline);
   const variant = pickImageVariant(gate.metadata.data);
@@ -196,6 +260,8 @@ function ImagePage({ item, width, height, apiClient, isOffline, onZoomChange, on
         uri={uri}
         width={width}
         height={height}
+        zoomScaleSV={zoomScaleSV}
+        isPinchingSV={isPinchingSV}
         onZoomChange={onZoomChange}
         onSingleTap={onSingleTap}
         testID={`${testID}-image`}
@@ -254,28 +320,199 @@ export function ImagePagerPreview({
   const { width, height: windowHeight } = useWindowDimensions();
   const [bodyHeight, setBodyHeight] = useState(windowHeight);
   const [zoomed, setZoomed] = useState(false);
+  const [prevItemId, setPrevItemId] = useState(request.item.id);
+  if (prevItemId !== request.item.id) {
+    setPrevItemId(request.item.id);
+    setZoomed(false);
+  }
   const [chromeHidden, setChromeHidden] = useState(false);
+  const [dismissCount, setDismissCount] = useState(0);
   const items = useMemo(() => imagePagerItems(request.item, request.siblings), [request.item, request.siblings]);
   const index = Math.max(0, items.findIndex((entry) => entry.id === request.item.id));
   const listRef = useRef<FlatList<DriveItem>>(null);
   const current = useDrivePreviewMetadata(apiClient, request.item, isOffline);
   const share = useDriveShare(env, request.item, { etag: current.data?.etag ?? null, isOffline });
 
+  // UI-thread shared values for unzoomed vertical pan-down-to-dismiss.
+  const zoomScaleSV = useSharedValue(1);
+  const isPinchingSV = useSharedValue(false);
+  const dismissTranslateY = useSharedValue(0);
+  const viewportHeightSV = useSharedValue(Math.max(1, windowHeight));
+  const isDraggingDismissSV = useSharedValue(false);
+  const isDismissingSV = useSharedValue(false);
+  const mountedSV = useSharedValue(true);
+
+  useEffect(() => {
+    write(mountedSV, true);
+    return () => {
+      write(mountedSV, false);
+      cancelAnimation(dismissTranslateY);
+    };
+  }, [dismissTranslateY, mountedSV]);
+
+  useEffect(() => {
+    write(viewportHeightSV, Math.max(1, bodyHeight));
+  }, [bodyHeight, viewportHeightSV]);
+
+  // If the parent kept the viewer open after a dismiss completed, spring back to rest.
+  useEffect(() => {
+    if (dismissCount === 0) {
+      return;
+    }
+    write(isDismissingSV, false);
+    write(
+      dismissTranslateY,
+      withSpring(0, { ...IMAGE_DISMISS_SETTLE_SPRING_CONFIG, reduceMotion: ReduceMotion.System }),
+    );
+  }, [dismissCount, dismissTranslateY, isDismissingSV]);
+
+  // Reset UI-thread zoom/pinch state whenever the active image changes (without clobbering
+  // zoom on device rotation when `width` changes for the same image).
+  useEffect(() => {
+    write(zoomScaleSV, 1);
+    write(isPinchingSV, false);
+  }, [isPinchingSV, request.item.id, zoomScaleSV]);
+
   // Keep the list on the open item when it changes from outside (Details, rotation).
   useEffect(() => {
     listRef.current?.scrollToOffset({ offset: index * width, animated: false });
   }, [index, width]);
+
+  const handleDismissFinished = useCallback(() => {
+    if (!mountedSV.value) {
+      return;
+    }
+    setDismissCount((n) => n + 1);
+    onClose();
+  }, [mountedSV, onClose]);
+
+  const dismissPanGesture = useMemo(() => {
+    const settleBack = (velocityY: number) => {
+      'worklet';
+      write(
+        dismissTranslateY,
+        withSpring(0, {
+          ...IMAGE_DISMISS_SETTLE_SPRING_CONFIG,
+          velocity: clampImageDismissSettleVelocity(velocityY),
+          reduceMotion: ReduceMotion.System,
+        }),
+      );
+    };
+
+    return Gesture.Pan()
+      .withTestId('drive-image-dismiss-pan')
+      .enabled(!zoomed && !embedded)
+      .maxPointers(1)
+      .activeOffsetY(IMAGE_DISMISS_ACTIVE_OFFSET_Y)
+      .failOffsetX([-IMAGE_DISMISS_FAIL_OFFSET_X, IMAGE_DISMISS_FAIL_OFFSET_X])
+      .onStart(() => {
+        'worklet';
+        if (isDismissingSV.value || isPinchingSV.value || zoomScaleSV.value > 1.001) {
+          return;
+        }
+        write(isDraggingDismissSV, true);
+        cancelAnimation(dismissTranslateY);
+      })
+      .onUpdate((event) => {
+        'worklet';
+        if (!isDraggingDismissSV.value) {
+          return;
+        }
+        if (isPinchingSV.value || zoomScaleSV.value > 1.001) {
+          write(isDraggingDismissSV, false);
+          settleBack(0);
+          return;
+        }
+        write(dismissTranslateY, computeImageDismissTranslateY(event.translationY));
+      })
+      .onEnd((event, success) => {
+        'worklet';
+        if (!isDraggingDismissSV.value) {
+          return;
+        }
+        write(isDraggingDismissSV, false);
+        if (!success || isPinchingSV.value || zoomScaleSV.value > 1.001) {
+          settleBack(event.velocityY);
+          return;
+        }
+        const liveY = dismissTranslateY.value;
+        if (
+          shouldDismissImageDrag({
+            translationY: liveY,
+            velocityY: event.velocityY,
+            viewportHeight: viewportHeightSV.value,
+          })
+        ) {
+          write(isDismissingSV, true);
+          const targetY = computeImageDismissOffscreenY(viewportHeightSV.value);
+          const closeVelocity = computeImageDismissCloseVelocity(event.velocityY);
+          write(
+            dismissTranslateY,
+            withSpring(
+              targetY,
+              {
+                ...IMAGE_DISMISS_CLOSE_SPRING_CONFIG,
+                velocity: closeVelocity,
+                reduceMotion: ReduceMotion.System,
+              },
+              (finished) => {
+                'worklet';
+                if (finished) {
+                  scheduleOnRN(handleDismissFinished);
+                } else {
+                  write(isDismissingSV, false);
+                }
+              },
+            ),
+          );
+          return;
+        }
+        settleBack(event.velocityY);
+      })
+      .onFinalize(() => {
+        'worklet';
+        if (!isDraggingDismissSV.value) {
+          return;
+        }
+        write(isDraggingDismissSV, false);
+        settleBack(0);
+      });
+  }, [
+    dismissTranslateY,
+    embedded,
+    handleDismissFinished,
+    isDismissingSV,
+    isDraggingDismissSV,
+    isPinchingSV,
+    viewportHeightSV,
+    zoomScaleSV,
+    zoomed,
+  ]);
+
+  const stageAnimatedStyle = useAnimatedStyle(() => ({
+    transform: [{ translateY: dismissTranslateY.value }],
+  }));
+
+  const backdropAnimatedStyle = useAnimatedStyle(() => ({
+    opacity: computeImageDismissBackdropOpacity(dismissTranslateY.value, viewportHeightSV.value),
+  }));
+
+  const chromeAnimatedStyle = useAnimatedStyle(() => ({
+    opacity: computeImageDismissChromeOpacity(dismissTranslateY.value),
+  }));
 
   const onMomentumScrollEnd = useCallback(
     (event: NativeSyntheticEvent<NativeScrollEvent>) => {
       const next = Math.round(event.nativeEvent.contentOffset.x / Math.max(1, width));
       const target = items[Math.min(items.length - 1, Math.max(0, next))];
       if (target && target.id !== request.item.id) {
+        write(zoomScaleSV, 1);
+        write(isPinchingSV, false);
         setZoomed(false);
         onNavigate(target);
       }
     },
-    [items, onNavigate, request.item.id, width],
+    [isPinchingSV, items, onNavigate, request.item.id, width, zoomScaleSV],
   );
 
   const toggleChrome = useCallback(() => setChromeHidden((hidden) => !hidden), []);
@@ -289,13 +526,15 @@ export function ImagePagerPreview({
           height={bodyHeight}
           apiClient={apiClient}
           isOffline={isOffline}
+          zoomScaleSV={zoomScaleSV}
+          isPinchingSV={isPinchingSV}
           onZoomChange={setZoomed}
           onSingleTap={toggleChrome}
         />
       ) : (
         <View style={{ width, height: bodyHeight }} />
       ),
-    [apiClient, bodyHeight, index, isOffline, toggleChrome, width],
+    [apiClient, bodyHeight, index, isOffline, isPinchingSV, toggleChrome, width, zoomScaleSV],
   );
 
   return (
@@ -315,29 +554,38 @@ export function ImagePagerPreview({
       notice={share.notice}
       chromeHidden={chromeHidden}
       overlayChrome
+      transparentBackdrop={!embedded}
+      backdropAnimatedStyle={backdropAnimatedStyle}
+      chromeAnimatedStyle={chromeAnimatedStyle}
       embedded={embedded}
       testID="drive-image-preview"
     >
-      <View style={styles.fill} onLayout={(event) => setBodyHeight(event.nativeEvent.layout.height)}>
-        <FlatList
-          removeClippedSubviews={false}
-          ref={listRef}
-          testID="drive-image-pager"
-          data={items}
-          keyExtractor={(entry) => entry.id}
-          renderItem={renderItem}
-          extraData={index}
-          horizontal
-          pagingEnabled
-          scrollEnabled={!zoomed && items.length > 1}
-          showsHorizontalScrollIndicator={false}
-          initialScrollIndex={index}
-          getItemLayout={(_, at) => ({ length: width, offset: width * at, index: at })}
-          initialNumToRender={1}
-          windowSize={3}
-          onMomentumScrollEnd={onMomentumScrollEnd}
-        />
-      </View>
+      <GestureDetector gesture={dismissPanGesture}>
+        <Animated.View
+          testID="drive-image-stage"
+          style={[styles.fill, stageAnimatedStyle]}
+          onLayout={(event) => setBodyHeight(event.nativeEvent.layout.height)}
+        >
+          <FlatList
+            removeClippedSubviews={false}
+            ref={listRef}
+            testID="drive-image-pager"
+            data={items}
+            keyExtractor={(entry) => entry.id}
+            renderItem={renderItem}
+            extraData={index}
+            horizontal
+            pagingEnabled
+            scrollEnabled={!zoomed && items.length > 1}
+            showsHorizontalScrollIndicator={false}
+            initialScrollIndex={index}
+            getItemLayout={(_, at) => ({ length: width, offset: width * at, index: at })}
+            initialNumToRender={1}
+            windowSize={3}
+            onMomentumScrollEnd={onMomentumScrollEnd}
+          />
+        </Animated.View>
+      </GestureDetector>
     </PreviewFrame>
   );
 }
