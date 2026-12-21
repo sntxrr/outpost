@@ -5,6 +5,7 @@ import {
   canDeleteEventImmediately,
   collectOwnCalendarEmails,
   eventHasExternalGuests,
+  extractEmailGuestsRecipients,
   extractExternalAttendeeEmails,
   filterExternalAttendees,
   isReceivedInvitation,
@@ -250,6 +251,33 @@ describe('calendar-event-guests (Event <-> Invitation lifecycle)', () => {
         'Maya@Outpost.Test',
         'maya.sync@gmail.com',
       ]);
+    });
+
+    it('includes external organizer in Email guests recipients for 1-on-1 Received Invitations and excludes self', () => {
+      const oneOnOneInvite = {
+        has_guests: false,
+        participation: 'accepted' as const,
+        organizer: 'boss@external.org',
+        attendees: ['me@gmail.com'],
+        attendee_statuses: [
+          { email: 'me@gmail.com', name: 'Me', is_self: true, status: 'accepted' as const },
+        ],
+      };
+      expect(extractEmailGuestsRecipients(oneOnOneInvite, ['me@gmail.com'])).toEqual([
+        { email: 'boss@external.org' },
+      ]);
+
+      // Solo synced event has zero Email guests recipients
+      const soloSynced = {
+        has_guests: false,
+        participation: 'accepted' as const,
+        organizer: 'me@gmail.com',
+        attendees: ['me@gmail.com'],
+        attendee_statuses: [
+          { email: 'me@gmail.com', name: 'Me', is_self: true, status: 'accepted' as const },
+        ],
+      };
+      expect(extractEmailGuestsRecipients(soloSynced, ['me@gmail.com'])).toEqual([]);
     });
   });
 });

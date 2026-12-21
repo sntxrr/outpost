@@ -266,6 +266,50 @@ export function extractExternalAttendeeEmails(
   return filterExternalAttendees(event.attendees ?? [], selfKeys);
 }
 
+export interface EmailGuestRecipient {
+  readonly email: string;
+  readonly name?: string;
+}
+
+/**
+ * Extracts email recipients for the `"Email guests"` action:
+ * - Includes all external attendees (excluding self, preserving display names).
+ * - On Received Invitations (including 1-on-1 invites where `has_guests === false`),
+ *   also includes the external `organizer` so the User can email the organizer.
+ */
+export function extractEmailGuestsRecipients(
+  event?: EventGuestSummary | null,
+  extraSelfEmails?: readonly string[],
+): EmailGuestRecipient[] {
+  if (!event) return [];
+  const selfKeys = selfEmailSet(event.attendee_statuses, extraSelfEmails);
+  const nameByKey = new Map<string, string>();
+  for (const entry of event.attendee_statuses ?? []) {
+    if (entry.name?.trim()) {
+      nameByKey.set(selfAttendeeKey(entry.email), entry.name.trim());
+    }
+  }
+  const seen = new Set<string>();
+  const out: EmailGuestRecipient[] = [];
+  const push = (email?: string | null) => {
+    const trimmed = email?.trim() ?? '';
+    if (!trimmed) return;
+    const key = selfAttendeeKey(trimmed);
+    if (!key || selfKeys.has(key) || seen.has(key)) return;
+    seen.add(key);
+    const name = nameByKey.get(key);
+    out.push(name ? { email: trimmed, name } : { email: trimmed });
+  };
+
+  for (const email of extractExternalAttendeeEmails(event, extraSelfEmails)) {
+    push(email);
+  }
+  if (isReceivedInvitation(event, extraSelfEmails) && event.organizer) {
+    push(event.organizer);
+  }
+  return out;
+}
+
 /**
  * Computes the read-only guest list for Event details:
  * - Solo Events hide self completely (never falling back to raw `attendees`).

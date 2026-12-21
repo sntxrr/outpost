@@ -654,6 +654,9 @@ describe('Slice 3: 3-way event-following delete prompt (online and offline #1113
       eventId: 'evt_follow_online',
       title: 'Tokyo Architecture Sync',
       series: false,
+      scope: undefined,
+      recurrenceId: null,
+      occurrenceStart: '2026-12-09T14:00:00Z',
       queuedOffline: false,
       followingTasksAction: 'delete',
     });

@@ -1,5 +1,5 @@
 import { newIdempotencyKey, type OutpostApiClient } from '@outpost/api-client';
-import { QueryClientContext } from '@tanstack/react-query';
+import { QueryClientContext, useQuery } from '@tanstack/react-query';
 import * as Sharing from 'expo-sharing';
 import * as WebBrowser from 'expo-web-browser';
 import {
@@ -29,7 +29,7 @@ import {
   Video,
   X,
 } from 'lucide-react-native';
-import React, { useCallback, useContext, useMemo, useState } from 'react';
+import React, { useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Linking,
@@ -87,6 +87,7 @@ import {
   type PendingChangesEngine,
 } from '@/queue';
 import {
+  MAIL_QUERY_KEYS,
   PersonActionSheet,
   getSenderPhotoEntry,
   senderPhotoEmailKey,
@@ -107,7 +108,9 @@ import {
   PersonAvatar,
   SwipeDismissSheet,
   SwipeDismissSheetScrollView,
+  showOfflineDeleteToast,
   showToast,
+  showTrashToast,
   useSwipeDismissSheet,
   type ActionSheetAction,
 } from '@/surfaces';
@@ -119,6 +122,7 @@ import {
 import {
   canDeleteEventImmediately,
   eventHasExternalGuests,
+  extractEmailGuestsRecipients,
   extractExternalAttendeeEmails,
   isReceivedInvitation,
   resolveReadOnlyGuestList,
@@ -142,6 +146,7 @@ import {
   exportCalendarEventIcs,
   filterSendingIdentitiesForOrganizer,
   respondToCalendarEvent,
+  restoreCalendarTrashItem,
   useCalendarAttendeePhotosQuery,
   useCalendarEventDetailQuery,
   useCalendarSendingIdentitiesQuery,
@@ -347,6 +352,12 @@ export interface CalendarEventDetailPaneProps {
   readonly onDuplicated?: (doc: CalendarEventDocument) => void;
   /** Invoked after moving an event to another calendar from the `⋯` menu. */
   readonly onMovedCalendar?: (doc: CalendarEventDocument) => void;
+  /** Optional initial action triggered automatically once full event details are ready (e.g. from Agenda long-press Delete). */
+  readonly initialAction?: 'delete' | null;
+  /** Suppresses the pane's built-in Trash/Offline Undo toast when the host manages toast emission itself. */
+  readonly suppressDeleteToast?: boolean;
+  /** Invoked when a delete Undo restores the event (online or cancelled offline). */
+  readonly onRestored?: (eventId: string) => void;
   /** Presentation framing (`panel` in tablet right pane, `sheet` in phone full-screen modal, `overlay` in #1125 host). */
   readonly presentation?: 'panel' | 'sheet' | 'overlay';
   /** Invoked when the user taps Edit. */
@@ -356,6 +367,9 @@ export interface CalendarEventDetailPaneProps {
     readonly eventId: string;
     readonly title?: string;
     readonly series?: boolean;
+    readonly scope?: CalendarEventEditScope;
+    readonly recurrenceId?: string | null;
+    readonly occurrenceStart?: string | null;
     readonly queuedOffline: boolean;
     readonly mutationId?: string | null;
     readonly followingTasksAction?: CalendarFollowingTasksDeleteAction;
@@ -450,6 +464,9 @@ export function CalendarEventDetailPane({
   onOpenContact,
   onDuplicated,
   onMovedCalendar,
+  initialAction = null,
+  suppressDeleteToast = false,
+  onRestored,
   presentation = 'panel',
   onEdit,
   onDeleted,
@@ -506,18 +523,30 @@ export function CalendarEventDetailPane({
   const resolvedEventId = explicitEventId ?? providedDocument?.id ?? item?.event.id ?? null;
   const resolvedRecurrenceId =
     explicitRecurrenceId ?? providedDocument?.recurrence_id ?? item?.event.recurrence_id ?? null;
+  const docScopeKey = `${resolvedEventId ?? ''}:${resolvedRecurrenceId ?? ''}`;
+  const [deletedDocScopeKey, setDeletedDocScopeKey] = useState<string | null>(null);
+  const isDeletedScope = deletedDocScopeKey === docScopeKey;
 
   const detailQuery = useCalendarEventDetailQuery(apiClient, resolvedEventId, {
     recurrenceId: resolvedRecurrenceId,
-    enabled: Boolean(apiClient && resolvedEventId && !providedDocument && !isOffline),
+    enabled: Boolean(
+      apiClient && resolvedEventId && !providedDocument && !isOffline && !isDeletedScope,
+    ),
   });
+
+  useEffect(() => {
+    if (!isDeletedScope || !resolvedEventId || !queryClient) return;
+    queryClient.removeQueries({
+      queryKey: ['calendar', 'event', resolvedEventId],
+      type: 'inactive',
+    });
+  }, [isDeletedScope, queryClient, resolvedEventId]);
 
   const [updatedDocOverride, setUpdatedDocOverride] = useState<{
     readonly key: string;
     readonly dataUpdatedAt: number;
     readonly doc: CalendarEventDocument;
   } | null>(null);
-  const docScopeKey = `${resolvedEventId ?? ''}:${resolvedRecurrenceId ?? ''}`;
 
   // S4: Only prefer optimistic override while it is at least as fresh as detailQuery.data;
   // when a subsequent edit invalidates/refetches detailQuery, fresh server data wins immediately.
@@ -621,16 +650,10 @@ export function CalendarEventDetailPane({
   }, [guestList]);
   const showAttendeesSection = attendeeRows.length > 0 || (isReceived && Boolean(activeDoc?.organizer));
 
-  const externalGuestRecipients = useMemo(() => {
-    const statusByKey = new Map<string, CalendarAttendeeStatus>();
-    for (const entry of activeDoc?.attendee_statuses ?? []) {
-      statusByKey.set(selfAttendeeKey(entry.email), entry);
-    }
-    return externalGuestEmails.map((email) => {
-      const matched = statusByKey.get(selfAttendeeKey(email));
-      return matched?.name ? { email, name: matched.name } : { email };
-    });
-  }, [activeDoc?.attendee_statuses, externalGuestEmails]);
+  const externalGuestRecipients = useMemo(
+    () => extractEmailGuestsRecipients(activeDoc, ownEmails),
+    [activeDoc, ownEmails],
+  );
 
   const photoLookupAddresses = useMemo(() => {
     if (!showAttendeesSection) return [];
@@ -866,13 +889,29 @@ export function CalendarEventDetailPane({
   const localDeleteSendBlocked =
     !isOffline && !isSyncedCalendar && (sendingIdentitiesQuery.isLoading || !effectiveSenderId);
 
-  const invalidateCalendar = useCallback(async () => {
-    if (!queryClient) return;
-    await Promise.all([
-      queryClient.invalidateQueries({ queryKey: CALENDAR_QUERY_KEYS.root }),
-      queryClient.invalidateQueries({ queryKey: CALENDAR_QUERY_KEYS.tasksRoot }),
-    ]);
-  }, [queryClient]);
+  const invalidateCalendar = useCallback(
+    async (excludeDeletedEventId?: string) => {
+      if (!queryClient) return;
+      await Promise.all([
+        queryClient.invalidateQueries({
+          queryKey: CALENDAR_QUERY_KEYS.root,
+          ...(excludeDeletedEventId
+            ? {
+                predicate: (query) =>
+                  !(
+                    Array.isArray(query.queryKey) &&
+                    query.queryKey[0] === 'calendar' &&
+                    query.queryKey[1] === 'event' &&
+                    query.queryKey[2] === excludeDeletedEventId
+                  ),
+              }
+            : {}),
+        }),
+        queryClient.invalidateQueries({ queryKey: CALENDAR_QUERY_KEYS.tasksRoot }),
+      ]);
+    },
+    [queryClient],
+  );
 
   const executeRsvp = useCallback(
     async (status: CalendarEventResponseStatus, scope?: CalendarEventResponseScope) => {
@@ -1141,11 +1180,39 @@ export function CalendarEventDetailPane({
             displayLabel: `Delete "${activeDoc.summary || 'event'}"`,
           });
           setDeletePromptMode(null);
-          setStatusMessage(
-            hasExternalGuests && options.notifyAttendees !== false
-              ? 'Delete queued — confirm guest cancellation when online.'
-              : 'Delete queued — will sync when online.',
-          );
+          if (!suppressDeleteToast) {
+            if (queuedRecord?.id) {
+              showOfflineDeleteToast({
+                id: `calendar-delete-${activeDoc.id}`,
+                title: activeDoc.summary,
+                singularLabel: 'event',
+                queueEngine,
+                mutationIds: queuedRecord.id,
+                onCancelled: () => {
+                  onRestored?.(activeDoc.id);
+                },
+                onNeedsServerRestore: async () => {
+                  if (!apiClient) return;
+                  await restoreCalendarTrashItem(apiClient, activeDoc.id);
+                  onRestored?.(activeDoc.id);
+                  await invalidateCalendar();
+                },
+                onUndoError: (err) => {
+                  showToast({
+                    message: getErrorMessage(err, 'Could not undo event delete.'),
+                    tone: 'error',
+                  });
+                },
+              });
+            } else {
+              showTrashToast({
+                id: `calendar-delete-${activeDoc.id}`,
+                title: activeDoc.summary,
+                singularLabel: 'event',
+                offline: true,
+              });
+            }
+          }
           onDeleted?.({
             eventId: activeDoc.id,
             title: activeDoc.summary,
@@ -1174,25 +1241,48 @@ export function CalendarEventDetailPane({
               ? externalGuestEmails
               : undefined,
         });
+        setDeletedDocScopeKey(docScopeKey);
         setDeletePromptMode(null);
-        // Remove the deleted event's detail query immediately before invoking onDeleted / invalidation
-        // so the closing pane never triggers a stale GET 404.
-        queryClient?.removeQueries({
+        // Cancel any in-flight detail fetch and exclude the deleted event detail from
+        // invalidation so closing animations never trigger a stale GET 404.
+        void queryClient?.cancelQueries({
           queryKey: ['calendar', 'event', activeDoc.id],
         });
         const movedToTrash =
           !options.notifyAttendees &&
           (!resolvedDeleteScope || resolvedDeleteScope === 'series') &&
           options.followingTasksAction !== 'delete';
+        if (!suppressDeleteToast && movedToTrash) {
+          showTrashToast({
+            id: `calendar-delete-${activeDoc.id}`,
+            title: activeDoc.summary,
+            series: Boolean(isRecurring && resolvedDeleteScope === 'series'),
+            singularLabel: 'event',
+            onUndo: async () => {
+              await restoreCalendarTrashItem(apiClient, activeDoc.id);
+              onRestored?.(activeDoc.id);
+              await invalidateCalendar();
+            },
+            onUndoError: (err) => {
+              showToast({
+                message: getErrorMessage(err, 'Could not restore event.'),
+                tone: 'error',
+              });
+            },
+          });
+        }
         onDeleted?.({
           eventId: activeDoc.id,
           title: activeDoc.summary,
           series: Boolean(isRecurring && resolvedDeleteScope === 'series'),
+          scope: resolvedDeleteScope,
+          recurrenceId: resolvedRecurrenceId,
+          occurrenceStart: activeDoc.start,
           queuedOffline: false,
           followingTasksAction: options.followingTasksAction,
           ...(movedToTrash ? { movedToTrash: true } : {}),
         });
-        void invalidateCalendar();
+        void invalidateCalendar(activeDoc.id);
       } catch (err) {
         setErrorMessage(getErrorMessage(err, 'Could not delete event.'));
       } finally {
@@ -1203,6 +1293,7 @@ export function CalendarEventDetailPane({
       activeDoc,
       apiClient,
       busyAction,
+      docScopeKey,
       externalGuestEmails,
       hasExternalGuests,
       invalidateCalendar,
@@ -1210,9 +1301,11 @@ export function CalendarEventDetailPane({
       isRecurring,
       isSyncedCalendar,
       onDeleted,
+      onRestored,
       queryClient,
       queueEngine,
       resolvedRecurrenceId,
+      suppressDeleteToast,
       wave2StagingStore,
     ],
   );
@@ -1282,6 +1375,75 @@ export function CalendarEventDetailPane({
     resolvedRecurrenceId,
     shouldPromptGuestCancel,
   ]);
+
+  const autoActionHandledKeyRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (initialAction !== 'delete') {
+      autoActionHandledKeyRef.current = null;
+      return;
+    }
+    if (!hasFullEventDocument || !activeDoc || isReadOnly || busyAction) {
+      return;
+    }
+    const triggerKey = `${docScopeKey}:delete`;
+    if (autoActionHandledKeyRef.current === triggerKey) {
+      return;
+    }
+    autoActionHandledKeyRef.current = triggerKey;
+    handleRequestDelete();
+  }, [
+    activeDoc,
+    busyAction,
+    docScopeKey,
+    handleRequestDelete,
+    hasFullEventDocument,
+    initialAction,
+    isReadOnly,
+  ]);
+
+  const mailVipsQuery = useQuery({
+    queryKey: MAIL_QUERY_KEYS.vips,
+    enabled: Boolean(queryClient && apiClient && !isOffline && selectedPerson !== null),
+    staleTime: 60_000,
+    queryFn: async ({ signal }) => {
+      if (!apiClient) {
+        return { items: [], resolved_emails: [] };
+      }
+      const res = await apiClient.GET('/api/v1/mail/vips', { signal });
+      return res.response.ok && res.data ? res.data : { items: [], resolved_emails: [] };
+    },
+  });
+
+  const selectedPersonVipState = useMemo(() => {
+    const rawAddr = selectedPerson?.person.address;
+    if (!rawAddr) {
+      return { isVip: false, vipId: null as string | null };
+    }
+    const key = selfAttendeeKey(rawAddr);
+    const data =
+      mailVipsQuery.data ??
+      queryClient?.getQueryData<{
+        readonly items?: readonly {
+          readonly id: string;
+          readonly email_address?: string;
+          readonly emails?: readonly string[];
+        }[];
+        readonly resolved_emails?: readonly string[];
+      }>(MAIL_QUERY_KEYS.vips);
+    if (!data) {
+      return { isVip: false, vipId: null as string | null };
+    }
+    const matchedItem = (data.items ?? []).find(
+      (vip) =>
+        (vip.email_address && selfAttendeeKey(vip.email_address) === key) ||
+        (vip.emails ?? []).some((e) => selfAttendeeKey(e) === key),
+    );
+    const inResolved = (data.resolved_emails ?? []).some((e) => selfAttendeeKey(e) === key);
+    return {
+      isVip: Boolean(matchedItem || inResolved),
+      vipId: matchedItem?.id ?? null,
+    };
+  }, [mailVipsQuery.data, queryClient, selectedPerson?.person.address]);
 
   const writableCalendars = useMemo(() => filterWritableCalendars(calendars), [calendars]);
   const moveCalendarTargets = useMemo(
@@ -3251,9 +3413,13 @@ export function CalendarEventDetailPane({
         photoUrl={selectedPerson?.photoUrl}
         photoSource={selectedPerson?.photoSource}
         instanceUrl={instanceUrl}
-        isVip={false}
+        isVip={selectedPersonVipState.isVip}
+        vipId={selectedPersonVipState.vipId}
         isOffline={isOffline}
         apiClient={apiClient}
+        onVipChanged={() => {
+          void queryClient?.invalidateQueries({ queryKey: MAIL_QUERY_KEYS.vips });
+        }}
         onClose={() => setSelectedPerson(null)}
       />
 

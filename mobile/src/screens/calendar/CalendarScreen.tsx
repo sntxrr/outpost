@@ -155,6 +155,7 @@ import {
   canDeleteEventImmediately,
   collectOwnCalendarEmails,
   eventHasExternalGuests,
+  extractEmailGuestsRecipients,
   extractExternalAttendeeEmails,
   isReceivedInvitation,
 } from './calendar-event-guests';
@@ -278,6 +279,44 @@ function sanitizeIcsFilename(summary: string, eventId: string): string {
     .replace(/[^a-zA-Z0-9._-]+/g, '_')
     .replace(/^_+|_+$/g, '');
   return `${slug || eventId}.ics`;
+}
+
+interface OptimisticEventHide {
+  readonly key: string;
+  readonly eventId: string;
+  readonly scope?: CalendarEventEditScope;
+  readonly recurrenceId?: string | null;
+  readonly occurrenceStart?: string | null;
+  readonly createdOffline: boolean;
+  readonly dataUpdatedAtSnapshot: number;
+}
+
+function matchesOptimisticEventHide(
+  item: CalendarEventResource,
+  hide: OptimisticEventHide,
+): boolean {
+  if (item.id !== hide.eventId) {
+    return false;
+  }
+  if (hide.scope === 'occurrence') {
+    if (hide.recurrenceId) {
+      return item.recurrence_id === hide.recurrenceId;
+    }
+    if (hide.occurrenceStart) {
+      return item.start === hide.occurrenceStart;
+    }
+    return false;
+  }
+  if (hide.scope === 'following') {
+    if (hide.recurrenceId && item.recurrence_id) {
+      return item.recurrence_id >= hide.recurrenceId;
+    }
+    if (hide.occurrenceStart) {
+      return item.start >= hide.occurrenceStart;
+    }
+    return false;
+  }
+  return true;
 }
 
 function getInFlightVisibilitySet(queryClient: QueryClient): Set<string> {
@@ -726,9 +765,10 @@ function CalendarScreenInner({
   const [recurringPrompt, setRecurringPrompt] = useState<PendingRecurringScopePrompt | null>(null);
   const [guestConfirmPlan, setGuestConfirmPlan] = useState<GestureEventEditPlan | null>(null);
   const [selectedGestureSenderId, setSelectedGestureSenderId] = useState<string | null>(null);
-  const [optimisticDeletedEventIds, setOptimisticDeletedEventIds] = useState<ReadonlySet<string>>(
-    () => new Set(),
-  );
+  const [optimisticEventHides, setOptimisticEventHides] = useState<
+    readonly OptimisticEventHide[]
+  >([]);
+  const [pendingDetailAutoDeleteKey, setPendingDetailAutoDeleteKey] = useState<string | null>(null);
   const [agendaLongPressItem, setAgendaLongPressItem] = useState<ProjectedScheduleItem | null>(
     null,
   );
@@ -1171,7 +1211,7 @@ function CalendarScreenInner({
   useEffect(() => {
     if (prevIsOfflineRef.current && !isOffline) {
       setOptimisticTaskOverrides({});
-      setOptimisticDeletedEventIds(new Set());
+      setOptimisticEventHides([]);
       void queryClient.invalidateQueries({ queryKey: CALENDAR_QUERY_KEYS.root });
       void queryClient.invalidateQueries({ queryKey: CALENDAR_QUERY_KEYS.birthdaysRoot });
       void queryClient.invalidateQueries({ queryKey: CALENDAR_QUERY_KEYS.tasksRoot });
@@ -1198,12 +1238,24 @@ function CalendarScreenInner({
   }, [optimisticTaskOverrides, tasksQuery.data]);
 
   const rawOccurrenceItems = occurrencesQuery.data?.items ?? EMPTY_OCCURRENCES;
+  const activeOptimisticEventHides = useMemo(
+    () =>
+      optimisticEventHides.filter(
+        (hide) =>
+          hide.createdOffline ||
+          isOffline ||
+          occurrencesQuery.dataUpdatedAt <= hide.dataUpdatedAtSnapshot,
+      ),
+    [isOffline, occurrencesQuery.dataUpdatedAt, optimisticEventHides],
+  );
   const occurrenceItems = useMemo(
     () =>
-      optimisticDeletedEventIds.size === 0
+      activeOptimisticEventHides.length === 0
         ? rawOccurrenceItems
-        : rawOccurrenceItems.filter((item) => !optimisticDeletedEventIds.has(item.id)),
-    [optimisticDeletedEventIds, rawOccurrenceItems],
+        : rawOccurrenceItems.filter(
+            (item) => !activeOptimisticEventHides.some((hide) => matchesOptimisticEventHide(item, hide)),
+          ),
+    [activeOptimisticEventHides, rawOccurrenceItems],
   );
   const allowOfflineCalendarFallback = isOffline || calendarsQuery.isError || !apiClient;
   const projectionCalendars = useMemo(
@@ -1595,7 +1647,7 @@ function CalendarScreenInner({
             setInlineNotice('Pending Changes unavailable.');
             return;
           }
-          await enqueueCalendarEventPatch(queueEngine, wave2StagingStore, {
+          const queuedRecord = await enqueueCalendarEventPatch(queueEngine, wave2StagingStore, {
             serverEventId: plan.item.event.id,
             ifMatch: plan.document?.etag ?? plan.item.event.etag ?? null,
             patch: plan.patch,
@@ -1616,6 +1668,12 @@ function CalendarScreenInner({
               label: 'Undo',
               undo: true,
               run: async () => {
+                if (queuedRecord?.id) {
+                  const cancelRes = await queueEngine.cancelItem(queuedRecord.id);
+                  if (cancelRes.status === 'cancelled') {
+                    return;
+                  }
+                }
                 await enqueueCalendarEventPatch(queueEngine, wave2StagingStore, {
                   serverEventId: plan.item.event.id,
                   ifMatch: plan.document?.etag ?? plan.item.event.etag ?? null,
@@ -1836,7 +1894,7 @@ function CalendarScreenInner({
       const hasExternalAttendees = isOffline
         ? doc
           ? docHasExternalGuests || (isSyncedCalendar && docIsReceived)
-          : item.event.has_guests === false && !item.event.participation
+          : item.event.has_guests === false
             ? false
             : item.event.has_guests === true ||
               Boolean(item.event.participation) ||
@@ -2148,12 +2206,11 @@ function CalendarScreenInner({
   }, []);
 
   const restoreOptimisticallyDeletedEvent = useCallback((eventId: string) => {
-    setOptimisticDeletedEventIds((prev) => {
-      if (!prev.has(eventId)) return prev;
-      const next = new Set(prev);
-      next.delete(eventId);
-      return next;
-    });
+    setOptimisticEventHides((prev) =>
+      prev.some((entry) => entry.eventId === eventId)
+        ? prev.filter((entry) => entry.eventId !== eventId)
+        : prev,
+    );
   }, []);
 
   const handleEventDeleted = useCallback(
@@ -2161,18 +2218,30 @@ function CalendarScreenInner({
       readonly eventId: string;
       readonly title?: string;
       readonly series?: boolean;
+      readonly scope?: CalendarEventEditScope;
+      readonly recurrenceId?: string | null;
+      readonly occurrenceStart?: string | null;
       readonly queuedOffline: boolean;
       readonly mutationId?: string | null;
       readonly movedToTrash?: boolean;
     }) => {
       // Close open detail sheet / panel immediately so the Undo toast is clearly visible.
+      setPendingDetailAutoDeleteKey(null);
       setSelectedItemKey(null);
       setPhoneDetailEvent(null);
-      setOptimisticDeletedEventIds((prev) => {
-        const next = new Set(prev);
-        next.add(info.eventId);
-        return next;
-      });
+      const hideEntry: OptimisticEventHide = {
+        key: `${info.eventId}:${info.scope ?? 'all'}:${info.recurrenceId ?? info.occurrenceStart ?? ''}`,
+        eventId: info.eventId,
+        scope: info.scope,
+        recurrenceId: info.recurrenceId ?? null,
+        occurrenceStart: info.occurrenceStart ?? null,
+        createdOffline: info.queuedOffline,
+        dataUpdatedAtSnapshot: occurrencesQuery.dataUpdatedAt,
+      };
+      setOptimisticEventHides((prev) => [
+        ...prev.filter((entry) => entry.key !== hideEntry.key),
+        hideEntry,
+      ]);
 
       const restoreOnServer = async () => {
         restoreOptimisticallyDeletedEvent(info.eventId);
@@ -2232,7 +2301,13 @@ function CalendarScreenInner({
         });
       }
     },
-    [apiClient, queryClient, queueEngine, restoreOptimisticallyDeletedEvent],
+    [
+      apiClient,
+      occurrencesQuery.dataUpdatedAt,
+      queryClient,
+      queueEngine,
+      restoreOptimisticallyDeletedEvent,
+    ],
   );
 
   const writableCalendars = useMemo(
@@ -2337,20 +2412,11 @@ function CalendarScreenInner({
     async (item: ProjectedEventItem) => {
       try {
         const doc = await resolveEventDocumentForAction(item);
-        const externalEmails = extractExternalAttendeeEmails(doc, ownCalendarEmails);
-        if (externalEmails.length === 0) return;
-        const nameByEmail = new Map<string, string>();
-        for (const entry of doc?.attendee_statuses ?? []) {
-          if (entry.name) {
-            nameByEmail.set(entry.email.trim().toLowerCase(), entry.name);
-          }
-        }
+        const recipients = extractEmailGuestsRecipients(doc, ownCalendarEmails);
+        if (recipients.length === 0) return;
         openComposer({
           mode: 'new',
-          to: externalEmails.map((email) => {
-            const name = nameByEmail.get(email.trim().toLowerCase());
-            return name ? { email, name } : { email };
-          }),
+          to: recipients,
           subject: item.title || undefined,
           source: 'other',
         });
@@ -2417,6 +2483,7 @@ function CalendarScreenInner({
       try {
         const doc = await resolveEventDocumentForAction(item);
         if (!doc || !canDeleteEventImmediately(doc, ownCalendarEmails)) {
+          setPendingDetailAutoDeleteKey(item.key);
           handleSelectEventInternal(item);
           return;
         }
@@ -2525,9 +2592,9 @@ function CalendarScreenInner({
     const cachedDoc = queryClient.getQueryData<CalendarEventDocument>(
       CALENDAR_QUERY_KEYS.eventDetail(ev.event.id, ev.event.recurrence_id),
     );
-    const hasGuests = cachedDoc
-      ? eventHasExternalGuests(cachedDoc)
-      : eventHasExternalGuests(ev.event);
+    const hasEmailableGuests = cachedDoc
+      ? extractEmailGuestsRecipients(cachedDoc, ownCalendarEmails).length > 0
+      : eventHasExternalGuests(ev.event) || isReceivedInvitation(ev.event, ownCalendarEmails);
     const moveTargets = writableCalendars.filter((c) => c.id !== ev.calendar.id);
     const actions: ActionSheetAction[] = [
       {
@@ -2579,7 +2646,7 @@ function CalendarScreenInner({
         onPress: () => setAgendaMoveEvent(ev),
       });
     }
-    if (hasGuests) {
+    if (hasEmailableGuests) {
       actions.push({
         id: 'email-guests',
         label: 'Email guests',
@@ -2619,6 +2686,7 @@ function CalendarScreenInner({
     handleSelectTaskInternal,
     handleToggleTaskInternal,
     isOffline,
+    ownCalendarEmails,
     pendingTaskIds,
     queryClient,
     resolveEventDocumentForAction,
@@ -3410,12 +3478,19 @@ function CalendarScreenInner({
               isOffline={isOffline}
               instanceUrl={instanceUrl}
               ownEmails={ownCalendarEmails}
+              initialAction={
+                pendingDetailAutoDeleteKey === detailPanelContext.item.key ? 'delete' : null
+              }
+              suppressDeleteToast
               openWebBrowser={openWebBrowser}
               linkedTasksSlot={renderEventLinkedTasks?.(detailPanelContext.item)}
               presentation="panel"
               onEdit={handleOpenEditEvent}
               onDeleted={handleEventDeleted}
-              onClose={detailPanelContext.onClose}
+              onClose={() => {
+                setPendingDetailAutoDeleteKey(null);
+                detailPanelContext.onClose();
+              }}
               closeButtonTestID="calendar-detail-panel-close"
             />
           )
@@ -3756,6 +3831,7 @@ function CalendarScreenInner({
         detents={['max']}
         maxHeightRatio={0.76}
         onDismiss={() => {
+          setPendingDetailAutoDeleteKey(null);
           setPhoneDetailEvent(null);
           setPhoneDetailBirthday(null);
         }}
@@ -3776,12 +3852,19 @@ function CalendarScreenInner({
             isOffline={isOffline}
             instanceUrl={instanceUrl}
             ownEmails={ownCalendarEmails}
+            initialAction={
+              pendingDetailAutoDeleteKey === phoneDetailEvent.key ? 'delete' : null
+            }
+            suppressDeleteToast
             openWebBrowser={openWebBrowser}
             linkedTasksSlot={renderEventLinkedTasks?.(phoneDetailEvent)}
             presentation="sheet"
             onEdit={handleOpenEditEvent}
             onDeleted={handleEventDeleted}
-            onClose={() => setPhoneDetailEvent(null)}
+            onClose={() => {
+              setPendingDetailAutoDeleteKey(null);
+              setPhoneDetailEvent(null);
+            }}
             closeButtonTestID="calendar-event-detail-modal-close"
           />
         ) : phoneDetailBirthday ? (

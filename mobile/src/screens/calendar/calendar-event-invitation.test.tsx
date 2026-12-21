@@ -101,12 +101,21 @@ function makeSyncedSoloDoc(overrides: Partial<CalendarEventDocument> = {}): Cale
   };
 }
 
+const activeTestQueryClients: QueryClient[] = [];
+
+function clearActiveTestQueryClients() {
+  while (activeTestQueryClients.length > 0) {
+    activeTestQueryClients.pop()?.clear();
+  }
+}
+
 async function renderWithHost(ui: React.ReactElement, queryClient?: QueryClient) {
   const client =
     queryClient ??
     new QueryClient({
       defaultOptions: { queries: { retry: false, gcTime: 0 } },
     });
+  activeTestQueryClients.push(client);
   const width = 390;
   const height = 844;
   jest.spyOn(Dimensions, 'get').mockReturnValue({ width, height, scale: 2, fontScale: 1 });
@@ -130,6 +139,7 @@ async function renderWithHost(ui: React.ReactElement, queryClient?: QueryClient)
 describe('Ticket #1215 — CalendarEventEditorSheet Event <-> Invitation & hidden self preservation', () => {
   afterEach(async () => {
     await cleanup();
+    clearActiveTestQueryClients();
     resetToastStore();
     jest.restoreAllMocks();
   });
@@ -137,10 +147,30 @@ describe('Ticket #1215 — CalendarEventEditorSheet Event <-> Invitation & hidde
   it('hides self on a solo synced Event, edits without guest prompt, and preserves hidden self when promoting Event -> Sent Invitation and reverting Sent Invitation -> Event', async () => {
     const patchCalls: { readonly body: Record<string, unknown>; readonly query?: Record<string, unknown> }[] = [];
     const apiClient = {
-      GET: jest.fn(async () => ({
-        data: { items: [] },
-        response: { ok: true, status: 200, headers: new Headers() },
-      })),
+      GET: jest.fn(async (reqPath: string) => {
+        if (reqPath === '/api/v1/mail/vips') {
+          return {
+            data: {
+              items: [
+                {
+                  id: 'mvp_bob',
+                  email_address: 'bob@example.org',
+                  emails: ['bob@example.org'],
+                  display_name: 'Bob Builder',
+                  kind: 'email',
+                  created_at: '2026-12-01T00:00:00Z',
+                },
+              ],
+              resolved_emails: ['bob@example.org'],
+            },
+            response: { ok: true, status: 200, headers: new Headers() },
+          };
+        }
+        return {
+          data: { items: [] },
+          response: { ok: true, status: 200, headers: new Headers() },
+        };
+      }),
       PATCH: jest.fn(
         async (
           _path: string,
@@ -261,6 +291,7 @@ describe('Ticket #1215 — CalendarEventEditorSheet Event <-> Invitation & hidde
 describe('Ticket #1215 — CalendarEventDetailPane Event <-> Invitation, immediate close on delete, cross-app links & detail ⋯ menu', () => {
   afterEach(async () => {
     await cleanup();
+    clearActiveTestQueryClients();
     resetToastStore();
     closeAllOverlayDetails();
     resetComposerBus();
@@ -273,10 +304,30 @@ describe('Ticket #1215 — CalendarEventDetailPane Event <-> Invitation, immedia
       response: { ok: true, status: 204, headers: new Headers() },
     }));
     const apiClient = {
-      GET: jest.fn(async () => ({
-        data: { items: [] },
-        response: { ok: true, status: 200, headers: new Headers() },
-      })),
+      GET: jest.fn(async (reqPath: string) => {
+        if (reqPath === '/api/v1/mail/vips') {
+          return {
+            data: {
+              items: [
+                {
+                  id: 'mvp_bob',
+                  email_address: 'bob@example.org',
+                  emails: ['bob@example.org'],
+                  display_name: 'Bob Builder',
+                  kind: 'email',
+                  created_at: '2026-12-01T00:00:00Z',
+                },
+              ],
+              resolved_emails: ['bob@example.org'],
+            },
+            response: { ok: true, status: 200, headers: new Headers() },
+          };
+        }
+        return {
+          data: { items: [] },
+          response: { ok: true, status: 200, headers: new Headers() },
+        };
+      }),
       DELETE: deleteMock,
     } as unknown as OutpostApiClient;
 
@@ -355,9 +406,9 @@ describe('Ticket #1215 — CalendarEventDetailPane Event <-> Invitation, immedia
     expect(screen.queryByTestId('calendar-detail-attendee-Alice.Sync@Gmail.COM')).toBeNull();
   });
 
-  it('invokes onDeleted immediately before invalidateQueries resolves so detail closes without firing a stale 404', async () => {
+  it('invokes onDeleted immediately before invalidateQueries resolves on the query-backed detail path so no stale 404 fires, and emits Trash/Undo toast standalone', async () => {
     const queryClient = new QueryClient({
-      defaultOptions: { queries: { retry: false, gcTime: 0 } },
+      defaultOptions: { queries: { retry: false, gcTime: 60_000 } },
     });
     const doc = makeSyncedSoloDoc({
       id: 'evt_immediate_del',
@@ -368,21 +419,21 @@ describe('Ticket #1215 — CalendarEventDetailPane Event <-> Invitation, immedia
       has_guests: false,
       participation: undefined,
     });
-    queryClient.setQueryData(CALENDAR_QUERY_KEYS.eventDetail(doc.id, null), doc);
 
     let resolveInvalidation!: () => void;
     const pendingInvalidation = new Promise<void>((resolve) => {
       resolveInvalidation = resolve;
     });
-    const invalidateSpy = jest
-      .spyOn(queryClient, 'invalidateQueries')
-      .mockImplementation(() => pendingInvalidation);
 
     let detailGetCount = 0;
+    const restoreCalls: string[] = [];
     const apiClient = {
       GET: jest.fn(async (reqPath: string) => {
         if (reqPath === '/api/v1/calendar/events/{id}') {
           detailGetCount += 1;
+          if (detailGetCount === 1) {
+            return { data: doc, response: { ok: true, status: 200, headers: new Headers() } };
+          }
           return {
             data: undefined,
             response: { ok: false, status: 404, headers: new Headers() },
@@ -394,6 +445,13 @@ describe('Ticket #1215 — CalendarEventDetailPane Event <-> Invitation, immedia
         data: undefined,
         response: { ok: true, status: 204, headers: new Headers() },
       })),
+      POST: jest.fn(async (reqPath: string, opts?: { params?: { path?: { id?: string } } }) => {
+        if (reqPath === '/api/v1/calendar/trash/{id}/restore') {
+          restoreCalls.push(opts?.params?.path?.id ?? '');
+          return { data: doc, response: { ok: true, status: 200, headers: new Headers() } };
+        }
+        return { data: {}, response: { ok: true, status: 200, headers: new Headers() } };
+      }),
     } as unknown as OutpostApiClient;
 
     const events: string[] = [];
@@ -401,9 +459,10 @@ describe('Ticket #1215 — CalendarEventDetailPane Event <-> Invitation, immedia
       events.push('onDeleted');
     });
 
+    // Omit `eventDocument` so `useCalendarEventDetailQuery` genuinely fetches GET /api/v1/calendar/events/{id}
     await renderWithHost(
       <CalendarEventDetailPane
-        eventDocument={doc}
+        eventId={doc.id}
         calendars={[LOCAL_WORK_CAL]}
         apiClient={apiClient}
         onDeleted={onDeleted}
@@ -411,16 +470,34 @@ describe('Ticket #1215 — CalendarEventDetailPane Event <-> Invitation, immedia
       queryClient,
     );
 
+    await waitFor(() => {
+      expect(detailGetCount).toBe(1);
+      expect(
+        screen.getByTestId('calendar-detail-delete-button').props.accessibilityState?.disabled,
+      ).toBe(false);
+    });
+
+    const invalidateSpy = jest
+      .spyOn(queryClient, 'invalidateQueries')
+      .mockImplementation(() => pendingInvalidation);
+
     await fireEvent.press(screen.getByTestId('calendar-detail-delete-button'));
 
     await waitFor(() => {
       expect(onDeleted).toHaveBeenCalledTimes(1);
     });
-    // onDeleted ran BEFORE invalidateQueries resolved, and detail cache was removed (no stale GET 404)
+    // onDeleted ran BEFORE invalidateQueries resolved, detail cache was removed, and zero post-delete GET 404 fired
     expect(events).toEqual(['onDeleted']);
     expect(invalidateSpy).toHaveBeenCalled();
     expect(queryClient.getQueryData(CALENDAR_QUERY_KEYS.eventDetail(doc.id, null))).toBeUndefined();
-    expect(detailGetCount).toBe(0);
+    expect(detailGetCount).toBe(1);
+
+    // Standalone detail pane (Search / OverlayDetailHost) emits unified Trash toast with working Undo
+    expect(await screen.findByLabelText('Moved "Quick Sync" to Trash')).toBeTruthy();
+    await fireEvent.press(screen.getByTestId('toast-action'));
+    await waitFor(() => {
+      expect(restoreCalls).toEqual(['evt_immediate_del']);
+    });
     resolveInvalidation();
   });
 
@@ -432,10 +509,30 @@ describe('Ticket #1215 — CalendarEventDetailPane Event <-> Invitation, immedia
     const duplicateCalls: unknown[] = [];
     const patchCalls: unknown[] = [];
     const apiClient = {
-      GET: jest.fn(async () => ({
-        data: { items: [] },
-        response: { ok: true, status: 200, headers: new Headers() },
-      })),
+      GET: jest.fn(async (reqPath: string) => {
+        if (reqPath === '/api/v1/mail/vips') {
+          return {
+            data: {
+              items: [
+                {
+                  id: 'mvp_bob',
+                  email_address: 'bob@example.org',
+                  emails: ['bob@example.org'],
+                  display_name: 'Bob Builder',
+                  kind: 'email',
+                  created_at: '2026-12-01T00:00:00Z',
+                },
+              ],
+              resolved_emails: ['bob@example.org'],
+            },
+            response: { ok: true, status: 200, headers: new Headers() },
+          };
+        }
+        return {
+          data: { items: [] },
+          response: { ok: true, status: 200, headers: new Headers() },
+        };
+      }),
       POST: jest.fn(async (reqPath: string, opts: unknown) => {
         if (reqPath === '/api/v1/calendar/events/{id}/duplicate') {
           duplicateCalls.push(opts);
@@ -501,9 +598,12 @@ describe('Ticket #1215 — CalendarEventDetailPane Event <-> Invitation, immedia
     expect(getOverlayDetailStack().some((e) => e.target.kind === 'email-message' && e.target.id === 'msg_linked_42')).toBe(true);
     closeAllOverlayDetails();
 
-    // 2) Tapping an Attendee row opens PersonActionSheet
+    // 2) Tapping an Attendee row opens PersonActionSheet with accurate Mail VIP state
     await fireEvent.press(screen.getByTestId('calendar-detail-attendee-bob@example.org'));
     expect(await screen.findByTestId('person-action-sheet')).toBeTruthy();
+    await waitFor(() => {
+      expect(screen.getByText('Remove from VIP')).toBeTruthy();
+    });
     await fireEvent.press(screen.getByTestId('person-sheet-close'));
 
     // 3) Detail ⋯ menu -> Email guests (only external guests, never self!)
@@ -573,6 +673,41 @@ describe('Ticket #1215 — CalendarEventDetailPane Event <-> Invitation, immedia
     );
     await fireEvent.press(screen.getByTestId('calendar-birthday-open-contact'));
     expect(getOverlayDetailStack().some((e) => e.target.kind === 'contact' && e.target.id === 'cnt_maya')).toBe(true);
+
+    await cleanup();
+
+    // 8) 1-on-1 Received Invitation (has_guests=false, external organizer): Email guests includes the external organizer
+    composerSeeds.length = 0;
+    const oneOnOneInvite = makeSyncedSoloDoc({
+      id: 'evt_1on1_email_org',
+      summary: '1:1 Sync',
+      has_guests: false,
+      organizer: 'boss@external.org',
+      participation: 'accepted',
+      attendees: ['Alice.Sync@Gmail.COM'],
+      attendee_statuses: [
+        { email: 'Alice.Sync@Gmail.COM', name: 'Alice', is_self: true, status: 'accepted' },
+      ],
+    });
+    await renderWithHost(
+      <CalendarEventDetailPane
+        eventDocument={oneOnOneInvite}
+        calendars={[SYNCED_GOOGLE_CAL, LOCAL_WORK_CAL]}
+        apiClient={apiClient}
+      />,
+    );
+    await fireEvent.press(screen.getByTestId('calendar-detail-more-button'));
+    await fireEvent.press(
+      await screen.findByTestId('calendar-detail-actions-sheet-action-email-guests'),
+    );
+    expect(composerSeeds).toEqual([
+      expect.objectContaining({
+        mode: 'new',
+        subject: '1:1 Sync',
+        to: [{ email: 'boss@external.org' }],
+      }),
+    ]);
+
     void Sharing;
     } finally {
       unsubscribeComposer();
@@ -587,6 +722,7 @@ describe('Ticket #1215 — CalendarScreen offline cancel-by-ID Undo, online Tras
 
   afterEach(async () => {
     await cleanup();
+    clearActiveTestQueryClients();
     resetToastStore();
     closeAllOverlayDetails();
     resetComposerBus();
@@ -805,5 +941,98 @@ describe('Ticket #1215 — CalendarScreen offline cancel-by-ID Undo, online Tras
     expect(
       await screen.findByLabelText('Moved "Weekly Planning" to Trash'),
     ).toBeTruthy();
+  });
+
+  it('keeps sibling occurrences visible when deleting a single occurrence of a repeating event, and triggers delete scope directly from Agenda long-press Delete', async () => {
+    const deleteCalls: unknown[] = [];
+    const occ1: CalendarEventResource = {
+      id: 'evt_standup_series',
+      calendar_id: LOCAL_WORK_CAL.id,
+      summary: 'Daily Standup',
+      start: '2026-12-09T14:00:00Z',
+      end: '2026-12-09T14:30:00Z',
+      recurrence_id: '2026-12-09T14:00:00Z',
+      editable_start: true,
+      recurring: true,
+      etag: '"standup-1"',
+      has_guests: false,
+    };
+    const occ2: CalendarEventResource = {
+      ...occ1,
+      start: '2026-12-10T14:00:00Z',
+      end: '2026-12-10T14:30:00Z',
+      recurrence_id: '2026-12-10T14:00:00Z',
+    };
+    let liveOccurrences: CalendarEventResource[] = [occ1, occ2];
+
+    const doc1 = makeSyncedSoloDoc({
+      id: occ1.id,
+      calendar_id: LOCAL_WORK_CAL.id,
+      summary: occ1.summary,
+      start: occ1.start,
+      end: occ1.end,
+      recurring: true,
+      recurrence_id: occ1.recurrence_id,
+      has_guests: false,
+      participation: undefined,
+      attendees: [],
+      attendee_statuses: [],
+    });
+
+    const apiClient = {
+      GET: jest.fn(async (reqPath: string) => {
+        if (reqPath === '/api/v1/calendars') {
+          return {
+            data: { items: [LOCAL_WORK_CAL] },
+            response: { ok: true, status: 200, headers: new Headers() },
+          };
+        }
+        if (reqPath === '/api/v1/calendar/occurrences') {
+          return {
+            data: { items: liveOccurrences, incomplete: false },
+            response: { ok: true, status: 200, headers: new Headers() },
+          };
+        }
+        if (reqPath === '/api/v1/calendar/events/{id}') {
+          return { data: doc1, response: { ok: true, status: 200, headers: new Headers() } };
+        }
+        return { data: { items: [] }, response: { ok: true, status: 200, headers: new Headers() } };
+      }),
+      DELETE: jest.fn(async (reqPath: string, opts: { params?: { query?: { scope?: string; recurrence_id?: string } } }) => {
+        if (reqPath === '/api/v1/calendar/events/{id}') {
+          deleteCalls.push(opts);
+          if (opts?.params?.query?.scope === 'occurrence') {
+            liveOccurrences = [occ2];
+          }
+        }
+        return { data: undefined, response: { ok: true, status: 204, headers: new Headers() } };
+      }),
+    } as unknown as OutpostApiClient;
+
+    await renderWithHost(
+      <CalendarScreen
+        apiClient={apiClient}
+        initialDate="2026-12-09"
+        initialView="agenda"
+        deviceTimeZone="UTC"
+        now={new Date('2026-12-09T12:00:00Z')}
+      />,
+    );
+
+    const rows = await screen.findAllByTestId('calendar-agenda-event-evt_standup_series');
+    expect(rows).toHaveLength(2);
+
+    // Long-pressing first occurrence and choosing Delete immediately opens the recurring delete scope sheet
+    await fireEvent(rows[0]!, 'longPress');
+    await fireEvent.press(await screen.findByTestId('calendar-agenda-action-sheet-action-delete'));
+    await fireEvent.press(await screen.findByTestId('calendar-delete-scope-occurrence'));
+
+    await waitFor(() => {
+      expect(deleteCalls).toHaveLength(1);
+    });
+    // Sibling occurrence (Dec 10) remains visible while only Dec 9 was removed!
+    await waitFor(() => {
+      expect(screen.getAllByTestId('calendar-agenda-event-evt_standup_series')).toHaveLength(1);
+    });
   });
 });

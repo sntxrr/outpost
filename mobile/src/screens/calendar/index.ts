@@ -215,6 +215,7 @@ export {
   canDeleteEventImmediately,
   collectOwnCalendarEmails,
   eventHasExternalGuests,
+  extractEmailGuestsRecipients,
   extractExternalAttendeeEmails,
   filterExternalAttendees,
   isReceivedInvitation,
@@ -225,6 +226,7 @@ export {
   selfEmailSet,
   splitEditableAttendees,
   type AttendeeStatusEntry,
+  type EmailGuestRecipient,
   type EventGuestSummary,
   type ReadOnlyGuestList,
 } from './calendar-event-guests';
