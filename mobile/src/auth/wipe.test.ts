@@ -4,6 +4,8 @@ import path from 'node:path';
 
 import { QueryClient } from '@tanstack/react-query';
 
+import * as outpostTus from '../../modules/outpost-tus/src';
+
 import type {
   AuthCredentialRecord,
   RegisterTerminalWipeOptions,
@@ -35,6 +37,11 @@ import {
   registerDeviceWipeParticipants,
   runStartupWipeRecovery,
 } from './wipe';
+
+jest.mock('../../modules/outpost-tus/src', () => ({
+  ...jest.requireActual('../../modules/outpost-tus/src'),
+  cancelAllTransfers: jest.fn(async () => ({ cancelledTransferIds: [] })),
+}));
 
 const STAGE_ORDER: Readonly<Record<TerminalWipeStage, number>> = {
   credentials: 0,
@@ -692,6 +699,75 @@ describe('Crash-resilient terminal device wipe (#1047 / ADR-0036)', () => {
 
       unregister();
     } finally {
+      await temp.cleanup();
+    }
+  });
+
+  it('cancels native outpost-tus background transfers before clearing credentials on sign-out and revocation (#1154)', async () => {
+    const temp = await createTempRoots();
+    const filesystem = createNodeStorageFilesystem();
+    const textFiles = createNodeTextFileStore();
+    const cancelAllMock = outpostTus.cancelAllTransfers as jest.MockedFunction<
+      typeof outpostTus.cancelAllTransfers
+    >;
+    cancelAllMock.mockReset();
+
+    try {
+      const bridge = createMemoryAuthStoreBridge({
+        initialRecord: makeRecord(),
+        initialInstallMarker: true,
+      });
+      const events: string[] = [];
+      const origClear = bridge.clearCredentials.bind(bridge);
+      bridge.clearCredentials = async () => {
+        events.push('clearCredentials');
+        await origClear();
+      };
+      cancelAllMock.mockImplementation(async () => {
+        events.push('cancelAllTransfers');
+        return { cancelledTransferIds: ['upl_1', 'dl_1'] };
+      });
+
+      const markerStore = createFileWipeInProgressMarkerStore(temp.roots, textFiles);
+      const coordinator = createTestWipeCoordinator();
+      const authStore = createAuthStore({
+        bridge,
+        fetchImpl: jest.fn(async () => new Response(null, { status: 200 })) as unknown as typeof fetch,
+      });
+      await authStore.initialize();
+
+      const unregister = registerDeviceWipeParticipants({
+        wipeCoordinator: coordinator,
+        roots: temp.roots,
+        filesystem,
+        getAuthStore: () => authStore,
+        stopEngines: async () => {
+          events.push('stopEngines');
+        },
+      });
+
+      const controller = createAuthSignOutController({
+        store: authStore,
+        wipeCoordinator: coordinator,
+        markerStore,
+      });
+
+      const outcome = await controller.signOut();
+      expect(outcome).toEqual({ action: 'wiped', reason: 'user_sign_out', wiped: true });
+      expect(cancelAllMock).toHaveBeenCalledTimes(1);
+      // Inside the wipe coordinator's credentials stage, stopEngines -> cancelAllTransfers -> clearLocalCredentials.
+      expect(events.slice(-3)).toEqual(['stopEngines', 'cancelAllTransfers', 'clearCredentials']);
+
+      // Direct revocation wipe also cancels active native background transfers immediately.
+      events.length = 0;
+      await coordinator.triggerWipe({ reason: 'auth_revoked' });
+      expect(cancelAllMock).toHaveBeenCalledTimes(2);
+      expect(events).toEqual(['stopEngines', 'cancelAllTransfers', 'clearCredentials']);
+
+      unregister();
+    } finally {
+      cancelAllMock.mockReset();
+      cancelAllMock.mockResolvedValue({ cancelledTransferIds: [] });
       await temp.cleanup();
     }
   });

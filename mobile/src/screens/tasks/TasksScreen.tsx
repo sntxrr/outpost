@@ -17,7 +17,6 @@ import React, { useCallback, useContext, useEffect, useMemo, useRef, useState } 
 import {
   ActivityIndicator,
   BackHandler,
-  Modal,
   Pressable,
   SectionList,
   StyleSheet,
@@ -56,14 +55,13 @@ import {
 import type { PendingChangesEngine } from '@/queue';
 import type { CacheStore, DurableWave2StagingStore } from '@/storage';
 import {
-  MODAL_SUPPORTED_ORIENTATIONS,
+  SwipeDismissSheet,
   shadowTokenToStyle,
   type SwipeSide,
 } from '@/surfaces';
 import { normalizeTag } from '@/tags';
 import {
   chromeMetrics as designChromeMetrics,
-  overlayScrim,
   surfaceMetrics as allSurfaceMetrics,
   useTheme,
 } from '@/theme';
@@ -80,6 +78,7 @@ import { TasksBulkBar } from './TasksBulkBar';
 import { TasksDrawerContent } from './TasksDrawerContent';
 import {
   TasksQuickAddSheet,
+  formatTaskCreatedUpcomingToast,
   type TasksQuickAddExpandDraft,
 } from './TasksQuickAddSheet';
 import { TasksStageDialogs, type StageDialogMode } from './TasksStageDialogs';
@@ -239,7 +238,7 @@ function TasksScreenInner({
   const layout = useResponsiveLayout();
   const insets = useSafeAreaInsets();
   const { theme, surface } = useTheme();
-  const { colors, colorMode, radii, shadows, spacing, typography } = theme;
+  const { colors, radii, shadows, spacing, typography } = theme;
   const queryClient = useQueryClient();
   const coreRuntime = useOptionalCoreRuntime();
   const mobileRuntime = useOptionalMobileRuntime();
@@ -1298,13 +1297,18 @@ function TasksScreenInner({
         });
         cursorY += headerH;
 
-        for (const task of sec.data) {
+        for (let rowIdx = 0; rowIdx < sec.data.length; rowIdx += 1) {
+          const task = sec.data[rowIdx]!;
           const rowH =
             listRowHeightsRef.current.get(task.id) ?? LIST_DRAG_DEFAULT_ROW_HEIGHT;
+          const rowGap =
+            surfaceMetrics.itemUsesCard && rowIdx < sec.data.length - 1
+              ? surfaceMetrics.itemGap
+              : 0;
           const top = cursorY;
-          const bottom = cursorY + rowH;
+          const bottom = cursorY + rowH + rowGap;
           if (task.id === source.id) {
-            sourceMidY = (top + bottom) / 2;
+            sourceMidY = top + rowH / 2;
           }
           entries.push({
             kind: 'row',
@@ -1360,7 +1364,13 @@ function TasksScreenInner({
         edge,
       };
     },
-    [activeView, displayedSections, listPrefs.groupBy],
+    [
+      activeView,
+      displayedSections,
+      listPrefs.groupBy,
+      surfaceMetrics.itemGap,
+      surfaceMetrics.itemUsesCard,
+    ],
   );
 
   const handleListRowDragUpdate = useCallback(
@@ -1370,14 +1380,10 @@ function TasksScreenInner({
         setListDropTarget(null);
         return;
       }
-      if (
-        resolved.targetStage.id === task.column_id &&
-        listPrefs.sortBy !== 'manual'
-      ) {
-        setListDropTarget(null);
-        return;
-      }
-      if (resolved.targetTask) {
+      const sameStage = resolved.targetStage.id === task.column_id;
+      // Only show a row-level drop bar when the drop will actually use that row position
+      // (manual sort, or same-Stage reorder which switches to manual sort).
+      if (resolved.targetTask && (sameStage || listPrefs.sortBy === 'manual')) {
         setListDropTarget({ taskId: resolved.targetTask.id, edge: resolved.edge });
       } else {
         setListDropTarget(null);
@@ -1396,7 +1402,11 @@ function TasksScreenInner({
       }
       const sameStage = resolved.targetStage.id === task.column_id;
       if (sameStage && listPrefs.sortBy !== 'manual') {
-        return;
+        setListPrefs({ sortBy: 'manual' });
+        setBanner({
+          kind: 'notice',
+          message: 'Switched sort to Manual to save order',
+        });
       }
       const sourceStage = stages.find((s) => s.id === task.column_id);
       const movesIntoDone =
@@ -1404,9 +1414,10 @@ function TasksScreenInner({
       const movesOutOfDone =
         sourceStage?.role === 'done' && resolved.targetStage.role !== 'done';
 
-      // S4: When sortBy !== 'manual', send ONLY column_id on cross-Stage drops
-      // so the server doesn't misinterpret sorted neighbors as manual positions.
-      const includeNeighbors = listPrefs.sortBy === 'manual' && resolved.targetTask !== null;
+      // Include neighbor IDs for manual sorts and intra-Stage manual reorders;
+      // on cross-Stage drops under non-manual sorts send only column_id.
+      const includeNeighbors =
+        (sameStage || listPrefs.sortBy === 'manual') && resolved.targetTask !== null;
       void handleBoardMoveTask({
         task,
         targetStage: resolved.targetStage,
@@ -1422,7 +1433,7 @@ function TasksScreenInner({
         movesOutOfDone,
       });
     },
-    [handleBoardMoveTask, listPrefs.sortBy, resolveListDragTarget, stages],
+    [handleBoardMoveTask, listPrefs.sortBy, resolveListDragTarget, setListPrefs, stages],
   );
 
   const stageTaskCounts = useMemo<Readonly<Record<string, number>>>(() => {
@@ -1909,6 +1920,18 @@ function TasksScreenInner({
       ? shadowTokenToStyle(shadows.shadowOverlay)
       : undefined;
 
+  const listExtraData = useMemo(
+    () => ({
+      listDropTarget,
+      liftedListTaskId,
+      openSwipeRow,
+      selectedTaskIds,
+      pendingTaskIds,
+      doneExpanded,
+    }),
+    [doneExpanded, liftedListTaskId, listDropTarget, openSwipeRow, pendingTaskIds, selectedTaskIds],
+  );
+
   const isListLoading = listTasksQuery.isLoading && rawListTasks.length === 0;
   const totalSectionTasks = sections.reduce((acc, sec) => acc + sec.data.length, 0);
 
@@ -2256,6 +2279,7 @@ function TasksScreenInner({
               <SectionList<TaskResource, TaskListSection>
                 testID="tasks-list-view"
                 sections={displayedSections}
+                extraData={listExtraData}
                 keyExtractor={(item) => item.id}
                 renderSectionHeader={renderSectionHeader}
                 renderItem={renderTaskItem}
@@ -2468,116 +2492,95 @@ function TasksScreenInner({
       ) : null}
 
       {/* Snooze preset sheet */}
-      <Modal
+      <SwipeDismissSheet
         visible={snoozeTarget !== null && !customSnoozePickerOpen}
-        transparent
-        animationType="fade"
-        supportedOrientations={MODAL_SUPPORTED_ORIENTATIONS}
-        onRequestClose={() => setSnoozeTarget(null)}
+        onDismiss={() => setSnoozeTarget(null)}
+        backdropAccessibilityLabel="Close Snooze"
+        tabletMaxWidth={380}
+        testID="tasks-snooze"
+        sheetTestID="tasks-snooze-sheet"
       >
-        <Pressable
-          testID="tasks-snooze-backdrop"
-          onPress={() => setSnoozeTarget(null)}
+        <View
           style={[
-            styles.modalBackdrop,
-            { backgroundColor: overlayScrim[colorMode] },
+            styles.snoozeHeader,
+            { borderBottomColor: colors.borderHairline },
           ]}
         >
-          <Pressable
-            testID="tasks-snooze-sheet"
-            onPress={(e) => e.stopPropagation()}
+          <Clock size={16} color={colors.statusWarn} strokeWidth={2} />
+          <Text
+            numberOfLines={1}
+            accessibilityRole="header"
             style={[
-              styles.snoozeSheet,
-              {
-                backgroundColor: colors.bgElevated,
-                borderColor: colors.borderStrong,
-                borderRadius: effectiveSurface === 'flat' ? radii.sm : radii.sheet,
-              },
-              modalShadow,
+              typography.bodySemibold,
+              styles.snoozeHeaderTitle,
+              { color: colors.textPrimary },
             ]}
           >
-            <View
-              style={[
-                styles.snoozeHeader,
-                { borderBottomColor: colors.borderHairline },
-              ]}
-            >
-              <Clock size={16} color={colors.statusWarn} strokeWidth={2} />
-              <Text
-                numberOfLines={1}
-                style={[
-                  typography.bodySemibold,
-                  styles.snoozeHeaderTitle,
-                  { color: colors.textPrimary },
-                ]}
-              >
-                {snoozeTarget ? `Snooze · ${snoozeTarget.title}` : 'Snooze'}
-              </Text>
-              <Pressable
-                testID="tasks-snooze-close"
-                onPress={() => setSnoozeTarget(null)}
-                hitSlop={10}
-                accessibilityRole="button"
-                accessibilityLabel="Close Snooze"
-              >
-                <X size={18} color={colors.textMuted} strokeWidth={2} />
-              </Pressable>
-            </View>
-
-            {snoozePresets.map((preset) => (
-              <Pressable
-                key={preset.id}
-                testID={`tasks-snooze-preset-${preset.id}`}
-                disabled={preset.disabled || !preset.dueDate}
-                onPress={() => {
-                  if (preset.dueDate) {
-                    void handleApplySnooze(preset.dueDate, preset.dueTime);
-                  }
-                }}
-                accessibilityRole="button"
-                accessibilityLabel={`${preset.label}, ${preset.hint}`}
-                accessibilityState={{ disabled: Boolean(preset.disabled) }}
-                style={({ pressed }) => [
-                  styles.snoozeRow,
-                  {
-                    backgroundColor: pressed ? colors.bgHover : 'transparent',
-                    opacity: preset.disabled ? 0.45 : 1,
-                  },
-                ]}
-              >
-                <Text style={[typography.bodyMedium, { color: colors.textPrimary }]}>
-                  {preset.label}
-                </Text>
-                <Text style={[typography.caption, { color: colors.textMuted }]}>
-                  {preset.hint}
-                </Text>
-              </Pressable>
-            ))}
-
-            <Pressable
-              testID="tasks-snooze-preset-custom"
-              onPress={() => setCustomSnoozePickerOpen(true)}
-              accessibilityRole="button"
-              accessibilityLabel="Custom snooze date"
-              style={({ pressed }) => [
-                styles.snoozeRow,
-                styles.snoozeCustomRow,
-                {
-                  borderTopColor: colors.borderHairline,
-                  backgroundColor: pressed ? colors.bgHover : 'transparent',
-                },
-              ]}
-            >
-              <Text style={[typography.bodyMedium, { color: colors.accentText }]}>
-                Custom…
-              </Text>
-              <Text style={[typography.caption, { color: colors.textMuted }]}>
-                Pick a date
-              </Text>
-            </Pressable>
+            {snoozeTarget ? `Snooze · ${snoozeTarget.title}` : 'Snooze'}
+          </Text>
+          <Pressable
+            testID="tasks-snooze-close"
+            onPress={() => setSnoozeTarget(null)}
+            hitSlop={10}
+            accessibilityRole="button"
+            accessibilityLabel="Close Snooze"
+          >
+            <X size={18} color={colors.textMuted} strokeWidth={2} />
           </Pressable>
+        </View>
+
+        {snoozePresets.map((preset) => (
+          <Pressable
+            key={preset.id}
+            testID={`tasks-snooze-preset-${preset.id}`}
+            disabled={preset.disabled || !preset.dueDate}
+            onPress={() => {
+              if (preset.dueDate) {
+                void handleApplySnooze(preset.dueDate, preset.dueTime);
+              }
+            }}
+            accessibilityRole="button"
+            accessibilityLabel={`${preset.label}, ${preset.hint}`}
+            accessibilityState={{ disabled: Boolean(preset.disabled) }}
+            style={({ pressed }) => [
+              styles.snoozeRow,
+              {
+                backgroundColor: pressed ? colors.bgHover : 'transparent',
+                opacity: preset.disabled ? 0.45 : 1,
+              },
+            ]}
+          >
+            <Text style={[typography.bodyMedium, { color: colors.textPrimary }]}>
+              {preset.label}
+            </Text>
+            <Text style={[typography.caption, { color: colors.textMuted }]}>
+              {preset.hint}
+            </Text>
+          </Pressable>
+        ))}
+
+        <Pressable
+          testID="tasks-snooze-preset-custom"
+          onPress={() => setCustomSnoozePickerOpen(true)}
+          accessibilityRole="button"
+          accessibilityLabel="Custom snooze date"
+          style={({ pressed }) => [
+            styles.snoozeRow,
+            styles.snoozeCustomRow,
+            {
+              borderTopColor: colors.borderHairline,
+              backgroundColor: pressed ? colors.bgHover : 'transparent',
+            },
+          ]}
+        >
+          <Text style={[typography.bodyMedium, { color: colors.accentText }]}>
+            Custom…
+          </Text>
+          <Text style={[typography.caption, { color: colors.textMuted }]}>
+            Pick a date
+          </Text>
         </Pressable>
-      </Modal>
+      </SwipeDismissSheet>
 
       <CalendarDatePickerModal
         visible={customSnoozePickerOpen && snoozeTarget !== null}
@@ -2606,7 +2609,18 @@ function TasksScreenInner({
         stagingStore={stagingStore}
         isOffline={isOffline}
         onCreated={(outcome) => {
-          if (outcome.status === 'queued') {
+          const createdTask =
+            outcome.status === 'sent' || outcome.status === 'queued'
+              ? outcome.data
+              : undefined;
+          const upcomingMsg = formatTaskCreatedUpcomingToast(
+            createdTask,
+            today,
+            dateTimePrefs,
+          );
+          if (upcomingMsg) {
+            setBanner({ kind: 'notice', message: upcomingMsg });
+          } else if (outcome.status === 'queued') {
             setBanner({ kind: 'notice', message: 'Task saved offline — will sync when online' });
           } else if (outcome.status === 'sent' && outcome.data) {
             setBanner({ kind: 'notice', message: `Added · ${outcome.data.title}` });
@@ -2789,18 +2803,6 @@ const styles = StyleSheet.create({
     gap: 5,
     paddingHorizontal: 9,
     paddingVertical: 5,
-  },
-  modalBackdrop: {
-    flex: 1,
-    justifyContent: 'center',
-    alignItems: 'center',
-    padding: 24,
-  },
-  snoozeSheet: {
-    width: '100%',
-    maxWidth: 360,
-    borderWidth: 1,
-    overflow: 'hidden',
   },
   snoozeHeader: {
     flexDirection: 'row',

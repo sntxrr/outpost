@@ -1,0 +1,345 @@
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react-native';
+import React from 'react';
+import { SafeAreaProvider } from 'react-native-safe-area-context';
+
+import type { DownloadJob, UploadJob } from '@/storage';
+import { ThemeProvider } from '@/theme';
+
+import {
+  DriveCollisionPromptSheet,
+  DriveOfflineConfirmSheet,
+  DriveTransfersIndicator,
+  DriveTransfersSheet,
+} from './DriveTransfersSheet';
+import { getDriveExtensions, resetDriveExtensions } from './drive-extensions';
+import type { DriveTransferManager, DriveTransfersSnapshot } from './drive-transfer-manager';
+import { DriveTransfersHost } from './drive-transfers-extension';
+
+const SAFE_AREA_METRICS = {
+  frame: { x: 0, y: 0, width: 390, height: 844 },
+  insets: { top: 44, bottom: 34, left: 0, right: 0 },
+};
+
+const NOW = '2026-12-20T12:00:00Z';
+
+function makeUpload(id: string, overrides: Partial<UploadJob> = {}): UploadJob {
+  return {
+    id,
+    localRelPath: `${id}.upload`,
+    targetParentId: null,
+    filename: 'Clip.mov',
+    mimeType: 'video/quicktime',
+    byteSize: 20 * 1024 * 1024,
+    bytesUploaded: 10 * 1024 * 1024,
+    tusUploadUrl: null,
+    idempotencyKey: '11111111-1111-4111-8111-111111111111',
+    status: 'uploading',
+    tier: 'tus',
+    collisionPolicy: 'create_only',
+    ifMatch: null,
+    interactive: true,
+    targetItemId: null,
+    attemptCount: 1,
+    lastError: null,
+    createdAt: NOW,
+    updatedAt: NOW,
+    ...overrides,
+  };
+}
+
+function makeDownload(id: string, overrides: Partial<DownloadJob> = {}): DownloadJob {
+  return {
+    id,
+    markItemId: 'fld_trip',
+    itemId: 'itm_photo_1',
+    localRelPath: 'itm_photo_1/Panorama.jpg',
+    contentEtag: '"e1"',
+    byteSize: 150 * 1024 * 1024,
+    bytesDownloaded: 0,
+    status: 'waiting_wifi',
+    nativeTaskId: null,
+    attemptCount: 0,
+    lastError: null,
+    createdAt: NOW,
+    updatedAt: NOW,
+    ...overrides,
+  };
+}
+
+function createFakeTransferManager(initial: Partial<DriveTransfersSnapshot> = {}) {
+  let snapshot: DriveTransfersSnapshot = {
+    uploads: initial.uploads ?? [],
+    downloads: initial.downloads ?? [],
+    activeCount: (initial.uploads?.length ?? 0) + (initial.downloads?.length ?? 0),
+    activeUploadCount: initial.uploads?.length ?? 0,
+    activeDownloadCount: initial.downloads?.length ?? 0,
+    attentionCount: 0,
+    waitingWifiCount: 0,
+    totalBytes: 20 * 1024 * 1024,
+    transferredBytes: 10 * 1024 * 1024,
+    ...initial,
+  };
+  const listeners = new Set<() => void>();
+
+  const manager = {
+    getSnapshot: jest.fn(() => snapshot),
+    subscribe: jest.fn((listener: () => void) => {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    }),
+    refreshSnapshot: jest.fn(async () => snapshot),
+    reconcileNativeTransfers: jest.fn(async () => undefined),
+    onNetworkKindChange: jest.fn(async () => undefined),
+    getAllowCellularLargeTransfers: jest.fn(() => false),
+    setAllowCellularLargeTransfers: jest.fn(),
+    checkFolderOfflineSummary: jest.fn(async () => ({
+      kind: 'summary' as const,
+      summary: { file_count: 42, folder_count: 4, total_bytes: 2 * 1024 * 1024 * 1024 },
+      requiresConfirmation: true,
+    })),
+    markAvailableOffline: jest.fn(async () => undefined),
+    unmarkAvailableOffline: jest.fn(async () => [] as readonly string[]),
+    cleanupUnmarkedOfflineItem: jest.fn(async () => undefined),
+    syncFromDriveChanges: jest.fn(async () => undefined),
+    refreshAllOfflineMarks: jest.fn(async () => undefined),
+    enqueueUpload: jest.fn(async (input: { fileName: string; byteSize?: number }) =>
+      makeUpload('upl_new', { filename: input.fileName, byteSize: input.byteSize ?? 0 }),
+    ),
+    resolveUploadCollision: jest.fn(async () => null),
+    pauseUpload: jest.fn(async () => undefined),
+    resumeUpload: jest.fn(async () => undefined),
+    retryUpload: jest.fn(async () => undefined),
+    uploadNow: jest.fn(async () => undefined),
+    cancelUpload: jest.fn(async () => undefined),
+    pauseDownload: jest.fn(async () => undefined),
+    resumeDownload: jest.fn(async () => undefined),
+    retryDownload: jest.fn(async () => undefined),
+    downloadNow: jest.fn(async () => undefined),
+    cancelDownload: jest.fn(async () => undefined),
+    clearCompleted: jest.fn(async () => undefined),
+    cancelAll: jest.fn(async () => undefined),
+    dispose: jest.fn(async () => undefined),
+  } satisfies DriveTransferManager;
+
+  const setSnapshot = (next: DriveTransfersSnapshot) => {
+    snapshot = next;
+    for (const listener of listeners) listener();
+  };
+
+  return { manager, setSnapshot };
+}
+
+describe('Drive Transfers UI and extensions', () => {
+  afterEach(() => {
+    resetDriveExtensions();
+  });
+
+  it('controls active, paused, waiting_wifi, failed, and collision uploads and downloads in DriveTransfersSheet', async () => {
+    const { manager } = createFakeTransferManager({
+      uploads: [
+        makeUpload('upl_run', { filename: 'Demo.mp4', status: 'uploading' }),
+        makeUpload('upl_wifi', { filename: 'Big.mov', status: 'waiting_wifi', byteSize: 150 * 1024 * 1024 }),
+        makeUpload('upl_fail', { filename: 'Notes.pdf', status: 'failed', lastError: 'Network lost' }),
+        makeUpload('upl_col', { filename: 'Report.pdf', status: 'collision', ifMatch: '"e-1"' }),
+      ],
+      downloads: [
+        makeDownload('dl_wifi', { localRelPath: 'itm_1/Album.zip', status: 'waiting_wifi' }),
+        makeDownload('dl_paused', { localRelPath: 'itm_2/Manual.pdf', status: 'paused', byteSize: 5 * 1024 * 1024 }),
+      ],
+      activeCount: 6,
+      attentionCount: 2,
+      waitingWifiCount: 2,
+    });
+
+    const view = await render(
+      <SafeAreaProvider initialMetrics={SAFE_AREA_METRICS}>
+        <ThemeProvider initialMode="light" initialSurface="inset">
+          <DriveTransfersSheet visible manager={manager} onDismiss={() => undefined} />
+        </ThemeProvider>
+      </SafeAreaProvider>,
+    );
+
+    await fireEvent.press(screen.getByTestId('transfer-upload-upl_run-pause'));
+    expect(manager.pauseUpload).toHaveBeenCalledWith('upl_run');
+
+    await fireEvent.press(screen.getByTestId('transfer-upload-upl_wifi-now'));
+    expect(manager.uploadNow).toHaveBeenCalledWith('upl_wifi');
+
+    await fireEvent.press(screen.getByTestId('transfer-upload-upl_fail-retry'));
+    expect(manager.retryUpload).toHaveBeenCalledWith('upl_fail');
+
+    await fireEvent.press(screen.getByTestId('transfer-upload-upl_col-replace'));
+    expect(manager.resolveUploadCollision).toHaveBeenCalledWith('upl_col', 'replace');
+
+    await fireEvent.press(screen.getByTestId('transfer-download-dl_wifi-now'));
+    expect(manager.downloadNow).toHaveBeenCalledWith('dl_wifi');
+
+    await fireEvent.press(screen.getByTestId('transfer-download-dl_paused-resume'));
+    expect(manager.resumeDownload).toHaveBeenCalledWith('dl_paused');
+
+    await fireEvent.press(screen.getByTestId('transfer-download-dl_paused-cancel'));
+    expect(manager.cancelDownload).toHaveBeenCalledWith('dl_paused');
+
+    await view.unmount();
+  });
+
+  it('shows inline progress indicator in Drive and opens the Transfers sheet on press', async () => {
+    const { manager } = createFakeTransferManager({
+      uploads: [makeUpload('upl_1', { status: 'uploading' })],
+      activeCount: 1,
+      totalBytes: 20 * 1024 * 1024,
+      transferredBytes: 10 * 1024 * 1024,
+    });
+    const onOpen = jest.fn();
+
+    const view = await render(
+      <SafeAreaProvider initialMetrics={SAFE_AREA_METRICS}>
+        <ThemeProvider initialMode="light" initialSurface="inset">
+          <DriveTransfersIndicator manager={manager} onPress={onOpen} />
+        </ThemeProvider>
+      </SafeAreaProvider>,
+    );
+
+    await fireEvent.press(screen.getByTestId('drive-transfers-indicator'));
+    expect(onOpen).toHaveBeenCalledTimes(1);
+    await view.unmount();
+  });
+
+  it('shows 1 GiB folder summary prompt and capability-missing fallback in DriveOfflineConfirmSheet', async () => {
+    const onConfirm = jest.fn();
+    const onCancel = jest.fn();
+    const view = await render(
+      <SafeAreaProvider initialMetrics={SAFE_AREA_METRICS}>
+        <ThemeProvider initialMode="light" initialSurface="inset">
+          <DriveOfflineConfirmSheet
+            request={{
+              folderName: 'Photos 2026',
+              check: {
+                kind: 'summary',
+                summary: { file_count: 120, folder_count: 5, total_bytes: 1_610_612_736 },
+                requiresConfirmation: true,
+              },
+            }}
+            onConfirm={onConfirm}
+            onCancel={onCancel}
+          />
+        </ThemeProvider>
+      </SafeAreaProvider>,
+    );
+
+    expect(screen.getByText(/120 files/)).toBeTruthy();
+    expect(screen.getByText(/1\.5 GB/)).toBeTruthy();
+    await fireEvent.press(screen.getByTestId('drive-offline-confirm-download'));
+    expect(onConfirm).toHaveBeenCalledTimes(1);
+
+    await view.rerender(
+      <SafeAreaProvider initialMetrics={SAFE_AREA_METRICS}>
+        <ThemeProvider initialMode="light" initialSurface="inset">
+          <DriveOfflineConfirmSheet
+            request={{
+              folderName: 'Legacy Folder',
+              check: {
+                kind: 'capability_missing',
+                message: 'Needs Outpost server 1.1.0 or later',
+              },
+            }}
+            onConfirm={onConfirm}
+            onCancel={onCancel}
+          />
+        </ThemeProvider>
+      </SafeAreaProvider>,
+    );
+
+    expect(screen.getByText(/Needs Outpost server 1\.1\.0 or later/)).toBeTruthy();
+    await view.unmount();
+  });
+
+  it('registers + New upload entries and 1 GiB confirm hook via DriveTransfersHost', async () => {
+    const { manager } = createFakeTransferManager();
+    const pickDocument = jest.fn(async () => [
+      { uri: 'file:///tmp/notes.txt', name: 'notes.txt', size: 1024, mimeType: 'text/plain' },
+    ]);
+
+    const view = await render(
+      <SafeAreaProvider initialMetrics={SAFE_AREA_METRICS}>
+        <ThemeProvider initialMode="light" initialSurface="inset">
+          <DriveTransfersHost
+            manager={manager}
+            showHidden={false}
+            pickers={{ pickDocuments: pickDocument }}
+          />
+        </ThemeProvider>
+      </SafeAreaProvider>,
+    );
+
+    const ext = getDriveExtensions();
+    const entries = ext.newMenuEntries?.({ folderId: 'fld_docs', isOffline: false }) ?? [];
+    expect(entries.map((e) => e.label)).toEqual([
+      'Take photo or video',
+      'Photo library',
+      'Browse files',
+    ]);
+
+    // Tapping Browse files triggers picker and enqueues upload into target folder.
+    entries[2]!.onPress({ folderId: 'fld_docs', isOffline: false });
+    await waitFor(() =>
+      expect(manager.enqueueUpload).toHaveBeenCalledWith(
+        expect.objectContaining({
+          fileName: 'notes.txt',
+          parentId: 'fld_docs',
+          byteSize: 1024,
+          interactive: true,
+        }),
+      ),
+    );
+
+    // confirmAvailableOffline prompts on >= 1 GiB folder summary and resolves true when user taps Download.
+    let resolved: boolean | null = null;
+    await act(async () => {
+      const promise = ext.confirmAvailableOffline!({
+        item: { id: 'fld_big', kind: 'folder', name: 'Raw Footage', path: 'Raw Footage', size_bytes: 0 },
+      });
+      void promise.then((value) => {
+        resolved = value;
+      });
+    });
+
+    await fireEvent.press(await screen.findByTestId('drive-offline-confirm-download'));
+    await waitFor(() => expect(resolved).toBe(true));
+
+    await view.unmount();
+  });
+
+  it('resolves interactive collision prompts with Keep both or Replace and hides on swipe without cancelling', async () => {
+    const onKeepBoth = jest.fn();
+    const onReplace = jest.fn();
+    const onDismiss = jest.fn();
+    const onCancel = jest.fn();
+
+    const view = await render(
+      <SafeAreaProvider initialMetrics={SAFE_AREA_METRICS}>
+        <ThemeProvider initialMode="light" initialSurface="inset">
+          <DriveCollisionPromptSheet
+            job={makeUpload('upl_c1', { filename: 'Budget.xlsx', status: 'collision', ifMatch: '"e-2"' })}
+            onKeepBoth={onKeepBoth}
+            onReplace={onReplace}
+            onDismiss={onDismiss}
+            onCancel={onCancel}
+          />
+        </ThemeProvider>
+      </SafeAreaProvider>,
+    );
+
+    await fireEvent.press(screen.getByTestId('drive-collision-sheet-backdrop'));
+    expect(onDismiss).toHaveBeenCalledTimes(1);
+    expect(onCancel).not.toHaveBeenCalled();
+
+    await fireEvent.press(screen.getByTestId('drive-collision-keep-both'));
+    expect(onKeepBoth).toHaveBeenCalledTimes(1);
+    await fireEvent.press(screen.getByTestId('drive-collision-replace'));
+    expect(onReplace).toHaveBeenCalledTimes(1);
+    await view.unmount();
+  });
+});

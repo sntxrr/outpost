@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 
 import type { OutpostApiClient } from '@outpost/api-client';
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { QueryClient, QueryClientProvider, onlineManager } from '@tanstack/react-query';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react-native';
 import React from 'react';
 import { Dimensions } from 'react-native';
@@ -32,14 +32,22 @@ import { ThemeProvider, type ResolvedColorMode, type SurfaceStyle } from '@/them
 import { CalendarEventDetailPane, CalendarScreen } from '@/screens/calendar';
 import { AddToTasksSheet } from './AddToTasksSheet';
 import { LinkedTasksSection } from './LinkedTasksSection';
+import { TaskLinkPicker } from './TaskLinkPicker';
+import { optimisticallyMoveTaskInListCore } from './task-mutations';
 import {
   TASKS_QUERY_KEYS,
   executeAddToTaskLink,
+  executeTaskComplete,
+  executeTaskUncomplete,
   executeUndoAddToTaskLink,
   fetchMultiLinkedTasks,
   selectLinkedTargetIds,
 } from './tasks-queries';
-import type { TaskColumnResource, TaskResource } from './types';
+import {
+  formatTaskDueLabel,
+  type TaskColumnResource,
+  type TaskResource,
+} from './types';
 
 jest.mock('@/markdown-editor/MarkdownEditorDom', () => {
   // eslint-disable-next-line @typescript-eslint/no-require-imports
@@ -1473,5 +1481,370 @@ describe('CalendarEventDetailPane cross-App flows (#1126)', () => {
       expect(screen.getByTestId('linked-task-row-T-77')).toBeTruthy();
     });
     await tabletView.unmount();
+  });
+
+  it('#1149: formats bare HH:MM due_time cleanly without stray trailing commas', () => {
+    expect(formatTaskDueLabel('2026-12-08', '14:30', '2026-12-20')).toBe('Dec 8, 2:30 PM');
+    expect(
+      formatTaskDueLabel('2026-12-08', '14:30', '2026-12-20', { timeFormat: '24h' }),
+    ).toBe('Dec 8, 14:30');
+    expect(formatTaskDueLabel('2026-12-08', '', '2026-12-20')).toBe('Dec 8');
+    expect(formatTaskDueLabel('2026-12-08', 'not-a-time', '2026-12-20')).toBe('Dec 8');
+  });
+
+  it('#1149: optimistic complete/uncomplete scopes rollback to the failed task and skips online Done flicker for repeating tasks', async () => {
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const tA = makeTask({
+      id: 'tsk_opt_a',
+      ref: 'T-90',
+      title: 'Task A',
+      column_id: 'col_inbox',
+      completed_at: undefined,
+    });
+    const tB = makeTask({
+      id: 'tsk_opt_b',
+      ref: 'T-91',
+      title: 'Task B',
+      column_id: 'col_inbox',
+      completed_at: undefined,
+    });
+    const tRepeat = makeTask({
+      id: 'tsk_opt_rep',
+      ref: 'T-92',
+      title: 'Weekly standup',
+      column_id: 'col_inbox',
+      has_recurrence: true,
+      completed_at: undefined,
+    });
+    qc.setQueryData(TASKS_QUERY_KEYS.stages('UTC'), TEST_STAGES);
+    qc.setQueryData(TASKS_QUERY_KEYS.list('all', 'UTC', []), [tA, tB, tRepeat]);
+
+    let resolveA!: (res: unknown) => void;
+    let resolveB!: (res: unknown) => void;
+    let resolveRep!: (res: unknown) => void;
+    const delayedApi = {
+      POST: jest.fn((_url: string, opts?: { params?: { path?: { id?: string } } }) => {
+        const id = opts?.params?.path?.id;
+        return new Promise((resolve) => {
+          if (id === 'tsk_opt_a') resolveA = resolve;
+          else if (id === 'tsk_opt_b') resolveB = resolve;
+          else resolveRep = resolve;
+        });
+      }),
+    } as unknown as OutpostApiClient;
+
+    const pA = executeTaskComplete({
+      apiClient: delayedApi,
+      isOffline: false,
+      task: tA,
+      timezone: 'UTC',
+      nowIso: '2026-12-20T10:00:00Z',
+      queryClient: qc,
+    });
+    const pB = executeTaskComplete({
+      apiClient: delayedApi,
+      isOffline: false,
+      task: tB,
+      timezone: 'UTC',
+      nowIso: '2026-12-20T10:00:01Z',
+      queryClient: qc,
+    });
+    const pRep = executeTaskComplete({
+      apiClient: delayedApi,
+      isOffline: false,
+      task: tRepeat,
+      timezone: 'UTC',
+      nowIso: '2026-12-20T10:00:02Z',
+      queryClient: qc,
+    });
+
+    // Regular tasks A & B update immediately, while repeating task does NOT flicker to Done online
+    const midCache = qc.getQueryData<readonly TaskResource[]>(
+      TASKS_QUERY_KEYS.list('all', 'UTC', []),
+    );
+    expect(midCache?.find((t) => t.id === 'tsk_opt_a')?.column_id).toBe('col_done');
+    expect(midCache?.find((t) => t.id === 'tsk_opt_b')?.column_id).toBe('col_done');
+    expect(midCache?.find((t) => t.id === 'tsk_opt_rep')?.column_id).toBe('col_inbox');
+    expect(midCache?.find((t) => t.id === 'tsk_opt_rep')?.completed_at).toBeUndefined();
+
+    // Failing A rolls back ONLY A, leaving B's optimistic completion intact!
+    resolveA({
+      data: undefined,
+      error: { detail: 'Server error' },
+      response: { ok: false, status: 500 },
+    });
+    expect((await pA).status).toBe('error');
+    const afterAFailed = qc.getQueryData<readonly TaskResource[]>(
+      TASKS_QUERY_KEYS.list('all', 'UTC', []),
+    );
+    expect(afterAFailed?.find((t) => t.id === 'tsk_opt_a')?.completed_at).toBeUndefined();
+    expect(afterAFailed?.find((t) => t.id === 'tsk_opt_a')?.column_id).toBe('col_inbox');
+    expect(afterAFailed?.find((t) => t.id === 'tsk_opt_b')?.completed_at).toBe('2026-12-20T10:00:01Z');
+    expect(afterAFailed?.find((t) => t.id === 'tsk_opt_b')?.column_id).toBe('col_done');
+
+    resolveB({ data: { ...tB, column_id: 'col_done', completed_at: '2026-12-20T10:00:01Z' }, response: { ok: true, status: 200 } });
+    resolveRep({ data: { ...tRepeat, due_date: '2026-12-27' }, response: { ok: true, status: 200 } });
+    await Promise.all([pB, pRep]);
+
+    // executeTaskUncomplete updates optimistically and rolls back on error
+    const tDone = makeTask({
+      id: 'tsk_opt_a',
+      ref: 'T-90',
+      title: 'Task A',
+      column_id: 'col_done',
+      previous_column_id: 'col_inbox',
+      completed_at: '2026-12-20T10:00:00Z',
+    });
+    qc.setQueryData(TASKS_QUERY_KEYS.list('all', 'UTC', []), [tDone]);
+    let resolveUncomplete!: (res: unknown) => void;
+    const delayedUncompleteApi = {
+      POST: jest.fn(
+        () =>
+          new Promise((resolve) => {
+            resolveUncomplete = resolve;
+          }),
+      ),
+    } as unknown as OutpostApiClient;
+    const uncompletePromise = executeTaskUncomplete({
+      apiClient: delayedUncompleteApi,
+      isOffline: false,
+      task: tDone,
+      timezone: 'UTC',
+      queryClient: qc,
+    });
+    const midUncomplete = qc.getQueryData<readonly TaskResource[]>(
+      TASKS_QUERY_KEYS.list('all', 'UTC', []),
+    );
+    expect(midUncomplete?.[0]?.completed_at).toBeUndefined();
+    expect(midUncomplete?.[0]?.column_id).toBe('col_inbox');
+    resolveUncomplete({
+      data: undefined,
+      error: { detail: 'Failed' },
+      response: { ok: false, status: 500 },
+    });
+    await uncompletePromise;
+    expect(
+      qc.getQueryData<readonly TaskResource[]>(TASKS_QUERY_KEYS.list('all', 'UTC', []))?.[0]
+        ?.completed_at,
+    ).toBe('2026-12-20T10:00:00Z');
+  });
+
+  it('#1149: optimisticallyMoveTaskInListCore reorders subtasks within a parent', () => {
+    const parentWithSubs = makeTask({
+      id: 'tsk_parent_reord',
+      ref: 'T-91',
+      title: 'Parent',
+      subtasks: [
+        makeTask({ id: 'sub_1', ref: 'T-92', title: 'Sub 1', parent_id: 'tsk_parent_reord' }),
+        makeTask({ id: 'sub_2', ref: 'T-93', title: 'Sub 2', parent_id: 'tsk_parent_reord' }),
+        makeTask({ id: 'sub_3', ref: 'T-94', title: 'Sub 3', parent_id: 'tsk_parent_reord' }),
+      ],
+    });
+    const reordered = optimisticallyMoveTaskInListCore([parentWithSubs], {
+      taskId: 'sub_3',
+      beforeId: 'sub_1',
+    });
+    expect(reordered[0]?.subtasks?.map((s) => s.id)).toEqual(['sub_3', 'sub_1', 'sub_2']);
+  });
+
+  it('#1149 D1: AddToTasksSheet runs offline SQLite queries when onlineManager is offline and renders clean meta labels without accessible swallowing', async () => {
+    const tempDir = await mkdtemp(path.join(tmpdir(), 'outpost-add-to-tasks-d1-'));
+    const { store: cache } = await openCacheDatabase({
+      dbPath: path.join(tempDir, 'cache.db'),
+      driver: createNodeSqliteDriver(),
+    });
+    try {
+      await upsertTasksFromResources(cache, [
+        makeTask({
+          id: 'tsk_off_1',
+          task_number: 81,
+          ref: 'T-81',
+          title: 'Offline Quarterly Review',
+          column_id: 'col_inbox',
+          due_date: '2026-12-08',
+          due_time: '14:30',
+        }),
+      ]);
+      await recordRecentOpenedItem(cache, {
+        pillar: 'tasks',
+        itemId: 'tsk_off_1',
+        title: 'Offline Quarterly Review',
+        subtitle: 'T-81',
+        metadata: { ref: 'T-81' },
+      });
+
+      onlineManager.setOnline(false);
+      const addView = await renderWithProviders(
+        <AddToTasksSheet
+          visible
+          initialMode="existing_picker"
+          target={{ kind: 'email', id: 'msg_off', title: 'Offline Email' }}
+          today="2026-12-20"
+          timezone="UTC"
+          stages={TEST_STAGES}
+          cacheStore={cache}
+          isOffline={true}
+          onClose={jest.fn()}
+        />,
+      );
+
+      await waitFor(() => {
+        expect(screen.getByTestId('add-to-task-option-T-81')).toBeTruthy();
+      });
+
+      // Verify VoiceOver accessibility: option button has no parent with accessible={true}
+      let cursor = screen.getByTestId('add-to-task-option-T-81').parent;
+      while (cursor) {
+        expect(cursor.props?.accessible).not.toBe(true);
+        cursor = cursor.parent;
+      }
+
+      // Search offline while onlineManager is offline
+      await fireEvent.changeText(screen.getByTestId('add-to-task-search-input'), 'Quarterly');
+      await waitFor(() => {
+        expect(screen.getByTestId('add-to-task-option-T-81')).toBeTruthy();
+      });
+      // Meta row renders formatted time, never trailing comma "Dec 8,"
+      expect(screen.queryByText(/Dec 8,\s*$/)).toBeNull();
+      expect(screen.getByText(/Dec 8, 2:30 PM/)).toBeTruthy();
+
+      await addView.unmount();
+    } finally {
+      onlineManager.setOnline(true);
+      await cache.close();
+      await rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('#1149: TaskLinkPicker search input provides clear X, accessibilityLabel, returnKeyType="search", and VoiceOver-accessible controls', async () => {
+    const linkTask = makeTask({ id: 'tsk_lp_1', ref: 'T-95', title: 'Link host' });
+    const linkView = await renderWithProviders(
+      <TaskLinkPicker
+        task={linkTask}
+        today="2026-12-20"
+        timezone="UTC"
+        knownTasks={[
+          linkTask,
+          makeTask({ id: 'tsk_lp_2', ref: 'T-96', title: 'Target link task' }),
+        ]}
+        onAddLink={jest.fn()}
+        onRemoveLink={jest.fn()}
+      />,
+    );
+    await fireEvent.press(screen.getByTestId('task-links-add-button'));
+    const linkInput = screen.getByTestId('task-link-search-input');
+    expect(linkInput.props.returnKeyType).toBe('search');
+    expect(linkInput.props.accessibilityLabel).toBeTruthy();
+    expect(screen.queryByTestId('task-link-search-clear')).toBeNull();
+    await fireEvent.changeText(linkInput, 'Target');
+    expect(screen.getByTestId('task-link-search-clear')).toBeTruthy();
+    await fireEvent.press(screen.getByTestId('task-link-search-clear'));
+    expect(screen.getByTestId('task-link-search-input').props.value).toBe('');
+
+    // Verify VoiceOver accessibility: search input inside TaskLinkPicker has no parent with accessible={true}
+    let linkCursor = screen.getByTestId('task-link-search-input').parent;
+    while (linkCursor) {
+      expect(linkCursor.props?.accessible).not.toBe(true);
+      linkCursor = linkCursor.parent;
+    }
+
+    await linkView.unmount();
+  });
+
+  it('#1149: event-created Tasks offer "Show now" alongside 1/3/7/14 days and toast "Added to Upcoming · Shows 1 day before" when scheduled ahead', async () => {
+    const postBodies: Record<string, unknown>[] = [];
+    const notices: { readonly message: string; readonly detail?: string }[] = [];
+    let nextStartDate: string | undefined = '2026-12-24';
+
+    const apiClient = {
+      GET: jest.fn(async () => ({ data: { items: [] }, response: { ok: true, status: 200 } })),
+      POST: jest.fn(async (_url: string, init?: { body?: Record<string, unknown> }) => {
+        const body = init?.body ?? {};
+        postBodies.push(body);
+        const follow = body.follow as { kind: 'event'; event_id: string; show_days_before?: number } | undefined;
+        return {
+          data: makeTask({
+            id: `tsk_ev_${postBodies.length}`,
+            task_number: 50 + postBodies.length,
+            ref: `T-${50 + postBodies.length}`,
+            title: String(body.title ?? ''),
+            due_date: '2026-12-25',
+            ...(nextStartDate ? { start_date: nextStartDate } : {}),
+            ...(follow ? { follow } : {}),
+          }),
+          response: { ok: true, status: 201 },
+        };
+      }),
+    } as unknown as OutpostApiClient;
+
+    // 1. Default 1 day before -> future start_date -> toasts "Added to Upcoming · Shows 1 day before"
+    const view1 = await renderWithProviders(
+      <AddToTasksSheet
+        visible
+        initialMode="quick_add"
+        target={{
+          kind: 'event',
+          id: 'evt_holiday',
+          title: 'Holiday Dinner',
+          dueDate: '2026-12-25',
+        }}
+        today="2026-12-20"
+        timezone="UTC"
+        stages={TEST_STAGES}
+        apiClient={apiClient}
+        onNotice={(n) => notices.push(n)}
+        onClose={jest.fn()}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('tasks-quick-add-chip-shows')).toBeTruthy();
+    });
+    await fireEvent.press(screen.getByTestId('tasks-quick-add-submit'));
+    await waitFor(() => {
+      expect(notices).toHaveLength(1);
+    });
+    expect(notices[0]?.message).toBe('Added to Upcoming · Shows 1 day before');
+    await view1.unmount();
+
+    // 2. Choose "Show now" -> omits show_days_before so task appears immediately on Board
+    nextStartDate = undefined;
+    const view2 = await renderWithProviders(
+      <AddToTasksSheet
+        visible
+        initialMode="quick_add"
+        target={{
+          kind: 'event',
+          id: 'evt_holiday',
+          title: 'Holiday Dinner',
+          dueDate: '2026-12-25',
+        }}
+        today="2026-12-20"
+        timezone="UTC"
+        stages={TEST_STAGES}
+        apiClient={apiClient}
+        onNotice={(n) => notices.push(n)}
+        onClose={jest.fn()}
+      />,
+    );
+
+    await fireEvent.press(screen.getByTestId('tasks-quick-add-chip-shows'));
+    await waitFor(() => {
+      expect(screen.getByTestId('tasks-quick-add-shows-option-now')).toBeTruthy();
+      expect(screen.getByText('Show now')).toBeTruthy();
+    });
+    await fireEvent.press(screen.getByTestId('tasks-quick-add-shows-option-now'));
+    expect(screen.getByText('Shows now')).toBeTruthy();
+
+    await fireEvent.press(screen.getByTestId('tasks-quick-add-submit'));
+    await waitFor(() => {
+      expect(postBodies).toHaveLength(2);
+    });
+    const secondFollow = postBodies[1]?.follow as Record<string, unknown> | undefined;
+    expect(secondFollow?.kind).toBe('event');
+    expect(secondFollow?.event_id).toBe('evt_holiday');
+    expect(secondFollow?.show_days_before).toBeUndefined();
+    expect(notices[1]?.message).toBe('Created T-52');
+    await view2.unmount();
   });
 });

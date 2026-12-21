@@ -73,6 +73,14 @@ import {
   createLiveAppearanceSyncController,
   type LiveAppearanceSyncController,
 } from '../screens/settings/appearance-sync';
+import { clearDrivePickerMemory } from '../screens/drive/drive-picker-memory';
+import {
+  createDriveTransferManager,
+  createNativeOutpostTusTransportIfAvailable,
+  type DriveTransferManager,
+} from '../screens/drive/drive-transfer-manager';
+import type { DriveUploadLimits, NetworkKind } from '../screens/drive/drive-transfer-policy';
+import { invalidateDriveQueries } from '../screens/drive/drive-queries';
 import {
   cancelAllWaitingMailReminders,
   createExpoBackgroundMailTaskAdapter,
@@ -97,8 +105,10 @@ import {
 import {
   attachQueryCachePersistence,
   createAutomaticFileCache,
+  createDurableAvailableOfflineStore,
   createDurableMailStagingStore,
   createDurableNotesStagingStore,
+  createDurableUploadJobsStore,
   createDurableWave2StagingStore,
   createExpoBinaryFileStore,
   createExpoSqliteDriver,
@@ -107,6 +117,7 @@ import {
   createOfflineNotesHydrator,
   getDefaultExpoStorageRoots,
   hydrateQueryClientFromCache,
+  joinStoragePath,
   openMobileStorage,
   type AutomaticFileCache,
   type BinaryFileStore,
@@ -168,6 +179,28 @@ import {
   type MobileRuntimeContextValue,
   type MobileUserProfile,
 } from './mobile-runtime-context';
+
+function resolveNativeTransferStorageDirs(roots: StorageRootPaths): string[] {
+  const base = roots.persistentBaseDir.replace(/\/+$/, '');
+  const slashIdx = base.lastIndexOf('/');
+  const parent = slashIdx > 0 ? base.slice(0, slashIdx) : null;
+  const dirs = new Set<string>();
+  // Android fallback (filesDir) + generic persistent root
+  dirs.add(joinStoragePath(base, 'outpost-transfers'));
+  dirs.add(joinStoragePath(base, 'outpost-offline'));
+  if (parent) {
+    if (Platform.OS === 'ios') {
+      // iOS TransferPaths.swift uses Library/Application Support/{outpost-transfers,outpost-offline}
+      dirs.add(joinStoragePath(parent, 'Library', 'Application Support', 'outpost-transfers'));
+      dirs.add(joinStoragePath(parent, 'Library', 'Application Support', 'outpost-offline'));
+    } else if (Platform.OS === 'android') {
+      // Android TransferPaths.kt uses noBackupFilesDir/{outpost-transfers,outpost-offline}
+      dirs.add(joinStoragePath(parent, 'no_backup', 'outpost-transfers'));
+      dirs.add(joinStoragePath(parent, 'no_backup', 'outpost-offline'));
+    }
+  }
+  return [...dirs];
+}
 
 const DEFAULT_AUTH_SESSION: AuthSessionProvider = {
   state: { status: 'signed_out', reason: 'initial' },
@@ -798,6 +831,11 @@ export function RootProviders({
   const liveStorageRef = useRef<MobileStorage | null>(null);
   const liveAutomaticFileCacheRef = useRef<AutomaticFileCache | null>(null);
   const liveNotesHydratorRef = useRef<OfflineNotesHydrator | null>(null);
+  const liveDriveTransferManagerRef = useRef<DriveTransferManager | null>(null);
+  const [liveDriveTransferManager, setLiveDriveTransferManager] =
+    useState<DriveTransferManager | null>(null);
+  const liveDriveLimitsRef = useRef<DriveUploadLimits | null>(null);
+  const liveNetworkKindRef = useRef<NetworkKind>('unknown');
   const liveMailStagingStoreRef = useRef<DurableMailStagingStore | null>(null);
   const liveWave2StagingStoreRef = useRef<DurableWave2StagingStore | null>(null);
   const liveNotesStagingStoreRef = useRef<DurableNotesStagingStore | null>(null);
@@ -862,6 +900,17 @@ export function RootProviders({
         }
         try {
           const initial = await Network.getNetworkStateAsync();
+          if (!cancelled) {
+            const netType = String(initial.type ?? '').toLowerCase();
+            liveNetworkKindRef.current =
+              netType === 'wifi'
+                ? 'wifi'
+                : netType === 'ethernet'
+                  ? 'ethernet'
+                  : netType === 'cellular'
+                    ? 'cellular'
+                    : 'unknown';
+          }
           if (!cancelled && typeof initial.isConnected === 'boolean') {
             reachabilityTracker.setOsNetworkConnected(
               initial.isConnected && initial.isInternetReachable !== false,
@@ -875,6 +924,22 @@ export function RootProviders({
         }
         if (typeof Network.addNetworkStateListener === 'function') {
           subscription = Network.addNetworkStateListener((state) => {
+            const netType = String(state.type ?? '').toLowerCase();
+            const nextKind: NetworkKind =
+              netType === 'wifi'
+                ? 'wifi'
+                : netType === 'ethernet'
+                  ? 'ethernet'
+                  : netType === 'cellular'
+                    ? 'cellular'
+                    : 'unknown';
+            const prevKind = liveNetworkKindRef.current;
+            liveNetworkKindRef.current = nextKind;
+            if (nextKind !== prevKind && (nextKind === 'wifi' || nextKind === 'ethernet')) {
+              void liveDriveTransferManagerRef.current
+                ?.onNetworkKindChange(nextKind)
+                .catch(() => undefined);
+            }
             if (typeof state.isConnected === 'boolean') {
               const prevOsConnected = reachabilityTracker.getOsNetworkConnected();
               const osConnected = state.isConnected && state.isInternetReachable !== false;
@@ -1029,7 +1094,16 @@ export function RootProviders({
             if (queue) {
               await queue.stop();
             }
+
+            const driveTransfers = liveDriveTransferManagerRef.current;
+            liveDriveTransferManagerRef.current = null;
+            setLiveDriveTransferManager(null);
+            if (driveTransfers) {
+              await driveTransfers.cancelAll().catch(() => undefined);
+              await driveTransfers.dispose().catch(() => undefined);
+            }
           },
+          getTransferStagingDirs: () => resolveNativeTransferStorageDirs(roots),
           unregisterBackgroundTasks: async () => {
             setActiveBackgroundMailSendProvider(null);
             const activeCfg = liveRuntimeConfigRef.current;
@@ -1065,6 +1139,8 @@ export function RootProviders({
             clearDraftImagePreviewCache();
             resetComposerBus();
             resetSessionDismissedUnsubscribes();
+            clearDrivePickerMemory();
+            liveDriveLimitsRef.current = null;
             reachabilityTracker?.reset();
           },
         });
@@ -1413,6 +1489,12 @@ export function RootProviders({
         capsRes?.response.ok && Array.isArray(capsRes.data?.capabilities)
           ? capsRes.data.capabilities
           : [];
+      if (capsRes?.response.ok && capsRes.data?.limits) {
+        liveDriveLimitsRef.current = {
+          maxSimpleUploadBytes: capsRes.data.limits.max_simple_upload_bytes,
+          tusChunkBytes: capsRes.data.limits.tus_chunk_bytes,
+        };
+      }
       const mergedCaps = mergeCapabilities(metaCaps, userCaps);
 
       const isSameSession = () => {
@@ -1757,6 +1839,7 @@ export function RootProviders({
     let persistenceHandle: QueryCachePersistenceHandle | null = null;
     let syncEngine: MobileSyncEngine | null = null;
     let queueEngine: PendingChangesEngine | null = null;
+    let driveTransferManager: DriveTransferManager | null = null;
     let startPromise: Promise<void> | null = null;
     let teardownPromise: Promise<void> | null = null;
 
@@ -1851,6 +1934,9 @@ export function RootProviders({
       const handleNotesOrDriveDelta = (qc: QueryClient, change: SyncChangeItem) => {
         invalidateDefaultQueriesForChange(qc, change);
         liveNotesHydratorRef.current?.queueSyncChanges([change]);
+        if (change.pillar.trim().toLowerCase() === 'drive') {
+          void liveDriveTransferManagerRef.current?.syncFromDriveChanges([change]).catch(() => undefined);
+        }
       };
       const notesDeltaRegistry = {
         notes: handleNotesOrDriveDelta,
@@ -1905,6 +1991,10 @@ export function RootProviders({
       unregisterTaskRules = registerTaskReplayRules(queueRegistry, {
         stagingStore: wave2StagingStore,
         durableStore: storage.durable,
+        getCapabilities: () => {
+          const authState = liveAuthStore.getState();
+          return authState.status === 'signed_in' ? authState.capabilities : [];
+        },
       });
       notesStagingStore = createDurableNotesStagingStore({
         durableStore: storage.durable,
@@ -1941,6 +2031,42 @@ export function RootProviders({
       liveWaitingMailReminderRef.current = waitingReminder;
       liveSyncEngineRef.current = syncEngine;
       liveQueueEngineRef.current = queueEngine;
+      if (wiredApiClient) {
+        const nativeTransport = await createNativeOutpostTusTransportIfAvailable();
+        if (!cancelled) {
+          driveTransferManager = createDriveTransferManager({
+            instanceUrl: signedInInstanceUrl,
+            apiClient: wiredApiClient,
+            durableStore: storage.durable,
+            availableOfflineStore: createDurableAvailableOfflineStore({
+              durableStore: storage.durable,
+            }),
+            uploadJobsStore: createDurableUploadJobsStore({
+              durableStore: storage.durable,
+            }),
+            availableOfflineDir: storage.layout.availableOfflineDir,
+            tusStagingDir: storage.layout.tusStagingDir,
+            filesystem,
+            binaryFiles: binaryFileStore,
+            getAccessToken: () => engineAuthSession.getAccessToken(),
+            getCapabilities: () => {
+              const authState = liveAuthStore.getState();
+              return authState.status === 'signed_in' ? authState.capabilities : [];
+            },
+            getDriveLimits: () => liveDriveLimitsRef.current,
+            getNetworkKind: () => liveNetworkKindRef.current,
+            protocolRevision,
+            fetchImpl,
+            ...(nativeTransport ? { transport: nativeTransport } : {}),
+            onDriveMutated: () => invalidateDriveQueries(queryClient),
+          });
+          liveDriveTransferManagerRef.current = driveTransferManager;
+          setLiveDriveTransferManager(driveTransferManager);
+          void driveTransferManager.reconcileNativeTransfers().catch(() => undefined);
+        } else {
+          nativeTransport?.dispose?.();
+        }
+      }
       setLiveStorage(storage);
       setLiveAutomaticFileCache(automaticFileCache);
       setLiveMailStagingStore(mailStagingStore);
@@ -2036,6 +2162,7 @@ export function RootProviders({
 
         const syncToStop = syncEngine;
         const queueToStop = queueEngine;
+        const driveTransfersToStop = driveTransferManager;
         const persistenceToDispose = persistenceHandle;
         const storageToClose = openedStorage;
         const autoCacheToClear = automaticFileCache;
@@ -2051,6 +2178,10 @@ export function RootProviders({
         if (liveQueueEngineRef.current === queueToStop) {
           liveQueueEngineRef.current = null;
           setLiveQueueEngine(null);
+        }
+        if (liveDriveTransferManagerRef.current === driveTransfersToStop) {
+          liveDriveTransferManagerRef.current = null;
+          setLiveDriveTransferManager(null);
         }
         if (liveMailStagingStoreRef.current === stagingToClear) {
           liveMailStagingStoreRef.current = null;
@@ -2081,6 +2212,9 @@ export function RootProviders({
         }
 
         syncToStop?.stop();
+        if (driveTransfersToStop) {
+          await driveTransfersToStop.dispose().catch(() => undefined);
+        }
         if (queueToStop) {
           await queueToStop.stop().catch(() => undefined);
         }
@@ -2115,6 +2249,7 @@ export function RootProviders({
     liveReady,
     signedInInstanceUrl,
     signedInUserId,
+    wiredApiClient,
     liveAuthStore,
     liveSignOutController,
     reachabilityTracker,
@@ -2361,6 +2496,7 @@ export function RootProviders({
       storage: liveStorage,
       automaticFileCache: liveAutomaticFileCache,
       notesHydrator: liveNotesHydrator,
+      driveTransferManager: liveDriveTransferManager,
       mailStagingStore: liveMailStagingStore,
       wave2StagingStore: liveWave2StagingStore,
       notesStagingStore: liveNotesStagingStore,
@@ -2381,6 +2517,7 @@ export function RootProviders({
       liveStorage,
       liveAutomaticFileCache,
       liveNotesHydrator,
+      liveDriveTransferManager,
       liveMailStagingStore,
       liveWave2StagingStore,
       liveNotesStagingStore,

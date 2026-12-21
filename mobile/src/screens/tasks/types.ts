@@ -3,6 +3,7 @@ import type { components } from '@outpost/api-client';
 import {
   addCivilDays,
   addCivilMonths,
+  combineWallDateTime,
   diffCivilDays,
   formatWallDate,
   formatWallTime,
@@ -22,15 +23,33 @@ import type {
 } from '@/synthetic';
 import { normalizeTag } from '@/tags';
 
-export type TaskResource = components['schemas']['TaskResource'];
+type SchemaTaskResource = components['schemas']['TaskResource'];
+type SchemaTaskWaitingOnResource = components['schemas']['TaskWaitingOnResource'];
+type SchemaTasksPageResource = components['schemas']['PageTaskResource'];
+type SchemaCompleteTaskResource = components['schemas']['CompleteTaskResource'];
+
+// TaskWaitingOnResource.kind keeps the v1.0.0 OpenAPI enum for oasdiff
+// compatibility; servers advertising task_waiting_on_email also emit 'email'.
+export type TaskWaitingOnKind = SchemaTaskWaitingOnResource['kind'] | 'email';
+export type TaskWaitingOnResource = Omit<SchemaTaskWaitingOnResource, 'kind'> & {
+  readonly kind: TaskWaitingOnKind;
+};
+export type TaskResource = Omit<SchemaTaskResource, 'waiting_on' | 'subtasks'> & {
+  readonly waiting_on?: TaskWaitingOnResource[] | null;
+  readonly subtasks?: TaskResource[] | null;
+};
 export type TaskColumnResource = components['schemas']['ColumnResource'];
 export type TaskCountsResource = components['schemas']['CountsResource'];
 export type TaskTagCountResource = components['schemas']['TaskTagCount'];
-export type TasksPageResource = components['schemas']['PageTaskResource'];
-export type CompleteTaskResource = components['schemas']['CompleteTaskResource'];
+export type TasksPageResource = Omit<SchemaTasksPageResource, 'items'> & {
+  readonly items?: TaskResource[] | null;
+};
+export type CompleteTaskResource = Omit<SchemaCompleteTaskResource, 'waiting_on' | 'subtasks'> & {
+  readonly waiting_on?: TaskWaitingOnResource[] | null;
+  readonly subtasks?: TaskResource[] | null;
+};
 export type BulkTasksResultResource = components['schemas']['BulkTasksResult'];
 export type ArchiveDoneResultResource = components['schemas']['ArchiveDoneResult'];
-export type TaskWaitingOnResource = components['schemas']['TaskWaitingOnResource'];
 export type TaskLinkResource = components['schemas']['TaskLinkResource'];
 export type TaskFollowResource = components['schemas']['TaskFollow'];
 export type TaskRecurrenceResource = components['schemas']['TaskRecurrence'];
@@ -357,6 +376,30 @@ export function formatTaskShortDate(
   return formatWallDate(isoDate, dateTimePrefs, 'medium');
 }
 
+/**
+ * Formats a Task clock time (`"14:30"` / `"09:00:00"` or a full ISO wall/instant
+ * string) cleanly according to the user's `12h`/`24h` preference. Returns `""`
+ * when the input is empty or unparseable.
+ */
+export function formatTaskClockTime(
+  rawTime: string | undefined,
+  dateTimePrefs?: Partial<CalendarDateTimePreferences>,
+): string {
+  const trimmed = rawTime?.trim();
+  if (!trimmed) {
+    return '';
+  }
+  const direct = formatWallTime(trimmed, dateTimePrefs);
+  if (direct) {
+    return direct;
+  }
+  const combined = combineWallDateTime('2026-01-01', trimmed, '');
+  if (!combined) {
+    return '';
+  }
+  return formatWallTime(combined, dateTimePrefs);
+}
+
 export function formatTaskDueLabel(
   dueDate: string | undefined,
   dueTime: string | undefined,
@@ -370,8 +413,8 @@ export function formatTaskDueLabel(
   if (!dueTime) {
     return datePart;
   }
-  const timePart = formatWallTime(dueTime, dateTimePrefs);
-  return `${datePart}, ${timePart}`;
+  const timePart = formatTaskClockTime(dueTime, dateTimePrefs);
+  return timePart ? `${datePart}, ${timePart}` : datePart;
 }
 
 export function formatIsoTimestampDay(
@@ -858,7 +901,8 @@ function formatSnoozeHint(
   if (!dueTime) {
     return datePart;
   }
-  return `${datePart}, ${formatWallTime(dueTime, dateTimePrefs)}`;
+  const timePart = formatTaskClockTime(dueTime, dateTimePrefs);
+  return timePart ? `${datePart}, ${timePart}` : datePart;
 }
 
 /**
@@ -916,7 +960,7 @@ export function buildTaskSnoozePresets({
         label: 'Later today',
         dueDate: today,
         dueTime: hhmm,
-        hint: formatWallTime(hhmm, dateTimePrefs),
+        hint: formatTaskClockTime(hhmm, dateTimePrefs),
       });
     } else {
       presets.push({
@@ -924,7 +968,7 @@ export function buildTaskSnoozePresets({
         label: 'Later today',
         dueDate: null,
         hint: pastEveningCutoff
-          ? `Not offered after ${formatWallTime('18:00', dateTimePrefs)}`
+          ? `Not offered after ${formatTaskClockTime('18:00', dateTimePrefs)}`
           : 'Due late today',
         disabled: true,
       });
@@ -1393,7 +1437,7 @@ export function formatCustomReminderLabel(
   dateTimePrefs?: Partial<CalendarDateTimePreferences>,
 ): string {
   if (reminder.kind === 'on_day' || reminder.kind === 'day_before') {
-    const formatted = formatWallTime(reminder.time || '09:00', dateTimePrefs);
+    const formatted = formatTaskClockTime(reminder.time || '09:00', dateTimePrefs);
     return reminder.kind === 'on_day'
       ? `On the day at ${formatted}`
       : `The day before at ${formatted}`;

@@ -627,16 +627,44 @@ describe('Tasks Part 2 — Slice 2: TasksQuickAddSheet (@outpost/tasks-quick-add
     jest.restoreAllMocks();
   });
 
-  it('shows live removable #tag, @contact, [[link]], and natural date/time chips, refuses token-only input, submits with pre-selected Stage, and calls onExpandToFullSheet', async () => {
+  it('shows live removable #tag, @contact, and natural date/time chips (dropping mobile [[ shorthand), shows live @ Contact (with photos) & # tag popups, refuses token-only input, submits with pre-selected Stage, and calls onExpandToFullSheet', async () => {
     const stages = [
       makeStage({ id: 'col_inbox', name: 'Inbox', role: 'inbox' }),
       makeStage({ id: 'col_doing', name: 'In Progress', role: undefined }),
       makeStage({ id: 'col_done', name: 'Done', role: 'done' }),
     ];
+    const getMock = jest.fn(async (route: string) => {
+      if (route === '/api/v1/contacts/search') {
+        return okResponse({
+          items: [
+            {
+              id: 'cnt_maya',
+              name_highlight: { text: 'Maya Lin', ranges: [] },
+              emails: ['maya@linhome.example'],
+              organization: '',
+              address_book: 'Personal',
+              address_book_id: 'ab_1',
+              photo_url: '/api/v1/contacts/cnt_maya/photo',
+            },
+          ],
+          has_more: false,
+          next_cursor: null,
+        });
+      }
+      if (route === '/api/v1/tags') {
+        return okResponse({
+          items: [
+            { path: 'finance', count: 4 },
+            { path: 'work/q4', count: 2 },
+          ],
+        });
+      }
+      return okResponse({ items: [] });
+    });
     const postMock = jest.fn(async (_route: string, _opts?: { body?: Record<string, unknown> }) =>
       okResponse(makeTask({ id: 'tsk_qa_1', title: 'Review budget', column_id: 'col_doing' }), 201),
     );
-    const apiClient = { POST: postMock } as unknown as OutpostApiClient;
+    const apiClient = { GET: getMock, POST: postMock } as unknown as OutpostApiClient;
     const onClose = jest.fn();
     const onExpandToFullSheet = jest.fn();
     const onCreated = jest.fn();
@@ -648,9 +676,16 @@ describe('Tasks Part 2 — Slice 2: TasksQuickAddSheet (@outpost/tasks-quick-add
         initialStageId="col_doing"
         today="2026-12-20"
         timezone="UTC"
-        knownContacts={[{ id: 'cnt_dana', label: 'Dana Whitfield' }]}
+        knownContacts={[
+          {
+            id: 'cnt_dana',
+            label: 'Dana Whitfield',
+            email: 'dana@example.test',
+            photoUrl: '/api/v1/contacts/cnt_dana/photo',
+          },
+        ]}
         knownTasks={[
-          makeTask({ id: 'tsk_12', ref: 'T-12', title: 'Q4 Roadmap' }),
+          makeTask({ id: 'tsk_12', ref: 'T-12', title: 'Q4 Roadmap', tags: ['finance'] }),
         ]}
         apiClient={apiClient}
         isOffline={false}
@@ -661,41 +696,56 @@ describe('Tasks Part 2 — Slice 2: TasksQuickAddSheet (@outpost/tasks-quick-add
     );
 
     const input = screen.getByTestId('tasks-quick-add-input');
+    expect(input.props.placeholder).not.toContain('[[');
 
-    // Token-only input is refused cleanly (including bare [[...]] with no title).
+    // Token-only input is refused cleanly.
     await fireEvent.changeText(input, '#finance tomorrow');
     expect(screen.getByTestId('tasks-quick-add-token-only-error')).toBeTruthy();
     expect(screen.getByTestId('tasks-quick-add-submit').props.accessibilityState?.disabled).toBe(
       true,
     );
-    await fireEvent.changeText(input, '[[unknown]]');
-    expect(screen.getByTestId('tasks-quick-add-token-only-error')).toBeTruthy();
 
-    // Full shorthand with #tag, matched @contact, matched [[T-12]], and natural date/time renders live chips.
+    // Live # tag autocomplete popup opens when typing #fin and inserts #finance on tap.
+    await fireEvent.changeText(input, 'Review budget #fin');
+    await waitFor(() => {
+      expect(screen.getByTestId('tasks-quick-add-tag-popup')).toBeTruthy();
+      expect(screen.getByTestId('tasks-quick-add-tag-option-finance')).toBeTruthy();
+    });
+    await fireEvent.press(screen.getByTestId('tasks-quick-add-tag-option-finance'));
+    expect(screen.getByTestId('tasks-quick-add-input').props.value).toContain('#finance ');
+
+    // Live @ Contact autocomplete popup (with photos from ContactSearchHit.photo_url) opens on @May and inserts @Maya Lin.
+    await fireEvent.changeText(input, 'Review budget #finance @May');
+    await waitFor(() => {
+      expect(screen.getByTestId('tasks-quick-add-mention-popup')).toBeTruthy();
+      expect(screen.getByTestId('tasks-quick-add-mention-option-cnt_maya')).toBeTruthy();
+      expect(screen.getByTestId('tasks-quick-add-mention-avatar-cnt_maya')).toBeTruthy();
+    });
+    await fireEvent.press(screen.getByTestId('tasks-quick-add-mention-option-cnt_maya'));
+    expect(screen.getByTestId('tasks-quick-add-input').props.value).toContain('@Maya Lin ');
+
+    // Full shorthand with #tag, matched @contact, literal [[T-12]] (NO mobile [[ parsing), and natural date/time.
     await fireEvent.changeText(
       input,
-      'Review budget #finance @Dana Whitfield [[T-12]] tomorrow 5pm',
+      'Review budget [[T-12]] #finance @Dana Whitfield tomorrow 5pm',
     );
     expect(screen.queryByTestId('tasks-quick-add-token-only-error')).toBeNull();
     expect(screen.getByText('#finance')).toBeTruthy();
     expect(screen.getByText('@Dana Whitfield')).toBeTruthy();
-    expect(screen.getByText('T-12')).toBeTruthy();
+    expect(screen.queryByTestId('tasks-quick-add-chip-link-tsk_12')).toBeNull();
     expect(screen.getByTestId('tasks-quick-add-chip-due')).toBeTruthy();
 
-    // Expand hook passes parsed draft + resolvedLinks for #1124 full Task sheet.
+    // Expand hook passes parsed draft + resolvedLinks (only contact link, [[T-12]] kept literal in title).
     await fireEvent.press(screen.getByTestId('tasks-quick-add-expand'));
     expect(onExpandToFullSheet).toHaveBeenCalledWith(
       expect.objectContaining({
-        title: 'Review budget',
+        title: 'Review budget [[T-12]]',
         stageId: 'col_doing',
         tags: ['finance'],
         dueDate: '2026-12-21',
         dueTime: '17:00',
         contacts: ['cnt_dana'],
-        resolvedLinks: [
-          { kind: 'contact', target_id: 'cnt_dana' },
-          { kind: 'task', target_id: 'tsk_12' },
-        ],
+        resolvedLinks: [{ kind: 'contact', target_id: 'cnt_dana' }],
       }),
     );
 
@@ -703,7 +753,7 @@ describe('Tasks Part 2 — Slice 2: TasksQuickAddSheet (@outpost/tasks-quick-add
     await fireEvent.press(screen.getByTestId('tasks-quick-add-chip-remove-tag-finance'));
     expect(screen.queryByText('#finance')).toBeNull();
 
-    // Submit sends POST /api/v1/tasks with matched @contact & [[T-12]] in links (NOT waiting_on!).
+    // Submit sends POST /api/v1/tasks with matched @contact in links (NOT waiting_on, and NO [[ link).
     await fireEvent.press(screen.getByTestId('tasks-quick-add-submit'));
     await waitFor(() => {
       expect(postMock).toHaveBeenCalledWith(
@@ -713,14 +763,11 @@ describe('Tasks Part 2 — Slice 2: TasksQuickAddSheet (@outpost/tasks-quick-add
             header: expect.objectContaining({ 'Idempotency-Key': expect.any(String) }),
           }),
           body: expect.objectContaining({
-            title: 'Review budget',
+            title: 'Review budget [[T-12]]',
             column_id: 'col_doing',
             due_date: '2026-12-21',
             due_time: '17:00',
-            links: [
-              { kind: 'contact', target_id: 'cnt_dana' },
-              { kind: 'task', target_id: 'tsk_12' },
-            ],
+            links: [{ kind: 'contact', target_id: 'cnt_dana' }],
           }),
         }),
       );
@@ -1588,11 +1635,14 @@ describe('Tasks Part 2 — Slice 5: TaskListRow unified long-press & TasksBoardV
     const onMakeSubtask = jest.fn();
 
     // Simulate realistic tablet window origin offset by NavigationRail (x=72) and ShellHeader+Toolbar (y=120).
-    jest.spyOn(View.prototype, 'measureInWindow').mockImplementation((cb: unknown) => {
-      if (typeof cb === 'function') {
-        (cb as (x: number, y: number, w: number, h: number) => void)(72, 120, 952, 648);
-      }
-    });
+    const measureSpy = jest
+      .spyOn(View.prototype, 'measureInWindow')
+      .mockImplementation((cb: unknown) => {
+        if (typeof cb === 'function') {
+          (cb as (x: number, y: number, w: number, h: number) => void)(72, 120, 952, 648);
+        }
+      });
+    try {
 
     const view = await renderWithProviders(
       <TasksBoardView
@@ -1689,6 +1739,9 @@ describe('Tasks Part 2 — Slice 5: TaskListRow unified long-press & TasksBoardV
     );
 
     await view.unmount();
+    } finally {
+      measureSpy.mockReset();
+    }
   });
 });
 
@@ -2052,6 +2105,211 @@ describe('Tasks Part 2 — Slice 6: Full TasksScreen integration (tablet Board d
     });
 
     await tabletView.unmount();
+  });
+
+  it('#1149: tablet Board renders orange drop-after bar below the last card and wraps checkboxes in TaskCheckMotion', async () => {
+    const t1 = makeTask({
+      id: 'tsk_same_1',
+      task_number: 1,
+      ref: 'T-01',
+      title: 'First in stage',
+      column_id: 'col_inbox',
+      due_date: '2026-12-22',
+    });
+    const t2 = makeTask({
+      id: 'tsk_same_2',
+      task_number: 2,
+      ref: 'T-02',
+      title: 'Second in stage',
+      column_id: 'col_inbox',
+      due_date: '2026-12-21',
+    });
+    const stages = [
+      makeStage({ id: 'col_inbox', name: 'Inbox', role: 'inbox' }),
+      makeStage({ id: 'col_done', name: 'Done', role: 'done' }),
+    ];
+
+    const onMoveTask = jest.fn();
+    const boardView = await renderWithProviders(
+      <TasksBoardView
+        stages={stages}
+        tasks={[t1, t2]}
+        today="2026-12-20"
+        onToggleComplete={jest.fn()}
+        onMoveTask={onMoveTask}
+      />,
+      { width: 1024, height: 768, surface: 'inset', mode: 'light' },
+    );
+
+    expect(screen.getByTestId('tasks-board-check-motion-tsk_same_1')).toBeTruthy();
+
+    const boardDragGesture = getMockGesture('tasks-board-card-drag-tsk_same_1');
+    await act(async () => {
+      boardDragGesture.handlers.onStart?.({
+        x: 140,
+        y: 110,
+        absoluteX: 140,
+        absoluteY: 110,
+        translationX: 0,
+        translationY: 0,
+        velocityX: 0,
+        velocityY: 0,
+      });
+      boardDragGesture.handlers.onUpdate?.({
+        x: 140,
+        y: 330,
+        absoluteX: 140,
+        absoluteY: 330,
+        translationX: 0,
+        translationY: 220,
+        velocityX: 0,
+        velocityY: 0,
+      });
+    });
+
+    expect(screen.getByTestId('tasks-board-drop-after-tsk_same_2')).toBeTruthy();
+
+    await act(async () => {
+      boardDragGesture.handlers.onEnd?.({
+        x: 140,
+        y: 330,
+        absoluteX: 140,
+        absoluteY: 330,
+        translationX: 0,
+        translationY: 220,
+        velocityX: 0,
+        velocityY: 0,
+      });
+    });
+    expect(onMoveTask).toHaveBeenCalledWith(
+      expect.objectContaining({
+        task: t1,
+        targetStage: stages[0],
+        afterId: 'tsk_same_2',
+      }),
+    );
+    await boardView.unmount();
+  });
+
+  it('#1149: Tasks List shows orange drop bar during intra-Stage drag under non-manual sort and notifies user when switching to Manual', async () => {
+    const api = createMockTasksScreenApi();
+    const t1 = makeTask({
+      id: 'tsk_same_1',
+      task_number: 1,
+      ref: 'T-01',
+      title: 'First in stage',
+      column_id: 'col_inbox',
+      due_date: '2026-12-22',
+    });
+    const t2 = makeTask({
+      id: 'tsk_same_2',
+      task_number: 2,
+      ref: 'T-02',
+      title: 'Second in stage',
+      column_id: 'col_inbox',
+      due_date: '2026-12-21',
+    });
+    const stages = [
+      makeStage({ id: 'col_inbox', name: 'Inbox', role: 'inbox' }),
+      makeStage({ id: 'col_done', name: 'Done', role: 'done' }),
+    ];
+
+    (api.getMock as jest.Mock).mockImplementation(async (route: string) => {
+      if (route === '/api/v1/tasks/columns') {
+        return okResponse({ items: stages });
+      }
+      if (route === '/api/v1/tasks') {
+        return okResponse({ items: [t1, t2], has_more: false, next_cursor: null });
+      }
+      if (route === '/api/v1/tasks/counts') {
+        return okResponse({ all: 2, today: 0, upcoming: 0, archive: 0, trash: 0 });
+      }
+      return okResponse({ items: [] });
+    });
+
+    const prefsStore = {
+      filePath: '/tmp/tasks-list-prefs.json',
+      scope: {
+        instanceUrl: 'https://outpost.test',
+        instanceKey: 'test',
+        userId: 'usr_1',
+        userKey: 'usr_1',
+      },
+      read: jest.fn(async () => ({ groupBy: 'stage' as const, sortBy: 'due' as const })),
+      write: jest.fn(async () => undefined),
+      clear: jest.fn(async () => undefined),
+    };
+
+    const listView = await renderWithProviders(
+      <TasksScreen
+        apiClient={api.apiClient}
+        preferencesStore={prefsStore}
+        timezone="UTC"
+        now={() => new Date('2026-12-20T10:00:00Z')}
+      />,
+      { width: 390, height: 844, surface: 'inset', mode: 'light' },
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('task-list-row-tsk_same_1')).toBeTruthy();
+      expect(screen.getByTestId('task-list-row-tsk_same_2')).toBeTruthy();
+    });
+
+    // Under sortBy='due', t2 (Dec 21) is first and t1 (Dec 22) is second.
+    // Drag t2 down past t1: orange drop-after bar appears and drop switches sort to Manual with notice!
+    const listDragGesture = getMockGesture('task-list-drag-tsk_same_2');
+    await act(async () => {
+      listDragGesture.handlers.onStart?.({
+        x: 120,
+        y: 80,
+        absoluteX: 120,
+        absoluteY: 80,
+        translationX: 0,
+        translationY: 0,
+        velocityX: 0,
+        velocityY: 0,
+      });
+      listDragGesture.handlers.onUpdate?.({
+        x: 120,
+        y: 170,
+        absoluteX: 120,
+        absoluteY: 170,
+        translationX: 0,
+        translationY: 90,
+        velocityX: 0,
+        velocityY: 0,
+      });
+    });
+
+    expect(screen.getByTestId('task-list-drop-after-tsk_same_1')).toBeTruthy();
+
+    await act(async () => {
+      listDragGesture.handlers.onEnd?.({
+        x: 120,
+        y: 170,
+        absoluteX: 120,
+        absoluteY: 170,
+        translationX: 0,
+        translationY: 90,
+        velocityX: 0,
+        velocityY: 0,
+      });
+    });
+
+    await waitFor(() => {
+      expect(api.postMock).toHaveBeenCalledWith(
+        '/api/v1/tasks/{id}/move',
+        expect.objectContaining({
+          params: expect.objectContaining({ path: { id: 'tsk_same_2' } }),
+          body: expect.objectContaining({
+            column_id: 'col_inbox',
+            after_id: 'tsk_same_1',
+          }),
+        }),
+      );
+    });
+    expect(screen.getByText('Switched sort to Manual to save order')).toBeTruthy();
+    await listView.unmount();
   });
 });
 

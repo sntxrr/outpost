@@ -769,9 +769,9 @@ export const TasksTrashView = memo(function TasksTrashView({
             { backgroundColor: overlayScrim[colorMode] },
           ]}
         >
-          <Pressable
+          <View
             testID="tasks-trash-confirm-dialog"
-            onPress={(e) => e.stopPropagation()}
+            onStartShouldSetResponder={() => true}
             style={[
               styles.confirmCard,
               {
@@ -830,7 +830,7 @@ export const TasksTrashView = memo(function TasksTrashView({
                 </Text>
               </Pressable>
             </View>
-          </Pressable>
+          </View>
         </Pressable>
       </Modal>
     </View>

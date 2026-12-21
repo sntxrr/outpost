@@ -34,6 +34,12 @@ export {
   type OfflineNotesUsage,
 } from './notes-offline-hydrator';
 export {
+  OFFLINE_NOTE_PREVIEW_CHARS,
+  listOfflineNoteSummaries,
+  setOfflineNotePinned,
+  type NoteOfflineSummary,
+} from './notes-offline-list';
+export {
   CACHE_SCHEMA_VERSION,
   openCacheDatabase,
   type CacheStore,
@@ -92,6 +98,18 @@ export {
   type UpsertAvailableOfflineFileInput,
   type UpsertAvailableOfflineMarkInput,
 } from './available-offline-store';
+export {
+  ACTIVE_UPLOAD_JOB_STATUSES,
+  createDurableUploadJobsStore,
+  type CreateDurableUploadJobsStoreOptions,
+  type DurableUploadJobsStore,
+  type EnqueueUploadJobInput,
+  type UpdateUploadJobPatch,
+  type UploadJob,
+  type UploadJobCollisionPolicy,
+  type UploadJobStatus,
+  type UploadJobTier,
+} from './upload-jobs-store';
 export {
   createDurableNotesStagingStore,
   type CreateDurableNotesStagingStoreOptions,

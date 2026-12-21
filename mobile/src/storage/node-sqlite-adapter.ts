@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { lstat, mkdir, readFile, readdir, rename, rm, rmdir, stat, writeFile } from 'node:fs/promises';
+import { copyFile as fsCopyFile, lstat, mkdir, readFile, readdir, rename, rm, rmdir, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
@@ -303,6 +303,29 @@ export function createNodeStorageFilesystem(): StorageFilesystem {
 
     async listFiles(dirPath: string): Promise<string[]> {
       return recursiveListFiles(toNodePath(dirPath));
+    },
+
+    async copyFile(srcPath: string, destPath: string): Promise<void> {
+      const src = toNodePath(srcPath);
+      const dest = toNodePath(destPath);
+      await mkdir(path.dirname(dest), { recursive: true });
+      await fsCopyFile(src, dest);
+    },
+
+    async moveFile(srcPath: string, destPath: string): Promise<void> {
+      const src = toNodePath(srcPath);
+      const dest = toNodePath(destPath);
+      await mkdir(path.dirname(dest), { recursive: true });
+      try {
+        await rename(src, dest);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException)?.code === 'EXDEV') {
+          await fsCopyFile(src, dest);
+          await rm(src, { force: true });
+          return;
+        }
+        throw error;
+      }
     },
   };
 }

@@ -1,5 +1,9 @@
 import type { OutpostApiClient } from '@outpost/api-client';
 import {
+  applyHashSuggestion,
+  applyMentionSuggestion,
+  findActiveHashTrigger,
+  findActiveMentionTrigger,
   normalizeTag,
   parseQuickAddInput,
   removeQuickAddChip,
@@ -20,7 +24,6 @@ import {
 import React, { memo, useCallback, useEffect, useMemo, useState } from 'react';
 import {
   ActivityIndicator,
-  Modal,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -28,8 +31,6 @@ import {
   TextInput,
   View,
 } from 'react-native';
-import { KeyboardAvoidingView } from 'react-native-keyboard-controller';
-import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import type { CalendarDateTimePreferences } from '@/calendar-primitives';
 import { useResponsiveLayout } from '@/layout';
@@ -41,10 +42,10 @@ import type {
   TaskWaitingOnInputPayload,
 } from '@/queue';
 import type { DurableWave2StagingStore } from '@/storage';
-import { MODAL_SUPPORTED_ORIENTATIONS, shadowTokenToStyle } from '@/surfaces';
+import { PersonAvatar, SwipeDismissSheet } from '@/surfaces';
+import { useSharedTagsQuery } from '@/tags';
 import {
   chromeMetrics as designChromeMetrics,
-  overlayScrim,
   useTheme,
 } from '@/theme';
 
@@ -60,6 +61,7 @@ import {
 } from './tasks-queries';
 import {
   formatTaskDueLabel,
+  formatTaskShortDate,
   type TaskColumnResource,
   type TaskResource,
 } from './types';
@@ -88,15 +90,22 @@ export interface TasksQuickAddExpandDraft {
   readonly chips: readonly QuickAddParsedChip[];
 }
 
+export interface QuickAddContactCandidate extends QuickAddKnownContact {
+  readonly email?: string | null;
+  readonly photoUrl?: string | null;
+}
+
 export const FOLLOW_QUICK_ADD_LEAD_OPTIONS: readonly {
-  readonly days: number;
+  readonly days: number | null;
+  readonly key: string;
   readonly label: string;
   readonly chipLabel: string;
 }[] = [
-  { days: 1, label: '1 day before', chipLabel: 'Shows 1 day before' },
-  { days: 3, label: '3 days before', chipLabel: 'Shows 3 days before' },
-  { days: 7, label: '1 week before', chipLabel: 'Shows 1 week before' },
-  { days: 14, label: '2 weeks before', chipLabel: 'Shows 2 weeks before' },
+  { days: null, key: 'now', label: 'Show now', chipLabel: 'Shows now' },
+  { days: 1, key: '1', label: '1 day before', chipLabel: 'Shows 1 day before' },
+  { days: 3, key: '3', label: '3 days before', chipLabel: 'Shows 3 days before' },
+  { days: 7, key: '7', label: '1 week before', chipLabel: 'Shows 1 week before' },
+  { days: 14, key: '14', label: '2 weeks before', chipLabel: 'Shows 2 weeks before' },
 ];
 
 function prefilledWaitingMentionRanges(
@@ -118,12 +127,35 @@ function prefilledWaitingMentionRanges(
   return ranges;
 }
 
-function formatShowsChipLabel(days: number): string {
+export function formatShowsChipLabel(days: number | null | undefined): string {
+  if (days === null || days === undefined) {
+    return 'Shows now';
+  }
   const preset = FOLLOW_QUICK_ADD_LEAD_OPTIONS.find((opt) => opt.days === days);
   if (preset) return preset.chipLabel;
   if (days <= 0) return 'Shows on the day';
   if (days === 1) return 'Shows 1 day before';
   return `Shows ${days} days before`;
+}
+
+/**
+ * Formats a clear visibility toast when a newly created Task lands in `Upcoming`
+ * due to a future `start_date` (e.g. `"Added to Upcoming · Shows 1 day before"`).
+ * Returns `null` when the Task appears on the Board immediately.
+ */
+export function formatTaskCreatedUpcomingToast(
+  task: Pick<TaskResource, 'start_date' | 'follow'> | null | undefined,
+  today: string,
+  dateTimePrefs?: Partial<CalendarDateTimePreferences>,
+): string | null {
+  if (!task?.start_date || !today || task.start_date <= today) {
+    return null;
+  }
+  const followDays = task.follow?.show_days_before;
+  if (typeof followDays === 'number' && followDays > 0) {
+    return `Added to Upcoming · ${formatShowsChipLabel(followDays)}`;
+  }
+  return `Added to Upcoming · Shows ${formatTaskShortDate(task.start_date, today, dateTimePrefs)}`;
 }
 
 export interface TasksQuickAddSheetProps {
@@ -142,11 +174,11 @@ export interface TasksQuickAddSheetProps {
   readonly today: string;
   readonly timezone: string;
   readonly dateTimePrefs?: Partial<CalendarDateTimePreferences>;
-  /** Existing Contacts for live `@contact` resolution (matched contacts save as contact links). */
-  readonly knownContacts?: readonly QuickAddKnownContact[];
-  /** Loaded Tasks for live `[[T-12]]` / `[[Task title]]` resolution. */
+  /** Existing Contacts for live `@contact` resolution & autocomplete (with photos). */
+  readonly knownContacts?: readonly QuickAddContactCandidate[];
+  /** Loaded Tasks for `#tag` autocomplete suggestions. */
   readonly knownTasks?: readonly TaskResource[];
-  /** Optional extra workspace link targets (e.g. notes, events, emails) for live `[[...]]` resolution. */
+  /** Deprecated on mobile (kept optional for type compatibility; `[[` shorthand is disabled on mobile Quick Add). */
   readonly knownLinks?: readonly TasksQuickAddKnownLink[];
   /** Optional pre-attached links (e.g. from #1126 Add to Tasks). */
   readonly initialLinks?: readonly TaskLinkInputPayload[];
@@ -197,87 +229,12 @@ function dedupeTaskLinks(
   return out;
 }
 
-function buildLinkLookup(
-  knownTasks: readonly TaskResource[],
-  knownLinks: readonly TasksQuickAddKnownLink[],
-): Map<string, { readonly kind: TaskLinkKind; readonly targetId: string; readonly label: string }> {
-  const map = new Map<
-    string,
-    { readonly kind: TaskLinkKind; readonly targetId: string; readonly label: string }
-  >();
-  for (const link of knownLinks) {
-    if (!link.targetId || !link.label.trim()) {
-      continue;
-    }
-    const entry = {
-      kind: link.kind,
-      targetId: link.targetId,
-      label: link.label.trim(),
-    };
-    map.set(link.label.trim().toLowerCase(), entry);
-    if (link.ref?.trim()) {
-      map.set(link.ref.trim().toLowerCase(), entry);
-    }
-  }
-  for (const task of knownTasks) {
-    if (task.deleted_at || task.archived_at) {
-      continue;
-    }
-    const entry = {
-      kind: 'task' as const,
-      targetId: task.id,
-      label: task.ref,
-    };
-    if (task.ref?.trim()) {
-      map.set(task.ref.trim().toLowerCase(), entry);
-      // Also allow unpadded T-12 for T-012 / T-12
-      const numMatch = /^t-0*(\d+)$/i.exec(task.ref.trim());
-      if (numMatch?.[1]) {
-        map.set(`t-${numMatch[1]}`, entry);
-      }
-    }
-    if (task.title?.trim()) {
-      const titleKey = task.title.trim().toLowerCase();
-      if (!map.has(titleKey)) {
-        map.set(titleKey, {
-          kind: 'task' as const,
-          targetId: task.id,
-          label: task.title.trim(),
-        });
-      }
-    }
-  }
-  return map;
-}
-
 function buildParserExtensions(
   contacts: readonly QuickAddKnownContact[],
-  linkLookup: ReadonlyMap<
-    string,
-    { readonly kind: TaskLinkKind; readonly targetId: string; readonly label: string }
-  >,
 ): QuickAddParserExtension {
   return {
     knownContacts: contacts,
     parseContact: (rawToken: string) => matchSingleTokenContact(rawToken, contacts),
-    parseLink: (rawInner: string) => {
-      const parts = rawInner.split('|');
-      const targetKey = (parts[0] ?? '').trim().toLowerCase();
-      if (!targetKey) {
-        return null;
-      }
-      const match = linkLookup.get(targetKey);
-      if (!match) {
-        return null;
-      }
-      const displayLabel = (parts[1] ?? '').trim() || match.label;
-      return {
-        label: displayLabel,
-        linkTarget: `${match.kind}:${match.targetId}`,
-        linkKind: match.kind,
-        targetId: match.targetId,
-      };
-    },
   };
 }
 
@@ -297,19 +254,17 @@ function collectResolvedLinksFromChips(
 }
 
 /**
- * Shared-parser Quick-Add sheet (#1123):
+ * Shared-parser Quick-Add sheet (#1123 / #1149):
  * - Powered by `@outpost/tasks-quick-add` (`parseQuickAddInput`, `removeQuickAddChip`, `normalizeTag`).
- * - Matches web Quick-Add semantics (`web/src/tasks/quick-add/submit.ts`):
- *   - Matched `@contact` (existing Contacts only) renders as a live chip and saves in `links`
- *     (`kind: 'contact'`); unmatched `@word` stays plain text in the title.
- *   - Resolved `[[link]]` (e.g. `[[T-12]]` or known workspace items) renders as a live chip
- *     and saves in `links`; unresolved `[[unknown]]` stays intact in the title (never discarded).
- *   - Refuses token-only input cleanly (including bare `[[...]]` with no title words).
- * - Supports pre-selected `Stage` (using `"Stage"` wording everywhere).
+ * - Live `@` Contact autocomplete popup (with real photos via `GET /api/v1/contacts/search`)
+ *   and `#` Tag autocomplete popup; matched `@contact` renders as a live chip and saves in `links`
+ *   (`kind: 'contact'`); unmatched `@word` stays plain text in the title.
+ * - Mobile Quick Add omits `[[...]]` double-bracket shorthand (reserved for desktop/editor).
+ * - Supports pre-selected `Stage` (using `"Stage"` wording everywhere) and event-follow lead options
+ *   (`"Show now"` alongside 1/3/7/14 days before).
  * - Submits online (`POST /api/v1/tasks` with `Idempotency-Key`) or offline (`enqueueTaskCreate`).
- * - Exposes expand button (`onExpandToFullSheet(draft)`) ready for #1124's full `Task` sheet.
- * - Uses `react-native-keyboard-controller`'s `KeyboardAvoidingView` (`behavior="padding"`)
- *   and `Modal` `animationType="fade"`.
+ * - Exposes expand button (`onExpandToFullSheet(draft)`) for the full `Task` sheet.
+ * - Presented inside `SwipeDismissSheet` (swipe-down dismiss + keyboard avoidance).
  */
 export const TasksQuickAddSheet = memo(function TasksQuickAddSheet({
   visible,
@@ -325,7 +280,6 @@ export const TasksQuickAddSheet = memo(function TasksQuickAddSheet({
   dateTimePrefs,
   knownContacts = EMPTY_CONTACTS,
   knownTasks = EMPTY_TASKS,
-  knownLinks = EMPTY_LINKS,
   initialLinks = EMPTY_LINK_INPUTS,
   initialWaitingOn,
   apiClient = null,
@@ -338,10 +292,9 @@ export const TasksQuickAddSheet = memo(function TasksQuickAddSheet({
   testID = 'tasks-quick-add-sheet',
 }: TasksQuickAddSheetProps) {
   const layout = useResponsiveLayout();
-  const insets = useSafeAreaInsets();
   const queryClient = useQueryClient();
   const { theme, surface } = useTheme();
-  const { colors, colorMode, radii, shadows, spacing, typography } = theme;
+  const { colors, radii, typography } = theme;
   const effectiveSurface = layout.isPhone ? 'phone' : surface;
 
   const defaultStageId = useMemo(() => {
@@ -352,6 +305,12 @@ export const TasksQuickAddSheet = memo(function TasksQuickAddSheet({
   }, [initialStageId, stages]);
 
   const [inputText, setInputText] = useState(initialText);
+  const [caret, setCaret] = useState(initialText.length);
+  const [pickedContacts, setPickedContacts] = useState<readonly QuickAddContactCandidate[]>([]);
+  const [remoteContactState, setRemoteContactState] = useState<{
+    readonly query: string;
+    readonly items: readonly QuickAddContactCandidate[];
+  }>({ query: '', items: [] });
   const [selectedStageId, setSelectedStageId] = useState<string | undefined>(defaultStageId);
   const [prefilledDue, setPrefilledDue] = useState<{
     readonly dueDate: string;
@@ -367,6 +326,9 @@ export const TasksQuickAddSheet = memo(function TasksQuickAddSheet({
   useEffect(() => {
     if (visible) {
       setInputText(initialText);
+      setCaret(initialText.length);
+      setPickedContacts([]);
+      setRemoteContactState({ query: '', items: [] });
       setSelectedStageId(defaultStageId);
       setPrefilledDue(
         initialDueDate ? { dueDate: initialDueDate, dueTime: initialDueTime } : null,
@@ -380,16 +342,26 @@ export const TasksQuickAddSheet = memo(function TasksQuickAddSheet({
 
   const waitingOnList = initialWaitingOn ?? EMPTY_WAITING_ON;
 
-  const linkLookup = useMemo(
-    () => buildLinkLookup(knownTasks, knownLinks),
-    [knownLinks, knownTasks],
-  );
+  const allKnownContacts = useMemo<readonly QuickAddContactCandidate[]>(() => {
+    if (pickedContacts.length === 0) {
+      return knownContacts;
+    }
+    const merged = [...knownContacts];
+    const seen = new Set(merged.map((c) => c.id));
+    for (const picked of pickedContacts) {
+      if (!seen.has(picked.id)) {
+        seen.add(picked.id);
+        merged.push(picked);
+      }
+    }
+    return merged;
+  }, [knownContacts, pickedContacts]);
 
   // Exclude prefilled Waiting On contact names from inline @contact stripping so
   // "Waiting on @Ada Lovelace" keeps the person's name cleanly in the title.
   const parserContacts = useMemo(() => {
     if (waitingOnList.length === 0) {
-      return knownContacts;
+      return allKnownContacts;
     }
     const waitingIds = new Set(
       waitingOnList
@@ -401,14 +373,14 @@ export const TasksQuickAddSheet = memo(function TasksQuickAddSheet({
         .filter((w) => w.kind === 'contact' && w.label)
         .map((w) => w.label!.trim().toLowerCase()),
     );
-    return knownContacts.filter(
+    return allKnownContacts.filter(
       (c) => !waitingIds.has(c.id) && !waitingLabels.has(c.label.trim().toLowerCase()),
     );
-  }, [knownContacts, waitingOnList]);
+  }, [allKnownContacts, waitingOnList]);
 
   const parserExtensions = useMemo<QuickAddParserExtension>(
-    () => buildParserExtensions(parserContacts, linkLookup),
-    [linkLookup, parserContacts],
+    () => buildParserExtensions(parserContacts),
+    [parserContacts],
   );
 
   const parsed = useMemo(
@@ -420,28 +392,146 @@ export const TasksQuickAddSheet = memo(function TasksQuickAddSheet({
     [inputText, parserExtensions, today],
   );
 
-  // Also reject bare syntax token-only input such as `[[unknown]]` with no title words.
-  const bareSyntaxTokenOnly = useMemo(() => {
-    if (parsed.tokenOnly) {
-      return true;
-    }
-    if (!inputText.includes('[[')) {
-      return false;
-    }
-    const syntaxCheck = parseQuickAddInput(inputText, {
-      today,
-      extensions: {
-        ...parserExtensions,
-        parseLink: (rawInner: string) => {
-          const clean = rawInner.trim();
-          return clean ? { label: clean, linkTarget: clean } : null;
-        },
-      },
-    });
-    return syntaxCheck.tokenOnly;
-  }, [inputText, parsed.tokenOnly, parserExtensions, today]);
+  const activeMentionTrigger = useMemo(
+    () => findActiveMentionTrigger(inputText, caret),
+    [caret, inputText],
+  );
+  const activeHashTrigger = useMemo(
+    () => (activeMentionTrigger ? null : findActiveHashTrigger(inputText, caret)),
+    [activeMentionTrigger, caret, inputText],
+  );
 
-  const isTokenOnly = parsed.tokenOnly || bareSyntaxTokenOnly;
+  const sharedTagsQuery = useSharedTagsQuery({
+    apiClient,
+    enabled: visible && !isOffline && Boolean(apiClient),
+  });
+
+  // Live @contact search reusing Waiting On's Contact search (including photo_url),
+  // debounced with request cancellation so rapid typing doesn't spam the network.
+  const mentionPrefix = activeMentionTrigger?.prefix.trim() ?? '';
+  useEffect(() => {
+    if (!visible || !activeMentionTrigger || isOffline || !apiClient || !mentionPrefix) {
+      return;
+    }
+    let cancelled = false;
+    const controller = new AbortController();
+    const timer = setTimeout(() => {
+      void (async () => {
+        try {
+          const res = await apiClient.GET('/api/v1/contacts/search', {
+            signal: controller.signal,
+            params: { query: { q: mentionPrefix, limit: 8 } },
+          });
+          const items: QuickAddContactCandidate[] = (res.data?.items ?? []).map((item) => ({
+            id: item.id,
+            label:
+              item.name_highlight?.text?.trim() ||
+              item.emails?.[0] ||
+              'Unnamed contact',
+            email: item.emails?.[0] ?? null,
+            photoUrl: item.photo_url ?? null,
+          }));
+          if (!cancelled) {
+            setRemoteContactState({ query: mentionPrefix, items });
+          }
+        } catch {
+          // Keep local knownContacts fallback
+        }
+      })();
+    }, 150);
+    if (typeof timer === 'object' && timer !== null && 'unref' in timer) {
+      (timer as { unref?: () => void }).unref?.();
+    }
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [activeMentionTrigger, apiClient, isOffline, mentionPrefix, visible]);
+
+  const mentionCandidates = useMemo<readonly QuickAddContactCandidate[]>(() => {
+    if (!activeMentionTrigger) {
+      return EMPTY_CONTACTS;
+    }
+    const q = mentionPrefix.toLowerCase();
+    const merged: QuickAddContactCandidate[] = [...allKnownContacts];
+    const seen = new Set(merged.map((c) => c.id));
+    if (remoteContactState.query === mentionPrefix) {
+      for (const rc of remoteContactState.items) {
+        if (!seen.has(rc.id)) {
+          seen.add(rc.id);
+          merged.push(rc);
+        }
+      }
+    }
+    return merged
+      .filter((c) => {
+        if (!q) return true;
+        return (
+          c.label.toLowerCase().includes(q) ||
+          (c.email?.toLowerCase().includes(q) ?? false)
+        );
+      })
+      .slice(0, 6);
+  }, [activeMentionTrigger, allKnownContacts, mentionPrefix, remoteContactState]);
+
+  const hashCandidates = useMemo<readonly string[]>(() => {
+    if (!activeHashTrigger) {
+      return EMPTY_STRINGS;
+    }
+    const q = activeHashTrigger.prefix.trim().toLowerCase();
+    const out: string[] = [];
+    const seen = new Set<string>();
+    const pushTag = (raw: string) => {
+      const norm = normalizeTag(raw);
+      if (!norm || seen.has(norm)) return;
+      if (q && !norm.includes(q)) return;
+      seen.add(norm);
+      out.push(norm);
+    };
+    for (const t of sharedTagsQuery.data ?? []) {
+      pushTag(t.path);
+    }
+    for (const item of knownTasks) {
+      for (const t of item.tags ?? []) {
+        pushTag(t);
+      }
+    }
+    if (q) {
+      const normalizedQuery = normalizeTag(q);
+      if (normalizedQuery && !seen.has(normalizedQuery)) {
+        out.unshift(normalizedQuery);
+      }
+    }
+    return out.slice(0, 8);
+  }, [activeHashTrigger, knownTasks, sharedTagsQuery.data]);
+
+  const handlePickMention = useCallback(
+    (contact: QuickAddContactCandidate) => {
+      if (!activeMentionTrigger) return;
+      setPickedContacts((prev) =>
+        prev.some((c) => c.id === contact.id) ? prev : [...prev, contact],
+      );
+      const next = applyMentionSuggestion(inputText, activeMentionTrigger, contact.label);
+      setInputText(next.value);
+      setCaret(next.caret);
+      setErrorMessage(null);
+    },
+    [activeMentionTrigger, inputText],
+  );
+
+  const handlePickHashTag = useCallback(
+    (tagPath: string) => {
+      if (!activeHashTrigger) return;
+      const next = applyHashSuggestion(inputText, activeHashTrigger, tagPath);
+      setInputText(next.value);
+      setCaret(next.caret);
+      setErrorMessage(null);
+    },
+    [activeHashTrigger, inputText],
+  );
+
+  const isTokenOnly = parsed.tokenOnly;
   const canSubmit = !submitting && !isTokenOnly && parsed.title.trim().length > 0;
 
   const handleRemoveChip = useCallback((chip: QuickAddParsedChip) => {
@@ -503,10 +593,8 @@ export const TasksQuickAddSheet = memo(function TasksQuickAddSheet({
     setSubmitting(true);
     setErrorMessage(null);
     try {
-      // Best-effort online resolution of unpicked [[...]] / @mention tokens,
-      // matching web `resolveTypedTokensOnSubmit` (`web/src/tasks/quick-add/submit.ts`).
+      // Best-effort online resolution of unpicked @mention tokens.
       const extraContacts: QuickAddKnownContact[] = [...parserContacts];
-      const extraLinkLookup = new Map(linkLookup);
       const waitingRanges = prefilledWaitingMentionRanges(inputText, waitingOnList);
 
       if (!isOffline && apiClient) {
@@ -516,17 +604,6 @@ export const TasksQuickAddSheet = memo(function TasksQuickAddSheet({
         ];
         const overlaps = (start: number, end: number) =>
           chipRanges.some((r) => start < r.end && end > r.start);
-
-        const unresolvedWikis: string[] = [];
-        for (const m of inputText.matchAll(/\[\[([^\][|\r\n]+(?:\|[^\][\r\n]+)?)\]\]/g)) {
-          const start = m.index ?? 0;
-          const end = start + m[0].length;
-          if (overlaps(start, end)) continue;
-          const targetKey = (m[1]?.split('|')[0] ?? '').trim();
-          if (targetKey && !extraLinkLookup.has(targetKey.toLowerCase())) {
-            unresolvedWikis.push(targetKey);
-          }
-        }
 
         const unresolvedMentions: string[] = [];
         for (const m of inputText.matchAll(/(^|\s)(@[\p{L}\p{M}\p{N}._+-]+)/gu)) {
@@ -540,31 +617,8 @@ export const TasksQuickAddSheet = memo(function TasksQuickAddSheet({
           }
         }
 
-        await Promise.all([
-          ...unresolvedWikis.map(async (q) => {
-            try {
-              const res = await apiClient.GET('/api/v1/tasks/search', {
-                params: { query: { q, timezone, limit: 5 } },
-              });
-              const items = res.data?.items ?? [];
-              const lower = q.toLowerCase();
-              const exact = items.find(
-                (item) =>
-                  item.ref.toLowerCase() === lower ||
-                  item.title.trim().toLowerCase() === lower,
-              );
-              if (exact) {
-                extraLinkLookup.set(lower, {
-                  kind: 'task',
-                  targetId: exact.id,
-                  label: exact.ref,
-                });
-              }
-            } catch {
-              // Unresolved [[...]] stays intact in the title.
-            }
-          }),
-          ...unresolvedMentions.map(async (q) => {
+        await Promise.all(
+          unresolvedMentions.map(async (q) => {
             try {
               const res = await apiClient.GET('/api/v1/contacts/search', {
                 params: { query: { q, limit: 5 } },
@@ -594,17 +648,17 @@ export const TasksQuickAddSheet = memo(function TasksQuickAddSheet({
               // Unknown @text stays plain text in the title.
             }
           }),
-        ]);
+        );
       }
 
       const finalParsed = parseQuickAddInput(inputText, {
         today,
-        extensions: buildParserExtensions(extraContacts, extraLinkLookup),
+        extensions: buildParserExtensions(extraContacts),
       });
 
       const cleanedTitle = cleanPrefilledWaitingTitle(finalParsed.title, waitingOnList);
       if (finalParsed.tokenOnly || !cleanedTitle) {
-        setErrorMessage('Add a task title alongside your tags, people, links, or due date.');
+        setErrorMessage('Add a task title alongside your tags, people, or due date.');
         return;
       }
 
@@ -653,7 +707,6 @@ export const TasksQuickAddSheet = memo(function TasksQuickAddSheet({
     inputText,
     isOffline,
     isTokenOnly,
-    linkLookup,
     onClose,
     onCreated,
     parsed,
@@ -669,18 +722,6 @@ export const TasksQuickAddSheet = memo(function TasksQuickAddSheet({
     waitingOnList,
   ]);
 
-  const sheetShadow =
-    effectiveSurface === 'inset' || effectiveSurface === 'hybrid'
-      ? shadowTokenToStyle(shadows.shadowOverlay)
-      : undefined;
-
-  const sheetRadius =
-    effectiveSurface === 'phone'
-      ? radii.sheet
-      : effectiveSurface === 'flat'
-        ? radii.xs
-        : radii.sheet;
-
   const chipRadius =
     effectiveSurface === 'flat'
       ? radii.xs
@@ -688,145 +729,195 @@ export const TasksQuickAddSheet = memo(function TasksQuickAddSheet({
         ? radii.sm
         : radii.pill;
 
-  const sheetSurfaceStyle =
-    effectiveSurface === 'inset'
-      ? {
-          backgroundColor: colors.bgElevated,
-          borderColor: colors.borderHairline,
-          borderRadius: sheetRadius,
-        }
-      : effectiveSurface === 'hybrid'
-        ? {
-            backgroundColor: colors.bgCanvas,
-            borderColor: colors.borderHairline,
-            borderRadius: sheetRadius,
-          }
-        : effectiveSurface === 'flat'
-          ? {
-              backgroundColor: colors.bgCanvas,
-              borderColor: colors.borderStrong,
-              borderRadius: sheetRadius,
-            }
-          : {
-              backgroundColor: colors.bgCanvas,
-              borderColor: colors.borderHairline,
-              borderTopLeftRadius: sheetRadius,
-              borderTopRightRadius: sheetRadius,
-              borderBottomLeftRadius: 0,
-              borderBottomRightRadius: 0,
-            };
-
   return (
-    <Modal
+    <SwipeDismissSheet
       visible={visible}
-      transparent
-      animationType="fade"
-      supportedOrientations={MODAL_SUPPORTED_ORIENTATIONS}
-      onRequestClose={onClose}
+      onDismiss={onClose}
+      swipeEnabled={!submitting}
+      dismissOnBackdropPress={!submitting}
+      backdropAccessibilityLabel="Close quick add"
+      testID={testID}
+      sheetTestID={`${testID}-surface`}
     >
-      <KeyboardAvoidingView behavior="padding" style={styles.keyboardRoot}>
-        <Pressable
-          testID={`${testID}-backdrop`}
-          onPress={onClose}
-          style={[
-            styles.backdrop,
-            layout.isPhone ? styles.backdropPhone : styles.backdropTablet,
-            { backgroundColor: overlayScrim[colorMode] },
-          ]}
+      {/* Header */}
+      <View
+        style={[
+          styles.header,
+          { borderBottomColor: colors.borderHairline },
+        ]}
+      >
+        <Text
+          accessibilityRole="header"
+          style={[typography.bodySemibold, { color: colors.textPrimary, flex: 1 }]}
         >
+          New task
+        </Text>
+
+        {onExpandToFullSheet ? (
           <Pressable
-            testID={testID}
-            onPress={(e) => e.stopPropagation()}
-            style={[
-              styles.sheet,
-              layout.isPhone ? styles.sheetPhone : styles.sheetTablet,
-              sheetSurfaceStyle,
-              sheetShadow,
-              layout.isPhone
-                ? { paddingBottom: Math.max(spacing.md, insets.bottom) }
-                : { paddingBottom: spacing.md },
+            testID="tasks-quick-add-expand"
+            onPress={handleExpand}
+            hitSlop={8}
+            accessibilityRole="button"
+            accessibilityLabel="Expand to full Task editor"
+            style={({ pressed }) => [
+              styles.headerIconBtn,
+              {
+                borderRadius: effectiveSurface === 'flat' ? radii.xs : radii.sm,
+                backgroundColor: pressed ? colors.bgHover : 'transparent',
+              },
             ]}
           >
-            {/* Header */}
-            <View
-              style={[
-                styles.header,
-                { borderBottomColor: colors.borderHairline },
-              ]}
-            >
-              <Text
-                accessibilityRole="header"
-                style={[typography.bodySemibold, { color: colors.textPrimary, flex: 1 }]}
-              >
-                New task
-              </Text>
+            <Maximize2 size={15} color={colors.textSecondary} strokeWidth={2} />
+            <Text style={[typography.caption, { color: colors.textSecondary }]}>
+              More
+            </Text>
+          </Pressable>
+        ) : null}
 
-              {onExpandToFullSheet ? (
-                <Pressable
-                  testID="tasks-quick-add-expand"
-                  onPress={handleExpand}
-                  hitSlop={8}
-                  accessibilityRole="button"
-                  accessibilityLabel="Expand to full Task editor"
-                  style={({ pressed }) => [
-                    styles.headerIconBtn,
-                    {
-                      borderRadius: effectiveSurface === 'flat' ? radii.xs : radii.sm,
-                      backgroundColor: pressed ? colors.bgHover : 'transparent',
-                    },
-                  ]}
-                >
-                  <Maximize2 size={15} color={colors.textSecondary} strokeWidth={2} />
-                  <Text style={[typography.caption, { color: colors.textSecondary }]}>
-                    More
-                  </Text>
-                </Pressable>
-              ) : null}
+        <Pressable
+          testID="tasks-quick-add-close"
+          onPress={onClose}
+          hitSlop={8}
+          accessibilityRole="button"
+          accessibilityLabel="Close quick add"
+          style={styles.closeBtn}
+        >
+          <X size={18} color={colors.textMuted} strokeWidth={2} />
+        </Pressable>
+      </View>
 
+      {/* One-line shorthand input */}
+      <View style={styles.body}>
+        <TextInput
+          testID="tasks-quick-add-input"
+          value={inputText}
+          onChangeText={(next) => {
+            const delta = next.length - inputText.length;
+            const nextCaret =
+              caret >= inputText.length
+                ? next.length
+                : Math.max(0, Math.min(next.length, caret + delta));
+            setInputText(next);
+            setCaret(nextCaret);
+            if (errorMessage) {
+              setErrorMessage(null);
+            }
+          }}
+          onSelectionChange={(event) => {
+            setCaret(event.nativeEvent.selection.end);
+          }}
+          onSubmitEditing={() => void handleSubmit()}
+          placeholder="Task title  #tag  @contact  tomorrow 5pm"
+          placeholderTextColor={colors.textMuted}
+          returnKeyType="done"
+          autoFocus
+          editable={!submitting}
+          accessibilityLabel="New task title and shorthand"
+          style={[
+            typography.bodyMedium,
+            styles.input,
+            {
+              color: colors.textPrimary,
+              backgroundColor:
+                effectiveSurface === 'inset' ? colors.bgSubtle : colors.bgElevated,
+              borderColor: isTokenOnly
+                ? colors.statusErr
+                : colors.borderHairline,
+              borderRadius: effectiveSurface === 'flat' ? radii.xs : radii.md,
+            },
+          ]}
+        />
+
+        {/* Live @ Contact autocomplete popup (with photos) */}
+        {activeMentionTrigger && mentionCandidates.length > 0 ? (
+          <View
+            testID="tasks-quick-add-mention-popup"
+            style={[
+              styles.autocompletePopup,
+              {
+                backgroundColor: colors.bgElevated,
+                borderColor: colors.borderHairline,
+                borderRadius: effectiveSurface === 'flat' ? radii.xs : radii.md,
+              },
+            ]}
+          >
+            {mentionCandidates.map((contact) => (
               <Pressable
-                testID="tasks-quick-add-close"
-                onPress={onClose}
-                hitSlop={8}
+                key={contact.id}
+                testID={`tasks-quick-add-mention-option-${contact.id}`}
+                onPress={() => handlePickMention(contact)}
                 accessibilityRole="button"
-                accessibilityLabel="Close quick add"
-                style={styles.closeBtn}
-              >
-                <X size={18} color={colors.textMuted} strokeWidth={2} />
-              </Pressable>
-            </View>
-
-            {/* One-line shorthand input */}
-            <View style={styles.body}>
-              <TextInput
-                testID="tasks-quick-add-input"
-                value={inputText}
-                onChangeText={(next) => {
-                  setInputText(next);
-                  if (errorMessage) {
-                    setErrorMessage(null);
-                  }
-                }}
-                onSubmitEditing={() => void handleSubmit()}
-                placeholder="Task title  #tag  @contact  [[link]]  tomorrow 5pm"
-                placeholderTextColor={colors.textMuted}
-                returnKeyType="done"
-                autoFocus
-                editable={!submitting}
-                accessibilityLabel="New task title and shorthand"
-                style={[
-                  typography.bodyMedium,
-                  styles.input,
-                  {
-                    color: colors.textPrimary,
-                    backgroundColor:
-                      effectiveSurface === 'inset' ? colors.bgSubtle : colors.bgElevated,
-                    borderColor: isTokenOnly
-                      ? colors.statusErr
-                      : colors.borderHairline,
-                    borderRadius: effectiveSurface === 'flat' ? radii.xs : radii.md,
-                  },
+                accessibilityLabel={`Mention ${contact.label}`}
+                style={({ pressed }) => [
+                  styles.autocompleteRow,
+                  { backgroundColor: pressed ? colors.bgHover : 'transparent' },
                 ]}
-              />
+              >
+                <PersonAvatar
+                  testID={`tasks-quick-add-mention-avatar-${contact.id}`}
+                  name={contact.label}
+                  email={contact.email ?? null}
+                  photoUrl={contact.photoUrl ?? null}
+                  size={24}
+                />
+                <View style={styles.autocompleteCopy}>
+                  <Text
+                    numberOfLines={1}
+                    style={[typography.secondary, { color: colors.textPrimary }]}
+                  >
+                    {contact.label}
+                  </Text>
+                  {contact.email ? (
+                    <Text
+                      numberOfLines={1}
+                      style={[typography.micro, { color: colors.textMuted }]}
+                    >
+                      {contact.email}
+                    </Text>
+                  ) : null}
+                </View>
+              </Pressable>
+            ))}
+          </View>
+        ) : null}
+
+        {/* Live # Tag autocomplete popup */}
+        {activeHashTrigger && hashCandidates.length > 0 ? (
+          <View
+            testID="tasks-quick-add-tag-popup"
+            style={[
+              styles.autocompletePopup,
+              {
+                backgroundColor: colors.bgElevated,
+                borderColor: colors.borderHairline,
+                borderRadius: effectiveSurface === 'flat' ? radii.xs : radii.md,
+              },
+            ]}
+          >
+            {hashCandidates.map((tagPath) => (
+              <Pressable
+                key={tagPath}
+                testID={`tasks-quick-add-tag-option-${tagPath}`}
+                onPress={() => handlePickHashTag(tagPath)}
+                accessibilityRole="button"
+                accessibilityLabel={`Add tag ${tagPath}`}
+                style={({ pressed }) => [
+                  styles.autocompleteRow,
+                  { backgroundColor: pressed ? colors.bgHover : 'transparent' },
+                ]}
+              >
+                <Hash size={14} color={colors.accentText} strokeWidth={2} />
+                <Text
+                  numberOfLines={1}
+                  style={[typography.secondary, { color: colors.textPrimary, flex: 1 }]}
+                >
+                  {`#${tagPath}`}
+                </Text>
+              </Pressable>
+            ))}
+          </View>
+        ) : null}
 
               {/* Live removable token chips + pre-attached source / Shows follow chips */}
               {parsed.chips.length > 0 ||
@@ -922,7 +1013,7 @@ export const TasksQuickAddSheet = memo(function TasksQuickAddSheet({
                           {formatShowsChipLabel(
                             typeof effectiveFollow.show_days_before === 'number'
                               ? effectiveFollow.show_days_before
-                              : 1,
+                              : null,
                           )}
                         </Text>
                       </Pressable>
@@ -1028,16 +1119,22 @@ export const TasksQuickAddSheet = memo(function TasksQuickAddSheet({
                   ]}
                 >
                   {FOLLOW_QUICK_ADD_LEAD_OPTIONS.map((opt) => {
-                    const selected = (effectiveFollow.show_days_before ?? 1) === opt.days;
+                    const currentDays =
+                      typeof effectiveFollow.show_days_before === 'number'
+                        ? effectiveFollow.show_days_before
+                        : null;
+                    const selected = currentDays === opt.days;
                     return (
                       <Pressable
-                        key={opt.days}
-                        testID={`tasks-quick-add-shows-option-${opt.days}`}
+                        key={opt.key}
+                        testID={`tasks-quick-add-shows-option-${opt.key}`}
                         onPress={() => {
-                          setActiveFollow({
-                            ...effectiveFollow,
-                            show_days_before: opt.days,
-                          });
+                          const { show_days_before: _prev, ...restFollow } = effectiveFollow;
+                          setActiveFollow(
+                            opt.days === null
+                              ? restFollow
+                              : { ...restFollow, show_days_before: opt.days },
+                          );
                           setShowsPickerOpen(false);
                         }}
                         accessibilityRole="button"
@@ -1073,7 +1170,7 @@ export const TasksQuickAddSheet = memo(function TasksQuickAddSheet({
                   accessibilityRole="alert"
                   style={[typography.caption, { color: colors.statusErr }]}
                 >
-                  Add a task title alongside your tags, people, links, or due date.
+                  Add a task title alongside your tags, people, or due date.
                 </Text>
               ) : errorMessage ? (
                 <Text
@@ -1188,45 +1285,17 @@ export const TasksQuickAddSheet = memo(function TasksQuickAddSheet({
                 </Pressable>
               </View>
             </View>
-          </Pressable>
-        </Pressable>
-      </KeyboardAvoidingView>
-    </Modal>
+    </SwipeDismissSheet>
   );
 });
 
-const EMPTY_CONTACTS: readonly QuickAddKnownContact[] = [];
+const EMPTY_CONTACTS: readonly QuickAddContactCandidate[] = [];
 const EMPTY_TASKS: readonly TaskResource[] = [];
-const EMPTY_LINKS: readonly TasksQuickAddKnownLink[] = [];
+const EMPTY_STRINGS: readonly string[] = [];
 const EMPTY_LINK_INPUTS: readonly TaskLinkInputPayload[] = [];
 const EMPTY_WAITING_ON: readonly TaskWaitingOnInputPayload[] = [];
 
 const styles = StyleSheet.create({
-  keyboardRoot: {
-    flex: 1,
-  },
-  backdrop: {
-    flex: 1,
-  },
-  backdropPhone: {
-    justifyContent: 'flex-end',
-  },
-  backdropTablet: {
-    justifyContent: 'center',
-    alignItems: 'center',
-    padding: 24,
-  },
-  sheet: {
-    borderWidth: 1,
-    overflow: 'hidden',
-  },
-  sheetPhone: {
-    width: '100%',
-  },
-  sheetTablet: {
-    width: '100%',
-    maxWidth: 520,
-  },
   header: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -1258,6 +1327,22 @@ const styles = StyleSheet.create({
     paddingHorizontal: 12,
     paddingVertical: 10,
     borderWidth: 1,
+  },
+  autocompletePopup: {
+    borderWidth: 1,
+    overflow: 'hidden',
+  },
+  autocompleteRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    minHeight: 40,
+  },
+  autocompleteCopy: {
+    flex: 1,
+    minWidth: 0,
   },
   chipsWrap: {
     flexDirection: 'row',

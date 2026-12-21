@@ -11,9 +11,11 @@ import {
   LayoutGrid,
   List,
 } from 'lucide-react-native';
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { ActivityIndicator, Pressable, StyleSheet, Switch, Text, TextInput, View } from 'react-native';
 
+import { useOptionalMobileRuntime } from '@/core';
+import type { CacheStore } from '@/storage';
 import { SwipeDismissSheet, SwipeDismissSheetFlatList, SwipeDismissSheetScrollView } from '@/surfaces';
 import { chromeMetrics, useTheme } from '@/theme';
 
@@ -26,6 +28,11 @@ import {
   type DriveOrder,
   type DriveSort,
 } from './drive-logic';
+import {
+  getRememberedDriveFolder,
+  loadRememberedDriveFolder,
+  setRememberedDriveFolder,
+} from './drive-picker-memory';
 import { useDriveFolderChildrenQuery } from './drive-queries';
 
 // --- Action list sheet -------------------------------------------------------
@@ -397,9 +404,15 @@ export interface DriveFolderPickerSheetProps {
   readonly title: string;
   readonly confirmLabel: string;
   readonly apiClient: OutpostApiClient | null;
-  readonly showHidden: boolean;
-  /** Folder to start in (`null` = All files). */
+  readonly showHidden?: boolean;
+  /** Folder to start in (`null` = All files). When omitted and `rememberLastDestination` is true, restores the last chosen folder on this device. */
   readonly initialFolderId?: string | null;
+  /** Remember the last confirmed destination folder per device (`cache.db` + memory). */
+  readonly rememberLastDestination?: boolean;
+  /** Optional scope key for remembered destinations (e.g. `'mail-save-to-drive'`). Implies `rememberLastDestination`. */
+  readonly memoryKey?: string;
+  /** Optional `cache.db` override for persisted last-folder memory (defaults to `MobileRuntime.storage.cache`). */
+  readonly cacheStore?: CacheStore | null;
   /** Items being moved: they can't be picked as their own destination. */
   readonly excludeIds?: readonly string[];
   readonly busy?: boolean;
@@ -410,8 +423,8 @@ export interface DriveFolderPickerSheetProps {
 }
 
 /**
- * Browse folders and pick a destination. Exported for other Drive flows (Mail Save to
- * Drive, uploads), which add their own "remember last folder" on top.
+ * Browse folders and pick a destination. Exported for Drive Move/Copy, Mail Save to
+ * Drive, and upload flows, with optional per-device last-destination memory.
  */
 export function DriveFolderPickerSheet(props: DriveFolderPickerSheetProps) {
   return (
@@ -431,8 +444,11 @@ function DriveFolderPickerBody({
   title,
   confirmLabel,
   apiClient,
-  showHidden,
-  initialFolderId = null,
+  showHidden = false,
+  initialFolderId,
+  rememberLastDestination = false,
+  memoryKey,
+  cacheStore: cacheStoreProp,
   excludeIds = [],
   busy = false,
   errorMessage,
@@ -441,13 +457,55 @@ function DriveFolderPickerBody({
 }: DriveFolderPickerSheetProps) {
   const { theme } = useTheme();
   const { colors, radii, spacing, typography } = theme;
-  const [trail, setTrail] = useState<readonly { id: string; name: string }[]>(() =>
-    initialFolderId ? [{ id: initialFolderId, name: 'Current folder' }] : [],
-  );
+  const mobileRuntime = useOptionalMobileRuntime();
+  const cacheStore = cacheStoreProp !== undefined ? cacheStoreProp : (mobileRuntime?.storage?.cache ?? null);
+  const shouldRemember = rememberLastDestination || Boolean(memoryKey);
+  const resolvedMemoryKey = memoryKey ?? 'default';
+
+  const userNavigatedRef = useRef(false);
+  const [trail, setTrail] = useState<readonly { id: string; name: string }[]>(() => {
+    if (initialFolderId !== undefined) {
+      return initialFolderId ? [{ id: initialFolderId, name: 'Current folder' }] : [];
+    }
+    if (shouldRemember) {
+      const remembered = getRememberedDriveFolder(resolvedMemoryKey);
+      if (remembered) {
+        return remembered.trail;
+      }
+    }
+    return [];
+  });
+
+  useEffect(() => {
+    if (!shouldRemember || initialFolderId !== undefined) {
+      return;
+    }
+    let cancelled = false;
+    void loadRememberedDriveFolder(cacheStore, resolvedMemoryKey).then((remembered) => {
+      if (!cancelled && !userNavigatedRef.current && remembered) {
+        setTrail(remembered.trail);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [cacheStore, initialFolderId, resolvedMemoryKey, shouldRemember]);
+
   const current = trail.at(-1) ?? null;
   const children = useDriveFolderChildrenQuery({ apiClient, parentId: current?.id ?? null, showHidden });
   const excluded = new Set(excludeIds);
   const folders = (children.data ?? []).filter((folder) => !excluded.has(folder.id));
+
+  const handleConfirm = () => {
+    const folderId = current?.id ?? null;
+    if (shouldRemember) {
+      void setRememberedDriveFolder(cacheStore, resolvedMemoryKey, {
+        folderId,
+        trail,
+      });
+    }
+    onConfirm(folderId);
+  };
 
   return (
     <View style={styles.pickerRoot}>
@@ -455,7 +513,10 @@ function DriveFolderPickerBody({
         {current ? (
           <Pressable
             testID={`${testID}-up`}
-            onPress={() => setTrail((prev) => prev.slice(0, -1))}
+            onPress={() => {
+              userNavigatedRef.current = true;
+              setTrail((prev) => prev.slice(0, -1));
+            }}
             accessibilityRole="button"
             accessibilityLabel="Up one folder"
             style={({ pressed }) => [styles.iconButton, { borderRadius: radii.sm }, pressed && { backgroundColor: colors.bgHover }]}
@@ -487,7 +548,10 @@ function DriveFolderPickerBody({
         renderItem={({ item: folder }) => (
           <Pressable
             testID={`${testID}-folder-${folder.id}`}
-            onPress={() => setTrail((prev) => [...prev, { id: folder.id, name: folder.name }])}
+            onPress={() => {
+              userNavigatedRef.current = true;
+              setTrail((prev) => [...prev, { id: folder.id, name: folder.name }]);
+            }}
             accessibilityRole="button"
             accessibilityLabel={`Open ${folder.name}`}
             style={({ pressed }) => [styles.actionRow, { paddingHorizontal: spacing.lg }, pressed && { backgroundColor: colors.bgHover }]}
@@ -508,7 +572,7 @@ function DriveFolderPickerBody({
         ) : null}
         <Pressable
           testID={`${testID}-confirm`}
-          onPress={() => onConfirm(current?.id ?? null)}
+          onPress={handleConfirm}
           disabled={busy}
           accessibilityRole="button"
           accessibilityLabel={`${confirmLabel} to ${current?.name ?? 'All files'}`}
