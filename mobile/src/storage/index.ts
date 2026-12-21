@@ -99,6 +99,13 @@ export {
   type UpsertAvailableOfflineMarkInput,
 } from './available-offline-store';
 export {
+  DEVICE_SETTING_KEYS,
+  createDeviceSettingsStore,
+  type CreateDeviceSettingsStoreOptions,
+  type DeviceSettingKey,
+  type DeviceSettingsStore,
+} from './device-settings-store';
+export {
   ACTIVE_UPLOAD_JOB_STATUSES,
   createDurableUploadJobsStore,
   type CreateDurableUploadJobsStoreOptions,

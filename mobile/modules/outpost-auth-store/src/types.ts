@@ -76,6 +76,13 @@ export interface NativeRefreshOptions {
   readonly leewaySeconds?: number;
   /** Integer mobile protocol revision sent in `X-Outpost-Mobile-Protocol`. */
   readonly protocolRevision?: number;
+  /**
+   * Gives up on the shared refresh lock after this many milliseconds and returns
+   * `transient_error` with `errorCode: 'lock_timeout'` (iOS App Group `flock`,
+   * Android in-process lock). Omit to wait as long as it takes. Background
+   * refreshes pass 3000 so they skip instead of queueing behind the foreground app.
+   */
+  readonly lockTimeoutMs?: number;
   readonly deviceName?: string | null;
   readonly devicePlatform?: string | null;
   readonly appVersion?: string | null;

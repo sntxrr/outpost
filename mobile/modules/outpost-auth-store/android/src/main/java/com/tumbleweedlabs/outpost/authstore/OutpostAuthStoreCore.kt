@@ -9,6 +9,7 @@ import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
 import java.util.UUID
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 
@@ -67,8 +68,31 @@ class OutpostAuthStoreCore(
     installMarkerStorage.write()
   }
 
-  fun refresh(options: RefreshOptions = RefreshOptions()): RefreshResult = lock.withLock {
-    performLockedRefresh(options)
+  fun refresh(options: RefreshOptions = RefreshOptions()): RefreshResult {
+    val timeoutMs = options.lockTimeoutMs ?: return lock.withLock { performLockedRefresh(options) }
+    // A background refresh that finds another refresh in progress skips instead of queueing.
+    val acquired = try {
+      lock.tryLock(timeoutMs, TimeUnit.MILLISECONDS)
+    } catch (_: InterruptedException) {
+      // The OS cancelled the background work while it waited. Keep the interrupt
+      // for the caller and report a skip, never a failed refresh.
+      Thread.currentThread().interrupt()
+      return RefreshResult.TransientError(
+        message = "Background refresh was cancelled while waiting for another refresh.",
+        errorCode = "lock_timeout"
+      )
+    }
+    if (!acquired) {
+      return RefreshResult.TransientError(
+        message = "Another refresh is in progress; skipped this refresh.",
+        errorCode = "lock_timeout"
+      )
+    }
+    try {
+      return performLockedRefresh(options)
+    } finally {
+      lock.unlock()
+    }
   }
 
   private fun performLockedRefresh(options: RefreshOptions): RefreshResult {

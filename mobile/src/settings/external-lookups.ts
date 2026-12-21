@@ -1,6 +1,6 @@
 import type { OutpostApiClient } from '@outpost/api-client';
 import { QueryClient, QueryClientContext, useQuery } from '@tanstack/react-query';
-import { useContext } from 'react';
+import { useCallback, useContext, useState } from 'react';
 
 import { MOBILE_CAPABILITIES, normalizeCapabilities, type CapabilitySource } from '@/auth/capabilities';
 import { PREFERENCES_QUERY_KEY } from '@/calendar-primitives/calendars';
@@ -89,17 +89,21 @@ export interface UseExternalLookupsOptions {
   readonly capabilities?: CapabilitySource;
 }
 
-/**
- * Full external-lookups state for Settings (why it is off, whether the toggle exists).
- * Shares the `['me','preferences']` and `['me','capabilities']` caches with the rest of the app.
- */
-export function useExternalLookupsState(options: UseExternalLookupsOptions = {}): ExternalLookupsState {
+interface ExternalLookupsQueries {
+  readonly state: ExternalLookupsState;
+  readonly apiClient: OutpostApiClient | null;
+  readonly queryClient: QueryClient | null;
+  readonly preferences: ServerPreferences | null | undefined;
+}
+
+function useExternalLookupsQueries(options: UseExternalLookupsOptions): ExternalLookupsQueries {
   const runtime = useOptionalCoreRuntime();
   const apiClient = options.apiClient !== undefined ? options.apiClient : (runtime?.apiClient ?? null);
   const sessionState = runtime?.authSession.state;
   const signedIn = !runtime || sessionState?.status === 'signed_in';
   const sessionCapabilities = sessionState?.status === 'signed_in' ? sessionState.capabilities : undefined;
-  const hasQueryClient = useContext(QueryClientContext) !== undefined;
+  const queryClient = useContext(QueryClientContext) ?? null;
+  const hasQueryClient = queryClient !== null;
 
   const capabilitiesQuery = useMeCapabilitiesQuery({ apiClient });
   const capabilities =
@@ -126,11 +130,107 @@ export function useExternalLookupsState(options: UseExternalLookupsOptions = {})
     hasQueryClient ? undefined : INERT_QUERY_CLIENT,
   );
 
-  return resolveExternalLookups({
+  const state = resolveExternalLookups({
     capabilities,
     features: capabilitiesQuery.data?.features,
     preferences: preferencesQuery.data ?? undefined,
   });
+  return { state, apiClient, queryClient, preferences: preferencesQuery.data };
+}
+
+/**
+ * Full external-lookups state for Settings (why it is off, whether the toggle exists).
+ * Shares the `['me','preferences']` and `['me','capabilities']` caches with the rest of the app.
+ */
+export function useExternalLookupsState(options: UseExternalLookupsOptions = {}): ExternalLookupsState {
+  return useExternalLookupsQueries(options).state;
+}
+
+const PREFERENCE_CONFLICT_MESSAGE = 'Privacy preferences changed on another device. Try again.';
+
+/**
+ * Saves the synced `external_lookups_enabled` preference with `If-Match`. A `412`
+ * (changed on another device) re-reads the preferences once and retries, so a
+ * stale ETag never silently drops the User's choice. Returns the saved preferences.
+ */
+export async function saveExternalLookupsPreference(
+  apiClient: OutpostApiClient,
+  enabled: boolean,
+  etag: string | null | undefined,
+): Promise<ServerPreferences> {
+  const patch = (ifMatch: string | null | undefined) =>
+    apiClient.PATCH('/api/v1/me/preferences', {
+      ...(ifMatch ? { params: { header: { 'If-Match': ifMatch } } } : {}),
+      body: { external_lookups_enabled: enabled },
+    });
+
+  let result = await patch(etag);
+  if (result.response.status === 412) {
+    const fresh = await apiClient.GET('/api/v1/me/preferences');
+    if (!fresh.response.ok || !fresh.data) {
+      throw new Error(PREFERENCE_CONFLICT_MESSAGE);
+    }
+    result = await patch(fresh.data.etag);
+    if (result.response.status === 412) {
+      throw new Error(PREFERENCE_CONFLICT_MESSAGE);
+    }
+  }
+  if (!result.response.ok || !result.data) {
+    throw new Error('Could not save this setting. Try again.');
+  }
+  return result.data;
+}
+
+export interface ExternalLookupsSetting {
+  readonly state: ExternalLookupsState;
+  /** Switch position: the User's choice, shown off while the Admin has lookups turned off. */
+  readonly checked: boolean;
+  /** `false` while loading, saving, Admin-disabled, or on a server without the setting. */
+  readonly canChange: boolean;
+  readonly saving: boolean;
+  readonly error: string | null;
+  setEnabled(next: boolean): Promise<void>;
+}
+
+/**
+ * The one-click "Allow optional external lookups" switch for Settings -> Security.
+ * The choice syncs to the User's other devices through `/api/v1/me/preferences`;
+ * the Admin `features.external_lookups` ceiling always wins.
+ */
+export function useExternalLookupsSetting(options: UseExternalLookupsOptions = {}): ExternalLookupsSetting {
+  const { state, apiClient, queryClient, preferences } = useExternalLookupsQueries(options);
+  const [draft, setDraft] = useState<boolean | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const loaded = state.reason !== 'unknown' && Boolean(preferences);
+  const canChange =
+    loaded && state.preferenceSupported && state.adminAllowed && !saving && apiClient !== null && queryClient !== null;
+  const checked = state.adminAllowed ? (draft ?? state.userEnabled) : false;
+
+  const setEnabled = useCallback(
+    async (next: boolean) => {
+      if (!apiClient || !queryClient || !state.preferenceSupported || !state.adminAllowed || saving) {
+        return;
+      }
+      setDraft(next);
+      setSaving(true);
+      setError(null);
+      try {
+        const current = queryClient.getQueryData<ServerPreferences | null>(PREFERENCES_QUERY_KEY) ?? preferences;
+        const saved = await saveExternalLookupsPreference(apiClient, next, current?.etag);
+        queryClient.setQueryData(PREFERENCES_QUERY_KEY, saved);
+      } catch (saveError) {
+        setError(saveError instanceof Error ? saveError.message : 'Could not save this setting. Try again.');
+      } finally {
+        setDraft(null);
+        setSaving(false);
+      }
+    },
+    [apiClient, queryClient, preferences, saving, state.adminAllowed, state.preferenceSupported],
+  );
+
+  return { state, checked, canChange, saving, error, setEnabled };
 }
 
 /**

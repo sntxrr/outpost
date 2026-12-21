@@ -182,6 +182,9 @@ public struct RefreshOptions: Equatable, Sendable {
   public let deviceName: String?
   public let devicePlatform: String?
   public let appVersion: String?
+  /// Gives up on the App Group lock after this many seconds (`nil` waits). Background
+  /// refreshes use 3 s so they never queue behind the foreground app.
+  public let lockTimeoutSeconds: TimeInterval?
 
   public static let defaultLeewaySeconds: TimeInterval = 60
   public static let defaultProtocolRevision: Int = 1
@@ -193,7 +196,8 @@ public struct RefreshOptions: Equatable, Sendable {
     protocolRevision: Int = RefreshOptions.defaultProtocolRevision,
     deviceName: String? = nil,
     devicePlatform: String? = nil,
-    appVersion: String? = nil
+    appVersion: String? = nil,
+    lockTimeoutSeconds: TimeInterval? = nil
   ) {
     self.force = force
     self.staleAccessToken = staleAccessToken
@@ -202,6 +206,7 @@ public struct RefreshOptions: Equatable, Sendable {
     self.deviceName = deviceName
     self.devicePlatform = devicePlatform
     self.appVersion = appVersion
+    self.lockTimeoutSeconds = lockTimeoutSeconds
   }
 
   public static func fromDictionary(_ dict: [String: Any]?) -> RefreshOptions {
@@ -220,6 +225,12 @@ public struct RefreshOptions: Equatable, Sendable {
     let deviceName = dict["deviceName"] as? String
     let devicePlatform = dict["devicePlatform"] as? String
     let appVersion = dict["appVersion"] as? String
+    var lockTimeoutSeconds: TimeInterval?
+    if let ms = dict["lockTimeoutMs"] as? Double, ms.isFinite, ms >= 0 {
+      lockTimeoutSeconds = ms / 1000
+    } else if let ms = dict["lockTimeoutMs"] as? Int, ms >= 0 {
+      lockTimeoutSeconds = TimeInterval(ms) / 1000
+    }
     return RefreshOptions(
       force: force,
       staleAccessToken: staleAccessToken,
@@ -227,7 +238,8 @@ public struct RefreshOptions: Equatable, Sendable {
       protocolRevision: protocolRevision,
       deviceName: deviceName,
       devicePlatform: devicePlatform,
-      appVersion: appVersion
+      appVersion: appVersion,
+      lockTimeoutSeconds: lockTimeoutSeconds
     )
   }
 }
@@ -295,6 +307,8 @@ public enum RefreshResult: Equatable, Sendable {
 public enum AuthStoreError: Error, LocalizedError {
   case invalidRecord
   case lockFailed(String)
+  /// Another process held the App Group lock past the caller's timeout.
+  case lockTimedOut
   case keychainWriteFailed(OSStatus)
   case keychainDeleteFailed(OSStatus)
   case markerWriteFailed(String)
@@ -305,6 +319,8 @@ public enum AuthStoreError: Error, LocalizedError {
       return "Auth credential record is missing required fields."
     case .lockFailed(let detail):
       return "Unable to acquire auth store lock: \(detail)"
+    case .lockTimedOut:
+      return "Another Outpost process is using the sign-in; gave up waiting."
     case .keychainWriteFailed(let status):
       return "Failed to persist credentials to Keychain (OSStatus \(status))."
     case .keychainDeleteFailed(let status):

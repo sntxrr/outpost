@@ -1,3 +1,7 @@
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+
 import type { OutpostApiClient } from '@outpost/api-client';
 import { act, renderHook, waitFor } from '@testing-library/react-native';
 
@@ -7,7 +11,10 @@ import {
   problem,
   type NotesQueueHarness,
 } from '../queue/notes-queue-test-harness';
+import { openCacheDatabase } from '../storage/cache-db';
+import { createNodeSqliteDriver } from '../storage/node-sqlite-adapter';
 import {
+  createCacheScratchpadOfflineCache,
   createScratchpadSession,
   deriveScratchpadNoteTitle,
   type ScratchpadSession,
@@ -199,6 +206,43 @@ describe('ScratchpadSession', () => {
       expect(server.content).toBe('Written on the train');
       relaunched.dispose();
     } finally {
+      await harness.cleanup();
+    }
+  });
+
+  it('opens offline after a restart from the cache.db copy the last online read saved', async () => {
+    const { harness, server, session } = await setup('Ferry at 7:40');
+    const dir = await mkdtemp(path.join(tmpdir(), 'outpost-scratchpad-cache-'));
+    const { store: cacheStore } = await openCacheDatabase({
+      dbPath: path.join(dir, 'cache.db'),
+      driver: createNodeSqliteDriver(),
+    });
+    try {
+      session.dispose();
+      // A background refresh (or any online open) reads the server copy into cache.db.
+      const online = createScratchpadSession({
+        engine: harness.engine,
+        stagingStore: harness.notesStagingStore,
+        transport: server.transport,
+        cache: createCacheScratchpadOfflineCache(cacheStore),
+      });
+      await online.load();
+      online.dispose();
+
+      // Relaunched with no connection: the text still opens.
+      server.online = false;
+      const offline = createScratchpadSession({
+        engine: harness.engine,
+        stagingStore: harness.notesStagingStore,
+        transport: server.transport,
+        cache: createCacheScratchpadOfflineCache(cacheStore),
+      });
+      await offline.load();
+      expect(offline.getSnapshot()).toMatchObject({ loadState: 'ready', content: 'Ferry at 7:40' });
+      offline.dispose();
+    } finally {
+      await cacheStore.close();
+      await rm(dir, { recursive: true, force: true });
       await harness.cleanup();
     }
   });

@@ -44,7 +44,12 @@ export interface SignedInSessionMetadata {
 export interface RefreshSessionOptions {
   readonly force?: boolean;
   readonly staleAccessToken?: string | null;
+  /** See `NativeRefreshOptions.lockTimeoutMs`; omitted waits for the lock. */
+  readonly lockTimeoutMs?: number;
 }
+
+/** `transient_error.errorCode` when another process held the refresh lock past `lockTimeoutMs`. */
+export const AUTH_LOCK_TIMEOUT_ERROR_CODE = 'lock_timeout';
 
 export interface OutpostAuthStoreOptions {
   /** Native module bridge (defaults to the Expo `OutpostAuthStore` native module). */
@@ -95,6 +100,13 @@ export interface OutpostAuthStore extends AuthSessionProvider {
   updateSessionMetadata(patch: SignedInSessionMetadata): void;
   markAppTooOld(details?: AppTooOldDetails): void;
   refreshSession(options?: RefreshSessionOptions): Promise<RefreshTokenResult>;
+  /**
+   * Sets a lock limit for every refresh that does not pass its own, including the
+   * ones `getAccessToken` and 401 retries start. A background wakeup sets it so no
+   * request it makes can wait on the foreground app's refresh past the limit.
+   * Pass `null` to go back to waiting as long as needed.
+   */
+  setDefaultLockTimeout?(provider: (() => number | undefined) | null): void;
   handleExternalRevocation(reason: Extract<TerminalWipeReason, 'auth_revoked' | 'refresh_rejected'>): Promise<void>;
   clearLocalCredentials(): Promise<void>;
 }
@@ -217,8 +229,11 @@ export function createAuthStore(options: OutpostAuthStoreOptions = {}): OutpostA
     await notifyTerminalWipe(event);
   }
 
+  let defaultLockTimeout: (() => number | undefined) | null = null;
+
   function buildRefreshOptions(refreshOptions?: RefreshSessionOptions): NativeRefreshOptions {
     const deviceMeta = options.deviceMetadata?.();
+    const lockTimeoutMs = refreshOptions?.lockTimeoutMs ?? defaultLockTimeout?.();
     return {
       force: refreshOptions?.force ?? false,
       staleAccessToken: refreshOptions?.staleAccessToken ?? null,
@@ -227,6 +242,7 @@ export function createAuthStore(options: OutpostAuthStoreOptions = {}): OutpostA
       deviceName: deviceMeta?.deviceName ?? null,
       devicePlatform: deviceMeta?.devicePlatform ?? null,
       appVersion: deviceMeta?.appVersion ?? null,
+      ...(lockTimeoutMs !== undefined ? { lockTimeoutMs: Math.max(0, Math.floor(lockTimeoutMs)) } : {}),
     };
   }
 
@@ -351,6 +367,7 @@ export function createAuthStore(options: OutpostAuthStoreOptions = {}): OutpostA
         return {
           status: 'transient_error',
           error: new Error(nativeResult.message),
+          errorCode: nativeResult.errorCode ?? null,
         };
       }
     }
@@ -622,6 +639,9 @@ export function createAuthStore(options: OutpostAuthStoreOptions = {}): OutpostA
     markAppTooOld,
     getAccessToken,
     refreshSession,
+    setDefaultLockTimeout: (provider) => {
+      defaultLockTimeout = provider;
+    },
     signOut,
     handleExternalRevocation,
     clearLocalCredentials,

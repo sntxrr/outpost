@@ -1907,7 +1907,13 @@ describe('EmailThreadView & EmailScreen integration (grouped vs flat, phone 5-sl
       expect(screen.getByTestId('email-reader-move-suggested-mfl_projects')).toBeTruthy();
       expect(screen.getByTestId('email-reader-move-recent-mfl_finance')).toBeTruthy();
     });
-    await fireEvent.press(screen.getByTestId('email-reader-move-close'));
+    // Like TagPicker and every other Wave 3 swipe-dismiss sheet, Move to folder has no
+    // redundant X button: the grab handle, swipe-down and backdrop tap close it.
+    expect(screen.queryByTestId('email-reader-move-close')).toBeNull();
+    await fireEvent.press(screen.getByTestId('email-reader-move-sheet-backdrop'));
+    await waitFor(() => {
+      expect(screen.queryByTestId('email-reader-move-suggested-mfl_projects')).toBeNull();
+    });
 
     await fireEvent.press(screen.getByTestId('email-reader-slot-more'));
     await fireEvent.press(screen.getByTestId('email-reader-more-print'));

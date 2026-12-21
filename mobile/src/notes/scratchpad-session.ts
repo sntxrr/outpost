@@ -15,6 +15,7 @@ import {
   type ScratchpadSavePayload,
 } from '@/queue/notes-replay-rules';
 import type { PendingChangesSnapshot } from '@/queue/types';
+import type { CacheStore } from '@/storage/cache-db';
 import type { PendingChangeRecord } from '@/storage/durable-db';
 import type { DurableNotesStagingStore } from '@/storage/durable-notes-staging';
 
@@ -77,6 +78,25 @@ export interface ScratchpadTransport {
 export interface ScratchpadOfflineCache {
   readonly read: () => Promise<ScratchpadDocument | null>;
   readonly write: (doc: ScratchpadDocument) => Promise<void>;
+}
+
+/** `cache_values` key for the last Scratchpad copy read from the server. */
+export const SCRATCHPAD_OFFLINE_CACHE_KEY = 'notes.scratchpad.document';
+
+/**
+ * Keeps the last server copy of the Scratchpad in `cache.db`, so it opens offline
+ * after the app restarts. Background refresh updates it too.
+ */
+export function createCacheScratchpadOfflineCache(
+  cacheStore: Pick<CacheStore, 'getValue' | 'setValue'>,
+): ScratchpadOfflineCache {
+  return {
+    read: async () => {
+      const doc = await cacheStore.getValue<ScratchpadDocument>(SCRATCHPAD_OFFLINE_CACHE_KEY);
+      return doc && typeof doc.content === 'string' ? doc : null;
+    },
+    write: (doc) => cacheStore.setValue(SCRATCHPAD_OFFLINE_CACHE_KEY, doc),
+  };
 }
 
 export interface ScratchpadTimers {
@@ -745,6 +765,7 @@ export interface UseScratchpadSessionOptions {
   readonly apiClient?: OutpostApiClient | null;
   readonly engine?: PendingChangesEngine | null;
   readonly stagingStore?: DurableNotesStagingStore | null;
+  readonly cacheStore?: Pick<CacheStore, 'getValue' | 'setValue'> | null;
 }
 
 export function useScratchpadSession(options: UseScratchpadSessionOptions = {}): UseScratchpadSessionResult {
@@ -754,6 +775,7 @@ export function useScratchpadSession(options: UseScratchpadSessionOptions = {}):
   const engine = options.engine !== undefined ? options.engine : (mobile?.queueEngine ?? null);
   const stagingStore =
     options.stagingStore !== undefined ? options.stagingStore : (mobile?.notesStagingStore ?? null);
+  const cacheStore = options.cacheStore !== undefined ? options.cacheStore : (mobile?.storage?.cache ?? null);
 
   const session = useMemo(() => {
     if (!engine || !stagingStore || !apiClient) return null;
@@ -761,8 +783,9 @@ export function useScratchpadSession(options: UseScratchpadSessionOptions = {}):
       engine,
       stagingStore,
       transport: createApiScratchpadTransport(apiClient),
+      cache: cacheStore ? createCacheScratchpadOfflineCache(cacheStore) : null,
     });
-  }, [apiClient, engine, stagingStore]);
+  }, [apiClient, cacheStore, engine, stagingStore]);
 
   useEffect(() => {
     if (!session || !engine) return undefined;

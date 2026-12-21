@@ -718,6 +718,40 @@ describe('DriveTransferManager', () => {
     await manager.onNetworkKindChange('wifi');
     expect((await uploadStore.getUploadJob(waitingJob.id))?.status).toBe('completed');
 
+    // 6b. On cellular, turning on "Allow large transfers over cellular" releases held jobs at once.
+    network = 'cellular';
+    const cellularHeld = await uploadStore.enqueueUploadJob({
+      id: 'upl_cell_wait_1',
+      localRelPath: 'upl_cell_wait_1.upload',
+      filename: 'huge-cell.mov',
+      byteSize: 120 * MiB,
+      idempotencyKey: '57575757-5757-4575-8575-575757575757',
+      tier: 'tus',
+      status: 'waiting_wifi',
+      collisionPolicy: 'keep_both',
+      interactive: false,
+    });
+    await writeFile(path.join(storage.layout.tusStagingDir, 'upl_cell_wait_1.upload'), 'x');
+    await manager.onNetworkKindChange('cellular');
+    expect((await uploadStore.getUploadJob(cellularHeld.id))?.status).toBe('waiting_wifi');
+    // The switch returns at once; the released upload then runs on its own.
+    const cellularDone = new Promise<void>((resolve) => {
+      const unsubscribe = manager.subscribe(() => {
+        void uploadStore.getUploadJob(cellularHeld.id).then((job) => {
+          if (job?.status === 'completed') {
+            unsubscribe();
+            resolve();
+          }
+        });
+      });
+    });
+    await manager.setAllowCellularLargeTransfers(true);
+    expect(manager.getAllowCellularLargeTransfers()).toBe(true);
+    await cellularDone;
+    expect((await uploadStore.getUploadJob(cellularHeld.id))?.status).toBe('completed');
+    await manager.setAllowCellularLargeTransfers(false);
+    network = 'wifi';
+
     // 7. Relaunch reconciliation (`reconcileNativeTransfers`) records background completions from native `listTransfers()`.
     const bgJobId = 'upl_bg_relaunch_1';
     await uploadStore.enqueueUploadJob({

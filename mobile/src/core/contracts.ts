@@ -102,6 +102,8 @@ export type RefreshTokenResult =
   | {
       readonly status: 'transient_error';
       readonly error: unknown;
+      /** Native error code when known, e.g. `lock_timeout` or `network_error`. */
+      readonly errorCode?: string | null;
     }
   | ({
       readonly status: 'app_too_old';

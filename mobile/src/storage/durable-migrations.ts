@@ -333,6 +333,20 @@ export const DURABLE_MIGRATIONS: readonly DurableMigration[] = [
         ON note_conflicts (note_id, detected_at DESC);
     `,
   },
+  {
+    version: 6,
+    name: '0006_device_settings',
+    sql: `
+      -- Settings that belong to this device and this signed-in account, such as
+      -- "Allow large transfers over cellular". Clearing the cache never touches
+      -- them; signing out wipes them with the rest of durable.db.
+      CREATE TABLE IF NOT EXISTS device_settings (
+        key TEXT PRIMARY KEY,
+        value_json TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+    `,
+  },
 ] as const;
 
 export const CURRENT_DURABLE_SCHEMA_VERSION =

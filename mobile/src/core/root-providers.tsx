@@ -94,7 +94,10 @@ import {
   registerMailReplayRules,
   registerNoteReplayRules,
   registerTaskReplayRules,
+  BACKGROUND_REFRESH_LOCK_TIMEOUT_MS,
+  createBackgroundReplayGate,
   setActiveBackgroundMailSendProvider,
+  setActiveBackgroundRefreshProvider,
   unregisterBackgroundMailSendTask,
   type BackgroundMailSendTaskAdapter,
   type PendingChangesEngine,
@@ -105,7 +108,9 @@ import {
 import {
   attachQueryCachePersistence,
   createAutomaticFileCache,
+  createDeviceSettingsStore,
   createDurableAvailableOfflineStore,
+  DEVICE_SETTING_KEYS,
   createDurableMailStagingStore,
   createDurableNotesStagingStore,
   createDurableUploadJobsStore,
@@ -139,6 +144,8 @@ import {
   createMobileSyncEngine,
   createPreferencesInvalidationRegistry,
   invalidateDefaultQueriesForChange,
+  runBackgroundReadPrefetch,
+  runDeltaCatchUp,
   type InstanceReachabilityTracker,
   type MobileSyncEngine,
   type SyncChangeItem,
@@ -831,6 +838,8 @@ export function RootProviders({
   const liveStorageRef = useRef<MobileStorage | null>(null);
   const liveAutomaticFileCacheRef = useRef<AutomaticFileCache | null>(null);
   const liveNotesHydratorRef = useRef<OfflineNotesHydrator | null>(null);
+  // The signed-in API client for background refresh steps (set once it exists).
+  const wiredApiClientRef = useRef<OutpostApiClient | null>(null);
   const liveDriveTransferManagerRef = useRef<DriveTransferManager | null>(null);
   const [liveDriveTransferManager, setLiveDriveTransferManager] =
     useState<DriveTransferManager | null>(null);
@@ -1106,6 +1115,7 @@ export function RootProviders({
           getTransferStagingDirs: () => resolveNativeTransferStorageDirs(roots),
           unregisterBackgroundTasks: async () => {
             setActiveBackgroundMailSendProvider(null);
+            setActiveBackgroundRefreshProvider(null);
             const activeCfg = liveRuntimeConfigRef.current;
             const bgAdapter =
               activeCfg?.backgroundTaskAdapter ?? createExpoBackgroundMailTaskAdapter();
@@ -1384,6 +1394,10 @@ export function RootProviders({
 
   const effectiveApiClient =
     providedApiClient !== undefined ? providedApiClient : wiredApiClient;
+
+  useEffect(() => {
+    wiredApiClientRef.current = wiredApiClient;
+  }, [wiredApiClient]);
 
   // L2: Retry credential unlock when phone booted before first unlock
   // (`temporarily_unavailable`), both on manual tap and automatically on foreground resume.
@@ -1827,6 +1841,7 @@ export function RootProviders({
     let openedStorage: MobileStorage | null = null;
     let automaticFileCache: AutomaticFileCache | null = null;
     let detachAuthImageRebuild: (() => void) | null = null;
+    let detachHeldBackResume: (() => void) | null = null;
     let mailStagingStore: DurableMailStagingStore | null = null;
     let wave2StagingStore: DurableWave2StagingStore | null = null;
     let notesStagingStore: DurableNotesStagingStore | null = null;
@@ -1942,6 +1957,10 @@ export function RootProviders({
         notes: handleNotesOrDriveDelta,
         drive: handleNotesOrDriveDelta,
       };
+      const syncInvalidationRegistry = composeInvalidationRegistries(
+        prefsRegistry,
+        notesDeltaRegistry,
+      );
 
       syncEngine = createMobileSyncEngine({
         instanceUrl: signedInInstanceUrl,
@@ -1952,7 +1971,7 @@ export function RootProviders({
         reachability: reachabilityTracker,
         fetchImpl,
         protocolRevision,
-        invalidationRegistry: composeInvalidationRegistries(prefsRegistry, notesDeltaRegistry),
+        invalidationRegistry: syncInvalidationRegistry,
         onRebuildCache: () => storage.rebuildCache(),
         onAppTooOld: (details) => {
           liveAuthStore.markAppTooOld(details);
@@ -2010,11 +2029,21 @@ export function RootProviders({
         adapter: notificationsAdapter,
       });
 
+      // While a background wakeup runs (and until its flush settles), this queue
+      // replays only safe, non-sending changes; the rest replays once the app is
+      // in front again. Queued mail goes through the send pass.
+      const backgroundGate = createBackgroundReplayGate({
+        isForeground: () => foregroundLifecycleSource.getState() === 'foreground',
+        resume: () => {
+          void queueEngine?.flush().catch(() => undefined);
+        },
+      });
       queueEngine = createPendingChangesEngine({
         instanceUrl: signedInInstanceUrl,
         durableStore: storage.durable,
         cacheStore: storage.cache,
         registry: queueRegistry,
+        replayFilter: backgroundGate.filter,
         authSession: engineAuthSession,
         reachability: reachabilityTracker,
         fetchImpl,
@@ -2033,6 +2062,13 @@ export function RootProviders({
       liveQueueEngineRef.current = queueEngine;
       if (wiredApiClient) {
         const nativeTransport = await createNativeOutpostTusTransportIfAvailable();
+        // "Allow large transfers over cellular" is saved per device and account
+        // (Settings -> Storage); it is off until the User turns it on.
+        const allowCellularLargeTransfers = await createDeviceSettingsStore({
+          durableStore: storage.durable,
+        })
+          .getBoolean(DEVICE_SETTING_KEYS.allowCellularLargeTransfers, false)
+          .catch(() => false);
         if (!cancelled) {
           driveTransferManager = createDriveTransferManager({
             instanceUrl: signedInInstanceUrl,
@@ -2055,6 +2091,7 @@ export function RootProviders({
             },
             getDriveLimits: () => liveDriveLimitsRef.current,
             getNetworkKind: () => liveNetworkKindRef.current,
+            allowCellularLargeTransfers,
             protocolRevision,
             fetchImpl,
             ...(nativeTransport ? { transport: nativeTransport } : {}),
@@ -2126,6 +2163,112 @@ export function RootProviders({
         };
       });
 
+      detachHeldBackResume = foregroundLifecycleSource.subscribe((next) => {
+        if (next === 'foreground') {
+          backgroundGate.onForeground();
+        }
+      });
+
+      // Unified background refresh (#1158): while this runtime is in memory, each
+      // wakeup also catches up on server changes, refreshes the text the User sees
+      // first, and flushes Pending Changes before the queued-mail send pass.
+      setActiveBackgroundRefreshProvider(() => {
+        if (cancelled || liveStorageRef.current !== storage) {
+          return null;
+        }
+        return {
+          begin: () => {
+            backgroundGate.begin();
+            // Sign-in refreshes started by this wakeup's requests (token reads,
+            // 401 retries) give up after 3 seconds; the app in front waits as usual.
+            liveAuthStore.setDefaultLockTimeout?.(() =>
+              backgroundGate.isActive() ? BACKGROUND_REFRESH_LOCK_TIMEOUT_MS : undefined,
+            );
+          },
+          end: () => {
+            backgroundGate.end();
+            liveAuthStore.setDefaultLockTimeout?.(null);
+          },
+          steps: {
+            delta_catch_up: async ({ signal, authSession }) => {
+              const result = await runDeltaCatchUp({
+                instanceUrl: signedInInstanceUrl,
+                cacheStore: storage.cache,
+                queryClient,
+                authSession: { ...engineAuthSession, refreshSession: authSession.refreshSession },
+                fetchImpl,
+                protocolRevision,
+                signal,
+                reachability: reachabilityTracker,
+                invalidationRegistry: syncInvalidationRegistry,
+                onRebuildCache: () => storage.rebuildCache(),
+                onAppTooOld: (details) => {
+                  liveAuthStore.markAppTooOld(details);
+                },
+                onTerminalAuthRejection: handleTerminalRejection,
+              });
+              if (result.status === 'error') {
+                throw new Error('Background catch-up failed');
+              }
+            },
+            read_prefetch: async ({ signal }) => {
+              const apiClient = wiredApiClientRef.current;
+              const stagingStore = notesStagingStore;
+              const [{ createBackgroundPrefetchFetchers }, scratchpad] = await Promise.all([
+                import('../sync/background-prefetch-fetchers'),
+                import('../notes/scratchpad-session'),
+              ]);
+              const result = await runBackgroundReadPrefetch({
+                queryClient,
+                signal,
+                fetcherFor: apiClient
+                  ? createBackgroundPrefetchFetchers({ apiClient, cacheStore: storage.cache, queryClient })
+                  : undefined,
+                refreshScratchpad:
+                  apiClient && stagingStore
+                    ? async () => {
+                        // The same shared session the Scratchpad and Workbench use.
+                        await scratchpad
+                          .getSharedScratchpadSession({
+                            engine: activeQueue,
+                            stagingStore,
+                            transport: scratchpad.createApiScratchpadTransport(apiClient),
+                            cache: scratchpad.createCacheScratchpadOfflineCache(storage.cache),
+                          })
+                          .refresh();
+                      }
+                    : undefined,
+                waitForNotesText: async () => {
+                  await liveNotesHydratorRef.current?.waitForIdle();
+                },
+              });
+              if (result.failedKeys.length > 0) {
+                throw new Error(`Background prefetch could not refresh ${result.failedKeys.length} item(s).`);
+              }
+            },
+            pending_flush: async ({ signal }) => {
+              // The gate stays closed until this flush has really settled, even
+              // if the OS ends the wakeup first.
+              const flushing = backgroundGate.track(activeQueue.flush());
+              await new Promise<void>((resolve, reject) => {
+                const onAbort = () => resolve();
+                signal.addEventListener('abort', onAbort, { once: true });
+                flushing.then(
+                  () => {
+                    signal.removeEventListener('abort', onAbort);
+                    resolve();
+                  },
+                  (error: unknown) => {
+                    signal.removeEventListener('abort', onAbort);
+                    reject(error instanceof Error ? error : new Error(String(error)));
+                  },
+                );
+              });
+            },
+          },
+        };
+      });
+
       if (cfg?.enableBackgroundMailTask !== false) {
         const bgAdapter =
           cfg?.backgroundTaskAdapter ?? createExpoBackgroundMailTaskAdapter();
@@ -2147,6 +2290,9 @@ export function RootProviders({
         await startPromise?.catch(() => undefined);
 
         setActiveBackgroundMailSendProvider(null);
+        setActiveBackgroundRefreshProvider(null);
+        detachHeldBackResume?.();
+        detachHeldBackResume = null;
         detachAuthImageRebuild?.();
         detachAuthImageRebuild = null;
         detachWaitingReminder?.();

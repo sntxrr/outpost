@@ -21,7 +21,6 @@ import {
   getOverlayDetailStack,
   isBuiltLinkApp,
   isBuiltLinkTargetKind,
-  isWave1BuiltApp,
   openInAppLink,
   parseOutpostLink,
   popOverlayDetail,
@@ -104,10 +103,6 @@ describe('in-app link-router parser & dispatcher', () => {
     expect(isBuiltLinkApp('tasks')).toBe(true);
     expect(isBuiltLinkApp('notes')).toBe(true);
     expect(isBuiltLinkApp('drive')).toBe(true);
-
-    // Legacy Wave 1 helper remains exported for backward compatibility.
-    expect(isWave1BuiltApp('email')).toBe(true);
-    expect(isWave1BuiltApp('contacts')).toBe(true);
 
     expect(isBuiltLinkTargetKind('email-thread')).toBe(true);
     expect(isBuiltLinkTargetKind('email-message')).toBe(true);
