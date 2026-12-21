@@ -113,6 +113,12 @@ func TestPushCoordMobileOnlyRemindersAndDismissalObserverHTTP(t *testing.T) {
 		dismissedCh <- ev
 		return nil
 	})
+	evalDoneCh := make(chan int, 8)
+	coord.SetOnEvaluationDone(func(workspaceID string, resolvedCount int, evalErr error) {
+		if workspaceID == f.alice.WorkspaceID && evalErr == nil && resolvedCount > 0 {
+			evalDoneCh <- resolvedCount
+		}
+	})
 
 	// Enable Calendar & Task notifications for Alice with empty workspace timezone (uses device TZ).
 	setCalendarReminderPrefsHTTP(t, f.ti, f.aliceCookie, true, "")
@@ -211,6 +217,16 @@ func TestPushCoordMobileOnlyRemindersAndDismissalObserverHTTP(t *testing.T) {
 	}
 	if len(taskDismiss.Refs) != 1 || taskDismiss.Refs[0].Reference != taskPush.Ref.Reference || len(taskDismiss.CollapseIDs) != 1 || taskDismiss.CollapseIDs[0] != taskPush.Ref.CollapseID {
 		t.Fatalf("unexpected task DismissalEvent: %+v", taskDismiss)
+	}
+
+	// Wait until both debounced evaluations have committed their WriteTx
+	// before inspecting the SQLite WAL reader pool.
+	for i := 0; i < 2; i++ {
+		select {
+		case <-evalDoneCh:
+		case <-t.Context().Done():
+			t.Fatalf("timed out waiting for post-commit evaluation %d", i+1)
+		}
 	}
 
 	// Verify resolved_at was stamped in SQLite for both refs.

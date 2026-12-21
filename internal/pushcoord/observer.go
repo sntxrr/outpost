@@ -280,8 +280,8 @@ func (c *Coordinator) runWorkspaceDebounce(workspaceID string, st *wsDebounceSta
 		// Signal completion strictly AFTER state cleanup or rerun-timer
 		// registration so tests waiting on OnEvaluationDone observe a settled
 		// observer state with zero race.
-		if c.onEvaluationDone != nil {
-			c.onEvaluationDone(workspaceID, len(resolved), err)
+		if fn := c.evaluationDoneHook(); fn != nil {
+			fn(workspaceID, len(resolved), err)
 		}
 		if done {
 			return

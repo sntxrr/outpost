@@ -277,6 +277,20 @@ func (c *Coordinator) RegisterDismissalListener(fn DismissalListener) {
 	c.listeners = append(c.listeners, fn)
 }
 
+// SetOnEvaluationDone registers or replaces the post-commit observability/test
+// hook invoked after each debounced Workspace evaluation finishes and commits.
+func (c *Coordinator) SetOnEvaluationDone(fn func(workspaceID string, resolvedCount int, err error)) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.onEvaluationDone = fn
+}
+
+func (c *Coordinator) evaluationDoneHook() func(workspaceID string, resolvedCount int, err error) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.onEvaluationDone
+}
+
 // Enabled reports whether at least one registered transport is enabled.
 func (c *Coordinator) Enabled() bool {
 	c.mu.RLock()

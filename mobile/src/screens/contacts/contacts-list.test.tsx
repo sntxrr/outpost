@@ -548,7 +548,7 @@ describe('ContactsDrawerContent', () => {
     expect(screen.queryByTestId('drawer-book-delete-ab_icloud')).toBeNull();
     expect(screen.getByTestId('drawer-book-color-gate-ab_icloud')).toBeTruthy();
     expect(screen.getByTestId('drawer-book-color-gate-ab_icloud-message').props.children).toMatch(
-      /Needs Outpost server 1\.1\.0 or later/,
+      /Needs Outpost server 1\.0\.4 or later/,
     );
   });
 });

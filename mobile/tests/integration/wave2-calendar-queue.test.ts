@@ -834,7 +834,7 @@ describe('Wave 2 Calendar Pending Changes integration against live outpost + out
       gatedSnap.items[0]?.lastErrorCode,
       CALENDAR_QUEUE_ERROR_CODES.CAPABILITY_REQUIRED_RESPONSE_IDEMPOTENCY,
     );
-    assert.match(gatedSnap.items[0]?.lastError ?? '', /Needs Outpost server 1\.1\.0 or later/);
+    assert.match(gatedSnap.items[0]?.lastError ?? '', /Needs Outpost server 1\.0\.4 or later/);
     assert.equal(responseTrace.length, 0, 'Must send ZERO HTTP requests when capability is missing');
 
     // Part B: Another device edits the event (bumping ETag), capability is enabled,

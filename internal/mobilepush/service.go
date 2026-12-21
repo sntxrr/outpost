@@ -52,6 +52,11 @@ const (
 	// mobile_push_unregister_outbox via signed POST /v1/devices/unregister calls.
 	JobKindDrainUnregisterOutbox = "mobilepush.drain_unregister_outbox"
 
+	// JobKindSweepUnregisterOutbox is the periodic PoolMaintenance safety-net
+	// sweep that wakes JobKindDrainUnregisterOutbox on PoolIO only when rows
+	// remain in mobile_push_unregister_outbox (keeping PoolIO idle otherwise).
+	JobKindSweepUnregisterOutbox = "maintenance.mobile_push_outbox_sweep"
+
 	// JobKindPruneInactiveDevices is the daily PoolMaintenance job that prunes
 	// inactive browser push subscriptions and mobile push devices after 90 days.
 	JobKindPruneInactiveDevices = "maintenance.prune_inactive_push_devices"
@@ -325,12 +330,18 @@ func (s *Service) RegisterJobs(mgr *jobs.Manager) error {
 	}); err != nil {
 		return err
 	}
+	if err := mgr.Register(JobKindSweepUnregisterOutbox, jobs.PoolMaintenance, func(ctx context.Context, _ jobs.RunContext) error {
+		s.WakeUnregisterOutbox(ctx)
+		return nil
+	}); err != nil {
+		return err
+	}
 	if err := mgr.SchedulePeriodic(jobs.PeriodicSpec{
-		Kind:        JobKindDrainUnregisterOutbox,
-		Pool:        jobs.PoolIO,
+		Kind:        JobKindSweepUnregisterOutbox,
+		Pool:        jobs.PoolMaintenance,
 		Interval:    OutboxDrainSweepInterval,
-		DedupeKey:   "periodic:" + JobKindDrainUnregisterOutbox,
-		MaxAttempts: outboxDrainMaxAttempts,
+		DedupeKey:   "periodic:" + JobKindSweepUnregisterOutbox,
+		MaxAttempts: 3,
 	}); err != nil {
 		return err
 	}
