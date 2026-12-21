@@ -91,12 +91,16 @@ export {
   type SingleLineSearchInputProps,
 } from './SingleLineSearchInput';
 export {
+  SwipeDismissScrollProvider,
   SwipeDismissSheet,
   SwipeDismissSheetFlatList,
   SwipeDismissSheetScrollView,
   confirmDiscardChanges,
+  useSwipeDismissScrollable,
   useSwipeDismissSheet,
   type ConfirmDiscardChangesOptions,
+  type SwipeDismissScrollContextValue,
+  type SwipeDismissScrollableBinding,
   type SwipeDismissSheetFlatListProps,
   type SwipeDismissSheetProps,
   type SwipeDismissSheetScrollViewProps,

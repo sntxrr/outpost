@@ -26,7 +26,6 @@ import {
   ActivityIndicator,
   Linking,
   Pressable,
-  ScrollView,
   StyleSheet,
   Text,
   View,
@@ -49,7 +48,7 @@ import {
   removeScopedCacheFile,
   writeScopedCacheFile,
 } from '@/storage/scoped-cache-file';
-import { PersonAvatar } from '@/surfaces';
+import { PersonAvatar, SwipeDismissSheetScrollView } from '@/surfaces';
 import { useTheme } from '@/theme';
 
 import {
@@ -788,7 +787,8 @@ export function ContactDetailPane({
 
   return (
     <View testID="contact-detail-pane" style={[styles.root, { backgroundColor: colors.bgCanvas }]}>
-      <ScrollView
+      <SwipeDismissSheetScrollView
+        gestureTestID="contact-detail-scroll-native"
         contentContainerStyle={[
           styles.scrollContent,
           { padding: spacing.lg, gap: spacing.md },
@@ -1619,7 +1619,7 @@ export function ContactDetailPane({
             isOffline={isOffline}
           />
         ) : null}
-      </ScrollView>
+      </SwipeDismissSheetScrollView>
 
       {!trashed ? (
         <AddToTasksSheet
