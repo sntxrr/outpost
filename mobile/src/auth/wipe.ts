@@ -377,8 +377,12 @@ export interface RegisterDeviceWipeParticipantsOptions {
   readonly cancelNativeTransfers?: () => void | Promise<unknown>;
   /** Unregisters scheduled OS background tasks (e.g. background queued-mail send) on sign-out/wipe. */
   readonly unregisterBackgroundTasks?: () => void | Promise<void>;
-  /** Cancels all scheduled & presented local notifications (e.g. ~2h waiting-mail reminders) on sign-out/wipe. */
+  /** Cancels all scheduled & presented local notifications (e.g. ~2h waiting-mail and local reminders) on sign-out/wipe. */
   readonly cancelPendingNotifications?: () => void | Promise<void>;
+  /** Clears all delivered OS notifications, resets the OS badge to 0, and cancels native hydration work (#1182). */
+  readonly clearNotificationsAndBadge?: () => void | Promise<void>;
+  /** Wipes the hardware-backed ECDSA P-256 device push keypair and pending challenge context (#1182). */
+  readonly wipeDevicePushKey?: () => void | Promise<void>;
   /**
    * Extra folders that hold a copy of the User's file bytes outside the Outpost storage
    * namespaces, such as the native transfer module's background upload/download staging
@@ -450,6 +454,8 @@ export function registerDeviceWipeParticipants(
     cancelNativeTransfers = cancelDefaultOutpostTusTransfers,
     unregisterBackgroundTasks,
     cancelPendingNotifications,
+    clearNotificationsAndBadge,
+    wipeDevicePushKey,
     getTransferStagingDirs,
     appearanceCacheStore,
     sessionMetadataStore,
@@ -487,6 +493,13 @@ export function registerDeviceWipeParticipants(
       if (authStore) {
         try {
           await authStore.clearLocalCredentials();
+        } catch (error) {
+          errors.push(error);
+        }
+      }
+      if (wipeDevicePushKey) {
+        try {
+          await wipeDevicePushKey();
         } catch (error) {
           errors.push(error);
         }
@@ -616,6 +629,14 @@ export function registerDeviceWipeParticipants(
       if (cancelPendingNotifications) {
         try {
           await cancelPendingNotifications();
+        } catch (error) {
+          errors.push(error);
+        }
+      }
+
+      if (clearNotificationsAndBadge) {
+        try {
+          await clearNotificationsAndBadge();
         } catch (error) {
           errors.push(error);
         }

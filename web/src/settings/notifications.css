@@ -118,31 +118,6 @@
     @apply inline-flex items-center gap-1.5;
   }
 
-  /* Collapsed prototype dataset preview (omitted once live API devices are passed). */
-  .push-devices-preview {
-    @apply mt-1 pt-2.5 text-xs;
-    border-block-start: 1px dashed var(--border-hairline);
-    color: var(--text-secondary);
-  }
-
-  .push-devices-preview > summary {
-    @apply cursor-pointer font-medium select-none;
-  }
-
-  .push-devices-preview-buttons {
-    @apply mt-2 flex flex-wrap gap-1.5;
-  }
-
-  .push-devices-preview-button {
-    @apply px-2.5 py-1 text-xs;
-  }
-
-  .push-devices-preview-button[aria-pressed="true"] {
-    background: var(--accent-soft);
-    border-color: var(--selection-border);
-    color: var(--accent-text);
-  }
-
   /* Three Surface styles on tablet & desktop (light and dark modes). */
   :root[data-surface="inset"] .push-device-icon {
     background: var(--bg-elevated);
@@ -194,8 +169,7 @@
   }
 
   :root[data-surface="phone"] .push-device-actions > button,
-  :root[data-surface="phone"] .push-devices-toggle,
-  :root[data-surface="phone"] .push-devices-preview-button {
+  :root[data-surface="phone"] .push-devices-toggle {
     min-block-size: var(--phone-row-min-height);
   }
 
@@ -206,12 +180,6 @@
   :root[data-surface="phone"] .push-device-switch-wrap {
     min-block-size: var(--phone-row-min-height);
     padding-inline: 0.25rem;
-  }
-
-  :root[data-surface="phone"] .push-devices-preview > summary {
-    display: flex;
-    align-items: center;
-    min-block-size: var(--phone-row-min-height);
   }
 
   @media (forced-colors: active) {

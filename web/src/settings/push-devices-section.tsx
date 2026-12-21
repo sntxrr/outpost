@@ -1,23 +1,20 @@
 /*
  * User Settings -> Notifications: Unified "Devices signed up for notifications"
- * section supporting browsers, iPhones/iPads, and Android phones.
- *
- * Screen-first prototype built on the real component and route so #1181 can
- * wire GET /api/v1/push/devices, PATCH /api/v1/push/mobile/devices/{id}, and
- * DELETE /api/v1/push/mobile/devices/{id} without rewriting the UI.
+ * section backed by GET /api/v1/push/devices, supporting browsers, iPhones,
+ * iPads, and Android phones with per-device mobile push toggles and removal.
  */
-import { useQueryClient } from '@tanstack/react-query';
+import { type QueryClient, useQueryClient } from '@tanstack/react-query';
 import { BellOff, ChevronDown, ChevronUp, Monitor, Smartphone, Tablet } from 'lucide-react';
 import { useId, useState } from 'react';
 import { ActionError, useAction } from '../account/controls';
-import { apiClient } from '../api/client';
-import { checkResponse } from '../api/result';
-import type { components } from '../api/schema';
 import { RelativeTime } from '../components/ui/relative-time';
 import { showToast } from '../components/ui/toast';
 import {
+  pushDevicesQueryKey,
   pushSubscriptionsQueryKey,
-  unsubscribeCurrentBrowser,
+  removePushDevice,
+  updateMobilePushDevice,
+  type PushDevicesResponse,
 } from '../notifications/web-push';
 
 export type PushDeviceKind = 'browser' | 'ios' | 'android';
@@ -34,8 +31,6 @@ export interface PushDeviceItem {
   created_at: string;
   last_seen_at?: string | null;
   last_push_at?: string | null;
-  /** Internal marker distinguishing real browser subscriptions from prototype fixtures. */
-  isPrototypePlaceholder?: boolean;
 }
 
 export interface PushDevicesSectionProps {
@@ -46,46 +41,35 @@ export interface PushDevicesSectionProps {
   canSignUpCurrentBrowser: boolean;
   signingUpCurrentBrowser?: boolean;
   onSignUpCurrentBrowser?: () => Promise<void>;
-  /** Existing browser Web Push subscriptions from GET /api/v1/push/subscriptions. */
-  browserSubscriptions?: components['schemas']['Subscription'][];
-  /** Unified devices from GET /api/v1/push/devices once wired by #1181. */
-  devices?: PushDeviceItem[];
+  /** Unified devices from GET /api/v1/push/devices. */
+  devices: PushDeviceItem[];
   isPending?: boolean;
   error?: Error | null;
-  /** Live toggle handler for mobile devices once wired by #1181. */
+  /** Optional custom toggle handler (defaults to PATCH /api/v1/push/mobile/devices/{id}). */
   onToggleMobileDevice?: (device: PushDeviceItem, enabled: boolean) => Promise<void>;
-  /** Live remove handler once wired by #1181. */
+  /** Optional custom remove handler (defaults to DELETE /api/v1/push/mobile/devices/{id} or /subscriptions/{id}). */
   onRemoveDevice?: (device: PushDeviceItem) => Promise<void>;
 }
 
 /** Maximum number of non-current devices shown before the "Show all" toggle. */
 export const VISIBLE_OTHER_DEVICES_LIMIT = 5;
 
-/** Converts an existing browser PushSubscription record into the unified device shape. */
-export function browserSubscriptionToPushDevice(
-  sub: components['schemas']['Subscription'],
-): PushDeviceItem {
-  return {
-    id: sub.id,
-    kind: 'browser',
-    device_label: sub.device_label,
-    current: Boolean(sub.current),
-    enabled: true,
-    created_at: sub.created_at,
-    last_seen_at: sub.last_used_at ?? null,
-    last_push_at: sub.last_used_at ?? null,
-  };
-}
-
-function activityEpochMs(device: PushDeviceItem): number {
-  const raw = device.last_push_at || device.last_seen_at || device.created_at;
+function parseEpochMs(raw: string | null | undefined): number {
+  if (!raw) return 0;
   const parsed = Date.parse(raw);
   return Number.isFinite(parsed) ? parsed : 0;
 }
 
+function activityEpochMs(device: PushDeviceItem): number {
+  return Math.max(
+    parseEpochMs(device.last_push_at),
+    parseEpochMs(device.last_seen_at),
+    parseEpochMs(device.created_at),
+  );
+}
+
 function createdEpochMs(device: PushDeviceItem): number {
-  const parsed = Date.parse(device.created_at);
-  return Number.isFinite(parsed) ? parsed : 0;
+  return parseEpochMs(device.created_at);
 }
 
 /**
@@ -116,23 +100,28 @@ export function partitionPushDevices(
   sorted: PushDeviceItem[];
   visible: PushDeviceItem[];
   hiddenCount: number;
+  hasOverflow: boolean;
 } {
   const sorted = sortPushDevices(items);
-  if (showAll) {
-    return { sorted, visible: sorted, hiddenCount: 0 };
-  }
   const current = sorted.filter((item) => item.current);
   const others = sorted.filter((item) => !item.current);
+  const hasOverflow = others.length > otherLimit;
+  if (showAll) {
+    return { sorted, visible: sorted, hiddenCount: 0, hasOverflow };
+  }
   const visible = [...current, ...others.slice(0, otherLimit)];
   return {
     sorted,
     visible,
     hiddenCount: Math.max(0, sorted.length - visible.length),
+    hasOverflow,
   };
 }
 
 /** Human-readable platform tag matching browsers, iPhones, iPads, and Android phones. */
-export function formatPushDevicePlatform(device: Pick<PushDeviceItem, 'kind' | 'device_label'>): string {
+export function formatPushDevicePlatform(
+  device: Pick<PushDeviceItem, 'kind' | 'device_label'>,
+): string {
   if (device.kind === 'browser') return 'Browser';
   if (device.kind === 'android') return 'Android';
   if (/\bipad\b/i.test(device.device_label)) return 'iPad';
@@ -150,126 +139,97 @@ function deviceIconFor(device: Pick<PushDeviceItem, 'kind' | 'device_label'>) {
   return Smartphone;
 }
 
-function mobileStatusNote(device: PushDeviceItem): string | null {
+function mobileStatusNote(device: PushDeviceItem, effectiveEnabled = device.enabled): string | null {
   if (!isMobileDevice(device)) return null;
-  if (!device.enabled) return 'Paused on this device';
+  if (!effectiveEnabled) return 'Notifications paused';
   if (device.os_notifications_enabled === false) return 'System notifications turned off on device';
   if (device.registration_state === 'pending') return 'Finishing push setup…';
   if (device.registration_state === 'needs_reregister') return 'Reconnects next time app opens';
   return null;
 }
 
-type PrototypeDataset = 'sample' | 'sample_with_current' | 'empty';
-
-function buildPrototypeDevices(includeCurrentBrowser: boolean): PushDeviceItem[] {
-  const now = Date.now();
-  const min = 60_000;
-  const hour = 60 * min;
-  const day = 24 * hour;
-  const items: PushDeviceItem[] = [
-    {
-      id: 'proto-ios-iphone',
-      kind: 'ios',
-      device_label: 'Maya’s iPhone 16 Pro',
-      current: false,
-      enabled: true,
-      registration_state: 'active',
-      os_notifications_enabled: true,
-      created_at: new Date(now - 28 * day).toISOString(),
-      last_seen_at: new Date(now - 4 * min).toISOString(),
-      last_push_at: new Date(now - 4 * min).toISOString(),
-      isPrototypePlaceholder: true,
-    },
-    {
-      id: 'proto-android-pixel',
-      kind: 'android',
-      device_label: 'Pixel 9 Pro',
-      current: false,
-      enabled: true,
-      registration_state: 'active',
-      os_notifications_enabled: true,
-      created_at: new Date(now - 19 * day).toISOString(),
-      last_seen_at: new Date(now - 42 * min).toISOString(),
-      last_push_at: new Date(now - 42 * min).toISOString(),
-      isPrototypePlaceholder: true,
-    },
-    {
-      id: 'proto-ios-ipad',
-      kind: 'ios',
-      device_label: 'iPad Air',
-      current: false,
-      enabled: false,
-      registration_state: 'active',
-      os_notifications_enabled: true,
-      created_at: new Date(now - 45 * day).toISOString(),
-      last_seen_at: new Date(now - 3 * hour).toISOString(),
-      last_push_at: new Date(now - 6 * hour).toISOString(),
-      isPrototypePlaceholder: true,
-    },
-    {
-      id: 'proto-browser-work',
-      kind: 'browser',
-      device_label: 'Chrome on macOS (Work)',
-      current: false,
-      enabled: true,
-      created_at: new Date(now - 35 * day).toISOString(),
-      last_seen_at: new Date(now - 9 * hour).toISOString(),
-      last_push_at: new Date(now - 9 * hour).toISOString(),
-      isPrototypePlaceholder: true,
-    },
-    {
-      id: 'proto-android-galaxy',
-      kind: 'android',
-      device_label: 'Galaxy S24',
-      current: false,
-      enabled: true,
-      registration_state: 'active',
-      os_notifications_enabled: false,
-      created_at: new Date(now - 52 * day).toISOString(),
-      last_seen_at: new Date(now - 2 * day).toISOString(),
-      last_push_at: new Date(now - 3 * day).toISOString(),
-      isPrototypePlaceholder: true,
-    },
-    {
-      id: 'proto-browser-home',
-      kind: 'browser',
-      device_label: 'Brave on Linux',
-      current: false,
-      enabled: true,
-      created_at: new Date(now - 61 * day).toISOString(),
-      last_seen_at: new Date(now - 5 * day).toISOString(),
-      last_push_at: new Date(now - 5 * day).toISOString(),
-      isPrototypePlaceholder: true,
-    },
-  ];
-
-  if (includeCurrentBrowser) {
-    items.unshift({
-      id: 'proto-browser-current',
-      kind: 'browser',
-      device_label: 'Chrome on macOS',
-      current: true,
-      enabled: true,
-      created_at: new Date(now - 12 * day).toISOString(),
-      last_seen_at: new Date(now - 2 * min).toISOString(),
-      last_push_at: new Date(now - 15 * min).toISOString(),
-      isPrototypePlaceholder: true,
-    });
+/**
+ * Toggles mobile push delivery for one registered mobile device via
+ * PATCH /api/v1/push/mobile/devices/{id} and synchronizes the push devices cache.
+ */
+export async function toggleMobilePushDevice(
+  queryClient: QueryClient,
+  userID: string,
+  device: Pick<PushDeviceItem, 'id'>,
+  enabled: boolean,
+) {
+  const devicesKey = pushDevicesQueryKey(userID);
+  try {
+    const updated = await updateMobilePushDevice(device.id, { enabled });
+    queryClient.setQueryData<PushDevicesResponse>(devicesKey, (prev) =>
+      prev
+        ? {
+            ...prev,
+            items: prev.items.map((item) =>
+              item.id === device.id
+                ? {
+                    ...item,
+                    enabled: updated.enabled,
+                    os_notifications_enabled: updated.os_notifications_enabled,
+                    device_label: updated.device_label,
+                    timezone: updated.timezone,
+                    last_seen_at: updated.last_seen_at,
+                    last_push_at: updated.last_push_at,
+                    registration_state: updated.registration_state,
+                  }
+                : item,
+            ),
+          }
+        : prev,
+    );
+    await queryClient.invalidateQueries({ queryKey: devicesKey });
+    return updated;
+  } catch (err) {
+    void queryClient.invalidateQueries({ queryKey: devicesKey });
+    throw err;
   }
+}
 
-  return items;
+/**
+ * Removes a browser subscription or registered mobile device via the live API
+ * and synchronizes both push-device and browser-subscription query caches.
+ */
+export async function deletePushDevice(
+  queryClient: QueryClient,
+  userID: string,
+  device: Pick<PushDeviceItem, 'id' | 'kind' | 'current'>,
+): Promise<void> {
+  const devicesKey = pushDevicesQueryKey(userID);
+  const subsKey = pushSubscriptionsQueryKey(userID);
+  try {
+    await removePushDevice(device);
+    queryClient.setQueryData<PushDevicesResponse>(devicesKey, (prev) =>
+      prev ? { ...prev, items: prev.items.filter((item) => item.id !== device.id) } : prev,
+    );
+    await Promise.all([
+      queryClient.invalidateQueries({ queryKey: devicesKey }),
+      ...(device.kind === 'browser'
+        ? [queryClient.invalidateQueries({ queryKey: subsKey })]
+        : []),
+    ]);
+  } catch (err) {
+    void queryClient.invalidateQueries({ queryKey: devicesKey });
+    if (device.kind === 'browser') {
+      void queryClient.invalidateQueries({ queryKey: subsKey });
+    }
+    throw err;
+  }
 }
 
 export function PushDevicesSection({
   userID,
   webPushEnabled,
-  mobilePushEnabled = true,
+  mobilePushEnabled = false,
   mobilePushRevoked = false,
   canSignUpCurrentBrowser,
   signingUpCurrentBrowser = false,
   onSignUpCurrentBrowser,
-  browserSubscriptions = [],
-  devices: controlledDevices,
+  devices,
   isPending = false,
   error = null,
   onToggleMobileDevice,
@@ -279,48 +239,29 @@ export function PushDevicesSection({
   const action = useAction();
   const listID = useId();
   const [showAll, setShowAll] = useState(false);
-
-  const isPrototype = controlledDevices === undefined;
-  const [prototypeDataset, setPrototypeDataset] = useState<PrototypeDataset>('sample');
-  const [prototypePlaceholders, setPrototypePlaceholders] = useState<PushDeviceItem[]>(() =>
-    buildPrototypeDevices(false),
-  );
   const [pendingDeviceID, setPendingDeviceID] = useState<string | null>(null);
+  const [actionTargetID, setActionTargetID] = useState<string | null>(null);
+  const [draftEnabledByID, setDraftEnabledByID] = useState<Record<string, boolean>>({});
 
-  const realBrowserDevices = browserSubscriptions.map(browserSubscriptionToPushDevice);
-  const hasRealCurrent = realBrowserDevices.some((item) => item.current);
-
-  const effectiveDevices: PushDeviceItem[] = isPrototype
-    ? prototypeDataset === 'empty'
-      ? []
-      : [
-          ...realBrowserDevices,
-          ...prototypePlaceholders.filter((item) => !(hasRealCurrent && item.current)),
-        ]
-    : controlledDevices;
-
-  const { sorted, visible, hiddenCount } = partitionPushDevices(effectiveDevices, showAll);
+  const { sorted, visible, hasOverflow } = partitionPushDevices(devices, showAll);
   const anyPushEnabled = webPushEnabled || (mobilePushEnabled && !mobilePushRevoked);
 
-  if (!anyPushEnabled && sorted.length === 0 && !isPrototype) return null;
+  if (!anyPushEnabled && sorted.length === 0 && !error) return null;
 
-  const switchPrototypeDataset = (next: PrototypeDataset) => {
-    setPrototypeDataset(next);
-    setShowAll(false);
-    if (next === 'sample') setPrototypePlaceholders(buildPrototypeDevices(false));
-    if (next === 'sample_with_current') setPrototypePlaceholders(buildPrototypeDevices(true));
-  };
+  const hasRowScopedError = Boolean(
+    action.error && actionTargetID && visible.some((item) => item.id === actionTargetID),
+  );
 
   const handleToggleMobile = (device: PushDeviceItem, nextEnabled: boolean) => {
+    setActionTargetID(device.id);
     setPendingDeviceID(device.id);
+    setDraftEnabledByID((prev) => ({ ...prev, [device.id]: nextEnabled }));
     void action.run(async () => {
       try {
-        if (onToggleMobileDevice && !device.isPrototypePlaceholder) {
+        if (onToggleMobileDevice) {
           await onToggleMobileDevice(device, nextEnabled);
         } else {
-          setPrototypePlaceholders((prev) =>
-            prev.map((item) => (item.id === device.id ? { ...item, enabled: nextEnabled } : item)),
-          );
+          await toggleMobilePushDevice(queryClient, userID, device, nextEnabled);
         }
         showToast({
           message: nextEnabled
@@ -329,31 +270,24 @@ export function PushDevicesSection({
         });
       } finally {
         setPendingDeviceID(null);
+        setDraftEnabledByID((prev) => {
+          const next = { ...prev };
+          delete next[device.id];
+          return next;
+        });
       }
     });
   };
 
   const handleRemove = (device: PushDeviceItem) => {
+    setActionTargetID(device.id);
     setPendingDeviceID(device.id);
     void action.run(async () => {
       try {
-        if (device.isPrototypePlaceholder) {
-          setPrototypePlaceholders((prev) => prev.filter((item) => item.id !== device.id));
-          showToast({ message: 'Device removed' });
-          return;
-        }
         if (onRemoveDevice) {
           await onRemoveDevice(device);
-        } else if (device.kind === 'browser') {
-          checkResponse(
-            await apiClient.DELETE('/api/v1/push/subscriptions/{id}', {
-              params: { path: { id: device.id } },
-            }),
-          );
-          if (device.current) {
-            await unsubscribeCurrentBrowser().catch(() => undefined);
-          }
-          await queryClient.invalidateQueries({ queryKey: pushSubscriptionsQueryKey(userID) });
+        } else {
+          await deletePushDevice(queryClient, userID, device);
         }
         showToast({ message: device.kind === 'browser' ? 'Browser removed' : 'Device removed' });
       } finally {
@@ -364,6 +298,7 @@ export function PushDevicesSection({
 
   const handleSignUpBrowser = () => {
     if (!onSignUpCurrentBrowser) return;
+    setActionTargetID(null);
     void action.run(async () => {
       await onSignUpCurrentBrowser();
     });
@@ -393,13 +328,15 @@ export function PushDevicesSection({
       <p className="muted">
         {anyPushEnabled
           ? 'Browsers, iPhones, iPads, and Android phones signed up for background notifications. Signing out removes a device automatically; inactive devices are pruned after 90 days.'
-          : 'Background push notifications are currently turned off by your administrator. You can still remove signed-up devices below.'}
+          : mobilePushRevoked
+            ? 'Background push notifications are currently unavailable on this server. You can still remove signed-up devices below.'
+            : 'Background push notifications are currently turned off by your administrator. You can still remove signed-up devices below.'}
       </p>
 
       {error && <p role="alert">Could not load signed-up devices.</p>}
-      <ActionError error={action.error} />
+      {!hasRowScopedError && <ActionError error={action.error} />}
 
-      {!isPending && sorted.length === 0 && (
+      {!isPending && !error && sorted.length === 0 && (
         <p className="muted" data-testid="push-devices-empty">
           No devices are signed up yet. Turn on a notification switch above to sign this browser up, or sign in on the Outpost mobile app.
         </p>
@@ -411,17 +348,20 @@ export function PushDevicesSection({
             const DeviceIcon = deviceIconFor(device);
             const platformLabel = formatPushDevicePlatform(device);
             const mobile = isMobileDevice(device);
-            const statusNote = mobileStatusNote(device);
+            const effectiveEnabled = draftEnabledByID[device.id] ?? device.enabled;
+            const statusNote = mobileStatusNote(device, effectiveEnabled);
             const rowBusy = action.pending && pendingDeviceID === device.id;
+            const rowError = actionTargetID === device.id ? action.error : null;
 
             return (
               <li
                 key={device.id}
                 className="account-row push-device-row"
                 data-testid="push-device-row"
+                data-device-id={device.id}
                 data-kind={device.kind}
                 data-current={device.current || undefined}
-                data-paused={mobile && !device.enabled ? 'true' : undefined}
+                data-paused={mobile && !effectiveEnabled ? 'true' : undefined}
               >
                 <div className="push-device-info">
                   <span className="push-device-icon" data-kind={device.kind} aria-hidden="true">
@@ -464,6 +404,7 @@ export function PushDevicesSection({
                         <span>{statusNote}</span>
                       </p>
                     )}
+                    {rowError && <ActionError error={rowError} />}
                   </div>
                 </div>
 
@@ -474,7 +415,7 @@ export function PushDevicesSection({
                         type="checkbox"
                         role="switch"
                         className="ui-switch"
-                        checked={device.enabled}
+                        checked={effectiveEnabled}
                         disabled={action.pending}
                         aria-busy={rowBusy || undefined}
                         aria-label={`Notifications on ${device.device_label}`}
@@ -500,7 +441,7 @@ export function PushDevicesSection({
         </ul>
       )}
 
-      {(hiddenCount > 0 || (showAll && sorted.length > VISIBLE_OTHER_DEVICES_LIMIT)) && (
+      {hasOverflow && (
         <div className="push-devices-footer">
           <button
             type="button"
@@ -523,35 +464,6 @@ export function PushDevicesSection({
             )}
           </button>
         </div>
-      )}
-
-      {isPrototype && (
-        <details className="push-devices-preview" data-testid="push-devices-prototype-preview">
-          <summary>Prototype preview: switch device list</summary>
-          <div
-            className="push-devices-preview-buttons"
-            role="group"
-            aria-label="Preview notification device datasets"
-          >
-            {(
-              [
-                ['sample', 'Unified sample devices'],
-                ['sample_with_current', 'With “This device” pinned'],
-                ['empty', 'Empty state'],
-              ] as const
-            ).map(([key, label]) => (
-              <button
-                key={key}
-                type="button"
-                className="secondary-button push-devices-preview-button"
-                aria-pressed={prototypeDataset === key}
-                onClick={() => switchPrototypeDataset(key)}
-              >
-                {label}
-              </button>
-            ))}
-          </div>
-        </details>
       )}
     </section>
   );

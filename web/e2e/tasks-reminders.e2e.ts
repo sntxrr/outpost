@@ -696,7 +696,7 @@ test.describe('Task reminder Web Push', () => {
     const tasksSwitch = page.locator('#tasks-notifications').getByRole('switch', { name: 'Task reminder notifications' });
     await tasksSwitch.click();
     await expect(tasksSwitch).toBeChecked();
-    await expect(page.getByTestId('push-browser-row')).toHaveCount(1);
+    await expect(page.locator('[data-testid="push-device-row"][data-current="true"]')).toHaveCount(1);
 
     const sw = await swPromise;
     registrationId = registrationId || await registrationReady;
