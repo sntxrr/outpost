@@ -3781,4 +3781,72 @@ describe('Ticket #1124: Full-parity autosaving Task detail sheet', () => {
     });
     expect(createdTitles).toEqual(['Draft changelog', 'Tag build']);
   });
+
+  it('#1214 critic #2, #3 & #10: a thrown subtask create does not poison subsequent Return presses and reports the failed subtask title', async () => {
+    const parent = makeTask({
+      id: 'tsk_sub_err',
+      ref: 'T-78',
+      title: 'Resilient subtasks',
+      subtasks: [],
+    });
+    const stages = [makeStage({ id: 'col_inbox', name: 'Inbox', role: 'inbox' })];
+    const onNotice = jest.fn();
+
+    let enqueueCount = 0;
+    const throwingQueueEngine = {
+      enqueue: jest.fn(async () => {
+        enqueueCount += 1;
+        if (enqueueCount === 1) {
+          throw new Error('Disk full');
+        }
+        return {
+          id: `chg_${enqueueCount}`,
+          action: 'task.create',
+          status: 'pending',
+        };
+      }),
+    } as unknown as PendingChangesEngine;
+    const minimalStaging = {
+      upsertEntityLink: jest.fn(async () => undefined),
+      getEntityLink: jest.fn(async () => null),
+      getTaskDescriptionConflict: jest.fn(async () => null),
+    } as unknown as DurableWave2StagingStore;
+
+    const { queryClient } = await renderWithProviders(
+      <TaskDetailPane
+        task={parent}
+        stages={stages}
+        today="2026-12-20"
+        timezone="UTC"
+        apiClient={null}
+        queueEngine={throwingQueueEngine}
+        stagingStore={minimalStaging}
+        isOffline={true}
+        onNotice={onNotice}
+      />,
+    );
+    activeQueryClients.push(queryClient);
+
+    const input = screen.getByTestId('task-detail-add-subtask-input');
+    expect(input.props.returnKeyType).toBe('default');
+
+    // First subtask throws inside enqueueTaskCreate -> reports error naming the failed subtask title.
+    await fireEvent.changeText(input, 'First failing step');
+    await fireEvent(input, 'submitEditing');
+
+    await waitFor(() => {
+      expect(onNotice).toHaveBeenCalledWith(
+        'Could not add "First failing step": Disk full',
+        true,
+      );
+    });
+
+    // Second subtask submitted right after the throw MUST still run (chain is NOT poisoned)!
+    await fireEvent.changeText(screen.getByTestId('task-detail-add-subtask-input'), 'Second working step');
+    await fireEvent(screen.getByTestId('task-detail-add-subtask-input'), 'submitEditing');
+
+    await waitFor(() => {
+      expect(screen.getByText('Second working step')).toBeTruthy();
+    });
+  });
 });

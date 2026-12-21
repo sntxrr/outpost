@@ -683,11 +683,9 @@ function TasksScreenInner({
           });
           return;
         }
-        showTrashToast({
+        showToast({
           id: `task-delete-${task.id}`,
-          title: task.title,
-          singularLabel: 'task',
-          offline: true,
+          message: `Removed draft "${task.title}"`,
         });
         return;
       }
@@ -1052,7 +1050,9 @@ function TasksScreenInner({
 
   const selectableTasks = useMemo<readonly TaskResource[]>(() => {
     if (activeDisplayMode === 'board') {
-      return filteredTasks;
+      return filteredTasks.filter(
+        (task) => !task.parent_id && !task.deleted_at && !task.archived_at,
+      );
     }
     return displayedSections.flatMap((section) => section.data);
   }, [activeDisplayMode, displayedSections, filteredTasks]);
@@ -1117,6 +1117,7 @@ function TasksScreenInner({
         readonly expectedCompletionCount?: number;
         readonly queued: boolean;
       }[] = [];
+      const failedIds = new Set<string>();
       let firstError: string | null = null;
       for (const target of targets) {
         const res = await executeTaskComplete({
@@ -1141,12 +1142,15 @@ function TasksScreenInner({
             expectedCompletionCount: (target.completion_count ?? 0) + 1,
             queued: true,
           });
-        } else if (!firstError) {
-          firstError = res.message;
+        } else {
+          failedIds.add(target.id);
+          if (!firstError) {
+            firstError = res.message;
+          }
         }
       }
       if (completed.length > 0) {
-        setSelectedTaskIds(new Set());
+        setSelectedTaskIds(failedIds.size > 0 ? failedIds : new Set());
         if (completed.length === 1) {
           emitCompleteUndoToast(completed[0]!);
         } else {
@@ -1221,7 +1225,8 @@ function TasksScreenInner({
     }
     setBulkBusy(true);
     try {
-      let reopenedCount = 0;
+      const succeededTargets: TaskResource[] = [];
+      const failedIds = new Set<string>();
       let anyQueued = false;
       let firstError: string | null = null;
       for (const target of targets) {
@@ -1235,20 +1240,23 @@ function TasksScreenInner({
           queryClient,
         });
         if (res.status === 'sent' || res.status === 'queued') {
-          reopenedCount += 1;
+          succeededTargets.push(target);
           if (res.status === 'queued') {
             anyQueued = true;
           }
-        } else if (!firstError) {
-          firstError = res.message;
+        } else {
+          failedIds.add(target.id);
+          if (!firstError) {
+            firstError = res.message;
+          }
         }
       }
-      if (reopenedCount > 0) {
-        setSelectedTaskIds(new Set());
+      if (succeededTargets.length > 0) {
+        setSelectedTaskIds(failedIds.size > 0 ? failedIds : new Set());
         const base =
-          reopenedCount === 1
-            ? `Reopened "${targets[0]!.title}"`
-            : `Reopened ${reopenedCount} tasks`;
+          succeededTargets.length === 1
+            ? `Reopened "${succeededTargets[0]!.title}"`
+            : `Reopened ${succeededTargets.length} tasks`;
         emitNotice(anyQueued ? `${base} · Offline` : base);
       }
       if (firstError) {
@@ -1278,7 +1286,8 @@ function TasksScreenInner({
       const targets = [...selectedTasks];
       setBulkBusy(true);
       try {
-        let snoozedCount = 0;
+        const succeededTargets: TaskResource[] = [];
+        const failedIds = new Set<string>();
         let anyQueued = false;
         let firstError: string | null = null;
         for (const target of targets) {
@@ -1294,20 +1303,23 @@ function TasksScreenInner({
             queryClient,
           });
           if (res.status === 'sent' || res.status === 'queued') {
-            snoozedCount += 1;
+            succeededTargets.push(target);
             if (res.status === 'queued') {
               anyQueued = true;
             }
-          } else if (!firstError) {
-            firstError = res.message;
+          } else {
+            failedIds.add(target.id);
+            if (!firstError) {
+              firstError = res.message;
+            }
           }
         }
-        if (snoozedCount > 0) {
-          setSelectedTaskIds(new Set());
+        if (succeededTargets.length > 0) {
+          setSelectedTaskIds(failedIds.size > 0 ? failedIds : new Set());
           const base =
-            snoozedCount === 1
-              ? `Snoozed · ${targets[0]!.title}`
-              : `Snoozed ${snoozedCount} tasks`;
+            succeededTargets.length === 1
+              ? `Snoozed · ${succeededTargets[0]!.title}`
+              : `Snoozed ${succeededTargets.length} tasks`;
           emitNotice(anyQueued ? `${base} · Offline` : base);
         }
         if (firstError) {
@@ -1519,13 +1531,22 @@ function TasksScreenInner({
           }
         }
         const mutationIds = [...taskByMutationId.keys()];
+        const discardedDraftCount = targets.length - mutationIds.length;
         const activeQueue = liveRuntimeRef.current.queueEngine;
 
         if (mutationIds.length > 0 && activeQueue) {
+          const trashSingleTitle =
+            mutationIds.length === 1
+              ? taskByMutationId.get(mutationIds[0]!)?.title
+              : undefined;
           showOfflineDeleteToast({
-            count: targets.length,
+            count: mutationIds.length,
             singularLabel: 'task',
-            singleTitle,
+            singleTitle: trashSingleTitle,
+            detail:
+              discardedDraftCount > 0
+                ? `Also removed ${discardedDraftCount} unsynced ${discardedDraftCount === 1 ? 'draft' : 'drafts'}`
+                : undefined,
             queueEngine: activeQueue,
             mutationIds,
             onCancelled: (cancelledResults) => {
@@ -1568,11 +1589,11 @@ function TasksScreenInner({
             },
           });
         } else {
-          showTrashToast({
-            count: targets.length,
-            singularLabel: 'task',
-            singleTitle,
-            offline: true,
+          showToast({
+            message:
+              targets.length === 1
+                ? `Removed draft "${targets[0]!.title}"`
+                : `Removed ${targets.length} drafts`,
           });
         }
         return;
@@ -2325,13 +2346,19 @@ function TasksScreenInner({
       const listDragEnabled = activeView === 'all' || activeView === 'today' || activeView === 'upcoming';
       const rowDropIndicator =
         listDropTarget?.taskId === item.id ? listDropTarget.edge : null;
-      const completeRemovesRow =
+      const isItemDone = isTaskEffectivelyDone(item, today);
+      const hasDoneStage = stages.some((stage) => stage.role === 'done');
+      const completeHidesInCurrentView =
         activeView === 'all' &&
         !doneExpanded &&
-        !isTaskEffectivelyDone(item, today) &&
+        listPrefs.groupBy !== 'none' &&
+        (listPrefs.groupBy !== 'stage' || hasDoneStage);
+      const completeRemovesRow =
+        completeHidesInCurrentView &&
+        !isItemDone &&
         !item.has_recurrence &&
         !item.follow;
-      const rowResetKey = `${item.id}:${rowResetVersions[item.id] ?? 0}`;
+      const rowResetKey = `${item.id}:${rowResetVersions[item.id] ?? 0}:${isItemDone ? 1 : 0}`;
 
       return (
         <TaskListRow
@@ -2447,6 +2474,7 @@ function TasksScreenInner({
       rowResetVersions,
       selectedTaskIds,
       stageMetaById,
+      stages,
       today,
       typography.caption,
     ],
@@ -3011,7 +3039,7 @@ function TasksScreenInner({
             {selectedTasks.length > 0 ? (
               <TasksBulkBar
                 selectedTasks={selectedTasks}
-                totalCount={selectableTasks.length}
+                totalCount={Math.min(selectableTasks.length, 100)}
                 allTasks={rawListTasks}
                 knownContacts={quickAddContacts}
                 stages={stages}

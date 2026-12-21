@@ -398,7 +398,25 @@ export const LinkedTasksSection = memo(function LinkedTasksSection({
                 restoreSubtaskIds: cascadedIds && cascadedIds.length > 0 ? cascadedIds : undefined,
                 timezone,
                 queryClient,
-              });
+              })
+                .then((undoOutcome) => {
+                  if (
+                    undoOutcome.status === 'error' ||
+                    undoOutcome.status === 'offline_blocked'
+                  ) {
+                    showToast({
+                      message: undoOutcome.message,
+                      tone: 'error',
+                    });
+                  }
+                })
+                .catch((err) => {
+                  showToast({
+                    message:
+                      err instanceof Error ? err.message : 'Could not reopen task.',
+                    tone: 'error',
+                  });
+                });
             },
           });
         } else {

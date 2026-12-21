@@ -1960,4 +1960,154 @@ describe('Tasks Slice 5: Full TasksScreen integration, views, swipes, offline, m
 
     await view.unmount();
   });
+
+  it('#1214 critic #1: swipe-to-complete stays in-place (never permanently collapses) when groupBy is none or when no Done Stage exists', async () => {
+    const task = makeTask({
+      id: 'tsk_stay_visible',
+      ref: 'T-95',
+      column_id: 'col_inbox',
+      title: 'Visible after complete',
+      etag: '"v-vis-1"',
+    });
+
+    // Case A: groupBy === 'none' (completed tasks stay in the single flat list)
+    setTasksListPreferences({ groupBy: 'none', sortBy: 'manual' });
+    let completed = false;
+    const postMock = jest.fn(async (route: string) => {
+      if (route === '/api/v1/tasks/{id}/complete') {
+        completed = true;
+        return okResponse({
+          ...task,
+          completed_at: '2026-12-20T10:00:00Z',
+          column_id: 'col_done',
+          etag: '"v-vis-2"',
+        });
+      }
+      if (route === '/api/v1/tasks/{id}/uncomplete') {
+        completed = false;
+        return okResponse({
+          ...task,
+          completed_at: undefined,
+          column_id: 'col_inbox',
+          etag: '"v-vis-3"',
+        });
+      }
+      return okResponse({});
+    });
+    const getMockNone = jest.fn(async (route: string) => {
+      if (route === '/api/v1/tasks/columns') {
+        return okResponse({
+          items: [
+            makeStage({ id: 'col_inbox', name: 'Inbox', role: 'inbox' }),
+            makeStage({ id: 'col_done', name: 'Done', role: 'done' }),
+          ],
+        });
+      }
+      if (route === '/api/v1/tasks') {
+        return okResponse({
+          items: [
+            completed
+              ? { ...task, completed_at: '2026-12-20T10:00:00Z', column_id: 'col_done' }
+              : task,
+          ],
+          has_more: false,
+          next_cursor: null,
+        });
+      }
+      return okResponse({ items: [] });
+    });
+    const apiNone = { GET: getMockNone, POST: postMock, DELETE: jest.fn() } as unknown as OutpostApiClient;
+
+    const noneView = await renderTasksScreen(
+      { apiClient: apiNone, timezone: 'UTC', now: () => new Date('2026-12-20T10:00:00Z') },
+      { width: 390, height: 844, withShell: false },
+    );
+    await waitFor(() => {
+      expect(screen.getByTestId('task-list-row-tsk_stay_visible')).toBeTruthy();
+    });
+
+    // Swipe right completes task -> row stays visible AND uncollapsed so a second right swipe immediately reopens it!
+    await simulatePan('task-row-pan-tsk_stay_visible', {
+      beginX: 120,
+      updates: [{ translationX: 280, velocityX: 400 }],
+      end: { translationX: 280, velocityX: 400 },
+    });
+    await waitFor(() => {
+      expect(postMock).toHaveBeenCalledWith('/api/v1/tasks/{id}/complete', expect.anything());
+    });
+    expect(screen.getByTestId('task-list-row-tsk_stay_visible')).toBeTruthy();
+
+    await simulatePan('task-row-pan-tsk_stay_visible', {
+      beginX: 120,
+      updates: [{ translationX: 280, velocityX: 400 }],
+      end: { translationX: 280, velocityX: 400 },
+    });
+    await waitFor(() => {
+      expect(postMock).toHaveBeenCalledWith('/api/v1/tasks/{id}/uncomplete', expect.anything());
+    });
+    await noneView.view.unmount();
+
+    // Case B: groupBy === 'stage' with NO Done Stage present -> task stays in Inbox, never permanently collapsed
+    setTasksListPreferences({ groupBy: 'stage', sortBy: 'manual' });
+    postMock.mockClear();
+    completed = false;
+    const getMockNoDone = jest.fn(async (route: string) => {
+      if (route === '/api/v1/tasks/columns') {
+        return okResponse({
+          items: [makeStage({ id: 'col_inbox', name: 'Inbox', role: 'inbox' })],
+        });
+      }
+      if (route === '/api/v1/tasks') {
+        return okResponse({
+          items: [
+            completed ? { ...task, completed_at: '2026-12-20T10:00:00Z' } : task,
+          ],
+          has_more: false,
+          next_cursor: null,
+        });
+      }
+      return okResponse({ items: [] });
+    });
+    const apiNoDone = {
+      GET: getMockNoDone,
+      POST: jest.fn(async (route: string) => {
+        if (route === '/api/v1/tasks/{id}/complete') {
+          completed = true;
+          return okResponse({ ...task, completed_at: '2026-12-20T10:00:00Z' });
+        }
+        if (route === '/api/v1/tasks/{id}/uncomplete') {
+          completed = false;
+          return okResponse({ ...task, completed_at: undefined });
+        }
+        return okResponse({});
+      }),
+      DELETE: jest.fn(),
+    } as unknown as OutpostApiClient;
+
+    const noDoneView = await renderTasksScreen(
+      { apiClient: apiNoDone, timezone: 'UTC', now: () => new Date('2026-12-20T10:00:00Z') },
+      { width: 390, height: 844, withShell: false },
+    );
+    await waitFor(() => {
+      expect(screen.getByTestId('task-list-row-tsk_stay_visible')).toBeTruthy();
+    });
+
+    await simulatePan('task-row-pan-tsk_stay_visible', {
+      beginX: 120,
+      updates: [{ translationX: 280, velocityX: 400 }],
+      end: { translationX: 280, velocityX: 400 },
+    });
+    await waitFor(() => {
+      expect(apiNoDone.POST).toHaveBeenCalledWith('/api/v1/tasks/{id}/complete', expect.anything());
+    });
+    await simulatePan('task-row-pan-tsk_stay_visible', {
+      beginX: 120,
+      updates: [{ translationX: 280, velocityX: 400 }],
+      end: { translationX: 280, velocityX: 400 },
+    });
+    await waitFor(() => {
+      expect(apiNoDone.POST).toHaveBeenCalledWith('/api/v1/tasks/{id}/uncomplete', expect.anything());
+    });
+    await noDoneView.view.unmount();
+  });
 });

@@ -419,6 +419,11 @@ export const TasksTrashView = memo(function TasksTrashView({
   const actionsDisabled = isOffline || busy;
 
   const [confirmState, setConfirmState] = useState<TrashConfirmState | null>(null);
+  const [lastConfirmState, setLastConfirmState] = useState<TrashConfirmState | null>(null);
+  if (confirmState !== null && confirmState !== lastConfirmState) {
+    setLastConfirmState(confirmState);
+  }
+  const displayedConfirm = confirmState ?? lastConfirmState;
 
   const handleConfirmAccept = useCallback(async () => {
     if (!confirmState) {
@@ -741,15 +746,15 @@ export const TasksTrashView = memo(function TasksTrashView({
 
       <ConfirmSheet
         visible={confirmState !== null}
-        title={confirmState?.kind === 'all' ? 'Empty Trash?' : 'Delete permanently?'}
+        title={displayedConfirm?.kind === 'all' ? 'Empty Trash?' : 'Delete permanently?'}
         message={
-          confirmState?.kind === 'all'
+          displayedConfirm?.kind === 'all'
             ? 'Permanently delete everything in Trash? This cannot be undone.'
-            : confirmState?.task.subtasks && confirmState.task.subtasks.length > 0
-              ? `Permanently delete “${confirmState.task.title}” and its ${confirmState.task.subtasks.length} ${confirmState.task.subtasks.length === 1 ? 'subtask' : 'subtasks'}? This cannot be undone.`
-              : `Permanently delete “${confirmState?.task.title ?? ''}”? This cannot be undone.`
+            : displayedConfirm?.task.subtasks && displayedConfirm.task.subtasks.length > 0
+              ? `Permanently delete “${displayedConfirm.task.title}” and its ${displayedConfirm.task.subtasks.length} ${displayedConfirm.task.subtasks.length === 1 ? 'subtask' : 'subtasks'}? This cannot be undone.`
+              : `Permanently delete “${displayedConfirm?.task.title ?? ''}”? This cannot be undone.`
         }
-        confirmLabel={confirmState?.kind === 'all' ? 'Empty Trash' : 'Delete permanently'}
+        confirmLabel={displayedConfirm?.kind === 'all' ? 'Empty Trash' : 'Delete permanently'}
         cancelLabel="Cancel"
         destructive
         busy={busy}

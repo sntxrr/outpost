@@ -109,7 +109,6 @@ export {
   executeTaskUnarchive,
   executeTaskUncomplete,
   executeUndoAddToTaskLink,
-  executeUndoOfflineTaskDelete,
   restoreTasksIntoListCaches,
   fetchLinkedTasks,
   fetchMultiLinkedTasks,

@@ -32,7 +32,6 @@ import {
   enqueueTaskUnarchive,
   normalizeCanonicalTagKey,
   waitingOnKey,
-  type PendingChangesEngine,
   type TaskLinkInputPayload,
   type TaskLinkKind,
   type TaskLinkListOps,
@@ -1569,41 +1568,6 @@ export function restoreTasksIntoListCaches(
       return [...toRestore, ...prev];
     },
   );
-}
-
-/**
- * Cancels a queued offline Task delete (`PendingChangesEngine.cancelItem`)
- * when the user taps Undo before replay begins, and re-inserts the task into
- * cached list queries so it reappears immediately.
- */
-export async function executeUndoOfflineTaskDelete(input: {
-  readonly queueEngine: PendingChangesEngine | null | undefined;
-  readonly recordId: string;
-  readonly task: TaskResource;
-  readonly queryClient: QueryClient;
-}): Promise<TaskMutationOutcome<void>> {
-  const { queueEngine, recordId, task, queryClient } = input;
-  if (!queueEngine) {
-    return { status: 'error', message: 'Offline queue is unavailable.' };
-  }
-  const result = await queueEngine.cancelItem(recordId);
-  if (result.status === 'cancelled') {
-    restoreTasksIntoListCaches(queryClient, [task]);
-    return { status: 'sent' };
-  }
-  if (result.status === 'cancelled_in_flight') {
-    return { status: 'error', message: 'Delete is currently syncing.' };
-  }
-  if (result.status === 'already_completed' || result.status === 'not_found') {
-    return { status: 'error', message: 'Delete was already synced.' };
-  }
-  return {
-    status: 'error',
-    message:
-      result.error instanceof Error
-        ? result.error.message
-        : 'Could not cancel offline delete.',
-  };
 }
 
 export async function executeTaskPermanentDelete(

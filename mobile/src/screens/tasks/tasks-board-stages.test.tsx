@@ -2573,6 +2573,80 @@ describe('Tasks Part 2 — Slice 6: Full TasksScreen integration (tablet Board d
       await rm(tempDir, { recursive: true, force: true });
     }
   });
+
+  it('#1214 critic #5 & #6: partial bulk Snooze failure keeps failed task selected and toasts the succeeded task title', async () => {
+    resetToastStore();
+    const failTask = makeTask({
+      id: 'tsk_p_fail',
+      ref: 'T-101',
+      column_id: 'col_inbox',
+      title: 'Failing task',
+      etag: '"p-1"',
+    });
+    const okTask = makeTask({
+      id: 'tsk_p_ok',
+      ref: 'T-102',
+      column_id: 'col_inbox',
+      title: 'Succeeded task',
+      etag: '"p-2"',
+    });
+    const stages = [
+      makeStage({ id: 'col_inbox', name: 'Inbox', role: 'inbox' }),
+      makeStage({ id: 'col_done', name: 'Done', role: 'done' }),
+    ];
+
+    const apiClient = {
+      GET: jest.fn(async (route: string) => {
+        if (route === '/api/v1/tasks/columns') return okResponse({ items: stages });
+        if (route === '/api/v1/tasks') {
+          return okResponse({ items: [failTask, okTask], has_more: false, next_cursor: null });
+        }
+        return okResponse({ items: [] });
+      }),
+      POST: jest.fn(async (route: string, opts?: { params?: { path?: { id?: string } } }) => {
+        if (route === '/api/v1/tasks/{id}/snooze') {
+          if (opts?.params?.path?.id === 'tsk_p_fail') {
+            throw new Error('Conflict on failing task');
+          }
+          return okResponse({ ...okTask, due_date: '2026-12-21' });
+        }
+        return okResponse({});
+      }),
+      DELETE: jest.fn(),
+    } as unknown as OutpostApiClient;
+
+    const view = await renderWithProviders(
+      <TasksScreen
+        apiClient={apiClient}
+        timezone="UTC"
+        now={() => new Date('2026-12-20T10:00:00Z')}
+      />,
+      { width: 390, height: 844 },
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('task-list-row-tsk_p_fail')).toBeTruthy();
+      expect(screen.getByTestId('task-list-row-tsk_p_ok')).toBeTruthy();
+    });
+
+    await fireLongPressDrag('task-list-drag-tsk_p_fail', {
+      end: { translationX: 0, translationY: 0 },
+    });
+    await fireEvent.press(screen.getByTestId('tasks-bulk-bar-select-all'));
+    expect(screen.getByText('2 selected')).toBeTruthy();
+
+    await fireEvent.press(screen.getByTestId('tasks-bulk-bar-overflow-trigger'));
+    await fireEvent.press(screen.getByTestId('tasks-bulk-snooze'));
+    await fireEvent.press(screen.getByTestId('tasks-bulk-snooze-preset-tomorrow'));
+
+    // Failed task stays selected (1 selected), and success toast names the succeeded task!
+    await waitFor(() => {
+      expect(screen.getByText('Snoozed · Succeeded task')).toBeTruthy();
+      expect(screen.getByText('Conflict on failing task')).toBeTruthy();
+      expect(screen.getByText('1 selected')).toBeTruthy();
+    });
+    await view.unmount();
+  });
 });
 
 

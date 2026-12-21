@@ -2497,41 +2497,53 @@ export function TaskDetailPane({
     // Clear immediately so the always-editable input stays focused and ready for the next subtask.
     setNewSubtaskTitle('');
     const createdAtIso = (explicitNow ? explicitNow() : new Date()).toISOString();
-    subtaskCreateChainRef.current = subtaskCreateChainRef.current.then(async () => {
-      const res = await executeTaskCreate({
-        apiClient,
-        queueEngine,
-        stagingStore,
-        isOffline,
-        title: trimmed,
-        parentId: parentTaskId,
-        timezone,
-        nowIso: createdAtIso,
-        queryClient,
-      });
+    const handleSubtaskError = (reason: string) => {
       if (!subtaskMountedRef.current) {
         return;
       }
-      if ((res.status === 'sent' || res.status === 'queued') && res.data) {
-        if (activeTaskIdRef.current !== parentTaskId) {
+      reportNotice(`Could not add "${trimmed}": ${reason}`, true);
+      if (activeTaskIdRef.current === parentTaskId) {
+        setNewSubtaskTitle((prev) => (prev === '' ? trimmed : prev));
+      }
+    };
+    subtaskCreateChainRef.current = subtaskCreateChainRef.current
+      .then(async () => {
+        const res = await executeTaskCreate({
+          apiClient,
+          queueEngine,
+          stagingStore,
+          isOffline,
+          title: trimmed,
+          parentId: parentTaskId,
+          timezone,
+          nowIso: createdAtIso,
+          queryClient,
+        });
+        if (!subtaskMountedRef.current) {
           return;
         }
-        const createdSubtask = res.data;
-        setLocalTaskOverride((prev) => {
-          const base = prev && prev.id === parentTaskId ? prev : parentTask;
-          const existing = base.subtasks ?? [];
-          if (existing.some((s) => s.id === createdSubtask.id)) {
-            return base;
+        if ((res.status === 'sent' || res.status === 'queued') && res.data) {
+          if (activeTaskIdRef.current !== parentTaskId) {
+            return;
           }
-          return { ...base, subtasks: [...existing, createdSubtask] };
-        });
-      } else if (res.status === 'error') {
-        reportNotice(res.message, true);
-        if (activeTaskIdRef.current === parentTaskId) {
-          setNewSubtaskTitle((prev) => (prev === '' ? trimmed : prev));
+          const createdSubtask = res.data;
+          setLocalTaskOverride((prev) => {
+            const base = prev && prev.id === parentTaskId ? prev : parentTask;
+            const existing = base.subtasks ?? [];
+            if (existing.some((s) => s.id === createdSubtask.id)) {
+              return base;
+            }
+            return { ...base, subtasks: [...existing, createdSubtask] };
+          });
+        } else if (res.status === 'error' || res.status === 'offline_blocked') {
+          handleSubtaskError(res.message);
         }
-      }
-    });
+      })
+      .catch((err) => {
+        handleSubtaskError(
+          err instanceof Error ? err.message : 'Could not create subtask.',
+        );
+      });
   }, [
     activeTask,
     apiClient,
@@ -2860,11 +2872,9 @@ export function TaskDetailPane({
               },
             });
           } else if (deleteInfo.queuedOffline) {
-            showTrashToast({
+            showToast({
               id: `task-delete-${target.id}`,
-              title: target.title,
-              singularLabel: 'task',
-              offline: true,
+              message: `Removed draft "${target.title}"`,
             });
           } else {
             showTrashToast({
@@ -4440,7 +4450,7 @@ export function TaskDetailPane({
                       onSubmitEditing={handleAddSubtask}
                       placeholder="Add subtask"
                       placeholderTextColor={colors.textMuted}
-                      returnKeyType="done"
+                      returnKeyType="default"
                       submitBehavior="submit"
                       editable={true}
                       accessibilityLabel="Add subtask"
