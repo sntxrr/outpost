@@ -1,5 +1,12 @@
 import { newIdempotencyKey } from '@outpost/api-client';
 
+import {
+  MOBILE_CAPABILITIES,
+  formatCapabilityGateMessage,
+  getCapabilityMinServerVersion,
+  hasCapability,
+  type CapabilitySource,
+} from '../auth/capabilities';
 import type { DurableStore, PendingChangeRecord } from '../storage/durable-db';
 import type {
   DurableWave2StagingStore,
@@ -75,7 +82,25 @@ export const TASK_QUEUE_ERROR_CODES = {
   RECURRING_COMPLETION_AMBIGUOUS: 'task_recurring_completion_ambiguous',
   INVALID_TASK_RESPONSE: 'tasks_invalid_task_response',
   INVALID_SNOOZE_DUE_DATE: 'tasks_invalid_snooze_due_date',
+  CAPABILITY_REQUIRED_WAITING_ON_EMAIL: 'tasks_capability_required_waiting_on_email',
 } as const;
+
+export function canUseTaskWaitingOnEmail(capabilities: CapabilitySource): boolean {
+  return hasCapability(capabilities, MOBILE_CAPABILITIES.TASK_WAITING_ON_EMAIL);
+}
+
+export function getTaskWaitingOnEmailCapabilityNotice(
+  capabilities: CapabilitySource,
+  minServerVersions?: Readonly<Record<string, string>>,
+): string | null {
+  if (canUseTaskWaitingOnEmail(capabilities)) {
+    return null;
+  }
+  const override = minServerVersions
+    ? getCapabilityMinServerVersion(MOBILE_CAPABILITIES.TASK_WAITING_ON_EMAIL, minServerVersions)
+    : null;
+  return formatCapabilityGateMessage(MOBILE_CAPABILITIES.TASK_WAITING_ON_EMAIL, override);
+}
 
 export class OnlineOnlyTaskActionError extends Error {
   readonly action: string;
@@ -105,7 +130,7 @@ export type TaskPriority = 'none' | 'low' | 'medium' | 'high';
 
 export type TaskLinkKind = 'email' | 'event' | 'note' | 'file' | 'contact' | 'task';
 
-export type TaskWaitingOnKind = 'task' | 'contact' | 'tag' | 'text';
+export type TaskWaitingOnKind = 'task' | 'contact' | 'tag' | 'text' | 'email';
 
 export interface TaskRecurrenceInputPayload {
   readonly frequency: 'none' | 'daily' | 'weekly' | 'monthly' | 'yearly';
@@ -317,6 +342,8 @@ export interface TaskDeletePayload {
 export interface TaskReplayRulesDeps {
   readonly stagingStore: DurableWave2StagingStore;
   readonly durableStore?: DurableStore;
+  readonly getCapabilities?: () => CapabilitySource;
+  readonly capabilityMinServerVersions?: Readonly<Record<string, string>>;
 }
 
 const DISALLOWED_SCALAR_PATCH_KEYS: ReadonlySet<string> = new Set([
@@ -383,7 +410,7 @@ function normalizeWaitingOnInput(raw: unknown): TaskWaitingOnInputPayload | null
   const rawTarget = typeof obj.target_id === 'string' ? obj.target_id.trim() : '';
   const rawLabel = typeof obj.label === 'string' ? obj.label.trim() : '';
 
-  if (kind === 'task' || kind === 'contact') {
+  if (kind === 'task' || kind === 'contact' || kind === 'email') {
     if (!rawTarget) {
       return null;
     }
@@ -891,8 +918,38 @@ export function registerTaskReplayRules(
   registry: PendingChangesRegistry,
   deps: TaskReplayRulesDeps,
 ): () => void {
-  const { stagingStore, durableStore } = deps;
+  const { stagingStore, durableStore, getCapabilities, capabilityMinServerVersions } = deps;
   const inFlightCreatesByLocalId = new Map<string, Promise<void>>();
+
+  const checkWaitingOnEmailCapability = (
+    items: readonly (TaskWaitingOnInputPayload | unknown)[] | undefined,
+  ): PendingReplayOutcome | null => {
+    if (!items || items.length === 0 || !getCapabilities) {
+      return null;
+    }
+    const usesEmail = items.some((raw) => {
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+        return false;
+      }
+      const kind = (raw as Record<string, unknown>).kind;
+      return typeof kind === 'string' && kind.trim().toLowerCase() === 'email';
+    });
+    if (!usesEmail) {
+      return null;
+    }
+    const gateNotice = getTaskWaitingOnEmailCapabilityNotice(
+      getCapabilities(),
+      capabilityMinServerVersions,
+    );
+    if (!gateNotice) {
+      return null;
+    }
+    return {
+      kind: 'waiting_user',
+      code: TASK_QUEUE_ERROR_CODES.CAPABILITY_REQUIRED_WAITING_ON_EMAIL,
+      message: `${gateNotice}.`,
+    };
+  };
 
   /**
    * Resolves a task or calendar event reference that may point to an offline-created
@@ -1090,6 +1147,10 @@ export function registerTaskReplayRules(
 
         let resolvedWaiting: TaskWaitingOnInputPayload[] | undefined;
         if (Array.isArray(payload.task.waiting_on)) {
+          const capBlocked = checkWaitingOnEmailCapability(payload.task.waiting_on);
+          if (capBlocked) {
+            return capBlocked;
+          }
           resolvedWaiting = [];
           for (const rawWait of payload.task.waiting_on) {
             const norm = normalizeWaitingOnInput(rawWait);
@@ -1349,6 +1410,12 @@ export function registerTaskReplayRules(
         const touchesTags = Boolean(payload.tags && ((payload.tags.add?.length ?? 0) + (payload.tags.remove?.length ?? 0) > 0));
         const touchesLinks = Boolean(payload.links && ((payload.links.add?.length ?? 0) + (payload.links.remove?.length ?? 0) > 0));
         const touchesWaiting = Boolean(payload.waitingOn && ((payload.waitingOn.add?.length ?? 0) + (payload.waitingOn.remove?.length ?? 0) > 0));
+        if (touchesWaiting && payload.waitingOn?.add && payload.waitingOn.add.length > 0) {
+          const capBlocked = checkWaitingOnEmailCapability(payload.waitingOn.add);
+          if (capBlocked) {
+            return capBlocked;
+          }
+        }
 
         // ONLY skip the pre-flight GET when `record.ifMatch` itself was captured
         // alongside the baseline lists — NEVER pair stale baseline lists with a

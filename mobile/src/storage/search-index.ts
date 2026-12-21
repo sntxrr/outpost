@@ -4276,6 +4276,51 @@ export async function evictDriveSearchItems(
   });
 }
 
+/**
+ * Cached Drive rows for the given IDs (any order; unknown IDs are skipped), so offline
+ * views such as Drive's **Offline** list can name items without a connection.
+ */
+export async function getDriveSearchItemsByIds(
+  cache: CacheStore,
+  itemIds: readonly string[],
+): Promise<DriveSearchHit[]> {
+  const ids = dedupeIds(itemIds);
+  if (ids.length === 0) {
+    return [];
+  }
+  return cache.withDatabase(async (db) => {
+    const rows: RawDriveSearchRow[] = [];
+    for (let start = 0; start < ids.length; start += 200) {
+      const chunk = ids.slice(start, start + 200);
+      rows.push(
+        ...(await db.getAll<RawDriveSearchRow>(
+          `SELECT item_id, parent_id, kind, name, path, extension, media_type, size_bytes,
+                  starred, hidden, tags_json, modified_at, etag, 0 AS rank
+           FROM drive_search_items
+           WHERE item_id IN (${chunk.map(() => '?').join(', ')})`,
+          chunk,
+        )),
+      );
+    }
+    return rows.map((row) => ({
+      itemId: row.item_id,
+      parentId: row.parent_id ?? null,
+      kind: row.kind === 'folder' ? 'folder' : 'file',
+      name: row.name,
+      path: row.path,
+      extension: row.extension,
+      mediaType: row.media_type,
+      sizeBytes: Number(row.size_bytes),
+      starred: row.starred === 1,
+      hidden: row.hidden === 1,
+      tags: parseJsonStringArray(row.tags_json),
+      modifiedAt: row.modified_at,
+      etag: row.etag ?? null,
+      rank: 0,
+    }));
+  });
+}
+
 export async function evictDriveSearchItemsByParent(
   cache: CacheStore,
   parentId: string,

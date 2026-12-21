@@ -240,6 +240,32 @@ export interface DualTimeZoneContext {
   readonly headerLabel: string | null;
 }
 
+function formatNumericGmtOffset(offsetMinutes: number): string {
+  if (offsetMinutes === 0) {
+    return 'UTC';
+  }
+  const sign = offsetMinutes > 0 ? '+' : '-';
+  const abs = Math.abs(offsetMinutes);
+  const hours = Math.floor(abs / 60);
+  const minutes = abs % 60;
+  return minutes === 0
+    ? `GMT${sign}${hours}`
+    : `GMT${sign}${hours}:${String(minutes).padStart(2, '0')}`;
+}
+
+function zoneOffsetMinutes(zone: string, at: Date): number | null {
+  try {
+    const wall = instantToWallClock(at, zone);
+    const wallUtcMs = Date.parse(`${wall}Z`);
+    if (Number.isNaN(wallUtcMs)) {
+      return null;
+    }
+    return Math.round((wallUtcMs - at.getTime()) / 60_000);
+  } catch {
+    return null;
+  }
+}
+
 function zoneShortAbbreviation(zone: string, at: Date): string {
   try {
     const parts = new Intl.DateTimeFormat('en-US', {
@@ -247,7 +273,23 @@ function zoneShortAbbreviation(zone: string, at: Date): string {
       timeZoneName: 'short',
     }).formatToParts(at);
     const abbr = parts.find(({ type }) => type === 'timeZoneName')?.value?.trim();
-    return abbr || zoneCity(zone);
+    if (abbr) {
+      // On Hermes/iOS ICU, `timeZoneName: 'short'` for non-US zones like Asia/Tokyo
+      // can return bare `'GMT'` without its `+9` offset. Fall back to the exact
+      // computed offset whenever the zone is not actually UTC+0.
+      if (abbr === 'GMT' || abbr === 'UTC') {
+        const offsetMinutes = zoneOffsetMinutes(zone, at);
+        if (offsetMinutes !== null && offsetMinutes !== 0) {
+          return formatNumericGmtOffset(offsetMinutes);
+        }
+      }
+      return abbr;
+    }
+    const offsetMinutes = zoneOffsetMinutes(zone, at);
+    if (offsetMinutes !== null) {
+      return formatNumericGmtOffset(offsetMinutes);
+    }
+    return zoneCity(zone);
   } catch {
     return zoneCity(zone);
   }
@@ -760,6 +802,134 @@ export function projectScheduleItems({
   return projected.sort(
     (a, b) => a.start.localeCompare(b.start) || a.title.localeCompare(b.title) || a.key.localeCompare(b.key),
   );
+}
+
+function eventDaySpanInZone(
+  event: Pick<CalendarEventResource, 'start' | 'end'>,
+  zone: string,
+): { readonly firstDay: string; readonly lastDay: string } | null {
+  const rawStart = event.start?.trim() ?? '';
+  if (!rawStart) {
+    return null;
+  }
+  const rawEnd = event.end?.trim() || rawStart;
+  const start = projectToViewerWallClock(rawStart, zone);
+  const end = projectToViewerWallClock(rawEnd, zone);
+  const firstDay = start.slice(0, 10);
+  if (!isValidCivilDate(firstDay)) {
+    return null;
+  }
+  const allDay = rawStart.length === 10;
+  const endDay = end.slice(0, 10);
+  const endsAtDayBoundary = allDay || end.slice(11, 19) === '00:00:00';
+  const rawLastDay =
+    isValidCivilDate(endDay) && endDay > firstDay && endsAtDayBoundary
+      ? addCivilDays(endDay, -1)
+      : isValidCivilDate(endDay)
+        ? endDay
+        : firstDay;
+  const lastDay = rawLastDay < firstDay ? firstDay : rawLastDay;
+  return { firstDay, lastDay };
+}
+
+/**
+ * Returns true when `event` overlaps the half-open civil date window `[start, endExclusive)`
+ * when projected into `timezone`.
+ */
+export function calendarEventOverlapsRange(
+  event: Pick<CalendarEventResource, 'start' | 'end'>,
+  start: string,
+  endExclusive: string,
+  timezone: string,
+): boolean {
+  if (!isValidCivilDate(start) || !isValidCivilDate(endExclusive) || start >= endExclusive) {
+    return false;
+  }
+  const span = eventDaySpanInZone(event, normalizeTimeZone(timezone));
+  if (!span) {
+    return false;
+  }
+  return span.lastDay >= start && span.firstDay < endExclusive;
+}
+
+/**
+ * Filters and deduplicates cached `CalendarEventResource` occurrences to those overlapping
+ * `[start, endExclusive)` in `timezone`.
+ */
+export function filterOccurrencesForRange(
+  events: readonly CalendarEventResource[],
+  start: string,
+  endExclusive: string,
+  timezone: string,
+): readonly CalendarEventResource[] {
+  if (
+    events.length === 0 ||
+    !isValidCivilDate(start) ||
+    !isValidCivilDate(endExclusive) ||
+    start >= endExclusive
+  ) {
+    return [];
+  }
+  const zone = normalizeTimeZone(timezone);
+  const seen = new Set<string>();
+  const matched: CalendarEventResource[] = [];
+  for (const event of events) {
+    if (!calendarEventOverlapsRange(event, start, endExclusive, zone)) {
+      continue;
+    }
+    const dedupeKey = `${event.id}::${event.recurrence_id ?? ''}::${event.start}`;
+    if (seen.has(dedupeKey)) {
+      continue;
+    }
+    seen.add(dedupeKey);
+    matched.push(event);
+  }
+  return matched;
+}
+
+/**
+ * Ensures `projectScheduleItems` never drops offline events when `calendars` has not
+ * hydrated yet:
+ * - When authoritative `calendars` are present, returns them untouched (strictly honoring `hidden`).
+ * - Only when `calendars` is empty, falls back to `cachedCalendars` and synthesizes minimal
+ *   visible `CalendarResource` rows for any `event.calendar_id` referenced by `events`.
+ */
+export function resolveOfflineFallbackCalendars(
+  calendars: readonly CalendarResource[],
+  events: readonly CalendarEventResource[],
+  cachedCalendars: readonly CalendarResource[] = [],
+): readonly CalendarResource[] {
+  if (calendars.length > 0) {
+    return calendars;
+  }
+  const byId = new Map<string, CalendarResource>();
+  for (const cal of cachedCalendars) {
+    if (cal.id && !byId.has(cal.id)) {
+      byId.set(cal.id, cal);
+    }
+  }
+  let idx = byId.size;
+  for (const event of events) {
+    const id = event.calendar_id?.trim();
+    if (!id || byId.has(id)) {
+      continue;
+    }
+    const paletteColor =
+      CALENDAR_COLOR_PALETTE[idx % CALENDAR_COLOR_PALETTE.length]?.color ?? DEFAULT_CALENDAR_COLOR;
+    idx += 1;
+    byId.set(id, {
+      id,
+      name: 'Calendar',
+      slug: id,
+      color: paletteColor,
+      order: idx,
+      hidden: false,
+      read_only: false,
+      dav_exposed: false,
+      etag: '',
+    });
+  }
+  return Array.from(byId.values());
 }
 
 /**

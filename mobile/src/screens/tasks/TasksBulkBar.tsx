@@ -11,7 +11,7 @@ import {
   X,
 } from 'lucide-react-native';
 import React, { memo, useEffect, useMemo, useState } from 'react';
-import { Modal, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { Pressable, StyleSheet, Text, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import {
@@ -19,11 +19,14 @@ import {
   type CalendarDateTimePreferences,
 } from '@/calendar-primitives';
 import { useResponsiveLayout } from '@/layout';
-import { MODAL_SUPPORTED_ORIENTATIONS, shadowTokenToStyle } from '@/surfaces';
+import {
+  shadowTokenToStyle,
+  SwipeDismissSheet,
+  SwipeDismissSheetScrollView,
+} from '@/surfaces';
 import { normalizeTagList, TagPicker, type SharedTag } from '@/tags';
 import {
   chromeMetrics as designChromeMetrics,
-  overlayScrim,
   useTheme,
 } from '@/theme';
 
@@ -104,7 +107,7 @@ export const TasksBulkBar = memo(function TasksBulkBar({
   const layout = useResponsiveLayout();
   const insets = useSafeAreaInsets();
   const { theme, surface } = useTheme();
-  const { colors, colorMode, radii, shadows, spacing, typography } = theme;
+  const { colors, radii, shadows, spacing, typography } = theme;
   const effectiveSurface = layout.isPhone ? 'phone' : surface;
 
   const [subSheet, setSubSheet] = useState<BulkSubSheet>(null);
@@ -182,8 +185,6 @@ export const TasksBulkBar = memo(function TasksBulkBar({
               margin: 0,
               paddingBottom: Math.max(spacing.xs, insets.bottom),
             };
-
-  const sheetRadius = effectiveSurface === 'flat' ? radii.xs : radii.sheet;
 
   return (
     <>
@@ -359,187 +360,165 @@ export const TasksBulkBar = memo(function TasksBulkBar({
         )}
       </View>
 
-      {/* Move / Overflow / Priority modal sheet */}
-      <Modal
+      {/* Move / Overflow / Priority SwipeDismissSheet */}
+      <SwipeDismissSheet
         visible={subSheet !== null}
-        transparent
-        animationType="fade"
-        supportedOrientations={MODAL_SUPPORTED_ORIENTATIONS}
-        onRequestClose={() => setSubSheet(null)}
+        onDismiss={() => setSubSheet(null)}
+        tabletMaxWidth={360}
+        backdropAccessibilityLabel="Close bulk actions menu"
+        testID="tasks-bulk-sheet"
+        sheetTestID="tasks-bulk-sheet-surface"
       >
-        <Pressable
-          testID="tasks-bulk-sheet-backdrop"
-          onPress={() => setSubSheet(null)}
+        <View
           style={[
-            styles.modalBackdrop,
-            { backgroundColor: overlayScrim[colorMode] },
+            styles.sheetHeader,
+            { borderBottomColor: colors.borderHairline },
           ]}
         >
-          <Pressable
-            testID="tasks-bulk-sheet"
-            onPress={(e) => e.stopPropagation()}
-            style={[
-              styles.sheet,
-              {
-                backgroundColor: colors.bgElevated,
-                borderColor: colors.borderStrong,
-                borderRadius: sheetRadius,
-              },
-              barShadow,
-            ]}
+          <Text
+            accessibilityRole="header"
+            style={[typography.bodySemibold, { color: colors.textPrimary, flex: 1 }]}
           >
-            <View
-              style={[
-                styles.sheetHeader,
-                { borderBottomColor: colors.borderHairline },
+            {subSheet === 'move'
+              ? 'Move to Stage'
+              : subSheet === 'priority'
+                ? 'Set priority'
+                : 'More actions'}
+          </Text>
+          <Pressable
+            testID="tasks-bulk-sheet-close"
+            onPress={() => setSubSheet(null)}
+            hitSlop={10}
+            accessibilityRole="button"
+            accessibilityLabel="Close bulk actions menu"
+          >
+            <X size={18} color={colors.textMuted} strokeWidth={2} />
+          </Pressable>
+        </View>
+
+        {subSheet === 'move' ? (
+          <SwipeDismissSheetScrollView style={styles.sheetList}>
+            {stages.map((stage) => (
+              <Pressable
+                key={stage.id}
+                testID={`tasks-bulk-move-stage-${stage.id}`}
+                onPress={() => {
+                  setSubSheet(null);
+                  void onMove(stage);
+                }}
+                accessibilityRole="button"
+                accessibilityLabel={`Move to ${stage.name} Stage`}
+                style={({ pressed }) => [
+                  styles.sheetRow,
+                  { backgroundColor: pressed ? colors.bgHover : 'transparent' },
+                ]}
+              >
+                <Text style={[typography.bodyMedium, { color: colors.textPrimary }]}>
+                  {stage.name}
+                </Text>
+              </Pressable>
+            ))}
+          </SwipeDismissSheetScrollView>
+        ) : subSheet === 'priority' ? (
+          <View>
+            {PRIORITY_OPTIONS.map((opt) => (
+              <Pressable
+                key={opt.value}
+                testID={`tasks-bulk-priority-${opt.value}`}
+                onPress={() => {
+                  setSubSheet(null);
+                  void onPriority(opt.value);
+                }}
+                accessibilityRole="button"
+                accessibilityLabel={`Set priority ${opt.label}`}
+                style={({ pressed }) => [
+                  styles.sheetRow,
+                  { backgroundColor: pressed ? colors.bgHover : 'transparent' },
+                ]}
+              >
+                <Text style={[typography.bodyMedium, { color: colors.textPrimary }]}>
+                  {opt.label}
+                </Text>
+              </Pressable>
+            ))}
+          </View>
+        ) : (
+          <View>
+            <Pressable
+              testID="tasks-bulk-more-priority"
+              onPress={() => setSubSheet('priority')}
+              accessibilityRole="button"
+              accessibilityLabel="Set priority"
+              style={({ pressed }) => [
+                styles.sheetRow,
+                { backgroundColor: pressed ? colors.bgHover : 'transparent' },
               ]}
             >
-              <Text
-                accessibilityRole="header"
-                style={[typography.bodySemibold, { color: colors.textPrimary, flex: 1 }]}
-              >
-                {subSheet === 'move'
-                  ? 'Move to Stage'
-                  : subSheet === 'priority'
-                    ? 'Set priority'
-                    : 'More actions'}
+              <Flag size={16} color={colors.textSecondary} strokeWidth={2} />
+              <Text style={[typography.bodyMedium, { color: colors.textPrimary }]}>
+                Priority…
               </Text>
-              <Pressable
-                testID="tasks-bulk-sheet-close"
-                onPress={() => setSubSheet(null)}
-                hitSlop={10}
-                accessibilityRole="button"
-                accessibilityLabel="Close bulk actions menu"
-              >
-                <X size={18} color={colors.textMuted} strokeWidth={2} />
-              </Pressable>
-            </View>
+            </Pressable>
 
-            {subSheet === 'move' ? (
-              <ScrollView style={styles.sheetList}>
-                {stages.map((stage) => (
-                  <Pressable
-                    key={stage.id}
-                    testID={`tasks-bulk-move-stage-${stage.id}`}
-                    onPress={() => {
-                      setSubSheet(null);
-                      void onMove(stage);
-                    }}
-                    accessibilityRole="button"
-                    accessibilityLabel={`Move to ${stage.name} Stage`}
-                    style={({ pressed }) => [
-                      styles.sheetRow,
-                      { backgroundColor: pressed ? colors.bgHover : 'transparent' },
-                    ]}
-                  >
-                    <Text style={[typography.bodyMedium, { color: colors.textPrimary }]}>
-                      {stage.name}
-                    </Text>
-                  </Pressable>
-                ))}
-              </ScrollView>
-            ) : subSheet === 'priority' ? (
-              <View>
-                {PRIORITY_OPTIONS.map((opt) => (
-                  <Pressable
-                    key={opt.value}
-                    testID={`tasks-bulk-priority-${opt.value}`}
-                    onPress={() => {
-                      setSubSheet(null);
-                      void onPriority(opt.value);
-                    }}
-                    accessibilityRole="button"
-                    accessibilityLabel={`Set priority ${opt.label}`}
-                    style={({ pressed }) => [
-                      styles.sheetRow,
-                      { backgroundColor: pressed ? colors.bgHover : 'transparent' },
-                    ]}
-                  >
-                    <Text style={[typography.bodyMedium, { color: colors.textPrimary }]}>
-                      {opt.label}
-                    </Text>
-                  </Pressable>
-                ))}
-              </View>
-            ) : (
-              <View>
-                <Pressable
-                  testID="tasks-bulk-more-priority"
-                  onPress={() => setSubSheet('priority')}
-                  accessibilityRole="button"
-                  accessibilityLabel="Set priority"
-                  style={({ pressed }) => [
-                    styles.sheetRow,
-                    { backgroundColor: pressed ? colors.bgHover : 'transparent' },
-                  ]}
-                >
-                  <Flag size={16} color={colors.textSecondary} strokeWidth={2} />
-                  <Text style={[typography.bodyMedium, { color: colors.textPrimary }]}>
-                    Priority…
-                  </Text>
-                </Pressable>
+            <Pressable
+              testID="tasks-bulk-more-due"
+              onPress={() => {
+                setSubSheet(null);
+                setDuePickerOpen(true);
+              }}
+              accessibilityRole="button"
+              accessibilityLabel="Set due date"
+              style={({ pressed }) => [
+                styles.sheetRow,
+                { backgroundColor: pressed ? colors.bgHover : 'transparent' },
+              ]}
+            >
+              <Calendar size={16} color={colors.textSecondary} strokeWidth={2} />
+              <Text style={[typography.bodyMedium, { color: colors.textPrimary }]}>
+                Due date…
+              </Text>
+            </Pressable>
 
-                <Pressable
-                  testID="tasks-bulk-more-due"
-                  onPress={() => {
-                    setSubSheet(null);
-                    setDuePickerOpen(true);
-                  }}
-                  accessibilityRole="button"
-                  accessibilityLabel="Set due date"
-                  style={({ pressed }) => [
-                    styles.sheetRow,
-                    { backgroundColor: pressed ? colors.bgHover : 'transparent' },
-                  ]}
-                >
-                  <Calendar size={16} color={colors.textSecondary} strokeWidth={2} />
-                  <Text style={[typography.bodyMedium, { color: colors.textPrimary }]}>
-                    Due date…
-                  </Text>
-                </Pressable>
+            <Pressable
+              testID="tasks-bulk-more-due-clear"
+              onPress={() => {
+                setSubSheet(null);
+                void onDueDate('');
+              }}
+              accessibilityRole="button"
+              accessibilityLabel="Clear due date"
+              style={({ pressed }) => [
+                styles.sheetRow,
+                { backgroundColor: pressed ? colors.bgHover : 'transparent' },
+              ]}
+            >
+              <CalendarX2 size={16} color={colors.textSecondary} strokeWidth={2} />
+              <Text style={[typography.bodyMedium, { color: colors.textPrimary }]}>
+                Clear due date
+              </Text>
+            </Pressable>
 
-                <Pressable
-                  testID="tasks-bulk-more-due-clear"
-                  onPress={() => {
-                    setSubSheet(null);
-                    void onDueDate('');
-                  }}
-                  accessibilityRole="button"
-                  accessibilityLabel="Clear due date"
-                  style={({ pressed }) => [
-                    styles.sheetRow,
-                    { backgroundColor: pressed ? colors.bgHover : 'transparent' },
-                  ]}
-                >
-                  <CalendarX2 size={16} color={colors.textSecondary} strokeWidth={2} />
-                  <Text style={[typography.bodyMedium, { color: colors.textPrimary }]}>
-                    Clear due date
-                  </Text>
-                </Pressable>
-
-                <Pressable
-                  testID="tasks-bulk-more-archive"
-                  onPress={() => {
-                    setSubSheet(null);
-                    void onArchive();
-                  }}
-                  accessibilityRole="button"
-                  accessibilityLabel="Archive selected tasks"
-                  style={({ pressed }) => [
-                    styles.sheetRow,
-                    { backgroundColor: pressed ? colors.bgHover : 'transparent' },
-                  ]}
-                >
-                  <Archive size={16} color={colors.textSecondary} strokeWidth={2} />
-                  <Text style={[typography.bodyMedium, { color: colors.textPrimary }]}>
-                    Archive
-                  </Text>
-                </Pressable>
-              </View>
-            )}
-          </Pressable>
-        </Pressable>
-      </Modal>
+            <Pressable
+              testID="tasks-bulk-more-archive"
+              onPress={() => {
+                setSubSheet(null);
+                void onArchive();
+              }}
+              accessibilityRole="button"
+              accessibilityLabel="Archive selected tasks"
+              style={({ pressed }) => [
+                styles.sheetRow,
+                { backgroundColor: pressed ? colors.bgHover : 'transparent' },
+              ]}
+            >
+              <Archive size={16} color={colors.textSecondary} strokeWidth={2} />
+              <Text style={[typography.bodyMedium, { color: colors.textPrimary }]}>
+                Archive
+              </Text>
+            </Pressable>
+          </View>
+        )}
+      </SwipeDismissSheet>
 
       {/* Shared #1112 TagPicker */}
       <TagPicker
@@ -624,18 +603,6 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     alignItems: 'center',
     justifyContent: 'center',
-  },
-  modalBackdrop: {
-    flex: 1,
-    justifyContent: 'center',
-    alignItems: 'center',
-    padding: 24,
-  },
-  sheet: {
-    width: '100%',
-    maxWidth: 340,
-    borderWidth: 1,
-    overflow: 'hidden',
   },
   sheetHeader: {
     flexDirection: 'row',

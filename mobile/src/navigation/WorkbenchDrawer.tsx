@@ -98,6 +98,7 @@ import type { CacheStore, DurableWave2StagingStore } from '@/storage';
 import { MODAL_SUPPORTED_ORIENTATIONS } from '@/surfaces/modal-orientations';
 import { shadowTokenToStyle } from '@/surfaces/shadows';
 import { SwipeableRow, type SwipeableRowAction } from '@/surfaces/SwipeableRow';
+import { TaskCheckMotion } from '@/surfaces/TaskCheckMotion';
 import type { SwipeSide } from '@/surfaces/swipeable-row-math';
 import { TagPicker } from '@/tags/TagPicker';
 import { TagPillList } from '@/tags/TagPillList';
@@ -381,6 +382,7 @@ const WorkbenchTaskRow = memo(function WorkbenchTaskRow({
         tone: 'danger',
         disabled,
         testID: `workbench-swipe-delete-${task.id}`,
+        commitTestID: `workbench-swipe-delete-commit-${task.id}`,
         accessibilityLabel: `Delete ${task.title}`,
         icon: (fg) => <Trash2 size={16} color={fg} strokeWidth={2.1} />,
         onPress: () => onDelete(task),
@@ -470,7 +472,13 @@ const WorkbenchTaskRow = memo(function WorkbenchTaskRow({
             disabled={disabled}
             onPress={(event) => {
               event.stopPropagation();
-              void Haptics.selectionAsync().catch(() => undefined);
+              if (isDone) {
+                void Haptics.selectionAsync().catch(() => undefined);
+              } else {
+                void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(
+                  () => undefined,
+                );
+              }
               onToggleComplete(task);
             }}
             hitSlop={10}
@@ -479,16 +487,28 @@ const WorkbenchTaskRow = memo(function WorkbenchTaskRow({
               isDone ? `Mark ${task.title} incomplete` : `Complete ${task.title}`
             }
             accessibilityState={{ checked: isDone, disabled }}
-            style={[
-              styles.circleCheck,
-              {
-                borderRadius: surface === 'flat' ? radii.xs : radii.pill,
-                borderColor: isDone ? colors.accent : colors.borderStrong,
-                backgroundColor: isDone ? colors.accent : 'transparent',
-              },
-            ]}
+            style={styles.circleCheckHitTarget}
           >
-            {isDone ? <Check size={11} color={colors.accentFg} strokeWidth={2.6} /> : null}
+            <TaskCheckMotion
+              testID={`workbench-check-motion-${task.id}`}
+              checked={isDone}
+              ringColor={colors.accent}
+              ringSize={24}
+              haptics={false}
+            >
+              <View
+                style={[
+                  styles.circleCheck,
+                  {
+                    borderRadius: surface === 'flat' ? radii.xs : radii.pill,
+                    borderColor: isDone ? colors.accent : colors.borderStrong,
+                    backgroundColor: isDone ? colors.accent : 'transparent',
+                  },
+                ]}
+              >
+                {isDone ? <Check size={11} color={colors.accentFg} strokeWidth={2.6} /> : null}
+              </View>
+            </TaskCheckMotion>
           </Pressable>
 
           <View style={styles.taskContent}>
@@ -656,7 +676,8 @@ const WorkbenchTaskRow = memo(function WorkbenchTaskRow({
       rightActions={rightActions}
       leftActions={leftActions}
       enableFullSwipeRight={true}
-      enableFullSwipeLeft={false}
+      enableFullSwipeLeft={true}
+      fullSwipeLeftTarget="outer-edge"
       enabled={!isVisuallyLifted && !disabled}
       dragLifted={isVisuallyLifted}
       openSide={openSwipeSide}
@@ -3032,13 +3053,16 @@ const styles = StyleSheet.create({
     alignItems: 'flex-start',
     gap: 8,
   },
+  circleCheckHitTarget: {
+    marginTop: 1,
+    flexShrink: 0,
+  },
   circleCheck: {
     width: 18,
     height: 18,
     borderWidth: 1.6,
     alignItems: 'center',
     justifyContent: 'center',
-    marginTop: 1,
     flexShrink: 0,
   },
   taskContent: {

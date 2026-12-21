@@ -183,6 +183,7 @@ export {
   evictContactSearchItemsByAddressBook,
   evictDriveSearchItems,
   evictDriveSearchItemsByParent,
+  getDriveSearchItemsByIds,
   evictMailSearchItems,
   evictMailSearchItemsByAccount,
   evictMailSearchItemsByFolder,
