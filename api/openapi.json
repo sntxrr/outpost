@@ -5531,6 +5531,78 @@
         ],
         "type": "object"
       },
+      "Device": {
+        "additionalProperties": false,
+        "properties": {
+          "apns_environment": {
+            "enum": [
+              "production",
+              "development"
+            ],
+            "type": "string"
+          },
+          "app_id": {
+            "type": "string"
+          },
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "current": {
+            "type": "boolean"
+          },
+          "device_label": {
+            "type": "string"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "id": {
+            "type": "string"
+          },
+          "last_push_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "last_seen_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "os_notifications_enabled": {
+            "type": "boolean"
+          },
+          "platform": {
+            "enum": [
+              "ios",
+              "android"
+            ],
+            "type": "string"
+          },
+          "registration_state": {
+            "enum": [
+              "pending",
+              "active",
+              "needs_reregister"
+            ],
+            "type": "string"
+          },
+          "timezone": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "platform",
+          "app_id",
+          "device_label",
+          "registration_state",
+          "enabled",
+          "os_notifications_enabled",
+          "current",
+          "created_at"
+        ],
+        "type": "object"
+      },
       "DeviceResponse": {
         "additionalProperties": false,
         "properties": {
@@ -15974,6 +16046,30 @@
         ],
         "type": "object"
       },
+      "PatchMobilePushDeviceInputBody": {
+        "additionalProperties": false,
+        "properties": {
+          "device_label": {
+            "description": "Human-readable device label shown in User Settings.",
+            "maxLength": 128,
+            "type": "string"
+          },
+          "enabled": {
+            "description": "Per-device mobile push delivery toggle.",
+            "type": "boolean"
+          },
+          "os_notifications_enabled": {
+            "description": "Whether OS-level notifications are enabled on this device.",
+            "type": "boolean"
+          },
+          "timezone": {
+            "description": "IANA timezone name for Calendar and Task reminder scheduling.",
+            "maxLength": 128,
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
       "PreferencePatch": {
         "additionalProperties": false,
         "properties": {
@@ -17340,6 +17436,107 @@
         ],
         "type": "object"
       },
+      "PushDevice": {
+        "additionalProperties": false,
+        "properties": {
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "current": {
+            "description": "True when this entry belongs to the caller's current browser session or mobile OAuth family.",
+            "type": "boolean"
+          },
+          "device_label": {
+            "type": "string"
+          },
+          "enabled": {
+            "description": "Whether notifications are enabled for this device (always true for browser sign-ups).",
+            "type": "boolean"
+          },
+          "endpoint_hash": {
+            "description": "SHA-256 hex digest of the browser push endpoint URL for matching the current browser across session re-sign-in.",
+            "type": "string"
+          },
+          "endpoint_host": {
+            "description": "Browser push service host for browser entries.",
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "description": "Device transport kind: browser, ios, or android.",
+            "enum": [
+              "browser",
+              "ios",
+              "android"
+            ],
+            "type": "string"
+          },
+          "last_push_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "last_seen_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "os_notifications_enabled": {
+            "description": "Whether OS-level notifications are turned on for this mobile device (omitted for browsers).",
+            "type": "boolean"
+          },
+          "registration_state": {
+            "description": "Mobile push relay ownership registration state (omitted for browsers).",
+            "enum": [
+              "pending",
+              "active",
+              "needs_reregister"
+            ],
+            "type": "string"
+          },
+          "timezone": {
+            "description": "Last reported IANA timezone for this mobile device.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "kind",
+          "device_label",
+          "current",
+          "enabled",
+          "created_at"
+        ],
+        "type": "object"
+      },
+      "PushDevicesResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/PushDevice"
+            },
+            "type": "array"
+          },
+          "mobile_push_enabled": {
+            "type": "boolean"
+          },
+          "mobile_push_revoked": {
+            "type": "boolean"
+          },
+          "web_push_enabled": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "items",
+          "web_push_enabled",
+          "mobile_push_enabled",
+          "mobile_push_revoked"
+        ],
+        "type": "object"
+      },
       "PushNotificationDetail": {
         "additionalProperties": false,
         "properties": {
@@ -17635,6 +17832,108 @@
         },
         "required": [
           "token"
+        ],
+        "type": "object"
+      },
+      "RegisterDeviceResult": {
+        "additionalProperties": false,
+        "properties": {
+          "challenge_pending": {
+            "type": "boolean"
+          },
+          "device": {
+            "$ref": "#/components/schemas/Device"
+          },
+          "relay_instance_id_hash": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "device",
+          "challenge_pending",
+          "relay_instance_id_hash"
+        ],
+        "type": "object"
+      },
+      "RegisterMobilePushDeviceInputBody": {
+        "additionalProperties": false,
+        "properties": {
+          "apns_environment": {
+            "description": "APNs environment for iOS devices (production or development); omit for Android.",
+            "enum": [
+              "production",
+              "development"
+            ],
+            "type": "string"
+          },
+          "app_id": {
+            "description": "iOS bundle identifier or Android application ID.",
+            "maxLength": 255,
+            "minLength": 1,
+            "type": "string"
+          },
+          "device_label": {
+            "description": "Optional human-readable device label shown in User Settings.",
+            "maxLength": 128,
+            "type": "string"
+          },
+          "device_public_key": {
+            "description": "Base64url-encoded ECDSA P-256 public key (65-byte uncompressed SEC1 or PKIX DER).",
+            "maxLength": 512,
+            "minLength": 1,
+            "type": "string"
+          },
+          "device_public_key_alg": {
+            "description": "Device signing key algorithm (ES256).",
+            "enum": [
+              "ES256"
+            ],
+            "type": "string"
+          },
+          "device_signature": {
+            "description": "Base64url-encoded ECDSA P-256 signature over the canonical registration payload.",
+            "maxLength": 512,
+            "minLength": 1,
+            "type": "string"
+          },
+          "device_token": {
+            "description": "Raw APNs hex device token (iOS) or FCM registration token (Android).",
+            "maxLength": 512,
+            "minLength": 1,
+            "type": "string"
+          },
+          "key_counter": {
+            "description": "Strictly increasing monotonic counter persisted alongside the device keypair.",
+            "format": "int64",
+            "minimum": 1,
+            "type": "integer"
+          },
+          "os_notifications_enabled": {
+            "description": "Whether OS-level notifications are enabled for Outpost on this device (defaults to true).",
+            "type": "boolean"
+          },
+          "platform": {
+            "description": "Mobile platform (ios or android).",
+            "enum": [
+              "ios",
+              "android"
+            ],
+            "type": "string"
+          },
+          "timezone": {
+            "description": "Optional IANA timezone name for Calendar and Task reminder scheduling.",
+            "maxLength": 128,
+            "type": "string"
+          }
+        },
+        "required": [
+          "platform",
+          "device_token",
+          "app_id",
+          "device_public_key_alg",
+          "device_public_key",
+          "key_counter",
+          "device_signature"
         ],
         "type": "object"
       },
@@ -23792,6 +24091,43 @@
         },
         "required": [
           "enabled"
+        ],
+        "type": "object"
+      },
+      "VerifyMobilePushDeviceInputBody": {
+        "additionalProperties": false,
+        "properties": {
+          "challenge_nonce": {
+            "description": "Opaque challenge nonce delivered via the silent Push Relay ownership challenge.",
+            "maxLength": 128,
+            "minLength": 16,
+            "type": "string"
+          },
+          "device_public_key": {
+            "description": "Base64url-encoded ECDSA P-256 public key matching the registered device.",
+            "maxLength": 512,
+            "minLength": 1,
+            "type": "string"
+          },
+          "device_public_key_alg": {
+            "description": "Device signing key algorithm (ES256).",
+            "enum": [
+              "ES256"
+            ],
+            "type": "string"
+          },
+          "device_signature": {
+            "description": "Base64url-encoded ECDSA P-256 signature over the canonical Instance-bound challenge payload.",
+            "maxLength": 512,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "challenge_nonce",
+          "device_public_key_alg",
+          "device_public_key",
+          "device_signature"
         ],
         "type": "object"
       },
@@ -72837,6 +73173,494 @@
         "summary": "Unlock a password-protected Share Link",
         "tags": [
           "Public Shares"
+        ]
+      }
+    },
+    "/api/v1/push/devices": {
+      "get": {
+        "description": "Unified notification device list returning browser Web Push sign-ups (kind: browser) and registered mobile devices (kind: ios or android) for the authenticated Workspace alongside summary push-status booleans.",
+        "operationId": "listPushDevices",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PushDevicesResponse"
+                }
+              }
+            },
+            "description": "OK",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "security": [
+          {
+            "hostSessionCookie": []
+          },
+          {
+            "sessionCookie": []
+          },
+          {
+            "oauthBearer": []
+          }
+        ],
+        "summary": "List all browsers and mobile devices signed up for push notifications",
+        "tags": [
+          "Push"
+        ]
+      }
+    },
+    "/api/v1/push/mobile/devices": {
+      "post": {
+        "description": "Requires an outpost-mobile OAuth Bearer token. Encrypts the push token under the User's DEK, replaces any stale row with the same token hash on this Instance, and proxies a signed POST /v1/devices/register request to the Push Relay.",
+        "operationId": "registerMobilePushDevice",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RegisterMobilePushDeviceInputBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RegisterDeviceResult"
+                }
+              }
+            },
+            "description": "Created",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "410": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Gone"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Too Many Requests"
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          },
+          "502": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Bad Gateway"
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "security": [
+          {
+            "oauthBearer": []
+          }
+        ],
+        "summary": "Register or refresh a mobile device for zero-content push notifications",
+        "tags": [
+          "Push"
+        ]
+      }
+    },
+    "/api/v1/push/mobile/devices/{id}": {
+      "delete": {
+        "description": "Removes a mobile push device from the authenticated Workspace and queues a signed Push Relay unregister via the SQLite delete-trigger outbox.",
+        "operationId": "deleteMobilePushDevice",
+        "parameters": [
+          {
+            "description": "Type-prefixed mobile push device identifier (mpd_...).",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "description": "Type-prefixed mobile push device identifier (mpd_...).",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "No Content"
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "security": [
+          {
+            "hostSessionCookie": []
+          },
+          {
+            "sessionCookie": []
+          },
+          {
+            "oauthBearer": []
+          }
+        ],
+        "summary": "Remove a mobile push device registration",
+        "tags": [
+          "Push"
+        ]
+      },
+      "patch": {
+        "description": "Updates enabled, os_notifications_enabled, device_label, and timezone for a mobile push device in the authenticated Workspace and touches last_seen_at.",
+        "operationId": "updateMobilePushDevice",
+        "parameters": [
+          {
+            "description": "Type-prefixed mobile push device identifier (mpd_...).",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "description": "Type-prefixed mobile push device identifier (mpd_...).",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PatchMobilePushDeviceInputBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Device"
+                }
+              }
+            },
+            "description": "OK",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "security": [
+          {
+            "hostSessionCookie": []
+          },
+          {
+            "sessionCookie": []
+          },
+          {
+            "oauthBearer": []
+          }
+        ],
+        "summary": "Update a registered mobile push device's settings",
+        "tags": [
+          "Push"
+        ]
+      }
+    },
+    "/api/v1/push/mobile/devices/{id}/verify": {
+      "post": {
+        "description": "Requires the owning mobile OAuth Bearer token. Forwards the device-signed Instance-bound ownership challenge to the Push Relay and transitions registration_state to active.",
+        "operationId": "verifyMobilePushDevice",
+        "parameters": [
+          {
+            "description": "Type-prefixed mobile push device identifier (mpd_...).",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "description": "Type-prefixed mobile push device identifier (mpd_...).",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/VerifyMobilePushDeviceInputBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Device"
+                }
+              }
+            },
+            "description": "OK",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          },
+          "502": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Bad Gateway"
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "security": [
+          {
+            "oauthBearer": []
+          }
+        ],
+        "summary": "Verify a mobile device's Push Relay ownership challenge",
+        "tags": [
+          "Push"
         ]
       }
     },

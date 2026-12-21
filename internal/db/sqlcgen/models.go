@@ -1304,6 +1304,37 @@ type MobilePairingCode struct {
 	ExpiresAt      string `json:"expires_at"`
 }
 
+type MobilePushDevice struct {
+	ID                     string         `json:"id"`
+	UserID                 string         `json:"user_id"`
+	WorkspaceID            string         `json:"workspace_id"`
+	OauthFamilyID          string         `json:"oauth_family_id"`
+	Platform               string         `json:"platform"`
+	AppID                  string         `json:"app_id"`
+	ApnsEnvironment        string         `json:"apns_environment"`
+	DeviceLabel            string         `json:"device_label"`
+	TokenCipher            string         `json:"token_cipher"`
+	TokenHash              string         `json:"token_hash"`
+	DevicePublicKeyAlg     string         `json:"device_public_key_alg"`
+	DevicePublicKey        string         `json:"device_public_key"`
+	KeyCounter             int64          `json:"key_counter"`
+	RegistrationState      string         `json:"registration_state"`
+	Enabled                int64          `json:"enabled"`
+	OsNotificationsEnabled int64          `json:"os_notifications_enabled"`
+	Timezone               string         `json:"timezone"`
+	CreatedAt              string         `json:"created_at"`
+	LastSeenAt             sql.NullString `json:"last_seen_at"`
+	LastPushAt             sql.NullString `json:"last_push_at"`
+	LastSweepPushAt        sql.NullString `json:"last_sweep_push_at"`
+}
+
+type MobilePushUnregisterOutbox struct {
+	ID        int64  `json:"id"`
+	Platform  string `json:"platform"`
+	TokenHash string `json:"token_hash"`
+	CreatedAt string `json:"created_at"`
+}
+
 type NoteFolder struct {
 	WorkspaceID string `json:"workspace_id"`
 	ItemID      string `json:"item_id"`

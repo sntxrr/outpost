@@ -268,6 +268,7 @@ func NewRouter(deps Dependencies) (*Router, error) {
 	registerNotifications(authedAPI, deps)
 	registerProfile(authedAPI, deps)
 	registerWebPush(authedAPI, deps)
+	registerMobilePushDevices(authedAPI, deps)
 	registerMyStorageUsage(authedAPI, deps)
 	registerDrive(authedAPI, deps)
 	registerNotes(authedAPI, deps)

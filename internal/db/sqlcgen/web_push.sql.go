@@ -427,6 +427,19 @@ func (q *Queries) PruneExpiredCalendarReminderPushes(ctx context.Context, dueAt 
 	return result.RowsAffected()
 }
 
+const pruneInactivePushSubscriptions = `-- name: PruneInactivePushSubscriptions :execrows
+DELETE FROM push_subscriptions
+WHERE COALESCE(last_used_at, created_at) < ?1
+`
+
+func (q *Queries) PruneInactivePushSubscriptions(ctx context.Context, inactiveBefore sql.NullString) (int64, error) {
+	result, err := q.db.ExecContext(ctx, pruneInactivePushSubscriptions, inactiveBefore)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
 const recordCalendarReminderPush = `-- name: RecordCalendarReminderPush :execrows
 INSERT OR IGNORE INTO calendar_reminder_pushes (
     workspace_id, event_id, recurrence_id, due_at, sent_at

@@ -385,6 +385,13 @@ func (i *Instance) Start(ctx context.Context) error {
 	i.mu.Lock()
 	i.mobilepushSvc = mobilepushSvc
 	i.mu.Unlock()
+	if i.opts.OAuthPushRelay != nil {
+		authSvc.SetOAuthPushRelayHook(compositeOAuthPushRelayHook{
+			hooks: []auth.OAuthPushRelayHook{mobilepushSvc, i.opts.OAuthPushRelay},
+		})
+	} else {
+		authSvc.SetOAuthPushRelayHook(mobilepushSvc)
+	}
 
 	pushCoord, err := i.startPushCoord(store, syncSvc, jobsMgr, settingsSvc, webpushSvc)
 	if err != nil {
@@ -582,6 +589,7 @@ func (i *Instance) Start(ctx context.Context) error {
 	if err := mobilepushSvc.ScheduleConfigManagedEnrollment(ctx); err != nil {
 		i.logger.WarnContext(ctx, "failed to schedule config-managed mobile push enrollment job; will retry on heartbeat", "error", err)
 	}
+	mobilepushSvc.WakeUnregisterOutbox(ctx)
 	i.ready.Store(true)
 	systemSampler.Start()
 	i.logger.InfoContext(ctx, "outpost instance ready",

@@ -23,40 +23,41 @@ const (
 	PrefixBackup     Prefix = "bak"
 
 	// Reserved ADR-0013 pillar entity prefixes.
-	PrefixItem            Prefix = "itm"
-	PrefixMessage         Prefix = "msg"
-	PrefixThread          Prefix = "thr"
-	PrefixMailAccount     Prefix = "mac"
-	PrefixMailFolder      Prefix = "mfl"
-	PrefixSendingIdentity Prefix = "sid"
-	PrefixMailDraft       Prefix = "drf"
-	PrefixMailOutbox      Prefix = "obx"
-	PrefixMailAttachment  Prefix = "att"
-	PrefixMailSnooze      Prefix = "snz"
-	PrefixMailSenderAllow Prefix = "msa"
-	PrefixMailSignature   Prefix = "sig"
-	PrefixMailRule        Prefix = "mrl"
-	PrefixMailRuleRun     Prefix = "mrr"
-	PrefixMailUnsubscribe Prefix = "mun"
-	PrefixMailFollowUp    Prefix = "mfu"
-	PrefixMailVIP         Prefix = "mvp"
-	PrefixCalendar        Prefix = "cal"
-	PrefixEvent           Prefix = "evt"
-	PrefixAddressBook     Prefix = "abk"
-	PrefixContact         Prefix = "cnt"
-	PrefixContactGroup    Prefix = "cgr"
-	PrefixShareLink       Prefix = "shr"
-	PrefixSyncConnection  Prefix = "syn"
-	PrefixUpload          Prefix = "upl"
-	PrefixSyncCollection  Prefix = "scl"
-	PrefixOAuthApp        Prefix = "oap"
-	PrefixOAuthGrant      Prefix = "ogr"
-	PrefixSyncConflict    Prefix = "sco"
-	PrefixPushSub         Prefix = "psb"
-	PrefixTask            Prefix = "tsk"
-	PrefixTaskColumn      Prefix = "col"
-	PrefixMCPConnection   Prefix = "mcc"
-	PrefixMCPToken        Prefix = "mct"
+	PrefixItem             Prefix = "itm"
+	PrefixMessage          Prefix = "msg"
+	PrefixThread           Prefix = "thr"
+	PrefixMailAccount      Prefix = "mac"
+	PrefixMailFolder       Prefix = "mfl"
+	PrefixSendingIdentity  Prefix = "sid"
+	PrefixMailDraft        Prefix = "drf"
+	PrefixMailOutbox       Prefix = "obx"
+	PrefixMailAttachment   Prefix = "att"
+	PrefixMailSnooze       Prefix = "snz"
+	PrefixMailSenderAllow  Prefix = "msa"
+	PrefixMailSignature    Prefix = "sig"
+	PrefixMailRule         Prefix = "mrl"
+	PrefixMailRuleRun      Prefix = "mrr"
+	PrefixMailUnsubscribe  Prefix = "mun"
+	PrefixMailFollowUp     Prefix = "mfu"
+	PrefixMailVIP          Prefix = "mvp"
+	PrefixCalendar         Prefix = "cal"
+	PrefixEvent            Prefix = "evt"
+	PrefixAddressBook      Prefix = "abk"
+	PrefixContact          Prefix = "cnt"
+	PrefixContactGroup     Prefix = "cgr"
+	PrefixShareLink        Prefix = "shr"
+	PrefixSyncConnection   Prefix = "syn"
+	PrefixUpload           Prefix = "upl"
+	PrefixSyncCollection   Prefix = "scl"
+	PrefixOAuthApp         Prefix = "oap"
+	PrefixOAuthGrant       Prefix = "ogr"
+	PrefixSyncConflict     Prefix = "sco"
+	PrefixPushSub          Prefix = "psb"
+	PrefixMobilePushDevice Prefix = "mpd"
+	PrefixTask             Prefix = "tsk"
+	PrefixTaskColumn       Prefix = "col"
+	PrefixMCPConnection    Prefix = "mcc"
+	PrefixMCPToken         Prefix = "mct"
 )
 
 var (
@@ -67,48 +68,49 @@ var (
 )
 
 var canonicalPrefixes = map[Prefix]struct{}{
-	PrefixUser:            {},
-	PrefixJob:             {},
-	PrefixSession:         {},
-	PrefixAppPass:         {},
-	PrefixInvite:          {},
-	PrefixResetToken:      {},
-	PrefixAuditLog:        {},
-	PrefixBackup:          {},
-	PrefixItem:            {},
-	PrefixMessage:         {},
-	PrefixThread:          {},
-	PrefixMailAccount:     {},
-	PrefixMailFolder:      {},
-	PrefixSendingIdentity: {},
-	PrefixMailDraft:       {},
-	PrefixMailOutbox:      {},
-	PrefixMailAttachment:  {},
-	PrefixMailSnooze:      {},
-	PrefixMailSenderAllow: {},
-	PrefixMailSignature:   {},
-	PrefixMailRule:        {},
-	PrefixMailRuleRun:     {},
-	PrefixMailUnsubscribe: {},
-	PrefixMailFollowUp:    {},
-	PrefixMailVIP:         {},
-	PrefixCalendar:        {},
-	PrefixEvent:           {},
-	PrefixAddressBook:     {},
-	PrefixContact:         {},
-	PrefixContactGroup:    {},
-	PrefixShareLink:       {},
-	PrefixSyncConnection:  {},
-	PrefixUpload:          {},
-	PrefixSyncCollection:  {},
-	PrefixOAuthApp:        {},
-	PrefixOAuthGrant:      {},
-	PrefixSyncConflict:    {},
-	PrefixPushSub:         {},
-	PrefixTask:            {},
-	PrefixTaskColumn:      {},
-	PrefixMCPConnection:   {},
-	PrefixMCPToken:        {},
+	PrefixUser:             {},
+	PrefixJob:              {},
+	PrefixSession:          {},
+	PrefixAppPass:          {},
+	PrefixInvite:           {},
+	PrefixResetToken:       {},
+	PrefixAuditLog:         {},
+	PrefixBackup:           {},
+	PrefixItem:             {},
+	PrefixMessage:          {},
+	PrefixThread:           {},
+	PrefixMailAccount:      {},
+	PrefixMailFolder:       {},
+	PrefixSendingIdentity:  {},
+	PrefixMailDraft:        {},
+	PrefixMailOutbox:       {},
+	PrefixMailAttachment:   {},
+	PrefixMailSnooze:       {},
+	PrefixMailSenderAllow:  {},
+	PrefixMailSignature:    {},
+	PrefixMailRule:         {},
+	PrefixMailRuleRun:      {},
+	PrefixMailUnsubscribe:  {},
+	PrefixMailFollowUp:     {},
+	PrefixMailVIP:          {},
+	PrefixCalendar:         {},
+	PrefixEvent:            {},
+	PrefixAddressBook:      {},
+	PrefixContact:          {},
+	PrefixContactGroup:     {},
+	PrefixShareLink:        {},
+	PrefixSyncConnection:   {},
+	PrefixUpload:           {},
+	PrefixSyncCollection:   {},
+	PrefixOAuthApp:         {},
+	PrefixOAuthGrant:       {},
+	PrefixSyncConflict:     {},
+	PrefixPushSub:          {},
+	PrefixMobilePushDevice: {},
+	PrefixTask:             {},
+	PrefixTaskColumn:       {},
+	PrefixMCPConnection:    {},
+	PrefixMCPToken:         {},
 }
 
 // KnownPrefixes returns all canonical 3-letter ID prefixes.
@@ -152,6 +154,7 @@ func KnownPrefixes() []Prefix {
 		PrefixOAuthGrant,
 		PrefixSyncConflict,
 		PrefixPushSub,
+		PrefixMobilePushDevice,
 		PrefixTask,
 		PrefixTaskColumn,
 		PrefixMCPConnection,

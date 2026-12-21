@@ -13,6 +13,7 @@ import (
 var (
 	authenticatedSecurity = httpx.AuthenticatedSecurity()
 	sessionSecurity       = httpx.SessionSecurity()
+	bearerSecurity        = httpx.BearerSecurity()
 )
 
 func registerSecuritySchemes(oas *huma.OpenAPI) {

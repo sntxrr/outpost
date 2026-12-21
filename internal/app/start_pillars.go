@@ -90,6 +90,31 @@ func (i *Instance) startMobilePush(
 	return mobilepushSvc, nil
 }
 
+type compositeOAuthPushRelayHook struct {
+	hooks []auth.OAuthPushRelayHook
+}
+
+func (c compositeOAuthPushRelayHook) OnOAuthFamiliesTeardownTx(ctx context.Context, q *sqlcgen.Queries, revoked []auth.RevokedOAuthFamily) error {
+	for _, h := range c.hooks {
+		if h == nil {
+			continue
+		}
+		if err := h.OnOAuthFamiliesTeardownTx(ctx, q, revoked); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (c compositeOAuthPushRelayHook) OnOAuthFamilyRevoked(revoked auth.RevokedOAuthFamily) {
+	for _, h := range c.hooks {
+		if h == nil {
+			continue
+		}
+		h.OnOAuthFamilyRevoked(revoked)
+	}
+}
+
 // startPushCoord initializes the unified push coordinator across pluggable
 // push transports (Web Push and future Mobile Push), registers the shared
 // Calendar and Task reminder pollers, and subscribes the debounced Workspace
