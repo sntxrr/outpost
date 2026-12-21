@@ -297,8 +297,11 @@ function addIosHelperTargetToXcodeProject(project, helper, iosTeamId) {
   );
 
   // xcode's addTarget creates a PBXBuildFile for productFile in "Copy Files" even for
-  // standalone 'application' targets where no Copy Files build phase exists. Remove
-  // that orphan build file so the generated project stays clean.
+  // standalone 'application' targets where no Copy Files build phase exists, and when
+  // PBXTargetDependency already exists (for example after NSE runs first in Expo's
+  // LIFO mod order) it also attaches the standalone helper as a build dependency of
+  // the main app target. Strip both so device builds of the main app never try to
+  // compile or code-sign the simulator-only helper target.
   const productRef = target.pbxNativeTarget.productReference;
   const buildFileSection = project.pbxBuildFileSection();
   for (const key of Object.keys(buildFileSection)) {
@@ -307,6 +310,36 @@ function addIosHelperTargetToXcodeProject(project, helper, iosTeamId) {
     if (entry && entry.fileRef === productRef) {
       delete buildFileSection[key];
       delete buildFileSection[`${key}_comment`];
+    }
+  }
+
+  const objects = project.hash?.project?.objects || {};
+  const depSection = objects.PBXTargetDependency || {};
+  const proxySection = objects.PBXContainerItemProxy || {};
+  const removedDepUuids = new Set();
+  for (const depUuid of Object.keys(depSection)) {
+    if (depUuid.endsWith('_comment')) continue;
+    const dep = depSection[depUuid];
+    if (dep && dep.target === target.uuid) {
+      removedDepUuids.add(depUuid);
+      if (dep.targetProxy) {
+        delete proxySection[dep.targetProxy];
+        delete proxySection[`${dep.targetProxy}_comment`];
+      }
+      delete depSection[depUuid];
+      delete depSection[`${depUuid}_comment`];
+    }
+  }
+  if (removedDepUuids.size > 0) {
+    const nativeTargets = objects.PBXNativeTarget || {};
+    for (const nativeUuid of Object.keys(nativeTargets)) {
+      if (nativeUuid.endsWith('_comment')) continue;
+      const nativeTarget = nativeTargets[nativeUuid];
+      if (nativeTarget && Array.isArray(nativeTarget.dependencies)) {
+        nativeTarget.dependencies = nativeTarget.dependencies.filter(
+          (entry) => !removedDepUuids.has(entry?.value),
+        );
+      }
     }
   }
 

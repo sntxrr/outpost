@@ -729,6 +729,26 @@ describe('iOS identity entitlements and test-only helper target plugin', () => {
           ?.target,
       ).toBe(reversedNse!.uuid);
       expect(reversedHelper?.target.dependencies).toEqual([]);
+
+      // Expo executes withXcodeProject mods in LIFO order: NSE runs first (initializing
+      // PBXTargetDependency/PBXContainerItemProxy), then OutpostAuthRefreshHelper runs
+      // second. Verify the standalone simulator helper is never auto-linked as a host
+      // target dependency (which would break physical-device signing of OutpostDev).
+      const lifoPath = path.join(tmpDir, 'lifo.pbxproj');
+      fs.writeFileSync(lifoPath, minimalFreshPbxproj, 'utf8');
+      const lifoProject = xcode.project(lifoPath).parseSync();
+      addIosNotificationServiceTargetToXcodeProject(lifoProject, devNse, null, {
+        helperTargetName: helper.targetName,
+      });
+      addIosHelperTargetToXcodeProject(lifoProject, helper, null);
+      const lifoHost =
+        lifoProject.hash.project.objects.PBXNativeTarget?.['13B07F861A680F5B00A75B9A'];
+      const lifoNse = findNativeTargetByName(lifoProject, devNse.targetName);
+      const lifoHostDeps = (lifoHost?.dependencies as { value: string }[]) ?? [];
+      expect(lifoHostDeps).toHaveLength(1);
+      expect(
+        lifoProject.hash.project.objects.PBXTargetDependency?.[lifoHostDeps[0]!.value]?.target,
+      ).toBe(lifoNse!.uuid);
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
