@@ -16,9 +16,9 @@ import {
   Trash2,
 } from 'lucide-react-native';
 import React, { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
-import { Alert, StyleSheet, View } from 'react-native';
+import { StyleSheet, View } from 'react-native';
 
-import { useOptionalCoreRuntime, useOptionalMobileRuntime } from '@/core';
+import { useOptionalCoreRuntime, useOptionalMobileRuntime, usePullToRefresh } from '@/core';
 import { useResponsiveLayout } from '@/layout';
 import {
   AppDrawer,
@@ -39,7 +39,6 @@ import {
 } from '@/queue';
 import {
   ShareLinkSheet,
-  confirmTrashImpactWarning,
   flattenShareLinkPages,
   isActiveShareLink,
   shareLinksQueryKeys,
@@ -50,7 +49,7 @@ import {
   type TrashImpactWarning,
 } from '@/shares';
 import { recordRecentOpenedItem, type CacheStore } from '@/storage';
-import { HairlineDivider, WorkSurface, showToast } from '@/surfaces';
+import { ConfirmSheet, HairlineDivider, WorkSurface, showToast } from '@/surfaces';
 import { TagPicker, tagsQueryKeys } from '@/tags';
 import { useTheme } from '@/theme';
 
@@ -127,6 +126,7 @@ import {
 } from './drive-queries';
 import {
   DrivePreviewHost,
+  useHasActivePreviewModal,
   type DrivePreviewItemActions,
   type DrivePreviewRequest,
 } from './preview-host';
@@ -178,9 +178,9 @@ export interface DriveScreenProps {
   readonly routeSelectItemId?: string | null;
   /** S3 job polling interval (tests use a short one). */
   readonly jobPollIntervalMs?: number;
-  /** Asks before revoking Share Links on Move to Trash (native Alert by default). */
+  /** Asks before revoking Share Links on Move to Trash (shared `ConfirmSheet` by default). */
   readonly confirmTrashImpact?: (warning: TrashImpactWarning) => Promise<boolean>;
-  /** Asks before Delete forever / Empty Trash (native Alert by default). */
+  /** Asks before Delete forever / Empty Trash (shared `ConfirmSheet` by default). */
   readonly confirmDestructive?: (options: DriveConfirmOptions) => Promise<boolean>;
   /** Device actions for the Share Link sheet (tests). */
   readonly shareLinkActions?: ShareLinkSheetActions;
@@ -192,18 +192,13 @@ export interface DriveScreenProps {
   readonly uploadPickers?: DriveUploadPickers;
 }
 
-function defaultConfirmDestructive(options: DriveConfirmOptions): Promise<boolean> {
-  return new Promise((resolve) => {
-    Alert.alert(
-      options.title,
-      options.message,
-      [
-        { text: 'Cancel', style: 'cancel', onPress: () => resolve(false) },
-        { text: options.confirmLabel, style: 'destructive', onPress: () => resolve(true) },
-      ],
-      { cancelable: true, onDismiss: () => resolve(false) },
-    );
-  });
+interface PendingDriveConfirm {
+  readonly title: string;
+  readonly message: string;
+  readonly confirmLabel: string;
+  readonly cancelLabel: string;
+  readonly tone: 'default' | 'danger';
+  readonly resolve: (accepted: boolean) => void;
 }
 
 type TransferRequest = { readonly operation: 'move' | 'copy'; readonly items: readonly DriveItem[] };
@@ -245,8 +240,8 @@ export function DriveScreen({
   routeFolderId = null,
   routeSelectItemId = null,
   jobPollIntervalMs,
-  confirmTrashImpact = confirmTrashImpactWarning,
-  confirmDestructive = defaultConfirmDestructive,
+  confirmTrashImpact,
+  confirmDestructive,
   shareLinkActions,
   transferManager: transferManagerProp,
   queueEngine: queueEngineProp,
@@ -330,11 +325,85 @@ export function DriveScreen({
   const [preview, setPreview] = useState<DrivePreviewRequest | null>(null);
   const [busy, setBusy] = useState(false);
   const [trashBusyId, setTrashBusyId] = useState<string | null>(null);
+  const [pendingConfirm, setPendingConfirm] = useState<PendingDriveConfirm | null>(null);
+  const pendingConfirmRef = useRef<PendingDriveConfirm | null>(null);
+  const hasActivePreviewModal = useHasActivePreviewModal();
+  const renderConfirmInPreview = preview !== null && hasActivePreviewModal;
   const [rowResetVersions, setRowResetVersions] = useState<Readonly<Record<string, number>>>({});
   const [settlingOfflineTrashIds, setSettlingOfflineTrashIds] = useState<ReadonlySet<string>>(
     () => new Set(),
   );
   const getLiveConnection = useLiveDriveConnection(apiClient, isOffline);
+
+  useEffect(() => {
+    pendingConfirmRef.current = pendingConfirm;
+  }, [pendingConfirm]);
+
+  useEffect(() => {
+    return () => {
+      pendingConfirmRef.current?.resolve(false);
+      pendingConfirmRef.current = null;
+    };
+  }, []);
+
+  const requestConfirmSheet = useCallback(
+    (options: {
+      readonly title: string;
+      readonly message: string;
+      readonly confirmLabel: string;
+      readonly cancelLabel?: string;
+      readonly tone?: 'default' | 'danger';
+    }): Promise<boolean> =>
+      new Promise<boolean>((resolve) => {
+        const next: PendingDriveConfirm = {
+          title: options.title,
+          message: options.message,
+          confirmLabel: options.confirmLabel,
+          cancelLabel: options.cancelLabel ?? 'Cancel',
+          tone: options.tone ?? 'danger',
+          resolve,
+        };
+        setPendingConfirm((prev) => {
+          prev?.resolve(false);
+          return next;
+        });
+      }),
+    [],
+  );
+
+  const settlePendingConfirm = useCallback((accepted: boolean) => {
+    setPendingConfirm((current) => {
+      current?.resolve(accepted);
+      return null;
+    });
+  }, []);
+
+  const runConfirmTrashImpact = useCallback(
+    (warning: TrashImpactWarning): Promise<boolean> =>
+      confirmTrashImpact
+        ? confirmTrashImpact(warning)
+        : requestConfirmSheet({
+            title: warning.title,
+            message: warning.message,
+            confirmLabel: warning.confirmLabel,
+            cancelLabel: warning.cancelLabel,
+            tone: 'danger',
+          }),
+    [confirmTrashImpact, requestConfirmSheet],
+  );
+
+  const runConfirmDestructive = useCallback(
+    (options: DriveConfirmOptions): Promise<boolean> =>
+      confirmDestructive
+        ? confirmDestructive(options)
+        : requestConfirmSheet({
+            title: options.title,
+            message: options.message,
+            confirmLabel: options.confirmLabel,
+            tone: 'danger',
+          }),
+    [confirmDestructive, requestConfirmSheet],
+  );
 
   const bumpRowResetVersions = useCallback((ids: readonly string[]) => {
     if (ids.length === 0) return;
@@ -522,6 +591,11 @@ export function DriveScreen({
       queryClient.invalidateQueries({ queryKey: shareLinksQueryKeys.all }),
     ]);
   }, [queryClient]);
+
+  const pullToRefresh = usePullToRefresh({
+    testID: 'drive-refresh-control',
+    onRefresh: refreshDrive,
+  });
 
   // When a queued offline Trash finishes replaying on the server (leaving the queue
   // with a new `lastDrainAt` or while online), keep those IDs hidden while Drive
@@ -746,7 +820,7 @@ export function DriveScreen({
         queryClient,
         queueEngine,
         toastIdPrefix: 'drive-trash',
-        confirmTrashImpact,
+        confirmTrashImpact: runConfirmTrashImpact,
         onTrackJob: jobs.track,
         onBusyChange: setBusy,
         onCommitted: (ids) => {
@@ -763,12 +837,12 @@ export function DriveScreen({
     [
       bumpRowResetVersions,
       clearSelection,
-      confirmTrashImpact,
       getLiveConnection,
       jobs.track,
       queryClient,
       queueEngine,
       releaseSettlingIds,
+      runConfirmTrashImpact,
       showError,
     ],
   );
@@ -1021,7 +1095,7 @@ export function DriveScreen({
   const deleteTrashItem = useCallback(
     async (item: DriveTrashItem) => {
       const name = item.original_path.split('/').filter(Boolean).at(-1) ?? item.original_path;
-      const ok = await confirmDestructive({
+      const ok = await runConfirmDestructive({
         title: `Delete “${name}” forever?`,
         message: 'This can’t be undone.',
         confirmLabel: 'Delete forever',
@@ -1030,11 +1104,11 @@ export function DriveScreen({
         await runTrashAction(item.id, (client) => deleteDriveTrashItem(client, item.id), `Deleted “${name}” forever`);
       }
     },
-    [confirmDestructive, runTrashAction],
+    [runConfirmDestructive, runTrashAction],
   );
 
   const emptyTrash = useCallback(async () => {
-    const ok = await confirmDestructive({
+    const ok = await runConfirmDestructive({
       title: 'Empty Trash?',
       message: 'Everything in Trash is deleted forever. This can’t be undone.',
       confirmLabel: 'Empty Trash',
@@ -1042,7 +1116,7 @@ export function DriveScreen({
     if (ok) {
       await runTrashAction(null, (client) => emptyDriveTrash(client), 'Trash emptied');
     }
-  }, [confirmDestructive, runTrashAction]);
+  }, [runConfirmDestructive, runTrashAction]);
 
   // --- Shell header ---------------------------------------------------------
   const handleToggleDrawer = useCallback(() => setDrawerOpen(!drawerOpen), [drawerOpen, setDrawerOpen]);
@@ -1206,6 +1280,34 @@ export function DriveScreen({
     canQueueOfflineTrash: canTrashOffline,
   });
 
+  const previewConfirmOverlay = useMemo(
+    () =>
+      renderConfirmInPreview ? (
+        <ConfirmSheet
+          visible={pendingConfirm !== null}
+          title={pendingConfirm?.title ?? ''}
+          message={pendingConfirm?.message ?? null}
+          confirmLabel={pendingConfirm?.confirmLabel ?? 'Confirm'}
+          cancelLabel={pendingConfirm?.cancelLabel ?? 'Cancel'}
+          tone={pendingConfirm?.tone ?? 'danger'}
+          useModal={false}
+          onConfirm={() => settlePendingConfirm(true)}
+          onCancel={() => settlePendingConfirm(false)}
+          onDismiss={() => settlePendingConfirm(false)}
+          testID="drive-confirm-sheet"
+        />
+      ) : null,
+    [pendingConfirm, renderConfirmInPreview, settlePendingConfirm],
+  );
+
+  const cancelPreviewConfirmOverlay = useCallback(() => {
+    if (!pendingConfirm) {
+      return false;
+    }
+    settlePendingConfirm(false);
+    return true;
+  }, [pendingConfirm, settlePendingConfirm]);
+
   const previewItemActions = useMemo<DrivePreviewItemActions>(
     () => ({
       onRename: (item) => {
@@ -1238,8 +1340,18 @@ export function DriveScreen({
       onTrash: (item) => moveToTrash([item]),
       sharingAvailable,
       canTrashOffline,
+      confirmOverlay: previewConfirmOverlay,
+      onCancelConfirmOverlay: cancelPreviewConfirmOverlay,
     }),
-    [canTrashOffline, moveToTrash, sharingAvailable, toggleAvailableOffline, toggleStar],
+    [
+      canTrashOffline,
+      cancelPreviewConfirmOverlay,
+      moveToTrash,
+      previewConfirmOverlay,
+      sharingAvailable,
+      toggleAvailableOffline,
+      toggleStar,
+    ],
   );
 
   const newMenuActions = useMemo<DriveSheetAction[]>(() => {
@@ -1307,6 +1419,7 @@ export function DriveScreen({
         isOffline={isOffline}
         busyId={trashBusyId}
         hasMore={Boolean(trashQuery.hasNextPage)}
+        refreshControl={pullToRefresh.refreshControl}
         onLoadMore={() => void trashQuery.fetchNextPage()}
         onRestore={restoreTrashItem}
         onDeleteForever={(item) => void deleteTrashItem(item)}
@@ -1342,7 +1455,8 @@ export function DriveScreen({
       errorMessage={activeError}
       emptyMessage={emptyMessage}
       hasMore={Boolean(infiniteQuery && 'hasNextPage' in infiniteQuery && infiniteQuery.hasNextPage)}
-      refreshing={false}
+      refreshing={pullToRefresh.refreshing}
+      refreshControl={pullToRefresh.refreshControl}
       markedIds={offlineMarks.markedIds}
       selectionMode={selectionMode}
       selectedIds={selectedIds}
@@ -1384,7 +1498,7 @@ export function DriveScreen({
           void infiniteQuery.fetchNextPage();
         }
       }}
-      onRefresh={() => void refreshDrive()}
+      onRefresh={() => void pullToRefresh.onRefresh()}
       onRetry={() => void activeQuery?.refetch()}
       onOpenItem={openItem}
       onLongPressItem={startSelection}
@@ -1607,6 +1721,20 @@ export function DriveScreen({
         onNavigate={(item) => setPreview((prev) => (prev ? { ...prev, item } : prev))}
       />
       <DriveShareProgressSheet state={fileShare.progressState} onCancel={fileShare.cancel} />
+      {!renderConfirmInPreview ? (
+        <ConfirmSheet
+          visible={pendingConfirm !== null}
+          title={pendingConfirm?.title ?? ''}
+          message={pendingConfirm?.message ?? null}
+          confirmLabel={pendingConfirm?.confirmLabel ?? 'Confirm'}
+          cancelLabel={pendingConfirm?.cancelLabel ?? 'Cancel'}
+          tone={pendingConfirm?.tone ?? 'danger'}
+          onConfirm={() => settlePendingConfirm(true)}
+          onCancel={() => settlePendingConfirm(false)}
+          onDismiss={() => settlePendingConfirm(false)}
+          testID="drive-confirm-sheet"
+        />
+      ) : null}
       {transferManager ? (
         <DriveTransfersHost
           manager={transferManager}

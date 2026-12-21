@@ -41,6 +41,14 @@ export interface DrivePreviewItemActions {
   readonly sharingAvailable?: boolean;
   /** Whether Trash can be queued while offline (when `queueEngine` is wired). */
   readonly canTrashOffline?: boolean;
+  /**
+   * Optional inline confirmation overlay (e.g. `ConfirmSheet` with `useModal={false}`)
+   * mounted inside `PreviewFrame`'s full-screen `<Modal>` so confirmations never
+   * conflict as sibling native `<Modal>`s on iOS.
+   */
+  readonly confirmOverlay?: React.ReactNode;
+  /** Called on Android Back when `confirmOverlay` should close instead of the preview. */
+  readonly onCancelConfirmOverlay?: () => boolean;
 }
 
 export interface DrivePreviewRenderProps {
@@ -80,6 +88,44 @@ interface Registration {
 let registrations: readonly Registration[] = [];
 let nextId = 1;
 const listeners = new Set<() => void>();
+
+let activePreviewModalCount = 0;
+const previewModalListeners = new Set<() => void>();
+
+function emitPreviewModalChange(): void {
+  for (const listener of [...previewModalListeners]) {
+    listener();
+  }
+}
+
+/** Tracks when a non-embedded full-screen `PreviewFrame` `<Modal>` is mounted. */
+export function registerActivePreviewModal(): () => void {
+  activePreviewModalCount += 1;
+  emitPreviewModalChange();
+  return () => {
+    activePreviewModalCount = Math.max(0, activePreviewModalCount - 1);
+    emitPreviewModalChange();
+  };
+}
+
+function subscribePreviewModal(listener: () => void): () => void {
+  previewModalListeners.add(listener);
+  return () => {
+    previewModalListeners.delete(listener);
+  };
+}
+
+function getHasActivePreviewModal(): boolean {
+  return activePreviewModalCount > 0;
+}
+
+export function useHasActivePreviewModal(): boolean {
+  return useSyncExternalStore(
+    subscribePreviewModal,
+    getHasActivePreviewModal,
+    getHasActivePreviewModal,
+  );
+}
 
 function emit(): void {
   for (const listener of listeners) {

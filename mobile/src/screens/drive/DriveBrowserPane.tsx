@@ -32,6 +32,8 @@ export interface DriveBrowserPaneProps {
   readonly emptyMessage: string;
   readonly hasMore: boolean;
   readonly refreshing: boolean;
+  /** Optional themed `RefreshControl` from `usePullToRefresh`. */
+  readonly refreshControl?: React.ReactElement;
   readonly markedIds: ReadonlySet<string>;
   readonly selectionMode: boolean;
   readonly selectedIds: ReadonlySet<string>;
@@ -83,6 +85,7 @@ export function DriveBrowserPane(props: DriveBrowserPaneProps) {
     emptyMessage,
     hasMore,
     refreshing,
+    refreshControl,
     markedIds,
     selectionMode,
     selectedIds,
@@ -279,7 +282,17 @@ export function DriveBrowserPane(props: DriveBrowserPaneProps) {
           onEndReached={hasMore ? onLoadMore : undefined}
           onEndReachedThreshold={0.5}
           onScrollToIndexFailed={() => undefined}
-          refreshControl={<RefreshControl refreshing={refreshing} onRefresh={onRefresh} />}
+          refreshControl={
+            refreshControl ?? (
+              <RefreshControl
+                refreshing={refreshing}
+                onRefresh={onRefresh}
+                tintColor={colors.accent}
+                colors={[colors.accent]}
+                progressBackgroundColor={colors.bgElevated}
+              />
+            )
+          }
           ListEmptyComponent={renderEmpty}
           ListFooterComponent={hasMore && items.length > 0 ? <ActivityIndicator style={{ margin: spacing.md }} color={colors.textMuted} /> : undefined}
           extraData={{

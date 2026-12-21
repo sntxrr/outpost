@@ -1,6 +1,6 @@
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react-native';
 import React from 'react';
-import { StyleSheet } from 'react-native';
+import { Alert, StyleSheet } from 'react-native';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 
 import type { DownloadJob, UploadJob } from '@/storage';
@@ -12,6 +12,7 @@ import { ThemeProvider } from '@/theme';
 
 import {
   DriveCollisionPromptSheet,
+  DriveOfflineConfirmHost,
   DriveOfflineConfirmSheet,
   DriveTransfersIndicator,
   DriveTransfersSheet,
@@ -21,6 +22,7 @@ import {
   DRIVE_TRANSFERS_INDICATOR_PROGRESS_KEY,
   availableOfflineHandlers,
   driveDownloadProgressKey,
+  registerBackgroundAvailableOffline,
 } from './drive-offline-handlers';
 import type { DriveTransferManager, DriveTransfersSnapshot } from './drive-transfer-manager';
 import { DriveTransfersHost } from './drive-transfers-extension';
@@ -246,7 +248,7 @@ describe('Drive Transfers UI and extensions', () => {
 
     expect(screen.getByText(/120 files/)).toBeTruthy();
     expect(screen.getByText(/1\.5 GB/)).toBeTruthy();
-    await fireEvent.press(screen.getByTestId('drive-offline-confirm-download'));
+    await fireEvent.press(screen.getByTestId('drive-offline-confirm-sheet-confirm'));
     expect(onConfirm).toHaveBeenCalledTimes(1);
 
     await view.rerender(
@@ -321,7 +323,7 @@ describe('Drive Transfers UI and extensions', () => {
       });
     });
 
-    await fireEvent.press(await screen.findByTestId('drive-offline-confirm-download'));
+    await fireEvent.press(await screen.findByTestId('drive-offline-confirm-sheet-confirm'));
     await waitFor(() => expect(resolved).toBe(true));
 
     await view.unmount();
@@ -759,5 +761,99 @@ describe('Drive Transfers UI and extensions', () => {
     expect(getMonotonicProgress(driveDownloadProgressKey('dl_folder_child'))).toBeUndefined();
     expect(getMonotonicProgress(DRIVE_TRANSFERS_INDICATOR_PROGRESS_KEY)).toBeUndefined();
     await view.unmount();
+  });
+
+  it('prompts for background large-folder Available Offline via ConfirmSheet (never Alert.alert) and fails closed headless', async () => {
+    const alertSpy = jest.spyOn(Alert, 'alert').mockImplementation(() => undefined);
+    const { manager } = createFakeTransferManager();
+    const unregister = registerBackgroundAvailableOffline(manager);
+    try {
+      const ext = getDriveExtensions();
+      // Without a mounted ConfirmSheet host, fails closed cleanly without calling Alert.alert.
+      const headlessResult = await ext.confirmAvailableOffline!({
+        item: { id: 'fld_big', kind: 'folder', name: 'Raw Footage', path: 'Raw Footage', size_bytes: 0 },
+      });
+      expect(headlessResult).toBe(false);
+      expect(alertSpy).not.toHaveBeenCalled();
+
+      // With DriveOfflineConfirmHost mounted, presents shared ConfirmSheet and resolves user's choice.
+      const view = await render(
+        <SafeAreaProvider initialMetrics={SAFE_AREA_METRICS}>
+          <ThemeProvider initialMode="light">
+            <DriveOfflineConfirmHost />
+          </ThemeProvider>
+        </SafeAreaProvider>,
+      );
+
+      let confirmed: boolean | null = null;
+      await act(async () => {
+        void ext
+          .confirmAvailableOffline!({
+            item: { id: 'fld_big', kind: 'folder', name: 'Raw Footage', path: 'Raw Footage', size_bytes: 0 },
+          })
+          .then((result) => {
+            confirmed = result;
+          });
+      });
+
+      expect(await screen.findByTestId('drive-offline-confirm-sheet')).toBeTruthy();
+      expect(alertSpy).not.toHaveBeenCalled();
+      await fireEvent.press(screen.getByTestId('drive-offline-confirm-sheet-confirm'));
+      await waitFor(() => expect(confirmed).toBe(true));
+
+      let cancelled: boolean | null = null;
+      await act(async () => {
+        void ext
+          .confirmAvailableOffline!({
+            item: { id: 'fld_big', kind: 'folder', name: 'Raw Footage', path: 'Raw Footage', size_bytes: 0 },
+          })
+          .then((result) => {
+            cancelled = result;
+          });
+      });
+      await fireEvent.press(await screen.findByTestId('drive-offline-confirm-sheet-cancel'));
+      await waitFor(() => expect(cancelled).toBe(false));
+      expect(alertSpy).not.toHaveBeenCalled();
+
+      await view.unmount();
+    } finally {
+      unregister();
+      alertSpy.mockRestore();
+    }
+  });
+
+  it('renders only a single ConfirmSheet when multiple DriveOfflineConfirmHost overlays are stacked', async () => {
+    const { manager } = createFakeTransferManager();
+    const unregister = registerBackgroundAvailableOffline(manager);
+    try {
+      const ext = getDriveExtensions();
+      const view = await render(
+        <SafeAreaProvider initialMetrics={SAFE_AREA_METRICS}>
+          <ThemeProvider initialMode="light">
+            <DriveOfflineConfirmHost />
+            <DriveOfflineConfirmHost />
+          </ThemeProvider>
+        </SafeAreaProvider>,
+      );
+
+      let result: boolean | null = null;
+      await act(async () => {
+        void ext
+          .confirmAvailableOffline!({
+            item: { id: 'fld_stacked', kind: 'folder', name: 'Stacked Archive', path: 'Stacked Archive', size_bytes: 0 },
+          })
+          .then((value) => {
+            result = value;
+          });
+      });
+
+      expect(await screen.findAllByTestId('drive-offline-confirm-sheet')).toHaveLength(1);
+      await fireEvent.press(screen.getByTestId('drive-offline-confirm-sheet-confirm'));
+      await waitFor(() => expect(result).toBe(true));
+
+      await view.unmount();
+    } finally {
+      unregister();
+    }
   });
 });

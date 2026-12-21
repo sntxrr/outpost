@@ -8,7 +8,7 @@ import {
   Wifi,
   X,
 } from 'lucide-react-native';
-import React, { useState, useSyncExternalStore } from 'react';
+import React, { useEffect, useId, useState, useSyncExternalStore } from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
 
 import {
@@ -17,7 +17,7 @@ import {
   type DownloadJob,
   type UploadJob,
 } from '@/storage';
-import { AnimatedProgressBar, SwipeDismissSheet, SwipeDismissSheetFlatList } from '@/surfaces';
+import { AnimatedProgressBar, ConfirmSheet, SwipeDismissSheet, SwipeDismissSheetFlatList } from '@/surfaces';
 import { chromeMetrics, useTheme } from '@/theme';
 
 import {
@@ -25,6 +25,10 @@ import {
   describeOfflineConfirmRequest,
   driveDownloadProgressKey,
   driveUploadProgressKey,
+  getPendingOfflineConfirmSnapshot,
+  registerOfflineConfirmHost,
+  settlePendingOfflineConfirm,
+  subscribePendingOfflineConfirm,
   type DriveOfflineConfirmRequest,
 } from './drive-offline-handlers';
 import { formatDriveSize, pluralize } from './drive-logic';
@@ -719,60 +723,45 @@ export function DriveOfflineConfirmSheet({
   onConfirm,
   onCancel,
 }: DriveOfflineConfirmSheetProps) {
-  const { theme } = useTheme();
-  const { colors, radii, spacing, typography } = theme;
-
   const copy = request ? describeOfflineConfirmRequest(request) : null;
-  const title = copy?.title ?? '';
-  const body = copy?.body ?? '';
 
   return (
-    <SwipeDismissSheet
+    <ConfirmSheet
       visible={request !== null}
+      title={copy?.title ?? ''}
+      message={copy?.body ?? null}
+      confirmLabel={copy?.confirmLabel ?? 'Download'}
+      cancelLabel="Cancel"
+      tone="default"
+      onConfirm={onConfirm}
+      onCancel={onCancel}
       onDismiss={onCancel}
-      testID="drive-offline-confirm-sheet"
       tabletMaxWidth={420}
-    >
-      <View style={{ padding: spacing.lg, gap: spacing.md }}>
-        <Text style={[typography.heading, { color: colors.textPrimary }]}>{title}</Text>
-        <Text style={[typography.secondary, { color: colors.textSecondary }]}>{body}</Text>
-        <View style={styles.modalButtons}>
-          <Pressable
-            testID="drive-offline-confirm-cancel"
-            onPress={onCancel}
-            accessibilityRole="button"
-            accessibilityLabel="Cancel"
-            style={({ pressed }) => [
-              styles.secondaryButton,
-              {
-                borderRadius: radii.sm,
-                borderColor: colors.borderStrong,
-                backgroundColor: pressed ? colors.bgHover : 'transparent',
-              },
-            ]}
-          >
-            <Text style={[typography.bodyMedium, { color: colors.textPrimary }]}>Cancel</Text>
-          </Pressable>
-          <Pressable
-            testID="drive-offline-confirm-download"
-            onPress={onConfirm}
-            accessibilityRole="button"
-            accessibilityLabel="Download"
-            style={({ pressed }) => [
-              styles.primaryButton,
-              {
-                borderRadius: radii.sm,
-                backgroundColor: pressed ? colors.accentHover : colors.accent,
-              },
-            ]}
-          >
-            <Text style={[typography.bodySemibold, { color: colors.accentFg }]}>
-              {copy?.confirmLabel ?? 'Download'}
-            </Text>
-          </Pressable>
-        </View>
-      </View>
-    </SwipeDismissSheet>
+      testID="drive-offline-confirm-sheet"
+    />
+  );
+}
+
+/**
+ * Mounts a `ConfirmSheet` host for background large-folder Available Offline prompts
+ * triggered outside the Drive tab (e.g. from `DriveOverlayPreview`). Only the single
+ * topmost mounted host renders the sheet so stacked overlays never mount duplicate modals.
+ */
+export function DriveOfflineConfirmHost() {
+  const hostId = useId();
+  useEffect(() => registerOfflineConfirmHost(hostId), [hostId]);
+  const snapshot = useSyncExternalStore(
+    subscribePendingOfflineConfirm,
+    getPendingOfflineConfirmSnapshot,
+    getPendingOfflineConfirmSnapshot,
+  );
+  const isActiveHost = snapshot.activeHostId === hostId;
+  return (
+    <DriveOfflineConfirmSheet
+      request={isActiveHost ? snapshot.request : null}
+      onConfirm={() => settlePendingOfflineConfirm(true)}
+      onCancel={() => settlePendingOfflineConfirm(false)}
+    />
   );
 }
 
@@ -909,10 +898,6 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: 5,
-  },
-  modalButtons: {
-    flexDirection: 'row',
-    gap: 10,
   },
   primaryButton: {
     flex: 1,

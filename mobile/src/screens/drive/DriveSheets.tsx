@@ -1,4 +1,5 @@
 import type { OutpostApiClient } from '@outpost/api-client';
+import { useQueryClient } from '@tanstack/react-query';
 import {
   ArrowDown,
   ArrowUp,
@@ -7,6 +8,7 @@ import {
   ChevronRight,
   Folder,
   FolderOpen,
+  FolderPlus,
   HardDrive,
   LayoutGrid,
   List,
@@ -14,7 +16,7 @@ import {
 import React, { useEffect, useRef, useState } from 'react';
 import { ActivityIndicator, Pressable, StyleSheet, Switch, Text, TextInput, View } from 'react-native';
 
-import { useOptionalMobileRuntime } from '@/core';
+import { useOptionalCoreRuntime, useOptionalMobileRuntime } from '@/core';
 import type { CacheStore } from '@/storage';
 import {
   ActionSheet,
@@ -27,6 +29,7 @@ import { chromeMetrics, useTheme } from '@/theme';
 
 import {
   DRIVE_SORT_LABELS,
+  NEEDS_CONNECTION,
   validateDriveName,
   type DriveBreadcrumb,
   type DriveItem,
@@ -39,7 +42,12 @@ import {
   loadRememberedDriveFolder,
   setRememberedDriveFolder,
 } from './drive-picker-memory';
-import { useDriveFolderChildrenQuery } from './drive-queries';
+import {
+  createDriveFolder,
+  driveErrorMessage,
+  invalidateDriveQueries,
+  useDriveFolderChildrenQuery,
+} from './drive-queries';
 
 // --- Action list sheet -------------------------------------------------------
 
@@ -441,12 +449,22 @@ function DriveFolderPickerBody({
 }: DriveFolderPickerSheetProps) {
   const { theme } = useTheme();
   const { colors, radii, spacing, typography } = theme;
+  const coreRuntime = useOptionalCoreRuntime();
   const mobileRuntime = useOptionalMobileRuntime();
+  const queryClient = useQueryClient();
   const cacheStore = cacheStoreProp !== undefined ? cacheStoreProp : (mobileRuntime?.storage?.cache ?? null);
+  const isOffline = coreRuntime?.reachability.status === 'offline';
+  const canCreateFolder = !isOffline && apiClient !== null;
   const shouldRemember = rememberLastDestination || Boolean(memoryKey);
   const resolvedMemoryKey = memoryKey ?? 'default';
 
+  const mountedRef = useRef(true);
   const userNavigatedRef = useRef(false);
+  const [newFolderOpen, setNewFolderOpen] = useState(false);
+  const [newFolderName, setNewFolderName] = useState('');
+  const [newFolderTouched, setNewFolderTouched] = useState(false);
+  const [newFolderError, setNewFolderError] = useState<string | null>(null);
+  const [creatingFolder, setCreatingFolder] = useState(false);
   const [trail, setTrail] = useState<readonly { id: string; name: string }[]>(() => {
     if (initialFolderId !== undefined) {
       return initialFolderId ? [{ id: initialFolderId, name: 'Current folder' }] : [];
@@ -459,6 +477,13 @@ function DriveFolderPickerBody({
     }
     return [];
   });
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     if (!shouldRemember || initialFolderId !== undefined) {
@@ -480,6 +505,48 @@ function DriveFolderPickerBody({
   const excluded = new Set(excludeIds);
   const folders = (children.data ?? []).filter((folder) => !excluded.has(folder.id));
 
+  const closeNewFolderForm = () => {
+    setNewFolderOpen(false);
+    setNewFolderName('');
+    setNewFolderTouched(false);
+    setNewFolderError(null);
+  };
+
+  const newFolderValidation = validateDriveName(newFolderName);
+  const shownNewFolderError = newFolderError ?? (newFolderTouched ? newFolderValidation : null);
+
+  const handleCreateFolder = async () => {
+    setNewFolderTouched(true);
+    if (newFolderValidation || creatingFolder) {
+      return;
+    }
+    if (isOffline || !apiClient) {
+      setNewFolderError(`${NEEDS_CONNECTION}. Try again when you’re back online.`);
+      return;
+    }
+    setCreatingFolder(true);
+    setNewFolderError(null);
+    try {
+      const created = await createDriveFolder(apiClient, newFolderName.trim(), current?.id ?? null);
+      void invalidateDriveQueries(queryClient);
+      if (!mountedRef.current) {
+        return;
+      }
+      userNavigatedRef.current = true;
+      setTrail((prev) => [...prev, { id: created.id, name: created.name }]);
+      closeNewFolderForm();
+    } catch (error) {
+      if (!mountedRef.current) {
+        return;
+      }
+      setNewFolderError(driveErrorMessage(error, 'Could not create the folder.'));
+    } finally {
+      if (mountedRef.current) {
+        setCreatingFolder(false);
+      }
+    }
+  };
+
   const handleConfirm = () => {
     const folderId = current?.id ?? null;
     if (shouldRemember) {
@@ -491,19 +558,29 @@ function DriveFolderPickerBody({
     onConfirm(folderId);
   };
 
+  const newFolderDisabled = !canCreateFolder || busy || creatingFolder;
+
   return (
     <View style={styles.pickerRoot}>
       <View style={[styles.pickerHeader, { paddingHorizontal: spacing.md, borderBottomColor: colors.borderHairline }]}>
         {current ? (
           <Pressable
             testID={`${testID}-up`}
+            disabled={creatingFolder}
             onPress={() => {
+              if (creatingFolder) return;
               userNavigatedRef.current = true;
+              closeNewFolderForm();
               setTrail((prev) => prev.slice(0, -1));
             }}
             accessibilityRole="button"
             accessibilityLabel="Up one folder"
-            style={({ pressed }) => [styles.iconButton, { borderRadius: radii.sm }, pressed && { backgroundColor: colors.bgHover }]}
+            accessibilityState={{ disabled: creatingFolder }}
+            style={({ pressed }) => [
+              styles.iconButton,
+              { borderRadius: radii.sm, opacity: creatingFolder ? 0.45 : 1 },
+              pressed && !creatingFolder && { backgroundColor: colors.bgHover },
+            ]}
           >
             <ChevronLeft size={20} color={colors.accentText} />
           </Pressable>
@@ -514,7 +591,136 @@ function DriveFolderPickerBody({
             {current?.name ?? 'All files'}
           </Text>
         </View>
+        <Pressable
+          testID={`${testID}-new-folder-button`}
+          disabled={newFolderDisabled}
+          onPress={() => {
+            if (newFolderOpen) {
+              closeNewFolderForm();
+            } else {
+              setNewFolderName('');
+              setNewFolderTouched(false);
+              setNewFolderError(null);
+              setNewFolderOpen(true);
+            }
+          }}
+          accessibilityRole="button"
+          accessibilityLabel={newFolderDisabled && !canCreateFolder ? `New folder (${NEEDS_CONNECTION})` : 'New folder'}
+          accessibilityState={{ disabled: newFolderDisabled, expanded: newFolderOpen }}
+          style={({ pressed }) => [
+            styles.newFolderTrigger,
+            {
+              borderRadius: radii.sm,
+              borderColor: newFolderOpen ? colors.selectionBorder : colors.borderHairline,
+              backgroundColor: newFolderOpen
+                ? colors.selectionBg
+                : pressed && !newFolderDisabled
+                  ? colors.bgHover
+                  : 'transparent',
+              opacity: newFolderDisabled ? 0.45 : 1,
+            },
+          ]}
+        >
+          <FolderPlus size={16} color={newFolderDisabled ? colors.textMuted : colors.accentText} />
+          <Text style={[typography.caption, { color: newFolderDisabled ? colors.textMuted : colors.accentText, fontWeight: '600' }]}>
+            New folder
+          </Text>
+        </Pressable>
       </View>
+
+      {newFolderOpen ? (
+        <View
+          testID={`${testID}-new-folder-form`}
+          style={[
+            styles.newFolderForm,
+            {
+              paddingHorizontal: spacing.md,
+              paddingVertical: spacing.sm,
+              borderBottomColor: colors.borderHairline,
+              backgroundColor: colors.bgSubtle,
+              gap: spacing.xs,
+            },
+          ]}
+        >
+          <TextInput
+            testID={`${testID}-new-folder-input`}
+            value={newFolderName}
+            onChangeText={(text) => {
+              setNewFolderName(text);
+              setNewFolderTouched(true);
+              setNewFolderError(null);
+            }}
+            placeholder="Folder name"
+            placeholderTextColor={colors.textMuted}
+            autoFocus
+            editable={!creatingFolder}
+            autoCapitalize="none"
+            autoCorrect={false}
+            returnKeyType="done"
+            onSubmitEditing={() => void handleCreateFolder()}
+            accessibilityLabel="New folder name"
+            style={[
+              typography.body,
+              styles.input,
+              {
+                color: colors.textPrimary,
+                borderColor: shownNewFolderError ? colors.statusErr : colors.borderStrong,
+                borderRadius: radii.sm,
+                backgroundColor: colors.bgCanvas,
+              },
+            ]}
+          />
+          {shownNewFolderError ? (
+            <Text
+              testID={`${testID}-new-folder-error`}
+              accessibilityRole="alert"
+              style={[typography.caption, { color: colors.statusErr }]}
+            >
+              {shownNewFolderError}
+            </Text>
+          ) : null}
+          <View style={styles.newFolderActions}>
+            <Pressable
+              testID={`${testID}-new-folder-cancel`}
+              disabled={creatingFolder}
+              onPress={closeNewFolderForm}
+              accessibilityRole="button"
+              accessibilityLabel="Cancel new folder"
+              style={({ pressed }) => [
+                styles.inlineSecondaryButton,
+                {
+                  borderRadius: radii.sm,
+                  borderColor: colors.borderStrong,
+                  backgroundColor: pressed && !creatingFolder ? colors.bgHover : colors.bgCanvas,
+                  opacity: creatingFolder ? 0.5 : 1,
+                },
+              ]}
+            >
+              <Text style={[typography.caption, { color: colors.textPrimary, fontWeight: '600' }]}>Cancel</Text>
+            </Pressable>
+            <Pressable
+              testID={`${testID}-new-folder-submit`}
+              disabled={creatingFolder}
+              onPress={() => void handleCreateFolder()}
+              accessibilityRole="button"
+              accessibilityLabel="Create folder"
+              accessibilityState={{ disabled: creatingFolder, busy: creatingFolder }}
+              style={({ pressed }) => [
+                styles.inlinePrimaryButton,
+                {
+                  borderRadius: radii.sm,
+                  backgroundColor: pressed ? colors.accentHover : colors.accent,
+                  opacity: creatingFolder ? 0.6 : 1,
+                },
+              ]}
+            >
+              {creatingFolder ? <ActivityIndicator size="small" color={colors.accentFg} /> : null}
+              <Text style={[typography.caption, { color: colors.accentFg, fontWeight: '600' }]}>Create</Text>
+            </Pressable>
+          </View>
+        </View>
+      ) : null}
+
       <SwipeDismissSheetFlatList<DriveItem>
         data={folders}
         keyExtractor={(folder) => folder.id}
@@ -532,13 +738,21 @@ function DriveFolderPickerBody({
         renderItem={({ item: folder }) => (
           <Pressable
             testID={`${testID}-folder-${folder.id}`}
+            disabled={creatingFolder}
             onPress={() => {
+              if (creatingFolder) return;
               userNavigatedRef.current = true;
+              closeNewFolderForm();
               setTrail((prev) => [...prev, { id: folder.id, name: folder.name }]);
             }}
             accessibilityRole="button"
             accessibilityLabel={`Open ${folder.name}`}
-            style={({ pressed }) => [styles.actionRow, { paddingHorizontal: spacing.lg }, pressed && { backgroundColor: colors.bgHover }]}
+            accessibilityState={{ disabled: creatingFolder }}
+            style={({ pressed }) => [
+              styles.actionRow,
+              { paddingHorizontal: spacing.lg, opacity: creatingFolder ? 0.5 : 1 },
+              pressed && !creatingFolder && { backgroundColor: colors.bgHover },
+            ]}
           >
             <Folder size={18} color={colors.accentText} />
             <Text numberOfLines={1} style={[typography.body, styles.flex, { color: colors.textPrimary }]}>
@@ -557,12 +771,12 @@ function DriveFolderPickerBody({
         <Pressable
           testID={`${testID}-confirm`}
           onPress={handleConfirm}
-          disabled={busy}
+          disabled={busy || creatingFolder}
           accessibilityRole="button"
           accessibilityLabel={`${confirmLabel} to ${current?.name ?? 'All files'}`}
           style={({ pressed }) => [
             styles.primaryButton,
-            { borderRadius: radii.sm, backgroundColor: pressed ? colors.accentHover : colors.accent, opacity: busy ? 0.6 : 1 },
+            { borderRadius: radii.sm, backgroundColor: pressed ? colors.accentHover : colors.accent, opacity: busy || creatingFolder ? 0.6 : 1 },
           ]}
         >
           {busy ? <ActivityIndicator color={colors.accentFg} /> : null}
@@ -641,5 +855,37 @@ const styles = StyleSheet.create({
     height: chromeMetrics.touchTargetMin,
     alignItems: 'center',
     justifyContent: 'center',
+  },
+  newFolderTrigger: {
+    minHeight: 36,
+    paddingHorizontal: 10,
+    borderWidth: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  newFolderForm: {
+    borderBottomWidth: 1,
+  },
+  newFolderActions: {
+    flexDirection: 'row',
+    justifyContent: 'flex-end',
+    alignItems: 'center',
+    gap: 8,
+  },
+  inlineSecondaryButton: {
+    minHeight: 36,
+    paddingHorizontal: 12,
+    borderWidth: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  inlinePrimaryButton: {
+    minHeight: 36,
+    paddingHorizontal: 14,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
   },
 });

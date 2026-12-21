@@ -3,6 +3,7 @@ export { DriveFilePickerSheet, type DriveFilePickerSheetProps } from './DriveFil
 export { DriveFolderPickerSheet, type DriveFolderPickerSheetProps } from './DriveSheets';
 export {
   DriveCollisionPromptSheet,
+  DriveOfflineConfirmHost,
   DriveOfflineConfirmSheet,
   DriveTransfersIndicator,
   DriveTransfersSheet,
