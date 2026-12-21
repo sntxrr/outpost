@@ -791,26 +791,19 @@ func (q *Queries) TouchMobilePushDeviceLastSeenByFamily(ctx context.Context, arg
 
 const touchMobilePushDeviceLastSweepPush = `-- name: TouchMobilePushDeviceLastSweepPush :exec
 UPDATE mobile_push_devices
-SET last_push_at = ?1,
-    last_sweep_push_at = ?2
-WHERE workspace_id = ?3
-  AND id = ?4
+SET last_sweep_push_at = ?1
+WHERE workspace_id = ?2
+  AND id = ?3
 `
 
 type TouchMobilePushDeviceLastSweepPushParams struct {
-	LastPushAt      sql.NullString `json:"last_push_at"`
 	LastSweepPushAt sql.NullString `json:"last_sweep_push_at"`
 	WorkspaceID     string         `json:"workspace_id"`
 	ID              string         `json:"id"`
 }
 
 func (q *Queries) TouchMobilePushDeviceLastSweepPush(ctx context.Context, arg TouchMobilePushDeviceLastSweepPushParams) error {
-	_, err := q.db.ExecContext(ctx, touchMobilePushDeviceLastSweepPush,
-		arg.LastPushAt,
-		arg.LastSweepPushAt,
-		arg.WorkspaceID,
-		arg.ID,
-	)
+	_, err := q.db.ExecContext(ctx, touchMobilePushDeviceLastSweepPush, arg.LastSweepPushAt, arg.WorkspaceID, arg.ID)
 	return err
 }
 

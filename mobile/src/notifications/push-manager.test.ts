@@ -2,6 +2,7 @@ import type { OutpostApiClient } from '@outpost/api-client';
 
 import {
   createMemoryOutpostPushBridge,
+  OutpostPushUnavailableError,
   type PushTokenInfo,
   type SweepDeliveredResult,
 } from '../../modules/outpost-push/src';
@@ -10,12 +11,32 @@ import type {
   WaitingReminderNotificationsAdapter,
 } from '../queue/waiting-reminder';
 import type { MeCapabilities } from '../settings/me-capabilities';
+import type { DurableStore } from '../storage/durable-db';
+import type { SyncClock } from '../sync/types';
 import {
+  createDurablePushManagerPersistence,
   createPushManager,
+  EXPLICIT_REMOVE_WINDOW_MS,
+  PUSH_MANAGER_PERSISTENCE_KEY,
   type PersistedPushManagerRecord,
   type PushManagerPersistence,
   type PushManagerState,
 } from './push-manager';
+
+function createFakeClock(initialIso = '2026-12-20T10:00:00Z'): SyncClock & {
+  advanceMs(deltaMs: number): void;
+} {
+  let currentMs = Date.parse(initialIso);
+  return {
+    now: () => currentMs,
+    nowIso: () => new Date(currentMs).toISOString(),
+    setTimeout: (fn, delayMs) => setTimeout(fn, delayMs),
+    clearTimeout: (handle) => clearTimeout(handle),
+    advanceMs(deltaMs: number) {
+      currentMs += deltaMs;
+    },
+  };
+}
 
 type PermissionAdapter = Pick<
   WaitingReminderNotificationsAdapter,
@@ -515,6 +536,7 @@ describe('mobile push-manager (#1182)', () => {
       })),
     } as unknown as OutpostApiClient;
 
+    const fakeClock = createFakeClock('2026-12-20T12:00:00Z');
     const manager = createPushManager({
       getApiClient: () => apiClient,
       pushBridge,
@@ -523,6 +545,7 @@ describe('mobile push-manager (#1182)', () => {
       getAppId: () => 'com.tumbleweedlabs.outpost',
       getDeviceLabel: () => 'Maya iPhone',
       getTimeZone: () => 'UTC',
+      clock: fakeClock,
     });
 
     // 1. needs_reregister triggers automatic re-registration.
@@ -537,7 +560,8 @@ describe('mobile push-manager (#1182)', () => {
     expect(postMock).toHaveBeenCalledTimes(2);
     expect(manager.getSnapshot().deviceId).toBe('mpd_rereg_2');
 
-    // 3. Missing device row (90-day prune) triggers automatic re-registration.
+    // 3. Missing device row after 90-day inactivity prune triggers automatic re-registration.
+    fakeClock.advanceMs(90 * 24 * 60 * 60 * 1_000);
     phase = 'pruned_missing';
     await manager.onForegroundResume();
     expect(postMock).toHaveBeenCalledTimes(3);
@@ -723,17 +747,28 @@ describe('mobile push-manager (#1182)', () => {
       }),
     } as unknown as OutpostApiClient;
 
+    let persisted: PersistedPushManagerRecord | null = {
+      postSignInPermissionPrompted: true,
+    };
+    const persistence: PushManagerPersistence = {
+      read: jest.fn(async () => persisted),
+      write: jest.fn(async (record) => {
+        persisted = record;
+      }),
+    };
+
     const manager = createPushManager({
       getApiClient: () => apiClient,
       pushBridge,
       permissionsAdapter: perms.adapter,
+      persistence,
       getCapabilities: () => makeCapabilities({ mobilePush: true }),
       getAppId: () => 'com.tumbleweedlabs.outpost',
       getDeviceLabel: () => 'Maya iPhone',
       getTimeZone: () => 'UTC',
     });
 
-    // Launch with undetermined OS permission -> does NOT prompt or register.
+    // Launch with undetermined OS permission after one-time prompt already ran -> does NOT prompt or register.
     await manager.start();
     expect(perms.requestPermissionsAsync).not.toHaveBeenCalled();
     expect(manager.getSnapshot().registrationState).toBe('unregistered');
@@ -1312,5 +1347,643 @@ describe('mobile push-manager (#1182)', () => {
     expect(manager.getSnapshot().busy).toBe(false);
 
     manager.dispose();
+  });
+
+  describe('one-time post-sign-in OS permission prompt (Spec #1)', () => {
+    it('prompts once when features.mobile_push === true and OS permission is undetermined, persists the flag, and registers immediately if granted', async () => {
+      const persistedRef: { current: PersistedPushManagerRecord | null } = { current: null };
+      const persistence: PushManagerPersistence = {
+        read: jest.fn(async () => persistedRef.current),
+        write: jest.fn(async (record) => {
+          persistedRef.current = record;
+        }),
+      };
+
+      const pushBridge = createMemoryOutpostPushBridge({ initialTokenInfo: IOS_TOKEN });
+      const perms = makePermissionsAdapter({
+        granted: false,
+        status: 'undetermined',
+        canAskAgain: true,
+      });
+      perms.requestPermissionsAsync.mockImplementation(async () => {
+        const granted = { granted: true, status: 'granted', canAskAgain: false };
+        perms.setCurrent(granted);
+        return granted;
+      });
+
+      const postMock = jest.fn(async () => ({
+        response: { ok: true, status: 201 },
+        data: {
+          challenge_pending: false,
+          relay_instance_id_hash: 'aa'.repeat(32),
+          device: {
+            id: 'mpd_prompt_grant_1',
+            platform: 'ios',
+            app_id: 'com.tumbleweedlabs.outpost',
+            device_label: 'Maya iPhone',
+            enabled: true,
+            os_notifications_enabled: true,
+            registration_state: 'active',
+            timezone: 'UTC',
+            created_at: '2026-12-20T12:00:00Z',
+            current: true,
+          },
+        },
+      }));
+
+      const apiClient = {
+        GET: jest.fn(async () => ({
+          response: { ok: true, status: 200 },
+          data: {
+            items: [],
+            mobile_push_enabled: true,
+            mobile_push_revoked: false,
+            web_push_enabled: false,
+          },
+        })),
+        POST: postMock,
+        PATCH: jest.fn(),
+      } as unknown as OutpostApiClient;
+
+      const manager = createPushManager({
+        getApiClient: () => apiClient,
+        pushBridge,
+        permissionsAdapter: perms.adapter,
+        persistence,
+        getCapabilities: () => makeCapabilities({ mobilePush: true }),
+        getAppId: () => 'com.tumbleweedlabs.outpost',
+        getDeviceLabel: () => 'Maya iPhone',
+        getTimeZone: () => 'UTC',
+      });
+
+      await manager.start();
+
+      expect(perms.requestPermissionsAsync).toHaveBeenCalledTimes(1);
+      expect(persistedRef.current?.postSignInPermissionPrompted).toBe(true);
+      expect(postMock).toHaveBeenCalledTimes(1);
+      expect(manager.getSnapshot()).toMatchObject({
+        osPermission: 'granted',
+        osNotificationsEnabled: true,
+        registrationState: 'active',
+        deviceId: 'mpd_prompt_grant_1',
+        remotePushCoverage: 'active',
+        remotePushActive: true,
+      });
+
+      manager.dispose();
+    });
+
+    it('persists the prompted flag and does NOT re-prompt on subsequent check-ins or cold restarts if denied', async () => {
+      const persistedRef: { current: PersistedPushManagerRecord | null } = { current: null };
+      const persistence: PushManagerPersistence = {
+        read: jest.fn(async () => persistedRef.current),
+        write: jest.fn(async (record) => {
+          persistedRef.current = record;
+        }),
+      };
+
+      const pushBridge = createMemoryOutpostPushBridge({ initialTokenInfo: IOS_TOKEN });
+      const perms = makePermissionsAdapter({
+        granted: false,
+        status: 'undetermined',
+        canAskAgain: true,
+      });
+      perms.requestPermissionsAsync.mockImplementation(async () => {
+        // Simulate user dismissing/denying (even if OS still reports undetermined on Android < 13 or after dismissal)
+        const denied = { granted: false, status: 'undetermined', canAskAgain: true };
+        perms.setCurrent(denied);
+        return denied;
+      });
+
+      const postMock = jest.fn();
+      const apiClient = {
+        GET: jest.fn(async () => ({
+          response: { ok: true, status: 200 },
+          data: {
+            items: [],
+            mobile_push_enabled: true,
+            mobile_push_revoked: false,
+            web_push_enabled: false,
+          },
+        })),
+        POST: postMock,
+        PATCH: jest.fn(),
+      } as unknown as OutpostApiClient;
+
+      const manager1 = createPushManager({
+        getApiClient: () => apiClient,
+        pushBridge,
+        permissionsAdapter: perms.adapter,
+        persistence,
+        getCapabilities: () => makeCapabilities({ mobilePush: true }),
+        getAppId: () => 'com.tumbleweedlabs.outpost',
+        getDeviceLabel: () => 'Maya iPhone',
+        getTimeZone: () => 'UTC',
+      });
+
+      await manager1.start();
+      expect(perms.requestPermissionsAsync).toHaveBeenCalledTimes(1);
+      expect(persistedRef.current?.postSignInPermissionPrompted).toBe(true);
+      expect(postMock).not.toHaveBeenCalled();
+
+      // Subsequent foreground & reconnect check-ins must never re-prompt.
+      await manager1.onForegroundResume();
+      await manager1.onReconnect();
+      expect(perms.requestPermissionsAsync).toHaveBeenCalledTimes(1);
+      manager1.dispose();
+
+      // Cold restart reading durable.db persistence must also NOT re-prompt.
+      const manager2 = createPushManager({
+        getApiClient: () => apiClient,
+        pushBridge,
+        permissionsAdapter: perms.adapter,
+        persistence,
+        getCapabilities: () => makeCapabilities({ mobilePush: true }),
+        getAppId: () => 'com.tumbleweedlabs.outpost',
+        getDeviceLabel: () => 'Maya iPhone',
+        getTimeZone: () => 'UTC',
+      });
+
+      await manager2.start();
+      expect(perms.requestPermissionsAsync).toHaveBeenCalledTimes(1);
+      expect(postMock).not.toHaveBeenCalled();
+      manager2.dispose();
+    });
+
+    it('does NOT prompt when features.mobile_push === false or server lacks mobile_push capability', async () => {
+      const pushBridge = createMemoryOutpostPushBridge({ initialTokenInfo: IOS_TOKEN });
+      const perms = makePermissionsAdapter({
+        granted: false,
+        status: 'undetermined',
+        canAskAgain: true,
+      });
+
+      const apiClient = {
+        GET: jest.fn(async () => ({
+          response: { ok: true, status: 200 },
+          data: {
+            items: [],
+            mobile_push_enabled: false,
+            mobile_push_revoked: false,
+            web_push_enabled: false,
+          },
+        })),
+        POST: jest.fn(),
+        PATCH: jest.fn(),
+      } as unknown as OutpostApiClient;
+
+      // Case 1: features.mobile_push === false
+      const disabledManager = createPushManager({
+        getApiClient: () => apiClient,
+        pushBridge,
+        permissionsAdapter: perms.adapter,
+        getCapabilities: () => makeCapabilities({ mobilePush: false }),
+        getAppId: () => 'com.tumbleweedlabs.outpost',
+        getDeviceLabel: () => 'Maya iPhone',
+        getTimeZone: () => 'UTC',
+      });
+      await disabledManager.start();
+      expect(perms.requestPermissionsAsync).not.toHaveBeenCalled();
+      disabledManager.dispose();
+
+      // Case 2: server lacks mobile_push capability
+      const oldServerManager = createPushManager({
+        getApiClient: () => apiClient,
+        pushBridge,
+        permissionsAdapter: perms.adapter,
+        getCapabilities: () => makeCapabilities({ capabilities: ['mobile_oauth'] }),
+        getAppId: () => 'com.tumbleweedlabs.outpost',
+        getDeviceLabel: () => 'Maya iPhone',
+        getTimeZone: () => 'UTC',
+      });
+      await oldServerManager.start();
+      expect(perms.requestPermissionsAsync).not.toHaveBeenCalled();
+      oldServerManager.dispose();
+    });
+  });
+
+  describe('local reminder fallback when native push cannot register (Spec #2)', () => {
+    it('resolves remotePushCoverage to inactive when OSS Android build returns null FCM token', async () => {
+      const pushBridge = createMemoryOutpostPushBridge({
+        available: true,
+        initialTokenInfo: null,
+      });
+      const perms = makePermissionsAdapter({ granted: true, status: 'granted' });
+      const postMock = jest.fn();
+
+      const apiClient = {
+        GET: jest.fn(async () => ({
+          response: { ok: true, status: 200 },
+          data: {
+            items: [],
+            mobile_push_enabled: true,
+            mobile_push_revoked: false,
+            web_push_enabled: false,
+          },
+        })),
+        POST: postMock,
+        PATCH: jest.fn(),
+      } as unknown as OutpostApiClient;
+
+      const manager = createPushManager({
+        getApiClient: () => apiClient,
+        pushBridge,
+        permissionsAdapter: perms.adapter,
+        getCapabilities: () => makeCapabilities({ mobilePush: true }),
+        getAppId: () => 'com.tumbleweedlabs.outpost',
+        getDeviceLabel: () => 'OSS Pixel',
+        getTimeZone: () => 'UTC',
+      });
+
+      // Before first check-in completes, coverage stays 'unknown'.
+      expect(manager.getSnapshot().remotePushCoverage).toBe('unknown');
+
+      await manager.start();
+
+      expect(postMock).not.toHaveBeenCalled();
+      expect(manager.getSnapshot()).toMatchObject({
+        initialized: true,
+        instancePushStatus: 'enabled',
+        registrationState: 'unregistered',
+        remotePushCoverage: 'inactive',
+        remotePushActive: false,
+      });
+
+      manager.dispose();
+    });
+
+    it('resolves remotePushCoverage to inactive when native bridge is unavailable, throws OutpostPushUnavailableError, or server returns 410 device_unregistered', async () => {
+      const perms = makePermissionsAdapter({ granted: true, status: 'granted' });
+      const baseDevicesGet = jest.fn(async () => ({
+        response: { ok: true, status: 200 },
+        data: {
+          items: [],
+          mobile_push_enabled: true,
+          mobile_push_revoked: false,
+          web_push_enabled: false,
+        },
+      }));
+
+      // 1. Native bridge unavailable (isAvailable() === false)
+      const unavailableBridge = createMemoryOutpostPushBridge({ available: false });
+      const mgr1 = createPushManager({
+        getApiClient: () =>
+          ({ GET: baseDevicesGet, POST: jest.fn(), PATCH: jest.fn() }) as unknown as OutpostApiClient,
+        pushBridge: unavailableBridge,
+        permissionsAdapter: perms.adapter,
+        getCapabilities: () => makeCapabilities({ mobilePush: true }),
+      });
+      await mgr1.start();
+      expect(mgr1.getSnapshot().remotePushCoverage).toBe('inactive');
+      mgr1.dispose();
+
+      // 2. Native bridge throws OutpostPushUnavailableError from getPushTokenInfo
+      const throwingBridge = createMemoryOutpostPushBridge({ initialTokenInfo: IOS_TOKEN });
+      throwingBridge.getPushTokenInfo = jest.fn(async () => {
+        throw new OutpostPushUnavailableError('getPushTokenInfo');
+      });
+      const mgr2 = createPushManager({
+        getApiClient: () =>
+          ({ GET: baseDevicesGet, POST: jest.fn(), PATCH: jest.fn() }) as unknown as OutpostApiClient,
+        pushBridge: throwingBridge,
+        permissionsAdapter: perms.adapter,
+        getCapabilities: () => makeCapabilities({ mobilePush: true }),
+      });
+      await mgr2.start();
+      expect(mgr2.getSnapshot().remotePushCoverage).toBe('inactive');
+      mgr2.dispose();
+
+      // 3. Server returns 410 device_unregistered
+      const mgr3 = createPushManager({
+        getApiClient: () =>
+          ({
+            GET: baseDevicesGet,
+            POST: jest.fn(async () => ({
+              response: { ok: false, status: 410 },
+              error: { status: 410, code: 'device_unregistered' },
+            })),
+            PATCH: jest.fn(),
+          }) as unknown as OutpostApiClient,
+        pushBridge: createMemoryOutpostPushBridge({ initialTokenInfo: IOS_TOKEN }),
+        permissionsAdapter: perms.adapter,
+        getCapabilities: () => makeCapabilities({ mobilePush: true }),
+      });
+      await mgr3.start();
+      expect(mgr3.getSnapshot()).toMatchObject({
+        instancePushStatus: 'enabled',
+        registrationState: 'unregistered',
+        remotePushCoverage: 'inactive',
+      });
+      mgr3.dispose();
+    });
+  });
+
+  describe('explicit device Remove persistence vs automatic re-registration (Spec #3)', () => {
+    it('keeps explicit Remove stuck across foreground check-ins and restarts, and re-registers when re-enabled via setDeviceEnabled(true)', async () => {
+      const persistedRef: { current: PersistedPushManagerRecord | null } = { current: null };
+      const persistence: PushManagerPersistence = {
+        read: jest.fn(async () => persistedRef.current),
+        write: jest.fn(async (record) => {
+          persistedRef.current = record;
+        }),
+      };
+
+      const fakeClock = createFakeClock('2026-12-01T10:00:00Z');
+      const pushBridge = createMemoryOutpostPushBridge({ initialTokenInfo: IOS_TOKEN });
+      const perms = makePermissionsAdapter({ granted: true, status: 'granted' });
+
+      let serverHasDevice = true;
+      let currentServerId = 'mpd_initial_1';
+      let registerSeq = 1;
+
+      const postMock = jest.fn(async () => {
+        registerSeq += 1;
+        currentServerId = `mpd_rereg_${registerSeq}`;
+        serverHasDevice = true;
+        return {
+          response: { ok: true, status: 201 },
+          data: {
+            challenge_pending: false,
+            relay_instance_id_hash: 'aa'.repeat(32),
+            device: {
+              id: currentServerId,
+              platform: 'ios',
+              app_id: 'com.tumbleweedlabs.outpost',
+              device_label: 'Maya iPhone',
+              enabled: true,
+              os_notifications_enabled: true,
+              registration_state: 'active',
+              timezone: 'UTC',
+              created_at: fakeClock.nowIso(),
+              current: true,
+            },
+          },
+        };
+      });
+
+      const apiClient = {
+        GET: jest.fn(async () => ({
+          response: { ok: true, status: 200 },
+          data: {
+            items: serverHasDevice
+              ? [
+                  {
+                    id: currentServerId,
+                    kind: 'ios',
+                    device_label: 'Maya iPhone',
+                    current: true,
+                    enabled: true,
+                    os_notifications_enabled: true,
+                    registration_state: 'active',
+                    timezone: 'UTC',
+                    created_at: '2026-12-01T10:00:00Z',
+                  },
+                ]
+              : [],
+            mobile_push_enabled: true,
+            mobile_push_revoked: false,
+            web_push_enabled: false,
+          },
+        })),
+        POST: postMock,
+        PATCH: jest.fn(async () => ({
+          response: { ok: true, status: 200 },
+          data: {
+            id: currentServerId,
+            platform: 'ios',
+            app_id: 'com.tumbleweedlabs.outpost',
+            device_label: 'Maya iPhone',
+            enabled: true,
+            os_notifications_enabled: true,
+            registration_state: 'active',
+            timezone: 'UTC',
+            created_at: '2026-12-01T10:00:00Z',
+            current: true,
+          },
+        })),
+      } as unknown as OutpostApiClient;
+
+      const manager1 = createPushManager({
+        getApiClient: () => apiClient,
+        pushBridge,
+        permissionsAdapter: perms.adapter,
+        persistence,
+        getCapabilities: () => makeCapabilities({ mobilePush: true }),
+        getAppId: () => 'com.tumbleweedlabs.outpost',
+        getDeviceLabel: () => 'Maya iPhone',
+        getTimeZone: () => 'UTC',
+        clock: fakeClock,
+      });
+
+      // Step 1: Device confirmed active on server -> persists lastConfirmedActiveAt & deviceId.
+      await manager1.start();
+      expect(manager1.getSnapshot()).toMatchObject({
+        deviceId: 'mpd_initial_1',
+        registrationState: 'active',
+        deviceEnabled: true,
+        remotePushActive: true,
+      });
+      expect(persistedRef.current?.lastConfirmedActiveAt).toBe(fakeClock.now());
+
+      // Step 2: 2 days later (< 85d), user clicks Remove on Web -> row vanishes, token unchanged.
+      fakeClock.advanceMs(2 * 24 * 60 * 60 * 1_000);
+      serverHasDevice = false;
+
+      await manager1.onForegroundResume();
+      expect(postMock).not.toHaveBeenCalled();
+      expect(manager1.getSnapshot()).toMatchObject({
+        deviceId: null,
+        registrationState: 'unregistered',
+        deviceEnabled: false,
+        remotePushActive: false,
+      });
+      expect(persistedRef.current?.removedByUser).toBe(true);
+      expect(persistedRef.current?.deviceId).toBeNull();
+
+      // Subsequent foreground check-in still respects removal and does NOT auto-re-register.
+      fakeClock.advanceMs(1 * 24 * 60 * 60 * 1_000);
+      await manager1.onForegroundResume();
+      expect(postMock).not.toHaveBeenCalled();
+      expect(manager1.getSnapshot().deviceEnabled).toBe(false);
+      manager1.dispose();
+
+      // Cold restart still honors persisted removedByUser opt-out.
+      const manager2 = createPushManager({
+        getApiClient: () => apiClient,
+        pushBridge,
+        permissionsAdapter: perms.adapter,
+        persistence,
+        getCapabilities: () => makeCapabilities({ mobilePush: true }),
+        getAppId: () => 'com.tumbleweedlabs.outpost',
+        getDeviceLabel: () => 'Maya iPhone',
+        getTimeZone: () => 'UTC',
+        clock: fakeClock,
+      });
+      await manager2.start();
+      expect(postMock).not.toHaveBeenCalled();
+      expect(manager2.getSnapshot()).toMatchObject({
+        deviceId: null,
+        deviceEnabled: false,
+        registrationState: 'unregistered',
+      });
+
+      // Step 3: User turns notifications back on in Settings -> clears removedByUser & registers fresh!
+      await manager2.setDeviceEnabled(true);
+      expect(postMock).toHaveBeenCalledTimes(1);
+      expect(persistedRef.current?.removedByUser).toBe(false);
+      expect(manager2.getSnapshot()).toMatchObject({
+        deviceId: 'mpd_rereg_2',
+        deviceEnabled: true,
+        registrationState: 'active',
+        remotePushActive: true,
+      });
+      manager2.dispose();
+    });
+
+    it('still auto-re-registers after 90-day inactivity prune (>= 85 days) and on push token rotation', async () => {
+      const persistedRef: { current: PersistedPushManagerRecord | null } = { current: null };
+      const persistence: PushManagerPersistence = {
+        read: jest.fn(async () => persistedRef.current),
+        write: jest.fn(async (record) => {
+          persistedRef.current = record;
+        }),
+      };
+
+      const fakeClock = createFakeClock('2026-09-01T10:00:00Z');
+      const pushBridge = createMemoryOutpostPushBridge({ initialTokenInfo: IOS_TOKEN });
+      const perms = makePermissionsAdapter({ granted: true, status: 'granted' });
+
+      let serverDeviceId: string | null = 'mpd_base_1';
+      let registerCount = 0;
+
+      const postMock = jest.fn(async () => {
+        registerCount += 1;
+        serverDeviceId = `mpd_auto_${registerCount}`;
+        return {
+          response: { ok: true, status: 201 },
+          data: {
+            challenge_pending: false,
+            relay_instance_id_hash: 'aa'.repeat(32),
+            device: {
+              id: serverDeviceId,
+              platform: 'ios',
+              app_id: 'com.tumbleweedlabs.outpost',
+              device_label: 'Maya iPhone',
+              enabled: true,
+              os_notifications_enabled: true,
+              registration_state: 'active',
+              timezone: 'UTC',
+              created_at: fakeClock.nowIso(),
+              current: true,
+            },
+          },
+        };
+      });
+
+      const apiClient = {
+        GET: jest.fn(async () => ({
+          response: { ok: true, status: 200 },
+          data: {
+            items: serverDeviceId
+              ? [
+                  {
+                    id: serverDeviceId,
+                    kind: 'ios',
+                    device_label: 'Maya iPhone',
+                    current: true,
+                    enabled: true,
+                    os_notifications_enabled: true,
+                    registration_state: 'active',
+                    timezone: 'UTC',
+                    created_at: '2026-09-01T10:00:00Z',
+                  },
+                ]
+              : [],
+            mobile_push_enabled: true,
+            mobile_push_revoked: false,
+            web_push_enabled: false,
+          },
+        })),
+        POST: postMock,
+        PATCH: jest.fn(),
+      } as unknown as OutpostApiClient;
+
+      const manager = createPushManager({
+        getApiClient: () => apiClient,
+        pushBridge,
+        permissionsAdapter: perms.adapter,
+        persistence,
+        getCapabilities: () => makeCapabilities({ mobilePush: true }),
+        getAppId: () => 'com.tumbleweedlabs.outpost',
+        getDeviceLabel: () => 'Maya iPhone',
+        getTimeZone: () => 'UTC',
+        clock: fakeClock,
+      });
+
+      // Confirm active initially.
+      await manager.start();
+      expect(manager.getSnapshot().deviceId).toBe('mpd_base_1');
+
+      // Case A: 90-day inactivity prune (>= 85 days) -> row absent with same token auto-re-registers!
+      fakeClock.advanceMs(EXPLICIT_REMOVE_WINDOW_MS);
+      serverDeviceId = null;
+      await manager.onForegroundResume();
+      expect(postMock).toHaveBeenCalledTimes(1);
+      expect(manager.getSnapshot().deviceId).toBe('mpd_auto_1');
+      expect(persistedRef.current?.removedByUser).toBe(false);
+
+      // Case B: Push token rotated while row was absent (e.g. server deleted stale token) within < 85 days -> auto-re-registers!
+      fakeClock.advanceMs(24 * 60 * 60 * 1_000);
+      serverDeviceId = null;
+      pushBridge.setTokenInfo({
+        platform: 'ios',
+        token: 'brand-new-rotated-apns-token',
+        apnsEnvironment: 'production',
+      });
+      await manager.onForegroundResume();
+      expect(postMock).toHaveBeenCalledTimes(2);
+      expect(manager.getSnapshot().deviceId).toBe('mpd_auto_2');
+      expect(persistedRef.current?.removedByUser).toBe(false);
+
+      manager.dispose();
+    });
+
+    it('round-trips lastConfirmedActiveAt, removedByUser, and postSignInPermissionPrompted through createDurablePushManagerPersistence', async () => {
+      const rows = new Map<string, string>();
+      const fakeDurableStore = {
+        db: {
+          getFirst: jest.fn(async (_sql: string, params?: readonly unknown[]) => {
+            const key = String(params?.[0] ?? '');
+            const value = rows.get(key);
+            return value !== undefined ? { value_json: value } : null;
+          }),
+          run: jest.fn(async (_sql: string, params?: readonly unknown[]) => {
+            const key = String(params?.[0] ?? '');
+            const value = String(params?.[1] ?? '');
+            rows.set(key, value);
+          }),
+        },
+      } as unknown as DurableStore;
+
+      const persistence = createDurablePushManagerPersistence(
+        fakeDurableStore,
+        () => '2026-12-20T12:00:00Z',
+      );
+      expect(await persistence.read()).toBeNull();
+
+      const record: PersistedPushManagerRecord = {
+        deviceId: 'mpd_durable_1',
+        relayInstanceIdHash: 'ab'.repeat(32),
+        lastRegisteredTokenHash: 'cd'.repeat(32),
+        lastKnownCoverage: 'inactive',
+        lastConfirmedActiveAt: 1_797_768_000_000,
+        removedByUser: true,
+        postSignInPermissionPrompted: true,
+      };
+      await persistence.write(record);
+
+      expect(rows.has(PUSH_MANAGER_PERSISTENCE_KEY)).toBe(true);
+      expect(await persistence.read()).toEqual(record);
+    });
   });
 });

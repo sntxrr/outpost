@@ -29,10 +29,10 @@ import (
 )
 
 const (
-	EventTypeMail             = "mail"
-	EventTypeMailFollowUp     = "mail_followup"
-	EventTypeCalendarReminder = "calendar_reminder"
-	EventTypeTaskReminder     = "task_reminder"
+	EventTypeMail             = wire.EventTypeMail
+	EventTypeMailFollowUp     = wire.EventTypeMailFollowUp
+	EventTypeCalendarReminder = wire.EventTypeCalendarReminder
+	EventTypeTaskReminder     = wire.EventTypeTaskReminder
 
 	JobKindDeliverPush = "webpush.deliver"
 

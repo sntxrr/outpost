@@ -189,8 +189,7 @@ WHERE workspace_id = sqlc.arg(workspace_id)
 
 -- name: TouchMobilePushDeviceLastSweepPush :exec
 UPDATE mobile_push_devices
-SET last_push_at = sqlc.arg(last_push_at),
-    last_sweep_push_at = sqlc.arg(last_sweep_push_at)
+SET last_sweep_push_at = sqlc.arg(last_sweep_push_at)
 WHERE workspace_id = sqlc.arg(workspace_id)
   AND id = sqlc.arg(id);
 

@@ -33,7 +33,6 @@ import java.security.KeyPairGenerator
 import java.security.spec.ECGenParameterSpec
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
-import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
@@ -1019,7 +1018,7 @@ class OutpostPushCoreTest {
         maxConcurrentInsideRefresh.accumulateAndGet(concurrent, Math::max)
         mutexObservedLocked.set(mutex.isLocked)
         firstEnteredRefresh.countDown()
-        assertTrue(releaseRefresh.await(5, TimeUnit.SECONDS))
+        releaseRefresh.await()
         try {
           val n = httpCalls.incrementAndGet()
           AuthHttpResponse(
@@ -1036,7 +1035,7 @@ class OutpostPushCoreTest {
         val jobs = (1..4).map {
           async(dispatcher) { authBridge.acquireAccessToken(force = true, staleAccessToken = "at_valid_1") }
         }
-        assertTrue(firstEnteredRefresh.await(5, TimeUnit.SECONDS))
+        firstEnteredRefresh.await()
         // While refresh holds the Kotlin Mutex, fast-path inspectCachedToken must immediately report NeedsRefresh.
         assertTrue(authBridge.inspectCachedToken() is CachedTokenCheck.NeedsRefresh)
         releaseRefresh.countDown()

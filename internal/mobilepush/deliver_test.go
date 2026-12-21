@@ -624,6 +624,105 @@ func TestDeliverNotifySuccessBadgeAndTTL(t *testing.T) {
 	}
 }
 
+func TestDeliverLastPushAtOnlyUpdatedOnVisibleNotify(t *testing.T) {
+	t.Parallel()
+
+	h := newDeliverHarness(t)
+	aliceID, aliceWS := h.seedUser(t, "alice@example.test", "alice", true)
+	h.enroll(t, &authctx.Principal{UserID: aliceID, WorkspaceID: aliceWS, IsAdmin: true})
+
+	iosDev := h.registerActiveDevice(t, aliceID, aliceWS, wire.PlatformIOS, "apns-lastpush-1", "Alice iPhone", "UTC")
+	andDev := h.registerActiveDevice(t, aliceID, aliceWS, wire.PlatformAndroid, "fcm-lastpush-1", "Alice Pixel", "UTC")
+
+	getRow := func(devID string) sqlcgen.MobilePushDevice {
+		t.Helper()
+		row, err := h.store.Queries().GetMobilePushDevice(t.Context(), sqlcgen.GetMobilePushDeviceParams{
+			WorkspaceID: aliceWS,
+			ID:          devID,
+		})
+		if err != nil {
+			t.Fatalf("GetMobilePushDevice(%s): %v", devID, err)
+		}
+		return row
+	}
+
+	// 1. Before any notify, silent Android dismiss and iOS sweep must leave last_push_at NULL,
+	//    while iOS sweep still stamps last_sweep_push_at.
+	if err := h.store.WriteTx(t.Context(), func(ctx context.Context, q *sqlcgen.Queries) error {
+		_, err := h.svc.EnqueueDismissalsTx(ctx, q, aliceWS, []string{wire.MustNewCollapseID()}, h.clock.Now())
+		return err
+	}); err != nil {
+		t.Fatalf("EnqueueDismissalsTx(initial): %v", err)
+	}
+	h.waitDeliverJob(t, jobs.StatusSucceeded)
+	h.waitDeliverJob(t, jobs.StatusSucceeded)
+
+	andBefore := getRow(andDev.ID)
+	if andBefore.LastPushAt.Valid {
+		t.Fatalf("Android last_push_at = %q after silent dismiss, want NULL", andBefore.LastPushAt.String)
+	}
+	iosBefore := getRow(iosDev.ID)
+	if iosBefore.LastPushAt.Valid {
+		t.Fatalf("iOS last_push_at = %q after silent sweep, want NULL", iosBefore.LastPushAt.String)
+	}
+	if !iosBefore.LastSweepPushAt.Valid {
+		t.Fatal("iOS last_sweep_push_at is NULL after silent sweep, want stamped")
+	}
+
+	// 2. Visible op="notify" stamps last_push_at on both iOS and Android.
+	h.clock.Advance(5 * time.Minute)
+	notifyTime := db.FormatTime(h.clock.Now().UTC())
+	msgID := seedDeliverMailMessage(t, h.store, aliceWS, 0, "inbox")
+	mailRef := allocateTestRef(t, h.store, h.clock.Now(), aliceWS, aliceID, webpush.NotificationTarget{
+		EventType:  webpush.EventTypeMail,
+		ResourceID: msgID,
+	})
+	if err := h.store.WriteTx(t.Context(), func(ctx context.Context, q *sqlcgen.Queries) error {
+		_, err := h.svc.EnqueueNotificationForDeviceIDsTx(ctx, q, aliceWS, []string{iosDev.ID, andDev.ID}, mailRef, "mail:"+msgID)
+		return err
+	}); err != nil {
+		t.Fatalf("EnqueueNotificationForDeviceIDsTx: %v", err)
+	}
+	h.waitDeliverJob(t, jobs.StatusSucceeded)
+	h.waitDeliverJob(t, jobs.StatusSucceeded)
+
+	if got := getRow(iosDev.ID).LastPushAt; !got.Valid || got.String != notifyTime {
+		t.Fatalf("iOS last_push_at after notify = %+v, want %q", got, notifyTime)
+	}
+	if got := getRow(andDev.ID).LastPushAt; !got.Valid || got.String != notifyTime {
+		t.Fatalf("Android last_push_at after notify = %+v, want %q", got, notifyTime)
+	}
+
+	// 3. Subsequent silent Android burst sweep (>10) and post-cooldown iOS sweep MUST NOT
+	//    overwrite last_push_at, while iOS last_sweep_push_at advances.
+	h.clock.Advance(25 * time.Minute)
+	sweepTime := db.FormatTime(h.clock.Now().UTC())
+	burstCIDs := make([]string, mobilepush.AndroidDismissBurstThreshold+1)
+	for i := range burstCIDs {
+		burstCIDs[i] = wire.MustNewCollapseID()
+	}
+	if err := h.store.WriteTx(t.Context(), func(ctx context.Context, q *sqlcgen.Queries) error {
+		_, err := h.svc.EnqueueDismissalsTx(ctx, q, aliceWS, burstCIDs, h.clock.Now())
+		return err
+	}); err != nil {
+		t.Fatalf("EnqueueDismissalsTx(burst sweep): %v", err)
+	}
+	h.waitDeliverJob(t, jobs.StatusSucceeded)
+	h.waitDeliverJob(t, jobs.StatusSucceeded)
+
+	andAfter := getRow(andDev.ID)
+	if !andAfter.LastPushAt.Valid || andAfter.LastPushAt.String != notifyTime {
+		t.Fatalf("Android last_push_at after silent sweep = %+v, want unchanged %q", andAfter.LastPushAt, notifyTime)
+	}
+	iosAfter := getRow(iosDev.ID)
+	if !iosAfter.LastPushAt.Valid || iosAfter.LastPushAt.String != notifyTime {
+		t.Fatalf("iOS last_push_at after silent sweep = %+v, want unchanged %q", iosAfter.LastPushAt, notifyTime)
+	}
+	if !iosAfter.LastSweepPushAt.Valid || iosAfter.LastSweepPushAt.String != sweepTime {
+		t.Fatalf("iOS last_sweep_push_at after silent sweep = %+v, want %q", iosAfter.LastSweepPushAt, sweepTime)
+	}
+}
+
 func TestDeliverSkipsPreSendResolvedAndIneligibleDevice(t *testing.T) {
 	t.Parallel()
 
