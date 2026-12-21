@@ -6,13 +6,15 @@ import { createOutpostClient } from '@outpost/api-client';
 import { QueryClient, QueryClientProvider, onlineManager } from '@tanstack/react-query';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react-native';
 import React from 'react';
-import { Dimensions } from 'react-native';
+import { Alert, Dimensions, StyleSheet } from 'react-native';
 import * as GestureHandler from 'react-native-gesture-handler';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 
-import { AppShell } from '@/navigation';
-import { shareLinksQueryKeys } from '@/shares/share-links';
+import { MOBILE_CAPABILITIES } from '@/auth/capabilities';
+import { MobileRuntimeProvider, type MobileRuntimeContextValue } from '@/core';
+import { AppShell, buildDriveFolderHref } from '@/navigation';
 import { createNotesQueueHarness, type NotesQueueHarness } from '@/queue/notes-queue-test-harness';
+import { shareLinksQueryKeys } from '@/shares/share-links';
 import {
   getOfflineNoteText,
   openCacheDatabase,
@@ -21,9 +23,11 @@ import {
   type NoteSearchItemInput,
 } from '@/storage';
 import { createNodeSqliteDriver } from '@/storage/node-sqlite-adapter';
+import { ToastHost, resetToastStore } from '@/surfaces';
 import { ThemeProvider, type SurfaceStyle } from '@/theme';
 
 import { NotesScreen, type NotesScreenProps } from './NotesScreen';
+import type { NoteShareActions } from './note-share';
 import { requestNotesCreate, requestNotesNewFromTemplate, resetNotesCreateRequests } from './notes-create-actions';
 import { NOTES_LAST_NOTE_KEY, NOTES_LAST_SCOPE_KEY, type ListedNote, type NoteFolder } from './notes-queries';
 
@@ -153,7 +157,12 @@ interface FakeServerOptions {
     readonly notes_layout?: string;
     readonly notes_templates_folder_id?: string;
   };
+  readonly capabilities?: readonly string[] | null;
   readonly activeShareCount?: number;
+  /** Optional page size for testing infinite scroll pagination on `/api/v1/notes`. */
+  readonly pageSize?: number;
+  /** Fail `POST /api/v1/drive/trash` with 500 when true. */
+  readonly failTrash?: boolean;
   /** Adjusts the seeded notes for one test. */
   readonly seed?: (notes: ServerNote[]) => ServerNote[];
 }
@@ -210,6 +219,25 @@ function createFakeNotesServer(options: FakeServerOptions = {}) {
     if (method === 'GET' && p === '/api/v1/me/preferences') {
       return json({ notes_sort: 'modified', notes_layout: 'comfortable', ...options.preferences });
     }
+    if (method === 'GET' && p === '/api/v1/me/capabilities') {
+      if (options.capabilities === null) {
+        return json({ title: 'Not found', status: 404 }, 404);
+      }
+      return json({
+        capabilities: options.capabilities ?? [MOBILE_CAPABILITIES.NOTES_RECENT_VIEW],
+        features: { share_links: true, mail: true },
+        limits: {},
+      });
+    }
+    if (method === 'GET' && p === '/api/v1/tags') {
+      return json({
+        items: [
+          { path: 'work', count: 2, note_count: 2, drive_count: 0, task_count: 0 },
+          { path: 'home', count: 1, note_count: 1, drive_count: 0, task_count: 0 },
+          { path: 'work/q4', count: 1, note_count: 1, drive_count: 0, task_count: 0 },
+        ],
+      });
+    }
     if (method === 'GET' && p === '/api/v1/notes/folders') {
       const counts = new Map<string, number>();
       for (const note of notes) {
@@ -233,10 +261,33 @@ function createFakeNotesServer(options: FakeServerOptions = {}) {
       });
     }
     if (method === 'GET' && p === '/api/v1/notes') {
+      const view = url.searchParams.get('view');
       const parent = url.searchParams.get('parent_id');
       const pinnedOnly = url.searchParams.get('pinned') === 'true';
       const tags = url.searchParams.getAll('tag').map((tag) => tag.toLowerCase());
       const sort = url.searchParams.get('sort') ?? 'modified';
+      const cursor = url.searchParams.get('cursor');
+      if (view === 'recent') {
+        if (parent || pinnedOnly || tags.length > 0 || url.searchParams.has('sort')) {
+          return json({ code: 'invalid_note_view', title: 'Invalid recent query' }, 422);
+        }
+        const sortedRecent = [...notes].sort(
+          (a, b) =>
+            Date.parse(b.modified_at) - Date.parse(a.modified_at) ||
+            a.title.toLowerCase().localeCompare(b.title.toLowerCase()) ||
+            a.id.localeCompare(b.id),
+        );
+        const start = cursor ? Number(cursor.replace(/^page_/, '')) || 0 : 0;
+        const size = options.pageSize ?? sortedRecent.length;
+        const slice = sortedRecent.slice(start, start + size);
+        const nextOffset = start + slice.length;
+        const hasMore = nextOffset < sortedRecent.length;
+        return json({
+          items: slice.map(listed),
+          has_more: hasMore,
+          next_cursor: hasMore ? `page_${nextOffset}` : null,
+        });
+      }
       let items = notes.filter(
         (note) =>
           (!parent || note.parent_id === parent) &&
@@ -250,7 +301,16 @@ function createFakeNotesServer(options: FakeServerOptions = {}) {
         }
         return sort === 'name' ? a.title.localeCompare(b.title) : b.modified_at.localeCompare(a.modified_at);
       });
-      return json({ items: items.map(listed), has_more: false, next_cursor: null });
+      const start = cursor ? Number(cursor.replace(/^page_/, '')) || 0 : 0;
+      const size = options.pageSize ?? items.length;
+      const slice = items.slice(start, start + size);
+      const nextOffset = start + slice.length;
+      const hasMore = nextOffset < items.length;
+      return json({
+        items: slice.map(listed),
+        has_more: hasMore,
+        next_cursor: hasMore ? `page_${nextOffset}` : null,
+      });
     }
     if (method === 'POST' && p === '/api/v1/notes') {
       const created = body as { parent_id?: string; name?: string; content?: string };
@@ -341,6 +401,9 @@ function createFakeNotesServer(options: FakeServerOptions = {}) {
       return json({ active_share_count: options.activeShareCount ?? 0, affected_item_count: 1 });
     }
     if (method === 'POST' && p === '/api/v1/drive/trash') {
+      if (options.failTrash) {
+        return json({ title: 'Trash failed', detail: 'Trash failed', status: 500 }, 500);
+      }
       const ids = (body as { item_ids: string[] }).item_ids;
       for (const id of ids) {
         const note = notes.find((n) => n.id === id);
@@ -440,8 +503,18 @@ function mockViewport(width: number, height: number) {
   };
 }
 
-function renderInShell(ui: React.ReactElement, viewport: ViewportConfig, queryClient: QueryClient) {
+function renderInShell(
+  ui: React.ReactElement,
+  viewport: ViewportConfig,
+  queryClient: QueryClient,
+  mobileRuntime?: MobileRuntimeContextValue,
+) {
   const metrics = mockViewport(viewport.width, viewport.height);
+  const content = (
+    <AppShell activeRoute="notes" onNavigate={jest.fn()}>
+      {ui}
+    </AppShell>
+  );
   return render(
     <SafeAreaProvider initialMetrics={metrics}>
       <QueryClientProvider client={queryClient}>
@@ -449,9 +522,17 @@ function renderInShell(ui: React.ReactElement, viewport: ViewportConfig, queryCl
           initialPaletteId="graphite"
           initialMode={viewport.mode ?? 'light'}
         >
-          <AppShell activeRoute="notes" onNavigate={jest.fn()}>
-            {ui}
-          </AppShell>
+          {mobileRuntime ? (
+            <MobileRuntimeProvider value={mobileRuntime}>
+              {content}
+              <ToastHost />
+            </MobileRuntimeProvider>
+          ) : (
+            <>
+              {content}
+              <ToastHost />
+            </>
+          )}
         </ThemeProvider>
       </QueryClientProvider>
     </SafeAreaProvider>,
@@ -523,6 +604,7 @@ describe('NotesScreen (live Notes App)', () => {
   let cacheStore: CacheStore;
 
   beforeEach(async () => {
+    resetToastStore();
     resetNotesCreateRequests();
     tempDir = await mkdtemp(path.join(tmpdir(), 'outpost-notes-screen-'));
     const { store } = await openCacheDatabase({
@@ -533,6 +615,9 @@ describe('NotesScreen (live Notes App)', () => {
   });
 
   afterEach(async () => {
+    await act(async () => {
+      resetToastStore();
+    });
     jest.restoreAllMocks();
     onlineManager.setOnline(true);
     await cacheStore.close();
@@ -543,8 +628,14 @@ describe('NotesScreen (live Notes App)', () => {
     viewport: ViewportConfig,
     props: NotesScreenProps,
     queryClient: QueryClient = newQueryClient(),
+    mobileRuntime?: MobileRuntimeContextValue,
   ) {
-    return renderInShell(<NotesScreen cacheStore={cacheStore} {...props} />, viewport, queryClient);
+    return renderInShell(
+      <NotesScreen cacheStore={cacheStore} {...props} />,
+      viewport,
+      queryClient,
+      mobileRuntime,
+    );
   }
 
   it('lists live notes with pins first, never auto-opens one on a phone, and drives the App Drawer', async () => {
@@ -671,19 +762,23 @@ describe('NotesScreen (live Notes App)', () => {
     expect(confirmTrashWarning.mock.calls[0]![0].message).toContain('2 active Share Links');
     expect(server.count('POST', '/api/v1/drive/trash')).toBe(0);
 
-    // Accepting the warning moves it to Trash, with Undo.
+    // Accepting the warning moves it to Trash, with unified Undo toast.
     await simulatePan('note-row-pan-nte_pitch', OPEN_LEFT_TRAY);
     await fireEvent.press(screen.getByTestId('note-swipe-delete-nte_pitch'));
-    await waitFor(() => expect(screen.getByTestId('notes-undo-banner')).toBeTruthy());
+    await waitFor(() =>
+      expect(screen.getByTestId('toast-message').props.accessibilityLabel).toBe(
+        'Moved "Pitch ideas" to Trash',
+      ),
+    );
     expect(server.count('POST', '/api/v1/drive/trash')).toBe(1);
     await waitFor(() => expect(screen.queryByTestId('note-row-nte_pitch')).toBeNull());
 
-    await fireEvent.press(screen.getByTestId('notes-undo-button'));
+    await fireEvent.press(screen.getByTestId('toast-action'));
     await waitFor(() => expect(screen.getByTestId('note-row-nte_pitch')).toBeTruthy());
     expect(server.count('POST', '/api/v1/drive/trash/nte_pitch/restore')).toBe(1);
   });
 
-  it('long-press multi-select runs bulk Pin, Move, Tag and Delete', async () => {
+  it('long-press multi-select runs bulk Pin, Move, Tag and Delete via shared BulkActionBar', async () => {
     const server = createFakeNotesServer();
     await renderNotes({ width: 390, height: 844 }, { apiClient: server.apiClient, isOffline: false });
     await waitFor(() => expect(screen.getByTestId('note-row-nte_groceries')).toBeTruthy());
@@ -692,6 +787,7 @@ describe('NotesScreen (live Notes App)', () => {
     await fireEvent.press(screen.getByTestId('note-row-nte_pitch'));
     const bar = screen.getByTestId('notes-bulk-bar');
     expect(within(bar).getByText('2 selected')).toBeTruthy();
+    expect(screen.getByTestId('notes-bulk-bar-select-all')).toBeTruthy();
     expect(screen.getByTestId('note-select-nte_roadmap')).toBeTruthy();
 
     // Pin both.
@@ -710,11 +806,9 @@ describe('NotesScreen (live Notes App)', () => {
     // Tag adds an inline #tag through an If-Match guarded save.
     await waitFor(() => expect(screen.queryByTestId('notes-bulk-bar')).toBeNull());
     await fireEvent(screen.getByTestId('note-row-nte_groceries'), 'longPress');
-    await fireEvent.press(screen.getByTestId('notes-bulk-more'));
-    // The bulk sheet is the shared swipe-to-dismiss sheet (grab handle, no X button).
-    expect(screen.getByTestId('notes-bulk-sheet-grab-handle')).toBeTruthy();
-    expect(screen.queryByTestId('notes-bulk-sheet-close')).toBeNull();
-    await fireEvent.press(screen.getByTestId('notes-bulk-more-tag'));
+    await fireEvent.press(screen.getByTestId('notes-bulk-bar-overflow-trigger'));
+    expect(screen.getByTestId('notes-bulk-bar-overflow-sheet-grab-handle')).toBeTruthy();
+    await fireEvent.press(screen.getByTestId('notes-bulk-action-tag'));
     await fireEvent.press(await screen.findByTestId('notes-bulk-tag-picker-option-work'));
     await waitFor(() => expect(server.count('PUT', '/api/v1/notes/nte_groceries')).toBe(1));
     const save = server.requests.find((r) => r.method === 'PUT' && r.path === '/api/v1/notes/nte_groceries')!;
@@ -728,10 +822,12 @@ describe('NotesScreen (live Notes App)', () => {
     expect(server.requests.find((r) => r.path === '/api/v1/drive/trash')!.body).toEqual({
       item_ids: ['nte_groceries'],
     });
-    await waitFor(() => expect(screen.getByTestId('notes-undo-banner')).toBeTruthy());
+    await waitFor(() =>
+      expect(screen.getByLabelText('Moved "Groceries" to Trash')).toBeTruthy(),
+    );
   });
 
-  it('shows Recently deleted online with Restore and a confirmed Delete forever', async () => {
+  it('shows Recently deleted online with Restore and a shared ConfirmSheet for Delete forever', async () => {
     const server = createFakeNotesServer();
     await renderNotes({ width: 390, height: 844 }, { apiClient: server.apiClient, isOffline: false });
     await waitFor(() => expect(screen.getByTestId('note-row-nte_groceries')).toBeTruthy());
@@ -745,7 +841,8 @@ describe('NotesScreen (live Notes App)', () => {
 
     await fireEvent.press(screen.getByTestId('notes-trash-delete-nte_old'));
     expect(server.count('DELETE', '/api/v1/drive/trash/nte_old')).toBe(0);
-    await fireEvent.press(screen.getByTestId('notes-trash-delete-confirm-nte_old'));
+    await waitFor(() => expect(screen.getByTestId('notes-trash-delete-confirm-sheet')).toBeTruthy());
+    await fireEvent.press(screen.getByTestId('notes-trash-delete-confirm-sheet-confirm'));
     await waitFor(() => expect(screen.queryByTestId('notes-trash-row-nte_old')).toBeNull());
     expect(server.count('DELETE', '/api/v1/drive/trash/nte_old')).toBe(1);
   });
@@ -802,13 +899,16 @@ describe('NotesScreen (live Notes App)', () => {
       expect(afterPin.items.map((item) => item.action)).toContain('notes.note.pin');
       expect((await getOfflineNoteText(cacheStore, 'nte_groceries'))!.pinned).toBe(true);
 
-      // Swipe left queues a delete; Undo discards it and brings the note back.
+      // Swipe left queues a delete with `· Offline` toast; Undo cancels it by ID and brings the note back.
       await simulatePan('note-row-pan-nte_pitch', OPEN_LEFT_TRAY);
       await fireEvent.press(screen.getByTestId('note-swipe-delete-nte_pitch'));
       await waitFor(() => expect(screen.queryByTestId('note-row-nte_pitch')).toBeNull());
+      await waitFor(() =>
+        expect(screen.getByLabelText('Moved "Pitch ideas" to Trash · Offline')).toBeTruthy(),
+      );
       const afterDelete = await harness.engine.refreshSnapshot();
       expect(afterDelete.items.map((item) => item.action)).toContain('notes.note.delete');
-      await fireEvent.press(screen.getByTestId('notes-undo-button'));
+      await fireEvent.press(screen.getByTestId('toast-action'));
       await waitFor(() => expect(screen.getByTestId('note-row-nte_pitch')).toBeTruthy());
       const afterUndo = await harness.engine.refreshSnapshot();
       expect(afterUndo.items.map((item) => item.action)).not.toContain('notes.note.delete');
@@ -818,8 +918,8 @@ describe('NotesScreen (live Notes App)', () => {
       expect(screen.getByTestId('notes-bulk-move').props.accessibilityState).toEqual(
         expect.objectContaining({ disabled: true }),
       );
-      expect(screen.getByTestId('notes-bulk-move-offline')).toBeTruthy();
-      await fireEvent.press(screen.getByTestId('notes-bulk-clear'));
+      expect(screen.getByTestId('notes-bulk-bar-subtitle').props.children).toBe('Move: Needs connection');
+      await fireEvent.press(screen.getByTestId('notes-bulk-bar-clear'));
 
       // Recently deleted needs a connection.
       await fireEvent.press(screen.getByTestId('notes-folder-picker'));
@@ -864,8 +964,8 @@ describe('NotesScreen (live Notes App)', () => {
 
       // Two quick tag taps offline: the second builds on the first.
       await fireEvent(screen.getByTestId('note-row-nte_groceries'), 'longPress');
-      await fireEvent.press(screen.getByTestId('notes-bulk-more'));
-      await fireEvent.press(screen.getByTestId('notes-bulk-more-tag'));
+      await fireEvent.press(screen.getByTestId('notes-bulk-bar-overflow-trigger'));
+      await fireEvent.press(screen.getByTestId('notes-bulk-action-tag'));
       await fireEvent.press(await screen.findByTestId('notes-bulk-tag-picker-option-work'));
       await fireEvent.press(screen.getByTestId('notes-bulk-tag-picker-option-work/q4'));
       await waitFor(async () =>
@@ -884,7 +984,9 @@ describe('NotesScreen (live Notes App)', () => {
       // Bulk delete warns once, then each queued delete carries only its own count.
       await fireEvent.press(screen.getByTestId('note-row-nte_roadmap'));
       await fireEvent.press(screen.getByTestId('notes-bulk-delete'));
-      await waitFor(() => expect(screen.getByTestId('notes-undo-banner')).toBeTruthy());
+      await waitFor(() =>
+        expect(screen.getByText('Moved 2 notes to Trash · Offline')).toBeTruthy(),
+      );
       expect(confirmTrashWarning).toHaveBeenCalledTimes(1);
       const deletes = (await harness.engine.refreshSnapshot()).items
         .filter((item) => item.action === 'notes.note.delete')
@@ -1035,5 +1137,267 @@ describe('NotesScreen (live Notes App)', () => {
     await renderNotes({ width: 390, height: 844 }, { apiClient: server.apiClient, isOffline: false });
     expect(await screen.findByTestId('note-template-sheet')).toBeTruthy();
     expect(server.count('POST', '/api/v1/notes')).toBe(0);
+  });
+
+  // ---------------------------------------------------------------------------
+  // #1212: Recent view, BulkActionBar parity, removing swipes, ConfirmSheet & pull-to-refresh
+  // ---------------------------------------------------------------------------
+
+  it('places Recent right under All notes, paginates GET /api/v1/notes?view=recent strictly by modified_at DESC without pin boost, and falls back gracefully on older servers', async () => {
+    const server = createFakeNotesServer({
+      capabilities: [MOBILE_CAPABILITIES.NOTES_RECENT_VIEW],
+      pageSize: 2,
+    });
+    const first = await renderNotes({ width: 390, height: 844 }, { apiClient: server.apiClient, isOffline: false });
+    await waitFor(() => expect(rowOrder()).toEqual(['nte_roadmap', 'nte_groceries']));
+
+    // Drawer order: All notes -> Recent -> Pinned -> Scratchpad.
+    await fireEvent.press(screen.getByTestId('notes-folder-picker'));
+    const navOrder = screen
+      .getAllByTestId(/^notes-view-(all|recent|pinned|scratchpad)$/)
+      .map((node) => String(node.props.testID));
+    expect(navOrder).toEqual([
+      'notes-view-all',
+      'notes-view-recent',
+      'notes-view-pinned',
+      'notes-view-scratchpad',
+    ]);
+
+    // Selecting Recent calls view=recent without sort/pinned/parent_id and sorts strictly by modified_at DESC.
+    await fireEvent.press(screen.getByTestId('notes-view-recent'));
+    await waitFor(() =>
+      expect(within(screen.getByTestId('notes-folder-picker')).getByText('Recent')).toBeTruthy(),
+    );
+    await waitFor(() => expect(rowOrder()).toEqual(['nte_groceries', 'nte_pitch']));
+    const page1 = server.requests.filter((r) => r.path === '/api/v1/notes' && r.query.get('view') === 'recent')[0]!;
+    expect(page1.query.get('sort')).toBeNull();
+    expect(page1.query.get('pinned')).toBeNull();
+    expect(page1.query.get('parent_id')).toBeNull();
+
+    // Infinite scroll loads page 2 (the older pinned note appears last, never boosted!).
+    await fireEvent(screen.getByTestId('notes-flatlist'), 'endReached');
+    await waitFor(() => expect(rowOrder()).toEqual(['nte_groceries', 'nte_pitch', 'nte_roadmap']));
+    const recentRequests = server.requests.filter(
+      (r) => r.path === '/api/v1/notes' && r.query.get('view') === 'recent',
+    );
+    expect(recentRequests).toHaveLength(2);
+    expect(recentRequests[1]!.query.get('cursor')).toBe('page_2');
+    await first.unmount();
+
+    // Older server lacking `notes_recent_view`: never sends view=recent, falls back to sort=modified
+    // and sorts strictly by modified_at DESC client-side without pin boost.
+    const oldServer = createFakeNotesServer({ capabilities: [] });
+    await cacheStore.setValue(NOTES_LAST_SCOPE_KEY, 'recent');
+    await renderNotes({ width: 390, height: 844 }, { apiClient: oldServer.apiClient, isOffline: false });
+    await waitFor(() => expect(rowOrder()).toEqual(['nte_groceries', 'nte_pitch', 'nte_roadmap']));
+    expect(
+      oldServer.requests.some((r) => r.path === '/api/v1/notes' && r.query.get('view') === 'recent'),
+    ).toBe(false);
+    expect(
+      oldServer.requests.some((r) => r.path === '/api/v1/notes' && r.query.get('sort') === 'modified'),
+    ).toBe(true);
+  });
+
+  it('migrates NotesBulkBar onto shared BulkActionBar with Select all, no double bottom safe-area inset, single full ⋯ parity, and batch subset', async () => {
+    const server = createFakeNotesServer();
+    const shareCalls: string[] = [];
+    const shareActions: NoteShareActions = {
+      shareText: async (title, markdown) => {
+        shareCalls.push(`text:${title}:${markdown.length}`);
+      },
+      shareMarkdownFile: async (fileName, markdown) => {
+        shareCalls.push(`md:${fileName}:${markdown.length}`);
+      },
+      copyText: async (text) => {
+        shareCalls.push(`copy:${text}`);
+      },
+    };
+    const navigateToHref = jest.fn();
+
+    await renderNotes(
+      { width: 390, height: 844 },
+      { apiClient: server.apiClient, isOffline: false, shareActions, navigateToHref },
+    );
+    await waitFor(() => expect(screen.getByTestId('note-row-nte_groceries')).toBeTruthy());
+
+    // Single selection (1 note): verify bottom chrome inset (no double insets.bottom=20 above BottomTabBar).
+    await fireEvent(screen.getByTestId('note-row-nte_groceries'), 'longPress');
+    const bar = screen.getByTestId('notes-bulk-bar');
+    const barStyle = StyleSheet.flatten(bar.props.style);
+    // Inside AppShell on phone (BottomTabBar consumes bottom safe area), BulkActionBar uses standard 8pt padding, not 20pt.
+    expect(barStyle.paddingBottom).toBeLessThan(20);
+
+    // Single selection exposes full ⋯ parity: Pin, Move, Delete on bar + Share, Add to Tasks, Tag…, Show in Drive, Rename, Duplicate in ⋯.
+    expect(screen.getByTestId('notes-bulk-pin')).toBeTruthy();
+    expect(screen.getByTestId('notes-bulk-move')).toBeTruthy();
+    expect(screen.getByTestId('notes-bulk-delete')).toBeTruthy();
+    await fireEvent.press(screen.getByTestId('notes-bulk-bar-overflow-trigger'));
+    expect(screen.getByTestId('notes-bulk-action-share')).toBeTruthy();
+    expect(screen.getByTestId('notes-bulk-action-add-to-tasks')).toBeTruthy();
+    expect(screen.getByTestId('notes-bulk-action-tag')).toBeTruthy();
+    expect(screen.getByTestId('notes-bulk-action-show-in-drive')).toBeTruthy();
+    expect(screen.getByTestId('notes-bulk-action-rename')).toBeTruthy();
+    expect(screen.getByTestId('notes-bulk-action-duplicate')).toBeTruthy();
+
+    // Share -> Share Link / Share as text / Share .md file.
+    await fireEvent.press(screen.getByTestId('notes-bulk-action-share'));
+    expect(screen.getByTestId('notes-bulk-share-link')).toBeTruthy();
+    expect(screen.getByTestId('notes-bulk-share-text')).toBeTruthy();
+    expect(screen.getByTestId('notes-bulk-share-md')).toBeTruthy();
+    await fireEvent.press(screen.getByTestId('notes-bulk-share-text'));
+    await waitFor(() => expect(shareCalls).toEqual([`text:Groceries:${'# Groceries\n\nGroceries body'.length}`]));
+
+    // Rename single note via SwipeDismissSheet.
+    await fireEvent.press(screen.getByTestId('notes-bulk-bar-overflow-trigger'));
+    await fireEvent.press(screen.getByTestId('notes-bulk-action-rename'));
+    await fireEvent.changeText(await screen.findByTestId('notes-bulk-rename-input'), 'Weekly Groceries');
+    await fireEvent.press(screen.getByTestId('notes-bulk-rename-save'));
+    await waitFor(() =>
+      expect(server.requests.some((r) => r.method === 'PATCH' && r.path === '/api/v1/notes/nte_groceries')).toBe(
+        true,
+      ),
+    );
+    expect(server.requests.find((r) => r.method === 'PATCH')!.body).toEqual({ name: 'Weekly Groceries.md' });
+
+    // Select all & batch subset (2+ notes): narrows cleanly to Pin, Move, Tag…, Delete (no single-only items).
+    await fireEvent(screen.getByTestId('note-row-nte_groceries'), 'longPress');
+    await fireEvent.press(screen.getByTestId('notes-bulk-bar-select-all'));
+    expect(within(screen.getByTestId('notes-bulk-bar')).getByText('3 selected')).toBeTruthy();
+    expect(screen.queryByTestId('notes-bulk-bar-select-all')).toBeNull();
+    await fireEvent.press(screen.getByTestId('notes-bulk-bar-overflow-trigger'));
+    expect(screen.getByTestId('notes-bulk-action-tag')).toBeTruthy();
+    expect(screen.queryByTestId('notes-bulk-action-share')).toBeNull();
+    expect(screen.queryByTestId('notes-bulk-action-add-to-tasks')).toBeNull();
+    expect(screen.queryByTestId('notes-bulk-action-show-in-drive')).toBeNull();
+    expect(screen.queryByTestId('notes-bulk-action-rename')).toBeNull();
+    expect(screen.queryByTestId('notes-bulk-action-duplicate')).toBeNull();
+    await fireEvent.press(screen.getByTestId('notes-bulk-bar-overflow-close'));
+    await fireEvent.press(screen.getByTestId('notes-bulk-bar-clear'));
+
+    // Single selection Show in Drive and Duplicate.
+    await fireEvent(screen.getByTestId('note-row-nte_pitch'), 'longPress');
+    await fireEvent.press(screen.getByTestId('notes-bulk-bar-overflow-trigger'));
+    await fireEvent.press(screen.getByTestId('notes-bulk-action-show-in-drive'));
+    expect(navigateToHref).toHaveBeenCalledWith(
+      buildDriveFolderHref({ folderId: 'itm_ideas', selectItemId: 'nte_pitch' }),
+    );
+
+    await fireEvent(screen.getByTestId('note-row-nte_pitch'), 'longPress');
+    await fireEvent.press(screen.getByTestId('notes-bulk-bar-overflow-trigger'));
+    await fireEvent.press(screen.getByTestId('notes-bulk-action-duplicate'));
+    await waitFor(() => expect(server.count('POST', '/api/v1/notes')).toBe(1));
+    expect(server.requests.find((r) => r.method === 'POST' && r.path === '/api/v1/notes')!.body).toEqual(
+      expect.objectContaining({ parent_id: 'itm_ideas', name: 'Pitch ideas copy.md', auto_number: true }),
+    );
+  });
+
+  it('uses shared ConfirmSheet (never Alert.alert) and removing-swipe collapse that restores on cancel or server failure', async () => {
+    const alertSpy = jest.spyOn(Alert, 'alert');
+    const serverWithShares = createFakeNotesServer({ activeShareCount: 2 });
+    const first = await renderNotes(
+      { width: 390, height: 844 },
+      { apiClient: serverWithShares.apiClient, isOffline: false },
+    );
+    await waitFor(() => expect(screen.getByTestId('note-row-nte_pitch')).toBeTruthy());
+
+    // Measure row height so removing-swipe runs both exit and height-collapse phases.
+    await fireEvent(screen.getByTestId('note-swipe-row-nte_pitch'), 'layout', {
+      nativeEvent: { layout: { width: 390, height: 64 } },
+    });
+    // Full swipe left triggers removing-swipe Delete -> opens ConfirmSheet (never Alert.alert).
+    await simulatePan('note-row-pan-nte_pitch', {
+      beginX: 300,
+      updates: [{ translationX: -280, velocityX: -500 }],
+      end: { translationX: -280, velocityX: -500 },
+    });
+    await waitFor(() => expect(screen.getByTestId('notes-trash-confirm')).toBeTruthy());
+    expect(alertSpy).not.toHaveBeenCalled();
+
+    // Cancelling returns false -> SwipeableRow restores the row cleanly (height not collapsed to 0).
+    await fireEvent.press(screen.getByTestId('notes-trash-confirm-cancel'));
+    await waitFor(() => expect(screen.queryByTestId('notes-trash-confirm')).toBeNull());
+    expect(screen.getByTestId('note-row-nte_pitch')).toBeTruthy();
+    const restoredStyle = StyleSheet.flatten(screen.getByTestId('note-swipe-row-nte_pitch').props.style);
+    expect(restoredStyle.height).not.toBe(0);
+    await first.unmount();
+
+    // Server 500 on Delete -> returns false -> restores row and shows error toast.
+    const failingServer = createFakeNotesServer({ failTrash: true });
+    await renderNotes({ width: 390, height: 844 }, { apiClient: failingServer.apiClient, isOffline: false });
+    await waitFor(() => expect(screen.getByTestId('note-row-nte_pitch')).toBeTruthy());
+    await fireEvent(screen.getByTestId('note-swipe-row-nte_pitch'), 'layout', {
+      nativeEvent: { layout: { width: 390, height: 64 } },
+    });
+    await simulatePan('note-row-pan-nte_pitch', {
+      beginX: 300,
+      updates: [{ translationX: -280, velocityX: -500 }],
+      end: { translationX: -280, velocityX: -500 },
+    });
+    await waitFor(() => expect(screen.getByText('Trash failed')).toBeTruthy());
+    expect(screen.getByTestId('note-row-nte_pitch')).toBeTruthy();
+    const afterFailStyle = StyleSheet.flatten(screen.getByTestId('note-swipe-row-nte_pitch').props.style);
+    expect(afterFailStyle.height).not.toBe(0);
+  });
+
+  it('wires Notes pull-to-refresh through shared usePullToRefresh to trigger live syncEngine catch-up and queue flush', async () => {
+    const server = createFakeNotesServer();
+    let listeners: ((snapshot: { sseState: string }) => void)[] = [];
+    const syncEngine = {
+      getSnapshot: jest.fn(() => ({ sseState: 'connected' })),
+      subscribe: jest.fn((cb: (snapshot: { sseState: string }) => void) => {
+        listeners.push(cb);
+        return () => {
+          listeners = listeners.filter((l) => l !== cb);
+        };
+      }),
+      triggerSyncNow: jest.fn(() => {
+        for (const l of listeners) {
+          l({ sseState: 'catching_up' });
+          l({ sseState: 'connected' });
+        }
+      }),
+    };
+    const emptyQueueSnapshot = {
+      items: [],
+      counts: { total: 0, pending: 0, inFlight: 0, conflict: 0, failed: 0, waitingUser: 0, stuck: 0 },
+    };
+    const queueEngine = {
+      getSnapshot: jest.fn(() => emptyQueueSnapshot),
+      subscribe: jest.fn(() => () => undefined),
+      flush: jest.fn(async () => emptyQueueSnapshot),
+    };
+    const mobileRuntime = {
+      ready: true,
+      credentialsTemporarilyUnavailable: false,
+      authStore: null,
+      signOutController: null,
+      storage: null,
+      syncEngine: syncEngine as unknown as MobileRuntimeContextValue['syncEngine'],
+      queueEngine: queueEngine as unknown as MobileRuntimeContextValue['queueEngine'],
+      queueRegistry: null,
+      appearanceCache: null,
+      userProfile: null,
+      refreshUserProfile: jest.fn(async () => true),
+      retryCredentialUnlock: jest.fn(async () => undefined),
+    } satisfies MobileRuntimeContextValue;
+
+    await renderNotes(
+      { width: 390, height: 844 },
+      { apiClient: server.apiClient, isOffline: false },
+      newQueryClient(),
+      mobileRuntime,
+    );
+    await waitFor(() => expect(screen.getByTestId('note-row-nte_groceries')).toBeTruthy());
+    const listFetchesBefore = server.count('GET', '/api/v1/notes');
+
+    const flatList = screen.getByTestId('notes-flatlist');
+    const refreshControl = flatList.props.refreshControl as React.ReactElement<{ onRefresh: () => void }>;
+    await act(async () => {
+      refreshControl.props.onRefresh();
+    });
+
+    await waitFor(() => expect(syncEngine.triggerSyncNow).toHaveBeenCalledTimes(1));
+    expect(queueEngine.flush).toHaveBeenCalledWith({ ignoreBackoff: true });
+    await waitFor(() => expect(server.count('GET', '/api/v1/notes')).toBeGreaterThan(listFetchesBefore));
   });
 });
