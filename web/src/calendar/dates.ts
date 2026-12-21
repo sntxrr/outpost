@@ -299,20 +299,6 @@ export function layoutTimedEvents<T extends ScheduleItem>(events: T[]) {
   return blocks.map(({ group, ...block }) => ({ ...block, columns: group.columns }));
 }
 
-export function layoutDayStrips(events: ScheduleItem[], days: string[]) {
-  const rowEnds: number[] = [];
-  return events.filter((item) => item.allDay || item.firstDay !== item.lastDay).flatMap((item) => {
-    const start = days.findIndex((day) => day >= item.firstDay);
-    const after = days.findIndex((day) => day > item.lastDay);
-    const end = (after === -1 ? days.length : after) - 1;
-    if (start === -1 || end < start) return [];
-    const available = rowEnds.findIndex((last) => last < start);
-    const row = available === -1 ? rowEnds.length : available;
-    rowEnds[row] = end;
-    return [{ item, start, end, row }];
-  });
-}
-
 function wallDate(wall: string) {
   return new Date(wall.length === 10 ? wall + 'T00:00:00Z' : wall.slice(0, 19) + 'Z');
 }

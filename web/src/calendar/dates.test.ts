@@ -1,5 +1,10 @@
 import { expect, it } from 'vitest';
-import { compactTimeRange, eventRange, createCalendarClock, isScheduledTask, layoutDayStrips, layoutTimedEvents, scheduleEvents, stepDate, tasksCalendar, todayForView, validateCalendarSearch, visibleDays, type CalendarEvent, type CalendarResource, type CalendarTask } from './dates';
+import {
+  compactTimeRange, createCalendarClock, eventRange, isScheduledTask, layoutTimedEvents, scheduleEvents, stepDate,
+  tasksCalendar, todayForView, validateCalendarSearch, visibleDays,
+  type CalendarEvent, type CalendarResource, type CalendarTask,
+} from './dates';
+import { layoutDayStrips, layoutMonthWeeks, layoutSpanningLanes, MAX_MONTH_VISIBLE_ROWS } from './span-layout';
 
 const calendar: CalendarResource = {
   id: 'personal', name: 'Personal', slug: 'personal', color: '#3b82f6', hidden: false, dav_exposed: true, read_only: false, order: 0, etag: '1',
@@ -217,4 +222,142 @@ it('schedules open due tasks, subtasks, overdue, and finished-today tasks while 
   expect(layoutTimedEvents(timedToday).map(({ item, start }) => ({ id: item.event.id, start }))).toEqual([
     { id: 'tsk_timed', start: 14 * 60 + 30 },
   ]);
+});
+
+it('allocates spanning lanes longest-first with continuation flags and stable cross-week ordering', () => {
+  // Week 1: Mon 2027-03-08 .. Sun 2027-03-14
+  // Week 2: Mon 2027-03-15 .. Sun 2027-03-21
+  const week1 = visibleDays('2027-03-10', 'week', 'monday');
+  const week2 = visibleDays('2027-03-17', 'week', 'monday');
+  const scheduled = scheduleEvents([
+    event('Short start', '2027-03-08', '2027-03-10'),       // Mon–Tue
+    event('Full sprint', '2027-03-08', '2027-03-16'),       // Mon–Mon (continues into week 2, ends Mon)
+    event('Conference', '2027-03-10', '2027-03-19'),        // Wed–Thu (continues into week 2, ends Thu — longer in week 2!)
+    event('Midweek wrap', '2027-03-11', '2027-03-13'),      // Thu–Fri (reuses Short start's lane 1 on Thu–Fri)
+  ], [calendar], (value) => value);
+
+  const w1 = layoutSpanningLanes(scheduled, week1);
+  // Full sprint starts Mon and is longer than Short start, so it takes lane 0; Short start takes lane 1.
+  // Conference starts Wed (lane 0 busy, lane 1 free on Wed!) -> takes lane 1!
+  // Wait: Short start ends Tue (col 1), so Wed (col 2) is free in lane 1 -> Conference takes lane 1.
+  // Midweek wrap starts Thu (col 3) -> lanes 0 and 1 are both busy -> takes lane 2.
+  expect(w1.map(({ item, start, end, row, continuesStart, continuesEnd }) => ({
+    id: item.event.id, start, end, row, continuesStart, continuesEnd,
+  }))).toEqual([
+    { id: 'Full sprint', start: 0, end: 6, row: 0, continuesStart: false, continuesEnd: true },
+    { id: 'Short start', start: 0, end: 1, row: 1, continuesStart: false, continuesEnd: false },
+    { id: 'Conference', start: 2, end: 6, row: 1, continuesStart: false, continuesEnd: true },
+    { id: 'Midweek wrap', start: 3, end: 4, row: 2, continuesStart: false, continuesEnd: false },
+  ]);
+
+  // Passing Week 1's continuing lanes into Week 2 keeps Full sprint in lane 0 above Conference in lane 1,
+  // even though Conference spans more days inside Week 2.
+  const preferred = new Map(w1.filter((s) => s.continuesEnd).map((s) => [s.item.event.id, s.row]));
+  const w2 = layoutSpanningLanes(scheduled, week2, {
+    preferredRows: preferred,
+    keyOf: (item) => item.event.id,
+  });
+  expect(w2.map(({ item, start, end, row, continuesStart, continuesEnd }) => ({
+    id: item.event.id, start, end, row, continuesStart, continuesEnd,
+  }))).toEqual([
+    { id: 'Full sprint', start: 0, end: 0, row: 0, continuesStart: true, continuesEnd: false },
+    { id: 'Conference', start: 0, end: 3, row: 1, continuesStart: true, continuesEnd: false },
+  ]);
+
+  // If Full sprint was not in Week 2, Conference packs cleanly up to lane 0 rather than leaving an empty top lane.
+  const w2WithoutSprint = layoutSpanningLanes(
+    scheduled.filter((item) => item.event.id !== 'Full sprint'),
+    week2,
+    { preferredRows: preferred, keyOf: (item) => item.event.id },
+  );
+  expect(w2WithoutSprint.map(({ item, row }) => ({ id: item.event.id, row }))).toEqual([
+    { id: 'Conference', row: 0 },
+  ]);
+});
+
+it('lays out Month week rows with continuous multi-day bars, per-day lane reservation, single-day items, and +N overflow', () => {
+  const days = visibleDays('2027-03-15', 'month', 'monday');
+  expect(days.length % 7).toBe(0);
+
+  const scheduled = scheduleEvents([
+    // Multi-day all-day crossing Sat Mar 13 .. Mon Mar 15 (week 2 -> week 3)
+    event('Trip', '2027-03-13', '2027-03-16'),
+    // Multi-day timed crossing Mon Mar 15 22:00 .. Wed Mar 17 09:00
+    event('Deploy window', '2027-03-15T22:00:00', '2027-03-17T09:00:00'),
+    // Single-day events on Wed Mar 17 (Deploy window is in lane 1 on Wed because Trip took lane 0 on Mon!)
+    event('Standup', '2027-03-17T09:00:00', '2027-03-17T09:30:00'),
+    event('Design sync', '2027-03-17T11:00:00', '2027-03-17T12:00:00'),
+    event('Retro', '2027-03-17T14:00:00', '2027-03-17T15:00:00'),
+    // Busy day with 6 single-day events on Fri Mar 19 (0 spanning bars)
+    event('F1', '2027-03-19T08:00:00', '2027-03-19T08:30:00'),
+    event('F2', '2027-03-19T09:00:00', '2027-03-19T09:30:00'),
+    event('F3', '2027-03-19T10:00:00', '2027-03-19T10:30:00'),
+    event('F4', '2027-03-19T11:00:00', '2027-03-19T11:30:00'),
+    event('F5', '2027-03-19T12:00:00', '2027-03-19T12:30:00'),
+    event('F6', '2027-03-19T13:00:00', '2027-03-19T13:30:00'),
+  ], [calendar], (value) => value);
+
+  const weeks = layoutMonthWeeks(scheduled, days);
+  // March 2027 starts on Monday Mar 1 -> Week 2 is Mar 8..14, Week 3 is Mar 15..21.
+  const weekMar8 = weeks.find((w) => w.days[0] === '2027-03-08')!;
+  const weekMar15 = weeks.find((w) => w.days[0] === '2027-03-15')!;
+
+  expect(weekMar8.visibleSegments.map((s) => ({
+    id: s.item.event.id, start: s.start, end: s.end, row: s.row, continuesStart: s.continuesStart, continuesEnd: s.continuesEnd,
+  }))).toEqual([
+    { id: 'Trip', start: 5, end: 6, row: 0, continuesStart: false, continuesEnd: true },
+  ]);
+
+  expect(weekMar15.visibleSegments.map((s) => ({
+    id: s.item.event.id, start: s.start, end: s.end, row: s.row, continuesStart: s.continuesStart, continuesEnd: s.continuesEnd,
+  }))).toEqual([
+    // Trip continues from weekMar8 in lane 0 (Mon only); Deploy window (Mon..Wed) takes lane 1.
+    { id: 'Trip', start: 0, end: 0, row: 0, continuesStart: true, continuesEnd: false },
+    { id: 'Deploy window', start: 0, end: 2, row: 1, continuesStart: false, continuesEnd: false },
+  ]);
+
+  // Wed Mar 17 is crossed by Deploy window in lane 1 (row=1), so it reserves 2 lanes (0 and 1)
+  // to avoid any overlap with Deploy window. With MAX_MONTH_VISIBLE_ROWS=4, it fits 2 single-day items + "+1 more".
+  const wed = weekMar15.dayCells.find((c) => c.day === '2027-03-17')!;
+  expect(wed.reservedLanes).toBe(2);
+  expect(wed.visibleSingleDay.map((i) => i.event.id)).toEqual(['Standup', 'Design sync']);
+  expect(wed.overflowCount).toBe(1);
+  expect(wed.allItems.map((i) => i.event.id)).toEqual(['Deploy window', 'Standup', 'Design sync', 'Retro']);
+
+  // Thu Mar 18 has no spanning bars and no events -> reservedLanes === 0.
+  const thu = weekMar15.dayCells.find((c) => c.day === '2027-03-18')!;
+  expect(thu.reservedLanes).toBe(0);
+  expect(thu.overflowCount).toBe(0);
+
+  // Fri Mar 19 has 0 spanning bars and 6 single-day events -> shows MAX_MONTH_VISIBLE_ROWS (4) and overflowCount = 2.
+  const fri = weekMar15.dayCells.find((c) => c.day === '2027-03-19')!;
+  expect(fri.reservedLanes).toBe(0);
+  expect(fri.visibleSingleDay.map((i) => i.event.id)).toEqual(['F1', 'F2', 'F3', 'F4']);
+  expect(fri.overflowCount).toBe(6 - MAX_MONTH_VISIBLE_ROWS);
+  expect(fri.allItems).toHaveLength(6);
+});
+
+it('counts multi-day spanning bars exceeding maxVisibleRows into every covered day overflowCount', () => {
+  const days = visibleDays('2027-03-15', 'month', 'monday');
+  const scheduled = scheduleEvents([
+    event('Span 1', '2027-03-15', '2027-03-19'),
+    event('Span 2', '2027-03-15', '2027-03-19'),
+    event('Span 3', '2027-03-15', '2027-03-19'),
+    event('Span 4', '2027-03-15', '2027-03-19'),
+    event('Span 5', '2027-03-15', '2027-03-18'),
+    event('Single Tue', '2027-03-16T10:00:00', '2027-03-16T11:00:00'),
+  ], [calendar], (value) => value);
+
+  const weeks = layoutMonthWeeks(scheduled, days, 4);
+  const weekMar15 = weeks.find((w) => w.days[0] === '2027-03-15')!;
+  expect(weekMar15.visibleSegments).toHaveLength(4);
+
+  // Mon Mar 15: 4 visible spans, 1 hidden span (Span 5) -> overflowCount = 1.
+  expect(weekMar15.dayCells[0]!.overflowCount).toBe(1);
+  // Tue Mar 16: 4 visible spans, 1 hidden span (Span 5) + 1 hidden single-day -> overflowCount = 2.
+  expect(weekMar15.dayCells[1]!.reservedLanes).toBe(4);
+  expect(weekMar15.dayCells[1]!.visibleSingleDay).toEqual([]);
+  expect(weekMar15.dayCells[1]!.overflowCount).toBe(2);
+  // Thu Mar 18: 4 visible spans (Span 1..4), Span 5 ended Wed -> overflowCount = 0.
+  expect(weekMar15.dayCells[3]!.overflowCount).toBe(0);
 });
