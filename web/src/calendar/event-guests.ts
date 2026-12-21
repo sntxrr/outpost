@@ -5,6 +5,7 @@ export type AttendeeStatusEntry = components['schemas']['AttendeeStatus'];
 export interface EventGuestSummary {
   has_guests?: boolean;
   participation?: string;
+  organizer?: string;
   attendees?: readonly string[] | null;
   attendee_statuses?: readonly AttendeeStatusEntry[] | null;
 }
@@ -31,19 +32,37 @@ export function eventHasExternalGuests(event: EventGuestSummary): boolean {
   return (event.attendees?.length ?? 0) > 0;
 }
 
-/** True when the event is a received invitation (organizer is someone else). */
-export function isReceivedInvitation(event: EventGuestSummary): boolean {
-  return Boolean(event.participation);
+/**
+ * True when the event is a received invitation (someone else organized it and
+ * the User has a participation status). On synced Google/CalDAV calendars, the
+ * server also populates `participation: "accepted"` on the User's own solo
+ * events and sent invitations because the provider lists the organizer as an
+ * accepted attendee; checking that `organizer` is not self avoids misclassifying
+ * the User's own synced events as received invitations. When `organizer` is
+ * omitted, falls back to `Boolean(event.participation)`.
+ */
+export function isReceivedInvitation(
+  event: EventGuestSummary,
+  extraSelfEmails?: readonly string[],
+): boolean {
+  if (!event.participation) return false;
+  const organizer = event.organizer ? selfAttendeeKey(event.organizer) : '';
+  if (!organizer) return true;
+  const selfKeys = selfEmailSet(event.attendee_statuses, extraSelfEmails);
+  return !selfKeys.has(organizer);
 }
 
 /**
  * True for a solo Event (0 external guests and not a received invitation).
- * Checks both `has_guests` and `participation` because a 1-on-1 received
+ * Checks both `has_guests` and `isReceivedInvitation` because a 1-on-1 received
  * invitation whose organizer is not listed as an attendee has `has_guests=false`
- * while `participation` is non-empty.
+ * while `participation` is non-empty and `organizer` is external.
  */
-export function isSoloCalendarEvent(event: EventGuestSummary): boolean {
-  return !eventHasExternalGuests(event) && !isReceivedInvitation(event);
+export function isSoloCalendarEvent(
+  event: EventGuestSummary,
+  extraSelfEmails?: readonly string[],
+): boolean {
+  return !eventHasExternalGuests(event) && !isReceivedInvitation(event, extraSelfEmails);
 }
 
 /** Collects normalized case-insensitive self email keys from statuses and extra self addresses. */

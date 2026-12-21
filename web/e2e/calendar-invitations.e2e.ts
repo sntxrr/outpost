@@ -767,3 +767,87 @@ test('treats solo events with self ATTENDEE as Events, promotes/reverts cleanly 
   await expect(confirmDelete).toBeVisible();
   await confirmDelete.getByRole('button', { name: 'Cancel' }).click();
 });
+
+test('treats a synced Google/CalDAV solo event with participation=accepted as a solo Event (hides self & RSVP, deletes directly)', async ({
+  page,
+  context,
+  origin,
+  dataDir,
+}) => {
+  await post(context, origin, '/auth/setup', admin);
+  const prefsURL = origin + '/api/v1/me/preferences';
+  const curPrefs = await context.request.get(prefsURL);
+  await expect(curPrefs).toBeOK();
+  await expect(await context.request.patch(prefsURL, {
+    headers: { Origin: origin, 'If-Match': curPrefs.headers().etag ?? '*' },
+    data: { calendar_timezone: 'UTC' },
+  })).toBeOK();
+
+  const syncedCal = await post<{ id: string }>(context, origin, '/calendars', { name: 'Google Primary' });
+  const syncedAccountEmail = 'alice.google@gmail.test';
+
+  // Link the calendar to a real Google sync_connection so the backend sets
+  // participation="accepted", is_self=true, and has_guests=false on solo events.
+  const database = new DatabaseSync(join(dataDir, 'outpost.db'));
+  try {
+    const row = database.prepare('SELECT workspace_id FROM calendars WHERE id = ?').get(syncedCal.id) as { workspace_id: string };
+    const connID = 'scn_e2e_solo_google';
+    const colID = 'scl_e2e_solo_google';
+    database.exec('PRAGMA busy_timeout = 5000; BEGIN IMMEDIATE');
+    database.prepare('INSERT INTO sync_connections (id, workspace_id, kind) VALUES (?, ?, ?)').run(connID, row.workspace_id, 'google');
+    database.prepare(
+      'INSERT INTO dav_connections (connection_id, provider, account_label, server_url, origin, auth_kind, oauth_application_id, credential_cipher, calendar_home_url, grant_read_only) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, 0)',
+    ).run(connID, 'google', syncedAccountEmail, 'https://www.googleapis.com/calendar/v3', 'https://www.googleapis.com', 'oauth', 'sealed', '');
+    database.prepare('UPDATE calendars SET sync_connection_id = ?, read_only = 0, dav_exposed = 0 WHERE workspace_id = ? AND id = ?')
+      .run(connID, row.workspace_id, syncedCal.id);
+    database.prepare(
+      'INSERT INTO dav_collections (id, connection_id, workspace_id, pillar, href, remote_name, remote_color, remote_writable, calendar_id) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)',
+    ).run(colID, connID, row.workspace_id, 'calendar', 'https://www.googleapis.com/calendar/v3/calendars/primary', 'Primary', '#2563eb', syncedCal.id);
+    database.exec('COMMIT');
+  } finally {
+    database.close();
+  }
+
+  const syncedSoloIcal = [
+    'BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//Test//EN',
+    'BEGIN:VEVENT',
+    'UID:synced-solo-google@example.test',
+    'DTSTAMP:20270301T090000Z',
+    'DTSTART:20270318T100000Z',
+    'DTEND:20270318T110000Z',
+    'SUMMARY:Synced solo dentist',
+    `ORGANIZER;CN=Alice:mailto:${syncedAccountEmail}`,
+    `ATTENDEE;CN=Alice;PARTSTAT=ACCEPTED:mailto:${syncedAccountEmail}`,
+    'END:VEVENT', 'END:VCALENDAR', '',
+  ].join('\r\n');
+  const syncedSolo = await post<{ id: string }>(context, origin, '/calendar/events', {
+    calendar_id: syncedCal.id,
+    icalendar: syncedSoloIcal,
+  });
+
+  // Verify the real server response carries participation="accepted" + has_guests=false + is_self=true.
+  const serverDoc = await (await context.request.get(`${origin}/api/v1/calendar/events/${syncedSolo.id}`)).json() as {
+    participation?: string;
+    has_guests?: boolean;
+    organizer?: string;
+    attendee_statuses?: { email: string; is_self?: boolean }[];
+  };
+  expect(serverDoc.participation).toBe('accepted');
+  expect(serverDoc.has_guests).toBe(false);
+  expect(serverDoc.organizer).toBe(syncedAccountEmail);
+  expect(serverDoc.attendee_statuses?.[0]?.is_self).toBe(true);
+
+  await page.goto('/calendar?view=week&date=2027-03-15');
+  await page.getByRole('button', { name: 'Synced solo dentist', exact: true }).click();
+  const details = page.getByRole('dialog', { name: 'Synced solo dentist' });
+  await expect(details).toBeVisible();
+  // Hides self in read-only guest list AND hides RSVP controls on the User's own synced solo event.
+  await expect(details.getByTestId('calendar-attendee-statuses')).toHaveCount(0);
+  await expect(details.getByRole('group', { name: 'Your answer' })).toHaveCount(0);
+
+  // Deletes straight to Trash with Undo — no confirmation dialog.
+  await details.getByRole('button', { name: 'Delete event' }).click();
+  await expect(page.getByRole('dialog', { name: 'Delete event?' })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Synced solo dentist', exact: true })).toHaveCount(0);
+  await expect(page.getByText('Moved "Synced solo dentist" to Trash')).toBeVisible();
+});

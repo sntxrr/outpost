@@ -50,6 +50,7 @@ import { AttendeeField } from './attendee-field';
 import {
   addAttendees,
   filterExternalAttendees,
+  isReceivedInvitation,
   mergeAttendeesForPatch,
   resolveReadOnlyGuestList,
   selfEmailSet,
@@ -150,11 +151,11 @@ function isCalendarDraftMode(mode: Mode): mode is Exclude<CalendarDraftMode, 'qu
   return mode === 'quick' || mode === 'create' || mode === 'edit' || mode === 'quickEdit';
 }
 
-function payload(draft: Draft, original?: Draft) {
+function payload(draft: Draft, original?: Draft, originalAttendeeOrder?: readonly string[] | null) {
   const visibleGuests = addAttendees(draft.attendees, splitAddresses(draft.attendeeText), draft.hiddenSelfAttendees);
-  const attendees = mergeAttendeesForPatch(visibleGuests, draft.hiddenSelfAttendees);
+  const attendees = mergeAttendeesForPatch(visibleGuests, draft.hiddenSelfAttendees, originalAttendeeOrder);
   const originalAttendees = original
-    ? mergeAttendeesForPatch(original.attendees, original.hiddenSelfAttendees)
+    ? mergeAttendeesForPatch(original.attendees, original.hiddenSelfAttendees, originalAttendeeOrder)
     : undefined;
   const alarmOffsets = draft.alarms.map(({ position, value, unit }) => ({
     position,
@@ -559,7 +560,8 @@ export function EventDialog({ selection, createTime, createDetails, timeChange, 
   // may be the User's own, so the save still asks.
   const organizer = mode === 'create' || mode === 'quick' ? undefined : snapshot?.organizer;
   const { senders, ownEmails, failed: sendersFailed } = useInvitationSenders(userID, organizer);
-  const organizes = !providerSynced && !snapshot?.participation && (!organizer || senders?.length !== 0);
+  const snapshotIsReceived = snapshot ? isReceivedInvitation(snapshot, ownEmails) : false;
+  const organizes = !providerSynced && !snapshotIsReceived && (!organizer || senders?.length !== 0);
   const selfKeys = selfEmailSet(snapshot?.attendee_statuses ?? event?.attendee_statuses, [
     ...draft.hiddenSelfAttendees,
     ...(ownEmails ?? []),
@@ -780,7 +782,7 @@ export function EventDialog({ selection, createTime, createDetails, timeChange, 
     setSnapshot(event);
     setScope(recurrenceID ? 'occurrence' : 'series');
     // A plain event with nobody to tell goes at once; Undo brings it back.
-    if (next === 'delete' && canDeleteEventImmediately(event)) {
+    if (next === 'delete' && canDeleteEventImmediately(event, ownEmails)) {
       onDelete({ id: event.id, etag: event.etag, title: event.summary });
       return;
     }
@@ -853,7 +855,7 @@ export function EventDialog({ selection, createTime, createDetails, timeChange, 
   function saveQuick() {
     if (pending || !quick?.draft.summary.trim()) return;
     const next = quickDraft();
-    if (Object.keys(payload(next, original)).length === 0) {
+    if (Object.keys(payload(next, original, snapshot?.attendees)).length === 0) {
       onClose();
       return;
     }
@@ -1109,7 +1111,7 @@ export function EventDialog({ selection, createTime, createDetails, timeChange, 
       addAttendees(using.attendees, splitAddresses(using.attendeeText), using.hiddenSelfAttendees),
       knownSelf,
     );
-    const body: Record<string, unknown> = action === 'delete' ? {} : payload(using, action === 'edit' ? original : undefined);
+    const body: Record<string, unknown> = action === 'delete' ? {} : payload(using, action === 'edit' ? original : undefined, snapshot?.attendees);
     const plan = invitationPlan(before, after, {
       changed: noticedChanges.some((key) => key in body) || (action === 'delete' && !wholeSeries),
       deleting: action === 'delete' && (!snapshot?.recurring || wholeSeries),
@@ -1150,7 +1152,7 @@ export function EventDialog({ selection, createTime, createDetails, timeChange, 
       }
       if (action === 'edit' && snapshot) {
         const body = {
-          ...payload(using, original),
+          ...payload(using, original, snapshot.attendees),
           ...(!scoped || wholeSeries ? linkedEmailPatch(using, original) : {}),
         };
         if (Object.keys(body).length === 0) return;
@@ -1393,7 +1395,9 @@ export function EventDialog({ selection, createTime, createDetails, timeChange, 
   const guestList = resolveReadOnlyGuestList(
     event ?? (selection === 'new' ? undefined : selection),
     shown?.attendees,
+    ownEmails,
   );
+  const showInvitationResponse = Boolean(event && isReceivedInvitation(event, ownEmails) && !readOnly && !staleSelection);
   const readBody = <>
     {error && <p role="alert" tabIndex={-1} ref={errorMessage}>{error}</p>}
     {details.isPending && <p role="status">Loading event…</p>}
@@ -1445,7 +1449,7 @@ export function EventDialog({ selection, createTime, createDetails, timeChange, 
         : 'Waiting to send to the provider'}</dd></>}
     </dl>}
     {shown && providerSynced && <p className="text-xs">Edits and deletes here also change this event on the provider.</p>}
-    {event?.participation && !readOnly && !staleSelection && (
+    {showInvitationResponse && event && (
       <InvitationResponse
         event={event}
         source={{

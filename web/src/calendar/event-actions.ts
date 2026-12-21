@@ -183,8 +183,9 @@ export function canDeleteEventImmediately(
     recurring: boolean;
     following_task_count?: number;
   },
+  extraSelfEmails?: readonly string[],
 ): boolean {
-  return !event.recurring && isSoloCalendarEvent(event) && !(event.following_task_count && event.following_task_count > 0);
+  return !event.recurring && isSoloCalendarEvent(event, extraSelfEmails) && !(event.following_task_count && event.following_task_count > 0);
 }
 
 /** Whether EventDialog may enter `action` given the event's read-only and calendar-availability rules. */

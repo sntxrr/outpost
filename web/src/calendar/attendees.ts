@@ -88,8 +88,9 @@ export function attendeeKey(email: string) {
 export function resolveReadOnlyGuestList(
   event?: EventGuestSummary,
   fallbackAttendees?: readonly string[] | null,
+  extraSelfEmails?: readonly string[],
 ): ReadOnlyGuestList {
-  const received = event ? isReceivedInvitation(event) : false;
+  const received = event ? isReceivedInvitation(event, extraSelfEmails) : false;
   if (event?.attendee_statuses && event.attendee_statuses.length > 0) {
     const items = received
       ? [...event.attendee_statuses]
@@ -107,22 +108,43 @@ export function resolveReadOnlyGuestList(
 
 /**
  * Re-combines editable guest addresses with preserved hidden self ATTENDEE
- * lines for PATCH payloads so stored self RSVPs/parameters are never dropped.
+ * lines for PATCH payloads so stored self RSVPs/parameters are never dropped,
+ * preserving the original ATTENDEE order when `originalOrder` is supplied.
  */
 export function mergeAttendeesForPatch(
   guests: readonly string[],
   hiddenSelf: readonly string[],
+  originalOrder?: readonly string[] | null,
 ): string[] {
   if (hiddenSelf.length === 0) return addAttendees([], [...guests]);
-  const hiddenKeys = new Set(hiddenSelf.map(selfAttendeeKey));
-  const merged = addAttendees([], [...hiddenSelf]);
-  const seen = new Set(merged.map(attendeeKey));
-  for (const email of guests) {
-    if (hiddenKeys.has(selfAttendeeKey(email))) continue;
+  const hiddenByKey = new Map<string, string>();
+  for (const email of hiddenSelf) {
+    const key = selfAttendeeKey(email);
+    if (key && !hiddenByKey.has(key)) hiddenByKey.set(key, email);
+  }
+  const wantedGuests = new Set(guests.map(attendeeKey));
+  const merged: string[] = [];
+  const seen = new Set<string>();
+  const pushUnique = (email: string) => {
     const key = attendeeKey(email);
-    if (seen.has(key)) continue;
+    if (seen.has(key)) return;
     seen.add(key);
     merged.push(email);
+  };
+  for (const email of originalOrder ?? []) {
+    const selfMatch = hiddenByKey.get(selfAttendeeKey(email));
+    if (selfMatch) {
+      pushUnique(selfMatch);
+    } else if (wantedGuests.has(attendeeKey(email))) {
+      pushUnique(email);
+    }
+  }
+  for (const email of hiddenSelf) {
+    pushUnique(email);
+  }
+  for (const email of guests) {
+    if (hiddenByKey.has(selfAttendeeKey(email))) continue;
+    pushUnique(email);
   }
   return merged;
 }
