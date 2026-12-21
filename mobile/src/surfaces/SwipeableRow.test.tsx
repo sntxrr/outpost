@@ -7,7 +7,7 @@ import * as Reanimated from 'react-native-reanimated';
 
 import { ThemeProvider } from '@/theme';
 
-import { SwipeableRow, type SwipeableRowAction } from './SwipeableRow';
+import { SwipeableRow, type SwipeableRowAction, type SwipeableRowHandle } from './SwipeableRow';
 import {
   SWIPE_ACTIVE_OFFSET_X,
   SWIPE_DEFAULT_ACTION_WIDTH,
@@ -348,7 +348,7 @@ describe('swipeable-row-math (pure UI-thread swipe physics & guards)', () => {
     expect(disabledRelease.targetOffset).toBe(-204);
   });
 
-  it('excludes the ~20pt outer-left bezel natively and configures direction-aware pan activation and bouncy spring', () => {
+  it('excludes the ~20pt outer-left bezel natively and configures direction-aware pan activation and critically damped spring', () => {
     expect(SWIPE_LEFT_BEZEL_EXCLUSION).toBe(20);
     expect(isTouchInLeftBezel(0)).toBe(true);
     expect(isTouchInLeftBezel(12)).toBe(true);
@@ -481,7 +481,7 @@ describe('SwipeableRow (UI-thread Reanimated + Gesture.Pan primitive)', () => {
       nativeEvent: { layout: { width: 390, height: 72 } },
     });
 
-    // 1. Halfway swipe open (-140pt) -> snaps open to -204pt using bouncy spring + release velocity
+    // 1. Halfway swipe open (-140pt) -> snaps open to -204pt using critically damped spring + release velocity
     await simulatePan('swipe-pan-2', {
       updates: [{ translationX: -140, velocityX: -320 }],
       end: { translationX: -140, velocityX: -320 },
@@ -1504,7 +1504,107 @@ describe('SwipeableRow (UI-thread Reanimated + Gesture.Pan primitive)', () => {
 
       expect(onReject).toHaveBeenCalledTimes(1);
       expect(StyleSheet.flatten(screen.getByTestId('reject-row').props.style).height).toBeUndefined();
+      expect(StyleSheet.flatten(screen.getByTestId('reject-row').props.style).opacity).toBeUndefined();
+
+      // Re-lifting after a cancelled removal must keep overflow: 'visible' (collapse style detached)
+      await rejectedView.rerender(
+        <ThemeProvider initialPaletteId="graphite" initialMode="light">
+          <SwipeableRow
+            testID="reject-row"
+            panTestID="reject-pan"
+            dragLifted
+            leftActions={[
+              {
+                key: 'delete',
+                label: 'Delete',
+                tone: 'danger',
+                kind: 'removing',
+                icon: () => <Text>Del</Text>,
+                onPress: onReject,
+              },
+            ]}
+          >
+            <Text>Rejected Removal</Text>
+          </SwipeableRow>
+        </ThemeProvider>,
+      );
+      const liftedAfterCancel = StyleSheet.flatten(screen.getByTestId('reject-row').props.style);
+      expect(liftedAfterCancel.height).toBeUndefined();
+      expect(liftedAfterCancel.overflow).toBe('visible');
       await rejectedView.unmount();
+    });
+
+    it('recovers a mounted collapsed row via imperative restore() and resetKey changes (Undo / cell reuse)', async () => {
+      const onDelete = jest.fn();
+      const rowRef = React.createRef<SwipeableRowHandle>();
+
+      const renderRow = (resetKey: string) => (
+        <ThemeProvider initialPaletteId="graphite" initialMode="light">
+          <SwipeableRow
+            ref={rowRef}
+            testID="recoverable-row"
+            panTestID="recoverable-pan"
+            resetKey={resetKey}
+            leftActions={[
+              {
+                key: 'delete',
+                label: 'Delete',
+                tone: 'danger',
+                kind: 'removing',
+                icon: () => <Text>Del</Text>,
+                onPress: onDelete,
+              },
+            ]}
+          >
+            <Text>Recoverable Row</Text>
+          </SwipeableRow>
+        </ThemeProvider>
+      );
+
+      const view = await render(renderRow('item-1'));
+      await fireEvent(screen.getByTestId('recoverable-row'), 'layout', {
+        nativeEvent: { layout: { width: 390, height: 72 } },
+      });
+
+      // 1. Complete a void removing action -> row stays collapsed at height 0
+      await simulatePan('recoverable-pan', {
+        beginX: 340,
+        updates: [{ translationX: -270, velocityX: -600 }],
+        end: { translationX: -270, velocityX: -600 },
+      });
+      expect(onDelete).toHaveBeenCalledTimes(1);
+      expect(StyleSheet.flatten(screen.getByTestId('recoverable-row').props.style).height).toBe(0);
+
+      // 2. Imperative restore() brings the mounted row back to auto height and re-enables swipe
+      await act(async () => {
+        rowRef.current?.restore();
+      });
+      expect(
+        StyleSheet.flatten(screen.getByTestId('recoverable-row').props.style).height,
+      ).toBeUndefined();
+
+      await simulatePan('recoverable-pan', {
+        beginX: 340,
+        updates: [{ translationX: -270, velocityX: -600 }],
+        end: { translationX: -270, velocityX: -600 },
+      });
+      expect(onDelete).toHaveBeenCalledTimes(2);
+      expect(StyleSheet.flatten(screen.getByTestId('recoverable-row').props.style).height).toBe(0);
+
+      // 3. Changing resetKey (e.g. recycled cell for item-2) immediately resets collapse & swipe state
+      await view.rerender(renderRow('item-2'));
+      expect(
+        StyleSheet.flatten(screen.getByTestId('recoverable-row').props.style).height,
+      ).toBeUndefined();
+
+      await simulatePan('recoverable-pan', {
+        beginX: 340,
+        updates: [{ translationX: -270, velocityX: -600 }],
+        end: { translationX: -270, velocityX: -600 },
+      });
+      expect(onDelete).toHaveBeenCalledTimes(3);
+
+      await view.unmount();
     });
   });
 });

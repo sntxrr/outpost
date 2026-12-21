@@ -45,6 +45,7 @@ export {
   type SwipeActionTone,
   type SwipeableExternalGesture,
   type SwipeableRowAction,
+  type SwipeableRowHandle,
   type SwipeableRowProps,
 } from './SwipeableRow';
 export {
