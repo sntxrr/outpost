@@ -5,18 +5,25 @@ import {
   ALL_NOTES_SCOPE,
   NOTE_FOLDER_LISTING_CONCURRENCY,
   PINNED_NOTES_SCOPE,
+  RECENT_NOTES_SCOPE,
   RECENTLY_DELETED_SCOPE,
   aggregateNoteTags,
   applyInlineNoteTags,
   buildNotesFolderTree,
+  buildNotesListQueryParams,
+  compareNotesByRecent,
   deriveNoteFoldersFromItems,
   countNoteItems,
   countNotesFromFolderList,
+  extractNoteTagsFromMarkdown,
   fetchNoteFolderTree,
+  fetchNotesPage,
   filterNoteItemsForScope,
+  isFolderScope,
   isNoteTrashEntry,
   noteListPreview,
   noteMatchesAnyTag,
+  orderNotesForScope,
   resolveInitialNotesScope,
   sortNoteItems,
   trashEntryFolder,
@@ -190,12 +197,13 @@ describe('applyInlineNoteTags', () => {
     expect(applyInlineNoteTags('```\n#work\n```', ['work'], [], [])).toBe('```\n#work\n```\n\n#work\n');
   });
 
-  it('removes whole inline tags outside code and leaves frontmatter untouched', () => {
+  it('removes whole inline tags and YAML frontmatter tags while preserving inline/fenced code and other keys', () => {
     const source = [
       '---',
-      'tags: [work]',
+      'title: Plan',
+      'tags: [work, keep]',
       '---',
-      'Plan #work and #workshop.',
+      'Plan #work, (#work), [#work], `#work`, and #workshop.',
       '```',
       '#work stays in code',
       '```',
@@ -203,7 +211,29 @@ describe('applyInlineNoteTags', () => {
       '#work',
     ].join('\n');
     expect(applyInlineNoteTags(source, [], ['work'])).toBe(
-      ['---', 'tags: [work]', '---', 'Plan and #workshop.', '```', '#work stays in code', '```', ''].join('\n'),
+      [
+        '---',
+        'title: Plan',
+        'tags: [keep]',
+        '---',
+        'Plan , , , `#work`, and #workshop.',
+        '```',
+        '#work stays in code',
+        '```',
+        '',
+      ].join('\n'),
+    );
+
+    const blockFm = [
+      '---',
+      'title: Block',
+      'tags:',
+      '  - launch',
+      '---',
+      'Body text',
+    ].join('\n');
+    expect(applyInlineNoteTags(blockFm, [], ['launch'])).toBe(
+      ['---', 'title: Block', '---', 'Body text'].join('\n'),
     );
   });
 
@@ -299,5 +329,124 @@ describe('fetchNoteFolderTree BFS throttling', () => {
     expect(seenSubfolderPriorities.length).toBeGreaterThanOrEqual(5);
     expect(seenSubfolderPriorities.every((p) => p === 'background')).toBe(true);
     expect((result.items ?? []).map((f) => f.id)).toContain('child_1');
+  });
+});
+
+describe('Recent notes scope & ADR-0037 capability fallback', () => {
+  it('treats recent as a virtual scope remembered across launches', () => {
+    expect(RECENT_NOTES_SCOPE).toBe('recent');
+    expect(isFolderScope(RECENT_NOTES_SCOPE)).toBe(false);
+    expect(resolveInitialNotesScope(RECENT_NOTES_SCOPE, folders)).toBe(RECENT_NOTES_SCOPE);
+  });
+
+  it('builds view=recent query without folder, direct, pinned, tag, or sort when server supports it', async () => {
+    const seenQueries: Record<string, unknown>[] = [];
+    const apiClient = {
+      GET: jest.fn(async (_route: string, init?: { params?: { query?: Record<string, unknown> } }) => {
+        seenQueries.push(init?.params?.query ?? {});
+        return {
+          response: new Response(null, { status: 200 }),
+          data: { items: [], has_more: false, next_cursor: null },
+        };
+      }),
+    } as unknown as OutpostApiClient;
+
+    const queryWithCap = buildNotesListQueryParams(
+      { scopeId: RECENT_NOTES_SCOPE, tags: ['work'], sort: 'name', serverRecent: true },
+      'cur_2',
+    );
+    expect(queryWithCap).toEqual({
+      view: 'recent',
+      preview: true,
+      limit: 100,
+      cursor: 'cur_2',
+    });
+
+    await fetchNotesPage(
+      apiClient,
+      { scopeId: RECENT_NOTES_SCOPE, tags: [], sort: 'name', serverRecent: true },
+      undefined,
+    );
+    expect(seenQueries[0]).toEqual({
+      view: 'recent',
+      preview: true,
+      limit: 100,
+    });
+  });
+
+  it('omits view=recent and falls back to sort=modified on older servers lacking notes_recent_view', () => {
+    const fallbackQuery = buildNotesListQueryParams(
+      { scopeId: RECENT_NOTES_SCOPE, tags: [], sort: 'name', serverRecent: false },
+      'cur_old',
+    );
+    expect(fallbackQuery).toEqual({
+      sort: 'modified',
+      preview: true,
+      limit: 100,
+      cursor: 'cur_old',
+    });
+    expect(fallbackQuery).not.toHaveProperty('view');
+  });
+
+  it('sorts Recent strictly by modified_at DESC without pinned-first boost (matching server tie-breakers)', () => {
+    const items = [
+      note({ id: 'pinned_old', title: 'Pinned Old', pinned: true, modifiedAt: '2026-12-01T10:00:00Z' }),
+      note({ id: 'unpinned_new', title: 'Newest', pinned: false, modifiedAt: '2026-12-20T10:00:00Z' }),
+      note({ id: 'tie_b', title: 'Bravo', pinned: false, modifiedAt: '2026-12-15T10:00:00Z' }),
+      note({ id: 'tie_a', title: 'alpha', pinned: false, modifiedAt: '2026-12-15T10:00:00Z' }),
+    ];
+    expect([...items].sort(compareNotesByRecent).map((n) => n.id)).toEqual([
+      'unpinned_new',
+      'tie_a',
+      'tie_b',
+      'pinned_old',
+    ]);
+    // Older-server fallback re-sorts client-side without pin boost.
+    expect(orderNotesForScope(items, RECENT_NOTES_SCOPE, false).map((n) => n.id)).toEqual([
+      'unpinned_new',
+      'tie_a',
+      'tie_b',
+      'pinned_old',
+    ]);
+    // Capable server order is preserved verbatim (no pinned-first boost applied!).
+    const serverOrdered = [items[1]!, items[3]!, items[2]!, items[0]!];
+    expect(orderNotesForScope(serverOrdered, RECENT_NOTES_SCOPE, true).map((n) => n.id)).toEqual([
+      'unpinned_new',
+      'tie_a',
+      'tie_b',
+      'pinned_old',
+    ]);
+    // All notes still floats pinned notes first.
+    expect(orderNotesForScope(serverOrdered, ALL_NOTES_SCOPE, false).map((n) => n.id)).toEqual([
+      'pinned_old',
+      'unpinned_new',
+      'tie_a',
+      'tie_b',
+    ]);
+  });
+
+  it('extracts canonical Unicode inline and frontmatter tags while rejecting #123, -#tag, inline code, URLs, and wikilinks', () => {
+    const md = [
+      '---',
+      'tags:',
+      '  - project/alpha',
+      '  - "#Planning"',
+      '  - "123"',
+      '---',
+      'Body with #work, #café, (#work/q4), -#not-a-tag, #123, `#inline-code`, ``#multi-code``.',
+      'See https://example.com/#url-anchor and [[Other#heading-anchor]].',
+      '```',
+      '#ignored-in-code',
+      '```',
+      'Inline #home, and duplicate #WORK.',
+    ].join('\n');
+    expect(extractNoteTagsFromMarkdown(md)).toEqual([
+      'project/alpha',
+      'Planning',
+      'work',
+      'café',
+      'work/q4',
+      'home',
+    ]);
   });
 });

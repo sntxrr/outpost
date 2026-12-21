@@ -47,6 +47,8 @@ export interface CalendarWeekStackedViewProps {
   /** Optional day highlighted as a drop target during #1122 day-to-day drags. */
   readonly dragTargetDay?: string | null;
   readonly onOpenDay: (date: string) => void;
+  /** Called on 350ms long-press of a day header to create an event on that date (#1217). */
+  readonly onLongPressDay?: (date: string) => void;
   readonly onSelectEvent?: (item: ProjectedEventItem) => void;
   readonly onSelectTask?: (item: ProjectedTaskItem) => void;
   readonly onSelectBirthday?: (item: ProjectedBirthdayItem) => void;
@@ -311,6 +313,7 @@ function CalendarWeekStackedViewInner({
   refreshControl,
   dragTargetDay = null,
   onOpenDay,
+  onLongPressDay,
   onSelectEvent,
   onSelectTask,
   onSelectBirthday,
@@ -383,12 +386,25 @@ function CalendarWeekStackedViewInner({
             },
           ]}
         >
-          {/* Tappable day header opens Day view */}
+          {/* Tappable day header opens Day view; 350ms long-press triggers haptic + Quick Create (#1217) */}
           <Pressable
             testID={`calendar-week-day-${entry.day}`}
+            delayLongPress={onLongPressDay ? CALENDAR_LONG_PRESS_MIN_DURATION_MS : undefined}
             onPress={() => onOpenDay(entry.day)}
+            onLongPress={
+              onLongPressDay
+                ? () => {
+                    if (activeDrag !== null) {
+                      return;
+                    }
+                    triggerHaptic();
+                    onLongPressDay(entry.day);
+                  }
+                : undefined
+            }
             accessibilityRole="button"
             accessibilityLabel={entry.isToday ? `Today, ${dayLabel}, open Day view` : `${dayLabel}, open Day view`}
+            accessibilityHint={onLongPressDay ? 'Long press to create an event' : undefined}
             style={({ pressed }) => [
               styles.dayHeader,
               {
@@ -418,9 +434,22 @@ function CalendarWeekStackedViewInner({
           {/* Items for this day */}
           {entry.items.length === 0 ? (
             <Pressable
+              delayLongPress={onLongPressDay ? CALENDAR_LONG_PRESS_MIN_DURATION_MS : undefined}
               onPress={() => onOpenDay(entry.day)}
+              onLongPress={
+                onLongPressDay
+                  ? () => {
+                      if (activeDrag !== null) {
+                        return;
+                      }
+                      triggerHaptic();
+                      onLongPressDay(entry.day);
+                    }
+                  : undefined
+              }
               accessibilityRole="button"
               accessibilityLabel={`No events on ${dayLabel}, open Day view`}
+              accessibilityHint={onLongPressDay ? 'Long press to create an event' : undefined}
               style={({ pressed }) => [
                 styles.emptyDayRow,
                 {
@@ -530,6 +559,7 @@ function CalendarWeekStackedViewInner({
       handleDayLayout,
       onDropEventDay,
       onDropTaskDay,
+      onLongPressDay,
       onLongPressEvent,
       onLongPressTask,
       onOpenDay,
@@ -539,6 +569,7 @@ function CalendarWeekStackedViewInner({
       phoneMetrics.contentPaddingHorizontal,
       radii.xs,
       resolveDropDay,
+      activeDrag,
       typography.caption,
       typography.secondary,
     ],

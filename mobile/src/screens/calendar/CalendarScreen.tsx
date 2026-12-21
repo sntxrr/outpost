@@ -140,6 +140,7 @@ import {
   computeTaskSnoozeTarget,
   formatMinutesHHMM,
   formatWallClockAtMinutes,
+  type MonthCreateDateRange,
 } from './CalendarTouchGestures';
 import {
   CalendarSyncConflictBanner,
@@ -743,6 +744,8 @@ function CalendarScreenInner({
   } | null>(null);
   const [createSheetSlot, setCreateSheetSlot] = useState<{
     readonly date?: string;
+    readonly endDate?: string;
+    readonly allDay?: boolean;
     readonly startTime?: string;
     readonly endTime?: string;
   } | null>(null);
@@ -1579,6 +1582,24 @@ function CalendarScreenInner({
     },
     [onLongPressSlot],
   );
+
+  const handleLongPressMonthCreate = useCallback((range: MonthCreateDateRange) => {
+    if (range.isMultiDay) {
+      setCreateSheetSlot({
+        date: range.startDate,
+        endDate: range.endDate,
+        allDay: true,
+      });
+      return;
+    }
+    setCreateSheetSlot({
+      date: range.startDate,
+    });
+  }, []);
+
+  const handleLongPressStackedDay = useCallback((date: string) => {
+    setCreateSheetSlot({ date });
+  }, []);
 
   const handleDragActiveChange = useCallback((active: boolean) => {
     activeGestureLockRef.current = active;
@@ -3256,6 +3277,7 @@ function CalendarScreenInner({
           onToggleTask={handleToggleTaskInternal}
           onDropEventDay={handleDropDayToDayEvent}
           onDropTaskDay={handleDropDayToDayTask}
+          onLongPressCreate={handleLongPressMonthCreate}
           onDragActiveChange={handleDragActiveChange}
         />
       );
@@ -3311,6 +3333,7 @@ function CalendarScreenInner({
           refreshControl={refreshControl}
           dragTargetDay={dragTargetDay}
           onOpenDay={(date) => handleJumpDate(date, 'day')}
+          onLongPressDay={handleLongPressStackedDay}
           onSelectEvent={handleSelectEventInternal}
           onSelectTask={handleSelectTaskInternal}
           onSelectBirthday={handleSelectBirthdayInternal}
@@ -3793,7 +3816,9 @@ function CalendarScreenInner({
       {/* Unified multi-detent Quick Create <-> Full Event Editor sheet (#1148, #1216) */}
       <CalendarCreateEventSheet
         visible={createSheetSlot !== null}
+        initialAllDay={createSheetSlot?.allDay}
         initialDate={createSheetSlot?.date ?? anchorDate}
+        initialEndDate={createSheetSlot?.endDate}
         initialStartTime={createSheetSlot?.startTime}
         initialEndTime={createSheetSlot?.endTime}
         defaultCalendarId={serverPrefs?.calendar_default_id}
