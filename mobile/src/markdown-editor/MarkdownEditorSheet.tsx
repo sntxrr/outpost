@@ -6,7 +6,19 @@ import {
   parseItemLinkURI,
 } from '@outpost/notes-editor-core';
 import * as Clipboard from 'expo-clipboard';
-import { Check, X } from 'lucide-react-native';
+import {
+  Camera,
+  Check,
+  CircleAlert,
+  Copy,
+  ExternalLink,
+  FileText,
+  HardDrive,
+  Image as ImageIcon,
+  Paperclip,
+  Pencil,
+  X,
+} from 'lucide-react-native';
 import React, {
   forwardRef,
   useCallback,
@@ -19,6 +31,7 @@ import React, {
 } from 'react';
 import {
   Keyboard,
+  Platform,
   Pressable,
   StyleSheet,
   Text,
@@ -42,15 +55,24 @@ import { DriveFilePickerSheet } from '@/screens/drive/DriveFilePickerSheet';
 import type { DriveUploadPickers } from '@/screens/drive/device-upload-pickers';
 import type { DriveItem } from '@/screens/drive/drive-logic';
 import type { CacheStore } from '@/storage';
-import { HairlineDivider } from '@/surfaces';
+import {
+  ActionSheet,
+  HairlineDivider,
+  showToast,
+  type ActionSheetAction,
+  type ActionSheetIconComponent,
+} from '@/surfaces';
 import { useTheme } from '@/theme';
 
 import {
   createDeviceAttachSources,
   createTransferManagerAttachUploader,
+  insertAttachmentMarkdownIntoDoc,
+  type HeicToJpegConverter,
   type MarkdownAttachTarget,
   type MarkdownAttachUploader,
   type NotesAttachmentDestination,
+  type TempFileDeleter,
 } from './device-attach';
 import { mobilePositionKey } from './dom-adapters';
 import {
@@ -73,7 +95,6 @@ import {
 import MarkdownEditorDom from './MarkdownEditorDom';
 import { MarkdownFormattingBar } from './MarkdownFormattingBar';
 import {
-  MarkdownActionSheet,
   MarkdownSearchSheet,
   type MarkdownSearchItem,
   type MarkdownSearchSection,
@@ -98,6 +119,21 @@ import {
   type MarkdownFormatState,
   type MarkdownWarmHostSlot,
 } from './types';
+
+/**
+ * Delay (ms) on iOS after closing a React Native `<Modal>` (`ActionSheet` /
+ * `SwipeDismissSheet`) before presenting a native picker (`PHPickerViewController`,
+ * `UIImagePickerController`, `UIDocumentPickerViewController`) or a subsequent
+ * `<Modal>` (`DriveFilePickerSheet` / `MarkdownSearchSheet`). Matches Mail
+ * Composer's working UIKit modal-dismiss handoff.
+ */
+export const IOS_MODAL_DISMISS_HANDOFF_MS = 340;
+
+type AttachFlowState =
+  | { readonly phase: 'menu'; readonly token: string; readonly query: string }
+  | { readonly phase: 'running'; readonly token: string; readonly query: string }
+  | { readonly phase: 'drive-browse'; readonly token: string; readonly query: string }
+  | { readonly phase: 'image-search'; readonly token: string; readonly query: string };
 
 /** A screen-provided way to attach a file (photo library, camera, Drive browser). */
 export interface MarkdownAttachSource {
@@ -200,10 +236,12 @@ export interface MarkdownEditorSheetProps {
   readonly attachTarget?: MarkdownAttachTarget;
   /** Synced `notes_attachment_destination` (defaults to `attachments/` in the Note folder). */
   readonly attachDestination?: NotesAttachmentDestination | null;
-  /** Overrides for the device pickers and the uploader (tests). */
+  /** Overrides for the device pickers, HEIC converter, and uploader (tests). */
   readonly deviceAttach?: {
     readonly pickers?: DriveUploadPickers;
     readonly upload?: MarkdownAttachUploader;
+    readonly convertHeicToJpeg?: HeicToJpegConverter;
+    readonly deleteTempFile?: TempFileDeleter;
   };
   /** Optional API client for Attach -> Browse Drive (defaults to CoreRuntime `apiClient`). */
   readonly apiClient?: OutpostApiClient | null;
@@ -343,6 +381,25 @@ export const MarkdownEditorSheet = forwardRef<
   const lastPropDocKeyRef = useRef(docKey);
   const lastPropRevisionRef = useRef(revision);
   const lastLocalRevisionRef = useRef(0);
+  const domReadyCountRef = useRef(0);
+  const lastDomSelectionRef = useRef<{ readonly anchor: number; readonly head: number } | null>(null);
+  const attachOriginRef = useRef<{
+    readonly token: string;
+    readonly docKey: string;
+    readonly domReadyCount: number;
+    readonly offset: number | null;
+  } | null>(null);
+  const pendingAttachmentInsertRef = useRef<{
+    readonly docKey: string;
+    readonly token: string;
+    readonly source: string;
+    readonly fallbackOffset: number | null;
+    readonly attemptedDom: boolean;
+  } | null>(null);
+  const onChangeMarkdownRef = useRef(onChangeMarkdown);
+  useEffect(() => {
+    onChangeMarkdownRef.current = onChangeMarkdown;
+  }, [onChangeMarkdown]);
   const snapshotResolversRef = useRef<Map<string, (doc: string) => void>>(new Map());
   const diagnosticsResolversRef = useRef<
     Map<string, (diag: MarkdownDomDiagnostics | null) => void>
@@ -419,9 +476,36 @@ export const MarkdownEditorSheet = forwardRef<
     [safeDomCall],
   );
 
+  /**
+   * Consumes any queued attachment insertion for the active document (from WebView
+   * eviction/reload or pre-DOM_READY completion), merges it into `latestMarkdownRef`,
+   * and notifies `onChangeMarkdown` so the note persists immediately.
+   */
+  const consumePendingAttachmentIntoDraft = useCallback((): boolean => {
+    const pending = pendingAttachmentInsertRef.current;
+    if (!pending || pending.docKey !== latestPayloadRef.current.docKey) {
+      return false;
+    }
+    pendingAttachmentInsertRef.current = null;
+    const nextDoc = insertAttachmentMarkdownIntoDoc(
+      latestMarkdownRef.current,
+      pending.source,
+      pending.fallbackOffset,
+    );
+    latestMarkdownRef.current = nextDoc;
+    latestPayloadRef.current = {
+      ...latestPayloadRef.current,
+      doc: nextDoc,
+    };
+    onChangeMarkdownRef.current?.(nextDoc);
+    return true;
+  }, []);
+
   const handleRecover = useCallback(() => {
-    // OS killed and recreated the WebView renderer process: automatically re-push
-    // the latest React Native draft (preserving intentional empty string "").
+    // OS killed and recreated the WebView renderer process: merge any pending
+    // attachment insertion that didn't land before eviction, then re-push the
+    // latest React Native draft (preserving intentional empty string "").
+    consumePendingAttachmentIntoDraft();
     const base = latestPayloadRef.current;
     revisionCounterRef.current += 1;
     const recoveryPayload: MarkdownDomLoadPayload = {
@@ -435,7 +519,7 @@ export const MarkdownEditorSheet = forwardRef<
     };
     latestPayloadRef.current = recoveryPayload;
     pushDocumentToDom(recoveryPayload);
-  }, [mode, positionStore, pushDocumentToDom, readOnly]);
+  }, [consumePendingAttachmentIntoDraft, mode, positionStore, pushDocumentToDom, readOnly]);
 
   const ownsWarmSlot = useWarmDomHostSlot(hostSlot ?? (surface === 'workbench' ? 'workbench' : 'primary'));
   const lifecycle = useWarmDomLifecycle({
@@ -455,10 +539,12 @@ export const MarkdownEditorSheet = forwardRef<
 
   const handleDomReady = useCallback(() => {
     domReadyRef.current = true;
+    domReadyCountRef.current += 1;
     const recovered = lifecycle.notifyDomReady();
     const pendingFocus = pendingFocusRef.current;
     pendingFocusRef.current = null;
     if (!recovered) {
+      consumePendingAttachmentIntoDraft();
       const payload = pendingFocus
         ? { ...latestPayloadRef.current, autoFocus: false }
         : latestPayloadRef.current;
@@ -471,7 +557,7 @@ export const MarkdownEditorSheet = forwardRef<
     if (inset > 0) {
       safeDomCall((target) => target.setKeyboardInset?.(inset));
     }
-  }, [domKeyboardInset, lifecycle, pushDocumentToDom, readOnly, safeDomCall]);
+  }, [consumePendingAttachmentIntoDraft, domKeyboardInset, lifecycle, pushDocumentToDom, readOnly, safeDomCall]);
 
   // Sync incoming prop changes for docKey / external revision cleanly into DOM
   // without clobbering imperative `loadDocument()` calls when mode toggles.
@@ -486,6 +572,9 @@ export const MarkdownEditorSheet = forwardRef<
 
     if (propKeyChanged) {
       pendingFocusRef.current = null;
+      pendingAttachmentInsertRef.current = null;
+      attachOriginRef.current = null;
+      lastDomSelectionRef.current = null;
     }
 
     const incomingRevision = revision ?? revisionCounterRef.current + 1;
@@ -554,9 +643,29 @@ export const MarkdownEditorSheet = forwardRef<
     [positionStore],
   );
 
-  // A short note under the editor when a tapped link cannot open (deleted, in
-  // the trash, or an app this build cannot show yet). Tap to dismiss.
-  const [linkNotice, setLinkNotice] = useState<string | null>(null);
+  // A short notice above the formatting bar for unopenable links or attach errors. Tap to dismiss.
+  const [linkNotice, setLinkNotice] = useState<{
+    readonly message: string;
+    readonly tone: 'neutral' | 'error';
+  } | null>(null);
+
+  const reportAttachError = useCallback(
+    (message: string) => {
+      const text = message.trim() || 'Could not attach the file.';
+      if (visible && showFormattingBar) {
+        // Rendered inside MarkdownFormattingBar's KeyboardStickyView above the bar
+        // so it stays visible above the keyboard without duplicating a global toast.
+        setLinkNotice({ message: text, tone: 'error' });
+        return;
+      }
+      showToast({
+        id: 'markdown-attach-error',
+        tone: 'error',
+        message: text,
+      });
+    },
+    [showFormattingBar, visible],
+  );
 
   const openRoutedLink = useCallback(
     (uri: string, label: string, kind: ItemLinkKind | undefined, extra?: { status?: 'trashed'; message?: string }) => {
@@ -565,7 +674,9 @@ export const MarkdownEditorSheet = forwardRef<
         ...(extra?.status ? { initialStatus: extra.status } : {}),
         ...(extra?.message ? { statusMessage: extra.message } : {}),
       });
-      if (!result.handled) setLinkNotice(extra?.message ?? unopenableItemLinkMessage(kind));
+      if (!result.handled) {
+        setLinkNotice({ message: extra?.message ?? unopenableItemLinkMessage(kind), tone: 'neutral' });
+      }
     },
     [],
   );
@@ -582,7 +693,7 @@ export const MarkdownEditorSheet = forwardRef<
     (plan: MobileItemLinkOpenPlan, kind: ItemLinkKind) => {
       switch (plan.kind) {
         case 'notice':
-          setLinkNotice(plan.message);
+          setLinkNotice({ message: plan.message, tone: 'neutral' });
           return;
         case 'note':
           if (onOpenNote) onOpenNote(plan.id);
@@ -707,32 +818,95 @@ export const MarkdownEditorSheet = forwardRef<
   );
 
   // ---- Attach (toolbar, `![[` Browse, pasted files) ----
-  const [attachRequest, setAttachRequest] = useState<{ token: string; query: string } | null>(null);
-  const [imageSearchOpen, setImageSearchOpen] = useState(false);
-  const [driveBrowseOpen, setDriveBrowseOpen] = useState(false);
+  const [attachFlow, setAttachFlow] = useState<AttachFlowState | null>(null);
   const [driveBrowseBusy, setDriveBrowseBusy] = useState(false);
   const [driveBrowseError, setDriveBrowseError] = useState<string | null>(null);
   const attachTokenRef = useRef<string | null>(null);
   const attachAbortRef = useRef<AbortController | null>(null);
+  const pendingAttachHandoffRef = useRef<{ readonly token: string; readonly run: () => void } | null>(null);
+  const attachHandoffTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const fetchedSyntaxRef = useRef<AttachmentSyntax | null>(null);
   const resolveSyntaxRef = useRef<(signal: AbortSignal) => Promise<AttachmentSyntax>>(async () => 'wiki');
+
+  const clearPendingAttachHandoff = useCallback(() => {
+    pendingAttachHandoffRef.current = null;
+    if (attachHandoffTimerRef.current !== null) {
+      clearTimeout(attachHandoffTimerRef.current);
+      attachHandoffTimerRef.current = null;
+    }
+  }, []);
 
   /** Answers one attach request. A request that was already replaced or cancelled is ignored. */
   const finishAttachment = useCallback(
     (token: string | null, source: string | null) => {
       if (!token || attachTokenRef.current !== token) return;
+      clearPendingAttachHandoff();
+      const origin = attachOriginRef.current;
+      attachOriginRef.current = null;
       attachTokenRef.current = null;
       attachAbortRef.current?.abort();
       attachAbortRef.current = null;
-      setAttachRequest(null);
-      setImageSearchOpen(false);
-      setDriveBrowseOpen(false);
+      setAttachFlow(null);
       setDriveBrowseBusy(false);
       setDriveBrowseError(null);
-      safeDomCall((target) => target.completeAttachment?.(token, source ?? ''));
+
+      const activeDocKey = latestPayloadRef.current.docKey;
+      if (origin && origin.docKey !== activeDocKey) {
+        return;
+      }
+
+      if (!source) {
+        if (domReadyRef.current && (!origin || domReadyCountRef.current === origin.domReadyCount)) {
+          safeDomCall((target) => target.completeAttachment?.(token, ''));
+        }
+        return;
+      }
+
+      const fallbackOffset = origin?.offset ?? null;
+
+      // Case 1: WebView has not reached DOM_READY yet — queue insertion until DOM_READY.
+      if (!domReadyRef.current) {
+        pendingAttachmentInsertRef.current = {
+          docKey: activeDocKey,
+          token,
+          source,
+          fallbackOffset,
+          attemptedDom: false,
+        };
+        return;
+      }
+
+      // Case 2: WebView is live (including after a reload that finished before upload)
+      // or may be mid-eviction before firing its recovery DOM_READY. Always delegate to
+      // the live WebView via `completeAttachment` so keystrokes typed during upload are
+      // never clobbered by a native `loadDocument`. When the WebView already reloaded
+      // since the attach began (`reloadedSinceAttach`), pass `fallbackOffset` (`>= 0`
+      // or `-1`) so the DOM recovers the wiped range without overriding intentional
+      // trigger cancellations in non-reloaded sessions. Keep a recovery copy until the
+      // DOM acknowledges `onAttachmentCompleted(token, ...)`.
+      const reloadedSinceAttach =
+        origin !== null && domReadyCountRef.current > origin.domReadyCount;
+      pendingAttachmentInsertRef.current = {
+        docKey: activeDocKey,
+        token,
+        source,
+        fallbackOffset,
+        attemptedDom: true,
+      };
+      if (reloadedSinceAttach) {
+        safeDomCall((target) => target.completeAttachment?.(token, source, fallbackOffset ?? -1));
+      } else {
+        safeDomCall((target) => target.completeAttachment?.(token, source));
+      }
     },
-    [safeDomCall],
+    [clearPendingAttachHandoff, safeDomCall],
   );
+
+  const handleAttachmentCompleted = useCallback((token: string, _applied: boolean) => {
+    const pending = pendingAttachmentInsertRef.current;
+    if (!pending || pending.token !== token) return;
+    pendingAttachmentInsertRef.current = null;
+  }, []);
 
   const cancelPendingAttachment = useCallback(() => {
     finishAttachment(attachTokenRef.current, null);
@@ -766,14 +940,23 @@ export const MarkdownEditorSheet = forwardRef<
       attachmentSourceForItem: (itemId, signal) =>
         hostRef.current?.attachmentSourceForItem?.(itemId, signal) ?? Promise.resolve(null),
       ...(deviceAttach?.pickers ? { pickers: deviceAttach.pickers } : {}),
-      onError: (message) => setLinkNotice(message),
+      ...(deviceAttach?.convertHeicToJpeg ? { convertHeicToJpeg: deviceAttach.convertHeicToJpeg } : {}),
+      ...(deviceAttach?.deleteTempFile ? { deleteTempFile: deviceAttach.deleteTempFile } : {}),
+      onError: (message) => {
+        if (attachTokenRef.current !== null) {
+          reportAttachError(message);
+        }
+      },
     });
   }, [
     attachDestination,
     attachTarget,
+    deviceAttach?.convertHeicToJpeg,
+    deviceAttach?.deleteTempFile,
     deviceAttach?.pickers,
     deviceUploader,
     notePath,
+    reportAttachError,
     resolvedApiClient,
     resolvedIsOffline,
     surfaceCapabilities.attach,
@@ -793,17 +976,28 @@ export const MarkdownEditorSheet = forwardRef<
       allAttachSources.length > 0);
 
   const attachActions = useMemo(() => {
-    const sourceAction = (source: MarkdownAttachSource) => ({ id: `source:${source.id}`, label: source.label });
+    const iconForSource = (sourceId: string): ActionSheetIconComponent => {
+      if (sourceId === 'photo-library') return ImageIcon;
+      if (sourceId === 'camera') return Camera;
+      if (sourceId === 'browse-files') return FileText;
+      if (sourceId === 'browse-drive') return HardDrive;
+      return Paperclip;
+    };
+    const sourceAction = (source: MarkdownAttachSource) => ({
+      id: `source:${source.id}`,
+      label: source.label,
+      icon: iconForSource(source.id),
+    });
     const hasCustomDriveSource = allAttachSources.some((source) => source.id === 'browse-drive');
     const leading = allAttachSources.filter((source) => source.id === 'photo-library' || source.id === 'camera');
     const trailing = allAttachSources.filter((source) => source.id !== 'photo-library' && source.id !== 'camera');
     return [
       ...leading.map(sourceAction),
       ...(host?.searchImages && host.attachmentSourceForItem
-        ? [{ id: 'drive-image', label: 'Image from Drive' }]
+        ? [{ id: 'drive-image', label: 'Image from Drive', icon: ImageIcon }]
         : []),
       ...(canBrowseDrive && !hasCustomDriveSource
-        ? [{ id: 'browse-drive', label: 'Browse Drive' }]
+        ? [{ id: 'browse-drive', label: 'Browse Drive', icon: HardDrive }]
         : []),
       ...trailing.map(sourceAction),
     ];
@@ -818,7 +1012,13 @@ export const MarkdownEditorSheet = forwardRef<
         return;
       }
       attachTokenRef.current = token;
-      setAttachRequest({ token, query });
+      attachOriginRef.current = {
+        token,
+        docKey: latestPayloadRef.current.docKey,
+        domReadyCount: domReadyCountRef.current,
+        offset: lastDomSelectionRef.current?.head ?? null,
+      };
+      setAttachFlow({ phase: 'menu', token, query });
     },
     [attachActions.length, cancelPendingAttachment, safeDomCall],
   );
@@ -826,35 +1026,89 @@ export const MarkdownEditorSheet = forwardRef<
   // A pending attach belongs to the document it was started in.
   useEffect(() => {
     cancelPendingAttachment();
+    pendingAttachmentInsertRef.current = null;
+    attachOriginRef.current = null;
+    lastDomSelectionRef.current = null;
     setLinkNotice(null);
   }, [cancelPendingAttachment, docKey]);
-  useEffect(() => () => attachAbortRef.current?.abort(), []);
+  useEffect(
+    () => () => {
+      clearPendingAttachHandoff();
+      attachAbortRef.current?.abort();
+    },
+    [clearPendingAttachHandoff],
+  );
+
+  // Launch the chosen native picker or follow-up sheet strictly AFTER the Attach
+  // ActionSheet `<Modal>` has unmounted. On iOS, waiting for UIKit's modal teardown
+  // prevents PHPickerViewController / UIImagePickerController / UIDocumentPickerViewController
+  // and follow-up modals from being silently dropped by UIKit.
+  const attachMenuVisible = attachFlow?.phase === 'menu';
+  useEffect(() => {
+    if (attachMenuVisible) return;
+    const handoff = pendingAttachHandoffRef.current;
+    if (!handoff) return;
+    pendingAttachHandoffRef.current = null;
+    const execute = () => {
+      if (attachTokenRef.current !== handoff.token) return;
+      handoff.run();
+    };
+    if (Platform.OS === 'ios') {
+      if (attachHandoffTimerRef.current !== null) {
+        clearTimeout(attachHandoffTimerRef.current);
+      }
+      attachHandoffTimerRef.current = setTimeout(() => {
+        attachHandoffTimerRef.current = null;
+        execute();
+      }, IOS_MODAL_DISMISS_HANDOFF_MS);
+      return;
+    }
+    execute();
+  }, [attachMenuVisible]);
 
   const handleAttachAction = useCallback(
     (id: string) => {
-      const request = attachRequest;
-      if (!request) return;
+      if (attachFlow?.phase !== 'menu') return;
+      const { token, query } = attachFlow;
       if (id === 'drive-image') {
-        setImageSearchOpen(true);
+        pendingAttachHandoffRef.current = {
+          token,
+          run: () => setAttachFlow({ phase: 'image-search', token, query }),
+        };
+        setAttachFlow({ phase: 'running', token, query });
         return;
       }
       if (id === 'browse-drive') {
         setDriveBrowseError(null);
-        setDriveBrowseOpen(true);
+        pendingAttachHandoffRef.current = {
+          token,
+          run: () => setAttachFlow({ phase: 'drive-browse', token, query }),
+        };
+        setAttachFlow({ phase: 'running', token, query });
         return;
       }
       const source = allAttachSources.find((entry) => `source:${entry.id}` === id);
       if (!source) {
-        finishAttachment(request.token, null);
+        finishAttachment(token, null);
         return;
       }
-      setAttachRequest(null);
-      void source
-        .run({ query: request.query })
-        .then((markdown) => finishAttachment(request.token, markdown))
-        .catch(() => finishAttachment(request.token, null));
+      pendingAttachHandoffRef.current = {
+        token,
+        run: () => {
+          void source
+            .run({ query })
+            .then((markdown) => finishAttachment(token, markdown))
+            .catch((err) => {
+              if (attachTokenRef.current === token) {
+                reportAttachError(err instanceof Error ? err.message : 'Could not attach the file.');
+              }
+              finishAttachment(token, null);
+            });
+        },
+      };
+      setAttachFlow({ phase: 'running', token, query });
     },
-    [allAttachSources, attachRequest, finishAttachment],
+    [allAttachSources, attachFlow, finishAttachment, reportAttachError],
   );
 
   const resolveNotesAttachmentSyntax = useCallback(
@@ -973,7 +1227,7 @@ export const MarkdownEditorSheet = forwardRef<
     (item: ImageSearchItem) => {
       const token = attachTokenRef.current;
       const sourceFor = hostRef.current?.attachmentSourceForItem;
-      setImageSearchOpen(false);
+      setAttachFlow((prev) => (prev ? { ...prev, phase: 'running' } : null));
       if (!sourceFor) {
         finishAttachment(token, null);
         return;
@@ -983,9 +1237,14 @@ export const MarkdownEditorSheet = forwardRef<
       attachAbortRef.current = controller;
       void sourceFor(item.id, controller.signal)
         .then((markdown) => finishAttachment(token, markdown))
-        .catch(() => finishAttachment(token, null));
+        .catch((err) => {
+          if (!controller.signal.aborted) {
+            reportAttachError(err instanceof Error ? err.message : 'Could not attach image from Drive.');
+          }
+          finishAttachment(token, null);
+        });
     },
-    [finishAttachment],
+    [finishAttachment, reportAttachError],
   );
 
   const handleToolbarAttach = useCallback(() => {
@@ -1075,6 +1334,9 @@ export const MarkdownEditorSheet = forwardRef<
     (stateJson: string) => {
       try {
         const parsed = JSON.parse(stateJson) as MarkdownFormatState;
+        if (parsed.selection && typeof parsed.selection.head === 'number') {
+          lastDomSelectionRef.current = parsed.selection;
+        }
         setFormatState(parsed);
         modeRef.current = parsed.mode;
         setModeState(parsed.mode);
@@ -1126,8 +1388,21 @@ export const MarkdownEditorSheet = forwardRef<
   );
 
   const flushMarkdown = useCallback((): Promise<string> => {
+    const mergeUnacknowledgedPending = (doc: string): string => {
+      const pending = pendingAttachmentInsertRef.current;
+      if (!pending || pending.docKey !== latestPayloadRef.current.docKey) {
+        return doc;
+      }
+      pendingAttachmentInsertRef.current = null;
+      const nextDoc = insertAttachmentMarkdownIntoDoc(doc, pending.source, pending.fallbackOffset);
+      latestMarkdownRef.current = nextDoc;
+      latestPayloadRef.current = { ...latestPayloadRef.current, doc: nextDoc };
+      onChangeMarkdownRef.current?.(nextDoc);
+      return nextDoc;
+    };
+
     if (!lifecycle.domReady || !domRef.current?.requestSnapshot) {
-      return Promise.resolve(latestMarkdownRef.current);
+      return Promise.resolve(mergeUnacknowledgedPending(latestMarkdownRef.current));
     }
     requestSeqRef.current += 1;
     const requestId = `md_snap_${requestSeqRef.current}`;
@@ -1135,12 +1410,12 @@ export const MarkdownEditorSheet = forwardRef<
       const timeout = setTimeout(() => {
         if (snapshotResolversRef.current.has(requestId)) {
           snapshotResolversRef.current.delete(requestId);
-          resolve(latestMarkdownRef.current);
+          resolve(mergeUnacknowledgedPending(latestMarkdownRef.current));
         }
       }, 1500);
       snapshotResolversRef.current.set(requestId, (doc) => {
         clearTimeout(timeout);
-        resolve(doc);
+        resolve(mergeUnacknowledgedPending(doc));
       });
       safeDomCall((target) => target.requestSnapshot?.(requestId));
     });
@@ -1189,6 +1464,9 @@ export const MarkdownEditorSheet = forwardRef<
         const switching = payload.docKey !== latestPayloadRef.current.docKey;
         if (switching) {
           pendingFocusRef.current = null;
+          pendingAttachmentInsertRef.current = null;
+          attachOriginRef.current = null;
+          lastDomSelectionRef.current = null;
         }
         const fullPayload: MarkdownDomLoadPayload = {
           docKey: payload.docKey,
@@ -1393,6 +1671,41 @@ export const MarkdownEditorSheet = forwardRef<
     </View>
   ) : null;
 
+  const linkNoticeBanner = linkNotice ? (
+    <Pressable
+      testID="md-link-notice"
+      onPress={() => setLinkNotice(null)}
+      accessibilityRole={linkNotice.tone === 'error' ? 'alert' : 'button'}
+      accessibilityHint="Dismisses this message"
+      accessibilityLiveRegion={linkNotice.tone === 'error' ? 'assertive' : 'polite'}
+      style={[
+        styles.linkNotice,
+        {
+          backgroundColor: linkNotice.tone === 'error' ? colors.bgElevated : colors.bgSubtle,
+          borderTopColor: linkNotice.tone === 'error' ? colors.statusErr : colors.borderHairline,
+          paddingHorizontal: spacing.md,
+          paddingVertical: spacing.sm,
+        },
+      ]}
+    >
+      {linkNotice.tone === 'error' ? (
+        <CircleAlert size={15} color={colors.statusErr} strokeWidth={2} />
+      ) : null}
+      <Text
+        style={[
+          typography.caption,
+          styles.linkNoticeText,
+          { color: linkNotice.tone === 'error' ? colors.statusErr : colors.textSecondary },
+        ]}
+      >
+        {linkNotice.message}
+      </Text>
+      {linkNotice.tone === 'error' ? (
+        <X size={14} color={colors.textMuted} strokeWidth={2} />
+      ) : null}
+    </Pressable>
+  ) : null;
+
   return (
     <View
       testID={testID}
@@ -1458,6 +1771,7 @@ export const MarkdownEditorSheet = forwardRef<
                   onOpenItemLink={handleOpenItemLink}
                   onItemLinkLongPress={handleItemLinkLongPress}
                   onRequestAttach={handleRequestAttach}
+                  onAttachmentCompleted={handleAttachmentCompleted}
                   onOpenAttachment={handleOpenAttachment}
                   contentMaxWidth={contentMaxWidth}
                   onSavePosition={handleSavePosition}
@@ -1465,26 +1779,7 @@ export const MarkdownEditorSheet = forwardRef<
               ) : null}
             </WarmDomEditorHost>
 
-            {visible && linkNotice ? (
-              <Pressable
-                testID="md-link-notice"
-                onPress={() => setLinkNotice(null)}
-                accessibilityRole="button"
-                accessibilityHint="Dismisses this message"
-                accessibilityLiveRegion="polite"
-                style={[
-                  styles.linkNotice,
-                  {
-                    backgroundColor: colors.bgSubtle,
-                    borderTopColor: colors.borderHairline,
-                    paddingHorizontal: spacing.md,
-                    paddingVertical: spacing.sm,
-                  },
-                ]}
-              >
-                <Text style={[typography.caption, { color: colors.textSecondary }]}>{linkNotice}</Text>
-              </Pressable>
-            ) : null}
+            {visible && !showFormattingBar ? linkNoticeBanner : null}
 
             {visible && showFormattingBar ? (
               <MarkdownFormattingBar
@@ -1496,6 +1791,7 @@ export const MarkdownEditorSheet = forwardRef<
                 onDismissKeyboard={handleDismissKeyboard}
                 openedOffset={resolvedToolbarOpenedOffset}
                 applyBottomSafeArea={resolvedApplyBottomSafeArea}
+                topSlot={linkNoticeBanner}
               />
             ) : null}
           </View>
@@ -1511,30 +1807,62 @@ export const MarkdownEditorSheet = forwardRef<
             testID="md-item-link-search"
           />
 
-          <MarkdownActionSheet
+          <ActionSheet
             visible={itemLinkMenu !== null}
             title={itemLinkMenu?.label || 'Item link'}
             actions={[
-              { id: 'open', label: 'Open' },
-              ...(readOnly ? [] : [{ id: 'edit', label: 'Edit link' }]),
-              { id: 'copy', label: 'Copy link' },
+              {
+                id: 'open',
+                label: 'Open',
+                icon: ExternalLink,
+                dismissOnPress: false,
+                testID: 'md-item-link-menu-open',
+                onPress: () => handleItemLinkMenuAction('open'),
+              },
+              ...(readOnly
+                ? []
+                : [
+                    {
+                      id: 'edit',
+                      label: 'Edit link',
+                      icon: Pencil,
+                      dismissOnPress: false,
+                      testID: 'md-item-link-menu-edit',
+                      onPress: () => handleItemLinkMenuAction('edit'),
+                    },
+                  ]),
+              {
+                id: 'copy',
+                label: 'Copy link',
+                icon: Copy,
+                dismissOnPress: false,
+                testID: 'md-item-link-menu-copy',
+                onPress: () => handleItemLinkMenuAction('copy'),
+              },
             ]}
-            onSelect={handleItemLinkMenuAction}
             onDismiss={() => setItemLinkMenu(null)}
             testID="md-item-link-menu"
           />
 
-          <MarkdownActionSheet
-            visible={attachRequest !== null && !imageSearchOpen && !driveBrowseOpen}
+          <ActionSheet
+            visible={attachFlow?.phase === 'menu'}
             title="Attach"
-            actions={attachActions}
-            onSelect={handleAttachAction}
+            actions={attachActions.map(
+              (action): ActionSheetAction => ({
+                id: action.id,
+                label: action.label,
+                icon: action.icon,
+                dismissOnPress: false,
+                testID: `md-attach-menu-${action.id}`,
+                onPress: () => handleAttachAction(action.id),
+              }),
+            )}
             onDismiss={cancelPendingAttachment}
             testID="md-attach-menu"
           />
 
           <DriveFilePickerSheet
-            visible={driveBrowseOpen}
+            visible={attachFlow?.phase === 'drive-browse'}
             title="Browse Drive"
             confirmLabel="Insert"
             apiClient={resolvedApiClient}
@@ -1552,10 +1880,10 @@ export const MarkdownEditorSheet = forwardRef<
           />
 
           <MarkdownSearchSheet<ImageSearchItem>
-            visible={imageSearchOpen}
+            visible={attachFlow?.phase === 'image-search'}
             title="Image from Drive"
             placeholder="Search Drive images…"
-            initialQuery={attachRequest?.query ?? ''}
+            initialQuery={attachFlow?.query ?? ''}
             emptyHint="Type to search images in Drive."
             search={searchDriveImages}
             onSelect={handlePickDriveImage}
@@ -1571,6 +1899,13 @@ export const MarkdownEditorSheet = forwardRef<
 const styles = StyleSheet.create({
   linkNotice: {
     borderTopWidth: StyleSheet.hairlineWidth,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  linkNoticeText: {
+    flex: 1,
+    minWidth: 0,
   },
   outer: {
     flex: 1,

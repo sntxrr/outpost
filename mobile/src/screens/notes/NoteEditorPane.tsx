@@ -790,6 +790,7 @@ export function NoteEditorPane({
           autoFocus={target.kind === 'note'}
           host={host}
           apiClient={apiClient}
+          cacheStore={cacheStore}
           isOffline={isOffline}
           notePath={snapshot.doc?.path ?? undefined}
           {...(attachmentSyntax ? { attachmentSyntax } : {})}
