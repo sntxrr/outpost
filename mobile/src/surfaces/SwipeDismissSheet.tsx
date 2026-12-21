@@ -131,6 +131,14 @@ export interface SwipeDismissSheetProps {
 
 interface SwipeDismissSheetContextValue {
   readonly dismiss: () => void;
+}
+
+/**
+ * Shared scroll-coordination context provided by gesture-dismissible hosts
+ * (`SwipeDismissSheet` and `OverlayDetailHost`) so inner `ScrollView` / `FlatList`
+ * panes scroll normally and hand off downward drags to the host once `scrollY <= 0`.
+ */
+export interface SwipeDismissScrollContextValue {
   readonly registerScrollGesture: (gesture: NativeScrollGesture) => () => void;
   readonly touchInScrollSV: SharedValue<boolean>;
   readonly scrollOffsetSV: SharedValue<number>;
@@ -145,6 +153,10 @@ function writeSV<T>(shared: SharedValue<T>, next: T): void {
 }
 
 const SwipeDismissSheetContext = createContext<SwipeDismissSheetContextValue | null>(null);
+const SwipeDismissScrollContext = createContext<SwipeDismissScrollContextValue | null>(null);
+
+/** Provider mounted by swipe-dismiss hosts to coordinate nested scrollable bodies. */
+export const SwipeDismissScrollProvider = SwipeDismissScrollContext.Provider;
 
 /** Dismiss the enclosing `SwipeDismissSheet` (runs the unsaved-changes guard and close animation). */
 export function useSwipeDismissSheet(): { readonly dismiss: () => void } | null {
@@ -660,16 +672,19 @@ function SwipeDismissSheetHost({
     return { opacity: 1 - progress };
   });
 
-  const contextValue = useMemo<SwipeDismissSheetContextValue>(
+  const sheetContextValue = useMemo<SwipeDismissSheetContextValue>(
+    () => ({ dismiss }),
+    [dismiss],
+  );
+  const scrollContextValue = useMemo<SwipeDismissScrollContextValue>(
     () => ({
-      dismiss,
       registerScrollGesture,
       touchInScrollSV,
       scrollOffsetSV,
       activeScrollIdSV,
       testID,
     }),
-    [activeScrollIdSV, dismiss, registerScrollGesture, scrollOffsetSV, testID, touchInScrollSV],
+    [activeScrollIdSV, registerScrollGesture, scrollOffsetSV, testID, touchInScrollSV],
   );
 
   const surfaceStyle: ViewStyle = isBottomSheet
@@ -739,8 +754,10 @@ function SwipeDismissSheetHost({
                   />
                 </View>
               ) : null}
-              <SwipeDismissSheetContext.Provider value={contextValue}>
-                <View style={styles.content}>{children}</View>
+              <SwipeDismissSheetContext.Provider value={sheetContextValue}>
+                <SwipeDismissScrollContext.Provider value={scrollContextValue}>
+                  <View style={styles.content}>{children}</View>
+                </SwipeDismissScrollContext.Provider>
               </SwipeDismissSheetContext.Provider>
             </Animated.View>
           </Animated.View>
@@ -793,16 +810,21 @@ function allocateScrollableId(): number {
   return nextScrollableId;
 }
 
-interface SheetScrollableBinding {
+export interface SwipeDismissScrollableBinding {
   readonly gesture: NativeScrollGesture | null;
   readonly handleScroll: (event: NativeSyntheticEvent<NativeScrollEvent>) => void;
 }
 
-function useSheetScrollable(
-  userOnScroll: ((event: NativeSyntheticEvent<NativeScrollEvent>) => void) | null | undefined,
-  gestureTestID: string | undefined,
-): SheetScrollableBinding {
-  const ctx = useContext(SwipeDismissSheetContext);
+/**
+ * Connects any scrollable view (`ScrollView`, `FlatList`, `KeyboardAwareScrollView`)
+ * to an enclosing `SwipeDismissSheet` or `OverlayDetailHost` so downward drags at
+ * `scrollY <= 0` smoothly drag and dismiss the host while normal scrolling works untouched.
+ */
+export function useSwipeDismissScrollable(
+  userOnScroll?: ((event: NativeSyntheticEvent<NativeScrollEvent>) => void) | null,
+  gestureTestID?: string,
+): SwipeDismissScrollableBinding {
+  const ctx = useContext(SwipeDismissScrollContext);
   const [id] = useState(allocateScrollableId);
   const ownOffsetSV = useSharedValue(0);
 
@@ -862,17 +884,18 @@ export interface SwipeDismissSheetScrollViewProps extends ScrollViewProps {
 }
 
 /**
- * `ScrollView` for content inside `SwipeDismissSheet`: scrolls normally, and once it is at
- * the top a further downward drag moves (and can dismiss) the sheet.
+ * `ScrollView` for content inside `SwipeDismissSheet` or `OverlayDetailHost`:
+ * scrolls normally, and once it is at the top a further downward drag moves
+ * (and can dismiss) the enclosing sheet or overlay.
  */
 export const SwipeDismissSheetScrollView = forwardRef<React.ComponentRef<typeof ScrollView>, SwipeDismissSheetScrollViewProps>(
   function SwipeDismissSheetScrollView({ onScroll, gestureTestID, ...rest }, ref) {
-    const { gesture, handleScroll } = useSheetScrollable(onScroll, gestureTestID);
+    const { gesture, handleScroll } = useSwipeDismissScrollable(onScroll, gestureTestID);
     const scroll = (
       <ScrollView
         ref={ref}
-        bounces={false}
-        overScrollMode="never"
+        bounces={gesture ? false : undefined}
+        overScrollMode={gesture ? 'never' : undefined}
         scrollEventThrottle={16}
         keyboardShouldPersistTaps="handled"
         {...rest}
@@ -894,11 +917,11 @@ export function SwipeDismissSheetFlatList<T>({
   gestureTestID,
   ...rest
 }: SwipeDismissSheetFlatListProps<T>) {
-  const { gesture, handleScroll } = useSheetScrollable(onScroll, gestureTestID);
+  const { gesture, handleScroll } = useSwipeDismissScrollable(onScroll, gestureTestID);
   const list = (
     <FlatList<T>
-      bounces={false}
-      overScrollMode="never"
+      bounces={gesture ? false : undefined}
+      overScrollMode={gesture ? 'never' : undefined}
       scrollEventThrottle={16}
       keyboardShouldPersistTaps="handled"
       {...rest}

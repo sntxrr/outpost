@@ -2,11 +2,12 @@ import type { OutpostApiClient } from '@outpost/api-client';
 import { useInfiniteQuery, useQueryClient } from '@tanstack/react-query';
 import { ChevronRight, FolderOpen, WifiOff } from 'lucide-react-native';
 import React, { useCallback, useMemo, useState } from 'react';
-import { ActivityIndicator, FlatList, Pressable, StyleSheet, Text, View } from 'react-native';
+import { ActivityIndicator, Pressable, StyleSheet, Text, View } from 'react-native';
 
 import { useOptionalCoreRuntime, useOptionalMobileRuntime } from '@/core';
 import { ShareLinkSheet, type ShareLinkTarget } from '@/shares';
 import type { CacheStore } from '@/storage';
+import { SwipeDismissSheetFlatList } from '@/surfaces';
 import { TagPicker, tagsQueryKeys } from '@/tags';
 import { chromeMetrics, useTheme } from '@/theme';
 
@@ -321,8 +322,9 @@ export function DriveOverlayPreview({
             </Text>
           </View>
         ) : (
-          <FlatList
+          <SwipeDismissSheetFlatList
             testID="drive-folder-overlay-list"
+            gestureTestID="drive-folder-overlay-list-native"
             removeClippedSubviews={false}
             data={folderItems}
             keyExtractor={(child) => child.id}

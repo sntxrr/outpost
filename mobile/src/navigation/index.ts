@@ -171,9 +171,12 @@ export {
 export { OutpostMark, type OutpostMarkProps } from './OutpostMark';
 export {
   DeletedAppLinkChip,
+  OverlayDetailFlatList,
   OverlayDetailHost,
+  OverlayDetailScrollView,
   registerLazyWave2OverlayRenderers,
   registerLazyWave3OverlayRenderers,
+  useOverlayDetailScrollCoordinator,
   type CalendarEventDetailOverlayComponentProps,
   type DeletedAppLinkChipProps,
   type DriveOverlayComponentProps,
