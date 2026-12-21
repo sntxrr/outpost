@@ -38,7 +38,7 @@ function RootNavigator({ fontsReady }: { readonly fontsReady: boolean }) {
     };
     return (
       <>
-        <StatusBar style={theme.colorMode === 'dark' ? 'light' : 'dark'} />
+        <StatusBar style={theme.colorMode === 'dark' ? 'light' : 'dark'} animated={false} />
         <Gate2ComposerHarness autoVerify />
       </>
     );
@@ -52,7 +52,7 @@ function RootNavigator({ fontsReady }: { readonly fontsReady: boolean }) {
     };
     return (
       <>
-        <StatusBar style={theme.colorMode === 'dark' ? 'light' : 'dark'} />
+        <StatusBar style={theme.colorMode === 'dark' ? 'light' : 'dark'} animated={false} />
         <Gate1MarkdownHarness autoVerify />
       </>
     );
@@ -71,6 +71,7 @@ function RootNavigator({ fontsReady }: { readonly fontsReady: boolean }) {
       <Stack.Screen name="index" />
       <Stack.Screen name="(tabs)" />
       <Stack.Screen name="sign-in" />
+      <Stack.Screen name="oauth/callback" options={{ animation: 'none' }} />
       {__DEV__ ? <Stack.Screen name="dev-composer-gate2" /> : null}
       {__DEV__ ? <Stack.Screen name="dev-markdown-gate1" /> : null}
     </Stack>
@@ -78,7 +79,7 @@ function RootNavigator({ fontsReady }: { readonly fontsReady: boolean }) {
 
   return (
     <>
-      <StatusBar style={theme.colorMode === 'dark' ? 'light' : 'dark'} />
+      <StatusBar style={theme.colorMode === 'dark' ? 'light' : 'dark'} animated={false} />
       {isDevHarnessRoute ? stack : <AuthGate>{stack}</AuthGate>}
     </>
   );

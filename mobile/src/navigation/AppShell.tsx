@@ -910,12 +910,6 @@ export function AppShell({
     [],
   );
 
-  const handleLongPressItem = useCallback((item: LongPressNavItem) => {
-    setLongPressedItem(item);
-    setIsScrubbing(false);
-    void Haptics.selectionAsync().catch(() => undefined);
-  }, []);
-
   const dismissLongPress = useCallback(() => {
     setLongPressedItem(null);
     setIsScrubbing(false);
@@ -1039,12 +1033,7 @@ export function AppShell({
                       <View style={styles.horizontalShell}>
                         <ConnectedNavigationRail
                           activeRoute={activeRoute}
-                          canShowWorkbench={layout.canShowWorkbench}
-                          workbenchOpen={workbenchOpen}
                           onSelectApp={handleSelectApp}
-                          onSelectSettings={handleSelectSettings}
-                          onToggleWorkbench={toggleWorkbench}
-                          onLongPressItem={handleLongPressItem}
                           onScrubPreview={handleScrubPreview}
                         />
                         {contentColumn}
@@ -1273,6 +1262,8 @@ const styles = StyleSheet.create({
   horizontalShell: {
     flex: 1,
     flexDirection: 'row',
+    width: '100%',
+    overflow: 'hidden',
   },
   mainColumn: {
     flex: 1,
@@ -1282,6 +1273,9 @@ const styles = StyleSheet.create({
   },
   topBannerSlot: {
     flexShrink: 0,
+    width: '100%',
+    minWidth: 0,
+    overflow: 'hidden',
   },
   workspaceRow: {
     flex: 1,
