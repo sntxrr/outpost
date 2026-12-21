@@ -29,6 +29,7 @@ import {
   type DurableWave2StagingStore,
 } from '@/storage';
 import { createNodeSqliteDriver } from '@/storage/node-sqlite-adapter';
+import { ToastHost, resetToastStore } from '@/surfaces';
 import { ThemeProvider, getPaletteTokens } from '@/theme';
 
 import { CalendarScreen } from './CalendarScreen';
@@ -1004,7 +1005,10 @@ async function renderCalendarScreen(
       initialMetrics={{ ...TEST_SAFE_AREA_METRICS, frame: { x: 0, y: 0, width, height } }}
     >
       <ThemeProvider initialMode="light">
-        <QueryClientProvider client={queryClient}>{ui}</QueryClientProvider>
+        <QueryClientProvider client={queryClient}>
+          {ui}
+          <ToastHost />
+        </QueryClientProvider>
       </ThemeProvider>
     </SafeAreaProvider>,
   );
@@ -1012,6 +1016,7 @@ async function renderCalendarScreen(
 }
 
 function clearActiveQueryClients(): void {
+  resetToastStore();
   while (activeQueryClients.length > 0) {
     activeQueryClients.pop()?.clear();
   }
@@ -1165,7 +1170,7 @@ describe('Slice 2: TimeGrid long-press create, event drag & resize with Undo toa
     });
 
     // Undo toast appears and reverts the event back to 09:00..10:00
-    const undoBtn = await screen.findByTestId('calendar-undo-button');
+    const undoBtn = await screen.findByTestId('toast-action');
     await fireEvent.press(undoBtn);
 
     await waitFor(() => {
@@ -1220,7 +1225,7 @@ describe('Slice 2: TimeGrid long-press create, event drag & resize with Undo toa
       timezone: 'UTC',
     });
 
-    const undoBtn = await screen.findByTestId('calendar-undo-button');
+    const undoBtn = await screen.findByTestId('toast-action');
     await fireEvent.press(undoBtn);
 
     await waitFor(() => {
@@ -1461,6 +1466,123 @@ describe('Slice 3: Guest-email confirmation, offline attendee hold (#1113), and 
     expect(snap.items[0]?.lastErrorCode).toBe(
       CALENDAR_QUEUE_ERROR_CODES.ATTENDEE_NOTIFY_REQUIRES_FOREGROUND_CONFIRMATION,
     );
+  });
+
+  it('never prompts to notify guests when dragging a solo synced Event (has_guests=false, participation="accepted", organizer=self)', async () => {
+    const soloSyncedEvt: CalendarEventResource = {
+      id: 'evt_synced_solo_drag',
+      calendar_id: SYNCED_CAL.id,
+      summary: 'Solo Focus',
+      start: '2026-12-09T09:00:00',
+      end: '2026-12-09T10:00:00',
+      editable_start: true,
+      recurring: false,
+      etag: '"solo-drag-1"',
+      has_guests: false,
+      participation: 'accepted',
+    };
+    const api = createMockCalendarApi({
+      calendars: [WORK_CAL, SYNCED_CAL],
+      events: [soloSyncedEvt],
+      eventDocs: {
+        [soloSyncedEvt.id]: makeDocFromResource(soloSyncedEvt, {
+          organizer: 'Alice.Sync@Gmail.COM',
+          has_guests: false,
+          participation: 'accepted',
+          attendees: ['Alice.Sync@Gmail.COM'],
+          attendee_statuses: [
+            { email: 'Alice.Sync@Gmail.COM', is_self: true, status: 'accepted' },
+          ],
+        }),
+      },
+    });
+
+    await renderCalendarScreen(
+      <CalendarScreen
+        apiClient={api.client}
+        initialView="day"
+        initialDate="2026-12-09"
+        now={new Date('2026-12-09T08:00:00Z')}
+        deviceTimeZone="UTC"
+      />,
+    );
+
+    await screen.findByTestId('calendar-grid-event-evt_synced_solo_drag');
+    await firePan2D('calendar-grid-event-drag-evt_synced_solo_drag', {
+      updates: [{ translationY: 60 }],
+      end: { translationY: 60 },
+    });
+
+    await waitFor(() => {
+      expect(api.patchCalls).toHaveLength(1);
+    });
+    expect(screen.queryByTestId('calendar-gesture-guest-confirm-modal')).toBeNull();
+  });
+
+  it('never prompts to notify guests when offline-dragging an uncached synced solo Event (has_guests=false, participation="accepted") and cancels the queued patch on Undo', async () => {
+    queueHarness = await createRealDurableQueueHarness();
+    const uncachedSoloEvt: CalendarEventResource = {
+      id: 'evt_synced_solo_offline',
+      calendar_id: SYNCED_CAL.id,
+      summary: 'Offline Solo Sync',
+      start: '2026-12-09T09:00:00',
+      end: '2026-12-09T10:00:00',
+      editable_start: true,
+      recurring: false,
+      etag: '"solo-off-1"',
+      has_guests: false,
+      participation: 'accepted',
+    };
+    const api = createMockCalendarApi({
+      calendars: [WORK_CAL, SYNCED_CAL],
+      events: [uncachedSoloEvt],
+      eventDocs: {},
+    });
+
+    const offlineQueryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: 60_000 } },
+    });
+    activeQueryClients.push(offlineQueryClient);
+    offlineQueryClient.setQueryData(CALENDAR_QUERY_KEYS.calendars, [WORK_CAL, SYNCED_CAL]);
+    offlineQueryClient.setQueryData(
+      CALENDAR_QUERY_KEYS.occurrences('2026-12-09', '2026-12-10', 'UTC'),
+      { items: [uncachedSoloEvt], incomplete: false },
+    );
+
+    await renderCalendarScreen(
+      <CalendarScreen
+        apiClient={api.client}
+        queueEngine={queueHarness.engine}
+        wave2StagingStore={queueHarness.stagingStore}
+        isOffline
+        initialView="day"
+        initialDate="2026-12-09"
+        now={new Date('2026-12-09T08:00:00Z')}
+        deviceTimeZone="UTC"
+      />,
+      { queryClient: offlineQueryClient },
+    );
+
+    await screen.findByTestId('calendar-grid-event-evt_synced_solo_offline');
+    await firePan2D('calendar-grid-event-drag-evt_synced_solo_offline', {
+      updates: [{ translationY: 60 }],
+      end: { translationY: 60 },
+    });
+
+    await waitFor(async () => {
+      const pending = await queueHarness!.durable.listPendingChanges();
+      expect(pending).toHaveLength(1);
+    });
+    expect(screen.queryByTestId('calendar-gesture-guest-confirm-modal')).toBeNull();
+    const [queued] = await queueHarness.durable.listPendingChanges();
+    expect((queued?.payload as Record<string, unknown>).hasExternalAttendees).toBe(false);
+
+    // Tapping Undo cancels the queued offline drag patch by mutation ID cleanly (0 pending items)
+    await fireEvent.press(await screen.findByTestId('toast-action'));
+    await waitFor(async () => {
+      const pending = await queueHarness!.durable.listPendingChanges();
+      expect(pending).toHaveLength(0);
+    });
   });
 
   it('shows "This event / All events" prompt online for repeating events (shifting master date on All events, locking fixed-weekday cross-day moves) and refuses offline recurring drags', async () => {
@@ -1810,7 +1932,7 @@ describe('Slice 4: Day-to-day drag in portrait Week Stacked and Month views pres
     });
 
     // Undo reverts back to Dec 9 14:30..15:45
-    await fireEvent.press(await screen.findByTestId('calendar-undo-button'));
+    await fireEvent.press(await screen.findByTestId('toast-action'));
     await waitFor(() => {
       expect(api.patchCalls).toHaveLength(2);
     });
@@ -2249,7 +2371,7 @@ describe('Slice 5: Interactive Tasks calendar chips — tick in Agenda/Day (onli
     expect(api.patchCalls).toHaveLength(0);
 
     // Undo toast reverts T-77 back to 2026-12-09 09:00
-    await fireEvent.press(await screen.findByTestId('calendar-undo-button'));
+    await fireEvent.press(await screen.findByTestId('toast-action'));
     await waitFor(() => {
       expect(api.snoozeCalls).toHaveLength(2);
     });
@@ -2313,6 +2435,7 @@ describe('Slice 5: Interactive Tasks calendar chips — tick in Agenda/Day (onli
     await cleanup();
     monthRender.queryClient.clear();
     clearMockGestures();
+    resetToastStore();
 
     // 3) Offline drag in portrait Stacked Week -> enqueues via #1117 enqueueTaskSnooze + Undo toast!
     queueHarness = await createRealDurableQueueHarness();
@@ -2347,12 +2470,14 @@ describe('Slice 5: Interactive Tasks calendar chips — tick in Agenda/Day (onli
       dueDate: '2026-12-11',
       timezone: 'UTC',
     });
-    expect(await screen.findByTestId('calendar-undo-button')).toBeTruthy();
+    expect(await screen.findByTestId('toast-action')).toBeTruthy();
   });
 });
 
 describe('Slice 7 (#1148): Day grid opaque elevated drag, resize proximity, day-to-day drag with Undo, and empty-slot dashed drag', () => {
-  afterEach(() => {
+  afterEach(async () => {
+    await cleanup();
+    clearActiveQueryClients();
     clearMockGestures();
     jest.restoreAllMocks();
   });
@@ -2568,7 +2693,7 @@ describe('Slice 7 (#1148): Day grid opaque elevated drag, resize proximity, day-
     });
 
     // Undo toast reverts day-to-day move
-    const undoBtn = await screen.findByTestId('calendar-undo-button');
+    const undoBtn = await screen.findByTestId('toast-action');
     await fireEvent.press(undoBtn);
     await waitFor(() => {
       expect(api.patchCalls).toHaveLength(2);
