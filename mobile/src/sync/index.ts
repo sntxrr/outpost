@@ -6,6 +6,7 @@ export {
   type RunDeltaCatchUpOptions,
 } from './catch-up';
 export {
+  DEFAULT_HEALTH_PROBE_INTERVAL_MS,
   DEFAULT_SSE_HEALTHY_CONNECTION_MS,
   DEFAULT_SSE_INITIAL_BACKOFF_MS,
   DEFAULT_SSE_MAX_BACKOFF_MS,
@@ -13,6 +14,7 @@ export {
   type MobileSyncEngine,
   type MobileSyncEngineOptions,
   type SyncBackoffConfig,
+  type SyncHealthProbeConfig,
 } from './engine';
 export {
   composeInvalidationRegistries,
@@ -30,10 +32,15 @@ export {
   type SyncPillarInvalidator,
 } from './invalidation';
 export {
+  DEFAULT_HEALTH_PROBE_TIMEOUT_MS,
   DEFAULT_OFFLINE_DEBOUNCE_MS,
   classifyReachabilityFailure,
+  createInstanceHealthProbe,
   createInstanceReachabilityTracker,
   type ClassifyReachabilityFailureInput,
+  type CreateInstanceHealthProbeOptions,
+  type InstanceHealthProbe,
+  type InstanceHealthProbeOutcome,
   type InstanceReachabilityListener,
   type InstanceReachabilityTracker,
   type InstanceReachabilityTrackerOptions,

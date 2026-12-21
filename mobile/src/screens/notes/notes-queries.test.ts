@@ -1,5 +1,9 @@
+import type { OutpostApiClient } from '@outpost/api-client';
+
+import { MOBILE_REQUEST_PRIORITY_HEADER } from '@/core/http';
 import {
   ALL_NOTES_SCOPE,
+  NOTE_FOLDER_LISTING_CONCURRENCY,
   PINNED_NOTES_SCOPE,
   RECENTLY_DELETED_SCOPE,
   aggregateNoteTags,
@@ -8,6 +12,7 @@ import {
   deriveNoteFoldersFromItems,
   countNoteItems,
   countNotesFromFolderList,
+  fetchNoteFolderTree,
   filterNoteItemsForScope,
   isNoteTrashEntry,
   noteListPreview,
@@ -217,5 +222,82 @@ describe('Recently deleted entries', () => {
     expect(trashEntryName(md)).toBe('Plan');
     expect(trashEntryFolder(md)).toBe('Work');
     expect(trashEntryName(dir)).toBe('Old');
+  });
+});
+
+describe('fetchNoteFolderTree BFS throttling', () => {
+  it('bounds concurrent subfolder BFS requests to <= 2 and marks them background priority', async () => {
+    expect(NOTE_FOLDER_LISTING_CONCURRENCY).toBeLessThanOrEqual(2);
+
+    let inFlightSubfolders = 0;
+    let peakSubfolders = 0;
+    const seenSubfolderPriorities: (string | undefined)[] = [];
+    const gates: (() => void)[] = [];
+
+    const apiClient = {
+      GET: jest.fn(async (route: string, init?: { params?: { query?: Record<string, unknown> }; headers?: Record<string, string> }) => {
+        if (route === '/api/v1/notes/folders') {
+          return {
+            response: new Response(null, { status: 200 }),
+            data: {
+              items: [
+                { id: 'root', name: 'Notes', path: 'Notes' },
+                { id: 'r1', name: 'R1', path: 'Notes/R1' },
+                { id: 'r2', name: 'R2', path: 'Notes/R2' },
+                { id: 'r3', name: 'R3', path: 'Notes/R3' },
+                { id: 'r4', name: 'R4', path: 'Notes/R4' },
+              ],
+              note_counts: [],
+              pinned_count: 0,
+            },
+          };
+        }
+        if (route === '/api/v1/drive/items') {
+          inFlightSubfolders += 1;
+          peakSubfolders = Math.max(peakSubfolders, inFlightSubfolders);
+          seenSubfolderPriorities.push(init?.headers?.[MOBILE_REQUEST_PRIORITY_HEADER]);
+          const parentId = String(init?.params?.query?.parent_id ?? '');
+          await new Promise<void>((resolve) => {
+            gates.push(resolve);
+          });
+          inFlightSubfolders -= 1;
+          return {
+            response: new Response(null, { status: 200 }),
+            data: {
+              items:
+                parentId === 'root'
+                  ? [
+                      {
+                        id: 'child_1',
+                        kind: 'folder',
+                        name: 'Child 1',
+                        path: 'Notes/Child 1',
+                        has_subfolders: false,
+                      },
+                    ]
+                  : [],
+              next_cursor: null,
+            },
+          };
+        }
+        throw new Error(`Unexpected GET ${route}`);
+      }),
+    } as unknown as OutpostApiClient;
+
+    const treePromise = fetchNoteFolderTree(apiClient);
+    for (let step = 0; step < 10; step += 1) {
+      await Promise.resolve();
+      while (gates.length > 0) {
+        const release = gates.shift()!;
+        release();
+      }
+      await Promise.resolve();
+    }
+
+    const result = await treePromise;
+    expect(peakSubfolders).toBeLessThanOrEqual(2);
+    expect(seenSubfolderPriorities.length).toBeGreaterThanOrEqual(5);
+    expect(seenSubfolderPriorities.every((p) => p === 'background')).toBe(true);
+    expect((result.items ?? []).map((f) => f.id)).toContain('child_1');
   });
 });
