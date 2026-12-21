@@ -2,7 +2,7 @@ import type { OutpostApiClient } from '@outpost/api-client';
 import { QueryClient } from '@tanstack/react-query';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react-native';
 import React from 'react';
-import { Dimensions, Linking, StyleSheet } from 'react-native';
+import { Dimensions, Linking, Platform, StyleSheet } from 'react-native';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 
 import {
@@ -30,10 +30,12 @@ import {
 } from './appearance-sync';
 import {
   buildNotificationPreferencePatchBody,
+  classifyNotificationPermissionSnapshot,
   deriveInstancePushStatus,
   fetchNotificationPreferences,
   fetchPushDevices,
   normalizeServerNotificationPreferences,
+  openOsNotificationSettings,
   patchNotificationPreferences,
   removePushDevice,
   updateMobilePushDeviceEnabled,
@@ -42,6 +44,7 @@ import {
   buildNotificationDiagnosticRows,
   buildWebAdminMobilePushUrl,
   createPlaceholderNotificationsState,
+  formatBadgeStyleHelpText,
   NotificationsSettingsScreen,
   partitionNotificationDevices,
   sortNotificationDevices,
@@ -96,9 +99,9 @@ describe('Settings -> NotificationsSettingsScreen', () => {
     jest.restoreAllMocks();
   });
 
-  it('builds valid HTTPS Admin -> General URLs and rejects insecure or malformed URLs', () => {
+  it('builds valid HTTPS Admin -> General URLs with #mobile-push anchor and rejects insecure or malformed URLs', () => {
     expect(buildWebAdminMobilePushUrl('https://outpost.example.com/mail')).toBe(
-      'https://outpost.example.com/admin/general',
+      'https://outpost.example.com/admin/general#mobile-push',
     );
     expect(buildWebAdminMobilePushUrl('http://insecure.example.com')).toBeNull();
     expect(buildWebAdminMobilePushUrl('https://user:pass@outpost.example.com')).toBeNull();
@@ -848,10 +851,12 @@ function makeMeCapabilities(overrides?: {
 
 function createLiveMockApiClient(options?: {
   preferences?: Partial<MockPreferencesPayload>;
+  preferencesStatus?: number;
   capabilities?: MeCapabilities | null;
   capabilitiesStatus?: number;
   devices?: MockServerPushDevice[];
   devicesStatus?: number;
+  subscriptionsStatus?: number;
   mobilePushEnabled?: boolean;
   mobilePushRevoked?: boolean;
   webPushEnabled?: boolean;
@@ -927,6 +932,13 @@ function createLiveMockApiClient(options?: {
 
   const GET = jest.fn(async (path: string) => {
     if (path === '/api/v1/me/preferences') {
+      const status = options?.preferencesStatus ?? 200;
+      if (status !== 200) {
+        return {
+          response: { ok: false, status, headers: makeHeaders() },
+          error: { title: 'Bad Gateway' },
+        };
+      }
       return {
         response: {
           ok: true,
@@ -979,6 +991,13 @@ function createLiveMockApiClient(options?: {
       };
     }
     if (path === '/api/v1/push/subscriptions') {
+      const status = options?.subscriptionsStatus ?? 200;
+      if (status !== 200) {
+        return {
+          response: { ok: false, status, headers: makeHeaders() },
+          error: { title: 'Unavailable' },
+        };
+      }
       return {
         response: { ok: true, status: 200, headers: makeHeaders() },
         data: { items: [], enabled: false },
@@ -1939,7 +1958,9 @@ describe('Settings -> NotificationsSettingsScreen (live wiring #1184)', () => {
     });
 
     await fireEvent.press(screen.getByTestId('notifications-fix-instance-push'));
-    expect(openWebBrowser).toHaveBeenCalledWith('https://outpost.example.test/admin/general');
+    expect(openWebBrowser).toHaveBeenCalledWith(
+      'https://outpost.example.test/admin/general#mobile-push',
+    );
   });
 
   it('handles pending registration retry, 412 preference conflicts, and revoked Instance push status cleanly', async () => {
@@ -2193,5 +2214,511 @@ describe('Settings -> NotificationsSettingsScreen (live wiring #1184)', () => {
         /Reminder store unavailable/,
       );
     });
+  });
+
+  it('classifies Android 13+ never-asked permission (denied + canAskAgain: true) as undetermined and renders Allow notifications', async () => {
+    expect(
+      classifyNotificationPermissionSnapshot({
+        granted: false,
+        status: 'denied',
+        canAskAgain: true,
+      }),
+    ).toBe('undetermined');
+    expect(
+      classifyNotificationPermissionSnapshot({
+        granted: false,
+        status: 'denied',
+        canAskAgain: false,
+      }),
+    ).toBe('denied');
+    expect(
+      classifyNotificationPermissionSnapshot({
+        granted: false,
+        status: 'denied',
+        canAskAgain: undefined,
+      }),
+    ).toBe('denied');
+    expect(
+      classifyNotificationPermissionSnapshot({
+        granted: false,
+        status: 'undetermined',
+        canAskAgain: false,
+      }),
+    ).toBe('denied');
+    expect(
+      classifyNotificationPermissionSnapshot({
+        granted: false,
+        status: 'unavailable',
+        canAskAgain: false,
+      }),
+    ).toBeNull();
+
+    const mock = createLiveMockApiClient({ devices: [] });
+    const perms = createFakePermissionsAdapter({
+      granted: false,
+      status: 'denied',
+      canAskAgain: true,
+    });
+    const push = createFakePushManager({
+      osPermission: 'undetermined',
+      osNotificationsEnabled: false,
+      registrationState: 'unregistered',
+      remotePushCoverage: 'unknown',
+      remotePushActive: false,
+    });
+    const { Wrapper } = createRuntimeWrappers({
+      apiClient: mock.apiClient,
+      pushManager: push.manager,
+    });
+
+    await render(
+      <Wrapper>
+        <NotificationsSettingsScreen
+          nowMs={FIXED_NOW_MS}
+          platform="android"
+          permissionsAdapter={perms.adapter}
+        />
+      </Wrapper>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('notifications-fix-os-permission')).toHaveTextContent(
+        'Allow notifications',
+      );
+      expect(screen.getByTestId('notifications-check-os-permission')).not.toHaveTextContent(
+        /Blocked in system settings/i,
+      );
+    });
+  });
+
+  it('syncs Badge style segmented control with the shared React Query preferences cache on cold relaunch and cross-device updates', async () => {
+    const queryClient = createTestQueryClient();
+    queryClient.setQueryData(APPEARANCE_PREFERENCES_QUERY_KEY, {
+      badge_mode: 'count',
+      mail_desktop_notifications: true,
+      mail_followup_desktop_notifications: true,
+      calendar_desktop_notifications: true,
+      tasks_desktop_notifications: true,
+      etag: '"prefs-cached"',
+    });
+
+    const mock = createLiveMockApiClient({
+      preferences: {
+        badge_mode: 'count',
+        etag: '"prefs-v1"',
+      },
+    });
+    const push = createFakePushManager();
+    const perms = createFakePermissionsAdapter({ granted: true, status: 'granted' });
+    const { Wrapper } = createRuntimeWrappers({
+      apiClient: mock.apiClient,
+      pushManager: push.manager,
+      queryClient,
+    });
+
+    await render(
+      <Wrapper>
+        <NotificationsSettingsScreen
+          nowMs={FIXED_NOW_MS}
+          permissionsAdapter={perms.adapter}
+        />
+      </Wrapper>,
+    );
+
+    // Cold relaunch: immediately reflects cached badge_mode ('count') without defaulting to 'dot'.
+    expect(
+      screen.getByTestId('notifications-badge-mode-count').props.accessibilityState,
+    ).toMatchObject({ selected: true });
+
+    // Cross-device sync updates the shared React Query cache while NotificationsSettingsScreen stays mounted.
+    await act(async () => {
+      queryClient.setQueryData(APPEARANCE_PREFERENCES_QUERY_KEY, {
+        badge_mode: 'off',
+        mail_desktop_notifications: true,
+        mail_followup_desktop_notifications: true,
+        calendar_desktop_notifications: true,
+        tasks_desktop_notifications: true,
+        etag: '"prefs-v2"',
+      });
+    });
+
+    await waitFor(() => {
+      expect(
+        screen.getByTestId('notifications-badge-mode-off').props.accessibilityState,
+      ).toMatchObject({ selected: true });
+      expect(
+        screen.getByTestId('notifications-badge-mode-count').props.accessibilityState,
+      ).toMatchObject({ selected: false });
+    });
+  });
+
+  it('shows unavailable states instead of false-negative facts when preferences/devices fail with 502 or proxy 404, while keeping Allow notifications enabled offline', async () => {
+    const offlineMock = createLiveMockApiClient({
+      preferencesStatus: 502,
+      capabilitiesStatus: 502,
+      devicesStatus: 502,
+      subscriptionsStatus: 502,
+    });
+    const perms = createFakePermissionsAdapter({
+      granted: false,
+      status: 'denied',
+      canAskAgain: true,
+    });
+    const push = createFakePushManager({
+      initialized: false,
+      osPermission: 'undetermined',
+      osNotificationsEnabled: false,
+      instancePushStatus: 'unknown',
+      registrationState: 'unregistered',
+      remotePushCoverage: 'unknown',
+      remotePushActive: false,
+      lastPushAt: null,
+      lastError: null,
+    });
+    const { Wrapper } = createRuntimeWrappers({
+      apiClient: offlineMock.apiClient,
+      pushManager: push.manager,
+      capabilities: [],
+    });
+
+    const view = await render(
+      <Wrapper>
+        <NotificationsSettingsScreen
+          nowMs={FIXED_NOW_MS}
+          permissionsAdapter={perms.adapter}
+        />
+      </Wrapper>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('notifications-check-categories')).toHaveTextContent(
+        /Unavailable while offline/i,
+      );
+      expect(screen.getByTestId('notifications-check-instance-push')).toHaveTextContent(
+        /Unavailable while offline/i,
+      );
+      expect(screen.getByTestId('notifications-devices-count')).toHaveTextContent(
+        /Unavailable while offline/i,
+      );
+    });
+
+    expect(screen.getByTestId('notifications-check-categories')).not.toHaveTextContent(
+      /All four notification categories are turned off/i,
+    );
+    expect(screen.getByTestId('notifications-check-instance-push')).not.toHaveTextContent(
+      /Off on this Instance/i,
+    );
+    expect(screen.getByTestId('notifications-devices-count')).not.toHaveTextContent(
+      /0 signed-up devices/i,
+    );
+    expect(screen.queryByTestId('notifications-fix-categories')).toBeNull();
+    expect(screen.queryByTestId('notifications-fix-instance-push')).toBeNull();
+
+    // OS permission action remains enabled offline; category switches report disabled accessibilityState.
+    expect(
+      screen.getByTestId('notifications-fix-os-permission').props.accessibilityState,
+    ).toEqual({ disabled: false });
+    expect(
+      screen.getByTestId('notifications-category-switch-mail').props.accessibilityState,
+    ).toEqual({ disabled: true });
+    expect(
+      screen.getByTestId('notifications-refresh-devices').props.accessibilityState,
+    ).toEqual({ disabled: false });
+
+    await view.unmount();
+
+    // Proxy/upstream 404 on /api/v1/push/devices when capabilities & subscriptions also fail
+    // must NOT falsely claim "Needs Outpost server 1.0.4 or later".
+    const proxy404Mock = createLiveMockApiClient({
+      preferencesStatus: 502,
+      capabilitiesStatus: 502,
+      devicesStatus: 404,
+      subscriptionsStatus: 502,
+    });
+    const { Wrapper: ProxyWrapper } = createRuntimeWrappers({
+      apiClient: proxy404Mock.apiClient,
+      pushManager: push.manager,
+      capabilities: [],
+    });
+
+    await render(
+      <ProxyWrapper>
+        <NotificationsSettingsScreen
+          nowMs={FIXED_NOW_MS}
+          permissionsAdapter={perms.adapter}
+        />
+      </ProxyWrapper>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('notifications-check-instance-push')).toHaveTextContent(
+        /Unavailable while offline/i,
+      );
+    });
+    expect(screen.getByTestId('notifications-check-instance-push')).not.toHaveTextContent(
+      /Needs Outpost server/i,
+    );
+  });
+
+  it('gates Sync reminders and local-alert subtitle on OS notification permission', async () => {
+    const mock = createLiveMockApiClient({
+      mobilePushEnabled: false,
+      devices: [],
+    });
+    const push = createFakePushManager({
+      osPermission: 'denied',
+      osNotificationsEnabled: false,
+      instancePushStatus: 'disabled',
+      registrationState: 'unregistered',
+      remotePushCoverage: 'inactive',
+      remotePushActive: false,
+      lastPushAt: null,
+    });
+    const localReminders = createFakeLocalReminders(false);
+    const perms = createFakePermissionsAdapter({
+      granted: false,
+      status: 'denied',
+      canAskAgain: false,
+    });
+    const { Wrapper } = createRuntimeWrappers({
+      apiClient: mock.apiClient,
+      pushManager: push.manager,
+      localReminders: localReminders.handle,
+    });
+
+    const view = await render(
+      <Wrapper>
+        <NotificationsSettingsScreen
+          nowMs={FIXED_NOW_MS}
+          permissionsAdapter={perms.adapter}
+        />
+      </Wrapper>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('notifications-fix-this-device')).toHaveTextContent(
+        'Sync reminders',
+      );
+    });
+
+    // Subtitle must NOT claim local alerts are active when OS permission is denied.
+    expect(screen.getByTestId('notifications-this-device-section')).toHaveTextContent(
+      /Allow device notifications to use local reminder alerts/i,
+    );
+    expect(screen.getByTestId('notifications-this-device-section')).not.toHaveTextContent(
+      /Using local alerts on this device/i,
+    );
+
+    await fireEvent.press(screen.getByTestId('notifications-fix-this-device'));
+    await waitFor(() => {
+      expect(screen.getByTestId('notifications-status-feedback')).toHaveTextContent(
+        /Allow notifications in system settings before syncing reminders/i,
+      );
+    });
+    expect(localReminders.refresh).not.toHaveBeenCalled();
+
+    await view.unmount();
+
+    // When OS permission is undetermined, Sync reminders prompts contextually and aborts if denied.
+    const undeterminedPerms = createFakePermissionsAdapter({
+      granted: false,
+      status: 'undetermined',
+      canAskAgain: true,
+    });
+    undeterminedPerms.requestPermissionsAsync.mockResolvedValueOnce({
+      granted: false,
+      status: 'denied',
+      canAskAgain: false,
+    });
+    const undeterminedPush = createFakePushManager(
+      {
+        osPermission: 'undetermined',
+        osNotificationsEnabled: false,
+        instancePushStatus: 'disabled',
+        registrationState: 'unregistered',
+        remotePushCoverage: 'inactive',
+        remotePushActive: false,
+        lastPushAt: null,
+      },
+      {
+        requestOsPermission: async () => {
+          await undeterminedPerms.adapter.requestPermissionsAsync();
+          undeterminedPush.emit({ osPermission: 'denied', osNotificationsEnabled: false });
+          return 'denied';
+        },
+      },
+    );
+    const { Wrapper: UndeterminedWrapper } = createRuntimeWrappers({
+      apiClient: mock.apiClient,
+      pushManager: undeterminedPush.manager,
+      localReminders: localReminders.handle,
+    });
+
+    await render(
+      <UndeterminedWrapper>
+        <NotificationsSettingsScreen
+          nowMs={FIXED_NOW_MS}
+          permissionsAdapter={undeterminedPerms.adapter}
+        />
+      </UndeterminedWrapper>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('notifications-fix-this-device')).toHaveTextContent(
+        'Sync reminders',
+      );
+    });
+
+    await fireEvent.press(screen.getByTestId('notifications-fix-this-device'));
+    await waitFor(() => {
+      expect(undeterminedPush.requestOsPermission).toHaveBeenCalledTimes(1);
+      expect(screen.getByTestId('notifications-status-feedback')).toHaveTextContent(
+        /Allow notifications in system settings before syncing reminders/i,
+      );
+    });
+    expect(localReminders.refresh).not.toHaveBeenCalled();
+  });
+
+  it('renders platform-accurate Badge style help text for iPhone, iPad, and Android', async () => {
+    expect(formatBadgeStyleHelpText('ios', false)).toBe(
+      'On iPhone, Dot hides the home screen badge and Count shows unread Inbox mail plus due tasks. Inside Outpost, Dot and Count both work.',
+    );
+    expect(formatBadgeStyleHelpText('ios', true)).toBe(
+      'On iPad, Dot hides the home screen badge and Count shows unread Inbox mail plus due tasks. Inside Outpost, Dot and Count both work.',
+    );
+    expect(formatBadgeStyleHelpText('android', false)).toBe(
+      'On Android, launcher badges reflect active notifications. Inside Outpost, Dot and Count both work.',
+    );
+
+    const androidView = await renderNotifications({
+      props: { platform: 'android' },
+    });
+    expect(screen.getByTestId('notifications-badge-iphone-help')).toHaveTextContent(
+      /On Android, launcher badges reflect active notifications\. Inside Outpost, Dot and Count both work\./,
+    );
+    await androidView.unmount();
+
+    const originalIsPad = (Platform as { isPad?: boolean }).isPad;
+    Object.defineProperty(Platform, 'isPad', { value: true, configurable: true });
+    try {
+      await renderNotifications({
+        props: { platform: 'ios' },
+      });
+      expect(screen.getByTestId('notifications-badge-iphone-help')).toHaveTextContent(
+        /On iPad, Dot hides the home screen badge/,
+      );
+    } finally {
+      Object.defineProperty(Platform, 'isPad', { value: originalIsPad, configurable: true });
+    }
+  });
+
+  it('uses explicit high-contrast switch and segmented control styling in light and dark modes', async () => {
+    const darkView = await renderNotifications({ mode: 'dark', paletteId: 'graphite' });
+    const darkSwitch = screen.getByTestId('notifications-category-switch-mail');
+    const darkSwitchStyle = StyleSheet.flatten(darkSwitch.props.style);
+    expect(darkSwitch.props.tintColor).toBe('#4b5563');
+    expect(darkSwitch.props.onTintColor).toBe('#3b82f6');
+    expect(darkSwitchStyle.backgroundColor).toBe('#4b5563');
+    expect(darkSwitch.props.thumbTintColor).toBe('#f1f3f7');
+    expect(darkSwitch.props.thumbTintColor).not.toBe('#1a1d24');
+
+    const darkThisDeviceSwitch = screen.getByTestId('notifications-this-device-switch');
+    expect(darkThisDeviceSwitch.props.tintColor).toBe('#4b5563');
+    expect(darkThisDeviceSwitch.props.thumbTintColor).toBe('#f1f3f7');
+
+    const darkTrackStyle = StyleSheet.flatten(
+      screen.getByTestId('notifications-badge-mode-control').props.style,
+    );
+    const darkSelectedStyle = StyleSheet.flatten(
+      screen.getByTestId('notifications-badge-mode-dot').props.style,
+    );
+    expect(darkTrackStyle.backgroundColor).toBe('#0b0c0f');
+    expect(darkSelectedStyle.backgroundColor).not.toBe('#1a1d24');
+    expect(darkSelectedStyle.backgroundColor).not.toBe(darkTrackStyle.backgroundColor);
+    expect(darkSelectedStyle.borderWidth).toBeGreaterThanOrEqual(1);
+    await darkView.unmount();
+
+    const lightView = await renderNotifications({ mode: 'light', paletteId: 'graphite' });
+    const lightSwitch = screen.getByTestId('notifications-category-switch-mail');
+    const lightSwitchStyle = StyleSheet.flatten(lightSwitch.props.style);
+    expect(lightSwitch.props.tintColor).toBe('#94a3b8');
+    expect(lightSwitch.props.onTintColor).toBe('#2563eb');
+    expect(lightSwitchStyle.backgroundColor).toBe('#94a3b8');
+    expect(lightSwitch.props.thumbTintColor).toBe('#ffffff');
+    await lightView.unmount();
+  });
+
+  it('lists only enabled local reminder categories in This device copy and uses outpost-push openNotificationSettings with Linking fallback', async () => {
+    const base = createPlaceholderNotificationsState({ nowMs: FIXED_NOW_MS });
+
+    const onlyCalendar = await renderNotifications({
+      props: {
+        state: {
+          ...base,
+          instancePushStatus: 'disabled',
+          localRemindersActive: true,
+          categories: {
+            mail: false,
+            mailFollowup: false,
+            calendar: true,
+            tasks: false,
+          },
+        },
+      },
+    });
+    expect(screen.getByTestId('notifications-check-this-device')).toHaveTextContent(
+      /Local alerts cover Calendar reminders\./,
+    );
+    expect(screen.getByTestId('notifications-this-device-section')).toHaveTextContent(
+      /synced Calendar reminders\./,
+    );
+    await onlyCalendar.unmount();
+
+    const allLocalOff = await renderNotifications({
+      props: {
+        state: {
+          ...base,
+          instancePushStatus: 'disabled',
+          localRemindersActive: true,
+          categories: {
+            mail: true,
+            mailFollowup: false,
+            calendar: false,
+            tasks: false,
+          },
+        },
+      },
+    });
+    expect(screen.getByTestId('notifications-check-this-device')).toHaveTextContent(
+      /No local reminder categories are turned on/,
+    );
+    expect(screen.getByTestId('notifications-this-device-section')).toHaveTextContent(
+      /No local reminder categories are turned on/,
+    );
+    await allLocalOff.unmount();
+
+    // openOsNotificationSettings: prefers outpost-push bridge method, falls back to Linking.openSettings()
+    const fallback = jest.fn(async () => undefined);
+    const nativeTrue = jest.fn(async () => true);
+    await openOsNotificationSettings({
+      pushBridge: { openNotificationSettings: nativeTrue },
+      openFallbackSettings: fallback,
+    });
+    expect(nativeTrue).toHaveBeenCalledTimes(1);
+    expect(fallback).not.toHaveBeenCalled();
+
+    const nativeFalse = jest.fn(async () => false);
+    await openOsNotificationSettings({
+      pushBridge: { openNotificationSettings: nativeFalse },
+      openFallbackSettings: fallback,
+    });
+    expect(nativeFalse).toHaveBeenCalledTimes(1);
+    expect(fallback).toHaveBeenCalledTimes(1);
+
+    await openOsNotificationSettings({
+      pushBridge: {},
+      openFallbackSettings: fallback,
+    });
+    expect(fallback).toHaveBeenCalledTimes(2);
   });
 });
