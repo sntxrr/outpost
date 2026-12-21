@@ -26,7 +26,7 @@ import {
   type TrashImpactWarning,
 } from '@/shares';
 import type { CacheStore, DurableNotesStagingStore } from '@/storage';
-import { TwoPaneLayout, shadowTokenToStyle } from '@/surfaces';
+import { TwoPaneLayout } from '@/surfaces';
 import { useTheme } from '@/theme';
 
 import { NotesDetailPane, type NotesDetailSlotProps, type NotesDetailTarget } from './NoteDetailSeam';
@@ -146,7 +146,7 @@ function NotesScreenInner({
   const queryClient = useQueryClient();
   const layout = useResponsiveLayout();
   const { theme, effectiveSurface } = useTheme();
-  const { colors, radii, shadows, spacing, typography } = theme;
+  const { colors, radii, spacing, typography } = theme;
   const drawerMode = resolveAppDrawerMode(layout.windowWidth, layout.isPhone);
   const isTwoPane = layout.paneCount === 2;
 
@@ -865,11 +865,6 @@ function NotesScreenInner({
     </View>
   );
 
-  const bannerShadow =
-    effectiveSurface === 'inset' || effectiveSurface === 'hybrid'
-      ? shadowTokenToStyle(shadows.shadowOverlay)
-      : undefined;
-
   return (
     <AppDrawer
       testID="notes-app-drawer"
@@ -901,7 +896,6 @@ function NotesScreenInner({
                 borderRadius: effectiveSurface === 'flat' ? radii.xs : radii.md,
                 margin: spacing.md,
               },
-              bannerShadow,
             ]}
           >
             <Text

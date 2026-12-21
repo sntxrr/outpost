@@ -292,7 +292,7 @@ describe('DriveScreen (live Drive browser)', () => {
     const view = await render(
       <SafeAreaProvider initialMetrics={metrics}>
         <QueryClientProvider client={queryClient}>
-          <ThemeProvider initialMode="light" initialSurface={viewport.surface ?? 'inset'}>
+          <ThemeProvider initialMode="light">
             <DriveScreen cacheStore={cacheStore} availableOffline={controller} jobPollIntervalMs={10} {...props} />
           </ThemeProvider>
         </QueryClientProvider>
@@ -626,7 +626,7 @@ describe('DriveScreen (live Drive browser)', () => {
     const onDismiss = jest.fn();
     const job = (id: string, status: S3Job['status']): S3Job => ({ id, operation: 'trash', status, attempts: 1, name: 'Report.pdf' });
     await render(
-      <ThemeProvider initialMode="light" initialSurface="inset">
+      <ThemeProvider initialMode="light">
         <DriveJobsBanner
           jobs={[
             { id: 'job_failed', job: job('job_failed', 'failed') },

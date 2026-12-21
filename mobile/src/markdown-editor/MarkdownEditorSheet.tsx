@@ -38,8 +38,8 @@ import { DriveFilePickerSheet } from '@/screens/drive/DriveFilePickerSheet';
 import type { DriveUploadPickers } from '@/screens/drive/device-upload-pickers';
 import type { DriveItem } from '@/screens/drive/drive-logic';
 import type { CacheStore } from '@/storage';
-import { HairlineDivider, shadowTokenToStyle } from '@/surfaces';
-import { surfaceMetrics, useTheme } from '@/theme';
+import { HairlineDivider } from '@/surfaces';
+import { useTheme } from '@/theme';
 
 import {
   createDeviceAttachSources,
@@ -355,19 +355,14 @@ export const MarkdownEditorSheet = forwardRef<
   });
   const [lastLoadLatencyMs, setLastLoadLatencyMs] = useState<number | null>(null);
 
-  const resolvedSurface = layout.isPhone ? 'phone' : theme.savedSurface;
-  const activeSurfaceMetrics = surfaceMetrics[resolvedSurface];
+  const resolvedSurface = theme.effectiveSurface;
+  const activeSurfaceMetrics = theme.surfaceMetrics;
   const resolvedFramed = framed ?? showHeader;
-  const isInsetTablet = resolvedFramed && !layout.isPhone && activeSurfaceMetrics.workSurfaceMargin > 0;
-  const insetTabletBottomMargin = isInsetTablet ? activeSurfaceMetrics.workSurfaceMargin : 0;
   const resolvedToolbarOpenedOffset =
-    toolbarOpenedOffset ??
-    bottomChromeInset.height + insetTabletBottomMargin + extraBottomOffset;
+    toolbarOpenedOffset ?? bottomChromeInset.height + extraBottomOffset;
   const resolvedApplyBottomSafeArea =
     applyBottomSafeArea ??
-    (!bottomChromeInset.consumesBottomSafeArea &&
-      bottomChromeInset.height === 0 &&
-      insetTabletBottomMargin === 0);
+    (!bottomChromeInset.consumesBottomSafeArea && bottomChromeInset.height === 0);
   const domKeyboardInset =
     keyboardHeight > 0
       ? Math.max(0, Math.round(keyboardHeight - resolvedToolbarOpenedOffset))
@@ -1229,12 +1224,7 @@ export const MarkdownEditorSheet = forwardRef<
     ],
   );
 
-  const { colors, radii, spacing, typography, shadows } = theme;
-  const sheetShadow =
-    resolvedFramed && activeSurfaceMetrics.workSurfaceUsesShadow
-      ? shadowTokenToStyle(shadows.shadowSheet)
-      : undefined;
-  const isCardedInset = resolvedFramed && resolvedSurface === 'inset';
+  const { colors, radii, spacing, typography } = theme;
 
   const headerNode = showHeader ? (
     <View
@@ -1242,7 +1232,7 @@ export const MarkdownEditorSheet = forwardRef<
       style={[
         styles.header,
         {
-          backgroundColor: isCardedInset ? colors.bgElevated : colors.bgCanvas,
+          backgroundColor: colors.bgCanvas,
           paddingHorizontal: activeSurfaceMetrics.contentPaddingHorizontal,
           paddingTop:
             layout.isPhone && applyTopSafeArea
@@ -1374,7 +1364,7 @@ export const MarkdownEditorSheet = forwardRef<
       style={[
         styles.outer,
         {
-          backgroundColor: isInsetTablet ? colors.bgChrome : colors.bgCanvas,
+          backgroundColor: colors.bgCanvas,
         },
         style,
       ]}
@@ -1385,23 +1375,14 @@ export const MarkdownEditorSheet = forwardRef<
           styles.sheetFrame,
           {
             backgroundColor: colors.bgCanvas,
-            margin: isInsetTablet ? activeSurfaceMetrics.workSurfaceMargin : 0,
-            borderRadius: isInsetTablet ? activeSurfaceMetrics.workSurfaceRadius : 0,
+            margin: 0,
+            borderRadius: 0,
             borderWidth: resolvedFramed ? activeSurfaceMetrics.workSurfaceBorderWidth : 0,
             borderColor: colors.borderHairline,
           },
-          sheetShadow,
         ]}
       >
-        <View
-          style={[
-            styles.sheetInner,
-            isInsetTablet && {
-              borderRadius: activeSurfaceMetrics.workSurfaceRadius,
-              overflow: 'hidden',
-            },
-          ]}
-        >
+        <View style={styles.sheetInner}>
           {headerNode}
           {showHeader && activeSurfaceMetrics.usesHairlineDividers ? <HairlineDivider /> : null}
 

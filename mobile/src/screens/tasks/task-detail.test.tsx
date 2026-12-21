@@ -283,7 +283,6 @@ async function renderWithProviders(
     >
       <QueryClientProvider client={queryClient}>
         <ThemeProvider
-          initialSurface={options.surface ?? 'inset'}
           initialMode={options.colorMode ?? 'light'}
         >
           {node}
@@ -1678,7 +1677,7 @@ describe('Ticket #1124: Full-parity autosaving Task detail sheet', () => {
   /* Slice 9: 3 Tablet Surface styles + Phone look in Light & Dark modes      */
   /* ------------------------------------------------------------------------ */
 
-  it('renders concrete per-style visual diffs across all 3 tablet Surface styles and Phone look in Light & Dark modes', async () => {
+  it('renders Flat Architectural on tablets and Phone look on phones in Light & Dark modes', async () => {
     const task = makeTask({ id: 'tsk_surf', ref: 'T-50', tags: ['design'] });
     const stages = [makeStage({ id: 'col_inbox', name: 'Inbox', role: 'inbox' })];
 
@@ -1686,66 +1685,11 @@ describe('Ticket #1124: Full-parity autosaving Task detail sheet', () => {
       const palette = resolveTheme({
         mode: colorMode,
         systemColorScheme: colorMode,
-        surface: 'inset',
         paletteId: 'graphite',
         isPhone: false,
       }).colors;
 
-      // 1. Tablet Inset & Cards (`inset`)
-      const insetRender = await renderWithProviders(
-        <TaskDetailPane
-          task={task}
-          stages={stages}
-          presentation="panel"
-          today="2026-12-20"
-          timezone="UTC"
-        />,
-        { width: 1024, height: 768, surface: 'inset', colorMode },
-      );
-      activeQueryClients.push(insetRender.queryClient);
-      const insetPane = StyleSheet.flatten(
-        screen.getByTestId('task-detail-pane').props.style,
-      );
-      const insetHeader = StyleSheet.flatten(
-        screen.getByTestId('task-detail-surface-inset').props.style,
-      );
-      const insetTitleCard = StyleSheet.flatten(
-        screen.getByTestId('task-detail-section-title').props.style,
-      );
-      expect(insetPane.backgroundColor).toBe(palette.bgChrome);
-      expect(insetHeader.backgroundColor).toBe(palette.bgElevated);
-      expect(insetTitleCard.backgroundColor).toBe(palette.bgElevated);
-      expect(insetTitleCard.borderWidth).toBe(1);
-      await insetRender.view.unmount();
-
-      // 2. Tablet Inset & Flat (`hybrid`)
-      const hybridRender = await renderWithProviders(
-        <TaskDetailPane
-          task={task}
-          stages={stages}
-          presentation="panel"
-          today="2026-12-20"
-          timezone="UTC"
-        />,
-        { width: 1024, height: 768, surface: 'hybrid', colorMode },
-      );
-      activeQueryClients.push(hybridRender.queryClient);
-      const hybridPane = StyleSheet.flatten(
-        screen.getByTestId('task-detail-pane').props.style,
-      );
-      const hybridHeader = StyleSheet.flatten(
-        screen.getByTestId('task-detail-surface-hybrid').props.style,
-      );
-      const hybridTitleSection = StyleSheet.flatten(
-        screen.getByTestId('task-detail-section-title').props.style,
-      );
-      expect(hybridPane.backgroundColor).toBe(palette.bgCanvas);
-      expect(hybridHeader.backgroundColor).toBe(palette.bgCanvas);
-      expect(hybridHeader.borderBottomColor).toBe(palette.borderHairline);
-      expect(hybridTitleSection.borderWidth).toBeUndefined();
-      await hybridRender.view.unmount();
-
-      // 3. Tablet Flat Architectural (`flat`)
+      // 1. Tablet Flat Architectural (`flat`)
       const flatRender = await renderWithProviders(
         <TaskDetailPane
           task={task}
@@ -1754,7 +1698,7 @@ describe('Ticket #1124: Full-parity autosaving Task detail sheet', () => {
           today="2026-12-20"
           timezone="UTC"
         />,
-        { width: 1024, height: 768, surface: 'flat', colorMode },
+        { width: 1024, height: 768, colorMode },
       );
       activeQueryClients.push(flatRender.queryClient);
       const flatPane = StyleSheet.flatten(
@@ -1768,7 +1712,7 @@ describe('Ticket #1124: Full-parity autosaving Task detail sheet', () => {
       expect(flatHeader.borderBottomColor).toBe(palette.borderStrong);
       await flatRender.view.unmount();
 
-      // 4. Phone look (`phone`, ignores saved surface style)
+      // 2. Phone look (`phone`)
       const phoneRender = await renderWithProviders(
         <TaskDetailPane
           task={task}
@@ -1778,7 +1722,7 @@ describe('Ticket #1124: Full-parity autosaving Task detail sheet', () => {
           timezone="UTC"
           onClose={jest.fn()}
         />,
-        { width: 390, height: 844, surface: 'inset', colorMode },
+        { width: 390, height: 844, colorMode },
       );
       activeQueryClients.push(phoneRender.queryClient);
       const phonePane = StyleSheet.flatten(
@@ -2005,7 +1949,7 @@ describe('Ticket #1124: Full-parity autosaving Task detail sheet', () => {
     await view.rerender(
       <SafeAreaProvider initialMetrics={INITIAL_SAFE_AREA_METRICS}>
         <QueryClientProvider client={queryClient}>
-          <ThemeProvider initialSurface="inset" initialMode="light">
+          <ThemeProvider initialMode="light">
             <TaskDetailPane
               taskIdOrRef="tsk_b_missing"
               today="2026-12-20"

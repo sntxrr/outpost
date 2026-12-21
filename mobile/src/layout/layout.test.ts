@@ -1,7 +1,6 @@
 import {
   applyWorkspaceWidth,
   computeLayout,
-  resolveEffectiveSurface,
   type LayoutInput,
   type LayoutPresentation,
   type NavigationMode,
@@ -292,20 +291,6 @@ describe('computeLayout', () => {
       ...expected,
       fullWindowWidth: input.windowWidth,
     });
-  });
-
-  it('always resolves phone effective surface regardless of saved Surface style', () => {
-    const phone = computeLayout({ windowWidth: 844, windowHeight: 390, shortSide: 390 });
-    expect(resolveEffectiveSurface(phone, 'inset')).toBe('phone');
-    expect(resolveEffectiveSurface(phone, 'hybrid')).toBe('phone');
-    expect(resolveEffectiveSurface(phone, 'flat')).toBe('phone');
-  });
-
-  it('always resolves Flat Architectural on tablets regardless of saved Surface style', () => {
-    const tablet = computeLayout({ windowWidth: 800, windowHeight: 1024, shortSide: 800 });
-    expect(resolveEffectiveSurface(tablet, 'inset')).toBe('flat');
-    expect(resolveEffectiveSurface(tablet, 'hybrid')).toBe('flat');
-    expect(resolveEffectiveSurface(tablet, 'flat')).toBe('flat');
   });
 });
 

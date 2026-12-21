@@ -23,7 +23,7 @@ import {
   type BottomChromeInsetStore,
 } from '../layout';
 import type { CacheStore } from '../storage';
-import { surfaceMetrics, useTheme } from '../theme';
+import { useTheme } from '../theme';
 import type { AppId, ShellRouteId } from './apps';
 import {
   EMPTY_SHELL_BADGES,
@@ -817,7 +817,7 @@ export function AppShell({
 }: AppShellProps) {
   const layout = useResponsiveLayout();
   const insets = useSafeAreaInsets();
-  const { theme, surface } = useTheme();
+  const { theme } = useTheme();
   const mobileRuntime = useOptionalMobileRuntime();
   const dockStore =
     explicitDockStore !== undefined ? explicitDockStore : (mobileRuntime?.storage?.cache ?? null);
@@ -1045,8 +1045,7 @@ export function AppShell({
 
   // Beside a docked Workbench the App lays out in the width left over, so two-pane Apps
   // drop to one pane instead of cramping.
-  const dockFootprint =
-    WORKBENCH_DRAWER_WIDTH + (surface === 'flat' ? 0 : surfaceMetrics[surface].workSurfaceMargin);
+  const dockFootprint = WORKBENCH_DRAWER_WIDTH;
   const dockedWorkspaceWidth = workbenchDocked ? layout.windowWidth - dockFootprint : null;
 
   const isSidewaysPhone = layout.navigationMode === 'sideways-strip';

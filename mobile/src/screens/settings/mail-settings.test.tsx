@@ -250,7 +250,6 @@ async function renderMailSettings(options: {
       <ThemeProvider
         initialPaletteId={options.paletteId ?? 'graphite'}
         initialMode={options.mode ?? 'light'}
-        initialSurface={options.surface ?? 'inset'}
       >
         <MailSettingsScreen
           apiClient={options.apiClient}
@@ -616,7 +615,6 @@ describe('Settings -> MailSettingsScreen', () => {
           <ThemeProvider
             initialPaletteId="graphite"
             initialMode={cfg.mode}
-            initialSurface={cfg.surface}
           >
             <SettingsScreen initialSection="mail" />
           </ThemeProvider>

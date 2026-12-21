@@ -123,7 +123,7 @@ describe('Workbench Scratchpad (dual warm editor)', () => {
           insets: { top: 0, right: 0, bottom: 0, left: 0 },
         }}
       >
-        <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+        <ThemeProvider initialPaletteId="graphite" initialMode="light">
           <ScratchpadView
             surface="workbench"
             autoFocus={false}
@@ -167,7 +167,7 @@ describe('Workbench Scratchpad (dual warm editor)', () => {
             insets: { top: 0, right: 0, bottom: 0, left: 0 },
           }}
         >
-          <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+          <ThemeProvider initialPaletteId="graphite" initialMode="light">
             <View style={{ flex: 1, flexDirection: 'row' }}>
               <ScratchpadView
                 apiClient={apiClient}

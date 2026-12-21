@@ -49,7 +49,7 @@ import {
   type TrashImpactWarning,
 } from '@/shares';
 import { recordRecentOpenedItem, type CacheStore } from '@/storage';
-import { HairlineDivider, WorkSurface, shadowTokenToStyle } from '@/surfaces';
+import { HairlineDivider, WorkSurface } from '@/surfaces';
 import { TagPicker, tagsQueryKeys } from '@/tags';
 import { useTheme } from '@/theme';
 
@@ -1498,25 +1498,7 @@ export function DriveScreen({
  */
 function DriveWideFrame({ browser, details }: { readonly browser: React.ReactNode; readonly details: React.ReactNode | null }) {
   const { theme, effectiveSurface } = useTheme();
-  const { colors, shadows, spacing, surfaceMetrics } = theme;
-
-  if (effectiveSurface === 'inset') {
-    const sheetShadow = shadowTokenToStyle(shadows.shadowSheet);
-    const sheet = (testID: string, child: React.ReactNode, style: object) => (
-      <View testID={testID} style={[styles.pane, style, { backgroundColor: colors.bgCanvas, borderRadius: surfaceMetrics.workSurfaceRadius }, sheetShadow]}>
-        <View style={[styles.pane, { borderRadius: surfaceMetrics.workSurfaceRadius, overflow: 'hidden' }]}>{child}</View>
-      </View>
-    );
-    return (
-      <View
-        testID="drive-wide-frame"
-        style={[styles.row, { backgroundColor: colors.bgChrome, padding: surfaceMetrics.workSurfaceMargin, gap: spacing.md }]}
-      >
-        {sheet('drive-wide-browser', browser, { flex: 1 })}
-        {details ? sheet('drive-wide-details', details, { width: DETAILS_PANEL_WIDTH, flex: 0 }) : null}
-      </View>
-    );
-  }
+  const { colors } = theme;
 
   return (
     <WorkSurface testID="drive-wide-frame" style={styles.splitRow}>

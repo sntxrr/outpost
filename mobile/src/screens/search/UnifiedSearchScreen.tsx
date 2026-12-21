@@ -67,13 +67,11 @@ import {
   HairlineDivider,
   MODAL_SUPPORTED_ORIENTATIONS,
   PersonAvatar,
-  shadowTokenToStyle,
   SingleLineSearchInput,
   TwoPaneLayout,
 } from '@/surfaces';
 import {
   chromeMetrics as designChromeMetrics,
-  surfaceMetrics as allSurfaceMetrics,
   useTheme,
 } from '@/theme';
 
@@ -455,18 +453,13 @@ export function UnifiedSearchScreen({
   const layout = useResponsiveLayout();
   const insets = useSafeAreaInsets();
   const queryClient = useQueryClient();
-  const { theme, surface, colorScheme } = useTheme();
-  const { colors, radii, shadows, spacing, typography, chromeMetrics } = theme;
+  const { theme, effectiveSurface, colorScheme } = useTheme();
+  const { colors, radii, spacing, typography, chromeMetrics } = theme;
   const isDark = colorScheme === 'dark';
 
-  // Honor all 3 tablet Surface styles (`inset`, `hybrid`, `flat`) on tablets,
-  // and always enforce the single Phone look on phones (upright & sideways).
-  const isTabletInset = !layout.isPhone && surface === 'inset';
-  const isTabletHybrid = !layout.isPhone && surface === 'hybrid';
-  const isTabletFlat = !layout.isPhone && surface === 'flat';
-  const activeSurfaceMetrics = layout.isPhone
-    ? allSurfaceMetrics.phone
-    : allSurfaceMetrics[surface];
+  // Native mobile locks tablets to Flat Architectural (`'flat'`) and phones to the single Phone look (`'phone'`).
+  const isTabletFlat = effectiveSurface === 'flat';
+  const activeSurfaceMetrics = theme.surfaceMetrics;
   const chipCornerRadius = isTabletFlat ? radii.xs : radii.pill;
 
   const apiClient =
@@ -2275,32 +2268,16 @@ export function UnifiedSearchScreen({
   const isLoadingResults = isOffline ? offlineLoading : onlineUnifiedQuery.isLoading;
 
   const getRowContainerStyle = useCallback(
-    (isSelected: boolean, pressed: boolean): ViewStyle => {
-      if (isTabletInset) {
-        return {
-          marginHorizontal: 8,
-          marginVertical: 3,
-          borderRadius: radii.md,
-          borderWidth: 1,
-          borderColor: isSelected ? colors.selectionBorder : colors.borderHairline,
-          backgroundColor: isSelected
-            ? colors.selectionBg
-            : pressed
-              ? colors.bgHover
-              : colors.bgElevated,
-        };
-      }
-      return {
-        borderBottomWidth: StyleSheet.hairlineWidth,
-        borderBottomColor: colors.borderHairline,
-        backgroundColor: isSelected
-          ? colors.selectionBg
-          : pressed
-            ? colors.bgHover
-            : 'transparent',
-      };
-    },
-    [colors, isTabletInset, radii.md],
+    (isSelected: boolean, pressed: boolean): ViewStyle => ({
+      borderBottomWidth: StyleSheet.hairlineWidth,
+      borderBottomColor: colors.borderHairline,
+      backgroundColor: isSelected
+        ? colors.selectionBg
+        : pressed
+          ? colors.bgHover
+          : 'transparent',
+    }),
+    [colors],
   );
 
   const renderEmailRow = (item: UnifiedMailResultItem) => {
@@ -3685,110 +3662,8 @@ export function UnifiedSearchScreen({
       chromeMetrics.listPaneMinWidth,
       Math.min(360, Math.round(layout.windowWidth * 0.36)),
     );
-    const sheetShadow = shadowTokenToStyle(shadows.shadowSheet);
 
-    // 1. Inset & Cards: two distinct elevated rounded sheets on bgChrome separated by 12pt gap.
-    if (isTabletInset) {
-      return (
-        <View
-          testID="unified-search-two-pane"
-          style={[
-            styles.tabletTwoPaneRow,
-            {
-              backgroundColor: colors.bgChrome,
-              padding: allSurfaceMetrics.inset.workSurfaceMargin,
-              gap: spacing.md,
-            },
-          ]}
-        >
-          <View
-            testID="unified-search-two-pane-list-pane"
-            style={[
-              styles.paneBase,
-              {
-                width: resolvedListWidth,
-                flex: 0,
-                backgroundColor: colors.bgCanvas,
-                borderRadius: allSurfaceMetrics.inset.workSurfaceRadius,
-                borderWidth: 1,
-                borderColor: colors.borderHairline,
-                overflow: 'hidden',
-              },
-              sheetShadow,
-            ]}
-          >
-            {listPane}
-          </View>
-          <View
-            testID="unified-search-two-pane-detail-pane"
-            style={[
-              styles.paneBase,
-              {
-                flex: 1,
-                backgroundColor: colors.bgCanvas,
-                borderRadius: allSurfaceMetrics.inset.workSurfaceRadius,
-                borderWidth: 1,
-                borderColor: colors.borderHairline,
-                overflow: 'hidden',
-              },
-              sheetShadow,
-            ]}
-          >
-            {detailPane}
-          </View>
-        </View>
-      );
-    }
-
-    // 2. Inset & Flat (`hybrid`): one floating rounded work sheet divided internally by a 1px vertical hairline.
-    if (isTabletHybrid) {
-      return (
-        <View
-          testID="unified-search-two-pane"
-          style={[
-            styles.tabletTwoPaneRow,
-            {
-              backgroundColor: colors.bgChrome,
-              padding: allSurfaceMetrics.hybrid.workSurfaceMargin,
-            },
-          ]}
-        >
-          <View
-            testID="unified-search-hybrid-sheet"
-            style={[
-              styles.hybridSheet,
-              {
-                backgroundColor: colors.bgCanvas,
-                borderRadius: allSurfaceMetrics.hybrid.workSurfaceRadius,
-                borderWidth: 1,
-                borderColor: colors.borderHairline,
-                overflow: 'hidden',
-              },
-              sheetShadow,
-            ]}
-          >
-            <View
-              testID="unified-search-two-pane-list-pane"
-              style={[styles.paneBase, { width: resolvedListWidth, flex: 0 }]}
-            >
-              {listPane}
-            </View>
-            <HairlineDivider
-              orientation="vertical"
-              testID="unified-search-two-pane-divider"
-            />
-            <View
-              testID="unified-search-two-pane-detail-pane"
-              style={[styles.paneBase, { flex: 1 }]}
-            >
-              {detailPane}
-            </View>
-          </View>
-        </View>
-      );
-    }
-
-    // 3. Flat Architectural (`flat`): full-bleed panes separated by sharp 1px vertical hairline.
+    // Flat Architectural (`flat`): full-bleed panes separated by sharp 1px vertical hairline.
     return (
       <View
         testID="unified-search-two-pane"

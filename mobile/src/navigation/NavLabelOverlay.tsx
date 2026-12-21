@@ -1,6 +1,7 @@
 import type { LucideIcon } from 'lucide-react-native';
 import React from 'react';
 import { Platform, Pressable, StyleSheet, Text, View } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import type { NavigationMode } from '../layout';
 import { shadowTokenToStyle } from '../surfaces';
@@ -33,8 +34,9 @@ export function NavLabelOverlay({
   isScrubbing = false,
   onDismiss,
 }: NavLabelOverlayProps) {
+  const insets = useSafeAreaInsets();
   const { theme } = useTheme();
-  const { colors, shadows, typography, radii } = theme;
+  const { chromeMetrics, colors, shadows, typography, radii } = theme;
 
   if (!item) {
     return null;
@@ -46,8 +48,14 @@ export function NavLabelOverlay({
     navigationMode === 'bottom-tabs'
       ? styles.androidBottomBackdrop
       : navigationMode === 'rail'
-        ? styles.androidRailBackdrop
-        : styles.androidStripBackdrop;
+        ? [
+            styles.androidLeftBackdrop,
+            { paddingLeft: chromeMetrics.navigationRailWidth + insets.left + 16 },
+          ]
+        : [
+            styles.androidLeftBackdrop,
+            { paddingLeft: chromeMetrics.sidewaysStripWidth + insets.left + 16 },
+          ];
 
   return (
     <Pressable
@@ -107,15 +115,9 @@ const styles = StyleSheet.create({
     justifyContent: 'flex-end',
     paddingBottom: 76,
   },
-  androidStripBackdrop: {
+  androidLeftBackdrop: {
     alignItems: 'flex-start',
     justifyContent: 'center',
-    paddingLeft: 68,
-  },
-  androidRailBackdrop: {
-    alignItems: 'flex-start',
-    justifyContent: 'center',
-    paddingLeft: 84,
   },
   iosHudCard: {
     minWidth: 156,

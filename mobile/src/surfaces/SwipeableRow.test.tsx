@@ -418,7 +418,7 @@ describe('SwipeableRow (UI-thread Reanimated + Gesture.Pan primitive)', () => {
     const externalDrag = GestureHandler.Gesture.Pan();
 
     const view = await render(
-      <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+      <ThemeProvider initialPaletteId="graphite" initialMode="light">
         <SwipeableRow
           testID="swipe-row-1"
           panTestID="swipe-pan-1"
@@ -459,7 +459,7 @@ describe('SwipeableRow (UI-thread Reanimated + Gesture.Pan primitive)', () => {
     function ControlledHarness() {
       const [openSide, setOpenSide] = React.useState<'left' | 'right' | null>(null);
       return (
-        <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+        <ThemeProvider initialPaletteId="graphite" initialMode="light">
           <SwipeableRow
             testID="swipe-row-2"
             panTestID="swipe-pan-2"
@@ -530,7 +530,7 @@ describe('SwipeableRow (UI-thread Reanimated + Gesture.Pan primitive)', () => {
       .mockResolvedValue(undefined);
 
     const view = await render(
-      <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+      <ThemeProvider initialPaletteId="graphite" initialMode="light">
         <SwipeableRow
           testID="swipe-row-3"
           panTestID="swipe-pan-3"
@@ -628,7 +628,7 @@ describe('SwipeableRow (UI-thread Reanimated + Gesture.Pan primitive)', () => {
 
     // Case 1: Armed swipe from closed cancelled by OS/takeover -> returns to 0, never fires Delete
     const closedView = await render(
-      <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+      <ThemeProvider initialPaletteId="graphite" initialMode="light">
         <SwipeableRow
           testID="swipe-row-cancel-closed"
           panTestID="swipe-pan-cancel-closed"
@@ -661,7 +661,7 @@ describe('SwipeableRow (UI-thread Reanimated + Gesture.Pan primitive)', () => {
 
     // Case 2: Armed deep push from already-open tray cancelled -> returns cleanly to -204, never fires Delete
     const openView = await render(
-      <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+      <ThemeProvider initialPaletteId="graphite" initialMode="light">
         <SwipeableRow
           testID="swipe-row-cancel-open"
           panTestID="swipe-pan-cancel-open"
@@ -697,7 +697,7 @@ describe('SwipeableRow (UI-thread Reanimated + Gesture.Pan primitive)', () => {
   it('excludes touches inside the 20pt outer-left bezel via native hitSlop and defense-in-depth onBegin guard', async () => {
     const onRightAction = jest.fn();
     const view = await render(
-      <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+      <ThemeProvider initialPaletteId="graphite" initialMode="light">
         <SwipeableRow
           testID="swipe-row-bezel"
           panTestID="swipe-pan-bezel"
@@ -737,7 +737,7 @@ describe('SwipeableRow (UI-thread Reanimated + Gesture.Pan primitive)', () => {
     const onOpenSideChange = jest.fn();
 
     const view = await render(
-      <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+      <ThemeProvider initialPaletteId="graphite" initialMode="light">
         <SwipeableRow
           testID="swipe-row-4"
           panTestID="swipe-pan-4"
@@ -760,7 +760,7 @@ describe('SwipeableRow (UI-thread Reanimated + Gesture.Pan primitive)', () => {
 
     // External close (e.g., another row opened or list scrolled) springs closed and hides tray
     await view.rerender(
-      <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+      <ThemeProvider initialPaletteId="graphite" initialMode="light">
         <SwipeableRow
           testID="swipe-row-4"
           panTestID="swipe-pan-4"
@@ -795,7 +795,7 @@ describe('SwipeableRow (UI-thread Reanimated + Gesture.Pan primitive)', () => {
 
     async function renderTaskRow(onSnooze: jest.Mock, onDelete: jest.Mock) {
       const view = await render(
-        <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+        <ThemeProvider initialPaletteId="graphite" initialMode="light">
           <SwipeableRow
             testID="task-row"
             panTestID="task-pan"
@@ -913,7 +913,7 @@ describe('SwipeableRow (UI-thread Reanimated + Gesture.Pan primitive)', () => {
 
   it('lets a row lifted for drag reordering draw outside its bounds instead of clipping it', async () => {
     const view = await render(
-      <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+      <ThemeProvider initialPaletteId="graphite" initialMode="light">
         <SwipeableRow
           testID="lift-row"
           leftActions={makeThreeLeftActions()}
@@ -927,7 +927,7 @@ describe('SwipeableRow (UI-thread Reanimated + Gesture.Pan primitive)', () => {
     expect(resting.overflow).toBe('hidden');
 
     await view.rerender(
-      <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+      <ThemeProvider initialPaletteId="graphite" initialMode="light">
         <SwipeableRow
           testID="lift-row"
           leftActions={makeThreeLeftActions()}

@@ -37,7 +37,7 @@ const initialMetrics = {
 async function renderWithTheme(ui: React.ReactElement, mode: 'light' | 'dark' = 'light') {
   return render(
     <SafeAreaProvider initialMetrics={initialMetrics}>
-      <ThemeProvider initialPaletteId="graphite" initialMode={mode} initialSurface="flat">
+      <ThemeProvider initialPaletteId="graphite" initialMode={mode}>
         {ui}
       </ThemeProvider>
     </SafeAreaProvider>,
@@ -239,7 +239,7 @@ describe('Auth screens (Flat Architectural)', () => {
     // Non-admin does NOT see the Admin server notice
     await rerender(
       <SafeAreaProvider initialMetrics={initialMetrics}>
-        <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+        <ThemeProvider initialPaletteId="graphite" initialMode="light">
           <CompatibilityBanner compatibility={serverWarn} isSignedIn isAdmin={false} />
         </ThemeProvider>
       </SafeAreaProvider>,
@@ -249,7 +249,7 @@ describe('Auth screens (Flat Architectural)', () => {
     // Signed-in Admin DOES see the Admin server notice
     await rerender(
       <SafeAreaProvider initialMetrics={initialMetrics}>
-        <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+        <ThemeProvider initialPaletteId="graphite" initialMode="light">
           <CompatibilityBanner compatibility={serverWarn} isSignedIn isAdmin />
         </ThemeProvider>
       </SafeAreaProvider>,
@@ -389,7 +389,7 @@ describe('Auth screens (Flat Architectural)', () => {
 
     await rerender(
       <SafeAreaProvider initialMetrics={initialMetrics}>
-        <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+        <ThemeProvider initialPaletteId="graphite" initialMode="light">
           <QrPairingScannerScreen
             permissionGranted
             CameraComponent={makeFakeCamera(payload)}
@@ -482,7 +482,7 @@ describe('Auth screens (Flat Architectural)', () => {
 
     await rerender(
       <SafeAreaProvider initialMetrics={initialMetrics}>
-        <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+        <ThemeProvider initialPaletteId="graphite" initialMode="light">
           <SignedInCompatibilityBanner
             sessionState={{
               status: 'signed_in',

@@ -35,7 +35,6 @@ import { useOptionalCoreRuntime } from '@/core';
 import { useResponsiveLayout } from '@/layout';
 import {
   MODAL_SUPPORTED_ORIENTATIONS,
-  shadowTokenToStyle,
   SingleLineSearchInput,
   SwipeDismissSheet,
   SwipeDismissSheetFlatList,
@@ -45,8 +44,6 @@ import {
   chromeMetrics as designChromeMetrics,
   useTheme,
   type PaletteColors,
-  type PaletteShadows,
-  type SurfaceStyle,
 } from '@/theme';
 
 import {
@@ -184,29 +181,9 @@ interface TagSuggestionsState {
 }
 
 function resolveTabletPopoverSurfaceStyle(
-  surface: SurfaceStyle,
   colors: PaletteColors,
-  shadows: PaletteShadows,
-  radii: { readonly none: number; readonly sheet: number; readonly lg: number },
+  radii: { readonly none: number },
 ): ViewStyle {
-  if (surface === 'inset') {
-    return {
-      ...shadowTokenToStyle(shadows.shadowOverlay),
-      backgroundColor: colors.bgSubtle,
-      borderRadius: radii.lg,
-      borderWidth: 1,
-      borderColor: colors.borderHairline,
-    };
-  }
-  if (surface === 'hybrid') {
-    return {
-      ...shadowTokenToStyle(shadows.shadowOverlay),
-      backgroundColor: colors.bgCanvas,
-      borderRadius: radii.sheet,
-      borderWidth: 1,
-      borderColor: colors.borderHairline,
-    };
-  }
   return {
     backgroundColor: colors.bgCanvas,
     borderRadius: radii.none,
@@ -237,12 +214,11 @@ function TagPickerView({
   onQueryChange,
   suggestionsState,
 }: TagPickerViewProps) {
-  const { theme, surface } = useTheme();
+  const { theme, effectiveSurface } = useTheme();
   const layout = useResponsiveLayout();
   const insets = useSafeAreaInsets();
-  const { colors, chromeMetrics, radii, shadows, spacing, typography } = theme;
+  const { colors, chromeMetrics, radii, spacing, typography } = theme;
   const isPhone = layout.isPhone;
-  const isTabletInsetCard = !isPhone && surface === 'inset';
 
   const [limitMessage, setLimitMessage] = useState<string | null>(null);
   const [submitInvalid, setSubmitInvalid] = useState(false);
@@ -345,24 +321,14 @@ function TagPickerView({
             onPress={() => applyToggle(item.tag, true)}
             style={({ pressed }) => [
               styles.optionRow,
-              isTabletInsetCard
-                ? {
-                    marginHorizontal: spacing.sm,
-                    marginBottom: isLast ? 0 : spacing.xs,
-                    borderRadius: radii.sm,
-                    borderWidth: 1,
-                    borderColor: colors.selectionBorder,
-                    backgroundColor: pressed ? colors.bgHover : colors.bgElevated,
-                    paddingHorizontal: spacing.md,
-                  }
-                : {
-                    marginHorizontal: 0,
-                    borderRadius: 0,
-                    borderBottomWidth: isLast ? 0 : chromeMetrics.hairlineWidth,
-                    borderBottomColor: colors.borderHairline,
-                    backgroundColor: pressed ? colors.bgHover : colors.bgCanvas,
-                    paddingHorizontal: isPhone ? spacing.md : spacing.lg,
-                  },
+              {
+                marginHorizontal: 0,
+                borderRadius: 0,
+                borderBottomWidth: isLast ? 0 : chromeMetrics.hairlineWidth,
+                borderBottomColor: colors.borderHairline,
+                backgroundColor: pressed ? colors.bgHover : colors.bgCanvas,
+                paddingHorizontal: isPhone ? spacing.md : spacing.lg,
+              },
             ]}
           >
             <Plus size={16} color={colors.accentText} strokeWidth={2.2} />
@@ -389,32 +355,18 @@ function TagPickerView({
           onPress={() => applyToggle(item.tag, false)}
           style={({ pressed }) => [
             styles.optionRow,
-            isTabletInsetCard
-              ? {
-                  marginHorizontal: spacing.sm,
-                  marginBottom: isLast ? 0 : spacing.xs,
-                  borderRadius: radii.sm,
-                  borderWidth: 1,
-                  borderColor: item.selected ? colors.selectionBorder : colors.borderHairline,
-                  backgroundColor: item.selected
-                    ? colors.selectionBg
-                    : pressed
-                      ? colors.bgHover
-                      : colors.bgElevated,
-                  paddingHorizontal: spacing.md,
-                }
-              : {
-                  marginHorizontal: 0,
-                  borderRadius: 0,
-                  borderBottomWidth: isLast ? 0 : chromeMetrics.hairlineWidth,
-                  borderBottomColor: colors.borderHairline,
-                  backgroundColor: item.selected
-                    ? colors.selectionBg
-                    : pressed
-                      ? colors.bgHover
-                      : colors.bgCanvas,
-                  paddingHorizontal: isPhone ? spacing.md : spacing.lg,
-                },
+            {
+              marginHorizontal: 0,
+              borderRadius: 0,
+              borderBottomWidth: isLast ? 0 : chromeMetrics.hairlineWidth,
+              borderBottomColor: colors.borderHairline,
+              backgroundColor: item.selected
+                ? colors.selectionBg
+                : pressed
+                  ? colors.bgHover
+                  : colors.bgCanvas,
+              paddingHorizontal: isPhone ? spacing.md : spacing.lg,
+            },
           ]}
         >
           <Hash
@@ -457,13 +409,9 @@ function TagPickerView({
       chromeMetrics.hairlineWidth,
       colors,
       isPhone,
-      isTabletInsetCard,
       options.length,
-      radii.sm,
       spacing.lg,
       spacing.md,
-      spacing.sm,
-      spacing.xs,
       testID,
       typography,
     ],
@@ -484,7 +432,7 @@ function TagPickerView({
             paddingHorizontal: headerPaddingH,
             borderBottomColor: colors.borderHairline,
             borderBottomWidth: chromeMetrics.hairlineWidth,
-            backgroundColor: isTabletInsetCard ? colors.bgElevated : colors.bgCanvas,
+            backgroundColor: colors.bgCanvas,
           },
         ]}
       >
@@ -504,7 +452,7 @@ function TagPickerView({
             paddingHorizontal: headerPaddingH,
             borderBottomColor: colors.borderHairline,
             borderBottomWidth: chromeMetrics.hairlineWidth,
-            backgroundColor: isTabletInsetCard ? colors.bgSubtle : colors.bgCanvas,
+            backgroundColor: colors.bgCanvas,
           },
         ]}
       >
@@ -512,9 +460,9 @@ function TagPickerView({
           style={[
             styles.searchBox,
             {
-              backgroundColor: isTabletInsetCard ? colors.bgElevated : colors.bgSubtle,
+              backgroundColor: colors.bgSubtle,
               borderColor: invalidQuery || submitInvalid ? colors.statusErr : colors.borderStrong,
-              borderRadius: !isPhone && surface === 'flat' ? radii.none : radii.sm,
+              borderRadius: effectiveSurface === 'flat' ? radii.none : radii.sm,
             },
           ]}
         >
@@ -652,9 +600,6 @@ function TagPickerView({
           renderItem={renderOption}
           keyboardShouldPersistTaps="handled"
           removeClippedSubviews={false}
-          contentContainerStyle={
-            isTabletInsetCard ? { paddingVertical: spacing.sm } : undefined
-          }
           style={styles.list}
         />
       )}
@@ -679,12 +624,7 @@ function TagPickerView({
     );
   }
 
-  const tabletSurfaceStyle = resolveTabletPopoverSurfaceStyle(
-    surface,
-    colors,
-    shadows,
-    radii,
-  );
+  const tabletSurfaceStyle = resolveTabletPopoverSurfaceStyle(colors, radii);
   const pos = popoverPosition!;
 
   return (

@@ -93,7 +93,6 @@ import {
 } from '@/tags';
 import {
   chromeMetrics as designChromeMetrics,
-  surfaceMetrics as allSurfaceMetrics,
   useTheme,
 } from '@/theme';
 
@@ -725,8 +724,8 @@ export function TaskDetailPane({
   const queryClient = useQueryClient();
   const coreRuntime = useOptionalCoreRuntime();
   const mobileRuntime = useOptionalMobileRuntime();
-  const { theme, surface } = useTheme();
-  const { colors, radii, shadows, spacing, typography } = theme;
+  const { theme, effectiveSurface } = useTheme();
+  const { colors, radii, spacing, typography } = theme;
 
   const apiClient =
     explicitApiClient !== undefined
@@ -749,15 +748,9 @@ export function TaskDetailPane({
       ? explicitOffline
       : coreRuntime?.reachability.status === 'offline';
 
-  const effectiveSurface = layout.isPhone ? 'phone' : surface;
-  const activeMetrics = allSurfaceMetrics[effectiveSurface];
+  const activeMetrics = theme.surfaceMetrics;
   const controlRadius = effectiveSurface === 'flat' ? radii.xs : radii.md;
-  const chipRadius =
-    effectiveSurface === 'flat'
-      ? radii.xs
-      : effectiveSurface === 'hybrid'
-        ? radii.sm
-        : radii.pill;
+  const chipRadius = effectiveSurface === 'flat' ? radii.xs : radii.pill;
 
   // Same-sheet navigation stack (e.g. Parent -> Subtask -> back to Parent)
   const [navStack, setNavStack] = useState<readonly string[]>([]);
@@ -2896,43 +2889,21 @@ export function TaskDetailPane({
     ],
   );
 
-  // Per-Surface-style card wrapper for clear visual distinction across inset / hybrid / flat / phone
-  const renderSection = (content: React.ReactNode, key: string, sectionTestID?: string) => {
-    if (effectiveSurface === 'inset') {
-      return (
-        <View
-          key={key}
-          testID={sectionTestID}
-          style={[
-            styles.insetCard,
-            {
-              backgroundColor: colors.bgElevated,
-              borderColor: colors.borderHairline,
-              borderRadius: radii.md,
-              padding: spacing.md,
-            },
-            shadowTokenToStyle(shadows.shadowSheet),
-          ]}
-        >
-          {content}
-        </View>
-      );
-    }
-    return (
-      <View
-        key={key}
-        testID={sectionTestID}
-        style={[
-          styles.flatSection,
-          {
-            paddingVertical: spacing.md,
-          },
-        ]}
-      >
-        {content}
-      </View>
-    );
-  };
+  // Flat Architectural / Phone hairline-divided section wrapper
+  const renderSection = (content: React.ReactNode, key: string, sectionTestID?: string) => (
+    <View
+      key={key}
+      testID={sectionTestID}
+      style={[
+        styles.flatSection,
+        {
+          paddingVertical: spacing.md,
+        },
+      ]}
+    >
+      {content}
+    </View>
+  );
 
   if (!activeTask) {
     return (
@@ -2941,8 +2912,7 @@ export function TaskDetailPane({
         style={[
           styles.loadingContainer,
           {
-            backgroundColor:
-              effectiveSurface === 'inset' ? colors.bgChrome : colors.bgCanvas,
+            backgroundColor: colors.bgCanvas,
           },
         ]}
       >
@@ -3046,29 +3016,17 @@ export function TaskDetailPane({
     : activeTask.parent_title || 'Parent task';
 
   const containerSurfaceStyle =
-    effectiveSurface === 'inset'
+    effectiveSurface === 'flat'
       ? {
-          backgroundColor: colors.bgChrome,
-          borderColor: colors.borderHairline,
-          borderRadius: presentation === 'panel' ? activeMetrics.workSurfaceRadius : 0,
+          backgroundColor: colors.bgCanvas,
+          borderColor: colors.borderStrong,
+          borderRadius: 0,
         }
-      : effectiveSurface === 'hybrid'
-        ? {
-            backgroundColor: colors.bgCanvas,
-            borderColor: colors.borderHairline,
-            borderRadius: presentation === 'panel' ? activeMetrics.workSurfaceRadius : 0,
-          }
-        : effectiveSurface === 'flat'
-          ? {
-              backgroundColor: colors.bgCanvas,
-              borderColor: colors.borderStrong,
-              borderRadius: 0,
-            }
-          : {
-              backgroundColor: colors.bgCanvas,
-              borderColor: 'transparent',
-              borderRadius: 0,
-            };
+      : {
+          backgroundColor: colors.bgCanvas,
+          borderColor: 'transparent',
+          borderRadius: 0,
+        };
 
   const applyPhoneSafeArea = presentation === 'sheet' && layout.isPhone;
   // When presented as an in-shell phone view inside AppShell, AppShell already consumes
@@ -3096,12 +3054,9 @@ export function TaskDetailPane({
             paddingRight: phoneSheetRightInset,
           },
           presentation === 'panel' && {
-            borderLeftWidth: effectiveSurface === 'inset' ? 0 : 1,
-            borderWidth: effectiveSurface === 'inset' ? 1 : 0,
+            borderLeftWidth: 1,
+            borderWidth: 0,
           },
-          presentation === 'panel' && effectiveSurface === 'inset'
-            ? shadowTokenToStyle(shadows.shadowSheet)
-            : undefined,
         ]}
       >
         {/* Top bar: permanent T- ID, actions, close (NO Save button!) */}
@@ -3110,8 +3065,7 @@ export function TaskDetailPane({
           style={[
             styles.topBar,
             {
-              backgroundColor:
-                effectiveSurface === 'inset' ? colors.bgElevated : colors.bgCanvas,
+              backgroundColor: colors.bgCanvas,
               borderBottomColor:
                 effectiveSurface === 'flat'
                   ? colors.borderStrong
@@ -3245,9 +3199,9 @@ export function TaskDetailPane({
           scrollEnabled={liftedSubtaskId === null}
           contentContainerStyle={{
             paddingHorizontal: activeMetrics.contentPaddingHorizontal,
-            paddingTop: effectiveSurface === 'inset' ? spacing.md : spacing.xs,
+            paddingTop: spacing.xs,
             paddingBottom: Math.max(spacing.xxxl, phoneSheetBottomInset + spacing.xl),
-            gap: effectiveSurface === 'inset' ? spacing.md : 0,
+            gap: 0,
           }}
           keyboardShouldPersistTaps="handled"
           showsVerticalScrollIndicator={false}
@@ -3382,7 +3336,7 @@ export function TaskDetailPane({
             'task-detail-section-title',
           )}
 
-          {effectiveSurface !== 'inset' ? <HairlineDivider /> : null}
+          <HairlineDivider />
 
           {/* 2. Description -> Full-screen MarkdownEditorSheet */}
           {renderSection(
@@ -3413,7 +3367,7 @@ export function TaskDetailPane({
             'task-detail-section-description',
           )}
 
-          {effectiveSurface !== 'inset' ? <HairlineDivider /> : null}
+          <HairlineDivider />
 
           {/* 3. Stage & Priority */}
           {renderSection(
@@ -3532,7 +3486,7 @@ export function TaskDetailPane({
             'task-detail-section-stage',
           )}
 
-          {effectiveSurface !== 'inset' ? <HairlineDivider /> : null}
+          <HairlineDivider />
 
           {/* 4. Schedule: Due date/time, Reminder, Snooze, Show on Board from, Recurrence, Event/Birthday Following */}
           {renderSection(
@@ -4052,7 +4006,7 @@ export function TaskDetailPane({
             'task-detail-section-schedule',
           )}
 
-          {effectiveSurface !== 'inset' ? <HairlineDivider /> : null}
+          <HairlineDivider />
 
           {/* 5. Tags (#1112 TagPillList + TagPicker) */}
           {renderSection(
@@ -4112,7 +4066,7 @@ export function TaskDetailPane({
             'task-detail-section-tags',
           )}
 
-          {effectiveSurface !== 'inset' ? <HairlineDivider /> : null}
+          <HairlineDivider />
 
           {/* 6. Subtasks (1 level deep, inline tick, long-press drag reorder, swipe-vs-tap guard, + Add subtask) */}
           {!activeTask.parent_id ? (
@@ -4258,7 +4212,7 @@ export function TaskDetailPane({
             )
           )}
 
-          {effectiveSurface !== 'inset' ? <HairlineDivider /> : null}
+          <HairlineDivider />
 
           {/* 7. Waiting On */}
           {renderSection(
@@ -4280,7 +4234,7 @@ export function TaskDetailPane({
             'task-detail-section-waiting',
           )}
 
-          {effectiveSurface !== 'inset' ? <HairlineDivider /> : null}
+          <HairlineDivider />
 
           {/* 8. Cross-App Links */}
           {renderSection(
