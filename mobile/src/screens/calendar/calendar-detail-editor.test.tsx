@@ -33,6 +33,7 @@ import {
   type DurableWave2StagingStore,
 } from '@/storage';
 import { createNodeSqliteDriver } from '@/storage/node-sqlite-adapter';
+import { ToastHost, resetToastStore } from '@/surfaces';
 import {
   ThemeProvider,
   getPaletteTokens,
@@ -198,6 +199,7 @@ async function renderWithProviders(
           initialMode={options.mode ?? 'light'}
         >
           {ui}
+          <ToastHost />
         </ThemeProvider>
       </QueryClientProvider>
     </SafeAreaProvider>,
@@ -264,6 +266,7 @@ async function createRealQueueHarness(options?: {
 
 afterEach(async () => {
   await cleanup();
+  resetToastStore();
   jest.restoreAllMocks();
 });
 
@@ -649,6 +652,8 @@ describe('Slice 3: 3-way event-following delete prompt (online and offline #1113
     });
     expect(onDeleted).toHaveBeenCalledWith({
       eventId: 'evt_follow_online',
+      title: 'Tokyo Architecture Sync',
+      series: false,
       queuedOffline: false,
       followingTasksAction: 'delete',
     });
@@ -683,7 +688,9 @@ describe('Slice 3: 3-way event-following delete prompt (online and offline #1113
       await waitFor(() => {
         expect(onDeleted).toHaveBeenCalledWith({
           eventId: 'evt_follow_offline',
+          title: 'Tokyo Architecture Sync',
           queuedOffline: true,
+          mutationId: expect.any(String),
           followingTasksAction: 'keep',
         });
       });
@@ -2129,10 +2136,10 @@ describe('Slice 7 (#1148): Hierarchical Quick Create <-> Full Editor <-> Dismiss
       id: 'evt_plain_trash',
     });
 
-    // Shows "Moved to Trash" toast with Undo button calling POST /api/v1/calendar/trash/{id}/restore
-    const toast = await screen.findByTestId('calendar-undo-toast');
-    expect(within(toast).getByText('Moved to Trash')).toBeTruthy();
-    await fireEvent.press(screen.getByTestId('calendar-undo-button'));
+    // Shows unified "Moved "<title>" to Trash" toast via global ToastHost with Undo calling POST /api/v1/calendar/trash/{id}/restore
+    const toast = await screen.findByTestId('toast-item');
+    expect(within(toast).getByLabelText('Moved "Solo Focus Block" to Trash')).toBeTruthy();
+    await fireEvent.press(within(toast).getByTestId('toast-action'));
 
     await waitFor(() => {
       expect(restoreCalls).toHaveLength(1);
@@ -2142,7 +2149,7 @@ describe('Slice 7 (#1148): Hierarchical Quick Create <-> Full Editor <-> Dismiss
       id: 'evt_plain_trash',
     });
     await waitFor(() => {
-      expect(screen.queryByTestId('calendar-undo-toast')).toBeNull();
+      expect(screen.queryByTestId('toast-item')).toBeNull();
     });
   });
 

@@ -728,6 +728,43 @@ export async function counterCalendarEvent(
   return requireData(result);
 }
 
+/** Duplicates an event or series into a target writable Calendar (`POST /api/v1/calendar/events/{id}/duplicate`). */
+export async function duplicateCalendarEvent(
+  apiClient: OutpostApiClient,
+  eventId: string,
+  calendarId: string,
+  options?: { readonly ifMatch?: string | null; readonly idempotencyKey?: string },
+): Promise<CalendarEventDocument> {
+  const header: { 'If-Match'?: string; 'Idempotency-Key': string } = {
+    'Idempotency-Key': options?.idempotencyKey ?? newIdempotencyKey(),
+    ...(options?.ifMatch ? { 'If-Match': options.ifMatch } : {}),
+  };
+  const result = await apiClient.POST('/api/v1/calendar/events/{id}/duplicate', {
+    body: { calendar_id: calendarId },
+    params: {
+      path: { id: eventId },
+      header,
+    },
+  });
+  return requireData(result);
+}
+
+/** Downloads an event or series as canonical `.ics` text (`GET /api/v1/calendar/events/{id}/export`). */
+export async function exportCalendarEventIcs(
+  apiClient: OutpostApiClient,
+  eventId: string,
+): Promise<string> {
+  const result = await apiClient.GET('/api/v1/calendar/events/{id}/export', {
+    params: { path: { id: eventId } },
+    parseAs: 'text',
+  });
+  checkResponse(result);
+  if (typeof result.data === 'string' && result.data.trim().length > 0) {
+    return result.data;
+  }
+  return result.response.text();
+}
+
 /**
  * Looks up Contact photos for Calendar event organizer & attendees via Wave 1's
  * `lookupMailSenderPhotosBatch` (`/api/v1/mail/sender-photos`).
