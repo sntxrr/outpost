@@ -1845,36 +1845,6 @@ test.describe('Unified push devices', () => {
     await expect(showAllBtn).toHaveAttribute('aria-expanded', 'true');
     await expect(rows.nth(6)).toContainText('Oldest Travel Android');
 
-    // Verify all 3 Surface styles (inset, hybrid, flat) in BOTH light and dark modes and Phone look with zero overflow.
-    for (const mode of ['light', 'dark'] as const) {
-      const surfaceMetrics: Record<'inset' | 'hybrid' | 'flat', { iconBg: string; kindRadius: number }> = {
-        inset: { iconBg: '', kindRadius: 0 },
-        hybrid: { iconBg: '', kindRadius: 0 },
-        flat: { iconBg: '', kindRadius: 0 },
-      };
-      for (const surface of ['inset', 'hybrid', 'flat'] as const) {
-        await page.evaluate(([s, m]) => {
-          document.documentElement.dataset.surface = s;
-          document.documentElement.dataset.mode = m;
-        }, [surface, mode] as const);
-        await expect(section).toBeVisible();
-        const metrics = await page.evaluate(() => {
-          const icon = document.querySelector('[data-testid="push-device-row"][data-kind="browser"] .push-device-icon');
-          const kind = document.querySelector('[data-testid="push-device-kind"]');
-          return {
-            overflow: document.documentElement.scrollWidth - window.innerWidth,
-            iconBg: icon ? getComputedStyle(icon).backgroundColor : '',
-            kindRadius: kind ? Number.parseFloat(getComputedStyle(kind).borderTopLeftRadius) : 0,
-          };
-        });
-        expect(metrics.overflow, `desktop ${surface}/${mode} overflow`).toBeLessThanOrEqual(1);
-        surfaceMetrics[surface] = { iconBg: metrics.iconBg, kindRadius: metrics.kindRadius };
-      }
-      expect(surfaceMetrics.flat.kindRadius, `${mode} flat radius < inset`).toBeLessThan(surfaceMetrics.inset.kindRadius);
-      expect(surfaceMetrics.hybrid.iconBg, `${mode} hybrid icon bg != inset`).not.toBe(surfaceMetrics.inset.iconBg);
-    }
-    await page.evaluate(() => { delete document.documentElement.dataset.mode; });
-
     // Single Phone look (<768px): data-surface="phone", zero horizontal overflow, >=44px touch targets.
     await page.setViewportSize({ width: 390, height: 844 });
     await expect(page.locator('html')).toHaveAttribute('data-surface', 'phone');

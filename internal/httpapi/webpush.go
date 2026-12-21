@@ -435,6 +435,17 @@ func loadPushNotificationDetail(
 	return loadPushNotificationDetailForTarget(ctx, deps, store, p, target, "", headerTZ)
 }
 
+func mailConversationGroupingEnabled(ctx context.Context, deps Dependencies, workspaceID string) bool {
+	if deps.Settings != nil {
+		if settingsSvc := deps.Settings(); settingsSvc != nil {
+			if prefs, err := settingsSvc.Preferences(ctx, workspaceID); err == nil {
+				return prefs.MailConversationGrouping
+			}
+		}
+	}
+	return true
+}
+
 func loadPushNotificationDetailForTarget(
 	ctx context.Context,
 	deps Dependencies,
@@ -455,14 +466,7 @@ func loadPushNotificationDetailForTarget(
 		if err != nil {
 			return PushNotificationDetail{}, internalWebPushError(ctx, deps, err)
 		}
-		grouping := true
-		if deps.Settings != nil {
-			if settingsSvc := deps.Settings(); settingsSvc != nil {
-				if prefs, perr := settingsSvc.Preferences(ctx, p.WorkspaceID); perr == nil {
-					grouping = prefs.MailConversationGrouping
-				}
-			}
-		}
+		grouping := mailConversationGroupingEnabled(ctx, deps, p.WorkspaceID)
 		targetID := msg.ID
 		targetKind := targetKindMailMsg
 		if grouping && msg.ThreadID != "" {
@@ -529,14 +533,7 @@ func loadPushNotificationDetailForTarget(
 				Status:        row.Status,
 			}
 		}
-		grouping := true
-		if deps.Settings != nil {
-			if settingsSvc := deps.Settings(); settingsSvc != nil {
-				if prefs, perr := settingsSvc.Preferences(ctx, p.WorkspaceID); perr == nil {
-					grouping = prefs.MailConversationGrouping
-				}
-			}
-		}
+		grouping := mailConversationGroupingEnabled(ctx, deps, p.WorkspaceID)
 		targetID := ""
 		targetKind := targetKindMailFU
 		if grouping && fu.ThreadID != "" {

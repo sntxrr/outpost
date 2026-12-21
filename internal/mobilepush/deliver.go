@@ -306,26 +306,35 @@ func (s *Service) runDeliverJob(ctx context.Context, rc jobs.RunContext) error {
 	_, sendErr := s.relay.SendPush(ctx, privKey, req)
 	if sendErr == nil {
 		nowStr := db.FormatTime(s.clock.Now().UTC())
-		if uerr := s.store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
-			if device.Platform == wire.PlatformIOS && payload.Op == wire.OpSweep {
+		switch {
+		case payload.Op == wire.OpNotify:
+			if uerr := s.store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
+				return q.TouchMobilePushDeviceLastPush(ctx, sqlcgen.TouchMobilePushDeviceLastPushParams{
+					LastPushAt:  sql.NullString{String: nowStr, Valid: true},
+					WorkspaceID: device.WorkspaceID,
+					ID:          device.ID,
+				})
+			}); uerr != nil {
+				s.logger.WarnContext(ctx, "failed to update mobile push device timestamp after 2xx send",
+					"device_id", device.ID,
+					"op", payload.Op,
+					"error", uerr,
+				)
+			}
+		case device.Platform == wire.PlatformIOS && payload.Op == wire.OpSweep:
+			if uerr := s.store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
 				return q.TouchMobilePushDeviceLastSweepPush(ctx, sqlcgen.TouchMobilePushDeviceLastSweepPushParams{
-					LastPushAt:      sql.NullString{String: nowStr, Valid: true},
 					LastSweepPushAt: sql.NullString{String: nowStr, Valid: true},
 					WorkspaceID:     device.WorkspaceID,
 					ID:              device.ID,
 				})
+			}); uerr != nil {
+				s.logger.WarnContext(ctx, "failed to update mobile push device timestamp after 2xx send",
+					"device_id", device.ID,
+					"op", payload.Op,
+					"error", uerr,
+				)
 			}
-			return q.TouchMobilePushDeviceLastPush(ctx, sqlcgen.TouchMobilePushDeviceLastPushParams{
-				LastPushAt:  sql.NullString{String: nowStr, Valid: true},
-				WorkspaceID: device.WorkspaceID,
-				ID:          device.ID,
-			})
-		}); uerr != nil {
-			s.logger.WarnContext(ctx, "failed to update mobile push device timestamp after 2xx send",
-				"device_id", device.ID,
-				"op", payload.Op,
-				"error", uerr,
-			)
 		}
 		return nil
 	}

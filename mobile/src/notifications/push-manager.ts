@@ -4,6 +4,7 @@ import { Platform } from 'react-native';
 
 import {
   createNativeOutpostPushBridge,
+  OutpostPushUnavailableError,
   type OutpostPushBridge,
   type SweepDeliveredResult,
 } from '../../modules/outpost-push/src';
@@ -24,6 +25,13 @@ const IOS_AUTHORIZATION_STATUS_AUTHORIZED = 2;
 const IOS_AUTHORIZATION_STATUS_PROVISIONAL = 3;
 
 export const PUSH_MANAGER_PERSISTENCE_KEY = 'notifications.push_manager_state';
+
+/**
+ * Threshold well below the server's 90-day inactivity prune window used to
+ * distinguish an explicit User Remove (from Web or another device) from an
+ * automatic 90-day inactivity prune.
+ */
+export const EXPLICIT_REMOVE_WINDOW_MS = 85 * 24 * 60 * 60 * 1_000;
 
 export type PushOsPermissionState = 'granted' | 'undetermined' | 'denied' | 'unknown';
 
@@ -48,8 +56,9 @@ export type PushInstanceStatus =
  * - `'active'`: remote mobile push is confirmed active on this device. Local reminders
  *   MUST cancel all `outpost-local-reminder:` alerts immediately.
  * - `'inactive'`: confirmed that remote mobile push is NOT available for this Instance
- *   (`disabled`, `revoked`, or `server_unsupported`). Local reminders may schedule when
- *   `deviceEnabled && osNotificationsEnabled`.
+ *   (`disabled`, `revoked`, or `server_unsupported`) or cannot register on this build
+ *   (unavailable native push bridge/token or unregistrable `device_unregistered`).
+ *   Local reminders may schedule when `deviceEnabled && osNotificationsEnabled`.
  */
 export type RemotePushCoverage = 'unknown' | 'active' | 'inactive';
 
@@ -60,6 +69,9 @@ export interface PersistedPushManagerRecord {
   readonly relayInstanceIdHash?: string | null;
   readonly lastRegisteredTokenHash?: string | null;
   readonly lastKnownCoverage?: 'active' | 'inactive' | null;
+  readonly lastConfirmedActiveAt?: number | null;
+  readonly removedByUser?: boolean;
+  readonly postSignInPermissionPrompted?: boolean;
 }
 
 export interface PushManagerPersistence {
@@ -96,6 +108,12 @@ export function createDurablePushManagerPersistence(
           obj.lastKnownCoverage === 'active' || obj.lastKnownCoverage === 'inactive'
             ? obj.lastKnownCoverage
             : null;
+        const lastConfirmedActiveAt =
+          typeof obj.lastConfirmedActiveAt === 'number' &&
+          Number.isFinite(obj.lastConfirmedActiveAt) &&
+          obj.lastConfirmedActiveAt > 0
+            ? obj.lastConfirmedActiveAt
+            : null;
         return {
           deviceId: typeof obj.deviceId === 'string' && obj.deviceId.trim() ? obj.deviceId.trim() : null,
           relayInstanceIdHash:
@@ -107,6 +125,9 @@ export function createDurablePushManagerPersistence(
               ? obj.lastRegisteredTokenHash.trim()
               : null,
           lastKnownCoverage,
+          lastConfirmedActiveAt,
+          removedByUser: obj.removedByUser === true,
+          postSignInPermissionPrompted: obj.postSignInPermissionPrompted === true,
         };
       } catch {
         return null;
@@ -179,7 +200,7 @@ export interface CreatePushManagerOptions {
 export interface PushManager {
   getSnapshot(): PushManagerState;
   subscribe(listener: PushManagerListener): () => void;
-  /** Runs initial launch sweep + check-in/registration without prompting for OS permission. */
+  /** Runs initial launch sweep + check-in/registration (prompting OS permission once when features.mobile_push === true and never prompted yet). */
   start(): Promise<PushManagerState>;
   /** Sweeps delivered notifications and runs foreground check-in (permission/timezone PATCH, pending challenge retry, re-register on prune/needs_reregister). */
   onForegroundResume(): Promise<PushManagerState>;
@@ -228,6 +249,7 @@ function computeRemotePushCoverage(fields: {
   readonly registrationState: PushRegistrationStatus;
   readonly deviceEnabled: boolean;
   readonly osNotificationsEnabled: boolean;
+  readonly nativePushUnavailable: boolean;
   readonly lastKnownCoverage: 'active' | 'inactive' | null;
 }): RemotePushCoverage {
   if (
@@ -242,6 +264,15 @@ function computeRemotePushCoverage(fields: {
     fields.instancePushStatus === 'disabled' ||
     fields.instancePushStatus === 'revoked' ||
     fields.instancePushStatus === 'server_unsupported'
+  ) {
+    return 'inactive';
+  }
+  if (
+    fields.initialized &&
+    fields.instancePushStatus === 'enabled' &&
+    fields.nativePushUnavailable &&
+    fields.registrationState !== 'active' &&
+    fields.registrationState !== 'pending'
   ) {
     return 'inactive';
   }
@@ -362,6 +393,13 @@ function extractProblemCode(error: unknown): string | null {
   return null;
 }
 
+function isPushUnavailableError(error: unknown): boolean {
+  return (
+    error instanceof OutpostPushUnavailableError ||
+    extractProblemCode(error) === 'native_module_unavailable'
+  );
+}
+
 function formatErrorMessage(error: unknown): string {
   if (error instanceof Error && error.message) {
     return error.message;
@@ -437,13 +475,17 @@ const TRIGGER_PRIORITY: Readonly<Record<PushCheckInTrigger, number>> = {
  * Creates the mobile JS push lifecycle manager (#1182):
  * - Automatically registers this device after sign-in (`POST /api/v1/push/mobile/devices`)
  *   with an ECDSA P-256 signature & monotonic counter when `features.mobile_push` is on
- *   and OS notification permission is already granted (never prompts automatically).
+ *   and OS notification permission is granted (prompting OS permission once after sign-in
+ *   when `features.mobile_push === true` and never prompted yet on this session).
  * - Persists `PendingChallengeContext` before re-registrations and immediately on
  *   registration response (issuing one immediate follow-up POST on Android first-time
  *   registration so FCM challenges arrive with context already stored on disk).
  * - Retries pending challenges on foreground resume and reconnect without blocking sign-in.
  * - Reports `os_notifications_enabled` and device timezone on foreground check-in (`PATCH`).
- * - Automatically re-registers on `needs_reregister`, cold-start token rotation, or 90-day prune.
+ * - Automatically re-registers on `needs_reregister`, cold-start token rotation, or 90-day prune,
+ *   while honoring explicit User Remove (from Web or another device) until re-enabled in Settings.
+ * - Resolves `remotePushCoverage` to `'inactive'` when native push cannot register on this build
+ *   so local reminders (`#1183`) can cover Calendar, Task, and Follow-up alerts.
  * - Invokes native `outpost-push.sweepDelivered()` on launch, foreground resume, and reconnect.
  * - Exposes reactive `getSnapshot()` + `subscribe()` state (including tri-state
  *   `remotePushCoverage`) for `#1183` (local-reminders handoff) and `#1184` (`NotificationsSettingsScreen`).
@@ -469,6 +511,10 @@ export function createPushManager(options: CreatePushManagerOptions): PushManage
   let lastKnownDeviceId: string | null = null;
   let lastKnownRelayInstanceIdHash: string | null = null;
   let lastKnownCoverage: 'active' | 'inactive' | null = null;
+  let lastConfirmedActiveAt: number | null = null;
+  let removedByUser = false;
+  let postSignInPermissionPrompted = false;
+  let nativePushUnavailable = false;
   let operationTail: Promise<unknown> = Promise.resolve();
   let inFlightCheckIn: Promise<PushManagerState> | null = null;
   let pendingFollowUpTrigger: PushCheckInTrigger | null = null;
@@ -477,18 +523,30 @@ export function createPushManager(options: CreatePushManagerOptions): PushManage
   let activeAbortController: AbortController | null = null;
   const listeners = new Set<PushManagerListener>();
 
+  function buildPersistedRecord(): PersistedPushManagerRecord {
+    return {
+      deviceId: lastKnownDeviceId,
+      relayInstanceIdHash: lastKnownRelayInstanceIdHash,
+      lastRegisteredTokenHash,
+      lastKnownCoverage,
+      lastConfirmedActiveAt,
+      removedByUser,
+      postSignInPermissionPrompted,
+    };
+  }
+
   function persistMetadataQuietly(): void {
     if (!persistence || disposed) {
       return;
     }
-    void persistence
-      .write({
-        deviceId: lastKnownDeviceId,
-        relayInstanceIdHash: lastKnownRelayInstanceIdHash,
-        lastRegisteredTokenHash,
-        lastKnownCoverage,
-      })
-      .catch(() => undefined);
+    void persistence.write(buildPersistedRecord()).catch(() => undefined);
+  }
+
+  async function persistMetadataNow(): Promise<void> {
+    if (!persistence || disposed) {
+      return;
+    }
+    await persistence.write(buildPersistedRecord()).catch(() => undefined);
   }
 
   async function ensurePersistenceLoaded(): Promise<void> {
@@ -513,6 +571,21 @@ export function createPushManager(options: CreatePushManagerOptions): PushManage
     if (lastKnownCoverage === null && saved.lastKnownCoverage) {
       lastKnownCoverage = saved.lastKnownCoverage;
     }
+    if (
+      lastConfirmedActiveAt === null &&
+      typeof saved.lastConfirmedActiveAt === 'number' &&
+      Number.isFinite(saved.lastConfirmedActiveAt) &&
+      saved.lastConfirmedActiveAt > 0
+    ) {
+      lastConfirmedActiveAt = saved.lastConfirmedActiveAt;
+    }
+    if (!removedByUser && saved.removedByUser === true) {
+      removedByUser = true;
+      updateState({ deviceEnabled: false });
+    }
+    if (!postSignInPermissionPrompted && saved.postSignInPermissionPrompted === true) {
+      postSignInPermissionPrompted = true;
+    }
   }
 
   function updateState(
@@ -531,6 +604,7 @@ export function createPushManager(options: CreatePushManagerOptions): PushManage
       registrationState: merged.registrationState,
       deviceEnabled: merged.deviceEnabled,
       osNotificationsEnabled: merged.osNotificationsEnabled,
+      nativePushUnavailable,
       lastKnownCoverage,
     });
     if (
@@ -541,7 +615,8 @@ export function createPushManager(options: CreatePushManagerOptions): PushManage
     } else if (
       merged.instancePushStatus === 'disabled' ||
       merged.instancePushStatus === 'revoked' ||
-      merged.instancePushStatus === 'server_unsupported'
+      merged.instancePushStatus === 'server_unsupported' ||
+      nextCoverage === 'inactive'
     ) {
       lastKnownCoverage = 'inactive';
     }
@@ -572,6 +647,9 @@ export function createPushManager(options: CreatePushManagerOptions): PushManage
     } = {},
   ): void {
     lastKnownDeviceId = device.id;
+    lastConfirmedActiveAt = clock.now();
+    removedByUser = false;
+    nativePushUnavailable = false;
     if (extra.relayInstanceIdHash) {
       lastKnownRelayInstanceIdHash = extra.relayInstanceIdHash;
     }
@@ -646,12 +724,35 @@ export function createPushManager(options: CreatePushManagerOptions): PushManage
       allowAndroidFirstChallengeRetry = true,
     } = params;
     const osNotificationsEnabled = osPermission === 'granted';
-    if (!osNotificationsEnabled || !pushBridge.isAvailable() || disposed || signal.aborted) {
+    if (!osNotificationsEnabled || disposed || signal.aborted) {
+      return;
+    }
+    if (!pushBridge.isAvailable()) {
+      nativePushUnavailable = true;
+      updateState({ initialized: true, lastCheckInAt: clock.nowIso() });
+      persistMetadataQuietly();
       return;
     }
 
-    const tokenInfo = await pushBridge.getPushTokenInfo().catch(() => null);
-    if (!tokenInfo || disposed || signal.aborted) {
+    let tokenInfo;
+    try {
+      tokenInfo = await pushBridge.getPushTokenInfo();
+    } catch (error) {
+      if (isPushUnavailableError(error)) {
+        nativePushUnavailable = true;
+        updateState({ initialized: true, lastCheckInAt: clock.nowIso() });
+        persistMetadataQuietly();
+        return;
+      }
+      throw error;
+    }
+    if (disposed || signal.aborted) {
+      return;
+    }
+    if (!tokenInfo) {
+      nativePushUnavailable = true;
+      updateState({ initialized: true, lastCheckInAt: clock.nowIso() });
+      persistMetadataQuietly();
       return;
     }
 
@@ -659,14 +760,26 @@ export function createPushManager(options: CreatePushManagerOptions): PushManage
     const deviceLabel = getDeviceLabel().trim() || undefined;
     const timeZone = getTimeZone().trim() || undefined;
 
-    const signed = await pushBridge.signRegistration({
-      platform: tokenInfo.platform,
-      deviceToken: tokenInfo.token,
-      appId,
-    });
+    let signed;
+    try {
+      signed = await pushBridge.signRegistration({
+        platform: tokenInfo.platform,
+        deviceToken: tokenInfo.token,
+        appId,
+      });
+    } catch (error) {
+      if (isPushUnavailableError(error)) {
+        nativePushUnavailable = true;
+        updateState({ initialized: true, lastCheckInAt: clock.nowIso() });
+        persistMetadataQuietly();
+        return;
+      }
+      throw error;
+    }
     if (disposed || signal.aborted) {
       return;
     }
+    nativePushUnavailable = false;
 
     // When re-registering or retrying an existing device whose relay instance hash
     // is already known, persist PendingChallengeContext BEFORE issuing POST so a
@@ -820,7 +933,9 @@ export function createPushManager(options: CreatePushManagerOptions): PushManage
     }
     if (status === 410 || problemCode === 'device_unregistered') {
       lastKnownDeviceId = null;
+      lastConfirmedActiveAt = null;
       lastRegisteredTokenHash = null;
+      nativePushUnavailable = true;
       await clearPendingChallengeQuietly();
       updateState({
         initialized: true,
@@ -1007,44 +1122,166 @@ export function createPushManager(options: CreatePushManagerOptions): PushManage
         ? normalizeRegistrationState(currentDevice.registration_state)
         : 'unregistered';
 
+      const previousDeviceId = lastKnownDeviceId;
+
       if (currentDevice) {
         lastKnownDeviceId = currentDevice.id;
+        lastConfirmedActiveAt = clock.now();
+        removedByUser = false;
+        if (currentRegState === 'active' || currentRegState === 'pending') {
+          nativePushUnavailable = false;
+        }
       } else {
         lastKnownDeviceId = null;
       }
 
-      updateState({
-        initialized: true,
-        instancePushStatus,
-        registrationState: currentRegState,
-        deviceId: currentDevice?.id ?? null,
-        deviceEnabled: currentDevice ? Boolean(currentDevice.enabled) : state.deviceEnabled,
-        lastPushAt: currentDevice?.last_push_at ?? state.lastPushAt,
-        lastSeenAt: currentDevice?.last_seen_at ?? state.lastSeenAt,
-        lastCheckInAt: clock.nowIso(),
-        lastError: null,
-      });
-      persistMetadataQuietly();
-
       if (instancePushStatus !== 'enabled') {
+        updateState({
+          initialized: true,
+          instancePushStatus,
+          registrationState: currentRegState,
+          deviceId: currentDevice?.id ?? null,
+          deviceEnabled: currentDevice
+            ? Boolean(currentDevice.enabled)
+            : removedByUser
+              ? false
+              : state.deviceEnabled,
+          lastPushAt: currentDevice?.last_push_at ?? state.lastPushAt,
+          lastSeenAt: currentDevice?.last_seen_at ?? state.lastSeenAt,
+          lastCheckInAt: clock.nowIso(),
+          lastError: null,
+        });
+        persistMetadataQuietly();
         await clearPendingChallengeQuietly();
         return updateState({ busy: false });
       }
 
       // Instance mobile push is enabled and not revoked.
       if (!currentDevice) {
-        // Fresh sign-in, 90-day pruned device, or missing device row:
+        let tokenRotated = false;
+        let tokenLookupUnavailable = false;
+        if (pushBridge.isAvailable()) {
+          try {
+            const tokenInfo = await pushBridge.getPushTokenInfo();
+            if (disposed || controller.signal.aborted) {
+              return state;
+            }
+            if (!tokenInfo) {
+              tokenLookupUnavailable = true;
+            } else if (lastRegisteredTokenHash) {
+              tokenRotated = sha256Hex(tokenInfo.token) !== lastRegisteredTokenHash;
+            }
+          } catch (error) {
+            if (isPushUnavailableError(error)) {
+              tokenLookupUnavailable = true;
+            }
+          }
+        } else {
+          tokenLookupUnavailable = true;
+        }
+
+        const withinExplicitRemoveWindow =
+          lastConfirmedActiveAt !== null &&
+          clock.now() - lastConfirmedActiveAt < EXPLICIT_REMOVE_WINDOW_MS;
+
+        if (previousDeviceId !== null && !tokenRotated && withinExplicitRemoveWindow) {
+          // Device was confirmed active on this session recently (< 85d), its push
+          // token did not rotate, and its row is now absent -> explicit User Remove
+          // from Web or another device. Persist opt-out and do NOT auto-re-register.
+          removedByUser = true;
+          lastKnownDeviceId = null;
+          lastConfirmedActiveAt = null;
+          await clearPendingChallengeQuietly();
+          const next = updateState({
+            initialized: true,
+            busy: false,
+            instancePushStatus,
+            registrationState: 'unregistered',
+            deviceId: null,
+            deviceEnabled: false,
+            lastCheckInAt: clock.nowIso(),
+            lastError: null,
+          });
+          persistMetadataQuietly();
+          return next;
+        }
+
+        if (removedByUser) {
+          lastKnownDeviceId = null;
+          await clearPendingChallengeQuietly();
+          const next = updateState({
+            initialized: true,
+            busy: false,
+            instancePushStatus,
+            registrationState: 'unregistered',
+            deviceId: null,
+            deviceEnabled: false,
+            lastCheckInAt: clock.nowIso(),
+            lastError: null,
+          });
+          persistMetadataQuietly();
+          return next;
+        }
+
+        updateState({
+          initialized: true,
+          instancePushStatus,
+          registrationState: 'unregistered',
+          deviceId: null,
+          deviceEnabled: state.deviceEnabled,
+          lastCheckInAt: clock.nowIso(),
+          lastError: null,
+        });
+        persistMetadataQuietly();
+
+        // One-time post-sign-in OS permission prompt when features.mobile_push === true
+        // and the user has never been prompted yet on this session.
+        let effectiveOsPermission = osPermission;
+        let effectiveOsEnabled = osNotificationsEnabled;
+        const featureMobilePushEnabled = capabilities
+          ? isMobilePushEnabled(capabilities)
+          : true;
+        if (
+          effectiveOsPermission === 'undetermined' &&
+          !postSignInPermissionPrompted &&
+          featureMobilePushEnabled
+        ) {
+          effectiveOsPermission = await promptOsPermissionInternal();
+          effectiveOsEnabled = effectiveOsPermission === 'granted';
+          if (disposed || controller.signal.aborted) {
+            return state;
+          }
+        }
+
+        // Fresh sign-in, 90-day pruned device, or push token rotation:
         // auto-register whenever OS permission is granted.
-        if (osNotificationsEnabled) {
+        if (effectiveOsEnabled) {
           await registerDevice({
             apiClient,
-            osPermission,
+            osPermission: effectiveOsPermission,
             signal: controller.signal,
             existingDeviceId: null,
           });
+        } else if (tokenLookupUnavailable) {
+          nativePushUnavailable = true;
+          updateState({ initialized: true });
+          persistMetadataQuietly();
         }
         return updateState({ busy: false });
       }
+
+      updateState({
+        initialized: true,
+        instancePushStatus,
+        registrationState: currentRegState,
+        deviceId: currentDevice.id,
+        deviceEnabled: Boolean(currentDevice.enabled),
+        lastPushAt: currentDevice.last_push_at ?? state.lastPushAt,
+        lastSeenAt: currentDevice.last_seen_at ?? state.lastSeenAt,
+        lastCheckInAt: clock.nowIso(),
+        lastError: null,
+      });
+      persistMetadataQuietly();
 
       if (currentRegState === 'needs_reregister') {
         if (osNotificationsEnabled) {
@@ -1268,7 +1505,9 @@ export function createPushManager(options: CreatePushManagerOptions): PushManage
     return checkInState;
   }
 
-  async function requestOsPermission(): Promise<PushOsPermissionState> {
+  async function promptOsPermissionInternal(): Promise<PushOsPermissionState> {
+    postSignInPermissionPrompted = true;
+    await persistMetadataNow();
     if (disposed) {
       return state.osPermission;
     }
@@ -1286,6 +1525,18 @@ export function createPushManager(options: CreatePushManagerOptions): PushManage
       osPermission: nextPermission,
       osNotificationsEnabled: nextPermission === 'granted',
     });
+    return nextPermission;
+  }
+
+  async function requestOsPermission(): Promise<PushOsPermissionState> {
+    if (disposed) {
+      return state.osPermission;
+    }
+    await ensurePersistenceLoaded();
+    const nextPermission = await promptOsPermissionInternal();
+    if (disposed) {
+      return nextPermission;
+    }
     await scheduleCheckIn('manual');
     return nextPermission;
   }
@@ -1297,6 +1548,11 @@ export function createPushManager(options: CreatePushManagerOptions): PushManage
     await ensurePersistenceLoaded();
     if (disposed) {
       return state;
+    }
+
+    if (enabled && removedByUser) {
+      removedByUser = false;
+      await persistMetadataNow();
     }
 
     const apiClient = getApiClient() ?? null;
