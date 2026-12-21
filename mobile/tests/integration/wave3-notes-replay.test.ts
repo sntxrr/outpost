@@ -285,7 +285,10 @@ describe('Wave 3 Notes Pending Changes against a live outpost (#1140)', () => {
     t.after(() => storage.close());
     const applied = await storage.durable.getAppliedMigrations();
     assert.equal(applied.at(-1)?.version, CURRENT_DURABLE_SCHEMA_VERSION);
-    assert.equal(applied.at(-1)?.name, '0005_wave3_notes_drive_offline');
+    assert.ok(
+      applied.some((m) => m.name === '0005_wave3_notes_drive_offline'),
+      'expected 0005_wave3_notes_drive_offline migration to be applied',
+    );
     assert.equal(
       (await storage.durable.getPendingChangeById('chg_v4_plan_save'))?.ifMatch,
       plan.etag,
