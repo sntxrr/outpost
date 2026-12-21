@@ -16,6 +16,7 @@ import { MOBILE_CAPABILITIES } from '@/auth/capabilities';
 import type { CalendarResource } from '@/calendar-primitives';
 import {
   AppShell,
+  computePhoneBottomBarPaddingBottom,
   openInAppLink,
   OverlayDetailHost,
   resetComposerBus,
@@ -23,6 +24,8 @@ import {
   subscribeComposerRequests,
   type ComposerLaunchRequest,
 } from '@/navigation';
+import { BottomChromeInsetProvider } from '@/layout';
+import { resetToastStore, ToastHost } from '@/surfaces';
 import {
   createPendingChangesEngine,
   createPendingChangesRegistry,
@@ -543,6 +546,7 @@ describe('AttachmentBar', () => {
                 instanceUrl="https://mail.outpost.test"
                 getAccessToken={async () => 'tok_abc'}
               />
+              <ToastHost reduceMotion />
             </ThemeProvider>
           </QueryClientProvider>
         </SafeAreaProvider>,
@@ -560,9 +564,10 @@ describe('AttachmentBar', () => {
 
       await fireEvent.press(screen.getByTestId('mail-save-to-drive-picker-confirm'));
       await waitFor(() => {
-        expect(screen.getByTestId('attachment-save-toast')).toBeTruthy();
+        expect(screen.getByTestId('toast-item')).toBeTruthy();
       });
-      expect(screen.getByTestId('attachment-save-toast-open')).toBeTruthy();
+      expect(screen.queryByTestId('attachment-save-toast')).toBeNull();
+      expect(screen.getByTestId('toast-action')).toBeTruthy();
       expect(screen.getByText(/Saved quarterly-report\.pdf to Drive/i)).toBeTruthy();
       expect(saveCalls).toHaveLength(2);
       expect(saveCalls[0]!.folderId).toBe('fld_receipts');
@@ -588,6 +593,7 @@ describe('AttachmentBar', () => {
 
       await view.unmount();
     } finally {
+      resetToastStore();
       clearDrivePickerMemory();
       queryClient.clear();
       await openedCache.store.close();
@@ -1231,6 +1237,7 @@ describe('MessageReaderCard (HTML, remote images, offline notice, details, Unsub
       DELETE: deleteMock,
     } as unknown as OutpostApiClient;
 
+    resetToastStore();
     const { rerender } = await render(
       <QueryClientProvider client={queryClient}>
         <SafeAreaProvider initialMetrics={SAFE_AREA_METRICS}>
@@ -1246,12 +1253,13 @@ describe('MessageReaderCard (HTML, remote images, offline notice, details, Unsub
               apiClient={apiClient}
               instanceUrl="https://mail.outpost.test"
             />
+            <ToastHost reduceMotion />
           </ThemeProvider>
         </SafeAreaProvider>
       </QueryClientProvider>,
     );
 
-    // Tap Unsubscribe -> starts 5s Undo bar
+    // Tap Unsubscribe -> starts 5s Undo via global ToastHost
     await fireEvent.press(screen.getByTestId('message-unsubscribe-button'));
     await waitFor(() => {
       expect(postMock).toHaveBeenCalledWith(
@@ -1261,23 +1269,25 @@ describe('MessageReaderCard (HTML, remote images, offline notice, details, Unsub
           body: { method: 'one_click_post' },
         }),
       );
-      expect(screen.getByTestId('unsubscribe-undo-bar')).toBeTruthy();
+      expect(screen.getByTestId('toast-item')).toBeTruthy();
     });
+    expect(screen.queryByTestId('unsubscribe-undo-bar')).toBeNull();
+    expect(screen.getByText(/Unsubscribing from/i)).toBeTruthy();
 
     // Tap Undo within 5s -> calls DELETE /api/v1/mail/messages/{id}/unsubscribe
-    await fireEvent.press(screen.getByTestId('unsubscribe-undo-button'));
+    await fireEvent.press(screen.getByTestId('toast-action'));
     await waitFor(() => {
       expect(deleteMock).toHaveBeenCalledWith(
         '/api/v1/mail/messages/{id}/unsubscribe',
         expect.objectContaining({ params: { path: { id: 'msg_unsub_1' } } }),
       );
     });
-    expect(screen.queryByTestId('unsubscribe-undo-bar')).toBeNull();
+    expect(screen.queryByText(/Unsubscribing from/i)).toBeNull();
 
     // Tap Unsubscribe again and advance fake clock 5s -> finalizes unsubscribe
     await fireEvent.press(screen.getByTestId('message-unsubscribe-button'));
     await waitFor(() => {
-      expect(screen.getByTestId('unsubscribe-undo-bar')).toBeTruthy();
+      expect(screen.getByText(/Unsubscribing from/i)).toBeTruthy();
     });
     await act(async () => {
       jest.advanceTimersByTime(5100);
@@ -1288,6 +1298,7 @@ describe('MessageReaderCard (HTML, remote images, offline notice, details, Unsub
         expect.objectContaining({ params: { path: { id: 'msg_unsub_1' } } }),
       );
     });
+    resetToastStore();
 
     // Previously unsubscribed banner with I resubscribed + session Dismiss
     await rerender(
@@ -2321,6 +2332,144 @@ describe('EmailThreadView & EmailScreen integration (grouped vs flat, phone 5-sl
       });
     } finally {
       await view.unmount();
+      qc.clear();
+    }
+  });
+
+  it('avoids double insets.bottom on inline EmailThreadView phone bar when enclosing BottomChromeInsetProvider already consumes bottom safe area (OverlayDetailHost)', async () => {
+    jest.spyOn(Dimensions, 'get').mockReturnValue({ width: 390, height: 844, scale: 3, fontScale: 1 });
+    const apiClient = createReaderApiClient({ grouping: true });
+    const qc = createTestQueryClient();
+
+    // 1. Inside OverlayDetailHost (consumesBottomSafeArea=true, insets.bottom=34) -> no double insets.bottom
+    const overlayView = await render(
+      <QueryClientProvider client={qc}>
+        <SafeAreaProvider initialMetrics={SAFE_AREA_METRICS}>
+          <ThemeProvider initialMode="light">
+            <BottomChromeInsetProvider height={34} consumesBottomSafeArea isOverlayLayer>
+              <EmailThreadView
+                mode="grouped"
+                threadId="thr_100"
+                isOverlay
+                registerPhoneBottomBar={false}
+                apiClient={apiClient}
+                instanceUrl="https://mail.outpost.test"
+                calendars={[makeCalendar()]}
+              />
+            </BottomChromeInsetProvider>
+          </ThemeProvider>
+        </SafeAreaProvider>
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('email-reader-phone-bar')).toBeTruthy();
+    });
+    const overlayBarStyle = StyleSheet.flatten(
+      screen.getByTestId('email-reader-phone-bar').props.style,
+    );
+    expect(overlayBarStyle.paddingBottom).toBe(computePhoneBottomBarPaddingBottom(0));
+    await overlayView.unmount();
+
+    // 2. Standalone (consumesBottomSafeArea=false, insets.bottom=34) -> applies insets.bottom
+    const standaloneView = await render(
+      <QueryClientProvider client={qc}>
+        <SafeAreaProvider initialMetrics={SAFE_AREA_METRICS}>
+          <ThemeProvider initialMode="light">
+            <BottomChromeInsetProvider height={0} consumesBottomSafeArea={false}>
+              <EmailThreadView
+                mode="grouped"
+                threadId="thr_100"
+                registerPhoneBottomBar={false}
+                apiClient={apiClient}
+                instanceUrl="https://mail.outpost.test"
+                calendars={[makeCalendar()]}
+              />
+            </BottomChromeInsetProvider>
+          </ThemeProvider>
+        </SafeAreaProvider>
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('email-reader-phone-bar')).toBeTruthy();
+    });
+    const standaloneBarStyle = StyleSheet.flatten(
+      screen.getByTestId('email-reader-phone-bar').props.style,
+    );
+    expect(standaloneBarStyle.paddingBottom).toBe(
+      computePhoneBottomBarPaddingBottom(SAFE_AREA_METRICS.insets.bottom),
+    );
+    await standaloneView.unmount();
+    qc.clear();
+  });
+
+  it('uses unified multi-detent CalendarCreateEventSheet for Add to Calendar and surfaces confirmation via ToastHost', async () => {
+    jest.spyOn(Dimensions, 'get').mockReturnValue({ width: 1024, height: 768, scale: 2, fontScale: 1 });
+    resetToastStore();
+    const postSpy = jest.fn();
+    const apiClient = createReaderApiClient({ grouping: true, onPost: postSpy });
+    const qc = createTestQueryClient();
+
+    const view = await render(
+      <QueryClientProvider client={qc}>
+        <SafeAreaProvider
+          initialMetrics={{
+            frame: { x: 0, y: 0, width: 1024, height: 768 },
+            insets: { top: 0, right: 0, bottom: 0, left: 0 },
+          }}
+        >
+          <ThemeProvider initialMode="light">
+            <EmailThreadView
+              mode="grouped"
+              threadId="thr_100"
+              apiClient={apiClient}
+              instanceUrl="https://mail.outpost.test"
+              calendars={[makeCalendar()]}
+            />
+            <ToastHost reduceMotion />
+          </ThemeProvider>
+        </SafeAreaProvider>
+      </QueryClientProvider>,
+    );
+
+    try {
+      await waitFor(() => {
+        expect(screen.getByTestId('email-reader-toolbar-add-to-calendar')).toBeTruthy();
+      });
+      await fireEvent.press(screen.getByTestId('email-reader-toolbar-add-to-calendar'));
+
+      // Opens unified multi-detent CalendarCreateEventSheet at Quick Create detent
+      await waitFor(() => {
+        expect(screen.getByTestId('calendar-create-sheet')).toBeTruthy();
+        expect(screen.getByTestId('calendar-quick-create-sheet')).toBeTruthy();
+        expect(screen.getByTestId('calendar-quick-create-title').props.value).toBe('Q4 Launch Sync');
+      });
+
+      // Expand in-place via "More options" into Full Editor inside the SAME SwipeDismissSheet
+      await fireEvent.press(screen.getByTestId('calendar-quick-create-more-options'));
+      await waitFor(() => {
+        expect(screen.getByTestId('calendar-create-sheet')).toBeTruthy();
+        expect(screen.getByTestId('calendar-event-editor-sheet')).toBeTruthy();
+        expect(screen.getByTestId('calendar-editor-title').props.value).toBe('Q4 Launch Sync');
+      });
+
+      // Save -> posts event and surfaces global ToastHost confirmation
+      await fireEvent.press(screen.getByTestId('calendar-editor-save'));
+      await waitFor(() => {
+        expect(postSpy).toHaveBeenCalledWith(
+          '/api/v1/calendar/events',
+          expect.objectContaining({
+            summary: 'Q4 Launch Sync',
+            linked_email_id: 'msg_latest',
+          }),
+        );
+        expect(screen.getByTestId('toast-item')).toBeTruthy();
+      });
+      expect(screen.getByText(/Added to Calendar/i)).toBeTruthy();
+    } finally {
+      await view.unmount();
+      resetToastStore();
       qc.clear();
     }
   });

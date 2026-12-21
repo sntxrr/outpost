@@ -2,7 +2,8 @@ import { createOutpostClient, type components, type OutpostApiClient } from '@ou
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react-native';
 import React from 'react';
-import { Dimensions, Text, View } from 'react-native';
+import { Dimensions, StyleSheet, Text, View } from 'react-native';
+import * as GestureHandler from 'react-native-gesture-handler';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 
 import type { CalendarResource } from '../../../calendar-primitives';
@@ -17,6 +18,7 @@ import {
   type WaitingMailReminderController,
 } from '../../../queue';
 import type { DurableMailStagingStore } from '../../../storage/durable-staging';
+import { resetToastStore, ToastHost } from '../../../surfaces';
 import { ThemeProvider, type ModePreference, type SurfaceStyle } from '../../../theme';
 import type { ComposerBootstrapData } from './composer-api';
 import { MailComposerHost, type MailComposerHostProps } from './MailComposerHost';
@@ -264,6 +266,7 @@ async function renderHost(options?: {
               {...options?.hostProps}
             />
           </AppShell>
+          <ToastHost reduceMotion />
         </ThemeProvider>
       </QueryClientProvider>
     </SafeAreaProvider>,
@@ -273,12 +276,14 @@ async function renderHost(options?: {
 describe('MailComposerHost (Wave 1 #1093)', () => {
   beforeEach(() => {
     resetComposerBus();
+    resetToastStore();
     mockDomMountCount = 0;
     mockDomUnmountCount = 0;
   });
 
   afterEach(async () => {
     await cleanup();
+    resetToastStore();
     resetComposerBus();
     jest.restoreAllMocks();
   });
@@ -534,14 +539,16 @@ describe('MailComposerHost (Wave 1 #1093)', () => {
     await fireEvent.press(screen.getByTestId('composer-quote-remove-button'));
     expect(screen.queryByTestId('composer-quote-section')).toBeNull();
 
-    // Send online -> shows bottom-center Undo Send toast
+    // Send online -> shows global ToastHost Undo Send toast (zero legacy local UndoSendToast view)
     await fireEvent.press(screen.getByTestId('composer-send-button'));
     await waitFor(() => {
-      expect(screen.getByTestId('composer-undo-send-toast')).toBeTruthy();
+      expect(screen.getByTestId('toast-item')).toBeTruthy();
     });
+    expect(screen.queryByTestId('composer-undo-send-toast')).toBeNull();
+    expect(screen.getByTestId('toast-message').props.children).toMatch(/Message sent · 5s/i);
 
     // Tap Undo -> restores draft directly back into composer
-    await fireEvent.press(screen.getByTestId('composer-undo-send-button'));
+    await fireEvent.press(screen.getByTestId('toast-action'));
     await waitFor(() => {
       expect(screen.getByTestId('composer-phone-sheet')).toBeTruthy();
     });
@@ -964,5 +971,77 @@ describe('MailComposerHost (Wave 1 #1093)', () => {
     expect(screen.getByTestId('composer-attach-drive').props.accessibilityState?.disabled).toBe(
       true,
     );
+  });
+
+  it('minimizes MailComposerSheet via downward header pan gesture without unmounting the warm TipTap WebView, and uses SingleLineSearchInput in RecipientField', async () => {
+    await renderHost({ width: 390, height: 844 });
+
+    await act(async () => {
+      openComposer({
+        mode: 'new',
+        to: [{ email: 'alice@example.com', name: 'Alice' }],
+        subject: 'Pan to minimize',
+        source: 'email',
+      });
+    });
+
+    expect(screen.getByTestId('composer-phone-sheet')).toBeTruthy();
+    expect(screen.getByTestId('composer-header-grab-handle')).toBeTruthy();
+
+    // RecipientField uses SingleLineSearchInput (lineHeight stripped so iOS/Android text centers cleanly)
+    const toInput = screen.getByTestId('composer-input-to');
+    expect(toInput.props.multiline).toBe(false);
+    const toInputStyle = StyleSheet.flatten(toInput.props.style);
+    expect(toInputStyle.lineHeight).toBeUndefined();
+
+    const gh = GestureHandler as unknown as {
+      readonly __getMockGestureByTestId: (id: string) =>
+        | {
+            readonly handlers: {
+              readonly onBegin?: (e: Record<string, unknown>) => void;
+              readonly onStart?: (e: Record<string, unknown>) => void;
+              readonly onUpdate?: (e: Record<string, unknown>) => void;
+              readonly onEnd?: (e: Record<string, unknown>, success: boolean) => void;
+              readonly onFinalize?: (e: Record<string, unknown>, success: boolean) => void;
+            };
+          }
+        | undefined;
+    };
+    const headerPan = gh.__getMockGestureByTestId('composer-header-pan');
+    expect(headerPan).toBeDefined();
+
+    // Small drag below threshold settles back open (does not minimize)
+    await act(async () => {
+      headerPan!.handlers.onBegin?.({ translationX: 0, translationY: 0, velocityX: 0, velocityY: 0 });
+      headerPan!.handlers.onStart?.({ translationX: 0, translationY: 0, velocityX: 0, velocityY: 0 });
+      headerPan!.handlers.onUpdate?.({ translationX: 0, translationY: 28, velocityX: 0, velocityY: 60 });
+      headerPan!.handlers.onEnd?.({ translationX: 0, translationY: 28, velocityX: 0, velocityY: 60 }, true);
+      headerPan!.handlers.onFinalize?.({ translationX: 0, translationY: 28, velocityX: 0, velocityY: 60 }, true);
+    });
+    expect(screen.getByTestId('composer-phone-sheet')).toBeTruthy();
+    expect(screen.queryByTestId('composer-minimize-bar')).toBeNull();
+
+    // Downward drag past threshold minimizes cleanly into ComposerMinimizeBar WITHOUT unmounting TipTap WebView
+    await act(async () => {
+      headerPan!.handlers.onBegin?.({ translationX: 0, translationY: 0, velocityX: 0, velocityY: 0 });
+      headerPan!.handlers.onStart?.({ translationX: 0, translationY: 0, velocityX: 0, velocityY: 0 });
+      headerPan!.handlers.onUpdate?.({ translationX: 0, translationY: 140, velocityX: 0, velocityY: 420 });
+      headerPan!.handlers.onEnd?.({ translationX: 0, translationY: 140, velocityX: 0, velocityY: 420 }, true);
+      headerPan!.handlers.onFinalize?.({ translationX: 0, translationY: 140, velocityX: 0, velocityY: 420 }, true);
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId('composer-minimize-bar')).toBeTruthy();
+    });
+    expect(screen.queryByTestId('composer-phone-sheet')).toBeNull();
+    expect(mockDomMountCount).toBe(1);
+    expect(mockDomUnmountCount).toBe(0);
+
+    // Restoring from ComposerMinimizeBar reopens cleanly with zero unmounts
+    await fireEvent.press(screen.getByTestId('composer-minimize-bar-restore'));
+    expect(screen.getByTestId('composer-phone-sheet')).toBeTruthy();
+    expect(screen.getByTestId('composer-subject-input').props.value).toBe('Pan to minimize');
+    expect(mockDomMountCount).toBe(1);
+    expect(mockDomUnmountCount).toBe(0);
   });
 });
