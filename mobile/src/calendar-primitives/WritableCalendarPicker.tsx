@@ -14,6 +14,7 @@ import { SwipeDismissSheet, SwipeDismissSheetFlatList } from '../surfaces/SwipeD
 import { chromeMetrics as designChromeMetrics, useTheme } from '../theme';
 import {
   fetchCalendars,
+  filterWritableCalendars,
   filterWritableLocalCalendars,
   persistInviteCalendarChoice,
   resolveDefaultInviteCalendarId,
@@ -22,11 +23,64 @@ import {
 } from './calendars';
 import type { CalendarResource } from './types';
 
+export type WritableCalendarScope = 'local' | 'all';
+
+export interface WritableCalendarAutomaticOption {
+  /** Label shown for the automatic choice (default `'Automatic'`). */
+  readonly label?: string;
+  /** Optional subtitle below the automatic option (e.g. `'Uses Personal (first visible writable calendar)'`). */
+  readonly description?: string | null;
+}
+
+export interface WritableCalendarPickerSheetProps {
+  readonly visible: boolean;
+  readonly calendars: readonly CalendarResource[];
+  /** Selected calendar ID, or `''` / `null` when Automatic is selected. */
+  readonly selectedId?: string | null;
+  /**
+   * Which writable calendars to include:
+   * - `'local'` (default): writable Outpost-hosted local calendars (`filterWritableLocalCalendars`)
+   * - `'all'`: all writable calendars, both local and synced (`filterWritableCalendars`)
+   */
+  readonly scope?: WritableCalendarScope;
+  /** Prepends an explicit Automatic option (used by Calendar Settings). */
+  readonly automaticOption?: boolean | WritableCalendarAutomaticOption;
+  /** Show a `"Synced"` label on synced writable calendars (defaults to `scope === 'all'`). */
+  readonly showSyncedBadge?: boolean;
+  readonly title?: string;
+  readonly onSelect: (calendar: CalendarResource) => void;
+  readonly onSelectAutomatic?: () => void;
+  readonly onDismiss: () => void;
+  readonly backdropAccessibilityLabel?: string;
+  readonly testID?: string;
+}
+
 export interface WritableCalendarPickerProps {
-  /** Selected calendar ID (controlled). Defaults to `mailInviteCalendarId` or first writable local calendar. */
+  /** Selected calendar ID (controlled). Defaults to `mailInviteCalendarId` or first eligible calendar. */
   readonly value?: string | null;
   /** Called when the user picks a calendar or when the initial default resolves. */
   readonly onChange: (calendarId: string, calendar: CalendarResource) => void;
+  /**
+   * Which writable calendars to include:
+   * - `'local'` (default): writable local calendars (Mail Compose invites, incoming `.ics` Invite Cards)
+   * - `'all'`: all writable local & synced calendars (Calendar Quick Create, Event Editor, Settings)
+   */
+  readonly scope?: WritableCalendarScope;
+  /** Optional `"Automatic"` row prepended to the picker (used by Calendar Settings). */
+  readonly automaticOption?: boolean | WritableCalendarAutomaticOption;
+  /** Called when the user chooses the Automatic option. */
+  readonly onSelectAutomatic?: () => void;
+  /**
+   * Whether to notify `onChange` once when an initial default calendar resolves for an
+   * empty/invalid `value`. Defaults to `true` unless `automaticOption` is enabled.
+   */
+  readonly autoSelectDefault?: boolean;
+  /** Show a `"Synced"` badge next to synced writable calendars. Defaults to `scope === 'all'`. */
+  readonly showSyncedBadge?: boolean;
+  /** Heading displayed inside the picker sheet. Defaults to `"Choose calendar"`. */
+  readonly sheetTitle?: string;
+  /** Custom empty-state message when no eligible writable calendars exist. */
+  readonly emptyMessage?: string;
   /** Optional API client used to query `GET /api/v1/calendars` and persist `mail_invite_calendar_id`. */
   readonly apiClient?: OutpostApiClient | null;
   /** Optional preloaded calendars list (skips fetching when provided). */
@@ -41,12 +95,15 @@ export interface WritableCalendarPickerProps {
   readonly queryClient?: QueryClient;
   /** Optional local store used to remember the user's choice offline/standalone. */
   readonly localStore?: InviteCalendarPreferenceStore | null;
-  /** Persist choice to `mail_invite_calendar_id` (and `localStore`) on selection. Defaults to `true`. */
+  /**
+   * Persist choice to `mail_invite_calendar_id` (and `localStore`) on selection.
+   * Defaults to `true` for `scope === 'local'` and `false` for `scope === 'all'`.
+   */
   readonly persistChoice?: boolean;
   /** Optional callback notified once persistence finishes. */
   readonly onPersisted?: (result: PersistInviteCalendarResult) => void;
   /** Field label displayed above the trigger. Defaults to `"Calendar"`. */
-  readonly label?: string;
+  readonly label?: string | null;
   readonly disabled?: boolean;
   readonly testID?: string;
 }
@@ -58,13 +115,258 @@ export function safeSwatchColor(color?: string | null): string {
   return /^#[0-9a-fA-F]{6}$/.test(trimmed) ? trimmed : DEFAULT_SWATCH_COLOR;
 }
 
+function normalizeAutomaticOption(
+  automaticOption: boolean | WritableCalendarAutomaticOption | undefined,
+): { readonly label: string; readonly description: string | null } | null {
+  if (!automaticOption) {
+    return null;
+  }
+  if (automaticOption === true) {
+    return { label: 'Automatic', description: null };
+  }
+  return {
+    label: automaticOption.label?.trim() || 'Automatic',
+    description: automaticOption.description ?? null,
+  };
+}
+
+function filterByScope(
+  calendars: readonly CalendarResource[],
+  scope: WritableCalendarScope,
+): CalendarResource[] {
+  return scope === 'all'
+    ? filterWritableCalendars(calendars)
+    : filterWritableLocalCalendars(calendars);
+}
+
+type PickerSheetRow =
+  | {
+      readonly kind: 'automatic';
+      readonly key: '__automatic__';
+      readonly label: string;
+      readonly description: string | null;
+    }
+  | {
+      readonly kind: 'calendar';
+      readonly key: string;
+      readonly calendar: CalendarResource;
+    };
+
 /**
- * Native writable local Calendar picker consumed by Mail Compose "Add invite"
- * (#1093), incoming `.ics` Invite Cards (#1092), and Wave 2 Calendar.
+ * Shared swipe-dismissible writable calendar picker sheet (zero raw `<Modal>`).
+ * Used directly by `WritableCalendarPicker` and by custom triggers such as
+ * Settings' default-calendar `SurfaceRow`.
+ */
+export function WritableCalendarPickerSheet({
+  visible,
+  calendars,
+  selectedId,
+  scope = 'local',
+  automaticOption,
+  showSyncedBadge,
+  title = 'Choose calendar',
+  onSelect,
+  onSelectAutomatic,
+  onDismiss,
+  backdropAccessibilityLabel = 'Close calendar picker',
+  testID = 'writable-calendar-picker',
+}: WritableCalendarPickerSheetProps) {
+  const { theme } = useTheme();
+  const { colors, chromeMetrics, typography } = theme;
+
+  const eligible = useMemo(() => filterByScope(calendars, scope), [calendars, scope]);
+  const resolvedAuto = useMemo(
+    () => normalizeAutomaticOption(automaticOption),
+    [automaticOption],
+  );
+  const resolvedShowSyncedBadge = showSyncedBadge ?? scope === 'all';
+
+  const rows = useMemo<readonly PickerSheetRow[]>(() => {
+    const calendarRows: PickerSheetRow[] = eligible.map((calendar) => ({
+      kind: 'calendar',
+      key: calendar.id,
+      calendar,
+    }));
+    if (!resolvedAuto) {
+      return calendarRows;
+    }
+    return [
+      {
+        kind: 'automatic',
+        key: '__automatic__',
+        label: resolvedAuto.label,
+        description: resolvedAuto.description,
+      },
+      ...calendarRows,
+    ];
+  }, [eligible, resolvedAuto]);
+
+  const matchedCalendar = useMemo(
+    () => (selectedId ? eligible.find((cal) => cal.id === selectedId) ?? null : null),
+    [eligible, selectedId],
+  );
+
+  return (
+    <SwipeDismissSheet
+      visible={visible}
+      onDismiss={onDismiss}
+      maxHeightRatio={0.7}
+      backdropAccessibilityLabel={backdropAccessibilityLabel}
+      testID={`${testID}-modal`}
+      sheetTestID={`${testID}-sheet`}
+    >
+      <View
+        style={[
+          styles.sheetHeader,
+          { borderBottomColor: colors.borderHairline },
+        ]}
+      >
+        <Text
+          accessibilityRole="header"
+          style={[typography.heading, { color: colors.textPrimary }]}
+        >
+          {title}
+        </Text>
+      </View>
+
+      <SwipeDismissSheetFlatList
+        data={rows}
+        keyExtractor={(item) => item.key}
+        bounces={false}
+        removeClippedSubviews={false}
+        style={styles.list}
+        renderItem={({ item, index }) => {
+          const isLast = index === rows.length - 1;
+
+          if (item.kind === 'automatic') {
+            const isSelected = !matchedCalendar;
+            return (
+              <Pressable
+                testID={`${testID}-option-automatic`}
+                accessibilityRole="radio"
+                accessibilityLabel={item.label}
+                accessibilityState={{ selected: isSelected }}
+                onPress={() => {
+                  onSelectAutomatic?.();
+                  onDismiss();
+                }}
+                style={({ pressed }) => [
+                  styles.optionRow,
+                  !isLast && {
+                    borderBottomWidth: chromeMetrics.hairlineWidth,
+                    borderBottomColor: colors.borderHairline,
+                  },
+                  {
+                    backgroundColor: isSelected
+                      ? colors.selectionBg
+                      : pressed
+                        ? colors.bgHover
+                        : 'transparent',
+                  },
+                ]}
+              >
+                <View style={styles.optionTextColumn}>
+                  <Text
+                    numberOfLines={1}
+                    style={[
+                      isSelected ? typography.bodySemibold : typography.body,
+                      { color: isSelected ? colors.accentText : colors.textPrimary },
+                    ]}
+                  >
+                    {item.label}
+                  </Text>
+                  {item.description ? (
+                    <Text
+                      numberOfLines={2}
+                      style={[typography.caption, { color: colors.textMuted }]}
+                    >
+                      {item.description}
+                    </Text>
+                  ) : null}
+                </View>
+                {isSelected ? (
+                  <Check size={16} color={colors.accentText} strokeWidth={2.2} />
+                ) : null}
+              </Pressable>
+            );
+          }
+
+          const calendar = item.calendar;
+          const isSelected = calendar.id === matchedCalendar?.id;
+          return (
+            <Pressable
+              testID={`${testID}-option-${calendar.id}`}
+              accessibilityRole="radio"
+              accessibilityLabel={calendar.name}
+              accessibilityState={{ selected: isSelected }}
+              onPress={() => {
+                onSelect(calendar);
+                onDismiss();
+              }}
+              style={({ pressed }) => [
+                styles.optionRow,
+                !isLast && {
+                  borderBottomWidth: chromeMetrics.hairlineWidth,
+                  borderBottomColor: colors.borderHairline,
+                },
+                {
+                  backgroundColor: isSelected
+                    ? colors.selectionBg
+                    : pressed
+                      ? colors.bgHover
+                      : 'transparent',
+                },
+              ]}
+            >
+              <View
+                testID={`${testID}-option-swatch-${calendar.id}`}
+                style={[
+                  styles.swatch,
+                  { backgroundColor: safeSwatchColor(calendar.color) },
+                ]}
+              />
+              <Text
+                numberOfLines={1}
+                style={[
+                  isSelected ? typography.bodySemibold : typography.body,
+                  styles.optionLabel,
+                  { color: isSelected ? colors.accentText : colors.textPrimary },
+                ]}
+              >
+                {calendar.name}
+              </Text>
+              {resolvedShowSyncedBadge && calendar.sync_connection_id ? (
+                <Text style={[typography.micro, { color: colors.textMuted }]}>
+                  Synced
+                </Text>
+              ) : null}
+              {isSelected ? (
+                <Check size={16} color={colors.accentText} strokeWidth={2.2} />
+              ) : null}
+            </Pressable>
+          );
+        }}
+      />
+    </SwipeDismissSheet>
+  );
+}
+
+/**
+ * Unified native writable Calendar picker shared across Mail Compose invites
+ * (`scope="local"`), incoming `.ics` Invite Cards (`scope="local"`), Calendar
+ * Quick Create / Event Editor (`scope="all"`), and Calendar Settings
+ * (`scope="all"` + `automaticOption`).
  */
 export function WritableCalendarPicker({
   value,
   onChange,
+  scope = 'local',
+  automaticOption,
+  onSelectAutomatic,
+  autoSelectDefault,
+  showSyncedBadge,
+  sheetTitle = 'Choose calendar',
+  emptyMessage,
   apiClient,
   calendars: providedCalendars,
   mailInviteCalendarId,
@@ -72,14 +374,22 @@ export function WritableCalendarPicker({
   preferencesEtag,
   queryClient,
   localStore,
-  persistChoice = true,
+  persistChoice,
   onPersisted,
   label = 'Calendar',
   disabled = false,
   testID = 'writable-calendar-picker',
 }: WritableCalendarPickerProps) {
   const { theme } = useTheme();
-  const { colors, chromeMetrics, radii, typography } = theme;
+  const { colors, radii, typography } = theme;
+
+  const resolvedAutoOption = useMemo(
+    () => normalizeAutomaticOption(automaticOption),
+    [automaticOption],
+  );
+  const resolvedPersistChoice = persistChoice ?? scope === 'local';
+  const resolvedAutoSelectDefault = autoSelectDefault ?? !resolvedAutoOption;
+  const resolvedShowSyncedBadge = showSyncedBadge ?? scope === 'all';
 
   const [fetchState, setFetchState] = useState<{
     readonly status: 'loading' | 'ready' | 'error';
@@ -128,7 +438,8 @@ export function WritableCalendarPicker({
   }, [localStore]);
 
   const localStoreReady = !localStore || localStoreResult.store === localStore;
-  const storedLocalId = localStore && localStoreResult.store === localStore ? localStoreResult.value : null;
+  const storedLocalId =
+    localStore && localStoreResult.store === localStore ? localStoreResult.value : null;
 
   useEffect(() => {
     if (providedCalendars || !apiClient) {
@@ -160,49 +471,82 @@ export function WritableCalendarPicker({
         : 'loading';
 
   const rawCalendars = providedCalendars ?? fetchState.items;
-  const writableLocal = useMemo(
-    () => filterWritableLocalCalendars(rawCalendars),
-    [rawCalendars],
+  const eligibleCalendars = useMemo(
+    () => filterByScope(rawCalendars, scope),
+    [rawCalendars, scope],
   );
 
   const activeSelectedId = value !== undefined ? value : internalSelectedId;
 
-  const effectiveSelectedId = useMemo(
-    () =>
-      resolveDefaultInviteCalendarId(writableLocal, {
+  const effectiveSelectedId = useMemo(() => {
+    if (resolvedAutoOption) {
+      if (!activeSelectedId) {
+        return null;
+      }
+      return eligibleCalendars.some((cal) => cal.id === activeSelectedId)
+        ? activeSelectedId
+        : null;
+    }
+
+    if (scope === 'local') {
+      return resolveDefaultInviteCalendarId(eligibleCalendars, {
         selectedId: activeSelectedId,
         mailInviteCalendarId: mailInviteCalendarId ?? storedLocalId,
         calendarDefaultId,
-      }),
-    [writableLocal, activeSelectedId, mailInviteCalendarId, storedLocalId, calendarDefaultId],
-  );
+      });
+    }
+
+    const candidates = [activeSelectedId, calendarDefaultId];
+    for (const candidate of candidates) {
+      if (candidate && eligibleCalendars.some((cal) => cal.id === candidate)) {
+        return candidate;
+      }
+    }
+    return eligibleCalendars.find((cal) => !cal.hidden)?.id ?? eligibleCalendars[0]?.id ?? null;
+  }, [
+    resolvedAutoOption,
+    activeSelectedId,
+    eligibleCalendars,
+    scope,
+    mailInviteCalendarId,
+    storedLocalId,
+    calendarDefaultId,
+  ]);
 
   const selectedCalendar = useMemo(
-    () => writableLocal.find((cal) => cal.id === effectiveSelectedId) ?? null,
-    [writableLocal, effectiveSelectedId],
+    () => eligibleCalendars.find((cal) => cal.id === effectiveSelectedId) ?? null,
+    [eligibleCalendars, effectiveSelectedId],
   );
 
   // Notify caller once when a default calendar resolves and no valid value was provided.
   // Wait until localStore.read() completes so persisted preferences win over synchronous defaults.
   useEffect(() => {
-    if (loadState !== 'ready' || !localStoreReady || !selectedCalendar) return;
+    if (!resolvedAutoSelectDefault || loadState !== 'ready' || !localStoreReady || !selectedCalendar) {
+      return;
+    }
     const currentValueValid = Boolean(
-      value && writableLocal.some((cal) => cal.id === value),
+      value && eligibleCalendars.some((cal) => cal.id === value),
     );
     if (!currentValueValid && lastNotifiedDefaultRef.current !== selectedCalendar.id) {
       lastNotifiedDefaultRef.current = selectedCalendar.id;
       onChangeRef.current(selectedCalendar.id, selectedCalendar);
     }
-  }, [loadState, localStoreReady, selectedCalendar, value, writableLocal]);
+  }, [
+    resolvedAutoSelectDefault,
+    loadState,
+    localStoreReady,
+    selectedCalendar,
+    value,
+    eligibleCalendars,
+  ]);
 
   const handleSelect = useCallback(
     (calendar: CalendarResource) => {
-      setModalOpen(false);
       setInternalSelectedId(calendar.id);
       lastNotifiedDefaultRef.current = calendar.id;
       onChange(calendar.id, calendar);
 
-      if (persistChoice) {
+      if (resolvedPersistChoice) {
         void persistInviteCalendarChoice({
           calendarId: calendar.id,
           apiClient,
@@ -214,12 +558,37 @@ export function WritableCalendarPicker({
         });
       }
     },
-    [onChange, persistChoice, apiClient, preferencesEtag, queryClient, localStore, onPersisted],
+    [
+      onChange,
+      resolvedPersistChoice,
+      apiClient,
+      preferencesEtag,
+      queryClient,
+      localStore,
+      onPersisted,
+    ],
   );
+
+  const handleSelectAutomatic = useCallback(() => {
+    setInternalSelectedId('');
+    onSelectAutomatic?.();
+  }, [onSelectAutomatic]);
 
   const handleRetry = useCallback(() => {
     setReloadToken((n) => n + 1);
   }, []);
+
+  const resolvedEmptyMessage =
+    emptyMessage ??
+    (scope === 'all'
+      ? 'No writable calendar is available.'
+      : 'No writable local calendar is available.');
+
+  const triggerText = selectedCalendar
+    ? selectedCalendar.name
+    : resolvedAutoOption
+      ? resolvedAutoOption.label
+      : 'Select calendar';
 
   return (
     <View testID={testID} style={styles.container}>
@@ -275,7 +644,7 @@ export function WritableCalendarPicker({
             </Text>
           </Pressable>
         </View>
-      ) : writableLocal.length === 0 ? (
+      ) : eligibleCalendars.length === 0 && !resolvedAutoOption ? (
         <View
           testID={`${testID}-empty`}
           accessibilityRole="alert"
@@ -290,7 +659,7 @@ export function WritableCalendarPicker({
         >
           <CircleAlert size={16} color={colors.textMuted} />
           <Text style={[typography.body, styles.statusText, { color: colors.textSecondary }]}>
-            No writable local calendar is available.
+            {resolvedEmptyMessage}
           </Text>
         </View>
       ) : (
@@ -298,11 +667,7 @@ export function WritableCalendarPicker({
           testID={`${testID}-trigger`}
           disabled={disabled}
           accessibilityRole="button"
-          accessibilityLabel={
-            selectedCalendar
-              ? `${label}: ${selectedCalendar.name}`
-              : `${label}: Select calendar`
-          }
+          accessibilityLabel={label ? `${label}: ${triggerText}` : triggerText}
           accessibilityState={{ disabled, expanded: modalOpen }}
           onPress={() => setModalOpen(true)}
           style={({ pressed }) => [
@@ -329,88 +694,29 @@ export function WritableCalendarPicker({
               numberOfLines={1}
               style={[typography.bodyMedium, styles.triggerText, { color: colors.textPrimary }]}
             >
-              {selectedCalendar?.name ?? 'Select calendar'}
+              {triggerText}
             </Text>
+            {resolvedShowSyncedBadge && selectedCalendar?.sync_connection_id ? (
+              <Text style={[typography.micro, { color: colors.textMuted }]}>Synced</Text>
+            ) : null}
           </View>
           <ChevronDown size={16} color={colors.textSecondary} />
         </Pressable>
       )}
 
-      <SwipeDismissSheet
+      <WritableCalendarPickerSheet
         visible={modalOpen}
+        calendars={rawCalendars}
+        selectedId={selectedCalendar?.id ?? null}
+        scope={scope}
+        automaticOption={automaticOption}
+        showSyncedBadge={resolvedShowSyncedBadge}
+        title={sheetTitle}
+        onSelect={handleSelect}
+        onSelectAutomatic={handleSelectAutomatic}
         onDismiss={() => setModalOpen(false)}
-        maxHeightRatio={0.7}
-        backdropAccessibilityLabel="Close calendar picker"
-        testID={`${testID}-modal`}
-        sheetTestID={`${testID}-sheet`}
-      >
-        <View
-          style={[
-            styles.sheetHeader,
-            { borderBottomColor: colors.borderHairline },
-          ]}
-        >
-          <Text accessibilityRole="header" style={[typography.heading, { color: colors.textPrimary }]}>
-            Choose calendar
-          </Text>
-        </View>
-
-        <SwipeDismissSheetFlatList
-          data={writableLocal}
-          keyExtractor={(item) => item.id}
-          bounces={false}
-          removeClippedSubviews={false}
-          style={styles.list}
-          renderItem={({ item, index }) => {
-            const isSelected = item.id === selectedCalendar?.id;
-            const isLast = index === writableLocal.length - 1;
-            return (
-              <Pressable
-                testID={`${testID}-option-${item.id}`}
-                accessibilityRole="radio"
-                accessibilityLabel={item.name}
-                accessibilityState={{ selected: isSelected }}
-                onPress={() => handleSelect(item)}
-                style={({ pressed }) => [
-                  styles.optionRow,
-                  !isLast && {
-                    borderBottomWidth: chromeMetrics.hairlineWidth,
-                    borderBottomColor: colors.borderHairline,
-                  },
-                  {
-                    backgroundColor: isSelected
-                      ? colors.selectionBg
-                      : pressed
-                        ? colors.bgHover
-                        : 'transparent',
-                  },
-                ]}
-              >
-                <View
-                  testID={`${testID}-option-swatch-${item.id}`}
-                  style={[
-                    styles.swatch,
-                    { backgroundColor: safeSwatchColor(item.color) },
-                  ]}
-                />
-                <Text
-                  numberOfLines={1}
-                  style={[
-                    isSelected ? typography.bodySemibold : typography.body,
-                    styles.optionLabel,
-                    { color: isSelected ? colors.accentText : colors.textPrimary },
-                  ]}
-                >
-                  {item.name}
-                </Text>
-                {isSelected ? (
-                  <Check size={16} color={colors.accentText} strokeWidth={2.2} />
-                ) : null}
-              </Pressable>
-            );
-          }}
-        />
-      </SwipeDismissSheet>
+        testID={testID}
+      />
     </View>
   );
 }
@@ -478,9 +784,15 @@ const styles = StyleSheet.create({
   optionRow: {
     minHeight: designChromeMetrics.touchTargetMin,
     paddingHorizontal: 16,
+    paddingVertical: 8,
     flexDirection: 'row',
     alignItems: 'center',
     gap: 12,
+  },
+  optionTextColumn: {
+    flex: 1,
+    minWidth: 0,
+    gap: 2,
   },
   optionLabel: {
     flex: 1,

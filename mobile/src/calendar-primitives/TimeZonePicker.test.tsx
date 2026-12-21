@@ -1,5 +1,6 @@
 import { fireEvent, render, screen } from '@testing-library/react-native';
 import React from 'react';
+import { StyleSheet } from 'react-native';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 
 import { ThemeProvider } from '../theme';
@@ -49,8 +50,14 @@ describe('calendar-primitives/TimeZonePicker', () => {
 
     await fireEvent.press(screen.getByTestId('timezone-picker-trigger'));
 
-    // Search by city
+    // Search by city (migrated onto SingleLineSearchInput with centered alignment props)
     const search = screen.getByTestId('timezone-picker-search');
+    const searchStyle = StyleSheet.flatten(search.props.style);
+    expect(search.props.multiline).toBe(false);
+    expect(searchStyle.lineHeight).toBeUndefined();
+    expect(searchStyle.paddingTop).toBe(0);
+    expect(searchStyle.paddingBottom).toBe(0);
+    expect(searchStyle.alignSelf).toBe('center');
     await fireEvent.changeText(search, 'Tokyo');
 
     const tokyoRow = screen.getByTestId('timezone-picker-option-Asia/Tokyo');

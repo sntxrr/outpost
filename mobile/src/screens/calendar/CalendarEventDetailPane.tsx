@@ -619,7 +619,11 @@ export function CalendarEventDetailPane({
     () => splitHttpsLocationSegments(activeDoc?.location ?? ''),
     [activeDoc?.location],
   );
-  const { enabled: mapsEnabled, openLocation: openLocationInMaps } = useMapsHandoff(
+  const {
+    enabled: mapsEnabled,
+    openLocation: openLocationInMaps,
+    chooserElement: mapsChooser,
+  } = useMapsHandoff(
     mapsHandoffDeps,
     { apiClient, capabilities },
   );
@@ -2751,6 +2755,8 @@ export function CalendarEventDetailPane({
           }}
         />
       ) : null}
+
+      {mapsChooser}
     </View>
   );
 }
