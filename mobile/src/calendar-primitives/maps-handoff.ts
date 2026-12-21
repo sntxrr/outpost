@@ -1,7 +1,10 @@
 import { useCallback } from 'react';
 import { ActionSheetIOS, Linking, Platform } from 'react-native';
 
-import { useExternalLookupsEnabled } from '@/settings/external-lookups';
+import {
+  useExternalLookupsEnabled,
+  type UseExternalLookupsOptions,
+} from '@/settings/external-lookups';
 
 /**
  * Calendar event Location → Maps handoff.
@@ -209,8 +212,11 @@ export interface UseMapsHandoff {
 }
 
 /** Calendar Location → Maps, gated by `useExternalLookupsEnabled()`. */
-export function useMapsHandoff(deps?: MapsHandoffDeps): UseMapsHandoff {
-  const enabled = useExternalLookupsEnabled();
+export function useMapsHandoff(
+  deps?: MapsHandoffDeps,
+  lookupOptions?: UseExternalLookupsOptions,
+): UseMapsHandoff {
+  const enabled = useExternalLookupsEnabled(lookupOptions);
   const openLocation = useCallback(
     (location: string | null | undefined) =>
       openLocationInMaps(location, { enabled }, deps ?? defaultMapsHandoffDeps()),

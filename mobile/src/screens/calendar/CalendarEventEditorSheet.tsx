@@ -1,5 +1,5 @@
 import { newIdempotencyKey, type OutpostApiClient } from '@outpost/api-client';
-import { QueryClientContext } from '@tanstack/react-query';
+import { QueryClientContext, useQuery } from '@tanstack/react-query';
 import {
   Bell,
   Mail,
@@ -8,18 +8,16 @@ import {
   Users,
   X,
 } from 'lucide-react-native';
-import React, { useCallback, useContext, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Modal,
   Pressable,
-  ScrollView,
   StyleSheet,
   Switch,
   Text,
   TextInput,
   View,
 } from 'react-native';
-import { KeyboardAvoidingView } from 'react-native-keyboard-controller';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import {
@@ -58,12 +56,20 @@ import {
   type CalendarEventPatchFieldsPayload,
   type PendingChangesEngine,
 } from '@/queue';
-import type { DurableWave2StagingStore } from '@/storage';
+import {
+  searchContactsOffline,
+  type CacheStore,
+  type DurableWave2StagingStore,
+} from '@/storage';
 import {
   HairlineDivider,
   MODAL_SUPPORTED_ORIENTATIONS,
   PersonAvatar,
+  SwipeDismissSheet,
+  SwipeDismissSheetScrollView,
+  confirmDiscardChanges,
   shadowTokenToStyle,
+  useSwipeDismissSheet,
 } from '@/surfaces';
 import {
   chromeMetrics as designChromeMetrics,
@@ -91,6 +97,54 @@ import {
 } from './calendar-queries';
 
 const EMPTY_SENDING_IDENTITIES: readonly CalendarSendingIdentity[] = [];
+
+const RECENT_ATTENDEE_LIMIT = 24;
+const recentAttendeeEmailsByScope = new Map<string, string[]>();
+
+function normalizeRecentScope(scope?: string | null): string {
+  const trimmed = scope?.trim();
+  return trimmed ? trimmed.toLowerCase() : '__default__';
+}
+
+function getRecentAttendeeEmails(scope?: string | null): readonly string[] {
+  return recentAttendeeEmailsByScope.get(normalizeRecentScope(scope)) ?? [];
+}
+
+function recordRecentAttendeeEmail(email: string, scope?: string | null): void {
+  const trimmed = email.trim();
+  if (!trimmed) return;
+  const scopeKey = normalizeRecentScope(scope);
+  const list = [...(recentAttendeeEmailsByScope.get(scopeKey) ?? [])];
+  const key = attendeeKey(trimmed);
+  const existingIdx = list.findIndex((e) => attendeeKey(e) === key);
+  if (existingIdx >= 0) {
+    list.splice(existingIdx, 1);
+  }
+  list.unshift(trimmed);
+  if (list.length > RECENT_ATTENDEE_LIMIT) {
+    list.length = RECENT_ATTENDEE_LIMIT;
+  }
+  recentAttendeeEmailsByScope.set(scopeKey, list);
+}
+
+/** Clears account-scoped recent attendee emails (for sign-out or tests). */
+export function clearRecentAttendeeEmails(scope?: string | null): void {
+  if (scope === undefined) {
+    recentAttendeeEmailsByScope.clear();
+  } else {
+    recentAttendeeEmailsByScope.delete(normalizeRecentScope(scope));
+  }
+}
+
+export interface CalendarAttendeeSuggestion {
+  readonly email: string;
+  readonly name?: string;
+  readonly organization?: string;
+  readonly photoUrl?: string | null;
+  readonly source: 'contact' | 'recent';
+}
+
+const EMPTY_ATTENDEE_SUGGESTIONS: readonly CalendarAttendeeSuggestion[] = [];
 
 export type { CalendarEventEditorDraft } from './CalendarQuickCreateSheet';
 
@@ -435,9 +489,19 @@ export interface CalendarEventEditorSheetProps {
   readonly dateTimePrefs?: Partial<CalendarDateTimePreferences>;
   readonly deviceTimeZone?: string;
   readonly apiClient?: OutpostApiClient | null;
+  readonly cacheStore?: CacheStore | null;
+  readonly instanceUrl?: string | null;
   readonly queueEngine?: PendingChangesEngine | null;
   readonly wave2StagingStore?: DurableWave2StagingStore | null;
   readonly isOffline?: boolean;
+  /** Optional Full-Editor-only field values restored when re-expanding from Quick Create. */
+  readonly initialFormExtras?: Partial<CalendarEditorFormState> | null;
+  /** Marks the form as dirty when unsaved edits exist from Quick Create. */
+  readonly externalDirty?: boolean;
+  /** Notifies an enclosing hierarchical sheet whenever any field or dirty state changes. */
+  readonly onFormChange?: (form: CalendarEditorFormState, dirty: boolean) => void;
+  /** When true, renders directly inside an enclosing `SwipeDismissSheet`. */
+  readonly embeddedInSheet?: boolean;
   /** Optional cross-app linked items slot inside the Linked Items section. */
   readonly linkedItemsSlot?: React.ReactNode;
   readonly onSaved?: (info: {
@@ -449,13 +513,21 @@ export interface CalendarEventEditorSheetProps {
   readonly testID?: string;
 }
 
+function editorFormsEqual(
+  a: CalendarEditorFormState,
+  b: CalendarEditorFormState,
+): boolean {
+  return JSON.stringify(a) === JSON.stringify(b);
+}
+
 /**
- * Full web-parity Calendar Event Editor sheet (#1120):
+ * Full web-parity Calendar Event Editor sheet (#1120, #1148):
  * - Explicit **Save** button (never auto-saves or silently emails guests)
  * - Title, start/end + all-day, repeat via `RecurrenceEditor`, writable local & synced
  *   calendar selector (`filterWritableCalendars`), guests/attendees with `PersonAvatar`,
  *   reminders, time zone via `TimeZonePicker`, availability, HTTPS-validated conference/event
  *   URLs, plain native notes `TextInput` (no WebView/CodeMirror), and linked items
+ * - Presented inside `SwipeDismissSheet` with unsaved-changes confirmation on dismiss/cancel
  * - Explicit guest-email confirmation prompt online & offline `#1113` fail-closed foreground
  *   `waiting_user` hold (`isRecurring: false`, `isSyncedCalendar`, `hasExternalAttendees`,
  *   `notifyAttendees`)
@@ -472,9 +544,15 @@ export function CalendarEventEditorSheet({
   dateTimePrefs = {},
   deviceTimeZone,
   apiClient: explicitApiClient,
+  cacheStore: explicitCacheStore,
+  instanceUrl: explicitInstanceUrl,
   queueEngine: explicitQueueEngine,
   wave2StagingStore: explicitStagingStore,
   isOffline: explicitIsOffline,
+  initialFormExtras,
+  externalDirty = false,
+  onFormChange,
+  embeddedInSheet = false,
   linkedItemsSlot,
   onSaved,
   onClose,
@@ -490,6 +568,24 @@ export function CalendarEventEditorSheet({
 
   const apiClient =
     explicitApiClient !== undefined ? explicitApiClient : (coreRuntime?.apiClient ?? null);
+  const cacheStore =
+    explicitCacheStore !== undefined
+      ? explicitCacheStore
+      : (mobileRuntime?.storage?.cache ?? null);
+  const sessionInstanceUrl =
+    coreRuntime?.authSession.state.status === 'signed_in' ||
+    coreRuntime?.authSession.state.status === 'app_too_old'
+      ? coreRuntime.authSession.state.instanceUrl
+      : null;
+  const instanceUrl =
+    explicitInstanceUrl !== undefined ? explicitInstanceUrl : sessionInstanceUrl;
+  const sessionAccountKey =
+    coreRuntime?.authSession.state.status === 'signed_in'
+      ? `${coreRuntime.authSession.state.instanceUrl}|${coreRuntime.authSession.state.userId ?? ''}`
+      : coreRuntime?.authSession.state.status === 'app_too_old'
+        ? coreRuntime.authSession.state.instanceUrl
+        : null;
+  const recentAttendeeScope = sessionAccountKey ?? instanceUrl ?? null;
   const queueEngine =
     explicitQueueEngine !== undefined
       ? explicitQueueEngine
@@ -506,7 +602,19 @@ export function CalendarEventEditorSheet({
   const fallbackZone = deviceTimeZone || dateTimePrefs.timezone || getDeviceTimeZone();
   const nextReminderKeyRef = useRef(-1);
 
-  const [form, setForm] = useState<CalendarEditorFormState>(() =>
+  const buildSeedForm = () => {
+    const base = buildInitialEditorState({
+      mode,
+      eventDocument,
+      initialDraft,
+      calendars,
+      defaultCalendarId,
+      fallbackZone,
+    });
+    return initialFormExtras ? { ...base, ...initialFormExtras } : base;
+  };
+
+  const [baselineForm, setBaselineForm] = useState<CalendarEditorFormState>(() =>
     buildInitialEditorState({
       mode,
       eventDocument,
@@ -516,9 +624,11 @@ export function CalendarEventEditorSheet({
       fallbackZone,
     }),
   );
+  const [form, setForm] = useState<CalendarEditorFormState>(() => buildSeedForm());
   const [rememberedTimedWindow, setRememberedTimedWindow] =
     useState<RememberedTimedWindow | null>(null);
   const [attendeeInput, setAttendeeInput] = useState('');
+  const [attendeePhotoByKey, setAttendeePhotoByKey] = useState<Readonly<Record<string, string>>>({});
   const [editScope, setEditScope] = useState<CalendarEventEditScope>(() =>
     eventDocument?.recurring && recurrenceId ? 'occurrence' : 'series',
   );
@@ -536,28 +646,43 @@ export function CalendarEventEditorSheet({
   } | null>(null);
 
   const initSignature = visible
-    ? `${mode}:${eventDocument?.id ?? ''}:${eventDocument?.etag ?? ''}:${initialDraft?.summary ?? ''}:${initialDraft?.startDate ?? ''}:${initialDraft?.calendarId ?? ''}:${initialDraft?.linkedEmail?.messageId ?? ''}`
+    ? `${mode}:${eventDocument?.id ?? ''}:${eventDocument?.etag ?? ''}:${initialDraft?.summary ?? ''}:${initialDraft?.startDate ?? ''}:${initialDraft?.startTime ?? ''}:${initialDraft?.endTime ?? ''}:${initialDraft?.calendarId ?? ''}:${initialDraft?.linkedEmail?.messageId ?? ''}`
     : '';
   const [appliedSig, setAppliedSig] = useState(initSignature);
   if (appliedSig !== initSignature) {
     setAppliedSig(initSignature);
     if (visible) {
-      setForm(
-        buildInitialEditorState({
-          mode,
-          eventDocument,
-          initialDraft,
-          calendars,
-          defaultCalendarId,
-          fallbackZone,
-        }),
-      );
+      const cleanBase = buildInitialEditorState({
+        mode,
+        eventDocument,
+        initialDraft,
+        calendars,
+        defaultCalendarId,
+        fallbackZone,
+      });
+      setBaselineForm(cleanBase);
+      setForm(initialFormExtras ? { ...cleanBase, ...initialFormExtras } : cleanBase);
       setAttendeeInput('');
       setEditScope(eventDocument?.recurring && recurrenceId ? 'occurrence' : 'series');
       setGuestConfirmOpen(false);
       setErrorMessage(null);
     }
   }
+
+  const fullIsDirty = !editorFormsEqual(form, baselineForm);
+  const hasUnsavedChanges = externalDirty || fullIsDirty;
+
+  const updateForm = useCallback(
+    (updater: (prev: CalendarEditorFormState) => CalendarEditorFormState) => {
+      setForm(updater);
+    },
+    [],
+  );
+
+  useEffect(() => {
+    if (!visible) return;
+    onFormChange?.(form, fullIsDirty);
+  }, [form, fullIsDirty, onFormChange, visible]);
 
   const writableCalendars = useMemo(() => filterWritableCalendars(calendars), [calendars]);
   const selectedCalendar = useMemo(
@@ -650,7 +775,7 @@ export function CalendarEventEditorSheet({
         setRememberedTimedWindow(toggled.remembered);
       }
       if (nextAllDay) {
-        setForm((prev) => ({
+        updateForm((prev) => ({
           ...prev,
           allDay: true,
           startDate: toggled.start.slice(0, 10),
@@ -659,7 +784,7 @@ export function CalendarEventEditorSheet({
       } else {
         const sp = splitWallDateTime(toggled.start);
         const ep = splitWallDateTime(toggled.end);
-        setForm((prev) => ({
+        updateForm((prev) => ({
           ...prev,
           allDay: false,
           startDate: sp.date || prev.startDate,
@@ -669,29 +794,32 @@ export function CalendarEventEditorSheet({
         }));
       }
     },
-    [fallbackZone, form, rememberedTimedWindow],
+    [fallbackZone, form, rememberedTimedWindow, updateForm],
   );
 
-  const handleStartTimeSelect = useCallback((nextStartTime: string) => {
-    setForm((prev) => {
-      const prevStartWall = combineWallDateTime(prev.startDate, prev.startTime);
-      const prevEndWall = combineWallDateTime(prev.endDate, prev.endTime);
-      const nextStartWall = combineWallDateTime(prev.startDate, nextStartTime);
-      const shiftedEnd = shiftEndForStartChange(
-        prevStartWall,
-        prevEndWall,
-        nextStartWall,
-        false,
-      );
-      const ep = splitWallDateTime(shiftedEnd);
-      return {
-        ...prev,
-        startTime: nextStartTime,
-        endDate: ep.date || prev.endDate,
-        endTime: (ep.time || prev.endTime).slice(0, 5),
-      };
-    });
-  }, []);
+  const handleStartTimeSelect = useCallback(
+    (nextStartTime: string) => {
+      updateForm((prev) => {
+        const prevStartWall = combineWallDateTime(prev.startDate, prev.startTime);
+        const prevEndWall = combineWallDateTime(prev.endDate, prev.endTime);
+        const nextStartWall = combineWallDateTime(prev.startDate, nextStartTime);
+        const shiftedEnd = shiftEndForStartChange(
+          prevStartWall,
+          prevEndWall,
+          nextStartWall,
+          false,
+        );
+        const ep = splitWallDateTime(shiftedEnd);
+        return {
+          ...prev,
+          startTime: nextStartTime,
+          endDate: ep.date || prev.endDate,
+          endTime: (ep.time || prev.endTime).slice(0, 5),
+        };
+      });
+    },
+    [updateForm],
+  );
 
   const handleAddAttendee = useCallback(() => {
     const trimmed = attendeeInput.trim();
@@ -701,10 +829,173 @@ export function CalendarEventEditorSheet({
       setErrorMessage('Enter a valid email address for the guest.');
       return;
     }
+    for (const email of next) {
+      if (!form.attendees.some((existing) => attendeeKey(existing) === attendeeKey(email))) {
+        recordRecentAttendeeEmail(email, recentAttendeeScope);
+      }
+    }
     setErrorMessage(null);
-    setForm((prev) => ({ ...prev, attendees: next }));
+    updateForm((prev) => ({ ...prev, attendees: next }));
     setAttendeeInput('');
-  }, [attendeeInput, form.attendees]);
+  }, [attendeeInput, form.attendees, recentAttendeeScope, updateForm]);
+
+  const trimmedAttendeeQuery = attendeeInput.trim();
+  const attendeeSuggestionsQuery = useQuery<readonly CalendarAttendeeSuggestion[]>({
+    queryKey: [
+      'calendar',
+      'attendee-suggestions',
+      trimmedAttendeeQuery.toLowerCase(),
+      isOffline ? 'offline' : 'online',
+      recentAttendeeScope ?? '__default__',
+    ],
+    enabled: Boolean(visible && trimmedAttendeeQuery.length > 0 && queryClient),
+    networkMode: 'always',
+    staleTime: 15_000,
+    queryFn: async ({ signal }) => {
+      const q = trimmedAttendeeQuery;
+      const lowerQ = q.toLowerCase();
+      const contactItems: CalendarAttendeeSuggestion[] = [];
+      const recentItems: CalendarAttendeeSuggestion[] = [];
+      const seenContacts = new Set<string>();
+      const seenRecent = new Set<string>();
+
+      const pushContact = (entry: CalendarAttendeeSuggestion) => {
+        const key = attendeeKey(entry.email);
+        if (!key || seenContacts.has(key)) return;
+        seenContacts.add(key);
+        contactItems.push(entry);
+      };
+
+      const pushRecent = (entry: CalendarAttendeeSuggestion) => {
+        const key = attendeeKey(entry.email);
+        if (!key || seenContacts.has(key) || seenRecent.has(key)) return;
+        seenRecent.add(key);
+        recentItems.push(entry);
+      };
+
+      let fetchedContactsOnline = false;
+      if (apiClient && !isOffline && typeof apiClient.GET === 'function') {
+        const [contactsResult, recipientsResult] = await Promise.allSettled([
+          apiClient.GET('/api/v1/contacts/search', {
+            signal,
+            params: { query: { q, limit: 8 } },
+          }),
+          apiClient.GET('/api/v1/mail/recipient-suggestions', {
+            signal,
+            params: { query: { q, limit: 8 } },
+          }),
+        ]);
+
+        if (contactsResult.status === 'fulfilled' && contactsResult.value.response.ok) {
+          fetchedContactsOnline = true;
+          for (const hit of contactsResult.value.data?.items ?? []) {
+            const name = hit.name_highlight?.text?.trim() || undefined;
+            const organization = hit.organization?.trim() || undefined;
+            const photoUrl = hit.photo_url ?? null;
+            for (const email of hit.emails ?? []) {
+              if (email.trim()) {
+                pushContact({
+                  email: email.trim(),
+                  name,
+                  organization,
+                  photoUrl,
+                  source: 'contact',
+                });
+              }
+            }
+          }
+        }
+
+        if (recipientsResult.status === 'fulfilled' && recipientsResult.value.response.ok) {
+          for (const item of recipientsResult.value.data?.items ?? []) {
+            const addr = item.address?.trim();
+            if (!addr) continue;
+            if (item.source === 'contact') {
+              pushContact({
+                email: addr,
+                name: item.name?.trim() || undefined,
+                organization: item.organization?.trim() || undefined,
+                photoUrl: null,
+                source: 'contact',
+              });
+            } else {
+              pushRecent({
+                email: addr,
+                name: item.name?.trim() || undefined,
+                organization: item.organization?.trim() || undefined,
+                photoUrl: null,
+                source: 'recent',
+              });
+            }
+          }
+        }
+      }
+
+      if (!fetchedContactsOnline && cacheStore) {
+        try {
+          const offlineHits = await searchContactsOffline(cacheStore, q, { limit: 8 });
+          for (const hit of offlineHits) {
+            const name =
+              hit.displayName?.trim() ||
+              [hit.firstName, hit.lastName].filter(Boolean).join(' ').trim() ||
+              undefined;
+            for (const email of hit.emails) {
+              if (email.trim()) {
+                pushContact({
+                  email: email.trim(),
+                  name,
+                  organization: hit.organization?.trim() || undefined,
+                  photoUrl: null,
+                  source: 'contact',
+                });
+              }
+            }
+          }
+        } catch {
+          // Keep any recent-email suggestions.
+        }
+      }
+
+      for (const recentEmail of getRecentAttendeeEmails(recentAttendeeScope)) {
+        if (recentEmail.toLowerCase().includes(lowerQ)) {
+          pushRecent({
+            email: recentEmail,
+            photoUrl: null,
+            source: 'recent',
+          });
+        }
+      }
+
+      return [...contactItems, ...recentItems];
+    },
+  });
+
+  const visibleAttendeeSuggestions = useMemo(() => {
+    if (!trimmedAttendeeQuery) {
+      return EMPTY_ATTENDEE_SUGGESTIONS;
+    }
+    const existing = new Set(form.attendees.map(attendeeKey));
+    return (attendeeSuggestionsQuery.data ?? EMPTY_ATTENDEE_SUGGESTIONS)
+      .filter((item) => !existing.has(attendeeKey(item.email)))
+      .slice(0, 6);
+  }, [attendeeSuggestionsQuery.data, form.attendees, trimmedAttendeeQuery]);
+
+  const handlePickAttendeeSuggestion = useCallback(
+    (suggestion: CalendarAttendeeSuggestion) => {
+      const next = addUniqueAttendees(form.attendees, suggestion.email);
+      recordRecentAttendeeEmail(suggestion.email, recentAttendeeScope);
+      if (suggestion.photoUrl) {
+        const key = attendeeKey(suggestion.email);
+        setAttendeePhotoByKey((prev) => ({ ...prev, [key]: suggestion.photoUrl! }));
+      }
+      setErrorMessage(null);
+      if (next.length !== form.attendees.length) {
+        updateForm((prev) => ({ ...prev, attendees: next }));
+      }
+      setAttendeeInput('');
+    },
+    [form.attendees, recentAttendeeScope, updateForm],
+  );
 
   const validateForm = useCallback((): string | null => {
     if (!form.summary.trim()) {
@@ -1000,94 +1291,23 @@ export function CalendarEventEditorSheet({
   const sheetRadius = layout.isPhone ? 0 : isInset || isHybrid ? radii.lg : radii.none;
   const sectionRadius = isInset ? radii.md : isHybrid ? radii.sm : radii.none;
   const sectionBg = isInset ? colors.bgElevated : isHybrid ? colors.bgSubtle : colors.bgCanvas;
-  const sheetShadow = isInset ? shadowTokenToStyle(shadows.shadowOverlay) : undefined;
   const sectionShadow = isInset ? shadowTokenToStyle(shadows.shadowSheet) : undefined;
 
   if (!visible) return null;
 
-  return (
-    <Modal
-      visible={visible}
-      transparent
-      animationType="fade"
-      supportedOrientations={MODAL_SUPPORTED_ORIENTATIONS}
-      onRequestClose={onClose}
+  const confirmDiscard = () => confirmDiscardChanges();
+
+  const editorBody = (
+    <EditorHeaderAndBody
+      mode={mode}
+      busy={busy}
+      metrics={metrics}
+      onClose={onClose}
+      handlePressSave={handlePressSave}
     >
-      <KeyboardAvoidingView
-        behavior="padding"
-        style={[
-          styles.backdrop,
-          layout.isPhone ? styles.backdropPhone : styles.backdropTablet,
-        ]}
-      >
-        {!layout.isPhone ? (
-          <Pressable
-            onPress={onClose}
-            style={[StyleSheet.absoluteFill, { backgroundColor: colors.overlayScrim }]}
-          />
-        ) : null}
-
-        <View
-          testID={testID}
-          style={[
-            styles.sheet,
-            layout.isPhone ? styles.sheetPhone : styles.sheetTablet,
-            {
-              backgroundColor: colors.bgCanvas,
-              borderColor: colors.borderStrong,
-              borderRadius: sheetRadius,
-              borderWidth: layout.isPhone ? 0 : 1,
-              paddingTop: layout.isPhone ? insets.top : 0,
-              paddingBottom: Math.max(insets.bottom, spacing.sm),
-              paddingLeft: layout.isPhone ? insets.left : 0,
-              paddingRight: layout.isPhone ? insets.right : 0,
-            },
-            sheetShadow,
-          ]}
-        >
-          {/* Header with Cancel and explicit Save button */}
-          <View
-            testID="calendar-editor-header"
-            style={[
-              styles.header,
-              {
-                borderBottomColor: colors.borderHairline,
-                paddingHorizontal: metrics.contentPaddingHorizontal,
-              },
-            ]}
-          >
-            <Pressable
-              testID="calendar-editor-cancel"
-              onPress={onClose}
-              accessibilityRole="button"
-              accessibilityLabel="Cancel editing"
-              style={styles.headerSideBtn}
-            >
-              <Text style={[typography.bodyMedium, { color: colors.textSecondary }]}>Cancel</Text>
-            </Pressable>
-            <Text style={[typography.heading, { color: colors.textPrimary }]}>
-              {mode === 'edit' ? 'Edit event' : 'New event'}
-            </Text>
-            <Pressable
-              testID="calendar-editor-save"
-              disabled={busy}
-              onPress={handlePressSave}
-              accessibilityRole="button"
-              accessibilityLabel="Save event"
-              style={({ pressed }) => [
-                styles.savePill,
-                {
-                  backgroundColor: colors.accent,
-                  borderRadius: radii.sm,
-                  opacity: busy || pressed ? 0.8 : 1,
-                },
-              ]}
-            >
-              <Text style={[typography.bodySemibold, { color: colors.accentFg }]}>Save</Text>
-            </Pressable>
-          </View>
-
-          <ScrollView
+          <SwipeDismissSheetScrollView
+            testID="calendar-editor-scroll"
+            gestureTestID="calendar-editor-scroll-native"
             keyboardShouldPersistTaps="handled"
             contentContainerStyle={[
               styles.body,
@@ -1131,7 +1351,7 @@ export function CalendarEventEditorSheet({
                   value={form.summary}
                   onChangeText={(summary) => {
                     setErrorMessage(null);
-                    setForm((prev) => ({ ...prev, summary }));
+                    updateForm((prev) => ({ ...prev, summary }));
                   }}
                   placeholder="Event title"
                   placeholderTextColor={colors.textMuted}
@@ -1153,7 +1373,7 @@ export function CalendarEventEditorSheet({
                 testID="calendar-editor-calendar"
                 value={selectedCalendar?.id ?? ''}
                 calendars={calendars}
-                onChange={(calendarId) => setForm((prev) => ({ ...prev, calendarId }))}
+                onChange={(calendarId) => updateForm((prev) => ({ ...prev, calendarId }))}
               />
             </View>
 
@@ -1271,7 +1491,7 @@ export function CalendarEventEditorSheet({
                 <TimeZonePicker
                   testID="calendar-editor-timezone"
                   value={form.timezone}
-                  onChange={(timezone) => setForm((prev) => ({ ...prev, timezone }))}
+                  onChange={(timezone) => updateForm((prev) => ({ ...prev, timezone }))}
                   deviceTimezone={fallbackZone}
                 />
               ) : null}
@@ -1280,7 +1500,7 @@ export function CalendarEventEditorSheet({
                 testID="calendar-editor-recurrence"
                 value={form.recurrence}
                 start={form.startDate}
-                onChange={(recurrence) => setForm((prev) => ({ ...prev, recurrence }))}
+                onChange={(recurrence) => updateForm((prev) => ({ ...prev, recurrence }))}
                 weekStart={dateTimePrefs.weekStart}
                 dateFormat={dateTimePrefs.dateFormat}
                 collapsible
@@ -1364,47 +1584,94 @@ export function CalendarEventEditorSheet({
                   Guests
                 </Text>
               </View>
-              <View style={styles.addRow}>
-                <TextInput
-                  testID="calendar-editor-attendee-input"
-                  value={attendeeInput}
-                  onChangeText={setAttendeeInput}
-                  onSubmitEditing={handleAddAttendee}
-                  placeholder="Add guest email"
-                  placeholderTextColor={colors.textMuted}
-                  autoCapitalize="none"
-                  autoCorrect={false}
-                  keyboardType="email-address"
-                  returnKeyType="done"
+              <TextInput
+                testID="calendar-editor-attendee-input"
+                value={attendeeInput}
+                onChangeText={(text) => {
+                  setErrorMessage(null);
+                  setAttendeeInput(text);
+                }}
+                onSubmitEditing={handleAddAttendee}
+                placeholder="Search contacts or enter email"
+                placeholderTextColor={colors.textMuted}
+                autoCapitalize="none"
+                autoCorrect={false}
+                keyboardType="email-address"
+                returnKeyType="done"
+                accessibilityLabel="Add guest email"
+                style={[
+                  typography.body,
+                  styles.input,
+                  {
+                    color: colors.textPrimary,
+                    backgroundColor: colors.bgCanvas,
+                    borderColor: colors.borderStrong,
+                    borderRadius: radii.sm,
+                  },
+                ]}
+              />
+
+              {visibleAttendeeSuggestions.length > 0 ? (
+                <View
+                  testID="calendar-editor-attendee-suggestions"
                   style={[
-                    typography.body,
-                    styles.input,
-                    styles.flexInput,
+                    styles.suggestionsBox,
                     {
-                      color: colors.textPrimary,
-                      backgroundColor: colors.bgCanvas,
-                      borderColor: colors.borderStrong,
-                      borderRadius: radii.sm,
-                    },
-                  ]}
-                />
-                <Pressable
-                  testID="calendar-editor-attendee-add"
-                  onPress={handleAddAttendee}
-                  accessibilityRole="button"
-                  accessibilityLabel="Add guest"
-                  style={[
-                    styles.addBtn,
-                    {
-                      backgroundColor: colors.bgSubtle,
-                      borderColor: colors.borderStrong,
+                      backgroundColor: colors.bgElevated,
+                      borderColor: colors.borderHairline,
                       borderRadius: radii.sm,
                     },
                   ]}
                 >
-                  <Plus size={16} color={colors.textPrimary} />
-                </Pressable>
-              </View>
+                  {visibleAttendeeSuggestions.map((suggestion, idx) => (
+                    <Pressable
+                      key={`${suggestion.source}:${attendeeKey(suggestion.email)}`}
+                      testID={`calendar-editor-attendee-suggestion-${suggestion.email}`}
+                      onPress={() => handlePickAttendeeSuggestion(suggestion)}
+                      accessibilityRole="button"
+                      accessibilityLabel={`Add ${suggestion.name ? `${suggestion.name} (${suggestion.email})` : suggestion.email}`}
+                      style={({ pressed }) => [
+                        styles.suggestionRow,
+                        idx < visibleAttendeeSuggestions.length - 1 && {
+                          borderBottomWidth: StyleSheet.hairlineWidth,
+                          borderBottomColor: colors.borderHairline,
+                        },
+                        pressed && { backgroundColor: colors.bgHover },
+                      ]}
+                    >
+                      <PersonAvatar
+                        name={suggestion.name}
+                        email={suggestion.email}
+                        photoUrl={suggestion.photoUrl}
+                        size={28}
+                        instanceUrl={instanceUrl}
+                        testID={`calendar-editor-attendee-suggestion-avatar-${suggestion.email}`}
+                        imageTestID={`calendar-editor-attendee-suggestion-avatar-image-${suggestion.email}`}
+                      />
+                      <View style={styles.suggestionCopy}>
+                        <Text
+                          numberOfLines={1}
+                          style={[typography.secondary, { color: colors.textPrimary, fontWeight: '500' }]}
+                        >
+                          {suggestion.name || suggestion.email}
+                        </Text>
+                        {suggestion.name ? (
+                          <Text
+                            numberOfLines={1}
+                            style={[typography.caption, { color: colors.textMuted }]}
+                          >
+                            {suggestion.email}
+                            {suggestion.organization ? ` · ${suggestion.organization}` : ''}
+                          </Text>
+                        ) : null}
+                      </View>
+                      <Text style={[typography.micro, { color: colors.textMuted }]}>
+                        {suggestion.source === 'contact' ? 'Contact' : 'Recent'}
+                      </Text>
+                    </Pressable>
+                  ))}
+                </View>
+              ) : null}
 
               {form.attendees.length > 0 ? (
                 <View style={styles.chipsWrap}>
@@ -1421,7 +1688,14 @@ export function CalendarEventEditorSheet({
                         },
                       ]}
                     >
-                      <PersonAvatar email={email} size={22} />
+                      <PersonAvatar
+                        email={email}
+                        photoUrl={attendeePhotoByKey[attendeeKey(email)]}
+                        size={22}
+                        instanceUrl={instanceUrl}
+                        testID={`calendar-editor-attendee-chip-avatar-${email}`}
+                        imageTestID={`calendar-editor-attendee-chip-avatar-image-${email}`}
+                      />
                       <Text
                         numberOfLines={1}
                         style={[typography.caption, { color: colors.textPrimary, maxWidth: 180 }]}
@@ -1431,7 +1705,7 @@ export function CalendarEventEditorSheet({
                       <Pressable
                         testID={`calendar-editor-attendee-remove-${email}`}
                         onPress={() =>
-                          setForm((prev) => ({
+                          updateForm((prev) => ({
                             ...prev,
                             attendees: prev.attendees.filter(
                               (e) => attendeeKey(e) !== attendeeKey(email),
@@ -1480,7 +1754,7 @@ export function CalendarEventEditorSheet({
                     testID={`calendar-editor-reminder-input-${idx}`}
                     value={rem.minutes}
                     onChangeText={(minutes) =>
-                      setForm((prev) => ({
+                      updateForm((prev) => ({
                         ...prev,
                         reminders: prev.reminders.map((r) =>
                           r.key === rem.key ? { ...r, minutes } : r,
@@ -1506,7 +1780,7 @@ export function CalendarEventEditorSheet({
                   <Pressable
                     testID={`calendar-editor-reminder-remove-${idx}`}
                     onPress={() =>
-                      setForm((prev) => ({
+                      updateForm((prev) => ({
                         ...prev,
                         reminders: prev.reminders.filter((r) => r.key !== rem.key),
                       }))
@@ -1532,7 +1806,7 @@ export function CalendarEventEditorSheet({
                 testID="calendar-editor-add-reminder"
                 onPress={() => {
                   const key = nextReminderKeyRef.current--;
-                  setForm((prev) => ({
+                  updateForm((prev) => ({
                     ...prev,
                     reminders: [...prev.reminders, { key, minutes: '15' }],
                   }));
@@ -1577,7 +1851,7 @@ export function CalendarEventEditorSheet({
                 <TextInput
                   testID="calendar-editor-location"
                   value={form.location}
-                  onChangeText={(location) => setForm((prev) => ({ ...prev, location }))}
+                  onChangeText={(location) => updateForm((prev) => ({ ...prev, location }))}
                   placeholder="Add location"
                   placeholderTextColor={colors.textMuted}
                   style={[
@@ -1600,7 +1874,7 @@ export function CalendarEventEditorSheet({
                 <TextInput
                   testID="calendar-editor-conference-url"
                   value={form.conferenceUrl}
-                  onChangeText={(conferenceUrl) => setForm((prev) => ({ ...prev, conferenceUrl }))}
+                  onChangeText={(conferenceUrl) => updateForm((prev) => ({ ...prev, conferenceUrl }))}
                   placeholder="https://meet.example.com/..."
                   placeholderTextColor={colors.textMuted}
                   autoCapitalize="none"
@@ -1626,7 +1900,7 @@ export function CalendarEventEditorSheet({
                 <TextInput
                   testID="calendar-editor-url"
                   value={form.url}
-                  onChangeText={(url) => setForm((prev) => ({ ...prev, url }))}
+                  onChangeText={(url) => updateForm((prev) => ({ ...prev, url }))}
                   placeholder="https://..."
                   placeholderTextColor={colors.textMuted}
                   autoCapitalize="none"
@@ -1661,7 +1935,7 @@ export function CalendarEventEditorSheet({
                       <Pressable
                         key={opt.id}
                         testID={`calendar-editor-availability-${opt.id}`}
-                        onPress={() => setForm((prev) => ({ ...prev, availability: opt.id }))}
+                        onPress={() => updateForm((prev) => ({ ...prev, availability: opt.id }))}
                         style={[
                           styles.scopeChip,
                           {
@@ -1690,7 +1964,7 @@ export function CalendarEventEditorSheet({
                 <TextInput
                   testID="calendar-editor-notes"
                   value={form.description}
-                  onChangeText={(description) => setForm((prev) => ({ ...prev, description }))}
+                  onChangeText={(description) => updateForm((prev) => ({ ...prev, description }))}
                   placeholder="Add notes"
                   placeholderTextColor={colors.textMuted}
                   multiline
@@ -1744,7 +2018,7 @@ export function CalendarEventEditorSheet({
                     </Text>
                     <Pressable
                       testID="calendar-editor-unlink-email"
-                      onPress={() => setForm((prev) => ({ ...prev, unlinkEmail: true }))}
+                      onPress={() => updateForm((prev) => ({ ...prev, unlinkEmail: true }))}
                       accessibilityRole="button"
                       accessibilityLabel="Remove linked email"
                     >
@@ -1755,8 +2029,7 @@ export function CalendarEventEditorSheet({
                 {linkedItemsSlot}
               </View>
             ) : null}
-          </ScrollView>
-        </View>
+          </SwipeDismissSheetScrollView>
 
         {/* Native Date & Time Picker Modals */}
         <CalendarDatePickerModal
@@ -1765,7 +2038,7 @@ export function CalendarEventEditorSheet({
           value={form.startDate}
           weekStart={dateTimePrefs.weekStart}
           onSelect={(d) =>
-            setForm((prev) => ({
+            updateForm((prev) => ({
               ...prev,
               startDate: d,
               endDate: prev.endDate < d ? d : prev.endDate,
@@ -1778,7 +2051,7 @@ export function CalendarEventEditorSheet({
           title="End date"
           value={form.endDate}
           weekStart={dateTimePrefs.weekStart}
-          onSelect={(d) => setForm((prev) => ({ ...prev, endDate: d }))}
+          onSelect={(d) => updateForm((prev) => ({ ...prev, endDate: d }))}
           onClose={() => setPicker(null)}
         />
         <CalendarTimePickerModal
@@ -1794,7 +2067,7 @@ export function CalendarEventEditorSheet({
           title="End time"
           value={form.endTime}
           timeFormat={dateTimePrefs.timeFormat}
-          onSelect={(endTime) => setForm((prev) => ({ ...prev, endTime }))}
+          onSelect={(endTime) => updateForm((prev) => ({ ...prev, endTime }))}
           onClose={() => setPicker(null)}
         />
 
@@ -1960,35 +2233,116 @@ export function CalendarEventEditorSheet({
             </View>
           </View>
         </Modal>
-      </KeyboardAvoidingView>
-    </Modal>
+    </EditorHeaderAndBody>
+  );
+
+  if (embeddedInSheet) {
+    return editorBody;
+  }
+
+  return (
+    <SwipeDismissSheet
+      visible={visible}
+      onDismiss={onClose}
+      confirmDismiss={hasUnsavedChanges ? confirmDiscard : undefined}
+      maxHeightRatio={0.92}
+      tabletMaxWidth={560}
+      backdropAccessibilityLabel="Close event editor"
+      testID="calendar-event-editor"
+      sheetTestID={testID}
+      sheetStyle={{
+        backgroundColor: colors.bgCanvas,
+        borderRadius: sheetRadius,
+        paddingLeft: layout.isPhone ? insets.left : 0,
+        paddingRight: layout.isPhone ? insets.right : 0,
+      }}
+    >
+      {editorBody}
+    </SwipeDismissSheet>
+  );
+}
+
+interface EditorHeaderAndBodyProps {
+  readonly mode: 'create' | 'edit';
+  readonly busy: boolean;
+  readonly metrics: (typeof allSurfaceMetrics)[keyof typeof allSurfaceMetrics];
+  readonly onClose: () => void;
+  readonly handlePressSave: () => void;
+  readonly children: React.ReactNode;
+}
+
+function EditorHeaderAndBody({
+  mode,
+  busy,
+  metrics,
+  onClose,
+  handlePressSave,
+  children,
+}: EditorHeaderAndBodyProps) {
+  const hostSheet = useSwipeDismissSheet();
+  const { theme } = useTheme();
+  const { colors, radii, typography } = theme;
+
+  const handleRequestClose = useCallback(() => {
+    if (hostSheet) {
+      hostSheet.dismiss();
+      return;
+    }
+    onClose();
+  }, [hostSheet, onClose]);
+
+  return (
+    <View style={styles.contentRoot}>
+      {/* Header with Cancel and explicit Save button */}
+      <View
+        testID="calendar-editor-header"
+        style={[
+          styles.header,
+          {
+            borderBottomColor: colors.borderHairline,
+            paddingHorizontal: metrics.contentPaddingHorizontal,
+          },
+        ]}
+      >
+        <Pressable
+          testID="calendar-editor-cancel"
+          onPress={handleRequestClose}
+          accessibilityRole="button"
+          accessibilityLabel="Cancel editing"
+          style={styles.headerSideBtn}
+        >
+          <Text style={[typography.bodyMedium, { color: colors.textSecondary }]}>Cancel</Text>
+        </Pressable>
+        <Text style={[typography.heading, { color: colors.textPrimary }]}>
+          {mode === 'edit' ? 'Edit event' : 'New event'}
+        </Text>
+        <Pressable
+          testID="calendar-editor-save"
+          disabled={busy}
+          onPress={handlePressSave}
+          accessibilityRole="button"
+          accessibilityLabel="Save event"
+          style={({ pressed }) => [
+            styles.savePill,
+            {
+              backgroundColor: colors.accent,
+              borderRadius: radii.sm,
+              opacity: busy || pressed ? 0.8 : 1,
+            },
+          ]}
+        >
+          <Text style={[typography.bodySemibold, { color: colors.accentFg }]}>Save</Text>
+        </Pressable>
+      </View>
+      {children}
+    </View>
   );
 }
 
 const styles = StyleSheet.create({
-  backdrop: {
+  contentRoot: {
     flex: 1,
-  },
-  backdropPhone: {
-    justifyContent: 'flex-start',
-  },
-  backdropTablet: {
-    justifyContent: 'center',
-    alignItems: 'center',
-    padding: 24,
-  },
-  sheet: {
-    overflow: 'hidden',
-  },
-  sheetPhone: {
-    flex: 1,
-    width: '100%',
-  },
-  sheetTablet: {
-    width: '100%',
-    maxWidth: 560,
-    maxHeight: '90%',
-    minHeight: 480,
+    minHeight: 0,
   },
   header: {
     minHeight: 52,
@@ -2061,16 +2415,22 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
-  addRow: {
-    flexDirection: 'row',
-    gap: 8,
-  },
-  addBtn: {
-    minWidth: designChromeMetrics.touchTargetMin,
-    minHeight: designChromeMetrics.touchTargetMin,
+  suggestionsBox: {
     borderWidth: 1,
+    overflow: 'hidden',
+  },
+  suggestionRow: {
+    flexDirection: 'row',
     alignItems: 'center',
-    justifyContent: 'center',
+    gap: 10,
+    minHeight: designChromeMetrics.touchTargetMin,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+  },
+  suggestionCopy: {
+    flex: 1,
+    minWidth: 0,
+    gap: 1,
   },
   chipsWrap: {
     flexDirection: 'row',
