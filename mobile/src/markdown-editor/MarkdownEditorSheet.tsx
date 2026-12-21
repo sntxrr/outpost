@@ -130,6 +130,19 @@ export interface MarkdownEditorSheetProps {
   readonly initialMode?: EditorMode;
   readonly readOnly?: boolean;
   readonly showHeader?: boolean;
+  /**
+   * Whether to wrap the editor in its own tablet Work Surface card (`bgChrome`
+   * surround, outer margin, rounded border, and shadow). Defaults to `showHeader`:
+   * `true` for standalone full-screen sheets (such as the Task description modal)
+   * and `false` when embedded inside an existing Work Surface (`NoteEditorPane`,
+   * `ScratchpadView`, `NoteOverlayPane`, `WorkbenchDrawer`, `MarkdownFilePreview`).
+   */
+  readonly framed?: boolean;
+  /**
+   * Optional maximum reading width (in px/pt) applied to the prose column inside
+   * CodeMirror while keeping the editor canvas and formatting bar full-bleed.
+   */
+  readonly contentMaxWidth?: number;
   readonly applyTopSafeArea?: boolean;
   /**
    * Overrides whether `MarkdownFormattingBar` pads its resting bottom edge with
@@ -246,6 +259,8 @@ export const MarkdownEditorSheet = forwardRef<
     initialMode = 'styled',
     readOnly = false,
     showHeader = true,
+    framed,
+    contentMaxWidth,
     applyTopSafeArea = true,
     applyBottomSafeArea,
     toolbarOpenedOffset,
@@ -342,14 +357,17 @@ export const MarkdownEditorSheet = forwardRef<
 
   const resolvedSurface = layout.isPhone ? 'phone' : theme.savedSurface;
   const activeSurfaceMetrics = surfaceMetrics[resolvedSurface];
-  const isInsetTablet = !layout.isPhone && activeSurfaceMetrics.workSurfaceMargin > 0;
+  const resolvedFramed = framed ?? showHeader;
+  const isInsetTablet = resolvedFramed && !layout.isPhone && activeSurfaceMetrics.workSurfaceMargin > 0;
   const insetTabletBottomMargin = isInsetTablet ? activeSurfaceMetrics.workSurfaceMargin : 0;
   const resolvedToolbarOpenedOffset =
     toolbarOpenedOffset ??
     bottomChromeInset.height + insetTabletBottomMargin + extraBottomOffset;
   const resolvedApplyBottomSafeArea =
     applyBottomSafeArea ??
-    (!bottomChromeInset.consumesBottomSafeArea && insetTabletBottomMargin === 0);
+    (!bottomChromeInset.consumesBottomSafeArea &&
+      bottomChromeInset.height === 0 &&
+      insetTabletBottomMargin === 0);
   const domKeyboardInset =
     keyboardHeight > 0
       ? Math.max(0, Math.round(keyboardHeight - resolvedToolbarOpenedOffset))
@@ -1212,10 +1230,11 @@ export const MarkdownEditorSheet = forwardRef<
   );
 
   const { colors, radii, spacing, typography, shadows } = theme;
-  const sheetShadow = activeSurfaceMetrics.workSurfaceUsesShadow
-    ? shadowTokenToStyle(shadows.shadowSheet)
-    : undefined;
-  const isCardedInset = resolvedSurface === 'inset';
+  const sheetShadow =
+    resolvedFramed && activeSurfaceMetrics.workSurfaceUsesShadow
+      ? shadowTokenToStyle(shadows.shadowSheet)
+      : undefined;
+  const isCardedInset = resolvedFramed && resolvedSurface === 'inset';
 
   const headerNode = showHeader ? (
     <View
@@ -1368,7 +1387,7 @@ export const MarkdownEditorSheet = forwardRef<
             backgroundColor: colors.bgCanvas,
             margin: isInsetTablet ? activeSurfaceMetrics.workSurfaceMargin : 0,
             borderRadius: isInsetTablet ? activeSurfaceMetrics.workSurfaceRadius : 0,
-            borderWidth: activeSurfaceMetrics.workSurfaceBorderWidth,
+            borderWidth: resolvedFramed ? activeSurfaceMetrics.workSurfaceBorderWidth : 0,
             borderColor: colors.borderHairline,
           },
           sheetShadow,
@@ -1424,6 +1443,7 @@ export const MarkdownEditorSheet = forwardRef<
                   onItemLinkLongPress={handleItemLinkLongPress}
                   onRequestAttach={handleRequestAttach}
                   onOpenAttachment={handleOpenAttachment}
+                  contentMaxWidth={contentMaxWidth}
                   onSavePosition={handleSavePosition}
                 />
               ) : null}

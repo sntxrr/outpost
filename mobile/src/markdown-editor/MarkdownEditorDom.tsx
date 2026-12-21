@@ -106,6 +106,8 @@ export interface MarkdownEditorDomProps {
   readonly onRequestAttach?: (token: string, query: string) => void;
   /** A non-image attachment link was tapped. */
   readonly onOpenAttachment?: (id: string, name: string) => void;
+  /** Optional reading-measure cap (px) for `.cm-content` while keeping the host full width. */
+  readonly contentMaxWidth?: number;
   /** Remembered caret and scroll changed for `itemKey`. */
   readonly onSavePosition?: (itemKey: string, positionJson: string) => void;
 }
@@ -176,6 +178,10 @@ html, body {
 }
 
 .notes-editor-host .cm-content {
+  box-sizing: border-box;
+  width: 100%;
+  max-width: var(--editor-content-max-width, none);
+  margin-inline: auto;
   padding: 12px 16px 88px 16px;
   min-height: calc(100vh - 32px);
   caret-color: var(--accent, #2563eb);
@@ -673,6 +679,7 @@ const MarkdownEditorDom = forwardRef<MarkdownEditorDomRef, MarkdownEditorDomProp
       onItemLinkLongPress,
       onRequestAttach,
       onOpenAttachment,
+      contentMaxWidth,
       onSavePosition,
     },
     ref,
@@ -817,6 +824,16 @@ const MarkdownEditorDom = forwardRef<MarkdownEditorDomRef, MarkdownEditorDomProp
         // Ignore malformed token payloads during early hydration.
       }
     }, [themeTokensJson]);
+
+    // Sync tablet reading-measure cap so the editor host & formatting bar stay full width
+    // while prose centers cleanly inside `contentMaxWidth` (matching the web app).
+    useEffect(() => {
+      if (typeof document === 'undefined') return;
+      document.documentElement.style.setProperty(
+        '--editor-content-max-width',
+        contentMaxWidth && contentMaxWidth > 0 ? `${Math.round(contentMaxWidth)}px` : 'none',
+      );
+    }, [contentMaxWidth]);
 
     const emitFormatState = useCallback((force = false) => {
       const handle = handleRef.current;

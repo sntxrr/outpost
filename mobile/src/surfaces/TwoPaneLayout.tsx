@@ -2,7 +2,7 @@ import { ChevronLeft } from 'lucide-react-native';
 import React from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
 
-import { useResponsiveLayout } from '../layout';
+import { BottomChromeInsetOffset, useResponsiveLayout } from '../layout';
 import { useTheme } from '../theme';
 import { HairlineDivider } from './HairlineDivider';
 import { shadowTokenToStyle } from './shadows';
@@ -111,7 +111,9 @@ export function TwoPaneLayout({
                 { borderRadius: surfaceMetrics.workSurfaceRadius, overflow: 'hidden' },
               ]}
             >
-              {activeDetail}
+              <BottomChromeInsetOffset amount={surfaceMetrics.workSurfaceMargin}>
+                {activeDetail}
+              </BottomChromeInsetOffset>
             </View>
           </View>
         </View>

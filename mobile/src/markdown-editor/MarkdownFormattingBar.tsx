@@ -120,10 +120,13 @@ export function MarkdownFormattingBar({
     keyboardVisible && keyboardHeight > 0
       ? Math.min(openedOffset, keyboardHeight)
       : openedOffset;
+  // Seals the bottom seam behind the software keyboard whenever the bar is
+  // riding on top of a keyboard taller than the bottom chrome: 40pt on iOS
+  // tucks behind iOS 26's rounded top corners, and 8dp on Android prevents
+  // sub-pixel text slivers from peeking between the bar and the keyboard.
   const showKeyboardSkirt =
-    Platform.OS === 'ios' &&
-    keyboardVisible &&
-    (keyboardHeight === 0 || keyboardHeight > openedOffset);
+    keyboardVisible && (keyboardHeight === 0 || keyboardHeight > openedOffset);
+  const keyboardSkirtHeight = Platform.OS === 'ios' ? 40 : 8;
   const showWave3Tools = surface !== 'task';
 
   const runCommand = (
@@ -628,7 +631,10 @@ export function MarkdownFormattingBar({
         <View
           testID="markdown-formatting-keyboard-skirt"
           pointerEvents="none"
-          style={[styles.keyboardSkirt, { backgroundColor: colors.bgElevated }]}
+          style={[
+            styles.keyboardSkirt,
+            { backgroundColor: colors.bgElevated, height: keyboardSkirtHeight },
+          ]}
         />
       ) : null}
     </KeyboardStickyView>

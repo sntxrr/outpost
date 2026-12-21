@@ -212,9 +212,11 @@ export function ScratchpadView({
     editorRef.current.focus('end');
   }, [focusRequest, ready]);
 
+  const centeredContentStyle = maxWidth ? { maxWidth, alignSelf: 'center' as const, width: '100%' as const } : null;
+
   return (
     <View testID={testID} style={styles.container}>
-      <View style={[styles.column, maxWidth ? { maxWidth, alignSelf: 'center', width: '100%' } : null]}>
+      <View style={styles.column}>
         <View style={[styles.toolbar, { paddingHorizontal: horizontalPadding, paddingTop: spacing.xs }]}>
           <View style={styles.statusRow}>
             {isOffline ? <CloudOff size={13} color={colors.textMuted} strokeWidth={2} /> : null}
@@ -263,26 +265,30 @@ export function ScratchpadView({
             <Text style={[typography.caption, { color: colors.textPrimary }]}>Save as Note</Text>
           </Pressable>
         </View>
-        {showTitle ? (
-          <Text
-            style={[
-              typography.title,
-              { color: colors.textPrimary, paddingHorizontal: horizontalPadding, paddingVertical: spacing.xs },
-            ]}
-          >
-            Scratchpad
-          </Text>
-        ) : null}
-        {snapshot.error ? (
-          <Text
-            testID={`${idPrefix}-error`}
-            accessibilityRole="alert"
-            style={[typography.secondary, { color: colors.statusErr, paddingHorizontal: horizontalPadding }]}
-          >
-            {snapshot.error}
-          </Text>
-        ) : null}
         <HairlineDivider />
+        {showTitle || snapshot.error ? (
+          <View style={centeredContentStyle}>
+            {showTitle ? (
+              <Text
+                style={[
+                  typography.title,
+                  { color: colors.textPrimary, paddingHorizontal: horizontalPadding, paddingTop: spacing.sm, paddingBottom: spacing.xs },
+                ]}
+              >
+                Scratchpad
+              </Text>
+            ) : null}
+            {snapshot.error ? (
+              <Text
+                testID={`${idPrefix}-error`}
+                accessibilityRole="alert"
+                style={[typography.secondary, { color: colors.statusErr, paddingHorizontal: horizontalPadding }]}
+              >
+                {snapshot.error}
+              </Text>
+            ) : null}
+          </View>
+        ) : null}
         {!session ? (
           <Text style={[typography.secondary, { color: colors.textSecondary, padding: spacing.lg }]}>
             Sign in to use the Scratchpad.
@@ -327,6 +333,8 @@ export function ScratchpadView({
             surface={surface}
             initialMode={mode}
             showHeader={false}
+            framed={false}
+            contentMaxWidth={maxWidth}
             applyTopSafeArea={false}
             visible={visible}
             autoFocus={autoFocus}
