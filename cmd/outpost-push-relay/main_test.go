@@ -285,6 +285,8 @@ func TestOutpostPushRelayConfigGuards(t *testing.T) {
 		{"self-signed plus tls-cert", []string{"-listen", "127.0.0.1:0", "-db", dbPath, "-tls-self-signed", "-tls-cert", "cert.pem", "-tls-key", "key.pem"}},
 		{"partial APNs config", []string{"-listen", "127.0.0.1:0", "-db", dbPath, "-apns-team-id", "TEAM123"}},
 		{"partial FCM config", []string{"-listen", "127.0.0.1:0", "-db", dbPath, "-fcm-package-ids", "com.tumbleweedlabs.outpost"}},
+		{"non-loopback admin without token", []string{"-listen", "127.0.0.1:0", "-db", dbPath, "-admin-listen", "0.0.0.0:0"}},
+		{"both admin-token and admin-token-file", []string{"-listen", "127.0.0.1:0", "-db", dbPath, "-admin-listen", "127.0.0.1:0", "-admin-token", "a", "-admin-token-file", "b"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -450,5 +452,205 @@ func TestOutpostPushRelayFCMConfigAndLoopbackHTTP(t *testing.T) {
 	cancel()
 	if err := <-done; err != nil {
 		t.Fatalf("clean shutdown error: %v", err)
+	}
+}
+
+func TestOutpostPushRelayOperatorCLIAndAdminListener(t *testing.T) {
+	t.Parallel()
+
+	tmpDir := t.TempDir()
+	dbPath := filepath.Join(tmpDir, "ops-relay.db")
+	tokenFile := filepath.Join(tmpDir, "admin.token")
+	if err := os.WriteFile(tokenFile, []byte("super-secret-admin-token\n"), 0o600); err != nil {
+		t.Fatalf("write admin token file: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	pr, pw := io.Pipe()
+	var stderrBuf bytes.Buffer
+	done := make(chan error, 1)
+	go func() {
+		done <- run(ctx, []string{
+			"serve",
+			"-listen", "127.0.0.1:0",
+			"-db", dbPath,
+			"-admin-listen", "127.0.0.1:0",
+			"-admin-token-file", tokenFile,
+		}, pw, &stderrBuf)
+		_ = pw.Close()
+	}()
+
+	line, err := bufio.NewReader(pr).ReadBytes('\n')
+	if err != nil {
+		cancel()
+		t.Fatalf("read listening event: %v (stderr=%s)", err, stderrBuf.String())
+	}
+	var ev listeningEvent
+	if err := json.Unmarshal(line, &ev); err != nil {
+		cancel()
+		t.Fatalf("unmarshal listening event %q: %v", string(line), err)
+	}
+	if ev.AdminURL == "" || !strings.HasPrefix(ev.AdminURL, "http://127.0.0.1:") {
+		cancel()
+		t.Fatalf("expected AdminURL in listening event, got %+v", ev)
+	}
+
+	// Enroll one Instance against the running relay.
+	instPub, instPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		cancel()
+		t.Fatalf("ed25519 key: %v", err)
+	}
+	seq := 0
+	postSigned := func(path, instID string, payload any) (*http.Response, []byte) {
+		t.Helper()
+		seq++
+		raw, _ := json.Marshal(payload)
+		nonce := "ops-cli-nonce-" + strconv.Itoa(seq) + "-abcdef012345"
+		ts := strconv.FormatInt(time.Now().UTC().Unix(), 10)
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, ev.URL+path, bytes.NewReader(raw))
+		if err != nil {
+			t.Fatalf("new request: %v", err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(wire.HeaderTimestamp, ts)
+		req.Header.Set(wire.HeaderNonce, nonce)
+		req.Header.Set(wire.HeaderSignature, wire.SignRequest(instPriv, http.MethodPost, path, ts, nonce, raw))
+		if instID != "" {
+			req.Header.Set(wire.HeaderInstance, instID)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("POST %s: %v", path, err)
+		}
+		b, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		return resp, b
+	}
+
+	er, eb := postSigned("/v1/instances/enroll", "", wire.EnrollRequest{
+		PublicKeyEd25519:  wire.EncodeEd25519PublicKey(instPub),
+		OutpostVersion:    "1.0.5",
+		AdminContactEmail: "hidden-admin@example.org",
+	})
+	if er.StatusCode != http.StatusCreated {
+		cancel()
+		t.Fatalf("enroll status = %d body=%s", er.StatusCode, string(eb))
+	}
+	var enrolled wire.EnrollResponse
+	_ = json.Unmarshal(eb, &enrolled)
+
+	runCLI := func(args ...string) string {
+		t.Helper()
+		var out, errOut bytes.Buffer
+		if err := run(t.Context(), args, &out, &errOut); err != nil {
+			t.Fatalf("CLI %v failed: %v (stderr=%s)", args, err, errOut.String())
+		}
+		return out.String()
+	}
+
+	// 1. Publish notice via admin HTTP CLI, verify heartbeat receives it, then retire via direct DB CLI.
+	_ = runCLI("notice", "publish", "-admin-url", ev.AdminURL, "-admin-token-file", tokenFile, "-id", "maint-01", "-text", "Maintenance window Saturday 03:00 UTC.")
+	listOut := runCLI("notice", "list", "-admin-url", ev.AdminURL, "-admin-token-file", tokenFile)
+	if !strings.Contains(listOut, "maint-01") {
+		cancel()
+		t.Fatalf("notice list missing maint-01: %s", listOut)
+	}
+
+	hbr, hbb := postSigned("/v1/instances/heartbeat", enrolled.RelayInstanceID, wire.HeartbeatRequest{
+		RelayInstanceID: enrolled.RelayInstanceID,
+		OutpostVersion:  "1.0.6",
+	})
+	if hbr.StatusCode != http.StatusOK || !strings.Contains(string(hbb), "maint-01") {
+		cancel()
+		t.Fatalf("heartbeat status=%d body=%s, expected maint-01", hbr.StatusCode, string(hbb))
+	}
+
+	_ = runCLI("notice", "retire", "-db", dbPath, "-id", "maint-01")
+	hbr2, hbb2 := postSigned("/v1/instances/heartbeat", enrolled.RelayInstanceID, wire.HeartbeatRequest{
+		RelayInstanceID: enrolled.RelayInstanceID,
+		OutpostVersion:  "1.0.6",
+	})
+	if hbr2.StatusCode != http.StatusOK || strings.Contains(string(hbb2), "maint-01") {
+		cancel()
+		t.Fatalf("heartbeat after retire status=%d body=%s, expected notice retired", hbr2.StatusCode, string(hbb2))
+	}
+
+	// 2. Revoke via admin HTTP CLI -> live relay immediately returns 403 instance_revoked.
+	_ = runCLI("revoke", "-admin-url", ev.AdminURL, "-admin-token-file", tokenFile, "-id", enrolled.RelayInstanceID, "-reason", "flooding")
+	revResp, revBody := postSigned("/v1/instances/heartbeat", enrolled.RelayInstanceID, wire.HeartbeatRequest{
+		RelayInstanceID: enrolled.RelayInstanceID,
+		OutpostVersion:  "1.0.6",
+	})
+	if revResp.StatusCode != http.StatusForbidden || !strings.Contains(string(revBody), wire.ErrCodeInstanceRevoked) {
+		cancel()
+		t.Fatalf("revoked heartbeat status=%d body=%s, want 403 instance_revoked", revResp.StatusCode, string(revBody))
+	}
+
+	// 3. Unrevoke via direct DB CLI -> live relay accepts heartbeat again.
+	_ = runCLI("unrevoke", "-db", dbPath, "-id", enrolled.RelayInstanceID)
+	unrevResp, unrevBody := postSigned("/v1/instances/heartbeat", enrolled.RelayInstanceID, wire.HeartbeatRequest{
+		RelayInstanceID: enrolled.RelayInstanceID,
+		OutpostVersion:  "1.0.6",
+	})
+	if unrevResp.StatusCode != http.StatusOK {
+		cancel()
+		t.Fatalf("unrevoked heartbeat status=%d body=%s, want 200", unrevResp.StatusCode, string(unrevBody))
+	}
+
+	// 4. Diagnostics & Prometheus metrics via both admin HTTP and direct DB modes.
+	diagHTTP := runCLI("diagnostics", "-admin-url", ev.AdminURL, "-admin-token-file", tokenFile)
+	diagDB := runCLI("diagnostics", "-db", dbPath)
+	for name, out := range map[string]string{"http": diagHTTP, "db": diagDB} {
+		if !strings.Contains(out, enrolled.RelayInstanceID) || !strings.Contains(out, `"outpost_version": "1.0.6"`) && !strings.Contains(out, `"outpost_version":"1.0.6"`) {
+			cancel()
+			t.Fatalf("diagnostics(%s) missing instance/version: %s", name, out)
+		}
+		if strings.Contains(out, "hidden-admin@example.org") || strings.Contains(out, "super-secret-admin-token") {
+			cancel()
+			t.Fatalf("diagnostics(%s) leaked sensitive data: %s", name, out)
+		}
+	}
+
+	metricsHTTP := runCLI("metrics", "-admin-url", ev.AdminURL, "-admin-token-file", tokenFile)
+	metricsDB := runCLI("metrics", "-db", dbPath)
+	for name, out := range map[string]string{"http": metricsHTTP, "db": metricsDB} {
+		if !strings.Contains(out, "outpost_push_relay_instances{state=\"active\"} 1") ||
+			!strings.Contains(out, "outpost_push_relay_instance_last_seen_timestamp_seconds") {
+			cancel()
+			t.Fatalf("metrics(%s) missing expected prometheus series: %s", name, out)
+		}
+		if strings.Contains(out, "hidden-admin@example.org") || strings.Contains(out, "super-secret-admin-token") {
+			cancel()
+			t.Fatalf("metrics(%s) leaked sensitive data: %s", name, out)
+		}
+	}
+
+	// 5. Prune subcommand works via admin HTTP and direct DB, and rejects
+	// custom retention flags when targeting -admin-url instead of ignoring them.
+	pruneHTTP := runCLI("prune", "-admin-url", ev.AdminURL, "-admin-token-file", tokenFile)
+	pruneDB := runCLI("prune", "-db", dbPath)
+	if !strings.Contains(pruneHTTP, "instances_pruned") || !strings.Contains(pruneDB, "instances_pruned") {
+		cancel()
+		t.Fatalf("unexpected prune outputs: http=%s db=%s", pruneHTTP, pruneDB)
+	}
+	if err := run(t.Context(), []string{"prune", "-admin-url", ev.AdminURL, "-admin-token-file", tokenFile, "-instance-max-age", "2400h"}, io.Discard, io.Discard); err == nil {
+		cancel()
+		t.Fatal("expected prune -admin-url with -instance-max-age to fail instead of silently ignoring flag")
+	}
+
+	// Direct DB revoke enforces the same reason validation as the HTTP endpoint.
+	if err := run(t.Context(), []string{"revoke", "-db", dbPath, "-id", enrolled.RelayInstanceID, "-reason", strings.Repeat("x", 501)}, io.Discard, io.Discard); err == nil {
+		cancel()
+		t.Fatal("expected direct DB revoke with >500-rune reason to fail")
+	}
+
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("clean shutdown error: %v", err)
+	}
+	logs := stderrBuf.String()
+	if strings.Contains(logs, "127.0.0.1") || strings.Contains(logs, "super-secret-admin-token") || strings.Contains(logs, "hidden-admin@example.org") {
+		t.Fatalf("relay stderr logs leaked sensitive data: %s", logs)
 	}
 }

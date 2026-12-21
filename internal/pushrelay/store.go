@@ -47,7 +47,14 @@ var (
 	ErrChallengeInvalid = errors.New("pushrelay: invalid or expired challenge")
 	// ErrInvalidNotice is returned when an operator notice violates length or plain-text bounds.
 	ErrInvalidNotice = errors.New("pushrelay: invalid operator notice")
+	// ErrNoticeNotFound is returned when retiring a notice ID that does not exist.
+	ErrNoticeNotFound = errors.New("pushrelay: operator notice not found")
+	// ErrInvalidRevokeReason is returned when a revocation reason exceeds bounds
+	// or contains disallowed control characters.
+	ErrInvalidRevokeReason = errors.New("pushrelay: invalid revocation reason")
 )
+
+const maxRevokeReasonRunes = 500
 
 // RateLimitError indicates a sliding-window rate limit was exceeded and carries
 // the exact wait duration for the HTTP Retry-After header.
@@ -144,6 +151,68 @@ type DeviceRegistrationResult struct {
 	IsTakeover       bool
 	TakeoverCount24h int
 	TakeoverEventID  int64 // non-zero iff IsTakeover recorded a takeover event
+}
+
+// NoticeRecord represents a persisted operator notice in the relay store.
+type NoticeRecord struct {
+	ID          string `json:"id"`
+	Text        string `json:"text"`
+	PublishedAt string `json:"published_at"`
+	Active      bool   `json:"active"`
+}
+
+// PublishNoticeResult reports the published notice and any older active notice
+// IDs automatically retired to stay within wire.MaxNotices (5).
+type PublishNoticeResult struct {
+	Notice     NoticeRecord `json:"notice"`
+	RetiredIDs []string     `json:"retired_ids,omitempty"`
+}
+
+// VerifyChallengeResult reports metadata about a verified device ownership challenge.
+type VerifyChallengeResult struct {
+	WasTakeover bool
+}
+
+// AggregateCounters holds content-free totals summed across all enrolled Instances.
+type AggregateCounters struct {
+	PushesSent         int64 `json:"pushes_sent"`
+	PushesRejected     int64 `json:"pushes_rejected"`
+	PushesRateLimited  int64 `json:"pushes_rate_limited"`
+	TakeoversAttempted int64 `json:"takeovers_attempted"`
+	TakeoversCompleted int64 `json:"takeovers_completed"`
+	DeadTokensRemoved  int64 `json:"dead_tokens_removed"`
+}
+
+// InstanceDiagnostic is a content-free operational view of one enrolled Instance.
+// It never contains notification content, User IDs, Workspace IDs, Instance URLs,
+// raw device tokens, client IPs, or contact email addresses.
+type InstanceDiagnostic struct {
+	RelayInstanceID    string     `json:"relay_instance_id"`
+	OutpostVersion     string     `json:"outpost_version"`
+	EnrolledAt         time.Time  `json:"enrolled_at"`
+	LastSeenAt         time.Time  `json:"last_seen_at"`
+	Revoked            bool       `json:"revoked"`
+	RevokedAt          *time.Time `json:"revoked_at,omitempty"`
+	RevokedReason      string     `json:"revoked_reason,omitempty"`
+	HasContactEmail    bool       `json:"has_contact_email"`
+	ActiveDevices      int        `json:"active_devices"`
+	PushesSent         int64      `json:"pushes_sent"`
+	PushesRejected     int64      `json:"pushes_rejected"`
+	PushesRateLimited  int64      `json:"pushes_rate_limited"`
+	TakeoversAttempted int64      `json:"takeovers_attempted"`
+	TakeoversCompleted int64      `json:"takeovers_completed"`
+	DeadTokensRemoved  int64      `json:"dead_tokens_removed"`
+}
+
+// StoreDiagnostics is a content-free snapshot of relay database state.
+type StoreDiagnostics struct {
+	GeneratedAt      time.Time            `json:"generated_at"`
+	ActiveInstances  int                  `json:"active_instances"`
+	RevokedInstances int                  `json:"revoked_instances"`
+	ActiveDevices    map[string]int       `json:"active_devices"`
+	ActiveNotices    int                  `json:"active_notices"`
+	Totals           AggregateCounters    `json:"totals"`
+	Instances        []InstanceDiagnostic `json:"instances"`
 }
 
 // PruneResult reports counts of expired records removed during maintenance.
@@ -550,14 +619,24 @@ func (s *Store) UpdateHeartbeat(ctx context.Context, relayInstanceID, outpostVer
 	return nil
 }
 
-// RevokeInstance marks an Instance revoked with an optional operator reason.
+// RevokeInstance marks an Instance revoked with an optional operator reason
+// (at most 500 runes, no control characters).
 func (s *Store) RevokeInstance(ctx context.Context, relayInstanceID, reason string) error {
+	reason = strings.TrimSpace(reason)
+	if utf8.RuneCountInString(reason) > maxRevokeReasonRunes {
+		return fmt.Errorf("%w: reason must be <= %d chars", ErrInvalidRevokeReason, maxRevokeReasonRunes)
+	}
+	for _, ch := range reason {
+		if ch < 0x20 && ch != '\t' {
+			return fmt.Errorf("%w: control characters not permitted", ErrInvalidRevokeReason)
+		}
+	}
 	nowStr := formatTime(s.clock.Now())
 	res, err := s.db.ExecContext(ctx, `
 		UPDATE relay_instances
 		SET revoked_at = ?, revoked_reason = ?
 		WHERE relay_instance_id = ?`,
-		nowStr, strings.TrimSpace(reason), relayInstanceID,
+		nowStr, reason, relayInstanceID,
 	)
 	if err != nil {
 		return fmt.Errorf("pushrelay: revoke instance: %w", err)
@@ -572,13 +651,16 @@ func (s *Store) RevokeInstance(ctx context.Context, relayInstanceID, reason stri
 	return nil
 }
 
-// UnrevokeInstance clears revocation on an Instance.
+// UnrevokeInstance clears revocation on an Instance and refreshes last_seen_at
+// so an Instance that stayed revoked past the 30-day inactivity window is not
+// immediately pruned before it has a chance to resume heartbeats.
 func (s *Store) UnrevokeInstance(ctx context.Context, relayInstanceID string) error {
+	nowStr := formatTime(s.clock.Now())
 	res, err := s.db.ExecContext(ctx, `
 		UPDATE relay_instances
-		SET revoked_at = NULL, revoked_reason = ''
+		SET revoked_at = NULL, revoked_reason = '', last_seen_at = ?
 		WHERE relay_instance_id = ?`,
-		relayInstanceID,
+		nowStr, relayInstanceID,
 	)
 	if err != nil {
 		return fmt.Errorf("pushrelay: unrevoke instance: %w", err)
@@ -593,23 +675,45 @@ func (s *Store) UnrevokeInstance(ctx context.Context, relayInstanceID string) er
 	return nil
 }
 
-// PublishNotice inserts or updates a plain-text operator notice (<= 500 chars).
+// PublishNotice inserts or updates a plain-text operator notice (<= 500 runes)
+// and caps active notices to wire.MaxNotices (5), automatically retiring older
+// active notices beyond the cap.
 func (s *Store) PublishNotice(ctx context.Context, id, text string) error {
+	_, err := s.PublishNoticeWithResult(ctx, id, text)
+	return err
+}
+
+// PublishNoticeWithResult inserts or updates a plain-text operator notice and
+// returns the stored notice together with any older notice IDs retired to stay
+// within wire.MaxNotices (5).
+func (s *Store) PublishNoticeWithResult(ctx context.Context, id, text string) (PublishNoticeResult, error) {
 	id = strings.TrimSpace(id)
 	text = strings.TrimSpace(text)
 	if id == "" || utf8.RuneCountInString(id) > 64 {
-		return fmt.Errorf("%w: id must be 1..64 chars", ErrInvalidNotice)
+		return PublishNoticeResult{}, fmt.Errorf("%w: id must be 1..64 chars", ErrInvalidNotice)
+	}
+	for _, r := range id {
+		if r <= 0x20 || r >= 0x7f || r == '/' {
+			return PublishNoticeResult{}, fmt.Errorf("%w: id must be printable ASCII without whitespace or '/'", ErrInvalidNotice)
+		}
 	}
 	if text == "" || utf8.RuneCountInString(text) > wire.MaxNoticeTextLen {
-		return fmt.Errorf("%w: text must be 1..%d chars", ErrInvalidNotice, wire.MaxNoticeTextLen)
+		return PublishNoticeResult{}, fmt.Errorf("%w: text must be 1..%d chars", ErrInvalidNotice, wire.MaxNoticeTextLen)
 	}
 	for _, r := range text {
 		if r < 0x20 && r != '\n' && r != '\t' {
-			return fmt.Errorf("%w: control characters not permitted", ErrInvalidNotice)
+			return PublishNoticeResult{}, fmt.Errorf("%w: control characters not permitted", ErrInvalidNotice)
 		}
 	}
 	nowStr := formatTime(s.clock.Now())
-	_, err := s.db.ExecContext(ctx, `
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return PublishNoticeResult{}, fmt.Errorf("pushrelay: begin publish notice tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO relay_notices (id, text, published_at, active)
 		VALUES (?, ?, ?, 1)
 		ON CONFLICT(id) DO UPDATE SET
@@ -617,20 +721,248 @@ func (s *Store) PublishNotice(ctx context.Context, id, text string) error {
 			published_at = excluded.published_at,
 			active = 1`,
 		id, text, nowStr,
+	); err != nil {
+		return PublishNoticeResult{}, fmt.Errorf("pushrelay: publish notice: %w", err)
+	}
+
+	overflowRows, err := tx.QueryContext(ctx, `
+		SELECT id FROM relay_notices
+		WHERE active = 1
+		  AND id NOT IN (
+			SELECT id FROM relay_notices
+			WHERE active = 1
+			ORDER BY published_at DESC, id DESC
+			LIMIT ?
+		  )
+		ORDER BY published_at ASC, id ASC`,
+		wire.MaxNotices,
 	)
 	if err != nil {
-		return fmt.Errorf("pushrelay: publish notice: %w", err)
+		return PublishNoticeResult{}, fmt.Errorf("pushrelay: find overflow notices: %w", err)
 	}
-	return nil
+	var retiredIDs []string
+	for overflowRows.Next() {
+		var rid string
+		if err := overflowRows.Scan(&rid); err != nil {
+			_ = overflowRows.Close()
+			return PublishNoticeResult{}, fmt.Errorf("pushrelay: scan overflow notice: %w", err)
+		}
+		retiredIDs = append(retiredIDs, rid)
+	}
+	if err := overflowRows.Err(); err != nil {
+		_ = overflowRows.Close()
+		return PublishNoticeResult{}, err
+	}
+	_ = overflowRows.Close()
+
+	if len(retiredIDs) > 0 {
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE relay_notices
+			SET active = 0
+			WHERE active = 1
+			  AND id NOT IN (
+				SELECT id FROM relay_notices
+				WHERE active = 1
+				ORDER BY published_at DESC, id DESC
+				LIMIT ?
+			  )`,
+			wire.MaxNotices,
+		); err != nil {
+			return PublishNoticeResult{}, fmt.Errorf("pushrelay: cap active notices: %w", err)
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return PublishNoticeResult{}, fmt.Errorf("pushrelay: commit publish notice: %w", err)
+	}
+	return PublishNoticeResult{
+		Notice: NoticeRecord{
+			ID:          id,
+			Text:        text,
+			PublishedAt: nowStr,
+			Active:      true,
+		},
+		RetiredIDs: retiredIDs,
+	}, nil
 }
 
 // RetireNotice marks an operator notice inactive so it is no longer returned on heartbeat.
 func (s *Store) RetireNotice(ctx context.Context, id string) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE relay_notices SET active = 0 WHERE id = ?`, id)
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return ErrNoticeNotFound
+	}
+	res, err := s.db.ExecContext(ctx, `UPDATE relay_notices SET active = 0 WHERE id = ?`, id)
 	if err != nil {
 		return fmt.Errorf("pushrelay: retire notice: %w", err)
 	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return ErrNoticeNotFound
+	}
 	return nil
+}
+
+// ListNotices lists operator notices ordered newest first. When includeRetired
+// is false, only active notices (at most wire.MaxNotices) are returned.
+func (s *Store) ListNotices(ctx context.Context, includeRetired bool) ([]NoticeRecord, error) {
+	query := `
+		SELECT id, text, published_at, active
+		FROM relay_notices
+		WHERE active = 1
+		ORDER BY published_at DESC, id DESC
+		LIMIT ?`
+	var args []any
+	if includeRetired {
+		query = `
+			SELECT id, text, published_at, active
+			FROM relay_notices
+			ORDER BY active DESC, published_at DESC, id DESC`
+	} else {
+		args = append(args, wire.MaxNotices)
+	}
+
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("pushrelay: list notices: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	out := make([]NoticeRecord, 0)
+	for rows.Next() {
+		var rec NoticeRecord
+		var activeInt int
+		if err := rows.Scan(&rec.ID, &rec.Text, &rec.PublishedAt, &activeInt); err != nil {
+			return nil, fmt.Errorf("pushrelay: scan notice record: %w", err)
+		}
+		rec.Active = activeInt != 0
+		out = append(out, rec)
+	}
+	return out, rows.Err()
+}
+
+// Diagnostics returns a content-free operational summary of the Push Relay store.
+func (s *Store) Diagnostics(ctx context.Context) (*StoreDiagnostics, error) {
+	snap := &StoreDiagnostics{
+		GeneratedAt:   s.clock.Now().UTC(),
+		ActiveDevices: make(map[string]int),
+		Instances:     make([]InstanceDiagnostic, 0),
+	}
+
+	devRows, err := s.db.QueryContext(ctx, `
+		SELECT platform, COUNT(*)
+		FROM relay_devices
+		GROUP BY platform`)
+	if err != nil {
+		return nil, fmt.Errorf("pushrelay: diagnostics devices by platform: %w", err)
+	}
+	for devRows.Next() {
+		var platform string
+		var count int
+		if err := devRows.Scan(&platform, &count); err != nil {
+			_ = devRows.Close()
+			return nil, fmt.Errorf("pushrelay: scan platform devices: %w", err)
+		}
+		snap.ActiveDevices[platform] = count
+	}
+	if err := devRows.Err(); err != nil {
+		_ = devRows.Close()
+		return nil, err
+	}
+	_ = devRows.Close()
+
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM relay_notices WHERE active = 1`).Scan(&snap.ActiveNotices); err != nil {
+		return nil, fmt.Errorf("pushrelay: diagnostics active notices: %w", err)
+	}
+
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT
+			i.relay_instance_id,
+			i.outpost_version,
+			i.admin_contact_email != '',
+			i.enrolled_at,
+			i.last_seen_at,
+			i.revoked_at,
+			i.revoked_reason,
+			COALESCE(d.device_count, 0),
+			COALESCE(c.pushes_sent, 0),
+			COALESCE(c.pushes_rejected, 0),
+			COALESCE(c.pushes_rate_limited, 0),
+			COALESCE(c.takeovers_attempted, 0),
+			COALESCE(c.takeovers_completed, 0),
+			COALESCE(c.dead_tokens_removed, 0)
+		FROM relay_instances i
+		LEFT JOIN relay_counters c ON c.relay_instance_id = i.relay_instance_id
+		LEFT JOIN (
+			SELECT relay_instance_id, COUNT(*) AS device_count
+			FROM relay_devices
+			GROUP BY relay_instance_id
+		) d ON d.relay_instance_id = i.relay_instance_id
+		ORDER BY i.last_seen_at DESC, i.relay_instance_id ASC`)
+	if err != nil {
+		return nil, fmt.Errorf("pushrelay: diagnostics instances: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	for rows.Next() {
+		var (
+			rec         InstanceDiagnostic
+			hasEmailInt int
+			enrolledStr string
+			lastSeenStr string
+			revokedStr  sql.NullString
+		)
+		if err := rows.Scan(
+			&rec.RelayInstanceID,
+			&rec.OutpostVersion,
+			&hasEmailInt,
+			&enrolledStr,
+			&lastSeenStr,
+			&revokedStr,
+			&rec.RevokedReason,
+			&rec.ActiveDevices,
+			&rec.PushesSent,
+			&rec.PushesRejected,
+			&rec.PushesRateLimited,
+			&rec.TakeoversAttempted,
+			&rec.TakeoversCompleted,
+			&rec.DeadTokensRemoved,
+		); err != nil {
+			return nil, fmt.Errorf("pushrelay: scan instance diagnostic: %w", err)
+		}
+		rec.HasContactEmail = hasEmailInt != 0
+		if rec.EnrolledAt, err = parseTime(enrolledStr); err != nil {
+			return nil, fmt.Errorf("pushrelay: parse enrolled_at: %w", err)
+		}
+		if rec.LastSeenAt, err = parseTime(lastSeenStr); err != nil {
+			return nil, fmt.Errorf("pushrelay: parse last_seen_at: %w", err)
+		}
+		if revokedStr.Valid && revokedStr.String != "" {
+			rt, err := parseTime(revokedStr.String)
+			if err != nil {
+				return nil, fmt.Errorf("pushrelay: parse revoked_at: %w", err)
+			}
+			rec.RevokedAt = &rt
+			rec.Revoked = true
+			snap.RevokedInstances++
+		} else {
+			snap.ActiveInstances++
+		}
+		snap.Totals.PushesSent += rec.PushesSent
+		snap.Totals.PushesRejected += rec.PushesRejected
+		snap.Totals.PushesRateLimited += rec.PushesRateLimited
+		snap.Totals.TakeoversAttempted += rec.TakeoversAttempted
+		snap.Totals.TakeoversCompleted += rec.TakeoversCompleted
+		snap.Totals.DeadTokensRemoved += rec.DeadTokensRemoved
+		snap.Instances = append(snap.Instances, rec)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return snap, nil
 }
 
 // ListActiveNotices returns at most wire.MaxNotices (5) active plain-text notices,
@@ -942,12 +1274,24 @@ func (s *Store) VerifyDeviceChallenge(
 	ctx context.Context,
 	relayInstanceID, platform, tokenHash, devicePublicKeyAlg, canonicalPublicKey, challengeNonce string,
 ) error {
+	_, err := s.VerifyDeviceChallengeWithResult(
+		ctx, relayInstanceID, platform, tokenHash, devicePublicKeyAlg, canonicalPublicKey, challengeNonce,
+	)
+	return err
+}
+
+// VerifyDeviceChallengeWithResult promotes a pending challenge to an active
+// binding and reports whether the verification completed a cross-Instance takeover.
+func (s *Store) VerifyDeviceChallengeWithResult(
+	ctx context.Context,
+	relayInstanceID, platform, tokenHash, devicePublicKeyAlg, canonicalPublicKey, challengeNonce string,
+) (VerifyChallengeResult, error) {
 	now := s.clock.Now().UTC()
 	nowStr := formatTime(now)
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return fmt.Errorf("pushrelay: begin verify tx: %w", err)
+		return VerifyChallengeResult{}, fmt.Errorf("pushrelay: begin verify tx: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
 
@@ -972,15 +1316,15 @@ func (s *Store) VerifyDeviceChallenge(
 		&chalCounter, &chalNonce, &expiresStr,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
-		return ErrChallengeInvalid
+		return VerifyChallengeResult{}, ErrChallengeInvalid
 	}
 	if err != nil {
-		return fmt.Errorf("pushrelay: query pending challenge: %w", err)
+		return VerifyChallengeResult{}, fmt.Errorf("pushrelay: query pending challenge: %w", err)
 	}
 
 	expiresAt, err := parseTime(expiresStr)
 	if err != nil {
-		return fmt.Errorf("pushrelay: parse challenge expires_at: %w", err)
+		return VerifyChallengeResult{}, fmt.Errorf("pushrelay: parse challenge expires_at: %w", err)
 	}
 	if now.After(expiresAt) {
 		_, _ = tx.ExecContext(ctx, `
@@ -989,26 +1333,28 @@ func (s *Store) VerifyDeviceChallenge(
 			tokenHash, relayInstanceID,
 		)
 		_ = tx.Commit()
-		return ErrChallengeInvalid
+		return VerifyChallengeResult{}, ErrChallengeInvalid
 	}
 
 	if chalPlatform != platform ||
 		chalKeyAlg != devicePublicKeyAlg ||
 		chalPubKey != canonicalPublicKey ||
 		subtle.ConstantTimeCompare([]byte(chalNonce), []byte(challengeNonce)) != 1 {
-		return ErrChallengeInvalid
+		return VerifyChallengeResult{}, ErrChallengeInvalid
 	}
 
 	// Check if an existing active binding belonged to a different Instance (takeover).
 	var priorInstanceID string
+	wasTakeover := false
 	err = tx.QueryRowContext(ctx, `
 		SELECT relay_instance_id FROM relay_devices WHERE token_hash = ?`,
 		tokenHash,
 	).Scan(&priorInstanceID)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return fmt.Errorf("pushrelay: query prior device owner: %w", err)
+		return VerifyChallengeResult{}, fmt.Errorf("pushrelay: query prior device owner: %w", err)
 	}
 	if err == nil && priorInstanceID != relayInstanceID {
+		wasTakeover = true
 		if _, err := tx.ExecContext(ctx, `
 			INSERT INTO relay_rebound_bindings (token_hash, prior_relay_instance_id, rebound_at)
 			VALUES (?, ?, ?)
@@ -1016,7 +1362,7 @@ func (s *Store) VerifyDeviceChallenge(
 				rebound_at = excluded.rebound_at`,
 			tokenHash, priorInstanceID, nowStr,
 		); err != nil {
-			return fmt.Errorf("pushrelay: insert rebound tombstone: %w", err)
+			return VerifyChallengeResult{}, fmt.Errorf("pushrelay: insert rebound tombstone: %w", err)
 		}
 		if _, err := tx.ExecContext(ctx, `
 			INSERT INTO relay_counters (relay_instance_id, takeovers_completed, updated_at)
@@ -1026,7 +1372,7 @@ func (s *Store) VerifyDeviceChallenge(
 				updated_at = excluded.updated_at`,
 			relayInstanceID, nowStr,
 		); err != nil {
-			return fmt.Errorf("pushrelay: increment takeovers_completed: %w", err)
+			return VerifyChallengeResult{}, fmt.Errorf("pushrelay: increment takeovers_completed: %w", err)
 		}
 	}
 
@@ -1048,7 +1394,7 @@ func (s *Store) VerifyDeviceChallenge(
 		tokenHash, chalPlatform, chalAppID, chalAPNsEnv, relayInstanceID,
 		chalKeyAlg, chalPubKey, chalCounter, nowStr, nowStr,
 	); err != nil {
-		return fmt.Errorf("pushrelay: promote active device: %w", err)
+		return VerifyChallengeResult{}, fmt.Errorf("pushrelay: promote active device: %w", err)
 	}
 
 	// Remove any prior rebound tombstone for the newly verified owner.
@@ -1057,7 +1403,7 @@ func (s *Store) VerifyDeviceChallenge(
 		WHERE token_hash = ? AND prior_relay_instance_id = ?`,
 		tokenHash, relayInstanceID,
 	); err != nil {
-		return fmt.Errorf("pushrelay: clear self rebound tombstone: %w", err)
+		return VerifyChallengeResult{}, fmt.Errorf("pushrelay: clear self rebound tombstone: %w", err)
 	}
 
 	// Consume the challenge.
@@ -1066,17 +1412,17 @@ func (s *Store) VerifyDeviceChallenge(
 		WHERE token_hash = ? AND pending_relay_instance_id = ?`,
 		tokenHash, relayInstanceID,
 	); err != nil {
-		return fmt.Errorf("pushrelay: delete consumed challenge: %w", err)
+		return VerifyChallengeResult{}, fmt.Errorf("pushrelay: delete consumed challenge: %w", err)
 	}
 
 	if _, err := tx.ExecContext(ctx, `UPDATE relay_instances SET last_seen_at = ? WHERE relay_instance_id = ?`, nowStr, relayInstanceID); err != nil {
-		return err
+		return VerifyChallengeResult{}, err
 	}
 
 	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("pushrelay: commit verify: %w", err)
+		return VerifyChallengeResult{}, fmt.Errorf("pushrelay: commit verify: %w", err)
 	}
-	return nil
+	return VerifyChallengeResult{WasTakeover: wasTakeover}, nil
 }
 
 // LookupDeviceForSend determines whether (relayInstanceID, platform, tokenHash)
