@@ -1681,6 +1681,10 @@
           "email": {
             "type": "string"
           },
+          "is_self": {
+            "description": "Whether this attendee matches the User (case-insensitively across ORGANIZER, Workspace Sending Identities, and synced Calendar account emails).",
+            "type": "boolean"
+          },
           "name": {
             "type": "string"
           },
@@ -2231,6 +2235,10 @@
             "format": "int64",
             "type": "integer"
           },
+          "has_guests": {
+            "description": "Whether the event or occurrence has at least one attendee other than the User. For a 1-on-1 received invitation whose organizer is not listed as an attendee, has_guests is false while participation is non-empty; clients distinguishing solo Events from Received Invitations must check both has_guests and participation.",
+            "type": "boolean"
+          },
           "icalendar": {
             "type": "string"
           },
@@ -2354,6 +2362,10 @@
           },
           "etag": {
             "type": "string"
+          },
+          "has_guests": {
+            "description": "Whether the event or occurrence has at least one attendee other than the User. For a 1-on-1 received invitation whose organizer is not listed as an attendee, has_guests is false while participation is non-empty; clients distinguishing solo Events from Received Invitations must check both has_guests and participation.",
+            "type": "boolean"
           },
           "id": {
             "type": "string"

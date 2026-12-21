@@ -29,10 +29,10 @@ func registerCalendarEventDuplicate(api huma.API, deps Dependencies) {
 		if err != nil {
 			return nil, err
 		}
-		row, err := svc.DuplicateEventTx(ctx, q, calendar.OriginImport(), p.WorkspaceID, in.ID, in.IfMatch, in.Body.CalendarID)
+		detail, err := svc.DuplicateEventDetailTx(ctx, q, calendar.OriginImport(), p.WorkspaceID, in.ID, in.IfMatch, in.Body.CalendarID)
 		if err != nil {
 			return nil, calendarError(ctx, deps, err)
 		}
-		return eventJSON(row), nil
+		return calendarEventResponseOutput(detail), nil
 	})
 }

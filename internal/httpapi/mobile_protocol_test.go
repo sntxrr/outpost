@@ -232,7 +232,7 @@ func TestInstanceCapabilitiesSortedUniqueAndAdvertiseWave3(t *testing.T) {
 	if compact := slices.Compact(slices.Clone(caps)); len(compact) != len(caps) {
 		t.Fatalf("instanceCapabilities() = %v, has duplicates", caps)
 	}
-	for _, want := range []string{"drive_folder_summary", "external_lookups_preference", "mobile_push", "notes_batch_content", "task_waiting_on_email"} {
+	for _, want := range []string{"calendar_guest_status", "drive_folder_summary", "external_lookups_preference", "mobile_push", "notes_batch_content", "task_waiting_on_email"} {
 		if !slices.Contains(caps, want) {
 			t.Fatalf("instanceCapabilities() = %v, missing %q", caps, want)
 		}

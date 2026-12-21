@@ -470,3 +470,138 @@ func TestOriginMCPPersonalEventsWriteTrashAndRestore(t *testing.T) {
 		})
 	}
 }
+
+func TestOriginMCPAllowsSoloSelfAttendeeEventsAndBlocksExternalInvitations(t *testing.T) {
+	t.Parallel()
+	h := newTestHarness(t)
+	ctx := t.Context()
+	wsID := h.principal.WorkspaceID
+	userOrigin := calendar.OriginUser(h.principal.UserID, calendar.InvitationOptions{})
+	mcpOrigin := calendar.OriginMCP(h.principal.UserID)
+
+	syncedCal := h.createSyncedCalendarWithAccount(t, "Google Synced", "google", "alice.sync@gmail.com")
+	otherSyncedCal := h.createSyncedCalendarWithAccount(t, "CalDAV Synced", "caldav", "alice.dav@fastmail.test")
+	localCal := h.createCalendar(t, "Local", false, false)
+
+	// 1. Solo Google/CalDAV-synced event listing only the synced account email as attendee (mixed case).
+	rawSoloSynced := "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Test//EN\r\nBEGIN:VEVENT\r\n" +
+		"UID:mcp-solo-synced@example.test\r\nDTSTAMP:20270501T080000Z\r\n" +
+		"DTSTART:20270610T090000Z\r\nDTEND:20270610T100000Z\r\nSUMMARY:Solo Google Event\r\n" +
+		"ORGANIZER:mailto:alice.sync@gmail.com\r\n" +
+		"ATTENDEE;PARTSTAT=ACCEPTED:mailto:Alice.Sync@Gmail.COM\r\n" +
+		"END:VEVENT\r\nEND:VCALENDAR\r\n"
+
+	// 2. Solo local event listing only the Workspace Sending Identity (mixed case) without ORGANIZER.
+	rawSoloLocal := "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Test//EN\r\nBEGIN:VEVENT\r\n" +
+		"UID:mcp-solo-local@example.test\r\nDTSTAMP:20270501T080000Z\r\n" +
+		"DTSTART:20270611T090000Z\r\nDTEND:20270611T100000Z\r\nSUMMARY:Solo Local Self\r\n" +
+		"ATTENDEE;PARTSTAT=ACCEPTED:mailto:ALICE@EXAMPLE.COM\r\n" +
+		"END:VEVENT\r\nEND:VCALENDAR\r\n"
+
+	// 3. Received 1-on-1 invitation from external organizer (eve@external.org) with only self in ATTENDEE.
+	rawReceived1on1 := "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Test//EN\r\nBEGIN:VEVENT\r\n" +
+		"UID:mcp-received-1on1@example.test\r\nDTSTAMP:20270501T080000Z\r\n" +
+		"DTSTART:20270612T090000Z\r\nDTEND:20270612T100000Z\r\nSUMMARY:1-on-1 From Eve\r\n" +
+		"ORGANIZER:mailto:eve@external.org\r\n" +
+		"ATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:alice.sync@gmail.com\r\n" +
+		"END:VEVENT\r\nEND:VCALENDAR\r\n"
+
+	var soloSynced, soloLocal, received1on1 sqlcgen.CalendarEvent
+	if err := h.store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
+		var err error
+		soloSynced, err = h.svc.CreateEventTx(ctx, q, userOrigin, wsID, syncedCal.ID, rawSoloSynced, calendar.Fields{})
+		if err != nil {
+			return err
+		}
+		soloLocal, err = h.svc.CreateEventTx(ctx, q, userOrigin, wsID, localCal.ID, rawSoloLocal, calendar.Fields{})
+		if err != nil {
+			return err
+		}
+		received1on1, err = h.svc.CreateEventTx(ctx, q, userOrigin, wsID, syncedCal.ID, rawReceived1on1, calendar.Fields{})
+		return err
+	}); err != nil {
+		t.Fatalf("seed events: %v", err)
+	}
+
+	// MCP edit + move on solo synced event succeeds and preserves the stored self ATTENDEE/PARTSTAT line.
+	editedSynced, err := h.svc.EditEvent(ctx, h.principal, mcpOrigin, soloSynced.ID,
+		calendar.CollectionETag(soloSynced.ID, soloSynced.Version), calendar.EventScope{},
+		calendar.Fields{Summary: strPtr("Solo Google Renamed")}, strPtr(otherSyncedCal.ID))
+	if err != nil {
+		t.Fatalf("OriginMCP EditEvent on solo synced event: %v", err)
+	}
+	if editedSynced.Summary != "Solo Google Renamed" || editedSynced.CalendarID != otherSyncedCal.ID {
+		t.Fatalf("unexpected editedSynced: %+v", editedSynced)
+	}
+	gotSynced, err := h.svc.GetEvent(ctx, wsID, editedSynced.ID, "")
+	if err != nil {
+		t.Fatalf("GetEvent after MCP edit: %v", err)
+	}
+	if gotSynced.HasGuests || len(gotSynced.AttendeeStatuses) != 1 || !gotSynced.AttendeeStatuses[0].IsSelf || gotSynced.AttendeeStatuses[0].Status != calendar.ParticipationAccepted {
+		t.Fatalf("self attendee/PARTSTAT not preserved after MCP edit: hasGuests=%v statuses=%+v", gotSynced.HasGuests, gotSynced.AttendeeStatuses)
+	}
+
+	// MCP cannot add an external guest to the solo synced event.
+	if _, err := h.svc.EditEvent(ctx, h.principal, mcpOrigin, editedSynced.ID,
+		calendar.CollectionETag(editedSynced.ID, editedSynced.Version), calendar.EventScope{},
+		calendar.Fields{Attendees: []string{"Alice.Sync@Gmail.COM", "bob@example.org"}}, nil); !errors.Is(err, calendar.ErrMCPAttendeesForbidden) {
+		t.Fatalf("OriginMCP add external guest to solo synced event: got %v, want ErrMCPAttendeesForbidden", err)
+	}
+
+	// MCP duplicate and delete on solo synced event succeed.
+	err = h.store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
+		_, err := h.svc.DuplicateEventTx(ctx, q, mcpOrigin, wsID, editedSynced.ID, calendar.CollectionETag(editedSynced.ID, editedSynced.Version), otherSyncedCal.ID)
+		return err
+	})
+	if err != nil {
+		t.Fatalf("OriginMCP DuplicateEventTx on solo synced event: %v", err)
+	}
+	if err := h.svc.DeleteEvent(ctx, h.principal, mcpOrigin, editedSynced.ID,
+		calendar.CollectionETag(editedSynced.ID, editedSynced.Version), calendar.EventScope{}); err != nil {
+		t.Fatalf("OriginMCP DeleteEvent on solo synced event: %v", err)
+	}
+
+	// MCP edit and delete on solo local event with mixed-case Sending Identity succeed.
+	editedLocal, err := h.svc.EditEvent(ctx, h.principal, mcpOrigin, soloLocal.ID,
+		calendar.CollectionETag(soloLocal.ID, soloLocal.Version), calendar.EventScope{},
+		calendar.Fields{Summary: strPtr("Solo Local Renamed")}, nil)
+	if err != nil {
+		t.Fatalf("OriginMCP EditEvent on solo local self event: %v", err)
+	}
+	if err := h.svc.DeleteEvent(ctx, h.principal, mcpOrigin, editedLocal.ID,
+		calendar.CollectionETag(editedLocal.ID, editedLocal.Version), calendar.EventScope{}); err != nil {
+		t.Fatalf("OriginMCP DeleteEvent on solo local self event: %v", err)
+	}
+
+	// MCP edit and delete on received 1-on-1 invitation from external organizer MUST stay blocked.
+	recETag := calendar.CollectionETag(received1on1.ID, received1on1.Version)
+	if _, err := h.svc.EditEvent(ctx, h.principal, mcpOrigin, received1on1.ID, recETag, calendar.EventScope{},
+		calendar.Fields{Summary: strPtr("Hijacked")}, nil); !errors.Is(err, calendar.ErrMCPAttendeesForbidden) {
+		t.Fatalf("OriginMCP edit received 1-on-1 invite: got %v, want ErrMCPAttendeesForbidden", err)
+	}
+	if err := h.svc.DeleteEvent(ctx, h.principal, mcpOrigin, received1on1.ID, recETag, calendar.EventScope{}); !errors.Is(err, calendar.ErrMCPAttendeesForbidden) {
+		t.Fatalf("OriginMCP delete received 1-on-1 invite: got %v, want ErrMCPAttendeesForbidden", err)
+	}
+
+	// 4. Event on writable synced calendar with a foreign ORGANIZER X (not in Workspace
+	// self addresses): MCP must reject adding X as an attendee or editing an event where X
+	// is listed as attendee, so upstream providers never send an invitation to X.
+	rawForeignOrg := "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Test//EN\r\nBEGIN:VEVENT\r\n" +
+		"UID:mcp-foreign-org@example.test\r\nDTSTAMP:20270501T080000Z\r\n" +
+		"DTSTART:20270613T090000Z\r\nDTEND:20270613T100000Z\r\nSUMMARY:Colleague Event\r\n" +
+		"ORGANIZER:mailto:stranger@other.org\r\n" +
+		"END:VEVENT\r\nEND:VCALENDAR\r\n"
+	var foreignOrgEvent sqlcgen.CalendarEvent
+	if err := h.store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
+		var err error
+		foreignOrgEvent, err = h.svc.CreateEventTx(ctx, q, userOrigin, wsID, syncedCal.ID, rawForeignOrg, calendar.Fields{})
+		return err
+	}); err != nil {
+		t.Fatalf("seed foreign organizer event: %v", err)
+	}
+	if _, err := h.svc.EditEvent(ctx, h.principal, mcpOrigin, foreignOrgEvent.ID,
+		calendar.CollectionETag(foreignOrgEvent.ID, foreignOrgEvent.Version), calendar.EventScope{},
+		calendar.Fields{Attendees: []string{"stranger@other.org"}}, nil); !errors.Is(err, calendar.ErrMCPAttendeesForbidden) {
+		t.Fatalf("OriginMCP adding foreign ORGANIZER as attendee: got %v, want ErrMCPAttendeesForbidden", err)
+	}
+}

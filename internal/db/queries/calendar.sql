@@ -32,11 +32,17 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *;
 SELECT * FROM calendar_events WHERE workspace_id = ? AND id = ?;
 
 -- name: ListCalendarEvents :many
-SELECT id, calendar_id, summary, starts_at, unresolved_start_zone, ends_at, unresolved_end_zone, editable_start, recurring, version,
-    CAST(CASE WHEN ends_at = '' THEN ical ELSE '' END AS TEXT) AS legacy_ical
-FROM calendar_events
-WHERE workspace_id = sqlc.arg(workspace_id) AND (starts_at, id) > (sqlc.arg(after_start), sqlc.arg(after_id))
-ORDER BY starts_at, id LIMIT sqlc.arg(page_size);
+SELECT e.id, e.calendar_id, e.summary, e.starts_at, e.unresolved_start_zone, e.ends_at, e.unresolved_end_zone,
+    e.editable_start, e.recurring, e.version,
+    c.read_only AS calendar_read_only,
+    c.sync_connection_id AS calendar_sync_connection_id,
+    CAST(COALESCE(i.attendee_address, '') AS TEXT) AS invited_attendee_address,
+    CAST(CASE WHEN e.ends_at = '' OR instr(upper(e.ical), 'ATTENDEE') > 0 THEN e.ical ELSE '' END AS TEXT) AS projection_ical
+FROM calendar_events e
+JOIN calendars c ON c.workspace_id = e.workspace_id AND c.id = e.calendar_id
+LEFT JOIN calendar_event_invitations i ON i.workspace_id = e.workspace_id AND i.event_id = e.id
+WHERE e.workspace_id = sqlc.arg(workspace_id) AND (e.starts_at, e.id) > (sqlc.arg(after_start), sqlc.arg(after_id))
+ORDER BY e.starts_at, e.id LIMIT sqlc.arg(page_size);
 
 -- name: EditCalendarEvent :one
 UPDATE calendar_events SET calendar_id = ?, ical = ?, summary = ?, starts_at = ?, unresolved_start_zone = ?, ends_at = ?, unresolved_end_zone = ?, editable_start = ?, recurring = ?, version = version + 1
