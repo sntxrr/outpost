@@ -1,9 +1,10 @@
-import { pickedCompletion, type Completion, type CompletionSource } from '@codemirror/autocomplete';
+import { closeCompletion, pickedCompletion, type Completion, type CompletionSource } from '@codemirror/autocomplete';
 import { isolateHistory } from '@codemirror/commands';
 import { syntaxTree } from '@codemirror/language';
 import { Facet, type EditorState, type Range } from '@codemirror/state';
 import { Decoration, type EditorView, WidgetType } from '@codemirror/view';
 import { canCompleteInMarkdown } from './attachment-actions';
+import { editorProfile } from './editor-profile';
 import { idleSourceDecorations, revealSource } from './idle-source';
 import { frontmatterEnd } from './obsidian-syntax';
 
@@ -253,15 +254,33 @@ export const completeWikilink: CompletionSource = async (context) => {
   }));
 
   const options = taskPrefixed ? [...taskOptions, ...noteOptions] : [...noteOptions, ...taskOptions];
-  if (options.length === 0) return null;
-
   const suffix = state.sliceDoc(pos, Math.min(state.doc.length, pos + 2));
+  const to = pos + (/^\]{1,2}/.exec(suffix)?.[0].length ?? 0);
+  // Keep the result while the query text is unchanged (auto-closed `]]`,
+  // Android composition re-sets); any edit to the query runs a fresh search.
+  const validFor = (text: string) => text.replace(/\]{1,2}$/, '') === match.text;
+  if (options.length === 0) {
+    // On phones and tablets a closed menu has to be reopened by hand, so keep
+    // it open with a hint and let the next keystroke run a fresh live search.
+    if (state.facet(editorProfile) !== 'mobile' || !query.trim()) return null;
+    return { from: match.from, to, filter: false, options: [NO_WIKILINK_MATCHES_HINT], validFor };
+  }
+
   return {
     from: match.from,
-    to: pos + (/^\]{1,2}/.exec(suffix)?.[0].length ?? 0),
+    to,
     filter: false,
     options,
+    validFor,
   };
+};
+
+const NO_WIKILINK_MATCHES_HINT: Completion = {
+  label: 'No matches yet — keep typing',
+  type: 'completion-hint',
+  apply(view) {
+    closeCompletion(view);
+  },
 };
 
 function defaultIsConflictError(error: unknown): boolean {
