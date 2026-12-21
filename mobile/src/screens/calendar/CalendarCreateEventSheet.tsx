@@ -3,9 +3,6 @@ import React, { useCallback, useMemo, useState } from 'react';
 
 import {
   getDeviceTimeZone,
-  isValidCivilDate,
-  nextWholeHourWallRange,
-  splitWallDateTime,
   type CalendarDateTimePreferences,
   type CalendarResource,
 } from '@/calendar-primitives';
@@ -21,7 +18,7 @@ import {
 } from './CalendarEventEditorSheet';
 import {
   CalendarQuickCreateSheet,
-  resolveDefaultWritableCalendarId,
+  buildInitialQuickDraft,
   type CalendarEventEditorDraft,
   type CalendarLinkedEmailSeed,
   type CalendarQuickCreateExtras,
@@ -96,10 +93,6 @@ interface UnifiedCreateState {
   readonly fullDirty: boolean;
 }
 
-function isValidHHMM(value?: string): value is string {
-  return Boolean(value && /^\d{2}:\d{2}$/.test(value.trim()));
-}
-
 /**
  * Unified multi-detent Quick Create <-> Full Editor Calendar creation sheet
  * (`detents={[460, 'max']}`), shared across Calendar, Mail (`EmailThreadView`),
@@ -152,58 +145,43 @@ function CalendarCreateEventSheetHost({
 
   const resolvedTz = deviceTimeZone || dateTimePrefs.timezone || getDeviceTimeZone();
 
-  const fallbackSeedDraft = useMemo<CalendarEventEditorDraft>(() => {
-    const defaultRange = nextWholeHourWallRange(now ?? new Date(), resolvedTz);
-    const startParts = splitWallDateTime(defaultRange.start);
-    const endParts = splitWallDateTime(defaultRange.end);
-    const startDate =
-      initialDate && isValidCivilDate(initialDate)
-        ? initialDate
-        : startParts.date || '2026-12-09';
-    const endDate =
-      initialEndDate && isValidCivilDate(initialEndDate) ? initialEndDate : startDate;
-    const startTime = isValidHHMM(initialStartTime)
-      ? initialStartTime.trim()
-      : startParts.time || '09:00';
-    const endTime = isValidHHMM(initialEndTime)
-      ? initialEndTime.trim()
-      : endParts.time && endParts.time > startTime
-        ? endParts.time
-        : '10:00';
-    return {
-      summary: initialSummary ?? '',
-      calendarId: resolveDefaultWritableCalendarId(calendars, defaultCalendarId),
-      allDay: Boolean(initialAllDay),
-      startDate,
-      startTime,
-      endDate,
-      endTime,
-      timezone: resolvedTz,
-      ...(initialLocation ? { location: initialLocation } : {}),
-      ...(initialUrl ? { url: initialUrl } : {}),
-      ...(initialDescription ? { description: initialDescription } : {}),
-      ...(initialAttendees && initialAttendees.length > 0
-        ? { attendees: [...initialAttendees] }
-        : {}),
-      ...(initialLinkedEmail ? { linkedEmail: initialLinkedEmail } : {}),
-    };
-  }, [
-    calendars,
-    defaultCalendarId,
-    initialAllDay,
-    initialAttendees,
-    initialDate,
-    initialDescription,
-    initialEndDate,
-    initialEndTime,
-    initialLinkedEmail,
-    initialLocation,
-    initialStartTime,
-    initialSummary,
-    initialUrl,
-    now,
-    resolvedTz,
-  ]);
+  const fallbackSeedDraft = useMemo<CalendarEventEditorDraft>(
+    () =>
+      buildInitialQuickDraft({
+        initialSummary,
+        initialAllDay,
+        initialDate,
+        initialEndDate,
+        initialStartTime,
+        initialEndTime,
+        initialLocation,
+        initialUrl,
+        initialDescription,
+        initialAttendees,
+        initialLinkedEmail,
+        defaultCalendarId,
+        calendars,
+        timezone: resolvedTz,
+        now,
+      }),
+    [
+      calendars,
+      defaultCalendarId,
+      initialAllDay,
+      initialAttendees,
+      initialDate,
+      initialDescription,
+      initialEndDate,
+      initialEndTime,
+      initialLinkedEmail,
+      initialLocation,
+      initialStartTime,
+      initialSummary,
+      initialUrl,
+      now,
+      resolvedTz,
+    ],
+  );
 
   const [state, setState] = useState<UnifiedCreateState>(() => ({
     stage: initialStage,

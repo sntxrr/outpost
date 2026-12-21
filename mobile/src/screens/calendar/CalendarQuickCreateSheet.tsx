@@ -15,14 +15,17 @@ import {
   CalendarDatePickerModal,
   CalendarTimePickerModal,
   WritableCalendarPicker,
+  addCivilDays,
   allDayInclusiveEndToExclusive,
   combineWallDateTime,
   filterWritableCalendars,
+  formatCivilDateKey,
   formatWallDate,
   formatWallTime,
   getDeviceTimeZone,
   isValidCivilDate,
   nextWholeHourWallRange,
+  parseClockTime,
   serializeAlarmDrafts,
   serializeRecurrenceRuleToApi,
   shiftEndForStartChange,
@@ -171,7 +174,33 @@ function isValidHHMM(value?: string): value is string {
   return Boolean(value && /^\d{2}:\d{2}$/.test(value.trim()));
 }
 
-function buildInitialQuickDraft(options: {
+function defaultEndAfterStart(
+  startDate: string,
+  startTime: string,
+): { readonly endDate: string; readonly endTime: string } {
+  const parsed = parseClockTime(startTime);
+  if (!parsed) {
+    return { endDate: startDate, endTime: '10:00' };
+  }
+  const totalMinutes = parsed.hour * 60 + parsed.minute + 60;
+  if (totalMinutes < 24 * 60) {
+    const endHour = Math.floor(totalMinutes / 60);
+    const endMinute = totalMinutes % 60;
+    return {
+      endDate: startDate,
+      endTime: `${String(endHour).padStart(2, '0')}:${String(endMinute).padStart(2, '0')}`,
+    };
+  }
+  const overflowMinutes = totalMinutes - 24 * 60;
+  const endHour = Math.floor(overflowMinutes / 60);
+  const endMinute = overflowMinutes % 60;
+  return {
+    endDate: addCivilDays(startDate, 1),
+    endTime: `${String(endHour).padStart(2, '0')}:${String(endMinute).padStart(2, '0')}`,
+  };
+}
+
+export interface BuildInitialQuickDraftOptions {
   readonly initialSummary?: string;
   readonly initialAllDay?: boolean;
   readonly initialDate?: string;
@@ -187,26 +216,44 @@ function buildInitialQuickDraft(options: {
   readonly calendars: readonly CalendarResource[];
   readonly timezone: string;
   readonly now?: Date;
-}): CalendarEventEditorDraft {
-  const defaultRange = nextWholeHourWallRange(options.now ?? new Date(), options.timezone);
+}
+
+/**
+ * Builds the initial Calendar creation draft shared by `CalendarQuickCreateSheet`
+ * and `CalendarCreateEventSheet`. Defaults missing `endTime` to `startTime + 1 hour`
+ * (rolling past midnight into the next civil day when needed) so start never exceeds end.
+ */
+export function buildInitialQuickDraft(
+  options: BuildInitialQuickDraftOptions,
+): CalendarEventEditorDraft {
+  const referenceNow = options.now ?? new Date();
+  const defaultRange = nextWholeHourWallRange(referenceNow, options.timezone);
   const startParts = splitWallDateTime(defaultRange.start);
-  const endParts = splitWallDateTime(defaultRange.end);
+  const fallbackDate = formatCivilDateKey(
+    referenceNow.getFullYear(),
+    referenceNow.getMonth() + 1,
+    referenceNow.getDate(),
+  );
   const date =
     options.initialDate && isValidCivilDate(options.initialDate)
       ? options.initialDate
-      : startParts.date || '2026-12-09';
-  const endDate =
-    options.initialEndDate && isValidCivilDate(options.initialEndDate)
-      ? options.initialEndDate
-      : date;
+      : startParts.date || fallbackDate;
   const startTime = isValidHHMM(options.initialStartTime)
     ? options.initialStartTime.trim()
     : startParts.time || '09:00';
-  const endTime = isValidHHMM(options.initialEndTime)
-    ? options.initialEndTime.trim()
-    : endParts.time && endParts.time > startTime
-      ? endParts.time
-      : '10:00';
+  const hasExplicitEndDate = Boolean(
+    options.initialEndDate && isValidCivilDate(options.initialEndDate),
+  );
+  const hasExplicitEndTime = isValidHHMM(options.initialEndTime);
+  const computedEnd = defaultEndAfterStart(date, startTime);
+  const endDate = hasExplicitEndDate
+    ? options.initialEndDate!
+    : hasExplicitEndTime || options.initialAllDay
+      ? date
+      : computedEnd.endDate;
+  const endTime = hasExplicitEndTime
+    ? options.initialEndTime!.trim()
+    : computedEnd.endTime;
   return {
     summary: options.initialSummary ?? '',
     calendarId: resolveDefaultWritableCalendarId(options.calendars, options.defaultCalendarId),

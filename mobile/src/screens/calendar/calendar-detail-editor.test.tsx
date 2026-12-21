@@ -2583,6 +2583,16 @@ describe('Ticket #1216: Standalone full-height editor, reminder unit selector, S
     expect(screen.getByTestId('calendar-editor-reminder-input-0').props.value).toBe('4');
     expect(within(screen.getByTestId('calendar-editor-reminder-unit-0')).getByText('weeks')).toBeTruthy();
 
+    // Clearing a reminder row to blank highlights that row inline once Save is attempted
+    await fireEvent.changeText(screen.getByTestId('calendar-editor-reminder-input-0'), '');
+    expect(screen.queryByTestId('calendar-editor-reminder-error-0')).toBeNull();
+    await fireEvent.press(screen.getByTestId('calendar-editor-save'));
+    expect(screen.getByTestId('calendar-editor-reminder-error-0')).toHaveTextContent(
+      /valid reminder/,
+    );
+    expect(screen.getByTestId('calendar-editor-error')).toHaveTextContent(/valid reminder/);
+    expect(patchCalls).toHaveLength(0);
+
     // Entering an over-cap value (5 weeks) displays validation error and blocks Save
     await fireEvent.changeText(screen.getByTestId('calendar-editor-reminder-input-0'), '5');
     expect(screen.getByTestId('calendar-editor-reminder-error-0')).toHaveTextContent(/4 weeks/);

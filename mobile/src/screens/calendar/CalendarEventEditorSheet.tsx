@@ -656,6 +656,7 @@ export function CalendarEventEditorSheet({
     null | 'startDate' | 'endDate' | 'startTime' | 'endTime'
   >(null);
   const [unitPickerReminderKey, setUnitPickerReminderKey] = useState<number | null>(null);
+  const [attemptedSave, setAttemptedSave] = useState(false);
   const [guestConfirmOpen, setGuestConfirmOpen] = useState(false);
   const [selectedSenderId, setSelectedSenderId] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -686,6 +687,7 @@ export function CalendarEventEditorSheet({
       setAttendeeInput('');
       setEditScope(eventDocument?.recurring && recurrenceId ? 'occurrence' : 'series');
       setUnitPickerReminderKey(null);
+      setAttemptedSave(false);
       setGuestConfirmOpen(false);
       setErrorMessage(null);
     }
@@ -1367,6 +1369,7 @@ export function CalendarEventEditorSheet({
   );
 
   const handlePressSave = useCallback(() => {
+    setAttemptedSave(true);
     const validationError = validateForm();
     if (validationError) {
       setErrorMessage(validationError);
@@ -1714,7 +1717,8 @@ export function CalendarEventEditorSheet({
                     accessibilityRole="button"
                     accessibilityLabel="Clear guest search"
                     onPress={() => setAttendeeInput('')}
-                    hitSlop={6}
+                    hitSlop={10}
+                    style={styles.searchClearBtn}
                   >
                     <X size={15} color={colors.textMuted} />
                   </Pressable>
@@ -1863,7 +1867,8 @@ export function CalendarEventEditorSheet({
                 const displayAmount = Number.isFinite(parsedAmount) ? parsedAmount : 0;
                 const unitLabel = alarmUnitWord(rem.unit, displayAmount);
                 const rowValidation = validateAlarmDraft(rem);
-                const showRowError = !rowValidation.valid && rem.value.trim() !== '';
+                const showRowError =
+                  !rowValidation.valid && (rem.value.trim() !== '' || attemptedSave);
                 return (
                   <View key={rem.key} style={styles.reminderItem}>
                     <View style={styles.reminderRow}>
@@ -2581,6 +2586,13 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: 8,
+  },
+  searchClearBtn: {
+    minWidth: designChromeMetrics.touchTargetMin,
+    minHeight: designChromeMetrics.touchTargetMin,
+    marginRight: -12,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   flexInput: {
     flex: 1,

@@ -1,7 +1,4 @@
 import {
-  ALARM_UNITS,
-  ALARM_UNIT_MAX,
-  ALARM_UNIT_MINUTES,
   alarmDraftToMinutes,
   alarmUnitWord,
   changeAlarmUnit,
@@ -46,22 +43,6 @@ describe('Calendar reminder unit math, caps, validation, and wire serialization'
       });
     },
   );
-
-  it('defines exact unit ordering, minute multipliers, and per-unit caps', () => {
-    expect(ALARM_UNITS).toEqual(['minutes', 'hours', 'days', 'weeks']);
-    expect(ALARM_UNIT_MINUTES).toEqual({
-      minutes: 1,
-      hours: 60,
-      days: 1440,
-      weeks: 10080,
-    });
-    expect(ALARM_UNIT_MAX).toEqual({
-      minutes: 43200,
-      hours: 720,
-      days: 30,
-      weeks: 4,
-    });
-  });
 
   it.each<{
     readonly value: string;

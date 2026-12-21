@@ -13,6 +13,7 @@ import {
   CalendarCreateEventSheet,
   type CalendarEventDocument,
 } from './index';
+import { buildInitialQuickDraft } from './CalendarQuickCreateSheet';
 
 type MockGesture = {
   readonly handlers: Record<string, (...args: unknown[]) => unknown>;
@@ -304,5 +305,42 @@ describe('CalendarCreateEventSheet (unified multi-detent Quick Create <-> Full E
     await view.rerender(wrap(true, 'Second Draft'));
     expect(screen.getByTestId('calendar-quick-create-sheet')).toBeTruthy();
     expect(screen.getByTestId('calendar-quick-create-title').props.value).toBe('Second Draft');
+  });
+
+  it('defaults missing endTime to startTime + 1 hour (including rolling past midnight) without ever producing end < start', () => {
+    const afternoon = buildInitialQuickDraft({
+      initialDate: '2026-12-12',
+      initialStartTime: '14:00',
+      calendars: [WORK_CAL],
+      timezone: 'UTC',
+      now: new Date('2026-12-12T08:15:00Z'),
+    });
+    expect(afternoon.startDate).toBe('2026-12-12');
+    expect(afternoon.startTime).toBe('14:00');
+    expect(afternoon.endDate).toBe('2026-12-12');
+    expect(afternoon.endTime).toBe('15:00');
+
+    const lateNight = buildInitialQuickDraft({
+      initialDate: '2026-12-12',
+      initialStartTime: '23:30',
+      calendars: [WORK_CAL],
+      timezone: 'UTC',
+      now: new Date('2026-12-12T08:15:00Z'),
+    });
+    expect(lateNight.startDate).toBe('2026-12-12');
+    expect(lateNight.startTime).toBe('23:30');
+    expect(lateNight.endDate).toBe('2026-12-13');
+    expect(lateNight.endTime).toBe('00:30');
+
+    const explicitEnd = buildInitialQuickDraft({
+      initialDate: '2026-12-12',
+      initialStartTime: '14:00',
+      initialEndTime: '14:30',
+      calendars: [WORK_CAL],
+      timezone: 'UTC',
+      now: new Date('2026-12-12T08:15:00Z'),
+    });
+    expect(explicitEnd.endDate).toBe('2026-12-12');
+    expect(explicitEnd.endTime).toBe('14:30');
   });
 });
