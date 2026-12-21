@@ -272,6 +272,8 @@ export function NoteInfoSheet({
     <SwipeDismissSheet
       visible={visible}
       onDismiss={onDismiss}
+      detents={[420, 'max']}
+      initialDetentIndex={0}
       backdropAccessibilityLabel="Close note info"
       testID="note-info-sheet"
     >

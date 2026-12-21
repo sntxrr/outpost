@@ -8,6 +8,7 @@ import { SafeAreaProvider } from 'react-native-safe-area-context';
 import { warmDomHostRegistry } from '@/editor-dom';
 import { buildDriveFolderHref, closeAllOverlayDetails, getOverlayDetailStack, openInAppLink } from '@/navigation';
 import { shareLinksQueryKeys } from '@/shares';
+import { ToastHost, resetToastStore } from '@/surfaces';
 import { ThemeProvider } from '@/theme';
 
 import { DEFAULT_NOTES_EDITOR_PREFERENCES, NoteEditorPane } from './NoteEditorPane';
@@ -153,6 +154,7 @@ async function renderOverlay(
             onClose={jest.fn()}
             {...props}
           />
+          <ToastHost />
         </ThemeProvider>
       </QueryClientProvider>
     </SafeAreaProvider>
@@ -167,45 +169,71 @@ function newQueryClient() {
 }
 
 beforeEach(() => {
+  resetToastStore();
   mockDom.doc = '';
   mockDom.reveals = [];
   mockDom.modes = [];
 });
 
 afterEach(() => {
+  resetToastStore();
   jest.restoreAllMocks();
   closeAllOverlayDetails();
 });
 
 describe('NoteOverlayPane delete', () => {
-  it('offline, warns before deleting a Note with cached Share Links and stamps only a confirmed warning', async () => {
-    const trash = jest
-      .spyOn(NotesMutations, 'trashNotes')
-      .mockResolvedValue({ kind: 'queued', notes: [], queued: [], offlineRecords: [] });
-    const alert = jest.spyOn(Alert, 'alert').mockImplementation((_title, _message, buttons) => {
-      buttons?.find((button) => button.style === 'destructive')?.onPress?.();
+  it('offline, warns via shared ConfirmSheet (never Alert.alert) before deleting a Note with cached Share Links and shows offline Trash toast', async () => {
+    const trash = jest.spyOn(NotesMutations, 'trashNotes').mockResolvedValue({
+      kind: 'queued',
+      notes: [
+        {
+          id: 'nte_plan',
+          title: 'Launch plan',
+          name: 'Launch plan.md',
+          path: 'Notes/Work/Launch plan.md',
+          relPath: 'Work/Launch plan.md',
+          parentId: 'itm_work',
+          noteFolderId: 'itm_root',
+          pinned: false,
+          modifiedAt: '2026-12-10T10:00:00Z',
+          preview: '',
+          tags: [],
+          sizeBytes: 24,
+        },
+      ],
+      queued: [{ recordId: 'chg_del_1', noteId: 'nte_plan' }],
+      offlineRecords: [],
     });
+    const alert = jest.spyOn(Alert, 'alert');
+    const onClose = jest.fn();
     const queryClient = newQueryClient();
     cacheActiveShareLinks(queryClient, 'nte_plan', 2);
-    const { goOffline } = await renderOverlay({}, queryClient);
+    const { goOffline } = await renderOverlay({ onClose }, queryClient);
     await goOffline();
 
     await fireEvent.press(screen.getByTestId('note-editor-menu'));
     await fireEvent.press(screen.getByTestId('note-actions-sheet-delete'));
 
+    await waitFor(() => expect(screen.getByTestId('note-overlay-trash-confirm')).toBeTruthy());
+    expect(alert).not.toHaveBeenCalled();
+    await fireEvent.press(screen.getByTestId('note-overlay-trash-confirm-confirm'));
+
     await waitFor(() => expect(trash).toHaveBeenCalledTimes(1));
-    expect(alert).toHaveBeenCalledTimes(1);
     const [, notes, options] = trash.mock.calls[0]!;
     expect(notes.map((note) => note.id)).toEqual(['nte_plan']);
     expect(options.confirmedShares).toBe(true);
     expect(options.cachedActiveShareCounts.get('nte_plan')).toBe(2);
+    expect(onClose).toHaveBeenCalledTimes(1);
+    await waitFor(() =>
+      expect(screen.getByTestId('toast-message').props.accessibilityLabel).toBe(
+        'Moved "Launch plan" to Trash · Offline',
+      ),
+    );
   });
 
-  it('offline, cancelling the Share Link warning keeps the Note', async () => {
+  it('offline, cancelling the Share Link ConfirmSheet keeps the Note without calling Alert.alert', async () => {
     const trash = jest.spyOn(NotesMutations, 'trashNotes');
-    const alert = jest.spyOn(Alert, 'alert').mockImplementation((_title, _message, buttons) => {
-      buttons?.find((button) => button.style === 'cancel')?.onPress?.();
-    });
+    const alert = jest.spyOn(Alert, 'alert');
     const queryClient = newQueryClient();
     cacheActiveShareLinks(queryClient, 'nte_plan', 1);
     const { goOffline } = await renderOverlay({}, queryClient);
@@ -214,7 +242,10 @@ describe('NoteOverlayPane delete', () => {
     await fireEvent.press(screen.getByTestId('note-editor-menu'));
     await fireEvent.press(screen.getByTestId('note-actions-sheet-delete'));
 
-    await waitFor(() => expect(alert).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(screen.getByTestId('note-overlay-trash-confirm')).toBeTruthy());
+    expect(alert).not.toHaveBeenCalled();
+    await fireEvent.press(screen.getByTestId('note-overlay-trash-confirm-cancel'));
+    await waitFor(() => expect(screen.queryByTestId('note-overlay-trash-confirm')).toBeNull());
     expect(trash).not.toHaveBeenCalled();
   });
 
@@ -232,6 +263,7 @@ describe('NoteOverlayPane delete', () => {
 
     await waitFor(() => expect(trash).toHaveBeenCalledTimes(1));
     expect(alert).not.toHaveBeenCalled();
+    expect(screen.queryByTestId('note-overlay-trash-confirm')).toBeNull();
     // Reconnect replay then checks `/drive/trash/impact` itself and pauses in Sync issues
     // if a Share Link was added on another device.
     expect(trash.mock.calls[0]![2].confirmedShares).toBe(false);

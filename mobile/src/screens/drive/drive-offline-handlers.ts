@@ -1,8 +1,40 @@
 import { Alert } from 'react-native';
 
+import { resetMonotonicProgress } from '@/surfaces';
+
 import { registerDriveExtensions, type DriveAvailableOfflineEvent, type DriveExtensions } from './drive-extensions';
 import { formatDriveSize, pluralize } from './drive-logic';
 import type { DriveTransferManager, FolderOfflineSummaryCheck } from './drive-transfer-manager';
+
+/** Shared monotonic progress key for Drive's inline `DriveTransfersIndicator` bar. */
+export const DRIVE_TRANSFERS_INDICATOR_PROGRESS_KEY = 'drive-transfers-indicator';
+
+/** Monotonic progress key for one Drive offline download job. */
+export function driveDownloadProgressKey(jobId: string): string {
+  return `drive-download:${jobId}`;
+}
+
+/** Monotonic progress key for one Drive upload job. */
+export function driveUploadProgressKey(jobId: string): string {
+  return `drive-upload:${jobId}`;
+}
+
+/**
+ * Resets cached monotonic high-water progress for an Available Offline item or folder
+ * and any associated download jobs, so re-marking or retrying starts cleanly from 0%.
+ */
+export function resetDriveOfflineItemProgress(
+  manager: DriveTransferManager,
+  itemId: string,
+): void {
+  const snapshot = manager.getSnapshot();
+  for (const job of snapshot.downloads) {
+    if (job.markItemId === itemId || job.itemId === itemId) {
+      resetMonotonicProgress(driveDownloadProgressKey(job.id));
+    }
+  }
+  resetMonotonicProgress(DRIVE_TRANSFERS_INDICATOR_PROGRESS_KEY);
+}
 
 /**
  * Available Offline download and cleanup handlers. Kept free of Drive's screen UI so the
@@ -61,11 +93,13 @@ export function availableOfflineHandlers(
       return options.confirmFolder({ folderName: item.name, check });
     },
     onAvailableOfflineMarked: ({ item }) => {
+      resetDriveOfflineItemProgress(manager, item.id);
       void manager
         .markAvailableOffline(item, { showHidden: options.getShowHidden() })
         .catch((error) => options.onError?.(error, 'Could not download for offline use.'));
     },
     onAvailableOfflineUnmarked: ({ itemId, orphanedLocalRelPaths }) => {
+      resetDriveOfflineItemProgress(manager, itemId);
       void manager.cleanupUnmarkedOfflineItem(itemId, orphanedLocalRelPaths).catch(() => undefined);
     },
   };

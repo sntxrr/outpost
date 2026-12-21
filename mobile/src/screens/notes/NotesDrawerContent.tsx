@@ -1,6 +1,7 @@
 import {
   ChevronDown,
   ChevronRight,
+  Clock,
   Folder,
   FolderOpen,
   FolderPlus,
@@ -21,6 +22,7 @@ import {
   ALL_NOTES_SCOPE,
   NEEDS_CONNECTION_LABEL,
   PINNED_NOTES_SCOPE,
+  RECENT_NOTES_SCOPE,
   RECENTLY_DELETED_SCOPE,
   SCRATCHPAD_SCOPE,
   buildNotesFolderTree,
@@ -329,6 +331,12 @@ export function NotesDrawerContent({
         count: counts.total,
         icon: Notebook,
         rowTestID: 'notes-view-all',
+      })}
+      {renderRow({
+        id: RECENT_NOTES_SCOPE,
+        label: 'Recent',
+        icon: Clock,
+        rowTestID: 'notes-view-recent',
       })}
       {renderRow({
         id: PINNED_NOTES_SCOPE,

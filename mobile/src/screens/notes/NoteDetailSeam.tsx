@@ -4,6 +4,7 @@ import React from 'react';
 import type { DriveFolderHref } from '@/navigation';
 import type { PendingChangesEngine } from '@/queue/engine';
 import type { CacheStore, DurableNotesStagingStore } from '@/storage';
+import type { SharedTag } from '@/tags';
 
 import { NoteEditorPane, type NotesEditorPreferences } from './NoteEditorPane';
 import { ScratchpadView, type NotesNoticeAction } from './ScratchpadView';
@@ -44,6 +45,7 @@ export interface NotesDetailSlotProps {
   readonly onDelete: (note: NoteListItem) => void;
   readonly onMove: (note: NoteListItem, folder: NoteFolder) => void | Promise<unknown>;
   readonly onFilterTag: (tag: string) => void;
+  readonly tagSuggestions?: readonly SharedTag[];
   readonly notify: (message: string, isError?: boolean, action?: NotesNoticeAction) => void;
   readonly shareActions?: NoteShareActions;
   readonly navigateToHref?: (href: DriveFolderHref) => void;
@@ -85,6 +87,7 @@ export function NotesDetailPane(props: NotesDetailSlotProps) {
       onDelete={props.onDelete}
       onMove={props.onMove}
       onFilterTag={props.onFilterTag}
+      tagSuggestions={props.tagSuggestions}
       notify={props.notify}
       shareActions={props.shareActions}
       navigateToHref={props.navigateToHref}
