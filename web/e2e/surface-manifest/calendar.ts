@@ -9,4 +9,10 @@ export const calendarRows: SurfaceRow[] = [
     // On phone, Calendar defaults to Agenda view (or its empty placeholder when no events exist).
     phoneContainer: { selector: '.calendar-agenda, .calendar-empty, .calendar-time-scroll, .calendar-month-grid' },
   },
+  {
+    route: '/calendar',
+    search: 'view=month',
+    frame: { selector: '.work-surface.calendar-workspace' },
+    container: { selector: '.calendar-month-grid' },
+  },
 ];

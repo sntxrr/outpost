@@ -26,11 +26,11 @@ export function normalizeNoteSearchTag(raw: string): string | null {
   return normalizeCanonicalTag(raw);
 }
 
-export type VirtualNoteView = 'all' | 'pinned' | 'deleted';
+export type VirtualNoteView = 'all' | 'recent' | 'pinned' | 'deleted';
 
 /** Reports whether a Notes `in` query param names a virtual view rather than a folder ID. */
 export function isVirtualInView(value: string | undefined): value is VirtualNoteView {
-  return value === 'all' || value === 'pinned' || value === 'deleted';
+  return value === 'all' || value === 'recent' || value === 'pinned' || value === 'deleted';
 }
 
 export interface NoteSearchParams {
@@ -38,7 +38,7 @@ export interface NoteSearchParams {
   tags?: string[];
   folder?: string;
   sort?: NoteSearchSort;
-  /** What the note list shows: a virtual view (`all`, `pinned`, `deleted`), or a folder ID. Not part of the search itself. */
+  /** What the note list shows: a virtual view (`all`, `recent`, `pinned`, `deleted`), or a folder ID. Not part of the search itself. */
   in?: string;
   /** On a phone, the folders screen in front of the list; or `scratchpad` for the private Scratchpad. */
   view?: 'folders' | 'scratchpad';

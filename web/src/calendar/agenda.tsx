@@ -20,9 +20,10 @@ import { savePreferences } from '../settings/save-preferences';
 import { useShortcuts } from '../shortcuts/use-shortcuts';
 import { configuredShortcuts, shortcutBinding, type ShortcutActionId } from '../shortcuts/registry';
 import {
-  addDays, birthdaysCalendar, desktopViews, formatDate, isScheduledEvent, isScheduledTask, phoneViews, preferredCalendarClock, scheduleEvents, stepDate, tasksCalendar, todayForView, visibleDays, wallMinutes,
+  addDays, birthdaysCalendar, desktopViews, formatDate, isScheduledEvent, isScheduledTask, phoneViews, preferredCalendarClock, stepDate, tasksCalendar, todayForView, visibleDays, wallMinutes,
   type BirthdayOccurrence, type CalendarEvent as Event, type CalendarResource as Calendar, type CalendarSearch, type CalendarView, type ScheduledEvent,
 } from './dates';
+import { scheduleEvents } from './span-layout';
 import { taskColumnsQuery } from '../tasks/api/columns';
 import { formatDueDate, formatTaskTime } from '../tasks/api/format';
 import { patchTaskRequest, useSnoozeTask, useToggleTaskDone } from '../tasks/api/mutations';

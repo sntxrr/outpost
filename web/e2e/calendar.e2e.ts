@@ -95,7 +95,13 @@ test('navigates Calendar views, lays out timed overlaps and keeps the view on a 
   await expect(page).toHaveURL(/date=2027-03-14/);
   await page.keyboard.press('m');
   await expect(page).toHaveURL(/view=month/);
-  await expect(page.getByRole('group', { name: 'Monday, March 15, 2027' }).getByRole('button', { name: 'Trip' })).toBeVisible();
+  // Trip (Sat Mar 13 .. Mon Mar 15) renders as continuous week-row spanning bars:
+  // Sat-Sun in the Mar 8 week (continuing right) and Mon in the Mar 15 week (continuing left),
+  // never duplicated into Tue Mar 16 or per-day cells.
+  const mar8Spans = page.locator('.calendar-month-week[data-week-start="2027-03-08"] .calendar-month-spans');
+  const mar15Spans = page.locator('.calendar-month-week[data-week-start="2027-03-15"] .calendar-month-spans');
+  await expect(mar8Spans.locator('.calendar-month-span-slot[data-continues-end="true"]').getByRole('button', { name: 'Trip' })).toBeVisible();
+  await expect(mar15Spans.locator('.calendar-month-span-slot[data-continues-start="true"]').getByRole('button', { name: 'Trip' })).toBeVisible();
   await expect(page.getByRole('group', { name: 'Tuesday, March 16, 2027' }).getByRole('button', { name: 'Trip' })).toHaveCount(0);
   const picker = page.getByRole('grid', { name: 'March 2027' });
   await picker.getByRole('button', { name: 'Monday, March 1, 2027' }).focus();
@@ -2996,4 +3002,99 @@ test('Calendar attendee search renders Contact photos with initials and photo-er
   const alexOpt = attendeeList.getByRole('option').filter({ hasText: 'Alex Morgan' });
   await expect(alexOpt).toBeVisible();
   await expect(alexOpt.locator('[data-avatar-source="initials"]')).toHaveText('AM');
+});
+
+test('renders continuous multi-day Month bars across week rows with continuation edges, +N overflow, and Surface/mode parity', async ({ page, context, origin }) => {
+  await post(context, origin, '/auth/setup', admin);
+  const calendar = await post<{ id: string }>(context, origin, '/calendars', { name: 'Personal' });
+  await setPreferences(context, origin, { calendar_timezone: 'UTC', calendar_week_start: 'monday' });
+
+  for (const [summary, times] of [
+    // Crosses week boundary: Sat Mar 13 .. Tue Mar 16
+    ['Retreat', ['DTSTART;VALUE=DATE:20270313', 'DTEND;VALUE=DATE:20270317']],
+    // Multi-day starting Mon Mar 15 .. Thu Mar 18 (sits cleanly in lane 1 below continuing Retreat)
+    ['Conference', ['DTSTART;VALUE=DATE:20270315', 'DTEND;VALUE=DATE:20270319']],
+    // Single-day event on Wed Mar 17 (sits below Conference with zero vertical overlap)
+    ['Demo review', ['DTSTART:20270317T100000Z', 'DTEND:20270317T110000Z']],
+    // Five single-day events on Fri Mar 19 to trigger "+1 more" overflow
+    ['Slot 1', ['DTSTART:20270319T080000Z', 'DTEND:20270319T083000Z']],
+    ['Slot 2', ['DTSTART:20270319T090000Z', 'DTEND:20270319T093000Z']],
+    ['Slot 3', ['DTSTART:20270319T100000Z', 'DTEND:20270319T103000Z']],
+    ['Slot 4', ['DTSTART:20270319T110000Z', 'DTEND:20270319T113000Z']],
+    ['Slot 5', ['DTSTART:20270319T120000Z', 'DTEND:20270319T123000Z']],
+  ] as const) {
+    const icalendar = [
+      'BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//Test//EN', 'BEGIN:VEVENT',
+      'UID:' + summary.replaceAll(' ', '-') + '@example.test', 'DTSTAMP:20260101T000000Z', ...times,
+      'SUMMARY:' + summary, 'END:VEVENT', 'END:VCALENDAR', '',
+    ].join('\r\n');
+    await post(context, origin, '/calendar/events', { calendar_id: calendar.id, icalendar });
+  }
+
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await page.clock.setFixedTime(new Date('2027-03-15T09:00:00Z'));
+  await page.goto('/calendar?view=month&date=2027-03-15');
+
+  const weekMar8 = page.locator('.calendar-month-week[data-week-start="2027-03-08"]');
+  const weekMar15 = page.locator('.calendar-month-week[data-week-start="2027-03-15"]');
+
+  // Retreat renders as 2 continuous segments (Sat-Sun in week Mar 8, Mon-Tue in week Mar 15) with continuation edges.
+  const retreatPart1 = weekMar8.locator('.calendar-month-span-slot', { hasText: 'Retreat' });
+  const retreatPart2 = weekMar15.locator('.calendar-month-span-slot', { hasText: 'Retreat' });
+  const conferenceBar = weekMar15.locator('.calendar-month-span-slot', { hasText: 'Conference' });
+  await expect(retreatPart1).toHaveAttribute('data-continues-end', 'true');
+  await expect(retreatPart2).toHaveAttribute('data-continues-start', 'true');
+  await expect(conferenceBar).toBeVisible();
+  await expect(page.locator('.calendar-month-grid').getByRole('button', { name: 'Conference' })).toHaveCount(1);
+
+  // Spanning bar width spans across multiple day columns; Demo review on Wed Mar 17 sits cleanly below Conference.
+  const [monBox, confBox, retreat2Box, demoBox] = await Promise.all([
+    page.locator('.calendar-month-day[data-calendar-day="2027-03-15"]').boundingBox(),
+    conferenceBar.boundingBox(),
+    retreatPart2.boundingBox(),
+    page.locator('.calendar-month-day[data-calendar-day="2027-03-17"]').getByRole('button', { name: 'Demo review' }).boundingBox(),
+  ]);
+  expect(monBox).not.toBeNull();
+  expect(confBox).not.toBeNull();
+  expect(retreat2Box).not.toBeNull();
+  expect(demoBox).not.toBeNull();
+  expect(confBox!.width).toBeGreaterThan(monBox!.width * 3.5);
+  // Continuing Retreat stays in lane 0 above Conference in lane 1.
+  expect(retreat2Box!.y + retreat2Box!.height).toBeLessThanOrEqual(confBox!.y + 1);
+  // Single-day Demo review sits cleanly below Conference with zero vertical overlap.
+  expect(demoBox!.y).toBeGreaterThanOrEqual(confBox!.y + confBox!.height - 1);
+
+  // Busy Friday (5 events) shows graceful "+1 more" button; clicking opens the overflow popover with Slot 5.
+  const moreBtn = page.getByTestId('calendar-month-more-2027-03-19');
+  await expect(moreBtn).toHaveText('+1 more');
+  await moreBtn.click();
+  const overflowPopover = page.getByTestId('calendar-month-overflow-2027-03-19');
+  await expect(overflowPopover).toBeVisible();
+  await overflowPopover.getByRole('button', { name: 'Slot 5' }).click();
+  await expect(page.getByRole('dialog', { name: 'Slot 5' })).toBeVisible();
+  await page.keyboard.press('Escape');
+
+  // Verify all 3 desktop Surface styles in both Light & Dark modes render cleanly with zero horizontal overflow.
+  for (const surface of ['inset', 'hybrid', 'flat'] as const) {
+    for (const mode of ['light', 'dark'] as const) {
+      await page.evaluate(([s, m]) => {
+        document.documentElement.dataset.surface = s;
+        document.documentElement.dataset.mode = m;
+      }, [surface, mode] as const);
+      await expect(conferenceBar).toBeVisible();
+      const overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
+      expect(overflow, `Month ${surface}/${mode} overflow`).toBeLessThanOrEqual(1);
+    }
+  }
+
+  // Phone look (light & dark): no spanning overlay bars; compact marks appear and zero overflow.
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(page.locator('html')).toHaveAttribute('data-surface', 'phone');
+  for (const mode of ['light', 'dark'] as const) {
+    await page.evaluate((m) => { document.documentElement.dataset.mode = m; }, mode);
+    await expect(page.locator('.calendar-month-spans')).toHaveCount(0);
+    await expect(page.locator('.calendar-month-day[data-calendar-day="2027-03-19"] .calendar-month-more')).toHaveText('+3');
+    const overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
+    expect(overflow, `Month phone/${mode} overflow`).toBeLessThanOrEqual(1);
+  }
 });

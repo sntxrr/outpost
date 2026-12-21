@@ -30,6 +30,10 @@ import type { TaskColumnResource, TaskResource, TaskTagCountResource } from '@/s
 import { createDurableWave2StagingStore, openDurableDatabase } from '@/storage';
 import { createNodeSqliteDriver } from '@/storage/node-sqlite-adapter';
 import {
+  ToastHost,
+  resetToastStore,
+} from '@/surfaces';
+import {
   ThemeProvider,
   getPaletteTokens,
   type ResolvedColorMode,
@@ -470,6 +474,7 @@ function createStatefulWorkbenchApi(initial: {
 describe('Live tablet Workbench — Slice 1: pure helpers, synced filter prefs & Mini Calendar', () => {
   afterEach(async () => {
     await cleanup();
+    resetToastStore();
     resetCalendarNavigationBus();
     resetLinkRouter();
     jest.restoreAllMocks();
@@ -876,6 +881,7 @@ describe('Live tablet Workbench — Slice 1: pure helpers, synced filter prefs &
 describe('Live tablet Workbench — Slice 2: grouped Stages, synced filters, inline + Add task, SwipeableRow & drag (no multi-select)', () => {
   afterEach(async () => {
     await cleanup();
+    resetToastStore();
     resetCalendarNavigationBus();
     resetLinkRouter();
     jest.restoreAllMocks();
@@ -930,6 +936,7 @@ describe('Live tablet Workbench — Slice 2: grouped Stages, synced filters, inl
               now={() => new Date('2026-12-20T15:00:00Z')}
               timezone="UTC"
             />
+            <ToastHost />
           </ThemeProvider>
         </SafeAreaProvider>
       </QueryClientProvider>,
@@ -1145,6 +1152,7 @@ describe('Live tablet Workbench — Slice 2: grouped Stages, synced filters, inl
               now={() => new Date('2026-12-20T15:00:00Z')}
               timezone="UTC"
             />
+            <ToastHost />
           </ThemeProvider>
         </SafeAreaProvider>
       </QueryClientProvider>,
@@ -1182,7 +1190,7 @@ describe('Live tablet Workbench — Slice 2: grouped Stages, synced filters, inl
       );
     });
 
-    // 3. SwipeableRow right full-swipe Complete + Undo -> complete then uncomplete!
+    // 3. SwipeableRow right full-swipe Complete + Undo -> complete then uncomplete via global ToastHost!
     await simulateSwipePan('workbench-row-pan-tsk_2', {
       beginX: 120,
       updates: [{ translationX: 280, velocityX: 400 }],
@@ -1195,9 +1203,10 @@ describe('Live tablet Workbench — Slice 2: grouped Stages, synced filters, inl
           params: expect.objectContaining({ path: { id: 'tsk_2' } }),
         }),
       );
-      expect(screen.getByTestId('workbench-undo-button')).toBeTruthy();
+      expect(screen.getByTestId('toast-action')).toBeTruthy();
     });
-    await fireEvent.press(screen.getByTestId('workbench-undo-button'));
+    expect(screen.queryByTestId('workbench-undo-banner')).toBeNull();
+    await fireEvent.press(screen.getByTestId('toast-action'));
     await waitFor(() => {
       expect(api.postMock).toHaveBeenCalledWith(
         '/api/v1/tasks/{id}/uncomplete',
@@ -1207,16 +1216,19 @@ describe('Live tablet Workbench — Slice 2: grouped Stages, synced filters, inl
       );
     });
 
-    // 4. SwipeableRow left swipe reveals Snooze & Delete (no eager full-swipe delete) -> Snooze opens preset sheet!
+    // 4. SwipeableRow left swipe reveals Snooze & Delete (no eager full-swipe delete) -> Snooze opens SwipeDismissSheet!
     await simulateSwipePan('workbench-row-pan-tsk_2', {
       beginX: 300,
       updates: [{ translationX: -120, velocityX: -300 }],
       end: { translationX: -120, velocityX: -300 },
     });
+    // Left-bezel close gesture is disabled while a row swipe tray is open (conflict guard).
+    expect(getMockGesture('workbench-left-bezel-pan').config.enabled).toBe(false);
     expect(api.deleteMock).not.toHaveBeenCalled();
     await fireEvent.press(screen.getByTestId('workbench-swipe-snooze-tsk_2'));
     await waitFor(() => {
       expect(screen.getByTestId('workbench-snooze-sheet')).toBeTruthy();
+      expect(getMockGesture('workbench-snooze-pan')).toBeDefined();
     });
     await fireEvent.press(screen.getByTestId('workbench-snooze-preset-tomorrow'));
     await waitFor(() => {
@@ -1229,7 +1241,7 @@ describe('Live tablet Workbench — Slice 2: grouped Stages, synced filters, inl
       );
     });
 
-    // 5. SwipeableRow left swipe -> Delete + Undo restore!
+    // 5. SwipeableRow left swipe -> Delete + Undo restore via unified Trash toast!
     await simulateSwipePan('workbench-row-pan-tsk_2', {
       beginX: 300,
       updates: [{ translationX: -120, velocityX: -300 }],
@@ -1243,9 +1255,10 @@ describe('Live tablet Workbench — Slice 2: grouped Stages, synced filters, inl
           params: expect.objectContaining({ path: { id: 'tsk_2' } }),
         }),
       );
-      expect(screen.getByTestId('workbench-undo-button')).toBeTruthy();
+      expect(screen.getByLabelText('Moved "Beta task" to Trash')).toBeTruthy();
+      expect(screen.getByTestId('toast-action')).toBeTruthy();
     });
-    await fireEvent.press(screen.getByTestId('workbench-undo-button'));
+    await fireEvent.press(screen.getByTestId('toast-action'));
     await waitFor(() => {
       expect(api.postMock).toHaveBeenCalledWith(
         '/api/v1/tasks/{id}/restore',
@@ -1309,6 +1322,7 @@ describe('Live tablet Workbench — Slice 2: grouped Stages, synced filters, inl
               now={() => new Date('2026-12-20T15:00:00Z')}
               timezone="UTC"
             />
+            <ToastHost />
           </ThemeProvider>
         </SafeAreaProvider>
       </QueryClientProvider>,
@@ -1336,8 +1350,9 @@ describe('Live tablet Workbench — Slice 2: grouped Stages, synced filters, inl
       });
     });
 
-    // While lifted, SectionList scrolling MUST be locked (S2).
+    // While lifted, SectionList scrolling MUST be locked (S2) AND left-bezel close pan disabled.
     expect(screen.getByTestId('workbench-tasks-section-list').props.scrollEnabled).toBe(false);
+    expect(getMockGesture('workbench-left-bezel-pan').config.enabled).toBe(false);
 
     // Drag over empty Next Stage header -> highlights Next Stage header (N3).
     await act(async () => {
@@ -1417,6 +1432,7 @@ describe('Live tablet Workbench — Slice 2: grouped Stages, synced filters, inl
               now={() => new Date('2026-12-20T15:00:00Z')}
               timezone="UTC"
             />
+            <ToastHost />
           </ThemeProvider>
         </SafeAreaProvider>
       </QueryClientProvider>,
@@ -1462,9 +1478,9 @@ describe('Live tablet Workbench — Slice 2: grouped Stages, synced filters, inl
       );
     });
 
-    // Because active #tag filter ['release'] hides the newly created '#ops' task, show calm notice!
+    // Because active #tag filter ['release'] hides the newly created '#ops' task, show calm toast via ToastHost!
     await waitFor(() => {
-      expect(screen.getByTestId('workbench-undo-banner')).toBeTruthy();
+      expect(screen.getByTestId('toast-message')).toBeTruthy();
       expect(screen.getByText(/Hidden by active tag filter/)).toBeTruthy();
     });
 
@@ -1501,6 +1517,7 @@ describe('Live tablet Workbench — Slice 2: grouped Stages, synced filters, inl
               now={() => new Date('2026-12-20T15:00:00Z')}
               timezone="UTC"
             />
+            <ToastHost />
           </ThemeProvider>
         </SafeAreaProvider>
       </QueryClientProvider>
@@ -1528,11 +1545,168 @@ describe('Live tablet Workbench — Slice 2: grouped Stages, synced filters, inl
 
     queryClient.clear();
   });
+
+  it('uses removing-swipe collapse on Workbench Delete/Complete, restores row on server error, and supports offline Delete Undo via showOfflineDeleteToast', async () => {
+    const initialMetrics = mockViewport(1024, 768);
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: 0 } },
+    });
+
+    const api = createStatefulWorkbenchApi({
+      tasks: [
+        makeTask({ id: 'tsk_fail', ref: 'T-30', column_id: 'col_inbox', title: 'Keep me on error' }),
+      ],
+    });
+    api.deleteMock.mockImplementationOnce(
+      async () => errorResponse(500, 'Delete failed') as never,
+    );
+
+    await render(
+      <QueryClientProvider client={queryClient}>
+        <SafeAreaProvider initialMetrics={initialMetrics}>
+          <ThemeProvider initialPaletteId="graphite" initialMode="light">
+            <WorkbenchDrawer
+              activeRoute="email"
+              onClose={jest.fn()}
+              apiClient={api.apiClient}
+              now={() => new Date('2026-12-20T15:00:00Z')}
+              timezone="UTC"
+            />
+            <ToastHost />
+          </ThemeProvider>
+        </SafeAreaProvider>
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('workbench-task-row-tsk_fail')).toBeTruthy();
+    });
+
+    // Measure row height so removing-swipe collapse runs both exit + height collapse phases.
+    await fireEvent(screen.getByTestId('workbench-swipe-row-tsk_fail'), 'layout', {
+      nativeEvent: { layout: { width: 320, height: 56 } },
+    });
+
+    // Full-swipe left Delete fails with 500 -> returns false -> SwipeableRow restores row + shows error toast!
+    await simulateSwipePan('workbench-row-pan-tsk_fail', {
+      beginX: 300,
+      updates: [{ translationX: -280, velocityX: -500 }],
+      end: { translationX: -280, velocityX: -500 },
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText('Delete failed')).toBeTruthy();
+      expect(
+        screen.getByTestId('toast-error-icon', { includeHiddenElements: true }),
+      ).toBeTruthy();
+      expect(screen.getByTestId('workbench-task-row-tsk_fail')).toBeTruthy();
+    });
+    // Row is restored (not stuck collapsed at height 0).
+    const rowContainerStyle = StyleSheet.flatten(
+      screen.getByTestId('workbench-swipe-row-tsk_fail').props.style,
+    );
+    expect(rowContainerStyle.height).not.toBe(0);
+
+    await cleanup();
+    resetToastStore();
+    queryClient.clear();
+
+    // Offline Delete -> unified `Moved "<title>" to Trash · Offline` + inline Undo cancels pending queue item!
+    const tempDir = await mkdtemp(path.join(tmpdir(), 'outpost-wb-offline-del-'));
+    const durableStore = await openDurableDatabase({
+      dbPath: path.join(tempDir, 'durable.db'),
+      driver: createNodeSqliteDriver(),
+    });
+    const stagingStore = createDurableWave2StagingStore({ durableStore });
+    const registry = createPendingChangesRegistry();
+    registerTaskReplayRules(registry, { stagingStore, durableStore });
+    const queueEngine = createPendingChangesEngine({
+      instanceUrl: 'https://demo.outpost.test',
+      durableStore,
+      registry,
+      authSession: {
+        state: { status: 'signed_out', reason: 'initial' },
+        getAccessToken: async () => null,
+        refreshSession: async () => ({
+          status: 'transient_error',
+          error: new Error('offline'),
+        }),
+        signOut: async () => undefined,
+      },
+    });
+
+    const offlineQueryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: Infinity } },
+    });
+    const offlineTask = makeTask({
+      id: 'tsk_off_del',
+      ref: 'T-31',
+      column_id: 'col_inbox',
+      title: 'Offline removable',
+    });
+    offlineQueryClient.setQueryData(['tasks', 'stages', 'UTC'], [
+      makeStage({ id: 'col_inbox', name: 'Inbox', role: 'inbox' }),
+    ]);
+    offlineQueryClient.setQueryData(['tasks', 'list', 'all', 'UTC'], [offlineTask]);
+
+    try {
+      await render(
+        <QueryClientProvider client={offlineQueryClient}>
+          <SafeAreaProvider initialMetrics={initialMetrics}>
+            <ThemeProvider initialPaletteId="graphite" initialMode="light">
+              <WorkbenchDrawer
+                activeRoute="email"
+                onClose={jest.fn()}
+                apiClient={null}
+                queueEngine={queueEngine}
+                stagingStore={stagingStore}
+                isOffline
+                now={() => new Date('2026-12-20T15:00:00Z')}
+                timezone="UTC"
+              />
+              <ToastHost />
+            </ThemeProvider>
+          </SafeAreaProvider>
+        </QueryClientProvider>,
+      );
+
+      await waitFor(() => {
+        expect(screen.getByTestId('workbench-task-row-tsk_off_del')).toBeTruthy();
+      });
+
+      await simulateSwipePan('workbench-row-pan-tsk_off_del', {
+        beginX: 300,
+        updates: [{ translationX: -280, velocityX: -500 }],
+        end: { translationX: -280, velocityX: -500 },
+      });
+
+      await waitFor(() => {
+        expect(screen.getByLabelText('Moved "Offline removable" to Trash · Offline')).toBeTruthy();
+        expect(screen.getByTestId('toast-action')).toBeTruthy();
+      });
+      expect((await queueEngine.refreshSnapshot()).items).toHaveLength(1);
+
+      // Tap Undo -> cancels pending delete mutation and restores task cleanly!
+      await fireEvent.press(screen.getByTestId('toast-action'));
+      await waitFor(async () => {
+        expect((await queueEngine.refreshSnapshot()).items).toHaveLength(0);
+        expect(screen.getByTestId('workbench-task-row-tsk_off_del')).toBeTruthy();
+      });
+    } finally {
+      await cleanup();
+      resetToastStore();
+      offlineQueryClient.clear();
+      await queueEngine.stop();
+      await durableStore.close();
+      await rm(tempDir, { recursive: true, force: true });
+    }
+  });
 });
 
 describe('Live tablet Workbench — Slice 3: AppShell responsive rules & 3 tablet Surface styles (Light & Dark)', () => {
   afterEach(async () => {
     await cleanup();
+    resetToastStore();
     resetCalendarNavigationBus();
     resetLinkRouter();
     jest.restoreAllMocks();
@@ -1780,7 +1954,7 @@ describe('Live tablet Workbench — Slice 3: AppShell responsive rules & 3 table
     { mode: 'light' },
     { mode: 'dark' },
   ])(
-    'renders Flat Architectural tablet styling for Workbench in $mode mode',
+    'renders unpinned floating card framing (12pt margins, 10pt radius, hairline border, drop shadow) and pinned flush Flat Architectural framing in $mode mode',
     async ({ mode }) => {
       const initialMetrics = mockViewport(1024, 768);
       const queryClient = new QueryClient({
@@ -1795,12 +1969,14 @@ describe('Live tablet Workbench — Slice 3: AppShell responsive rules & 3 table
         ],
       });
 
-      await render(
+      const renderDrawer = (docked: boolean) => (
         <QueryClientProvider client={queryClient}>
           <SafeAreaProvider initialMetrics={initialMetrics}>
             <ThemeProvider initialPaletteId="graphite" initialMode={mode}>
               <WorkbenchDrawer
                 activeRoute="email"
+                docked={docked}
+                pinned={docked}
                 onClose={jest.fn()}
                 apiClient={api.apiClient}
                 now={() => new Date('2026-12-20T15:00:00Z')}
@@ -1808,14 +1984,17 @@ describe('Live tablet Workbench — Slice 3: AppShell responsive rules & 3 table
               />
             </ThemeProvider>
           </SafeAreaProvider>
-        </QueryClientProvider>,
+        </QueryClientProvider>
       );
+
+      const view = await render(renderDrawer(false));
 
       await waitFor(() => {
         expect(screen.getByTestId('workbench-task-row-tsk_s1')).toBeTruthy();
       });
 
-      const drawerStyle = StyleSheet.flatten(screen.getByTestId('workbench-drawer').props.style);
+      // Unpinned floating card: equal 12pt top/right/bottom margins, 10pt radius, hairline border, drop shadow.
+      const floatingStyle = StyleSheet.flatten(screen.getByTestId('workbench-drawer').props.style);
       const calStyle = StyleSheet.flatten(
         screen.getByTestId('workbench-micro-calendar').props.style,
       );
@@ -1823,16 +2002,31 @@ describe('Live tablet Workbench — Slice 3: AppShell responsive rules & 3 table
         screen.getByTestId('workbench-task-row-tsk_s1').props.style,
       );
 
-      expect(drawerStyle.backgroundColor).toBe(expectedTokens.bgSidebar);
-      expect(drawerStyle.borderRadius).toBe(0);
-      expect(drawerStyle.top).toBe(0);
-      expect(drawerStyle.right).toBe(0);
-      expect(drawerStyle.borderLeftWidth).toBe(1);
-      expect(drawerStyle.borderLeftColor).toBe(expectedTokens.borderStrong);
+      expect(floatingStyle.backgroundColor).toBe(expectedTokens.bgSidebar);
+      expect(floatingStyle.top).toBe(12);
+      expect(floatingStyle.right).toBe(12);
+      expect(floatingStyle.bottom).toBe(12);
+      expect(floatingStyle.borderRadius).toBe(10);
+      expect(floatingStyle.borderWidth).toBe(1);
+      expect(floatingStyle.borderColor).toBe(expectedTokens.borderHairline);
+      expect(floatingStyle.shadowOpacity).toBeGreaterThan(0);
+      expect(floatingStyle.elevation).toBeGreaterThan(0);
       expect(calStyle.backgroundColor).toBe(expectedTokens.bgSidebar);
       expect(rowStyle.backgroundColor).toBe(expectedTokens.bgCanvas);
       expect(rowStyle.borderRadius).toBe(0);
       expect(rowStyle.borderBottomWidth).toBe(1);
+
+      // Pinned docked: flush full-height Flat Architectural (0 margin, 0 radius, 1px left divider).
+      await view.rerender(renderDrawer(true));
+      const pinnedStyle = StyleSheet.flatten(screen.getByTestId('workbench-drawer').props.style);
+      expect(pinnedStyle.position).toBe('relative');
+      expect(pinnedStyle.top).toBeUndefined();
+      expect(pinnedStyle.right).toBeUndefined();
+      expect(pinnedStyle.bottom).toBeUndefined();
+      expect(pinnedStyle.marginRight).toBeUndefined();
+      expect(pinnedStyle.borderRadius).toBe(0);
+      expect(pinnedStyle.borderLeftWidth).toBe(1);
+      expect(pinnedStyle.borderLeftColor).toBe(expectedTokens.borderStrong);
 
       queryClient.clear();
     },
