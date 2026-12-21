@@ -1,3 +1,4 @@
+import { DEFAULT_MOBILE_PROTOCOL_REVISION } from '../../modules/outpost-auth-store/src/types';
 import { isUntrustedCertificateError } from '../auth/discovery';
 import type {
   InstanceReachabilityReason,
@@ -5,12 +6,20 @@ import type {
   InstanceReachabilityStatus,
 } from '../core/contracts';
 import {
+  MOBILE_PROTOCOL_HEADER,
+  MOBILE_REQUEST_PRIORITY_HEADER,
+  isAbortError,
+  normalizeInstanceUrl,
+  type HostHttpScheduler,
+} from '../core/http';
+import {
   createSystemSyncClock,
   type SyncClock,
   type SyncTimerHandle,
 } from './types';
 
 export const DEFAULT_OFFLINE_DEBOUNCE_MS = 3_000;
+export const DEFAULT_HEALTH_PROBE_TIMEOUT_MS = 5_000;
 
 export type InstanceReachabilityListener = (state: InstanceReachabilityState) => void;
 
@@ -83,6 +92,9 @@ export function classifyReachabilityFailure(
   }
 
   if (input.error !== undefined) {
+    if (isAbortError(input.error)) {
+      return null;
+    }
     if (isUntrustedCertificateError(input.error)) {
       return 'tls_error';
     }
@@ -263,5 +275,193 @@ export function createInstanceReachabilityTracker(
     getOsNetworkConnected: () => osNetworkConnected,
     reset,
     dispose,
+  };
+}
+
+export type InstanceHealthProbeOutcome = 'reachable' | 'unreachable' | 'aborted';
+
+export interface CreateInstanceHealthProbeOptions {
+  readonly instanceUrl: string;
+  readonly reachability: InstanceReachabilityTracker;
+  readonly fetchImpl?: typeof fetch;
+  /**
+   * Optional shared per-host HTTP scheduler. When provided, the health probe
+   * acquires a `critical` slot BEFORE arming `timeoutMs` so timeouts never tick
+   * while waiting in a JS queue.
+   */
+  readonly scheduler?: HostHttpScheduler;
+  readonly protocolRevision?: number;
+  readonly timeoutMs?: number;
+  readonly clock?: SyncClock;
+}
+
+export interface InstanceHealthProbe {
+  probe(options?: { readonly signal?: AbortSignal }): Promise<InstanceHealthProbeOutcome>;
+}
+
+/**
+ * Coalesced, lightweight, unauthenticated `GET /api/v1/meta` health probe
+ * dispatched at `critical` priority directly over `fetchImpl` (never through
+ * TanStack Query) so reachability verification continues even while
+ * `onlineManager` has paused queries and jumps ahead of saturated pools.
+ */
+export function createInstanceHealthProbe(
+  options: CreateInstanceHealthProbeOptions,
+): InstanceHealthProbe {
+  const baseUrl = normalizeInstanceUrl(options.instanceUrl);
+  const { reachability, scheduler } = options;
+  const fetchImpl = options.fetchImpl ?? globalThis.fetch;
+  const protocolRevision = options.protocolRevision ?? DEFAULT_MOBILE_PROTOCOL_REVISION;
+  const timeoutMs = Math.max(0, Math.floor(options.timeoutMs ?? DEFAULT_HEALTH_PROBE_TIMEOUT_MS));
+  const clock = options.clock ?? createSystemSyncClock();
+
+  let inFlight: {
+    readonly promise: Promise<InstanceHealthProbeOutcome>;
+    readonly controller: AbortController;
+    waiters: number;
+  } | null = null;
+
+  function startSharedProbe(): {
+    readonly promise: Promise<InstanceHealthProbeOutcome>;
+    readonly controller: AbortController;
+    waiters: number;
+  } {
+    const controller = new AbortController();
+    const probeUrl = `${baseUrl}/api/v1/meta`;
+
+    const executeAttempt = async (): Promise<InstanceHealthProbeOutcome> => {
+      let timedOut = false;
+      const timerHandle =
+        timeoutMs > 0 && !controller.signal.aborted
+          ? clock.setTimeout(() => {
+              timedOut = true;
+              controller.abort();
+            }, timeoutMs)
+          : null;
+
+      try {
+        const headers: Record<string, string> = {
+          Accept: 'application/json',
+          [MOBILE_PROTOCOL_HEADER]: String(protocolRevision),
+        };
+        if (!scheduler) {
+          headers[MOBILE_REQUEST_PRIORITY_HEADER] = 'critical';
+        }
+        const response = await fetchImpl(probeUrl, {
+          method: 'GET',
+          headers,
+          cache: 'no-store',
+          credentials: 'omit',
+          signal: controller.signal,
+        });
+        // Cancel the unread body immediately so Android OkHttp closes the socket cleanly.
+        void response.body?.cancel().catch(() => undefined);
+
+        const failureReason = classifyReachabilityFailure({ status: response.status });
+        if (failureReason) {
+          reachability.recordFailure(failureReason);
+          return 'unreachable';
+        }
+        reachability.recordSuccess(clock.nowIso());
+        return 'reachable';
+      } catch (error) {
+        if (!timedOut && (controller.signal.aborted || isAbortError(error))) {
+          return 'aborted';
+        }
+        const effectiveError = timedOut ? new Error('Health probe timed out') : error;
+        const reason =
+          classifyReachabilityFailure({
+            error: effectiveError,
+            osNetworkConnected: reachability.getOsNetworkConnected(),
+          }) ??
+          (reachability.getOsNetworkConnected() === false
+            ? 'network_offline'
+            : 'instance_unreachable');
+        reachability.recordFailure(reason);
+        return 'unreachable';
+      } finally {
+        if (timerHandle !== null) {
+          clock.clearTimeout(timerHandle);
+        }
+      }
+    };
+
+    const promise = (async (): Promise<InstanceHealthProbeOutcome> => {
+      try {
+        if (scheduler) {
+          return await scheduler.schedule(probeUrl, () => executeAttempt(), {
+            priority: 'critical',
+            signal: controller.signal,
+          });
+        }
+        return await executeAttempt();
+      } catch (error) {
+        if (controller.signal.aborted || isAbortError(error)) {
+          return 'aborted';
+        }
+        const reason =
+          classifyReachabilityFailure({
+            error,
+            osNetworkConnected: reachability.getOsNetworkConnected(),
+          }) ??
+          (reachability.getOsNetworkConnected() === false
+            ? 'network_offline'
+            : 'instance_unreachable');
+        reachability.recordFailure(reason);
+        return 'unreachable';
+      } finally {
+        if (inFlight?.controller === controller) {
+          inFlight = null;
+        }
+      }
+    })();
+
+    const shared = { promise, controller, waiters: 0 };
+    inFlight = shared;
+    return shared;
+  }
+
+  return {
+    probe(probeOptions?: { readonly signal?: AbortSignal }): Promise<InstanceHealthProbeOutcome> {
+      const callerSignal = probeOptions?.signal;
+      if (callerSignal?.aborted) {
+        return Promise.resolve('aborted');
+      }
+
+      const shared = inFlight ?? startSharedProbe();
+      shared.waiters += 1;
+
+      if (!callerSignal) {
+        return shared.promise.finally(() => {
+          shared.waiters = Math.max(0, shared.waiters - 1);
+        });
+      }
+
+      return new Promise<InstanceHealthProbeOutcome>((resolve) => {
+        let settled = false;
+        const onAbort = () => {
+          if (settled) {
+            return;
+          }
+          settled = true;
+          shared.waiters = Math.max(0, shared.waiters - 1);
+          if (shared.waiters === 0) {
+            shared.controller.abort();
+          }
+          resolve('aborted');
+        };
+        callerSignal.addEventListener('abort', onAbort, { once: true });
+
+        void shared.promise.then((outcome) => {
+          callerSignal.removeEventListener('abort', onAbort);
+          if (settled) {
+            return;
+          }
+          settled = true;
+          shared.waiters = Math.max(0, shared.waiters - 1);
+          resolve(outcome);
+        });
+      });
+    },
   };
 }

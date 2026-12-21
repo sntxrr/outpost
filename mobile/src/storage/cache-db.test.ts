@@ -5,13 +5,27 @@ import path from 'node:path';
 import { getQuerySeq, recordQuerySeqValue } from '@outpost/api-client';
 import { QueryClient, hashKey } from '@tanstack/react-query';
 
-import { CACHE_SCHEMA_VERSION, openCacheDatabase } from './cache-db';
+import {
+  CACHE_SCHEMA_VERSION,
+  DEFAULT_FTS_WRITE_CHUNK_SIZE,
+  openCacheDatabase,
+  serializeCacheFtsWrite,
+} from './cache-db';
 import { createNodeSqliteDriver } from './node-sqlite-adapter';
 import {
   attachQueryCachePersistence,
   hydrateQueryClientFromCache,
   persistQueryToCache,
 } from './query-persistence';
+import {
+  evictOfflineNotes,
+  getOfflineNoteText,
+  reconcileSearchIndexForSyncChanges,
+  upsertDriveSearchItems,
+  upsertMailSearchItems,
+  upsertNotesOfflineText,
+} from './search-index';
+import type { SqliteDatabase, SqliteDatabaseDriver } from './types';
 
 describe('Cache SQLite database and TanStack Query persistence (ADR-0036)', () => {
   let tempDir: string;
@@ -389,6 +403,366 @@ describe('Cache SQLite database and TanStack Query persistence (ADR-0036)', () =
 
       await persistence.dispose();
       client.clear();
+    } finally {
+      await store.close();
+    }
+  });
+
+  it('serializes burst FTS5 writes strictly one-at-a-time and lets foreground reads jump ahead between bounded chunks', async () => {
+    const baseDriver = createNodeSqliteDriver();
+    const cachePath = path.join(tempDir, 'serialized-fts-cache.db');
+
+    let activeTx = 0;
+    let peakActiveTx = 0;
+    let txCount = 0;
+    let pauseFirstTx = false;
+    let resolveFirstTxStarted!: () => void;
+    const firstTxStarted = new Promise<void>((resolve) => {
+      resolveFirstTxStarted = resolve;
+    });
+    let releaseFirstTx!: () => void;
+    const firstTxGate = new Promise<void>((resolve) => {
+      releaseFirstTx = resolve;
+    });
+
+    const instrumentedDriver: SqliteDatabaseDriver = {
+      async open(filePath: string): Promise<SqliteDatabase> {
+        const inner = await baseDriver.open(filePath);
+        return {
+          path: inner.path,
+          exec: (sql) => inner.exec(sql),
+          run: (sql, params) => inner.run(sql, params),
+          getFirst: (sql, params) => inner.getFirst(sql, params),
+          getAll: (sql, params) => inner.getAll(sql, params),
+          close: () => inner.close(),
+          async transaction(fn) {
+            txCount += 1;
+            activeTx += 1;
+            peakActiveTx = Math.max(peakActiveTx, activeTx);
+            try {
+              return await inner.transaction(async (tx) => {
+                if (pauseFirstTx) {
+                  pauseFirstTx = false;
+                  resolveFirstTxStarted();
+                  await firstTxGate;
+                }
+                return fn(tx);
+              });
+            } finally {
+              activeTx -= 1;
+            }
+          },
+        };
+      },
+      deleteFile: (filePath) => baseDriver.deleteFile(filePath),
+      fileSizeBytes: (filePath) => baseDriver.fileSizeBytes(filePath),
+    };
+
+    const { store } = await openCacheDatabase({ dbPath: cachePath, driver: instrumentedDriver });
+    try {
+      await store.setValue('ui.selected', { noteId: 'note_0' });
+      const initialTxCount = txCount;
+
+      // Prepare 60 notes (> DEFAULT_FTS_WRITE_CHUNK_SIZE=25 so chunking kicks in).
+      expect(DEFAULT_FTS_WRITE_CHUNK_SIZE).toBe(25);
+      const bulkNotes = Array.from({ length: 60 }, (_, idx) => ({
+        noteId: `note_${idx}`,
+        title: `Note ${idx}`,
+        name: `note-${idx}.md`,
+        path: `Notes/note-${idx}.md`,
+        relPath: `note-${idx}.md`,
+        parentId: 'fld_notes',
+        noteFolderId: 'fld_notes',
+        inNoteFolder: true,
+        pinned: false,
+        tags: ['sync'],
+        headings: [],
+        content: `Body for note ${idx} with searchable alpha token`,
+        etag: `"e-${idx}"`,
+        modifiedAt: `2026-12-20T00:${String(idx).padStart(2, '0')}:00.000Z`,
+      }));
+
+      const order: string[] = [];
+      pauseFirstTx = true;
+
+      // Fire a burst of concurrent FTS5 writes across Notes, Mail, Drive, and sync reconciliation.
+      const notesWrite = upsertNotesOfflineText(store, bulkNotes).then(() => {
+        order.push('notes-write-done');
+      });
+      const mailWrite = upsertMailSearchItems(store, [
+        {
+          messageId: 'msg_1',
+          threadId: 'thr_1',
+          accountId: 'acc_1',
+          folderId: 'INBOX',
+          subject: 'Catch-up burst',
+          senderName: 'Maya',
+          senderAddress: 'maya@example.test',
+          snippet: 'Hello world',
+          date: '2026-12-20T01:00:00.000Z',
+          isRead: false,
+          isStarred: false,
+          hasAttachments: false,
+        },
+      ]).then(() => {
+        order.push('mail-write-done');
+      });
+      const driveWrite = upsertDriveSearchItems(store, [
+        {
+          itemId: 'drv_1',
+          parentId: null,
+          kind: 'file',
+          name: 'report.pdf',
+          path: 'report.pdf',
+          extension: 'pdf',
+          mediaType: 'application/pdf',
+          sizeBytes: 100,
+          starred: false,
+          hidden: false,
+          tags: [],
+          modifiedAt: '2026-12-20T01:00:00.000Z',
+        },
+      ]).then(() => {
+        order.push('drive-write-done');
+      });
+      const reconcileWrite = reconcileSearchIndexForSyncChanges(store, [
+        {
+          pillar: 'mail',
+          resource_type: 'mail_message',
+          resource_id: 'msg_missing',
+          op: 'delete',
+        },
+      ]).then(() => {
+        order.push('reconcile-done');
+      });
+
+      // Wait until chunk 1 of the Notes FTS5 write holds the transaction.
+      await firstTxStarted;
+
+      // Now issue a foreground UI read while all 4 FTS5 write bursts are in flight / queued.
+      const fgRead = store.getValue<{ noteId: string }>('ui.selected').then((val) => {
+        order.push('fg-read-done');
+        return val;
+      });
+
+      // Release chunk 1 -> foreground read MUST execute BEFORE the remaining FTS5 writes finish!
+      releaseFirstTx();
+      const readVal = await fgRead;
+      expect(readVal).toEqual({ noteId: 'note_0' });
+
+      await Promise.all([notesWrite, mailWrite, driveWrite, reconcileWrite]);
+
+      // Max concurrent SQLite transactions was strictly 1 (serialized).
+      expect(peakActiveTx).toBe(1);
+      // Bulk 60-note upsert split into >= 3 chunks (25 + 25 + 10) plus mail + drive + reconcile.
+      expect(txCount - initialTxCount).toBeGreaterThanOrEqual(6);
+      // Foreground read completed BEFORE the trailing FTS5 write bursts finished.
+      expect(order.indexOf('fg-read-done')).toBeLessThan(order.indexOf('notes-write-done'));
+      expect(order.indexOf('fg-read-done')).toBeLessThan(order.indexOf('mail-write-done'));
+      expect(order.indexOf('fg-read-done')).toBeLessThan(order.indexOf('drive-write-done'));
+
+      // Verify all 60 notes were committed cleanly.
+      const lastNote = await getOfflineNoteText(store, 'note_59');
+      expect(lastNote?.title).toBe('Note 59');
+
+      // Direct serializeCacheFtsWrite helper also enforces strict FIFO serialization.
+      const seq: string[] = [];
+      let releaseA!: () => void;
+      const gateA = new Promise<void>((resolve) => {
+        releaseA = resolve;
+      });
+      const a = serializeCacheFtsWrite(store, async () => {
+        seq.push('a:start');
+        await gateA;
+        seq.push('a:end');
+      });
+      const b = serializeCacheFtsWrite(store, async () => {
+        seq.push('b:start');
+        seq.push('b:end');
+      });
+      await Promise.resolve();
+      expect(seq).toEqual(['a:start']);
+      releaseA();
+      await Promise.all([a, b]);
+      expect(seq).toEqual(['a:start', 'a:end', 'b:start', 'b:end']);
+    } finally {
+      await store.close();
+    }
+  });
+
+  it('coalesces burst QueryClient updates into a single batched saveQuerySnapshots write', async () => {
+    const driver = createNodeSqliteDriver();
+    const cachePath = path.join(tempDir, 'coalesce-cache.db');
+    const { store } = await openCacheDatabase({ dbPath: cachePath, driver });
+
+    const client = new QueryClient();
+    const persistence = attachQueryCachePersistence(client, store);
+    try {
+      const batchSpy = jest.spyOn(store, 'saveQuerySnapshots');
+
+      for (let i = 0; i < 5; i += 1) {
+        client.setQueryData(['burst', i], { idx: i }, { updatedAt: 1_766_090_000_000 + i });
+      }
+
+      await persistence.flush();
+      expect(batchSpy).toHaveBeenCalledTimes(1);
+      expect(batchSpy.mock.calls[0]?.[0]).toHaveLength(5);
+    } finally {
+      await persistence.dispose();
+      client.clear();
+      await store.close();
+    }
+  });
+
+  it('enforces rebuild() and close() as strict lifecycle barriers that later normal operations cannot overtake', async () => {
+    const baseDriver = createNodeSqliteDriver();
+    const cachePath = path.join(tempDir, 'barrier-cache.db');
+
+    let pauseFirstWrite = false;
+    let resolveFirstStarted!: () => void;
+    const firstStarted = new Promise<void>((resolve) => {
+      resolveFirstStarted = resolve;
+    });
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+
+    const driver: SqliteDatabaseDriver = {
+      async open(filePath: string): Promise<SqliteDatabase> {
+        const inner = await baseDriver.open(filePath);
+        return {
+          path: inner.path,
+          exec: (sql) => inner.exec(sql),
+          run: (sql, params) => inner.run(sql, params),
+          getFirst: (sql, params) => inner.getFirst(sql, params),
+          getAll: (sql, params) => inner.getAll(sql, params),
+          close: () => inner.close(),
+          async transaction(fn) {
+            return inner.transaction(async (tx) => {
+              if (pauseFirstWrite) {
+                pauseFirstWrite = false;
+                resolveFirstStarted();
+                await firstGate;
+              }
+              return fn(tx);
+            });
+          },
+        };
+      },
+      deleteFile: (filePath) => baseDriver.deleteFile(filePath),
+      fileSizeBytes: (filePath) => baseDriver.fileSizeBytes(filePath),
+    };
+
+    const { store } = await openCacheDatabase({ dbPath: cachePath, driver });
+    try {
+      await store.setValue('k', 'before');
+      const order: string[] = [];
+
+      pauseFirstWrite = true;
+      const inFlight = store.withTransaction(async () => {
+        order.push('in-flight');
+      });
+      await firstStarted;
+
+      // Queue rebuild(), THEN a normal write that MUST run AFTER rebuild() completes!
+      const rebuildPromise = store.rebuild().then(() => {
+        order.push('rebuild');
+      });
+      const postRebuildWrite = store.setValue('k', 'after-rebuild').then(() => {
+        order.push('post-rebuild-write');
+      });
+
+      releaseFirst();
+      await Promise.all([inFlight, rebuildPromise, postRebuildWrite]);
+
+      expect(order).toEqual(['in-flight', 'rebuild', 'post-rebuild-write']);
+      // The post-rebuild write survived on the rebuilt database instead of being wiped by rebuild().
+      expect(await store.getValue('k')).toBe('after-rebuild');
+
+      // Queue close(), THEN a normal read that MUST NOT overtake close()!
+      const closePromise = store.close();
+      const postCloseRead = store.getValue('k');
+      await closePromise;
+      await expect(postCloseRead).rejects.toThrow(/Cache database is closed/i);
+    } finally {
+      await store.close();
+    }
+  });
+
+  it('serializes evictOfflineNotes with chunked upsertNotesOfflineText so a trashed note is never resurrected by a later chunk', async () => {
+    const baseDriver = createNodeSqliteDriver();
+    const cachePath = path.join(tempDir, 'evict-order-cache.db');
+
+    let pauseFirstTx = false;
+    let resolveFirstStarted!: () => void;
+    const firstStarted = new Promise<void>((resolve) => {
+      resolveFirstStarted = resolve;
+    });
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+
+    const driver: SqliteDatabaseDriver = {
+      async open(filePath: string): Promise<SqliteDatabase> {
+        const inner = await baseDriver.open(filePath);
+        return {
+          path: inner.path,
+          exec: (sql) => inner.exec(sql),
+          run: (sql, params) => inner.run(sql, params),
+          getFirst: (sql, params) => inner.getFirst(sql, params),
+          getAll: (sql, params) => inner.getAll(sql, params),
+          close: () => inner.close(),
+          async transaction(fn) {
+            return inner.transaction(async (tx) => {
+              if (pauseFirstTx) {
+                pauseFirstTx = false;
+                resolveFirstStarted();
+                await firstGate;
+              }
+              return fn(tx);
+            });
+          },
+        };
+      },
+      deleteFile: (filePath) => baseDriver.deleteFile(filePath),
+      fileSizeBytes: (filePath) => baseDriver.fileSizeBytes(filePath),
+    };
+
+    const { store } = await openCacheDatabase({ dbPath: cachePath, driver });
+    try {
+      // 40 notes => chunk 1 writes notes 0..24, chunk 2 writes notes 25..39 (including note_35).
+      const bulkNotes = Array.from({ length: 40 }, (_, idx) => ({
+        noteId: `note_${idx}`,
+        title: `Note ${idx}`,
+        name: `note-${idx}.md`,
+        path: `Notes/note-${idx}.md`,
+        relPath: `note-${idx}.md`,
+        parentId: 'fld_notes',
+        noteFolderId: 'fld_notes',
+        inNoteFolder: true,
+        pinned: false,
+        tags: [],
+        headings: [],
+        content: `Body ${idx}`,
+        etag: `"e-${idx}"`,
+        modifiedAt: '2026-12-20T00:00:00.000Z',
+      }));
+
+      pauseFirstTx = true;
+      const bulkWrite = upsertNotesOfflineText(store, bulkNotes);
+      await firstStarted;
+
+      // User trashes note_35 (which is in chunk 2!) while chunk 1 is still in progress.
+      const evictPromise = evictOfflineNotes(store, ['note_35']);
+      releaseFirst();
+
+      await Promise.all([bulkWrite, evictPromise]);
+
+      // note_35 MUST stay evicted — chunk 2 must NOT resurrect it after evictOfflineNotes ran!
+      expect(await getOfflineNoteText(store, 'note_35')).toBeNull();
+      expect((await getOfflineNoteText(store, 'note_34'))?.title).toBe('Note 34');
     } finally {
       await store.close();
     }

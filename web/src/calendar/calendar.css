@@ -686,7 +686,8 @@
   .calendar-alarm-fields legend { @apply px-1 font-semibold; }
   .calendar-alarm-fields > button { justify-self: start; }
   .calendar-alarm-row { @apply flex flex-wrap items-end gap-2; }
-  .calendar-alarm-row input { inline-size: 8rem; max-inline-size: 100%; }
+  .calendar-alarm-amount { flex: 0 1 6.5rem; min-inline-size: 5rem; }
+  .calendar-alarm-unit { flex: 1 1 8.5rem; min-inline-size: 7rem; }
 
   .calendar-event-fields small { color: var(--text-secondary); }
   .calendar-attendees { @apply grid min-w-0 gap-1.5; }
@@ -1041,6 +1042,9 @@
     inset-block-end: calc(max(1rem, env(safe-area-inset-bottom)) * -1);
   }
   :root[data-surface="phone"] .calendar-event-fields :is(input:not([type="checkbox"], [type="radio"], [type="hidden"], .time-combobox-input), select) {
+    min-block-size: var(--phone-row-min-height);
+  }
+  :root[data-surface="phone"] .calendar-alarm-row > button {
     min-block-size: var(--phone-row-min-height);
   }
   :root[data-surface="phone"] .calendar-event-fields label.calendar-event-all-day {

@@ -49,17 +49,25 @@ export function useNotesPreferences(userID: string) {
   };
 }
 
-export function NotesViewMenu({ prefs }: { prefs: ReturnType<typeof useNotesPreferences> }) {
+export function NotesViewMenu({
+  prefs,
+  showSort = true,
+}: {
+  prefs: ReturnType<typeof useNotesPreferences>;
+  showSort?: boolean;
+}) {
   return (
     <Menu side="bottom" label="View options" trigger={
       <MenuTrigger render={<IconButton icon={SlidersHorizontal} label="View options" data-testid="notes-view-menu" />} />
     }>
-      <MenuRadioGroup value={prefs.sort} onValueChange={(value) => prefs.setSort(value as NotesSort)} aria-label="Sort notes">
-        <div aria-hidden="true" className="drive-menu-label">Sort by</div>
-        <ViewChoice disabled={prefs.disabled} value="modified">Date edited</ViewChoice>
-        <ViewChoice disabled={prefs.disabled} value="created">Date created</ViewChoice>
-        <ViewChoice disabled={prefs.disabled} value="name">Title</ViewChoice>
-      </MenuRadioGroup>
+      {showSort && (
+        <MenuRadioGroup value={prefs.sort} onValueChange={(value) => prefs.setSort(value as NotesSort)} aria-label="Sort notes">
+          <div aria-hidden="true" className="drive-menu-label">Sort by</div>
+          <ViewChoice disabled={prefs.disabled} value="modified">Date edited</ViewChoice>
+          <ViewChoice disabled={prefs.disabled} value="created">Date created</ViewChoice>
+          <ViewChoice disabled={prefs.disabled} value="name">Title</ViewChoice>
+        </MenuRadioGroup>
+      )}
       <MenuRadioGroup value={prefs.layout} onValueChange={(value) => prefs.setLayout(value as NotesLayout)} aria-label="Notes layout">
         <div aria-hidden="true" className="drive-menu-label">Layout</div>
         <ViewChoice disabled={prefs.disabled} value="compact">Compact</ViewChoice>

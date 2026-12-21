@@ -562,4 +562,93 @@ describe('runDeltaCatchUp', () => {
       temp.cleanup();
     }
   });
+
+  it('ignores non-timeout AbortError rejections and delegates catch-up timeouts to onTimeoutProbe without blindly latching offline', async () => {
+    const temp = createTempStorage();
+    const storage = await temp.open();
+    const queryClient = new QueryClient();
+    const reachability = createInstanceReachabilityTracker({ offlineDebounceMs: 0 });
+
+    try {
+      reachability.recordSuccess();
+
+      // 1. A stray AbortError when !timedOut must NOT flip reachability offline.
+      const abortResult = await runDeltaCatchUp({
+        instanceUrl: 'https://outpost.example.test',
+        cacheStore: storage.cache,
+        queryClient,
+        authSession: createAuthSession(),
+        fetchImpl: async () => {
+          const err = new Error('The operation was aborted.');
+          err.name = 'AbortError';
+          throw err;
+        },
+        reachability,
+      });
+      expect(abortResult).toEqual({ status: 'aborted' });
+      expect(reachability.getState().status).toBe('online');
+
+      // 2. When catch-up times out and onTimeoutProbe confirms the Instance is reachable,
+      //    reachability stays online instead of falsely latching offline.
+      let timeoutCallback: (() => void) | null = null;
+      const manualClock = {
+        now: () => Date.parse('2026-12-19T00:00:00.000Z'),
+        nowIso: () => '2026-12-19T00:00:00.000Z',
+        setTimeout: (cb: () => void) => {
+          timeoutCallback = cb;
+          return 1 as unknown as ReturnType<typeof setTimeout>;
+        },
+        clearTimeout: () => {
+          timeoutCallback = null;
+        },
+      };
+
+      const onTimeoutProbe = jest.fn(async () => {
+        reachability.recordSuccess();
+      });
+      let resolveFetchStarted!: () => void;
+      const fetchStarted = new Promise<void>((resolve) => {
+        resolveFetchStarted = resolve;
+      });
+
+      const catchUpPromise = runDeltaCatchUp({
+        instanceUrl: 'https://outpost.example.test',
+        cacheStore: storage.cache,
+        queryClient,
+        authSession: createAuthSession(),
+        clock: manualClock as never,
+        requestTimeoutMs: 5_000,
+        onTimeoutProbe,
+        fetchImpl: async (_input, init) => {
+          resolveFetchStarted();
+          return new Promise<Response>((_resolve, reject) => {
+            init?.signal?.addEventListener(
+              'abort',
+              () => {
+                const err = new Error('Aborted');
+                err.name = 'AbortError';
+                reject(err);
+              },
+              { once: true },
+            );
+          });
+        },
+        reachability,
+      });
+
+      await fetchStarted;
+      expect(timeoutCallback).not.toBeNull();
+      timeoutCallback!();
+
+      const timedOutResult = await catchUpPromise;
+      expect(timedOutResult.status).toBe('error');
+      expect(onTimeoutProbe).toHaveBeenCalledTimes(1);
+      expect(reachability.getState().status).toBe('online');
+    } finally {
+      queryClient.clear();
+      reachability.dispose();
+      await storage.close();
+      temp.cleanup();
+    }
+  });
 });

@@ -41,7 +41,11 @@ export {
 } from './notes-offline-list';
 export {
   CACHE_SCHEMA_VERSION,
+  DEFAULT_FTS_WRITE_CHUNK_SIZE,
   openCacheDatabase,
+  serializeCacheFtsWrite,
+  type CacheOperationOptions,
+  type CacheOperationPriority,
   type CacheStore,
   type OpenCacheDatabaseOptions,
   type OpenCacheDatabaseResult,
