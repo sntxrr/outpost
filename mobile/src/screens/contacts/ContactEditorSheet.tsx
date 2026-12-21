@@ -1116,15 +1116,13 @@ function ContactEditorSheetHost({
           {/* Collapsible More name fields */}
           <Pressable
             testID="contact-editor-more-names-toggle"
-            onPress={() =>
-              setMoreNamesOpen((prev) => {
-                const next = !prev;
-                if (next && mode === 'create') {
-                  setCreateDetentIndex(1);
-                }
-                return next;
-              })
-            }
+            onPress={() => {
+              const next = !moreNamesOpen;
+              setMoreNamesOpen(next);
+              if (next && mode === 'create') {
+                setCreateDetentIndex(1);
+              }
+            }}
             accessibilityRole="button"
             accessibilityLabel="More name fields"
             accessibilityState={{ expanded: moreNamesOpen }}
@@ -1363,15 +1361,13 @@ function ContactEditorSheetHost({
         {/* Collapsible More fields (Nickname, Job title, Anniversary, Other date, IM, Social) */}
         <Pressable
           testID="contact-editor-more-fields-toggle"
-          onPress={() =>
-            setMoreFieldsOpen((prev) => {
-              const next = !prev;
-              if (next && mode === 'create') {
-                setCreateDetentIndex(1);
-              }
-              return next;
-            })
-          }
+          onPress={() => {
+            const next = !moreFieldsOpen;
+            setMoreFieldsOpen(next);
+            if (next && mode === 'create') {
+              setCreateDetentIndex(1);
+            }
+          }}
           accessibilityRole="button"
           accessibilityLabel="More fields"
           accessibilityState={{ expanded: moreFieldsOpen }}

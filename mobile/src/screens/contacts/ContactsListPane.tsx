@@ -217,6 +217,7 @@ export interface ContactsListPaneProps {
   readonly onJumpToLetter: (letter: string, section: ContactIndexSection) => void;
   readonly onJumpToTop: () => void;
   readonly onEndReached?: () => void;
+  readonly hasMoreContacts?: boolean;
   readonly isLoading?: boolean;
   readonly isFetchingNextPage?: boolean;
   readonly refreshControl?: React.ReactElement;
@@ -275,6 +276,7 @@ export function ContactsListPane({
   onJumpToLetter,
   onJumpToTop,
   onEndReached,
+  hasMoreContacts = false,
   isLoading = false,
   isFetchingNextPage = false,
   refreshControl,
@@ -577,6 +579,17 @@ export function ContactsListPane({
         <ContactsBulkBar
           selectedContacts={selectedContacts}
           totalCount={contacts.length}
+          selectAllLabel={
+            hasMoreContacts || totalCount > contacts.length
+              ? `Select ${contacts.length} loaded`
+              : 'Select all'
+          }
+          countLabel={
+            (hasMoreContacts || totalCount > contacts.length) &&
+            selectedContacts.length === contacts.length
+              ? `${selectedContacts.length} of ${Math.max(totalCount, contacts.length)} selected`
+              : undefined
+          }
           books={books}
           groupsByBook={groupsByBook}
           busy={bulkBusy}

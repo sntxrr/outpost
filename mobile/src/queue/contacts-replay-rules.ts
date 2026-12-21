@@ -57,7 +57,7 @@ export async function enqueueContactDelete(
   }
   const ifMatch = input.ifMatch.trim();
   if (!ifMatch) {
-    throw new Error('enqueueContactDelete requires a non-empty ifMatch ETag.');
+    throw new Error('Could not queue delete offline. Sync contacts and try again.');
   }
   const displayName = input.displayName.trim() || 'Contact';
   return engine.enqueue<ContactDeletePayload>({

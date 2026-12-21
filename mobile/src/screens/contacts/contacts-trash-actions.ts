@@ -9,6 +9,7 @@ import { showOfflineDeleteToast, showToast, showTrashToast } from '@/surfaces';
 import {
   OFFLINE_CONTACTS_EDIT_MESSAGE,
   deleteContact,
+  groupContactsByBook,
   invalidateContactsQueries,
   restoreContactsTrashItem,
   runBulkDelete,
@@ -262,6 +263,8 @@ export async function executeContactsDelete(
 
   // --- Online path ----------------------------------------------------------
   options.onBusyChange?.(true);
+  const succeededTargets: ContactDeleteTarget[] = [];
+  let deleteError: unknown = null;
   try {
     if (single) {
       await deleteContact(
@@ -271,44 +274,87 @@ export async function executeContactsDelete(
         single.followingTasksAction,
         options.cacheStore,
       );
+      succeededTargets.push(single);
     } else {
-      const summaries: ContactSummary[] = targets.map((t) => ({
-        id: t.id,
-        address_book_id: t.addressBookId,
-        display_name: t.displayName,
-        first_name: '',
-        last_name: '',
-        organization: '',
-        email: '',
-        phone: '',
-        etag: t.etag,
-      }));
-      await runBulkDelete(apiClient, summaries, options.cacheStore);
+      const targetById = new Map<string, ContactDeleteTarget>();
+      const summaries: ContactSummary[] = targets.map((t) => {
+        targetById.set(t.id, t);
+        return {
+          id: t.id,
+          address_book_id: t.addressBookId,
+          display_name: t.displayName,
+          first_name: '',
+          last_name: '',
+          organization: '',
+          email: '',
+          phone: '',
+          etag: t.etag,
+        };
+      });
+      const byBook = groupContactsByBook(summaries);
+      for (const [, bookItems] of byBook.entries()) {
+        if (bookItems.length === 0) {
+          continue;
+        }
+        try {
+          await runBulkDelete(apiClient, bookItems, options.cacheStore);
+          for (const item of bookItems) {
+            const matched = targetById.get(item.id);
+            if (matched) {
+              succeededTargets.push(matched);
+            }
+          }
+        } catch (err) {
+          if (!deleteError) {
+            deleteError = err;
+          }
+        }
+      }
     }
 
-    options.onCommitted?.(ids);
+    if (succeededTargets.length > 0) {
+      const succeededIds = succeededTargets.map((t) => t.id);
+      options.onCommitted?.(succeededIds);
 
-    const toastId = `${options.toastIdPrefix}-${ids.join(',')}`;
-    if (single) {
-      showTrashToast({
-        id: toastId,
-        title: single.displayName,
-        singularLabel: 'contact',
-        detail: toastDetail,
-        onUndo: async () => {
-          await restoreWithLiveConnection(targets);
-        },
-      });
-    } else {
-      showTrashToast({
-        id: toastId,
-        count: targets.length,
-        singularLabel: 'contact',
-        onUndo: async () => {
-          await restoreWithLiveConnection(targets);
-        },
-      });
+      const remainingFailed = targets.length - succeededTargets.length;
+      const partialDetail =
+        remainingFailed > 0
+          ? `Could not delete ${remainingFailed} other ${remainingFailed === 1 ? 'contact' : 'contacts'}.`
+          : toastDetail;
+
+      const toastId = `${options.toastIdPrefix}-${succeededIds.join(',')}`;
+      if (succeededTargets.length === 1) {
+        const only = succeededTargets[0]!;
+        showTrashToast({
+          id: toastId,
+          title: only.displayName,
+          singularLabel: 'contact',
+          detail: partialDetail,
+          onUndo: async () => {
+            await restoreWithLiveConnection(succeededTargets);
+          },
+        });
+      } else {
+        showTrashToast({
+          id: toastId,
+          count: succeededTargets.length,
+          singularLabel: 'contact',
+          detail: partialDetail,
+          onUndo: async () => {
+            await restoreWithLiveConnection(succeededTargets);
+          },
+        });
+      }
     }
+
+    if (deleteError) {
+      reportError(deleteError, 'Could not move contact to Trash.');
+      if (succeededTargets.length > 0) {
+        await invalidateContactsQueries(options.queryClient);
+      }
+      return false;
+    }
+
     await invalidateContactsQueries(options.queryClient);
     return true;
   } catch (error) {

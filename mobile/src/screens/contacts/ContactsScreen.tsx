@@ -303,6 +303,46 @@ export function ContactsScreen({
     readonly id: string;
     readonly title: string;
   } | null>(null);
+  const [settlingOfflineDeleteIds, setSettlingOfflineDeleteIds] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
+
+  const releaseSettlingIds = useCallback((ids: readonly string[]) => {
+    if (ids.length === 0) {
+      return;
+    }
+    setSettlingOfflineDeleteIds((prev) => {
+      let changed = false;
+      const next = new Set(prev);
+      for (const id of ids) {
+        if (next.delete(id)) {
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, []);
+
+  const readActiveOfflineDeleteIds = useCallback(
+    (snapshot: ReturnType<PendingChangesEngine['getSnapshot']> | null): Set<string> => {
+      const ids = new Set<string>();
+      if (!snapshot) {
+        return ids;
+      }
+      for (const item of snapshot.items) {
+        if (
+          item.action === CONTACTS_PENDING_ACTIONS.CONTACT_DELETE &&
+          item.status !== 'failed' &&
+          item.status !== 'conflict' &&
+          item.entityId
+        ) {
+          ids.add(item.entityId);
+        }
+      }
+      return ids;
+    },
+    [],
+  );
 
   const subscribeQueue = useCallback(
     (listener: () => void) => (queueEngine ? queueEngine.subscribe(listener) : () => undefined),
@@ -318,35 +358,92 @@ export function ContactsScreen({
     () => null,
   );
 
+  const pendingOfflineDeleteIds = useMemo<ReadonlySet<string>>(
+    () => readActiveOfflineDeleteIds(queueSnapshot),
+    [queueSnapshot, readActiveOfflineDeleteIds],
+  );
+
   const hiddenDeleteIds = useMemo<ReadonlySet<string>>(() => {
-    if (!queueSnapshot) {
-      return new Set();
+    if (settlingOfflineDeleteIds.size === 0) {
+      return pendingOfflineDeleteIds;
     }
-    const ids = new Set<string>();
-    for (const item of queueSnapshot.items) {
-      if (item.action === CONTACTS_PENDING_ACTIONS.CONTACT_DELETE && item.entityId) {
-        ids.add(item.entityId);
-      }
+    if (pendingOfflineDeleteIds.size === 0) {
+      return settlingOfflineDeleteIds;
     }
-    return ids;
-  }, [queueSnapshot]);
+    const merged = new Set<string>(pendingOfflineDeleteIds);
+    for (const id of settlingOfflineDeleteIds) {
+      merged.add(id);
+    }
+    return merged;
+  }, [pendingOfflineDeleteIds, settlingOfflineDeleteIds]);
 
-  const prevQueuedDeleteIdsRef = useRef<ReadonlySet<string>>(hiddenDeleteIds);
+  const undoneOfflineDeleteIdsRef = useRef<Set<string>>(new Set());
 
+  // Mirror Drive's settling pattern inside the external queue subscription so:
+  // 1) A failed or conflicted queued delete reappears immediately in the list.
+  // 2) A drained delete stays hidden while `invalidateContactsQueries` refetches,
+  //    preventing deleted contacts from flashing back briefly on reconnect.
+  // 3) An Undo cancel releases immediately with zero refetch lag.
   useEffect(() => {
-    const prev = prevQueuedDeleteIdsRef.current;
-    prevQueuedDeleteIdsRef.current = hiddenDeleteIds;
-    let drainedAny = false;
-    for (const id of prev) {
-      if (!hiddenDeleteIds.has(id)) {
-        drainedAny = true;
-        break;
+    if (!queueEngine) {
+      return;
+    }
+    let prevActiveIds = readActiveOfflineDeleteIds(queueEngine.getSnapshot());
+    let prevLastDrainAt = queueEngine.getSnapshot().lastDrainAt;
+
+    return queueEngine.subscribe(() => {
+      const nextSnap = queueEngine.getSnapshot();
+      const nextActiveIds = readActiveOfflineDeleteIds(nextSnap);
+      const nextLastDrainAt = nextSnap.lastDrainAt;
+
+      const failedOrConflicted = new Set<string>();
+      for (const item of nextSnap.items) {
+        if (
+          item.action === CONTACTS_PENDING_ACTIONS.CONTACT_DELETE &&
+          (item.status === 'failed' || item.status === 'conflict') &&
+          item.entityId
+        ) {
+          failedOrConflicted.add(item.entityId);
+        }
       }
-    }
-    if (drainedAny && !getLiveConnection().isOffline) {
-      void invalidateContactsQueries(queryClient);
-    }
-  }, [getLiveConnection, hiddenDeleteIds, queryClient]);
+
+      const drainedIds: string[] = [];
+      for (const id of prevActiveIds) {
+        if (nextActiveIds.has(id)) {
+          continue;
+        }
+        if (failedOrConflicted.has(id)) {
+          continue;
+        }
+        if (undoneOfflineDeleteIdsRef.current.delete(id)) {
+          continue;
+        }
+        drainedIds.push(id);
+      }
+
+      const drainedOnServer = nextLastDrainAt !== prevLastDrainAt;
+      prevActiveIds = nextActiveIds;
+      prevLastDrainAt = nextLastDrainAt;
+
+      if (drainedIds.length === 0) {
+        return;
+      }
+      if (!drainedOnServer && getLiveConnection().isOffline) {
+        return;
+      }
+
+      setSettlingOfflineDeleteIds((prev) => {
+        const next = new Set(prev);
+        for (const id of drainedIds) {
+          next.add(id);
+        }
+        return next;
+      });
+      void invalidateContactsQueries(queryClient).finally(() => {
+        releaseSettlingIds(drainedIds);
+      });
+    });
+  }, [getLiveConnection, queryClient, queueEngine, readActiveOfflineDeleteIds, releaseSettlingIds]);
 
   const flatListRef = useRef<FlatList<ContactSummary> | null>(null);
 
@@ -1155,6 +1252,15 @@ export function ContactsScreen({
             setSelectedContactId(null);
           }
         },
+        onOfflineUndoCancelled: (restoredIds) => {
+          for (const id of restoredIds) {
+            undoneOfflineDeleteIdsRef.current.add(id);
+          }
+          releaseSettlingIds(restoredIds);
+        },
+        onServerRestored: (restoredIds) => {
+          releaseSettlingIds(restoredIds);
+        },
         onError: (err) => {
           const message = getErrorMessage(err);
           setDrawerError(message);
@@ -1162,7 +1268,14 @@ export function ContactsScreen({
         },
       });
     },
-    [cacheStore, getLiveConnection, queryClient, queueEngine, selectedContactId],
+    [
+      cacheStore,
+      getLiveConnection,
+      queryClient,
+      queueEngine,
+      releaseSettlingIds,
+      selectedContactId,
+    ],
   );
 
   const handleBulkDelete = useCallback(async () => {
@@ -1225,7 +1338,14 @@ export function ContactsScreen({
             setSelectedContactId(null);
           }
         },
+        onOfflineUndoCancelled: (restoredIds) => {
+          for (const id of restoredIds) {
+            undoneOfflineDeleteIdsRef.current.add(id);
+          }
+          releaseSettlingIds(restoredIds);
+        },
         onServerRestored: (restoredIds) => {
+          releaseSettlingIds(restoredIds);
           if (restoredIds[0]) {
             setSelectedContactId(restoredIds[0]);
           }
@@ -1237,7 +1357,14 @@ export function ContactsScreen({
         },
       });
     },
-    [cacheStore, getLiveConnection, queryClient, queueEngine, selectedContactId],
+    [
+      cacheStore,
+      getLiveConnection,
+      queryClient,
+      queueEngine,
+      releaseSettlingIds,
+      selectedContactId,
+    ],
   );
 
   const handleRequestDeleteContact = useCallback(
@@ -1433,6 +1560,7 @@ export function ContactsScreen({
         onJumpToLetter={handleJumpToLetter}
         onJumpToTop={handleJumpToTop}
         onEndReached={handleEndReached}
+        hasMoreContacts={Boolean(listQuery.hasNextPage)}
         isLoading={booksQuery.isLoading || listQuery.isLoading}
         isFetchingNextPage={listQuery.isFetchingNextPage}
         refreshControl={refreshControl}

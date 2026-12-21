@@ -4,7 +4,7 @@ import path from 'node:path';
 
 import { createOutpostClient } from '@outpost/api-client';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { fireEvent, render, screen, waitFor } from '@testing-library/react-native';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react-native';
 import * as Haptics from 'expo-haptics';
 import React from 'react';
 import { Dimensions } from 'react-native';
@@ -1751,6 +1751,354 @@ describe('ContactsScreen end-to-end directory integration', () => {
       queryClient.clear();
       resetToastStore();
       resetComposerBus();
+    }
+  });
+
+  it('re-shows contact if a queued offline delete fails/conflicts, and prevents flash-back while refetch settles after a successful drain', async () => {
+    resetToastStore();
+    const metrics = mockViewport(390, 844);
+    const dir = await mkdtemp(path.join(tmpdir(), 'outpost-contacts-settle-'));
+    const driver = createNodeSqliteDriver();
+    const durableStore = await openDurableDatabase({
+      dbPath: path.join(dir, 'durable.db'),
+      driver,
+    });
+    const registry = createPendingChangesRegistry();
+    registerContactsReplayRules(registry);
+
+    let queueResponseMode: 'conflict' | 'ok' = 'conflict';
+    const queueEngine = createPendingChangesEngine({
+      instanceUrl: 'https://outpost.example.test',
+      durableStore,
+      registry,
+      authSession: {
+        state: {
+          status: 'signed_in',
+          instanceUrl: 'https://outpost.example.test',
+          familyId: 'oaf_settle_test',
+          userId: 'usr_1',
+          protocolStatus: 'compatible',
+          capabilities: [],
+        },
+        getAccessToken: async () => 'tok',
+        refreshSession: async () => ({
+          status: 'ok',
+          accessToken: 'tok-2',
+          accessExpiresAt: '2026-12-21T00:00:00Z',
+        }),
+        signOut: async () => undefined,
+      },
+      fetchImpl: async () => {
+        if (queueResponseMode === 'conflict') {
+          return new Response(
+            JSON.stringify({ title: 'Precondition Failed', detail: 'Changed elsewhere.' }),
+            { status: 412, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return new Response(null, { status: 204 });
+      },
+    });
+
+    const books = [makeBook({ id: 'ab_personal', name: 'Personal', writable: true })];
+    let serverContacts = [
+      makeContact({ id: 'cnt_ada', address_book_id: 'ab_personal', display_name: 'Ada Lovelace', etag: '"e1"' }),
+      makeContact({ id: 'cnt_bob', address_book_id: 'ab_personal', display_name: 'Bob Smith', first_name: 'Bob', last_name: 'Smith', etag: '"e2"' }),
+    ];
+
+    let holdNextListFetch = false;
+    const listFetchGate: { release: (() => void) | null } = { release: null };
+    const heldListGate = () =>
+      new Promise<void>((resolve) => {
+        listFetchGate.release = resolve;
+      });
+
+    const fakeFetch: typeof fetch = async (input, init) => {
+      const req = input instanceof Request ? input : new Request(String(input), init);
+      const url = new URL(req.url);
+      if (url.pathname === '/api/v1/address-books') {
+        return new Response(JSON.stringify({ items: books, has_more: false, next_cursor: null }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url.pathname === '/api/v1/address-books/ab_personal/contacts') {
+        if (holdNextListFetch) {
+          holdNextListFetch = false;
+          await heldListGate();
+        }
+        return new Response(
+          JSON.stringify({ items: serverContacts, has_more: false, next_cursor: null }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.pathname === '/api/v1/address-books/ab_personal/contacts/index') {
+        return new Response(
+          JSON.stringify({ total_count: serverContacts.length, sections: [] }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.pathname === '/api/v1/address-books/ab_personal/groups') {
+        return new Response(JSON.stringify({ items: [], has_more: false, next_cursor: null }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url.pathname === '/api/v1/sync/connections' || url.pathname === '/api/v1/contacts/trash') {
+        return new Response(
+          JSON.stringify({ items: [], retention_days: 30, has_more: false, next_cursor: null }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response(JSON.stringify({ items: [] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    };
+
+    const apiClient = createOutpostClient({
+      baseUrl: 'https://outpost.example.test',
+      auth: { mode: 'bearer', getAccessToken: async () => 'tok' },
+      fetch: fakeFetch,
+    });
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: 0 } },
+    });
+
+    const view = await render(
+      <SafeAreaProvider initialMetrics={metrics}>
+        <QueryClientProvider client={queryClient}>
+          <ThemeProvider initialMode="light">
+            <ContactsScreen
+              apiClient={apiClient}
+              queueEngine={queueEngine}
+              capabilities={[]}
+              instanceUrl="https://outpost.example.test"
+            />
+          </ThemeProvider>
+        </QueryClientProvider>
+      </SafeAreaProvider>,
+    );
+
+    try {
+      await waitFor(() => {
+        expect(screen.getByTestId('contact-row-cnt_ada')).toBeTruthy();
+        expect(screen.getByTestId('contact-row-cnt_bob')).toBeTruthy();
+      });
+
+      // Go offline and delete Ada -> hidden while pending.
+      await view.rerender(
+        <SafeAreaProvider initialMetrics={metrics}>
+          <QueryClientProvider client={queryClient}>
+            <ThemeProvider initialMode="light">
+              <ContactsScreen
+                apiClient={apiClient}
+                queueEngine={queueEngine}
+                isOffline
+                capabilities={[]}
+                instanceUrl="https://outpost.example.test"
+              />
+            </ThemeProvider>
+          </QueryClientProvider>
+        </SafeAreaProvider>,
+      );
+
+      await fireEvent.press(screen.getByTestId('contacts-select-mode-toggle'));
+      await fireEvent.press(screen.getByTestId('contact-row-cnt_ada'));
+      await fireEvent.press(screen.getByTestId('contacts-bulk-bar-overflow-trigger'));
+      await fireEvent.press(screen.getByTestId('contacts-bulk-delete'));
+      await waitFor(() => {
+        expect(screen.queryByTestId('contact-row-cnt_ada')).toBeNull();
+      });
+
+      // Reconnect -> queue replays and hits 412 conflict -> Ada MUST reappear (not stay hidden forever).
+      await view.rerender(
+        <SafeAreaProvider initialMetrics={metrics}>
+          <QueryClientProvider client={queryClient}>
+            <ThemeProvider initialMode="light">
+              <ContactsScreen
+                apiClient={apiClient}
+                queueEngine={queueEngine}
+                capabilities={[]}
+                instanceUrl="https://outpost.example.test"
+              />
+            </ThemeProvider>
+          </QueryClientProvider>
+        </SafeAreaProvider>,
+      );
+
+      await act(async () => {
+        await queueEngine.start();
+        await queueEngine.flush();
+      });
+      await waitFor(() => {
+        expect(screen.getByTestId('contact-row-cnt_ada')).toBeTruthy();
+      });
+
+      // Now go offline, delete Bob, reconnect with 204 OK while list refetch is held -> Bob stays hidden (no flash-back!).
+      await act(async () => {
+        await queueEngine.stop();
+      });
+      queueResponseMode = 'ok';
+
+      await view.rerender(
+        <SafeAreaProvider initialMetrics={metrics}>
+          <QueryClientProvider client={queryClient}>
+            <ThemeProvider initialMode="light">
+              <ContactsScreen
+                apiClient={apiClient}
+                queueEngine={queueEngine}
+                isOffline
+                capabilities={[]}
+                instanceUrl="https://outpost.example.test"
+              />
+            </ThemeProvider>
+          </QueryClientProvider>
+        </SafeAreaProvider>,
+      );
+
+      await fireEvent.press(screen.getByTestId('contacts-select-mode-toggle'));
+      await fireEvent.press(screen.getByTestId('contact-row-cnt_bob'));
+      await fireEvent.press(screen.getByTestId('contacts-bulk-bar-overflow-trigger'));
+      await fireEvent.press(screen.getByTestId('contacts-bulk-delete'));
+      await waitFor(() => {
+        expect(screen.queryByTestId('contact-row-cnt_bob')).toBeNull();
+      });
+
+      // Hold the post-drain list refetch and simulate server having deleted Bob.
+      holdNextListFetch = true;
+      serverContacts = serverContacts.filter((c) => c.id !== 'cnt_bob');
+
+      await view.rerender(
+        <SafeAreaProvider initialMetrics={metrics}>
+          <QueryClientProvider client={queryClient}>
+            <ThemeProvider initialMode="light">
+              <ContactsScreen
+                apiClient={apiClient}
+                queueEngine={queueEngine}
+                capabilities={[]}
+                instanceUrl="https://outpost.example.test"
+              />
+            </ThemeProvider>
+          </QueryClientProvider>
+        </SafeAreaProvider>,
+      );
+
+      await act(async () => {
+        await queueEngine.start();
+        await queueEngine.flush();
+      });
+
+      // Queue row drained, refetch is STILL in flight -> Bob MUST stay hidden (no flash-back!).
+      expect(screen.queryByTestId('contact-row-cnt_bob')).toBeNull();
+
+      // Release refetch -> fresh server list lands and Bob remains absent.
+      await act(async () => {
+        listFetchGate.release?.();
+      });
+      await waitFor(() => {
+        expect(screen.queryByTestId('contact-row-cnt_bob')).toBeNull();
+        expect(screen.getByTestId('contact-row-cnt_ada')).toBeTruthy();
+      });
+    } finally {
+      listFetchGate.release?.();
+      await view.unmount();
+      await queueEngine.stop();
+      await durableStore.close();
+      await rm(dir, { recursive: true, force: true });
+      queryClient.clear();
+      resetToastStore();
+    }
+  });
+
+  it('labels Select all as loaded count when more contact pages exist', async () => {
+    const metrics = mockViewport(390, 844);
+    const book = makeBook({ id: 'ab_personal', name: 'Personal', writable: true });
+    const c1 = makeContact({ id: 'cnt_1', address_book_id: 'ab_personal' });
+    const c2 = makeContact({ id: 'cnt_2', address_book_id: 'ab_personal', display_name: 'Bob' });
+
+    const view = await render(
+      <SafeAreaProvider initialMetrics={metrics}>
+        <ThemeProvider initialMode="light">
+          <ContactsListPane
+            contacts={[c1, c2]}
+            books={[book]}
+            groupsByBook={{}}
+            sections={[]}
+            totalCount={200}
+            hasMoreContacts
+            sort="first"
+            onToggleSort={jest.fn()}
+            showBookColorBar={false}
+            selectedContactId={null}
+            onSelectContact={jest.fn()}
+            selectionMode
+            selectedIds={new Set(['cnt_1'])}
+            onToggleSelectionMode={jest.fn()}
+            onToggleSelectContact={jest.fn()}
+            onEnterSelectionWithContact={jest.fn()}
+            onSelectAllContacts={jest.fn()}
+            onClearSelection={jest.fn()}
+            activeLetter={null}
+            isJumped={false}
+            onJumpToLetter={jest.fn()}
+            onJumpToTop={jest.fn()}
+            syncBanner={null}
+            onOpenSyncSettings={jest.fn()}
+            bulkBusy={false}
+            onBulkCopyToBook={jest.fn()}
+            onBulkMoveToBook={jest.fn()}
+            onBulkAddToGroup={jest.fn()}
+            onBulkDelete={jest.fn()}
+          />
+        </ThemeProvider>
+      </SafeAreaProvider>,
+    );
+
+    try {
+      expect(screen.getByText('Select 2 loaded')).toBeTruthy();
+
+      await view.rerender(
+        <SafeAreaProvider initialMetrics={metrics}>
+          <ThemeProvider initialMode="light">
+            <ContactsListPane
+              contacts={[c1, c2]}
+              books={[book]}
+              groupsByBook={{}}
+              sections={[]}
+              totalCount={200}
+              hasMoreContacts
+              sort="first"
+              onToggleSort={jest.fn()}
+              showBookColorBar={false}
+              selectedContactId={null}
+              onSelectContact={jest.fn()}
+              selectionMode
+              selectedIds={new Set(['cnt_1', 'cnt_2'])}
+              onToggleSelectionMode={jest.fn()}
+              onToggleSelectContact={jest.fn()}
+              onEnterSelectionWithContact={jest.fn()}
+              onSelectAllContacts={jest.fn()}
+              onClearSelection={jest.fn()}
+              activeLetter={null}
+              isJumped={false}
+              onJumpToLetter={jest.fn()}
+              onJumpToTop={jest.fn()}
+              syncBanner={null}
+              onOpenSyncSettings={jest.fn()}
+              bulkBusy={false}
+              onBulkCopyToBook={jest.fn()}
+              onBulkMoveToBook={jest.fn()}
+              onBulkAddToGroup={jest.fn()}
+              onBulkDelete={jest.fn()}
+            />
+          </ThemeProvider>
+        </SafeAreaProvider>,
+      );
+
+      expect(screen.getByText('2 of 200 selected')).toBeTruthy();
+      expect(screen.queryByTestId('contacts-bulk-bar-select-all')).toBeNull();
+    } finally {
+      await view.unmount();
     }
   });
 });

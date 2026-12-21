@@ -312,10 +312,69 @@ describe('contacts-trash-actions & batch vCard export', () => {
       expect(ok).toBe(false);
       expect(queue.engine.getSnapshot().items).toHaveLength(0);
       expect(rolledBack).toEqual([['cnt_ok']]);
+      const errorToast = getToastStoreSnapshot().toasts[0];
+      expect(errorToast?.tone).toBe('error');
+      expect(errorToast?.message).toBe(
+        'Could not queue delete offline. Sync contacts and try again.',
+      );
       expect(showToast).toBeDefined();
     } finally {
       await queue.cleanup();
       queryClient.clear();
     }
+  });
+
+  it('provides Undo for succeeded books when a multi-book bulk delete partially fails', async () => {
+    const restorePaths: string[] = [];
+    const fakeFetch: typeof fetch = async (input, init) => {
+      const req = input instanceof Request ? input : new Request(String(input), init);
+      const url = new URL(req.url);
+      if (req.method === 'POST' && url.pathname === '/api/v1/address-books/ab_1/contacts/bulk') {
+        return json({ count: 1 }, 200);
+      }
+      if (req.method === 'POST' && url.pathname === '/api/v1/address-books/ab_2/contacts/bulk') {
+        return json({ title: 'Server Error', detail: 'Upstream book unavailable' }, 500);
+      }
+      if (req.method === 'POST' && url.pathname.endsWith('/restore')) {
+        restorePaths.push(url.pathname);
+        return json({ id: 'cnt_1', display_name: 'Ada Lovelace' }, 200);
+      }
+      return json({ title: 'Not found' }, 404);
+    };
+    const apiClient = createOutpostClient({
+      baseUrl: 'https://outpost.example.test',
+      auth: { mode: 'bearer', getAccessToken: async () => 'tok' },
+      fetch: fakeFetch,
+    });
+
+    const queryClient = new QueryClient();
+    const committed: string[][] = [];
+    const ok = await executeContactsDelete(
+      [
+        { id: 'cnt_1', addressBookId: 'ab_1', displayName: 'Ada Lovelace', etag: '"e1"' },
+        { id: 'cnt_2', addressBookId: 'ab_2', displayName: 'Alan Turing', etag: '"e2"' },
+      ],
+      {
+        getLiveConnection: () => ({ apiClient, isOffline: false }),
+        queryClient,
+        queueEngine: null,
+        toastIdPrefix: 'contacts-partial',
+        onCommitted: (ids) => committed.push([...ids]),
+      },
+    );
+
+    expect(ok).toBe(false);
+    expect(committed).toEqual([['cnt_1']]);
+
+    const toasts = getToastStoreSnapshot().toasts;
+    const undoToast = toasts.find((t) => t.action?.label === 'Undo');
+    const errorToast = toasts.find((t) => t.tone === 'error');
+    expect(undoToast?.message).toBe('Moved "Ada Lovelace" to Trash');
+    expect(undoToast?.detail).toContain('Could not delete 1 other contact');
+    expect(errorToast).toBeDefined();
+
+    await undoToast?.action?.run();
+    expect(restorePaths).toEqual(['/api/v1/contacts/trash/cnt_1/restore']);
+    queryClient.clear();
   });
 });

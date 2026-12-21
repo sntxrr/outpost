@@ -39,6 +39,10 @@ export interface ContactsBulkBarProps {
   readonly selectedContacts: readonly ContactSummary[];
   /** Total selectable contacts in the current view (shows `Select all` while `selected < total`). */
   readonly totalCount?: number;
+  /** Optional override for the `Select all` label (e.g. `"Select 100 loaded"` when paged). */
+  readonly selectAllLabel?: string;
+  /** Optional override for the count label (e.g. `"100 of 2000 selected"` when paged). */
+  readonly countLabel?: string;
   readonly books: readonly AddressBook[];
   readonly groupsByBook: Readonly<Record<string, readonly GroupSummary[]>>;
   readonly busy: boolean;
@@ -81,6 +85,8 @@ export interface ContactsBulkBarProps {
 export function ContactsBulkBar({
   selectedContacts,
   totalCount,
+  selectAllLabel,
+  countLabel,
   books,
   groupsByBook,
   busy,
@@ -454,6 +460,8 @@ export function ContactsBulkBar({
         testID={testID}
         selectedCount={guards.selectedCount}
         totalCount={totalCount}
+        countLabel={countLabel}
+        selectAllLabel={selectAllLabel}
         actions={actions}
         onClear={() => {
           setActivePicker(null);
