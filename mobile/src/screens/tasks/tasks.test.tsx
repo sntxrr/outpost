@@ -29,6 +29,7 @@ import {
   type TextFileStore,
 } from '@/storage';
 import { createNodeSqliteDriver } from '@/storage/node-sqlite-adapter';
+import { ToastHost, resetToastStore } from '@/surfaces';
 import { ThemeProvider, getPaletteTokens, type ResolvedColorMode, type SurfaceStyle } from '@/theme';
 
 import { TaskListRow } from './TaskListRow';
@@ -138,6 +139,7 @@ describe('Tasks Slice 1: domain helpers, live queries, FTS5 hydration, prefs per
   let queueEngine: PendingChangesEngine;
 
   beforeEach(async () => {
+    resetToastStore();
     resetTasksListPreferences();
     tempDir = await mkdtemp(path.join(tmpdir(), 'outpost-tasks-1121-'));
     const driver = createNodeSqliteDriver();
@@ -756,7 +758,7 @@ describe('Tasks Slice 3: TaskListRow (SwipeableRow, TagPillList, waitingSurface,
       ],
     });
 
-    await renderUi(
+    const view = await renderUi(
       <TaskListRow
         task={blockedTask}
         today="2026-12-20"
@@ -803,7 +805,7 @@ describe('Tasks Slice 3: TaskListRow (SwipeableRow, TagPillList, waitingSurface,
     await fireEvent.press(screen.getByTestId('task-swipe-snooze-tsk_row_1'));
     expect(onSnooze).toHaveBeenCalledWith(blockedTask);
 
-    // Re-open left tray and press Delete.
+    // Re-open left tray and press Delete (kind: 'removing' -> collapses row).
     await simulatePan('task-row-pan-tsk_row_1', {
       beginX: 300,
       updates: [{ translationX: -120, velocityX: -300 }],
@@ -811,6 +813,29 @@ describe('Tasks Slice 3: TaskListRow (SwipeableRow, TagPillList, waitingSurface,
     });
     await fireEvent.press(screen.getByTestId('task-swipe-delete-tsk_row_1'));
     expect(onDelete).toHaveBeenCalledWith(blockedTask);
+
+    // Updating resetKey (e.g. after Undo) restores the collapsed row so full-swipe Delete works again.
+    await view.rerender(
+      <SafeAreaProvider
+        initialMetrics={{
+          frame: { x: 0, y: 0, width: 390, height: 844 },
+          insets: { top: 0, right: 0, bottom: 0, left: 0 },
+        }}
+      >
+        <ThemeProvider initialPaletteId="graphite" initialMode="light">
+          <TaskListRow
+            task={blockedTask}
+            today="2026-12-20"
+            stageName="Inbox"
+            resetKey="tsk_row_1:1"
+            onToggleComplete={onToggleComplete}
+            onSnooze={onSnooze}
+            onDelete={onDelete}
+            trailingAccessory={<Text testID="custom-accessory">Show now</Text>}
+          />
+        </ThemeProvider>
+      </SafeAreaProvider>,
+    );
 
     // Full-swipe left past threshold triggers outer-edge Delete directly (haptic full-swipe).
     onDelete.mockClear();
@@ -901,12 +926,17 @@ describe('Tasks Slice 4: TasksArchiveView & TasksTrashView', () => {
 
     await fireEvent.press(screen.getByTestId('tasks-trash-delete-forever-tsk_tr_1'));
     expect(screen.getByTestId('tasks-trash-confirm-dialog')).toBeTruthy();
-    await fireEvent.press(screen.getByTestId('tasks-trash-confirm-accept'));
+    await fireEvent.press(screen.getByTestId('tasks-trash-confirm-cancel'));
+    expect(onPermanentDelete).not.toHaveBeenCalled();
+
+    await fireEvent.press(screen.getByTestId('tasks-trash-delete-forever-tsk_tr_1'));
+    expect(screen.getByTestId('tasks-trash-confirm-dialog')).toBeTruthy();
+    await fireEvent.press(screen.getByTestId('tasks-trash-confirm-confirm'));
     expect(onPermanentDelete).toHaveBeenCalledWith(trashedTask);
 
     await fireEvent.press(screen.getByTestId('tasks-trash-empty-button'));
     expect(screen.getByTestId('tasks-trash-confirm-dialog')).toBeTruthy();
-    await fireEvent.press(screen.getByTestId('tasks-trash-confirm-accept'));
+    await fireEvent.press(screen.getByTestId('tasks-trash-confirm-confirm'));
     expect(onEmptyTrash).toHaveBeenCalledTimes(1);
 
     await view.unmount();
@@ -1151,6 +1181,7 @@ async function renderTasksScreen(
           initialMode={options.mode ?? 'light'}
         >
           {content}
+          <ToastHost />
         </ThemeProvider>
       </QueryClientProvider>
     </SafeAreaProvider>,
@@ -1167,6 +1198,7 @@ describe('Tasks Slice 5: Full TasksScreen integration, views, swipes, offline, m
   let queueEngine: PendingChangesEngine;
 
   beforeEach(async () => {
+    resetToastStore();
     resetTasksListPreferences();
     tempDir = await mkdtemp(path.join(tmpdir(), 'outpost-tasks-screen-'));
     const driver = createNodeSqliteDriver();
@@ -1280,20 +1312,20 @@ describe('Tasks Slice 5: Full TasksScreen integration, views, swipes, offline, m
     await fireEvent.press(screen.getByTestId('tasks-header-new-button'));
     expect(onPressNewTask).toHaveBeenCalled();
 
-    // Swipe right completes task -> shows Undo toast -> tapping Undo uncompletes.
+    // Swipe right completes task -> shows global Undo toast -> tapping Undo uncompletes.
     await simulatePan('task-row-pan-tsk_1', {
       beginX: 120,
       updates: [{ translationX: 280, velocityX: 400 }],
       end: { translationX: 280, velocityX: 400 },
     });
     await waitFor(() => {
-      expect(screen.getByTestId('tasks-undo-banner')).toBeTruthy();
+      expect(screen.getByText('Completed "Draft quarterly roadmap"')).toBeTruthy();
     });
     expect(mockApi.postMock).toHaveBeenCalledWith(
       '/api/v1/tasks/{id}/complete',
       expect.anything(),
     );
-    await fireEvent.press(screen.getByTestId('tasks-undo-button'));
+    await fireEvent.press(screen.getByLabelText('Undo'));
     await waitFor(() => {
       expect(mockApi.postMock).toHaveBeenCalledWith(
         '/api/v1/tasks/{id}/uncomplete',
@@ -1328,7 +1360,7 @@ describe('Tasks Slice 5: Full TasksScreen integration, views, swipes, offline, m
       );
     });
 
-    // Swipe left -> Delete calls DELETE /api/v1/tasks/{id} -> Undo restores WITHOUT stale pre-delete If-Match!
+    // Swipe left -> Delete calls DELETE /api/v1/tasks/{id} -> unified Trash toast + Undo restores WITHOUT stale pre-delete If-Match!
     await simulatePan('task-row-pan-tsk_1', {
       beginX: 300,
       updates: [{ translationX: -120, velocityX: -300 }],
@@ -1340,9 +1372,11 @@ describe('Tasks Slice 5: Full TasksScreen integration, views, swipes, offline, m
         '/api/v1/tasks/{id}',
         expect.anything(),
       );
-      expect(screen.getByTestId('tasks-undo-banner')).toBeTruthy();
+      expect(
+        screen.getByLabelText('Moved "Draft quarterly roadmap" to Trash'),
+      ).toBeTruthy();
     });
-    await fireEvent.press(screen.getByTestId('tasks-undo-button'));
+    await fireEvent.press(screen.getByLabelText('Undo'));
     await waitFor(() => {
       expect(mockApi.postMock).toHaveBeenCalledWith(
         '/api/v1/tasks/{id}/restore',
@@ -1546,13 +1580,13 @@ describe('Tasks Slice 5: Full TasksScreen integration, views, swipes, offline, m
 
     expect(screen.getByTestId('task-list-row-tsk_off_ui')).toBeTruthy();
 
-    // Complete via checkbox while offline -> queues TASK_COMPLETE and shows Undo banner.
+    // Complete via checkbox while offline -> queues TASK_COMPLETE and shows global Undo toast.
     await fireEvent.press(screen.getByTestId('task-checkbox-tsk_off_ui'));
     await waitFor(() => {
-      expect(screen.getByTestId('tasks-undo-banner')).toBeTruthy();
+      expect(screen.getByText('Completed "Offline swipe task" · Offline')).toBeTruthy();
     });
     // Undo while offline -> queues TASK_UNCOMPLETE and restores row to Inbox.
-    await fireEvent.press(screen.getByTestId('tasks-undo-button'));
+    await fireEvent.press(screen.getByLabelText('Undo'));
     await waitFor(() => {
       expect(screen.getByTestId('task-list-row-tsk_off_ui')).toBeTruthy();
     });
@@ -1569,7 +1603,7 @@ describe('Tasks Slice 5: Full TasksScreen integration, views, swipes, offline, m
     });
     await fireEvent.press(screen.getByTestId('tasks-snooze-preset-tomorrow'));
 
-    // Swipe left -> Delete while offline -> Undo discards the queued delete and restores the row!
+    // Swipe left -> Delete while offline -> shows "Moved ... to Trash · Offline" + Undo cancels queued delete by ID and restores row!
     await simulatePan('task-row-pan-tsk_off_ui', {
       beginX: 300,
       updates: [{ translationX: -120, velocityX: -300 }],
@@ -1577,10 +1611,12 @@ describe('Tasks Slice 5: Full TasksScreen integration, views, swipes, offline, m
     });
     await fireEvent.press(screen.getByTestId('task-swipe-delete-tsk_off_ui'));
     await waitFor(() => {
-      expect(screen.getByTestId('tasks-undo-banner')).toBeTruthy();
+      expect(
+        screen.getByLabelText('Moved "Offline swipe task" to Trash · Offline'),
+      ).toBeTruthy();
       expect(screen.queryByTestId('task-list-row-tsk_off_ui')).toBeNull();
     });
-    await fireEvent.press(screen.getByTestId('tasks-undo-button'));
+    await fireEvent.press(screen.getByLabelText('Undo'));
     await waitFor(() => {
       expect(screen.getByTestId('task-list-row-tsk_off_ui')).toBeTruthy();
     });
@@ -1679,5 +1715,249 @@ describe('Tasks Slice 5: Full TasksScreen integration, views, swipes, offline, m
     expect(screen.getByTestId('custom-board-seam')).toBeTruthy();
     expect(renderBoardView).toHaveBeenCalled();
     await boardView.view.unmount();
+  });
+
+  it('#1214 AC1 & AC3: renders Stage header + button targeting that Stage in unified create sheet and avoids double insets.bottom in shell list container', async () => {
+    const stages = [
+      makeStage({ id: 'col_inbox', name: 'Inbox', role: 'inbox', position: 'a0' }),
+      makeStage({ id: 'col_doing', name: 'In Progress', role: undefined, position: 'a1' }),
+      makeStage({ id: 'col_done', name: 'Done', role: 'done', position: 'a2' }),
+    ];
+    const inboxTask = makeTask({
+      id: 'tsk_stage_1',
+      ref: 'T-71',
+      column_id: 'col_inbox',
+      title: 'Triage bug',
+    });
+    const doingTask = makeTask({
+      id: 'tsk_stage_2',
+      ref: 'T-72',
+      column_id: 'col_doing',
+      title: 'Build feature',
+    });
+    const doneTask = makeTask({
+      id: 'tsk_stage_3',
+      ref: 'T-73',
+      column_id: 'col_done',
+      title: 'Already shipped',
+      completed_at: '2026-12-19T10:00:00Z',
+    });
+
+    const postMock = jest.fn(async (route: string, opts?: { body?: Record<string, unknown> }) => {
+      if (route === '/api/v1/tasks') {
+        return okResponse(
+          makeTask({
+            id: 'tsk_new_stage',
+            ref: 'T-74',
+            title: String(opts?.body?.title ?? ''),
+            column_id: String(opts?.body?.column_id ?? 'col_inbox'),
+          }),
+        );
+      }
+      return okResponse({});
+    });
+    const getMock = jest.fn(async (route: string) => {
+      if (route === '/api/v1/tasks/columns') return okResponse({ items: stages });
+      if (route === '/api/v1/tasks/counts') return okResponse({ today_count: 0, upcoming_count: 0 });
+      if (route === '/api/v1/tasks/tags') return okResponse({ items: [] });
+      if (route === '/api/v1/me/preferences') return okResponse({ calendar_timezone: 'UTC' });
+      if (route === '/api/v1/contacts') return okResponse({ items: [], has_more: false, next_cursor: null });
+      if (route === '/api/v1/tasks') {
+        return okResponse({ items: [inboxTask, doingTask, doneTask], has_more: false, next_cursor: null });
+      }
+      return okResponse({ items: [] });
+    });
+    const apiClient = { GET: getMock, POST: postMock, DELETE: jest.fn() } as unknown as OutpostApiClient;
+
+    const { view } = await renderTasksScreen(
+      {
+        apiClient,
+        timezone: 'UTC',
+        now: () => new Date('2026-12-20T10:00:00Z'),
+      },
+      { width: 390, height: 844, withShell: true },
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('tasks-stage-section-add-col_inbox')).toBeTruthy();
+      expect(screen.getByTestId('tasks-stage-section-add-col_doing')).toBeTruthy();
+      expect(screen.getByTestId('tasks-stage-section-add-col_done')).toBeTruthy();
+    });
+
+    // Inside AppShell (BottomTabBar consumes bottom safe area), list paddingBottom does NOT double-add insets.bottom (20).
+    const shellListContentStyle = StyleSheet.flatten(
+      screen.getByTestId('tasks-list-view').props.contentContainerStyle,
+    );
+    expect(shellListContentStyle.paddingBottom).toBe(32);
+
+    // Tapping + on "In Progress" Stage header opens #1213 unified phone create sheet pre-targeted to col_doing!
+    await fireEvent.press(screen.getByTestId('tasks-stage-section-add-col_doing'));
+    await waitFor(() => {
+      expect(screen.getByTestId('tasks-create-sheet')).toBeTruthy();
+      expect(screen.getByTestId('tasks-quick-add-input')).toBeTruthy();
+    });
+
+    await fireEvent.changeText(
+      screen.getByTestId('tasks-quick-add-input'),
+      'Stage targeted task',
+    );
+    await fireEvent.press(screen.getByTestId('tasks-quick-add-submit'));
+    await waitFor(() => {
+      expect(postMock).toHaveBeenCalledWith(
+        '/api/v1/tasks',
+        expect.objectContaining({
+          body: expect.objectContaining({
+            title: 'Stage targeted task',
+            column_id: 'col_doing',
+          }),
+        }),
+      );
+    });
+
+    // Tapping + on collapsed Done header opens create sheet without expanding Done section.
+    expect(screen.queryByTestId('task-list-row-tsk_stage_3')).toBeNull();
+    await fireEvent.press(screen.getByTestId('tasks-stage-section-add-col_done'));
+    await waitFor(() => {
+      expect(screen.getByTestId('tasks-create-sheet')).toBeTruthy();
+    });
+    expect(screen.queryByTestId('task-list-row-tsk_stage_3')).toBeNull();
+
+    await view.unmount();
+
+    // Standalone (no AppShell BottomTabBar) applies insets.bottom (20) cleanly.
+    const standalone = await renderTasksScreen(
+      {
+        apiClient,
+        timezone: 'UTC',
+        now: () => new Date('2026-12-20T10:00:00Z'),
+      },
+      { width: 390, height: 844, withShell: false },
+    );
+    await waitFor(() => {
+      expect(screen.getByTestId('tasks-list-view')).toBeTruthy();
+    });
+    const standaloneListContentStyle = StyleSheet.flatten(
+      screen.getByTestId('tasks-list-view').props.contentContainerStyle,
+    );
+    expect(standaloneListContentStyle.paddingBottom).toBe(52);
+    await standalone.view.unmount();
+  });
+
+  it('#1214 AC4: offline delete Undo reads live apiClient/online state in onNeedsServerRestore after reconnect and restores failed swipe delete', async () => {
+    const task = makeTask({
+      id: 'tsk_live_restore',
+      ref: 'T-88',
+      column_id: 'col_inbox',
+      title: 'Reconnect restore task',
+      etag: '"v-live-1"',
+    });
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: Infinity } },
+    });
+    queryClient.setQueryData(TASKS_QUERY_KEYS.stages('UTC'), [
+      makeStage({ id: 'col_inbox', name: 'Inbox', role: 'inbox' }),
+      makeStage({ id: 'col_done', name: 'Done', role: 'done' }),
+    ]);
+    queryClient.setQueryData(TASKS_QUERY_KEYS.list('all', 'UTC', []), [task]);
+
+    const { view } = await renderTasksScreen(
+      {
+        apiClient: null,
+        queueEngine,
+        stagingStore,
+        isOffline: true,
+        timezone: 'UTC',
+        now: () => new Date('2026-12-20T10:00:00Z'),
+      },
+      { width: 390, height: 844, queryClient, withShell: false },
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('task-list-row-tsk_live_restore')).toBeTruthy();
+    });
+
+    // Delete offline -> queues mutation and displays "Moved ... to Trash · Offline" toast.
+    await simulatePan('task-row-pan-tsk_live_restore', {
+      beginX: 300,
+      updates: [{ translationX: -280, velocityX: -500 }],
+      end: { translationX: -280, velocityX: -500 },
+    });
+    await waitFor(() => {
+      expect(
+        screen.getByLabelText('Moved "Reconnect restore task" to Trash · Offline'),
+      ).toBeTruthy();
+      expect(screen.queryByTestId('task-list-row-tsk_live_restore')).toBeNull();
+    });
+
+    // Simulate queue already having replayed/removed the delete record before user taps Undo,
+    // AND the device having reconnected with a live apiClient!
+    const snap = await queueEngine.refreshSnapshot();
+    expect(snap.items).toHaveLength(1);
+    await queueEngine.discardItem(snap.items[0]!.id);
+
+    const liveRestorePost = jest.fn(async (route: string) => {
+      if (route === '/api/v1/tasks/{id}/restore') {
+        return okResponse(task);
+      }
+      return okResponse({});
+    });
+    const liveGetMock = jest.fn(async (route: string) => {
+      if (route === '/api/v1/tasks/columns') {
+        return okResponse({
+          items: [
+            makeStage({ id: 'col_inbox', name: 'Inbox', role: 'inbox' }),
+            makeStage({ id: 'col_done', name: 'Done', role: 'done' }),
+          ],
+        });
+      }
+      if (route === '/api/v1/tasks') {
+        return okResponse({ items: [task], has_more: false, next_cursor: null });
+      }
+      return okResponse({ items: [] });
+    });
+    const liveApiClient = {
+      GET: liveGetMock,
+      POST: liveRestorePost,
+      DELETE: jest.fn(),
+    } as unknown as OutpostApiClient;
+
+    await view.rerender(
+      <SafeAreaProvider
+        initialMetrics={{
+          frame: { x: 0, y: 0, width: 390, height: 844 },
+          insets: { top: 20, right: 0, bottom: 20, left: 0 },
+        }}
+      >
+        <QueryClientProvider client={queryClient}>
+          <ThemeProvider initialPaletteId="graphite" initialMode="light">
+            <TasksScreen
+              apiClient={liveApiClient}
+              queueEngine={queueEngine}
+              stagingStore={stagingStore}
+              isOffline={false}
+              timezone="UTC"
+              now={() => new Date('2026-12-20T10:00:00Z')}
+            />
+            <ToastHost />
+          </ThemeProvider>
+        </QueryClientProvider>
+      </SafeAreaProvider>,
+    );
+
+    // Tapping Undo on the toast created while offline MUST read live apiClient + isOffline=false
+    // in onNeedsServerRestore and call POST /api/v1/tasks/{id}/restore!
+    await fireEvent.press(screen.getByLabelText('Undo'));
+    await waitFor(() => {
+      expect(liveRestorePost).toHaveBeenCalledWith(
+        '/api/v1/tasks/{id}/restore',
+        expect.objectContaining({
+          params: expect.objectContaining({
+            path: { id: 'tsk_live_restore' },
+          }),
+        }),
+      );
+    });
+
+    await view.unmount();
   });
 });

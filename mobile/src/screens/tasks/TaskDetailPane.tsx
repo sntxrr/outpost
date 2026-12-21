@@ -82,6 +82,9 @@ import {
   HairlineDivider,
   SwipeDismissSheet,
   TaskCheckMotion,
+  showOfflineDeleteToast,
+  showToast,
+  showTrashToast,
   useSwipeDismissScrollable,
   useSwipeDismissSheet,
   shadowTokenToStyle,
@@ -125,6 +128,7 @@ import {
   executeTaskListOps,
   executeTaskMove,
   executeTaskResolveLink,
+  executeTaskRestore,
   executeTaskScalarPatch,
   executeTaskShowNow,
   executeTaskSnooze,
@@ -132,6 +136,7 @@ import {
   executeTaskUnarchive,
   executeTaskUncomplete,
   fetchTaskDetail,
+  restoreTasksIntoListCaches,
   useTaskDetailQuery,
 } from './tasks-queries';
 import {
@@ -487,6 +492,11 @@ const SubtaskDraggableRow = memo(function SubtaskDraggableRow({
   );
 });
 
+export interface TaskDeletedEventInfo {
+  readonly queuedOffline: boolean;
+  readonly mutationId?: string | null;
+}
+
 export interface TaskDetailPaneProps {
   /** Task to inspect & autosave. May be omitted when loading via `taskIdOrRef` or `initialDraft`. */
   readonly task?: TaskResource | null;
@@ -542,6 +552,10 @@ export interface TaskDetailPaneProps {
   readonly onRegisterFlush?: (flush: (() => void) | null) => void;
   /** Called after the task is deleted (so host can close/clear selection). */
   readonly onTaskDeleted?: (task: TaskResource) => void;
+  /** Optional rich delete callback carrying offline-queue metadata for host-managed Undo toasts. */
+  readonly onTaskDeletedInfo?: (task: TaskResource, info: TaskDeletedEventInfo) => void;
+  /** Suppresses the built-in Trash/Undo toast when a host (e.g. TasksScreen) emits it. */
+  readonly suppressDeleteToast?: boolean;
   /** Optional notice toast hook surfaced to parent screen. */
   readonly onNotice?: (message: string, isError?: boolean) => void;
   /** Called whenever the in-tree Markdown description editor opens or closes. */
@@ -750,6 +764,8 @@ export function TaskDetailPane({
   onTaskUpdated,
   onRegisterFlush,
   onTaskDeleted,
+  onTaskDeletedInfo,
+  suppressDeleteToast = false,
   onNotice,
   onMarkdownEditorOpenChange,
   onRegisterCloseMarkdownEditor,
@@ -995,7 +1011,14 @@ export function TaskDetailPane({
   const [customSnoozeOpen, setCustomSnoozeOpen] = useState(false);
   const [pendingDetach, setPendingDetach] = useState<PendingDetachAction | null>(null);
   const [newSubtaskTitle, setNewSubtaskTitle] = useState('');
-  const [creatingSubtask, setCreatingSubtask] = useState(false);
+  const subtaskCreateChainRef = useRef<Promise<void>>(Promise.resolve());
+  const subtaskMountedRef = useRef(true);
+  useEffect(() => {
+    subtaskMountedRef.current = true;
+    return () => {
+      subtaskMountedRef.current = false;
+    };
+  }, []);
   const [liftedSubtaskId, setLiftedSubtaskId] = useState<string | null>(null);
   const [subtaskDropTarget, setSubtaskDropTarget] =
     useState<SubtaskDropTarget | null>(null);
@@ -1007,12 +1030,12 @@ export function TaskDetailPane({
       : '7',
   );
   const [busyFlag, setBusyFlag] = useState(false);
-  const [inlineNotice, setInlineNotice] = useState<{
-    readonly message: string;
-    readonly isError?: boolean;
-  } | null>(null);
 
   const activeTaskId = activeTask?.id ?? '';
+  const activeTaskIdRef = useRef(activeTaskId);
+  useEffect(() => {
+    activeTaskIdRef.current = activeTaskId;
+  }, [activeTaskId]);
 
   // Sync local form state when switching tasks (render-time sync, zero effect cascades).
   // When transitioning from `__draft__` -> newly created task, preserve any user-typed title
@@ -1036,7 +1059,6 @@ export function TaskDetailPane({
           : '7',
       );
       setNewSubtaskTitle('');
-      setInlineNotice(null);
       setActiveConflict(null);
       setConflictModalVisible(false);
     }
@@ -1101,8 +1123,14 @@ export function TaskDetailPane({
 
   const reportNotice = useCallback(
     (message: string, isError = false) => {
-      setInlineNotice({ message, isError });
-      onNotice?.(message, isError);
+      if (onNotice) {
+        onNotice(message, isError);
+        return;
+      }
+      showToast({
+        message,
+        tone: isError ? 'error' : 'neutral',
+      });
     },
     [onNotice],
   );
@@ -2460,43 +2488,53 @@ export function TaskDetailPane({
     [activeTask, apiClient, flushTitleSave, isOffline, onOpenLink, queryClient, reportNotice],
   );
 
-  const handleAddSubtask = useCallback(async () => {
+  const handleAddSubtask = useCallback(() => {
     if (!activeTask || activeTask.parent_id || activeTask.id === '__draft__') return;
     const trimmed = newSubtaskTitle.trim();
-    if (!trimmed || creatingSubtask) return;
-    setCreatingSubtask(true);
-    try {
+    if (!trimmed) return;
+    const parentTask = activeTask;
+    const parentTaskId = parentTask.id;
+    // Clear immediately so the always-editable input stays focused and ready for the next subtask.
+    setNewSubtaskTitle('');
+    const createdAtIso = (explicitNow ? explicitNow() : new Date()).toISOString();
+    subtaskCreateChainRef.current = subtaskCreateChainRef.current.then(async () => {
       const res = await executeTaskCreate({
         apiClient,
         queueEngine,
         stagingStore,
         isOffline,
         title: trimmed,
-        parentId: activeTask.id,
+        parentId: parentTaskId,
         timezone,
-        nowIso: (explicitNow ? explicitNow() : new Date()).toISOString(),
+        nowIso: createdAtIso,
         queryClient,
       });
+      if (!subtaskMountedRef.current) {
+        return;
+      }
       if ((res.status === 'sent' || res.status === 'queued') && res.data) {
-        setNewSubtaskTitle('');
+        if (activeTaskIdRef.current !== parentTaskId) {
+          return;
+        }
+        const createdSubtask = res.data;
         setLocalTaskOverride((prev) => {
-          const base = prev ?? activeTask;
+          const base = prev && prev.id === parentTaskId ? prev : parentTask;
           const existing = base.subtasks ?? [];
-          if (existing.some((s) => s.id === res.data!.id)) {
+          if (existing.some((s) => s.id === createdSubtask.id)) {
             return base;
           }
-          return { ...base, subtasks: [...existing, res.data!] };
+          return { ...base, subtasks: [...existing, createdSubtask] };
         });
       } else if (res.status === 'error') {
         reportNotice(res.message, true);
+        if (activeTaskIdRef.current === parentTaskId) {
+          setNewSubtaskTitle((prev) => (prev === '' ? trimmed : prev));
+        }
       }
-    } finally {
-      setCreatingSubtask(false);
-    }
+    });
   }, [
     activeTask,
     apiClient,
-    creatingSubtask,
     explicitNow,
     isOffline,
     newSubtaskTitle,
@@ -2769,6 +2807,7 @@ export function TaskDetailPane({
       onClose?.();
       return;
     }
+    const target = activeTask;
     setBusyFlag(true);
     try {
       const res = await executeTaskDelete({
@@ -2776,11 +2815,74 @@ export function TaskDetailPane({
         queueEngine,
         stagingStore,
         isOffline,
-        task: activeTask,
+        task: target,
         queryClient,
       });
       if (res.status === 'sent' || res.status === 'queued') {
-        onTaskDeleted?.(activeTask);
+        const deleteInfo: TaskDeletedEventInfo = {
+          queuedOffline: res.status === 'queued',
+          mutationId: res.status === 'queued' ? (res.record?.id ?? null) : null,
+        };
+        if (!suppressDeleteToast) {
+          const runServerRestore = async () => {
+            const liveClient = coreRuntime?.apiClient ?? apiClient;
+            const liveOffline =
+              coreRuntime !== null
+                ? coreRuntime.reachability.status === 'offline'
+                : isOffline;
+            const restoreRes = await executeTaskRestore({
+              apiClient: liveClient,
+              isOffline: liveOffline,
+              task: target,
+              skipIfMatch: true,
+              queryClient,
+            });
+            if (restoreRes.status === 'error' || restoreRes.status === 'offline_blocked') {
+              showToast({ message: restoreRes.message, tone: 'error' });
+            }
+          };
+          if (deleteInfo.queuedOffline && deleteInfo.mutationId && queueEngine) {
+            showOfflineDeleteToast({
+              id: `task-delete-${target.id}`,
+              title: target.title,
+              singularLabel: 'task',
+              queueEngine,
+              mutationIds: deleteInfo.mutationId,
+              onCancelled: () => {
+                restoreTasksIntoListCaches(queryClient, [target]);
+              },
+              onNeedsServerRestore: runServerRestore,
+              onUndoError: (err) => {
+                showToast({
+                  message: err instanceof Error ? err.message : 'Could not undo delete.',
+                  tone: 'error',
+                });
+              },
+            });
+          } else if (deleteInfo.queuedOffline) {
+            showTrashToast({
+              id: `task-delete-${target.id}`,
+              title: target.title,
+              singularLabel: 'task',
+              offline: true,
+            });
+          } else {
+            showTrashToast({
+              id: `task-delete-${target.id}`,
+              title: target.title,
+              singularLabel: 'task',
+              onUndo: runServerRestore,
+              onUndoError: (err) => {
+                showToast({
+                  message: err instanceof Error ? err.message : 'Could not restore task.',
+                  tone: 'error',
+                });
+              },
+            });
+          }
+        }
+        onTaskDeleted?.(target);
+        onTaskDeletedInfo?.(target, deleteInfo);
         if (navStack.length > 0) {
           setNavStack((prev) => prev.slice(0, -1));
         } else {
@@ -2795,14 +2897,17 @@ export function TaskDetailPane({
   }, [
     activeTask,
     apiClient,
+    coreRuntime,
     isOffline,
     navStack.length,
     onClose,
     onTaskDeleted,
+    onTaskDeletedInfo,
     queryClient,
     queueEngine,
     reportNotice,
     stagingStore,
+    suppressDeleteToast,
   ]);
 
   // Same-sheet navigation helpers
@@ -3466,21 +3571,6 @@ export function TaskDetailPane({
                 Compare
               </Text>
             </Pressable>
-          ) : null}
-
-          {inlineNotice ? (
-            <Text
-              testID="task-detail-inline-notice"
-              style={[
-                typography.caption,
-                {
-                  color: inlineNotice.isError ? colors.statusErr : colors.textSecondary,
-                  paddingVertical: 4,
-                },
-              ]}
-            >
-              {inlineNotice.message}
-            </Text>
           ) : null}
 
           {/* 1. Checkbox + Editable Title */}
@@ -4347,11 +4437,12 @@ export function TaskDetailPane({
                       testID="task-detail-add-subtask-input"
                       value={newSubtaskTitle}
                       onChangeText={setNewSubtaskTitle}
-                      onSubmitEditing={() => void handleAddSubtask()}
+                      onSubmitEditing={handleAddSubtask}
                       placeholder="Add subtask"
                       placeholderTextColor={colors.textMuted}
                       returnKeyType="done"
-                      editable={!creatingSubtask}
+                      submitBehavior="submit"
+                      editable={true}
                       accessibilityLabel="Add subtask"
                       style={[
                         typography.secondary,
@@ -4362,8 +4453,7 @@ export function TaskDetailPane({
                     {newSubtaskTitle.trim().length > 0 ? (
                       <Pressable
                         testID="task-detail-add-subtask-submit"
-                        disabled={creatingSubtask}
-                        onPress={() => void handleAddSubtask()}
+                        onPress={handleAddSubtask}
                         accessibilityRole="button"
                         accessibilityLabel="Create subtask"
                         style={[

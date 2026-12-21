@@ -9,8 +9,8 @@ import {
   Columns3,
   List,
   MoreHorizontal,
+  Plus,
   Sun,
-  Undo2,
   X,
 } from 'lucide-react-native';
 import React, { useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
@@ -38,7 +38,7 @@ import {
   useOptionalMobileRuntime,
   usePullToRefresh,
 } from '@/core';
-import { useResponsiveLayout } from '@/layout';
+import { useBottomChromeInset, useResponsiveLayout } from '@/layout';
 import {
   AppDrawer,
   AppDrawerTitleTrigger,
@@ -54,12 +54,15 @@ import {
   type ShellHeaderSlotConfig,
   type WorkspaceLinkTarget,
 } from '@/navigation';
-import type { PendingChangesEngine } from '@/queue';
+import type { PendingChangesEngine, TaskWaitingOnInputPayload } from '@/queue';
 import type { CacheStore, DurableWave2StagingStore } from '@/storage';
 import {
   SwipeDismissSheet,
   confirmDiscardChanges,
   shadowTokenToStyle,
+  showOfflineDeleteToast,
+  showToast,
+  showTrashToast,
   type SwipeSide,
 } from '@/surfaces';
 import { normalizeTag } from '@/tags';
@@ -68,7 +71,7 @@ import {
   useTheme,
 } from '@/theme';
 
-import { TaskDetailPane } from './TaskDetailPane';
+import { TaskDetailPane, type TaskDeletedEventInfo } from './TaskDetailPane';
 import {
   TaskListRow,
   type TaskDragEventPoint,
@@ -92,6 +95,7 @@ import {
   executeStageReorder,
   executeTaskComplete,
   executeTaskDelete,
+  executeTaskListOps,
   executeTaskMove,
   executeTaskPermanentDelete,
   executeTaskRestore,
@@ -99,7 +103,7 @@ import {
   executeTaskSnooze,
   executeTaskUnarchive,
   executeTaskUncomplete,
-  executeUndoOfflineTaskDelete,
+  restoreTasksIntoListCaches,
   useLocalToday,
   usePagedTasksQuery,
   useQuickAddContactsQuery,
@@ -126,6 +130,7 @@ import {
   type TaskPriority,
   type TaskReminderDefaults,
   type TaskResource,
+  type TaskWaitingOnResource,
   type TasksNavView,
   type TasksViewMode,
   type TimedReminderPreset,
@@ -187,28 +192,6 @@ export interface TasksScreenProps {
   readonly renderBottomOverlay?: () => React.ReactNode;
 }
 
-type BannerState =
-  | {
-      readonly kind: 'complete_undo';
-      readonly task: TaskResource;
-      readonly restoreSubtaskIds?: readonly string[];
-      readonly expectedCompletionCount?: number;
-      readonly queued: boolean;
-    }
-  | {
-      readonly kind: 'delete_undo';
-      readonly task: TaskResource;
-      readonly queued: boolean;
-      readonly queuedRecordId?: string;
-    }
-  | {
-      readonly kind: 'notice';
-      readonly message: string;
-      readonly isError?: boolean;
-    };
-
-const BANNER_AUTO_DISMISS_MS = 6000;
-
 const VIEW_TITLES: Readonly<Record<TasksNavView, string>> = {
   all: 'All Tasks',
   today: 'Today',
@@ -219,6 +202,16 @@ const VIEW_TITLES: Readonly<Record<TasksNavView, string>> = {
 
 const LIST_DRAG_DEFAULT_ROW_HEIGHT = 72;
 const LIST_DRAG_DEFAULT_HEADER_HEIGHT = 38;
+
+function BoardViewExtensionSlot({
+  renderBoardView,
+  context,
+}: {
+  readonly renderBoardView: (ctx: TasksBoardRenderContext) => React.ReactNode;
+  readonly context: TasksBoardRenderContext;
+}) {
+  return <>{renderBoardView(context)}</>;
+}
 
 function TasksScreenInner({
   apiClient: explicitApiClient,
@@ -241,6 +234,7 @@ function TasksScreenInner({
 }: TasksScreenProps) {
   const layout = useResponsiveLayout();
   const insets = useSafeAreaInsets();
+  const bottomChromeInset = useBottomChromeInset();
   const { theme, effectiveSurface } = useTheme();
   const { colors, radii, shadows, spacing, typography } = theme;
   const queryClient = useQueryClient();
@@ -302,11 +296,49 @@ function TasksScreenInner({
   } | null>(null);
   const [snoozeTarget, setSnoozeTarget] = useState<TaskResource | null>(null);
   const [customSnoozePickerOpen, setCustomSnoozePickerOpen] = useState(false);
-  const [banner, setBanner] = useState<BannerState | null>(null);
   const [pendingTaskIds, setPendingTaskIds] = useState<ReadonlySet<string>>(
     () => new Set(),
   );
+  const [rowResetVersions, setRowResetVersions] = useState<Readonly<Record<string, number>>>(
+    () => ({}),
+  );
   const [emptyTrashBusy, setEmptyTrashBusy] = useState(false);
+
+  const liveRuntimeRef = useRef({
+    apiClient,
+    queueEngine,
+    stagingStore,
+    isOffline,
+  });
+  useEffect(() => {
+    liveRuntimeRef.current = {
+      apiClient,
+      queueEngine,
+      stagingStore,
+      isOffline,
+    };
+  }, [apiClient, isOffline, queueEngine, stagingStore]);
+
+  const bumpRowResetVersion = useCallback((taskIds: string | readonly string[]) => {
+    const list = typeof taskIds === 'string' ? [taskIds] : taskIds;
+    if (list.length === 0) {
+      return;
+    }
+    setRowResetVersions((prev) => {
+      const next = { ...prev };
+      for (const id of list) {
+        next[id] = (next[id] ?? 0) + 1;
+      }
+      return next;
+    });
+  }, []);
+
+  const emitNotice = useCallback((message: string, isError = false) => {
+    showToast({
+      message,
+      tone: isError ? 'error' : 'neutral',
+    });
+  }, []);
 
   // #1123 Part 2 state: multi-select, bulk ops, Stage management, Quick-Add, List drag
   const [selectedTaskIds, setSelectedTaskIds] = useState<ReadonlySet<string>>(
@@ -370,22 +402,6 @@ function TasksScreenInner({
     },
     [],
   );
-
-  // Auto-dismiss transient feedback/undo banners cleanly with unref() so timers never leak.
-  useEffect(() => {
-    if (!banner) {
-      return;
-    }
-    const timer = setTimeout(() => {
-      setBanner((current) => (current === banner ? null : current));
-    }, BANNER_AUTO_DISMISS_MS);
-    if (typeof timer === 'object' && timer !== null && 'unref' in timer) {
-      (timer as { unref?: () => void }).unref?.();
-    }
-    return () => {
-      clearTimeout(timer);
-    };
-  }, [banner]);
 
   const { prefs: listPrefs, setPrefs: setListPrefs } = useTasksListPreferences({
     store: preferencesStore,
@@ -458,7 +474,8 @@ function TasksScreenInner({
       (quickAddState.visible ||
         createSheetState !== null ||
         activeDetailTaskId !== null ||
-        expandedQuickAddDraft !== null),
+        expandedQuickAddDraft !== null ||
+        selectedTaskIds.size === 1),
   );
   const quickAddContacts = useMemo<readonly QuickAddContactCandidate[]>(
     () => quickAddContactsQuery.data ?? EMPTY_QUICK_ADD_CONTACTS,
@@ -580,11 +597,122 @@ function TasksScreenInner({
   /* Mutations                                                                */
   /* ------------------------------------------------------------------------ */
 
+  const emitCompleteUndoToast = useCallback(
+    (input: {
+      readonly task: TaskResource;
+      readonly restoreSubtaskIds?: readonly string[];
+      readonly expectedCompletionCount?: number;
+      readonly queued: boolean;
+    }) => {
+      const { task, restoreSubtaskIds, expectedCompletionCount, queued } = input;
+      showToast({
+        id: `task-complete-${task.id}`,
+        message: queued
+          ? `Completed "${task.title}" · Offline`
+          : `Completed "${task.title}"`,
+        action: {
+          label: 'Undo',
+          undo: true,
+          run: async () => {
+            await runWithTaskPending(task.id, async () => {
+              const live = liveRuntimeRef.current;
+              const res = await executeTaskUncomplete({
+                apiClient: live.apiClient,
+                queueEngine: live.queueEngine,
+                stagingStore: live.stagingStore,
+                isOffline: live.isOffline,
+                task,
+                restoreSubtaskIds,
+                expectedCompletionCount,
+                timezone,
+                queryClient,
+              });
+              if (res.status === 'error' || res.status === 'offline_blocked') {
+                emitNotice(res.message, true);
+              } else {
+                bumpRowResetVersion(task.id);
+              }
+            });
+          },
+        },
+      });
+    },
+    [bumpRowResetVersion, emitNotice, queryClient, runWithTaskPending, timezone],
+  );
+
+  const emitTaskDeleteToast = useCallback(
+    (task: TaskResource, info: TaskDeletedEventInfo) => {
+      const restoreOnServer = async () => {
+        await runWithTaskPending(task.id, async () => {
+          const live = liveRuntimeRef.current;
+          const res = await executeTaskRestore({
+            apiClient: live.apiClient,
+            isOffline: live.isOffline,
+            task,
+            skipIfMatch: true,
+            queryClient,
+          });
+          if (res.status === 'error' || res.status === 'offline_blocked') {
+            emitNotice(res.message, true);
+          } else {
+            bumpRowResetVersion(task.id);
+          }
+        });
+      };
+
+      if (info.queuedOffline) {
+        const activeQueue = liveRuntimeRef.current.queueEngine;
+        if (info.mutationId && activeQueue) {
+          showOfflineDeleteToast({
+            id: `task-delete-${task.id}`,
+            title: task.title,
+            singularLabel: 'task',
+            queueEngine: activeQueue,
+            mutationIds: info.mutationId,
+            onCancelled: () => {
+              restoreTasksIntoListCaches(queryClient, [task]);
+              bumpRowResetVersion(task.id);
+            },
+            onNeedsServerRestore: restoreOnServer,
+            onUndoError: (err) => {
+              emitNotice(
+                err instanceof Error ? err.message : 'Could not undo delete.',
+                true,
+              );
+            },
+          });
+          return;
+        }
+        showTrashToast({
+          id: `task-delete-${task.id}`,
+          title: task.title,
+          singularLabel: 'task',
+          offline: true,
+        });
+        return;
+      }
+
+      showTrashToast({
+        id: `task-delete-${task.id}`,
+        title: task.title,
+        singularLabel: 'task',
+        onUndo: restoreOnServer,
+        onUndoError: (err) => {
+          emitNotice(
+            err instanceof Error ? err.message : 'Could not restore task.',
+            true,
+          );
+        },
+      });
+    },
+    [bumpRowResetVersion, emitNotice, queryClient, runWithTaskPending],
+  );
+
   const handleToggleComplete = useCallback(
-    async (task: TaskResource) => {
+    async (task: TaskResource): Promise<boolean> => {
       setOpenSwipeRow(null);
       const currentlyDone = isTaskEffectivelyDone(task, today);
-      await runWithTaskPending(task.id, async () => {
+      return runWithTaskPending(task.id, async () => {
         if (currentlyDone) {
           const res = await executeTaskUncomplete({
             apiClient,
@@ -595,44 +723,46 @@ function TasksScreenInner({
             timezone,
             queryClient,
           });
-          if (res.status === 'error') {
-            setBanner({ kind: 'notice', message: res.message, isError: true });
-          } else {
-            setBanner(null);
+          if (res.status === 'error' || res.status === 'offline_blocked') {
+            emitNotice(res.message, true);
+            return false;
           }
-        } else {
-          const res = await executeTaskComplete({
-            apiClient,
-            queueEngine,
-            stagingStore,
-            isOffline,
-            task,
-            timezone,
-            nowIso: (explicitNow ? explicitNow() : new Date()).toISOString(),
-            queryClient,
-          });
-          if (res.status === 'sent') {
-            setBanner({
-              kind: 'complete_undo',
-              task: res.data ?? task,
-              restoreSubtaskIds: res.data?.cascaded_subtask_ids ?? undefined,
-              queued: false,
-            });
-          } else if (res.status === 'queued') {
-            setBanner({
-              kind: 'complete_undo',
-              task,
-              expectedCompletionCount: (task.completion_count ?? 0) + 1,
-              queued: true,
-            });
-          } else if (res.status === 'error') {
-            setBanner({ kind: 'notice', message: res.message, isError: true });
-          }
+          return true;
         }
+        const res = await executeTaskComplete({
+          apiClient,
+          queueEngine,
+          stagingStore,
+          isOffline,
+          task,
+          timezone,
+          nowIso: (explicitNow ? explicitNow() : new Date()).toISOString(),
+          queryClient,
+        });
+        if (res.status === 'sent') {
+          emitCompleteUndoToast({
+            task: res.data ?? task,
+            restoreSubtaskIds: res.data?.cascaded_subtask_ids ?? undefined,
+            queued: false,
+          });
+          return true;
+        }
+        if (res.status === 'queued') {
+          emitCompleteUndoToast({
+            task,
+            expectedCompletionCount: (task.completion_count ?? 0) + 1,
+            queued: true,
+          });
+          return true;
+        }
+        emitNotice(res.message, true);
+        return false;
       });
     },
     [
       apiClient,
+      emitCompleteUndoToast,
+      emitNotice,
       explicitNow,
       isOffline,
       queryClient,
@@ -643,73 +773,6 @@ function TasksScreenInner({
       today,
     ],
   );
-
-  const handleUndoBanner = useCallback(async () => {
-    if (!banner) {
-      return;
-    }
-    if (banner.kind === 'complete_undo') {
-      const target = banner.task;
-      const restoreSubtaskIds = banner.restoreSubtaskIds;
-      const expectedCompletionCount = banner.expectedCompletionCount;
-      setBanner(null);
-      await runWithTaskPending(target.id, async () => {
-        const res = await executeTaskUncomplete({
-          apiClient,
-          queueEngine,
-          stagingStore,
-          isOffline,
-          task: target,
-          restoreSubtaskIds,
-          expectedCompletionCount,
-          timezone,
-          queryClient,
-        });
-        if (res.status === 'error') {
-          setBanner({ kind: 'notice', message: res.message, isError: true });
-        }
-      });
-      return;
-    }
-    if (banner.kind === 'delete_undo') {
-      const target = banner.task;
-      const queuedRecordId = banner.queuedRecordId;
-      setBanner(null);
-      await runWithTaskPending(target.id, async () => {
-        if (banner.queued && queuedRecordId) {
-          const res = await executeUndoOfflineTaskDelete({
-            queueEngine,
-            recordId: queuedRecordId,
-            task: target,
-            queryClient,
-          });
-          if (res.status === 'error') {
-            setBanner({ kind: 'notice', message: res.message, isError: true });
-          }
-          return;
-        }
-        const res = await executeTaskRestore({
-          apiClient,
-          isOffline,
-          task: target,
-          skipIfMatch: true,
-          queryClient,
-        });
-        if (res.status === 'error' || res.status === 'offline_blocked') {
-          setBanner({ kind: 'notice', message: res.message, isError: true });
-        }
-      });
-    }
-  }, [
-    apiClient,
-    banner,
-    isOffline,
-    queryClient,
-    queueEngine,
-    runWithTaskPending,
-    stagingStore,
-    timezone,
-  ]);
 
   const handleOpenSnooze = useCallback((task: TaskResource) => {
     setOpenSwipeRow(null);
@@ -737,19 +800,17 @@ function TasksScreenInner({
           queryClient,
         });
         if (res.status === 'sent') {
-          setBanner({ kind: 'notice', message: `Snoozed · ${target.title}` });
+          emitNotice(`Snoozed · ${target.title}`);
         } else if (res.status === 'queued') {
-          setBanner({
-            kind: 'notice',
-            message: `Queued snooze · ${target.title}`,
-          });
+          emitNotice(`Snoozed · ${target.title} · Offline`);
         } else if (res.status === 'error') {
-          setBanner({ kind: 'notice', message: res.message, isError: true });
+          emitNotice(res.message, true);
         }
       });
     },
     [
       apiClient,
+      emitNotice,
       isOffline,
       queryClient,
       queueEngine,
@@ -761,9 +822,9 @@ function TasksScreenInner({
   );
 
   const handleDeleteTask = useCallback(
-    async (task: TaskResource) => {
+    async (task: TaskResource): Promise<boolean> => {
       setOpenSwipeRow(null);
-      await runWithTaskPending(task.id, async () => {
+      return runWithTaskPending(task.id, async () => {
         const res = await executeTaskDelete({
           apiClient,
           queueEngine,
@@ -773,24 +834,30 @@ function TasksScreenInner({
           queryClient,
         });
         if (res.status === 'sent') {
-          setBanner({ kind: 'delete_undo', task, queued: false });
-        } else if (res.status === 'queued') {
-          if (res.record) {
-            setBanner({
-              kind: 'delete_undo',
-              task,
-              queued: true,
-              queuedRecordId: res.record.id,
-            });
-          } else {
-            setBanner({ kind: 'notice', message: `Removed draft · ${task.title}` });
-          }
-        } else if (res.status === 'error') {
-          setBanner({ kind: 'notice', message: res.message, isError: true });
+          emitTaskDeleteToast(task, { queuedOffline: false });
+          return true;
         }
+        if (res.status === 'queued') {
+          emitTaskDeleteToast(task, {
+            queuedOffline: true,
+            mutationId: res.record?.id ?? null,
+          });
+          return true;
+        }
+        emitNotice(res.message, true);
+        return false;
       });
     },
-    [apiClient, isOffline, queryClient, queueEngine, runWithTaskPending, stagingStore],
+    [
+      apiClient,
+      emitNotice,
+      emitTaskDeleteToast,
+      isOffline,
+      queryClient,
+      queueEngine,
+      runWithTaskPending,
+      stagingStore,
+    ],
   );
 
   const handleShowNow = useCallback(
@@ -806,15 +873,15 @@ function TasksScreenInner({
           queryClient,
         });
         if (res.status === 'sent') {
-          setBanner({ kind: 'notice', message: `Showing now · ${task.title}` });
+          emitNotice(`Showing now · ${task.title}`);
         } else if (res.status === 'queued') {
-          setBanner({ kind: 'notice', message: `Queued show now · ${task.title}` });
+          emitNotice(`Showing now · ${task.title} · Offline`);
         } else if (res.status === 'offline_blocked' || res.status === 'error') {
-          setBanner({ kind: 'notice', message: res.message, isError: true });
+          emitNotice(res.message, true);
         }
       });
     },
-    [apiClient, isOffline, queryClient, queueEngine, runWithTaskPending, stagingStore, timezone],
+    [apiClient, emitNotice, isOffline, queryClient, queueEngine, runWithTaskPending, stagingStore, timezone],
   );
 
   const handleUnarchive = useCallback(
@@ -829,15 +896,15 @@ function TasksScreenInner({
           queryClient,
         });
         if (res.status === 'sent') {
-          setBanner({ kind: 'notice', message: `Unarchived · ${task.title}` });
+          emitNotice(`Unarchived · ${task.title}`);
         } else if (res.status === 'queued') {
-          setBanner({ kind: 'notice', message: `Queued unarchive · ${task.title}` });
+          emitNotice(`Unarchived · ${task.title} · Offline`);
         } else if (res.status === 'error') {
-          setBanner({ kind: 'notice', message: res.message, isError: true });
+          emitNotice(res.message, true);
         }
       });
     },
-    [apiClient, isOffline, queryClient, queueEngine, runWithTaskPending, stagingStore],
+    [apiClient, emitNotice, isOffline, queryClient, queueEngine, runWithTaskPending, stagingStore],
   );
 
   const handleRestore = useCallback(
@@ -850,13 +917,13 @@ function TasksScreenInner({
           queryClient,
         });
         if (res.status === 'sent') {
-          setBanner({ kind: 'notice', message: `Restored · ${task.title}` });
+          emitNotice(`Restored · ${task.title}`);
         } else if (res.status === 'offline_blocked' || res.status === 'error') {
-          setBanner({ kind: 'notice', message: res.message, isError: true });
+          emitNotice(res.message, true);
         }
       });
     },
-    [apiClient, isOffline, queryClient, runWithTaskPending],
+    [apiClient, emitNotice, isOffline, queryClient, runWithTaskPending],
   );
 
   const handlePermanentDelete = useCallback(
@@ -869,13 +936,13 @@ function TasksScreenInner({
           queryClient,
         });
         if (res.status === 'sent') {
-          setBanner({ kind: 'notice', message: `Deleted permanently · ${task.title}` });
+          emitNotice(`Deleted permanently · ${task.title}`);
         } else if (res.status === 'offline_blocked' || res.status === 'error') {
-          setBanner({ kind: 'notice', message: res.message, isError: true });
+          emitNotice(res.message, true);
         }
       });
     },
-    [apiClient, isOffline, queryClient, runWithTaskPending],
+    [apiClient, emitNotice, isOffline, queryClient, runWithTaskPending],
   );
 
   const handleEmptyTrash = useCallback(async () => {
@@ -887,14 +954,14 @@ function TasksScreenInner({
         queryClient,
       });
       if (res.status === 'sent') {
-        setBanner({ kind: 'notice', message: 'Trash emptied' });
+        emitNotice('Trash emptied');
       } else if (res.status === 'offline_blocked' || res.status === 'error') {
-        setBanner({ kind: 'notice', message: res.message, isError: true });
+        emitNotice(res.message, true);
       }
     } finally {
       setEmptyTrashBusy(false);
     }
-  }, [apiClient, isOffline, queryClient]);
+  }, [apiClient, emitNotice, isOffline, queryClient]);
 
   /* ------------------------------------------------------------------------ */
   /* Navigation & Header Slot                                                 */
@@ -983,6 +1050,13 @@ function TasksScreenInner({
   /* #1123 Multi-Select, Bulk Ops, Board/List Drag & Stage Handlers           */
   /* ------------------------------------------------------------------------ */
 
+  const selectableTasks = useMemo<readonly TaskResource[]>(() => {
+    if (activeDisplayMode === 'board') {
+      return filteredTasks;
+    }
+    return displayedSections.flatMap((section) => section.data);
+  }, [activeDisplayMode, displayedSections, filteredTasks]);
+
   const selectedTasks = useMemo<readonly TaskResource[]>(() => {
     if (selectedTaskIds.size === 0) {
       return [];
@@ -1015,6 +1089,247 @@ function TasksScreenInner({
     setSelectedTaskIds(new Set());
   }, []);
 
+  const handleSelectAllTasks = useCallback(() => {
+    if (selectableTasks.length === 0) {
+      return;
+    }
+    const capped = selectableTasks.slice(0, 100);
+    setSelectedTaskIds(new Set(capped.map((t) => t.id)));
+    if (selectableTasks.length > 100) {
+      emitNotice('Selected first 100 tasks (max 100)');
+    }
+  }, [emitNotice, selectableTasks]);
+
+  const handleBulkComplete = useCallback(async () => {
+    if (selectedTasks.length === 0 || bulkBusy) {
+      return;
+    }
+    const targets = selectedTasks.filter((t) => !isTaskEffectivelyDone(t, today));
+    if (targets.length === 0) {
+      return;
+    }
+    setBulkBusy(true);
+    try {
+      const nowIso = (explicitNow ? explicitNow() : new Date()).toISOString();
+      const completed: {
+        readonly task: TaskResource;
+        readonly restoreSubtaskIds?: readonly string[];
+        readonly expectedCompletionCount?: number;
+        readonly queued: boolean;
+      }[] = [];
+      let firstError: string | null = null;
+      for (const target of targets) {
+        const res = await executeTaskComplete({
+          apiClient,
+          queueEngine,
+          stagingStore,
+          isOffline,
+          task: target,
+          timezone,
+          nowIso,
+          queryClient,
+        });
+        if (res.status === 'sent') {
+          completed.push({
+            task: res.data ?? target,
+            restoreSubtaskIds: res.data?.cascaded_subtask_ids ?? undefined,
+            queued: false,
+          });
+        } else if (res.status === 'queued') {
+          completed.push({
+            task: target,
+            expectedCompletionCount: (target.completion_count ?? 0) + 1,
+            queued: true,
+          });
+        } else if (!firstError) {
+          firstError = res.message;
+        }
+      }
+      if (completed.length > 0) {
+        setSelectedTaskIds(new Set());
+        if (completed.length === 1) {
+          emitCompleteUndoToast(completed[0]!);
+        } else {
+          const anyQueued = completed.some((c) => c.queued);
+          showToast({
+            message: anyQueued
+              ? `Completed ${completed.length} tasks · Offline`
+              : `Completed ${completed.length} tasks`,
+            action: {
+              label: 'Undo',
+              undo: true,
+              run: async () => {
+                const live = liveRuntimeRef.current;
+                let undoErr: string | null = null;
+                const restoredIds: string[] = [];
+                for (const entry of completed) {
+                  const r = await executeTaskUncomplete({
+                    apiClient: live.apiClient,
+                    queueEngine: live.queueEngine,
+                    stagingStore: live.stagingStore,
+                    isOffline: live.isOffline,
+                    task: entry.task,
+                    restoreSubtaskIds: entry.restoreSubtaskIds,
+                    expectedCompletionCount: entry.expectedCompletionCount,
+                    timezone,
+                    queryClient,
+                  });
+                  if (r.status === 'error' || r.status === 'offline_blocked') {
+                    undoErr ??= r.message;
+                  } else {
+                    restoredIds.push(entry.task.id);
+                  }
+                }
+                bumpRowResetVersion(restoredIds);
+                if (undoErr) {
+                  emitNotice(undoErr, true);
+                }
+              },
+            },
+          });
+        }
+      }
+      if (firstError) {
+        emitNotice(firstError, true);
+      }
+    } finally {
+      setBulkBusy(false);
+    }
+  }, [
+    apiClient,
+    bulkBusy,
+    bumpRowResetVersion,
+    emitCompleteUndoToast,
+    emitNotice,
+    explicitNow,
+    isOffline,
+    queryClient,
+    queueEngine,
+    selectedTasks,
+    stagingStore,
+    timezone,
+    today,
+  ]);
+
+  const handleBulkReopen = useCallback(async () => {
+    if (selectedTasks.length === 0 || bulkBusy) {
+      return;
+    }
+    const targets = selectedTasks.filter((t) => isTaskEffectivelyDone(t, today));
+    if (targets.length === 0) {
+      return;
+    }
+    setBulkBusy(true);
+    try {
+      let reopenedCount = 0;
+      let anyQueued = false;
+      let firstError: string | null = null;
+      for (const target of targets) {
+        const res = await executeTaskUncomplete({
+          apiClient,
+          queueEngine,
+          stagingStore,
+          isOffline,
+          task: target,
+          timezone,
+          queryClient,
+        });
+        if (res.status === 'sent' || res.status === 'queued') {
+          reopenedCount += 1;
+          if (res.status === 'queued') {
+            anyQueued = true;
+          }
+        } else if (!firstError) {
+          firstError = res.message;
+        }
+      }
+      if (reopenedCount > 0) {
+        setSelectedTaskIds(new Set());
+        const base =
+          reopenedCount === 1
+            ? `Reopened "${targets[0]!.title}"`
+            : `Reopened ${reopenedCount} tasks`;
+        emitNotice(anyQueued ? `${base} · Offline` : base);
+      }
+      if (firstError) {
+        emitNotice(firstError, true);
+      }
+    } finally {
+      setBulkBusy(false);
+    }
+  }, [
+    apiClient,
+    bulkBusy,
+    emitNotice,
+    isOffline,
+    queryClient,
+    queueEngine,
+    selectedTasks,
+    stagingStore,
+    timezone,
+    today,
+  ]);
+
+  const handleBulkSnooze = useCallback(
+    async (dueDate: string, dueTime?: string) => {
+      if (selectedTasks.length === 0 || bulkBusy) {
+        return;
+      }
+      const targets = [...selectedTasks];
+      setBulkBusy(true);
+      try {
+        let snoozedCount = 0;
+        let anyQueued = false;
+        let firstError: string | null = null;
+        for (const target of targets) {
+          const res = await executeTaskSnooze({
+            apiClient,
+            queueEngine,
+            stagingStore,
+            isOffline,
+            task: target,
+            dueDate,
+            dueTime,
+            timezone,
+            queryClient,
+          });
+          if (res.status === 'sent' || res.status === 'queued') {
+            snoozedCount += 1;
+            if (res.status === 'queued') {
+              anyQueued = true;
+            }
+          } else if (!firstError) {
+            firstError = res.message;
+          }
+        }
+        if (snoozedCount > 0) {
+          setSelectedTaskIds(new Set());
+          const base =
+            snoozedCount === 1
+              ? `Snoozed · ${targets[0]!.title}`
+              : `Snoozed ${snoozedCount} tasks`;
+          emitNotice(anyQueued ? `${base} · Offline` : base);
+        }
+        if (firstError) {
+          emitNotice(firstError, true);
+        }
+      } finally {
+        setBulkBusy(false);
+      }
+    },
+    [
+      apiClient,
+      bulkBusy,
+      emitNotice,
+      isOffline,
+      queryClient,
+      queueEngine,
+      selectedTasks,
+      stagingStore,
+      timezone,
+    ],
+  );
+
   const handleBulkMove = useCallback(
     async (stage: TaskColumnResource) => {
       if (selectedTasks.length === 0 || bulkBusy) {
@@ -1035,19 +1350,18 @@ function TasksScreenInner({
           queryClient,
         });
         if (res.status === 'error' || res.status === 'offline_blocked') {
-          setBanner({ kind: 'notice', message: res.message, isError: true });
+          emitNotice(res.message, true);
         } else {
           setSelectedTaskIds(new Set());
-          setBanner({
-            kind: 'notice',
-            message: `Moved ${selectedTasks.length} ${selectedTasks.length === 1 ? 'task' : 'tasks'} to ${stage.name}`,
-          });
+          emitNotice(
+            `Moved ${selectedTasks.length} ${selectedTasks.length === 1 ? 'task' : 'tasks'} to ${stage.name}`,
+          );
         }
       } finally {
         setBulkBusy(false);
       }
     },
-    [apiClient, bulkBusy, isOffline, queryClient, queueEngine, selectedTasks, stagingStore, timezone],
+    [apiClient, bulkBusy, emitNotice, isOffline, queryClient, queueEngine, selectedTasks, stagingStore, timezone],
   );
 
   const handleBulkTag = useCallback(
@@ -1070,13 +1384,13 @@ function TasksScreenInner({
           queryClient,
         });
         if (res.status === 'error' || res.status === 'offline_blocked') {
-          setBanner({ kind: 'notice', message: res.message, isError: true });
+          emitNotice(res.message, true);
         }
       } finally {
         setBulkBusy(false);
       }
     },
-    [apiClient, isOffline, queryClient, queueEngine, selectedTasks, stagingStore, timezone],
+    [apiClient, emitNotice, isOffline, queryClient, queueEngine, selectedTasks, stagingStore, timezone],
   );
 
   const handleBulkPriority = useCallback(
@@ -1098,16 +1412,16 @@ function TasksScreenInner({
           queryClient,
         });
         if (res.status === 'error' || res.status === 'offline_blocked') {
-          setBanner({ kind: 'notice', message: res.message, isError: true });
+          emitNotice(res.message, true);
         } else {
           setSelectedTaskIds(new Set());
-          setBanner({ kind: 'notice', message: 'Updated priority' });
+          emitNotice('Updated priority');
         }
       } finally {
         setBulkBusy(false);
       }
     },
-    [apiClient, bulkBusy, isOffline, queryClient, queueEngine, selectedTasks, stagingStore, timezone],
+    [apiClient, bulkBusy, emitNotice, isOffline, queryClient, queueEngine, selectedTasks, stagingStore, timezone],
   );
 
   const handleBulkDueDate = useCallback(
@@ -1129,19 +1443,16 @@ function TasksScreenInner({
           queryClient,
         });
         if (res.status === 'error' || res.status === 'offline_blocked') {
-          setBanner({ kind: 'notice', message: res.message, isError: true });
+          emitNotice(res.message, true);
         } else {
           setSelectedTaskIds(new Set());
-          setBanner({
-            kind: 'notice',
-            message: dueDate ? 'Updated due date' : 'Cleared due date',
-          });
+          emitNotice(dueDate ? 'Updated due date' : 'Cleared due date');
         }
       } finally {
         setBulkBusy(false);
       }
     },
-    [apiClient, bulkBusy, isOffline, queryClient, queueEngine, selectedTasks, stagingStore, timezone],
+    [apiClient, bulkBusy, emitNotice, isOffline, queryClient, queueEngine, selectedTasks, stagingStore, timezone],
   );
 
   const handleBulkArchive = useCallback(async () => {
@@ -1161,23 +1472,23 @@ function TasksScreenInner({
         queryClient,
       });
       if (res.status === 'error' || res.status === 'offline_blocked') {
-        setBanner({ kind: 'notice', message: res.message, isError: true });
+        emitNotice(res.message, true);
       } else {
         setSelectedTaskIds(new Set());
-        setBanner({
-          kind: 'notice',
-          message: `Archived ${selectedTasks.length} ${selectedTasks.length === 1 ? 'task' : 'tasks'}`,
-        });
+        emitNotice(
+          `Archived ${selectedTasks.length} ${selectedTasks.length === 1 ? 'task' : 'tasks'}`,
+        );
       }
     } finally {
       setBulkBusy(false);
     }
-  }, [apiClient, bulkBusy, isOffline, queryClient, queueEngine, selectedTasks, stagingStore, timezone]);
+  }, [apiClient, bulkBusy, emitNotice, isOffline, queryClient, queueEngine, selectedTasks, stagingStore, timezone]);
 
   const handleBulkDelete = useCallback(async () => {
     if (selectedTasks.length === 0 || bulkBusy) {
       return;
     }
+    const targets = [...selectedTasks];
     setBulkBusy(true);
     try {
       const res = await executeBulkTasks({
@@ -1185,24 +1496,223 @@ function TasksScreenInner({
         queueEngine,
         stagingStore,
         isOffline,
-        tasks: selectedTasks,
+        tasks: targets,
         action: 'delete',
         timezone,
         queryClient,
       });
       if (res.status === 'error' || res.status === 'offline_blocked') {
-        setBanner({ kind: 'notice', message: res.message, isError: true });
-      } else {
-        setSelectedTaskIds(new Set());
-        setBanner({
-          kind: 'notice',
-          message: `Moved ${selectedTasks.length} ${selectedTasks.length === 1 ? 'task' : 'tasks'} to Trash`,
-        });
+        emitNotice(res.message, true);
+        return;
       }
+
+      setSelectedTaskIds(new Set());
+      const singleTitle = targets.length === 1 ? targets[0]!.title : undefined;
+
+      if (res.status === 'queued') {
+        const taskByMutationId = new Map<string, TaskResource>();
+        const recordsByTaskId = res.recordsByTaskId ?? {};
+        for (const t of targets) {
+          const rec = recordsByTaskId[t.id];
+          if (rec?.id) {
+            taskByMutationId.set(rec.id, t);
+          }
+        }
+        const mutationIds = [...taskByMutationId.keys()];
+        const activeQueue = liveRuntimeRef.current.queueEngine;
+
+        if (mutationIds.length > 0 && activeQueue) {
+          showOfflineDeleteToast({
+            count: targets.length,
+            singularLabel: 'task',
+            singleTitle,
+            queueEngine: activeQueue,
+            mutationIds,
+            onCancelled: (cancelledResults) => {
+              const cancelledTasks = cancelledResults
+                .map((item) => taskByMutationId.get(item.id))
+                .filter((t): t is TaskResource => Boolean(t));
+              restoreTasksIntoListCaches(queryClient, cancelledTasks);
+              bumpRowResetVersion(cancelledTasks.map((t) => t.id));
+            },
+            onNeedsServerRestore: async (needsRestoreResults) => {
+              const live = liveRuntimeRef.current;
+              let firstErr: string | null = null;
+              const restoredIds: string[] = [];
+              for (const item of needsRestoreResults) {
+                const taskToRestore = taskByMutationId.get(item.id);
+                if (!taskToRestore) continue;
+                const restoreRes = await executeTaskRestore({
+                  apiClient: live.apiClient,
+                  isOffline: live.isOffline,
+                  task: taskToRestore,
+                  skipIfMatch: true,
+                  queryClient,
+                });
+                if (restoreRes.status === 'error' || restoreRes.status === 'offline_blocked') {
+                  firstErr ??= restoreRes.message;
+                } else {
+                  restoredIds.push(taskToRestore.id);
+                }
+              }
+              bumpRowResetVersion(restoredIds);
+              if (firstErr) {
+                emitNotice(firstErr, true);
+              }
+            },
+            onUndoError: (err) => {
+              emitNotice(
+                err instanceof Error ? err.message : 'Could not undo delete.',
+                true,
+              );
+            },
+          });
+        } else {
+          showTrashToast({
+            count: targets.length,
+            singularLabel: 'task',
+            singleTitle,
+            offline: true,
+          });
+        }
+        return;
+      }
+
+      showTrashToast({
+        count: targets.length,
+        singularLabel: 'task',
+        singleTitle,
+        onUndo: async () => {
+          const live = liveRuntimeRef.current;
+          let firstErr: string | null = null;
+          const restoredIds: string[] = [];
+          for (const taskToRestore of targets) {
+            const restoreRes = await executeTaskRestore({
+              apiClient: live.apiClient,
+              isOffline: live.isOffline,
+              task: taskToRestore,
+              skipIfMatch: true,
+              queryClient,
+            });
+            if (restoreRes.status === 'error' || restoreRes.status === 'offline_blocked') {
+              firstErr ??= restoreRes.message;
+            } else {
+              restoredIds.push(taskToRestore.id);
+            }
+          }
+          bumpRowResetVersion(restoredIds);
+          if (firstErr) {
+            emitNotice(firstErr, true);
+          }
+        },
+        onUndoError: (err) => {
+          emitNotice(
+            err instanceof Error ? err.message : 'Could not restore tasks.',
+            true,
+          );
+        },
+      });
     } finally {
       setBulkBusy(false);
     }
-  }, [apiClient, bulkBusy, isOffline, queryClient, queueEngine, selectedTasks, stagingStore, timezone]);
+  }, [
+    apiClient,
+    bulkBusy,
+    bumpRowResetVersion,
+    emitNotice,
+    isOffline,
+    queryClient,
+    queueEngine,
+    selectedTasks,
+    stagingStore,
+    timezone,
+  ]);
+
+  const handleBulkAddWaitingOn = useCallback(
+    async (
+      task: TaskResource,
+      item: TaskWaitingOnInputPayload,
+      optimisticMeta?: Partial<TaskWaitingOnResource>,
+    ): Promise<string | null> => {
+      const key = `${item.kind}:${item.kind === 'tag' ? (item.target_id ?? '').toLowerCase() : (item.target_id ?? item.label ?? '')}`;
+      const metaMap = optimisticMeta ? new Map([[key, optimisticMeta]]) : undefined;
+      const res = await executeTaskListOps({
+        apiClient,
+        queueEngine,
+        stagingStore,
+        isOffline,
+        task,
+        waitingOn: { add: [item] },
+        optimisticWaitingMeta: metaMap,
+        timezone,
+        displayLabel: `Update Waiting On for "${task.title}"`,
+        queryClient,
+      });
+      if (res.status === 'error' || res.status === 'offline_blocked') {
+        emitNotice(res.message, true);
+        return res.message;
+      }
+      return null;
+    },
+    [apiClient, emitNotice, isOffline, queryClient, queueEngine, stagingStore, timezone],
+  );
+
+  const handleBulkRemoveWaitingOn = useCallback(
+    async (task: TaskResource, existing: TaskWaitingOnResource) => {
+      const res = await executeTaskListOps({
+        apiClient,
+        queueEngine,
+        stagingStore,
+        isOffline,
+        task,
+        waitingOn: {
+          remove: [
+            existing.kind === 'text'
+              ? { kind: 'text', target_id: existing.target_id, label: existing.label }
+              : { kind: existing.kind, target_id: existing.target_id },
+          ],
+        },
+        timezone,
+        displayLabel: `Remove blocker on "${task.title}"`,
+        queryClient,
+      });
+      if (res.status === 'error' || res.status === 'offline_blocked') {
+        emitNotice(res.message, true);
+      }
+    },
+    [apiClient, emitNotice, isOffline, queryClient, queueEngine, stagingStore, timezone],
+  );
+
+  const handleBulkPromoteToTask = useCallback(
+    async (task: TaskResource) => {
+      if (!task.parent_id) {
+        return;
+      }
+      await runWithTaskPending(task.id, async () => {
+        const res = await executeTaskMove({
+          apiClient,
+          queueEngine,
+          stagingStore,
+          isOffline,
+          task,
+          parentId: '',
+          timezone,
+          queryClient,
+        });
+        if (res.status === 'error' || res.status === 'offline_blocked') {
+          emitNotice(res.message, true);
+        } else {
+          setSelectedTaskIds(new Set());
+          emitNotice(
+            res.status === 'queued'
+              ? `Promoted ${task.ref} to a task · Offline`
+              : `Promoted ${task.ref} to a task`,
+          );
+        }
+      });
+    },
+    [apiClient, emitNotice, isOffline, queryClient, queueEngine, runWithTaskPending, stagingStore, timezone],
+  );
 
   const handleBoardMoveTask = useCallback(
     async (event: BoardTaskMoveEvent) => {
@@ -1223,10 +1733,9 @@ function TasksScreenInner({
           queryClient,
         });
         if (res.status === 'error' || res.status === 'offline_blocked') {
-          setBanner({ kind: 'notice', message: res.message, isError: true });
+          emitNotice(res.message, true);
         } else if (event.movesIntoDone) {
-          setBanner({
-            kind: 'complete_undo',
+          emitCompleteUndoToast({
             task: res.status === 'sent' && res.data ? res.data : event.task,
             restoreSubtaskIds:
               res.status === 'sent' ? res.data?.cascaded_subtask_ids ?? undefined : undefined,
@@ -1239,6 +1748,8 @@ function TasksScreenInner({
     },
     [
       apiClient,
+      emitCompleteUndoToast,
+      emitNotice,
       explicitNow,
       isOffline,
       queryClient,
@@ -1263,16 +1774,21 @@ function TasksScreenInner({
           queryClient,
         });
         if (res.status === 'error' || res.status === 'offline_blocked') {
-          setBanner({ kind: 'notice', message: res.message, isError: true });
+          emitNotice(res.message, true);
         } else {
-          setBanner({
-            kind: 'notice',
-            message: `Made ${source.ref} a subtask of ${targetParent.ref}`,
-          });
+          emitNotice(`Made ${source.ref} a subtask of ${targetParent.ref}`);
         }
       });
     },
-    [apiClient, isOffline, queryClient, queueEngine, runWithTaskPending, stagingStore, timezone],
+    [apiClient, emitNotice, isOffline, queryClient, queueEngine, runWithTaskPending, stagingStore, timezone],
+  );
+
+  const handleBulkConvertToSubtask = useCallback(
+    async (source: TaskResource, targetParent: TaskResource) => {
+      setSelectedTaskIds(new Set());
+      await handleBoardMakeSubtask(source, targetParent);
+    },
+    [handleBoardMakeSubtask],
   );
 
   const handleBoardReorderStage = useCallback(
@@ -1290,10 +1806,10 @@ function TasksScreenInner({
         queryClient,
       });
       if (res.status === 'error' || res.status === 'offline_blocked') {
-        setBanner({ kind: 'notice', message: res.message, isError: true });
+        emitNotice(res.message, true);
       }
     },
-    [apiClient, isOffline, queryClient, timezone],
+    [apiClient, emitNotice, isOffline, queryClient, timezone],
   );
 
   // S4: List drag target resolution accounting for measured Stage section headers,
@@ -1447,10 +1963,7 @@ function TasksScreenInner({
       const sameStage = resolved.targetStage.id === task.column_id;
       if (sameStage && listPrefs.sortBy !== 'manual') {
         setListPrefs({ sortBy: 'manual' });
-        setBanner({
-          kind: 'notice',
-          message: 'Switched sort to Manual to save order',
-        });
+        emitNotice('Switched sort to Manual to save order');
       }
       const sourceStage = stages.find((s) => s.id === task.column_id);
       const movesIntoDone =
@@ -1477,7 +1990,7 @@ function TasksScreenInner({
         movesOutOfDone,
       });
     },
-    [handleBoardMoveTask, listPrefs.sortBy, resolveListDragTarget, setListPrefs, stages],
+    [emitNotice, handleBoardMoveTask, listPrefs.sortBy, resolveListDragTarget, setListPrefs, stages],
   );
 
   const stageTaskCounts = useMemo<Readonly<Record<string, number>>>(() => {
@@ -1691,16 +2204,28 @@ function TasksScreenInner({
             </Pressable>
 
             {section.stage ? (
-              <Pressable
-                testID={`tasks-stage-section-menu-${section.stage.id}`}
-                onPress={() => setStageDialogMode({ kind: 'menu', stage: section.stage! })}
-                hitSlop={8}
-                accessibilityRole="button"
-                accessibilityLabel={`Manage ${section.stage.name} Stage`}
-                style={styles.sectionMenuBtn}
-              >
-                <MoreHorizontal size={15} color={colors.textMuted} strokeWidth={2} />
-              </Pressable>
+              <View style={styles.sectionHeaderActions}>
+                <Pressable
+                  testID={`tasks-stage-section-add-${section.stage.id}`}
+                  onPress={() => handleOpenQuickAdd(section.stage!.id)}
+                  hitSlop={8}
+                  accessibilityRole="button"
+                  accessibilityLabel={`Add task to ${section.stage.name} Stage`}
+                  style={styles.sectionMenuBtn}
+                >
+                  <Plus size={15} color={colors.textSecondary} strokeWidth={2.2} />
+                </Pressable>
+                <Pressable
+                  testID={`tasks-stage-section-menu-${section.stage.id}`}
+                  onPress={() => setStageDialogMode({ kind: 'menu', stage: section.stage! })}
+                  hitSlop={8}
+                  accessibilityRole="button"
+                  accessibilityLabel={`Manage ${section.stage.name} Stage`}
+                  style={styles.sectionMenuBtn}
+                >
+                  <MoreHorizontal size={15} color={colors.textMuted} strokeWidth={2} />
+                </Pressable>
+              </View>
             ) : null}
           </View>
         );
@@ -1743,16 +2268,28 @@ function TasksScreenInner({
             {totalCount}
           </Text>
           {section.stage ? (
-            <Pressable
-              testID={`tasks-stage-section-menu-${section.stage.id}`}
-              onPress={() => setStageDialogMode({ kind: 'menu', stage: section.stage! })}
-              hitSlop={8}
-              accessibilityRole="button"
-              accessibilityLabel={`Manage ${section.stage.name} Stage`}
-              style={styles.sectionMenuBtn}
-            >
-              <MoreHorizontal size={15} color={colors.textMuted} strokeWidth={2} />
-            </Pressable>
+            <View style={styles.sectionHeaderActions}>
+              <Pressable
+                testID={`tasks-stage-section-add-${section.stage.id}`}
+                onPress={() => handleOpenQuickAdd(section.stage!.id)}
+                hitSlop={8}
+                accessibilityRole="button"
+                accessibilityLabel={`Add task to ${section.stage.name} Stage`}
+                style={styles.sectionMenuBtn}
+              >
+                <Plus size={15} color={colors.textSecondary} strokeWidth={2.2} />
+              </Pressable>
+              <Pressable
+                testID={`tasks-stage-section-menu-${section.stage.id}`}
+                onPress={() => setStageDialogMode({ kind: 'menu', stage: section.stage! })}
+                hitSlop={8}
+                accessibilityRole="button"
+                accessibilityLabel={`Manage ${section.stage.name} Stage`}
+                style={styles.sectionMenuBtn}
+              >
+                <MoreHorizontal size={15} color={colors.textMuted} strokeWidth={2} />
+              </Pressable>
+            </View>
           ) : null}
         </View>
       );
@@ -1764,6 +2301,7 @@ function TasksScreenInner({
       colors.textMuted,
       colors.textSecondary,
       doneExpanded,
+      handleOpenQuickAdd,
       sectionTotalCountByKey,
       surfaceMetrics.contentPaddingHorizontal,
       typography.caption,
@@ -1787,6 +2325,13 @@ function TasksScreenInner({
       const listDragEnabled = activeView === 'all' || activeView === 'today' || activeView === 'upcoming';
       const rowDropIndicator =
         listDropTarget?.taskId === item.id ? listDropTarget.edge : null;
+      const completeRemovesRow =
+        activeView === 'all' &&
+        !doneExpanded &&
+        !isTaskEffectivelyDone(item, today) &&
+        !item.has_recurrence &&
+        !item.follow;
+      const rowResetKey = `${item.id}:${rowResetVersions[item.id] ?? 0}`;
 
       return (
         <TaskListRow
@@ -1801,6 +2346,9 @@ function TasksScreenInner({
           lifted={liftedListTaskId === item.id}
           dropIndicator={rowDropIndicator}
           dragEnabled={listDragEnabled}
+          resetKey={rowResetKey}
+          completeRemovesRow={completeRemovesRow}
+          deleteRemovesRow={true}
           openSwipeSide={rowOpenSide}
           onOpenSwipeSideChange={(nextSide) => {
             if (nextSide) {
@@ -1837,9 +2385,9 @@ function TasksScreenInner({
               listRowHeightsRef.current.set(t.id, h);
             }
           }}
-          onToggleComplete={(t) => void handleToggleComplete(t)}
+          onToggleComplete={handleToggleComplete}
           onSnooze={handleOpenSnooze}
-          onDelete={(t) => void handleDeleteTask(t)}
+          onDelete={handleDeleteTask}
           trailingAccessory={
             activeView === 'upcoming' ? (
               <Pressable
@@ -1877,6 +2425,7 @@ function TasksScreenInner({
       colors.bgSubtle,
       colors.borderHairline,
       dateTimePrefs,
+      doneExpanded,
       effectiveSurface,
       getRowExtensionProps,
       handleDeleteTask,
@@ -1895,6 +2444,7 @@ function TasksScreenInner({
       pendingTaskIds,
       radii.sm,
       radii.xs,
+      rowResetVersions,
       selectedTaskIds,
       stageMetaById,
       today,
@@ -1958,7 +2508,6 @@ function TasksScreenInner({
   const sheetShadow = surfaceMetrics.workSurfaceUsesShadow
     ? shadowTokenToStyle(shadows.shadowSheet)
     : undefined;
-  const modalShadow = undefined;
 
   const listExtraData = useMemo(
     () => ({
@@ -1968,8 +2517,17 @@ function TasksScreenInner({
       selectedTaskIds,
       pendingTaskIds,
       doneExpanded,
+      rowResetVersions,
     }),
-    [doneExpanded, liftedListTaskId, listDropTarget, openSwipeRow, pendingTaskIds, selectedTaskIds],
+    [
+      doneExpanded,
+      liftedListTaskId,
+      listDropTarget,
+      openSwipeRow,
+      pendingTaskIds,
+      rowResetVersions,
+      selectedTaskIds,
+    ],
   );
 
   const isListLoading = listTasksQuery.isLoading && rawListTasks.length === 0;
@@ -2116,14 +2674,14 @@ function TasksScreenInner({
         dateTimePrefs,
       );
       if (upcomingMsg) {
-        setBanner({ kind: 'notice', message: upcomingMsg });
+        emitNotice(upcomingMsg);
       } else if (outcome.status === 'queued') {
-        setBanner({ kind: 'notice', message: 'Task saved offline — will sync when online' });
+        emitNotice('Task saved offline — will sync when online');
       } else if (outcome.status === 'sent' && outcome.data) {
-        setBanner({ kind: 'notice', message: `Added · ${outcome.data.title}` });
+        emitNotice(`Added · ${outcome.data.title}`);
       }
     },
-    [dateTimePrefs, today],
+    [dateTimePrefs, emitNotice, today],
   );
 
   const handleCloseDetailPane = useCallback(() => {
@@ -2137,10 +2695,7 @@ function TasksScreenInner({
   const handleDefaultOpenTaskLink = useCallback(
     (link: TaskLinkResource) => {
       if (link.status === 'deleted') {
-        setBanner({
-          kind: 'notice',
-          message: 'This linked item was deleted.',
-        });
+        emitNotice('This linked item was deleted.');
         return;
       }
       const id =
@@ -2153,30 +2708,27 @@ function TasksScreenInner({
         { label: link.title },
       );
       if (!result.handled) {
-        setBanner({
-          kind: 'notice',
-          message: 'Could not open this linked item.',
-        });
+        emitNotice('Could not open this linked item.');
       }
     },
-    [],
+    [emitNotice],
   );
 
   const resolvedOnOpenLink = onOpenLink ?? handleDefaultOpenTaskLink;
 
-  const handleOpenNoteLink = useCallback((target: string, alias?: string) => {
-    const clean = target.trim();
-    if (!clean) {
-      return;
-    }
-    const result = openInAppLink(createNoteWikilinkTarget(clean, alias));
-    if (!result.handled) {
-      setBanner({
-        kind: 'notice',
-        message: 'Could not open this note link.',
-      });
-    }
-  }, []);
+  const handleOpenNoteLink = useCallback(
+    (target: string, alias?: string) => {
+      const clean = target.trim();
+      if (!clean) {
+        return;
+      }
+      const result = openInAppLink(createNoteWikilinkTarget(clean, alias));
+      if (!result.handled) {
+        emitNotice('Could not open this note link.');
+      }
+    },
+    [emitNotice],
+  );
 
   const reminderDefaults = useMemo<TaskReminderDefaults>(
     () => ({
@@ -2367,7 +2919,10 @@ function TasksScreenInner({
               />
             ) : activeDisplayMode === 'board' ? (
               renderBoardView ? (
-                renderBoardView(boardContext)
+                <BoardViewExtensionSlot
+                  renderBoardView={renderBoardView}
+                  context={boardContext}
+                />
               ) : (
                 <TasksBoardView
                   stages={stages}
@@ -2446,7 +3001,9 @@ function TasksScreenInner({
                 }}
                 contentContainerStyle={{
                   paddingTop: 0,
-                  paddingBottom: spacing.xxxl + insets.bottom,
+                  paddingBottom:
+                    spacing.xxxl +
+                    (bottomChromeInset.consumesBottomSafeArea ? 0 : insets.bottom),
                 }}
               />
             )}
@@ -2454,98 +3011,44 @@ function TasksScreenInner({
             {selectedTasks.length > 0 ? (
               <TasksBulkBar
                 selectedTasks={selectedTasks}
+                totalCount={selectableTasks.length}
+                allTasks={rawListTasks}
+                knownContacts={quickAddContacts}
                 stages={stages}
                 today={today}
+                timezone={timezone}
+                now={explicitNow}
                 dateTimePrefs={dateTimePrefs}
                 apiClient={apiClient}
                 isOffline={isOffline}
                 busy={bulkBusy}
+                onSelectAll={handleSelectAllTasks}
+                onComplete={handleBulkComplete}
+                onReopen={handleBulkReopen}
+                onSnooze={handleBulkSnooze}
                 onMove={handleBulkMove}
                 onTag={handleBulkTag}
                 onPriority={handleBulkPriority}
                 onDueDate={handleBulkDueDate}
                 onArchive={handleBulkArchive}
                 onDelete={handleBulkDelete}
+                onAddWaitingOn={handleBulkAddWaitingOn}
+                onRemoveWaitingOn={handleBulkRemoveWaitingOn}
+                onConvertToSubtask={handleBulkConvertToSubtask}
+                onPromoteToTask={handleBulkPromoteToTask}
+                onShowNow={
+                  activeView === 'upcoming'
+                    ? (task) => {
+                        setSelectedTaskIds(new Set());
+                        return handleShowNow(task);
+                      }
+                    : undefined
+                }
                 onClear={handleClearMultiSelect}
               />
             ) : null}
 
             {renderBottomOverlay?.()}
-
-            {banner ? (
-              <View
-                testID={
-                  banner.kind === 'complete_undo' || banner.kind === 'delete_undo'
-                    ? 'tasks-undo-banner'
-                    : 'tasks-notice-banner'
-                }
-                accessibilityRole="alert"
-                style={[
-                  styles.undoBanner,
-                  {
-                    backgroundColor: colors.bgElevated,
-                    borderColor:
-                      banner.kind === 'notice' && banner.isError
-                        ? colors.statusErr
-                        : colors.borderStrong,
-                    borderRadius: effectiveSurface === 'flat' ? radii.xs : radii.md,
-                    margin: spacing.md,
-                  },
-                  modalShadow,
-                ]}
-              >
-                <Text
-                  numberOfLines={1}
-                  style={[
-                    typography.secondary,
-                    styles.undoLabel,
-                    {
-                      color:
-                        banner.kind === 'notice' && banner.isError
-                          ? colors.statusErr
-                          : colors.textPrimary,
-                    },
-                  ]}
-                >
-                  {banner.kind === 'complete_undo'
-                    ? `${banner.queued ? 'Queued complete' : 'Completed'} · ${banner.task.title}`
-                    : banner.kind === 'delete_undo'
-                      ? `${banner.queued ? 'Queued delete' : 'Moved to Trash'} · ${banner.task.title}`
-                      : banner.message}
-                </Text>
-
-                {banner.kind === 'complete_undo' || banner.kind === 'delete_undo' ? (
-                  <Pressable
-                    testID="tasks-undo-button"
-                    onPress={() => void handleUndoBanner()}
-                    accessibilityRole="button"
-                    accessibilityLabel="Undo"
-                    style={({ pressed }) => [
-                      styles.undoAction,
-                      {
-                        borderRadius: radii.xs,
-                        backgroundColor: pressed ? colors.bgHover : colors.selectionBg,
-                      },
-                    ]}
-                  >
-                    <Undo2 size={13} color={colors.accentText} strokeWidth={2} />
-                    <Text style={[typography.caption, { color: colors.accentText }]}>
-                      Undo
-                    </Text>
-                  </Pressable>
-                ) : null}
-
-                <Pressable
-                  testID="tasks-undo-dismiss"
-                  onPress={() => setBanner(null)}
-                  hitSlop={8}
-                  accessibilityRole="button"
-                  accessibilityLabel="Dismiss notice"
-                >
-                  <X size={15} color={colors.textMuted} strokeWidth={1.8} />
-                </Pressable>
-              </View>
-            ) : null}
           </View>
           </View>
 
@@ -2587,12 +3090,12 @@ function TasksScreenInner({
                   setActiveDetailTaskId(created.id);
                 }}
                 onRegisterFlush={handleRegisterDetailFlush}
-                onTaskDeleted={() => {
-                  handleCloseDetailPane();
+                suppressDeleteToast
+                onTaskDeleted={handleCloseDetailPane}
+                onTaskDeletedInfo={(deletedTask, info) => {
+                  emitTaskDeleteToast(deletedTask, info);
                 }}
-                onNotice={(message, isError) =>
-                  setBanner({ kind: 'notice', message, isError })
-                }
+                onNotice={emitNotice}
                 onClose={handleCloseDetailPane}
               />
             </View>
@@ -2657,12 +3160,12 @@ function TasksScreenInner({
           }}
           onDirtyChange={setPhoneDetailDirty}
           onMarkdownEditorOpenChange={setPhoneDetailMarkdownOpen}
-          onTaskDeleted={() => {
-            handleCloseDetailPane();
+          suppressDeleteToast
+          onTaskDeleted={handleCloseDetailPane}
+          onTaskDeletedInfo={(deletedTask, info) => {
+            emitTaskDeleteToast(deletedTask, info);
           }}
-          onNotice={(message, isError) =>
-            setBanner({ kind: 'notice', message, isError })
-          }
+          onNotice={emitNotice}
           onClose={handleCloseDetailPane}
         />
       </SwipeDismissSheet>
@@ -2852,19 +3355,14 @@ function TasksScreenInner({
                 today,
                 dateTimePrefs,
               );
-              setBanner({
-                kind: 'notice',
-                message: upcomingMsg ?? `Added · ${created.title}`,
-              });
+              emitNotice(upcomingMsg ?? `Added · ${created.title}`);
             }}
             onCollapseToQuickAdd={handleCollapseCreateToQuickAdd}
             onRegisterCloseMarkdownEditor={(fn) => {
               createCloseMarkdownRef.current = fn;
             }}
             onMarkdownEditorOpenChange={setCreateMarkdownEditorOpen}
-            onNotice={(message, isError) =>
-              setBanner({ kind: 'notice', message, isError })
-            }
+            onNotice={emitNotice}
             onClose={handleCloseCreateSheetExplicit}
           />
         ) : createSheetState ? (
@@ -2925,7 +3423,7 @@ function TasksScreenInner({
         apiClient={apiClient}
         isOffline={isOffline}
         onChangeMode={setStageDialogMode}
-        onNotice={(message, isError) => setBanner({ kind: 'notice', message, isError })}
+        onNotice={emitNotice}
         onClose={() => setStageDialogMode(null)}
       />
     </View>
@@ -3059,6 +3557,12 @@ const styles = StyleSheet.create({
     paddingVertical: 4,
     minWidth: 0,
   },
+  sectionHeaderActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 2,
+    flexShrink: 0,
+  },
   sectionMenuBtn: {
     width: 30,
     height: 30,
@@ -3091,30 +3595,6 @@ const styles = StyleSheet.create({
     paddingHorizontal: 12,
     paddingVertical: 8,
     borderWidth: 1,
-  },
-  undoBanner: {
-    position: 'absolute',
-    left: 0,
-    right: 0,
-    bottom: 0,
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 10,
-    paddingHorizontal: 12,
-    paddingVertical: 10,
-    borderWidth: 1,
-    zIndex: 15,
-  },
-  undoLabel: {
-    flex: 1,
-    minWidth: 0,
-  },
-  undoAction: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 5,
-    paddingHorizontal: 9,
-    paddingVertical: 5,
   },
   snoozeHeader: {
     flexDirection: 'row',

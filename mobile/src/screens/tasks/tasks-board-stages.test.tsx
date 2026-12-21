@@ -5,11 +5,13 @@ import path from 'node:path';
 import type { OutpostApiClient } from '@outpost/api-client';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react-native';
+import * as Clipboard from 'expo-clipboard';
 import React from 'react';
 import { Dimensions, FlatList, StyleSheet, View } from 'react-native';
 import * as GestureHandler from 'react-native-gesture-handler';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 
+import { BottomChromeInsetProvider } from '@/layout';
 import { AppShell } from '@/navigation';
 import {
   TASK_PENDING_ACTIONS,
@@ -25,6 +27,7 @@ import {
   type DurableWave2StagingStore,
 } from '@/storage';
 import { createNodeSqliteDriver } from '@/storage/node-sqlite-adapter';
+import { ToastHost, resetToastStore } from '@/surfaces';
 import { ThemeProvider, getPaletteTokens, type ResolvedColorMode, type SurfaceStyle } from '@/theme';
 
 import { TaskListRow } from './TaskListRow';
@@ -55,6 +58,10 @@ import {
   type TaskColumnResource,
   type TaskResource,
 } from './types';
+
+jest.mock('expo-clipboard', () => ({
+  setStringAsync: jest.fn(async () => true),
+}));
 
 function makeStage(overrides: Partial<TaskColumnResource> = {}): TaskColumnResource {
   return {
@@ -603,6 +610,7 @@ async function renderWithProviders(
     options.queryClient ??
     new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: Infinity } } });
 
+  resetToastStore();
   return render(
     <SafeAreaProvider
       initialMetrics={{
@@ -615,6 +623,7 @@ async function renderWithProviders(
           initialMode={options.mode ?? 'light'}
         >
           {ui}
+          <ToastHost />
         </ThemeProvider>
       </QueryClientProvider>
     </SafeAreaProvider>,
@@ -1180,15 +1189,25 @@ describe('Tasks Part 2 — Slice 4: TasksBulkBar (3-icon + ⋯ bulk bar with sha
     const onDelete = jest.fn();
     const onClear = jest.fn();
 
+    const onSelectAll = jest.fn();
+    const onComplete = jest.fn();
+    const onSnooze = jest.fn();
+
     await renderWithProviders(
       <TasksBulkBar
         selectedTasks={selectedTasks}
+        totalCount={4}
         stages={stages}
         today="2026-12-20"
+        timezone="UTC"
+        now={() => new Date('2026-12-20T10:00:00Z')}
         tagSuggestions={[
           { path: 'work', count: 5, note_count: 2, task_count: 3, drive_count: 0 },
           { path: 'release', count: 2, note_count: 0, task_count: 2, drive_count: 0 },
         ]}
+        onSelectAll={onSelectAll}
+        onComplete={onComplete}
+        onSnooze={onSnooze}
         onMove={onMove}
         onTag={onTag}
         onPriority={onPriority}
@@ -1201,47 +1220,208 @@ describe('Tasks Part 2 — Slice 4: TasksBulkBar (3-icon + ⋯ bulk bar with sha
 
     expect(screen.getByTestId('tasks-bulk-bar')).toBeTruthy();
     expect(screen.getByText('2 selected')).toBeTruthy();
+    expect(screen.getByTestId('tasks-bulk-bar-select-all')).toBeTruthy();
 
-    // 1. Move -> Stage picker -> selects In Progress.
+    // Select all button fires onSelectAll.
+    await fireEvent.press(screen.getByTestId('tasks-bulk-bar-select-all'));
+    expect(onSelectAll).toHaveBeenCalledTimes(1);
+
+    // 1. Primary actions: Complete, Move, Delete.
+    await fireEvent.press(screen.getByTestId('tasks-bulk-complete'));
+    expect(onComplete).toHaveBeenCalledTimes(1);
+
     await fireEvent.press(screen.getByTestId('tasks-bulk-move'));
     await fireEvent.press(screen.getByTestId('tasks-bulk-move-stage-col_doing'));
     expect(onMove).toHaveBeenCalledWith(expect.objectContaining({ id: 'col_doing' }));
 
-    // 2. Tag -> opens shared #1112 TagPicker -> toggling #release invokes onTag(['release'], []).
+    await fireEvent.press(screen.getByTestId('tasks-bulk-delete'));
+    expect(onDelete).toHaveBeenCalledTimes(1);
+
+    // 2. ⋯ overflow -> Snooze… -> Tomorrow.
+    await fireEvent.press(screen.getByTestId('tasks-bulk-bar-overflow-trigger'));
+    await fireEvent.press(screen.getByTestId('tasks-bulk-snooze'));
+    await fireEvent.press(screen.getByTestId('tasks-bulk-snooze-preset-tomorrow'));
+    expect(onSnooze).toHaveBeenCalledWith('2026-12-21', undefined);
+
+    // 3. ⋯ overflow -> Tag… -> shared #1112 TagPicker -> toggling #release invokes onTag(['release'], []).
+    await fireEvent.press(screen.getByTestId('tasks-bulk-bar-overflow-trigger'));
     await fireEvent.press(screen.getByTestId('tasks-bulk-tag'));
     expect(screen.getByTestId('tasks-bulk-tag-picker')).toBeTruthy();
     await fireEvent.press(screen.getByTestId('tasks-bulk-tag-picker-option-release'));
     expect(onTag).toHaveBeenCalledWith(['release'], []);
     await fireEvent.press(screen.getByTestId('tasks-bulk-tag-picker-backdrop'));
 
-    // 3. Delete icon button requires two-step inline confirmation (N11): Cancel keeps bar intact, Confirm deletes.
-    await fireEvent.press(screen.getByTestId('tasks-bulk-delete'));
-    expect(onDelete).not.toHaveBeenCalled();
-    await fireEvent.press(screen.getByTestId('tasks-bulk-delete-cancel'));
-    expect(onDelete).not.toHaveBeenCalled();
-    await fireEvent.press(screen.getByTestId('tasks-bulk-delete'));
-    await fireEvent.press(screen.getByTestId('tasks-bulk-delete-confirm'));
-    expect(onDelete).toHaveBeenCalledTimes(1);
-
     // 4. ⋯ overflow -> Priority -> High.
-    await fireEvent.press(screen.getByTestId('tasks-bulk-more'));
+    await fireEvent.press(screen.getByTestId('tasks-bulk-bar-overflow-trigger'));
     await fireEvent.press(screen.getByTestId('tasks-bulk-more-priority'));
     await fireEvent.press(screen.getByTestId('tasks-bulk-priority-high'));
     expect(onPriority).toHaveBeenCalledWith('high');
 
     // 5. ⋯ overflow -> Due date -> Clear due date.
-    await fireEvent.press(screen.getByTestId('tasks-bulk-more'));
+    await fireEvent.press(screen.getByTestId('tasks-bulk-bar-overflow-trigger'));
     await fireEvent.press(screen.getByTestId('tasks-bulk-more-due-clear'));
     expect(onDueDate).toHaveBeenCalledWith('');
 
     // 6. ⋯ overflow -> Archive.
-    await fireEvent.press(screen.getByTestId('tasks-bulk-more'));
+    await fireEvent.press(screen.getByTestId('tasks-bulk-bar-overflow-trigger'));
     await fireEvent.press(screen.getByTestId('tasks-bulk-more-archive'));
     expect(onArchive).toHaveBeenCalledTimes(1);
 
+    // Single-only detail actions are NOT shown in batch (2 selected) mode.
+    await fireEvent.press(screen.getByTestId('tasks-bulk-bar-overflow-trigger'));
+    expect(screen.queryByTestId('tasks-bulk-waiting-on')).toBeNull();
+    expect(screen.queryByTestId('tasks-bulk-copy-ref')).toBeNull();
+    expect(screen.queryByTestId('tasks-bulk-convert-subtask')).toBeNull();
+    await fireEvent.press(screen.getByTestId('tasks-bulk-bar-overflow-close'));
+
     // Clear selection.
-    await fireEvent.press(screen.getByTestId('tasks-bulk-clear'));
+    await fireEvent.press(screen.getByTestId('tasks-bulk-bar-clear'));
     expect(onClear).toHaveBeenCalledTimes(1);
+  });
+
+  it('#1214 AC3: exposes single-select detail parity (Waiting On, Copy ref, Convert to subtask / Promote to task, Reopen) and avoids double insets.bottom inside BottomChromeInsetProvider', async () => {
+    resetToastStore();
+    (Clipboard.setStringAsync as jest.Mock).mockClear();
+
+    const stages = [
+      makeStage({ id: 'col_inbox', name: 'Inbox', role: 'inbox' }),
+      makeStage({ id: 'col_done', name: 'Done', role: 'done' }),
+    ];
+    const openTask = makeTask({ id: 'tsk_s1', ref: 'T-41', title: 'Draft memo' });
+    const parentCandidate = makeTask({ id: 'tsk_s2', ref: 'T-42', title: 'Q4 launch' });
+    const doneSubtask = makeTask({
+      id: 'tsk_sub_1',
+      ref: 'T-43',
+      title: 'Verify copy',
+      parent_id: 'tsk_s2',
+      parent_title: 'Q4 launch',
+      completed_at: '2026-12-20T09:00:00Z',
+    });
+
+    const onAddWaitingOn = jest.fn(async () => null);
+    const onRemoveWaitingOn = jest.fn();
+    const onConvertToSubtask = jest.fn();
+    const onPromoteToTask = jest.fn();
+    const onReopen = jest.fn();
+
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: Infinity } },
+    });
+    const view = await render(
+      <SafeAreaProvider
+        initialMetrics={{
+          frame: { x: 0, y: 0, width: 390, height: 844 },
+          insets: { top: 47, right: 0, bottom: 34, left: 0 },
+        }}
+      >
+        <QueryClientProvider client={qc}>
+          <ThemeProvider initialPaletteId="graphite" initialMode="light">
+            <BottomChromeInsetProvider height={56} consumesBottomSafeArea={true}>
+              <TasksBulkBar
+                selectedTasks={[openTask]}
+                totalCount={2}
+                allTasks={[openTask, parentCandidate]}
+                stages={stages}
+                today="2026-12-20"
+                timezone="UTC"
+                onSelectAll={jest.fn()}
+                onComplete={jest.fn()}
+                onReopen={onReopen}
+                onSnooze={jest.fn()}
+                onMove={jest.fn()}
+                onTag={jest.fn()}
+                onPriority={jest.fn()}
+                onDueDate={jest.fn()}
+                onArchive={jest.fn()}
+                onDelete={jest.fn()}
+                onAddWaitingOn={onAddWaitingOn}
+                onRemoveWaitingOn={onRemoveWaitingOn}
+                onConvertToSubtask={onConvertToSubtask}
+                onPromoteToTask={onPromoteToTask}
+                onClear={jest.fn()}
+              />
+            </BottomChromeInsetProvider>
+            <ToastHost />
+          </ThemeProvider>
+        </QueryClientProvider>
+      </SafeAreaProvider>,
+    );
+
+    // Double insets.bottom fix: paddingBottom is spacing.sm (8), NOT 34 when BottomTabBar owns bottom safe area.
+    const barStyle = StyleSheet.flatten(screen.getByTestId('tasks-bulk-bar').props.style);
+    expect(barStyle.paddingBottom).toBeLessThan(34);
+
+    // 1. Copy ref copies T-41 and surfaces confirmation toast.
+    await fireEvent.press(screen.getByTestId('tasks-bulk-bar-overflow-trigger'));
+    expect(screen.getByTestId('tasks-bulk-waiting-on')).toBeTruthy();
+    expect(screen.getByTestId('tasks-bulk-copy-ref')).toBeTruthy();
+    expect(screen.getByTestId('tasks-bulk-convert-subtask')).toBeTruthy();
+    await fireEvent.press(screen.getByTestId('tasks-bulk-copy-ref'));
+    await waitFor(() => {
+      expect(Clipboard.setStringAsync).toHaveBeenCalledWith('T-41');
+      expect(screen.getByText('Copied T-41')).toBeTruthy();
+    });
+
+    // 2. Waiting On… opens TaskWaitingOnPicker directly and adds a blocker.
+    await fireEvent.press(screen.getByTestId('tasks-bulk-bar-overflow-trigger'));
+    await fireEvent.press(screen.getByTestId('tasks-bulk-waiting-on'));
+    await waitFor(() => {
+      expect(screen.getByTestId('task-waiting-picker-modal')).toBeTruthy();
+    });
+    await fireEvent.changeText(screen.getByTestId('task-waiting-search-input'), 'Legal review');
+    await fireEvent.press(screen.getByTestId('task-waiting-option-text'));
+    await waitFor(() => {
+      expect(onAddWaitingOn).toHaveBeenCalledWith(
+        openTask,
+        { kind: 'text', target_id: 'Legal review', label: 'Legal review' },
+        expect.objectContaining({ label: 'Legal review' }),
+      );
+    });
+
+    // 3. Convert to subtask… opens parent picker and converts openTask into subtask of parentCandidate.
+    await fireEvent.press(screen.getByTestId('tasks-bulk-bar-overflow-trigger'));
+    await fireEvent.press(screen.getByTestId('tasks-bulk-convert-subtask'));
+    await waitFor(() => {
+      expect(screen.getByTestId('tasks-bulk-subtask-parent-tsk_s2')).toBeTruthy();
+    });
+    await fireEvent.press(screen.getByTestId('tasks-bulk-subtask-parent-tsk_s2'));
+    expect(onConvertToSubtask).toHaveBeenCalledWith(openTask, parentCandidate);
+
+    await view.unmount();
+
+    // 4. Selecting a completed subtask shows Reopen on primary slot and Promote to task in overflow!
+    const subView = await renderWithProviders(
+      <TasksBulkBar
+        selectedTasks={[doneSubtask]}
+        totalCount={1}
+        allTasks={[openTask, parentCandidate, doneSubtask]}
+        stages={stages}
+        today="2026-12-20"
+        timezone="UTC"
+        onComplete={jest.fn()}
+        onReopen={onReopen}
+        onMove={jest.fn()}
+        onTag={jest.fn()}
+        onPriority={jest.fn()}
+        onDueDate={jest.fn()}
+        onArchive={jest.fn()}
+        onDelete={jest.fn()}
+        onConvertToSubtask={onConvertToSubtask}
+        onPromoteToTask={onPromoteToTask}
+        onClear={jest.fn()}
+      />,
+    );
+
+    expect(screen.getByLabelText('Reopen 1 task')).toBeTruthy();
+    await fireEvent.press(screen.getByTestId('tasks-bulk-complete'));
+    expect(onReopen).toHaveBeenCalledTimes(1);
+
+    await fireEvent.press(screen.getByTestId('tasks-bulk-bar-overflow-trigger'));
+    expect(screen.getByTestId('tasks-bulk-promote-task')).toBeTruthy();
+    expect(screen.queryByTestId('tasks-bulk-convert-subtask')).toBeNull();
+    await fireEvent.press(screen.getByTestId('tasks-bulk-promote-task'));
+    expect(onPromoteToTask).toHaveBeenCalledWith(doneSubtask);
+    await subView.unmount();
   });
 });
 
@@ -1899,7 +2079,8 @@ describe('Tasks Part 2 — Slice 6: Full TasksScreen integration (tablet Board d
     });
     expect(screen.getByText('1 selected')).toBeTruthy();
 
-    // Bulk Tag via shared TagPicker -> calls POST /api/v1/tasks/bulk with action: 'tag'.
+    // Bulk Tag via shared TagPicker (in ⋯ overflow) -> calls POST /api/v1/tasks/bulk with action: 'tag'.
+    await fireEvent.press(screen.getByTestId('tasks-bulk-bar-overflow-trigger'));
     await fireEvent.press(screen.getByTestId('tasks-bulk-tag'));
     await waitFor(() => {
       expect(screen.getByTestId('tasks-bulk-tag-picker-option-work')).toBeTruthy();
@@ -1918,7 +2099,7 @@ describe('Tasks Part 2 — Slice 6: Full TasksScreen integration (tablet Board d
       );
     });
     await fireEvent.press(screen.getByTestId('tasks-bulk-tag-picker-backdrop'));
-    await fireEvent.press(screen.getByTestId('tasks-bulk-clear'));
+    await fireEvent.press(screen.getByTestId('tasks-bulk-bar-clear'));
     expect(screen.queryByTestId('tasks-bulk-bar')).toBeNull();
 
     // 2. Long-press drag on List row reorders within Stage in manual order -> calls POST /api/v1/tasks/{id}/move!
@@ -2270,6 +2451,127 @@ describe('Tasks Part 2 — Slice 6: Full TasksScreen integration (tablet Board d
     });
     expect(screen.getByText('Switched sort to Manual to save order')).toBeTruthy();
     await listView.unmount();
+  });
+
+  it('#1214 AC3 & AC4: supports Select all, Bulk Complete+Undo, Bulk Snooze, and offline Bulk Delete cancel-by-ID Undo in TasksScreen', async () => {
+    resetToastStore();
+    const tempDir = await mkdtemp(path.join(tmpdir(), 'outpost-tasks-1214-bulk-'));
+    const driver = createNodeSqliteDriver();
+    const durableStore = await openDurableDatabase({
+      dbPath: path.join(tempDir, 'durable.db'),
+      driver,
+    });
+    const stagingStore = createDurableWave2StagingStore({ durableStore });
+    const registry = createPendingChangesRegistry();
+    registerTaskReplayRules(registry, { stagingStore, durableStore });
+    const queueEngine = createPendingChangesEngine({
+      instanceUrl: 'https://demo.outpost.test',
+      durableStore,
+      registry,
+      authSession: {
+        state: { status: 'signed_out', reason: 'initial' },
+        getAccessToken: async () => null,
+        refreshSession: async () => ({
+          status: 'transient_error',
+          error: new Error('offline'),
+        }),
+        signOut: async () => undefined,
+      },
+    });
+
+    try {
+      const t1 = makeTask({ id: 'tsk_b1', ref: 'T-91', column_id: 'col_inbox', title: 'Alpha task', etag: '"b-1"' });
+      const t2 = makeTask({ id: 'tsk_b2', ref: 'T-92', column_id: 'col_inbox', title: 'Beta task', etag: '"b-2"' });
+      const queryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false, gcTime: Infinity } },
+      });
+      queryClient.setQueryData(TASKS_QUERY_KEYS.stages('UTC'), [
+        makeStage({ id: 'col_inbox', name: 'Inbox', role: 'inbox' }),
+        makeStage({ id: 'col_done', name: 'Done', role: 'done' }),
+      ]);
+      queryClient.setQueryData(TASKS_QUERY_KEYS.list('all', 'UTC', []), [t1, t2]);
+
+      const view = await render(
+        <SafeAreaProvider
+          initialMetrics={{
+            frame: { x: 0, y: 0, width: 390, height: 844 },
+            insets: { top: 20, right: 0, bottom: 20, left: 0 },
+          }}
+        >
+          <QueryClientProvider client={queryClient}>
+            <ThemeProvider initialPaletteId="graphite" initialMode="light">
+              <TasksScreen
+                apiClient={null}
+                queueEngine={queueEngine}
+                stagingStore={stagingStore}
+                isOffline={true}
+                timezone="UTC"
+                now={() => new Date('2026-12-20T10:00:00Z')}
+              />
+              <ToastHost />
+            </ThemeProvider>
+          </QueryClientProvider>
+        </SafeAreaProvider>,
+      );
+
+      await waitFor(() => {
+        expect(screen.getByTestId('task-list-row-tsk_b1')).toBeTruthy();
+        expect(screen.getByTestId('task-list-row-tsk_b2')).toBeTruthy();
+      });
+
+      // Enter selection on t1, then press Select all -> selects both tasks!
+      await fireLongPressDrag('task-list-drag-tsk_b1', {
+        end: { translationX: 0, translationY: 0 },
+      });
+      await waitFor(() => {
+        expect(screen.getByText('1 selected')).toBeTruthy();
+      });
+      await fireEvent.press(screen.getByTestId('tasks-bulk-bar-select-all'));
+      expect(screen.getByText('2 selected')).toBeTruthy();
+
+      // Bulk Snooze offline -> queues TASK_SNOOZE for both tasks.
+      await fireEvent.press(screen.getByTestId('tasks-bulk-bar-overflow-trigger'));
+      await fireEvent.press(screen.getByTestId('tasks-bulk-snooze'));
+      await fireEvent.press(screen.getByTestId('tasks-bulk-snooze-preset-tomorrow'));
+      await waitFor(() => {
+        expect(screen.getByText('Snoozed 2 tasks · Offline')).toBeTruthy();
+      });
+
+      // Re-select both tasks and Bulk Delete offline -> shows "Moved 2 tasks to Trash · Offline"
+      // and tapping Undo cancels BOTH queued delete mutation IDs and restores both rows!
+      await fireLongPressDrag('task-list-drag-tsk_b1', {
+        end: { translationX: 0, translationY: 0 },
+      });
+      await fireEvent.press(screen.getByTestId('tasks-bulk-bar-select-all'));
+      await fireEvent.press(screen.getByTestId('tasks-bulk-delete'));
+
+      await waitFor(() => {
+        expect(screen.getByText('Moved 2 tasks to Trash · Offline')).toBeTruthy();
+        expect(screen.queryByTestId('task-list-row-tsk_b1')).toBeNull();
+        expect(screen.queryByTestId('task-list-row-tsk_b2')).toBeNull();
+      });
+
+      const snapBeforeUndo = await queueEngine.refreshSnapshot();
+      expect(
+        snapBeforeUndo.items.filter((i) => i.action === TASK_PENDING_ACTIONS.TASK_DELETE),
+      ).toHaveLength(2);
+
+      await fireEvent.press(screen.getByLabelText('Undo'));
+      await waitFor(() => {
+        expect(screen.getByTestId('task-list-row-tsk_b1')).toBeTruthy();
+        expect(screen.getByTestId('task-list-row-tsk_b2')).toBeTruthy();
+      });
+
+      const snapAfterUndo = await queueEngine.refreshSnapshot();
+      expect(
+        snapAfterUndo.items.filter((i) => i.action === TASK_PENDING_ACTIONS.TASK_DELETE),
+      ).toHaveLength(0);
+
+      await view.unmount();
+    } finally {
+      await durableStore.close();
+      await rm(tempDir, { recursive: true, force: true });
+    }
   });
 });
 

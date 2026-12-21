@@ -110,6 +110,7 @@ export {
   executeTaskUncomplete,
   executeUndoAddToTaskLink,
   executeUndoOfflineTaskDelete,
+  restoreTasksIntoListCaches,
   fetchLinkedTasks,
   fetchMultiLinkedTasks,
   fetchPagedTasksPage,
@@ -237,7 +238,11 @@ export {
   type TasksViewMode,
   type TimedReminderPreset,
 } from './types';
-export { TaskDetailPane, type TaskDetailPaneProps } from './TaskDetailPane';
+export {
+  TaskDetailPane,
+  type TaskDeletedEventInfo,
+  type TaskDetailPaneProps,
+} from './TaskDetailPane';
 export {
   TaskDescriptionConflictModal,
   type TaskDescriptionConflictModalProps,
