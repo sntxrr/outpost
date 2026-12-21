@@ -1,4 +1,5 @@
 import type { OutpostApiClient } from '@outpost/api-client';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react-native';
 import React from 'react';
 import { Dimensions, StyleSheet } from 'react-native';
@@ -1291,5 +1292,96 @@ describe('Settings -> SettingsScreen Calendar & Tasks wiring and Surface parity'
     }
 
     expect(resolvedBackgrounds.get('light')).not.toBe(resolvedBackgrounds.get('dark'));
+  });
+
+  it('notes Location -> Maps external_lookups_enabled preference status in CalendarSettingsScreen (#1148)', async () => {
+    const makeClient = (opts: { readonly userEnabled: boolean; readonly adminAllowed: boolean }) =>
+      ({
+        GET: jest.fn(async (path: string) => {
+          if (path === '/api/v1/me/capabilities') {
+            return {
+              data: {
+                capabilities: ['external_lookups_preference'],
+                features: { external_lookups: opts.adminAllowed },
+              },
+              response: { ok: true, status: 200, headers: new Headers() },
+            };
+          }
+          if (path === '/api/v1/me/preferences') {
+            return {
+              data: {
+                etag: '"prefs-maps-1"',
+                calendar_timezone: 'UTC',
+                calendar_week_start: 'sunday',
+                calendar_time_format: '12h',
+                calendar_date_format: 'mdy',
+                calendar_default_id: '',
+                calendar_birthdays_enabled: true,
+                calendar_tasks_enabled: true,
+                external_lookups_enabled: opts.userEnabled,
+              },
+              response: { ok: true, status: 200, headers: new Headers() },
+            };
+          }
+          return { data: { items: [] }, response: { ok: true, status: 200, headers: new Headers() } };
+        }),
+      }) as unknown as OutpostApiClient;
+
+    // 1) Enabled
+    const qc1 = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
+    const view1 = await render(
+      <SafeAreaProvider
+        initialMetrics={{ frame: { x: 0, y: 0, width: 390, height: 844 }, insets: { top: 20, right: 0, bottom: 20, left: 0 } }}
+      >
+        <QueryClientProvider client={qc1}>
+          <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="inset">
+            <CalendarSettingsScreen apiClient={makeClient({ userEnabled: true, adminAllowed: true })} calendars={[]} />
+          </ThemeProvider>
+        </QueryClientProvider>
+      </SafeAreaProvider>,
+    );
+    await waitFor(() => {
+      expect(screen.getByTestId('calendar-settings-maps-note')).toHaveTextContent(
+        /Allow optional external lookups/i,
+      );
+    });
+    expect(screen.getByTestId('calendar-settings-maps-status')).toHaveTextContent(/On/i);
+    await view1.unmount();
+
+    // 2) Disabled by user opt-out
+    const qc2 = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
+    const view2 = await render(
+      <SafeAreaProvider
+        initialMetrics={{ frame: { x: 0, y: 0, width: 390, height: 844 }, insets: { top: 20, right: 0, bottom: 20, left: 0 } }}
+      >
+        <QueryClientProvider client={qc2}>
+          <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="inset">
+            <CalendarSettingsScreen apiClient={makeClient({ userEnabled: false, adminAllowed: true })} calendars={[]} />
+          </ThemeProvider>
+        </QueryClientProvider>
+      </SafeAreaProvider>,
+    );
+    await waitFor(() => {
+      expect(screen.getByTestId('calendar-settings-maps-status')).toHaveTextContent(/Off/i);
+    });
+    await view2.unmount();
+
+    // 3) Disabled by Admin
+    const qc3 = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
+    const view3 = await render(
+      <SafeAreaProvider
+        initialMetrics={{ frame: { x: 0, y: 0, width: 390, height: 844 }, insets: { top: 20, right: 0, bottom: 20, left: 0 } }}
+      >
+        <QueryClientProvider client={qc3}>
+          <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="inset">
+            <CalendarSettingsScreen apiClient={makeClient({ userEnabled: true, adminAllowed: false })} calendars={[]} />
+          </ThemeProvider>
+        </QueryClientProvider>
+      </SafeAreaProvider>,
+    );
+    await waitFor(() => {
+      expect(screen.getByTestId('calendar-settings-maps-status')).toHaveTextContent(/Admin/i);
+    });
+    await view3.unmount();
   });
 });

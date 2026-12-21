@@ -1,19 +1,17 @@
 import { newIdempotencyKey, type OutpostApiClient } from '@outpost/api-client';
 import { QueryClientContext } from '@tanstack/react-query';
 import { Check, ChevronDown, Link2, Mail, MapPin, SlidersHorizontal, X } from 'lucide-react-native';
-import React, { useCallback, useContext, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import {
   FlatList,
   Modal,
   Pressable,
-  ScrollView,
   StyleSheet,
   Switch,
   Text,
   TextInput,
   View,
 } from 'react-native';
-import { KeyboardAvoidingView } from 'react-native-keyboard-controller';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import {
@@ -28,12 +26,14 @@ import {
   isValidCivilDate,
   nextWholeHourWallRange,
   safeSwatchColor,
+  serializeRecurrenceRuleToApi,
   shiftEndForStartChange,
   splitWallDateTime,
   validateAllDayRange,
   validateTimedRange,
   type CalendarDateTimePreferences,
   type CalendarResource,
+  type RecurrenceRule,
 } from '@/calendar-primitives';
 import { useOptionalCoreRuntime, useOptionalMobileRuntime } from '@/core';
 import { useResponsiveLayout } from '@/layout';
@@ -45,7 +45,10 @@ import type { DurableWave2StagingStore } from '@/storage';
 import {
   HairlineDivider,
   MODAL_SUPPORTED_ORIENTATIONS,
-  shadowTokenToStyle,
+  SwipeDismissSheet,
+  SwipeDismissSheetScrollView,
+  confirmDiscardChanges,
+  useSwipeDismissSheet,
 } from '@/surfaces';
 import {
   chromeMetrics as designChromeMetrics,
@@ -302,6 +305,16 @@ export function AllWritableCalendarPicker({
   );
 }
 
+export interface CalendarQuickCreateExtras {
+  readonly recurrence?: RecurrenceRule;
+  readonly conferenceUrl?: string;
+  readonly availability?: 'busy' | 'free';
+  readonly attendees?: readonly string[];
+  readonly reminders?: readonly { readonly minutes: string; readonly position?: number }[];
+  readonly description?: string;
+  readonly unlinkEmail?: boolean;
+}
+
 export interface CalendarQuickCreateSheetProps {
   readonly visible: boolean;
   /** Optional pre-filled event title (e.g. from Email "Add to calendar"). */
@@ -336,6 +349,16 @@ export interface CalendarQuickCreateSheetProps {
   readonly queueEngine?: PendingChangesEngine | null;
   readonly wave2StagingStore?: DurableWave2StagingStore | null;
   readonly isOffline?: boolean;
+  /** Optional pre-populated draft when collapsing back from Full Event Editor. */
+  readonly initialDraftOverride?: CalendarEventEditorDraft | null;
+  /** Optional Full Event Editor fields carried back when collapsing from Full -> Quick. */
+  readonly fullExtras?: CalendarQuickCreateExtras | null;
+  /** Marks the draft as already dirty (e.g. unsaved edits made in Full Event Editor before collapsing). */
+  readonly externalDirty?: boolean;
+  /** Notifies an enclosing hierarchical sheet whenever any field or dirty state changes. */
+  readonly onDraftChange?: (draft: CalendarEventEditorDraft, dirty: boolean) => void;
+  /** When true, renders directly inside an enclosing `SwipeDismissSheet` without nesting another sheet. */
+  readonly embeddedInSheet?: boolean;
   /** Hands off ALL entered fields directly into `CalendarEventEditorSheet` without saving. */
   readonly onMoreOptions: (draft: CalendarEventEditorDraft) => void;
   /** Called after explicit Save succeeds online or queues offline via `#1113`. */
@@ -401,11 +424,30 @@ function buildInitialQuickDraft(options: {
   };
 }
 
+function quickDraftsEqual(
+  a: CalendarEventEditorDraft,
+  b: CalendarEventEditorDraft,
+): boolean {
+  return (
+    a.summary === b.summary &&
+    a.calendarId === b.calendarId &&
+    a.allDay === b.allDay &&
+    a.startDate === b.startDate &&
+    a.startTime === b.startTime &&
+    a.endDate === b.endDate &&
+    a.endTime === b.endTime &&
+    (a.location ?? '') === (b.location ?? '') &&
+    (a.url ?? '') === (b.url ?? '') &&
+    (a.linkedEmail?.messageId ?? '') === (b.linkedEmail?.messageId ?? '')
+  );
+}
+
 /**
- * Fast `+ New` Quick-Create sheet for Calendar (#1120):
+ * Fast `+ New` Quick-Create sheet for Calendar (#1120, #1148):
  * - Title, date, start/end time (or All day), and writable calendar picker (local & synced)
  * - Explicit Save button (never auto-saves on dismiss)
- * - `"More options"` hands off all entered fields into `CalendarEventEditorSheet`
+ * - `"More options"` or swipe-up hands off all entered fields into `CalendarEventEditorSheet`
+ * - Presented inside `SwipeDismissSheet` with unsaved-changes confirmation when closing dirty edits
  * - Supports all 3 tablet Surface styles (`inset`, `hybrid`, `flat`) + single `Phone look`
  */
 export function CalendarQuickCreateSheet({
@@ -428,6 +470,11 @@ export function CalendarQuickCreateSheet({
   queueEngine: explicitQueueEngine,
   wave2StagingStore: explicitStagingStore,
   isOffline: explicitIsOffline,
+  initialDraftOverride,
+  fullExtras = null,
+  externalDirty = false,
+  onDraftChange,
+  embeddedInSheet = false,
   onMoreOptions,
   onSaved,
   onClose,
@@ -437,9 +484,8 @@ export function CalendarQuickCreateSheet({
   const mobileRuntime = useOptionalMobileRuntime();
   const queryClient = useContext(QueryClientContext);
   const layout = useResponsiveLayout();
-  const insets = useSafeAreaInsets();
   const { theme, surface } = useTheme();
-  const { colors, radii, shadows, spacing, typography } = theme;
+  const { colors, radii } = theme;
 
   const apiClient =
     explicitApiClient !== undefined ? explicitApiClient : (coreRuntime?.apiClient ?? null);
@@ -458,7 +504,7 @@ export function CalendarQuickCreateSheet({
 
   const resolvedTz = deviceTimeZone || dateTimePrefs.timezone || getDeviceTimeZone();
 
-  const [draft, setDraft] = useState<CalendarEventEditorDraft>(() =>
+  const buildSeedDraft = () =>
     buildInitialQuickDraft({
       initialSummary,
       initialAllDay,
@@ -473,7 +519,13 @@ export function CalendarQuickCreateSheet({
       calendars,
       timezone: resolvedTz,
       now,
-    }),
+    });
+
+  const [baselineDraft, setBaselineDraft] = useState<CalendarEventEditorDraft>(() =>
+    buildSeedDraft(),
+  );
+  const [draft, setDraft] = useState<CalendarEventEditorDraft>(
+    () => initialDraftOverride ?? baselineDraft,
   );
   const [openKey, setOpenKey] = useState('');
   const nextOpenKey = visible
@@ -481,26 +533,27 @@ export function CalendarQuickCreateSheet({
     : '';
   if (visible && openKey !== nextOpenKey) {
     setOpenKey(nextOpenKey);
-    setDraft(
-      buildInitialQuickDraft({
-        initialSummary,
-        initialAllDay,
-        initialDate,
-        initialEndDate,
-        initialStartTime,
-        initialEndTime,
-        initialLocation,
-        initialUrl,
-        initialLinkedEmail,
-        defaultCalendarId,
-        calendars,
-        timezone: resolvedTz,
-        now,
-      }),
-    );
+    const seed = buildSeedDraft();
+    setBaselineDraft(seed);
+    setDraft(initialDraftOverride ?? seed);
   } else if (!visible && openKey !== '') {
     setOpenKey('');
   }
+
+  const hasUnsavedChanges = externalDirty || !quickDraftsEqual(draft, baselineDraft);
+  const quickIsDirty = !quickDraftsEqual(draft, baselineDraft);
+
+  const updateDraft = useCallback(
+    (updater: (prev: CalendarEventEditorDraft) => CalendarEventEditorDraft) => {
+      setDraft(updater);
+    },
+    [],
+  );
+
+  useEffect(() => {
+    if (!visible) return;
+    onDraftChange?.(draft, quickIsDirty);
+  }, [draft, onDraftChange, quickIsDirty, visible]);
 
   const [picker, setPicker] = useState<null | 'date' | 'startTime' | 'endTime'>(null);
   const [busy, setBusy] = useState(false);
@@ -510,7 +563,7 @@ export function CalendarQuickCreateSheet({
   const idempotencyKeyRef = useRef<{ readonly fingerprint: string; readonly key: string } | null>(
     null,
   );
-  const draftFingerprint = `${openKey}|${draft.summary.trim()}|${draft.calendarId}|${draft.allDay}|${draft.startDate}|${draft.startTime}|${draft.endDate}|${draft.endTime}|${draft.timezone}|${draft.linkedEmail?.messageId ?? ''}`;
+  const draftFingerprint = `${openKey}|${draft.summary.trim()}|${draft.calendarId}|${draft.allDay}|${draft.startDate}|${draft.startTime}|${draft.endDate}|${draft.endTime}|${draft.timezone}|${draft.location ?? ''}|${draft.url ?? ''}|${draft.linkedEmail?.messageId ?? ''}|${fullExtras?.description ?? ''}|${fullExtras?.conferenceUrl ?? ''}|${fullExtras?.availability ?? ''}|${fullExtras?.recurrence?.frequency ?? ''}|${fullExtras?.reminders?.map((r) => r.minutes).join(',') ?? ''}`;
 
   const writableCalendars = useMemo(() => filterWritableCalendars(calendars), [calendars]);
   const effectiveCalendarId = useMemo(() => {
@@ -525,29 +578,45 @@ export function CalendarQuickCreateSheet({
     [effectiveCalendarId, writableCalendars],
   );
 
-  const handleStartTimeChange = useCallback((nextStartTime: string) => {
-    setDraft((prev) => {
-      const prevStartWall = combineWallDateTime(prev.startDate, prev.startTime);
-      const prevEndWall = combineWallDateTime(prev.endDate, prev.endTime);
-      const nextStartWall = combineWallDateTime(prev.startDate, nextStartTime);
-      const shiftedEnd = shiftEndForStartChange(
-        prevStartWall,
-        prevEndWall,
-        nextStartWall,
-        false,
-      );
-      const shiftedParts = splitWallDateTime(shiftedEnd);
-      return {
-        ...prev,
-        startTime: nextStartTime,
-        endDate: shiftedParts.date || prev.endDate,
-        endTime: shiftedParts.time || prev.endTime,
-      };
-    });
-  }, []);
+  const handleStartTimeChange = useCallback(
+    (nextStartTime: string) => {
+      updateDraft((prev) => {
+        const prevStartWall = combineWallDateTime(prev.startDate, prev.startTime);
+        const prevEndWall = combineWallDateTime(prev.endDate, prev.endTime);
+        const nextStartWall = combineWallDateTime(prev.startDate, nextStartTime);
+        const shiftedEnd = shiftEndForStartChange(
+          prevStartWall,
+          prevEndWall,
+          nextStartWall,
+          false,
+        );
+        const shiftedParts = splitWallDateTime(shiftedEnd);
+        return {
+          ...prev,
+          startTime: nextStartTime,
+          endDate: shiftedParts.date || prev.endDate,
+          endTime: shiftedParts.time || prev.endTime,
+        };
+      });
+    },
+    [updateDraft],
+  );
 
   const handleSave = useCallback(async () => {
     if (busy) return;
+    // If Full Editor extras require guest confirmation or offline recurrence validation,
+    // expand back to Full Editor so the user completes Save with full context.
+    if (
+      (fullExtras?.attendees && fullExtras.attendees.length > 0) ||
+      (isOffline && fullExtras?.recurrence && fullExtras.recurrence.frequency !== 'none')
+    ) {
+      setErrorMessage(null);
+      onMoreOptions({
+        ...draft,
+        calendarId: effectiveCalendarId,
+      });
+      return;
+    }
     const summary = draft.summary.trim();
     if (!summary) {
       setErrorMessage('Enter an event title.');
@@ -580,6 +649,27 @@ export function CalendarQuickCreateSheet({
       end = endWall.length === 16 ? `${endWall}:00` : endWall;
     }
 
+    const extraAlarmOffsets = (fullExtras?.reminders ?? []).flatMap((r) => {
+      const n = Number(r.minutes.trim());
+      if (!Number.isFinite(n) || n < 0 || Math.floor(n) !== n) {
+        return [];
+      }
+      return [
+        {
+          minutes_before: n,
+          ...(typeof r.position === 'number' ? { position: r.position } : {}),
+        },
+      ];
+    });
+    const extraRecurrence =
+      fullExtras?.recurrence && fullExtras.recurrence.frequency !== 'none'
+        ? serializeRecurrenceRuleToApi(fullExtras.recurrence)
+        : undefined;
+    const createLinkedEmailId =
+      !fullExtras?.unlinkEmail && draft.linkedEmail?.messageId
+        ? draft.linkedEmail.messageId
+        : undefined;
+
     if (
       !idempotencyKeyRef.current ||
       idempotencyKeyRef.current.fingerprint !== draftFingerprint
@@ -608,10 +698,14 @@ export function CalendarQuickCreateSheet({
             end,
             ...(!draft.allDay ? { timezone: draft.timezone } : {}),
             ...(draft.location?.trim() ? { location: draft.location.trim() } : {}),
-            ...(draft.url?.trim() ? { url: draft.url.trim() } : {}),
-            ...(draft.linkedEmail?.messageId
-              ? { linked_email_id: draft.linkedEmail.messageId }
+            ...(fullExtras?.conferenceUrl?.trim()
+              ? { conference_url: fullExtras.conferenceUrl.trim() }
               : {}),
+            ...(draft.url?.trim() ? { url: draft.url.trim() } : {}),
+            ...(fullExtras?.description ? { description: fullExtras.description } : {}),
+            ...(createLinkedEmailId ? { linked_email_id: createLinkedEmailId } : {}),
+            ...(fullExtras?.availability ? { availability: fullExtras.availability } : {}),
+            ...(extraAlarmOffsets.length > 0 ? { alarm_offsets: extraAlarmOffsets } : {}),
           },
           isRecurring: false,
           isSyncedCalendar: Boolean(selectedCalendar?.sync_connection_id),
@@ -636,10 +730,15 @@ export function CalendarQuickCreateSheet({
           end,
           ...(!draft.allDay ? { timezone: draft.timezone } : {}),
           ...(draft.location?.trim() ? { location: draft.location.trim() } : {}),
-          ...(draft.url?.trim() ? { url: draft.url.trim() } : {}),
-          ...(draft.linkedEmail?.messageId
-            ? { linked_email_id: draft.linkedEmail.messageId }
+          ...(fullExtras?.conferenceUrl?.trim()
+            ? { conference_url: fullExtras.conferenceUrl.trim() }
             : {}),
+          ...(draft.url?.trim() ? { url: draft.url.trim() } : {}),
+          ...(fullExtras?.description ? { description: fullExtras.description } : {}),
+          ...(createLinkedEmailId ? { linked_email_id: createLinkedEmailId } : {}),
+          ...(fullExtras?.availability ? { availability: fullExtras.availability } : {}),
+          ...(extraAlarmOffsets.length > 0 ? { alarm_offsets: extraAlarmOffsets } : {}),
+          ...(extraRecurrence ? { recurrence: extraRecurrence } : {}),
         },
         { idempotencyKey },
       );
@@ -664,8 +763,10 @@ export function CalendarQuickCreateSheet({
     draft,
     draftFingerprint,
     effectiveCalendarId,
+    fullExtras,
     isOffline,
     onClose,
+    onMoreOptions,
     onSaved,
     queryClient,
     queueEngine,
@@ -681,124 +782,216 @@ export function CalendarQuickCreateSheet({
     });
   }, [draft, effectiveCalendarId, onMoreOptions]);
 
-  // Surface-style framing: 3 tablet Surface styles vs single Phone look (safe-area aware)
+  // Surface-style framing: 3 tablet Surface styles vs single Phone look
   const effectiveSurface = layout.isPhone ? 'phone' : surface;
   const metrics = allSurfaceMetrics[effectiveSurface];
   const isInset = !layout.isPhone && effectiveSurface === 'inset';
   const isHybrid = !layout.isPhone && effectiveSurface === 'hybrid';
-  const sheetRadius = layout.isPhone ? 0 : isInset || isHybrid ? radii.lg : radii.none;
+  const sheetRadius = layout.isPhone ? radii.xl : isInset || isHybrid ? radii.lg : radii.none;
   const sheetBg = isInset ? colors.bgElevated : colors.bgCanvas;
-  const sheetShadow = isInset ? shadowTokenToStyle(shadows.shadowOverlay) : undefined;
 
   if (!visible) return null;
 
+  const confirmDiscard = () => confirmDiscardChanges();
+
+  const innerContent = (
+    <QuickCreateSheetContent
+      draft={draft}
+      effectiveCalendarId={effectiveCalendarId}
+      calendars={calendars}
+      dateTimePrefs={dateTimePrefs}
+      metrics={metrics}
+      busy={busy}
+      errorMessage={errorMessage}
+      picker={picker}
+      setPicker={setPicker}
+      setErrorMessage={setErrorMessage}
+      updateDraft={updateDraft}
+      handleStartTimeChange={handleStartTimeChange}
+      handleMoreOptions={handleMoreOptions}
+      handleSave={handleSave}
+      onClose={onClose}
+    />
+  );
+
+  if (embeddedInSheet) {
+    return innerContent;
+  }
+
   return (
-    <Modal
+    <SwipeDismissSheet
       visible={visible}
-      transparent
-      animationType="fade"
-      supportedOrientations={MODAL_SUPPORTED_ORIENTATIONS}
-      onRequestClose={onClose}
+      onDismiss={onClose}
+      confirmDismiss={hasUnsavedChanges ? confirmDiscard : undefined}
+      onSwipeUp={handleMoreOptions}
+      backdropAccessibilityLabel="Close quick create"
+      tabletMaxWidth={460}
+      testID="calendar-quick-create"
+      sheetTestID={testID}
+      sheetStyle={{
+        backgroundColor: sheetBg,
+        ...(layout.isPhone ? {} : { borderRadius: sheetRadius }),
+      }}
     >
-      <KeyboardAvoidingView
-        behavior="padding"
+      {innerContent}
+    </SwipeDismissSheet>
+  );
+}
+
+interface QuickCreateSheetContentProps {
+  readonly draft: CalendarEventEditorDraft;
+  readonly effectiveCalendarId: string;
+  readonly calendars: readonly CalendarResource[];
+  readonly dateTimePrefs: Partial<CalendarDateTimePreferences>;
+  readonly metrics: (typeof allSurfaceMetrics)[keyof typeof allSurfaceMetrics];
+  readonly busy: boolean;
+  readonly errorMessage: string | null;
+  readonly picker: null | 'date' | 'startTime' | 'endTime';
+  readonly setPicker: (picker: null | 'date' | 'startTime' | 'endTime') => void;
+  readonly setErrorMessage: (message: string | null) => void;
+  readonly updateDraft: (
+    updater: (prev: CalendarEventEditorDraft) => CalendarEventEditorDraft,
+  ) => void;
+  readonly handleStartTimeChange: (nextStartTime: string) => void;
+  readonly handleMoreOptions: () => void;
+  readonly handleSave: () => Promise<void>;
+  readonly onClose: () => void;
+}
+
+function QuickCreateSheetContent({
+  draft,
+  effectiveCalendarId,
+  calendars,
+  dateTimePrefs,
+  metrics,
+  busy,
+  errorMessage,
+  picker,
+  setPicker,
+  setErrorMessage,
+  updateDraft,
+  handleStartTimeChange,
+  handleMoreOptions,
+  handleSave,
+  onClose,
+}: QuickCreateSheetContentProps) {
+  const hostSheet = useSwipeDismissSheet();
+  const { theme } = useTheme();
+  const { colors, radii, spacing, typography } = theme;
+
+  const handleRequestClose = useCallback(() => {
+    if (hostSheet) {
+      hostSheet.dismiss();
+      return;
+    }
+    onClose();
+  }, [hostSheet, onClose]);
+
+  return (
+    <View style={styles.contentRoot}>
+      <View
         style={[
-          styles.backdrop,
-          layout.isPhone ? styles.backdropPhone : styles.backdropTablet,
+          styles.header,
+          {
+            borderBottomColor: colors.borderHairline,
+            paddingHorizontal: metrics.contentPaddingHorizontal,
+          },
         ]}
       >
+        <Text style={[typography.heading, { color: colors.textPrimary }]}>New event</Text>
         <Pressable
-          testID="calendar-quick-create-backdrop"
-          onPress={onClose}
+          testID="calendar-quick-create-cancel"
+          onPress={handleRequestClose}
           accessibilityRole="button"
-          accessibilityLabel="Close quick create"
-          style={[StyleSheet.absoluteFill, { backgroundColor: colors.overlayScrim }]}
-        />
-
-        <View
-          testID={testID}
-          style={[
-            styles.sheet,
-            layout.isPhone ? styles.sheetPhone : styles.sheetTablet,
-            {
-              backgroundColor: sheetBg,
-              borderColor: colors.borderStrong,
-              borderRadius: sheetRadius,
-              borderWidth: layout.isPhone ? 0 : 1,
-              borderTopWidth: layout.isPhone ? StyleSheet.hairlineWidth : 1,
-              paddingBottom: Math.max(insets.bottom, spacing.md),
-              paddingLeft: layout.isPhone ? insets.left : 0,
-              paddingRight: layout.isPhone ? insets.right : 0,
-            },
-            sheetShadow,
-          ]}
+          accessibilityLabel="Cancel"
+          style={styles.closeButton}
         >
-          <View
+          <X size={18} color={colors.textSecondary} strokeWidth={2} />
+        </Pressable>
+      </View>
+
+      <SwipeDismissSheetScrollView
+        testID="calendar-quick-create-scroll"
+        gestureTestID="calendar-quick-create-scroll-native"
+        keyboardShouldPersistTaps="handled"
+        contentContainerStyle={[
+          styles.body,
+          {
+            paddingHorizontal: metrics.contentPaddingHorizontal,
+            paddingVertical: spacing.md,
+            gap: spacing.md,
+          },
+        ]}
+      >
+        <View style={styles.field}>
+          <Text style={[typography.caption, { color: colors.textSecondary }]}>Title</Text>
+          <TextInput
+            testID="calendar-quick-create-title"
+            value={draft.summary}
+            onChangeText={(text) => {
+              setErrorMessage(null);
+              updateDraft((prev) => ({ ...prev, summary: text }));
+            }}
+            placeholder="New event"
+            placeholderTextColor={colors.textMuted}
+            maxLength={255}
+            returnKeyType="done"
+            accessibilityLabel="Event title"
             style={[
-              styles.header,
+              typography.bodyMedium,
+              styles.input,
               {
-                borderBottomColor: colors.borderHairline,
-                paddingHorizontal: metrics.contentPaddingHorizontal,
+                color: colors.textPrimary,
+                backgroundColor: colors.bgCanvas,
+                borderColor: colors.borderStrong,
+                borderRadius: radii.sm,
+              },
+            ]}
+          />
+        </View>
+
+        <View style={styles.field}>
+          <Text style={[typography.caption, { color: colors.textSecondary }]}>Date</Text>
+          <Pressable
+            testID="calendar-quick-create-date"
+            onPress={() => setPicker('date')}
+            accessibilityRole="button"
+            accessibilityLabel="Event date"
+            style={[
+              styles.pickerTrigger,
+              {
+                backgroundColor: colors.bgCanvas,
+                borderColor: colors.borderStrong,
+                borderRadius: radii.sm,
               },
             ]}
           >
-            <Text style={[typography.heading, { color: colors.textPrimary }]}>New event</Text>
-            <Pressable
-              testID="calendar-quick-create-cancel"
-              onPress={onClose}
-              accessibilityRole="button"
-              accessibilityLabel="Cancel"
-              style={styles.closeButton}
-            >
-              <X size={18} color={colors.textSecondary} strokeWidth={2} />
-            </Pressable>
-          </View>
+            <Text style={[typography.bodyMedium, { color: colors.textPrimary }]}>
+              {formatWallDate(draft.startDate, dateTimePrefs, 'medium') || draft.startDate}
+            </Text>
+          </Pressable>
+        </View>
 
-          <ScrollView
-            keyboardShouldPersistTaps="handled"
-            contentContainerStyle={[
-              styles.body,
-              {
-                paddingHorizontal: metrics.contentPaddingHorizontal,
-                paddingVertical: spacing.md,
-                gap: spacing.md,
-              },
-            ]}
-          >
-            <View style={styles.field}>
-              <Text style={[typography.caption, { color: colors.textSecondary }]}>Title</Text>
-              <TextInput
-                testID="calendar-quick-create-title"
-                value={draft.summary}
-                onChangeText={(text) => {
-                  setErrorMessage(null);
-                  setDraft((prev) => ({ ...prev, summary: text }));
-                }}
-                placeholder="New event"
-                placeholderTextColor={colors.textMuted}
-                maxLength={255}
-                returnKeyType="done"
-                accessibilityLabel="Event title"
-                style={[
-                  typography.bodyMedium,
-                  styles.input,
-                  {
-                    color: colors.textPrimary,
-                    backgroundColor: colors.bgCanvas,
-                    borderColor: colors.borderStrong,
-                    borderRadius: radii.sm,
-                  },
-                ]}
-              />
-            </View>
+        <View style={styles.switchRow}>
+          <Text style={[typography.body, { color: colors.textPrimary }]}>All day</Text>
+          <Switch
+            testID="calendar-quick-create-all-day"
+            value={draft.allDay}
+            onValueChange={(next) =>
+              updateDraft((prev) => ({ ...prev, allDay: next, endDate: prev.startDate }))
+            }
+          />
+        </View>
 
-            <View style={styles.field}>
-              <Text style={[typography.caption, { color: colors.textSecondary }]}>Date</Text>
+        {!draft.allDay ? (
+          <View style={styles.timeRow}>
+            <View style={[styles.field, styles.half]}>
+              <Text style={[typography.caption, { color: colors.textSecondary }]}>Start</Text>
               <Pressable
-                testID="calendar-quick-create-date"
-                onPress={() => setPicker('date')}
+                testID="calendar-quick-create-start-time"
+                onPress={() => setPicker('startTime')}
                 accessibilityRole="button"
-                accessibilityLabel="Event date"
+                accessibilityLabel="Start time"
                 style={[
                   styles.pickerTrigger,
                   {
@@ -809,277 +1002,240 @@ export function CalendarQuickCreateSheet({
                 ]}
               >
                 <Text style={[typography.bodyMedium, { color: colors.textPrimary }]}>
-                  {formatWallDate(draft.startDate, dateTimePrefs, 'medium') || draft.startDate}
+                  {formatWallTime(
+                    combineWallDateTime(draft.startDate, draft.startTime),
+                    dateTimePrefs,
+                  )}
                 </Text>
               </Pressable>
             </View>
 
-            <View style={styles.switchRow}>
-              <Text style={[typography.body, { color: colors.textPrimary }]}>All day</Text>
-              <Switch
-                testID="calendar-quick-create-all-day"
-                value={draft.allDay}
-                onValueChange={(next) =>
-                  setDraft((prev) => ({ ...prev, allDay: next, endDate: prev.startDate }))
-                }
-              />
+            <View style={[styles.field, styles.half]}>
+              <Text style={[typography.caption, { color: colors.textSecondary }]}>End</Text>
+              <Pressable
+                testID="calendar-quick-create-end-time"
+                onPress={() => setPicker('endTime')}
+                accessibilityRole="button"
+                accessibilityLabel="End time"
+                style={[
+                  styles.pickerTrigger,
+                  {
+                    backgroundColor: colors.bgCanvas,
+                    borderColor: colors.borderStrong,
+                    borderRadius: radii.sm,
+                  },
+                ]}
+              >
+                <Text style={[typography.bodyMedium, { color: colors.textPrimary }]}>
+                  {formatWallTime(
+                    combineWallDateTime(draft.endDate || draft.startDate, draft.endTime),
+                    dateTimePrefs,
+                  )}
+                </Text>
+              </Pressable>
             </View>
+          </View>
+        ) : null}
 
-            {!draft.allDay ? (
-              <View style={styles.timeRow}>
-                <View style={[styles.field, styles.half]}>
-                  <Text style={[typography.caption, { color: colors.textSecondary }]}>Start</Text>
-                  <Pressable
-                    testID="calendar-quick-create-start-time"
-                    onPress={() => setPicker('startTime')}
-                    accessibilityRole="button"
-                    accessibilityLabel="Start time"
-                    style={[
-                      styles.pickerTrigger,
-                      {
-                        backgroundColor: colors.bgCanvas,
-                        borderColor: colors.borderStrong,
-                        borderRadius: radii.sm,
-                      },
-                    ]}
-                  >
-                    <Text style={[typography.bodyMedium, { color: colors.textPrimary }]}>
-                      {formatWallTime(
-                        combineWallDateTime(draft.startDate, draft.startTime),
-                        dateTimePrefs,
-                      )}
-                    </Text>
-                  </Pressable>
-                </View>
+        <AllWritableCalendarPicker
+          testID="calendar-quick-create-calendar"
+          value={effectiveCalendarId}
+          calendars={calendars}
+          onChange={(calId) => updateDraft((prev) => ({ ...prev, calendarId: calId }))}
+        />
 
-                <View style={[styles.field, styles.half]}>
-                  <Text style={[typography.caption, { color: colors.textSecondary }]}>End</Text>
-                  <Pressable
-                    testID="calendar-quick-create-end-time"
-                    onPress={() => setPicker('endTime')}
-                    accessibilityRole="button"
-                    accessibilityLabel="End time"
-                    style={[
-                      styles.pickerTrigger,
-                      {
-                        backgroundColor: colors.bgCanvas,
-                        borderColor: colors.borderStrong,
-                        borderRadius: radii.sm,
-                      },
-                    ]}
-                  >
-                    <Text style={[typography.bodyMedium, { color: colors.textPrimary }]}>
-                      {formatWallTime(
-                        combineWallDateTime(draft.endDate || draft.startDate, draft.endTime),
-                        dateTimePrefs,
-                      )}
-                    </Text>
-                  </Pressable>
-                </View>
-              </View>
-            ) : null}
-
-            <AllWritableCalendarPicker
-              testID="calendar-quick-create-calendar"
-              value={effectiveCalendarId}
-              calendars={calendars}
-              onChange={(calId) => setDraft((prev) => ({ ...prev, calendarId: calId }))}
-            />
-
-            {draft.location?.trim() ? (
-              <View
-                testID="calendar-quick-location"
-                style={[
-                  styles.linkedEmailRow,
-                  {
-                    backgroundColor: colors.bgSubtle,
-                    borderColor: colors.borderHairline,
-                    borderRadius: radii.sm,
-                  },
-                ]}
-              >
-                <MapPin size={14} color={colors.textSecondary} strokeWidth={1.9} />
-                <View style={styles.linkedEmailTextCol}>
-                  <Text style={[typography.micro, { color: colors.textMuted }]}>Location</Text>
-                  <Text
-                    numberOfLines={1}
-                    style={[typography.caption, { color: colors.textPrimary }]}
-                  >
-                    {draft.location.trim()}
-                  </Text>
-                </View>
-                <Pressable
-                  testID="calendar-quick-remove-location"
-                  onPress={() => setDraft((prev) => ({ ...prev, location: undefined }))}
-                  hitSlop={6}
-                  accessibilityRole="button"
-                  accessibilityLabel="Remove suggested location"
-                >
-                  <X size={14} color={colors.textMuted} strokeWidth={2} />
-                </Pressable>
-              </View>
-            ) : null}
-
-            {draft.url?.trim() ? (
-              <View
-                testID="calendar-quick-url"
-                style={[
-                  styles.linkedEmailRow,
-                  {
-                    backgroundColor: colors.bgSubtle,
-                    borderColor: colors.borderHairline,
-                    borderRadius: radii.sm,
-                  },
-                ]}
-              >
-                <Link2 size={14} color={colors.textSecondary} strokeWidth={1.9} />
-                <View style={styles.linkedEmailTextCol}>
-                  <Text style={[typography.micro, { color: colors.textMuted }]}>Link</Text>
-                  <Text
-                    numberOfLines={1}
-                    style={[typography.caption, { color: colors.textPrimary }]}
-                  >
-                    {draft.url.trim()}
-                  </Text>
-                </View>
-                <Pressable
-                  testID="calendar-quick-remove-url"
-                  onPress={() => setDraft((prev) => ({ ...prev, url: undefined }))}
-                  hitSlop={6}
-                  accessibilityRole="button"
-                  accessibilityLabel="Remove suggested link"
-                >
-                  <X size={14} color={colors.textMuted} strokeWidth={2} />
-                </Pressable>
-              </View>
-            ) : null}
-
-            {draft.linkedEmail ? (
-              <View
-                testID="calendar-quick-linked-email"
-                style={[
-                  styles.linkedEmailRow,
-                  {
-                    backgroundColor: colors.bgSubtle,
-                    borderColor: colors.borderHairline,
-                    borderRadius: radii.sm,
-                  },
-                ]}
-              >
-                <Mail size={14} color={colors.textSecondary} strokeWidth={1.9} />
-                <View style={styles.linkedEmailTextCol}>
-                  <Text style={[typography.micro, { color: colors.textMuted }]}>
-                    Linked email (private)
-                  </Text>
-                  <Text
-                    numberOfLines={1}
-                    style={[typography.caption, { color: colors.textPrimary }]}
-                  >
-                    {draft.linkedEmail.subject || draft.linkedEmail.sender || draft.linkedEmail.messageId}
-                  </Text>
-                </View>
-                <Pressable
-                  testID="calendar-quick-unlink-email"
-                  onPress={() => setDraft((prev) => ({ ...prev, linkedEmail: null }))}
-                  hitSlop={6}
-                  accessibilityRole="button"
-                  accessibilityLabel="Remove linked email"
-                >
-                  <X size={14} color={colors.textMuted} strokeWidth={2} />
-                </Pressable>
-              </View>
-            ) : null}
-
-            {errorMessage ? (
-              <Text
-                testID="calendar-quick-create-error"
-                accessibilityRole="alert"
-                style={[typography.caption, { color: colors.statusErr }]}
-              >
-                {errorMessage}
-              </Text>
-            ) : null}
-          </ScrollView>
-
-          <HairlineDivider />
-
+        {draft.location?.trim() ? (
           <View
+            testID="calendar-quick-location"
             style={[
-              styles.footer,
+              styles.linkedEmailRow,
               {
-                paddingHorizontal: metrics.contentPaddingHorizontal,
-                paddingTop: spacing.sm,
+                backgroundColor: colors.bgSubtle,
+                borderColor: colors.borderHairline,
+                borderRadius: radii.sm,
               },
             ]}
           >
-            <Pressable
-              testID="calendar-quick-create-more-options"
-              onPress={handleMoreOptions}
-              accessibilityRole="button"
-              accessibilityLabel="More options"
-              style={({ pressed }) => [
-                styles.secondaryBtn,
-                {
-                  borderColor: colors.borderStrong,
-                  backgroundColor: pressed ? colors.bgHover : colors.bgSubtle,
-                  borderRadius: radii.sm,
-                },
-              ]}
-            >
-              <SlidersHorizontal size={14} color={colors.textSecondary} strokeWidth={1.9} />
-              <Text style={[typography.bodyMedium, { color: colors.textPrimary }]}>
-                More options
+            <MapPin size={14} color={colors.textSecondary} strokeWidth={1.9} />
+            <View style={styles.linkedEmailTextCol}>
+              <Text style={[typography.micro, { color: colors.textMuted }]}>Location</Text>
+              <Text
+                numberOfLines={1}
+                style={[typography.caption, { color: colors.textPrimary }]}
+              >
+                {draft.location.trim()}
               </Text>
-            </Pressable>
-
+            </View>
             <Pressable
-              testID="calendar-quick-create-save"
-              disabled={busy}
-              onPress={() => void handleSave()}
+              testID="calendar-quick-remove-location"
+              onPress={() => updateDraft((prev) => ({ ...prev, location: undefined }))}
+              hitSlop={6}
               accessibilityRole="button"
-              accessibilityLabel="Save event"
-              style={({ pressed }) => [
-                styles.primaryBtn,
-                {
-                  backgroundColor: colors.accent,
-                  borderRadius: radii.sm,
-                  opacity: busy || pressed ? 0.8 : 1,
-                },
-              ]}
+              accessibilityLabel="Remove suggested location"
             >
-              <Text style={[typography.bodySemibold, { color: colors.accentFg }]}>Save</Text>
+              <X size={14} color={colors.textMuted} strokeWidth={2} />
             </Pressable>
           </View>
-        </View>
+        ) : null}
 
-        <CalendarDatePickerModal
-          visible={picker === 'date'}
-          title="Event date"
-          value={draft.startDate}
-          weekStart={dateTimePrefs.weekStart}
-          onSelect={(date) =>
-            setDraft((prev) => ({ ...prev, startDate: date, endDate: date }))
-          }
-          onClose={() => setPicker(null)}
-        />
-        <CalendarTimePickerModal
-          visible={picker === 'startTime'}
-          title="Start time"
-          value={draft.startTime}
-          timeFormat={dateTimePrefs.timeFormat}
-          onSelect={handleStartTimeChange}
-          onClose={() => setPicker(null)}
-        />
-        <CalendarTimePickerModal
-          visible={picker === 'endTime'}
-          title="End time"
-          value={draft.endTime}
-          timeFormat={dateTimePrefs.timeFormat}
-          onSelect={(endTime) => setDraft((prev) => ({ ...prev, endTime }))}
-          onClose={() => setPicker(null)}
-        />
-      </KeyboardAvoidingView>
-    </Modal>
+        {draft.url?.trim() ? (
+          <View
+            testID="calendar-quick-url"
+            style={[
+              styles.linkedEmailRow,
+              {
+                backgroundColor: colors.bgSubtle,
+                borderColor: colors.borderHairline,
+                borderRadius: radii.sm,
+              },
+            ]}
+          >
+            <Link2 size={14} color={colors.textSecondary} strokeWidth={1.9} />
+            <View style={styles.linkedEmailTextCol}>
+              <Text style={[typography.micro, { color: colors.textMuted }]}>Link</Text>
+              <Text
+                numberOfLines={1}
+                style={[typography.caption, { color: colors.textPrimary }]}
+              >
+                {draft.url.trim()}
+              </Text>
+            </View>
+            <Pressable
+              testID="calendar-quick-remove-url"
+              onPress={() => updateDraft((prev) => ({ ...prev, url: undefined }))}
+              hitSlop={6}
+              accessibilityRole="button"
+              accessibilityLabel="Remove suggested link"
+            >
+              <X size={14} color={colors.textMuted} strokeWidth={2} />
+            </Pressable>
+          </View>
+        ) : null}
+
+        {draft.linkedEmail ? (
+          <View
+            testID="calendar-quick-linked-email"
+            style={[
+              styles.linkedEmailRow,
+              {
+                backgroundColor: colors.bgSubtle,
+                borderColor: colors.borderHairline,
+                borderRadius: radii.sm,
+              },
+            ]}
+          >
+            <Mail size={14} color={colors.textSecondary} strokeWidth={1.9} />
+            <View style={styles.linkedEmailTextCol}>
+              <Text style={[typography.micro, { color: colors.textMuted }]}>
+                Linked email (private)
+              </Text>
+              <Text
+                numberOfLines={1}
+                style={[typography.caption, { color: colors.textPrimary }]}
+              >
+                {draft.linkedEmail.subject || draft.linkedEmail.sender || draft.linkedEmail.messageId}
+              </Text>
+            </View>
+            <Pressable
+              testID="calendar-quick-unlink-email"
+              onPress={() => updateDraft((prev) => ({ ...prev, linkedEmail: null }))}
+              hitSlop={6}
+              accessibilityRole="button"
+              accessibilityLabel="Remove linked email"
+            >
+              <X size={14} color={colors.textMuted} strokeWidth={2} />
+            </Pressable>
+          </View>
+        ) : null}
+
+        {errorMessage ? (
+          <Text
+            testID="calendar-quick-create-error"
+            accessibilityRole="alert"
+            style={[typography.caption, { color: colors.statusErr }]}
+          >
+            {errorMessage}
+          </Text>
+        ) : null}
+      </SwipeDismissSheetScrollView>
+
+      <HairlineDivider />
+
+      <View
+        style={[
+          styles.footer,
+          {
+            paddingHorizontal: metrics.contentPaddingHorizontal,
+            paddingTop: spacing.sm,
+          },
+        ]}
+      >
+        <Pressable
+          testID="calendar-quick-create-more-options"
+          onPress={handleMoreOptions}
+          accessibilityRole="button"
+          accessibilityLabel="More options"
+          style={({ pressed }) => [
+            styles.secondaryBtn,
+            {
+              borderColor: colors.borderStrong,
+              backgroundColor: pressed ? colors.bgHover : colors.bgSubtle,
+              borderRadius: radii.sm,
+            },
+          ]}
+        >
+          <SlidersHorizontal size={14} color={colors.textSecondary} strokeWidth={1.9} />
+          <Text style={[typography.bodyMedium, { color: colors.textPrimary }]}>
+            More options
+          </Text>
+        </Pressable>
+
+        <Pressable
+          testID="calendar-quick-create-save"
+          disabled={busy}
+          onPress={() => void handleSave()}
+          accessibilityRole="button"
+          accessibilityLabel="Save event"
+          style={({ pressed }) => [
+            styles.primaryBtn,
+            {
+              backgroundColor: colors.accent,
+              borderRadius: radii.sm,
+              opacity: busy || pressed ? 0.8 : 1,
+            },
+          ]}
+        >
+          <Text style={[typography.bodySemibold, { color: colors.accentFg }]}>Save</Text>
+        </Pressable>
+      </View>
+
+      <CalendarDatePickerModal
+        visible={picker === 'date'}
+        title="Event date"
+        value={draft.startDate}
+        weekStart={dateTimePrefs.weekStart}
+        onSelect={(date) =>
+          updateDraft((prev) => ({ ...prev, startDate: date, endDate: date }))
+        }
+        onClose={() => setPicker(null)}
+      />
+      <CalendarTimePickerModal
+        visible={picker === 'startTime'}
+        title="Start time"
+        value={draft.startTime}
+        timeFormat={dateTimePrefs.timeFormat}
+        onSelect={handleStartTimeChange}
+        onClose={() => setPicker(null)}
+      />
+      <CalendarTimePickerModal
+        visible={picker === 'endTime'}
+        title="End time"
+        value={draft.endTime}
+        timeFormat={dateTimePrefs.timeFormat}
+        onSelect={(endTime) => updateDraft((prev) => ({ ...prev, endTime }))}
+        onClose={() => setPicker(null)}
+      />
+    </View>
   );
 }
 
@@ -1147,28 +1303,9 @@ const pickerStyles = StyleSheet.create({
 });
 
 const styles = StyleSheet.create({
-  backdrop: {
-    flex: 1,
-  },
-  backdropPhone: {
-    justifyContent: 'flex-end',
-  },
-  backdropTablet: {
-    justifyContent: 'center',
-    alignItems: 'center',
-    padding: 24,
-  },
-  sheet: {
-    overflow: 'hidden',
-  },
-  sheetPhone: {
-    width: '100%',
-    maxHeight: '88%',
-  },
-  sheetTablet: {
-    width: '100%',
-    maxWidth: 460,
-    maxHeight: '85%',
+  contentRoot: {
+    flexShrink: 1,
+    flexGrow: 1,
   },
   header: {
     minHeight: 50,

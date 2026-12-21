@@ -56,12 +56,15 @@ import {
   getDeviceTimeZone,
   instantToWallClock,
   isValidTimeZone,
+  normalizeMapsQuery,
   normalizeTimeZone,
   parseApiRecurrenceRule,
   splitWallDateTime,
+  useMapsHandoff,
   zoneCity,
   type CalendarDateTimePreferences,
   type CalendarResource,
+  type MapsHandoffDeps,
 } from '@/calendar-primitives';
 import {
   CapabilityGateNotice,
@@ -88,7 +91,9 @@ import {
   HairlineDivider,
   MODAL_SUPPORTED_ORIENTATIONS,
   PersonAvatar,
+  SwipeDismissSheetScrollView,
   shadowTokenToStyle,
+  useSwipeDismissSheet,
 } from '@/surfaces';
 import {
   chromeMetrics as designChromeMetrics,
@@ -276,6 +281,8 @@ export interface CalendarEventDetailPaneProps {
   readonly instanceUrl?: string | null;
   /** Injectable browser opener for HTTPS-validated conference/location/event links. */
   readonly openWebBrowser?: (url: string) => Promise<void>;
+  /** Injectable Maps handoff dependencies for testing Location -> Maps behavior. */
+  readonly mapsHandoffDeps?: MapsHandoffDeps;
   /** Clean slot ready for `#1126` inline-checkbox linked Tasks list & Add to Tasks actions. */
   readonly linkedTasksSlot?: React.ReactNode;
   /** Presentation framing (`panel` in tablet right pane, `sheet` in phone full-screen modal, `overlay` in #1125 host). */
@@ -287,6 +294,7 @@ export interface CalendarEventDetailPaneProps {
     readonly eventId: string;
     readonly queuedOffline: boolean;
     readonly followingTasksAction?: CalendarFollowingTasksDeleteAction;
+    readonly movedToTrash?: boolean;
   }) => void;
   /** Invoked after RSVP or counter-proposal succeeds or queues offline. */
   readonly onResponded?: (info: {
@@ -369,6 +377,7 @@ export function CalendarEventDetailPane({
   isOffline: explicitIsOffline,
   instanceUrl: explicitInstanceUrl,
   openWebBrowser = defaultOpenWebBrowser,
+  mapsHandoffDeps,
   linkedTasksSlot,
   presentation = 'panel',
   onEdit,
@@ -384,7 +393,15 @@ export function CalendarEventDetailPane({
   const layout = useResponsiveLayout();
   const insets = useSafeAreaInsets();
   const inAppShell = useOptionalShell() !== null;
+  const hostSheet = useSwipeDismissSheet();
   const { theme, surface } = useTheme();
+  const handleCloseAction = useCallback(() => {
+    if (hostSheet) {
+      hostSheet.dismiss();
+      return;
+    }
+    onClose?.();
+  }, [hostSheet, onClose]);
   const { colors, radii, shadows, spacing, typography } = theme;
 
   const apiClient =
@@ -594,7 +611,7 @@ export function CalendarEventDetailPane({
     };
   }, [activeDoc, dateTimePrefs, dualTimeZone, item]);
 
-  // HTTPS-validated links
+  // HTTPS-validated links & Location -> Maps handoff (#1148)
   const safeConferenceUrl = useMemo(
     () => safeHttpsCalendarUrl(activeDoc?.conference_url),
     [activeDoc?.conference_url],
@@ -604,6 +621,18 @@ export function CalendarEventDetailPane({
     () => splitHttpsLocationSegments(activeDoc?.location ?? ''),
     [activeDoc?.location],
   );
+  const { enabled: mapsEnabled, openLocation: openLocationInMaps } = useMapsHandoff(
+    mapsHandoffDeps,
+    { apiClient, capabilities },
+  );
+  const locationMapsQuery = useMemo(() => {
+    const plainText = locationSegments
+      .filter((seg) => seg.kind === 'text')
+      .map((seg) => seg.text)
+      .join(' ')
+      .replace(/^[·\-\s]+|[·\-\s]+$/g, '');
+    return normalizeMapsQuery(plainText);
+  }, [locationSegments]);
 
   // Recurrence summary
   const recurrenceLabel = useMemo(() => {
@@ -1020,10 +1049,15 @@ export function CalendarEventDetailPane({
         });
         setDeletePromptMode(null);
         await invalidateCalendar();
+        const movedToTrash =
+          !options.notifyAttendees &&
+          (!resolvedDeleteScope || resolvedDeleteScope === 'series') &&
+          options.followingTasksAction !== 'delete';
         onDeleted?.({
           eventId: activeDoc.id,
           queuedOffline: false,
           followingTasksAction: options.followingTasksAction,
+          ...(movedToTrash ? { movedToTrash: true } : {}),
         });
       } catch (err) {
         setErrorMessage(getErrorMessage(err, 'Could not delete event.'));
@@ -1092,6 +1126,11 @@ export function CalendarEventDetailPane({
       setDeletePromptMode('guest_cancel');
       return;
     }
+    // Plain single-event online delete moves directly to Calendar Trash with an Undo toast (#1148).
+    if (!isOffline && !isRecurring) {
+      void performDelete({ scope: undefined });
+      return;
+    }
     setPendingDeleteScope(defaultScope);
     setDeletePromptMode('confirm');
   }, [
@@ -1102,6 +1141,7 @@ export function CalendarEventDetailPane({
     isOffline,
     isReadOnly,
     isRecurring,
+    performDelete,
     resolvedRecurrenceId,
     shouldPromptGuestCancel,
   ]);
@@ -1125,13 +1165,14 @@ export function CalendarEventDetailPane({
     ? shadowTokenToStyle(shadows.shadowSheet)
     : undefined;
 
-  // When presented as an in-shell phone detail view inside AppShell, AppShell already
-  // consumes top/bottom insets (and sideways-strip left/right insets). Avoid double-padding.
-  const sheetTopInset = presentation === 'sheet' && !inAppShell ? insets.top : 0;
+  // When presented as an in-shell phone detail view inside AppShell or inside SwipeDismissSheet,
+  // avoid double-padding top/bottom insets that the host already accounts for.
+  const sheetTopInset = presentation === 'sheet' && !inAppShell && !hostSheet ? insets.top : 0;
   const rootPaddingBottom =
-    presentation === 'sheet' ? (inAppShell ? 12 : Math.max(insets.bottom, 12)) : 0;
+    presentation === 'sheet' ? (inAppShell || hostSheet ? 12 : Math.max(insets.bottom, 12)) : 0;
   const applyHorizontalSafeArea =
     (layout.isPhone || presentation === 'sheet') &&
+    !hostSheet &&
     !(inAppShell && layout.navigationMode === 'sideways-strip');
 
   if (!activeDoc && birthday) {
@@ -1199,7 +1240,7 @@ export function CalendarEventDetailPane({
             {onClose ? (
               <Pressable
                 testID={closeButtonTestID}
-                onPress={onClose}
+                onPress={handleCloseAction}
                 accessibilityRole="button"
                 accessibilityLabel="Close details"
                 hitSlop={8}
@@ -1215,7 +1256,9 @@ export function CalendarEventDetailPane({
           </View>
         </View>
 
-        <ScrollView
+        <SwipeDismissSheetScrollView
+          testID="calendar-detail-scroll"
+          gestureTestID="calendar-detail-scroll-native"
           contentContainerStyle={[
             styles.scrollBody,
             {
@@ -1286,7 +1329,7 @@ export function CalendarEventDetailPane({
               isOffline={isOffline}
             />
           ) : null}
-        </ScrollView>
+        </SwipeDismissSheetScrollView>
 
         {queryClient ? (
           <AddToTasksSheet
@@ -1439,7 +1482,7 @@ export function CalendarEventDetailPane({
           {onClose ? (
             <Pressable
               testID={closeButtonTestID}
-              onPress={onClose}
+              onPress={handleCloseAction}
               accessibilityRole="button"
               accessibilityLabel="Close details"
               hitSlop={8}
@@ -1455,8 +1498,10 @@ export function CalendarEventDetailPane({
         </View>
       </View>
 
-      {/* Scrollable metadata body */}
-      <ScrollView
+      {/* Scrollable metadata body (scroll-at-top-then-swipe-down inside SwipeDismissSheet) */}
+      <SwipeDismissSheetScrollView
+        testID="calendar-detail-scroll"
+        gestureTestID="calendar-detail-scroll-native"
         contentContainerStyle={[
           styles.scrollBody,
           {
@@ -1614,7 +1659,12 @@ export function CalendarEventDetailPane({
 
             {activeDoc.location ? (
               <View style={styles.metaRow}>
-                <MapPin size={15} color={colors.textSecondary} strokeWidth={1.9} style={styles.metaIcon} />
+                <MapPin
+                  size={15}
+                  color={mapsEnabled && locationMapsQuery ? colors.accentText : colors.textSecondary}
+                  strokeWidth={1.9}
+                  style={styles.metaIcon}
+                />
                 <View style={styles.locationWrap}>
                   {locationSegments.map((seg, idx) => {
                     if (seg.kind === 'link') {
@@ -1640,9 +1690,32 @@ export function CalendarEventDetailPane({
                         </Pressable>
                       );
                     }
+                    const isFirstTextSeg =
+                      locationSegments.findIndex((s) => s.kind === 'text') === idx;
+                    if (mapsEnabled && locationMapsQuery) {
+                      return (
+                        <Pressable
+                          key={`loc-maps-${idx}`}
+                          testID={isFirstTextSeg ? 'calendar-detail-location-maps' : undefined}
+                          accessibilityRole="button"
+                          accessibilityLabel={`Open ${locationMapsQuery} in Maps`}
+                          onPress={() => void openLocationInMaps(locationMapsQuery)}
+                        >
+                          <Text
+                            style={[
+                              typography.secondary,
+                              { color: colors.accentText, textDecorationLine: 'underline' },
+                            ]}
+                          >
+                            {seg.text}
+                          </Text>
+                        </Pressable>
+                      );
+                    }
                     return (
                       <Text
                         key={`loc-txt-${idx}`}
+                        testID={isFirstTextSeg ? 'calendar-detail-location-text' : undefined}
                         style={[typography.secondary, { color: colors.textPrimary }]}
                       >
                         {seg.text}
@@ -1926,7 +1999,7 @@ export function CalendarEventDetailPane({
             {errorMessage}
           </Text>
         ) : null}
-      </ScrollView>
+      </SwipeDismissSheetScrollView>
 
       {/* Pinned bottom RSVP & counter-proposal controls */}
       {hasInvitationControls ? (
@@ -2683,7 +2756,14 @@ export function CalendarEventDetailPane({
           queueEngine={queueEngine}
           stagingStore={wave2StagingStore}
           isOffline={isOffline}
-          onClose={() => setAddToTasksOpen(false)}
+          onClose={() => {
+            setAddToTasksOpen(false);
+            if (activeDoc?.id) {
+              void queryClient.invalidateQueries({
+                queryKey: CALENDAR_QUERY_KEYS.eventDetail(activeDoc.id, resolvedRecurrenceId),
+              });
+            }
+          }}
         />
       ) : null}
     </View>

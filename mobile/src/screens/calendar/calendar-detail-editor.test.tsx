@@ -6,7 +6,8 @@ import type { components, OutpostApiClient } from '@outpost/api-client';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react-native';
 import React from 'react';
-import { BackHandler, Dimensions, StyleSheet, Text, View } from 'react-native';
+import { Alert, BackHandler, Dimensions, StyleSheet, Text, View } from 'react-native';
+import * as RNGH from 'react-native-gesture-handler';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 
 import { MOBILE_CAPABILITIES } from '@/auth/capabilities';
@@ -850,7 +851,9 @@ describe('Slice 4: CalendarQuickCreateSheet -> "More options" handoff & Calendar
       screen.getByTestId('calendar-editor-attendee-input'),
       'alex@client.example',
     );
-    await fireEvent.press(screen.getByTestId('calendar-editor-attendee-add'));
+    // #1148: No '+' button — typed raw email submits on keyboard Return
+    expect(screen.queryByTestId('calendar-editor-attendee-add')).toBeNull();
+    await fireEvent(screen.getByTestId('calendar-editor-attendee-input'), 'submitEditing');
     expect(screen.getByTestId('calendar-editor-attendee-chip-alex@client.example')).toBeTruthy();
 
     // Never auto-saves before explicit Save press!
@@ -1876,11 +1879,660 @@ describe('Slice 6: Critic settlement regressions (B1/B2 partial stand-in, B3 rec
         expect(screen.queryByTestId('calendar-editor-linked-items-section')).toBeNull();
       });
     } finally {
-      act(() => {
+      await act(async () => {
         unregisterTaskRenderer();
         closeAllOverlayDetails();
       });
+      await cleanup();
       backSpy.mockRestore();
     }
+  });
+});
+
+describe('Slice 7 (#1148): Hierarchical Quick Create <-> Full Editor <-> Dismiss swipe sheets, unsaved prompt & scroll-at-top Event Detail dismiss', () => {
+  type MockGesture = {
+    readonly handlers: Record<string, (...args: unknown[]) => unknown>;
+  };
+
+  function getGesture(testId: string): MockGesture {
+    const found = (
+      RNGH as unknown as { __getMockGestureByTestId: (id: string) => MockGesture | undefined }
+    ).__getMockGestureByTestId(testId);
+    if (!found) {
+      throw new Error(`Expected RNGH gesture "${testId}"`);
+    }
+    return found;
+  }
+
+  async function swipeSheetY(
+    panTestId: string,
+    dy: number,
+    options: { readonly velocityY?: number; readonly afterBegin?: () => void } = {},
+  ) {
+    const pan = getGesture(panTestId);
+    const vy = options.velocityY ?? 0;
+    await act(async () => {
+      pan.handlers.onBegin?.({ translationY: 0, velocityY: 0 });
+      options.afterBegin?.();
+      pan.handlers.onStart?.({ translationY: 0, velocityY: 0 });
+      pan.handlers.onUpdate?.({ translationY: dy, velocityY: vy });
+      pan.handlers.onEnd?.({ translationY: dy, velocityY: vy }, true);
+      pan.handlers.onFinalize?.({ translationY: dy, velocityY: vy }, true);
+    });
+  }
+
+  afterEach(() => {
+    (RNGH as unknown as { __clearMockGestures: () => void }).__clearMockGestures();
+    jest.restoreAllMocks();
+  });
+
+  it('supports Quick Create -> swipe up to Full Editor -> swipe down to Quick Create -> swipe down to dismiss with unsaved-changes confirmation', async () => {
+    const alertSpy = jest.spyOn(Alert, 'alert');
+    const doc = makeEventDocument({ id: 'evt_hier_1', summary: 'Existing Event' });
+    const apiClient = {
+      GET: jest.fn(async (path: string) => {
+        if (path === '/api/v1/calendars') {
+          return { data: { items: [WORK_CAL] }, response: { ok: true, status: 200, headers: new Headers() } };
+        }
+        if (path === '/api/v1/me/preferences') {
+          return {
+            data: { calendar_default_id: 'cal_work', calendar_timezone: 'UTC' },
+            response: { ok: true, status: 200, headers: new Headers() },
+          };
+        }
+        if (path === '/api/v1/calendar/events') {
+          return { data: { items: [] }, response: { ok: true, status: 200, headers: new Headers() } };
+        }
+        if (path === '/api/v1/calendar/events/{id}') {
+          return { data: doc, response: { ok: true, status: 200, headers: new Headers() } };
+        }
+        return { data: { items: [] }, response: { ok: true, status: 200, headers: new Headers() } };
+      }),
+    } as unknown as OutpostApiClient;
+
+    await renderWithProviders(
+      <CalendarScreen
+        apiClient={apiClient}
+        initialDate="2026-12-09"
+        initialView="day"
+        deviceTimeZone="UTC"
+        now={new Date('2026-12-09T12:00:00Z')}
+      />,
+      { width: 390, height: 844, surface: 'inset', mode: 'light' },
+    );
+
+    // 1) Open Quick Create without editing -> swipe down dismisses immediately with no alert
+    await fireEvent.press(screen.getByTestId('calendar-new-event-button'));
+    expect(screen.getByTestId('calendar-quick-create-sheet')).toBeTruthy();
+    await swipeSheetY('calendar-create-sheet-pan', 200);
+    expect(alertSpy).not.toHaveBeenCalled();
+    expect(screen.queryByTestId('calendar-quick-create-sheet')).toBeNull();
+
+    // 2) Open Quick Create, type a title, swipe UP -> expands to Full Editor preserving title
+    await fireEvent.press(screen.getByTestId('calendar-new-event-button'));
+    await fireEvent.changeText(screen.getByTestId('calendar-quick-create-title'), 'Team Retreat');
+    await swipeSheetY('calendar-create-sheet-pan', -140, { velocityY: -200 });
+
+    expect(screen.getByTestId('calendar-event-editor-sheet')).toBeTruthy();
+    expect(screen.getByTestId('calendar-editor-title').props.value).toBe('Team Retreat');
+    await fireEvent.changeText(screen.getByTestId('calendar-editor-notes'), 'Bring hiking boots');
+
+    // 3) Swipe DOWN once from Full Editor -> collapses back to Quick Create (no discard prompt!)
+    await swipeSheetY('calendar-create-sheet-pan', 220);
+    expect(alertSpy).not.toHaveBeenCalled();
+    expect(screen.getByTestId('calendar-quick-create-sheet')).toBeTruthy();
+    expect(screen.getByTestId('calendar-quick-create-title').props.value).toBe('Team Retreat');
+
+    // Swiping UP again preserves Full-Editor-only notes!
+    await swipeSheetY('calendar-create-sheet-pan', -140, { velocityY: -200 });
+    expect(screen.getByTestId('calendar-editor-notes').props.value).toBe('Bring hiking boots');
+
+    // Collapse back to Quick Create, then swipe DOWN again -> unsaved-changes confirmation prompt!
+    await swipeSheetY('calendar-create-sheet-pan', 220);
+    expect(screen.getByTestId('calendar-quick-create-sheet')).toBeTruthy();
+    await swipeSheetY('calendar-create-sheet-pan', 220);
+
+    expect(alertSpy).toHaveBeenCalledTimes(1);
+    expect(alertSpy.mock.calls[0]?.[0]).toBe('Discard changes?');
+    // Choose "Keep editing" -> sheet stays open
+    const keepButtons = alertSpy.mock.calls[0]?.[2] ?? [];
+    await act(async () => {
+      keepButtons.find((b) => b.text === 'Keep editing')?.onPress?.();
+    });
+    expect(screen.getByTestId('calendar-quick-create-sheet')).toBeTruthy();
+
+    // Swipe down again and choose "Discard" -> sheet dismisses cleanly
+    await swipeSheetY('calendar-create-sheet-pan', 220);
+    expect(alertSpy).toHaveBeenCalledTimes(2);
+    const discardButtons = alertSpy.mock.calls[1]?.[2] ?? [];
+    await act(async () => {
+      discardButtons.find((b) => b.text === 'Discard')?.onPress?.();
+    });
+    await waitFor(() => {
+      expect(screen.queryByTestId('calendar-quick-create-sheet')).toBeNull();
+    });
+  });
+
+  it('dismisses scrollable phone Event Detail card via scroll-at-top-then-swipe-down', async () => {
+    const doc = makeEventDocument({ id: 'evt_scroll_dismiss', summary: 'Long Agenda Sync' });
+    const apiClient = {
+      GET: jest.fn(async (path: string) => {
+        if (path === '/api/v1/calendars') {
+          return { data: { items: [WORK_CAL] }, response: { ok: true, status: 200, headers: new Headers() } };
+        }
+        if (path === '/api/v1/me/preferences') {
+          return {
+            data: { calendar_default_id: 'cal_work', calendar_timezone: 'UTC' },
+            response: { ok: true, status: 200, headers: new Headers() },
+          };
+        }
+        if (path === '/api/v1/calendar/occurrences') {
+          return {
+            data: {
+              items: [
+                {
+                  id: doc.id,
+                  calendar_id: WORK_CAL.id,
+                  summary: doc.summary,
+                  start: '2026-12-09T14:00:00Z',
+                  end: '2026-12-09T15:00:00Z',
+                  editable_start: true,
+                  recurring: false,
+                  etag: doc.etag,
+                },
+              ],
+            },
+            response: { ok: true, status: 200, headers: new Headers() },
+          };
+        }
+        if (path === '/api/v1/calendar/events/{id}') {
+          return { data: doc, response: { ok: true, status: 200, headers: new Headers() } };
+        }
+        return { data: { items: [] }, response: { ok: true, status: 200, headers: new Headers() } };
+      }),
+    } as unknown as OutpostApiClient;
+
+    await renderWithProviders(
+      <CalendarScreen
+        apiClient={apiClient}
+        initialDate="2026-12-09"
+        initialView="agenda"
+        deviceTimeZone="UTC"
+        now={new Date('2026-12-09T12:00:00Z')}
+      />,
+      { width: 390, height: 844, surface: 'inset', mode: 'light' },
+    );
+
+    await fireEvent.press(await screen.findByText('Long Agenda Sync'));
+    expect(screen.getByTestId('calendar-event-detail-modal')).toBeTruthy();
+
+    const scrollNative = getGesture('calendar-detail-scroll-native');
+    // Scrolled down (y = 220): dragging down inside scroll does NOT dismiss
+    await fireEvent.scroll(screen.getByTestId('calendar-detail-scroll'), {
+      nativeEvent: { contentOffset: { x: 0, y: 220 } },
+    });
+    await swipeSheetY('calendar-event-detail-sheet-pan', 240, {
+      afterBegin: () => scrollNative.handlers.onBegin?.({}),
+    });
+    expect(screen.getByTestId('calendar-event-detail-modal')).toBeTruthy();
+
+    // Scrolled back to top (y = 0): dragging down dismisses the sheet!
+    await fireEvent.scroll(screen.getByTestId('calendar-detail-scroll'), {
+      nativeEvent: { contentOffset: { x: 0, y: 0 } },
+    });
+    await swipeSheetY('calendar-event-detail-sheet-pan', 240, {
+      afterBegin: () => scrollNative.handlers.onBegin?.({}),
+    });
+    await waitFor(() => {
+      expect(screen.queryByTestId('calendar-event-detail-modal')).toBeNull();
+    });
+  });
+
+  it('moves plain single-event online delete directly to Trash (no blocking modal) and restores on "Moved to Trash · Undo"', async () => {
+    const plainDoc = makeEventDocument({
+      id: 'evt_plain_trash',
+      summary: 'Solo Focus Block',
+      recurring: false,
+      attendees: [],
+      attendee_statuses: [],
+      following_task_count: 0,
+      participation: undefined,
+    });
+    const deleteCalls: { readonly path: string; readonly id?: string }[] = [];
+    const restoreCalls: { readonly path: string; readonly id?: string }[] = [];
+    const apiClient = {
+      GET: jest.fn(async (path: string) => {
+        if (path === '/api/v1/calendars') {
+          return { data: { items: [WORK_CAL] }, response: { ok: true, status: 200, headers: new Headers() } };
+        }
+        if (path === '/api/v1/me/preferences') {
+          return {
+            data: { calendar_default_id: 'cal_work', calendar_timezone: 'UTC' },
+            response: { ok: true, status: 200, headers: new Headers() },
+          };
+        }
+        if (path === '/api/v1/calendar/occurrences') {
+          return {
+            data: {
+              items: [
+                {
+                  id: plainDoc.id,
+                  calendar_id: WORK_CAL.id,
+                  summary: plainDoc.summary,
+                  start: '2026-12-09T14:00:00Z',
+                  end: '2026-12-09T15:00:00Z',
+                  editable_start: true,
+                  recurring: false,
+                  etag: plainDoc.etag,
+                },
+              ],
+            },
+            response: { ok: true, status: 200, headers: new Headers() },
+          };
+        }
+        if (path === '/api/v1/calendar/events/{id}') {
+          return { data: plainDoc, response: { ok: true, status: 200, headers: new Headers() } };
+        }
+        return { data: { items: [] }, response: { ok: true, status: 200, headers: new Headers() } };
+      }),
+      DELETE: jest.fn(async (path: string, opts?: { params?: { path?: { id?: string } } }) => {
+        deleteCalls.push({ path, id: opts?.params?.path?.id });
+        return { data: undefined, response: { ok: true, status: 204, headers: new Headers() } };
+      }),
+      POST: jest.fn(async (path: string, opts?: { params?: { path?: { id?: string } } }) => {
+        if (path === '/api/v1/calendar/trash/{id}/restore') {
+          restoreCalls.push({ path, id: opts?.params?.path?.id });
+          return { data: plainDoc, response: { ok: true, status: 200, headers: new Headers() } };
+        }
+        return { data: { items: [] }, response: { ok: true, status: 200, headers: new Headers() } };
+      }),
+    } as unknown as OutpostApiClient;
+
+    await renderWithProviders(
+      <CalendarScreen
+        apiClient={apiClient}
+        initialDate="2026-12-09"
+        initialView="agenda"
+        deviceTimeZone="UTC"
+        now={new Date('2026-12-09T12:00:00Z')}
+      />,
+      { width: 390, height: 844, surface: 'inset', mode: 'light' },
+    );
+
+    await fireEvent.press(await screen.findByText('Solo Focus Block'));
+    await waitFor(() => {
+      expect(
+        screen.getByTestId('calendar-detail-delete-button').props.accessibilityState?.disabled,
+      ).toBe(false);
+    });
+
+    // Plain single-event online delete skips blocking confirmation modal and deletes immediately
+    await fireEvent.press(screen.getByTestId('calendar-detail-delete-button'));
+    expect(screen.queryByTestId('calendar-delete-modal')).toBeNull();
+
+    await waitFor(() => {
+      expect(deleteCalls).toHaveLength(1);
+    });
+    expect(deleteCalls[0]).toEqual({
+      path: '/api/v1/calendar/events/{id}',
+      id: 'evt_plain_trash',
+    });
+
+    // Shows "Moved to Trash" toast with Undo button calling POST /api/v1/calendar/trash/{id}/restore
+    const toast = await screen.findByTestId('calendar-undo-toast');
+    expect(within(toast).getByText('Moved to Trash')).toBeTruthy();
+    await fireEvent.press(screen.getByTestId('calendar-undo-button'));
+
+    await waitFor(() => {
+      expect(restoreCalls).toHaveLength(1);
+    });
+    expect(restoreCalls[0]).toEqual({
+      path: '/api/v1/calendar/trash/{id}/restore',
+      id: 'evt_plain_trash',
+    });
+    await waitFor(() => {
+      expect(screen.queryByTestId('calendar-undo-toast')).toBeNull();
+    });
+  });
+
+  it('searches Contacts (with real photo_url) -> recent emails -> raw typed email on keyboard Return with no + button', async () => {
+    const contactPhoto = 'data:image/png;base64,iVBORw0KGgo=';
+    const apiClient = {
+      GET: jest.fn(async (path: string, opts?: { params?: { query?: { q?: string } } }) => {
+        const q = (opts?.params?.query?.q ?? '').toLowerCase();
+        if (path === '/api/v1/contacts/search') {
+          if (q.includes('sarah')) {
+            return {
+              data: {
+                items: [
+                  {
+                    id: 'cnt_sarah',
+                    address_book: 'Personal',
+                    address_book_id: 'ab_1',
+                    emails: ['sarah.chen@example.com'],
+                    name_highlight: { text: 'Sarah Chen', ranges: [] },
+                    organization: 'Acme',
+                    photo_url: contactPhoto,
+                  },
+                ],
+                has_more: false,
+                next_cursor: null,
+                total_count: 1,
+              },
+              response: { ok: true, status: 200, headers: new Headers() },
+            };
+          }
+          return {
+            data: { items: [], has_more: false, next_cursor: null, total_count: 0 },
+            response: { ok: true, status: 200, headers: new Headers() },
+          };
+        }
+        if (path === '/api/v1/mail/recipient-suggestions') {
+          if (q.includes('sarah')) {
+            return {
+              data: {
+                items: [
+                  {
+                    address: 'sarah.chen@example.com',
+                    name: 'Sarah Chen',
+                    source: 'contact',
+                  },
+                  {
+                    address: 'sarah.recent@partner.example',
+                    name: 'Sarah Partner',
+                    source: 'correspondent',
+                  },
+                ],
+              },
+              response: { ok: true, status: 200, headers: new Headers() },
+            };
+          }
+          if (q.includes('rec')) {
+            return {
+              data: {
+                items: [
+                  {
+                    address: 'recent.vendor@example.org',
+                    name: 'Recent Vendor',
+                    source: 'correspondent',
+                  },
+                ],
+              },
+              response: { ok: true, status: 200, headers: new Headers() },
+            };
+          }
+          return { data: { items: [] }, response: { ok: true, status: 200, headers: new Headers() } };
+        }
+        return { data: { items: [] }, response: { ok: true, status: 200, headers: new Headers() } };
+      }),
+    } as unknown as OutpostApiClient;
+
+    await renderWithProviders(
+      <CalendarEventEditorSheet
+        visible
+        mode="create"
+        calendars={[WORK_CAL]}
+        apiClient={apiClient}
+        isOffline={false}
+        onClose={jest.fn()}
+      />,
+    );
+
+    // No '+' button exists
+    expect(screen.queryByTestId('calendar-editor-attendee-add')).toBeNull();
+
+    // 1) Typing "sarah" searches Contacts (with photo_url) first, then recent correspondents (deduped)
+    const input = screen.getByTestId('calendar-editor-attendee-input');
+    await fireEvent.changeText(input, 'sarah');
+
+    const contactRow = await screen.findByTestId(
+      'calendar-editor-attendee-suggestion-sarah.chen@example.com',
+    );
+    expect(contactRow).toBeTruthy();
+    expect(
+      screen.getByTestId('calendar-editor-attendee-suggestion-avatar-image-sarah.chen@example.com'),
+    ).toBeTruthy();
+    expect(
+      screen.getByTestId('calendar-editor-attendee-suggestion-sarah.recent@partner.example'),
+    ).toBeTruthy();
+
+    // Picking the Contact suggestion adds chip with Contact photo and clears input
+    await fireEvent.press(contactRow);
+    expect(screen.getByTestId('calendar-editor-attendee-chip-sarah.chen@example.com')).toBeTruthy();
+    expect(
+      screen.getByTestId('calendar-editor-attendee-chip-avatar-image-sarah.chen@example.com'),
+    ).toBeTruthy();
+    expect(screen.getByTestId('calendar-editor-attendee-input').props.value).toBe('');
+
+    // 2) Typing "rec" falls back to recent email correspondent when Contacts returns empty
+    await fireEvent.changeText(screen.getByTestId('calendar-editor-attendee-input'), 'rec');
+    const recentRow = await screen.findByTestId(
+      'calendar-editor-attendee-suggestion-recent.vendor@example.org',
+    );
+    expect(within(recentRow).getByText('Recent')).toBeTruthy();
+    await fireEvent.press(recentRow);
+    expect(
+      screen.getByTestId('calendar-editor-attendee-chip-recent.vendor@example.org'),
+    ).toBeTruthy();
+
+    // 3) Typing a raw email and pressing keyboard Return adds it directly with no '+' button
+    await fireEvent.changeText(
+      screen.getByTestId('calendar-editor-attendee-input'),
+      'raw.guest@outside.example',
+    );
+    await fireEvent(screen.getByTestId('calendar-editor-attendee-input'), 'submitEditing');
+    expect(
+      screen.getByTestId('calendar-editor-attendee-chip-raw.guest@outside.example'),
+    ).toBeTruthy();
+  });
+
+  it('opens Maps / multi-app chooser on tapping event location when external_lookups_enabled is ON, and keeps plain text when OFF', async () => {
+    const openedUrls: string[] = [];
+    const chooseApp = jest.fn(async () => 'google' as const);
+    const canOpenURL = jest.fn(async (url: string) => url === 'comgooglemaps://');
+    const mapsHandoffDeps = {
+      platform: 'ios' as const,
+      canOpenURL,
+      openURL: async (url: string) => {
+        openedUrls.push(url);
+      },
+      chooseApp,
+    };
+
+    const makeLookupClient = (opts: {
+      readonly userEnabled: boolean;
+      readonly adminAllowed: boolean;
+    }) =>
+      ({
+        GET: jest.fn(async (path: string) => {
+          if (path === '/api/v1/me/capabilities') {
+            return {
+              data: {
+                capabilities: [MOBILE_CAPABILITIES.EXTERNAL_LOOKUPS_PREFERENCE],
+                features: { external_lookups: opts.adminAllowed },
+              },
+              response: { ok: true, status: 200, headers: new Headers() },
+            };
+          }
+          if (path === '/api/v1/me/preferences') {
+            return {
+              data: { external_lookups_enabled: opts.userEnabled },
+              response: { ok: true, status: 200, headers: new Headers() },
+            };
+          }
+          return { data: { items: [] }, response: { ok: true, status: 200, headers: new Headers() } };
+        }),
+      }) as unknown as OutpostApiClient;
+
+    // 1) ON -> tapping venue name triggers multi-app Maps chooser and opens selected Maps app
+    const venueDoc = makeEventDocument({
+      id: 'evt_maps_on',
+      location: 'Blue Bottle Hayes Valley',
+    });
+    await renderWithProviders(
+      <CalendarEventDetailPane
+        eventDocument={venueDoc}
+        calendars={[WORK_CAL]}
+        apiClient={makeLookupClient({ userEnabled: true, adminAllowed: true })}
+        capabilities={[MOBILE_CAPABILITIES.EXTERNAL_LOOKUPS_PREFERENCE]}
+        mapsHandoffDeps={mapsHandoffDeps}
+        isOffline={false}
+      />,
+    );
+
+    const mapsBtn = await screen.findByTestId('calendar-detail-location-maps');
+    await fireEvent.press(mapsBtn);
+    await waitFor(() => {
+      expect(chooseApp).toHaveBeenCalledTimes(1);
+    });
+    expect(openedUrls).toEqual(['comgooglemaps://?q=Blue%20Bottle%20Hayes%20Valley']);
+
+    await cleanup();
+    openedUrls.length = 0;
+    chooseApp.mockClear();
+    canOpenURL.mockClear();
+
+    // 2) OFF (user opted out) -> location stays plain text, no Maps button, zero external calls
+    const addrDoc = makeEventDocument({
+      id: 'evt_maps_off',
+      location: '1 Infinite Loop, Cupertino, CA',
+    });
+    await renderWithProviders(
+      <CalendarEventDetailPane
+        eventDocument={addrDoc}
+        calendars={[WORK_CAL]}
+        apiClient={makeLookupClient({ userEnabled: false, adminAllowed: true })}
+        capabilities={[MOBILE_CAPABILITIES.EXTERNAL_LOOKUPS_PREFERENCE]}
+        mapsHandoffDeps={mapsHandoffDeps}
+        isOffline={false}
+      />,
+    );
+
+    expect(await screen.findByTestId('calendar-detail-location-text')).toHaveTextContent(
+      '1 Infinite Loop, Cupertino, CA',
+    );
+    expect(screen.queryByTestId('calendar-detail-location-maps')).toBeNull();
+    expect(canOpenURL).not.toHaveBeenCalled();
+    expect(openedUrls).toEqual([]);
+  });
+
+  it('prompts Discard changes when editing only in Full Editor after swiping up from untouched Quick Create', async () => {
+    const alertSpy = jest.spyOn(Alert, 'alert').mockImplementation(() => {});
+    const apiClient = {
+      GET: jest.fn(async (path: string) => {
+        if (path === '/api/v1/calendars') {
+          return { data: { items: [WORK_CAL] }, response: { ok: true, status: 200, headers: new Headers() } };
+        }
+        if (path === '/api/v1/me/preferences') {
+          return {
+            data: { calendar_default_id: 'cal_work', calendar_timezone: 'UTC' },
+            response: { ok: true, status: 200, headers: new Headers() },
+          };
+        }
+        return { data: { items: [] }, response: { ok: true, status: 200, headers: new Headers() } };
+      }),
+    } as unknown as OutpostApiClient;
+
+    try {
+      await renderWithProviders(
+        <CalendarScreen
+          apiClient={apiClient}
+          initialDate="2026-12-09"
+          initialView="day"
+          deviceTimeZone="UTC"
+          now={new Date('2026-12-09T12:00:00Z')}
+        />,
+        { width: 390, height: 844, surface: 'inset', mode: 'light' },
+      );
+
+      // Open Quick Create, swipe straight up to Full Editor WITHOUT editing Quick Create
+      await fireEvent.press(await screen.findByTestId('calendar-new-event-button'));
+      expect(await screen.findByTestId('calendar-quick-create-sheet')).toBeTruthy();
+      await swipeSheetY('calendar-create-sheet-pan', -140);
+      expect(await screen.findByTestId('calendar-event-editor-sheet')).toBeTruthy();
+
+      // Type a title in Full Editor only
+      await fireEvent.changeText(
+        screen.getByTestId('calendar-editor-title'),
+        'Full-only draft title',
+      );
+      expect(screen.getByTestId('calendar-editor-title').props.value).toBe('Full-only draft title');
+
+      // Swipe down to Quick Create (preserves title, no discard prompt), then swipe down again -> Discard prompt!
+      await swipeSheetY('calendar-create-sheet-pan', 220);
+      expect(await screen.findByTestId('calendar-quick-create-sheet')).toBeTruthy();
+      expect(screen.getByTestId('calendar-quick-create-title').props.value).toBe(
+        'Full-only draft title',
+      );
+      expect(alertSpy).not.toHaveBeenCalled();
+
+      await swipeSheetY('calendar-create-sheet-pan', 220);
+      expect(alertSpy).toHaveBeenCalledTimes(1);
+      expect(alertSpy.mock.calls[0]?.[0]).toBe('Discard changes?');
+    } finally {
+      alertSpy.mockRestore();
+    }
+  });
+
+  it('preserves Full Editor fields (notes, location, reminders) when collapsing back to Quick Create and tapping Save', async () => {
+    const postedBodies: Record<string, unknown>[] = [];
+    const apiClient = {
+      GET: jest.fn(async (path: string) => {
+        if (path === '/api/v1/calendars') {
+          return { data: { items: [WORK_CAL] }, response: { ok: true, status: 200, headers: new Headers() } };
+        }
+        if (path === '/api/v1/me/preferences') {
+          return {
+            data: { calendar_default_id: 'cal_work', calendar_timezone: 'UTC' },
+            response: { ok: true, status: 200, headers: new Headers() },
+          };
+        }
+        return { data: { items: [] }, response: { ok: true, status: 200, headers: new Headers() } };
+      }),
+      POST: jest.fn(async (path: string, opts?: { body?: Record<string, unknown> }) => {
+        if (path === '/api/v1/calendar/events') {
+          postedBodies.push(opts?.body ?? {});
+          return {
+            data: makeEventDocument({ id: 'evt_preserved_extras', summary: 'Site Walkthrough' }),
+            response: { ok: true, status: 201, headers: new Headers() },
+          };
+        }
+        return { data: {}, response: { ok: true, status: 200, headers: new Headers() } };
+      }),
+    } as unknown as OutpostApiClient;
+
+    await renderWithProviders(
+      <CalendarScreen
+        apiClient={apiClient}
+        initialDate="2026-12-09"
+        initialView="day"
+        deviceTimeZone="UTC"
+        now={new Date('2026-12-09T12:00:00Z')}
+      />,
+      { width: 390, height: 844, surface: 'inset', mode: 'light' },
+    );
+
+    // Quick -> swipe up to Full -> enter title, location, description -> swipe down to Quick -> Save
+    await fireEvent.press(await screen.findByTestId('calendar-new-event-button'));
+    await swipeSheetY('calendar-create-sheet-pan', -140);
+    await fireEvent.changeText(await screen.findByTestId('calendar-editor-title'), 'Site Walkthrough');
+    await fireEvent.changeText(screen.getByTestId('calendar-editor-location'), 'Oak Studio');
+    await fireEvent.changeText(
+      screen.getByTestId('calendar-editor-notes'),
+      'Bring laser measure and sample boards',
+    );
+
+    await swipeSheetY('calendar-create-sheet-pan', 220);
+    expect(await screen.findByTestId('calendar-quick-create-sheet')).toBeTruthy();
+
+    await fireEvent.press(screen.getByTestId('calendar-quick-create-save'));
+    await waitFor(() => {
+      expect(postedBodies).toHaveLength(1);
+    });
+    expect(postedBodies[0]).toMatchObject({
+      summary: 'Site Walkthrough',
+      location: 'Oak Studio',
+      description: 'Bring laser measure and sample boards',
+    });
   });
 });

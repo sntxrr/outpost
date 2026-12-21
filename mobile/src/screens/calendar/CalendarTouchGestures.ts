@@ -25,6 +25,15 @@ export const CALENDAR_LONG_PRESS_MIN_DURATION_MS = 350;
 /** Maximum pointer drift (pt) tolerated during a long-press hold before cancelling into scroll. */
 export const CALENDAR_LONG_PRESS_MAX_DISTANCE_PT = 10;
 
+/** Proximity band (pt) around a resizable timed event's bottom edge matching the 6pt overhanging grip reach. */
+export const CALENDAR_RESIZE_PROXIMITY_PT = 6;
+
+/** Minimum horizontal drag distance (pt) in Day view (`days.length === 1`) to step to the adjacent day. */
+export const DAY_VIEW_CROSS_DAY_MIN_PT = 96;
+
+/** Fraction of column width required in Day view (`days.length === 1`) to step to the adjacent day. */
+export const DAY_VIEW_CROSS_DAY_RATIO = 0.42;
+
 /** Default snap increment (minutes) for timed event drag & bottom-edge resize. */
 export const CALENDAR_DRAG_SNAP_MINUTES = 15;
 
@@ -210,6 +219,119 @@ export function resolveLongPressCreateSlot({
   };
 }
 
+export interface ComputeEmptySlotDragRangeInput {
+  readonly date: string;
+  /** Vertical pixel offset (from 00:00) where the empty-slot long-press started. */
+  readonly anchorY: number;
+  /** Vertical drag distance from the anchor point (positive = down, negative = up). */
+  readonly translationY: number;
+  readonly hourHeight: number;
+  readonly snapMinutes?: 15 | 30;
+  readonly defaultDurationMinutes?: number;
+}
+
+/**
+ * Computes the live dashed time-range selection during an empty-slot long-press-and-drag:
+ * - Zero/tiny drag falls back to the standard 60-minute slot starting at `anchorY`.
+ * - Dragging down or up snaps both endpoints to 15-min increments, enforcing >= 15 min duration
+ *   and clamping cleanly within `[00:00, 24:00]`.
+ */
+export function computeEmptySlotDragRange({
+  date,
+  anchorY,
+  translationY,
+  hourHeight,
+  snapMinutes = CALENDAR_DRAG_SNAP_MINUTES,
+  defaultDurationMinutes = 60,
+}: ComputeEmptySlotDragRangeInput): CalendarSlotTarget {
+  const safeHourHeight = hourHeight > 0 ? hourHeight : 60;
+  const minDragThresholdPt = (safeHourHeight / 60) * (snapMinutes / 2);
+  if (!Number.isFinite(translationY) || Math.abs(translationY) < minDragThresholdPt) {
+    return resolveLongPressCreateSlot({
+      date,
+      y: anchorY,
+      hourHeight: safeHourHeight,
+      snapMinutes,
+      defaultDurationMinutes,
+    });
+  }
+
+  const rawAnchorMinutes = (Math.max(0, anchorY) / safeHourHeight) * 60;
+  const anchorMinutes = clamp(
+    snapMinutesToIncrement(rawAnchorMinutes, snapMinutes),
+    0,
+    DAY_END_MINUTES,
+  );
+  const rawCurrentMinutes = (Math.max(0, anchorY + translationY) / safeHourHeight) * 60;
+  const currentMinutes = clamp(
+    snapMinutesToIncrement(rawCurrentMinutes, snapMinutes),
+    0,
+    DAY_END_MINUTES,
+  );
+
+  if (currentMinutes >= anchorMinutes) {
+    const startMinutes = clamp(anchorMinutes, 0, DAY_END_MINUTES - MIN_EVENT_DURATION_MINUTES);
+    const endMinutes = clamp(
+      Math.max(startMinutes + MIN_EVENT_DURATION_MINUTES, currentMinutes),
+      startMinutes + MIN_EVENT_DURATION_MINUTES,
+      DAY_END_MINUTES,
+    );
+    return { date, startMinutes, endMinutes };
+  }
+
+  const endMinutes = clamp(anchorMinutes, MIN_EVENT_DURATION_MINUTES, DAY_END_MINUTES);
+  const startMinutes = clamp(
+    Math.min(endMinutes - MIN_EVENT_DURATION_MINUTES, currentMinutes),
+    0,
+    endMinutes - MIN_EVENT_DURATION_MINUTES,
+  );
+  return { date, startMinutes, endMinutes };
+}
+
+export interface ResizeProximityBlock {
+  readonly startMinutes: number;
+  readonly endMinutes: number;
+  readonly resizable: boolean;
+}
+
+export interface IsNearExistingEventResizeEdgeInput {
+  /** Column-relative vertical touch coordinate (pt from 00:00). */
+  readonly y: number;
+  readonly blocks: readonly ResizeProximityBlock[];
+  readonly hourHeight: number;
+  readonly proximityPt?: number;
+}
+
+/**
+ * Returns true if a touch coordinate `y` lies inside an existing timed block OR within the
+ * bottom-edge resize proximity band of any resizable timed event, preventing empty-slot
+ * long-press creation from colliding with event resize/drag.
+ */
+export function isNearExistingEventResizeEdge({
+  y,
+  blocks,
+  hourHeight,
+  proximityPt = CALENDAR_RESIZE_PROXIMITY_PT,
+}: IsNearExistingEventResizeEdgeInput): boolean {
+  if (!Number.isFinite(y) || blocks.length === 0) {
+    return false;
+  }
+  const safeHourHeight = hourHeight > 0 ? hourHeight : 60;
+  const band = Math.max(0, proximityPt);
+  for (const block of blocks) {
+    const topY = (block.startMinutes / 60) * safeHourHeight;
+    const durationHeight = ((block.endMinutes - block.startMinutes) / 60) * safeHourHeight;
+    const bottomY = Math.min(24 * safeHourHeight, topY + Math.max(26, durationHeight));
+    if (y >= topY && y <= bottomY) {
+      return true;
+    }
+    if (block.resizable && y >= bottomY - band && y <= bottomY + band) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Pure scroll-vs-drag hold evaluator:
  * - Movement exceeding `maxDistancePt` immediately cancels the hold so vertical or horizontal
@@ -331,7 +453,11 @@ export function calendarDragReducer(
 /**
  * Returns true if the schedule item is eligible for touch drag:
  * - Birthdays are strictly read-only (never draggable).
- * - Events on read-only calendars or with `editable_start === false` are never draggable.
+ * - Events on read-only calendars, events with unresolved custom time zones (`start_zone` /
+ *   `end_zone`), or recurring rows without a concrete `recurrence_id` are never draggable.
+ *   Note: `editable_start` is a legacy backend flag that is `false` for all normal events
+ *   with `DTEND`, `TZID`, or `RRULE`, so it must NOT block drag or resize (mirrors web
+ *   `schedule.tsx`).
  * - Open `Tasks calendar` items are draggable to Snooze; completed-today tasks are not.
  */
 export function canDragScheduleItem(item: ProjectedScheduleItem): boolean {
@@ -339,7 +465,13 @@ export function canDragScheduleItem(item: ProjectedScheduleItem): boolean {
     return false;
   }
   if (item.kind === 'event') {
-    return !item.readOnly && !item.calendar.read_only && item.event.editable_start !== false;
+    return (
+      !item.readOnly &&
+      !item.calendar.read_only &&
+      !item.event.start_zone &&
+      !item.event.end_zone &&
+      !(item.event.recurring && !item.event.recurrence_id)
+    );
   }
   return !item.isCompletedToday;
 }
@@ -394,10 +526,23 @@ export function computeTimedEventDragTarget({
   const safeDuration = Math.max(MIN_EVENT_DURATION_MINUTES, Math.round(durationMinutes));
   const safeDayIndex = clamp(originDayIndex, 0, Math.max(0, days.length - 1));
   const originDate = days[safeDayIndex] ?? '';
-  const dayOffset =
-    days.length > 1 && columnWidth > 0 ? Math.round(translationX / columnWidth) : 0;
-  const targetDayIndex = clamp(safeDayIndex + dayOffset, 0, Math.max(0, days.length - 1));
-  const targetDate = days[targetDayIndex] ?? originDate;
+  let targetDate = originDate;
+  if (days.length > 1) {
+    const dayOffset = columnWidth > 0 ? Math.round(translationX / columnWidth) : 0;
+    const targetDayIndex = clamp(safeDayIndex + dayOffset, 0, Math.max(0, days.length - 1));
+    targetDate = days[targetDayIndex] ?? originDate;
+  } else if (days.length === 1 && isValidCivilDate(originDate)) {
+    const safeWidth = columnWidth > 0 ? columnWidth : 320;
+    const crossDayThreshold = Math.max(
+      DAY_VIEW_CROSS_DAY_MIN_PT,
+      safeWidth * DAY_VIEW_CROSS_DAY_RATIO,
+    );
+    if (translationX >= crossDayThreshold) {
+      targetDate = addCivilDays(originDate, 1);
+    } else if (translationX <= -crossDayThreshold) {
+      targetDate = addCivilDays(originDate, -1);
+    }
+  }
 
   const safeHourHeight = hourHeight > 0 ? hourHeight : 60;
   const deltaMinutes = (translationY / safeHourHeight) * 60;
