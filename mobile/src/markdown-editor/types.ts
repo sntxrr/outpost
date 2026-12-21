@@ -180,6 +180,8 @@ export interface MarkdownEditorSheetHandle {
   readonly setMode: (mode: EditorMode) => void;
   readonly focus: (position?: 'start' | 'end' | 'all') => void;
   readonly blur: () => void;
+  /** Moves the cursor to a character offset in the Markdown and scrolls it into view. */
+  readonly revealSourceAt?: (pos: number) => void;
   readonly flushMarkdown: () => Promise<string>;
   readonly requestDiagnostics: () => Promise<MarkdownDomDiagnostics | null>;
   readonly simulateComposition: (phase: 'start' | 'end', text?: string) => void;

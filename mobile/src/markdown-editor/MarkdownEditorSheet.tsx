@@ -913,6 +913,9 @@ export const MarkdownEditorSheet = forwardRef<
       blur: () => {
         safeDomCall((target) => target.blurEditor?.());
       },
+      revealSourceAt: (pos) => {
+        safeDomCall((target) => target.revealSourceAt?.(pos));
+      },
       flushMarkdown,
       requestDiagnostics,
       simulateComposition: (phase, text) => {

@@ -1,358 +1,933 @@
-import { Pin } from 'lucide-react-native';
-import React, {
-  useCallback,
-  useEffect,
-  useRef,
-  useState,
-  type ComponentRef,
-} from 'react';
+import type { OutpostApiClient } from '@outpost/api-client';
 import {
-  Keyboard,
-  Pressable,
-  ScrollView,
-  StyleSheet,
-  Text,
-  TextInput,
-  View,
-  type TextInputSelectionChangeEvent,
-} from 'react-native';
-import { KeyboardAvoidingView } from 'react-native-keyboard-controller';
+  CloudOff,
+  Code2,
+  FolderInput,
+  FolderOpen,
+  Info,
+  LayoutTemplate,
+  Link2,
+  ListPlus,
+  MoreHorizontal,
+  Pin,
+  PinOff,
+  Share2,
+  FileDown,
+  MessageSquareText,
+  Trash2,
+  Type,
+} from 'lucide-react-native';
+import React, { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
 
+import { useOptionalCoreRuntime, useOptionalMobileRuntime } from '@/core';
 import { useResponsiveLayout } from '@/layout';
+import {
+  MarkdownEditorSheet,
+  createMobileMarkdownEditorHost,
+  type EditorMode,
+  type MarkdownEditorSheetHandle,
+} from '@/markdown-editor';
+import { buildDriveFolderHref, type DriveFolderHref } from '@/navigation';
+import type { PendingChangesEngine } from '@/queue/engine';
+import { ShareLinkSheet, useShareLinksAvailable } from '@/shares';
+import type { CacheStore, DurableNotesStagingStore } from '@/storage';
 import { HairlineDivider } from '@/surfaces';
 import { useTheme } from '@/theme';
 
+import { AddToTasksSheet } from '../tasks/AddToTasksSheet';
+import { NoteConflictSheet } from './NoteConflictSheet';
+import { NoteInfoSheet, NoteInfoSidePanel } from './NoteInfoPanel';
+import { NoteTemplateSheet, type NoteTemplateSheetMode } from './NoteTemplateSheet';
+import { NotesActionSheet, type NotesSheetAction } from './NotesActionSheet';
 import {
-  applyMarkdownFormat,
-  type MarkdownFormatAction,
-  type TextSelection,
-} from './formatting';
+  UNTITLED_NOTE_PLACEHOLDER,
+  createNoteEditorController,
+  findTemplateCommand,
+  renderNoteTemplate,
+  replaceTemplateCommand,
+  type NoteEditorController,
+  type NoteEditorSnapshot,
+} from './note-editor-controller';
+import type { NoteOutlineHeading } from './note-info';
+import { createNoteShareActions, noteShareFileName, type NoteShareActions } from './note-share';
 import {
-  FORMATTING_BAR_COMPACT_HEIGHT,
-  FORMATTING_BAR_HEIGHT,
-  FormattingBar,
-} from './FormattingBar';
+  NEEDS_CONNECTION_LABEL,
+  buildNotesFolderTree,
+  type NoteFolder,
+  type NoteListItem,
+  type NotesFolderTreeNode,
+} from './notes-queries';
 
-type FocusedField = 'title' | 'body' | null;
+export type NotesEditorWidth = 'standard' | 'wide' | 'full';
 
-/** The fields the plain-text editor pane shows and edits. */
-export interface NoteEditorPaneNote {
-  readonly id: string;
-  readonly title: string;
-  readonly content: string;
-  readonly pinned: boolean;
-  readonly folder_name: string;
-  readonly display_updated: string;
-  readonly tags: readonly string[];
+/** Synced Notes preferences the editor honors. */
+export interface NotesEditorPreferences {
+  /** `notes_auto_update_links` (default on). */
+  readonly autoUpdateLinks: boolean;
+  /** `notes_editor_width` (tablets). */
+  readonly editorWidth: NotesEditorWidth;
+  /** `notes_templates_folder_id`; Templates are hidden without one. */
+  readonly templatesFolderId: string | null;
 }
 
+export const DEFAULT_NOTES_EDITOR_PREFERENCES: NotesEditorPreferences = {
+  autoUpdateLinks: true,
+  editorWidth: 'standard',
+  templatesFolderId: null,
+};
+
+const EDITOR_MAX_WIDTH: Record<NotesEditorWidth, number | undefined> = {
+  standard: 760,
+  wide: 1040,
+  full: undefined,
+};
+
+/** Styled / Raw per Note, remembered for this app session (default Styled). */
+const rememberedModes = new Map<string, EditorMode>();
+
+export function rememberedNoteEditorMode(key: string): EditorMode {
+  return rememberedModes.get(key) ?? 'styled';
+}
+
+export type NoteEditorPaneTarget =
+  | {
+      readonly kind: 'note';
+      readonly noteId: string;
+      readonly note: NoteListItem | null;
+    }
+  | { readonly kind: 'new'; readonly parent: NoteFolder | null };
+
 export interface NoteEditorPaneProps {
-  readonly note: NoteEditorPaneNote;
-  readonly onChangeTitle: (noteId: string, title: string) => void;
-  readonly onChangeContent: (noteId: string, content: string) => void;
-  readonly onTogglePin: (noteId: string) => void;
+  readonly target: NoteEditorPaneTarget;
+  readonly apiClient: OutpostApiClient | null;
+  readonly cacheStore: CacheStore | null;
+  readonly queueEngine?: PendingChangesEngine | null;
+  readonly notesStagingStore?: DurableNotesStagingStore | null;
+  readonly isOffline: boolean;
+  readonly preferences: NotesEditorPreferences;
+  readonly folders: readonly NoteFolder[];
+  readonly onOpenNote: (noteId: string) => void;
+  /** A `+ New` Note now exists (server ID, or `local_note_…` when created offline). */
+  readonly onCreated?: (noteId: string) => void;
+  readonly onListsChanged?: () => void;
+  readonly onTogglePin: (note: NoteListItem) => void;
+  readonly onDelete: (note: NoteListItem) => void;
+  /** Resolves once moved, so the editor can pick up the new folder, path and ETag. */
+  readonly onMove: (note: NoteListItem, folder: NoteFolder) => void | Promise<unknown>;
+  readonly onFilterTag?: (tag: string) => void;
+  readonly notify: (message: string, isError?: boolean) => void;
+  /** Overrides for tests. */
+  readonly shareActions?: NoteShareActions;
+  readonly navigateToHref?: (href: DriveFolderHref) => void;
+}
+
+function defaultNavigate(href: DriveFolderHref) {
+  // Loaded lazily so screens and tests that never navigate don't pull in the router.
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  const { router } = require('expo-router') as typeof import('expo-router');
+  router.navigate(href);
+}
+
+const EMPTY_SNAPSHOT: NoteEditorSnapshot = {
+  phase: 'loading',
+  mode: 'none',
+  serverNoteId: null,
+  localNoteId: null,
+  doc: null,
+  title: '',
+  source: { content: '', revision: 0 },
+  draft: '',
+  status: 'idle',
+  offline: false,
+  conflict: null,
+  notice: '',
+  error: '',
+  working: false,
+};
+const noopSubscribe = () => () => undefined;
+
+function statusLabel(snapshot: NoteEditorSnapshot): string {
+  if (snapshot.phase === 'blank') return '';
+  if (snapshot.phase === 'creating') return 'Creating…';
+  if (snapshot.mode === 'queued') {
+    if (snapshot.status === 'dirty') return 'Edited';
+    if (snapshot.status === 'queued') return snapshot.offline ? 'Saved on this device · syncs when online' : 'Syncing…';
+    return snapshot.offline ? 'Offline' : 'Syncing…';
+  }
+  switch (snapshot.status) {
+    case 'saving':
+      return 'Saving…';
+    case 'saved':
+      return 'Saved';
+    case 'dirty':
+      return 'Edited';
+    case 'failed':
+      return 'Not saved';
+    default:
+      return '';
+  }
+}
+
+/** A minimal list row for a Note the list has not loaded yet (pin / delete / move need one). */
+function fallbackNoteItem(snapshot: NoteEditorSnapshot, pinned: boolean): NoteListItem | null {
+  const id = snapshot.serverNoteId ?? snapshot.localNoteId;
+  if (!id) return null;
+  const doc = snapshot.doc;
+  return {
+    id,
+    title: doc?.title ?? (snapshot.title || UNTITLED_NOTE_PLACEHOLDER),
+    name: doc?.name ?? `${snapshot.title || 'Untitled'}.md`,
+    path: doc?.path ?? '',
+    relPath: doc?.rel_path ?? '',
+    parentId: doc?.parent_id ?? null,
+    noteFolderId: doc?.note_folder_id ?? null,
+    pinned,
+    modifiedAt: doc?.modified_at ?? '',
+    preview: '',
+    tags: [],
+    sizeBytes: doc?.size_bytes ?? 0,
+  };
 }
 
 /**
- * Editable Notes surface paired with the native keyboard-attached `FormattingBar`.
- *
- * Uses a single unified ScrollView inside `KeyboardAvoidingView` so title,
- * metadata, and multiline Markdown body shrink and scroll smoothly even on
- * 320pt-tall sideways phones while the formatting bar remains anchored flush
- * above the software keyboard.
+ * Live Notes editor: a title field linked to the `.md` file name, the warm shared
+ * CodeMirror editor (`surface="note"`, Styled/Raw, YAML frontmatter untouched), the
+ * Info view, the Note `⋯` menu, Templates, and the `412` two-version compare.
  */
 export function NoteEditorPane({
-  note,
-  onChangeTitle,
-  onChangeContent,
+  target,
+  apiClient,
+  cacheStore,
+  queueEngine: queueEngineProp,
+  notesStagingStore: stagingProp,
+  isOffline,
+  preferences,
+  folders,
+  onOpenNote,
+  onCreated,
+  onListsChanged,
   onTogglePin,
+  onDelete,
+  onMove,
+  onFilterTag,
+  notify,
+  shareActions: shareActionsProp,
+  navigateToHref = defaultNavigate,
 }: NoteEditorPaneProps) {
+  const coreRuntime = useOptionalCoreRuntime();
+  const mobileRuntime = useOptionalMobileRuntime();
   const layout = useResponsiveLayout();
-  const { theme } = useTheme();
+  const { theme, effectiveSurface } = useTheme();
   const { colors, radii, spacing, surfaceMetrics, typography } = theme;
+  const queueEngine = queueEngineProp !== undefined ? queueEngineProp : (mobileRuntime?.queueEngine ?? null);
+  const stagingStore = stagingProp !== undefined ? stagingProp : (mobileRuntime?.notesStagingStore ?? null);
 
-  const titleInputRef = useRef<ComponentRef<typeof TextInput>>(null);
-  const bodyInputRef = useRef<ComponentRef<typeof TextInput>>(null);
-  const selectionRef = useRef<TextSelection>({
-    start: note.content.length,
-    end: note.content.length,
+  // ---------------------------------------------------------------------------
+  // Controller (one per opened Note / `+ New`)
+  // ---------------------------------------------------------------------------
+
+  const initialTargetRef = useRef(target);
+  const latestRef = useRef({ onCreated, onListsChanged, isOffline });
+  useEffect(() => {
+    latestRef.current = { onCreated, onListsChanged, isOffline };
   });
-  const pendingSelectionRef = useRef<{
-    readonly expectedContent: string;
-    readonly selection: TextSelection;
-  } | null>(null);
+  const [controller, setController] = useState<NoteEditorController | null>(null);
 
-  const [focusedField, setFocusedField] = useState<FocusedField>(null);
-
-  // Reset tracked selection when switching to a different note so stale
-  // offsets from the previous note never leak into the newly opened note.
   useEffect(() => {
-    selectionRef.current = {
-      start: note.content.length,
-      end: note.content.length,
+    const initial = initialTargetRef.current;
+    const created = createNoteEditorController({
+      target:
+        initial.kind === 'note'
+          ? { kind: 'note', noteId: initial.noteId, title: initial.note?.title }
+          : { kind: 'new', parentId: initial.parent?.id ?? null },
+      apiClient,
+      cacheStore,
+      engine: queueEngine,
+      stagingStore,
+      isOffline: latestRef.current.isOffline,
+      autoUpdateLinks: preferences.autoUpdateLinks,
+      onCreated: (id) => latestRef.current.onCreated?.(id),
+      onListsChanged: () => latestRef.current.onListsChanged?.(),
+    });
+    created.start();
+    setController(created);
+    return () => {
+      void created.dispose();
     };
-    pendingSelectionRef.current = null;
-  }, [note.id]); // eslint-disable-line react-hooks/exhaustive-deps
+    // One controller per mounted editor; the parent remounts the pane to open another Note.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
-  // Apply post-format native selection after React commits the updated value
-  // so native TextInput does not clamp or overwrite it with the old length.
   useEffect(() => {
-    const pending = pendingSelectionRef.current;
-    if (!pending || pending.expectedContent !== note.content) {
+    controller?.setOffline(isOffline);
+  }, [controller, isOffline]);
+
+  const snapshot = useSyncExternalStore(
+    controller?.subscribe ?? noopSubscribe,
+    controller?.getSnapshot ?? (() => EMPTY_SNAPSHOT),
+    controller?.getSnapshot ?? (() => EMPTY_SNAPSHOT),
+  );
+
+  const noteId = snapshot.serverNoteId ?? snapshot.localNoteId;
+  const [docKey] = useState(() =>
+    target.kind === 'note' ? `note:${target.noteId}` : `note:new:${Date.now().toString(36)}`,
+  );
+  const pinned = target.kind === 'note' ? (target.note?.pinned ?? false) : false;
+  const listItem =
+    target.kind === 'note' && target.note && target.note.id === noteId
+      ? target.note
+      : fallbackNoteItem(snapshot, pinned);
+
+  // ---------------------------------------------------------------------------
+  // Title (linked to the `.md` file name)
+  // ---------------------------------------------------------------------------
+
+  const [titleText, setTitleText] = useState(snapshot.title);
+  const [titleFocused, setTitleFocused] = useState(false);
+  const titleInputRef = useRef<React.ComponentRef<typeof TextInput>>(null);
+  const editorRef = useRef<MarkdownEditorSheetHandle | null>(null);
+  // The committed title (a rename, or a refused one) shows unless the User is typing.
+  const [prevSnapshotTitle, setPrevSnapshotTitle] = useState(snapshot.title);
+  if (prevSnapshotTitle !== snapshot.title) {
+    setPrevSnapshotTitle(snapshot.title);
+    if (!titleFocused) setTitleText(snapshot.title);
+  }
+
+  const commitTitle = useCallback(
+    async (text: string) => {
+      if (!controller) return;
+      await controller.commitTitle(text);
+    },
+    [controller],
+  );
+
+  // ---------------------------------------------------------------------------
+  // Styled / Raw
+  // ---------------------------------------------------------------------------
+
+  const [mode, setMode] = useState<EditorMode>(() => rememberedNoteEditorMode(docKey));
+  // Remembered under this editor's key and the Note's own, so a `+ New` Note reopened
+  // from the list keeps the mode it was left in.
+  const rememberMode = useCallback(
+    (next: EditorMode) => {
+      rememberedModes.set(docKey, next);
+      if (noteId) rememberedModes.set(`note:${noteId}`, next);
+    },
+    [docKey, noteId],
+  );
+  useEffect(() => {
+    if (noteId && mode !== 'styled') rememberedModes.set(`note:${noteId}`, mode);
+  }, [mode, noteId]);
+  const toggleMode = useCallback(() => {
+    const next: EditorMode = mode === 'styled' ? 'raw' : 'styled';
+    rememberMode(next);
+    setMode(next);
+    editorRef.current?.setMode(next);
+  }, [mode, rememberMode]);
+
+  // ---------------------------------------------------------------------------
+  // Sheets
+  // ---------------------------------------------------------------------------
+
+  const [infoOpen, setInfoOpen] = useState(false);
+  const [menu, setMenu] = useState<'none' | 'actions' | 'share' | 'move'>('none');
+  const [shareLinkOpen, setShareLinkOpen] = useState(false);
+  const [addToTasksOpen, setAddToTasksOpen] = useState(false);
+  const [templateMode, setTemplateMode] = useState<NoteTemplateSheetMode | null>(null);
+  const [conflictDismissed, setConflictDismissed] = useState(false);
+  const templateFromCommandRef = useRef(false);
+  const hadTemplateCommandRef = useRef(false);
+
+  if (!snapshot.conflict && conflictDismissed) setConflictDismissed(false);
+
+  const shareActions = useMemo(
+    () =>
+      shareActionsProp ??
+      createNoteShareActions({
+        automaticFileCache: mobileRuntime?.automaticFileCache ?? null,
+        automaticCacheDir: mobileRuntime?.storage?.layout.automaticCacheDir ?? null,
+      }),
+    [mobileRuntime, shareActionsProp],
+  );
+
+  const host = useMemo(
+    () =>
+      createMobileMarkdownEditorHost({
+        apiClient: isOffline ? null : apiClient,
+        noteId: snapshot.serverNoteId,
+        notePath: snapshot.doc?.path ?? null,
+        automaticFileCache: mobileRuntime?.automaticFileCache ?? null,
+        instanceUrl:
+          coreRuntime?.authSession.state.status === 'signed_in' ? coreRuntime.authSession.state.instanceUrl : null,
+        getAccessToken: coreRuntime ? async () => (await coreRuntime.authSession.getAccessToken()) ?? null : null,
+      }),
+    [apiClient, coreRuntime, isOffline, mobileRuntime, snapshot.doc?.path, snapshot.serverNoteId],
+  );
+
+  const templatesEnabled = preferences.templatesFolderId !== null;
+  const shareLinksAvailable = useShareLinksAvailable(snapshot.serverNoteId ? { inTrash: false } : null);
+
+  const handleChangeMarkdown = useCallback(
+    (markdown: string) => {
+      controller?.setContent(markdown);
+      const hasCommand = templatesEnabled && findTemplateCommand(markdown) !== null;
+      if (hasCommand && !hadTemplateCommandRef.current) {
+        templateFromCommandRef.current = true;
+        setTemplateMode({ kind: 'insert' });
+      }
+      hadTemplateCommandRef.current = hasCommand;
+    },
+    [controller, templatesEnabled],
+  );
+
+  const insertTemplate = useCallback(
+    async (templateId: string) => {
+      if (!apiClient || !controller) throw new Error('Templates need a connection.');
+      await controller.flush();
+      const id = controller.getSnapshot().serverNoteId;
+      if (!id) throw new Error('This note syncs first. Try again in a moment.');
+      const rendered = await renderNoteTemplate(apiClient, id, templateId);
+      const draft = controller.getSnapshot().draft;
+      if (templateFromCommandRef.current && findTemplateCommand(draft)) {
+        controller.replaceContent(replaceTemplateCommand(draft, rendered));
+      } else {
+        editorRef.current?.insertText(rendered);
+      }
+      templateFromCommandRef.current = false;
+      hadTemplateCommandRef.current = false;
+      setTemplateMode(null);
+    },
+    [apiClient, controller],
+  );
+
+  // ---------------------------------------------------------------------------
+  // ⋯ menu
+  // ---------------------------------------------------------------------------
+
+  const exists = noteId !== null;
+  const onServer = snapshot.serverNoteId !== null;
+  const shownTitle = titleText.trim() || snapshot.title || UNTITLED_NOTE_PLACEHOLDER;
+
+  const menuActions: NotesSheetAction[] = [
+    { id: 'share', label: 'Share', icon: Share2 },
+    {
+      id: 'add-to-tasks',
+      label: 'Add to Tasks',
+      icon: ListPlus,
+      disabled: !onServer,
+      ...(onServer ? {} : { detail: 'Available once this note syncs' }),
+    },
+    listItem?.pinned ? { id: 'unpin', label: 'Unpin', icon: PinOff } : { id: 'pin', label: 'Pin', icon: Pin },
+    {
+      id: 'move',
+      label: 'Move',
+      icon: FolderInput,
+      disabled: isOffline || !onServer,
+      ...(isOffline ? { detail: NEEDS_CONNECTION_LABEL } : {}),
+    },
+    {
+      id: 'show-in-drive',
+      label: 'Show in Drive',
+      icon: FolderOpen,
+      disabled: !onServer,
+    },
+    ...(templatesEnabled
+      ? [
+          {
+            id: 'insert-template',
+            label: 'Insert template',
+            icon: LayoutTemplate,
+            disabled: isOffline,
+            ...(isOffline ? { detail: NEEDS_CONNECTION_LABEL } : {}),
+          },
+        ]
+      : []),
+    { id: 'delete', label: 'Delete', icon: Trash2, destructive: true },
+  ];
+
+  const shareChoices: NotesSheetAction[] = [
+    ...(shareLinksAvailable
+      ? [
+          {
+            id: 'share-link',
+            label: 'Share Link',
+            icon: Link2,
+            disabled: isOffline,
+            ...(isOffline ? { detail: NEEDS_CONNECTION_LABEL } : {}),
+          },
+        ]
+      : []),
+    { id: 'share-text', label: 'Share as text', icon: MessageSquareText },
+    { id: 'share-md', label: 'Share .md file', icon: FileDown },
+  ];
+
+  const folderTree = useMemo(() => buildNotesFolderTree(folders), [folders]);
+  const moveTargets = useMemo(() => {
+    const rows: NotesSheetAction[] = [];
+    const walk = (nodes: readonly NotesFolderTreeNode[]) => {
+      for (const node of nodes) {
+        const current = node.folder.id === snapshot.doc?.parent_id;
+        rows.push({
+          id: node.folder.id,
+          label: node.folder.name,
+          depth: node.depth,
+          disabled: current,
+          ...(current ? { detail: 'Current folder' } : {}),
+        });
+        walk(node.children);
+      }
+    };
+    const root = folders[0];
+    if (root) {
+      rows.push({
+        id: root.id,
+        label: root.name,
+        disabled: root.id === snapshot.doc?.parent_id,
+        ...(root.id === snapshot.doc?.parent_id ? { detail: 'Current folder' } : {}),
+      });
+    }
+    walk(folderTree);
+    return rows;
+  }, [folderTree, folders, snapshot.doc?.parent_id]);
+
+  /** Takes the editor's latest text (its change events are debounced), then saves it. */
+  const flushEditor = async () => {
+    const markdown = await editorRef.current?.flushMarkdown().catch(() => undefined);
+    if (markdown !== undefined && markdown !== controller?.getSnapshot().draft) controller?.setContent(markdown);
+    await controller?.flush();
+  };
+
+  const runShare = async (work: () => Promise<void>, fallback: string) => {
+    try {
+      await flushEditor();
+      await work();
+    } catch (error) {
+      notify(error instanceof Error ? error.message : fallback, true);
+    }
+  };
+
+  const handleMenu = (id: string) => {
+    if (id === 'share') {
+      setMenu('share');
       return;
     }
-    pendingSelectionRef.current = null;
-    const input = bodyInputRef.current as
-      | (ComponentRef<typeof TextInput> & {
-          setSelection?: (start: number, end: number) => void;
-        })
-      | null;
-    input?.setSelection?.(pending.selection.start, pending.selection.end);
-  }, [note.content]);
+    setMenu('none');
+    switch (id) {
+      case 'add-to-tasks':
+        setAddToTasksOpen(true);
+        return;
+      case 'pin':
+      case 'unpin':
+        if (listItem) onTogglePin(listItem);
+        return;
+      case 'move':
+        setMenu('move');
+        return;
+      case 'show-in-drive':
+        if (snapshot.serverNoteId) {
+          navigateToHref(
+            buildDriveFolderHref({
+              folderId: snapshot.doc?.parent_id ?? null,
+              selectItemId: snapshot.serverNoteId,
+            }),
+          );
+        }
+        return;
+      case 'insert-template':
+        templateFromCommandRef.current = false;
+        setTemplateMode({ kind: 'insert' });
+        return;
+      case 'delete':
+        if (listItem) onDelete(listItem);
+        return;
+    }
+  };
 
-  // On Android, dismissing the software keyboard with the system Back button
-  // leaves TextInput focused; hide the formatting bar when the keyboard hides.
-  useEffect(() => {
-    const subscription = Keyboard.addListener('keyboardDidHide', () => {
-      titleInputRef.current?.blur();
-      bodyInputRef.current?.blur();
-      setFocusedField(null);
-    });
-    return () => {
-      subscription.remove();
-    };
-  }, []);
-
-  const isEditing = focusedField !== null;
-  const isCompact = layout.isCompactLandscape;
-  const barHeight = isCompact
-    ? FORMATTING_BAR_COMPACT_HEIGHT
-    : FORMATTING_BAR_HEIGHT;
-
-  const handleBodySelectionChange = useCallback(
-    (event: TextInputSelectionChangeEvent) => {
-      selectionRef.current = event.nativeEvent.selection;
-    },
-    [],
-  );
-
-  const handleApplyFormat = useCallback(
-    (action: MarkdownFormatAction) => {
-      const result = applyMarkdownFormat(
-        note.content,
-        selectionRef.current,
-        action,
+  const handleShare = (id: string) => {
+    setMenu('none');
+    // Read after `runShare` has taken the editor's last keystrokes.
+    const markdown = () => controller?.getSnapshot().draft ?? snapshot.draft;
+    if (id === 'share-link') {
+      setShareLinkOpen(true);
+    } else if (id === 'share-text') {
+      void runShare(() => shareActions.shareText(shownTitle, markdown()), 'Could not share this note.');
+    } else if (id === 'share-md') {
+      void runShare(
+        () => shareActions.shareMarkdownFile(noteShareFileName(snapshot.doc?.title ?? shownTitle), markdown()),
+        'Could not share the .md file.',
       );
-      selectionRef.current = result.selection;
-      pendingSelectionRef.current = {
-        expectedContent: result.text,
-        selection: result.selection,
-      };
-      onChangeContent(note.id, result.text);
+    }
+  };
 
-      // Focus the Markdown body when formatting was triggered from the title field.
-      if (focusedField === 'title') {
-        bodyInputRef.current?.focus();
-      }
-    },
-    [focusedField, note.content, note.id, onChangeContent],
-  );
+  // Notices from the save engine (rename link updates, conflict copies) surface as banners.
+  useEffect(() => {
+    if (snapshot.notice) notify(snapshot.notice);
+  }, [notify, snapshot.notice]);
 
-  const handleDismissKeyboard = useCallback(() => {
-    titleInputRef.current?.blur();
-    bodyInputRef.current?.blur();
-    setFocusedField(null);
-    Keyboard.dismiss();
-  }, []);
+  // ---------------------------------------------------------------------------
+  // Render
+  // ---------------------------------------------------------------------------
 
+  const isTablet = !layout.isPhone;
+  const maxWidth = isTablet ? EDITOR_MAX_WIDTH[preferences.editorWidth] : undefined;
   const horizontalPadding = surfaceMetrics.contentPaddingHorizontal;
+  const status = statusLabel(snapshot);
+  const editable = snapshot.phase !== 'unavailable' && snapshot.phase !== 'error' && snapshot.phase !== 'missing';
+  const showEditor = controller !== null && (snapshot.phase !== 'loading' || snapshot.source.revision > 0);
+  const toolbarRadius = effectiveSurface === 'flat' ? radii.xs : radii.sm;
 
-  return (
-    <View testID="note-editor-pane" style={styles.container}>
-      <KeyboardAvoidingView
-        behavior="padding"
-        automaticOffset
-        keyboardVerticalOffset={isEditing ? barHeight : 0}
-        style={styles.container}
-      >
-        <ScrollView
-          testID="note-editor-scroll"
-          keyboardShouldPersistTaps="always"
-          keyboardDismissMode="interactive"
-          showsVerticalScrollIndicator={false}
-          contentContainerStyle={[
-            styles.scrollContent,
+  const infoProps = {
+    noteId,
+    title: shownTitle,
+    markdown: snapshot.draft,
+    apiClient,
+    cacheStore,
+    isOffline,
+    onOpenNote,
+    onAddToTasks: () => setAddToTasksOpen(true),
+    onJumpToHeading: (heading: NoteOutlineHeading) => editorRef.current?.revealSourceAt?.(heading.from),
+  };
+
+  const editorColumn = (
+    <View style={[styles.column, maxWidth ? { maxWidth, width: '100%', alignSelf: 'center' } : null]}>
+      <View style={[styles.toolbar, { paddingHorizontal: horizontalPadding, paddingTop: spacing.xs }]}>
+        <View style={styles.statusRow}>
+          {snapshot.offline && exists ? <CloudOff size={13} color={colors.textMuted} strokeWidth={2} /> : null}
+          <Text testID="note-editor-status" numberOfLines={1} style={[typography.micro, { color: colors.textMuted }]}>
+            {status}
+          </Text>
+        </View>
+        <ToolbarIconButton
+          testID="note-editor-mode-toggle"
+          label={mode === 'styled' ? 'Switch to Raw Markdown' : 'Switch to Styled'}
+          icon={
+            mode === 'styled' ? (
+              <Type size={17} color={colors.textSecondary} strokeWidth={1.9} />
+            ) : (
+              <Code2 size={17} color={colors.accentText} strokeWidth={1.9} />
+            )
+          }
+          onPress={toggleMode}
+          selected={mode === 'raw'}
+          radius={toolbarRadius}
+        />
+        <ToolbarIconButton
+          testID="note-editor-info"
+          label="Info"
+          icon={<Info size={17} color={infoOpen ? colors.accentText : colors.textSecondary} strokeWidth={1.9} />}
+          onPress={() => setInfoOpen((open) => !open)}
+          selected={infoOpen && isTablet}
+          disabled={!exists}
+          radius={toolbarRadius}
+        />
+        <ToolbarIconButton
+          testID="note-editor-menu"
+          label="More actions"
+          icon={<MoreHorizontal size={18} color={colors.textSecondary} strokeWidth={1.9} />}
+          onPress={() => setMenu('actions')}
+          disabled={!exists}
+          radius={toolbarRadius}
+        />
+      </View>
+
+      <TextInput
+        ref={titleInputRef}
+        testID="note-title-input"
+        value={titleText}
+        onChangeText={(text) => {
+          setTitleText(text);
+          controller?.setTitleDraft(text);
+        }}
+        onFocus={() => setTitleFocused(true)}
+        onBlur={() => {
+          setTitleFocused(false);
+          void commitTitle(titleText);
+        }}
+        onSubmitEditing={() => {
+          void commitTitle(titleText);
+          editorRef.current?.focus('end');
+        }}
+        autoFocus={target.kind === 'new'}
+        editable={editable}
+        returnKeyType="next"
+        submitBehavior="submit"
+        autoCapitalize="sentences"
+        placeholder={UNTITLED_NOTE_PLACEHOLDER}
+        placeholderTextColor={colors.textMuted}
+        accessibilityLabel="Note title"
+        selectionColor={colors.accent}
+        style={[
+          layout.isCompactLandscape ? typography.title : typography.display,
+          styles.titleInput,
+          { color: colors.textPrimary, paddingHorizontal: horizontalPadding },
+        ]}
+      />
+      {snapshot.error ? (
+        <Text
+          testID="note-editor-error"
+          accessibilityRole="alert"
+          style={[typography.secondary, { color: colors.statusErr, paddingHorizontal: horizontalPadding }]}
+        >
+          {snapshot.error}
+        </Text>
+      ) : null}
+      <HairlineDivider />
+
+      {snapshot.phase === 'missing' ? (
+        <View testID="note-editor-missing" style={[styles.notice, { padding: spacing.lg, gap: spacing.sm }]}>
+          <Text style={[typography.bodyMedium, { color: colors.textPrimary }]}>
+            This note was deleted or moved somewhere you can’t reach.
+          </Text>
+          <Text style={[typography.secondary, { color: colors.textSecondary }]}>
+            Your text is still here. Save it as a new note to keep it.
+          </Text>
+          <Pressable
+            testID="note-editor-save-as-new"
+            onPress={() => void controller?.saveAsNew()}
+            accessibilityRole="button"
+            style={({ pressed }) => [
+              styles.pill,
+              {
+                borderRadius: toolbarRadius,
+                backgroundColor: pressed ? colors.accentHover : colors.accent,
+              },
+            ]}
+          >
+            <Text style={[typography.bodyMedium, { color: colors.accentFg }]}>Save as new note</Text>
+          </Pressable>
+        </View>
+      ) : null}
+
+      {snapshot.phase === 'unavailable' ? (
+        <View testID="note-editor-unavailable" style={[styles.notice, { padding: spacing.lg }]}>
+          <Text style={[typography.secondary, { color: colors.textSecondary }]}>{snapshot.error}</Text>
+        </View>
+      ) : showEditor ? (
+        <MarkdownEditorSheet
+          ref={editorRef}
+          testID="note-markdown-editor"
+          docKey={docKey}
+          initialMarkdown={snapshot.source.content}
+          revision={snapshot.source.revision + 1}
+          title={shownTitle}
+          placeholder="Start writing…"
+          surface="note"
+          initialMode={mode}
+          readOnly={!editable}
+          showHeader={false}
+          applyTopSafeArea={false}
+          autoFocus={target.kind === 'note'}
+          host={host}
+          currentItemId={snapshot.serverNoteId ?? undefined}
+          supportsNoteWikilinks
+          onChangeMarkdown={handleChangeMarkdown}
+          onModeChange={(next) => {
+            rememberMode(next);
+            setMode(next);
+          }}
+          onOpenNote={(id) => onOpenNote(id)}
+          onFilterTag={onFilterTag}
+          style={styles.editor}
+        />
+      ) : (
+        <View testID="note-editor-loading" style={[styles.notice, { padding: spacing.lg }]}>
+          <Text style={[typography.secondary, { color: colors.textMuted }]}>Loading…</Text>
+        </View>
+      )}
+
+      {target.kind === 'new' && snapshot.phase === 'blank' && templatesEnabled && !isOffline ? (
+        <Pressable
+          testID="note-editor-new-from-template"
+          onPress={() =>
+            setTemplateMode({
+              kind: 'create',
+              parentId: target.parent?.id ?? null,
+            })
+          }
+          accessibilityRole="button"
+          style={({ pressed }) => [
+            styles.templateChip,
             {
-              paddingHorizontal: horizontalPadding,
-              paddingTop: isCompact ? spacing.sm : spacing.md,
-              paddingBottom: isEditing ? barHeight + spacing.xl : spacing.xxxl,
-              gap: isCompact ? spacing.xs : spacing.sm,
+              margin: horizontalPadding,
+              borderRadius: radii.pill,
+              borderColor: colors.borderStrong,
+              backgroundColor: pressed ? colors.bgHover : colors.bgElevated,
             },
           ]}
         >
-          <View style={styles.metaHeader}>
-            <View style={styles.metaLeft}>
-              <View
-                style={[
-                  styles.folderPill,
-                  {
-                    backgroundColor: colors.badgeBg,
-                    borderRadius: radii.xs,
-                  },
-                ]}
-              >
-                <Text
-                  numberOfLines={1}
-                  style={[typography.micro, { color: colors.badgeText }]}
-                >
-                  {note.folder_name}
-                </Text>
-              </View>
-              <Text
-                numberOfLines={1}
-                style={[
-                  typography.monoSmall,
-                  styles.metaPath,
-                  { color: colors.textMuted },
-                ]}
-              >
-                {note.display_updated}
-              </Text>
-            </View>
-
-            <Pressable
-              testID="note-pin-toggle"
-              onPress={() => onTogglePin(note.id)}
-              accessibilityRole="button"
-              accessibilityLabel={note.pinned ? 'Unpin note' : 'Pin note'}
-              accessibilityState={{ selected: note.pinned }}
-              style={({ pressed }) => [
-                styles.pinButton,
-                {
-                  borderRadius: radii.sm,
-                  borderColor: note.pinned
-                    ? colors.selectionBorder
-                    : colors.borderHairline,
-                  backgroundColor: note.pinned
-                    ? colors.selectionBg
-                    : pressed
-                      ? colors.bgHover
-                      : 'transparent',
-                },
-              ]}
-            >
-              <Pin
-                size={13}
-                color={note.pinned ? colors.accentText : colors.textSecondary}
-                strokeWidth={2}
-              />
-              <Text
-                style={[
-                  typography.micro,
-                  { color: note.pinned ? colors.accentText : colors.textSecondary },
-                ]}
-              >
-                {note.pinned ? 'Pinned' : 'Pin'}
-              </Text>
-            </Pressable>
-          </View>
-
-          {!isCompact && note.tags.length > 0 ? (
-            <View style={styles.tagsRow}>
-              {note.tags.map((tag) => (
-                <View
-                  key={tag}
-                  style={[
-                    styles.tagPill,
-                    {
-                      borderRadius: radii.pill,
-                      backgroundColor: colors.bgSubtle,
-                      borderColor: colors.borderHairline,
-                    },
-                  ]}
-                >
-                  <Text style={[typography.monoSmall, { color: colors.textSecondary }]}>
-                    {`#${tag}`}
-                  </Text>
-                </View>
-              ))}
-            </View>
-          ) : null}
-
-          <TextInput
-            ref={titleInputRef}
-            testID="note-title-input"
-            value={note.title}
-            onChangeText={(nextTitle) => onChangeTitle(note.id, nextTitle)}
-            onFocus={() => setFocusedField('title')}
-            onBlur={() =>
-              setFocusedField((current) => (current === 'title' ? null : current))
-            }
-            onSubmitEditing={() => bodyInputRef.current?.focus()}
-            returnKeyType="next"
-            submitBehavior="submit"
-            placeholder="Note title"
-            placeholderTextColor={colors.textMuted}
-            accessibilityLabel="Note title"
-            selectionColor={colors.accent}
-            style={[
-              isCompact ? typography.title : typography.display,
-              styles.titleInput,
-              { color: colors.textPrimary },
-            ]}
-          />
-
-          <HairlineDivider />
-
-          <TextInput
-            ref={bodyInputRef}
-            testID="note-body-input"
-            value={note.content}
-            onChangeText={(nextContent) => onChangeContent(note.id, nextContent)}
-            onSelectionChange={handleBodySelectionChange}
-            onFocus={() => setFocusedField('body')}
-            onBlur={() =>
-              setFocusedField((current) => (current === 'body' ? null : current))
-            }
-            multiline
-            scrollEnabled={false}
-            textAlignVertical="top"
-            placeholder="Write in Markdown..."
-            placeholderTextColor={colors.textMuted}
-            accessibilityLabel="Note body"
-            selectionColor={colors.accent}
-            style={[
-              typography.body,
-              styles.bodyInput,
-              {
-                color: colors.textPrimary,
-                minHeight: isCompact ? 120 : 280,
-              },
-            ]}
-          />
-
-          {!isEditing ? (
-            <Text
-              testID="note-editor-hint"
-              style={[
-                typography.micro,
-                styles.editorHint,
-                { color: colors.textMuted },
-              ]}
-            >
-              Tap into the note to edit with the keyboard-attached Markdown formatting bar.
-            </Text>
-          ) : null}
-        </ScrollView>
-      </KeyboardAvoidingView>
-
-      {isEditing ? (
-        <FormattingBar
-          onApplyFormat={handleApplyFormat}
-          onDismissKeyboard={handleDismissKeyboard}
-        />
+          <LayoutTemplate size={15} color={colors.textSecondary} strokeWidth={1.9} />
+          <Text style={[typography.caption, { color: colors.textPrimary }]}>New from template</Text>
+        </Pressable>
       ) : null}
     </View>
+  );
+
+  return (
+    <View testID="note-editor-pane" style={styles.container}>
+      <View style={styles.row}>
+        {/* A column slot, so the width cap centers horizontally and the editor keeps full height. */}
+        <View style={styles.editorSlot}>{editorColumn}</View>
+        {isTablet && infoOpen && exists ? (
+          <NoteInfoSidePanel {...infoProps} onClose={() => setInfoOpen(false)} />
+        ) : null}
+      </View>
+
+      {!isTablet ? (
+        <NoteInfoSheet visible={infoOpen && exists} onDismiss={() => setInfoOpen(false)} {...infoProps} />
+      ) : null}
+
+      <NotesActionSheet
+        visible={menu === 'actions'}
+        title={shownTitle}
+        actions={menuActions}
+        onSelect={handleMenu}
+        onDismiss={() => setMenu('none')}
+        testID="note-actions-sheet"
+      />
+      <NotesActionSheet
+        visible={menu === 'share'}
+        title="Share"
+        subtitle={shownTitle}
+        actions={shareChoices}
+        onSelect={handleShare}
+        onDismiss={() => setMenu('none')}
+        testID="note-share-sheet"
+      />
+      <NotesActionSheet
+        visible={menu === 'move'}
+        title="Move to folder"
+        subtitle={shownTitle}
+        actions={moveTargets}
+        onSelect={(folderId) => {
+          setMenu('none');
+          const folder = folders.find((f) => f.id === folderId);
+          if (!folder || !listItem) return;
+          void (async () => {
+            await flushEditor().catch(() => undefined);
+            await onMove(listItem, folder);
+            controller?.refresh();
+          })();
+        }}
+        onDismiss={() => setMenu('none')}
+        testID="note-move-sheet"
+      />
+      <ShareLinkSheet
+        visible={shareLinkOpen && onServer}
+        target={
+          snapshot.serverNoteId
+            ? {
+                id: snapshot.serverNoteId,
+                name: snapshot.doc?.name ?? `${shownTitle}.md`,
+              }
+            : null
+        }
+        apiClient={apiClient}
+        onDismiss={() => setShareLinkOpen(false)}
+        testID="note-share-link-sheet"
+      />
+      <AddToTasksSheet
+        visible={addToTasksOpen && onServer}
+        target={snapshot.serverNoteId ? { kind: 'note', id: snapshot.serverNoteId, title: shownTitle } : null}
+        apiClient={apiClient}
+        cacheStore={cacheStore}
+        isOffline={isOffline}
+        onNotice={(notice) => notify(notice.message, notice.tone === 'error')}
+        onClose={() => setAddToTasksOpen(false)}
+        testID="note-add-to-tasks"
+      />
+      {templateMode ? (
+        <NoteTemplateSheet
+          visible
+          mode={templateMode}
+          folderId={preferences.templatesFolderId}
+          apiClient={apiClient}
+          isOffline={isOffline}
+          onPickTemplate={insertTemplate}
+          onCreated={(note) => {
+            setTemplateMode(null);
+            latestRef.current.onListsChanged?.();
+            onOpenNote(note.id);
+          }}
+          onDismiss={() => {
+            templateFromCommandRef.current = false;
+            setTemplateMode(null);
+          }}
+        />
+      ) : null}
+      <NoteConflictSheet
+        visible={snapshot.conflict !== null && !conflictDismissed}
+        latest={snapshot.conflict?.latest ?? null}
+        draft={snapshot.conflict?.draft ?? ''}
+        kind="note"
+        busy={snapshot.working}
+        error={snapshot.conflict ? snapshot.error : null}
+        onReloadLatest={() => void controller?.reloadLatest()}
+        onSaveCopy={() => void controller?.saveConflictCopy()}
+        onOverwrite={() => void controller?.overwrite()}
+        onCopyUnsaved={() =>
+          void shareActions
+            .copyText(snapshot.conflict?.draft ?? snapshot.draft)
+            .then(() => notify('Copied your unsaved text'))
+            .catch(() => notify('Could not copy.', true))
+        }
+        onDismiss={() => setConflictDismissed(true)}
+      />
+      {snapshot.conflict && conflictDismissed ? (
+        <Pressable
+          testID="note-editor-conflict-reopen"
+          onPress={() => setConflictDismissed(false)}
+          accessibilityRole="button"
+          style={[styles.conflictBar, { backgroundColor: colors.statusWarn, padding: spacing.sm }]}
+        >
+          <Text style={[typography.caption, { color: colors.bgCanvas }]}>
+            This note changed on another device · Compare versions
+          </Text>
+        </Pressable>
+      ) : null}
+    </View>
+  );
+}
+
+function ToolbarIconButton({
+  testID,
+  label,
+  icon,
+  onPress,
+  selected = false,
+  disabled = false,
+  radius,
+}: {
+  readonly testID: string;
+  readonly label: string;
+  readonly icon: React.ReactNode;
+  readonly onPress: () => void;
+  readonly selected?: boolean;
+  readonly disabled?: boolean;
+  readonly radius: number;
+}) {
+  const { theme } = useTheme();
+  const { colors } = theme;
+  return (
+    <Pressable
+      testID={testID}
+      onPress={onPress}
+      disabled={disabled}
+      hitSlop={6}
+      accessibilityRole="button"
+      accessibilityLabel={label}
+      accessibilityState={{ selected, disabled }}
+      style={({ pressed }) => [
+        styles.iconButton,
+        {
+          borderRadius: radius,
+          backgroundColor: selected ? colors.selectionBg : pressed ? colors.bgHover : 'transparent',
+          opacity: disabled ? 0.45 : 1,
+        },
+      ]}
+    >
+      {icon}
+    </Pressable>
   );
 }
 
@@ -360,60 +935,67 @@ const styles = StyleSheet.create({
   container: {
     flex: 1,
     minHeight: 0,
-    position: 'relative',
   },
-  scrollContent: {
-    flexGrow: 1,
-  },
-  metaHeader: {
+  row: {
+    flex: 1,
     flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: 8,
+    minHeight: 0,
   },
-  metaLeft: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
+  editorSlot: {
     flex: 1,
     minWidth: 0,
+    minHeight: 0,
   },
-  metaPath: {
-    flexShrink: 1,
+  column: {
+    flex: 1,
+    minWidth: 0,
+    minHeight: 0,
   },
-  folderPill: {
-    paddingHorizontal: 7,
-    paddingVertical: 2,
-  },
-  pinButton: {
+  toolbar: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 4,
-    borderWidth: 1,
-    paddingHorizontal: 8,
-    paddingVertical: 4,
-    minHeight: 28,
+    minHeight: 36,
   },
-  tagsRow: {
+  statusRow: {
+    flex: 1,
+    minWidth: 0,
     flexDirection: 'row',
-    flexWrap: 'wrap',
-    gap: 6,
+    alignItems: 'center',
+    gap: 4,
   },
-  tagPill: {
-    borderWidth: 1,
-    paddingHorizontal: 8,
-    paddingVertical: 2,
+  iconButton: {
+    minWidth: 36,
+    minHeight: 36,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   titleInput: {
-    paddingVertical: 4,
-    paddingHorizontal: 0,
-  },
-  bodyInput: {
     paddingTop: 4,
-    paddingBottom: 12,
-    paddingHorizontal: 0,
+    paddingBottom: 8,
   },
-  editorHint: {
-    marginTop: 8,
+  editor: {
+    flex: 1,
+    minHeight: 0,
+  },
+  notice: {
+    alignItems: 'flex-start',
+  },
+  pill: {
+    paddingHorizontal: 14,
+    minHeight: 40,
+    justifyContent: 'center',
+  },
+  templateChip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    alignSelf: 'flex-start',
+    gap: 6,
+    borderWidth: 1,
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+  },
+  conflictBar: {
+    alignItems: 'center',
   },
 });

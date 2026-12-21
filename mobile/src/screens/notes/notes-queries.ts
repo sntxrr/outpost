@@ -730,6 +730,10 @@ export interface NotesLibrary {
   readonly notes: readonly NoteListItem[];
   readonly sort: NotesSort;
   readonly layout: NotesLayout;
+  /** Synced preferences (`null` until loaded, and while offline before any load). */
+  readonly preferences: ServerPreferences | null;
+  /** True while the first online preferences read is still in flight. */
+  readonly preferencesPending: boolean;
   /** `'offline'` when rows come from the on-device text store. */
   readonly source: 'live' | 'offline';
   readonly isLoading: boolean;
@@ -901,6 +905,8 @@ export function useNotesLibrary({
     notes,
     sort,
     layout,
+    preferences: preferencesQuery.data ?? null,
+    preferencesPending: live && preferencesQuery.isPending,
     source,
     isLoading: useOfflineRows
       ? offlineQuery.isPending && cacheStore !== null
