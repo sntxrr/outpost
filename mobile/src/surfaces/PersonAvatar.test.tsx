@@ -4,7 +4,10 @@ import { StyleSheet } from 'react-native';
 import type { XmlProps } from 'react-native-svg';
 
 import { clearAuthorizedImageCache } from '@/core';
-import { evictAuthorizedImageCache } from '@/core/AuthorizedImage';
+import {
+  evictAuthorizedImageCache,
+  notifyAuthorizedImageAuthRefreshed,
+} from '@/core/AuthorizedImage';
 import { ThemeProvider } from '@/theme';
 
 import {
@@ -270,5 +273,63 @@ describe('PersonAvatar (#1111)', () => {
       });
     });
     expect(screen.queryByTestId('avatar-retry-initials')).toBeNull();
+  });
+
+  it('clears PersonAvatar failedKey latch when auth refreshes so transiently failed photos reload', async () => {
+    const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47]);
+    let tokenReady = false;
+    const fetchMock = jest.fn(async () => {
+      if (!tokenReady) {
+        return {
+          ok: false,
+          status: 401,
+          headers: { get: () => null },
+          arrayBuffer: async () => new ArrayBuffer(0),
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        headers: {
+          get: (name: string) => (name.toLowerCase() === 'content-type' ? 'image/png' : null),
+        },
+        arrayBuffer: async () => pngBytes.buffer,
+      };
+    }) as unknown as typeof fetch;
+
+    await render(
+      <ThemeProvider initialMode="light">
+        <PersonAvatar
+          testID="avatar-auth-latch"
+          imageTestID="avatar-auth-latch-img"
+          initialsTestID="avatar-auth-latch-initials"
+          name="Maya Lin"
+          email="maya@example.com"
+          photoUrl="/api/v1/contacts/cnt_auth_latch/photo"
+          photoSource="contact"
+          instanceUrl="https://outpost.example.test"
+          getAccessToken={async () => (tokenReady ? 'fresh-tok' : 'stale-tok')}
+          fetchImpl={fetchMock}
+          size={36}
+        />
+      </ThemeProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('avatar-auth-latch-initials').props.children).toBe('ML');
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    });
+
+    tokenReady = true;
+    await act(async () => {
+      notifyAuthorizedImageAuthRefreshed();
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId('avatar-auth-latch-img').props.source).toEqual({
+        uri: 'data:image/png;base64,iVBORw==',
+      });
+    });
+    expect(screen.queryByTestId('avatar-auth-latch-initials')).toBeNull();
   });
 });

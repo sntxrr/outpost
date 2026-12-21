@@ -7,6 +7,7 @@ import React from 'react';
 import { Text } from 'react-native';
 import type { XmlProps } from 'react-native-svg';
 
+import { DEFAULT_MOBILE_PROTOCOL_REVISION } from '../../modules/outpost-auth-store/src/types';
 import { createAutomaticFileCache, openMobileStorage } from '../storage';
 import {
   createNodeBinaryFileStore,
@@ -17,9 +18,19 @@ import {
   AuthorizedImage,
   clearAuthorizedImageCache,
   evictAuthorizedImageCache,
+  notifyAuthorizedImageAuthRefreshed,
   resolveAuthorizedImageTarget,
   sanitizeSvgXml,
 } from './AuthorizedImage';
+import {
+  getEvictionOnlyVersionForUrl,
+  getRetryVersionForUrl,
+} from './authorized-image-cache';
+import { MOBILE_PROTOCOL_HEADER, createHostHttpScheduler, createPrioritizedHostFetch } from './http';
+import { MobileRuntimeProvider, type MobileRuntimeContextValue } from './mobile-runtime-context';
+import { RootProviders, createRuntimeApiFetch } from './root-providers';
+import { createInstanceReachabilityTracker } from '../sync';
+import type { AuthSignOutController } from '../auth';
 
 let mockSvgXmlOverride: ((props: XmlProps) => React.ReactNode) | null = null;
 
@@ -686,6 +697,519 @@ describe('AuthorizedImage (Spec #13 & #1111)', () => {
       });
       expect(screen.queryByTestId('bimi-lru-fallback-4')).toBeNull();
       await fourth.unmount();
+    } finally {
+      await storage.close();
+      await rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('retries once on 401 via refreshSession, cancels the 401 body to free HostHttpScheduler slots, and does not loop on repeated 401', async () => {
+    const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47]);
+    const scheduler = createHostHttpScheduler({ maxConcurrentPerHost: 1, reservedCriticalSlotsPerHost: 0 });
+    const receivedAuthHeaders: (string | null)[] = [];
+    let bodyCancelledCount = 0;
+
+    const rawFetch = jest.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const headers = new Headers(
+        typeof input !== 'string' && !(input instanceof URL) ? input.headers : init?.headers,
+      );
+      const auth = headers.get('authorization');
+      receivedAuthHeaders.push(auth);
+      if (auth === 'Bearer expired-token') {
+        const body = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode('{"title":"Unauthorized"}'));
+          },
+          cancel() {
+            bodyCancelledCount += 1;
+          },
+        });
+        return new Response(body, {
+          status: 401,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response(pngBytes, {
+        status: 200,
+        headers: { 'Content-Type': 'image/png' },
+      });
+    }) as unknown as typeof fetch;
+
+    const prioritizedFetch = createPrioritizedHostFetch({
+      scheduler,
+      baseFetch: rawFetch,
+      unreadBodyReleaseMs: 30_000,
+    });
+
+    const refreshSession = jest.fn(async () => ({
+      status: 'ok' as const,
+      accessToken: 'fresh-token',
+      accessExpiresAt: '2026-12-22T00:00:00Z',
+    }));
+
+    const view = await render(
+      <AuthorizedImage
+        testID="retry-401-photo"
+        uri="/api/v1/contacts/cnt_401/photo"
+        instanceUrl="https://outpost.example.test"
+        getAccessToken={async () => 'expired-token'}
+        refreshSession={refreshSession}
+        fetchImpl={prioritizedFetch}
+        fallback={<Text testID="retry-401-fallback">AL</Text>}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('retry-401-photo').props.source).toEqual({
+        uri: 'data:image/png;base64,iVBORw==',
+      });
+    });
+
+    expect(refreshSession).toHaveBeenCalledTimes(1);
+    expect(receivedAuthHeaders).toEqual(['Bearer expired-token', 'Bearer fresh-token']);
+    expect(bodyCancelledCount).toBe(1);
+    expect(scheduler.getHostStats('outpost.example.test')).toEqual({
+      active: 0,
+      activeBackground: 0,
+      queued: 0,
+    });
+    await view.unmount();
+
+    // Repeated 401 after refresh stops after one retry and frees the scheduler slot immediately.
+    clearAuthorizedImageCache();
+    let double401Cancels = 0;
+    const always401Raw = jest.fn(async () => {
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode('{"title":"Still unauthorized"}'));
+        },
+        cancel() {
+          double401Cancels += 1;
+        },
+      });
+      return new Response(body, { status: 401 });
+    }) as unknown as typeof fetch;
+    const always401Prioritized = createPrioritizedHostFetch({
+      scheduler,
+      baseFetch: always401Raw,
+      unreadBodyReleaseMs: 30_000,
+    });
+    const refreshOnce = jest.fn(async () => ({
+      status: 'ok' as const,
+      accessToken: 'still-bad-token',
+      accessExpiresAt: '2026-12-22T00:00:00Z',
+    }));
+
+    const view2 = await render(
+      <AuthorizedImage
+        testID="double-401-photo"
+        uri="/api/v1/contacts/cnt_401_twice/photo"
+        instanceUrl="https://outpost.example.test"
+        getAccessToken={async () => 'expired-token'}
+        refreshSession={refreshOnce}
+        fetchImpl={always401Prioritized}
+        fallback={<Text testID="double-401-fallback">FB</Text>}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('double-401-fallback')).toBeTruthy();
+      expect(always401Raw).toHaveBeenCalledTimes(2);
+    });
+    expect(refreshOnce).toHaveBeenCalledTimes(1);
+    expect(double401Cancels).toBe(2);
+    expect(scheduler.getHostStats('outpost.example.test')).toEqual({
+      active: 0,
+      activeBackground: 0,
+      queued: 0,
+    });
+    await view2.unmount();
+  });
+
+  it('uses mobileRuntime.apiFetch (createRuntimeApiFetch + HostHttpScheduler) for 401 refresh and immediately releases slots on 404 errors', async () => {
+    const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47]);
+    const scheduler = createHostHttpScheduler({ maxConcurrentPerHost: 1, reservedCriticalSlotsPerHost: 0 });
+    const reachability = createInstanceReachabilityTracker();
+    let cancelled404 = 0;
+
+    const rawFetch = jest.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const req = input instanceof Request ? input : new Request(input, init);
+      const url = req.url;
+      if (url.includes('cnt_404_slot')) {
+        const body = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode('{"title":"Not found"}'));
+          },
+          cancel() {
+            cancelled404 += 1;
+          },
+        });
+        return new Response(body, { status: 404, headers: { 'Content-Type': 'application/json' } });
+      }
+      if (req.headers.get('authorization') === 'Bearer stale-tok') {
+        return new Response('{"title":"Unauthorized"}', { status: 401 });
+      }
+      return new Response(pngBytes, { status: 200, headers: { 'Content-Type': 'image/png' } });
+    }) as unknown as typeof fetch;
+
+    const signOutController = {
+      handleApiAuthFailure: jest.fn(async () => ({
+        action: 'retry_with_token' as const,
+        accessToken: 'refreshed-tok',
+        wiped: false,
+      })),
+    } as unknown as AuthSignOutController;
+
+    const apiFetch = createRuntimeApiFetch({
+      baseFetch: rawFetch,
+      protocolRevision: 3,
+      reachability,
+      signOutController,
+      scheduler,
+    });
+
+    const runtimeValue: MobileRuntimeContextValue = {
+      ready: true,
+      credentialsTemporarilyUnavailable: false,
+      authStore: null,
+      signOutController,
+      apiFetch,
+      httpScheduler: scheduler,
+      storage: null,
+      syncEngine: null,
+      queueEngine: null,
+      queueRegistry: null,
+      appearanceCache: null,
+      userProfile: null,
+      refreshUserProfile: async () => true,
+      retryCredentialUnlock: async () => undefined,
+    };
+
+    const view = await render(
+      <RootProviders
+        authSession={{
+          state: {
+            status: 'signed_in',
+            instanceUrl: 'https://outpost.example.test',
+            familyId: 'fam_1',
+            protocolStatus: 'compatible',
+            capabilities: [],
+          },
+          getAccessToken: async () => 'stale-tok',
+          refreshSession: async () => ({ status: 'transient_error', error: new Error('unused') }),
+          signOut: async () => undefined,
+        }}
+      >
+        <MobileRuntimeProvider value={runtimeValue}>
+          <AuthorizedImage
+            testID="runtime-404-photo"
+            uri="/api/v1/contacts/cnt_404_slot/photo"
+            fallback={<Text testID="runtime-404-fallback">NF</Text>}
+          />
+          <AuthorizedImage
+            testID="runtime-401-photo"
+            uri="/api/v1/contacts/cnt_runtime_401/photo"
+            fallback={<Text testID="runtime-401-fallback">RT</Text>}
+          />
+        </MobileRuntimeProvider>
+      </RootProviders>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('runtime-404-fallback')).toBeTruthy();
+      expect(screen.getByTestId('runtime-401-photo').props.source).toEqual({
+        uri: 'data:image/png;base64,iVBORw==',
+      });
+    });
+
+    expect(signOutController.handleApiAuthFailure).toHaveBeenCalledTimes(1);
+    expect(cancelled404).toBe(1);
+    expect(scheduler.getHostStats('outpost.example.test')).toEqual({
+      active: 0,
+      activeBackground: 0,
+      queued: 0,
+    });
+    await view.unmount();
+  });
+
+  it('clears failed state on notifyAuthorizedImageAuthRefreshed without re-fetching already-cached healthy images', async () => {
+    const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47]);
+    let failContactB = true;
+    const callsByUrl: Record<string, number> = {};
+
+    const fetchMock = jest.fn(async (url: RequestInfo | URL) => {
+      const key = String(url);
+      callsByUrl[key] = (callsByUrl[key] ?? 0) + 1;
+      if (key.includes('cnt_auth_b') && failContactB) {
+        return {
+          ok: false,
+          status: 401,
+          headers: { get: () => null },
+          arrayBuffer: async () => new ArrayBuffer(0),
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        headers: {
+          get: (n: string) => (n.toLowerCase() === 'content-type' ? 'image/png' : null),
+        },
+        arrayBuffer: async () => pngBytes.buffer,
+      };
+    }) as unknown as typeof fetch;
+
+    const view = await render(
+      <>
+        <AuthorizedImage
+          testID="auth-refresh-a"
+          uri="/api/v1/contacts/cnt_auth_a/photo"
+          instanceUrl="https://outpost.example.test"
+          getAccessToken={async () => 'tok-1'}
+          fetchImpl={fetchMock}
+          fallback={<Text testID="auth-refresh-fb-a">AA</Text>}
+        />
+        <AuthorizedImage
+          testID="auth-refresh-b"
+          uri="/api/v1/contacts/cnt_auth_b/photo"
+          instanceUrl="https://outpost.example.test"
+          getAccessToken={async () => 'tok-1'}
+          fetchImpl={fetchMock}
+          fallback={<Text testID="auth-refresh-fb-b">BB</Text>}
+        />
+      </>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('auth-refresh-a')).toBeTruthy();
+      expect(screen.getByTestId('auth-refresh-fb-b')).toBeTruthy();
+    });
+
+    failContactB = false;
+    await act(async () => {
+      notifyAuthorizedImageAuthRefreshed();
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId('auth-refresh-b').props.source).toEqual({
+        uri: 'data:image/png;base64,iVBORw==',
+      });
+    });
+    // Contact A stayed cached and was NOT re-fetched; Contact B cleared its failure latch and succeeded.
+    expect(callsByUrl['https://outpost.example.test/api/v1/contacts/cnt_auth_a/photo']).toBe(1);
+    expect(callsByUrl['https://outpost.example.test/api/v1/contacts/cnt_auth_b/photo']).toBe(2);
+    await view.unmount();
+  });
+
+  it('does not ping-pong token refreshes when two concurrent AuthorizedImage instances persistently return 401', async () => {
+    const callsByUrl: Record<string, number> = {};
+    let allowSuccess = false;
+    const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47]);
+
+    const fetchMock = jest.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      callsByUrl[url] = (callsByUrl[url] ?? 0) + 1;
+      if (!allowSuccess) {
+        return new Response('{"title":"Unauthorized"}', { status: 401 });
+      }
+      return new Response(pngBytes, {
+        status: 200,
+        headers: { 'Content-Type': 'image/png' },
+      });
+    }) as unknown as typeof fetch;
+
+    const refreshSession = jest.fn(async () => ({
+      status: 'ok' as const,
+      accessToken: 'refreshed-still-401',
+      accessExpiresAt: '2026-12-22T00:00:00Z',
+    }));
+
+    const view = await render(
+      <>
+        <AuthorizedImage
+          testID="pingpong-a"
+          uri="/api/v1/contacts/cnt_pingpong_a/photo"
+          instanceUrl="https://outpost.example.test"
+          getAccessToken={async () => 'initial-tok'}
+          refreshSession={refreshSession}
+          fetchImpl={fetchMock}
+          fallback={<Text testID="pingpong-fb-a">AA</Text>}
+        />
+        <AuthorizedImage
+          testID="pingpong-b"
+          uri="/api/v1/contacts/cnt_pingpong_b/photo"
+          instanceUrl="https://outpost.example.test"
+          getAccessToken={async () => 'initial-tok'}
+          refreshSession={refreshSession}
+          fetchImpl={fetchMock}
+          fallback={<Text testID="pingpong-fb-b">BB</Text>}
+        />
+      </>,
+    );
+
+    try {
+      await waitFor(() => {
+        expect(screen.getByTestId('pingpong-fb-a')).toBeTruthy();
+        expect(screen.getByTestId('pingpong-fb-b')).toBeTruthy();
+        expect(callsByUrl['https://outpost.example.test/api/v1/contacts/cnt_pingpong_a/photo']).toBe(2);
+        expect(callsByUrl['https://outpost.example.test/api/v1/contacts/cnt_pingpong_b/photo']).toBe(2);
+      });
+
+      // Flush microtasks/effects and confirm zero extra ping-pong refreshes or fetches happen.
+      await act(async () => {
+        await Promise.resolve();
+      });
+      expect(refreshSession).toHaveBeenCalledTimes(2);
+      expect(callsByUrl['https://outpost.example.test/api/v1/contacts/cnt_pingpong_a/photo']).toBe(2);
+      expect(callsByUrl['https://outpost.example.test/api/v1/contacts/cnt_pingpong_b/photo']).toBe(2);
+
+      // An unrelated auth refresh does NOT wake suppressed post-refresh-401 URLs.
+      await act(async () => {
+        notifyAuthorizedImageAuthRefreshed();
+      });
+      expect(callsByUrl['https://outpost.example.test/api/v1/contacts/cnt_pingpong_a/photo']).toBe(2);
+      expect(callsByUrl['https://outpost.example.test/api/v1/contacts/cnt_pingpong_b/photo']).toBe(2);
+
+      // Explicit cache eviction (e.g. Contacts SSE) DOES lift suppression and allow recovery.
+      allowSuccess = true;
+      await act(async () => {
+        evictAuthorizedImageCache('/api/v1/contacts/cnt_pingpong_a/photo');
+      });
+      await waitFor(() => {
+        expect(screen.getByTestId('pingpong-a').props.source).toEqual({
+          uri: 'data:image/png;base64,iVBORw==',
+        });
+      });
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  it('keeps cache eviction and auth-refresh epochs strictly monotonic across clearAuthorizedImageCache', () => {
+    const url = 'https://outpost.example.test/api/v1/contacts/cnt_mono/photo';
+    const v0 = getRetryVersionForUrl(url);
+    evictAuthorizedImageCache('/api/v1/contacts/cnt_mono/photo');
+    const v1 = getEvictionOnlyVersionForUrl(url);
+    expect(v1).toBeGreaterThan(v0);
+
+    notifyAuthorizedImageAuthRefreshed();
+    const v2 = getRetryVersionForUrl(url);
+    expect(v2).toBeGreaterThan(v1);
+
+    clearAuthorizedImageCache();
+    const v3Evict = getEvictionOnlyVersionForUrl(url);
+    const v3Retry = getRetryVersionForUrl(url);
+    expect(v3Evict).toBeGreaterThan(v2);
+    expect(v3Retry).toBeGreaterThan(v2);
+
+    evictAuthorizedImageCache('/api/v1/contacts/cnt_mono/photo');
+    const v4 = getEvictionOnlyVersionForUrl(url);
+    expect(v4).toBeGreaterThan(v3Evict);
+  });
+
+  it('sends DEFAULT_MOBILE_PROTOCOL_REVISION and falls back to LRU disk cache on 426 and post-refresh 401', async () => {
+    const tempDir = await mkdtemp(path.join(tmpdir(), 'outpost-auth-img-426-'));
+    const filesystem = createNodeStorageFilesystem();
+    const binaryFiles = createNodeBinaryFileStore();
+    const storage = await openMobileStorage({
+      roots: {
+        persistentBaseDir: path.join(tempDir, 'persistent'),
+        cacheBaseDir: path.join(tempDir, 'caches'),
+        handoffBaseDir: path.join(tempDir, 'handoff'),
+      },
+      scope: { instanceUrl: 'https://outpost.example.test', userId: 'usr_compat' },
+      driver: createNodeSqliteDriver(),
+      filesystem,
+    });
+
+    try {
+      const lru = createAutomaticFileCache({
+        cacheStore: storage.cache,
+        automaticCacheDir: storage.layout.automaticCacheDir,
+        filesystem,
+        binaryFiles,
+        maxBytes: 1024 * 1024,
+      });
+
+      const largePng = new Uint8Array(260 * 1024).fill(0x55);
+      let mode: 'ok' | '426' | '401' = 'ok';
+      const seenProtocolHeaders: (string | null)[] = [];
+
+      const fetchMock = jest.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
+        const headers = new Headers(init?.headers);
+        seenProtocolHeaders.push(headers.get(MOBILE_PROTOCOL_HEADER));
+        if (mode === '426') {
+          return new Response('{"code":"app_too_old"}', { status: 426 });
+        }
+        if (mode === '401') {
+          return new Response('{"title":"Unauthorized"}', { status: 401 });
+        }
+        return new Response(largePng, {
+          status: 200,
+          headers: { 'Content-Type': 'image/png', ETag: '"v1"' },
+        });
+      }) as unknown as typeof fetch;
+
+      const photoUri = '/api/v1/contacts/cnt_disk_fallback/photo';
+
+      // 1. Prime disk cache while online and verify protocol revision header matches DEFAULT_MOBILE_PROTOCOL_REVISION.
+      const v1 = await render(
+        <AuthorizedImage
+          testID="disk-fb-1"
+          uri={photoUri}
+          instanceUrl="https://outpost.example.test"
+          getAccessToken={async () => 'tok-1'}
+          automaticFileCache={lru}
+          fetchImpl={fetchMock}
+          fallback={<Text testID="disk-fb-fallback-1">DF</Text>}
+        />,
+      );
+      let cachedUri = '';
+      await waitFor(() => {
+        const src = screen.getByTestId('disk-fb-1').props.source as { uri: string };
+        expect(src.uri).toContain('auth-images/');
+        cachedUri = src.uri;
+      });
+      expect(seenProtocolHeaders[0]).toBe(String(DEFAULT_MOBILE_PROTOCOL_REVISION));
+      await v1.unmount();
+
+      // 2. Cold restart hitting 426 app_too_old still serves the verified disk copy.
+      clearAuthorizedImageCache();
+      mode = '426';
+      const v2 = await render(
+        <AuthorizedImage
+          testID="disk-fb-426"
+          uri={photoUri}
+          instanceUrl="https://outpost.example.test"
+          getAccessToken={async () => 'tok-1'}
+          automaticFileCache={lru}
+          fetchImpl={fetchMock}
+          fallback={<Text testID="disk-fb-fallback-426">DF</Text>}
+        />,
+      );
+      await waitFor(() => {
+        expect((screen.getByTestId('disk-fb-426').props.source as { uri: string }).uri).toBe(cachedUri);
+      });
+      await v2.unmount();
+
+      // 3. Cold restart hitting 401 when refresh fails still serves the verified disk copy.
+      clearAuthorizedImageCache();
+      mode = '401';
+      const v3 = await render(
+        <AuthorizedImage
+          testID="disk-fb-401"
+          uri={photoUri}
+          instanceUrl="https://outpost.example.test"
+          getAccessToken={async () => 'tok-1'}
+          refreshSession={async () => ({ status: 'transient_error', error: new Error('offline') })}
+          automaticFileCache={lru}
+          fetchImpl={fetchMock}
+          fallback={<Text testID="disk-fb-fallback-401">DF</Text>}
+        />,
+      );
+      await waitFor(() => {
+        expect((screen.getByTestId('disk-fb-401').props.source as { uri: string }).uri).toBe(cachedUri);
+      });
+      await v3.unmount();
     } finally {
       await storage.close();
       await rm(tempDir, { recursive: true, force: true });

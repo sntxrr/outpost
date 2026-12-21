@@ -25,6 +25,7 @@ import type {
 } from '../storage';
 import type { DriveTransferManager } from '../screens/drive/drive-transfer-manager';
 import type { MobileSyncEngine } from '../sync';
+import type { HostHttpScheduler } from './http';
 
 export interface MobileUserProfile {
   readonly id: string;
@@ -42,6 +43,13 @@ export interface MobileRuntimeContextValue {
   readonly credentialsTemporarilyUnavailable: boolean;
   readonly authStore: OutpostAuthStore | null;
   readonly signOutController: AuthSignOutController | null;
+  /**
+   * Authenticated, refresh-capable, scheduler-backed foreground `fetch`
+   * (`createRuntimeApiFetch`) shared by API calls and `AuthorizedImage`.
+   */
+  readonly apiFetch?: typeof fetch | null;
+  /** Shared per-host HTTP concurrency limiter (`#1204`). */
+  readonly httpScheduler?: HostHttpScheduler | null;
   readonly storage: MobileStorage | null;
   readonly automaticFileCache?: AutomaticFileCache | null;
   readonly notesHydrator?: OfflineNotesHydrator | null;

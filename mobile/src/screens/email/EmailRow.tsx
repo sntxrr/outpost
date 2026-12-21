@@ -39,6 +39,7 @@ import {
   resolveConfiguredSwipeAction,
   resolveSecondarySwipeActions,
   type EmailListItem,
+  type MailAddress,
   type MailTriageActionKind,
   type ResolvedRowAvatar,
   type ResolvedSwipeAction,
@@ -53,6 +54,11 @@ export interface EmailRowProps {
   readonly rowDensity: MailRowDensity;
   readonly showAvatar: boolean;
   readonly avatar: ResolvedRowAvatar;
+  /** Resolved correspondent driving avatar initials/accessibility (external sender on grouped threads). */
+  readonly avatarSender?: MailAddress | null;
+  readonly instanceUrl?: string | null;
+  readonly getAccessToken?: () => Promise<string | null>;
+  readonly fetchImpl?: typeof fetch;
   readonly showAccountColorBar: boolean;
   readonly accountColor?: string;
   readonly folderRole?: string;
@@ -128,6 +134,10 @@ export const EmailRow = memo(function EmailRow({
   rowDensity,
   showAvatar,
   avatar,
+  avatarSender,
+  instanceUrl,
+  getAccessToken,
+  fetchImpl,
   showAccountColorBar,
   accountColor,
   folderRole,
@@ -294,6 +304,9 @@ export const EmailRow = memo(function EmailRow({
     const photoUrl =
       avatar.kind === 'contact' || avatar.kind === 'bimi' ? avatar.url : null;
     const photoSource = avatar.kind === 'bimi' ? 'bimi' : 'contact';
+    const effectiveAvatarSender = avatarSender !== undefined ? avatarSender : item.from;
+    const avatarDisplayName =
+      effectiveAvatarSender?.name?.trim() || effectiveAvatarSender?.address || senderLabel;
 
     return (
       <Pressable
@@ -308,18 +321,21 @@ export const EmailRow = memo(function EmailRow({
         style={styles.avatarPress}
       >
         <PersonAvatar
-          name={item.from?.name || senderLabel}
-          email={item.from?.address}
+          name={effectiveAvatarSender?.name || avatarDisplayName}
+          email={effectiveAvatarSender?.address}
           initials={avatar.kind === 'initials' ? avatar.initials : undefined}
           photoUrl={photoUrl}
           photoSource={photoSource}
+          instanceUrl={instanceUrl}
+          getAccessToken={getAccessToken}
+          fetchImpl={fetchImpl}
           size={avatarSize}
           imageTestID={`email-avatar-image-${item.id}`}
           initialsTestID={`email-avatar-initials-${item.id}`}
           accessibilityLabel={
             avatar.kind === 'bimi'
-              ? `Verified BIMI logo for ${senderLabel}`
-              : `Contact photo for ${senderLabel}`
+              ? `Verified BIMI logo for ${avatarDisplayName}`
+              : `Contact photo for ${avatarDisplayName}`
           }
         />
       </Pressable>

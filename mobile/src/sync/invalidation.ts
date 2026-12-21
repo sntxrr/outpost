@@ -1,5 +1,6 @@
 import type { QueryClient, QueryKey } from '@tanstack/react-query';
 
+import { evictAuthorizedImageCache } from '../core/authorized-image-cache';
 import type { CacheStore } from '../storage/cache-db';
 import type { OfflineNotesHydrator } from '../storage/notes-offline-hydrator';
 import { reconcileSearchIndexForSyncChanges } from '../storage/search-index';
@@ -34,7 +35,13 @@ export function defaultQueryKeysForChange(change: SyncChangeItem): readonly Quer
     case 'calendar':
       return [['calendar'], ['calendar-birthdays']];
     case 'contacts':
-      return [['contacts'], ['calendar-birthdays'], ['mail', 'sender-photos']];
+      return [
+        ['contacts'],
+        ['calendar-birthdays'],
+        ['mail', 'sender-photos'],
+        ['unified-search', 'sender-photos'],
+        ['calendar', 'attendee-photos'],
+      ];
     case 'tasks':
       return [['tasks'], ['tags']];
     case 'settings':
@@ -61,6 +68,25 @@ export function isPreferencesSyncChange(change: SyncChangeItem): boolean {
   );
 }
 
+function evictContactPhotoCacheForChange(change: SyncChangeItem): void {
+  if (change.pillar.trim().toLowerCase() !== 'contacts') {
+    return;
+  }
+  const resourceType = change.resource_type.trim().toLowerCase();
+  if (
+    resourceType === 'address_book' ||
+    resourceType === 'contact_group' ||
+    resourceType === 'group'
+  ) {
+    return;
+  }
+  const contactId = change.resource_id.trim();
+  if (!contactId) {
+    return;
+  }
+  evictAuthorizedImageCache(`/api/v1/contacts/${encodeURIComponent(contactId)}/photo`);
+}
+
 /**
  * Invalidates the default TanStack Query keys for a single delta change without
  * awaiting active refetch completion, returning the invalidated keys.
@@ -69,6 +95,7 @@ export function invalidateDefaultQueriesForChange(
   queryClient: QueryClient,
   change: SyncChangeItem,
 ): readonly QueryKey[] {
+  evictContactPhotoCacheForChange(change);
   const keys = defaultQueryKeysForChange(change);
   for (const queryKey of keys) {
     void queryClient.invalidateQueries({ queryKey });
@@ -209,6 +236,7 @@ export async function invalidateQueriesForChanges(
       continue;
     }
 
+    evictContactPhotoCacheForChange(change);
     for (const key of defaultQueryKeysForChange(change)) {
       defaultKeysToInvalidate.set(JSON.stringify(key), key);
     }
@@ -249,7 +277,16 @@ export function invalidateQueriesForOperationalEvent(
     case 'sync.status': {
       const pillar = typeof payload?.pillar === 'string' ? payload.pillar.trim().toLowerCase() : '';
       if (pillar) {
-        void queryClient.invalidateQueries({ queryKey: [pillar] });
+        const keys = defaultQueryKeysForChange({
+          seq: 0,
+          pillar,
+          resource_type: '',
+          resource_id: '',
+          op: 'upsert',
+        });
+        for (const queryKey of keys) {
+          void queryClient.invalidateQueries({ queryKey });
+        }
       }
       return;
     }

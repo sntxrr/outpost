@@ -1,7 +1,12 @@
-import React, { memo, useState } from 'react';
+import React, { memo, useMemo, useState } from 'react';
 import { StyleSheet, Text, View, type StyleProp, type ViewStyle } from 'react-native';
 
-import { AuthorizedImage, useAuthorizedImageEvictionEpoch } from '@/core';
+import {
+  AuthorizedImage,
+  resolveAuthorizedImageTarget,
+  useAuthorizedImageEvictionEpoch,
+  useOptionalCoreRuntime,
+} from '@/core';
 import { useTheme } from '@/theme';
 
 export type PersonAvatarPhotoSource = 'contact' | 'bimi' | 'image';
@@ -145,6 +150,7 @@ export const PersonAvatar = memo(function PersonAvatar({
   const { theme, colorScheme } = useTheme();
   const { colors } = theme;
   const isDark = colorScheme === 'dark';
+  const coreRuntime = useOptionalCoreRuntime();
 
   const [failedKey, setFailedKey] = useState<string | null>(null);
 
@@ -153,9 +159,24 @@ export const PersonAvatar = memo(function PersonAvatar({
   const seed = colorSeed?.trim() || email?.trim() || name?.trim() || 'person';
   const swatch = personAvatarSwatch(seed, isDark);
 
+  const authState = coreRuntime?.authSession.state;
+  const effectiveInstanceUrl =
+    instanceUrl !== undefined
+      ? instanceUrl
+      : authState?.status === 'signed_in' || authState?.status === 'app_too_old'
+        ? authState.instanceUrl
+        : null;
+
   const trimmedPhotoUrl = photoUrl?.trim() || null;
-  const evictionEpoch = useAuthorizedImageEvictionEpoch(trimmedPhotoUrl, instanceUrl);
-  const currentAttemptKey = trimmedPhotoUrl ? `${trimmedPhotoUrl}#${evictionEpoch}` : null;
+  const evictionEpoch = useAuthorizedImageEvictionEpoch(trimmedPhotoUrl, effectiveInstanceUrl);
+  const resolvedTarget = useMemo(
+    () => resolveAuthorizedImageTarget(trimmedPhotoUrl, effectiveInstanceUrl),
+    [effectiveInstanceUrl, trimmedPhotoUrl],
+  );
+  const currentAttemptKey = resolvedTarget
+    ? `${resolvedTarget.url}#${evictionEpoch}`
+    : null;
+
   const shouldAttemptImage = Boolean(currentAttemptKey && failedKey !== currentAttemptKey);
   const labelSubject = name?.trim() || email?.trim() || 'person';
   const imageA11yLabel =
