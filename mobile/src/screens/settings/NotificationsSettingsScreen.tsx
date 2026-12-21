@@ -1,3 +1,5 @@
+import type { OutpostApiClient } from '@outpost/api-client';
+import { useQueryClient } from '@tanstack/react-query';
 import * as Haptics from 'expo-haptics';
 import * as WebBrowser from 'expo-web-browser';
 import {
@@ -16,9 +18,17 @@ import {
   Smartphone,
   type LucideIcon,
 } from 'lucide-react-native';
-import React, { useCallback, useMemo, useState } from 'react';
+import React, {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from 'react';
 import {
   ActivityIndicator,
+  AppState,
   Linking,
   Platform,
   Pressable,
@@ -29,8 +39,24 @@ import {
   View,
 } from 'react-native';
 
-import { formatCapabilityGateMessage } from '@/auth/capabilities';
-import { useOptionalCoreRuntime, useOptionalMobileRuntime, usePullToRefresh } from '@/core';
+import {
+  formatCapabilityGateMessage,
+  getCapabilityMinServerVersion,
+  mergeCapabilities,
+  MOBILE_CAPABILITIES,
+} from '@/auth/capabilities';
+import {
+  useOptionalCoreRuntime,
+  useOptionalMobileRuntime,
+  usePullToRefresh,
+  type AuthSessionProvider,
+} from '@/core';
+import type {
+  LocalRemindersControllerHandle,
+  PushManager,
+  PushPermissionsAdapter,
+} from '@/notifications';
+import type { MeCapabilities } from '@/settings/me-capabilities';
 import {
   shadowTokenToStyle,
   SurfaceCard,
@@ -39,45 +65,42 @@ import {
 } from '@/surfaces';
 import { useTheme } from '@/theme';
 
-export type OsNotificationPermission = 'granted' | 'undetermined' | 'denied';
+import {
+  ALL_CATEGORIES_ENABLED_PATCH,
+  classifyNotificationPermissionSnapshot,
+  createDefaultNotificationsPermissionsAdapter,
+  DEFAULT_SYNCED_NOTIFICATION_PREFERENCES,
+  deriveInstancePushStatus,
+  fetchBrowserPushSubscriptionsFallback,
+  fetchNotificationCapabilities,
+  fetchNotificationPreferences,
+  fetchPushDevices,
+  isServerSupportingMobilePushCapability,
+  patchNotificationPreferences,
+  removePushDevice,
+  updateMobilePushDeviceEnabled,
+  type InstanceMobilePushStatus,
+  type MobilePushRegistrationState,
+  type NotificationBadgeMode,
+  type NotificationCategoryKey,
+  type NotificationCategoryPreferences,
+  type NotificationDeviceItem,
+  type NotificationDeviceKind,
+  type NotificationPreferencePatch,
+  type OsNotificationPermission,
+  type SyncedNotificationPreferences,
+} from './notifications-settings-service';
 
-export type MobilePushRegistrationState =
-  | 'active'
-  | 'pending'
-  | 'needs_reregister'
-  | 'unregistered';
-
-export type InstanceMobilePushStatus =
-  | 'enabled'
-  | 'disabled'
-  | 'revoked'
-  | 'server_unsupported';
-
-export type NotificationBadgeMode = 'dot' | 'count' | 'off';
-
-export type NotificationCategoryKey = 'mail' | 'mailFollowup' | 'calendar' | 'tasks';
-
-export interface NotificationCategoryPreferences {
-  readonly mail: boolean;
-  readonly mailFollowup: boolean;
-  readonly calendar: boolean;
-  readonly tasks: boolean;
-}
-
-export type NotificationDeviceKind = 'browser' | 'ios' | 'android';
-
-export interface NotificationDeviceItem {
-  readonly id: string;
-  readonly kind: NotificationDeviceKind;
-  readonly label: string;
-  readonly current: boolean;
-  readonly enabled: boolean;
-  readonly registrationState?: MobilePushRegistrationState;
-  readonly osNotificationsEnabled?: boolean;
-  readonly createdAt: string;
-  readonly lastSeenAt?: string | null;
-  readonly lastPushAt?: string | null;
-}
+export type {
+  InstanceMobilePushStatus,
+  MobilePushRegistrationState,
+  NotificationBadgeMode,
+  NotificationCategoryKey,
+  NotificationCategoryPreferences,
+  NotificationDeviceItem,
+  NotificationDeviceKind,
+  OsNotificationPermission,
+} from './notifications-settings-service';
 
 export type NotificationDiagnosticRowId =
   | 'os-permission'
@@ -115,6 +138,8 @@ export interface NotificationsSettingsState {
   readonly thisDeviceEnabled: boolean;
   readonly registrationState: MobilePushRegistrationState;
   readonly instancePushStatus: InstanceMobilePushStatus;
+  /** True while the initial Instance push status / devices check is still in flight. */
+  readonly instancePushLoading?: boolean;
   /** Optional minimum Outpost server version shown when `instancePushStatus === 'server_unsupported'`. */
   readonly requiredServerVersion?: string | null;
   readonly lastPushArrivedAt: string | null;
@@ -127,12 +152,27 @@ export interface NotificationsSettingsState {
 
 export interface NotificationsSettingsScreenProps {
   /**
-   * Controlled notification settings snapshot supplied by live wiring (#1184).
-   * When omitted, the screen runs with interactive placeholder state for preview.
+   * Controlled notification settings snapshot (bypasses live fetching when supplied).
+   * When omitted in a signed-in runtime, the screen wires itself to live server
+   * preferences, unified push devices, `pushManager`, `localReminders`, and OS permissions.
    */
   readonly state?: NotificationsSettingsState;
-  /** Optional initial state overrides when running in uncontrolled/prototype mode. */
+  /** Optional initial state overrides when running in offline/prototype preview mode. */
   readonly initialState?: Partial<NotificationsSettingsState>;
+  /** Explicit API client override for live wiring tests (defaults to `coreRuntime.apiClient`). */
+  readonly apiClient?: OutpostApiClient | null;
+  /** Explicit auth session override for live wiring tests (defaults to `coreRuntime.authSession`). */
+  readonly authSession?: AuthSessionProvider;
+  /** Explicit push manager override (defaults to `mobileRuntime.pushManager`). */
+  readonly pushManager?: PushManager | null;
+  /** Explicit local reminders controller override (defaults to `mobileRuntime.localReminders`). */
+  readonly localReminders?: LocalRemindersControllerHandle | null;
+  /** Injectable OS notification permission adapter (defaults to lazy `expo-notifications`). */
+  readonly permissionsAdapter?: PushPermissionsAdapter;
+  /** Explicit `/api/v1/me/capabilities` override for tests. */
+  readonly meCapabilities?: MeCapabilities | null;
+  /** Explicit named capability list override for tests. */
+  readonly capabilities?: readonly string[];
   /** Optional platform override (`'ios' | 'android'`) for previews and tests. */
   readonly platform?: 'ios' | 'android';
   /** Optional reference timestamp (ms) for deterministic relative timestamps in tests. */
@@ -160,7 +200,16 @@ export interface NotificationsSettingsScreenProps {
 /** Maximum number of non-current devices shown before the `Show all` disclosure. */
 export const NOTIFICATION_DEVICES_DEFAULT_OTHER_LIMIT = 5;
 
-const DEFAULT_MOBILE_PUSH_MIN_SERVER_VERSION = '1.1.0';
+const DEFAULT_MOBILE_PUSH_MIN_SERVER_VERSION =
+  getCapabilityMinServerVersion(MOBILE_CAPABILITIES.MOBILE_PUSH) ?? '1.0.4';
+
+function useOptionalQueryClient() {
+  try {
+    return useQueryClient();
+  } catch {
+    return null;
+  }
+}
 
 export const NOTIFICATION_BADGE_MODE_OPTIONS: readonly {
   readonly value: NotificationBadgeMode;
@@ -451,6 +500,14 @@ export function buildNotificationDiagnosticRows(
       actionKind: 'enable-this-device',
       actionAccessibilityLabel: 'Turn on notifications on this device',
     });
+  } else if (state.instancePushLoading) {
+    rows.push({
+      id: 'this-device',
+      title: 'This device',
+      detail: 'Checking notification registration for this device…',
+      severity: 'neutral',
+      blocking: false,
+    });
   } else if (state.instancePushStatus !== 'enabled') {
     if (state.localRemindersActive !== false) {
       rows.push({
@@ -518,7 +575,15 @@ export function buildNotificationDiagnosticRows(
 
   // 4. Instance mobile push status (with Admin guidance)
   const canOpenAdminSettings = Boolean(state.isAdmin && state.adminMobilePushUrl);
-  if (state.instancePushStatus === 'enabled') {
+  if (state.instancePushLoading) {
+    rows.push({
+      id: 'instance-push',
+      title: 'Instance mobile push',
+      detail: 'Checking Instance mobile push status…',
+      severity: 'neutral',
+      blocking: false,
+    });
+  } else if (state.instancePushStatus === 'enabled') {
     rows.push({
       id: 'instance-push',
       title: 'Instance mobile push',
@@ -556,8 +621,8 @@ export function buildNotificationDiagnosticRows(
     });
   } else {
     const gateCopy = formatCapabilityGateMessage(
-      'mobile_push',
-      state.requiredServerVersion ?? DEFAULT_MOBILE_PUSH_MIN_SERVER_VERSION,
+      MOBILE_CAPABILITIES.MOBILE_PUSH,
+      state.requiredServerVersion,
     );
     rows.push({
       id: 'instance-push',
@@ -725,23 +790,42 @@ export function createPlaceholderNotificationsState(options?: {
   };
 }
 
+function pickNewestIsoTimestamp(
+  a: string | null | undefined,
+  b: string | null | undefined,
+): string | null {
+  const aMs = parseTimestampMs(a);
+  const bMs = parseTimestampMs(b);
+  if (aMs === 0 && bMs === 0) {
+    return a?.trim() || b?.trim() || null;
+  }
+  return aMs >= bMs ? (a ?? null) : (b ?? null);
+}
+
 /**
- * User Settings -> Notifications screen (#1167, Spec #1161):
+ * User Settings -> Notifications screen (#1167, #1184, Spec #1161):
  * - Ordered 5-step diagnostic status checklist at the top with one direct fix action
  *   button on every blocking row.
- * - Badge style (`Dot` / `Count` / `Off`) with short iPhone-specific help text.
+ * - Badge style (`Dot` / `Count` / `Off`) synced via `PATCH /api/v1/me/preferences`
+ *   (`If-Match`) with short iPhone-specific help text.
  * - Shared four Workspace category switches (`New mail`, `Follow-up reminders`,
- *   `Calendar reminders`, `Task reminders`).
- * - Per-device push toggle for this device.
- * - Unified "Devices signed up for notifications" list (`This device` pinned +
- *   5 most recently active + `Show all`, with Remove).
- *
- * Accepts controlled `state` + callbacks so #1184 can wire live push, local reminder
- * alerts, and server capabilities cleanly without changing screen layout or semantics.
+ *   `Calendar reminders`, `Task reminders`) with automatic first-enable all-four flip.
+ * - Per-device push toggle for this device (`PATCH /api/v1/push/mobile/devices/{id}` +
+ *   `pushManager.setDeviceEnabled`) and local reminder alert fallback.
+ * - Unified "Devices signed up for notifications" list (`GET /api/v1/push/devices`,
+ *   `This device` pinned + 5 most recently active + `Show all`, with Remove).
+ * - Contextual-only OS permission prompting and ADR-0037 capability gating.
  */
 export function NotificationsSettingsScreen({
   state: controlledState,
   initialState,
+  apiClient: explicitApiClient,
+  authSession: explicitAuthSession,
+  pushManager: explicitPushManager,
+  localReminders: explicitLocalReminders,
+  permissionsAdapter: explicitPermissionsAdapter,
+  meCapabilities: explicitMeCapabilities,
+  capabilities: explicitCapabilities,
   platform: explicitPlatform,
   nowMs,
   busy = false,
@@ -761,13 +845,28 @@ export function NotificationsSettingsScreen({
 }: NotificationsSettingsScreenProps = {}) {
   const coreRuntime = useOptionalCoreRuntime();
   const mobileRuntime = useOptionalMobileRuntime();
+  const queryClient = useOptionalQueryClient();
   const { theme } = useTheme();
   const { colors, radii, shadows, spacing, surfaceMetrics, typography } = theme;
 
   const platform: 'ios' | 'android' =
     explicitPlatform ?? (Platform.OS === 'android' ? 'android' : 'ios');
 
-  const authState = coreRuntime?.authSession.state;
+  const resolvedAuthSession = explicitAuthSession ?? coreRuntime?.authSession;
+  const resolvedApiClient =
+    explicitApiClient !== undefined ? explicitApiClient : (coreRuntime?.apiClient ?? null);
+  const resolvedPushManager =
+    explicitPushManager !== undefined ? explicitPushManager : (mobileRuntime?.pushManager ?? null);
+  const resolvedLocalReminders =
+    explicitLocalReminders !== undefined
+      ? explicitLocalReminders
+      : (mobileRuntime?.localReminders ?? null);
+  const resolvedPermissionsAdapter = useMemo(
+    () => explicitPermissionsAdapter ?? createDefaultNotificationsPermissionsAdapter(),
+    [explicitPermissionsAdapter],
+  );
+
+  const authState = resolvedAuthSession?.state;
   const userProfile = mobileRuntime?.userProfile;
   const derivedIsAdmin =
     userProfile?.isAdmin ??
@@ -777,9 +876,389 @@ export function NotificationsSettingsScreen({
       ? authState.instanceUrl
       : null;
   const derivedAdminUrl = buildWebAdminMobilePushUrl(derivedInstanceUrl);
+  const authCapabilities = useMemo(
+    () => (authState?.status === 'signed_in' ? authState.capabilities : undefined),
+    [authState],
+  );
+
+  const isControlled = controlledState !== undefined;
+  const isLiveMode = !isControlled && (resolvedApiClient !== null || resolvedPushManager !== null);
 
   const [mountNowMs, setMountNowMs] = useState<number>(() => Date.now());
   const referenceNowMs = nowMs ?? mountNowMs;
+
+  // Subscribe to PushManager snapshot when in live mode.
+  const subscribePushManager = useCallback(
+    (listener: () => void) =>
+      resolvedPushManager ? resolvedPushManager.subscribe(listener) : () => undefined,
+    [resolvedPushManager],
+  );
+  const getPushManagerSnapshot = useCallback(
+    () => (resolvedPushManager ? resolvedPushManager.getSnapshot() : null),
+    [resolvedPushManager],
+  );
+  const pushSnapshot = useSyncExternalStore(
+    subscribePushManager,
+    getPushManagerSnapshot,
+    getPushManagerSnapshot,
+  );
+
+  // Live state backing Preferences, Capabilities, Unified Devices, OS Permissions & Local Reminders.
+  const [syncedPrefs, setSyncedPrefs] = useState<SyncedNotificationPreferences>(
+    DEFAULT_SYNCED_NOTIFICATION_PREFERENCES,
+  );
+  const [prefsFetchState, setPrefsFetchState] = useState<{
+    readonly status: 'loading' | 'ready' | 'error';
+    readonly errorMessage: string | null;
+    readonly forClient: OutpostApiClient | null;
+    readonly forToken: number;
+  }>({
+    status: 'loading',
+    errorMessage: null,
+    forClient: null,
+    forToken: 0,
+  });
+  const [loadedMeCapabilities, setLoadedMeCapabilities] = useState<MeCapabilities | null>(null);
+  const [liveDevices, setLiveDevices] = useState<readonly NotificationDeviceItem[]>([]);
+  const [devicesFetchState, setDevicesFetchState] = useState<{
+    readonly status: 'ok' | 'unsupported' | 'error';
+    readonly errorMessage: string | null;
+    readonly forClient: OutpostApiClient | null;
+    readonly forToken: number;
+  } | null>(null);
+  const [devicesMeta, setDevicesMeta] = useState<{
+    readonly mobilePushEnabled: boolean;
+    readonly mobilePushRevoked: boolean;
+    readonly webPushEnabled: boolean;
+  }>({
+    mobilePushEnabled: false,
+    mobilePushRevoked: false,
+    webPushEnabled: false,
+  });
+  const [liveOsPermission, setLiveOsPermission] = useState<OsNotificationPermission | null>(null);
+  const [localRemindersRevision, setLocalRemindersRevision] = useState(0);
+  const [localThisDeviceEnabledOverride, setLocalThisDeviceEnabledOverride] = useState<
+    boolean | null
+  >(null);
+  const [liveActionBusy, setLiveActionBusy] = useState(false);
+  const [liveError, setLiveError] = useState<string | null>(null);
+  const [liveReloadToken, setLiveReloadToken] = useState(0);
+
+  const prefsLoadState: 'idle' | 'loading' | 'ready' | 'error' =
+    !isLiveMode || !resolvedApiClient
+      ? 'idle'
+      : prefsFetchState.forClient === resolvedApiClient &&
+          prefsFetchState.forToken === liveReloadToken
+        ? prefsFetchState.status
+        : 'loading';
+
+  const prefsError = prefsLoadState === 'error' ? prefsFetchState.errorMessage : null;
+
+  const devicesFetchStatus: 'idle' | 'loading' | 'ok' | 'unsupported' | 'error' =
+    !isLiveMode || !resolvedApiClient
+      ? 'idle'
+      : devicesFetchState &&
+          devicesFetchState.forClient === resolvedApiClient &&
+          devicesFetchState.forToken === liveReloadToken
+        ? devicesFetchState.status
+        : 'loading';
+
+  const devicesError =
+    devicesFetchStatus === 'error' ? (devicesFetchState?.errorMessage ?? null) : null;
+
+  const mountedRef = useRef(true);
+  const prefsReadyRef = useRef(false);
+  const prefsLoadedForClientRef = useRef<OutpostApiClient | null>(null);
+  const etagRef = useRef<string | null>(null);
+  const syncedPrefsRef = useRef<SyncedNotificationPreferences>(
+    DEFAULT_SYNCED_NOTIFICATION_PREFERENCES,
+  );
+  const confirmedPrefsRef = useRef<SyncedNotificationPreferences>(
+    DEFAULT_SYNCED_NOTIFICATION_PREFERENCES,
+  );
+  const mutationSeqRef = useRef(0);
+  const conflictEpochRef = useRef(0);
+  const mutationChainRef = useRef<Promise<void>>(Promise.resolve());
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const syncLocalRemindersActiveIndicator = useCallback(() => {
+    setLocalRemindersRevision((prev) => prev + 1);
+  }, []);
+
+  const readOsPermissionSilently = useCallback(async (): Promise<OsNotificationPermission | null> => {
+    try {
+      const snapshot = await resolvedPermissionsAdapter.getPermissionsAsync();
+      const classified = classifyNotificationPermissionSnapshot(snapshot);
+      if (mountedRef.current && classified) {
+        setLiveOsPermission(classified);
+      }
+      return classified;
+    } catch {
+      return null;
+    }
+  }, [resolvedPermissionsAdapter]);
+
+  const effectiveMeCapabilities =
+    explicitMeCapabilities !== undefined ? explicitMeCapabilities : loadedMeCapabilities;
+
+  const effectiveCapabilities = useMemo(() => {
+    if (explicitCapabilities !== undefined) {
+      return explicitCapabilities;
+    }
+    return mergeCapabilities(authCapabilities, effectiveMeCapabilities?.capabilities);
+  }, [authCapabilities, effectiveMeCapabilities?.capabilities, explicitCapabilities]);
+
+  // Keep latest capability snapshots in refs so `loadLiveDevices` and the initial load
+  // effect have stable identities and never re-trigger when capabilities JSON is fetched.
+  const effectiveCapabilitiesRef = useRef(effectiveCapabilities);
+  const effectiveMeCapabilitiesRef = useRef(effectiveMeCapabilities);
+  const authCapabilitiesRef = useRef(authCapabilities);
+  const explicitCapabilitiesRef = useRef(explicitCapabilities);
+  const explicitMeCapabilitiesRef = useRef(explicitMeCapabilities);
+  const liveReloadTokenRef = useRef(liveReloadToken);
+  const resolvedPermissionsAdapterRef = useRef(resolvedPermissionsAdapter);
+
+  useEffect(() => {
+    effectiveCapabilitiesRef.current = effectiveCapabilities;
+    effectiveMeCapabilitiesRef.current = effectiveMeCapabilities;
+    authCapabilitiesRef.current = authCapabilities;
+    explicitCapabilitiesRef.current = explicitCapabilities;
+    explicitMeCapabilitiesRef.current = explicitMeCapabilities;
+    liveReloadTokenRef.current = liveReloadToken;
+    resolvedPermissionsAdapterRef.current = resolvedPermissionsAdapter;
+  });
+
+  const loadLiveDevices = useCallback(
+    async (options?: {
+      readonly signal?: AbortSignal;
+      readonly meCapabilities?: MeCapabilities | null;
+      readonly capabilities?: readonly string[];
+      readonly token?: number;
+    }) => {
+      if (!resolvedApiClient) {
+        return;
+      }
+      const token = options?.token ?? liveReloadTokenRef.current;
+      const capsToCheck = options?.capabilities ?? effectiveCapabilitiesRef.current;
+      const meCapsToCheck =
+        options?.meCapabilities !== undefined
+          ? options.meCapabilities
+          : effectiveMeCapabilitiesRef.current;
+      const supported = isServerSupportingMobilePushCapability(capsToCheck, meCapsToCheck);
+
+      if (supported === false) {
+        const fallbackBrowsers = await fetchBrowserPushSubscriptionsFallback(resolvedApiClient, {
+          signal: options?.signal,
+        });
+        if (mountedRef.current && !options?.signal?.aborted) {
+          setDevicesFetchState({
+            status: 'unsupported',
+            errorMessage: null,
+            forClient: resolvedApiClient,
+            forToken: token,
+          });
+          setLiveDevices(fallbackBrowsers);
+        }
+        return;
+      }
+
+      const res = await fetchPushDevices(resolvedApiClient, { signal: options?.signal });
+      if (!mountedRef.current || options?.signal?.aborted) {
+        return;
+      }
+      if (res.status === 'ok') {
+        setLiveDevices(res.devices);
+        setDevicesMeta({
+          mobilePushEnabled: res.mobilePushEnabled,
+          mobilePushRevoked: res.mobilePushRevoked,
+          webPushEnabled: res.webPushEnabled,
+        });
+        setDevicesFetchState({
+          status: 'ok',
+          errorMessage: null,
+          forClient: resolvedApiClient,
+          forToken: token,
+        });
+        return;
+      }
+      if (res.status === 'unsupported') {
+        const fallbackBrowsers = await fetchBrowserPushSubscriptionsFallback(resolvedApiClient, {
+          signal: options?.signal,
+        });
+        if (mountedRef.current && !options?.signal?.aborted) {
+          setDevicesFetchState({
+            status: 'unsupported',
+            errorMessage: null,
+            forClient: resolvedApiClient,
+            forToken: token,
+          });
+          setLiveDevices(fallbackBrowsers);
+        }
+        return;
+      }
+      setDevicesFetchState({
+        status: 'error',
+        errorMessage: res.message,
+        forClient: resolvedApiClient,
+        forToken: token,
+      });
+    },
+    [resolvedApiClient],
+  );
+
+  // Initial & reloaded live fetch (NEVER prompts for OS permission).
+  // Strictly keyed on `[isLiveMode, resolvedApiClient, liveReloadToken, queryClient, loadLiveDevices]`
+  // so fresh JSON responses from `/api/v1/me/capabilities` never trigger a re-fetch loop.
+  useEffect(() => {
+    if (!isLiveMode) {
+      prefsReadyRef.current = false;
+      prefsLoadedForClientRef.current = null;
+      etagRef.current = null;
+      return;
+    }
+
+    const controller = new AbortController();
+    const token = liveReloadToken;
+    const startSeq = mutationSeqRef.current;
+
+    void resolvedPermissionsAdapterRef.current
+      .getPermissionsAsync()
+      .then((snapshot) => {
+        if (!mountedRef.current || controller.signal.aborted) {
+          return;
+        }
+        const classified = classifyNotificationPermissionSnapshot(snapshot);
+        if (classified) {
+          setLiveOsPermission(classified);
+        }
+      })
+      .catch(() => undefined);
+
+    if (!resolvedApiClient) {
+      prefsReadyRef.current = false;
+      prefsLoadedForClientRef.current = null;
+      return () => {
+        controller.abort();
+      };
+    }
+
+    if (prefsLoadedForClientRef.current !== resolvedApiClient) {
+      prefsReadyRef.current = false;
+    }
+
+    const prefsPromise = fetchNotificationPreferences(resolvedApiClient, {
+      signal: controller.signal,
+      queryClient: queryClient ?? undefined,
+    }).then((prefsRes) => {
+      if (!mountedRef.current || controller.signal.aborted) {
+        return;
+      }
+      if (prefsRes.status === 'ok') {
+        if (mutationSeqRef.current === startSeq) {
+          etagRef.current = prefsRes.etag;
+          syncedPrefsRef.current = prefsRes.notifications;
+          confirmedPrefsRef.current = prefsRes.notifications;
+          setSyncedPrefs(prefsRes.notifications);
+        }
+        prefsReadyRef.current = true;
+        prefsLoadedForClientRef.current = resolvedApiClient;
+        setPrefsFetchState({
+          status: 'ready',
+          errorMessage: null,
+          forClient: resolvedApiClient,
+          forToken: token,
+        });
+      } else {
+        if (prefsLoadedForClientRef.current !== resolvedApiClient) {
+          prefsReadyRef.current = false;
+          etagRef.current = null;
+        }
+        setPrefsFetchState({
+          status: 'error',
+          errorMessage: prefsRes.message,
+          forClient: resolvedApiClient,
+          forToken: token,
+        });
+      }
+    });
+
+    const capsAndDevicesPromise = (async () => {
+      let resolvedMeCaps = explicitMeCapabilitiesRef.current ?? null;
+      if (explicitMeCapabilitiesRef.current === undefined) {
+        resolvedMeCaps = await fetchNotificationCapabilities(resolvedApiClient, {
+          signal: controller.signal,
+          queryClient: queryClient ?? undefined,
+        });
+        if (!mountedRef.current || controller.signal.aborted) {
+          return;
+        }
+        setLoadedMeCapabilities(resolvedMeCaps);
+      }
+
+      const mergedCaps =
+        explicitCapabilitiesRef.current !== undefined
+          ? explicitCapabilitiesRef.current
+          : mergeCapabilities(authCapabilitiesRef.current, resolvedMeCaps?.capabilities);
+
+      await loadLiveDevices({
+        signal: controller.signal,
+        meCapabilities: resolvedMeCaps,
+        capabilities: mergedCaps,
+        token,
+      });
+    })();
+
+    void Promise.all([prefsPromise, capsAndDevicesPromise]);
+
+    return () => {
+      controller.abort();
+    };
+  }, [isLiveMode, liveReloadToken, loadLiveDevices, queryClient, resolvedApiClient]);
+
+  // Refresh OS permission & devices when returning from system Settings (contextual-only: never prompts).
+  useEffect(() => {
+    if (!isLiveMode) {
+      return;
+    }
+    const handleReturnToForeground = () => {
+      setMountNowMs(Date.now());
+      void readOsPermissionSilently();
+      syncLocalRemindersActiveIndicator();
+      if (resolvedApiClient) {
+        void loadLiveDevices();
+      }
+    };
+
+    if (coreRuntime?.foregroundLifecycle) {
+      return coreRuntime.foregroundLifecycle.subscribe((next) => {
+        if (next === 'foreground') {
+          handleReturnToForeground();
+        }
+      });
+    }
+
+    const sub = AppState.addEventListener('change', (nextState) => {
+      if (nextState === 'active') {
+        handleReturnToForeground();
+      }
+    });
+    return () => {
+      sub.remove();
+    };
+  }, [
+    coreRuntime?.foregroundLifecycle,
+    isLiveMode,
+    loadLiveDevices,
+    readOsPermissionSilently,
+    resolvedApiClient,
+    syncLocalRemindersActiveIndicator,
+  ]);
 
   const [internalState, setInternalState] = useState<NotificationsSettingsState>(() => {
     const defaults = createPlaceholderNotificationsState({
@@ -802,13 +1281,201 @@ export function NotificationsSettingsScreen({
     };
   });
 
-  const activeState = controlledState ?? internalState;
-  const isControlled = controlledState !== undefined;
+  const liveInstancePushStatus = useMemo(
+    () =>
+      deriveInstancePushStatus({
+        capabilities: effectiveCapabilities,
+        meCapabilities: effectiveMeCapabilities,
+        devicesStatus: devicesFetchStatus,
+        mobilePushEnabled: devicesMeta.mobilePushEnabled,
+        mobilePushRevoked: devicesMeta.mobilePushRevoked,
+        pushManagerStatus: pushSnapshot?.instancePushStatus,
+      }),
+    [
+      devicesFetchStatus,
+      devicesMeta.mobilePushEnabled,
+      devicesMeta.mobilePushRevoked,
+      effectiveCapabilities,
+      effectiveMeCapabilities,
+      pushSnapshot?.instancePushStatus,
+    ],
+  );
+
+  const currentMobileDevice = useMemo(
+    () => liveDevices.find((device) => device.current && device.kind !== 'browser') ?? null,
+    [liveDevices],
+  );
+
+  const liveInstancePushLoading =
+    isLiveMode &&
+    devicesFetchStatus === 'loading' &&
+    (pushSnapshot === null || pushSnapshot.instancePushStatus === 'unknown') &&
+    isServerSupportingMobilePushCapability(effectiveCapabilities, effectiveMeCapabilities) !==
+      false &&
+    !(effectiveMeCapabilities && typeof effectiveMeCapabilities.features?.mobile_push === 'boolean');
+
+  const liveState = useMemo<NotificationsSettingsState>(() => {
+    const resolvedOsPermission: OsNotificationPermission =
+      liveOsPermission ??
+      (pushSnapshot && pushSnapshot.osPermission !== 'unknown'
+        ? pushSnapshot.osPermission
+        : 'undetermined');
+
+    const resolvedThisDeviceEnabled =
+      localThisDeviceEnabledOverride !== null
+        ? localThisDeviceEnabledOverride
+        : pushSnapshot !== null
+          ? pushSnapshot.deviceEnabled
+          : currentMobileDevice !== null
+            ? currentMobileDevice.enabled
+            : true;
+
+    const resolvedRegistrationState: MobilePushRegistrationState =
+      pushSnapshot !== null
+        ? pushSnapshot.registrationState
+        : currentMobileDevice?.registrationState ?? 'unregistered';
+
+    const resolvedLastPush = pickNewestIsoTimestamp(
+      pushSnapshot?.lastPushAt,
+      currentMobileDevice?.lastPushAt,
+    );
+
+    const syncedDevices = liveDevices.map((device) =>
+      device.current && device.kind !== 'browser'
+        ? {
+            ...device,
+            enabled: resolvedThisDeviceEnabled,
+            registrationState: resolvedRegistrationState,
+            osNotificationsEnabled: resolvedOsPermission === 'granted',
+          }
+        : device,
+    );
+
+    const resolvedLocalRemindersActive =
+      localRemindersRevision >= 0 &&
+      resolvedLocalReminders &&
+      typeof resolvedLocalReminders.isActive === 'function'
+        ? resolvedLocalReminders.isActive()
+        : undefined;
+
+    return {
+      osPermission: resolvedOsPermission,
+      categories: syncedPrefs.categories,
+      badgeMode: syncedPrefs.badgeMode,
+      thisDeviceEnabled: resolvedThisDeviceEnabled,
+      registrationState: resolvedRegistrationState,
+      instancePushStatus: liveInstancePushStatus,
+      instancePushLoading: liveInstancePushLoading,
+      requiredServerVersion: null,
+      lastPushArrivedAt: resolvedLastPush,
+      localRemindersActive: resolvedLocalRemindersActive,
+      devices: syncedDevices,
+      isAdmin: derivedIsAdmin,
+      adminMobilePushUrl: derivedAdminUrl,
+    };
+  }, [
+    currentMobileDevice,
+    derivedAdminUrl,
+    derivedIsAdmin,
+    liveDevices,
+    liveInstancePushLoading,
+    liveInstancePushStatus,
+    liveOsPermission,
+    localRemindersRevision,
+    localThisDeviceEnabledOverride,
+    pushSnapshot,
+    resolvedLocalReminders,
+    syncedPrefs.badgeMode,
+    syncedPrefs.categories,
+  ]);
+
+  const activeState = controlledState ?? (isLiveMode ? liveState : internalState);
 
   const [showAllDevices, setShowAllDevices] = useState(false);
   const [showAdminGuidance, setShowAdminGuidance] = useState(false);
   const [removingDeviceId, setRemovingDeviceId] = useState<string | null>(null);
   const [statusFeedback, setStatusFeedback] = useState<string | null>(null);
+
+  const enqueuePreferencePatch = useCallback(
+    (
+      optimisticUpdate: (prev: SyncedNotificationPreferences) => SyncedNotificationPreferences,
+      patch: NotificationPreferencePatch,
+    ) => {
+      if (!resolvedApiClient || !prefsReadyRef.current) {
+        return Promise.resolve();
+      }
+      const thisMutationSeq = ++mutationSeqRef.current;
+      const batchEpoch = conflictEpochRef.current;
+      const previous = syncedPrefsRef.current;
+      const nextOptimistic = optimisticUpdate(previous);
+      syncedPrefsRef.current = nextOptimistic;
+      setSyncedPrefs(nextOptimistic);
+      setLiveError(null);
+
+      const nextPromise = mutationChainRef.current.then(async () => {
+        if (!mountedRef.current || batchEpoch !== conflictEpochRef.current) {
+          return;
+        }
+        const result = await patchNotificationPreferences(resolvedApiClient, {
+          patch,
+          ifMatch: etagRef.current,
+          queryClient: queryClient ?? undefined,
+          retryOnConflict: true,
+        });
+        if (!mountedRef.current || batchEpoch !== conflictEpochRef.current) {
+          return;
+        }
+        if (result.status === 'ok') {
+          etagRef.current = result.etag;
+          confirmedPrefsRef.current = result.notifications;
+          if (mutationSeqRef.current === thisMutationSeq) {
+            syncedPrefsRef.current = result.notifications;
+            setSyncedPrefs(result.notifications);
+          } else {
+            syncedPrefsRef.current = {
+              ...syncedPrefsRef.current,
+              etag: result.etag,
+            };
+          }
+          setLiveError(null);
+          if (liveInstancePushStatus !== 'enabled' && resolvedLocalReminders) {
+            await resolvedLocalReminders.refresh({ reason: 'manual' }).catch(() => undefined);
+            if (mountedRef.current) {
+              syncLocalRemindersActiveIndicator();
+            }
+          }
+          return;
+        }
+        if (result.status === 'conflict') {
+          conflictEpochRef.current += 1;
+          etagRef.current = result.etag;
+          const rollback = result.latest ?? confirmedPrefsRef.current;
+          syncedPrefsRef.current = rollback;
+          if (result.latest) {
+            confirmedPrefsRef.current = result.latest;
+          }
+          setSyncedPrefs(rollback);
+          setLiveError(result.message);
+          return;
+        }
+        if (mutationSeqRef.current === thisMutationSeq) {
+          syncedPrefsRef.current = confirmedPrefsRef.current;
+          setSyncedPrefs(confirmedPrefsRef.current);
+        }
+        setLiveError(result.message);
+      });
+
+      mutationChainRef.current = nextPromise;
+      return nextPromise;
+    },
+    [
+      liveInstancePushStatus,
+      queryClient,
+      resolvedApiClient,
+      resolvedLocalReminders,
+      syncLocalRemindersActiveIndicator,
+    ],
+  );
 
   const diagnosticRows = useMemo(
     () => buildNotificationDiagnosticRows(activeState, { nowMs: referenceNowMs }),
@@ -829,11 +1496,81 @@ export function NotificationsSettingsScreen({
     void Haptics.selectionAsync().catch(() => undefined);
   }, []);
 
+  const requestOsPermissionContextually = useCallback(async (): Promise<OsNotificationPermission> => {
+    if (resolvedPushManager) {
+      const next = await resolvedPushManager.requestOsPermission();
+      const normalized: OsNotificationPermission =
+        next === 'granted' ? 'granted' : next === 'denied' ? 'denied' : 'undetermined';
+      if (mountedRef.current) {
+        setLiveOsPermission(normalized);
+      }
+      return normalized;
+    }
+    const snapshot = await resolvedPermissionsAdapter.requestPermissionsAsync();
+    const classified = classifyNotificationPermissionSnapshot(snapshot) ?? 'undetermined';
+    if (mountedRef.current) {
+      setLiveOsPermission(classified);
+    }
+    return classified;
+  }, [resolvedPermissionsAdapter, resolvedPushManager]);
+
   const handleRequestOsPermission = useCallback(async () => {
     triggerSelectionHaptic();
     setStatusFeedback(null);
+    setLiveError(null);
     if (onRequestOsPermission) {
       await onRequestOsPermission();
+      return;
+    }
+    if (isLiveMode) {
+      setLiveActionBusy(true);
+      try {
+        const nextPermission = await requestOsPermissionContextually();
+        if (!mountedRef.current) {
+          return;
+        }
+        if (nextPermission === 'granted') {
+          if (
+            activeState.thisDeviceEnabled &&
+            areAllCategoriesOff(syncedPrefsRef.current.categories) &&
+            resolvedApiClient &&
+            prefsReadyRef.current
+          ) {
+            await enqueuePreferencePatch(
+              (prev) => ({
+                ...prev,
+                categories: {
+                  mail: true,
+                  mailFollowup: true,
+                  calendar: true,
+                  tasks: true,
+                },
+              }),
+              ALL_CATEGORIES_ENABLED_PATCH,
+            );
+          }
+          if (resolvedApiClient && liveInstancePushStatus !== 'server_unsupported') {
+            await loadLiveDevices();
+          }
+          if (liveInstancePushStatus !== 'enabled' && resolvedLocalReminders) {
+            await resolvedLocalReminders.refresh({ reason: 'manual' }).catch(() => undefined);
+            if (mountedRef.current) {
+              syncLocalRemindersActiveIndicator();
+            }
+          }
+          if (mountedRef.current) {
+            setStatusFeedback('Notifications enabled for Outpost on this device.');
+          }
+        } else if (nextPermission === 'denied') {
+          setStatusFeedback(
+            'Notifications are turned off in system settings. Tap Open settings to enable them.',
+          );
+        }
+      } finally {
+        if (mountedRef.current) {
+          setLiveActionBusy(false);
+        }
+      }
       return;
     }
     if (!isControlled) {
@@ -852,7 +1589,20 @@ export function NotificationsSettingsScreen({
       });
       setStatusFeedback('Notifications enabled for Outpost on this device.');
     }
-  }, [isControlled, onRequestOsPermission, triggerSelectionHaptic]);
+  }, [
+    activeState.thisDeviceEnabled,
+    enqueuePreferencePatch,
+    isControlled,
+    isLiveMode,
+    liveInstancePushStatus,
+    loadLiveDevices,
+    onRequestOsPermission,
+    requestOsPermissionContextually,
+    resolvedApiClient,
+    resolvedLocalReminders,
+    syncLocalRemindersActiveIndicator,
+    triggerSelectionHaptic,
+  ]);
 
   const handleOpenOsSettings = useCallback(async () => {
     triggerSelectionHaptic();
@@ -875,6 +1625,21 @@ export function NotificationsSettingsScreen({
       await onEnableAllCategories();
       return;
     }
+    if (isLiveMode) {
+      await enqueuePreferencePatch(
+        (prev) => ({
+          ...prev,
+          categories: {
+            mail: true,
+            mailFollowup: true,
+            calendar: true,
+            tasks: true,
+          },
+        }),
+        ALL_CATEGORIES_ENABLED_PATCH,
+      );
+      return;
+    }
     if (!isControlled) {
       setInternalState((prev) => ({
         ...prev,
@@ -886,7 +1651,7 @@ export function NotificationsSettingsScreen({
         },
       }));
     }
-  }, [isControlled, onEnableAllCategories, triggerSelectionHaptic]);
+  }, [enqueuePreferencePatch, isControlled, isLiveMode, onEnableAllCategories, triggerSelectionHaptic]);
 
   const handleToggleCategory = useCallback(
     async (key: NotificationCategoryKey, next: boolean) => {
@@ -894,6 +1659,27 @@ export function NotificationsSettingsScreen({
       setStatusFeedback(null);
       if (onToggleCategory) {
         await onToggleCategory(key, next);
+        return;
+      }
+      if (isLiveMode) {
+        const patch: NotificationPreferencePatch =
+          key === 'mail'
+            ? { mail: next }
+            : key === 'mailFollowup'
+              ? { mailFollowup: next }
+              : key === 'calendar'
+                ? { calendar: next }
+                : { tasks: next };
+        await enqueuePreferencePatch(
+          (prev) => ({
+            ...prev,
+            categories: {
+              ...prev.categories,
+              [key]: next,
+            },
+          }),
+          patch,
+        );
         return;
       }
       if (!isControlled) {
@@ -906,15 +1692,141 @@ export function NotificationsSettingsScreen({
         }));
       }
     },
-    [isControlled, onToggleCategory, triggerSelectionHaptic],
+    [enqueuePreferencePatch, isControlled, isLiveMode, onToggleCategory, triggerSelectionHaptic],
   );
 
   const handleToggleThisDevice = useCallback(
     async (next: boolean) => {
       triggerSelectionHaptic();
       setStatusFeedback(null);
+      setLiveError(null);
       if (onToggleThisDevice) {
         await onToggleThisDevice(next);
+        return;
+      }
+      if (isLiveMode) {
+        setLiveActionBusy(true);
+        try {
+          if (next) {
+            setLocalThisDeviceEnabledOverride(true);
+
+            // Contextual OS permission prompt only when the user turns notifications on
+            // while permission has not been requested yet.
+            if (activeState.osPermission === 'undetermined') {
+              await requestOsPermissionContextually();
+              if (!mountedRef.current) {
+                return;
+              }
+            }
+
+            // First-enable rule: if all four shared Workspace categories are currently off,
+            // flip all four to true; leave them untouched if any is already true.
+            if (
+              areAllCategoriesOff(syncedPrefsRef.current.categories) &&
+              resolvedApiClient &&
+              prefsReadyRef.current
+            ) {
+              await enqueuePreferencePatch(
+                (prev) => ({
+                  ...prev,
+                  categories: {
+                    mail: true,
+                    mailFollowup: true,
+                    calendar: true,
+                    tasks: true,
+                  },
+                }),
+                ALL_CATEGORIES_ENABLED_PATCH,
+              );
+            }
+
+            if (resolvedPushManager) {
+              const updated = await resolvedPushManager.setDeviceEnabled(true);
+              if (mountedRef.current) {
+                setLocalThisDeviceEnabledOverride(null);
+                if (updated.lastError) {
+                  setLiveError(updated.lastError);
+                }
+              }
+            } else if (resolvedApiClient && currentMobileDevice) {
+              const res = await updateMobilePushDeviceEnabled(
+                resolvedApiClient,
+                currentMobileDevice.id,
+                true,
+              );
+              if (mountedRef.current) {
+                setLocalThisDeviceEnabledOverride(null);
+                if (res.status === 'ok') {
+                  setLiveDevices((prev) =>
+                    prev.map((d) => (d.id === res.device.id ? res.device : d)),
+                  );
+                } else {
+                  setLiveError(res.message);
+                }
+              }
+            } else if (liveInstancePushStatus === 'enabled') {
+              // No push manager and no registered device row to persist against.
+              if (mountedRef.current) {
+                setLocalThisDeviceEnabledOverride(null);
+                setLiveError('Could not update notification settings for this device.');
+              }
+            }
+
+            if (liveInstancePushStatus !== 'enabled' && resolvedLocalReminders) {
+              await resolvedLocalReminders.refresh({ reason: 'manual' }).catch(() => undefined);
+              if (mountedRef.current) {
+                syncLocalRemindersActiveIndicator();
+              }
+            }
+
+            if (resolvedApiClient && liveInstancePushStatus !== 'server_unsupported') {
+              await loadLiveDevices();
+            }
+          } else {
+            setLocalThisDeviceEnabledOverride(false);
+            if (resolvedPushManager) {
+              const updated = await resolvedPushManager.setDeviceEnabled(false);
+              if (mountedRef.current) {
+                setLocalThisDeviceEnabledOverride(null);
+                if (updated.lastError) {
+                  setLiveError(updated.lastError);
+                }
+              }
+            } else if (resolvedApiClient && currentMobileDevice) {
+              const res = await updateMobilePushDeviceEnabled(
+                resolvedApiClient,
+                currentMobileDevice.id,
+                false,
+              );
+              if (mountedRef.current) {
+                setLocalThisDeviceEnabledOverride(null);
+                if (res.status === 'ok') {
+                  setLiveDevices((prev) =>
+                    prev.map((d) => (d.id === res.device.id ? res.device : d)),
+                  );
+                } else {
+                  setLiveError(res.message);
+                }
+              }
+            } else if (liveInstancePushStatus === 'enabled') {
+              if (mountedRef.current) {
+                setLocalThisDeviceEnabledOverride(null);
+                setLiveError('Could not update notification settings for this device.');
+              }
+            }
+
+            if (liveInstancePushStatus !== 'enabled' && resolvedLocalReminders) {
+              await resolvedLocalReminders.cancelAllLocalReminders().catch(() => undefined);
+              if (mountedRef.current) {
+                syncLocalRemindersActiveIndicator();
+              }
+            }
+          }
+        } finally {
+          if (mountedRef.current) {
+            setLiveActionBusy(false);
+          }
+        }
         return;
       }
       if (!isControlled) {
@@ -933,14 +1845,88 @@ export function NotificationsSettingsScreen({
         });
       }
     },
-    [isControlled, onToggleThisDevice, triggerSelectionHaptic],
+    [
+      activeState.osPermission,
+      currentMobileDevice,
+      enqueuePreferencePatch,
+      isControlled,
+      isLiveMode,
+      liveInstancePushStatus,
+      loadLiveDevices,
+      onToggleThisDevice,
+      requestOsPermissionContextually,
+      resolvedApiClient,
+      resolvedLocalReminders,
+      resolvedPushManager,
+      syncLocalRemindersActiveIndicator,
+      triggerSelectionHaptic,
+    ],
   );
 
   const handleRetryRegistration = useCallback(async () => {
     triggerSelectionHaptic();
     setStatusFeedback(null);
+    setLiveError(null);
     if (onRetryRegistration) {
       await onRetryRegistration();
+      return;
+    }
+    if (isLiveMode) {
+      setLiveActionBusy(true);
+      try {
+        if (activeState.instancePushStatus !== 'enabled') {
+          if (resolvedLocalReminders) {
+            try {
+              await resolvedLocalReminders.refresh({ reason: 'manual' });
+              if (mountedRef.current) {
+                syncLocalRemindersActiveIndicator();
+                setStatusFeedback('Local reminder alerts synced on this device.');
+              }
+            } catch (error) {
+              if (mountedRef.current) {
+                syncLocalRemindersActiveIndicator();
+                setLiveError(
+                  error instanceof Error && error.message
+                    ? error.message
+                    : 'Could not sync local reminder alerts on this device.',
+                );
+              }
+            }
+          }
+          return;
+        }
+
+        if (activeState.osPermission === 'undetermined') {
+          const perm = await requestOsPermissionContextually();
+          if (perm !== 'granted') {
+            return;
+          }
+        } else if (activeState.osPermission === 'denied') {
+          setStatusFeedback('Allow notifications in system settings before registering this device.');
+          return;
+        }
+
+        if (resolvedPushManager) {
+          const updated = await resolvedPushManager.registerOrRetry();
+          if (!mountedRef.current) {
+            return;
+          }
+          if (updated.lastError) {
+            setLiveError(updated.lastError);
+          } else if (updated.registrationState === 'active') {
+            setStatusFeedback('This device is registered for mobile push.');
+          } else if (updated.registrationState === 'pending') {
+            setStatusFeedback('Device check-in is finishing in the background.');
+          }
+        }
+        if (resolvedApiClient) {
+          await loadLiveDevices();
+        }
+      } finally {
+        if (mountedRef.current) {
+          setLiveActionBusy(false);
+        }
+      }
       return;
     }
     if (!isControlled) {
@@ -960,8 +1946,16 @@ export function NotificationsSettingsScreen({
     }
   }, [
     activeState.instancePushStatus,
+    activeState.osPermission,
     isControlled,
+    isLiveMode,
+    loadLiveDevices,
     onRetryRegistration,
+    requestOsPermissionContextually,
+    resolvedApiClient,
+    resolvedLocalReminders,
+    resolvedPushManager,
+    syncLocalRemindersActiveIndicator,
     triggerSelectionHaptic,
   ]);
 
@@ -1036,6 +2030,16 @@ export function NotificationsSettingsScreen({
         await onSelectBadgeMode(nextMode);
         return;
       }
+      if (isLiveMode) {
+        await enqueuePreferencePatch(
+          (prev) => ({
+            ...prev,
+            badgeMode: nextMode,
+          }),
+          { badgeMode: nextMode },
+        );
+        return;
+      }
       if (!isControlled) {
         setInternalState((prev) => ({
           ...prev,
@@ -1043,15 +2047,49 @@ export function NotificationsSettingsScreen({
         }));
       }
     },
-    [isControlled, onSelectBadgeMode, triggerSelectionHaptic],
+    [enqueuePreferencePatch, isControlled, isLiveMode, onSelectBadgeMode, triggerSelectionHaptic],
   );
 
   const handleToggleDeviceEnabled = useCallback(
     async (deviceId: string, next: boolean) => {
       triggerSelectionHaptic();
       setStatusFeedback(null);
+      setLiveError(null);
       if (onToggleDeviceEnabled) {
         await onToggleDeviceEnabled(deviceId, next);
+        return;
+      }
+      if (isLiveMode) {
+        const target = liveDevices.find((device) => device.id === deviceId);
+        if (target?.current) {
+          await handleToggleThisDevice(next);
+          return;
+        }
+        if (!resolvedApiClient) {
+          return;
+        }
+        setLiveDevices((prev) =>
+          prev.map((device) => (device.id === deviceId ? { ...device, enabled: next } : device)),
+        );
+        const res = await updateMobilePushDeviceEnabled(resolvedApiClient, deviceId, next);
+        if (!mountedRef.current) {
+          return;
+        }
+        if (res.status === 'ok') {
+          setLiveDevices((prev) =>
+            prev.map((device) => (device.id === deviceId ? res.device : device)),
+          );
+          return;
+        }
+        if (res.status === 'not_found') {
+          setLiveDevices((prev) => prev.filter((device) => device.id !== deviceId));
+          setLiveError(res.message);
+          return;
+        }
+        setLiveDevices((prev) =>
+          prev.map((device) => (device.id === deviceId ? { ...device, enabled: !next } : device)),
+        );
+        setLiveError(res.message);
         return;
       }
       if (!isControlled) {
@@ -1063,7 +2101,15 @@ export function NotificationsSettingsScreen({
         }));
       }
     },
-    [isControlled, onToggleDeviceEnabled, triggerSelectionHaptic],
+    [
+      handleToggleThisDevice,
+      isControlled,
+      isLiveMode,
+      liveDevices,
+      onToggleDeviceEnabled,
+      resolvedApiClient,
+      triggerSelectionHaptic,
+    ],
   );
 
   const handleRemoveDevice = useCallback(
@@ -1074,9 +2120,21 @@ export function NotificationsSettingsScreen({
       triggerSelectionHaptic();
       setRemovingDeviceId(device.id);
       setStatusFeedback(null);
+      setLiveError(null);
       try {
         if (onRemoveDevice) {
           await onRemoveDevice(device.id);
+        } else if (isLiveMode && resolvedApiClient) {
+          const res = await removePushDevice(resolvedApiClient, device);
+          if (!mountedRef.current) {
+            return;
+          }
+          if (res.status === 'ok') {
+            setLiveDevices((prev) => prev.filter((item) => item.id !== device.id));
+            setStatusFeedback(`Removed ${device.label}.`);
+          } else {
+            setLiveError(res.message);
+          }
         } else if (!isControlled) {
           setInternalState((prev) => ({
             ...prev,
@@ -1087,20 +2145,114 @@ export function NotificationsSettingsScreen({
           setStatusFeedback(`Removed ${device.label}.`);
         }
       } finally {
-        setRemovingDeviceId(null);
+        if (mountedRef.current) {
+          setRemovingDeviceId(null);
+        }
       }
     },
-    [isControlled, onRemoveDevice, removingDeviceId, triggerSelectionHaptic],
+    [isControlled, isLiveMode, onRemoveDevice, removingDeviceId, resolvedApiClient, triggerSelectionHaptic],
   );
+
+  const handleLiveRefresh = useCallback(async () => {
+    setMountNowMs(Date.now());
+    if (onRefresh) {
+      await onRefresh();
+      return;
+    }
+    if (!isLiveMode) {
+      return;
+    }
+    setLiveActionBusy(true);
+    try {
+      await readOsPermissionSilently();
+      if (resolvedPushManager) {
+        await resolvedPushManager.refreshStatus().catch(() => undefined);
+      }
+      if (resolvedApiClient) {
+        const startSeq = mutationSeqRef.current;
+        const [prefsRes, capsRes] = await Promise.all([
+          fetchNotificationPreferences(resolvedApiClient, {
+            queryClient: queryClient ?? undefined,
+          }),
+          explicitMeCapabilitiesRef.current === undefined
+            ? fetchNotificationCapabilities(resolvedApiClient, {
+                queryClient: queryClient ?? undefined,
+              })
+            : Promise.resolve(explicitMeCapabilitiesRef.current),
+        ]);
+        if (!mountedRef.current) {
+          return;
+        }
+        if (prefsRes.status === 'ok') {
+          if (mutationSeqRef.current === startSeq) {
+            etagRef.current = prefsRes.etag;
+            syncedPrefsRef.current = prefsRes.notifications;
+            confirmedPrefsRef.current = prefsRes.notifications;
+            setSyncedPrefs(prefsRes.notifications);
+          }
+          prefsReadyRef.current = true;
+          prefsLoadedForClientRef.current = resolvedApiClient;
+          setPrefsFetchState({
+            status: 'ready',
+            errorMessage: null,
+            forClient: resolvedApiClient,
+            forToken: liveReloadTokenRef.current,
+          });
+        } else {
+          setPrefsFetchState({
+            status: 'error',
+            errorMessage: prefsRes.message,
+            forClient: resolvedApiClient,
+            forToken: liveReloadTokenRef.current,
+          });
+        }
+        if (explicitMeCapabilitiesRef.current === undefined) {
+          setLoadedMeCapabilities(capsRes);
+        }
+        const mergedCaps =
+          explicitCapabilitiesRef.current !== undefined
+            ? explicitCapabilitiesRef.current
+            : mergeCapabilities(authCapabilitiesRef.current, capsRes?.capabilities);
+        await loadLiveDevices({
+          meCapabilities: capsRes,
+          capabilities: mergedCaps,
+          token: liveReloadTokenRef.current,
+        });
+      }
+      if (liveInstancePushStatus !== 'enabled' && resolvedLocalReminders) {
+        await resolvedLocalReminders.refresh({ reason: 'manual' }).catch(() => undefined);
+      }
+      if (mountedRef.current) {
+        syncLocalRemindersActiveIndicator();
+      }
+    } finally {
+      if (mountedRef.current) {
+        setLiveActionBusy(false);
+      }
+    }
+  }, [
+    isLiveMode,
+    liveInstancePushStatus,
+    loadLiveDevices,
+    onRefresh,
+    queryClient,
+    readOsPermissionSilently,
+    resolvedApiClient,
+    resolvedLocalReminders,
+    resolvedPushManager,
+    syncLocalRemindersActiveIndicator,
+  ]);
+
+  const canRefresh = Boolean(onRefresh || isLiveMode);
+  const effectiveBusy = busy || liveActionBusy || Boolean(pushSnapshot?.busy);
+  const preferencesDisabled =
+    effectiveBusy || (isLiveMode && resolvedApiClient !== null && prefsLoadState !== 'ready');
+  const effectiveErrorMessage =
+    errorMessage ?? liveError ?? prefsError ?? devicesError ?? pushSnapshot?.lastError ?? null;
 
   const { refreshControl } = usePullToRefresh({
     testID: 'notifications-refresh-control',
-    onRefresh: async () => {
-      setMountNowMs(Date.now());
-      if (onRefresh) {
-        await onRefresh();
-      }
-    },
+    onRefresh: handleLiveRefresh,
   });
 
   const horizontalPadding = surfaceMetrics.itemUsesCard
@@ -1152,14 +2304,14 @@ export function NotificationsSettingsScreen({
       <ScrollView
         testID="notifications-scroll"
         alwaysBounceVertical
-        refreshControl={onRefresh ? refreshControl : undefined}
+        refreshControl={canRefresh ? refreshControl : undefined}
         contentContainerStyle={{
           paddingTop: spacing.sm,
           paddingBottom: spacing.xxxl,
         }}
         showsVerticalScrollIndicator={false}
       >
-        {errorMessage ? (
+        {effectiveErrorMessage ? (
           <View
             testID="notifications-error-banner"
             accessibilityRole="alert"
@@ -1175,8 +2327,21 @@ export function NotificationsSettingsScreen({
           >
             <AlertTriangle size={15} color={colors.statusErr} strokeWidth={2} />
             <Text style={[typography.caption, styles.noticeText, { color: colors.statusErr }]}>
-              {errorMessage}
+              {effectiveErrorMessage}
             </Text>
+            {isLiveMode && (prefsLoadState === 'error' || devicesFetchStatus === 'error') ? (
+              <Pressable
+                testID="notifications-error-retry"
+                onPress={() => setLiveReloadToken((n) => n + 1)}
+                accessibilityRole="button"
+                accessibilityLabel="Retry loading notification settings"
+                style={styles.inlineRetryButton}
+              >
+                <Text style={[typography.caption, { color: colors.accentText, fontWeight: '600' }]}>
+                  Try again
+                </Text>
+              </Pressable>
+            ) : null}
           </View>
         ) : null}
 
@@ -1266,10 +2431,19 @@ export function NotificationsSettingsScreen({
                           <Pressable
                             testID={`notifications-fix-${row.id}`}
                             onPress={() => void handleDiagnosticFixAction(row.actionKind!)}
-                            disabled={busy}
+                            disabled={
+                              row.actionKind === 'enable-all-categories'
+                                ? preferencesDisabled
+                                : effectiveBusy
+                            }
                             accessibilityRole="button"
                             accessibilityLabel={row.actionAccessibilityLabel ?? row.actionLabel}
-                            accessibilityState={{ disabled: busy }}
+                            accessibilityState={{
+                              disabled:
+                                row.actionKind === 'enable-all-categories'
+                                  ? preferencesDisabled
+                                  : effectiveBusy,
+                            }}
                             style={({ pressed }) => [
                               styles.fixButton,
                               {
@@ -1279,7 +2453,12 @@ export function NotificationsSettingsScreen({
                                     ? colors.statusErr
                                     : colors.borderStrong,
                                 backgroundColor: pressed ? colors.bgHover : colors.bgSubtle,
-                                opacity: busy ? 0.55 : 1,
+                                opacity:
+                                  (row.actionKind === 'enable-all-categories'
+                                    ? preferencesDisabled
+                                    : effectiveBusy)
+                                    ? 0.55
+                                    : 1,
                               },
                             ]}
                           >
@@ -1364,10 +2543,10 @@ export function NotificationsSettingsScreen({
                     key={option.value}
                     testID={`notifications-badge-mode-${option.value}`}
                     onPress={() => void handleSelectBadgeMode(option.value)}
-                    disabled={busy}
+                    disabled={preferencesDisabled}
                     accessibilityRole="radio"
                     accessibilityLabel={`${option.label} badge style`}
-                    accessibilityState={{ selected, disabled: busy }}
+                    accessibilityState={{ selected, disabled: preferencesDisabled }}
                     style={({ pressed }) => [
                       styles.segmentedItem,
                       {
@@ -1377,7 +2556,7 @@ export function NotificationsSettingsScreen({
                           : pressed
                             ? colors.bgSubtle
                             : 'transparent',
-                        opacity: busy ? 0.6 : 1,
+                        opacity: preferencesDisabled ? 0.6 : 1,
                       },
                       selected ? shadowTokenToStyle(shadows.shadowSheet) : null,
                     ]}
@@ -1438,7 +2617,7 @@ export function NotificationsSettingsScreen({
                   <Switch
                     testID={`notifications-category-switch-${item.testIdSuffix}`}
                     value={value}
-                    disabled={busy}
+                    disabled={preferencesDisabled}
                     onValueChange={(next) => void handleToggleCategory(item.key, next)}
                     accessibilityLabel={item.label}
                     trackColor={{ false: colors.borderHairline, true: colors.accent }}
@@ -1469,7 +2648,7 @@ export function NotificationsSettingsScreen({
               <Switch
                 testID="notifications-this-device-switch"
                 value={activeState.thisDeviceEnabled}
-                disabled={busy}
+                disabled={effectiveBusy}
                 onValueChange={(next) => void handleToggleThisDevice(next)}
                 accessibilityLabel="Receive notifications on this device"
                 trackColor={{ false: colors.borderHairline, true: colors.accent }}
@@ -1506,11 +2685,11 @@ export function NotificationsSettingsScreen({
                   : `${partitionedDevices.totalCount} signed-up devices`}
               </Text>
             </View>
-            {onRefresh ? (
+            {canRefresh ? (
               <Pressable
                 testID="notifications-refresh-devices"
-                onPress={() => void onRefresh()}
-                disabled={busy}
+                onPress={() => void handleLiveRefresh()}
+                disabled={effectiveBusy}
                 accessibilityRole="button"
                 accessibilityLabel="Refresh notification devices"
                 style={({ pressed }) => [
@@ -1649,30 +2828,37 @@ export function NotificationsSettingsScreen({
                           </Text>
                         </View>
 
-                        <Pressable
-                          testID={`notifications-device-remove-${device.id}`}
-                          onPress={() => void handleRemoveDevice(device)}
-                          disabled={busy || isRemoving}
-                          accessibilityRole="button"
-                          accessibilityLabel={`Remove ${device.label}`}
-                          accessibilityState={{ disabled: busy || isRemoving, busy: isRemoving }}
-                          style={({ pressed }) => [
-                            styles.inlineButton,
-                            {
-                              borderColor: colors.borderHairline,
-                              backgroundColor: pressed ? colors.bgHover : colors.bgSubtle,
-                              opacity: busy || isRemoving ? 0.55 : 1,
-                            },
-                          ]}
-                        >
-                          {isRemoving ? (
-                            <ActivityIndicator size="small" color={colors.statusErr} />
-                          ) : (
-                            <Text style={[typography.caption, { color: colors.statusErr }]}>
-                              Remove
-                            </Text>
-                          )}
-                        </Pressable>
+                        {/* This device is controlled by the dedicated "This device" switch above (or removed on sign-out)
+                            so foreground check-ins never silently re-register a removed current device. */}
+                        {!device.current ? (
+                          <Pressable
+                            testID={`notifications-device-remove-${device.id}`}
+                            onPress={() => void handleRemoveDevice(device)}
+                            disabled={effectiveBusy || isRemoving}
+                            accessibilityRole="button"
+                            accessibilityLabel={`Remove ${device.label}`}
+                            accessibilityState={{
+                              disabled: effectiveBusy || isRemoving,
+                              busy: isRemoving,
+                            }}
+                            style={({ pressed }) => [
+                              styles.inlineButton,
+                              {
+                                borderColor: colors.borderHairline,
+                                backgroundColor: pressed ? colors.bgHover : colors.bgSubtle,
+                                opacity: effectiveBusy || isRemoving ? 0.55 : 1,
+                              },
+                            ]}
+                          >
+                            {isRemoving ? (
+                              <ActivityIndicator size="small" color={colors.statusErr} />
+                            ) : (
+                              <Text style={[typography.caption, { color: colors.statusErr }]}>
+                                Remove
+                              </Text>
+                            )}
+                          </Pressable>
+                        ) : null}
                       </View>
 
                       {device.kind !== 'browser' && !device.current ? (
@@ -1688,7 +2874,7 @@ export function NotificationsSettingsScreen({
                           <Switch
                             testID={`notifications-device-toggle-${device.id}`}
                             value={device.enabled}
-                            disabled={busy}
+                            disabled={effectiveBusy}
                             onValueChange={(next) =>
                               void handleToggleDeviceEnabled(device.id, next)
                             }
@@ -1757,6 +2943,11 @@ const styles = StyleSheet.create({
   },
   noticeText: {
     flex: 1,
+  },
+  inlineRetryButton: {
+    minHeight: 28,
+    justifyContent: 'center',
+    paddingHorizontal: 4,
   },
   checklistRow: {
     flexDirection: 'row',
