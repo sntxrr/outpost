@@ -74,6 +74,7 @@ import {
   lookupSenderPhotosForTargets,
   MAIL_QUERY_KEYS,
   normalizeSenderEmail,
+  normalizeSenderPhotoMap,
   resolveRowAvatar,
   type EmailListItem,
   type MailAccountResource,
@@ -619,15 +620,16 @@ export function EmailThreadView({
   });
 
   const mergedSenderPhotos = useMemo<ReadonlyMap<string, SenderPhoto>>(() => {
-    const fetched = threadSenderPhotosQuery.data;
-    if (!providedSenderPhotos || providedSenderPhotos.size === 0) {
-      return fetched ?? new Map();
+    const safeProvided = normalizeSenderPhotoMap(providedSenderPhotos);
+    const safeFetched = normalizeSenderPhotoMap(threadSenderPhotosQuery.data);
+    if (safeProvided.size === 0) {
+      return safeFetched;
     }
-    if (!fetched || fetched.size === 0) {
-      return providedSenderPhotos;
+    if (safeFetched.size === 0) {
+      return safeProvided;
     }
-    const merged = new Map(providedSenderPhotos);
-    for (const [key, photo] of fetched) {
+    const merged = new Map(safeProvided);
+    for (const [key, photo] of safeFetched) {
       merged.set(key, photo);
     }
     return merged;

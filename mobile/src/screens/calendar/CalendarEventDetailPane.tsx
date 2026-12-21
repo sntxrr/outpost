@@ -76,7 +76,11 @@ import {
   type CalendarEventResponseStatus,
   type PendingChangesEngine,
 } from '@/queue';
-import { senderPhotoEmailKey, type SenderPhoto } from '@/screens/email';
+import {
+  normalizeSenderPhotoMap,
+  senderPhotoEmailKey,
+  type SenderPhoto,
+} from '@/screens/email';
 import { AddToTasksSheet, LinkedTasksSection } from '@/screens/tasks';
 import type { DurableWave2StagingStore } from '@/storage';
 import {
@@ -502,11 +506,14 @@ export function CalendarEventDetailPane({
     photoLookupAddresses,
     Boolean(apiClient && !providedPhotos && !isOffline && photoLookupAddresses.length > 0),
   );
-  const resolvedPhotos = providedPhotos ?? attendeePhotosQuery.data ?? null;
+  const resolvedPhotos = useMemo(
+    () => normalizeSenderPhotoMap(providedPhotos ?? attendeePhotosQuery.data),
+    [attendeePhotosQuery.data, providedPhotos],
+  );
 
   const getPhotoForEmail = useCallback(
     (email: string): SenderPhoto | null => {
-      if (!resolvedPhotos) return null;
+      if (resolvedPhotos.size === 0) return null;
       return (
         resolvedPhotos.get(senderPhotoEmailKey(email)) ??
         resolvedPhotos.get(email.trim().toLowerCase()) ??

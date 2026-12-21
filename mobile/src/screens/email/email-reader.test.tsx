@@ -54,6 +54,7 @@ import type {
   MailAttachmentMeta,
   MailInvitation,
   MailMessageDetail,
+  SenderPhoto,
 } from './mail-queries';
 
 jest.mock('expo-clipboard', () => ({
@@ -1916,6 +1917,66 @@ describe('EmailThreadView & EmailScreen integration (grouped vs flat, phone 5-sl
         expect(invalidateSpy).toHaveBeenCalledWith({
           queryKey: ['mail', 'sender-photos'],
         });
+      });
+    } finally {
+      await view.unmount();
+      qc.clear();
+    }
+  });
+
+  it('survives legacy non-Map {} senderPhotos hydrated from pre-fix persisted cache without throwing TypeError', async () => {
+    jest.spyOn(Dimensions, 'get').mockReturnValue({ width: 1024, height: 768, scale: 2, fontScale: 1 });
+    const baseClient = createReaderApiClient({ grouping: true });
+    const apiClient = {
+      ...baseClient,
+      POST: jest.fn(async (path: string, init?: { body?: unknown }) => {
+        if (path === '/api/v1/mail/sender-photos') {
+          return okResponse({
+            items: [
+              {
+                email: 'digest@news.example',
+                source: 'contact',
+                photo_url: 'data:image/png;base64,iVBORw0KGgo=',
+                contact_id: 'cnt_digest',
+              },
+            ],
+          });
+        }
+        return (baseClient.POST as jest.Mock)(path, init);
+      }),
+    } as unknown as OutpostApiClient;
+    const qc = createTestQueryClient();
+
+    // Legacy pre-fix plain `{}` object (what JSON.stringify(new Map()) produced in cache.db).
+    const corruptedLegacyObj = {} as unknown as ReadonlyMap<string, SenderPhoto>;
+
+    const view = await render(
+      <QueryClientProvider client={qc}>
+        <SafeAreaProvider
+          initialMetrics={{
+            frame: { x: 0, y: 0, width: 1024, height: 768 },
+            insets: { top: 0, right: 0, bottom: 0, left: 0 },
+          }}
+        >
+          <ThemeProvider initialMode="light" initialSurface="inset">
+            <EmailThreadView
+              mode="grouped"
+              threadId="thr_100"
+              messageId="msg_latest"
+              apiClient={apiClient}
+              instanceUrl="https://mail.outpost.test"
+              calendars={[makeCalendar()]}
+              senderPhotos={corruptedLegacyObj}
+            />
+          </ThemeProvider>
+        </SafeAreaProvider>
+      </QueryClientProvider>,
+    );
+
+    try {
+      await waitFor(() => {
+        expect(screen.getByTestId('mail-html-webview')).toBeTruthy();
+        expect(screen.getByTestId('message-avatar-image-msg_latest')).toBeTruthy();
       });
     } finally {
       await view.unmount();

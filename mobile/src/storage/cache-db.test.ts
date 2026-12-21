@@ -239,6 +239,99 @@ describe('Cache SQLite database and TanStack Query persistence (ADR-0036)', () =
     }
   });
 
+  it('round-trips Map and Set query snapshots across cold restart and skips legacy corrupted {} photo snapshots', async () => {
+    const driver = createNodeSqliteDriver();
+    const cachePath = path.join(tempDir, 'map-set-cache.db');
+
+    const { store } = await openCacheDatabase({ dbPath: cachePath, driver });
+    try {
+      const client1 = new QueryClient();
+      const persistence = attachQueryCachePersistence(client1, store);
+
+      const photosKey = ['mail', 'sender-photos', 'addr:ada@example.com'] as const;
+      const tagsKey = ['custom', 'tag-set'] as const;
+      const photoMap = new Map([
+        [
+          'email:ada@example.com',
+          {
+            source: 'contact',
+            address: 'ada@example.com',
+            photo_url: '/api/v1/contacts/cnt_1/photo?v=2',
+            contact_id: 'cnt_1',
+          },
+        ],
+      ]);
+      const tagSet = new Set(['work', 'urgent']);
+
+      client1.setQueryData(photosKey, photoMap, { updatedAt: 1_766_060_002_000 });
+      client1.setQueryData(tagsKey, tagSet, { updatedAt: 1_766_060_003_000 });
+
+      await persistence.flush();
+      await persistence.dispose();
+      client1.clear();
+
+      // Also simulate a legacy pre-fix persisted row where JSON.stringify(new Map()) wrote "{}".
+      const legacyPhotosKey = ['mail', 'sender-photos', 'addr:legacy@example.com'] as const;
+      const legacyAttendeeKey = ['calendar', 'attendee-photos', 'legacy@example.com'] as const;
+      const legacySearchKey = ['unified-search', 'sender-photos', 'addr:legacy@example.com'] as const;
+      await store.saveQuerySnapshots([
+        {
+          queryHash: hashKey(legacyPhotosKey),
+          queryKey: legacyPhotosKey,
+          data: {},
+          dataUpdatedAt: 1_766_060_000_000,
+          etag: null,
+          latestSeq: null,
+          persistedAt: '2026-12-20T00:00:00Z',
+        },
+        {
+          queryHash: hashKey(legacyAttendeeKey),
+          queryKey: legacyAttendeeKey,
+          data: {},
+          dataUpdatedAt: 1_766_060_000_000,
+          etag: null,
+          latestSeq: null,
+          persistedAt: '2026-12-20T00:00:00Z',
+        },
+        {
+          queryHash: hashKey(legacySearchKey),
+          queryKey: legacySearchKey,
+          data: {},
+          dataUpdatedAt: 1_766_060_000_000,
+          etag: null,
+          latestSeq: null,
+          persistedAt: '2026-12-20T00:00:00Z',
+        },
+      ]);
+
+      // Cold restart hydration into a brand-new QueryClient
+      const client2 = new QueryClient();
+      const hydrated = await hydrateQueryClientFromCache(client2, store);
+      expect(hydrated).toEqual({ hydratedCount: 2, skippedCount: 3 });
+
+      const restoredPhotos = client2.getQueryData<Map<string, unknown>>(photosKey);
+      expect(restoredPhotos).toBeInstanceOf(Map);
+      expect(restoredPhotos?.get('email:ada@example.com')).toEqual({
+        source: 'contact',
+        address: 'ada@example.com',
+        photo_url: '/api/v1/contacts/cnt_1/photo?v=2',
+        contact_id: 'cnt_1',
+      });
+
+      const restoredSet = client2.getQueryData<Set<string>>(tagsKey);
+      expect(restoredSet).toBeInstanceOf(Set);
+      expect(Array.from(restoredSet ?? [])).toEqual(['work', 'urgent']);
+
+      // Legacy corrupted {} photo snapshots must not hydrate into QueryClient
+      expect(client2.getQueryData(legacyPhotosKey)).toBeUndefined();
+      expect(client2.getQueryData(legacyAttendeeKey)).toBeUndefined();
+      expect(client2.getQueryData(legacySearchKey)).toBeUndefined();
+      client2.clear();
+    } finally {
+      await store.close();
+    }
+  });
+
   it('propagates non-corruption errors (e.g. SQLITE_BUSY) on open without deleting cache.db', async () => {
     const cachePath = path.join(tempDir, 'busy-cache.db');
     let deleted = false;
