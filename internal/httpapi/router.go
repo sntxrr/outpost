@@ -36,6 +36,7 @@ import (
 	"github.com/tumbleweedlabs/outpost/internal/mcp"
 	"github.com/tumbleweedlabs/outpost/internal/outbound"
 	"github.com/tumbleweedlabs/outpost/internal/provideroauth"
+	"github.com/tumbleweedlabs/outpost/internal/pushcoord"
 	"github.com/tumbleweedlabs/outpost/internal/settings"
 	"github.com/tumbleweedlabs/outpost/internal/shares"
 	"github.com/tumbleweedlabs/outpost/internal/sse"
@@ -77,6 +78,7 @@ type Dependencies struct {
 	AdminStream     func() *adminstream.Hub
 	System          func() *system.Service
 	WebPush         func() *webpush.Service
+	PushCoord       func() *pushcoord.Coordinator
 	Embeddings      func() *embeddings.Service
 	SystemCounters  *system.Counters
 	MCPMetrics      *mcp.Metrics

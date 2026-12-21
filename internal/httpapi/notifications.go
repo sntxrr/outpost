@@ -62,6 +62,15 @@ func registerNotifications(api huma.API, deps Dependencies) {
 		if err != nil {
 			return nil, mapSettingsError(ctx, deps.Logger, err)
 		}
+		// Belt-and-braces direct hook: settings.UpsertNotificationDismissals
+		// already emits a notifications sync change for new/updated rows, but
+		// idempotent upserts skip sync_changes; notifying pushcoord ensures
+		// unresolved refs are still re-checked if any dismissal bypassed sync.
+		if deps.PushCoord != nil {
+			if pc := deps.PushCoord(); pc != nil {
+				pc.NotifyWorkspaceChanged(p.WorkspaceID)
+			}
+		}
 		out := &notificationDismissalsOutput{CacheControl: "private, no-store"}
 		out.Body.Items = items
 		return out, nil

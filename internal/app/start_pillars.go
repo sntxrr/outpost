@@ -2,10 +2,7 @@ package app
 
 import (
 	"context"
-	"database/sql"
-	"errors"
 	"fmt"
-	"time"
 
 	"github.com/tumbleweedlabs/outpost/internal/auth"
 	"github.com/tumbleweedlabs/outpost/internal/calendar"
@@ -19,6 +16,7 @@ import (
 	"github.com/tumbleweedlabs/outpost/internal/logging"
 	"github.com/tumbleweedlabs/outpost/internal/mail"
 	"github.com/tumbleweedlabs/outpost/internal/provideroauth"
+	"github.com/tumbleweedlabs/outpost/internal/pushcoord"
 	"github.com/tumbleweedlabs/outpost/internal/settings"
 	"github.com/tumbleweedlabs/outpost/internal/shares"
 	"github.com/tumbleweedlabs/outpost/internal/sse"
@@ -29,15 +27,13 @@ import (
 	"github.com/tumbleweedlabs/outpost/internal/webpush"
 )
 
-// startWebPush initializes the Web Push service, registers its jobs, and
-// ensures the Instance VAPID key exists. Must run before startMail so Mail's
-// OnNewMail callback captures webpushSvc.
+// startWebPush initializes the Web Push service, registers its delivery job,
+// and ensures the Instance VAPID key exists. Must run before startPushCoord.
 func (i *Instance) startWebPush(
 	ctx context.Context,
 	store *db.Store,
 	cryptoSvc *crypto.Service,
 	jobsMgr *jobs.Manager,
-	settingsSvc *settings.Service,
 ) (*webpush.Service, error) {
 	webpushSvc, err := webpush.NewService(webpush.Options{
 		Store:           store,
@@ -47,27 +43,6 @@ func (i *Instance) startWebPush(
 		Clock:           i.clock,
 		Logger:          logging.WithSubsystem(i.logger, "webpush"),
 		ProviderNetwork: i.opts.ProviderNetwork,
-		CalendarPreferences: func(prefCtx context.Context, wsID string) (webpush.CalendarReminderPreferences, error) {
-			prefs, perr := settingsSvc.Preferences(prefCtx, wsID)
-			if perr != nil {
-				return webpush.CalendarReminderPreferences{}, perr
-			}
-			return webpush.CalendarReminderPreferences{
-				DesktopNotifications: prefs.CalendarDesktopNotifications,
-				Timezone:             prefs.CalendarTimezone,
-			}, nil
-		},
-		TasksPreferences: func(prefCtx context.Context, wsID string) (webpush.TaskReminderPreferences, error) {
-			prefs, perr := settingsSvc.Preferences(prefCtx, wsID)
-			if perr != nil {
-				return webpush.TaskReminderPreferences{}, perr
-			}
-			return webpush.TaskReminderPreferences{
-				DesktopNotifications: prefs.TasksDesktopNotifications,
-				Timezone:             prefs.CalendarTimezone,
-				DateReminderTime:     prefs.TasksDateReminderTime,
-			}, nil
-		},
 	})
 	if err != nil {
 		return nil, fmt.Errorf("app: init web push service: %w", err)
@@ -81,8 +56,52 @@ func (i *Instance) startWebPush(
 	return webpushSvc, nil
 }
 
-// startMail constructs the Email service with new-mail Web Push notifications
-// wired to webpushSvc and settingsSvc.
+// startPushCoord initializes the unified push coordinator across pluggable
+// push transports (Web Push and future Mobile Push), registers the shared
+// Calendar and Task reminder pollers, and subscribes the debounced Workspace
+// dismissal observer to syncSvc. Must run before startMail.
+func (i *Instance) startPushCoord(
+	store *db.Store,
+	syncSvc *wsync.Service,
+	jobsMgr *jobs.Manager,
+	settingsSvc *settings.Service,
+	webpushSvc *webpush.Service,
+) (*pushcoord.Coordinator, error) {
+	coord, err := pushcoord.NewCoordinator(pushcoord.Options{
+		Store:  store,
+		Sync:   syncSvc,
+		Clock:  i.clock,
+		Logger: logging.WithSubsystem(i.logger, "pushcoord"),
+		Transports: []pushcoord.Transport{
+			pushcoord.NewWebPushTransport(webpushSvc),
+		},
+		Preferences: func(prefCtx context.Context, wsID string) (pushcoord.WorkspacePreferences, error) {
+			prefs, perr := settingsSvc.Preferences(prefCtx, wsID)
+			if perr != nil {
+				return pushcoord.WorkspacePreferences{}, perr
+			}
+			return pushcoord.WorkspacePreferences{
+				MailNotifications:         prefs.MailDesktopNotifications,
+				MailFollowUpNotifications: prefs.MailFollowUpDesktopNotifications,
+				CalendarNotifications:     prefs.CalendarDesktopNotifications,
+				TasksNotifications:        prefs.TasksDesktopNotifications,
+				Timezone:                  prefs.CalendarTimezone,
+				TasksDateReminderTime:     prefs.TasksDateReminderTime,
+			}, nil
+		},
+	})
+	if err != nil {
+		return nil, fmt.Errorf("app: init push coordinator: %w", err)
+	}
+	if err := coord.RegisterJobs(jobsMgr); err != nil {
+		coord.Close()
+		return nil, fmt.Errorf("app: register push coordinator jobs: %w", err)
+	}
+	return coord, nil
+}
+
+// startMail constructs the Email service with new-mail and follow-up push
+// triggers wired through the unified push coordinator.
 func (i *Instance) startMail(
 	store *db.Store,
 	cryptoSvc *crypto.Service,
@@ -93,7 +112,7 @@ func (i *Instance) startMail(
 	sharesSvc *shares.Service,
 	providerOAuthSvc *provideroauth.Service,
 	settingsSvc *settings.Service,
-	webpushSvc *webpush.Service,
+	pushCoord *pushcoord.Coordinator,
 	authSvc *auth.Service,
 ) (*mail.Service, error) {
 	mailSvc, err := mail.NewService(mail.Options{
@@ -118,81 +137,33 @@ func (i *Instance) startMail(
 			i.systemCounters.AddSyncErrors(errs)
 		},
 		OnNewMail: func(notifyCtx context.Context, arrivals []mail.NewMailArrival) {
-			if len(arrivals) == 0 || !webpushSvc.Enabled() {
+			if len(arrivals) == 0 || pushCoord == nil {
 				return
 			}
-			byWorkspace := make(map[string][]string, 1)
-			wsOrder := make([]string, 0, 1)
-			for _, a := range arrivals {
-				if a.WorkspaceID == "" || a.MessageID == "" {
-					continue
-				}
-				if _, seen := byWorkspace[a.WorkspaceID]; !seen {
-					wsOrder = append(wsOrder, a.WorkspaceID)
-				}
-				byWorkspace[a.WorkspaceID] = append(byWorkspace[a.WorkspaceID], a.MessageID)
-			}
-			for _, wsID := range wsOrder {
-				prefs, perr := settingsSvc.Preferences(notifyCtx, wsID)
-				if perr != nil {
-					i.logger.WarnContext(notifyCtx, "webpush: load preferences for new mail", "workspace_id", wsID, "error", perr)
-					continue
-				}
-				if !prefs.MailDesktopNotifications {
-					continue
-				}
-				if _, nerr := webpushSvc.NotifyNewMail(notifyCtx, wsID, byWorkspace[wsID]); nerr != nil {
-					i.logger.WarnContext(notifyCtx, "webpush: enqueue new mail notifications", "workspace_id", wsID, "count", len(byWorkspace[wsID]), "error", nerr)
+			out := make([]pushcoord.NewMailArrival, len(arrivals))
+			for idx, a := range arrivals {
+				out[idx] = pushcoord.NewMailArrival{
+					WorkspaceID: a.WorkspaceID,
+					AccountID:   a.AccountID,
+					FolderID:    a.FolderID,
+					MessageID:   a.MessageID,
 				}
 			}
+			pushCoord.OnNewMail(notifyCtx, out)
 		},
 		OnFollowUpDue: func(notifyCtx context.Context, ev mail.FollowUpDueEvent) {
-			if ev.WorkspaceID == "" || ev.FollowUpID == "" || !webpushSvc.Enabled() {
+			if pushCoord == nil {
 				return
 			}
-			prefs, perr := settingsSvc.Preferences(notifyCtx, ev.WorkspaceID)
-			if perr != nil {
-				i.logger.WarnContext(notifyCtx, "webpush: load preferences for follow-up reminder", "workspace_id", ev.WorkspaceID, "error", perr)
-				return
-			}
-			if !prefs.MailFollowUpDesktopNotifications {
-				return
-			}
-			enqueued, nerr := webpushSvc.NotifyMailFollowUp(notifyCtx, ev.WorkspaceID, ev.FollowUpID, ev.RemindAt)
-			if nerr != nil {
-				i.logger.WarnContext(notifyCtx, "webpush: enqueue follow-up notification", "workspace_id", ev.WorkspaceID, "follow_up_id", ev.FollowUpID, "error", nerr)
-				return
-			}
-			if enqueued > 0 {
-				nowStr := db.FormatTime(i.clock.Now().UTC())
-				wantRemindAt := ev.RemindAt
-				if parsed, terr := time.Parse(time.RFC3339Nano, ev.RemindAt); terr == nil {
-					wantRemindAt = db.FormatTime(parsed.UTC())
-				}
-				if serr := store.WriteTx(notifyCtx, func(txCtx context.Context, q *sqlcgen.Queries) error {
-					current, gerr := q.GetMailFollowUp(txCtx, sqlcgen.GetMailFollowUpParams{
-						WorkspaceID: ev.WorkspaceID,
-						ID:          ev.FollowUpID,
-					})
-					if errors.Is(gerr, sql.ErrNoRows) {
-						return nil
-					}
-					if gerr != nil {
-						return gerr
-					}
-					if current.Status != mail.FollowUpStatusDue || (wantRemindAt != "" && current.RemindAt != wantRemindAt) {
-						return nil
-					}
-					return q.SetMailFollowUpNotifiedAt(txCtx, sqlcgen.SetMailFollowUpNotifiedAtParams{
-						NotifiedAt:  nowStr,
-						UpdatedAt:   current.UpdatedAt,
-						WorkspaceID: ev.WorkspaceID,
-						ID:          ev.FollowUpID,
-					})
-				}); serr != nil {
-					i.logger.WarnContext(notifyCtx, "webpush: record follow-up notified_at", "workspace_id", ev.WorkspaceID, "follow_up_id", ev.FollowUpID, "error", serr)
-				}
-			}
+			pushCoord.OnFollowUpDue(notifyCtx, pushcoord.FollowUpDueEvent{
+				WorkspaceID:   ev.WorkspaceID,
+				UserID:        ev.UserID,
+				AccountID:     ev.AccountID,
+				FollowUpID:    ev.FollowUpID,
+				ThreadID:      ev.ThreadID,
+				SentMessageID: ev.SentMessageID,
+				RemindAt:      ev.RemindAt,
+			})
 		},
 	})
 	if err != nil {

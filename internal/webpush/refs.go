@@ -150,18 +150,35 @@ func AllocateNotificationRefTx(
 	workspaceID, userID string,
 	target NotificationTarget,
 ) (NotificationRef, error) {
+	ref, _, err := AllocateNotificationRefWithResolvedTx(ctx, q, now, workspaceID, userID, target)
+	return ref, err
+}
+
+// AllocateNotificationRefWithResolvedTx behaves identically to
+// AllocateNotificationRefTx and also returns any prior unresolved references
+// for (workspaceID, tag) that were discovered to be live-resolved and stamped
+// with resolved_at during collapse_id rotation, so callers (such as
+// internal/pushcoord) can dispatch cross-device dismissals inside the same
+// WriteTx.
+func AllocateNotificationRefWithResolvedTx(
+	ctx context.Context,
+	q *sqlcgen.Queries,
+	now time.Time,
+	workspaceID, userID string,
+	target NotificationTarget,
+) (NotificationRef, []NotificationRef, error) {
 	target.Occurrence = strings.TrimSpace(target.Occurrence)
 	if err := target.Validate(); err != nil {
-		return NotificationRef{}, err
+		return NotificationRef{}, nil, err
 	}
 	if workspaceID == "" {
-		return NotificationRef{}, errors.New("webpush: workspace_id is required")
+		return NotificationRef{}, nil, errors.New("webpush: workspace_id is required")
 	}
 	if userID == "" {
 		var err error
 		userID, err = q.GetWorkspaceUserIDForPush(ctx, workspaceID)
 		if err != nil {
-			return NotificationRef{}, fmt.Errorf("webpush: lookup workspace owner: %w", err)
+			return NotificationRef{}, nil, fmt.Errorf("webpush: lookup workspace owner: %w", err)
 		}
 	}
 
@@ -173,6 +190,7 @@ func AllocateNotificationRefTx(
 
 	collapseID := ""
 	collapseStartedAt := nowStr
+	var newlyResolved []NotificationRef
 
 	activeRow, err := q.GetActivePushRefByTag(ctx, sqlcgen.GetActivePushRefByTagParams{
 		WorkspaceID:  workspaceID,
@@ -181,22 +199,35 @@ func AllocateNotificationRefTx(
 	})
 	if err != nil {
 		if !errors.Is(err, sql.ErrNoRows) {
-			return NotificationRef{}, fmt.Errorf("webpush: lookup active collapse_id: %w", err)
+			return NotificationRef{}, nil, fmt.Errorf("webpush: lookup active collapse_id: %w", err)
 		}
 	} else if wire.IsValidCollapseID(activeRow.CollapseID) {
 		// Verify the prior active reference has not already resolved/been
 		// dismissed before reusing its collapse_id.
 		resolved, rerr := IsRefResolved(ctx, q, activeRow, todayUTC)
 		if rerr != nil {
-			return NotificationRef{}, fmt.Errorf("webpush: check active ref resolution: %w", rerr)
+			return NotificationRef{}, nil, fmt.Errorf("webpush: check active ref resolution: %w", rerr)
 		}
 		if resolved {
+			unresolvedRows, lerr := q.ListUnresolvedPushNotificationRefsByWorkspace(ctx, workspaceID)
+			if lerr != nil {
+				return NotificationRef{}, nil, fmt.Errorf("webpush: list unresolved refs before rotation: %w", lerr)
+			}
+			for _, urow := range unresolvedRows {
+				if urow.Tag != tag {
+					continue
+				}
+				converted := notificationRefFromRow(urow)
+				resolvedAt := nowUTC
+				converted.ResolvedAt = &resolvedAt
+				newlyResolved = append(newlyResolved, converted)
+			}
 			if _, merr := q.MarkPushNotificationRefsResolvedByTag(ctx, sqlcgen.MarkPushNotificationRefsResolvedByTagParams{
 				ResolvedAt:  sql.NullString{String: nowStr, Valid: true},
 				WorkspaceID: workspaceID,
 				Tag:         tag,
 			}); merr != nil {
-				return NotificationRef{}, fmt.Errorf("webpush: mark resolved tag before rotation: %w", merr)
+				return NotificationRef{}, nil, fmt.Errorf("webpush: mark resolved tag before rotation: %w", merr)
 			}
 		} else {
 			collapseID = activeRow.CollapseID
@@ -211,14 +242,14 @@ func AllocateNotificationRefTx(
 	if !wire.IsValidCollapseID(collapseID) {
 		collapseID, err = wire.NewCollapseID()
 		if err != nil {
-			return NotificationRef{}, fmt.Errorf("webpush: generate collapse_id: %w", err)
+			return NotificationRef{}, nil, fmt.Errorf("webpush: generate collapse_id: %w", err)
 		}
 		collapseStartedAt = nowStr
 	}
 
 	reference, err := wire.NewReference()
 	if err != nil {
-		return NotificationRef{}, fmt.Errorf("webpush: generate reference: %w", err)
+		return NotificationRef{}, nil, fmt.Errorf("webpush: generate reference: %w", err)
 	}
 
 	row, err := q.InsertPushNotificationRef(ctx, sqlcgen.InsertPushNotificationRefParams{
@@ -234,9 +265,9 @@ func AllocateNotificationRefTx(
 		CreatedAt:         nowStr,
 	})
 	if err != nil {
-		return NotificationRef{}, fmt.Errorf("webpush: insert push notification ref: %w", err)
+		return NotificationRef{}, nil, fmt.Errorf("webpush: insert push notification ref: %w", err)
 	}
-	return notificationRefFromRow(row), nil
+	return notificationRefFromRow(row), newlyResolved, nil
 }
 
 // AllocateNotificationRef allocates and persists a random push notification

@@ -717,6 +717,11 @@ func resolvePushTimezone(ctx context.Context, deps Dependencies, store *db.Store
 			}
 		}
 	}
+	if tz == "" && deps.PushCoord != nil {
+		if pc := deps.PushCoord(); pc != nil {
+			tz = pc.WorkspaceFallbackTimezone(ctx, p.WorkspaceID)
+		}
+	}
 	if tz == "" {
 		tz = "UTC"
 	}
