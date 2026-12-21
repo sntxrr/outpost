@@ -49,6 +49,8 @@ describe('Admin General Privacy & optional external calls', () => {
     ]);
 
     expect(html).toContain('data-testid="admin-general-privacy"');
+    expect(html).toContain('data-testid="admin-general-notifications"');
+    expect(html).toContain('data-testid="admin-mobile-push-section"');
     expect(html).toContain('data-testid="external-lookups-enabled-row"');
     expect(html).toContain('data-testid="external-lookups-switch"');
     expect(html).toContain('data-testid="disable-optional-external-calls-row"');
