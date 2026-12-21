@@ -759,12 +759,13 @@ export function createMobileSyncEngine(options: MobileSyncEngineOptions): Mobile
       emitSnapshot();
     });
     unsubscribeNetworkHint = reachability.subscribeNetworkHintOnline(() => {
-      if (
-        started &&
-        !permanentlyHalted &&
-        foregroundLifecycle.getState() === 'foreground' &&
-        (sseState === 'reconnecting' || sseState === 'idle')
-      ) {
+      // The hint only fires while the Instance is `offline` / `reconnecting`, so whatever
+      // is in flight was started on the dead network path: an event stream that went
+      // silent instead of erroring (still `connected`), or a catch-up request stuck on a
+      // stale socket (`catching_up` / `connecting`). Abandon it and probe again at once,
+      // whatever the current SSE state, so a second airplane-mode cycle recovers as fast
+      // as the first.
+      if (started && !permanentlyHalted && foregroundLifecycle.getState() === 'foreground') {
         resetBackoff();
         void runSyncCycle(beginNewGeneration());
       }

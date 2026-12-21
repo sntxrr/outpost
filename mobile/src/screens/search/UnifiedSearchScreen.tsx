@@ -16,8 +16,12 @@ import {
   Clock,
   CloudDownload,
   ContactRound,
+  File,
+  FileText,
+  Folder,
   FolderOpen,
   Mail,
+  NotebookPen,
   Paperclip,
   Repeat,
   Search,
@@ -36,7 +40,6 @@ import {
   ScrollView,
   StyleSheet,
   Text,
-  TextInput,
   View,
   type ViewStyle,
 } from 'react-native';
@@ -65,6 +68,7 @@ import {
   MODAL_SUPPORTED_ORIENTATIONS,
   PersonAvatar,
   shadowTokenToStyle,
+  SingleLineSearchInput,
   TwoPaneLayout,
 } from '@/surfaces';
 import {
@@ -85,10 +89,11 @@ import {
   type GroupSummary,
   type MailAccountResource,
 } from '../contacts';
+// Leaf module with type-only imports, so it adds no import cycle to Unified Search.
+import { formatDriveSize } from '../drive/drive-logic';
 import {
   buildSenderPhotoBatchKey,
   EmailThreadView,
-  EMPTY_SENDER_PHOTOS,
   formatEmailTimestamp,
   getSenderPhotoEntry,
   lookupSenderPhotosForTargets,
@@ -96,6 +101,28 @@ import {
   senderPhotoEmailKey,
   type SenderPhotoTarget,
 } from '../email';
+import {
+  buildDriveResultLink,
+  buildNoteResultLink,
+  collectNoteTagChips,
+  DRIVE_TYPE_FILTER_OPTIONS,
+  EMPTY_DRIVE_FILTERS,
+  EMPTY_NOTES_FILTERS,
+  filterOfflineDriveResults,
+  normalizeOfflineDriveHit,
+  normalizeOfflineNoteHit,
+  normalizeOnlineDriveHit,
+  normalizeOnlineNoteHit,
+  NOTES_SORT_OPTIONS,
+  buildOnlineDriveQuery,
+  searchDriveOnline,
+  searchNotesOnline,
+  sortNoteResults,
+  type DriveFilterState,
+  type NotesFilterState,
+  type UnifiedDriveResultItem,
+  type UnifiedNoteResultItem,
+} from './notes-drive-search';
 import {
   ALL_SCOPE_PREVIEW_LIMIT,
   buildCalendarEventOverlayTarget,
@@ -198,9 +225,43 @@ const EMPTY_MAIL_HITS: readonly UnifiedMailResultItem[] = [];
 const EMPTY_CONTACT_HITS: readonly UnifiedContactResultItem[] = [];
 const EMPTY_CALENDAR_HITS: readonly UnifiedCalendarResultItem[] = [];
 const EMPTY_TASK_HITS: readonly UnifiedTaskResultItem[] = [];
+const EMPTY_NOTE_HITS: readonly UnifiedNoteResultItem[] = [];
+const EMPTY_DRIVE_HITS: readonly UnifiedDriveResultItem[] = [];
+/** Offline Drive type chips filter after FTS5, so fetch a wider window before trimming. */
+const OFFLINE_DRIVE_TYPE_OVERFETCH = 4;
 const EMPTY_RECENT_SEARCHES: readonly RecentSearchRecord[] = [];
 const EMPTY_RECENT_OPENED: readonly RecentOpenedItemRecord[] = [];
-const EMPTY_PHOTO_RECORD: SearchSenderPhotosRecord = EMPTY_SENDER_PHOTOS;
+// Defined locally (not re-exported from `../email`) so loading this module never reads a
+// binding from the Email barrel while the `email` <-> `search` <-> `tags` <-> `tasks` import
+// cycle is still mid-evaluation.
+const EMPTY_PHOTO_RECORD: SearchSenderPhotosRecord = Object.freeze({});
+
+interface ExtraPageState<T> {
+  readonly key: string;
+  readonly items: readonly T[];
+  readonly cursor: string | null;
+  readonly hasMore: boolean;
+}
+
+function mergeExtraPages<T>(
+  base: readonly T[],
+  extra: readonly T[] | undefined,
+  keyOf: (item: T) => string,
+): readonly T[] {
+  if (!extra || extra.length === 0) {
+    return base;
+  }
+  const seen = new Set(base.map(keyOf));
+  const merged = [...base];
+  for (const item of extra) {
+    const k = keyOf(item);
+    if (!seen.has(k)) {
+      seen.add(k);
+      merged.push(item);
+    }
+  }
+  return merged;
+}
 
 type SelectedSearchItem =
   | {
@@ -292,15 +353,6 @@ function HighlightedLabel({
         ),
       )}
     </Text>
-  );
-}
-
-function isShippedRecentPillar(pillar: RecentOpenedItemRecord['pillar']): boolean {
-  return (
-    pillar === 'mail' ||
-    pillar === 'contacts' ||
-    pillar === 'calendar' ||
-    pillar === 'tasks'
   );
 }
 
@@ -482,6 +534,8 @@ export function UnifiedSearchScreen({
   const [calendarFilters, setCalendarFilters] =
     useState<CalendarFilterState>(EMPTY_CALENDAR_FILTERS);
   const [tasksFilters, setTasksFilters] = useState<TasksFilterState>(EMPTY_TASKS_FILTERS);
+  const [notesFilters, setNotesFilters] = useState<NotesFilterState>(EMPTY_NOTES_FILTERS);
+  const [driveFilters, setDriveFilters] = useState<DriveFilterState>(EMPTY_DRIVE_FILTERS);
 
   const [pickerModal, setPickerModal] = useState<'book' | 'group' | 'calendar' | null>(null);
   const [customDatePickerTarget, setCustomDatePickerTarget] = useState<'start' | 'end' | null>(
@@ -541,6 +595,22 @@ export function UnifiedSearchScreen({
     readonly message: string;
   } | null>(null);
 
+  const [extraNotesState, setExtraNotesState] =
+    useState<ExtraPageState<UnifiedNoteResultItem> | null>(null);
+  const [loadingMoreNotes, setLoadingMoreNotes] = useState(false);
+  const [loadMoreNotesError, setLoadMoreNotesError] = useState<{
+    readonly key: string;
+    readonly message: string;
+  } | null>(null);
+
+  const [extraDriveState, setExtraDriveState] =
+    useState<ExtraPageState<UnifiedDriveResultItem> | null>(null);
+  const [loadingMoreDrive, setLoadingMoreDrive] = useState(false);
+  const [loadMoreDriveError, setLoadMoreDriveError] = useState<{
+    readonly key: string;
+    readonly message: string;
+  } | null>(null);
+
   // Remote IMAP search feedback keyed to the query it ran for
   const [remoteSearchOutcome, setRemoteSearchOutcome] = useState<{
     readonly queryKey: string;
@@ -590,6 +660,7 @@ export function UnifiedSearchScreen({
     calendarFilters,
     tasksFilters,
     todayYmd,
+    { notes: notesFilters, drive: driveFilters },
   );
 
   // Fetch metadata for account color bars, Contacts Address Book/Group pickers, Calendar picker, and Task Stages.
@@ -746,11 +817,10 @@ export function UnifiedSearchScreen({
         listRecentSearches(cacheStore, MAX_RECENT_SEARCHES),
         listRecentOpenedItems(cacheStore, { limit: MAX_RECENT_OPENED_ITEMS }),
       ]);
-      return {
-        searches,
-        opened: items.filter((item) => isShippedRecentPillar(item.pillar)),
-      };
+      return { searches, opened: items };
     },
+    // Local SQLite read: never paused by `onlineManager` going offline.
+    networkMode: 'always',
   });
 
   const recentSearches = recentActivityQuery.data?.searches ?? EMPTY_RECENT_SEARCHES;
@@ -801,6 +871,13 @@ export function UnifiedSearchScreen({
   const contactsResetKey = `${scope}|${effectiveContactsQuery}|${contactsFilters.addressBookId ?? ''}|${contactsFilters.groupId ?? ''}|${isOffline ? 'off' : 'on'}`;
   const calendarResetKey = `${scope}|${effectiveCalendarQuery}|${calendarFilters.calendarId ?? ''}|${resolvedCalendarRange.range?.start ?? ''}|${resolvedCalendarRange.range?.end ?? ''}|${isOffline ? 'off' : 'on'}`;
   const tasksResetKey = `${scope}|${effectiveTasksQuery}|${isOffline ? 'off' : 'on'}`;
+  const effectiveNotesQuery = settledQuery.trim();
+  const effectiveDriveQuery = buildOnlineDriveQuery(
+    settledQuery,
+    scope === 'drive' ? driveFilters : EMPTY_DRIVE_FILTERS,
+  );
+  const notesResetKey = `${scope}|${effectiveNotesQuery}|${notesFilters.tag ?? ''}|${notesFilters.sort}|${isOffline ? 'off' : 'on'}`;
+  const driveResetKey = `${scope}|${effectiveDriveQuery}|${driveFilters.type ?? ''}|${isOffline ? 'off' : 'on'}`;
 
   // Online parallel search across enabled App endpoints via Promise.allSettled.
   const onlineUnifiedEnabled = !isOffline && Boolean(apiClient) && isQueryActive;
@@ -830,6 +907,10 @@ export function UnifiedSearchScreen({
       tasksFilters.recurring,
       tasksFilters.archive,
       tasksFilters.trash,
+      notesFilters.tag,
+      notesFilters.sort,
+      driveFilters.type,
+      driveFilters.starred,
     ] as const,
     enabled: onlineUnifiedEnabled,
     queryFn: async ({ signal }) => {
@@ -844,6 +925,8 @@ export function UnifiedSearchScreen({
           contactsFilters,
           calendarFilters,
           tasksFilters,
+          notesFilters,
+          driveFilters,
         },
         signal,
       );
@@ -857,7 +940,7 @@ export function UnifiedSearchScreen({
     },
   });
 
-  // Offline FTS5 search against cache.db v3 (supporting chip-only filter searches!).
+  // Offline FTS5 search against cache.db v4 (supporting chip-only filter searches!).
   const offlineSearchQuery = useQuery({
     queryKey: [
       'unified-search',
@@ -885,8 +968,16 @@ export function UnifiedSearchScreen({
       tasksFilters.recurring,
       tasksFilters.archive,
       tasksFilters.trash,
+      notesFilters.tag,
+      notesFilters.sort,
+      driveFilters.type,
+      driveFilters.starred,
     ] as const,
     enabled: isOffline && Boolean(cacheStore) && isQueryActive,
+    // This reads the on-device cache.db. The runtime flips TanStack's `onlineManager`
+    // offline whenever the Instance is unreachable, and the default `networkMode: 'online'`
+    // would then pause this query forever, so offline search would never run.
+    networkMode: 'always',
     queryFn: async () => {
       if (!cacheStore) {
         return {
@@ -894,6 +985,8 @@ export function UnifiedSearchScreen({
           contacts: EMPTY_CONTACT_HITS,
           calendar: EMPTY_CALENDAR_HITS,
           tasks: EMPTY_TASK_HITS,
+          notes: EMPTY_NOTE_HITS,
+          drive: EMPTY_DRIVE_HITS,
         };
       }
       const limit = scope === 'all' ? ALL_SCOPE_PREVIEW_LIMIT : FULL_SCOPE_PAGE_LIMIT;
@@ -915,15 +1008,12 @@ export function UnifiedSearchScreen({
 
       // When in `all` scope, mail/tasks/calendar/contacts each use their own parsed query text
       // cleanly; we dispatch through `searchOfflineUnified` per scope or unified when text matches.
-      const unifiedScope =
-        rawOfflineScope === 'mail' ||
-        rawOfflineScope === 'contacts' ||
-        rawOfflineScope === 'calendar' ||
-        rawOfflineScope === 'tasks'
-          ? rawOfflineScope
-          : 'all';
+      const unifiedScope = rawOfflineScope;
+      const offlineNotesFilters = scope === 'notes' ? notesFilters : EMPTY_NOTES_FILTERS;
+      const offlineDriveFilters = scope === 'drive' ? driveFilters : EMPTY_DRIVE_FILTERS;
+      const driveTypeFilter = offlineDriveFilters.type;
 
-      const [mailRes, contactsRes, calendarRes, tasksRes] = await Promise.all([
+      const [mailRes, contactsRes, calendarRes, tasksRes, notesRes, driveRes] = await Promise.all([
         unifiedScope === 'all' || unifiedScope === 'mail'
           ? searchOfflineUnified(cacheStore, rawMailQuery, {
               scope: 'mail',
@@ -985,6 +1075,28 @@ export function UnifiedSearchScreen({
               },
             }).then((r) => r.tasks)
           : Promise.resolve([]),
+        unifiedScope === 'all' || unifiedScope === 'notes'
+          ? searchOfflineUnified(cacheStore, settledQuery.trim(), {
+              scope: 'notes',
+              notesLimit: limit,
+              notes: offlineNotesFilters.tag ? { tag: offlineNotesFilters.tag } : undefined,
+            }).then((r) => r.notes)
+          : Promise.resolve([]),
+        unifiedScope === 'all' || unifiedScope === 'drive'
+          ? searchOfflineUnified(cacheStore, settledQuery.trim(), {
+              scope: 'drive',
+              // Folders have their own `kind`; other file types are matched after FTS5.
+              driveLimit:
+                driveTypeFilter && driveTypeFilter !== 'folder'
+                  ? limit * OFFLINE_DRIVE_TYPE_OVERFETCH
+                  : limit,
+              drive: {
+                ...(offlineDriveFilters.starred ? { starredOnly: true } : {}),
+                ...(driveTypeFilter === 'folder' ? { kind: 'folder' as const } : {}),
+                ...(driveTypeFilter && driveTypeFilter !== 'folder' ? { kind: 'file' as const } : {}),
+              },
+            }).then((r) => r.drive)
+          : Promise.resolve([]),
       ]);
 
       const filteredMail = mailParsed.fromFilter
@@ -1017,6 +1129,11 @@ export function UnifiedSearchScreen({
           normalizeOfflineCalendarHit(hit, calendarNameById),
         ),
         tasks: filteredTasks.map(normalizeOfflineTaskHit),
+        notes: sortNoteResults(notesRes.map(normalizeOfflineNoteHit), offlineNotesFilters.sort),
+        drive: filterOfflineDriveResults(
+          driveRes.map(normalizeOfflineDriveHit),
+          offlineDriveFilters,
+        ).slice(0, limit),
       };
     },
   });
@@ -1025,7 +1142,13 @@ export function UnifiedSearchScreen({
   const offlineContactHits = offlineSearchQuery.data?.contacts ?? EMPTY_CONTACT_HITS;
   const offlineCalendarHits = offlineSearchQuery.data?.calendar ?? EMPTY_CALENDAR_HITS;
   const offlineTaskHits = offlineSearchQuery.data?.tasks ?? EMPTY_TASK_HITS;
+  const offlineNoteHits = offlineSearchQuery.data?.notes ?? EMPTY_NOTE_HITS;
+  const offlineDriveHits = offlineSearchQuery.data?.drive ?? EMPTY_DRIVE_HITS;
   const offlineLoading = isOffline && offlineSearchQuery.isLoading;
+  const offlineSearchError =
+    isOffline && isQueryActive && offlineSearchQuery.isError
+      ? 'Could not search this device. Try again.'
+      : null;
 
   // Remote IMAP search ("Search older mail on server").
   const remoteSearchMutation = useMutation({
@@ -1169,6 +1292,43 @@ export function UnifiedSearchScreen({
     return merged;
   }, [activeExtraTasks, isOffline, offlineTaskHits, onlineUnifiedQuery.data?.tasks.items]);
 
+  const activeExtraNotes =
+    extraNotesState && extraNotesState.key === notesResetKey ? extraNotesState : null;
+  const activeExtraDrive =
+    extraDriveState && extraDriveState.key === driveResetKey ? extraDriveState : null;
+
+  const onlineNoteHits = onlineUnifiedQuery.data?.notes.items;
+  const onlineDriveHits = onlineUnifiedQuery.data?.drive.items;
+
+  const noteItems = useMemo<readonly UnifiedNoteResultItem[]>(
+    () =>
+      isOffline
+        ? offlineNoteHits
+        : mergeExtraPages(
+            onlineNoteHits ?? EMPTY_NOTE_HITS,
+            activeExtraNotes?.items,
+            (n) => n.noteId,
+          ),
+    [activeExtraNotes, isOffline, offlineNoteHits, onlineNoteHits],
+  );
+
+  const driveItems = useMemo<readonly UnifiedDriveResultItem[]>(
+    () =>
+      isOffline
+        ? offlineDriveHits
+        : mergeExtraPages(
+            onlineDriveHits ?? EMPTY_DRIVE_HITS,
+            activeExtraDrive?.items,
+            (d) => d.itemId,
+          ),
+    [activeExtraDrive, isOffline, offlineDriveHits, onlineDriveHits],
+  );
+
+  const noteTagChips = useMemo(
+    () => collectNoteTagChips(noteItems, notesFilters.tag),
+    [noteItems, notesFilters.tag],
+  );
+
   const onlineErrors = onlineUnifiedQuery.data?.errors;
 
   // Batch-resolve Contact photos & verified BIMI logos for visible Email & Contacts search rows
@@ -1253,6 +1413,28 @@ export function UnifiedSearchScreen({
     Boolean(
       (activeExtraTasks ? activeExtraTasks.hasMore : onlineUnifiedQuery.data?.tasks.hasMore) &&
         tasksNextCursor,
+    );
+
+  const notesNextCursor = activeExtraNotes
+    ? activeExtraNotes.cursor
+    : (onlineUnifiedQuery.data?.notes.nextCursor ?? null);
+  const notesHasMore =
+    !isOffline &&
+    scope === 'notes' &&
+    Boolean(
+      (activeExtraNotes ? activeExtraNotes.hasMore : onlineUnifiedQuery.data?.notes.hasMore) &&
+        notesNextCursor,
+    );
+
+  const driveNextCursor = activeExtraDrive
+    ? activeExtraDrive.cursor
+    : (onlineUnifiedQuery.data?.drive.nextCursor ?? null);
+  const driveHasMore =
+    !isOffline &&
+    scope === 'drive' &&
+    Boolean(
+      (activeExtraDrive ? activeExtraDrive.hasMore : onlineUnifiedQuery.data?.drive.hasMore) &&
+        driveNextCursor,
     );
 
   const calendarIncomplete =
@@ -1454,6 +1636,90 @@ export function UnifiedSearchScreen({
     tasksNextCursor,
     tasksResetKey,
     timezone,
+  ]);
+
+  const handleLoadMoreNotes = useCallback(async () => {
+    if (!apiClient || !notesNextCursor || loadingMoreNotes) {
+      return;
+    }
+    const currentKey = notesResetKey;
+    setLoadingMoreNotes(true);
+    setLoadMoreNotesError(null);
+    try {
+      const page = await searchNotesOnline(apiClient, {
+        q: effectiveNotesQuery,
+        tag: notesFilters.tag,
+        sort: notesFilters.sort,
+        limit: FULL_SCOPE_PAGE_LIMIT,
+        cursor: notesNextCursor,
+      });
+      const nextItems = (page.items ?? []).map(normalizeOnlineNoteHit);
+      setExtraNotesState((prev) => ({
+        key: currentKey,
+        items: prev && prev.key === currentKey ? [...prev.items, ...nextItems] : nextItems,
+        cursor: page.next_cursor ?? null,
+        hasMore: Boolean(page.has_more && page.next_cursor),
+      }));
+    } catch (err) {
+      setLoadMoreNotesError({
+        key: currentKey,
+        message:
+          err instanceof Error && err.message.trim()
+            ? err.message.trim()
+            : 'Could not load more Notes results. Try again.',
+      });
+    } finally {
+      setLoadingMoreNotes(false);
+    }
+  }, [
+    apiClient,
+    effectiveNotesQuery,
+    loadingMoreNotes,
+    notesFilters.sort,
+    notesFilters.tag,
+    notesNextCursor,
+    notesResetKey,
+  ]);
+
+  const handleLoadMoreDrive = useCallback(async () => {
+    if (!apiClient || !driveNextCursor || loadingMoreDrive) {
+      return;
+    }
+    const currentKey = driveResetKey;
+    setLoadingMoreDrive(true);
+    setLoadMoreDriveError(null);
+    try {
+      const page = await searchDriveOnline(apiClient, {
+        q: effectiveDriveQuery,
+        type: driveFilters.type,
+        limit: FULL_SCOPE_PAGE_LIMIT,
+        cursor: driveNextCursor,
+      });
+      const nextItems = (page.items ?? []).map(normalizeOnlineDriveHit);
+      setExtraDriveState((prev) => ({
+        key: currentKey,
+        items: prev && prev.key === currentKey ? [...prev.items, ...nextItems] : nextItems,
+        cursor: page.next_cursor ?? null,
+        hasMore: Boolean(page.has_more && page.next_cursor),
+      }));
+    } catch (err) {
+      setLoadMoreDriveError({
+        key: currentKey,
+        message:
+          err instanceof Error && err.message.trim()
+            ? err.message.trim()
+            : 'Could not load more Drive results. Try again.',
+      });
+    } finally {
+      setLoadingMoreDrive(false);
+    }
+  }, [
+    apiClient,
+    driveFilters.type,
+    driveNextCursor,
+    driveResetKey,
+    effectiveDriveQuery,
+    loadingMoreDrive,
   ]);
 
   const recordSearchIfNeeded = useCallback(
@@ -1715,6 +1981,75 @@ export function UnifiedSearchScreen({
     [cacheStore, layout.paneCount, onClose, query, refreshRecentActivity, scope],
   );
 
+  // Notes and Drive items open through the in-app link router: the #1125 overlay stack
+  // sits above Unified Search (full screen on phones, a centered sheet with "Open in
+  // Notes" / "Open in Drive" on tablets). Phones close search like Calendar and Tasks
+  // do; tablets keep it open underneath so the results are still there afterwards.
+  const openWorkspaceLink = useCallback(
+    (link: string, label: string) => {
+      openInAppLink(link, { label });
+      if (layout.paneCount === 1) {
+        onClose();
+      }
+    },
+    [layout.paneCount, onClose],
+  );
+
+  const recordOpenedFromSearch = useCallback(
+    (entry: Parameters<typeof recordRecentOpenedItem>[1]) => {
+      if (!cacheStore) {
+        return;
+      }
+      void (async () => {
+        try {
+          if (query.trim()) {
+            await recordRecentSearch(cacheStore, {
+              query,
+              scope: toRecentSearchScope(scope),
+            });
+          }
+          await recordRecentOpenedItem(cacheStore, entry);
+          await refreshRecentActivity();
+        } catch {
+          // Non-fatal.
+        }
+      })();
+    },
+    [cacheStore, query, refreshRecentActivity, scope],
+  );
+
+  const handleOpenNoteResult = useCallback(
+    (item: UnifiedNoteResultItem) => {
+      const link = buildNoteResultLink(item);
+      recordOpenedFromSearch({
+        pillar: 'notes',
+        itemId: item.noteId,
+        title: item.title,
+        subtitle: item.path,
+        route: link,
+        metadata: { tags: [...item.tags] },
+      });
+      openWorkspaceLink(link, item.title);
+    },
+    [openWorkspaceLink, recordOpenedFromSearch],
+  );
+
+  const handleOpenDriveResult = useCallback(
+    (item: UnifiedDriveResultItem) => {
+      const link = buildDriveResultLink(item);
+      recordOpenedFromSearch({
+        pillar: 'drive',
+        itemId: item.itemId,
+        title: item.name,
+        subtitle: item.path,
+        route: link,
+        metadata: { kind: item.kind, parentId: item.parentId ?? '' },
+      });
+      openWorkspaceLink(link, item.name);
+    },
+    [openWorkspaceLink, recordOpenedFromSearch],
+  );
+
   const handleOpenRecentItem = useCallback(
     (item: RecentOpenedItemRecord) => {
       if (item.pillar === 'mail') {
@@ -1823,6 +2158,19 @@ export function UnifiedSearchScreen({
           setSelectedItem({ kind: 'task', item: taskItem });
           setIsDetailOpen(true);
         }
+      } else if (item.pillar === 'notes') {
+        openWorkspaceLink(item.route || buildNoteResultLink({ noteId: item.itemId }), item.title);
+      } else if (item.pillar === 'drive') {
+        const kind = metadataString(item.metadata, 'kind') === 'folder' ? 'folder' : 'file';
+        openWorkspaceLink(
+          item.route ||
+            buildDriveResultLink({
+              itemId: item.itemId,
+              kind,
+              parentId: metadataString(item.metadata, 'parentId') || null,
+            }),
+          item.title,
+        );
       }
 
       if (cacheStore) {
@@ -1838,7 +2186,15 @@ export function UnifiedSearchScreen({
           .catch(() => undefined);
       }
     },
-    [cacheStore, isOffline, layout.paneCount, onClose, refreshRecentActivity, timezone],
+    [
+      cacheStore,
+      isOffline,
+      layout.paneCount,
+      onClose,
+      openWorkspaceLink,
+      refreshRecentActivity,
+      timezone,
+    ],
   );
 
   const handleTapRecentSearch = useCallback((record: RecentSearchRecord) => {
@@ -2292,6 +2648,201 @@ export function UnifiedSearchScreen({
     );
   };
 
+  const renderNoteRow = (item: UnifiedNoteResultItem) => {
+    const folderPath = item.path.split('/').slice(0, -1).join('/');
+    return (
+      <Pressable
+        key={`note-${item.noteId}`}
+        testID={`unified-search-note-hit-${item.noteId}`}
+        onPress={() => handleOpenNoteResult(item)}
+        accessibilityRole="button"
+        accessibilityLabel={`${item.title}, Note`}
+        style={({ pressed }) => [styles.resultRow, getRowContainerStyle(false, pressed)]}
+      >
+        <View
+          style={[
+            styles.itemBadgeIcon,
+            {
+              backgroundColor: colors.bgSubtle,
+              borderColor: colors.borderHairline,
+              borderRadius: isTabletFlat ? radii.xs : radii.sm,
+            },
+          ]}
+        >
+          <NotebookPen size={16} color={colors.textSecondary} strokeWidth={1.85} />
+        </View>
+        <View style={styles.resultRowBody}>
+          <HighlightedLabel
+            highlighted={item.titleHighlight}
+            fallback={item.title}
+            numberOfLines={1}
+            style={[typography.bodyMedium, { color: colors.textPrimary }]}
+          />
+          {item.snippet?.text ? (
+            <HighlightedLabel
+              highlighted={item.snippet}
+              fallback=""
+              numberOfLines={2}
+              style={[typography.caption, { color: colors.textSecondary }]}
+            />
+          ) : item.snippetText ? (
+            <Text numberOfLines={2} style={[typography.caption, { color: colors.textSecondary }]}>
+              {item.snippetText}
+            </Text>
+          ) : null}
+          {folderPath || item.tags.length > 0 ? (
+            <Text numberOfLines={1} style={[typography.caption, { color: colors.textMuted }]}>
+              {[folderPath, item.tags.map((t) => `#${t}`).join('  ')].filter(Boolean).join(' · ')}
+            </Text>
+          ) : null}
+        </View>
+      </Pressable>
+    );
+  };
+
+  const renderDriveRow = (item: UnifiedDriveResultItem) => {
+    const Icon =
+      item.kind === 'folder'
+        ? Folder
+        : item.mediaCategory === 'document' ||
+            item.mediaCategory === 'pdf' ||
+            item.mediaCategory === 'markdown' ||
+            item.mediaCategory === 'text'
+          ? FileText
+          : File;
+    const parentPath = item.path.split('/').slice(0, -1).join('/');
+    const metaParts = [
+      parentPath || 'Drive',
+      item.kind === 'file' ? formatDriveSize(item.sizeBytes) : null,
+    ].filter(Boolean);
+    return (
+      <Pressable
+        key={`drive-${item.itemId}`}
+        testID={`unified-search-drive-hit-${item.itemId}`}
+        onPress={() => handleOpenDriveResult(item)}
+        accessibilityRole="button"
+        accessibilityLabel={`${item.name}, ${item.kind === 'folder' ? 'folder' : 'file'}`}
+        style={({ pressed }) => [styles.resultRow, getRowContainerStyle(false, pressed)]}
+      >
+        <View
+          style={[
+            styles.itemBadgeIcon,
+            {
+              backgroundColor: colors.bgSubtle,
+              borderColor: colors.borderHairline,
+              borderRadius: isTabletFlat ? radii.xs : radii.sm,
+            },
+          ]}
+        >
+          <Icon size={16} color={colors.textSecondary} strokeWidth={1.85} />
+        </View>
+        <View style={styles.resultRowBody}>
+          <View style={styles.resultTopLine}>
+            <HighlightedLabel
+              highlighted={item.nameHighlight}
+              fallback={item.name}
+              numberOfLines={1}
+              style={[typography.bodyMedium, { flex: 1, color: colors.textPrimary }]}
+            />
+            {item.starred ? (
+              <Star
+                testID={`unified-search-drive-starred-${item.itemId}`}
+                size={13}
+                color={colors.accent}
+                fill={colors.accent}
+              />
+            ) : null}
+          </View>
+          <Text numberOfLines={1} style={[typography.caption, { color: colors.textSecondary }]}>
+            {metaParts.join(' · ')}
+          </Text>
+          {item.snippet?.text ? (
+            <HighlightedLabel
+              highlighted={item.snippet}
+              fallback=""
+              numberOfLines={1}
+              style={[typography.caption, { color: colors.textMuted }]}
+            />
+          ) : null}
+        </View>
+      </Pressable>
+    );
+  };
+
+  const renderGroupHeader = (input: {
+    readonly id: 'notes' | 'drive';
+    readonly label: string;
+    readonly icon: React.ReactNode;
+    readonly showSeeAll: boolean;
+  }) => (
+    <View style={styles.groupHeaderRow}>
+      <View style={styles.groupHeaderTitle}>
+        {input.icon}
+        <Text style={[typography.caption, { color: colors.textMuted, fontWeight: '600' }]}>
+          {input.label}
+        </Text>
+      </View>
+      {input.showSeeAll ? (
+        <Pressable
+          testID={`unified-search-see-all-${input.id}`}
+          onPress={() => setScope(input.id)}
+          accessibilityRole="button"
+          accessibilityLabel={`See all in ${input.label}`}
+          style={({ pressed }) => [
+            styles.seeAllButton,
+            { borderRadius: radii.sm },
+            pressed && { backgroundColor: colors.bgHover },
+          ]}
+        >
+          <Text style={[typography.caption, { color: colors.accentText, fontWeight: '600' }]}>
+            {`See all in ${input.label}`}
+          </Text>
+          <ChevronRight size={14} color={colors.accentText} />
+        </Pressable>
+      ) : null}
+    </View>
+  );
+
+  const renderLoadMore = (input: {
+    readonly id: 'notes' | 'drive';
+    readonly label: string;
+    readonly hasMore: boolean;
+    readonly loading: boolean;
+    readonly error: string | null;
+    readonly onPress: () => void;
+  }) => (
+    <>
+      {input.hasMore ? (
+        <Pressable
+          testID={`unified-search-load-more-${input.id}`}
+          onPress={input.onPress}
+          disabled={input.loading}
+          accessibilityRole="button"
+          accessibilityLabel={`Load more ${input.label} results`}
+          style={({ pressed }) => [
+            styles.loadMoreButton,
+            {
+              borderBottomColor: colors.borderHairline,
+              backgroundColor: pressed ? colors.bgHover : 'transparent',
+            },
+          ]}
+        >
+          <Text style={[typography.caption, { color: colors.accentText, fontWeight: '600' }]}>
+            {input.loading ? 'Loading more…' : 'Load more'}
+          </Text>
+        </Pressable>
+      ) : null}
+      {input.error ? (
+        <Text
+          testID={`unified-search-load-more-error-${input.id}`}
+          style={[typography.caption, styles.loadMoreErrorText, { color: colors.statusErr }]}
+        >
+          {input.error}
+        </Text>
+      ) : null}
+    </>
+  );
+
   const renderPreQueryContent = () => {
     const hasRecent = recentSearches.length > 0 || recentOpened.length > 0;
     return (
@@ -2399,6 +2950,10 @@ export function UnifiedSearchScreen({
                   <ContactRound size={15} color={colors.textSecondary} strokeWidth={1.85} />
                 ) : item.pillar === 'calendar' ? (
                   <CalendarDays size={15} color={colors.textSecondary} strokeWidth={1.85} />
+                ) : item.pillar === 'notes' ? (
+                  <NotebookPen size={15} color={colors.textSecondary} strokeWidth={1.85} />
+                ) : item.pillar === 'drive' ? (
+                  <FolderOpen size={15} color={colors.textSecondary} strokeWidth={1.85} />
                 ) : (
                   <SquareCheckBig size={15} color={colors.textSecondary} strokeWidth={1.85} />
                 )}
@@ -2427,7 +2982,7 @@ export function UnifiedSearchScreen({
           <View testID="unified-search-empty-pre-query" style={styles.centeredEmpty}>
             <Search size={24} color={colors.textMuted} strokeWidth={1.6} />
             <Text style={[typography.body, { color: colors.textSecondary, textAlign: 'center' }]}>
-              Search Email, Contacts, Calendar, and Tasks
+              Search Email, Contacts, Calendar, Tasks, Notes, and Drive
             </Text>
             <Text style={[typography.caption, { color: colors.textMuted, textAlign: 'center' }]}>
               Try keywords, #tags, T- task numbers, or filters like from:, due:today, or is:unread.
@@ -2515,7 +3070,7 @@ export function UnifiedSearchScreen({
   };
 
   const renderSectionError = (
-    sectionKey: 'email' | 'contacts' | 'calendar' | 'tasks',
+    sectionKey: 'email' | 'contacts' | 'calendar' | 'tasks' | 'notes' | 'drive',
     message?: string,
   ) => {
     if (!message || isOffline) {
@@ -2545,6 +3100,8 @@ export function UnifiedSearchScreen({
     const showContactsGroup = scope === 'all' || scope === 'contacts';
     const showCalendarGroup = scope === 'all' || scope === 'calendar';
     const showTasksGroup = scope === 'all' || scope === 'tasks';
+    const showNotesGroup = scope === 'all' || scope === 'notes';
+    const showDriveGroup = scope === 'all' || scope === 'drive';
 
     const visibleMail =
       scope === 'all' ? mailItems.slice(0, ALL_SCOPE_PREVIEW_LIMIT) : mailItems;
@@ -2554,19 +3111,28 @@ export function UnifiedSearchScreen({
       scope === 'all' ? calendarItems.slice(0, ALL_SCOPE_PREVIEW_LIMIT) : calendarItems;
     const visibleTasks =
       scope === 'all' ? taskItems.slice(0, ALL_SCOPE_PREVIEW_LIMIT) : taskItems;
+    const visibleNotes =
+      scope === 'all' ? noteItems.slice(0, ALL_SCOPE_PREVIEW_LIMIT) : noteItems;
+    const visibleDrive =
+      scope === 'all' ? driveItems.slice(0, ALL_SCOPE_PREVIEW_LIMIT) : driveItems;
 
     const totalShown =
       (showMailGroup ? visibleMail.length : 0) +
       (showContactsGroup ? visibleContacts.length : 0) +
       (showCalendarGroup ? visibleCalendar.length : 0) +
-      (showTasksGroup ? visibleTasks.length : 0);
+      (showTasksGroup ? visibleTasks.length : 0) +
+      (showNotesGroup ? visibleNotes.length : 0) +
+      (showDriveGroup ? visibleDrive.length : 0);
 
     const hasAnyError = Boolean(
-      !isOffline &&
-        ((showMailGroup && onlineErrors?.email) ||
-          (showContactsGroup && onlineErrors?.contacts) ||
-          (showCalendarGroup && onlineErrors?.calendar) ||
-          (showTasksGroup && onlineErrors?.tasks)),
+      (isOffline && offlineSearchError) ||
+        (!isOffline &&
+          ((showMailGroup && onlineErrors?.email) ||
+            (showContactsGroup && onlineErrors?.contacts) ||
+            (showCalendarGroup && onlineErrors?.calendar) ||
+            (showTasksGroup && onlineErrors?.tasks) ||
+            (showNotesGroup && onlineErrors?.notes) ||
+            (showDriveGroup && onlineErrors?.drive))),
     );
 
     return (
@@ -2576,6 +3142,21 @@ export function UnifiedSearchScreen({
         contentContainerStyle={{ paddingBottom: spacing.xl }}
         keyboardShouldPersistTaps="handled"
       >
+        {offlineSearchError ? (
+          <View
+            testID="unified-search-offline-error"
+            style={[
+              styles.sectionErrorBanner,
+              { borderBottomColor: colors.borderHairline, backgroundColor: colors.bgSubtle },
+            ]}
+          >
+            <AlertCircle size={14} color={colors.statusErr} strokeWidth={1.85} />
+            <Text style={[typography.caption, { color: colors.statusErr, flex: 1 }]}>
+              {offlineSearchError}
+            </Text>
+          </View>
+        ) : null}
+
         {isLoadingResults && totalShown === 0 ? (
           <View testID="unified-search-loading" style={styles.centeredEmpty}>
             <ActivityIndicator size="small" color={colors.accent} />
@@ -2888,6 +3469,58 @@ export function UnifiedSearchScreen({
           </View>
         ) : null}
 
+        {showNotesGroup && (visibleNotes.length > 0 || onlineErrors?.notes) ? (
+          <View testID="unified-search-section-notes" style={styles.sectionBlock}>
+            {scope === 'all'
+              ? renderGroupHeader({
+                  id: 'notes',
+                  label: 'Notes',
+                  icon: <NotebookPen size={14} color={colors.textSecondary} strokeWidth={1.85} />,
+                  showSeeAll: visibleNotes.length > 0,
+                })
+              : null}
+            {renderSectionError('notes', onlineErrors?.notes)}
+            {visibleNotes.map(renderNoteRow)}
+            {renderLoadMore({
+              id: 'notes',
+              label: 'Notes',
+              hasMore: notesHasMore,
+              loading: loadingMoreNotes,
+              error:
+                loadMoreNotesError && loadMoreNotesError.key === notesResetKey
+                  ? loadMoreNotesError.message
+                  : null,
+              onPress: () => void handleLoadMoreNotes(),
+            })}
+          </View>
+        ) : null}
+
+        {showDriveGroup && (visibleDrive.length > 0 || onlineErrors?.drive) ? (
+          <View testID="unified-search-section-drive" style={styles.sectionBlock}>
+            {scope === 'all'
+              ? renderGroupHeader({
+                  id: 'drive',
+                  label: 'Drive',
+                  icon: <FolderOpen size={14} color={colors.textSecondary} strokeWidth={1.85} />,
+                  showSeeAll: visibleDrive.length > 0,
+                })
+              : null}
+            {renderSectionError('drive', onlineErrors?.drive)}
+            {visibleDrive.map(renderDriveRow)}
+            {renderLoadMore({
+              id: 'drive',
+              label: 'Drive',
+              hasMore: driveHasMore,
+              loading: loadingMoreDrive,
+              error:
+                loadMoreDriveError && loadMoreDriveError.key === driveResetKey
+                  ? loadMoreDriveError.message
+                  : null,
+              onPress: () => void handleLoadMoreDrive(),
+            })}
+          </View>
+        ) : null}
+
         {!isLoadingResults && totalShown === 0 && !hasAnyError ? (
           <View testID="unified-search-no-results" style={styles.centeredEmpty}>
             <Text style={[typography.body, { color: colors.textSecondary, textAlign: 'center' }]}>
@@ -2895,7 +3528,7 @@ export function UnifiedSearchScreen({
             </Text>
             <Text style={[typography.caption, { color: colors.textMuted, textAlign: 'center' }]}>
               {isOffline
-                ? 'Only Email, Contacts, Calendar events, and Tasks cached on this device are searchable offline.'
+                ? 'Offline, search covers what is saved on this device: Email, Contacts, Calendar, Tasks, Note text, and Drive names and tags.'
                 : 'Try different keywords or adjust your filters.'}
             </Text>
           </View>
@@ -3178,6 +3811,43 @@ export function UnifiedSearchScreen({
     );
   };
 
+  const renderFilterChip = (chip: {
+    readonly key: string;
+    readonly testID: string;
+    readonly label: string;
+    readonly active: boolean;
+    readonly onPress: () => void;
+  }) => (
+    <Pressable
+      key={chip.key}
+      testID={chip.testID}
+      onPress={chip.onPress}
+      accessibilityRole="button"
+      accessibilityLabel={chip.label}
+      accessibilityState={{ selected: chip.active }}
+      style={[
+        styles.filterChip,
+        {
+          borderRadius: chipCornerRadius,
+          borderColor: chip.active ? colors.selectionBorder : colors.borderHairline,
+          backgroundColor: chip.active ? colors.selectionBg : colors.bgCanvas,
+        },
+      ]}
+    >
+      <Text
+        style={[
+          typography.caption,
+          {
+            color: chip.active ? colors.accentText : colors.textSecondary,
+            fontWeight: chip.active ? '600' : '500',
+          },
+        ]}
+      >
+        {chip.label}
+      </Text>
+    </Pressable>
+  );
+
   const placeholderText =
     scope === 'email'
       ? 'Search Email (e.g. from:alice)'
@@ -3187,7 +3857,11 @@ export function UnifiedSearchScreen({
           ? 'Search Calendar events'
           : scope === 'tasks'
             ? 'Search Tasks (e.g. T-12, #tag)'
-            : 'Search Email, Contacts, Calendar, and Tasks';
+            : scope === 'notes'
+              ? 'Search Notes (e.g. #tag)'
+              : scope === 'drive'
+                ? 'Search Drive files and folders'
+                : 'Search everything';
 
   return (
     <View
@@ -3241,7 +3915,7 @@ export function UnifiedSearchScreen({
             ]}
           >
             <Search size={16} color={colors.textMuted} strokeWidth={1.85} />
-            <TextInput
+            <SingleLineSearchInput
               testID="unified-search-input"
               value={query}
               onChangeText={setQuery}
@@ -3272,7 +3946,7 @@ export function UnifiedSearchScreen({
           </View>
         </View>
 
-        {/* Scope chips: All, Email, Contacts, Calendar, Tasks */}
+        {/* Scope chips: All, Email, Contacts, Calendar, Tasks, Notes, Drive */}
         <ScrollView
           testID="unified-search-scope-row"
           horizontal
@@ -3783,6 +4457,70 @@ export function UnifiedSearchScreen({
             })}
           </ScrollView>
         ) : null}
+
+        {/* Per-scope filter chips: Notes (sort + tags from the current results) */}
+        {scope === 'notes' ? (
+          <ScrollView
+            testID="unified-search-notes-filters"
+            horizontal
+            showsHorizontalScrollIndicator={false}
+            contentContainerStyle={styles.chipRow}
+          >
+            {NOTES_SORT_OPTIONS.map((option) =>
+              renderFilterChip({
+                key: `sort-${option.id}`,
+                testID: `unified-search-filter-note-sort-${option.id}`,
+                label: option.label,
+                active: notesFilters.sort === option.id,
+                onPress: () => setNotesFilters((prev) => ({ ...prev, sort: option.id })),
+              }),
+            )}
+            {noteTagChips.length > 0 ? (
+              <View style={[styles.chipDivider, { backgroundColor: colors.borderHairline }]} />
+            ) : null}
+            {noteTagChips.map((tag) =>
+              renderFilterChip({
+                key: `tag-${tag}`,
+                testID: `unified-search-filter-note-tag-${tag}`,
+                label: `#${tag}`,
+                active: notesFilters.tag === tag,
+                onPress: () =>
+                  setNotesFilters((prev) => ({ ...prev, tag: prev.tag === tag ? null : tag })),
+              }),
+            )}
+          </ScrollView>
+        ) : null}
+
+        {/* Per-scope filter chips: Drive (Starred + one file type) */}
+        {scope === 'drive' ? (
+          <ScrollView
+            testID="unified-search-drive-filters"
+            horizontal
+            showsHorizontalScrollIndicator={false}
+            contentContainerStyle={styles.chipRow}
+          >
+            {renderFilterChip({
+              key: 'starred',
+              testID: 'unified-search-filter-drive-starred',
+              label: 'Starred',
+              active: driveFilters.starred,
+              onPress: () => setDriveFilters((prev) => ({ ...prev, starred: !prev.starred })),
+            })}
+            {DRIVE_TYPE_FILTER_OPTIONS.map((option) =>
+              renderFilterChip({
+                key: `type-${option.id}`,
+                testID: `unified-search-filter-drive-type-${option.id}`,
+                label: option.label,
+                active: driveFilters.type === option.id,
+                onPress: () =>
+                  setDriveFilters((prev) => ({
+                    ...prev,
+                    type: prev.type === option.id ? null : option.id,
+                  })),
+              }),
+            )}
+          </ScrollView>
+        ) : null}
       </View>
 
       {/* Main content area: 2-pane on tablets (>=800pt) across all 3 Surface styles, 1-pane on phones */}
@@ -4059,8 +4797,11 @@ const styles = StyleSheet.create({
   },
   textInput: {
     flex: 1,
-    minHeight: 38,
-    paddingVertical: 6,
+  },
+  chipDivider: {
+    width: StyleSheet.hairlineWidth,
+    alignSelf: 'stretch',
+    marginVertical: 6,
   },
   clearInputButton: {
     minWidth: 32,

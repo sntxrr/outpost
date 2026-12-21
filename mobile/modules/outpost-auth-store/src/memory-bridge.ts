@@ -143,13 +143,33 @@ export function createMemoryAuthStoreBridge(
 
   // Strict FIFO async lock mirroring iOS flock + NSLock / Android ReentrantLock.
   let lockChain: Promise<void> = Promise.resolve();
-  async function withLock<T>(fn: () => Promise<T>): Promise<T> {
+  async function withLock<T>(
+    fn: () => Promise<T>,
+    timeout?: { readonly ms: number; readonly onTimeout: () => T },
+  ): Promise<T> {
     const previous = lockChain;
     let release!: () => void;
     lockChain = new Promise<void>((resolve) => {
       release = resolve;
     });
-    await previous;
+    if (timeout) {
+      // Mirrors the native bounded wait (`flock` LOCK_NB polling / `tryLock`).
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const acquired = await Promise.race([
+        previous.then(() => true),
+        new Promise<boolean>((resolve) => {
+          timer = setTimeout(() => resolve(false), Math.max(0, timeout.ms));
+        }),
+      ]);
+      clearTimeout(timer);
+      if (!acquired) {
+        // Keep FIFO order for later waiters: hand our slot on once the holder lets go.
+        void previous.then(release);
+        return timeout.onTimeout();
+      }
+    } else {
+      await previous;
+    }
     try {
       return await fn();
     } finally {
@@ -235,7 +255,7 @@ export function createMemoryAuthStoreBridge(
     },
 
     async refresh(refreshOptions: NativeRefreshOptions = {}): Promise<NativeRefreshResult> {
-      return withLock(async () => {
+      return withLock<NativeRefreshResult>(async () => {
         if (temporarilyUnavailableError) {
           return {
             status: 'transient_error',
@@ -447,7 +467,16 @@ export function createMemoryAuthStoreBridge(
               ? parsed.error_description
               : `Token refresh failed with HTTP ${response.status}`,
         };
-      });
+      }, refreshOptions.lockTimeoutMs !== undefined
+        ? {
+            ms: refreshOptions.lockTimeoutMs,
+            onTimeout: (): NativeRefreshResult => ({
+              status: 'transient_error',
+              message: 'Another refresh is in progress; skipped this refresh.',
+              errorCode: 'lock_timeout',
+            }),
+          }
+        : undefined);
     },
   };
 }

@@ -94,7 +94,9 @@ import {
   registerMailReplayRules,
   registerNoteReplayRules,
   registerTaskReplayRules,
+  isSafeBackgroundReplay,
   setActiveBackgroundMailSendProvider,
+  setActiveBackgroundRefreshProvider,
   unregisterBackgroundMailSendTask,
   type BackgroundMailSendTaskAdapter,
   type PendingChangesEngine,
@@ -105,7 +107,9 @@ import {
 import {
   attachQueryCachePersistence,
   createAutomaticFileCache,
+  createDeviceSettingsStore,
   createDurableAvailableOfflineStore,
+  DEVICE_SETTING_KEYS,
   createDurableMailStagingStore,
   createDurableNotesStagingStore,
   createDurableUploadJobsStore,
@@ -123,6 +127,7 @@ import {
   type BinaryFileStore,
   type DurableMailStagingStore,
   type DurableNotesStagingStore,
+  type PendingChangeRecord,
   type DurableWave2StagingStore,
   type MobileStorage,
   type OfflineNotesHydrator,
@@ -139,6 +144,8 @@ import {
   createMobileSyncEngine,
   createPreferencesInvalidationRegistry,
   invalidateDefaultQueriesForChange,
+  runBackgroundReadPrefetch,
+  runDeltaCatchUp,
   type InstanceReachabilityTracker,
   type MobileSyncEngine,
   type SyncChangeItem,
@@ -1106,6 +1113,7 @@ export function RootProviders({
           getTransferStagingDirs: () => resolveNativeTransferStorageDirs(roots),
           unregisterBackgroundTasks: async () => {
             setActiveBackgroundMailSendProvider(null);
+            setActiveBackgroundRefreshProvider(null);
             const activeCfg = liveRuntimeConfigRef.current;
             const bgAdapter =
               activeCfg?.backgroundTaskAdapter ?? createExpoBackgroundMailTaskAdapter();
@@ -1942,6 +1950,10 @@ export function RootProviders({
         notes: handleNotesOrDriveDelta,
         drive: handleNotesOrDriveDelta,
       };
+      const syncInvalidationRegistry = composeInvalidationRegistries(
+        prefsRegistry,
+        notesDeltaRegistry,
+      );
 
       syncEngine = createMobileSyncEngine({
         instanceUrl: signedInInstanceUrl,
@@ -1952,7 +1964,7 @@ export function RootProviders({
         reachability: reachabilityTracker,
         fetchImpl,
         protocolRevision,
-        invalidationRegistry: composeInvalidationRegistries(prefsRegistry, notesDeltaRegistry),
+        invalidationRegistry: syncInvalidationRegistry,
         onRebuildCache: () => storage.rebuildCache(),
         onAppTooOld: (details) => {
           liveAuthStore.markAppTooOld(details);
@@ -2010,11 +2022,15 @@ export function RootProviders({
         adapter: notificationsAdapter,
       });
 
+      // Set only while a background wakeup flushes, so that pass replays safe,
+      // non-sending changes alone; queued mail goes through the send pass.
+      let backgroundReplayFilter: ((record: PendingChangeRecord) => boolean) | null = null;
       queueEngine = createPendingChangesEngine({
         instanceUrl: signedInInstanceUrl,
         durableStore: storage.durable,
         cacheStore: storage.cache,
         registry: queueRegistry,
+        replayFilter: (record) => (backgroundReplayFilter ? backgroundReplayFilter(record) : true),
         authSession: engineAuthSession,
         reachability: reachabilityTracker,
         fetchImpl,
@@ -2033,6 +2049,13 @@ export function RootProviders({
       liveQueueEngineRef.current = queueEngine;
       if (wiredApiClient) {
         const nativeTransport = await createNativeOutpostTusTransportIfAvailable();
+        // "Allow large transfers over cellular" is saved per device and account
+        // (Settings -> Storage); it is off until the User turns it on.
+        const allowCellularLargeTransfers = await createDeviceSettingsStore({
+          durableStore: storage.durable,
+        })
+          .getBoolean(DEVICE_SETTING_KEYS.allowCellularLargeTransfers, false)
+          .catch(() => false);
         if (!cancelled) {
           driveTransferManager = createDriveTransferManager({
             instanceUrl: signedInInstanceUrl,
@@ -2055,6 +2078,7 @@ export function RootProviders({
             },
             getDriveLimits: () => liveDriveLimitsRef.current,
             getNetworkKind: () => liveNetworkKindRef.current,
+            allowCellularLargeTransfers,
             protocolRevision,
             fetchImpl,
             ...(nativeTransport ? { transport: nativeTransport } : {}),
@@ -2126,6 +2150,57 @@ export function RootProviders({
         };
       });
 
+      // Unified background refresh (#1158): while this runtime is in memory, each
+      // wakeup also catches up on server changes, refreshes the text the User sees
+      // first, and flushes Pending Changes before the queued-mail send pass.
+      setActiveBackgroundRefreshProvider(() => {
+        if (cancelled || liveStorageRef.current !== storage) {
+          return null;
+        }
+        return {
+          steps: {
+            delta_catch_up: async ({ signal, authSession }) => {
+              const result = await runDeltaCatchUp({
+                instanceUrl: signedInInstanceUrl,
+                cacheStore: storage.cache,
+                queryClient,
+                authSession: { ...engineAuthSession, refreshSession: authSession.refreshSession },
+                fetchImpl,
+                protocolRevision,
+                signal,
+                reachability: reachabilityTracker,
+                invalidationRegistry: syncInvalidationRegistry,
+                onRebuildCache: () => storage.rebuildCache(),
+                onAppTooOld: (details) => {
+                  liveAuthStore.markAppTooOld(details);
+                },
+                onTerminalAuthRejection: handleTerminalRejection,
+              });
+              if (result.status === 'error') {
+                throw new Error('Background catch-up failed');
+              }
+            },
+            read_prefetch: async ({ signal }) => {
+              await runBackgroundReadPrefetch({
+                queryClient,
+                signal,
+                waitForNotesText: async () => {
+                  await liveNotesHydratorRef.current?.waitForIdle();
+                },
+              });
+            },
+            pending_flush: async () => {
+              backgroundReplayFilter = isSafeBackgroundReplay;
+              try {
+                await activeQueue.flush();
+              } finally {
+                backgroundReplayFilter = null;
+              }
+            },
+          },
+        };
+      });
+
       if (cfg?.enableBackgroundMailTask !== false) {
         const bgAdapter =
           cfg?.backgroundTaskAdapter ?? createExpoBackgroundMailTaskAdapter();
@@ -2147,6 +2222,7 @@ export function RootProviders({
         await startPromise?.catch(() => undefined);
 
         setActiveBackgroundMailSendProvider(null);
+        setActiveBackgroundRefreshProvider(null);
         detachAuthImageRebuild?.();
         detachAuthImageRebuild = null;
         detachWaitingReminder?.();

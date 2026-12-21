@@ -27,6 +27,8 @@ import {
 import {
   buildStorageLayout,
   createDurableMailStagingStore,
+  createDurableNotesStagingStore,
+  createDurableWave2StagingStore,
   createExpoBinaryFileStore,
   createExpoSqliteDriver,
   createExpoStorageFilesystem,
@@ -47,7 +49,19 @@ import {
   type MailDraftSendPayload,
   type MailDraftUpdatePayload,
 } from './mail-replay-rules';
+import {
+  isSafeBackgroundReplay,
+  readDeviceBackgroundConditions,
+  runBackgroundRefresh,
+  type BackgroundRefreshConditions,
+  type BackgroundRefreshResult,
+  type BackgroundRefreshStepHandlers,
+} from './background-refresh';
+import { registerCalendarReplayRules } from './calendar-replay-rules';
+import { createPendingChangesEngine } from './engine';
+import { registerNoteReplayRules } from './notes-replay-rules';
 import { createPendingChangesRegistry } from './registry';
+import { registerTaskReplayRules } from './tasks-replay-rules';
 import type { PendingReplayContext, PendingReplayOutcome, QueueAuthSession } from './types';
 import {
   cancelAllWaitingMailReminders,
@@ -160,7 +174,26 @@ interface ExpoBackgroundTaskLike {
   addExpirationListener?(listener: () => void): { remove(): void };
 }
 
+/**
+ * Extra steps the mounted live runtime adds to each background wakeup: delta
+ * catch-up, text-only read prefetch and the safe Pending Changes flush. The
+ * 24-hour mail send pass is always added by the task itself.
+ */
+export interface ActiveBackgroundRefreshSteps {
+  readonly steps: Omit<BackgroundRefreshStepHandlers, 'mail_send'>;
+  readonly readConditions?: () => Promise<BackgroundRefreshConditions>;
+}
+
+export type ActiveBackgroundRefreshProvider = () => ActiveBackgroundRefreshSteps | null;
+
 let activeRuntimeProvider: ActiveBackgroundMailSendProvider | null = null;
+let activeRefreshProvider: ActiveBackgroundRefreshProvider | null = null;
+
+export function setActiveBackgroundRefreshProvider(
+  provider: ActiveBackgroundRefreshProvider | null,
+): void {
+  activeRefreshProvider = provider;
+}
 let inFlightBackgroundPass: Promise<BackgroundTaskResultCode> | null = null;
 
 /**
@@ -1202,19 +1235,38 @@ async function runHeadlessBackgroundMailSend(
       });
       await authStore.initialize();
 
-      const pass = await runBackgroundMailSendPass({
-        instanceUrl: creds.record.instanceUrl,
-        durableStore,
-        stagingStore,
-        authSession: authStore,
-        fetchImpl,
-        signal,
-        notificationsAdapter,
-        onTerminalAuthRejection: async (event) => {
-          await markerStore.write(event);
-          await cancelAllWaitingMailReminders(notificationsAdapter);
-          await unregisterBackgroundMailSendTask({ adapter: taskAdapter }).catch(() => undefined);
+      // Headless wakeups run only the User's own writes (safe flush + mail send).
+      // Catch-up and prefetch need the live query cache, so they run when the app
+      // process is in memory; a headless catch-up would advance the saved sync
+      // position without refreshing what the screens show.
+      const pass = await runUnifiedBackgroundRefresh({
+        mailSendOptions: {
+          instanceUrl: creds.record.instanceUrl,
+          durableStore,
+          stagingStore,
+          authSession: authStore,
+          fetchImpl,
+          notificationsAdapter,
+          onTerminalAuthRejection: async (event) => {
+            await markerStore.write(event);
+            await cancelAllWaitingMailReminders(notificationsAdapter);
+            await unregisterBackgroundMailSendTask({ adapter: taskAdapter }).catch(() => undefined);
+          },
         },
+        extraSteps: {
+          pending_flush: async (ctx) => {
+            await flushSafePendingChangesHeadless({
+              instanceUrl: creds.record.instanceUrl,
+              durableStore,
+              mailStagingStore: stagingStore,
+              authSession: ctx.authSession,
+              fetchImpl,
+              signal: ctx.signal,
+            });
+          },
+        },
+        readConditions: readDeviceBackgroundConditions,
+        signal,
       });
 
       return pass.taskResult === 'success'
@@ -1225,6 +1277,131 @@ async function runHeadlessBackgroundMailSend(
     }
   } catch {
     return BACKGROUND_TASK_RESULT.Failed;
+  }
+}
+
+export interface RunUnifiedBackgroundRefreshOptions {
+  readonly mailSendOptions: RunBackgroundMailSendPassOptions;
+  readonly extraSteps?: Omit<BackgroundRefreshStepHandlers, 'mail_send'>;
+  readonly readConditions?: () => Promise<BackgroundRefreshConditions>;
+  readonly signal?: AbortSignal;
+}
+
+/**
+ * One background wakeup: battery/network guards and the 3-second sign-in lock,
+ * then catch-up, prefetch and the safe flush (when provided), then the existing
+ * 24-hour queued-mail send pass.
+ */
+export async function runUnifiedBackgroundRefresh(
+  options: RunUnifiedBackgroundRefreshOptions,
+): Promise<BackgroundRefreshResult> {
+  const mail = options.mailSendOptions;
+  const baseUrl = normalizeInstanceUrl(mail.instanceUrl);
+  return runBackgroundRefresh({
+    authSession: mail.authSession,
+    readConditions: options.readConditions,
+    signal: options.signal,
+    onAppTooOld: mail.onAppTooOld,
+    onTerminalAuthRejection: async (reason) => {
+      await mail.onTerminalAuthRejection?.(buildWipeEvent(baseUrl, mail.authSession, reason));
+    },
+    steps: {
+      ...options.extraSteps,
+      mail_send: async ({ signal, authSession }) => {
+        const pass = await runBackgroundMailSendPass({ ...mail, authSession, signal });
+        return pass.taskResult;
+      },
+    },
+  });
+}
+
+/**
+ * Replays only safe, non-sending Pending Changes from a headless wakeup (no live
+ * runtime in memory). Rules run as if backgrounded, so anything that may notify
+ * someone is never sent; the replay filter also leaves those rows untouched.
+ */
+async function flushSafePendingChangesHeadless(options: {
+  readonly instanceUrl: string;
+  readonly durableStore: DurableStore;
+  readonly mailStagingStore: DurableMailStagingStore;
+  readonly authSession: BackgroundAuthSession & { readonly signOut?: () => Promise<void> };
+  readonly fetchImpl: typeof fetch;
+  readonly signal: AbortSignal;
+}): Promise<void> {
+  const accessToken = await options.authSession.getAccessToken();
+  if (!accessToken || options.signal.aborted) {
+    return;
+  }
+  // Rules gate some actions on server capabilities; read them like the send pass does.
+  const fetched = await fetchHeadlessCapabilities({
+    baseUrl: normalizeInstanceUrl(options.instanceUrl),
+    accessToken,
+    protocolRevision: DEFAULT_MOBILE_PROTOCOL_REVISION,
+    fetchImpl: options.fetchImpl,
+    signal: options.signal,
+  });
+  // Unknown capabilities (the reads failed) would make rules hold or fail rows
+  // they could replay later, so leave everything for the next wakeup instead.
+  if (fetched.kind !== 'ok' || fetched.capabilities.length === 0) {
+    return;
+  }
+  const capabilities = fetched.capabilities;
+  const getCapabilities = () => capabilities;
+  const registry = createPendingChangesRegistry();
+  const background = () => 'background' as const;
+  const wave2StagingStore = createDurableWave2StagingStore({ durableStore: options.durableStore });
+  const unregister = [
+    registerMailReplayRules(registry, {
+      durableStore: options.durableStore,
+      stagingStore: options.mailStagingStore,
+      getCapabilities,
+      getAppState: background,
+    }),
+    registerCalendarReplayRules(registry, {
+      stagingStore: wave2StagingStore,
+      getCapabilities,
+      getAppState: background,
+    }),
+    registerTaskReplayRules(registry, {
+      stagingStore: wave2StagingStore,
+      durableStore: options.durableStore,
+      getCapabilities,
+    }),
+    registerNoteReplayRules(registry, {
+      stagingStore: createDurableNotesStagingStore({ durableStore: options.durableStore }),
+      durableStore: options.durableStore,
+    }),
+  ];
+  const engine = createPendingChangesEngine({
+    instanceUrl: options.instanceUrl,
+    durableStore: options.durableStore,
+    registry,
+    authSession: {
+      get state() {
+        return options.authSession.state;
+      },
+      getAccessToken: () => options.authSession.getAccessToken(),
+      refreshSession: (refreshOptions) => options.authSession.refreshSession(refreshOptions),
+      signOut: async () => undefined,
+    },
+    fetchImpl: options.fetchImpl,
+    replayFilter: isSafeBackgroundReplay,
+  });
+  const onAbort = () => {
+    void engine.stop();
+  };
+  options.signal.addEventListener('abort', onAbort, { once: true });
+  try {
+    await engine.start();
+    if (!options.signal.aborted) {
+      await engine.flush();
+    }
+  } finally {
+    options.signal.removeEventListener('abort', onAbort);
+    await engine.stop();
+    for (const off of unregister) {
+      off();
+    }
   }
 }
 
@@ -1245,11 +1422,14 @@ async function executeBackgroundMailSendTask(
     try {
       const activeOptions = activeRuntimeProvider ? await activeRuntimeProvider() : null;
       if (activeOptions) {
-        const pass = await runBackgroundMailSendPass({
-          ...activeOptions,
+        const extra = activeRefreshProvider ? activeRefreshProvider() : null;
+        const refresh = await runUnifiedBackgroundRefresh({
+          mailSendOptions: activeOptions,
+          extraSteps: extra?.steps,
+          readConditions: extra?.readConditions ?? readDeviceBackgroundConditions,
           signal: activeOptions.signal ?? controller.signal,
         });
-        return pass.taskResult === 'success'
+        return refresh.taskResult === 'success'
           ? BACKGROUND_TASK_RESULT.Success
           : BACKGROUND_TASK_RESULT.Failed;
       }

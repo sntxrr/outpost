@@ -3,6 +3,15 @@ import Foundation
 
 public protocol AuthLock: Sendable {
   func withLock<T>(_ body: () throws -> T) throws -> T
+  /// Like `withLock`, but throws `AuthStoreError.lockTimedOut` instead of waiting
+  /// longer than `timeout` seconds. `nil` waits as long as it takes.
+  func withLock<T>(timeout: TimeInterval?, _ body: () throws -> T) throws -> T
+}
+
+extension AuthLock {
+  public func withLock<T>(timeout: TimeInterval?, _ body: () throws -> T) throws -> T {
+    try withLock(body)
+  }
 }
 
 /// Serializes credential reads/writes/refreshes across both threads (NSLock)
@@ -24,7 +33,22 @@ public final class AppGroupFileLock: AuthLock, @unchecked Sendable {
   }
 
   public func withLock<T>(_ body: () throws -> T) throws -> T {
-    inProcessLock.lock()
+    try withLock(timeout: nil, body)
+  }
+
+  /// Background refreshes pass a short timeout (3 s) so a wakeup that finds the
+  /// foreground app mid-refresh skips its pass instead of sitting on the lock
+  /// until iOS ends the task.
+  public func withLock<T>(timeout: TimeInterval?, _ body: () throws -> T) throws -> T {
+    let deadline = timeout.map { Date().addingTimeInterval(max(0, $0)) }
+
+    if let deadline {
+      guard inProcessLock.lock(before: deadline) else {
+        throw AuthStoreError.lockTimedOut
+      }
+    } else {
+      inProcessLock.lock()
+    }
     defer { inProcessLock.unlock() }
 
     let fileManager = FileManager.default
@@ -47,14 +71,34 @@ public final class AppGroupFileLock: AuthLock, @unchecked Sendable {
       _ = close(fd)
     }
 
-    while true {
-      if flock(fd, LOCK_EX) == 0 {
-        break
+    if let deadline {
+      // Non-blocking attempts until the deadline: `flock` itself has no timeout.
+      while true {
+        if flock(fd, LOCK_EX | LOCK_NB) == 0 {
+          break
+        }
+        let code = errno
+        if code == EINTR {
+          continue
+        }
+        guard code == EWOULDBLOCK else {
+          throw AuthStoreError.lockFailed("flock(LOCK_EX|LOCK_NB) failed with errno \(code)")
+        }
+        if Date() >= deadline {
+          throw AuthStoreError.lockTimedOut
+        }
+        usleep(25_000)
       }
-      if errno == EINTR {
-        continue
+    } else {
+      while true {
+        if flock(fd, LOCK_EX) == 0 {
+          break
+        }
+        if errno == EINTR {
+          continue
+        }
+        throw AuthStoreError.lockFailed("flock(LOCK_EX) failed with errno \(errno)")
       }
-      throw AuthStoreError.lockFailed("flock(LOCK_EX) failed with errno \(errno)")
     }
 
     return try body()

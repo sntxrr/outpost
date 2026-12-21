@@ -21,9 +21,6 @@ export const OUTPOST_LINK_SCHEMES = [
 
 export const DEFAULT_OUTPOST_LINK_SCHEME = OUTPOST_LINK_SCHEMES[0];
 
-/** Apps built with native mobile screens in Wave 1 (retained for backward compatibility). */
-export const WAVE1_BUILT_APPS: readonly AppId[] = ['email', 'contacts'] as const;
-
 /** All six Outpost Apps built as live in-app link overlay targets (Wave 1 + Wave 2 + Wave 3). */
 export const BUILT_LINK_APPS: readonly AppId[] = [
   'email',
@@ -172,17 +169,8 @@ export type OpenInAppLinkResult =
     }
   | {
       readonly handled: false;
-      readonly reason: 'unbuilt_app';
-      readonly target: WorkspaceLinkTarget;
-    }
-  | {
-      readonly handled: false;
       readonly reason: 'invalid_link';
     };
-
-export function isWave1BuiltApp(appId: AppId): boolean {
-  return (WAVE1_BUILT_APPS as readonly string[]).includes(appId);
-}
 
 export function isBuiltLinkApp(appId: AppId): boolean {
   return (BUILT_LINK_APPS as readonly string[]).includes(appId);
@@ -797,15 +785,9 @@ export function openInAppLink(
       openComposer(parsed.seed);
       return { handled: true, action: 'composer', seed: parsed.seed };
     }
-    if (!parsed.built) {
-      return { handled: false, reason: 'unbuilt_app', target: parsed.target };
-    }
     return pushOverlayTarget(parsed.target, options);
   }
 
-  if (!isBuiltLinkApp(input.appId)) {
-    return { handled: false, reason: 'unbuilt_app', target: input };
-  }
   const target: WorkspaceLinkTarget =
     options?.label && !input.label ? { ...input, label: options.label } : input;
   return pushOverlayTarget(target, options);

@@ -55,6 +55,12 @@ export interface PendingChangesEngineOptions {
   readonly maxRetryAttempts?: number;
   readonly onAppTooOld?: (details: AppTooOldDetails) => void;
   readonly onTerminalAuthRejection?: (event: TerminalWipeEvent) => void | Promise<void>;
+  /**
+   * Replays only rows this returns `true` for. Rows it rejects stay `pending`,
+   * untouched, and block later rows for the same item (strict per-item order).
+   * Background refresh uses it to replay only safe, non-sending changes.
+   */
+  readonly replayFilter?: (record: PendingChangeRecord) => boolean;
 }
 
 export interface FlushPendingChangesOptions {
@@ -810,6 +816,9 @@ export function createPendingChangesEngine(
           }
           continue;
         }
+      }
+      if (options.replayFilter && !options.replayFilter(row)) {
+        continue;
       }
       readyHeads.push(row);
     }

@@ -44,7 +44,12 @@ export interface SignedInSessionMetadata {
 export interface RefreshSessionOptions {
   readonly force?: boolean;
   readonly staleAccessToken?: string | null;
+  /** See `NativeRefreshOptions.lockTimeoutMs`; omitted waits for the lock. */
+  readonly lockTimeoutMs?: number;
 }
+
+/** `transient_error.errorCode` when another process held the refresh lock past `lockTimeoutMs`. */
+export const AUTH_LOCK_TIMEOUT_ERROR_CODE = 'lock_timeout';
 
 export interface OutpostAuthStoreOptions {
   /** Native module bridge (defaults to the Expo `OutpostAuthStore` native module). */
@@ -227,6 +232,9 @@ export function createAuthStore(options: OutpostAuthStoreOptions = {}): OutpostA
       deviceName: deviceMeta?.deviceName ?? null,
       devicePlatform: deviceMeta?.devicePlatform ?? null,
       appVersion: deviceMeta?.appVersion ?? null,
+      ...(refreshOptions?.lockTimeoutMs !== undefined
+        ? { lockTimeoutMs: Math.max(0, Math.floor(refreshOptions.lockTimeoutMs)) }
+        : {}),
     };
   }
 
@@ -351,6 +359,7 @@ export function createAuthStore(options: OutpostAuthStoreOptions = {}): OutpostA
         return {
           status: 'transient_error',
           error: new Error(nativeResult.message),
+          errorCode: nativeResult.errorCode ?? null,
         };
       }
     }

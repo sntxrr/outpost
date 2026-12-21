@@ -747,7 +747,7 @@ describe('Wave 2 Unified Search (#1127)', () => {
     await rm(tempDir, { recursive: true, force: true });
   });
 
-  it('opens from ShellHeader and Cmd+K/Ctrl+K defaulting to current App (Email, Contacts, Calendar, Tasks; All on unbuilt Apps), widens to All in one tap, and supports #tag launches scoped to All', async () => {
+  it('opens from ShellHeader and Cmd+K/Ctrl+K defaulting to the current App (all six Apps), widens to All in one tap, and supports #tag launches scoped to All', async () => {
     const initialMetrics = setViewport(1024, 768);
     const qc = createTestQueryClient();
     const { client, getCalls } = createRichSearchApiClient();
@@ -784,7 +784,7 @@ describe('Wave 2 Unified Search (#1127)', () => {
       </QueryClientProvider>,
     );
 
-    // 1. From Calendar tab -> defaults to Calendar scope, showing All/Email/Contacts/Calendar/Tasks (and omitting Drive/Notes).
+    // 1. From Calendar tab -> defaults to Calendar scope, showing all six App scopes.
     await fireEvent.press(screen.getByTestId('shell-header-search-button'));
     expect(screen.getByTestId('unified-search-screen')).toBeTruthy();
     expect(
@@ -795,8 +795,8 @@ describe('Wave 2 Unified Search (#1127)', () => {
     expect(screen.getByTestId('unified-search-scope-contacts')).toBeTruthy();
     expect(screen.getByTestId('unified-search-scope-calendar')).toBeTruthy();
     expect(screen.getByTestId('unified-search-scope-tasks')).toBeTruthy();
-    expect(screen.queryByTestId('unified-search-scope-drive')).toBeNull();
-    expect(screen.queryByTestId('unified-search-scope-notes')).toBeNull();
+    expect(screen.getByTestId('unified-search-scope-notes')).toBeTruthy();
+    expect(screen.getByTestId('unified-search-scope-drive')).toBeTruthy();
 
     // Widen to All in one chip tap preserving typed text
     await fireEvent.changeText(screen.getByTestId('unified-search-input'), 'invoice');
@@ -817,14 +817,14 @@ describe('Wave 2 Unified Search (#1127)', () => {
     ).toBe(true);
     await fireEvent.press(screen.getByTestId('unified-search-close-button'));
 
-    // 3. From unbuilt Notes tab -> Ctrl+K falls back to All scope.
+    // 3. From the Notes tab -> Ctrl+K defaults to Notes scope.
     await fireEvent.press(screen.getByTestId('nav-rail-notes'));
     await act(async () => {
       dispatchHardwareKeyShortcut({ key: 'k', ctrlKey: true });
     });
-    expect(screen.getByTestId('unified-search-scope-all').props.accessibilityState?.selected).toBe(
-      true,
-    );
+    expect(
+      screen.getByTestId('unified-search-scope-notes').props.accessibilityState?.selected,
+    ).toBe(true);
     await fireEvent.press(screen.getByTestId('unified-search-close-button'));
 
     // 4. Tapping a #tag pill in TagPillList launches Unified Search scoped to All with `#release` passed to Tasks & Calendar!

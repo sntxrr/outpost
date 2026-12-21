@@ -58,3 +58,11 @@ export {
   type SyncSseState,
   type SyncTimerHandle,
 } from './types';
+export {
+  BACKGROUND_PREFETCH_DAYS,
+  DEFAULT_INBOX_SELECTION_KEY,
+  isBackgroundPrefetchTarget,
+  runBackgroundReadPrefetch,
+  type BackgroundReadPrefetchResult,
+  type RunBackgroundReadPrefetchOptions,
+} from './background-prefetch';

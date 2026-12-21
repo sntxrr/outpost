@@ -1051,7 +1051,7 @@ describe('Durable SQLite database and forward-only migrations (ADR-0036)', () =>
     }
   });
 
-  it('upgrades a frozen Wave 2 (v4) fixture durable DB cleanly to v5 without data loss', async () => {
+  it('upgrades a frozen Wave 2 (v4) fixture durable DB cleanly through v5 and v6 without data loss', async () => {
     const durablePath = path.join(tempDir, 'durable-v4-fixture.db');
     const rawFixture = new DatabaseSync(durablePath);
     try {
@@ -1068,12 +1068,12 @@ describe('Durable SQLite database and forward-only migrations (ADR-0036)', () =>
     });
 
     try {
-      expect(CURRENT_DURABLE_SCHEMA_VERSION).toBe(5);
-      expect(upgraded.schemaVersion).toBe(5);
+      expect(CURRENT_DURABLE_SCHEMA_VERSION).toBe(6);
+      expect(upgraded.schemaVersion).toBe(6);
       const userVersion = await upgraded.db.getFirst<{ user_version: number }>(
         'PRAGMA user_version',
       );
-      expect(userVersion?.user_version).toBe(5);
+      expect(userVersion?.user_version).toBe(6);
       const migrations = await upgraded.getAppliedMigrations();
       expect(migrations.map((m) => [m.version, m.name, m.appliedAt])).toEqual([
         [1, '0001_initial_pending_changes', '2026-11-01T08:00:00.000Z'],
@@ -1081,6 +1081,7 @@ describe('Durable SQLite database and forward-only migrations (ADR-0036)', () =>
         [3, '0003_wave1_mail_pending_staging', '2026-12-19T12:00:00.000Z'],
         [4, '0004_wave2_calendar_tasks_pending', '2026-12-20T06:30:00.000Z'],
         [5, '0005_wave3_notes_drive_offline', '2026-12-21T09:00:00.000Z'],
+        [6, '0006_device_settings', '2026-12-21T09:00:00.000Z'],
       ]);
 
       // Every v4 row survives untouched.
@@ -1325,7 +1326,7 @@ describe('Durable SQLite database and forward-only migrations (ADR-0036)', () =>
     // Re-opening after v4 -> v5 is idempotent and keeps the queue intact.
     const reopened = await openDurableDatabase({ dbPath: durablePath, driver });
     try {
-      expect(reopened.schemaVersion).toBe(5);
+      expect(reopened.schemaVersion).toBe(CURRENT_DURABLE_SCHEMA_VERSION);
       expect(await reopened.countPendingChanges()).toBe(2);
       expect(
         await reopened.db.getFirst<{ count: number }>('SELECT COUNT(*) AS count FROM upload_jobs'),

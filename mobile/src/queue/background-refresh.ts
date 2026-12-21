@@ -1,0 +1,328 @@
+import { AUTH_LOCK_TIMEOUT_ERROR_CODE, type RefreshSessionOptions } from '../auth/store';
+import type { AppTooOldDetails, TerminalWipeReason } from '../core/contracts';
+import type { PendingChangeRecord } from '../storage';
+import { isPersonalSingleCalendarChange } from './calendar-replay-rules';
+import { MAIL_PENDING_ACTIONS } from './mail-replay-rules';
+import { NOTE_PENDING_ACTIONS } from './notes-replay-rules';
+import { TASK_PENDING_ACTIONS } from './tasks-replay-rules';
+import type { BackgroundAuthSession } from './background-mail-send';
+
+/**
+ * Unified periodic background refresh (Spec #1132, #1158).
+ *
+ * One OS background wakeup runs, in order:
+ * 1. `delta_catch_up`: `GET /api/v1/sync/changes` from the saved cursor.
+ * 2. `read_prefetch`: text-only reads (Inbox first page, Calendar today ±7 days,
+ *    open Tasks, the Scratchpad, changed Note text within the 500 MiB budget).
+ * 3. `pending_flush`: safe, non-sending Pending Changes (Notes, Scratchpad, Tasks,
+ *    Mail triage, personal single Calendar events).
+ * 4. `mail_send`: the existing 24-hour queued-mail send pass.
+ *
+ * Guards: nothing runs while the device is offline. On low battery (under 20%,
+ * not charging) or in Low Power Mode, the reads (1, 2) wait for the next foreground
+ * open, while the User's own writes (3, 4) still go out. The sign-in refresh waits
+ * at most 3 seconds for the shared App Group lock; if the foreground app is
+ * refreshing, this wakeup skips cleanly instead of queueing behind it.
+ */
+
+export const BACKGROUND_REFRESH_LOCK_TIMEOUT_MS = 3_000;
+/** Below this battery level (when not charging) background reads wait for the foreground. */
+export const BACKGROUND_REFRESH_LOW_BATTERY_LEVEL = 0.2;
+
+export type BackgroundRefreshStepName =
+  | 'delta_catch_up'
+  | 'read_prefetch'
+  | 'pending_flush'
+  | 'mail_send';
+
+export const BACKGROUND_REFRESH_STEP_ORDER: readonly BackgroundRefreshStepName[] = [
+  'delta_catch_up',
+  'read_prefetch',
+  'pending_flush',
+  'mail_send',
+];
+
+export interface BackgroundRefreshConditions {
+  /** `false` when the OS reports no usable network; `null` when unknown. */
+  readonly networkConnected: boolean | null;
+  /** 0..1, or `null` when unknown. */
+  readonly batteryLevel: number | null;
+  readonly charging: boolean;
+  readonly lowPowerMode: boolean;
+}
+
+export const UNKNOWN_BACKGROUND_REFRESH_CONDITIONS: BackgroundRefreshConditions = {
+  networkConnected: null,
+  batteryLevel: null,
+  charging: false,
+  lowPowerMode: false,
+};
+
+export interface BackgroundRefreshStepContext {
+  readonly signal: AbortSignal;
+  /** Same session, but every refresh waits at most `lockTimeoutMs` for the lock. */
+  readonly authSession: BackgroundAuthSession;
+}
+
+export type BackgroundRefreshStepHandler = (
+  context: BackgroundRefreshStepContext,
+) => Promise<void | 'success' | 'failed'>;
+
+export type BackgroundRefreshStepHandlers = Partial<
+  Record<BackgroundRefreshStepName, BackgroundRefreshStepHandler>
+>;
+
+export interface RunBackgroundRefreshOptions {
+  readonly authSession: BackgroundAuthSession;
+  readonly steps: BackgroundRefreshStepHandlers;
+  readonly readConditions?: () => Promise<BackgroundRefreshConditions>;
+  readonly signal?: AbortSignal;
+  readonly lockTimeoutMs?: number;
+  readonly onAppTooOld?: (details: AppTooOldDetails) => void;
+  readonly onTerminalAuthRejection?: (reason: TerminalWipeReason) => void | Promise<void>;
+}
+
+export type BackgroundRefreshSkipReason =
+  | 'offline'
+  | 'signed_out'
+  | 'auth_lock_busy'
+  | 'app_too_old'
+  | 'terminal_rejected'
+  | 'transient_auth_error'
+  | 'aborted';
+
+export interface BackgroundRefreshStepOutcome {
+  readonly name: BackgroundRefreshStepName;
+  readonly status: 'completed' | 'failed' | 'skipped';
+  readonly reason?: 'low_power' | 'aborted' | 'not_configured' | string;
+}
+
+export interface BackgroundRefreshResult {
+  /** What the OS is told. A clean skip is `success`, so the OS keeps scheduling us. */
+  readonly taskResult: 'success' | 'failed';
+  readonly skippedReason: BackgroundRefreshSkipReason | null;
+  readonly lowPower: boolean;
+  readonly steps: readonly BackgroundRefreshStepOutcome[];
+}
+
+function isLowPower(conditions: BackgroundRefreshConditions): boolean {
+  if (conditions.lowPowerMode) {
+    return true;
+  }
+  return (
+    conditions.batteryLevel !== null &&
+    conditions.batteryLevel >= 0 &&
+    conditions.batteryLevel < BACKGROUND_REFRESH_LOW_BATTERY_LEVEL &&
+    !conditions.charging
+  );
+}
+
+/** Reads every step as skipped with one reason (used when the whole pass skips). */
+function allSkipped(reason: string): BackgroundRefreshStepOutcome[] {
+  return BACKGROUND_REFRESH_STEP_ORDER.map((name) => ({ name, status: 'skipped', reason }));
+}
+
+function formatError(error: unknown): string {
+  return error instanceof Error && error.message ? error.message : String(error);
+}
+
+const READ_STEPS: ReadonlySet<BackgroundRefreshStepName> = new Set([
+  'delta_catch_up',
+  'read_prefetch',
+]);
+
+export async function runBackgroundRefresh(
+  options: RunBackgroundRefreshOptions,
+): Promise<BackgroundRefreshResult> {
+  const lockTimeoutMs = options.lockTimeoutMs ?? BACKGROUND_REFRESH_LOCK_TIMEOUT_MS;
+  const controller = new AbortController();
+  const outer = options.signal;
+  const onOuterAbort = () => controller.abort();
+  if (outer?.aborted) {
+    controller.abort();
+  } else {
+    outer?.addEventListener('abort', onOuterAbort, { once: true });
+  }
+
+  const skip = (
+    reason: BackgroundRefreshSkipReason,
+    taskResult: 'success' | 'failed' = 'success',
+    lowPower = false,
+  ): BackgroundRefreshResult => ({
+    taskResult,
+    skippedReason: reason,
+    lowPower,
+    steps: allSkipped(reason),
+  });
+
+  try {
+    if (controller.signal.aborted) {
+      return skip('aborted', 'failed');
+    }
+
+    let conditions = UNKNOWN_BACKGROUND_REFRESH_CONDITIONS;
+    if (options.readConditions) {
+      try {
+        conditions = await options.readConditions();
+      } catch {
+        conditions = UNKNOWN_BACKGROUND_REFRESH_CONDITIONS;
+      }
+    }
+    const lowPower = isLowPower(conditions);
+    if (conditions.networkConnected === false) {
+      return skip('offline', 'success', lowPower);
+    }
+
+    if (options.authSession.state.status !== 'signed_in') {
+      return skip('signed_out', 'success', lowPower);
+    }
+
+    const refresh = await options.authSession.refreshSession({ force: false, lockTimeoutMs });
+    if (refresh.status === 'transient_error') {
+      if (refresh.errorCode === AUTH_LOCK_TIMEOUT_ERROR_CODE) {
+        // The foreground app is refreshing right now; it will do this work itself.
+        return skip('auth_lock_busy', 'success', lowPower);
+      }
+      return skip('transient_auth_error', 'failed', lowPower);
+    }
+    if (refresh.status === 'app_too_old') {
+      options.onAppTooOld?.(refresh);
+      return skip('app_too_old', 'success', lowPower);
+    }
+    if (refresh.status === 'terminal_rejected') {
+      await options.onTerminalAuthRejection?.(refresh.reason);
+      return skip('terminal_rejected', 'success', lowPower);
+    }
+
+    const boundedAuthSession: BackgroundAuthSession = {
+      get state() {
+        return options.authSession.state;
+      },
+      getAccessToken: () => options.authSession.getAccessToken(),
+      refreshSession: (refreshOptions?: RefreshSessionOptions) =>
+        options.authSession.refreshSession({ ...refreshOptions, lockTimeoutMs }),
+    };
+
+    const steps: BackgroundRefreshStepOutcome[] = [];
+    let anyFailed = false;
+    for (const name of BACKGROUND_REFRESH_STEP_ORDER) {
+      if (controller.signal.aborted) {
+        steps.push({ name, status: 'skipped', reason: 'aborted' });
+        continue;
+      }
+      const handler = options.steps[name];
+      if (!handler) {
+        steps.push({ name, status: 'skipped', reason: 'not_configured' });
+        continue;
+      }
+      if (lowPower && READ_STEPS.has(name)) {
+        steps.push({ name, status: 'skipped', reason: 'low_power' });
+        continue;
+      }
+      try {
+        const outcome = await handler({
+          signal: controller.signal,
+          authSession: boundedAuthSession,
+        });
+        if (outcome === 'failed') {
+          anyFailed = true;
+          steps.push({ name, status: 'failed' });
+        } else {
+          steps.push({ name, status: 'completed' });
+        }
+      } catch (error) {
+        // A failed read never blocks the User's own writes in later steps.
+        anyFailed = true;
+        steps.push({ name, status: 'failed', reason: formatError(error) });
+      }
+    }
+
+    const aborted = controller.signal.aborted;
+    return {
+      taskResult: anyFailed || aborted ? 'failed' : 'success',
+      skippedReason: aborted ? 'aborted' : null,
+      lowPower,
+      steps,
+    };
+  } finally {
+    outer?.removeEventListener('abort', onOuterAbort);
+  }
+}
+
+const SAFE_NOTE_ACTIONS: ReadonlySet<string> = new Set(Object.values(NOTE_PENDING_ACTIONS));
+const SAFE_TASK_ACTIONS: ReadonlySet<string> = new Set(Object.values(TASK_PENDING_ACTIONS));
+const MAIL_TRIAGE_PREFIX = 'mail.triage.';
+const SENDING_MAIL_ACTIONS: ReadonlySet<string> = new Set([
+  MAIL_PENDING_ACTIONS.DRAFT_CREATE,
+  MAIL_PENDING_ACTIONS.DRAFT_UPDATE,
+  MAIL_PENDING_ACTIONS.DRAFT_SEND,
+  MAIL_PENDING_ACTIONS.INVITATION_RESPOND,
+]);
+
+/**
+ * `true` for Pending Changes a background wakeup may replay on its own: they change
+ * only the User's own data and never send anything to anyone. Mail drafts and sends
+ * go through the 24-hour send pass instead; invitation replies, Calendar changes
+ * with attendees or recurrence, and anything unknown wait for the foreground.
+ */
+export function isSafeBackgroundReplay(record: Pick<PendingChangeRecord, 'action' | 'payload'>): boolean {
+  const { action } = record;
+  if (SAFE_NOTE_ACTIONS.has(action) || SAFE_TASK_ACTIONS.has(action)) {
+    return true;
+  }
+  if (action.startsWith(MAIL_TRIAGE_PREFIX) && !SENDING_MAIL_ACTIONS.has(action)) {
+    return true;
+  }
+  return isPersonalSingleCalendarChange(action, record.payload);
+}
+
+interface ExpoNetworkLike {
+  getNetworkStateAsync(): Promise<{ isConnected?: boolean | null; isInternetReachable?: boolean | null }>;
+}
+
+interface ExpoBatteryLike {
+  getBatteryLevelAsync(): Promise<number>;
+  getBatteryStateAsync(): Promise<number>;
+  isLowPowerModeEnabledAsync(): Promise<boolean>;
+  BatteryState: { readonly CHARGING: number; readonly FULL: number };
+}
+
+/**
+ * Reads network and battery state from `expo-network` and `expo-battery`. Anything
+ * that cannot be read counts as unknown, which never blocks the pass on its own.
+ */
+export async function readDeviceBackgroundConditions(): Promise<BackgroundRefreshConditions> {
+  const [network, battery] = await Promise.all([
+    import('expo-network')
+      .then(async (mod) => {
+        const state = await (mod as unknown as ExpoNetworkLike).getNetworkStateAsync();
+        if (typeof state.isConnected !== 'boolean') {
+          return null;
+        }
+        return state.isConnected && state.isInternetReachable !== false;
+      })
+      .catch(() => null),
+    import('expo-battery')
+      .then(async (mod) => {
+        const Battery = mod as unknown as ExpoBatteryLike;
+        const [level, state, lowPowerMode] = await Promise.all([
+          Battery.getBatteryLevelAsync(),
+          Battery.getBatteryStateAsync(),
+          Battery.isLowPowerModeEnabledAsync(),
+        ]);
+        return {
+          // expo-battery reports -1 when the level is unknown (e.g. simulators).
+          batteryLevel: Number.isFinite(level) && level >= 0 ? level : null,
+          charging: state === Battery.BatteryState.CHARGING || state === Battery.BatteryState.FULL,
+          lowPowerMode: Boolean(lowPowerMode),
+        };
+      })
+      .catch(() => null),
+  ]);
+  return {
+    networkConnected: network,
+    batteryLevel: battery?.batteryLevel ?? null,
+    charging: battery?.charging ?? false,
+    lowPowerMode: battery?.lowPowerMode ?? false,
+  };
+}

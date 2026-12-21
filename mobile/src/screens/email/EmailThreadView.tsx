@@ -1619,11 +1619,6 @@ export function EmailThreadView({
           <Text style={[typography.bodyMedium, { color: colors.textPrimary }]}>
             Move to folder
           </Text>
-          <SheetDismissCloseButton
-            testID="email-reader-move-close"
-            onFallbackClose={() => setMoveOpen(false)}
-            iconColor={colors.textMuted}
-          />
         </View>
         <SwipeDismissSheetScrollView
           contentContainerStyle={[styles.sheetList, { paddingHorizontal: spacing.md }]}

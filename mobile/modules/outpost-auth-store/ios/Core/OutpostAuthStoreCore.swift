@@ -143,9 +143,15 @@ public final class OutpostAuthStoreCore: @unchecked Sendable {
         )
       }
       do {
-        return try self.lock.withLock {
+        return try self.lock.withLock(timeout: options.lockTimeoutSeconds) {
           self.performLockedRefresh(options: options, cancelToken: cancelToken)
         }
+      } catch AuthStoreError.lockTimedOut {
+        return .transientError(
+          message: "Another Outpost process is refreshing the sign-in; skipped this refresh.",
+          httpStatus: nil,
+          errorCode: "lock_timeout"
+        )
       } catch {
         return .transientError(
           message: "Failed to acquire refresh lock: \(error.localizedDescription)",

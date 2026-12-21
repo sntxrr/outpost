@@ -185,7 +185,8 @@ export interface DriveTransferManager {
   reconcileNativeTransfers(): Promise<void>;
   onNetworkKindChange(network: NetworkKind): Promise<void>;
   getAllowCellularLargeTransfers(): boolean;
-  setAllowCellularLargeTransfers(allow: boolean): void;
+  /** Updates the policy; turning it on starts transfers that were holding for Wi-Fi. */
+  setAllowCellularLargeTransfers(allow: boolean): Promise<void>;
 
   checkFolderOfflineSummary(
     folderId: string,
@@ -1378,6 +1379,22 @@ export function createDriveTransferManager(
     },
   });
 
+  /** Re-runs every transfer holding for Wi-Fi; each re-plans against the current network and setting. */
+  async function releaseWaitingWifiJobs(): Promise<void> {
+    const [waitingUploads, waitingDownloads] = await Promise.all([
+      options.uploadJobsStore.listUploadJobs({ status: 'waiting_wifi' }),
+      options.availableOfflineStore.listDownloadJobs({ status: 'waiting_wifi' }),
+    ]);
+    for (const job of waitingUploads) {
+      if (disposed) return;
+      await runUploadJob(job);
+    }
+    for (const job of waitingDownloads) {
+      if (disposed) return;
+      await executeDownloadJob(job);
+    }
+  }
+
   async function executeDownloadJob(
     job: DownloadJob,
     runOptions: { readonly forceCellular?: boolean; readonly ifNoneMatch?: string | null } = {},
@@ -2044,23 +2061,18 @@ export function createDriveTransferManager(
       if (disposed || (network !== 'wifi' && network !== 'ethernet')) {
         return;
       }
-      const [waitingUploads, waitingDownloads] = await Promise.all([
-        options.uploadJobsStore.listUploadJobs({ status: 'waiting_wifi' }),
-        options.availableOfflineStore.listDownloadJobs({ status: 'waiting_wifi' }),
-      ]);
-      for (const job of waitingUploads) {
-        if (disposed) return;
-        await runUploadJob(job);
-      }
-      for (const job of waitingDownloads) {
-        if (disposed) return;
-        await executeDownloadJob(job);
-      }
+      await releaseWaitingWifiJobs();
     },
 
     getAllowCellularLargeTransfers: () => allowCellularLargeTransfers,
-    setAllowCellularLargeTransfers(allow) {
+    async setAllowCellularLargeTransfers(allow) {
+      const wasAllowed = allowCellularLargeTransfers;
       allowCellularLargeTransfers = allow;
+      // Turning the switch on starts the transfers that were holding for Wi-Fi
+      // right away, so the User sees the change without leaving Settings.
+      if (allow && !wasAllowed && !disposed) {
+        await releaseWaitingWifiJobs();
+      }
     },
 
     async checkFolderOfflineSummary(folderId, checkOptions = {}) {

@@ -80,7 +80,6 @@ export {
   DEFAULT_OUTPOST_LINK_SCHEME,
   OFFLINE_UNAVAILABLE_OVERLAY_MESSAGE,
   OUTPOST_LINK_SCHEMES,
-  WAVE1_BUILT_APPS,
   buildOutpostOpenUrl,
   clearPendingOpenInAppTargets,
   closeAllOverlayDetails,
@@ -90,7 +89,6 @@ export {
   getOverlayDetailStack,
   isBuiltLinkApp,
   isBuiltLinkTargetKind,
-  isWave1BuiltApp,
   openInAppLink,
   parseOutpostLink,
   popOverlayDetail,
@@ -160,11 +158,6 @@ export {
   type OverlayDetailHostProps,
   type TaskDetailOverlayComponentProps,
 } from './OverlayDetailHost';
-export {
-  PlaceholderAppScreen,
-  type PlaceholderAppScreenProps,
-  type PlaceholderPreviewItem,
-} from './PlaceholderAppScreen';
 export {
   consumeSettingsSectionRequest,
   requestSettingsSection,

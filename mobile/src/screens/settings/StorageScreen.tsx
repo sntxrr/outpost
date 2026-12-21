@@ -1,24 +1,42 @@
 import { useQueryClient } from '@tanstack/react-query';
 import { HardDrive, RefreshCw, Trash2 } from 'lucide-react-native';
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   ActivityIndicator,
   Pressable,
   ScrollView,
   StyleSheet,
+  Switch,
   Text,
   View,
 } from 'react-native';
 
 import { useOptionalMobileRuntime } from '@/core';
-import type { MobileStorage, StorageUsageBytes } from '@/storage';
+import {
+  createDeviceSettingsStore,
+  DEVICE_SETTING_KEYS,
+  type DeviceSettingsStore,
+  type MobileStorage,
+} from '@/storage';
 import { SurfaceCard, SurfaceSection, WorkSurface } from '@/surfaces';
 import { useTheme } from '@/theme';
 
-import { clearRebuildableCache, formatStorageBytes } from './storage-service';
+import type { DriveTransferManager } from '../drive/drive-transfer-manager';
+import {
+  clearRebuildableCache,
+  formatStorageBytes,
+  loadStorageBreakdown,
+  removeAllOfflineCopies,
+  type StorageBreakdown,
+} from './storage-service';
 
 export interface StorageScreenProps {
   readonly storage?: MobileStorage | null;
+  /** Defaults to the signed-in runtime's Drive transfer manager. */
+  readonly driveTransferManager?: Pick<
+    DriveTransferManager,
+    'unmarkAvailableOffline' | 'getAllowCellularLargeTransfers' | 'setAllowCellularLargeTransfers'
+  > | null;
 }
 
 function useOptionalQueryClient() {
@@ -29,13 +47,29 @@ function useOptionalQueryClient() {
   }
 }
 
+function errorText(error: unknown, fallback: string): string {
+  return error instanceof Error && error.message ? error.message : fallback;
+}
+
+function pluralize(count: number, one: string, many: string): string {
+  return `${count} ${count === 1 ? one : many}`;
+}
+
 /**
- * User Settings -> Storage screen (#1047, ADR-0036):
- * Displays live rebuildable cache usage (`cache.db` + automatic file cache tier)
- * and lets the User clear rebuildable cache without signing out and without
- * touching `durable.db` (Pending Changes, uploads, Available Offline) or durable files.
+ * User Settings -> Storage (#1047, #1158, ADR-0036). One line per kind of data,
+ * so the User can see what each control frees:
+ * - Automatic cache (`Clear cache`): rebuildable copies; sign-in, Pending Changes,
+ *   queued uploads and Available Offline files are never touched.
+ * - Notes offline text: Note text kept for reading and searching offline (500 MiB cap).
+ * - Available Offline (`Remove offline copies`, after a confirmation): Drive files
+ *   the User chose to keep on this device. The files stay in Drive.
+ * - Total storage.
+ * - "Allow large transfers over cellular": saved per device and account, off by default.
  */
-export function StorageScreen({ storage: explicitStorage }: StorageScreenProps) {
+export function StorageScreen({
+  storage: explicitStorage,
+  driveTransferManager: explicitTransferManager,
+}: StorageScreenProps) {
   const mobileRuntime = useOptionalMobileRuntime();
   const queryClient = useOptionalQueryClient();
   const { theme } = useTheme();
@@ -43,27 +77,37 @@ export function StorageScreen({ storage: explicitStorage }: StorageScreenProps) 
 
   const storage =
     explicitStorage !== undefined ? explicitStorage : (mobileRuntime?.storage ?? null);
+  const transferManager =
+    explicitTransferManager !== undefined
+      ? explicitTransferManager
+      : (mobileRuntime?.driveTransferManager ?? null);
+  const deviceSettings = useMemo<DeviceSettingsStore | null>(
+    () => (storage ? createDeviceSettingsStore({ durableStore: storage.durable }) : null),
+    [storage],
+  );
 
-  const [usage, setUsage] = useState<StorageUsageBytes | null>(null);
-  const [loading, setLoading] = useState(false);
+  const [breakdown, setBreakdown] = useState<StorageBreakdown | null>(null);
+  const [loading, setLoading] = useState(Boolean(storage));
   const [clearing, setClearing] = useState(false);
-  const [statusMessage, setStatusMessage] = useState<string | null>(null);
+  const [confirmingRemove, setConfirmingRemove] = useState(false);
+  const [removing, setRemoving] = useState(false);
+  const [clearStatus, setClearStatus] = useState<string | null>(null);
+  const [removeStatus, setRemoveStatus] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [allowCellular, setAllowCellular] = useState(false);
+  const [savingCellular, setSavingCellular] = useState(false);
 
   const loadUsage = useCallback(async () => {
     if (!storage) {
-      setUsage(null);
+      setBreakdown(null);
       return;
     }
     setLoading(true);
     setErrorMessage(null);
     try {
-      const nextUsage = await storage.getStorageUsage();
-      setUsage(nextUsage);
+      setBreakdown(await loadStorageBreakdown(storage));
     } catch (error) {
-      setErrorMessage(
-        error instanceof Error ? error.message : 'Could not calculate local storage usage.',
-      );
+      setErrorMessage(errorText(error, 'Could not measure storage on this device.'));
     } finally {
       setLoading(false);
     }
@@ -74,19 +118,21 @@ export function StorageScreen({ storage: explicitStorage }: StorageScreenProps) 
       return;
     }
     let cancelled = false;
-    void storage
-      .getStorageUsage()
-      .then((nextUsage) => {
+    void loadStorageBreakdown(storage)
+      .then((next) => {
         if (!cancelled) {
-          setUsage(nextUsage);
+          setBreakdown(next);
           setErrorMessage(null);
         }
       })
       .catch((error: unknown) => {
         if (!cancelled) {
-          setErrorMessage(
-            error instanceof Error ? error.message : 'Could not calculate local storage usage.',
-          );
+          setErrorMessage(errorText(error, 'Could not measure storage on this device.'));
+        }
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setLoading(false);
         }
       });
     return () => {
@@ -94,30 +140,159 @@ export function StorageScreen({ storage: explicitStorage }: StorageScreenProps) 
     };
   }, [storage]);
 
+  useEffect(() => {
+    if (!deviceSettings) {
+      return;
+    }
+    let cancelled = false;
+    void deviceSettings
+      .getBoolean(DEVICE_SETTING_KEYS.allowCellularLargeTransfers, false)
+      .then((saved) => {
+        if (!cancelled) {
+          setAllowCellular(saved);
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [deviceSettings]);
+
   const handleClearCache = useCallback(async () => {
     if (!storage || clearing) {
       return;
     }
     setClearing(true);
     setErrorMessage(null);
-    setStatusMessage(null);
+    setClearStatus(null);
+    setRemoveStatus(null);
     try {
-      const { usageAfter } = await clearRebuildableCache({
-        storage,
-        queryClient,
-      });
-      setUsage(usageAfter);
-      setStatusMessage('Cache cleared. Your sign-in and offline changes were left untouched.');
-    } catch (error) {
-      setErrorMessage(
-        error instanceof Error ? error.message : 'Could not clear local cache.',
+      await clearRebuildableCache({ storage, queryClient });
+      setBreakdown(await loadStorageBreakdown(storage));
+      setClearStatus(
+        'Cache cleared. Your sign-in, offline changes and Available Offline files were kept.',
       );
+    } catch (error) {
+      setErrorMessage(errorText(error, 'Could not clear the cache.'));
     } finally {
       setClearing(false);
     }
   }, [storage, clearing, queryClient]);
 
-  const durableTotalBytes = usage ? usage.durableDbBytes + usage.durableFilesBytes : 0;
+  const handleRemoveOfflineCopies = useCallback(async () => {
+    if (!storage || !transferManager || removing) {
+      return;
+    }
+    setConfirmingRemove(false);
+    setRemoving(true);
+    setErrorMessage(null);
+    setClearStatus(null);
+    setRemoveStatus(null);
+    try {
+      const { removedCount, breakdownAfter } = await removeAllOfflineCopies({
+        storage,
+        driveTransferManager: transferManager,
+        queryClient,
+      });
+      setBreakdown(breakdownAfter);
+      setRemoveStatus(
+        `Removed ${pluralize(removedCount, 'offline copy', 'offline copies')} from this device. The files are still in Drive.`,
+      );
+    } catch (error) {
+      setErrorMessage(errorText(error, 'Could not remove offline copies.'));
+      void loadUsage();
+    } finally {
+      setRemoving(false);
+    }
+  }, [storage, transferManager, removing, queryClient, loadUsage]);
+
+  const handleToggleCellular = useCallback(
+    async (next: boolean) => {
+      if (!deviceSettings || savingCellular) {
+        return;
+      }
+      const previous = allowCellular;
+      setAllowCellular(next);
+      setSavingCellular(true);
+      setErrorMessage(null);
+      try {
+        await deviceSettings.setBoolean(DEVICE_SETTING_KEYS.allowCellularLargeTransfers, next);
+        await transferManager?.setAllowCellularLargeTransfers(next);
+      } catch (error) {
+        setAllowCellular(previous);
+        setErrorMessage(errorText(error, 'Could not save this setting.'));
+      } finally {
+        setSavingCellular(false);
+      }
+    },
+    [deviceSettings, savingCellular, allowCellular, transferManager],
+  );
+
+  const offlineItemCount = breakdown?.availableOfflineItemCount ?? 0;
+  const canRemoveOffline = Boolean(transferManager) && offlineItemCount > 0 && !removing;
+
+  const metricLine = (
+    testID: string,
+    label: string,
+    bytes: number | undefined,
+    detail?: string | null,
+  ) => (
+    <View style={styles.metricRow}>
+      <View style={styles.metricCopy}>
+        <Text style={[typography.bodyMedium, { color: colors.textPrimary }]}>{label}</Text>
+        {detail ? (
+          <Text style={[typography.caption, { color: colors.textSecondary }]}>{detail}</Text>
+        ) : null}
+      </View>
+      <Text
+        testID={testID}
+        style={[typography.mono, styles.tabular, { color: colors.textPrimary }]}
+      >
+        {formatStorageBytes(bytes ?? 0)}
+      </Text>
+    </View>
+  );
+
+  const actionButton = (options: {
+    readonly testID: string;
+    readonly label: string;
+    readonly busyLabel: string;
+    readonly busy: boolean;
+    readonly disabled: boolean;
+    readonly destructive?: boolean;
+    readonly onPress: () => void;
+  }) => {
+    const tint = options.destructive ? colors.statusErr : colors.textPrimary;
+    return (
+      <Pressable
+        testID={options.testID}
+        onPress={options.onPress}
+        disabled={options.disabled}
+        accessibilityRole="button"
+        accessibilityLabel={options.label}
+        accessibilityState={{ disabled: options.disabled, busy: options.busy }}
+        style={({ pressed }) => [
+          styles.actionButton,
+          {
+            borderColor: colors.borderStrong,
+            backgroundColor: pressed ? colors.bgHover : colors.bgSubtle,
+            opacity: options.disabled ? 0.5 : 1,
+          },
+        ]}
+      >
+        {options.busy ? (
+          <ActivityIndicator size="small" color={tint} />
+        ) : (
+          <Trash2 size={15} color={tint} strokeWidth={1.9} />
+        )}
+        <Text style={[typography.bodyMedium, { color: tint }]}>
+          {options.busy ? options.busyLabel : options.label}
+        </Text>
+      </Pressable>
+    );
+  };
+
+  const divider = { borderTopWidth: 1, borderTopColor: colors.borderHairline, paddingTop: spacing.sm };
 
   return (
     <WorkSurface testID="storage-screen">
@@ -129,8 +304,8 @@ export function StorageScreen({ storage: explicitStorage }: StorageScreenProps) 
         showsVerticalScrollIndicator={false}
       >
         <SurfaceSection
-          title="On-device cache"
-          description="Cached copies from your Instance that can be rebuilt anytime."
+          title="On this device"
+          description="What Outpost keeps on this device for your account."
           grouped
         >
           <View
@@ -146,7 +321,7 @@ export function StorageScreen({ storage: explicitStorage }: StorageScreenProps) 
             <View style={styles.toolbarTitle}>
               <HardDrive size={15} color={colors.accentText} strokeWidth={1.9} />
               <Text style={[typography.caption, { color: colors.textSecondary }]}>
-                Rebuildable cache
+                Storage use
               </Text>
             </View>
             <Pressable
@@ -154,7 +329,7 @@ export function StorageScreen({ storage: explicitStorage }: StorageScreenProps) 
               onPress={() => void loadUsage()}
               disabled={loading || !storage}
               accessibilityRole="button"
-              accessibilityLabel="Refresh storage usage"
+              accessibilityLabel="Refresh storage use"
               style={({ pressed }) => [
                 styles.inlineButton,
                 {
@@ -168,93 +343,160 @@ export function StorageScreen({ storage: explicitStorage }: StorageScreenProps) 
             </Pressable>
           </View>
 
-          {loading && !usage ? (
+          {!storage ? (
+            <SurfaceCard testID="storage-unavailable" isLast>
+              <Text style={[typography.secondary, { color: colors.textSecondary }]}>
+                Sign in to an Outpost Instance to see and manage storage on this device.
+              </Text>
+            </SurfaceCard>
+          ) : loading && !breakdown ? (
             <SurfaceCard testID="storage-loading" isLast>
               <View style={styles.loadingRow}>
                 <ActivityIndicator size="small" color={colors.accentText} />
                 <Text style={[typography.secondary, { color: colors.textSecondary }]}>
-                  Measuring on-device cache…
+                  Measuring storage…
                 </Text>
               </View>
             </SurfaceCard>
-          ) : !storage ? (
-            <SurfaceCard testID="storage-unavailable" isLast>
-              <Text style={[typography.secondary, { color: colors.textSecondary }]}>
-                Sign in to an Outpost Instance to inspect and manage local cache storage.
-              </Text>
-            </SurfaceCard>
           ) : (
             <SurfaceCard testID="storage-usage-card" isLast>
-              <View style={{ gap: spacing.sm }}>
-                <View style={styles.metricRow}>
-                  <Text style={[typography.bodySemibold, { color: colors.textPrimary }]}>
-                    Total cache size
-                  </Text>
-                  <Text
-                    testID="storage-total-cache-size"
-                    style={[typography.mono, styles.tabular, { color: colors.accentText }]}
-                  >
-                    {formatStorageBytes(usage?.totalCacheBytes ?? 0)}
-                  </Text>
-                </View>
-
-                <View style={[styles.metricRow, { borderTopWidth: 1, borderTopColor: colors.borderHairline, paddingTop: spacing.sm }]}>
-                  <Text style={[typography.secondary, { color: colors.textSecondary }]}>
-                    Cache database
-                  </Text>
-                  <Text
-                    testID="storage-cache-db-size"
-                    style={[typography.monoSmall, styles.tabular, { color: colors.textPrimary }]}
-                  >
-                    {formatStorageBytes(usage?.cacheDbBytes ?? 0)}
-                  </Text>
-                </View>
-
-                <View style={styles.metricRow}>
-                  <Text style={[typography.secondary, { color: colors.textSecondary }]}>
-                    Cached previews &amp; attachments
-                  </Text>
-                  <Text
-                    testID="storage-automatic-files-size"
-                    style={[typography.monoSmall, styles.tabular, { color: colors.textPrimary }]}
-                  >
-                    {formatStorageBytes(usage?.automaticCacheBytes ?? 0)}
-                  </Text>
-                </View>
-
-                <Pressable
-                  testID="storage-clear-cache-button"
-                  onPress={() => void handleClearCache()}
-                  disabled={clearing}
-                  accessibilityRole="button"
-                  accessibilityLabel="Clear cache"
-                  style={({ pressed }) => [
-                    styles.clearButton,
-                    {
-                      borderColor: colors.borderStrong,
-                      backgroundColor: pressed ? colors.bgHover : colors.bgSubtle,
-                      opacity: clearing ? 0.55 : 1,
-                    },
-                  ]}
-                >
-                  {clearing ? (
-                    <ActivityIndicator size="small" color={colors.textPrimary} />
-                  ) : (
-                    <Trash2 size={15} color={colors.textPrimary} strokeWidth={1.9} />
+              <View style={{ gap: spacing.md }}>
+                <View style={{ gap: spacing.xs }}>
+                  {metricLine(
+                    'storage-automatic-cache-size',
+                    'Automatic cache',
+                    breakdown?.automaticCacheBytes,
+                    'Copies of mail, events, previews and attachments. Outpost downloads them again when needed.',
                   )}
-                  <Text style={[typography.bodyMedium, { color: colors.textPrimary }]}>
-                    {clearing ? 'Clearing cache…' : 'Clear cache'}
-                  </Text>
-                </Pressable>
+                  {actionButton({
+                    testID: 'storage-clear-cache-button',
+                    label: 'Clear cache',
+                    busyLabel: 'Clearing cache…',
+                    busy: clearing,
+                    disabled: clearing,
+                    onPress: () => void handleClearCache(),
+                  })}
+                  {clearStatus ? (
+                    <Text
+                      testID="storage-clear-status"
+                      style={[typography.caption, { color: colors.statusOk }]}
+                    >
+                      {clearStatus}
+                    </Text>
+                  ) : null}
+                </View>
 
-                {statusMessage ? (
-                  <Text
-                    testID="storage-clear-status"
-                    style={[typography.caption, { color: colors.statusOk }]}
-                  >
-                    {statusMessage}
+                <View style={[{ gap: spacing.xs }, divider]}>
+                  {metricLine(
+                    'storage-notes-offline-size',
+                    'Notes offline text',
+                    breakdown?.notesOfflineBytes,
+                    breakdown
+                      ? pluralize(breakdown.notesOfflineCount, 'note', 'notes')
+                      : null,
+                  )}
+                  <Text style={[typography.caption, { color: colors.textSecondary }]}>
+                    Note text kept for reading and searching offline, up to 500 MB.
                   </Text>
-                ) : null}
+                </View>
+
+                <View style={[{ gap: spacing.xs }, divider]}>
+                  {metricLine(
+                    'storage-available-offline-size',
+                    'Available Offline',
+                    breakdown?.availableOfflineBytes,
+                    breakdown
+                      ? pluralize(breakdown.availableOfflineItemCount, 'item', 'items')
+                      : null,
+                  )}
+                  <Text style={[typography.caption, { color: colors.textSecondary }]}>
+                    Drive files and folders you chose to keep on this device. Clear cache never
+                    removes them.
+                  </Text>
+                  {confirmingRemove ? (
+                    <View
+                      testID="storage-remove-offline-confirm"
+                      style={[
+                        styles.confirmPanel,
+                        { borderColor: colors.borderStrong, backgroundColor: colors.bgSubtle },
+                      ]}
+                    >
+                      <Text style={[typography.secondary, { color: colors.textPrimary }]}>
+                        Remove {pluralize(offlineItemCount, 'offline copy', 'offline copies')} from
+                        this device? The files stay in Drive, and you can make them Available
+                        Offline again later.
+                      </Text>
+                      <View style={styles.confirmActions}>
+                        <Pressable
+                          testID="storage-remove-offline-cancel"
+                          onPress={() => setConfirmingRemove(false)}
+                          accessibilityRole="button"
+                          accessibilityLabel="Keep offline copies"
+                          style={({ pressed }) => [
+                            styles.confirmButton,
+                            {
+                              borderColor: colors.borderHairline,
+                              backgroundColor: pressed ? colors.bgHover : colors.bgElevated,
+                            },
+                          ]}
+                        >
+                          <Text style={[typography.bodyMedium, { color: colors.textPrimary }]}>
+                            Cancel
+                          </Text>
+                        </Pressable>
+                        <Pressable
+                          testID="storage-remove-offline-confirm-button"
+                          onPress={() => void handleRemoveOfflineCopies()}
+                          accessibilityRole="button"
+                          accessibilityLabel="Remove offline copies"
+                          style={({ pressed }) => [
+                            styles.confirmButton,
+                            {
+                              borderColor: colors.statusErr,
+                              backgroundColor: pressed ? colors.bgHover : colors.bgElevated,
+                            },
+                          ]}
+                        >
+                          <Text style={[typography.bodyMedium, { color: colors.statusErr }]}>
+                            Remove
+                          </Text>
+                        </Pressable>
+                      </View>
+                    </View>
+                  ) : (
+                    actionButton({
+                      testID: 'storage-remove-offline-button',
+                      label: 'Remove offline copies',
+                      busyLabel: 'Removing offline copies…',
+                      busy: removing,
+                      disabled: !canRemoveOffline,
+                      destructive: true,
+                      onPress: () => setConfirmingRemove(true),
+                    })
+                  )}
+                  {removeStatus ? (
+                    <Text
+                      testID="storage-remove-offline-status"
+                      style={[typography.caption, { color: colors.statusOk }]}
+                    >
+                      {removeStatus}
+                    </Text>
+                  ) : null}
+                </View>
+
+                <View style={divider}>
+                  <View style={styles.metricRow}>
+                    <Text style={[typography.bodySemibold, { color: colors.textPrimary }]}>
+                      Total storage
+                    </Text>
+                    <Text
+                      testID="storage-total-size"
+                      style={[typography.mono, styles.tabular, { color: colors.accentText }]}
+                    >
+                      {formatStorageBytes(breakdown?.totalBytes ?? 0)}
+                    </Text>
+                  </View>
+                </View>
 
                 {errorMessage ? (
                   <Text
@@ -271,21 +513,29 @@ export function StorageScreen({ storage: explicitStorage }: StorageScreenProps) 
 
         {storage ? (
           <SurfaceSection
-            title="Protected offline data"
-            description="Pending Changes, queued uploads, and files saved for offline use are never removed by Clear cache."
+            title="Transfers"
+            description="Drive uploads and offline downloads over 100 MB wait for Wi-Fi unless you allow them on cellular."
             grouped
           >
             <SurfaceCard isLast>
-              <View style={styles.metricRow}>
-                <Text style={[typography.secondary, { color: colors.textSecondary }]}>
-                  Pending changes &amp; offline files
-                </Text>
-                <Text
-                  testID="storage-durable-size"
-                  style={[typography.monoSmall, styles.tabular, { color: colors.textPrimary }]}
-                >
-                  {formatStorageBytes(durableTotalBytes)}
-                </Text>
+              <View style={styles.switchRow}>
+                <View style={styles.metricCopy}>
+                  <Text style={[typography.bodyMedium, { color: colors.textPrimary }]}>
+                    Allow large transfers over cellular
+                  </Text>
+                  <Text style={[typography.caption, { color: colors.textSecondary }]}>
+                    Saved on this device only.
+                  </Text>
+                </View>
+                <Switch
+                  testID="storage-cellular-switch"
+                  value={allowCellular}
+                  disabled={savingCellular || !deviceSettings}
+                  onValueChange={(next) => void handleToggleCellular(next)}
+                  accessibilityLabel="Allow large transfers over cellular"
+                  trackColor={{ false: colors.borderHairline, true: colors.accent }}
+                  thumbColor={colors.bgElevated}
+                />
               </View>
             </SurfaceCard>
           </SurfaceSection>
@@ -326,10 +576,14 @@ const styles = StyleSheet.create({
     justifyContent: 'space-between',
     gap: 12,
   },
+  metricCopy: {
+    flex: 1,
+    gap: 2,
+  },
   tabular: {
     fontVariant: ['tabular-nums'],
   },
-  clearButton: {
+  actionButton: {
     marginTop: 4,
     minHeight: 42,
     borderWidth: 1,
@@ -338,5 +592,30 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     gap: 8,
     paddingHorizontal: 14,
+  },
+  confirmPanel: {
+    marginTop: 4,
+    borderWidth: 1,
+    padding: 12,
+    gap: 10,
+  },
+  confirmActions: {
+    flexDirection: 'row',
+    justifyContent: 'flex-end',
+    gap: 8,
+  },
+  confirmButton: {
+    minHeight: 40,
+    minWidth: 88,
+    borderWidth: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 14,
+  },
+  switchRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 12,
   },
 });

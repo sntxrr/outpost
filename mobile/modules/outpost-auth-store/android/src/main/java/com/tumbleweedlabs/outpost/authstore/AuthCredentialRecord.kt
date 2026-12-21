@@ -157,7 +157,9 @@ data class RefreshOptions(
   val protocolRevision: Int = DEFAULT_PROTOCOL_REVISION,
   val deviceName: String? = null,
   val devicePlatform: String? = null,
-  val appVersion: String? = null
+  val appVersion: String? = null,
+  /** Gives up on the refresh lock after this many ms (`null` waits). Background refreshes use 3000. */
+  val lockTimeoutMs: Long? = null
 ) {
   companion object {
     const val DEFAULT_LEEWAY_SECONDS: Long = 60L
@@ -172,6 +174,7 @@ data class RefreshOptions(
       val deviceName = map["deviceName"] as? String
       val devicePlatform = map["devicePlatform"] as? String
       val appVersion = map["appVersion"] as? String
+      val lockTimeoutMs = (map["lockTimeoutMs"] as? Number)?.toLong()?.takeIf { it >= 0 }
       return RefreshOptions(
         force = force,
         staleAccessToken = staleAccessToken,
@@ -179,7 +182,8 @@ data class RefreshOptions(
         protocolRevision = protocolRevision,
         deviceName = deviceName,
         devicePlatform = devicePlatform,
-        appVersion = appVersion
+        appVersion = appVersion,
+        lockTimeoutMs = lockTimeoutMs
       )
     }
   }
