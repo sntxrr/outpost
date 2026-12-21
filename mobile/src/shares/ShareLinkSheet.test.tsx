@@ -2,7 +2,7 @@ import type { OutpostApiClient } from '@outpost/api-client';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react-native';
 import React from 'react';
-import { Alert } from 'react-native';
+import { Alert, Keyboard } from 'react-native';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 
 import { ThemeProvider } from '@/theme';
@@ -274,6 +274,7 @@ describe('ShareLinkSheet', () => {
 
   it('uses shared ConfirmSheet (never Alert.alert) for Remove password and Revoke, with explicit sheet height detents', async () => {
     const alertSpy = jest.spyOn(Alert, 'alert').mockImplementation(() => undefined);
+    const keyboardDismissSpy = jest.spyOn(Keyboard, 'dismiss').mockImplementation(() => undefined);
     try {
       const server = fakeServer({ links: [shareLink()] });
       // Omit `actions` so default behavior runs (in-sheet ConfirmSheet, never Alert.alert).
@@ -291,9 +292,19 @@ describe('ShareLinkSheet', () => {
       expect(typeof flattened.height).toBe('number');
       expect(Number(flattened.height)).toBeGreaterThan(0);
 
-      // Remove password -> ConfirmSheet -> Cancel keeps password.
+      // Remove password -> dismisses keyboard, opens inline ConfirmSheet without double bottom safe-area inset, never Alert.alert.
       await fireEvent.press(screen.getByTestId('share-link-sheet-remove-password-shr_1'));
       expect(await screen.findByTestId('share-link-sheet-confirm')).toBeTruthy();
+      expect(keyboardDismissSpy).toHaveBeenCalledTimes(1);
+      const confirmSurface = screen.getByTestId('share-link-sheet-confirm-sheet');
+      const confirmStyle = Object.assign(
+        {},
+        ...(Array.isArray(confirmSurface.props.style)
+          ? confirmSurface.props.style.flat().filter(Boolean)
+          : [confirmSurface.props.style]),
+      ) as Record<string, unknown>;
+      // Outer ShareLinkSheet already applied METRICS.insets.bottom (34); inner ConfirmSheet must not double-pad it.
+      expect(Number(confirmStyle.paddingBottom)).toBeLessThan(METRICS.insets.bottom);
       expect(screen.getByText('Remove password?')).toBeTruthy();
       expect(alertSpy).not.toHaveBeenCalled();
 
@@ -320,6 +331,7 @@ describe('ShareLinkSheet', () => {
 
       await view.unmount();
     } finally {
+      keyboardDismissSpy.mockRestore();
       alertSpy.mockRestore();
     }
   });

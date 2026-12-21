@@ -11,7 +11,7 @@ export interface MarkdownConflictSheetProps {
   readonly draft: string;
   readonly busy?: boolean;
   readonly error?: string | null;
-  /** Present inside a native `<Modal>` (pass `false` when already inside `PreviewFrame`'s `<Modal>`). */
+  /** Present inside a native `<Modal>` (defaults to `true` so it covers the full preview including toolbar). */
   readonly useModal?: boolean;
   readonly onReloadLatest: () => void;
   readonly onOverwrite: () => void;
@@ -34,7 +34,7 @@ export function MarkdownConflictSheet({
   draft,
   busy = false,
   error,
-  useModal = false,
+  useModal = true,
   onReloadLatest,
   onOverwrite,
   onRetryLatest,

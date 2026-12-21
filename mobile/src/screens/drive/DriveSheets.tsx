@@ -528,7 +528,7 @@ function DriveFolderPickerBody({
     setNewFolderError(null);
     try {
       const created = await createDriveFolder(apiClient, newFolderName.trim(), current?.id ?? null);
-      await invalidateDriveQueries(queryClient);
+      void invalidateDriveQueries(queryClient);
       if (!mountedRef.current) {
         return;
       }
@@ -566,14 +566,21 @@ function DriveFolderPickerBody({
         {current ? (
           <Pressable
             testID={`${testID}-up`}
+            disabled={creatingFolder}
             onPress={() => {
+              if (creatingFolder) return;
               userNavigatedRef.current = true;
               closeNewFolderForm();
               setTrail((prev) => prev.slice(0, -1));
             }}
             accessibilityRole="button"
             accessibilityLabel="Up one folder"
-            style={({ pressed }) => [styles.iconButton, { borderRadius: radii.sm }, pressed && { backgroundColor: colors.bgHover }]}
+            accessibilityState={{ disabled: creatingFolder }}
+            style={({ pressed }) => [
+              styles.iconButton,
+              { borderRadius: radii.sm, opacity: creatingFolder ? 0.45 : 1 },
+              pressed && !creatingFolder && { backgroundColor: colors.bgHover },
+            ]}
           >
             <ChevronLeft size={20} color={colors.accentText} />
           </Pressable>
@@ -731,14 +738,21 @@ function DriveFolderPickerBody({
         renderItem={({ item: folder }) => (
           <Pressable
             testID={`${testID}-folder-${folder.id}`}
+            disabled={creatingFolder}
             onPress={() => {
+              if (creatingFolder) return;
               userNavigatedRef.current = true;
               closeNewFolderForm();
               setTrail((prev) => [...prev, { id: folder.id, name: folder.name }]);
             }}
             accessibilityRole="button"
             accessibilityLabel={`Open ${folder.name}`}
-            style={({ pressed }) => [styles.actionRow, { paddingHorizontal: spacing.lg }, pressed && { backgroundColor: colors.bgHover }]}
+            accessibilityState={{ disabled: creatingFolder }}
+            style={({ pressed }) => [
+              styles.actionRow,
+              { paddingHorizontal: spacing.lg, opacity: creatingFolder ? 0.5 : 1 },
+              pressed && !creatingFolder && { backgroundColor: colors.bgHover },
+            ]}
           >
             <Folder size={18} color={colors.accentText} />
             <Text numberOfLines={1} style={[typography.body, styles.flex, { color: colors.textPrimary }]}>

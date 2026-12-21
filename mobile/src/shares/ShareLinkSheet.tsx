@@ -5,6 +5,7 @@ import { Link2, Lock } from 'lucide-react-native';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
+  Keyboard,
   Platform,
   Pressable,
   Share,
@@ -14,6 +15,7 @@ import {
   TextInput,
   View,
 } from 'react-native';
+import { SafeAreaInsetsContext } from 'react-native-safe-area-context';
 
 import { CalendarDatePickerModal, CalendarTimePickerModal } from '@/calendar-primitives/DateTimePickerModal';
 import { getDeviceTimeZone, instantToWallClock } from '@/calendar-primitives/timezone';
@@ -45,6 +47,8 @@ import {
   type ShareLink,
   type UpdateShareLinkInput,
 } from './share-links';
+
+const ZERO_SAFE_AREA_INSETS = { top: 0, right: 0, bottom: 0, left: 0 } as const;
 
 /** The Drive file or folder (a Note is a Drive file) being shared. */
 export interface ShareLinkTarget {
@@ -200,6 +204,7 @@ function ShareLinkSheetBody({
       if (actions.confirm) {
         return actions.confirm(options);
       }
+      Keyboard.dismiss();
       return new Promise<boolean>((resolve) => {
         setPendingConfirm((prev) => {
           prev?.resolve(false);
@@ -616,19 +621,21 @@ function ShareLinkSheetBody({
       testID={testID}
     >
       {body}
-      <ConfirmSheet
-        visible={pendingConfirm !== null}
-        title={pendingConfirm?.title ?? ''}
-        message={pendingConfirm?.message ?? null}
-        confirmLabel={pendingConfirm?.confirmLabel ?? 'Confirm'}
-        cancelLabel="Cancel"
-        tone="danger"
-        useModal={false}
-        onConfirm={() => settlePendingConfirm(true)}
-        onCancel={() => settlePendingConfirm(false)}
-        onDismiss={() => settlePendingConfirm(false)}
-        testID={`${testID}-confirm`}
-      />
+      <SafeAreaInsetsContext.Provider value={ZERO_SAFE_AREA_INSETS}>
+        <ConfirmSheet
+          visible={pendingConfirm !== null}
+          title={pendingConfirm?.title ?? ''}
+          message={pendingConfirm?.message ?? null}
+          confirmLabel={pendingConfirm?.confirmLabel ?? 'Confirm'}
+          cancelLabel="Cancel"
+          tone="danger"
+          useModal={false}
+          onConfirm={() => settlePendingConfirm(true)}
+          onCancel={() => settlePendingConfirm(false)}
+          onDismiss={() => settlePendingConfirm(false)}
+          testID={`${testID}-confirm`}
+        />
+      </SafeAreaInsetsContext.Provider>
     </SwipeDismissSheet>
   );
 }

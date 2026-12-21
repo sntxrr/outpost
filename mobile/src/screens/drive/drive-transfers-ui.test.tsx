@@ -821,4 +821,39 @@ describe('Drive Transfers UI and extensions', () => {
       alertSpy.mockRestore();
     }
   });
+
+  it('renders only a single ConfirmSheet when multiple DriveOfflineConfirmHost overlays are stacked', async () => {
+    const { manager } = createFakeTransferManager();
+    const unregister = registerBackgroundAvailableOffline(manager);
+    try {
+      const ext = getDriveExtensions();
+      const view = await render(
+        <SafeAreaProvider initialMetrics={SAFE_AREA_METRICS}>
+          <ThemeProvider initialMode="light">
+            <DriveOfflineConfirmHost />
+            <DriveOfflineConfirmHost />
+          </ThemeProvider>
+        </SafeAreaProvider>,
+      );
+
+      let result: boolean | null = null;
+      await act(async () => {
+        void ext
+          .confirmAvailableOffline!({
+            item: { id: 'fld_stacked', kind: 'folder', name: 'Stacked Archive', path: 'Stacked Archive', size_bytes: 0 },
+          })
+          .then((value) => {
+            result = value;
+          });
+      });
+
+      expect(await screen.findAllByTestId('drive-offline-confirm-sheet')).toHaveLength(1);
+      await fireEvent.press(screen.getByTestId('drive-offline-confirm-sheet-confirm'));
+      await waitFor(() => expect(result).toBe(true));
+
+      await view.unmount();
+    } finally {
+      unregister();
+    }
+  });
 });

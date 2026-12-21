@@ -8,6 +8,7 @@ import { fireEvent, render, screen, waitFor } from '@testing-library/react-nativ
 import React from 'react';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 
+import type { CoreRuntimeContextValue } from '@/core';
 import {
   openCacheDatabase,
   upsertDriveItemsFromListing,
@@ -19,6 +20,19 @@ import { ThemeProvider } from '@/theme';
 import { DriveFilePickerSheet } from './DriveFilePickerSheet';
 import { DriveFolderPickerSheet } from './DriveSheets';
 import { clearDrivePickerMemory } from './drive-picker-memory';
+
+let mockCoreRuntimeOverride: CoreRuntimeContextValue | null = null;
+jest.mock('@/core/root-providers', () => {
+  const actual = jest.requireActual<typeof import('@/core/root-providers')>('@/core/root-providers');
+  return new Proxy(actual, {
+    get(target, prop, receiver) {
+      if (prop === 'useOptionalCoreRuntime') {
+        return () => mockCoreRuntimeOverride ?? target.useOptionalCoreRuntime();
+      }
+      return Reflect.get(target, prop, receiver);
+    },
+  });
+});
 
 type Item = components['schemas']['Item'];
 
@@ -53,6 +67,7 @@ function makeFile(id: string, name: string, sizeBytes: number, parentId?: string
 
 function createFakeDriveClient(options?: {
   readonly failCreateFolderMessage?: string;
+  readonly holdCreateFolder?: () => Promise<void>;
 }) {
   const root: Item[] = [
     makeFolder('fld_projects', 'Projects'),
@@ -94,6 +109,9 @@ function createFakeDriveClient(options?: {
       const rawBody = req ? await req.text() : typeof init?.body === 'string' ? init.body : '{}';
       const body = JSON.parse(rawBody || '{}') as { name: string; parent_id?: string };
       createdRequests.push(body);
+      if (options?.holdCreateFolder) {
+        await options.holdCreateFolder();
+      }
       if (options?.failCreateFolderMessage) {
         return new Response(
           JSON.stringify({ detail: options.failCreateFolderMessage }),
@@ -415,6 +433,94 @@ describe('DriveFolderPickerSheet and DriveFilePickerSheet', () => {
     expect(screen.getByTestId('drive-folder-picker-current').props.children).toBe('All files');
 
     await errorView.unmount();
+    queryClient.clear();
+  });
+
+  it('disables Up and folder navigation while creating a folder and disables New folder when reachability is offline', async () => {
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    // 1. Live apiClient + reachability 'offline' disables New folder cleanly.
+    const { apiClient: liveClient } = createFakeDriveClient();
+    mockCoreRuntimeOverride = {
+      reachability: { status: 'offline' },
+    } as unknown as CoreRuntimeContextValue;
+    try {
+      const offlineReachView = await render(
+        <SafeAreaProvider initialMetrics={SAFE_AREA_METRICS}>
+          <ThemeProvider initialMode="light">
+            <QueryClientProvider client={queryClient}>
+              <DriveFolderPickerSheet
+                visible
+                title="Save to Drive"
+                confirmLabel="Save"
+                apiClient={liveClient}
+                onConfirm={() => undefined}
+                onDismiss={() => undefined}
+              />
+            </QueryClientProvider>
+          </ThemeProvider>
+        </SafeAreaProvider>,
+      );
+      expect(
+        screen.getByTestId('drive-folder-picker-new-folder-button').props.accessibilityState?.disabled,
+      ).toBe(true);
+      await offlineReachView.unmount();
+    } finally {
+      mockCoreRuntimeOverride = null;
+    }
+
+    // 2. While folder creation is in flight, Up button and folder rows are disabled so trail cannot drift.
+    let releaseCreate!: () => void;
+    const createGate = new Promise<void>((resolve) => {
+      releaseCreate = resolve;
+    });
+    const { apiClient: heldClient } = createFakeDriveClient({
+      holdCreateFolder: () => createGate,
+    });
+
+    const view = await render(
+      <SafeAreaProvider initialMetrics={SAFE_AREA_METRICS}>
+        <ThemeProvider initialMode="light">
+          <QueryClientProvider client={queryClient}>
+            <DriveFolderPickerSheet
+              visible
+              title="Move item"
+              confirmLabel="Move"
+              apiClient={heldClient}
+              onConfirm={() => undefined}
+              onDismiss={() => undefined}
+            />
+          </QueryClientProvider>
+        </ThemeProvider>
+      </SafeAreaProvider>,
+    );
+
+    await fireEvent.press(await screen.findByTestId('drive-folder-picker-folder-fld_projects'));
+    expect(await screen.findByTestId('drive-folder-picker-folder-fld_invoices')).toBeTruthy();
+
+    await fireEvent.press(screen.getByTestId('drive-folder-picker-new-folder-button'));
+    await fireEvent.changeText(screen.getByTestId('drive-folder-picker-new-folder-input'), 'Archive');
+    fireEvent.press(screen.getByTestId('drive-folder-picker-new-folder-submit'));
+
+    await waitFor(() =>
+      expect(screen.getByTestId('drive-folder-picker-up').props.accessibilityState?.disabled).toBe(true),
+    );
+    expect(
+      screen.getByTestId('drive-folder-picker-folder-fld_invoices').props.accessibilityState?.disabled,
+    ).toBe(true);
+
+    // Tapping Up while creating must not navigate away from Projects.
+    await fireEvent.press(screen.getByTestId('drive-folder-picker-up'));
+    expect(screen.getByTestId('drive-folder-picker-current').props.children).toBe('Projects');
+
+    releaseCreate();
+    await waitFor(() =>
+      expect(screen.getByTestId('drive-folder-picker-current').props.children).toBe('Archive'),
+    );
+
+    await view.unmount();
     queryClient.clear();
   });
 

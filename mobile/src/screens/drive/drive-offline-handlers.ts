@@ -72,11 +72,24 @@ interface PendingOfflineConfirmEntry {
   readonly resolve: (accepted: boolean) => void;
 }
 
+export interface PendingOfflineConfirmSnapshot {
+  readonly request: DriveOfflineConfirmRequest | null;
+  readonly activeHostId: string | null;
+}
+
 let pendingOfflineConfirm: PendingOfflineConfirmEntry | null = null;
-let offlineConfirmHostCount = 0;
+let offlineConfirmHostStack: readonly string[] = [];
+let offlineConfirmSnapshot: PendingOfflineConfirmSnapshot = {
+  request: null,
+  activeHostId: null,
+};
 const offlineConfirmListeners = new Set<() => void>();
 
 function emitOfflineConfirmChange(): void {
+  offlineConfirmSnapshot = {
+    request: pendingOfflineConfirm?.request ?? null,
+    activeHostId: offlineConfirmHostStack.at(-1) ?? null,
+  };
   for (const listener of [...offlineConfirmListeners]) {
     listener();
   }
@@ -85,17 +98,22 @@ function emitOfflineConfirmChange(): void {
 /**
  * Registers a UI host (such as `DriveOfflineConfirmHost`) capable of presenting
  * large-folder Available Offline confirmations through shared `ConfirmSheet`.
+ * Tracks a LIFO stack so only the topmost mounted host renders the modal when
+ * overlays are stacked.
  */
-export function registerOfflineConfirmHost(): () => void {
-  offlineConfirmHostCount += 1;
+export function registerOfflineConfirmHost(hostId: string): () => void {
+  offlineConfirmHostStack = [...offlineConfirmHostStack.filter((id) => id !== hostId), hostId];
+  emitOfflineConfirmChange();
   return () => {
-    offlineConfirmHostCount = Math.max(0, offlineConfirmHostCount - 1);
-    if (offlineConfirmHostCount === 0 && pendingOfflineConfirm) {
+    offlineConfirmHostStack = offlineConfirmHostStack.filter((id) => id !== hostId);
+    if (offlineConfirmHostStack.length === 0 && pendingOfflineConfirm) {
       const active = pendingOfflineConfirm;
       pendingOfflineConfirm = null;
       emitOfflineConfirmChange();
       active.resolve(false);
+      return;
     }
+    emitOfflineConfirmChange();
   };
 }
 
@@ -106,8 +124,12 @@ export function subscribePendingOfflineConfirm(listener: () => void): () => void
   };
 }
 
+export function getPendingOfflineConfirmSnapshot(): PendingOfflineConfirmSnapshot {
+  return offlineConfirmSnapshot;
+}
+
 export function getPendingOfflineConfirm(): DriveOfflineConfirmRequest | null {
-  return pendingOfflineConfirm?.request ?? null;
+  return offlineConfirmSnapshot.request;
 }
 
 export function settlePendingOfflineConfirm(accepted: boolean): void {
@@ -121,14 +143,14 @@ export function settlePendingOfflineConfirm(accepted: boolean): void {
 }
 
 /**
- * Prompts via the mounted `DriveOfflineConfirmHost` (`ConfirmSheet`), never `Alert.alert`.
+ * Prompts via the topmost mounted `DriveOfflineConfirmHost` (`ConfirmSheet`), never `Alert.alert`.
  * Fails closed (`false`) when no UI host is mounted so large downloads never proceed
  * unconfirmed and callers never hang.
  */
 export function requestBackgroundOfflineConfirm(
   request: DriveOfflineConfirmRequest,
 ): Promise<boolean> {
-  if (offlineConfirmHostCount <= 0) {
+  if (offlineConfirmHostStack.length === 0) {
     return Promise.resolve(false);
   }
   return new Promise<boolean>((resolve) => {

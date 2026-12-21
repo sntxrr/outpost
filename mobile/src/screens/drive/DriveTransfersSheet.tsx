@@ -8,7 +8,7 @@ import {
   Wifi,
   X,
 } from 'lucide-react-native';
-import React, { useEffect, useState, useSyncExternalStore } from 'react';
+import React, { useEffect, useId, useState, useSyncExternalStore } from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
 
 import {
@@ -25,7 +25,7 @@ import {
   describeOfflineConfirmRequest,
   driveDownloadProgressKey,
   driveUploadProgressKey,
-  getPendingOfflineConfirm,
+  getPendingOfflineConfirmSnapshot,
   registerOfflineConfirmHost,
   settlePendingOfflineConfirm,
   subscribePendingOfflineConfirm,
@@ -744,18 +744,21 @@ export function DriveOfflineConfirmSheet({
 
 /**
  * Mounts a `ConfirmSheet` host for background large-folder Available Offline prompts
- * triggered outside the Drive tab (e.g. from `DriveOverlayPreview`).
+ * triggered outside the Drive tab (e.g. from `DriveOverlayPreview`). Only the single
+ * topmost mounted host renders the sheet so stacked overlays never mount duplicate modals.
  */
 export function DriveOfflineConfirmHost() {
-  useEffect(() => registerOfflineConfirmHost(), []);
-  const request = useSyncExternalStore(
+  const hostId = useId();
+  useEffect(() => registerOfflineConfirmHost(hostId), [hostId]);
+  const snapshot = useSyncExternalStore(
     subscribePendingOfflineConfirm,
-    getPendingOfflineConfirm,
-    getPendingOfflineConfirm,
+    getPendingOfflineConfirmSnapshot,
+    getPendingOfflineConfirmSnapshot,
   );
+  const isActiveHost = snapshot.activeHostId === hostId;
   return (
     <DriveOfflineConfirmSheet
-      request={request}
+      request={isActiveHost ? snapshot.request : null}
       onConfirm={() => settlePendingOfflineConfirm(true)}
       onCancel={() => settlePendingOfflineConfirm(false)}
     />

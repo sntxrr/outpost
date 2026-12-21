@@ -1224,4 +1224,46 @@ describe('DriveScreen (live Drive browser)', () => {
       alertSpy.mockRestore();
     }
   });
+
+  it('presents Share Link Trash ConfirmSheet inside full-screen PreviewFrame Modal (never a conflicting sibling Modal on iOS)', async () => {
+    const alertSpy = jest.spyOn(Alert, 'alert').mockImplementation(() => undefined);
+    try {
+      const server = createFakeDriveServer({ trashImpactShares: 1 });
+      const { view } = await renderDrive({ apiClient: server.apiClient });
+      await screen.findByText('Report.pdf');
+
+      // Open Report.pdf into full-screen PreviewFrame Modal.
+      await fireEvent.press(screen.getByTestId('drive-row-itm_report-press'));
+      const previewModal = await screen.findByTestId('drive-document-preview-modal');
+      expect(previewModal).toBeTruthy();
+
+      // Open preview ⋯ menu -> Move to Trash.
+      await fireEvent.press(screen.getByTestId('drive-document-preview-more'));
+      await fireEvent.press(await screen.findByTestId('drive-document-preview-more-sheet-action-trash'));
+
+      // ConfirmSheet renders INSIDE PreviewFrame's Modal (no sibling Modal on iOS, never Alert.alert).
+      const confirmInsidePreview = await within(previewModal).findByTestId('drive-confirm-sheet');
+      expect(confirmInsidePreview).toBeTruthy();
+      expect(screen.getAllByTestId('drive-confirm-sheet')).toHaveLength(1);
+      expect(alertSpy).not.toHaveBeenCalled();
+
+      // Cancelling closes ConfirmSheet and keeps PreviewFrame open.
+      await fireEvent.press(screen.getByTestId('drive-confirm-sheet-cancel'));
+      await waitFor(() => expect(screen.queryByTestId('drive-confirm-sheet')).toBeNull());
+      expect(screen.getByTestId('drive-document-preview-modal')).toBeTruthy();
+      expect(server.state.trashed.has('itm_report')).toBe(false);
+
+      // Confirming trashes the file and closes the preview.
+      await fireEvent.press(screen.getByTestId('drive-document-preview-more'));
+      await fireEvent.press(await screen.findByTestId('drive-document-preview-more-sheet-action-trash'));
+      await fireEvent.press(await within(previewModal).findByTestId('drive-confirm-sheet-confirm'));
+      await waitFor(() => expect(server.state.trashed.has('itm_report')).toBe(true));
+      await waitFor(() => expect(screen.queryByTestId('drive-document-preview-modal')).toBeNull());
+      expect(alertSpy).not.toHaveBeenCalled();
+
+      await view.unmount();
+    } finally {
+      alertSpy.mockRestore();
+    }
+  });
 });

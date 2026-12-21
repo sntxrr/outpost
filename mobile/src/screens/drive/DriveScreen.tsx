@@ -126,6 +126,7 @@ import {
 } from './drive-queries';
 import {
   DrivePreviewHost,
+  useHasActivePreviewModal,
   type DrivePreviewItemActions,
   type DrivePreviewRequest,
 } from './preview-host';
@@ -326,6 +327,8 @@ export function DriveScreen({
   const [trashBusyId, setTrashBusyId] = useState<string | null>(null);
   const [pendingConfirm, setPendingConfirm] = useState<PendingDriveConfirm | null>(null);
   const pendingConfirmRef = useRef<PendingDriveConfirm | null>(null);
+  const hasActivePreviewModal = useHasActivePreviewModal();
+  const renderConfirmInPreview = preview !== null && hasActivePreviewModal;
   const [rowResetVersions, setRowResetVersions] = useState<Readonly<Record<string, number>>>({});
   const [settlingOfflineTrashIds, setSettlingOfflineTrashIds] = useState<ReadonlySet<string>>(
     () => new Set(),
@@ -1277,6 +1280,34 @@ export function DriveScreen({
     canQueueOfflineTrash: canTrashOffline,
   });
 
+  const previewConfirmOverlay = useMemo(
+    () =>
+      renderConfirmInPreview ? (
+        <ConfirmSheet
+          visible={pendingConfirm !== null}
+          title={pendingConfirm?.title ?? ''}
+          message={pendingConfirm?.message ?? null}
+          confirmLabel={pendingConfirm?.confirmLabel ?? 'Confirm'}
+          cancelLabel={pendingConfirm?.cancelLabel ?? 'Cancel'}
+          tone={pendingConfirm?.tone ?? 'danger'}
+          useModal={false}
+          onConfirm={() => settlePendingConfirm(true)}
+          onCancel={() => settlePendingConfirm(false)}
+          onDismiss={() => settlePendingConfirm(false)}
+          testID="drive-confirm-sheet"
+        />
+      ) : null,
+    [pendingConfirm, renderConfirmInPreview, settlePendingConfirm],
+  );
+
+  const cancelPreviewConfirmOverlay = useCallback(() => {
+    if (!pendingConfirm) {
+      return false;
+    }
+    settlePendingConfirm(false);
+    return true;
+  }, [pendingConfirm, settlePendingConfirm]);
+
   const previewItemActions = useMemo<DrivePreviewItemActions>(
     () => ({
       onRename: (item) => {
@@ -1309,8 +1340,18 @@ export function DriveScreen({
       onTrash: (item) => moveToTrash([item]),
       sharingAvailable,
       canTrashOffline,
+      confirmOverlay: previewConfirmOverlay,
+      onCancelConfirmOverlay: cancelPreviewConfirmOverlay,
     }),
-    [canTrashOffline, moveToTrash, sharingAvailable, toggleAvailableOffline, toggleStar],
+    [
+      canTrashOffline,
+      cancelPreviewConfirmOverlay,
+      moveToTrash,
+      previewConfirmOverlay,
+      sharingAvailable,
+      toggleAvailableOffline,
+      toggleStar,
+    ],
   );
 
   const newMenuActions = useMemo<DriveSheetAction[]>(() => {
@@ -1680,18 +1721,20 @@ export function DriveScreen({
         onNavigate={(item) => setPreview((prev) => (prev ? { ...prev, item } : prev))}
       />
       <DriveShareProgressSheet state={fileShare.progressState} onCancel={fileShare.cancel} />
-      <ConfirmSheet
-        visible={pendingConfirm !== null}
-        title={pendingConfirm?.title ?? ''}
-        message={pendingConfirm?.message ?? null}
-        confirmLabel={pendingConfirm?.confirmLabel ?? 'Confirm'}
-        cancelLabel={pendingConfirm?.cancelLabel ?? 'Cancel'}
-        tone={pendingConfirm?.tone ?? 'danger'}
-        onConfirm={() => settlePendingConfirm(true)}
-        onCancel={() => settlePendingConfirm(false)}
-        onDismiss={() => settlePendingConfirm(false)}
-        testID="drive-confirm-sheet"
-      />
+      {!renderConfirmInPreview ? (
+        <ConfirmSheet
+          visible={pendingConfirm !== null}
+          title={pendingConfirm?.title ?? ''}
+          message={pendingConfirm?.message ?? null}
+          confirmLabel={pendingConfirm?.confirmLabel ?? 'Confirm'}
+          cancelLabel={pendingConfirm?.cancelLabel ?? 'Cancel'}
+          tone={pendingConfirm?.tone ?? 'danger'}
+          onConfirm={() => settlePendingConfirm(true)}
+          onCancel={() => settlePendingConfirm(false)}
+          onDismiss={() => settlePendingConfirm(false)}
+          testID="drive-confirm-sheet"
+        />
+      ) : null}
       {transferManager ? (
         <DriveTransfersHost
           manager={transferManager}

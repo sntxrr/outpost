@@ -41,7 +41,7 @@ import { chromeMetrics, useTheme } from '@/theme';
 
 import { DriveShareProgressSheet, type DriveFileShareProgressState } from '../drive-file-share';
 import { NEEDS_CONNECTION, canAddToTasks, type DriveItem } from '../drive-logic';
-import type { DrivePreviewItemActions } from '../preview-host';
+import { registerActivePreviewModal, type DrivePreviewItemActions } from '../preview-host';
 
 const LIVE_SHARE_TARGET = {} as const;
 const NOOP = () => undefined;
@@ -167,10 +167,14 @@ export function PreviewFrame({
   const pressedBg = media ? 'rgba(255,255,255,0.16)' : colors.bgHover;
 
   // Embedded previews are already presented inside OverlayDetailHost, so fire onShown on mount.
+  // Non-embedded previews own a full-screen native `<Modal>`: register so sibling ConfirmSheets
+  // mount inside this modal instead of conflicting as a sibling `<Modal>` on iOS.
   useEffect(() => {
     if (embedded) {
       onShown?.();
+      return undefined;
     }
+    return registerActivePreviewModal();
   }, [embedded, onShown]);
 
   const moreActions = useMemo<ActionSheetAction[]>(() => {
@@ -433,6 +437,7 @@ export function PreviewFrame({
         state={shareProgress}
         onCancel={onCancelShare ?? NOOP}
       />
+      {itemActions?.confirmOverlay ?? null}
     </>
   );
 
@@ -462,7 +467,12 @@ export function PreviewFrame({
       animationType={transparentBackdrop ? 'fade' : 'slide'}
       presentationStyle={transparentBackdrop ? 'overFullScreen' : 'fullScreen'}
       supportedOrientations={MODAL_SUPPORTED_ORIENTATIONS}
-      onRequestClose={onClose}
+      onRequestClose={() => {
+        if (itemActions?.onCancelConfirmOverlay?.()) {
+          return;
+        }
+        onClose();
+      }}
       onShow={onShown}
     >
       {/* A Modal is its own native root: gestures inside it need their own handler root.

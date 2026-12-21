@@ -488,7 +488,6 @@ export function MarkdownFilePreview({
           draft={snapshot.draft}
           busy={conflict.busy}
           error={conflict.error}
-          useModal={embedded}
           onReloadLatest={reloadLatest}
           onOverwrite={overwrite}
           onRetryLatest={loadLatest}
