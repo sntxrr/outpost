@@ -208,9 +208,13 @@ export interface DriveBulkPlan {
   readonly canCopy: boolean;
   readonly canTrash: boolean;
   readonly canTag: boolean;
+  readonly canRename: boolean;
+  readonly canShareFile: boolean;
   /** Star when any selected item is unstarred, else unstar. */
   readonly starTarget: boolean;
   readonly canStar: boolean;
+  /** Mark offline when any selected item is not marked, else remove all from Offline. */
+  readonly offlineTarget: boolean;
   /** Add to Tasks only works on exactly one file. */
   readonly canAddToTasks: boolean;
   /** Plain-language reason the write actions are off (`"Needs connection"`). */
@@ -222,21 +226,34 @@ export const NEEDS_CONNECTION = 'Needs connection';
 /** What the 3-icon + `⋯` bulk bar can do with the selection right now. */
 export function planDriveBulkActions(
   items: readonly DriveItem[],
-  options: { readonly isOffline: boolean },
+  options: {
+    readonly isOffline: boolean;
+    readonly markedOfflineIds?: ReadonlySet<string>;
+    readonly canQueueOfflineTrash?: boolean;
+  },
 ): DriveBulkPlan {
   const count = items.length;
   const online = !options.isOffline;
   const some = count > 0;
   const writable = online && some;
+  const single = count === 1 ? items[0]! : null;
+  const markedOfflineIds = options.markedOfflineIds;
+  const offlineTarget =
+    markedOfflineIds && some
+      ? items.some((item) => !markedOfflineIds.has(item.id))
+      : true;
   return {
     count,
     canMove: writable,
     canCopy: writable,
-    canTrash: writable,
+    canTrash: some && (online || Boolean(options.canQueueOfflineTrash)),
     canTag: writable && count <= 100,
+    canRename: online && single !== null,
+    canShareFile: single !== null && single.kind === 'file',
     canStar: writable,
     starTarget: items.some((item) => !item.starred),
-    canAddToTasks: online && count === 1 && canAddToTasks(items[0]),
+    offlineTarget,
+    canAddToTasks: online && single !== null && canAddToTasks(single),
     disabledReason: some && !online ? NEEDS_CONNECTION : null,
   };
 }

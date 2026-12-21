@@ -25,6 +25,10 @@ import {
   confirmSaveWithoutNotifyingAttendees,
 } from './calendar-replay-rules';
 import type { PendingChangesEngine } from './engine';
+import {
+  confirmDriveTrashRevokesShares,
+  isHeldDriveTrashShareItem,
+} from './drive-replay-rules';
 import { confirmNoteDeleteRevokesShares, isHeldNoteDeleteShareItem } from './notes-replay-rules';
 import type { PendingChangesSnapshot } from './types';
 
@@ -89,7 +93,11 @@ export function listHeldAttendeeNotifyCalendarItems(
  * Share Link.
  */
 export function isHeldForegroundPromptItem(record: PendingChangeRecord): boolean {
-  return isHeldAttendeeNotifyCalendarItem(record) || isHeldNoteDeleteShareItem(record);
+  return (
+    isHeldAttendeeNotifyCalendarItem(record) ||
+    isHeldNoteDeleteShareItem(record) ||
+    isHeldDriveTrashShareItem(record)
+  );
 }
 
 export function listHeldForegroundPromptItems(
@@ -330,11 +338,22 @@ export function PendingCalendarConfirmPrompt({
     setBusyAction('delete_anyway');
     setErrorMessage(null);
     try {
-      await confirmNoteDeleteRevokesShares(engine, activeItem.id);
-      void queryClient?.invalidateQueries({ queryKey: ['notes'] });
+      if (isHeldDriveTrashShareItem(activeItem)) {
+        await confirmDriveTrashRevokesShares(engine, activeItem.id);
+        void queryClient?.invalidateQueries({ queryKey: ['drive'] });
+      } else {
+        await confirmNoteDeleteRevokesShares(engine, activeItem.id);
+        void queryClient?.invalidateQueries({ queryKey: ['notes'] });
+      }
       onDeleteConfirmed?.(activeItem);
     } catch (error) {
-      setErrorMessage(error instanceof Error ? error.message : 'Unable to delete this note.');
+      setErrorMessage(
+        error instanceof Error
+          ? error.message
+          : isHeldDriveTrashShareItem(activeItem)
+            ? 'Unable to move this item to Trash.'
+            : 'Unable to delete this note.',
+      );
     } finally {
       busyRef.current = false;
       setBusyAction(null);
@@ -362,13 +381,17 @@ export function PendingCalendarConfirmPrompt({
   }
 
   const isNoteDelete = isHeldNoteDeleteShareItem(activeItem);
+  const isDriveTrash = isHeldDriveTrashShareItem(activeItem);
+  const isShareHoldDelete = isNoteDelete || isDriveTrash;
   const buttonRadius = effectiveSurface === 'flat' ? radii.none : radii.sm;
   const sheetTestID = isPhone ? 'calendar-confirm-phone-sheet' : 'calendar-confirm-dialog';
 
-  if (isNoteDelete) {
+  if (isShareHoldDelete) {
     const shareCount = heldShareCount(activeItem);
     const noteTitle = resolveNoteItemTitle(activeItem);
-    const noteDeleteCount = heldItems.filter(isHeldNoteDeleteShareItem).length;
+    const shareHoldCount = heldItems.filter(
+      (item) => isHeldNoteDeleteShareItem(item) || isHeldDriveTrashShareItem(item),
+    ).length;
     return (
       <SwipeDismissSheet
         visible
@@ -391,10 +414,10 @@ export function PendingCalendarConfirmPrompt({
         >
           <View style={styles.headerCopy}>
             <Text accessibilityRole="header" style={[typography.heading, { color: colors.textPrimary }]}>
-              Delete shared note?
+              {isDriveTrash ? 'Move shared item to Trash?' : 'Delete shared note?'}
             </Text>
             <Text style={[typography.secondary, { color: colors.textSecondary }]}>
-              {`You deleted this note while offline. It has ${
+              {`You deleted this ${isDriveTrash ? 'item' : 'note'} while offline. It has ${
                 shareCount === 1 ? 'an active Share Link' : `${shareCount} active Share Links`
               }, so deleting it now stops ${shareCount === 1 ? 'that link' : 'those links'} from working.`}
             </Text>
@@ -423,9 +446,9 @@ export function PendingCalendarConfirmPrompt({
                 {noteTitle}
               </Text>
             </View>
-            {noteDeleteCount > 1 ? (
+            {shareHoldCount > 1 ? (
               <Text style={[typography.caption, { color: colors.textSecondary }]}>
-                {`1 of ${noteDeleteCount} held note deletes`}
+                {`1 of ${shareHoldCount} held ${isDriveTrash ? 'item' : 'note'} deletes`}
               </Text>
             ) : null}
           </View>

@@ -1,19 +1,39 @@
+import { File } from 'expo-file-system';
+
 import {
   decodeUtf8Prefix,
   DrivePreviewNeedsConnectionError,
+  DriveShareCancelledError,
   driveFileCacheLocation,
   ensureLocalDriveFile,
+  hasLocalDriveFile,
   loadDriveImage,
   loadDriveText,
   parseDelimitedRows,
   parseRetryAfterMs,
   resolveDriveMediaSource,
 } from './drive-file-source';
-import { buildScopedCacheKey } from '@/storage/scoped-cache-file';
+import { buildScopedCacheKey, downloadScopedCacheFile } from '@/storage/scoped-cache-file';
 
 import { createFakeEnv, driveFile, fakeResponse, offlineFile } from './preview-test-utils';
 
-jest.mock('expo-file-system', () => ({ File: jest.fn() }));
+jest.mock('expo-file-system', () => {
+  const FileMock = jest.fn().mockImplementation((...parts: unknown[]) => {
+    const uri = parts
+      .map((part) => (typeof part === 'string' ? part : (part as { uri?: string })?.uri ?? ''))
+      .join('/');
+    return {
+      uri,
+      size: 12,
+      delete: jest.fn(),
+      move: jest.fn(async () => undefined),
+    };
+  });
+  Object.assign(FileMock, {
+    downloadFileAsync: jest.fn(),
+  });
+  return { File: FileMock, Directory: jest.fn(), Paths: { cache: 'file:///cache' } };
+});
 
 const photo = driveFile('itm_photo', 'Beach.jpg', { size_bytes: 4_000_000 });
 
@@ -242,5 +262,99 @@ describe('Drive preview file source', () => {
       ['a', 'b'],
       ['c', 'd'],
     ]);
+  });
+
+  it('reports local availability, forwards progress/signal, cleans up temp files on non-LRU download, and throws DriveShareCancelledError on abort', async () => {
+    const fileItem = driveFile('itm_vid', 'Demo.mp4', { size_bytes: 1000 });
+    const progressEvents: { bytesWritten: number; totalBytes: number }[] = [];
+    const deleteSpy = jest.fn();
+    const downloadToCache = jest.fn(async (input: {
+      subDir: string;
+      filename: string;
+      onProgress?: (p: { bytesWritten: number; totalBytes: number }) => void;
+      signal?: AbortSignal;
+    }) => {
+      input.onProgress?.({ bytesWritten: 500, totalBytes: 1000 });
+      if (input.signal?.aborted) {
+        const err = new Error('Aborted');
+        err.name = 'AbortError';
+        throw err;
+      }
+      input.onProgress?.({ bytesWritten: 1000, totalBytes: 1000 });
+      return {
+        status: 'downloaded' as const,
+        uri: `file:///tmp/${input.subDir}/${input.filename}`,
+        file: { uri: `file:///tmp/${input.subDir}/${input.filename}`, delete: deleteSpy },
+        evictedKeys: [],
+      };
+    });
+
+    const { env } = createFakeEnv({ downloadToCache });
+    expect(await hasLocalDriveFile(env, fileItem)).toBe(false);
+
+    // Without automaticFileCache, cleanup deletes the temporary downloaded file.
+    const noCacheEnv = { ...env, automaticFileCache: null };
+    const result = await ensureLocalDriveFile(noCacheEnv, fileItem, {
+      isOffline: false,
+      onProgress: (p) => progressEvents.push(p),
+    });
+    expect(progressEvents).toEqual([
+      { bytesWritten: 500, totalBytes: 1000 },
+      { bytesWritten: 1000, totalBytes: 1000 },
+    ]);
+    expect(typeof result.cleanup).toBe('function');
+    result.cleanup?.();
+    expect(deleteSpy).toHaveBeenCalledTimes(1);
+
+    // Aborted download throws DriveShareCancelledError.
+    const controller = new AbortController();
+    controller.abort();
+    await expect(
+      ensureLocalDriveFile(env, fileItem, { isOffline: false, signal: controller.signal }),
+    ).rejects.toBeInstanceOf(DriveShareCancelledError);
+
+    // Available Offline copy reports locally available and never has temp cleanup.
+    const disk = new Map([['file:///durable/available-offline/Demo.mp4', new Uint8Array([1, 2])]]);
+    const offline = createFakeEnv({ disk, offlineFiles: [offlineFile('itm_vid', 'Demo.mp4')] });
+    expect(await hasLocalDriveFile(offline.env, fileItem)).toBe(true);
+    const localOffline = await ensureLocalDriveFile(offline.env, fileItem, { isOffline: true });
+    expect(localOffline.cleanup).toBeUndefined();
+  });
+
+  it('stages streamToDisk downloads into a unique .part file so cancelling never deletes or evicts the live target cache file', async () => {
+    const removeSpy = jest.fn(async () => undefined);
+    const fakeCache = {
+      automaticCacheDir: 'file:///cache/auto',
+      get: jest.fn(async () => null),
+      remove: removeSpy,
+      registerExistingFile: jest.fn(async () => ({ evictedKeys: [] })),
+    };
+    const downloadMock = (File as unknown as { downloadFileAsync: jest.Mock }).downloadFileAsync;
+    let downloadedDest: { uri: string; delete: jest.Mock } | undefined;
+    downloadMock.mockImplementationOnce(async (_url: string, dest: { uri: string; delete: jest.Mock }) => {
+      downloadedDest = dest;
+      const err = new Error('Cancelled');
+      err.name = 'AbortError';
+      throw err;
+    });
+
+    const controller = new AbortController();
+    await expect(
+      downloadScopedCacheFile({
+        automaticCache: fakeCache as unknown as Parameters<typeof downloadScopedCacheFile>[0]['automaticCache'],
+        automaticCacheDir: 'file:///cache/auto',
+        subDir: 'drive-files/itm_1',
+        filename: 'Report.pdf',
+        url: 'https://outpost.example.test/api/v1/drive/items/itm_1/content',
+        streamToDisk: true,
+        signal: controller.signal,
+      }),
+    ).rejects.toThrow('Cancelled');
+
+    // Download targeted a unique .part staging file and only that staging file was deleted.
+    expect(downloadedDest?.uri).toContain('.Report.pdf.part-');
+    expect(downloadedDest?.delete).toHaveBeenCalledTimes(1);
+    // Live cache entry for Report.pdf was NOT evicted.
+    expect(removeSpy).not.toHaveBeenCalled();
   });
 });

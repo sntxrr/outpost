@@ -28,6 +28,21 @@ export interface DrivePreviewRequest {
   readonly siblings: readonly DriveItem[];
 }
 
+export interface DrivePreviewItemActions {
+  readonly onRename?: (item: DriveItem) => void;
+  readonly onMove?: (item: DriveItem) => void;
+  readonly onCopy?: (item: DriveItem) => void;
+  readonly onToggleStar?: (item: DriveItem) => void | Promise<void>;
+  readonly onToggleAvailableOffline?: (item: DriveItem) => void | Promise<void>;
+  readonly onShareLink?: (item: DriveItem) => void;
+  readonly onAddToTasks?: (item: DriveItem) => void;
+  readonly onTrash?: (item: DriveItem) => void | boolean | Promise<void | boolean>;
+  /** Whether Outpost Share Links are enabled for this workspace. */
+  readonly sharingAvailable?: boolean;
+  /** Whether Trash can be queued while offline (when `queueEngine` is wired). */
+  readonly canTrashOffline?: boolean;
+}
+
 export interface DrivePreviewRenderProps {
   readonly request: DrivePreviewRequest;
   readonly apiClient: OutpostApiClient | null;
@@ -40,6 +55,8 @@ export interface DrivePreviewRenderProps {
   readonly onOpenDetails: (item: DriveItem) => void;
   /** Move to another file in `siblings` (image pager). */
   readonly onNavigate: (item: DriveItem) => void;
+  /** Full Drive item actions surfaced in `PreviewFrame`'s toolbar (`Share Link`) and `⋯` menu. */
+  readonly itemActions?: DrivePreviewItemActions;
   /**
    * When `true`, renders inline inside a parent container (such as `OverlayDetailHost`)
    * without wrapping in a separate full-screen `<Modal>` or drawing a duplicate Close button.

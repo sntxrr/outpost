@@ -9,7 +9,12 @@ import { invalidateQueriesForOperationalEvent } from '@/sync/invalidation';
 import { ThemeProvider } from '@/theme';
 
 import type { DriveItem } from '../drive-logic';
-import { DrivePreviewHost, registerDrivePreviewRenderer, resetDrivePreviewRenderers } from '../preview-host';
+import {
+  DrivePreviewHost,
+  registerDrivePreviewRenderer,
+  resetDrivePreviewRenderers,
+  type DrivePreviewItemActions,
+} from '../preview-host';
 import { DrivePreviewEnvProvider } from './preview-env';
 import { createFakeEnv, driveFile, fakeResponse, offlineFile } from './preview-test-utils';
 
@@ -161,7 +166,9 @@ interface RenderOptions {
   readonly route?: ApiRoute;
   readonly env?: ReturnType<typeof createFakeEnv>;
   readonly isOffline?: boolean;
+  readonly isAvailableOffline?: boolean;
   readonly embedded?: boolean;
+  readonly itemActions?: DrivePreviewItemActions;
 }
 
 const queryClients: QueryClient[] = [];
@@ -177,7 +184,9 @@ async function renderPreview({
   route = () => undefined,
   env = createFakeEnv(),
   isOffline = false,
+  isAvailableOffline = false,
   embedded = false,
+  itemActions,
 }: RenderOptions) {
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: Infinity } } });
   queryClients.push(queryClient);
@@ -194,8 +203,9 @@ async function renderPreview({
               request={{ item, siblings }}
               apiClient={api.apiClient}
               isOffline={isOffline}
-              isAvailableOffline={false}
+              isAvailableOffline={isAvailableOffline}
               embedded={embedded}
+              itemActions={itemActions}
               onClose={onClose}
               onNavigate={onNavigate}
               onOpenDetails={onOpenDetails}
@@ -653,6 +663,41 @@ describe('Drive native previews', () => {
         framed: false,
       });
     });
+
+    it('saves pending edits before Move to Trash and does not fire a stale PUT on unmount', async () => {
+      const callOrder: string[] = [];
+      const onTrash = jest.fn(async () => {
+        callOrder.push('trash');
+        screen.unmount();
+        return true;
+      });
+      const { api } = await renderPreview({
+        item: md,
+        itemActions: { onTrash },
+        route: (method, path) => {
+          if (method === 'GET' && path === '/api/v1/notes/itm_md') return json(noteDoc('base', '"v1"'));
+          if (method === 'PUT' && path === '/api/v1/notes/itm_md') {
+            callOrder.push('put');
+            return json(saveResult('"v2"'));
+          }
+          return undefined;
+        },
+      });
+
+      await screen.findByTestId('mock-md-editor');
+      const props = mockEditorProps[mockEditorProps.length - 1]!;
+      await act(async () => (props.onChangeMarkdown as (text: string) => void)('latest unsaved edits'));
+      mockFlushMarkdown.mockResolvedValueOnce('latest unsaved edits');
+
+      await fireEvent.press(screen.getByTestId('drive-md-preview-more'));
+      await fireEvent.press(await screen.findByTestId('drive-md-preview-more-sheet-action-trash'));
+
+      await waitFor(() => expect(onTrash).toHaveBeenCalledTimes(1));
+      expect(callOrder).toEqual(['put', 'trash']);
+      const puts = api.calls.filter((call) => call.method === 'PUT');
+      expect(puts).toHaveLength(1);
+      expect(JSON.parse(puts[0]!.body!)).toEqual({ content: 'latest unsaved edits' });
+    });
   });
 
   it('still lets a registered renderer take over a file type', async () => {
@@ -662,5 +707,107 @@ describe('Drive native previews', () => {
     await renderPreview({ item: driveFile('itm_a', 'Beach.jpg') });
     expect(screen.getByText('Custom viewer')).toBeTruthy();
     expect(screen.queryByTestId('drive-image-preview')).toBeNull();
+  });
+
+  it('offers Share file…, Share Link (when enabled), and a full ⋯ ActionSheet menu on PreviewFrame', async () => {
+    const note = driveFile('itm_txt', 'Brief.txt', { starred: false });
+    const fetchImpl = jest.fn(async () => fakeResponse({ status: 200, body: 'Hello Drive' }));
+    const env = createFakeEnv({ fetchImpl });
+    const itemActions: DrivePreviewItemActions = {
+      onRename: jest.fn(),
+      onMove: jest.fn(),
+      onCopy: jest.fn(),
+      onToggleStar: jest.fn(),
+      onToggleAvailableOffline: jest.fn(),
+      onShareLink: jest.fn(),
+      onAddToTasks: jest.fn(),
+      onTrash: jest.fn(),
+      sharingAvailable: true,
+    };
+
+    await renderPreview({
+      item: note,
+      env,
+      isAvailableOffline: false,
+      itemActions,
+      route: (method, path) =>
+        path === '/api/v1/drive/items/itm_txt/metadata'
+          ? json(metadataFor(note, { handler: 'text', category: 'text' }))
+          : undefined,
+    });
+
+    // Toolbar exposes Share file…, Share Link, Details, and ⋯ More.
+    expect(await screen.findByTestId('drive-text-preview-share')).toBeTruthy();
+    expect(screen.getByTestId('drive-text-preview-share-link')).toBeTruthy();
+    expect(screen.getByTestId('drive-text-preview-more')).toBeTruthy();
+
+    await fireEvent.press(screen.getByTestId('drive-text-preview-share-link'));
+    expect(itemActions.onShareLink).toHaveBeenCalledWith(note);
+
+    // Open ⋯ ActionSheet and verify all Drive item actions are present.
+    await fireEvent.press(screen.getByTestId('drive-text-preview-more'));
+    expect(await screen.findByTestId('drive-text-preview-more-sheet')).toBeTruthy();
+    expect(screen.getByTestId('drive-text-preview-more-sheet-action-rename')).toBeTruthy();
+    expect(screen.getByTestId('drive-text-preview-more-sheet-action-move')).toBeTruthy();
+    expect(screen.getByTestId('drive-text-preview-more-sheet-action-copy')).toBeTruthy();
+    expect(screen.getByTestId('drive-text-preview-more-sheet-action-star')).toBeTruthy();
+    expect(screen.getByTestId('drive-text-preview-more-sheet-action-offline')).toBeTruthy();
+    expect(screen.getByTestId('drive-text-preview-more-sheet-action-share-file')).toBeTruthy();
+    expect(screen.getByTestId('drive-text-preview-more-sheet-action-share-link')).toBeTruthy();
+    expect(screen.getByTestId('drive-text-preview-more-sheet-action-add-to-tasks')).toBeTruthy();
+    expect(screen.getByTestId('drive-text-preview-more-sheet-action-trash')).toBeTruthy();
+
+    await fireEvent.press(screen.getByTestId('drive-text-preview-more-sheet-action-rename'));
+    expect(itemActions.onRename).toHaveBeenCalledWith(note);
+
+    await fireEvent.press(screen.getByTestId('drive-text-preview-more'));
+    await fireEvent.press(await screen.findByTestId('drive-text-preview-more-sheet-action-trash'));
+    expect(itemActions.onTrash).toHaveBeenCalledWith(note);
+  });
+
+  it('hides Share Link on PreviewFrame toolbar and ⋯ menu when sharingAvailable is false, and supports cancelling uncached Share file… downloads', async () => {
+    const file = driveFile('itm_big', 'Archive.txt', { size_bytes: 50_000 });
+    const fetchImpl = jest.fn(async () => fakeResponse({ status: 200, body: 'preview text' }));
+    let aborted = false;
+    const downloadToCache = jest.fn(
+      (input: { signal?: AbortSignal }) =>
+        new Promise((_resolve, reject) => {
+          input.signal?.addEventListener('abort', () => {
+            aborted = true;
+            const err = new Error('Aborted');
+            err.name = 'AbortError';
+            reject(err);
+          });
+        }),
+    );
+    const env = createFakeEnv({ fetchImpl, downloadToCache });
+
+    await renderPreview({
+      item: file,
+      env,
+      itemActions: {
+        onRename: jest.fn(),
+        onShareLink: jest.fn(),
+        sharingAvailable: false,
+      },
+      route: (method, path) =>
+        path === '/api/v1/drive/items/itm_big/metadata'
+          ? json(metadataFor(file, { handler: 'text', category: 'text' }))
+          : undefined,
+    });
+
+    await screen.findByTestId('drive-text-preview-share');
+    expect(screen.queryByTestId('drive-text-preview-share-link')).toBeNull();
+
+    await fireEvent.press(screen.getByTestId('drive-text-preview-more'));
+    expect(await screen.findByTestId('drive-text-preview-more-sheet')).toBeTruthy();
+    expect(screen.queryByTestId('drive-text-preview-more-sheet-action-share-link')).toBeNull();
+
+    await fireEvent.press(screen.getByTestId('drive-text-preview-more-sheet-action-share-file'));
+    expect(await screen.findByTestId('drive-share-progress-sheet')).toBeTruthy();
+    await fireEvent.press(screen.getByTestId('drive-share-progress-cancel'));
+    await waitFor(() => expect(screen.queryByTestId('drive-share-progress-sheet')).toBeNull());
+    expect(aborted).toBe(true);
+    expect(mockSharing.shareAsync).not.toHaveBeenCalled();
   });
 });

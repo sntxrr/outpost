@@ -143,14 +143,18 @@ function SelectionCheck({ selected }: { readonly selected: boolean }) {
 }
 
 export interface DriveListRowProps extends DriveItemViewProps {
-  /** Swipe right: toggle `Available Offline`. */
-  readonly onToggleAvailableOffline?: (item: DriveItem) => void;
-  /** Swipe left: Move to Trash (`undefined` hides the action, e.g. in Trash-less views). */
-  readonly onTrash?: (item: DriveItem) => void;
+  /** Swipe right: toggle `Available Offline`. Return `false` to restore when removing in Offline scope. */
+  readonly onToggleAvailableOffline?: (item: DriveItem) => void | boolean | Promise<void | boolean>;
+  /** Swipe left: Move to Trash (`undefined` hides the action, e.g. in Trash-less views). Return `false` to restore collapsed row. */
+  readonly onTrash?: (item: DriveItem) => void | boolean | Promise<void | boolean>;
   readonly trashDisabled?: boolean;
+  /** `true` in the Offline view so unmarking removes the row smoothly. */
+  readonly removeOnUnmarkOffline?: boolean;
+  /** Identity/version key passed to `SwipeableRow.resetKey` so Undo/restore resets collapse cleanly. */
+  readonly resetKey?: string | number;
 }
 
-/** One Drive row with bouncy swipes (right = Available Offline, left = Move to Trash). */
+/** One Drive row with fluid swipes (right = Available Offline, left = removing Move to Trash). */
 export const DriveListRow = memo(function DriveListRow({
   item,
   isAvailableOffline,
@@ -163,6 +167,8 @@ export const DriveListRow = memo(function DriveListRow({
   onToggleAvailableOffline,
   onTrash,
   trashDisabled = false,
+  removeOnUnmarkOffline = false,
+  resetKey,
 }: DriveListRowProps) {
   const { theme } = useTheme();
   const { colors, spacing, typography, radii } = theme;
@@ -174,6 +180,7 @@ export const DriveListRow = memo(function DriveListRow({
           label: isAvailableOffline ? 'Remove offline' : 'Make offline',
           shortLabel: isAvailableOffline ? 'Online only' : 'Offline',
           tone: 'accent',
+          kind: removeOnUnmarkOffline && isAvailableOffline ? 'removing' : 'in-place',
           icon: (color) => <ArrowDownToLine size={18} color={color} />,
           accessibilityLabel: isAvailableOffline ? `Remove ${item.name} from Offline` : `Make ${item.name} available offline`,
           testID: `drive-row-${item.id}-swipe-offline`,
@@ -188,6 +195,7 @@ export const DriveListRow = memo(function DriveListRow({
           label: 'Move to Trash',
           shortLabel: 'Trash',
           tone: 'danger',
+          kind: 'removing',
           disabled: trashDisabled,
           icon: (color) => <Trash2 size={18} color={color} />,
           accessibilityLabel: `Move ${item.name} to Trash`,
@@ -202,6 +210,7 @@ export const DriveListRow = memo(function DriveListRow({
       testID={`drive-row-${item.id}`}
       panTestID={`drive-row-${item.id}-pan`}
       enabled={!selectionMode}
+      resetKey={resetKey ?? item.id}
       rightActions={rightActions}
       leftActions={leftActions}
       foregroundStyle={{ backgroundColor: colors.bgCanvas }}

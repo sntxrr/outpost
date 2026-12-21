@@ -4,9 +4,9 @@ import path from 'node:path';
 
 import type { OutpostApiClient } from '@outpost/api-client';
 import { QueryClient, QueryClientProvider, onlineManager } from '@tanstack/react-query';
-import { fireEvent, render, screen, waitFor } from '@testing-library/react-native';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react-native';
 import React from 'react';
-import { Dimensions } from 'react-native';
+import { Alert, Dimensions } from 'react-native';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 
 import {
@@ -1845,5 +1845,186 @@ describe('CalendarEventDetailPane cross-App flows (#1126)', () => {
     expect(secondFollow?.show_days_before).toBeUndefined();
     expect(notices[1]?.message).toBe('Created T-52');
     await view2.unmount();
+  });
+
+  it('#1213 AC2: consolidates menu, quick_add, and existing_picker modes into one persistent SwipeDismissSheet host with discard guard', async () => {
+    const apiClient = {
+      GET: jest.fn(async (url: string) => {
+        if (url === '/api/v1/tasks/columns') {
+          return { data: { items: TEST_STAGES }, response: { ok: true, status: 200 } };
+        }
+        return { data: { items: [] }, response: { ok: true, status: 200 } };
+      }),
+    } as unknown as OutpostApiClient;
+
+    const alertSpy = jest.spyOn(Alert, 'alert');
+    try {
+      const onClose1 = jest.fn();
+      const view1 = await renderWithProviders(
+        <AddToTasksSheet
+          visible
+          target={{ kind: 'email', id: 'msg_host_1', title: 'Q4 Launch Plan' }}
+          today="2026-12-20"
+          timezone="UTC"
+          stages={TEST_STAGES}
+          apiClient={apiClient}
+          onClose={onClose1}
+        />,
+      );
+
+      // Starts in menu mode with one persistent SwipeDismissSheet host
+      const findEnclosingModal = (node: ReturnType<typeof screen.getByTestId>) => {
+        let cur = node.parent;
+        while (cur && cur.type !== 'Modal') {
+          cur = cur.parent;
+        }
+        return cur;
+      };
+      const persistentHostModal = findEnclosingModal(screen.getByTestId('add-to-tasks-sheet'));
+      expect(persistentHostModal).not.toBeNull();
+
+      // Switching menu -> quick_add keeps the EXACT SAME SwipeDismissSheet host mounted!
+      await fireEvent.press(screen.getByTestId('add-to-tasks-new-task'));
+      await waitFor(() => {
+        expect(screen.getByTestId('tasks-quick-add-input').props.value).toBe('Q4 Launch Plan');
+      });
+      expect(findEnclosingModal(screen.getByTestId('add-to-tasks-sheet'))).toBe(
+        persistentHostModal,
+      );
+      expect(screen.getByTestId('tasks-quick-add-sheet')).toBeTruthy();
+
+      // Editing quick_add text and dismissing via backdrop prompts "Discard changes?"
+      await fireEvent.changeText(
+        screen.getByTestId('tasks-quick-add-input'),
+        'Q4 Launch Plan edited',
+      );
+      await fireEvent.press(screen.getByTestId('add-to-tasks-sheet-backdrop'));
+      expect(alertSpy).toHaveBeenCalledWith(
+        'Discard changes?',
+        expect.any(String),
+        expect.any(Array),
+        expect.any(Object),
+      );
+      expect(onClose1).not.toHaveBeenCalled();
+
+      // Choosing "Keep editing" keeps sheet open; choosing "Discard" closes it
+      await act(async () => {
+        (alertSpy.mock.calls[0]?.[2] ?? []).find((b) => b.text === 'Keep editing')?.onPress?.();
+      });
+      expect(onClose1).not.toHaveBeenCalled();
+
+      await fireEvent.press(screen.getByTestId('add-to-tasks-sheet-backdrop'));
+      await act(async () => {
+        (alertSpy.mock.calls[1]?.[2] ?? []).find((b) => b.text === 'Discard')?.onPress?.();
+      });
+      await waitFor(() => {
+        expect(onClose1).toHaveBeenCalledTimes(1);
+      });
+      await view1.unmount();
+
+      // Switching menu -> existing_picker also keeps ONE persistent SwipeDismissSheet host!
+      alertSpy.mockClear();
+      const onClose2 = jest.fn();
+      const view2 = await renderWithProviders(
+        <AddToTasksSheet
+          visible
+          target={{ kind: 'email', id: 'msg_host_2', title: 'Roadmap Notes' }}
+          today="2026-12-20"
+          timezone="UTC"
+          stages={TEST_STAGES}
+          apiClient={apiClient}
+          onClose={onClose2}
+        />,
+      );
+
+      const host2Before = findEnclosingModal(screen.getByTestId('add-to-tasks-sheet'));
+      expect(host2Before).not.toBeNull();
+      await fireEvent.press(screen.getByTestId('add-to-tasks-existing-task'));
+      await waitFor(() => {
+        expect(screen.getByTestId('add-to-task-search-input')).toBeTruthy();
+      });
+      expect(findEnclosingModal(screen.getByTestId('add-to-tasks-sheet'))).toBe(host2Before);
+      expect(screen.getByTestId('add-to-task-picker')).toBeTruthy();
+
+      // Dismissing existing_picker via backdrop closes cleanly with no discard prompt
+      await fireEvent.press(screen.getByTestId('add-to-tasks-sheet-backdrop'));
+      await waitFor(() => {
+        expect(onClose2).toHaveBeenCalledTimes(1);
+      });
+      expect(alertSpy).not.toHaveBeenCalled();
+      await view2.unmount();
+    } finally {
+      alertSpy.mockRestore();
+    }
+  });
+
+  it('#1213 critic #4: LinkedTasksSection fallback SwipeDismissSheet guards backdrop and closes+saves in-tree Markdown editor on requestClose', async () => {
+    const linkedTask = makeTask({
+      id: 'tsk_linked_md',
+      ref: 'T-77',
+      title: 'Linked spec review',
+      description: 'Initial linked description',
+      etag: '"etag-lnk-1"',
+    });
+    const apiClient = {
+      GET: jest.fn(async (url: string) => {
+        if (url === '/api/v1/tasks/columns') {
+          return { data: { items: TEST_STAGES }, response: { ok: true, status: 200 } };
+        }
+        if (url === '/api/v1/tasks/linked') {
+          return { data: { items: [linkedTask] }, response: { ok: true, status: 200 } };
+        }
+        return { data: { items: [] }, response: { ok: true, status: 200 } };
+      }),
+      PATCH: jest.fn(async () => ({
+        data: { ...linkedTask, etag: '"etag-lnk-2"', version: 2 },
+        response: { ok: true, status: 200 },
+      })),
+    } as unknown as OutpostApiClient;
+
+    const view = await renderWithProviders(
+      <LinkedTasksSection
+        kind="email"
+        targetId="msg_lnk_md"
+        today="2026-12-20"
+        timezone="UTC"
+        stages={TEST_STAGES}
+        apiClient={apiClient}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('linked-task-open-T-77')).toBeTruthy();
+    });
+    await fireEvent.press(screen.getByTestId('linked-task-open-T-77'));
+    await waitFor(() => {
+      expect(screen.getByTestId('linked-task-detail-modal')).toBeTruthy();
+      expect(screen.getByTestId('task-detail-description-view-body-pressable')).toBeTruthy();
+    });
+
+    // Open in-tree Markdown editor inside LinkedTasksSection's SwipeDismissSheet
+    await fireEvent.press(screen.getByTestId('task-detail-description-view-body-pressable'));
+    await waitFor(() => {
+      expect(screen.getByTestId('task-detail-markdown-editor-sheet')).toBeTruthy();
+    });
+
+    // Backdrop press MUST NOT dismiss while Markdown editor is open
+    await fireEvent.press(screen.getByTestId('linked-task-detail-sheet-backdrop'));
+    expect(screen.getByTestId('task-detail-markdown-editor-sheet')).toBeTruthy();
+    expect(screen.getByTestId('linked-task-detail-modal')).toBeTruthy();
+
+    // Android Back (Modal requestClose) closes ONLY the Markdown editor, keeping the Task sheet open
+    await fireEvent(screen.getByTestId('linked-task-detail-sheet'), 'requestClose');
+    await waitFor(() => {
+      expect(screen.queryByTestId('task-detail-markdown-editor-sheet')).toBeNull();
+      expect(screen.getByTestId('linked-task-detail-modal')).toBeTruthy();
+    });
+
+    // Subsequent backdrop press dismisses the Task sheet cleanly
+    await fireEvent.press(screen.getByTestId('linked-task-detail-sheet-backdrop'));
+    await waitFor(() => {
+      expect(screen.queryByTestId('linked-task-detail-modal')).toBeNull();
+    });
+    await view.unmount();
   });
 });

@@ -9,15 +9,14 @@ import {
   Link2,
   ListPlus,
   Pencil,
-  RotateCcw,
+  Share2,
   Star,
   StarOff,
   Tag,
   Trash2,
-  X,
 } from 'lucide-react-native';
-import React, { useCallback, useMemo, useState } from 'react';
-import { Alert, Pressable, StyleSheet, Text, View } from 'react-native';
+import React, { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { Alert, StyleSheet, View } from 'react-native';
 
 import { useOptionalCoreRuntime, useOptionalMobileRuntime } from '@/core';
 import { useResponsiveLayout } from '@/layout';
@@ -34,12 +33,14 @@ import {
   type ShellHeaderSlotConfig,
 } from '@/navigation';
 import {
+  DRIVE_PENDING_ACTIONS,
+  type PendingChangesEngine,
+  type PendingChangesSnapshot,
+} from '@/queue';
+import {
   ShareLinkSheet,
-  checkTrashImpact,
   confirmTrashImpactWarning,
   flattenShareLinkPages,
-  formatTrashImpactWarning,
-  getCachedActiveShareCount,
   isActiveShareLink,
   shareLinksQueryKeys,
   useShareLinksAvailable,
@@ -49,7 +50,7 @@ import {
   type TrashImpactWarning,
 } from '@/shares';
 import { recordRecentOpenedItem, type CacheStore } from '@/storage';
-import { HairlineDivider, WorkSurface } from '@/surfaces';
+import { HairlineDivider, WorkSurface, showToast } from '@/surfaces';
 import { TagPicker, tagsQueryKeys } from '@/tags';
 import { useTheme } from '@/theme';
 
@@ -70,7 +71,9 @@ import {
 } from './DriveSheets';
 import { DriveTrashView } from './DriveTrashView';
 import { useDriveExtensions } from './drive-extensions';
+import { DriveShareProgressSheet, useDriveFileShare } from './drive-file-share';
 import { useDriveJobTracker } from './drive-jobs';
+import { executeDriveMoveToTrash, useLiveDriveConnection } from './drive-trash-actions';
 import {
   ALL_FILES_SCOPE,
   NEEDS_CONNECTION,
@@ -116,20 +119,43 @@ import {
   setDriveFolderLayout,
   setDriveStars,
   transferDriveItems,
-  trashDriveItems,
   useDriveListingQuery,
   useDrivePreferencesQuery,
   useDriveTaggedQuery,
   useDriveTagsQuery,
   useDriveTrashQuery,
 } from './drive-queries';
-import { DrivePreviewHost, type DrivePreviewRequest } from './preview-host';
+import {
+  DrivePreviewHost,
+  type DrivePreviewItemActions,
+  type DrivePreviewRequest,
+} from './preview-host';
 import type { DriveTransferManager } from './drive-transfer-manager';
 import { DriveTransfersHost, type DriveUploadPickers } from './drive-transfers-extension';
 
 const DETAILS_PANEL_WIDTH = 340;
 const EMPTY_ITEMS: readonly DriveItem[] = [];
 const EMPTY_CRUMBS: readonly DriveBreadcrumb[] = [];
+const EMPTY_QUEUE_SNAPSHOT: PendingChangesSnapshot = {
+  engineState: 'idle',
+  items: [],
+  counts: {
+    total: 0,
+    pending: 0,
+    inFlight: 0,
+    waitingRetry: 0,
+    failed: 0,
+    conflict: 0,
+    waitingUser: 0,
+    stuck: 0,
+  },
+  inFlightCount: 0,
+  nextRetryAt: null,
+  lastDrainAt: null,
+  appTooOldDetails: null,
+};
+const NOOP_SUBSCRIBE = () => () => undefined;
+const GET_EMPTY_QUEUE_SNAPSHOT = () => EMPTY_QUEUE_SNAPSHOT;
 
 export interface DriveConfirmOptions {
   readonly title: string;
@@ -160,6 +186,8 @@ export interface DriveScreenProps {
   readonly shareLinkActions?: ShareLinkSheetActions;
   /** Transfer manager override for tests (defaults to `MobileRuntime.driveTransferManager`). */
   readonly transferManager?: DriveTransferManager | null;
+  /** Offline pending-changes queue override for tests (defaults to `MobileRuntime.queueEngine`). */
+  readonly queueEngine?: PendingChangesEngine | null;
   /** Upload picker overrides for tests (Take photo or video, Photo library, Browse files). */
   readonly uploadPickers?: DriveUploadPickers;
 }
@@ -176,12 +204,6 @@ function defaultConfirmDestructive(options: DriveConfirmOptions): Promise<boolea
       { cancelable: true, onDismiss: () => resolve(false) },
     );
   });
-}
-
-interface DriveToast {
-  readonly message: string;
-  readonly tone: 'default' | 'error';
-  readonly undo?: () => void;
 }
 
 type TransferRequest = { readonly operation: 'move' | 'copy'; readonly items: readonly DriveItem[] };
@@ -227,6 +249,7 @@ export function DriveScreen({
   confirmDestructive = defaultConfirmDestructive,
   shareLinkActions,
   transferManager: transferManagerProp,
+  queueEngine: queueEngineProp,
   uploadPickers,
 }: DriveScreenProps = {}) {
   const coreRuntime = useOptionalCoreRuntime();
@@ -234,7 +257,7 @@ export function DriveScreen({
   const queryClient = useQueryClient();
   const layout = useResponsiveLayout();
   const { theme } = useTheme();
-  const { colors, radii, spacing, typography } = theme;
+  const { colors, spacing } = theme;
   const extensions = useDriveExtensions();
 
   const apiClient = apiClientProp !== undefined ? apiClientProp : (coreRuntime?.apiClient ?? null);
@@ -246,6 +269,8 @@ export function DriveScreen({
   const offlineController = availableOfflineProp !== undefined ? availableOfflineProp : defaultOfflineController;
   const transferManager =
     transferManagerProp !== undefined ? transferManagerProp : (mobileRuntime?.driveTransferManager ?? null);
+  const queueEngine =
+    queueEngineProp !== undefined ? queueEngineProp : (mobileRuntime?.queueEngine ?? null);
   const isWide = layout.paneCount === 2;
 
   // --- Drawer ---------------------------------------------------------------
@@ -291,7 +316,6 @@ export function DriveScreen({
   }
 
   const [menuItem, setMenuItem] = useState<DriveItem | null>(null);
-  const [bulkMenuOpen, setBulkMenuOpen] = useState(false);
   const [newMenuOpen, setNewMenuOpen] = useState(false);
   const [folderMenuOpen, setFolderMenuOpen] = useState(false);
   const [pathSheetOpen, setPathSheetOpen] = useState(false);
@@ -304,12 +328,66 @@ export function DriveScreen({
   const [shareTarget, setShareTarget] = useState<ShareLinkTarget | null>(null);
   const [addToTasksTarget, setAddToTasksTarget] = useState<AddToTasksTarget | null>(null);
   const [preview, setPreview] = useState<DrivePreviewRequest | null>(null);
-  const [toast, setToast] = useState<DriveToast | null>(null);
   const [busy, setBusy] = useState(false);
   const [trashBusyId, setTrashBusyId] = useState<string | null>(null);
+  const [rowResetVersions, setRowResetVersions] = useState<Readonly<Record<string, number>>>({});
+  const [settlingOfflineTrashIds, setSettlingOfflineTrashIds] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
+  const getLiveConnection = useLiveDriveConnection(apiClient, isOffline);
 
+  const bumpRowResetVersions = useCallback((ids: readonly string[]) => {
+    if (ids.length === 0) return;
+    setRowResetVersions((prev) => {
+      const next: Record<string, number> = { ...prev };
+      for (const id of ids) {
+        next[id] = (next[id] ?? 0) + 1;
+      }
+      return next;
+    });
+  }, []);
+
+  const releaseSettlingIds = useCallback((ids: readonly string[]) => {
+    if (ids.length === 0) return;
+    setSettlingOfflineTrashIds((prev) => {
+      let changed = false;
+      const next = new Set(prev);
+      for (const id of ids) {
+        if (next.delete(id)) changed = true;
+      }
+      return changed ? next : prev;
+    });
+  }, []);
+
+  const subscribeQueue = useCallback(
+    (listener: () => void) => (queueEngine ? queueEngine.subscribe(listener) : NOOP_SUBSCRIBE()),
+    [queueEngine],
+  );
+  const getQueueSnapshot = useCallback(
+    () => (queueEngine ? queueEngine.getSnapshot() : GET_EMPTY_QUEUE_SNAPSHOT()),
+    [queueEngine],
+  );
+  const queueSnapshot = useSyncExternalStore(
+    subscribeQueue,
+    getQueueSnapshot,
+    GET_EMPTY_QUEUE_SNAPSHOT,
+  );
+  const pendingOfflineTrashIds = useMemo(() => {
+    const hidden = new Set<string>();
+    for (const row of queueSnapshot.items) {
+      if (row.action === DRIVE_PENDING_ACTIONS.ITEM_TRASH && row.status !== 'failed') {
+        hidden.add(row.entityId);
+      }
+    }
+    return hidden;
+  }, [queueSnapshot.items]);
+
+  const prevPendingTrashIdsRef = useRef<ReadonlySet<string>>(pendingOfflineTrashIds);
+  const prevLastDrainAtRef = useRef<string | null>(queueSnapshot.lastDrainAt);
+
+  const fileShare = useDriveFileShare({ apiClient, isOffline });
   const jobs = useDriveJobTracker({ apiClient, pollIntervalMs: jobPollIntervalMs });
-  // The Admin can turn Share Links off (`features.share_links`): then Share is never offered.
+  // The Admin can turn Share Links off (`features.share_links`): then Share Link is never offered.
   const sharingAvailable = useShareLinksAvailable(LIVE_SHARE_TARGET);
 
   // --- Data -----------------------------------------------------------------
@@ -370,7 +448,7 @@ export function DriveScreen({
 
   const breadcrumbs = (scope.kind === 'folder' && listingQuery.data?.pages[0]?.breadcrumbs) || EMPTY_CRUMBS;
 
-  const { items, activeQuery } = useMemo(() => {
+  const { items: rawItems, activeQuery } = useMemo(() => {
     switch (scope.kind) {
       case 'folder':
       case 'recent':
@@ -391,6 +469,17 @@ export function DriveScreen({
         return { items: EMPTY_ITEMS, activeQuery: null };
     }
   }, [listingQuery, offlineItemsQuery, order, scope.kind, sharedItemsQuery.data, sharedLinksByItem, sharedQuery, sort, taggedQuery]);
+
+  const items = useMemo(
+    () =>
+      pendingOfflineTrashIds.size === 0 && settlingOfflineTrashIds.size === 0
+        ? rawItems
+        : rawItems.filter(
+            (item) =>
+              !pendingOfflineTrashIds.has(item.id) && !settlingOfflineTrashIds.has(item.id),
+          ),
+    [pendingOfflineTrashIds, rawItems, settlingOfflineTrashIds],
+  );
 
   const itemsById = useMemo(() => new Map(items.map((item) => [item.id, item])), [items]);
   const selectedItems = useMemo(() => items.filter((item) => selectedIds.has(item.id)), [items, selectedIds]);
@@ -424,7 +513,7 @@ export function DriveScreen({
 
   // --- Helpers --------------------------------------------------------------
   const showError = useCallback((error: unknown, fallback: string) => {
-    setToast({ message: driveErrorMessage(error, fallback), tone: 'error' });
+    showToast({ message: driveErrorMessage(error, fallback), tone: 'error' });
   }, []);
 
   const refreshDrive = useCallback(async () => {
@@ -433,6 +522,40 @@ export function DriveScreen({
       queryClient.invalidateQueries({ queryKey: shareLinksQueryKeys.all }),
     ]);
   }, [queryClient]);
+
+  // When a queued offline Trash finishes replaying on the server (leaving the queue
+  // with a new `lastDrainAt` or while online), keep those IDs hidden while Drive
+  // refetches so deleted items never flash back from a stale cached listing.
+  useEffect(() => {
+    const prevIds = prevPendingTrashIdsRef.current;
+    const prevDrainAt = prevLastDrainAtRef.current;
+    prevPendingTrashIdsRef.current = pendingOfflineTrashIds;
+    prevLastDrainAtRef.current = queueSnapshot.lastDrainAt;
+
+    const disappeared: string[] = [];
+    for (const id of prevIds) {
+      if (!pendingOfflineTrashIds.has(id)) {
+        disappeared.push(id);
+      }
+    }
+    if (disappeared.length === 0) {
+      return;
+    }
+    const drainedOnServer = queueSnapshot.lastDrainAt !== prevDrainAt;
+    if (!drainedOnServer && isOffline) {
+      return;
+    }
+    setSettlingOfflineTrashIds((prev) => {
+      const next = new Set(prev);
+      for (const id of disappeared) {
+        next.add(id);
+      }
+      return next;
+    });
+    void refreshDrive().finally(() => {
+      releaseSettlingIds(disappeared);
+    });
+  }, [isOffline, pendingOfflineTrashIds, queueSnapshot.lastDrainAt, refreshDrive, releaseSettlingIds]);
 
   const clearSelection = useCallback(() => {
     setSelectionMode(false);
@@ -455,7 +578,7 @@ export function DriveScreen({
 
   const requireOnline = useCallback((): OutpostApiClient | null => {
     if (!apiClient || isOffline) {
-      setToast({ message: `${NEEDS_CONNECTION}. Try again when you’re back online.`, tone: 'error' });
+      showToast({ message: `${NEEDS_CONNECTION}. Try again when you’re back online.`, tone: 'error' });
       return null;
     }
     return apiClient;
@@ -553,89 +676,101 @@ export function DriveScreen({
 
   // --- Writes ---------------------------------------------------------------
   const toggleAvailableOffline = useCallback(
-    async (item: DriveItem) => {
+    async (item: DriveItem): Promise<boolean> => {
       try {
         const next = await offlineMarks.toggle(item);
         if (next === true) {
-          setToast({ message: `“${item.name}” will be available offline.`, tone: 'default' });
-        } else if (next === false) {
-          setToast({ message: `“${item.name}” is no longer available offline.`, tone: 'default' });
+          showToast({
+            id: `drive-offline-${item.id}`,
+            message: `“${item.name}” will be available offline.`,
+          });
+          return true;
         }
+        if (next === false) {
+          showToast({
+            id: `drive-offline-${item.id}`,
+            message: `“${item.name}” is no longer available offline.`,
+          });
+          return true;
+        }
+        return false;
       } catch (error) {
         showError(error, 'Could not change Available Offline.');
+        return false;
       }
     },
     [offlineMarks, showError],
   );
 
-  const restoreItems = useCallback(
-    async (restored: readonly DriveItem[]) => {
-      const client = requireOnline();
-      if (!client) {
+  const toggleAvailableOfflineBulk = useCallback(
+    async (targets: readonly DriveItem[], makeOffline: boolean) => {
+      if (targets.length === 0) {
         return;
       }
-      setToast(null);
+      let changed = 0;
       try {
-        for (const item of restored) {
-          const result = await restoreDriveTrashItem(client, item.id);
-          if (result.kind === 'job') {
-            jobs.track(result.jobId);
+        for (const item of targets) {
+          const isMarked = offlineMarks.markedIds.has(item.id);
+          if (makeOffline && !isMarked) {
+            const next = await offlineMarks.toggle(item);
+            if (next === true) changed += 1;
+          } else if (!makeOffline && isMarked) {
+            const next = await offlineMarks.toggle(item);
+            if (next === false) changed += 1;
           }
         }
-      } catch (error) {
-        showError(error, 'Could not undo.');
-      } finally {
-        await refreshDrive();
-      }
-    },
-    [jobs, refreshDrive, requireOnline, showError],
-  );
-
-  const moveToTrash = useCallback(
-    async (targets: readonly DriveItem[]) => {
-      const client = requireOnline();
-      if (!client || targets.length === 0) {
-        return;
-      }
-      const ids = targets.map((item) => item.id);
-      const cachedCounts = ids.map((id) => getCachedActiveShareCount(queryClient, id));
-      const cachedActiveShareCount = cachedCounts.some((count) => count !== null)
-        ? cachedCounts.reduce<number>((sum, count) => sum + (count ?? 0), 0)
-        : null;
-      try {
-        const check = await checkTrashImpact({ apiClient: client, itemIds: ids, cachedActiveShareCount });
-        if (check.kind === 'gone') {
-          setToast({ message: check.message, tone: 'error' });
-          await refreshDrive();
-          return;
-        }
-        const warning = formatTrashImpactWarning(check, selectionLabel(targets));
-        if (warning && !(await confirmTrashImpact(warning))) {
-          return;
-        }
-        setBusy(true);
-        const result = await trashDriveItems(client, ids);
         clearSelection();
-        // Details and the highlight never point at an item that just left the folder.
-        setDetailsId((prev) => (prev && ids.includes(prev) ? null : prev));
-        setHighlightId((prev) => (prev && ids.includes(prev) ? null : prev));
-        if (result.kind === 'job') {
-          jobs.track(result.jobId);
-        } else {
-          setToast({
-            message: `${targets.length === 1 ? `“${targets[0]!.name}”` : pluralize(targets.length, 'item', 'items')} moved to Trash`,
-            tone: 'default',
-            undo: () => void restoreItems(targets),
+        if (changed > 0) {
+          const label =
+            changed === 1 && targets.length === 1
+              ? `“${targets[0]!.name}”`
+              : pluralize(changed, 'item', 'items');
+          showToast({
+            id: 'drive-offline-bulk',
+            message: makeOffline
+              ? `${label} will be available offline.`
+              : `${label} ${changed === 1 ? 'is' : 'are'} no longer available offline.`,
           });
         }
       } catch (error) {
-        showError(error, 'Could not move to Trash.');
-      } finally {
-        setBusy(false);
-        await refreshDrive();
+        showError(error, 'Could not change Available Offline.');
       }
     },
-    [clearSelection, confirmTrashImpact, jobs, queryClient, refreshDrive, requireOnline, restoreItems, showError],
+    [clearSelection, offlineMarks, showError],
+  );
+
+  const moveToTrash = useCallback(
+    (targets: readonly DriveItem[]): Promise<boolean> =>
+      executeDriveMoveToTrash(targets, {
+        getLiveConnection,
+        queryClient,
+        queueEngine,
+        toastIdPrefix: 'drive-trash',
+        confirmTrashImpact,
+        onTrackJob: jobs.track,
+        onBusyChange: setBusy,
+        onCommitted: (ids) => {
+          clearSelection();
+          // Details, preview, and highlight never point at an item that just left the folder.
+          setDetailsId((prev) => (prev && ids.includes(prev) ? null : prev));
+          setHighlightId((prev) => (prev && ids.includes(prev) ? null : prev));
+          setPreview((prev) => (prev && ids.includes(prev.item.id) ? null : prev));
+        },
+        onResetRows: bumpRowResetVersions,
+        onOfflineUndoCancelled: releaseSettlingIds,
+        onError: showError,
+      }),
+    [
+      bumpRowResetVersions,
+      clearSelection,
+      confirmTrashImpact,
+      getLiveConnection,
+      jobs.track,
+      queryClient,
+      queueEngine,
+      releaseSettlingIds,
+      showError,
+    ],
   );
 
   const toggleStar = useCallback(
@@ -644,8 +779,20 @@ export function DriveScreen({
       if (!client || targets.length === 0) {
         return;
       }
+      const targetIds = new Set(targets.map((item) => item.id));
       try {
         await setDriveStars(client, targets.map((item) => item.id), starred, showHidden);
+        setPreview((prev) =>
+          prev && targetIds.has(prev.item.id)
+            ? {
+                ...prev,
+                item: { ...prev.item, starred },
+                siblings: prev.siblings.map((sibling) =>
+                  targetIds.has(sibling.id) ? { ...sibling, starred } : sibling,
+                ),
+              }
+            : prev,
+        );
         clearSelection();
       } catch (error) {
         showError(error, starred ? 'Could not star.' : 'Could not unstar.');
@@ -702,9 +849,8 @@ export function DriveScreen({
         if (result.kind === 'job') {
           jobs.track(result.jobId);
         } else {
-          setToast({
+          showToast({
             message: `${transfer.operation === 'move' ? 'Moved' : 'Copied'} ${selectionLabel(transfer.items)}`,
-            tone: 'default',
           });
         }
         setTransfer(null);
@@ -847,7 +993,7 @@ export function DriveScreen({
         if (result.kind === 'job') {
           jobs.track(result.jobId);
         } else {
-          setToast({ message: doneMessage, tone: 'default' });
+          showToast({ message: doneMessage });
         }
       } catch (error) {
         showError(error, 'Could not finish. Try again.');
@@ -942,6 +1088,7 @@ export function DriveScreen({
 
   // --- Menus ----------------------------------------------------------------
   const offlineHint = isOffline ? NEEDS_CONNECTION : null;
+  const canTrashOffline = queueEngine !== null;
   const itemMenuActions = useMemo<DriveSheetAction[]>(() => {
     if (!menuItem) {
       return [];
@@ -949,13 +1096,23 @@ export function DriveScreen({
     const item = menuItem;
     const close = () => setMenuItem(null);
     const marked = offlineMarks.markedIds.has(item.id);
+    const trashDisabledForItem = isOffline && !canTrashOffline;
     const actions: DriveSheetAction[] = [
       { key: 'details', label: 'Details', icon: (c) => <Info size={18} color={c} />, onPress: () => { close(); openDetails(item); } },
     ];
+    if (item.kind === 'file') {
+      actions.push({
+        key: 'share-file',
+        label: 'Share file…',
+        icon: (c) => <Share2 size={18} color={c} />,
+        disabled: fileShare.busy,
+        onPress: () => { close(); void fileShare.shareFile(item); },
+      });
+    }
     if (sharingAvailable) {
       actions.push({
         key: 'share',
-        label: 'Share',
+        label: 'Share Link',
         icon: (c) => <Link2 size={18} color={c} />,
         disabled: isOffline,
         hint: offlineHint,
@@ -1022,78 +1179,68 @@ export function DriveScreen({
         label: 'Move to Trash',
         destructive: true,
         icon: (c) => <Trash2 size={18} color={c} />,
-        disabled: isOffline,
-        hint: offlineHint,
+        disabled: trashDisabledForItem,
+        hint: trashDisabledForItem ? offlineHint : null,
         onPress: () => { close(); void moveToTrash([item]); },
       },
     );
     return actions;
-  }, [isOffline, menuItem, moveToTrash, offlineHint, offlineMarks.markedIds, openDetails, openTagPicker, sharingAvailable, toggleAvailableOffline, toggleStar]);
+  }, [
+    canTrashOffline,
+    fileShare,
+    isOffline,
+    menuItem,
+    moveToTrash,
+    offlineHint,
+    offlineMarks.markedIds,
+    openDetails,
+    openTagPicker,
+    sharingAvailable,
+    toggleAvailableOffline,
+    toggleStar,
+  ]);
 
-  const bulkPlan = planDriveBulkActions(selectedItems, { isOffline });
-  const bulkMenuActions = useMemo<DriveSheetAction[]>(() => {
-    const close = () => setBulkMenuOpen(false);
-    const single = selectedItems.length === 1 ? selectedItems[0]! : null;
-    const actions: DriveSheetAction[] = [
-      {
-        key: 'copy',
-        label: 'Copy',
-        icon: (c) => <Copy size={18} color={c} />,
-        disabled: !bulkPlan.canCopy,
-        hint: bulkPlan.disabledReason,
-        onPress: () => { close(); setTransferError(null); setTransfer({ operation: 'copy', items: selectedItems }); },
+  const bulkPlan = planDriveBulkActions(selectedItems, {
+    isOffline,
+    markedOfflineIds: offlineMarks.markedIds,
+    canQueueOfflineTrash: canTrashOffline,
+  });
+
+  const previewItemActions = useMemo<DrivePreviewItemActions>(
+    () => ({
+      onRename: (item) => {
+        setPreview(null);
+        setNameError(null);
+        setNamePrompt({ kind: 'rename', item });
       },
-      {
-        key: 'tag',
-        label: 'Tag',
-        icon: (c) => <Tag size={18} color={c} />,
-        disabled: !bulkPlan.canTag,
-        hint: bulkPlan.disabledReason,
-        onPress: () => { close(); openTagPicker(selectedItems); },
+      onMove: (item) => {
+        setPreview(null);
+        setTransferError(null);
+        setTransfer({ operation: 'move', items: [item] });
       },
-      {
-        key: 'offline',
-        label: 'Make available offline',
-        icon: (c) => <ArrowDownToLine size={18} color={c} />,
-        disabled: selectedItems.length === 0,
-        onPress: () => {
-          close();
-          void (async () => {
-            for (const item of selectedItems) {
-              if (!offlineMarks.markedIds.has(item.id)) {
-                await toggleAvailableOffline(item);
-              }
-            }
-            clearSelection();
-          })();
-        },
+      onCopy: (item) => {
+        setPreview(null);
+        setTransferError(null);
+        setTransfer({ operation: 'copy', items: [item] });
       },
-    ];
-    if (single) {
-      if (sharingAvailable) {
-        actions.push({
-          key: 'share',
-          label: 'Share',
-          icon: (c) => <Link2 size={18} color={c} />,
-          disabled: isOffline,
-          hint: offlineHint,
-          onPress: () => { close(); setShareTarget({ id: single.id, name: single.name }); },
-        });
-      }
-      actions.push(
-        { key: 'details', label: 'Details', icon: (c) => <Info size={18} color={c} />, onPress: () => { close(); openDetails(single); } },
-      );
-      if (canAddToTasks(single)) {
-        actions.push({
-          key: 'add-to-tasks',
-          label: 'Add to Tasks',
-          icon: (c) => <ListPlus size={18} color={c} />,
-          onPress: () => { close(); setAddToTasksTarget({ kind: 'file', id: single.id, title: single.name }); },
-        });
-      }
-    }
-    return actions;
-  }, [bulkPlan, clearSelection, isOffline, offlineHint, offlineMarks.markedIds, openDetails, openTagPicker, selectedItems, sharingAvailable, toggleAvailableOffline]);
+      onToggleStar: (item) => toggleStar([item], !item.starred),
+      onToggleAvailableOffline: async (item) => {
+        await toggleAvailableOffline(item);
+      },
+      onShareLink: (item) => {
+        setPreview(null);
+        setShareTarget({ id: item.id, name: item.name });
+      },
+      onAddToTasks: (item) => {
+        setPreview(null);
+        setAddToTasksTarget({ kind: 'file', id: item.id, title: item.name });
+      },
+      onTrash: (item) => moveToTrash([item]),
+      sharingAvailable,
+      canTrashOffline,
+    }),
+    [canTrashOffline, moveToTrash, sharingAvailable, toggleAvailableOffline, toggleStar],
+  );
 
   const newMenuActions = useMemo<DriveSheetAction[]>(() => {
     const context = { folderId: isFolderScope(scope) ? scope.folderId : null, isOffline };
@@ -1202,21 +1349,33 @@ export function DriveScreen({
       highlightedId={highlightId ?? (isWide ? detailsId : null)}
       scrollToItemId={scrollToId}
       detailsOpen={detailsPanelOpen}
-      trashDisabled={isOffline || busy}
+      trashDisabled={(isOffline && !canTrashOffline) || busy}
       canSwipeTrash={scope.kind !== 'trash'}
+      rowResetVersions={rowResetVersions}
       banners={banners}
       content={trashContent}
       footer={
         selectionMode ? (
           <DriveBulkBar
+            selectedItems={selectedItems}
             plan={bulkPlan}
             totalCount={items.length}
+            isOffline={isOffline}
+            sharingAvailable={sharingAvailable}
+            busy={busy}
             onClear={clearSelection}
             onSelectAll={() => setSelectedIds(new Set(items.map((item) => item.id)))}
             onMove={() => { setTransferError(null); setTransfer({ operation: 'move', items: selectedItems }); }}
+            onCopy={() => { setTransferError(null); setTransfer({ operation: 'copy', items: selectedItems }); }}
             onToggleStar={() => void toggleStar(selectedItems, bulkPlan.starTarget)}
+            onTag={() => openTagPicker(selectedItems)}
+            onToggleAvailableOffline={() => void toggleAvailableOfflineBulk(selectedItems, bulkPlan.offlineTarget)}
+            onRename={(item) => { setNameError(null); setNamePrompt({ kind: 'rename', item }); }}
+            onShareFile={(item) => void fileShare.shareFile(item)}
+            onShareLink={(item) => setShareTarget({ id: item.id, name: item.name })}
+            onDetails={(item) => openDetails(item)}
+            onAddToTasks={(item) => setAddToTasksTarget({ kind: 'file', id: item.id, title: item.name })}
             onTrash={() => void moveToTrash(selectedItems)}
-            onMore={() => setBulkMenuOpen(true)}
           />
         ) : null
       }
@@ -1230,8 +1389,8 @@ export function DriveScreen({
       onOpenItem={openItem}
       onLongPressItem={startSelection}
       onOpenItemMenu={setMenuItem}
-      onToggleAvailableOffline={(item) => void toggleAvailableOffline(item)}
-      onTrashItem={(item) => void moveToTrash([item])}
+      onToggleAvailableOffline={(item) => toggleAvailableOffline(item)}
+      onTrashItem={(item) => moveToTrash([item])}
       onSelectCrumb={(folderId) => selectScope({ kind: 'folder', folderId })}
       onOpenPathSheet={() => setPathSheetOpen(true)}
       onOpenFolderMenu={() => setFolderMenuOpen(true)}
@@ -1252,6 +1411,11 @@ export function DriveScreen({
       setDetailsSheetOpen(false);
       setShareTarget({ id: item.id, name: item.name });
     },
+    onShareFile: (item: DriveItem) => {
+      setDetailsSheetOpen(false);
+      void fileShare.shareFile(item);
+    },
+    shareFileBusy: fileShare.busy,
     onAddToTasks: (item: DriveItem) => {
       setDetailsSheetOpen(false);
       setAddToTasksTarget({ kind: 'file', id: item.id, title: item.name });
@@ -1315,43 +1479,6 @@ export function DriveScreen({
         {workArea}
       </AppDrawer>
 
-      {toast ? (
-        <View
-          testID="drive-toast"
-          style={[
-            styles.toast,
-            {
-              bottom: selectionMode ? 72 : 16,
-              backgroundColor: colors.bgElevated,
-              borderColor: toast.tone === 'error' ? colors.statusErr : colors.borderStrong,
-              borderRadius: radii.md,
-              paddingHorizontal: spacing.md,
-              paddingVertical: spacing.sm,
-            },
-          ]}
-        >
-          <Text testID="drive-toast-message" style={[typography.secondary, styles.flex, { color: colors.textPrimary }]}>
-            {toast.message}
-          </Text>
-          {toast.undo ? (
-            <Pressable
-              testID="drive-toast-undo"
-              onPress={toast.undo}
-              disabled={isOffline}
-              accessibilityRole="button"
-              accessibilityLabel="Undo"
-              style={[styles.undo, { borderRadius: radii.sm, backgroundColor: colors.selectionBg, borderColor: colors.selectionBorder }]}
-            >
-              <RotateCcw size={13} color={colors.accentText} />
-              <Text style={[typography.caption, { color: colors.accentText, fontWeight: '600' }]}>Undo</Text>
-            </Pressable>
-          ) : null}
-          <Pressable testID="drive-toast-dismiss" onPress={() => setToast(null)} accessibilityRole="button" accessibilityLabel="Dismiss" hitSlop={8}>
-            <X size={15} color={colors.textMuted} />
-          </Pressable>
-        </View>
-      ) : null}
-
       <DriveActionSheet
         visible={menuItem !== null}
         title={menuItem?.name ?? ''}
@@ -1359,13 +1486,6 @@ export function DriveScreen({
         actions={itemMenuActions}
         onDismiss={() => setMenuItem(null)}
         testID="drive-item-menu"
-      />
-      <DriveActionSheet
-        visible={bulkMenuOpen}
-        title={pluralize(selectedItems.length, 'item selected', 'items selected')}
-        actions={bulkMenuActions}
-        onDismiss={() => setBulkMenuOpen(false)}
-        testID="drive-bulk-menu"
       />
       <DriveActionSheet
         visible={newMenuOpen}
@@ -1452,7 +1572,13 @@ export function DriveScreen({
         apiClient={apiClient}
         cacheStore={cacheStore}
         isOffline={isOffline}
-        onNotice={(notice) => setToast({ message: notice.message, tone: notice.tone === 'error' ? 'error' : 'default', undo: notice.undo })}
+        onNotice={(notice) =>
+          showToast({
+            message: notice.message,
+            tone: notice.tone === 'error' ? 'error' : 'neutral',
+            action: notice.undo ? { label: 'Undo', run: notice.undo, undo: true } : undefined,
+          })
+        }
         onClose={() => setAddToTasksTarget(null)}
         testID="drive-add-to-tasks"
       />
@@ -1472,6 +1598,7 @@ export function DriveScreen({
         apiClient={apiClient}
         isOffline={isOffline}
         isAvailableOffline={preview ? offlineMarks.markedIds.has(preview.item.id) : false}
+        itemActions={previewItemActions}
         onClose={() => setPreview(null)}
         onOpenDetails={(item) => {
           setPreview(null);
@@ -1479,6 +1606,7 @@ export function DriveScreen({
         }}
         onNavigate={(item) => setPreview((prev) => (prev ? { ...prev, item } : prev))}
       />
+      <DriveShareProgressSheet state={fileShare.progressState} onCancel={fileShare.cancel} />
       {transferManager ? (
         <DriveTransfersHost
           manager={transferManager}
@@ -1554,23 +1682,5 @@ const styles = StyleSheet.create({
     flex: 1,
     minHeight: 0,
     minWidth: 0,
-  },
-  toast: {
-    position: 'absolute',
-    left: 16,
-    right: 16,
-    zIndex: 55,
-    borderWidth: 1,
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 10,
-  },
-  undo: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 5,
-    borderWidth: 1,
-    paddingHorizontal: 10,
-    paddingVertical: 6,
   },
 });
