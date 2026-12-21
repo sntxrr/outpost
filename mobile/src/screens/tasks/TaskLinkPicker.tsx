@@ -526,6 +526,7 @@ export function TaskLinkPicker({
                 testID={`task-link-tab-${tab.id}`}
                 onPress={() => setActiveTab(tab.id)}
                 accessibilityRole="tab"
+                accessibilityLabel={tab.label}
                 accessibilityState={{ selected: active }}
                 style={[
                   styles.tabPill,
@@ -570,9 +571,22 @@ export function TaskLinkPicker({
             onChangeText={setQuery}
             placeholder={`Search ${LINK_PICKER_TABS.find((t) => t.id === activeTab)?.label ?? 'items'}…`}
             placeholderTextColor={colors.textMuted}
+            accessibilityLabel={`Search ${LINK_PICKER_TABS.find((t) => t.id === activeTab)?.label ?? 'items'}`}
+            returnKeyType="search"
             autoFocus
             style={[typography.body, { color: colors.textPrimary }]}
           />
+          {query.length > 0 ? (
+            <Pressable
+              testID="task-link-search-clear"
+              onPress={() => setQuery('')}
+              hitSlop={6}
+              accessibilityRole="button"
+              accessibilityLabel="Clear search"
+            >
+              <X size={14} color={colors.textMuted} strokeWidth={2} />
+            </Pressable>
+          ) : null}
         </View>
 
         <SwipeDismissSheetScrollView

@@ -104,9 +104,9 @@ export function FollowDetachConfirmModal({
           { backgroundColor: overlayScrim[colorMode] },
         ]}
       >
-        <Pressable
+        <View
           testID={testID}
-          onPress={(e) => e.stopPropagation()}
+          onStartShouldSetResponder={() => true}
           style={[
             styles.confirmCard,
             {
@@ -169,7 +169,7 @@ export function FollowDetachConfirmModal({
               </Text>
             </Pressable>
           </View>
-        </Pressable>
+        </View>
       </Pressable>
     </Modal>
   );

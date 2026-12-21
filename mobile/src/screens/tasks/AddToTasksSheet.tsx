@@ -52,6 +52,7 @@ import {
 } from './cross-app-helpers';
 import {
   TasksQuickAddSheet,
+  formatTaskCreatedUpcomingToast,
   type TasksQuickAddExpandDraft,
 } from './TasksQuickAddSheet';
 import {
@@ -310,6 +311,7 @@ export const AddToTasksSheet = memo(function AddToTasksSheet({
   const recentOpenedQuery = useQuery<readonly RecentOpenedItemRecord[]>({
     queryKey: TASKS_QUERY_KEYS.recentOpened,
     enabled: pickerActive && Boolean(cacheStore),
+    networkMode: 'always',
     staleTime: 0,
     queryFn: async () => {
       if (!cacheStore) return [];
@@ -325,6 +327,7 @@ export const AddToTasksSheet = memo(function AddToTasksSheet({
       timezone,
     ),
     enabled: pickerActive && trimmedQuery.length > 0,
+    networkMode: 'always',
     staleTime: 5_000,
     queryFn: async ({ signal }) => {
       if (!trimmedQuery) return [];
@@ -762,14 +765,26 @@ export const AddToTasksSheet = memo(function AddToTasksSheet({
           onCreated={(outcome) => {
             onCreated?.(outcome);
             if (outcome.status === 'sent' && outcome.data) {
+              const upcomingMsg = formatTaskCreatedUpcomingToast(
+                outcome.data,
+                today,
+                dateTimePrefs,
+              );
               emitNotice({
-                message: `Created ${outcome.data.ref}`,
+                message: upcomingMsg ?? `Created ${outcome.data.ref}`,
                 detail: outcome.data.title,
               });
             } else if (outcome.status === 'queued') {
+              const upcomingMsg = formatTaskCreatedUpcomingToast(
+                outcome.data,
+                today,
+                dateTimePrefs,
+              );
               emitNotice({
-                message: 'Task saved offline',
-                detail: 'Will sync when reconnected.',
+                message: upcomingMsg ?? 'Task saved offline',
+                detail: upcomingMsg
+                  ? 'Saved offline · will sync when reconnected.'
+                  : 'Will sync when reconnected.',
               });
             }
           }}

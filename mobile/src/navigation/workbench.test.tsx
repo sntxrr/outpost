@@ -1261,6 +1261,23 @@ describe('Live tablet Workbench — Slice 2: grouped Stages, synced filters, inl
       label: 'Alpha task',
     });
 
+    // 7. Full-swipe left past threshold triggers outer-edge Delete directly + TaskCheckMotion on checkbox!
+    expect(screen.getByTestId('workbench-check-motion-tsk_1')).toBeTruthy();
+    api.deleteMock.mockClear();
+    await simulateSwipePan('workbench-row-pan-tsk_1', {
+      beginX: 300,
+      updates: [{ translationX: -280, velocityX: -500 }],
+      end: { translationX: -280, velocityX: -500 },
+    });
+    await waitFor(() => {
+      expect(api.deleteMock).toHaveBeenCalledWith(
+        '/api/v1/tasks/{id}',
+        expect.objectContaining({
+          params: expect.objectContaining({ path: { id: 'tsk_1' } }),
+        }),
+      );
+    });
+
     queryClient.clear();
   });
 

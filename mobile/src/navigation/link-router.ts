@@ -9,6 +9,7 @@ import type React from 'react';
 import { useEffect, useLayoutEffect, useRef, useSyncExternalStore } from 'react';
 
 import { CALENDAR_QUERY_KEYS } from '../screens/calendar/query-keys';
+import type { TaskResource } from '../screens/tasks/types';
 import type { CacheStore } from '../storage';
 import type { AppId } from './apps';
 import { openComposer, parseMailtoUrl, type ComposerSeed } from './composer-bus';
@@ -867,7 +868,7 @@ export function clearPendingOpenInAppTargets(): void {
 
 export type OverlayCalendarEventDocument = components['schemas']['CalendarEventDocument'];
 export type OverlayCalendarTrashItem = components['schemas']['CalendarTrashItemResource'];
-export type OverlayTaskResource = components['schemas']['TaskResource'];
+export type OverlayTaskResource = TaskResource;
 export type OverlayItemLinkResolution = components['schemas']['ItemLinkResolution'];
 
 export const OFFLINE_UNAVAILABLE_OVERLAY_MESSAGE = "Can't open this offline";

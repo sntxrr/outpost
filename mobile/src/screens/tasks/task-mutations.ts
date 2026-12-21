@@ -7,6 +7,7 @@ import {
 } from '@outpost/api-client';
 import type { InfiniteData, QueryClient } from '@tanstack/react-query';
 
+import { addCivilDays } from '../../calendar-primitives/wall-clock';
 import {
   enqueueTaskComplete,
   enqueueTaskCreate,
@@ -57,7 +58,48 @@ export function optimisticallyMoveTaskInListCore(
 ): TaskResource[] {
   const source = tasks.find((t) => t.id === input.taskId);
   if (!source) {
-    return [...tasks];
+    // Support reordering a subtask inside its parent's embedded subtasks list.
+    const hasSubtask = tasks.some((parent) =>
+      parent.subtasks?.some((sub) => sub.id === input.taskId),
+    );
+    if (!hasSubtask) {
+      return [...tasks];
+    }
+    return tasks.map((parent) => {
+      const subs = parent.subtasks;
+      if (!subs || !subs.some((sub) => sub.id === input.taskId)) {
+        return parent;
+      }
+      const sub = subs.find((s) => s.id === input.taskId)!;
+      const remainingSubs = subs.filter((s) => s.id !== input.taskId);
+      if (input.beforeId) {
+        const idx = remainingSubs.findIndex((s) => s.id === input.beforeId);
+        if (idx >= 0) {
+          return {
+            ...parent,
+            subtasks: [
+              ...remainingSubs.slice(0, idx),
+              sub,
+              ...remainingSubs.slice(idx),
+            ],
+          };
+        }
+      }
+      if (input.afterId) {
+        const idx = remainingSubs.findIndex((s) => s.id === input.afterId);
+        if (idx >= 0) {
+          return {
+            ...parent,
+            subtasks: [
+              ...remainingSubs.slice(0, idx + 1),
+              sub,
+              ...remainingSubs.slice(idx + 1),
+            ],
+          };
+        }
+      }
+      return { ...parent, subtasks: [...remainingSubs, sub] };
+    });
   }
 
   if (input.parentId && input.parentId.length > 0) {
@@ -307,7 +349,9 @@ export async function executeTaskComplete(
     }));
   };
 
-  const enqueueOffline = async (): Promise<TaskMutationOutcome<CompleteTaskResource>> => {
+  const enqueueOffline = async (
+    alreadyOptimisticallyApplied: boolean,
+  ): Promise<TaskMutationOutcome<CompleteTaskResource>> => {
     if (!queueEngine || !stagingStore) {
       return { status: 'error', message: 'Offline queue is unavailable.' };
     }
@@ -322,15 +366,31 @@ export async function executeTaskComplete(
       timezone,
       displayLabel: `Complete "${task.title}"`,
     });
-    applyOptimisticComplete();
+    if (!alreadyOptimisticallyApplied) {
+      applyOptimisticComplete();
+    }
     return { status: 'queued', record };
   };
 
   if (isOffline) {
-    return enqueueOffline();
+    return enqueueOffline(false);
   }
   if (!apiClient) {
     return { status: 'error', message: 'Not connected to Instance.' };
+  }
+
+  // Repeating and event-following tasks roll forward on completion instead of moving to Done,
+  // so skip online optimistic move-to-Done to avoid a jump-to-Done-then-jump-back flicker.
+  const shouldOptimisticallyCompleteOnline = !task.has_recurrence && !task.follow;
+  const priorTask = task;
+  const rollbackOptimisticComplete = () => {
+    if (!shouldOptimisticallyCompleteOnline) {
+      return;
+    }
+    patchTaskAcrossListCaches(queryClient, task.id, () => priorTask);
+  };
+  if (shouldOptimisticallyCompleteOnline) {
+    applyOptimisticComplete();
   }
 
   try {
@@ -355,8 +415,9 @@ export async function executeTaskComplete(
     return { status: 'sent', data: updated };
   } catch (err) {
     if (isLikelyTaskNetworkError(err) && queueEngine && stagingStore) {
-      return enqueueOffline();
+      return enqueueOffline(shouldOptimisticallyCompleteOnline);
     }
+    rollbackOptimisticComplete();
     return {
       status: 'error',
       message: err instanceof Error ? err.message : 'Could not complete task.',
@@ -392,7 +453,9 @@ export async function executeTaskUncomplete(
     }));
   };
 
-  const enqueueOffline = async (): Promise<TaskMutationOutcome<TaskResource>> => {
+  const enqueueOffline = async (
+    alreadyOptimisticallyApplied: boolean,
+  ): Promise<TaskMutationOutcome<TaskResource>> => {
     if (!queueEngine || !stagingStore) {
       return { status: 'error', message: 'Offline queue is unavailable.' };
     }
@@ -404,16 +467,24 @@ export async function executeTaskUncomplete(
       timezone,
       displayLabel: `Reopen "${task.title}"`,
     });
-    applyOptimisticUncomplete();
+    if (!alreadyOptimisticallyApplied) {
+      applyOptimisticUncomplete();
+    }
     return { status: 'queued', record };
   };
 
   if (isOffline) {
-    return enqueueOffline();
+    return enqueueOffline(false);
   }
   if (!apiClient) {
     return { status: 'error', message: 'Not connected to Instance.' };
   }
+
+  const priorTask = task;
+  const rollbackOptimisticUncomplete = () => {
+    patchTaskAcrossListCaches(queryClient, task.id, () => priorTask);
+  };
+  applyOptimisticUncomplete();
 
   try {
     const updated = requireData(
@@ -439,8 +510,9 @@ export async function executeTaskUncomplete(
     return { status: 'sent', data: updated };
   } catch (err) {
     if (isLikelyTaskNetworkError(err) && queueEngine && stagingStore) {
-      return enqueueOffline();
+      return enqueueOffline(true);
     }
+    rollbackOptimisticUncomplete();
     return {
       status: 'error',
       message: err instanceof Error ? err.message : 'Could not reopen task.',
@@ -677,6 +749,22 @@ export async function executeTaskMove(
             })
           : prev,
     );
+    if (task.parent_id && (beforeId || afterId)) {
+      queryClient.setQueriesData<TaskResource | undefined>(
+        { queryKey: TASKS_QUERY_KEYS.detailRoot },
+        (prev) => {
+          if (!prev || prev.id !== task.parent_id || !prev.subtasks) {
+            return prev;
+          }
+          const updated = optimisticallyMoveTaskInListCore([prev], {
+            taskId: task.id,
+            beforeId,
+            afterId,
+          });
+          return updated[0] ?? prev;
+        },
+      );
+    }
   };
 
   const enqueueOffline = async (
@@ -909,6 +997,15 @@ export async function executeTaskCreate(
         : `Create "${trimmedTitle}"`,
     });
     const ts = nowIso ?? new Date().toISOString();
+    const followLead =
+      follow && typeof follow.show_days_before === 'number' && follow.show_days_before > 0
+        ? follow.show_days_before
+        : undefined;
+    const computedStartDate =
+      startDate ??
+      (dueDate && followLead !== undefined
+        ? addCivilDays(dueDate, -followLead)
+        : undefined);
     const optimisticTask: TaskResource = {
       id: res.localTaskId,
       task_number: 0,
@@ -922,7 +1019,19 @@ export async function executeTaskCreate(
       has_recurrence: Boolean(recurrence && recurrence.frequency !== 'none'),
       ...(dueDate ? { due_date: dueDate } : {}),
       ...(dueDate && dueTime ? { due_time: dueTime } : {}),
-      ...(startDate ? { start_date: startDate } : {}),
+      ...(computedStartDate ? { start_date: computedStartDate } : {}),
+      ...(follow && follow.kind !== 'none'
+        ? {
+            follow: {
+              kind: follow.kind,
+              ...(typeof follow.event_id === 'string' ? { event_id: follow.event_id } : {}),
+              ...(typeof follow.contact_id === 'string'
+                ? { contact_id: follow.contact_id }
+                : {}),
+              ...(followLead !== undefined ? { show_days_before: followLead } : {}),
+            },
+          }
+        : {}),
       ...(normalizedTags.length > 0 ? { tags: normalizedTags } : {}),
       ...(links && links.length > 0
         ? {
