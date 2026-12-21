@@ -1,5 +1,13 @@
 export type SwipeSide = 'left' | 'right';
 
+/**
+ * Whether a swipe action removes the row from the list (`'removing'`, e.g. Delete,
+ * Archive, Complete-and-remove) or updates it in place (`'in-place'`, e.g. Pin,
+ * Mark Read, Snooze). Omitting `kind` defaults to `'in-place'` for backwards
+ * compatibility with existing callers.
+ */
+export type SwipeActionKind = 'removing' | 'in-place';
+
 /** Default width in points of each action button in a SwipeableRow reveal tray. */
 export const SWIPE_DEFAULT_ACTION_WIDTH = 68;
 
@@ -39,15 +47,44 @@ export const SWIPE_CLOSING_VELOCITY_COMMIT_BLOCK = 50;
 /** Closing velocity (pt/s) that prefers closing over staying open when dragging from closed. */
 export const SWIPE_CLOSING_VELOCITY_OPEN_BLOCK = 100;
 
+/** Extra off-screen travel (pt) past row width so a removing row clears rounded edges. */
+export const SWIPE_REMOVE_OFFSCREEN_MARGIN = 24;
+
+/** Upper cap (pt/s) on release velocity carried into an off-screen removing exit spring. */
+export const SWIPE_REMOVE_MAX_EXIT_VELOCITY = 3500;
+
 /**
- * Underdamped iOS Mail-style bouncy spring physics (`overshootClamping: false`).
+ * Calm critically damped spring physics (Fluid Interfaces, `overshootClamping: true`,
+ * damping ratio ζ ≈ 1.01) for opening, closing, and in-place action returns.
  * Release `velocity` from `Gesture.Pan` is merged in at `onEnd` for natural momentum.
  */
 export const SWIPE_SPRING_CONFIG = {
-  damping: 19,
-  stiffness: 230,
+  damping: 36,
+  stiffness: 320,
+  mass: 1,
+  overshootClamping: true,
+} as const;
+
+/**
+ * Critically damped off-screen exit spring for `'removing'` actions (ζ ≈ 1.00).
+ * Carries swipe release velocity smoothly off-screen before height collapse.
+ */
+export const SWIPE_REMOVE_EXIT_SPRING_CONFIG = {
+  damping: 35,
+  stiffness: 340,
   mass: 0.9,
-  overshootClamping: false,
+  overshootClamping: true,
+} as const;
+
+/**
+ * Critically damped height-collapse spring for `'removing'` actions (ζ ≈ 1.00).
+ * Smoothly glides neighboring rows shut as the removed row collapses to height `0`.
+ */
+export const SWIPE_REMOVE_COLLAPSE_SPRING_CONFIG = {
+  damping: 33,
+  stiffness: 300,
+  mass: 0.9,
+  overshootClamping: true,
 } as const;
 
 export interface SwipeGestureInput {
@@ -59,6 +96,10 @@ export interface SwipeGestureInput {
   readonly rowWidth: number;
   readonly canFullSwipeLeft: boolean;
   readonly canFullSwipeRight: boolean;
+  /** Lifecycle kind of the left full-swipe primary action (defaults to `'in-place'`). */
+  readonly leftPrimaryKind?: SwipeActionKind;
+  /** Lifecycle kind of the right full-swipe primary action (defaults to `'in-place'`). */
+  readonly rightPrimaryKind?: SwipeActionKind;
 }
 
 export interface SwipeDragStepResult {
@@ -72,8 +113,45 @@ export type SwipeReleaseOutcome = 'close' | 'open' | 'commit';
 export interface SwipeReleaseResult {
   readonly outcome: SwipeReleaseOutcome;
   readonly commitSide: SwipeSide | null;
+  /** When `outcome === 'commit'`, whether the committed action removes or mutates in place. */
+  readonly commitKind: SwipeActionKind | null;
   readonly nextOpenSide: SwipeSide | null;
   readonly targetOffset: number;
+  /** Release velocity (pt/s) to carry into the resulting spring animation. */
+  readonly exitVelocity: number;
+}
+
+/**
+ * Resolves an optional swipe action kind with `'in-place'` as the backwards-compatible default.
+ */
+export function resolveSwipeActionKind(kind?: SwipeActionKind): SwipeActionKind {
+  'worklet';
+  return kind === 'removing' ? 'removing' : 'in-place';
+}
+
+/**
+ * Computes the off-screen horizontal target (pt) for a `'removing'` swipe action.
+ */
+export function computeRemovingExitTarget(side: SwipeSide, rowWidth: number): number {
+  'worklet';
+  const safeRow = rowWidth > 0 ? rowWidth : SWIPE_DEFAULT_ROW_WIDTH;
+  const distance = safeRow + SWIPE_REMOVE_OFFSCREEN_MARGIN;
+  return side === 'left' ? -distance : distance;
+}
+
+/**
+ * Computes the directed release velocity (pt/s) carried into a `'removing'` off-screen exit:
+ * preserves swipe momentum in the exit direction, clamps opposite lift-off jitter to `0`,
+ * and caps extreme gesture spikes.
+ */
+export function computeRemovingExitVelocity(side: SwipeSide, velocityX: number): number {
+  'worklet';
+  const sideSign = side === 'left' ? -1 : 1;
+  const directedSpeed = Math.max(
+    0,
+    Math.min(SWIPE_REMOVE_MAX_EXIT_VELOCITY, velocityX * sideSign),
+  );
+  return directedSpeed === 0 ? 0 : directedSpeed * sideSign;
 }
 
 /**
@@ -269,6 +347,8 @@ export function resolveSwipeRelease(input: SwipeGestureInput): SwipeReleaseResul
     rowWidth,
     canFullSwipeLeft,
     canFullSwipeRight,
+    leftPrimaryKind,
+    rightPrimaryKind,
   } = input;
 
   let rawOffset = startOffset + translationX;
@@ -281,12 +361,26 @@ export function resolveSwipeRelease(input: SwipeGestureInput): SwipeReleaseResul
 
   const side: SwipeSide | null = rawOffset < 0 ? 'left' : rawOffset > 0 ? 'right' : null;
   if (side === null) {
-    return { outcome: 'close', commitSide: null, nextOpenSide: null, targetOffset: 0 };
+    return {
+      outcome: 'close',
+      commitSide: null,
+      commitKind: null,
+      nextOpenSide: null,
+      targetOffset: 0,
+      exitVelocity: velocityX,
+    };
   }
 
   const trayWidth = side === 'left' ? leftTrayWidth : rightTrayWidth;
   if (trayWidth <= 0) {
-    return { outcome: 'close', commitSide: null, nextOpenSide: null, targetOffset: 0 };
+    return {
+      outcome: 'close',
+      commitSide: null,
+      commitKind: null,
+      nextOpenSide: null,
+      targetOffset: 0,
+      exitVelocity: velocityX,
+    };
   }
 
   const sideSign = side === 'left' ? -1 : 1;
@@ -308,11 +402,26 @@ export function resolveSwipeRelease(input: SwipeGestureInput): SwipeReleaseResul
     (!startedOpenOnSameSide || movingFurtherOpen);
 
   if (canCommit) {
+    const commitKind = resolveSwipeActionKind(
+      side === 'left' ? leftPrimaryKind : rightPrimaryKind,
+    );
+    if (commitKind === 'removing') {
+      return {
+        outcome: 'commit',
+        commitSide: side,
+        commitKind,
+        nextOpenSide: null,
+        targetOffset: computeRemovingExitTarget(side, rowWidth),
+        exitVelocity: computeRemovingExitVelocity(side, velocityX),
+      };
+    }
     return {
       outcome: 'commit',
       commitSide: side,
+      commitKind,
       nextOpenSide: null,
       targetOffset: 0,
+      exitVelocity: 0,
     };
   }
 
@@ -321,35 +430,67 @@ export function resolveSwipeRelease(input: SwipeGestureInput): SwipeReleaseResul
   if (startedOpenOnSameSide) {
     const closingDistance = -translationX * sideSign;
     if (openVelocity <= -SWIPE_CLOSE_FLICK_VELOCITY) {
-      return { outcome: 'close', commitSide: null, nextOpenSide: null, targetOffset: 0 };
+      return {
+        outcome: 'close',
+        commitSide: null,
+        commitKind: null,
+        nextOpenSide: null,
+        targetOffset: 0,
+        exitVelocity: velocityX,
+      };
     }
     if (
       closingDistance >= SWIPE_CLOSE_DRAG_THRESHOLD &&
       openVelocity < SWIPE_OPEN_FLICK_VELOCITY
     ) {
-      return { outcome: 'close', commitSide: null, nextOpenSide: null, targetOffset: 0 };
+      return {
+        outcome: 'close',
+        commitSide: null,
+        commitKind: null,
+        nextOpenSide: null,
+        targetOffset: 0,
+        exitVelocity: velocityX,
+      };
     }
     if (absRaw <= trayWidth * 0.5) {
-      return { outcome: 'close', commitSide: null, nextOpenSide: null, targetOffset: 0 };
+      return {
+        outcome: 'close',
+        commitSide: null,
+        commitKind: null,
+        nextOpenSide: null,
+        targetOffset: 0,
+        exitVelocity: velocityX,
+      };
     }
     return {
       outcome: 'open',
       commitSide: null,
+      commitKind: null,
       nextOpenSide: side,
       targetOffset: openTarget,
+      exitVelocity: velocityX,
     };
   }
 
   // Started from closed (0)
   if (openVelocity <= -SWIPE_CLOSE_FLICK_VELOCITY) {
-    return { outcome: 'close', commitSide: null, nextOpenSide: null, targetOffset: 0 };
+    return {
+      outcome: 'close',
+      commitSide: null,
+      commitKind: null,
+      nextOpenSide: null,
+      targetOffset: 0,
+      exitVelocity: velocityX,
+    };
   }
   if (openVelocity >= SWIPE_OPEN_FLICK_VELOCITY && absRaw >= 16) {
     return {
       outcome: 'open',
       commitSide: null,
+      commitKind: null,
       nextOpenSide: side,
       targetOffset: openTarget,
+      exitVelocity: velocityX,
     };
   }
   if (
@@ -359,10 +500,19 @@ export function resolveSwipeRelease(input: SwipeGestureInput): SwipeReleaseResul
     return {
       outcome: 'open',
       commitSide: null,
+      commitKind: null,
       nextOpenSide: side,
       targetOffset: openTarget,
+      exitVelocity: velocityX,
     };
   }
 
-  return { outcome: 'close', commitSide: null, nextOpenSide: null, targetOffset: 0 };
+  return {
+    outcome: 'close',
+    commitSide: null,
+    commitKind: null,
+    nextOpenSide: null,
+    targetOffset: 0,
+    exitVelocity: velocityX,
+  };
 }
