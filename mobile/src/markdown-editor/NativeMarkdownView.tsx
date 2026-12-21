@@ -322,7 +322,7 @@ export function NativeMarkdownView({
               testID={`native-md-checkbox-${block.lineIndex}`}
               disabled={!checkboxesInteractive}
               onPress={() => handleToggleLine(block.lineIndex, block.checked)}
-              hitSlop={10}
+              hitSlop={9}
               accessibilityRole="checkbox"
               accessibilityState={{
                 checked: block.checked,
@@ -339,7 +339,7 @@ export function NativeMarkdownView({
               ]}
             >
               {block.checked ? (
-                <Check size={13} color={colors.accentFg} strokeWidth={2.6} />
+                <Check size={14} color={colors.accentFg} strokeWidth={2.6} />
               ) : null}
             </Pressable>
             <Text style={[labelStyle, styles.listText]}>
@@ -489,10 +489,10 @@ const styles = StyleSheet.create({
     flex: 1,
   },
   checkboxTouch: {
-    width: 20,
-    height: 20,
+    width: 22,
+    height: 22,
     marginTop: 1,
-    borderWidth: 1.5,
+    borderWidth: 1.75,
     alignItems: 'center',
     justifyContent: 'center',
   },

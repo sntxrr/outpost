@@ -100,6 +100,11 @@ export {
   type RelativeLinkCandidate,
 } from './external-links';
 export {
+  markdownFormatBarCapabilities,
+  type MarkdownFormatBarCapabilities,
+  type MarkdownFormatBarSurface,
+} from './format-bar-capabilities';
+export {
   activeBlockStyle,
   blockStyles,
   formatSelection,
@@ -293,6 +298,7 @@ export {
   BULLET_MARKER_WIDTH_EM,
   CommentWidget,
   LIST_LEVEL_INDENT_EM,
+  MOBILE_TASK_MARKER_WIDTH_EM,
   orderedMarkerWidthEm,
   TASK_MARKER_WIDTH_EM,
   TableWidget,

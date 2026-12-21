@@ -2,6 +2,7 @@ import { completionStatus } from '@codemirror/autocomplete';
 import { syntaxTree } from '@codemirror/language';
 import { EditorSelection, EditorState as State, Facet, findClusterBreak, Prec, type ChangeSpec, type Transaction, type EditorState, type Range, type RangeSet } from '@codemirror/state';
 import { Decoration, EditorView, keymap, ViewPlugin, type DecorationSet, type ViewUpdate } from '@codemirror/view';
+import { editorProfile } from './editor-profile';
 import { externalLinkWidgets, relativeLinkDecorations } from './external-links';
 import { pendingStart } from './format-commands';
 import { idleSourceDecorations, selectionTouches } from './idle-source';
@@ -18,6 +19,7 @@ import {
   LIST_INDENT_STEP_EM,
   LIST_LEVEL_INDENT_EM,
   ListMarkWidget,
+  MOBILE_TASK_MARKER_WIDTH_EM,
   TASK_MARKER_WIDTH_EM,
   TableWidget,
   TaskWidget,
@@ -240,14 +242,21 @@ function hasLinkOrImageAncestor(node: MarkdownNode): boolean {
  * nested bullets, numbers, tasks, and quotes sit clearly inward beneath parent
  * text.
  */
+function taskMarkerWidthEm(state: EditorState): number {
+  return state.facet(editorProfile) === 'mobile'
+    ? MOBILE_TASK_MARKER_WIDTH_EM
+    : TASK_MARKER_WIDTH_EM;
+}
+
 export function ancestorListIndentEm(state: EditorState, startNode: MarkdownNode | null): number {
   let totalEm = 0;
+  const taskMarkerEm = taskMarkerWidthEm(state);
   for (let current = startNode; current; current = current.parent) {
     if (current.name === 'Blockquote') break;
     if (current.name !== 'ListItem') continue;
     let markerEm = BULLET_MARKER_WIDTH_EM;
     if (current.getChild('Task')) {
-      markerEm = TASK_MARKER_WIDTH_EM;
+      markerEm = taskMarkerEm;
     } else if (current.parent?.name === 'OrderedList') {
       const mark = current.getChild('ListMark');
       if (mark) markerEm = orderedMarkerWidthEm(state.sliceDoc(mark.from, mark.to));
@@ -385,7 +394,7 @@ function inlineDecorations(view: EditorView): StyledDecorations {
         const checked = /[xX]/.test(state.sliceDoc(from + 1, from + 2));
         const widget = new TaskWidget(from + 1, checked, label);
         const ancestorIndentEm = ancestorListIndentEm(state, node.parent?.parent?.parent ?? null);
-        const replaceFrom = applyListHangingIndent(line.from, start, TASK_MARKER_WIDTH_EM, ancestorIndentEm);
+        const replaceFrom = applyListHangingIndent(line.from, start, taskMarkerWidthEm(state), ancestorIndentEm);
         conceal(replaceFrom, to + space, false, Decoration.replace({ widget }));
         if (checked) {
           const textStart = to + /^[ \t]*/.exec(state.sliceDoc(to, line.to))![0].length;

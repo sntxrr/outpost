@@ -1,3 +1,4 @@
+import { markdownFormatBarCapabilities } from '@outpost/notes-editor-core';
 import * as Haptics from 'expo-haptics';
 import {
   AtSign,
@@ -82,11 +83,14 @@ export interface MarkdownFormattingBarProps {
  * Native React Native `<KeyboardStickyView>` formatting bar driving the Expo
  * `"use dom"` CodeMirror 6 editor (`MarkdownEditorDom`).
  *
- * - On `surface="task"`: Text Style (`Aa`), Bold, Italic, Checklist, Indent,
- *   Outdent, Link and Dismiss keyboard — no `@` Item Link, Attach, Table or
- *   Horizontal Rule.
- * - On Notes, Drive `.md`, `Scratchpad` and `Workbench`: also `@` Item Link,
- *   Table and Horizontal Rule, plus Attach when the screen supplies `onAttach`.
+ * Driven by `@outpost/notes-editor-core`'s `markdownFormatBarCapabilities(surface)`:
+ * - Every surface (`note`, `drive`, `scratchpad`, `workbench`, `task`) exposes
+ *   Text Style (`Aa`), Bold, Italic, Checklist, Indent, Outdent, Link, Table,
+ *   Horizontal Rule, and Dismiss keyboard.
+ * - `@` Item Link is enabled on Notes, Drive `.md`, Scratchpad, and Workbench,
+ *   and omitted on `task` (which keeps ADR-0030's Contacts-only `@`).
+ * - Paperclip Attach is restricted strictly to file-backed `note` and `drive`
+ *   surfaces (when the screen supplies `onAttach`).
  *
  * There are no Undo, Redo or Emoji buttons: the keyboard's own undo (shake or
  * three-finger swipe on iOS) covers undo, and `:emoji:` shortcodes still work
@@ -127,7 +131,8 @@ export function MarkdownFormattingBar({
   const showKeyboardSkirt =
     keyboardVisible && (keyboardHeight === 0 || keyboardHeight > openedOffset);
   const keyboardSkirtHeight = Platform.OS === 'ios' ? 40 : 8;
-  const showWave3Tools = surface !== 'task';
+  const capabilities = markdownFormatBarCapabilities(surface);
+  const showAttach = capabilities.attach && Boolean(onAttach);
 
   const runCommand = (
     command: MarkdownFormatCommand,
@@ -507,93 +512,98 @@ export function MarkdownFormattingBar({
               <Link2 size={iconSize} color={colors.textPrimary} strokeWidth={1.9} />
             </Pressable>
 
-            {/* Everything but Task descriptions: @ Item Link, Attach, Table, HR */}
-            {showWave3Tools ? (
-              <>
-                <Pressable
-                  testID="md-tool-itemLink"
-                  disabled={formatState.readOnly}
-                  onPress={() => {
-                    void Haptics.selectionAsync().catch(() => undefined);
-                    onOpenItemLink?.();
-                  }}
-                  accessibilityRole="button"
-                  accessibilityLabel="Item link"
-                  style={({ pressed }) => [
-                    styles.actionButton,
-                    {
-                      minWidth: buttonSize + 4,
-                      minHeight: buttonSize,
-                      borderRadius: radii.sm,
-                      backgroundColor: pressed ? colors.selectionBg : 'transparent',
-                    },
-                  ]}
-                >
-                  <AtSign size={iconSize} color={colors.textPrimary} strokeWidth={1.9} />
-                </Pressable>
+            {/* @ Item Link (Notes, Drive .md, Scratchpad, Workbench; off on Task per ADR-0030) */}
+            {capabilities.insertItemLink ? (
+              <Pressable
+                testID="md-tool-itemLink"
+                disabled={formatState.readOnly}
+                onPress={() => {
+                  void Haptics.selectionAsync().catch(() => undefined);
+                  onOpenItemLink?.();
+                }}
+                accessibilityRole="button"
+                accessibilityLabel="Item link"
+                style={({ pressed }) => [
+                  styles.actionButton,
+                  {
+                    minWidth: buttonSize + 4,
+                    minHeight: buttonSize,
+                    borderRadius: radii.sm,
+                    backgroundColor: pressed ? colors.selectionBg : 'transparent',
+                  },
+                ]}
+              >
+                <AtSign size={iconSize} color={colors.textPrimary} strokeWidth={1.9} />
+              </Pressable>
+            ) : null}
 
-                {onAttach ? (
-                <Pressable
-                  testID="md-tool-attach"
-                  disabled={formatState.readOnly}
-                  onPress={() => {
-                    void Haptics.selectionAsync().catch(() => undefined);
-                    onAttach?.();
-                  }}
-                  accessibilityRole="button"
-                  accessibilityLabel="Attach file"
-                  style={({ pressed }) => [
-                    styles.actionButton,
-                    {
-                      minWidth: buttonSize + 4,
-                      minHeight: buttonSize,
-                      borderRadius: radii.sm,
-                      backgroundColor: pressed ? colors.selectionBg : 'transparent',
-                    },
-                  ]}
-                >
-                  <Paperclip size={iconSize} color={colors.textPrimary} strokeWidth={1.9} />
-                </Pressable>
-                ) : null}
+            {/* Attach (file-backed Notes and Drive .md only) */}
+            {showAttach ? (
+              <Pressable
+                testID="md-tool-attach"
+                disabled={formatState.readOnly}
+                onPress={() => {
+                  void Haptics.selectionAsync().catch(() => undefined);
+                  onAttach?.();
+                }}
+                accessibilityRole="button"
+                accessibilityLabel="Attach file"
+                style={({ pressed }) => [
+                  styles.actionButton,
+                  {
+                    minWidth: buttonSize + 4,
+                    minHeight: buttonSize,
+                    borderRadius: radii.sm,
+                    backgroundColor: pressed ? colors.selectionBg : 'transparent',
+                  },
+                ]}
+              >
+                <Paperclip size={iconSize} color={colors.textPrimary} strokeWidth={1.9} />
+              </Pressable>
+            ) : null}
 
-                <Pressable
-                  testID="md-tool-table"
-                  disabled={formatState.readOnly}
-                  onPress={() => runCommand('table')}
-                  accessibilityRole="button"
-                  accessibilityLabel="Insert table"
-                  style={({ pressed }) => [
-                    styles.actionButton,
-                    {
-                      minWidth: buttonSize + 4,
-                      minHeight: buttonSize,
-                      borderRadius: radii.sm,
-                      backgroundColor: pressed ? colors.selectionBg : 'transparent',
-                    },
-                  ]}
-                >
-                  <Table2 size={iconSize} color={colors.textPrimary} strokeWidth={1.9} />
-                </Pressable>
+            {/* Table (all Markdown surfaces) */}
+            {capabilities.insertTable ? (
+              <Pressable
+                testID="md-tool-table"
+                disabled={formatState.readOnly}
+                onPress={() => runCommand('table')}
+                accessibilityRole="button"
+                accessibilityLabel="Insert table"
+                style={({ pressed }) => [
+                  styles.actionButton,
+                  {
+                    minWidth: buttonSize + 4,
+                    minHeight: buttonSize,
+                    borderRadius: radii.sm,
+                    backgroundColor: pressed ? colors.selectionBg : 'transparent',
+                  },
+                ]}
+              >
+                <Table2 size={iconSize} color={colors.textPrimary} strokeWidth={1.9} />
+              </Pressable>
+            ) : null}
 
-                <Pressable
-                  testID="md-tool-horizontalRule"
-                  disabled={formatState.readOnly}
-                  onPress={() => runCommand('horizontalRule')}
-                  accessibilityRole="button"
-                  accessibilityLabel="Horizontal rule"
-                  style={({ pressed }) => [
-                    styles.actionButton,
-                    {
-                      minWidth: buttonSize + 4,
-                      minHeight: buttonSize,
-                      borderRadius: radii.sm,
-                      backgroundColor: pressed ? colors.selectionBg : 'transparent',
-                    },
-                  ]}
-                >
-                  <Minus size={iconSize} color={colors.textPrimary} strokeWidth={1.9} />
-                </Pressable>
-              </>
+            {/* Horizontal rule (all Markdown surfaces) */}
+            {capabilities.insertHorizontalRule ? (
+              <Pressable
+                testID="md-tool-horizontalRule"
+                disabled={formatState.readOnly}
+                onPress={() => runCommand('horizontalRule')}
+                accessibilityRole="button"
+                accessibilityLabel="Horizontal rule"
+                style={({ pressed }) => [
+                  styles.actionButton,
+                  {
+                    minWidth: buttonSize + 4,
+                    minHeight: buttonSize,
+                    borderRadius: radii.sm,
+                    backgroundColor: pressed ? colors.selectionBg : 'transparent',
+                  },
+                ]}
+              >
+                <Minus size={iconSize} color={colors.textPrimary} strokeWidth={1.9} />
+              </Pressable>
             ) : null}
 
           </ScrollView>

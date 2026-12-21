@@ -387,6 +387,7 @@ export function NoteOverlayPane({
         key={`overlay-note:${noteId}`}
         target={target}
         pinnedOverride={resolvedPinned}
+        hostSlot="overlay"
         apiClient={apiClient}
         cacheStore={cacheStore}
         queueEngine={queueEngine}

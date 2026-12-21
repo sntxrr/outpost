@@ -161,6 +161,7 @@ interface RenderOptions {
   readonly route?: ApiRoute;
   readonly env?: ReturnType<typeof createFakeEnv>;
   readonly isOffline?: boolean;
+  readonly embedded?: boolean;
 }
 
 const queryClients: QueryClient[] = [];
@@ -176,6 +177,7 @@ async function renderPreview({
   route = () => undefined,
   env = createFakeEnv(),
   isOffline = false,
+  embedded = false,
 }: RenderOptions) {
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: Infinity } } });
   queryClients.push(queryClient);
@@ -193,6 +195,7 @@ async function renderPreview({
               apiClient={api.apiClient}
               isOffline={isOffline}
               isAvailableOffline={false}
+              embedded={embedded}
               onClose={onClose}
               onNavigate={onNavigate}
               onOpenDetails={onOpenDetails}
@@ -500,7 +503,13 @@ describe('Drive native previews', () => {
 
       await screen.findByTestId('mock-md-editor');
       const props = mockEditorProps[mockEditorProps.length - 1]!;
-      expect(props).toMatchObject({ initialMarkdown: '# Ideas', surface: 'drive', supportsNoteWikilinks: false, readOnly: false });
+      expect(props).toMatchObject({
+        initialMarkdown: '# Ideas',
+        surface: 'drive',
+        supportsNoteWikilinks: false,
+        readOnly: false,
+        hostSlot: 'primary',
+      });
       // Attachments follow the synced syntax and link relative to this file's folder, and
       // device uploads land next to the file.
       expect(props).toMatchObject({
@@ -625,6 +634,24 @@ describe('Drive native previews', () => {
       expect(mockEditorProps[mockEditorProps.length - 1]).toMatchObject({ initialMarkdown: '# Offline copy', readOnly: true });
       expect(screen.getByText('Offline · read only')).toBeTruthy();
       expect(api.calls).toHaveLength(0);
+    });
+
+    it('uses the dedicated overlay warm slot when embedded inside OverlayDetailHost', async () => {
+      await renderPreview({
+        item: md,
+        embedded: true,
+        route: (method, path) => {
+          if (method === 'GET' && path === '/api/v1/notes/itm_md') return json(noteDoc('# Embedded', '"v1"'));
+          return undefined;
+        },
+      });
+
+      await screen.findByTestId('mock-md-editor');
+      expect(mockEditorProps[mockEditorProps.length - 1]).toMatchObject({
+        initialMarkdown: '# Embedded',
+        hostSlot: 'overlay',
+        framed: false,
+      });
     });
   });
 

@@ -1,4 +1,9 @@
 export {
+  markdownFormatBarCapabilities,
+  type MarkdownFormatBarCapabilities,
+  type MarkdownFormatBarSurface,
+} from '@outpost/notes-editor-core';
+export {
   AUTOCOMPLETE_CHROME_PADDING,
   DEFAULT_AUTOCOMPLETE_GAP,
   DEFAULT_AUTOCOMPLETE_MAX_ROWS,
