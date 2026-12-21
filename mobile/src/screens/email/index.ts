@@ -1,8 +1,16 @@
 export {
   AttachmentBar,
+  MAIL_SAVE_TO_DRIVE_MEMORY_KEY,
   formatAttachmentSize,
   type AttachmentBarProps,
 } from './AttachmentBar';
+export {
+  attachDriveFileToDraft,
+  extractMailDriveProblemDetail,
+  saveAllMailAttachmentsToDrive,
+  saveMailPartToDrive,
+  type DriveAttachOutcome,
+} from './mail-drive-api';
 export { EmailBulkBar, type EmailBulkBarProps } from './EmailBulkBar';
 export { EmailDrawerContent, type EmailDrawerContentProps } from './EmailDrawerContent';
 export { EmailListPane, type EmailListPaneProps } from './EmailListPane';

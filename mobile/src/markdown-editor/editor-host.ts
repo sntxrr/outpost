@@ -16,10 +16,16 @@ import type { MarkdownEditorHost, MobileResolvedAttachment } from './host-bridge
 
 type WorkspaceSearchResults = components['schemas']['WorkspaceSearchResults'];
 type NoteAttachment = components['schemas']['NoteAttachment'];
-export type AttachmentSyntax = 'wiki' | 'relative';
+export type NotesAttachmentSyntax = components['schemas']['Preferences']['notes_attachment_syntax'];
+export type AttachmentSyntax = NotesAttachmentSyntax | 'relative';
 
 const IMAGE_NAME_RE = /\.(png|jpe?g|gif|webp|avif|bmp)$/i;
 const WIKI_IMAGE_TARGET_RE = /\.(png|jpe?g|gif|webp|avif|bmp|svg)$/i;
+
+/** Whether a Drive filename should be embedded as a Markdown image (`![]` / `![[]]`). */
+export function isMarkdownInlineImageName(name: string): boolean {
+  return WIKI_IMAGE_TARGET_RE.test(name);
+}
 
 /**
  * Maps `GET /api/v1/search` results into `@` Item Link groups. Mirrors web's
@@ -333,7 +339,7 @@ export function createMobileMarkdownEditorHost(options: MobileMarkdownEditorHost
         signal,
       });
       if (!res.data) return null;
-      const image = IMAGE_NAME_RE.test(res.data.name);
+      const image = isMarkdownInlineImageName(res.data.name);
       return attachmentMarkdownSource(options.notePath ?? '', res.data, image, options.attachmentSyntax ?? 'wiki');
     },
   };

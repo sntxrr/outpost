@@ -351,6 +351,11 @@ export async function queueOfflineDraftOrSend(input: {
   };
 }
 
+export {
+  attachDriveFileToDraft as attachDriveFileToDraftOnline,
+  type DriveAttachOutcome,
+} from '../mail-drive-api';
+
 export function attachmentFromApi(att: MailDraftAttachment): ComposerAttachmentItem {
   return {
     id: att.id,

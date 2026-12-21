@@ -16,6 +16,7 @@ export {
   type StagedInlineImageResult,
 } from './attachment-manager';
 export {
+  attachDriveFileToDraftOnline,
   attachmentFromApi,
   buildMailDraftBody,
   buildPendingMailDraftBodyPayload,
@@ -30,6 +31,7 @@ export {
   undoOutboxSendOnline,
   uploadDraftAttachmentOnline,
   type ComposerBootstrapData,
+  type DriveAttachOutcome,
 } from './composer-api';
 export {
   ComposerMinimizeBar,

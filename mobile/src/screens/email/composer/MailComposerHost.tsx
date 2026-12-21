@@ -19,8 +19,12 @@ import {
   type ComposerSeed,
 } from '../../../navigation';
 import type { PendingChangesEngine, WaitingMailReminderController } from '../../../queue';
+import type { CacheStore } from '../../../storage';
 import type { DurableMailStagingStore } from '../../../storage/durable-staging';
+import { DriveFilePickerSheet } from '../../drive/DriveFilePickerSheet';
+import type { DriveItem } from '../../drive/drive-logic';
 import {
+  DEFAULT_SMTP_MAX_MESSAGE_BYTES,
   cacheDraftImagePreview,
   createDefaultComposerAttachmentPickers,
   getCachedDraftImagePreviews,
@@ -33,6 +37,7 @@ import {
   type PickedLocalFile,
 } from './attachment-manager';
 import {
+  attachDriveFileToDraftOnline,
   attachmentFromApi,
   deleteDraftOnline,
   fetchComposerBootstrapData,
@@ -113,6 +118,8 @@ export interface MailComposerHostProps {
   readonly queueEngine?: PendingChangesEngine | null;
   /** Optional DurableMailStagingStore override (defaults to MobileRuntime `mailStagingStore`). */
   readonly stagingStore?: DurableMailStagingStore | null;
+  /** Optional CacheStore override (defaults to MobileRuntime `storage.cache`). */
+  readonly cacheStore?: CacheStore | null;
   /** Optional WaitingMailReminderController override. */
   readonly waitingMailReminder?: WaitingMailReminderController | null;
   /** Optional attachment picker adapter for deterministic tests. */
@@ -191,6 +198,7 @@ export function MailComposerHost({
   isOfflineOverride,
   queueEngine: providedQueueEngine,
   stagingStore: providedStagingStore,
+  cacheStore: providedCacheStore,
   waitingMailReminder: providedWaitingReminder,
   attachmentPickers: providedPickers,
   imageManipulator,
@@ -205,6 +213,8 @@ export function MailComposerHost({
   const queueEngine = providedQueueEngine !== undefined ? providedQueueEngine : (mobileRuntime?.queueEngine ?? null);
   const stagingStore =
     providedStagingStore !== undefined ? providedStagingStore : (mobileRuntime?.mailStagingStore ?? null);
+  const cacheStore =
+    providedCacheStore !== undefined ? providedCacheStore : (mobileRuntime?.storage?.cache ?? null);
   const waitingMailReminder =
     providedWaitingReminder !== undefined
       ? providedWaitingReminder
@@ -257,6 +267,11 @@ export function MailComposerHost({
   const [schedulePickerOpen, setSchedulePickerOpen] = useState(false);
   const [followUpPickerOpen, setFollowUpPickerOpen] = useState(false);
   const [attachPickerOpen, setAttachPickerOpen] = useState(false);
+  const [driveFilePickerOpen, setDriveFilePickerOpen] = useState(false);
+  const [attachingFromDrive, setAttachingFromDrive] = useState(false);
+  const [driveAttachError, setDriveAttachError] = useState<string | null>(null);
+  const attachingFromDriveRef = useRef(false);
+  const attachedDriveItemIdsRef = useRef<Set<string>>(new Set());
 
   const [dismissedChecks, setDismissedChecks] = useState<ReadonlySet<string>>(() => new Set());
   const [dismissedFollowUpSuggest, setDismissedFollowUpSuggest] = useState(false);
@@ -1144,6 +1159,76 @@ export function MailComposerHost({
     [activeAccount?.smtp_max_message_bytes, apiClient, instanceUrl, isOffline, persistDraftNow, pickers, resolveAccessToken, stagingStore],
   );
 
+  const handleAttachFromDrive = useCallback(
+    async (files: readonly DriveItem[]) => {
+      if (files.length === 0) {
+        setDriveFilePickerOpen(false);
+        return;
+      }
+      if (attachingFromDriveRef.current) {
+        return;
+      }
+      if (isOffline || !apiClient) {
+        setDriveAttachError('Connect to attach files from Drive.');
+        return;
+      }
+      attachingFromDriveRef.current = true;
+      setAttachingFromDrive(true);
+      setDriveAttachError(null);
+      setSizeError(null);
+      try {
+        const current = draftRef.current;
+        const persisted = current.serverDraftId
+          ? current
+          : await persistDraftNow(current, { force: true });
+        if (!persisted.serverDraftId) {
+          setDriveAttachError('Could not create draft for Drive attachment.');
+          return;
+        }
+        const attachedThisSession = attachedDriveItemIdsRef.current;
+        let attachedCount = files.filter((f) => attachedThisSession.has(f.id)).length;
+        for (const file of files) {
+          if (attachedThisSession.has(file.id)) {
+            continue;
+          }
+          const outcome = await attachDriveFileToDraftOnline({
+            apiClient,
+            draftId: persisted.serverDraftId,
+            itemId: file.id,
+          });
+          if (outcome.kind === 'too_large') {
+            const prefix =
+              attachedCount > 0 ? `Attached ${attachedCount} of ${files.length} files. ` : '';
+            setDriveAttachError(`${prefix}${outcome.detail}`);
+            return;
+          }
+          attachedThisSession.add(file.id);
+          attachedCount += 1;
+          const added = attachmentFromApi(outcome.attachment);
+          setDraft((prev) => ({
+            ...prev,
+            attachments: [...prev.attachments, added],
+            dirty: true,
+          }));
+        }
+        attachedDriveItemIdsRef.current.clear();
+        setDriveFilePickerOpen(false);
+        setDriveAttachError(null);
+      } catch (err) {
+        const attachedCount = files.filter((f) => attachedDriveItemIdsRef.current.has(f.id)).length;
+        const prefix =
+          attachedCount > 0 ? `Attached ${attachedCount} of ${files.length} files. ` : '';
+        const detail =
+          err instanceof Error ? err.message : 'Could not attach file from Drive.';
+        setDriveAttachError(`${prefix}${detail}`);
+      } finally {
+        attachingFromDriveRef.current = false;
+        setAttachingFromDrive(false);
+      }
+    },
+    [apiClient, isOffline, persistDraftNow],
+  );
+
   const handleInsertInlineImage = useCallback(
     async (source: 'camera' | 'library') => {
       try {
@@ -1500,7 +1585,8 @@ export function MailComposerHost({
           signaturePickerOpen ||
           schedulePickerOpen ||
           followUpPickerOpen ||
-          attachPickerOpen
+          attachPickerOpen ||
+          driveFilePickerOpen
         }
         draft={draft}
         accounts={accounts}
@@ -1639,15 +1725,42 @@ export function MailComposerHost({
       <AttachmentSourceModal
         visible={attachPickerOpen}
         plainText={draft.plainText}
+        isOffline={isOffline}
         onPickCameraInline={() => void handleInsertInlineImage('camera')}
         onPickLibraryInline={() => void handleInsertInlineImage('library')}
         onPickLibraryAttachment={() =>
           void pickers.pickPhotoFromLibrary().then((file) => handleAttachFile(file))
         }
+        onPickDrive={() => {
+          attachedDriveItemIdsRef.current.clear();
+          setDriveAttachError(null);
+          setDriveFilePickerOpen(true);
+        }}
         onPickDocument={() =>
           void pickers.pickDocument().then((file) => handleAttachFile(file))
         }
         onClose={() => setAttachPickerOpen(false)}
+      />
+
+      <DriveFilePickerSheet
+        visible={driveFilePickerOpen}
+        title="Attach from Drive"
+        confirmLabel="Attach"
+        apiClient={apiClient}
+        cacheStore={cacheStore}
+        isOffline={isOffline}
+        maxFileBytes={activeAccount?.smtp_max_message_bytes ?? DEFAULT_SMTP_MAX_MESSAGE_BYTES}
+        busy={attachingFromDrive}
+        errorMessage={driveAttachError}
+        onConfirm={(files) => void handleAttachFromDrive(files)}
+        onDismiss={() => {
+          if (!attachingFromDriveRef.current) {
+            attachedDriveItemIdsRef.current.clear();
+            setDriveFilePickerOpen(false);
+            setDriveAttachError(null);
+          }
+        }}
+        testID="composer-drive-file-picker"
       />
 
       <UndoSendToast
