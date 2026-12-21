@@ -897,6 +897,8 @@ export async function invalidateContactsQueries(queryClient: QueryClient): Promi
   await Promise.all([
     queryClient.invalidateQueries({ queryKey: contactsQueryKeys.all }),
     queryClient.invalidateQueries({ queryKey: ['mail', 'sender-photos'] }),
+    queryClient.invalidateQueries({ queryKey: ['unified-search', 'sender-photos'] }),
+    queryClient.invalidateQueries({ queryKey: ['calendar', 'attendee-photos'] }),
   ]);
 }
 

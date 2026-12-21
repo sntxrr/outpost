@@ -9,6 +9,7 @@
  * every inline control without clipping, secondary insert actions collapse
  * cleanly into an accessible `Insert` menu.
  */
+import { markdownFormatBarCapabilities } from '@outpost/notes-editor-core';
 import type { EditorState, StateCommand } from '@codemirror/state';
 import { EditorView } from '@codemirror/view';
 import { AtSign, Bold, CaseSensitive, Check, Italic, Link2, ListChecks, Minus, Plus, Smile, Table2, type LucideIcon } from 'lucide-react';
@@ -85,16 +86,9 @@ export interface FormatBarCapabilities {
 }
 
 export function formatBarCapabilities(surface: FormatBarSurface): FormatBarCapabilities {
-  switch (surface) {
-    case 'task':
-      return { insertItemLink: false, insertTable: true, insertHorizontalRule: true, compactInsert: false };
-    case 'workbench':
-      return { insertItemLink: true, insertTable: true, insertHorizontalRule: true, compactInsert: true };
-    case 'notes':
-    case 'drive':
-    case 'scratchpad':
-      return { insertItemLink: true, insertTable: true, insertHorizontalRule: true, compactInsert: false };
-  }
+  const { insertItemLink, insertTable, insertHorizontalRule, compactInsert } =
+    markdownFormatBarCapabilities(surface);
+  return { insertItemLink, insertTable, insertHorizontalRule, compactInsert };
 }
 
 export interface FormatBarInsertAction {

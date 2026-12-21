@@ -475,7 +475,8 @@ export function UnifiedSearchScreen({
   const resolvedInstanceUrl =
     explicitInstanceUrl !== undefined
       ? explicitInstanceUrl
-      : coreRuntime?.authSession.state.status === 'signed_in'
+      : coreRuntime?.authSession.state.status === 'signed_in' ||
+          coreRuntime?.authSession.state.status === 'app_too_old'
         ? coreRuntime.authSession.state.instanceUrl
         : null;
 

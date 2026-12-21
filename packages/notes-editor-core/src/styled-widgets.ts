@@ -189,6 +189,11 @@ export class CalloutLabel extends WidgetType {
  */
 export const BULLET_MARKER_WIDTH_EM = 1.5;
 export const TASK_MARKER_WIDTH_EM = 1.6;
+/**
+ * Mobile touch checkbox footprint: 40px tap target at 16px base font = 2.5em
+ * (housing a 22px visual checkbox centered inside the 40x40px hit zone).
+ */
+export const MOBILE_TASK_MARKER_WIDTH_EM = 2.5;
 /** Per-level visual indent in Styled mode so nested bullets, numbers, and checkboxes step clearly inward beneath parent text. */
 export const LIST_LEVEL_INDENT_EM = 2.0;
 /** Fallback per-column indent for unnested manually indented lines (such as quotes inside lists). */

@@ -10,65 +10,54 @@ import {
 } from 'react-native';
 import { parse as parseSvgXml, SvgXml } from 'react-native-svg';
 
+import { DEFAULT_MOBILE_PROTOCOL_REVISION } from '../../modules/outpost-auth-store/src/types';
 import type { AutomaticFileCache } from '../storage/automatic-file-cache';
 import { writeScopedCacheFile } from '../storage/scoped-cache-file';
-import { MOBILE_PROTOCOL_HEADER, normalizeInstanceUrl } from './http';
+import {
+  clearAuthorizedImageAuthRefreshSuppressed,
+  clearAuthorizedImageCache as clearAuthorizedImageCacheImpl,
+  clearInFlightAuthorizedImageFetch,
+  evictAuthorizedImageCache as evictAuthorizedImageCacheImpl,
+  getBoundedAuthorizedImageCache,
+  getEvictionOnlyVersionForUrl,
+  getInFlightAuthorizedImageFetch,
+  getRetryVersionForUrl,
+  markAuthorizedImageAuthRefreshSuppressed,
+  notifyAuthorizedImageAuthRefreshed as notifyAuthorizedImageAuthRefreshedImpl,
+  resolveAuthorizedImageTarget as resolveAuthorizedImageTargetImpl,
+  setBoundedAuthorizedImageCache,
+  setInFlightAuthorizedImageFetch,
+  subscribeAuthorizedImageCacheEpoch,
+  type ResolvedAuthorizedMedia,
+  type ResolvedImageTarget,
+} from './authorized-image-cache';
+import type { AuthSessionState, RefreshTokenResult } from './contracts';
+import { MOBILE_PROTOCOL_HEADER } from './http';
 import { useOptionalMobileRuntime } from './mobile-runtime-context';
 import { useOptionalCoreRuntime } from './root-providers';
 import { sha256Hex } from './sha256';
 
-const MAX_MEMORY_CACHE_ENTRIES = 120;
 const INLINE_DATA_URI_MAX_BYTES = 256 * 1024;
 const MAX_SVG_BYTES = 512 * 1024;
 const BASE64_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
 
-export type ResolvedAuthorizedMedia =
-  | { readonly kind: 'raster'; readonly uri: string }
-  | { readonly kind: 'svg'; readonly xml: string };
+export type { ResolvedAuthorizedMedia, ResolvedImageTarget };
 
-const resolvedImageCache = new Map<string, ResolvedAuthorizedMedia>();
-const inFlightImageFetches = new Map<string, Promise<ResolvedAuthorizedMedia | null>>();
-
-let clearAllEpoch = 0;
-const evictedKeyEpochs = new Map<string, number>();
-const evictedPathEpochs = new Map<string, number>();
-const cacheListeners = new Set<() => void>();
-
-function notifyCacheListeners(): void {
-  for (const listener of cacheListeners) {
-    listener();
-  }
-}
-
-function subscribeCacheEpoch(listener: () => void): () => void {
-  cacheListeners.add(listener);
-  return () => {
-    cacheListeners.delete(listener);
-  };
-}
-
-function extractUrlPathname(raw: string): string | null {
-  try {
-    if (raw.startsWith('/')) {
-      return new URL(raw, 'https://outpost.invalid').pathname;
-    }
-    if (/^https?:\/\//i.test(raw)) {
-      return new URL(raw).pathname;
-    }
-  } catch {
-    return null;
+function getAuthSessionInstanceUrl(state: AuthSessionState | undefined): string | null {
+  if (state?.status === 'signed_in' || state?.status === 'app_too_old') {
+    return state.instanceUrl;
   }
   return null;
 }
 
-function getEvictionVersionForUrl(url: string | null): number {
-  if (!url) {
-    return clearAllEpoch;
+function releaseUnreadResponseBody(res: Response | null | undefined): void {
+  if (!res || res.bodyUsed) {
+    return;
   }
-  const exactEpoch = evictedKeyEpochs.get(url) ?? 0;
-  const pathname = extractUrlPathname(url);
-  const pathEpoch = pathname ? (evictedPathEpochs.get(pathname) ?? 0) : 0;
-  return clearAllEpoch + exactEpoch + pathEpoch;
+  const body = res.body as { cancel?: () => Promise<unknown> | unknown } | null | undefined;
+  if (body && typeof body.cancel === 'function') {
+    void Promise.resolve(body.cancel()).catch(() => undefined);
+  }
 }
 
 function encodeBytesBase64(bytes: Uint8Array): string {
@@ -333,49 +322,6 @@ function extensionForMime(mime: string): string {
   return '.jpg';
 }
 
-function setBoundedCache(key: string, value: ResolvedAuthorizedMedia): void {
-  if (resolvedImageCache.has(key)) {
-    resolvedImageCache.delete(key);
-  }
-  resolvedImageCache.set(key, value);
-  while (resolvedImageCache.size > MAX_MEMORY_CACHE_ENTRIES) {
-    const oldest = resolvedImageCache.keys().next().value;
-    if (oldest === undefined) break;
-    resolvedImageCache.delete(oldest);
-  }
-}
-
-function matchesEvictionTarget(
-  cachedKey: string,
-  targetRaw: string,
-  resolvedExactUrl: string | null,
-): boolean {
-  if (cachedKey === targetRaw || (resolvedExactUrl !== null && cachedKey === resolvedExactUrl)) {
-    return true;
-  }
-  // Match relative API paths (e.g. "/api/v1/contacts/cnt_42/photo") against cached full URLs
-  // across any Instance origin, including cache-busted query variants.
-  try {
-    const cachedParsed = new URL(cachedKey);
-    if (targetRaw.startsWith('/')) {
-      const targetUrl = new URL(targetRaw, 'https://outpost.invalid');
-      if (targetUrl.search) {
-        return cachedParsed.pathname === targetUrl.pathname && cachedParsed.search === targetUrl.search;
-      }
-      return cachedParsed.pathname === targetUrl.pathname;
-    }
-    if (resolvedExactUrl && /^https?:\/\//i.test(resolvedExactUrl)) {
-      const targetParsed = new URL(resolvedExactUrl);
-      if (cachedParsed.origin === targetParsed.origin && cachedParsed.pathname === targetParsed.pathname) {
-        return !targetParsed.search || cachedParsed.search === targetParsed.search;
-      }
-    }
-  } catch {
-    // Ignore non-URL keys.
-  }
-  return false;
-}
-
 /**
  * Evicts a specific Contact photo or API image URL from the in-memory cache and
  * notifies mounted `AuthorizedImage` instances so updated photos re-fetch immediately.
@@ -384,58 +330,22 @@ export function evictAuthorizedImageCache(
   uri: string | null | undefined,
   instanceUrl?: string | null,
 ): number {
-  const trimmed = uri?.trim();
-  if (!trimmed) {
-    return 0;
-  }
-  const target = resolveAuthorizedImageTarget(trimmed, instanceUrl);
-  const exactUrl = target?.url ?? null;
-  let removed = 0;
-  const evictedKeys = new Set<string>();
-
-  for (const key of [...resolvedImageCache.keys()]) {
-    if (matchesEvictionTarget(key, trimmed, exactUrl)) {
-      resolvedImageCache.delete(key);
-      evictedKeys.add(key);
-      removed += 1;
-    }
-  }
-  for (const key of [...inFlightImageFetches.keys()]) {
-    if (matchesEvictionTarget(key, trimmed, exactUrl)) {
-      inFlightImageFetches.delete(key);
-      evictedKeys.add(key);
-      removed += 1;
-    }
-  }
-
-  // Bump per-key / per-pathname eviction version so ONLY AuthorizedImage instances
-  // matching the evicted target re-fetch (unrelated failed avatars stay untouched).
-  let notified = false;
-  if (trimmed.startsWith('/')) {
-    const pathname = extractUrlPathname(trimmed);
-    if (pathname) {
-      evictedPathEpochs.set(pathname, (evictedPathEpochs.get(pathname) ?? 0) + 1);
-      notified = true;
-    }
-  } else {
-    if (exactUrl) {
-      evictedKeys.add(exactUrl);
-    }
-    for (const key of evictedKeys) {
-      evictedKeyEpochs.set(key, (evictedKeyEpochs.get(key) ?? 0) + 1);
-      notified = true;
-    }
-  }
-
-  if (removed > 0 || notified) {
-    notifyCacheListeners();
-  }
-  return removed;
+  return evictAuthorizedImageCacheImpl(uri, instanceUrl);
 }
 
 /**
- * Subscribes to cache-eviction version ticks for a specific image URL so parent
- * avatars can clear latched failure state when a Contact photo is updated.
+ * Notifies mounted `AuthorizedImage` / `PersonAvatar` instances that a fresh
+ * access token was obtained (or auth recovered), clearing latched failure states
+ * so failed images retry without re-fetching already-cached healthy images.
+ */
+export function notifyAuthorizedImageAuthRefreshed(): void {
+  notifyAuthorizedImageAuthRefreshedImpl();
+}
+
+/**
+ * Subscribes to cache-eviction and auth-refresh version ticks for a specific
+ * image URL so parent avatars clear latched failure state when a Contact photo
+ * is updated or auth refreshes.
  */
 export function useAuthorizedImageEvictionEpoch(
   uri: string | null | undefined,
@@ -445,41 +355,22 @@ export function useAuthorizedImageEvictionEpoch(
   const effectiveInstanceUrl =
     instanceUrl !== undefined
       ? instanceUrl
-      : coreRuntime?.authSession.state.status === 'signed_in'
-        ? coreRuntime.authSession.state.instanceUrl
-        : null;
+      : getAuthSessionInstanceUrl(coreRuntime?.authSession.state);
   const target = useMemo(
     () => resolveAuthorizedImageTarget(uri, effectiveInstanceUrl),
     [effectiveInstanceUrl, uri],
   );
   const targetUrl = target?.url ?? null;
   return useSyncExternalStore(
-    subscribeCacheEpoch,
-    () => getEvictionVersionForUrl(targetUrl),
+    subscribeAuthorizedImageCacheEpoch,
+    () => getRetryVersionForUrl(targetUrl),
     () => 0,
   );
 }
 
 /** Clears the in-memory authenticated image URI cache (called on sign-out / terminal wipe). */
 export function clearAuthorizedImageCache(): void {
-  const hadEntries =
-    resolvedImageCache.size > 0 ||
-    inFlightImageFetches.size > 0 ||
-    evictedKeyEpochs.size > 0 ||
-    evictedPathEpochs.size > 0;
-  resolvedImageCache.clear();
-  inFlightImageFetches.clear();
-  evictedKeyEpochs.clear();
-  evictedPathEpochs.clear();
-  if (hadEntries) {
-    clearAllEpoch += 1;
-    notifyCacheListeners();
-  }
-}
-
-export interface ResolvedImageTarget {
-  readonly url: string;
-  readonly requiresAuth: boolean;
+  clearAuthorizedImageCacheImpl();
 }
 
 /**
@@ -490,45 +381,14 @@ export function resolveAuthorizedImageTarget(
   rawUri: string | null | undefined,
   instanceUrl: string | null | undefined,
 ): ResolvedImageTarget | null {
-  const trimmed = rawUri?.trim();
-  if (!trimmed) {
-    return null;
-  }
-  if (/^(?:data:|file:|blob:|content:|ph:)/iu.test(trimmed)) {
-    return { url: trimmed, requiresAuth: false };
-  }
-  if (trimmed.startsWith('/')) {
-    if (!instanceUrl) {
-      return { url: trimmed, requiresAuth: true };
-    }
-    try {
-      const origin = new URL(normalizeInstanceUrl(instanceUrl)).origin;
-      return { url: `${origin}${trimmed}`, requiresAuth: true };
-    } catch {
-      return { url: trimmed, requiresAuth: true };
-    }
-  }
-  try {
-    const parsed = new URL(trimmed);
-    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
-      return null;
-    }
-    if (instanceUrl) {
-      const instanceOrigin = new URL(normalizeInstanceUrl(instanceUrl)).origin;
-      if (parsed.origin === instanceOrigin && parsed.pathname.startsWith('/api/')) {
-        return { url: parsed.toString(), requiresAuth: true };
-      }
-    }
-    return { url: parsed.toString(), requiresAuth: false };
-  } catch {
-    return null;
-  }
+  return resolveAuthorizedImageTargetImpl(rawUri, instanceUrl);
 }
 
 export interface UseAuthorizedImageUriOptions {
   readonly uri: string | null | undefined;
   readonly instanceUrl?: string | null;
   readonly getAccessToken?: () => Promise<string | null>;
+  readonly refreshSession?: () => Promise<RefreshTokenResult>;
   readonly automaticCacheDir?: string | null;
   readonly automaticFileCache?: AutomaticFileCache | null;
   readonly fetchImpl?: typeof fetch;
@@ -546,6 +406,7 @@ export function useAuthorizedImageUri(options: UseAuthorizedImageUriOptions): {
   readonly resolvedUri: string | null;
   readonly svgXml: string | null;
   readonly failed: boolean;
+  readonly epoch: number;
 } {
   const coreRuntime = useOptionalCoreRuntime();
   const mobileRuntime = useOptionalMobileRuntime();
@@ -553,9 +414,7 @@ export function useAuthorizedImageUri(options: UseAuthorizedImageUriOptions): {
   const instanceUrl =
     options.instanceUrl !== undefined
       ? options.instanceUrl
-      : coreRuntime?.authSession.state.status === 'signed_in'
-        ? coreRuntime.authSession.state.instanceUrl
-        : null;
+      : getAuthSessionInstanceUrl(coreRuntime?.authSession.state);
   const explicitGetAccessToken = options.getAccessToken;
   const getAccessToken = useMemo(() => {
     if (explicitGetAccessToken) {
@@ -566,6 +425,41 @@ export function useAuthorizedImageUri(options: UseAuthorizedImageUriOptions): {
     }
     return undefined;
   }, [coreRuntime, explicitGetAccessToken]);
+  const explicitRefreshSession = options.refreshSession;
+  const signOutController = mobileRuntime?.signOutController ?? null;
+  const refreshTokenOn401 = useCallback(
+    async (staleAccessToken: string | null): Promise<string | null> => {
+      if (explicitRefreshSession) {
+        try {
+          const result = await explicitRefreshSession();
+          return result.status === 'ok' ? result.accessToken : null;
+        } catch {
+          return null;
+        }
+      }
+      if (signOutController) {
+        try {
+          const outcome = await signOutController.handleApiAuthFailure(
+            { origin: 'api', status: 401 },
+            { staleAccessToken },
+          );
+          return outcome.action === 'retry_with_token' ? outcome.accessToken : null;
+        } catch {
+          return null;
+        }
+      }
+      if (coreRuntime?.authSession.refreshSession) {
+        try {
+          const result = await coreRuntime.authSession.refreshSession();
+          return result.status === 'ok' ? result.accessToken : null;
+        } catch {
+          return null;
+        }
+      }
+      return null;
+    },
+    [coreRuntime, explicitRefreshSession, signOutController],
+  );
   const automaticCacheDir =
     options.automaticCacheDir !== undefined
       ? options.automaticCacheDir
@@ -574,7 +468,9 @@ export function useAuthorizedImageUri(options: UseAuthorizedImageUriOptions): {
     options.automaticFileCache !== undefined
       ? options.automaticFileCache
       : mobileRuntime?.automaticFileCache ?? null;
-  const fetchFn = options.fetchImpl ?? globalThis.fetch;
+  const runtimeApiFetch = mobileRuntime?.apiFetch ?? null;
+  const usedRuntimeApiFetch = !options.fetchImpl && Boolean(runtimeApiFetch);
+  const fetchFn = options.fetchImpl ?? runtimeApiFetch ?? globalThis.fetch;
 
   const target = useMemo(
     () => resolveAuthorizedImageTarget(options.uri, instanceUrl),
@@ -582,8 +478,8 @@ export function useAuthorizedImageUri(options: UseAuthorizedImageUriOptions): {
   );
   const targetUrl = target?.url ?? null;
   const epoch = useSyncExternalStore(
-    subscribeCacheEpoch,
-    () => getEvictionVersionForUrl(targetUrl),
+    subscribeAuthorizedImageCacheEpoch,
+    () => getRetryVersionForUrl(targetUrl),
     () => 0,
   );
 
@@ -596,7 +492,9 @@ export function useAuthorizedImageUri(options: UseAuthorizedImageUriOptions): {
     };
   }, [target]);
 
-  const cachedEntry = target?.requiresAuth ? resolvedImageCache.get(target.url) : undefined;
+  const cachedEntry = target?.requiresAuth
+    ? getBoundedAuthorizedImageCache(target.url)
+    : undefined;
 
   const needsAsyncAuthFetch = Boolean(
     target &&
@@ -627,9 +525,10 @@ export function useAuthorizedImageUri(options: UseAuthorizedImageUriOptions): {
     let cancelled = false;
     const urlToFetch = target.url;
     const fetchEpoch = epoch;
+    const startEvictionVersion = getEvictionOnlyVersionForUrl(urlToFetch);
 
     const load = async (): Promise<ResolvedAuthorizedMedia | null> => {
-      const existingFlight = inFlightImageFetches.get(urlToFetch);
+      const existingFlight = getInFlightAuthorizedImageFetch(urlToFetch);
       if (existingFlight) {
         return existingFlight;
       }
@@ -640,6 +539,14 @@ export function useAuthorizedImageUri(options: UseAuthorizedImageUriOptions): {
         const existingDiskEntry = automaticFileCache
           ? await automaticFileCache.get(diskCacheKey, { touch: false }).catch(() => null)
           : null;
+
+        const cacheIfCurrent = (media: ResolvedAuthorizedMedia): ResolvedAuthorizedMedia => {
+          if (getEvictionOnlyVersionForUrl(urlToFetch) === startEvictionVersion) {
+            clearAuthorizedImageAuthRefreshSuppressed(urlToFetch);
+            setBoundedAuthorizedImageCache(urlToFetch, media);
+          }
+          return media;
+        };
 
         const resolveCachedDiskMedia = async (): Promise<ResolvedAuthorizedMedia | null> => {
           if (!existingDiskEntry || !automaticFileCache) {
@@ -659,38 +566,70 @@ export function useAuthorizedImageUri(options: UseAuthorizedImageUriOptions): {
             if (!sanitized) {
               return null;
             }
-            const media: ResolvedAuthorizedMedia = { kind: 'svg', xml: sanitized };
-            setBoundedCache(urlToFetch, media);
-            return media;
+            return cacheIfCurrent({ kind: 'svg', xml: sanitized });
           }
-          const media: ResolvedAuthorizedMedia = { kind: 'raster', uri: touched.absolutePath };
-          setBoundedCache(urlToFetch, media);
-          return media;
+          return cacheIfCurrent({ kind: 'raster', uri: touched.absolutePath });
         };
 
         try {
-          const token = await getAccessToken();
-          const headers: Record<string, string> = {
-            [MOBILE_PROTOCOL_HEADER]: '1',
+          const attemptFetch = async (bearerToken: string | null): Promise<Response> => {
+            const headers: Record<string, string> = {};
+            if (!usedRuntimeApiFetch) {
+              headers[MOBILE_PROTOCOL_HEADER] = String(DEFAULT_MOBILE_PROTOCOL_REVISION);
+            }
+            if (bearerToken) {
+              headers.Authorization = `Bearer ${bearerToken}`;
+            }
+            if (existingDiskEntry?.contentEtag) {
+              headers['If-None-Match'] = existingDiskEntry.contentEtag;
+            }
+            return fetchFn(urlToFetch, {
+              method: 'GET',
+              headers,
+            });
           };
-          if (token) {
-            headers.Authorization = `Bearer ${token}`;
+
+          const token = (await getAccessToken()) ?? null;
+          let res = await attemptFetch(token);
+          // `runtimeApiFetch` (`createRuntimeApiFetch`) already handles one 401 refresh + retry.
+          let attempted401Refresh = usedRuntimeApiFetch;
+
+          if (res.status === 401 && !usedRuntimeApiFetch) {
+            releaseUnreadResponseBody(res);
+            const refreshedToken = await refreshTokenOn401(token);
+            if (refreshedToken) {
+              attempted401Refresh = true;
+              notifyAuthorizedImageAuthRefreshed();
+              res = await attemptFetch(refreshedToken);
+            }
           }
-          if (existingDiskEntry?.contentEtag) {
-            headers['If-None-Match'] = existingDiskEntry.contentEtag;
-          }
-          const res = await fetchFn(urlToFetch, {
-            method: 'GET',
-            headers,
-          });
+
           if (res.status === 304 && existingDiskEntry) {
+            releaseUnreadResponseBody(res);
             return resolveCachedDiskMedia();
           }
           if (!res.ok) {
-            if (res.status === 404 && existingDiskEntry && automaticFileCache) {
-              await automaticFileCache.remove(diskCacheKey).catch(() => undefined);
-            }
-            if (res.status >= 500 && existingDiskEntry) {
+            releaseUnreadResponseBody(res);
+            if (res.status === 404) {
+              if (getEvictionOnlyVersionForUrl(urlToFetch) === startEvictionVersion) {
+                markAuthorizedImageAuthRefreshSuppressed(urlToFetch);
+              }
+              if (existingDiskEntry && automaticFileCache) {
+                await automaticFileCache.remove(diskCacheKey).catch(() => undefined);
+              }
+            } else if (res.status === 401) {
+              // Suppress further auth-refresh retries when a 401 persisted even
+              // after refreshing the token so multiple 401 images cannot ping-pong.
+              if (
+                attempted401Refresh &&
+                getEvictionOnlyVersionForUrl(urlToFetch) === startEvictionVersion
+              ) {
+                markAuthorizedImageAuthRefreshSuppressed(urlToFetch);
+              }
+              if (existingDiskEntry) {
+                return resolveCachedDiskMedia();
+              }
+            } else if ((res.status === 426 || res.status >= 500) && existingDiskEntry) {
               return resolveCachedDiskMedia();
             }
             return null;
@@ -726,9 +665,7 @@ export function useAuthorizedImageUri(options: UseAuthorizedImageUriOptions): {
                 mimeType: 'image/svg+xml',
               }).catch(() => undefined);
             }
-            const media: ResolvedAuthorizedMedia = { kind: 'svg', xml: sanitized };
-            setBoundedCache(urlToFetch, media);
-            return media;
+            return cacheIfCurrent({ kind: 'svg', xml: sanitized });
           }
 
           let localUri: string;
@@ -749,22 +686,18 @@ export function useAuthorizedImageUri(options: UseAuthorizedImageUriOptions): {
             localUri = written.uri;
           }
 
-          const media: ResolvedAuthorizedMedia = { kind: 'raster', uri: localUri };
-          setBoundedCache(urlToFetch, media);
-          return media;
+          return cacheIfCurrent({ kind: 'raster', uri: localUri });
         } catch {
           // Offline / transient network error: serve verified LRU disk copy when present.
           return resolveCachedDiskMedia();
         }
       })();
 
-      inFlightImageFetches.set(urlToFetch, promise);
+      setInFlightAuthorizedImageFetch(urlToFetch, promise);
       try {
         return await promise;
       } finally {
-        if (inFlightImageFetches.get(urlToFetch) === promise) {
-          inFlightImageFetches.delete(urlToFetch);
-        }
+        clearInFlightAuthorizedImageFetch(urlToFetch, promise);
       }
     };
 
@@ -780,36 +713,48 @@ export function useAuthorizedImageUri(options: UseAuthorizedImageUriOptions): {
     return () => {
       cancelled = true;
     };
-  }, [automaticCacheDir, automaticFileCache, epoch, fetchFn, getAccessToken, needsAsyncAuthFetch, target]);
+  }, [
+    automaticCacheDir,
+    automaticFileCache,
+    epoch,
+    fetchFn,
+    getAccessToken,
+    needsAsyncAuthFetch,
+    refreshTokenOn401,
+    target,
+    usedRuntimeApiFetch,
+  ]);
 
   if (!target) {
-    return { resolvedUri: null, svgXml: null, failed: false };
+    return { resolvedUri: null, svgXml: null, failed: false, epoch };
   }
   if (!target.requiresAuth) {
     if (inlineSvgResult) {
       return inlineSvgResult.xml
-        ? { resolvedUri: null, svgXml: inlineSvgResult.xml, failed: false }
-        : { resolvedUri: null, svgXml: null, failed: true };
+        ? { resolvedUri: null, svgXml: inlineSvgResult.xml, failed: false, epoch }
+        : { resolvedUri: null, svgXml: null, failed: true, epoch };
     }
-    return { resolvedUri: target.url, svgXml: null, failed: false };
+    return { resolvedUri: target.url, svgXml: null, failed: false, epoch };
   }
   if (cachedEntry) {
     return cachedEntry.kind === 'svg'
-      ? { resolvedUri: null, svgXml: cachedEntry.xml, failed: false }
-      : { resolvedUri: cachedEntry.uri, svgXml: null, failed: false };
+      ? { resolvedUri: null, svgXml: cachedEntry.xml, failed: false, epoch }
+      : { resolvedUri: cachedEntry.uri, svgXml: null, failed: false, epoch };
   }
   if (!needsAsyncAuthFetch) {
-    return { resolvedUri: target.url, svgXml: null, failed: false };
+    // Wait silently while auth/instanceUrl is unavailable rather than handing
+    // an unauthenticated `/api/...` URL to RN `<Image>` and latching failure.
+    return { resolvedUri: null, svgXml: null, failed: false, epoch };
   }
   if (state.targetUrl === target.url && state.epoch === epoch) {
     if (!state.media) {
-      return { resolvedUri: null, svgXml: null, failed: state.failed };
+      return { resolvedUri: null, svgXml: null, failed: state.failed, epoch };
     }
     return state.media.kind === 'svg'
-      ? { resolvedUri: null, svgXml: state.media.xml, failed: false }
-      : { resolvedUri: state.media.uri, svgXml: null, failed: false };
+      ? { resolvedUri: null, svgXml: state.media.xml, failed: false, epoch }
+      : { resolvedUri: state.media.uri, svgXml: null, failed: false, epoch };
   }
-  return { resolvedUri: null, svgXml: null, failed: false };
+  return { resolvedUri: null, svgXml: null, failed: false, epoch };
 }
 
 interface SvgXmlErrorBoundaryProps {
@@ -863,6 +808,7 @@ export interface AuthorizedImageProps extends Omit<ImageProps, 'source'> {
   readonly uri: string | null | undefined;
   readonly instanceUrl?: string | null;
   readonly getAccessToken?: () => Promise<string | null>;
+  readonly refreshSession?: () => Promise<RefreshTokenResult>;
   readonly automaticCacheDir?: string | null;
   readonly automaticFileCache?: AutomaticFileCache | null;
   readonly fetchImpl?: typeof fetch;
@@ -881,6 +827,7 @@ export function AuthorizedImage({
   uri,
   instanceUrl,
   getAccessToken,
+  refreshSession,
   automaticCacheDir,
   automaticFileCache,
   fetchImpl,
@@ -891,26 +838,30 @@ export function AuthorizedImage({
   accessibilityLabel,
   ...rest
 }: AuthorizedImageProps) {
-  const { resolvedUri, svgXml, failed } = useAuthorizedImageUri({
+  const { resolvedUri, svgXml, failed, epoch } = useAuthorizedImageUri({
     uri,
     instanceUrl,
     getAccessToken,
+    refreshSession,
     automaticCacheDir,
     automaticFileCache,
     fetchImpl,
   });
-  const [imageErrorUri, setImageErrorUri] = useState<string | null>(null);
-  const [svgErrorXml, setSvgErrorXml] = useState<string | null>(null);
+  const [imageErrorKey, setImageErrorKey] = useState<string | null>(null);
+  const [svgErrorKey, setSvgErrorKey] = useState<string | null>(null);
   const reportedSvgErrorRef = useRef<string | null>(null);
 
+  const currentImageKey = resolvedUri ? `${epoch}:${resolvedUri}` : null;
+  const currentSvgKey = svgXml ? `${epoch}:${svgXml}` : null;
+
   const handleSvgError = useCallback(
-    (failedXml: string, error: unknown) => {
-      if (reportedSvgErrorRef.current === failedXml) {
+    (failedSvgKey: string, error: unknown) => {
+      if (reportedSvgErrorRef.current === failedSvgKey) {
         return;
       }
-      reportedSvgErrorRef.current = failedXml;
+      reportedSvgErrorRef.current = failedSvgKey;
       const notify = () => {
-        setSvgErrorXml(failedXml);
+        setSvgErrorKey(failedSvgKey);
         onError?.({
           nativeEvent: {
             error: error instanceof Error ? error.message : String(error),
@@ -941,8 +892,8 @@ export function AuthorizedImage({
     return <>{fallback}</>;
   }
 
-  if (svgXml) {
-    if (svgErrorXml === svgXml) {
+  if (svgXml && currentSvgKey) {
+    if (svgErrorKey === currentSvgKey) {
       return <>{fallback}</>;
     }
     const flattened = StyleSheet.flatten(style) as ViewStyle | undefined;
@@ -951,7 +902,7 @@ export function AuthorizedImage({
       <SvgXmlErrorBoundary
         xml={svgXml}
         fallback={fallback}
-        onSvgError={(error) => handleSvgError(svgXml, error)}
+        onSvgError={(error) => handleSvgError(currentSvgKey, error)}
       >
         <View style={[styles.svgContainer, flattened]}>
           <SvgXml
@@ -964,14 +915,14 @@ export function AuthorizedImage({
               accessibilityLabel,
             }}
             fallback={fallbackNode}
-            onError={(error) => handleSvgError(svgXml, error)}
+            onError={(error) => handleSvgError(currentSvgKey, error)}
           />
         </View>
       </SvgXmlErrorBoundary>
     );
   }
 
-  if (!resolvedUri || imageErrorUri === resolvedUri) {
+  if (!resolvedUri || !currentImageKey || imageErrorKey === currentImageKey) {
     return <>{fallback}</>;
   }
 
@@ -983,7 +934,7 @@ export function AuthorizedImage({
       style={style}
       source={{ uri: resolvedUri }}
       onError={(event) => {
-        setImageErrorUri(resolvedUri);
+        setImageErrorKey(currentImageKey);
         onError?.(event);
       }}
     />

@@ -461,6 +461,8 @@ export function ContactEditorSheet({
       }
       if (queryClient) {
         void queryClient.invalidateQueries({ queryKey: ['mail', 'sender-photos'] });
+        void queryClient.invalidateQueries({ queryKey: ['unified-search', 'sender-photos'] });
+        void queryClient.invalidateQueries({ queryKey: ['calendar', 'attendee-photos'] });
       }
     },
     [instanceUrl, queryClient],

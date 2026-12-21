@@ -40,11 +40,14 @@ describe('editor-dom theme tokens', () => {
     expect(darkTokens.colorMode).toBe('dark');
     expect(lightTokens.bgCanvas).toBe(lightTheme.colors.bgCanvas);
     expect(darkTokens.bgCanvas).toBe(darkTheme.colors.bgCanvas);
+    expect(lightTokens.accentFg).toBe(lightTheme.colors.accentFg);
+    expect(darkTokens.accentFg).toBe(darkTheme.colors.accentFg);
     expect(lightTokens.bgCanvas).not.toBe(darkTokens.bgCanvas);
 
     const vars = domThemeTokensToCssVars(darkTokens);
     expect(vars['--bg-canvas']).toBe(darkTheme.colors.bgCanvas);
     expect(vars['--text-primary']).toBe(darkTheme.colors.textPrimary);
+    expect(vars['--accent-fg']).toBe(darkTheme.colors.accentFg);
     expect(vars['--accent-text']).toBe(darkTheme.colors.accentText);
     for (const value of Object.values(vars)) {
       expect(value).not.toContain('light-dark(');
@@ -157,16 +160,23 @@ describe('editor-dom security policy & DOMProps defaults', () => {
 });
 
 describe('warm DOM host slots', () => {
-  it('keeps at most one warm editor per slot and two in total (tablet Workbench over Notes)', () => {
+  it('keeps at most one warm editor per slot and three in total (active tab primary, tablet Workbench, and Overlay)', () => {
     const registry = createWarmDomHostRegistry();
     expect(registry.claim('primary', 'notes')).toBe(true);
     expect(registry.claim('primary', 'notes')).toBe(true);
     expect(registry.claim('primary', 'task-sheet')).toBe(false);
     expect(registry.claim('workbench', 'scratchpad')).toBe(true);
-    expect(registry.activeCount()).toBe(2);
+    expect(registry.claim('overlay', 'note-overlay')).toBe(true);
+    expect(registry.claim('overlay', 'second-overlay')).toBe(false);
+    expect(registry.activeCount()).toBe(3);
 
     registry.release('primary', 'task-sheet');
     expect(registry.owner('primary')).toBe('notes');
+    registry.release('overlay', 'note-overlay');
+    expect(registry.owner('overlay')).toBeNull();
+    expect(registry.owner('primary')).toBe('notes');
+    expect(registry.owner('workbench')).toBe('scratchpad');
+
     registry.release('primary', 'notes');
     expect(registry.claim('primary', 'task-sheet')).toBe(true);
     expect(registry.owner('workbench')).toBe('scratchpad');

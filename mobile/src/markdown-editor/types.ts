@@ -13,6 +13,7 @@ import type { DOMImperativeFactory } from 'expo/dom';
 import {
   resolveDomEditorThemeTokens,
   type DomEditorThemeTokens,
+  type WarmDomHostSlot,
 } from '@/editor-dom';
 import type { MobileEffectiveSurface, ResolvedTheme } from '@/theme';
 
@@ -29,16 +30,17 @@ export type {
 
 /**
  * Editor surface controlling the editor engine, toolbar controls and link capabilities:
- * - `'task'`: Task descriptions (no `@` Item Links, Attach, Table or divider; `@` stays Contacts-only).
+ * - `'task'`: Task descriptions (full formatting bar including Table and Horizontal Rule,
+ *   omitting `@` Item Links per ADR-0030 and paperclip Attach).
  * - `'note'` | `'drive'`: a Note or a Drive `.md` file, opened in the full Notes editor
  *   (YAML frontmatter hidden in Styled and shown as plain text in Raw, attachments, tables).
- * - `'scratchpad'`: the full-pane `Scratchpad`.
- * - `'workbench'`: the tablet `Workbench` `Scratchpad` shown over Notes in its own warm web view.
+ * - `'scratchpad'`: the full-pane `Scratchpad` (no paperclip Attach).
+ * - `'workbench'`: the tablet `Workbench` `Scratchpad` shown over Notes in its own warm web view (no paperclip Attach).
  */
 export type MarkdownEditorSurface = 'task' | 'note' | 'drive' | 'scratchpad' | 'workbench';
 
-/** Which warm web view a sheet uses. Tablet `Workbench` keeps a second one so both stay instant. */
-export type MarkdownWarmHostSlot = 'primary' | 'workbench';
+/** Which warm web view a sheet uses (`primary` active tab, `workbench`, or `overlay`). */
+export type MarkdownWarmHostSlot = WarmDomHostSlot;
 
 export type DomBridgeArg = Parameters<DOMImperativeFactory[string]>[number];
 
@@ -51,7 +53,6 @@ export interface MarkdownDomThemeTokens extends DomEditorThemeTokens {
   readonly bgActive: string;
   readonly accentHover: string;
   readonly accentSoft: string;
-  readonly accentFg: string;
   readonly selectionBorder: string;
   readonly statusOk: string;
   readonly statusWarn: string;
@@ -74,7 +75,6 @@ export function resolveMarkdownDomThemeTokens(
     bgActive: theme.colors.bgActive,
     accentHover: theme.colors.accentHover,
     accentSoft: theme.colors.accentSoft,
-    accentFg: theme.colors.accentFg,
     selectionBorder: theme.colors.selectionBorder,
     statusOk: theme.colors.statusOk,
     statusWarn: theme.colors.statusWarn,

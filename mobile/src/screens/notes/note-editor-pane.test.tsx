@@ -2,7 +2,7 @@ import { createOutpostClient, type OutpostApiClient } from '@outpost/api-client'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react-native';
 import React from 'react';
-import { Dimensions, StyleSheet } from 'react-native';
+import { Dimensions, StyleSheet, TextInput } from 'react-native';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 
 import { buildDriveFolderHref, closeAllOverlayDetails, getOverlayDetailStack } from '@/navigation';
@@ -27,6 +27,10 @@ const mockDom = {
   doc: '',
   reveals: [] as number[],
   modes: [] as string[],
+  focuses: [] as (string | undefined)[],
+  deferDomReady: false,
+  onFocusCall: null as ((position?: string) => void) | null,
+  triggerDomReady: () => undefined as void,
   type: (_doc: string) => undefined as void,
 };
 
@@ -44,18 +48,23 @@ jest.mock('@/markdown-editor/MarkdownEditorDom', () => {
     ref: React.Ref<unknown>,
   ) {
     const revRef = ReactMod.useRef(0);
+    const propsRef = ReactMod.useRef(props);
+    propsRef.current = props;
     mockDom.type = (doc: string) => {
       mockDom.doc = doc;
       revRef.current += 1;
-      props.onDocChange(doc, revRef.current);
+      propsRef.current.onDocChange(doc, revRef.current);
+    };
+    mockDom.triggerDomReady = () => {
+      propsRef.current.onDomReady();
     };
     const readyRef = ReactMod.useRef(false);
     ReactMod.useEffect(() => {
-      if (!readyRef.current) {
+      if (!readyRef.current && !mockDom.deferDomReady) {
         readyRef.current = true;
-        props.onDomReady();
+        propsRef.current.onDomReady();
       }
-    }, [props]);
+    }, []);
     ReactMod.useImperativeHandle(ref, () => ({
       loadDocument: (payloadJson: unknown) => {
         if (typeof payloadJson !== 'string') return;
@@ -63,7 +72,7 @@ jest.mock('@/markdown-editor/MarkdownEditorDom', () => {
         if (typeof parsed.doc === 'string') mockDom.doc = parsed.doc;
       },
       requestSnapshot: (requestId: unknown) => {
-        if (typeof requestId === 'string') props.onSnapshot(requestId, mockDom.doc);
+        if (typeof requestId === 'string') propsRef.current.onSnapshot(requestId, mockDom.doc);
       },
       setMode: (mode: unknown) => {
         if (typeof mode === 'string') mockDom.modes.push(mode);
@@ -71,7 +80,11 @@ jest.mock('@/markdown-editor/MarkdownEditorDom', () => {
       revealSourceAt: (pos: unknown) => {
         if (typeof pos === 'number') mockDom.reveals.push(pos);
       },
-      focusEditor: () => undefined,
+      focusEditor: (pos?: unknown) => {
+        const position = typeof pos === 'string' ? pos : undefined;
+        mockDom.focuses.push(position);
+        mockDom.onFocusCall?.(position);
+      },
       blurEditor: () => undefined,
       insertText: () => undefined,
     }));
@@ -241,6 +254,9 @@ beforeEach(() => {
   mockDom.doc = '';
   mockDom.reveals = [];
   mockDom.modes = [];
+  mockDom.focuses = [];
+  mockDom.deferDomReady = false;
+  mockDom.onFocusCall = null;
 });
 
 afterEach(() => {
@@ -405,6 +421,80 @@ describe('NoteEditorPane Styled / Raw', () => {
   });
 });
 
+describe('NoteEditorPane New Note title single-press Return focus', () => {
+  it('uses default returnKeyType and blurs the native title TextInput strictly before focusing the WebView body', async () => {
+    const server = createNoteServer();
+    const events: string[] = [];
+    const blurSpy = jest.spyOn(TextInput.prototype, 'blur').mockImplementation(() => {
+      events.push('title:blur');
+    });
+    mockDom.onFocusCall = (pos) => {
+      events.push(`dom:focus:${pos ?? ''}`);
+    };
+
+    try {
+      await renderWithProviders(
+        <NoteEditorPane
+          {...editorProps(server.apiClient, {
+            target: { kind: 'new', parent: FOLDERS[0]! },
+          })}
+        />,
+        { width: 390, height: 844 },
+      );
+
+      await waitFor(() => expect(screen.getByTestId('note-markdown-editor')).toBeTruthy());
+      const titleInput = screen.getByTestId('note-title-input');
+      expect(titleInput.props.returnKeyType).toBe('default');
+      expect(titleInput.props.submitBehavior).toBe('blurAndSubmit');
+
+      await fireEvent(titleInput, 'submitEditing');
+      expect(events).toEqual(['title:blur', 'dom:focus:end']);
+    } finally {
+      blurSpy.mockRestore();
+    }
+  });
+
+  it('queues body focus when Return is pressed on a New Note before DOM_READY so a single press jumps into the body', async () => {
+    mockDom.deferDomReady = true;
+    const server = createNoteServer();
+    const events: string[] = [];
+    const blurSpy = jest.spyOn(TextInput.prototype, 'blur').mockImplementation(() => {
+      events.push('title:blur');
+    });
+    mockDom.onFocusCall = (pos) => {
+      events.push(`dom:focus:${pos ?? ''}`);
+    };
+
+    try {
+      await renderWithProviders(
+        <NoteEditorPane
+          {...editorProps(server.apiClient, {
+            target: { kind: 'new', parent: FOLDERS[0]! },
+          })}
+        />,
+        { width: 390, height: 844 },
+      );
+
+      await waitFor(() => expect(screen.getByTestId('note-markdown-editor')).toBeTruthy());
+      const titleInput = screen.getByTestId('note-title-input');
+
+      // Single Return press before DOM_READY: blurs title immediately and queues WebView focus.
+      await fireEvent(titleInput, 'submitEditing');
+      expect(events).toEqual(['title:blur']);
+      expect(mockDom.focuses).toEqual([]);
+
+      // When WebView finishes booting and fires DOM_READY, queued focus jumps straight into the body.
+      await act(async () => {
+        mockDom.triggerDomReady();
+      });
+      expect(events).toEqual(['title:blur', 'dom:focus:end']);
+      expect(mockDom.focuses).toEqual(['end']);
+    } finally {
+      blurSpy.mockRestore();
+    }
+  });
+});
+
 describe('NoteConflictSheet', () => {
   const handlers = {
     onReloadLatest: jest.fn(),
@@ -499,6 +589,12 @@ describe('ScratchpadView', () => {
     );
 
     await waitFor(() => expect(screen.getByTestId('scratchpad-save-as-note')).toBeEnabled());
+    // Unified formatting bar on Scratchpad includes @ Item Link, Table, HR, but omits Attach (non-file-backed).
+    expect(screen.getByTestId('md-tool-itemLink')).toBeTruthy();
+    expect(screen.getByTestId('md-tool-table')).toBeTruthy();
+    expect(screen.getByTestId('md-tool-horizontalRule')).toBeTruthy();
+    expect(screen.queryByTestId('md-tool-attach')).toBeNull();
+
     await fireEvent.press(screen.getByTestId('scratchpad-save-as-note'));
     await waitFor(() => expect(notify).toHaveBeenCalled());
     const [message, isError, action] = notify.mock.calls.at(-1)! as [string, boolean, { label: string; onPress: () => void }];

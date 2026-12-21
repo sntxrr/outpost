@@ -47,6 +47,8 @@ interface MockDomCallLog {
   readonly setMode: string[];
   readonly setReadOnly: boolean[];
   readonly setKeyboardInset: number[];
+  readonly focusEditor: (string | undefined)[];
+  readonly blurEditor: number;
   readonly requestSnapshot: string[];
   readonly simulateComposition: { phase: string; text?: string }[];
   readonly hostResponses: { requestId: string; responseJson: string }[];
@@ -57,6 +59,7 @@ interface MockDomCallLog {
 
 interface MockDomHarness {
   lastProps: Record<string, unknown> | null;
+  deferDomReady: boolean;
   calls: MockDomCallLog;
   triggerDomReady: () => void;
   triggerDocChange: (doc: string, localRevision: number) => void;
@@ -67,6 +70,7 @@ interface MockDomHarness {
 
 const mockDomHarness: MockDomHarness = {
   lastProps: null,
+  deferDomReady: false,
   calls: {
     loadDocument: [],
     execCommand: [],
@@ -74,6 +78,8 @@ const mockDomHarness: MockDomHarness = {
     setMode: [],
     setReadOnly: [],
     setKeyboardInset: [],
+    focusEditor: [],
+    blurEditor: 0,
     requestSnapshot: [],
     simulateComposition: [],
     hostResponses: [],
@@ -165,8 +171,12 @@ jest.mock('./MarkdownEditorDom', () => {
           mockDomHarness.calls.setKeyboardInset.push(insetPx);
         }
       },
-      focusEditor: () => undefined,
-      blurEditor: () => undefined,
+      focusEditor: (position) => {
+        mockDomHarness.calls.focusEditor.push(typeof position === 'string' ? position : undefined);
+      },
+      blurEditor: () => {
+        (mockDomHarness.calls as { blurEditor: number }).blurEditor += 1;
+      },
       requestSnapshot: (requestId) => {
         if (typeof requestId === 'string') {
           mockDomHarness.calls.requestSnapshot.push(requestId);
@@ -209,7 +219,9 @@ jest.mock('./MarkdownEditorDom', () => {
     }));
 
     ReactMod.useEffect(() => {
-      props.onDomReady();
+      if (!mockDomHarness.deferDomReady) {
+        props.onDomReady();
+      }
     }, []);
 
     return ReactMod.createElement(View, { testID: 'mock-markdown-editor-dom' });
@@ -370,6 +382,11 @@ describe('NativeMarkdownView (zero-WebView native RN Markdown renderer)', () => 
     // Toggle unchecked checklist item (line index 6) -> checked
     const uncheckedBox = screen.getByTestId('native-md-checkbox-6');
     expect(uncheckedBox.props.accessibilityState?.checked).toBe(false);
+    // ~22px visual checkbox inside a ~40x40px tap target (22 + 9*2 = 40)
+    const checkboxStyle = StyleSheet.flatten(uncheckedBox.props.style);
+    expect(checkboxStyle.width).toBe(22);
+    expect(checkboxStyle.height).toBe(22);
+    expect(uncheckedBox.props.hitSlop).toBe(9);
     await fireEvent.press(uncheckedBox);
     expect(onToggleCheckbox).toHaveBeenCalledWith(
       6,
@@ -480,8 +497,10 @@ describe('NativeMarkdownView (zero-WebView native RN Markdown renderer)', () => 
 });
 
 describe('MarkdownFormattingBar (<KeyboardStickyView> formatting bar)', () => {
-  it('exposes the exact surface="task" button set with no Undo, Redo or Emoji buttons', async () => {
+  it('exposes the unified formatting bar on surface="task" (including Table and HR, omitting only @ Item Link and Attach)', async () => {
     const onCommand = jest.fn();
+    const onAttach = jest.fn();
+    const onOpenItemLink = jest.fn();
     const onDismissKeyboard = jest.fn();
 
     await render(
@@ -496,29 +515,31 @@ describe('MarkdownFormattingBar (<KeyboardStickyView> formatting bar)', () => {
             canOutdent: true,
           }}
           onCommand={onCommand}
+          onOpenItemLink={onOpenItemLink}
+          onAttach={onAttach}
           onDismissKeyboard={onDismissKeyboard}
         />
       </TestProviders>,
     );
 
-    // Hidden on Task descriptions
+    // Hidden on Task descriptions: @ Item Link (Contacts-only per ADR-0030) and Attach (non-file-backed)
     expect(screen.queryByTestId('md-tool-itemLink')).toBeNull();
     expect(screen.queryByTestId('md-tool-attach')).toBeNull();
-    expect(screen.queryByTestId('md-tool-table')).toBeNull();
-    expect(screen.queryByTestId('md-tool-horizontalRule')).toBeNull();
     // Removed everywhere (`:emoji:` shortcodes still work in the editor itself)
     expect(screen.queryByTestId('md-tool-undo')).toBeNull();
     expect(screen.queryByTestId('md-tool-redo')).toBeNull();
     expect(screen.queryByTestId('md-tool-emoji')).toBeNull();
     expect(screen.queryByTestId('md-emoji-tray')).toBeNull();
 
-    // Text Style (Aa), Bold, Italic, Checklist, Indent, Outdent, Link, Dismiss
+    // Text Style (Aa), Bold, Italic, Checklist, Indent, Outdent, Link, Table, HR, Dismiss
     await fireEvent.press(screen.getByTestId('md-tool-bold'));
     await fireEvent.press(screen.getByTestId('md-tool-italic'));
     await fireEvent.press(screen.getByTestId('md-tool-checklist'));
     await fireEvent.press(screen.getByTestId('md-tool-indent'));
     await fireEvent.press(screen.getByTestId('md-tool-outdent'));
     await fireEvent.press(screen.getByTestId('md-tool-link'));
+    await fireEvent.press(screen.getByTestId('md-tool-table'));
+    await fireEvent.press(screen.getByTestId('md-tool-horizontalRule'));
 
     // Text Style (Aa) opens style picker and dispatches block/inline style commands
     expect(screen.queryByTestId('md-text-style-tray')).toBeNull();
@@ -534,40 +555,82 @@ describe('MarkdownFormattingBar (<KeyboardStickyView> formatting bar)', () => {
       'indent',
       'outdent',
       'link',
+      'table',
+      'horizontalRule',
       'heading',
     ]);
 
     await fireEvent.press(screen.getByTestId('md-tool-dismiss-keyboard'));
     expect(onDismissKeyboard).toHaveBeenCalledTimes(1);
+    expect(onOpenItemLink).not.toHaveBeenCalled();
+    expect(onAttach).not.toHaveBeenCalled();
   });
 
-  it('reveals @ Item Link, Attach, Table, and Horizontal Rule when surface="note" for Wave 3 readiness', async () => {
-    const onCommand = jest.fn();
-    const onOpenItemLink = jest.fn();
-    const onAttach = jest.fn();
+  it.each([
+    { surface: 'note' as const, expectsItemLink: true, expectsAttach: true },
+    { surface: 'drive' as const, expectsItemLink: true, expectsAttach: true },
+    { surface: 'scratchpad' as const, expectsItemLink: true, expectsAttach: false },
+    { surface: 'workbench' as const, expectsItemLink: true, expectsAttach: false },
+    { surface: 'task' as const, expectsItemLink: false, expectsAttach: false },
+  ])(
+    'enforces formatting bar parity on surface="$surface" (Attach strictly file-backed)',
+    async ({ surface, expectsItemLink, expectsAttach }) => {
+      const onCommand = jest.fn();
+      const onOpenItemLink = jest.fn();
+      const onAttach = jest.fn();
 
-    await render(
-      <TestProviders>
-        <MarkdownFormattingBar
-          surface="note"
-          formatState={INITIAL_MARKDOWN_FORMAT_STATE}
-          onCommand={onCommand}
-          onOpenItemLink={onOpenItemLink}
-          onAttach={onAttach}
-          onDismissKeyboard={jest.fn()}
-        />
-      </TestProviders>,
-    );
+      await render(
+        <TestProviders>
+          <MarkdownFormattingBar
+            surface={surface}
+            formatState={{
+              ...INITIAL_MARKDOWN_FORMAT_STATE,
+              canIndent: true,
+              canOutdent: true,
+            }}
+            onCommand={onCommand}
+            onOpenItemLink={onOpenItemLink}
+            onAttach={onAttach}
+            onDismissKeyboard={jest.fn()}
+          />
+        </TestProviders>,
+      );
 
-    await fireEvent.press(screen.getByTestId('md-tool-itemLink'));
-    await fireEvent.press(screen.getByTestId('md-tool-attach'));
-    await fireEvent.press(screen.getByTestId('md-tool-table'));
-    await fireEvent.press(screen.getByTestId('md-tool-horizontalRule'));
+      // Shared core controls across all 5 surfaces
+      for (const id of [
+        'md-tool-textStyle',
+        'md-tool-bold',
+        'md-tool-italic',
+        'md-tool-checklist',
+        'md-tool-indent',
+        'md-tool-outdent',
+        'md-tool-link',
+        'md-tool-table',
+        'md-tool-horizontalRule',
+        'md-tool-dismiss-keyboard',
+      ]) {
+        expect(screen.getByTestId(id)).toBeTruthy();
+      }
 
-    expect(onOpenItemLink).toHaveBeenCalledTimes(1);
-    expect(onAttach).toHaveBeenCalledTimes(1);
-    expect(onCommand.mock.calls.map(([cmd]) => cmd)).toEqual(['table', 'horizontalRule']);
-  });
+      if (expectsItemLink) {
+        await fireEvent.press(screen.getByTestId('md-tool-itemLink'));
+        expect(onOpenItemLink).toHaveBeenCalledTimes(1);
+      } else {
+        expect(screen.queryByTestId('md-tool-itemLink')).toBeNull();
+      }
+
+      if (expectsAttach) {
+        await fireEvent.press(screen.getByTestId('md-tool-attach'));
+        expect(onAttach).toHaveBeenCalledTimes(1);
+      } else {
+        expect(screen.queryByTestId('md-tool-attach')).toBeNull();
+      }
+
+      await fireEvent.press(screen.getByTestId('md-tool-table'));
+      await fireEvent.press(screen.getByTestId('md-tool-horizontalRule'));
+      expect(onCommand.mock.calls.map(([cmd]) => cmd)).toEqual(['table', 'horizontalRule']);
+    },
+  );
 
   it('omits duplicate closed bottom safe-area padding when applyBottomSafeArea is false', async () => {
     const keyboardStateSpy = jest
@@ -903,12 +966,15 @@ describe('production barrel & flat resolved DOM palette tokens', () => {
 describe('MarkdownEditorSheet (warm DOM host, Styled/Raw toggle, readOnly sync, renderer-kill recovery)', () => {
   beforeEach(() => {
     mockDomHarness.lastProps = null;
+    mockDomHarness.deferDomReady = false;
     mockDomHarness.calls.loadDocument.length = 0;
     mockDomHarness.calls.execCommand.length = 0;
     mockDomHarness.calls.insertText.length = 0;
     mockDomHarness.calls.setMode.length = 0;
     mockDomHarness.calls.setReadOnly.length = 0;
     mockDomHarness.calls.setKeyboardInset.length = 0;
+    mockDomHarness.calls.focusEditor.length = 0;
+    (mockDomHarness.calls as { blurEditor: number }).blurEditor = 0;
     mockDomHarness.calls.requestSnapshot.length = 0;
     mockDomHarness.calls.simulateComposition.length = 0;
     mockDomHarness.calls.hostResponses.length = 0;
@@ -1488,6 +1554,83 @@ describe('MarkdownEditorSheet (warm DOM host, Styled/Raw toggle, readOnly sync, 
     await waitFor(() => expect(mockDomHarness.calls.loadDocument).toHaveLength(1));
     const load = JSON.parse(mockDomHarness.calls.loadDocument[0]!) as { docKey: string; autoFocus?: boolean };
     expect(load).toMatchObject({ docKey: 'nte_w', autoFocus: true });
+  });
+
+  it('queues imperative focus across pre-DOM_READY startup even across same-doc revision updates, and cancels if blurred or switched', async () => {
+    mockDomHarness.deferDomReady = true;
+    const sheetRef = React.createRef<MarkdownEditorSheetHandle>();
+    const view = await render(
+      <TestProviders>
+        <MarkdownEditorSheet
+          ref={sheetRef}
+          visible
+          warmImmediately
+          docKey="note:new:1"
+          revision={1}
+          initialMarkdown=""
+          surface="note"
+          autoFocus={false}
+        />
+      </TestProviders>,
+    );
+
+    // WebView is not DOM_READY yet: imperative focus('end') is queued.
+    expect(mockDomHarness.calls.focusEditor).toEqual([]);
+    sheetRef.current?.focus('end');
+    expect(mockDomHarness.calls.focusEditor).toEqual([]);
+
+    // Same docKey receives a revision bump (e.g. title commit saving the new note) before DOM_READY:
+    // queued focus MUST survive!
+    await view.rerender(
+      <TestProviders>
+        <MarkdownEditorSheet
+          ref={sheetRef}
+          visible
+          warmImmediately
+          docKey="note:new:1"
+          revision={2}
+          initialMarkdown=""
+          surface="note"
+          autoFocus={false}
+        />
+      </TestProviders>,
+    );
+
+    // When DOM_READY finally fires, loadDocument loads without conflicting autoFocus and focusEditor('end') runs once.
+    await act(async () => {
+      mockDomHarness.triggerDomReady();
+    });
+    expect(mockDomHarness.calls.loadDocument).toHaveLength(1);
+    const loaded = JSON.parse(mockDomHarness.calls.loadDocument[0]!) as { autoFocus?: boolean };
+    expect(loaded.autoFocus).toBe(false);
+    expect(mockDomHarness.calls.focusEditor).toEqual(['end']);
+    await view.unmount();
+
+    // Verify blur() before DOM_READY cancels queued focus cleanly.
+    mockDomHarness.calls.loadDocument.length = 0;
+    mockDomHarness.calls.focusEditor.length = 0;
+    const blurRef = React.createRef<MarkdownEditorSheetHandle>();
+    const blurView = await render(
+      <TestProviders>
+        <MarkdownEditorSheet
+          ref={blurRef}
+          visible
+          warmImmediately
+          docKey="note:new:2"
+          revision={1}
+          initialMarkdown=""
+          surface="note"
+          autoFocus={false}
+        />
+      </TestProviders>,
+    );
+    blurRef.current?.focus('start');
+    blurRef.current?.blur();
+    await act(async () => {
+      mockDomHarness.triggerDomReady();
+    });
+    expect(mockDomHarness.calls.focusEditor).toEqual([]);
+    await blurView.unmount();
   });
 
   it('drops a late edit from the document the warm editor just left', async () => {
