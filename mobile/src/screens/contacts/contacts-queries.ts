@@ -1657,6 +1657,28 @@ export async function exportContactVCard(
   return res.response.text();
 }
 
+export async function exportContactsVCard(
+  apiClient: OutpostApiClient,
+  contactIds: readonly string[],
+): Promise<string> {
+  const uniqueIds = [...new Set(contactIds.map((id) => id.trim()).filter(Boolean))];
+  if (uniqueIds.length === 0) {
+    throw new Error('Select at least one contact to export.');
+  }
+  if (uniqueIds.length === 1) {
+    return exportContactVCard(apiClient, uniqueIds[0]!);
+  }
+  const res = await apiClient.POST('/api/v1/contacts/export', {
+    body: { contact_ids: uniqueIds },
+    parseAs: 'text',
+  });
+  checkResponse(res);
+  if (typeof res.data === 'string' && res.data.trim().length > 0) {
+    return res.data;
+  }
+  return res.response.text();
+}
+
 export async function createContact(
   apiClient: OutpostApiClient,
   bookId: string,

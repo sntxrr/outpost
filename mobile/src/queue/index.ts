@@ -88,6 +88,15 @@ export {
   type EnqueueCalendarEventResponseInput,
 } from './calendar-replay-rules';
 export {
+  CONTACTS_PENDING_ACTIONS,
+  contactQueueKey,
+  enqueueContactDelete,
+  registerContactsReplayRules,
+  type ContactDeletePayload,
+  type ContactsPendingAction,
+  type EnqueueContactDeleteInput,
+} from './contacts-replay-rules';
+export {
   DRIVE_PENDING_ACTIONS,
   DRIVE_QUEUE_ERROR_CODES,
   DRIVE_TRASH_JOB_POLL_MS,
