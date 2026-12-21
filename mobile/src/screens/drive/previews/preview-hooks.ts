@@ -268,16 +268,19 @@ export function useDriveShare(
         signal: controller.signal,
         onProgress: (progress: DriveFileDownloadProgress) => {
           if (controller.signal.aborted) return;
-          setProgressState({
+          setProgressState((prev) => ({
             item,
-            bytesWritten: progress.bytesWritten,
+            bytesWritten:
+              prev && prev.item.id === item.id
+                ? Math.max(prev.bytesWritten, progress.bytesWritten)
+                : progress.bytesWritten,
             totalBytes:
               progress.totalBytes > 0
                 ? progress.totalBytes
                 : item.size_bytes > 0
                   ? item.size_bytes
                   : -1,
-          });
+          }));
         },
       });
       setProgressState(null);

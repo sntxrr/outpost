@@ -1014,4 +1014,252 @@ describe('DriveTransferManager', () => {
 
     await manager.dispose();
   });
+
+  it('keeps download progress monotonic across stale SQLite snapshots and resets cleanly on retry', async () => {
+    const offlineStore = createDurableAvailableOfflineStore({ durableStore: storage.durable });
+    const uploadStore = createDurableUploadJobsStore({ durableStore: storage.durable });
+    const filesystem = createNodeStorageFilesystem();
+    const binaryFiles = createNodeBinaryFileStore();
+
+    let activeCallbacks: {
+      onProgress?: (bytesTransferred: number, totalBytes: number) => void;
+      onTerminal?: (outcome: {
+        status: 'completed' | 'needs_retry' | 'failed' | 'cancelled' | 'paused';
+        errorMessage?: string;
+      }) => Promise<void> | void;
+    } | null = null;
+
+    const fakeTransport: DriveTransferTransport = {
+      isAsyncNative: true,
+      async startTusUpload() {
+        return undefined;
+      },
+      async startDownload(_req, callbacks) {
+        activeCallbacks = callbacks ?? null;
+        return undefined;
+      },
+      async pauseTransfer() {
+        return true;
+      },
+      async resumeTransfer() {
+        return false;
+      },
+      async cancelTransfer() {
+        return true;
+      },
+      async cancelAllTransfers() {
+        return [];
+      },
+    };
+
+    const fakeFetch: typeof fetch = async () =>
+      new Response(null, {
+        status: 200,
+        headers: { 'content-length': '1000', etag: '"e1"' },
+      });
+
+    const manager = createDriveTransferManager({
+      instanceUrl: INSTANCE_URL,
+      apiClient: createOutpostClient({ baseUrl: INSTANCE_URL, fetch: fakeFetch }),
+      durableStore: storage.durable,
+      availableOfflineStore: offlineStore,
+      uploadJobsStore: uploadStore,
+      availableOfflineDir: storage.layout.availableOfflineDir,
+      tusStagingDir: storage.layout.tusStagingDir,
+      filesystem,
+      binaryFiles,
+      getAccessToken: async () => 'tok_1',
+      transport: fakeTransport,
+      fetchImpl: fakeFetch,
+      // Long persist interval so intermediate ticks stay in memory while SQLite still holds an older value.
+      progressPersistIntervalMs: 60_000,
+    });
+
+    await manager.markAvailableOffline(makeItem('itm_mono', 'Video.mp4', { size_bytes: 1000 }));
+    const jobId = manager.getSnapshot().downloads[0]!.id;
+    expect(activeCallbacks).not.toBeNull();
+
+    // First progress tick persists 100 bytes to SQLite.
+    activeCallbacks!.onProgress?.(100, 1000);
+    // Subsequent throttled ticks advance in-memory snapshot to 700 bytes while SQLite still has 100.
+    activeCallbacks!.onProgress?.(400, 1000);
+    activeCallbacks!.onProgress?.(700, 1000);
+    expect(manager.getSnapshot().downloads[0]!.bytesDownloaded).toBe(700);
+    expect(manager.getSnapshot().transferredBytes).toBe(700);
+
+    // Out-of-order lower tick cannot step progress backward.
+    activeCallbacks!.onProgress?.(350, 1000);
+    expect(manager.getSnapshot().downloads[0]!.bytesDownloaded).toBe(700);
+
+    // Stale SQLite refreshSnapshot() must never regress in-memory progress back to 100.
+    await manager.refreshSnapshot();
+    expect(manager.getSnapshot().downloads[0]!.bytesDownloaded).toBe(700);
+    expect(manager.getSnapshot().transferredBytes).toBe(700);
+
+    // Failing and retrying starts a fresh attempt (attemptCount increments) and resets cleanly.
+    await activeCallbacks!.onTerminal?.({ status: 'needs_retry', errorMessage: 'Connection reset' });
+    await manager.retryDownload(jobId);
+    expect(manager.getSnapshot().downloads[0]!.attemptCount).toBe(2);
+    expect(manager.getSnapshot().downloads[0]!.bytesDownloaded).toBe(0);
+
+    activeCallbacks!.onProgress?.(50, 1000);
+    expect(manager.getSnapshot().downloads[0]!.bytesDownloaded).toBe(50);
+
+    await manager.dispose();
+  });
+
+  it('keeps multi-file folder batch totals monotonic across sequential completions and resets upload progress on simple retry and tus session reset', async () => {
+    const offlineStore = createDurableAvailableOfflineStore({ durableStore: storage.durable });
+    const uploadStore = createDurableUploadJobsStore({ durableStore: storage.durable });
+    const filesystem = createNodeStorageFilesystem();
+    const binaryFiles = createNodeBinaryFileStore();
+
+    const downloadCallbacks = new Map<
+      string,
+      {
+        onProgress?: (bytes: number, total: number) => void;
+        onTerminal?: (outcome: {
+          status: 'completed' | 'needs_retry' | 'failed';
+          byteSize?: number;
+          etag?: string;
+        }) => Promise<void> | void;
+      }
+    >();
+    let tusCallbacks: {
+      onProgress?: (bytes: number, total: number) => void;
+      onTusSessionUrl?: (uploadUrl: string | null, idempotencyKey?: string) => Promise<void> | void;
+      onTerminal?: (outcome: { status: 'completed' | 'needs_retry'; itemId?: string }) => Promise<void> | void;
+    } | null = null;
+
+    const fakeTransport: DriveTransferTransport = {
+      isAsyncNative: true,
+      async startTusUpload(_req, callbacks) {
+        tusCallbacks = callbacks ?? null;
+        return undefined;
+      },
+      async startDownload(req, callbacks) {
+        downloadCallbacks.set(req.transferId, callbacks ?? {});
+        return undefined;
+      },
+      async pauseTransfer() {
+        return true;
+      },
+      async resumeTransfer() {
+        return false;
+      },
+      async cancelTransfer() {
+        return true;
+      },
+      async cancelAllTransfers() {
+        return [];
+      },
+    };
+
+    let simpleUploadAttempt = 0;
+    const fakeFetch: typeof fetch = async (input) => {
+      const url = new URL(input instanceof Request ? input.url : String(input));
+      if (url.pathname === '/api/v1/drive/items') {
+        return new Response(
+          JSON.stringify({
+            items: [
+              makeItem('itm_f1', 'One.bin', { parent_id: 'fld_batch', size_bytes: 100 }),
+              makeItem('itm_f2', 'Two.bin', { parent_id: 'fld_batch', size_bytes: 100 }),
+              makeItem('itm_f3', 'Three.bin', { parent_id: 'fld_batch', size_bytes: 100 }),
+            ],
+            has_more: false,
+            next_cursor: null,
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      if (url.pathname === '/api/v1/drive/items/upload') {
+        simpleUploadAttempt += 1;
+        if (simpleUploadAttempt === 1) {
+          return new Response(JSON.stringify({ title: 'Server error' }), { status: 503 });
+        }
+        return new Response(JSON.stringify({ id: 'itm_uploaded_simple' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      return new Response(null, { status: 200, headers: { 'content-length': '100', etag: '"e"' } });
+    };
+
+    const manager = createDriveTransferManager({
+      instanceUrl: INSTANCE_URL,
+      apiClient: createOutpostClient({ baseUrl: INSTANCE_URL, fetch: fakeFetch }),
+      durableStore: storage.durable,
+      availableOfflineStore: offlineStore,
+      uploadJobsStore: uploadStore,
+      availableOfflineDir: storage.layout.availableOfflineDir,
+      tusStagingDir: storage.layout.tusStagingDir,
+      filesystem,
+      binaryFiles,
+      getAccessToken: async () => 'tok_1',
+      transport: fakeTransport,
+      fetchImpl: fakeFetch,
+      progressPersistIntervalMs: 60_000,
+    });
+
+    // 1. Multi-file folder download: completing file 1 & file 2 keeps batch totalBytes=300 and advances monotonically.
+    await manager.markAvailableOffline(makeItem('fld_batch', 'Trip', { kind: 'folder', size_bytes: 0 }));
+    const downloads = manager.getSnapshot().downloads;
+    expect(downloads).toHaveLength(3);
+    const [dl1, dl2, dl3] = downloads as [typeof downloads[0], typeof downloads[0], typeof downloads[0]];
+    const batch1 = manager.getSnapshot().batchId;
+    expect(manager.getSnapshot().totalBytes).toBe(300);
+
+    downloadCallbacks.get(dl1.id)!.onProgress?.(60, 100);
+    expect(manager.getSnapshot().transferredBytes).toBe(60);
+    await downloadCallbacks.get(dl1.id)!.onTerminal?.({ status: 'completed', byteSize: 100, etag: '"e1"' });
+    expect(manager.getSnapshot().batchId).toBe(batch1);
+    expect(manager.getSnapshot().totalBytes).toBe(300);
+    expect(manager.getSnapshot().transferredBytes).toBe(100);
+
+    downloadCallbacks.get(dl2.id)!.onProgress?.(50, 100);
+    expect(manager.getSnapshot().transferredBytes).toBe(150);
+    await downloadCallbacks.get(dl2.id)!.onTerminal?.({ status: 'completed', byteSize: 100, etag: '"e2"' });
+    expect(manager.getSnapshot().totalBytes).toBe(300);
+    expect(manager.getSnapshot().transferredBytes).toBe(200);
+
+    downloadCallbacks.get(dl3.id)!.onProgress?.(80, 100);
+    expect(manager.getSnapshot().transferredBytes).toBe(280);
+    await downloadCallbacks.get(dl3.id)!.onTerminal?.({ status: 'completed', byteSize: 100, etag: '"e3"' });
+    expect(manager.getSnapshot().activeCount).toBe(0);
+
+    // 2. Simple upload retry resets bytesUploaded to 0 before starting attempt 2.
+    const simpleJob = await manager.enqueueUpload({
+      bytes: new Uint8Array([1, 2, 3, 4]),
+      fileName: 'Small.txt',
+      interactive: false,
+    });
+    expect(simpleJob.status).toBe('needs_retry');
+    await uploadStore.updateUploadJob(simpleJob.id, { bytesUploaded: 3 });
+    await manager.retryUpload(simpleJob.id);
+    expect((await uploadStore.getUploadJob(simpleJob.id))?.status).toBe('completed');
+    expect((await uploadStore.getUploadJob(simpleJob.id))?.attemptCount).toBe(2);
+
+    // 3. Tus upload whose session expires mid-upload resets bytesUploaded to 0 and bumps attemptCount so progress isn't frozen.
+    const bigBytes = new Uint8Array(6 * MiB);
+    const tusJob = await manager.enqueueUpload({
+      bytes: bigBytes,
+      fileName: 'Big.mov',
+      interactive: false,
+    });
+    expect(tusCallbacks).not.toBeNull();
+    const attemptBeforeReset = manager.getSnapshot().uploads.find((u) => u.id === tusJob.id)!.attemptCount;
+    tusCallbacks!.onProgress?.(4 * MiB, 6 * MiB);
+    expect(manager.getSnapshot().uploads.find((u) => u.id === tusJob.id)!.bytesUploaded).toBe(4 * MiB);
+
+    // Server returns 404/410 on tus session -> transport resets session URL to null and restarts from byte 0.
+    await tusCallbacks!.onTusSessionUrl?.(null, '22222222-2222-4222-8222-222222222222');
+    const afterReset = manager.getSnapshot().uploads.find((u) => u.id === tusJob.id)!;
+    expect(afterReset.attemptCount).toBe(attemptBeforeReset + 1);
+    expect(afterReset.bytesUploaded).toBe(0);
+
+    tusCallbacks!.onProgress?.(1 * MiB, 6 * MiB);
+    expect(manager.getSnapshot().uploads.find((u) => u.id === tusJob.id)!.bytesUploaded).toBe(1 * MiB);
+
+    await manager.dispose();
+  });
 });
