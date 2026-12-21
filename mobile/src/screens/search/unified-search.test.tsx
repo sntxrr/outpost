@@ -1384,7 +1384,9 @@ describe('Wave 2 Unified Search (#1127)', () => {
       </QueryClientProvider>,
     );
 
-    expect(screen.getByTestId('unified-search-offline-banner')).toBeTruthy();
+    const offlineBanner = screen.getByTestId('unified-search-offline-banner');
+    expect(offlineBanner).toBeTruthy();
+    expect(offlineBanner.props.accessibilityLiveRegion).toBe('polite');
     expect(screen.getByText('Offline: results from this device')).toBeTruthy();
 
     await fireEvent.changeText(screen.getByTestId('unified-search-input'), 'budget');
@@ -1412,6 +1414,8 @@ describe('Wave 2 Unified Search (#1127)', () => {
     await fireEvent.changeText(screen.getByTestId('unified-search-input'), '');
     await fireEvent.press(screen.getByTestId('unified-search-filter-calendar'));
     await waitFor(() => {
+      expect(screen.getByTestId('unified-search-picker-modal-grab-handle')).toBeTruthy();
+      expect(screen.getByTestId('unified-search-calendar-picker')).toBeTruthy();
       expect(screen.getByTestId('unified-search-calendar-option-cal_personal')).toBeTruthy();
     });
     await fireEvent.press(screen.getByTestId('unified-search-calendar-option-cal_personal'));

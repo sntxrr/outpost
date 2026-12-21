@@ -16,6 +16,7 @@ export {
   DEFAULT_NOTIFICATION_TAP_TOAST_DISMISS_MS,
   ForegroundPushBanner,
   ForegroundPushBannerHost,
+  NOTIFICATION_TAP_TOAST_ID,
   type ForegroundPushBannerHostProps,
   type ForegroundPushBannerProps,
 } from './ForegroundPushBanner';

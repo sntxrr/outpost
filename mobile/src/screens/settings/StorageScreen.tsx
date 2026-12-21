@@ -18,7 +18,7 @@ import {
   type DeviceSettingsStore,
   type MobileStorage,
 } from '@/storage';
-import { SurfaceCard, SurfaceSection, WorkSurface } from '@/surfaces';
+import { ConfirmSheet, SurfaceCard, SurfaceSection, WorkSurface } from '@/surfaces';
 import { useTheme } from '@/theme';
 
 import type { DriveTransferManager } from '../drive/drive-transfer-manager';
@@ -423,67 +423,15 @@ export function StorageScreen({
                     Drive files and folders you chose to keep on this device. Clear cache never
                     removes them.
                   </Text>
-                  {confirmingRemove ? (
-                    <View
-                      testID="storage-remove-offline-confirm"
-                      style={[
-                        styles.confirmPanel,
-                        { borderColor: colors.borderStrong, backgroundColor: colors.bgSubtle },
-                      ]}
-                    >
-                      <Text style={[typography.secondary, { color: colors.textPrimary }]}>
-                        Remove {pluralize(offlineItemCount, 'offline copy', 'offline copies')} from
-                        this device? The files stay in Drive, and you can make them Available
-                        Offline again later.
-                      </Text>
-                      <View style={styles.confirmActions}>
-                        <Pressable
-                          testID="storage-remove-offline-cancel"
-                          onPress={() => setConfirmingRemove(false)}
-                          accessibilityRole="button"
-                          accessibilityLabel="Keep offline copies"
-                          style={({ pressed }) => [
-                            styles.confirmButton,
-                            {
-                              borderColor: colors.borderHairline,
-                              backgroundColor: pressed ? colors.bgHover : colors.bgElevated,
-                            },
-                          ]}
-                        >
-                          <Text style={[typography.bodyMedium, { color: colors.textPrimary }]}>
-                            Cancel
-                          </Text>
-                        </Pressable>
-                        <Pressable
-                          testID="storage-remove-offline-confirm-button"
-                          onPress={() => void handleRemoveOfflineCopies()}
-                          accessibilityRole="button"
-                          accessibilityLabel="Remove offline copies"
-                          style={({ pressed }) => [
-                            styles.confirmButton,
-                            {
-                              borderColor: colors.statusErr,
-                              backgroundColor: pressed ? colors.bgHover : colors.bgElevated,
-                            },
-                          ]}
-                        >
-                          <Text style={[typography.bodyMedium, { color: colors.statusErr }]}>
-                            Remove
-                          </Text>
-                        </Pressable>
-                      </View>
-                    </View>
-                  ) : (
-                    actionButton({
-                      testID: 'storage-remove-offline-button',
-                      label: 'Remove offline copies',
-                      busyLabel: 'Removing offline copies…',
-                      busy: removing,
-                      disabled: !canRemoveOffline,
-                      destructive: true,
-                      onPress: () => setConfirmingRemove(true),
-                    })
-                  )}
+                  {actionButton({
+                    testID: 'storage-remove-offline-button',
+                    label: 'Remove offline copies',
+                    busyLabel: 'Removing offline copies…',
+                    busy: removing,
+                    disabled: !canRemoveOffline,
+                    destructive: true,
+                    onPress: () => setConfirmingRemove(true),
+                  })}
                   {removeStatus ? (
                     <Text
                       testID="storage-remove-offline-status"
@@ -551,6 +499,20 @@ export function StorageScreen({
           </SurfaceSection>
         ) : null}
       </ScrollView>
+
+      <ConfirmSheet
+        visible={confirmingRemove}
+        title="Remove offline copies?"
+        message={`Remove ${pluralize(offlineItemCount, 'offline copy', 'offline copies')} from this device? The files stay in Drive, and you can make them Available Offline again later.`}
+        confirmLabel="Remove"
+        cancelLabel="Cancel"
+        destructive
+        busy={removing}
+        onConfirm={handleRemoveOfflineCopies}
+        onDismiss={() => setConfirmingRemove(false)}
+        backdropAccessibilityLabel="Keep offline copies"
+        testID="storage-remove-offline-confirm"
+      />
     </WorkSurface>
   );
 }
@@ -601,25 +563,6 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
     gap: 8,
-    paddingHorizontal: 14,
-  },
-  confirmPanel: {
-    marginTop: 4,
-    borderWidth: 1,
-    padding: 12,
-    gap: 10,
-  },
-  confirmActions: {
-    flexDirection: 'row',
-    justifyContent: 'flex-end',
-    gap: 8,
-  },
-  confirmButton: {
-    minHeight: 40,
-    minWidth: 88,
-    borderWidth: 1,
-    alignItems: 'center',
-    justifyContent: 'center',
     paddingHorizontal: 14,
   },
   switchRow: {

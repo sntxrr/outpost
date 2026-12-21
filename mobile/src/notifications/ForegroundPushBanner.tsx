@@ -2,13 +2,12 @@ import {
   Bell,
   CalendarDays,
   Clock,
-  Info,
   Mail,
   SquareCheckBig,
   X,
   type LucideIcon,
 } from 'lucide-react-native';
-import React, { useCallback, useContext, useEffect, useState } from 'react';
+import React, { useCallback, useContext, useEffect, useRef, useState } from 'react';
 import { AccessibilityInfo, Platform, Pressable, StyleSheet, Text, View } from 'react-native';
 import { SafeAreaInsetsContext } from 'react-native-safe-area-context';
 
@@ -17,13 +16,19 @@ import type {
   OutpostPushBridge,
   PushEventType,
 } from '../../modules/outpost-push/src/types';
-import { shadowTokenToStyle } from '../surfaces';
+import { shadowTokenToStyle } from '../surfaces/shadows';
+import {
+  TOAST_DEFAULT_DURATION_MS,
+  closeToast,
+  showToast,
+} from '../surfaces/toast-store';
 import { useTheme } from '../theme';
 import type { PushManager } from './push-manager';
 import type { NotificationTapRouter, NotificationTapToast } from './tap-router';
 
 export const DEFAULT_FOREGROUND_PUSH_BANNER_DISMISS_MS = 6_000;
-export const DEFAULT_NOTIFICATION_TAP_TOAST_DISMISS_MS = 4_000;
+export const DEFAULT_NOTIFICATION_TAP_TOAST_DISMISS_MS = TOAST_DEFAULT_DURATION_MS;
+export const NOTIFICATION_TAP_TOAST_ID = 'notification-tap';
 
 interface BannerCategoryDisplay {
   readonly kicker: string;
@@ -282,9 +287,14 @@ export function ForegroundPushBannerHost({
   onDismissToast,
   toastAutoDismissMs = DEFAULT_NOTIFICATION_TAP_TOAST_DISMISS_MS,
 }: ForegroundPushBannerHostProps) {
-  const { theme } = useTheme();
-  const insets = useContext(SafeAreaInsetsContext);
   const [activeEvent, setActiveEvent] = useState<ForegroundPushAlertEvent | null>(null);
+  const onDismissToastRef = useRef(onDismissToast);
+  const hasShownPropToastRef = useRef(false);
+  const closingFromPropRef = useRef(false);
+
+  useEffect(() => {
+    onDismissToastRef.current = onDismissToast;
+  }, [onDismissToast]);
 
   useEffect(() => {
     if (!enabled || !pushBridge) {
@@ -301,16 +311,39 @@ export function ForegroundPushBannerHost({
   }, [enabled, pushBridge, pushManager]);
 
   useEffect(() => {
-    if (!toast || !onDismissToast || toastAutoDismissMs <= 0) {
+    if (!toast) {
+      if (hasShownPropToastRef.current) {
+        hasShownPropToastRef.current = false;
+        closingFromPropRef.current = true;
+        closeToast(NOTIFICATION_TAP_TOAST_ID);
+        closingFromPropRef.current = false;
+      }
       return;
     }
-    const timer = setTimeout(() => {
-      onDismissToast();
-    }, toastAutoDismissMs);
+    hasShownPropToastRef.current = true;
+    showToast({
+      id: NOTIFICATION_TAP_TOAST_ID,
+      message: toast.message,
+      duration: toastAutoDismissMs,
+      onClose: () => {
+        hasShownPropToastRef.current = false;
+        if (!closingFromPropRef.current) {
+          onDismissToastRef.current?.();
+        }
+      },
+    });
+  }, [toast, toastAutoDismissMs]);
+
+  useEffect(() => {
     return () => {
-      clearTimeout(timer);
+      if (hasShownPropToastRef.current) {
+        hasShownPropToastRef.current = false;
+        closingFromPropRef.current = true;
+        closeToast(NOTIFICATION_TAP_TOAST_ID);
+        closingFromPropRef.current = false;
+      }
     };
-  }, [onDismissToast, toast, toastAutoDismissMs]);
+  }, []);
 
   const handleDismiss = useCallback(() => {
     setActiveEvent(null);
@@ -334,67 +367,13 @@ export function ForegroundPushBannerHost({
     [tapRouter],
   );
 
-  const bottomInset = insets?.bottom ?? 0;
-  const { colors, radii, spacing, typography, shadows } = theme;
-
   return (
-    <>
-      <ForegroundPushBanner
-        event={enabled ? activeEvent : null}
-        onPress={handlePress}
-        onDismiss={handleDismiss}
-        autoDismissMs={autoDismissMs}
-      />
-      {toast ? (
-        <View
-          testID="notification-tap-toast-overlay"
-          pointerEvents="box-none"
-          style={[
-            styles.toastOverlay,
-            {
-              bottom: bottomInset + spacing.lg,
-              paddingHorizontal: spacing.md,
-            },
-          ]}
-        >
-          <View
-            testID="notification-tap-toast"
-            accessibilityLiveRegion="polite"
-            style={[
-              styles.toastCard,
-              shadowTokenToStyle(shadows.shadowSheet),
-              {
-                backgroundColor: colors.bgElevated,
-                borderColor: colors.borderStrong,
-                borderRadius: radii.md,
-                paddingHorizontal: spacing.md,
-                paddingVertical: spacing.sm + 2,
-                gap: spacing.sm,
-              },
-            ]}
-          >
-            <Info size={16} color={colors.textSecondary} strokeWidth={1.85} />
-            <Text
-              testID="notification-tap-toast-message"
-              style={[typography.secondary, { color: colors.textPrimary, flex: 1 }]}
-            >
-              {toast.message}
-            </Text>
-            {onDismissToast ? (
-              <Pressable
-                testID="notification-tap-toast-dismiss"
-                accessibilityRole="button"
-                accessibilityLabel="Dismiss notice"
-                hitSlop={8}
-                onPress={onDismissToast}
-              >
-                <X size={15} color={colors.textMuted} strokeWidth={2} />
-              </Pressable>
-            ) : null}
-          </View>
-        </View>
-      ) : null}
-    </>
+    <ForegroundPushBanner
+      event={enabled ? activeEvent : null}
+      onPress={handlePress}
+      onDismiss={handleDismiss}
+      autoDismissMs={autoDismissMs}
+    />
   );
 }
 
@@ -434,19 +413,5 @@ const styles = StyleSheet.create({
     height: 36,
     alignItems: 'center',
     justifyContent: 'center',
-  },
-  toastOverlay: {
-    position: 'absolute',
-    left: 0,
-    right: 0,
-    zIndex: 999,
-    alignItems: 'center',
-  },
-  toastCard: {
-    width: '100%',
-    maxWidth: 420,
-    borderWidth: 1,
-    flexDirection: 'row',
-    alignItems: 'center',
   },
 });

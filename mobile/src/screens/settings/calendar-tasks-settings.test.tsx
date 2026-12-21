@@ -495,9 +495,15 @@ describe('Settings -> CalendarSettingsScreen', () => {
     // 4. Date format -> DD/MM/YYYY.
     await fireEvent.press(screen.getByTestId('calendar-settings-date-format-dmy'));
 
-    // 5. Default calendar lists Automatic + all writable calendars (local & synced) and omits read-only.
+    // 5. Default calendar lists Automatic + all writable calendars (local & synced) via
+    // shared WritableCalendarPickerSheet (SwipeDismissSheet, zero raw <Modal>) and omits read-only.
     await fireEvent.press(screen.getByTestId('calendar-settings-default-calendar-picker-trigger'));
-    expect(screen.getByTestId('calendar-settings-default-calendar-picker-option-auto')).toBeTruthy();
+    expect(
+      screen.getByTestId('calendar-settings-default-calendar-picker-modal-grab-handle'),
+    ).toBeTruthy();
+    expect(
+      screen.getByTestId('calendar-settings-default-calendar-picker-option-automatic'),
+    ).toBeTruthy();
     expect(
       screen.getByTestId('calendar-settings-default-calendar-picker-option-cal_google'),
     ).toBeTruthy();

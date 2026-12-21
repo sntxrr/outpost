@@ -120,6 +120,8 @@ import {
 } from './tasks-replay-rules';
 import type { PendingChangesSnapshot } from './types';
 
+const SYNC_ISSUES_SHEET_DETENTS = [460, 'max'] as const;
+
 const EMPTY_SNAPSHOT: PendingChangesSnapshot = {
   engineState: 'idle',
   items: [],
@@ -2413,6 +2415,7 @@ export function SyncIssuesSheet({
       ) : (
         <SwipeDismissSheetScrollView
           testID="sync-issues-list"
+          style={styles.listScroll}
           keyboardShouldPersistTaps="handled"
           contentContainerStyle={{
             paddingVertical: 0,
@@ -2432,6 +2435,7 @@ export function SyncIssuesSheet({
       testID={testID}
       sheetTestID={isPhone ? 'sync-issues-phone-sheet' : 'sync-issues-tablet-sheet'}
       backdropAccessibilityLabel="Close Sync issues"
+      detents={SYNC_ISSUES_SHEET_DETENTS}
       tabletMaxWidth={600}
       maxHeightRatio={isPhone ? 0.88 : 0.85}
       avoidKeyboard={false}
@@ -2479,8 +2483,12 @@ const styles = StyleSheet.create({
     gap: 8,
   },
   emptyState: {
+    flex: 1,
     alignItems: 'center',
     justifyContent: 'center',
+  },
+  listScroll: {
+    flex: 1,
   },
   issueItem: {
     gap: 8,

@@ -66,6 +66,7 @@ import {
 } from '../navigation/link-router';
 import {
   ForegroundPushBannerHost,
+  NOTIFICATION_TAP_TOAST_ID,
   OsBadgeSyncBridge,
   createDurablePushManagerPersistence,
   createExpoLocalNotificationTapSource,
@@ -190,7 +191,7 @@ import {
   type SyncClock,
   type SyncTimerHandle,
 } from '../sync';
-import { ToastHost, closeToast } from '../surfaces';
+import { ToastHost, closeToast, showToast } from '../surfaces';
 import {
   ThemeProvider,
   useTheme,
@@ -983,7 +984,6 @@ export function RootProviders({
   const [liveTapRouter, setLiveTapRouter] = useState<NotificationTapRouter | null>(null);
   const [liveLocalReminders, setLiveLocalReminders] =
     useState<LocalRemindersControllerHandle | null>(null);
-  const [liveTapToast, setLiveTapToast] = useState<NotificationTapToast | null>(null);
   const [liveAppearanceCache, setLiveAppearanceCache] =
     useState<PreFirstPaintAppearanceStore | null>(null);
   const [liveUserProfile, setLiveUserProfile] = useState<MobileUserProfile | null>(null);
@@ -1357,7 +1357,6 @@ export function RootProviders({
           onWipeComplete: () => {
             setLiveUserProfile(null);
             setLiveCredsTemporarilyUnavailable(false);
-            setLiveTapToast(null);
             closeToast();
             liveCapabilitiesRef.current = null;
             resetMailPreferences();
@@ -3204,7 +3203,10 @@ export function RootProviders({
           customToast(toast);
           return;
         }
-        setLiveTapToast(toast);
+        showToast({
+          id: NOTIFICATION_TAP_TOAST_ID,
+          message: toast.message,
+        });
       },
     });
 
@@ -3235,10 +3237,6 @@ export function RootProviders({
       void liveTapRouter.flushPendingTap().catch(() => undefined);
     }
   }, [isLiveMode, liveTapRouter, liveReady, liveAuthState.status, liveStorage, wiredApiClient]);
-
-  const dismissTapToast = useCallback(() => {
-    setLiveTapToast(null);
-  }, []);
 
   const mobileRuntimeValue = useMemo<MobileRuntimeContextValue>(
     () => ({
@@ -3333,8 +3331,6 @@ export function RootProviders({
                 tapRouter={liveTapRouter}
                 pushManager={livePushManager}
                 enabled={liveAuthState.status === 'signed_in'}
-                toast={liveTapToast}
-                onDismissToast={dismissTapToast}
               />
             ) : null}
             <ToastHost />

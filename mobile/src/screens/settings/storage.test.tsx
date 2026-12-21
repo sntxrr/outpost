@@ -197,12 +197,13 @@ describe('Settings -> Storage', () => {
 
     await fireEvent.press(screen.getByTestId('storage-remove-offline-button'));
     expect(screen.getByTestId('storage-remove-offline-confirm')).toBeTruthy();
-    await fireEvent.press(screen.getByTestId('storage-remove-offline-cancel'));
+    expect(screen.getByTestId('storage-remove-offline-confirm-grab-handle')).toBeTruthy();
+    await fireEvent.press(screen.getByTestId('storage-remove-offline-confirm-cancel'));
     expect(screen.queryByTestId('storage-remove-offline-confirm')).toBeNull();
     expect(unmarked).toEqual([]);
 
     await fireEvent.press(screen.getByTestId('storage-remove-offline-button'));
-    await fireEvent.press(screen.getByTestId('storage-remove-offline-confirm-button'));
+    await fireEvent.press(screen.getByTestId('storage-remove-offline-confirm-confirm'));
 
     await waitFor(() => {
       expect(screen.getByTestId('storage-available-offline-size').props.children).toBe('0 B');

@@ -2,13 +2,11 @@ import type { OutpostApiClient } from '@outpost/api-client';
 import { useQueryClient } from '@tanstack/react-query';
 import * as Haptics from 'expo-haptics';
 import * as WebBrowser from 'expo-web-browser';
-import { Check, ChevronDown, CircleAlert, ExternalLink, MapPin, X } from 'lucide-react-native';
+import { Check, ChevronDown, CircleAlert, ExternalLink, MapPin } from 'lucide-react-native';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
-  FlatList,
   Linking,
-  Modal,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -16,7 +14,6 @@ import {
   Text,
   View,
 } from 'react-native';
-import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import {
   fetchCalendars,
@@ -26,6 +23,7 @@ import {
   normalizeTimeZone,
   safeSwatchColor,
   TimeZonePicker,
+  WritableCalendarPickerSheet,
   type CalendarDateFormat,
   type CalendarResource,
   type CalendarTimeFormat,
@@ -34,7 +32,6 @@ import {
 import { useOptionalCoreRuntime, type AuthSessionProvider } from '@/core';
 import { useExternalLookupsState } from '@/settings/external-lookups';
 import {
-  MODAL_SUPPORTED_ORIENTATIONS,
   shadowTokenToStyle,
   SurfaceCard,
   SurfaceRow,
@@ -67,10 +64,6 @@ export interface CalendarSettingsScreenProps {
 }
 
 const SAMPLE_CIVIL_DATE = '2026-12-09';
-
-type DefaultCalendarPickerOption =
-  | { readonly kind: 'automatic'; readonly id: '' }
-  | { readonly kind: 'calendar'; readonly id: string; readonly calendar: CalendarResource };
 
 function useOptionalQueryClient() {
   try {
@@ -112,9 +105,8 @@ export function CalendarSettingsScreen({
 }: CalendarSettingsScreenProps = {}) {
   const coreRuntime = useOptionalCoreRuntime();
   const queryClient = useOptionalQueryClient();
-  const insets = useSafeAreaInsets();
   const { theme } = useTheme();
-  const { colors, chromeMetrics, radii, shadows, spacing, surfaceMetrics, typography } = theme;
+  const { colors, radii, shadows, spacing, surfaceMetrics, typography } = theme;
 
   const apiClient =
     explicitApiClient !== undefined ? explicitApiClient : (coreRuntime?.apiClient ?? null);
@@ -304,17 +296,6 @@ export function CalendarSettingsScreen({
     }
     return writableCalendars.find((cal) => cal.id === syncedPrefs.defaultCalendarId) ?? null;
   }, [syncedPrefs.defaultCalendarId, writableCalendars]);
-
-  const defaultCalendarOptions = useMemo<readonly DefaultCalendarPickerOption[]>(() => {
-    return [
-      { kind: 'automatic', id: '' },
-      ...writableCalendars.map((calendar) => ({
-        kind: 'calendar' as const,
-        id: calendar.id,
-        calendar,
-      })),
-    ];
-  }, [writableCalendars]);
 
   const enqueuePatch = useCallback(
     (
@@ -1122,169 +1103,23 @@ export function CalendarSettingsScreen({
         </SurfaceSection>
       </ScrollView>
 
-      <Modal
+      <WritableCalendarPickerSheet
         visible={defaultCalendarModalOpen}
-        transparent
-        animationType="fade"
-        supportedOrientations={MODAL_SUPPORTED_ORIENTATIONS}
-        onRequestClose={() => setDefaultCalendarModalOpen(false)}
-      >
-        <View style={styles.modalBackdrop}>
-          <Pressable
-            testID="calendar-settings-default-calendar-picker-backdrop"
-            accessibilityRole="button"
-            accessibilityLabel="Close default calendar picker"
-            onPress={() => setDefaultCalendarModalOpen(false)}
-            style={[StyleSheet.absoluteFill, { backgroundColor: colors.overlayScrim }]}
-          />
-
-          <View
-            testID="calendar-settings-default-calendar-picker-sheet"
-            style={[
-              styles.modalSheet,
-              {
-                backgroundColor: colors.bgElevated,
-                borderColor: colors.borderStrong,
-                borderRadius: radii.md,
-                paddingBottom: Math.max(insets.bottom, 12),
-              },
-            ]}
-          >
-            <View
-              style={[
-                styles.modalHeader,
-                { borderBottomColor: colors.borderHairline },
-              ]}
-            >
-              <Text style={[typography.heading, { color: colors.textPrimary }]}>
-                Choose default calendar
-              </Text>
-              <Pressable
-                testID="calendar-settings-default-calendar-picker-close"
-                accessibilityRole="button"
-                accessibilityLabel="Close"
-                onPress={() => setDefaultCalendarModalOpen(false)}
-                style={styles.closeButton}
-              >
-                <X size={18} color={colors.textSecondary} />
-              </Pressable>
-            </View>
-
-            <FlatList
-              data={defaultCalendarOptions}
-              keyExtractor={(item) => (item.kind === 'automatic' ? '__auto__' : item.id)}
-              bounces={false}
-              removeClippedSubviews={false}
-              renderItem={({ item, index }) => {
-                const isLast = index === defaultCalendarOptions.length - 1;
-                if (item.kind === 'automatic') {
-                  const isSelected = !selectedDefaultCalendar;
-                  return (
-                    <Pressable
-                      testID="calendar-settings-default-calendar-picker-option-auto"
-                      accessibilityRole="radio"
-                      accessibilityLabel="Automatic"
-                      accessibilityState={{ selected: isSelected }}
-                      onPress={() => handleSelectDefaultCalendar('')}
-                      style={({ pressed }) => [
-                        styles.modalOptionRow,
-                        !isLast && {
-                          borderBottomWidth: chromeMetrics.hairlineWidth,
-                          borderBottomColor: colors.borderHairline,
-                        },
-                        {
-                          backgroundColor: isSelected
-                            ? colors.selectionBg
-                            : pressed
-                              ? colors.bgHover
-                              : 'transparent',
-                        },
-                      ]}
-                    >
-                      <View style={styles.copy}>
-                        <Text
-                          numberOfLines={1}
-                          style={[
-                            isSelected ? typography.bodySemibold : typography.body,
-                            { color: isSelected ? colors.accentText : colors.textPrimary },
-                          ]}
-                        >
-                          Automatic
-                        </Text>
-                        {fallbackCalendar ? (
-                          <Text
-                            numberOfLines={1}
-                            style={[typography.caption, { color: colors.textMuted }]}
-                          >
-                            {`Uses ${fallbackCalendar.name}`}
-                          </Text>
-                        ) : null}
-                      </View>
-                      {isSelected ? (
-                        <Check size={16} color={colors.accentText} strokeWidth={2.2} />
-                      ) : null}
-                    </Pressable>
-                  );
-                }
-
-                const isSelected = item.id === selectedDefaultCalendar?.id;
-                return (
-                  <Pressable
-                    testID={`calendar-settings-default-calendar-picker-option-${item.id}`}
-                    accessibilityRole="radio"
-                    accessibilityLabel={item.calendar.name}
-                    accessibilityState={{ selected: isSelected }}
-                    onPress={() => handleSelectDefaultCalendar(item.id)}
-                    style={({ pressed }) => [
-                      styles.modalOptionRow,
-                      !isLast && {
-                        borderBottomWidth: chromeMetrics.hairlineWidth,
-                        borderBottomColor: colors.borderHairline,
-                      },
-                      {
-                        backgroundColor: isSelected
-                          ? colors.selectionBg
-                          : pressed
-                            ? colors.bgHover
-                            : 'transparent',
-                      },
-                    ]}
-                  >
-                    <View
-                      style={[
-                        styles.swatch,
-                        { backgroundColor: safeSwatchColor(item.calendar.color) },
-                      ]}
-                    />
-                    <View style={styles.copy}>
-                      <Text
-                        numberOfLines={1}
-                        style={[
-                          isSelected ? typography.bodySemibold : typography.body,
-                          { color: isSelected ? colors.accentText : colors.textPrimary },
-                        ]}
-                      >
-                        {item.calendar.name}
-                      </Text>
-                      {item.calendar.sync_connection_id ? (
-                        <Text
-                          numberOfLines={1}
-                          style={[typography.caption, { color: colors.textMuted }]}
-                        >
-                          Synced calendar
-                        </Text>
-                      ) : null}
-                    </View>
-                    {isSelected ? (
-                      <Check size={16} color={colors.accentText} strokeWidth={2.2} />
-                    ) : null}
-                  </Pressable>
-                );
-              }}
-            />
-          </View>
-        </View>
-      </Modal>
+        calendars={rawCalendars}
+        selectedId={syncedPrefs.defaultCalendarId || null}
+        scope="all"
+        automaticOption={{
+          label: 'Automatic',
+          description: fallbackCalendar ? `Uses ${fallbackCalendar.name}` : null,
+        }}
+        showSyncedBadge
+        title="Choose default calendar"
+        onSelect={(calendar) => handleSelectDefaultCalendar(calendar.id)}
+        onSelectAutomatic={() => handleSelectDefaultCalendar('')}
+        onDismiss={() => setDefaultCalendarModalOpen(false)}
+        backdropAccessibilityLabel="Close default calendar picker"
+        testID="calendar-settings-default-calendar-picker"
+      />
     </WorkSurface>
   );
 }
@@ -1389,37 +1224,5 @@ const styles = StyleSheet.create({
   webButtonText: {
     flexShrink: 1,
     textAlign: 'center',
-  },
-  modalBackdrop: {
-    flex: 1,
-    justifyContent: 'center',
-    paddingHorizontal: 20,
-  },
-  modalSheet: {
-    borderWidth: 1,
-    maxHeight: '70%',
-    overflow: 'hidden',
-  },
-  modalHeader: {
-    minHeight: 48,
-    paddingHorizontal: 16,
-    borderBottomWidth: 1,
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-  },
-  closeButton: {
-    minWidth: designChromeMetrics.touchTargetMin,
-    minHeight: designChromeMetrics.touchTargetMin,
-    alignItems: 'flex-end',
-    justifyContent: 'center',
-  },
-  modalOptionRow: {
-    minHeight: 50,
-    paddingHorizontal: 16,
-    paddingVertical: 8,
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 12,
   },
 });
