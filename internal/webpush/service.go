@@ -25,6 +25,7 @@ import (
 	"github.com/tumbleweedlabs/outpost/internal/id"
 	"github.com/tumbleweedlabs/outpost/internal/jobs"
 	"github.com/tumbleweedlabs/outpost/internal/outbound"
+	"github.com/tumbleweedlabs/outpost/internal/pushrelay/wire"
 )
 
 const (
@@ -69,45 +70,31 @@ type Options struct {
 }
 
 // Payload is the strictly zero-content JSON message sent through the browser
-// push service. It carries only an event type and an opaque Outpost resource
-// ID (plus an optional recurrence ID for recurring calendar reminders), never
-// message senders, subjects, bodies, or event titles.
+// push service. It carries only an event type, a random per-notification
+// reference (prf_...), and a random per-active-item collapse ID (op_...),
+// never Outpost item IDs, senders, subjects, bodies, or event/task titles.
 type Payload struct {
 	Type       string `json:"type"`
-	ID         string `json:"id"`
-	Occurrence string `json:"occurrence,omitempty"`
+	Reference  string `json:"reference"`
+	CollapseID string `json:"collapse_id"`
 }
 
-// Validate checks that Payload carries only an allowed event type and a valid
-// opaque Outpost ID for that type.
+// Validate checks that Payload carries only an allowed event type, a valid
+// random prf_... reference (never a legacy item ID), and a valid op_...
+// collapse ID.
 func (p Payload) Validate() error {
 	switch p.Type {
-	case EventTypeMail:
-		if !id.IsValid(id.PrefixMessage, p.ID) || p.Occurrence != "" {
-			return ErrInvalidPayload
-		}
-		return nil
-	case EventTypeMailFollowUp:
-		if !id.IsValid(id.PrefixMailFollowUp, p.ID) || p.Occurrence != "" {
-			return ErrInvalidPayload
-		}
-		return nil
-	case EventTypeCalendarReminder:
-		if !id.IsValid(id.PrefixEvent, p.ID) {
-			return ErrInvalidPayload
-		}
-		if len(p.Occurrence) > 64 {
-			return ErrInvalidPayload
-		}
-		return nil
-	case EventTypeTaskReminder:
-		if !id.IsValid(id.PrefixTask, p.ID) || p.Occurrence != "" {
-			return ErrInvalidPayload
-		}
-		return nil
+	case EventTypeMail, EventTypeMailFollowUp, EventTypeCalendarReminder, EventTypeTaskReminder:
 	default:
 		return ErrInvalidPayload
 	}
+	if err := wire.ValidateReference(p.Reference); err != nil {
+		return ErrInvalidPayload
+	}
+	if err := wire.ValidateCollapseID(p.CollapseID); err != nil {
+		return ErrInvalidPayload
+	}
+	return nil
 }
 
 // SubscribeInput holds a browser's PushSubscription registration data.
@@ -482,10 +469,30 @@ func (s *Service) DeleteSubscription(ctx context.Context, workspaceID, userID, s
 	return nil
 }
 
-// EnqueueNotification queues one zero-content push delivery job per active
+// EnqueueNotification allocates one random push notification reference for
+// target and queues one zero-content push delivery job per active browser
 // subscription in workspaceID. Returns 0 without error when Web Push is turned
 // off or when the Workspace has no active subscriptions.
-func (s *Service) EnqueueNotification(ctx context.Context, workspaceID string, payload Payload, dedupeKey string) (int, error) {
+func (s *Service) EnqueueNotification(ctx context.Context, workspaceID string, target NotificationTarget, dedupeKey string) (int, error) {
+	if !s.Enabled() || s.jobs == nil {
+		return 0, nil
+	}
+	if err := target.Validate(); err != nil {
+		return 0, err
+	}
+	subs, err := s.store.Queries().ListActivePushSubscriptionsByWorkspace(ctx, workspaceID)
+	if err != nil {
+		return 0, fmt.Errorf("webpush: list active subscriptions: %w", err)
+	}
+	if len(subs) == 0 {
+		return 0, nil
+	}
+	return s.enqueueTargetForSubscriptions(ctx, workspaceID, subs, target, dedupeKey)
+}
+
+// EnqueuePayload queues an already-allocated zero-content Payload to every
+// active browser subscription in workspaceID.
+func (s *Service) EnqueuePayload(ctx context.Context, workspaceID string, payload Payload, dedupeKey string) (int, error) {
 	if !s.Enabled() || s.jobs == nil {
 		return 0, nil
 	}
@@ -499,7 +506,19 @@ func (s *Service) EnqueueNotification(ctx context.Context, workspaceID string, p
 	if len(subs) == 0 {
 		return 0, nil
 	}
-	return s.enqueueForSubscriptions(ctx, workspaceID, subs, payload, dedupeKey)
+	enqueued := 0
+	err = s.store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
+		if !s.Enabled() {
+			return nil
+		}
+		var eerr error
+		enqueued, eerr = s.enqueuePayloadForSubscriptionsTx(ctx, q, workspaceID, subs, payload, dedupeKey)
+		return eerr
+	})
+	if err != nil {
+		return 0, err
+	}
+	return enqueued, nil
 }
 
 // NotifyNewMail queues zero-content Web Push delivery jobs for newly arrived
@@ -519,7 +538,7 @@ func (s *Service) NotifyNewMail(ctx context.Context, workspaceID string, message
 		if _, dup := seen[msgID]; dup {
 			continue
 		}
-		if err := (Payload{Type: EventTypeMail, ID: msgID}).Validate(); err != nil {
+		if err := (NotificationTarget{EventType: EventTypeMail, ResourceID: msgID}).Validate(); err != nil {
 			return 0, err
 		}
 		seen[msgID] = struct{}{}
@@ -537,9 +556,9 @@ func (s *Service) NotifyNewMail(ctx context.Context, workspaceID string, message
 	}
 	total := 0
 	for _, msgID := range unique {
-		n, err := s.enqueueForSubscriptions(ctx, workspaceID, subs, Payload{
-			Type: EventTypeMail,
-			ID:   msgID,
+		n, err := s.enqueueTargetForSubscriptions(ctx, workspaceID, subs, NotificationTarget{
+			EventType:  EventTypeMail,
+			ResourceID: msgID,
 		}, "mail:"+msgID)
 		total += n
 		if err != nil {
@@ -558,22 +577,73 @@ func (s *Service) NotifyMailFollowUp(ctx context.Context, workspaceID, followUpI
 	if !s.Enabled() || s.jobs == nil {
 		return 0, nil
 	}
-	payload := Payload{
-		Type: EventTypeMailFollowUp,
-		ID:   followUpID,
+	target := NotificationTarget{
+		EventType:  EventTypeMailFollowUp,
+		ResourceID: followUpID,
 	}
-	if err := payload.Validate(); err != nil {
+	if err := target.Validate(); err != nil {
 		return 0, err
 	}
 	dedupeKey := "mail_followup:" + followUpID
 	if trimmed := strings.TrimSpace(remindAt); trimmed != "" {
 		dedupeKey += ":" + trimmed
 	}
-	return s.EnqueueNotification(ctx, workspaceID, payload, dedupeKey)
+	return s.EnqueueNotification(ctx, workspaceID, target, dedupeKey)
 }
 
-func (s *Service) enqueueForSubscriptions(
+func (s *Service) enqueueTargetForSubscriptions(
 	ctx context.Context,
+	workspaceID string,
+	subs []sqlcgen.PushSubscription,
+	target NotificationTarget,
+	dedupeKey string,
+) (int, error) {
+	if len(subs) == 0 {
+		return 0, nil
+	}
+	enqueued := 0
+	err := s.store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
+		if !s.Enabled() {
+			return nil
+		}
+		eligible := subs
+		if dedupeKey != "" {
+			eligible = make([]sqlcgen.PushSubscription, 0, len(subs))
+			for _, sub := range subs {
+				jobDedupe := "webpush:" + sub.ID + ":" + dedupeKey
+				_, derr := q.GetActiveJobByDedupeKey(ctx, sqlcgen.GetActiveJobByDedupeKeyParams{
+					Column1:   workspaceID,
+					DedupeKey: sql.NullString{String: jobDedupe, Valid: true},
+				})
+				if derr == nil {
+					continue
+				}
+				if !errors.Is(derr, sql.ErrNoRows) {
+					return fmt.Errorf("webpush: check active deliver dedupe key: %w", derr)
+				}
+				eligible = append(eligible, sub)
+			}
+			if len(eligible) == 0 {
+				return nil
+			}
+		}
+		ref, err := AllocateNotificationRefTx(ctx, q, s.clock.Now(), workspaceID, eligible[0].UserID, target)
+		if err != nil {
+			return err
+		}
+		var eerr error
+		enqueued, eerr = s.enqueuePayloadForSubscriptionsTx(ctx, q, workspaceID, eligible, ref.Payload(), dedupeKey)
+		return eerr
+	})
+	if err != nil {
+		return 0, err
+	}
+	return enqueued, nil
+}
+
+func (s *Service) enqueuePayloadForSubscriptionsTx(
+	ctx context.Context,
+	q *sqlcgen.Queries,
 	workspaceID string,
 	subs []sqlcgen.PushSubscription,
 	payload Payload,
@@ -592,7 +662,7 @@ func (s *Service) enqueueForSubscriptions(
 		if dedupeKey != "" {
 			jobDedupe = "webpush:" + sub.ID + ":" + dedupeKey
 		}
-		if _, err := s.jobs.Enqueue(ctx, jobs.EnqueueInput{
+		if _, err := s.jobs.EnqueueTx(ctx, q, jobs.EnqueueInput{
 			WorkspaceID: workspaceID,
 			Pool:        jobs.PoolIO,
 			Kind:        JobKindDeliverPush,

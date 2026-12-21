@@ -34,6 +34,7 @@ import (
 	"github.com/tumbleweedlabs/outpost/internal/httpapi"
 	"github.com/tumbleweedlabs/outpost/internal/id"
 	"github.com/tumbleweedlabs/outpost/internal/outbound"
+	"github.com/tumbleweedlabs/outpost/internal/pushrelay/wire"
 	"github.com/tumbleweedlabs/outpost/internal/sse"
 	"github.com/tumbleweedlabs/outpost/internal/testutil"
 	"github.com/tumbleweedlabs/outpost/internal/webpush"
@@ -552,9 +553,9 @@ func TestWebPushHTTP(t *testing.T) {
 	_, _, _ = createTestPushSubscriptionHTTP(t, f.ti, f.bobCookie, "https://fcm.googleapis.com/fcm/send/bob-sub", "Bob Chrome")
 
 	sseStream := openMailSSE(t, f, f.aliceCookie)
-	enqueued, err := f.ti.Instance.WebPush().EnqueueNotification(context.Background(), f.alice.WorkspaceID, webpush.Payload{
-		Type: webpush.EventTypeCalendarReminder,
-		ID:   ev.ID,
+	enqueued, err := f.ti.Instance.WebPush().EnqueueNotification(context.Background(), f.alice.WorkspaceID, webpush.NotificationTarget{
+		EventType:  webpush.EventTypeCalendarReminder,
+		ResourceID: ev.ID,
 	}, "evt:"+ev.ID)
 	if err != nil || enqueued != 4 {
 		t.Fatalf("EnqueueNotification: enqueued=%d err=%v, want 4", enqueued, err)
@@ -601,16 +602,30 @@ func TestWebPushHTTP(t *testing.T) {
 	}
 	verifyVAPIDHeaderForTest(t, req.Authorization, vapidResp.PublicKey, "https://fcm.googleapis.com")
 	plain := decryptPushCiphertext(t, okPriv, okAuth, req.Body)
-	if strings.Contains(string(plain), "Top Secret") || strings.Contains(string(req.Body), "Top Secret") {
-		t.Fatalf("push payload leaked event content: %q", plain)
+	if strings.Contains(string(plain), "Top Secret") || strings.Contains(string(req.Body), "Top Secret") || strings.Contains(string(plain), ev.ID) {
+		t.Fatalf("push payload leaked event content or item ID: %q", plain)
 	}
 	var gotPayload webpush.Payload
 	if err := json.Unmarshal(plain, &gotPayload); err != nil {
 		t.Fatalf("decode decrypted payload %q: %v", plain, err)
 	}
-	if gotPayload.Type != webpush.EventTypeCalendarReminder || gotPayload.ID != ev.ID {
+	if gotPayload.Type != webpush.EventTypeCalendarReminder ||
+		wire.ValidateReference(gotPayload.Reference) != nil ||
+		wire.ValidateCollapseID(gotPayload.CollapseID) != nil {
 		t.Fatalf("unexpected decrypted payload: %+v", gotPayload)
 	}
+	resp, body = doJSONReq(t, f.ti, http.MethodGet, pushNotificationsPath+"/"+gotPayload.Reference+"?type=calendar_reminder", nil, f.aliceCookie, nil)
+	assertAccountStatus(t, resp, body, http.StatusOK, "")
+	refDetail := decodeIsolation[httpapi.PushNotificationDetail](t, body)
+	if refDetail.ID != ev.ID ||
+		refDetail.Reference != gotPayload.Reference ||
+		refDetail.CollapseID != gotPayload.CollapseID ||
+		refDetail.TargetKind != "calendar_event" ||
+		refDetail.Title != "Top Secret Acquisition Review" {
+		t.Fatalf("unexpected hydrated reference detail: %+v", refDetail)
+	}
+	resp, body = doJSONReq(t, f.ti, http.MethodGet, pushNotificationsPath+"/"+gotPayload.Reference+"?type=calendar_reminder", nil, f.bobCookie, nil)
+	assertAccountStatus(t, resp, body, http.StatusNotFound, "not_found")
 	verifyVAPIDHeaderForTest(t, retryReqs[2].Authorization, vapidResp.PublicKey, "https://updates.push.services.mozilla.com")
 	if !bytes.Equal(decryptPushCiphertext(t, retryPriv, retryAuth, retryReqs[2].Body), plain) {
 		t.Fatal("retry decrypted payload mismatch")
@@ -673,9 +688,9 @@ func TestWebPushHTTP(t *testing.T) {
 	assertAccountStatus(t, resp, body, http.StatusForbidden, "web_push_disabled")
 
 	beforeOffCount := fakePush.count()
-	n, err := f.ti.Instance.WebPush().EnqueueNotification(context.Background(), f.alice.WorkspaceID, webpush.Payload{
-		Type: webpush.EventTypeMail,
-		ID:   msgID,
+	n, err := f.ti.Instance.WebPush().EnqueueNotification(context.Background(), f.alice.WorkspaceID, webpush.NotificationTarget{
+		EventType:  webpush.EventTypeMail,
+		ResourceID: msgID,
 	}, "off-test")
 	if err != nil || n != 0 || fakePush.count() != beforeOffCount {
 		t.Fatalf("expected no push activity while off: n=%d count=%d want=%d err=%v", n, fakePush.count(), beforeOffCount, err)
