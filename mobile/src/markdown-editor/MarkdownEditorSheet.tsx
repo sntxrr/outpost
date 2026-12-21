@@ -649,15 +649,23 @@ export const MarkdownEditorSheet = forwardRef<
     readonly tone: 'neutral' | 'error';
   } | null>(null);
 
-  const reportAttachError = useCallback((message: string) => {
-    const text = message.trim() || 'Could not attach the file.';
-    setLinkNotice({ message: text, tone: 'error' });
-    showToast({
-      id: 'markdown-attach-error',
-      tone: 'error',
-      message: text,
-    });
-  }, []);
+  const reportAttachError = useCallback(
+    (message: string) => {
+      const text = message.trim() || 'Could not attach the file.';
+      if (visible && showFormattingBar) {
+        // Rendered inside MarkdownFormattingBar's KeyboardStickyView above the bar
+        // so it stays visible above the keyboard without duplicating a global toast.
+        setLinkNotice({ message: text, tone: 'error' });
+        return;
+      }
+      showToast({
+        id: 'markdown-attach-error',
+        tone: 'error',
+        message: text,
+      });
+    },
+    [showFormattingBar, visible],
+  );
 
   const openRoutedLink = useCallback(
     (uri: string, label: string, kind: ItemLinkKind | undefined, extra?: { status?: 'trashed'; message?: string }) => {
@@ -868,38 +876,16 @@ export const MarkdownEditorSheet = forwardRef<
         return;
       }
 
-      // Case 2: WebView was evicted and already reloaded while Camera/picker/upload ran,
-      // wiping the DOM's tracked AttachmentRange for `token`. Merge cleanly into the
-      // draft and push the updated document into the recovered WebView.
-      if (origin !== null && domReadyCountRef.current > origin.domReadyCount) {
-        pendingAttachmentInsertRef.current = null;
-        const nextDoc = insertAttachmentMarkdownIntoDoc(
-          latestMarkdownRef.current,
-          source,
-          fallbackOffset,
-        );
-        revisionCounterRef.current += 1;
-        const nextPayload: MarkdownDomLoadPayload = {
-          ...latestPayloadRef.current,
-          revision: revisionCounterRef.current,
-          doc: nextDoc,
-          autoFocus: false,
-          mode: modeRef.current,
-          readOnly: lastReadOnlyRef.current,
-        };
-        latestMarkdownRef.current = nextDoc;
-        latestPayloadRef.current = nextPayload;
-        onChangeMarkdownRef.current?.(nextDoc);
-        pushDocumentToDom(nextPayload);
-        if (!lastReadOnlyRef.current) {
-          safeDomCall((target) => target.focusEditor?.());
-        }
-        return;
-      }
-
-      // Case 3: WebView appears live, or may be mid-eviction before firing its recovery
-      // DOM_READY. Send `completeAttachment` and keep a recovery copy until the WebView
-      // confirms `onAttachmentCompleted(token, true)` (or emits an updated doc).
+      // Case 2: WebView is live (including after a reload that finished before upload)
+      // or may be mid-eviction before firing its recovery DOM_READY. Always delegate to
+      // the live WebView via `completeAttachment` so keystrokes typed during upload are
+      // never clobbered by a native `loadDocument`. When the WebView already reloaded
+      // since the attach began (`reloadedSinceAttach`), pass `fallbackOffset` (`>= 0`
+      // or `-1`) so the DOM recovers the wiped range without overriding intentional
+      // trigger cancellations in non-reloaded sessions. Keep a recovery copy until the
+      // DOM acknowledges `onAttachmentCompleted(token, ...)`.
+      const reloadedSinceAttach =
+        origin !== null && domReadyCountRef.current > origin.domReadyCount;
       pendingAttachmentInsertRef.current = {
         docKey: activeDocKey,
         token,
@@ -907,17 +893,19 @@ export const MarkdownEditorSheet = forwardRef<
         fallbackOffset,
         attemptedDom: true,
       };
-      safeDomCall((target) => target.completeAttachment?.(token, source));
+      if (reloadedSinceAttach) {
+        safeDomCall((target) => target.completeAttachment?.(token, source, fallbackOffset ?? -1));
+      } else {
+        safeDomCall((target) => target.completeAttachment?.(token, source));
+      }
     },
-    [clearPendingAttachHandoff, pushDocumentToDom, safeDomCall],
+    [clearPendingAttachHandoff, safeDomCall],
   );
 
-  const handleAttachmentCompleted = useCallback((token: string, applied: boolean) => {
+  const handleAttachmentCompleted = useCallback((token: string, _applied: boolean) => {
     const pending = pendingAttachmentInsertRef.current;
     if (!pending || pending.token !== token) return;
-    if (applied || lastReadOnlyRef.current) {
-      pendingAttachmentInsertRef.current = null;
-    }
+    pendingAttachmentInsertRef.current = null;
   }, []);
 
   const cancelPendingAttachment = useCallback(() => {
@@ -1204,14 +1192,10 @@ export const MarkdownEditorSheet = forwardRef<
         finishAttachment(token, snippets.length > 0 ? snippets.join('\n') : null);
       } catch (err) {
         if (!controller.signal.aborted) {
-          const message = err instanceof Error ? err.message : 'Could not attach from Drive.';
-          setDriveBrowseError(message);
+          setDriveBrowseError(
+            err instanceof Error ? err.message : 'Could not attach from Drive.',
+          );
           setDriveBrowseBusy(false);
-          showToast({
-            id: 'markdown-attach-error',
-            tone: 'error',
-            message,
-          });
         }
       }
     },
@@ -1310,15 +1294,6 @@ export const MarkdownEditorSheet = forwardRef<
       // be saved over the one now open.
       if (changedDocKey && changedDocKey !== latestPayloadRef.current.docKey) return;
       latestMarkdownRef.current = doc;
-      const pending = pendingAttachmentInsertRef.current;
-      if (
-        pending &&
-        pending.attemptedDom &&
-        pending.docKey === latestPayloadRef.current.docKey &&
-        doc.includes(pending.source)
-      ) {
-        pendingAttachmentInsertRef.current = null;
-      }
       if (localRevision > lastLocalRevisionRef.current) {
         lastLocalRevisionRef.current = localRevision;
       }
@@ -1413,15 +1388,12 @@ export const MarkdownEditorSheet = forwardRef<
   );
 
   const flushMarkdown = useCallback((): Promise<string> => {
-    const mergePendingIfMissing = (doc: string): string => {
+    const mergeUnacknowledgedPending = (doc: string): string => {
       const pending = pendingAttachmentInsertRef.current;
       if (!pending || pending.docKey !== latestPayloadRef.current.docKey) {
         return doc;
       }
       pendingAttachmentInsertRef.current = null;
-      if (pending.attemptedDom && doc.includes(pending.source)) {
-        return doc;
-      }
       const nextDoc = insertAttachmentMarkdownIntoDoc(doc, pending.source, pending.fallbackOffset);
       latestMarkdownRef.current = nextDoc;
       latestPayloadRef.current = { ...latestPayloadRef.current, doc: nextDoc };
@@ -1430,7 +1402,7 @@ export const MarkdownEditorSheet = forwardRef<
     };
 
     if (!lifecycle.domReady || !domRef.current?.requestSnapshot) {
-      return Promise.resolve(mergePendingIfMissing(latestMarkdownRef.current));
+      return Promise.resolve(mergeUnacknowledgedPending(latestMarkdownRef.current));
     }
     requestSeqRef.current += 1;
     const requestId = `md_snap_${requestSeqRef.current}`;
@@ -1438,12 +1410,12 @@ export const MarkdownEditorSheet = forwardRef<
       const timeout = setTimeout(() => {
         if (snapshotResolversRef.current.has(requestId)) {
           snapshotResolversRef.current.delete(requestId);
-          resolve(mergePendingIfMissing(latestMarkdownRef.current));
+          resolve(mergeUnacknowledgedPending(latestMarkdownRef.current));
         }
       }, 1500);
       snapshotResolversRef.current.set(requestId, (doc) => {
         clearTimeout(timeout);
-        resolve(mergePendingIfMissing(doc));
+        resolve(mergeUnacknowledgedPending(doc));
       });
       safeDomCall((target) => target.requestSnapshot?.(requestId));
     });

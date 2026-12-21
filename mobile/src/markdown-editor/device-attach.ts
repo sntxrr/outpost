@@ -1,5 +1,6 @@
 import type { OutpostApiClient, components } from '@outpost/api-client';
 import { ImageManipulator, SaveFormat } from 'expo-image-manipulator';
+import * as ImagePicker from 'expo-image-picker';
 
 import {
   defaultCaptureCamera,
@@ -18,6 +19,8 @@ export { insertAttachmentMarkdownIntoDoc, markdownFrontmatterEndOffset };
 export type NotesAttachmentDestination = components['schemas']['NotesAttachmentDestination'];
 
 export const ATTACH_HEIC_JPEG_QUALITY = 0.88;
+export const CAMERA_PERMISSION_DENIED_MESSAGE =
+  'Camera access is turned off. Enable it in Settings to take a photo.';
 
 const HEIC_MIME_RE = /^image\/hei[cf](?:-sequence)?$/iu;
 const HEIC_EXT_RE = /\.hei[cf](?:[?#].*)?$/iu;
@@ -151,8 +154,15 @@ export async function ensureAttachmentUploadFolder(
   return parent;
 }
 
-/** Upload states that end an attach: done, or needing the User in the Transfers sheet. */
-const SETTLED_UPLOAD_STATUSES: ReadonlySet<string> = new Set(['completed', 'failed', 'cancelled', 'needs_retry']);
+/** Upload states that end an attach wait (including Wi-Fi / paused states so attach never hangs). */
+const SETTLED_UPLOAD_STATUSES: ReadonlySet<string> = new Set([
+  'completed',
+  'failed',
+  'cancelled',
+  'needs_retry',
+  'waiting_wifi',
+  'paused',
+]);
 
 /** Uploads one picked file into `parentId` and resolves the new Drive item ID. */
 export type MarkdownAttachUploader = (
@@ -196,6 +206,17 @@ export function createTransferManagerAttachUploader(manager: DriveTransferManage
       check();
     });
     if (settled.status !== 'completed' || !settled.targetItemId) {
+      if (settled.status === 'waiting_wifi') {
+        throw new Error(
+          `“${asset.name}” is waiting for Wi-Fi. Connect to Wi-Fi or allow cellular uploads in Transfers, then attach again.`,
+        );
+      }
+      if (settled.status === 'paused') {
+        throw new Error(`Upload of “${asset.name}” was paused.`);
+      }
+      if (settled.status === 'cancelled') {
+        throw new Error(`Upload of “${asset.name}” was cancelled.`);
+      }
       throw new Error(settled.lastError || `Could not upload “${asset.name}”.`);
     }
     return { id: settled.targetItemId };
@@ -213,6 +234,8 @@ export interface DeviceAttachSourcesOptions {
   /** Server formatting for a Note (`GET /notes/{id}/attachment?item_id=`), when available. */
   readonly attachmentSourceForItem?: (itemId: string, signal: AbortSignal) => Promise<string | null>;
   readonly pickers?: DriveUploadPickers;
+  /** Override for camera permission check (defaults to `ImagePicker.requestCameraPermissionsAsync`). */
+  readonly requestCameraPermission?: () => Promise<{ readonly granted: boolean }>;
   /** Override for HEIC/HEIF -> JPEG conversion (defaults to `expo-image-manipulator`). */
   readonly convertHeicToJpeg?: HeicToJpegConverter;
   /** Override for temporary converted JPEG cleanup (defaults to `expo-file-system`). */
@@ -292,15 +315,29 @@ export function createDeviceAttachSources(options: DeviceAttachSourcesOptions): 
       );
       const syntax = await options.resolveSyntax();
       const snippets: string[] = [];
+      const failureMessages: string[] = [];
       for (const rawAsset of assets) {
-        const { asset, tempUri } = await prepareAsset(rawAsset, convertHeic);
+        let tempUri: string | null = null;
         try {
-          const uploaded = await options.upload(asset, folderId);
-          snippets.push(await markdownFor(uploaded.id, asset.name, syntax));
+          const prepared = await prepareAsset(rawAsset, convertHeic);
+          tempUri = prepared.tempUri;
+          const uploaded = await options.upload(prepared.asset, folderId);
+          snippets.push(await markdownFor(uploaded.id, prepared.asset.name, syntax));
+        } catch (error) {
+          failureMessages.push(error instanceof Error ? error.message : 'Could not attach the file.');
         } finally {
           if (tempUri) {
             await deleteTempFile(tempUri);
           }
+        }
+      }
+      if (failureMessages.length > 0) {
+        if (snippets.length > 0) {
+          options.onError?.(
+            `Attached ${snippets.length} of ${assets.length} files. ${failureMessages[0]!}`,
+          );
+        } else {
+          options.onError?.(failureMessages[0]!);
         }
       }
       return snippets.length > 0 ? snippets.join('\n') : null;
@@ -308,6 +345,19 @@ export function createDeviceAttachSources(options: DeviceAttachSourcesOptions): 
       options.onError?.(error instanceof Error ? error.message : 'Could not attach the file.');
       return null;
     }
+  };
+
+  const pickCamera = async (): Promise<readonly PickedDriveUploadAsset[]> => {
+    const checkPermission =
+      options.requestCameraPermission ??
+      (options.pickers?.captureCamera ? null : () => ImagePicker.requestCameraPermissionsAsync());
+    if (checkPermission) {
+      const permission = await checkPermission();
+      if (!permission.granted) {
+        throw new Error(CAMERA_PERMISSION_DENIED_MESSAGE);
+      }
+    }
+    return (options.pickers?.captureCamera ?? defaultCaptureCamera)();
   };
 
   return [
@@ -319,7 +369,7 @@ export function createDeviceAttachSources(options: DeviceAttachSourcesOptions): 
     {
       id: 'camera',
       label: 'Camera',
-      run: run(options.pickers?.captureCamera ?? defaultCaptureCamera, { convertHeic: true }),
+      run: run(pickCamera, { convertHeic: true }),
     },
     {
       id: 'browse-files',

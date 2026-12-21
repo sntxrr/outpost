@@ -44,6 +44,7 @@ export {
 } from './markdown-parser';
 export {
   ATTACH_HEIC_JPEG_QUALITY,
+  CAMERA_PERMISSION_DENIED_MESSAGE,
   createDeviceAttachSources,
   createTransferManagerAttachUploader,
   heicToJpegFileName,

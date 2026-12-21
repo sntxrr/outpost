@@ -55,7 +55,7 @@ interface MockDomCallLog {
   readonly simulateComposition: { phase: string; text?: string }[];
   readonly hostResponses: { requestId: string; responseJson: string }[];
   readonly revealSourceAt: number[];
-  readonly completeAttachment: { token: string; source: string }[];
+  readonly completeAttachment: { token: string; source: string; fallbackOffset?: number }[];
   readonly insertItemLink: { candidate: unknown; siblings: unknown }[];
 }
 
@@ -206,9 +206,13 @@ jest.mock('./MarkdownEditorDom', () => {
           mockDomHarness.calls.hostResponses.push({ requestId, responseJson });
         }
       },
-      completeAttachment: (token, source) => {
+      completeAttachment: (token, source, fallbackOffset) => {
         if (typeof token === 'string' && typeof source === 'string') {
-          mockDomHarness.calls.completeAttachment.push({ token, source });
+          mockDomHarness.calls.completeAttachment.push({
+            token,
+            source,
+            ...(typeof fallbackOffset === 'number' ? { fallbackOffset } : {}),
+          });
         }
       },
       beginAttachmentAtCursor: () => undefined,
@@ -1731,18 +1735,24 @@ describe('MarkdownEditorSheet (warm DOM host, Styled/Raw toggle, readOnly sync, 
       await act(async () => {
         mockDomHarness.triggerDomReady();
       });
+      const loadCountAfterReload = mockDomHarness.calls.loadDocument.length;
 
-      // User accepts photo -> HEIC converts to JPEG -> uploads -> merges into recovered WebView!
+      // User accepts photo -> HEIC converts to JPEG -> uploads -> delegates to the LIVE
+      // recovered WebView via completeAttachment with fallbackOffset (never clobbering
+      // live typing with a wholesale loadDocument).
       await act(async () => {
         resolveCameraA([{ uri: 'file:///camera/IMG_77.HEIC', name: 'IMG_77.HEIC', mimeType: 'image/heic' }]);
       });
 
       await waitFor(() => {
-        expect(onChangeA).toHaveBeenCalledWith(`${initialDocA}![](attachments/IMG_77.jpg)`);
+        expect(mockDomHarness.calls.completeAttachment).toContainEqual({
+          token: 'att_cam_a',
+          source: '![](attachments/IMG_77.jpg)',
+          fallbackOffset: initialDocA.length,
+        });
       });
+      expect(mockDomHarness.calls.loadDocument).toHaveLength(loadCountAfterReload);
       expect(deleteTempFile).toHaveBeenCalledWith('file:///camera/IMG_77.HEIC.tmp.jpg');
-      const lastLoadedA = JSON.parse(mockDomHarness.calls.loadDocument.at(-1)!) as { doc: string };
-      expect(lastLoadedA.doc).toBe(`${initialDocA}![](attachments/IMG_77.jpg)`);
       await viewA.unmount();
 
       // --- Case B: Upload finishes WHILE WebView is evicted (before second DOM_READY) ---
@@ -1809,7 +1819,7 @@ describe('MarkdownEditorSheet (warm DOM host, Styled/Raw toggle, readOnly sync, 
       expect(reloadedAgainB.doc).toBe('Morning log\n![](attachments/IMG_88.jpg)');
       await viewB.unmount();
 
-      // --- Case C: Live WebView acks onAttachmentCompleted -> subsequent reload does NOT duplicate ---
+      // --- Case C: Token-based ack avoids substring false positives when note already links the same file ---
       mockDomHarness.calls.loadDocument.length = 0;
       mockDomHarness.calls.completeAttachment.length = 0;
       const viewC = await render(
@@ -1818,7 +1828,7 @@ describe('MarkdownEditorSheet (warm DOM host, Styled/Raw toggle, readOnly sync, 
             visible
             warmImmediately
             docKey="nte_cam_c"
-            initialMarkdown="Live note"
+            initialMarkdown={'Existing ![](attachments/IMG_99.jpg)'}
             surface="note"
             apiClient={apiClient}
             isOffline={false}
@@ -1849,15 +1859,19 @@ describe('MarkdownEditorSheet (warm DOM host, Styled/Raw toggle, readOnly sync, 
           source: '![](attachments/IMG_99.jpg)',
         }),
       );
+      // Non-reloaded live attach does NOT pass fallbackOffset (honors core intentional false).
+      expect(mockDomHarness.calls.completeAttachment.at(-1)?.fallbackOffset).toBeUndefined();
+      // A doc change that merely already contains the same link does NOT falsely clear pending
+      // without `onAttachmentCompleted`; once `onAttachmentCompleted` acks, reload won't duplicate.
       await act(async () => {
-        mockDomHarness.triggerDocChange('Live note\n![](attachments/IMG_99.jpg)', 1);
+        mockDomHarness.triggerDocChange('Existing ![](attachments/IMG_99.jpg)\n![](attachments/IMG_99.jpg)', 1);
         mockDomHarness.triggerAttachmentCompleted('att_cam_c', true);
       });
       await act(async () => {
         mockDomHarness.triggerDomReady();
       });
       const recoveredC = JSON.parse(mockDomHarness.calls.loadDocument.at(-1)!) as { doc: string };
-      expect(recoveredC.doc).toBe('Live note\n![](attachments/IMG_99.jpg)');
+      expect(recoveredC.doc).toBe('Existing ![](attachments/IMG_99.jpg)\n![](attachments/IMG_99.jpg)');
       await viewC.unmount();
     } finally {
       Object.defineProperty(Platform, 'OS', { value: originalOs, configurable: true });
@@ -1942,7 +1956,67 @@ describe('MarkdownEditorSheet (warm DOM host, Styled/Raw toggle, readOnly sync, 
       });
       await fireEvent.press(screen.getByTestId('md-attach-menu-source:browse-files'));
 
-      // 1. Global error toast fires via showToast({ tone: 'error', ... }).
+      // 1. With formatting bar visible: error renders cleanly inside KeyboardStickyView
+      // directly ABOVE the formatting bar (never obscured behind it, and without a duplicate toast).
+      const stickyView = screen.getByTestId('markdown-formatting-sticky-view');
+      const notice = await within(stickyView).findByTestId('md-link-notice');
+      expect(notice.props.accessibilityRole).toBe('alert');
+      expect(within(notice).getByText('Storage quota exceeded.')).toBeTruthy();
+      expect(getToastSnapshot()).toHaveLength(0);
+
+      // Dismissing the inline notice clears it cleanly.
+      await fireEvent.press(notice);
+      expect(screen.queryByTestId('md-link-notice')).toBeNull();
+
+      // 2. Browse Drive failure surfaces inline inside DriveFilePickerSheet without a duplicate toast.
+      await act(async () => {
+        requestAttach('att_err_drive', '');
+      });
+      await fireEvent.press(screen.getByTestId('md-attach-menu-browse-drive'));
+      await fireEvent.press(await screen.findByTestId('md-drive-file-picker-item-itm_pdf'));
+      await fireEvent.press(screen.getByTestId('md-drive-file-picker-confirm'));
+
+      const pickerError = await screen.findByTestId('md-drive-file-picker-error');
+      expect(pickerError.props.children).toBe('Drive file is no longer accessible.');
+      expect(getToastSnapshot()).toHaveLength(0);
+
+      // 3. When the formatting bar is hidden, upload errors fall back to global showToast({ tone: 'error' }).
+      await view.rerender(
+        <QueryClientProvider client={queryClient}>
+          <TestProviders>
+            <MarkdownEditorSheet
+              visible
+              warmImmediately
+              showFormattingBar={false}
+              docKey="nte_err_toast"
+              initialMarkdown="Draft"
+              surface="note"
+              apiClient={apiClient}
+              isOffline={false}
+              notePath="Notes/Draft.md"
+              attachmentSyntax="markdown"
+              attachTarget={{ parentId: 'fld_notes', noteFolderId: 'fld_notes' }}
+              attachDestination={{ location: 'note_folder' }}
+              deviceAttach={{
+                pickers: {
+                  pickDocuments: async () => [
+                    { uri: 'file:///docs/huge.pdf', name: 'huge.pdf', mimeType: 'application/pdf' },
+                  ],
+                },
+                upload: async () => {
+                  throw new Error('Storage quota exceeded.');
+                },
+              }}
+            />
+          </TestProviders>
+        </QueryClientProvider>,
+      );
+
+      const requestAttachToast = mockDomHarness.lastProps?.onRequestAttach as (token: string, query: string) => void;
+      await act(async () => {
+        requestAttachToast('att_err_toast', '');
+      });
+      await fireEvent.press(screen.getByTestId('md-attach-menu-source:browse-files'));
       await waitFor(() => {
         expect(getToastSnapshot()).toContainEqual(
           expect.objectContaining({
@@ -1952,36 +2026,6 @@ describe('MarkdownEditorSheet (warm DOM host, Styled/Raw toggle, readOnly sync, 
           }),
         );
       });
-
-      // 2. Inline error notice mounts inside the KeyboardStickyView ABOVE the formatting bar
-      // (so it is never obscured behind the position: 'absolute' bottom formatting bar).
-      const stickyView = screen.getByTestId('markdown-formatting-sticky-view');
-      const notice = within(stickyView).getByTestId('md-link-notice');
-      expect(notice.props.accessibilityRole).toBe('alert');
-      expect(within(notice).getByText('Storage quota exceeded.')).toBeTruthy();
-
-      // Dismissing the inline notice clears it cleanly.
-      await fireEvent.press(notice);
-      expect(screen.queryByTestId('md-link-notice')).toBeNull();
-
-      // 3. Browse Drive failure surfaces inside DriveFilePickerSheet AND as a global error toast.
-      await act(async () => {
-        resetToastStore();
-        requestAttach('att_err_drive', '');
-      });
-      await fireEvent.press(screen.getByTestId('md-attach-menu-browse-drive'));
-      await fireEvent.press(await screen.findByTestId('md-drive-file-picker-item-itm_pdf'));
-      await fireEvent.press(screen.getByTestId('md-drive-file-picker-confirm'));
-
-      const pickerError = await screen.findByTestId('md-drive-file-picker-error');
-      expect(pickerError.props.children).toBe('Drive file is no longer accessible.');
-      expect(getToastSnapshot()).toContainEqual(
-        expect.objectContaining({
-          id: 'markdown-attach-error',
-          tone: 'error',
-          message: 'Drive file is no longer accessible.',
-        }),
-      );
 
       await view.unmount();
     } finally {

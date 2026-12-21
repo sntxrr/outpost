@@ -7,6 +7,7 @@ import { EditorView, type ViewUpdate } from '@codemirror/view';
 import {
   createEditorPositionController,
   createMarkdownEditorHandle,
+  frontmatterEnd,
   openItemLinkPicker,
   resolveItemLinkInsertMarkdown,
   revealSource,
@@ -28,7 +29,6 @@ import React, { forwardRef, useCallback, useEffect, useRef } from 'react';
 import { buildEditorDomCsp, ensureDomCspMeta } from '../editor-dom/csp';
 import { createDebouncedChangeFlusher } from '../editor-dom/revision-sync';
 import { applyDomThemeTokensToDocument } from '../editor-dom/theme-tokens';
-import { markdownFrontmatterEndOffset } from './attach-insert';
 import {
   MIN_AUTOCOMPLETE_ROW_HEIGHT,
   computeAutocompletePlacement,
@@ -1449,20 +1449,41 @@ const MarkdownEditorDom = forwardRef<MarkdownEditorDomRef, MarkdownEditorDomProp
           requesterRef.current?.deliver(requestId, responseJson);
         },
 
-        completeAttachment: (token: DomBridgeArg, source: DomBridgeArg) => {
+        completeAttachment: (token: DomBridgeArg, source: DomBridgeArg, fallbackOffset?: DomBridgeArg) => {
           const view = viewRef.current;
           const scope = scopeRef.current;
           if (!view || !scope || typeof token !== 'string') return;
           if (typeof source === 'string' && source.length > 0) {
+            const hasTrackedRange = scope.attachmentRanges.has(token);
             let applied = scope.attachmentRanges.complete(view, token, source);
-            if (!applied && !view.state.readOnly) {
-              // Tracked range was lost (e.g. WebView reloaded after Camera return):
-              // insert cleanly at the current caret (outside frontmatter) or document end.
+            // Fall back ONLY when the tracked range is missing because the WebView
+            // reloaded while Camera/picker/upload ran (native passes `fallbackOffset`).
+            // Never override an intentional `false` return from `insertAttachment`
+            // when the user edited/deleted the trigger range in a live session.
+            const allowReloadFallback =
+              !hasTrackedRange &&
+              typeof fallbackOffset === 'number' &&
+              Number.isFinite(fallbackOffset);
+            if (!applied && allowReloadFallback && !view.state.readOnly) {
               const docText = view.state.doc.toString();
               const docLen = docText.length;
-              const fmEnd = markdownFrontmatterEndOffset(docText);
-              const head = Math.max(0, Math.min(docLen, view.state.selection.main.head));
-              const pos = head >= fmEnd ? head : docLen;
+              const fmEnd = Math.min(docLen, frontmatterEnd(view.state));
+              const closesFrontmatterAtEof =
+                fmEnd > 0 && fmEnd === docLen && !docText.endsWith('\n');
+              const liveHead = Math.max(0, Math.min(docLen, view.state.selection.main.head));
+              let pos: number;
+              if (
+                !closesFrontmatterAtEof &&
+                Number.isInteger(fallbackOffset) &&
+                fallbackOffset >= fmEnd &&
+                fallbackOffset <= docLen
+              ) {
+                pos = fallbackOffset;
+              } else if (!closesFrontmatterAtEof && liveHead >= fmEnd) {
+                pos = liveHead;
+              } else {
+                pos = docLen;
+              }
               const needsBreak = pos === docLen && docLen > 0 && !docText.endsWith('\n');
               const insert = needsBreak ? `\n${source}` : source;
               view.dispatch({

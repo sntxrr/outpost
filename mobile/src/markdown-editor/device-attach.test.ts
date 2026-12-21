@@ -7,12 +7,14 @@ import type { UploadJob } from '@/storage';
 
 import {
   ATTACH_HEIC_JPEG_QUALITY,
+  CAMERA_PERMISSION_DENIED_MESSAGE,
   createDeviceAttachSources,
   createTransferManagerAttachUploader,
   defaultConvertHeicToJpeg,
   heicToJpegFileName,
   insertAttachmentMarkdownIntoDoc,
   isHeicUploadAsset,
+  markdownFrontmatterEndOffset,
   resolveAttachmentUploadPlan,
 } from './device-attach';
 
@@ -119,6 +121,24 @@ describe('createTransferManagerAttachUploader', () => {
     settle(makeJob({ status: 'needs_retry', lastError: 'Connection lost.' }));
     await expect(pending).rejects.toThrow('Connection lost.');
   });
+
+  it('settles immediately with a clear error when a large upload enters waiting_wifi or paused instead of hanging', async () => {
+    const wifi = fakeManager(makeJob({ status: 'waiting_wifi', filename: 'movie.mov' }));
+    await expect(
+      createTransferManagerAttachUploader(wifi.manager)({ uri: 'file:///movie.mov', name: 'movie.mov' }, null),
+    ).rejects.toThrow(/waiting for Wi-Fi/);
+    expect(wifi.listenerCount()).toBe(0);
+
+    const paused = fakeManager(makeJob({ status: 'uploading', filename: 'clip.mov' }));
+    const pendingPaused = createTransferManagerAttachUploader(paused.manager)(
+      { uri: 'file:///clip.mov', name: 'clip.mov' },
+      null,
+    );
+    await waitForListener(paused.listenerCount);
+    paused.settle(makeJob({ status: 'paused', filename: 'clip.mov' }));
+    await expect(pendingPaused).rejects.toThrow(/paused/);
+    expect(paused.listenerCount()).toBe(0);
+  });
 });
 
 /** Resolves once the uploader has subscribed (it awaits `enqueueUpload` first). */
@@ -153,9 +173,29 @@ describe('insertAttachmentMarkdownIntoDoc (WebView recovery insertion helper)', 
     expect(insertAttachmentMarkdownIntoDoc('Hello world', '![[photo.jpg]]', 6)).toBe('Hello ![[photo.jpg]]world');
   });
 
-  it('never inserts inside YAML frontmatter and appends cleanly to body or empty docs', () => {
+  it('never inserts inside YAML frontmatter (matching core BOM, ..., trailing spaces, empty & CRLF rules) and appends cleanly', () => {
     const withFm = '---\ntags: [work]\n---\nBody line';
     expect(insertAttachmentMarkdownIntoDoc(withFm, '![[photo.jpg]]', 4)).toBe(`${withFm}\n![[photo.jpg]]`);
+
+    // BOM + trailing spaces + `...` closer
+    const withBomDots = '\uFEFF---  \ntags: [work]\n...  \nBody';
+    const bomEnd = markdownFrontmatterEndOffset(withBomDots);
+    expect(withBomDots.slice(bomEnd)).toBe('Body');
+    expect(insertAttachmentMarkdownIntoDoc(withBomDots, '![[photo.jpg]]', 6)).toBe(
+      `${withBomDots}\n![[photo.jpg]]`,
+    );
+
+    // Empty frontmatter at EOF without trailing newline: never corrupt closing `---`
+    const emptyFmEof = '---\n---';
+    expect(markdownFrontmatterEndOffset(emptyFmEof)).toBe(emptyFmEof.length);
+    expect(insertAttachmentMarkdownIntoDoc(emptyFmEof, '![[photo.jpg]]', emptyFmEof.length)).toBe(
+      '---\n---\n![[photo.jpg]]',
+    );
+
+    // CRLF frontmatter
+    const crlfFm = '---\r\ntags: [a]\r\n---\r\nBody';
+    expect(crlfFm.slice(markdownFrontmatterEndOffset(crlfFm))).toBe('Body');
+
     expect(insertAttachmentMarkdownIntoDoc('Body line\n', '![[photo.jpg]]', null)).toBe('Body line\n![[photo.jpg]]');
     expect(insertAttachmentMarkdownIntoDoc('Body line', '![[photo.jpg]]', null)).toBe('Body line\n![[photo.jpg]]');
     expect(insertAttachmentMarkdownIntoDoc('', '![[photo.jpg]]', null)).toBe('![[photo.jpg]]');
@@ -343,6 +383,65 @@ describe('createDeviceAttachSources (HEIC -> JPEG conversion, cleanup & error ha
 
     expect(await sources.find((s) => s.id === 'camera')!.run({ query: '' })).toBeNull();
     expect(onError).toHaveBeenLastCalledWith('Could not decode HEIC image.');
+  });
+
+  it('preserves already-uploaded snippets in multi-select when a later asset fails and reports partial error', async () => {
+    const apiClient = createFakeDriveClient({
+      itm_ok: { name: 'first.jpg', path: 'Notes/attachments/first.jpg' },
+    });
+    const deleteTempFile = jest.fn(async () => undefined);
+    const onError = jest.fn();
+    const upload = jest.fn(async (asset: PickedDriveUploadAsset) => {
+      if (asset.name === 'first.jpg') return { id: 'itm_ok' };
+      throw new Error('Second upload failed.');
+    });
+
+    const sources = createDeviceAttachSources({
+      apiClient,
+      upload,
+      target: { parentId: 'fld_notes', noteFolderId: 'fld_notes' },
+      destination: { location: 'note_folder' },
+      notePath: 'Notes/Trip.md',
+      resolveSyntax: async () => 'markdown',
+      pickers: {
+        pickLibrary: async () => [
+          { uri: 'file:///lib/first.HEIC', name: 'first.HEIC', mimeType: 'image/heic' },
+          { uri: 'file:///lib/second.HEIC', name: 'second.HEIC', mimeType: 'image/heic' },
+        ],
+      },
+      convertHeicToJpeg: async (uri) => ({ uri: `${uri}.tmp.jpg` }),
+      deleteTempFile,
+      onError,
+    });
+
+    const markdown = await sources.find((s) => s.id === 'photo-library')!.run({ query: '' });
+    expect(markdown).toBe('![](attachments/first.jpg)');
+    expect(onError).toHaveBeenCalledWith('Attached 1 of 2 files. Second upload failed.');
+    expect(deleteTempFile).toHaveBeenCalledWith('file:///lib/first.HEIC.tmp.jpg');
+    expect(deleteTempFile).toHaveBeenCalledWith('file:///lib/second.HEIC.tmp.jpg');
+  });
+
+  it('surfaces a clear error when Camera permission is denied instead of silently cancelling', async () => {
+    const apiClient = createFakeDriveClient({});
+    const captureCamera = jest.fn(async () => []);
+    const onError = jest.fn();
+
+    const sources = createDeviceAttachSources({
+      apiClient,
+      upload: jest.fn(),
+      target: { parentId: 'fld_notes', noteFolderId: 'fld_notes' },
+      destination: { location: 'note_folder' },
+      notePath: 'Notes/Plan.md',
+      resolveSyntax: async () => 'markdown',
+      pickers: { captureCamera },
+      requestCameraPermission: async () => ({ granted: false }),
+      onError,
+    });
+
+    const result = await sources.find((s) => s.id === 'camera')!.run({ query: '' });
+    expect(result).toBeNull();
+    expect(captureCamera).not.toHaveBeenCalled();
+    expect(onError).toHaveBeenCalledWith(CAMERA_PERMISSION_DENIED_MESSAGE);
   });
 
   it('defaultConvertHeicToJpeg uses expo-image-manipulator JPEG save and releases native handles even on error', async () => {
