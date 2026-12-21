@@ -1,0 +1,182 @@
+import {
+  decodeUtf8Prefix,
+  DrivePreviewNeedsConnectionError,
+  driveFileCacheLocation,
+  ensureLocalDriveFile,
+  loadDriveImage,
+  loadDriveText,
+  parseDelimitedRows,
+  parseRetryAfterMs,
+  resolveDriveMediaSource,
+} from './drive-file-source';
+import { createFakeEnv, driveFile, fakeResponse, offlineFile } from './preview-test-utils';
+
+jest.mock('expo-file-system', () => ({ File: jest.fn() }));
+
+const photo = driveFile('itm_photo', 'Beach.jpg', { size_bytes: 4_000_000 });
+
+describe('Drive preview file source', () => {
+  it('serves an Available Offline copy without touching the network', async () => {
+    const disk = new Map([['file:///durable/available-offline/photos/Beach.jpg', new Uint8Array([9])]]);
+    const { env, fetchImpl, downloadToCache } = createFakeEnv({
+      disk,
+      offlineFiles: [offlineFile('itm_photo', 'photos/Beach.jpg')],
+    });
+
+    await expect(loadDriveImage(env, photo, { variant: 'preview', isOffline: false })).resolves.toEqual({
+      status: 'ready',
+      uri: 'file:///durable/available-offline/photos/Beach.jpg',
+      source: 'offline',
+    });
+    await expect(ensureLocalDriveFile(env, photo, { isOffline: true })).resolves.toEqual({
+      uri: 'file:///durable/available-offline/photos/Beach.jpg',
+      source: 'offline',
+    });
+    expect(fetchImpl).not.toHaveBeenCalled();
+    expect(downloadToCache).not.toHaveBeenCalled();
+  });
+
+  it('skips Available Offline rows whose bytes are not on disk yet', async () => {
+    const { env } = createFakeEnv({ offlineFiles: [offlineFile('itm_photo', 'photos/Beach.jpg', 'downloading')] });
+    await expect(ensureLocalDriveFile(env, photo, { isOffline: true })).rejects.toBeInstanceOf(
+      DrivePreviewNeedsConnectionError,
+    );
+  });
+
+  it('reports a pending display preview from 202 + Retry-After, then stores it once ready', async () => {
+    const fetchImpl = jest
+      .fn()
+      .mockResolvedValueOnce(fakeResponse({ status: 202, headers: { 'Retry-After': '3' } }))
+      .mockResolvedValueOnce(
+        fakeResponse({ status: 200, headers: { ETag: '"p1"', 'Content-Type': 'image/jpeg' }, body: new Uint8Array([7, 7]) }),
+      );
+    const { env, cache, disk } = createFakeEnv({ fetchImpl });
+
+    await expect(loadDriveImage(env, photo, { variant: 'preview', isOffline: false })).resolves.toEqual({
+      status: 'pending',
+      retryAfterMs: 3000,
+    });
+    const ready = await loadDriveImage(env, photo, { variant: 'preview', isOffline: false });
+    expect(ready).toMatchObject({ status: 'ready', source: 'download' });
+    expect(fetchImpl).toHaveBeenLastCalledWith(
+      'https://outpost.example.test/api/v1/drive/items/itm_photo/preview',
+      expect.objectContaining({ headers: expect.objectContaining({ Authorization: 'Bearer token-123' }) }),
+    );
+    expect(cache.put).toHaveBeenCalledWith(expect.objectContaining({ cacheKey: 'drive-preview:preview:itm_photo', contentEtag: '"p1"' }));
+    expect(disk.get((ready as { uri: string }).uri)).toEqual(new Uint8Array([7, 7]));
+  });
+
+  it('revalidates a cached display preview with If-None-Match and reuses it on 304', async () => {
+    const fetchImpl = jest.fn().mockResolvedValue(fakeResponse({ status: 304 }));
+    const { env, cache } = createFakeEnv({ fetchImpl });
+    const seeded = cache.seed('drive-preview:preview:itm_photo', 'previews/p.jpg', new Uint8Array([1]), '"p1"');
+
+    await expect(loadDriveImage(env, photo, { variant: 'preview', isOffline: false })).resolves.toEqual({
+      status: 'ready',
+      uri: seeded.absolutePath,
+      source: 'cache',
+    });
+    expect(fetchImpl.mock.calls[0][1].headers['If-None-Match']).toBe('"p1"');
+  });
+
+  it('falls back to the original when the server has no display preview (415)', async () => {
+    const fetchImpl = jest.fn().mockResolvedValue(fakeResponse({ status: 415 }));
+    const { env, downloadToCache } = createFakeEnv({ fetchImpl });
+
+    const result = await loadDriveImage(env, photo, { variant: 'preview', isOffline: false, etag: '"c1"' });
+    expect(result).toMatchObject({ status: 'ready', source: 'download' });
+    expect(downloadToCache).toHaveBeenCalledWith(
+      expect.objectContaining({
+        url: 'https://outpost.example.test/api/v1/drive/items/itm_photo/content',
+        expectedContentEtag: '"c1"',
+        streamToDisk: true,
+        ...driveFileCacheLocation(photo),
+      }),
+    );
+  });
+
+  it('offline: uses whatever image is cached and says unavailable otherwise', async () => {
+    const fetchImpl = jest.fn();
+    const { env, cache } = createFakeEnv({ fetchImpl });
+    await expect(loadDriveImage(env, photo, { variant: 'thumbnail', isOffline: true })).resolves.toEqual({ status: 'unavailable' });
+
+    const seeded = cache.seed('drive-preview:thumbnail:itm_photo', 'previews/t.jpg', new Uint8Array([1]));
+    await expect(loadDriveImage(env, photo, { variant: 'thumbnail', isOffline: true })).resolves.toMatchObject({
+      status: 'ready',
+      uri: seeded.absolutePath,
+    });
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it('keeps the real file name in the cache path so Quick Look and Share see it', () => {
+    expect(driveFileCacheLocation(driveFile('itm/1', 'Q4: plan.docx'))).toEqual({
+      subDir: 'drive-files/itm_1',
+      filename: 'Q4_ plan.docx',
+    });
+  });
+
+  it('parses Retry-After seconds and dates, clamped to 1–30 s', () => {
+    expect(parseRetryAfterMs('0')).toBe(1000);
+    expect(parseRetryAfterMs('5')).toBe(5000);
+    expect(parseRetryAfterMs('600')).toBe(30_000);
+    expect(parseRetryAfterMs(new Date(10_000).toUTCString(), 4_000)).toBe(6000);
+    expect(parseRetryAfterMs(null)).toBe(2000);
+  });
+
+  it('requests only the bounded prefix of a truncated text file with Range', async () => {
+    const fetchImpl = jest.fn().mockResolvedValue(fakeResponse({ status: 206, body: 'hello wor' }));
+    const { env } = createFakeEnv({ fetchImpl });
+    const log = driveFile('itm_log', 'server.log', { size_bytes: 50_000_000 });
+
+    const result = await loadDriveText(env, log, { isOffline: false, truncated: true, maxPreviewBytes: 9 });
+    expect(result).toEqual({ text: 'hello wor', truncated: true, shownBytes: 9 });
+    expect(fetchImpl.mock.calls[0][1].headers.Range).toBe('bytes=0-8');
+  });
+
+  it('reads offline text from the device and flags a long file as truncated', async () => {
+    const disk = new Map([['file:///durable/available-offline/a.txt', new TextEncoder().encode('abcdef')]]);
+    const { env, fetchImpl } = createFakeEnv({ disk, offlineFiles: [offlineFile('itm_txt', 'a.txt')] });
+    const result = await loadDriveText(env, driveFile('itm_txt', 'a.txt'), { isOffline: true, maxPreviewBytes: 4 });
+    expect(result).toEqual({ text: 'abcd', truncated: true, shownBytes: 4 });
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it('never shows half of a multi-byte character at the cut', () => {
+    const bytes = new TextEncoder().encode('añb€');
+    expect(decodeUtf8Prefix(bytes.subarray(0, 2))).toBe('a');
+    expect(decodeUtf8Prefix(bytes.subarray(0, 6))).toBe('añb');
+    expect(decodeUtf8Prefix(bytes)).toBe('añb€');
+  });
+
+  it('streams media from /content with a Bearer header, or plays the local copy', async () => {
+    const { env } = createFakeEnv();
+    const song = driveFile('itm_song', 'Song.mp3');
+    await expect(resolveDriveMediaSource(env, song, { isOffline: false })).resolves.toEqual({
+      uri: 'https://outpost.example.test/api/v1/drive/items/itm_song/content',
+      local: false,
+      headers: expect.objectContaining({ Authorization: 'Bearer token-123' }),
+    });
+    await expect(resolveDriveMediaSource(env, song, { isOffline: true })).rejects.toBeInstanceOf(
+      DrivePreviewNeedsConnectionError,
+    );
+
+    const disk = new Map([['file:///durable/available-offline/Song.mp3', new Uint8Array([1])]]);
+    const offline = createFakeEnv({ disk, offlineFiles: [offlineFile('itm_song', 'Song.mp3')] });
+    await expect(resolveDriveMediaSource(offline.env, song, { isOffline: true })).resolves.toEqual({
+      uri: 'file:///durable/available-offline/Song.mp3',
+      local: true,
+    });
+  });
+
+  it('parses CSV and TSV with quoted fields and a row cap', () => {
+    expect(parseDelimitedRows('name,notes\n"Lin, Maya","said ""hi""\nthen left"\r\nBo,ok\n')).toEqual([
+      ['name', 'notes'],
+      ['Lin, Maya', 'said "hi"\nthen left'],
+      ['Bo', 'ok'],
+    ]);
+    expect(parseDelimitedRows('a\tb\nc\td\ne\tf', 'tab', 2)).toEqual([
+      ['a', 'b'],
+      ['c', 'd'],
+    ]);
+  });
+});

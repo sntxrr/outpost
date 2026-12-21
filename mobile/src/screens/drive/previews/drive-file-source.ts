@@ -1,0 +1,456 @@
+import { File } from 'expo-file-system';
+
+import { MOBILE_PROTOCOL_HEADER, normalizeInstanceUrl } from '@/core/http';
+import { joinStoragePath, type AutomaticFileCache, type AvailableOfflineFile } from '@/storage';
+import { buildScopedCacheKey, downloadScopedCacheFile } from '@/storage/scoped-cache-file';
+
+import type { DriveItem } from '../drive-logic';
+
+/**
+ * Where a Drive preview gets its bytes, in order:
+ * 1. the `Available Offline` copy on this device (no network at all),
+ * 2. the shared `2 GiB` LRU automatic cache (revalidated by ETag when online),
+ * 3. the server (`/thumbnail`, `/preview` or `/content`), stored back into the cache.
+ *
+ * Audio and video are streamed instead (HTTP `Range` with a Bearer header) unless a
+ * local copy exists. No React here, so every rule is unit-tested with fakes.
+ */
+
+export interface DrivePreviewFileOps {
+  exists(uri: string): boolean;
+  /** Reads at most `maxBytes` from the start of a local file. */
+  readPrefix(uri: string, maxBytes: number): Promise<Uint8Array>;
+  /** Local file size in bytes, or `null` when unknown. */
+  size(uri: string): number | null;
+}
+
+export interface DrivePreviewEnv {
+  readonly instanceUrl: string | null;
+  readonly getAccessToken: () => Promise<string | null>;
+  readonly automaticFileCache: AutomaticFileCache | null;
+  readonly automaticCacheDir: string | null;
+  /** `<durableFilesDir>/available-offline`; `localRelPath`s resolve against it. */
+  readonly availableOfflineDir: string | null;
+  readonly offlineFiles: { listFilesForItem(itemId: string): Promise<readonly AvailableOfflineFile[]> } | null;
+  readonly fetchImpl: typeof fetch;
+  readonly fileOps: DrivePreviewFileOps;
+  /** Streams `/content` to disk (defaults to `downloadScopedCacheFile`). Injectable for tests. */
+  readonly downloadToCache?: typeof downloadScopedCacheFile;
+}
+
+export class DrivePreviewNeedsConnectionError extends Error {
+  constructor(message = 'This file isn’t saved on this device. Connect to the internet to open it.') {
+    super(message);
+    this.name = 'DrivePreviewNeedsConnectionError';
+  }
+}
+
+export type DriveFileVariant = 'content' | 'preview' | 'thumbnail';
+
+export function toFileUri(path: string): string {
+  return path.startsWith('/') ? `file://${path}` : path;
+}
+
+export function driveFileUrl(instanceUrl: string, itemId: string, variant: DriveFileVariant): string {
+  const origin = new URL(normalizeInstanceUrl(instanceUrl)).origin;
+  return `${origin}/api/v1/drive/items/${encodeURIComponent(itemId)}/${variant}`;
+}
+
+export async function driveAuthHeaders(env: Pick<DrivePreviewEnv, 'getAccessToken'>): Promise<Record<string, string>> {
+  const headers: Record<string, string> = { [MOBILE_PROTOCOL_HEADER]: '1' };
+  const token = (await env.getAccessToken().catch(() => null))?.trim();
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
+  }
+  return headers;
+}
+
+/** The `Available Offline` copy of a file, when one is fully on disk. */
+export async function resolveAvailableOfflineUri(
+  env: Pick<DrivePreviewEnv, 'availableOfflineDir' | 'offlineFiles' | 'fileOps'>,
+  itemId: string,
+): Promise<string | null> {
+  if (!env.offlineFiles || !env.availableOfflineDir) return null;
+  let files: readonly AvailableOfflineFile[];
+  try {
+    files = await env.offlineFiles.listFilesForItem(itemId);
+  } catch {
+    return null;
+  }
+  // `stale` still has the previous version's bytes on disk: better than nothing offline,
+  // and the background refresh (T22) replaces it.
+  const ranked = [...files]
+    .filter((file) => file.syncStatus === 'synced' || file.syncStatus === 'stale')
+    .sort((a, b) => (a.syncStatus === b.syncStatus ? 0 : a.syncStatus === 'synced' ? -1 : 1));
+  for (const file of ranked) {
+    const uri = toFileUri(joinStoragePath(env.availableOfflineDir, file.localRelPath));
+    if (env.fileOps.exists(uri)) {
+      return uri;
+    }
+  }
+  return null;
+}
+
+function sanitizeFileName(name: string): string {
+  const cleaned = name.replace(/[/\\:*?"<>|\u0000-\u001f]+/gu, '_').trim();
+  return (cleaned || 'file').slice(0, 160);
+}
+
+function sanitizeSegment(value: string): string {
+  return value.replace(/[^A-Za-z0-9_-]+/gu, '_') || 'item';
+}
+
+/**
+ * Cache location for an opened file: one folder per item keeps the real file name, so
+ * Quick Look, `ACTION_VIEW` and the share sheet all see `Report.docx`, not a hash.
+ */
+export function driveFileCacheLocation(item: Pick<DriveItem, 'id' | 'name'>): { subDir: string; filename: string } {
+  return { subDir: `drive-files/${sanitizeSegment(item.id)}`, filename: sanitizeFileName(item.name) };
+}
+
+export interface LocalDriveFile {
+  readonly uri: string;
+  readonly source: 'offline' | 'cache' | 'download';
+}
+
+/**
+ * A local copy of the whole file, for PDF, Office/OS previews, Share/Export and offline
+ * text. `etag` comes from `/metadata`; when online it keeps the cache honest.
+ */
+export async function ensureLocalDriveFile(
+  env: DrivePreviewEnv,
+  item: Pick<DriveItem, 'id' | 'name' | 'size_bytes'>,
+  options: { readonly etag?: string | null; readonly isOffline: boolean; readonly mimeType?: string | null },
+): Promise<LocalDriveFile> {
+  const offlineUri = await resolveAvailableOfflineUri(env, item.id);
+  if (offlineUri) {
+    return { uri: offlineUri, source: 'offline' };
+  }
+  const { subDir, filename } = driveFileCacheLocation(item);
+  if (options.isOffline || !env.instanceUrl) {
+    const cached = env.automaticFileCache
+      ? await env.automaticFileCache.get(buildScopedCacheKey(subDir, filename)).catch(() => null)
+      : null;
+    if (cached) {
+      return { uri: toFileUri(cached.absolutePath), source: 'cache' };
+    }
+    throw new DrivePreviewNeedsConnectionError();
+  }
+  const download = env.downloadToCache ?? downloadScopedCacheFile;
+  const result = await download({
+    automaticCache: env.automaticFileCache,
+    automaticCacheDir: env.automaticCacheDir,
+    subDir,
+    filename,
+    url: driveFileUrl(env.instanceUrl, item.id, 'content'),
+    headers: await driveAuthHeaders(env),
+    expectedContentEtag: options.etag ?? null,
+    streamToDisk: true,
+    fallbackSizeBytes: item.size_bytes,
+    mimeType: options.mimeType ?? null,
+  });
+  return { uri: toFileUri(result.uri), source: result.status === 'downloaded' ? 'download' : 'cache' };
+}
+
+export const DEFAULT_PREVIEW_RETRY_MS = 2_000;
+const MIN_PREVIEW_RETRY_MS = 1_000;
+const MAX_PREVIEW_RETRY_MS = 30_000;
+
+/** `Retry-After` (seconds or an HTTP date) as a polling delay, clamped to 1–30 s. */
+export function parseRetryAfterMs(header: string | null | undefined, nowMs: number = Date.now()): number {
+  const raw = header?.trim();
+  if (!raw) return DEFAULT_PREVIEW_RETRY_MS;
+  let ms: number;
+  if (/^\d+(\.\d+)?$/u.test(raw)) {
+    ms = Number(raw) * 1000;
+  } else {
+    const at = Date.parse(raw);
+    ms = Number.isFinite(at) ? at - nowMs : DEFAULT_PREVIEW_RETRY_MS;
+  }
+  return Math.min(MAX_PREVIEW_RETRY_MS, Math.max(MIN_PREVIEW_RETRY_MS, Math.round(ms)));
+}
+
+export type DriveImageResult =
+  | { readonly status: 'ready'; readonly uri: string; readonly source: 'offline' | 'cache' | 'download' }
+  /** `202`: the server is still making the image. Poll after `retryAfterMs` or on `preview.ready`. */
+  | { readonly status: 'pending'; readonly retryAfterMs: number }
+  /** Offline with nothing saved on this device. */
+  | { readonly status: 'unavailable' }
+  | { readonly status: 'error'; readonly httpStatus: number };
+
+function extensionFor(name: string): string | undefined {
+  const dot = name.lastIndexOf('.');
+  return dot > 0 ? name.slice(dot) : undefined;
+}
+
+export function drivePreviewCacheKey(itemId: string, variant: DriveFileVariant): string {
+  return `drive-preview:${variant}:${itemId}`;
+}
+
+/**
+ * Loads an image for the pager. `content` streams the original through
+ * `ensureLocalDriveFile`; `preview`/`thumbnail` handle `202` + `Retry-After`, and a
+ * `415`/`413` display preview falls back to the original.
+ */
+export async function loadDriveImage(
+  env: DrivePreviewEnv,
+  item: Pick<DriveItem, 'id' | 'name' | 'size_bytes'>,
+  options: { readonly variant: DriveFileVariant; readonly etag?: string | null; readonly isOffline: boolean },
+): Promise<DriveImageResult> {
+  if (options.variant !== 'thumbnail') {
+    const offlineUri = await resolveAvailableOfflineUri(env, item.id);
+    if (offlineUri) return { status: 'ready', uri: offlineUri, source: 'offline' };
+  }
+
+  if (options.variant === 'content') {
+    try {
+      const local = await ensureLocalDriveFile(env, item, { etag: options.etag, isOffline: options.isOffline });
+      return { status: 'ready', uri: local.uri, source: local.source };
+    } catch (error) {
+      if (error instanceof DrivePreviewNeedsConnectionError) return { status: 'unavailable' };
+      throw error;
+    }
+  }
+
+  const cache = env.automaticFileCache;
+  const cacheKey = drivePreviewCacheKey(item.id, options.variant);
+  const existing = cache ? await cache.get(cacheKey, { touch: false }).catch(() => null) : null;
+
+  if (options.isOffline || !env.instanceUrl) {
+    if (existing) return { status: 'ready', uri: toFileUri(existing.absolutePath), source: 'cache' };
+    // The display preview was never fetched, but the original might be cached.
+    if (options.variant === 'preview') {
+      return loadDriveImage(env, item, { ...options, variant: 'content' });
+    }
+    return { status: 'unavailable' };
+  }
+
+  const headers = await driveAuthHeaders(env);
+  if (existing?.contentEtag) {
+    headers['If-None-Match'] = existing.contentEtag;
+  }
+  const response = await env.fetchImpl(driveFileUrl(env.instanceUrl, item.id, options.variant), {
+    method: 'GET',
+    headers,
+  });
+
+  if (response.status === 304 && existing && cache) {
+    const touched = (await cache.get(cacheKey).catch(() => null)) ?? existing;
+    return { status: 'ready', uri: toFileUri(touched.absolutePath), source: 'cache' };
+  }
+  if (response.status === 202) {
+    return { status: 'pending', retryAfterMs: parseRetryAfterMs(response.headers.get('retry-after')) };
+  }
+  if ((response.status === 415 || response.status === 413) && options.variant === 'preview') {
+    return loadDriveImage(env, item, { ...options, variant: 'content' });
+  }
+  if (!response.ok) {
+    if (existing) return { status: 'ready', uri: toFileUri(existing.absolutePath), source: 'cache' };
+    return { status: 'error', httpStatus: response.status };
+  }
+
+  const bytes = new Uint8Array(await response.arrayBuffer());
+  if (!cache) {
+    return { status: 'error', httpStatus: 0 };
+  }
+  const stored = await cache.put({
+    cacheKey,
+    bytes,
+    contentEtag: response.headers.get('etag'),
+    category: 'drive-previews',
+    extension: options.variant === 'thumbnail' ? '.jpg' : extensionFor(item.name),
+    mimeType: response.headers.get('content-type')?.split(';', 1)[0] ?? null,
+  });
+  return { status: 'ready', uri: toFileUri(stored.entry.absolutePath), source: 'download' };
+}
+
+/** Largest text we draw when the server gave no cap (local files, offline). */
+export const DEFAULT_TEXT_PREVIEW_BYTES = 1024 * 1024;
+
+export interface DriveTextResult {
+  readonly text: string;
+  /** `true` when only the start of the file is shown. */
+  readonly truncated: boolean;
+  readonly shownBytes: number;
+}
+
+export function decodeUtf8Prefix(bytes: Uint8Array): string {
+  // Drop a multi-byte character cut in half at the end of a bounded prefix.
+  let end = bytes.length;
+  let back = 0;
+  while (end - back - 1 >= 0 && back < 3 && (bytes[end - back - 1]! & 0xc0) === 0x80) back += 1;
+  const lead = bytes[end - back - 1];
+  if (lead !== undefined && lead >= 0xc0) {
+    const needed = lead >= 0xf0 ? 4 : lead >= 0xe0 ? 3 : 2;
+    if (back + 1 < needed) end = end - back - 1;
+  }
+  return new TextDecoder('utf-8').decode(bytes.subarray(0, end));
+}
+
+/**
+ * Text, code and CSV bytes, honoring the server's `truncated` / `max_preview_bytes`
+ * (only that many bytes are requested, with HTTP `Range`).
+ */
+export async function loadDriveText(
+  env: DrivePreviewEnv,
+  item: Pick<DriveItem, 'id' | 'name' | 'size_bytes'>,
+  options: {
+    readonly isOffline: boolean;
+    readonly etag?: string | null;
+    readonly truncated?: boolean;
+    readonly maxPreviewBytes?: number | null;
+  },
+): Promise<DriveTextResult> {
+  const cap = Math.max(1, options.maxPreviewBytes ?? DEFAULT_TEXT_PREVIEW_BYTES);
+
+  const readLocal = async (uri: string): Promise<DriveTextResult> => {
+    const size = env.fileOps.size(uri) ?? item.size_bytes ?? 0;
+    const bytes = await env.fileOps.readPrefix(uri, cap);
+    return { text: decodeUtf8Prefix(bytes), truncated: size > bytes.length, shownBytes: bytes.length };
+  };
+
+  const offlineUri = await resolveAvailableOfflineUri(env, item.id);
+  if (offlineUri) return readLocal(offlineUri);
+
+  const cache = env.automaticFileCache;
+  const cacheKey = `drive-text:${item.id}`;
+  if (options.isOffline || !env.instanceUrl) {
+    const cached = cache ? await cache.get(cacheKey).catch(() => null) : null;
+    if (cached) return readLocal(toFileUri(cached.absolutePath));
+    throw new DrivePreviewNeedsConnectionError();
+  }
+
+  const truncated = options.truncated === true || (item.size_bytes ?? 0) > cap;
+  const headers = await driveAuthHeaders(env);
+  if (truncated) {
+    headers.Range = `bytes=0-${cap - 1}`;
+  }
+  const url = driveFileUrl(env.instanceUrl, item.id, 'content');
+  if (cache) {
+    const result = await cache.fetchOrRevalidate({
+      cacheKey,
+      url,
+      headers,
+      category: 'drive-text',
+      extension: '.txt',
+      fetchImpl: env.fetchImpl,
+      expectedContentEtag: truncated ? null : options.etag ?? null,
+    });
+    if (!('entry' in result)) {
+      throw new Error(`Couldn’t load this file (HTTP ${result.httpStatus}).`);
+    }
+    const bytes = await env.fileOps.readPrefix(toFileUri(result.entry.absolutePath), cap);
+    return { text: decodeUtf8Prefix(bytes), truncated, shownBytes: bytes.length };
+  }
+  const response = await env.fetchImpl(url, { method: 'GET', headers });
+  if (!response.ok) {
+    throw new Error(`Couldn’t load this file (HTTP ${response.status}).`);
+  }
+  const bytes = new Uint8Array(await response.arrayBuffer()).subarray(0, cap);
+  return { text: decodeUtf8Prefix(bytes), truncated, shownBytes: bytes.length };
+}
+
+export type DriveMediaSource =
+  | { readonly uri: string; readonly local: true }
+  | { readonly uri: string; readonly local: false; readonly headers: Record<string, string> };
+
+/**
+ * Audio/video source: the `Available Offline` copy when present, otherwise `/content`
+ * streamed with HTTP `Range` and a Bearer header (the players send `Range` themselves).
+ */
+export async function resolveDriveMediaSource(
+  env: DrivePreviewEnv,
+  item: Pick<DriveItem, 'id'>,
+  options: { readonly isOffline: boolean },
+): Promise<DriveMediaSource> {
+  const offlineUri = await resolveAvailableOfflineUri(env, item.id);
+  if (offlineUri) return { uri: offlineUri, local: true };
+  if (options.isOffline || !env.instanceUrl) {
+    throw new DrivePreviewNeedsConnectionError();
+  }
+  return {
+    uri: driveFileUrl(env.instanceUrl, item.id, 'content'),
+    local: false,
+    headers: await driveAuthHeaders(env),
+  };
+}
+
+/** One row per line, honoring quoted fields (`"a, b"`, `""` escapes, quoted newlines). */
+export function parseDelimitedRows(
+  text: string,
+  delimiter: 'comma' | 'tab' = 'comma',
+  maxRows: number = Number.POSITIVE_INFINITY,
+): string[][] {
+  const sep = delimiter === 'tab' ? '\t' : ',';
+  const rows: string[][] = [];
+  let row: string[] = [];
+  let field = '';
+  let quoted = false;
+  let i = 0;
+  const pushRow = () => {
+    row.push(field);
+    field = '';
+    if (!(row.length === 1 && row[0] === '')) rows.push(row);
+    row = [];
+  };
+  while (i < text.length && rows.length < maxRows) {
+    const ch = text[i]!;
+    if (quoted) {
+      if (ch === '"') {
+        if (text[i + 1] === '"') {
+          field += '"';
+          i += 2;
+          continue;
+        }
+        quoted = false;
+      } else {
+        field += ch;
+      }
+      i += 1;
+      continue;
+    }
+    if (ch === '"' && field === '') {
+      quoted = true;
+    } else if (ch === sep) {
+      row.push(field);
+      field = '';
+    } else if (ch === '\n' || ch === '\r') {
+      if (ch === '\r' && text[i + 1] === '\n') i += 1;
+      pushRow();
+    } else {
+      field += ch;
+    }
+    i += 1;
+  }
+  if (rows.length < maxRows && (field !== '' || row.length > 0)) pushRow();
+  return rows;
+}
+
+/** Default file operations over `expo-file-system`. */
+export const expoPreviewFileOps: DrivePreviewFileOps = {
+  exists(uri) {
+    try {
+      return new File(uri).exists;
+    } catch {
+      return false;
+    }
+  },
+  size(uri) {
+    try {
+      const size = new File(uri).size;
+      return typeof size === 'number' ? size : null;
+    } catch {
+      return null;
+    }
+  },
+  async readPrefix(uri, maxBytes) {
+    const file = new File(uri);
+    const handle = file.open();
+    try {
+      const size = typeof handle.size === 'number' ? handle.size : maxBytes;
+      return await handle.readBytes(Math.max(0, Math.min(maxBytes, size)));
+    } finally {
+      handle.close();
+    }
+  },
+};
