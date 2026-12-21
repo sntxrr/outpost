@@ -2,6 +2,7 @@ import { useSyncExternalStore } from 'react';
 
 export type RequestedSettingsSectionId =
   | 'appearance'
+  | 'notifications'
   | 'mail'
   | 'calendar'
   | 'tasks'

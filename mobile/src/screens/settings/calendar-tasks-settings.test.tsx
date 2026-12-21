@@ -957,7 +957,7 @@ describe('Settings -> SettingsScreen Calendar & Tasks wiring and Surface parity'
     jest.restoreAllMocks();
   });
 
-  it('wires calendar and tasks into SettingsScreen and settings-section-bus while omitting Notifications', async () => {
+  it('wires calendar, tasks, and notifications into SettingsScreen and settings-section-bus', async () => {
     jest.spyOn(Dimensions, 'get').mockReturnValue({
       width: 1024,
       height: 768,
@@ -982,7 +982,7 @@ describe('Settings -> SettingsScreen Calendar & Tasks wiring and Surface parity'
 
     expect(screen.getByTestId('settings-nav-calendar')).toBeTruthy();
     expect(screen.getByTestId('settings-nav-tasks')).toBeTruthy();
-    expect(screen.queryByTestId('settings-nav-notifications')).toBeNull();
+    expect(screen.getByTestId('settings-nav-notifications')).toBeTruthy();
     expect(screen.getByTestId('calendar-settings-screen')).toBeTruthy();
 
     // Switching via settings-section-bus navigates live to Tasks settings.
