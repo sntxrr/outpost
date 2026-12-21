@@ -807,6 +807,8 @@ export interface NoteOverlayComponentProps {
   readonly onOpenNote: (noteId: string) => void;
   readonly onPressTag?: (tag: string) => void;
   readonly onClose: () => void;
+  /** Registers a guard the host awaits before dismissing (the Note saves first). */
+  readonly onRegisterBeforeClose?: (guard: (() => boolean | Promise<boolean>) | null) => void;
 }
 
 export interface DriveOverlayComponentProps {
@@ -1056,6 +1058,7 @@ function LazyNoteOverlayHost({
           onOpenNote={handleOpenNestedNote}
           onPressTag={handlePressTag}
           onClose={props.onClose}
+          onRegisterBeforeClose={props.onRegisterBeforeClose}
         />
       </Suspense>
     );
@@ -1312,6 +1315,7 @@ function LazyDriveOverlayHost({
           onOpenNote={handleOpenNestedNote}
           onPressTag={handlePressTag}
           onClose={props.onClose}
+          onRegisterBeforeClose={props.onRegisterBeforeClose}
         />
       </Suspense>
     );

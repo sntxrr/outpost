@@ -1134,25 +1134,6 @@ export function buildPhoneSmsUrl(raw: string): string | null {
   return `sms:${cleaned}`;
 }
 
-export function buildMapsAddressUrl(
-  addressText: string,
-  platform: 'ios' | 'android' | 'web' | string,
-): string | null {
-  const singleLine = addressText
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter(Boolean)
-    .join(', ');
-  if (!singleLine) {
-    return null;
-  }
-  const encoded = encodeURIComponent(singleLine);
-  if (platform === 'ios') {
-    return `https://maps.apple.com/?q=${encoded}`;
-  }
-  return `https://maps.google.com/?q=${encoded}`;
-}
-
 export function buildSafeWebUrl(raw: string): string | null {
   const trimmed = raw.trim();
   if (!trimmed) {

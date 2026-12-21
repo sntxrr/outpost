@@ -87,12 +87,21 @@ jest.mock('@/navigation', () => ({
 }));
 
 const mockEditorProps: Record<string, unknown>[] = [];
+const mockHostOptions: Record<string, unknown>[] = [];
 const mockFlushMarkdown = jest.fn(async () => '');
 jest.mock('@/markdown-editor', () => {
   const ReactMock = jest.requireActual('react');
   const { View } = jest.requireActual('react-native');
   return {
-    createMobileMarkdownEditorHost: () => ({}),
+    createMobileMarkdownEditorHost: (options: Record<string, unknown>) => {
+      mockHostOptions.push(options);
+      return {};
+    },
+    // The User's synced Notes attachment settings.
+    useNotesAttachmentPreferences: () => ({
+      attachmentSyntax: 'markdown',
+      attachmentDestination: { location: 'same_folder' },
+    }),
     MarkdownEditorSheet: ReactMock.forwardRef((props: Record<string, unknown>, ref: unknown) => {
       ReactMock.useImperativeHandle(ref, () => ({ flushMarkdown: mockFlushMarkdown, setMode: jest.fn() }));
       mockEditorProps.push(props);
@@ -464,6 +473,7 @@ describe('Drive native previews', () => {
       size_bytes: content.length,
       modified_at: NOW,
       in_note_folder: false,
+      parent_id: 'fld_projects',
       content,
       etag,
     });
@@ -491,6 +501,18 @@ describe('Drive native previews', () => {
       await screen.findByTestId('mock-md-editor');
       const props = mockEditorProps[mockEditorProps.length - 1]!;
       expect(props).toMatchObject({ initialMarkdown: '# Ideas', surface: 'drive', supportsNoteWikilinks: false, readOnly: false });
+      // Attachments follow the synced syntax and link relative to this file's folder, and
+      // device uploads land next to the file.
+      expect(props).toMatchObject({
+        notePath: 'Projects/Ideas.md',
+        attachmentSyntax: 'markdown',
+        attachTarget: { parentId: 'fld_projects', noteFolderId: null },
+        attachDestination: { location: 'same_folder' },
+      });
+      expect(mockHostOptions[mockHostOptions.length - 1]).toMatchObject({
+        notePath: 'Projects/Ideas.md',
+        attachmentSyntax: 'markdown',
+      });
 
       mockFlushMarkdown.mockResolvedValueOnce('# Ideas\n- ship it');
       await fireEvent.press(screen.getByTestId('drive-md-preview-close'));

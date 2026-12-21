@@ -60,7 +60,11 @@ export interface DriveExtensions {
 
 type Listener = () => void;
 
-let registrations: { readonly id: number; readonly extensions: DriveExtensions }[] = [];
+let registrations: {
+  readonly id: number;
+  readonly extensions: DriveExtensions;
+  readonly fallback: boolean;
+}[] = [];
 let snapshot: DriveExtensions = {};
 let nextId = 1;
 const listeners = new Set<Listener>();
@@ -75,7 +79,12 @@ function rebuildSnapshot(): void {
   if (entryBuilders.length > 0) {
     merged.newMenuEntries = (context) => entryBuilders.flatMap((builder) => [...builder(context)]);
   }
-  for (const { extensions } of registrations) {
+  // App-wide fallbacks first, so any screen registration wins whatever order effects ran in.
+  const ordered = [
+    ...registrations.filter((registration) => registration.fallback),
+    ...registrations.filter((registration) => !registration.fallback),
+  ];
+  for (const { extensions } of ordered) {
     if (extensions.TransfersIndicator) merged.TransfersIndicator = extensions.TransfersIndicator;
     if (extensions.confirmAvailableOffline) merged.confirmAvailableOffline = extensions.confirmAvailableOffline;
     if (extensions.onAvailableOfflineMarked) merged.onAvailableOfflineMarked = extensions.onAvailableOfflineMarked;
@@ -87,11 +96,18 @@ function rebuildSnapshot(): void {
   }
 }
 
-/** Adds Drive extensions; later registrations win for single-slot hooks. */
-export function registerDriveExtensions(extensions: DriveExtensions): () => void {
+/**
+ * Adds Drive extensions; later registrations win for single-slot hooks. A `fallback`
+ * registration (app-wide defaults, such as background Available Offline downloads) is
+ * used only for the slots no screen registration fills.
+ */
+export function registerDriveExtensions(
+  extensions: DriveExtensions,
+  options: { readonly fallback?: boolean } = {},
+): () => void {
   const id = nextId;
   nextId += 1;
-  registrations = [...registrations, { id, extensions }];
+  registrations = [...registrations, { id, extensions, fallback: options.fallback === true }];
   rebuildSnapshot();
   return () => {
     registrations = registrations.filter((registration) => registration.id !== id);

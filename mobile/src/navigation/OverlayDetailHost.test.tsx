@@ -1731,6 +1731,92 @@ describe('OverlayDetailHost & DeletedAppLinkChip', () => {
     }
   });
 
+  it('saves a Note overlay before it closes: the lazy Note pane gets the beforeClose guard and Back waits for its flush', async () => {
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: 0 } },
+    });
+    const flushed: string[] = [];
+    let releaseFlush: (() => void) | null = null;
+
+    const SavingNotePane = ({ noteId, onRegisterBeforeClose }: NoteOverlayComponentProps) => {
+      React.useEffect(() => {
+        onRegisterBeforeClose?.(
+          () =>
+            new Promise<boolean>((resolve) => {
+              releaseFlush = () => {
+                flushed.push(noteId);
+                resolve(true);
+              };
+            }),
+        );
+        return () => onRegisterBeforeClose?.(null);
+      }, [noteId, onRegisterBeforeClose]);
+      return <Text testID={`saving-note-pane-${noteId}`}>{noteId}</Text>;
+    };
+
+    const fakeApiClient = {
+      GET: jest.fn(async () => ({ response: { status: 404, ok: false }, error: { status: 404 } })),
+      POST: jest.fn(async (routePath: string, init?: { body?: { kind?: string; target_id?: string } }) => {
+        if (routePath === '/api/v1/notes/resolve-item-link' && init?.body?.target_id === 'nte_save') {
+          return {
+            response: { status: 200, ok: true },
+            data: {
+              status: 'live',
+              kind: 'note',
+              target_id: 'nte_save',
+              title: 'Draft',
+              canonical_uri: 'outpost-item://note/nte_save',
+              in_note_folder: true,
+            },
+          };
+        }
+        return { response: { status: 404, ok: false }, error: { status: 404 } };
+      }),
+    } as unknown as OutpostApiClient;
+
+    const unregister = registerLazyWave3OverlayRenderers({
+      loadNoteOverlayPane: async () => ({ default: SavingNotePane }),
+      loadDriveOverlayPreview: async () => ({ default: () => null }),
+      apiClient: fakeApiClient,
+      getIsOffline: () => false,
+    });
+
+    try {
+      const phoneMetrics = mockViewport(390, 844);
+      await render(
+        <QueryClientProvider client={queryClient}>
+          <SafeAreaProvider initialMetrics={phoneMetrics}>
+            <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+              <OverlayDetailHost />
+            </ThemeProvider>
+          </SafeAreaProvider>
+        </QueryClientProvider>,
+      );
+      await act(async () => {
+        openInAppLink('outpost-item://note/nte_save', { label: 'Draft' });
+      });
+      await waitFor(() => {
+        expect(screen.getByTestId('saving-note-pane-nte_save')).toBeTruthy();
+      });
+
+      // Back asks the Note to save; the overlay stays until the save finishes.
+      await fireEvent.press(screen.getByTestId('overlay-detail-back-button'));
+      await waitFor(() => expect(releaseFlush).not.toBeNull());
+      expect(getOverlayDetailStack()).toHaveLength(1);
+      expect(flushed).toEqual([]);
+
+      await act(async () => {
+        releaseFlush?.();
+      });
+      await waitFor(() => expect(getOverlayDetailStack()).toHaveLength(0));
+      expect(flushed).toEqual(['nte_save']);
+    } finally {
+      await cleanup();
+      unregister();
+      queryClient.clear();
+    }
+  });
+
   it('renders DriveOverlayPreview folder children from SQLite offline (networkMode: always) and renders phone swipe-dismiss handle', async () => {
     const queryClient = new QueryClient({
       defaultOptions: { queries: { retry: false, gcTime: 0 } },

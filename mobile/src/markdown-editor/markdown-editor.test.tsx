@@ -790,6 +790,149 @@ describe('MarkdownEditorSheet (warm DOM host, Styled/Raw toggle, readOnly sync, 
     expect(screen.queryByTestId('md-attach-menu')).toBeNull();
   });
 
+  it('Attach offers Photo library, Camera, Image from Drive, Browse Drive and Browse files; device picks upload to the synced attachment folder and insert synced-syntax links', async () => {
+    const requests: { method: string; path: string; body: unknown }[] = [];
+    const uploadedItems: Record<string, { name: string; path: string }> = {
+      itm_photo: { name: 'IMG_0042.jpg', path: 'Notes/Work/attachments/IMG_0042.jpg' },
+      itm_doc: { name: 'Budget (v2).pdf', path: 'Notes/Work/attachments/Budget (v2).pdf' },
+    };
+    const fakeFetch: typeof fetch = async (input, init) => {
+      const req = input instanceof Request ? input : new Request(String(input), init);
+      const url = new URL(req.url);
+      const body = req.method === 'POST' ? JSON.parse(await req.text()) : undefined;
+      requests.push({ method: req.method, path: url.pathname, body });
+      if (req.method === 'POST' && url.pathname === '/api/v1/drive/items/folders') {
+        return new Response(JSON.stringify({ id: 'fld_attachments', name: 'attachments', kind: 'folder' }), {
+          status: 201,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      const itemMatch = /^\/api\/v1\/drive\/items\/([^/]+)$/.exec(url.pathname);
+      if (req.method === 'GET' && itemMatch && uploadedItems[itemMatch[1]!]) {
+        const item = uploadedItems[itemMatch[1]!]!;
+        return new Response(
+          JSON.stringify({ id: itemMatch[1], kind: 'file', hidden: false, starred: false, size_bytes: 10, ...item }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      return new Response(JSON.stringify({ title: 'Not found' }), { status: 404 });
+    };
+    const apiClient = createOutpostClient({ baseUrl: 'https://outpost.example.test', fetch: fakeFetch });
+    const upload = jest.fn(async (asset: { name: string }, parentId: string | null) => {
+      expect(parentId).toBe('fld_attachments');
+      return { id: asset.name.endsWith('.jpg') ? 'itm_photo' : 'itm_doc' };
+    });
+    const pickers = {
+      pickLibrary: jest.fn(async () => [{ uri: 'file:///picker/IMG_0042.jpg', name: 'IMG_0042.jpg', mimeType: 'image/jpeg' }]),
+      captureCamera: jest.fn(async () => []),
+      pickDocuments: jest.fn(async () => [{ uri: 'file:///picker/budget.pdf', name: 'Budget (v2).pdf' }]),
+    };
+    const host = {
+      searchImages: jest.fn(async () => []),
+      // No server formatting for these items: the editor formats them itself.
+      attachmentSourceForItem: jest.fn(async () => null),
+    };
+
+    await render(
+      <TestProviders>
+        <MarkdownEditorSheet
+          visible
+          warmImmediately
+          docKey="nte_attach_device"
+          initialMarkdown=""
+          surface="note"
+          host={host}
+          apiClient={apiClient}
+          isOffline={false}
+          notePath="Notes/Work/Plan.md"
+          attachmentSyntax="markdown"
+          attachTarget={{ parentId: 'fld_work', noteFolderId: 'fld_work' }}
+          attachDestination={{ location: 'note_folder' }}
+          deviceAttach={{ pickers, upload }}
+        />
+      </TestProviders>,
+    );
+    const requestAttach = mockDomHarness.lastProps?.onRequestAttach as (token: string, query: string) => void;
+
+    await act(async () => {
+      requestAttach('att_photo', '');
+    });
+    const menuIds = [
+      'md-attach-menu-source:photo-library',
+      'md-attach-menu-source:camera',
+      'md-attach-menu-drive-image',
+      'md-attach-menu-browse-drive',
+      'md-attach-menu-source:browse-files',
+    ];
+    for (const id of menuIds) {
+      expect(screen.getByTestId(id)).toBeTruthy();
+    }
+
+    // Photo library -> `attachments/` inside the Note folder, then a relative Markdown image.
+    await fireEvent.press(screen.getByTestId('md-attach-menu-source:photo-library'));
+    await waitFor(() =>
+      expect(mockDomHarness.calls.completeAttachment).toEqual([
+        { token: 'att_photo', source: '![](attachments/IMG_0042.jpg)' },
+      ]),
+    );
+    expect(requests.find((r) => r.method === 'POST')?.body).toEqual({
+      name: 'attachments',
+      parent_id: 'fld_work',
+      reuse_existing: true,
+    });
+    expect(upload).toHaveBeenCalledWith(
+      expect.objectContaining({ uri: 'file:///picker/IMG_0042.jpg', name: 'IMG_0042.jpg' }),
+      'fld_attachments',
+    );
+
+    // Camera cancelled -> the spot is released with nothing inserted.
+    await act(async () => {
+      requestAttach('att_camera', '');
+    });
+    await fireEvent.press(screen.getByTestId('md-attach-menu-source:camera'));
+    await waitFor(() =>
+      expect(mockDomHarness.calls.completeAttachment.at(-1)).toEqual({ token: 'att_camera', source: '' }),
+    );
+    expect(upload).toHaveBeenCalledTimes(1);
+
+    // Browse files -> a plain Markdown link (not `![[...]]`) to the uploaded file.
+    await act(async () => {
+      requestAttach('att_file', '');
+    });
+    await fireEvent.press(screen.getByTestId('md-attach-menu-source:browse-files'));
+    await waitFor(() =>
+      expect(mockDomHarness.calls.completeAttachment.at(-1)).toEqual({
+        token: 'att_file',
+        source: '[Budget (v2).pdf](attachments/Budget%20%28v2%29.pdf)',
+      }),
+    );
+  });
+
+  it('Attach device sources stay out of the tray offline', async () => {
+    await render(
+      <TestProviders>
+        <MarkdownEditorSheet
+          visible
+          warmImmediately
+          docKey="nte_attach_offline"
+          initialMarkdown=""
+          surface="note"
+          apiClient={createOutpostClient({ baseUrl: 'https://outpost.example.test' })}
+          isOffline
+          attachTarget={{ parentId: 'fld_work', noteFolderId: 'fld_work' }}
+          deviceAttach={{ upload: jest.fn() }}
+        />
+      </TestProviders>,
+    );
+    const requestAttach = mockDomHarness.lastProps?.onRequestAttach as (token: string, query: string) => void;
+    await act(async () => {
+      requestAttach('att_off', '');
+    });
+    expect(screen.queryByTestId('md-attach-menu-source:photo-library')).toBeNull();
+    expect(screen.queryByTestId('md-attach-menu-source:camera')).toBeNull();
+    expect(screen.queryByTestId('md-attach-menu-source:browse-files')).toBeNull();
+  });
+
   it('Attach -> Browse Drive opens DriveFilePickerSheet and inserts Drive images and files respecting notes_attachment_syntax', async () => {
     const driveRoot: components['schemas']['Item'][] = [
       {

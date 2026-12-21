@@ -8,7 +8,9 @@ import { useResponsiveLayout } from '@/layout';
 import {
   MarkdownEditorSheet,
   createMobileMarkdownEditorHost,
+  useNotesAttachmentPreferences,
   type EditorMode,
+  type MarkdownAttachTarget,
   type MarkdownEditorSheetHandle,
 } from '@/markdown-editor';
 import { useScratchpadSession, type ScratchpadSnapshot } from '@/notes/scratchpad-session';
@@ -20,6 +22,9 @@ import { useTheme } from '@/theme';
 import { NoteConflictSheet } from './NoteConflictSheet';
 import type { NotesEditorWidth } from './NoteEditorPane';
 import type { NoteShareActions } from './note-share';
+
+/** The Scratchpad has no folder: its attachments go under `Notes/`. */
+const SCRATCHPAD_ATTACH_TARGET: MarkdownAttachTarget = { parentId: null, noteFolderId: null, standalone: true };
 
 export interface NotesNoticeAction {
   readonly label: string;
@@ -129,18 +134,20 @@ export function ScratchpadView({
   );
 
   // `[[wikilink]]` lookups and attached images, like the Note editor.
+  const { attachmentSyntax, attachmentDestination } = useNotesAttachmentPreferences(apiClient);
   const host = useMemo(
     () =>
       createMobileMarkdownEditorHost({
         apiClient: isOffline ? null : (apiClient ?? null),
         noteId: null,
         notePath: null,
+        ...(attachmentSyntax ? { attachmentSyntax } : {}),
         automaticFileCache: mobileRuntime?.automaticFileCache ?? null,
         instanceUrl:
           coreRuntime?.authSession.state.status === 'signed_in' ? coreRuntime.authSession.state.instanceUrl : null,
         getAccessToken: coreRuntime ? async () => (await coreRuntime.authSession.getAccessToken()) ?? null : null,
       }),
-    [apiClient, coreRuntime, isOffline, mobileRuntime],
+    [apiClient, attachmentSyntax, coreRuntime, isOffline, mobileRuntime],
   );
 
   // A first load that failed offline tries again as soon as the Instance is back.
@@ -308,6 +315,9 @@ export function ScratchpadView({
           <MarkdownEditorSheet
             ref={editorRef}
             host={host}
+            {...(attachmentSyntax ? { attachmentSyntax } : {})}
+            attachTarget={SCRATCHPAD_ATTACH_TARGET}
+            attachDestination={attachmentDestination}
             testID={`${idPrefix}-markdown-editor`}
             docKey={isWorkbench ? 'scratchpad:workbench' : 'scratchpad:notes'}
             initialMarkdown={source.content}

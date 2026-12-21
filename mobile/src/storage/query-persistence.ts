@@ -70,7 +70,8 @@ function buildSnapshotFromQuery(
   };
 }
 
-function expectsPersistedMap(queryKey: QueryKey): boolean {
+/** Photo lookups (Mail senders, Unified Search, Calendar attendees) are plain `{ key: entry }` records. */
+function isPhotoRecordKey(queryKey: QueryKey): boolean {
   if (!Array.isArray(queryKey) || queryKey.length < 2) {
     return false;
   }
@@ -80,6 +81,24 @@ function expectsPersistedMap(queryKey: QueryKey): boolean {
     (domain === 'unified-search' && scope === 'sender-photos') ||
     (domain === 'calendar' && scope === 'attendee-photos')
   );
+}
+
+/**
+ * A photo snapshot as a plain record. A `Map` written by an older build becomes a
+ * record; anything else (null, an array, a primitive) is unreadable and returns null.
+ */
+function toPhotoRecord(data: unknown): Record<string, unknown> | null {
+  if (data instanceof Map) {
+    const record: Record<string, unknown> = {};
+    for (const [key, value] of data) {
+      if (typeof key === 'string') record[key] = value;
+    }
+    return record;
+  }
+  if (data && typeof data === 'object' && !Array.isArray(data)) {
+    return data as Record<string, unknown>;
+  }
+  return null;
 }
 
 /**
@@ -99,13 +118,16 @@ export async function hydrateQueryClientFromCache(
       skippedCount += 1;
       continue;
     }
-    // Self-heal legacy pre-fix snapshots where JSON.stringify(new Map()) persisted "{}".
-    if (expectsPersistedMap(snapshot.queryKey) && !(snapshot.data instanceof Map)) {
-      skippedCount += 1;
-      await cacheStore.deleteQuerySnapshot(snapshot.queryHash).catch(() => undefined);
-      continue;
+    let data: unknown = snapshot.data;
+    if (isPhotoRecordKey(snapshot.queryKey)) {
+      data = toPhotoRecord(snapshot.data);
+      if (data === null) {
+        skippedCount += 1;
+        await cacheStore.deleteQuerySnapshot(snapshot.queryHash).catch(() => undefined);
+        continue;
+      }
     }
-    queryClient.setQueryData(snapshot.queryKey, snapshot.data, {
+    queryClient.setQueryData(snapshot.queryKey, data, {
       updatedAt: snapshot.dataUpdatedAt,
     });
     const parsedSeq = parseLatestSeq(snapshot.latestSeq);

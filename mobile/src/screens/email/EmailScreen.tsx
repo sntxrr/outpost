@@ -84,7 +84,7 @@ import {
   fetchMailListPage,
   formatMailActionToastLabel,
   lookupMailSenderPhotosBatch,
-  normalizeSenderPhotoMap,
+  normalizeSenderPhotoRecord,
   MAIL_QUERY_KEYS,
   renameCustomMailFolder,
   resolveFolderRole,
@@ -643,7 +643,7 @@ function EmailScreenInner({
   });
 
   const safeSenderPhotos = useMemo(
-    () => normalizeSenderPhotoMap(senderPhotosQuery.data),
+    () => normalizeSenderPhotoRecord(senderPhotosQuery.data),
     [senderPhotosQuery.data],
   );
 

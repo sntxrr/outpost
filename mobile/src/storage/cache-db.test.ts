@@ -310,6 +310,39 @@ describe('Cache SQLite database and TanStack Query persistence (ADR-0036)', () =
     }
   });
 
+  it('hydrates photo lookups as plain records: keeps records, converts an older build\'s Map, drops unreadable data', async () => {
+    const driver = createNodeSqliteDriver();
+    const { store } = await openCacheDatabase({ dbPath: path.join(tempDir, 'photo-cache.db'), driver });
+    try {
+      const writer = new QueryClient();
+      const persistence = attachQueryCachePersistence(writer, store);
+      const entry = { source: 'contact', address: 'ada@example.com', photo_url: '/api/v1/contacts/cnt_1/photo' };
+      const recordKey = ['mail', 'sender-photos', 'ada'] as const;
+      const legacyMapKey = ['calendar', 'attendee-photos', 'ada'] as const;
+      const brokenKey = ['unified-search', 'sender-photos', 'ada'] as const;
+      writer.setQueryData(recordKey, { 'email:ada@example.com': entry });
+      writer.setQueryData(legacyMapKey, new Map([['email:ada@example.com', entry]]));
+      writer.setQueryData(brokenKey, ['not', 'a', 'record']);
+      await persistence.flush();
+      await persistence.dispose();
+
+      const reader = new QueryClient();
+      const hydrated = await hydrateQueryClientFromCache(reader, store);
+      expect(hydrated).toEqual({ hydratedCount: 2, skippedCount: 1 });
+      expect(reader.getQueryData(recordKey)).toEqual({ 'email:ada@example.com': entry });
+      const converted = reader.getQueryData(legacyMapKey);
+      expect(converted).not.toBeInstanceOf(Map);
+      expect(converted).toEqual({ 'email:ada@example.com': entry });
+      expect(reader.getQueryData(brokenKey)).toBeUndefined();
+      // The unreadable snapshot is gone, so the next start does not trip on it again.
+      expect((await store.listQuerySnapshots()).map((row) => row.queryKey)).not.toContainEqual([...brokenKey]);
+      writer.clear();
+      reader.clear();
+    } finally {
+      await store.close();
+    }
+  });
+
   it('propagates non-corruption errors (e.g. SQLITE_BUSY) on open without deleting cache.db', async () => {
     const cachePath = path.join(tempDir, 'busy-cache.db');
     let deleted = false;

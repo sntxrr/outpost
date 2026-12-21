@@ -70,6 +70,7 @@ import { MessageReaderCard } from './MessageReaderCard';
 import { PersonActionSheet } from './PersonActionSheet';
 import {
   EMPTY_SENDER_PHOTOS,
+  normalizeSenderPhotoRecord,
   buildSenderPhotoBatchKey,
   buildSnoozePresets,
   canOverrideMailView,
@@ -624,17 +625,19 @@ export function EmailThreadView({
   });
 
   const mergedSenderPhotos = useMemo<SenderPhotoRecord>(() => {
-    const fetched = threadSenderPhotosQuery.data;
-    const hasProvided = Boolean(providedSenderPhotos && Object.keys(providedSenderPhotos).length > 0);
-    const hasFetched = Boolean(fetched && Object.keys(fetched).length > 0);
+    // Older builds cached these lookups as a `Map`; read either shape safely.
+    const fetched = normalizeSenderPhotoRecord(threadSenderPhotosQuery.data);
+    const provided = normalizeSenderPhotoRecord(providedSenderPhotos);
+    const hasProvided = Object.keys(provided).length > 0;
+    const hasFetched = Object.keys(fetched).length > 0;
     if (!hasProvided) {
-      return hasFetched && fetched ? fetched : EMPTY_SENDER_PHOTOS;
+      return hasFetched ? fetched : EMPTY_SENDER_PHOTOS;
     }
-    if (!hasFetched || !fetched) {
-      return providedSenderPhotos!;
+    if (!hasFetched) {
+      return provided;
     }
     return {
-      ...providedSenderPhotos,
+      ...provided,
       ...fetched,
     };
   }, [providedSenderPhotos, threadSenderPhotosQuery.data]);

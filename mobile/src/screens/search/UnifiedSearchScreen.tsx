@@ -695,6 +695,8 @@ export function UnifiedSearchScreen({
   });
   const cachedDbCalendarsQuery = useQuery({
     queryKey: SEARCH_QUERY_KEYS.cachedCalendars(cacheStore?.dbPath ?? 'none'),
+    // A local SQLite read: it must run while TanStack thinks the device is offline.
+    networkMode: 'always',
     enabled:
       explicitCalendars === undefined &&
       Boolean(cacheStore) &&

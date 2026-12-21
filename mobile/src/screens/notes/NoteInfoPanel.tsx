@@ -3,6 +3,7 @@ import { ListPlus, X } from 'lucide-react-native';
 import React, { useMemo } from 'react';
 import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 
+import { openInAppLink } from '@/navigation';
 import type { CacheStore } from '@/storage';
 import { SwipeDismissSheet, SwipeDismissSheetScrollView } from '@/surfaces';
 import { useTheme } from '@/theme';
@@ -52,12 +53,15 @@ function LinkRows({
   incoming,
   truncated,
   onOpen,
+  onOpenFile,
   testID,
 }: {
   readonly links: readonly RelatedNoteLink[];
   readonly incoming: boolean;
   readonly truncated: boolean;
   readonly onOpen: (noteId: string) => void;
+  /** A linked Drive file that is not a Note (a PDF, an image) opens in the Drive overlay. */
+  readonly onOpenFile: (target: { readonly id: string; readonly name: string }) => void;
   readonly testID: string;
 }) {
   const { theme } = useTheme();
@@ -78,9 +82,13 @@ function LinkRows({
           <Pressable
             key={`${link.note.id}:${link.line}:${index}`}
             testID={`${testID}-${target?.id ?? `unresolved-${index}`}`}
-            disabled={!opensNote}
-            onPress={() => target && onOpen(target.id)}
-            accessibilityRole={opensNote ? 'link' : 'text'}
+            disabled={!target}
+            onPress={() => {
+              if (!target) return;
+              if (opensNote) onOpen(target.id);
+              else onOpenFile({ id: target.id, name: target.name });
+            }}
+            accessibilityRole={target ? 'link' : 'text'}
             style={({ pressed }) => [styles.linkRow, { paddingVertical: spacing.xs, opacity: pressed ? 0.6 : 1 }]}
           >
             <Text numberOfLines={1} style={[typography.bodyMedium, { color: target ? colors.accentText : colors.textMuted }]}>
@@ -127,6 +135,10 @@ export function NoteInfoContent({
   const open = (id: string) => {
     onBeforeNavigate?.();
     onOpenNote(id);
+  };
+  const openFile = (target: { readonly id: string; readonly name: string }) => {
+    onBeforeNavigate?.();
+    openInAppLink(`outpost-item://file/${encodeURIComponent(target.id)}`, { label: target.name });
   };
 
   const body = (
@@ -183,6 +195,7 @@ export function NoteInfoContent({
               incoming
               truncated={related.data.backlinks_truncated}
               onOpen={open}
+              onOpenFile={openFile}
               testID="note-info-backlinks"
             />
             <Text style={[typography.micro, { color: colors.textMuted }]}>Outgoing links</Text>
@@ -191,6 +204,7 @@ export function NoteInfoContent({
               incoming={false}
               truncated={related.data.outgoing_truncated}
               onOpen={open}
+              onOpenFile={openFile}
               testID="note-info-outgoing"
             />
           </View>

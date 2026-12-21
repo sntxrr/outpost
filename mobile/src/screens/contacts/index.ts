@@ -59,7 +59,6 @@ export {
   PHOTOS_NOT_WRITABLE_NOTE,
   RECENT_MAIL_LIMIT,
   addContactMailVIP,
-  buildMapsAddressUrl,
   buildPhoneSmsUrl,
   buildPhoneTelUrl,
   buildRecentMailSearchQuery,

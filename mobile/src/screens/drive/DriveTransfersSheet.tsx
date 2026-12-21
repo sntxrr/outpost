@@ -15,12 +15,9 @@ import type { DownloadJob, UploadJob } from '@/storage';
 import { SwipeDismissSheet, SwipeDismissSheetFlatList } from '@/surfaces';
 import { chromeMetrics, useTheme } from '@/theme';
 
+import { describeOfflineConfirmRequest, type DriveOfflineConfirmRequest } from './drive-offline-handlers';
 import { formatDriveSize, pluralize } from './drive-logic';
-import type {
-  DriveTransferManager,
-  DriveTransfersSnapshot,
-  FolderOfflineSummaryCheck,
-} from './drive-transfer-manager';
+import type { DriveTransferManager, DriveTransfersSnapshot } from './drive-transfer-manager';
 
 type UnifiedTransferRow =
   | { readonly kind: 'upload'; readonly job: UploadJob }
@@ -508,10 +505,7 @@ function DownloadTransferRow({
 
 // --- 1 GiB folder summary / capability fallback confirmation sheet ----------
 
-export interface DriveOfflineConfirmRequest {
-  readonly folderName: string;
-  readonly check: FolderOfflineSummaryCheck;
-}
+export type { DriveOfflineConfirmRequest } from './drive-offline-handlers';
 
 export interface DriveOfflineConfirmSheetProps {
   readonly request: DriveOfflineConfirmRequest | null;
@@ -527,22 +521,9 @@ export function DriveOfflineConfirmSheet({
   const { theme } = useTheme();
   const { colors, radii, spacing, typography } = theme;
 
-  const isSummary = request?.check.kind === 'summary';
-  const title = request
-    ? isSummary
-      ? `Download “${request.folderName}” offline?`
-      : `Download “${request.folderName}” without size check?`
-    : '';
-  const body =
-    request?.check.kind === 'summary'
-      ? `This folder contains ${pluralize(request.check.summary.file_count, 'file', 'files')}${
-          request.check.summary.folder_count > 0
-            ? ` in ${pluralize(request.check.summary.folder_count, 'folder', 'folders')}`
-            : ''
-        } totaling ${formatDriveSize(request.check.summary.total_bytes)}. Downloads run in the background and stay on this device until removed.`
-      : request
-        ? `Could not check total folder size before downloading. ${request.check.message}`
-        : '';
+  const copy = request ? describeOfflineConfirmRequest(request) : null;
+  const title = copy?.title ?? '';
+  const body = copy?.body ?? '';
 
   return (
     <SwipeDismissSheet
@@ -585,7 +566,7 @@ export function DriveOfflineConfirmSheet({
             ]}
           >
             <Text style={[typography.bodySemibold, { color: colors.accentFg }]}>
-              {isSummary ? 'Download' : 'Download anyway'}
+              {copy?.confirmLabel ?? 'Download'}
             </Text>
           </Pressable>
         </View>

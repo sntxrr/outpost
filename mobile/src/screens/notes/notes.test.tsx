@@ -712,6 +712,9 @@ describe('NotesScreen (live Notes App)', () => {
     await waitFor(() => expect(screen.queryByTestId('notes-bulk-bar')).toBeNull());
     await fireEvent(screen.getByTestId('note-row-nte_groceries'), 'longPress');
     await fireEvent.press(screen.getByTestId('notes-bulk-more'));
+    // The bulk sheet is the shared swipe-to-dismiss sheet (grab handle, no X button).
+    expect(screen.getByTestId('notes-bulk-sheet-grab-handle')).toBeTruthy();
+    expect(screen.queryByTestId('notes-bulk-sheet-close')).toBeNull();
     await fireEvent.press(screen.getByTestId('notes-bulk-more-tag'));
     await fireEvent.press(await screen.findByTestId('notes-bulk-tag-picker-option-work'));
     await waitFor(() => expect(server.count('PUT', '/api/v1/notes/nte_groceries')).toBe(1));

@@ -77,10 +77,16 @@ import { clearDrivePickerMemory } from '../screens/drive/drive-picker-memory';
 import {
   createDriveTransferManager,
   createNativeOutpostTusTransportIfAvailable,
+  isAvailableOfflineSyncChange,
   type DriveTransferManager,
 } from '../screens/drive/drive-transfer-manager';
 import type { DriveUploadLimits, NetworkKind } from '../screens/drive/drive-transfer-policy';
-import { invalidateDriveQueries } from '../screens/drive/drive-queries';
+import {
+  DRIVE_PREFERENCES_QUERY_KEY,
+  invalidateDriveQueries,
+  type DrivePreferences,
+} from '../screens/drive/drive-queries';
+import { registerBackgroundAvailableOffline } from '../screens/drive/drive-offline-handlers';
 import {
   cancelAllWaitingMailReminders,
   createExpoBackgroundMailTaskAdapter,
@@ -843,6 +849,15 @@ export function RootProviders({
   const liveDriveTransferManagerRef = useRef<DriveTransferManager | null>(null);
   const [liveDriveTransferManager, setLiveDriveTransferManager] =
     useState<DriveTransferManager | null>(null);
+  // Available Offline marks made outside the Drive tab (a Drive overlay from a link,
+  // Search, Notes) still download, and unmarks still clean up, before Drive ever opens.
+  useEffect(() => {
+    if (!liveDriveTransferManager) return undefined;
+    return registerBackgroundAvailableOffline(liveDriveTransferManager, {
+      getShowHidden: () =>
+        queryClient.getQueryData<DrivePreferences | null>(DRIVE_PREFERENCES_QUERY_KEY)?.show_hidden_files ?? false,
+    });
+  }, [liveDriveTransferManager, queryClient]);
   const liveDriveLimitsRef = useRef<DriveUploadLimits | null>(null);
   const liveNetworkKindRef = useRef<NetworkKind>('unknown');
   const liveMailStagingStoreRef = useRef<DurableMailStagingStore | null>(null);
@@ -1949,7 +1964,8 @@ export function RootProviders({
       const handleNotesOrDriveDelta = (qc: QueryClient, change: SyncChangeItem) => {
         invalidateDefaultQueriesForChange(qc, change);
         liveNotesHydratorRef.current?.queueSyncChanges([change]);
-        if (change.pillar.trim().toLowerCase() === 'drive') {
+        // A Note edited elsewhere inside an Available Offline folder refreshes too.
+        if (isAvailableOfflineSyncChange(change)) {
           void liveDriveTransferManagerRef.current?.syncFromDriveChanges([change]).catch(() => undefined);
         }
       };

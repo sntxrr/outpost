@@ -7,7 +7,9 @@ import { AppState, Pressable, StyleSheet, View } from 'react-native';
 import {
   createMobileMarkdownEditorHost,
   MarkdownEditorSheet,
+  useNotesAttachmentPreferences,
   type EditorMode,
+  type MarkdownAttachTarget,
   type MarkdownEditorSheetHandle,
 } from '@/markdown-editor';
 import { openInAppLink } from '@/navigation';
@@ -45,6 +47,9 @@ interface LoadedMarkdown {
   readonly etag: string | null;
   readonly inNoteFolder: boolean;
   readonly path: string;
+  /** Folder holding the file, and its Note folder when it is in one (attachment destination). */
+  readonly parentId: string | null;
+  readonly noteFolderId: string | null;
   /** `true` when opened from the device with no connection: read-only. */
   readonly readOnly: boolean;
 }
@@ -68,11 +73,27 @@ async function loadMarkdown(
 ): Promise<LoadedMarkdown> {
   if (!isOffline && apiClient) {
     const doc = await fetchNoteDocument(apiClient, item.id);
-    return { content: doc.content, etag: doc.etag, inNoteFolder: doc.in_note_folder, path: doc.path, readOnly: false };
+    return {
+      content: doc.content,
+      etag: doc.etag,
+      inNoteFolder: doc.in_note_folder,
+      path: doc.path,
+      parentId: doc.parent_id ?? null,
+      noteFolderId: doc.note_folder_id ?? null,
+      readOnly: false,
+    };
   }
   // Offline: read the `Available Offline` (or cached) copy. Edits need a connection.
   const text = await loadDriveText(env, item, { isOffline: true, maxPreviewBytes: OFFLINE_MARKDOWN_MAX_BYTES });
-  return { content: text.text, etag: null, inNoteFolder: false, path: item.path, readOnly: true };
+  return {
+    content: text.text,
+    etag: null,
+    inNoteFolder: false,
+    path: item.path,
+    parentId: item.parent_id ?? null,
+    noteFolderId: null,
+    readOnly: true,
+  };
 }
 
 export function describeSaveStatus(snapshot: MarkdownAutosaveSnapshot | null, readOnly: boolean): string | null {
@@ -205,17 +226,26 @@ export function MarkdownFilePreview({
     };
   }, [autosave, saveNow]);
 
+  const { attachmentSyntax, attachmentDestination } = useNotesAttachmentPreferences(apiClient);
+  const notePath = loaded?.path ?? item.path;
   const host = useMemo(
     () =>
       createMobileMarkdownEditorHost({
         apiClient,
         noteId: loaded?.inNoteFolder ? item.id : null,
-        notePath: loaded?.path ?? item.path,
+        notePath,
+        ...(attachmentSyntax ? { attachmentSyntax } : {}),
         automaticFileCache: env.automaticFileCache,
         instanceUrl: env.instanceUrl,
         getAccessToken: env.getAccessToken,
       }),
-    [apiClient, env, item.id, item.path, loaded?.inNoteFolder, loaded?.path],
+    [apiClient, attachmentSyntax, env, item.id, loaded?.inNoteFolder, notePath],
+  );
+  const attachParentId = loaded?.parentId ?? null;
+  const attachNoteFolderId = loaded?.noteFolderId ?? null;
+  const attachTarget = useMemo<MarkdownAttachTarget | undefined>(
+    () => (loaded && !loaded.readOnly ? { parentId: attachParentId, noteFolderId: attachNoteFolderId } : undefined),
+    [attachNoteFolderId, attachParentId, loaded],
   );
 
   const discardAndClose = useCallback(() => {
@@ -379,6 +409,12 @@ export function MarkdownFilePreview({
         initialMode={mode}
         onModeChange={setMode}
         host={host}
+        apiClient={apiClient}
+        isOffline={isOffline}
+        notePath={notePath}
+        {...(attachmentSyntax ? { attachmentSyntax } : {})}
+        attachTarget={attachTarget}
+        attachDestination={attachmentDestination}
         onChangeMarkdown={(markdown) => autosave?.edit(markdown)}
         onOpenItemLink={openLinkOutside}
         onOpenAttachment={openAttachmentOutside}

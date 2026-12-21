@@ -35,11 +35,19 @@ import {
 import { useResponsiveLayout } from '@/layout';
 import { openInAppLink } from '@/navigation';
 import { DriveFilePickerSheet } from '@/screens/drive/DriveFilePickerSheet';
+import type { DriveUploadPickers } from '@/screens/drive/device-upload-pickers';
 import type { DriveItem } from '@/screens/drive/drive-logic';
 import type { CacheStore } from '@/storage';
 import { HairlineDivider, shadowTokenToStyle } from '@/surfaces';
 import { surfaceMetrics, useTheme } from '@/theme';
 
+import {
+  createDeviceAttachSources,
+  createTransferManagerAttachUploader,
+  type MarkdownAttachTarget,
+  type MarkdownAttachUploader,
+  type NotesAttachmentDestination,
+} from './device-attach';
 import { isDocumentSurface, mobilePositionKey } from './dom-adapters';
 import {
   attachmentMarkdownSource,
@@ -146,8 +154,23 @@ export interface MarkdownEditorSheetProps {
    * `autocompleteSuggestions` alone.
    */
   readonly host?: MarkdownEditorHost;
-  /** Extra Attach options from the screen (photo library, camera, the Drive browser). */
+  /**
+   * Extra Attach options from the screen. A source whose `id` matches a default
+   * (`photo-library`, `camera`, `browse-files`, `browse-drive`) replaces it.
+   */
   readonly attachSources?: readonly MarkdownAttachSource[];
+  /**
+   * Where the document lives. With it, Attach offers Photo library, Camera and
+   * Browse files, uploading to the User's `notes_attachment_destination`.
+   */
+  readonly attachTarget?: MarkdownAttachTarget;
+  /** Synced `notes_attachment_destination` (defaults to `attachments/` in the Note folder). */
+  readonly attachDestination?: NotesAttachmentDestination | null;
+  /** Overrides for the device pickers and the uploader (tests). */
+  readonly deviceAttach?: {
+    readonly pickers?: DriveUploadPickers;
+    readonly upload?: MarkdownAttachUploader;
+  };
   /** Optional API client for Attach -> Browse Drive (defaults to CoreRuntime `apiClient`). */
   readonly apiClient?: OutpostApiClient | null;
   /** Optional cache store for offline Attach -> Browse Drive (defaults to MobileRuntime `storage.cache`). */
@@ -224,6 +247,9 @@ export const MarkdownEditorSheet = forwardRef<
     onOpenAttachment,
     host,
     attachSources,
+    attachTarget,
+    attachDestination,
+    deviceAttach,
     apiClient: apiClientProp,
     cacheStore: cacheStoreProp,
     isOffline: isOfflineProp,
@@ -623,6 +649,7 @@ export const MarkdownEditorSheet = forwardRef<
   const attachTokenRef = useRef<string | null>(null);
   const attachAbortRef = useRef<AbortController | null>(null);
   const fetchedSyntaxRef = useRef<AttachmentSyntax | null>(null);
+  const resolveSyntaxRef = useRef<(signal: AbortSignal) => Promise<AttachmentSyntax>>(async () => 'wiki');
 
   /** Answers one attach request. A request that was already replaced or cancelled is ignored. */
   const finishAttachment = useCallback(
@@ -649,26 +676,67 @@ export const MarkdownEditorSheet = forwardRef<
     host?.attachmentSourceForItem || resolvedApiClient || resolvedCacheStore,
   );
 
+  // Photo library, Camera and Browse files upload into the User's attachment folder,
+  // so they need the network, an API client and somewhere to upload through.
+  const deviceUploader = useMemo<MarkdownAttachUploader | null>(() => {
+    if (deviceAttach?.upload) return deviceAttach.upload;
+    const manager = mobileRuntime?.driveTransferManager;
+    return manager ? createTransferManagerAttachUploader(manager) : null;
+  }, [deviceAttach?.upload, mobileRuntime?.driveTransferManager]);
+
+  const deviceSources = useMemo<readonly MarkdownAttachSource[]>(() => {
+    if (!attachTarget || !resolvedApiClient || resolvedIsOffline || !deviceUploader) return [];
+    return createDeviceAttachSources({
+      apiClient: resolvedApiClient,
+      upload: deviceUploader,
+      target: attachTarget,
+      destination: attachDestination,
+      notePath: notePath ?? '',
+      resolveSyntax: () => resolveSyntaxRef.current(new AbortController().signal),
+      attachmentSourceForItem: (itemId, signal) =>
+        hostRef.current?.attachmentSourceForItem?.(itemId, signal) ?? Promise.resolve(null),
+      ...(deviceAttach?.pickers ? { pickers: deviceAttach.pickers } : {}),
+      onError: (message) => setLinkNotice(message),
+    });
+  }, [
+    attachDestination,
+    attachTarget,
+    deviceAttach?.pickers,
+    deviceUploader,
+    notePath,
+    resolvedApiClient,
+    resolvedIsOffline,
+  ]);
+
+  const allAttachSources = useMemo<readonly MarkdownAttachSource[]>(() => {
+    const custom = attachSources ?? [];
+    const customIds = new Set(custom.map((source) => source.id));
+    return [...deviceSources.filter((source) => !customIds.has(source.id)), ...custom];
+  }, [attachSources, deviceSources]);
+
   const canAttach =
     isDocumentSurface(surface) &&
     !readOnly &&
     (Boolean(host?.searchImages && host.attachmentSourceForItem) ||
       canBrowseDrive ||
-      (attachSources?.length ?? 0) > 0);
+      allAttachSources.length > 0);
 
   const attachActions = useMemo(() => {
-    const customSources = attachSources ?? [];
-    const hasCustomDriveSource = customSources.some((source) => source.id === 'browse-drive');
+    const sourceAction = (source: MarkdownAttachSource) => ({ id: `source:${source.id}`, label: source.label });
+    const hasCustomDriveSource = allAttachSources.some((source) => source.id === 'browse-drive');
+    const leading = allAttachSources.filter((source) => source.id === 'photo-library' || source.id === 'camera');
+    const trailing = allAttachSources.filter((source) => source.id !== 'photo-library' && source.id !== 'camera');
     return [
+      ...leading.map(sourceAction),
       ...(host?.searchImages && host.attachmentSourceForItem
         ? [{ id: 'drive-image', label: 'Image from Drive' }]
         : []),
       ...(canBrowseDrive && !hasCustomDriveSource
         ? [{ id: 'browse-drive', label: 'Browse Drive' }]
         : []),
-      ...customSources.map((source) => ({ id: `source:${source.id}`, label: source.label })),
+      ...trailing.map(sourceAction),
     ];
-  }, [attachSources, canBrowseDrive, host]);
+  }, [allAttachSources, canBrowseDrive, host]);
 
   const handleRequestAttach = useCallback(
     (token: string, query: string) => {
@@ -704,7 +772,7 @@ export const MarkdownEditorSheet = forwardRef<
         setDriveBrowseOpen(true);
         return;
       }
-      const source = attachSources?.find((entry) => `source:${entry.id}` === id);
+      const source = allAttachSources.find((entry) => `source:${entry.id}` === id);
       if (!source) {
         finishAttachment(request.token, null);
         return;
@@ -715,7 +783,7 @@ export const MarkdownEditorSheet = forwardRef<
         .then((markdown) => finishAttachment(request.token, markdown))
         .catch(() => finishAttachment(request.token, null));
     },
-    [attachRequest, attachSources, finishAttachment],
+    [allAttachSources, attachRequest, finishAttachment],
   );
 
   const resolveNotesAttachmentSyntax = useCallback(
@@ -739,6 +807,7 @@ export const MarkdownEditorSheet = forwardRef<
     },
     [attachmentSyntax, resolvedApiClient, resolvedIsOffline],
   );
+  resolveSyntaxRef.current = resolveNotesAttachmentSyntax;
 
   const handlePickDriveFiles = useCallback(
     async (files: readonly DriveItem[]) => {

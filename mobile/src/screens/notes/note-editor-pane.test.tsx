@@ -5,7 +5,7 @@ import React from 'react';
 import { Dimensions, StyleSheet } from 'react-native';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 
-import { buildDriveFolderHref } from '@/navigation';
+import { buildDriveFolderHref, closeAllOverlayDetails, getOverlayDetailStack } from '@/navigation';
 import { createNotesQueueHarness, json, type NotesQueueHarness } from '@/queue/notes-queue-test-harness';
 import { ME_CAPABILITIES_QUERY_KEY } from '@/settings/me-capabilities';
 import { ThemeProvider, type SurfaceStyle } from '@/theme';
@@ -92,7 +92,7 @@ const FOLDERS: NoteFolder[] = [
 
 const PLAN_CONTENT = '---\ntags: [launch]\n---\n# Launch plan\n\nIntro\n\n```\n# not a heading\n```\n\n## **Risks**\n';
 
-function createNoteServer() {
+function createNoteServer(options: { readonly outgoing?: readonly unknown[] } = {}) {
   const requests: { method: string; path: string; body: unknown }[] = [];
   const fakeFetch: typeof fetch = async (input, init) => {
     const request = input instanceof Request ? input : new Request(String(input), init);
@@ -133,7 +133,7 @@ function createNoteServer() {
             line: 3,
           },
         ],
-        outgoing: [],
+        outgoing: options.outgoing ?? [],
         backlinks_truncated: false,
         outgoing_truncated: false,
       });
@@ -273,6 +273,40 @@ describe('NoteEditorPane Info', () => {
     expect(screen.queryByTestId('note-info-sheet')).toBeNull();
   });
 
+  it('opens an outgoing link to a non-Note Drive file (a PDF) in the Drive overlay', async () => {
+    closeAllOverlayDetails();
+    const server = createNoteServer({
+      outgoing: [
+        {
+          note: { id: 'nte_plan', name: 'Launch plan.md', path: 'Notes/Work/Launch plan.md' },
+          target: {
+            id: 'itm_budget_pdf',
+            name: 'Budget.pdf',
+            path: 'Projects/Budget.pdf',
+            in_note_folder: false,
+          },
+          label: '',
+          destination: 'Budget.pdf',
+          embed: false,
+          excerpt: '',
+          line: 4,
+        },
+      ],
+    });
+    await openLoadedNote(editorProps(server.apiClient), { width: 390, height: 844 });
+
+    await fireEvent.press(screen.getByTestId('note-editor-info'));
+    const row = await screen.findByTestId('note-info-outgoing-itm_budget_pdf');
+    expect(row.props.accessibilityRole).toBe('link');
+    await fireEvent.press(row);
+
+    expect(getOverlayDetailStack()).toHaveLength(1);
+    expect(getOverlayDetailStack()[0]?.target).toMatchObject({ kind: 'drive-file', id: 'itm_budget_pdf' });
+    // The Info sheet closes before the overlay opens.
+    expect(screen.queryByTestId('note-info-sheet')).toBeNull();
+    closeAllOverlayDetails();
+  });
+
   it.each<[SurfaceStyle, 'light' | 'dark']>([
     ['inset', 'light'],
     ['hybrid', 'dark'],
@@ -329,8 +363,11 @@ describe('NoteEditorPane ⋯ menu', () => {
 
     await fireEvent.press(screen.getByTestId('note-editor-menu'));
     await fireEvent.press(screen.getByTestId('note-actions-sheet-show-in-drive'));
-    expect(props.navigateToHref).toHaveBeenCalledWith(
-      buildDriveFolderHref({ folderId: 'itm_work', selectItemId: 'nte_plan' }),
+    // The Note saves first, then Drive opens.
+    await waitFor(() =>
+      expect(props.navigateToHref).toHaveBeenCalledWith(
+        buildDriveFolderHref({ folderId: 'itm_work', selectItemId: 'nte_plan' }),
+      ),
     );
   });
 

@@ -1,9 +1,10 @@
 import type { components, OutpostApiClient } from '@outpost/api-client';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { StyleSheet, Text, View } from 'react-native';
 
 import { useOptionalCoreRuntime, useOptionalMobileRuntime } from '@/core';
+import { closeAllOverlayDetails, type DriveFolderHref } from '@/navigation';
 import type { PendingChangesEngine } from '@/queue/engine';
 import {
   checkTrashImpact,
@@ -20,6 +21,7 @@ import { useTheme } from '@/theme';
 
 import {
   DEFAULT_NOTES_EDITOR_PREFERENCES,
+  navigateToDriveFolderHref,
   NoteEditorPane,
   type NotesEditorPreferences,
 } from './NoteEditorPane';
@@ -51,6 +53,10 @@ export interface NoteOverlayPaneProps {
   readonly onOpenNote: (noteId: string) => void;
   readonly onPressTag?: (tag: string) => void;
   readonly onClose: () => void;
+  /** `OverlayDetailHost` dismissal guard: the Note is saved before the overlay closes. */
+  readonly onRegisterBeforeClose?: (guard: (() => boolean | Promise<boolean>) | null) => void;
+  /** Overrides "Show in Drive" navigation (tests). */
+  readonly navigateToHref?: (href: DriveFolderHref) => void;
 }
 
 const NOTICE_TIMEOUT_MS = 3_500;
@@ -104,6 +110,8 @@ export function NoteOverlayPane({
   onOpenNote,
   onPressTag,
   onClose,
+  onRegisterBeforeClose,
+  navigateToHref: navigateToHrefProp,
 }: NoteOverlayPaneProps) {
   const coreRuntime = useOptionalCoreRuntime();
   const mobileRuntime = useOptionalMobileRuntime();
@@ -279,20 +287,26 @@ export function NoteOverlayPane({
       void (async () => {
         try {
           const cachedCount = getCachedActiveShareCount(queryClient, note.id);
-          let confirmedShares = true;
-          if (!isOffline && apiClient) {
-            const check = await checkTrashImpact({
-              apiClient,
-              itemIds: [note.id],
-              cachedActiveShareCount: cachedCount,
-            });
-            const warning = formatTrashImpactWarning(check, note.title || note.name);
-            if (warning) {
-              confirmedShares = await confirmTrashImpactWarning(warning);
-              if (!confirmedShares) {
-                return;
-              }
+          // Same check as the Notes list: live `/drive/trash/impact` online, the cached
+          // Share Link count offline. Only a warning the User actually confirmed is sent
+          // as confirmed, so a Share Link added elsewhere still pauses the queued delete
+          // in Sync issues on reconnect.
+          const check = await checkTrashImpact({
+            apiClient: isOffline ? null : apiClient,
+            itemIds: [note.id],
+            cachedActiveShareCount: cachedCount,
+          });
+          if (check.kind === 'gone') {
+            notify(check.message, true);
+            return;
+          }
+          let confirmedShares = false;
+          const warning = formatTrashImpactWarning(check, note.title || note.name);
+          if (warning) {
+            if (!(await confirmTrashImpactWarning(warning))) {
+              return;
             }
+            confirmedShares = check.kind === 'warn';
           }
           await trashNotes(mutationCtx, [note], {
             confirmedShares,
@@ -305,6 +319,30 @@ export function NoteOverlayPane({
       })();
     },
     [apiClient, isOffline, mutationCtx, notify, onClose, queryClient],
+  );
+
+  // Save the Note before the overlay goes away (Back, swipe-down, backdrop, Close).
+  const flushRef = useRef<(() => Promise<void>) | null>(null);
+  const handleRegisterFlush = useCallback((flush: (() => Promise<void>) | null) => {
+    flushRef.current = flush;
+  }, []);
+  useEffect(() => {
+    if (!onRegisterBeforeClose) return undefined;
+    onRegisterBeforeClose(async () => {
+      await flushRef.current?.().catch(() => undefined);
+      return true;
+    });
+    return () => onRegisterBeforeClose(null);
+  }, [onRegisterBeforeClose]);
+
+  // "Show in Drive" leaves the overlay: close the whole stack first so Drive is not
+  // opened underneath it. The editor saves the Note before calling this.
+  const handleNavigateToHref = useCallback(
+    (href: DriveFolderHref) => {
+      closeAllOverlayDetails();
+      (navigateToHrefProp ?? navigateToDriveFolderHref)(href);
+    },
+    [navigateToHrefProp],
   );
 
   // Pass `note: null` so `NoteEditorPane` builds `listItem` from the live loaded `NoteDocument`
@@ -363,6 +401,8 @@ export function NoteOverlayPane({
         onMove={handleMove}
         onFilterTag={onPressTag}
         notify={notify}
+        navigateToHref={handleNavigateToHref}
+        onRegisterFlush={handleRegisterFlush}
       />
     </View>
   );

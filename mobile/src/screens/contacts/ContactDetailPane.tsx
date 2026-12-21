@@ -25,7 +25,6 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   ActivityIndicator,
   Linking,
-  Platform,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -33,6 +32,8 @@ import {
   View,
 } from 'react-native';
 
+import type { CapabilitySource } from '@/auth/capabilities';
+import { useMapsHandoff, type MapsHandoffDeps } from '@/calendar-primitives/maps-handoff';
 import { useOptionalCoreRuntime, useOptionalMobileRuntime } from '@/core';
 import {
   openComposer,
@@ -54,7 +55,6 @@ import { useTheme } from '@/theme';
 import {
   OFFLINE_CONTACTS_EDIT_MESSAGE,
   addContactMailVIP,
-  buildMapsAddressUrl,
   buildPhoneSmsUrl,
   buildPhoneTelUrl,
   buildRecentMailSearchQuery,
@@ -134,8 +134,12 @@ export interface ContactDetailPaneProps {
   ) => void | Promise<void>;
   readonly onShowAllInMail?: (searchQuery: string) => void;
   readonly onOpenMailMessage?: (hit: MailSearchHit) => void;
-  /** Injectable URL opener for `tel:`, `sms:`, and Maps links. */
+  /** Injectable URL opener for `tel:` and `sms:` links. */
   readonly openUrl?: (url: string) => Promise<void>;
+  /** Injectable Maps handoff for Address taps (defaults to the system Maps apps). */
+  readonly mapsHandoffDeps?: MapsHandoffDeps;
+  /** Optional server capabilities override (defaults to the signed-in session's). */
+  readonly capabilities?: CapabilitySource;
   /** Injectable browser opener for website / social profile links. */
   readonly openWebBrowser?: (url: string) => Promise<void>;
   /** Injectable clipboard writer (defaults to `expo-clipboard`). */
@@ -244,6 +248,8 @@ export function ContactDetailPane({
   onShowAllInMail,
   onOpenMailMessage,
   openUrl = defaultOpenUrl,
+  mapsHandoffDeps,
+  capabilities,
   openWebBrowser = defaultOpenWebBrowser,
   copyToClipboard = defaultCopyToClipboard,
   exportVCard,
@@ -257,6 +263,12 @@ export function ContactDetailPane({
   const queryClient = useQueryClient();
   const { theme } = useTheme();
   const { colors, radii, spacing, surfaceMetrics, typography } = theme;
+  // Address → Maps is an optional external call: it follows the User's synced
+  // `external_lookups_enabled` and the Admin ceiling, like Calendar locations and web.
+  const { enabled: mapsEnabled, openLocation: openAddressInMaps } = useMapsHandoff(mapsHandoffDeps, {
+    apiClient,
+    capabilities,
+  });
 
   const isOffline =
     isOfflineProp !== undefined
@@ -1394,10 +1406,10 @@ export function ContactDetailPane({
               if (detail.kind === 'ADR' || detail.address) {
                 displayValue = formatAddressLines(detail.address) || detail.value;
                 copyText = displayValue;
-                const mapsUrl = buildMapsAddressUrl(displayValue, Platform.OS);
-                if (mapsUrl) {
+                const addressText = displayValue;
+                if (mapsEnabled && addressText.trim()) {
                   onAct = () => {
-                    void openUrl(mapsUrl).catch(() => undefined);
+                    void openAddressInMaps(addressText).catch(() => undefined);
                   };
                 }
               } else if (detail.kind === 'EMAIL') {

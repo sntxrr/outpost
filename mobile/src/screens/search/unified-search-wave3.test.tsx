@@ -18,6 +18,7 @@ import {
 import {
   listRecentOpenedItems,
   openCacheDatabase,
+  upsertCalendarSearchItems,
   upsertDriveSearchItems,
   upsertMailSearchItems,
   upsertNotesOfflineText,
@@ -462,6 +463,34 @@ describe('Wave 3 Unified Search: Notes & Drive (#1158)', () => {
     expect(
       getCalls.some((c) => c.url.endsWith('/search')),
     ).toBe(false);
+  });
+
+  it('lists Calendars from this device in the Calendar picker while TanStack Query is offline', async () => {
+    const { client } = createWave3ApiClient();
+    await upsertCalendarSearchItems(cacheStore, [
+      {
+        eventId: 'evt_ferry',
+        calendarId: 'cal_travel',
+        calendarName: 'Travel',
+        summary: 'Ferry to the island',
+        start: '2026-12-19T09:00:00Z',
+        end: '2026-12-19T10:00:00Z',
+      },
+    ]);
+
+    // The Calendar list comes from a local SQLite read, so TanStack's offline pause
+    // must not hold it back.
+    await act(async () => {
+      onlineManager.setOnline(false);
+    });
+    await renderSearch({ apiClient: client, cacheStore, isOffline: true, calendars: undefined });
+
+    await fireEvent.press(screen.getByTestId('unified-search-scope-calendar'));
+    await fireEvent.press(screen.getByTestId('unified-search-filter-calendar'));
+    await waitFor(() => {
+      expect(screen.getByTestId('unified-search-calendar-option-cal_travel')).toBeTruthy();
+    });
+    expect(screen.getByText('Travel')).toBeTruthy();
   });
 
   it('shows an error instead of "No matching results" when the offline search itself fails', async () => {

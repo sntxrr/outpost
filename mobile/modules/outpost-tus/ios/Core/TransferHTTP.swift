@@ -28,6 +28,30 @@ public enum TransferHTTP {
     return components.url
   }
 
+  /// True when `url` has the same scheme, host and effective port as `instanceUrl`.
+  /// A `tus` `Location` (and every later `HEAD`, `PATCH` or `DELETE` sent to it with
+  /// the bearer token) must stay on the Instance that issued it.
+  public static func isSameOrigin(_ url: URL, instanceUrl: String) -> Bool {
+    guard let base = endpoint(instanceUrl: instanceUrl, path: "/"),
+          let candidate = URLComponents(url: url, resolvingAgainstBaseURL: true),
+          let expected = URLComponents(url: base, resolvingAgainstBaseURL: false),
+          candidate.user == nil, candidate.password == nil,
+          let scheme = candidate.scheme?.lowercased(), scheme == expected.scheme?.lowercased(),
+          let host = candidate.host?.lowercased(), !host.isEmpty, host == expected.host?.lowercased() else {
+      return false
+    }
+    return effectivePort(candidate) == effectivePort(expected)
+  }
+
+  private static func effectivePort(_ components: URLComponents) -> Int? {
+    if let port = components.port { return port }
+    switch components.scheme?.lowercased() {
+    case "https": return 443
+    case "http": return 80
+    default: return nil
+    }
+  }
+
   /// Builds a `TransferErrorInfo` from an HTTP failure, preferring the RFC 9457
   /// problem `code` (e.g. `name_conflict`, `upload_offset_mismatch`).
   public static func errorInfo(status: Int, body: Data?, fallbackCode: String) -> TransferErrorInfo {
