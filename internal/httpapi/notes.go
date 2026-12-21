@@ -26,12 +26,13 @@ type noteFoldersOutput struct {
 }
 
 type listNotesInput struct {
+	View     string   `query:"view" enum:"all,recent" doc:"Optional note view. Recent lists live, non-trashed notes sorted strictly by modified_at descending without pin boosting."`
 	Tag      []string `query:"tag,explode" maxItems:"20" required:"false" doc:"Repeatable tag filter with OR semantics; matches notes carrying any specified inline or YAML tag or a nested descendant. Case-insensitive."`
 	ParentID string   `query:"parent_id" doc:"Optional Workspace Notes folder or descendant ID."`
 	Pinned   bool     `query:"pinned" doc:"List only pinned notes."`
 	Preview  bool     `query:"preview" doc:"Include a bounded Markdown prefix for each available note."`
 	Direct   bool     `query:"direct" doc:"List only notes directly in the selected folder."`
-	Sort     string   `query:"sort" default:"modified" enum:"modified,name,created" doc:"Pins always come first. Created sorts by the time Outpost first indexed the file."`
+	Sort     string   `query:"sort" default:"modified" enum:"modified,name,created" doc:"Sort order for the default view (pins come first). Created sorts by the time Outpost first indexed the file."`
 	Cursor   string   `query:"cursor" maxLength:"4096" doc:"Opaque pagination cursor."`
 	Limit    int      `query:"limit" default:"50" minimum:"1" maximum:"200"`
 }
@@ -182,7 +183,7 @@ func registerNotes(api huma.API, deps Dependencies) {
 			return nil, err
 		}
 		listing, err := svc.ListNotes(ctx, principal.WorkspaceID, drive.NoteListOptions{
-			ParentID: input.ParentID, Tags: input.Tag, Pinned: input.Pinned, Direct: input.Direct, Preview: input.Preview, Sort: input.Sort, Cursor: input.Cursor, Limit: input.Limit,
+			View: input.View, ParentID: input.ParentID, Tags: input.Tag, Pinned: input.Pinned, Direct: input.Direct, Preview: input.Preview, Sort: input.Sort, Cursor: input.Cursor, Limit: input.Limit,
 		})
 		if err != nil {
 			return nil, mapNoteError(ctx, deps, err)
@@ -458,6 +459,14 @@ func mapNoteError(ctx context.Context, deps Dependencies, err error) error {
 		return p
 	case errors.Is(err, drive.ErrWikilinkUnavailable):
 		p := NewProblem(http.StatusConflict, "wikilink_unavailable", "This link already resolves, is ambiguous, or cannot create a Note at its destination.")
+		p.RequestID = logging.RequestIDFromContext(ctx)
+		return p
+	case errors.Is(err, drive.ErrUnknownNoteView):
+		p := NewProblem(http.StatusUnprocessableEntity, "invalid_note_view", "Choose a valid note view (all or recent).")
+		p.RequestID = logging.RequestIDFromContext(ctx)
+		return p
+	case errors.Is(err, drive.ErrInvalidNoteView):
+		p := NewProblem(http.StatusUnprocessableEntity, "invalid_note_view", "Recent view cannot be combined with folder, pinned, tag, or non-modified sort filters.")
 		p.RequestID = logging.RequestIDFromContext(ctx)
 		return p
 	case errors.Is(err, drive.ErrInvalidNoteTag):
