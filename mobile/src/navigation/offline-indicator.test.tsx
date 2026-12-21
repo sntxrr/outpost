@@ -120,7 +120,7 @@ const initialMetrics = {
 function renderWithTheme(node: React.ReactElement) {
   return render(
     <SafeAreaProvider initialMetrics={initialMetrics}>
-      <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+      <ThemeProvider initialPaletteId="graphite" initialMode="light">
         {node}
       </ThemeProvider>
     </SafeAreaProvider>,
@@ -138,7 +138,7 @@ describe('OfflineIndicator', () => {
 
     await view.rerender(
       <SafeAreaProvider initialMetrics={initialMetrics}>
-        <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+        <ThemeProvider initialPaletteId="graphite" initialMode="light">
           <OfflineIndicator
             reachability={{ status: 'unknown', lastReachableAt: null, reason: null }}
           />
@@ -149,7 +149,7 @@ describe('OfflineIndicator', () => {
 
     await view.rerender(
       <SafeAreaProvider initialMetrics={initialMetrics}>
-        <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+        <ThemeProvider initialPaletteId="graphite" initialMode="light">
           <OfflineIndicator
             reachability={{
               status: 'reconnecting',

@@ -7296,6 +7296,8 @@ export interface components {
         };
         AttendeeStatus: {
             email: string;
+            /** @description Whether this attendee matches the User (case-insensitively across ORGANIZER, Workspace Sending Identities, and synced Calendar account emails). */
+            is_self?: boolean;
             name?: string;
             /** @enum {string} */
             role?: "required" | "optional" | "chair" | "non_participant";
@@ -7463,6 +7465,8 @@ export interface components {
              * @description Number of active Tasks following this event.
              */
             following_task_count?: number;
+            /** @description Whether the event or occurrence has at least one attendee other than the User. For a 1-on-1 received invitation whose organizer is not listed as an attendee, has_guests is false while participation is non-empty; clients distinguishing solo Events from Received Invitations must check both has_guests and participation. */
+            has_guests?: boolean;
             icalendar: string;
             id: string;
             /** @description Optional private Outpost-only link back to a source Mail message. Strictly local to Outpost and never exported or synced externally. */
@@ -7512,6 +7516,8 @@ export interface components {
             /** @description Source time zone if the end could not be converted to an instant. */
             end_zone?: string;
             etag: string;
+            /** @description Whether the event or occurrence has at least one attendee other than the User. For a 1-on-1 received invitation whose organizer is not listed as an attendee, has_guests is false while participation is non-empty; clients distinguishing solo Events from Received Invitations must check both has_guests and participation. */
+            has_guests?: boolean;
             id: string;
             occurrence_details?: components["schemas"]["Details"];
             /**
@@ -44354,6 +44360,8 @@ export interface operations {
     listNotes: {
         parameters: {
             query?: {
+                /** @description Optional note view. Recent lists live, non-trashed notes sorted strictly by modified_at descending without pin boosting. */
+                view?: "all" | "recent";
                 /** @description Repeatable tag filter with OR semantics; matches notes carrying any specified inline or YAML tag or a nested descendant. Case-insensitive. */
                 tag?: string[] | null;
                 /** @description Optional Workspace Notes folder or descendant ID. */
@@ -44364,7 +44372,7 @@ export interface operations {
                 preview?: boolean;
                 /** @description List only notes directly in the selected folder. */
                 direct?: boolean;
-                /** @description Pins always come first. Created sorts by the time Outpost first indexed the file. */
+                /** @description Sort order for the default view (pins come first). Created sorts by the time Outpost first indexed the file. */
                 sort?: "modified" | "name" | "created";
                 /** @description Opaque pagination cursor. */
                 cursor?: string;

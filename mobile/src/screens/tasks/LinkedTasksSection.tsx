@@ -24,11 +24,10 @@ import {
 } from '@/navigation';
 import type { PendingChangesEngine, TaskLinkKind } from '@/queue';
 import type { CacheStore, DurableWave2StagingStore } from '@/storage';
-import { MODAL_SUPPORTED_ORIENTATIONS, shadowTokenToStyle } from '@/surfaces';
+import { MODAL_SUPPORTED_ORIENTATIONS } from '@/surfaces';
 import {
   chromeMetrics as designChromeMetrics,
   overlayScrim,
-  surfaceMetrics as allSurfaceMetrics,
   useTheme,
 } from '@/theme';
 
@@ -110,22 +109,15 @@ const LinkedTaskRow = memo(function LinkedTaskRow({
   onToggleDone,
   onOpen,
 }: LinkedTaskRowProps) {
-  const layout = useResponsiveLayout();
-  const { theme, surface } = useTheme();
+  const { theme, effectiveSurface } = useTheme();
   const { colors, radii, typography } = theme;
-  const effectiveSurface = layout.isPhone ? 'phone' : surface;
 
   const done = isTaskEffectivelyDone(task, today);
   const blocked = isTaskBlocked(task);
   const dueLabel = formatTaskDueLabel(task.due_date, task.due_time, today, dateTimePrefs);
   const isOverdue = Boolean(task.due_date && task.due_date < today && !done);
 
-  const rowRadius =
-    effectiveSurface === 'flat'
-      ? radii.none
-      : effectiveSurface === 'hybrid'
-        ? radii.xs
-        : radii.sm;
+  const rowRadius = effectiveSurface === 'flat' ? radii.none : radii.sm;
 
   return (
     <View
@@ -285,10 +277,9 @@ export const LinkedTasksSection = memo(function LinkedTasksSection({
   const queryClient = useQueryClient();
   const layout = useResponsiveLayout();
   const insets = useSafeAreaInsets();
-  const { theme, surface } = useTheme();
-  const { colors, colorMode, radii, shadows, spacing, typography } = theme;
-  const effectiveSurface = layout.isPhone ? 'phone' : surface;
-  const metrics = allSurfaceMetrics[effectiveSurface];
+  const { theme, effectiveSurface } = useTheme();
+  const { colors, colorMode, radii, spacing, typography } = theme;
+  const metrics = theme.surfaceMetrics;
 
   const apiClient =
     explicitApiClient !== undefined ? explicitApiClient : (coreRuntime?.apiClient ?? null);
@@ -453,42 +444,17 @@ export const LinkedTasksSection = memo(function LinkedTasksSection({
     return null;
   }
 
-  const isInsetCard = !layout.isPhone && effectiveSurface === 'inset';
-  const isHybrid = !layout.isPhone && effectiveSurface === 'hybrid';
-  const containerStyle = isInsetCard
-    ? {
-        backgroundColor: colors.bgElevated,
-        borderColor: colors.borderHairline,
-        borderWidth: 1,
-        borderRadius: radii.md,
-        padding: compact ? spacing.sm : spacing.md,
-      }
-    : isHybrid
-      ? {
-          backgroundColor: colors.bgSubtle,
-          borderColor: colors.borderHairline,
-          borderWidth: StyleSheet.hairlineWidth,
-          borderRadius: radii.sm,
-          padding: compact ? spacing.sm : spacing.md,
-        }
-      : {
-          backgroundColor: 'transparent',
-          borderTopColor: colors.borderHairline,
-          borderTopWidth: StyleSheet.hairlineWidth,
-          paddingVertical: compact ? spacing.xs : spacing.sm,
-        };
+  const containerStyle = {
+    backgroundColor: 'transparent',
+    borderTopColor: colors.borderHairline,
+    borderTopWidth: StyleSheet.hairlineWidth,
+    paddingVertical: compact ? spacing.xs : spacing.sm,
+  };
 
   const waitingHeading = contactName?.trim() ? `Waiting on ${contactName.trim()}` : 'Waiting on';
 
   return (
-    <View
-      testID={testID}
-      style={[
-        styles.section,
-        containerStyle,
-        isInsetCard ? shadowTokenToStyle(shadows.shadowSheet) : undefined,
-      ]}
-    >
+    <View testID={testID} style={[styles.section, containerStyle]}>
       {kind === 'contact' && waitingTasks.length > 0 ? (
         <View testID="contact-waiting-on-tasks" style={styles.group}>
           <View style={styles.groupHeader}>
@@ -666,9 +632,6 @@ export const LinkedTasksSection = memo(function LinkedTasksSection({
                     borderRadius: effectiveSurface === 'flat' ? radii.none : radii.lg,
                     paddingHorizontal: metrics.contentPaddingHorizontal > 0 ? 0 : 0,
                   },
-                  effectiveSurface === 'inset'
-                    ? shadowTokenToStyle(shadows.shadowOverlay)
-                    : undefined,
                 ]}
               >
                 <Suspense

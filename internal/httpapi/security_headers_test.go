@@ -224,7 +224,7 @@ func TestSPAHandlerDirectWrapsSecurityHeaders(t *testing.T) {
 	t.Parallel()
 
 	spa := httpapi.SPAHandler(fstest.MapFS{
-		"index.html": {Data: []byte("<!doctype html><html><body>App</body></html>")},
+		"index.html":  {Data: []byte("<!doctype html><html><body>App</body></html>")},
 		"assets/a.js": {Data: []byte("console.log(1);")},
 	})
 

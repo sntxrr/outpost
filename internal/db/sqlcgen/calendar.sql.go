@@ -297,11 +297,17 @@ func (q *Queries) ListCalendarColors(ctx context.Context, workspaceID string) ([
 }
 
 const listCalendarEvents = `-- name: ListCalendarEvents :many
-SELECT id, calendar_id, summary, starts_at, unresolved_start_zone, ends_at, unresolved_end_zone, editable_start, recurring, version,
-    CAST(CASE WHEN ends_at = '' THEN ical ELSE '' END AS TEXT) AS legacy_ical
-FROM calendar_events
-WHERE workspace_id = ?1 AND (starts_at, id) > (?2, ?3)
-ORDER BY starts_at, id LIMIT ?4
+SELECT e.id, e.calendar_id, e.summary, e.starts_at, e.unresolved_start_zone, e.ends_at, e.unresolved_end_zone,
+    e.editable_start, e.recurring, e.version,
+    c.read_only AS calendar_read_only,
+    c.sync_connection_id AS calendar_sync_connection_id,
+    CAST(COALESCE(i.attendee_address, '') AS TEXT) AS invited_attendee_address,
+    CAST(CASE WHEN e.ends_at = '' OR instr(upper(e.ical), 'ATTENDEE') > 0 THEN e.ical ELSE '' END AS TEXT) AS projection_ical
+FROM calendar_events e
+JOIN calendars c ON c.workspace_id = e.workspace_id AND c.id = e.calendar_id
+LEFT JOIN calendar_event_invitations i ON i.workspace_id = e.workspace_id AND i.event_id = e.id
+WHERE e.workspace_id = ?1 AND (e.starts_at, e.id) > (?2, ?3)
+ORDER BY e.starts_at, e.id LIMIT ?4
 `
 
 type ListCalendarEventsParams struct {
@@ -312,17 +318,20 @@ type ListCalendarEventsParams struct {
 }
 
 type ListCalendarEventsRow struct {
-	ID                  string `json:"id"`
-	CalendarID          string `json:"calendar_id"`
-	Summary             string `json:"summary"`
-	StartsAt            string `json:"starts_at"`
-	UnresolvedStartZone string `json:"unresolved_start_zone"`
-	EndsAt              string `json:"ends_at"`
-	UnresolvedEndZone   string `json:"unresolved_end_zone"`
-	EditableStart       bool   `json:"editable_start"`
-	Recurring           bool   `json:"recurring"`
-	Version             int64  `json:"version"`
-	LegacyIcal          string `json:"legacy_ical"`
+	ID                       string         `json:"id"`
+	CalendarID               string         `json:"calendar_id"`
+	Summary                  string         `json:"summary"`
+	StartsAt                 string         `json:"starts_at"`
+	UnresolvedStartZone      string         `json:"unresolved_start_zone"`
+	EndsAt                   string         `json:"ends_at"`
+	UnresolvedEndZone        string         `json:"unresolved_end_zone"`
+	EditableStart            bool           `json:"editable_start"`
+	Recurring                bool           `json:"recurring"`
+	Version                  int64          `json:"version"`
+	CalendarReadOnly         bool           `json:"calendar_read_only"`
+	CalendarSyncConnectionID sql.NullString `json:"calendar_sync_connection_id"`
+	InvitedAttendeeAddress   string         `json:"invited_attendee_address"`
+	ProjectionIcal           string         `json:"projection_ical"`
 }
 
 func (q *Queries) ListCalendarEvents(ctx context.Context, arg ListCalendarEventsParams) ([]ListCalendarEventsRow, error) {
@@ -350,7 +359,10 @@ func (q *Queries) ListCalendarEvents(ctx context.Context, arg ListCalendarEvents
 			&i.EditableStart,
 			&i.Recurring,
 			&i.Version,
-			&i.LegacyIcal,
+			&i.CalendarReadOnly,
+			&i.CalendarSyncConnectionID,
+			&i.InvitedAttendeeAddress,
+			&i.ProjectionIcal,
 		); err != nil {
 			return nil, err
 		}

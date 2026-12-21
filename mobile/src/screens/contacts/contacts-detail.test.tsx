@@ -2238,7 +2238,7 @@ describe('ContactsScreen detail CRUD, delete confirmations, Undo toast, Trash, a
     const view = await render(
       <SafeAreaProvider initialMetrics={metrics}>
         <QueryClientProvider client={queryClient}>
-          <ThemeProvider initialMode="light" initialSurface="inset">
+          <ThemeProvider initialMode="light">
             <ContactsScreen
               apiClient={server.apiClient}
               capabilities={[MOBILE_CAPABILITIES.UNIFIED_CONTACTS]}
@@ -2342,7 +2342,7 @@ describe('ContactsScreen detail CRUD, delete confirmations, Undo toast, Trash, a
       const view = await render(
         <SafeAreaProvider initialMetrics={metrics}>
           <QueryClientProvider client={queryClient}>
-            <ThemeProvider initialMode={mode} initialSurface={surface}>
+            <ThemeProvider initialMode={mode}>
               <ContactsScreen
                 apiClient={server.apiClient}
                 capabilities={[MOBILE_CAPABILITIES.UNIFIED_CONTACTS]}

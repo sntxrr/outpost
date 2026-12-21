@@ -15,12 +15,10 @@ import {
 } from 'react-native';
 
 import type { CalendarDateTimePreferences } from '@/calendar-primitives';
-import { useResponsiveLayout } from '@/layout';
-import { MODAL_SUPPORTED_ORIENTATIONS, shadowTokenToStyle } from '@/surfaces';
+import { MODAL_SUPPORTED_ORIENTATIONS } from '@/surfaces';
 import {
   chromeMetrics as designChromeMetrics,
   overlayScrim,
-  surfaceMetrics as allSurfaceMetrics,
   useTheme,
 } from '@/theme';
 
@@ -79,11 +77,9 @@ export const TasksArchiveView = memo(function TasksArchiveView({
   onUnarchive,
   testID = 'tasks-archive-view',
 }: TasksArchiveViewProps) {
-  const layout = useResponsiveLayout();
-  const { theme, surface } = useTheme();
+  const { theme, effectiveSurface } = useTheme();
   const { colors, radii, spacing, typography } = theme;
-  const effectiveSurface = layout.isPhone ? 'phone' : surface;
-  const metrics = allSurfaceMetrics[effectiveSurface];
+  const metrics = theme.surfaceMetrics;
   const isCardSurface = metrics.itemUsesCard;
 
   const sections = useMemo<readonly ArchiveMonthGroup[]>(
@@ -418,11 +414,9 @@ export const TasksTrashView = memo(function TasksTrashView({
   onEmptyTrash,
   testID = 'tasks-trash-view',
 }: TasksTrashViewProps) {
-  const layout = useResponsiveLayout();
-  const { theme, surface } = useTheme();
-  const { colors, colorMode, radii, shadows, spacing, typography } = theme;
-  const effectiveSurface = layout.isPhone ? 'phone' : surface;
-  const metrics = allSurfaceMetrics[effectiveSurface];
+  const { theme, effectiveSurface } = useTheme();
+  const { colors, colorMode, radii, spacing, typography } = theme;
+  const metrics = theme.surfaceMetrics;
   const isCardSurface = metrics.itemUsesCard;
   const actionsDisabled = isOffline || busy;
 
@@ -645,10 +639,7 @@ export const TasksTrashView = memo(function TasksTrashView({
     );
   }
 
-  const dialogShadow =
-    effectiveSurface === 'inset' || effectiveSurface === 'hybrid'
-      ? shadowTokenToStyle(shadows.shadowOverlay)
-      : undefined;
+  const dialogShadow = undefined;
 
   return (
     <View style={styles.flex}>

@@ -13,7 +13,6 @@ import { Pressable, StyleSheet, Text, View, type LayoutChangeEvent } from 'react
 import { Gesture, GestureDetector } from 'react-native-gesture-handler';
 
 import type { CalendarDateTimePreferences } from '@/calendar-primitives';
-import { useResponsiveLayout } from '@/layout';
 import {
   shadowTokenToStyle,
   SwipeableRow,
@@ -24,7 +23,6 @@ import {
 } from '@/surfaces';
 import { TagPillList } from '@/tags';
 import {
-  surfaceMetrics as allSurfaceMetrics,
   useTheme,
 } from '@/theme';
 
@@ -149,11 +147,9 @@ export const TaskListRow = memo(function TaskListRow({
   simultaneousWithExternalGesture,
   blocksExternalGesture,
 }: TaskListRowProps) {
-  const layout = useResponsiveLayout();
-  const { theme, surface } = useTheme();
+  const { theme, effectiveSurface } = useTheme();
   const { colors, radii, shadows, spacing, typography } = theme;
-  const effectiveSurface = layout.isPhone ? 'phone' : surface;
-  const metrics = allSurfaceMetrics[effectiveSurface];
+  const metrics = theme.surfaceMetrics;
   const isCardSurface = metrics.itemUsesCard;
 
   const hasUnifiedLongPressDrag = Boolean(

@@ -185,7 +185,7 @@ async function renderPreview({
   const onOpenDetails = jest.fn();
   await render(
     <SafeAreaProvider initialMetrics={SAFE_AREA}>
-      <ThemeProvider initialMode="light" initialSurface="inset">
+      <ThemeProvider initialMode="light">
         <QueryClientProvider client={queryClient}>
           <DrivePreviewEnvProvider value={env.env}>
             <DrivePreviewHost

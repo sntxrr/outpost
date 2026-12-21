@@ -92,12 +92,10 @@ import {
   MODAL_SUPPORTED_ORIENTATIONS,
   PersonAvatar,
   SwipeDismissSheetScrollView,
-  shadowTokenToStyle,
   useSwipeDismissSheet,
 } from '@/surfaces';
 import {
   chromeMetrics as designChromeMetrics,
-  surfaceMetrics as allSurfaceMetrics,
   useTheme,
 } from '@/theme';
 
@@ -394,7 +392,7 @@ export function CalendarEventDetailPane({
   const insets = useSafeAreaInsets();
   const inAppShell = useOptionalShell() !== null;
   const hostSheet = useSwipeDismissSheet();
-  const { theme, surface } = useTheme();
+  const { theme } = useTheme();
   const handleCloseAction = useCallback(() => {
     if (hostSheet) {
       hostSheet.dismiss();
@@ -402,7 +400,7 @@ export function CalendarEventDetailPane({
     }
     onClose?.();
   }, [hostSheet, onClose]);
-  const { colors, radii, shadows, spacing, typography } = theme;
+  const { colors, radii, spacing, typography } = theme;
 
   const apiClient =
     explicitApiClient !== undefined ? explicitApiClient : (coreRuntime?.apiClient ?? null);
@@ -1146,24 +1144,11 @@ export function CalendarEventDetailPane({
     shouldPromptGuestCancel,
   ]);
 
-  // Surface-style framing tokens (3 distinct tablet Surface styles + single Phone look)
-  const effectiveSurface = layout.isPhone ? 'phone' : surface;
-  const metrics = allSurfaceMetrics[effectiveSurface];
-  const isInsetCardSurface = !layout.isPhone && effectiveSurface === 'inset';
-  const isHybridSurface = !layout.isPhone && effectiveSurface === 'hybrid';
-  const sectionRadius = isInsetCardSurface
-    ? radii.md
-    : isHybridSurface
-      ? radii.sm
-      : radii.none;
-  const sectionBg = isInsetCardSurface
-    ? colors.bgElevated
-    : isHybridSurface
-      ? colors.bgSubtle
-      : colors.bgCanvas;
-  const sectionShadow = isInsetCardSurface
-    ? shadowTokenToStyle(shadows.shadowSheet)
-    : undefined;
+  // Native mobile framing: single Phone look on phones, Flat Architectural on tablets.
+  const metrics = theme.surfaceMetrics;
+  const sectionRadius = radii.none;
+  const sectionBg = colors.bgCanvas;
+  const sectionShadow = undefined;
 
   // When presented as an in-shell phone detail view inside AppShell or inside SwipeDismissSheet,
   // avoid double-padding top/bottom insets that the host already accounts for.
@@ -1264,7 +1249,7 @@ export function CalendarEventDetailPane({
             {
               paddingHorizontal: metrics.contentPaddingHorizontal,
               paddingVertical: spacing.md,
-              gap: isInsetCardSurface ? spacing.md : spacing.sm,
+              gap: spacing.sm,
             },
           ]}
         >
@@ -1275,8 +1260,8 @@ export function CalendarEventDetailPane({
                 backgroundColor: sectionBg,
                 borderRadius: sectionRadius,
                 borderColor: colors.borderHairline,
-                borderWidth: isInsetCardSurface ? 1 : 0,
-                padding: isInsetCardSurface ? spacing.md : spacing.xs,
+                borderWidth: 0,
+                padding: spacing.xs,
               },
               sectionShadow,
             ]}
@@ -1306,8 +1291,8 @@ export function CalendarEventDetailPane({
                     backgroundColor: sectionBg,
                     borderRadius: sectionRadius,
                     borderColor: colors.borderHairline,
-                    borderWidth: isInsetCardSurface ? 1 : 0,
-                    padding: isInsetCardSurface ? spacing.md : spacing.xs,
+                    borderWidth: 0,
+                    padding: spacing.xs,
                   },
                   sectionShadow,
                 ]}
@@ -1507,7 +1492,7 @@ export function CalendarEventDetailPane({
           {
             paddingHorizontal: metrics.contentPaddingHorizontal,
             paddingVertical: spacing.md,
-            gap: isInsetCardSurface ? spacing.md : spacing.sm,
+            gap: spacing.sm,
           },
         ]}
       >
@@ -1540,8 +1525,8 @@ export function CalendarEventDetailPane({
               backgroundColor: sectionBg,
               borderRadius: sectionRadius,
               borderColor: colors.borderHairline,
-              borderWidth: isInsetCardSurface ? 1 : 0,
-              padding: isInsetCardSurface ? spacing.md : spacing.xs,
+              borderWidth: 0,
+              padding: spacing.xs,
             },
             sectionShadow,
           ]}
@@ -1613,7 +1598,7 @@ export function CalendarEventDetailPane({
           ) : null}
         </View>
 
-        {!isInsetCardSurface ? <HairlineDivider /> : null}
+        <HairlineDivider />
 
         {/* Conference, Location & Event URL links (strictly HTTPS-validated) */}
         {(safeConferenceUrl || activeDoc.location || safeEventUrl) ? (
@@ -1625,8 +1610,8 @@ export function CalendarEventDetailPane({
                 backgroundColor: sectionBg,
                 borderRadius: sectionRadius,
                 borderColor: colors.borderHairline,
-                borderWidth: isInsetCardSurface ? 1 : 0,
-                padding: isInsetCardSurface ? spacing.md : spacing.xs,
+                borderWidth: 0,
+                padding: spacing.xs,
               },
               sectionShadow,
             ]}
@@ -1759,8 +1744,8 @@ export function CalendarEventDetailPane({
                 backgroundColor: sectionBg,
                 borderRadius: sectionRadius,
                 borderColor: colors.borderHairline,
-                borderWidth: isInsetCardSurface ? 1 : 0,
-                padding: isInsetCardSurface ? spacing.md : spacing.xs,
+                borderWidth: 0,
+                padding: spacing.xs,
               },
               sectionShadow,
             ]}
@@ -1869,8 +1854,8 @@ export function CalendarEventDetailPane({
                 backgroundColor: sectionBg,
                 borderRadius: sectionRadius,
                 borderColor: colors.borderHairline,
-                borderWidth: isInsetCardSurface ? 1 : 0,
-                padding: isInsetCardSurface ? spacing.md : spacing.xs,
+                borderWidth: 0,
+                padding: spacing.xs,
               },
               sectionShadow,
             ]}
@@ -1901,8 +1886,8 @@ export function CalendarEventDetailPane({
                 backgroundColor: sectionBg,
                 borderRadius: sectionRadius,
                 borderColor: colors.borderHairline,
-                borderWidth: isInsetCardSurface ? 1 : 0,
-                padding: isInsetCardSurface ? spacing.md : spacing.xs,
+                borderWidth: 0,
+                padding: spacing.xs,
               },
               sectionShadow,
             ]}
@@ -1926,8 +1911,8 @@ export function CalendarEventDetailPane({
                 backgroundColor: sectionBg,
                 borderRadius: sectionRadius,
                 borderColor: colors.borderHairline,
-                borderWidth: isInsetCardSurface ? 1 : 0,
-                padding: isInsetCardSurface ? spacing.md : spacing.xs,
+                borderWidth: 0,
+                padding: spacing.xs,
               },
               sectionShadow,
             ]}
@@ -1957,8 +1942,8 @@ export function CalendarEventDetailPane({
                   backgroundColor: sectionBg,
                   borderRadius: sectionRadius,
                   borderColor: colors.borderHairline,
-                  borderWidth: isInsetCardSurface ? 1 : 0,
-                  padding: isInsetCardSurface ? spacing.md : spacing.xs,
+                  borderWidth: 0,
+                  padding: spacing.xs,
                 },
                 sectionShadow,
               ]}

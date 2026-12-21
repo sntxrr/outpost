@@ -36,9 +36,8 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { scheduleOnRN } from 'react-native-worklets';
 
 import { useResponsiveLayout } from '../layout';
-import { useTheme, type PaletteColors, type PaletteShadows, type radii as RadiiTokens } from '../theme';
+import { useTheme, type PaletteColors, type radii as RadiiTokens } from '../theme';
 import { MODAL_SUPPORTED_ORIENTATIONS } from './modal-orientations';
-import { shadowTokenToStyle } from './shadows';
 import {
   SHEET_ACTIVE_OFFSET_Y,
   SHEET_CLOSE_SPRING_CONFIG,
@@ -53,6 +52,7 @@ import {
   type SwipeDismissSheetDetent,
 } from './swipe-dismiss-sheet-math';
 import { useKeyboardHeight } from './useKeyboardHeight';
+import { ToastHost } from './ToastHost';
 
 type NativeScrollGesture = ReturnType<typeof Gesture.Native>;
 
@@ -211,8 +211,8 @@ function SwipeDismissSheetHost({
   testID = 'swipe-dismiss-sheet',
   sheetTestID,
 }: SwipeDismissSheetHostProps) {
-  const { theme, surface } = useTheme();
-  const { colors, radii, shadows, spacing } = theme;
+  const { theme } = useTheme();
+  const { colors, radii, spacing } = theme;
   const layout = useResponsiveLayout();
   const insets = useSafeAreaInsets();
   const rawKeyboardHeight = useKeyboardHeight();
@@ -621,7 +621,7 @@ function SwipeDismissSheetHost({
         paddingRight: insets.right,
         paddingBottom: keyboardHeight > 0 ? spacing.sm : Math.max(insets.bottom, spacing.md),
       }
-    : resolveTabletCardStyle(surface, colors, shadows, radii, spacing.md);
+    : resolveTabletCardStyle(colors, radii, spacing.md);
 
   const resolvedSheetTestID = sheetTestID ?? `${testID}-sheet`;
 
@@ -695,39 +695,16 @@ function SwipeDismissSheetHost({
       onRequestClose={dismiss}
     >
       {hostContent}
+      <ToastHost modalOverlay />
     </Modal>
   );
 }
 
 function resolveTabletCardStyle(
-  surface: string,
   colors: PaletteColors,
-  shadows: PaletteShadows,
   radii: typeof RadiiTokens,
   bottomPadding: number,
 ): ViewStyle {
-  if (surface === 'inset') {
-    return {
-      ...shadowTokenToStyle(shadows.shadowOverlay),
-      width: '100%',
-      backgroundColor: colors.bgElevated,
-      borderRadius: radii.lg,
-      borderWidth: 1,
-      borderColor: colors.borderHairline,
-      paddingBottom: bottomPadding,
-    };
-  }
-  if (surface === 'hybrid') {
-    return {
-      ...shadowTokenToStyle(shadows.shadowOverlay),
-      width: '100%',
-      backgroundColor: colors.bgCanvas,
-      borderRadius: radii.sheet,
-      borderWidth: 1,
-      borderColor: colors.borderHairline,
-      paddingBottom: bottomPadding,
-    };
-  }
   return {
     width: '100%',
     backgroundColor: colors.bgCanvas,

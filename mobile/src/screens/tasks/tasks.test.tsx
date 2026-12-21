@@ -601,7 +601,6 @@ function renderUi(
       <ThemeProvider
         initialPaletteId="graphite"
         initialMode={options.mode ?? 'light'}
-        initialSurface={options.surface ?? 'inset'}
       >
         {ui}
       </ThemeProvider>
@@ -1150,7 +1149,6 @@ async function renderTasksScreen(
         <ThemeProvider
           initialPaletteId="graphite"
           initialMode={options.mode ?? 'light'}
-          initialSurface={options.surface ?? 'inset'}
         >
           {content}
         </ThemeProvider>
@@ -1603,7 +1601,7 @@ describe('Tasks Slice 5: Full TasksScreen integration, views, swipes, offline, m
     ).toBe(4);
   });
 
-  it('renders concrete per-style visual diffs across all 3 tablet Surface styles and single Phone look in Light & Dark modes, and honors renderBoardView seam', async () => {
+  it('renders Flat Architectural on tablets and single Phone look on phones in Light & Dark modes, and honors renderBoardView seam', async () => {
     const task = makeTask({
       id: 'tsk_surf',
       ref: 'T-30',
@@ -1611,53 +1609,13 @@ describe('Tasks Slice 5: Full TasksScreen integration, views, swipes, offline, m
     });
     const mockApi = createMockTasksApi({ boardTasks: [task] });
 
-    // Tablet 3 Surface styles x Light & Dark
+    // Tablet Flat Architectural x Light & Dark
     for (const mode of ['light', 'dark'] as const) {
       const tokens = getPaletteTokens('graphite', mode);
 
-      const insetView = await renderTasksScreen(
-        { apiClient: mockApi.apiClient, timezone: 'UTC', initialDisplayMode: 'list' },
-        { width: 1024, height: 768, surface: 'inset', mode },
-      );
-      await waitFor(() => {
-        expect(screen.getByTestId('task-list-row-tsk_surf')).toBeTruthy();
-      });
-      const insetSurface = StyleSheet.flatten(
-        screen.getByTestId('tasks-work-surface').props.style,
-      );
-      const insetRow = StyleSheet.flatten(
-        screen.getByTestId('task-list-row-tsk_surf').props.style,
-      );
-      expect(insetSurface.margin).toBe(12);
-      expect(insetSurface.borderRadius).toBe(10);
-      expect(insetSurface.shadowOpacity).toBeGreaterThan(0);
-      expect(insetRow.borderRadius).toBe(10);
-      expect(insetRow.backgroundColor).toBe(tokens.colors.bgElevated);
-      await insetView.view.unmount();
-
-      const hybridView = await renderTasksScreen(
-        { apiClient: mockApi.apiClient, timezone: 'UTC', initialDisplayMode: 'list' },
-        { width: 1024, height: 768, surface: 'hybrid', mode },
-      );
-      await waitFor(() => {
-        expect(screen.getByTestId('task-list-row-tsk_surf')).toBeTruthy();
-      });
-      const hybridSurface = StyleSheet.flatten(
-        screen.getByTestId('tasks-work-surface').props.style,
-      );
-      const hybridRow = StyleSheet.flatten(
-        screen.getByTestId('task-list-row-tsk_surf').props.style,
-      );
-      expect(hybridSurface.margin).toBe(12);
-      expect(hybridSurface.borderRadius).toBe(10);
-      expect(hybridSurface.shadowOpacity).toBeGreaterThan(0);
-      expect(hybridRow.borderRadius).toBe(0);
-      expect(hybridRow.backgroundColor).toBe(tokens.colors.bgCanvas);
-      await hybridView.view.unmount();
-
       const flatView = await renderTasksScreen(
         { apiClient: mockApi.apiClient, timezone: 'UTC', initialDisplayMode: 'list' },
-        { width: 1024, height: 768, surface: 'flat', mode },
+        { width: 1024, height: 768, mode },
       );
       await waitFor(() => {
         expect(screen.getByTestId('task-list-row-tsk_surf')).toBeTruthy();

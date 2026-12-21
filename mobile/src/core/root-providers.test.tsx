@@ -6,8 +6,16 @@ import { createOutpostClient } from '@outpost/api-client';
 import { focusManager, onlineManager, QueryClient, useQueryClient } from '@tanstack/react-query';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react-native';
 import React, { useEffect } from 'react';
-import { AppState, Text, View } from 'react-native';
+import { AppState, StyleSheet, Text, View } from 'react-native';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
+
+import { useRegisterBottomChromeInset } from '../layout';
+import {
+  TOAST_BOTTOM_GAP,
+  closeToast,
+  resetToastStore,
+  showToast,
+} from '../surfaces';
 
 import { createMemoryOutpostPushBridge } from '../../modules/outpost-push/src';
 import {
@@ -39,6 +47,7 @@ import {
   createNodeTextFileStore,
 } from '../storage/node-sqlite-adapter';
 import { useTheme } from '../theme';
+import { useDesktopSurfaceSync } from '../theme/desktop-surface-sync';
 import { AuthGate } from './auth-gate';
 import {
   type AuthCredentialRecord,
@@ -571,7 +580,8 @@ describe('Live RootProviders wiring & AuthGate (#1047)', () => {
       }) as unknown as typeof fetch;
 
       function LiveProbe() {
-        const { paletteId, mode, surface } = useTheme();
+        const { paletteId, mode } = useTheme();
+        const { desktopSurface } = useDesktopSurfaceSync();
         const authStore = useOptionalAuthStore();
         const mobileRuntime = useOptionalMobileRuntime();
         const qc = useQueryClient();
@@ -579,7 +589,7 @@ describe('Live RootProviders wiring & AuthGate (#1047)', () => {
 
         return (
           <View>
-            <Text testID="live-theme">{`${paletteId}|${mode}|${surface}`}</Text>
+            <Text testID="live-theme">{`${paletteId}|${mode}|${desktopSurface}`}</Text>
             <Text testID="live-store">{authStore ? 'present' : 'missing'}</Text>
             <Text testID="live-storage">{mobileRuntime?.storage ? 'open' : 'closed'}</Text>
             <Text testID="live-sync">{mobileRuntime?.syncEngine ? 'wired' : 'missing'}</Text>
@@ -892,12 +902,13 @@ describe('Live RootProviders wiring & AuthGate (#1047)', () => {
       }) as unknown as typeof fetch;
 
       function M1M3Probe() {
-        const { paletteId, mode, surface } = useTheme();
+        const { paletteId, mode } = useTheme();
+        const { desktopSurface } = useDesktopSurfaceSync();
         const mobileRuntime = useOptionalMobileRuntime();
         return (
           <View>
             <Text testID="m1-storage">{mobileRuntime?.storage ? 'open' : 'closed'}</Text>
-            <Text testID="m3-theme">{`${paletteId}|${mode}|${surface}`}</Text>
+            <Text testID="m3-theme">{`${paletteId}|${mode}|${desktopSurface}`}</Text>
           </View>
         );
       }
@@ -1163,10 +1174,11 @@ describe('Live RootProviders wiring & AuthGate (#1047)', () => {
         null;
 
       function L1Probe() {
-        const { paletteId, mode, surface } = useTheme();
+        const { paletteId, mode } = useTheme();
+        const { desktopSurface } = useDesktopSurfaceSync();
         capturedApiClient = useOutpostApiClient();
         capturedSyncEngine = useOptionalMobileRuntime()?.syncEngine ?? null;
-        return <Text testID="l1-theme">{`${paletteId}|${mode}|${surface}`}</Text>;
+        return <Text testID="l1-theme">{`${paletteId}|${mode}|${desktopSurface}`}</Text>;
       }
 
       const view = await render(
@@ -2144,6 +2156,47 @@ describe('Live RootProviders wiring & AuthGate (#1047)', () => {
     } finally {
       queryClient.clear();
       await rm(tempDir, { recursive: true, force: true, maxRetries: 3 });
+    }
+  });
+
+  it('mounts global ToastHost once in RootProviders and clears descendant bottom chrome heights', async () => {
+    function MockScreenChrome() {
+      useRegisterBottomChromeInset('tab-bar', 84, { consumesBottomSafeArea: true });
+      useRegisterBottomChromeInset('bulk-action-bar', 56);
+      return <View testID="mock-screen-chrome" />;
+    }
+
+    try {
+      const view = await render(
+        <SafeAreaProvider initialMetrics={initialMetrics}>
+          <RootProviders>
+            <MockScreenChrome />
+          </RootProviders>
+        </SafeAreaProvider>,
+      );
+
+      // No toast host rendered while idle.
+      expect(screen.queryByTestId('toast-host')).toBeNull();
+
+      await act(async () => {
+        showToast({ message: 'Moved "Agenda" to Trash', duration: 0 });
+      });
+
+      expect(screen.getAllByTestId('toast-host')).toHaveLength(1);
+      expect(screen.getByText('Moved "Agenda" to Trash')).toBeTruthy();
+      const hostStyle = StyleSheet.flatten(screen.getByTestId('toast-host').props.style);
+      expect(hostStyle.bottom).toBe(84 + 56 + TOAST_BOTTOM_GAP);
+
+      await act(async () => {
+        closeToast();
+      });
+      expect(screen.queryByTestId('toast-host')).toBeNull();
+
+      await view.unmount();
+    } finally {
+      await act(async () => {
+        resetToastStore();
+      });
     }
   });
 });

@@ -1,6 +1,12 @@
-import { paletteIds, palettes, resolveColorMode, resolveTheme } from './tokens';
+import { paletteIds, palettes, resolveColorMode, resolveTheme, surfaceMetrics } from './tokens';
 
 describe('mobile theme token resolution', () => {
+  it('exposes only phone and flat surfaceMetrics from the mobile theme module', () => {
+    expect(Object.keys(surfaceMetrics).sort()).toEqual(['flat', 'phone']);
+    expect('inset' in surfaceMetrics).toBe(false);
+    expect('hybrid' in surfaceMetrics).toBe(false);
+  });
+
   it('resolves all 14 palettes in both light and dark modes with valid colors and shadows', () => {
     expect(paletteIds).toHaveLength(14);
     for (const id of paletteIds) {
@@ -9,7 +15,6 @@ describe('mobile theme token resolution', () => {
           paletteId: id,
           mode,
           systemColorScheme: 'light',
-          surface: 'inset',
           isPhone: false,
         });
 
@@ -34,40 +39,36 @@ describe('mobile theme token resolution', () => {
     expect(resolveColorMode('dark', 'light')).toBe('dark');
   });
 
-  it('forces the single phone look on phones regardless of saved Surface style', () => {
-    for (const saved of ['inset', 'hybrid', 'flat'] as const) {
-      const phoneTheme = resolveTheme({
-        paletteId: 'graphite',
-        mode: 'light',
-        systemColorScheme: 'light',
-        surface: saved,
-        isPhone: true,
-      });
-      expect(phoneTheme.savedSurface).toBe(saved);
-      expect(phoneTheme.effectiveSurface).toBe('phone');
-      expect(phoneTheme.surfaceMetrics.workSurfaceMargin).toBe(0);
-      expect(phoneTheme.surfaceMetrics.workSurfaceRadius).toBe(0);
-      expect(phoneTheme.surfaceMetrics.workSurfaceUsesShadow).toBe(false);
-    }
+  it('locks phones to the single phone look and never exposes raw desktop surface on ResolvedTheme', () => {
+    const phoneTheme = resolveTheme({
+      paletteId: 'graphite',
+      mode: 'light',
+      systemColorScheme: 'light',
+      isPhone: true,
+    });
+    expect('savedSurface' in phoneTheme).toBe(false);
+    expect('surface' in phoneTheme).toBe(false);
+    expect(phoneTheme.effectiveSurface).toBe('phone');
+    expect(phoneTheme.surfaceMetrics.workSurfaceMargin).toBe(0);
+    expect(phoneTheme.surfaceMetrics.workSurfaceRadius).toBe(0);
+    expect(phoneTheme.surfaceMetrics.workSurfaceUsesShadow).toBe(false);
   });
 
-  it('unifies all tablets on Flat Architectural while preserving saved desktop Surface style', () => {
-    for (const saved of ['inset', 'hybrid', 'flat'] as const) {
-      const tabletTheme = resolveTheme({
-        paletteId: 'cobalt',
-        mode: 'dark',
-        systemColorScheme: 'dark',
-        surface: saved,
-        isPhone: false,
-      });
+  it('locks all native tablets to Flat Architectural without exposing raw desktop surface', () => {
+    const tabletTheme = resolveTheme({
+      paletteId: 'cobalt',
+      mode: 'dark',
+      systemColorScheme: 'dark',
+      isPhone: false,
+    });
 
-      expect(tabletTheme.savedSurface).toBe(saved);
-      expect(tabletTheme.effectiveSurface).toBe('flat');
-      expect(tabletTheme.surfaceMetrics.itemUsesCard).toBe(false);
-      expect(tabletTheme.surfaceMetrics.workSurfaceMargin).toBe(0);
-      expect(tabletTheme.surfaceMetrics.workSurfaceRadius).toBe(0);
-      expect(tabletTheme.surfaceMetrics.workSurfaceUsesShadow).toBe(false);
-      expect(tabletTheme.surfaceMetrics.usesHairlineDividers).toBe(true);
-    }
+    expect('savedSurface' in tabletTheme).toBe(false);
+    expect('surface' in tabletTheme).toBe(false);
+    expect(tabletTheme.effectiveSurface).toBe('flat');
+    expect(tabletTheme.surfaceMetrics.itemUsesCard).toBe(false);
+    expect(tabletTheme.surfaceMetrics.workSurfaceMargin).toBe(0);
+    expect(tabletTheme.surfaceMetrics.workSurfaceRadius).toBe(0);
+    expect(tabletTheme.surfaceMetrics.workSurfaceUsesShadow).toBe(false);
+    expect(tabletTheme.surfaceMetrics.usesHairlineDividers).toBe(true);
   });
 });

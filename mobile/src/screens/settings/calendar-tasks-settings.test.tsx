@@ -10,14 +10,11 @@ import type { CalendarResource } from '@/calendar-primitives';
 import type { AuthSessionProvider } from '@/core';
 import { requestSettingsSection, resetSettingsSectionRequest } from '@/navigation';
 import {
-  surfaceMetrics,
   ThemeProvider,
-  type EffectiveSurface,
   type ModePreference,
   type PaletteId,
   type SurfaceStyle,
 } from '@/theme';
-import * as themeTokens from '@/theme/tokens';
 
 import {
   buildCalendarPreferencePatchBody,
@@ -439,7 +436,6 @@ async function renderCalendarSettings(options: {
       <ThemeProvider
         initialPaletteId={options.paletteId ?? 'graphite'}
         initialMode={options.mode ?? 'light'}
-        initialSurface={options.surface ?? 'inset'}
       >
         <CalendarSettingsScreen
           apiClient={options.apiClient}
@@ -751,7 +747,6 @@ async function renderTasksSettings(options: {
       <ThemeProvider
         initialPaletteId={options.paletteId ?? 'graphite'}
         initialMode={options.mode ?? 'light'}
-        initialSurface={options.surface ?? 'inset'}
       >
         <TasksSettingsScreen apiClient={options.apiClient} />
       </ThemeProvider>
@@ -974,7 +969,7 @@ describe('Settings -> SettingsScreen Calendar & Tasks wiring and Surface parity'
           insets: { top: 20, right: 0, bottom: 20, left: 0 },
         }}
       >
-        <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="inset">
+        <ThemeProvider initialPaletteId="graphite" initialMode="light">
           <SettingsScreen />
         </ThemeProvider>
       </SafeAreaProvider>,
@@ -1037,7 +1032,6 @@ describe('Settings -> SettingsScreen Calendar & Tasks wiring and Surface parity'
           <ThemeProvider
             initialPaletteId="graphite"
             initialMode={cfg.mode}
-            initialSurface={cfg.surface}
           >
             <SettingsScreen initialSection="calendar" />
           </ThemeProvider>
@@ -1076,7 +1070,6 @@ describe('Settings -> SettingsScreen Calendar & Tasks wiring and Surface parity'
           <ThemeProvider
             initialPaletteId="graphite"
             initialMode={cfg.mode}
-            initialSurface={cfg.surface}
           >
             <SettingsScreen initialSection="tasks" />
           </ThemeProvider>
@@ -1106,10 +1099,8 @@ describe('Settings -> SettingsScreen Calendar & Tasks wiring and Surface parity'
     expect(lightBgs[0]).not.toBe(darkBgs[0]);
   });
 
-  it('differentiates Inset & Cards, Inset & Flat, Flat Architectural, and Phone look geometry in Light and Dark modes', async () => {
-    const realResolveTheme = themeTokens.resolveTheme;
+  it('renders Flat Architectural on tablets and Phone look on phones in Light and Dark modes', async () => {
     const cases: readonly {
-      readonly effectiveSurface: EffectiveSurface;
       readonly width: number;
       readonly height: number;
       readonly mode: ModePreference;
@@ -1120,51 +1111,6 @@ describe('Settings -> SettingsScreen Calendar & Tasks wiring and Surface parity'
       readonly expectedRowCardBorderWidth: number | undefined;
     }[] = [
       {
-        effectiveSurface: 'inset',
-        width: 1024,
-        height: 768,
-        mode: 'light',
-        expectedMargin: 12,
-        expectedSurfaceRadius: 10,
-        expectedRowRadius: 10,
-        expectedRowPaddingHorizontal: 16,
-        expectedRowCardBorderWidth: 1,
-      },
-      {
-        effectiveSurface: 'inset',
-        width: 1024,
-        height: 768,
-        mode: 'dark',
-        expectedMargin: 12,
-        expectedSurfaceRadius: 10,
-        expectedRowRadius: 10,
-        expectedRowPaddingHorizontal: 16,
-        expectedRowCardBorderWidth: 1,
-      },
-      {
-        effectiveSurface: 'hybrid',
-        width: 1024,
-        height: 768,
-        mode: 'light',
-        expectedMargin: 12,
-        expectedSurfaceRadius: 10,
-        expectedRowRadius: 0,
-        expectedRowPaddingHorizontal: 16,
-        expectedRowCardBorderWidth: undefined,
-      },
-      {
-        effectiveSurface: 'hybrid',
-        width: 1024,
-        height: 768,
-        mode: 'dark',
-        expectedMargin: 12,
-        expectedSurfaceRadius: 10,
-        expectedRowRadius: 0,
-        expectedRowPaddingHorizontal: 16,
-        expectedRowCardBorderWidth: undefined,
-      },
-      {
-        effectiveSurface: 'flat',
         width: 1024,
         height: 768,
         mode: 'light',
@@ -1175,7 +1121,6 @@ describe('Settings -> SettingsScreen Calendar & Tasks wiring and Surface parity'
         expectedRowCardBorderWidth: undefined,
       },
       {
-        effectiveSurface: 'flat',
         width: 1024,
         height: 768,
         mode: 'dark',
@@ -1186,7 +1131,6 @@ describe('Settings -> SettingsScreen Calendar & Tasks wiring and Surface parity'
         expectedRowCardBorderWidth: undefined,
       },
       {
-        effectiveSurface: 'phone',
         width: 375,
         height: 812,
         mode: 'light',
@@ -1197,7 +1141,6 @@ describe('Settings -> SettingsScreen Calendar & Tasks wiring and Surface parity'
         expectedRowCardBorderWidth: undefined,
       },
       {
-        effectiveSurface: 'phone',
         width: 375,
         height: 812,
         mode: 'dark',
@@ -1218,14 +1161,6 @@ describe('Settings -> SettingsScreen Calendar & Tasks wiring and Surface parity'
         scale: 2,
         fontScale: 1,
       });
-      jest.spyOn(themeTokens, 'resolveTheme').mockImplementation((input) => {
-        const base = realResolveTheme(input);
-        return {
-          ...base,
-          effectiveSurface: c.effectiveSurface,
-          surfaceMetrics: surfaceMetrics[c.effectiveSurface],
-        };
-      });
 
       const calView = await render(
         <SafeAreaProvider
@@ -1234,11 +1169,7 @@ describe('Settings -> SettingsScreen Calendar & Tasks wiring and Surface parity'
             insets: { top: 20, right: 0, bottom: 20, left: 0 },
           }}
         >
-          <ThemeProvider
-            initialPaletteId="graphite"
-            initialMode={c.mode}
-            initialSurface={c.effectiveSurface === 'phone' ? 'inset' : c.effectiveSurface}
-          >
+          <ThemeProvider initialPaletteId="graphite" initialMode={c.mode}>
             <CalendarSettingsScreen />
           </ThemeProvider>
         </SafeAreaProvider>,
@@ -1266,11 +1197,7 @@ describe('Settings -> SettingsScreen Calendar & Tasks wiring and Surface parity'
             insets: { top: 20, right: 0, bottom: 20, left: 0 },
           }}
         >
-          <ThemeProvider
-            initialPaletteId="graphite"
-            initialMode={c.mode}
-            initialSurface={c.effectiveSurface === 'phone' ? 'inset' : c.effectiveSurface}
-          >
+          <ThemeProvider initialPaletteId="graphite" initialMode={c.mode}>
             <TasksSettingsScreen />
           </ThemeProvider>
         </SafeAreaProvider>,
@@ -1334,7 +1261,7 @@ describe('Settings -> SettingsScreen Calendar & Tasks wiring and Surface parity'
         initialMetrics={{ frame: { x: 0, y: 0, width: 390, height: 844 }, insets: { top: 20, right: 0, bottom: 20, left: 0 } }}
       >
         <QueryClientProvider client={qc1}>
-          <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="inset">
+          <ThemeProvider initialPaletteId="graphite" initialMode="light">
             <CalendarSettingsScreen apiClient={makeClient({ userEnabled: true, adminAllowed: true })} calendars={[]} />
           </ThemeProvider>
         </QueryClientProvider>
@@ -1355,7 +1282,7 @@ describe('Settings -> SettingsScreen Calendar & Tasks wiring and Surface parity'
         initialMetrics={{ frame: { x: 0, y: 0, width: 390, height: 844 }, insets: { top: 20, right: 0, bottom: 20, left: 0 } }}
       >
         <QueryClientProvider client={qc2}>
-          <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="inset">
+          <ThemeProvider initialPaletteId="graphite" initialMode="light">
             <CalendarSettingsScreen apiClient={makeClient({ userEnabled: false, adminAllowed: true })} calendars={[]} />
           </ThemeProvider>
         </QueryClientProvider>
@@ -1373,7 +1300,7 @@ describe('Settings -> SettingsScreen Calendar & Tasks wiring and Surface parity'
         initialMetrics={{ frame: { x: 0, y: 0, width: 390, height: 844 }, insets: { top: 20, right: 0, bottom: 20, left: 0 } }}
       >
         <QueryClientProvider client={qc3}>
-          <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="inset">
+          <ThemeProvider initialPaletteId="graphite" initialMode="light">
             <CalendarSettingsScreen apiClient={makeClient({ userEnabled: true, adminAllowed: false })} calendars={[]} />
           </ThemeProvider>
         </QueryClientProvider>

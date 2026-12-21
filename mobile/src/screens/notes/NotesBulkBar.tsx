@@ -4,8 +4,7 @@ import React, { useMemo, useRef, useState } from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
-import { useResponsiveLayout } from '@/layout';
-import { shadowTokenToStyle, SwipeDismissSheet, SwipeDismissSheetScrollView } from '@/surfaces';
+import { SwipeDismissSheet, SwipeDismissSheetScrollView } from '@/surfaces';
 import { TagPicker, type SharedTag } from '@/tags';
 import { chromeMetrics as designChromeMetrics, useTheme } from '@/theme';
 
@@ -68,11 +67,9 @@ export function NotesBulkBar({
   onDelete,
   onClear,
 }: NotesBulkBarProps) {
-  const layout = useResponsiveLayout();
   const insets = useSafeAreaInsets();
-  const { theme, surface } = useTheme();
-  const { colors, radii, shadows, spacing, typography } = theme;
-  const effectiveSurface = layout.isPhone ? 'phone' : surface;
+  const { theme, effectiveSurface } = useTheme();
+  const { colors, radii, spacing, typography } = theme;
   const [sheet, setSheet] = useState<Sheet>(null);
   const [tagging, setTagging] = useState(false);
   const [pickerTags, setPickerTags] = useState<string[] | null>(null);
@@ -90,10 +87,6 @@ export function NotesBulkBar({
   }
 
   const floating = effectiveSurface !== 'phone';
-  const barShadow =
-    effectiveSurface === 'inset' || effectiveSurface === 'hybrid'
-      ? shadowTokenToStyle(shadows.shadowOverlay)
-      : undefined;
   const buttonRadius = effectiveSurface === 'flat' ? radii.xs : radii.sm;
 
   const iconButton = (
@@ -171,7 +164,6 @@ export function NotesBulkBar({
                 borderTopWidth: 1,
                 paddingBottom: Math.max(spacing.xs, insets.bottom),
               },
-          barShadow,
         ]}
       >
         <Pressable

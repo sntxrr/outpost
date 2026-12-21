@@ -6,16 +6,14 @@ import {
   paletteNames,
   radii,
   spacing,
-  surfaceMetrics,
+  surfaceMetrics as designSurfaceMetrics,
   typography,
-  type EffectiveSurface,
   type ModePreference,
   type PaletteColors,
   type PaletteId,
   type PaletteShadows,
   type ResolvedColorMode,
   type SurfaceMetrics,
-  type SurfaceStyle,
 } from '@outpost/design-tokens';
 
 export {
@@ -23,16 +21,13 @@ export {
   chromeMetrics,
   fontFamilies,
   getPaletteTokens,
-  layout,
   overlayScrim,
   paletteIds,
   paletteNames,
   palettes,
   radii,
   spacing,
-  surfaceMetrics,
   typography,
-  type EffectiveSurface,
   type ModePreference,
   type PaletteColors,
   type PaletteDefinition,
@@ -46,11 +41,33 @@ export {
   type TypeStyle,
 } from '@outpost/design-tokens';
 
+/**
+ * Native mobile renders exclusively in the single edge-to-edge `'phone'` look on
+ * phones and `'flat'` (Flat Architectural) on tablets (ADR-0008, ADR-0035).
+ */
+export type MobileEffectiveSurface = 'phone' | 'flat';
+
+/**
+ * Mobile surface metrics narrowed strictly to `'phone'` and `'flat'` so desktop
+ * `'inset'` / `'hybrid'` framing cannot be read via `@/theme`.
+ */
+export const surfaceMetrics = {
+  flat: designSurfaceMetrics.flat,
+  phone: designSurfaceMetrics.phone,
+} as const satisfies Record<MobileEffectiveSurface, SurfaceMetrics>;
+
+export const layout = {
+  breakpoints,
+  spacing,
+  radii,
+  chromeMetrics,
+  surfaceMetrics,
+} as const;
+
 export interface ThemeResolutionInput {
   readonly paletteId: PaletteId;
   readonly mode: ModePreference;
   readonly systemColorScheme: ResolvedColorMode | null | undefined;
-  readonly surface: SurfaceStyle;
   readonly isPhone: boolean;
 }
 
@@ -59,8 +76,7 @@ export interface ResolvedTheme {
   readonly paletteName: string;
   readonly mode: ModePreference;
   readonly colorMode: ResolvedColorMode;
-  readonly savedSurface: SurfaceStyle;
-  readonly effectiveSurface: EffectiveSurface;
+  readonly effectiveSurface: MobileEffectiveSurface;
   readonly colors: PaletteColors;
   readonly shadows: PaletteShadows;
   readonly surfaceMetrics: SurfaceMetrics;
@@ -85,16 +101,14 @@ export function resolveColorMode(
 export function resolveTheme(input: ThemeResolutionInput): ResolvedTheme {
   const colorMode = resolveColorMode(input.mode, input.systemColorScheme);
   const tokens = getPaletteTokens(input.paletteId, colorMode);
-  // Mobile unifies on Flat Architectural everywhere (single phone look on phones,
-  // full-bleed Flat Architectural on tablets) while preserving saved desktop Surface preference.
-  const effectiveSurface: EffectiveSurface = input.isPhone ? 'phone' : 'flat';
+  // Native mobile locks phones to the single phone look and tablets to Flat Architectural.
+  const effectiveSurface: MobileEffectiveSurface = input.isPhone ? 'phone' : 'flat';
 
   return {
     paletteId: input.paletteId,
     paletteName: paletteNames[input.paletteId],
     mode: input.mode,
     colorMode,
-    savedSurface: input.surface,
     effectiveSurface,
     colors: tokens.colors,
     shadows: tokens.shadows,

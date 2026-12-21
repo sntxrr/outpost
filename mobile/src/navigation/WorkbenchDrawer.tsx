@@ -109,9 +109,7 @@ import { TagPicker } from '@/tags/TagPicker';
 import { TagPillList } from '@/tags/TagPillList';
 import {
   overlayScrim,
-  surfaceMetrics as allSurfaceMetrics,
   useTheme,
-  type SurfaceStyle,
 } from '@/theme';
 
 import type { ShellRouteId } from './apps';
@@ -259,7 +257,6 @@ interface WorkbenchTaskRowProps {
   readonly task: TaskResource;
   readonly today: string;
   readonly dateTimePrefs: Partial<CalendarDateTimePreferences>;
-  readonly surface: SurfaceStyle;
   readonly isLast: boolean;
   readonly disabled: boolean;
   readonly dragEnabled: boolean;
@@ -285,7 +282,6 @@ const WorkbenchTaskRow = memo(function WorkbenchTaskRow({
   task,
   today,
   dateTimePrefs,
-  surface,
   isLast,
   disabled,
   dragEnabled,
@@ -308,8 +304,6 @@ const WorkbenchTaskRow = memo(function WorkbenchTaskRow({
 }: WorkbenchTaskRowProps) {
   const { theme } = useTheme();
   const { colors, radii, shadows, spacing, typography } = theme;
-  const metrics = allSurfaceMetrics[surface];
-  const isCardSurface = metrics.itemUsesCard;
 
   const [dragOffset, setDragOffset] = useState<{ readonly x: number; readonly y: number } | null>(
     null,
@@ -380,7 +374,7 @@ const WorkbenchTaskRow = memo(function WorkbenchTaskRow({
   const dueLabel = formatTaskDueLabel(task.due_date, task.due_time, today, dateTimePrefs);
   const isOverdue = Boolean(!isDone && task.due_date && today && task.due_date < today);
   const isDueToday = Boolean(!isDone && task.due_date && task.due_date === today);
-  const pillRadius = surface === 'flat' ? radii.xs : radii.sm;
+  const pillRadius = radii.xs;
 
   const rightActions = useMemo<readonly SwipeableRowAction[]>(
     () => [
@@ -436,11 +430,7 @@ const WorkbenchTaskRow = memo(function WorkbenchTaskRow({
     [disabled, onDelete, onSnooze, task],
   );
 
-  const baseBackgroundColor = blocked
-    ? colors.waitingSurface
-    : isCardSurface
-      ? colors.bgElevated
-      : colors.bgCanvas;
+  const baseBackgroundColor = blocked ? colors.waitingSurface : colors.bgCanvas;
 
   const isVisuallyLifted = lifted || dragOffset !== null;
   const liftedShadow = isVisuallyLifted
@@ -457,14 +447,7 @@ const WorkbenchTaskRow = memo(function WorkbenchTaskRow({
       }
     : undefined;
 
-  const rowOuterStyle: ViewStyle | undefined = isCardSurface
-    ? {
-        marginHorizontal: spacing.sm,
-        marginBottom: isLast ? 0 : metrics.itemGap,
-        borderRadius: metrics.itemRadius,
-        overflow: 'hidden',
-      }
-    : undefined;
+  const rowOuterStyle: ViewStyle | undefined = undefined;
 
   const rowContent = (
     <View
@@ -487,25 +470,14 @@ const WorkbenchTaskRow = memo(function WorkbenchTaskRow({
         accessibilityLabel={`${task.title}, ${isDone ? 'Completed' : 'Open'}`}
         style={({ pressed }) => [
           styles.taskRowSurface,
-          isCardSurface
-            ? {
-                borderRadius: metrics.itemRadius,
-                borderWidth: 1,
-                borderColor: isVisuallyLifted
-                  ? colors.selectionBorder
-                  : colors.borderHairline,
-                backgroundColor: pressed ? colors.bgHover : baseBackgroundColor,
-                paddingHorizontal: spacing.md,
-                paddingVertical: spacing.sm + 2,
-              }
-            : {
-                borderRadius: 0,
-                borderBottomWidth: isLast ? 0 : 1,
-                borderBottomColor: colors.borderHairline,
-                backgroundColor: pressed ? colors.bgHover : baseBackgroundColor,
-                paddingHorizontal: spacing.md,
-                paddingVertical: spacing.sm + 2,
-              },
+          {
+            borderRadius: 0,
+            borderBottomWidth: isLast ? 0 : 1,
+            borderBottomColor: colors.borderHairline,
+            backgroundColor: pressed ? colors.bgHover : baseBackgroundColor,
+            paddingHorizontal: spacing.md,
+            paddingVertical: spacing.sm + 2,
+          },
           isVisuallyLifted && styles.rowLifted,
           liftedTransformStyle,
           liftedShadow,
@@ -545,7 +517,7 @@ const WorkbenchTaskRow = memo(function WorkbenchTaskRow({
                 style={[
                   styles.circleCheck,
                   {
-                    borderRadius: surface === 'flat' ? radii.xs : radii.pill,
+                    borderRadius: radii.xs,
                     borderColor: isDone ? colors.accent : colors.borderStrong,
                     backgroundColor: isDone ? colors.accent : 'transparent',
                   },
@@ -785,9 +757,8 @@ function WorkbenchDrawerInner({
   onScratchpadFocusHandled,
   notesStagingStore: explicitNotesStagingStore,
 }: WorkbenchDrawerProps) {
-  const { theme, surface } = useTheme();
+  const { theme } = useTheme();
   const { colors, colorMode, shadows, spacing, radii, typography } = theme;
-  const metrics = allSurfaceMetrics[surface];
   const queryClient = useQueryClient();
   const coreRuntime = useOptionalCoreRuntime();
   const mobileRuntime = useOptionalMobileRuntime();
@@ -1705,7 +1676,7 @@ function WorkbenchDrawerInner({
     }
   }, []);
 
-  const dragRowGap = metrics.itemUsesCard ? metrics.itemGap : 0;
+  const dragRowGap = 0;
 
   const handleDragLift = useCallback((task: TaskResource) => {
     setOpenSwipeRow(null);
@@ -1816,52 +1787,14 @@ function WorkbenchDrawerInner({
     [dateTimePrefs.dateFormat, dateTimePrefs.timeFormat, explicitNow, snoozeTarget, timezone, today],
   );
 
-  // Surface-distinct styles across all 3 tablet Surface styles (`inset`, `hybrid`, `flat`).
-  // Docked, it sits in the row beside the App: margins instead of offsets, and the same sheet
-  // elevation as the App's work surface instead of the floating overlay shadow.
+  // Native mobile tablets lock to Flat Architectural (`effectiveSurface === 'flat'`).
   const drawerSurfaceStyle = useMemo<ViewStyle>(() => {
     if (docked) {
-      if (surface === 'flat') {
-        return {
-          backgroundColor: colors.bgSidebar,
-          borderRadius: 0,
-          borderLeftWidth: 1,
-          borderLeftColor: colors.borderStrong,
-        };
-      }
       return {
-        backgroundColor: surface === 'inset' ? colors.bgSubtle : colors.bgCanvas,
-        marginTop: metrics.workSurfaceMargin,
-        marginRight: metrics.workSurfaceMargin,
-        marginBottom: metrics.workSurfaceMargin,
-        borderRadius: metrics.workSurfaceRadius,
-        borderWidth: 1,
-        borderColor: colors.borderHairline,
-        ...(metrics.workSurfaceUsesShadow ? shadowTokenToStyle(shadows.shadowSheet) : null),
-      };
-    }
-    if (surface === 'inset') {
-      return {
-        backgroundColor: colors.bgSubtle,
-        top: metrics.workSurfaceMargin,
-        right: metrics.workSurfaceMargin,
-        bottom: metrics.workSurfaceMargin,
-        borderRadius: metrics.workSurfaceRadius,
-        borderWidth: 1,
-        borderColor: colors.borderHairline,
-        ...shadowTokenToStyle(shadows.shadowOverlay),
-      };
-    }
-    if (surface === 'hybrid') {
-      return {
-        backgroundColor: colors.bgCanvas,
-        top: metrics.workSurfaceMargin,
-        right: metrics.workSurfaceMargin,
-        bottom: metrics.workSurfaceMargin,
-        borderRadius: metrics.workSurfaceRadius,
-        borderWidth: 1,
-        borderColor: colors.borderHairline,
-        ...shadowTokenToStyle(shadows.shadowOverlay),
+        backgroundColor: colors.bgSidebar,
+        borderRadius: 0,
+        borderLeftWidth: 1,
+        borderLeftColor: colors.borderStrong,
       };
     }
     return {
@@ -1873,41 +1806,20 @@ function WorkbenchDrawerInner({
       borderLeftWidth: 1,
       borderLeftColor: colors.borderStrong,
     };
-  }, [colors, docked, metrics, shadows.shadowOverlay, shadows.shadowSheet, surface]);
+  }, [colors, docked]);
 
-  const calendarSurfaceStyle = useMemo<ViewStyle>(() => {
-    if (surface === 'inset') {
-      return {
-        backgroundColor: colors.bgElevated,
-        marginHorizontal: spacing.sm,
-        marginTop: spacing.sm,
-        borderRadius: radii.md,
-        borderWidth: 1,
-        borderColor: colors.borderHairline,
-        paddingHorizontal: spacing.sm + 2,
-        paddingVertical: spacing.sm,
-      };
-    }
-    if (surface === 'hybrid') {
-      return {
-        backgroundColor: colors.bgCanvas,
-        borderBottomWidth: 1,
-        borderBottomColor: colors.borderHairline,
-        paddingHorizontal: spacing.md,
-        paddingVertical: spacing.sm + 2,
-      };
-    }
-    return {
+  const calendarSurfaceStyle = useMemo<ViewStyle>(
+    () => ({
       backgroundColor: colors.bgSidebar,
       borderBottomWidth: 1,
       borderBottomColor: colors.borderStrong,
       paddingHorizontal: spacing.md,
       paddingVertical: spacing.sm + 2,
-    };
-  }, [colors, radii.md, spacing, surface]);
+    }),
+    [colors, spacing],
+  );
 
-  const isFloatingSheet = surface === 'inset' || surface === 'hybrid';
-  const dayPillRadius = surface === 'flat' ? radii.xs : 12;
+  const dayPillRadius = radii.xs;
 
   const renderSectionHeader = useCallback(
     ({ section }: { readonly section: WorkbenchSection }) => {
@@ -1934,11 +1846,7 @@ function WorkbenchDrawerInner({
             {
               backgroundColor: isStageDropHighlight
                 ? colors.selectionBg
-                : surface === 'inset'
-                  ? colors.bgSubtle
-                  : surface === 'flat'
-                    ? colors.bgSidebar
-                    : colors.bgCanvas,
+                : colors.bgSidebar,
               borderBottomColor: isStageDropHighlight
                 ? colors.accent
                 : colors.borderHairline,
@@ -1975,7 +1883,7 @@ function WorkbenchDrawerInner({
               styles.countBadge,
               {
                 backgroundColor: colors.badgeBg,
-                borderRadius: surface === 'flat' ? radii.xs : radii.pill,
+                borderRadius: radii.xs,
               },
             ]}
           >
@@ -2000,7 +1908,6 @@ function WorkbenchDrawerInner({
       liftedTaskId,
       radii,
       spacing.md,
-      surface,
       typography,
     ],
   );
@@ -2045,7 +1952,7 @@ function WorkbenchDrawerInner({
             styles.inlineAddBox,
             {
               paddingHorizontal: spacing.md,
-              backgroundColor: surface === 'inset' ? colors.bgElevated : colors.bgSubtle,
+              backgroundColor: colors.bgSubtle,
               borderBottomColor: colors.borderHairline,
             },
           ]}
@@ -2073,7 +1980,7 @@ function WorkbenchDrawerInner({
                 color: colors.textPrimary,
                 backgroundColor: colors.bgCanvas,
                 borderColor: inlineAddError ? colors.statusErr : colors.borderStrong,
-                borderRadius: surface === 'flat' ? radii.none : radii.sm,
+                borderRadius: radii.none,
               },
             ]}
           />
@@ -2095,7 +2002,7 @@ function WorkbenchDrawerInner({
                     {
                       backgroundColor: colors.selectionBg,
                       borderColor: colors.selectionBorder,
-                      borderRadius: surface === 'flat' ? radii.xs : radii.pill,
+                      borderRadius: radii.xs,
                     },
                   ]}
                 >
@@ -2140,7 +2047,7 @@ function WorkbenchDrawerInner({
                 styles.inlineSubmitBtn,
                 {
                   backgroundColor: colors.accent,
-                  borderRadius: surface === 'flat' ? radii.xs : radii.sm,
+                  borderRadius: radii.xs,
                   opacity: inlineAddSubmitting ? 0.6 : 1,
                 },
               ]}
@@ -2167,7 +2074,6 @@ function WorkbenchDrawerInner({
       parsedInlineAdd.chips,
       radii,
       spacing.md,
-      surface,
       typography,
     ],
   );
@@ -2210,7 +2116,6 @@ function WorkbenchDrawerInner({
         task={item}
         today={today}
         dateTimePrefs={dateTimePrefs}
-        surface={surface}
         isLast={index === section.data.length - 1}
         disabled={pendingTaskIds.has(item.id)}
         dragEnabled={filter.scope === 'columns' && activeStages.length > 0}
@@ -2251,7 +2156,6 @@ function WorkbenchDrawerInner({
       liftedTaskId,
       openSwipeRow,
       pendingTaskIds,
-      surface,
       today,
     ],
   );
@@ -2262,26 +2166,13 @@ function WorkbenchDrawerInner({
       accessibilityLabel={docked ? 'Workbench, docked' : 'Workbench'}
       style={[docked ? styles.drawerDocked : styles.drawer, drawerSurfaceStyle]}
     >
-      <View
-        style={[
-          styles.drawerInner,
-          isFloatingSheet && {
-            borderRadius: metrics.workSurfaceRadius,
-            overflow: 'hidden',
-          },
-        ]}
-      >
+      <View style={styles.drawerInner}>
         {/* Header: title, Pin-to-Dock (wide tablets), Close */}
         <View
           style={[
             styles.header,
             {
-              backgroundColor:
-                surface === 'inset'
-                  ? colors.bgElevated
-                  : surface === 'flat'
-                    ? colors.bgSidebar
-                    : colors.bgCanvas,
+              backgroundColor: colors.bgSidebar,
               borderBottomColor: colors.borderHairline,
               paddingHorizontal: spacing.md,
             },
@@ -2549,7 +2440,7 @@ function WorkbenchDrawerInner({
                 style={({ pressed }) => [
                   styles.filterTriggerBtn,
                   {
-                    borderRadius: surface === 'flat' ? radii.xs : radii.sm,
+                    borderRadius: radii.xs,
                     backgroundColor: filterPanelOpen
                       ? colors.selectionBg
                       : pressed
@@ -2579,8 +2470,7 @@ function WorkbenchDrawerInner({
                 style={[
                   styles.filterPanel,
                   {
-                    backgroundColor:
-                      surface === 'inset' ? colors.bgElevated : colors.bgSubtle,
+                    backgroundColor: colors.bgSubtle,
                     borderBottomColor: colors.borderHairline,
                     paddingHorizontal: spacing.md,
                     paddingVertical: spacing.sm,
@@ -2632,7 +2522,7 @@ function WorkbenchDrawerInner({
                         style={[
                           styles.scopePill,
                           {
-                            borderRadius: surface === 'flat' ? radii.xs : radii.sm,
+                            borderRadius: radii.xs,
                             borderColor: active
                               ? colors.selectionBorder
                               : colors.borderHairline,
@@ -2680,7 +2570,7 @@ function WorkbenchDrawerInner({
                             style={[
                               styles.filterChip,
                               {
-                                borderRadius: surface === 'flat' ? radii.xs : radii.pill,
+                                borderRadius: radii.xs,
                                 borderColor: checked
                                   ? colors.selectionBorder
                                   : colors.borderHairline,
@@ -2748,7 +2638,7 @@ function WorkbenchDrawerInner({
                             style={[
                               styles.filterChip,
                               {
-                                borderRadius: surface === 'flat' ? radii.xs : radii.pill,
+                                borderRadius: radii.xs,
                                 borderColor: selected
                                   ? colors.selectionBorder
                                   : colors.borderHairline,
@@ -2797,7 +2687,6 @@ function WorkbenchDrawerInner({
                   liftedTaskId,
                   dropTarget,
                   openSwipeRow,
-                  surface,
                 }}
                 keyExtractor={(item) => item.id}
                 renderItem={renderTaskItem}
@@ -2837,7 +2726,7 @@ function WorkbenchDrawerInner({
                       banner.kind === 'notice' && banner.isError
                         ? colors.statusErr
                         : colors.borderStrong,
-                    borderRadius: surface === 'flat' ? radii.xs : radii.md,
+                    borderRadius: radii.xs,
                     margin: spacing.sm,
                   },
                   shadowTokenToStyle(shadows.shadowOverlay),
@@ -3024,7 +2913,7 @@ function WorkbenchDrawerInner({
               {
                 backgroundColor: colors.bgElevated,
                 borderColor: colors.borderStrong,
-                borderRadius: surface === 'flat' ? radii.xs : radii.sheet,
+                borderRadius: radii.xs,
               },
               shadowTokenToStyle(shadows.shadowOverlay),
             ]}

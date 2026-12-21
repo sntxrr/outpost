@@ -14,7 +14,7 @@ import {
   resolveDomEditorThemeTokens,
   type DomEditorThemeTokens,
 } from '@/editor-dom';
-import type { ResolvedTheme } from '@/theme';
+import type { MobileEffectiveSurface, ResolvedTheme } from '@/theme';
 
 export type {
   EditorMode,
@@ -59,7 +59,7 @@ export interface MarkdownDomThemeTokens extends DomEditorThemeTokens {
   readonly overlayBorder: string;
   readonly overlayRadius: string;
   readonly radiusSm: string;
-  readonly surfaceStyle: 'inset' | 'hybrid' | 'flat' | 'phone';
+  readonly surfaceStyle: MobileEffectiveSurface;
 }
 
 export function resolveMarkdownDomThemeTokens(
@@ -67,9 +67,7 @@ export function resolveMarkdownDomThemeTokens(
   isPhone: boolean,
 ): MarkdownDomThemeTokens {
   const base = resolveDomEditorThemeTokens(theme);
-  const surfaceStyle: MarkdownDomThemeTokens['surfaceStyle'] = isPhone
-    ? 'phone'
-    : theme.savedSurface;
+  const surfaceStyle: MobileEffectiveSurface = isPhone ? 'phone' : 'flat';
 
   return {
     ...base,

@@ -775,7 +775,7 @@ describe('EmailRow (virtualized row, avatars, density, account color bar, config
     const onOpenSwipeChange = jest.fn();
 
     const view = await render(
-      <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+      <ThemeProvider initialPaletteId="graphite" initialMode="light">
         <EmailRow
           item={item}
           selected={false}
@@ -845,7 +845,7 @@ describe('EmailRow (virtualized row, avatars, density, account color bar, config
 
     // Re-open tray and tap primary Archive button explicitly
     await view.rerender(
-      <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+      <ThemeProvider initialPaletteId="graphite" initialMode="light">
         <EmailRow
           item={item}
           selected={false}
@@ -896,7 +896,7 @@ describe('EmailBulkBar (Gmail-style 3 primary icons + overflow, omitting web-onl
           insets: { top: 0, right: 0, bottom: 0, left: 0 },
         }}
       >
-        <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+        <ThemeProvider initialPaletteId="graphite" initialMode="light">
           <EmailBulkBar
             selectedCount={2}
             totalCount={5}
@@ -1055,7 +1055,7 @@ describe('EmailDrawerContent (unified views, distinct Outbox vs Waiting to send,
           insets: { top: 0, right: 0, bottom: 0, left: 0 },
         }}
       >
-        <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+        <ThemeProvider initialPaletteId="graphite" initialMode="light">
           <EmailDrawerContent
             selection={{ kind: 'unified', id: 'all_inboxes' }}
             accounts={accounts}
@@ -1158,7 +1158,7 @@ describe('EmailListPane (virtualized SectionList/FlatList, collapsible buckets, 
 
     const onSelectItem = jest.fn();
     const view = await render(
-      <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+      <ThemeProvider initialPaletteId="graphite" initialMode="light">
         <EmailListPane
           selection={{ kind: 'unified', id: 'all_inboxes' }}
           items={items}
@@ -1227,7 +1227,7 @@ describe('EmailListPane (virtualized SectionList/FlatList, collapsible buckets, 
     const onEdit = jest.fn();
     const onConfirm24h = jest.fn();
     const wtsView = await render(
-      <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+      <ThemeProvider initialPaletteId="graphite" initialMode="light">
         <EmailListPane
           selection={{ kind: 'waiting_to_send' }}
           items={[]}
@@ -1302,7 +1302,7 @@ describe('EmailListPane (virtualized SectionList/FlatList, collapsible buckets, 
     };
 
     const view = await render(
-      <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+      <ThemeProvider initialPaletteId="graphite" initialMode="light">
         <EmailListPane
           selection={{ kind: 'unified', id: 'drafts' }}
           items={[]}
@@ -1394,7 +1394,7 @@ describe('EmailListPane (virtualized SectionList/FlatList, collapsible buckets, 
 
     const selectedIds = new Set<string>();
     const renderPane = (senderPhotos?: SenderPhotoRecord) => (
-      <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+      <ThemeProvider initialPaletteId="graphite" initialMode="light">
         <EmailListPane
           selection={{ kind: 'unified', id: 'all_inboxes' }}
           items={items}
@@ -1730,7 +1730,7 @@ describe('EmailScreen live integration (grouped vs flat, Pending Changes swipes,
             insets: { top: 0, right: 0, bottom: 0, left: 0 },
           }}
         >
-          <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="inset">
+          <ThemeProvider initialPaletteId="graphite" initialMode="light">
             <AppShell activeRoute="email" onNavigate={jest.fn()}>
               <EmailScreen
                 apiClient={apiClient}
@@ -1808,7 +1808,7 @@ describe('EmailScreen live integration (grouped vs flat, Pending Changes swipes,
             insets: { top: 0, right: 0, bottom: 0, left: 0 },
           }}
         >
-          <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+          <ThemeProvider initialPaletteId="graphite" initialMode="light">
             <AppShell activeRoute="email" onNavigate={jest.fn()}>
               <EmailScreen apiClient={apiClient} queryClient={queryClient} />
             </AppShell>
@@ -1858,7 +1858,6 @@ describe('EmailScreen live integration (grouped vs flat, Pending Changes swipes,
             <ThemeProvider
               initialPaletteId="graphite"
               initialMode={combo.mode}
-              initialSurface={combo.surface}
             >
               <AppShell activeRoute="email" onNavigate={jest.fn()}>
                 <EmailScreen apiClient={apiClient} queryClient={queryClient} />
@@ -1896,7 +1895,7 @@ describe('EmailScreen live integration (grouped vs flat, Pending Changes swipes,
             insets: { top: 0, right: 0, bottom: 0, left: 0 },
           }}
         >
-          <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="inset">
+          <ThemeProvider initialPaletteId="graphite" initialMode="light">
             <AppShell activeRoute="email" onNavigate={jest.fn()}>
               <EmailScreen apiClient={phoneApi} queryClient={phoneQueryClient} />
             </AppShell>

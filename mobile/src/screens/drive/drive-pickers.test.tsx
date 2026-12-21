@@ -126,7 +126,7 @@ describe('DriveFolderPickerSheet and DriveFilePickerSheet', () => {
 
     const first = await render(
       <SafeAreaProvider initialMetrics={SAFE_AREA_METRICS}>
-        <ThemeProvider initialMode="light" initialSurface="inset">
+        <ThemeProvider initialMode="light">
           <QueryClientProvider client={queryClient}>
             <DriveFolderPickerSheet
               visible
@@ -157,7 +157,7 @@ describe('DriveFolderPickerSheet and DriveFilePickerSheet', () => {
     const onConfirm2 = jest.fn();
     const second = await render(
       <SafeAreaProvider initialMetrics={SAFE_AREA_METRICS}>
-        <ThemeProvider initialMode="light" initialSurface="inset">
+        <ThemeProvider initialMode="light">
           <QueryClientProvider client={queryClient}>
             <DriveFolderPickerSheet
               visible
@@ -194,7 +194,7 @@ describe('DriveFolderPickerSheet and DriveFilePickerSheet', () => {
 
     const view = await render(
       <SafeAreaProvider initialMetrics={SAFE_AREA_METRICS}>
-        <ThemeProvider initialMode="light" initialSurface="inset">
+        <ThemeProvider initialMode="light">
           <QueryClientProvider client={queryClient}>
             <DriveFilePickerSheet
               visible
@@ -240,7 +240,7 @@ describe('DriveFolderPickerSheet and DriveFilePickerSheet', () => {
 
     const view = await render(
       <SafeAreaProvider initialMetrics={SAFE_AREA_METRICS}>
-        <ThemeProvider initialMode="light" initialSurface="inset">
+        <ThemeProvider initialMode="light">
           <QueryClientProvider client={queryClient}>
             <DriveFilePickerSheet
               visible

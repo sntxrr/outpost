@@ -33,7 +33,6 @@ import {
 } from 'react-native';
 
 import type { CalendarDateTimePreferences } from '@/calendar-primitives';
-import { useResponsiveLayout } from '@/layout';
 import type {
   PendingChangesEngine,
   TaskFollowInputPayload,
@@ -291,11 +290,9 @@ export const TasksQuickAddSheet = memo(function TasksQuickAddSheet({
   onClose,
   testID = 'tasks-quick-add-sheet',
 }: TasksQuickAddSheetProps) {
-  const layout = useResponsiveLayout();
   const queryClient = useQueryClient();
-  const { theme, surface } = useTheme();
+  const { theme, effectiveSurface } = useTheme();
   const { colors, radii, typography } = theme;
-  const effectiveSurface = layout.isPhone ? 'phone' : surface;
 
   const defaultStageId = useMemo(() => {
     if (initialStageId && stages.some((s) => s.id === initialStageId)) {
@@ -722,12 +719,7 @@ export const TasksQuickAddSheet = memo(function TasksQuickAddSheet({
     waitingOnList,
   ]);
 
-  const chipRadius =
-    effectiveSurface === 'flat'
-      ? radii.xs
-      : effectiveSurface === 'hybrid'
-        ? radii.sm
-        : radii.pill;
+  const chipRadius = effectiveSurface === 'flat' ? radii.xs : radii.pill;
 
   return (
     <SwipeDismissSheet
@@ -819,8 +811,7 @@ export const TasksQuickAddSheet = memo(function TasksQuickAddSheet({
             styles.input,
             {
               color: colors.textPrimary,
-              backgroundColor:
-                effectiveSurface === 'inset' ? colors.bgSubtle : colors.bgElevated,
+              backgroundColor: colors.bgElevated,
               borderColor: isTokenOnly
                 ? colors.statusErr
                 : colors.borderHairline,

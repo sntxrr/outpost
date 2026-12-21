@@ -613,7 +613,6 @@ async function renderWithProviders(
       <QueryClientProvider client={qc}>
         <ThemeProvider
           initialMode={options.mode ?? 'light'}
-          initialSurface={options.surface ?? 'flat'}
         >
           {ui}
         </ThemeProvider>
@@ -1139,7 +1138,7 @@ describe('Tasks Part 2 — Slice 3: TasksStageDialogs (online-only Stage CRUD/re
         }}
       >
         <QueryClientProvider client={queryClient}>
-          <ThemeProvider initialMode="light" initialSurface="flat">
+          <ThemeProvider initialMode="light">
             <TasksStageDialogs
               mode={{ kind: 'add' }}
               stages={[...initialStages]}
@@ -1444,14 +1443,15 @@ describe('Tasks Part 2 — Slice 5: TaskListRow unified long-press & TasksBoardV
     // Virtualized FlatList per Stage + outer horizontal FlatList.
     expect(flatListSpy.mock.calls.length).toBeGreaterThanOrEqual(4);
 
-    // Sunken waiting surface on blocked card t2 vs elevated on t1.
+    // Sunken waiting surface on blocked card t2 vs elevated on t1 (Flat Architectural: crisp 4pt corners, no card drop shadow).
     const lightTokens = getPaletteTokens('graphite', 'light');
     const blockedStyle = StyleSheet.flatten(screen.getByTestId('tasks-board-card-tsk_2').props.style);
     const plainStyle = StyleSheet.flatten(screen.getByTestId('tasks-board-card-tsk_1').props.style);
     expect(blockedStyle.backgroundColor).toBe(lightTokens.colors.waitingSurface);
     expect(blockedStyle.shadowOpacity).toBeUndefined();
     expect(plainStyle.backgroundColor).toBe(lightTokens.colors.bgElevated);
-    expect(plainStyle.shadowOpacity).toBeGreaterThan(0);
+    expect(plainStyle.shadowOpacity).toBeUndefined();
+    expect(plainStyle.borderRadius).toBe(4);
 
     // Stage + quick-add button and Stage menu trigger.
     await fireEvent.press(screen.getByTestId('tasks-board-stage-add-col_doing'));
@@ -1558,48 +1558,8 @@ describe('Tasks Part 2 — Slice 5: TaskListRow unified long-press & TasksBoardV
 
     await boardRender.unmount();
 
-    // Concrete 3-Surface-style visual diffs in Light & Dark modes.
+    // Concrete Flat Architectural tablet Board framing in Light & Dark modes.
     for (const mode of ['light', 'dark'] as const) {
-      const tokens = getPaletteTokens('graphite', mode);
-
-      const insetV = await renderWithProviders(
-        <TasksBoardView
-          stages={stages}
-          tasks={[t1]}
-          today="2026-12-20"
-          selectedTaskIds={new Set()}
-          onToggleComplete={jest.fn()}
-          onMoveTask={jest.fn()}
-        />,
-        { width: 1024, height: 768, surface: 'inset', mode },
-      );
-      const insetCol = StyleSheet.flatten(screen.getByTestId('tasks-board-stage-col_inbox').props.style);
-      const insetCard = StyleSheet.flatten(screen.getByTestId('tasks-board-card-tsk_1').props.style);
-      expect(insetCol.borderRadius).toBe(10);
-      expect(insetCol.backgroundColor).toBe(tokens.colors.bgSubtle);
-      expect(insetCard.borderRadius).toBe(8);
-      expect(insetCard.shadowOpacity).toBeGreaterThan(0);
-      await insetV.unmount();
-
-      const hybridV = await renderWithProviders(
-        <TasksBoardView
-          stages={stages}
-          tasks={[t1]}
-          today="2026-12-20"
-          selectedTaskIds={new Set()}
-          onToggleComplete={jest.fn()}
-          onMoveTask={jest.fn()}
-        />,
-        { width: 1024, height: 768, surface: 'hybrid', mode },
-      );
-      const hybridCol = StyleSheet.flatten(screen.getByTestId('tasks-board-stage-col_inbox').props.style);
-      const hybridCard = StyleSheet.flatten(screen.getByTestId('tasks-board-card-tsk_1').props.style);
-      expect(hybridCol.borderRadius).toBe(0);
-      expect(hybridCol.borderRightWidth).toBe(1);
-      expect(hybridCard.borderRadius).toBe(8);
-      expect(hybridCard.shadowOpacity).toBeUndefined();
-      await hybridV.unmount();
-
       const flatV = await renderWithProviders(
         <TasksBoardView
           stages={stages}
@@ -1609,7 +1569,7 @@ describe('Tasks Part 2 — Slice 5: TaskListRow unified long-press & TasksBoardV
           onToggleComplete={jest.fn()}
           onMoveTask={jest.fn()}
         />,
-        { width: 1024, height: 768, surface: 'flat', mode },
+        { width: 1024, height: 768, mode },
       );
       const flatCol = StyleSheet.flatten(screen.getByTestId('tasks-board-stage-col_inbox').props.style);
       const flatCard = StyleSheet.flatten(screen.getByTestId('tasks-board-card-tsk_1').props.style);

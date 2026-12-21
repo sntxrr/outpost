@@ -360,7 +360,6 @@ async function renderCalendarUi(
         <ThemeProvider
           initialPaletteId="graphite"
           initialMode={options.mode ?? 'light'}
-          initialSurface={options.surface ?? 'flat'}
         >
           {ui}
         </ThemeProvider>
@@ -1205,58 +1204,6 @@ describe('Slice 6: CalendarScreen Part 2 integration', () => {
     readonly expectedSeparateDetailSheet: boolean;
     readonly expectTabletDetail: boolean;
   }>([
-    {
-      label: 'tablet inset light',
-      width: 1024,
-      height: 768,
-      surface: 'inset',
-      mode: 'light',
-      expectedSurfaceMargin: 12,
-      expectedSurfaceRadius: 10,
-      expectedEventRadius: 6,
-      expectedEventBg: 'elevated',
-      expectedSeparateDetailSheet: true,
-      expectTabletDetail: true,
-    },
-    {
-      label: 'tablet inset dark',
-      width: 1024,
-      height: 768,
-      surface: 'inset',
-      mode: 'dark',
-      expectedSurfaceMargin: 12,
-      expectedSurfaceRadius: 10,
-      expectedEventRadius: 6,
-      expectedEventBg: 'elevated',
-      expectedSeparateDetailSheet: true,
-      expectTabletDetail: true,
-    },
-    {
-      label: 'tablet hybrid light',
-      width: 1024,
-      height: 768,
-      surface: 'hybrid',
-      mode: 'light',
-      expectedSurfaceMargin: 12,
-      expectedSurfaceRadius: 10,
-      expectedEventRadius: 4,
-      expectedEventBg: 'subtle',
-      expectedSeparateDetailSheet: false,
-      expectTabletDetail: true,
-    },
-    {
-      label: 'tablet hybrid dark',
-      width: 1024,
-      height: 768,
-      surface: 'hybrid',
-      mode: 'dark',
-      expectedSurfaceMargin: 12,
-      expectedSurfaceRadius: 10,
-      expectedEventRadius: 4,
-      expectedEventBg: 'subtle',
-      expectedSeparateDetailSheet: false,
-      expectTabletDetail: true,
-    },
     {
       label: 'tablet flat light',
       width: 1024,

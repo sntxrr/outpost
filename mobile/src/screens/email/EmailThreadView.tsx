@@ -1060,8 +1060,7 @@ export function EmailThreadView({
       style={[
         styles.tabletToolbar,
         {
-          backgroundColor:
-            effectiveSurface === 'inset' ? colors.bgElevated : colors.bgCanvas,
+          backgroundColor: colors.bgCanvas,
           borderBottomColor: colors.borderHairline,
           paddingHorizontal: spacing.md,
         },

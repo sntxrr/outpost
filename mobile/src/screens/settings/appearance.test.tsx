@@ -17,19 +17,20 @@ import {
   useTheme,
   type ModePreference,
   type PaletteId,
-  type SurfaceStyle,
 } from '@/theme';
+import { useDesktopSurfaceSync } from '@/theme/desktop-surface-sync';
 
 import { createLiveAppearanceSyncController } from './appearance-sync';
 import { AppearanceScreen } from './AppearanceScreen';
 import { SettingsScreen } from './SettingsScreen';
 
 function ThemeProbe() {
-  const { paletteId, mode, colorScheme, surface, effectiveSurface, isPhone } =
+  const { paletteId, mode, colorScheme, effectiveSurface, isPhone } =
     useTheme();
+  const { desktopSurface } = useDesktopSurfaceSync();
   return (
     <Text testID="theme-probe">
-      {`${paletteId}|${mode}|${colorScheme}|${surface}|${effectiveSurface}|${isPhone ? 'phone' : 'tablet'}`}
+      {`${paletteId}|${mode}|${colorScheme}|${desktopSurface}|${effectiveSurface}|${isPhone ? 'phone' : 'tablet'}`}
     </Text>
   );
 }
@@ -49,7 +50,6 @@ async function renderAppearance(options: {
   height: number;
   initialPaletteId?: PaletteId;
   initialMode?: ModePreference;
-  initialSurface?: SurfaceStyle;
   apiClient?: OutpostApiClient | null;
   appearanceCacheStore?: ReturnType<typeof createPreFirstPaintAppearanceStore>;
 }) {
@@ -58,7 +58,6 @@ async function renderAppearance(options: {
     height,
     initialPaletteId = 'graphite',
     initialMode = 'light',
-    initialSurface = 'inset',
     apiClient,
     appearanceCacheStore,
   } = options;
@@ -80,7 +79,6 @@ async function renderAppearance(options: {
       <ThemeProvider
         initialPaletteId={initialPaletteId}
         initialMode={initialMode}
-        initialSurface={initialSurface}
       >
         <ThemeProbe />
         <AppearanceScreen
@@ -103,18 +101,17 @@ describe('Settings -> AppearanceScreen & SettingsScreen', () => {
       height: 768,
       initialPaletteId: 'graphite',
       initialMode: 'light',
-      initialSurface: 'inset',
     });
 
     expect(screen.getByTestId('theme-probe').props.children).toBe(
-      'graphite|light|light|inset|flat|tablet',
+      'graphite|light|light|flat|flat|tablet',
     );
     expect(screen.queryByTestId('appearance-surface-picker')).toBeNull();
     expect(screen.queryByTestId('appearance-phone-surface-notice')).toBeNull();
 
     await fireEvent.press(screen.getByTestId('appearance-mode-dark'));
     expect(screen.getByTestId('theme-probe').props.children).toBe(
-      'graphite|dark|dark|inset|flat|tablet',
+      'graphite|dark|dark|flat|flat|tablet',
     );
     expect(
       screen.getByTestId('appearance-mode-dark').props.accessibilityState,
@@ -122,12 +119,12 @@ describe('Settings -> AppearanceScreen & SettingsScreen', () => {
 
     await fireEvent.press(screen.getByTestId('appearance-mode-system'));
     expect(screen.getByTestId('theme-probe').props.children).toBe(
-      'graphite|system|light|inset|flat|tablet',
+      'graphite|system|light|flat|flat|tablet',
     );
 
     await fireEvent.press(screen.getByTestId('appearance-mode-light'));
     expect(screen.getByTestId('theme-probe').props.children).toBe(
-      'graphite|light|light|inset|flat|tablet',
+      'graphite|light|light|flat|flat|tablet',
     );
 
     expect(paletteIds).toHaveLength(14);
@@ -140,7 +137,7 @@ describe('Settings -> AppearanceScreen & SettingsScreen', () => {
 
     await fireEvent.press(screen.getByTestId('appearance-palette-tokyo-night'));
     expect(screen.getByTestId('theme-probe').props.children).toBe(
-      'tokyo-night|light|light|inset|flat|tablet',
+      'tokyo-night|light|light|flat|flat|tablet',
     );
     expect(screen.getByTestId('appearance-summary-palette').props.children).toBe(
       'Tokyo Night',
@@ -148,7 +145,7 @@ describe('Settings -> AppearanceScreen & SettingsScreen', () => {
 
     await fireEvent.press(screen.getByTestId('appearance-palette-ethereal'));
     expect(screen.getByTestId('theme-probe').props.children).toBe(
-      'ethereal|light|light|inset|flat|tablet',
+      'ethereal|light|light|flat|flat|tablet',
     );
   });
 
@@ -222,7 +219,6 @@ describe('Settings -> AppearanceScreen & SettingsScreen', () => {
       height: 844,
       initialPaletteId: 'graphite',
       initialMode: 'system',
-      initialSurface: 'flat',
       apiClient: mockApiClient,
       appearanceCacheStore: appearanceCache,
     });
@@ -320,7 +316,6 @@ describe('Settings -> AppearanceScreen & SettingsScreen', () => {
       height: 844,
       initialPaletteId: 'graphite',
       initialMode: 'light',
-      initialSurface: 'inset',
       apiClient: mockApiClient,
       appearanceCacheStore: appearanceCache,
     });
@@ -347,7 +342,7 @@ describe('Settings -> AppearanceScreen & SettingsScreen', () => {
     });
     await Promise.resolve();
     expect(screen.getByTestId('theme-probe').props.children).toBe(
-      'tokyo-night|light|light|inset|phone|phone',
+      'tokyo-night|light|light|flat|phone|phone',
     );
 
     // Back online: Retry syncs the preserved offline pick cleanly.
@@ -419,7 +414,7 @@ describe('Settings -> AppearanceScreen & SettingsScreen', () => {
 
     const view = await render(
       <SafeAreaProvider initialMetrics={initialMetrics}>
-        <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+        <ThemeProvider initialPaletteId="graphite" initialMode="light">
           <SettingsScreen devDiagnosticsEnabled={false} />
         </ThemeProvider>
       </SafeAreaProvider>,
@@ -443,7 +438,7 @@ describe('Settings -> AppearanceScreen & SettingsScreen', () => {
     // Dev builds expose Dev Diagnostics entry and mount DevSyncDiagnosticsScreen.
     await view.rerender(
       <SafeAreaProvider initialMetrics={initialMetrics}>
-        <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+        <ThemeProvider initialPaletteId="graphite" initialMode="light">
           <SettingsScreen devDiagnosticsEnabled={true} />
         </ThemeProvider>
       </SafeAreaProvider>,

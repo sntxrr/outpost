@@ -19,9 +19,8 @@ import {
   formatWallDate,
   type CalendarDateTimePreferences,
 } from '@/calendar-primitives';
-import { useResponsiveLayout } from '@/layout';
 import { TaskCheckMotion } from '@/surfaces';
-import { surfaceMetrics as allSurfaceMetrics, useTheme } from '@/theme';
+import { useTheme } from '@/theme';
 
 import {
   buildAgendaSections,
@@ -217,13 +216,11 @@ function CalendarAgendaViewInner({
   onToggleTask,
   testID = 'calendar-agenda-view',
 }: CalendarAgendaViewProps) {
-  const layout = useResponsiveLayout();
   const { fontScale } = useWindowDimensions();
-  const { theme, surface } = useTheme();
+  const { theme } = useTheme();
   const { colors, radii, spacing, typography } = theme;
 
-  const effectiveSurface = layout.isPhone ? 'phone' : surface;
-  const metrics = allSurfaceMetrics[effectiveSurface];
+  const metrics = theme.surfaceMetrics;
   const isCard = metrics.itemUsesCard;
   const busyFetching = isFetching || isLoading;
   const textScale = normalizeAgendaFontScale(fontScale);

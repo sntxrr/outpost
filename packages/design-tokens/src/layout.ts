@@ -52,7 +52,7 @@ export const chromeMetrics = {
   compactHeaderHeight: 44,
   tabBarHeight: 54, // Matches web --tab-bar-size base (3.375rem)
   sidewaysStripWidth: 52,
-  navigationRailWidth: 68,
+  navigationRailWidth: 56, // Fixed slim icons-only tablet rail (ADR-0008, ADR-0035)
   sidebarWidth: 232, // Matches web .pillar-panes (14.5rem)
   listPaneMinWidth: 300,
   detailPaneMinWidth: 420,

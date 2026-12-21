@@ -24,14 +24,12 @@ describe('editor-dom theme tokens', () => {
       paletteId: 'graphite',
       mode: 'light',
       systemColorScheme: 'light',
-      surface: 'flat',
       isPhone: true,
     });
     const darkTheme = resolveTheme({
       paletteId: 'graphite',
       mode: 'dark',
       systemColorScheme: 'dark',
-      surface: 'flat',
       isPhone: true,
     });
 

@@ -21,7 +21,6 @@ import {
 } from 'react-native';
 
 import { addCivilDays } from '@/calendar-primitives';
-import { useResponsiveLayout } from '@/layout';
 import { openInAppLink } from '@/navigation';
 import type { TaskLinkInputPayload, TaskLinkKind } from '@/queue';
 import { useCalendarOccurrencesQuery } from '@/screens/calendar';
@@ -120,10 +119,8 @@ export function TaskLinkPicker({
   onNavigateTask,
   testID = 'task-links-section',
 }: TaskLinkPickerProps) {
-  const layout = useResponsiveLayout();
-  const { theme, surface } = useTheme();
+  const { theme, effectiveSurface } = useTheme();
   const { colors, radii, typography } = theme;
-  const effectiveSurface = layout.isPhone ? 'phone' : surface;
 
   const [pickerOpen, setPickerOpen] = useState(false);
   const [activeTab, setActiveTab] = useState<LinkPickerTab>('task');
@@ -411,12 +408,7 @@ export function TaskLinkPicker({
     [onNavigateTask, onOpenLink],
   );
 
-  const chipRadius =
-    effectiveSurface === 'flat'
-      ? radii.xs
-      : effectiveSurface === 'hybrid'
-        ? radii.sm
-        : radii.pill;
+  const chipRadius = effectiveSurface === 'flat' ? radii.xs : radii.pill;
   const controlRadius = effectiveSurface === 'flat' ? radii.xs : radii.md;
 
   return (

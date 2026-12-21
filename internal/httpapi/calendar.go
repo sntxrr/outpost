@@ -45,6 +45,7 @@ type CalendarEventResource struct {
 	RecurrenceID      string          `json:"recurrence_id,omitempty" doc:"Original instance start in the occurrence feed, even for moved exceptions."`
 	OccurrenceDetails *agenda.Details `json:"occurrence_details,omitempty"`
 	Participation     string          `json:"participation,omitempty" enum:"accepted,tentative,declined,needs_action" doc:"For an invitation on a synced Calendar or received by email: the account's response to the event or occurrence."`
+	HasGuests         bool            `json:"has_guests" required:"false" doc:"Whether the event or occurrence has at least one attendee other than the User. For a 1-on-1 received invitation whose organizer is not listed as an attendee, has_guests is false while participation is non-empty; clients distinguishing solo Events from Received Invitations must check both has_guests and participation."`
 	ETag              string          `json:"etag"`
 }
 
@@ -142,7 +143,7 @@ func eventSummaryResource(s agenda.EventSummary) CalendarEventResource {
 		ID: s.ID, CalendarID: s.CalendarID, Summary: s.Summary, Start: s.Start,
 		StartZone: s.StartZone, End: s.End, EndZone: s.EndZone, EditableStart: s.EditableStart,
 		Recurring: s.Recurring, RecurrenceID: s.RecurrenceID, OccurrenceDetails: s.OccurrenceDetails,
-		Participation: s.Participation, ETag: s.ETag,
+		Participation: s.Participation, HasGuests: s.HasGuests, ETag: s.ETag,
 	}
 }
 
@@ -162,7 +163,6 @@ func eventJSON(row sqlcgen.CalendarEvent) *calendarEventOutput {
 	return &calendarEventOutput{ETag: tag, CacheControl: privateCalendar, Body: CalendarEventDocument{
 		CalendarEventResource: CalendarEventResource{ID: row.ID, CalendarID: row.CalendarID, Summary: row.Summary, Start: row.StartsAt, StartZone: row.UnresolvedStartZone, End: end, EndZone: zone, EditableStart: row.EditableStart, Recurring: row.Recurring, ETag: tag},
 		ICalendar:             row.Ical, Details: payload.Details, Recurrence: payload.Recurrence, RecurrenceSummary: payload.RecurrenceSummary,
-		AttendeeStatuses:      agenda.AttendeeStatusesForOccurrence(row.Ical, ""),
 	}}
 }
 
@@ -393,11 +393,7 @@ func registerCalendarEvents(api huma.API, deps Dependencies) {
 		if err != nil {
 			return nil, calendarError(ctx, deps, err)
 		}
-		out := eventJSON(detail.Row)
-		out.Body.CanCounter = detail.CanCounter
-		out.Body.CounterBlockedReason = detail.CounterBlockedReason
-		out.Body.LinkedEmail = detail.LinkedEmail
-		return out, nil
+		return calendarEventResponseOutput(detail), nil
 	})
 	huma.Register(api, calendarOperation("getCalendarEvent", http.MethodGet, eventsPath+"/{id}", "Read an event and its canonical iCalendar"), func(ctx context.Context, in *struct {
 		CalendarPath
@@ -411,16 +407,7 @@ func registerCalendarEvents(api huma.API, deps Dependencies) {
 		if err != nil {
 			return nil, calendarError(ctx, deps, err)
 		}
-		out := eventJSON(detail.Row)
-		out.Body.SyncState = detail.SyncState
-		out.Body.SyncDetail = detail.SyncDetail
-		out.Body.Participation = detail.Participation
-		out.Body.AttendeeStatuses = detail.AttendeeStatuses
-		out.Body.CanCounter = detail.CanCounter
-		out.Body.CounterBlockedReason = detail.CounterBlockedReason
-		out.Body.FollowingTaskCount = detail.FollowingTaskCount
-		out.Body.LinkedEmail = detail.LinkedEmail
-		return out, nil
+		return calendarEventResponseOutput(detail), nil
 	})
 	huma.Register(api, calendarOperation("editCalendarEvent", http.MethodPatch, eventsPath+"/{id}", "Edit an event at the selected recurrence scope"), func(ctx context.Context, in *struct {
 		CalendarEventConditional
@@ -446,11 +433,7 @@ func registerCalendarEvents(api huma.API, deps Dependencies) {
 		if err != nil {
 			return nil, calendarError(ctx, deps, err)
 		}
-		out := eventJSON(detail.Row)
-		out.Body.CanCounter = detail.CanCounter
-		out.Body.CounterBlockedReason = detail.CounterBlockedReason
-		out.Body.LinkedEmail = detail.LinkedEmail
-		return out, nil
+		return calendarEventResponseOutput(detail), nil
 	})
 	remove := calendarOperation("deleteCalendarEvent", http.MethodDelete, eventsPath+"/{id}", "Delete an event at the selected recurrence scope")
 	remove.DefaultStatus = http.StatusNoContent

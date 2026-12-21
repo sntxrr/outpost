@@ -116,7 +116,7 @@ describe('Settings -> Storage', () => {
     await render(
       <SafeAreaProvider initialMetrics={initialMetrics}>
         <QueryClientProvider client={queryClient}>
-          <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+          <ThemeProvider initialPaletteId="graphite" initialMode="light">
             <StorageScreen {...props} />
           </ThemeProvider>
         </QueryClientProvider>

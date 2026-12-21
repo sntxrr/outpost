@@ -22,7 +22,6 @@ import {
   addCivilDays,
   type CalendarDateTimePreferences,
 } from '@/calendar-primitives';
-import { useResponsiveLayout } from '@/layout';
 import type { TaskFollowInputPayload } from '@/queue';
 import {
   useCalendarBirthdaysQuery,
@@ -30,7 +29,6 @@ import {
 } from '@/screens/calendar';
 import {
   MODAL_SUPPORTED_ORIENTATIONS,
-  shadowTokenToStyle,
   SingleLineSearchInput,
   SwipeDismissSheet,
   SwipeDismissSheetScrollView,
@@ -71,10 +69,8 @@ export function FollowDetachConfirmModal({
   onProceed,
   testID = 'task-follow-detach-modal',
 }: FollowDetachConfirmModalProps) {
-  const layout = useResponsiveLayout();
-  const { theme, surface } = useTheme();
-  const { colors, colorMode, radii, shadows, typography } = theme;
-  const effectiveSurface = layout.isPhone ? 'phone' : surface;
+  const { theme, effectiveSurface } = useTheme();
+  const { colors, colorMode, radii, typography } = theme;
 
   if (!follow) {
     return null;
@@ -83,10 +79,6 @@ export function FollowDetachConfirmModal({
   const prompt = followDetachPrompt(follow);
   const targetWord = follow.kind === 'birthday' ? 'birthday' : 'event';
   const radius = effectiveSurface === 'flat' ? radii.xs : radii.md;
-  const modalShadow =
-    effectiveSurface === 'inset' || effectiveSurface === 'hybrid'
-      ? shadowTokenToStyle(shadows.shadowOverlay)
-      : undefined;
 
   return (
     <Modal
@@ -110,15 +102,13 @@ export function FollowDetachConfirmModal({
           style={[
             styles.confirmCard,
             {
-              backgroundColor:
-                effectiveSurface === 'inset' ? colors.bgElevated : colors.bgCanvas,
+              backgroundColor: colors.bgCanvas,
               borderColor:
                 effectiveSurface === 'flat'
                   ? colors.borderStrong
                   : colors.borderHairline,
               borderRadius: effectiveSurface === 'flat' ? radii.xs : radii.sheet,
             },
-            modalShadow,
           ]}
         >
           <Text
@@ -218,10 +208,8 @@ export function TaskFollowSection({
   showNowFooter,
   testID = 'task-follow-section',
 }: TaskFollowSectionProps) {
-  const layout = useResponsiveLayout();
-  const { theme, surface } = useTheme();
+  const { theme, effectiveSurface } = useTheme();
   const { colors, radii, typography } = theme;
-  const effectiveSurface = layout.isPhone ? 'phone' : surface;
 
   const [pickerOpen, setPickerOpen] = useState(false);
   const [searchText, setSearchText] = useState('');
@@ -274,12 +262,7 @@ export function TaskFollowSection({
   }, [birthdaysQuery.data, searchText]);
 
   const controlRadius = effectiveSurface === 'flat' ? radii.xs : radii.md;
-  const chipRadius =
-    effectiveSurface === 'flat'
-      ? radii.xs
-      : effectiveSurface === 'hybrid'
-        ? radii.sm
-        : radii.pill;
+  const chipRadius = effectiveSurface === 'flat' ? radii.xs : radii.pill;
   const isDeletedBannerVisible = Boolean(
     task.follow_event_deleted && !task.deleted_at && !task.archived_at,
   );

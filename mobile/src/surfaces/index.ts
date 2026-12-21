@@ -87,5 +87,50 @@ export {
   TaskCheckMotion,
   type TaskCheckMotionProps,
 } from './TaskCheckMotion';
+export {
+  useRegisterBottomChromeInset,
+  type BottomChromeInsetSlot,
+  type RegisterBottomChromeInsetOptions,
+} from '../layout';
+export {
+  TOAST_ACTION_DURATION_MS,
+  TOAST_DEFAULT_DURATION_MS,
+  TOAST_MAX_VISIBLE,
+  closeToast,
+  pauseToastTimer,
+  resetToastStore,
+  resumeToastTimer,
+  showToast,
+  type ToastAction,
+  type ToastCloseResult,
+  type ToastEntry,
+  type ToastOptions,
+  type ToastPriority,
+  type ToastStoreSnapshot,
+  type ToastTitleParts,
+  type ToastTone,
+} from './toast-store';
+export {
+  TOAST_BOTTOM_GAP,
+  TOAST_ENTER_SPRING_CONFIG,
+  TOAST_EXIT_SPRING_CONFIG,
+  ToastHost,
+  type ToastHostProps,
+} from './ToastHost';
+export {
+  OFFLINE_TOAST_SUFFIX,
+  formatBulkTrashToast,
+  formatSingleTrashToast,
+  showOfflineDeleteToast,
+  showTrashToast,
+  type CancelledPendingChangeResult,
+  type FailedCancelPendingChangeResult,
+  type FormatBulkTrashToastOptions,
+  type FormatSingleTrashToastOptions,
+  type FormattedTrashToast,
+  type NeedsServerRestorePendingChangeResult,
+  type ShowOfflineDeleteToastOptions,
+  type ShowTrashToastOptions,
+} from './trash-toast';
 export { useKeyboardHeight } from './useKeyboardHeight';
 export { WorkSurface, type WorkSurfaceProps } from './WorkSurface';

@@ -21,6 +21,8 @@ type organizerSession struct {
 	sender           *InvitationSender
 	identityEmails   map[string]bool
 	identitiesLoaded bool
+	selfAddrs        map[string]bool
+	selfLoaded       bool
 }
 
 func (s *Service) newOrganizerSession(workspaceID string, origin Origin) *organizerSession {
@@ -64,7 +66,11 @@ func (o *organizerSession) writeTx(ctx context.Context, q *sqlcgen.Queries, cale
 	if err != nil || !organizes {
 		return organizerMessages{}, payload, err
 	}
-	update, err := Organize(before, payload.Raw, party, o.svc.clock.Now())
+	selfAddrs, err := o.selfAddressesTx(ctx, q)
+	if err != nil {
+		return organizerMessages{}, payload, err
+	}
+	update, err := OrganizeWithSelf(before, payload.Raw, party, selfAddrs, o.svc.clock.Now())
 	if err != nil {
 		return organizerMessages{}, payload, FieldsError(err)
 	}
@@ -86,7 +92,11 @@ func (o *organizerSession) deleteTx(ctx context.Context, q *sqlcgen.Queries, row
 	if err != nil || !organizes {
 		return err
 	}
-	update, err := Organize(row.Ical, "", party, o.svc.clock.Now())
+	selfAddrs, err := o.selfAddressesTx(ctx, q)
+	if err != nil {
+		return err
+	}
+	update, err := OrganizeWithSelf(row.Ical, "", party, selfAddrs, o.svc.clock.Now())
 	if err != nil {
 		return FieldsError(err)
 	}
@@ -142,7 +152,7 @@ func (o *organizerSession) organizerTx(ctx context.Context, q *sqlcgen.Queries, 
 	}
 	// Attendees know the event by the address that invited them: their
 	// calendars turn away updates from any other organizer.
-	if organizer != "" && AttendeeKey(organizer) != AttendeeKey(o.sender.From.Address) {
+	if organizer != "" && selfAddressKey(organizer) != selfAddressKey(o.sender.From.Address) {
 		return nil, false, httpx.NewProblem(422, "organizer_mismatch", "Send from "+organizer+", the address that invited the attendees.")
 	}
 	return &Party{Name: o.sender.From.Name, Address: o.sender.From.Address}, true, nil
@@ -157,16 +167,31 @@ func (o *organizerSession) refuse(detail string) error {
 	return httpx.NewProblem(409, "cannot_send_invitations", detail)
 }
 
+func (o *organizerSession) selfAddressesTx(ctx context.Context, q *sqlcgen.Queries) (map[string]bool, error) {
+	if !o.selfLoaded {
+		addrs, err := o.svc.workspaceSelfAddressesTx(ctx, q, o.workspaceID)
+		if err != nil {
+			return nil, err
+		}
+		o.selfAddrs = addrs
+		o.selfLoaded = true
+	}
+	return o.selfAddrs, nil
+}
+
 func (o *organizerSession) ownAddressTx(ctx context.Context, q *sqlcgen.Queries, address string) (bool, error) {
 	if !o.identitiesLoaded {
 		identities, err := q.ListMailIdentities(ctx, o.workspaceID)
 		if err != nil {
 			return false, err
 		}
-		o.identityEmails = IdentityAddressKeys(identities)
+		o.identityEmails = make(map[string]bool, len(identities))
+		for _, identity := range identities {
+			o.identityEmails[selfAddressKey(identity.Email)] = true
+		}
 		o.identitiesLoaded = true
 	}
-	return o.identityEmails[AttendeeKey(address)], nil
+	return o.identityEmails[selfAddressKey(address)], nil
 }
 
 // IdentityAddressKeys maps a list of Sending Identities to the AttendeeKey set

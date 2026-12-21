@@ -26,7 +26,7 @@ import {
 } from '@/calendar-primitives';
 import { useResponsiveLayout } from '@/layout';
 import { TaskCheckMotion, shadowTokenToStyle } from '@/surfaces';
-import { surfaceMetrics as allSurfaceMetrics, useTheme } from '@/theme';
+import { useTheme } from '@/theme';
 
 import {
   CALENDAR_LONG_PRESS_MIN_DURATION_MS,
@@ -1166,7 +1166,7 @@ function CalendarTimeGridInner({
   testID,
 }: CalendarTimeGridProps) {
   const layout = useResponsiveLayout();
-  const { theme, surface } = useTheme();
+  const { theme, effectiveSurface } = useTheme();
   const { colors, radii, shadows, typography } = theme;
 
   const [internalDragPreview, setInternalDragPreview] = useState<TimeGridDragPreview | null>(null);
@@ -1202,8 +1202,7 @@ function CalendarTimeGridInner({
     return days.length > 0 ? total / days.length : total;
   }, [columnsRowWidth, days.length, layout.windowWidth]);
 
-  const effectiveSurface = layout.isPhone ? 'phone' : surface;
-  const metrics = allSurfaceMetrics[effectiveSurface];
+  const metrics = theme.surfaceMetrics;
   const isCardSurface = metrics.itemUsesCard;
   const isFlatSurface = effectiveSurface === 'flat';
   const isDayView = view === 'day';

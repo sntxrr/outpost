@@ -117,7 +117,7 @@ func TestInspectStandaloneRecurrenceID(t *testing.T) {
 		"empty": "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nEND:VCALENDAR\r\n",
 		"mismatched-uid": strings.Replace(multi, "UID:standalone-multi@example.test\r\nDTSTAMP:20261201T100000Z\r\nRECURRENCE-ID:20261221T160000Z",
 			"UID:other@example.test\r\nDTSTAMP:20261201T100000Z\r\nRECURRENCE-ID:20261221T160000Z", 1),
-		"invalid-rid": strings.Replace(singleUTC, "RECURRENCE-ID:20261214T160000Z", "RECURRENCE-ID:not-a-date", 1),
+		"invalid-rid":            strings.Replace(singleUTC, "RECURRENCE-ID:20261214T160000Z", "RECURRENCE-ID:not-a-date", 1),
 		"missing-dtstart-active": strings.Replace(singleUTC, "DTSTART:20261215T170000Z\r\n", "", 1),
 	}
 	for name, raw := range badCases {

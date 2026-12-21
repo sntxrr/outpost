@@ -200,7 +200,7 @@ export function MessageReaderCard({
   now,
   testID,
 }: MessageReaderCardProps) {
-  const { theme, colorScheme, effectiveSurface } = useTheme();
+  const { theme, colorScheme } = useTheme();
   const { colors, radii, spacing, typography } = theme;
   const isDark = colorScheme === 'dark';
   const queryClient = useQueryClient();
@@ -766,27 +766,12 @@ export function MessageReaderCard({
     }
   }, [activeFollowUp, apiClient, followUpBusy, isOffline, messageId, onFollowUpChanged]);
 
-  const cardSurfaceStyle =
-    effectiveSurface === 'inset'
-      ? {
-          backgroundColor: colors.bgElevated,
-          borderColor: colors.borderHairline,
-          borderRadius: radii.md,
-          borderWidth: 1,
-        }
-      : effectiveSurface === 'hybrid'
-        ? {
-            backgroundColor: colors.bgCanvas,
-            borderColor: colors.borderHairline,
-            borderRadius: radii.sm,
-            borderWidth: 1,
-          }
-        : {
-            backgroundColor: colors.bgCanvas,
-            borderColor: colors.borderHairline,
-            borderRadius: radii.none,
-            borderBottomWidth: 1,
-          };
+  const cardSurfaceStyle = {
+    backgroundColor: colors.bgCanvas,
+    borderColor: colors.borderHairline,
+    borderRadius: radii.none,
+    borderBottomWidth: 1,
+  };
 
   // Collapsed header card (older read messages in grouped threads)
   if (!expanded) {

@@ -139,7 +139,7 @@ async function renderOverlay(
       }}
     >
       <QueryClientProvider client={queryClient}>
-        <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="inset">
+        <ThemeProvider initialPaletteId="graphite" initialMode="light">
           <NoteOverlayPane
             noteId="nte_plan"
             apiClient={server.apiClient}

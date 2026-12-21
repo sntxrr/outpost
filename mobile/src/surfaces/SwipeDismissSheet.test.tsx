@@ -5,7 +5,7 @@ import * as GestureHandler from 'react-native-gesture-handler';
 import * as Reanimated from 'react-native-reanimated';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 
-import { getPaletteTokens, ThemeProvider, type SurfaceStyle } from '@/theme';
+import { getPaletteTokens, ThemeProvider } from '@/theme';
 
 import {
   SwipeDismissSheet,
@@ -82,11 +82,10 @@ async function renderSheet(
   options: {
     readonly width?: number;
     readonly height?: number;
-    readonly surface?: SurfaceStyle;
     readonly mode?: 'light' | 'dark';
   } = {},
 ) {
-  const { width = 390, height = 844, surface = 'flat', mode = 'light' } = options;
+  const { width = 390, height = 844, mode = 'light' } = options;
   jest.spyOn(Dimensions, 'get').mockReturnValue({ width, height, scale: 2, fontScale: 1 });
   const wrap = (node: React.ReactElement) => (
     <SafeAreaProvider
@@ -95,7 +94,7 @@ async function renderSheet(
         insets: { top: 47, right: 0, bottom: 34, left: 0 },
       }}
     >
-      <ThemeProvider initialPaletteId="graphite" initialMode={mode} initialSurface={surface}>
+      <ThemeProvider initialPaletteId="graphite" initialMode={mode}>
         {node}
       </ThemeProvider>
     </SafeAreaProvider>
@@ -504,30 +503,16 @@ describe('SwipeDismissSheet', () => {
     expect(StyleSheet.flatten(screen.getByTestId('sheet-sheet').props.style).height).toBe(320);
   });
 
-  it.each<[SurfaceStyle, 'light' | 'dark']>([
-    ['inset', 'light'],
-    ['hybrid', 'light'],
-    ['flat', 'light'],
-    ['inset', 'dark'],
-    ['hybrid', 'dark'],
-    ['flat', 'dark'],
-  ])(
-    'renders a centered card on tablets in the %s Surface style (%s)',
-    async (surface, mode) => {
-      await renderSheet(<Sheet />, { width: 1024, height: 768, surface, mode });
+  it.each<['light' | 'dark']>([['light'], ['dark']])(
+    'renders a centered Flat Architectural card on tablets (%s)',
+    async (mode) => {
+      await renderSheet(<Sheet />, { width: 1024, height: 768, mode });
       const style = StyleSheet.flatten(screen.getByTestId('sheet-sheet').props.style);
       const colors = getPaletteTokens('graphite', mode).colors;
       expect(style.borderWidth).toBe(1);
-      if (surface === 'inset') {
-        expect(style.borderRadius).toBe(12);
-        expect(style.backgroundColor).toBe(colors.bgElevated);
-      } else if (surface === 'hybrid') {
-        expect(style.borderRadius).toBe(10);
-        expect(style.backgroundColor).toBe(colors.bgCanvas);
-      } else {
-        expect(style.borderRadius).toBe(0);
-        expect(style.borderColor).toBe(colors.borderStrong);
-      }
+      expect(style.borderRadius).toBe(0);
+      expect(style.backgroundColor).toBe(colors.bgCanvas);
+      expect(style.borderColor).toBe(colors.borderStrong);
       expect(StyleSheet.flatten(screen.getByTestId('sheet').props.style).justifyContent).toBe('center');
     },
   );

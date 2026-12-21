@@ -155,7 +155,7 @@ describe('Drive Transfers UI and extensions', () => {
 
     const view = await render(
       <SafeAreaProvider initialMetrics={SAFE_AREA_METRICS}>
-        <ThemeProvider initialMode="light" initialSurface="inset">
+        <ThemeProvider initialMode="light">
           <DriveTransfersSheet visible manager={manager} onDismiss={() => undefined} />
         </ThemeProvider>
       </SafeAreaProvider>,
@@ -196,7 +196,7 @@ describe('Drive Transfers UI and extensions', () => {
 
     const view = await render(
       <SafeAreaProvider initialMetrics={SAFE_AREA_METRICS}>
-        <ThemeProvider initialMode="light" initialSurface="inset">
+        <ThemeProvider initialMode="light">
           <DriveTransfersIndicator manager={manager} onPress={onOpen} />
         </ThemeProvider>
       </SafeAreaProvider>,
@@ -212,7 +212,7 @@ describe('Drive Transfers UI and extensions', () => {
     const onCancel = jest.fn();
     const view = await render(
       <SafeAreaProvider initialMetrics={SAFE_AREA_METRICS}>
-        <ThemeProvider initialMode="light" initialSurface="inset">
+        <ThemeProvider initialMode="light">
           <DriveOfflineConfirmSheet
             request={{
               folderName: 'Photos 2026',
@@ -236,7 +236,7 @@ describe('Drive Transfers UI and extensions', () => {
 
     await view.rerender(
       <SafeAreaProvider initialMetrics={SAFE_AREA_METRICS}>
-        <ThemeProvider initialMode="light" initialSurface="inset">
+        <ThemeProvider initialMode="light">
           <DriveOfflineConfirmSheet
             request={{
               folderName: 'Legacy Folder',
@@ -264,7 +264,7 @@ describe('Drive Transfers UI and extensions', () => {
 
     const view = await render(
       <SafeAreaProvider initialMetrics={SAFE_AREA_METRICS}>
-        <ThemeProvider initialMode="light" initialSurface="inset">
+        <ThemeProvider initialMode="light">
           <DriveTransfersHost
             manager={manager}
             showHidden={false}
@@ -320,7 +320,7 @@ describe('Drive Transfers UI and extensions', () => {
 
     const view = await render(
       <SafeAreaProvider initialMetrics={SAFE_AREA_METRICS}>
-        <ThemeProvider initialMode="light" initialSurface="inset">
+        <ThemeProvider initialMode="light">
           <DriveCollisionPromptSheet
             job={makeUpload('upl_c1', { filename: 'Budget.xlsx', status: 'collision', ifMatch: '"e-2"' })}
             onKeepBoth={onKeepBoth}

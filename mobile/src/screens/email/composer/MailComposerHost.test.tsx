@@ -251,7 +251,6 @@ async function renderHost(options?: {
     <SafeAreaProvider initialMetrics={SAFE_AREA_METRICS}>
       <QueryClientProvider client={queryClient}>
         <ThemeProvider
-          initialSurface={options?.surface ?? 'flat'}
           initialMode={options?.mode ?? 'light'}
         >
           <AppShell activeRoute="email" onNavigate={jest.fn()}>

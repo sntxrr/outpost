@@ -14,7 +14,6 @@ import {
 import React, { useState } from 'react';
 import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 
-import { useResponsiveLayout } from '@/layout';
 import { HairlineDivider } from '@/surfaces';
 import { chromeMetrics, useTheme } from '@/theme';
 
@@ -45,10 +44,8 @@ const VIEWS: readonly { scope: DriveScope; label: string; icon: IconComponent }[
 ];
 
 function useNavRowRadius(): number {
-  const layout = useResponsiveLayout();
-  const { theme, surface } = useTheme();
-  const effective = layout.isPhone ? 'phone' : surface;
-  return effective === 'flat' ? theme.radii.xs : theme.radii.sm;
+  const { theme, effectiveSurface } = useTheme();
+  return effectiveSurface === 'flat' ? theme.radii.xs : theme.radii.sm;
 }
 
 function FolderTreeLevel({
