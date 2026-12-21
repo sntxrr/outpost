@@ -1,155 +1,160 @@
-import { Pin, Plus } from 'lucide-react-native';
-import React from 'react';
-import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { CheckCircle2, Circle, CloudOff, Pin, PinOff, Trash2 } from 'lucide-react-native';
+import React, { memo, useCallback, useMemo, useState } from 'react';
+import { FlatList, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 
 import { usePullToRefresh } from '@/core';
-import { HairlineDivider, SurfaceRow } from '@/surfaces';
-import type { SyntheticNote, SyntheticNoteFolder } from '@/synthetic';
+import { SwipeableRow, type SwipeableRowAction, type SwipeSide } from '@/surfaces';
 import { useTheme } from '@/theme';
 
-export const ALL_FOLDERS_ID = 'all';
-export const PINNED_NOTES_ID = 'pinned';
-export const RECENT_NOTES_ID = 'recent';
+import {
+  PINNED_NOTES_SCOPE,
+  isFolderScope,
+  noteFolderLabel,
+  type NoteFolder,
+  type NoteListItem,
+  type NotesLayout,
+} from './notes-queries';
 
 export interface NotesListPaneProps {
-  readonly notes: readonly SyntheticNote[];
-  readonly allNotesCount: number;
-  readonly folderCounts: Readonly<Record<string, number>>;
-  readonly folders: readonly SyntheticNoteFolder[];
-  readonly activeFolderId: string;
+  readonly notes: readonly NoteListItem[];
+  readonly foldersById: ReadonlyMap<string, NoteFolder>;
+  readonly scopeId: string;
+  readonly activeTags: readonly string[];
+  readonly layout: NotesLayout;
   readonly selectedNoteId: string | null;
-  /** When true, renders the horizontal folder filter strip (standalone fallback outside AppShell). */
-  readonly showFolderStrip?: boolean;
-  /** When true, the folder strip sits directly below ShellHeader on bgChrome as one unified band. */
-  readonly isAttachedToHeader?: boolean;
-  /** Fallback sub-header used only when rendered standalone outside AppShell. */
-  readonly showFallbackHeaderBar?: boolean;
-  readonly onSelectFolder: (folderId: string) => void;
-  readonly onSelectNote: (noteId: string) => void;
-  readonly onCreateNote?: () => void;
+  /** Non-null while multi-select is active. */
+  readonly selectedIds: ReadonlySet<string> | null;
+  readonly isLoading: boolean;
+  readonly error: string | null;
+  readonly source: 'live' | 'offline';
+  readonly hasNextPage: boolean;
+  readonly onEndReached: () => void;
+  readonly onRefresh: () => Promise<void>;
+  readonly onPressNote: (note: NoteListItem) => void;
+  readonly onLongPressNote: (note: NoteListItem) => void;
+  readonly onTogglePin: (note: NoteListItem) => void;
+  readonly onDelete: (note: NoteListItem) => void;
+  /** Bulk bar or other footer chrome pinned under the list. */
+  readonly footer?: React.ReactNode;
+}
+
+function formatUpdated(iso: string, now: Date = new Date()): string {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) {
+    return '';
+  }
+  const sameDay = date.toDateString() === now.toDateString();
+  if (sameDay) {
+    return date.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' });
+  }
+  const sameYear = date.getFullYear() === now.getFullYear();
+  return date.toLocaleDateString(undefined, {
+    month: 'short',
+    day: 'numeric',
+    ...(sameYear ? {} : { year: 'numeric' }),
+  });
+}
+
+function emptyCopy(scopeId: string, activeTags: readonly string[]): { title: string; hint: string } {
+  if (activeTags.length > 0) {
+    return { title: 'No notes with these tags', hint: 'Clear tags in the drawer to see more notes.' };
+  }
+  if (scopeId === PINNED_NOTES_SCOPE) {
+    return { title: 'No pinned notes', hint: 'Swipe right on a note to pin it here.' };
+  }
+  if (isFolderScope(scopeId)) {
+    return { title: 'No notes in this folder', hint: 'Tap New to write one here.' };
+  }
+  return { title: 'No notes yet', hint: 'Tap New to write your first note.' };
 }
 
 /**
- * Notes list pane with unified folder filter strip and hairline rows.
- * "+ New Note" lives in ShellHeader's right action slot inside AppShell.
+ * Virtualized Notes list: synced density, pinned notes on top, fixed bouncy swipes
+ * (right = Pin/Unpin, left = Delete), and long-press multi-select.
  */
 export function NotesListPane({
   notes,
-  allNotesCount,
-  folderCounts,
-  folders,
-  activeFolderId,
+  foldersById,
+  scopeId,
+  activeTags,
+  layout,
   selectedNoteId,
-  showFolderStrip = true,
-  isAttachedToHeader = false,
-  showFallbackHeaderBar = false,
-  onSelectFolder,
-  onSelectNote,
-  onCreateNote,
+  selectedIds,
+  isLoading,
+  error,
+  source,
+  hasNextPage,
+  onEndReached,
+  onRefresh,
+  onPressNote,
+  onLongPressNote,
+  onTogglePin,
+  onDelete,
+  footer,
 }: NotesListPaneProps) {
   const { theme } = useTheme();
-  const { colors, radii, spacing, surfaceMetrics, typography } = theme;
-  const { refreshControl } = usePullToRefresh({ testID: 'notes-refresh-control' });
+  const { colors, spacing, surfaceMetrics, typography } = theme;
+  const { refreshControl } = usePullToRefresh({ testID: 'notes-refresh-control', onRefresh });
+  const [openSwipe, setOpenSwipe] = useState<{ readonly id: string; readonly side: SwipeSide } | null>(
+    null,
+  );
 
-  const horizontalPadding = surfaceMetrics.itemUsesCard
-    ? spacing.md
-    : surfaceMetrics.contentPaddingHorizontal;
+  const handleOpenSide = useCallback((id: string, side: SwipeSide | null) => {
+    setOpenSwipe((prev) => (side ? { id, side } : prev?.id === id ? null : prev));
+  }, []);
 
-  return (
-    <View testID="notes-list-pane" style={styles.container}>
-      {showFallbackHeaderBar && onCreateNote ? (
-        <View
-          testID="notes-list-header-bar"
-          style={[
-            styles.headerBar,
-            {
-              paddingHorizontal: horizontalPadding,
-              paddingVertical: spacing.sm,
-              borderBottomColor: colors.borderHairline,
-            },
-          ]}
-        >
-          <View style={styles.headerMeta}>
-            <Text style={[typography.bodySemibold, { color: colors.textPrimary }]}>
-              {activeFolderId === ALL_FOLDERS_ID
-                ? 'All Notes'
-                : (folders.find((f) => f.id === activeFolderId)?.name ?? 'Notes')}
-            </Text>
-            <Text style={[typography.monoSmall, { color: colors.textMuted }]}>
-              {notes.length}
-            </Text>
-          </View>
+  const renderItem = useCallback(
+    ({ item, index }: { item: NoteListItem; index: number }) => (
+      <NoteListRow
+        note={item}
+        folderLabel={noteFolderLabel(item, foldersById)}
+        layout={layout}
+        selected={selectedIds ? false : item.id === selectedNoteId}
+        multiSelectActive={selectedIds !== null}
+        multiSelected={selectedIds?.has(item.id) ?? false}
+        isLast={index === notes.length - 1}
+        openSide={openSwipe?.id === item.id ? openSwipe.side : null}
+        onOpenSideChange={handleOpenSide}
+        onPress={onPressNote}
+        onLongPress={onLongPressNote}
+        onTogglePin={onTogglePin}
+        onDelete={onDelete}
+      />
+    ),
+    [
+      foldersById,
+      handleOpenSide,
+      layout,
+      notes.length,
+      onDelete,
+      onLongPressNote,
+      onPressNote,
+      onTogglePin,
+      openSwipe,
+      selectedIds,
+      selectedNoteId,
+    ],
+  );
 
-          <Pressable
-            testID="notes-new-button"
-            onPress={onCreateNote}
-            accessibilityRole="button"
-            accessibilityLabel="New note"
-            style={({ pressed }) => [
-              styles.newButton,
-              {
-                borderRadius: radii.md,
-                backgroundColor: pressed ? colors.accentHover : colors.accent,
-              },
-            ]}
-          >
-            <Plus size={15} color={colors.accentFg} strokeWidth={2.25} />
-            <Text style={[typography.caption, { color: colors.accentFg }]}>
-              New
-            </Text>
-          </Pressable>
-        </View>
-      ) : null}
+  const offlineBanner =
+    source === 'offline' ? (
+      <View
+        testID="notes-offline-source"
+        style={[styles.offlineBanner, { paddingHorizontal: surfaceMetrics.contentPaddingHorizontal }]}
+      >
+        <CloudOff size={13} color={colors.textMuted} strokeWidth={2} />
+        <Text style={[typography.caption, { color: colors.textMuted }]}>
+          Showing notes saved on this device
+        </Text>
+      </View>
+    ) : null;
 
-      {showFolderStrip ? (
-        <View
-          testID="notes-folder-strip-bar"
-          style={[
-            styles.folderStripWrap,
-            {
-              borderBottomColor: colors.borderHairline,
-              backgroundColor: isAttachedToHeader ? colors.bgChrome : colors.bgSidebar,
-            },
-          ]}
-        >
-          <ScrollView
-            testID="notes-folder-strip"
-            horizontal
-            showsHorizontalScrollIndicator={false}
-            contentContainerStyle={[
-              styles.folderStrip,
-              {
-                paddingHorizontal: horizontalPadding,
-                paddingTop: isAttachedToHeader ? 2 : 6,
-                paddingBottom: 6,
-                gap: spacing.xs,
-              },
-            ]}
-          >
-            <FolderChip
-              id={ALL_FOLDERS_ID}
-              label="All Notes"
-              count={allNotesCount}
-              selected={activeFolderId === ALL_FOLDERS_ID}
-              isOnChrome={isAttachedToHeader}
-              onPress={() => onSelectFolder(ALL_FOLDERS_ID)}
-            />
-            {folders.map((folder) => (
-              <FolderChip
-                key={folder.id}
-                id={folder.id}
-                label={folder.name}
-                count={folderCounts[folder.id] ?? 0}
-                selected={activeFolderId === folder.id}
-                isOnChrome={isAttachedToHeader}
-                onPress={() => onSelectFolder(folder.id)}
-              />
-            ))}
-          </ScrollView>
-        </View>
-      ) : null}
+  const empty = useMemo(() => emptyCopy(scopeId, activeTags), [activeTags, scopeId]);
 
-      {notes.length === 0 ? (
+  if (notes.length === 0) {
+    return (
+      <View testID="notes-list-pane" style={styles.container}>
+        {offlineBanner}
         <ScrollView
           testID="notes-empty-list"
           alwaysBounceVertical
@@ -157,237 +162,289 @@ export function NotesListPane({
           contentContainerStyle={[styles.emptyWrap, { padding: spacing.xxl, gap: spacing.sm }]}
           showsVerticalScrollIndicator={false}
         >
-          <Text style={[typography.bodyMedium, { color: colors.textPrimary }]}>
-            {activeFolderId === 'pinned'
-              ? 'No pinned notes yet'
-              : activeFolderId === 'all' || activeFolderId === 'recent'
-                ? 'No notes yet'
-                : 'No notes in this folder yet'}
-          </Text>
-          <Text
-            style={[
-              typography.secondary,
-              styles.emptyHint,
-              { color: colors.textSecondary },
-            ]}
-          >
-            {activeFolderId === 'pinned'
-              ? 'Pin a note or tap New Note above to add one here.'
-              : 'Tap New Note above to create a local synthetic draft.'}
-          </Text>
+          {isLoading ? (
+            <Text testID="notes-list-loading" style={[typography.secondary, { color: colors.textSecondary }]}>
+              Loading notes…
+            </Text>
+          ) : error ? (
+            <Text testID="notes-list-error" style={[typography.secondary, styles.center, { color: colors.statusErr }]}>
+              {error}
+            </Text>
+          ) : (
+            <>
+              <Text style={[typography.bodyMedium, { color: colors.textPrimary }]}>{empty.title}</Text>
+              <Text style={[typography.secondary, styles.center, { color: colors.textSecondary }]}>
+                {empty.hint}
+              </Text>
+            </>
+          )}
         </ScrollView>
-      ) : (
-        <ScrollView
-          testID="notes-list-scroll"
-          alwaysBounceVertical
-          refreshControl={refreshControl}
-          contentContainerStyle={{
-            paddingVertical: surfaceMetrics.itemUsesCard ? spacing.md : 0,
-            paddingBottom: spacing.xxl,
-          }}
-          showsVerticalScrollIndicator={false}
-        >
-          {notes.map((note, idx) => {
-            const isSelected = note.id === selectedNoteId;
-            return (
-              <SurfaceRow
-                key={note.id}
-                testID={`note-row-${note.id}`}
-                selected={isSelected}
-                isLast={idx === notes.length - 1}
-                accessibilityLabel={`${note.title}, ${note.folder_name}, updated ${note.display_updated}`}
-                onPress={() => onSelectNote(note.id)}
-              >
-                <View style={styles.rowContent}>
-                  <View style={styles.titleLine}>
-                    {note.pinned ? (
-                      <View
-                        testID={`note-pin-indicator-${note.id}`}
-                        accessibilityLabel="Pinned"
-                      >
-                        <Pin
-                          size={13}
-                          color={colors.accentText}
-                          strokeWidth={2.1}
-                        />
-                      </View>
-                    ) : null}
-                    <Text
-                      numberOfLines={1}
-                      style={[
-                        typography.bodySemibold,
-                        styles.noteTitle,
-                        { color: colors.textPrimary },
-                      ]}
-                    >
-                      {note.title.trim().length > 0 ? note.title : 'Untitled note'}
-                    </Text>
-                    <Text
-                      numberOfLines={1}
-                      style={[typography.micro, { color: colors.textMuted }]}
-                    >
-                      {note.display_updated}
-                    </Text>
-                  </View>
+        {footer}
+      </View>
+    );
+  }
 
-                  <Text
-                    numberOfLines={2}
-                    style={[typography.secondary, { color: colors.textSecondary }]}
-                  >
-                    {note.preview_markdown}
-                  </Text>
-
-                  <View style={styles.metaLine}>
-                    <View
-                      style={[
-                        styles.folderBadge,
-                        {
-                          backgroundColor: colors.badgeBg,
-                          borderRadius: radii.xs,
-                        },
-                      ]}
-                    >
-                      <Text
-                        numberOfLines={1}
-                        style={[typography.micro, { color: colors.badgeText }]}
-                      >
-                        {note.folder_name}
-                      </Text>
-                    </View>
-                    {note.tags.slice(0, 2).map((tag) => (
-                      <Text
-                        key={tag}
-                        numberOfLines={1}
-                        style={[typography.monoSmall, { color: colors.textMuted }]}
-                      >
-                        {`#${tag}`}
-                      </Text>
-                    ))}
-                  </View>
-                </View>
-              </SurfaceRow>
-            );
-          })}
-          {!surfaceMetrics.itemUsesCard ? <HairlineDivider /> : null}
-        </ScrollView>
-      )}
+  return (
+    <View testID="notes-list-pane" style={styles.container}>
+      {offlineBanner}
+      <FlatList
+        testID="notes-flatlist"
+        data={notes}
+        keyExtractor={(item) => item.id}
+        removeClippedSubviews={false}
+        renderItem={renderItem}
+        // renderItem changes whenever any state a row draws changes.
+        extraData={renderItem}
+        refreshControl={refreshControl}
+        onEndReached={hasNextPage ? onEndReached : undefined}
+        onEndReachedThreshold={0.5}
+        onScrollBeginDrag={() => setOpenSwipe(null)}
+        initialNumToRender={20}
+        maxToRenderPerBatch={20}
+        windowSize={11}
+        contentContainerStyle={{
+          paddingTop: surfaceMetrics.itemUsesCard ? spacing.md : 0,
+          paddingBottom: spacing.xxl,
+        }}
+        showsVerticalScrollIndicator={false}
+      />
+      {footer}
     </View>
   );
 }
 
-interface FolderChipProps {
-  readonly id: string;
-  readonly label: string;
-  readonly count: number;
+interface NoteListRowProps {
+  readonly note: NoteListItem;
+  readonly folderLabel: string;
+  readonly layout: NotesLayout;
   readonly selected: boolean;
-  readonly isOnChrome: boolean;
-  readonly onPress: () => void;
+  readonly multiSelectActive: boolean;
+  readonly multiSelected: boolean;
+  readonly isLast: boolean;
+  readonly openSide: SwipeSide | null;
+  readonly onOpenSideChange: (id: string, side: SwipeSide | null) => void;
+  readonly onPress: (note: NoteListItem) => void;
+  readonly onLongPress: (note: NoteListItem) => void;
+  readonly onTogglePin: (note: NoteListItem) => void;
+  readonly onDelete: (note: NoteListItem) => void;
 }
 
-function FolderChip({
-  id,
-  label,
-  count,
+const NoteListRow = memo(function NoteListRow({
+  note,
+  folderLabel,
+  layout,
   selected,
-  isOnChrome,
+  multiSelectActive,
+  multiSelected,
+  isLast,
+  openSide,
+  onOpenSideChange,
   onPress,
-}: FolderChipProps) {
-  const { theme, effectiveSurface } = useTheme();
-  const { colors, radii, typography } = theme;
-  const chipRadius = effectiveSurface === 'flat' ? radii.xs : radii.pill;
+  onLongPress,
+  onTogglePin,
+  onDelete,
+}: NoteListRowProps) {
+  const { theme } = useTheme();
+  const { colors, radii, spacing, surfaceMetrics, typography } = theme;
+  const isCard = surfaceMetrics.itemUsesCard;
+  const compact = layout === 'compact';
+  const title = note.title.trim() || 'Untitled Note';
+  const highlighted = selected || multiSelected;
 
-  return (
+  const rightActions = useMemo<readonly SwipeableRowAction[]>(
+    () => [
+      {
+        key: 'pin',
+        label: note.pinned ? 'Unpin' : 'Pin',
+        tone: 'accent',
+        testID: `note-swipe-pin-${note.id}`,
+        commitTestID: `note-swipe-pin-commit-${note.id}`,
+        accessibilityLabel: note.pinned ? `Unpin ${title}` : `Pin ${title}`,
+        icon: (fg) =>
+          note.pinned ? (
+            <PinOff size={18} color={fg} strokeWidth={2.1} />
+          ) : (
+            <Pin size={18} color={fg} strokeWidth={2.1} />
+          ),
+        onPress: () => onTogglePin(note),
+      },
+    ],
+    [note, onTogglePin, title],
+  );
+
+  const leftActions = useMemo<readonly SwipeableRowAction[]>(
+    () => [
+      {
+        key: 'delete',
+        label: 'Delete',
+        tone: 'danger',
+        testID: `note-swipe-delete-${note.id}`,
+        accessibilityLabel: `Delete ${title}`,
+        icon: (fg) => <Trash2 size={18} color={fg} strokeWidth={2.1} />,
+        onPress: () => onDelete(note),
+      },
+    ],
+    [note, onDelete, title],
+  );
+
+  const updated = formatUpdated(note.modifiedAt);
+
+  const content = (
     <Pressable
-      testID={`notes-folder-${id}`}
-      onPress={onPress}
-      accessibilityRole="tab"
-      accessibilityLabel={`${label} (${count})`}
-      accessibilityState={{ selected }}
+      testID={`note-row-${note.id}`}
+      onPress={() => onPress(note)}
+      onLongPress={() => onLongPress(note)}
+      delayLongPress={350}
+      accessibilityRole="button"
+      accessibilityLabel={`${note.pinned ? 'Pinned, ' : ''}${title}${folderLabel ? `, ${folderLabel}` : ''}${updated ? `, updated ${updated}` : ''}`}
+      accessibilityState={{ selected: highlighted }}
       style={({ pressed }) => [
-        styles.folderChip,
-        {
-          borderRadius: chipRadius,
-          borderColor: selected ? colors.selectionBorder : colors.borderHairline,
-          backgroundColor: selected
-            ? colors.selectionBg
-            : pressed
-              ? colors.bgHover
-              : isOnChrome
-                ? 'transparent'
-                : colors.bgSubtle,
-        },
+        styles.rowBase,
+        isCard
+          ? {
+              borderRadius: surfaceMetrics.itemRadius,
+              borderWidth: 1,
+              borderColor: highlighted ? colors.selectionBorder : colors.borderHairline,
+              backgroundColor: highlighted ? colors.selectionBg : pressed ? colors.bgHover : colors.bgElevated,
+              paddingHorizontal: spacing.lg,
+              paddingVertical: compact ? spacing.sm : spacing.md,
+            }
+          : {
+              borderBottomWidth: isLast ? 0 : 1,
+              borderBottomColor: colors.borderHairline,
+              backgroundColor: highlighted ? colors.selectionBg : pressed ? colors.bgHover : colors.bgCanvas,
+              paddingHorizontal: surfaceMetrics.contentPaddingHorizontal,
+              paddingVertical: compact ? spacing.sm : spacing.md,
+            },
       ]}
     >
-      <Text
-        numberOfLines={1}
-        style={[
-          typography.caption,
-          { color: selected ? colors.accentText : colors.textSecondary },
-        ]}
-      >
-        {label}
-      </Text>
-      <Text
-        style={[
-          typography.monoSmall,
-          styles.tabular,
-          { color: selected ? colors.accentText : colors.textMuted },
-        ]}
-      >
-        {count}
-      </Text>
+      {highlighted && !isCard ? (
+        <View pointerEvents="none" style={[styles.activeEdge, { backgroundColor: colors.accentText }]} />
+      ) : null}
+      <View style={styles.rowLayout}>
+        {multiSelectActive ? (
+          <View testID={`note-select-${note.id}`}>
+            {multiSelected ? (
+              <CheckCircle2 size={20} color={colors.accentText} strokeWidth={2} />
+            ) : (
+              <Circle size={20} color={colors.textMuted} strokeWidth={1.8} />
+            )}
+          </View>
+        ) : null}
+        <View style={styles.rowText}>
+          <View style={styles.titleLine}>
+            {note.pinned ? (
+              <View testID={`note-pin-indicator-${note.id}`}>
+                <Pin size={13} color={colors.accentText} strokeWidth={2.1} />
+              </View>
+            ) : null}
+            <Text
+              numberOfLines={1}
+              style={[typography.bodySemibold, styles.flexText, { color: colors.textPrimary }]}
+            >
+              {title}
+            </Text>
+            <Text numberOfLines={1} style={[typography.micro, { color: colors.textMuted }]}>
+              {updated}
+            </Text>
+          </View>
+          {!compact && note.preview ? (
+            <Text
+              testID={`note-preview-${note.id}`}
+              numberOfLines={2}
+              style={[typography.secondary, { color: colors.textSecondary }]}
+            >
+              {note.preview}
+            </Text>
+          ) : null}
+          {!compact ? (
+            <View style={styles.metaLine}>
+              {folderLabel ? (
+                <View style={[styles.folderBadge, { backgroundColor: colors.badgeBg, borderRadius: radii.xs }]}>
+                  <Text numberOfLines={1} style={[typography.micro, { color: colors.badgeText }]}>
+                    {folderLabel}
+                  </Text>
+                </View>
+              ) : null}
+              {note.tags.slice(0, 3).map((tag) => (
+                <Text key={tag} numberOfLines={1} style={[typography.monoSmall, { color: colors.textMuted }]}>
+                  {`#${tag}`}
+                </Text>
+              ))}
+            </View>
+          ) : null}
+        </View>
+      </View>
     </Pressable>
   );
-}
+
+  return (
+    <SwipeableRow
+      testID={`note-swipe-row-${note.id}`}
+      panTestID={`note-row-pan-${note.id}`}
+      trayTestID={`note-row-tray-${note.id}`}
+      rightActions={rightActions}
+      leftActions={leftActions}
+      enableFullSwipeRight
+      enableFullSwipeLeft
+      enabled={!multiSelectActive}
+      openSide={openSide}
+      onOpenSideChange={(side) => onOpenSideChange(note.id, side)}
+      containerStyle={
+        isCard
+          ? {
+              marginHorizontal: spacing.md,
+              marginBottom: isLast ? 0 : surfaceMetrics.itemGap,
+              borderRadius: surfaceMetrics.itemRadius,
+              overflow: 'hidden',
+            }
+          : undefined
+      }
+    >
+      {content}
+    </SwipeableRow>
+  );
+});
 
 const styles = StyleSheet.create({
   container: {
     flex: 1,
     minHeight: 0,
   },
-  headerBar: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    borderBottomWidth: 1,
-    minHeight: 48,
-    gap: 8,
-  },
-  headerMeta: {
+  offlineBanner: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 6,
+    paddingVertical: 6,
+  },
+  emptyWrap: {
+    flexGrow: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  center: {
+    textAlign: 'center',
+  },
+  rowBase: {
+    position: 'relative',
+    minHeight: 44,
+  },
+  activeEdge: {
+    position: 'absolute',
+    left: 0,
+    top: 6,
+    bottom: 6,
+    width: 2.5,
+    borderRadius: 1,
+  },
+  rowLayout: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+  },
+  rowText: {
     flex: 1,
     minWidth: 0,
-  },
-  newButton: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 5,
-    paddingHorizontal: 10,
-    paddingVertical: 7,
-    minHeight: 34,
-  },
-  folderStripWrap: {
-    borderBottomWidth: 1,
-  },
-  folderStrip: {
-    flexDirection: 'row',
-    alignItems: 'center',
-  },
-  folderChip: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 5,
-    borderWidth: 1,
-    paddingHorizontal: 10,
-    paddingVertical: 5,
-    minHeight: 32,
-  },
-  tabular: {
-    fontVariant: ['tabular-nums'],
-  },
-  rowContent: {
     gap: 4,
   },
   titleLine: {
@@ -395,7 +452,7 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     gap: 6,
   },
-  noteTitle: {
+  flexText: {
     flex: 1,
     minWidth: 0,
   },
@@ -409,13 +466,5 @@ const styles = StyleSheet.create({
   folderBadge: {
     paddingHorizontal: 6,
     paddingVertical: 2,
-  },
-  emptyWrap: {
-    flex: 1,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  emptyHint: {
-    textAlign: 'center',
   },
 });
