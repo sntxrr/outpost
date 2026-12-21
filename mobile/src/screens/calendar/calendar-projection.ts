@@ -1056,6 +1056,110 @@ export interface MonthDayCell {
   readonly overflowCount: number;
 }
 
+export interface MonthSpanningSegment {
+  readonly item: ProjectedScheduleItem;
+  /** 0-based inclusive start column within the 7-day week row. */
+  readonly startCol: number;
+  /** 0-based inclusive end column within the 7-day week row. */
+  readonly endCol: number;
+  /** 0-based vertical lane index (top to bottom), stable across week seams. */
+  readonly lane: number;
+  /** True when the item started before this week's first visible day. */
+  readonly continuesStart: boolean;
+  /** True when the item continues past this week's last visible day. */
+  readonly continuesEnd: boolean;
+}
+
+export interface MonthWeekDayCell extends MonthDayCell {
+  /** Top spanning lanes occupied on this day (0 when no visible spanning bar crosses it). */
+  readonly reservedLanes: number;
+  /** Single-day items rendered directly inside this day cell below any reserved spanning lanes. */
+  readonly visibleSingleDayItems: readonly ProjectedScheduleItem[];
+}
+
+export interface MonthWeekRowLayout {
+  readonly days: readonly MonthWeekDayCell[];
+  readonly visibleSegments: readonly MonthSpanningSegment[];
+  readonly maxVisibleLanes: number;
+}
+
+export interface LayoutMonthSpanningLanesOptions {
+  /** Prior-week lane assignments keyed by `item.key` so continuing bars never swap lanes across week seams. */
+  readonly preferredLanes?: ReadonlyMap<string, number>;
+}
+
+/**
+ * Allocates stable vertical lanes for multi-day items spanning a single week row of `weekDays`.
+ * Mirrors web `span-layout.ts`: continuing items from the prior week stay above newly starting
+ * items at column 0 and preserve their prior relative lane order, while packing compactly into
+ * freed lanes when earlier-week items end.
+ */
+export function layoutMonthSpanningLanes(
+  items: readonly ProjectedScheduleItem[],
+  weekDays: readonly string[],
+  options?: LayoutMonthSpanningLanesOptions,
+): readonly MonthSpanningSegment[] {
+  if (weekDays.length === 0 || items.length === 0) {
+    return [];
+  }
+  const firstVisible = weekDays[0]!;
+  const lastVisible = weekDays[weekDays.length - 1]!;
+  const preferredLanes = options?.preferredLanes;
+
+  const candidates = items.flatMap((item, order) => {
+    const startCol = weekDays.findIndex((day) => day >= item.firstDay);
+    const afterCol = weekDays.findIndex((day) => day > item.lastDay);
+    const endCol = (afterCol === -1 ? weekDays.length : afterCol) - 1;
+    if (startCol === -1 || endCol < startCol) {
+      return [];
+    }
+    return [
+      {
+        item,
+        startCol,
+        endCol,
+        continuesStart: item.firstDay < firstVisible,
+        continuesEnd: item.lastDay > lastVisible,
+        order,
+      },
+    ];
+  });
+
+  candidates.sort((a, b) => {
+    if (a.startCol !== b.startCol) return a.startCol - b.startCol;
+    if (a.continuesStart !== b.continuesStart) return a.continuesStart ? -1 : 1;
+    if (preferredLanes && a.continuesStart && b.continuesStart) {
+      const prefA = preferredLanes.get(a.item.key);
+      const prefB = preferredLanes.get(b.item.key);
+      if (prefA !== undefined && prefB !== undefined && prefA !== prefB) {
+        return prefA - prefB;
+      }
+    }
+    const spanDiff = b.endCol - b.startCol - (a.endCol - a.startCol);
+    if (spanDiff !== 0) return spanDiff;
+    const firstDiff = a.item.firstDay.localeCompare(b.item.firstDay);
+    if (firstDiff !== 0) return firstDiff;
+    const startDiff = a.item.start.localeCompare(b.item.start);
+    if (startDiff !== 0) return startDiff;
+    return a.order - b.order;
+  });
+
+  const laneEnds: number[] = [];
+  return candidates.map(({ item, startCol, endCol, continuesStart, continuesEnd }) => {
+    const available = laneEnds.findIndex((lastEnd) => lastEnd < startCol);
+    const lane = available === -1 ? laneEnds.length : available;
+    laneEnds[lane] = endCol;
+    return {
+      item,
+      startCol,
+      endCol,
+      lane,
+      continuesStart,
+      continuesEnd,
+    };
+  });
+}
+
 export interface BuildMonthGridWeeksInput {
   readonly anchorDate: string;
   readonly weekStart: CalendarWeekStart;
@@ -1063,6 +1167,171 @@ export interface BuildMonthGridWeeksInput {
   readonly items: readonly ProjectedScheduleItem[];
   /** Total vertical item slots per cell (including the optional `"+N more"` line). Defaults to 3. */
   readonly maxSlots?: number;
+}
+
+/**
+ * Builds Month week rows with continuous multi-day spanning segments, stable cross-week
+ * lane allocation, per-day lane reservation, single-day items, and accurate `+N` overflow
+ * (never exceeding `maxSlots` rows per cell on phone or tablet).
+ */
+export function buildMonthWeekRows({
+  anchorDate,
+  weekStart,
+  today,
+  items,
+  maxSlots = 3,
+}: BuildMonthGridWeeksInput): readonly MonthWeekRowLayout[] {
+  const anchorParts = parseCivilDate(anchorDate);
+  if (!anchorParts) {
+    return [];
+  }
+  const monthPrefix = formatCivilDateKey(anchorParts.year, anchorParts.month, 1).slice(0, 7);
+  const gridDays = monthGridDays(anchorDate, weekStart);
+  if (gridDays.length === 0) {
+    return [];
+  }
+  const gridStart = gridDays[0]!;
+  const gridEnd = gridDays[gridDays.length - 1]!;
+  const slots = Math.max(1, Math.trunc(maxSlots));
+
+  const byDay = new Map<string, ProjectedScheduleItem[]>();
+  const singleDayByDay = new Map<string, ProjectedScheduleItem[]>();
+  const multiDayItems: ProjectedScheduleItem[] = [];
+
+  for (const item of items) {
+    if (item.lastDay < gridStart || item.firstDay > gridEnd) {
+      continue;
+    }
+    const isMultiDay = item.firstDay !== item.lastDay;
+    if (isMultiDay) {
+      multiDayItems.push(item);
+    }
+    const start = item.firstDay < gridStart ? gridStart : item.firstDay;
+    const end = item.lastDay > gridEnd ? gridEnd : item.lastDay;
+    for (let cursor = start; cursor && cursor <= end; ) {
+      let bucket = byDay.get(cursor);
+      if (!bucket) {
+        bucket = [];
+        byDay.set(cursor, bucket);
+      }
+      bucket.push(item);
+      if (!isMultiDay) {
+        let singleBucket = singleDayByDay.get(cursor);
+        if (!singleBucket) {
+          singleBucket = [];
+          singleDayByDay.set(cursor, singleBucket);
+        }
+        singleBucket.push(item);
+      }
+      if (cursor === end) break;
+      cursor = addCivilDays(cursor, 1);
+    }
+  }
+
+  const weeks: MonthWeekRowLayout[] = [];
+  let previousLanes = new Map<string, number>();
+
+  for (let offset = 0; offset < gridDays.length; offset += 7) {
+    const weekDates = gridDays.slice(offset, offset + 7);
+    if (weekDates.length === 0) continue;
+    const weekFirst = weekDates[0]!;
+    const weekLast = weekDates[weekDates.length - 1]!;
+
+    const weekMultiDay = multiDayItems.filter(
+      (item) => item.firstDay <= weekLast && item.lastDay >= weekFirst,
+    );
+    const allSegments = layoutMonthSpanningLanes(weekMultiDay, weekDates, {
+      preferredLanes: previousLanes,
+    });
+
+    const nextLanes = new Map<string, number>();
+    for (const seg of allSegments) {
+      if (seg.continuesEnd) {
+        nextLanes.set(seg.item.key, seg.lane);
+      }
+    }
+    previousLanes = nextLanes;
+
+    // If any segment in the bottommost slot (`lane === slots - 1`) covers a day that also has
+    // additional single-day items or hidden spanning lanes, reserve that bottom slot for "+N more"
+    // so the cell never overflows `slots` vertical rows.
+    let maxSpanLanes = slots;
+    if (slots > 1) {
+      const hasOverflowAtBottomLane = allSegments.some((seg) => {
+        if (seg.lane !== slots - 1) return false;
+        for (let col = seg.startCol; col <= seg.endCol; col += 1) {
+          const day = weekDates[col]!;
+          const hasSingleDay = (singleDayByDay.get(day)?.length ?? 0) > 0;
+          if (hasSingleDay) return true;
+          const hasDeeperSpan = allSegments.some(
+            (other) => other.lane >= slots && other.startCol <= col && other.endCol >= col,
+          );
+          if (hasDeeperSpan) return true;
+        }
+        return false;
+      });
+      if (hasOverflowAtBottomLane) {
+        maxSpanLanes = slots - 1;
+      }
+    }
+
+    const visibleSegments = allSegments.filter((seg) => seg.lane < maxSpanLanes);
+    const hiddenSegments = allSegments.filter((seg) => seg.lane >= maxSpanLanes);
+
+    const days: MonthWeekDayCell[] = weekDates.map((date, col) => {
+      const parsed = parseCivilDate(date);
+      const dayItems = sortItemsForDay(byDay.get(date) ?? []);
+      const singleDayItems = sortItemsForDay(singleDayByDay.get(date) ?? []);
+
+      let reservedLanes = 0;
+      for (const seg of visibleSegments) {
+        if (seg.startCol <= col && seg.endCol >= col) {
+          reservedLanes = Math.max(reservedLanes, seg.lane + 1);
+        }
+      }
+
+      let hiddenSpanningCount = 0;
+      for (const seg of hiddenSegments) {
+        if (seg.startCol <= col && seg.endCol >= col) {
+          hiddenSpanningCount += 1;
+        }
+      }
+
+      const remainingSlots = Math.max(0, slots - reservedLanes);
+      const needsOverflowLine =
+        hiddenSpanningCount > 0 || singleDayItems.length > remainingSlots;
+      const singleDayBudget = needsOverflowLine
+        ? Math.max(0, slots - 1 - reservedLanes)
+        : remainingSlots;
+      const visibleSingleDayItems = singleDayItems.slice(0, singleDayBudget);
+      const hiddenSingleDayCount = Math.max(0, singleDayItems.length - visibleSingleDayItems.length);
+      const overflowCount = hiddenSpanningCount + hiddenSingleDayCount;
+
+      // Also populate bar-fallback `visibleItems` (for accessibility fontScale >= 1.5 mode)
+      let fallbackVisibleCount = dayItems.length;
+      if (dayItems.length > slots) {
+        fallbackVisibleCount = Math.max(1, slots - 1);
+      }
+      const visibleItems = dayItems.slice(0, fallbackVisibleCount);
+
+      return {
+        date,
+        dayNumber: parsed?.day ?? Number(date.slice(8, 10)),
+        isCurrentMonth: date.startsWith(monthPrefix),
+        isToday: date === today,
+        items: dayItems,
+        visibleItems,
+        reservedLanes,
+        visibleSingleDayItems,
+        overflowCount,
+      };
+    });
+
+    const maxVisibleLanes = visibleSegments.reduce((acc, seg) => Math.max(acc, seg.lane + 1), 0);
+    weeks.push({ days, visibleSegments, maxVisibleLanes });
+  }
+
+  return weeks;
 }
 
 /**
