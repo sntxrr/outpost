@@ -1,0 +1,10 @@
+{
+  "platforms": ["apple", "android"],
+  "apple": {
+    "modules": ["OutpostPushModule"],
+    "appDelegateSubscribers": ["OutpostPushAppDelegateSubscriber"]
+  },
+  "android": {
+    "modules": ["com.tumbleweedlabs.outpost.push.OutpostPushModule"]
+  }
+}

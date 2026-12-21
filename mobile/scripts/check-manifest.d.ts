@@ -38,7 +38,15 @@ export function validateEvaluatedVariant(
 
 export function validateStandaloneDependencies(mobileRoot: string): string[];
 
+export function validateGoogleServicesConfig(options: {
+  readonly mobileRoot: string;
+  readonly manifest: IdentityManifest;
+  readonly requireGoogleServices?: boolean;
+  readonly env?: Readonly<Record<string, string | undefined>>;
+}): string[];
+
 export function runAllChecks(options?: {
   readonly mobileRoot?: string;
   readonly requireTeamId?: boolean;
+  readonly requireGoogleServices?: boolean;
 }): Promise<CheckManifestResult>;

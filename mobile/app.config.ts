@@ -10,6 +10,7 @@ import {
   resolveVariantName,
   withAndroidNetworkSecurity,
   withAndroidProguardRules,
+  withAndroidPush,
   withBackupExclusion,
   withOutpostAppIcons,
   withOutpostIdentity,
@@ -89,9 +90,8 @@ export default ({ config }: ConfigContext): ExpoConfig => {
       [
         'expo-notifications',
         {
-          // Wave 1 uses local reminders only (~2h offline queued-mail reminder).
-          // APNs remote push notifications arrive in Wave 2.
-          enableRemoteNotifications: false,
+          enableRemoteNotifications: true,
+          enableBackgroundRemoteNotifications: true,
         },
       ],
       'expo-background-task',
@@ -117,15 +117,21 @@ export default ({ config }: ConfigContext): ExpoConfig => {
   };
 
   return withAndroidProguardRules(
-    withOutpostPermissions(
-      withOutpostAppIcons(
-        withBackupExclusion(
-          withAndroidNetworkSecurity(withOutpostIdentity(baseConfig, { identity }), {
-            variant: identity.variant,
-          }),
-          { appGroup: identity.ios.appGroup },
+    withAndroidPush(
+      withOutpostPermissions(
+        withOutpostAppIcons(
+          withBackupExclusion(
+            withAndroidNetworkSecurity(withOutpostIdentity(baseConfig, { identity }), {
+              variant: identity.variant,
+            }),
+            { appGroup: identity.ios.appGroup },
+          ),
         ),
       ),
+      {
+        variant: identity.variant,
+        applicationId: identity.android.applicationId,
+      },
     ),
   );
 };
