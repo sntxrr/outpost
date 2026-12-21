@@ -76,6 +76,8 @@ export interface MarkdownFormattingBarProps {
    * safe area so the bar does not render double-height.
    */
   readonly applyBottomSafeArea?: boolean;
+  /** Optional banner or notice rendered directly above the formatting bar inside `<KeyboardStickyView>`. */
+  readonly topSlot?: React.ReactNode;
   readonly testID?: string;
 }
 
@@ -105,6 +107,7 @@ export function MarkdownFormattingBar({
   onDismissKeyboard,
   openedOffset = 0,
   applyBottomSafeArea = true,
+  topSlot,
   testID = 'markdown-formatting-bar',
 }: MarkdownFormattingBarProps) {
   const layout = useResponsiveLayout();
@@ -157,6 +160,7 @@ export function MarkdownFormattingBar({
       offset={{ closed: 0, opened: effectiveOpenedOffset }}
       style={styles.stickyHost}
     >
+      {topSlot}
       {textStyleOpen ? (
         <View
           testID="md-text-style-tray"

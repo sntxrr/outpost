@@ -43,18 +43,27 @@ export {
   type NativeMarkdownInlineNode,
 } from './markdown-parser';
 export {
+  ATTACH_HEIC_JPEG_QUALITY,
+  CAMERA_PERMISSION_DENIED_MESSAGE,
   createDeviceAttachSources,
   createTransferManagerAttachUploader,
+  heicToJpegFileName,
+  insertAttachmentMarkdownIntoDoc,
+  isHeicUploadAsset,
+  markdownFrontmatterEndOffset,
   resolveAttachmentUploadPlan,
+  type HeicToJpegConverter,
   type MarkdownAttachTarget,
   type MarkdownAttachUploader,
   type NotesAttachmentDestination,
+  type TempFileDeleter,
 } from './device-attach';
 export {
   useNotesAttachmentPreferences,
   type NotesAttachmentPreferences,
 } from './use-attachment-preferences';
 export {
+  IOS_MODAL_DISMISS_HANDOFF_MS,
   MarkdownEditorSheet,
   type MarkdownAttachSource,
   type MarkdownEditorSheetProps,

@@ -189,65 +189,6 @@ function MarkdownSearchBody<T extends MarkdownSearchItem>({
   );
 }
 
-export interface MarkdownActionSheetAction {
-  readonly id: string;
-  readonly label: string;
-}
-
-export interface MarkdownActionSheetProps {
-  readonly visible: boolean;
-  readonly title: string;
-  readonly subtitle?: string;
-  readonly actions: readonly MarkdownActionSheetAction[];
-  readonly onSelect: (id: string) => void;
-  readonly onDismiss: () => void;
-  readonly testID: string;
-}
-
-/** Short list of actions (Item Link long-press menu, attach options). */
-export function MarkdownActionSheet({
-  visible,
-  title,
-  subtitle,
-  actions,
-  onSelect,
-  onDismiss,
-  testID,
-}: MarkdownActionSheetProps) {
-  const { theme } = useTheme();
-  const { colors, spacing, typography } = theme;
-  return (
-    <SwipeDismissSheet visible={visible} onDismiss={onDismiss} backdropAccessibilityLabel={`Close ${title}`} testID={testID}>
-      <View style={[styles.header, { borderBottomColor: colors.borderHairline, padding: spacing.md }]}>
-        <Text numberOfLines={1} style={[typography.bodySemibold, { color: colors.textPrimary }]}>
-          {title}
-        </Text>
-        {subtitle ? (
-          <Text numberOfLines={1} style={[typography.caption, { color: colors.textSecondary }]}>
-            {subtitle}
-          </Text>
-        ) : null}
-      </View>
-      <View style={{ paddingVertical: spacing.xs }}>
-        {actions.map((action) => (
-          <Pressable
-            key={action.id}
-            testID={`${testID}-${action.id}`}
-            onPress={() => onSelect(action.id)}
-            accessibilityRole="button"
-            style={({ pressed }) => [
-              styles.row,
-              { paddingHorizontal: spacing.md, backgroundColor: pressed ? colors.bgHover : 'transparent' },
-            ]}
-          >
-            <Text style={[typography.body, { color: colors.textPrimary }]}>{action.label}</Text>
-          </Pressable>
-        ))}
-      </View>
-    </SwipeDismissSheet>
-  );
-}
-
 const styles = StyleSheet.create({
   header: {
     borderBottomWidth: StyleSheet.hairlineWidth,
