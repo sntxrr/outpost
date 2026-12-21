@@ -2,9 +2,11 @@ package app_test
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"encoding/pem"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -66,7 +68,21 @@ type appPushRelayFixture struct {
 	caFile       string
 	requests     *atomic.Int64
 	upstream     *captureAppUpstreamSender
-	unregisterCh chan struct{}
+	unregisterCh chan string
+}
+
+func (f *appPushRelayFixture) waitUnregisterHash(t *testing.T, wantHash string) {
+	t.Helper()
+	for {
+		select {
+		case got := <-f.unregisterCh:
+			if got == wantHash {
+				return
+			}
+		case <-t.Context().Done():
+			t.Fatalf("timed out waiting for Push Relay POST /v1/devices/unregister for %s", wantHash)
+		}
+	}
 }
 
 func newAppLoopbackPushRelay(t *testing.T, clk clock.Clock) *appPushRelayFixture {
@@ -87,13 +103,22 @@ func newAppLoopbackPushRelay(t *testing.T, clk clock.Clock) *appPushRelayFixture
 		Sender: upstream,
 	})
 	var reqCount atomic.Int64
-	unregCh := make(chan struct{}, 32)
+	unregCh := make(chan string, 64)
 	tlsSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		reqCount.Add(1)
-		relaySrv.ServeHTTP(w, r)
+		var unregHash string
 		if r.URL.Path == "/v1/devices/unregister" {
+			raw, _ := io.ReadAll(r.Body)
+			r.Body = io.NopCloser(bytes.NewReader(raw))
+			var payload wire.UnregisterDeviceRequest
+			if json.Unmarshal(raw, &payload) == nil {
+				unregHash = payload.TokenHash
+			}
+		}
+		relaySrv.ServeHTTP(w, r)
+		if unregHash != "" {
 			select {
-			case unregCh <- struct{}{}:
+			case unregCh <- unregHash:
 			default:
 			}
 		}
@@ -759,11 +784,7 @@ func TestMobilePushDeviceLifecycleHTTP(t *testing.T) {
 	resp, body = doJSONReq(t, ti, http.MethodDelete, mobilePushDevicesPath+"/"+regB2.Device.ID, nil, f.bobCookie, sameOriginHeaders(ti))
 	assertAccountStatus(t, resp, body, http.StatusNoContent, "")
 
-	select {
-	case <-relay.unregisterCh:
-	case <-t.Context().Done():
-		t.Fatal("timed out waiting for Push Relay POST /v1/devices/unregister after DELETE")
-	}
+	relay.waitUnregisterHash(t, wire.SHA256Hex(sharedToken))
 	select {
 	case <-drainDone:
 	case <-t.Context().Done():
@@ -796,11 +817,7 @@ func TestMobilePushDeviceLifecycleHTTP(t *testing.T) {
 		t.Fatalf("PruneInactivePushDevices = (%d, %d), want (1, 1)", prunedBrowsers, prunedMobile)
 	}
 	_ = staleBrowser
-	select {
-	case <-relay.unregisterCh:
-	case <-t.Context().Done():
-		t.Fatal("timed out waiting for Push Relay unregister after 90-day prune")
-	}
+	relay.waitUnregisterHash(t, wire.SHA256Hex("apns-stale-90d"))
 
 	// 9. Revoked Instance returns 403 mobile_push_disabled on POST /api/v1/push/mobile/devices.
 	refStatus, aliceRefreshed2 := oauthPost(t, ti, "token", mobileRefreshForm(aliceMob.RefreshToken, "alice-ref-2"))
@@ -1189,11 +1206,7 @@ func TestMobilePushTeardownOutboxAllReasons(t *testing.T) {
 		r, b = doJSONReq(t, ti, http.MethodDelete, "/api/v1/me/devices/"+mob.FamilyID, nil, adminCookie, headers)
 		assertAccountStatus(t, r, b, http.StatusNoContent, "")
 
-		select {
-		case <-relay.unregisterCh:
-		case <-t.Context().Done():
-			t.Fatal("timed out waiting for PoolIO drainer to call POST /v1/devices/unregister after OAuth revocation")
-		}
+		relay.waitUnregisterHash(t, wire.SHA256Hex(liveToken))
 		state, _, err := relay.store.LookupDeviceForSend(t.Context(), *st.RelayInstanceID, wire.PlatformIOS, wire.SHA256Hex(liveToken))
 		if err != nil || state != pushrelay.SendTargetNotRegistered {
 			t.Fatalf("relay binding state after OAuth revocation = (%v, %v), want SendTargetNotRegistered", state, err)
