@@ -122,6 +122,7 @@ export interface OutpostPushBridge {
   clearAllNotificationsAndBadge(): Promise<void>;
   wipeDevicePushKey(): Promise<void>;
   getInitialNotificationTap(): Promise<PushNotificationTapEvent | null>;
+  openNotificationSettings(): Promise<boolean>;
   addForegroundPushAlertListener(
     listener: (event: ForegroundPushAlertEvent) => void,
   ): PushEventSubscription;

@@ -1,5 +1,6 @@
 import ExpoModulesCore
 import Foundation
+import UIKit
 
 #if canImport(OutpostPushCore)
 import OutpostPushCore
@@ -176,6 +177,18 @@ public final class OutpostPushModule: Module {
         promise.resolve(self.core.consumeInitialNotificationTap())
       }
     }
+
+    AsyncFunction("openNotificationSettings") { (promise: Promise) in
+      DispatchQueue.main.async {
+        guard let url = URL(string: UIApplication.openNotificationSettingsURLString) else {
+          promise.resolve(false)
+          return
+        }
+        UIApplication.shared.open(url, options: [:]) { opened in
+          promise.resolve(opened)
+        }
+      }
+    }
   }
 
   private func updateEventSinks(foreground: Bool?, taps: Bool?) {
@@ -190,16 +203,26 @@ public final class OutpostPushModule: Module {
     let tapEnabled = observingNotificationTaps
     observerLock.unlock()
 
-    let fgSink: PushEventRouter.EventSink? = fgEnabled
-      ? { [weak self] payload in
-          self?.sendEvent(Self.foregroundPushAlertEvent, payload)
-        }
-      : nil
-    let tapSink: PushEventRouter.EventSink? = tapEnabled
-      ? { [weak self] payload in
-          self?.sendEvent(Self.notificationTapEvent, payload)
-        }
-      : nil
+    let fgSink: PushEventRouter.EventSink?
+    if fgEnabled {
+      fgSink = { [weak self] payload in
+        let body: [String: Any?] = payload
+        self?.sendEvent(Self.foregroundPushAlertEvent, body)
+      }
+    } else {
+      fgSink = nil
+    }
+
+    let tapSink: PushEventRouter.EventSink?
+    if tapEnabled {
+      tapSink = { [weak self] payload in
+        let body: [String: Any?] = payload
+        self?.sendEvent(Self.notificationTapEvent, body)
+      }
+    } else {
+      tapSink = nil
+    }
+
     core.eventRouter.setEventSink(onForegroundAlert: fgSink, onNotificationTap: tapSink)
   }
 }

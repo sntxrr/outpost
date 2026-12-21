@@ -51,6 +51,7 @@ interface RawOutpostPushNativeModule {
   clearAllNotificationsAndBadge(): Promise<void>;
   wipeDevicePushKey(): Promise<void>;
   getInitialNotificationTap(): Promise<Record<string, unknown> | null>;
+  openNotificationSettings?(): Promise<boolean>;
   addListener(
     eventName: typeof FOREGROUND_PUSH_ALERT_EVENT | typeof NOTIFICATION_TAP_EVENT,
     listener: (event: Record<string, unknown>) => void,
@@ -451,6 +452,14 @@ export function createNativeOutpostPushBridge(): OutpostPushBridge {
       return parseNotificationTapEvent(raw, 'cold_launch');
     },
 
+    async openNotificationSettings(): Promise<boolean> {
+      const native = getNativeModule();
+      if (!native || typeof native.openNotificationSettings !== 'function') {
+        return false;
+      }
+      return Boolean(await native.openNotificationSettings());
+    },
+
     addForegroundPushAlertListener(
       listener: (event: ForegroundPushAlertEvent) => void,
     ): PushEventSubscription {
@@ -526,6 +535,10 @@ export function wipeDevicePushKey(): Promise<void> {
 
 export function getInitialNotificationTap(): Promise<PushNotificationTapEvent | null> {
   return defaultBridge.getInitialNotificationTap();
+}
+
+export function openNotificationSettings(): Promise<boolean> {
+  return defaultBridge.openNotificationSettings();
 }
 
 export function addForegroundPushAlertListener(

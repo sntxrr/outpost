@@ -13,6 +13,7 @@ import {
   getInitialNotificationTap,
   getPushTokenInfo,
   isOutpostPushAvailable,
+  openNotificationSettings,
   setBadgeCount,
   setPendingChallengeContext,
   signChallenge,
@@ -72,6 +73,7 @@ function fakeNative() {
       launchMode: 'cold_launch',
       tappedAt: '2026-12-20T12:00:00.000Z',
     }),
+    openNotificationSettings: jest.fn().mockResolvedValue(true),
     addListener: jest.fn(
       (eventName: string, listener: (event: Record<string, unknown>) => void) => {
         const set = listeners.get(eventName) ?? new Set();
@@ -135,6 +137,7 @@ describe('outpost-push native bridge and JS fallback stubs', () => {
       }),
     ).resolves.toBeUndefined();
     await expect(getInitialNotificationTap()).resolves.toBeNull();
+    await expect(openNotificationSettings()).resolves.toBe(false);
 
     const fgSub = addForegroundPushAlertListener(() => undefined);
     const tapSub = addNotificationTapListener(() => undefined);
@@ -222,6 +225,16 @@ describe('outpost-push native bridge and JS fallback stubs', () => {
     expect(initialTap?.launchMode).toBe('cold_launch');
     expect(initialTap?.reference).toBe('prf_abc123');
     expect(initialTap?.url).toBe('/mail?message=msg_1');
+
+    await expect(bridge.openNotificationSettings()).resolves.toBe(true);
+    expect(native.openNotificationSettings).toHaveBeenCalledTimes(1);
+    native.openNotificationSettings.mockResolvedValueOnce(false);
+    await expect(openNotificationSettings()).resolves.toBe(false);
+
+    // Gracefully returns false if linked against an older native module without the method.
+    const legacyNative = { ...native, openNotificationSettings: undefined };
+    mockedRequire.mockReturnValueOnce(legacyNative);
+    await expect(bridge.openNotificationSettings()).resolves.toBe(false);
 
     const fgEvents: unknown[] = [];
     const fgSub = bridge.addForegroundPushAlertListener((event) => fgEvents.push(event));
@@ -319,5 +332,12 @@ describe('outpost-push native bridge and JS fallback stubs', () => {
     });
     expect(sigAfterWipe.keyCounter).toBe(1);
     expect(sigAfterWipe.devicePublicKey).not.toBe(sig1.devicePublicKey);
+
+    await expect(memory.openNotificationSettings()).resolves.toBe(true);
+    const customMemory = createMemoryOutpostPushBridge({
+      available: false,
+      onOpenNotificationSettings: () => false,
+    });
+    await expect(customMemory.openNotificationSettings()).resolves.toBe(false);
   });
 });

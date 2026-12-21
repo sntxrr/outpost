@@ -12,6 +12,21 @@ import OutpostAuthStoreCore
 import OutpostAuthStore
 #endif
 
+private final class FinishOnceFlag: @unchecked Sendable {
+  private let lock = NSLock()
+  private var finished = false
+
+  func tryMarkFinished() -> Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    if finished {
+      return false
+    }
+    finished = true
+    return true
+  }
+}
+
 /// Main-app AppDelegate subscriber registered in `expo-module.config.json`:
 /// - Registers for APNs device tokens and caches token + `aps-environment`.
 /// - Handles silent background pushes (`op: "challenge"` and `op: "sweep"`)
@@ -68,16 +83,11 @@ public final class OutpostPushAppDelegateSubscriber: ExpoAppDelegateSubscriber, 
     }
 
     let cancelToken = RefreshCancelToken()
-    let finishLock = NSLock()
-    var finished = false
+    let finishFlag = FinishOnceFlag()
     let finishOnce: @Sendable (UIBackgroundFetchResult) -> Void = { result in
-      finishLock.lock()
-      if finished {
-        finishLock.unlock()
+      guard finishFlag.tryMarkFinished() else {
         return
       }
-      finished = true
-      finishLock.unlock()
       DispatchQueue.main.async {
         completionHandler(result)
       }
