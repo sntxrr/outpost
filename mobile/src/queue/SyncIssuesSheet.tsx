@@ -813,7 +813,7 @@ export function SyncIssuesSheet({
   const coreRuntime = useOptionalCoreRuntime();
   const mobileRuntime = useOptionalMobileRuntime();
   const queryClient = useContext(QueryClientContext);
-  const { theme, surface, isPhone } = useTheme();
+  const { theme, effectiveSurface, isPhone } = useTheme();
   const { colors, spacing, radii, typography } = theme;
 
   const engine =
@@ -1351,8 +1351,7 @@ export function SyncIssuesSheet({
     [busyIds, engine, invalidateDomainQueries, runItemAction],
   );
 
-  const isTabletInsetCards = !isPhone && surface === 'inset';
-  const buttonRadius = !isPhone && surface === 'flat' ? radii.none : radii.sm;
+  const buttonRadius = effectiveSurface === 'flat' ? radii.none : radii.sm;
   const horizontalPad = isPhone ? spacing.md : spacing.lg;
 
   const renderActionButton = (options: {
@@ -1440,37 +1439,25 @@ export function SyncIssuesSheet({
     </View>
   );
 
-  const renderIssueItem = (record: PendingChangeRecord, index: number) => {
+  const renderIssueItem = (record: PendingChangeRecord) => {
     const kind = classifySyncIssueKind(record);
     const badge = resolveStatusBadge(kind, colors);
     const title = resolveItemTitle(record);
     const busyKey = busyIds[record.id] ?? null;
     const isBusy = busyKey !== null;
     const errorText = itemErrors[record.id] ?? null;
-    const isLast = index === issues.length - 1;
     const isSyncedCalendar = isSyncedCalendarPendingItem(record);
     const conflict = conflictsByPendingId[record.id] ?? null;
     const isCopied = Boolean(copiedIds[record.id]);
 
-    const itemContainerStyle: ViewStyle = isTabletInsetCards
-      ? {
-          backgroundColor: colors.bgElevated,
-          borderRadius: radii.md,
-          borderWidth: 1,
-          borderColor: colors.borderHairline,
-          marginHorizontal: spacing.md,
-          marginBottom: isLast ? 0 : spacing.sm,
-          paddingHorizontal: spacing.lg,
-          paddingVertical: spacing.md,
-        }
-      : {
-          backgroundColor: colors.bgCanvas,
-          borderRadius: 0,
-          borderBottomWidth: 1,
-          borderBottomColor: colors.borderHairline,
-          paddingHorizontal: horizontalPad,
-          paddingVertical: spacing.md,
-        };
+    const itemContainerStyle: ViewStyle = {
+      backgroundColor: colors.bgCanvas,
+      borderRadius: 0,
+      borderBottomWidth: 1,
+      borderBottomColor: colors.borderHairline,
+      paddingHorizontal: horizontalPad,
+      paddingVertical: spacing.md,
+    };
 
     const localDescriptionPreview =
       conflict?.localDescription ??
@@ -1550,7 +1537,7 @@ export function SyncIssuesSheet({
             style={[
               styles.statusPill,
               {
-                borderRadius: !isPhone && surface === 'flat' ? radii.none : radii.xs,
+                borderRadius: effectiveSurface === 'flat' ? radii.none : radii.xs,
                 borderColor: badge.color,
                 backgroundColor: colors.bgSubtle,
               },
@@ -2415,7 +2402,7 @@ export function SyncIssuesSheet({
           testID="sync-issues-list"
           keyboardShouldPersistTaps="handled"
           contentContainerStyle={{
-            paddingVertical: isTabletInsetCards ? spacing.md : 0,
+            paddingVertical: 0,
             paddingBottom: spacing.lg,
           }}
         >
@@ -2435,8 +2422,6 @@ export function SyncIssuesSheet({
       tabletMaxWidth={600}
       maxHeightRatio={isPhone ? 0.88 : 0.85}
       avoidKeyboard={false}
-      // Inset & Cards keeps item cards (`bgElevated`) lifted off a subtle sheet.
-      sheetStyle={isTabletInsetCards ? { backgroundColor: colors.bgSubtle } : undefined}
     >
       {sheetBody}
     </SwipeDismissSheet>

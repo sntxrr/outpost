@@ -259,7 +259,7 @@ export function ContactEditorSheet({
   const queryClient = useContext(QueryClientContext);
   const layout = useResponsiveLayout();
   const insets = useSafeAreaInsets();
-  const { theme, surface } = useTheme();
+  const { theme } = useTheme();
   const { colors, radii, shadows, spacing, typography } = theme;
   const instanceUrl =
     coreRuntime?.authSession.state.status === 'signed_in'
@@ -617,27 +617,12 @@ export function ContactEditorSheet({
   }, [apiClient, baseline, cacheStore, conflictEtag, executeSave, isOffline, saving]);
 
   const isTabletModal = !layout.isPhone && layout.fullWindowWidth >= 768;
-  const tabletSurfaceStyle: ViewStyle =
-    surface === 'inset'
-      ? {
-          backgroundColor: colors.bgElevated,
-          borderRadius: radii.lg,
-          borderWidth: 1,
-          borderColor: colors.borderHairline,
-        }
-      : surface === 'hybrid'
-        ? {
-            backgroundColor: colors.bgCanvas,
-            borderRadius: radii.sheet,
-            borderWidth: 1,
-            borderColor: colors.borderHairline,
-          }
-        : {
-            backgroundColor: colors.bgCanvas,
-            borderRadius: radii.none,
-            borderWidth: 1,
-            borderColor: colors.borderStrong,
-          };
+  const tabletSurfaceStyle: ViewStyle = {
+    backgroundColor: colors.bgCanvas,
+    borderRadius: radii.none,
+    borderWidth: 1,
+    borderColor: colors.borderStrong,
+  };
 
   const canSave = !isOffline && !saving && (mode === 'edit' || Boolean(selectedBookId));
   const titleText = mode === 'create' ? 'New contact' : 'Edit contact';

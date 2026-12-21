@@ -75,9 +75,8 @@ export function TaskDescriptionConflictModal({
   testID = 'task-desc-conflict-modal',
 }: TaskDescriptionConflictModalProps) {
   const layout = useResponsiveLayout();
-  const { theme, surface } = useTheme();
+  const { theme, effectiveSurface } = useTheme();
   const { colors, radii, typography } = theme;
-  const effectiveSurface = layout.isPhone ? 'phone' : surface;
 
   const [busyAction, setBusyAction] = useState<'reload' | 'overwrite' | 'copy' | null>(null);
   const [copied, setCopied] = useState(false);
@@ -209,12 +208,7 @@ export function TaskDescriptionConflictModal({
     taskId,
   ]);
 
-  const panelRadius =
-    effectiveSurface === 'flat'
-      ? radii.xs
-      : effectiveSurface === 'hybrid'
-        ? radii.sm
-        : radii.md;
+  const panelRadius = effectiveSurface === 'flat' ? radii.xs : radii.md;
 
   const buttonRadius = effectiveSurface === 'flat' ? radii.xs : radii.md;
   const sideBySide = !layout.isPhone && layout.fullWindowWidth >= 768;

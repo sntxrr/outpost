@@ -10,7 +10,6 @@ export {
 export {
   applyWorkspaceWidth,
   computeLayout,
-  resolveEffectiveSurface,
   type LayoutInput,
   type LayoutPresentation,
   type NavigationMode,

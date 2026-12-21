@@ -11,7 +11,6 @@ import {
 import React, { memo, useMemo, useState } from 'react';
 import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 
-import { useResponsiveLayout } from '@/layout';
 import { HairlineDivider } from '@/surfaces';
 import { normalizeTag } from '@/tags';
 import { chromeMetrics as designChromeMetrics, useTheme } from '@/theme';
@@ -111,10 +110,8 @@ export const TasksDrawerContent = memo(function TasksDrawerContent({
   initialVisibleTags = INITIAL_VISIBLE_DRAWER_TAGS,
   testID = 'tasks-drawer-content',
 }: TasksDrawerContentProps) {
-  const layout = useResponsiveLayout();
-  const { theme, surface } = useTheme();
+  const { theme, effectiveSurface } = useTheme();
   const { colors, radii, spacing, typography } = theme;
-  const effectiveSurface = layout.isPhone ? 'phone' : surface;
 
   const [tagsExpanded, setTagsExpanded] = useState(defaultTagsExpanded);
   const [showAllTags, setShowAllTags] = useState(false);
@@ -132,12 +129,7 @@ export const TasksDrawerContent = memo(function TasksDrawerContent({
   const hasMoreTags = !showAllTags && tags.length > initialVisibleTags;
   const canShowLess = showAllTags && tags.length > initialVisibleTags;
 
-  const pillRadius =
-    effectiveSurface === 'flat'
-      ? radii.xs
-      : effectiveSurface === 'hybrid'
-        ? radii.sm
-        : radii.pill;
+  const pillRadius = effectiveSurface === 'flat' ? radii.xs : radii.pill;
 
   const navRowRadius = effectiveSurface === 'flat' ? radii.xs : radii.sm;
 
@@ -353,9 +345,7 @@ export const TasksDrawerContent = memo(function TasksDrawerContent({
                             ? colors.selectionBg
                             : pressed
                               ? colors.bgHover
-                              : effectiveSurface === 'inset'
-                                ? colors.bgElevated
-                                : colors.badgeBg,
+                              : colors.badgeBg,
                         },
                       ]}
                     >

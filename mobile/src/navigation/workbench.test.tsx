@@ -33,7 +33,6 @@ import {
   ThemeProvider,
   getPaletteTokens,
   type ResolvedColorMode,
-  type SurfaceStyle,
 } from '@/theme';
 
 import { AppShell, useShellRouteReselect } from './AppShell';
@@ -806,7 +805,7 @@ describe('Live tablet Workbench — Slice 1: pure helpers, synced filter prefs &
     const renderDrawer = (props: Partial<WorkbenchDrawerProps> = {}) => (
       <QueryClientProvider client={queryClient}>
         <SafeAreaProvider initialMetrics={initialMetrics}>
-          <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+          <ThemeProvider initialPaletteId="graphite" initialMode="light">
             <WorkbenchDrawer
               activeRoute="email"
               autoCloseOnNavigate={false}
@@ -923,7 +922,7 @@ describe('Live tablet Workbench — Slice 2: grouped Stages, synced filters, inl
     await render(
       <QueryClientProvider client={queryClient}>
         <SafeAreaProvider initialMetrics={initialMetrics}>
-          <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+          <ThemeProvider initialPaletteId="graphite" initialMode="light">
             <WorkbenchDrawer
               activeRoute="email"
               onClose={jest.fn()}
@@ -1084,7 +1083,7 @@ describe('Live tablet Workbench — Slice 2: grouped Stages, synced filters, inl
       await render(
         <QueryClientProvider client={queryClient}>
           <SafeAreaProvider initialMetrics={initialMetrics}>
-            <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+            <ThemeProvider initialPaletteId="graphite" initialMode="light">
               <WorkbenchDrawer
                 activeRoute="email"
                 onClose={jest.fn()}
@@ -1138,7 +1137,7 @@ describe('Live tablet Workbench — Slice 2: grouped Stages, synced filters, inl
     await render(
       <QueryClientProvider client={queryClient}>
         <SafeAreaProvider initialMetrics={initialMetrics}>
-          <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+          <ThemeProvider initialPaletteId="graphite" initialMode="light">
             <WorkbenchDrawer
               activeRoute="email"
               onClose={jest.fn()}
@@ -1302,7 +1301,7 @@ describe('Live tablet Workbench — Slice 2: grouped Stages, synced filters, inl
     await render(
       <QueryClientProvider client={queryClient}>
         <SafeAreaProvider initialMetrics={initialMetrics}>
-          <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+          <ThemeProvider initialPaletteId="graphite" initialMode="light">
             <WorkbenchDrawer
               activeRoute="email"
               onClose={jest.fn()}
@@ -1410,7 +1409,7 @@ describe('Live tablet Workbench — Slice 2: grouped Stages, synced filters, inl
     await render(
       <QueryClientProvider client={queryClient}>
         <SafeAreaProvider initialMetrics={initialMetrics}>
-          <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+          <ThemeProvider initialPaletteId="graphite" initialMode="light">
             <WorkbenchDrawer
               activeRoute="email"
               onClose={jest.fn()}
@@ -1493,7 +1492,7 @@ describe('Live tablet Workbench — Slice 2: grouped Stages, synced filters, inl
     const renderOfflineAware = (isOffline: boolean) => (
       <QueryClientProvider client={queryClient}>
         <SafeAreaProvider initialMetrics={initialMetrics}>
-          <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+          <ThemeProvider initialPaletteId="graphite" initialMode="light">
             <WorkbenchDrawer
               activeRoute="email"
               onClose={jest.fn()}
@@ -1581,7 +1580,7 @@ describe('Live tablet Workbench — Slice 3: AppShell responsive rules & 3 table
             insets: { top: 20, right: 0, bottom: 20, left: 0 },
           }}
         >
-          <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+          <ThemeProvider initialPaletteId="graphite" initialMode="light">
             <AppShell activeRoute={activeRoute} onNavigate={onNavigate}>
               <Pressable testID="underlying-app-action" onPress={underlyingTaps}>
                 <Text>Underlying App Button</Text>
@@ -1698,7 +1697,7 @@ describe('Live tablet Workbench — Slice 3: AppShell responsive rules & 3 table
             insets: { top: 20, right: 0, bottom: 20, left: 0 },
           }}
         >
-          <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+          <ThemeProvider initialPaletteId="graphite" initialMode="light">
             <AppShell activeRoute={activeRoute} onNavigate={onNavigate}>
               <CalendarReselectProbe />
             </AppShell>
@@ -1762,7 +1761,7 @@ describe('Live tablet Workbench — Slice 3: AppShell responsive rules & 3 table
       const initialMetrics = mockViewport(vp.width, vp.height);
       const view = await render(
         <SafeAreaProvider initialMetrics={initialMetrics}>
-          <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="inset">
+          <ThemeProvider initialPaletteId="graphite" initialMode="light">
             <AppShell activeRoute="email" onNavigate={jest.fn()}>
               <View />
             </AppShell>
@@ -1777,16 +1776,12 @@ describe('Live tablet Workbench — Slice 3: AppShell responsive rules & 3 table
     }
   });
 
-  it.each<{ surface: SurfaceStyle; mode: ResolvedColorMode }>([
-    { surface: 'inset', mode: 'light' },
-    { surface: 'inset', mode: 'dark' },
-    { surface: 'hybrid', mode: 'light' },
-    { surface: 'hybrid', mode: 'dark' },
-    { surface: 'flat', mode: 'light' },
-    { surface: 'flat', mode: 'dark' },
+  it.each<{ mode: ResolvedColorMode }>([
+    { mode: 'light' },
+    { mode: 'dark' },
   ])(
-    'renders concrete distinct tablet Surface styling for $surface in $mode mode',
-    async ({ surface, mode }) => {
+    'renders Flat Architectural tablet styling for Workbench in $mode mode',
+    async ({ mode }) => {
       const initialMetrics = mockViewport(1024, 768);
       const queryClient = new QueryClient({
         defaultOptions: { queries: { retry: false, gcTime: 0 } },
@@ -1803,7 +1798,7 @@ describe('Live tablet Workbench — Slice 3: AppShell responsive rules & 3 table
       await render(
         <QueryClientProvider client={queryClient}>
           <SafeAreaProvider initialMetrics={initialMetrics}>
-            <ThemeProvider initialPaletteId="graphite" initialMode={mode} initialSurface={surface}>
+            <ThemeProvider initialPaletteId="graphite" initialMode={mode}>
               <WorkbenchDrawer
                 activeRoute="email"
                 onClose={jest.fn()}
@@ -1828,37 +1823,16 @@ describe('Live tablet Workbench — Slice 3: AppShell responsive rules & 3 table
         screen.getByTestId('workbench-task-row-tsk_s1').props.style,
       );
 
-      if (surface === 'inset') {
-        expect(drawerStyle.backgroundColor).toBe(expectedTokens.bgSubtle);
-        expect(drawerStyle.borderRadius).toBe(10);
-        expect(drawerStyle.top).toBe(12);
-        expect(drawerStyle.right).toBe(12);
-        expect(calStyle.backgroundColor).toBe(expectedTokens.bgElevated);
-        expect(calStyle.borderWidth).toBe(1);
-        expect(rowStyle.backgroundColor).toBe(expectedTokens.bgElevated);
-        expect(rowStyle.borderRadius).toBe(10);
-        expect(rowStyle.borderWidth).toBe(1);
-      } else if (surface === 'hybrid') {
-        expect(drawerStyle.backgroundColor).toBe(expectedTokens.bgCanvas);
-        expect(drawerStyle.borderRadius).toBe(10);
-        expect(drawerStyle.top).toBe(12);
-        expect(drawerStyle.right).toBe(12);
-        expect(calStyle.backgroundColor).toBe(expectedTokens.bgCanvas);
-        expect(rowStyle.backgroundColor).toBe(expectedTokens.bgCanvas);
-        expect(rowStyle.borderRadius).toBe(0);
-        expect(rowStyle.borderBottomWidth).toBe(1);
-      } else {
-        expect(drawerStyle.backgroundColor).toBe(expectedTokens.bgSidebar);
-        expect(drawerStyle.borderRadius).toBe(0);
-        expect(drawerStyle.top).toBe(0);
-        expect(drawerStyle.right).toBe(0);
-        expect(drawerStyle.borderLeftWidth).toBe(1);
-        expect(drawerStyle.borderLeftColor).toBe(expectedTokens.borderStrong);
-        expect(calStyle.backgroundColor).toBe(expectedTokens.bgSidebar);
-        expect(rowStyle.backgroundColor).toBe(expectedTokens.bgCanvas);
-        expect(rowStyle.borderRadius).toBe(0);
-        expect(rowStyle.borderBottomWidth).toBe(1);
-      }
+      expect(drawerStyle.backgroundColor).toBe(expectedTokens.bgSidebar);
+      expect(drawerStyle.borderRadius).toBe(0);
+      expect(drawerStyle.top).toBe(0);
+      expect(drawerStyle.right).toBe(0);
+      expect(drawerStyle.borderLeftWidth).toBe(1);
+      expect(drawerStyle.borderLeftColor).toBe(expectedTokens.borderStrong);
+      expect(calStyle.backgroundColor).toBe(expectedTokens.bgSidebar);
+      expect(rowStyle.backgroundColor).toBe(expectedTokens.bgCanvas);
+      expect(rowStyle.borderRadius).toBe(0);
+      expect(rowStyle.borderBottomWidth).toBe(1);
 
       queryClient.clear();
     },

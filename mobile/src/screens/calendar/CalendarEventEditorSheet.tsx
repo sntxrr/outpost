@@ -68,12 +68,11 @@ import {
   SwipeDismissSheet,
   SwipeDismissSheetScrollView,
   confirmDiscardChanges,
-  shadowTokenToStyle,
   useSwipeDismissSheet,
 } from '@/surfaces';
 import {
   chromeMetrics as designChromeMetrics,
-  surfaceMetrics as allSurfaceMetrics,
+  type SurfaceMetrics,
   useTheme,
 } from '@/theme';
 
@@ -563,8 +562,8 @@ export function CalendarEventEditorSheet({
   const queryClient = useContext(QueryClientContext);
   const layout = useResponsiveLayout();
   const insets = useSafeAreaInsets();
-  const { theme, surface } = useTheme();
-  const { colors, radii, shadows, spacing, typography } = theme;
+  const { theme } = useTheme();
+  const { colors, radii, spacing, typography } = theme;
 
   const apiClient =
     explicitApiClient !== undefined ? explicitApiClient : (coreRuntime?.apiClient ?? null);
@@ -1283,15 +1282,12 @@ export function CalendarEventEditorSheet({
     void commitSave({ notifyAttendees: false });
   }, [commitSave, hasExternalGuestsAffected, validateForm]);
 
-  // Surface-style framing (3 tablet Surface styles + single Phone look with safe-area insets)
-  const effectiveSurface = layout.isPhone ? 'phone' : surface;
-  const metrics = allSurfaceMetrics[effectiveSurface];
-  const isInset = !layout.isPhone && effectiveSurface === 'inset';
-  const isHybrid = !layout.isPhone && effectiveSurface === 'hybrid';
-  const sheetRadius = layout.isPhone ? 0 : isInset || isHybrid ? radii.lg : radii.none;
-  const sectionRadius = isInset ? radii.md : isHybrid ? radii.sm : radii.none;
-  const sectionBg = isInset ? colors.bgElevated : isHybrid ? colors.bgSubtle : colors.bgCanvas;
-  const sectionShadow = isInset ? shadowTokenToStyle(shadows.shadowSheet) : undefined;
+  // Native mobile framing: single Phone look on phones, Flat Architectural on tablets.
+  const metrics = theme.surfaceMetrics;
+  const sheetRadius = radii.none;
+  const sectionRadius = radii.none;
+  const sectionBg = colors.bgCanvas;
+  const sectionShadow = undefined;
 
   if (!visible) return null;
 
@@ -1314,7 +1310,7 @@ export function CalendarEventEditorSheet({
               {
                 paddingHorizontal: metrics.contentPaddingHorizontal,
                 paddingVertical: spacing.md,
-                gap: isInset ? spacing.md : spacing.sm,
+                gap: spacing.sm,
               },
             ]}
           >
@@ -1338,8 +1334,8 @@ export function CalendarEventEditorSheet({
                   backgroundColor: sectionBg,
                   borderRadius: sectionRadius,
                   borderColor: colors.borderHairline,
-                  borderWidth: isInset ? 1 : 0,
-                  padding: isInset ? spacing.md : spacing.xs,
+                  borderWidth: 0,
+                  padding: spacing.xs,
                 },
                 sectionShadow,
               ]}
@@ -1377,7 +1373,7 @@ export function CalendarEventEditorSheet({
               />
             </View>
 
-            {!isInset ? <HairlineDivider /> : null}
+            <HairlineDivider />
 
             {/* Schedule, All-day, TimeZonePicker, RecurrenceEditor */}
             <View
@@ -1388,8 +1384,8 @@ export function CalendarEventEditorSheet({
                   backgroundColor: sectionBg,
                   borderRadius: sectionRadius,
                   borderColor: colors.borderHairline,
-                  borderWidth: isInset ? 1 : 0,
-                  padding: isInset ? spacing.md : spacing.xs,
+                  borderWidth: 0,
+                  padding: spacing.xs,
                 },
                 sectionShadow,
               ]}
@@ -1561,7 +1557,7 @@ export function CalendarEventEditorSheet({
               ) : null}
             </View>
 
-            {!isInset ? <HairlineDivider /> : null}
+            <HairlineDivider />
 
             {/* Guests / Attendees */}
             <View
@@ -1572,8 +1568,8 @@ export function CalendarEventEditorSheet({
                   backgroundColor: sectionBg,
                   borderRadius: sectionRadius,
                   borderColor: colors.borderHairline,
-                  borderWidth: isInset ? 1 : 0,
-                  padding: isInset ? spacing.md : spacing.xs,
+                  borderWidth: 0,
+                  padding: spacing.xs,
                 },
                 sectionShadow,
               ]}
@@ -1724,7 +1720,7 @@ export function CalendarEventEditorSheet({
               ) : null}
             </View>
 
-            {!isInset ? <HairlineDivider /> : null}
+            <HairlineDivider />
 
             {/* Reminders */}
             <View
@@ -1735,8 +1731,8 @@ export function CalendarEventEditorSheet({
                   backgroundColor: sectionBg,
                   borderRadius: sectionRadius,
                   borderColor: colors.borderHairline,
-                  borderWidth: isInset ? 1 : 0,
-                  padding: isInset ? spacing.md : spacing.xs,
+                  borderWidth: 0,
+                  padding: spacing.xs,
                 },
                 sectionShadow,
               ]}
@@ -1829,7 +1825,7 @@ export function CalendarEventEditorSheet({
               </Pressable>
             </View>
 
-            {!isInset ? <HairlineDivider /> : null}
+            <HairlineDivider />
 
             {/* Location, Conference URL, Event URL, Availability, Plain Native Notes */}
             <View
@@ -1840,8 +1836,8 @@ export function CalendarEventEditorSheet({
                   backgroundColor: sectionBg,
                   borderRadius: sectionRadius,
                   borderColor: colors.borderHairline,
-                  borderWidth: isInset ? 1 : 0,
-                  padding: isInset ? spacing.md : spacing.xs,
+                  borderWidth: 0,
+                  padding: spacing.xs,
                 },
                 sectionShadow,
               ]}
@@ -1994,8 +1990,8 @@ export function CalendarEventEditorSheet({
                     backgroundColor: sectionBg,
                     borderRadius: sectionRadius,
                     borderColor: colors.borderHairline,
-                    borderWidth: isInset ? 1 : 0,
-                    padding: isInset ? spacing.md : spacing.xs,
+                    borderWidth: 0,
+                    padding: spacing.xs,
                   },
                   sectionShadow,
                 ]}
@@ -2265,7 +2261,7 @@ export function CalendarEventEditorSheet({
 interface EditorHeaderAndBodyProps {
   readonly mode: 'create' | 'edit';
   readonly busy: boolean;
-  readonly metrics: (typeof allSurfaceMetrics)[keyof typeof allSurfaceMetrics];
+  readonly metrics: SurfaceMetrics;
   readonly onClose: () => void;
   readonly handlePressSave: () => void;
   readonly children: React.ReactNode;

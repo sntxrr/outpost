@@ -186,6 +186,7 @@ import {
   type PaletteId,
   type SurfaceStyle,
 } from '../theme';
+import { useDesktopSurfaceSync } from '../theme/desktop-surface-sync';
 import type {
   AuthSessionProvider,
   AuthSessionState,
@@ -431,7 +432,6 @@ export interface RootProvidersProps {
   /** Optional pre-first-paint Appearance preferences hydrated from local storage (#1047). */
   readonly initialPaletteId?: PaletteId;
   readonly initialMode?: ModePreference;
-  readonly initialSurface?: SurfaceStyle;
   /**
    * Enables full Stage B live runtime composition (OutpostAuthStore, crash-resilient
    * startup wipe recovery, pre-first-paint Appearance hydration, per-User MobileStorage,
@@ -447,7 +447,7 @@ interface ThemeBridgeHandle {
   apply(patch: {
     readonly paletteId?: PaletteId;
     readonly mode?: ModePreference;
-    readonly surface?: SurfaceStyle;
+    readonly desktopSurface?: SurfaceStyle;
     readonly syncWithAccount?: boolean;
   }): void;
   reset(): void;
@@ -462,7 +462,8 @@ function ThemeControllerBridge({
   readonly ready: boolean;
   readonly isForeground: boolean;
 }) {
-  const { paletteId, mode, setPaletteId, setMode, setSurface, setSyncWithAccount } = useTheme();
+  const { paletteId, mode, setPaletteId, setMode, setSyncWithAccount } = useTheme();
+  const { setDesktopSurface } = useDesktopSurfaceSync();
   const isAppIconSyncDeferred = useIsAppIconSyncDeferred();
   useEffect(() => {
     bridgeRef.current = {
@@ -473,8 +474,8 @@ function ThemeControllerBridge({
         if (patch.mode !== undefined) {
           setMode(patch.mode);
         }
-        if (patch.surface !== undefined) {
-          setSurface(patch.surface);
+        if (patch.desktopSurface !== undefined) {
+          setDesktopSurface(patch.desktopSurface);
         }
         if (patch.syncWithAccount !== undefined) {
           setSyncWithAccount(patch.syncWithAccount);
@@ -483,14 +484,14 @@ function ThemeControllerBridge({
       reset() {
         setPaletteId('graphite');
         setMode('system');
-        setSurface('flat');
+        setDesktopSurface('flat');
         setSyncWithAccount(true);
       },
     };
     return () => {
       bridgeRef.current = null;
     };
-  }, [bridgeRef, setMode, setPaletteId, setSurface, setSyncWithAccount]);
+  }, [bridgeRef, setDesktopSurface, setMode, setPaletteId, setSyncWithAccount]);
 
   useEffect(() => {
     if (!ready || !isForeground || isAppIconSyncDeferred) {
@@ -722,7 +723,6 @@ export function RootProviders({
   renderOfflineIndicator: providedRenderOfflineIndicator,
   initialPaletteId,
   initialMode,
-  initialSurface,
   enableLiveRuntime = false,
   liveRuntime,
 }: RootProvidersProps) {
@@ -1329,7 +1329,7 @@ export function RootProviders({
             themeBridgeRef.current?.apply({
               paletteId: cachedAppearance.paletteId,
               mode: cachedAppearance.mode,
-              surface: cachedAppearance.desktopSurface,
+              desktopSurface: cachedAppearance.desktopSurface,
               syncWithAccount: cachedAppearance.syncWithAccount ?? true,
             });
           }
@@ -1577,7 +1577,7 @@ export function RootProviders({
         themeBridgeRef.current?.apply({
           paletteId: appearance.paletteId,
           mode: appearance.mode,
-          surface: appearance.desktopSurface,
+          desktopSurface: appearance.desktopSurface,
         });
       },
     });
@@ -3071,7 +3071,6 @@ export function RootProviders({
         <ThemeProvider
           initialPaletteId={initialPaletteId}
           initialMode={initialMode}
-          initialSurface={initialSurface}
         >
           {isLiveMode ? (
             <ThemeControllerBridge

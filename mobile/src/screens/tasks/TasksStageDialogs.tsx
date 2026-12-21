@@ -22,7 +22,6 @@ import {
   View,
 } from 'react-native';
 
-import { useResponsiveLayout } from '@/layout';
 import { SwipeDismissSheet, SwipeDismissSheetScrollView } from '@/surfaces';
 import {
   chromeMetrics as designChromeMetrics,
@@ -82,11 +81,9 @@ export const TasksStageDialogs = memo(function TasksStageDialogs({
   onNotice,
   onClose,
 }: TasksStageDialogsProps) {
-  const layout = useResponsiveLayout();
   const queryClient = useQueryClient();
-  const { theme, surface } = useTheme();
+  const { theme, effectiveSurface } = useTheme();
   const { colors, radii, typography } = theme;
-  const effectiveSurface = layout.isPhone ? 'phone' : surface;
 
   const [nameInput, setNameInput] = useState('');
   const [transferToStageId, setTransferToStageId] = useState<string>('');
@@ -505,8 +502,7 @@ export const TasksStageDialogs = memo(function TasksStageDialogs({
                       styles.textInput,
                       {
                         color: colors.textPrimary,
-                        backgroundColor:
-                          effectiveSurface === 'inset' ? colors.bgSubtle : colors.bgElevated,
+                        backgroundColor: colors.bgElevated,
                         borderColor: colors.borderHairline,
                         borderRadius: effectiveSurface === 'flat' ? radii.xs : radii.md,
                       },

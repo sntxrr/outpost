@@ -21,66 +21,62 @@ describe('Surface primitives', () => {
     jest.restoreAllMocks();
   });
 
-  it('renders unified Flat Architectural surfaces on tablets regardless of saved Surface style', async () => {
+  it('renders unified Flat Architectural surfaces on tablets', async () => {
     mockWindow(1024, 768);
 
-    for (const saved of ['inset', 'hybrid', 'flat'] as const) {
-      const view = await render(
-        <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface={saved}>
-          <WorkSurface testID={`ws-${saved}`}>
-            <SurfaceRow testID={`row-${saved}`}>
-              <Text>Row</Text>
-            </SurfaceRow>
-          </WorkSurface>
-        </ThemeProvider>,
-      );
-      const wsStyle = StyleSheet.flatten(screen.getByTestId(`ws-${saved}`).props.style);
-      const rowStyle = StyleSheet.flatten(screen.getByTestId(`row-${saved}`).props.style);
+    const view = await render(
+      <ThemeProvider initialPaletteId="graphite" initialMode="light">
+        <WorkSurface testID="ws-flat">
+          <SurfaceRow testID="row-flat">
+            <Text>Row</Text>
+          </SurfaceRow>
+        </WorkSurface>
+      </ThemeProvider>,
+    );
+    const wsStyle = StyleSheet.flatten(screen.getByTestId('ws-flat').props.style);
+    const rowStyle = StyleSheet.flatten(screen.getByTestId('row-flat').props.style);
 
-      // Flat Architectural: full-bleed 0pt margin, 0pt radius, flat hairline rows
-      expect(wsStyle.margin).toBe(0);
-      expect(wsStyle.borderRadius).toBe(0);
-      expect(wsStyle.borderWidth).toBeUndefined();
-      expect(rowStyle.borderRadius).toBe(0);
-      expect(rowStyle.marginHorizontal).toBe(0);
-      expect(rowStyle.borderBottomWidth).toBe(1);
+    // Flat Architectural: full-bleed 0pt margin, 0pt radius, flat hairline rows
+    expect(wsStyle.margin).toBe(0);
+    expect(wsStyle.borderRadius).toBe(0);
+    expect(wsStyle.borderWidth).toBeUndefined();
+    expect(rowStyle.borderRadius).toBe(0);
+    expect(rowStyle.marginHorizontal).toBe(0);
+    expect(rowStyle.borderBottomWidth).toBe(1);
 
-      await view.unmount();
-    }
+    await view.unmount();
   });
 
-  it('forces the edge-to-edge single phone look on phones regardless of saved Surface style', async () => {
+  it('forces the edge-to-edge single phone look on phones', async () => {
     mockWindow(375, 667);
 
-    for (const saved of ['inset', 'hybrid', 'flat'] as const) {
-      const view = await render(
-        <ThemeProvider initialPaletteId="cobalt" initialMode="dark" initialSurface={saved}>
-          <WorkSurface testID="phone-ws">
-            <SurfaceRow testID="phone-row">
-              <Text>Item</Text>
-            </SurfaceRow>
-          </WorkSurface>
-        </ThemeProvider>,
-      );
+    const view = await render(
+      <ThemeProvider initialPaletteId="cobalt" initialMode="dark">
+        <WorkSurface testID="phone-ws">
+          <SurfaceRow testID="phone-row">
+            <Text>Item</Text>
+          </SurfaceRow>
+        </WorkSurface>
+      </ThemeProvider>,
+    );
 
-      const wsStyle = StyleSheet.flatten(screen.getByTestId('phone-ws').props.style);
-      const rowStyle = StyleSheet.flatten(screen.getByTestId('phone-row').props.style);
+    const wsStyle = StyleSheet.flatten(screen.getByTestId('phone-ws').props.style);
+    const rowStyle = StyleSheet.flatten(screen.getByTestId('phone-row').props.style);
 
-      expect(wsStyle.margin).toBe(0);
-      expect(wsStyle.borderRadius).toBe(0);
-      expect(rowStyle.borderRadius).toBe(0);
-      expect(rowStyle.paddingHorizontal).toBe(12);
-      expect(rowStyle.borderBottomWidth).toBe(1);
+    expect(wsStyle.margin).toBe(0);
+    expect(wsStyle.borderRadius).toBe(0);
+    expect(rowStyle.borderRadius).toBe(0);
+    expect(rowStyle.paddingHorizontal).toBe(12);
+    expect(rowStyle.borderBottomWidth).toBe(1);
 
-      await view.unmount();
-    }
+    await view.unmount();
   });
 
   it('shows two side-by-side Flat Architectural panes on tablets >= 800pt and single pane with back control below 800pt', async () => {
     // Two-pane on 1024x768 tablet (always Flat Architectural with a hairline vertical divider)
     mockWindow(1024, 768);
     const tabletView = await render(
-      <ThemeProvider initialSurface="inset">
+      <ThemeProvider>
         <TwoPaneLayout
           listPane={<Text>List pane content</Text>}
           detailPane={<Text>Detail pane content</Text>}
@@ -103,7 +99,7 @@ describe('Surface primitives', () => {
     mockWindow(375, 667);
     const onBack = jest.fn();
     await render(
-      <ThemeProvider initialSurface="inset">
+      <ThemeProvider>
         <TwoPaneLayout
           listPane={<Text>List pane content</Text>}
           detailPane={<Text>Detail pane content</Text>}

@@ -206,7 +206,7 @@ export function PendingCalendarConfirmPrompt({
   const coreRuntime = useOptionalCoreRuntime();
   const mobileRuntime = useOptionalMobileRuntime();
   const queryClient = useContext(QueryClientContext);
-  const { theme, surface, isPhone } = useTheme();
+  const { theme, effectiveSurface, isPhone } = useTheme();
   const { colors, spacing, radii, typography } = theme;
 
   const engine =
@@ -362,9 +362,8 @@ export function PendingCalendarConfirmPrompt({
   }
 
   const isNoteDelete = isHeldNoteDeleteShareItem(activeItem);
-  const buttonRadius = !isPhone && surface === 'flat' ? radii.none : radii.sm;
+  const buttonRadius = effectiveSurface === 'flat' ? radii.none : radii.sm;
   const sheetTestID = isPhone ? 'calendar-confirm-phone-sheet' : 'calendar-confirm-dialog';
-  const sheetStyle = !isPhone && surface === 'inset' ? { backgroundColor: colors.bgSubtle } : undefined;
 
   if (isNoteDelete) {
     const shareCount = heldShareCount(activeItem);
@@ -380,7 +379,6 @@ export function PendingCalendarConfirmPrompt({
         tabletMaxWidth={480}
         maxHeightRatio={0.85}
         avoidKeyboard={false}
-        sheetStyle={sheetStyle}
       >
         <SwipeDismissSheetScrollView
           bounces={false}
@@ -407,8 +405,8 @@ export function PendingCalendarConfirmPrompt({
             style={[
               styles.summaryBlock,
               {
-                backgroundColor: !isPhone && surface === 'inset' ? colors.bgElevated : colors.bgSubtle,
-                borderRadius: !isPhone && surface === 'inset' ? radii.md : buttonRadius,
+                backgroundColor: colors.bgSubtle,
+                borderRadius: buttonRadius,
                 borderWidth: 1,
                 borderColor: colors.borderHairline,
                 paddingHorizontal: spacing.md,
@@ -538,7 +536,6 @@ export function PendingCalendarConfirmPrompt({
   const itemTitle = resolveCalendarItemTitle(activeItem);
   const actionSubtitle = describeCalendarHeldAction(activeItem);
   const isBusyNow = isBusy(busyAction);
-  const isInsetTabletCard = !isPhone && surface === 'inset';
   const calendarHeldCount = heldItems.filter(isHeldAttendeeNotifyCalendarItem).length;
 
   const summaryBlock = (
@@ -546,23 +543,14 @@ export function PendingCalendarConfirmPrompt({
       testID="calendar-confirm-item-summary"
       style={[
         styles.summaryBlock,
-        isInsetTabletCard
-          ? {
-              backgroundColor: colors.bgElevated,
-              borderRadius: radii.md,
-              borderWidth: 1,
-              borderColor: colors.borderHairline,
-              paddingHorizontal: spacing.md,
-              paddingVertical: spacing.md,
-            }
-          : {
-              backgroundColor: colors.bgSubtle,
-              borderRadius: isPhone ? radii.sm : surface === 'flat' ? radii.none : radii.sm,
-              borderWidth: 1,
-              borderColor: colors.borderHairline,
-              paddingHorizontal: spacing.md,
-              paddingVertical: spacing.sm,
-            },
+        {
+          backgroundColor: colors.bgSubtle,
+          borderRadius: buttonRadius,
+          borderWidth: 1,
+          borderColor: colors.borderHairline,
+          paddingHorizontal: spacing.md,
+          paddingVertical: spacing.sm,
+        },
       ]}
     >
       <View style={styles.summaryTitleRow}>
@@ -642,7 +630,7 @@ export function PendingCalendarConfirmPrompt({
           style={[
             styles.errorBox,
             {
-              borderRadius: isPhone || surface !== 'flat' ? radii.sm : radii.none,
+              borderRadius: buttonRadius,
               borderColor: colors.statusErr,
               backgroundColor: colors.bgSubtle,
               padding: spacing.sm,
@@ -666,7 +654,7 @@ export function PendingCalendarConfirmPrompt({
           style={({ pressed }) => [
             styles.actionButton,
             {
-              borderRadius: !isPhone && surface === 'flat' ? radii.none : radii.sm,
+              borderRadius: buttonRadius,
               backgroundColor: pressed ? colors.accentHover : colors.accent,
               opacity: isBusyNow || !engine ? 0.6 : 1,
             },
@@ -699,7 +687,7 @@ export function PendingCalendarConfirmPrompt({
               styles.actionButton,
               styles.secondaryButton,
               {
-                borderRadius: !isPhone && surface === 'flat' ? radii.none : radii.sm,
+                borderRadius: buttonRadius,
                 borderColor: colors.borderHairline,
                 backgroundColor: pressed ? colors.bgHover : colors.bgElevated,
                 opacity: isBusyNow || !engine ? 0.6 : 1,
@@ -728,7 +716,7 @@ export function PendingCalendarConfirmPrompt({
               styles.secondaryButton,
               styles.flexButton,
               {
-                borderRadius: !isPhone && surface === 'flat' ? radii.none : radii.sm,
+                borderRadius: buttonRadius,
                 borderColor: colors.borderHairline,
                 backgroundColor: pressed ? colors.bgHover : colors.bgCanvas,
                 opacity: isBusyNow ? 0.6 : 1,
@@ -752,7 +740,7 @@ export function PendingCalendarConfirmPrompt({
               styles.secondaryButton,
               styles.flexButton,
               {
-                borderRadius: !isPhone && surface === 'flat' ? radii.none : radii.sm,
+                borderRadius: buttonRadius,
                 borderColor: colors.borderHairline,
                 backgroundColor: pressed ? colors.bgHover : colors.bgCanvas,
                 opacity: isBusyNow || !engine ? 0.6 : 1,
@@ -781,7 +769,6 @@ export function PendingCalendarConfirmPrompt({
       tabletMaxWidth={480}
       maxHeightRatio={0.85}
       avoidKeyboard={false}
-      sheetStyle={sheetStyle}
     >
       {promptContent}
     </SwipeDismissSheet>

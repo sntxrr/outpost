@@ -123,7 +123,6 @@ async function renderWithProviders(
         <ThemeProvider
           initialPaletteId="graphite"
           initialMode={options.mode ?? 'light'}
-          initialSurface={options.surface ?? 'flat'}
         >
           {ui}
         </ThemeProvider>
@@ -722,54 +721,6 @@ describe('CalendarScreen', () => {
     readonly expectedRowCardBorderWidth: number | undefined;
   }>([
     {
-      label: 'tablet inset light',
-      width: 1024,
-      height: 768,
-      surface: 'inset',
-      mode: 'light',
-      expectedSurfaceMargin: 12,
-      expectedSurfaceRadius: 10,
-      expectedRowRadius: 10,
-      expectedRowPaddingH: 16,
-      expectedRowCardBorderWidth: 1,
-    },
-    {
-      label: 'tablet inset dark',
-      width: 1024,
-      height: 768,
-      surface: 'inset',
-      mode: 'dark',
-      expectedSurfaceMargin: 12,
-      expectedSurfaceRadius: 10,
-      expectedRowRadius: 10,
-      expectedRowPaddingH: 16,
-      expectedRowCardBorderWidth: 1,
-    },
-    {
-      label: 'tablet hybrid light',
-      width: 1024,
-      height: 768,
-      surface: 'hybrid',
-      mode: 'light',
-      expectedSurfaceMargin: 12,
-      expectedSurfaceRadius: 10,
-      expectedRowRadius: 0,
-      expectedRowPaddingH: 16,
-      expectedRowCardBorderWidth: undefined,
-    },
-    {
-      label: 'tablet hybrid dark',
-      width: 1024,
-      height: 768,
-      surface: 'hybrid',
-      mode: 'dark',
-      expectedSurfaceMargin: 12,
-      expectedSurfaceRadius: 10,
-      expectedRowRadius: 0,
-      expectedRowPaddingH: 16,
-      expectedRowCardBorderWidth: undefined,
-    },
-    {
       label: 'tablet flat light',
       width: 1024,
       height: 768,
@@ -1195,7 +1146,7 @@ describe('CalendarScreen', () => {
             })
           }
         >
-          <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+          <ThemeProvider initialPaletteId="graphite" initialMode="light">
             <AppShell activeRoute="email" onNavigate={jest.fn()}>
               <CalendarScreen
                 apiClient={apiClient}
@@ -1390,7 +1341,7 @@ describe('CalendarScreen', () => {
           }}
         >
           <QueryClientProvider client={sharedQueryClient}>
-            <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+            <ThemeProvider initialPaletteId="graphite" initialMode="light">
               <CalendarScreen
                 apiClient={failingOfflineClient}
                 cacheStore={cacheStore}

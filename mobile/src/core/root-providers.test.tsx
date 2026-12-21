@@ -39,6 +39,7 @@ import {
   createNodeTextFileStore,
 } from '../storage/node-sqlite-adapter';
 import { useTheme } from '../theme';
+import { useDesktopSurfaceSync } from '../theme/desktop-surface-sync';
 import { AuthGate } from './auth-gate';
 import {
   type AuthCredentialRecord,
@@ -571,7 +572,8 @@ describe('Live RootProviders wiring & AuthGate (#1047)', () => {
       }) as unknown as typeof fetch;
 
       function LiveProbe() {
-        const { paletteId, mode, surface } = useTheme();
+        const { paletteId, mode } = useTheme();
+        const { desktopSurface } = useDesktopSurfaceSync();
         const authStore = useOptionalAuthStore();
         const mobileRuntime = useOptionalMobileRuntime();
         const qc = useQueryClient();
@@ -579,7 +581,7 @@ describe('Live RootProviders wiring & AuthGate (#1047)', () => {
 
         return (
           <View>
-            <Text testID="live-theme">{`${paletteId}|${mode}|${surface}`}</Text>
+            <Text testID="live-theme">{`${paletteId}|${mode}|${desktopSurface}`}</Text>
             <Text testID="live-store">{authStore ? 'present' : 'missing'}</Text>
             <Text testID="live-storage">{mobileRuntime?.storage ? 'open' : 'closed'}</Text>
             <Text testID="live-sync">{mobileRuntime?.syncEngine ? 'wired' : 'missing'}</Text>
@@ -892,12 +894,13 @@ describe('Live RootProviders wiring & AuthGate (#1047)', () => {
       }) as unknown as typeof fetch;
 
       function M1M3Probe() {
-        const { paletteId, mode, surface } = useTheme();
+        const { paletteId, mode } = useTheme();
+        const { desktopSurface } = useDesktopSurfaceSync();
         const mobileRuntime = useOptionalMobileRuntime();
         return (
           <View>
             <Text testID="m1-storage">{mobileRuntime?.storage ? 'open' : 'closed'}</Text>
-            <Text testID="m3-theme">{`${paletteId}|${mode}|${surface}`}</Text>
+            <Text testID="m3-theme">{`${paletteId}|${mode}|${desktopSurface}`}</Text>
           </View>
         );
       }
@@ -1163,10 +1166,11 @@ describe('Live RootProviders wiring & AuthGate (#1047)', () => {
         null;
 
       function L1Probe() {
-        const { paletteId, mode, surface } = useTheme();
+        const { paletteId, mode } = useTheme();
+        const { desktopSurface } = useDesktopSurfaceSync();
         capturedApiClient = useOutpostApiClient();
         capturedSyncEngine = useOptionalMobileRuntime()?.syncEngine ?? null;
-        return <Text testID="l1-theme">{`${paletteId}|${mode}|${surface}`}</Text>;
+        return <Text testID="l1-theme">{`${paletteId}|${mode}|${desktopSurface}`}</Text>;
       }
 
       const view = await render(

@@ -18,9 +18,7 @@ import {
   CalendarDatePickerModal,
   type CalendarDateTimePreferences,
 } from '@/calendar-primitives';
-import { useResponsiveLayout } from '@/layout';
 import {
-  shadowTokenToStyle,
   SwipeDismissSheet,
   SwipeDismissSheetScrollView,
 } from '@/surfaces';
@@ -104,11 +102,9 @@ export const TasksBulkBar = memo(function TasksBulkBar({
   onClear,
   testID = 'tasks-bulk-bar',
 }: TasksBulkBarProps) {
-  const layout = useResponsiveLayout();
   const insets = useSafeAreaInsets();
-  const { theme, surface } = useTheme();
-  const { colors, radii, shadows, spacing, typography } = theme;
-  const effectiveSurface = layout.isPhone ? 'phone' : surface;
+  const { theme, effectiveSurface } = useTheme();
+  const { colors, radii, spacing, typography } = theme;
 
   const [subSheet, setSubSheet] = useState<BulkSubSheet>(null);
   const [tagPickerOpen, setTagPickerOpen] = useState(false);
@@ -139,52 +135,27 @@ export const TasksBulkBar = memo(function TasksBulkBar({
     return null;
   }
 
-  const barShadow =
-    effectiveSurface === 'inset' || effectiveSurface === 'hybrid'
-      ? shadowTokenToStyle(shadows.shadowOverlay)
-      : undefined;
-  const barRadius =
-    effectiveSurface === 'flat'
-      ? radii.xs
-      : effectiveSurface === 'phone'
-        ? 0
-        : radii.sheet;
+  const barRadius = effectiveSurface === 'flat' ? radii.xs : 0;
 
   const buttonRadius = effectiveSurface === 'flat' ? radii.xs : radii.sm;
 
   const barSurfaceStyle =
-    effectiveSurface === 'inset'
+    effectiveSurface === 'flat'
       ? {
           backgroundColor: colors.bgElevated,
           borderColor: colors.borderStrong,
           borderWidth: 1,
           borderRadius: barRadius,
-          margin: spacing.md,
+          margin: spacing.sm,
         }
-      : effectiveSurface === 'hybrid'
-        ? {
-            backgroundColor: colors.bgElevated,
-            borderColor: colors.borderStrong,
-            borderWidth: 1,
-            borderRadius: barRadius,
-            margin: spacing.md,
-          }
-        : effectiveSurface === 'flat'
-          ? {
-              backgroundColor: colors.bgElevated,
-              borderColor: colors.borderStrong,
-              borderWidth: 1,
-              borderRadius: barRadius,
-              margin: spacing.sm,
-            }
-          : {
-              backgroundColor: colors.bgElevated,
-              borderTopColor: colors.borderStrong,
-              borderTopWidth: 1,
-              borderRadius: 0,
-              margin: 0,
-              paddingBottom: Math.max(spacing.xs, insets.bottom),
-            };
+      : {
+          backgroundColor: colors.bgElevated,
+          borderTopColor: colors.borderStrong,
+          borderTopWidth: 1,
+          borderRadius: 0,
+          margin: 0,
+          paddingBottom: Math.max(spacing.xs, insets.bottom),
+        };
 
   return (
     <>
@@ -192,7 +163,7 @@ export const TasksBulkBar = memo(function TasksBulkBar({
         testID={testID}
         accessibilityRole="toolbar"
         accessibilityLabel={`${count} tasks selected`}
-        style={[styles.bar, barSurfaceStyle, barShadow]}
+        style={[styles.bar, barSurfaceStyle]}
       >
         <Pressable
           testID="tasks-bulk-clear"

@@ -448,7 +448,6 @@ function renderInShell(ui: React.ReactElement, viewport: ViewportConfig, queryCl
         <ThemeProvider
           initialPaletteId="graphite"
           initialMode={viewport.mode ?? 'light'}
-          initialSurface={viewport.surface ?? 'inset'}
         >
           <AppShell activeRoute="notes" onNavigate={jest.fn()}>
             {ui}

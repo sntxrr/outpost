@@ -22,7 +22,6 @@ import {
   ThemeProvider,
   getPaletteTokens,
   type ResolvedColorMode,
-  type SurfaceStyle,
 } from '../theme';
 import {
   CALENDAR_QUEUE_ERROR_CODES,
@@ -253,7 +252,7 @@ describe('PendingCalendarConfirmPrompt', () => {
       // Hidden when offline or backgrounded.
       const view = await render(
         <SafeAreaProvider initialMetrics={metrics}>
-          <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+          <ThemeProvider initialPaletteId="graphite" initialMode="light">
             <PendingCalendarConfirmPrompt
               engine={harness.engine}
               isOnline={false}
@@ -267,7 +266,7 @@ describe('PendingCalendarConfirmPrompt', () => {
 
       await view.rerender(
         <SafeAreaProvider initialMetrics={metrics}>
-          <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+          <ThemeProvider initialPaletteId="graphite" initialMode="light">
             <PendingCalendarConfirmPrompt
               engine={harness.engine}
               isOnline
@@ -282,7 +281,7 @@ describe('PendingCalendarConfirmPrompt', () => {
       // Online + foreground -> surfaces "Send updated invitations?" with all local-calendar controls.
       await view.rerender(
         <SafeAreaProvider initialMetrics={metrics}>
-          <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+          <ThemeProvider initialPaletteId="graphite" initialMode="light">
             <PendingCalendarConfirmPrompt
               engine={harness.engine}
               isOnline
@@ -364,7 +363,7 @@ describe('PendingCalendarConfirmPrompt', () => {
 
       await render(
         <SafeAreaProvider initialMetrics={metrics}>
-          <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="inset">
+          <ThemeProvider initialPaletteId="graphite" initialMode="light">
             <PendingCalendarConfirmPrompt
               engine={harness.engine}
               isOnline
@@ -416,16 +415,12 @@ describe('PendingCalendarConfirmPrompt', () => {
     }
   });
 
-  it.each<{ surface: SurfaceStyle; mode: ResolvedColorMode }>([
-    { surface: 'inset', mode: 'light' },
-    { surface: 'inset', mode: 'dark' },
-    { surface: 'hybrid', mode: 'light' },
-    { surface: 'hybrid', mode: 'dark' },
-    { surface: 'flat', mode: 'light' },
-    { surface: 'flat', mode: 'dark' },
+  it.each<{ mode: ResolvedColorMode }>([
+    { mode: 'light' },
+    { mode: 'dark' },
   ])(
-    'renders concrete distinct tablet Surface style ($surface, $mode) vs Phone look',
-    async ({ surface, mode }) => {
+    'renders Flat Architectural tablet dialog vs Phone sheet ($mode)',
+    async ({ mode }) => {
       const harness = await createTestHarness({ initialAppState: 'foreground' });
       try {
         await enqueueCalendarEventPatch(harness.engine, harness.stagingStore, {
@@ -445,7 +440,7 @@ describe('PendingCalendarConfirmPrompt', () => {
 
         const tabletView = await render(
           <SafeAreaProvider initialMetrics={tabletMetrics}>
-            <ThemeProvider initialPaletteId="graphite" initialMode={mode} initialSurface={surface}>
+            <ThemeProvider initialPaletteId="graphite" initialMode={mode}>
               <PendingCalendarConfirmPrompt
                 engine={harness.engine}
                 isOnline
@@ -457,26 +452,15 @@ describe('PendingCalendarConfirmPrompt', () => {
 
         const tabletDialog = screen.getByTestId('calendar-confirm-dialog');
         const tabletStyle = StyleSheet.flatten(tabletDialog.props.style);
-        if (surface === 'inset') {
-          expect(tabletStyle.borderRadius).toBe(12);
-          expect(tabletStyle.backgroundColor).toBe(tokens.bgSubtle);
-          expect(tabletStyle.borderColor).toBe(tokens.borderHairline);
-        } else if (surface === 'hybrid') {
-          expect(tabletStyle.borderRadius).toBe(10);
-          expect(tabletStyle.backgroundColor).toBe(tokens.bgCanvas);
-          expect(tabletStyle.borderColor).toBe(tokens.borderHairline);
-        } else {
-          expect(tabletStyle.borderRadius).toBe(0);
-          expect(tabletStyle.backgroundColor).toBe(tokens.bgCanvas);
-          expect(tabletStyle.borderColor).toBe(tokens.borderStrong);
-        }
+        expect(tabletStyle.borderRadius).toBe(0);
+        expect(tabletStyle.backgroundColor).toBe(tokens.bgCanvas);
+        expect(tabletStyle.borderColor).toBe(tokens.borderStrong);
         await tabletView.unmount();
 
-        // Phone look ignores saved Surface style completely!
         const phoneMetrics = mockViewport(390, 844);
         const phoneView = await render(
           <SafeAreaProvider initialMetrics={phoneMetrics}>
-            <ThemeProvider initialPaletteId="graphite" initialMode={mode} initialSurface={surface}>
+            <ThemeProvider initialPaletteId="graphite" initialMode={mode}>
               <PendingCalendarConfirmPrompt
                 engine={harness.engine}
                 isOnline
@@ -561,7 +545,7 @@ describe('SyncIssuesSheet', () => {
 
       await render(
         <SafeAreaProvider initialMetrics={metrics}>
-          <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+          <ThemeProvider initialPaletteId="graphite" initialMode="light">
             <SyncIssuesSheet
               visible
               onClose={jest.fn()}
@@ -700,7 +684,7 @@ describe('SyncIssuesSheet', () => {
       await render(
         <QueryClientProvider client={queryClient}>
           <SafeAreaProvider initialMetrics={metrics}>
-            <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="inset">
+            <ThemeProvider initialPaletteId="graphite" initialMode="light">
               <SyncIssuesSheet
                 visible
                 onClose={jest.fn()}
@@ -848,7 +832,7 @@ describe('SyncIssuesSheet', () => {
 
       await render(
         <SafeAreaProvider initialMetrics={metrics}>
-          <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+          <ThemeProvider initialPaletteId="graphite" initialMode="light">
             <SyncIssuesSheet
               visible
               onClose={jest.fn()}
@@ -955,7 +939,7 @@ describe('SyncIssuesSheet', () => {
       await render(
         <QueryClientProvider client={queryClient}>
           <SafeAreaProvider initialMetrics={metrics}>
-            <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="hybrid">
+            <ThemeProvider initialPaletteId="graphite" initialMode="light">
               <SyncIssuesSheet
                 visible
                 onClose={jest.fn()}
@@ -1033,7 +1017,7 @@ describe('SyncIssuesSheet', () => {
 
       await render(
         <SafeAreaProvider initialMetrics={metrics}>
-          <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+          <ThemeProvider initialPaletteId="graphite" initialMode="light">
             <SyncIssuesSheet
               visible
               onClose={jest.fn()}
@@ -1078,16 +1062,12 @@ describe('SyncIssuesSheet', () => {
     }
   });
 
-  it.each<{ surface: SurfaceStyle; mode: ResolvedColorMode }>([
-    { surface: 'inset', mode: 'light' },
-    { surface: 'inset', mode: 'dark' },
-    { surface: 'hybrid', mode: 'light' },
-    { surface: 'hybrid', mode: 'dark' },
-    { surface: 'flat', mode: 'light' },
-    { surface: 'flat', mode: 'dark' },
+  it.each<{ mode: ResolvedColorMode }>([
+    { mode: 'light' },
+    { mode: 'dark' },
   ])(
-    'renders concrete distinct tablet Surface style ($surface, $mode) and Phone look for SyncIssuesSheet',
-    async ({ surface, mode }) => {
+    'renders Flat Architectural tablet sheet and Phone look for SyncIssuesSheet ($mode)',
+    async ({ mode }) => {
       const harness = await createTestHarness();
       try {
         harness.setFetchHandler(async () =>
@@ -1109,7 +1089,7 @@ describe('SyncIssuesSheet', () => {
 
         const tabletView = await render(
           <SafeAreaProvider initialMetrics={tabletMetrics}>
-            <ThemeProvider initialPaletteId="graphite" initialMode={mode} initialSurface={surface}>
+            <ThemeProvider initialPaletteId="graphite" initialMode={mode}>
               <SyncIssuesSheet
                 visible
                 onClose={jest.fn()}
@@ -1125,33 +1105,18 @@ describe('SyncIssuesSheet', () => {
         const itemRow = screen.getByTestId(`sync-issue-item-${item.id}`);
         const itemRowStyle = StyleSheet.flatten(itemRow.props.style);
 
-        if (surface === 'inset') {
-          expect(tabletSheetStyle.borderRadius).toBe(12);
-          expect(tabletSheetStyle.backgroundColor).toBe(tokens.bgSubtle);
-          expect(itemRowStyle.backgroundColor).toBe(tokens.bgElevated);
-          expect(itemRowStyle.borderRadius).toBe(8);
-          expect(itemRowStyle.borderWidth).toBe(1);
-        } else if (surface === 'hybrid') {
-          expect(tabletSheetStyle.borderRadius).toBe(10);
-          expect(tabletSheetStyle.backgroundColor).toBe(tokens.bgCanvas);
-          expect(itemRowStyle.backgroundColor).toBe(tokens.bgCanvas);
-          expect(itemRowStyle.borderRadius).toBe(0);
-          expect(itemRowStyle.borderBottomWidth).toBe(1);
-        } else {
-          expect(tabletSheetStyle.borderRadius).toBe(0);
-          expect(tabletSheetStyle.backgroundColor).toBe(tokens.bgCanvas);
-          expect(tabletSheetStyle.borderColor).toBe(tokens.borderStrong);
-          expect(itemRowStyle.backgroundColor).toBe(tokens.bgCanvas);
-          expect(itemRowStyle.borderRadius).toBe(0);
-          expect(itemRowStyle.borderBottomWidth).toBe(1);
-        }
+        expect(tabletSheetStyle.borderRadius).toBe(0);
+        expect(tabletSheetStyle.backgroundColor).toBe(tokens.bgCanvas);
+        expect(tabletSheetStyle.borderColor).toBe(tokens.borderStrong);
+        expect(itemRowStyle.backgroundColor).toBe(tokens.bgCanvas);
+        expect(itemRowStyle.borderRadius).toBe(0);
+        expect(itemRowStyle.borderBottomWidth).toBe(1);
         await tabletView.unmount();
 
-        // Phone look ignores saved Surface style completely!
         const phoneMetrics = mockViewport(390, 844);
         const phoneView = await render(
           <SafeAreaProvider initialMetrics={phoneMetrics}>
-            <ThemeProvider initialPaletteId="graphite" initialMode={mode} initialSurface={surface}>
+            <ThemeProvider initialPaletteId="graphite" initialMode={mode}>
               <SyncIssuesSheet
                 visible
                 onClose={jest.fn()}

@@ -1133,7 +1133,7 @@ describe('ContactsScreen end-to-end directory integration', () => {
     const view = await render(
       <SafeAreaProvider initialMetrics={metrics}>
         <QueryClientProvider client={queryClient}>
-          <ThemeProvider initialMode="light" initialSurface="inset">
+          <ThemeProvider initialMode="light">
             <ContactsScreen
               apiClient={server.apiClient}
               capabilities={[
@@ -1246,7 +1246,7 @@ describe('ContactsScreen end-to-end directory integration', () => {
     const view = await render(
       <SafeAreaProvider initialMetrics={metrics}>
         <QueryClientProvider client={queryClient}>
-          <ThemeProvider initialMode="light" initialSurface="hybrid">
+          <ThemeProvider initialMode="light">
             <ContactsScreen
               apiClient={server.apiClient}
               capabilities={[
@@ -1358,7 +1358,7 @@ describe('ContactsScreen end-to-end directory integration', () => {
       const view = await render(
         <SafeAreaProvider initialMetrics={metrics}>
           <QueryClientProvider client={queryClient}>
-            <ThemeProvider initialMode={mode} initialSurface={surface}>
+            <ThemeProvider initialMode={mode}>
               <ContactsScreen
                 apiClient={server.apiClient}
                 capabilities={[

@@ -92,7 +92,6 @@ import {
 } from '@/surfaces';
 import {
   chromeMetrics as designChromeMetrics,
-  surfaceMetrics as allSurfaceMetrics,
   useTheme,
 } from '@/theme';
 
@@ -615,7 +614,7 @@ function CalendarScreenInner({
   const mobileRuntime = useOptionalMobileRuntime();
   const layout = useResponsiveLayout();
   const insets = useSafeAreaInsets();
-  const { theme, surface } = useTheme();
+  const { theme } = useTheme();
   const { colors, chromeMetrics, radii, shadows, spacing, typography } = theme;
 
   const apiClient =
@@ -647,8 +646,7 @@ function CalendarScreenInner({
   // >= 768pt width AND shortSide >= 600pt (`!layout.isPhone`). Narrowing < 768pt
   // switches cleanly to the phone view set.
   const isTabletCalendar = layout.isTablet && layout.windowWidth >= TABLET_CALENDAR_MIN_WIDTH;
-  const effectiveSurface = layout.isPhone ? 'phone' : surface;
-  const surfaceMetrics = allSurfaceMetrics[effectiveSurface];
+  const surfaceMetrics = theme.surfaceMetrics;
   const isRouteActive = useIsShellRouteActive('calendar');
   const canOpenSyncSettings = Boolean(buildCalendarSyncSettingsUrl(instanceUrl));
 
@@ -2920,8 +2918,6 @@ function CalendarScreenInner({
           : <CalendarDetailPanelFrame {...detailPanelContext} />
     : null;
 
-  const isInsetSeparateDetail = showTabletDetailPanel && effectiveSurface === 'inset';
-
   const swipeViewport = (
     <View
       testID="calendar-swipe-viewport"
@@ -3178,97 +3174,54 @@ function CalendarScreenInner({
             </View>
           ) : null}
 
-          {/* Work surface + optional tablet right-hand detail panel frame across all 3 Surface styles */}
-          {isInsetSeparateDetail ? (
-            <View style={[styles.insetSplitRow, { gap: spacing.md }]}>
-              <View
-                testID="calendar-work-surface"
-                style={[
-                  styles.workSurfaceOuter,
-                  {
-                    backgroundColor: colors.bgCanvas,
-                    margin: surfaceMetrics.workSurfaceMargin,
-                    marginRight: 0,
-                    borderRadius: surfaceMetrics.workSurfaceRadius,
-                  },
-                  workSurfaceShadow,
-                ]}
-              >
-                {swipeViewport}
-              </View>
-              <View
-                testID="calendar-detail-panel"
-                style={[
-                  styles.insetDetailSheet,
-                  {
-                    width: detailPanelWidth,
-                    backgroundColor: colors.bgCanvas,
-                    margin: surfaceMetrics.workSurfaceMargin,
-                    marginLeft: 0,
-                    borderRadius: surfaceMetrics.workSurfaceRadius,
-                  },
-                  workSurfaceShadow,
-                ]}
-              >
-                <View
-                  style={[
-                    styles.workSurfaceInner,
-                    { borderRadius: surfaceMetrics.workSurfaceRadius, overflow: 'hidden' },
-                  ]}
-                >
-                  {detailPanelBody}
-                </View>
-              </View>
-            </View>
-          ) : (
+          {/* Work surface + optional tablet right-hand detail panel (Flat Architectural on tablets) */}
+          <View
+            testID="calendar-work-surface"
+            style={[
+              styles.workSurfaceOuter,
+              {
+                backgroundColor: colors.bgCanvas,
+                margin: surfaceMetrics.workSurfaceMargin,
+                borderRadius: surfaceMetrics.workSurfaceRadius,
+              },
+              workSurfaceShadow,
+            ]}
+          >
             <View
-              testID="calendar-work-surface"
               style={[
-                styles.workSurfaceOuter,
-                {
-                  backgroundColor: colors.bgCanvas,
-                  margin: surfaceMetrics.workSurfaceMargin,
+                styles.workSurfaceSplitBody,
+                hasSurfaceRadius && {
                   borderRadius: surfaceMetrics.workSurfaceRadius,
+                  overflow: 'hidden',
                 },
-                workSurfaceShadow,
               ]}
             >
-              <View
-                style={[
-                  styles.workSurfaceSplitBody,
-                  hasSurfaceRadius && {
-                    borderRadius: surfaceMetrics.workSurfaceRadius,
-                    overflow: 'hidden',
-                  },
-                ]}
-              >
-                {swipeViewport}
-                {showTabletDetailPanel ? (
-                  <>
-                    <View
-                      testID="calendar-detail-divider"
-                      style={[
-                        styles.detailDivider,
-                        { backgroundColor: colors.borderHairline },
-                      ]}
-                    />
-                    <View
-                      testID="calendar-detail-panel"
-                      style={[
-                        styles.inlineDetailPane,
-                        {
-                          width: detailPanelWidth,
-                          backgroundColor: colors.bgCanvas,
-                        },
-                      ]}
-                    >
-                      {detailPanelBody}
-                    </View>
-                  </>
-                ) : null}
-              </View>
+              {swipeViewport}
+              {showTabletDetailPanel ? (
+                <>
+                  <View
+                    testID="calendar-detail-divider"
+                    style={[
+                      styles.detailDivider,
+                      { backgroundColor: colors.borderHairline },
+                    ]}
+                  />
+                  <View
+                    testID="calendar-detail-panel"
+                    style={[
+                      styles.inlineDetailPane,
+                      {
+                        width: detailPanelWidth,
+                        backgroundColor: colors.bgCanvas,
+                      },
+                    ]}
+                  >
+                    {detailPanelBody}
+                  </View>
+                </>
+              ) : null}
             </View>
-          )}
+          </View>
         </View>
       </AppDrawer>
 
@@ -3364,14 +3317,8 @@ function CalendarScreenInner({
         sheetStyle={
           !layout.isPhone
             ? {
-                backgroundColor:
-                  effectiveSurface === 'inset' ? colors.bgElevated : colors.bgCanvas,
-                borderRadius:
-                  effectiveSurface === 'inset'
-                    ? radii.lg
-                    : effectiveSurface === 'hybrid'
-                      ? radii.md
-                      : radii.none,
+                backgroundColor: colors.bgCanvas,
+                borderRadius: radii.none,
               }
             : undefined
         }

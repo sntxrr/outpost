@@ -33,7 +33,7 @@ describe('CapabilityGateNotice (ADR-0037)', () => {
     const expectedVersion = CAPABILITY_MIN_SERVER_VERSION[MOBILE_CAPABILITIES.MAIL_SWIPE_PREFERENCES];
 
     await render(
-      <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+      <ThemeProvider initialPaletteId="graphite" initialMode="light">
         <CapabilityGateNotice
           capability={MOBILE_CAPABILITIES.MAIL_SWIPE_PREFERENCES}
           capabilities={[MOBILE_CAPABILITIES.MOBILE_OAUTH]}
@@ -53,7 +53,7 @@ describe('CapabilityGateNotice (ADR-0037)', () => {
 
   it('renders children directly when capability is present', async () => {
     await render(
-      <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+      <ThemeProvider initialPaletteId="graphite" initialMode="light">
         <CapabilityGateNotice
           capability={MOBILE_CAPABILITIES.ADDRESS_BOOK_COLORS}
           capabilities={[MOBILE_CAPABILITIES.ADDRESS_BOOK_COLORS]}
@@ -96,7 +96,7 @@ describe('CapabilityGateNotice (ADR-0037)', () => {
 
   it('renders standalone inline notice without children when a caller replaces a control directly', async () => {
     await render(
-      <ThemeProvider initialPaletteId="graphite" initialMode="dark" initialSurface="inset">
+      <ThemeProvider initialPaletteId="graphite" initialMode="dark">
         <CapabilityGateNotice
           capability={MOBILE_CAPABILITIES.MAIL_DRAFT_IDEMPOTENCY}
           minServerVersion="1.2.0"

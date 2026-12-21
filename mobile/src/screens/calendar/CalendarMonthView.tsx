@@ -25,7 +25,6 @@ import {
   TaskCheckMotion,
 } from '@/surfaces';
 import {
-  surfaceMetrics as allSurfaceMetrics,
   useTheme,
 } from '@/theme';
 
@@ -246,11 +245,10 @@ function CalendarMonthViewInner({
 }: CalendarMonthViewProps) {
   const layout = useResponsiveLayout();
   const { fontScale } = useWindowDimensions();
-  const { theme, surface } = useTheme();
+  const { theme, effectiveSurface } = useTheme();
   const { colors, radii, spacing, typography } = theme;
 
-  const effectiveSurface = layout.isPhone ? 'phone' : surface;
-  const metrics = allSurfaceMetrics[effectiveSurface];
+  const metrics = theme.surfaceMetrics;
   const isCard = metrics.itemUsesCard;
   const useBarFallback = shouldUseMonthBarFallback(fontScale);
   const maxSlots = layout.isCompactLandscape ? 2 : 3;

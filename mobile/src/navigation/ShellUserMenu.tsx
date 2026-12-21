@@ -32,6 +32,7 @@ import {
   useTheme,
   type ModePreference,
 } from '../theme';
+import { useDesktopSurfaceSync } from '../theme/desktop-surface-sync';
 import { requestSettingsSection } from './settings-section-bus';
 import { UserAvatar } from './UserAvatar';
 
@@ -67,7 +68,8 @@ export function ShellUserMenu({
   const coreRuntime = useOptionalCoreRuntime();
   const mobileRuntime = useOptionalMobileRuntime();
   const queryClient: QueryClient | undefined = useContext(QueryClientContext);
-  const { theme, mode, paletteId, surface, syncWithAccount, setMode } = useTheme();
+  const { theme, mode, paletteId, syncWithAccount, setMode } = useTheme();
+  const { desktopSurface } = useDesktopSurfaceSync();
   const { colors, radii, spacing, typography } = theme;
 
   const [open, setOpen] = useState(false);
@@ -233,7 +235,7 @@ export function ShellUserMenu({
               appearanceCache.write({
                 paletteId,
                 mode: nextMode,
-                desktopSurface: surface,
+                desktopSurface: existing?.desktopSurface ?? desktopSurface,
                 etag: existing?.etag ?? null,
                 syncWithAccount: false,
               }),
@@ -251,7 +253,7 @@ export function ShellUserMenu({
             appearanceCache.write({
               paletteId,
               mode: nextMode,
-              desktopSurface: surface,
+              desktopSurface: existing?.desktopSurface ?? desktopSurface,
               etag: existing?.etag ?? null,
               pendingSync: true,
             }),
@@ -263,12 +265,12 @@ export function ShellUserMenu({
       void flushModePatch();
     },
     [
+      desktopSurface,
       flushModePatch,
       mobileRuntime?.appearanceCache,
       mode,
       paletteId,
       setMode,
-      surface,
       syncWithAccount,
     ],
   );

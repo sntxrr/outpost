@@ -2,11 +2,9 @@ import { ArrowUpDown, Check, ChevronDown, Columns3, Layers, List, X } from 'luci
 import React, { memo, useState } from 'react';
 import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 
-import { useResponsiveLayout } from '@/layout';
 import { SwipeDismissSheet } from '@/surfaces';
 import {
   chromeMetrics as designChromeMetrics,
-  surfaceMetrics as allSurfaceMetrics,
   useTheme,
 } from '@/theme';
 
@@ -57,11 +55,9 @@ export const TasksToolbar = memo(function TasksToolbar({
   onSelectViewMode,
   testID = 'tasks-list-controls',
 }: TasksToolbarProps) {
-  const layout = useResponsiveLayout();
-  const { theme, surface } = useTheme();
+  const { theme, effectiveSurface } = useTheme();
   const { colors, radii, spacing, typography } = theme;
-  const effectiveSurface = layout.isPhone ? 'phone' : surface;
-  const metrics = allSurfaceMetrics[effectiveSurface];
+  const metrics = theme.surfaceMetrics;
 
   const [openPicker, setOpenPicker] = useState<ActivePicker>(null);
 
@@ -74,17 +70,9 @@ export const TasksToolbar = memo(function TasksToolbar({
   const sortLabel =
     TASK_LIST_SORT_BY_OPTIONS.find((o) => o.id === sortBy)?.label ?? 'Manual';
 
-  const chipRadius =
-    effectiveSurface === 'flat'
-      ? radii.xs
-      : effectiveSurface === 'hybrid'
-        ? radii.sm
-        : radii.pill;
+  const chipRadius = effectiveSurface === 'flat' ? radii.xs : radii.pill;
 
-  const barBackground =
-    effectiveSurface === 'inset' || effectiveSurface === 'hybrid'
-      ? colors.bgChrome
-      : colors.bgCanvas;
+  const barBackground = colors.bgCanvas;
 
   return (
     <View
@@ -121,11 +109,7 @@ export const TasksToolbar = memo(function TasksToolbar({
                       effectiveSurface === 'flat'
                         ? colors.borderStrong
                         : colors.borderHairline,
-                    backgroundColor: pressed
-                      ? colors.bgHover
-                      : effectiveSurface === 'inset'
-                        ? colors.bgElevated
-                        : colors.bgSubtle,
+                    backgroundColor: pressed ? colors.bgHover : colors.bgSubtle,
                   },
                 ]}
               >
@@ -152,11 +136,7 @@ export const TasksToolbar = memo(function TasksToolbar({
                       effectiveSurface === 'flat'
                         ? colors.borderStrong
                         : colors.borderHairline,
-                    backgroundColor: pressed
-                      ? colors.bgHover
-                      : effectiveSurface === 'inset'
-                        ? colors.bgElevated
-                        : colors.bgSubtle,
+                    backgroundColor: pressed ? colors.bgHover : colors.bgSubtle,
                   },
                 ]}
               >

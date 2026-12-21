@@ -52,7 +52,7 @@ import {
 } from '@/surfaces';
 import {
   chromeMetrics as designChromeMetrics,
-  surfaceMetrics as allSurfaceMetrics,
+  type SurfaceMetrics,
   useTheme,
 } from '@/theme';
 
@@ -484,7 +484,7 @@ export function CalendarQuickCreateSheet({
   const mobileRuntime = useOptionalMobileRuntime();
   const queryClient = useContext(QueryClientContext);
   const layout = useResponsiveLayout();
-  const { theme, surface } = useTheme();
+  const { theme } = useTheme();
   const { colors, radii } = theme;
 
   const apiClient =
@@ -782,13 +782,10 @@ export function CalendarQuickCreateSheet({
     });
   }, [draft, effectiveCalendarId, onMoreOptions]);
 
-  // Surface-style framing: 3 tablet Surface styles vs single Phone look
-  const effectiveSurface = layout.isPhone ? 'phone' : surface;
-  const metrics = allSurfaceMetrics[effectiveSurface];
-  const isInset = !layout.isPhone && effectiveSurface === 'inset';
-  const isHybrid = !layout.isPhone && effectiveSurface === 'hybrid';
-  const sheetRadius = layout.isPhone ? radii.xl : isInset || isHybrid ? radii.lg : radii.none;
-  const sheetBg = isInset ? colors.bgElevated : colors.bgCanvas;
+  // Native mobile framing: single Phone look on phones, Flat Architectural on tablets.
+  const metrics = theme.surfaceMetrics;
+  const sheetRadius = layout.isPhone ? radii.xl : radii.none;
+  const sheetBg = colors.bgCanvas;
 
   if (!visible) return null;
 
@@ -843,7 +840,7 @@ interface QuickCreateSheetContentProps {
   readonly effectiveCalendarId: string;
   readonly calendars: readonly CalendarResource[];
   readonly dateTimePrefs: Partial<CalendarDateTimePreferences>;
-  readonly metrics: (typeof allSurfaceMetrics)[keyof typeof allSurfaceMetrics];
+  readonly metrics: SurfaceMetrics;
   readonly busy: boolean;
   readonly errorMessage: string | null;
   readonly picker: null | 'date' | 'startTime' | 'endTime';
