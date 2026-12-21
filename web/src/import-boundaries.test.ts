@@ -227,6 +227,18 @@ describe('static runtime import boundaries', () => {
     expect(drawer.local.filter((f) => /^notes\/(markdown-editor\.tsx|notes\.css)$/.test(f))).toEqual([]);
     expect(drawer.external.filter((pkg) => pkg.startsWith('@codemirror/') || pkg === '@outpost/notes-editor-core')).toEqual([]);
 
+    for (const taskDialogEntry of ['tasks/dialog/host.tsx', 'tasks/dialog/body.tsx', 'tasks/dialog/new-task-dialog.tsx']) {
+      const { local, external } = collectGraph(taskDialogEntry);
+      expect(
+        local.filter((f) => /^notes\/(markdown-editor\.tsx|format-bar\.tsx|notes\.css)$/.test(f)),
+        `${taskDialogEntry} must keep DialogMarkdownEditor, FormatBar, and notes.css lazy-loaded`,
+      ).toEqual([]);
+      expect(
+        external.filter((pkg) => pkg.startsWith('@codemirror/') || pkg === '@outpost/notes-editor-core'),
+        `${taskDialogEntry} must stay free of eager CodeMirror and notes-editor-core imports`,
+      ).toEqual([]);
+    }
+
     for (const nonEditorEntry of [
       'notes/frontmatter.ts',
       'notes/preview-text.ts',
