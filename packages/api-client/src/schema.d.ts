@@ -5330,6 +5330,90 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/push/devices": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List all browsers and mobile devices signed up for push notifications
+         * @description Unified notification device list returning browser Web Push sign-ups (kind: browser) and registered mobile devices (kind: ios or android) for the authenticated Workspace alongside summary push-status booleans.
+         */
+        get: operations["listPushDevices"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/push/mobile/devices": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Register or refresh a mobile device for zero-content push notifications
+         * @description Requires an outpost-mobile OAuth Bearer token. Encrypts the push token under the User's DEK, replaces any stale row with the same token hash on this Instance, and proxies a signed POST /v1/devices/register request to the Push Relay.
+         */
+        post: operations["registerMobilePushDevice"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/push/mobile/devices/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Remove a mobile push device registration
+         * @description Removes a mobile push device from the authenticated Workspace and queues a signed Push Relay unregister via the SQLite delete-trigger outbox.
+         */
+        delete: operations["deleteMobilePushDevice"];
+        options?: never;
+        head?: never;
+        /**
+         * Update a registered mobile push device's settings
+         * @description Updates enabled, os_notifications_enabled, device_label, and timezone for a mobile push device in the authenticated Workspace and touches last_seen_at.
+         */
+        patch: operations["updateMobilePushDevice"];
+        trace?: never;
+    };
+    "/api/v1/push/mobile/devices/{id}/verify": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Verify a mobile device's Push Relay ownership challenge
+         * @description Requires the owning mobile OAuth Bearer token. Forwards the device-signed Instance-bound ownership challenge to the Push Relay and transitions registration_state to active.
+         */
+        post: operations["verifyMobilePushDevice"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/push/notifications/status": {
         parameters: {
             query?: never;
@@ -8484,6 +8568,27 @@ export interface components {
             /** @description Exclusive source wall time, empty when no timed end is projected. */
             wall_end?: string;
             wall_start: string;
+        };
+        Device: {
+            /** @enum {string} */
+            apns_environment?: "production" | "development";
+            app_id: string;
+            /** Format: date-time */
+            created_at: string;
+            current: boolean;
+            device_label: string;
+            enabled: boolean;
+            id: string;
+            /** Format: date-time */
+            last_push_at?: string;
+            /** Format: date-time */
+            last_seen_at?: string;
+            os_notifications_enabled: boolean;
+            /** @enum {string} */
+            platform: "ios" | "android";
+            /** @enum {string} */
+            registration_state: "pending" | "active" | "needs_reregister";
+            timezone?: string;
         };
         DeviceResponse: {
             /**
@@ -12045,6 +12150,16 @@ export interface components {
             /** @description Opaque cursor for fetching the next page, or null when no more items exist. */
             next_cursor: string | null;
         };
+        PatchMobilePushDeviceInputBody: {
+            /** @description Human-readable device label shown in User Settings. */
+            device_label?: string;
+            /** @description Per-device mobile push delivery toggle. */
+            enabled?: boolean;
+            /** @description Whether OS-level notifications are enabled on this device. */
+            os_notifications_enabled?: boolean;
+            /** @description IANA timezone name for Calendar and Task reminder scheduling. */
+            timezone?: string;
+        };
         PreferencePatch: {
             /**
              * @description Workspace-wide badge style for Mail, Tasks, and the Workbench button.
@@ -12579,6 +12694,44 @@ export interface components {
             /** @description Resolved file path relative to the shared folder. */
             path: string;
         };
+        PushDevice: {
+            /** Format: date-time */
+            created_at: string;
+            /** @description True when this entry belongs to the caller's current browser session or mobile OAuth family. */
+            current: boolean;
+            device_label: string;
+            /** @description Whether notifications are enabled for this device (always true for browser sign-ups). */
+            enabled: boolean;
+            /** @description SHA-256 hex digest of the browser push endpoint URL for matching the current browser across session re-sign-in. */
+            endpoint_hash?: string;
+            /** @description Browser push service host for browser entries. */
+            endpoint_host?: string;
+            id: string;
+            /**
+             * @description Device transport kind: browser, ios, or android.
+             * @enum {string}
+             */
+            kind: "browser" | "ios" | "android";
+            /** Format: date-time */
+            last_push_at?: string;
+            /** Format: date-time */
+            last_seen_at?: string;
+            /** @description Whether OS-level notifications are turned on for this mobile device (omitted for browsers). */
+            os_notifications_enabled?: boolean;
+            /**
+             * @description Mobile push relay ownership registration state (omitted for browsers).
+             * @enum {string}
+             */
+            registration_state?: "pending" | "active" | "needs_reregister";
+            /** @description Last reported IANA timezone for this mobile device. */
+            timezone?: string;
+        };
+        PushDevicesResponse: {
+            items: components["schemas"]["PushDevice"][];
+            mobile_push_enabled: boolean;
+            mobile_push_revoked: boolean;
+            web_push_enabled: boolean;
+        };
         PushNotificationDetail: {
             body: string;
             /** @description Random per-active-item collapse identifier (op_...) when resolved via push_notification_refs. */
@@ -12679,6 +12832,47 @@ export interface components {
         RedeemResetLinkInputBody: {
             password?: string;
             token: string;
+        };
+        RegisterDeviceResult: {
+            challenge_pending: boolean;
+            device: components["schemas"]["Device"];
+            relay_instance_id_hash: string;
+        };
+        RegisterMobilePushDeviceInputBody: {
+            /**
+             * @description APNs environment for iOS devices (production or development); omit for Android.
+             * @enum {string}
+             */
+            apns_environment?: "production" | "development";
+            /** @description iOS bundle identifier or Android application ID. */
+            app_id: string;
+            /** @description Optional human-readable device label shown in User Settings. */
+            device_label?: string;
+            /** @description Base64url-encoded ECDSA P-256 public key (65-byte uncompressed SEC1 or PKIX DER). */
+            device_public_key: string;
+            /**
+             * @description Device signing key algorithm (ES256).
+             * @enum {string}
+             */
+            device_public_key_alg: "ES256";
+            /** @description Base64url-encoded ECDSA P-256 signature over the canonical registration payload. */
+            device_signature: string;
+            /** @description Raw APNs hex device token (iOS) or FCM registration token (Android). */
+            device_token: string;
+            /**
+             * Format: int64
+             * @description Strictly increasing monotonic counter persisted alongside the device keypair.
+             */
+            key_counter: number;
+            /** @description Whether OS-level notifications are enabled for Outpost on this device (defaults to true). */
+            os_notifications_enabled?: boolean;
+            /**
+             * @description Mobile platform (ios or android).
+             * @enum {string}
+             */
+            platform: "ios" | "android";
+            /** @description Optional IANA timezone name for Calendar and Task reminder scheduling. */
+            timezone?: string;
         };
         RegisterUserInputBody: {
             display_name?: string;
@@ -15116,6 +15310,19 @@ export interface components {
             enabled: boolean;
             /** @description Base64url-encoded P-256 VAPID application server public key, omitted when Web Push is off. */
             public_key?: string;
+        };
+        VerifyMobilePushDeviceInputBody: {
+            /** @description Opaque challenge nonce delivered via the silent Push Relay ownership challenge. */
+            challenge_nonce: string;
+            /** @description Base64url-encoded ECDSA P-256 public key matching the registered device. */
+            device_public_key: string;
+            /**
+             * @description Device signing key algorithm (ES256).
+             * @enum {string}
+             */
+            device_public_key_alg: "ES256";
+            /** @description Base64url-encoded ECDSA P-256 signature over the canonical Instance-bound challenge payload. */
+            device_signature: string;
         };
         VideoPreviewMetadata: {
             audio_codec?: string;
@@ -47682,6 +47889,354 @@ export interface operations {
             };
             /** @description Internal Server Error */
             500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    listPushDevices: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    "Cache-Control"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PushDevicesResponse"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    registerMobilePushDevice: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RegisterMobilePushDeviceInputBody"];
+            };
+        };
+        responses: {
+            /** @description Created */
+            201: {
+                headers: {
+                    "Cache-Control"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RegisterDeviceResult"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Gone */
+            410: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Too Many Requests */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Bad Gateway */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    deleteMobilePushDevice: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Type-prefixed mobile push device identifier (mpd_...). */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description No Content */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    updateMobilePushDevice: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Type-prefixed mobile push device identifier (mpd_...). */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PatchMobilePushDeviceInputBody"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    "Cache-Control"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Device"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    verifyMobilePushDevice: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Type-prefixed mobile push device identifier (mpd_...). */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["VerifyMobilePushDeviceInputBody"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    "Cache-Control"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Device"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Bad Gateway */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };

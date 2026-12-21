@@ -13,6 +13,7 @@ import (
 	"log/slog"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/tumbleweedlabs/outpost/internal/adminstream"
@@ -43,19 +44,50 @@ const (
 	// startup enrollment with exponential retry backoff without blocking boot.
 	JobKindConfigEnroll = "maintenance.mobile_push_enroll"
 
+	// JobKindDrainUnregisterOutbox is the PoolIO worker that drains
+	// mobile_push_unregister_outbox via signed POST /v1/devices/unregister calls.
+	JobKindDrainUnregisterOutbox = "mobilepush.drain_unregister_outbox"
+
+	// JobKindPruneInactiveDevices is the daily PoolMaintenance job that prunes
+	// inactive browser push subscriptions and mobile push devices after 90 days.
+	JobKindPruneInactiveDevices = "maintenance.prune_inactive_push_devices"
+
 	// WeeklyHeartbeatInterval is the cadence of the signed relay heartbeat job.
 	WeeklyHeartbeatInterval = 7 * 24 * time.Hour
 
+	// OutboxDrainSweepInterval is the periodic safety-net sweep for
+	// mobile_push_unregister_outbox so no row can ever remain stranded across a
+	// narrow completion-vs-dedupe window or after offline CLI recovery.
+	OutboxDrainSweepInterval = 15 * time.Minute
+
+	// InactivePushDeviceRetentionDays is the inactivity window after which
+	// browser and mobile push sign-ups are pruned automatically.
+	InactivePushDeviceRetentionDays = 90
+	InactivePushDeviceRetention     = InactivePushDeviceRetentionDays * 24 * time.Hour
+
+	RegistrationStatePending         = "pending"
+	RegistrationStateActive          = "active"
+	RegistrationStateNeedsReregister = "needs_reregister"
+
 	configEnrollMaxAttempts = 8
+	outboxDrainMaxAttempts  = 8
 
 	defaultRevokedReason = "Instance access was revoked by the Push Relay"
 )
 
 var (
-	ErrValidation         = errors.New("mobilepush: validation failed")
-	ErrEnrollmentRequired = errors.New("mobilepush: enrollment is required before enabling mobile push")
-	ErrInstanceRevoked    = errors.New("mobilepush: mobile push access has been revoked by the Push Relay")
-	ErrRelayUnavailable   = errors.New("mobilepush: Push Relay is unreachable or rejected the request")
+	ErrValidation          = errors.New("mobilepush: validation failed")
+	ErrEnrollmentRequired  = errors.New("mobilepush: enrollment is required before enabling mobile push")
+	ErrInstanceRevoked     = errors.New("mobilepush: mobile push access has been revoked by the Push Relay")
+	ErrRelayUnavailable    = errors.New("mobilepush: Push Relay is unreachable or rejected the request")
+	ErrDisabled            = errors.New("mobilepush: mobile push notifications are not active on this Instance")
+	ErrNotFound            = errors.New("mobilepush: mobile push device not found")
+	ErrMobileOAuthRequired = errors.New("mobilepush: mobile push device registration requires an outpost-mobile OAuth token")
+	ErrStaleKeyCounter     = errors.New("mobilepush: key_counter must strictly increase")
+	ErrChallengeInvalid    = errors.New("mobilepush: device ownership challenge is invalid or expired")
+	ErrDeviceUnregistered  = errors.New("mobilepush: device push token is no longer registered upstream")
+	ErrRelayRateLimited    = errors.New("mobilepush: Push Relay rate limit exceeded")
+	ErrReregisterRequired  = errors.New("mobilepush: Instance re-enrolled with Push Relay; device must re-register")
 )
 
 // OperationalSettingsLock serializes Instance operational-settings writes
@@ -113,24 +145,26 @@ type Options struct {
 // Service owns Instance-level Push Relay enrollment, signing keys, weekly
 // heartbeats, operator notices, and revocation state.
 type Service struct {
-	store           *db.Store
-	crypto          *crypto.Service
-	jobs            *jobs.Manager
-	cfgFn           func() *config.Config
-	applyConfig     func(*config.Config)
-	settingsLock    OperationalSettingsLock
-	authorize       httpx.AuthorizeMutationFunc
-	adminStream     *adminstream.Hub
-	clock           clock.Clock
-	logger          *slog.Logger
-	relay           *RelayClient
-	outpostVersion  string
+	store          *db.Store
+	crypto         *crypto.Service
+	jobs           *jobs.Manager
+	cfgFn          func() *config.Config
+	applyConfig    func(*config.Config)
+	settingsLock   OperationalSettingsLock
+	authorize      httpx.AuthorizeMutationFunc
+	adminStream    *adminstream.Hub
+	clock          clock.Clock
+	logger         *slog.Logger
+	relay          *RelayClient
+	outpostVersion string
 
 	opMu           sync.Mutex
+	deviceRelayMu  sync.Mutex // serializes relay device register + commit against outbox unregister (always acquired before opMu)
 	keyMu          sync.Mutex
 	signingKey     ed25519.PrivateKey
 	onReenrolledMu sync.RWMutex
 	onReenrolled   ReenrolledHook
+	drainPending   atomic.Bool
 }
 
 // NewService constructs a mobilepush Service.
@@ -231,8 +265,9 @@ func (s *Service) SigningKeyAndInstanceID(ctx context.Context) (ed25519.PrivateK
 	return key, st.RelayInstanceID, nil
 }
 
-// RegisterJobs registers the config-managed enrollment worker (PoolIO) and
-// schedules the weekly Push Relay heartbeat job (PoolMaintenance).
+// RegisterJobs registers the config-managed enrollment worker (PoolIO),
+// unregister outbox drainer (PoolIO), weekly Push Relay heartbeat job
+// (PoolMaintenance), and 90-day inactive push device pruning job (PoolMaintenance).
 func (s *Service) RegisterJobs(mgr *jobs.Manager) error {
 	if mgr == nil {
 		return errors.New("mobilepush: jobs manager is required")
@@ -243,16 +278,55 @@ func (s *Service) RegisterJobs(mgr *jobs.Manager) error {
 	}); err != nil {
 		return err
 	}
+	if err := mgr.Register(JobKindDrainUnregisterOutbox, jobs.PoolIO, func(ctx context.Context, _ jobs.RunContext) error {
+		return s.DrainUnregisterOutbox(ctx)
+	}); err != nil {
+		return err
+	}
+	if err := mgr.SchedulePeriodic(jobs.PeriodicSpec{
+		Kind:        JobKindDrainUnregisterOutbox,
+		Pool:        jobs.PoolIO,
+		Interval:    OutboxDrainSweepInterval,
+		DedupeKey:   "periodic:" + JobKindDrainUnregisterOutbox,
+		MaxAttempts: outboxDrainMaxAttempts,
+	}); err != nil {
+		return err
+	}
 	if err := mgr.Register(JobKindHeartbeat, jobs.PoolMaintenance, func(ctx context.Context, _ jobs.RunContext) error {
 		return s.RunHeartbeat(ctx)
 	}); err != nil {
 		return err
 	}
-	return mgr.SchedulePeriodic(jobs.PeriodicSpec{
+	if err := mgr.SchedulePeriodic(jobs.PeriodicSpec{
 		Kind:        JobKindHeartbeat,
 		Pool:        jobs.PoolMaintenance,
 		Interval:    WeeklyHeartbeatInterval,
 		DedupeKey:   "weekly:" + JobKindHeartbeat,
+		MaxAttempts: 3,
+	}); err != nil {
+		return err
+	}
+	if err := mgr.Register(JobKindPruneInactiveDevices, jobs.PoolMaintenance, func(ctx context.Context, _ jobs.RunContext) error {
+		prunedBrowsers, prunedMobile, err := s.PruneInactivePushDevices(ctx)
+		if err != nil {
+			return err
+		}
+		if prunedBrowsers > 0 || prunedMobile > 0 {
+			s.logger.InfoContext(ctx, "pruned inactive push sign-ups",
+				"pruned_browsers", prunedBrowsers,
+				"pruned_mobile", prunedMobile,
+				"retention_days", InactivePushDeviceRetentionDays,
+			)
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	return mgr.SchedulePeriodic(jobs.PeriodicSpec{
+		Kind:        JobKindPruneInactiveDevices,
+		Pool:        jobs.PoolMaintenance,
+		Interval:    jobs.DailyPruningInterval,
+		DedupeKey:   "daily:" + JobKindPruneInactiveDevices,
 		MaxAttempts: 3,
 	})
 }
@@ -293,7 +367,13 @@ func (s *Service) ScheduleConfigManagedEnrollment(ctx context.Context) error {
 // PublishStatusUpdate reads the current mobile push status and broadcasts a
 // privacy-safe mobile_push.updated event to any connected Admin SSE streams.
 func (s *Service) PublishStatusUpdate(ctx context.Context) {
-	if s == nil || s.adminStream == nil {
+	if s == nil {
+		return
+	}
+	if s.Enabled() {
+		s.WakeUnregisterOutbox(ctx)
+	}
+	if s.adminStream == nil {
 		return
 	}
 	st, err := s.Status(ctx)
@@ -440,11 +520,11 @@ func (s *Service) Enroll(
 	// Phase 1: Authorize, validate config locks, and inspect existing state
 	// before making any network call.
 	var (
-		preState          storedState
-		effectiveEmail    string
-		enabledLocked     bool
-		contactLocked     bool
-		currentlyEnabled  bool
+		preState         storedState
+		effectiveEmail   string
+		enabledLocked    bool
+		contactLocked    bool
+		currentlyEnabled bool
 	)
 	if err := s.store.ReadTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
 		if s.authorize != nil {
@@ -611,6 +691,7 @@ func (s *Service) Enroll(
 	}
 	status := s.buildAdminStatus(s.cfgFn(), finalState)
 	s.publishAdminUpdate(status)
+	s.WakeUnregisterOutbox(ctx)
 	return status, nil
 }
 
@@ -920,7 +1001,13 @@ func (s *Service) reenrollOnNotFoundLocked(ctx context.Context, privKey ed25519.
 		st.RelayInstanceID = resp.RelayInstanceID
 		st.EnrolledAt = &now
 		finalState = st
-		return saveStateTx(ctx, q, st, nowStr)
+		if err := saveStateTx(ctx, q, st, nowStr); err != nil {
+			return err
+		}
+		if _, err := q.MarkAllMobilePushDevicesNeedsReregister(ctx); err != nil {
+			return fmt.Errorf("mobilepush: mark devices needs_reregister: %w", err)
+		}
+		return nil
 	}); err != nil {
 		return "", err
 	}

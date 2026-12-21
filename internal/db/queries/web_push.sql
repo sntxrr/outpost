@@ -103,3 +103,7 @@ SELECT EXISTS (
 -- name: PruneExpiredCalendarReminderPushes :execrows
 DELETE FROM calendar_reminder_pushes
 WHERE due_at < ?;
+
+-- name: PruneInactivePushSubscriptions :execrows
+DELETE FROM push_subscriptions
+WHERE COALESCE(last_used_at, created_at) < sqlc.arg(inactive_before);

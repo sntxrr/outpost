@@ -249,6 +249,7 @@ func registerWebPush(api huma.API, deps Dependencies) {
 		if err != nil {
 			return nil, err
 		}
+		touchMobilePushDeviceLastSeen(ctx, deps, p)
 		return &getPushNotificationDetailOutput{
 			CacheControl: "private, no-store",
 			Body:         detail,
@@ -274,6 +275,7 @@ func registerWebPush(api huma.API, deps Dependencies) {
 		if err != nil {
 			return nil, err
 		}
+		touchMobilePushDeviceLastSeen(ctx, deps, p)
 		return &checkPushNotificationStatusOutput{
 			CacheControl: "private, no-store",
 			Body:         res,
@@ -704,6 +706,11 @@ func resolvePushTimezone(ctx context.Context, deps Dependencies, store *db.Store
 			}
 		}
 	}
+	if tz == "" && p.AuthKind == authctx.AuthKindOAuthBearer && p.OAuthFamilyID != "" && deps.MobilePush != nil {
+		if mp := deps.MobilePush(); mp != nil {
+			tz = mp.DeviceTimezoneByFamily(ctx, p.WorkspaceID, p.OAuthFamilyID)
+		}
+	}
 	if tz == "" && store != nil {
 		if subs, serr := store.Queries().ListActivePushSubscriptionsByWorkspace(ctx, p.WorkspaceID); serr == nil {
 			for _, sub := range subs {
@@ -726,6 +733,25 @@ func resolvePushTimezone(ctx context.Context, deps Dependencies, store *db.Store
 		tz = "UTC"
 	}
 	return calendar.ResolveReminderZone(tz), tz
+}
+
+func touchMobilePushDeviceLastSeen(ctx context.Context, deps Dependencies, p *authctx.Principal) {
+	if p == nil || p.AuthKind != authctx.AuthKindOAuthBearer || p.OAuthFamilyID == "" {
+		return
+	}
+	if deps.MobilePush == nil {
+		return
+	}
+	mp := deps.MobilePush()
+	if mp == nil {
+		return
+	}
+	if err := mp.TouchLastSeenByFamily(ctx, p.WorkspaceID, p.OAuthFamilyID); err != nil && deps.Logger != nil {
+		deps.Logger.WarnContext(ctx, "failed to touch mobile push device last_seen_at",
+			"workspace_id", p.WorkspaceID,
+			"error", err,
+		)
+	}
 }
 
 func truncatePushPreview(s string, maxRunes int) string {

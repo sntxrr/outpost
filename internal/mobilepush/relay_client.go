@@ -59,6 +59,36 @@ func IsInstanceNotFound(err error) bool {
 	return errors.As(err, &rerr) && rerr.StatusCode == http.StatusNotFound && rerr.Code == wire.ErrCodeInstanceNotFound
 }
 
+// IsStaleKeyCounter reports whether err is a Push Relay 409 stale_key_counter response.
+func IsStaleKeyCounter(err error) bool {
+	var rerr *RelayError
+	return errors.As(err, &rerr) && rerr.StatusCode == http.StatusConflict && rerr.Code == wire.ErrCodeStaleKeyCounter
+}
+
+// IsChallengeInvalid reports whether err is a Push Relay 403 challenge_invalid response.
+func IsChallengeInvalid(err error) bool {
+	var rerr *RelayError
+	return errors.As(err, &rerr) && rerr.StatusCode == http.StatusForbidden && rerr.Code == wire.ErrCodeChallengeInvalid
+}
+
+// IsDeviceUnregistered reports whether err is a Push Relay 410 device_unregistered response.
+func IsDeviceUnregistered(err error) bool {
+	var rerr *RelayError
+	return errors.As(err, &rerr) && rerr.StatusCode == http.StatusGone && rerr.Code == wire.ErrCodeDeviceUnregistered
+}
+
+// IsRateLimited reports whether err is a Push Relay 429 rate_limited response.
+func IsRateLimited(err error) bool {
+	var rerr *RelayError
+	return errors.As(err, &rerr) && rerr.StatusCode == http.StatusTooManyRequests
+}
+
+// IsBadRequest reports whether err is a Push Relay 400 bad_request response.
+func IsBadRequest(err error) bool {
+	var rerr *RelayError
+	return errors.As(err, &rerr) && rerr.StatusCode == http.StatusBadRequest
+}
+
 // IsRetryableRelayError reports whether err represents a transient Push Relay
 // failure (429, 5xx, or transport error) that should be retried with backoff.
 func IsRetryableRelayError(err error) bool {
@@ -128,6 +158,36 @@ func (c *RelayClient) Heartbeat(ctx context.Context, privKey ed25519.PrivateKey,
 	var resp wire.HeartbeatResponse
 	if err := c.DoSignedJSON(ctx, privKey, req.RelayInstanceID, http.MethodPost, "/v1/instances/heartbeat", req, &resp); err != nil {
 		return wire.HeartbeatResponse{}, err
+	}
+	return resp, nil
+}
+
+// RegisterDevice calls POST /v1/devices/register for an enrolled Instance.
+func (c *RelayClient) RegisterDevice(ctx context.Context, privKey ed25519.PrivateKey, req wire.RegisterDeviceRequest) (wire.RegisterDeviceResponse, error) {
+	var resp wire.RegisterDeviceResponse
+	if err := c.DoSignedJSON(ctx, privKey, req.RelayInstanceID, http.MethodPost, "/v1/devices/register", req, &resp); err != nil {
+		return wire.RegisterDeviceResponse{}, err
+	}
+	if resp.Status != wire.DeviceStatusActive && resp.Status != wire.DeviceStatusPendingChallenge {
+		return wire.RegisterDeviceResponse{}, fmt.Errorf("mobilepush: unexpected relay register status %q", resp.Status)
+	}
+	return resp, nil
+}
+
+// VerifyDevice calls POST /v1/devices/verify for an enrolled Instance.
+func (c *RelayClient) VerifyDevice(ctx context.Context, privKey ed25519.PrivateKey, req wire.VerifyDeviceRequest) (wire.VerifyDeviceResponse, error) {
+	var resp wire.VerifyDeviceResponse
+	if err := c.DoSignedJSON(ctx, privKey, req.RelayInstanceID, http.MethodPost, "/v1/devices/verify", req, &resp); err != nil {
+		return wire.VerifyDeviceResponse{}, err
+	}
+	return resp, nil
+}
+
+// UnregisterDevice calls POST /v1/devices/unregister for an enrolled Instance.
+func (c *RelayClient) UnregisterDevice(ctx context.Context, privKey ed25519.PrivateKey, req wire.UnregisterDeviceRequest) (wire.UnregisterDeviceResponse, error) {
+	var resp wire.UnregisterDeviceResponse
+	if err := c.DoSignedJSON(ctx, privKey, req.RelayInstanceID, http.MethodPost, "/v1/devices/unregister", req, &resp); err != nil {
+		return wire.UnregisterDeviceResponse{}, err
 	}
 	return resp, nil
 }
