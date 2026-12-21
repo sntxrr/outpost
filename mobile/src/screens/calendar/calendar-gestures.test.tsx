@@ -5,6 +5,7 @@ import path from 'node:path';
 import type { components, OutpostApiClient } from '@outpost/api-client';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react-native';
+import * as Haptics from 'expo-haptics';
 import React from 'react';
 import { Dimensions, StyleSheet } from 'react-native';
 import * as RNGH from 'react-native-gesture-handler';
@@ -55,8 +56,10 @@ import {
   formatWallClockAtMinutes,
   isCalendarScrollDisabled,
   isNearExistingEventResizeEdge,
+  normalizeMonthCreateRange,
   resolveAllDayTaskDropMinutes,
   resolveLongPressCreateSlot,
+  resolveMonthCreateDragRange,
   resolveMonthGridDropDate,
   resolveStackedWeekDropDay,
   snapMinutesToIncrement,
@@ -655,6 +658,120 @@ describe('Slice 1: CalendarTouchGestures pure math & scroll-vs-drag state machin
         cellHeight: 85,
       }),
     ).toBe('2026-12-18');
+  });
+
+  it('resolves Month press-hold-drag creation ranges including single-day, backward drags, and week-row wraps', () => {
+    const monthWeeks = buildMonthGridWeeks({
+      anchorDate: '2026-12-09',
+      weekStart: 'sunday',
+      today: '2026-12-09',
+      items: [],
+    });
+
+    // Single-day release on anchor date
+    expect(
+      resolveMonthCreateDragRange({
+        weeks: monthWeeks,
+        anchorDate: '2026-12-09',
+        translationX: 0,
+        translationY: 0,
+        cellWidth: 50,
+        cellHeight: 80,
+      }),
+    ).toEqual({
+      anchorDate: '2026-12-09',
+      currentDate: '2026-12-09',
+      startDate: '2026-12-09',
+      endDate: '2026-12-09',
+      dayCount: 1,
+      isMultiDay: false,
+    });
+
+    // Forward same-week drag (Dec 9 -> Dec 12)
+    expect(
+      resolveMonthCreateDragRange({
+        weeks: monthWeeks,
+        anchorDate: '2026-12-09',
+        translationX: 150,
+        translationY: 0,
+        cellWidth: 50,
+        cellHeight: 80,
+      }),
+    ).toEqual({
+      anchorDate: '2026-12-09',
+      currentDate: '2026-12-12',
+      startDate: '2026-12-09',
+      endDate: '2026-12-12',
+      dayCount: 4,
+      isMultiDay: true,
+    });
+
+    // Backward same-week drag (Dec 9 -> Dec 7 normalizes to Dec 7..Dec 9)
+    expect(
+      resolveMonthCreateDragRange({
+        weeks: monthWeeks,
+        anchorDate: '2026-12-09',
+        translationX: -100,
+        translationY: 0,
+        cellWidth: 50,
+        cellHeight: 80,
+      }),
+    ).toEqual({
+      anchorDate: '2026-12-09',
+      currentDate: '2026-12-07',
+      startDate: '2026-12-07',
+      endDate: '2026-12-09',
+      dayCount: 3,
+      isMultiDay: true,
+    });
+
+    // Forward week-row wrap (Fri Dec 11 col 5 -> Tue Dec 15 col 2 next row)
+    expect(
+      resolveMonthCreateDragRange({
+        weeks: monthWeeks,
+        anchorDate: '2026-12-11',
+        translationX: -150,
+        translationY: 80,
+        cellWidth: 50,
+        cellHeight: 80,
+      }),
+    ).toEqual({
+      anchorDate: '2026-12-11',
+      currentDate: '2026-12-15',
+      startDate: '2026-12-11',
+      endDate: '2026-12-15',
+      dayCount: 5,
+      isMultiDay: true,
+    });
+
+    // Backward week-row wrap (Tue Dec 15 col 2 -> Fri Dec 11 col 5 previous row)
+    expect(
+      resolveMonthCreateDragRange({
+        weeks: monthWeeks,
+        anchorDate: '2026-12-15',
+        translationX: 150,
+        translationY: -80,
+        cellWidth: 50,
+        cellHeight: 80,
+      }),
+    ).toEqual({
+      anchorDate: '2026-12-15',
+      currentDate: '2026-12-11',
+      startDate: '2026-12-11',
+      endDate: '2026-12-15',
+      dayCount: 5,
+      isMultiDay: true,
+    });
+
+    // Direct helper normalization
+    expect(normalizeMonthCreateRange('2026-12-20', '2026-12-18')).toEqual({
+      anchorDate: '2026-12-20',
+      currentDate: '2026-12-18',
+      startDate: '2026-12-18',
+      endDate: '2026-12-20',
+      dayCount: 3,
+      isMultiDay: true,
+    });
   });
 
   it('enforces read-only, unresolved-zone, Birthday, and Task guards for drag and resize', () => {
@@ -2813,5 +2930,261 @@ describe('Slice 7 (#1148): Day grid opaque elevated drag, resize proximity, day-
     expect(await screen.findByTestId('calendar-quick-create-sheet')).toBeTruthy();
     expect(screen.getByTestId('calendar-quick-create-start-time')).toHaveTextContent('13:00');
     expect(screen.getByTestId('calendar-quick-create-end-time')).toHaveTextContent('14:45');
+  });
+});
+
+describe('Slice 8 (#1217): Month press-hold-drag multi-day creation, chip priority & Week Stacked day header creation', () => {
+  afterEach(() => {
+    jest.restoreAllMocks();
+    cleanup();
+    clearMockGestures();
+    resetCalendarViewPreferences();
+    resetToastStore();
+  });
+
+  it('arms 350ms long-press + haptic creation on Month date cells, subordinates to writable chip/span drags via blocksExternalGesture, locks period swipe, and opens single-day or multi-day Quick Create (including backward & week-row wrap)', async () => {
+    const hapticSpy = jest.spyOn(Haptics, 'impactAsync').mockResolvedValue();
+    const lightTokens = getPaletteTokens('graphite', 'light');
+    const singleEvt: CalendarEventResource = {
+      id: 'evt_busy_1',
+      calendar_id: WORK_CAL.id,
+      summary: 'Standup',
+      start: '2026-12-09T09:00:00Z',
+      end: '2026-12-09T09:30:00Z',
+      editable_start: true,
+      recurring: false,
+      etag: '"busy-1"',
+    };
+    const multiEvt: CalendarEventResource = {
+      id: 'evt_span_1',
+      calendar_id: WORK_CAL.id,
+      summary: 'Summit',
+      start: '2026-12-08',
+      end: '2026-12-11',
+      editable_start: true,
+      recurring: false,
+      etag: '"span-1"',
+    };
+    const roEvt: CalendarEventResource = {
+      id: 'evt_ro_1',
+      calendar_id: READONLY_CAL.id,
+      summary: 'Read Only Notice',
+      start: '2026-12-09T11:00:00Z',
+      end: '2026-12-09T12:00:00Z',
+      editable_start: true,
+      recurring: false,
+      etag: '"ro-1"',
+    };
+    const dueTask: CalendarTaskResource = {
+      id: 'tsk_month_1',
+      task_number: 11,
+      ref: 'T-11',
+      column_id: 'col_inbox',
+      title: 'Send recap',
+      description: '',
+      priority: 'medium',
+      position: 'a0',
+      due_date: '2026-12-10',
+      has_recurrence: false,
+      created_at: '2026-12-01T00:00:00Z',
+      updated_at: '2026-12-01T00:00:00Z',
+      version: 1,
+      etag: '"t-11"',
+    };
+    const api = createMockCalendarApi({
+      events: [singleEvt, multiEvt, roEvt],
+      tasks: [dueTask],
+      eventDocs: {
+        [singleEvt.id]: makeDocFromResource(singleEvt, { timezone: 'UTC' }),
+        [multiEvt.id]: makeDocFromResource(multiEvt),
+      },
+    });
+
+    await renderCalendarScreen(
+      <CalendarScreen
+        apiClient={api.client}
+        initialView="month"
+        initialDate="2026-12-09"
+        now={new Date('2026-12-09T08:00:00Z')}
+        deviceTimeZone="UTC"
+      />,
+      { width: 390, height: 844 },
+    );
+
+    await screen.findByTestId('calendar-month-view');
+    await screen.findByTestId('calendar-month-event-chip-evt_busy_1');
+    await screen.findByTestId('calendar-month-span-evt_span_1-2026-12-06');
+    await screen.findByTestId('calendar-month-task-chip-T-11');
+
+    // Measure grid: 350px wide => 50px/col; 5 rows * 80px = 400px => 80px/row
+    await fireEvent(screen.getByTestId('calendar-month-grid-body'), 'layout', {
+      nativeEvent: { layout: { width: 350, height: 400 } },
+    });
+
+    // 1) Create gesture is armed at 350ms on every date cell (covering date number header + empty area)
+    const dec9Create = getMockGesture('calendar-month-cell-create-drag-2026-12-09');
+    const dec10Create = getMockGesture('calendar-month-cell-create-drag-2026-12-10');
+    const dec15Create = getMockGesture('calendar-month-cell-create-drag-2026-12-15');
+    expect(dec9Create).toBeDefined();
+    expect(dec9Create?.config.activateAfterLongPress).toBe(CALENDAR_LONG_PRESS_MIN_DURATION_MS);
+    expect(dec15Create).toBeDefined();
+
+    // 2) Writable event chip, writable task chip, and writable spanning bar ALL subordinate cell creation via blocksExternalGesture
+    const singleChipDrag = getMockGesture('calendar-month-event-drag-evt_busy_1');
+    const taskChipDrag = getMockGesture('calendar-month-task-drag-T-11');
+    const spanDrag = getMockGesture('calendar-month-event-drag-evt_span_1');
+    expect(singleChipDrag?.config.blocksHandlers).toContain(dec9Create);
+    expect(taskChipDrag?.config.blocksHandlers).toContain(dec10Create);
+    expect(spanDrag?.config.blocksHandlers).toContain(dec9Create);
+    expect(spanDrag?.config.blocksHandlers).toContain(dec10Create);
+    // Read-only event never registers a blocking drag gesture
+    expect(getMockGesture('calendar-month-event-drag-evt_ro_1')).toBeUndefined();
+
+    // 3) Single-day long-press on Dec 9 (busy day with multiple items!) -> haptic + single-day Quick Create (allDay OFF)
+    await firePan2D('calendar-month-cell-create-drag-2026-12-09', {
+      end: { translationX: 0, translationY: 0 },
+      onDuringDrag: () => {
+        expect(hapticSpy).toHaveBeenCalledWith(Haptics.ImpactFeedbackStyle.Medium);
+        const banner = screen.getByTestId('calendar-month-create-banner');
+        expect(banner.props.pointerEvents).toBe('none');
+        const cellStyle = StyleSheet.flatten(
+          screen.getByTestId('calendar-month-cell-2026-12-09').props.style,
+        );
+        expect(cellStyle.backgroundColor).toBe(lightTokens.colors.selectionBg);
+      },
+    });
+
+    expect(await screen.findByTestId('calendar-quick-create-sheet')).toBeTruthy();
+    expect(screen.getByTestId('calendar-quick-create-all-day').props.value).toBe(false);
+    expect(screen.getByTestId('calendar-quick-create-date')).toHaveTextContent('Dec 9, 2026');
+    await fireEvent.press(screen.getByTestId('calendar-quick-create-cancel'));
+    await waitFor(() => {
+      expect(screen.queryByTestId('calendar-quick-create-sheet')).toBeNull();
+    });
+
+    // 4) Backward + week-row wrap drag: Tue Dec 15 (row 2, col 2) up-right to Fri Dec 11 (row 1, col 5)
+    // translationX = +150 (+3 cols), translationY = -80 (-1 row) => range Dec 11..Dec 15!
+    const swipeViewport = screen.getByTestId('calendar-swipe-viewport');
+    expect(screen.getByText('December 2026')).toBeTruthy();
+
+    await firePan2D('calendar-month-cell-create-drag-2026-12-15', {
+      updates: [{ translationX: 150, translationY: -80 }],
+      end: { translationX: 150, translationY: -80 },
+      onDuringDrag: () => {
+        // Floating top range banner is zero-reflow overlay naming normalized range
+        const banner = screen.getByTestId('calendar-month-create-banner');
+        expect(banner.props.pointerEvents).toBe('none');
+        expect(banner).toHaveTextContent(/Dec 11/);
+        expect(banner).toHaveTextContent(/Dec 15/);
+
+        // Zero-reflow cell highlight covers Dec 11, 12, 13, 14, 15 across both week rows (and NOT Dec 10 / Dec 16)
+        for (const day of ['2026-12-11', '2026-12-12', '2026-12-13', '2026-12-14', '2026-12-15']) {
+          const style = StyleSheet.flatten(screen.getByTestId(`calendar-month-cell-${day}`).props.style);
+          expect(style.backgroundColor).toBe(lightTokens.colors.selectionBg);
+        }
+        const outsideStyle = StyleSheet.flatten(
+          screen.getByTestId('calendar-month-cell-2026-12-10').props.style,
+        );
+        expect(outsideStyle.backgroundColor).not.toBe(lightTokens.colors.selectionBg);
+
+        // Period swipe is locked while create drag is active!
+        const shouldCapture = swipeViewport.props.onMoveShouldSetResponder?.({
+          nativeEvent: { pageX: 220, pageY: 300, timestamp: 100 },
+        });
+        expect(shouldCapture).toBe(false);
+      },
+    });
+
+    // Opens Quick Create pre-filled as All-day spanning Dec 11 – Dec 15!
+    expect(await screen.findByTestId('calendar-quick-create-sheet')).toBeTruthy();
+    expect(screen.getByTestId('calendar-quick-create-all-day').props.value).toBe(true);
+    expect(screen.getByTestId('calendar-quick-create-date')).toHaveTextContent(/Dec 11, 2026/);
+    expect(screen.getByTestId('calendar-quick-create-date')).toHaveTextContent(/Dec 15, 2026/);
+    expect(screen.getByText('December 2026')).toBeTruthy();
+  });
+
+  it('drags a continuous multi-day spanning bar in Month view to shift the entire multi-day event with Undo', async () => {
+    const multiEvt: CalendarEventResource = {
+      id: 'evt_span_move',
+      calendar_id: WORK_CAL.id,
+      summary: 'Offsite Week',
+      start: '2026-12-08',
+      end: '2026-12-11',
+      editable_start: true,
+      recurring: false,
+      etag: '"span-move-1"',
+    };
+    const api = createMockCalendarApi({
+      events: [multiEvt],
+      eventDocs: {
+        [multiEvt.id]: makeDocFromResource(multiEvt),
+      },
+    });
+
+    await renderCalendarScreen(
+      <CalendarScreen
+        apiClient={api.client}
+        initialView="month"
+        initialDate="2026-12-09"
+        now={new Date('2026-12-09T08:00:00Z')}
+        deviceTimeZone="UTC"
+      />,
+      { width: 390, height: 844 },
+    );
+
+    await screen.findByTestId('calendar-month-span-evt_span_move-2026-12-06');
+    await fireEvent(screen.getByTestId('calendar-month-grid-body'), 'layout', {
+      nativeEvent: { layout: { width: 350, height: 400 } },
+    });
+
+    // Drag spanning bar right +100px (+2 cols: Tue Dec 8 -> Thu Dec 10)
+    await firePan2D('calendar-month-event-drag-evt_span_move', {
+      updates: [{ translationX: 100, translationY: 0 }],
+      end: { translationX: 100, translationY: 0 },
+    });
+
+    await waitFor(() => {
+      expect(api.patchCalls).toHaveLength(1);
+    });
+    expect(api.patchCalls[0]?.body).toEqual({
+      start: '2026-12-10',
+      end: '2026-12-13',
+    });
+  });
+
+  it('supports 350ms long-press + haptic event creation on portrait CalendarWeekStackedView day headers without breaking tap-to-open-Day', async () => {
+    const hapticSpy = jest.spyOn(Haptics, 'impactAsync').mockResolvedValue();
+    const api = createMockCalendarApi({ events: [] });
+
+    await renderCalendarScreen(
+      <CalendarScreen
+        apiClient={api.client}
+        initialView="week"
+        initialDate="2026-12-09"
+        now={new Date('2026-12-09T08:00:00Z')}
+        deviceTimeZone="UTC"
+      />,
+      { width: 390, height: 844 },
+    );
+
+    await screen.findByTestId('calendar-week-stacked-view');
+    const thuHeader = await screen.findByTestId('calendar-week-day-2026-12-10');
+
+    // Long-press fires medium haptic and opens Quick Create pre-filled for Dec 10, 2026 (staying in Week view)
+    await fireEvent(thuHeader, 'longPress');
+    expect(hapticSpy).toHaveBeenCalledWith(Haptics.ImpactFeedbackStyle.Medium);
+    expect(await screen.findByTestId('calendar-quick-create-sheet')).toBeTruthy();
+    expect(screen.getByTestId('calendar-quick-create-date')).toHaveTextContent('Dec 10, 2026');
+    expect(screen.getByTestId('calendar-quick-create-all-day').props.value).toBe(false);
+    expect(screen.getByTestId('calendar-week-stacked-view')).toBeTruthy();
+
+    // Dismiss Quick Create, then normal tap on day header still opens Day view
+    await fireEvent.press(screen.getByTestId('calendar-quick-create-cancel'));
+    await waitFor(() => {
+      expect(screen.queryByTestId('calendar-quick-create-sheet')).toBeNull();
+    });
+
+    await fireEvent.press(screen.getByTestId('calendar-week-day-2026-12-10'));
+    expect(await screen.findByTestId('calendar-time-grid')).toBeTruthy();
   });
 });
