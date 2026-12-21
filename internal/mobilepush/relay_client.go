@@ -77,6 +77,18 @@ func IsDeviceUnregistered(err error) bool {
 	return errors.As(err, &rerr) && rerr.StatusCode == http.StatusGone && rerr.Code == wire.ErrCodeDeviceUnregistered
 }
 
+// IsDeviceRebound reports whether err is a Push Relay 410 device_rebound response.
+func IsDeviceRebound(err error) bool {
+	var rerr *RelayError
+	return errors.As(err, &rerr) && rerr.StatusCode == http.StatusGone && rerr.Code == wire.ErrCodeDeviceRebound
+}
+
+// IsDeviceNotRegistered reports whether err is a Push Relay 410 device_not_registered response.
+func IsDeviceNotRegistered(err error) bool {
+	var rerr *RelayError
+	return errors.As(err, &rerr) && rerr.StatusCode == http.StatusGone && rerr.Code == wire.ErrCodeDeviceNotRegistered
+}
+
 // IsRateLimited reports whether err is a Push Relay 429 rate_limited response.
 func IsRateLimited(err error) bool {
 	var rerr *RelayError
@@ -188,6 +200,15 @@ func (c *RelayClient) UnregisterDevice(ctx context.Context, privKey ed25519.Priv
 	var resp wire.UnregisterDeviceResponse
 	if err := c.DoSignedJSON(ctx, privKey, req.RelayInstanceID, http.MethodPost, "/v1/devices/unregister", req, &resp); err != nil {
 		return wire.UnregisterDeviceResponse{}, err
+	}
+	return resp, nil
+}
+
+// SendPush calls POST /v1/push/send for an enrolled Instance.
+func (c *RelayClient) SendPush(ctx context.Context, privKey ed25519.PrivateKey, req wire.SendPushRequest) (wire.SendPushResponse, error) {
+	var resp wire.SendPushResponse
+	if err := c.DoSignedJSON(ctx, privKey, req.RelayInstanceID, http.MethodPost, "/v1/push/send", req, &resp); err != nil {
+		return wire.SendPushResponse{}, err
 	}
 	return resp, nil
 }

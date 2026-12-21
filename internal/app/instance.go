@@ -393,10 +393,11 @@ func (i *Instance) Start(ctx context.Context) error {
 		authSvc.SetOAuthPushRelayHook(mobilepushSvc)
 	}
 
-	pushCoord, err := i.startPushCoord(store, syncSvc, jobsMgr, settingsSvc, webpushSvc)
+	pushCoord, err := i.startPushCoord(store, syncSvc, jobsMgr, settingsSvc, webpushSvc, mobilepushSvc)
 	if err != nil {
 		return i.closeOnStartErr(err)
 	}
+	mobilepushSvc.SetFallbackTimezone(pushCoord.WorkspaceFallbackTimezone)
 	i.mu.Lock()
 	i.pushCoord = pushCoord
 	i.mu.Unlock()
