@@ -1,5 +1,5 @@
 import type { OutpostApiClient } from '@outpost/api-client';
-import { useQueryClient } from '@tanstack/react-query';
+import { hashKey, useQueryClient } from '@tanstack/react-query';
 import * as Haptics from 'expo-haptics';
 import * as WebBrowser from 'expo-web-browser';
 import {
@@ -66,16 +66,22 @@ import {
 import { useTheme } from '@/theme';
 
 import {
+  APPEARANCE_PREFERENCES_QUERY_KEY,
+  type ServerPreferences,
+} from './appearance-sync';
+import {
   ALL_CATEGORIES_ENABLED_PATCH,
   classifyNotificationPermissionSnapshot,
   createDefaultNotificationsPermissionsAdapter,
   DEFAULT_SYNCED_NOTIFICATION_PREFERENCES,
   deriveInstancePushStatus,
-  fetchBrowserPushSubscriptionsFallback,
+  fetchBrowserPushSubscriptionsFallbackWithStatus,
   fetchNotificationCapabilities,
   fetchNotificationPreferences,
   fetchPushDevices,
   isServerSupportingMobilePushCapability,
+  normalizeServerNotificationPreferences,
+  openOsNotificationSettings,
   patchNotificationPreferences,
   removePushDevice,
   updateMobilePushDeviceEnabled,
@@ -140,6 +146,10 @@ export interface NotificationsSettingsState {
   readonly instancePushStatus: InstanceMobilePushStatus;
   /** True while the initial Instance push status / devices check is still in flight. */
   readonly instancePushLoading?: boolean;
+  /** Availability of synced Workspace notification preferences (`'ready'` when omitted). */
+  readonly preferencesStatus?: 'ready' | 'loading' | 'unavailable';
+  /** Availability of the signed-up push devices list (`'ready'` when omitted). */
+  readonly devicesStatus?: 'ready' | 'loading' | 'unavailable';
   /** Optional minimum Outpost server version shown when `instancePushStatus === 'server_unsupported'`. */
   readonly requiredServerVersion?: string | null;
   readonly lastPushArrivedAt: string | null;
@@ -202,6 +212,66 @@ export const NOTIFICATION_DEVICES_DEFAULT_OTHER_LIMIT = 5;
 
 const DEFAULT_MOBILE_PUSH_MIN_SERVER_VERSION =
   getCapabilityMinServerVersion(MOBILE_CAPABILITIES.MOBILE_PUSH) ?? '1.0.4';
+
+const APPEARANCE_PREFERENCES_QUERY_HASH = hashKey(APPEARANCE_PREFERENCES_QUERY_KEY);
+
+function syncedNotificationPreferencesEqual(
+  a: SyncedNotificationPreferences,
+  b: SyncedNotificationPreferences,
+): boolean {
+  return (
+    a.badgeMode === b.badgeMode &&
+    a.etag === b.etag &&
+    a.categories.mail === b.categories.mail &&
+    a.categories.mailFollowup === b.categories.mailFollowup &&
+    a.categories.calendar === b.categories.calendar &&
+    a.categories.tasks === b.categories.tasks
+  );
+}
+
+/**
+ * Formats platform-accurate Badge style help copy (ADR-0026):
+ * distinguishes iPhone, iPad, and Android launcher badge behavior.
+ */
+export function formatBadgeStyleHelpText(
+  platform: 'ios' | 'android',
+  isPad: boolean = false,
+): string {
+  if (platform === 'android') {
+    return 'On Android, launcher badges reflect active notifications. Inside Outpost, Dot and Count both work.';
+  }
+  const deviceName = isPad ? 'iPad' : 'iPhone';
+  return `On ${deviceName}, Dot hides the home screen badge and Count shows unread Inbox mail plus due tasks. Inside Outpost, Dot and Count both work.`;
+}
+
+/**
+ * Formats the enabled local-reminder categories (`Calendar`, `Task`, `Follow-up`)
+ * as a natural English list, or returns `null` when all three are off.
+ */
+export function formatLocalReminderCategoriesSummary(
+  categories: NotificationCategoryPreferences,
+): string | null {
+  const enabled: string[] = [];
+  if (categories.calendar) {
+    enabled.push('Calendar');
+  }
+  if (categories.tasks) {
+    enabled.push('Task');
+  }
+  if (categories.mailFollowup) {
+    enabled.push('Follow-up');
+  }
+  if (enabled.length === 0) {
+    return null;
+  }
+  if (enabled.length === 1) {
+    return enabled[0]!;
+  }
+  if (enabled.length === 2) {
+    return `${enabled[0]} and ${enabled[1]}`;
+  }
+  return `${enabled[0]}, ${enabled[1]}, and ${enabled[2]}`;
+}
 
 function useOptionalQueryClient() {
   try {
@@ -283,7 +353,7 @@ export function buildWebAdminMobilePushUrl(
   if (parsed.protocol !== 'https:' || parsed.username || parsed.password) {
     return null;
   }
-  return `${parsed.origin}/admin/general`;
+  return `${parsed.origin}/admin/general#mobile-push`;
 }
 
 function parseTimestampMs(iso: string | null | undefined): number {
@@ -460,32 +530,50 @@ export function buildNotificationDiagnosticRows(
   }
 
   // 2. Workspace category switches
-  const enabledCategoryLabels = NOTIFICATION_CATEGORY_ITEMS.filter(
-    (item) => state.categories[item.key],
-  ).map((item) => item.label);
-  if (enabledCategoryLabels.length === 0) {
+  if (state.preferencesStatus === 'loading') {
     rows.push({
       id: 'categories',
       title: 'Workspace categories',
-      detail: 'All four notification categories are turned off for your Workspace.',
-      severity: 'warn',
-      blocking: true,
-      actionLabel: 'Turn all on',
-      actionKind: 'enable-all-categories',
-      actionAccessibilityLabel: 'Turn on all notification categories',
-    });
-  } else {
-    const summary =
-      enabledCategoryLabels.length === NOTIFICATION_CATEGORY_ITEMS.length
-        ? 'All 4 categories are on.'
-        : `${enabledCategoryLabels.length} of ${NOTIFICATION_CATEGORY_ITEMS.length} on · ${enabledCategoryLabels.join(', ')}.`;
-    rows.push({
-      id: 'categories',
-      title: 'Workspace categories',
-      detail: summary,
-      severity: 'ok',
+      detail: 'Checking Workspace notification categories…',
+      severity: 'neutral',
       blocking: false,
     });
+  } else if (state.preferencesStatus === 'unavailable') {
+    rows.push({
+      id: 'categories',
+      title: 'Workspace categories',
+      detail: "Unavailable while offline. Couldn't load your Workspace notification categories.",
+      severity: 'neutral',
+      blocking: false,
+    });
+  } else {
+    const enabledCategoryLabels = NOTIFICATION_CATEGORY_ITEMS.filter(
+      (item) => state.categories[item.key],
+    ).map((item) => item.label);
+    if (enabledCategoryLabels.length === 0) {
+      rows.push({
+        id: 'categories',
+        title: 'Workspace categories',
+        detail: 'All four notification categories are turned off for your Workspace.',
+        severity: 'warn',
+        blocking: true,
+        actionLabel: 'Turn all on',
+        actionKind: 'enable-all-categories',
+        actionAccessibilityLabel: 'Turn on all notification categories',
+      });
+    } else {
+      const summary =
+        enabledCategoryLabels.length === NOTIFICATION_CATEGORY_ITEMS.length
+          ? 'All 4 categories are on.'
+          : `${enabledCategoryLabels.length} of ${NOTIFICATION_CATEGORY_ITEMS.length} on · ${enabledCategoryLabels.join(', ')}.`;
+      rows.push({
+        id: 'categories',
+        title: 'Workspace categories',
+        detail: summary,
+        severity: 'ok',
+        blocking: false,
+      });
+    }
   }
 
   // 3. This device's push switch & registration state
@@ -508,16 +596,44 @@ export function buildNotificationDiagnosticRows(
       severity: 'neutral',
       blocking: false,
     });
+  } else if (state.instancePushStatus === 'unavailable') {
+    rows.push({
+      id: 'this-device',
+      title: 'This device',
+      detail: 'Unavailable while offline. Could not check push registration for this device.',
+      severity: 'neutral',
+      blocking: false,
+    });
   } else if (state.instancePushStatus !== 'enabled') {
     if (state.localRemindersActive !== false) {
-      rows.push({
-        id: 'this-device',
-        title: 'This device',
-        detail:
-          'On for this device · Local alerts cover Calendar, Task, and Follow-up reminders.',
-        severity: 'ok',
-        blocking: false,
-      });
+      if (state.osPermission !== 'granted') {
+        rows.push({
+          id: 'this-device',
+          title: 'This device',
+          detail: 'Allow device notifications to use local reminder alerts.',
+          severity: 'warn',
+          blocking: false,
+        });
+      } else if (state.preferencesStatus === 'unavailable') {
+        rows.push({
+          id: 'this-device',
+          title: 'This device',
+          detail: 'On for this device · Local alerts cover enabled reminder categories.',
+          severity: 'ok',
+          blocking: false,
+        });
+      } else {
+        const localCategorySummary = formatLocalReminderCategoriesSummary(state.categories);
+        rows.push({
+          id: 'this-device',
+          title: 'This device',
+          detail: localCategorySummary
+            ? `On for this device · Local alerts cover ${localCategorySummary} reminders.`
+            : 'On for this device · No local reminder categories are turned on.',
+          severity: 'ok',
+          blocking: false,
+        });
+      }
     } else {
       rows.push({
         id: 'this-device',
@@ -580,6 +696,14 @@ export function buildNotificationDiagnosticRows(
       id: 'instance-push',
       title: 'Instance mobile push',
       detail: 'Checking Instance mobile push status…',
+      severity: 'neutral',
+      blocking: false,
+    });
+  } else if (state.instancePushStatus === 'unavailable') {
+    rows.push({
+      id: 'instance-push',
+      title: 'Instance mobile push',
+      detail: 'Unavailable while offline. Could not check Instance mobile push status.',
       severity: 'neutral',
       blocking: false,
     });
@@ -650,9 +774,11 @@ export function buildNotificationDiagnosticRows(
       id: 'last-push',
       title: 'Last push arrived',
       detail:
-        state.instancePushStatus === 'enabled'
-          ? 'No push received on this device yet.'
-          : 'Remote push is not active on this Instance.',
+        state.instancePushStatus === 'unavailable'
+          ? 'Unavailable while offline.'
+          : state.instancePushStatus === 'enabled'
+            ? 'No push received on this device yet.'
+            : 'Remote push is not active on this Instance.',
       severity: 'neutral',
       blocking: false,
     });
@@ -847,10 +973,12 @@ export function NotificationsSettingsScreen({
   const mobileRuntime = useOptionalMobileRuntime();
   const queryClient = useOptionalQueryClient();
   const { theme } = useTheme();
-  const { colors, radii, shadows, spacing, surfaceMetrics, typography } = theme;
+  const { colorMode, colors, radii, shadows, spacing, surfaceMetrics, typography } = theme;
 
   const platform: 'ios' | 'android' =
     explicitPlatform ?? (Platform.OS === 'android' ? 'android' : 'ios');
+  const isIosPad =
+    platform === 'ios' && Boolean((Platform as { isPad?: boolean }).isPad);
 
   const resolvedAuthSession = explicitAuthSession ?? coreRuntime?.authSession;
   const resolvedApiClient =
@@ -904,9 +1032,28 @@ export function NotificationsSettingsScreen({
   );
 
   // Live state backing Preferences, Capabilities, Unified Devices, OS Permissions & Local Reminders.
+  const readCachedNotificationPrefs = useCallback((): SyncedNotificationPreferences | null => {
+    if (!queryClient) {
+      return null;
+    }
+    const cached = queryClient.getQueryData<Partial<ServerPreferences>>(
+      APPEARANCE_PREFERENCES_QUERY_KEY,
+    );
+    if (!cached || typeof cached !== 'object') {
+      return null;
+    }
+    return normalizeServerNotificationPreferences(cached);
+  }, [queryClient]);
+
+  const initialCachedPrefs = isLiveMode ? readCachedNotificationPrefs() : null;
+
   const [syncedPrefs, setSyncedPrefs] = useState<SyncedNotificationPreferences>(
-    DEFAULT_SYNCED_NOTIFICATION_PREFERENCES,
+    () => initialCachedPrefs ?? DEFAULT_SYNCED_NOTIFICATION_PREFERENCES,
   );
+  const [hasConfirmedPrefsForClient, setHasConfirmedPrefsForClient] =
+    useState<OutpostApiClient | null>(() =>
+      initialCachedPrefs && resolvedApiClient ? resolvedApiClient : null,
+    );
   const [prefsFetchState, setPrefsFetchState] = useState<{
     readonly status: 'loading' | 'ready' | 'error';
     readonly errorMessage: string | null;
@@ -920,6 +1067,8 @@ export function NotificationsSettingsScreen({
   });
   const [loadedMeCapabilities, setLoadedMeCapabilities] = useState<MeCapabilities | null>(null);
   const [liveDevices, setLiveDevices] = useState<readonly NotificationDeviceItem[]>([]);
+  const [hasConfirmedDevicesForClient, setHasConfirmedDevicesForClient] =
+    useState<OutpostApiClient | null>(null);
   const [devicesFetchState, setDevicesFetchState] = useState<{
     readonly status: 'ok' | 'unsupported' | 'error';
     readonly errorMessage: string | null;
@@ -953,6 +1102,8 @@ export function NotificationsSettingsScreen({
         : 'loading';
 
   const prefsError = prefsLoadState === 'error' ? prefsFetchState.errorMessage : null;
+  const hasConfirmedPrefs =
+    resolvedApiClient !== null && hasConfirmedPrefsForClient === resolvedApiClient;
 
   const devicesFetchStatus: 'idle' | 'loading' | 'ok' | 'unsupported' | 'error' =
     !isLiveMode || !resolvedApiClient
@@ -965,18 +1116,23 @@ export function NotificationsSettingsScreen({
 
   const devicesError =
     devicesFetchStatus === 'error' ? (devicesFetchState?.errorMessage ?? null) : null;
+  const hasConfirmedDevices =
+    resolvedApiClient !== null && hasConfirmedDevicesForClient === resolvedApiClient;
 
   const mountedRef = useRef(true);
-  const prefsReadyRef = useRef(false);
-  const prefsLoadedForClientRef = useRef<OutpostApiClient | null>(null);
-  const etagRef = useRef<string | null>(null);
+  const prefsReadyRef = useRef(Boolean(initialCachedPrefs));
+  const prefsLoadedForClientRef = useRef<OutpostApiClient | null>(
+    initialCachedPrefs && resolvedApiClient ? resolvedApiClient : null,
+  );
+  const etagRef = useRef<string | null>(initialCachedPrefs?.etag ?? null);
   const syncedPrefsRef = useRef<SyncedNotificationPreferences>(
-    DEFAULT_SYNCED_NOTIFICATION_PREFERENCES,
+    initialCachedPrefs ?? DEFAULT_SYNCED_NOTIFICATION_PREFERENCES,
   );
   const confirmedPrefsRef = useRef<SyncedNotificationPreferences>(
-    DEFAULT_SYNCED_NOTIFICATION_PREFERENCES,
+    initialCachedPrefs ?? DEFAULT_SYNCED_NOTIFICATION_PREFERENCES,
   );
   const mutationSeqRef = useRef(0);
+  const pendingMutationCountRef = useRef(0);
   const conflictEpochRef = useRef(0);
   const mutationChainRef = useRef<Promise<void>>(Promise.resolve());
 
@@ -1053,17 +1209,18 @@ export function NotificationsSettingsScreen({
       const supported = isServerSupportingMobilePushCapability(capsToCheck, meCapsToCheck);
 
       if (supported === false) {
-        const fallbackBrowsers = await fetchBrowserPushSubscriptionsFallback(resolvedApiClient, {
+        const fallback = await fetchBrowserPushSubscriptionsFallbackWithStatus(resolvedApiClient, {
           signal: options?.signal,
         });
         if (mountedRef.current && !options?.signal?.aborted) {
+          setHasConfirmedDevicesForClient(resolvedApiClient);
           setDevicesFetchState({
             status: 'unsupported',
             errorMessage: null,
             forClient: resolvedApiClient,
             forToken: token,
           });
-          setLiveDevices(fallbackBrowsers);
+          setLiveDevices(fallback.devices);
         }
         return;
       }
@@ -1073,6 +1230,7 @@ export function NotificationsSettingsScreen({
         return;
       }
       if (res.status === 'ok') {
+        setHasConfirmedDevicesForClient(resolvedApiClient);
         setLiveDevices(res.devices);
         setDevicesMeta({
           mobilePushEnabled: res.mobilePushEnabled,
@@ -1088,17 +1246,29 @@ export function NotificationsSettingsScreen({
         return;
       }
       if (res.status === 'unsupported') {
-        const fallbackBrowsers = await fetchBrowserPushSubscriptionsFallback(resolvedApiClient, {
+        const fallback = await fetchBrowserPushSubscriptionsFallbackWithStatus(resolvedApiClient, {
           signal: options?.signal,
         });
         if (mountedRef.current && !options?.signal?.aborted) {
-          setDevicesFetchState({
-            status: 'unsupported',
-            errorMessage: null,
-            forClient: resolvedApiClient,
-            forToken: token,
-          });
-          setLiveDevices(fallbackBrowsers);
+          if (fallback.ok) {
+            setHasConfirmedDevicesForClient(resolvedApiClient);
+            setDevicesFetchState({
+              status: 'unsupported',
+              errorMessage: null,
+              forClient: resolvedApiClient,
+              forToken: token,
+            });
+            setLiveDevices(fallback.devices);
+          } else {
+            // Proxy/upstream 404 when neither capabilities nor /api/v1/push/subscriptions
+            // confirmed a pre-Wave-4 Outpost server: treat as unreachable/error.
+            setDevicesFetchState({
+              status: 'error',
+              errorMessage: 'Could not reach Instance to load notification devices.',
+              forClient: resolvedApiClient,
+              forToken: token,
+            });
+          }
         }
         return;
       }
@@ -1168,6 +1338,7 @@ export function NotificationsSettingsScreen({
         }
         prefsReadyRef.current = true;
         prefsLoadedForClientRef.current = resolvedApiClient;
+        setHasConfirmedPrefsForClient(resolvedApiClient);
         setPrefsFetchState({
           status: 'ready',
           errorMessage: null,
@@ -1221,7 +1392,73 @@ export function NotificationsSettingsScreen({
     };
   }, [isLiveMode, liveReloadToken, loadLiveDevices, queryClient, resolvedApiClient]);
 
-  // Refresh OS permission & devices when returning from system Settings (contextual-only: never prompts).
+  // Subscribe to the shared React Query `['me', 'preferences']` cache so Badge style
+  // and category switches stay in sync with `useShellBadgeCounts`, cold-launch cache
+  // hydration, and cross-device SSE/delta updates while respecting in-flight mutations.
+  useEffect(() => {
+    if (!isLiveMode || !queryClient) {
+      return;
+    }
+
+    const applyExternalCacheData = (raw: unknown) => {
+      if (!mountedRef.current || pendingMutationCountRef.current > 0) {
+        return;
+      }
+      if (!raw || typeof raw !== 'object') {
+        return;
+      }
+      const normalized = normalizeServerNotificationPreferences(
+        raw as Partial<ServerPreferences>,
+      );
+      const nextWithEtag: SyncedNotificationPreferences = {
+        ...normalized,
+        etag: normalized.etag ?? etagRef.current,
+      };
+      etagRef.current = nextWithEtag.etag;
+      confirmedPrefsRef.current = nextWithEtag;
+      if (!syncedNotificationPreferencesEqual(syncedPrefsRef.current, nextWithEtag)) {
+        syncedPrefsRef.current = nextWithEtag;
+        setSyncedPrefs(nextWithEtag);
+      }
+      if (resolvedApiClient) {
+        prefsReadyRef.current = true;
+        prefsLoadedForClientRef.current = resolvedApiClient;
+        setHasConfirmedPrefsForClient(resolvedApiClient);
+        setPrefsFetchState((prev) =>
+          prev.forClient === resolvedApiClient && prev.status === 'ready'
+            ? prev
+            : {
+                status: 'ready',
+                errorMessage: null,
+                forClient: resolvedApiClient,
+                forToken: liveReloadTokenRef.current,
+              },
+        );
+      }
+    };
+
+    return queryClient.getQueryCache().subscribe((event) => {
+      if (event.query.queryHash !== APPEARANCE_PREFERENCES_QUERY_HASH) {
+        return;
+      }
+      if (event.type === 'updated' && event.action.type === 'success') {
+        applyExternalCacheData(event.query.state.data);
+        return;
+      }
+      if (
+        event.type === 'updated' &&
+        event.action.type === 'invalidate' &&
+        pendingMutationCountRef.current === 0 &&
+        resolvedApiClient &&
+        event.query.state.fetchStatus !== 'fetching'
+      ) {
+        void fetchNotificationPreferences(resolvedApiClient, { queryClient });
+      }
+    });
+  }, [isLiveMode, queryClient, resolvedApiClient]);
+
+  // Refresh OS permission, preferences & devices when returning from system Settings
+  // or background (contextual-only: never prompts).
   useEffect(() => {
     if (!isLiveMode) {
       return;
@@ -1232,6 +1469,31 @@ export function NotificationsSettingsScreen({
       syncLocalRemindersActiveIndicator();
       if (resolvedApiClient) {
         void loadLiveDevices();
+        if (pendingMutationCountRef.current === 0) {
+          const startSeq = mutationSeqRef.current;
+          void fetchNotificationPreferences(resolvedApiClient, {
+            queryClient: queryClient ?? undefined,
+          }).then((prefsRes) => {
+            if (!mountedRef.current || prefsRes.status !== 'ok') {
+              return;
+            }
+            if (mutationSeqRef.current === startSeq) {
+              etagRef.current = prefsRes.etag;
+              syncedPrefsRef.current = prefsRes.notifications;
+              confirmedPrefsRef.current = prefsRes.notifications;
+              setSyncedPrefs(prefsRes.notifications);
+            }
+            prefsReadyRef.current = true;
+            prefsLoadedForClientRef.current = resolvedApiClient;
+            setHasConfirmedPrefsForClient(resolvedApiClient);
+            setPrefsFetchState({
+              status: 'ready',
+              errorMessage: null,
+              forClient: resolvedApiClient,
+              forToken: liveReloadTokenRef.current,
+            });
+          });
+        }
       }
     };
 
@@ -1255,6 +1517,7 @@ export function NotificationsSettingsScreen({
     coreRuntime?.foregroundLifecycle,
     isLiveMode,
     loadLiveDevices,
+    queryClient,
     readOsPermissionSilently,
     resolvedApiClient,
     syncLocalRemindersActiveIndicator,
@@ -1358,6 +1621,20 @@ export function NotificationsSettingsScreen({
         ? resolvedLocalReminders.isActive()
         : undefined;
 
+    const livePreferencesStatus: 'ready' | 'loading' | 'unavailable' =
+      !resolvedApiClient || hasConfirmedPrefs
+        ? 'ready'
+        : prefsLoadState === 'error'
+          ? 'unavailable'
+          : 'loading';
+
+    const liveDevicesStatus: 'ready' | 'loading' | 'unavailable' =
+      !resolvedApiClient || hasConfirmedDevices
+        ? 'ready'
+        : devicesFetchStatus === 'error'
+          ? 'unavailable'
+          : 'loading';
+
     return {
       osPermission: resolvedOsPermission,
       categories: syncedPrefs.categories,
@@ -1366,6 +1643,8 @@ export function NotificationsSettingsScreen({
       registrationState: resolvedRegistrationState,
       instancePushStatus: liveInstancePushStatus,
       instancePushLoading: liveInstancePushLoading,
+      preferencesStatus: livePreferencesStatus,
+      devicesStatus: liveDevicesStatus,
       requiredServerVersion: null,
       lastPushArrivedAt: resolvedLastPush,
       localRemindersActive: resolvedLocalRemindersActive,
@@ -1377,13 +1656,18 @@ export function NotificationsSettingsScreen({
     currentMobileDevice,
     derivedAdminUrl,
     derivedIsAdmin,
+    devicesFetchStatus,
+    hasConfirmedDevices,
+    hasConfirmedPrefs,
     liveDevices,
     liveInstancePushLoading,
     liveInstancePushStatus,
     liveOsPermission,
     localRemindersRevision,
     localThisDeviceEnabledOverride,
+    prefsLoadState,
     pushSnapshot,
+    resolvedApiClient,
     resolvedLocalReminders,
     syncedPrefs.badgeMode,
     syncedPrefs.categories,
@@ -1405,6 +1689,7 @@ export function NotificationsSettingsScreen({
         return Promise.resolve();
       }
       const thisMutationSeq = ++mutationSeqRef.current;
+      pendingMutationCountRef.current += 1;
       const batchEpoch = conflictEpochRef.current;
       const previous = syncedPrefsRef.current;
       const nextOptimistic = optimisticUpdate(previous);
@@ -1413,56 +1698,64 @@ export function NotificationsSettingsScreen({
       setLiveError(null);
 
       const nextPromise = mutationChainRef.current.then(async () => {
-        if (!mountedRef.current || batchEpoch !== conflictEpochRef.current) {
-          return;
-        }
-        const result = await patchNotificationPreferences(resolvedApiClient, {
-          patch,
-          ifMatch: etagRef.current,
-          queryClient: queryClient ?? undefined,
-          retryOnConflict: true,
-        });
-        if (!mountedRef.current || batchEpoch !== conflictEpochRef.current) {
-          return;
-        }
-        if (result.status === 'ok') {
-          etagRef.current = result.etag;
-          confirmedPrefsRef.current = result.notifications;
-          if (mutationSeqRef.current === thisMutationSeq) {
-            syncedPrefsRef.current = result.notifications;
-            setSyncedPrefs(result.notifications);
-          } else {
-            syncedPrefsRef.current = {
-              ...syncedPrefsRef.current,
-              etag: result.etag,
-            };
+        try {
+          if (!mountedRef.current || batchEpoch !== conflictEpochRef.current) {
+            return;
           }
-          setLiveError(null);
-          if (liveInstancePushStatus !== 'enabled' && resolvedLocalReminders) {
-            await resolvedLocalReminders.refresh({ reason: 'manual' }).catch(() => undefined);
-            if (mountedRef.current) {
-              syncLocalRemindersActiveIndicator();
+          const result = await patchNotificationPreferences(resolvedApiClient, {
+            patch,
+            ifMatch: etagRef.current,
+            queryClient: queryClient ?? undefined,
+            retryOnConflict: true,
+          });
+          if (!mountedRef.current || batchEpoch !== conflictEpochRef.current) {
+            return;
+          }
+          if (result.status === 'ok') {
+            etagRef.current = result.etag;
+            confirmedPrefsRef.current = result.notifications;
+            if (mutationSeqRef.current === thisMutationSeq) {
+              syncedPrefsRef.current = result.notifications;
+              setSyncedPrefs(result.notifications);
+            } else {
+              syncedPrefsRef.current = {
+                ...syncedPrefsRef.current,
+                etag: result.etag,
+              };
             }
+            setLiveError(null);
+            if (
+              liveInstancePushStatus !== 'enabled' &&
+              liveInstancePushStatus !== 'unavailable' &&
+              resolvedLocalReminders
+            ) {
+              await resolvedLocalReminders.refresh({ reason: 'manual' }).catch(() => undefined);
+              if (mountedRef.current) {
+                syncLocalRemindersActiveIndicator();
+              }
+            }
+            return;
           }
-          return;
-        }
-        if (result.status === 'conflict') {
-          conflictEpochRef.current += 1;
-          etagRef.current = result.etag;
-          const rollback = result.latest ?? confirmedPrefsRef.current;
-          syncedPrefsRef.current = rollback;
-          if (result.latest) {
-            confirmedPrefsRef.current = result.latest;
+          if (result.status === 'conflict') {
+            conflictEpochRef.current += 1;
+            etagRef.current = result.etag;
+            const rollback = result.latest ?? confirmedPrefsRef.current;
+            syncedPrefsRef.current = rollback;
+            if (result.latest) {
+              confirmedPrefsRef.current = result.latest;
+            }
+            setSyncedPrefs(rollback);
+            setLiveError(result.message);
+            return;
           }
-          setSyncedPrefs(rollback);
+          if (mutationSeqRef.current === thisMutationSeq) {
+            syncedPrefsRef.current = confirmedPrefsRef.current;
+            setSyncedPrefs(confirmedPrefsRef.current);
+          }
           setLiveError(result.message);
-          return;
+        } finally {
+          pendingMutationCountRef.current = Math.max(0, pendingMutationCountRef.current - 1);
         }
-        if (mutationSeqRef.current === thisMutationSeq) {
-          syncedPrefsRef.current = confirmedPrefsRef.current;
-          setSyncedPrefs(confirmedPrefsRef.current);
-        }
-        setLiveError(result.message);
       });
 
       mutationChainRef.current = nextPromise;
@@ -1612,7 +1905,7 @@ export function NotificationsSettingsScreen({
       return;
     }
     try {
-      await Linking.openSettings();
+      await openOsNotificationSettings();
     } catch {
       setStatusFeedback('Open your device Settings app and allow notifications for Outpost.');
     }
@@ -1875,6 +2168,23 @@ export function NotificationsSettingsScreen({
       setLiveActionBusy(true);
       try {
         if (activeState.instancePushStatus !== 'enabled') {
+          if (activeState.osPermission === 'undetermined') {
+            const perm = await requestOsPermissionContextually();
+            if (perm !== 'granted') {
+              if (mountedRef.current && perm === 'denied') {
+                setStatusFeedback(
+                  'Allow notifications in system settings before syncing reminders.',
+                );
+              }
+              return;
+            }
+          } else if (activeState.osPermission === 'denied') {
+            setStatusFeedback(
+              'Allow notifications in system settings before syncing reminders.',
+            );
+            return;
+          }
+
           if (resolvedLocalReminders) {
             try {
               await resolvedLocalReminders.refresh({ reason: 'manual' });
@@ -1930,6 +2240,12 @@ export function NotificationsSettingsScreen({
       return;
     }
     if (!isControlled) {
+      if (activeState.instancePushStatus !== 'enabled' && activeState.osPermission !== 'granted') {
+        setStatusFeedback(
+          'Allow notifications in system settings before syncing reminders.',
+        );
+        return;
+      }
       setInternalState((prev) => ({
         ...prev,
         registrationState: 'active',
@@ -2192,6 +2508,7 @@ export function NotificationsSettingsScreen({
           }
           prefsReadyRef.current = true;
           prefsLoadedForClientRef.current = resolvedApiClient;
+          setHasConfirmedPrefsForClient(resolvedApiClient);
           setPrefsFetchState({
             status: 'ready',
             errorMessage: null,
@@ -2280,17 +2597,32 @@ export function NotificationsSettingsScreen({
     }
   };
 
+  const localReminderSummary = formatLocalReminderCategoriesSummary(activeState.categories);
   const thisDeviceDescription = !activeState.thisDeviceEnabled
     ? 'Notifications are paused on this device only.'
-    : activeState.instancePushStatus !== 'enabled'
-      ? 'Using local alerts on this device for synced Calendar, Task, and Follow-up reminders.'
-      : activeState.registrationState === 'pending'
-        ? 'Waiting for secure device check-in to complete.'
-        : activeState.registrationState === 'needs_reregister'
-          ? 'Re-register this device above to resume push alerts.'
-          : activeState.registrationState === 'unregistered'
-            ? 'Register this device above to receive push alerts.'
-            : 'Receiving instant zero-content push alerts on this device.';
+    : activeState.instancePushStatus === 'unavailable'
+      ? 'Unavailable while offline. Could not check push registration for this device.'
+      : activeState.instancePushStatus !== 'enabled'
+        ? activeState.osPermission !== 'granted'
+          ? 'Allow device notifications to use local reminder alerts.'
+          : activeState.preferencesStatus === 'unavailable'
+            ? 'Using local alerts on this device for enabled reminder categories.'
+            : localReminderSummary
+              ? `Using local alerts on this device for synced ${localReminderSummary} reminders.`
+              : 'No local reminder categories are turned on.'
+        : activeState.registrationState === 'pending'
+          ? 'Waiting for secure device check-in to complete.'
+          : activeState.registrationState === 'needs_reregister'
+            ? 'Re-register this device above to resume push alerts.'
+            : activeState.registrationState === 'unregistered'
+              ? 'Register this device above to receive push alerts.'
+              : 'Receiving instant zero-content push alerts on this device.';
+
+  // Explicit high-contrast Switch styling across iOS & Android in both Light and Dark mode.
+  const switchTrackFalse = colorMode === 'dark' ? '#4b5563' : '#94a3b8';
+  const switchTrackTrue = colors.accent;
+  const switchThumbColor = colorMode === 'dark' ? colors.textPrimary : '#ffffff';
+  const badgeStyleHelpText = formatBadgeStyleHelpText(platform, isIosPad);
 
   const adminGuidanceCopy =
     activeState.instancePushStatus === 'revoked'
@@ -2377,6 +2709,13 @@ export function NotificationsSettingsScreen({
               index === diagnosticRows.length - 1 &&
               !(showAdminGuidance && row.id === 'instance-push');
             const isExternalAction = row.actionKind === 'open-admin-settings';
+            const rowActionDisabled =
+              row.actionKind === 'enable-all-categories'
+                ? preferencesDisabled
+                : row.actionKind === 'request-os-permission' ||
+                    row.actionKind === 'open-os-settings'
+                  ? busy || liveActionBusy
+                  : effectiveBusy;
 
             return (
               <React.Fragment key={row.id}>
@@ -2431,18 +2770,11 @@ export function NotificationsSettingsScreen({
                           <Pressable
                             testID={`notifications-fix-${row.id}`}
                             onPress={() => void handleDiagnosticFixAction(row.actionKind!)}
-                            disabled={
-                              row.actionKind === 'enable-all-categories'
-                                ? preferencesDisabled
-                                : effectiveBusy
-                            }
+                            disabled={rowActionDisabled}
                             accessibilityRole="button"
                             accessibilityLabel={row.actionAccessibilityLabel ?? row.actionLabel}
                             accessibilityState={{
-                              disabled:
-                                row.actionKind === 'enable-all-categories'
-                                  ? preferencesDisabled
-                                  : effectiveBusy,
+                              disabled: rowActionDisabled,
                             }}
                             style={({ pressed }) => [
                               styles.fixButton,
@@ -2453,12 +2785,7 @@ export function NotificationsSettingsScreen({
                                     ? colors.statusErr
                                     : colors.borderStrong,
                                 backgroundColor: pressed ? colors.bgHover : colors.bgSubtle,
-                                opacity:
-                                  (row.actionKind === 'enable-all-categories'
-                                    ? preferencesDisabled
-                                    : effectiveBusy)
-                                    ? 0.55
-                                    : 1,
+                                opacity: rowActionDisabled ? 0.55 : 1,
                               },
                             ]}
                           >
@@ -2530,8 +2857,8 @@ export function NotificationsSettingsScreen({
                 styles.segmentedTrack,
                 {
                   borderRadius: radii.md,
-                  borderColor: colors.borderHairline,
-                  backgroundColor: colors.bgHover,
+                  borderColor: colors.borderStrong,
+                  backgroundColor: colors.bgChrome,
                   padding: 3,
                 },
               ]}
@@ -2551,14 +2878,24 @@ export function NotificationsSettingsScreen({
                       styles.segmentedItem,
                       {
                         borderRadius: radii.sm,
+                        borderWidth: 1,
+                        borderColor: selected
+                          ? colorMode === 'dark'
+                            ? colors.selectionBorder
+                            : colors.borderStrong
+                          : 'transparent',
                         backgroundColor: selected
-                          ? colors.bgElevated
+                          ? colorMode === 'dark'
+                            ? colors.accentSoft
+                            : colors.bgElevated
                           : pressed
-                            ? colors.bgSubtle
+                            ? colors.bgHover
                             : 'transparent',
                         opacity: preferencesDisabled ? 0.6 : 1,
                       },
-                      selected ? shadowTokenToStyle(shadows.shadowSheet) : null,
+                      selected && colorMode === 'light'
+                        ? shadowTokenToStyle(shadows.shadowSheet)
+                        : null,
                     ]}
                   >
                     <Text
@@ -2566,7 +2903,12 @@ export function NotificationsSettingsScreen({
                       style={[
                         typography.bodyMedium,
                         {
-                          color: selected ? colors.textPrimary : colors.textSecondary,
+                          color: selected
+                            ? colorMode === 'dark'
+                              ? colors.accentText
+                              : colors.textPrimary
+                            : colors.textSecondary,
+                          ...(selected ? { fontWeight: '600' as const } : null),
                         },
                       ]}
                     >
@@ -2580,8 +2922,7 @@ export function NotificationsSettingsScreen({
               testID="notifications-badge-iphone-help"
               style={[typography.caption, { color: colors.textSecondary }]}
             >
-              On iPhone, Dot hides the home screen badge and Count shows unread Inbox mail plus due
-              tasks. Inside Outpost, Dot and Count both work.
+              {badgeStyleHelpText}
             </Text>
           </View>
         </SurfaceSection>
@@ -2605,7 +2946,9 @@ export function NotificationsSettingsScreen({
                 testID={`notifications-category-${item.testIdSuffix}`}
                 isLast={index === NOTIFICATION_CATEGORY_ITEMS.length - 1}
               >
-                <View style={styles.switchRow}>
+                <View
+                  style={[styles.switchRow, { opacity: preferencesDisabled ? 0.55 : 1 }]}
+                >
                   <View style={styles.switchCopy}>
                     <Text style={[typography.bodyMedium, { color: colors.textPrimary }]}>
                       {item.label}
@@ -2620,8 +2963,10 @@ export function NotificationsSettingsScreen({
                     disabled={preferencesDisabled}
                     onValueChange={(next) => void handleToggleCategory(item.key, next)}
                     accessibilityLabel={item.label}
-                    trackColor={{ false: colors.borderHairline, true: colors.accent }}
-                    thumbColor={colors.bgElevated}
+                    accessibilityState={{ disabled: preferencesDisabled }}
+                    trackColor={{ false: switchTrackFalse, true: switchTrackTrue }}
+                    ios_backgroundColor={switchTrackFalse}
+                    thumbColor={switchThumbColor}
                   />
                 </View>
               </SurfaceCard>
@@ -2636,7 +2981,7 @@ export function NotificationsSettingsScreen({
           grouped
         >
           <SurfaceCard isLast>
-            <View style={styles.switchRow}>
+            <View style={[styles.switchRow, { opacity: effectiveBusy ? 0.55 : 1 }]}>
               <View style={styles.switchCopy}>
                 <Text style={[typography.bodyMedium, { color: colors.textPrimary }]}>
                   Receive notifications on this device
@@ -2651,8 +2996,10 @@ export function NotificationsSettingsScreen({
                 disabled={effectiveBusy}
                 onValueChange={(next) => void handleToggleThisDevice(next)}
                 accessibilityLabel="Receive notifications on this device"
-                trackColor={{ false: colors.borderHairline, true: colors.accent }}
-                thumbColor={colors.bgElevated}
+                accessibilityState={{ disabled: effectiveBusy }}
+                trackColor={{ false: switchTrackFalse, true: switchTrackTrue }}
+                ios_backgroundColor={switchTrackFalse}
+                thumbColor={switchThumbColor}
               />
             </View>
           </SurfaceCard>
@@ -2680,9 +3027,13 @@ export function NotificationsSettingsScreen({
                 testID="notifications-devices-count"
                 style={[typography.caption, { color: colors.textSecondary }]}
               >
-                {partitionedDevices.totalCount === 1
-                  ? '1 signed-up device'
-                  : `${partitionedDevices.totalCount} signed-up devices`}
+                {activeState.devicesStatus === 'unavailable'
+                  ? 'Unavailable while offline'
+                  : activeState.devicesStatus === 'loading'
+                    ? 'Checking signed-up devices…'
+                    : partitionedDevices.totalCount === 1
+                      ? '1 signed-up device'
+                      : `${partitionedDevices.totalCount} signed-up devices`}
               </Text>
             </View>
             {canRefresh ? (
@@ -2692,11 +3043,13 @@ export function NotificationsSettingsScreen({
                 disabled={effectiveBusy}
                 accessibilityRole="button"
                 accessibilityLabel="Refresh notification devices"
+                accessibilityState={{ disabled: effectiveBusy }}
                 style={({ pressed }) => [
                   styles.inlineButton,
                   {
                     borderColor: colors.borderHairline,
                     backgroundColor: pressed ? colors.bgHover : colors.bgSubtle,
+                    opacity: effectiveBusy ? 0.55 : 1,
                   },
                 ]}
               >
@@ -2709,7 +3062,11 @@ export function NotificationsSettingsScreen({
           {partitionedDevices.visible.length === 0 ? (
             <SurfaceCard testID="notifications-devices-empty" isLast>
               <Text style={[typography.secondary, { color: colors.textSecondary }]}>
-                No browsers or mobile devices are signed up for push notifications yet.
+                {activeState.devicesStatus === 'unavailable'
+                  ? 'Could not load signed-up devices while offline. Tap Try again or Refresh once connected.'
+                  : activeState.devicesStatus === 'loading'
+                    ? 'Loading signed-up devices…'
+                    : 'No browsers or mobile devices are signed up for push notifications yet.'}
               </Text>
             </SurfaceCard>
           ) : (
@@ -2879,8 +3236,10 @@ export function NotificationsSettingsScreen({
                               void handleToggleDeviceEnabled(device.id, next)
                             }
                             accessibilityLabel={`Push alerts on ${device.label}`}
-                            trackColor={{ false: colors.borderHairline, true: colors.accent }}
-                            thumbColor={colors.bgElevated}
+                            accessibilityState={{ disabled: effectiveBusy }}
+                            trackColor={{ false: switchTrackFalse, true: switchTrackTrue }}
+                            ios_backgroundColor={switchTrackFalse}
+                            thumbColor={switchThumbColor}
                           />
                         </View>
                       ) : null}
