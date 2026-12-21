@@ -1,8 +1,10 @@
 import {
   decodeUtf8Prefix,
   DrivePreviewNeedsConnectionError,
+  DriveShareCancelledError,
   driveFileCacheLocation,
   ensureLocalDriveFile,
+  hasLocalDriveFile,
   loadDriveImage,
   loadDriveText,
   parseDelimitedRows,
@@ -242,5 +244,62 @@ describe('Drive preview file source', () => {
       ['a', 'b'],
       ['c', 'd'],
     ]);
+  });
+
+  it('reports local availability, forwards progress/signal, cleans up temp files on non-LRU download, and throws DriveShareCancelledError on abort', async () => {
+    const fileItem = driveFile('itm_vid', 'Demo.mp4', { size_bytes: 1000 });
+    const progressEvents: { bytesWritten: number; totalBytes: number }[] = [];
+    const deleteSpy = jest.fn();
+    const downloadToCache = jest.fn(async (input: {
+      subDir: string;
+      filename: string;
+      onProgress?: (p: { bytesWritten: number; totalBytes: number }) => void;
+      signal?: AbortSignal;
+    }) => {
+      input.onProgress?.({ bytesWritten: 500, totalBytes: 1000 });
+      if (input.signal?.aborted) {
+        const err = new Error('Aborted');
+        err.name = 'AbortError';
+        throw err;
+      }
+      input.onProgress?.({ bytesWritten: 1000, totalBytes: 1000 });
+      return {
+        status: 'downloaded' as const,
+        uri: `file:///tmp/${input.subDir}/${input.filename}`,
+        file: { uri: `file:///tmp/${input.subDir}/${input.filename}`, delete: deleteSpy },
+        evictedKeys: [],
+      };
+    });
+
+    const { env } = createFakeEnv({ downloadToCache });
+    expect(await hasLocalDriveFile(env, fileItem)).toBe(false);
+
+    // Without automaticFileCache, cleanup deletes the temporary downloaded file.
+    const noCacheEnv = { ...env, automaticFileCache: null };
+    const result = await ensureLocalDriveFile(noCacheEnv, fileItem, {
+      isOffline: false,
+      onProgress: (p) => progressEvents.push(p),
+    });
+    expect(progressEvents).toEqual([
+      { bytesWritten: 500, totalBytes: 1000 },
+      { bytesWritten: 1000, totalBytes: 1000 },
+    ]);
+    expect(typeof result.cleanup).toBe('function');
+    result.cleanup?.();
+    expect(deleteSpy).toHaveBeenCalledTimes(1);
+
+    // Aborted download throws DriveShareCancelledError.
+    const controller = new AbortController();
+    controller.abort();
+    await expect(
+      ensureLocalDriveFile(env, fileItem, { isOffline: false, signal: controller.signal }),
+    ).rejects.toBeInstanceOf(DriveShareCancelledError);
+
+    // Available Offline copy reports locally available and never has temp cleanup.
+    const disk = new Map([['file:///durable/available-offline/Demo.mp4', new Uint8Array([1, 2])]]);
+    const offline = createFakeEnv({ disk, offlineFiles: [offlineFile('itm_vid', 'Demo.mp4')] });
+    expect(await hasLocalDriveFile(offline.env, fileItem)).toBe(true);
+    const localOffline = await ensureLocalDriveFile(offline.env, fileItem, { isOffline: true });
+    expect(localOffline.cleanup).toBeUndefined();
   });
 });

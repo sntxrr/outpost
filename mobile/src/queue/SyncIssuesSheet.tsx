@@ -71,6 +71,10 @@ import {
   type CalendarEventPatchPayload,
   type EnqueueCalendarEventCreateInput,
 } from './calendar-replay-rules';
+import {
+  confirmDriveTrashRevokesShares,
+  isHeldDriveTrashShareItem,
+} from './drive-replay-rules';
 import type { PendingChangesEngine } from './engine';
 import { MAIL_QUEUE_ERROR_CODES } from './mail-replay-rules';
 import {
@@ -179,7 +183,7 @@ export function classifySyncIssueKind(record: PendingChangeRecord): SyncIssueKin
   if (isHeldAttendeeNotifyCalendarItem(record)) {
     return 'calendar_attendee_notify_hold';
   }
-  if (isHeldNoteDeleteShareItem(record)) {
+  if (isHeldNoteDeleteShareItem(record) || isHeldDriveTrashShareItem(record)) {
     return 'note_delete_share_hold';
   }
   if (record.status === 'conflict' && record.entityType === 'scratchpad') {
@@ -1091,6 +1095,8 @@ export function SyncIssuesSheet({
       } else if (entityType === 'note' || entityType === 'scratchpad') {
         void queryClient.invalidateQueries({ queryKey: ['notes'] });
         void queryClient.invalidateQueries({ queryKey: ['scratchpad'] });
+      } else if (entityType === 'drive') {
+        void queryClient.invalidateQueries({ queryKey: ['drive'] });
       }
     },
     [queryClient],
@@ -2171,8 +2177,13 @@ export function SyncIssuesSheet({
                     return;
                   }
                   void runItemAction(record.id, 'delete_anyway', async () => {
-                    await confirmNoteDeleteRevokesShares(engine, record.id);
-                    invalidateDomainQueries('note');
+                    if (isHeldDriveTrashShareItem(record)) {
+                      await confirmDriveTrashRevokesShares(engine, record.id);
+                      invalidateDomainQueries('drive');
+                    } else {
+                      await confirmNoteDeleteRevokesShares(engine, record.id);
+                      invalidateDomainQueries('note');
+                    }
                   });
                 },
               })}

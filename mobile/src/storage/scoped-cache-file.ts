@@ -137,6 +137,8 @@ export interface DownloadScopedCacheFileOptions {
   readonly expectedContentEtag?: string | null;
   readonly fetchImpl?: typeof fetch;
   readonly signal?: AbortSignal;
+  /** Optional download progress callback forwarded to `File.downloadFileAsync`. */
+  readonly onProgress?: (data: { readonly bytesWritten: number; readonly totalBytes: number }) => void;
   /**
    * When true and no custom `fetchImpl` is passed, streams directly to disk via
    * `File.downloadFileAsync` on cache miss (avoiding JS heap buffering for large
@@ -190,10 +192,35 @@ export async function downloadScopedCacheFile(
 
     const effectiveDir = options.automaticCache?.automaticCacheDir ?? options.automaticCacheDir;
     const targetFile = resolveScopedCacheTargetFile(effectiveDir, options.subDir, options.filename);
-    const downloaded = await File.downloadFileAsync(options.url, targetFile, {
-      headers: options.headers ? { ...options.headers } : undefined,
-      idempotent: true,
-    });
+    if (options.signal?.aborted) {
+      const abortErr = new Error('Download cancelled.');
+      abortErr.name = 'AbortError';
+      throw abortErr;
+    }
+    let downloaded: File;
+    try {
+      downloaded = await File.downloadFileAsync(options.url, targetFile, {
+        headers: options.headers ? { ...options.headers } : undefined,
+        idempotent: true,
+        ...(options.onProgress ? { onProgress: options.onProgress } : {}),
+        ...(options.signal ? { signal: options.signal } : {}),
+      });
+    } catch (error) {
+      safeDeleteExpoFile(targetFile);
+      if (options.automaticCache) {
+        await options.automaticCache.remove(cacheKey).catch(() => undefined);
+      }
+      throw error;
+    }
+    if (options.signal?.aborted) {
+      safeDeleteExpoFile(downloaded);
+      if (options.automaticCache) {
+        await options.automaticCache.remove(cacheKey).catch(() => undefined);
+      }
+      const abortErr = new Error('Download cancelled.');
+      abortErr.name = 'AbortError';
+      throw abortErr;
+    }
     const sizeBytes =
       typeof downloaded.size === 'number' && downloaded.size > 0
         ? downloaded.size
@@ -246,10 +273,29 @@ export async function downloadScopedCacheFile(
     options.subDir,
     options.filename,
   );
-  const downloaded = await File.downloadFileAsync(options.url, targetFile, {
-    headers: options.headers ? { ...options.headers } : undefined,
-    idempotent: true,
-  });
+  if (options.signal?.aborted) {
+    const abortErr = new Error('Download cancelled.');
+    abortErr.name = 'AbortError';
+    throw abortErr;
+  }
+  let downloaded: File;
+  try {
+    downloaded = await File.downloadFileAsync(options.url, targetFile, {
+      headers: options.headers ? { ...options.headers } : undefined,
+      idempotent: true,
+      ...(options.onProgress ? { onProgress: options.onProgress } : {}),
+      ...(options.signal ? { signal: options.signal } : {}),
+    });
+  } catch (error) {
+    safeDeleteExpoFile(targetFile);
+    throw error;
+  }
+  if (options.signal?.aborted) {
+    safeDeleteExpoFile(downloaded);
+    const abortErr = new Error('Download cancelled.');
+    abortErr.name = 'AbortError';
+    throw abortErr;
+  }
   return {
     status: 'downloaded',
     uri: downloaded.uri,
