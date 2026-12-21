@@ -1,3 +1,5 @@
+import './register-local-reminders';
+
 export {
   computeOsBadgeCount,
   createBadgeSyncController,
@@ -30,9 +32,18 @@ export {
   type LocalRemindersRefreshReason,
   type LocalRemindersRuntimeContext,
 } from './local-reminders-seam';
-// Note for #1183: add `import './register-local-reminders';` here so local
-// reminders auto-register via `registerLocalRemindersFactory` without editing
-// `mobile/src/core/root-providers.tsx`.
+export {
+  createLocalRemindersController,
+  DEFAULT_LOCAL_REMINDER_LOOKAHEAD_DAYS,
+  DEFAULT_MAX_LOCAL_REMINDERS,
+  IOS_MAX_PENDING_LOCAL_NOTIFICATIONS,
+  LOCAL_REMINDER_CHANNELS,
+  MAX_CALENDAR_ALARM_OFFSET_DAYS,
+  NOTIFICATION_DISMISSALS_QUERY_KEY,
+  WAITING_MAIL_RESERVED_SLOTS,
+  type CreateLocalRemindersControllerOptions,
+} from './local-reminders';
+export { registerDefaultLocalReminders } from './register-local-reminders';
 export {
   createDurablePushManagerPersistence,
   createPushManager,
