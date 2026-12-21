@@ -1156,7 +1156,7 @@ export function resolveAllDayTaskDropMinutes({
 }
 
 export interface ResolveMonthGridDropDateInput {
-  readonly weeks: readonly (readonly MonthDayCell[])[];
+  readonly weeks: readonly (readonly Pick<MonthDayCell, 'date'>[])[];
   readonly originDate: string;
   readonly translationX: number;
   readonly translationY: number;
@@ -1203,6 +1203,71 @@ export function resolveMonthGridDropDate({
   const rowCells = weeks[targetRow] ?? [];
   const targetCol = clamp(originCol + colDelta, 0, Math.max(0, rowCells.length - 1));
   return rowCells[targetCol]?.date ?? originDate;
+}
+
+export interface MonthCreateDateRange {
+  readonly anchorDate: string;
+  readonly currentDate: string;
+  /** Inclusive earliest civil date (`YYYY-MM-DD`) in the drag range. */
+  readonly startDate: string;
+  /** Inclusive latest civil date (`YYYY-MM-DD`) in the drag range. */
+  readonly endDate: string;
+  /** Inclusive number of days spanned (`>= 1`). */
+  readonly dayCount: number;
+  /** True when the drag spans 2 or more dates (`startDate < endDate`). */
+  readonly isMultiDay: boolean;
+}
+
+/** Normalizes any pair of Month drag dates (supporting backward drags) into an ordered range. */
+export function normalizeMonthCreateRange(
+  anchorDate: string,
+  currentDate: string,
+): MonthCreateDateRange {
+  const safeCurrent = isValidCivilDate(currentDate) ? currentDate : anchorDate;
+  const startDate = safeCurrent < anchorDate ? safeCurrent : anchorDate;
+  const endDate = safeCurrent < anchorDate ? anchorDate : safeCurrent;
+  const diff = diffCivilDays(startDate, endDate);
+  const dayCount = Math.max(1, (diff ?? 0) + 1);
+  return {
+    anchorDate,
+    currentDate: safeCurrent,
+    startDate,
+    endDate,
+    dayCount,
+    isMultiDay: startDate < endDate,
+  };
+}
+
+export interface ResolveMonthCreateDragRangeInput {
+  readonly weeks: readonly (readonly Pick<MonthDayCell, 'date'>[])[];
+  readonly anchorDate: string;
+  readonly translationX: number;
+  readonly translationY: number;
+  readonly cellWidth: number;
+  readonly cellHeight: number;
+}
+
+/**
+ * Resolves the live ordered date range during a 2D press-hold-drag creation gesture across
+ * `CalendarMonthView` (supporting single-day releases, backward drags, and week-row wraps).
+ */
+export function resolveMonthCreateDragRange({
+  weeks,
+  anchorDate,
+  translationX,
+  translationY,
+  cellWidth,
+  cellHeight,
+}: ResolveMonthCreateDragRangeInput): MonthCreateDateRange {
+  const currentDate = resolveMonthGridDropDate({
+    weeks,
+    originDate: anchorDate,
+    translationX,
+    translationY,
+    cellWidth,
+    cellHeight,
+  });
+  return normalizeMonthCreateRange(anchorDate, currentDate);
 }
 
 export interface ComputeTaskSnoozeTargetInput {
