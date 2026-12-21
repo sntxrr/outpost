@@ -297,8 +297,7 @@ func (q *Queries) ListCalendarColors(ctx context.Context, workspaceID string) ([
 }
 
 const listCalendarEvents = `-- name: ListCalendarEvents :many
-SELECT id, calendar_id, summary, starts_at, unresolved_start_zone, ends_at, unresolved_end_zone, editable_start, recurring, version,
-    CAST(CASE WHEN ends_at = '' THEN ical ELSE '' END AS TEXT) AS legacy_ical
+SELECT id, calendar_id, summary, starts_at, unresolved_start_zone, ends_at, unresolved_end_zone, editable_start, recurring, version, ical
 FROM calendar_events
 WHERE workspace_id = ?1 AND (starts_at, id) > (?2, ?3)
 ORDER BY starts_at, id LIMIT ?4
@@ -322,7 +321,7 @@ type ListCalendarEventsRow struct {
 	EditableStart       bool   `json:"editable_start"`
 	Recurring           bool   `json:"recurring"`
 	Version             int64  `json:"version"`
-	LegacyIcal          string `json:"legacy_ical"`
+	Ical                string `json:"ical"`
 }
 
 func (q *Queries) ListCalendarEvents(ctx context.Context, arg ListCalendarEventsParams) ([]ListCalendarEventsRow, error) {
@@ -350,7 +349,7 @@ func (q *Queries) ListCalendarEvents(ctx context.Context, arg ListCalendarEvents
 			&i.EditableStart,
 			&i.Recurring,
 			&i.Version,
-			&i.LegacyIcal,
+			&i.Ical,
 		); err != nil {
 			return nil, err
 		}

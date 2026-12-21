@@ -376,6 +376,21 @@ func (s *Service) RestoreTrashEvent(ctx context.Context, p *authctx.Principal, t
 		}
 
 		out.Row = restored
+		out.SyncState, out.SyncDetail, err = s.outbox.EventSyncStateTx(ctx, q, workspace, restored.ID)
+		if err != nil {
+			return err
+		}
+		out.Participation, err = EventParticipationForOccurrenceTx(ctx, q, restored, "")
+		if err != nil {
+			return err
+		}
+		if err := s.HydrateEventGuestsTx(ctx, q, restored, "", &out); err != nil {
+			return err
+		}
+		out.CanCounter, out.CounterBlockedReason, err = eventCounterAvailabilityTx(ctx, q, restored, "")
+		if err != nil {
+			return err
+		}
 		out.LinkedEmail, err = resolveEventEmailLinkTx(ctx, q, workspace, restored.ID)
 		return err
 	})

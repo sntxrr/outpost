@@ -149,6 +149,14 @@ type FeedFetcher interface {
 	FetchFeed(ctx context.Context, policy outbound.Policy, source *url.URL, previous FeedValidators) (Feed, error)
 }
 
+// SelfAddressResolver returns the Workspace's known self email addresses
+// (Workspace Sending Identities and synced Calendar account emails) inside the
+// caller's database transaction so internal/calendar never imports
+// internal/mail or internal/syncconn.
+type SelfAddressResolver interface {
+	SelfAddressesTx(ctx context.Context, q *sqlcgen.Queries, workspaceID string) ([]string, error)
+}
+
 // EventFollowAction controls how Tasks following a User-deleted event are handled.
 type EventFollowAction string
 

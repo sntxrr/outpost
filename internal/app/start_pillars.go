@@ -275,10 +275,11 @@ func (i *Instance) startCalendar(
 		Clock:             i.clock,
 		Logger:            logging.WithSubsystem(i.logger, "calendar"),
 		AuthorizeMutation: i.authorizeMutation,
-		ProviderOutbox:    outbox,
-		InvitationMailer:  mailInvitationAdapter{mailFn: i.Mail},
-		FeedFetcher:       providerFeedFetcher{},
-		ProviderNetwork:   i.opts.ProviderNetwork,
+		ProviderOutbox:      outbox,
+		InvitationMailer:    mailInvitationAdapter{mailFn: i.Mail},
+		FeedFetcher:         providerFeedFetcher{},
+		SelfAddressResolver: calendarSelfAddressAdapter{},
+		ProviderNetwork:     i.opts.ProviderNetwork,
 		OnWorkspaceChange: syncSvc.NotifyChange,
 		OnSyncStatus: func(workspaceID, connectionID, state, detail string) {
 			sseHub.PublishSyncStatus(workspaceID, sse.SyncStatusEvent{

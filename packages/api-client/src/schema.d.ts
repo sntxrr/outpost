@@ -7296,6 +7296,8 @@ export interface components {
         };
         AttendeeStatus: {
             email: string;
+            /** @description Whether this attendee matches the User (case-insensitively across ORGANIZER, Workspace Sending Identities, and synced Calendar account emails). */
+            is_self?: boolean;
             name?: string;
             /** @enum {string} */
             role?: "required" | "optional" | "chair" | "non_participant";
@@ -7463,6 +7465,8 @@ export interface components {
              * @description Number of active Tasks following this event.
              */
             following_task_count?: number;
+            /** @description Whether the event or occurrence has at least one attendee other than the User. */
+            has_guests?: boolean;
             icalendar: string;
             id: string;
             /** @description Optional private Outpost-only link back to a source Mail message. Strictly local to Outpost and never exported or synced externally. */
@@ -7512,6 +7516,8 @@ export interface components {
             /** @description Source time zone if the end could not be converted to an instant. */
             end_zone?: string;
             etag: string;
+            /** @description Whether the event or occurrence has at least one attendee other than the User. */
+            has_guests?: boolean;
             id: string;
             occurrence_details?: components["schemas"]["Details"];
             /**

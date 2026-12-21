@@ -32,6 +32,7 @@ type AttendeeStatus struct {
 	Name   string `json:"name,omitempty"`
 	Role   string `json:"role,omitempty" enum:"required,optional,chair,non_participant"`
 	Status string `json:"status" enum:"accepted,tentative,declined,needs_action"`
+	IsSelf bool   `json:"is_self" required:"false" doc:"Whether this attendee matches the User (case-insensitively across ORGANIZER, Workspace Sending Identities, and synced Calendar account emails)."`
 }
 
 // ErrNotInvited means the account is not among the event's attendees.
@@ -183,14 +184,11 @@ func containsFoldASCII(s, upperSub string) bool {
 }
 
 // AttendeeStatusesForOccurrence returns every attendee's email, display name,
-// role and participation status for the named occurrence, reading a matching
-// RECURRENCE-ID override first and falling back to the series master.
+// role, participation status, and organizer-derived is_self flag for the named
+// occurrence, reading a matching RECURRENCE-ID override first and falling back
+// to the series master.
 func AttendeeStatusesForOccurrence(raw, recurrenceID string) []AttendeeStatus {
-	cal, err := decodeCalendar(raw)
-	if err != nil {
-		return nil
-	}
-	return componentAttendeeStatuses(componentForOccurrence(cal, recurrenceID))
+	return AttendeeStatusesWithSelfForOccurrence(raw, recurrenceID, nil, false)
 }
 
 func componentForOccurrence(cal *ical.Calendar, recurrenceID string) *ical.Component {
@@ -287,7 +285,7 @@ func attendeeRole(role string) string {
 	}
 }
 
-func componentAttendeeStatuses(comp *ical.Component) []AttendeeStatus {
+func componentAttendeeStatusesWithSelf(comp *ical.Component, profile selfProfile) []AttendeeStatus {
 	if comp == nil {
 		return nil
 	}
@@ -312,6 +310,7 @@ func componentAttendeeStatuses(comp *ical.Component) []AttendeeStatus {
 			Name:   prop.Params.Get(ical.ParamCommonName),
 			Role:   attendeeRole(prop.Params.Get(ical.ParamRole)),
 			Status: propParticipation(prop),
+			IsSelf: profile.isSelfForComponent(comp, email),
 		})
 	}
 	return out

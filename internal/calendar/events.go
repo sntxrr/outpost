@@ -33,19 +33,21 @@ type EventSummary struct {
 	RecurrenceID      string
 	OccurrenceDetails *Details
 	Participation     string
+	HasGuests         bool
 	ETag              string
 }
 
 // EventDetail is a full event read including canonical iCalendar, sync upload
-// state, invitation participation status, attendee statuses, counter-proposal
-// availability, active following-task count, and any private Outpost-only
-// linked email.
+// state, invitation participation status, attendee statuses, external-guest
+// status, counter-proposal availability, active following-task count, and any
+// private Outpost-only linked email.
 type EventDetail struct {
 	Row                  sqlcgen.CalendarEvent
 	SyncState            string
 	SyncDetail           string
 	Participation        string
 	AttendeeStatuses     []AttendeeStatus
+	HasGuests            bool
 	CanCounter           bool
 	CounterBlockedReason string
 	FollowingTaskCount   int64
@@ -76,18 +78,71 @@ func (s *Service) ListEvents(ctx context.Context, workspaceID, after string, lim
 	if err != nil {
 		return pagination.Page[EventSummary]{}, err
 	}
-	rows, err := s.store.Queries().ListCalendarEvents(ctx, sqlcgen.ListCalendarEventsParams{
-		WorkspaceID: workspaceID,
-		AfterStart:  cursor.Timestamp,
-		AfterID:     cursor.ID,
-		PageSize:    int64(limit + 1),
+	var (
+		rows          []sqlcgen.ListCalendarEventsRow
+		workspaceSelf map[string]bool
+		received      map[string]string
+	)
+	err = s.store.ReadTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
+		var err error
+		rows, err = q.ListCalendarEvents(ctx, sqlcgen.ListCalendarEventsParams{
+			WorkspaceID: workspaceID,
+			AfterStart:  cursor.Timestamp,
+			AfterID:     cursor.ID,
+			PageSize:    int64(limit + 1),
+		})
+		if err != nil {
+			return err
+		}
+		needSelf := false
+		for _, row := range rows {
+			if containsFoldASCII(row.Ical, "ATTENDEE") {
+				needSelf = true
+				break
+			}
+		}
+		if !needSelf {
+			return nil
+		}
+		workspaceSelf, err = s.workspaceSelfAddressesTx(ctx, q, workspaceID)
+		if err != nil {
+			return err
+		}
+		for _, row := range rows {
+			if !containsFoldASCII(row.Ical, "ATTENDEE") {
+				continue
+			}
+			invited, err := q.GetCalendarEventInvitation(ctx, sqlcgen.GetCalendarEventInvitationParams{
+				WorkspaceID: workspaceID,
+				EventID:     row.ID,
+			})
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
+			if err == nil {
+				if received == nil {
+					received = make(map[string]string)
+				}
+				received[row.ID] = invited.AttendeeAddress
+			}
+		}
+		return nil
 	})
 	if err != nil {
 		return pagination.Page[EventSummary]{}, MapError(err)
 	}
 	items := make([]EventSummary, 0, len(rows))
 	for _, row := range rows {
-		end, zone := CalendarEnd(row.StartsAt, row.UnresolvedStartZone, row.EndsAt, row.UnresolvedEndZone, row.LegacyIcal)
+		end, zone := CalendarEnd(row.StartsAt, row.UnresolvedStartZone, row.EndsAt, row.UnresolvedEndZone, row.Ical)
+		hasGuests := false
+		if containsFoldASCII(row.Ical, "ATTENDEE") {
+			eventSelf := workspaceSelf
+			invitedAddr, isReceived := received[row.ID]
+			if isReceived {
+				eventSelf = mergeSelfAddresses(workspaceSelf, invitedAddr)
+			}
+			hasGuests = HasGuestsWithSelf(row.Ical, eventSelf, isReceived)
+		}
 		items = append(items, EventSummary{
 			ID:            row.ID,
 			CalendarID:    row.CalendarID,
@@ -98,6 +153,7 @@ func (s *Service) ListEvents(ctx context.Context, workspaceID, after string, lim
 			EndZone:       zone,
 			EditableStart: row.EditableStart,
 			Recurring:     row.Recurring,
+			HasGuests:     hasGuests,
 			ETag:          CollectionETag(row.ID, row.Version),
 		})
 	}
@@ -134,7 +190,9 @@ func (s *Service) GetEvent(ctx context.Context, workspaceID, eventID, recurrence
 		if err != nil {
 			return err
 		}
-		out.AttendeeStatuses = AttendeeStatusesForOccurrence(row.Ical, recurrenceID)
+		if err := s.HydrateEventGuestsTx(ctx, q, row, recurrenceID, &out); err != nil {
+			return err
+		}
 		out.CanCounter, out.CounterBlockedReason, err = eventCounterAvailabilityTx(ctx, q, row, recurrenceID)
 		if err != nil {
 			return err
@@ -195,7 +253,11 @@ func (s *Service) CreateEventWithLinkTx(ctx context.Context, q *sqlcgen.Queries,
 			return EventDetail{}, MapError(err)
 		}
 	}
-	return EventDetail{Row: row, LinkedEmail: linked}, nil
+	detail := EventDetail{Row: row, LinkedEmail: linked}
+	if err := s.HydrateEventGuestsTx(ctx, q, row, "", &detail); err != nil {
+		return EventDetail{}, MapError(err)
+	}
+	return detail, nil
 }
 
 // EditEvent edits an event at the selected recurrence scope with ETag matching
@@ -229,7 +291,7 @@ func (s *Service) EditEventWithLink(ctx context.Context, p *authctx.Principal, o
 		if err := CheckETag(ifMatch, CollectionETag(row.ID, row.Version)); err != nil {
 			return err
 		}
-		if err := checkMCPAttendeesAllowed(origin, row.Ical); err != nil {
+		if err := s.checkMCPAttendeesAllowedTx(ctx, q, origin, workspace, row.ID, row.Ical); err != nil {
 			return err
 		}
 		if row.Recurring && scope.Scope == "" {
@@ -273,6 +335,21 @@ func (s *Service) EditEventWithLink(ctx context.Context, p *authctx.Principal, o
 			}
 		}
 		out.Row = result
+		detailRecurrenceID := ""
+		if scope.Scope == "occurrence" {
+			detailRecurrenceID = scope.RecurrenceID
+		}
+		out.SyncState, out.SyncDetail, err = s.outbox.EventSyncStateTx(ctx, q, workspace, result.ID)
+		if err != nil {
+			return err
+		}
+		out.Participation, err = EventParticipationForOccurrenceTx(ctx, q, result, detailRecurrenceID)
+		if err != nil {
+			return err
+		}
+		if err := s.HydrateEventGuestsTx(ctx, q, result, detailRecurrenceID, &out); err != nil {
+			return err
+		}
 		out.CanCounter, out.CounterBlockedReason, err = eventCounterAvailabilityTx(ctx, q, result, scope.RecurrenceID)
 		if err != nil {
 			return err
@@ -316,7 +393,7 @@ func (s *Service) DeleteEventWithAction(ctx context.Context, p *authctx.Principa
 		if err := CheckETag(ifMatch, CollectionETag(row.ID, row.Version)); err != nil {
 			return err
 		}
-		if err := checkMCPAttendeesAllowed(origin, row.Ical); err != nil {
+		if err := s.checkMCPAttendeesAllowedTx(ctx, q, origin, workspace, row.ID, row.Ical); err != nil {
 			return err
 		}
 		_, err = s.changeEventTx(ctx, q, origin, row, scope, nil, nil, followAction)
@@ -327,34 +404,45 @@ func (s *Service) DeleteEventWithAction(ctx context.Context, p *authctx.Principa
 // DuplicateEventTx duplicates an event or whole series into calendarID inside
 // the caller's write transaction.
 func (s *Service) DuplicateEventTx(ctx context.Context, q *sqlcgen.Queries, origin Origin, workspaceID, sourceEventID, ifMatch, calendarID string) (sqlcgen.CalendarEvent, error) {
+	detail, err := s.DuplicateEventDetailTx(ctx, q, origin, workspaceID, sourceEventID, ifMatch, calendarID)
+	return detail.Row, err
+}
+
+// DuplicateEventDetailTx duplicates an event or whole series into calendarID
+// inside the caller's write transaction and returns the hydrated EventDetail.
+func (s *Service) DuplicateEventDetailTx(ctx context.Context, q *sqlcgen.Queries, origin Origin, workspaceID, sourceEventID, ifMatch, calendarID string) (EventDetail, error) {
 	if err := origin.Validate(); err != nil {
-		return sqlcgen.CalendarEvent{}, err
+		return EventDetail{}, err
 	}
 	source, err := q.GetCalendarEvent(ctx, sqlcgen.GetCalendarEventParams{WorkspaceID: workspaceID, ID: sourceEventID})
 	if err != nil {
-		return sqlcgen.CalendarEvent{}, MapError(err)
+		return EventDetail{}, MapError(err)
 	}
 	if err := CheckETag(ifMatch, CollectionETag(source.ID, source.Version)); err != nil {
-		return sqlcgen.CalendarEvent{}, err
+		return EventDetail{}, err
 	}
-	if err := checkMCPAttendeesAllowed(origin, source.Ical); err != nil {
-		return sqlcgen.CalendarEvent{}, err
+	if err := s.checkMCPAttendeesAllowedTx(ctx, q, origin, workspaceID, source.ID, source.Ical); err != nil {
+		return EventDetail{}, err
 	}
 	if !origin.AllowsReadOnlyCalendar() {
 		if err := RequireWritableCalendarTx(ctx, q, workspaceID, calendarID); err != nil {
-			return sqlcgen.CalendarEvent{}, MapError(err)
+			return EventDetail{}, MapError(err)
 		}
 	}
 	entityID, err := id.New(id.PrefixEvent)
 	if err != nil {
-		return sqlcgen.CalendarEvent{}, MapError(err)
+		return EventDetail{}, MapError(err)
 	}
 	payload, err := Duplicate(source.Ical, entityID)
 	if err != nil {
-		return sqlcgen.CalendarEvent{}, FieldsError(err)
+		return EventDetail{}, FieldsError(err)
 	}
 	row, err := s.InsertEventTx(ctx, q, origin, workspaceID, calendarID, entityID, "", payload)
-	return row, MapError(err)
+	if err != nil {
+		return EventDetail{}, MapError(err)
+	}
+	detail, err := s.HydrateEventDetailTx(ctx, q, row, "")
+	return detail, MapError(err)
 }
 
 func validateResponseScope(scope EventScope) (EventScope, error) {
@@ -511,7 +599,9 @@ func (s *Service) RespondToEventWithOptions(ctx context.Context, p *authctx.Prin
 			return err
 		}
 		out.Participation = ParticipationForOccurrence(result.Ical, address, scope.RecurrenceID)
-		out.AttendeeStatuses = AttendeeStatusesForOccurrence(result.Ical, scope.RecurrenceID)
+		if err := s.HydrateEventGuestsTx(ctx, q, result, scope.RecurrenceID, &out); err != nil {
+			return err
+		}
 		out.CanCounter, out.CounterBlockedReason, err = eventCounterAvailabilityTx(ctx, q, result, scope.RecurrenceID)
 		if err != nil {
 			return err
@@ -598,7 +688,9 @@ func (s *Service) CounterEvent(ctx context.Context, p *authctx.Principal, origin
 			return err
 		}
 		out.Participation = ParticipationForOccurrence(result.Ical, invited.AttendeeAddress, proposal.RecurrenceID)
-		out.AttendeeStatuses = AttendeeStatusesForOccurrence(result.Ical, proposal.RecurrenceID)
+		if err := s.HydrateEventGuestsTx(ctx, q, result, proposal.RecurrenceID, &out); err != nil {
+			return err
+		}
 		out.CanCounter, out.CounterBlockedReason, err = eventCounterAvailabilityTx(ctx, q, result, proposal.RecurrenceID)
 		if err != nil {
 			return err
@@ -629,7 +721,7 @@ func (s *Service) insertEventTxInternal(ctx context.Context, q *sqlcgen.Queries,
 			return sqlcgen.CalendarEvent{}, err
 		}
 	}
-	if err := checkMCPAttendeesAllowed(origin, payload.Raw); err != nil {
+	if err := s.checkMCPAttendeesAllowedTx(ctx, q, origin, workspaceID, "", payload.Raw); err != nil {
 		return sqlcgen.CalendarEvent{}, err
 	}
 	messages, payload, err := org.writeTx(ctx, q, calendarID, "", "", "", payload)
@@ -696,7 +788,7 @@ func (s *Service) replaceEventTxInternal(ctx context.Context, q *sqlcgen.Queries
 			return sqlcgen.CalendarEvent{}, err
 		}
 	}
-	if err := checkMCPAttendeesAllowed(origin, current.Ical, payload.Raw); err != nil {
+	if err := s.checkMCPAttendeesAllowedTx(ctx, q, origin, current.WorkspaceID, current.ID, current.Ical, payload.Raw); err != nil {
 		return sqlcgen.CalendarEvent{}, err
 	}
 	if calendarID != current.CalendarID {
@@ -783,7 +875,7 @@ func (s *Service) deleteEventTxWithSession(ctx context.Context, q *sqlcgen.Queri
 			return err
 		}
 	}
-	if err := checkMCPAttendeesAllowed(origin, row.Ical); err != nil {
+	if err := s.checkMCPAttendeesAllowedTx(ctx, q, origin, row.WorkspaceID, row.ID, row.Ical); err != nil {
 		return err
 	}
 	if err := org.deleteTx(ctx, q, row); err != nil {
@@ -858,7 +950,7 @@ func (s *Service) changeEventTx(ctx context.Context, q *sqlcgen.Queries, origin 
 				return row, err
 			}
 		}
-		if err := checkMCPAttendeesAllowed(origin, row.Ical, past.Raw, future.Raw); err != nil {
+		if err := s.checkMCPAttendeesAllowedTx(ctx, q, origin, row.WorkspaceID, row.ID, row.Ical, past.Raw, future.Raw); err != nil {
 			return row, err
 		}
 		newID, err := id.New(id.PrefixEvent)

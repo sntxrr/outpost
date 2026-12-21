@@ -32,8 +32,7 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *;
 SELECT * FROM calendar_events WHERE workspace_id = ? AND id = ?;
 
 -- name: ListCalendarEvents :many
-SELECT id, calendar_id, summary, starts_at, unresolved_start_zone, ends_at, unresolved_end_zone, editable_start, recurring, version,
-    CAST(CASE WHEN ends_at = '' THEN ical ELSE '' END AS TEXT) AS legacy_ical
+SELECT id, calendar_id, summary, starts_at, unresolved_start_zone, ends_at, unresolved_end_zone, editable_start, recurring, version, ical
 FROM calendar_events
 WHERE workspace_id = sqlc.arg(workspace_id) AND (starts_at, id) > (sqlc.arg(after_start), sqlc.arg(after_id))
 ORDER BY starts_at, id LIMIT sqlc.arg(page_size);

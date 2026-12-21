@@ -38,6 +38,15 @@ type OrganizerUpdate struct {
 // The whole calendar object is compared and versioned: a change to one
 // occurrence goes to attendees as an update of the series.
 func Organize(before, after string, organizer *Party, now time.Time) (OrganizerUpdate, error) {
+	return OrganizeWithSelf(before, after, organizer, nil, now)
+}
+
+// OrganizeWithSelf is Organize with an optional set of normalized lowercase
+// Workspace self addresses (Sending Identities and synced Calendar account
+// emails). Any attendee matching the organizer or selfAddrs case-insensitively
+// is excluded from Invite, Update, and Cancel so outgoing emails never target
+// self.
+func OrganizeWithSelf(before, after string, organizer *Party, selfAddrs map[string]bool, now time.Time) (OrganizerUpdate, error) {
 	if before == "" && after == "" {
 		return OrganizerUpdate{}, errors.New("nothing to organize")
 	}
@@ -61,8 +70,8 @@ func Organize(before, after string, organizer *Party, now time.Time) (OrganizerU
 	} else {
 		self = eventOrganizer(old)
 	}
-	had := eventAttendees(old, self)
-	has := eventAttendees(next, self)
+	had := eventAttendeesWithSelf(old, self, selfAddrs)
+	has := eventAttendeesWithSelf(next, self, selfAddrs)
 	update := OrganizerUpdate{
 		Raw:         after,
 		Significant: old == nil || next == nil || significantShape(old) != significantShape(next),
@@ -296,24 +305,31 @@ func eventOrganizer(cal *ical.Calendar) string {
 	return ""
 }
 
-// eventAttendees lists every attendee address in the calendar object once,
-// in order, leaving out self.
-func eventAttendees(cal *ical.Calendar, self string) []string {
+// eventAttendeesWithSelf lists every attendee address in the calendar object
+// once, in order, leaving out self and any address in selfAddrs
+// case-insensitively.
+func eventAttendeesWithSelf(cal *ical.Calendar, self string, selfAddrs map[string]bool) []string {
 	if cal == nil {
 		return nil
 	}
 	seen := map[string]bool{}
-	if self != "" {
-		seen[AttendeeKey(self)] = true
-	}
+	selfKey := selfAddressKey(self)
 	var out []string
 	for _, event := range cal.Events() {
 		for _, prop := range event.Props.Values(ical.PropAttendee) {
 			address, ok := attendeeEmail(prop.Value)
-			if !ok || seen[AttendeeKey(address)] {
+			if !ok {
 				continue
 			}
-			seen[AttendeeKey(address)] = true
+			normSelf := selfAddressKey(address)
+			if (selfKey != "" && normSelf == selfKey) || selfAddrs[normSelf] {
+				continue
+			}
+			key := AttendeeKey(address)
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
 			out = append(out, address)
 		}
 	}
@@ -591,7 +607,7 @@ func BuildOrganizerInviteEvent(in OrganizerInviteInput) (Payload, error) {
 	// precedence over optional (Cc) if the same address appears in both, and
 	// skipping the organizer's own address so they are never asked to RSVP to
 	// their own meeting.
-	organizerKey := AttendeeKey(organizer.Address)
+	organizerSelfKey := selfAddressKey(organizer.Address)
 	ordered := make([]OrganizerInviteAttendee, 0, len(in.Attendees))
 	indexByKey := make(map[string]int, len(in.Attendees))
 	for _, a := range in.Attendees {
@@ -599,10 +615,10 @@ func BuildOrganizerInviteEvent(in OrganizerInviteInput) (Payload, error) {
 		if !ValidAttendee(addr) {
 			return Payload{}, fmt.Errorf("invalid attendee %q", a.Address)
 		}
-		key := AttendeeKey(addr)
-		if key == organizerKey {
+		if selfAddressKey(addr) == organizerSelfKey {
 			continue
 		}
+		key := AttendeeKey(addr)
 		if idx, exists := indexByKey[key]; exists {
 			if ordered[idx].Optional && !a.Optional {
 				ordered[idx].Optional = false
@@ -688,11 +704,7 @@ func attendeeInviteLine(a OrganizerInviteAttendee) string {
 }
 
 // HasGuests reports whether raw names at least one attendee other than its
-// organizer. Unreadable payloads return false.
+// organizer (case-insensitively). Unreadable payloads return false.
 func HasGuests(raw string) bool {
-	cal, err := decodeCalendar(raw)
-	if err != nil {
-		return false
-	}
-	return len(eventAttendees(cal, eventOrganizer(cal))) > 0
+	return HasGuestsWithSelf(raw, nil, false)
 }

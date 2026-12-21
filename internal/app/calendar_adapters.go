@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"strings"
 
 	"github.com/tumbleweedlabs/outpost/internal/authctx"
 	"github.com/tumbleweedlabs/outpost/internal/calendar"
@@ -182,4 +183,32 @@ func (providerFeedFetcher) FetchFeed(ctx context.Context, policy outbound.Policy
 		},
 		Unchanged: feed.Unchanged,
 	}, nil
+}
+
+// calendarSelfAddressAdapter resolves a Workspace's known self email addresses
+// (Workspace Sending Identities and synced Calendar account emails) for
+// Calendar without introducing reverse imports into mail or sync packages.
+type calendarSelfAddressAdapter struct{}
+
+func (calendarSelfAddressAdapter) SelfAddressesTx(ctx context.Context, q *sqlcgen.Queries, workspaceID string) ([]string, error) {
+	identities, err := q.ListMailIdentities(ctx, workspaceID)
+	if err != nil {
+		return nil, err
+	}
+	syncedLabels, err := q.ListSyncedCalendarAccountAddresses(ctx, workspaceID)
+	if err != nil {
+		return nil, err
+	}
+	addrs := make([]string, 0, len(identities)+len(syncedLabels))
+	for _, ident := range identities {
+		if trimmed := strings.TrimSpace(ident.Email); trimmed != "" {
+			addrs = append(addrs, trimmed)
+		}
+	}
+	for _, label := range syncedLabels {
+		if trimmed := strings.TrimSpace(label); trimmed != "" && calendar.ValidAttendee(trimmed) {
+			addrs = append(addrs, trimmed)
+		}
+	}
+	return addrs, nil
 }

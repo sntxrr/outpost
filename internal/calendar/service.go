@@ -39,10 +39,11 @@ type Options struct {
 	Clock             clock.Clock
 	Logger            *slog.Logger
 	AuthorizeMutation httpx.AuthorizeMutationFunc
-	ProviderOutbox    ProviderOutbox
-	InvitationMailer  InvitationMailer
-	FeedFetcher       FeedFetcher
-	ProviderNetwork   outbound.Network
+	ProviderOutbox      ProviderOutbox
+	InvitationMailer    InvitationMailer
+	FeedFetcher         FeedFetcher
+	SelfAddressResolver SelfAddressResolver
+	ProviderNetwork     outbound.Network
 	OnWorkspaceChange func(wsync.Change)
 	OnSyncStatus      func(workspaceID, connectionID, state, detail string)
 	OnSyncActivity    func(items, errs int64)
@@ -60,6 +61,7 @@ type Service struct {
 	outbox            ProviderOutbox
 	mailer            InvitationMailer
 	feedFetcher       FeedFetcher
+	selfResolver      SelfAddressResolver
 	providerNetwork   outbound.Network
 	onWorkspaceChange func(wsync.Change)
 	onSyncStatus      func(workspaceID, connectionID, state, detail string)
@@ -118,6 +120,7 @@ func NewService(opts Options) (*Service, error) {
 		outbox:            opts.ProviderOutbox,
 		mailer:            opts.InvitationMailer,
 		feedFetcher:       opts.FeedFetcher,
+		selfResolver:      opts.SelfAddressResolver,
 		providerNetwork:   opts.ProviderNetwork,
 		onWorkspaceChange: opts.OnWorkspaceChange,
 		onSyncStatus:      opts.OnSyncStatus,

@@ -65,6 +65,15 @@ func registerConflictResolutions(api huma.API, deps Dependencies) {
 		if err != nil {
 			return nil, calendarError(ctx, deps, err)
 		}
+		if deps.Calendar != nil {
+			if calSvc := deps.Calendar(); calSvc != nil {
+				detail, err := calSvc.HydrateEventDetailTx(ctx, q, created, "")
+				if err != nil {
+					return nil, calendarError(ctx, deps, err)
+				}
+				return calendarEventResponseOutput(detail), nil
+			}
+		}
 		return eventJSON(created), nil
 	})
 

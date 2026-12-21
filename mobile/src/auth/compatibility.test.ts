@@ -433,6 +433,18 @@ describe('named capability gating (ADR-0037)', () => {
     expect(withoutCap.has(MOBILE_CAPABILITIES.CALENDAR_RESPONSE_IDEMPOTENCY)).toBe(false);
   });
 
+  it('registers calendar_guest_status mapped to Outpost 1.0.4', () => {
+    expect(MOBILE_CAPABILITIES.CALENDAR_GUEST_STATUS).toBe('calendar_guest_status');
+    expect(CAPABILITY_MIN_SERVER_VERSION[MOBILE_CAPABILITIES.CALENDAR_GUEST_STATUS]).toBe(
+      '1.0.4',
+    );
+    expect(formatCapabilityGateMessage(MOBILE_CAPABILITIES.CALENDAR_GUEST_STATUS)).toBe(
+      'Needs Outpost server 1.0.4 or later',
+    );
+    const gate = createCapabilityGate([MOBILE_CAPABILITIES.CALENDAR_GUEST_STATUS]);
+    expect(gate.has(MOBILE_CAPABILITIES.CALENDAR_GUEST_STATUS)).toBe(true);
+  });
+
   it('registers Wave 3 drive_folder_summary, external_lookups_preference, notes_batch_content, and task_waiting_on_email mapped to Outpost 1.0.4', () => {
     const wave3Capabilities = [
       MOBILE_CAPABILITIES.DRIVE_FOLDER_SUMMARY,
