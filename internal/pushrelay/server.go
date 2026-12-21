@@ -587,11 +587,23 @@ func (s *Server) handleSend(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, wire.ErrCodeBadRequest, "app_id is not allowed")
 			return
 		}
-		s.logger.Warn("upstream push dispatch failed",
-			"relay_instance_id", inst.RelayInstanceID,
-			"platform", req.Platform,
-			"op", req.Op,
-		)
+		var upErr *UpstreamError
+		if errors.As(sendErr, &upErr) {
+			s.logger.Warn("upstream push dispatch failed",
+				"relay_instance_id", inst.RelayInstanceID,
+				"platform", req.Platform,
+				"op", req.Op,
+				"upstream_service", upErr.Service,
+				"upstream_status", upErr.StatusCode,
+				"upstream_reason", upErr.Reason,
+			)
+		} else {
+			s.logger.Warn("upstream push dispatch failed",
+				"relay_instance_id", inst.RelayInstanceID,
+				"platform", req.Platform,
+				"op", req.Op,
+			)
+		}
 		writeError(w, http.StatusBadGateway, wire.ErrCodeUpstreamError, "upstream push delivery failed")
 		return
 	}

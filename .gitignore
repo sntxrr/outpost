@@ -1,6 +1,8 @@
 # Binaries & build artifacts
 /outpost
 /outpost-fakemail
+/outpost-push-relay
+/outpost-fakepush
 /bin/
 *.exe
 *.test

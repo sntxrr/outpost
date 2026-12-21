@@ -47,6 +47,8 @@ build-binary:
 	npm --prefix web run build
 	CGO_ENABLED=0 go build -tags webui -o outpost ./cmd/outpost
 	CGO_ENABLED=0 go build -o outpost-fakemail ./cmd/outpost-fakemail
+	CGO_ENABLED=0 go build -o outpost-push-relay ./cmd/outpost-push-relay
+	CGO_ENABLED=0 go build -o outpost-fakepush ./cmd/outpost-fakepush
 
 # Builds the three standalone static binaries, the notices bundle and SHA256SUMS.
 # Example: make build-release TAG=v1.0.0-rc.1 [OUT=bin/release/v1.0.0-rc.1] [TARGETS=linux/amd64]

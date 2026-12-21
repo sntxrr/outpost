@@ -8,7 +8,7 @@ import type { OutpostAuthStore, SignedInProtocolStatus } from './store';
  * Shown on the `server_too_old` block screen so a User knows which Outpost version
  * to ask their Admin for (ADR-0037). Never used for feature gating.
  */
-export const DEFAULT_MIN_REQUIRED_SERVER_VERSION = '1.1.0';
+export const DEFAULT_MIN_REQUIRED_SERVER_VERSION = '1.0.4';
 
 export interface AppProtocolPolicy {
   /** Whole-number mobile protocol revision built into this mobile app. */

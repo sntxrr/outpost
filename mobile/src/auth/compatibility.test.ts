@@ -13,6 +13,7 @@ import {
 } from './capabilities';
 import {
   DEFAULT_APP_PROTOCOL_POLICY,
+  DEFAULT_MIN_REQUIRED_SERVER_VERSION,
   applyProtocolCompatibilityToStore,
   evaluateProtocolCompatibility,
   resolveCompatibilityNotice,
@@ -158,19 +159,20 @@ describe('protocol-revision compatibility (ADR-0037)', () => {
     },
   );
 
-  it('uses DEFAULT_APP_PROTOCOL_POLICY when no custom policy is supplied', () => {
+  it('uses DEFAULT_APP_PROTOCOL_POLICY with 1.0.4 floor when no custom policy is supplied', () => {
+    expect(DEFAULT_MIN_REQUIRED_SERVER_VERSION).toBe('1.0.4');
+    expect(DEFAULT_APP_PROTOCOL_POLICY.minRequiredServerVersion).toBe('1.0.4');
+
     const result = evaluateProtocolCompatibility({
       mobileProtocolRevision: DEFAULT_APP_PROTOCOL_POLICY.protocolRevision,
       minMobileProtocolRevision: DEFAULT_APP_PROTOCOL_POLICY.protocolRevision,
       warnMobileProtocolRevision: DEFAULT_APP_PROTOCOL_POLICY.protocolRevision,
-      serverVersion: '1.1.0',
+      serverVersion: '1.0.4',
     });
 
     expect(result.status).toBe('compatible');
     expect(result.blocked).toBe(false);
-    expect(result.minRequiredServerVersion).toBe(
-      DEFAULT_APP_PROTOCOL_POLICY.minRequiredServerVersion,
-    );
+    expect(result.minRequiredServerVersion).toBe('1.0.4');
   });
 
   it('shows Admin "Instance needs updating soon" notice only after sign-in when is_admin is true', () => {
@@ -410,19 +412,19 @@ describe('named capability gating (ADR-0037)', () => {
     expect(gate.has(MOBILE_CAPABILITIES.ADDRESS_BOOK_COLORS)).toBe(false);
   });
 
-  it('registers Wave 2 calendar_response_idempotency mapped to Outpost 1.1.0', () => {
+  it('registers Wave 2 calendar_response_idempotency mapped to Outpost 1.0.4', () => {
     expect(MOBILE_CAPABILITIES.CALENDAR_RESPONSE_IDEMPOTENCY).toBe(
       'calendar_response_idempotency',
     );
     expect(
       CAPABILITY_MIN_SERVER_VERSION[MOBILE_CAPABILITIES.CALENDAR_RESPONSE_IDEMPOTENCY],
-    ).toBe('1.1.0');
+    ).toBe('1.0.4');
     expect(
       getCapabilityMinServerVersion(MOBILE_CAPABILITIES.CALENDAR_RESPONSE_IDEMPOTENCY),
-    ).toBe('1.1.0');
+    ).toBe('1.0.4');
     expect(
       formatCapabilityGateMessage(MOBILE_CAPABILITIES.CALENDAR_RESPONSE_IDEMPOTENCY),
-    ).toBe('Needs Outpost server 1.1.0 or later');
+    ).toBe('Needs Outpost server 1.0.4 or later');
 
     const withCap = createCapabilityGate([MOBILE_CAPABILITIES.CALENDAR_RESPONSE_IDEMPOTENCY]);
     expect(withCap.has(MOBILE_CAPABILITIES.CALENDAR_RESPONSE_IDEMPOTENCY)).toBe(true);
@@ -431,7 +433,7 @@ describe('named capability gating (ADR-0037)', () => {
     expect(withoutCap.has(MOBILE_CAPABILITIES.CALENDAR_RESPONSE_IDEMPOTENCY)).toBe(false);
   });
 
-  it('registers Wave 3 drive_folder_summary, external_lookups_preference, notes_batch_content, and task_waiting_on_email mapped to Outpost 1.1.0', () => {
+  it('registers Wave 3 drive_folder_summary, external_lookups_preference, notes_batch_content, and task_waiting_on_email mapped to Outpost 1.0.4', () => {
     const wave3Capabilities = [
       MOBILE_CAPABILITIES.DRIVE_FOLDER_SUMMARY,
       MOBILE_CAPABILITIES.EXTERNAL_LOOKUPS_PREFERENCE,
@@ -446,8 +448,8 @@ describe('named capability gating (ADR-0037)', () => {
     ]);
 
     for (const cap of wave3Capabilities) {
-      expect(CAPABILITY_MIN_SERVER_VERSION[cap]).toBe('1.1.0');
-      expect(formatCapabilityGateMessage(cap)).toBe('Needs Outpost server 1.1.0 or later');
+      expect(CAPABILITY_MIN_SERVER_VERSION[cap]).toBe('1.0.4');
+      expect(formatCapabilityGateMessage(cap)).toBe('Needs Outpost server 1.0.4 or later');
     }
 
     const gate = createCapabilityGate([
@@ -459,5 +461,23 @@ describe('named capability gating (ADR-0037)', () => {
     expect(gate.has(MOBILE_CAPABILITIES.NOTES_BATCH_CONTENT)).toBe(true);
     expect(gate.has(MOBILE_CAPABILITIES.TASK_WAITING_ON_EMAIL)).toBe(true);
     expect(gate.has(MOBILE_CAPABILITIES.DRIVE_FOLDER_SUMMARY)).toBe(false);
+  });
+
+  it('registers Wave 4 mobile_push and aligns all Waves 0-4 CAPABILITY_MIN_SERVER_VERSION entries to 1.0.4', () => {
+    expect(MOBILE_CAPABILITIES.MOBILE_PUSH).toBe('mobile_push');
+    expect(CAPABILITY_MIN_SERVER_VERSION[MOBILE_CAPABILITIES.MOBILE_PUSH]).toBe('1.0.4');
+    expect(formatCapabilityGateMessage(MOBILE_CAPABILITIES.MOBILE_PUSH)).toBe(
+      'Needs Outpost server 1.0.4 or later',
+    );
+
+    for (const cap of Object.values(MOBILE_CAPABILITIES)) {
+      expect(CAPABILITY_MIN_SERVER_VERSION[cap]).toBe('1.0.4');
+    }
+
+    const withPush = createCapabilityGate([MOBILE_CAPABILITIES.MOBILE_PUSH]);
+    expect(withPush.has(MOBILE_CAPABILITIES.MOBILE_PUSH)).toBe(true);
+
+    const withoutPush = createCapabilityGate([MOBILE_CAPABILITIES.MOBILE_OAUTH]);
+    expect(withoutPush.has(MOBILE_CAPABILITIES.MOBILE_PUSH)).toBe(false);
   });
 });
