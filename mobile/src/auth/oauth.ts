@@ -1,8 +1,9 @@
+import { breakpoints } from '@outpost/design-tokens';
 import Constants from 'expo-constants';
 import * as Crypto from 'expo-crypto';
 import * as Device from 'expo-device';
 import * as WebBrowser from 'expo-web-browser';
-import { Platform } from 'react-native';
+import { Dimensions, Platform } from 'react-native';
 
 import identityManifest from '../../identity.manifest.json';
 import { DEFAULT_MOBILE_PROTOCOL_REVISION } from '../../modules/outpost-auth-store/src/types';
@@ -254,6 +255,38 @@ export function getOAuthIdentityConfig(
   };
 }
 
+const GENERIC_ANDROID_DEVICE_NAME_RE =
+  /^(?:sdk_(?:g?phone|tablet|google_phone|atv)|gphone|aosp_|generic_|emu\d|emulator|ranchu|goldfish|vbox\d|android\s+sdk\s+built\s+for)/i;
+
+/**
+ * Returns `true` when `name` is an Android emulator or generic AOSP board
+ * codename (such as `sdk_gphone64_arm64`) that should not be shown to users
+ * in OAuth consent or Signed-in devices.
+ */
+export function isGenericAndroidDeviceName(name: string | null | undefined): boolean {
+  const cleaned = sanitizeDeviceName(name);
+  if (!cleaned) {
+    return false;
+  }
+  return GENERIC_ANDROID_DEVICE_NAME_RE.test(cleaned);
+}
+
+/**
+ * Returns `true` when the current device is a tablet (using `expo-device`'s
+ * `DeviceType` when available, falling back to window short side >= 600pt).
+ */
+export function isTabletDevice(): boolean {
+  if (Device.deviceType === Device.DeviceType.TABLET) {
+    return true;
+  }
+  if (Device.deviceType === Device.DeviceType.PHONE) {
+    return false;
+  }
+  const win = Dimensions.get('window');
+  const shortSide = Math.min(win.width, win.height);
+  return Number.isFinite(shortSide) && shortSide >= breakpoints.phoneShortSideMax;
+}
+
 /**
  * Collects sanitized device name, platform, and app version for OAuth authorize,
  * token exchange, refresh, and Mobile Pairing exchange requests.
@@ -265,16 +298,39 @@ export function getDefaultDeviceMetadata(
     overrides.devicePlatform ??
     (Platform.OS === 'ios' || Platform.OS === 'android' ? Platform.OS : 'mobile');
   const devicePlatform = sanitizeDevicePlatform(rawPlatform);
+  const tablet = isTabletDevice();
 
   const fallbackName =
     devicePlatform === 'ios'
-      ? 'iPhone'
+      ? tablet
+        ? 'iPad'
+        : 'iPhone'
       : devicePlatform === 'android'
-        ? 'Android device'
+        ? tablet
+          ? 'Android Tablet'
+          : 'Android Phone'
         : 'Outpost Mobile';
-  const rawName =
-    overrides.deviceName ?? Device.deviceName ?? Device.modelName ?? fallbackName;
-  const deviceName = sanitizeDeviceName(rawName) || fallbackName;
+
+  let deviceName = '';
+  if (overrides.deviceName !== undefined) {
+    deviceName = sanitizeDeviceName(overrides.deviceName);
+  } else {
+    const candidates = [Device.deviceName, Device.modelName];
+    for (const candidate of candidates) {
+      const cleaned = sanitizeDeviceName(candidate);
+      if (!cleaned) {
+        continue;
+      }
+      if (devicePlatform === 'android' && isGenericAndroidDeviceName(cleaned)) {
+        continue;
+      }
+      deviceName = cleaned;
+      break;
+    }
+  }
+  if (!deviceName) {
+    deviceName = fallbackName;
+  }
 
   const rawVersion = overrides.appVersion ?? Constants.expoConfig?.version ?? '0.1.0';
   const appVersion = sanitizeAppVersion(rawVersion);

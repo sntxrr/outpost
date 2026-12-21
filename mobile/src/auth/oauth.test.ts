@@ -1,10 +1,15 @@
 import { createHash } from 'node:crypto';
 
+import * as Device from 'expo-device';
+import { Dimensions, Platform } from 'react-native';
+
 import { createMemoryAuthStoreBridge } from '../../modules/outpost-auth-store/src/memory-bridge';
 import {
   buildOAuthAuthorizeUrl,
   createPkceChallenge,
+  getDefaultDeviceMetadata,
   getOAuthIdentityConfig,
+  isGenericAndroidDeviceName,
   sanitizeDeviceName,
   signInWithBrowserOAuth,
 } from './oauth';
@@ -73,6 +78,69 @@ describe('OAuth identity, PKCE, and device metadata', () => {
     expect(parsed.searchParams.get('device_name')).toBe('Pixel 9 Pro');
     expect(parsed.searchParams.get('device_platform')).toBe('android');
     expect(parsed.searchParams.get('app_version')).toBe('0.1.0');
+  });
+
+  it('replaces generic Android emulator names like sdk_gphone64_arm64 with readable model or form-factor names', () => {
+    expect(isGenericAndroidDeviceName('sdk_gphone64_arm64')).toBe(true);
+    expect(isGenericAndroidDeviceName('sdk_tablet_x86_64')).toBe(true);
+    expect(isGenericAndroidDeviceName('gphone64_arm64')).toBe(true);
+    expect(isGenericAndroidDeviceName('Pixel Tablet')).toBe(false);
+    expect(isGenericAndroidDeviceName('Pixel 9 Pro')).toBe(false);
+
+    const originalOS = Platform.OS;
+    const mutableDevice = Device as {
+      deviceName: string | null;
+      modelName: string | null;
+      deviceType: Device.DeviceType | null;
+    };
+    const origDeviceName = mutableDevice.deviceName;
+    const origModelName = mutableDevice.modelName;
+    const origDeviceType = mutableDevice.deviceType;
+    const dimSpy = jest.spyOn(Dimensions, 'get');
+
+    try {
+      Object.defineProperty(Platform, 'OS', { configurable: true, value: 'android' });
+
+      // Raw emulator codename in both deviceName and modelName on tablet -> "Android Tablet".
+      mutableDevice.deviceName = 'sdk_gphone64_arm64';
+      mutableDevice.modelName = 'sdk_gphone64_arm64';
+      mutableDevice.deviceType = Device.DeviceType.TABLET;
+      expect(getDefaultDeviceMetadata().deviceName).toBe('Android Tablet');
+
+      // Unknown deviceType falls back to window short side >= 600pt for tablet detection.
+      mutableDevice.deviceType = null;
+      dimSpy.mockReturnValue({ width: 1280, height: 800, scale: 2, fontScale: 1 });
+      expect(getDefaultDeviceMetadata().deviceName).toBe('Android Tablet');
+
+      // Phone emulator -> "Android Phone".
+      mutableDevice.deviceType = Device.DeviceType.PHONE;
+      expect(getDefaultDeviceMetadata().deviceName).toBe('Android Phone');
+
+      // Readable modelName wins when deviceName is a raw emulator codename.
+      mutableDevice.deviceName = 'sdk_gphone64_arm64';
+      mutableDevice.modelName = 'Pixel Tablet';
+      mutableDevice.deviceType = Device.DeviceType.TABLET;
+      expect(getDefaultDeviceMetadata().deviceName).toBe('Pixel Tablet');
+
+      // Real user-facing Android deviceName passes through untouched.
+      mutableDevice.deviceName = "Maya's Pixel 9";
+      mutableDevice.modelName = 'Pixel 9';
+      mutableDevice.deviceType = Device.DeviceType.PHONE;
+      expect(getDefaultDeviceMetadata().deviceName).toBe("Maya's Pixel 9");
+
+      // iOS tablet fallback uses "iPad".
+      Object.defineProperty(Platform, 'OS', { configurable: true, value: 'ios' });
+      mutableDevice.deviceName = null;
+      mutableDevice.modelName = null;
+      mutableDevice.deviceType = Device.DeviceType.TABLET;
+      expect(getDefaultDeviceMetadata().deviceName).toBe('iPad');
+    } finally {
+      Object.defineProperty(Platform, 'OS', { configurable: true, value: originalOS });
+      mutableDevice.deviceName = origDeviceName;
+      mutableDevice.modelName = origModelName;
+      mutableDevice.deviceType = origDeviceType;
+      dimSpy.mockRestore();
+    }
   });
 });
 

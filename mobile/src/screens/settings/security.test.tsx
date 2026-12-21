@@ -12,6 +12,7 @@ import {
   buildWebSecuritySettingsUrl,
   formatDeviceName,
   isCurrentDevice,
+  isTabletDeviceName,
   sortDevicesWithCurrentFirst,
   type SignedInDevice,
 } from './security-service';
@@ -65,6 +66,61 @@ describe('Settings -> SecurityScreen & security-service', () => {
       'https://outpost.example.com/settings/security',
     );
     expect(buildWebSecuritySettingsUrl('http://insecure.example.com')).toBeNull();
+
+    expect(isTabletDeviceName('Android Tablet')).toBe(true);
+    expect(isTabletDeviceName('Pixel Tablet')).toBe(true);
+    expect(isTabletDeviceName('iPad Air')).toBe(true);
+    expect(isTabletDeviceName('Galaxy Tab S9')).toBe(true);
+    expect(isTabletDeviceName('Android Phone')).toBe(false);
+    expect(isTabletDeviceName('iPhone 16 Pro')).toBe(false);
+  });
+
+  it('renders a tablet icon for tablet devices and a phone icon for phones in Signed-in devices', async () => {
+    const devices: SignedInDevice[] = [
+      makeDevice({
+        id: 'oaf_tablet_1',
+        kind: 'mobile',
+        name: 'Android Tablet',
+        platform: 'android',
+      }),
+      makeDevice({
+        id: 'oaf_phone_1',
+        kind: 'mobile',
+        name: 'Pixel 9',
+        platform: 'android',
+      }),
+      makeDevice({
+        id: 'ses_web_1',
+        kind: 'browser',
+        name: 'Chrome',
+        platform: '',
+      }),
+    ];
+    const mockApiClient = {
+      GET: jest.fn(async (path: string) => {
+        if (path === '/api/v1/me/devices') {
+          return {
+            data: { items: devices, has_more: false, next_cursor: null },
+            response: new Response(null, { status: 200 }),
+          };
+        }
+        return { response: new Response(null, { status: 404 }) };
+      }),
+    } as unknown as OutpostApiClient;
+
+    await render(
+      <SafeAreaProvider initialMetrics={initialMetrics}>
+        <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+          <SecurityScreen apiClient={mockApiClient} openWebBrowser={async () => undefined} />
+        </ThemeProvider>
+      </SafeAreaProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('security-device-icon-tablet-oaf_tablet_1')).toBeTruthy();
+      expect(screen.getByTestId('security-device-icon-phone-oaf_phone_1')).toBeTruthy();
+      expect(screen.getByTestId('security-device-icon-browser-ses_web_1')).toBeTruthy();
+    });
   });
 
   it('lists unified devices marking this device via family_id, signs out another device, hands off Step-up to browser, and signs out locally', async () => {

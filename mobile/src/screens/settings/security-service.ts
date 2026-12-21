@@ -14,6 +14,20 @@ export {
   type SignedInDevicesPage,
 } from '@outpost/api-client';
 
+const TABLET_DEVICE_NAME_RE = /\b(?:ipad|tablet|tab(?:\s+[a-z0-9]+)?)\b/i;
+
+/**
+ * Returns `true` when a signed-in mobile device's label identifies a tablet
+ * (e.g. `iPad`, `Android Tablet`, `Pixel Tablet`, `Galaxy Tab S9`).
+ */
+export function isTabletDeviceName(name: string | null | undefined): boolean {
+  const trimmed = name?.trim();
+  if (!trimmed) {
+    return false;
+  }
+  return TABLET_DEVICE_NAME_RE.test(trimmed);
+}
+
 /**
  * Builds the canonical HTTPS URL for the Instance's web Security settings page
  * where Step-up Re-authentication actions (password, TOTP, OIDC, App Passwords,
