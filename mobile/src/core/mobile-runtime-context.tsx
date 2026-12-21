@@ -6,6 +6,11 @@ import type {
   PreFirstPaintAppearanceStore,
 } from '../auth';
 import type {
+  LocalRemindersControllerHandle,
+  NotificationTapRouter,
+  PushManager,
+} from '../notifications';
+import type {
   PendingChangesEngine,
   PendingChangesRegistry,
   WaitingMailReminderController,
@@ -48,6 +53,9 @@ export interface MobileRuntimeContextValue {
   readonly queueEngine: PendingChangesEngine | null;
   readonly queueRegistry: PendingChangesRegistry | null;
   readonly waitingMailReminder?: WaitingMailReminderController | null;
+  readonly pushManager?: PushManager | null;
+  readonly tapRouter?: NotificationTapRouter | null;
+  readonly localReminders?: LocalRemindersControllerHandle | null;
   readonly appearanceCache: PreFirstPaintAppearanceStore | null;
   readonly userProfile: MobileUserProfile | null;
   readonly refreshUserProfile: () => Promise<boolean>;
