@@ -45,6 +45,7 @@ function createClientWithCapabilities(userID: string, shareLinksEnabled: boolean
       drive_write: true,
       external_lookups: true,
       mail: false,
+      mobile_push: false,
       previews: false,
       share_links: shareLinksEnabled,
       soft_quota: false,

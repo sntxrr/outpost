@@ -16,12 +16,16 @@ import React, {
   useState,
   useSyncExternalStore,
 } from 'react';
-import { AppState, Platform, type AppStateStatus } from 'react-native';
+import { Appearance, AppState, Platform, type AppStateStatus } from 'react-native';
 
 import {
   syncAppIconForTheme,
   useIsAppIconSyncDeferred,
 } from '../../modules/outpost-app-icon/src';
+import {
+  createNativeOutpostPushBridge,
+  type OutpostPushBridge,
+} from '../../modules/outpost-push/src';
 import {
   AuthStoreProvider,
   DEFAULT_APP_PROTOCOL_POLICY,
@@ -53,11 +57,30 @@ import {
   type UserPhotoCacheStore,
   type WipeInProgressMarkerStore,
 } from '../auth';
+import { getShellRouteDefinition, type AppId } from '../navigation/apps';
 import { resetComposerBus } from '../navigation/composer-bus';
 import {
   clearPendingOpenInAppTargets,
   closeAllOverlayDetails,
 } from '../navigation/link-router';
+import {
+  ForegroundPushBannerHost,
+  OsBadgeSyncBridge,
+  createDurablePushManagerPersistence,
+  createExpoLocalNotificationTapSource,
+  createNotificationTapRouter,
+  createPushManager,
+  getRegisteredLocalRemindersFactory,
+  subscribeLocalRemindersFactory,
+  type LocalNotificationTapSource,
+  type LocalRemindersControllerHandle,
+  type LocalRemindersFactory,
+  type NavigateToAppOptions,
+  type NotificationTapRouter,
+  type NotificationTapToast,
+  type PushManager,
+} from '../notifications';
+import { ME_CAPABILITIES_QUERY_KEY, type MeCapabilities } from '../settings/me-capabilities';
 import { clearAuthorizedImageCache } from './AuthorizedImage';
 import { createOfflineIndicatorRenderer } from '../navigation/offline-indicator';
 import { resetSettingsSectionRequest } from '../navigation/settings-section-bus';
@@ -366,6 +389,23 @@ export interface LiveMobileRuntimeConfig {
   readonly backgroundTaskAdapter?: BackgroundMailSendTaskAdapter;
   /** Injectable `expo-notifications` adapter for contextual ~2h waiting-mail reminders. */
   readonly notificationsAdapter?: WaitingReminderNotificationsAdapter;
+  /** Injectable `outpost-push` native bridge for push lifecycle, badge sync, taps, and wipe (#1182). */
+  readonly pushBridge?: OutpostPushBridge;
+  /** Injectable local-notification tap source (defaults to lazy `expo-notifications` listener). */
+  readonly localNotificationTapSource?: LocalNotificationTapSource | null;
+  /** Injectable Wave 4 local-reminders factory override (defaults to `registerLocalRemindersFactory`). */
+  readonly localRemindersFactory?: LocalRemindersFactory | null;
+  /** Enable automatic push registration, foreground check-in, and native sweeps (default `true`). */
+  readonly enablePushManager?: boolean;
+  /** Enable syncing `useShellBadgeCounts` to native `setBadgeCount` (default `true`). */
+  readonly enableBadgeSync?: boolean;
+  /** Optional custom App navigation handler for notification taps (defaults to Expo Router). */
+  readonly navigateToApp?: (
+    appId: AppId,
+    options?: NavigateToAppOptions,
+  ) => void | Promise<void>;
+  /** Optional custom toast handler when a tapped notification target is unavailable. */
+  readonly onNotificationTapToast?: (toast: NotificationTapToast) => void;
   /** Initial retry delay (ms) when `/api/v1/me` fails after sign-in (default 2000ms). */
   readonly profileRetryInitialDelayMs?: number;
   /** Optional callback invoked when boot wipe recovery + pre-first-paint hydration complete. */
@@ -413,6 +453,21 @@ interface ThemeBridgeHandle {
   reset(): void;
 }
 
+function NativeAppearanceSyncBridge() {
+  const { mode } = useTheme();
+  useEffect(() => {
+    if (typeof Appearance?.setColorScheme !== 'function') {
+      return;
+    }
+    try {
+      Appearance.setColorScheme(mode === 'system' ? 'auto' : mode);
+    } catch {
+      // Ignore in test/web environments where native Appearance overrides are unavailable.
+    }
+  }, [mode]);
+  return null;
+}
+
 function ThemeControllerBridge({
   bridgeRef,
   ready,
@@ -422,12 +477,21 @@ function ThemeControllerBridge({
   readonly ready: boolean;
   readonly isForeground: boolean;
 }) {
-  const { paletteId, mode, setPaletteId, setMode, setSurface, setSyncWithAccount } = useTheme();
+  const { paletteId, setPaletteId, setMode, setSurface, setSyncWithAccount } = useTheme();
   const isAppIconSyncDeferred = useIsAppIconSyncDeferred();
+  // Track the baseline palette from boot hydration, remote preference sync,
+  // sign-out reset, or the last explicit icon sync. Only an explicit local
+  // palette pick triggers iOS setAlternateIconName (always using the adaptive
+  // `'system'` icon set so Light/Dark mode toggles, remote syncs, and sign-out
+  // never trigger iOS's modal "You have changed the icon" alert).
+  const baselinePaletteRef = useRef<PaletteId>(paletteId);
+  const initializedRef = useRef(false);
+
   useEffect(() => {
     bridgeRef.current = {
       apply(patch) {
         if (patch.paletteId !== undefined) {
+          baselinePaletteRef.current = patch.paletteId;
           setPaletteId(patch.paletteId);
         }
         if (patch.mode !== undefined) {
@@ -441,6 +505,7 @@ function ThemeControllerBridge({
         }
       },
       reset() {
+        baselinePaletteRef.current = 'graphite';
         setPaletteId('graphite');
         setMode('system');
         setSurface('flat');
@@ -453,11 +518,24 @@ function ThemeControllerBridge({
   }, [bridgeRef, setMode, setPaletteId, setSurface, setSyncWithAccount]);
 
   useEffect(() => {
-    if (!ready || !isForeground || isAppIconSyncDeferred) {
+    if (!ready) {
+      baselinePaletteRef.current = paletteId;
       return;
     }
-    void syncAppIconForTheme(paletteId, mode);
-  }, [ready, isForeground, isAppIconSyncDeferred, paletteId, mode]);
+    if (!initializedRef.current) {
+      initializedRef.current = true;
+      baselinePaletteRef.current = paletteId;
+      return;
+    }
+    if (!isForeground || isAppIconSyncDeferred) {
+      return;
+    }
+    if (paletteId === baselinePaletteRef.current) {
+      return;
+    }
+    baselinePaletteRef.current = paletteId;
+    void syncAppIconForTheme(paletteId, 'system');
+  }, [ready, isForeground, isAppIconSyncDeferred, paletteId]);
 
   return null;
 }
@@ -503,6 +581,18 @@ function resolveDefaultMobileFetch(): typeof fetch {
     }
   }
   return globalThis.fetch;
+}
+
+function defaultNavigateToApp(appId: AppId): void {
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const { router } = require('expo-router') as {
+      router?: { navigate?: (href: string) => void };
+    };
+    router?.navigate?.(getShellRouteDefinition(appId).href);
+  } catch {
+    // Ignore when rendered outside an Expo Router navigation tree (e.g. isolated tests).
+  }
 }
 
 function parseBearerTokenFromHeader(headerValue: string | null): string | null {
@@ -836,11 +926,36 @@ export function RootProviders({
   const [liveQueueEngine, setLiveQueueEngine] = useState<PendingChangesEngine | null>(null);
   const [liveWaitingMailReminder, setLiveWaitingMailReminder] =
     useState<WaitingMailReminderController | null>(null);
+  const [livePushManager, setLivePushManager] = useState<PushManager | null>(null);
+  const [liveTapRouter, setLiveTapRouter] = useState<NotificationTapRouter | null>(null);
+  const [liveLocalReminders, setLiveLocalReminders] =
+    useState<LocalRemindersControllerHandle | null>(null);
+  const [liveTapToast, setLiveTapToast] = useState<NotificationTapToast | null>(null);
   const [liveAppearanceCache, setLiveAppearanceCache] =
     useState<PreFirstPaintAppearanceStore | null>(null);
   const [liveUserProfile, setLiveUserProfile] = useState<MobileUserProfile | null>(null);
 
+  const pushBridge = useMemo<OutpostPushBridge>(
+    () => liveRuntime?.pushBridge ?? createNativeOutpostPushBridge(),
+    [liveRuntime?.pushBridge],
+  );
+  const pushBridgeRef = useRef<OutpostPushBridge>(pushBridge);
+  useEffect(() => {
+    pushBridgeRef.current = pushBridge;
+  }, [pushBridge]);
+
+  const liveReadyRef = useRef(liveReady);
+  useEffect(() => {
+    liveReadyRef.current = liveReady;
+  }, [liveReady]);
+
   const liveAuthStoreRef = useRef<OutpostAuthStore | null>(null);
+  const liveSignOutControllerRef = useRef<AuthSignOutController | null>(null);
+  const liveMarkerStoreRef = useRef<WipeInProgressMarkerStore | null>(null);
+  const liveCapabilitiesRef = useRef<MeCapabilities | null>(null);
+  const livePushManagerRef = useRef<PushManager | null>(null);
+  const liveTapRouterRef = useRef<NotificationTapRouter | null>(null);
+  const liveLocalRemindersRef = useRef<LocalRemindersControllerHandle | null>(null);
   const liveStorageRef = useRef<MobileStorage | null>(null);
   const liveAutomaticFileCacheRef = useRef<AutomaticFileCache | null>(null);
   const liveNotesHydratorRef = useRef<OfflineNotesHydrator | null>(null);
@@ -1028,6 +1143,7 @@ export function RootProviders({
           roots,
           textFileStore,
         );
+        liveMarkerStoreRef.current = markerStore;
         const appearanceStore = createPreFirstPaintAppearanceStore(roots, textFileStore);
         const sessionMetaStore = createSessionMetadataStore(roots, textFileStore);
         const userPhotoCacheStore = createUserPhotoCacheStore(roots, textFileStore);
@@ -1080,6 +1196,7 @@ export function RootProviders({
           markerStore,
           storeTriggersWipe: true,
         });
+        liveSignOutControllerRef.current = signOutController;
 
         unregisterWipe = registerDeviceWipeParticipants({
           wipeCoordinator: terminalWipe,
@@ -1098,6 +1215,10 @@ export function RootProviders({
           },
           getQueryClient: () => queryClient,
           stopEngines: async () => {
+            const localRemindersBeforeTeardown = liveLocalRemindersRef.current;
+            if (localRemindersBeforeTeardown) {
+              await localRemindersBeforeTeardown.cancelAllLocalReminders().catch(() => undefined);
+            }
             // M2: Always await BOTH active and already-in-flight session teardowns
             // so queue.stop() and storage.close() complete strictly before file deletion.
             const teardown = liveSessionTeardownRef.current;
@@ -1126,6 +1247,23 @@ export function RootProviders({
               await driveTransfers.cancelAll().catch(() => undefined);
               await driveTransfers.dispose().catch(() => undefined);
             }
+
+            const localReminders = liveLocalRemindersRef.current;
+            liveLocalRemindersRef.current = null;
+            setLiveLocalReminders(null);
+            if (localReminders) {
+              if (localReminders !== localRemindersBeforeTeardown) {
+                await localReminders.cancelAllLocalReminders().catch(() => undefined);
+              }
+              localReminders.dispose();
+            }
+
+            const pushMgr = livePushManagerRef.current;
+            livePushManagerRef.current = null;
+            setLivePushManager(null);
+            pushMgr?.dispose();
+
+            liveTapRouterRef.current?.clearPendingTap();
           },
           getTransferStagingDirs: () => resolveNativeTransferStorageDirs(roots),
           unregisterBackgroundTasks: async () => {
@@ -1136,7 +1274,14 @@ export function RootProviders({
               activeCfg?.backgroundTaskAdapter ?? createExpoBackgroundMailTaskAdapter();
             await unregisterBackgroundMailSendTask({ adapter: bgAdapter }).catch(() => undefined);
           },
+          wipeDevicePushKey: async () => {
+            await pushBridgeRef.current.wipeDevicePushKey();
+          },
           cancelPendingNotifications: async () => {
+            const localReminders = liveLocalRemindersRef.current;
+            if (localReminders) {
+              await localReminders.cancelAllLocalReminders().catch(() => undefined);
+            }
             const reminder = liveWaitingMailReminderRef.current;
             if (reminder) {
               await reminder.cancelAll().catch(() => undefined);
@@ -1147,6 +1292,9 @@ export function RootProviders({
               activeCfg?.notificationsAdapter ?? createExpoNotificationsAdapter();
             await cancelAllWaitingMailReminders(notifAdapter).catch(() => undefined);
           },
+          clearNotificationsAndBadge: async () => {
+            await pushBridgeRef.current.clearAllNotificationsAndBadge();
+          },
           appearanceCacheStore: appearanceStore,
           sessionMetadataStore: sessionMetaStore,
           userPhotoCacheStore,
@@ -1156,6 +1304,8 @@ export function RootProviders({
           onWipeComplete: () => {
             setLiveUserProfile(null);
             setLiveCredsTemporarilyUnavailable(false);
+            setLiveTapToast(null);
+            liveCapabilitiesRef.current = null;
             resetMailPreferences();
             resetSettingsSectionRequest();
             closeAllOverlayDetails();
@@ -1518,6 +1668,10 @@ export function RootProviders({
         capsRes?.response.ok && Array.isArray(capsRes.data?.capabilities)
           ? capsRes.data.capabilities
           : [];
+      if (capsRes?.response.ok && capsRes.data) {
+        liveCapabilitiesRef.current = capsRes.data as MeCapabilities;
+        queryClient.setQueryData(ME_CAPABILITIES_QUERY_KEY, capsRes.data);
+      }
       if (capsRes?.response.ok && capsRes.data?.limits) {
         liveDriveLimitsRef.current = {
           maxSimpleUploadBytes: capsRes.data.limits.max_simple_upload_bytes,
@@ -1707,6 +1861,7 @@ export function RootProviders({
     wiredFetchImpl,
     wiredProtocolRevision,
     syncServerAppearance,
+    queryClient,
   ]);
 
   // M1: Re-apply cached session metadata whenever state enters signed_in without userId
@@ -1865,7 +2020,13 @@ export function RootProviders({
     let unregisterTaskRules: (() => void) | null = null;
     let unregisterNoteRules: (() => void) | null = null;
     let detachWaitingReminder: (() => void) | null = null;
+    let detachPushForeground: (() => void) | null = null;
+    let detachPushReachability: (() => void) | null = null;
+    let detachLocalRemindersFactory: (() => void) | null = null;
     let waitingReminder: WaitingMailReminderController | null = null;
+    let pushManager: PushManager | null = null;
+    let localReminders: LocalRemindersControllerHandle | null = null;
+    const syncChangeListeners = new Set<(changes: readonly SyncChangeItem[]) => void>();
     let persistenceHandle: QueryCachePersistenceHandle | null = null;
     let syncEngine: MobileSyncEngine | null = null;
     let queueEngine: PendingChangesEngine | null = null;
@@ -1958,6 +2119,14 @@ export function RootProviders({
         },
       };
 
+      const emitSyncChange = (change: SyncChangeItem) => {
+        for (const listener of [...syncChangeListeners]) {
+          if (syncChangeListeners.has(listener)) {
+            listener([change]);
+          }
+        }
+      };
+
       const prefsRegistry = createPreferencesInvalidationRegistry((change) => {
         void liveAppearanceSyncRef.current?.sync({ syncChange: change });
       });
@@ -1973,9 +2142,24 @@ export function RootProviders({
         notes: handleNotesOrDriveDelta,
         drive: handleNotesOrDriveDelta,
       };
+      const handleReminderPillarDelta = (qc: QueryClient, change: SyncChangeItem) => {
+        invalidateDefaultQueriesForChange(qc, change);
+        emitSyncChange(change);
+      };
+      const localRemindersSyncRegistry = {
+        mail: handleReminderPillarDelta,
+        calendar: handleReminderPillarDelta,
+        tasks: handleReminderPillarDelta,
+        notifications: handleReminderPillarDelta,
+        // `prefsRegistry` already handles default `settings` query invalidation.
+        settings: (_qc: QueryClient, change: SyncChangeItem) => {
+          emitSyncChange(change);
+        },
+      };
       const syncInvalidationRegistry = composeInvalidationRegistries(
         prefsRegistry,
         notesDeltaRegistry,
+        localRemindersSyncRegistry,
       );
 
       syncEngine = createMobileSyncEngine({
@@ -2185,6 +2369,102 @@ export function RootProviders({
         }
       });
 
+      // Mobile push lifecycle manager (#1182): registers device automatically after
+      // sign-in when features.mobile_push is on & OS permission is granted, checks in
+      // on foreground resume, retries pending challenges, re-registers on needs_reregister
+      // or 90-day prune, and invokes native sweepDelivered() on launch/foreground/reconnect.
+      if (cfg?.enablePushManager !== false) {
+        pushManager = createPushManager({
+          getApiClient: () => wiredApiClientRef.current,
+          pushBridge: pushBridgeRef.current,
+          persistence: createDurablePushManagerPersistence(storage.durable),
+          ...(cfg?.notificationsAdapter
+            ? { permissionsAdapter: cfg.notificationsAdapter }
+            : {}),
+          getCapabilities: () =>
+            liveCapabilitiesRef.current ??
+            queryClient.getQueryData<MeCapabilities>(ME_CAPABILITIES_QUERY_KEY) ??
+            null,
+        });
+        livePushManagerRef.current = pushManager;
+        setLivePushManager(pushManager);
+        void pushManager.start().catch(() => undefined);
+
+        detachPushForeground = foregroundLifecycleSource.subscribe((next) => {
+          if (next === 'foreground') {
+            void pushManager?.onForegroundResume().catch(() => undefined);
+            void localReminders?.refresh({ reason: 'foreground' }).catch(() => undefined);
+          }
+        });
+
+        let prevReachabilityStatus = reachabilityTracker.getState().status;
+        detachPushReachability = reachabilityTracker.subscribe((next) => {
+          const wasOffline =
+            prevReachabilityStatus === 'offline' || prevReachabilityStatus === 'reconnecting';
+          prevReachabilityStatus = next.status;
+          if (wasOffline && next.status === 'online') {
+            void pushManager?.onReconnect().catch(() => undefined);
+          }
+        });
+
+        // Local-reminders registration seam (#1182 / #1183): allows local-reminders.ts
+        // to attach to synced caches, pushManager coverage transitions, foreground
+        // resume, and Wave 3's setActiveBackgroundRefreshProvider without editing this file.
+        const mountLocalReminders = (factory: LocalRemindersFactory | null) => {
+          const previous = localReminders;
+          localReminders = null;
+          if (liveLocalRemindersRef.current === previous) {
+            liveLocalRemindersRef.current = null;
+            setLiveLocalReminders(null);
+          }
+          try {
+            previous?.dispose();
+          } catch {
+            // Never let a faulty local-reminders teardown disrupt session wiring.
+          }
+          if (!factory || cancelled || !pushManager) {
+            return;
+          }
+          try {
+            const handle = factory({
+              instanceUrl: signedInInstanceUrl,
+              userId: signedInUserId,
+              queryClient,
+              storage,
+              getApiClient: () => wiredApiClientRef.current,
+              apiClient: wiredApiClientRef.current,
+              pushManager,
+              notificationsAdapter,
+              foregroundLifecycle: foregroundLifecycleSource,
+              reachability: reachabilityTracker,
+              subscribeSyncChanges: (listener) => {
+                syncChangeListeners.add(listener);
+                return () => {
+                  syncChangeListeners.delete(listener);
+                };
+              },
+            });
+            localReminders = handle;
+            liveLocalRemindersRef.current = handle;
+            setLiveLocalReminders(handle);
+            void handle.refresh({ reason: 'launch' }).catch(() => undefined);
+          } catch {
+            // Guard against a throwing factory so background refresh and session wiring continue.
+          }
+        };
+
+        const initialLocalRemindersFactory =
+          cfg?.localRemindersFactory !== undefined
+            ? cfg.localRemindersFactory
+            : getRegisteredLocalRemindersFactory();
+        mountLocalReminders(initialLocalRemindersFactory);
+        if (cfg?.localRemindersFactory === undefined) {
+          detachLocalRemindersFactory = subscribeLocalRemindersFactory((nextFactory) => {
+            mountLocalReminders(nextFactory);
+          });
+        }
+      }
+
       // Unified background refresh (#1158): while this runtime is in memory, each
       // wakeup also catches up on server changes, refreshes the text the User sees
       // first, and flushes Pending Changes before the queued-mail send pass.
@@ -2258,6 +2538,9 @@ export function RootProviders({
                   await liveNotesHydratorRef.current?.waitForIdle();
                 },
               });
+              await liveLocalRemindersRef.current
+                ?.refresh({ signal, reason: 'background_refresh' })
+                .catch(() => undefined);
               if (result.failedKeys.length > 0) {
                 throw new Error(`Background prefetch could not refresh ${result.failedKeys.length} item(s).`);
               }
@@ -2307,6 +2590,12 @@ export function RootProviders({
 
         setActiveBackgroundMailSendProvider(null);
         setActiveBackgroundRefreshProvider(null);
+        detachLocalRemindersFactory?.();
+        detachLocalRemindersFactory = null;
+        detachPushForeground?.();
+        detachPushForeground = null;
+        detachPushReachability?.();
+        detachPushReachability = null;
         detachHeldBackResume?.();
         detachHeldBackResume = null;
         detachAuthImageRebuild?.();
@@ -2332,6 +2621,20 @@ export function RootProviders({
         const wave2StagingToClear = wave2StagingStore;
         const notesStagingToClear = notesStagingStore;
         const reminderToClear = waitingReminder;
+        const pushManagerToDispose = pushManager;
+        const localRemindersToDispose = localReminders;
+
+        if (liveLocalRemindersRef.current === localRemindersToDispose) {
+          liveLocalRemindersRef.current = null;
+          setLiveLocalReminders(null);
+        }
+        if (livePushManagerRef.current === pushManagerToDispose) {
+          livePushManagerRef.current = null;
+          setLivePushManager(null);
+        }
+        localRemindersToDispose?.dispose();
+        pushManagerToDispose?.dispose();
+        syncChangeListeners.clear();
 
         if (liveSyncEngineRef.current === syncToStop) {
           liveSyncEngineRef.current = null;
@@ -2649,6 +2952,96 @@ export function RootProviders({
     ],
   );
 
+  // Wire notification tap-router (#1182): captures cold-launch initial taps (queuing
+  // until boot + auth + storage are ready) and warm native/local notification taps.
+  useEffect(() => {
+    if (!isLiveMode) {
+      return;
+    }
+    const cfg = liveRuntimeConfigRef.current;
+    const localTapSource =
+      cfg?.localNotificationTapSource !== undefined
+        ? cfg.localNotificationTapSource
+        : createExpoLocalNotificationTapSource();
+
+    const tapRouter = createNotificationTapRouter({
+      pushBridge,
+      localTapSource,
+      getApiClient: () => wiredApiClientRef.current,
+      isOffline: () => reachabilityTracker?.getState().status === 'offline',
+      isReady: () =>
+        liveReadyRef.current &&
+        liveAuthStoreRef.current?.getState().status === 'signed_in' &&
+        liveStorageRef.current !== null &&
+        wiredApiClientRef.current !== null,
+      getAuthStatus: () => liveAuthStoreRef.current?.getState().status ?? 'loading',
+      getSessionContext: () => {
+        const st = liveAuthStoreRef.current?.getState();
+        return st?.status === 'signed_in'
+          ? { instanceUrl: st.instanceUrl, familyId: st.familyId }
+          : {};
+      },
+      terminalWipe,
+      wipeMarkerStore: {
+        read: () => liveMarkerStoreRef.current?.read() ?? Promise.resolve(null),
+        write: (event) => liveMarkerStoreRef.current?.write(event) ?? Promise.resolve(),
+        clear: () => liveMarkerStoreRef.current?.clear() ?? Promise.resolve(),
+      },
+      authSignOutController: {
+        handleApiAuthFailure: (failure, opts) =>
+          liveSignOutControllerRef.current
+            ? liveSignOutControllerRef.current.handleApiAuthFailure(failure, opts)
+            : Promise.resolve({ action: 'retry_later', wiped: false }),
+      },
+      navigateToApp: (appId, opts) => {
+        const customNav = liveRuntimeConfigRef.current?.navigateToApp;
+        if (customNav) {
+          return customNav(appId, opts);
+        }
+        defaultNavigateToApp(appId);
+      },
+      showToast: (toast) => {
+        const customToast = liveRuntimeConfigRef.current?.onNotificationTapToast;
+        if (customToast) {
+          customToast(toast);
+          return;
+        }
+        setLiveTapToast(toast);
+      },
+    });
+
+    liveTapRouterRef.current = tapRouter;
+    setLiveTapRouter(tapRouter);
+    void tapRouter.start().catch(() => undefined);
+
+    return () => {
+      if (liveTapRouterRef.current === tapRouter) {
+        liveTapRouterRef.current = null;
+        setLiveTapRouter(null);
+      }
+      tapRouter.dispose();
+    };
+  }, [isLiveMode, pushBridge, reachabilityTracker, terminalWipe]);
+
+  // Flush any queued cold-launch notification tap as soon as boot, auth, storage,
+  // and API client are ready; clear any queued tap when signed out.
+  useEffect(() => {
+    if (!isLiveMode || !liveTapRouter) {
+      return;
+    }
+    if (liveAuthState.status === 'signed_out') {
+      liveTapRouter.clearPendingTap();
+      return;
+    }
+    if (liveReady && liveAuthState.status === 'signed_in' && liveStorage && wiredApiClient) {
+      void liveTapRouter.flushPendingTap().catch(() => undefined);
+    }
+  }, [isLiveMode, liveTapRouter, liveReady, liveAuthState.status, liveStorage, wiredApiClient]);
+
+  const dismissTapToast = useCallback(() => {
+    setLiveTapToast(null);
+  }, []);
+
   const mobileRuntimeValue = useMemo<MobileRuntimeContextValue>(
     () => ({
       ready: liveReady,
@@ -2666,6 +3059,9 @@ export function RootProviders({
       queueEngine: liveQueueEngine,
       queueRegistry,
       waitingMailReminder: liveWaitingMailReminder,
+      pushManager: livePushManager,
+      tapRouter: liveTapRouter,
+      localReminders: liveLocalReminders,
       appearanceCache: liveAppearanceCache,
       userProfile: liveUserProfile,
       refreshUserProfile,
@@ -2687,6 +3083,9 @@ export function RootProviders({
       liveQueueEngine,
       queueRegistry,
       liveWaitingMailReminder,
+      livePushManager,
+      liveTapRouter,
+      liveLocalReminders,
       liveAppearanceCache,
       liveUserProfile,
       refreshUserProfile,
@@ -2712,6 +3111,7 @@ export function RootProviders({
           initialMode={initialMode}
           initialSurface={initialSurface}
         >
+          <NativeAppearanceSyncBridge />
           {isLiveMode ? (
             <ThemeControllerBridge
               bridgeRef={themeBridgeRef}
@@ -2719,7 +3119,23 @@ export function RootProviders({
               isForeground={foregroundState === 'foreground'}
             />
           ) : null}
+          {isLiveMode && liveReady && liveRuntime?.enableBadgeSync !== false ? (
+            <OsBadgeSyncBridge
+              pushBridge={pushBridge}
+              enabled={liveAuthState.status === 'signed_in'}
+            />
+          ) : null}
           {content}
+          {isLiveMode ? (
+            <ForegroundPushBannerHost
+              pushBridge={pushBridge}
+              tapRouter={liveTapRouter}
+              pushManager={livePushManager}
+              enabled={liveAuthState.status === 'signed_in'}
+              toast={liveTapToast}
+              onDismissToast={dismissTapToast}
+            />
+          ) : null}
         </ThemeProvider>
       </CoreRuntimeContext.Provider>
     </QueryClientProvider>

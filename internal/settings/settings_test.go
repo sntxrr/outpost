@@ -909,7 +909,7 @@ func TestGeneralSettingsExternalLookupsAndOneClickDisable(t *testing.T) {
 			t.Fatalf("audit actions = %v, missing %q", actions, want)
 		}
 	}
-	for _, wantSubstr := range []string{`"disable_optional_external_calls":true`, config.ExternalLookupsEnabledKey, config.MailDKIMDNSVerificationKey, config.WebPushEnabledKey} {
+	for _, wantSubstr := range []string{`"disable_optional_external_calls":true`, config.ExternalLookupsEnabledKey, config.MailDKIMDNSVerificationKey, config.WebPushEnabledKey, config.MobilePushEnabledKey} {
 		if !strings.Contains(oneClickMeta, wantSubstr) {
 			t.Fatalf("one-click audit metadata = %q, missing %q", oneClickMeta, wantSubstr)
 		}
@@ -943,5 +943,26 @@ func TestGeneralSettingsExternalLookupsAndOneClickDisable(t *testing.T) {
 	if !lockedTrue.cfg.Load().ExternalLookupsEnabled || !lockedTrue.cfg.Load().MailDKIMDNSVerification || !lockedTrue.cfg.Load().WebPushEnabled {
 		t.Fatalf("locked-true failure partially mutated live config: ext=%v dkim=%v webpush=%v",
 			lockedTrue.cfg.Load().ExternalLookupsEnabled, lockedTrue.cfg.Load().MailDKIMDNSVerification, lockedTrue.cfg.Load().WebPushEnabled)
+	}
+
+	// mobile_push.enabled locked TRUE also blocks one-click disable atomically.
+	lockedMobile := newSettingsHarness(t, map[string]string{
+		"OUTPOST_MOBILE_PUSH_ENABLED": "true",
+	}, false)
+	if _, err := lockedMobile.settings.UpdateGeneralSettings(ctx, lockedMobile.adminPrin, settings.GeneralSettingsPatch{
+		DisableOptionalExternalCalls: ptr(true),
+	}, "127.0.0.1"); !errors.Is(err, config.ErrSettingLocked) {
+		t.Fatalf("one-click disable with locked-true mobile_push err = %v, want ErrSettingLocked", err)
+	}
+	if !lockedMobile.cfg.Load().MobilePush.Enabled || !lockedMobile.cfg.Load().WebPushEnabled {
+		t.Fatalf("locked-true mobile_push partially mutated live config: mobile=%v web=%v",
+			lockedMobile.cfg.Load().MobilePush.Enabled, lockedMobile.cfg.Load().WebPushEnabled)
+	}
+
+	// Enabling mobile_push_enabled without ValidateMobilePushEnable returns ErrMobilePushEnrollmentRequired.
+	if _, err := h.settings.UpdateGeneralSettings(ctx, h.adminPrin, settings.GeneralSettingsPatch{
+		MobilePushEnabled: ptr(true),
+	}, "127.0.0.1"); !errors.Is(err, settings.ErrMobilePushEnrollmentRequired) {
+		t.Fatalf("UpdateGeneralSettings(mobile_push_enabled=true) without enrollment err = %v, want ErrMobilePushEnrollmentRequired", err)
 	}
 }

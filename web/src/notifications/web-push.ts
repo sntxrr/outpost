@@ -2,12 +2,15 @@ import { queryOptions, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useRef } from 'react';
 import { apiClient } from '../api/client';
 import { useCapabilities } from '../api/queries';
-import { requireData } from '../api/result';
+import { checkResponse, requireData } from '../api/result';
 import type { components } from '../api/schema';
 import { getBrowserTimeZone } from '../lib/date-time';
 import { deviceName } from '../settings/devices';
 
 export type PushSubscriptionItem = components['schemas']['Subscription'];
+export type PushDevice = components['schemas']['PushDevice'];
+export type PushDevicesResponse = components['schemas']['PushDevicesResponse'];
+export type MobilePushDevicePatch = components['schemas']['PatchMobilePushDeviceInputBody'];
 export type WebPushPillar = 'mail' | 'calendar';
 export const NOTIFICATION_ICON_URL = '/icon-192.png';
 
@@ -457,9 +460,60 @@ export function pushSubscriptionsQuery(userID: string) {
   });
 }
 
+export function pushDevicesQueryKey(userID: string) {
+  return ['settings', 'push-devices', userID] as const;
+}
+
+export function pushDevicesQuery(userID: string) {
+  return queryOptions({
+    queryKey: pushDevicesQueryKey(userID),
+    queryFn: async ({ signal }) => requireData(await apiClient.GET('/api/v1/push/devices', { signal })),
+  });
+}
+
+/** Updates a registered mobile push device via PATCH /api/v1/push/mobile/devices/{id}. */
+export async function updateMobilePushDevice(id: string, body: MobilePushDevicePatch) {
+  return requireData(
+    await apiClient.PATCH('/api/v1/push/mobile/devices/{id}', {
+      params: { path: { id } },
+      body,
+    }),
+  );
+}
+
+/**
+ * Removes a signed-up browser subscription or registered mobile push device,
+ * unsubscribing this browser's PushManager when removing the current browser.
+ * Treats HTTP 404 as already removed so stale rows clear without an error.
+ */
+export async function removePushDevice(
+  device: Pick<PushDevice, 'id' | 'kind' | 'current'>,
+): Promise<void> {
+  if (device.kind === 'browser') {
+    const res = await apiClient.DELETE('/api/v1/push/subscriptions/{id}', {
+      params: { path: { id: device.id } },
+    });
+    if (res.response.status !== 404) {
+      checkResponse(res);
+    }
+    if (device.current) {
+      await unsubscribeCurrentBrowser().catch(() => undefined);
+    }
+    return;
+  }
+  const res = await apiClient.DELETE('/api/v1/push/mobile/devices/{id}', {
+    params: { path: { id: device.id } },
+  });
+  if (res.response.status !== 404) {
+    checkResponse(res);
+  }
+}
+
 /** True when this browser supports Service Workers, PushManager, and Web Notifications. */
 export function isWebPushSupported(): boolean {
   return (
+    typeof window !== 'undefined' &&
+    typeof navigator !== 'undefined' &&
     window.isSecureContext &&
     'serviceWorker' in navigator &&
     'PushManager' in window &&
@@ -537,7 +591,10 @@ export function useSyncWebPushSubscription(userID: string) {
         if (cancelled || !items.some((item) => item.endpoint_hash === hash)) return;
         await subscribeCurrentBrowser();
         if (!cancelled) {
-          await queryClient.invalidateQueries({ queryKey: pushSubscriptionsQueryKey(userID) });
+          await Promise.all([
+            queryClient.invalidateQueries({ queryKey: pushSubscriptionsQueryKey(userID) }),
+            queryClient.invalidateQueries({ queryKey: pushDevicesQueryKey(userID) }),
+          ]);
         }
       } catch {
         // Leave tab-open notifications unaffected if re-binding fails.

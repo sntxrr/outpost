@@ -11,6 +11,7 @@ import (
 
 	"github.com/tumbleweedlabs/outpost/internal/httpapi"
 	"github.com/tumbleweedlabs/outpost/internal/mail"
+	"github.com/tumbleweedlabs/outpost/internal/pushrelay/wire"
 	"github.com/tumbleweedlabs/outpost/internal/testutil"
 	"github.com/tumbleweedlabs/outpost/internal/webpush"
 )
@@ -46,8 +47,13 @@ func decodeFollowUpPushPayload(t *testing.T, priv *ecdh.PrivateKey, auth []byte,
 	if err := json.Unmarshal(plain, &got); err != nil {
 		t.Fatalf("decode decrypted push payload %q: %v", plain, err)
 	}
-	if got.Type != webpush.EventTypeMailFollowUp || got.ID == "" || got.Occurrence != "" {
+	if got.Type != webpush.EventTypeMailFollowUp ||
+		wire.ValidateReference(got.Reference) != nil ||
+		wire.ValidateCollapseID(got.CollapseID) != nil {
 		t.Fatalf("unexpected mail_followup push payload: %+v", got)
+	}
+	if strings.Contains(string(plain), "mfu_") {
+		t.Fatalf("mail_followup push payload leaked legacy follow-up ID: %q", plain)
 	}
 	return got
 }
@@ -143,10 +149,7 @@ func TestWebPushMailFollowUpHTTP(t *testing.T) {
 	if !strings.HasSuffix(req1.Path, "/alice-fu") {
 		t.Fatalf("push went to unexpected subscription %q", req1.Path)
 	}
-	payload := decodeFollowUpPushPayload(t, alicePriv, aliceAuth, req1, "Secret Board Memo", "recipient@external.test", "alice-fu-push@example.test")
-	if payload.ID != aliceFU.ID {
-		t.Fatalf("push payload ID = %q, want %q", payload.ID, aliceFU.ID)
-	}
+	payload := decodeFollowUpPushPayload(t, alicePriv, aliceAuth, req1, "Secret Board Memo", "recipient@external.test", "alice-fu-push@example.test", aliceFU.ID)
 
 	// Verify notified_at was recorded on Alice's follow-up (and still empty on Bob's).
 	for {
@@ -161,13 +164,16 @@ func TestWebPushMailFollowUpHTTP(t *testing.T) {
 		runtime.Gosched()
 	}
 
-	// Hydrate notification detail purely from SQLite using the opaque mfu_... ID.
-	resp, raw = doJSONReq(t, f.ti, http.MethodGet, pushNotificationsPath+"/"+payload.ID+"?type=mail_followup", nil, f.aliceCookie, nil)
+	// Hydrate notification detail purely from SQLite using the random prf_... reference.
+	resp, raw = doJSONReq(t, f.ti, http.MethodGet, pushNotificationsPath+"/"+payload.Reference+"?type=mail_followup", nil, f.aliceCookie, nil)
 	assertAccountStatus(t, resp, raw, http.StatusOK, "")
 	detail := decodeIsolation[httpapi.PushNotificationDetail](t, raw)
 	if detail.Type != webpush.EventTypeMail ||
 		detail.EventType != webpush.EventTypeMailFollowUp ||
 		detail.ID != aliceFU.ID ||
+		detail.Reference != payload.Reference ||
+		detail.CollapseID != payload.CollapseID ||
+		detail.TargetKind != "mail_thread" ||
 		detail.Title != "Follow up: Secret Board Memo" ||
 		detail.URL != "/mail?view=follow_ups&message="+aliceFU.ThreadID ||
 		detail.Tag != "outpost-mail-followup-"+aliceFU.ID ||
@@ -193,9 +199,14 @@ func TestWebPushMailFollowUpHTTP(t *testing.T) {
 	case <-t.Context().Done():
 		t.Fatalf("timed out waiting for rescheduled mail_followup push: %v", t.Context().Err())
 	}
-	payload2 := decodeFollowUpPushPayload(t, alicePriv, aliceAuth, req2, "Secret Board Memo")
-	if payload2.ID != aliceFU.ID {
-		t.Fatalf("rescheduled push payload ID = %q, want %q", payload2.ID, aliceFU.ID)
+	payload2 := decodeFollowUpPushPayload(t, alicePriv, aliceAuth, req2, "Secret Board Memo", aliceFU.ID)
+	if payload2.Reference == payload.Reference {
+		t.Fatalf("rescheduled push reused reference %q", payload2.Reference)
+	}
+	resp, raw = doJSONReq(t, f.ti, http.MethodGet, pushNotificationsPath+"/"+payload2.Reference+"?type=mail_followup", nil, f.aliceCookie, nil)
+	assertAccountStatus(t, resp, raw, http.StatusOK, "")
+	if gotID := decodeIsolation[httpapi.PushNotificationDetail](t, raw).ID; gotID != aliceFU.ID {
+		t.Fatalf("rescheduled push hydrated ID = %q, want %q", gotID, aliceFU.ID)
 	}
 
 	// Confirm Bob never received any push and exactly 2 push jobs total were enqueued (0 for Bob, 2 for Alice).

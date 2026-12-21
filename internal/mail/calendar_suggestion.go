@@ -45,7 +45,7 @@ type MailCalendarSuggestionResource struct {
 // deterministically extracts suggested calendar event fields in the requested
 // or preferred IANA timezone.
 func (s *Service) GetCalendarSuggestion(ctx context.Context, workspaceID, messageID, requestedTZ string) (MailCalendarSuggestionResource, error) {
-	locName, loc, err := s.resolveSuggestionTimezone(ctx, workspaceID, requestedTZ)
+	locName, loc, dateFormat, err := s.resolveSuggestionPrefs(ctx, workspaceID, requestedTZ)
 	if err != nil {
 		return MailCalendarSuggestionResource{}, err
 	}
@@ -59,49 +59,59 @@ func (s *Service) GetCalendarSuggestion(ctx context.Context, workspaceID, messag
 	anchor := parseSuggestionAnchor(row.SentAt, row.ReceivedAt, s.clock.Now().UTC())
 
 	return extractCalendarSuggestion(calendarSuggestionInput{
-		Subject:  row.Subject,
-		TextBody: row.TextBody,
-		HTMLBody: htmlBody,
-		Anchor:   anchor,
-		ZoneName: locName,
-		Zone:     loc,
+		Subject:    row.Subject,
+		TextBody:   row.TextBody,
+		HTMLBody:   htmlBody,
+		Anchor:     anchor,
+		ZoneName:   locName,
+		Zone:       loc,
+		DateFormat: dateFormat,
 	}), nil
 }
 
-func (s *Service) resolveSuggestionTimezone(ctx context.Context, workspaceID, requestedTZ string) (string, *time.Location, error) {
+func (s *Service) resolveSuggestionPrefs(ctx context.Context, workspaceID, requestedTZ string) (string, *time.Location, string, error) {
 	tz := strings.TrimSpace(requestedTZ)
+	var explicitLoc *time.Location
 	if tz != "" {
 		if tz == "Local" {
-			return "", nil, fmt.Errorf("%w: invalid timezone %q", ErrInvalidMessage, requestedTZ)
+			return "", nil, "", fmt.Errorf("%w: invalid timezone %q", ErrInvalidMessage, requestedTZ)
 		}
 		loc, err := time.LoadLocation(tz)
 		if err != nil {
-			return "", nil, fmt.Errorf("%w: invalid timezone %q", ErrInvalidMessage, requestedTZ)
+			return "", nil, "", fmt.Errorf("%w: invalid timezone %q", ErrInvalidMessage, requestedTZ)
 		}
-		return tz, loc, nil
+		explicitLoc = loc
 	}
 
+	var prefTZ string
+	var prefDateFormat string
 	if s.store != nil {
 		row, err := s.store.Queries().GetPreferences(ctx, workspaceID)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return "", nil, err
+			return "", nil, "", err
 		}
 		if err == nil && strings.TrimSpace(row.Document) != "" {
 			var doc struct {
 				CalendarTimezone string `json:"calendar_timezone"`
+				DateFormat       string `json:"date_format"`
 			}
 			if json.Unmarshal([]byte(row.Document), &doc) == nil {
-				prefTZ := strings.TrimSpace(doc.CalendarTimezone)
-				if prefTZ != "" && prefTZ != "Local" {
-					if loc, loadErr := time.LoadLocation(prefTZ); loadErr == nil {
-						return prefTZ, loc, nil
-					}
-				}
+				prefTZ = strings.TrimSpace(doc.CalendarTimezone)
+				prefDateFormat = strings.ToLower(strings.TrimSpace(doc.DateFormat))
 			}
 		}
 	}
 
-	return "UTC", time.UTC, nil
+	if explicitLoc != nil {
+		return tz, explicitLoc, prefDateFormat, nil
+	}
+	if prefTZ != "" && prefTZ != "Local" {
+		if loc, loadErr := time.LoadLocation(prefTZ); loadErr == nil {
+			return prefTZ, loc, prefDateFormat, nil
+		}
+	}
+
+	return "UTC", time.UTC, prefDateFormat, nil
 }
 
 func parseSuggestionAnchor(sentAt, receivedAt string, fallback time.Time) time.Time {
@@ -121,12 +131,13 @@ func parseSuggestionAnchor(sentAt, receivedAt string, fallback time.Time) time.T
 }
 
 type calendarSuggestionInput struct {
-	Subject  string
-	TextBody string
-	HTMLBody string
-	Anchor   time.Time
-	ZoneName string
-	Zone     *time.Location
+	Subject    string
+	TextBody   string
+	HTMLBody   string
+	Anchor     time.Time
+	ZoneName   string
+	Zone       *time.Location
+	DateFormat string // optional Workspace date_format preference ("auto", "mdy", "dmy", "ymd")
 }
 
 func extractCalendarSuggestion(in calendarSuggestionInput) MailCalendarSuggestionResource {
@@ -162,7 +173,7 @@ func extractCalendarSuggestion(in calendarSuggestionInput) MailCalendarSuggestio
 	var out MailCalendarSuggestionResource
 
 	// 1. Date & time extraction.
-	if dt, ok := extractDateTimeSuggestion(in.Subject, primaryBody, anchor, loc, zoneName); ok {
+	if dt, ok := extractDateTimeSuggestion(in.Subject, primaryBody, anchor, loc, zoneName, in.DateFormat); ok {
 		out.Start = dt.start
 		out.End = dt.end
 		out.AllDay = dt.allDay
@@ -583,6 +594,12 @@ var (
 	reISODateTime = regexp.MustCompile(`(?i)\b(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?(Z|[+-]\d{2}:?\d{2})?\b`)
 	// ISO date: 2026-12-15
 	reISODate = regexp.MustCompile(`(?:^|[^0-9-])(\d{4})-(\d{2})-(\d{2})(?:[^0-9-]|$)`)
+	// Year-first slash/dot date: 2026/12/22 or 2026.12.22 (checked for identical separator and clean boundaries)
+	reNumericYMD = regexp.MustCompile(`(\d{4})([/.])(\d{1,2})([/.])(\d{1,2})`)
+	// 4-digit year numeric date: 12/22/2026, 22/12/2026, 12-22-2026, 22.12.2026 (identical separator & clean boundaries)
+	reNumericDate4Y = regexp.MustCompile(`(\d{1,2})([/.-])(\d{1,2})([/.-])(\d{4})`)
+	// 2-digit year slash date: 12/22/26, 22/12/26 (slash-only to avoid version numbers like 1.2.26 or phone fragments)
+	reNumericSlash2Y = regexp.MustCompile(`(\d{1,2})/(\d{1,2})/(\d{2})`)
 	// Named month first: "Dec 15", "Dec. 15th", "December 15, 2026", "Dec 15-17, 2026"
 	reMonthDay = regexp.MustCompile(`(?i)\b(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\.?\s+(\d{1,2})(?:st|nd|rd|th)?(?:\s*[-–—]\s*(\d{1,2})(?:st|nd|rd|th)?)?(?:\s*,?\s*(\d{4}))?\b`)
 	// Day first: "15 Dec", "15-17 Dec 2026", "15th of December, 2026", "15 December 2026"
@@ -636,7 +653,7 @@ type suggestionLineInfo struct {
 	times   []parsedTimeMatch
 }
 
-func extractDateTimeSuggestion(subject, body string, anchor time.Time, viewerLoc *time.Location, viewerZoneName string) (dateTimeResult, bool) {
+func extractDateTimeSuggestion(subject, body string, anchor time.Time, viewerLoc *time.Location, viewerZoneName, dateFormat string) (dateTimeResult, bool) {
 	anchorInViewer := anchor.In(viewerLoc)
 	anchorDate := civilDate{year: anchorInViewer.Year(), month: anchorInViewer.Month(), day: anchorInViewer.Day()}
 
@@ -651,7 +668,7 @@ func extractDateTimeSuggestion(subject, body string, anchor time.Time, viewerLoc
 		cleaned := maskURLs(raw)
 		labeledDate := reLabeledDateLine.MatchString(raw)
 		labeledTime := reLabeledTimeLine.MatchString(raw)
-		dates := findDateMatches(cleaned, anchorDate)
+		dates := findDateMatches(cleaned, anchorDate, dateFormat, viewerZoneName)
 		allowBare24h := len(dates) > 0 || labeledTime
 		times := findTimeMatches(cleaned, allowBare24h)
 		// Also accept bare weekdays (e.g. "Thursday at 3pm") when a time is on the same line.
@@ -939,7 +956,7 @@ func spansOverlap(aStart, aEnd, bStart, bEnd int) bool {
 	return aStart < bEnd && bStart < aEnd
 }
 
-func findDateMatches(line string, anchorDate civilDate) []parsedDateMatch {
+func findDateMatches(line string, anchorDate civilDate, dateFormat, zoneName string) []parsedDateMatch {
 	var out []parsedDateMatch
 	addIfNoOverlap := func(m parsedDateMatch) {
 		for _, existing := range out {
@@ -1011,6 +1028,76 @@ func findDateMatches(line string, anchorDate civilDate) []parsedDateMatch {
 			kind:     dateKindExplicit,
 			startIdx: idx[2],
 			endIdx:   idx[7],
+		})
+	}
+
+	// 2b. Year-first numeric slash/dot date: 2026/12/22 or 2026.12.22
+	for _, idx := range reNumericYMD.FindAllStringSubmatchIndex(line, -1) {
+		if !hasCleanNumericDateBoundaries(line, idx[0], idx[1]) {
+			continue
+		}
+		sep1 := line[idx[4]:idx[5]]
+		sep2 := line[idx[8]:idx[9]]
+		if sep1 != sep2 {
+			continue
+		}
+		y, _ := strconv.Atoi(line[idx[2]:idx[3]])
+		mo, _ := strconv.Atoi(line[idx[6]:idx[7]])
+		day, _ := strconv.Atoi(line[idx[10]:idx[11]])
+		cd, ok := validCivilDate(y, time.Month(mo), day)
+		if !ok {
+			continue
+		}
+		addIfNoOverlap(parsedDateMatch{
+			date:     cd,
+			kind:     dateKindExplicit,
+			startIdx: idx[0],
+			endIdx:   idx[1],
+		})
+	}
+
+	// 2c. 4-digit year numeric date: 12/22/2026, 22/12/2026, 12-22-2026, 22.12.2026
+	for _, idx := range reNumericDate4Y.FindAllStringSubmatchIndex(line, -1) {
+		if !hasCleanNumericDateBoundaries(line, idx[0], idx[1]) {
+			continue
+		}
+		sep1 := line[idx[4]:idx[5]]
+		sep2 := line[idx[8]:idx[9]]
+		if sep1 != sep2 {
+			continue
+		}
+		first, _ := strconv.Atoi(line[idx[2]:idx[3]])
+		second, _ := strconv.Atoi(line[idx[6]:idx[7]])
+		year, _ := strconv.Atoi(line[idx[10]:idx[11]])
+		cd, ok := resolveNumericDayMonth(first, second, year, sep1, dateFormat, zoneName)
+		if !ok {
+			continue
+		}
+		addIfNoOverlap(parsedDateMatch{
+			date:     cd,
+			kind:     dateKindExplicit,
+			startIdx: idx[0],
+			endIdx:   idx[1],
+		})
+	}
+
+	// 2d. 2-digit year slash date: 12/22/26, 22/12/26
+	for _, idx := range reNumericSlash2Y.FindAllStringSubmatchIndex(line, -1) {
+		if !hasCleanNumericDateBoundaries(line, idx[0], idx[1]) {
+			continue
+		}
+		first, _ := strconv.Atoi(line[idx[2]:idx[3]])
+		second, _ := strconv.Atoi(line[idx[4]:idx[5]])
+		yy, _ := strconv.Atoi(line[idx[6]:idx[7]])
+		cd, ok := resolveNumericDayMonth(first, second, 2000+yy, "/", dateFormat, zoneName)
+		if !ok {
+			continue
+		}
+		addIfNoOverlap(parsedDateMatch{
+			date:     cd,
+			kind:     dateKindExplicit,
+			startIdx: idx[0],
+			endIdx:   idx[1],
 		})
 	}
 
@@ -1147,6 +1234,65 @@ func findDateMatches(line string, anchorDate civilDate) []parsedDateMatch {
 	}
 
 	return out
+}
+
+func isNumericDateDisallowedNeighbor(b byte) bool {
+	return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '/' || b == '-' || b == '.'
+}
+
+func hasCleanNumericDateBoundaries(line string, start, end int) bool {
+	if start > 0 && isNumericDateDisallowedNeighbor(line[start-1]) {
+		return false
+	}
+	if end < len(line) && isNumericDateDisallowedNeighbor(line[end]) {
+		// Allow a trailing sentence period (e.g. "on 12/22/2026.") as long as it is not
+		// followed by a digit (which would be an IP/version like "10.12.2026.1").
+		if line[end] == '.' && (end+1 >= len(line) || line[end+1] < '0' || line[end+1] > '9') {
+			return true
+		}
+		return false
+	}
+	return true
+}
+
+func resolveNumericDayMonth(first, second, year int, sep, dateFormat, zoneName string) (civilDate, bool) {
+	if first <= 0 || second <= 0 {
+		return civilDate{}, false
+	}
+	// Unambiguous cases: one side exceeds 12.
+	if first > 12 && second <= 12 {
+		return validCivilDate(year, time.Month(second), first)
+	}
+	if second > 12 && first <= 12 {
+		return validCivilDate(year, time.Month(first), second)
+	}
+	if first > 12 && second > 12 {
+		return civilDate{}, false
+	}
+
+	// Ambiguous (both <= 12): respect explicit Workspace preference first.
+	switch strings.ToLower(strings.TrimSpace(dateFormat)) {
+	case "dmy":
+		return validCivilDate(year, time.Month(second), first)
+	case "mdy":
+		return validCivilDate(year, time.Month(first), second)
+	}
+
+	// Dot-separated numeric dates (e.g. 05.04.2026) follow DD.MM.YYYY convention unless mdy is explicit.
+	if sep == "." {
+		return validCivilDate(year, time.Month(second), first)
+	}
+
+	// For auto/ymd/unset, infer MDY for US/Americas zones (and default UTC), DMY elsewhere.
+	if isDefaultMDYTimezone(zoneName) {
+		return validCivilDate(year, time.Month(first), second)
+	}
+	return validCivilDate(year, time.Month(second), first)
+}
+
+func isDefaultMDYTimezone(zoneName string) bool {
+	z := strings.TrimSpace(zoneName)
+	return z == "" || z == "UTC" || strings.HasPrefix(z, "America/") || strings.HasPrefix(z, "US/") || z == "Pacific/Honolulu"
 }
 
 func findBareWeekdayMatches(line string, anchorDate civilDate) []parsedDateMatch {

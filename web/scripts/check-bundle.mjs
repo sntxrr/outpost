@@ -120,6 +120,7 @@ export const ROUTER_ALLOWED_PACKAGES = new Set([
 export const SHELL_ALLOWED_SRC_IMPORTS = new Set([
   'src/account/step-up.tsx',
   'src/admin/hidden-notices.ts',
+  'src/admin/mobile-push-queries.ts',
   'src/admin/notices.tsx',
   'src/admin/storage-queries.ts',
   'src/api/client.ts',

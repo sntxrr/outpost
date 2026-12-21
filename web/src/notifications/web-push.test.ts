@@ -10,11 +10,16 @@ import {
   calendarNotificationTarget,
   closeServiceWorkerNotifications,
   isOpenNotificationTarget,
+  isWebPushSupported,
   mailFollowUpNotificationTag,
   parseOSNotificationTag,
+  pushDevicesQuery,
+  pushDevicesQueryKey,
   registerOpenNotificationTarget,
+  removePushDevice,
   subscribeCurrentBrowser,
   sweepStaleOSNotifications,
+  updateMobilePushDevice,
 } from './web-push';
 
 afterEach(() => {
@@ -214,6 +219,142 @@ describe('mail_followup OS notification tag and stale sweep', () => {
           params: { path: { id: 'mfu_active' }, query: { type: 'mail_followup' } },
         }),
       );
+    } finally {
+      Object.defineProperty(globalThis, 'navigator', { configurable: true, value: origNav });
+    }
+  });
+});
+
+describe('unified push devices API helpers', () => {
+  it('returns false from isWebPushSupported when window is unavailable', () => {
+    expect(isWebPushSupported()).toBe(false);
+  });
+
+  it('fetches GET /api/v1/push/devices with pushDevicesQuery', async () => {
+    const payload = {
+      items: [
+        {
+          id: 'mpd_1',
+          kind: 'ios' as const,
+          device_label: 'Maya’s iPhone',
+          current: false,
+          enabled: true,
+          registration_state: 'active' as const,
+          os_notifications_enabled: true,
+          created_at: '2026-12-10T00:00:00Z',
+        },
+      ],
+      web_push_enabled: true,
+      mobile_push_enabled: true,
+      mobile_push_revoked: false,
+    };
+    const getSpy = vi.spyOn(apiClient, 'GET').mockResolvedValue({
+      data: payload,
+      response: new Response(null, { status: 200 }),
+    } as never);
+
+    const opts = pushDevicesQuery('usr_1');
+    expect(opts.queryKey).toEqual(pushDevicesQueryKey('usr_1'));
+    const controller = new AbortController();
+    const result = await opts.queryFn!({
+      client: {} as never,
+      queryKey: opts.queryKey,
+      signal: controller.signal,
+      meta: undefined,
+    });
+    expect(result).toEqual(payload);
+    expect(getSpy).toHaveBeenCalledWith('/api/v1/push/devices', { signal: controller.signal });
+  });
+
+  it('updates a mobile push device via PATCH /api/v1/push/mobile/devices/{id}', async () => {
+    const updated = {
+      id: 'mpd_1',
+      platform: 'ios' as const,
+      app_id: 'com.tumbleweedlabs.outpost',
+      device_label: 'Maya’s iPhone',
+      current: false,
+      enabled: false,
+      registration_state: 'active' as const,
+      os_notifications_enabled: true,
+      created_at: '2026-12-10T00:00:00Z',
+    };
+    const patchSpy = vi.spyOn(apiClient, 'PATCH').mockResolvedValue({
+      data: updated,
+      response: new Response(null, { status: 200 }),
+    } as never);
+
+    const result = await updateMobilePushDevice('mpd_1', { enabled: false });
+    expect(result).toEqual(updated);
+    expect(patchSpy).toHaveBeenCalledWith('/api/v1/push/mobile/devices/{id}', {
+      params: { path: { id: 'mpd_1' } },
+      body: { enabled: false },
+    });
+  });
+
+  it('removes mobile devices via DELETE /api/v1/push/mobile/devices/{id} without touching browser PushManager and treats 404 as already removed', async () => {
+    const deleteSpy = vi
+      .spyOn(apiClient, 'DELETE')
+      .mockResolvedValueOnce({
+        response: new Response(null, { status: 204 }),
+      } as never)
+      .mockResolvedValueOnce({
+        error: { detail: 'not found' },
+        response: new Response(null, { status: 404 }),
+      } as never);
+
+    await removePushDevice({ id: 'mpd_2', kind: 'android', current: false });
+    expect(deleteSpy).toHaveBeenCalledWith('/api/v1/push/mobile/devices/{id}', {
+      params: { path: { id: 'mpd_2' } },
+    });
+
+    await expect(
+      removePushDevice({ id: 'mpd_gone', kind: 'ios', current: false }),
+    ).resolves.toBeUndefined();
+  });
+
+  it('removes browser devices via DELETE /api/v1/push/subscriptions/{id}, unsubscribes PushManager only when current, and treats 404 as already removed', async () => {
+    const unsubscribe = vi.fn(async () => true);
+    const getRegistration = vi.fn(async () => ({
+      pushManager: {
+        getSubscription: vi.fn(async () => ({ unsubscribe })),
+      },
+    }));
+    const origNav = globalThis.navigator;
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      value: { serviceWorker: { getRegistration } },
+    });
+
+    const deleteSpy = vi
+      .spyOn(apiClient, 'DELETE')
+      .mockResolvedValueOnce({
+        response: new Response(null, { status: 204 }),
+      } as never)
+      .mockResolvedValueOnce({
+        response: new Response(null, { status: 204 }),
+      } as never)
+      .mockResolvedValueOnce({
+        error: { detail: 'not found' },
+        response: new Response(null, { status: 404 }),
+      } as never);
+
+    try {
+      await removePushDevice({ id: 'psb_other', kind: 'browser', current: false });
+      expect(deleteSpy).toHaveBeenCalledWith('/api/v1/push/subscriptions/{id}', {
+        params: { path: { id: 'psb_other' } },
+      });
+      expect(unsubscribe).not.toHaveBeenCalled();
+
+      await removePushDevice({ id: 'psb_curr', kind: 'browser', current: true });
+      expect(deleteSpy).toHaveBeenCalledWith('/api/v1/push/subscriptions/{id}', {
+        params: { path: { id: 'psb_curr' } },
+      });
+      expect(unsubscribe).toHaveBeenCalledTimes(1);
+
+      await expect(
+        removePushDevice({ id: 'psb_gone', kind: 'browser', current: true }),
+      ).resolves.toBeUndefined();
+      expect(unsubscribe).toHaveBeenCalledTimes(2);
     } finally {
       Object.defineProperty(globalThis, 'navigator', { configurable: true, value: origNav });
     }

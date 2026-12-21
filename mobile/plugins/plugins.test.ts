@@ -1,28 +1,46 @@
+/** @jest-environment node */
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-import type { AndroidManifest, ExportedConfig } from '@expo/config-plugins';
-import { getConfig } from 'expo/config';
+import { withPlugins, type AndroidManifest, type ExportedConfig } from '@expo/config-plugins';
 import { paletteIds as TOKEN_PALETTE_IDS } from '@outpost/design-tokens';
+
+import appConfig from '../app.config';
 
 import {
   ANDROID_BLOCKED_PERMISSIONS,
+  ANDROID_FIREBASE_MESSAGING_ACTION,
+  ANDROID_GOOGLE_SERVICES_CLASSPATH,
+  ANDROID_GOOGLE_SERVICES_PLUGIN,
   ANDROID_PROGUARD_RULES_MARKER,
+  ANDROID_PUSH_SERVICE_NAME,
+  ANDROID_PUSH_SERVICE_PRIORITY,
   ANDROID_REQUIRED_PERMISSIONS,
+  IOS_ALLOWED_BACKGROUND_MODES,
   IOS_BACKGROUND_MAIL_TASK_IDENTIFIER,
   IOS_MICROPHONE_USAGE_DESCRIPTION,
+  IOS_NOTIFICATION_FILTERING_ENTITLEMENT,
+  IOS_NOTIFICATION_FILTERING_SWIFT_FLAG,
+  IOS_NOTIFICATION_SERVICE_PODFILE_MARKER,
   PALETTE_IDS,
+  addIosHelperTargetToXcodeProject,
+  addIosNotificationServiceTargetToXcodeProject,
   applyAndroidBackupExclusionManifest,
   applyAndroidNetworkSecurityManifest,
   applyAndroidPermissionHygieneManifest,
   applyAndroidProguardRules,
+  applyAndroidPushMessagingServiceManifest,
+  applyGoogleServicesAppGradle,
+  applyGoogleServicesProjectGradle,
   applyIosBackgroundAndPermissionInfoPlist,
   applyIosBackupExclusionToAppDelegate,
   applyIosHelperPodfileTarget,
   applyIosIdentityEntitlements,
   applyIosIdentityInfoPlist,
+  applyIosNotificationServicePodfileTarget,
   buildIosHelperTargetConfig,
+  buildIosNotificationServiceTargetConfig,
   loadIdentityManifest,
   renderAndroidBackupRules,
   renderAndroidDataExtractionRules,
@@ -32,8 +50,13 @@ import {
   renderIosHelperStubSwift,
   renderIosHelperTargetEntitlementsPlist,
   renderIosHelperTargetInfoPlist,
+  renderIosNotificationServiceEntitlementsPlist,
+  renderIosNotificationServiceInfoPlist,
+  renderIosNotificationServiceStubSwift,
+  resolveGoogleServicesFilePath,
   resolveIdentity,
   resolveVariantName,
+  validateGoogleServicesJson,
   writeOutpostAppIconSets,
 } from './index';
 
@@ -87,6 +110,45 @@ describe('Identity manifest loader and resolver', () => {
     expect(dev.oauth.redirectUri).toBe('com.tumbleweedlabs.outpost.dev:/oauth/callback');
     expect(dev.ios.appGroup).toBe('group.com.tumbleweedlabs.outpost.dev');
     expect(dev.ios.keychainAccessGroup).toBe('$(AppIdentifierPrefix)com.tumbleweedlabs.outpost.dev');
+
+    // Wave 4 identity manifest updates: official Push Relay URL, enabled NSE targets,
+    // hyphenated extension bundle IDs, and Wave 5 extensions still disabled.
+    expect(prod.pushRelayUrl).toBe('https://push.outpost.tumbleweedlabs.com');
+    expect(dev.pushRelayUrl).toBe('https://push.outpost.tumbleweedlabs.com');
+
+    expect(prod.ios.targets.notificationServiceExtension).toMatchObject({
+      name: 'OutpostNotificationService',
+      bundleIdentifier: 'com.tumbleweedlabs.outpost.notification-service',
+      appGroup: 'group.com.tumbleweedlabs.outpost',
+      keychainAccessGroup: '$(AppIdentifierPrefix)com.tumbleweedlabs.outpost',
+      testOnly: false,
+      enabled: true,
+    });
+    expect(dev.ios.targets.notificationServiceExtension).toMatchObject({
+      name: 'OutpostDevNotificationService',
+      bundleIdentifier: 'com.tumbleweedlabs.outpost.dev.notification-service',
+      appGroup: 'group.com.tumbleweedlabs.outpost.dev',
+      keychainAccessGroup: '$(AppIdentifierPrefix)com.tumbleweedlabs.outpost.dev',
+      testOnly: false,
+      enabled: true,
+    });
+
+    expect(prod.ios.targets.shareExtension).toMatchObject({
+      bundleIdentifier: 'com.tumbleweedlabs.outpost.share',
+      enabled: false,
+    });
+    expect(prod.ios.targets.fileProviderExtension).toMatchObject({
+      bundleIdentifier: 'com.tumbleweedlabs.outpost.file-provider',
+      enabled: false,
+    });
+    expect(dev.ios.targets.shareExtension).toMatchObject({
+      bundleIdentifier: 'com.tumbleweedlabs.outpost.dev.share',
+      enabled: false,
+    });
+    expect(dev.ios.targets.fileProviderExtension).toMatchObject({
+      bundleIdentifier: 'com.tumbleweedlabs.outpost.dev.file-provider',
+      enabled: false,
+    });
   });
 
   it('rejects unknown APP_VARIANT values and malformed APPLE_TEAM_ID overrides', () => {
@@ -254,6 +316,443 @@ describe('iOS identity entitlements and test-only helper target plugin', () => {
     expect(podfileOnce).toContain("pod 'OutpostAuthStore/Core'");
     expect(applyIosHelperPodfileTarget(podfileOnce, helper!)).toBe(podfileOnce);
   });
+
+  it('builds the pure-Swift OutpostNotificationService target with shared App Group, Keychain group, OutpostAuthStore/Core pod, and optional filtering entitlement', () => {
+    const manifest = loadIdentityManifest();
+    const prod = resolveIdentity(manifest, 'production', {});
+    const dev = resolveIdentity(manifest, 'development', {});
+
+    const prodNseDefault = buildIosNotificationServiceTargetConfig(prod, {});
+    expect(prodNseDefault).not.toBeNull();
+    expect(prodNseDefault?.targetName).toBe('OutpostNotificationService');
+    expect(prodNseDefault?.bundleIdentifier).toBe(
+      'com.tumbleweedlabs.outpost.notification-service',
+    );
+    expect(prodNseDefault?.enableNotificationFiltering).toBe(false);
+    expect(prodNseDefault?.entitlements['com.apple.security.application-groups']).toEqual([
+      prod.ios.appGroup,
+    ]);
+    expect(prodNseDefault?.entitlements['keychain-access-groups']).toEqual([
+      prod.ios.keychainAccessGroup,
+    ]);
+    expect(
+      prodNseDefault?.entitlements[IOS_NOTIFICATION_FILTERING_ENTITLEMENT],
+    ).toBeUndefined();
+
+    const defaultEntitlementsXml = renderIosNotificationServiceEntitlementsPlist(prodNseDefault!);
+    expect(defaultEntitlementsXml).toContain('<string>group.com.tumbleweedlabs.outpost</string>');
+    expect(defaultEntitlementsXml).toContain(
+      '<string>$(AppIdentifierPrefix)com.tumbleweedlabs.outpost</string>',
+    );
+    expect(defaultEntitlementsXml).not.toContain(IOS_NOTIFICATION_FILTERING_ENTITLEMENT);
+
+    const prodNseFiltered = buildIosNotificationServiceTargetConfig(prod, {
+      OUTPOST_ENABLE_IOS_NOTIFICATION_FILTERING: '1',
+    });
+    expect(prodNseFiltered?.enableNotificationFiltering).toBe(true);
+    expect(prodNseFiltered?.entitlements[IOS_NOTIFICATION_FILTERING_ENTITLEMENT]).toBe(true);
+    const filteredEntitlementsXml = renderIosNotificationServiceEntitlementsPlist(prodNseFiltered!);
+    expect(filteredEntitlementsXml).toContain(
+      `<key>${IOS_NOTIFICATION_FILTERING_ENTITLEMENT}</key>\n  <true/>`,
+    );
+
+    const infoPlistXml = renderIosNotificationServiceInfoPlist(prodNseDefault!);
+    expect(infoPlistXml).toContain('<key>CFBundlePackageType</key>\n  <string>XPC!</string>');
+    expect(infoPlistXml).toContain(
+      '<key>NSExtensionPointIdentifier</key>\n    <string>com.apple.usernotifications.service</string>',
+    );
+    expect(infoPlistXml).toContain(
+      '<key>NSExtensionPrincipalClass</key>\n    <string>$(PRODUCT_MODULE_NAME).NotificationService</string>',
+    );
+    expect(infoPlistXml).toContain('<key>OutpostAppGroup</key>');
+    expect(infoPlistXml).toContain('<key>OutpostKeychainAccessGroup</key>');
+    expect(infoPlistXml).toContain('<key>NSAllowsArbitraryLoads</key>\n    <false/>');
+
+    const swift = renderIosNotificationServiceStubSwift(prodNseDefault!);
+    expect(swift).toContain('import UserNotifications');
+    expect(swift).toContain('UNNotificationServiceExtension');
+
+    const devNse = buildIosNotificationServiceTargetConfig(dev, {});
+    expect(devNse?.targetName).toBe('OutpostDevNotificationService');
+    expect(devNse?.bundleIdentifier).toBe('com.tumbleweedlabs.outpost.dev.notification-service');
+
+    const podfileOnce = applyIosNotificationServicePodfileTarget(
+      "target 'Outpost' do\nend\n",
+      prodNseDefault!,
+    );
+    expect(podfileOnce).toContain(IOS_NOTIFICATION_SERVICE_PODFILE_MARKER);
+    expect(podfileOnce).toContain("target 'OutpostNotificationService' do");
+    expect(podfileOnce).toContain("pod 'OutpostAuthStore/Core'");
+    expect(podfileOnce).not.toContain('use_expo_modules!');
+    expect(applyIosNotificationServicePodfileTarget(podfileOnce, prodNseDefault!)).toBe(
+      podfileOnce,
+    );
+
+    // Exercise Xcode project wiring directly with a minimal mock xcode project object.
+    const addedTargets: { name: string; type: string; bundleId: string }[] = [];
+    const addedSourceFiles: string[] = [];
+    const buildConfigs: Record<string, { name: string; buildSettings: Record<string, string> }> = {
+      cfgDebug: {
+        name: 'Debug',
+        buildSettings: {
+          PRODUCT_BUNDLE_IDENTIFIER: `"${prodNseFiltered!.bundleIdentifier}"`,
+        },
+      },
+      cfgRelease: {
+        name: 'Release',
+        buildSettings: {
+          PRODUCT_BUNDLE_IDENTIFIER: `"${prodNseFiltered!.bundleIdentifier}"`,
+        },
+      },
+    };
+    const buildFiles: Record<string, { fileRef?: string; settings?: unknown }> = {
+      bf1: { fileRef: 'prodRef1' },
+    };
+    const mockProject = {
+      pbxTargetByName: (name: string) =>
+        addedTargets.find((t) => t.name === name) ? { uuid: 'target-1' } : null,
+      addTarget: (name: string, type: string, _subfolder: string, bundleId: string) => {
+        addedTargets.push({ name, type, bundleId });
+        return { uuid: 'target-1', pbxNativeTarget: { productReference: 'prodRef1' } };
+      },
+      pbxBuildFileSection: () => buildFiles,
+      addPbxGroup: () => ({ uuid: 'group-1' }),
+      getFirstProject: () => ({ firstProject: { mainGroup: 'main-group', attributes: {} } }),
+      addToPbxGroup: () => undefined,
+      addFile: () => undefined,
+      addBuildPhase: () => undefined,
+      addSourceFile: (file: string) => {
+        addedSourceFiles.push(file);
+      },
+      pbxXCBuildConfigurationSection: () => buildConfigs,
+    };
+
+    addIosNotificationServiceTargetToXcodeProject(
+      mockProject as never,
+      prodNseFiltered!,
+      'AB12CD34EF',
+      { version: '0.1.0', buildNumber: '42' },
+    );
+    // Second call is idempotent.
+    addIosNotificationServiceTargetToXcodeProject(
+      mockProject as never,
+      prodNseFiltered!,
+      'AB12CD34EF',
+      { version: '0.1.0', buildNumber: '42' },
+    );
+
+    expect(addedTargets).toEqual([
+      {
+        name: 'OutpostNotificationService',
+        type: 'app_extension',
+        bundleId: 'com.tumbleweedlabs.outpost.notification-service',
+      },
+    ]);
+    expect(addedSourceFiles).toEqual(['NotificationService.swift']);
+    expect(buildConfigs.cfgRelease?.buildSettings.CODE_SIGN_ENTITLEMENTS).toBe(
+      '"OutpostNotificationService/OutpostNotificationService.entitlements"',
+    );
+    expect(buildConfigs.cfgRelease?.buildSettings.INFOPLIST_FILE).toBe(
+      '"OutpostNotificationService/Info.plist"',
+    );
+    expect(buildConfigs.cfgRelease?.buildSettings.APPLICATION_EXTENSION_API_ONLY).toBe('YES');
+    expect(buildConfigs.cfgRelease?.buildSettings.SWIFT_ACTIVE_COMPILATION_CONDITIONS).toContain(
+      IOS_NOTIFICATION_FILTERING_SWIFT_FLAG,
+    );
+    expect(buildConfigs.cfgRelease?.buildSettings.DEVELOPMENT_TEAM).toBe('AB12CD34EF');
+    expect(buildFiles.bf1?.settings).toEqual({ ATTRIBUTES: ['RemoveHeadersOnCopy'] });
+  });
+
+  it('adds PBXContainerItemProxy and PBXTargetDependency to the main app target even when fresh pbxproj omits those sections', () => {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const xcode = require('xcode') as {
+      project(filepath: string): {
+        parseSync(): {
+          hash: {
+            project: {
+              rootObject: string;
+              objects: Record<string, Record<string, Record<string, unknown>>>;
+            };
+          };
+          writeSync(): string;
+        };
+      };
+    };
+
+    const findNativeTargetByName = (
+      proj: {
+        hash: {
+          project: {
+            objects: Record<string, Record<string, Record<string, unknown>>>;
+          };
+        };
+      },
+      targetName: string,
+    ): { uuid: string; target: Record<string, unknown> } | null => {
+      const nativeTargets = proj.hash.project.objects.PBXNativeTarget ?? {};
+      for (const [uuid, value] of Object.entries(nativeTargets)) {
+        if (uuid.endsWith('_comment') || typeof value !== 'object' || value === null) continue;
+        const rawName = typeof value.name === 'string' ? value.name.replace(/^"(.*)"$/, '$1') : '';
+        if (rawName === targetName) {
+          return { uuid, target: value };
+        }
+      }
+      return null;
+    };
+
+    const minimalFreshPbxproj = `// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 54;
+	objects = {
+
+/* Begin PBXBuildFile section */
+/* End PBXBuildFile section */
+
+/* Begin PBXFileReference section */
+		13B07F961A680F5B00A75B9A /* OutpostDev.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = OutpostDev.app; sourceTree = BUILT_PRODUCTS_DIR; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		13B07F8C1A680F5B00A75B9A /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		83CBB9F61A601CBA00E9B192 = {
+			isa = PBXGroup;
+			children = (
+				83CBBA001A601CBA00E9B192 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		83CBBA001A601CBA00E9B192 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				13B07F961A680F5B00A75B9A /* OutpostDev.app */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		13B07F861A680F5B00A75B9A /* OutpostDev */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 13B07F931A680F5B00A75B9A /* Build configuration list for PBXNativeTarget "OutpostDev" */;
+			buildPhases = (
+				13B07F8C1A680F5B00A75B9A /* Frameworks */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = OutpostDev;
+			productName = OutpostDev;
+			productReference = 13B07F961A680F5B00A75B9A /* OutpostDev.app */;
+			productType = "com.apple.product-type.application";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		83CBB9F71A601CBA00E9B192 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				LastUpgradeCheck = 1600;
+			};
+			buildConfigurationList = 83CBB9FA1A601CBA00E9B192 /* Build configuration list for PBXProject "OutpostDev" */;
+			compatibilityVersion = "Xcode 12.0";
+			mainGroup = 83CBB9F61A601CBA00E9B192;
+			productRefGroup = 83CBBA001A601CBA00E9B192 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				13B07F861A680F5B00A75B9A /* OutpostDev */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin XCBuildConfiguration section */
+		13B07F941A680F5B00A75B9A /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				PRODUCT_BUNDLE_IDENTIFIER = "com.tumbleweedlabs.outpost.dev";
+			};
+			name = Debug;
+		};
+		83CBBA201A601CBA00E9B192 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+			};
+			name = Debug;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		13B07F931A680F5B00A75B9A /* Build configuration list for PBXNativeTarget "OutpostDev" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				13B07F941A680F5B00A75B9A /* Debug */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		83CBB9FA1A601CBA00E9B192 /* Build configuration list for PBXProject "OutpostDev" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				83CBBA201A601CBA00E9B192 /* Debug */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+/* End XCConfigurationList section */
+	};
+	rootObject = 83CBB9F71A601CBA00E9B192 /* Project object */;
+}
+`;
+
+    const manifest = loadIdentityManifest();
+    const dev = resolveIdentity(manifest, 'development', {});
+    const helper = buildIosHelperTargetConfig(dev)!;
+    const devNse = buildIosNotificationServiceTargetConfig(dev, {})!;
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'outpost-pbxproj-'));
+    try {
+      const pbxprojPath = path.join(tmpDir, 'project.pbxproj');
+      fs.writeFileSync(pbxprojPath, minimalFreshPbxproj, 'utf8');
+
+      const project = xcode.project(pbxprojPath).parseSync();
+      expect(project.hash.project.objects.PBXTargetDependency).toBeUndefined();
+      expect(project.hash.project.objects.PBXContainerItemProxy).toBeUndefined();
+
+      // Add helper first (as withOutpostIdentity does in development builds) to ensure
+      // we never pick the test-only application target as the NSE host target.
+      addIosHelperTargetToXcodeProject(project, helper, 'AB12CD34EF');
+      addIosNotificationServiceTargetToXcodeProject(project, devNse, 'AB12CD34EF', {
+        version: '0.1.0',
+        buildNumber: '1',
+        helperTargetName: helper.targetName,
+      });
+
+      const objs = project.hash.project.objects;
+      const hostTarget = objs.PBXNativeTarget?.['13B07F861A680F5B00A75B9A'];
+      const helperTarget = findNativeTargetByName(project, helper.targetName);
+      const nseTarget = findNativeTargetByName(project, devNse.targetName);
+      expect(hostTarget).toBeDefined();
+      expect(helperTarget).not.toBeNull();
+      expect(nseTarget).not.toBeNull();
+
+      const hostDeps = (hostTarget?.dependencies as { value: string; comment: string }[]) ?? [];
+      expect(hostDeps).toHaveLength(1);
+      expect(hostDeps[0]?.comment).toBe('PBXTargetDependency');
+
+      const depUuid = hostDeps[0]!.value;
+      const depObj = objs.PBXTargetDependency?.[depUuid];
+      expect(depObj).toMatchObject({
+        isa: 'PBXTargetDependency',
+        target: nseTarget!.uuid,
+        targetProxy_comment: 'PBXContainerItemProxy',
+      });
+
+      const proxyUuid = depObj?.targetProxy as string;
+      const proxyObj = objs.PBXContainerItemProxy?.[proxyUuid];
+      expect(proxyObj).toMatchObject({
+        isa: 'PBXContainerItemProxy',
+        containerPortal: '83CBB9F71A601CBA00E9B192',
+        proxyType: 1,
+        remoteGlobalIDString: nseTarget!.uuid,
+        remoteInfo: `"${devNse.targetName}"`,
+      });
+
+      // The test helper target must not receive the NSE dependency.
+      expect(helperTarget?.target.dependencies).toEqual([]);
+
+      // Calling a second time on a real xcode project stays idempotent.
+      addIosNotificationServiceTargetToXcodeProject(project, devNse, 'AB12CD34EF', {
+        version: '0.1.0',
+        buildNumber: '1',
+        helperTargetName: helper.targetName,
+      });
+      expect(hostTarget?.dependencies).toHaveLength(1);
+
+      // Round-trip serialize and re-parse to verify Xcode/CocoaPods pbxproj validity.
+      const serialized = project.writeSync();
+      fs.writeFileSync(pbxprojPath, serialized, 'utf8');
+      const reparsed = xcode.project(pbxprojPath).parseSync();
+      const reparsedHost = reparsed.hash.project.objects.PBXNativeTarget?.['13B07F861A680F5B00A75B9A'];
+      expect(reparsedHost?.dependencies).toHaveLength(1);
+
+      // Verify pre-initialized sections do not produce duplicate dependencies on the host target.
+      const preInitPath = path.join(tmpDir, 'preinit.pbxproj');
+      fs.writeFileSync(preInitPath, minimalFreshPbxproj, 'utf8');
+      const preInitProject = xcode.project(preInitPath).parseSync();
+      preInitProject.hash.project.objects.PBXTargetDependency = {};
+      preInitProject.hash.project.objects.PBXContainerItemProxy = {};
+      addIosNotificationServiceTargetToXcodeProject(preInitProject, devNse, null);
+      const preInitHost =
+        preInitProject.hash.project.objects.PBXNativeTarget?.['13B07F861A680F5B00A75B9A'];
+      const preInitNse = findNativeTargetByName(preInitProject, devNse.targetName);
+      const preInitHostDeps = (preInitHost?.dependencies as { value: string }[]) ?? [];
+      expect(preInitHostDeps).toHaveLength(1);
+      expect(
+        preInitProject.hash.project.objects.PBXTargetDependency?.[preInitHostDeps[0]!.value]?.target,
+      ).toBe(preInitNse!.uuid);
+
+      // Even if the test helper target appears before the main app in project.targets,
+      // ensureHostTargetDependency still wires the main application target.
+      const reversedPath = path.join(tmpDir, 'reversed.pbxproj');
+      fs.writeFileSync(reversedPath, minimalFreshPbxproj, 'utf8');
+      const reversedProject = xcode.project(reversedPath).parseSync();
+      addIosHelperTargetToXcodeProject(reversedProject, helper, null);
+      const rootProject = reversedProject.hash.project.objects.PBXProject?.['83CBB9F71A601CBA00E9B192'];
+      if (rootProject && Array.isArray(rootProject.targets)) {
+        rootProject.targets.reverse();
+      }
+      addIosNotificationServiceTargetToXcodeProject(reversedProject, devNse, null, {
+        helperTargetName: helper.targetName,
+      });
+      const reversedHost =
+        reversedProject.hash.project.objects.PBXNativeTarget?.['13B07F861A680F5B00A75B9A'];
+      const reversedHelper = findNativeTargetByName(reversedProject, helper.targetName);
+      const reversedNse = findNativeTargetByName(reversedProject, devNse.targetName);
+      const reversedHostDeps = (reversedHost?.dependencies as { value: string }[]) ?? [];
+      expect(reversedHostDeps).toHaveLength(1);
+      expect(
+        reversedProject.hash.project.objects.PBXTargetDependency?.[reversedHostDeps[0]!.value]
+          ?.target,
+      ).toBe(reversedNse!.uuid);
+      expect(reversedHelper?.target.dependencies).toEqual([]);
+
+      // Expo executes withXcodeProject mods in LIFO order: NSE runs first (initializing
+      // PBXTargetDependency/PBXContainerItemProxy), then OutpostAuthRefreshHelper runs
+      // second. Verify the standalone simulator helper is never auto-linked as a host
+      // target dependency (which would break physical-device signing of OutpostDev).
+      const lifoPath = path.join(tmpDir, 'lifo.pbxproj');
+      fs.writeFileSync(lifoPath, minimalFreshPbxproj, 'utf8');
+      const lifoProject = xcode.project(lifoPath).parseSync();
+      addIosNotificationServiceTargetToXcodeProject(lifoProject, devNse, null, {
+        helperTargetName: helper.targetName,
+      });
+      addIosHelperTargetToXcodeProject(lifoProject, helper, null);
+      const lifoHost =
+        lifoProject.hash.project.objects.PBXNativeTarget?.['13B07F861A680F5B00A75B9A'];
+      const lifoNse = findNativeTargetByName(lifoProject, devNse.targetName);
+      const lifoHostDeps = (lifoHost?.dependencies as { value: string }[]) ?? [];
+      expect(lifoHostDeps).toHaveLength(1);
+      expect(
+        lifoProject.hash.project.objects.PBXTargetDependency?.[lifoHostDeps[0]!.value]?.target,
+      ).toBe(lifoNse!.uuid);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });
 
 describe('Theme-aware iOS AppIcon asset catalog plugin', () => {
@@ -294,7 +793,8 @@ describe('iOS background mode and Android permission hygiene plugin', () => {
       NSMicrophoneUsageDescription: 'stale microphone string',
     });
 
-    expect(infoPlist.UIBackgroundModes).toEqual(['processing', 'audio']);
+    expect(IOS_ALLOWED_BACKGROUND_MODES).toEqual(['processing', 'audio', 'remote-notification']);
+    expect(infoPlist.UIBackgroundModes).toEqual(['processing', 'audio', 'remote-notification']);
     expect(infoPlist.LSApplicationQueriesSchemes).toEqual(['comgooglemaps', 'waze']);
     expect(infoPlist.BGTaskSchedulerPermittedIdentifiers).toEqual([
       IOS_BACKGROUND_MAIL_TASK_IDENTIFIER,
@@ -314,7 +814,7 @@ describe('iOS background mode and Android permission hygiene plugin', () => {
 
     // Idempotent when applied twice (no duplicate entries).
     const appliedAgain = applyIosBackgroundAndPermissionInfoPlist(infoPlist);
-    expect(appliedAgain.UIBackgroundModes).toEqual(['processing', 'audio']);
+    expect(appliedAgain.UIBackgroundModes).toEqual(['processing', 'audio', 'remote-notification']);
     expect(appliedAgain.LSApplicationQueriesSchemes).toEqual(['comgooglemaps', 'waze']);
     expect(appliedAgain.BGTaskSchedulerPermittedIdentifiers).toEqual([
       'com.expo.modules.backgroundtask.processing',
@@ -403,12 +903,24 @@ describe('iOS background mode and Android permission hygiene plugin', () => {
     const prevVariant = process.env.APP_VARIANT;
     try {
       process.env.APP_VARIANT = 'production';
-      const { exp: rawExp } = getConfig(mobileRoot, {
-        skipSDKVersionRequirement: true,
-        isPublicConfig: false,
-        isModdedConfig: true,
-      });
-      const exp = rawExp as ExportedConfig;
+      // Evaluate app.config.ts directly inside Jest's VM so APP_VARIANT is respected
+      // (@expo/require-utils runs getConfig in the host Node context outside Jest's process.env;
+      // check-manifest.js still exercises getConfig end-to-end in Node).
+      const rawConfig = appConfig({
+        config: {},
+        projectRoot: mobileRoot,
+        staticConfigPath: null,
+        packageJsonPath: path.join(mobileRoot, 'package.json'),
+      }) as ExportedConfig;
+      const exp = withPlugins(
+        {
+          ...rawConfig,
+          _internal: { ...rawConfig._internal, projectRoot: mobileRoot },
+        },
+        (rawConfig.plugins ?? []) as Parameters<typeof withPlugins>[1],
+      ) as ExportedConfig;
+
+      expect(exp.ios?.bundleIdentifier).toBe('com.tumbleweedlabs.outpost');
 
       const infoPlistMod = exp.mods?.ios?.infoPlist;
       expect(typeof infoPlistMod).toBe('function');
@@ -427,7 +939,12 @@ describe('iOS background mode and Android permission hygiene plugin', () => {
       });
       // expo-audio/expo-video plugins run too; their microphonePermission:false
       // must not strip Outpost's contextual Drive video-capture string.
-      expect(infoPlistRes.modResults.UIBackgroundModes).toEqual(['processing', 'audio']);
+      expect(infoPlistRes.modResults.UIBackgroundModes).toHaveLength(
+        IOS_ALLOWED_BACKGROUND_MODES.length,
+      );
+      expect(infoPlistRes.modResults.UIBackgroundModes).toEqual(
+        expect.arrayContaining([...IOS_ALLOWED_BACKGROUND_MODES]),
+      );
       expect(infoPlistRes.modResults.LSApplicationQueriesSchemes).toEqual(
         expect.arrayContaining(['comgooglemaps', 'waze']),
       );
@@ -455,7 +972,9 @@ describe('iOS background mode and Android permission hygiene plugin', () => {
         modResults: {},
         modRawConfig: exp,
       });
-      expect(entitlementsRes.modResults['aps-environment']).toBeUndefined();
+      // Default entitlement is 'development'; Xcode switches it to 'production' on
+      // distribution archive export while keeping local Debug device signing valid.
+      expect(entitlementsRes.modResults['aps-environment']).toBe('development');
 
       const manifestMod = exp.mods?.android?.manifest;
       expect(typeof manifestMod).toBe('function');
@@ -502,6 +1021,22 @@ describe('iOS background mode and Android permission hygiene plugin', () => {
             service.$['android:foregroundServiceType'] === 'mediaPlayback',
         ),
       ).toBe(true);
+      expect(
+        services.some(
+          (service) =>
+            service.$['android:name'] === ANDROID_PUSH_SERVICE_NAME &&
+            service.$['android:exported'] === 'false' &&
+            service['intent-filter']?.some(
+              (filter) =>
+                (filter.$ as Record<string, string | undefined> | undefined)?.[
+                  'android:priority'
+                ] === String(ANDROID_PUSH_SERVICE_PRIORITY) &&
+                filter.action?.some(
+                  (action) => action.$['android:name'] === ANDROID_FIREBASE_MESSAGING_ACTION,
+                ),
+            ),
+        ),
+      ).toBe(true);
 
       const queryIntents = manifestRes.modResults.manifest.queries?.[0]?.intent ?? [];
       expect(
@@ -531,5 +1066,98 @@ describe('Android R8/ProGuard keep rules plugin', () => {
 
     const second = applyAndroidProguardRules(first);
     expect(second).toBe(first);
+  });
+});
+
+describe('Android Firebase push config plugin', () => {
+  it('registers OutpostFirebaseMessagingService at manifest priority 0 idempotently (outranking expo-notifications -1)', () => {
+    const base = createEmptyAndroidManifest();
+    const once = applyAndroidPushMessagingServiceManifest(base);
+    const services = once.manifest.application?.[0]?.service ?? [];
+    const pushServices = services.filter(
+      (svc) => svc.$['android:name'] === ANDROID_PUSH_SERVICE_NAME,
+    );
+    expect(pushServices).toHaveLength(1);
+    expect(pushServices[0]?.$['android:exported']).toBe('false');
+    expect(
+      (
+        pushServices[0]?.['intent-filter']?.[0]?.$ as
+          | Record<string, string | undefined>
+          | undefined
+      )?.['android:priority'],
+    ).toBe('0');
+    expect(
+      pushServices[0]?.['intent-filter']?.[0]?.action?.[0]?.$?.['android:name'],
+    ).toBe(ANDROID_FIREBASE_MESSAGING_ACTION);
+
+    const twice = applyAndroidPushMessagingServiceManifest(once);
+    const servicesAfterSecond = (twice.manifest.application?.[0]?.service ?? []).filter(
+      (svc) => svc.$['android:name'] === ANDROID_PUSH_SERVICE_NAME,
+    );
+    expect(servicesAfterSecond).toHaveLength(1);
+  });
+
+  it('skips missing google-services.json in local dev builds, enforces when OUTPOST_REQUIRE_GOOGLE_SERVICES=1, and wires Gradle when present', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'outpost-android-push-'));
+    try {
+      // Optional by default when absent.
+      expect(
+        resolveGoogleServicesFilePath({
+          projectRoot: tmpDir,
+          variant: 'development',
+          env: {},
+        }),
+      ).toBeNull();
+
+      // Required when OUTPOST_REQUIRE_GOOGLE_SERVICES=1.
+      expect(() =>
+        resolveGoogleServicesFilePath({
+          projectRoot: tmpDir,
+          variant: 'production',
+          env: { OUTPOST_REQUIRE_GOOGLE_SERVICES: '1' },
+        }),
+      ).toThrow(/google-services\.json/i);
+
+      // Present file validates package match and resolves cleanly.
+      const gsPath = path.join(tmpDir, 'google-services.json');
+      const validJson = JSON.stringify({
+        project_info: { project_id: 'outpost-test' },
+        client: [
+          {
+            client_info: {
+              android_client_info: { package_name: 'com.tumbleweedlabs.outpost' },
+            },
+          },
+        ],
+      });
+      fs.writeFileSync(gsPath, validJson, 'utf8');
+
+      expect(
+        resolveGoogleServicesFilePath({
+          projectRoot: tmpDir,
+          variant: 'production',
+          env: { OUTPOST_REQUIRE_GOOGLE_SERVICES: '1' },
+        }),
+      ).toBe(gsPath);
+
+      expect(() =>
+        validateGoogleServicesJson(validJson, 'com.tumbleweedlabs.outpost'),
+      ).not.toThrow();
+      expect(() =>
+        validateGoogleServicesJson(validJson, 'com.tumbleweedlabs.outpost.dev'),
+      ).toThrow(/com\.tumbleweedlabs\.outpost\.dev/);
+
+      const projectGradle = 'buildscript {\n  dependencies {\n    classpath("com.android.tools.build:gradle")\n  }\n}\n';
+      const patchedProject = applyGoogleServicesProjectGradle(projectGradle);
+      expect(patchedProject).toContain(ANDROID_GOOGLE_SERVICES_CLASSPATH);
+      expect(applyGoogleServicesProjectGradle(patchedProject)).toBe(patchedProject);
+
+      const appGradle = 'apply plugin: "com.android.application"\n';
+      const patchedApp = applyGoogleServicesAppGradle(appGradle);
+      expect(patchedApp).toContain(ANDROID_GOOGLE_SERVICES_PLUGIN);
+      expect(applyGoogleServicesAppGradle(patchedApp)).toBe(patchedApp);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

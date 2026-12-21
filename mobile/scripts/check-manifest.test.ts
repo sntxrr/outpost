@@ -1,5 +1,7 @@
 /** @jest-environment node */
 import { execFileSync, spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 
 import {
@@ -13,6 +15,7 @@ import {
   validateNativeModuleAndroidManifest,
   validateAndroidNetworkSecurityXml,
   validateBackupExclusionXml,
+  validateGoogleServicesConfig,
   validateIosBackupExclusionSwift,
   validateIosWave1InfoPlist,
   validateManifestInvariants,
@@ -45,6 +48,87 @@ describe('check-manifest drift guard', () => {
   it('verifies standalone mobile dependency resolution without web/', () => {
     const mobileRoot = path.resolve(__dirname, '..');
     expect(validateStandaloneDependencies(mobileRoot)).toEqual([]);
+  });
+
+  it('rejects missing pushRelay.url, disabled notificationServiceExtension, enabled Wave 5 extensions, or non-hyphenated extension bundle IDs', () => {
+    const drifted = cloneManifest() as unknown as Record<string, unknown>;
+    (drifted.pushRelay as Record<string, unknown>).url = null;
+    const prodTargets = (
+      (drifted.variants as Record<string, Record<string, unknown>>).production?.ios as Record<
+        string,
+        unknown
+      >
+    ).targets as Record<string, Record<string, unknown>>;
+    prodTargets.notificationServiceExtension!.enabled = false;
+    prodTargets.shareExtension!.enabled = true;
+    prodTargets.fileProviderExtension!.bundleIdentifier =
+      'com.tumbleweedlabs.outpost.fileProvider';
+
+    const errors = validateManifestInvariants(drifted as unknown as IdentityManifest);
+    expect(errors.some((err: string) => err.includes('pushRelay.url'))).toBe(true);
+    expect(errors.some((err: string) => err.includes('notificationServiceExtension'))).toBe(true);
+    expect(errors.some((err: string) => err.includes('shareExtension'))).toBe(true);
+    expect(errors.some((err: string) => err.includes('fileProviderExtension'))).toBe(true);
+  });
+
+  it('enforces google-services.json when OUTPOST_REQUIRE_GOOGLE_SERVICES=1 and accepts a production-only file for production builds', () => {
+    const manifest = loadIdentityManifest();
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'outpost-check-gs-'));
+    try {
+      const missingErrors = validateGoogleServicesConfig({
+        mobileRoot: tmpDir,
+        manifest,
+        requireGoogleServices: true,
+        env: { OUTPOST_REQUIRE_GOOGLE_SERVICES: '1' },
+      });
+      expect(missingErrors.some((err: string) => /google-services\.json/i.test(err))).toBe(true);
+
+      const prodOnlyFile = path.join(tmpDir, 'google-services.json');
+      fs.writeFileSync(
+        prodOnlyFile,
+        JSON.stringify({
+          project_info: { project_id: 'outpost-prod' },
+          client: [
+            {
+              client_info: {
+                android_client_info: { package_name: 'com.tumbleweedlabs.outpost' },
+              },
+            },
+          ],
+        }),
+        'utf8',
+      );
+
+      expect(
+        validateGoogleServicesConfig({
+          mobileRoot: tmpDir,
+          manifest,
+          requireGoogleServices: true,
+          env: { APP_VARIANT: 'production', OUTPOST_REQUIRE_GOOGLE_SERVICES: '1' },
+        }),
+      ).toEqual([]);
+
+      expect(
+        validateGoogleServicesConfig({
+          mobileRoot: tmpDir,
+          manifest,
+          requireGoogleServices: true,
+          env: { OUTPOST_REQUIRE_GOOGLE_SERVICES: '1' },
+        }),
+      ).toEqual([]);
+
+      const wrongVariantErrors = validateGoogleServicesConfig({
+        mobileRoot: tmpDir,
+        manifest,
+        requireGoogleServices: true,
+        env: { APP_VARIANT: 'development', OUTPOST_REQUIRE_GOOGLE_SERVICES: '1' },
+      });
+      expect(
+        wrongVariantErrors.some((err: string) => err.includes('com.tumbleweedlabs.outpost.dev')),
+      ).toBe(true);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 
   it('rejects a manifest where a target App Group or Keychain group drifts from its variant', () => {
@@ -149,6 +233,7 @@ describe('check-manifest drift guard', () => {
     );
     expect(errors.some((err: string) => err.includes('"processing"'))).toBe(true);
     expect(errors.some((err: string) => err.includes('"audio"'))).toBe(true);
+    expect(errors.some((err: string) => err.includes('"remote-notification"'))).toBe(true);
     expect(errors.some((err: string) => err.includes('fetch'))).toBe(true);
     expect(errors.some((err: string) => err.includes('BGTaskSchedulerPermittedIdentifiers'))).toBe(
       true,
@@ -205,6 +290,9 @@ describe('check-manifest drift guard', () => {
       expect(errors).toContain(`production AndroidManifest must declare "${required}"`);
     }
     expect(errors.some((err: string) => err.includes('mediaPlayback'))).toBe(true);
+    expect(errors.some((err: string) => err.includes('OutpostFirebaseMessagingService'))).toBe(
+      true,
+    );
   });
 
   it('validates the outpost-tus library manifest: UIDT JobService, dataSync WorkManager service, and no restricted permissions', () => {

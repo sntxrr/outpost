@@ -74,8 +74,10 @@ type Options struct {
 	OnPreferencesChanged      PreferencesChangedHook
 	OnMCPPolicyChanged        func()
 	OnMCPDisabled             func()
-	OnMCPAccessTokensDisabled func()
-	Mailer                    Mailer
+	OnMCPAccessTokensDisabled  func()
+	ValidateMobilePushEnable   func(ctx context.Context, q *sqlcgen.Queries) error
+	OnMobilePushEnabledChanged func(ctx context.Context)
+	Mailer                     Mailer
 }
 
 // Service coordinates Instance operational settings, User preferences, storage
@@ -97,8 +99,10 @@ type Service struct {
 	onPreferencesChanged      []PreferencesChangedHook
 	onMCPPolicyChanged        func()
 	onMCPDisabled             func()
-	onMCPAccessTokensDisabled func()
-	mailer                    Mailer
+	onMCPAccessTokensDisabled  func()
+	validateMobilePushEnable   func(ctx context.Context, q *sqlcgen.Queries) error
+	onMobilePushEnabledChanged func(ctx context.Context)
+	mailer                     Mailer
 	jobs                      atomic.Pointer[jobs.Manager]
 	settingsMu                sync.Mutex
 }
@@ -145,8 +149,10 @@ func NewService(opts Options) (*Service, error) {
 		onWorkspaceChange:         opts.OnWorkspaceChange,
 		onMCPPolicyChanged:        opts.OnMCPPolicyChanged,
 		onMCPDisabled:             opts.OnMCPDisabled,
-		onMCPAccessTokensDisabled: opts.OnMCPAccessTokensDisabled,
-		mailer:                    opts.Mailer,
+		onMCPAccessTokensDisabled:  opts.OnMCPAccessTokensDisabled,
+		validateMobilePushEnable:   opts.ValidateMobilePushEnable,
+		onMobilePushEnabledChanged: opts.OnMobilePushEnabledChanged,
+		mailer:                     opts.Mailer,
 	}
 	if opts.OnPreferencesChanged != nil {
 		svc.onPreferencesChanged = []PreferencesChangedHook{opts.OnPreferencesChanged}

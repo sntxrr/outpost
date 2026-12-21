@@ -37,7 +37,7 @@ docs-screenshots:
 oasdiff:
 	scripts/check-api-break --base "$(BASE)" --spec "$(OPENAPI)"
 
-.PHONY: build build-binary build-release test-smoke check-bundle check-licenses
+.PHONY: build build-binary build-release test-smoke check-bundle check-licenses check-licenses-push-relay
 
 build:
 	npm --prefix web ci
@@ -47,6 +47,8 @@ build-binary:
 	npm --prefix web run build
 	CGO_ENABLED=0 go build -tags webui -o outpost ./cmd/outpost
 	CGO_ENABLED=0 go build -o outpost-fakemail ./cmd/outpost-fakemail
+	CGO_ENABLED=0 go build -o outpost-push-relay ./cmd/outpost-push-relay
+	CGO_ENABLED=0 go build -o outpost-fakepush ./cmd/outpost-fakepush
 
 # Builds the three standalone static binaries, the notices bundle and SHA256SUMS.
 # Example: make build-release TAG=v1.0.0-rc.1 [OUT=bin/release/v1.0.0-rc.1] [TARGETS=linux/amd64]
@@ -74,8 +76,12 @@ test-smoke: build-binary
 check-bundle:
 	npm --prefix web run check:bundle
 
+# Checks Go third-party licenses for the standalone Push Relay binary (reused by push-relay-release.yml).
+check-licenses-push-relay:
+	CGO_ENABLED=0 go run github.com/google/go-licenses/v2@v2.0.1 check --allowed_licenses=$(GO_LICENSES) $(GO_LICENSES_IGNORE) ./cmd/outpost-push-relay
+
 # Run after build-binary so Go can load the production embed.FS package.
-check-licenses:
+check-licenses: check-licenses-push-relay
 	CGO_ENABLED=0 GOFLAGS=-tags=webui go run github.com/google/go-licenses/v2@v2.0.1 check --allowed_licenses=$(GO_LICENSES) $(GO_LICENSES_IGNORE) ./cmd/outpost
 	npm --prefix web run check:licenses
 	npm --prefix mobile run check:licenses
@@ -126,7 +132,7 @@ dev-logs:
 dev-address:
 	@go run ./cmd/outpost-dev address
 
-.PHONY: preflight-setup ci-go ci-go-vet ci-go-rest ci-go-app ci-go-drive ci-contract ci-contract-checks ci-mobile-checks check-node-version test-check-node-version ci-e2e test-go-test-shard test-interop interop-setup check-interop-scripts check-new-tests check-new-tests-fast test-check-new-tests pre-pr test-pre-pr test-report-flakes test-loaded test-build-release test-ghcr-manifest test-check-vulns test-check-api-break test-release-upgrade lint-workflows preflight
+.PHONY: preflight-setup ci-go ci-go-vet ci-go-rest ci-go-app ci-go-drive ci-contract ci-contract-checks ci-mobile-checks check-node-version test-check-node-version ci-e2e test-go-test-shard test-interop interop-setup check-interop-scripts check-new-tests check-new-tests-fast test-check-new-tests pre-pr test-pre-pr test-report-flakes test-loaded test-build-release test-ghcr-manifest test-check-vulns test-check-api-break test-release-upgrade test-mobile-compat lint-workflows preflight
 
 # Set PLAYWRIGHT_INSTALL_FLAGS=--with-deps on Linux hosts that need Chromium system libraries.
 preflight-setup:
@@ -257,6 +263,10 @@ test-check-api-break:
 test-release-upgrade:
 	python3 -I scripts/test-release-upgrade.test.py
 
+# Lints scripts/test-mobile-compat.sh and exercises ADR-0037 two-edge compat & workflow guards.
+test-mobile-compat:
+	scripts/test-mobile-compat.test.sh
+
 .PHONY: check-deploy test-check-deploy test-check-binary check-packaging
 
 # Validates deploy/docker-compose.yml and the systemd units, skipping a
@@ -313,7 +323,8 @@ ci-contract-checks:
 	$(MAKE) -j$(CONTRACT_JOBS) check-interop-scripts \
 		test-go-test-shard test-build-release test-ghcr-manifest \
 		test-check-vulns test-check-api-break test-release-upgrade test-check-deploy \
-		test-check-binary test-check-new-tests test-pre-pr test-report-flakes
+		test-check-binary test-check-new-tests test-pre-pr test-report-flakes \
+		test-mobile-compat
 	$(MAKE) check-openapi
 	$(MAKE) check-config-docs
 	npm --prefix web test

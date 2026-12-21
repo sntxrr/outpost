@@ -160,8 +160,11 @@ export {
 } from './OverlayDetailHost';
 export {
   consumeSettingsSectionRequest,
+  getLastSelectedSettingsSection,
   requestSettingsSection,
+  resetLastSelectedSettingsSection,
   resetSettingsSectionRequest,
+  setLastSelectedSettingsSection,
   subscribeSettingsSectionRequests,
   takePendingSettingsSectionRequest,
   useRequestedSettingsSection,

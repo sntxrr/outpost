@@ -804,7 +804,7 @@ describe('Wave 2 Calendar Pending Changes integration against live outpost + out
     assert.equal(canQueueCalendarEventResponse(activeCapabilities), false);
     assert.equal(
       getCalendarResponseCapabilityNotice(activeCapabilities),
-      'Needs Outpost server 1.1.0 or later',
+      'Needs Outpost server 1.0.4 or later',
     );
     await assert.rejects(
       () =>
@@ -817,7 +817,7 @@ describe('Wave 2 Calendar Pending Changes integration against live outpost + out
         }),
       (err: unknown) =>
         err instanceof CalendarResponseCapabilityRequiredError &&
-        err.notice === 'Needs Outpost server 1.1.0 or later',
+        err.notice === 'Needs Outpost server 1.0.4 or later',
     );
 
     const rsvpRecord = await enqueueCalendarEventResponse(engine, stagingStore, {
@@ -834,7 +834,7 @@ describe('Wave 2 Calendar Pending Changes integration against live outpost + out
       gatedSnap.items[0]?.lastErrorCode,
       CALENDAR_QUEUE_ERROR_CODES.CAPABILITY_REQUIRED_RESPONSE_IDEMPOTENCY,
     );
-    assert.match(gatedSnap.items[0]?.lastError ?? '', /Needs Outpost server 1\.1\.0 or later/);
+    assert.match(gatedSnap.items[0]?.lastError ?? '', /Needs Outpost server 1\.0\.4 or later/);
     assert.equal(responseTrace.length, 0, 'Must send ZERO HTTP requests when capability is missing');
 
     // Part B: Another device edits the event (bumping ETag), capability is enabled,

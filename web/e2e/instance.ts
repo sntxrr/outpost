@@ -15,6 +15,36 @@ import { startHTTPSProxy } from './tls';
 
 const binary = fileURLToPath(new URL('../../outpost', import.meta.url));
 const fakeMailBinary = fileURLToPath(new URL('../../outpost-fakemail', import.meta.url));
+const pushRelayBinary = fileURLToPath(new URL('../../outpost-push-relay', import.meta.url));
+const fakePushBinary = fileURLToPath(new URL('../../outpost-fakepush', import.meta.url));
+
+export type PushRelayInstanceDiagnostic = {
+  relay_instance_id: string;
+  outpost_version: string;
+  enrolled_at: string;
+  last_seen_at: string;
+  revoked: boolean;
+  revoked_at?: string;
+  revoked_reason?: string;
+  has_contact_email: boolean;
+  active_devices: number;
+};
+
+export type PushRelayServer = {
+  relayURL: string;
+  caFile: string;
+  adminURL: string;
+  fakePushControlURL: string;
+  apnsURL: string;
+  fcmURL: string;
+  publishNotice: (id: string, text: string) => Promise<{ id: string; text: string; published_at: string }>;
+  retireNotice: (id: string) => Promise<void>;
+  revokeInstance: (relayInstanceID: string, reason?: string) => Promise<void>;
+  unrevokeInstance: (relayInstanceID: string) => Promise<void>;
+  listInstances: () => Promise<PushRelayInstanceDiagnostic[]>;
+  fakePushRequests: (service?: 'apns' | 'fcm') => Promise<unknown[]>;
+  resetFakePush: () => Promise<void>;
+};
 
 type DriveSeed = { email: string; password: string };
 
@@ -77,6 +107,7 @@ export const test = base.extend<{
   driveMaxSimpleUploadBytes: number | null; driveTUSChunkBytes: number | null;
   fakeMailSMTPMaxMessageBytes: number | null; fakeMailSMTPAllowNoAuth: boolean; fakeMail: FakeMailServer;
   oidcProvider: boolean; idp: FakeOIDCProvider | null;
+  pushRelayEnabled: boolean; pushRelay: PushRelayServer | null;
 }>({
   launchOptions: [async ({ launchOptions }, use) => {
     const spkiHash = process.env.OUTPOST_E2E_TLS_SPKI_HASH?.trim();
@@ -89,6 +120,8 @@ export const test = base.extend<{
   httpsProxy: [true, { option: true }],
   /** Starts a fake OpenID provider, `idp`, that the Instance trusts. */
   oidcProvider: [false, { option: true }],
+  /** Starts a loopback `outpost-fakepush` + `outpost-push-relay` pair and wires `OUTPOST_MOBILE_PUSH_RELAY_*`. */
+  pushRelayEnabled: [false, { option: true }],
   driveSeed: [null, { option: true }],
   preSeedAdmin: [false, { option: true }],
   extraEnv: [null, { option: true }],
@@ -117,7 +150,213 @@ export const test = base.extend<{
       await provider.close();
     }
   },
-  origin: async ({ httpsProxy, dataDir, driveSeed, preSeedAdmin, extraEnv, driveArchiveMaxEntries, managedStorageSlug, driveMaxSimpleUploadBytes, driveTUSChunkBytes, idp }, use, testInfo) => {
+  pushRelay: async ({ pushRelayEnabled }, use, testInfo) => {
+    if (!pushRelayEnabled) return use(null);
+    const relayDir = await mkdtemp(join(tmpdir(), 'outpost-push-relay-'));
+    const fakePush = spawn(fakePushBinary, ['-artifacts-dir', join(relayDir, 'fakepush')], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let fakePushLogs = '';
+    let fakePushReady: {
+      apns_url: string;
+      apns_sandbox_url: string;
+      fcm_url: string;
+      control_url: string;
+      ca_file: string;
+      apns_key_file: string;
+      apns_team_id: string;
+      apns_key_id: string;
+      fcm_credentials_file: string;
+      fcm_project_id: string;
+    } | undefined;
+    const fakePushClosed = new Promise<void>((resolve) => fakePush.once('close', () => resolve()));
+    fakePush.on('error', (error) => { fakePushLogs += error.message + '\n'; });
+    fakePush.stderr.on('data', (data) => { fakePushLogs += String(data); });
+    const fakePushStdout = createInterface({ input: fakePush.stdout });
+    fakePushStdout.on('line', (line) => {
+      fakePushLogs += line + '\n';
+      if (!line.startsWith('{')) return;
+      const entry = JSON.parse(line);
+      if (entry.msg === 'listening') fakePushReady = entry;
+    });
+
+    let relayChild: ReturnType<typeof spawn> | undefined;
+    let relayClosed: Promise<void> | undefined;
+    let relayStdout: ReturnType<typeof createInterface> | undefined;
+    let relayLogs = '';
+
+    try {
+      await expect.poll(async () => {
+        if (fakePushReady) {
+          try {
+            const response = await fetch(fakePushReady.control_url + '/readyz', { signal: AbortSignal.timeout(1_000) });
+            if (response.ok) return 'ready';
+          } catch {
+            // Socket can bind briefly before serving requests.
+          }
+        }
+        return fakePush.exitCode === null && fakePush.signalCode === null ? 'starting' : 'exited';
+      }, { message: 'outpost-fakepush becomes ready (build it with make build-binary)', timeout: 10_000, intervals: [15, 25, 50, 100] })
+        .toBe('ready');
+
+      const fp = fakePushReady!;
+      const relayCAOut = join(relayDir, 'relay-ca.pem');
+      relayChild = spawn(pushRelayBinary, [
+        'serve',
+        '-listen', '127.0.0.1:0',
+        '-db', join(relayDir, 'push-relay.db'),
+        '-admin-listen', '127.0.0.1:0',
+        '-tls-self-signed',
+        '-tls-ca-out', relayCAOut,
+        '-prune-interval', '0',
+        '-upstream-ca-file', fp.ca_file,
+        '-apns-key-file', fp.apns_key_file,
+        '-apns-team-id', fp.apns_team_id,
+        '-apns-key-id', fp.apns_key_id,
+        '-apns-bundle-ids', 'com.tumbleweedlabs.outpost,com.tumbleweedlabs.outpost.dev',
+        '-apns-production-url', fp.apns_url,
+        '-apns-development-url', fp.apns_sandbox_url,
+        '-fcm-credentials-file', fp.fcm_credentials_file,
+        '-fcm-project-id', fp.fcm_project_id,
+        '-fcm-package-ids', 'com.tumbleweedlabs.outpost,com.tumbleweedlabs.outpost.dev',
+        '-fcm-endpoint', fp.fcm_url,
+      ], {
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      let relayReady: {
+        url: string;
+        ca_file: string;
+        admin_url: string;
+      } | undefined;
+      relayClosed = new Promise<void>((resolve) => relayChild!.once('close', () => resolve()));
+      relayChild.on('error', (error) => { relayLogs += error.message + '\n'; });
+      relayChild.stderr?.on('data', (data) => { relayLogs += String(data); });
+      relayStdout = createInterface({ input: relayChild.stdout! });
+      relayStdout.on('line', (line) => {
+        relayLogs += line + '\n';
+        if (!line.startsWith('{')) return;
+        const entry = JSON.parse(line);
+        if (entry.msg === 'listening') relayReady = entry;
+      });
+
+      await expect.poll(async () => {
+        if (relayReady?.admin_url) {
+          try {
+            const response = await fetch(relayReady.admin_url + '/readyz', { signal: AbortSignal.timeout(1_000) });
+            if (response.ok) return 'ready';
+          } catch {
+            // Socket can bind briefly before serving requests.
+          }
+        }
+        return relayChild!.exitCode === null && relayChild!.signalCode === null ? 'starting' : 'exited';
+      }, { message: 'outpost-push-relay becomes ready (build it with make build-binary)', timeout: 10_000, intervals: [15, 25, 50, 100] })
+        .toBe('ready');
+
+      const info = relayReady!;
+      const server: PushRelayServer = {
+        relayURL: info.url,
+        caFile: info.ca_file || relayCAOut,
+        adminURL: info.admin_url,
+        fakePushControlURL: fp.control_url,
+        apnsURL: fp.apns_url,
+        fcmURL: fp.fcm_url,
+        async publishNotice(id, text) {
+          const response = await fetch(info.admin_url + '/admin/v1/notices', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ id, text }),
+          });
+          if (!response.ok) {
+            throw new Error(`pushRelay publishNotice failed (${response.status}): ${await response.text()}`);
+          }
+          return response.json() as Promise<{ id: string; text: string; published_at: string }>;
+        },
+        async retireNotice(id) {
+          const response = await fetch(`${info.admin_url}/admin/v1/notices/${encodeURIComponent(id)}/retire`, {
+            method: 'POST',
+          });
+          if (!response.ok) {
+            throw new Error(`pushRelay retireNotice failed (${response.status}): ${await response.text()}`);
+          }
+        },
+        async revokeInstance(relayInstanceID, reason) {
+          const response = await fetch(`${info.admin_url}/admin/v1/instances/${encodeURIComponent(relayInstanceID)}/revoke`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(reason ? { reason } : {}),
+          });
+          if (!response.ok) {
+            throw new Error(`pushRelay revokeInstance failed (${response.status}): ${await response.text()}`);
+          }
+        },
+        async unrevokeInstance(relayInstanceID) {
+          const response = await fetch(`${info.admin_url}/admin/v1/instances/${encodeURIComponent(relayInstanceID)}/unrevoke`, {
+            method: 'POST',
+          });
+          if (!response.ok) {
+            throw new Error(`pushRelay unrevokeInstance failed (${response.status}): ${await response.text()}`);
+          }
+        },
+        async listInstances() {
+          const response = await fetch(info.admin_url + '/admin/v1/instances');
+          if (!response.ok) {
+            throw new Error(`pushRelay listInstances failed (${response.status}): ${await response.text()}`);
+          }
+          const body = await response.json() as { instances?: PushRelayInstanceDiagnostic[] };
+          return body.instances ?? [];
+        },
+        async fakePushRequests(service) {
+          const query = service ? '?' + new URLSearchParams({ service }).toString() : '';
+          const response = await fetch(fp.control_url + '/requests' + query);
+          if (!response.ok) {
+            throw new Error(`fakePush requests failed (${response.status}): ${await response.text()}`);
+          }
+          const body = await response.json() as { requests?: unknown[] };
+          return body.requests ?? [];
+        },
+        async resetFakePush() {
+          const response = await fetch(fp.control_url + '/reset', { method: 'POST' });
+          if (!response.ok) {
+            throw new Error(`fakePush reset failed (${response.status}): ${await response.text()}`);
+          }
+        },
+      };
+      await use(server);
+    } finally {
+      const stopProcess = async (proc: ReturnType<typeof spawn> | undefined, closed: Promise<void> | undefined) => {
+        if (!proc || !closed) return;
+        proc.kill('SIGTERM');
+        const timeout = new AbortController();
+        try {
+          const stopped = await Promise.race([
+            closed.then(() => true),
+            setTimeout(5_000, false, { signal: timeout.signal }),
+          ]);
+          if (!stopped) {
+            proc.kill('SIGKILL');
+            await closed;
+          }
+        } finally {
+          timeout.abort();
+        }
+      };
+      try {
+        await Promise.all([
+          stopProcess(relayChild, relayClosed),
+          stopProcess(fakePush, fakePushClosed),
+        ]);
+      } finally {
+        relayStdout?.close();
+        fakePushStdout.close();
+        if (testInfo.status !== testInfo.expectedStatus) {
+          await testInfo.attach('push-relay.log', { body: relayLogs, contentType: 'text/plain' });
+          await testInfo.attach('fakepush.log', { body: fakePushLogs, contentType: 'text/plain' });
+        }
+        await rm(relayDir, { force: true, recursive: true });
+      }
+    }
+  },
+  origin: async ({ httpsProxy, dataDir, driveSeed, preSeedAdmin, extraEnv, driveArchiveMaxEntries, managedStorageSlug, driveMaxSimpleUploadBytes, driveTUSChunkBytes, idp, pushRelay }, use, testInfo) => {
     const proxy = httpsProxy ? await startHTTPSProxy() : null;
     try {
       const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('OUTPOST_')));
@@ -150,6 +389,10 @@ export const test = base.extend<{
           ...(managedStorageSlug ? { OUTPOST_WORKSPACE_LOCAL_ROOTS: JSON.stringify({ [managedStorageSlug]: '' }) } : {}),
           ...(driveMaxSimpleUploadBytes === null ? {} : { OUTPOST_DRIVE_MAX_SIMPLE_UPLOAD_BYTES: String(driveMaxSimpleUploadBytes) }),
           ...(driveTUSChunkBytes === null ? {} : { OUTPOST_DRIVE_TUS_CHUNK_BYTES: String(driveTUSChunkBytes) }),
+          ...(pushRelay ? {
+            OUTPOST_MOBILE_PUSH_RELAY_URL: pushRelay.relayURL,
+            OUTPOST_MOBILE_PUSH_RELAY_CA_FILE: pushRelay.caFile,
+          } : {}),
           ...(extraEnv ?? {}),
           // Go on Linux reads trusted roots from here, so the Instance trusts the fake provider.
           ...(idp ? { SSL_CERT_FILE: idp.certPath } : {}),

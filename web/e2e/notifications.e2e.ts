@@ -1,8 +1,27 @@
+import { createHash, generateKeyPairSync, sign } from 'node:crypto';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import type { Page } from '@playwright/test';
-import { admin, connectLocalBridgeMailAccount, expect, newTestContext, post, setPreferences, test } from './instance';
+import { DatabaseSync } from 'node:sqlite';
+import type { BrowserContext, Page } from '@playwright/test';
+import { admin, connectLocalBridgeMailAccount, expect, newTestContext, post, setPreferences, test, type PushRelayServer } from './instance';
 import type { components } from '../src/api/schema';
+
+function readPushNotificationRef(
+  dataDir: string,
+  resourceID: string,
+): { reference: string; collapse_id: string } | null {
+  const database = new DatabaseSync(join(dataDir, 'outpost.db'), { readOnly: true });
+  try {
+    const row = database
+      .prepare(
+        'SELECT reference, collapse_id FROM push_notification_refs WHERE resource_id = ? ORDER BY created_at DESC LIMIT 1',
+      )
+      .get(resourceID) as { reference: string; collapse_id: string } | undefined;
+    return row ?? null;
+  } finally {
+    database.close();
+  }
+}
 
 test.use({ preSeedAdmin: true });
 
@@ -670,9 +689,10 @@ test.describe('Web Push', () => {
   await installFakePushManager(page, 'https://fcm.googleapis.com/fcm/send/e2e-settings-browser');
 
   await page.goto('/settings/notifications');
-  const browsersSection = page.getByTestId('push-browsers-section');
-  await expect(browsersSection).toBeVisible();
-  await expect(browsersSection.getByTestId('push-browsers-empty')).toBeVisible();
+  const devicesSection = page.getByTestId('push-devices-section');
+  const currentDeviceRow = devicesSection.locator('[data-testid="push-device-row"][data-current="true"]');
+  await expect(devicesSection).toBeVisible();
+  await expect(currentDeviceRow).toHaveCount(0);
 
   // Turning on Calendar desktop notifications signs this browser up with no extra steps.
   const calSection = page.locator('#calendar-reminders');
@@ -680,21 +700,20 @@ test.describe('Web Push', () => {
   await calSwitch.click();
   await expect(calSwitch).toBeChecked();
 
-  const browserRows = browsersSection.getByTestId('push-browser-row');
-  await expect(browserRows).toHaveCount(1);
-  await expect(browserRows.first()).toContainText('This browser');
+  await expect(currentDeviceRow).toHaveCount(1);
+  await expect(currentDeviceRow.first()).toContainText('This device');
 
   // Persists across reload.
   await page.reload();
-  await expect(browsersSection.getByTestId('push-browser-row')).toHaveCount(1);
+  await expect(currentDeviceRow).toHaveCount(1);
 
   // Removing the browser deletes the sign-up.
-  await browsersSection.getByRole('button', { name: /^Remove / }).click();
-  await expect(browsersSection.getByTestId('push-browsers-empty')).toBeVisible();
+  await currentDeviceRow.getByRole('button', { name: /^Remove / }).click();
+  await expect(currentDeviceRow).toHaveCount(0);
 
   // Re-sign up this browser, then sign out -> sign-out removes this browser's sign-up.
-  await browsersSection.getByRole('button', { name: 'Sign up this browser' }).click();
-  await expect(browsersSection.getByTestId('push-browser-row')).toHaveCount(1);
+  await devicesSection.getByRole('button', { name: 'Sign up this browser' }).click();
+  await expect(currentDeviceRow).toHaveCount(1);
 
   await page.getByRole('button', { name: 'User menu' }).click();
   await page.getByRole('menuitem', { name: 'Sign out' }).click();
@@ -702,7 +721,7 @@ test.describe('Web Push', () => {
 
   await post(context, origin, '/auth/login', { identifier: admin.email, password: admin.password });
   await page.goto('/settings/notifications');
-  await expect(page.getByTestId('push-browsers-empty')).toBeVisible();
+  await expect(currentDeviceRow).toHaveCount(0);
 
   // Admin turns Web Push off -> Settings -> Notifications explains why and falls back to tab-open mode.
   await post(context, origin, '/auth/step-up', { password: admin.password });
@@ -760,7 +779,7 @@ test('delivers Web Push via CDP ServiceWorker.deliverPushMessage, opens target o
   const swPromise = context.waitForEvent('serviceworker');
   await page.goto('/settings/notifications');
   await page.locator('#calendar-reminders').getByRole('switch', { name: 'Desktop notifications' }).click();
-  await expect(page.getByTestId('push-browser-row')).toHaveCount(1);
+  await expect(page.locator('[data-testid="push-device-row"][data-current="true"]')).toHaveCount(1);
 
   const sw = await swPromise;
   registrationId = registrationId || await registrationReady;
@@ -934,6 +953,7 @@ test('delivers Web Push via CDP ServiceWorker.deliverPushMessage, opens target o
     page,
     context,
     origin,
+    dataDir,
     fakeMail,
   }) => {
     await post(context, origin, '/auth/setup', admin);
@@ -1028,7 +1048,7 @@ test('delivers Web Push via CDP ServiceWorker.deliverPushMessage, opens target o
     const mailSwitch = page.locator('#mail-notifications').getByRole('switch', { name: 'New mail notifications' });
     await mailSwitch.click();
     await expect(mailSwitch).toBeChecked();
-    await expect(page.getByTestId('push-browser-row')).toHaveCount(1);
+    await expect(page.locator('[data-testid="push-device-row"][data-current="true"]')).toHaveCount(1);
 
     const sw = await swPromise;
     registrationId = registrationId || await registrationReady;
@@ -1106,11 +1126,24 @@ test('delivers Web Push via CDP ServiceWorker.deliverPushMessage, opens target o
     await expect(page.getByRole('link', { name: /Mail/ })).toContainText('2');
     expect(await getTabNotifications()).toEqual([]);
 
-    // Deliver the zero-content Web Push payload via CDP -> SW fetches details and displays notification.
+    // Wait for the server to allocate a random prf_.../op_... reference for firstMsg,
+    // then deliver that zero-content random-reference Web Push payload via CDP.
+    let firstRef: { reference: string; collapse_id: string } | null = null;
+    await expect.poll(() => {
+      firstRef = readPushNotificationRef(dataDir, firstMsg!.id);
+      return Boolean(firstRef);
+    }).toBe(true);
+    expect(firstRef!.reference).toMatch(/^prf_[A-Za-z0-9_-]{24}$/);
+    expect(firstRef!.collapse_id).toMatch(/^op_[A-Za-z0-9_-]{24}$/);
+
     await cdp.send('ServiceWorker.deliverPushMessage', {
       origin,
       registrationId,
-      data: JSON.stringify({ type: 'mail', id: firstMsg!.id }),
+      data: JSON.stringify({
+        type: 'mail',
+        reference: firstRef!.reference,
+        collapse_id: firstRef!.collapse_id,
+      }),
     });
     await expect.poll(getSWNotifications).toEqual([
       expect.objectContaining({
@@ -1120,6 +1153,8 @@ test('delivers Web Push via CDP ServiceWorker.deliverPushMessage, opens target o
         data: expect.objectContaining({
           type: 'mail',
           target_id: firstMsg!.thread_id || firstMsg!.id,
+          reference: firstRef!.reference,
+          collapse_id: firstRef!.collapse_id,
         }),
       }),
     ]);
@@ -1148,14 +1183,18 @@ test('delivers Web Push via CDP ServiceWorker.deliverPushMessage, opens target o
     await expect.poll(async () => (await getSWNotifications()).length).toBe(0);
 
     // The focused /mail tab is now viewing firstMsg (even after ?message= was
-    // stripped from the URL): pushing firstMsg again must be skipped after the
+    // stripped from the URL): pushing firstRef again must be skipped after the
     // SW checks the focused tab, while pushing a different message MUST show.
     await page.bringToFront();
     const checksBefore = await page.evaluate(() => (window as unknown as { __swTargetChecks: number }).__swTargetChecks);
     await cdp.send('ServiceWorker.deliverPushMessage', {
       origin,
       registrationId,
-      data: JSON.stringify({ type: 'mail', id: firstMsg!.id }),
+      data: JSON.stringify({
+        type: 'mail',
+        reference: firstRef!.reference,
+        collapse_id: firstRef!.collapse_id,
+      }),
     });
     await expect.poll(() => page.evaluate(() => (window as unknown as { __swTargetChecks: number }).__swTargetChecks))
       .toBeGreaterThan(checksBefore);
@@ -1175,10 +1214,20 @@ test('delivers Web Push via CDP ServiceWorker.deliverPushMessage, opens target o
       return Boolean(secondMsg);
     }).toBe(true);
 
+    let secondRef: { reference: string; collapse_id: string } | null = null;
+    await expect.poll(() => {
+      secondRef = readPushNotificationRef(dataDir, secondMsg!.id);
+      return Boolean(secondRef);
+    }).toBe(true);
+
     await cdp.send('ServiceWorker.deliverPushMessage', {
       origin,
       registrationId,
-      data: JSON.stringify({ type: 'mail', id: secondMsg!.id }),
+      data: JSON.stringify({
+        type: 'mail',
+        reference: secondRef!.reference,
+        collapse_id: secondRef!.collapse_id,
+      }),
     });
     await expect.poll(getSWNotifications).toEqual([
       expect.objectContaining({
@@ -1320,7 +1369,7 @@ test('delivers Web Push via CDP ServiceWorker.deliverPushMessage, opens target o
     // Register the real /sw.js so navigator.serviceWorker.getRegistration('/') resolves.
     await page.goto('/settings/notifications');
     await page.locator('#calendar-reminders').getByRole('switch', { name: 'Desktop notifications' }).click();
-    await expect(page.getByTestId('push-browser-row')).toHaveCount(1);
+    await expect(page.locator('[data-testid="push-device-row"][data-current="true"]')).toHaveCount(1);
     await page.evaluate(async () => {
       await navigator.serviceWorker.ready;
     });
@@ -1363,5 +1412,526 @@ test('delivers Web Push via CDP ServiceWorker.deliverPushMessage, opens target o
 
     await page.goto('/drive');
     await expect.poll(getActiveTags).toEqual([mailUnreadTag]);
+  });
+
+  test('runs next-push sweep via /api/v1/push/notifications/status and uses collapse_id for 404 fallback tags', async ({
+    page,
+    context,
+    origin,
+    dataDir,
+    fakeMail,
+  }) => {
+    await post(context, origin, '/auth/setup', admin);
+    await context.grantPermissions(['notifications'], { origin });
+    await installFakePushManager(page, 'https://nonexistent-e2e.push.services.mozilla.com/wpush/v2/e2e-next-push-sweep');
+
+    const mailAccount = await connectLocalBridgeMailAccount(context, origin, fakeMail, { name: 'Personal' });
+    await post(context, origin, `/mail/accounts/${mailAccount.id}/sync`);
+
+    const cdp = await context.newCDPSession(page);
+    await cdp.send('ServiceWorker.enable');
+    let registrationId = '';
+    const wantScope = origin + '/';
+    const registrationReady = new Promise<string>((resolve) => {
+      cdp.on('ServiceWorker.workerRegistrationUpdated', (params) => {
+        for (const reg of params.registrations) {
+          if (!reg.isDeleted && reg.scopeURL === wantScope) {
+            registrationId = reg.registrationId;
+            resolve(reg.registrationId);
+          }
+        }
+      });
+    });
+
+    const swPromise = context.waitForEvent('serviceworker');
+    await page.goto('/settings/notifications');
+    const mailSwitch = page.locator('#mail-notifications').getByRole('switch', { name: 'New mail notifications' });
+    await mailSwitch.click();
+    await expect(mailSwitch).toBeChecked();
+    await expect(page.locator('[data-testid="push-device-row"][data-current="true"]')).toHaveCount(1);
+
+    const sw = await swPromise;
+    registrationId = registrationId || await registrationReady;
+    await page.evaluate(async () => {
+      await navigator.serviceWorker.ready;
+    });
+
+    // Instrument both showNotification and getNotifications in the SW so
+    // /sw.js's real next-push sweep sees active notifications and closes resolved ones.
+    await sw.evaluate(() => {
+      type CapturedNotification = { title: string; body: string; tag: string; data: unknown; closed: boolean; close: () => void };
+      const swGlobal = self as unknown as {
+        registration: ServiceWorkerRegistration;
+        __shownNotifications: CapturedNotification[];
+      };
+      swGlobal.__shownNotifications = [];
+      const origShow = swGlobal.registration.showNotification.bind(swGlobal.registration);
+      swGlobal.registration.showNotification = async (title: string, options?: NotificationOptions) => {
+        const record: CapturedNotification = {
+          title,
+          body: options?.body ?? '',
+          tag: options?.tag ?? '',
+          data: options?.data ?? null,
+          closed: false,
+          close() {
+            record.closed = true;
+            swGlobal.__shownNotifications = swGlobal.__shownNotifications.filter((n) => n !== record);
+          },
+        };
+        if (record.tag) {
+          swGlobal.__shownNotifications = swGlobal.__shownNotifications.filter((n) => n.tag !== record.tag);
+        }
+        swGlobal.__shownNotifications.push(record);
+        try {
+          await origShow(title, options);
+        } catch {
+          // Expected in headless shell without a native notification daemon.
+        }
+      };
+      swGlobal.registration.getNotifications = async (filter?: GetNotificationOptions) => {
+        return swGlobal.__shownNotifications.filter(
+          (n) => !n.closed && (!filter?.tag || n.tag === filter.tag),
+        ) as unknown as Notification[];
+      };
+    });
+
+    const getSWNotifications = () => sw.evaluate(() => {
+      const swGlobal = self as unknown as {
+        __shownNotifications: Array<{ title: string; body: string; tag: string; data: unknown }>;
+      };
+      return swGlobal.__shownNotifications.map(({ title, body, tag, data }) => ({ title, body, tag, data }));
+    });
+
+    const findMessageBySubject = async (subject: string) => {
+      const resp = await context.request.get(origin + '/api/v1/mail/messages?view=all_inboxes&limit=20&sort=newest');
+      await expect(resp).toBeOK();
+      const body = await resp.json() as { items?: Array<{ id: string; subject: string }> };
+      return body.items?.find((m) => m.subject === subject);
+    };
+
+    // Deliver two unread emails so the server allocates random push references for both.
+    await page.goto('/drive');
+    await fakeMail.deliverMessage({
+      from: 'Samira <samira@external.example>',
+      subject: 'Will be read before next push',
+      body: 'Read on another device.',
+      headers: { 'Message-ID': '<e2e-sweep-1@external.example>' },
+    });
+    await fakeMail.deliverMessage({
+      from: 'Grace <grace@external.example>',
+      subject: 'Stays unread across sweep',
+      body: 'Remains unread.',
+      headers: { 'Message-ID': '<e2e-sweep-2@external.example>' },
+    });
+    await post(context, origin, `/mail/accounts/${mailAccount.id}/sync`);
+
+    let readMsg: { id: string; subject: string } | undefined;
+    let unreadMsg: { id: string; subject: string } | undefined;
+    await expect.poll(async () => {
+      readMsg = await findMessageBySubject('Will be read before next push');
+      unreadMsg = await findMessageBySubject('Stays unread across sweep');
+      return Boolean(readMsg && unreadMsg);
+    }).toBe(true);
+
+    let ref1: { reference: string; collapse_id: string } | null = null;
+    let ref2: { reference: string; collapse_id: string } | null = null;
+    await expect.poll(() => {
+      ref1 = readPushNotificationRef(dataDir, readMsg!.id);
+      ref2 = readPushNotificationRef(dataDir, unreadMsg!.id);
+      return Boolean(ref1 && ref2);
+    }).toBe(true);
+
+    await cdp.send('ServiceWorker.deliverPushMessage', {
+      origin,
+      registrationId,
+      data: JSON.stringify({ type: 'mail', reference: ref1!.reference, collapse_id: ref1!.collapse_id }),
+    });
+    await cdp.send('ServiceWorker.deliverPushMessage', {
+      origin,
+      registrationId,
+      data: JSON.stringify({ type: 'mail', reference: ref2!.reference, collapse_id: ref2!.collapse_id }),
+    });
+    await expect.poll(async () => (await getSWNotifications()).map((n) => n.body).sort()).toEqual([
+      'Stays unread across sweep',
+      'Will be read before next push',
+    ]);
+
+    // Close the Outpost tab, mark the first email read on another device, and trigger a third push.
+    await page.goto('about:blank');
+    const markReadResp = await context.request.patch(origin + `/api/v1/mail/messages/${readMsg!.id}`, {
+      headers: { Origin: origin },
+      data: { is_read: true },
+    });
+    await expect(markReadResp).toBeOK();
+
+    await fakeMail.deliverMessage({
+      from: 'Ada <ada@external.example>',
+      subject: 'Triggers next-push sweep',
+      body: 'Sweeps resolved notifications.',
+      headers: { 'Message-ID': '<e2e-sweep-3@external.example>' },
+    });
+    await post(context, origin, `/mail/accounts/${mailAccount.id}/sync`);
+
+    let thirdMsg: { id: string; subject: string } | undefined;
+    await expect.poll(async () => {
+      thirdMsg = await findMessageBySubject('Triggers next-push sweep');
+      return Boolean(thirdMsg);
+    }).toBe(true);
+
+    let ref3: { reference: string; collapse_id: string } | null = null;
+    await expect.poll(() => {
+      ref3 = readPushNotificationRef(dataDir, thirdMsg!.id);
+      return Boolean(ref3);
+    }).toBe(true);
+
+    await cdp.send('ServiceWorker.deliverPushMessage', {
+      origin,
+      registrationId,
+      data: JSON.stringify({ type: 'mail', reference: ref3!.reference, collapse_id: ref3!.collapse_id }),
+    });
+
+    // Next-push sweep closes ref1 (marked read) while retaining ref2 (unread) and ref3 (new).
+    await expect.poll(async () => (await getSWNotifications()).map((n) => n.body).sort()).toEqual([
+      'Stays unread across sweep',
+      'Triggers next-push sweep',
+    ]);
+
+    // Unknown prf_... (404) shows "Open Outpost to view." under outpost-fallback-<collapse_id>, never "Sign in to view.".
+    const unknownRef = 'prf_AAAAAAAAAAAAAAAAAAAAAAAA';
+    const fallbackCollapseID = 'op_BBBBBBBBBBBBBBBBBBBBBBBB';
+    await cdp.send('ServiceWorker.deliverPushMessage', {
+      origin,
+      registrationId,
+      data: JSON.stringify({ type: 'mail', reference: unknownRef, collapse_id: fallbackCollapseID }),
+    });
+    await expect.poll(getSWNotifications).toContainEqual(
+      expect.objectContaining({
+        title: 'New mail',
+        body: 'Open Outpost to view.',
+        tag: `outpost-fallback-${fallbackCollapseID}`,
+        data: expect.objectContaining({
+          url: '/mail',
+          reference: unknownRef,
+          collapse_id: fallbackCollapseID,
+        }),
+      }),
+    );
+  });
+});
+
+type FakePushRecordedChallenge = {
+  device_token?: string;
+  body?: {
+    challenge_nonce?: string;
+    instance_id_hash?: string;
+    message?: {
+      data?: {
+        challenge_nonce?: string;
+        instance_id_hash?: string;
+      };
+    };
+  };
+};
+
+async function registerVerifiedMobilePushDevice(
+  context: BrowserContext,
+  origin: string,
+  pushRelay: PushRelayServer,
+  input: {
+    platform: 'ios' | 'android';
+    deviceLabel: string;
+    deviceToken: string;
+    osNotificationsEnabled?: boolean;
+  },
+): Promise<{ id: string }> {
+  const pairingResp = await context.request.post(origin + '/api/v1/me/security/mobile-pairing', {
+    headers: { Origin: origin },
+  });
+  await expect(pairingResp).toBeOK();
+  const pairing = (await pairingResp.json()) as { code: string };
+
+  const exchangeResp = await context.request.post(origin + '/api/v1/auth/mobile-pairing/exchange', {
+    data: {
+      code: pairing.code,
+      device_name: input.deviceLabel,
+      device_platform: input.platform,
+      app_version: '1.0.0',
+      mobile_protocol_revision: 1,
+    },
+  });
+  await expect(exchangeResp).toBeOK();
+  const tokens = (await exchangeResp.json()) as { access_token: string };
+
+  const { privateKey, publicKey } = generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+  const pubKeyB64URL = (publicKey.export({ type: 'spki', format: 'der' }) as Buffer).toString('base64url');
+  const appID = 'com.tumbleweedlabs.outpost';
+  const tokenHash = createHash('sha256').update(input.deviceToken).digest('hex');
+  const regPayload = Buffer.from(`outpost-push-register-v1\n${input.platform}\n${tokenHash}\n${appID}\n1`);
+  const regSig = sign('sha256', regPayload, privateKey).toString('base64url');
+
+  const regResp = await context.request.post(origin + '/api/v1/push/mobile/devices', {
+    headers: { Authorization: `Bearer ${tokens.access_token}` },
+    data: {
+      platform: input.platform,
+      device_token: input.deviceToken,
+      app_id: appID,
+      ...(input.platform === 'ios' ? { apns_environment: 'production' } : {}),
+      device_label: input.deviceLabel,
+      device_public_key_alg: 'ES256',
+      device_public_key: pubKeyB64URL,
+      key_counter: 1,
+      device_signature: regSig,
+      ...(input.osNotificationsEnabled === undefined ? {} : { os_notifications_enabled: input.osNotificationsEnabled }),
+      timezone: 'UTC',
+    },
+  });
+  await expect(regResp).toBeOK();
+  const registered = (await regResp.json()) as { device: { id: string } };
+
+  const service = input.platform === 'ios' ? 'apns' : 'fcm';
+  let nonce = '';
+  let instanceIDHash = '';
+  await expect.poll(async () => {
+    const reqs = (await pushRelay.fakePushRequests(service)) as FakePushRecordedChallenge[];
+    const match = [...reqs].reverse().find((r) => r.device_token === input.deviceToken);
+    nonce = match?.body?.challenge_nonce ?? match?.body?.message?.data?.challenge_nonce ?? '';
+    instanceIDHash = match?.body?.instance_id_hash ?? match?.body?.message?.data?.instance_id_hash ?? '';
+    return Boolean(nonce && instanceIDHash);
+  }).toBe(true);
+
+  const verifyPayload = Buffer.from(`outpost-push-challenge-v1\n${nonce}\n${tokenHash}\n${instanceIDHash}`);
+  const verifySig = sign('sha256', verifyPayload, privateKey).toString('base64url');
+  const verifyResp = await context.request.post(origin + `/api/v1/push/mobile/devices/${registered.device.id}/verify`, {
+    headers: { Authorization: `Bearer ${tokens.access_token}` },
+    data: {
+      challenge_nonce: nonce,
+      device_public_key_alg: 'ES256',
+      device_public_key: pubKeyB64URL,
+      device_signature: verifySig,
+    },
+  });
+  await expect(verifyResp).toBeOK();
+  return { id: registered.device.id };
+}
+
+function setMobileDeviceLastPushAt(dataDir: string, deviceID: string, timestamp: string) {
+  const database = new DatabaseSync(join(dataDir, 'outpost.db'));
+  try {
+    database.exec('PRAGMA busy_timeout = 5000');
+    database
+      .prepare('UPDATE mobile_push_devices SET created_at = ?, last_push_at = ?, last_seen_at = ? WHERE id = ?')
+      .run('2026-12-01T10:00:00Z', timestamp, timestamp, deviceID);
+  } finally {
+    database.close();
+  }
+}
+
+test.describe('Unified push devices', () => {
+  test.use({ preSeedAdmin: true, pushRelayEnabled: true, serviceWorkers: 'allow' });
+
+  test('lists browsers and mobile devices live with clutter control (>5 + Show all), per-device toggle, removal, updated cross-device copy, and Surface styles/Phone look', async ({
+    page,
+    context,
+    origin,
+    dataDir,
+    pushRelay,
+  }) => {
+    await post(context, origin, '/auth/setup', admin);
+    await context.grantPermissions(['notifications'], { origin });
+    await installFakePushManager(page, 'https://fcm.googleapis.com/fcm/send/e2e-unified-current-browser');
+
+    // Enroll mobile push against the real loopback Push Relay.
+    await post(context, origin, '/auth/step-up', { password: admin.password });
+    const enrollResp = await context.request.post(origin + '/api/v1/admin/mobile-push/enroll', {
+      headers: { Origin: origin },
+      data: { contact_email: '' },
+    });
+    await expect(enrollResp).toBeOK();
+
+    // Register 6 real verified mobile devices across iPhone, iPad, and Android with distinct recency timestamps.
+    const mobileSpecs: Array<{
+      platform: 'ios' | 'android';
+      deviceLabel: string;
+      deviceToken: string;
+      lastPushAt: string;
+      osNotificationsEnabled?: boolean;
+    }> = [
+      {
+        platform: 'ios',
+        deviceLabel: 'Work iPhone 16',
+        deviceToken: 'apns-e2e-unified-01',
+        lastPushAt: '2026-12-20T18:00:00Z',
+      },
+      {
+        platform: 'android',
+        deviceLabel: 'Pixel 9 Pro',
+        deviceToken: 'fcm-e2e-unified-02',
+        lastPushAt: '2026-12-20T17:00:00Z',
+      },
+      {
+        platform: 'ios',
+        deviceLabel: 'Studio iPad Air',
+        deviceToken: 'apns-e2e-unified-03',
+        lastPushAt: '2026-12-20T16:00:00Z',
+      },
+      {
+        platform: 'android',
+        deviceLabel: 'Galaxy S24',
+        deviceToken: 'fcm-e2e-unified-04',
+        lastPushAt: '2026-12-20T15:00:00Z',
+        osNotificationsEnabled: false,
+      },
+      {
+        platform: 'ios',
+        deviceLabel: 'Backup iPhone',
+        deviceToken: 'apns-e2e-unified-05',
+        lastPushAt: '2026-12-20T14:00:00Z',
+      },
+      {
+        platform: 'android',
+        deviceLabel: 'Oldest Travel Android',
+        deviceToken: 'fcm-e2e-unified-06',
+        lastPushAt: '2026-12-10T09:00:00Z',
+      },
+    ];
+
+    const registeredIDs = new Map<string, string>();
+    for (const spec of mobileSpecs) {
+      const created = await registerVerifiedMobilePushDevice(context, origin, pushRelay!, spec);
+      setMobileDeviceLastPushAt(dataDir, created.id, spec.lastPushAt);
+      registeredIDs.set(spec.deviceLabel, created.id);
+    }
+
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto('/settings/notifications');
+
+    const section = page.getByTestId('push-devices-section');
+    await expect(section).toBeVisible();
+    await expect(section.getByTestId('push-devices-prototype-preview')).toHaveCount(0);
+
+    // Sign up this browser so "This device" is pinned first alongside the 6 mobile devices (7 total).
+    await section.getByRole('button', { name: 'Sign up this browser' }).click();
+    const rows = section.getByTestId('push-device-row');
+    await expect(rows).toHaveCount(6); // This device + 5 most recently active others
+
+    // Verify updated cross-device copy on all 4 Workspace category switches (no stale desktop-only wording).
+    await expect(page.locator('#calendar-reminders')).toContainText('signed-up browsers, phones, and tablets');
+    await expect(page.locator('#mail-notifications')).toContainText('signed-up browsers, phones, and tablets when new mail reaches All Inboxes');
+    await expect(page.locator('#mail-followup-notifications')).toContainText('signed-up browsers, phones, and tablets when a Mail follow-up reminder becomes due');
+    await expect(page.locator('#tasks-notifications')).toContainText('signed-up browsers, phones, and tablets');
+
+    // Pinning + recency order: This device first, then Work iPhone 16 .. Backup iPhone; Oldest Travel Android hidden.
+    await expect(rows.nth(0)).toHaveAttribute('data-current', 'true');
+    await expect(rows.nth(0)).toContainText('This device');
+    await expect(rows.nth(0).getByTestId('push-device-mobile-switch')).toHaveCount(0);
+    await expect(rows.nth(1)).toContainText('Work iPhone 16');
+    await expect(rows.nth(1).getByTestId('push-device-kind')).toHaveText('iPhone');
+    await expect(rows.nth(2)).toContainText('Pixel 9 Pro');
+    await expect(rows.nth(2).getByTestId('push-device-kind')).toHaveText('Android');
+    await expect(rows.nth(3)).toContainText('Studio iPad Air');
+    await expect(rows.nth(3).getByTestId('push-device-kind')).toHaveText('iPad');
+    await expect(rows.nth(4)).toContainText('Galaxy S24');
+    await expect(rows.nth(4).getByTestId('push-device-status')).toContainText('System notifications turned off on device');
+    await expect(section).not.toContainText('Oldest Travel Android');
+
+    // Clutter control: Show all (7) reveals the hidden 6th mobile device, and Show fewer collapses back.
+    const showAllBtn = section.getByTestId('push-devices-show-all');
+    await expect(showAllBtn).toHaveText('Show all (7)');
+    await expect(showAllBtn).toHaveAttribute('aria-expanded', 'false');
+
+    await showAllBtn.click();
+    await expect(rows).toHaveCount(7);
+    await expect(showAllBtn).toHaveText('Show fewer');
+    await expect(showAllBtn).toHaveAttribute('aria-expanded', 'true');
+    await expect(rows.nth(6)).toContainText('Oldest Travel Android');
+
+    // Single Phone look (<768px): data-surface="phone", zero horizontal overflow, >=44px touch targets.
+    await page.setViewportSize({ width: 390, height: 844 });
+    await expect(page.locator('html')).toHaveAttribute('data-surface', 'phone');
+    const phoneMetrics = await page.evaluate(() => {
+      const removeBtn = document.querySelector('[data-testid="push-device-remove-button"]');
+      const toggleBtn = document.querySelector('[data-testid="push-devices-show-all"]');
+      return {
+        overflow: document.documentElement.scrollWidth - window.innerWidth,
+        removeHeight: removeBtn ? removeBtn.getBoundingClientRect().height : 0,
+        toggleHeight: toggleBtn ? toggleBtn.getBoundingClientRect().height : 0,
+      };
+    });
+    expect(phoneMetrics.overflow, 'phone overflow').toBeLessThanOrEqual(1);
+    expect(phoneMetrics.removeHeight).toBeGreaterThanOrEqual(44);
+    expect(phoneMetrics.toggleHeight).toBeGreaterThanOrEqual(44);
+
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await showAllBtn.click();
+    await expect(rows).toHaveCount(6);
+
+    // Per-device mobile push toggle persists via PATCH /api/v1/push/mobile/devices/{id}.
+    const iphoneRow = section.locator(`[data-device-id="${registeredIDs.get('Work iPhone 16')}"]`);
+    const iphoneSwitch = iphoneRow.getByTestId('push-device-mobile-switch');
+    await expect(iphoneSwitch).toBeChecked();
+
+    const patchOff = page.waitForResponse(
+      (res) => res.url().includes(`/api/v1/push/mobile/devices/${registeredIDs.get('Work iPhone 16')}`) && res.request().method() === 'PATCH' && res.ok(),
+    );
+    await iphoneSwitch.click();
+    await patchOff;
+    await expect(iphoneSwitch).not.toBeChecked();
+    await expect(iphoneRow).toHaveAttribute('data-paused', 'true');
+    await expect(iphoneRow.getByTestId('push-device-status')).toHaveText('Notifications paused');
+
+    await page.reload();
+    await expect(iphoneRow.getByTestId('push-device-mobile-switch')).not.toBeChecked();
+    await expect(iphoneRow.getByTestId('push-device-status')).toHaveText('Notifications paused');
+
+    const patchOn = page.waitForResponse(
+      (res) => res.url().includes(`/api/v1/push/mobile/devices/${registeredIDs.get('Work iPhone 16')}`) && res.request().method() === 'PATCH' && res.ok(),
+    );
+    await iphoneRow.getByTestId('push-device-mobile-switch').click();
+    await patchOn;
+    await expect(iphoneRow.getByTestId('push-device-mobile-switch')).toBeChecked();
+    await expect(iphoneRow.getByTestId('push-device-status')).toHaveCount(0);
+
+    // Removing one mobile device drops non-current count from 6 to 5 -> Show all disappears cleanly and persists across reload.
+    await showAllBtn.click();
+    await expect(rows).toHaveCount(7);
+    const oldestID = registeredIDs.get('Oldest Travel Android')!;
+    const deleteMobile = page.waitForResponse(
+      (res) => res.url().includes(`/api/v1/push/mobile/devices/${oldestID}`) && res.request().method() === 'DELETE' && res.status() === 204,
+    );
+    await section.getByRole('button', { name: 'Remove Oldest Travel Android' }).click();
+    await deleteMobile;
+    await expect(rows).toHaveCount(6);
+    await expect(section.getByTestId('push-devices-show-all')).toHaveCount(0);
+    await expect(section).not.toContainText('Oldest Travel Android');
+
+    // Removing This device (browser) calls DELETE /api/v1/push/subscriptions/{id} and persists across reload.
+    const deleteBrowser = page.waitForResponse(
+      (res) => res.url().includes('/api/v1/push/subscriptions/') && res.request().method() === 'DELETE' && res.status() === 204,
+    );
+    await section.locator('[data-testid="push-device-row"][data-current="true"]').getByTestId('push-device-remove-button').click();
+    await deleteBrowser;
+    await expect(section.locator('[data-testid="push-device-row"][data-current="true"]')).toHaveCount(0);
+    await expect(rows).toHaveCount(5);
+
+    await page.reload();
+    await expect(rows).toHaveCount(5);
+    await expect(section).not.toContainText('Oldest Travel Android');
+    await expect(section.locator('[data-testid="push-device-row"][data-current="true"]')).toHaveCount(0);
+
+    // Even when this browser blocks notifications, shared Workspace category switches stay enabled and save for phones & tablets.
+    await page.evaluate(() => {
+      sessionStorage.setItem('__outpost_test_notif_perm', 'denied');
+    });
+    await page.reload();
+    const calSwitch = page.locator('#calendar-reminders').getByRole('switch', { name: 'Desktop notifications' });
+    await expect(calSwitch).toBeEnabled();
+    await expect(calSwitch).not.toBeChecked();
+    await expect(calSwitch).toHaveAccessibleDescription(/Phones and tablets still follow this setting/);
+    const prefPatch = page.waitForResponse(
+      (res) => res.url().endsWith('/api/v1/me/preferences') && res.request().method() === 'PATCH' && res.ok(),
+    );
+    await calSwitch.click();
+    await prefPatch;
+    await expect(calSwitch).toBeChecked();
   });
 });

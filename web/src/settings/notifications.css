@@ -3,11 +3,7 @@
 @layer components.settings {
   .notification-settings { @apply grid gap-1; }
   .notification-push-off-note { @apply m-0 text-sm; }
-  .push-browser-current {
-    @apply ms-2 inline-block rounded-full px-2 py-0.5 text-xs font-medium;
-    background: color-mix(in oklab, var(--accent) 14%, transparent);
-    color: var(--accent);
-  }
+
   .badge-style-choices {
     display: flow-root;
     border: none;
@@ -22,4 +18,175 @@
   .badge-style-choice { @apply flex cursor-pointer items-center gap-2 text-sm; }
   .badge-style-choice:has(input:disabled) { cursor: default; }
   .badge-style-choice > input { accent-color: var(--accent, currentColor); }
+
+  /* Unified "Devices signed up for notifications" list (browsers + iOS + Android). */
+  .push-devices-section { @apply gap-2.5; }
+
+  .push-devices-list {
+    @apply mt-1;
+  }
+
+  .push-device-row {
+    @apply items-center gap-3 py-3;
+  }
+
+  .push-device-row[data-paused="true"] .push-device-info {
+    opacity: 0.78;
+  }
+
+  .push-device-info {
+    @apply flex min-w-0 flex-1 items-start gap-2.5;
+  }
+
+  .push-device-icon {
+    @apply mt-0.5 flex size-7 shrink-0 items-center justify-center rounded-md;
+    background: var(--bg-subtle);
+    border: 1px solid var(--border-hairline);
+    color: var(--text-secondary);
+  }
+
+  .push-device-icon[data-kind="ios"],
+  .push-device-icon[data-kind="android"] {
+    color: var(--accent-text);
+  }
+
+  .push-device-text {
+    @apply grid min-w-0 flex-1 gap-0.5;
+  }
+
+  .push-device-title {
+    @apply flex flex-wrap items-center gap-1.5;
+  }
+
+  .push-device-title > strong {
+    @apply text-sm font-medium;
+    color: var(--text-primary);
+  }
+
+  .push-device-kind {
+    @apply inline-flex shrink-0 items-center rounded-full px-2 py-0.5 text-xs font-medium;
+    background: var(--bg-subtle);
+    border: 1px solid var(--border-hairline);
+    color: var(--text-secondary);
+  }
+
+  .push-device-kind[data-kind="ios"],
+  .push-device-kind[data-kind="android"] {
+    background: var(--accent-soft);
+    border-color: var(--selection-border);
+    color: var(--accent-text);
+  }
+
+  .push-device-current {
+    @apply inline-flex shrink-0 items-center rounded-full px-2 py-0.5 text-xs font-medium;
+    background: color-mix(in oklab, var(--accent) 14%, transparent);
+    border: 1px solid color-mix(in oklab, var(--accent) 28%, transparent);
+    color: var(--accent-text);
+  }
+
+  .push-device-meta {
+    @apply m-0 text-xs;
+  }
+
+  .push-device-status {
+    @apply m-0 mt-0.5 inline-flex items-center gap-1 text-xs;
+    color: var(--text-secondary);
+  }
+
+  .push-device-status[data-tone="warn"] {
+    color: var(--status-warn);
+  }
+
+  .push-device-status > svg {
+    @apply shrink-0;
+  }
+
+  .push-device-actions {
+    @apply flex shrink-0 items-center gap-2.5;
+  }
+
+  .push-device-switch-wrap {
+    @apply inline-flex cursor-pointer items-center;
+  }
+
+  .push-devices-footer {
+    @apply flex items-center pt-1;
+    border-block-start: 1px solid var(--border-hairline);
+  }
+
+  .push-devices-toggle {
+    @apply inline-flex items-center gap-1.5;
+  }
+
+  /* Three Surface styles on tablet & desktop (light and dark modes). */
+  :root[data-surface="inset"] .push-device-icon {
+    background: var(--bg-elevated);
+  }
+
+  :root[data-surface="inset"] .push-device-kind[data-kind="browser"] {
+    background: var(--bg-elevated);
+  }
+
+  :root[data-surface="hybrid"] .push-device-icon {
+    background: var(--bg-subtle);
+  }
+
+  :root[data-surface="flat"] .push-device-icon {
+    border-radius: 0.25rem;
+    background: var(--bg-canvas);
+  }
+
+  :root[data-surface="flat"] .push-device-kind,
+  :root[data-surface="flat"] .push-device-current {
+    border-radius: 0.25rem;
+  }
+
+  :root[data-surface="flat"] .push-device-kind[data-kind="browser"] {
+    background: var(--bg-canvas);
+  }
+
+  /* Single Phone look (<768px or touch <500px tall): edge-to-edge hairlines, 44px touch targets. */
+  :root[data-surface="phone"] .push-device-row {
+    min-block-size: var(--phone-row-min-height);
+    align-items: flex-start;
+  }
+
+  :root[data-surface="phone"] .push-device-title > strong {
+    font-size: var(--phone-row-title-size);
+    line-height: var(--phone-row-title-line-height);
+  }
+
+  :root[data-surface="phone"] .push-device-meta,
+  :root[data-surface="phone"] .push-device-status {
+    font-size: var(--phone-row-secondary-size);
+    line-height: var(--phone-row-secondary-line-height);
+  }
+
+  :root[data-surface="phone"] .push-device-actions {
+    inline-size: 100%;
+    justify-content: flex-end;
+    padding-inline-start: 2.375rem;
+  }
+
+  :root[data-surface="phone"] .push-device-actions > button,
+  :root[data-surface="phone"] .push-devices-toggle {
+    min-block-size: var(--phone-row-min-height);
+  }
+
+  :root[data-surface="phone"] .push-devices-toggle {
+    inline-size: 100%;
+  }
+
+  :root[data-surface="phone"] .push-device-switch-wrap {
+    min-block-size: var(--phone-row-min-height);
+    padding-inline: 0.25rem;
+  }
+
+  @media (forced-colors: active) {
+    .push-device-icon,
+    .push-device-kind,
+    .push-device-current {
+      border: 1px solid CanvasText;
+    }
+  }
 }

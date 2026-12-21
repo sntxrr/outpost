@@ -1,0 +1,294 @@
+@reference "../styles.css";
+
+@layer components.admin {
+  .admin-mobile-push {
+    @apply grid min-w-0 gap-3;
+  }
+
+  .mobile-push-header {
+    @apply flex flex-wrap items-center justify-between gap-2;
+  }
+
+  .mobile-push-heading-group {
+    @apply flex flex-wrap items-center gap-2;
+  }
+
+  .mobile-push-lead {
+    @apply m-0 text-sm leading-relaxed;
+  }
+
+  /* Status badge with non-color icon + text cues. */
+  .mobile-push-status-pill {
+    @apply inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-xs font-medium;
+    background: var(--bg-subtle);
+    border: 1px solid var(--border-hairline);
+    color: var(--text-secondary);
+  }
+
+  .mobile-push-status-pill[data-tone="ok"] {
+    background: color-mix(in oklab, var(--status-ok) 13%, var(--bg-canvas));
+    border-color: color-mix(in oklab, var(--status-ok) 36%, var(--border-hairline));
+    color: var(--status-ok);
+  }
+
+  .mobile-push-status-pill[data-tone="danger"] {
+    background: color-mix(in oklab, var(--status-err) 13%, var(--bg-canvas));
+    border-color: color-mix(in oklab, var(--status-err) 38%, var(--border-hairline));
+    color: var(--status-err);
+  }
+
+  /* Operator notice & Revoked banners. */
+  .mobile-push-notices {
+    @apply grid gap-2;
+  }
+
+  .mobile-push-banner {
+    @apply flex items-start gap-2.5 rounded-lg px-3.5 py-3 text-sm leading-relaxed;
+    background: var(--bg-canvas);
+    border: 1px solid var(--border-hairline);
+    border-inline-start: 3px solid var(--accent);
+    color: var(--text-primary);
+  }
+
+  .mobile-push-banner > svg {
+    @apply mt-0.5 shrink-0;
+    color: var(--accent-text);
+  }
+
+  .mobile-push-banner[data-tone="danger"] {
+    background: color-mix(in oklab, var(--status-err) 10%, var(--bg-canvas));
+    border-color: color-mix(in oklab, var(--status-err) 34%, var(--border-hairline));
+    border-inline-start-color: var(--status-err);
+  }
+
+  .mobile-push-banner[data-tone="danger"] > svg {
+    color: var(--status-err);
+  }
+
+  .mobile-push-banner[data-tone="info"] {
+    background: color-mix(in oklab, var(--accent) 8%, var(--bg-canvas));
+    border-color: color-mix(in oklab, var(--accent) 28%, var(--border-hairline));
+    border-inline-start-color: var(--accent);
+  }
+
+  .mobile-push-banner-body {
+    @apply grid min-w-0 flex-1 gap-1;
+    overflow-wrap: anywhere;
+  }
+
+  .mobile-push-banner-heading {
+    @apply flex flex-wrap items-baseline justify-between gap-2;
+  }
+
+  .mobile-push-banner-body strong {
+    @apply font-semibold;
+    color: var(--text-primary);
+  }
+
+  .mobile-push-banner-body p {
+    @apply m-0 text-xs leading-relaxed;
+    color: var(--text-secondary);
+  }
+
+  .mobile-push-notice-text {
+    white-space: pre-wrap;
+    color: var(--text-primary);
+  }
+
+  .mobile-push-banner-meta {
+    @apply text-xs;
+    color: var(--text-muted);
+  }
+
+  /* Enrollment form. */
+  .mobile-push-enroll-form {
+    @apply grid min-w-0 gap-4 pt-3;
+    border-block-start: 1px solid var(--border-hairline);
+  }
+
+  .mobile-push-email-field {
+    @apply max-w-md;
+  }
+
+  .mobile-push-email-label-row {
+    @apply flex flex-wrap items-center gap-2;
+  }
+
+  .mobile-push-email-label-row > label {
+    @apply text-sm font-medium;
+    color: var(--text-primary);
+  }
+
+  .mobile-push-field-error {
+    @apply m-0 text-xs;
+  }
+
+  .mobile-push-enroll-actions {
+    @apply flex flex-wrap items-center gap-2;
+  }
+
+  /* Plain-English privacy disclosure. */
+  .mobile-push-privacy {
+    @apply grid min-w-0 gap-3 rounded-lg p-3.5 text-xs leading-relaxed;
+    background: var(--bg-canvas);
+    border: 1px solid var(--border-hairline);
+    color: var(--text-secondary);
+  }
+
+  .mobile-push-privacy[data-compact="true"] {
+    @apply mt-1;
+  }
+
+  .mobile-push-privacy-header {
+    @apply flex items-center gap-2;
+    color: var(--text-primary);
+  }
+
+  .mobile-push-privacy-header > svg {
+    @apply shrink-0;
+    color: var(--accent-text);
+  }
+
+  .mobile-push-privacy-header > h3 {
+    @apply m-0 text-sm font-semibold;
+  }
+
+  .mobile-push-privacy-columns {
+    @apply grid gap-3 sm:grid-cols-2;
+  }
+
+  .mobile-push-privacy-group {
+    @apply grid min-w-0 content-start gap-1.5;
+  }
+
+  .mobile-push-privacy-group > h4 {
+    @apply m-0 text-xs font-semibold;
+    color: var(--text-primary);
+  }
+
+  .mobile-push-privacy-group > ul {
+    @apply m-0 grid list-disc gap-1 ps-4;
+  }
+
+  .mobile-push-privacy-group li {
+    overflow-wrap: anywhere;
+  }
+
+  .mobile-push-privacy code {
+    @apply rounded px-1 py-0.5 text-[0.7rem];
+    font-family: var(--font-mono);
+    background: var(--bg-subtle);
+    color: var(--text-primary);
+  }
+
+  .mobile-push-privacy-footer {
+    @apply m-0 pt-2 text-xs;
+    border-block-start: 1px solid var(--border-hairline);
+    color: var(--text-secondary);
+  }
+
+  .mobile-push-terms-link {
+    @apply inline-flex items-center gap-1 font-medium underline;
+    color: var(--accent-text);
+  }
+
+  /* Three Surface styles on tablet & desktop (light and dark modes). */
+  :root[data-surface="inset"] .mobile-push-status-pill:not([data-tone="ok"]):not([data-tone="danger"]) {
+    background: var(--bg-canvas);
+  }
+
+  :root[data-surface="inset"] .mobile-push-privacy {
+    @apply rounded-xl p-4;
+    background: var(--bg-canvas);
+  }
+
+  :root[data-surface="inset"] .mobile-push-banner {
+    @apply rounded-xl px-4 py-3.5;
+  }
+
+  :root[data-surface="hybrid"] .mobile-push-privacy {
+    @apply rounded-lg;
+    background: var(--bg-subtle);
+  }
+
+  :root[data-surface="hybrid"] .mobile-push-privacy code {
+    background: var(--bg-canvas);
+  }
+
+  :root[data-surface="hybrid"] .mobile-push-banner {
+    @apply rounded-lg px-4 py-3;
+  }
+
+  :root[data-surface="flat"] .mobile-push-status-pill {
+    border-radius: 0.25rem;
+  }
+
+  :root[data-surface="flat"] .mobile-push-privacy {
+    border-radius: 0.25rem;
+    background: transparent;
+    border: 1px solid var(--border-hairline);
+  }
+
+  :root[data-surface="flat"] .mobile-push-banner {
+    border-radius: 0.25rem;
+    background: transparent;
+    border: 1px solid var(--border-hairline);
+    border-inline-start-width: 2px;
+  }
+
+  :root[data-surface="flat"] .mobile-push-banner[data-tone="danger"] {
+    border-inline-start-color: var(--status-err);
+  }
+
+  :root[data-surface="flat"] .mobile-push-banner[data-tone="info"] {
+    border-inline-start-color: var(--accent);
+  }
+
+  /* Single Phone look (<768px or touch <500px tall): edge-to-edge hairlines, zero cards. */
+  :root[data-surface="phone"] .mobile-push-banner {
+    margin-inline: calc(var(--phone-gutter) * -1);
+    padding-inline: var(--phone-gutter);
+    border-inline-end: 0;
+    border-radius: 0;
+    box-shadow: none;
+  }
+
+  :root[data-surface="phone"] .mobile-push-privacy {
+    padding-inline: 0;
+    padding-block: 0.75rem;
+    border-inline: 0;
+    border-radius: 0;
+    background: transparent;
+    box-shadow: none;
+  }
+
+  :root[data-surface="phone"] .mobile-push-email-field {
+    max-inline-size: none;
+  }
+
+  :root[data-surface="phone"] .mobile-push-email-field > input {
+    min-block-size: var(--phone-row-min-height);
+    font-size: max(1rem, 1em);
+  }
+
+  :root[data-surface="phone"] .mobile-push-enroll-actions > .primary-button {
+    inline-size: 100%;
+    min-block-size: var(--phone-row-min-height);
+  }
+
+  @media (forced-colors: active) {
+    .mobile-push-status-pill,
+    .mobile-push-privacy,
+    .mobile-push-banner {
+      border: 1px solid CanvasText;
+    }
+
+    .mobile-push-banner {
+      border-inline-start: 3px solid CanvasText;
+    }
+
+    :root[data-surface="phone"] .mobile-push-privacy {
+      border-inline: 0;
+    }
+  }
+}

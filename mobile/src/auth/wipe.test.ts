@@ -771,4 +771,135 @@ describe('Crash-resilient terminal device wipe (#1047 / ADR-0036)', () => {
       await temp.cleanup();
     }
   });
+
+  it('orders full push notification, badge, and device push key wipe cleanly across stages and isolates per-step failures (#1182)', async () => {
+    const temp = await createTempRoots();
+    const filesystem = createNodeStorageFilesystem();
+    const textFiles = createNodeTextFileStore();
+    const cancelAllMock = outpostTus.cancelAllTransfers as jest.MockedFunction<
+      typeof outpostTus.cancelAllTransfers
+    >;
+    cancelAllMock.mockReset();
+
+    try {
+      const bridge = createMemoryAuthStoreBridge({
+        initialRecord: makeRecord(),
+        initialInstallMarker: true,
+      });
+      const steps: string[] = [];
+      const origClear = bridge.clearCredentials.bind(bridge);
+      bridge.clearCredentials = async () => {
+        steps.push('clearCredentials');
+        await origClear();
+      };
+      cancelAllMock.mockImplementation(async () => {
+        steps.push('cancelAllTransfers');
+        return { cancelledTransferIds: [] };
+      });
+
+      const markerStore = createFileWipeInProgressMarkerStore(temp.roots, textFiles);
+      const coordinator = createTestWipeCoordinator();
+      const authStore = createAuthStore({
+        bridge,
+        fetchImpl: jest.fn(async () => new Response(null, { status: 200 })) as unknown as typeof fetch,
+      });
+      await authStore.initialize();
+
+      const unregister = registerDeviceWipeParticipants({
+        wipeCoordinator: coordinator,
+        roots: temp.roots,
+        filesystem,
+        getAuthStore: () => authStore,
+        stopEngines: async () => {
+          steps.push('stopEngines');
+        },
+        unregisterBackgroundTasks: async () => {
+          steps.push('unregisterBackgroundTasks');
+        },
+        wipeDevicePushKey: async () => {
+          steps.push('wipeDevicePushKey');
+        },
+        cancelPendingNotifications: async () => {
+          steps.push('cancelPendingNotifications');
+        },
+        clearNotificationsAndBadge: async () => {
+          steps.push('clearNotificationsAndBadge');
+        },
+        onWipeComplete: async () => {
+          steps.push('onWipeComplete');
+        },
+      });
+
+      const controller = createAuthSignOutController({
+        store: authStore,
+        wipeCoordinator: coordinator,
+        markerStore,
+      });
+
+      const outcome = await controller.signOut();
+      expect(outcome).toEqual({ action: 'wiped', reason: 'user_sign_out', wiped: true });
+      // authStore.signOut() clears credentials first, then the wipe coordinator runs all stages in order.
+      expect(steps.slice(-8)).toEqual([
+        'stopEngines',
+        'cancelAllTransfers',
+        'unregisterBackgroundTasks',
+        'clearCredentials',
+        'wipeDevicePushKey',
+        'cancelPendingNotifications',
+        'clearNotificationsAndBadge',
+        'onWipeComplete',
+      ]);
+
+      // Direct revocation wipe exercises the exact coordinator stage order cleanly.
+      steps.length = 0;
+      await coordinator.triggerWipe({ reason: 'auth_revoked' });
+      expect(steps).toEqual([
+        'stopEngines',
+        'cancelAllTransfers',
+        'unregisterBackgroundTasks',
+        'clearCredentials',
+        'wipeDevicePushKey',
+        'cancelPendingNotifications',
+        'clearNotificationsAndBadge',
+        'onWipeComplete',
+      ]);
+
+      unregister();
+
+      // Fault isolation: failure in cancelPendingNotifications must not skip
+      // clearNotificationsAndBadge, and wipeDevicePushKey still runs in credentials stage.
+      const faultSteps: string[] = [];
+      const faultCoordinator = createTestWipeCoordinator();
+      const unregisterFault = registerDeviceWipeParticipants({
+        wipeCoordinator: faultCoordinator,
+        roots: temp.roots,
+        filesystem,
+        wipeDevicePushKey: async () => {
+          faultSteps.push('wipeDevicePushKey');
+        },
+        cancelPendingNotifications: async () => {
+          faultSteps.push('cancelPendingNotifications');
+          throw new Error('local notification store busy');
+        },
+        clearNotificationsAndBadge: async () => {
+          faultSteps.push('clearNotificationsAndBadge');
+        },
+      });
+
+      await expect(faultCoordinator.triggerWipe({ reason: 'auth_revoked' })).rejects.toThrow(
+        /local notification store busy/,
+      );
+      expect(faultSteps).toEqual([
+        'wipeDevicePushKey',
+        'cancelPendingNotifications',
+        'clearNotificationsAndBadge',
+      ]);
+
+      unregisterFault();
+    } finally {
+      cancelAllMock.mockReset();
+      cancelAllMock.mockResolvedValue({ cancelledTransferIds: [] });
+      await temp.cleanup();
+    }
+  });
 });

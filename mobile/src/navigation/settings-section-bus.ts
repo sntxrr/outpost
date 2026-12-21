@@ -2,6 +2,7 @@ import { useSyncExternalStore } from 'react';
 
 export type RequestedSettingsSectionId =
   | 'appearance'
+  | 'notifications'
   | 'mail'
   | 'calendar'
   | 'tasks'
@@ -15,6 +16,7 @@ interface SettingsSectionRequest {
 }
 
 let currentRequest: SettingsSectionRequest | null = null;
+let lastSelectedSection: RequestedSettingsSectionId | null = null;
 let nextSeq = 1;
 const listeners = new Set<() => void>();
 
@@ -62,7 +64,20 @@ export function subscribeSettingsSectionRequests(
   };
 }
 
+export function getLastSelectedSettingsSection(): RequestedSettingsSectionId | null {
+  return lastSelectedSection;
+}
+
+export function setLastSelectedSettingsSection(section: RequestedSettingsSectionId): void {
+  lastSelectedSection = section;
+}
+
+export function resetLastSelectedSettingsSection(): void {
+  lastSelectedSection = null;
+}
+
 export function resetSettingsSectionRequest(): void {
+  lastSelectedSection = null;
   if (currentRequest === null) {
     return;
   }

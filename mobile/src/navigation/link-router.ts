@@ -70,8 +70,8 @@ export interface WorkspaceLinkTarget {
   readonly inNoteFolder?: boolean;
   /** Optional `[[wikilink]]` title/path target to resolve to a Note ID on open. */
   readonly wikilinkTarget?: string;
-  /** Optional destination App sub-view (e.g. `'trash'` or `'archive'`) when promoting via `"Open in <App>"`. */
-  readonly view?: 'trash' | 'archive';
+  /** Optional destination App sub-view (e.g. `'trash'`, `'archive'`, or `'follow_ups'`) when promoting via `"Open in <App>"`. */
+  readonly view?: 'trash' | 'archive' | 'follow_ups';
   /** Canonical Workspace path (e.g. `/mail/messages/msg_1`). */
   readonly canonicalPath: string;
 }
@@ -270,7 +270,64 @@ function buildCanonicalPath(
   }
 }
 
-function parseWorkspacePath(
+export type PushTargetKindInput =
+  | 'mail_message'
+  | 'mail_thread'
+  | 'mail_followup'
+  | 'calendar_event'
+  | 'task'
+  | 'mail'
+  | 'calendar';
+
+export interface StructuredPushTargetFields {
+  readonly url?: string | null;
+  readonly targetKind?: PushTargetKindInput | string | null;
+  readonly target_kind?: PushTargetKindInput | string | null;
+  readonly targetId?: string | null;
+  readonly target_id?: string | null;
+  readonly occurrence?: string | null;
+  readonly date?: string | null;
+  readonly eventType?: string | null;
+  readonly event_type?: string | null;
+  readonly label?: string | null;
+}
+
+export type ParseWorkspacePathOptions = Omit<StructuredPushTargetFields, 'url'>;
+
+function unwrapOutpostOpenPath(trimmed: string): string | null {
+  for (const scheme of OUTPOST_LINK_SCHEMES) {
+    const prefix = `${scheme}://`;
+    if (trimmed.toLowerCase().startsWith(prefix)) {
+      const rest = trimmed.slice(prefix.length);
+      const queryIdx = rest.indexOf('?');
+      const action = (queryIdx >= 0 ? rest.slice(0, queryIdx) : rest)
+        .replace(/\/+$/, '')
+        .toLowerCase();
+      if (action !== 'open' || queryIdx < 0) {
+        return null;
+      }
+      const params = parseQueryString(rest.slice(queryIdx + 1));
+      const pathParam = params.get('path');
+      return pathParam && pathParam.length > 0 ? pathParam : null;
+    }
+  }
+  return null;
+}
+
+function extractWorkspacePathQueryParams(rawUrl: string): Map<string, string> {
+  const trimmed = rawUrl.trim();
+  const candidate = unwrapOutpostOpenPath(trimmed)?.trim() ?? trimmed;
+  if (!candidate.startsWith('/') || candidate.includes('#') || /[\r\n]/.test(candidate)) {
+    return new Map();
+  }
+  const queryIdx = candidate.indexOf('?');
+  if (queryIdx < 0) {
+    return new Map();
+  }
+  return parseQueryString(candidate.slice(queryIdx + 1));
+}
+
+function parseWorkspacePathOnly(
   rawPath: string,
   label?: string,
 ): WorkspaceLinkTarget | null {
@@ -297,15 +354,49 @@ function parseWorkspacePath(
     segments.push(decoded);
   }
 
-  if (segments.length < 2) {
+  if (segments.length < 1) {
     return null;
   }
 
   const head = segments[0]?.toLowerCase();
   const second = segments[1]?.toLowerCase();
 
-  // Mail / Email routes
+  // Mail / Email routes (canonical path routes + push detail query routes)
   if (head === 'mail' || head === 'email') {
+    if (segments.length === 1) {
+      const id = params.get('message')?.trim() || undefined;
+      if (!isValidItemId(id)) {
+        return null;
+      }
+      const rawView = params.get('view')?.trim().toLowerCase();
+      const view =
+        rawView === 'follow_ups' || rawView === 'trash' || rawView === 'archive'
+          ? rawView
+          : undefined;
+      const accountId = params.get('account_id') ?? undefined;
+      if (id.startsWith('thr_')) {
+        return {
+          kind: 'email-thread',
+          appId: 'email',
+          id,
+          ...(label ? { label } : {}),
+          ...(accountId ? { accountId } : {}),
+          ...(view ? { view } : {}),
+          canonicalPath: buildCanonicalPath('email-thread', id, { accountId }),
+        };
+      }
+      const messageIdHeader = params.get('mid') ?? undefined;
+      return {
+        kind: 'email-message',
+        appId: 'email',
+        id,
+        ...(label ? { label } : {}),
+        ...(messageIdHeader ? { messageIdHeader } : {}),
+        ...(accountId ? { accountId } : {}),
+        ...(view ? { view } : {}),
+        canonicalPath: buildCanonicalPath('email-message', id, { messageIdHeader, accountId }),
+      };
+    }
     if ((second === 'threads' || second === 'thread') && segments.length === 3) {
       const id = segments[2];
       if (!isValidItemId(id)) {
@@ -343,6 +434,9 @@ function parseWorkspacePath(
 
   // Contacts routes
   if (head === 'contacts') {
+    if (segments.length < 2) {
+      return null;
+    }
     let id: string | undefined;
     if (segments.length === 2) {
       id = segments[1];
@@ -405,15 +499,18 @@ function parseWorkspacePath(
 
   if (head === 'calendar') {
     const id =
-      segments.length === 3 && (second === 'events' || second === 'event')
-        ? segments[2]
-        : undefined;
+      segments.length === 1
+        ? params.get('event')?.trim() || undefined
+        : segments.length === 3 && (second === 'events' || second === 'event')
+          ? segments[2]
+          : undefined;
     if (!isValidItemId(id)) {
       return null;
     }
     const calendarId = params.get('calendar_id') ?? undefined;
     const uid = params.get('uid') ?? undefined;
-    const occurrence = params.get('occ') ?? params.get('recurrence_id') ?? undefined;
+    const occurrence =
+      params.get('occurrence') ?? params.get('occ') ?? params.get('recurrence_id') ?? undefined;
     const date = params.get('date') ?? undefined;
     return {
       kind: 'calendar-event',
@@ -476,6 +573,281 @@ function parseWorkspacePath(
   }
 
   return null;
+}
+
+/**
+ * Resolves a Workspace link target from a relative Workspace path (including
+ * server push detail query routes `/mail?message=...`,
+ * `/mail?view=follow_ups&message=...`, `/calendar?view=agenda&event=...&occurrence=...`,
+ * and `/tasks/<ref>`), optionally combined with structured `target_kind`,
+ * `target_id`, and `occurrence` fields.
+ */
+export function parseWorkspacePath(
+  rawPath: string,
+  labelOrOptions?: string | ParseWorkspacePathOptions,
+): WorkspaceLinkTarget | null {
+  if (typeof labelOrOptions === 'string' || labelOrOptions === undefined) {
+    return parseWorkspacePathOnly(rawPath, labelOrOptions);
+  }
+  const hasStructured =
+    Boolean(labelOrOptions.targetKind ?? labelOrOptions.target_kind) ||
+    Boolean(labelOrOptions.targetId ?? labelOrOptions.target_id) ||
+    Boolean(labelOrOptions.occurrence) ||
+    Boolean(labelOrOptions.date) ||
+    Boolean(labelOrOptions.eventType ?? labelOrOptions.event_type);
+  if (!hasStructured) {
+    return parseWorkspacePathOnly(rawPath, labelOrOptions.label ?? undefined);
+  }
+  return resolvePushTargetFields({
+    url: rawPath,
+    ...labelOrOptions,
+  });
+}
+
+/**
+ * Resolves a `WorkspaceLinkTarget` from structured push notification fields
+ * (`target_kind`, `target_id`, `occurrence`, `event_type`, `date`) and/or a
+ * push detail `url`. Accepts both the exact server `PushNotificationDetail.target_kind`
+ * enum (`mail_message`, `mail_thread`, `mail_followup`, `calendar_event`, `task`)
+ * and the coarse `outpost-push` `PushTargetKind` values (`mail`, `calendar`, `task`).
+ */
+export function resolvePushTargetFields(
+  fields: StructuredPushTargetFields,
+): WorkspaceLinkTarget | null {
+  const rawUrl = fields.url?.trim() || '';
+  const label = fields.label?.trim() || undefined;
+  const rawKind = (fields.targetKind ?? fields.target_kind)?.trim().toLowerCase() || '';
+  const rawTargetId = (fields.targetId ?? fields.target_id)?.trim() || '';
+  const rawOccurrence = fields.occurrence?.trim() || undefined;
+  const rawDate = fields.date?.trim() || undefined;
+  const rawEventType = (fields.eventType ?? fields.event_type)?.trim().toLowerCase() || '';
+
+  let urlTarget: WorkspaceLinkTarget | null = null;
+  if (rawUrl) {
+    const parsed = parseOutpostLink(rawUrl, { label });
+    if (parsed?.type === 'workspace-item') {
+      urlTarget = parsed.target;
+    }
+  }
+
+  const urlParams = rawUrl ? extractWorkspacePathQueryParams(rawUrl) : new Map<string, string>();
+  const urlViewParam = urlParams.get('view')?.trim().toLowerCase();
+  const isFollowUpView =
+    rawEventType === 'mail_followup' ||
+    rawKind === 'mail_followup' ||
+    urlTarget?.view === 'follow_ups' ||
+    urlViewParam === 'follow_ups';
+
+  if (rawKind && isValidItemId(rawTargetId)) {
+    switch (rawKind) {
+      case 'mail_thread': {
+        const accountId =
+          (urlTarget?.appId === 'email' ? urlTarget.accountId : undefined) ??
+          urlParams.get('account_id') ??
+          undefined;
+        const view = isFollowUpView ? 'follow_ups' : urlTarget?.view;
+        return {
+          kind: 'email-thread',
+          appId: 'email',
+          id: rawTargetId,
+          ...(label ? { label } : {}),
+          ...(accountId ? { accountId } : {}),
+          ...(view ? { view } : {}),
+          canonicalPath: buildCanonicalPath('email-thread', rawTargetId, { accountId }),
+        };
+      }
+      case 'mail_message': {
+        const accountId =
+          (urlTarget?.appId === 'email' ? urlTarget.accountId : undefined) ??
+          urlParams.get('account_id') ??
+          undefined;
+        const messageIdHeader =
+          (urlTarget?.appId === 'email' ? urlTarget.messageIdHeader : undefined) ??
+          urlParams.get('mid') ??
+          undefined;
+        const view = isFollowUpView ? 'follow_ups' : urlTarget?.view;
+        return {
+          kind: 'email-message',
+          appId: 'email',
+          id: rawTargetId,
+          ...(label ? { label } : {}),
+          ...(messageIdHeader ? { messageIdHeader } : {}),
+          ...(accountId ? { accountId } : {}),
+          ...(view ? { view } : {}),
+          canonicalPath: buildCanonicalPath('email-message', rawTargetId, {
+            messageIdHeader,
+            accountId,
+          }),
+        };
+      }
+      case 'mail': {
+        const isThread =
+          urlTarget?.kind === 'email-thread' || rawTargetId.startsWith('thr_');
+        const accountId =
+          (urlTarget?.appId === 'email' ? urlTarget.accountId : undefined) ??
+          urlParams.get('account_id') ??
+          undefined;
+        const view = isFollowUpView ? 'follow_ups' : urlTarget?.view;
+        if (isThread) {
+          return {
+            kind: 'email-thread',
+            appId: 'email',
+            id: rawTargetId,
+            ...(label ? { label } : {}),
+            ...(accountId ? { accountId } : {}),
+            ...(view ? { view } : {}),
+            canonicalPath: buildCanonicalPath('email-thread', rawTargetId, { accountId }),
+          };
+        }
+        const messageIdHeader =
+          (urlTarget?.appId === 'email' ? urlTarget.messageIdHeader : undefined) ??
+          urlParams.get('mid') ??
+          undefined;
+        return {
+          kind: 'email-message',
+          appId: 'email',
+          id: rawTargetId,
+          ...(label ? { label } : {}),
+          ...(messageIdHeader ? { messageIdHeader } : {}),
+          ...(accountId ? { accountId } : {}),
+          ...(view ? { view } : {}),
+          canonicalPath: buildCanonicalPath('email-message', rawTargetId, {
+            messageIdHeader,
+            accountId,
+          }),
+        };
+      }
+      case 'mail_followup': {
+        const accountId =
+          (urlTarget?.appId === 'email' ? urlTarget.accountId : undefined) ??
+          urlParams.get('account_id') ??
+          undefined;
+        if (rawTargetId.startsWith('thr_')) {
+          return {
+            kind: 'email-thread',
+            appId: 'email',
+            id: rawTargetId,
+            ...(label ? { label } : {}),
+            ...(accountId ? { accountId } : {}),
+            view: 'follow_ups',
+            canonicalPath: buildCanonicalPath('email-thread', rawTargetId, { accountId }),
+          };
+        }
+        if (rawTargetId.startsWith('msg_')) {
+          const messageIdHeader =
+            (urlTarget?.appId === 'email' ? urlTarget.messageIdHeader : undefined) ??
+            urlParams.get('mid') ??
+            undefined;
+          return {
+            kind: 'email-message',
+            appId: 'email',
+            id: rawTargetId,
+            ...(label ? { label } : {}),
+            ...(messageIdHeader ? { messageIdHeader } : {}),
+            ...(accountId ? { accountId } : {}),
+            view: 'follow_ups',
+            canonicalPath: buildCanonicalPath('email-message', rawTargetId, {
+              messageIdHeader,
+              accountId,
+            }),
+          };
+        }
+        if (urlTarget && (urlTarget.kind === 'email-thread' || urlTarget.kind === 'email-message')) {
+          return {
+            ...urlTarget,
+            ...(label && !urlTarget.label ? { label } : {}),
+            view: 'follow_ups',
+          };
+        }
+        // Follow-up without an underlying thread or sent message (e.g. target_id === mfu_...):
+        // no concrete mail item exists, so callers land in Email's follow_ups view.
+        return null;
+      }
+      case 'calendar_event':
+      case 'calendar': {
+        const calendarId =
+          (urlTarget?.appId === 'calendar' ? urlTarget.calendarId : undefined) ??
+          urlParams.get('calendar_id') ??
+          undefined;
+        const uid =
+          (urlTarget?.appId === 'calendar' ? urlTarget.uid : undefined) ??
+          urlParams.get('uid') ??
+          undefined;
+        const occurrence =
+          rawOccurrence ??
+          (urlTarget?.appId === 'calendar' ? urlTarget.occurrence : undefined) ??
+          urlParams.get('occurrence') ??
+          urlParams.get('occ') ??
+          urlParams.get('recurrence_id') ??
+          undefined;
+        const date =
+          rawDate ??
+          (urlTarget?.appId === 'calendar' ? urlTarget.date : undefined) ??
+          urlParams.get('date') ??
+          undefined;
+        return {
+          kind: 'calendar-event',
+          appId: 'calendar',
+          id: rawTargetId,
+          ...(label ? { label } : {}),
+          ...(calendarId ? { calendarId } : {}),
+          ...(uid ? { uid } : {}),
+          ...(occurrence ? { occurrence } : {}),
+          ...(date ? { date } : {}),
+          canonicalPath: buildCanonicalPath('calendar-event', rawTargetId, {
+            uid,
+            occurrence,
+            date,
+          }),
+        };
+      }
+      case 'task': {
+        return {
+          kind: 'task',
+          appId: 'tasks',
+          id: rawTargetId,
+          ...(label ? { label } : {}),
+          canonicalPath: buildCanonicalPath('task', rawTargetId, {}),
+        };
+      }
+      default:
+        break;
+    }
+  }
+
+  if (!urlTarget) {
+    return null;
+  }
+
+  if (urlTarget.kind === 'calendar-event') {
+    const occurrence = rawOccurrence ?? urlTarget.occurrence;
+    const date = rawDate ?? urlTarget.date;
+    if (occurrence !== urlTarget.occurrence || date !== urlTarget.date) {
+      return {
+        ...urlTarget,
+        ...(occurrence ? { occurrence } : {}),
+        ...(date ? { date } : {}),
+        canonicalPath: buildCanonicalPath('calendar-event', urlTarget.id, {
+          uid: urlTarget.uid,
+          occurrence,
+          date,
+        }),
+      };
+    }
+  }
+
+  if (
+    (urlTarget.kind === 'email-thread' || urlTarget.kind === 'email-message') &&
+    isFollowUpView &&
+    urlTarget.view !== 'follow_ups'
+  ) {
+    return {
+      ...urlTarget,
+      view: 'follow_ups',
+    };
+  }
+
+  return urlTarget;
 }
 
 function parseItemLinkUri(rawUrl: string, label?: string): WorkspaceLinkTarget | null {
@@ -652,31 +1024,18 @@ export function parseOutpostLink(
   }
 
   // Check canonical deep-link scheme `com.tumbleweedlabs.outpost(.dev)://open?path=...`
-  for (const scheme of OUTPOST_LINK_SCHEMES) {
-    const prefix = `${scheme}://`;
-    if (trimmed.toLowerCase().startsWith(prefix)) {
-      const rest = trimmed.slice(prefix.length);
-      const queryIdx = rest.indexOf('?');
-      const action = (queryIdx >= 0 ? rest.slice(0, queryIdx) : rest).replace(/\/+$/, '').toLowerCase();
-      if (action !== 'open' || queryIdx < 0) {
-        return null;
-      }
-      const params = parseQueryString(rest.slice(queryIdx + 1));
-      const pathParam = params.get('path');
-      if (!pathParam) {
-        return null;
-      }
-      const target = parseWorkspacePath(pathParam, options?.label);
-      if (!target) {
-        return null;
-      }
-      return {
-        type: 'workspace-item',
-        target,
-        built: isBuiltLinkApp(target.appId),
-        rawUrl: trimmed,
-      };
+  const unwrappedPath = unwrapOutpostOpenPath(trimmed);
+  if (unwrappedPath !== null) {
+    const target = parseWorkspacePath(unwrappedPath, options?.label);
+    if (!target) {
+      return null;
     }
+    return {
+      type: 'workspace-item',
+      target,
+      built: isBuiltLinkApp(target.appId),
+      rawUrl: trimmed,
+    };
   }
 
   // Relative Workspace path (e.g. `/mail/threads/thr_1`, `/contacts/cnt_2`).

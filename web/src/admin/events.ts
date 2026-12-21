@@ -1,4 +1,5 @@
 import type { components } from '../api/schema';
+import type { AdminMobilePushStatus } from './mobile-push-queries';
 import {
   createEventStreamConnector,
   startEventStream,
@@ -63,6 +64,7 @@ export interface AdminAIStatusEvent {
 export type AdminEventStreamListener = EventStreamListener;
 
 export const ADMIN_AI_STATUS_EVENT = 'ai.status' as const;
+export const ADMIN_MOBILE_PUSH_UPDATED_EVENT = 'mobile_push.updated' as const;
 
 export const connectAdminEvents: EventStreamConnect = createEventStreamConnector({
   url: '/api/v1/admin/events',
@@ -128,6 +130,73 @@ export function subscribeAdminAIStatus(
       const payload = parseAdminAIStatusEvent(ev.data);
       if (payload) {
         handlers.onStatus(payload);
+      }
+    },
+    ended() {
+      handlers.onEnded?.();
+    },
+  }, connect);
+}
+
+/** Parses one `mobile_push.updated` SSE data frame into a typed AdminStatus payload, or null if malformed. */
+export function parseAdminMobilePushUpdatedEvent(raw: string): AdminMobilePushStatus | null {
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return null;
+    const record = parsed as Record<string, unknown>;
+    if (
+      record.status !== 'disabled'
+      && record.status !== 'enabled'
+      && record.status !== 'revoked'
+    ) {
+      return null;
+    }
+    if (!Array.isArray(record.notices)) return null;
+    const validNotices = record.notices.every(
+      (item) =>
+        Boolean(item)
+        && typeof item === 'object'
+        && typeof (item as Record<string, unknown>).id === 'string'
+        && typeof (item as Record<string, unknown>).text === 'string'
+        && typeof (item as Record<string, unknown>).published_at === 'string',
+    );
+    if (!validNotices) return null;
+    return parsed as AdminMobilePushStatus;
+  } catch {
+    return null;
+  }
+}
+
+export interface AdminMobilePushSubscription {
+  onUpdated: (payload: AdminMobilePushStatus) => void;
+  onStreamStatus?: (status: ConnectionStatus) => void;
+  onReconnected?: () => void;
+  onEnded?: () => void;
+}
+
+/**
+ * Subscribes to `mobile_push.updated` events on the dedicated Admin SSE stream
+ * (`/api/v1/admin/events`), filtering out unrelated Admin events and parsing
+ * each frame safely.
+ */
+export function subscribeAdminMobilePushUpdated(
+  handlers: AdminMobilePushSubscription,
+  connect: EventStreamConnect = connectAdminEvents,
+): () => void {
+  return startAdminEventStream({
+    status(streamStatus) {
+      handlers.onStreamStatus?.(streamStatus);
+    },
+    opened(reconnected) {
+      if (reconnected) {
+        handlers.onReconnected?.();
+      }
+    },
+    event(ev) {
+      if (ev.event !== ADMIN_MOBILE_PUSH_UPDATED_EVENT) return;
+      const payload = parseAdminMobilePushUpdatedEvent(ev.data);
+      if (payload) {
+        handlers.onUpdated(payload);
       }
     },
     ended() {

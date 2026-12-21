@@ -4,7 +4,7 @@ How to build Outpost from source, run a live development Instance, test Docker i
 
 ## Building and live development
 
-Run `make build` to compile the production SPA and embed it in the pure-Go `outpost` binary (along with `outpost-fakemail`). Run `./outpost serve` to serve both the web UI and the API. Fonts, icons, and scripts are served by the Instance. A plain Go build, including `go test -race ./...`, uses the committed placeholder and can run without Node or generated assets.
+Run `make build` (or `make build-binary`) to compile the production SPA and embed it in the pure-Go `outpost` binary (along with `outpost-fakemail`, `outpost-push-relay`, and `outpost-fakepush`). Run `./outpost serve` to serve both the web UI and the API. Fonts, icons, and scripts are served by the Instance. A plain Go build, including `go test -race ./...`, uses the committed placeholder and can run without Node or generated assets.
 
 ### Live development
 
@@ -68,7 +68,7 @@ Common targets:
 - `make test-loaded` — run the full Go suite and all Playwright scenarios once under CPU load
 - `make test-smoke` — build the embedded binary and run Chromium end-to-end tests against fresh temporary Instances (fails if Chromium requests any external HTTP origin; traces and logs saved to `web/test-results/` on failure)
 - `make lint-workflows` — lint `.github/workflows/` with `actionlint`
-- Script self-tests: `make check-interop-scripts`, `make test-go-test-shard`, `make test-build-release`, `make test-ghcr-manifest`, `make test-check-vulns`, `make test-check-api-break`, `make test-release-upgrade`, `make test-check-deploy`, `make test-check-binary`, `make test-check-new-tests`, `make test-pre-pr`, `make test-report-flakes`
+- Script self-tests: `make check-interop-scripts`, `make test-go-test-shard`, `make test-build-release`, `make test-ghcr-manifest`, `make test-check-vulns`, `make test-check-api-break`, `make test-release-upgrade`, `make test-check-deploy`, `make test-check-binary`, `make test-check-new-tests`, `make test-pre-pr`, `make test-report-flakes`, `make test-mobile-compat`
 
 ### Local HTTPS in Go and Playwright tests
 

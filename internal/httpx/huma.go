@@ -38,6 +38,14 @@ func AuthenticatedSecurity() []map[string][]string {
 	}
 }
 
+// BearerSecurity returns the OpenAPI security requirement allowing only an
+// OAuth 2.0 Bearer token.
+func BearerSecurity() []map[string][]string {
+	return []map[string][]string{
+		{"oauthBearer": {}},
+	}
+}
+
 // RegisterSecuritySchemes registers Outpost's session cookie and OAuth bearer
 // security schemes on oas.
 func RegisterSecuritySchemes(oas *huma.OpenAPI) {

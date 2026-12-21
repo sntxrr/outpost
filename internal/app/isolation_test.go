@@ -43,6 +43,7 @@ type isolationTarget struct {
 	payload         any
 	query           url.Values
 	headers         map[string]string
+	actorHeaders    map[*http.Cookie]map[string]string // optional per-actor headers (replaces cookie auth for Bearer-only endpoints)
 	assertUnchanged func(*testing.T)
 }
 
@@ -161,9 +162,25 @@ func TestOpenAPIWorkspaceIDIsolation(t *testing.T) {
 					for key, value := range target.headers {
 						reqHeaders[key] = value
 					}
+					reqFor := func(cookie *http.Cookie) (*http.Cookie, map[string]string) {
+						h := make(map[string]string, len(reqHeaders))
+						for key, value := range reqHeaders {
+							h[key] = value
+						}
+						if cookie != nil && target.actorHeaders != nil {
+							if ah, ok := target.actorHeaders[cookie]; ok {
+								for key, value := range ah {
+									h[key] = value
+								}
+								return nil, h
+							}
+						}
+						return cookie, h
+					}
 					check := func(cookie *http.Cookie, status int, code string) {
 						t.Helper()
-						resp, body := doJSONReq(t, f.ti, operation.method, path, target.payload, cookie, reqHeaders)
+						effCookie, effHeaders := reqFor(cookie)
+						resp, body := doJSONReq(t, f.ti, operation.method, path, target.payload, effCookie, effHeaders)
 						if operation.method == http.MethodHead {
 							if len(body) != 0 {
 								t.Fatalf("HEAD returned a body: %q", body)
@@ -180,7 +197,8 @@ func TestOpenAPIWorkspaceIDIsolation(t *testing.T) {
 					}
 					if test.assertDenied != nil {
 						for _, cookie := range []*http.Cookie{f.bobCookie, f.adminCookie} {
-							resp, body := doJSONReq(t, f.ti, operation.method, path, target.payload, cookie, reqHeaders)
+							effCookie, effHeaders := reqFor(cookie)
+							resp, body := doJSONReq(t, f.ti, operation.method, path, target.payload, effCookie, effHeaders)
 							test.assertDenied(t, resp, body)
 						}
 					} else {
@@ -330,143 +348,143 @@ func TestWorkspaceIsolationSurfaces(t *testing.T) {
 	f := newIsolationFixture(t)
 
 	t.Run("sessions_and_app_passwords", func(t *testing.T) {
-	aliceSession, aliceSessionID := f.loginAlice(t)
-	aliceDAV, _ := f.createAppPassword(t, f.aliceCookie, "Alice DAV", "")
-	bobDAV, _ := f.createAppPassword(t, f.bobCookie, "Bob DAV", "")
-	for _, cookie := range []*http.Cookie{f.bobCookie, f.adminCookie, f.aliceCookie} {
-		isAlice := cookie == f.aliceCookie
-		resp, body := doJSONReq(t, f.ti, http.MethodGet, sessionPath, nil, cookie, nil)
-		assertAccountStatus(t, resp, body, http.StatusOK, "")
-		if bytes.Contains(body, []byte(aliceSessionID)) != isAlice {
-			t.Fatal("session listing did not respect Workspace ownership")
+		aliceSession, aliceSessionID := f.loginAlice(t)
+		aliceDAV, _ := f.createAppPassword(t, f.aliceCookie, "Alice DAV", "")
+		bobDAV, _ := f.createAppPassword(t, f.bobCookie, "Bob DAV", "")
+		for _, cookie := range []*http.Cookie{f.bobCookie, f.adminCookie, f.aliceCookie} {
+			isAlice := cookie == f.aliceCookie
+			resp, body := doJSONReq(t, f.ti, http.MethodGet, sessionPath, nil, cookie, nil)
+			assertAccountStatus(t, resp, body, http.StatusOK, "")
+			if bytes.Contains(body, []byte(aliceSessionID)) != isAlice {
+				t.Fatal("session listing did not respect Workspace ownership")
+			}
+			resp, body = doJSONReq(t, f.ti, http.MethodGet, appPasswordPath, nil, cookie, nil)
+			assertAccountStatus(t, resp, body, http.StatusOK, "")
+			if bytes.Contains(body, []byte(aliceDAV.ID)) != isAlice ||
+				bytes.Contains(body, []byte(bobDAV.ID)) != (cookie == f.bobCookie) ||
+				bytes.Contains(body, []byte(aliceDAV.Password)) || bytes.Contains(body, []byte(bobDAV.Password)) {
+				t.Fatal("App Password listing leaked another User's ID or a credential")
+			}
 		}
-		resp, body = doJSONReq(t, f.ti, http.MethodGet, appPasswordPath, nil, cookie, nil)
+
+		// The Admin can read Instance account metadata without seeing private records.
+		resp, body := doJSONReq(t, f.ti, http.MethodGet, adminUserPath, nil, f.adminCookie, nil)
 		assertAccountStatus(t, resp, body, http.StatusOK, "")
-		if bytes.Contains(body, []byte(aliceDAV.ID)) != isAlice ||
-			bytes.Contains(body, []byte(bobDAV.ID)) != (cookie == f.bobCookie) ||
-			bytes.Contains(body, []byte(aliceDAV.Password)) || bytes.Contains(body, []byte(bobDAV.Password)) {
-			t.Fatal("App Password listing leaked another User's ID or a credential")
+		if !bytes.Contains(body, []byte(f.alice.ID)) || bytes.Contains(body, []byte(aliceSessionID)) ||
+			bytes.Contains(body, []byte(aliceDAV.ID)) || bytes.Contains(body, []byte(aliceDAV.Password)) {
+			t.Fatal("Admin User list did not preserve the private Workspace boundary")
 		}
-	}
 
-	// The Admin can read Instance account metadata without seeing private records.
-	resp, body := doJSONReq(t, f.ti, http.MethodGet, adminUserPath, nil, f.adminCookie, nil)
-	assertAccountStatus(t, resp, body, http.StatusOK, "")
-	if !bytes.Contains(body, []byte(f.alice.ID)) || bytes.Contains(body, []byte(aliceSessionID)) ||
-		bytes.Contains(body, []byte(aliceDAV.ID)) || bytes.Contains(body, []byte(aliceDAV.Password)) {
-		t.Fatal("Admin User list did not preserve the private Workspace boundary")
-	}
-
-	if _, err := f.ti.Auth.VerifyDAVPassword(t.Context(), "alice", aliceDAV.Password); err != nil {
-		t.Fatal("test fixture did not issue a valid DAV credential")
-	}
-	for _, headers := range []map[string]string{
-		{"Authorization": "Basic " + base64.StdEncoding.EncodeToString([]byte("alice:"+aliceDAV.Password))},
-		bearer(aliceDAV.Password),
-	} {
-		resp, body := doJSONReq(t, f.ti, http.MethodGet, "/api/v1/me", nil, nil, headers)
-		assertAccountStatus(t, resp, body, http.StatusUnauthorized, "unauthenticated")
-	}
-	resp, body = doJSONReq(t, f.ti, http.MethodGet, "/api/v1/me", nil, aliceSession, nil)
-	assertAccountStatus(t, resp, body, http.StatusOK, "")
+		if _, err := f.ti.Auth.VerifyDAVPassword(t.Context(), "alice", aliceDAV.Password); err != nil {
+			t.Fatal("test fixture did not issue a valid DAV credential")
+		}
+		for _, headers := range []map[string]string{
+			{"Authorization": "Basic " + base64.StdEncoding.EncodeToString([]byte("alice:"+aliceDAV.Password))},
+			bearer(aliceDAV.Password),
+		} {
+			resp, body := doJSONReq(t, f.ti, http.MethodGet, "/api/v1/me", nil, nil, headers)
+			assertAccountStatus(t, resp, body, http.StatusUnauthorized, "unauthenticated")
+		}
+		resp, body = doJSONReq(t, f.ti, http.MethodGet, "/api/v1/me", nil, aliceSession, nil)
+		assertAccountStatus(t, resp, body, http.StatusOK, "")
 	})
 
 	t.Run("idempotency_keys", func(t *testing.T) {
-	const key = "607efcac-043b-4d27-afae-f3d14ed53fd2"
-	alice, aliceResponse := f.createAppPassword(t, f.aliceCookie, "Alice calendar", key)
-	bob, bobResponse := f.createAppPassword(t, f.bobCookie, "Bob calendar", key)
-	admin, adminResponse := f.createAppPassword(t, f.adminCookie, "Alice calendar", key)
-	if alice.ID == bob.ID || alice.ID == admin.ID || bob.ID == admin.ID ||
-		alice.Password == bob.Password || alice.Password == admin.Password || bob.Password == admin.Password {
-		t.Fatal("idempotency key returned a credential from a different Workspace")
-	}
-	for _, original := range []struct {
-		cookie   *http.Cookie
-		label    string
-		response []byte
-	}{
-		{f.aliceCookie, "Alice calendar", aliceResponse},
-		{f.bobCookie, "Bob calendar", bobResponse},
-		{f.adminCookie, "Alice calendar", adminResponse},
-	} {
-		_, replay := f.createAppPassword(t, original.cookie, original.label, key)
-		if !bytes.Equal(original.response, replay) {
-			t.Fatal("idempotent replay did not return this Workspace's original response")
+		const key = "607efcac-043b-4d27-afae-f3d14ed53fd2"
+		alice, aliceResponse := f.createAppPassword(t, f.aliceCookie, "Alice calendar", key)
+		bob, bobResponse := f.createAppPassword(t, f.bobCookie, "Bob calendar", key)
+		admin, adminResponse := f.createAppPassword(t, f.adminCookie, "Alice calendar", key)
+		if alice.ID == bob.ID || alice.ID == admin.ID || bob.ID == admin.ID ||
+			alice.Password == bob.Password || alice.Password == admin.Password || bob.Password == admin.Password {
+			t.Fatal("idempotency key returned a credential from a different Workspace")
 		}
-	}
+		for _, original := range []struct {
+			cookie   *http.Cookie
+			label    string
+			response []byte
+		}{
+			{f.aliceCookie, "Alice calendar", aliceResponse},
+			{f.bobCookie, "Bob calendar", bobResponse},
+			{f.adminCookie, "Alice calendar", adminResponse},
+		} {
+			_, replay := f.createAppPassword(t, original.cookie, original.label, key)
+			if !bytes.Equal(original.response, replay) {
+				t.Fatal("idempotent replay did not return this Workspace's original response")
+			}
+		}
 	})
 
 	t.Run("delta_and_event_streams", func(t *testing.T) {
-	status, tokens := oauthPost(t, f.ti, "token", oauthCode(t, f.ti, f.bobCookie, "workspace:read"))
-	if status != http.StatusOK || tokens.Access == "" {
-		t.Fatalf("Bob OAuth exchange returned %d", status)
-	}
-
-	const preferences = "/api/v1/me/preferences"
-	changeTheme := func(cookie *http.Cookie, mode string) string {
-		t.Helper()
-		resp, body := doJSONReq(t, f.ti, http.MethodPatch, preferences,
-			map[string]string{"mode": mode}, cookie, sameOriginHeaders(f.ti))
-		assertAccountStatus(t, resp, body, http.StatusOK, "")
-		etag := resp.Header.Get("ETag")
-		if etag == "" {
-			t.Fatal("preference mutation did not return an ETag")
+		status, tokens := oauthPost(t, f.ti, "token", oauthCode(t, f.ti, f.bobCookie, "workspace:read"))
+		if status != http.StatusOK || tokens.Access == "" {
+			t.Fatalf("Bob OAuth exchange returned %d", status)
 		}
-		return etag
-	}
-	// Give each stream history to replay, then deliver interleaved live changes.
-	aliceBase := latestWorkspaceChange(t, f.ti, f.alice.WorkspaceID)
-	bobBase := latestWorkspaceChange(t, f.ti, f.bob.WorkspaceID)
-	adminBase := latestWorkspaceChange(t, f.ti, f.admin.WorkspaceID)
-	aliceFirst := changeTheme(f.aliceCookie, "dark")
-	bobFirst := changeTheme(f.bobCookie, "light")
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
-	defer cancel()
-	aliceEvents := openWorkspaceStream(t, ctx, f.ti, f.aliceCookie, nil, aliceBase)
-	bobEvents := openWorkspaceStream(t, ctx, f.ti, nil, bearer(tokens.Access), bobBase)
-	adminEvents := openWorkspaceStream(t, ctx, f.ti, f.adminCookie, nil, adminBase)
 
-	aliceSecond := changeTheme(f.aliceCookie, "light")
-	bobSecond := changeTheme(f.bobCookie, "dark")
-	adminFirst := changeTheme(f.adminCookie, "dark")
-	for _, check := range []struct {
-		events *bufio.Scanner
-		userID string
-		cookie *http.Cookie
-		oauth  map[string]string
-		base   int64
-		want   []string
-	}{
-		{aliceEvents, f.alice.ID, f.aliceCookie, nil, aliceBase, []string{aliceFirst, aliceSecond}},
-		{bobEvents, f.bob.ID, f.bobCookie, bearer(tokens.Access), bobBase, []string{bobFirst, bobSecond}},
-		{adminEvents, f.admin.ID, f.adminCookie, nil, adminBase, []string{adminFirst}},
-	} {
-		// A final owner event follows all earlier writes, so a leaked frame
-		// already queued on this stream cannot hide after the last assertion.
-		check.want = append(check.want, changeTheme(check.cookie, "system"))
-		for _, expected := range check.want {
-			change := readWorkspaceEvent(t, check.events)
-			if change.ResourceID != check.userID || change.ETag == nil || *change.ETag != expected {
-				t.Fatalf("SSE delivered an unexpected Workspace change: %+v", change)
+		const preferences = "/api/v1/me/preferences"
+		changeTheme := func(cookie *http.Cookie, mode string) string {
+			t.Helper()
+			resp, body := doJSONReq(t, f.ti, http.MethodPatch, preferences,
+				map[string]string{"mode": mode}, cookie, sameOriginHeaders(f.ti))
+			assertAccountStatus(t, resp, body, http.StatusOK, "")
+			etag := resp.Header.Get("ETag")
+			if etag == "" {
+				t.Fatal("preference mutation did not return an ETag")
+			}
+			return etag
+		}
+		// Give each stream history to replay, then deliver interleaved live changes.
+		aliceBase := latestWorkspaceChange(t, f.ti, f.alice.WorkspaceID)
+		bobBase := latestWorkspaceChange(t, f.ti, f.bob.WorkspaceID)
+		adminBase := latestWorkspaceChange(t, f.ti, f.admin.WorkspaceID)
+		aliceFirst := changeTheme(f.aliceCookie, "dark")
+		bobFirst := changeTheme(f.bobCookie, "light")
+		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+		defer cancel()
+		aliceEvents := openWorkspaceStream(t, ctx, f.ti, f.aliceCookie, nil, aliceBase)
+		bobEvents := openWorkspaceStream(t, ctx, f.ti, nil, bearer(tokens.Access), bobBase)
+		adminEvents := openWorkspaceStream(t, ctx, f.ti, f.adminCookie, nil, adminBase)
+
+		aliceSecond := changeTheme(f.aliceCookie, "light")
+		bobSecond := changeTheme(f.bobCookie, "dark")
+		adminFirst := changeTheme(f.adminCookie, "dark")
+		for _, check := range []struct {
+			events *bufio.Scanner
+			userID string
+			cookie *http.Cookie
+			oauth  map[string]string
+			base   int64
+			want   []string
+		}{
+			{aliceEvents, f.alice.ID, f.aliceCookie, nil, aliceBase, []string{aliceFirst, aliceSecond}},
+			{bobEvents, f.bob.ID, f.bobCookie, bearer(tokens.Access), bobBase, []string{bobFirst, bobSecond}},
+			{adminEvents, f.admin.ID, f.adminCookie, nil, adminBase, []string{adminFirst}},
+		} {
+			// A final owner event follows all earlier writes, so a leaked frame
+			// already queued on this stream cannot hide after the last assertion.
+			check.want = append(check.want, changeTheme(check.cookie, "system"))
+			for _, expected := range check.want {
+				change := readWorkspaceEvent(t, check.events)
+				if change.ResourceID != check.userID || change.ETag == nil || *change.ETag != expected {
+					t.Fatalf("SSE delivered an unexpected Workspace change: %+v", change)
+				}
+			}
+			cookie := check.cookie
+			if check.oauth != nil {
+				cookie = nil
+			}
+			resp, body := doJSONReq(t, f.ti, http.MethodGet, fmt.Sprintf("/api/v1/sync/changes?since=%d", check.base),
+				nil, cookie, check.oauth)
+			assertAccountStatus(t, resp, body, http.StatusOK, "")
+			delta := decodeIsolation[httpapi.SyncChangesResponseBody](t, body)
+			if len(delta.Items) != len(check.want) {
+				t.Fatalf("delta length %d, want %d", len(delta.Items), len(check.want))
+			}
+			for i, change := range delta.Items {
+				if change.ResourceID != check.userID || change.ETag == nil || *change.ETag != check.want[i] {
+					t.Fatalf("delta delivered the wrong Workspace change at index %d", i)
+				}
 			}
 		}
-		cookie := check.cookie
-		if check.oauth != nil {
-			cookie = nil
-		}
-		resp, body := doJSONReq(t, f.ti, http.MethodGet, fmt.Sprintf("/api/v1/sync/changes?since=%d", check.base),
-			nil, cookie, check.oauth)
-		assertAccountStatus(t, resp, body, http.StatusOK, "")
-		delta := decodeIsolation[httpapi.SyncChangesResponseBody](t, body)
-		if len(delta.Items) != len(check.want) {
-			t.Fatalf("delta length %d, want %d", len(delta.Items), len(check.want))
-		}
-		for i, change := range delta.Items {
-			if change.ResourceID != check.userID || change.ETag == nil || *change.ETag != check.want[i] {
-				t.Fatalf("delta delivered the wrong Workspace change at index %d", i)
-			}
-		}
-	}
 	})
 }
 

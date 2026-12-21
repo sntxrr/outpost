@@ -34,8 +34,10 @@ import (
 	"github.com/tumbleweedlabs/outpost/internal/mail"
 	"github.com/tumbleweedlabs/outpost/internal/mailer"
 	"github.com/tumbleweedlabs/outpost/internal/mcp"
+	"github.com/tumbleweedlabs/outpost/internal/mobilepush"
 	"github.com/tumbleweedlabs/outpost/internal/outbound"
 	"github.com/tumbleweedlabs/outpost/internal/provideroauth"
+	"github.com/tumbleweedlabs/outpost/internal/pushcoord"
 	"github.com/tumbleweedlabs/outpost/internal/settings"
 	"github.com/tumbleweedlabs/outpost/internal/shares"
 	"github.com/tumbleweedlabs/outpost/internal/sse"
@@ -77,6 +79,8 @@ type Dependencies struct {
 	AdminStream     func() *adminstream.Hub
 	System          func() *system.Service
 	WebPush         func() *webpush.Service
+	MobilePush      func() *mobilepush.Service
+	PushCoord       func() *pushcoord.Coordinator
 	Embeddings      func() *embeddings.Service
 	SystemCounters  *system.Counters
 	MCPMetrics      *mcp.Metrics
@@ -264,6 +268,7 @@ func NewRouter(deps Dependencies) (*Router, error) {
 	registerNotifications(authedAPI, deps)
 	registerProfile(authedAPI, deps)
 	registerWebPush(authedAPI, deps)
+	registerMobilePushDevices(authedAPI, deps)
 	registerMyStorageUsage(authedAPI, deps)
 	registerDrive(authedAPI, deps)
 	registerNotes(authedAPI, deps)
@@ -298,6 +303,7 @@ func NewRouter(deps Dependencies) (*Router, error) {
 	registerAdminWorkspaceStorage(adminAPI, adminStepUpAPI, deps)
 	registerAdminInvites(adminAPI, deps)
 	registerAdminSettings(adminAPI, adminStepUpAPI, deps)
+	registerAdminMobilePush(adminAPI, adminStepUpAPI, deps)
 	registerSyncProviderSettings(adminAPI, adminStepUpAPI, deps)
 	registerSyncOAuthApplications(adminAPI, adminStepUpAPI, deps)
 	registerAdminStorageSettings(adminAPI, adminStepUpAPI, deps)

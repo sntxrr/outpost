@@ -4,9 +4,29 @@ import { useContext } from 'react';
 
 import { useOptionalCoreRuntime } from '@/core';
 
-export type MeCapabilities = components['schemas']['CapabilityOutputBody'];
-export type InstanceFeatures = components['schemas']['FeaturesStruct'];
+export type InstanceFeatures = Omit<components['schemas']['FeaturesStruct'], 'mobile_push'> & {
+  /**
+   * True when this Instance has mobile push enabled and enrolled with a Push Relay.
+   * Absent on servers predating Wave 4 (`mobile_push` capability).
+   */
+  readonly mobile_push?: boolean;
+};
+
+export type MeCapabilities = Omit<components['schemas']['CapabilityOutputBody'], 'features'> & {
+  readonly features: InstanceFeatures;
+};
+
 export type InstanceLimits = components['schemas']['LimitsStruct'];
+
+/**
+ * Returns `true` only when `GET /api/v1/me/capabilities` explicitly advertises
+ * `features.mobile_push === true`. Older servers omitting the field evaluate to `false`.
+ */
+export function isMobilePushEnabled(
+  capabilities: Pick<MeCapabilities, 'features'> | null | undefined,
+): boolean {
+  return capabilities?.features?.mobile_push === true;
+}
 
 /** Shared TanStack key for `GET /api/v1/me/capabilities` (Admin feature toggles and limits). */
 export const ME_CAPABILITIES_QUERY_KEY = ['me', 'capabilities'] as const;

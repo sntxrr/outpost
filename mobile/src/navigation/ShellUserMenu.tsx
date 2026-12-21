@@ -19,7 +19,6 @@ import React, {
 } from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
 
-import { useDeferAppIconSync } from '../../modules/outpost-app-icon/src';
 import { useOptionalCoreRuntime, useOptionalMobileRuntime } from '../core';
 import type { ResponsiveLayout } from '../layout';
 import { isDevDiagnosticsEnabled } from '../screens/dev-diagnostics/dev-diagnostics';
@@ -71,34 +70,16 @@ export function ShellUserMenu({
   const { colors, radii, spacing, typography } = theme;
 
   const [open, setOpen] = useState(false);
-  const [modalDismissing, setModalDismissing] = useState(false);
   const [confirmSignOut, setConfirmSignOut] = useState(false);
   const [signingOut, setSigningOut] = useState(false);
 
-  const mountedRef = useRef(true);
   const syncWithAccountRef = useRef(syncWithAccount);
   const pendingModeRef = useRef<ModePreference | null>(null);
   const modePatchInFlightRef = useRef(false);
-  const dismissTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-      if (dismissTimerRef.current !== null) {
-        clearTimeout(dismissTimerRef.current);
-        dismissTimerRef.current = null;
-      }
-    };
-  }, []);
 
   useEffect(() => {
     syncWithAccountRef.current = syncWithAccount;
   }, [syncWithAccount]);
-
-  // Apply iOS Home Screen icon change once after the popover finishes dismissing
-  // so UIKit never rejects setAlternateIconName during the modal fade transition.
-  useDeferAppIconSync(open || modalDismissing);
 
   const authSession = coreRuntime?.authSession;
   const authState = authSession?.state;
@@ -141,16 +122,6 @@ export function ShellUserMenu({
   const handleClose = useCallback(() => {
     setOpen(false);
     setConfirmSignOut(false);
-    setModalDismissing(true);
-    if (dismissTimerRef.current !== null) {
-      clearTimeout(dismissTimerRef.current);
-    }
-    dismissTimerRef.current = setTimeout(() => {
-      dismissTimerRef.current = null;
-      if (mountedRef.current) {
-        setModalDismissing(false);
-      }
-    }, 350);
   }, []);
 
   const handleOpenSettings = useCallback(() => {

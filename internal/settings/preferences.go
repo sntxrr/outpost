@@ -53,7 +53,7 @@ type Preferences struct {
 	CalendarTasksEnabled                bool                       `json:"calendar_tasks_enabled" doc:"Enable the local read-only Tasks Calendar in Settings."`
 	CalendarTasksVisible                bool                       `json:"calendar_tasks_visible" doc:"Show the Tasks Calendar on the Calendar grid when enabled."`
 	CalendarTasksDAVExposed             bool                       `json:"calendar_tasks_dav_exposed" doc:"Expose the read-only Tasks Calendar over CalDAV when enabled."`
-	CalendarDesktopNotifications        bool                       `json:"calendar_desktop_notifications" doc:"Allow desktop Calendar reminders while an Outpost tab is open and browser permission is granted."`
+	CalendarDesktopNotifications        bool                       `json:"calendar_desktop_notifications" doc:"Allow Calendar reminder notifications across browsers, phones, and tablets."`
 	CalendarDefaultID                   string                     `json:"calendar_default_id,omitempty" doc:"Default Calendar ID for new events and email invitations. Empty uses the first writable Calendar."`
 	CalendarAutoApplyTrustedMailUpdates bool                       `json:"calendar_auto_apply_trusted_mail_updates" doc:"Automatically apply verified email updates, cancellations, and guest replies to already-saved local Calendar events."`
 	MailLayout                          string                     `json:"mail_layout" enum:"right_split,bottom_split,list" doc:"Desktop Email reading-pane layout."`
@@ -69,8 +69,8 @@ type Preferences struct {
 	MailSuggestFollowUp                 bool                       `json:"mail_suggest_follow_up" doc:"Suggest follow-up reminders in Email Compose when a draft contains a concrete deadline or explicit reply ask."`
 	MailBadgeMode                       string                     `json:"mail_badge_mode" enum:"count,dot,off" doc:"Deprecated synced alias for badge_mode."`
 	MailTabTitleCount                   bool                       `json:"mail_tab_title_count" doc:"Show the Unified Inbox unread count in the browser tab title."`
-	MailDesktopNotifications            bool                       `json:"mail_desktop_notifications" doc:"Allow desktop Email notifications while an Outpost tab is open and browser permission is granted."`
-	MailFollowUpDesktopNotifications    bool                       `json:"mail_followup_desktop_notifications" doc:"Allow desktop notifications when a Mail Follow-up Reminder becomes due."`
+	MailDesktopNotifications            bool                       `json:"mail_desktop_notifications" doc:"Allow new Email notifications across browsers, phones, and tablets."`
+	MailFollowUpDesktopNotifications    bool                       `json:"mail_followup_desktop_notifications" doc:"Allow notifications across browsers, phones, and tablets when a Mail Follow-up Reminder becomes due."`
 	MailInviteCalendarID                string                     `json:"mail_invite_calendar_id,omitempty" doc:"Last Calendar chosen when answering an email invitation."`
 	MailStartupAccountID                string                     `json:"mail_startup_account_id,omitempty" doc:"Mail Account ID whose Inbox opens on fresh arrival in Email, and whose default identity is used for new messages. Empty means All Inboxes."`
 	MailHiddenViews                     []string                   `json:"mail_hidden_views" nullable:"false" doc:"Built-in Mail View slugs hidden from the Views sidebar (vip, invites, notifications, newsletters, purchases)."`
@@ -83,7 +83,7 @@ type Preferences struct {
 	TasksDateReminderTime               string                     `json:"tasks_date_reminder_time" pattern:"^([01][0-9]|2[0-3]):[0-5][0-9]$" doc:"Floating local clock time (HH:MM) for date-only task reminders."`
 	TasksFloatShown                     bool                       `json:"tasks_float_shown" doc:"Legacy (replaced by workbench_task_*); kept for backward compatibility."`
 	TasksFloatSource                    string                     `json:"tasks_float_source" doc:"Legacy (replaced by workbench_task_*); kept for backward compatibility."`
-	TasksDesktopNotifications           bool                       `json:"tasks_desktop_notifications" doc:"Allow desktop Task reminders while an Outpost tab is open and browser permission is granted."`
+	TasksDesktopNotifications           bool                       `json:"tasks_desktop_notifications" doc:"Allow Task reminder notifications across browsers, phones, and tablets."`
 	TasksBadgeMode                      string                     `json:"tasks_badge_mode" enum:"count,dot,off" doc:"Deprecated synced alias for badge_mode."`
 	WorkbenchTaskScope                  string                     `json:"workbench_task_scope" enum:"columns,today,upcoming" doc:"Task list scope shown in Workbench: columns, today, or upcoming."`
 	WorkbenchTaskColumns                []string                   `json:"workbench_task_columns" nullable:"false" doc:"Selected Task Column IDs for Workbench columns scope. Empty shows all active non-Done Columns."`

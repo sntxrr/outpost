@@ -10,6 +10,9 @@ const {
 } = require('@expo/config-plugins');
 
 const IOS_HELPER_PODFILE_MARKER = '# [outpost-auth-refresh-helper]';
+const IOS_NOTIFICATION_SERVICE_PODFILE_MARKER = '# [outpost-notification-service]';
+const IOS_NOTIFICATION_FILTERING_ENTITLEMENT = 'com.apple.developer.usernotifications.filtering';
+const IOS_NOTIFICATION_FILTERING_SWIFT_FLAG = 'OUTPOST_NOTIFICATION_FILTERING';
 
 function escapeXml(value) {
   return String(value)
@@ -275,8 +278,14 @@ function applyIosHelperPodfileTarget(podfileContents, helper) {
   return `${podfileContents.trimEnd()}\n${block}`;
 }
 
+function hasTargetByName(project, targetName) {
+  return Boolean(
+    project.pbxTargetByName(targetName) || project.pbxTargetByName(`"${targetName}"`),
+  );
+}
+
 function addIosHelperTargetToXcodeProject(project, helper, iosTeamId) {
-  if (project.pbxTargetByName(helper.targetName)) {
+  if (hasTargetByName(project, helper.targetName)) {
     return;
   }
 
@@ -288,8 +297,11 @@ function addIosHelperTargetToXcodeProject(project, helper, iosTeamId) {
   );
 
   // xcode's addTarget creates a PBXBuildFile for productFile in "Copy Files" even for
-  // standalone 'application' targets where no Copy Files build phase exists. Remove
-  // that orphan build file so the generated project stays clean.
+  // standalone 'application' targets where no Copy Files build phase exists, and when
+  // PBXTargetDependency already exists (for example after NSE runs first in Expo's
+  // LIFO mod order) it also attaches the standalone helper as a build dependency of
+  // the main app target. Strip both so device builds of the main app never try to
+  // compile or code-sign the simulator-only helper target.
   const productRef = target.pbxNativeTarget.productReference;
   const buildFileSection = project.pbxBuildFileSection();
   for (const key of Object.keys(buildFileSection)) {
@@ -298,6 +310,36 @@ function addIosHelperTargetToXcodeProject(project, helper, iosTeamId) {
     if (entry && entry.fileRef === productRef) {
       delete buildFileSection[key];
       delete buildFileSection[`${key}_comment`];
+    }
+  }
+
+  const objects = project.hash?.project?.objects || {};
+  const depSection = objects.PBXTargetDependency || {};
+  const proxySection = objects.PBXContainerItemProxy || {};
+  const removedDepUuids = new Set();
+  for (const depUuid of Object.keys(depSection)) {
+    if (depUuid.endsWith('_comment')) continue;
+    const dep = depSection[depUuid];
+    if (dep && dep.target === target.uuid) {
+      removedDepUuids.add(depUuid);
+      if (dep.targetProxy) {
+        delete proxySection[dep.targetProxy];
+        delete proxySection[`${dep.targetProxy}_comment`];
+      }
+      delete depSection[depUuid];
+      delete depSection[`${depUuid}_comment`];
+    }
+  }
+  if (removedDepUuids.size > 0) {
+    const nativeTargets = objects.PBXNativeTarget || {};
+    for (const nativeUuid of Object.keys(nativeTargets)) {
+      if (nativeUuid.endsWith('_comment')) continue;
+      const nativeTarget = nativeTargets[nativeUuid];
+      if (nativeTarget && Array.isArray(nativeTarget.dependencies)) {
+        nativeTarget.dependencies = nativeTarget.dependencies.filter(
+          (entry) => !removedDepUuids.has(entry?.value),
+        );
+      }
     }
   }
 
@@ -344,7 +386,410 @@ function addIosHelperTargetToXcodeProject(project, helper, iosTeamId) {
   }
 }
 
-function withOutpostIdentity(config, { identity }) {
+/**
+ * Builds the configuration for the pure-Swift iOS Notification Service Extension
+ * target (`OutpostNotificationService` / `OutpostDevNotificationService`) that
+ * hydrates zero-content push alerts natively using `OutpostAuthStore/Core`
+ * without booting React Native (ADR-0026 / #1165).
+ *
+ * Set `OUTPOST_ENABLE_IOS_NOTIFICATION_FILTERING=1` once Apple approves
+ * `com.apple.developer.usernotifications.filtering` to compile in silent drops
+ * of already-resolved notifications.
+ */
+function buildIosNotificationServiceTargetConfig(identity, env = process.env) {
+  const nse = identity.ios.targets.notificationServiceExtension;
+  if (!nse || !nse.enabled) {
+    return null;
+  }
+
+  const enableNotificationFiltering = env.OUTPOST_ENABLE_IOS_NOTIFICATION_FILTERING === '1';
+
+  return {
+    targetName: nse.name,
+    bundleIdentifier: nse.bundleIdentifier,
+    variant: identity.variant,
+    appGroup: nse.appGroup,
+    keychainAccessGroup: nse.keychainAccessGroup,
+    enableNotificationFiltering,
+    entitlements: {
+      'com.apple.security.application-groups': [nse.appGroup],
+      'keychain-access-groups': [nse.keychainAccessGroup],
+      ...(enableNotificationFiltering ? { [IOS_NOTIFICATION_FILTERING_ENTITLEMENT]: true } : {}),
+    },
+    infoPlist: {
+      CFBundleDisplayName: nse.name,
+      CFBundleIdentifier: nse.bundleIdentifier,
+      CFBundleName: nse.name,
+      OutpostAppGroup: nse.appGroup,
+      OutpostKeychainAccessGroup: nse.keychainAccessGroup,
+      OutpostOAuthClientId: identity.oauth.clientId,
+      OutpostIdentityVariant: identity.variant,
+      OutpostNotificationFilteringEnabled: enableNotificationFiltering,
+    },
+  };
+}
+
+function renderIosNotificationServiceEntitlementsPlist(nse) {
+  const appGroups = nse.entitlements['com.apple.security.application-groups']
+    .map((group) => `    <string>${escapeXml(group)}</string>`)
+    .join('\n');
+  const keychainGroups = nse.entitlements['keychain-access-groups']
+    .map((group) => `    <string>${escapeXml(group)}</string>`)
+    .join('\n');
+
+  const lines = [
+    '<?xml version="1.0" encoding="UTF-8"?>',
+    '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">',
+    '<plist version="1.0">',
+    '<dict>',
+    '  <key>com.apple.security.application-groups</key>',
+    '  <array>',
+    appGroups,
+    '  </array>',
+    '  <key>keychain-access-groups</key>',
+    '  <array>',
+    keychainGroups,
+    '  </array>',
+  ];
+
+  if (nse.enableNotificationFiltering) {
+    lines.push(
+      `  <key>${IOS_NOTIFICATION_FILTERING_ENTITLEMENT}</key>`,
+      '  <true/>',
+    );
+  }
+
+  lines.push('</dict>', '</plist>', '');
+  return lines.join('\n');
+}
+
+function renderIosNotificationServiceInfoPlist(nse) {
+  const lines = [
+    '<?xml version="1.0" encoding="UTF-8"?>',
+    '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">',
+    '<plist version="1.0">',
+    '<dict>',
+    '  <key>CFBundleDevelopmentRegion</key>',
+    '  <string>$(DEVELOPMENT_LANGUAGE)</string>',
+    '  <key>CFBundleDisplayName</key>',
+    `  <string>${escapeXml(nse.infoPlist.CFBundleDisplayName)}</string>`,
+    '  <key>CFBundleExecutable</key>',
+    '  <string>$(EXECUTABLE_NAME)</string>',
+    '  <key>CFBundleIdentifier</key>',
+    `  <string>${escapeXml(nse.infoPlist.CFBundleIdentifier)}</string>`,
+    '  <key>CFBundleInfoDictionaryVersion</key>',
+    '  <string>6.0</string>',
+    '  <key>CFBundleName</key>',
+    `  <string>${escapeXml(nse.infoPlist.CFBundleName)}</string>`,
+    '  <key>CFBundlePackageType</key>',
+    '  <string>XPC!</string>',
+    '  <key>CFBundleShortVersionString</key>',
+    '  <string>$(MARKETING_VERSION)</string>',
+    '  <key>CFBundleVersion</key>',
+    '  <string>$(CURRENT_PROJECT_VERSION)</string>',
+    '  <key>NSExtension</key>',
+    '  <dict>',
+    '    <key>NSExtensionPointIdentifier</key>',
+    '    <string>com.apple.usernotifications.service</string>',
+    '    <key>NSExtensionPrincipalClass</key>',
+    '    <string>$(PRODUCT_MODULE_NAME).NotificationService</string>',
+    '  </dict>',
+    '  <key>OutpostAppGroup</key>',
+    `  <string>${escapeXml(nse.infoPlist.OutpostAppGroup)}</string>`,
+    '  <key>OutpostKeychainAccessGroup</key>',
+    `  <string>${escapeXml(nse.infoPlist.OutpostKeychainAccessGroup)}</string>`,
+    '  <key>OutpostOAuthClientId</key>',
+    `  <string>${escapeXml(nse.infoPlist.OutpostOAuthClientId)}</string>`,
+    '  <key>OutpostIdentityVariant</key>',
+    `  <string>${escapeXml(nse.infoPlist.OutpostIdentityVariant)}</string>`,
+    '  <key>OutpostNotificationFilteringEnabled</key>',
+    nse.infoPlist.OutpostNotificationFilteringEnabled ? '  <true/>' : '  <false/>',
+  ];
+
+  if (nse.variant === 'production') {
+    lines.push(
+      '  <key>NSAppTransportSecurity</key>',
+      '  <dict>',
+      '    <key>NSAllowsArbitraryLoads</key>',
+      '    <false/>',
+      '  </dict>',
+    );
+  }
+
+  lines.push('</dict>', '</plist>', '');
+  return lines.join('\n');
+}
+
+function renderIosNotificationServiceStubSwift(nse) {
+  return [
+    'import Foundation',
+    'import UserNotifications',
+    '',
+    '/// Pure-Swift Notification Service Extension scaffolded from mobile/identity.manifest.json.',
+    '/// Replaced automatically when modules/outpost-push/ios/NotificationService/NotificationService.swift exists.',
+    'final class NotificationService: UNNotificationServiceExtension {',
+    `  static let bundleIdentifier = "${nse.bundleIdentifier}"`,
+    `  static let appGroup = "${nse.appGroup}"`,
+    `  static let keychainAccessGroup = "${nse.keychainAccessGroup}"`,
+    '',
+    '  private var contentHandler: ((UNNotificationContent) -> Void)?',
+    '  private var bestAttemptContent: UNMutableNotificationContent?',
+    '',
+    '  override func didReceive(',
+    '    _ request: UNNotificationRequest,',
+    '    withContentHandler contentHandler: @escaping (UNNotificationContent) -> Void',
+    '  ) {',
+    '    self.contentHandler = contentHandler',
+    '    let content = (request.content.mutableCopy() as? UNMutableNotificationContent) ?? UNMutableNotificationContent()',
+    '    self.bestAttemptContent = content',
+    '    contentHandler(content)',
+    '  }',
+    '',
+    '  override func serviceExtensionTimeWillExpire() {',
+    '    if let contentHandler, let bestAttemptContent {',
+    '      contentHandler(bestAttemptContent)',
+    '    }',
+    '  }',
+    '}',
+    '',
+  ].join('\n');
+}
+
+/**
+ * Adds a CocoaPods target block for the pure-Swift Notification Service Extension
+ * linked against `OutpostAuthStore/Core` (and `OutpostPush/Core` once present),
+ * without pulling in React Native or ExpoModulesCore.
+ */
+function applyIosNotificationServicePodfileTarget(podfileContents, nse) {
+  if (podfileContents.includes(IOS_NOTIFICATION_SERVICE_PODFILE_MARKER)) {
+    return podfileContents;
+  }
+
+  const block = [
+    '',
+    IOS_NOTIFICATION_SERVICE_PODFILE_MARKER,
+    `target '${nse.targetName}' do`,
+    "  use_frameworks! :linkage => podfile_properties['ios.useFrameworks'].to_sym if podfile_properties['ios.useFrameworks']",
+    "  use_frameworks! :linkage => ENV['USE_FRAMEWORKS'].to_sym if ENV['USE_FRAMEWORKS']",
+    "  auth_store_podspec = File.expand_path('../modules/outpost-auth-store/ios/OutpostAuthStore.podspec', __dir__)",
+    '  if File.exist?(auth_store_podspec)',
+    "    pod 'OutpostAuthStore/Core', :path => '../modules/outpost-auth-store/ios'",
+    '  end',
+    "  push_podspec = File.expand_path('../modules/outpost-push/ios/OutpostPush.podspec', __dir__)",
+    '  if File.exist?(push_podspec)',
+    "    pod 'OutpostPush/Core', :path => '../modules/outpost-push/ios'",
+    '  end',
+    'end',
+    '',
+  ].join('\n');
+
+  return `${podfileContents.trimEnd()}\n${block}`;
+}
+
+function unquotePbxValue(value) {
+  return typeof value === 'string' ? value.replace(/^"(.*)"$/, '$1') : '';
+}
+
+function findMainApplicationTarget(project, excludedTargetNames) {
+  const objs = project.hash?.project?.objects;
+  const nativeTargets = objs?.PBXNativeTarget;
+  if (!nativeTargets || typeof nativeTargets !== 'object') {
+    return null;
+  }
+
+  const firstProject = project.getFirstProject()?.firstProject;
+  const orderedUuids = Array.isArray(firstProject?.targets)
+    ? firstProject.targets
+        .map((entry) => (typeof entry === 'string' ? entry : entry?.value))
+        .filter(Boolean)
+    : Object.keys(nativeTargets).filter((key) => !key.endsWith('_comment'));
+
+  for (const uuid of orderedUuids) {
+    const candidate = nativeTargets[uuid];
+    if (!candidate || typeof candidate !== 'object') continue;
+    const productType = unquotePbxValue(candidate.productType);
+    if (productType !== 'com.apple.product-type.application') continue;
+    const name = unquotePbxValue(candidate.name);
+    if (excludedTargetNames.has(name)) continue;
+    return { uuid, target: candidate };
+  }
+
+  return null;
+}
+
+function ensureHostTargetDependency(project, nse, extensionTargetUuid, excludedTargetNames) {
+  const objs = project.hash?.project?.objects;
+  if (!objs || typeof objs !== 'object') {
+    return;
+  }
+
+  const host = findMainApplicationTarget(project, excludedTargetNames);
+  if (!host) {
+    return;
+  }
+
+  if (!objs.PBXContainerItemProxy || typeof objs.PBXContainerItemProxy !== 'object') {
+    objs.PBXContainerItemProxy = {};
+  }
+  if (!objs.PBXTargetDependency || typeof objs.PBXTargetDependency !== 'object') {
+    objs.PBXTargetDependency = {};
+  }
+  if (!Array.isArray(host.target.dependencies)) {
+    host.target.dependencies = [];
+  }
+
+  const alreadyLinked = host.target.dependencies.some((entry) => {
+    const depUuid = typeof entry === 'string' ? entry : entry?.value;
+    if (!depUuid) return false;
+    const dep = objs.PBXTargetDependency[depUuid];
+    return Boolean(dep && dep.target === extensionTargetUuid);
+  });
+  if (alreadyLinked) {
+    return;
+  }
+
+  const firstProjectEntry = project.getFirstProject();
+  const firstProjectUuid = firstProjectEntry?.uuid || project.hash.project.rootObject;
+  const proxyUuid = project.generateUuid();
+
+  objs.PBXContainerItemProxy[proxyUuid] = {
+    isa: 'PBXContainerItemProxy',
+    containerPortal: firstProjectUuid,
+    containerPortal_comment: project.hash.project.rootObject_comment || 'Project object',
+    proxyType: 1,
+    remoteGlobalIDString: extensionTargetUuid,
+    remoteInfo: `"${nse.targetName}"`,
+  };
+  objs.PBXContainerItemProxy[`${proxyUuid}_comment`] = 'PBXContainerItemProxy';
+
+  const depUuid = project.generateUuid();
+  objs.PBXTargetDependency[depUuid] = {
+    isa: 'PBXTargetDependency',
+    target: extensionTargetUuid,
+    target_comment: nse.targetName,
+    targetProxy: proxyUuid,
+    targetProxy_comment: 'PBXContainerItemProxy',
+  };
+  objs.PBXTargetDependency[`${depUuid}_comment`] = 'PBXTargetDependency';
+
+  host.target.dependencies.push({
+    value: depUuid,
+    comment: 'PBXTargetDependency',
+  });
+}
+
+function addIosNotificationServiceTargetToXcodeProject(
+  project,
+  nse,
+  iosTeamId,
+  options = {},
+) {
+  if (hasTargetByName(project, nse.targetName)) {
+    return;
+  }
+
+  const target = project.addTarget(
+    nse.targetName,
+    'app_extension',
+    nse.targetName,
+    nse.bundleIdentifier,
+  );
+
+  // node-xcode's addTargetDependency silently no-ops on clean Expo prebuilds
+  // where PBXTargetDependency / PBXContainerItemProxy sections are not yet
+  // initialized, causing CocoaPods to abort with "Unable to find host target(s)".
+  // Explicitly wire the host app target dependency here.
+  const excludedTargetNames = new Set(['OutpostAuthRefreshHelper', nse.targetName]);
+  if (typeof options.helperTargetName === 'string' && options.helperTargetName.length > 0) {
+    excludedTargetNames.add(options.helperTargetName);
+  }
+  ensureHostTargetDependency(project, nse, target.uuid, excludedTargetNames);
+
+  // Mark the embedded .appex Copy Files build entry with RemoveHeadersOnCopy so
+  // Xcode archiving cleanly embeds the extension in PlugIns/.
+  const productRef = target.pbxNativeTarget.productReference;
+  const buildFileSection = project.pbxBuildFileSection();
+  for (const key of Object.keys(buildFileSection)) {
+    if (key.endsWith('_comment')) continue;
+    const entry = buildFileSection[key];
+    if (entry && entry.fileRef === productRef) {
+      entry.settings = { ATTRIBUTES: ['RemoveHeadersOnCopy'] };
+    }
+  }
+
+  const sourceFiles =
+    Array.isArray(options.sourceFiles) && options.sourceFiles.length > 0
+      ? options.sourceFiles
+      : ['NotificationService.swift'];
+
+  const group = project.addPbxGroup([], nse.targetName, nse.targetName);
+  const mainGroupId = project.getFirstProject().firstProject.mainGroup;
+  project.addToPbxGroup(group.uuid, mainGroupId);
+
+  project.addFile('Info.plist', group.uuid);
+  project.addFile(`${nse.targetName}.entitlements`, group.uuid);
+
+  project.addBuildPhase([], 'PBXSourcesBuildPhase', 'Sources', target.uuid);
+  project.addBuildPhase([], 'PBXFrameworksBuildPhase', 'Frameworks', target.uuid);
+  project.addBuildPhase([], 'PBXResourcesBuildPhase', 'Resources', target.uuid);
+  for (const swiftFile of sourceFiles) {
+    project.addSourceFile(swiftFile, { target: target.uuid }, group.uuid);
+  }
+
+  const firstProject = project.getFirstProject().firstProject;
+  firstProject.attributes = firstProject.attributes || {};
+  firstProject.attributes.TargetAttributes = firstProject.attributes.TargetAttributes || {};
+  firstProject.attributes.TargetAttributes[target.uuid] = {
+    CreatedOnToolsVersion: '16.0',
+    ProvisioningStyle: 'Automatic',
+    ...(iosTeamId ? { DevelopmentTeam: iosTeamId } : {}),
+  };
+
+  const marketingVersion = String(options.version || '0.1.0');
+  const buildNumber = String(options.buildNumber || '1');
+
+  const configurations = project.pbxXCBuildConfigurationSection();
+  for (const key of Object.keys(configurations)) {
+    const entry = configurations[key];
+    if (
+      typeof entry === 'object' &&
+      entry !== null &&
+      entry.buildSettings?.PRODUCT_BUNDLE_IDENTIFIER === `"${nse.bundleIdentifier}"`
+    ) {
+      entry.buildSettings.CODE_SIGN_ENTITLEMENTS = `"${nse.targetName}/${nse.targetName}.entitlements"`;
+      entry.buildSettings.INFOPLIST_FILE = `"${nse.targetName}/Info.plist"`;
+      entry.buildSettings.SWIFT_VERSION = '5.0';
+      entry.buildSettings.IPHONEOS_DEPLOYMENT_TARGET = '16.4';
+      entry.buildSettings.TARGETED_DEVICE_FAMILY = '"1,2"';
+      entry.buildSettings.APPLICATION_EXTENSION_API_ONLY = 'YES';
+      entry.buildSettings.GENERATE_INFOPLIST_FILE = 'NO';
+      entry.buildSettings.MARKETING_VERSION = `"${marketingVersion}"`;
+      entry.buildSettings.CURRENT_PROJECT_VERSION = `"${buildNumber}"`;
+      if (nse.enableNotificationFiltering) {
+        const isDebug = entry.name === 'Debug';
+        entry.buildSettings.SWIFT_ACTIVE_COMPILATION_CONDITIONS = isDebug
+          ? `"$(inherited) DEBUG ${IOS_NOTIFICATION_FILTERING_SWIFT_FLAG}"`
+          : `"$(inherited) ${IOS_NOTIFICATION_FILTERING_SWIFT_FLAG}"`;
+      }
+      if (iosTeamId) {
+        entry.buildSettings.DEVELOPMENT_TEAM = iosTeamId;
+      }
+    }
+  }
+}
+
+function listCustomNotificationServiceSwiftFiles(projectRoot) {
+  const sourceDir = path.join(projectRoot, 'modules', 'outpost-push', 'ios', 'NotificationService');
+  if (!fs.existsSync(sourceDir)) {
+    return [];
+  }
+  return fs
+    .readdirSync(sourceDir)
+    .filter((name) => name.endsWith('.swift'))
+    .sort();
+}
+
+function withOutpostIdentity(config, { identity, env = process.env }) {
   let nextConfig = withEntitlementsPlist(config, (modConfig) => {
     modConfig.modResults = applyIosIdentityEntitlements(modConfig.modResults, identity);
     return modConfig;
@@ -356,72 +801,146 @@ function withOutpostIdentity(config, { identity }) {
   });
 
   const helper = buildIosHelperTargetConfig(identity);
-  if (!helper) {
-    return nextConfig;
+  if (helper) {
+    nextConfig = withDangerousMod(nextConfig, [
+      'ios',
+      async (modConfig) => {
+        const helperDir = path.join(modConfig.modRequest.platformProjectRoot, helper.targetName);
+        fs.mkdirSync(helperDir, { recursive: true });
+
+        fs.writeFileSync(
+          path.join(helperDir, `${helper.targetName}.entitlements`),
+          renderIosHelperTargetEntitlementsPlist(helper),
+          'utf8',
+        );
+        fs.writeFileSync(
+          path.join(helperDir, 'Info.plist'),
+          renderIosHelperTargetInfoPlist(helper),
+          'utf8',
+        );
+
+        // Keep any implementation placed by #1042 intact; otherwise write minimal scaffold.
+        const customHelperSource = path.join(
+          modConfig.modRequest.projectRoot,
+          'modules',
+          'outpost-auth-store',
+          'ios',
+          'AuthRefreshHelper',
+          'AuthRefreshHelperApp.swift',
+        );
+        const targetSwiftPath = path.join(helperDir, 'AuthRefreshHelperApp.swift');
+        if (fs.existsSync(customHelperSource)) {
+          fs.copyFileSync(customHelperSource, targetSwiftPath);
+        } else {
+          fs.writeFileSync(targetSwiftPath, renderIosHelperStubSwift(helper), 'utf8');
+        }
+
+        return modConfig;
+      },
+    ]);
+
+    nextConfig = withXcodeProject(nextConfig, (modConfig) => {
+      addIosHelperTargetToXcodeProject(modConfig.modResults, helper, identity.iosTeamId);
+      return modConfig;
+    });
+
+    nextConfig = withPodfile(nextConfig, (modConfig) => {
+      modConfig.modResults.contents = applyIosHelperPodfileTarget(
+        modConfig.modResults.contents,
+        helper,
+      );
+      return modConfig;
+    });
   }
 
-  nextConfig = withDangerousMod(nextConfig, [
-    'ios',
-    async (modConfig) => {
-      const helperDir = path.join(modConfig.modRequest.platformProjectRoot, helper.targetName);
-      fs.mkdirSync(helperDir, { recursive: true });
+  const nse = buildIosNotificationServiceTargetConfig(identity, env);
+  if (nse) {
+    nextConfig = withDangerousMod(nextConfig, [
+      'ios',
+      async (modConfig) => {
+        const nseDir = path.join(modConfig.modRequest.platformProjectRoot, nse.targetName);
+        fs.mkdirSync(nseDir, { recursive: true });
 
-      fs.writeFileSync(
-        path.join(helperDir, `${helper.targetName}.entitlements`),
-        renderIosHelperTargetEntitlementsPlist(helper),
-        'utf8',
-      );
-      fs.writeFileSync(
-        path.join(helperDir, 'Info.plist'),
-        renderIosHelperTargetInfoPlist(helper),
-        'utf8',
-      );
+        fs.writeFileSync(
+          path.join(nseDir, `${nse.targetName}.entitlements`),
+          renderIosNotificationServiceEntitlementsPlist(nse),
+          'utf8',
+        );
+        fs.writeFileSync(
+          path.join(nseDir, 'Info.plist'),
+          renderIosNotificationServiceInfoPlist(nse),
+          'utf8',
+        );
 
-      // Keep any implementation placed by #1042 intact; otherwise write minimal scaffold.
-      const customHelperSource = path.join(
+        const customDir = path.join(
+          modConfig.modRequest.projectRoot,
+          'modules',
+          'outpost-push',
+          'ios',
+          'NotificationService',
+        );
+        const customSwiftFiles = listCustomNotificationServiceSwiftFiles(
+          modConfig.modRequest.projectRoot,
+        );
+        if (customSwiftFiles.length > 0) {
+          for (const filename of customSwiftFiles) {
+            fs.copyFileSync(path.join(customDir, filename), path.join(nseDir, filename));
+          }
+        } else {
+          fs.writeFileSync(
+            path.join(nseDir, 'NotificationService.swift'),
+            renderIosNotificationServiceStubSwift(nse),
+            'utf8',
+          );
+        }
+
+        return modConfig;
+      },
+    ]);
+
+    nextConfig = withXcodeProject(nextConfig, (modConfig) => {
+      const customSwiftFiles = listCustomNotificationServiceSwiftFiles(
         modConfig.modRequest.projectRoot,
-        'modules',
-        'outpost-auth-store',
-        'ios',
-        'AuthRefreshHelper',
-        'AuthRefreshHelperApp.swift',
       );
-      const targetSwiftPath = path.join(helperDir, 'AuthRefreshHelperApp.swift');
-      if (fs.existsSync(customHelperSource)) {
-        fs.copyFileSync(customHelperSource, targetSwiftPath);
-      } else {
-        fs.writeFileSync(targetSwiftPath, renderIosHelperStubSwift(helper), 'utf8');
-      }
-
+      addIosNotificationServiceTargetToXcodeProject(modConfig.modResults, nse, identity.iosTeamId, {
+        version: modConfig.version || '0.1.0',
+        buildNumber: modConfig.ios?.buildNumber || '1',
+        sourceFiles: customSwiftFiles.length > 0 ? customSwiftFiles : ['NotificationService.swift'],
+        ...(helper ? { helperTargetName: helper.targetName } : {}),
+      });
       return modConfig;
-    },
-  ]);
+    });
 
-  nextConfig = withXcodeProject(nextConfig, (modConfig) => {
-    addIosHelperTargetToXcodeProject(modConfig.modResults, helper, identity.iosTeamId);
-    return modConfig;
-  });
-
-  nextConfig = withPodfile(nextConfig, (modConfig) => {
-    modConfig.modResults.contents = applyIosHelperPodfileTarget(
-      modConfig.modResults.contents,
-      helper,
-    );
-    return modConfig;
-  });
+    nextConfig = withPodfile(nextConfig, (modConfig) => {
+      modConfig.modResults.contents = applyIosNotificationServicePodfileTarget(
+        modConfig.modResults.contents,
+        nse,
+      );
+      return modConfig;
+    });
+  }
 
   return nextConfig;
 }
 
 module.exports = {
   IOS_HELPER_PODFILE_MARKER,
+  IOS_NOTIFICATION_FILTERING_ENTITLEMENT,
+  IOS_NOTIFICATION_FILTERING_SWIFT_FLAG,
+  IOS_NOTIFICATION_SERVICE_PODFILE_MARKER,
   addIosHelperTargetToXcodeProject,
+  addIosNotificationServiceTargetToXcodeProject,
   applyIosHelperPodfileTarget,
   applyIosIdentityEntitlements,
   applyIosIdentityInfoPlist,
+  applyIosNotificationServicePodfileTarget,
   buildIosHelperTargetConfig,
+  buildIosNotificationServiceTargetConfig,
   renderIosHelperStubSwift,
   renderIosHelperTargetEntitlementsPlist,
   renderIosHelperTargetInfoPlist,
+  renderIosNotificationServiceEntitlementsPlist,
+  renderIosNotificationServiceInfoPlist,
+  renderIosNotificationServiceStubSwift,
   withOutpostIdentity,
 };

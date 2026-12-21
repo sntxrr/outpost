@@ -10,6 +10,7 @@ import {
   ShieldCheck,
   ShieldQuestion,
   Smartphone,
+  Tablet,
 } from 'lucide-react';
 import { useId, useState, type FormEvent } from 'react';
 import { ActionError, Field } from '../account/controls';
@@ -72,6 +73,12 @@ const ALLOWED_CALLBACK_PROTOCOLS = new Set([
 
 export function oauthConsentQueryKey(approval: string) {
   return ['oauth', 'consent', approval] as const;
+}
+
+const TABLET_DEVICE_NAME_RE = /\b(?:ipad|tablet|tab(?:\s+[a-z0-9]+)?)\b/i;
+
+function isTabletDeviceName(name: string): boolean {
+  return TABLET_DEVICE_NAME_RE.test(name);
 }
 
 /** Returns true for the mandatory first-party Outpost Mobile confirmation flow. */
@@ -526,6 +533,8 @@ export function OAuthConsentView({
   // 2a. First-party Outpost Mobile confirmation (never skipped; device name + Allow / Cancel).
   if (isFirstPartyMobileConsent(consent)) {
     const mobileDeviceName = consent.device_name?.trim() || 'Mobile device';
+    const isTabletDevice = isTabletDeviceName(mobileDeviceName);
+    const MobileDeviceIcon = isTabletDevice ? Tablet : Smartphone;
     return (
       <Standalone title="Sign in to Outpost Mobile">
         <div className="oauth-consent oauth-consent-mobile" data-testid="oauth-consent-mobile">
@@ -547,8 +556,12 @@ export function OAuthConsentView({
             </div>
 
             <div className="oauth-mobile-device-row">
-              <span className="oauth-mobile-device-icon" aria-hidden="true">
-                <Smartphone size={18} />
+              <span
+                className="oauth-mobile-device-icon"
+                aria-hidden="true"
+                data-device-form-factor={isTabletDevice ? 'tablet' : 'phone'}
+              >
+                <MobileDeviceIcon size={18} />
               </span>
               <div className="oauth-mobile-device-text">
                 <span className="oauth-mobile-device-label">Device</span>

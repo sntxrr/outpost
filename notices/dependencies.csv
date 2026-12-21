@@ -1,4 +1,5 @@
 ecosystem,name,version,license
+go,cloud.google.com/go/compute/metadata,v0.3.0,Apache-2.0
 go,github.com/BurntSushi/toml,v1.6.0,MIT
 go,github.com/beorn7/perks/quantile,v1.0.1,MIT
 go,github.com/cabbagekobe/tunetag,v0.2.3,MIT

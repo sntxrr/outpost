@@ -23,11 +23,13 @@ import {
   isBuiltLinkTargetKind,
   openInAppLink,
   parseOutpostLink,
+  parseWorkspacePath,
   popOverlayDetail,
   resetLinkRouter,
   resolveCalendarEventOverlayTarget,
   resolveDriveOverlayTarget,
   resolveNoteOverlayTarget,
+  resolvePushTargetFields,
   resolveTaskOverlayTarget,
   updateOverlayDetailStatus,
   type WorkspaceLinkTarget,
@@ -302,6 +304,262 @@ describe('in-app link-router parser & dispatcher', () => {
     expect(getOverlayDetailStack()).toHaveLength(2);
     closeAllOverlayDetails();
     expect(getOverlayDetailStack()).toHaveLength(0);
+  });
+
+  it('resolves all four server push detail query routes via parseWorkspacePath and parseOutpostLink', () => {
+    // 1. /mail?message=... (thread vs flat message)
+    expect(parseWorkspacePath('/mail?message=thr_123')).toEqual({
+      kind: 'email-thread',
+      appId: 'email',
+      id: 'thr_123',
+      canonicalPath: '/mail/threads/thr_123',
+    });
+    expect(parseWorkspacePath('/mail?message=msg_456&account_id=acc_1')).toEqual({
+      kind: 'email-message',
+      appId: 'email',
+      id: 'msg_456',
+      accountId: 'acc_1',
+      canonicalPath: '/mail/messages/msg_456?account_id=acc_1',
+    });
+
+    // 2. /mail?view=follow_ups&message=...
+    expect(parseWorkspacePath('/mail?view=follow_ups&message=thr_789')).toEqual({
+      kind: 'email-thread',
+      appId: 'email',
+      id: 'thr_789',
+      view: 'follow_ups',
+      canonicalPath: '/mail/threads/thr_789',
+    });
+    expect(parseWorkspacePath('/mail?view=follow_ups&message=msg_789')).toEqual({
+      kind: 'email-message',
+      appId: 'email',
+      id: 'msg_789',
+      view: 'follow_ups',
+      canonicalPath: '/mail/messages/msg_789',
+    });
+
+    // 3. /calendar?view=agenda&event=...&occurrence=... (exact webpush.go URL shape)
+    expect(
+      parseWorkspacePath(
+        '/calendar?date=2026-12-20&event=evt_42&occurrence=2026-12-20T10%3A00%3A00Z&view=agenda',
+      ),
+    ).toEqual({
+      kind: 'calendar-event',
+      appId: 'calendar',
+      id: 'evt_42',
+      occurrence: '2026-12-20T10:00:00Z',
+      date: '2026-12-20',
+      canonicalPath:
+        '/calendar/events/evt_42?occ=2026-12-20T10%3A00%3A00Z&date=2026-12-20',
+    });
+    expect(parseWorkspacePath('/calendar?view=agenda&event=evt_single')).toEqual({
+      kind: 'calendar-event',
+      appId: 'calendar',
+      id: 'evt_single',
+      canonicalPath: '/calendar/events/evt_single',
+    });
+
+    // 4. /tasks/<ref>
+    expect(parseWorkspacePath('/tasks/T-42')).toEqual({
+      kind: 'task',
+      appId: 'tasks',
+      id: 'T-42',
+      canonicalPath: '/tasks/T-42',
+    });
+    expect(parseWorkspacePath('/tasks/tsk_0195')).toEqual({
+      kind: 'task',
+      appId: 'tasks',
+      id: 'tsk_0195',
+      canonicalPath: '/tasks/tsk_0195',
+    });
+
+    // Deep-link wrapper and direct parseOutpostLink parity
+    expect(
+      parseOutpostLink(
+        'com.tumbleweedlabs.outpost://open?path=%2Fmail%3Fview%3Dfollow_ups%26message%3Dthr_55',
+      ),
+    ).toMatchObject({
+      type: 'workspace-item',
+      built: true,
+      target: {
+        kind: 'email-thread',
+        appId: 'email',
+        id: 'thr_55',
+        view: 'follow_ups',
+      },
+    });
+    expect(
+      parseOutpostLink(
+        '/calendar?view=agenda&event=evt_9&occurrence=2026-12-21T15%3A00%3A00Z',
+      ),
+    ).toMatchObject({
+      type: 'workspace-item',
+      built: true,
+      target: {
+        kind: 'calendar-event',
+        appId: 'calendar',
+        id: 'evt_9',
+        occurrence: '2026-12-21T15:00:00Z',
+      },
+    });
+
+    // Missing/empty query targets stay safely null
+    for (const invalid of [
+      '/mail',
+      '/mail?message=',
+      '/mail?view=follow_ups',
+      '/calendar',
+      '/calendar?view=agenda',
+      '/calendar?view=agenda&event=',
+      '/tasks/',
+    ]) {
+      expect(parseWorkspacePath(invalid)).toBeNull();
+    }
+  });
+
+  it('resolves structured target_kind/target_id/occurrence push fields alongside and independently of URLs', () => {
+    // Exact server PushNotificationDetail target_kind values override prefix heuristics
+    expect(
+      resolvePushTargetFields({
+        url: '/mail?message=opaque_conv_id',
+        target_kind: 'mail_thread',
+        target_id: 'opaque_conv_id',
+        label: 'Alice Chen',
+      }),
+    ).toEqual({
+      kind: 'email-thread',
+      appId: 'email',
+      id: 'opaque_conv_id',
+      label: 'Alice Chen',
+      canonicalPath: '/mail/threads/opaque_conv_id',
+    });
+
+    expect(
+      resolvePushTargetFields({
+        url: '/mail?message=msg_101',
+        target_kind: 'mail_message',
+        target_id: 'msg_101',
+      }),
+    ).toEqual({
+      kind: 'email-message',
+      appId: 'email',
+      id: 'msg_101',
+      canonicalPath: '/mail/messages/msg_101',
+    });
+
+    // Follow-up with thread/message preserves follow_ups view
+    expect(
+      resolvePushTargetFields({
+        url: '/mail?view=follow_ups&message=thr_202',
+        event_type: 'mail_followup',
+        target_kind: 'mail_thread',
+        target_id: 'thr_202',
+      }),
+    ).toEqual({
+      kind: 'email-thread',
+      appId: 'email',
+      id: 'thr_202',
+      view: 'follow_ups',
+      canonicalPath: '/mail/threads/thr_202',
+    });
+
+    // Coarse outpost-push targetKind values (mail, mail_followup, calendar, task)
+    expect(
+      resolvePushTargetFields({
+        targetKind: 'mail',
+        targetId: 'thr_coarse',
+      }),
+    ).toEqual({
+      kind: 'email-thread',
+      appId: 'email',
+      id: 'thr_coarse',
+      canonicalPath: '/mail/threads/thr_coarse',
+    });
+    expect(
+      resolvePushTargetFields({
+        targetKind: 'mail_followup',
+        targetId: 'msg_sent_1',
+      }),
+    ).toEqual({
+      kind: 'email-message',
+      appId: 'email',
+      id: 'msg_sent_1',
+      view: 'follow_ups',
+      canonicalPath: '/mail/messages/msg_sent_1',
+    });
+    // Follow-up referencing only mfu_ (no thread or sent message) returns null so caller lands in follow_ups view
+    expect(
+      resolvePushTargetFields({
+        url: '/mail?view=follow_ups',
+        event_type: 'mail_followup',
+        target_kind: 'mail_followup',
+        target_id: 'mfu_only_1',
+      }),
+    ).toBeNull();
+
+    // Calendar structured fields inherit date from URL and apply structured occurrence
+    expect(
+      resolvePushTargetFields({
+        url: '/calendar?date=2026-12-20&view=agenda&event=evt_55',
+        target_kind: 'calendar_event',
+        target_id: 'evt_55',
+        occurrence: '2026-12-20T10:00:00Z',
+      }),
+    ).toEqual({
+      kind: 'calendar-event',
+      appId: 'calendar',
+      id: 'evt_55',
+      occurrence: '2026-12-20T10:00:00Z',
+      date: '2026-12-20',
+      canonicalPath:
+        '/calendar/events/evt_55?occ=2026-12-20T10%3A00%3A00Z&date=2026-12-20',
+    });
+
+    // Task prefers canonical target_id over human ref when both are supplied
+    expect(
+      resolvePushTargetFields({
+        url: '/tasks/T-42',
+        target_kind: 'task',
+        target_id: 'tsk_88',
+      }),
+    ).toEqual({
+      kind: 'task',
+      appId: 'tasks',
+      id: 'tsk_88',
+      canonicalPath: '/tasks/tsk_88',
+    });
+
+    // parseWorkspacePath also accepts structured push options directly
+    expect(
+      parseWorkspacePath('/calendar?view=agenda', {
+        target_kind: 'calendar_event',
+        target_id: 'evt_77',
+        occurrence: '2026-12-24T09:00:00Z',
+        date: '2026-12-24',
+      }),
+    ).toEqual({
+      kind: 'calendar-event',
+      appId: 'calendar',
+      id: 'evt_77',
+      occurrence: '2026-12-24T09:00:00Z',
+      date: '2026-12-24',
+      canonicalPath:
+        '/calendar/events/evt_77?occ=2026-12-24T09%3A00%3A00Z&date=2026-12-24',
+    });
+
+    // Unknown or invalid structured inputs return null safely
+    expect(
+      resolvePushTargetFields({
+        target_kind: 'unknown_kind',
+        target_id: 'id_1',
+      }),
+    ).toBeNull();
+    expect(
+      resolvePushTargetFields({
+        target_kind: 'task',
+        target_id: 'bad id with spaces',
+      }),
+    ).toBeNull();
   });
 });
 
