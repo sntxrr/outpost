@@ -1,11 +1,10 @@
 import * as Haptics from 'expo-haptics';
 import { Plus } from 'lucide-react-native';
-import React, { useMemo, useState } from 'react';
+import React from 'react';
 import { Pressable, StyleSheet, Text, View, type StyleProp, type ViewStyle } from 'react-native';
 
 import { chromeMetrics as designChromeMetrics, useTheme } from '../theme';
-import { useOptionalShell } from './AppShell';
-import { UniversalCreateSheet, type UniversalCreateRoutes } from './UniversalCreateSheet';
+import { useOptionalShell } from './shell-context';
 
 export interface ShellHeaderNewButtonProps {
   readonly onPress: () => void;
@@ -39,68 +38,48 @@ export function ShellHeaderNewButton({
   const { theme } = useTheme();
   const { colors, radii, typography } = theme;
   const shell = useOptionalShell();
-  const [universalCreateOpen, setUniversalCreateOpen] = useState(false);
-
-  const routes = useMemo<UniversalCreateRoutes | null>(
-    () =>
-      shell
-        ? {
-            navigateTo: shell.navigateTo,
-            openWorkbench: shell.canShowWorkbench ? shell.openWorkbench : null,
-          }
-        : null,
-    [shell],
-  );
-
-  const openUniversalCreate = routes
+  const openUniversalCreate = shell
     ? () => {
         void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => undefined);
-        setUniversalCreateOpen(true);
+        shell.openUniversalCreate();
       }
     : undefined;
   const handleLongPress = onLongPress === null ? undefined : (onLongPress ?? openUniversalCreate);
 
   return (
-    <>
-      <Pressable
-        testID={testID}
-        disabled={disabled}
-        onPress={onPress}
-        onLongPress={handleLongPress}
-        accessibilityRole="button"
-        accessibilityLabel={accessibilityLabel}
-        accessibilityHint={handleLongPress ? 'Long-press for more ways to create' : undefined}
-        accessibilityActions={handleLongPress ? [{ name: 'longpress', label: 'More ways to create' }] : undefined}
-        onAccessibilityAction={(event) => {
-          if (event.nativeEvent.actionName === 'longpress') handleLongPress?.();
-        }}
-        accessibilityState={{ disabled }}
-        style={[styles.target, style]}
-      >
-        {({ pressed }) => (
-          <View
-            style={[
-              styles.pill,
-              {
-                borderRadius: radii.sm,
-                backgroundColor: pressed ? colors.accentHover : colors.accent,
-                opacity: disabled ? 0.45 : 1,
-              },
-            ]}
-          >
-            <Plus size={14} color={colors.accentFg} strokeWidth={2.25} />
-            <Text style={[typography.caption, styles.label, { color: colors.accentFg }]}>{label}</Text>
-          </View>
-        )}
-      </Pressable>
-      {routes ? (
-        <UniversalCreateSheet
-          visible={universalCreateOpen}
-          onDismiss={() => setUniversalCreateOpen(false)}
-          routes={routes}
-        />
-      ) : null}
-    </>
+    <Pressable
+      testID={testID}
+      // A disabled tap (e.g. Contacts offline) still lets long-press open Universal Create,
+      // since most of its actions work offline.
+      disabled={disabled && !handleLongPress}
+      onPress={disabled ? undefined : onPress}
+      onLongPress={handleLongPress}
+      accessibilityRole="button"
+      accessibilityLabel={accessibilityLabel}
+      accessibilityHint={handleLongPress ? 'Long-press for more ways to create' : undefined}
+      accessibilityActions={handleLongPress ? [{ name: 'longpress', label: 'More ways to create' }] : undefined}
+      onAccessibilityAction={(event) => {
+        if (event.nativeEvent.actionName === 'longpress') handleLongPress?.();
+      }}
+      accessibilityState={{ disabled }}
+      style={[styles.target, style]}
+    >
+      {({ pressed }) => (
+        <View
+          style={[
+            styles.pill,
+            {
+              borderRadius: radii.sm,
+              backgroundColor: pressed ? colors.accentHover : colors.accent,
+              opacity: disabled ? 0.45 : 1,
+            },
+          ]}
+        >
+          <Plus size={14} color={colors.accentFg} strokeWidth={2.25} />
+          <Text style={[typography.caption, styles.label, { color: colors.accentFg }]}>{label}</Text>
+        </View>
+      )}
+    </Pressable>
   );
 }
 

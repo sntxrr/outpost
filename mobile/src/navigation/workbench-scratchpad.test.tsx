@@ -19,6 +19,8 @@ interface MockDomHandle {
   readonly doc: () => string;
 }
 const mockDoms = new Map<string, MockDomHandle>();
+// Each time an editor is asked to take focus, either directly or on its first document load.
+const mockFocusLog: string[] = [];
 
 jest.mock('@/markdown-editor/MarkdownEditorDom', () => {
   // eslint-disable-next-line @typescript-eslint/no-require-imports
@@ -56,13 +58,16 @@ jest.mock('@/markdown-editor/MarkdownEditorDom', () => {
     ReactMod.useImperativeHandle(ref, () => ({
       loadDocument: (payloadJson: unknown) => {
         if (typeof payloadJson !== 'string') return;
-        const parsed = JSON.parse(payloadJson) as { doc?: string };
+        const parsed = JSON.parse(payloadJson) as { doc?: string; autoFocus?: boolean };
         if (typeof parsed.doc === 'string') docRef.current = parsed.doc;
+        if (parsed.autoFocus) mockFocusLog.push(propsRef.current.surface);
       },
       requestSnapshot: (requestId: unknown) => {
         if (typeof requestId === 'string') propsRef.current.onSnapshot(requestId, docRef.current);
       },
-      focusEditor: () => undefined,
+      focusEditor: () => {
+        mockFocusLog.push(propsRef.current.surface);
+      },
     }));
     return ReactMod.createElement(RNView, { testID: `mock-dom-${props.surface}` });
   });
@@ -90,6 +95,7 @@ describe('Workbench Scratchpad (dual warm editor)', () => {
     harness = await createNotesQueueHarness();
     queryClient = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
     mockDoms.clear();
+    mockFocusLog.length = 0;
   });
 
   afterEach(async () => {
@@ -97,6 +103,58 @@ describe('Workbench Scratchpad (dual warm editor)', () => {
     queryClient.clear();
     await harness.cleanup();
     jest.restoreAllMocks();
+  });
+
+  it('focuses the editor once the Scratchpad finishes loading when focus was asked for during the load', async () => {
+    let releaseLoad: () => void = () => undefined;
+    const loadGate = new Promise<void>((resolve) => {
+      releaseLoad = resolve;
+    });
+    const apiClient = {
+      GET: jest.fn(async () => {
+        await loadGate;
+        return { data: { content: 'Loaded later', etag: '"s1"' }, response: new Response(null, { status: 200 }) };
+      }),
+    } as unknown as OutpostApiClient;
+    const tree = (focusRequest: number) => (
+      <SafeAreaProvider
+        initialMetrics={{
+          frame: { x: 0, y: 0, width: 1024, height: 768 },
+          insets: { top: 0, right: 0, bottom: 0, left: 0 },
+        }}
+      >
+        <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+          <ScratchpadView
+            surface="workbench"
+            autoFocus={false}
+            focusRequest={focusRequest}
+            apiClient={apiClient}
+            queueEngine={harness.engine}
+            notesStagingStore={harness.notesStagingStore}
+            isOffline={false}
+            onOpenNote={jest.fn()}
+            notify={jest.fn()}
+          />
+        </ThemeProvider>
+      </SafeAreaProvider>
+    );
+
+    const view = await render(tree(0));
+    expect(screen.getByTestId('workbench-scratchpad-loading')).toBeTruthy();
+    // Universal Create → Scratchpad (or a tab tap) asks for focus while it is still loading.
+    await view.rerender(tree(1));
+    expect(mockFocusLog).toEqual([]);
+
+    await act(async () => releaseLoad());
+    await waitFor(() => expect(mockDoms.get('workbench')?.doc()).toBe('Loaded later'));
+    expect(mockFocusLog).toContain('workbench');
+
+    await view.unmount();
+    getSharedScratchpadSession({
+      engine: harness.engine,
+      stagingStore: harness.notesStagingStore,
+      transport: createApiScratchpadTransport(apiClient),
+    }).dispose();
   });
 
   it('stays live-synced with the Notes Scratchpad in its own warm editor, both ways', async () => {

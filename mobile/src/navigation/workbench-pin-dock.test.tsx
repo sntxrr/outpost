@@ -39,7 +39,7 @@ async function setViewport(width: number, height: number) {
 }
 
 function shellTree(
-  dockStore: ReturnType<typeof createDockStore>,
+  dockStore: ReturnType<typeof createDockStore> | null,
   queryClient: QueryClient,
   surface: SurfaceStyle = 'flat',
   activeRoute: 'email' | 'tasks' = 'email',
@@ -120,6 +120,24 @@ describe('Workbench Pin-to-Dock (tablets >= 1024pt)', () => {
     expect(StyleSheet.flatten(screen.getByTestId('workbench-drawer').props.style).position).toBe('absolute');
     expect(probe()).toBe('1024|2|1024');
     await waitFor(() => expect(dockStore.read()).toEqual({ pinned: false, dockOpen: false }));
+  });
+
+  it('keeps the remembered pin when local storage opens after the shell has mounted', async () => {
+    // Cold launch: the shell mounts before cache.db is open, then the store arrives.
+    await setViewport(1194, 834);
+    const dockStore = createDockStore({ pinned: true, dockOpen: true });
+    const view = await render(shellTree(null, queryClient));
+    expect(screen.queryByTestId('workbench-drawer')).toBeNull();
+
+    await view.rerender(shellTree(dockStore, queryClient));
+    await waitFor(() =>
+      expect(StyleSheet.flatten(screen.getByTestId('workbench-drawer').props.style).position).toBe('relative'),
+    );
+    expect(dockStore.setValue).not.toHaveBeenCalledWith(WORKBENCH_DOCK_PREFS_KEY, {
+      pinned: false,
+      dockOpen: false,
+    });
+    expect(dockStore.read()).toEqual({ pinned: true, dockOpen: true });
   });
 
   it('comes back docked on the next launch when it was left pinned open', async () => {

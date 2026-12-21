@@ -24,7 +24,7 @@ import { useOptionalCoreRuntime, useOptionalMobileRuntime } from '../core';
 import type { ResponsiveLayout } from '../layout';
 import { isDevDiagnosticsEnabled } from '../screens/dev-diagnostics/dev-diagnostics';
 import { patchAppearancePreferences } from '../screens/settings/appearance-sync';
-import { SwipeDismissSheet } from '../surfaces/SwipeDismissSheet';
+import { SwipeDismissSheet, SwipeDismissSheetScrollView } from '../surfaces/SwipeDismissSheet';
 import { syntheticUser } from '../synthetic';
 import {
   chromeMetrics as designChromeMetrics,
@@ -323,239 +323,242 @@ export function ShellUserMenu({
         backdropAccessibilityLabel="Close user menu"
         tabletMaxWidth={layout.isTablet ? 360 : undefined}
       >
+        {/* Scrolls when the sheet is shorter than the menu (sideways phones, large text). */}
         <View accessibilityRole="menu" style={styles.menuBody}>
-          {/* Account summary */}
-          <View
-            testID="user-menu-account-header"
-            style={[
-              styles.accountHeader,
-              {
-                borderBottomColor: colors.borderHairline,
-                paddingHorizontal: spacing.md,
-                paddingVertical: spacing.sm + 2,
-              },
-            ]}
-          >
-            <UserAvatar
-              displayName={displayName}
-              photoEtag={userProfile?.photoEtag}
-              size={36}
-            />
-            <View style={styles.accountCopy}>
-              <Text
-                testID="user-menu-display-name"
-                numberOfLines={1}
-                style={[typography.bodySemibold, { color: colors.textPrimary }]}
-              >
-                {displayName}
-              </Text>
-              {email ? (
-                <Text
-                  numberOfLines={1}
-                  style={[typography.micro, { color: colors.textSecondary }]}
-                >
-                  {email}
-                </Text>
-              ) : null}
-              {instanceUrl ? (
-                <Text
-                  numberOfLines={1}
-                  style={[typography.monoSmall, { color: colors.textMuted }]}
-                >
-                  {instanceUrl}
-                </Text>
-              ) : null}
-            </View>
-          </View>
-
-          {/* Quick Light / Dark / System switcher */}
-          <View
-            style={[
-              styles.modeSection,
-              {
-                borderBottomColor: colors.borderHairline,
-                paddingHorizontal: spacing.sm + 4,
-                paddingVertical: spacing.sm,
-              },
-            ]}
-          >
+          <SwipeDismissSheetScrollView bounces={false} showsVerticalScrollIndicator={false}>
+            {/* Account summary */}
             <View
+              testID="user-menu-account-header"
               style={[
-                styles.modeTrack,
+                styles.accountHeader,
                 {
-                  backgroundColor: colors.bgChrome,
-                  borderColor: colors.borderHairline,
-                  borderRadius: radii.xs,
+                  borderBottomColor: colors.borderHairline,
+                  paddingHorizontal: spacing.md,
+                  paddingVertical: spacing.sm + 2,
                 },
               ]}
             >
-              {MODE_PREFERENCE_OPTIONS.map((option) => {
-                const Icon = MODE_ICONS[option.id];
-                const selected = mode === option.id;
-                return (
-                  <Pressable
-                    key={option.id}
-                    testID={`user-menu-mode-${option.id}`}
-                    onPress={() => handleSelectMode(option.id)}
-                    accessibilityRole="radio"
-                    accessibilityLabel={`${option.label} appearance`}
-                    accessibilityState={{ selected }}
-                    style={[
-                      styles.modeOption,
-                      {
-                        borderRadius: radii.xs,
-                        backgroundColor: selected ? colors.bgElevated : 'transparent',
-                      },
-                    ]}
+              <UserAvatar
+                displayName={displayName}
+                photoEtag={userProfile?.photoEtag}
+                size={36}
+              />
+              <View style={styles.accountCopy}>
+                <Text
+                  testID="user-menu-display-name"
+                  numberOfLines={1}
+                  style={[typography.bodySemibold, { color: colors.textPrimary }]}
+                >
+                  {displayName}
+                </Text>
+                {email ? (
+                  <Text
+                    numberOfLines={1}
+                    style={[typography.micro, { color: colors.textSecondary }]}
                   >
-                    <Icon
-                      size={14}
-                      color={selected ? colors.accentText : colors.textSecondary}
-                      strokeWidth={selected ? 2.1 : 1.75}
-                    />
-                    <Text
+                    {email}
+                  </Text>
+                ) : null}
+                {instanceUrl ? (
+                  <Text
+                    numberOfLines={1}
+                    style={[typography.monoSmall, { color: colors.textMuted }]}
+                  >
+                    {instanceUrl}
+                  </Text>
+                ) : null}
+              </View>
+            </View>
+
+            {/* Quick Light / Dark / System switcher */}
+            <View
+              style={[
+                styles.modeSection,
+                {
+                  borderBottomColor: colors.borderHairline,
+                  paddingHorizontal: spacing.sm + 4,
+                  paddingVertical: spacing.sm,
+                },
+              ]}
+            >
+              <View
+                style={[
+                  styles.modeTrack,
+                  {
+                    backgroundColor: colors.bgChrome,
+                    borderColor: colors.borderHairline,
+                    borderRadius: radii.xs,
+                  },
+                ]}
+              >
+                {MODE_PREFERENCE_OPTIONS.map((option) => {
+                  const Icon = MODE_ICONS[option.id];
+                  const selected = mode === option.id;
+                  return (
+                    <Pressable
+                      key={option.id}
+                      testID={`user-menu-mode-${option.id}`}
+                      onPress={() => handleSelectMode(option.id)}
+                      accessibilityRole="radio"
+                      accessibilityLabel={`${option.label} appearance`}
+                      accessibilityState={{ selected }}
                       style={[
-                        typography.caption,
+                        styles.modeOption,
                         {
-                          color: selected ? colors.accentText : colors.textSecondary,
-                          fontWeight: selected ? '600' : '500',
+                          borderRadius: radii.xs,
+                          backgroundColor: selected ? colors.bgElevated : 'transparent',
                         },
                       ]}
                     >
-                      {option.label}
-                    </Text>
-                  </Pressable>
-                );
-              })}
+                      <Icon
+                        size={14}
+                        color={selected ? colors.accentText : colors.textSecondary}
+                        strokeWidth={selected ? 2.1 : 1.75}
+                      />
+                      <Text
+                        style={[
+                          typography.caption,
+                          {
+                            color: selected ? colors.accentText : colors.textSecondary,
+                            fontWeight: selected ? '600' : '500',
+                          },
+                        ]}
+                      >
+                        {option.label}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
             </View>
-          </View>
 
-          {/* Settings */}
-          <Pressable
-            testID="user-menu-settings"
-            onPress={handleOpenSettings}
-            accessibilityRole="menuitem"
-            accessibilityLabel="Settings"
-            style={({ pressed }) => [
-              styles.menuRow,
-              {
-                paddingHorizontal: spacing.md,
-                backgroundColor: pressed ? colors.bgHover : 'transparent',
-                borderBottomColor: colors.borderHairline,
-                borderBottomWidth: showDevDiagnostics || canSignOut ? 1 : 0,
-              },
-            ]}
-          >
-            <Settings size={17} color={colors.textSecondary} strokeWidth={1.85} />
-            <Text style={[typography.bodyMedium, { color: colors.textPrimary }]}>
-              Settings
-            </Text>
-          </Pressable>
-
-          {/* Dev Diagnostics (dev builds only) */}
-          {showDevDiagnostics ? (
+            {/* Settings */}
             <Pressable
-              testID="user-menu-dev-diagnostics"
-              onPress={handleOpenDevDiagnostics}
+              testID="user-menu-settings"
+              onPress={handleOpenSettings}
               accessibilityRole="menuitem"
-              accessibilityLabel="Dev Diagnostics"
+              accessibilityLabel="Settings"
               style={({ pressed }) => [
                 styles.menuRow,
                 {
                   paddingHorizontal: spacing.md,
                   backgroundColor: pressed ? colors.bgHover : 'transparent',
                   borderBottomColor: colors.borderHairline,
-                  borderBottomWidth: canSignOut ? 1 : 0,
+                  borderBottomWidth: showDevDiagnostics || canSignOut ? 1 : 0,
                 },
               ]}
             >
-              <Activity size={17} color={colors.textSecondary} strokeWidth={1.85} />
+              <Settings size={17} color={colors.textSecondary} strokeWidth={1.85} />
               <Text style={[typography.bodyMedium, { color: colors.textPrimary }]}>
-                Dev Diagnostics
+                Settings
               </Text>
             </Pressable>
-          ) : null}
 
-          {/* Sign out */}
-          {canSignOut ? (
-            confirmSignOut ? (
-              <View
-                testID="user-menu-signout-confirm"
-                style={[
-                  styles.confirmBox,
-                  {
-                    paddingHorizontal: spacing.md,
-                    paddingVertical: spacing.sm + 2,
-                    backgroundColor: colors.bgChrome,
-                  },
-                ]}
-              >
-                <Text style={[typography.secondary, { color: colors.textPrimary }]}>
-                  {pendingChangesCount > 0
-                    ? `Sign out and erase local data? ${pendingChangesCount} ${pendingChangesCount === 1 ? 'change is' : 'changes are'} waiting to send.`
-                    : 'Sign out of this device and erase local Outpost data?'}
-                </Text>
-                <View style={styles.confirmActions}>
-                  <Pressable
-                    testID="user-menu-signout-cancel"
-                    onPress={() => setConfirmSignOut(false)}
-                    accessibilityRole="button"
-                    accessibilityLabel="Cancel sign out"
-                    style={({ pressed }) => [
-                      styles.confirmBtn,
-                      {
-                        borderRadius: radii.xs,
-                        borderColor: colors.borderHairline,
-                        backgroundColor: pressed ? colors.bgHover : colors.bgElevated,
-                      },
-                    ]}
-                  >
-                    <Text style={[typography.caption, { color: colors.textPrimary }]}>
-                      Cancel
-                    </Text>
-                  </Pressable>
-                  <Pressable
-                    testID="user-menu-signout-confirm-btn"
-                    onPress={() => void handleConfirmSignOut()}
-                    disabled={signingOut}
-                    accessibilityRole="button"
-                    accessibilityLabel="Confirm sign out"
-                    style={({ pressed }) => [
-                      styles.confirmBtn,
-                      {
-                        borderRadius: radii.xs,
-                        borderColor: colors.statusErr,
-                        backgroundColor: pressed ? colors.bgHover : colors.statusErr,
-                      },
-                    ]}
-                  >
-                    <Text style={[typography.caption, { color: colors.accentFg }]}>
-                      {signingOut ? 'Signing out…' : 'Sign out'}
-                    </Text>
-                  </Pressable>
-                </View>
-              </View>
-            ) : (
+            {/* Dev Diagnostics (dev builds only) */}
+            {showDevDiagnostics ? (
               <Pressable
-                testID="user-menu-signout"
-                onPress={() => setConfirmSignOut(true)}
+                testID="user-menu-dev-diagnostics"
+                onPress={handleOpenDevDiagnostics}
                 accessibilityRole="menuitem"
-                accessibilityLabel="Sign out"
+                accessibilityLabel="Dev Diagnostics"
                 style={({ pressed }) => [
                   styles.menuRow,
                   {
                     paddingHorizontal: spacing.md,
                     backgroundColor: pressed ? colors.bgHover : 'transparent',
+                    borderBottomColor: colors.borderHairline,
+                    borderBottomWidth: canSignOut ? 1 : 0,
                   },
                 ]}
               >
-                <LogOut size={17} color={colors.statusErr} strokeWidth={1.85} />
-                <Text style={[typography.bodyMedium, { color: colors.statusErr }]}>
-                  Sign out
+                <Activity size={17} color={colors.textSecondary} strokeWidth={1.85} />
+                <Text style={[typography.bodyMedium, { color: colors.textPrimary }]}>
+                  Dev Diagnostics
                 </Text>
               </Pressable>
-            )
-          ) : null}
+            ) : null}
+
+            {/* Sign out */}
+            {canSignOut ? (
+              confirmSignOut ? (
+                <View
+                  testID="user-menu-signout-confirm"
+                  style={[
+                    styles.confirmBox,
+                    {
+                      paddingHorizontal: spacing.md,
+                      paddingVertical: spacing.sm + 2,
+                      backgroundColor: colors.bgChrome,
+                    },
+                  ]}
+                >
+                  <Text style={[typography.secondary, { color: colors.textPrimary }]}>
+                    {pendingChangesCount > 0
+                      ? `Sign out and erase local data? ${pendingChangesCount} ${pendingChangesCount === 1 ? 'change is' : 'changes are'} waiting to send.`
+                      : 'Sign out of this device and erase local Outpost data?'}
+                  </Text>
+                  <View style={styles.confirmActions}>
+                    <Pressable
+                      testID="user-menu-signout-cancel"
+                      onPress={() => setConfirmSignOut(false)}
+                      accessibilityRole="button"
+                      accessibilityLabel="Cancel sign out"
+                      style={({ pressed }) => [
+                        styles.confirmBtn,
+                        {
+                          borderRadius: radii.xs,
+                          borderColor: colors.borderHairline,
+                          backgroundColor: pressed ? colors.bgHover : colors.bgElevated,
+                        },
+                      ]}
+                    >
+                      <Text style={[typography.caption, { color: colors.textPrimary }]}>
+                        Cancel
+                      </Text>
+                    </Pressable>
+                    <Pressable
+                      testID="user-menu-signout-confirm-btn"
+                      onPress={() => void handleConfirmSignOut()}
+                      disabled={signingOut}
+                      accessibilityRole="button"
+                      accessibilityLabel="Confirm sign out"
+                      style={({ pressed }) => [
+                        styles.confirmBtn,
+                        {
+                          borderRadius: radii.xs,
+                          borderColor: colors.statusErr,
+                          backgroundColor: pressed ? colors.bgHover : colors.statusErr,
+                        },
+                      ]}
+                    >
+                      <Text style={[typography.caption, { color: colors.accentFg }]}>
+                        {signingOut ? 'Signing out…' : 'Sign out'}
+                      </Text>
+                    </Pressable>
+                  </View>
+                </View>
+              ) : (
+                <Pressable
+                  testID="user-menu-signout"
+                  onPress={() => setConfirmSignOut(true)}
+                  accessibilityRole="menuitem"
+                  accessibilityLabel="Sign out"
+                  style={({ pressed }) => [
+                    styles.menuRow,
+                    {
+                      paddingHorizontal: spacing.md,
+                      backgroundColor: pressed ? colors.bgHover : 'transparent',
+                    },
+                  ]}
+                >
+                  <LogOut size={17} color={colors.statusErr} strokeWidth={1.85} />
+                  <Text style={[typography.bodyMedium, { color: colors.statusErr }]}>
+                    Sign out
+                  </Text>
+                </Pressable>
+              )
+            ) : null}
+          </SwipeDismissSheetScrollView>
         </View>
       </SwipeDismissSheet>
     </>
@@ -571,6 +574,8 @@ const styles = StyleSheet.create({
   },
   menuBody: {
     overflow: 'hidden',
+    flexShrink: 1,
+    minHeight: 0,
   },
   accountHeader: {
     flexDirection: 'row',

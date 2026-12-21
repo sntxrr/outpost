@@ -1817,7 +1817,8 @@ function WorkbenchDrawerInner({
   );
 
   // Surface-distinct styles across all 3 tablet Surface styles (`inset`, `hybrid`, `flat`).
-  // Docked, it sits in the row beside the App: margins instead of offsets, no float shadow.
+  // Docked, it sits in the row beside the App: margins instead of offsets, and the same sheet
+  // elevation as the App's work surface instead of the floating overlay shadow.
   const drawerSurfaceStyle = useMemo<ViewStyle>(() => {
     if (docked) {
       if (surface === 'flat') {
@@ -1836,6 +1837,7 @@ function WorkbenchDrawerInner({
         borderRadius: metrics.workSurfaceRadius,
         borderWidth: 1,
         borderColor: colors.borderHairline,
+        ...(metrics.workSurfaceUsesShadow ? shadowTokenToStyle(shadows.shadowSheet) : null),
       };
     }
     if (surface === 'inset') {
@@ -1871,7 +1873,7 @@ function WorkbenchDrawerInner({
       borderLeftWidth: 1,
       borderLeftColor: colors.borderStrong,
     };
-  }, [colors, docked, metrics, shadows.shadowOverlay, surface]);
+  }, [colors, docked, metrics, shadows.shadowOverlay, shadows.shadowSheet, surface]);
 
   const calendarSurfaceStyle = useMemo<ViewStyle>(() => {
     if (surface === 'inset') {

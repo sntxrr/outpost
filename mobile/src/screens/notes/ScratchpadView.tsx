@@ -143,10 +143,6 @@ export function ScratchpadView({
     [apiClient, coreRuntime, isOffline, mobileRuntime],
   );
 
-  useEffect(() => {
-    if (focusRequest > 0) editorRef.current?.focus('end');
-  }, [focusRequest]);
-
   // A first load that failed offline tries again as soon as the Instance is back.
   const loadFailed = snapshot.loadState === 'error';
   useEffect(() => {
@@ -199,6 +195,15 @@ export function ScratchpadView({
   const maxWidth = layout.isPhone || isWorkbench ? undefined : WIDTHS[editorWidth];
   const radius = effectiveSurface === 'flat' ? radii.xs : radii.sm;
   const ready = snapshot.loadState === 'ready' || snapshot.content.length > 0;
+
+  // A focus request that arrives while the Scratchpad is still loading waits for the editor
+  // to mount instead of being dropped.
+  const handledFocusRequestRef = React.useRef(0);
+  useEffect(() => {
+    if (focusRequest <= handledFocusRequestRef.current || !ready || !editorRef.current) return;
+    handledFocusRequestRef.current = focusRequest;
+    editorRef.current.focus('end');
+  }, [focusRequest, ready]);
 
   return (
     <View testID={testID} style={styles.container}>

@@ -196,7 +196,9 @@ export type WorkbenchShellAction =
   | { readonly type: 'toggle-pin' }
   | { readonly type: 'navigate-auto-close' }
   | { readonly type: 'set-tab'; readonly tab: WorkbenchTab }
-  | { readonly type: 'hydrate'; readonly prefs: WorkbenchDockPrefs };
+  | { readonly type: 'hydrate'; readonly prefs: WorkbenchDockPrefs }
+  /** The window just widened to 1024pt or more, so a pinned Workbench can dock again. */
+  | { readonly type: 'dock-available' };
 
 /**
  * Whether `Workbench` shows, and how:
@@ -267,6 +269,12 @@ export function reduceWorkbenchShellState(
       return state.floatingRequested ? { ...state, floatingRequested: false } : state;
     case 'set-tab':
       return state.tab === action.tab ? state : { ...state, tab: action.tab };
+    case 'dock-available':
+      // A pinned Workbench that was floating because the window was too narrow becomes
+      // docked, so it never floats while pinned and hides cleanly on the next narrowing.
+      return state.pinned && state.floatingRequested
+        ? { ...state, dockOpen: true, floatingRequested: false }
+        : state;
     case 'hydrate':
       return { ...state, pinned: action.prefs.pinned, dockOpen: action.prefs.pinned && action.prefs.dockOpen };
     default:

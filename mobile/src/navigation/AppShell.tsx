@@ -34,7 +34,9 @@ import {
   ShellHeaderSlotProvider,
   useActiveShellHeaderSlot,
 } from './ShellHeaderSlot';
+import { ShellContext, useOptionalShell, useShell, type ShellContextValue } from './shell-context';
 import { SidewaysIconStrip, type SidewaysIconStripProps } from './SidewaysIconStrip';
+import { UniversalCreateSheet, type UniversalCreateRoutes } from './UniversalCreateSheet';
 import {
   WorkbenchDrawer,
   shouldAutoCloseWorkbenchOnNavigate,
@@ -345,6 +347,12 @@ function createShellChromeSlotsStore(): ShellChromeSlotsStore {
 }
 
 const ShellChromeSlotsContext = createContext<ShellChromeSlotsStore | null>(null);
+/**
+ * Whether the shell is drawing the phone bottom bar right now (upright phones only). A rail
+ * tablet whose App is narrower than 768pt (iPad Split View, or beside a docked Workbench)
+ * has no bottom bar, so a registered thumb bar would never show.
+ */
+const ShellRendersPhoneBottomBarContext = createContext(false);
 
 interface ShellBadgesStore {
   readonly getSnapshot: () => ShellBadgeSnapshot;
@@ -578,23 +586,6 @@ function ConnectedMinimizeBarSlot() {
   );
 }
 
-/**
- * Stable shell chrome/actions context. Intentionally excludes `activeRoute` and
- * tab-reselect signals so mounted inactive tab screens do not re-render when
- * switching Apps or re-tapping another tab.
- */
-export interface ShellContextValue {
-  readonly workbenchOpen: boolean;
-  /** `Workbench` is pinned and docked beside the App (wide tablets, `>=1024pt`). */
-  readonly workbenchDocked: boolean;
-  readonly canShowWorkbench: boolean;
-  readonly setWorkbenchOpen: (open: boolean) => void;
-  readonly toggleWorkbench: () => void;
-  /** Opens `Workbench` (optionally on a tab) over the current App. */
-  readonly openWorkbench: (tab?: WorkbenchTab) => void;
-  readonly navigateTo: (route: ShellRouteId) => void;
-}
-
 interface ShellRouteStore {
   readonly getActiveRoute: () => ShellRouteId;
   readonly setActiveRoute: (next: ShellRouteId) => void;
@@ -668,7 +659,8 @@ function createShellReselectBus(): ShellReselectBus {
   };
 }
 
-const ShellContext = createContext<ShellContextValue | null>(null);
+export { useOptionalShell, useShell, type ShellContextValue };
+
 const ShellRouteStoreContext = createContext<ShellRouteStore | null>(null);
 const ShellReselectContext = createContext<ShellReselectBus | null>(null);
 
@@ -754,6 +746,16 @@ export function AppShell({
     () => ({ canDock, canShowWorkbench: layout.canShowWorkbench }),
     [canDock, layout.canShowWorkbench],
   );
+  // When the window widens enough to dock, fold a pinned floating Workbench into the dock.
+  const [lastCanDock, setLastCanDock] = useState(canDock);
+  if (lastCanDock !== canDock) {
+    setLastCanDock(canDock);
+    if (canDock) {
+      setWorkbenchState((prev) =>
+        reduceWorkbenchShellState(prev, { type: 'dock-available' }, workbenchCtx),
+      );
+    }
+  }
   const workbenchCtxRef = useRef(workbenchCtx);
   useLayoutEffect(() => {
     workbenchCtxRef.current = workbenchCtx;
@@ -798,7 +800,9 @@ export function AppShell({
   );
 
   // Pin-to-Dock is remembered per device: restore it once, then save each change.
-  const [dockHydrated, setDockHydrated] = useState(dockStore === null);
+  // Track which store was read, not a boolean: on a cold launch the store arrives after the
+  // shell mounts, and saving before reading it would overwrite the remembered pin.
+  const [hydratedDockStore, setHydratedDockStore] = useState<typeof dockStore>(null);
   useEffect(() => {
     if (!dockStore) return undefined;
     let cancelled = false;
@@ -810,7 +814,7 @@ export function AppShell({
         if (!dockTouchedRef.current) {
           dispatchWorkbench({ type: 'hydrate', prefs: parseWorkbenchDockPrefs(stored) });
         }
-        setDockHydrated(true);
+        setHydratedDockStore(dockStore);
       });
     return () => {
       cancelled = true;
@@ -818,11 +822,11 @@ export function AppShell({
   }, [dispatchWorkbench, dockStore]);
   const { pinned: dockPinned, dockOpen } = workbenchDockPrefsOf(workbenchState);
   useEffect(() => {
-    if (!dockStore || !dockHydrated) return;
+    if (!dockStore || hydratedDockStore !== dockStore) return;
     void dockStore
       .setValue(WORKBENCH_DOCK_PREFS_KEY, { pinned: dockPinned, dockOpen })
       .catch(() => undefined);
-  }, [dockHydrated, dockOpen, dockPinned, dockStore]);
+  }, [dockOpen, dockPinned, dockStore, hydratedDockStore]);
 
   const toggleWorkbench = useCallback(() => {
     dispatchWorkbench({ type: 'toggle' });
@@ -917,6 +921,11 @@ export function AppShell({
     setIsScrubbing(false);
   }, []);
 
+  // Universal Create (long-press `+ New` in any App): one sheet for the whole shell.
+  const [universalCreateOpen, setUniversalCreateOpen] = useState(false);
+  const openUniversalCreate = useCallback(() => setUniversalCreateOpen(true), []);
+  const closeUniversalCreate = useCallback(() => setUniversalCreateOpen(false), []);
+
   const contextValue = useMemo<ShellContextValue>(
     () => ({
       workbenchOpen,
@@ -926,6 +935,7 @@ export function AppShell({
       toggleWorkbench,
       openWorkbench,
       navigateTo: handleNavigate,
+      openUniversalCreate,
     }),
     [
       workbenchOpen,
@@ -935,7 +945,15 @@ export function AppShell({
       toggleWorkbench,
       openWorkbench,
       handleNavigate,
+      openUniversalCreate,
     ],
+  );
+  const universalCreateRoutes = useMemo<UniversalCreateRoutes>(
+    () => ({
+      navigateTo: handleNavigate,
+      openWorkbench: layout.canShowWorkbench ? openWorkbench : null,
+    }),
+    [handleNavigate, layout.canShowWorkbench, openWorkbench],
   );
 
   // Beside a docked Workbench the App lays out in the width left over, so two-pane Apps
@@ -1009,63 +1027,71 @@ export function AppShell({
       <ShellRouteStoreContext.Provider value={routeStore}>
         <ShellReselectContext.Provider value={reselectBus}>
           <ShellChromeSlotsContext.Provider value={chromeSlotsStore}>
-            <ShellBadgesContext.Provider value={badgesStore}>
-              <ShellHeaderSlotProvider>
-                <ShellBadgesSyncBridge store={badgesStore} override={badges} />
-                <View
-                  testID="outpost-app-shell"
-                  style={[styles.root, { backgroundColor: theme.colors.bgChrome }]}
-                >
-                  {layout.navigationMode === 'rail' ? (
-                    <View style={styles.horizontalShell}>
-                      <ConnectedNavigationRail
-                        activeRoute={activeRoute}
-                        canShowWorkbench={layout.canShowWorkbench}
-                        workbenchOpen={workbenchOpen}
-                        onSelectApp={handleSelectApp}
-                        onSelectSettings={handleSelectSettings}
-                        onToggleWorkbench={toggleWorkbench}
-                        onLongPressItem={handleLongPressItem}
-                        onScrubPreview={handleScrubPreview}
-                      />
-                      {contentColumn}
-                    </View>
-                  ) : layout.navigationMode === 'sideways-strip' ? (
-                    <View style={styles.horizontalShell}>
-                      <ConnectedSidewaysIconStrip
-                        activeRoute={activeRoute}
-                        isCompactLandscape={layout.isCompactLandscape}
-                        onSelectApp={handleSelectApp}
-                        onScrubPreview={handleScrubPreview}
-                      />
-                      {contentColumn}
-                    </View>
-                  ) : (
-                    <View testID="shell-vertical-container" style={styles.verticalShell}>
-                      {contentColumn}
-                      <ConnectedMinimizeBarSlot />
-                      <ConnectedPhoneBottomBar
-                        activeRoute={activeRoute}
-                        isNarrowPhone={layout.isNarrowPhone}
-                        onSelectApp={handleSelectApp}
-                        onScrubPreview={handleScrubPreview}
-                      />
-                    </View>
-                  )}
+            <ShellRendersPhoneBottomBarContext.Provider value={isUprightPhone}>
+              <ShellBadgesContext.Provider value={badgesStore}>
+                <ShellHeaderSlotProvider>
+                  <ShellBadgesSyncBridge store={badgesStore} override={badges} />
+                  <View
+                    testID="outpost-app-shell"
+                    style={[styles.root, { backgroundColor: theme.colors.bgChrome }]}
+                  >
+                    {layout.navigationMode === 'rail' ? (
+                      <View style={styles.horizontalShell}>
+                        <ConnectedNavigationRail
+                          activeRoute={activeRoute}
+                          canShowWorkbench={layout.canShowWorkbench}
+                          workbenchOpen={workbenchOpen}
+                          onSelectApp={handleSelectApp}
+                          onSelectSettings={handleSelectSettings}
+                          onToggleWorkbench={toggleWorkbench}
+                          onLongPressItem={handleLongPressItem}
+                          onScrubPreview={handleScrubPreview}
+                        />
+                        {contentColumn}
+                      </View>
+                    ) : layout.navigationMode === 'sideways-strip' ? (
+                      <View style={styles.horizontalShell}>
+                        <ConnectedSidewaysIconStrip
+                          activeRoute={activeRoute}
+                          isCompactLandscape={layout.isCompactLandscape}
+                          onSelectApp={handleSelectApp}
+                          onScrubPreview={handleScrubPreview}
+                        />
+                        {contentColumn}
+                      </View>
+                    ) : (
+                      <View testID="shell-vertical-container" style={styles.verticalShell}>
+                        {contentColumn}
+                        <ConnectedMinimizeBarSlot />
+                        <ConnectedPhoneBottomBar
+                          activeRoute={activeRoute}
+                          isNarrowPhone={layout.isNarrowPhone}
+                          onSelectApp={handleSelectApp}
+                          onScrubPreview={handleScrubPreview}
+                        />
+                      </View>
+                    )}
 
-                  <NavLabelOverlay
-                    item={longPressedItem}
-                    navigationMode={layout.navigationMode}
-                    isScrubbing={isScrubbing}
-                    onDismiss={dismissLongPress}
+                    <NavLabelOverlay
+                      item={longPressedItem}
+                      navigationMode={layout.navigationMode}
+                      isScrubbing={isScrubbing}
+                      onDismiss={dismissLongPress}
+                    />
+
+                    {overlayHost}
+
+                  <UniversalCreateSheet
+                    visible={universalCreateOpen}
+                    onDismiss={closeUniversalCreate}
+                    routes={universalCreateRoutes}
                   />
 
-                  {overlayHost}
-
-                  <OverlayDetailHost onNavigateToApp={handleSelectApp} />
-                </View>
-              </ShellHeaderSlotProvider>
-            </ShellBadgesContext.Provider>
+                    <OverlayDetailHost onNavigateToApp={handleSelectApp} />
+                  </View>
+                </ShellHeaderSlotProvider>
+              </ShellBadgesContext.Provider>
+            </ShellRendersPhoneBottomBarContext.Provider>
           </ShellChromeSlotsContext.Provider>
         </ShellReselectContext.Provider>
       </ShellRouteStoreContext.Provider>
@@ -1076,21 +1102,24 @@ export function AppShell({
 /**
  * Registers a route-scoped phone bottom-bar replacement (e.g. #1092 Email reader's
  * 5-slot thumb bar) without modifying `AppShell.tsx` or triggering inactive-tab re-renders.
- * Returns `true` when mounted inside an `AppShell` host.
+ * Returns `true` only when an `AppShell` host is drawing the phone bottom bar, so the
+ * caller can fall back to an inline bar everywhere else (rail tablets in Split View or
+ * beside a docked Workbench, sideways phones).
  */
 export function useShellPhoneBottomBar(
   route: ShellRouteId,
   content: React.ReactNode | null,
 ): boolean {
   const store = useContext(ShellChromeSlotsContext);
+  const rendersBottomBar = useContext(ShellRendersPhoneBottomBarContext);
   const ownerId = useId();
 
   useLayoutEffect(() => {
     if (!store) {
       return;
     }
-    store.setPhoneBottomBar(route, ownerId, content);
-  }, [store, route, ownerId, content]);
+    store.setPhoneBottomBar(route, ownerId, rendersBottomBar ? content : null);
+  }, [store, route, ownerId, content, rendersBottomBar]);
 
   useLayoutEffect(() => {
     if (!store) {
@@ -1101,7 +1130,7 @@ export function useShellPhoneBottomBar(
     };
   }, [store, route, ownerId]);
 
-  return store !== null;
+  return store !== null && rendersBottomBar;
 }
 
 /**
@@ -1171,18 +1200,6 @@ export function useShellSearchTrigger(
   return store !== null;
 }
 
-export function useShell(): ShellContextValue {
-  const ctx = useContext(ShellContext);
-  if (!ctx) {
-    throw new Error('useShell must be used within an AppShell');
-  }
-  return ctx;
-}
-
-/** Optional variant for screens that may also be rendered standalone in tests. */
-export function useOptionalShell(): ShellContextValue | null {
-  return useContext(ShellContext);
-}
 
 /**
  * Subscribes to the current active shell route (`null` when rendered standalone

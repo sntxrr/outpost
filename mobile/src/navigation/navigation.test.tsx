@@ -1155,6 +1155,34 @@ describe('Wave 1 AppShell & ShellHeader extension slots (#1085)', () => {
     expect(screen.queryByTestId('shell-bottom-bar-override-slot')).toBeNull();
   });
 
+  it('tells a narrow App on a rail tablet that no phone bottom bar is drawn, so it keeps its own action bar', async () => {
+    // iPad Split View, or an App beside a docked Workbench: under 768pt but still a rail tablet.
+    jest.spyOn(Dimensions, 'get').mockReturnValue({ width: 700, height: 1000, scale: 2, fontScale: 1 });
+    const initialMetrics = {
+      frame: { x: 0, y: 0, width: 700, height: 1000 },
+      insets: { top: 20, right: 0, bottom: 20, left: 0 },
+    };
+    function ReaderProbe() {
+      const bar = useMemo(() => <View testID="email-reader-5-slot-bar" />, []);
+      const shellDrawsBar = useShellPhoneBottomBar('email', bar);
+      return <Text testID="shell-draws-bar">{String(shellDrawsBar)}</Text>;
+    }
+
+    await render(
+      <SafeAreaProvider initialMetrics={initialMetrics}>
+        <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+          <AppShell activeRoute="email" onNavigate={jest.fn()}>
+            <ReaderProbe />
+          </AppShell>
+        </ThemeProvider>
+      </SafeAreaProvider>,
+    );
+
+    expect(screen.getByTestId('shell-navigation-rail')).toBeTruthy();
+    expect(screen.getByTestId('shell-draws-bar').props.children).toBe('false');
+    expect(screen.queryByTestId('email-reader-5-slot-bar')).toBeNull();
+  });
+
   it('renders persistent composer Minimize bar directly above BottomTabBar and keeps it visible across tab switches', async () => {
     jest.spyOn(Dimensions, 'get').mockReturnValue({
       width: 390,

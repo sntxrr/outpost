@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react-native';
+import { act, cleanup, fireEvent, render, screen, userEvent, waitFor } from '@testing-library/react-native';
 import React, { useMemo } from 'react';
 import { Dimensions, Text } from 'react-native';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
@@ -24,13 +24,23 @@ import {
   type AppCreateTarget,
 } from './universal-create';
 
-function NewButtonScreen({ route, onPress }: { readonly route: ShellRouteId; readonly onPress: () => void }) {
+function NewButtonScreen({
+  route,
+  onPress,
+  disabled = false,
+}: {
+  readonly route: ShellRouteId;
+  readonly onPress: () => void;
+  readonly disabled?: boolean;
+}) {
   const slot = useMemo<ShellHeaderSlotConfig>(
     () => ({
       title: <Text>{route}</Text>,
-      rightActions: <ShellHeaderNewButton testID="screen-new-button" accessibilityLabel="New" onPress={onPress} />,
+      rightActions: (
+        <ShellHeaderNewButton testID="screen-new-button" accessibilityLabel="New" onPress={onPress} disabled={disabled} />
+      ),
     }),
-    [onPress, route],
+    [disabled, onPress, route],
   );
   useShellHeaderSlot(route, slot);
   return <Text testID="screen-body">{route}</Text>;
@@ -41,6 +51,7 @@ async function renderShell(options: {
   readonly height: number;
   readonly route?: ShellRouteId;
   readonly templatesFolderId?: string;
+  readonly newDisabled?: boolean;
 }) {
   const { width, height, route = 'email' } = options;
   jest.spyOn(Dimensions, 'get').mockReturnValue({ width, height, scale: 2, fontScale: 1 });
@@ -58,7 +69,7 @@ async function renderShell(options: {
       >
         <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
           <AppShell activeRoute={route} onNavigate={onNavigate}>
-            <NewButtonScreen route={route} onPress={onPressNew} />
+            <NewButtonScreen route={route} onPress={onPressNew} disabled={options.newDisabled} />
           </AppShell>
         </ThemeProvider>
       </SafeAreaProvider>
@@ -97,6 +108,18 @@ describe('Universal Create (long-press + New)', () => {
 
     await fireEvent.press(screen.getByTestId('universal-create-sheet-backdrop'));
     await waitFor(() => expect(screen.queryByTestId('universal-create-sheet')).toBeNull());
+  });
+
+  it('a disabled + New (Contacts offline) ignores taps but still opens Universal Create on long-press', async () => {
+    const { onPressNew } = await renderShell({ width: 390, height: 844, route: 'contacts', newDisabled: true });
+    // A real touch (fireEvent.press would call the wrapper's own onPress prop directly).
+    await userEvent.setup().press(screen.getByTestId('screen-new-button'));
+    expect(onPressNew).not.toHaveBeenCalled();
+    expect(screen.queryByTestId('universal-create-sheet')).toBeNull();
+
+    await userEvent.setup().longPress(screen.getByTestId('screen-new-button'));
+    expect(screen.getByTestId('universal-create-sheet')).toBeTruthy();
+    expect(screen.getByText('New Task')).toBeTruthy();
   });
 
   it('offers "New from template" only when a templates folder is set, and routes it to Notes', async () => {

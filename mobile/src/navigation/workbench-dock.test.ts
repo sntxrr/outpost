@@ -51,6 +51,34 @@ describe('Workbench Pin-to-Dock state', () => {
     expect(visibility(state, WIDE)).toEqual({ open: true, docked: true });
   });
 
+  it('a pinned Workbench opened while too narrow to dock docks (not floats) once the window widens', () => {
+    let state = reduceWorkbenchShellState(INITIAL_WORKBENCH_SHELL_STATE, { type: 'toggle-pin' }, WIDE);
+    state = reduceWorkbenchShellState(state, { type: 'open' }, MEDIUM);
+    expect(visibility(state, MEDIUM)).toEqual({ open: true, docked: false });
+
+    state = reduceWorkbenchShellState(state, { type: 'dock-available' }, WIDE);
+    expect(visibility(state, WIDE)).toEqual({ open: true, docked: true });
+    expect(state.floatingRequested).toBe(false);
+  });
+
+  it('a pinned Workbench peeked while narrow hides again on the next narrowing instead of floating', () => {
+    let state = reduceWorkbenchShellState(INITIAL_WORKBENCH_SHELL_STATE, { type: 'toggle-pin' }, WIDE);
+    state = reduceWorkbenchShellState(state, { type: 'open' }, WIDE);
+    expect(visibility(state, MEDIUM)).toEqual({ open: false, docked: false });
+
+    // Peek at it as a floating drawer while narrow, then widen and narrow again.
+    state = reduceWorkbenchShellState(state, { type: 'open' }, MEDIUM);
+    state = reduceWorkbenchShellState(state, { type: 'dock-available' }, WIDE);
+    expect(visibility(state, WIDE)).toEqual({ open: true, docked: true });
+    expect(visibility(state, MEDIUM)).toEqual({ open: false, docked: false });
+  });
+
+  it('an unpinned floating Workbench stays floating when the window widens', () => {
+    let state = reduceWorkbenchShellState(INITIAL_WORKBENCH_SHELL_STATE, { type: 'open' }, MEDIUM);
+    state = reduceWorkbenchShellState(state, { type: 'dock-available' }, WIDE);
+    expect(visibility(state, WIDE)).toEqual({ open: true, docked: false });
+  });
+
   it('hides a docked Workbench when the window narrows below 1024pt and docks it again when it widens', () => {
     let state = reduceWorkbenchShellState(INITIAL_WORKBENCH_SHELL_STATE, { type: 'toggle' }, WIDE);
     state = reduceWorkbenchShellState(state, { type: 'toggle-pin' }, WIDE);

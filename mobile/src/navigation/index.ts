@@ -189,14 +189,6 @@ export {
   useAppCreateRequest,
   type AppCreateTarget,
 } from './universal-create';
-export {
-  UniversalCreateSheet,
-  buildUniversalCreateActions,
-  runUniversalCreateAction,
-  type UniversalCreateActionId,
-  type UniversalCreateRoutes,
-  type UniversalCreateSheetProps,
-} from './UniversalCreateSheet';
 export { SidewaysIconStrip, type SidewaysIconStripProps } from './SidewaysIconStrip';
 export { getUserInitials, UserAvatar, type UserAvatarProps } from './UserAvatar';
 // Export AppShell and WorkbenchDrawer after leaf modules (e.g. bottom-bar-metrics) so
@@ -253,3 +245,12 @@ export {
   type WorkbenchTaskFilterState,
   type WorkbenchTaskScope,
 } from './WorkbenchDrawer';
+// Pulls in Tasks queries, so like AppShell it is exported after the leaf modules.
+export {
+  UniversalCreateSheet,
+  buildUniversalCreateActions,
+  runUniversalCreateAction,
+  type UniversalCreateActionId,
+  type UniversalCreateRoutes,
+  type UniversalCreateSheetProps,
+} from './UniversalCreateSheet';

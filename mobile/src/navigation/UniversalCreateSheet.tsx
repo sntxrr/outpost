@@ -17,7 +17,7 @@ import { Pressable, StyleSheet, Text, View } from 'react-native';
 import { useOptionalCoreRuntime } from '@/core';
 import { requestNotesCreate } from '@/screens/notes/notes-create-actions';
 import { useTaskPreferencesQuery } from '@/screens/tasks/tasks-queries';
-import { SwipeDismissSheet } from '@/surfaces/SwipeDismissSheet';
+import { SwipeDismissSheet, SwipeDismissSheetScrollView } from '@/surfaces/SwipeDismissSheet';
 import { useTheme } from '@/theme';
 
 import type { ShellRouteId } from './apps';
@@ -167,38 +167,45 @@ function SheetBody({
       >
         Create
       </Text>
-      <View accessibilityRole="menu">
-        {actions.map((action, index) => {
-          const Icon = action.icon;
-          return (
-            <Pressable
-              key={action.id}
-              testID={`universal-create-${action.id}`}
-              onPress={() => handlePress(action.id)}
-              accessibilityRole="menuitem"
-              accessibilityLabel={action.label}
-              style={({ pressed }) => [
-                styles.row,
-                {
-                  minHeight: chromeMetrics.touchTargetMin + 4,
-                  paddingHorizontal: spacing.md,
-                  backgroundColor: pressed ? colors.bgHover : 'transparent',
-                  borderTopWidth: index === 0 ? 0 : chromeMetrics.hairlineWidth,
-                  borderTopColor: colors.borderHairline,
-                },
-              ]}
-            >
-              <Icon size={18} color={colors.textSecondary} strokeWidth={1.85} />
-              <Text style={[typography.bodyMedium, { color: colors.textPrimary }]}>{action.label}</Text>
-            </Pressable>
-          );
-        })}
+      {/* Scrolls when the sheet is shorter than the list (sideways phones, large text). */}
+      <View accessibilityRole="menu" style={styles.menu}>
+        <SwipeDismissSheetScrollView bounces={false} showsVerticalScrollIndicator={false}>
+          {actions.map((action, index) => {
+            const Icon = action.icon;
+            return (
+              <Pressable
+                key={action.id}
+                testID={`universal-create-${action.id}`}
+                onPress={() => handlePress(action.id)}
+                accessibilityRole="menuitem"
+                accessibilityLabel={action.label}
+                style={({ pressed }) => [
+                  styles.row,
+                  {
+                    minHeight: chromeMetrics.touchTargetMin + 4,
+                    paddingHorizontal: spacing.md,
+                    backgroundColor: pressed ? colors.bgHover : 'transparent',
+                    borderTopWidth: index === 0 ? 0 : chromeMetrics.hairlineWidth,
+                    borderTopColor: colors.borderHairline,
+                  },
+                ]}
+              >
+                <Icon size={18} color={colors.textSecondary} strokeWidth={1.85} />
+                <Text style={[typography.bodyMedium, { color: colors.textPrimary }]}>{action.label}</Text>
+              </Pressable>
+            );
+          })}
+        </SwipeDismissSheetScrollView>
       </View>
     </SwipeDismissSheet>
   );
 }
 
 const styles = StyleSheet.create({
+  menu: {
+    flexShrink: 1,
+    minHeight: 0,
+  },
   title: {
     textTransform: 'uppercase',
     letterSpacing: 0.6,
