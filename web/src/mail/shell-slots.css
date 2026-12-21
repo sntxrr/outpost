@@ -1,21 +1,32 @@
 @reference "../styles.css";
 
 @layer components.mail {
-  /* Shell slots: left-rail Email badge/warning dot and global docked composer mount. */
+  /* Icons-only rail: a solid 16px pill at the entry's top corner, clear of
+     the icon, ringed in the rail's colour so it reads on the active highlight. */
   .mail-rail-slot {
     @apply inline-flex shrink-0 items-center gap-1;
-    margin-inline-start: auto;
+    position: absolute;
+    inset-block-start: -0.25rem;
+    inset-inline-end: -0.375rem;
   }
 
   .mail-rail-slot:empty {
     display: none;
   }
 
+  /* Dot-only indicators (no count pill) tuck inside the tile corner, snug
+     against the icon just like the count pill's inner edge. */
+  .mail-rail-slot:not(:has(.mail-rail-count)) {
+    inset-block-start: 0.25rem;
+    inset-inline-end: 0.25rem;
+  }
+
   .mail-rail-count {
-    @apply inline-flex min-w-5 items-center justify-center rounded-full px-1.5 text-[0.6875rem] font-semibold tabular-nums;
-    block-size: 1.15rem;
-    background: var(--badge-bg);
-    color: var(--badge-text);
+    @apply inline-flex min-w-4 items-center justify-center rounded-full px-1 text-[0.6875rem] font-bold leading-none tabular-nums;
+    block-size: 1rem;
+    background: var(--accent);
+    color: var(--accent-fg);
+    box-shadow: 0 0 0 2px var(--bg-rail);
   }
 
   .mail-rail-dot {
@@ -26,30 +37,6 @@
   .mail-rail-warning-dot {
     @apply inline-block size-2 rounded-full;
     background: var(--status-warn);
-  }
-
-  /* Icons-only rail: a solid 16px pill at the entry's top corner, clear of
-     the icon, ringed in the rail's colour so it reads on the active highlight. */
-  .rail[data-expanded="false"] .mail-rail-slot {
-    position: absolute;
-    inset-block-start: -0.25rem;
-    inset-inline-end: -0.375rem;
-    margin-inline-start: 0;
-  }
-
-  /* Dot-only indicators (no count pill) tuck inside the tile corner, snug
-     against the icon just like the count pill's inner edge. */
-  .rail[data-expanded="false"] .mail-rail-slot:not(:has(.mail-rail-count)) {
-    inset-block-start: 0.25rem;
-    inset-inline-end: 0.25rem;
-  }
-
-  .rail[data-expanded="false"] .mail-rail-count {
-    @apply min-w-4 px-1 text-[0.6875rem] font-bold leading-none;
-    block-size: 1rem;
-    background: var(--accent);
-    color: var(--accent-fg);
-    box-shadow: 0 0 0 2px var(--bg-rail);
   }
 
   .mail-composer-mount {
@@ -69,26 +56,15 @@
   }
 
   /* Phone app bar, in every app: the same pill beside the top of the centred
-     icon (as specific as the rule above, so it wins), and the compose mount
-     rides above the tab bar. */
+     icon, and the compose mount rides above the tab bar. */
   :root[data-surface="phone"] .rail .rail-pillars .mail-rail-slot {
-    position: absolute;
     inset-block-start: 0.125rem;
     inset-inline: calc(50% + 0.75rem) auto;
-    margin-inline-start: 0;
   }
 
   :root[data-surface="phone"] .rail .rail-pillars .mail-rail-slot:not(:has(.mail-rail-count)) {
     inset-block-start: 0.25rem;
     inset-inline: calc(50% + 0.5rem) auto;
-  }
-
-  :root[data-surface="phone"] .rail .rail-pillars .mail-rail-count {
-    @apply min-w-4 px-1 text-[0.6875rem] font-bold leading-none;
-    block-size: 1rem;
-    background: var(--accent);
-    color: var(--accent-fg);
-    box-shadow: 0 0 0 2px var(--bg-rail);
   }
 
   :root[data-surface="phone"] .mail-composer-mount {

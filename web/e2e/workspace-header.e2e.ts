@@ -186,7 +186,7 @@ test('on a phone the header fits the screen above the page, with the Pillars alo
     expect(bar, path).toMatchObject({ x: 0, width: 390 });
     expect(bar.y + bar.height, path).toBeLessThanOrEqual(844);
     await expect(tabBar.getByRole('link'), path).toHaveCount(6);
-    await expect(page.getByTestId('rail-toggle'), path).toBeHidden();
+    await expect(page.getByTestId('rail-toggle'), path).toHaveCount(0);
     await expect(page.getByTestId('workbench-toggle'), path).toBeHidden();
   }
 
@@ -462,47 +462,25 @@ test('User menu switches Light, Dark, and System appearance with keyboard nav, p
   await expect(html).toHaveAttribute('data-surface', 'flat');
 });
 
-test('every Pillar has the same rail pin, and the sidebar toggle names itself on hover and on focus', async ({ page, context, origin }) => {
+test('every Pillar keeps the fixed icons-only rail, and the sidebar toggle names itself on hover and on focus', async ({ page, context, origin }) => {
   await page.setViewportSize({ width: 1440, height: 900 });
   await post(context, origin, '/auth/setup', admin);
   await page.goto('/mail');
   const rail = page.getByTestId('navigation-rail');
-  const pin = page.getByTestId('rail-toggle');
   const tooltip = page.locator('.ui-tooltip');
   // One tooltip can still be fading out as the next one opens, so find each by what it says.
   const tip = (text: string) => tooltip.filter({ hasText: text });
 
-  // Icons only everywhere, with one pin: same name, same 18px icon.
+  // Fixed slim icons-only rail on every Pillar, with no pin button.
   for (const pillar of ['mail', 'drive', 'notes', 'calendar', 'contacts']) {
     await page.getByTestId('nav-' + pillar).click();
     await expect(page, pillar).toHaveURL(new RegExp('/' + pillar));
-    await expect(rail, pillar).toHaveAttribute('data-expanded', 'false');
-    await expect(pin, pillar).toHaveAccessibleName('Pin navigation rail open (show labels)');
-    await expect(pin, pillar).toHaveAttribute('aria-expanded', 'false');
-    await expect(pin.locator('svg'), pillar).toHaveClass(/lucide-pin\b/);
-    await expect(pin.locator('svg'), pillar).toHaveAttribute('width', '18');
+    await expect(rail, pillar).not.toHaveAttribute('data-expanded');
+    await expect(page.getByTestId('rail-toggle'), pillar).toHaveCount(0);
+    await expect(rail.locator('.rail-label').first(), pillar).toBeHidden();
+    expect(Math.round((await rail.boundingBox())!.width), pillar).toBe(56);
   }
-
-  // Pinned open in Contacts, it is open in every Pillar, and unpins from any of them.
-  await pin.hover();
-  await expect(tip('Pin navigation rail open (show labels)')).toBeVisible();
-  await pin.click();
-  await expect(rail).toHaveAttribute('data-expanded', 'true');
-  await expect(pin).toHaveAccessibleName('Unpin navigation rail (icons only)');
-  await expect(pin.locator('svg')).toHaveClass(/lucide-pin-off\b/);
-  await expect(rail.getByText('Calendar', { exact: true })).toBeVisible();
-  for (const pillar of ['calendar', 'mail']) {
-    await page.getByTestId('nav-' + pillar).click();
-    await expect(page, pillar).toHaveURL(new RegExp('/' + pillar));
-    await expect(rail, pillar).toHaveAttribute('data-expanded', 'true');
-    await expect(pin, pillar).toHaveAccessibleName('Unpin navigation rail (icons only)');
-  }
-  await page.getByTestId('nav-calendar').click();
-  await pin.click();
-  await expect(rail).toHaveAttribute('data-expanded', 'false');
-  await page.getByTestId('nav-contacts').click();
   await expect(page.getByRole('heading', { level: 1, name: 'Contacts' })).toBeVisible();
-  await expect(rail).toHaveAttribute('data-expanded', 'false');
 
   // The sidebar toggle says what it does, with its shortcut: on hover...
   const sidebarKeys = process.platform === 'darwin' ? ['⌃', '['] : ['Ctrl', '['];

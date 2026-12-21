@@ -2,9 +2,9 @@ import { admin, connectLocalBridgeMailAccount, expect, newTestContext, post, set
 
 test.use({ preSeedAdmin: true });
 
-// The navigation rail: icons only on every page unless pinned open.
+// The navigation rail: fixed slim icons-only column on desktop/tablet, bottom app bar on upright phone, slim left strip on sideways phone.
 
-test('Mail gets the width: the rail shows icons with tooltips and a badge, and pinning it open is remembered', async ({ page, context, origin, fakeMail }) => {
+test('Mail gets the width: the rail is fixed icons-only with tooltips and badges across pages and Surface styles', async ({ page, context, origin, fakeMail }) => {
   await page.setViewportSize({ width: 1440, height: 900 });
   await post(context, origin, '/auth/setup', admin);
   await fakeMail.deliverMessage({
@@ -41,51 +41,64 @@ test('Mail gets the width: the rail shows icons with tooltips and a badge, and p
   await page.getByTestId('mail-list-pane').getByRole('button', { name: /Friday cabin plan/ }).click();
   await expect(reading.getByRole('heading', { name: 'Friday cabin plan', exact: true })).toBeVisible();
 
-  await expect(rail).toHaveAttribute('data-expanded', 'false');
+  await expect(rail).not.toHaveAttribute('data-expanded');
+  await expect(page.getByTestId('rail-toggle')).toHaveCount(0);
+  expect(Math.round((await rail.boundingBox())!.width)).toBe(56);
   // Default Inset & Cards surface frames multi-pane Mail with an 8px inset margin + 1px border (791px at 1440px).
   expect((await reading.boundingBox())!.width).toBeGreaterThanOrEqual(790);
 
-  // Pillars appear in Mail, Calendar, Contacts, Tasks, Drive, Notes order; Notes uses the notebook-and-pen icon; no ? button on the rail.
+  // Pillars appear in Mail, Calendar, Contacts, Tasks, Drive, Notes order; Notes uses the notebook-and-pen icon; no ? or pin button on the rail.
   expect(
     await rail.locator('.rail-pillars > a[data-testid]').evaluateAll((links) => links.map((link) => link.getAttribute('data-testid'))),
   ).toEqual(['nav-mail', 'nav-calendar', 'nav-contacts', 'nav-tasks', 'nav-drive', 'nav-notes']);
   await expect(page.getByTestId('nav-notes').locator('svg')).toHaveClass(/lucide-notebook-pen\b/);
   await expect(page.getByTestId('rail-shortcuts')).toHaveCount(0);
+  await expect(page.getByTestId('rail-toggle')).toHaveCount(0);
+  await expect(rail.locator('.rail-label').first()).toBeHidden();
 
-  // Pinning the rail open is a pin, not the app sidebar's panel icon beside it.
-  await expect(page.getByTestId('rail-toggle').locator('svg')).toHaveClass(/lucide-pin\b/);
-  await expect(page.getByRole('button', { name: /^(Hide|Show) sidebar$/ }).locator('svg')).not.toHaveClass(/lucide-pin\b/);
-
-  // Every destination is one click away, named by its tooltip.
+  // Every destination is one click away, named by its tooltip with its shortcut.
   await page.getByTestId('nav-drive').hover();
   const tooltip = page.locator('.ui-tooltip');
   await expect(tooltip).toContainText('Drive');
   await expect(tooltip.locator('kbd')).not.toHaveCount(0);
   await page.getByTestId('nav-drive').click();
   await expect(page).toHaveURL(/\/drive/);
-  await expect(rail).toHaveAttribute('data-expanded', 'false');
+  await expect(rail.locator('.rail-label').first()).toBeHidden();
 
-  // Calendar and Contacts are icons only too: the rail is the same on every page.
+  // Calendar and Contacts stay icons-only too, and pressing `\` no longer toggles the rail.
   await page.getByTestId('nav-calendar').click();
   await expect(page).toHaveURL(/\/calendar/);
-  await expect(rail).toHaveAttribute('data-expanded', 'false');
   await expect(rail.getByText('Contacts', { exact: true })).toBeHidden();
-
-  // Pinning in Mail sticks across a reload.
-  await page.getByTestId('nav-mail').click();
-  await expect(rail).toHaveAttribute('data-expanded', 'false');
-  await page.getByRole('button', { name: 'Pin navigation rail open' }).click();
-  await expect(rail).toHaveAttribute('data-expanded', 'true');
-  await expect(rail.getByText('Notes', { exact: true })).toBeVisible();
-  await page.reload();
-  await expect(rail).toHaveAttribute('data-expanded', 'true');
-  await page.getByTestId('nav-notes').click();
-  await expect(rail).toHaveAttribute('data-expanded', 'true');
   await page.keyboard.press('\\');
-  await expect(rail).toHaveAttribute('data-expanded', 'false');
-  await page.getByTestId('nav-calendar').click();
-  await expect(page).toHaveURL(/\/calendar/);
-  await expect(rail).toHaveAttribute('data-expanded', 'false');
+  await expect(rail.getByText('Contacts', { exact: true })).toBeHidden();
+  expect(Math.round((await rail.boundingBox())!.width)).toBe(56);
+
+  // Stale `railPinned: true` in outpost.shell localStorage is safely ignored across reload.
+  await page.evaluate(() => {
+    localStorage.setItem('outpost.shell', JSON.stringify({ state: { railPinned: true, sidebarOpen: true }, version: 0 }));
+  });
+  await page.reload();
+  await expect(rail).not.toHaveAttribute('data-expanded');
+  await expect(page.getByTestId('rail-toggle')).toHaveCount(0);
+  await expect(rail.locator('.rail-label').first()).toBeHidden();
+  expect(Math.round((await rail.boundingBox())!.width)).toBe(56);
+
+  // Active accent tint, fixed slim width, and tooltips hold across all three desktop Surface styles in light and dark modes.
+  await page.getByTestId('nav-mail').click();
+  await expect(page).toHaveURL(/\/mail/);
+  const navMail = page.getByTestId('nav-mail');
+  for (const surface of ['inset', 'hybrid', 'flat'] as const) {
+    for (const mode of ['light', 'dark'] as const) {
+      await page.evaluate(([s, m]) => {
+        document.documentElement.dataset.surface = s;
+        document.documentElement.dataset.mode = m;
+      }, [surface, mode] as const);
+      expect(Math.round((await rail.boundingBox())!.width), `${surface}/${mode}`).toBe(56);
+      await expect(navMail, `${surface}/${mode}`).toHaveAttribute('aria-current', 'page');
+      const activeBg = await navMail.evaluate((el) => getComputedStyle(el).backgroundColor);
+      expect(activeBg, `${surface}/${mode}`).not.toBe('rgba(0, 0, 0, 0)');
+    }
+  }
 
   // The Notes rail icon matches the notebook-and-pen icon User Settings uses for Notes.
   await page.goto('/settings/notes');
@@ -135,10 +148,6 @@ test('Workspace badge mode governs Tasks rail and Workbench toggle across Dot (d
   await expect(page.getByTestId('workbench-toggle-dot')).toBeVisible();
   await expect(page.getByTestId('workbench-toggle-count')).toHaveCount(0);
   await expect(workbenchToggle).toHaveAccessibleName('Workbench, tasks due today');
-
-  await page.getByTestId('rail-toggle').click();
-  await expect(rail).toHaveAttribute('data-expanded', 'true');
-  await expect(rail.getByTestId('tasks-rail-dot')).toBeVisible();
 
   await page.setViewportSize({ width: 390, height: 844 });
   await expect(rail.getByTestId('tasks-rail-dot')).toBeVisible();
@@ -295,8 +304,8 @@ test('sideways touch phone moves Navigation Rail to a slim icon-only left strip 
 
     const assertSidewaysLeftStrip = async (viewportHeight: number) => {
       await expect(html).toHaveAttribute('data-surface', 'phone');
-      await expect(rail).toHaveAttribute('data-expanded', 'false');
-      await expect(page.getByTestId('rail-toggle')).toBeHidden();
+      await expect(rail).not.toHaveAttribute('data-expanded');
+      await expect(page.getByTestId('rail-toggle')).toHaveCount(0);
       await expect(nav.getByRole('link')).toHaveCount(6);
       await expect(nav.locator('.rail-label').first()).toBeHidden();
 

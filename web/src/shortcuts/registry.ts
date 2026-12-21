@@ -3,7 +3,6 @@ export type ShortcutActionId =
   | 'shell.newMenu'
   | 'shell.create'
   | 'shell.toggleSidebar'
-  | 'shell.toggleRail'
   | 'shell.toggleWorkbench'
   | 'shell.focusFilter'
   | 'shell.cheatSheet'
@@ -184,7 +183,6 @@ export const shortcuts: readonly ShortcutDefinition[] = [
   { id: 'shell.undo', label: 'Undo', scope: 'Global', description: 'Undo the action in the latest notice', binding: 'z' },
   { id: 'shell.create', label: 'New item', scope: 'Shell', description: 'Create a new item in the current app', binding: 'c' },
   { id: 'shell.toggleSidebar', label: 'Toggle App Drawer', scope: 'Shell', description: 'Show or hide the app sidebar', binding: 'ctrl+[' },
-  { id: 'shell.toggleRail', label: 'Toggle navigation rail', scope: 'Shell', description: 'Show or hide navigation labels', binding: '\\' },
   { id: 'shell.toggleWorkbench', label: 'Toggle Workbench', scope: 'Shell', description: 'Show or hide the Workbench drawer', binding: 'ctrl+]' },
   { id: 'shell.focusFilter', label: 'Focus filter', scope: 'Shell', description: 'Focus Workspace search scoped to the current app', binding: '/' },
   { id: 'nav.switchPillar', label: 'Switch app', scope: 'Navigation', description: 'Cycle recently visited apps (hold Shift to go backward)', binding: 'ctrl+`' },
@@ -309,7 +307,16 @@ export const SHORTCUT_ID_ALIASES: Readonly<Record<string, ShortcutActionId>> = {
 };
 
 /**
- * Resolves legacy shortcut IDs in a saved overrides map to their canonical IDs.
+ * Retired shortcut action IDs removed from the registry that may still exist
+ * in legacy server-saved user preference overrides.
+ */
+export const RETIRED_SHORTCUT_IDS: ReadonlySet<string> = new Set([
+  'shell.toggleRail',
+]);
+
+/**
+ * Resolves legacy shortcut IDs in a saved overrides map to their canonical IDs
+ * and drops retired shortcut IDs that no longer exist in the registry.
  * Explicit overrides on the canonical ID always take precedence over aliases.
  */
 export function normalizeShortcutOverrides(
@@ -317,6 +324,12 @@ export function normalizeShortcutOverrides(
 ): Record<string, string> | undefined {
   if (!overrides) return undefined;
   let normalized: Record<string, string> | undefined;
+  for (const retiredID of RETIRED_SHORTCUT_IDS) {
+    if (retiredID in overrides) {
+      normalized ??= { ...overrides };
+      delete normalized[retiredID];
+    }
+  }
   for (const [legacyID, canonicalID] of Object.entries(SHORTCUT_ID_ALIASES)) {
     const legacyBinding = overrides[legacyID];
     if (legacyBinding && !overrides[canonicalID]) {
@@ -328,8 +341,9 @@ export function normalizeShortcutOverrides(
 }
 
 /**
- * Removes any legacy alias keys that map to `canonicalID` from a mutable
- * overrides record before saving updated shortcut preferences.
+ * Removes any legacy alias keys that map to `canonicalID` (as well as any
+ * retired shortcut IDs) from a mutable overrides record before saving updated
+ * shortcut preferences.
  */
 export function deleteLegacyShortcutAliases(
   bindings: Record<string, string>,
@@ -339,6 +353,9 @@ export function deleteLegacyShortcutAliases(
     if (targetID === canonicalID) {
       delete bindings[legacyID];
     }
+  }
+  for (const retiredID of RETIRED_SHORTCUT_IDS) {
+    delete bindings[retiredID];
   }
 }
 
