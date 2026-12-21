@@ -29,6 +29,7 @@ import {
   type EditorMode,
   type MarkdownAttachTarget,
   type MarkdownEditorSheetHandle,
+  type MarkdownWarmHostSlot,
 } from '@/markdown-editor';
 import { buildDriveFolderHref, type DriveFolderHref } from '@/navigation';
 import type { PendingChangesEngine } from '@/queue/engine';
@@ -124,6 +125,8 @@ export interface NoteEditorPaneProps {
   readonly navigateToHref?: (href: DriveFolderHref) => void;
   /** Optional known pinned flag when `target.note` is `null` (e.g. inside `OverlayDetailHost`). */
   readonly pinnedOverride?: boolean;
+  /** Warm WebView slot (`'overlay'` inside `OverlayDetailHost` to avoid contending with active tabs). */
+  readonly hostSlot?: MarkdownWarmHostSlot;
   /**
    * Receives a function that takes the editor's latest text and saves it (or queues it
    * offline), so a host can save before it dismisses the editor. `null` on unmount.
@@ -225,6 +228,7 @@ export function NoteEditorPane({
   shareActions: shareActionsProp,
   navigateToHref = navigateToDriveFolderHref,
   pinnedOverride,
+  hostSlot,
   onRegisterFlush,
 }: NoteEditorPaneProps) {
   const coreRuntime = useOptionalCoreRuntime();
@@ -304,6 +308,7 @@ export function NoteEditorPane({
   const [titleFocused, setTitleFocused] = useState(false);
   const titleInputRef = useRef<React.ComponentRef<typeof TextInput>>(null);
   const editorRef = useRef<MarkdownEditorSheetHandle | null>(null);
+  const pendingBodyFocusRef = useRef(false);
   // The committed title (a rename, or a refused one) shows unless the User is typing.
   const [prevSnapshotTitle, setPrevSnapshotTitle] = useState(snapshot.title);
   if (prevSnapshotTitle !== snapshot.title) {
@@ -616,6 +621,13 @@ export function NoteEditorPane({
   const showEditor = controller !== null && (snapshot.phase !== 'loading' || snapshot.source.revision > 0);
   const toolbarRadius = effectiveSurface === 'flat' ? radii.xs : radii.sm;
 
+  useEffect(() => {
+    if (showEditor && pendingBodyFocusRef.current && editorRef.current) {
+      pendingBodyFocusRef.current = false;
+      editorRef.current.focus('end');
+    }
+  }, [showEditor]);
+
   const infoProps = {
     noteId,
     title: shownTitle,
@@ -688,13 +700,18 @@ export function NoteEditorPane({
             void commitTitle(titleText);
           }}
           onSubmitEditing={() => {
+            titleInputRef.current?.blur();
             void commitTitle(titleText);
-            editorRef.current?.focus('end');
+            if (editorRef.current) {
+              editorRef.current.focus('end');
+            } else {
+              pendingBodyFocusRef.current = true;
+            }
           }}
           autoFocus={target.kind === 'new'}
           editable={editable}
-          returnKeyType="next"
-          submitBehavior="submit"
+          returnKeyType="default"
+          submitBehavior="blurAndSubmit"
           autoCapitalize="sentences"
           placeholder={UNTITLED_NOTE_PLACEHOLDER}
           placeholderTextColor={colors.textMuted}
@@ -777,6 +794,7 @@ export function NoteEditorPane({
           attachDestination={attachmentDestination}
           currentItemId={snapshot.serverNoteId ?? undefined}
           supportsNoteWikilinks
+          hostSlot={hostSlot}
           onChangeMarkdown={handleChangeMarkdown}
           onModeChange={(next) => {
             rememberMode(next);

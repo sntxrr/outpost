@@ -5,10 +5,12 @@ import React from 'react';
 import { Alert, Dimensions } from 'react-native';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 
+import { warmDomHostRegistry } from '@/editor-dom';
 import { buildDriveFolderHref, closeAllOverlayDetails, getOverlayDetailStack, openInAppLink } from '@/navigation';
 import { shareLinksQueryKeys } from '@/shares';
 import { ThemeProvider } from '@/theme';
 
+import { DEFAULT_NOTES_EDITOR_PREFERENCES, NoteEditorPane } from './NoteEditorPane';
 import { NoteOverlayPane } from './NoteOverlayPane';
 import * as NotesMutations from './notes-mutations';
 
@@ -280,5 +282,97 @@ describe('NoteOverlayPane Show in Drive and closing', () => {
 
     await view.unmount();
     expect(onRegisterBeforeClose).toHaveBeenLastCalledWith(null);
+  });
+});
+
+describe('NoteOverlayPane warm WebView slot isolation', () => {
+  it('uses the dedicated overlay slot so opening and closing a note overlay never clobbers or blocks the active tab primary slot', async () => {
+    const queryClient = newQueryClient();
+    const server = createNoteServer();
+    jest.spyOn(Dimensions, 'get').mockReturnValue({ width: 1024, height: 768, scale: 2, fontScale: 1 });
+
+    // 1. Active NotesScreen tab claims the `primary` warm slot.
+    const tabView = await render(
+      <SafeAreaProvider
+        initialMetrics={{
+          frame: { x: 0, y: 0, width: 1024, height: 768 },
+          insets: { top: 20, right: 0, bottom: 20, left: 0 },
+        }}
+      >
+        <QueryClientProvider client={queryClient}>
+          <ThemeProvider initialPaletteId="graphite" initialMode="light">
+            <NoteEditorPane
+              target={{ kind: 'note', noteId: 'nte_plan', note: null }}
+              apiClient={server.apiClient}
+              cacheStore={null}
+              queueEngine={null}
+              notesStagingStore={null}
+              isOffline={false}
+              preferences={DEFAULT_NOTES_EDITOR_PREFERENCES}
+              folders={[]}
+              onOpenNote={jest.fn()}
+              onTogglePin={jest.fn()}
+              onDelete={jest.fn()}
+              onMove={jest.fn()}
+              notify={jest.fn()}
+            />
+          </ThemeProvider>
+        </QueryClientProvider>
+      </SafeAreaProvider>,
+    );
+
+    await waitFor(() => expect(warmDomHostRegistry.owner('primary')).not.toBeNull());
+    const tabPrimaryOwner = warmDomHostRegistry.owner('primary');
+    expect(warmDomHostRegistry.owner('overlay')).toBeNull();
+
+    // 2. Opening NoteOverlayPane claims `overlay`, leaving the active tab's `primary` owner untouched.
+    const overlayView = await render(
+      <SafeAreaProvider
+        initialMetrics={{
+          frame: { x: 0, y: 0, width: 1024, height: 768 },
+          insets: { top: 20, right: 0, bottom: 20, left: 0 },
+        }}
+      >
+        <QueryClientProvider client={queryClient}>
+          <ThemeProvider initialPaletteId="graphite" initialMode="light">
+            <NoteOverlayPane
+              noteId="nte_plan"
+              apiClient={server.apiClient}
+              cacheStore={null}
+              queueEngine={null}
+              notesStagingStore={null}
+              isOffline={false}
+              onOpenNote={jest.fn()}
+              onClose={jest.fn()}
+            />
+          </ThemeProvider>
+        </QueryClientProvider>
+      </SafeAreaProvider>,
+    );
+
+    await waitFor(() => expect(warmDomHostRegistry.owner('overlay')).not.toBeNull());
+    expect(warmDomHostRegistry.owner('primary')).toBe(tabPrimaryOwner);
+    expect(warmDomHostRegistry.owner('overlay')).not.toBe(tabPrimaryOwner);
+
+    // 3. Closing NoteOverlayPane releases `overlay` while the active tab still holds `primary`.
+    await overlayView.unmount();
+    expect(warmDomHostRegistry.owner('overlay')).toBeNull();
+    expect(warmDomHostRegistry.owner('primary')).toBe(tabPrimaryOwner);
+
+    await tabView.unmount();
+    expect(warmDomHostRegistry.owner('primary')).toBeNull();
+  });
+
+  it('leaves the primary slot free when NoteOverlayPane opens before NotesScreen or DriveScreen', async () => {
+    const queryClient = newQueryClient();
+    const { view } = await renderOverlay({}, queryClient);
+
+    await waitFor(() => expect(warmDomHostRegistry.owner('overlay')).not.toBeNull());
+    expect(warmDomHostRegistry.owner('primary')).toBeNull();
+    expect(warmDomHostRegistry.claim('primary', 'drive-tab')).toBe(true);
+    warmDomHostRegistry.release('primary', 'drive-tab');
+
+    await view.unmount();
+    expect(warmDomHostRegistry.owner('overlay')).toBeNull();
   });
 });

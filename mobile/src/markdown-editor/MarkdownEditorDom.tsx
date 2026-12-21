@@ -267,21 +267,66 @@ html, body {
   padding-inline: 8px;
 }
 
-.notes-editor-host .cm-styled-task-box {
+.cm-editor[data-editor-profile="mobile"] .cm-styled-task-box {
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   box-sizing: border-box;
-  min-width: 1.65em;
-  padding-inline: 0.1em 0.45em;
-  vertical-align: -0.15em;
+  inline-size: var(--cm-list-marker, 40px);
+  min-inline-size: 40px;
+  block-size: 40px;
+  min-block-size: 40px;
+  padding: 0;
+  margin: 0;
+  vertical-align: middle;
 }
 
-.notes-editor-host .cm-styled-task {
-  width: 1.15em;
-  height: 1.15em;
+.cm-editor[data-editor-profile="mobile"] .cm-styled-task {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+  appearance: none;
+  -webkit-appearance: none;
+  inline-size: 40px;
+  block-size: 40px;
   margin: 0;
-  accent-color: var(--accent, #2563eb);
+  padding: 0;
+  border: 0;
+  background: transparent;
   cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.cm-editor[data-editor-profile="mobile"] .cm-styled-task::before {
+  content: "";
+  box-sizing: border-box;
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  border: 1.75px solid var(--border-strong, #9ca3af);
+  background: transparent;
+}
+
+.cm-editor[data-editor-profile="mobile"] .cm-styled-task:checked::before {
+  border-color: var(--accent, #2563eb);
+  background: var(--accent, #2563eb);
+}
+
+.cm-editor[data-editor-profile="mobile"] .cm-styled-task:checked::after {
+  content: "";
+  position: absolute;
+  width: 6px;
+  height: 11px;
+  border: solid var(--accent-fg, #ffffff);
+  border-width: 0 2.25px 2.25px 0;
+  transform: translateY(-1px) rotate(45deg);
+}
+
+.cm-editor[data-editor-profile="mobile"] .cm-styled-task:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
 }
 
 .notes-editor-host .cm-styled-list-mark {

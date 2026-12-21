@@ -407,10 +407,68 @@
   }
 
   /* Mobile editorProfile: 16px base font prevents iOS auto-zoom while keeping
-     accessibility pinch-zoom enabled, and enforces >=44px touch targets. */
+     accessibility pinch-zoom enabled, and enforces >=44px touch targets
+     (and 22px visual checkboxes inside a 40x40px finger-friendly tap target). */
   .cm-editor[data-editor-profile="mobile"] .cm-scroller {
     font-size: 16px;
     line-height: 1.65;
+  }
+
+  .cm-editor[data-editor-profile="mobile"] .cm-styled-task-box {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    box-sizing: border-box;
+    inline-size: var(--cm-list-marker, 40px);
+    min-inline-size: 40px;
+    block-size: 40px;
+    min-block-size: 40px;
+    padding: 0;
+    margin: 0;
+    vertical-align: middle;
+  }
+
+  .cm-editor[data-editor-profile="mobile"] .cm-styled-task {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    box-sizing: border-box;
+    appearance: none;
+    -webkit-appearance: none;
+    inline-size: 40px;
+    block-size: 40px;
+    margin: 0;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    cursor: pointer;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  .cm-editor[data-editor-profile="mobile"] .cm-styled-task::before {
+    content: "";
+    box-sizing: border-box;
+    width: 22px;
+    height: 22px;
+    border-radius: 6px;
+    border: 1.75px solid var(--border-strong);
+    background: transparent;
+  }
+
+  .cm-editor[data-editor-profile="mobile"] .cm-styled-task:checked::before {
+    border-color: var(--accent);
+    background: var(--accent);
+  }
+
+  .cm-editor[data-editor-profile="mobile"] .cm-styled-task:checked::after {
+    content: "";
+    position: absolute;
+    width: 6px;
+    height: 11px;
+    border: solid var(--accent-fg);
+    border-width: 0 2.25px 2.25px 0;
+    transform: translateY(-1px) rotate(45deg);
   }
 
   .cm-editor[data-editor-profile="mobile"] .cm-note-wikilink-edit {

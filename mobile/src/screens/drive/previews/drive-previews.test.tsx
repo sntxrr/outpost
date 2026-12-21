@@ -500,7 +500,13 @@ describe('Drive native previews', () => {
 
       await screen.findByTestId('mock-md-editor');
       const props = mockEditorProps[mockEditorProps.length - 1]!;
-      expect(props).toMatchObject({ initialMarkdown: '# Ideas', surface: 'drive', supportsNoteWikilinks: false, readOnly: false });
+      expect(props).toMatchObject({
+        initialMarkdown: '# Ideas',
+        surface: 'drive',
+        supportsNoteWikilinks: false,
+        readOnly: false,
+        hostSlot: 'primary',
+      });
       // Attachments follow the synced syntax and link relative to this file's folder, and
       // device uploads land next to the file.
       expect(props).toMatchObject({

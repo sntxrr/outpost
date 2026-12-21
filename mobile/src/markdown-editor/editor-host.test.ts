@@ -1,4 +1,4 @@
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
@@ -875,5 +875,74 @@ describe('opening a tapped Item Link', () => {
       uri: 'outpost-item://contact/cnt_1',
       label: 'Maya',
     });
+  });
+});
+
+describe('mobile Styled Markdown touch checkboxes (~22px visual in ~40x40px tap target)', () => {
+  let env: ReturnType<typeof installJsdomGlobals>;
+  beforeAll(() => {
+    env = installJsdomGlobals();
+  });
+  afterAll(() => env.restore());
+
+  it('allocates a 40px (2.5em) marker box on mobile task lines, indents nested items past it, and toggles cleanly', () => {
+    const doc = '- [ ] Buy milk\n  - [ ] Oat milk';
+    const { requester } = connectBridge({});
+    const scope = createDomEditorScope({
+      surface: 'note',
+      requester,
+      features: () => markdownHostFeatures({}),
+      noteSuggestions: () => [],
+      taskSuggestions: () => [],
+      tagSuggestions: () => [],
+      callbacks: () => ({}),
+    });
+    const parent = document.createElement('div');
+    document.body.appendChild(parent);
+    const view = new EditorView({
+      state: buildMarkdownEditorDomState({
+        surface: 'note',
+        scope,
+        doc,
+        mode: 'styled',
+        modeCompartment: new Compartment(),
+        readOnlyCompartment: new Compartment(),
+        scopeCompartment: new Compartment(),
+      }),
+      parent,
+    });
+    try {
+      const lines = Array.from(view.dom.querySelectorAll<HTMLElement>('.cm-line.cm-styled-list-line'));
+      expect(lines).toHaveLength(2);
+      expect(lines[0]!.getAttribute('style')).toContain('--cm-list-marker: 2.5em');
+      expect(lines[1]!.getAttribute('style')).toContain('--cm-list-marker: 2.5em');
+      // Nested child under a 2.5em mobile checkbox indents by max(2.0, 2.5 + 0.5) = 3em.
+      expect(lines[1]!.getAttribute('style')).toContain('--cm-list-indent: 3em');
+
+      const checkboxes = view.dom.querySelectorAll<HTMLInputElement>('input.cm-styled-task');
+      expect(checkboxes).toHaveLength(2);
+      checkboxes[0]!.checked = true;
+      checkboxes[0]!.dispatchEvent(new Event('change', { bubbles: true }));
+      expect(serializeEditorDoc(view.state)).toBe('- [x] Buy milk\n  - [ ] Oat milk');
+    } finally {
+      view.destroy();
+      parent.remove();
+    }
+  });
+
+  it('sizes mobile checkboxes at 22px visual inside a 40x40px tap target in both shared core CSS and mobile DOM CSS', async () => {
+    const coreCssPath = path.resolve(__dirname, '../../../packages/notes-editor-core/src/styles/editor.css');
+    const domSourcePath = path.resolve(__dirname, './MarkdownEditorDom.tsx');
+    const [coreCss, domSource] = await Promise.all([
+      readFile(coreCssPath, 'utf8'),
+      readFile(domSourcePath, 'utf8'),
+    ]);
+
+    for (const css of [coreCss, domSource]) {
+      // Mobile profile tap target is 40x40px
+      expect(css).toMatch(/\.cm-editor\[data-editor-profile="mobile"\]\s+\.cm-styled-task\s*\{[^}]*inline-size:\s*40px[^}]*block-size:\s*40px/s);
+      // Visual box drawn inside the 40x40px input is 22x22px
+      expect(css).toMatch(/\.cm-editor\[data-editor-profile="mobile"\]\s+\.cm-styled-task::before\s*\{[^}]*width:\s*22px[^}]*height:\s*22px/s);
+    }
   });
 });

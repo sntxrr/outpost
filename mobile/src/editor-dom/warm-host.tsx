@@ -144,13 +144,15 @@ export function useWarmDomLifecycle(options?: {
 }
 
 /**
- * Warm web view slots. Phones and most screens use one (`primary`); tablet
- * `Workbench` keeps a second (`workbench`) so its `Scratchpad` stays instant
- * while a Note is open underneath.
+ * Warm web view slots. Phones and active tabs use `primary`; tablet `Workbench`
+ * keeps `workbench` so its `Scratchpad` stays instant while a Note is open
+ * underneath; `OverlayDetailHost` (`NoteOverlayPane`, embedded Drive `.md`) uses
+ * `overlay` so opening a note in an overlay never contends with or clobbers the
+ * active tab's editor.
  */
-export type WarmDomHostSlot = 'primary' | 'workbench';
+export type WarmDomHostSlot = 'primary' | 'workbench' | 'overlay';
 
-export const MAX_WARM_DOM_HOSTS = 2;
+export const MAX_WARM_DOM_HOSTS = 3;
 
 export interface WarmDomHostRegistry {
   /** Claims `slot` for `owner`. Returns false when another owner holds it or both slots are taken. */

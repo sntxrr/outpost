@@ -407,6 +407,7 @@ export function MarkdownFilePreview({
         autoFocus={!loaded.readOnly}
         showHeader={false}
         framed={!embedded}
+        hostSlot={embedded ? 'overlay' : 'primary'}
         initialMode={mode}
         onModeChange={setMode}
         host={host}

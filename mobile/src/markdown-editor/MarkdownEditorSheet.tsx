@@ -1,6 +1,10 @@
 import type { OutpostApiClient } from '@outpost/api-client';
 import type { ItemLinkCandidate, ItemLinkKind } from '@outpost/notes-editor-core';
-import { KIND_BADGE_LABELS, parseItemLinkURI } from '@outpost/notes-editor-core';
+import {
+  KIND_BADGE_LABELS,
+  markdownFormatBarCapabilities,
+  parseItemLinkURI,
+} from '@outpost/notes-editor-core';
 import * as Clipboard from 'expo-clipboard';
 import { Check, X } from 'lucide-react-native';
 import React, {
@@ -444,6 +448,7 @@ export const MarkdownEditorSheet = forwardRef<
   // Read by imperative calls, which can land between DOM_READY and the re-render that
   // publishes `lifecycle.domReady`.
   const domReadyRef = useRef(lifecycle.domReady);
+  const pendingFocusRef = useRef<{ readonly position?: 'start' | 'end' | 'all' } | null>(null);
   useLayoutEffect(() => {
     domReadyRef.current = lifecycle.domReady;
   }, [lifecycle.domReady]);
@@ -451,14 +456,22 @@ export const MarkdownEditorSheet = forwardRef<
   const handleDomReady = useCallback(() => {
     domReadyRef.current = true;
     const recovered = lifecycle.notifyDomReady();
+    const pendingFocus = pendingFocusRef.current;
+    pendingFocusRef.current = null;
     if (!recovered) {
-      pushDocumentToDom(latestPayloadRef.current);
+      const payload = pendingFocus
+        ? { ...latestPayloadRef.current, autoFocus: false }
+        : latestPayloadRef.current;
+      pushDocumentToDom(payload);
+    }
+    if (pendingFocus && !readOnly) {
+      safeDomCall((target) => target.focusEditor?.(pendingFocus.position));
     }
     const inset = domKeyboardInset;
     if (inset > 0) {
       safeDomCall((target) => target.setKeyboardInset?.(inset));
     }
-  }, [domKeyboardInset, lifecycle, pushDocumentToDom, safeDomCall]);
+  }, [domKeyboardInset, lifecycle, pushDocumentToDom, readOnly, safeDomCall]);
 
   // Sync incoming prop changes for docKey / external revision cleanly into DOM
   // without clobbering imperative `loadDocument()` calls when mode toggles.
@@ -471,6 +484,10 @@ export const MarkdownEditorSheet = forwardRef<
     lastPropRevisionRef.current = revision;
     if (!propKeyChanged && !propRevChanged) return;
 
+    if (propKeyChanged) {
+      pendingFocusRef.current = null;
+    }
+
     const incomingRevision = revision ?? revisionCounterRef.current + 1;
     revisionCounterRef.current = Math.max(revisionCounterRef.current + 1, incomingRevision);
     const nextPayload: MarkdownDomLoadPayload = {
@@ -481,7 +498,10 @@ export const MarkdownEditorSheet = forwardRef<
       readOnly,
       ...(propKeyChanged
         ? openPayloadExtras(positionKey)
-        : { autoFocus: false, ...(currentItemId ? { currentItemId } : {}) }),
+        : {
+            autoFocus: pendingFocusRef.current !== null && !readOnly,
+            ...(currentItemId ? { currentItemId } : {}),
+          }),
     };
     latestPayloadRef.current = nextPayload;
     latestMarkdownRef.current = initialMarkdown;
@@ -730,8 +750,12 @@ export const MarkdownEditorSheet = forwardRef<
     return manager ? createTransferManagerAttachUploader(manager) : null;
   }, [deviceAttach?.upload, mobileRuntime?.driveTransferManager]);
 
+  const surfaceCapabilities = markdownFormatBarCapabilities(surface);
+
   const deviceSources = useMemo<readonly MarkdownAttachSource[]>(() => {
-    if (!attachTarget || !resolvedApiClient || resolvedIsOffline || !deviceUploader) return [];
+    if (!surfaceCapabilities.attach || !attachTarget || !resolvedApiClient || resolvedIsOffline || !deviceUploader) {
+      return [];
+    }
     return createDeviceAttachSources({
       apiClient: resolvedApiClient,
       upload: deviceUploader,
@@ -752,6 +776,7 @@ export const MarkdownEditorSheet = forwardRef<
     notePath,
     resolvedApiClient,
     resolvedIsOffline,
+    surfaceCapabilities.attach,
   ]);
 
   const allAttachSources = useMemo<readonly MarkdownAttachSource[]>(() => {
@@ -761,6 +786,7 @@ export const MarkdownEditorSheet = forwardRef<
   }, [attachSources, deviceSources]);
 
   const canAttach =
+    surfaceCapabilities.attach &&
     isDocumentSurface(surface) &&
     !readOnly &&
     (Boolean(host?.searchImages && host.attachmentSourceForItem) ||
@@ -1162,6 +1188,9 @@ export const MarkdownEditorSheet = forwardRef<
           payload.revision ?? revisionCounterRef.current + 1,
         );
         const switching = payload.docKey !== latestPayloadRef.current.docKey;
+        if (switching) {
+          pendingFocusRef.current = null;
+        }
         const fullPayload: MarkdownDomLoadPayload = {
           docKey: payload.docKey,
           doc: payload.doc,
@@ -1170,7 +1199,7 @@ export const MarkdownEditorSheet = forwardRef<
           readOnly: payload.readOnly ?? readOnly,
           ...(switching
             ? openPayloadExtras(positionKeyOverride ?? mobilePositionKey(surface, payload.docKey))
-            : { autoFocus: false }),
+            : { autoFocus: pendingFocusRef.current !== null && !(payload.readOnly ?? readOnly) }),
         };
         latestPayloadRef.current = fullPayload;
         latestMarkdownRef.current = fullPayload.doc;
@@ -1182,15 +1211,22 @@ export const MarkdownEditorSheet = forwardRef<
       insertText,
       setMode,
       focus: (position) => {
+        if (readOnly) return;
         if (!domReadyRef.current) {
-          // The editor is still booting: the document goes over on DOM_READY, so ask it to
-          // focus when it lands instead of dropping the request.
-          latestPayloadRef.current = { ...latestPayloadRef.current, autoFocus: !readOnly };
+          // The editor is still booting: queue the exact focus request until DOM_READY
+          // fires, preserving it across same-document revision bumps (e.g. title commit).
+          pendingFocusRef.current = { position };
+          latestPayloadRef.current = { ...latestPayloadRef.current, autoFocus: true };
           return;
         }
+        pendingFocusRef.current = null;
         safeDomCall((target) => target.focusEditor?.(position));
       },
       blur: () => {
+        pendingFocusRef.current = null;
+        if (!domReadyRef.current) {
+          latestPayloadRef.current = { ...latestPayloadRef.current, autoFocus: false };
+        }
         safeDomCall((target) => target.blurEditor?.());
       },
       revealSourceAt: (pos) => {
@@ -1456,7 +1492,7 @@ export const MarkdownEditorSheet = forwardRef<
                 surface={surface}
                 formatState={formatState}
                 onCommand={execCommand}
-                onOpenItemLink={handleToolbarItemLink}
+                onOpenItemLink={surfaceCapabilities.insertItemLink ? handleToolbarItemLink : undefined}
                 onAttach={canAttach ? handleToolbarAttach : undefined}
                 onDismissKeyboard={handleDismissKeyboard}
                 openedOffset={resolvedToolbarOpenedOffset}
