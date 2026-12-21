@@ -3,7 +3,12 @@ import type { QueryClient } from '@tanstack/react-query';
 
 import { DEFAULT_MOBILE_PROTOCOL_REVISION } from '../../modules/outpost-auth-store/src/types';
 import type { AppTooOldDetails, TerminalWipeEvent, TerminalWipeReason } from '../core/contracts';
-import { MOBILE_PROTOCOL_HEADER, normalizeInstanceUrl, parseAppTooOld } from '../core/http';
+import {
+  MOBILE_PROTOCOL_HEADER,
+  isAbortError,
+  normalizeInstanceUrl,
+  parseAppTooOld,
+} from '../core/http';
 import type { CacheStore } from '../storage/cache-db';
 import {
   invalidateAllSyncQueries,
@@ -43,6 +48,13 @@ export interface RunDeltaCatchUpOptions {
    * sockets fail fast instead of hanging for 60s on OS defaults. Set `0` to disable.
    */
   readonly requestTimeoutMs?: number;
+  /**
+   * Optional lightweight high-priority health probe invoked when a catch-up
+   * request times out (while OS network is not explicitly disconnected) so a
+   * pool-starved or slow catch-up timeout verifies Instance reachability rather
+   * than blindly latching `onlineManager` offline.
+   */
+  readonly onTimeoutProbe?: () => void | Promise<unknown>;
   readonly clock?: SyncClock;
   /**
    * Rebuilds ONLY the disposable `cache.db` (e.g. `storage.rebuildCache()`).
@@ -300,18 +312,34 @@ export async function runDeltaCatchUp(
           cache: 'no-store',
         });
       } catch (error) {
-        if (signal?.aborted) {
+        if (signal?.aborted || (!timedOut && isAbortError(error))) {
           return { status: 'aborted' };
         }
         const effectiveError = timedOut
           ? new Error('Sync catch-up request timed out')
           : error;
-        const reason = classifyReachabilityFailure({
-          error: effectiveError,
-          osNetworkConnected: reachability?.getOsNetworkConnected(),
-        });
-        if (reason) {
-          reachability?.recordFailure(reason);
+        if (timedOut) {
+          if (reachability?.getOsNetworkConnected() === false) {
+            reachability.recordFailure('network_offline');
+          } else if (options.onTimeoutProbe) {
+            void Promise.resolve(options.onTimeoutProbe()).catch(() => undefined);
+          } else {
+            const reason = classifyReachabilityFailure({
+              error: effectiveError,
+              osNetworkConnected: reachability?.getOsNetworkConnected(),
+            });
+            if (reason) {
+              reachability?.recordFailure(reason);
+            }
+          }
+        } else {
+          const reason = classifyReachabilityFailure({
+            error: effectiveError,
+            osNetworkConnected: reachability?.getOsNetworkConnected(),
+          });
+          if (reason) {
+            reachability?.recordFailure(reason);
+          }
         }
         return {
           status: 'error',

@@ -179,6 +179,9 @@ export function attachQueryCachePersistence(
   let disposed = false;
   let pendingTail: Promise<void> = Promise.resolve();
   const lastPersistedVersionByHash = new Map<string, string>();
+  const pendingSnapshotsByHash = new Map<string, QuerySnapshotRecord>();
+  const pendingDeletes = new Set<string>();
+  let microtaskFlushScheduled = false;
 
   const snapshotVersionKey = (snapshot: QuerySnapshotRecord): string =>
     `${snapshot.dataUpdatedAt}:${snapshot.latestSeq ?? ''}:${snapshot.etag ?? ''}`;
@@ -192,6 +195,36 @@ export function attachQueryCachePersistence(
       }
     });
     pendingTail = next;
+  };
+
+  const drainPendingBatch = (): void => {
+    microtaskFlushScheduled = false;
+    if (pendingSnapshotsByHash.size > 0) {
+      const batch = [...pendingSnapshotsByHash.values()];
+      pendingSnapshotsByHash.clear();
+      enqueue(() =>
+        batch.length === 1
+          ? cacheStore.saveQuerySnapshot(batch[0]!, { priority: 'background' })
+          : cacheStore.saveQuerySnapshots(batch, { priority: 'background' }),
+      );
+    }
+    if (pendingDeletes.size > 0) {
+      const deletes = [...pendingDeletes];
+      pendingDeletes.clear();
+      for (const queryHash of deletes) {
+        enqueue(() => cacheStore.deleteQuerySnapshot(queryHash, { priority: 'background' }));
+      }
+    }
+  };
+
+  const scheduleMicrotaskFlush = (): void => {
+    if (microtaskFlushScheduled) {
+      return;
+    }
+    microtaskFlushScheduled = true;
+    void Promise.resolve().then(() => {
+      drainPendingBatch();
+    });
   };
 
   const unsubscribe = queryClient.getQueryCache().subscribe((event) => {
@@ -221,18 +254,23 @@ export function attachQueryCachePersistence(
         return;
       }
       lastPersistedVersionByHash.set(snapshot.queryHash, versionKey);
-      enqueue(() => cacheStore.saveQuerySnapshot(snapshot));
+      pendingDeletes.delete(snapshot.queryHash);
+      pendingSnapshotsByHash.set(snapshot.queryHash, snapshot);
+      scheduleMicrotaskFlush();
       return;
     }
     if (syncRemovals && event.type === 'removed') {
       const queryHash = event.query.queryHash || hashKey(event.query.queryKey);
       lastPersistedVersionByHash.delete(queryHash);
-      enqueue(() => cacheStore.deleteQuerySnapshot(queryHash));
+      pendingSnapshotsByHash.delete(queryHash);
+      pendingDeletes.add(queryHash);
+      scheduleMicrotaskFlush();
     }
   });
 
   return {
     async flush(): Promise<void> {
+      drainPendingBatch();
       await pendingTail;
     },
 
@@ -250,6 +288,7 @@ export function attachQueryCachePersistence(
           snapshots.push(snapshot);
         }
       }
+      drainPendingBatch();
       await pendingTail;
       await cacheStore.saveQuerySnapshots(snapshots);
       return snapshots.length;
@@ -257,11 +296,13 @@ export function attachQueryCachePersistence(
 
     async dispose(): Promise<void> {
       if (disposed) {
+        drainPendingBatch();
         await pendingTail;
         return;
       }
       disposed = true;
       unsubscribe();
+      drainPendingBatch();
       await pendingTail;
     },
   };

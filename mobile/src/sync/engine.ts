@@ -7,7 +7,7 @@ import type {
   TerminalWipeEvent,
   TerminalWipeReason,
 } from '../core/contracts';
-import { normalizeInstanceUrl } from '../core/http';
+import { isAbortError, normalizeInstanceUrl } from '../core/http';
 import type { CacheStore } from '../storage/cache-db';
 import { runDeltaCatchUp } from './catch-up';
 import {
@@ -37,11 +37,19 @@ import {
 export const DEFAULT_SSE_INITIAL_BACKOFF_MS = 1_000;
 export const DEFAULT_SSE_MAX_BACKOFF_MS = 30_000;
 export const DEFAULT_SSE_HEALTHY_CONNECTION_MS = 30_000;
+export const DEFAULT_HEALTH_PROBE_INTERVAL_MS = 5_000;
 
 export interface SyncBackoffConfig {
   readonly initialDelayMs?: number;
   readonly maxDelayMs?: number;
   readonly healthyDurationMs?: number;
+}
+
+export interface SyncHealthProbeConfig {
+  /** Interval (ms) between foreground health probes while `offline` or `reconnecting` (default 5000ms). */
+  readonly intervalMs?: number;
+  /** Lightweight health probe invoked directly (bypassing TanStack Query / `onlineManager`). */
+  readonly probe: (signal: AbortSignal) => void | Promise<unknown>;
 }
 
 export interface MobileSyncEngineOptions {
@@ -63,6 +71,10 @@ export interface MobileSyncEngineOptions {
   readonly maxPages?: number;
   readonly backoff?: SyncBackoffConfig;
   readonly invalidationRegistry?: SyncPillarInvalidationRegistry;
+  /** Optional foreground health probe run while reachability is `offline`/`reconnecting` even when queries are paused. */
+  readonly healthProbe?: SyncHealthProbeConfig;
+  /** Optional reachability probe invoked when catch-up times out instead of blindly latching offline. */
+  readonly onCatchUpTimeoutProbe?: () => void | Promise<unknown>;
   /** Rebuilds ONLY `cache.db` (defaults to `cacheStore.rebuild()`), preserving `durable.db`. */
   readonly onRebuildCache?: () => Promise<void>;
   readonly onAppTooOld?: (details: AppTooOldDetails) => void;
@@ -146,12 +158,18 @@ export function createMobileSyncEngine(options: MobileSyncEngineOptions): Mobile
     pageLimit,
     maxPages,
     invalidationRegistry,
+    healthProbe,
+    onCatchUpTimeoutProbe,
     onAppTooOld,
     onTerminalAuthRejection,
     onEvent,
   } = options;
 
   const clock: SyncClock = options.clock ?? createSystemSyncClock();
+  const healthProbeIntervalMs = Math.max(
+    1,
+    Math.floor(healthProbe?.intervalMs ?? DEFAULT_HEALTH_PROBE_INTERVAL_MS),
+  );
   const rebuildCache = options.onRebuildCache ?? (() => cacheStore.rebuild());
   const initialDelayMs = Math.max(
     1,
@@ -175,6 +193,10 @@ export function createMobileSyncEngine(options: MobileSyncEngineOptions): Mobile
   let generation = 0;
   let activeController: AbortController | null = null;
   let retryTimer: SyncTimerHandle | null = null;
+  let healthProbeTimer: SyncTimerHandle | null = null;
+  let healthProbeController: AbortController | null = null;
+  let healthProbeRunning = false;
+  let lastReachabilityStatus = reachability.getState().status;
   let unsubscribeLifecycle: (() => void) | null = null;
   let unsubscribeReachability: (() => void) | null = null;
   let unsubscribeNetworkHint: (() => void) | null = null;
@@ -229,6 +251,57 @@ export function createMobileSyncEngine(options: MobileSyncEngineOptions): Mobile
     }
   }
 
+  function stopHealthProbe(): void {
+    if (healthProbeTimer !== null) {
+      clock.clearTimeout(healthProbeTimer);
+      healthProbeTimer = null;
+    }
+    if (healthProbeController) {
+      healthProbeController.abort();
+      healthProbeController = null;
+    }
+    healthProbeRunning = false;
+  }
+
+  function needsForegroundHealthProbe(): boolean {
+    if (!healthProbe || !started || permanentlyHalted) {
+      return false;
+    }
+    if (foregroundLifecycle.getState() !== 'foreground') {
+      return false;
+    }
+    const status = reachability.getState().status;
+    return status === 'offline' || status === 'reconnecting';
+  }
+
+  function scheduleHealthProbeIfNeeded(): void {
+    if (!needsForegroundHealthProbe()) {
+      stopHealthProbe();
+      return;
+    }
+    if (healthProbeTimer !== null || healthProbeRunning) {
+      return;
+    }
+    healthProbeTimer = clock.setTimeout(() => {
+      healthProbeTimer = null;
+      if (!needsForegroundHealthProbe() || !healthProbe) {
+        return;
+      }
+      const controller = new AbortController();
+      healthProbeController = controller;
+      healthProbeRunning = true;
+      void Promise.resolve(healthProbe.probe(controller.signal))
+        .catch(() => undefined)
+        .finally(() => {
+          if (healthProbeController === controller) {
+            healthProbeController = null;
+          }
+          healthProbeRunning = false;
+          scheduleHealthProbeIfNeeded();
+        });
+    }, healthProbeIntervalMs);
+  }
+
   function resetBackoff(): void {
     retryAttempt = 0;
     nextBackoffMs = initialDelayMs;
@@ -274,6 +347,7 @@ export function createMobileSyncEngine(options: MobileSyncEngineOptions): Mobile
     permanentlyHalted = true;
     generation += 1;
     abortActiveWork();
+    stopHealthProbe();
     sseState = 'blocked_app_too_old';
     lastError = null;
     emitSnapshot();
@@ -287,6 +361,7 @@ export function createMobileSyncEngine(options: MobileSyncEngineOptions): Mobile
     permanentlyHalted = true;
     generation += 1;
     abortActiveWork();
+    stopHealthProbe();
     sseState = 'revoked';
     lastError = null;
     emitSnapshot();
@@ -366,6 +441,7 @@ export function createMobileSyncEngine(options: MobileSyncEngineOptions): Mobile
             reachability,
             clock,
             invalidationRegistry,
+            onTimeoutProbe: onCatchUpTimeoutProbe,
             onRebuildCache: rebuildCache,
             nowIso: () => clock.nowIso(),
           });
@@ -476,6 +552,7 @@ export function createMobileSyncEngine(options: MobileSyncEngineOptions): Mobile
       reachability,
       clock,
       invalidationRegistry,
+      onTimeoutProbe: onCatchUpTimeoutProbe,
       onRebuildCache: rebuildCache,
       nowIso: () => clock.nowIso(),
     });
@@ -716,7 +793,7 @@ export function createMobileSyncEngine(options: MobileSyncEngineOptions): Mobile
         if (typeof outcome.statusCode === 'number' && outcome.statusCode < 500) {
           // A non-5xx HTTP response proves the Instance answered over TLS.
           reachability.recordSuccess(clock.nowIso());
-        } else {
+        } else if (!isAbortError(outcome.error)) {
           const failureReason =
             classifyReachabilityFailure({
               status: outcome.statusCode,
@@ -739,6 +816,7 @@ export function createMobileSyncEngine(options: MobileSyncEngineOptions): Mobile
       // Intentional background pause: abort active catch-up / SSE without marking offline.
       generation += 1;
       abortActiveWork();
+      stopHealthProbe();
       sseState = 'background_paused';
       emitSnapshot();
       return;
@@ -746,6 +824,7 @@ export function createMobileSyncEngine(options: MobileSyncEngineOptions): Mobile
 
     // Returning to foreground: reset backoff and run catch-up strictly BEFORE SSE.
     resetBackoff();
+    scheduleHealthProbeIfNeeded();
     void runSyncCycle(beginNewGeneration());
   }
 
@@ -754,9 +833,25 @@ export function createMobileSyncEngine(options: MobileSyncEngineOptions): Mobile
       return;
     }
     started = true;
+    lastReachabilityStatus = reachability.getState().status;
 
-    unsubscribeReachability = reachability.subscribe(() => {
+    unsubscribeReachability = reachability.subscribe((nextReachability) => {
+      const prevStatus = lastReachabilityStatus;
+      lastReachabilityStatus = nextReachability.status;
       emitSnapshot();
+      scheduleHealthProbeIfNeeded();
+      if (
+        healthProbe &&
+        started &&
+        !permanentlyHalted &&
+        foregroundLifecycle.getState() === 'foreground' &&
+        (prevStatus === 'offline' || prevStatus === 'reconnecting') &&
+        nextReachability.status === 'online' &&
+        sseState === 'reconnecting'
+      ) {
+        resetBackoff();
+        void runSyncCycle(beginNewGeneration());
+      }
     });
     unsubscribeNetworkHint = reachability.subscribeNetworkHintOnline(() => {
       // The hint only fires while the Instance is `offline` / `reconnecting`, so whatever
@@ -773,6 +868,7 @@ export function createMobileSyncEngine(options: MobileSyncEngineOptions): Mobile
     unsubscribeLifecycle = foregroundLifecycle.subscribe(handleForegroundChange);
 
     if (foregroundLifecycle.getState() === 'foreground') {
+      scheduleHealthProbeIfNeeded();
       void runSyncCycle(beginNewGeneration());
     } else {
       sseState = 'background_paused';
@@ -797,6 +893,7 @@ export function createMobileSyncEngine(options: MobileSyncEngineOptions): Mobile
     started = false;
     generation += 1;
     abortActiveWork();
+    stopHealthProbe();
     unsubscribeLifecycle?.();
     unsubscribeLifecycle = null;
     unsubscribeReachability?.();

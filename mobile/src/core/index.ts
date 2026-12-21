@@ -40,11 +40,26 @@ export type {
   TerminalWipeStage,
 } from './contracts';
 export {
+  DEFAULT_MAX_BACKGROUND_CONCURRENT_PER_HOST,
+  DEFAULT_MAX_CONCURRENT_REQUESTS_PER_HOST,
   MOBILE_PROTOCOL_HEADER,
+  MOBILE_REQUEST_PRIORITY_HEADER,
+  createHostHttpScheduler,
+  createPrioritizedHostFetch,
+  extractAndStripPriorityHeader,
   isAbortError,
+  normalizeHttpRequestPriority,
   normalizeInstanceUrl,
   parseAppTooOld,
   parseAppTooOldResponse,
+  resolveHttpHostKey,
+  type CreatePrioritizedHostFetchOptions,
+  type HostHttpScheduler,
+  type HostHttpSchedulerOptions,
+  type HostHttpStats,
+  type HostScheduleMeta,
+  type HostScheduleOptions,
+  type HttpRequestPriority,
 } from './http';
 export {
   MobileRuntimeProvider,
@@ -58,6 +73,7 @@ export {
   OFFLINE_PERSISTED_QUERY_GC_TIME_MS,
   RootProviders,
   createReactNativeForegroundLifecycleSource,
+  createRuntimeApiFetch,
   useAuthSession,
   useCoreRuntime,
   useForegroundEffect,
@@ -67,10 +83,12 @@ export {
   useOptionalCoreRuntime,
   useOutpostApiClient,
   useTerminalWipe,
+  type CreateRuntimeApiFetchOptions,
   type LiveMobileRuntimeConfig,
   type RootProvidersProps,
 } from './root-providers';
 export {
+  DEFAULT_PULL_TO_REFRESH_TIMEOUT_MS,
   usePullToRefresh,
   type PullToRefreshResult,
   type UsePullToRefreshOptions,
