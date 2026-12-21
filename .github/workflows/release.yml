@@ -366,6 +366,39 @@ jobs:
             ${{ runner.temp }}/loadgate/logs/
           if-no-files-found: ignore
 
+  mobile-compat:
+    name: ADR-0037 mobile compatibility (server edge)
+    needs: [prepare, binaries]
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.checkout_ref }}
+          persist-credentials: false
+          fetch-depth: 0
+          fetch-tags: true
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-node@v6
+        with:
+          node-version-file: .node-version
+          cache: npm
+          cache-dependency-path: mobile/package-lock.json
+      - uses: actions/download-artifact@v8
+        with:
+          name: release-artifacts
+          path: ${{ runner.temp }}/release
+      - name: Run oldest supported mobile-v* integration suite against candidate server
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          tar -xzf "$RUNNER_TEMP/release/outpost-$TAG-linux-amd64.tar.gz" -C "$RUNNER_TEMP"
+          candidate="$RUNNER_TEMP/outpost-$TAG-linux-amd64/outpost"
+          test -x "$candidate"
+          scripts/test-mobile-compat.sh --edge server --outpost-bin "$candidate"
+
   # Each artifact on the machine type it is built for: the static binary starts
   # and passes `outpost doctor`, and on Linux the image's own architecture runs
   # the Docker smoke against both Compose files, after their validators.
@@ -468,7 +501,7 @@ jobs:
 
   release:
     name: Promote manifest and draft GitHub Release
-    needs: [prepare, binaries, image, vuln-scan, upgrade-drill, load-gate, packaging-passed, interop]
+    needs: [prepare, binaries, image, vuln-scan, upgrade-drill, load-gate, mobile-compat, packaging-passed, interop]
     if: needs.prepare.outputs.publish == 'true'
     runs-on: ubuntu-latest
     concurrency:

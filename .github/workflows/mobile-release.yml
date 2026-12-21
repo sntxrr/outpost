@@ -10,6 +10,8 @@ name: Mobile Release
 #   - Android post-prebuild manifest guard and Gradle JVM unit tests
 #   - Live TLS Node integration suite (`outpost`, `outpost-fakemail`,
 #     `outpost-push-relay`, `outpost-fakepush`)
+#   - ADR-0037 app-edge compatibility gate (current mobile integration suite
+#     against the oldest supported final server release starting at v1.0.4)
 #
 # Signing and upload jobs run strictly behind the protected `mobile-release`
 # GitHub Environment (manual maintainer approval), using only revocable CI keys
@@ -305,9 +307,32 @@ jobs:
           OUTPOST_FAKES3_BIN: ${{ runner.temp }}/outpost-fakes3
         run: npm --prefix mobile run test:integration
 
+  mobile-compat:
+    name: ADR-0037 app-edge compatibility (oldest supported server)
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.checkout_ref }}
+          persist-credentials: false
+          fetch-depth: 0
+          fetch-tags: true
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-node@v6
+        with:
+          node-version-file: .node-version
+          cache: npm
+          cache-dependency-path: mobile/package-lock.json
+      - name: Run current mobile integration suite against oldest supported server floor
+        run: scripts/test-mobile-compat.sh --edge app
+
   release-ios:
     name: Sign and upload iOS build to TestFlight Internal
-    needs: [prepare, mobile-checks, ios-native-checks, android-native-checks, mobile-integration]
+    needs: [prepare, mobile-checks, ios-native-checks, android-native-checks, mobile-integration, mobile-compat]
     if: needs.prepare.outputs.publish == 'true' || needs.prepare.outputs.sign_only == 'true'
     runs-on: macos-15
     environment: mobile-release
@@ -352,7 +377,7 @@ jobs:
 
   release-android:
     name: Sign and upload Android .aab to Google Play Internal Testing
-    needs: [prepare, mobile-checks, ios-native-checks, android-native-checks, mobile-integration]
+    needs: [prepare, mobile-checks, ios-native-checks, android-native-checks, mobile-integration, mobile-compat]
     if: needs.prepare.outputs.publish == 'true' || needs.prepare.outputs.sign_only == 'true'
     runs-on: ubuntu-latest
     environment: mobile-release
