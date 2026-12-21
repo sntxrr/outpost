@@ -3,7 +3,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { ActivityIndicator, Pressable, StyleSheet, Text, View } from 'react-native';
 
 import { useOptionalCoreRuntime } from '@/core';
-import { SwipeDismissSheet, showToast } from '@/surfaces';
+import { AnimatedProgressBar, SwipeDismissSheet, showToast } from '@/surfaces';
 import { chromeMetrics, useTheme } from '@/theme';
 
 import { formatDriveSize, type DriveItem } from './drive-logic';
@@ -155,11 +155,14 @@ export function useDriveFileShare({
             if (controller.signal.aborted) {
               return;
             }
-            setProgressState({
+            setProgressState((prev) => ({
               item,
-              bytesWritten: progress.bytesWritten,
+              bytesWritten:
+                prev && prev.item.id === item.id
+                  ? Math.max(prev.bytesWritten, progress.bytesWritten)
+                  : progress.bytesWritten,
               totalBytes: progress.totalBytes > 0 ? progress.totalBytes : item.size_bytes > 0 ? item.size_bytes : -1,
-            });
+            }));
           },
         });
 
@@ -197,6 +200,8 @@ export function useDriveFileShare({
   return { busy, progressState, shareFile, cancel };
 }
 
+let nextShareProgressSessionId = 1;
+
 export interface DriveShareProgressSheetProps {
   readonly state: DriveFileShareProgressState | null;
   readonly onCancel: () => void;
@@ -215,6 +220,20 @@ export function DriveShareProgressSheet({
 }: DriveShareProgressSheetProps) {
   const { theme } = useTheme();
   const { colors, radii, spacing, typography } = theme;
+  const activeItemId = state?.item.id ?? null;
+  const [sessionState, setSessionState] = useState<{
+    readonly itemId: string | null;
+    readonly sessionId: number;
+  }>(() => ({
+    itemId: activeItemId,
+    sessionId: activeItemId !== null ? nextShareProgressSessionId++ : 0,
+  }));
+  if (sessionState.itemId !== activeItemId) {
+    setSessionState({
+      itemId: activeItemId,
+      sessionId: activeItemId !== null ? nextShareProgressSessionId++ : sessionState.sessionId,
+    });
+  }
 
   const hasTotal = Boolean(state && state.totalBytes > 0);
   const fraction =
@@ -251,26 +270,25 @@ export function DriveShareProgressSheet({
             </Text>
           </View>
 
-          <View
-            style={[
-              styles.track,
-              { backgroundColor: colors.bgSubtle, borderRadius: radii.pill },
-            ]}
-          >
-            {fraction !== null ? (
-              <View
-                testID="drive-share-progress-bar"
-                style={[
-                  styles.fill,
-                  {
-                    width: `${Math.round(fraction * 100)}%`,
-                    backgroundColor: colors.accent,
-                    borderRadius: radii.pill,
-                  },
-                ]}
-              />
-            ) : null}
-          </View>
+          {fraction !== null ? (
+            <AnimatedProgressBar
+              testID="drive-share-progress-bar"
+              progress={fraction}
+              resetKey={sessionState.sessionId}
+              height={6}
+              trackColor={colors.bgSubtle}
+              fillColor={colors.accent}
+              borderRadius={radii.pill}
+              accessibilityLabel={`Download progress for ${state.item.name}`}
+            />
+          ) : (
+            <View
+              style={[
+                styles.track,
+                { backgroundColor: colors.bgSubtle, borderRadius: radii.pill },
+              ]}
+            />
+          )}
 
           <Text
             testID="drive-share-progress-label"
@@ -314,9 +332,6 @@ const styles = StyleSheet.create({
   track: {
     height: 6,
     overflow: 'hidden',
-  },
-  fill: {
-    height: '100%',
   },
   cancelButton: {
     minHeight: chromeMetrics.touchTargetMin,

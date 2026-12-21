@@ -1,11 +1,14 @@
-import type { OutpostApiClient } from '@outpost/api-client';
+import { newIdempotencyKey, type OutpostApiClient } from '@outpost/api-client';
+import type { NoteDocument } from '@outpost/notes-editor-core/session';
 import type { QueryClient } from '@tanstack/react-query';
 
 import {
   enqueueNoteDelete,
   enqueueNotePin,
-  isLocalNoteId,
+  enqueueNoteRetitle,
   enqueueNoteSave,
+  isLocalNoteId,
+  noteFileNameFromTitle,
   type PendingChangesEngine,
   type PendingChangesSnapshot,
 } from '@/queue';
@@ -18,6 +21,10 @@ import {
   type DurableNotesStagingStore,
   type NoteOfflineRecord,
 } from '@/storage';
+import { showToast } from '@/surfaces/toast-store';
+import { showOfflineDeleteToast, showTrashToast } from '@/surfaces/trash-toast';
+
+import { createNoteRequest } from './note-editor-controller';
 
 import {
   NEEDS_CONNECTION_LABEL,
@@ -45,7 +52,7 @@ export interface NotesMutationContext {
   readonly queueEngine: PendingChangesEngine | null;
   readonly stagingStore: DurableNotesStagingStore | null;
   readonly cacheStore: CacheStore | null;
-  readonly queryClient: QueryClient;
+  readonly queryClient: QueryClient | null;
 }
 
 function canQueue(ctx: NotesMutationContext): boolean {
@@ -59,7 +66,10 @@ function assertOnline(ctx: NotesMutationContext): OutpostApiClient {
   return ctx.apiClient;
 }
 
-export function invalidateNotesQueries(queryClient: QueryClient): void {
+export function invalidateNotesQueries(queryClient: QueryClient | null): void {
+  if (!queryClient) {
+    return;
+  }
   void queryClient.invalidateQueries({ queryKey: NOTES_QUERY_KEYS.root });
 }
 
@@ -324,6 +334,305 @@ async function restoreNoteIds(apiClient: OutpostApiClient, ids: readonly string[
   }
 }
 
+/**
+ * Restores locally cached note records back into `cache.db` after an offline
+ * delete is cancelled in `PendingChangesEngine` before network dispatch.
+ */
+export async function restoreOfflineNoteRecords(
+  ctx: NotesMutationContext,
+  records: readonly NoteOfflineRecord[],
+): Promise<void> {
+  if (ctx.cacheStore && records.length > 0) {
+    await upsertNotesOfflineText(ctx.cacheStore, [...records]).catch(() => undefined);
+  }
+  invalidateNotesQueries(ctx.queryClient);
+}
+
+/**
+ * Restores trashed note IDs from server Trash (used when an offline delete had
+ * already started dispatching or finished before Undo was tapped) and re-hydrates
+ * any matching local offline records.
+ */
+export async function restoreTrashedNoteIds(
+  ctx: NotesMutationContext,
+  ids: readonly string[],
+  offlineRecords: readonly NoteOfflineRecord[] = [],
+): Promise<void> {
+  if (ids.length === 0) {
+    return;
+  }
+  const apiClient = assertOnline(ctx);
+  await restoreNoteIds(apiClient, ids);
+  const restored = new Set(ids);
+  const records = offlineRecords.filter((record) => restored.has(record.noteId));
+  if (ctx.cacheStore && records.length > 0) {
+    await upsertNotesOfflineText(ctx.cacheStore, records).catch(() => undefined);
+  }
+  invalidateNotesQueries(ctx.queryClient);
+}
+
+/**
+ * Surfaces the unified ADR-0038 Trash/Undo toast for both online and offline
+ * Note deletes (single and bulk), wiring offline Undo through
+ * `showOfflineDeleteToast()` -> `PendingChangesEngine.cancelItem(s)`.
+ */
+export function showNotesTrashOutcomeToast(options: {
+  readonly ctx: NotesMutationContext;
+  /** Optional live-context getter so Undo after offline -> online reconnect reads current connectivity. */
+  readonly getCtx?: () => NotesMutationContext;
+  readonly targets: readonly NoteListItem[];
+  readonly outcome: NotesTrashOutcome;
+  readonly onBeforeUndo?: (noteIds: readonly string[]) => void;
+}): void {
+  const { ctx, getCtx, targets, outcome, onBeforeUndo } = options;
+  const currentCtx = () => getCtx?.() ?? ctx;
+  if (outcome.kind === 'job') {
+    showToast({ message: 'Delete queued in Activity & Uploads.' });
+    return;
+  }
+
+  const single = targets.length === 1;
+  const singleTitle = targets[0]?.title.trim() || 'Untitled Note';
+  const toastId = single ? `notes-delete-${targets[0]!.id}` : 'notes-delete-bulk';
+  const formatError = (error: unknown, failedResults?: readonly unknown[]) => {
+    if (error instanceof NotesNeedsConnectionError) {
+      return NEEDS_CONNECTION_LABEL;
+    }
+    if (failedResults && failedResults.length > 0) {
+      return 'Could not undo delete.';
+    }
+    return error instanceof Error && error.message.trim()
+      ? error.message.trim()
+      : 'Could not undo delete.';
+  };
+
+  if (outcome.kind === 'trashed') {
+    const onUndo = async () => {
+      onBeforeUndo?.(targets.map((n) => n.id));
+      await undoTrashNotes(currentCtx(), outcome);
+    };
+    const onUndoError = (err: unknown, failed?: readonly unknown[]) => {
+      showToast({ message: formatError(err, failed), tone: 'error' });
+    };
+    if (single) {
+      showTrashToast({
+        id: toastId,
+        title: singleTitle,
+        singularLabel: 'note',
+        onUndo,
+        onUndoError,
+      });
+    } else {
+      showTrashToast({
+        id: toastId,
+        count: targets.length,
+        singularLabel: 'note',
+        pluralLabel: 'notes',
+        onUndo,
+        onUndoError,
+      });
+    }
+    return;
+  }
+
+  // Queued offline delete: cancel-by-ID Undo when pending records exist.
+  const recordToNoteId = new Map(outcome.queued.map((q) => [q.recordId, q.noteId] as const));
+  if (ctx.queueEngine && outcome.queued.length > 0) {
+    const mutationIds = outcome.queued.map((q) => q.recordId);
+    const onCancelled = async (cancelled: readonly { readonly id: string }[]) => {
+      const noteIds = cancelled
+        .map((res) => recordToNoteId.get(res.id))
+        .filter((id): id is string => Boolean(id));
+      onBeforeUndo?.(noteIds);
+      const idSet = new Set(noteIds);
+      const records = outcome.offlineRecords.filter((rec) => idSet.has(rec.noteId));
+      await restoreOfflineNoteRecords(currentCtx(), records);
+    };
+    const onNeedsServerRestore = async (needsRestore: readonly { readonly id: string }[]) => {
+      const noteIds = needsRestore
+        .map((res) => recordToNoteId.get(res.id))
+        .filter((id): id is string => Boolean(id));
+      onBeforeUndo?.(noteIds);
+      await restoreTrashedNoteIds(currentCtx(), noteIds, outcome.offlineRecords);
+    };
+    const onUndoError = (err: unknown, failed?: readonly unknown[]) => {
+      showToast({ message: formatError(err, failed), tone: 'error' });
+    };
+    if (single) {
+      showOfflineDeleteToast({
+        id: toastId,
+        title: singleTitle,
+        singularLabel: 'note',
+        queueEngine: ctx.queueEngine,
+        mutationIds,
+        onCancelled,
+        onNeedsServerRestore,
+        onUndoError,
+      });
+    } else {
+      showOfflineDeleteToast({
+        id: toastId,
+        count: targets.length,
+        singularLabel: 'note',
+        pluralLabel: 'notes',
+        queueEngine: ctx.queueEngine,
+        mutationIds,
+        onCancelled,
+        onNeedsServerRestore,
+        onUndoError,
+      });
+    }
+    return;
+  }
+
+  // Fallback for locally discarded `local_note_` or missing queueEngine:
+  // only show `· Offline` when the device is actually offline.
+  const offlineSuffix = currentCtx().isOffline;
+  if (single) {
+    showTrashToast({
+      id: toastId,
+      title: singleTitle,
+      singularLabel: 'note',
+      offline: offlineSuffix,
+    });
+  } else {
+    showTrashToast({
+      id: toastId,
+      count: targets.length,
+      singularLabel: 'note',
+      pluralLabel: 'notes',
+      offline: offlineSuffix,
+    });
+  }
+}
+
+// -----------------------------------------------------------------------------
+// Rename & Duplicate
+// -----------------------------------------------------------------------------
+
+export interface NotesRenameOutcome {
+  readonly changed: boolean;
+  readonly queued: boolean;
+  readonly title: string;
+}
+
+export async function renameNote(
+  ctx: NotesMutationContext,
+  note: NoteListItem,
+  nextTitle: string,
+): Promise<NotesRenameOutcome> {
+  const title = nextTitle.trim().replace(/\.md$/i, '').trim();
+  if (!title) {
+    throw new Error('Enter a note title.');
+  }
+  if (title === note.title.trim()) {
+    return { changed: false, queued: false, title: note.title };
+  }
+  const fileName = noteFileNameFromTitle(title);
+  const outcome = await onlineOrQueued<NotesRenameOutcome>(
+    ctx,
+    async (apiClient) => {
+      const result = await apiClient.PATCH('/api/v1/notes/{id}', {
+        params: { path: { id: note.id } },
+        body: { name: fileName },
+      });
+      if (result.response.status === 409) {
+        throw new NotesRequestError(409, `A note named “${title}” already exists here.`);
+      }
+      check(result, 'Could not rename the note.');
+      return { changed: true, queued: false, title: result.data?.title ?? title };
+    },
+    async () => {
+      await enqueueNoteRetitle(ctx.queueEngine!, ctx.stagingStore!, {
+        ...noteTarget(note.id),
+        title,
+        baseTitle: note.title || null,
+        ifMatch: null,
+        updatesIncomingLinks: true,
+      });
+      return { changed: true, queued: true, title };
+    },
+    { queueOnly: isLocalNoteId(note.id) },
+  );
+
+  if (ctx.cacheStore) {
+    const existing = await getOfflineNoteText(ctx.cacheStore, note.id).catch(() => null);
+    if (existing) {
+      const dir = existing.path.slice(0, Math.max(0, existing.path.lastIndexOf('/')));
+      const relDir = existing.relPath.slice(0, Math.max(0, existing.relPath.lastIndexOf('/')));
+      await upsertNotesOfflineText(ctx.cacheStore, [
+        {
+          ...existing,
+          title: outcome.title,
+          name: noteFileNameFromTitle(outcome.title),
+          path: dir ? `${dir}/${noteFileNameFromTitle(outcome.title)}` : noteFileNameFromTitle(outcome.title),
+          relPath: relDir
+            ? `${relDir}/${noteFileNameFromTitle(outcome.title)}`
+            : noteFileNameFromTitle(outcome.title),
+        },
+      ]).catch(() => undefined);
+    }
+  }
+  invalidateNotesQueries(ctx.queryClient);
+  return outcome;
+}
+
+export async function duplicateNote(
+  ctx: NotesMutationContext,
+  note: NoteListItem,
+): Promise<NoteDocument> {
+  if (isLocalNoteId(note.id)) {
+    throw new Error('Available once this note syncs.');
+  }
+  const apiClient = assertOnline(ctx);
+  const current = await apiClient.GET('/api/v1/notes/{id}', {
+    params: { path: { id: note.id } },
+  });
+  check(current, 'Could not read the note to duplicate.');
+  const source = current.data!;
+  const baseTitle = source.title.trim() || note.title.trim() || 'Untitled Note';
+  const created = await createNoteRequest(apiClient, {
+    parentID: source.parent_id ?? note.parentId ?? undefined,
+    name: noteFileNameFromTitle(`${baseTitle} copy`),
+    content: source.content,
+    autoNumber: true,
+    idempotencyKey: newIdempotencyKey(),
+  });
+  invalidateNotesQueries(ctx.queryClient);
+  return created;
+}
+
+export async function fetchNoteMarkdownForShare(
+  ctx: Pick<NotesMutationContext, 'apiClient' | 'isOffline' | 'cacheStore'>,
+  note: NoteListItem,
+): Promise<string> {
+  if (!ctx.isOffline && ctx.apiClient && !isLocalNoteId(note.id)) {
+    try {
+      const res = await ctx.apiClient.GET('/api/v1/notes/{id}', {
+        params: { path: { id: note.id } },
+      });
+      if (res.response.ok && res.data) {
+        return res.data.content;
+      }
+      throw new NotesRequestError(
+        res.response.status,
+        notesProblemMessage(res.error, 'Could not load the note to share.'),
+      );
+    } catch (error) {
+      if (!isLikelyNotesNetworkError(error)) {
+        throw error;
+      }
+    }
+  }
+  if (ctx.cacheStore) {
+    const offline = await getOfflineNoteText(ctx.cacheStore, note.id).catch(() => null);
+    if (offline) {
+      return offline.content;
+    }
+  }
+  throw new NotesNeedsConnectionError();
+}
+
 // -----------------------------------------------------------------------------
 // Move (online only)
 // -----------------------------------------------------------------------------
@@ -472,11 +781,15 @@ export async function renameNoteFolder(
   invalidateNotesQueries(ctx.queryClient);
 }
 
-export async function trashNoteFolder(ctx: NotesMutationContext, folder: NoteFolder): Promise<void> {
+export async function trashNoteFolder(
+  ctx: NotesMutationContext,
+  folder: NoteFolder,
+): Promise<{ readonly queuedJob: boolean }> {
   const apiClient = assertOnline(ctx);
   const result = await apiClient.POST('/api/v1/drive/trash', { body: { item_ids: [folder.id] } });
   check(result, 'Could not delete the folder.');
   invalidateNotesQueries(ctx.queryClient);
+  return { queuedJob: result.response.status === 202 };
 }
 
 // -----------------------------------------------------------------------------

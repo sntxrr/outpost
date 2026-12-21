@@ -2,9 +2,17 @@ import { createOutpostClient } from '@outpost/api-client';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react-native';
 import React from 'react';
-import { Dimensions, Platform, Text } from 'react-native';
+import { Dimensions, Platform, StyleSheet, Text } from 'react-native';
+import * as GestureHandler from 'react-native-gesture-handler';
+import * as Reanimated from 'react-native-reanimated';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 
+import {
+  BottomChromeInsetProvider,
+  useRegisterBottomChromeInset,
+  type BottomChromeInset,
+  type RegisteredBottomChromeInset,
+} from '@/layout';
 import { invalidateQueriesForOperationalEvent } from '@/sync/invalidation';
 import { ThemeProvider } from '@/theme';
 
@@ -92,11 +100,17 @@ jest.mock('@/navigation', () => ({
 }));
 
 const mockEditorProps: Record<string, unknown>[] = [];
+const mockEditorBottomChromeInsets: BottomChromeInset[] = [];
+const mockEditorRegisteredInsets: RegisteredBottomChromeInset[] = [];
 const mockHostOptions: Record<string, unknown>[] = [];
 const mockFlushMarkdown = jest.fn(async () => '');
 jest.mock('@/markdown-editor', () => {
   const ReactMock = jest.requireActual('react');
   const { View } = jest.requireActual('react-native');
+  const { useBottomChromeInset: readBottomInset, useRegisteredBottomChromeInset: readRegisteredInset } =
+    jest.requireActual('@/layout');
+  const { MarkdownFormattingBar } = jest.requireActual('@/markdown-editor/MarkdownFormattingBar');
+  const { INITIAL_MARKDOWN_FORMAT_STATE } = jest.requireActual('@/markdown-editor/types');
   return {
     createMobileMarkdownEditorHost: (options: Record<string, unknown>) => {
       mockHostOptions.push(options);
@@ -108,9 +122,26 @@ jest.mock('@/markdown-editor', () => {
       attachmentDestination: { location: 'same_folder' },
     }),
     MarkdownEditorSheet: ReactMock.forwardRef((props: Record<string, unknown>, ref: unknown) => {
+      const bottomInset = readBottomInset();
+      const registeredInset = readRegisteredInset();
+      mockEditorBottomChromeInsets.push(bottomInset);
+      mockEditorRegisteredInsets.push(registeredInset);
       ReactMock.useImperativeHandle(ref, () => ({ flushMarkdown: mockFlushMarkdown, setMode: jest.fn() }));
       mockEditorProps.push(props);
-      return <View testID="mock-md-editor" />;
+      const applyBottomSafeArea = !bottomInset.consumesBottomSafeArea && bottomInset.height === 0;
+      return (
+        <View testID="mock-md-editor">
+          <MarkdownFormattingBar
+            surface={(props.surface as 'drive' | 'note') ?? 'drive'}
+            formatState={INITIAL_MARKDOWN_FORMAT_STATE}
+            onCommand={jest.fn()}
+            onDismissKeyboard={jest.fn()}
+            openedOffset={bottomInset.height}
+            applyBottomSafeArea={applyBottomSafeArea}
+            testID="mock-md-formatting-bar"
+          />
+        </View>
+      );
     }),
   };
 });
@@ -224,6 +255,8 @@ describe('Drive native previews', () => {
   beforeEach(() => {
     jest.clearAllMocks();
     mockEditorProps.length = 0;
+    mockEditorBottomChromeInsets.length = 0;
+    mockEditorRegisteredInsets.length = 0;
     mockFile.canPreview.mockResolvedValue(true);
     resetDrivePreviewRenderers();
   });
@@ -291,6 +324,183 @@ describe('Drive native previews', () => {
     );
     expect(api.calls).toHaveLength(0);
     expect(env.downloadToCache).not.toHaveBeenCalled();
+  });
+
+  describe('ImagePagerPreview swipe-down-to-dismiss', () => {
+    interface MockGesture {
+      readonly config: Record<string, unknown>;
+      readonly handlers: Partial<
+        Record<'onBegin' | 'onStart' | 'onUpdate' | 'onEnd' | 'onFinalize', (...args: unknown[]) => void>
+      >;
+    }
+
+    function getMockGesture(testId: string): MockGesture {
+      const mod = GestureHandler as unknown as {
+        readonly __getMockGestureByTestId: (id: string) => MockGesture | undefined;
+      };
+      const found = mod.__getMockGestureByTestId(testId);
+      if (!found) {
+        throw new Error(`Expected mock gesture with testId "${testId}"`);
+      }
+      return found;
+    }
+
+    async function fireDismissPan(steps: {
+      readonly updates: readonly number[];
+      readonly end: number;
+      readonly velocityY?: number;
+      readonly success?: boolean;
+    }) {
+      const pan = getMockGesture('drive-image-dismiss-pan');
+      await act(async () => {
+        pan.handlers.onBegin?.({ translationX: 0, translationY: 0, velocityX: 0, velocityY: 0 });
+        pan.handlers.onStart?.({ translationX: 0, translationY: 0, velocityX: 0, velocityY: 0 });
+        for (const dy of steps.updates) {
+          pan.handlers.onUpdate?.({ translationX: 0, translationY: dy, velocityX: 0, velocityY: 0 });
+        }
+        const endEvent = {
+          translationX: 0,
+          translationY: steps.end,
+          velocityX: 0,
+          velocityY: steps.velocityY ?? 0,
+        };
+        pan.handlers.onEnd?.(endEvent, steps.success ?? true);
+        pan.handlers.onFinalize?.(endEvent, steps.success ?? true);
+      });
+    }
+
+    it('dismisses unzoomed images on downward drag or flick with critically damped velocity spring, and snaps back on short or reverse-flung drags', async () => {
+      const photo = driveFile('itm_a', 'Beach.jpg');
+      const disk = new Map([['file:///durable/available-offline/Beach.jpg', new Uint8Array([1])]]);
+      const env = createFakeEnv({ disk, offlineFiles: [offlineFile('itm_a', 'Beach.jpg')] });
+      const { onClose } = await renderPreview({ item: photo, env, isOffline: true });
+
+      await screen.findByTestId('drive-image-page-itm_a-image');
+
+      const pan = getMockGesture('drive-image-dismiss-pan');
+      const nativePager = getMockGesture('drive-image-pager-native');
+      expect(pan.config.enabled).toBe(true);
+      expect(pan.config.maxPointers).toBe(1);
+      expect(pan.config.activeOffsetY).toBeGreaterThan(0);
+      expect(pan.config.failOffsetX).toEqual([-16, 16]);
+      expect(pan.config.simultaneousWith).toContain(nativePager);
+
+      // Modal uses transparent backdrop layer so opacity fade reveals underlying Drive screen.
+      const modal = screen.getByTestId('drive-image-preview-modal');
+      expect(modal.props.transparent).toBe(true);
+      expect(modal.props.presentationStyle).toBe('overFullScreen');
+      expect(modal.props.statusBarTranslucent).toBeUndefined();
+      expect(screen.getByTestId('drive-image-preview-backdrop')).toBeTruthy();
+
+      const withSpringSpy = Reanimated.withSpring as jest.Mock;
+      withSpringSpy.mockClear();
+
+      // Short drag snaps back to 0 without dismissing.
+      await fireDismissPan({ updates: [24, 48], end: 48, velocityY: 120 });
+      expect(onClose).not.toHaveBeenCalled();
+      expect(withSpringSpy).toHaveBeenCalledWith(
+        0,
+        expect.objectContaining({
+          overshootClamping: true,
+          velocity: 120,
+          reduceMotion: Reanimated.ReduceMotion.System,
+        }),
+      );
+
+      // Dragged past threshold then flung back upward snaps back without dismissing.
+      withSpringSpy.mockClear();
+      await fireDismissPan({ updates: [120, 220], end: 220, velocityY: -450 });
+      expect(onClose).not.toHaveBeenCalled();
+      expect(withSpringSpy).toHaveBeenCalledWith(
+        0,
+        expect.objectContaining({
+          overshootClamping: true,
+          reduceMotion: Reanimated.ReduceMotion.System,
+        }),
+      );
+
+      // Downward drag past threshold dismisses with release velocity carried into close spring.
+      withSpringSpy.mockClear();
+      await fireDismissPan({ updates: [80, 220], end: 220, velocityY: 950 });
+      expect(withSpringSpy).toHaveBeenCalledWith(
+        expect.any(Number),
+        expect.objectContaining({
+          overshootClamping: true,
+          velocity: 950,
+          reduceMotion: Reanimated.ReduceMotion.System,
+        }),
+        expect.any(Function),
+      );
+      expect(onClose).toHaveBeenCalledTimes(1);
+    });
+
+    it('disables swipe-down-to-dismiss while zoomed and re-enables once pinched or double-tapped back to scale 1', async () => {
+      const photo = driveFile('itm_a', 'Beach.jpg');
+      const disk = new Map([['file:///durable/available-offline/Beach.jpg', new Uint8Array([1])]]);
+      const env = createFakeEnv({ disk, offlineFiles: [offlineFile('itm_a', 'Beach.jpg')] });
+      const { onClose } = await renderPreview({ item: photo, env, isOffline: true });
+
+      await screen.findByTestId('drive-image-page-itm_a-image');
+
+      // Double-tap zooms in to scale > 1 -> dismiss pan must disable and ignore downward drags.
+      const doubleTap = getMockGesture('drive-image-page-itm_a-image-double-tap');
+      await act(async () => {
+        doubleTap.handlers.onEnd?.({});
+      });
+
+      await waitFor(() => expect(getMockGesture('drive-image-dismiss-pan').config.enabled).toBe(false));
+      expect(getMockGesture('drive-image-page-itm_a-image-pan').config.enabled).toBe(true);
+
+      // Even if a pan event fires while zoomed, UI-thread scale guard blocks dismissal.
+      await fireDismissPan({ updates: [120, 260], end: 260, velocityY: 1100 });
+      expect(onClose).not.toHaveBeenCalled();
+
+      // Pinch back to 1.0 -> returns to unzoomed and re-enables swipe-down-to-dismiss.
+      const pinch = getMockGesture('drive-image-page-itm_a-image-pinch');
+      await act(async () => {
+        pinch.handlers.onStart?.({ scale: 1 });
+        pinch.handlers.onUpdate?.({ scale: 0.4 });
+        pinch.handlers.onEnd?.({ scale: 0.4 });
+        pinch.handlers.onFinalize?.({ scale: 0.4 });
+      });
+
+      await waitFor(() => expect(getMockGesture('drive-image-dismiss-pan').config.enabled).toBe(true));
+
+      // Fast downward flick now dismisses cleanly.
+      await fireDismissPan({ updates: [28, 36], end: 36, velocityY: 1200 });
+      expect(onClose).toHaveBeenCalledTimes(1);
+    });
+
+    it('ignores dismiss drag while an active pinch is in flight before React zoom state commits', async () => {
+      const photo = driveFile('itm_a', 'Beach.jpg');
+      const disk = new Map([['file:///durable/available-offline/Beach.jpg', new Uint8Array([1])]]);
+      const env = createFakeEnv({ disk, offlineFiles: [offlineFile('itm_a', 'Beach.jpg')] });
+      const { onClose } = await renderPreview({ item: photo, env, isOffline: true });
+
+      await screen.findByTestId('drive-image-page-itm_a-image');
+
+      // Begin a pinch (scale > 1 on UI thread, before onEnd updates React `zoomed` state).
+      const pinch = getMockGesture('drive-image-page-itm_a-image-pinch');
+      await act(async () => {
+        pinch.handlers.onStart?.({ scale: 1 });
+        pinch.handlers.onUpdate?.({ scale: 1.8 });
+      });
+
+      await fireDismissPan({ updates: [150, 260], end: 260, velocityY: 1000 });
+      expect(onClose).not.toHaveBeenCalled();
+    });
+
+    it('leaves backdrop opaque at rest and fades stage translateY/backdrop without interfering with embedded overlays', async () => {
+      const photo = driveFile('itm_a', 'Beach.jpg');
+      const disk = new Map([['file:///durable/available-offline/Beach.jpg', new Uint8Array([1])]]);
+      const env = createFakeEnv({ disk, offlineFiles: [offlineFile('itm_a', 'Beach.jpg')] });
+      await renderPreview({ item: photo, env, isOffline: true, embedded: true });
+
+      await screen.findByTestId('drive-image-page-itm_a-image');
+      // Embedded previews defer dismissal to OverlayDetailHost.
+      expect(getMockGesture('drive-image-dismiss-pan').config.enabled).toBe(false);
+      expect(StyleSheet.flatten(screen.getByTestId('drive-image-preview').props.style).flex).toBe(1);
+    });
   });
 
   it('opens PDFs in the in-app PdfRenderer view on Android, from the cache', async () => {
@@ -661,6 +871,171 @@ describe('Drive native previews', () => {
         initialMarkdown: '# Embedded',
         hostSlot: 'overlay',
         framed: false,
+      });
+    });
+
+    it('hands bottom safe area to the formatting bar with zero closed gap, suppresses underlying shell chrome, and avoids nesting a duplicate KeyboardProvider inside the Modal', async () => {
+      const keyboardController = jest.requireMock('react-native-keyboard-controller') as {
+        useKeyboardState: jest.Mock;
+      };
+      const prevKeyboardImpl = keyboardController.useKeyboardState.getMockImplementation();
+
+      function ShellTabBarStub() {
+        useRegisterBottomChromeInset('tab-bar', 84, { consumesBottomSafeArea: true });
+        return null;
+      }
+
+      const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: Infinity } } });
+      queryClients.push(queryClient);
+      const api = createApi((method, path) =>
+        method === 'GET' && path === '/api/v1/notes/itm_md' ? json(noteDoc('# Standalone', '"v1"')) : undefined,
+      );
+      const env = createFakeEnv();
+
+      try {
+        // 1. Keyboard closed: formatting bar owns insets.bottom (20pt) internally so it sits flush with zero bottom gap.
+        keyboardController.useKeyboardState.mockImplementation((selector?: (s: { isVisible: boolean; height: number }) => unknown) => {
+          const state = { isVisible: false, height: 0 };
+          return selector ? selector(state) : state;
+        });
+
+        const view = await render(
+          <SafeAreaProvider initialMetrics={SAFE_AREA}>
+            <ThemeProvider initialMode="light">
+              <BottomChromeInsetProvider height={84} consumesBottomSafeArea>
+                <ShellTabBarStub />
+                <QueryClientProvider client={queryClient}>
+                  <DrivePreviewEnvProvider value={env.env}>
+                    <DrivePreviewHost
+                      request={{ item: md, siblings: [md] }}
+                      apiClient={api.apiClient}
+                      isOffline={false}
+                      isAvailableOffline={false}
+                      onClose={jest.fn()}
+                      onNavigate={jest.fn()}
+                      onOpenDetails={jest.fn()}
+                    />
+                  </DrivePreviewEnvProvider>
+                </QueryClientProvider>
+              </BottomChromeInsetProvider>
+            </ThemeProvider>
+          </SafeAreaProvider>,
+        );
+
+        await screen.findByTestId('mock-md-editor');
+
+        // Modal must NOT nest a second KeyboardProvider (root KeyboardProvider handles Modals via ModalAttachedWatcher on Android).
+        const modal = screen.getByTestId('drive-md-preview-modal');
+        const hasDescendantType = (node: unknown, targetType: string): boolean => {
+          if (!node || typeof node !== 'object') return false;
+          const el = node as { type?: unknown; children?: readonly unknown[] };
+          if (el.type === targetType) return true;
+          return (el.children ?? []).some((child) => hasDescendantType(child, targetType));
+        };
+        expect(hasDescendantType(modal, 'KeyboardProvider')).toBe(false);
+        expect(modal.props.statusBarTranslucent).toBeUndefined();
+
+        // PreviewFrame SafeAreaView omits the bottom edge so no blank gap renders below the formatting bar.
+        const safeArea = screen.getByTestId('drive-md-preview');
+        expect(safeArea.props.edges).toEqual({
+          top: 'additive',
+          left: 'additive',
+          right: 'additive',
+          bottom: 'off',
+        });
+
+        // BottomChromeInsetProvider resets to height=0, consumesBottomSafeArea=false, and isOverlayLayer suppresses the 84pt tab bar.
+        expect(mockEditorBottomChromeInsets[mockEditorBottomChromeInsets.length - 1]).toEqual({
+          height: 0,
+          consumesBottomSafeArea: false,
+        });
+        expect(mockEditorRegisteredInsets[mockEditorRegisteredInsets.length - 1]?.totalHeight).toBe(0);
+
+        const barClosedStyle = StyleSheet.flatten(screen.getByTestId('mock-md-formatting-bar').props.style);
+        expect(barClosedStyle.paddingBottom).toBe(SAFE_AREA.insets.bottom);
+        expect(screen.getByTestId('markdown-formatting-sticky-view').props.offset).toEqual({
+          closed: 0,
+          opened: 0,
+        });
+
+        // 2. Keyboard open: closed bottom padding collapses to 0 and KeyboardStickyView tracks flush above the keyboard.
+        keyboardController.useKeyboardState.mockImplementation((selector?: (s: { isVisible: boolean; height: number }) => unknown) => {
+          const state = { isVisible: true, height: 336 };
+          return selector ? selector(state) : state;
+        });
+
+        await view.rerender(
+          <SafeAreaProvider initialMetrics={SAFE_AREA}>
+            <ThemeProvider initialMode="light">
+              <BottomChromeInsetProvider height={84} consumesBottomSafeArea>
+                <ShellTabBarStub />
+                <QueryClientProvider client={queryClient}>
+                  <DrivePreviewEnvProvider value={env.env}>
+                    <DrivePreviewHost
+                      request={{ item: md, siblings: [md] }}
+                      apiClient={api.apiClient}
+                      isOffline={false}
+                      isAvailableOffline={false}
+                      onClose={jest.fn()}
+                      onNavigate={jest.fn()}
+                      onOpenDetails={jest.fn()}
+                    />
+                  </DrivePreviewEnvProvider>
+                </QueryClientProvider>
+              </BottomChromeInsetProvider>
+            </ThemeProvider>
+          </SafeAreaProvider>,
+        );
+
+        const barOpenStyle = StyleSheet.flatten(screen.getByTestId('mock-md-formatting-bar').props.style);
+        expect(barOpenStyle.paddingBottom).toBe(0);
+        expect(screen.getByTestId('markdown-formatting-sticky-view').props.offset).toEqual({
+          closed: 0,
+          opened: 0,
+        });
+      } finally {
+        if (prevKeyboardImpl) {
+          keyboardController.useKeyboardState.mockImplementation(prevKeyboardImpl);
+        }
+      }
+    });
+
+    it('preserves enclosing BottomChromeInsetProvider when .md preview is embedded inside OverlayDetailHost', async () => {
+      const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: Infinity } } });
+      queryClients.push(queryClient);
+      const api = createApi((method, path) =>
+        method === 'GET' && path === '/api/v1/notes/itm_md' ? json(noteDoc('# Embedded', '"v1"')) : undefined,
+      );
+      const env = createFakeEnv();
+
+      await render(
+        <SafeAreaProvider initialMetrics={SAFE_AREA}>
+          <ThemeProvider initialMode="light">
+            <BottomChromeInsetProvider height={20} consumesBottomSafeArea isOverlayLayer>
+              <QueryClientProvider client={queryClient}>
+                <DrivePreviewEnvProvider value={env.env}>
+                  <DrivePreviewHost
+                    request={{ item: md, siblings: [md] }}
+                    apiClient={api.apiClient}
+                    isOffline={false}
+                    isAvailableOffline={false}
+                    embedded
+                    onClose={jest.fn()}
+                    onNavigate={jest.fn()}
+                    onOpenDetails={jest.fn()}
+                  />
+                </DrivePreviewEnvProvider>
+              </QueryClientProvider>
+            </BottomChromeInsetProvider>
+          </ThemeProvider>
+        </SafeAreaProvider>,
+      );
+
+      await screen.findByTestId('mock-md-editor');
+      expect(screen.queryByTestId('drive-md-preview-modal')).toBeNull();
+      expect(mockEditorBottomChromeInsets[mockEditorBottomChromeInsets.length - 1]).toEqual({
+        height: 20,
+        consumesBottomSafeArea: true,
       });
     });
 

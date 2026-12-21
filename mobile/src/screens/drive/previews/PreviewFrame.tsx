@@ -14,9 +14,19 @@ import {
   X,
 } from 'lucide-react-native';
 import React, { useEffect, useMemo, useState } from 'react';
-import { ActivityIndicator, Modal, Pressable, StyleSheet, Text, View } from 'react-native';
+import {
+  ActivityIndicator,
+  Modal,
+  Pressable,
+  StyleSheet,
+  Text,
+  View,
+  type StyleProp,
+  type ViewStyle,
+} from 'react-native';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
-import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
+import Animated, { type AnimatedStyle } from 'react-native-reanimated';
+import { SafeAreaView, useSafeAreaInsets, type Edge } from 'react-native-safe-area-context';
 
 import { BottomChromeInsetProvider } from '@/layout';
 import { useShareLinksAvailable } from '@/shares';
@@ -65,10 +75,27 @@ export interface PreviewFrameProps {
    */
   readonly overlayChrome?: boolean;
   /**
+   * Renders a separate animated backdrop layer behind a transparent `overFullScreen` modal
+   * so interactive swipe-to-dismiss gestures (`ImagePagerPreview`) can fade the backdrop
+   * smoothly over the screen underneath.
+   */
+  readonly transparentBackdrop?: boolean;
+  /** Optional Reanimated style applied to the animated backdrop layer when `transparentBackdrop` is enabled. */
+  readonly backdropAnimatedStyle?: StyleProp<AnimatedStyle<ViewStyle>>;
+  /** Optional Reanimated style applied to the toolbar & notice chrome (e.g. fade during swipe-down dismiss). */
+  readonly chromeAnimatedStyle?: StyleProp<AnimatedStyle<ViewStyle>>;
+  /**
    * Frames a `canvas` body as the Work Surface on tablets (inset card, hybrid card, flat
    * edge to edge). `false` when the body draws its own frame (the Markdown editor).
    */
   readonly frameBody?: boolean;
+  /**
+   * Set `true` when the preview body owns its own bottom safe-area padding (such as
+   * `MarkdownFilePreview`'s `MarkdownFormattingBar`), so `PreviewFrame` omits the bottom
+   * edge on its `SafeAreaView` and publishes `{ height: 0, consumesBottomSafeArea: false }`
+   * with `isOverlayLayer`. Prevents a closed-keyboard bottom gap below the formatting bar.
+   */
+  readonly childOwnsBottomSafeArea?: boolean;
   /** Called once the Modal has finished presenting (before then, native sheets can't stack on it). */
   readonly onShown?: () => void;
   /**
@@ -106,7 +133,11 @@ export function PreviewFrame({
   notice,
   chromeHidden = false,
   overlayChrome = false,
+  transparentBackdrop = false,
+  backdropAnimatedStyle,
+  chromeAnimatedStyle,
   frameBody = true,
+  childOwnsBottomSafeArea = false,
   onShown,
   embedded = false,
   toolbarActions,
@@ -287,7 +318,7 @@ export function PreviewFrame({
   const frameContent = (
     <>
       {chromeHidden ? null : (
-        <View
+        <Animated.View
           style={[
             styles.toolbar,
             {
@@ -299,6 +330,7 @@ export function PreviewFrame({
               styles.overlay,
               { paddingTop: embedded ? 0 : insets.top, backgroundColor: OVERLAY_BG },
             ],
+            chromeAnimatedStyle,
           ]}
         >
           {embedded ? null : iconButton('close', 'Close preview', <X size={22} color={fg} />, onClose)}
@@ -333,24 +365,30 @@ export function PreviewFrame({
           {moreActions.length > 0
             ? iconButton('more', 'More actions', <Ellipsis size={20} color={fg} />, () => setMoreOpen(true))
             : null}
-        </View>
+        </Animated.View>
       )}
       {notice && !chromeHidden ? (
-        <Text
-          testID={`${testID}-notice`}
-          accessibilityLiveRegion="polite"
+        <Animated.View
           style={[
-            typography.caption,
-            styles.notice,
-            { color: media ? MEDIA_FG : colors.textSecondary, paddingHorizontal: spacing.lg, paddingVertical: spacing.xs },
             overlayChrome && [
               styles.overlayNotice,
               { top: (embedded ? 0 : insets.top) + TOOLBAR_HEIGHT, backgroundColor: OVERLAY_BG },
             ],
+            chromeAnimatedStyle,
           ]}
         >
-          {notice}
-        </Text>
+          <Text
+            testID={`${testID}-notice`}
+            accessibilityLiveRegion="polite"
+            style={[
+              typography.caption,
+              styles.notice,
+              { color: media ? MEDIA_FG : colors.textSecondary, paddingHorizontal: spacing.lg, paddingVertical: spacing.xs },
+            ]}
+          >
+            {notice}
+          </Text>
+        </Animated.View>
       ) : null}
       {framed ? (
         <View
@@ -407,37 +445,52 @@ export function PreviewFrame({
     );
   }
 
+  const safeAreaEdges: readonly Edge[] | undefined = overlayChrome
+    ? ['left', 'right']
+    : media || childOwnsBottomSafeArea
+      ? ['top', 'left', 'right']
+      : undefined;
+  const frameOwnsBottomSafeArea = !overlayChrome && !media && !childOwnsBottomSafeArea;
+  const modalBottomChromeHeight = frameOwnsBottomSafeArea ? insets.bottom : 0;
+  const modalConsumesBottomSafeArea = frameOwnsBottomSafeArea && insets.bottom > 0;
+
   return (
     <Modal
       testID={`${testID}-modal`}
       visible
-      animationType="slide"
-      presentationStyle="fullScreen"
+      transparent={transparentBackdrop}
+      animationType={transparentBackdrop ? 'fade' : 'slide'}
+      presentationStyle={transparentBackdrop ? 'overFullScreen' : 'fullScreen'}
       supportedOrientations={MODAL_SUPPORTED_ORIENTATIONS}
-      statusBarTranslucent={media}
       onRequestClose={onClose}
       onShow={onShown}
     >
-      {/* A Modal is its own native root: gestures inside it need their own handler root. */}
+      {/* A Modal is its own native root: gestures inside it need their own handler root.
+          Keyboard tracking is inherited from the root KeyboardProvider via ModalAttachedWatcher
+          (nesting a second KeyboardProvider would overwrite the modal dismiss listener on Android). */}
       <GestureHandlerRootView style={styles.root}>
-        <SafeAreaView
-          testID={testID}
-          edges={overlayChrome ? ['left', 'right'] : media ? ['top', 'left', 'right'] : undefined}
-          style={[styles.root, { backgroundColor: rootBg }]}
+        <BottomChromeInsetProvider
+          height={modalBottomChromeHeight}
+          consumesBottomSafeArea={modalConsumesBottomSafeArea}
+          isOverlayLayer
         >
-          {!overlayChrome && !media ? (
-            <BottomChromeInsetProvider
-              height={insets.bottom}
-              consumesBottomSafeArea={insets.bottom > 0}
-            >
-              {frameContent}
-            </BottomChromeInsetProvider>
-          ) : (
-            frameContent
-          )}
-        </SafeAreaView>
-        {sheets}
-        <ToastHost modalOverlay />
+          {transparentBackdrop ? (
+            <Animated.View
+              testID={`${testID}-backdrop`}
+              pointerEvents="none"
+              style={[StyleSheet.absoluteFill, { backgroundColor: rootBg }, backdropAnimatedStyle]}
+            />
+          ) : null}
+          <SafeAreaView
+            testID={testID}
+            edges={safeAreaEdges}
+            style={[styles.root, { backgroundColor: transparentBackdrop ? 'transparent' : rootBg }]}
+          >
+            {frameContent}
+          </SafeAreaView>
+          {sheets}
+          <ToastHost modalOverlay />
+        </BottomChromeInsetProvider>
       </GestureHandlerRootView>
     </Modal>
   );

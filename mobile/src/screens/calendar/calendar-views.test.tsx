@@ -523,6 +523,112 @@ describe('CalendarMonthView', () => {
     expect(allDayChipStyle.borderColor).toBe(WORK_CALENDAR.color);
     expect(timedChipStyle.borderWidth ?? 0).toBe(0);
   });
+
+  it('renders continuous multi-day spanning bars per week row with clean continuation edges, reserved spacers, and +N overflow on phone and tablet', async () => {
+    const dualTz = resolveDualTimeZoneContext({
+      deviceTimeZone: 'UTC',
+      settingsTimeZone: 'UTC',
+      at: new Date('2026-12-09T12:00:00Z'),
+    });
+
+    const items = projectScheduleItems({
+      events: [
+        // Spans Thu Dec 10..Tue Dec 15 (crosses Sunday Dec 13 week seam)
+        makeEvent({
+          id: 'evt_retreat',
+          summary: 'Winter Offsite',
+          start: '2026-12-10',
+          end: '2026-12-16',
+        }),
+        // Three single-day events on Dec 10 (Thu) -> with 1 spanning lane:
+        // Phone (3 slots): 1 spanning bar + 1 single-day + "+2 more"
+        // Tablet (4 slots): 1 spanning bar + 3 single-day, no overflow
+        makeEvent({ id: 's1', summary: 'Standup', start: '2026-12-10T09:00:00Z', end: '2026-12-10T09:30:00Z' }),
+        makeEvent({ id: 's2', summary: 'Design Crit', start: '2026-12-10T11:00:00Z', end: '2026-12-10T12:00:00Z' }),
+        makeEvent({ id: 's3', summary: 'Wrap Up', start: '2026-12-10T16:00:00Z', end: '2026-12-10T17:00:00Z' }),
+      ],
+      calendars: [WORK_CALENDAR],
+      birthdays: [],
+      tasks: [],
+      today: '2026-12-09',
+      displayTimeZone: 'UTC',
+      showBirthdays: true,
+      showTasks: true,
+    });
+
+    const onSelectEvent = jest.fn();
+
+    // Phone (390 x 844 -> 3 slots)
+    const { view: phoneView } = await renderWithProviders(
+      <CalendarMonthView
+        anchorDate="2026-12-09"
+        today="2026-12-09"
+        weekStart="sunday"
+        items={items}
+        dualTimeZone={dualTz}
+        dateTimePrefs={{ timeFormat: '12h', weekStart: 'sunday', dateFormat: 'mdy', locale: 'en-US' }}
+        onOpenDay={jest.fn()}
+        onSelectEvent={onSelectEvent}
+      />,
+      { width: 390, height: 844, fontScale: 1.0, mode: 'light' },
+    );
+
+    // Multi-day event renders as 2 continuous week-row bars (one per week), NOT per-day chips
+    expect(screen.queryByTestId('calendar-month-event-chip-evt_retreat')).toBeNull();
+    const week1Bar = screen.getByTestId('calendar-month-span-evt_retreat-2026-12-06');
+    const week2Bar = screen.getByTestId('calendar-month-span-evt_retreat-2026-12-13');
+    expect(week1Bar).toBeTruthy();
+    expect(week2Bar).toBeTruthy();
+
+    // Clean continuation edges across the week boundary
+    const week1Style = StyleSheet.flatten(week1Bar.props.style);
+    const week2Style = StyleSheet.flatten(week2Bar.props.style);
+    expect(week1Style.borderLeftWidth).toBe(1);
+    expect(week1Style.borderRightWidth).toBe(0);
+    expect(week1Style.borderTopRightRadius).toBe(0);
+    expect(week1Style.borderBottomRightRadius).toBe(0);
+    expect(week2Style.borderLeftWidth).toBe(0);
+    expect(week2Style.borderRightWidth).toBe(1);
+    expect(week2Style.borderTopLeftRadius).toBe(0);
+    expect(week2Style.borderBottomLeftRadius).toBe(0);
+
+    // Dec 10 reserves 1 lane spacer, renders 1 single-day chip + "+2 more" on phone
+    expect(screen.getByTestId('calendar-month-span-spacer-2026-12-10')).toBeTruthy();
+    expect(screen.getByTestId('calendar-month-event-chip-s1')).toBeTruthy();
+    expect(screen.queryByTestId('calendar-month-event-chip-s2')).toBeNull();
+    expect(screen.getByTestId('calendar-month-more-2026-12-10')).toBeTruthy();
+    expect(screen.getByText('+2 more')).toBeTruthy();
+
+    // Tapping a spanning bar selects the event directly
+    await fireEvent.press(week1Bar);
+    expect(onSelectEvent).toHaveBeenCalledTimes(1);
+    expect(onSelectEvent.mock.calls[0]?.[0]?.event.id).toBe('evt_retreat');
+
+    await act(async () => {
+      phoneView.unmount();
+    });
+
+    // Tablet (1024 x 768 -> 4 slots): 1 spanning bar + all 3 single-day chips fit with zero overflow
+    await renderWithProviders(
+      <CalendarMonthView
+        anchorDate="2026-12-09"
+        today="2026-12-09"
+        weekStart="sunday"
+        items={items}
+        dualTimeZone={dualTz}
+        dateTimePrefs={{ timeFormat: '12h', weekStart: 'sunday', dateFormat: 'mdy', locale: 'en-US' }}
+        onOpenDay={jest.fn()}
+        onSelectEvent={onSelectEvent}
+      />,
+      { width: 1024, height: 768, fontScale: 1.0, mode: 'light' },
+    );
+
+    expect(screen.getByTestId('calendar-month-span-evt_retreat-2026-12-06')).toBeTruthy();
+    expect(screen.getByTestId('calendar-month-event-chip-s1')).toBeTruthy();
+    expect(screen.getByTestId('calendar-month-event-chip-s2')).toBeTruthy();
+    expect(screen.getByTestId('calendar-month-event-chip-s3')).toBeTruthy();
+    expect(screen.queryByTestId('calendar-month-more-2026-12-10')).toBeNull();
+  });
 });
 
 function createMockCalendarApiClient(options: {

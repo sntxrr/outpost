@@ -1,8 +1,16 @@
 import type { OutpostApiClient, components } from '@outpost/api-client';
+import {
+  frontmatterRange,
+  normalizeCanonicalTag,
+  tokenizeInlineTags,
+} from '@outpost/notes-editor-core/text';
 import { useInfiniteQuery, useQuery } from '@tanstack/react-query';
-import { useMemo } from 'react';
+import { useCallback, useMemo } from 'react';
 
+import { hasCapability, MOBILE_CAPABILITIES, type CapabilitySource } from '@/auth/capabilities';
+import { useOptionalCoreRuntime } from '@/core';
 import { MOBILE_REQUEST_PRIORITY_HEADER } from '@/core/http';
+import { useMeCapabilitiesQuery } from '@/settings/me-capabilities';
 import {
   listOfflineNoteSummaries,
   type CacheStore,
@@ -25,6 +33,8 @@ type ServerPreferences = components['schemas']['Preferences'];
 
 /** All notes in the Notes tree, pinned floated to the top. */
 export const ALL_NOTES_SCOPE = 'all';
+/** Live non-trashed notes sorted strictly by `modified_at DESC` (no pin boost). */
+export const RECENT_NOTES_SCOPE = 'recent';
 /** Only pinned notes. */
 export const PINNED_NOTES_SCOPE = 'pinned';
 /** The Workspace `Scratchpad` (one live document, no list). */
@@ -34,6 +44,7 @@ export const RECENTLY_DELETED_SCOPE = 'deleted';
 
 const VIRTUAL_SCOPES: ReadonlySet<string> = new Set([
   ALL_NOTES_SCOPE,
+  RECENT_NOTES_SCOPE,
   PINNED_NOTES_SCOPE,
   SCRATCHPAD_SCOPE,
   RECENTLY_DELETED_SCOPE,
@@ -168,6 +179,50 @@ export function sortNoteItems(items: readonly NoteListItem[], sort: NotesSort): 
     }
     return timeMs(b.modifiedAt) - timeMs(a.modifiedAt) || a.id.localeCompare(b.id);
   });
+}
+
+/**
+ * Matches server `ListNotesInRegisteredFolders` (`internal/db/queries/notes.sql`)
+ * recent ordering (`modified_at DESC, lower(title) ASC, id ASC`) without pin boost.
+ */
+export function compareNotesByRecent(
+  a: Pick<NoteListItem, 'id' | 'title' | 'name' | 'modifiedAt'>,
+  b: Pick<NoteListItem, 'id' | 'title' | 'name' | 'modifiedAt'>,
+): number {
+  const diff = timeMs(b.modifiedAt) - timeMs(a.modifiedAt);
+  if (diff !== 0) {
+    return diff;
+  }
+  if (a.modifiedAt !== b.modifiedAt) {
+    return a.modifiedAt < b.modifiedAt ? 1 : -1;
+  }
+  const aName = (a.title || a.name).toLowerCase();
+  const bName = (b.title || b.name).toLowerCase();
+  if (aName !== bName) {
+    return aName < bName ? -1 : 1;
+  }
+  if (a.id !== b.id) {
+    return a.id < b.id ? -1 : 1;
+  }
+  return 0;
+}
+
+/**
+ * Orders fetched rows for the active scope:
+ * - `recent`: keeps server order verbatim when `serverRecent` is true; on older servers
+ *   (`serverRecent === false`), re-sorts loaded pages strictly by `modified_at DESC` without
+ *   pinned-first boost.
+ * - All other views: keeps pinned notes floated above unpinned notes across pages.
+ */
+export function orderNotesForScope(
+  rows: readonly NoteListItem[],
+  scopeId: string,
+  serverRecent: boolean,
+): NoteListItem[] {
+  if (scopeId === RECENT_NOTES_SCOPE) {
+    return serverRecent ? [...rows] : [...rows].sort(compareNotesByRecent);
+  }
+  return [...rows.filter((n) => n.pinned), ...rows.filter((n) => !n.pinned)];
 }
 
 /** RFC 3339 time as epoch ms (offsets and fractions compare correctly); 0 when unparsable. */
@@ -387,37 +442,192 @@ export function trashEntryFolder(item: NoteTrashItem): string {
 }
 
 // -----------------------------------------------------------------------------
-// Bulk Tag (inline `#tag`s)
+// Bulk Tag (inline `#tag`s & YAML frontmatter `tags:`)
 // -----------------------------------------------------------------------------
 
-function escapeRegExp(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+interface CodeSpanSegment {
+  readonly text: string;
+  readonly isCode: boolean;
 }
 
 /**
- * Adds and removes inline `#tag`s in a Note body. Added tags go on one trailing
- * line; removed tags are taken out wherever they appear as a whole inline tag
- * outside fenced code. YAML frontmatter is never touched, so a tag that lives
- * only in frontmatter stays.
+ * Splits one Markdown line into alternating literal text and CommonMark inline
+ * backtick-code spans (supporting multi-backtick fences like `` ``#tag`` ``) so
+ * tag extraction and removal never match `#tag` inside inline code.
  */
-/** Whether `#tag` already appears as a whole inline tag outside frontmatter and code fences. */
-function hasInlineTag(content: string, tag: string): boolean {
-  const fmEnd = content.startsWith('---') ? content.indexOf('\n---', 3) : -1;
-  const fmCut = fmEnd >= 0 ? (content.indexOf('\n', fmEnd + 4) + 1 || content.length) : 0;
-  const pattern = new RegExp(`(^|\\s)#${escapeRegExp(tag)}(?=$|[\\s.,;:!?)\\]])`, 'i');
-  let inFence = false;
-  for (const line of content.slice(fmCut).split('\n')) {
-    if (/^\s*(```|~~~)/.test(line)) {
-      inFence = !inFence;
+function splitLineOutsideInlineCode(line: string): CodeSpanSegment[] {
+  const out: CodeSpanSegment[] = [];
+  let cursor = 0;
+  let i = 0;
+  while (i < line.length) {
+    if (line[i] !== '`') {
+      i += 1;
       continue;
     }
-    if (!inFence && pattern.test(line)) {
-      return true;
+    let tickCount = 1;
+    while (i + tickCount < line.length && line[i + tickCount] === '`') {
+      tickCount += 1;
+    }
+    // Find matching closing run of exact length `tickCount`.
+    let j = i + tickCount;
+    let closeStart = -1;
+    while (j < line.length) {
+      if (line[j] !== '`') {
+        j += 1;
+        continue;
+      }
+      let run = 1;
+      while (j + run < line.length && line[j + run] === '`') {
+        run += 1;
+      }
+      if (run === tickCount) {
+        closeStart = j;
+        break;
+      }
+      j += run;
+    }
+    if (closeStart >= 0) {
+      if (i > cursor) {
+        out.push({ text: line.slice(cursor, i), isCode: false });
+      }
+      const closeEnd = closeStart + tickCount;
+      out.push({ text: line.slice(i, closeEnd), isCode: true });
+      cursor = closeEnd;
+      i = closeEnd;
+    } else {
+      i += tickCount;
     }
   }
-  return false;
+  if (cursor < line.length) {
+    out.push({ text: line.slice(cursor), isCode: false });
+  }
+  return out;
 }
 
+function cleanFrontmatterTagEntry(raw: string): { readonly display: string; readonly canonical: string } | null {
+  const unquoted = raw
+    .trim()
+    .replace(/^["']|["']$/g, '')
+    .trim()
+    .replace(/^#/, '');
+  if (!unquoted) {
+    return null;
+  }
+  const canonical = normalizeCanonicalTag(unquoted);
+  if (!canonical) {
+    return null;
+  }
+  return { display: unquoted, canonical };
+}
+
+function removeTagsFromFrontmatterYaml(
+  yamlInterior: string,
+  removeCanonical: ReadonlySet<string>,
+): string {
+  if (removeCanonical.size === 0 || !yamlInterior) {
+    return yamlInterior;
+  }
+  const eol = yamlInterior.includes('\r\n') ? '\r\n' : '\n';
+  const hasTrailingEol = /\r?\n$/.test(yamlInterior);
+  const rawLines = hasTrailingEol
+    ? yamlInterior.slice(0, yamlInterior.length - eol.length).split(/\r?\n/)
+    : yamlInterior.split(/\r?\n/);
+  const out: string[] = [];
+  let inTagsBlock = false;
+  let tagsBlockHeaderIndex = -1;
+  let keptBlockItems = 0;
+
+  const flushEmptyTagsBlock = () => {
+    if (inTagsBlock && tagsBlockHeaderIndex >= 0 && keptBlockItems === 0) {
+      out.splice(tagsBlockHeaderIndex, 1);
+    }
+    inTagsBlock = false;
+    tagsBlockHeaderIndex = -1;
+    keptBlockItems = 0;
+  };
+
+  for (const line of rawLines) {
+    const keyMatch = /^(\s*tags\s*:\s*)(.*)$/i.exec(line);
+    if (keyMatch) {
+      flushEmptyTagsBlock();
+      const prefix = keyMatch[1]!;
+      const rest = keyMatch[2]!.trim();
+      if (!rest) {
+        inTagsBlock = true;
+        tagsBlockHeaderIndex = out.length;
+        keptBlockItems = 0;
+        out.push(line);
+        continue;
+      }
+      if (rest.startsWith('[') && rest.endsWith(']')) {
+        const inner = rest.slice(1, -1);
+        const kept = inner
+          .split(',')
+          .map((part) => part.trim())
+          .filter((part) => {
+            if (!part) return false;
+            const parsed = cleanFrontmatterTagEntry(part);
+            return !parsed || !removeCanonical.has(parsed.canonical);
+          });
+        if (kept.length > 0) {
+          out.push(`${prefix}[${kept.join(', ')}]`);
+        }
+        continue;
+      }
+      const sep = rest.includes(',') ? ',' : /\s+/;
+      const joiner = rest.includes(',') ? ', ' : ' ';
+      const kept = rest
+        .split(sep)
+        .map((part) => part.trim())
+        .filter((part) => {
+          if (!part) return false;
+          const parsed = cleanFrontmatterTagEntry(part);
+          return !parsed || !removeCanonical.has(parsed.canonical);
+        });
+      if (kept.length > 0) {
+        out.push(`${prefix}${kept.join(joiner)}`);
+      }
+      continue;
+    }
+    if (inTagsBlock) {
+      const itemMatch = /^\s*-\s+(.+)$/.exec(line);
+      if (itemMatch) {
+        const parsed = cleanFrontmatterTagEntry(itemMatch[1]!);
+        if (parsed && removeCanonical.has(parsed.canonical)) {
+          continue;
+        }
+        keptBlockItems += 1;
+        out.push(line);
+        continue;
+      }
+      if (/^\s*$/.test(line)) {
+        out.push(line);
+        continue;
+      }
+      flushEmptyTagsBlock();
+    }
+    out.push(line);
+  }
+  flushEmptyTagsBlock();
+  if (out.length === 0) {
+    return '';
+  }
+  return out.join(eol) + (hasTrailingEol ? eol : '');
+}
+
+/** Whether `#tag` already appears as a canonical tag in frontmatter or outside code spans/fences. */
+function hasCanonicalNoteTag(content: string, canonicalTarget: string): boolean {
+  return extractNoteTagsFromMarkdown(content).some(
+    (existing) => (normalizeCanonicalTag(existing) ?? normalizeTagPath(existing)) === canonicalTarget,
+  );
+}
+
+/**
+ * Adds and removes Note tags across both inline `#tag`s (using `@outpost/notes-editor-core`'s
+ * canonical tokenizer, skipping fenced and inline code, URLs, and wikilink anchors) and YAML
+ * frontmatter `tags:` entries. Added tags go on one trailing line; untouched frontmatter keys
+ * and tags remain intact.
+ */
 export function applyInlineNoteTags(
   content: string,
   add: readonly string[],
@@ -425,52 +635,160 @@ export function applyInlineNoteTags(
   existingTags: readonly string[] = [],
 ): string {
   let body = content;
-  const removeSet = remove.map((tag) => tag.trim().replace(/^#/, '')).filter(Boolean);
-  if (removeSet.length > 0) {
-    const fmEnd = content.startsWith('---') ? content.indexOf('\n---', 3) : -1;
-    const fmCut = fmEnd >= 0 ? (content.indexOf('\n', fmEnd + 4) + 1 || content.length) : 0;
-    const head = content.slice(0, fmCut);
+  const removeCanonical = new Set(
+    remove
+      .map((tag) => normalizeCanonicalTag(tag) ?? normalizeTagPath(tag))
+      .filter(Boolean),
+  );
+  if (removeCanonical.size > 0) {
+    const fm = frontmatterRange(content);
+    const fmCut = fm ? fm.bodyFrom : 0;
+    const head = fm
+      ? content.slice(0, fm.from) +
+        removeTagsFromFrontmatterYaml(content.slice(fm.from, fm.to), removeCanonical) +
+        content.slice(fm.to, fm.bodyFrom)
+      : '';
+    const rest = content.slice(fmCut);
+    const originalLines = rest.split('\n');
     let inFence = false;
-    const lines = content
-      .slice(fmCut)
-      .split('\n')
-      .map((line) => {
-        if (/^\s*(```|~~~)/.test(line)) {
-          inFence = !inFence;
-          return line;
-        }
-        if (inFence) {
-          return line;
-        }
-        let next = line;
-        for (const tag of removeSet) {
-          const pattern = new RegExp(`(^|\\s)#${escapeRegExp(tag)}(?=$|[\\s.,;:!?)\\]])`, 'gi');
-          next = next.replace(pattern, '$1');
-        }
-        return next === line ? line : next.replace(/[ \t]{2,}/g, ' ').replace(/[ \t]+$/, '');
-      });
+    const nextLines = originalLines.map((line) => {
+      if (/^\s*(```|~~~)/.test(line)) {
+        inFence = !inFence;
+        return line;
+      }
+      if (inFence) {
+        return line;
+      }
+      let lineChanged = false;
+      const rebuilt = splitLineOutsideInlineCode(line)
+        .map((segment) => {
+          if (segment.isCode) {
+            return segment.text;
+          }
+          const tokens = tokenizeInlineTags(segment.text);
+          let out = '';
+          for (const token of tokens) {
+            if (token.kind === 'tag' && removeCanonical.has(token.tag)) {
+              lineChanged = true;
+              continue;
+            }
+            out += token.kind === 'tag' ? token.raw : token.text;
+          }
+          return out;
+        })
+        .join('');
+      if (!lineChanged) {
+        return line;
+      }
+      return rebuilt
+        .replace(/\(\s*\)/g, '')
+        .replace(/\[\s*\]/g, '')
+        .replace(/[ \t]{2,}/g, ' ')
+        .replace(/^[ \t]+/, '')
+        .replace(/[ \t]+$/, '');
+    });
     // Drop lines a removal emptied entirely (e.g. a trailing tag line).
-    const original = content.slice(fmCut).split('\n');
     body =
       head +
-      lines.filter((line, index) => line.trim() !== '' || original[index]?.trim() === '').join('\n');
+      nextLines
+        .filter((line, index) => line.trim() !== '' || originalLines[index]?.trim() === '')
+        .join('\n');
   }
+
   const known = new Set(
-    existingTags.map((tag) => normalizeTagPath(tag)).filter((tag) => !removeSet.some((r) => normalizeTagPath(r) === tag)),
+    existingTags
+      .map((tag) => normalizeCanonicalTag(tag) ?? normalizeTagPath(tag))
+      .filter((tag) => tag && !removeCanonical.has(tag)),
   );
-  const toAdd = [
-    ...new Set(
-      add
-        .map((tag) => tag.trim().replace(/^#/, ''))
-        .filter((tag) => tag && !known.has(tag.toLowerCase()) && !hasInlineTag(body, tag)),
-    ),
-  ];
+  const toAdd: string[] = [];
+  const addedCanonical = new Set<string>();
+  for (const raw of add) {
+    const display = raw.trim().replace(/^#/, '');
+    if (!display) continue;
+    const canonical = normalizeCanonicalTag(display) ?? normalizeTagPath(display);
+    if (!canonical || addedCanonical.has(canonical) || known.has(canonical)) continue;
+    if (hasCanonicalNoteTag(body, canonical)) continue;
+    addedCanonical.add(canonical);
+    toAdd.push(display);
+  }
   if (toAdd.length === 0) {
     return body;
   }
   const line = toAdd.map((tag) => `#${tag}`).join(' ');
   const trimmed = body.replace(/\s+$/, '');
   return trimmed ? `${trimmed}\n\n${line}\n` : `${line}\n`;
+}
+
+/**
+ * Extracts deduplicated YAML frontmatter `tags:` and canonical inline `#tag`s from
+ * Markdown using `@outpost/notes-editor-core`'s `frontmatterRange` and
+ * `tokenizeInlineTags` (matching server Go rules: Unicode letters, rejects numeric-only
+ * `#123` and `-#tag`, skips fenced & inline code, URLs, and wikilink anchors).
+ */
+export function extractNoteTagsFromMarkdown(markdown: string): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  const push = (display: string, canonical: string) => {
+    if (!display || !canonical || seen.has(canonical)) return;
+    seen.add(canonical);
+    out.push(display);
+  };
+
+  const fm = frontmatterRange(markdown);
+  const bodyStart = fm ? fm.bodyFrom : 0;
+  if (fm) {
+    const fmLines = markdown.slice(fm.from, fm.to).split(/\r?\n/);
+    let inTagsList = false;
+    for (const line of fmLines) {
+      const keyMatch = /^\s*tags\s*:\s*(.*)$/i.exec(line);
+      if (keyMatch) {
+        const rest = keyMatch[1]!.trim();
+        if (rest.startsWith('[') && rest.endsWith(']')) {
+          for (const entry of rest.slice(1, -1).split(',')) {
+            const parsed = cleanFrontmatterTagEntry(entry);
+            if (parsed) push(parsed.display, parsed.canonical);
+          }
+          inTagsList = false;
+        } else if (rest.length > 0) {
+          for (const entry of rest.split(/[,\s]+/)) {
+            const parsed = cleanFrontmatterTagEntry(entry);
+            if (parsed) push(parsed.display, parsed.canonical);
+          }
+          inTagsList = false;
+        } else {
+          inTagsList = true;
+        }
+        continue;
+      }
+      if (inTagsList) {
+        const itemMatch = /^\s*-\s+(.+)$/.exec(line);
+        if (itemMatch) {
+          const parsed = cleanFrontmatterTagEntry(itemMatch[1]!);
+          if (parsed) push(parsed.display, parsed.canonical);
+        } else if (/^\S/.test(line)) {
+          inTagsList = false;
+        }
+      }
+    }
+  }
+
+  let inFence = false;
+  for (const line of markdown.slice(bodyStart).split(/\r?\n/)) {
+    if (/^\s*(```|~~~)/.test(line)) {
+      inFence = !inFence;
+      continue;
+    }
+    if (inFence) continue;
+    for (const segment of splitLineOutsideInlineCode(line)) {
+      if (segment.isCode) continue;
+      for (const token of tokenizeInlineTags(segment.text)) {
+        if (token.kind === 'tag') {
+          push(token.raw.slice(1), token.tag);
+        }
+      }
+    }
+  }
+  return out;
 }
 
 // -----------------------------------------------------------------------------
@@ -612,9 +930,57 @@ export interface NotesListRequest {
   readonly scopeId: string;
   readonly tags: readonly string[];
   readonly sort: NotesSort;
+  /** Whether the connected server advertises ADR-0037 `notes_recent_view`. */
+  readonly serverRecent?: boolean;
 }
 
 export const NOTES_PAGE_LIMIT = 100;
+
+export function buildNotesListQueryParams(
+  request: NotesListRequest,
+  cursor: string | undefined,
+): NonNullable<components['schemas']['NoteList']> extends never
+  ? never
+  : {
+      readonly view?: 'recent';
+      readonly sort?: NotesSort;
+      readonly preview: boolean;
+      readonly limit: number;
+      readonly parent_id?: string;
+      readonly direct?: boolean;
+      readonly pinned?: boolean;
+      readonly tag?: string[];
+      readonly cursor?: string;
+    } {
+  if (request.scopeId === RECENT_NOTES_SCOPE) {
+    if (request.serverRecent) {
+      return {
+        view: 'recent',
+        preview: true,
+        limit: NOTES_PAGE_LIMIT,
+        ...(cursor ? { cursor } : {}),
+      };
+    }
+    // Graceful ADR-0037 fallback for older servers lacking `notes_recent_view`:
+    // omit `view=recent` (which older servers reject with 422) and page `sort=modified`.
+    return {
+      sort: 'modified',
+      preview: true,
+      limit: NOTES_PAGE_LIMIT,
+      ...(cursor ? { cursor } : {}),
+    };
+  }
+  const folder = isFolderScope(request.scopeId) ? request.scopeId : undefined;
+  return {
+    sort: request.sort,
+    preview: true,
+    limit: NOTES_PAGE_LIMIT,
+    ...(folder ? { parent_id: folder, direct: true } : {}),
+    ...(request.scopeId === PINNED_NOTES_SCOPE ? { pinned: true } : {}),
+    ...(request.tags.length > 0 ? { tag: [...request.tags] } : {}),
+    ...(cursor ? { cursor } : {}),
+  };
+}
 
 export async function fetchNotesPage(
   apiClient: OutpostApiClient,
@@ -622,19 +988,10 @@ export async function fetchNotesPage(
   cursor: string | undefined,
   signal?: AbortSignal,
 ): Promise<components['schemas']['NoteList']> {
-  const folder = isFolderScope(request.scopeId) ? request.scopeId : undefined;
   const result = await apiClient.GET('/api/v1/notes', {
     signal,
     params: {
-      query: {
-        sort: request.sort,
-        preview: true,
-        limit: NOTES_PAGE_LIMIT,
-        ...(folder ? { parent_id: folder, direct: true } : {}),
-        ...(request.scopeId === PINNED_NOTES_SCOPE ? { pinned: true } : {}),
-        ...(request.tags.length > 0 ? { tag: [...request.tags] } : {}),
-        ...(cursor ? { cursor } : {}),
-      },
+      query: buildNotesListQueryParams(request, cursor),
     },
   });
   if (!result.response.ok || !result.data) {
@@ -706,7 +1063,14 @@ export const NOTES_QUERY_KEYS = {
   tags: ['notes', 'tags'] as const,
   offline: ['notes', 'offline-summaries'] as const,
   list: (request: NotesListRequest) =>
-    ['notes', 'list', request.scopeId, request.sort, [...request.tags].sort()] as const,
+    [
+      'notes',
+      'list',
+      request.scopeId,
+      request.scopeId === RECENT_NOTES_SCOPE ? 'modified' : request.sort,
+      request.scopeId === RECENT_NOTES_SCOPE ? [] : [...request.tags].sort(),
+      request.scopeId === RECENT_NOTES_SCOPE ? Boolean(request.serverRecent) : false,
+    ] as const,
   trash: (notesPath: string) => ['notes', 'deleted', notesPath] as const,
   /** Shared with the rest of the app (`['me','preferences']`). */
   preferences: ['me', 'preferences'] as const,
@@ -724,6 +1088,8 @@ export interface UseNotesLibraryOptions {
   readonly isOffline: boolean;
   readonly scopeId: string;
   readonly tags: readonly string[];
+  /** Explicit capabilities override (tests); defaults to runtime/me-capabilities. */
+  readonly capabilities?: CapabilitySource;
 }
 
 export interface NotesLibrary {
@@ -764,8 +1130,33 @@ export function useNotesLibrary({
   isOffline,
   scopeId,
   tags,
+  capabilities: explicitCapabilities,
 }: UseNotesLibraryOptions): NotesLibrary {
+  const coreRuntime = useOptionalCoreRuntime();
   const live = !isOffline && apiClient !== null;
+
+  const sessionState = coreRuntime?.authSession.state;
+  const sessionCapabilities =
+    sessionState?.status === 'signed_in' ? sessionState.capabilities : undefined;
+  const capabilitiesQuery = useMeCapabilitiesQuery({
+    apiClient,
+    enabled: explicitCapabilities === undefined && live,
+  });
+  const effectiveCapabilities =
+    explicitCapabilities !== undefined
+      ? explicitCapabilities
+      : (capabilitiesQuery.data?.capabilities ?? sessionCapabilities);
+  const serverRecent = hasCapability(effectiveCapabilities, MOBILE_CAPABILITIES.NOTES_RECENT_VIEW);
+  // Use TanStack Query v5 `isLoading` (`isPending && fetchStatus !== 'idle'`) so a
+  // disabled capabilities query (e.g. standalone render without QueryClient/auth)
+  // never leaves Recent stuck pending forever.
+  const recentCapabilitiesPending =
+    scopeId === RECENT_NOTES_SCOPE &&
+    explicitCapabilities === undefined &&
+    live &&
+    capabilitiesQuery.data === undefined &&
+    !(sessionCapabilities && sessionCapabilities.length > 0) &&
+    capabilitiesQuery.isLoading;
 
   const preferencesQuery = useQuery<ServerPreferences | null>({
     queryKey: NOTES_QUERY_KEYS.preferences,
@@ -814,9 +1205,20 @@ export function useNotesLibrary({
       cacheStore ? (await listOfflineNoteSummaries(cacheStore)).map(noteItemFromOffline) : [],
   });
 
-  const request = useMemo<NotesListRequest>(() => ({ scopeId, tags, sort }), [scopeId, tags, sort]);
+  const request = useMemo<NotesListRequest>(
+    () => ({
+      scopeId,
+      tags: scopeId === RECENT_NOTES_SCOPE ? [] : tags,
+      sort: scopeId === RECENT_NOTES_SCOPE ? 'modified' : sort,
+      serverRecent: scopeId === RECENT_NOTES_SCOPE ? serverRecent : false,
+    }),
+    [scopeId, serverRecent, sort, tags],
+  );
   const listEnabled =
-    live && scopeId !== SCRATCHPAD_SCOPE && scopeId !== RECENTLY_DELETED_SCOPE;
+    live &&
+    scopeId !== SCRATCHPAD_SCOPE &&
+    scopeId !== RECENTLY_DELETED_SCOPE &&
+    !recentCapabilitiesPending;
   const liveListQuery = useInfiniteQuery({
     queryKey: NOTES_QUERY_KEYS.list(request),
     networkMode: 'always',
@@ -837,7 +1239,7 @@ export function useNotesLibrary({
   const offlineItems = offlineQuery.data;
   const liveFailedOffline =
     liveListQuery.isError && isLikelyNotesNetworkError(liveListQuery.error);
-  const useOfflineRows = !listEnabled || liveFailedOffline;
+  const useOfflineRows = !live || liveFailedOffline;
   const source: 'live' | 'offline' = live && !liveFailedOffline ? 'live' : 'offline';
 
   const notes = useMemo<NoteListItem[]>(() => {
@@ -845,7 +1247,15 @@ export function useNotesLibrary({
       return [];
     }
     if (useOfflineRows) {
-      return sortNoteItems(filterNoteItemsForScope(offlineItems ?? [], scopeId, tags), sort);
+      const filtered = filterNoteItemsForScope(
+        offlineItems ?? [],
+        scopeId,
+        scopeId === RECENT_NOTES_SCOPE ? [] : tags,
+      );
+      if (scopeId === RECENT_NOTES_SCOPE) {
+        return [...filtered].sort(compareNotesByRecent);
+      }
+      return sortNoteItems(filtered, sort);
     }
     const tagsById = new Map((offlineItems ?? []).map((item) => [item.id, item.tags] as const));
     // A note that moved across a page boundary between fetches shows once.
@@ -854,9 +1264,8 @@ export function useNotesLibrary({
       .flatMap((page) => page.items ?? [])
       .filter((note) => !seen.has(note.id) && Boolean(seen.add(note.id)))
       .map((note) => noteItemFromListed(note, tagsById));
-    // The server already sorts with pins first; keep them first across pages too.
-    return [...rows.filter((n) => n.pinned), ...rows.filter((n) => !n.pinned)];
-  }, [liveListQuery.data, offlineItems, scopeId, sort, tags, useOfflineRows]);
+    return orderNotesForScope(rows, scopeId, serverRecent);
+  }, [liveListQuery.data, offlineItems, scopeId, serverRecent, sort, tags, useOfflineRows]);
 
   const savedFolders = foldersQuery.data?.items ?? null;
   const foldersSnapshotLoading = foldersQuery.isLoading;
@@ -902,6 +1311,21 @@ export function useNotesLibrary({
   const refetchOffline = offlineQuery.refetch;
   const refetchTags = tagsQuery.refetch;
 
+  const handleFetchNextPage = useCallback(() => {
+    if (!useOfflineRows && hasNextPage && !isFetchingNextPage) {
+      void fetchNextPage();
+    }
+  }, [fetchNextPage, hasNextPage, isFetchingNextPage, useOfflineRows]);
+
+  const handleRefetch = useCallback(async () => {
+    await Promise.all([
+      refetchOffline(),
+      live ? refetchFolders() : Promise.resolve(),
+      listEnabled ? refetchList() : Promise.resolve(),
+      live ? refetchTags() : Promise.resolve(),
+    ]);
+  }, [listEnabled, live, refetchFolders, refetchList, refetchOffline, refetchTags]);
+
   return {
     folders,
     foldersById,
@@ -917,22 +1341,11 @@ export function useNotesLibrary({
     source,
     isLoading: useOfflineRows
       ? offlineQuery.isPending && cacheStore !== null
-      : liveListQuery.isPending,
+      : recentCapabilitiesPending || liveListQuery.isPending,
     error: listError,
     hasNextPage: !useOfflineRows && Boolean(hasNextPage),
-    fetchNextPage: () => {
-      if (!useOfflineRows && hasNextPage && !isFetchingNextPage) {
-        void fetchNextPage();
-      }
-    },
-    refetch: async () => {
-      await Promise.all([
-        refetchOffline(),
-        live ? refetchFolders() : Promise.resolve(),
-        listEnabled ? refetchList() : Promise.resolve(),
-        live ? refetchTags() : Promise.resolve(),
-      ]);
-    },
+    fetchNextPage: handleFetchNextPage,
+    refetch: handleRefetch,
   };
 }
 
