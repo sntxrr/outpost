@@ -2,7 +2,6 @@ package webpush
 
 import (
 	"bytes"
-	"context"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/ecdh"
@@ -416,73 +415,5 @@ func TestNotifyMailFollowUpValidationAndGuards(t *testing.T) {
 		if _, err := enabled.NotifyMailFollowUp(t.Context(), "wks_1", badID, "2026-12-20T09:00:00Z"); !errors.Is(err, ErrInvalidPayload) {
 			t.Fatalf("NotifyMailFollowUp(%q) err = %v, want ErrInvalidPayload", badID, err)
 		}
-	}
-}
-
-func TestPollCalendarRemindersGuards(t *testing.T) {
-	t.Parallel()
-
-	// Disabled service returns (0, nil) without touching store.
-	disabled := &Service{
-		cfgFn: func() *config.Config { return &config.Config{WebPushEnabled: false} },
-		jobs:  &jobs.Manager{},
-		calendarPrefsFn: func(_ context.Context, _ string) (CalendarReminderPreferences, error) {
-			t.Fatal("calendarPrefsFn should not be called when disabled")
-			return CalendarReminderPreferences{}, nil
-		},
-	}
-	if n, err := disabled.PollCalendarReminders(t.Context()); err != nil || n != 0 {
-		t.Fatalf("disabled PollCalendarReminders = (%d, %v), want (0, nil)", n, err)
-	}
-
-	// Nil calendarPrefsFn returns (0, nil) without touching store.
-	noPrefs := &Service{
-		cfgFn: func() *config.Config { return &config.Config{WebPushEnabled: true} },
-		jobs:  &jobs.Manager{},
-	}
-	if n, err := noPrefs.PollCalendarReminders(t.Context()); err != nil || n != 0 {
-		t.Fatalf("nil prefs PollCalendarReminders = (%d, %v), want (0, nil)", n, err)
-	}
-}
-
-func TestPollTaskRemindersGuards(t *testing.T) {
-	t.Parallel()
-
-	// Disabled service returns (0, nil) without touching store.
-	disabled := &Service{
-		cfgFn: func() *config.Config { return &config.Config{WebPushEnabled: false} },
-		jobs:  &jobs.Manager{},
-		tasksPrefsFn: func(_ context.Context, _ string) (TaskReminderPreferences, error) {
-			t.Fatal("tasksPrefsFn should not be called when disabled")
-			return TaskReminderPreferences{}, nil
-		},
-		taskReminderPushesEnabled: true,
-	}
-	if n, err := disabled.PollTaskReminders(t.Context()); err != nil || n != 0 {
-		t.Fatalf("disabled PollTaskReminders = (%d, %v), want (0, nil)", n, err)
-	}
-
-	// Nil tasksPrefsFn returns (0, nil) without touching store.
-	noPrefs := &Service{
-		cfgFn:                     func() *config.Config { return &config.Config{WebPushEnabled: true} },
-		jobs:                      &jobs.Manager{},
-		taskReminderPushesEnabled: true,
-	}
-	if n, err := noPrefs.PollTaskReminders(t.Context()); err != nil || n != 0 {
-		t.Fatalf("nil prefs PollTaskReminders = (%d, %v), want (0, nil)", n, err)
-	}
-
-	// Pre-migration schema without task_reminder_pushes returns (0, nil) safely.
-	noTable := &Service{
-		cfgFn: func() *config.Config { return &config.Config{WebPushEnabled: true} },
-		jobs:  &jobs.Manager{},
-		tasksPrefsFn: func(_ context.Context, _ string) (TaskReminderPreferences, error) {
-			t.Fatal("tasksPrefsFn should not be called when task_reminder_pushes table is absent")
-			return TaskReminderPreferences{}, nil
-		},
-		taskReminderPushesEnabled: false,
-	}
-	if n, err := noTable.PollTaskReminders(t.Context()); err != nil || n != 0 {
-		t.Fatalf("missing table PollTaskReminders = (%d, %v), want (0, nil)", n, err)
 	}
 }
