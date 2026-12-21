@@ -30,6 +30,8 @@ export function TextPreview({
   request,
   apiClient,
   isOffline,
+  isAvailableOffline,
+  itemActions,
   onClose,
   onOpenDetails,
   embedded = false,
@@ -146,6 +148,11 @@ export function TextPreview({
       onOpenDetails={onOpenDetails}
       onShare={share.share}
       shareBusy={share.busy}
+      shareProgress={share.progressState}
+      onCancelShare={share.cancel}
+      isOffline={isOffline}
+      isAvailableOffline={isAvailableOffline}
+      itemActions={itemActions}
       notice={share.notice ?? notice}
       embedded={embedded}
       testID="drive-text-preview"

@@ -16,7 +16,13 @@ import { ActivityIndicator, Pressable, StyleSheet, Switch, Text, TextInput, View
 
 import { useOptionalMobileRuntime } from '@/core';
 import type { CacheStore } from '@/storage';
-import { SwipeDismissSheet, SwipeDismissSheetFlatList, SwipeDismissSheetScrollView } from '@/surfaces';
+import {
+  ActionSheet,
+  SwipeDismissSheet,
+  SwipeDismissSheetFlatList,
+  SwipeDismissSheetScrollView,
+  type ActionSheetAction,
+} from '@/surfaces';
 import { chromeMetrics, useTheme } from '@/theme';
 
 import {
@@ -57,52 +63,30 @@ export interface DriveActionSheetProps {
   readonly testID: string;
 }
 
-/** A swipe-down sheet of actions (item `⋯` menu, bulk `⋯`, `+ New`). */
+/** A swipe-down sheet of actions (item `⋯` menu, `+ New`), backed by shared `ActionSheet`. */
 export function DriveActionSheet({ visible, title, subtitle, actions, onDismiss, testID }: DriveActionSheetProps) {
-  const { theme } = useTheme();
-  const { colors, spacing, typography } = theme;
+  const mapped: ActionSheetAction[] = actions.map((action) => ({
+    id: action.key,
+    label: action.label,
+    detail: action.hint ?? null,
+    renderIcon: ({ color }) => action.icon(color),
+    onPress: action.onPress,
+    disabled: action.disabled,
+    destructive: action.destructive,
+    tone: action.destructive ? 'danger' : 'default',
+    dismissOnPress: false,
+    testID: `${testID}-${action.key}`,
+  }));
   return (
-    <SwipeDismissSheet visible={visible} onDismiss={onDismiss} testID={testID} tabletMaxWidth={400}>
-      <SwipeDismissSheetScrollView contentContainerStyle={{ paddingBottom: spacing.md }}>
-        <View style={[styles.sheetHeader, { paddingHorizontal: spacing.lg }]}>
-          <Text numberOfLines={1} style={[typography.bodySemibold, { color: colors.textPrimary }]}>
-            {title}
-          </Text>
-          {subtitle ? (
-            <Text numberOfLines={1} style={[typography.caption, { color: colors.textMuted }]}>
-              {subtitle}
-            </Text>
-          ) : null}
-        </View>
-        {actions.map((action) => {
-          const tint = action.disabled ? colors.textMuted : action.destructive ? colors.statusErr : colors.textPrimary;
-          return (
-            <Pressable
-              key={action.key}
-              testID={`${testID}-${action.key}`}
-              disabled={action.disabled}
-              onPress={action.onPress}
-              accessibilityRole="button"
-              accessibilityLabel={action.label}
-              accessibilityState={{ disabled: Boolean(action.disabled) }}
-              style={({ pressed }) => [
-                styles.actionRow,
-                { paddingHorizontal: spacing.lg },
-                pressed && !action.disabled && { backgroundColor: colors.bgHover },
-              ]}
-            >
-              {action.icon(action.disabled ? colors.textMuted : action.destructive ? colors.statusErr : colors.textSecondary)}
-              <View style={styles.flex}>
-                <Text style={[typography.body, { color: tint }]}>{action.label}</Text>
-                {action.hint ? (
-                  <Text style={[typography.caption, { color: colors.textMuted }]}>{action.hint}</Text>
-                ) : null}
-              </View>
-            </Pressable>
-          );
-        })}
-      </SwipeDismissSheetScrollView>
-    </SwipeDismissSheet>
+    <ActionSheet
+      visible={visible}
+      title={title}
+      subtitle={subtitle ?? null}
+      actions={mapped}
+      onDismiss={onDismiss}
+      tabletMaxWidth={400}
+      testID={testID}
+    />
   );
 }
 

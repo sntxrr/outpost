@@ -41,11 +41,13 @@ import {
   TASKS_CALENDAR_COLOR,
   buildAgendaSections,
   buildMonthGridWeeks,
+  buildMonthWeekRows,
   calendarEventOverlapsRange,
   filterOccurrencesForRange,
   formatCalendarPeriodTitle,
   formatDualEventTime,
   formatDualHourRow,
+  layoutMonthSpanningLanes,
   projectScheduleItems,
   resolveCalendarViewForLayout,
   resolveDualTimeZoneContext,
@@ -557,6 +559,137 @@ describe('calendar-projection: Tasks calendar chips, Birthdays, Agenda & Month',
     expect(dec9Cell?.items).toHaveLength(4);
     expect(dec9Cell?.visibleItems).toHaveLength(2);
     expect(dec9Cell?.overflowCount).toBe(2);
+  });
+
+  it('computes week-row multi-day segments with stable cross-week lane order, reserved lanes, and accurate +N overflow', () => {
+    // December 2026 (Sunday start):
+    // Week 0: Nov 29..Dec 5
+    // Week 1: Dec 6..Dec 12
+    // Week 2: Dec 13..Dec 19
+    const items = projectScheduleItems({
+      events: [
+        // Spans Week 1 (Dec 6..Dec 12) into Week 2 (Dec 13..Dec 14) -> lane 0 in both weeks
+        makeEvent({ id: 'sprint', summary: 'Full Sprint', start: '2026-12-06', end: '2026-12-15' }),
+        // Short multi-day at start of Week 1 (Dec 6..Dec 7) -> lane 1
+        makeEvent({ id: 'kickoff', summary: 'Kickoff', start: '2026-12-06', end: '2026-12-08' }),
+        // Conference starts Dec 8 (Tue, col 2) and wraps into Week 2 (Dec 16) -> packs into lane 1 in Week 1, stays lane 1 in Week 2 below Full Sprint!
+        makeEvent({ id: 'conf', summary: 'Conference', start: '2026-12-08', end: '2026-12-17' }),
+        // Newly starting multi-day at start of Week 2 (Dec 13..Dec 15) -> must sit BELOW continuing Sprint & Conference!
+        makeEvent({ id: 'deploy', summary: 'Deploy Window', start: '2026-12-13', end: '2026-12-16' }),
+        // Single-day events on Dec 10 (Thu, col 4 in Week 1, where Sprint lane 0 + Conf lane 1 occupy 2 lanes)
+        makeEvent({ id: 'single1', summary: 'Standup', start: '2026-12-10T09:00:00Z', end: '2026-12-10T09:30:00Z' }),
+        makeEvent({ id: 'single2', summary: 'Design Crit', start: '2026-12-10T11:00:00Z', end: '2026-12-10T12:00:00Z' }),
+        // Single-day event on Dec 14 (Mon, col 1 in Week 2, where Sprint + Conf + Deploy occupy 3 lanes)
+        makeEvent({ id: 'single3', summary: 'Demo', start: '2026-12-14T15:00:00Z', end: '2026-12-14T16:00:00Z' }),
+      ],
+      calendars: [workCalendar],
+      birthdays: [],
+      tasks: [],
+      today: '2026-12-09',
+      displayTimeZone: 'UTC',
+      showBirthdays: true,
+      showTasks: true,
+    });
+
+    // Phone layout (maxSlots = 3)
+    const phoneWeeks = buildMonthWeekRows({
+      anchorDate: '2026-12-09',
+      weekStart: 'sunday',
+      today: '2026-12-09',
+      items,
+      maxSlots: 3,
+    });
+    expect(phoneWeeks.length).toBeGreaterThanOrEqual(4);
+
+    // Week 1 (Dec 6..Dec 12): Full Sprint (lane 0), Kickoff (lane 1, cols 0..1), Conference (lane 1, cols 2..6)
+    const week1 = phoneWeeks[1]!;
+    expect(week1.days[0]?.date).toBe('2026-12-06');
+    expect(
+      week1.visibleSegments.map((s) => ({
+        id: s.item.kind === 'event' ? s.item.event.id : s.item.key,
+        startCol: s.startCol,
+        endCol: s.endCol,
+        lane: s.lane,
+        continuesStart: s.continuesStart,
+        continuesEnd: s.continuesEnd,
+      })),
+    ).toEqual([
+      { id: 'sprint', startCol: 0, endCol: 6, lane: 0, continuesStart: false, continuesEnd: true },
+      { id: 'kickoff', startCol: 0, endCol: 1, lane: 1, continuesStart: false, continuesEnd: false },
+      { id: 'conf', startCol: 2, endCol: 6, lane: 1, continuesStart: false, continuesEnd: true },
+    ]);
+
+    // Dec 10 (col 4 in Week 1): reservedLanes = 2 (Sprint + Conf), plus 2 single-day items -> exceeds 3 slots!
+    // Must leave 1 slot for "+2 more": 0 visible single-day chips, overflowCount = 2.
+    const dec10 = week1.days[4]!;
+    expect(dec10.date).toBe('2026-12-10');
+    expect(dec10.reservedLanes).toBe(2);
+    expect(dec10.visibleSingleDayItems).toHaveLength(0);
+    expect(dec10.overflowCount).toBe(2);
+    expect(dec10.items).toHaveLength(4);
+
+    // Week 2 (Dec 13..Dec 19): Sprint (lane 0, continuesStart), Conf (lane 1, continuesStart),
+    // Deploy (lane 2, newly starting on Dec 13). On phone (maxSlots = 3), Dec 14 also has Demo (single-day),
+    // so lane 2 overlaps an overflowing day -> max visible spanning lanes drops to 2 so "+N more" fits!
+    const week2 = phoneWeeks[2]!;
+    expect(week2.days[0]?.date).toBe('2026-12-13');
+    expect(
+      week2.visibleSegments.map((s) => ({
+        id: s.item.kind === 'event' ? s.item.event.id : s.item.key,
+        startCol: s.startCol,
+        endCol: s.endCol,
+        lane: s.lane,
+        continuesStart: s.continuesStart,
+        continuesEnd: s.continuesEnd,
+      })),
+    ).toEqual([
+      { id: 'sprint', startCol: 0, endCol: 1, lane: 0, continuesStart: true, continuesEnd: false },
+      { id: 'conf', startCol: 0, endCol: 3, lane: 1, continuesStart: true, continuesEnd: false },
+    ]);
+    // Dec 13 (col 0): Sprint + Conf visible, Deploy hidden -> overflowCount = 1
+    expect(week2.days[0]?.overflowCount).toBe(1);
+    // Dec 14 (col 1): Sprint + Conf visible, Deploy + Demo hidden -> overflowCount = 2
+    expect(week2.days[1]?.overflowCount).toBe(2);
+    expect(week2.days[1]?.visibleSingleDayItems).toHaveLength(0);
+
+    // Tablet layout (maxSlots = 4): Week 2 fits Sprint (lane 0), Conf (lane 1), Deploy (lane 2), AND Demo on Dec 14!
+    const tabletWeeks = buildMonthWeekRows({
+      anchorDate: '2026-12-09',
+      weekStart: 'sunday',
+      today: '2026-12-09',
+      items,
+      maxSlots: 4,
+    });
+    const tabletWeek2 = tabletWeeks[2]!;
+    expect(
+      tabletWeek2.visibleSegments.map((s) => ({
+        id: s.item.kind === 'event' ? s.item.event.id : s.item.key,
+        lane: s.lane,
+      })),
+    ).toEqual([
+      { id: 'sprint', lane: 0 },
+      { id: 'conf', lane: 1 },
+      { id: 'deploy', lane: 2 },
+    ]);
+    expect(tabletWeek2.days[1]?.reservedLanes).toBe(3);
+    expect(tabletWeek2.days[1]?.visibleSingleDayItems).toHaveLength(1);
+    expect(tabletWeek2.days[1]?.overflowCount).toBe(0);
+
+    // Direct layoutMonthSpanningLanes honors preferredLanes when continuing across weeks
+    const directSegments = layoutMonthSpanningLanes(
+      items.filter((i) => i.firstDay !== i.lastDay),
+      ['2026-12-13', '2026-12-14', '2026-12-15', '2026-12-16', '2026-12-17', '2026-12-18', '2026-12-19'],
+      {
+        preferredLanes: new Map([
+          [items.find((i) => i.kind === 'event' && i.event.id === 'conf')!.key, 0],
+          [items.find((i) => i.kind === 'event' && i.event.id === 'sprint')!.key, 1],
+        ]),
+      },
+    );
+    expect(directSegments.slice(0, 2).map((s) => (s.item.kind === 'event' ? s.item.event.id : s.item.key))).toEqual([
+      'conf',
+      'sprint',
+    ]);
   });
 });
 

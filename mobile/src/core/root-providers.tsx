@@ -124,6 +124,7 @@ import {
   defineBackgroundMailSendTask,
   registerBackgroundMailSendTask,
   registerCalendarReplayRules,
+  registerDriveReplayRules,
   registerMailReplayRules,
   registerNoteReplayRules,
   registerTaskReplayRules,
@@ -2178,6 +2179,7 @@ export function RootProviders({
     let unregisterCalendarRules: (() => void) | null = null;
     let unregisterTaskRules: (() => void) | null = null;
     let unregisterNoteRules: (() => void) | null = null;
+    let unregisterDriveRules: (() => void) | null = null;
     let detachWaitingReminder: (() => void) | null = null;
     let detachPushForeground: (() => void) | null = null;
     let detachPushReachability: (() => void) | null = null;
@@ -2389,6 +2391,9 @@ export function RootProviders({
       });
       unregisterNoteRules = registerNoteReplayRules(queueRegistry, {
         stagingStore: notesStagingStore,
+        durableStore: storage.durable,
+      });
+      unregisterDriveRules = registerDriveReplayRules(queueRegistry, {
         durableStore: storage.durable,
       });
 
@@ -2779,6 +2784,8 @@ export function RootProviders({
         unregisterTaskRules = null;
         unregisterNoteRules?.();
         unregisterNoteRules = null;
+        unregisterDriveRules?.();
+        unregisterDriveRules = null;
         unregisterCalendarRules?.();
         unregisterCalendarRules = null;
         unregisterMailRules?.();

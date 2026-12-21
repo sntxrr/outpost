@@ -67,6 +67,50 @@ describe('Drive action rules', () => {
     expect(offline).toMatchObject({ canMove: false, canCopy: false, canTrash: false, canStar: false, disabledReason: 'Needs connection' });
   });
 
+  it('plans bidirectional offlineTarget, single-only Rename/Share file, and offline-queueable Trash', () => {
+    const fileA = item({ id: 'a', name: 'a.pdf' });
+    const fileB = item({ id: 'b', name: 'b.pdf' });
+    const dir = item({ id: 'd', name: 'Docs', kind: 'folder' });
+
+    expect(
+      planDriveBulkActions([fileA, fileB], {
+        isOffline: false,
+        markedOfflineIds: new Set(['a']),
+      }),
+    ).toMatchObject({
+      offlineTarget: true,
+      canRename: false,
+      canShareFile: false,
+    });
+
+    expect(
+      planDriveBulkActions([fileA, fileB], {
+        isOffline: false,
+        markedOfflineIds: new Set(['a', 'b']),
+      }),
+    ).toMatchObject({
+      offlineTarget: false,
+    });
+
+    expect(
+      planDriveBulkActions([fileA], {
+        isOffline: true,
+        markedOfflineIds: new Set(['a']),
+        canQueueOfflineTrash: true,
+      }),
+    ).toMatchObject({
+      offlineTarget: false,
+      canRename: false,
+      canShareFile: true,
+      canTrash: true,
+    });
+
+    expect(planDriveBulkActions([dir], { isOffline: false })).toMatchObject({
+      canRename: true,
+      canShareFile: false,
+    });
+  });
+
   it('rejects blank, reserved and slash names', () => {
     expect(validateDriveName('  ')).toBe('Enter a name.');
     expect(validateDriveName('..')).toBe('That name is reserved.');

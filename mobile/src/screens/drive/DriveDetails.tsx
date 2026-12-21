@@ -1,7 +1,7 @@
 import type { OutpostApiClient } from '@outpost/api-client';
-import { ArrowDownToLine, Link2, ListPlus, Pencil, X } from 'lucide-react-native';
+import { ArrowDownToLine, Link2, ListPlus, Pencil, Share2, X } from 'lucide-react-native';
 import React from 'react';
-import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { ActivityIndicator, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 
 import {
   flattenShareLinkPages,
@@ -37,6 +37,9 @@ export interface DriveDetailsContentProps {
   readonly isAvailableOffline: boolean;
   readonly onEditTags: (item: DriveItem) => void;
   readonly onShare: (item: DriveItem) => void;
+  /** Opens native OS share sheet (`expo-sharing`) for files. */
+  readonly onShareFile?: (item: DriveItem) => void;
+  readonly shareFileBusy?: boolean;
   readonly onAddToTasks: (item: DriveItem) => void;
   readonly onToggleAvailableOffline: (item: DriveItem) => void;
   readonly onTagPress?: (tag: string) => void;
@@ -122,6 +125,8 @@ export function DriveDetailsContent({
   isAvailableOffline,
   onEditTags,
   onShare,
+  onShareFile,
+  shareFileBusy = false,
   onAddToTasks,
   onToggleAvailableOffline,
   onTagPress,
@@ -172,34 +177,63 @@ export function DriveDetailsContent({
         <MetaRow label="Hidden" value={item.hidden ? 'Shown only with hidden files' : ''} />
       </View>
 
-      <Pressable
-        testID={`${testID}-offline`}
-        onPress={() => onToggleAvailableOffline(item)}
-        accessibilityRole="switch"
-        accessibilityState={{ checked: isAvailableOffline }}
-        accessibilityLabel="Available Offline"
-        style={({ pressed }) => [
-          styles.offlineRow,
-          {
-            borderRadius: radii.sm,
-            borderColor: isAvailableOffline ? colors.selectionBorder : colors.borderHairline,
-            backgroundColor: isAvailableOffline ? colors.selectionBg : pressed ? colors.bgHover : 'transparent',
-          },
-        ]}
-      >
-        <ArrowDownToLine size={16} color={isAvailableOffline ? colors.accentText : colors.textSecondary} />
-        <Text style={[typography.body, styles.flex, { color: colors.textPrimary }]}>Available Offline</Text>
-        <Text
-          style={[
-            typography.caption,
+      <View style={{ gap: spacing.xs }}>
+        <Pressable
+          testID={`${testID}-offline`}
+          onPress={() => onToggleAvailableOffline(item)}
+          accessibilityRole="switch"
+          accessibilityState={{ checked: isAvailableOffline }}
+          accessibilityLabel="Available Offline"
+          style={({ pressed }) => [
+            styles.offlineRow,
             {
-              color: isAvailableOffline ? colors.accentText : colors.textMuted,
+              borderRadius: radii.sm,
+              borderColor: isAvailableOffline ? colors.selectionBorder : colors.borderHairline,
+              backgroundColor: isAvailableOffline ? colors.selectionBg : pressed ? colors.bgHover : 'transparent',
             },
           ]}
         >
-          {isAvailableOffline ? 'On' : 'Off'}
-        </Text>
-      </Pressable>
+          <ArrowDownToLine size={16} color={isAvailableOffline ? colors.accentText : colors.textSecondary} />
+          <Text style={[typography.body, styles.flex, { color: colors.textPrimary }]}>Available Offline</Text>
+          <Text
+            style={[
+              typography.caption,
+              {
+                color: isAvailableOffline ? colors.accentText : colors.textMuted,
+              },
+            ]}
+          >
+            {isAvailableOffline ? 'On' : 'Off'}
+          </Text>
+        </Pressable>
+
+        {isFile && onShareFile ? (
+          <Pressable
+            testID={`${testID}-share-file`}
+            onPress={() => onShareFile(item)}
+            disabled={shareFileBusy}
+            accessibilityRole="button"
+            accessibilityLabel="Share file…"
+            accessibilityState={{ busy: shareFileBusy, disabled: shareFileBusy }}
+            style={({ pressed }) => [
+              styles.offlineRow,
+              {
+                borderRadius: radii.sm,
+                borderColor: colors.borderHairline,
+                backgroundColor: pressed && !shareFileBusy ? colors.bgHover : 'transparent',
+                opacity: shareFileBusy ? 0.6 : 1,
+              },
+            ]}
+          >
+            {shareFileBusy ? (
+              <ActivityIndicator size="small" color={colors.accentText} />
+            ) : (
+              <Share2 size={16} color={colors.textSecondary} />
+            )}
+            <Text style={[typography.body, styles.flex, { color: colors.textPrimary }]}>Share file…</Text>
+          </Pressable>
+        ) : null}
+      </View>
 
       <View testID={`${testID}-tags`}>
         <SectionHeading
