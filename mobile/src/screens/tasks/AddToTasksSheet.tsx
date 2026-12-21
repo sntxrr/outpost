@@ -16,7 +16,6 @@ import {
   Text,
   View,
 } from 'react-native';
-import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import {
   getDeviceTimeZone,
@@ -32,11 +31,11 @@ import {
   type RecentOpenedItemRecord,
 } from '@/storage';
 import {
-  shadowTokenToStyle,
   SingleLineSearchInput,
   SwipeDismissSheet,
   SwipeDismissSheetScrollView,
   confirmDiscardChanges,
+  showToast,
 } from '@/surfaces';
 import {
   chromeMetrics as designChromeMetrics,
@@ -86,8 +85,6 @@ export interface AddToTasksNotice {
   readonly tone?: 'default' | 'error';
   readonly undo?: () => void;
 }
-
-const TOAST_AUTO_DISMISS_MS = 6000;
 
 export interface AddToTaskCandidate {
   readonly id: string;
@@ -213,9 +210,8 @@ export const AddToTasksSheet = memo(function AddToTasksSheet({
   const coreRuntime = useOptionalCoreRuntime();
   const mobileRuntime = useOptionalMobileRuntime();
   const queryClient = useQueryClient();
-  const insets = useSafeAreaInsets();
   const { theme, effectiveSurface } = useTheme();
-  const { colors, radii, shadows, spacing, typography } = theme;
+  const { colors, radii, typography } = theme;
 
   const apiClient =
     explicitApiClient !== undefined ? explicitApiClient : (coreRuntime?.apiClient ?? null);
@@ -247,7 +243,10 @@ export const AddToTasksSheet = memo(function AddToTasksSheet({
   const [quickAddDirty, setQuickAddDirty] = useState(false);
   const [quickAddSubmitting, setQuickAddSubmitting] = useState(false);
   const latestQuickAddDraftRef = useRef<TasksQuickAddExpandDraft | null>(null);
-  const [localToast, setLocalToast] = useState<AddToTasksNotice | null>(null);
+  const liveRuntimeRef = useRef({ apiClient, queueEngine, stagingStore, isOffline });
+  useEffect(() => {
+    liveRuntimeRef.current = { apiClient, queueEngine, stagingStore, isOffline };
+  }, [apiClient, isOffline, queueEngine, stagingStore]);
 
   const handleQuickAddDraftChange = useCallback(
     (draft: TasksQuickAddExpandDraft, dirty: boolean) => {
@@ -256,21 +255,6 @@ export const AddToTasksSheet = memo(function AddToTasksSheet({
     },
     [],
   );
-
-  useEffect(() => {
-    if (!localToast) {
-      return;
-    }
-    const timer = setTimeout(() => {
-      setLocalToast(null);
-    }, TOAST_AUTO_DISMISS_MS);
-    if (typeof timer === 'object' && timer !== null && 'unref' in timer && typeof timer.unref === 'function') {
-      timer.unref();
-    }
-    return () => {
-      clearTimeout(timer);
-    };
-  }, [localToast]);
 
   useEffect(() => {
     if (visible) {
@@ -540,7 +524,19 @@ export const AddToTasksSheet = memo(function AddToTasksSheet({
       if (onNotice) {
         onNotice(notice);
       } else {
-        setLocalToast(notice);
+        showToast({
+          id: 'add-to-tasks-notice',
+          message: notice.message,
+          detail: notice.detail,
+          tone: notice.tone === 'error' ? 'error' : 'neutral',
+          action: notice.undo
+            ? {
+                label: 'Undo',
+                undo: true,
+                run: notice.undo,
+              }
+            : undefined,
+        });
       }
     },
     [onNotice],
@@ -598,11 +594,12 @@ export const AddToTasksSheet = memo(function AddToTasksSheet({
           undo: () => {
             void (async () => {
               try {
+                const live = liveRuntimeRef.current;
                 const undoResult = await executeUndoAddToTaskLink({
-                  apiClient,
-                  queueEngine,
-                  stagingStore,
-                  isOffline,
+                  apiClient: live.apiClient,
+                  queueEngine: live.queueEngine,
+                  stagingStore: live.stagingStore,
+                  isOffline: live.isOffline,
                   task: linkedTask,
                   link: addedLink,
                   timezone,
@@ -613,9 +610,7 @@ export const AddToTasksSheet = memo(function AddToTasksSheet({
                     message: undoResult.message || 'Could not undo link.',
                     tone: 'error',
                   });
-                  return;
                 }
-                setLocalToast(null);
               } catch (err) {
                 emitNotice({
                   message: err instanceof Error ? err.message : 'Could not undo link.',
@@ -1047,63 +1042,6 @@ export const AddToTasksSheet = memo(function AddToTasksSheet({
           </View>
         )}
       </SwipeDismissSheet>
-
-      {/* 4) Built-in "Linked to T-12" + Undo Toast when caller doesn't supply onNotice */}
-      {!onNotice && localToast ? (
-        <View
-          testID="add-to-tasks-toast"
-          accessibilityLiveRegion="polite"
-          style={[
-            styles.toastBar,
-            {
-              backgroundColor: colors.bgElevated,
-              borderColor: localToast.tone === 'error' ? colors.statusErr : colors.borderStrong,
-              borderRadius: effectiveSurface === 'flat' ? radii.none : radii.md,
-              left: Math.max(16, insets.left),
-              right: Math.max(16, insets.right),
-              bottom: Math.max(spacing.md, insets.bottom + 8),
-            },
-            shadowTokenToStyle(shadows.shadowOverlay),
-          ]}
-        >
-          <Text
-            testID="add-to-tasks-toast-message"
-            numberOfLines={1}
-            style={[
-              typography.secondary,
-              {
-                color: localToast.tone === 'error' ? colors.statusErr : colors.textPrimary,
-                flex: 1,
-              },
-            ]}
-          >
-            {localToast.message}
-          </Text>
-          {localToast.undo ? (
-            <Pressable
-              testID="add-to-tasks-toast-undo"
-              onPress={() => localToast.undo?.()}
-              hitSlop={6}
-              accessibilityRole="button"
-              accessibilityLabel="Undo"
-              style={styles.toastUndoBtn}
-            >
-              <Text style={[typography.caption, { color: colors.accentText, fontWeight: '600' }]}>
-                Undo
-              </Text>
-            </Pressable>
-          ) : null}
-          <Pressable
-            testID="add-to-tasks-toast-dismiss"
-            onPress={() => setLocalToast(null)}
-            hitSlop={6}
-            accessibilityRole="button"
-            accessibilityLabel="Dismiss"
-          >
-            <X size={14} color={colors.textMuted} strokeWidth={2} />
-          </Pressable>
-        </View>
-      ) : null}
     </>
   );
 });
@@ -1208,20 +1146,5 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     gap: 6,
     paddingVertical: 28,
-  },
-  toastBar: {
-    position: 'absolute',
-    left: 16,
-    right: 16,
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 10,
-    borderWidth: 1,
-    paddingHorizontal: 14,
-    paddingVertical: 10,
-  },
-  toastUndoBtn: {
-    paddingHorizontal: 6,
-    paddingVertical: 4,
   },
 });
