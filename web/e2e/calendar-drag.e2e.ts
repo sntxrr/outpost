@@ -456,3 +456,56 @@ test('guards recurring drags that the series cannot take', async ({ page, contex
   const starts = (await occurrences(context, origin, '2027-03-01', '2027-03-22')).map(({ start }) => start);
   expect(starts).toEqual(['2027-03-03T10:00:00', '2027-03-10T10:00:00', '2027-03-17T10:00:00']);
 });
+
+test('preserves Month .calendar-month-day drag targets even when a continuous multi-day bar spans the target day', async ({ page, context, origin }) => {
+  await post(context, origin, '/auth/setup', admin);
+  const calendar = await post<{ id: string }>(context, origin, '/calendars', { name: 'Personal' });
+  await post(context, origin, '/calendar/events', {
+    calendar_id: calendar.id,
+    summary: 'Company offsite',
+    start: '2027-03-16',
+    end: '2027-03-19',
+  });
+  const task = await post<{ id: string; ref: string }>(context, origin, '/tasks', {
+    title: 'Pack badge',
+    due_date: '2027-03-15',
+    due_time: '09:00',
+  });
+
+  await page.setViewportSize({ width: 1280, height: 850 });
+  await page.clock.setFixedTime(new Date('2027-03-15T08:00:00'));
+  await page.goto('/calendar?view=month&date=2027-03-15');
+
+  const sourceCell = page.locator('.calendar-month-day[data-calendar-day="2027-03-15"]');
+  const targetCell = page.locator('.calendar-month-day[data-calendar-day="2027-03-17"]');
+  const spanBar = page.locator('.calendar-month-spans').getByRole('button', { name: 'Company offsite' });
+  const taskChip = sourceCell.getByTestId(`calendar-task-${task.ref}`);
+
+  await expect(spanBar).toBeVisible();
+  await expect(taskChip).toBeVisible();
+
+  // Drop directly onto the multi-day spanning bar vertically over Wednesday Mar 17:
+  // drag resolution must look through the spanning overlay to .calendar-month-day[data-calendar-day="2027-03-17"].
+  const [chipBox, targetBox, spanBox] = await Promise.all([
+    taskChip.boundingBox(),
+    targetCell.boundingBox(),
+    spanBar.boundingBox(),
+  ]);
+  expect(chipBox).not.toBeNull();
+  expect(targetBox).not.toBeNull();
+  expect(spanBox).not.toBeNull();
+
+  await dragBy(
+    page,
+    { x: chipBox!.x + chipBox!.width * 0.65, y: chipBox!.y + chipBox!.height / 2 },
+    { x: targetBox!.x + targetBox!.width / 2, y: spanBox!.y + spanBox!.height / 2 },
+  );
+
+  await expect(targetCell.getByTestId(`calendar-task-${task.ref}`)).toBeVisible();
+  await expect.poll(async () => {
+    const res = await context.request.get(`${origin}/api/v1/tasks/${task.id}`);
+    await expect(res).toBeOK();
+    const body = (await res.json()) as { due_date: string; due_time?: string };
+    return `${body.due_date}|${body.due_time ?? ''}`;
+  }).toBe('2027-03-17|09:00');
+});

@@ -11,9 +11,11 @@ import { LinkedTasksList } from '../tasks/linked-tasks';
 import { openTaskDialog } from '../workbench/workbench-store';
 import { calendarColor } from './color';
 import {
-  addDays, compactTimeRange, eventCardTime, eventRange, eventDayLabel, eventTimeLabel, formatDate, formatMinutes, isScheduledEvent, isScheduledTask, layoutDayStrips, layoutTimedEvents, wallMinutes,
+  addDays, compactTimeRange, eventCardTime, eventRange, eventDayLabel, eventTimeLabel, formatDate, formatMinutes,
+  isScheduledEvent, isScheduledTask, wallMinutes,
   type CalendarEvent, type CalendarResource, type CalendarTask, type ScheduledEvent, type ScheduleItem, type TimeFormat,
 } from './dates';
+import { layoutDayStrips, layoutMonthWeeks, layoutTimedEvents, scheduleItemKey } from './span-layout';
 import { calendarEventContextActions, calendarSlotContextActions, getCalendarEventActionRules } from './event-actions';
 import { getCalendarEvent } from './event-mutation';
 import type { GridCreateTime, GridTimeChange } from './event-timing';
@@ -55,10 +57,7 @@ type ScheduleProps = {
 };
 
 export function occurrenceKey(item: ScheduleItem) {
-  if ('contactID' in item) return item.contactID + '/' + item.firstDay;
-  if (isScheduledTask(item)) return 'task/' + item.task.id;
-  const { event } = item;
-  return event.recurrence_id ? event.id + '/' + event.recurrence_id : event.id;
+  return scheduleItemKey(item);
 }
 
 export { calendarColor } from './color';
@@ -442,10 +441,6 @@ export function TimeGrid({ userID, birthdayAddToTasksExtra, days, events, today,
   );
 }
 
-function onDayItems(events: ScheduleItem[], day: string) {
-  return events.filter((item) => item.firstDay <= day && item.lastDay >= day);
-}
-
 function eventCount(count: number) {
   return count === 0 ? 'No events' : count === 1 ? '1 event' : count + ' events';
 }
@@ -469,6 +464,99 @@ function DayMarks({ items }: { items: ScheduleItem[] }) {
   );
 }
 
+function DayOverflowPopover({
+  day,
+  overflowCount,
+  allItems,
+  userID,
+  birthdayAddToTasksExtra,
+  format,
+  busy,
+  onDay,
+  onEvent,
+  onTask,
+  onToggleTask,
+  pendingTaskIDs,
+  selected,
+}: {
+  day: string;
+  overflowCount: number;
+  allItems: ScheduleItem[];
+  userID?: string;
+  birthdayAddToTasksExtra?: ScheduleProps['birthdayAddToTasksExtra'];
+  format: TimeFormat;
+  busy: boolean;
+  onDay: (date: string) => void;
+  onEvent: ScheduleProps['onEvent'];
+  onTask?: ScheduleProps['onTask'];
+  onToggleTask?: ScheduleProps['onToggleTask'];
+  pendingTaskIDs?: ScheduleProps['pendingTaskIDs'];
+  selected?: string;
+}) {
+  const [open, setOpen] = useState(false);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const fullDate = formatDate(day, { dateStyle: 'full' });
+  const heading = formatDate(day, { weekday: 'short', month: 'short', day: 'numeric' });
+  return (
+    <Popover
+      label={`More events on ${fullDate}`}
+      title={heading}
+      side="bottom"
+      open={open}
+      onOpenChange={setOpen}
+      className="calendar-month-overflow-popover"
+      testID={`calendar-month-overflow-${day}`}
+      trigger={
+        <button
+          ref={triggerRef}
+          type="button"
+          className="calendar-month-more-button"
+          data-testid={`calendar-month-more-${day}`}
+          aria-label={`Show ${overflowCount} more on ${fullDate}`}
+        >
+          +{overflowCount} more
+        </button>
+      }
+    >
+      <div className="calendar-month-overflow-list">
+        {allItems.map((item) => (
+          <EventButton
+            key={occurrenceKey(item)}
+            userID={userID}
+            birthdayAddToTasksExtra={birthdayAddToTasksExtra}
+            item={item}
+            format={format}
+            busy={busy}
+            onEvent={(event, options) => {
+              setOpen(false);
+              onEvent(event, { ...options, anchor: options?.anchor ?? triggerRef.current });
+            }}
+            onTask={onTask ? (task) => {
+              setOpen(false);
+              onTask(task);
+            } : undefined}
+            onToggleTask={onToggleTask}
+            pendingTaskIDs={pendingTaskIDs}
+            selected={selected}
+            showTime={!item.allDay}
+            showRepeats={false}
+          />
+        ))}
+      </div>
+      <button
+        type="button"
+        className="calendar-month-overflow-day-link"
+        onClick={() => {
+          setOpen(false);
+          onDay(day);
+        }}
+      >
+        Open day view
+      </button>
+    </Popover>
+  );
+}
+
 export function MonthGrid({ userID, birthdayAddToTasksExtra, days, events, today, format, busy, onEvent, onTask, onToggleTask, onSnoozeTask, pendingTaskIDs, selected, date, onDay, picked }: ScheduleProps & {
   date: string;
   onDay: (date: string) => void;
@@ -479,32 +567,118 @@ export function MonthGrid({ userID, birthdayAddToTasksExtra, days, events, today
     enabled: !busy && picked === undefined && !!onSnoozeTask,
     onSnoozeTask,
   });
+  const weeks = useMemo(() => layoutMonthWeeks(events, days), [events, days]);
+
   return (
     <div className="calendar-month-grid" {...monthDragHandlers}>
-      {days.slice(0, 7).map((day) => (
-        <div key={day} className="calendar-month-weekday">{formatDate(day, { weekday: 'short' })}</div>
-      ))}
-      {days.map((day) => (
-        <div className="calendar-month-day" key={day} role="group" aria-label={formatDate(day, { dateStyle: 'full' })}
-          data-calendar-day={day}
-          data-drop-target={dropDay === day || undefined}
-          data-outside={day.slice(0, 7) !== date.slice(0, 7) || undefined} data-picked={day === picked || undefined}
-          onClick={picked === undefined ? undefined : (event) => {
-            // On a phone a tap anywhere in the day picks it, as its date button does.
-            if (!(event.target instanceof Element && event.target.closest('button, input'))) onDay(day);
-          }}>
-          <button className="calendar-date-button" type="button" aria-label={formatDate(day, { dateStyle: 'full' })}
-            aria-current={day === today ? 'date' : undefined} aria-pressed={picked === undefined ? undefined : day === picked}
-            aria-description={picked === undefined ? undefined : eventCount(onDayItems(events, day).length)}
-            onClick={() => onDay(day)}>{Number(day.slice(-2))}</button>
-          {picked === undefined
-            ? onDayItems(events, day).map((item) => <EventButton key={occurrenceKey(item)}
-              {...{ userID, birthdayAddToTasksExtra, item, format, busy, onEvent, onTask, onToggleTask, pendingTaskIDs, selected }}
-              showTime={isScheduledTask(item)}
-              onDrag={isScheduledTask(item) && !item.done && onSnoozeTask && !pendingTaskIDs?.has(item.task.id) ? (event) => startMonthDrag(event, item) : undefined} />)
-            : <DayMarks items={onDayItems(events, day)} />}
-        </div>
-      ))}
+      <div className="calendar-month-weekdays" role="presentation">
+        {days.slice(0, 7).map((day) => (
+          <div key={day} className="calendar-month-weekday">{formatDate(day, { weekday: 'short' })}</div>
+        ))}
+      </div>
+      {weeks.map((week) => {
+        const weekKey = week.days[0]!;
+        return (
+          <div className="calendar-month-week" key={weekKey} data-week-start={weekKey}>
+            <div className="calendar-month-week-days">
+              {week.dayCells.map((cell) => {
+                const { day, reservedLanes, visibleSingleDay, overflowCount, allItems } = cell;
+                return (
+                  <div
+                    className="calendar-month-day"
+                    key={day}
+                    role="group"
+                    aria-label={formatDate(day, { dateStyle: 'full' })}
+                    data-calendar-day={day}
+                    data-drop-target={dropDay === day || undefined}
+                    data-outside={day.slice(0, 7) !== date.slice(0, 7) || undefined}
+                    data-picked={day === picked || undefined}
+                    onClick={picked === undefined ? undefined : (event) => {
+                      // On a phone a tap anywhere in the day picks it, as its date button does.
+                      if (!(event.target instanceof Element && event.target.closest('button, input'))) onDay(day);
+                    }}
+                  >
+                    <button
+                      className="calendar-date-button"
+                      type="button"
+                      aria-label={formatDate(day, { dateStyle: 'full' })}
+                      aria-current={day === today ? 'date' : undefined}
+                      aria-pressed={picked === undefined ? undefined : day === picked}
+                      aria-description={picked === undefined ? undefined : eventCount(allItems.length)}
+                      onClick={() => onDay(day)}
+                    >
+                      {Number(day.slice(-2))}
+                    </button>
+                    {picked === undefined ? (
+                      <>
+                        {reservedLanes > 0 && (
+                          <div
+                            className="calendar-month-span-spacer"
+                            aria-hidden="true"
+                            style={{ '--span-lanes': reservedLanes } as CSSProperties}
+                          />
+                        )}
+                        {visibleSingleDay.map((item) => (
+                          <EventButton
+                            key={occurrenceKey(item)}
+                            {...{ userID, birthdayAddToTasksExtra, item, format, busy, onEvent, onTask, onToggleTask, pendingTaskIDs, selected }}
+                            showTime={isScheduledTask(item)}
+                            showRepeats={false}
+                            onDrag={isScheduledTask(item) && !item.done && onSnoozeTask && !pendingTaskIDs?.has(item.task.id)
+                              ? (event) => startMonthDrag(event, item)
+                              : undefined}
+                          />
+                        ))}
+                        {overflowCount > 0 && (
+                          <DayOverflowPopover
+                            day={day}
+                            overflowCount={overflowCount}
+                            allItems={allItems}
+                            userID={userID}
+                            birthdayAddToTasksExtra={birthdayAddToTasksExtra}
+                            format={format}
+                            busy={busy}
+                            onDay={onDay}
+                            onEvent={onEvent}
+                            onTask={onTask}
+                            onToggleTask={onToggleTask}
+                            pendingTaskIDs={pendingTaskIDs}
+                            selected={selected}
+                          />
+                        )}
+                      </>
+                    ) : (
+                      <DayMarks items={allItems} />
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+            {picked === undefined && week.visibleSegments.length > 0 && (
+              <div className="calendar-month-spans">
+                {week.visibleSegments.map((seg) => (
+                  <div
+                    key={`${occurrenceKey(seg.item)}:${weekKey}`}
+                    className="calendar-month-span-slot"
+                    data-continues-start={seg.continuesStart || undefined}
+                    data-continues-end={seg.continuesEnd || undefined}
+                    style={{
+                      gridColumn: `${seg.start + 1} / ${seg.end + 2}`,
+                      gridRow: seg.row + 1,
+                    }}
+                  >
+                    <EventButton
+                      {...{ userID, birthdayAddToTasksExtra, item: seg.item, format, busy, onEvent, onTask, onToggleTask, pendingTaskIDs, selected }}
+                      showTime={false}
+                      showRepeats={false}
+                    />
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        );
+      })}
     </div>
   );
 }

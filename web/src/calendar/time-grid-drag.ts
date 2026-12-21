@@ -327,6 +327,19 @@ type MonthTaskDrag = {
   moved: boolean;
 };
 
+/**
+ * Resolves the Month day cell underneath a hit stack (from `document.elementsFromPoint`),
+ * looking through spanning overlay bars to find the `.calendar-month-day[data-calendar-day]` target.
+ */
+export function findMonthDropDay(container: Element, elements: readonly Element[]): string | undefined {
+  for (const target of elements) {
+    if (!container.contains(target)) continue;
+    const cell = target.closest<HTMLElement>('.calendar-month-day[data-calendar-day]');
+    if (cell?.dataset.calendarDay) return cell.dataset.calendarDay;
+  }
+  return undefined;
+}
+
 /** Pointer drag controller for snoozing Task chips between day cells in Month view. */
 export function useMonthTaskDrag({ enabled, onSnoozeTask }: {
   enabled: boolean;
@@ -370,11 +383,11 @@ export function useMonthTaskDrag({ enabled, onSnoozeTask }: {
     const drag = active.current;
     if (!drag || event.pointerId !== drag.pointer) return;
     drag.moved ||= Math.hypot(event.clientX - drag.x, event.clientY - drag.y) >= 4;
-    const target = document.elementFromPoint(event.clientX, event.clientY);
-    const cell = enabled && target && event.currentTarget.contains(target)
-      ? target.closest<HTMLElement>('.calendar-month-day[data-calendar-day]')
-      : null;
-    return { drag, day: cell?.dataset.calendarDay };
+    if (!enabled) return { drag, day: undefined };
+    const hitElements = typeof document.elementsFromPoint === 'function'
+      ? document.elementsFromPoint(event.clientX, event.clientY)
+      : [document.elementFromPoint(event.clientX, event.clientY)].filter((el): el is Element => el !== null);
+    return { drag, day: findMonthDropDay(event.currentTarget, hitElements) };
   }
 
   return {
