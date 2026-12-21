@@ -72,6 +72,39 @@ export interface BackupExclusionPluginOptions {
 
 export interface OutpostIdentityPluginOptions {
   readonly identity: ResolvedOutpostIdentity;
+  readonly env?: Readonly<Record<string, string | undefined>>;
+}
+
+export interface AndroidPushPluginOptions {
+  readonly variant?: AppVariant;
+  readonly applicationId?: string;
+  readonly googleServicesFile?: string | null;
+  readonly requireGoogleServices?: boolean;
+  readonly env?: Readonly<Record<string, string | undefined>>;
+}
+
+export interface IosNotificationServiceTargetConfig {
+  readonly targetName: string;
+  readonly bundleIdentifier: string;
+  readonly variant: AppVariant;
+  readonly appGroup: string;
+  readonly keychainAccessGroup: string;
+  readonly enableNotificationFiltering: boolean;
+  readonly entitlements: {
+    readonly 'com.apple.security.application-groups': readonly string[];
+    readonly 'keychain-access-groups': readonly string[];
+    readonly 'com.apple.developer.usernotifications.filtering'?: true;
+  };
+  readonly infoPlist: {
+    readonly CFBundleDisplayName: string;
+    readonly CFBundleIdentifier: string;
+    readonly CFBundleName: string;
+    readonly OutpostAppGroup: string;
+    readonly OutpostKeychainAccessGroup: string;
+    readonly OutpostOAuthClientId: string;
+    readonly OutpostIdentityVariant: AppVariant;
+    readonly OutpostNotificationFilteringEnabled: boolean;
+  };
 }
 
 export interface IosHelperTargetConfig {
@@ -105,6 +138,17 @@ export const ANDROID_DATA_EXTRACTION_RULES_RELATIVE_PATH: string;
 export const IOS_BACKUP_EXCLUSION_SWIFT_FILENAME: string;
 export const IOS_BACKUP_EXCLUSION_MARKER: string;
 export const IOS_HELPER_PODFILE_MARKER: string;
+export const IOS_NOTIFICATION_SERVICE_PODFILE_MARKER: string;
+export const IOS_NOTIFICATION_FILTERING_ENTITLEMENT: 'com.apple.developer.usernotifications.filtering';
+export const IOS_NOTIFICATION_FILTERING_SWIFT_FLAG: string;
+
+export const ANDROID_PUSH_SERVICE_NAME: string;
+export const ANDROID_FIREBASE_MESSAGING_ACTION: string;
+export const ANDROID_PUSH_SERVICE_PRIORITY: number;
+export const ANDROID_GOOGLE_SERVICES_CLASSPATH: string;
+export const ANDROID_GOOGLE_SERVICES_VERSION: string;
+export const ANDROID_GOOGLE_SERVICES_PLUGIN: string;
+export const ANDROID_GOOGLE_SERVICES_DEST_RELATIVE_PATH: string;
 
 export function defaultManifestPath(): string;
 export function resolveVariantName(rawVariant: string | undefined): AppVariant;
@@ -151,7 +195,52 @@ export function buildIosHelperTargetConfig(
 export function renderIosHelperTargetEntitlementsPlist(helper: IosHelperTargetConfig): string;
 export function renderIosHelperTargetInfoPlist(helper: IosHelperTargetConfig): string;
 export function renderIosHelperStubSwift(helper: IosHelperTargetConfig): string;
+export function buildIosNotificationServiceTargetConfig(
+  identity: ResolvedOutpostIdentity,
+  env?: Readonly<Record<string, string | undefined>>,
+): IosNotificationServiceTargetConfig | null;
+export function renderIosNotificationServiceEntitlementsPlist(
+  nse: IosNotificationServiceTargetConfig,
+): string;
+export function renderIosNotificationServiceInfoPlist(
+  nse: IosNotificationServiceTargetConfig,
+): string;
+export function renderIosNotificationServiceStubSwift(
+  nse: IosNotificationServiceTargetConfig,
+): string;
+export function applyIosNotificationServicePodfileTarget(
+  podfileContents: string,
+  nse: IosNotificationServiceTargetConfig,
+): string;
+export function addIosNotificationServiceTargetToXcodeProject(
+  project: unknown,
+  nse: IosNotificationServiceTargetConfig,
+  iosTeamId: string | null,
+  options?: {
+    readonly version?: string;
+    readonly buildNumber?: string;
+    readonly sourceFiles?: readonly string[];
+  },
+): void;
 export const withOutpostIdentity: ConfigPlugin<OutpostIdentityPluginOptions>;
+
+export function applyAndroidPushMessagingServiceManifest(
+  androidManifest: AndroidManifest,
+): AndroidManifest;
+export function resolveGoogleServicesFilePath(options: {
+  readonly projectRoot: string;
+  readonly variant?: AppVariant;
+  readonly googleServicesFile?: string | null;
+  readonly requireGoogleServices?: boolean;
+  readonly env?: Readonly<Record<string, string | undefined>>;
+}): string | null;
+export function validateGoogleServicesJson(
+  rawJson: string,
+  expectedApplicationId?: string,
+): Record<string, unknown>;
+export function applyGoogleServicesProjectGradle(contents: string): string;
+export function applyGoogleServicesAppGradle(contents: string): string;
+export const withAndroidPush: ConfigPlugin<AndroidPushPluginOptions | void>;
 
 export const PALETTE_IDS: readonly string[];
 export function writeOutpostAppIconSets(sourceDir: string, xcassetsDir: string): number;

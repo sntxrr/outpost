@@ -592,12 +592,12 @@ describe('Wave 2 Calendar Pending Changes replay rules (#1113)', () => {
     expect(requests).toHaveLength(0);
   });
 
-  it('gates single-event RSVP on calendar_response_idempotency with "Needs Outpost server 1.1.0 or later" and retries 412 after re-reading with new ETag and the SAME Idempotency-Key', async () => {
+  it('gates single-event RSVP on calendar_response_idempotency with "Needs Outpost server 1.0.4 or later" and retries 412 after re-reading with new ETag and the SAME Idempotency-Key', async () => {
     // 1. Capability absent: helper reports notice and enqueue throws when capabilities are checked.
     capabilities = [MOBILE_CAPABILITIES.MOBILE_OAUTH];
     expect(canQueueCalendarEventResponse(capabilities)).toBe(false);
     expect(getCalendarResponseCapabilityNotice(capabilities)).toBe(
-      'Needs Outpost server 1.1.0 or later',
+      'Needs Outpost server 1.0.4 or later',
     );
     await expect(
       enqueueCalendarEventResponse(engine, stagingStore, {
@@ -626,7 +626,7 @@ describe('Wave 2 Calendar Pending Changes replay rules (#1113)', () => {
     expect(gatedSnap.items[0]?.lastErrorCode).toBe(
       CALENDAR_QUEUE_ERROR_CODES.CAPABILITY_REQUIRED_RESPONSE_IDEMPOTENCY,
     );
-    expect(gatedSnap.items[0]?.lastError).toContain('Needs Outpost server 1.1.0 or later');
+    expect(gatedSnap.items[0]?.lastError).toContain('Needs Outpost server 1.0.4 or later');
 
     // 2. Enable capability; server returns 412 on stale ETag -> rule re-reads GET and retries
     // POST /response with the NEW ETag and the EXACT SAME Idempotency-Key!

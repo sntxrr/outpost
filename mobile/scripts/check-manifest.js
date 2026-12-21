@@ -21,23 +21,32 @@ const {
   ANDROID_BLOCKED_PERMISSIONS,
   ANDROID_DATA_EXTRACTION_RULES_RELATIVE_PATH,
   ANDROID_DATA_EXTRACTION_RULES_RESOURCE,
+  ANDROID_FIREBASE_MESSAGING_ACTION,
   ANDROID_NETWORK_SECURITY_CONFIG_RESOURCE,
   ANDROID_NETWORK_SECURITY_DEBUG_XML_RELATIVE_PATH,
   ANDROID_NETWORK_SECURITY_XML_RELATIVE_PATH,
+  ANDROID_PUSH_SERVICE_NAME,
+  ANDROID_PUSH_SERVICE_PRIORITY,
   ANDROID_REQUIRED_PERMISSIONS,
   APPLE_TEAM_ID_PATTERN,
   IOS_ALLOWED_BACKGROUND_MODES,
   IOS_BACKGROUND_MAIL_TASK_IDENTIFIER,
   IOS_MAPS_QUERY_SCHEMES,
   IOS_BACKUP_EXCLUSION_SWIFT_FILENAME,
+  IOS_NOTIFICATION_FILTERING_ENTITLEMENT,
   buildIosHelperTargetConfig,
+  buildIosNotificationServiceTargetConfig,
   loadIdentityManifest,
+  resolveGoogleServicesFilePath,
   resolveIdentity,
+  resolveVariantName,
+  validateGoogleServicesJson,
 } = require('../plugins');
 
 const EXPECTED_OAUTH_CLIENT_ID = 'outpost-mobile';
 const EXPECTED_OAUTH_SCOPES = ['workspace:read', 'workspace:write', 'offline_access'];
 const EXPECTED_OAUTH_REDIRECT_PATH = '/oauth/callback';
+const EXPECTED_PUSH_RELAY_URL = 'https://push.outpost.tumbleweedlabs.com';
 const EXPECTED_BACKUP_DOMAINS = ['root', 'file', 'database', 'sharedpref', 'external'];
 
 const REQUIRED_STAGE_B_PACKAGES = [
@@ -173,6 +182,12 @@ function validateManifestInvariants(manifest, options = {}) {
     );
   }
 
+  if (manifest.pushRelay?.url !== EXPECTED_PUSH_RELAY_URL) {
+    errors.push(
+      `pushRelay.url must be "${EXPECTED_PUSH_RELAY_URL}", got "${String(manifest.pushRelay?.url)}"`,
+    );
+  }
+
   const prod = manifest.variants?.production;
   const dev = manifest.variants?.development;
   if (!prod || !dev) {
@@ -247,6 +262,42 @@ function validateManifestInvariants(manifest, options = {}) {
     const targets = variant.ios.targets ?? {};
     if (!targets.app || !targets.app.enabled) {
       errors.push(`${variantName}.ios.targets.app must exist and be enabled`);
+    }
+
+    const expectedExtensions = {
+      notificationServiceExtension: {
+        suffix: 'notification-service',
+        enabled: true,
+      },
+      shareExtension: {
+        suffix: 'share',
+        enabled: false,
+      },
+      fileProviderExtension: {
+        suffix: 'file-provider',
+        enabled: false,
+      },
+    };
+    for (const [extKey, extRule] of Object.entries(expectedExtensions)) {
+      const ext = targets[extKey];
+      const expectedExtBundleId = `${expected.bundleId}.${extRule.suffix}`;
+      if (!ext) {
+        errors.push(`${variantName}.ios.targets.${extKey} must be defined`);
+        continue;
+      }
+      if (ext.bundleIdentifier !== expectedExtBundleId) {
+        errors.push(
+          `${variantName}.ios.targets.${extKey}.bundleIdentifier must be "${expectedExtBundleId}", got "${String(ext.bundleIdentifier)}"`,
+        );
+      }
+      if (ext.testOnly !== false) {
+        errors.push(`${variantName}.ios.targets.${extKey}.testOnly must be false`);
+      }
+      if (Boolean(ext.enabled) !== extRule.enabled) {
+        errors.push(
+          `${variantName}.ios.targets.${extKey}.enabled must be ${String(extRule.enabled)}, got ${String(ext.enabled)}`,
+        );
+      }
     }
 
     for (const [targetKey, target] of Object.entries(targets)) {
@@ -490,6 +541,26 @@ function validateAndroidManifestPermissions(androidManifest, variant) {
     );
   }
 
+  const pushService = services.find((svc) => svc?.$?.['android:name'] === ANDROID_PUSH_SERVICE_NAME);
+  if (!pushService) {
+    errors.push(`${variant} AndroidManifest must declare ${ANDROID_PUSH_SERVICE_NAME}`);
+  } else {
+    if (pushService?.$?.['android:exported'] !== 'false') {
+      errors.push(`${variant} AndroidManifest must declare ${ANDROID_PUSH_SERVICE_NAME} with android:exported="false"`);
+    }
+    const hasPriorityZeroMessagingFilter = (pushService['intent-filter'] ?? []).some(
+      (filter) =>
+        filter?.$?.['android:priority'] === String(ANDROID_PUSH_SERVICE_PRIORITY) &&
+        Array.isArray(filter.action) &&
+        filter.action.some((a) => a?.$?.['android:name'] === ANDROID_FIREBASE_MESSAGING_ACTION),
+    );
+    if (!hasPriorityZeroMessagingFilter) {
+      errors.push(
+        `${variant} AndroidManifest ${ANDROID_PUSH_SERVICE_NAME} must declare ${ANDROID_FIREBASE_MESSAGING_ACTION} intent-filter at android:priority="${ANDROID_PUSH_SERVICE_PRIORITY}"`,
+      );
+    }
+  }
+
   return errors;
 }
 
@@ -674,8 +745,10 @@ async function validateEvaluatedVariant(mobileRoot, manifest, variant) {
       if (!Array.isArray(keychainGroups) || !keychainGroups.includes(expected.ios.keychainAccessGroup)) {
         errors.push(`${variant} iOS entitlements keychain group mismatch: ${JSON.stringify(keychainGroups)}`);
       }
-      if (entitlements['aps-environment'] !== undefined) {
-        errors.push(`${variant} iOS entitlements must not set aps-environment in Wave 1 (local reminders only)`);
+      if (entitlements['aps-environment'] !== 'development' && entitlements['aps-environment'] !== 'production') {
+        errors.push(
+          `${variant} iOS entitlements must set aps-environment to "development" or "production", got "${String(entitlements['aps-environment'])}"`,
+        );
       }
     }
 
@@ -869,9 +942,58 @@ async function validateEvaluatedVariant(mobileRoot, manifest, variant) {
           }
         }
       }
+
+      const nse = buildIosNotificationServiceTargetConfig(expected, process.env);
+      if (!nse) {
+        errors.push(`${variant} build must configure the Notification Service Extension target`);
+      } else {
+        const nseDir = path.join(iosPlatformRoot, nse.targetName);
+        const nseEntPath = path.join(nseDir, `${nse.targetName}.entitlements`);
+        const nsePlistPath = path.join(nseDir, 'Info.plist');
+        const nseSwiftPath = path.join(nseDir, 'NotificationService.swift');
+
+        if (!fs.existsSync(nseEntPath) || !fs.existsSync(nsePlistPath) || !fs.existsSync(nseSwiftPath)) {
+          errors.push(
+            `${variant} ios.dangerous did not write ${nse.targetName} entitlements, Info.plist, and NotificationService.swift`,
+          );
+        } else {
+          const nseEntitlements = fs.readFileSync(nseEntPath, 'utf8');
+          if (!nseEntitlements.includes(`<string>${expected.ios.appGroup}</string>`)) {
+            errors.push(`${variant} iOS NSE target entitlements missing matching App Group`);
+          }
+          if (!nseEntitlements.includes(`<string>${expected.ios.keychainAccessGroup}</string>`)) {
+            errors.push(`${variant} iOS NSE target entitlements missing matching Keychain access group`);
+          }
+          const hasFiltering = nseEntitlements.includes(IOS_NOTIFICATION_FILTERING_ENTITLEMENT);
+          if (nse.enableNotificationFiltering && !hasFiltering) {
+            errors.push(
+              `${variant} iOS NSE target entitlements missing ${IOS_NOTIFICATION_FILTERING_ENTITLEMENT} when OUTPOST_ENABLE_IOS_NOTIFICATION_FILTERING=1`,
+            );
+          } else if (!nse.enableNotificationFiltering && hasFiltering) {
+            errors.push(
+              `${variant} iOS NSE target entitlements must not include ${IOS_NOTIFICATION_FILTERING_ENTITLEMENT} unless OUTPOST_ENABLE_IOS_NOTIFICATION_FILTERING=1`,
+            );
+          }
+
+          const nseInfoPlist = fs.readFileSync(nsePlistPath, 'utf8');
+          if (!nseInfoPlist.includes(`<string>${nse.bundleIdentifier}</string>`)) {
+            errors.push(`${variant} iOS NSE target Info.plist missing matching bundle identifier`);
+          }
+          if (!nseInfoPlist.includes('<string>XPC!</string>')) {
+            errors.push(`${variant} iOS NSE target Info.plist missing CFBundlePackageType XPC!`);
+          }
+          if (!nseInfoPlist.includes('<string>com.apple.usernotifications.service</string>')) {
+            errors.push(`${variant} iOS NSE target Info.plist missing com.apple.usernotifications.service extension point`);
+          }
+          if (!nseInfoPlist.includes('<string>$(PRODUCT_MODULE_NAME).NotificationService</string>')) {
+            errors.push(`${variant} iOS NSE target Info.plist missing NotificationService principal class`);
+          }
+        }
+      }
     }
 
     // Verify Podfile target registration for the development helper target (and absence in production)
+    // and for the Notification Service Extension target in both variants.
     const podfileResult = await runModIfPresent(
       exp.mods?.ios?.podfile,
       { path: 'Podfile', language: 'rb', contents: SAMPLE_PODFILE },
@@ -884,6 +1006,18 @@ async function validateEvaluatedVariant(mobileRoot, manifest, variant) {
       }
     } else if (podfileResult?.contents?.includes("target 'OutpostAuthRefreshHelper' do")) {
       errors.push('production ios.podfile mod must not include target OutpostAuthRefreshHelper');
+    }
+
+    const expectedNseTargetName = expected.ios.targets.notificationServiceExtension?.name;
+    if (
+      !podfileResult ||
+      !expectedNseTargetName ||
+      !podfileResult.contents.includes(`target '${expectedNseTargetName}' do`) ||
+      !podfileResult.contents.includes("pod 'OutpostAuthStore/Core'")
+    ) {
+      errors.push(
+        `${variant} ios.podfile mod must add target ${String(expectedNseTargetName)} linked against OutpostAuthStore/Core`,
+      );
     }
   } finally {
     fs.rmSync(tmpPlatformRoot, { recursive: true, force: true });
@@ -952,15 +1086,106 @@ function validateStandaloneDependencies(mobileRoot) {
   return errors;
 }
 
+function validateGoogleServicesConfig({
+  mobileRoot,
+  manifest,
+  requireGoogleServices = false,
+  env = process.env,
+}) {
+  const errors = [];
+  const rawVariant = typeof env.APP_VARIANT === 'string' ? env.APP_VARIANT.trim() : '';
+  const activeVariant = rawVariant.length > 0 ? resolveVariantName(rawVariant) : null;
+
+  if (activeVariant) {
+    try {
+      const resolved = resolveGoogleServicesFilePath({
+        projectRoot: mobileRoot,
+        variant: activeVariant,
+        requireGoogleServices,
+        env,
+      });
+      if (resolved) {
+        validateGoogleServicesJson(
+          fs.readFileSync(resolved, 'utf8'),
+          manifest.variants[activeVariant].android.applicationId,
+        );
+      }
+    } catch (error) {
+      errors.push(error instanceof Error ? error.message : String(error));
+    }
+    return errors;
+  }
+
+  // When APP_VARIANT is unset, validate per-variant files against their own package ID,
+  // and a shared file (e.g. root google-services.json or OUTPOST_GOOGLE_SERVICES_FILE)
+  // against at least one declared variant package ID so a single-variant CI file still passes.
+  const allAppIds = [
+    manifest.variants.production.android.applicationId,
+    manifest.variants.development.android.applicationId,
+  ];
+  const checkedPaths = new Map();
+  for (const variant of ['production', 'development']) {
+    try {
+      const resolved = resolveGoogleServicesFilePath({
+        projectRoot: mobileRoot,
+        variant,
+        requireGoogleServices,
+        env,
+      });
+      if (!resolved) {
+        continue;
+      }
+      const list = checkedPaths.get(resolved) ?? [];
+      list.push(variant);
+      checkedPaths.set(resolved, list);
+    } catch (error) {
+      errors.push(error instanceof Error ? error.message : String(error));
+      return errors;
+    }
+  }
+
+  for (const [filePath, variants] of checkedPaths.entries()) {
+    try {
+      const raw = fs.readFileSync(filePath, 'utf8');
+      if (variants.length === 1) {
+        validateGoogleServicesJson(raw, manifest.variants[variants[0]].android.applicationId);
+      } else {
+        const parsed = validateGoogleServicesJson(raw);
+        const matchesAny = parsed.client.some((entry) =>
+          allAppIds.includes(entry?.client_info?.android_client_info?.package_name),
+        );
+        if (!matchesAny) {
+          errors.push(
+            `google-services.json at "${filePath}" does not contain a Firebase Android client matching any Outpost variant (${allAppIds.join(', ')}).`,
+          );
+        }
+      }
+    } catch (error) {
+      errors.push(error instanceof Error ? error.message : String(error));
+    }
+  }
+
+  return errors;
+}
+
 async function runAllChecks({
   mobileRoot = path.resolve(__dirname, '..'),
   requireTeamId = process.env.OUTPOST_REQUIRE_TEAM_ID === '1',
+  requireGoogleServices = process.env.OUTPOST_REQUIRE_GOOGLE_SERVICES === '1',
 } = {}) {
   const manifestPath = path.join(mobileRoot, 'identity.manifest.json');
   const manifest = loadIdentityManifest(manifestPath);
 
+  const googleServicesErrors = validateGoogleServicesConfig({
+    mobileRoot,
+    manifest,
+    requireGoogleServices,
+    env: process.env,
+  });
+
   const errors = [
     ...validateManifestInvariants(manifest, { requireTeamId }),
+    ...googleServicesErrors,
     ...validateStandaloneDependencies(mobileRoot),
     ...validateNativeModuleAndroidManifests(mobileRoot),
     ...(await validateEvaluatedVariant(mobileRoot, manifest, 'production')),
@@ -999,6 +1224,7 @@ module.exports = {
   validateAndroidNetworkSecurityXml,
   validateBackupExclusionXml,
   validateEvaluatedVariant,
+  validateGoogleServicesConfig,
   validateIosBackupExclusionSwift,
   validateIosWave1InfoPlist,
   validateManifestInvariants,

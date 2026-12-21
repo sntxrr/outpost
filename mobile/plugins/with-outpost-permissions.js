@@ -9,10 +9,12 @@ const IOS_BACKGROUND_MAIL_TASK_IDENTIFIER = 'com.expo.modules.backgroundtask.pro
 /**
  * `processing` runs the background queued-mail flush and periodic refresh.
  * `audio` keeps Drive audio playing on the lock screen (expo-audio, Wave 3).
+ * `remote-notification` handles silent APNs push challenges and cross-device
+ * notification sweeps (Wave 4).
  * Background `tus` uploads and `Available Offline` downloads use background
  * URLSessions, which need no UIBackgroundModes entry.
  */
-const IOS_ALLOWED_BACKGROUND_MODES = ['processing', 'audio'];
+const IOS_ALLOWED_BACKGROUND_MODES = ['processing', 'audio', 'remote-notification'];
 
 const IOS_CAMERA_USAGE_DESCRIPTION =
   'Outpost uses the camera to scan Mobile Pairing QR codes and capture photos for emails and contacts.';
