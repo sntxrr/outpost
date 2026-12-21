@@ -1112,6 +1112,19 @@ function resolvePhotoUrl(rawUrl: string, instanceUrl?: string | null): string {
   return rawUrl;
 }
 
+const EMPTY_SENDER_PHOTO_MAP: ReadonlyMap<string, SenderPhoto> = new Map();
+
+/**
+ * Coerces a sender-photo lookup result into a safe `ReadonlyMap`.
+ * Protects against legacy pre-fix persisted cache snapshots where `JSON.stringify(new Map())`
+ * hydrated back as a plain `{}` object instead of a `Map`.
+ */
+export function normalizeSenderPhotoMap(
+  photos: ReadonlyMap<string, SenderPhoto> | null | undefined,
+): ReadonlyMap<string, SenderPhoto> {
+  return photos instanceof Map ? photos : EMPTY_SENDER_PHOTO_MAP;
+}
+
 /**
  * Resolves sender avatar strictly in priority order:
  * 1. Outpost Contact photo (`source === 'contact'`)
@@ -1128,10 +1141,11 @@ export function resolveRowAvatar({
   isDark,
 }: ResolveRowAvatarInput): ResolvedRowAvatar {
   const normEmail = normalizeSenderEmail(sender?.address);
+  const safePhotos = normalizeSenderPhotoMap(photos);
 
-  if (photos && photos.size > 0) {
+  if (safePhotos.size > 0) {
     if (normEmail) {
-      const contactMatch = photos.get(senderPhotoEmailKey(normEmail));
+      const contactMatch = safePhotos.get(senderPhotoEmailKey(normEmail));
       if (contactMatch?.source === 'contact' && contactMatch.photo_url) {
         return {
           kind: 'contact',
@@ -1141,12 +1155,12 @@ export function resolveRowAvatar({
       }
     }
 
-    const msgMatch = messageId ? photos.get(senderPhotoMessageKey(messageId)) : undefined;
+    const msgMatch = messageId ? safePhotos.get(senderPhotoMessageKey(messageId)) : undefined;
     const bimiCandidate =
       msgMatch?.source === 'bimi'
         ? msgMatch
         : normEmail
-          ? photos.get(senderPhotoEmailKey(normEmail))
+          ? safePhotos.get(senderPhotoEmailKey(normEmail))
           : undefined;
 
     if (bimiCandidate?.source === 'bimi' && bimiCandidate.photo_url && dmarcPassed) {

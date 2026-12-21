@@ -70,6 +70,18 @@ function buildSnapshotFromQuery(
   };
 }
 
+function expectsPersistedMap(queryKey: QueryKey): boolean {
+  if (!Array.isArray(queryKey) || queryKey.length < 2) {
+    return false;
+  }
+  const [domain, scope] = queryKey;
+  return (
+    (domain === 'mail' && scope === 'sender-photos') ||
+    (domain === 'unified-search' && scope === 'sender-photos') ||
+    (domain === 'calendar' && scope === 'attendee-photos')
+  );
+}
+
 /**
  * Hydrates a fresh TanStack `QueryClient` from persisted cache DB snapshots
  * so screens render immediately on startup before any network fetch completes.
@@ -85,6 +97,12 @@ export async function hydrateQueryClientFromCache(
   for (const snapshot of snapshots) {
     if (!Array.isArray(snapshot.queryKey) || snapshot.data === undefined) {
       skippedCount += 1;
+      continue;
+    }
+    // Self-heal legacy pre-fix snapshots where JSON.stringify(new Map()) persisted "{}".
+    if (expectsPersistedMap(snapshot.queryKey) && !(snapshot.data instanceof Map)) {
+      skippedCount += 1;
+      await cacheStore.deleteQuerySnapshot(snapshot.queryHash).catch(() => undefined);
       continue;
     }
     queryClient.setQueryData(snapshot.queryKey, snapshot.data, {

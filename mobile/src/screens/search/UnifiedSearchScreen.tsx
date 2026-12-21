@@ -90,6 +90,7 @@ import {
   EmailThreadView,
   formatEmailTimestamp,
   lookupSenderPhotosForTargets,
+  normalizeSenderPhotoMap,
   resolveRowAvatar,
   senderPhotoEmailKey,
   type SenderPhoto,
@@ -198,7 +199,6 @@ const EMPTY_CALENDAR_HITS: readonly UnifiedCalendarResultItem[] = [];
 const EMPTY_TASK_HITS: readonly UnifiedTaskResultItem[] = [];
 const EMPTY_RECENT_SEARCHES: readonly RecentSearchRecord[] = [];
 const EMPTY_RECENT_OPENED: readonly RecentOpenedItemRecord[] = [];
-const EMPTY_PHOTO_MAP: ReadonlyMap<string, SenderPhoto> = new Map();
 
 type SelectedSearchItem =
   | {
@@ -1205,7 +1205,10 @@ export function UnifiedSearchScreen({
     queryFn: ({ signal }) =>
       lookupSenderPhotosForTargets(apiClient!, senderPhotoTargets, signal),
   });
-  const senderPhotosMap = senderPhotosQuery.data ?? EMPTY_PHOTO_MAP;
+  const senderPhotosMap = useMemo(
+    () => normalizeSenderPhotoMap(senderPhotosQuery.data),
+    [senderPhotosQuery.data],
+  );
 
   const mailNextCursor = activeExtraMail
     ? activeExtraMail.cursor
