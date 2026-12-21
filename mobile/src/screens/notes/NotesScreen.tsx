@@ -195,9 +195,24 @@ function NotesScreenInner({
     readonly warning: TrashImpactWarning;
     readonly resolve: (confirmed: boolean) => void;
   } | null>(null);
+  const pendingTrashConfirmRef = useRef<{
+    readonly warning: TrashImpactWarning;
+    readonly resolve: (confirmed: boolean) => void;
+  } | null>(null);
   const [busy, setBusy] = useState(false);
   const [trashBusyId, setTrashBusyId] = useState<string | null>(null);
   const restoredRef = useRef(false);
+
+  useEffect(() => {
+    pendingTrashConfirmRef.current = pendingTrashConfirm;
+  }, [pendingTrashConfirm]);
+
+  useEffect(() => {
+    return () => {
+      pendingTrashConfirmRef.current?.resolve(false);
+      pendingTrashConfirmRef.current = null;
+    };
+  }, []);
 
   const bumpRowResetVersions = useCallback((ids: readonly string[]) => {
     if (ids.length === 0) return;
@@ -216,7 +231,10 @@ function NotesScreenInner({
         return confirmTrashWarningProp(warning);
       }
       return new Promise<boolean>((resolve) => {
-        setPendingTrashConfirm({ warning, resolve });
+        setPendingTrashConfirm((prev) => {
+          prev?.resolve(false);
+          return { warning, resolve };
+        });
       });
     },
     [confirmTrashWarningProp],

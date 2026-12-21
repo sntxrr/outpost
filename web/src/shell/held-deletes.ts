@@ -18,7 +18,12 @@
  *   (calling `onCommitted` or `onError` when `commitSync()` returned a promise)
  *   without re-sending the delete.
  */
-import { closeToast, showToast, type ToastOptions } from '../components/ui/toast';
+import {
+  closeToast,
+  showToast,
+  type ToastOptions,
+  type ToastTitleParts,
+} from '../components/ui/toast';
 
 export interface HeldDeleteToastHost {
   show: (options: ToastOptions) => string;
@@ -37,6 +42,8 @@ export interface HeldDeleteOptions {
   id?: string;
   /** Undo toast message. */
   message: string;
+  /** Optional structured single-line truncation parts for quoted item titles. */
+  titleParts?: ToastTitleParts;
   /** Optional secondary Undo toast detail line. */
   detail?: string;
   /**
@@ -214,6 +221,7 @@ export function createHeldDeleteCoordinator(deps?: {
       const toastID = toastHost.show({
         id: entry.id,
         message: entry.message,
+        ...(entry.titleParts ? { titleParts: entry.titleParts } : {}),
         ...(entry.detail ? { detail: entry.detail } : {}),
         action: {
           label: 'Undo',

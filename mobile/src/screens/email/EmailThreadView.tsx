@@ -23,7 +23,7 @@ import {
   Star,
   Trash2,
 } from 'lucide-react-native';
-import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
@@ -46,7 +46,6 @@ import {
   type OverlayTargetResolution,
 } from '@/navigation';
 import type { PendingChangesEngine } from '@/queue';
-import { CalendarCreateEventSheet } from '@/screens/calendar';
 import { AddToTasksSheet } from '@/screens/tasks/AddToTasksSheet';
 import { LinkedTasksSection } from '@/screens/tasks/LinkedTasksSection';
 import {
@@ -99,6 +98,17 @@ import {
 
 /** Tablet dwell delay before auto-marking an unread selection read when `mail_mark_read_delay === 'short_pause'`. */
 export const SHORT_PAUSE_READ_DELAY_MS = 1500;
+
+const LazyCalendarCreateEventSheet = React.lazy(async () => {
+  try {
+    const mod = await import('@/screens/calendar/CalendarCreateEventSheet');
+    return { default: mod.CalendarCreateEventSheet };
+  } catch {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const mod = require('@/screens/calendar/CalendarCreateEventSheet') as typeof import('@/screens/calendar/CalendarCreateEventSheet');
+    return { default: mod.CalendarCreateEventSheet };
+  }
+});
 
 function escapeHtml(text: string): string {
   return text
@@ -1901,37 +1911,41 @@ export function EmailThreadView({
       ) : null}
 
       {/* Unified multi-detent Calendar Quick-Create <-> Full Editor sheet (shared with Calendar) */}
-      <CalendarCreateEventSheet
-        visible={calendarQuickSeed !== null}
-        initialSummary={calendarQuickSeed?.summary}
-        initialAllDay={calendarQuickSeed?.allDay}
-        initialDate={calendarQuickSeed?.date}
-        initialEndDate={calendarQuickSeed?.endDate}
-        initialStartTime={calendarQuickSeed?.startTime}
-        initialEndTime={calendarQuickSeed?.endTime}
-        initialLocation={calendarQuickSeed?.location}
-        initialUrl={calendarQuickSeed?.url}
-        initialLinkedEmail={calendarQuickSeed?.linkedEmail ?? null}
-        defaultCalendarId={calendarDefaultId}
-        calendars={effectiveCalendars}
-        dateTimePrefs={dateTimePrefs}
-        deviceTimeZone={calendarQuickSeed?.timezone}
-        apiClient={apiClient}
-        cacheStore={cacheStore}
-        instanceUrl={instanceUrl}
-        queueEngine={queueEngine}
-        wave2StagingStore={mobileRuntime?.wave2StagingStore ?? null}
-        isOffline={isOffline}
-        ownEmails={ownCalendarEmails}
-        onSaved={({ queuedOffline }) => {
-          showToast({
-            message: queuedOffline
-              ? 'Event saved offline — will sync when connected.'
-              : 'Added to Calendar.',
-          });
-        }}
-        onClose={() => setCalendarQuickSeed(null)}
-      />
+      {calendarQuickSeed !== null ? (
+        <Suspense fallback={null}>
+          <LazyCalendarCreateEventSheet
+            visible
+            initialSummary={calendarQuickSeed.summary}
+            initialAllDay={calendarQuickSeed.allDay}
+            initialDate={calendarQuickSeed.date}
+            initialEndDate={calendarQuickSeed.endDate}
+            initialStartTime={calendarQuickSeed.startTime}
+            initialEndTime={calendarQuickSeed.endTime}
+            initialLocation={calendarQuickSeed.location}
+            initialUrl={calendarQuickSeed.url}
+            initialLinkedEmail={calendarQuickSeed.linkedEmail ?? null}
+            defaultCalendarId={calendarDefaultId}
+            calendars={effectiveCalendars}
+            dateTimePrefs={dateTimePrefs}
+            deviceTimeZone={calendarQuickSeed.timezone}
+            apiClient={apiClient}
+            cacheStore={cacheStore}
+            instanceUrl={instanceUrl}
+            queueEngine={queueEngine}
+            wave2StagingStore={mobileRuntime?.wave2StagingStore ?? null}
+            isOffline={isOffline}
+            ownEmails={ownCalendarEmails}
+            onSaved={({ queuedOffline }) => {
+              showToast({
+                message: queuedOffline
+                  ? 'Event saved offline — will sync when connected.'
+                  : 'Added to Calendar.',
+              });
+            }}
+            onClose={() => setCalendarQuickSeed(null)}
+          />
+        </Suspense>
+      ) : null}
     </View>
   );
 }

@@ -526,7 +526,7 @@ export interface TaskDetailPaneProps {
   readonly presentation?: 'panel' | 'sheet' | 'overlay';
   /** True when hosted directly inside a `SwipeDismissSheet` (which owns safe-area padding & dismissal). */
   readonly embeddedInSheet?: boolean;
-  /** True when hosted inside a native-modal `SwipeDismissSheet` so the in-tree Markdown editor gets its own `KeyboardProvider`. */
+  /** True when hosted inside a native-modal `SwipeDismissSheet` so the in-tree Markdown editor wraps in `BottomChromeInsetProvider` (never nest a second `KeyboardProvider` inside a native modal on Android). */
   readonly embeddedInModalSheet?: boolean;
   readonly apiClient?: OutpostApiClient | null;
   readonly cacheStore?: CacheStore | null;

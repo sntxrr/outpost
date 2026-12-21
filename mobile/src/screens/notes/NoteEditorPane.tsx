@@ -59,11 +59,10 @@ import {
 import type { NoteOutlineHeading } from './note-info';
 import { createNoteShareActions, noteShareFileName, type NoteShareActions } from './note-share';
 import { duplicateNote } from './notes-mutations';
+import { applyInlineNoteTags, extractNoteTagsFromMarkdown } from './note-tags';
 import {
   NEEDS_CONNECTION_LABEL,
-  applyInlineNoteTags,
   buildNotesFolderTree,
-  extractNoteTagsFromMarkdown,
   type NoteFolder,
   type NoteListItem,
   type NotesFolderTreeNode,

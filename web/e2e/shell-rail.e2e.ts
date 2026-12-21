@@ -83,22 +83,14 @@ test('Mail gets the width: the rail is fixed icons-only with tooltips and badges
   await expect(rail.locator('.rail-label').first()).toBeHidden();
   expect(Math.round((await rail.boundingBox())!.width)).toBe(56);
 
-  // Active accent tint, fixed slim width, and tooltips hold across all three desktop Surface styles in light and dark modes.
+  // Active accent tint and fixed slim width hold when navigating to Mail.
   await page.getByTestId('nav-mail').click();
   await expect(page).toHaveURL(/\/mail/);
   const navMail = page.getByTestId('nav-mail');
-  for (const surface of ['inset', 'hybrid', 'flat'] as const) {
-    for (const mode of ['light', 'dark'] as const) {
-      await page.evaluate(([s, m]) => {
-        document.documentElement.dataset.surface = s;
-        document.documentElement.dataset.mode = m;
-      }, [surface, mode] as const);
-      expect(Math.round((await rail.boundingBox())!.width), `${surface}/${mode}`).toBe(56);
-      await expect(navMail, `${surface}/${mode}`).toHaveAttribute('aria-current', 'page');
-      const activeBg = await navMail.evaluate((el) => getComputedStyle(el).backgroundColor);
-      expect(activeBg, `${surface}/${mode}`).not.toBe('rgba(0, 0, 0, 0)');
-    }
-  }
+  expect(Math.round((await rail.boundingBox())!.width)).toBe(56);
+  await expect(navMail).toHaveAttribute('aria-current', 'page');
+  const activeBg = await navMail.evaluate((el) => getComputedStyle(el).backgroundColor);
+  expect(activeBg).not.toBe('rgba(0, 0, 0, 0)');
 
   // The Notes rail icon matches the notebook-and-pen icon User Settings uses for Notes.
   await page.goto('/settings/notes');

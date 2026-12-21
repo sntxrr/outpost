@@ -7,7 +7,7 @@ import { QueryClient, QueryClientProvider, onlineManager } from '@tanstack/react
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react-native';
 import * as GestureHandler from 'react-native-gesture-handler';
 import React from 'react';
-import { Alert, Dimensions, StyleSheet, Text } from 'react-native';
+import { Alert, Dimensions, Platform, StyleSheet, Text } from 'react-native';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 
 import {
@@ -34,7 +34,11 @@ import { ToastHost, resetToastStore } from '@/surfaces';
 import { ThemeProvider, type SurfaceStyle } from '@/theme';
 
 import { DriveJobsBanner } from './DriveJobsBanner';
-import { DriveScreen, type DriveScreenProps } from './DriveScreen';
+import {
+  DRIVE_IOS_MODAL_DISMISS_HANDOFF_MS,
+  DriveScreen,
+  type DriveScreenProps,
+} from './DriveScreen';
 import { registerDriveExtensions, resetDriveExtensions } from './drive-extensions';
 import { formatDriveDate } from './drive-logic';
 import { createDriveAvailableOfflineController } from './drive-offline';
@@ -1264,6 +1268,83 @@ describe('DriveScreen (live Drive browser)', () => {
       await view.unmount();
     } finally {
       alertSpy.mockRestore();
+    }
+  });
+
+  it('defers follow-up Rename/Details sheets after dismissing PreviewFrame on iOS and cleans up timer on unmount', async () => {
+    const originalOs = Platform.OS;
+    Object.defineProperty(Platform, 'OS', { value: 'ios', configurable: true });
+    const server = createFakeDriveServer();
+    let capturedItem: Parameters<Parameters<typeof registerDrivePreviewRenderer>[0]>[0]['request']['item'] | undefined;
+    let capturedItemActions: Parameters<Parameters<typeof registerDrivePreviewRenderer>[0]>[0]['itemActions'];
+    let capturedOpenDetails: Parameters<Parameters<typeof registerDrivePreviewRenderer>[0]>[0]['onOpenDetails'];
+
+    registerDrivePreviewRenderer(({ request, itemActions, onOpenDetails }) => {
+      capturedItem = request.item;
+      capturedItemActions = itemActions;
+      capturedOpenDetails = onOpenDetails;
+      return (
+        <Text testID="ios-handoff-preview">
+          {request.item.name}
+        </Text>
+      );
+    });
+
+    try {
+      const { view } = await renderDrive({ apiClient: server.apiClient });
+      await screen.findByText('Report.pdf');
+
+      jest.useFakeTimers();
+
+      // Open preview and trigger Rename from PreviewFrame.
+      await fireEvent.press(screen.getByTestId('drive-row-itm_report-press'));
+      expect(screen.getByTestId('ios-handoff-preview')).toBeTruthy();
+
+      await act(async () => {
+        capturedItemActions?.onRename?.(capturedItem!);
+      });
+
+      // Preview dismisses immediately, but the sibling Rename Modal sheet waits for the iOS modal handoff delay.
+      expect(screen.queryByTestId('ios-handoff-preview')).toBeNull();
+      expect(screen.queryByTestId('drive-name-sheet-input')).toBeNull();
+
+      await act(async () => {
+        jest.advanceTimersByTime(DRIVE_IOS_MODAL_DISMISS_HANDOFF_MS - 1);
+      });
+      expect(screen.queryByTestId('drive-name-sheet-input')).toBeNull();
+
+      await act(async () => {
+        jest.advanceTimersByTime(1);
+      });
+      expect(screen.getByTestId('drive-name-sheet-input')).toBeTruthy();
+
+      // Dismiss Rename sheet, reopen preview, trigger Details, then unmount before handoff fires:
+      // timer must be cleared cleanly with zero post-unmount state updates.
+      await fireEvent.press(screen.getByTestId('drive-name-sheet-backdrop'));
+      expect(screen.queryByTestId('drive-name-sheet-input')).toBeNull();
+
+      await fireEvent.press(screen.getByTestId('drive-row-itm_report-press'));
+      expect(screen.getByTestId('ios-handoff-preview')).toBeTruthy();
+
+      const errorSpy = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+      try {
+        await act(async () => {
+          capturedOpenDetails?.(capturedItem!);
+        });
+        expect(screen.queryByTestId('drive-details-sheet')).toBeNull();
+
+        await view.unmount();
+
+        await act(async () => {
+          jest.advanceTimersByTime(DRIVE_IOS_MODAL_DISMISS_HANDOFF_MS + 100);
+        });
+        expect(errorSpy).not.toHaveBeenCalled();
+      } finally {
+        errorSpy.mockRestore();
+      }
+    } finally {
+      jest.useRealTimers();
+      Object.defineProperty(Platform, 'OS', { value: originalOs, configurable: true });
     }
   });
 });

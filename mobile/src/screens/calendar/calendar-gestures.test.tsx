@@ -1702,6 +1702,68 @@ describe('Slice 3: Guest-email confirmation, offline attendee hold (#1113), and 
     });
   });
 
+  it('prompts to notify guests when offline-dragging an uncached 1-on-1 Received Invitation on a synced Calendar (has_guests=false, participation="needs_action")', async () => {
+    queueHarness = await createRealDurableQueueHarness();
+    const uncachedInviteEvt: CalendarEventResource = {
+      id: 'evt_synced_invite_offline',
+      calendar_id: SYNCED_CAL.id,
+      summary: '1-on-1 Sync Invite',
+      start: '2026-12-09T09:00:00',
+      end: '2026-12-09T10:00:00',
+      editable_start: true,
+      recurring: false,
+      etag: '"invite-off-1"',
+      has_guests: false,
+      participation: 'needs_action',
+    };
+    const api = createMockCalendarApi({
+      calendars: [WORK_CAL, SYNCED_CAL],
+      events: [uncachedInviteEvt],
+      eventDocs: {},
+    });
+
+    const offlineQueryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: 60_000 } },
+    });
+    activeQueryClients.push(offlineQueryClient);
+    offlineQueryClient.setQueryData(CALENDAR_QUERY_KEYS.calendars, [WORK_CAL, SYNCED_CAL]);
+    offlineQueryClient.setQueryData(
+      CALENDAR_QUERY_KEYS.occurrences('2026-12-09', '2026-12-10', 'UTC'),
+      { items: [uncachedInviteEvt], incomplete: false },
+    );
+
+    await renderCalendarScreen(
+      <CalendarScreen
+        apiClient={api.client}
+        queueEngine={queueHarness.engine}
+        wave2StagingStore={queueHarness.stagingStore}
+        isOffline
+        initialView="day"
+        initialDate="2026-12-09"
+        now={new Date('2026-12-09T08:00:00Z')}
+        deviceTimeZone="UTC"
+      />,
+      { queryClient: offlineQueryClient },
+    );
+
+    await screen.findByTestId('calendar-grid-event-evt_synced_invite_offline');
+    await firePan2D('calendar-grid-event-drag-evt_synced_invite_offline', {
+      updates: [{ translationY: 60 }],
+      end: { translationY: 60 },
+    });
+
+    // Uncached 1-on-1 Received Invitation prompts to notify guests just like the cached-doc path.
+    expect(await screen.findByTestId('calendar-gesture-guest-confirm-modal')).toBeTruthy();
+    await fireEvent.press(screen.getByTestId('calendar-gesture-guest-confirm-send'));
+
+    await waitFor(async () => {
+      const pending = await queueHarness!.durable.listPendingChanges();
+      expect(pending).toHaveLength(1);
+    });
+    const [queued] = await queueHarness.durable.listPendingChanges();
+    expect((queued?.payload as Record<string, unknown>).hasExternalAttendees).toBe(true);
+  });
+
   it('shows "This event / All events" prompt online for repeating events (shifting master date on All events, locking fixed-weekday cross-day moves) and refuses offline recurring drags', async () => {
     const recurringEvt: CalendarEventResource = {
       id: 'evt_rec',
@@ -1844,6 +1906,7 @@ describe('Slice 3: Guest-email confirmation, offline attendee hold (#1113), and 
     await fireEvent.press(screen.getByTestId('calendar-recurring-scope-cancel'));
     await cleanup();
     fixedDaysRender.queryClient.clear();
+    resetToastStore();
     clearMockGestures();
 
     // 2) Offline: refuses recurring drag with calm notice and enqueues ZERO pending changes
@@ -1866,7 +1929,7 @@ describe('Slice 3: Guest-email confirmation, offline attendee hold (#1113), and 
       end: { translationY: 60 },
     });
 
-    const notice = await screen.findByTestId('calendar-inline-notice');
+    const notice = await screen.findByTestId('toast-item');
     expect(notice).toHaveTextContent('Connect to move or resize repeating events.');
     expect(screen.queryByTestId('calendar-recurring-scope-modal')).toBeNull();
     expect(await queueHarness.durable.listPendingChanges()).toHaveLength(0);

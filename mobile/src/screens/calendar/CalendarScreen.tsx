@@ -209,9 +209,11 @@ import {
   useCalendarTasksQuery,
   useCalendarTrashQuery,
   useCalendarViewPreference,
+  useLiveCalendarConnection,
   type CalendarEditEventBody,
   type CalendarEventDocument,
   type CalendarEventEditScope,
+  type CalendarFollowingTasksDeleteAction,
   type CalendarSendingIdentity,
   type CalendarViewPreferencesStore,
 } from './calendar-queries';
@@ -1372,7 +1374,7 @@ function CalendarScreenInner({
   }
 
   const [pendingTaskIds, setPendingTaskIds] = useState<ReadonlySet<string>>(() => new Set());
-  const [inlineNotice, setInlineNotice] = useState<string | null>(null);
+  const getLiveConnection = useLiveCalendarConnection(apiClient, isOffline);
 
   const handleToggleTaskInternal = useMemo(() => {
     if (onToggleTask) {
@@ -1434,7 +1436,7 @@ function CalendarScreenInner({
 
       if (isOffline) {
         if (!queueEngine || !wave2StagingStore) {
-          setInlineNotice('Pending Changes unavailable.');
+          showToast({ message: 'Pending Changes unavailable.', tone: 'error' });
           finish();
           return;
         }
@@ -1461,15 +1463,15 @@ function CalendarScreenInner({
 
         void op
           .then(() => {
-            setInlineNotice(
-              nextDone
+            showToast({
+              message: nextDone
                 ? 'Task completion queued in Pending Changes.'
                 : 'Task reopen queued in Pending Changes.',
-            );
+            });
           })
           .catch(() => {
             clearOptimisticCompletionIfCurrent();
-            setInlineNotice('Could not queue task update right now.');
+            showToast({ message: 'Could not queue task update right now.', tone: 'error' });
           })
           .finally(finish);
         return;
@@ -1490,13 +1492,15 @@ function CalendarScreenInner({
         timezone: dualTimeZone.deviceZone,
       })
         .then(async () => {
-          setInlineNotice(null);
           await queryClient.invalidateQueries({ queryKey: CALENDAR_QUERY_KEYS.tasksRoot });
           clearOptimisticCompletionIfCurrent();
         })
         .catch(() => {
           clearOptimisticCompletionIfCurrent();
-          setInlineNotice('Could not update task right now. Please try again.');
+          showToast({
+            message: 'Could not update task right now. Please try again.',
+            tone: 'error',
+          });
         })
         .finally(finish);
     };
@@ -1531,7 +1535,6 @@ function CalendarScreenInner({
       (showTasks && tasksQuery.isError));
 
   const handleRetryFailedQueries = useCallback(() => {
-    setInlineNotice(null);
     if (calendarsQuery.isError) void calendarsQuery.refetch();
     if (occurrencesQuery.isError) void occurrencesQuery.refetch();
     if (showBirthdays && birthdaysQuery.isError) void birthdaysQuery.refetch();
@@ -1629,11 +1632,10 @@ function CalendarScreenInner({
     ) => {
       gestureBusyRef.current = true;
       setGestureBusy(true);
-      setInlineNotice(null);
       try {
         if (isOffline) {
           if (!queueEngine || !wave2StagingStore) {
-            setInlineNotice('Pending Changes unavailable.');
+            showToast({ message: 'Pending Changes unavailable.', tone: 'error' });
             return;
           }
           const queuedRecord = await enqueueCalendarEventPatch(queueEngine, wave2StagingStore, {
@@ -1677,14 +1679,18 @@ function CalendarScreenInner({
                   displayLabel: `Undo ${plan.summaryLabel}`,
                 });
               },
-              onError: (err) => setInlineNotice(getErrorMessage(err, 'Could not undo last change.')),
+              onError: (err) =>
+                showToast({
+                  message: getErrorMessage(err, 'Could not undo last change.'),
+                  tone: 'error',
+                }),
             },
           });
           return;
         }
 
         if (!apiClient) {
-          setInlineNotice('Calendar service unavailable.');
+          showToast({ message: 'Calendar service unavailable.', tone: 'error' });
           return;
         }
         const effectiveScope = plan.item.recurring ? plan.scope : undefined;
@@ -1740,11 +1746,15 @@ function CalendarScreenInner({
               );
               await queryClient.invalidateQueries({ queryKey: CALENDAR_QUERY_KEYS.root });
             },
-            onError: (err) => setInlineNotice(getErrorMessage(err, 'Could not undo last change.')),
+            onError: (err) =>
+              showToast({
+                message: getErrorMessage(err, 'Could not undo last change.'),
+                tone: 'error',
+              }),
           },
         });
       } catch (err) {
-        setInlineNotice(getErrorMessage(err, 'Could not update event.'));
+        showToast({ message: getErrorMessage(err, 'Could not update event.'), tone: 'error' });
       } finally {
         gestureBusyRef.current = false;
         setGestureBusy(false);
@@ -1767,7 +1777,7 @@ function CalendarScreenInner({
       }
 
       if (item.recurring && isOffline) {
-        setInlineNotice('Connect to move or resize repeating events.');
+        showToast({ message: 'Connect to move or resize repeating events.' });
         return;
       }
 
@@ -1775,7 +1785,7 @@ function CalendarScreenInner({
       // so we know whether `"All events"` is valid (structured rule & no fixed-weekday day move).
       if (item.recurring && !chosenScope) {
         if (!apiClient) {
-          setInlineNotice('Calendar service unavailable.');
+          showToast({ message: 'Calendar service unavailable.', tone: 'error' });
           return;
         }
         gestureBusyRef.current = true;
@@ -1787,7 +1797,10 @@ function CalendarScreenInner({
           });
           queryClient.setQueryData(CALENDAR_QUERY_KEYS.eventDetail(item.event.id, null), seriesDoc);
         } catch (err) {
-          setInlineNotice(getErrorMessage(err, 'Could not load event details before updating.'));
+          showToast({
+            message: getErrorMessage(err, 'Could not load event details before updating.'),
+            tone: 'error',
+          });
           gestureBusyRef.current = false;
           setGestureBusy(false);
           return;
@@ -1824,7 +1837,7 @@ function CalendarScreenInner({
         doc = req.seriesDocument;
       } else {
         if (!apiClient) {
-          setInlineNotice('Calendar service unavailable.');
+          showToast({ message: 'Calendar service unavailable.', tone: 'error' });
           return;
         }
         gestureBusyRef.current = true;
@@ -1838,7 +1851,10 @@ function CalendarScreenInner({
             doc,
           );
         } catch (err) {
-          setInlineNotice(getErrorMessage(err, 'Could not load event details before updating.'));
+          showToast({
+            message: getErrorMessage(err, 'Could not load event details before updating.'),
+            tone: 'error',
+          });
           gestureBusyRef.current = false;
           setGestureBusy(false);
           return;
@@ -1880,14 +1896,24 @@ function CalendarScreenInner({
       const docHasExternalGuests = doc ? eventHasExternalGuests(doc) : false;
       const docIsReceived = doc ? isReceivedInvitation(doc, ownCalendarEmails) : false;
       const externalAttendees = doc ? extractExternalAttendeeEmails(doc, ownCalendarEmails) : [];
+      // When offline without a cached full document:
+      // - `has_guests: false` + `participation: 'accepted'` can be a synced solo Event
+      //   (Google lists the organizer as an accepted attendee), so do not prompt.
+      // - `has_guests: false` + `participation: 'needs_action' | 'tentative' | 'declined'`
+      //   is unambiguously a 1-on-1 Received Invitation (an organizer's own line never has
+      //   those statuses), so treat as having external attendees on a synced Calendar.
+      const uncachedParticipation = item.event.participation;
+      const isUncachedReceivedInvitation =
+        uncachedParticipation === 'needs_action' ||
+        uncachedParticipation === 'tentative' ||
+        uncachedParticipation === 'declined';
       const hasExternalAttendees = isOffline
         ? doc
           ? docHasExternalGuests || (isSyncedCalendar && docIsReceived)
-          : item.event.has_guests === false
-            ? false
-            : item.event.has_guests === true ||
-              Boolean(item.event.participation) ||
-              (item.event.has_guests === undefined && isSyncedCalendar)
+          : item.event.has_guests === true ||
+            (item.event.has_guests === false
+              ? isSyncedCalendar && isUncachedReceivedInvitation
+              : Boolean(uncachedParticipation) || isSyncedCalendar)
         : docHasExternalGuests || (isSyncedCalendar && docIsReceived);
 
       const plan: GestureEventEditPlan = {
@@ -2036,11 +2062,10 @@ function CalendarScreenInner({
 
       gestureBusyRef.current = true;
       setGestureBusy(true);
-      setInlineNotice(null);
       try {
         if (isOffline) {
           if (!queueEngine || !wave2StagingStore) {
-            setInlineNotice('Pending Changes unavailable.');
+            showToast({ message: 'Pending Changes unavailable.', tone: 'error' });
             return;
           }
           await enqueueTaskSnooze(queueEngine, wave2StagingStore, {
@@ -2085,14 +2110,18 @@ function CalendarScreenInner({
                   },
                 }));
               },
-              onError: (err) => setInlineNotice(getErrorMessage(err, 'Could not undo last change.')),
+              onError: (err) =>
+                showToast({
+                  message: getErrorMessage(err, 'Could not undo last change.'),
+                  tone: 'error',
+                }),
             },
           });
           return;
         }
 
         if (!apiClient) {
-          setInlineNotice('Tasks service unavailable.');
+          showToast({ message: 'Tasks service unavailable.', tone: 'error' });
           return;
         }
         const updated = await snoozeCalendarTask(apiClient, {
@@ -2117,11 +2146,18 @@ function CalendarScreenInner({
               });
               await queryClient.invalidateQueries({ queryKey: CALENDAR_QUERY_KEYS.tasksRoot });
             },
-            onError: (err) => setInlineNotice(getErrorMessage(err, 'Could not undo last change.')),
+            onError: (err) =>
+              showToast({
+                message: getErrorMessage(err, 'Could not undo last change.'),
+                tone: 'error',
+              }),
           },
         });
       } catch (err) {
-        setInlineNotice(getErrorMessage(err, 'Could not snooze task right now.'));
+        showToast({
+          message: getErrorMessage(err, 'Could not snooze task right now.'),
+          tone: 'error',
+        });
       } finally {
         gestureBusyRef.current = false;
         setGestureBusy(false);
@@ -2212,7 +2248,9 @@ function CalendarScreenInner({
       readonly occurrenceStart?: string | null;
       readonly queuedOffline: boolean;
       readonly mutationId?: string | null;
+      readonly followingTasksAction?: CalendarFollowingTasksDeleteAction;
       readonly movedToTrash?: boolean;
+      readonly notifyAttendees?: boolean;
     }) => {
       // Close open detail sheet / panel immediately so the Undo toast is clearly visible.
       setPendingDetailAutoDeleteKey(null);
@@ -2234,8 +2272,9 @@ function CalendarScreenInner({
 
       const restoreOnServer = async () => {
         restoreOptimisticallyDeletedEvent(info.eventId);
-        if (!apiClient) return;
-        await restoreCalendarTrashItem(apiClient, info.eventId);
+        const live = getLiveConnection();
+        if (!live.apiClient || live.isOffline) return;
+        await restoreCalendarTrashItem(live.apiClient, info.eventId);
         await Promise.all([
           queryClient.invalidateQueries({ queryKey: CALENDAR_QUERY_KEYS.root }),
           queryClient.invalidateQueries({ queryKey: CALENDAR_QUERY_KEYS.tasksRoot }),
@@ -2274,24 +2313,38 @@ function CalendarScreenInner({
         return;
       }
 
-      if (info.movedToTrash && apiClient) {
-        showTrashToast({
-          id: `calendar-delete-${info.eventId}`,
-          title: info.title,
-          series: info.series,
-          singularLabel: 'event',
-          onUndo: restoreOnServer,
-          onUndoError: (err) => {
-            showToast({
-              message: getErrorMessage(err, 'Could not restore event.'),
-              tone: 'error',
-            });
-          },
-        });
+      if (info.movedToTrash) {
+        if (info.notifyAttendees) {
+          // Cancellations were already sent to guests, so show a 5s informational toast without Undo.
+          showTrashToast({
+            id: `calendar-delete-${info.eventId}`,
+            title: info.title,
+            series: info.series,
+            singularLabel: 'event',
+          });
+        } else if (getLiveConnection().apiClient) {
+          showTrashToast({
+            id: `calendar-delete-${info.eventId}`,
+            title: info.title,
+            series: info.series,
+            singularLabel: 'event',
+            detail:
+              info.followingTasksAction === 'delete'
+                ? 'Linked tasks stay in Tasks Trash; Undo restores only the event.'
+                : undefined,
+            onUndo: restoreOnServer,
+            onUndoError: (err) => {
+              showToast({
+                message: getErrorMessage(err, 'Could not restore event.'),
+                tone: 'error',
+              });
+            },
+          });
+        }
       }
     },
     [
-      apiClient,
+      getLiveConnection,
       occurrencesQuery.dataUpdatedAt,
       queryClient,
       queueEngine,
@@ -2331,7 +2384,7 @@ function CalendarScreenInner({
         ? item.calendar
         : (writableCalendars.find((c) => !c.hidden) ?? writableCalendars[0] ?? null);
       if (!targetCal || !apiClient || isOffline) {
-        setInlineNotice('Connect to duplicate this event.');
+        showToast({ message: 'Connect to duplicate this event.' });
         return;
       }
       try {
@@ -2341,7 +2394,7 @@ function CalendarScreenInner({
         showToast({ message: `Duplicated "${item.title}"` });
         void queryClient.invalidateQueries({ queryKey: CALENDAR_QUERY_KEYS.root });
       } catch (err) {
-        setInlineNotice(getErrorMessage(err, 'Could not duplicate event.'));
+        showToast({ message: getErrorMessage(err, 'Could not duplicate event.'), tone: 'error' });
       }
     },
     [apiClient, isOffline, queryClient, writableCalendars],
@@ -2353,11 +2406,11 @@ function CalendarScreenInner({
       try {
         if (isOffline) {
           if (item.recurring) {
-            setInlineNotice('Connect to move repeating events.');
+            showToast({ message: 'Connect to move repeating events.' });
             return;
           }
           if (!queueEngine || !wave2StagingStore) {
-            setInlineNotice('Pending Changes unavailable.');
+            showToast({ message: 'Pending Changes unavailable.', tone: 'error' });
             return;
           }
           await enqueueCalendarEventPatch(queueEngine, wave2StagingStore, {
@@ -2376,7 +2429,7 @@ function CalendarScreenInner({
           return;
         }
         if (!apiClient) {
-          setInlineNotice('Calendar service unavailable.');
+          showToast({ message: 'Calendar service unavailable.', tone: 'error' });
           return;
         }
         await editCalendarEvent(
@@ -2391,7 +2444,7 @@ function CalendarScreenInner({
         showToast({ message: `Moved to ${targetCal.name}` });
         void queryClient.invalidateQueries({ queryKey: CALENDAR_QUERY_KEYS.root });
       } catch (err) {
-        setInlineNotice(getErrorMessage(err, 'Could not move event.'));
+        showToast({ message: getErrorMessage(err, 'Could not move event.'), tone: 'error' });
       }
     },
     [apiClient, isOffline, queryClient, queueEngine, wave2StagingStore],
@@ -2410,7 +2463,7 @@ function CalendarScreenInner({
           source: 'other',
         });
       } catch (err) {
-        setInlineNotice(getErrorMessage(err, 'Could not load guests.'));
+        showToast({ message: getErrorMessage(err, 'Could not load guests.'), tone: 'error' });
       }
     },
     [ownCalendarEmails, resolveEventDocumentForAction],
@@ -2427,7 +2480,7 @@ function CalendarScreenInner({
         let icsText = cachedDoc?.icalendar?.trim() ? cachedDoc.icalendar : '';
         if (!icsText) {
           if (!apiClient || isOffline) {
-            setInlineNotice('Connect to export this event.');
+            showToast({ message: 'Connect to export this event.' });
             return;
           }
           icsText = await exportCalendarEventIcs(apiClient, item.event.id);
@@ -2451,7 +2504,10 @@ function CalendarScreenInner({
           });
         }
       } catch (err) {
-        setInlineNotice(getErrorMessage(err, 'Could not export .ics file.'));
+        showToast({
+          message: getErrorMessage(err, 'Could not export .ics file.'),
+          tone: 'error',
+        });
       } finally {
         if (tempFilename) {
           await removeScopedCacheFile({
@@ -2478,7 +2534,7 @@ function CalendarScreenInner({
         }
         if (isOffline) {
           if (!queueEngine || !wave2StagingStore) {
-            setInlineNotice('Pending Changes unavailable.');
+            showToast({ message: 'Pending Changes unavailable.', tone: 'error' });
             return;
           }
           const queuedRecord = await enqueueCalendarEventDelete(queueEngine, wave2StagingStore, {
@@ -2499,7 +2555,7 @@ function CalendarScreenInner({
           return;
         }
         if (!apiClient) {
-          setInlineNotice('Calendar service unavailable.');
+          showToast({ message: 'Calendar service unavailable.', tone: 'error' });
           return;
         }
         await deleteCalendarEvent(apiClient, doc.id, { ifMatch: doc.etag });
@@ -2515,7 +2571,7 @@ function CalendarScreenInner({
           queryClient.invalidateQueries({ queryKey: CALENDAR_QUERY_KEYS.tasksRoot }),
         ]);
       } catch (err) {
-        setInlineNotice(getErrorMessage(err, 'Could not delete event.'));
+        showToast({ message: getErrorMessage(err, 'Could not delete event.'), tone: 'error' });
       }
     },
     [
@@ -2605,7 +2661,9 @@ function CalendarScreenInner({
             .then((doc) => {
               if (doc) handleOpenEditEvent(doc);
             })
-            .catch((err) => setInlineNotice(getErrorMessage(err, 'Could not load event.')));
+            .catch((err) =>
+              showToast({ message: getErrorMessage(err, 'Could not load event.'), tone: 'error' }),
+            );
         },
       });
     }
@@ -2705,7 +2763,7 @@ function CalendarScreenInner({
   const handleEditorOrQuickSaved = useCallback(
     (info: { readonly queuedOffline: boolean }) => {
       if (info.queuedOffline) {
-        setInlineNotice('Event saved to Pending Changes.');
+        showToast({ message: 'Event saved to Pending Changes.' });
       }
     },
     [],
@@ -3663,37 +3721,6 @@ function CalendarScreenInner({
                 <Text style={[typography.caption, styles.retryLabel, { color: colors.textPrimary }]}>
                   Try again
                 </Text>
-              </Pressable>
-            </View>
-          ) : null}
-
-          {inlineNotice ? (
-            <View
-              testID="calendar-inline-notice"
-              accessibilityRole="alert"
-              style={[
-                styles.errorBanner,
-                {
-                  backgroundColor: colors.bgSubtle,
-                  borderBottomColor: colors.borderHairline,
-                  paddingHorizontal: surfaceMetrics.contentPaddingHorizontal,
-                },
-              ]}
-            >
-              <Text
-                numberOfLines={2}
-                style={[typography.caption, { color: colors.textSecondary, flex: 1 }]}
-              >
-                {inlineNotice}
-              </Text>
-              <Pressable
-                testID="calendar-inline-notice-dismiss"
-                onPress={() => setInlineNotice(null)}
-                accessibilityRole="button"
-                accessibilityLabel="Dismiss notice"
-                hitSlop={8}
-              >
-                <X size={15} color={colors.textMuted} strokeWidth={2} />
               </Pressable>
             </View>
           ) : null}

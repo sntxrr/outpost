@@ -65,6 +65,7 @@ import {
   normalizeMapsQuery,
   normalizeTimeZone,
   parseApiRecurrenceRule,
+  safeHttpsCalendarUrl,
   safeSwatchColor,
   splitWallDateTime,
   useMapsHandoff,
@@ -151,6 +152,7 @@ import {
   useCalendarAttendeePhotosQuery,
   useCalendarEventDetailQuery,
   useCalendarSendingIdentitiesQuery,
+  useLiveCalendarConnection,
   type CalendarAttendeeStatus,
   type CalendarEventDocument,
   type CalendarEventEditScope,
@@ -164,27 +166,7 @@ const EMPTY_SENDING_IDENTITIES: readonly CalendarSendingIdentity[] = [];
 const HTTPS_URL_CANDIDATE_RE = /https:\/\/[^\s<>"'`]+/gi;
 const TRAILING_PUNCT_RE = /[.,;:!?'"’”»›。，；：！？]/;
 
-/**
- * Strictly validates that a Calendar conference, event, or location URL uses HTTPS
- * with no control characters, whitespace, or embedded credentials.
- */
-export function safeHttpsCalendarUrl(raw?: string | null): string | null {
-  if (!raw) return null;
-  const trimmed = raw.trim();
-  if (!trimmed || /[\x00-\x1f\x7f\s]/.test(trimmed)) return null;
-  if (!/^https:\/\/[^/\\]/i.test(trimmed)) return null;
-  try {
-    const parsed = new URL(trimmed);
-    if (parsed.protocol !== 'https:') return null;
-    if (parsed.username || parsed.password) return null;
-    if (!parsed.hostname || parsed.hostname === '.' || parsed.hostname === '..') {
-      return null;
-    }
-    return parsed.href;
-  } catch {
-    return null;
-  }
-}
+export { safeHttpsCalendarUrl };
 
 export type LocationTextSegment =
   | { readonly kind: 'text'; readonly text: string }
@@ -365,6 +347,7 @@ export interface CalendarEventDetailPaneProps {
     readonly mutationId?: string | null;
     readonly followingTasksAction?: CalendarFollowingTasksDeleteAction;
     readonly movedToTrash?: boolean;
+    readonly notifyAttendees?: boolean;
   }) => void;
   /** Invoked after RSVP or counter-proposal succeeds or queues offline. */
   readonly onResponded?: (info: {
@@ -503,6 +486,7 @@ export function CalendarEventDetailPane({
     explicitIsOffline !== undefined
       ? explicitIsOffline
       : coreRuntime?.reachability.status === 'offline';
+  const getLiveConnection = useLiveCalendarConnection(apiClient, isOffline);
   const sessionInstanceUrl =
     coreRuntime?.authSession.state.status === 'signed_in' ||
     coreRuntime?.authSession.state.status === 'app_too_old'
@@ -1183,8 +1167,9 @@ export function CalendarEventDetailPane({
                   onRestored?.(activeDoc.id);
                 },
                 onNeedsServerRestore: async () => {
-                  if (!apiClient) return;
-                  await restoreCalendarTrashItem(apiClient, activeDoc.id);
+                  const live = getLiveConnection();
+                  if (!live.apiClient || live.isOffline) return;
+                  await restoreCalendarTrashItem(live.apiClient, activeDoc.id);
                   onRestored?.(activeDoc.id);
                   await invalidateCalendar();
                 },
@@ -1239,39 +1224,55 @@ export function CalendarEventDetailPane({
         void queryClient?.cancelQueries({
           queryKey: ['calendar', 'event', activeDoc.id],
         });
-        const movedToTrash =
-          !options.notifyAttendees &&
-          (!resolvedDeleteScope || resolvedDeleteScope === 'series') &&
-          options.followingTasksAction !== 'delete';
+        const movedToTrash = !resolvedDeleteScope || resolvedDeleteScope === 'series';
+        const isSeriesDelete = Boolean(isRecurring && resolvedDeleteScope === 'series');
+        const notifyAttendees = Boolean(options.notifyAttendees);
+        const deletedLinkedTasks = options.followingTasksAction === 'delete';
         if (!suppressDeleteToast && movedToTrash) {
-          showTrashToast({
-            id: `calendar-delete-${activeDoc.id}`,
-            title: activeDoc.summary,
-            series: Boolean(isRecurring && resolvedDeleteScope === 'series'),
-            singularLabel: 'event',
-            onUndo: async () => {
-              await restoreCalendarTrashItem(apiClient, activeDoc.id);
-              onRestored?.(activeDoc.id);
-              await invalidateCalendar();
-            },
-            onUndoError: (err) => {
-              showToast({
-                message: getErrorMessage(err, 'Could not restore event.'),
-                tone: 'error',
-              });
-            },
-          });
+          if (notifyAttendees) {
+            // Cancellations were already sent to guests, so show a 5s informational toast without Undo.
+            showTrashToast({
+              id: `calendar-delete-${activeDoc.id}`,
+              title: activeDoc.summary,
+              series: isSeriesDelete,
+              singularLabel: 'event',
+            });
+          } else {
+            showTrashToast({
+              id: `calendar-delete-${activeDoc.id}`,
+              title: activeDoc.summary,
+              series: isSeriesDelete,
+              singularLabel: 'event',
+              detail: deletedLinkedTasks
+                ? 'Linked tasks stay in Tasks Trash; Undo restores only the event.'
+                : undefined,
+              onUndo: async () => {
+                const live = getLiveConnection();
+                if (!live.apiClient) return;
+                await restoreCalendarTrashItem(live.apiClient, activeDoc.id);
+                onRestored?.(activeDoc.id);
+                await invalidateCalendar();
+              },
+              onUndoError: (err) => {
+                showToast({
+                  message: getErrorMessage(err, 'Could not restore event.'),
+                  tone: 'error',
+                });
+              },
+            });
+          }
         }
         onDeleted?.({
           eventId: activeDoc.id,
           title: activeDoc.summary,
-          series: Boolean(isRecurring && resolvedDeleteScope === 'series'),
+          series: isSeriesDelete,
           scope: resolvedDeleteScope,
           recurrenceId: resolvedRecurrenceId,
           occurrenceStart: activeDoc.start,
           queuedOffline: false,
           followingTasksAction: options.followingTasksAction,
           ...(movedToTrash ? { movedToTrash: true } : {}),
+          ...(notifyAttendees ? { notifyAttendees: true } : {}),
         });
         void invalidateCalendar(activeDoc.id);
       } catch (err) {
@@ -1286,6 +1287,7 @@ export function CalendarEventDetailPane({
       busyAction,
       docScopeKey,
       externalGuestEmails,
+      getLiveConnection,
       hasExternalGuests,
       invalidateCalendar,
       isOffline,

@@ -1,25 +1,35 @@
 import type { OutpostApiClient } from '@outpost/api-client';
 import { useQueryClient } from '@tanstack/react-query';
-import React, { useCallback, useMemo } from 'react';
+import React, { Suspense, useCallback, useMemo } from 'react';
 
 import {
   calendarDateTimePrefsFromServer,
   type CalendarDateTimePreferences,
 } from '@/calendar-primitives';
 import { useOptionalCoreRuntime, useOptionalMobileRuntime } from '@/core';
+import { collectOwnCalendarEmails } from '@/screens/calendar/calendar-event-guests';
 import {
   CALENDAR_QUERY_KEYS,
-  CalendarCreateEventSheet,
-  collectOwnCalendarEmails,
   useCalendarCalendarsQuery,
   useCalendarPreferencesQuery,
   useCalendarSendingIdentitiesQuery,
   useCalendarSyncConnectionsQuery,
-} from '@/screens/calendar';
+} from '@/screens/calendar/calendar-queries';
 import type { CacheStore } from '@/storage';
 import { showToast } from '@/surfaces';
 
 import { isValidEmailAddress } from './contacts-queries';
+
+const LazyCalendarCreateEventSheet = React.lazy(async () => {
+  try {
+    const mod = await import('@/screens/calendar/CalendarCreateEventSheet');
+    return { default: mod.CalendarCreateEventSheet };
+  } catch {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const mod = require('@/screens/calendar/CalendarCreateEventSheet') as typeof import('@/screens/calendar/CalendarCreateEventSheet');
+    return { default: mod.CalendarCreateEventSheet };
+  }
+});
 
 export interface ContactCalendarHandoffSeed {
   readonly displayName: string;
@@ -128,23 +138,25 @@ function ContactCalendarHandoffSheetHost({
   );
 
   return (
-    <CalendarCreateEventSheet
-      visible
-      initialSummary={initialSummary}
-      initialAttendees={initialAttendees}
-      defaultCalendarId={serverPrefs?.calendar_default_id ?? null}
-      calendars={calendars}
-      dateTimePrefs={dateTimePrefs}
-      apiClient={apiClient}
-      cacheStore={cacheStore}
-      instanceUrl={instanceUrl}
-      queueEngine={mobileRuntime?.queueEngine ?? null}
-      wave2StagingStore={mobileRuntime?.wave2StagingStore ?? null}
-      isOffline={isOffline}
-      ownEmails={ownEmails}
-      onSaved={handleSaved}
-      onClose={onClose}
-      testID={testID}
-    />
+    <Suspense fallback={null}>
+      <LazyCalendarCreateEventSheet
+        visible
+        initialSummary={initialSummary}
+        initialAttendees={initialAttendees}
+        defaultCalendarId={serverPrefs?.calendar_default_id ?? null}
+        calendars={calendars}
+        dateTimePrefs={dateTimePrefs}
+        apiClient={apiClient}
+        cacheStore={cacheStore}
+        instanceUrl={instanceUrl}
+        queueEngine={mobileRuntime?.queueEngine ?? null}
+        wave2StagingStore={mobileRuntime?.wave2StagingStore ?? null}
+        isOffline={isOffline}
+        ownEmails={ownEmails}
+        onSaved={handleSaved}
+        onClose={onClose}
+        testID={testID}
+      />
+    </Suspense>
   );
 }

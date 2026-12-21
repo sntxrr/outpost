@@ -135,11 +135,29 @@ export function NoteOverlayPane({
     readonly warning: TrashImpactWarning;
     readonly resolve: (confirmed: boolean) => void;
   } | null>(null);
+  const pendingTrashConfirmRef = useRef<{
+    readonly warning: TrashImpactWarning;
+    readonly resolve: (confirmed: boolean) => void;
+  } | null>(null);
+
+  useEffect(() => {
+    pendingTrashConfirmRef.current = pendingTrashConfirm;
+  }, [pendingTrashConfirm]);
+
+  useEffect(() => {
+    return () => {
+      pendingTrashConfirmRef.current?.resolve(false);
+      pendingTrashConfirmRef.current = null;
+    };
+  }, []);
 
   const confirmTrashWarning = useCallback(
     (warning: TrashImpactWarning) =>
       new Promise<boolean>((resolve) => {
-        setPendingTrashConfirm({ warning, resolve });
+        setPendingTrashConfirm((prev) => {
+          prev?.resolve(false);
+          return { warning, resolve };
+        });
       }),
     [],
   );

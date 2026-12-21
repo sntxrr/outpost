@@ -783,4 +783,36 @@ describe('Offline delete Undo toast wired to PendingChangesEngine.cancelItem', (
       await storage.close();
     }
   });
+
+  it('normalizes embedded CR/LF newlines in formatSingleTrashToast and formatBulkTrashToast singleTitle', () => {
+    expect(
+      formatSingleTrashToast({
+        title: '  Quarterly\r\nRoadmap\n\nReview  ',
+        singularLabel: 'note',
+      }),
+    ).toEqual({
+      message: 'Moved "Quarterly Roadmap Review" to Trash',
+      titleParts: {
+        prefix: 'Moved "',
+        truncate: 'Quarterly Roadmap Review',
+        suffix: '" to Trash',
+      },
+    });
+
+    expect(
+      formatBulkTrashToast({
+        count: 1,
+        singularLabel: 'event',
+        singleTitle: 'Design\nSync',
+        series: true,
+      }),
+    ).toEqual({
+      message: 'Moved "Design Sync" series to Trash',
+      titleParts: {
+        prefix: 'Moved "',
+        truncate: 'Design Sync',
+        suffix: '" series to Trash',
+      },
+    });
+  });
 });

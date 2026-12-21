@@ -43,6 +43,7 @@ import {
   minutesToAlarmValue,
   normalizeRecurrenceRule,
   parseApiRecurrenceRule,
+  safeHttpsCalendarUrl,
   serializeAlarmDrafts,
   serializeRecurrenceRuleToApi,
   shiftEndForStartChange,
@@ -88,7 +89,6 @@ import {
   useTheme,
 } from '@/theme';
 
-import { safeHttpsCalendarUrl } from './CalendarEventDetailPane';
 import {
   attendeeKey,
   filterExternalAttendees,

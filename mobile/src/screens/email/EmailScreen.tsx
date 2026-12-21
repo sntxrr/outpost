@@ -12,6 +12,7 @@ import * as Print from 'expo-print';
 import * as WebBrowser from 'expo-web-browser';
 import { Mail } from 'lucide-react-native';
 import React, {
+  Suspense,
   useCallback,
   useContext,
   useEffect,
@@ -66,7 +67,6 @@ import {
   type PendingChangesEngine,
   type PendingChangesSnapshot,
 } from '@/queue';
-import { CalendarCreateEventSheet } from '@/screens/calendar';
 import { AddToTasksSheet } from '@/screens/tasks/AddToTasksSheet';
 import {
   prepareMailAddToCalendarSeed,
@@ -159,6 +159,17 @@ async function defaultOpenWebBrowser(url: string): Promise<void> {
     await Linking.openURL(url);
   }
 }
+
+const LazyCalendarCreateEventSheet = React.lazy(async () => {
+  try {
+    const mod = await import('@/screens/calendar/CalendarCreateEventSheet');
+    return { default: mod.CalendarCreateEventSheet };
+  } catch {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const mod = require('@/screens/calendar/CalendarCreateEventSheet') as typeof import('@/screens/calendar/CalendarCreateEventSheet');
+    return { default: mod.CalendarCreateEventSheet };
+  }
+});
 
 export interface EmailScreenProps {
   /** Optional explicit API client (defaults to `useOptionalCoreRuntime()?.apiClient`). */
@@ -2042,37 +2053,41 @@ function EmailScreenInner({
         />
       ) : null}
 
-      <CalendarCreateEventSheet
-        visible={singleCalendarSeed !== null}
-        initialSummary={singleCalendarSeed?.summary}
-        initialAllDay={singleCalendarSeed?.allDay}
-        initialDate={singleCalendarSeed?.date}
-        initialEndDate={singleCalendarSeed?.endDate}
-        initialStartTime={singleCalendarSeed?.startTime}
-        initialEndTime={singleCalendarSeed?.endTime}
-        initialLocation={singleCalendarSeed?.location}
-        initialUrl={singleCalendarSeed?.url}
-        initialLinkedEmail={singleCalendarSeed?.linkedEmail ?? null}
-        defaultCalendarId={prefsQuery.data?.calendar_default_id ?? null}
-        calendars={calendarsQuery.data ?? []}
-        dateTimePrefs={dateTimePrefs}
-        deviceTimeZone={singleCalendarSeed?.timezone}
-        apiClient={apiClient}
-        cacheStore={cacheStore}
-        instanceUrl={instanceUrl}
-        queueEngine={queueEngine}
-        wave2StagingStore={mobileRuntime?.wave2StagingStore ?? null}
-        isOffline={isOffline}
-        ownEmails={[...ownMailAddresses]}
-        onSaved={({ queuedOffline }) => {
-          showToast({
-            message: queuedOffline
-              ? 'Event saved offline — will sync when connected.'
-              : 'Added to Calendar.',
-          });
-        }}
-        onClose={() => setSingleCalendarSeed(null)}
-      />
+      {singleCalendarSeed !== null ? (
+        <Suspense fallback={null}>
+          <LazyCalendarCreateEventSheet
+            visible
+            initialSummary={singleCalendarSeed.summary}
+            initialAllDay={singleCalendarSeed.allDay}
+            initialDate={singleCalendarSeed.date}
+            initialEndDate={singleCalendarSeed.endDate}
+            initialStartTime={singleCalendarSeed.startTime}
+            initialEndTime={singleCalendarSeed.endTime}
+            initialLocation={singleCalendarSeed.location}
+            initialUrl={singleCalendarSeed.url}
+            initialLinkedEmail={singleCalendarSeed.linkedEmail ?? null}
+            defaultCalendarId={prefsQuery.data?.calendar_default_id ?? null}
+            calendars={calendarsQuery.data ?? []}
+            dateTimePrefs={dateTimePrefs}
+            deviceTimeZone={singleCalendarSeed.timezone}
+            apiClient={apiClient}
+            cacheStore={cacheStore}
+            instanceUrl={instanceUrl}
+            queueEngine={queueEngine}
+            wave2StagingStore={mobileRuntime?.wave2StagingStore ?? null}
+            isOffline={isOffline}
+            ownEmails={[...ownMailAddresses]}
+            onSaved={({ queuedOffline }) => {
+              showToast({
+                message: queuedOffline
+                  ? 'Event saved offline — will sync when connected.'
+                  : 'Added to Calendar.',
+              });
+            }}
+            onClose={() => setSingleCalendarSeed(null)}
+          />
+        </Suspense>
+      ) : null}
     </View>
   );
 }

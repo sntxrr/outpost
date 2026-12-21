@@ -26,11 +26,11 @@ import { showOfflineDeleteToast, showTrashToast } from '@/surfaces/trash-toast';
 
 import { createNoteRequest } from './note-editor-controller';
 
+import { applyInlineNoteTags } from './note-tags';
 import {
   NEEDS_CONNECTION_LABEL,
   NOTES_QUERY_KEYS,
   NotesRequestError,
-  applyInlineNoteTags,
   isLikelyNotesNetworkError,
   notesProblemMessage,
   type NoteFolder,
