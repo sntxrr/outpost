@@ -1,4 +1,5 @@
 import type { OutpostApiClient, components } from '@outpost/api-client';
+import { ImageManipulator, SaveFormat } from 'expo-image-manipulator';
 
 import {
   defaultCaptureCamera,
@@ -9,9 +10,81 @@ import {
 } from '@/screens/drive/device-upload-pickers';
 import type { DriveTransferManager } from '@/screens/drive/drive-transfer-manager';
 
+import { insertAttachmentMarkdownIntoDoc, markdownFrontmatterEndOffset } from './attach-insert';
 import { attachmentMarkdownSource, isMarkdownInlineImageName, type AttachmentSyntax } from './editor-host';
 
+export { insertAttachmentMarkdownIntoDoc, markdownFrontmatterEndOffset };
+
 export type NotesAttachmentDestination = components['schemas']['NotesAttachmentDestination'];
+
+export const ATTACH_HEIC_JPEG_QUALITY = 0.88;
+
+const HEIC_MIME_RE = /^image\/hei[cf](?:-sequence)?$/iu;
+const HEIC_EXT_RE = /\.hei[cf](?:[?#].*)?$/iu;
+const JPEG_EXT_RE = /\.jpe?g$/iu;
+
+/** Detects iOS HEIC/HEIF photos by MIME type, filename, or file URI. */
+export function isHeicUploadAsset(
+  asset: Pick<PickedDriveUploadAsset, 'uri' | 'name' | 'mimeType'>,
+): boolean {
+  const mime = asset.mimeType?.split(';', 1)[0]?.trim() ?? '';
+  if (mime && HEIC_MIME_RE.test(mime)) {
+    return true;
+  }
+  if (asset.name && HEIC_EXT_RE.test(asset.name.trim())) {
+    return true;
+  }
+  return HEIC_EXT_RE.test(asset.uri.trim());
+}
+
+/** Normalizes a HEIC/HEIF filename to `.jpg` for cross-platform inline rendering. */
+export function heicToJpegFileName(fileName: string | null | undefined): string {
+  const trimmed = (fileName ?? '').trim();
+  if (!trimmed) {
+    return 'photo.jpg';
+  }
+  if (HEIC_EXT_RE.test(trimmed)) {
+    return trimmed.replace(/\.hei[cf]$/iu, '.jpg');
+  }
+  if (JPEG_EXT_RE.test(trimmed)) {
+    return trimmed;
+  }
+  return `${trimmed}.jpg`;
+}
+
+export type HeicToJpegConverter = (uri: string) => Promise<{ readonly uri: string }>;
+export type TempFileDeleter = (uri: string) => Promise<void>;
+
+export async function defaultConvertHeicToJpeg(uri: string): Promise<{ readonly uri: string }> {
+  const context = ImageManipulator.manipulate(uri);
+  try {
+    const imageRef = await context.renderAsync();
+    try {
+      const saved = await imageRef.saveAsync({
+        format: SaveFormat.JPEG,
+        compress: ATTACH_HEIC_JPEG_QUALITY,
+        base64: false,
+      });
+      return { uri: saved.uri };
+    } finally {
+      imageRef.release();
+    }
+  } finally {
+    context.release();
+  }
+}
+
+export async function defaultDeleteTempFile(uri: string): Promise<void> {
+  try {
+    const { File } = await import('expo-file-system');
+    const file = new File(uri);
+    if (file.exists) {
+      file.delete();
+    }
+  } catch {
+    // Best-effort cleanup of temporary converted JPEG; never mask upload results.
+  }
+}
 
 /** Where the document being edited lives, so attachments land next to it. */
 export interface MarkdownAttachTarget {
@@ -140,7 +213,11 @@ export interface DeviceAttachSourcesOptions {
   /** Server formatting for a Note (`GET /notes/{id}/attachment?item_id=`), when available. */
   readonly attachmentSourceForItem?: (itemId: string, signal: AbortSignal) => Promise<string | null>;
   readonly pickers?: DriveUploadPickers;
-  /** Shown when an upload fails. */
+  /** Override for HEIC/HEIF -> JPEG conversion (defaults to `expo-image-manipulator`). */
+  readonly convertHeicToJpeg?: HeicToJpegConverter;
+  /** Override for temporary converted JPEG cleanup (defaults to `expo-file-system`). */
+  readonly deleteTempFile?: TempFileDeleter;
+  /** Shown when a picker, conversion, or upload fails. */
   readonly onError?: (message: string) => void;
 }
 
@@ -154,8 +231,15 @@ export interface DeviceAttachSource {
  * Photo library, Camera and Browse files for the Markdown editor's Attach tray. Each
  * one uploads the picked files to the User's attachment folder and returns the
  * Markdown to insert, in the User's synced link syntax.
+ *
+ * iOS HEIC/HEIF photos captured from Camera or selected from Photo library are converted
+ * to JPEG via `expo-image-manipulator` before upload (with temp-file cleanup afterward)
+ * so inline images render reliably across iOS, Android, and desktop browsers.
  */
 export function createDeviceAttachSources(options: DeviceAttachSourcesOptions): DeviceAttachSource[] {
+  const convertHeicToJpeg = options.convertHeicToJpeg ?? defaultConvertHeicToJpeg;
+  const deleteTempFile = options.deleteTempFile ?? defaultDeleteTempFile;
+
   const markdownFor = async (itemId: string, fallbackName: string, syntax: AttachmentSyntax): Promise<string> => {
     const controller = new AbortController();
     if (options.attachmentSourceForItem) {
@@ -177,19 +261,47 @@ export function createDeviceAttachSources(options: DeviceAttachSourcesOptions): 
     );
   };
 
-  const run = (pick: () => Promise<readonly PickedDriveUploadAsset[]>) => async (): Promise<string | null> => {
-    const assets = await pick();
-    if (assets.length === 0) return null;
+  const prepareAsset = async (
+    asset: PickedDriveUploadAsset,
+    convertHeic: boolean,
+  ): Promise<{ readonly asset: PickedDriveUploadAsset; readonly tempUri: string | null }> => {
+    if (!convertHeic || !isHeicUploadAsset(asset)) {
+      return { asset, tempUri: null };
+    }
+    const converted = await convertHeicToJpeg(asset.uri);
+    const tempUri = converted.uri && converted.uri !== asset.uri ? converted.uri : null;
+    // Drop the original HEIC `size` so the transfer manager measures the converted JPEG on disk.
+    const prepared: PickedDriveUploadAsset = {
+      uri: converted.uri,
+      name: heicToJpegFileName(asset.name),
+      mimeType: 'image/jpeg',
+    };
+    return { asset: prepared, tempUri };
+  };
+
+  const run = (
+    pick: () => Promise<readonly PickedDriveUploadAsset[]>,
+    { convertHeic }: { readonly convertHeic: boolean },
+  ) => async (): Promise<string | null> => {
     try {
+      const assets = await pick();
+      if (assets.length === 0) return null;
       const folderId = await ensureAttachmentUploadFolder(
         options.apiClient,
         resolveAttachmentUploadPlan(options.destination, options.target),
       );
       const syntax = await options.resolveSyntax();
       const snippets: string[] = [];
-      for (const asset of assets) {
-        const uploaded = await options.upload(asset, folderId);
-        snippets.push(await markdownFor(uploaded.id, asset.name, syntax));
+      for (const rawAsset of assets) {
+        const { asset, tempUri } = await prepareAsset(rawAsset, convertHeic);
+        try {
+          const uploaded = await options.upload(asset, folderId);
+          snippets.push(await markdownFor(uploaded.id, asset.name, syntax));
+        } finally {
+          if (tempUri) {
+            await deleteTempFile(tempUri);
+          }
+        }
       }
       return snippets.length > 0 ? snippets.join('\n') : null;
     } catch (error) {
@@ -199,8 +311,20 @@ export function createDeviceAttachSources(options: DeviceAttachSourcesOptions): 
   };
 
   return [
-    { id: 'photo-library', label: 'Photo library', run: run(options.pickers?.pickLibrary ?? defaultPickLibrary) },
-    { id: 'camera', label: 'Camera', run: run(options.pickers?.captureCamera ?? defaultCaptureCamera) },
-    { id: 'browse-files', label: 'Browse files', run: run(options.pickers?.pickDocuments ?? defaultPickDocuments) },
+    {
+      id: 'photo-library',
+      label: 'Photo library',
+      run: run(options.pickers?.pickLibrary ?? defaultPickLibrary, { convertHeic: true }),
+    },
+    {
+      id: 'camera',
+      label: 'Camera',
+      run: run(options.pickers?.captureCamera ?? defaultCaptureCamera, { convertHeic: true }),
+    },
+    {
+      id: 'browse-files',
+      label: 'Browse files',
+      run: run(options.pickers?.pickDocuments ?? defaultPickDocuments, { convertHeic: false }),
+    },
   ];
 }

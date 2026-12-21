@@ -28,6 +28,7 @@ import React, { forwardRef, useCallback, useEffect, useRef } from 'react';
 import { buildEditorDomCsp, ensureDomCspMeta } from '../editor-dom/csp';
 import { createDebouncedChangeFlusher } from '../editor-dom/revision-sync';
 import { applyDomThemeTokensToDocument } from '../editor-dom/theme-tokens';
+import { markdownFrontmatterEndOffset } from './attach-insert';
 import {
   MIN_AUTOCOMPLETE_ROW_HEIGHT,
   computeAutocompletePlacement,
@@ -104,6 +105,8 @@ export interface MarkdownEditorDomProps {
   readonly onItemLinkLongPress?: (uri: string, label: string, source: string, pos: number) => void;
   /** The web view needs an attachment for `token` (toolbar Attach, `![[` Browse, or a paste). */
   readonly onRequestAttach?: (token: string, query: string) => void;
+  /** Signals native after `completeAttachment` runs so evicted WebView insertions can recover cleanly. */
+  readonly onAttachmentCompleted?: (token: string, applied: boolean) => void;
   /** A non-image attachment link was tapped. */
   readonly onOpenAttachment?: (id: string, name: string) => void;
   /** Optional reading-measure cap (px) for `.cm-content` while keeping the host full width. */
@@ -725,6 +728,7 @@ const MarkdownEditorDom = forwardRef<MarkdownEditorDomRef, MarkdownEditorDomProp
       onOpenItemLink,
       onItemLinkLongPress,
       onRequestAttach,
+      onAttachmentCompleted,
       onOpenAttachment,
       contentMaxWidth,
       onSavePosition,
@@ -799,6 +803,7 @@ const MarkdownEditorDom = forwardRef<MarkdownEditorDomRef, MarkdownEditorDomProp
     const onOpenItemLinkRef = useRef(onOpenItemLink);
     const onItemLinkLongPressRef = useRef(onItemLinkLongPress);
     const onRequestAttachRef = useRef(onRequestAttach);
+    const onAttachmentCompletedRef = useRef(onAttachmentCompleted);
     const onOpenAttachmentRef = useRef(onOpenAttachment);
     const onSavePositionRef = useRef(onSavePosition);
 
@@ -807,9 +812,18 @@ const MarkdownEditorDom = forwardRef<MarkdownEditorDomRef, MarkdownEditorDomProp
       onOpenItemLinkRef.current = onOpenItemLink;
       onItemLinkLongPressRef.current = onItemLinkLongPress;
       onRequestAttachRef.current = onRequestAttach;
+      onAttachmentCompletedRef.current = onAttachmentCompleted;
       onOpenAttachmentRef.current = onOpenAttachment;
       onSavePositionRef.current = onSavePosition;
-    }, [onHostRequest, onOpenItemLink, onItemLinkLongPress, onRequestAttach, onOpenAttachment, onSavePosition]);
+    }, [
+      onAttachmentCompleted,
+      onHostRequest,
+      onItemLinkLongPress,
+      onOpenAttachment,
+      onOpenItemLink,
+      onRequestAttach,
+      onSavePosition,
+    ]);
 
     useEffect(() => {
       onDomReadyRef.current = onDomReady;
@@ -1440,8 +1454,31 @@ const MarkdownEditorDom = forwardRef<MarkdownEditorDomRef, MarkdownEditorDomProp
           const scope = scopeRef.current;
           if (!view || !scope || typeof token !== 'string') return;
           if (typeof source === 'string' && source.length > 0) {
-            scope.attachmentRanges.complete(view, token, source);
-            view.focus();
+            let applied = scope.attachmentRanges.complete(view, token, source);
+            if (!applied && !view.state.readOnly) {
+              // Tracked range was lost (e.g. WebView reloaded after Camera return):
+              // insert cleanly at the current caret (outside frontmatter) or document end.
+              const docText = view.state.doc.toString();
+              const docLen = docText.length;
+              const fmEnd = markdownFrontmatterEndOffset(docText);
+              const head = Math.max(0, Math.min(docLen, view.state.selection.main.head));
+              const pos = head >= fmEnd ? head : docLen;
+              const needsBreak = pos === docLen && docLen > 0 && !docText.endsWith('\n');
+              const insert = needsBreak ? `\n${source}` : source;
+              view.dispatch({
+                changes: { from: pos, to: pos, insert },
+                selection: EditorSelection.cursor(pos + insert.length),
+                userEvent: 'input',
+                annotations: isolateHistory.of('full'),
+                scrollIntoView: true,
+              });
+              applied = true;
+            }
+            if (applied) {
+              changeFlusherRef.current.flush();
+              view.focus();
+            }
+            onAttachmentCompletedRef.current?.(token, applied);
           } else {
             scope.attachmentRanges.cancel(token);
           }
