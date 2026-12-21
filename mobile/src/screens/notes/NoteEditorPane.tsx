@@ -352,6 +352,7 @@ export function NoteEditorPane({
   const [shareLinkOpen, setShareLinkOpen] = useState(false);
   const [addToTasksOpen, setAddToTasksOpen] = useState(false);
   const [templateMode, setTemplateMode] = useState<NoteTemplateSheetMode | null>(null);
+  const [templateChipHeight, setTemplateChipHeight] = useState(0);
   const [conflictDismissed, setConflictDismissed] = useState(false);
   const templateFromCommandRef = useRef(false);
   const hadTemplateCommandRef = useRef(false);
@@ -755,6 +756,11 @@ export function NoteEditorPane({
           readOnly={!editable}
           showHeader={false}
           applyTopSafeArea={false}
+          extraBottomOffset={
+            target.kind === 'new' && snapshot.phase === 'blank' && templatesEnabled && !isOffline
+              ? templateChipHeight
+              : 0
+          }
           autoFocus={target.kind === 'note'}
           host={host}
           apiClient={apiClient}
@@ -781,28 +787,35 @@ export function NoteEditorPane({
       )}
 
       {target.kind === 'new' && snapshot.phase === 'blank' && templatesEnabled && !isOffline ? (
-        <Pressable
-          testID="note-editor-new-from-template"
-          onPress={() =>
-            setTemplateMode({
-              kind: 'create',
-              parentId: target.parent?.id ?? null,
-            })
-          }
-          accessibilityRole="button"
-          style={({ pressed }) => [
-            styles.templateChip,
-            {
-              margin: horizontalPadding,
-              borderRadius: radii.pill,
-              borderColor: colors.borderStrong,
-              backgroundColor: pressed ? colors.bgHover : colors.bgElevated,
-            },
-          ]}
+        <View
+          onLayout={(event) => {
+            const next = Math.round(event.nativeEvent.layout.height);
+            setTemplateChipHeight((prev) => (prev === next ? prev : next));
+          }}
         >
-          <LayoutTemplate size={15} color={colors.textSecondary} strokeWidth={1.9} />
-          <Text style={[typography.caption, { color: colors.textPrimary }]}>New from template</Text>
-        </Pressable>
+          <Pressable
+            testID="note-editor-new-from-template"
+            onPress={() =>
+              setTemplateMode({
+                kind: 'create',
+                parentId: target.parent?.id ?? null,
+              })
+            }
+            accessibilityRole="button"
+            style={({ pressed }) => [
+              styles.templateChip,
+              {
+                margin: horizontalPadding,
+                borderRadius: radii.pill,
+                borderColor: colors.borderStrong,
+                backgroundColor: pressed ? colors.bgHover : colors.bgElevated,
+              },
+            ]}
+          >
+            <LayoutTemplate size={15} color={colors.textSecondary} strokeWidth={1.9} />
+            <Text style={[typography.caption, { color: colors.textPrimary }]}>New from template</Text>
+          </Pressable>
+        </View>
       ) : null}
     </View>
   );

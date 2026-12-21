@@ -1,4 +1,11 @@
 export {
+  BottomChromeInsetProvider,
+  useBottomChromeInset,
+  type BottomChromeInset,
+  type BottomChromeInsetProviderProps,
+  type BottomChromeInsetStore,
+} from './bottom-chrome-inset';
+export {
   applyWorkspaceWidth,
   computeLayout,
   resolveEffectiveSurface,

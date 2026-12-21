@@ -32,7 +32,7 @@ import {
   useWarmDomHostSlot,
   useWarmDomLifecycle,
 } from '@/editor-dom';
-import { useResponsiveLayout } from '@/layout';
+import { useBottomChromeInset, useResponsiveLayout } from '@/layout';
 import { openInAppLink } from '@/navigation';
 import { DriveFilePickerSheet } from '@/screens/drive/DriveFilePickerSheet';
 import type { DriveUploadPickers } from '@/screens/drive/device-upload-pickers';
@@ -131,6 +131,23 @@ export interface MarkdownEditorSheetProps {
   readonly readOnly?: boolean;
   readonly showHeader?: boolean;
   readonly applyTopSafeArea?: boolean;
+  /**
+   * Overrides whether `MarkdownFormattingBar` pads its resting bottom edge with
+   * `insets.bottom` when the keyboard is closed. Defaults to the inverse of the
+   * enclosing `BottomChromeInsetProvider`'s `consumesBottomSafeArea`.
+   */
+  readonly applyBottomSafeArea?: boolean;
+  /**
+   * Explicit override for `<KeyboardStickyView>`'s `opened` offset. When
+   * omitted, computed from `BottomChromeInsetProvider` + any tablet inset
+   * margin + `extraBottomOffset`.
+   */
+  readonly toolbarOpenedOffset?: number;
+  /**
+   * Additional distance (in pt/dp) reserved by sibling UI rendered below this
+   * editor inside the same column (e.g. a bottom template chip).
+   */
+  readonly extraBottomOffset?: number;
   readonly showFormattingBar?: boolean;
   readonly autocompleteSuggestions?: MarkdownAutocompleteSuggestions;
   readonly onChangeMarkdown?: (markdown: string) => void;
@@ -230,6 +247,9 @@ export const MarkdownEditorSheet = forwardRef<
     readOnly = false,
     showHeader = true,
     applyTopSafeArea = true,
+    applyBottomSafeArea,
+    toolbarOpenedOffset,
+    extraBottomOffset = 0,
     showFormattingBar = true,
     autocompleteSuggestions,
     onChangeMarkdown,
@@ -287,6 +307,7 @@ export const MarkdownEditorSheet = forwardRef<
     isOfflineProp !== undefined ? isOfflineProp : coreRuntime?.reachability.status === 'offline';
   const layout = useResponsiveLayout();
   const insets = useSafeAreaInsets();
+  const bottomChromeInset = useBottomChromeInset();
   const keyboardHeight = useKeyboardState((state) => (state.isVisible ? state.height : 0));
 
   const domRef = useRef<MarkdownEditorDomRef | null>(null);
@@ -321,6 +342,18 @@ export const MarkdownEditorSheet = forwardRef<
 
   const resolvedSurface = layout.isPhone ? 'phone' : theme.savedSurface;
   const activeSurfaceMetrics = surfaceMetrics[resolvedSurface];
+  const isInsetTablet = !layout.isPhone && activeSurfaceMetrics.workSurfaceMargin > 0;
+  const insetTabletBottomMargin = isInsetTablet ? activeSurfaceMetrics.workSurfaceMargin : 0;
+  const resolvedToolbarOpenedOffset =
+    toolbarOpenedOffset ??
+    bottomChromeInset.height + insetTabletBottomMargin + extraBottomOffset;
+  const resolvedApplyBottomSafeArea =
+    applyBottomSafeArea ??
+    (!bottomChromeInset.consumesBottomSafeArea && insetTabletBottomMargin === 0);
+  const domKeyboardInset =
+    keyboardHeight > 0
+      ? Math.max(0, Math.round(keyboardHeight - resolvedToolbarOpenedOffset))
+      : 0;
 
   const themeTokens = useMemo(
     () => resolveMarkdownDomThemeTokens(theme, layout.isPhone),
@@ -408,11 +441,11 @@ export const MarkdownEditorSheet = forwardRef<
     if (!recovered) {
       pushDocumentToDom(latestPayloadRef.current);
     }
-    const inset = keyboardHeight > 0 ? Math.round(keyboardHeight) : 0;
+    const inset = domKeyboardInset;
     if (inset > 0) {
       safeDomCall((target) => target.setKeyboardInset?.(inset));
     }
-  }, [keyboardHeight, lifecycle, pushDocumentToDom, safeDomCall]);
+  }, [domKeyboardInset, lifecycle, pushDocumentToDom, safeDomCall]);
 
   // Sync incoming prop changes for docKey / external revision cleanly into DOM
   // without clobbering imperative `loadDocument()` calls when mode toggles.
@@ -937,12 +970,11 @@ export const MarkdownEditorSheet = forwardRef<
 
   // Forward native keyboard overlap into DOM so autocomplete flips cleanly above keyboard.
   // `editorFill` already reserves `paddingBottom: 46` for `MarkdownFormattingBar`, so the
-  // remaining overlap covered by keyboard + bar equals `keyboardHeight`.
+  // remaining overlap inside the editor equals `keyboardHeight` minus bottom chrome offset.
   useEffect(() => {
     if (!lifecycle.domReady) return;
-    const totalInset = keyboardHeight > 0 ? Math.round(keyboardHeight) : 0;
-    safeDomCall((target) => target.setKeyboardInset?.(totalInset));
-  }, [keyboardHeight, lifecycle.domReady, safeDomCall]);
+    safeDomCall((target) => target.setKeyboardInset?.(domKeyboardInset));
+  }, [domKeyboardInset, lifecycle.domReady, safeDomCall]);
 
   useEffect(() => {
     onMetricsChange?.({
@@ -1183,7 +1215,6 @@ export const MarkdownEditorSheet = forwardRef<
   const sheetShadow = activeSurfaceMetrics.workSurfaceUsesShadow
     ? shadowTokenToStyle(shadows.shadowSheet)
     : undefined;
-  const isInsetTablet = !layout.isPhone && activeSurfaceMetrics.workSurfaceMargin > 0;
   const isCardedInset = resolvedSurface === 'inset';
 
   const headerNode = showHeader ? (
@@ -1427,6 +1458,8 @@ export const MarkdownEditorSheet = forwardRef<
                 onOpenItemLink={handleToolbarItemLink}
                 onAttach={canAttach ? handleToolbarAttach : undefined}
                 onDismissKeyboard={handleDismissKeyboard}
+                openedOffset={resolvedToolbarOpenedOffset}
+                applyBottomSafeArea={resolvedApplyBottomSafeArea}
               />
             ) : null}
           </View>
