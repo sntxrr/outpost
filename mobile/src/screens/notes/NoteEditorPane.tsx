@@ -1,23 +1,27 @@
 import type { OutpostApiClient } from '@outpost/api-client';
+import { QueryClientContext } from '@tanstack/react-query';
 import {
   CloudOff,
   Code2,
+  Copy,
+  FileDown,
+  Folder,
   FolderInput,
   FolderOpen,
   Info,
   LayoutTemplate,
   Link2,
   ListPlus,
+  MessageSquareText,
   MoreHorizontal,
   Pin,
   PinOff,
   Share2,
-  FileDown,
-  MessageSquareText,
+  Tag,
   Trash2,
   Type,
 } from 'lucide-react-native';
-import React, { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import React, { useCallback, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
 
 import { useOptionalCoreRuntime, useOptionalMobileRuntime } from '@/core';
@@ -35,14 +39,14 @@ import { buildDriveFolderHref, type DriveFolderHref } from '@/navigation';
 import type { PendingChangesEngine } from '@/queue/engine';
 import { ShareLinkSheet, useShareLinksAvailable } from '@/shares';
 import type { CacheStore, DurableNotesStagingStore } from '@/storage';
-import { HairlineDivider } from '@/surfaces';
+import { ActionSheet, HairlineDivider, type ActionSheetAction } from '@/surfaces';
+import { TagPicker, type SharedTag } from '@/tags';
 import { useTheme } from '@/theme';
 
 import { AddToTasksSheet } from '../tasks/AddToTasksSheet';
 import { NoteConflictSheet } from './NoteConflictSheet';
 import { NoteInfoSheet, NoteInfoSidePanel } from './NoteInfoPanel';
 import { NoteTemplateSheet, type NoteTemplateSheetMode } from './NoteTemplateSheet';
-import { NotesActionSheet, type NotesSheetAction } from './NotesActionSheet';
 import {
   UNTITLED_NOTE_PLACEHOLDER,
   createNoteEditorController,
@@ -54,9 +58,12 @@ import {
 } from './note-editor-controller';
 import type { NoteOutlineHeading } from './note-info';
 import { createNoteShareActions, noteShareFileName, type NoteShareActions } from './note-share';
+import { duplicateNote } from './notes-mutations';
 import {
   NEEDS_CONNECTION_LABEL,
+  applyInlineNoteTags,
   buildNotesFolderTree,
+  extractNoteTagsFromMarkdown,
   type NoteFolder,
   type NoteListItem,
   type NotesFolderTreeNode,
@@ -119,6 +126,7 @@ export interface NoteEditorPaneProps {
   /** Resolves once moved, so the editor can pick up the new folder, path and ETag. */
   readonly onMove: (note: NoteListItem, folder: NoteFolder) => void | Promise<unknown>;
   readonly onFilterTag?: (tag: string) => void;
+  readonly tagSuggestions?: readonly SharedTag[];
   readonly notify: (message: string, isError?: boolean) => void;
   /** Overrides for tests. */
   readonly shareActions?: NoteShareActions;
@@ -224,6 +232,7 @@ export function NoteEditorPane({
   onDelete,
   onMove,
   onFilterTag,
+  tagSuggestions,
   notify,
   shareActions: shareActionsProp,
   navigateToHref = navigateToDriveFolderHref,
@@ -233,6 +242,7 @@ export function NoteEditorPane({
 }: NoteEditorPaneProps) {
   const coreRuntime = useOptionalCoreRuntime();
   const mobileRuntime = useOptionalMobileRuntime();
+  const queryClient = useContext(QueryClientContext) ?? null;
   const layout = useResponsiveLayout();
   const { theme, effectiveSurface } = useTheme();
   const { colors, radii, spacing, surfaceMetrics, typography } = theme;
@@ -356,6 +366,8 @@ export function NoteEditorPane({
   const [menu, setMenu] = useState<'none' | 'actions' | 'share' | 'move'>('none');
   const [shareLinkOpen, setShareLinkOpen] = useState(false);
   const [addToTasksOpen, setAddToTasksOpen] = useState(false);
+  const [tagging, setTagging] = useState(false);
+  const [pickerTags, setPickerTags] = useState<string[] | null>(null);
   const [templateMode, setTemplateMode] = useState<NoteTemplateSheetMode | null>(null);
   const [templateChipHeight, setTemplateChipHeight] = useState(0);
   const [conflictDismissed, setConflictDismissed] = useState(false);
@@ -439,96 +451,24 @@ export function NoteEditorPane({
 
   const exists = noteId !== null;
   const onServer = snapshot.serverNoteId !== null;
+  const editable = snapshot.phase !== 'unavailable' && snapshot.phase !== 'error' && snapshot.phase !== 'missing';
   const shownTitle = titleText.trim() || snapshot.title || UNTITLED_NOTE_PLACEHOLDER;
 
-  const menuActions: NotesSheetAction[] = [
-    { id: 'share', label: 'Share', icon: Share2 },
-    {
-      id: 'add-to-tasks',
-      label: 'Add to Tasks',
-      icon: ListPlus,
-      disabled: !onServer,
-      ...(onServer ? {} : { detail: 'Available once this note syncs' }),
-    },
-    listItem?.pinned ? { id: 'unpin', label: 'Unpin', icon: PinOff } : { id: 'pin', label: 'Pin', icon: Pin },
-    {
-      id: 'move',
-      label: 'Move',
-      icon: FolderInput,
-      disabled: isOffline || !onServer,
-      ...(isOffline ? { detail: NEEDS_CONNECTION_LABEL } : {}),
-    },
-    {
-      id: 'show-in-drive',
-      label: 'Show in Drive',
-      icon: FolderOpen,
-      disabled: !onServer,
-    },
-    ...(templatesEnabled
-      ? [
-          {
-            id: 'insert-template',
-            label: 'Insert template',
-            icon: LayoutTemplate,
-            disabled: isOffline,
-            ...(isOffline ? { detail: NEEDS_CONNECTION_LABEL } : {}),
-          },
-        ]
-      : []),
-    { id: 'delete', label: 'Delete', icon: Trash2, destructive: true },
-  ];
-
-  const shareChoices: NotesSheetAction[] = [
-    ...(shareLinksAvailable
-      ? [
-          {
-            id: 'share-link',
-            label: 'Share Link',
-            icon: Link2,
-            disabled: isOffline,
-            ...(isOffline ? { detail: NEEDS_CONNECTION_LABEL } : {}),
-          },
-        ]
-      : []),
-    { id: 'share-text', label: 'Share as text', icon: MessageSquareText },
-    { id: 'share-md', label: 'Share .md file', icon: FileDown },
-  ];
-
-  const folderTree = useMemo(() => buildNotesFolderTree(folders), [folders]);
-  const moveTargets = useMemo(() => {
-    const rows: NotesSheetAction[] = [];
-    const walk = (nodes: readonly NotesFolderTreeNode[]) => {
-      for (const node of nodes) {
-        const current = node.folder.id === snapshot.doc?.parent_id;
-        rows.push({
-          id: node.folder.id,
-          label: node.folder.name,
-          depth: node.depth,
-          disabled: current,
-          ...(current ? { detail: 'Current folder' } : {}),
-        });
-        walk(node.children);
-      }
-    };
-    const root = folders[0];
-    if (root) {
-      rows.push({
-        id: root.id,
-        label: root.name,
-        disabled: root.id === snapshot.doc?.parent_id,
-        ...(root.id === snapshot.doc?.parent_id ? { detail: 'Current folder' } : {}),
-      });
+  const bodyLoaded =
+    snapshot.phase !== 'loading' || snapshot.source.revision > 0 || snapshot.draft.length > 0;
+  const noteTags = useMemo(() => {
+    if (bodyLoaded) {
+      return extractNoteTagsFromMarkdown(snapshot.draft);
     }
-    walk(folderTree);
-    return rows;
-  }, [folderTree, folders, snapshot.doc?.parent_id]);
+    return listItem?.tags ?? [];
+  }, [bodyLoaded, listItem?.tags, snapshot.draft]);
 
   /** Takes the editor's latest text (its change events are debounced), then saves it. */
-  const flushEditor = async () => {
+  const flushEditor = useCallback(async () => {
     const markdown = await editorRef.current?.flushMarkdown().catch(() => undefined);
     if (markdown !== undefined && markdown !== controller?.getSnapshot().draft) controller?.setContent(markdown);
     await controller?.flush();
-  };
+  }, [controller]);
 
   const flushEditorRef = useRef(flushEditor);
   useEffect(() => {
@@ -549,24 +489,106 @@ export function NoteEditorPane({
     }
   };
 
-  const handleMenu = (id: string) => {
-    if (id === 'share') {
-      setMenu('share');
-      return;
+  const handleDuplicate = async () => {
+    if (!listItem || !onServer) return;
+    try {
+      await flushEditor();
+      const created = await duplicateNote(
+        { apiClient, isOffline, queueEngine, stagingStore, cacheStore, queryClient },
+        listItem,
+      );
+      latestRef.current.onListsChanged?.();
+      notify(`Duplicated “${shownTitle}”`);
+      onOpenNote(created.id);
+    } catch (error) {
+      notify(error instanceof Error ? error.message : 'Could not duplicate this note.', true);
     }
-    setMenu('none');
-    switch (id) {
-      case 'add-to-tasks':
-        setAddToTasksOpen(true);
-        return;
-      case 'pin':
-      case 'unpin':
-        if (listItem) onTogglePin(listItem);
-        return;
-      case 'move':
-        setMenu('move');
-        return;
-      case 'show-in-drive':
+  };
+
+  const openTagPicker = async () => {
+    const markdown = await editorRef.current?.flushMarkdown().catch(() => undefined);
+    if (markdown !== undefined && markdown !== controller?.getSnapshot().draft) {
+      controller?.setContent(markdown);
+    }
+    setPickerTags(null);
+    setTagging(true);
+  };
+
+  const menuActions: ActionSheetAction[] = [
+    {
+      id: 'share',
+      testID: 'note-actions-sheet-share',
+      label: 'Share',
+      icon: Share2,
+      dismissOnPress: false,
+      onPress: () => setMenu('share'),
+    },
+    {
+      id: 'add-to-tasks',
+      testID: 'note-actions-sheet-add-to-tasks',
+      label: 'Add to Tasks',
+      icon: ListPlus,
+      disabled: !onServer,
+      ...(onServer ? {} : { detail: 'Available once this note syncs' }),
+      onPress: () => setAddToTasksOpen(true),
+    },
+    listItem?.pinned
+      ? {
+          id: 'unpin',
+          testID: 'note-actions-sheet-unpin',
+          label: 'Unpin',
+          icon: PinOff,
+          onPress: () => {
+            if (listItem) onTogglePin(listItem);
+          },
+        }
+      : {
+          id: 'pin',
+          testID: 'note-actions-sheet-pin',
+          label: 'Pin',
+          icon: Pin,
+          onPress: () => {
+            if (listItem) onTogglePin(listItem);
+          },
+        },
+    {
+      id: 'tag',
+      testID: 'note-actions-sheet-tag',
+      label: 'Tag…',
+      icon: Tag,
+      disabled: !editable,
+      onPress: () => void openTagPicker(),
+    },
+    {
+      id: 'move',
+      testID: 'note-actions-sheet-move',
+      label: 'Move',
+      icon: FolderInput,
+      disabled: isOffline || !onServer,
+      ...(isOffline ? { detail: NEEDS_CONNECTION_LABEL } : {}),
+      dismissOnPress: false,
+      onPress: () => setMenu('move'),
+    },
+    {
+      id: 'duplicate',
+      testID: 'note-actions-sheet-duplicate',
+      label: 'Duplicate',
+      icon: Copy,
+      disabled: isOffline || !onServer,
+      ...(isOffline
+        ? { detail: NEEDS_CONNECTION_LABEL }
+        : !onServer
+          ? { detail: 'Available once this note syncs' }
+          : {}),
+      onPress: () => void handleDuplicate(),
+    },
+    {
+      id: 'show-in-drive',
+      testID: 'note-actions-sheet-show-in-drive',
+      label: 'Show in Drive',
+      icon: FolderOpen,
+      disabled: !onServer,
+      onPress: () => {
         if (snapshot.serverNoteId) {
           const href = buildDriveFolderHref({
             folderId: snapshot.doc?.parent_id ?? null,
@@ -577,32 +599,122 @@ export function NoteEditorPane({
             .catch(() => undefined)
             .finally(() => navigateToHref(href));
         }
-        return;
-      case 'insert-template':
-        templateFromCommandRef.current = false;
-        setTemplateMode({ kind: 'insert' });
-        return;
-      case 'delete':
+      },
+    },
+    ...(templatesEnabled
+      ? [
+          {
+            id: 'insert-template',
+            testID: 'note-actions-sheet-insert-template',
+            label: 'Insert template',
+            icon: LayoutTemplate,
+            disabled: isOffline,
+            ...(isOffline ? { detail: NEEDS_CONNECTION_LABEL } : {}),
+            onPress: () => {
+              templateFromCommandRef.current = false;
+              setTemplateMode({ kind: 'insert' });
+            },
+          },
+        ]
+      : []),
+    {
+      id: 'delete',
+      testID: 'note-actions-sheet-delete',
+      label: 'Delete',
+      icon: Trash2,
+      tone: 'danger',
+      onPress: () => {
         if (listItem) onDelete(listItem);
-        return;
-    }
-  };
+      },
+    },
+  ];
 
-  const handleShare = (id: string) => {
-    setMenu('none');
-    // Read after `runShare` has taken the editor's last keystrokes.
-    const markdown = () => controller?.getSnapshot().draft ?? snapshot.draft;
-    if (id === 'share-link') {
-      setShareLinkOpen(true);
-    } else if (id === 'share-text') {
-      void runShare(() => shareActions.shareText(shownTitle, markdown()), 'Could not share this note.');
-    } else if (id === 'share-md') {
-      void runShare(
-        () => shareActions.shareMarkdownFile(noteShareFileName(snapshot.doc?.title ?? shownTitle), markdown()),
-        'Could not share the .md file.',
-      );
+  const shareChoices: ActionSheetAction[] = [
+    ...(shareLinksAvailable
+      ? [
+          {
+            id: 'share-link',
+            testID: 'note-share-sheet-share-link',
+            label: 'Share Link',
+            icon: Link2,
+            disabled: isOffline,
+            ...(isOffline ? { detail: NEEDS_CONNECTION_LABEL } : {}),
+            onPress: () => setShareLinkOpen(true),
+          },
+        ]
+      : []),
+    {
+      id: 'share-text',
+      testID: 'note-share-sheet-share-text',
+      label: 'Share as text',
+      icon: MessageSquareText,
+      onPress: () => {
+        const markdown = () => controller?.getSnapshot().draft ?? snapshot.draft;
+        void runShare(() => shareActions.shareText(shownTitle, markdown()), 'Could not share this note.');
+      },
+    },
+    {
+      id: 'share-md',
+      testID: 'note-share-sheet-share-md',
+      label: 'Share .md file',
+      icon: FileDown,
+      onPress: () => {
+        const markdown = () => controller?.getSnapshot().draft ?? snapshot.draft;
+        void runShare(
+          () => shareActions.shareMarkdownFile(noteShareFileName(snapshot.doc?.title ?? shownTitle), markdown()),
+          'Could not share the .md file.',
+        );
+      },
+    },
+  ];
+
+  const folderTree = useMemo(() => buildNotesFolderTree(folders), [folders]);
+  const moveFolderRows = useMemo(() => {
+    const rows: {
+      readonly folder: NoteFolder;
+      readonly current: boolean;
+      readonly detail?: string;
+    }[] = [];
+    const rootFolder = folders[0];
+    if (rootFolder) {
+      const current = rootFolder.id === snapshot.doc?.parent_id;
+      rows.push({
+        folder: rootFolder,
+        current,
+        ...(current ? { detail: 'Current folder' } : {}),
+      });
     }
-  };
+    const walk = (nodes: readonly NotesFolderTreeNode[], trail: readonly string[]) => {
+      for (const node of nodes) {
+        const current = node.folder.id === snapshot.doc?.parent_id;
+        const parentHint = trail.length > 0 ? trail.join(' / ') : undefined;
+        rows.push({
+          folder: node.folder,
+          current,
+          detail: current ? 'Current folder' : parentHint,
+        });
+        walk(node.children, [...trail, node.folder.name]);
+      }
+    };
+    walk(folderTree, []);
+    return rows;
+  }, [folderTree, folders, snapshot.doc?.parent_id]);
+
+  const handleMoveToFolder = useCallback(
+    (folder: NoteFolder) => {
+      if (!listItem) return;
+      void (async () => {
+        const markdown = await editorRef.current?.flushMarkdown().catch(() => undefined);
+        if (markdown !== undefined && markdown !== controller?.getSnapshot().draft) {
+          controller?.setContent(markdown);
+        }
+        await controller?.flush().catch(() => undefined);
+        await onMove(listItem, folder);
+        controller?.refresh();
+      })();
+    },
+    [controller, listItem, onMove],
+  );
 
   // Notices from the save engine (rename link updates, conflict copies) surface as banners.
   useEffect(() => {
@@ -617,7 +729,6 @@ export function NoteEditorPane({
   const maxWidth = isTablet ? EDITOR_MAX_WIDTH[preferences.editorWidth] : undefined;
   const horizontalPadding = surfaceMetrics.contentPaddingHorizontal;
   const status = statusLabel(snapshot);
-  const editable = snapshot.phase !== 'unavailable' && snapshot.phase !== 'error' && snapshot.phase !== 'missing';
   const showEditor = controller !== null && (snapshot.phase !== 'loading' || snapshot.source.revision > 0);
   const toolbarRadius = effectiveSurface === 'flat' ? radii.xs : radii.sm;
 
@@ -862,40 +973,55 @@ export function NoteEditorPane({
         <NoteInfoSheet visible={infoOpen && exists} onDismiss={() => setInfoOpen(false)} {...infoProps} />
       ) : null}
 
-      <NotesActionSheet
+      <ActionSheet
         visible={menu === 'actions'}
         title={shownTitle}
         actions={menuActions}
-        onSelect={handleMenu}
         onDismiss={() => setMenu('none')}
         testID="note-actions-sheet"
       />
-      <NotesActionSheet
+      <ActionSheet
         visible={menu === 'share'}
         title="Share"
         subtitle={shownTitle}
         actions={shareChoices}
-        onSelect={handleShare}
         onDismiss={() => setMenu('none')}
         testID="note-share-sheet"
       />
-      <NotesActionSheet
+      <NoteMoveFolderSheet
         visible={menu === 'move'}
-        title="Move to folder"
         subtitle={shownTitle}
-        actions={moveTargets}
-        onSelect={(folderId) => {
-          setMenu('none');
-          const folder = folders.find((f) => f.id === folderId);
-          if (!folder || !listItem) return;
-          void (async () => {
-            await flushEditor().catch(() => undefined);
-            await onMove(listItem, folder);
-            controller?.refresh();
-          })();
-        }}
+        rows={moveFolderRows}
+        onSelectFolder={handleMoveToFolder}
         onDismiss={() => setMenu('none')}
-        testID="note-move-sheet"
+      />
+      <TagPicker
+        testID="note-editor-tag-picker"
+        visible={tagging}
+        title={`Tag “${shownTitle}”`}
+        selectedTags={pickerTags ?? noteTags}
+        apiClient={apiClient}
+        suggestions={tagSuggestions}
+        isOffline={isOffline}
+        onChange={(next) => setPickerTags(next)}
+        onToggleTag={(tag, selected) => {
+          if (!controller) return;
+          const currentDraft = controller.getSnapshot().draft;
+          const existing = extractNoteTagsFromMarkdown(currentDraft);
+          const next = applyInlineNoteTags(
+            currentDraft,
+            selected ? [tag] : [],
+            selected ? [] : [tag],
+            existing,
+          );
+          if (next !== currentDraft) {
+            controller.replaceContent(next);
+          }
+        }}
+        onClose={() => {
+          setTagging(false);
+          setPickerTags(null);
+        }}
       />
       <ShareLinkSheet
         visible={shareLinkOpen && onServer}
@@ -971,6 +1097,44 @@ export function NoteEditorPane({
         </Pressable>
       ) : null}
     </View>
+  );
+}
+
+function NoteMoveFolderSheet({
+  visible,
+  subtitle,
+  rows,
+  onSelectFolder,
+  onDismiss,
+}: {
+  readonly visible: boolean;
+  readonly subtitle: string;
+  readonly rows: readonly {
+    readonly folder: NoteFolder;
+    readonly current: boolean;
+    readonly detail?: string;
+  }[];
+  readonly onSelectFolder: (folder: NoteFolder) => void;
+  readonly onDismiss: () => void;
+}) {
+  const actions: ActionSheetAction[] = rows.map((row) => ({
+    id: row.folder.id,
+    testID: `note-move-sheet-${row.folder.id}`,
+    label: row.folder.name,
+    icon: Folder,
+    disabled: row.current,
+    ...(row.detail ? { detail: row.detail } : {}),
+    onPress: () => onSelectFolder(row.folder),
+  }));
+  return (
+    <ActionSheet
+      visible={visible}
+      title="Move to folder"
+      subtitle={subtitle}
+      actions={actions}
+      onDismiss={onDismiss}
+      testID="note-move-sheet"
+    />
   );
 }
 

@@ -8,14 +8,25 @@ import {
   Wifi,
   X,
 } from 'lucide-react-native';
-import React, { useSyncExternalStore } from 'react';
+import React, { useState, useSyncExternalStore } from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
 
-import type { DownloadJob, UploadJob } from '@/storage';
-import { SwipeDismissSheet, SwipeDismissSheetFlatList } from '@/surfaces';
+import {
+  ACTIVE_DOWNLOAD_JOB_STATUSES,
+  ACTIVE_UPLOAD_JOB_STATUSES,
+  type DownloadJob,
+  type UploadJob,
+} from '@/storage';
+import { AnimatedProgressBar, SwipeDismissSheet, SwipeDismissSheetFlatList } from '@/surfaces';
 import { chromeMetrics, useTheme } from '@/theme';
 
-import { describeOfflineConfirmRequest, type DriveOfflineConfirmRequest } from './drive-offline-handlers';
+import {
+  DRIVE_TRANSFERS_INDICATOR_PROGRESS_KEY,
+  describeOfflineConfirmRequest,
+  driveDownloadProgressKey,
+  driveUploadProgressKey,
+  type DriveOfflineConfirmRequest,
+} from './drive-offline-handlers';
 import { formatDriveSize, pluralize } from './drive-logic';
 import type { DriveTransferManager, DriveTransfersSnapshot } from './drive-transfer-manager';
 
@@ -40,6 +51,177 @@ function transferFraction(done: number, total: number): number {
   return Math.max(0, Math.min(1, done / total));
 }
 
+const ACTIVE_UPLOAD_SET = new Set(ACTIVE_UPLOAD_JOB_STATUSES);
+const ACTIVE_DOWNLOAD_SET = new Set(ACTIVE_DOWNLOAD_JOB_STATUSES);
+const EMPTY_ID_SET: ReadonlySet<string> = new Set();
+
+interface IndicatorBatchState {
+  readonly generation: number;
+  readonly lastSnapshotBatchId: number | undefined;
+  readonly wasActive: boolean;
+  readonly jobIds: ReadonlySet<string>;
+  readonly maxFraction: number;
+}
+
+/**
+ * Computes aggregate batch bytes for `DriveTransfersIndicator`: when the manager
+ * already tracks batch totals (`snap.batchId !== undefined`), trusts those directly;
+ * otherwise (synthetic snapshots in tests), includes completed jobs belonging to the
+ * current active batch so sequential multi-file folder downloads advance smoothly
+ * from 0% -> 100% without snapping back as individual files complete.
+ */
+function computeIndicatorBatchFraction(
+  snap: DriveTransfersSnapshot,
+  batchJobIds: ReadonlySet<string>,
+): { readonly fraction: number; readonly totalBytes: number } {
+  if (snap.batchId !== undefined) {
+    return {
+      fraction: transferFraction(snap.transferredBytes, snap.totalBytes),
+      totalBytes: snap.totalBytes,
+    };
+  }
+  let totalBytes = 0;
+  let transferredBytes = 0;
+  for (const job of snap.uploads) {
+    if (!batchJobIds.has(job.id)) continue;
+    if (ACTIVE_UPLOAD_SET.has(job.status)) {
+      totalBytes += job.byteSize;
+      transferredBytes += Math.min(job.bytesUploaded, job.byteSize);
+    } else if (job.status === 'completed') {
+      totalBytes += job.byteSize;
+      transferredBytes += job.byteSize;
+    }
+  }
+  for (const job of snap.downloads) {
+    if (!batchJobIds.has(job.id)) continue;
+    if (ACTIVE_DOWNLOAD_SET.has(job.status)) {
+      totalBytes += job.byteSize;
+      transferredBytes += Math.min(job.bytesDownloaded, job.byteSize);
+    } else if (job.status === 'completed') {
+      totalBytes += job.byteSize;
+      transferredBytes += job.byteSize;
+    }
+  }
+  if (totalBytes <= 0 && snap.totalBytes > 0) {
+    return {
+      fraction: transferFraction(snap.transferredBytes, snap.totalBytes),
+      totalBytes: snap.totalBytes,
+    };
+  }
+  return {
+    fraction: transferFraction(transferredBytes, totalBytes),
+    totalBytes,
+  };
+}
+
+function advanceIndicatorBatchState(
+  prev: IndicatorBatchState,
+  snap: DriveTransfersSnapshot,
+): { readonly next: IndicatorBatchState; readonly changed: boolean; readonly totalBytes: number } {
+  if (snap.activeCount === 0) {
+    if (!prev.wasActive && prev.jobIds.size === 0 && prev.maxFraction === 0) {
+      return { next: prev, changed: false, totalBytes: snap.totalBytes };
+    }
+    return {
+      next: {
+        generation: prev.generation,
+        lastSnapshotBatchId: snap.batchId,
+        wasActive: false,
+        jobIds: EMPTY_ID_SET,
+        maxFraction: 0,
+      },
+      changed: true,
+      totalBytes: snap.totalBytes,
+    };
+  }
+
+  let overlapsPreviousBatch = false;
+  if (prev.wasActive && prev.jobIds.size > 0) {
+    for (const job of snap.uploads) {
+      if (job.status !== 'cancelled' && prev.jobIds.has(job.id)) {
+        overlapsPreviousBatch = true;
+        break;
+      }
+    }
+    if (!overlapsPreviousBatch) {
+      for (const job of snap.downloads) {
+        if (job.status !== 'cancelled' && prev.jobIds.has(job.id)) {
+          overlapsPreviousBatch = true;
+          break;
+        }
+      }
+    }
+  }
+
+  const batchIdChanged =
+    snap.batchId !== undefined &&
+    prev.lastSnapshotBatchId !== undefined &&
+    snap.batchId !== prev.lastSnapshotBatchId;
+  const startingNewBatch =
+    !prev.wasActive ||
+    batchIdChanged ||
+    (prev.jobIds.size > 0 && !overlapsPreviousBatch);
+
+  let nextJobIds: ReadonlySet<string>;
+  let jobIdsChanged = false;
+  if (startingNewBatch) {
+    const fresh = new Set<string>();
+    for (const job of snap.uploads) {
+      if (ACTIVE_UPLOAD_SET.has(job.status)) fresh.add(job.id);
+    }
+    for (const job of snap.downloads) {
+      if (ACTIVE_DOWNLOAD_SET.has(job.status)) fresh.add(job.id);
+    }
+    nextJobIds = fresh;
+    jobIdsChanged = true;
+  } else {
+    let mutable: Set<string> | null = null;
+    for (const job of snap.uploads) {
+      if (ACTIVE_UPLOAD_SET.has(job.status) && !prev.jobIds.has(job.id)) {
+        mutable ??= new Set(prev.jobIds);
+        mutable.add(job.id);
+      } else if (job.status === 'cancelled' && prev.jobIds.has(job.id)) {
+        mutable ??= new Set(prev.jobIds);
+        mutable.delete(job.id);
+      }
+    }
+    for (const job of snap.downloads) {
+      if (ACTIVE_DOWNLOAD_SET.has(job.status) && !prev.jobIds.has(job.id)) {
+        mutable ??= new Set(prev.jobIds);
+        mutable.add(job.id);
+      } else if (job.status === 'cancelled' && prev.jobIds.has(job.id)) {
+        mutable ??= new Set(prev.jobIds);
+        mutable.delete(job.id);
+      }
+    }
+    nextJobIds = mutable ?? prev.jobIds;
+    jobIdsChanged = mutable !== null;
+  }
+
+  const { fraction, totalBytes } = computeIndicatorBatchFraction(snap, nextJobIds);
+  const nextGeneration = startingNewBatch ? prev.generation + 1 : prev.generation;
+  const nextMaxFraction = startingNewBatch ? fraction : Math.max(prev.maxFraction, fraction);
+  const changed =
+    startingNewBatch ||
+    jobIdsChanged ||
+    nextMaxFraction !== prev.maxFraction ||
+    prev.lastSnapshotBatchId !== snap.batchId;
+
+  return {
+    next: changed
+      ? {
+          generation: nextGeneration,
+          lastSnapshotBatchId: snap.batchId,
+          wasActive: true,
+          jobIds: nextJobIds,
+          maxFraction: nextMaxFraction,
+        }
+      : prev,
+    changed,
+    totalBytes,
+  };
+}
+
 // --- Inline Drive progress indicator ----------------------------------------
 
 export interface DriveTransfersIndicatorProps {
@@ -56,12 +238,28 @@ export function DriveTransfersIndicator({ manager, onPress }: DriveTransfersIndi
   const { colors, radii, spacing, typography } = theme;
   const snap = useTransfersSnapshot(manager);
 
+  const [batchState, setBatchState] = useState<IndicatorBatchState>(() => {
+    const initial: IndicatorBatchState = {
+      generation: 0,
+      lastSnapshotBatchId: undefined,
+      wasActive: false,
+      jobIds: EMPTY_ID_SET,
+      maxFraction: 0,
+    };
+    return advanceIndicatorBatchState(initial, snap).next;
+  });
+
+  const { next: resolvedBatch, changed, totalBytes } = advanceIndicatorBatchState(batchState, snap);
+  if (changed) {
+    setBatchState(resolvedBatch);
+  }
+
   if (snap.activeCount === 0 && snap.attentionCount === 0) {
     return null;
   }
 
-  const fraction = transferFraction(snap.transferredBytes, snap.totalBytes);
-  const percent = Math.round(fraction * 100);
+  const displayFraction = resolvedBatch.maxFraction;
+  const percent = Math.round(displayFraction * 100);
   const headline =
     snap.attentionCount > 0
       ? `${pluralize(snap.attentionCount, 'transfer needs', 'transfers need')} attention`
@@ -106,19 +304,18 @@ export function DriveTransfersIndicator({ manager, onPress }: DriveTransfersIndi
         </Text>
         <Text style={[typography.caption, { color: accent, fontWeight: '600' }]}>View</Text>
       </View>
-      {snap.totalBytes > 0 && snap.activeCount > 0 ? (
-        <View style={[styles.track, { backgroundColor: colors.borderHairline, borderRadius: radii.xs }]}>
-          <View
-            style={[
-              styles.fill,
-              {
-                width: `${percent}%`,
-                backgroundColor: accent,
-                borderRadius: radii.xs,
-              },
-            ]}
-          />
-        </View>
+      {totalBytes > 0 && snap.activeCount > 0 ? (
+        <AnimatedProgressBar
+          testID="drive-transfers-indicator-progress"
+          progress={displayFraction}
+          progressKey={DRIVE_TRANSFERS_INDICATOR_PROGRESS_KEY}
+          resetKey={resolvedBatch.generation}
+          height={4}
+          trackColor={colors.borderHairline}
+          fillColor={accent}
+          borderRadius={radii.xs}
+          accessibilityLabel={`Transfers progress ${percent}%`}
+        />
       ) : null}
     </Pressable>
   );
@@ -261,7 +458,6 @@ function UploadTransferRow({
   const { theme } = useTheme();
   const { colors, radii, spacing, typography } = theme;
   const fraction = transferFraction(job.bytesUploaded, job.byteSize);
-  const percent = Math.round(fraction * 100);
   const isTerminal = job.status === 'completed' || job.status === 'cancelled';
 
   const statusLine =
@@ -313,14 +509,17 @@ function UploadTransferRow({
       </View>
 
       {job.status === 'uploading' || job.status === 'paused' ? (
-        <View style={[styles.track, { backgroundColor: colors.borderHairline, borderRadius: radii.xs }]}>
-          <View
-            style={[
-              styles.fill,
-              { width: `${percent}%`, backgroundColor: colors.accent, borderRadius: radii.xs },
-            ]}
-          />
-        </View>
+        <AnimatedProgressBar
+          testID={`transfer-upload-${job.id}-progress`}
+          progress={fraction}
+          progressKey={driveUploadProgressKey(job.id)}
+          resetKey={job.attemptCount}
+          height={4}
+          trackColor={colors.borderHairline}
+          fillColor={colors.accent}
+          borderRadius={radii.xs}
+          accessibilityLabel={`Upload progress for ${job.filename}`}
+        />
       ) : null}
 
       {!isTerminal ? (
@@ -396,7 +595,6 @@ function DownloadTransferRow({
   const { theme } = useTheme();
   const { colors, radii, spacing, typography } = theme;
   const fraction = transferFraction(job.bytesDownloaded, job.byteSize);
-  const percent = Math.round(fraction * 100);
   const isTerminal = job.status === 'completed' || job.status === 'cancelled';
 
   const statusLine =
@@ -446,14 +644,17 @@ function DownloadTransferRow({
       </View>
 
       {job.status === 'downloading' || job.status === 'paused' ? (
-        <View style={[styles.track, { backgroundColor: colors.borderHairline, borderRadius: radii.xs }]}>
-          <View
-            style={[
-              styles.fill,
-              { width: `${percent}%`, backgroundColor: colors.accent, borderRadius: radii.xs },
-            ]}
-          />
-        </View>
+        <AnimatedProgressBar
+          testID={`transfer-download-${job.id}-progress`}
+          progress={fraction}
+          progressKey={driveDownloadProgressKey(job.id)}
+          resetKey={job.attemptCount}
+          height={4}
+          trackColor={colors.borderHairline}
+          fillColor={colors.accent}
+          borderRadius={radii.xs}
+          accessibilityLabel={`Offline download progress for ${downloadDisplayName(job)}`}
+        />
       ) : null}
 
       {!isTerminal ? (
@@ -675,13 +876,6 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: 8,
-  },
-  track: {
-    height: 4,
-    overflow: 'hidden',
-  },
-  fill: {
-    height: 4,
   },
   sheetRoot: {
     flex: 1,
