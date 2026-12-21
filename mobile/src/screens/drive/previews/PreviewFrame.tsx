@@ -1,9 +1,10 @@
 import { Info, Share2, X } from 'lucide-react-native';
 import React from 'react';
 import { ActivityIndicator, Modal, Pressable, StyleSheet, Text, View } from 'react-native';
-import { SafeAreaView } from 'react-native-safe-area-context';
+import { GestureHandlerRootView } from 'react-native-gesture-handler';
+import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
 
-import { MODAL_SUPPORTED_ORIENTATIONS } from '@/surfaces';
+import { MODAL_SUPPORTED_ORIENTATIONS, shadowTokenToStyle } from '@/surfaces';
 import { chromeMetrics, useTheme } from '@/theme';
 
 import type { DriveItem } from '../drive-logic';
@@ -24,12 +25,26 @@ export interface PreviewFrameProps {
   readonly toolbarActions?: React.ReactNode;
   /** Hides the toolbar (tap-to-hide chrome in the image pager). */
   readonly chromeHidden?: boolean;
+  /**
+   * Draws the toolbar over the body instead of above it, so hiding it never moves the
+   * content (the image pager).
+   */
+  readonly overlayChrome?: boolean;
+  /**
+   * Frames a `canvas` body as the Work Surface on tablets (inset card, hybrid card, flat
+   * edge to edge). `false` when the body draws its own frame (the Markdown editor).
+   */
+  readonly frameBody?: boolean;
+  /** Called once the Modal has finished presenting (before then, native sheets can't stack on it). */
+  readonly onShown?: () => void;
   readonly children: React.ReactNode;
   readonly testID?: string;
 }
 
 const MEDIA_FG = '#ffffff';
 const MEDIA_BG = '#000000';
+const OVERLAY_BG = 'rgba(0,0,0,0.55)';
+const TOOLBAR_HEIGHT = 52;
 
 /**
  * Full-screen frame every Drive preview shares: Close, the file name, Share / Export and
@@ -45,13 +60,23 @@ export function PreviewFrame({
   shareBusy = false,
   notice,
   chromeHidden = false,
+  overlayChrome = false,
+  frameBody = true,
+  onShown,
   toolbarActions,
   children,
   testID = 'drive-preview',
 }: PreviewFrameProps) {
   const { theme } = useTheme();
-  const { colors, radii, spacing, typography } = theme;
+  const { colors, radii, shadows, spacing, surfaceMetrics, typography } = theme;
   const media = tone === 'media';
+  // Canvas previews follow the Surface style on tablets: inset and hybrid float the body
+  // as a card on the chrome, flat runs it edge to edge under a hairline. Phones get margin 0.
+  const framed = !media && frameBody;
+  const floating = framed && surfaceMetrics.workSurfaceMargin > 0;
+  const chromeOnCanvas = !media && !floating && (frameBody || surfaceMetrics.workSurfaceMargin === 0);
+  const insets = useSafeAreaInsets();
+  const rootBg = media ? MEDIA_BG : chromeOnCanvas ? colors.bgCanvas : colors.bgChrome;
   const fg = media ? MEDIA_FG : colors.textPrimary;
   const muted = media ? 'rgba(255,255,255,0.72)' : colors.textSecondary;
   const pressedBg = media ? 'rgba(255,255,255,0.16)' : colors.bgHover;
@@ -79,26 +104,32 @@ export function PreviewFrame({
 
   return (
     <Modal
+      testID={`${testID}-modal`}
       visible
       animationType="slide"
       presentationStyle="fullScreen"
       supportedOrientations={MODAL_SUPPORTED_ORIENTATIONS}
       statusBarTranslucent={media}
       onRequestClose={onClose}
+      onShow={onShown}
     >
+      {/* A Modal is its own native root: gestures inside it need their own handler root. */}
+      <GestureHandlerRootView style={styles.root}>
       <SafeAreaView
         testID={testID}
-        edges={media ? ['top', 'left', 'right'] : undefined}
-        style={[styles.root, { backgroundColor: media ? MEDIA_BG : colors.bgCanvas }]}
+        edges={overlayChrome ? ['left', 'right'] : media ? ['top', 'left', 'right'] : undefined}
+        style={[styles.root, { backgroundColor: rootBg }]}
       >
         {chromeHidden ? null : (
           <View
             style={[
               styles.toolbar,
               {
-                borderBottomColor: media ? 'transparent' : colors.borderHairline,
+                borderBottomWidth: media || floating ? 0 : StyleSheet.hairlineWidth,
+                borderBottomColor: colors.borderHairline,
                 paddingHorizontal: spacing.sm,
               },
+              overlayChrome && [styles.overlay, { paddingTop: insets.top, backgroundColor: OVERLAY_BG }],
             ]}
           >
             {iconButton('close', 'Close preview', <X size={22} color={fg} />, onClose)}
@@ -125,13 +156,37 @@ export function PreviewFrame({
               typography.caption,
               styles.notice,
               { color: media ? MEDIA_FG : colors.textSecondary, paddingHorizontal: spacing.lg, paddingVertical: spacing.xs },
+              overlayChrome && [styles.overlayNotice, { top: insets.top + TOOLBAR_HEIGHT, backgroundColor: OVERLAY_BG }],
             ]}
           >
             {notice}
           </Text>
         ) : null}
-        <View style={styles.body}>{children}</View>
+        {framed ? (
+          <View
+            testID={`${testID}-surface-${surfaceMetrics.kind}`}
+            style={[
+              styles.body,
+              {
+                backgroundColor: colors.bgCanvas,
+                margin: surfaceMetrics.workSurfaceMargin,
+                marginTop: floating ? 0 : undefined,
+                borderRadius: surfaceMetrics.workSurfaceRadius,
+                borderWidth: floating ? surfaceMetrics.workSurfaceBorderWidth : 0,
+                borderColor: colors.borderHairline,
+              },
+              floating && surfaceMetrics.workSurfaceUsesShadow ? shadowTokenToStyle(shadows.shadowSheet) : null,
+            ]}
+          >
+            <View style={[styles.body, floating && { borderRadius: surfaceMetrics.workSurfaceRadius, overflow: 'hidden' }]}>
+              {children}
+            </View>
+          </View>
+        ) : (
+          <View style={styles.body}>{children}</View>
+        )}
       </SafeAreaView>
+      </GestureHandlerRootView>
     </Modal>
   );
 }
@@ -219,7 +274,7 @@ const styles = StyleSheet.create({
     flex: 1,
   },
   toolbar: {
-    minHeight: 52,
+    minHeight: TOOLBAR_HEIGHT,
     borderBottomWidth: StyleSheet.hairlineWidth,
     flexDirection: 'row',
     alignItems: 'center',
@@ -244,6 +299,20 @@ const styles = StyleSheet.create({
   },
   body: {
     flex: 1,
+    minHeight: 0,
+  },
+  overlay: {
+    position: 'absolute',
+    top: 0,
+    left: 0,
+    right: 0,
+    zIndex: 2,
+  },
+  overlayNotice: {
+    position: 'absolute',
+    left: 0,
+    right: 0,
+    zIndex: 2,
   },
   message: {
     flex: 1,

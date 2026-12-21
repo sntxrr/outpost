@@ -22,9 +22,9 @@ function extensionOf(name: string): string {
   return name.slice(dot + 1).toLowerCase();
 }
 
+/** Files the Notes API edits: `.md` only (it refuses `.markdown`). */
 export function isMarkdownFileName(name: string): boolean {
-  const ext = extensionOf(name);
-  return ext === 'md' || ext === 'markdown';
+  return extensionOf(name) === 'md';
 }
 
 // Used only to pick a viewer before the server's content-inspected `handler` arrives
@@ -37,13 +37,13 @@ const TABLE_EXTENSIONS = new Set(['csv', 'tsv']);
 const TEXT_EXTENSIONS = new Set([
   'txt', 'log', 'json', 'yaml', 'yml', 'toml', 'ini', 'xml', 'html', 'htm', 'css', 'js', 'mjs', 'cjs', 'ts', 'tsx',
   'jsx', 'go', 'py', 'rb', 'rs', 'java', 'kt', 'swift', 'c', 'h', 'cpp', 'hpp', 'cs', 'php', 'sh', 'zsh', 'bash',
-  'sql', 'env', 'conf', 'cfg', 'diff', 'patch', 'svg',
+  'sql', 'env', 'conf', 'cfg', 'diff', 'patch', 'svg', 'markdown',
 ]);
 
 /** Best guess from the file name alone (offline, or before metadata loads). */
 export function previewKindFromName(name: string): DrivePreviewKind {
-  if (isMarkdownFileName(name)) return 'markdown';
   const ext = extensionOf(name);
+  if (ext === 'md') return 'markdown';
   if (ext === 'pdf') return 'pdf';
   if (ext === 'svg') return 'text';
   if (IMAGE_EXTENSIONS.has(ext)) return 'image';
@@ -56,13 +56,14 @@ export function previewKindFromName(name: string): DrivePreviewKind {
 
 /**
  * Picks the viewer. The server's content-inspected `handler` wins once known, except
- * that `.md` files always open in the editor.
+ * that `.md` files open in the editor. Hidden `.md` files can't be opened through the
+ * Notes API, so they open read-only as text.
  */
 export function resolveDrivePreviewKind(
-  item: Pick<DriveItem, 'name'>,
+  item: Pick<DriveItem, 'name'> & { readonly hidden?: boolean },
   metadata?: Pick<DrivePreviewMetadata, 'handler'> | null,
 ): DrivePreviewKind {
-  if (isMarkdownFileName(item.name)) return 'markdown';
+  if (isMarkdownFileName(item.name)) return item.hidden ? 'text' : 'markdown';
   switch (metadata?.handler) {
     case 'image':
       return 'image';

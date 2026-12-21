@@ -44,12 +44,15 @@ const mockAudioPlayer = {
   setActiveForLockScreen: jest.fn(),
   updateLockScreenMetadata: jest.fn(),
   clearLockScreenControls: jest.fn(),
+  replace: jest.fn(),
 };
+const PLAYING = { playing: true, currentTime: 30, duration: 200, didJustFinish: false, error: null as string | null };
+const mockAudioStatus = jest.fn(() => PLAYING);
 const mockUseAudioPlayer = jest.fn((_source: unknown, _options?: unknown) => mockAudioPlayer);
 const mockSetAudioMode = jest.fn(async (_mode: unknown) => undefined);
 jest.mock('expo-audio', () => ({
   useAudioPlayer: (source: unknown, options: unknown) => mockUseAudioPlayer(source, options),
-  useAudioPlayerStatus: () => ({ playing: true, currentTime: 30, duration: 200, didJustFinish: false }),
+  useAudioPlayerStatus: () => mockAudioStatus(),
   setAudioModeAsync: (mode: unknown) => mockSetAudioMode(mode),
 }));
 
@@ -77,6 +80,11 @@ jest.mock('../../../../modules/outpost-pdf-viewer/src', () => {
     OutpostPdfViewer: (props: Record<string, unknown>) => <View testID="drive-pdf-viewer" {...props} />,
   };
 });
+
+const mockOpenInAppLink = jest.fn((_uri: string, _options?: unknown) => ({ handled: true }));
+jest.mock('@/navigation', () => ({
+  openInAppLink: (uri: string, options?: unknown) => mockOpenInAppLink(uri, options),
+}));
 
 const mockEditorProps: Record<string, unknown>[] = [];
 const mockFlushMarkdown = jest.fn(async () => '');
@@ -146,8 +154,22 @@ interface RenderOptions {
   readonly isOffline?: boolean;
 }
 
-async function renderPreview({ item, siblings = [item], route = () => undefined, env = createFakeEnv(), isOffline = false }: RenderOptions) {
+const queryClients: QueryClient[] = [];
+
+/** The preview's Modal finished sliding in (the test renderer never fires `onShow` itself). */
+async function finishPresenting(testID: string) {
+  await fireEvent(screen.getByTestId(`${testID}-modal`), 'show');
+}
+
+async function renderPreview({
+  item,
+  siblings = [item],
+  route = () => undefined,
+  env = createFakeEnv(),
+  isOffline = false,
+}: RenderOptions) {
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: Infinity } } });
+  queryClients.push(queryClient);
   const api = createApi(route);
   const onClose = jest.fn();
   const onNavigate = jest.fn();
@@ -186,6 +208,8 @@ describe('Drive native previews', () => {
 
   afterEach(() => {
     Object.defineProperty(Platform, 'OS', { value: originalOS, configurable: true });
+    // Stop polling and pending queries so nothing outlives its test.
+    for (const client of queryClients.splice(0)) client.clear();
   });
 
   it('pages across the folder’s images, upgrading a pending display preview on preview.ready', async () => {
@@ -273,6 +297,10 @@ describe('Drive native previews', () => {
       route: (_m, path) => (path.endsWith('/metadata') ? json(metadataFor(pdf, { handler: 'pdf' })) : undefined),
     });
 
+    // Quick Look waits for the preview to finish sliding in, or iOS drops it.
+    await screen.findByTestId('drive-document-card');
+    expect(mockFile.preview).not.toHaveBeenCalled();
+    await finishPresenting('drive-document-preview');
     await waitFor(() => expect(mockFile.preview).toHaveBeenCalledTimes(1));
     expect(mockFile.preview).toHaveBeenCalledWith(
       expect.objectContaining({ uri: 'file:///cache/auto/drive-files/itm_pdf/Lease.pdf' }),
@@ -290,6 +318,7 @@ describe('Drive native previews', () => {
       route: (_m, path) =>
         path.endsWith('/metadata') ? json(metadataFor(deck, { handler: 'fallback', fallback_reason: 'office' })) : undefined,
     });
+    await finishPresenting('drive-document-preview');
 
     expect(await screen.findByText('No preview for this file on this device')).toBeTruthy();
     expect(mockFile.canPreview).toHaveBeenCalledWith(
@@ -305,6 +334,21 @@ describe('Drive native previews', () => {
         mimeType: 'application/octet-stream',
       }),
     );
+  });
+
+  it('offers Open again when Quick Look fails to open a file it supports', async () => {
+    const doc = driveFile('itm_doc', 'Report.docx');
+    mockFile.preview.mockRejectedValueOnce(new Error('presentation failed'));
+    await renderPreview({
+      item: doc,
+      route: (_m, path) => (path.endsWith('/metadata') ? json(metadataFor(doc, { handler: 'fallback' })) : undefined),
+    });
+    await finishPresenting('drive-document-preview');
+
+    expect(await screen.findByText('Couldn’t open the preview')).toBeTruthy();
+    await fireEvent.press(screen.getByTestId('drive-document-open'));
+    await waitFor(() => expect(mockFile.preview).toHaveBeenCalledTimes(2));
+    expect(await screen.findByText('Open again')).toBeTruthy();
   });
 
   it('says plainly when a file is not on this device and there is no connection', async () => {
@@ -341,6 +385,22 @@ describe('Drive native previews', () => {
 
     await fireEvent.press(screen.getByTestId('drive-audio-forward'));
     expect(mockAudioPlayer.seekTo).toHaveBeenCalledWith(45);
+  });
+
+  it('says when audio can’t play and lets the user try again', async () => {
+    mockAudioStatus.mockReturnValue({ ...PLAYING, playing: false, error: 'The file could not be decoded' });
+    const song = driveFile('itm_song', 'take-3.m4a');
+    try {
+      await renderPreview({ item: song });
+      expect(await screen.findByText('Couldn’t play this file')).toBeTruthy();
+      expect(screen.getByText('The file could not be decoded. Share it to another app to play it.')).toBeTruthy();
+      await fireEvent.press(screen.getByTestId('drive-audio-retry'));
+      expect(mockAudioPlayer.replace).toHaveBeenCalledWith(
+        expect.objectContaining({ uri: 'https://outpost.example.test/api/v1/drive/items/itm_song/content' }),
+      );
+    } finally {
+      mockAudioStatus.mockReturnValue(PLAYING);
+    }
   });
 
   it('plays an Available Offline video from the device', async () => {
@@ -474,6 +534,64 @@ describe('Drive native previews', () => {
       const lastPut = api.calls.filter((call) => call.method === 'PUT').pop();
       expect(lastPut?.headers.get('If-Match')).toBe('"v5"');
       expect(JSON.parse(lastPut!.body!)).toEqual({ content: 'mine' });
+    });
+
+    it('lets the user retry loading the latest version, or discard the draft, when the compare can’t load it', async () => {
+      let gets = 0;
+      const { api, onClose } = await renderPreview({
+        item: md,
+        route: (method, path) => {
+          if (method === 'GET' && path === '/api/v1/notes/itm_md') {
+            gets += 1;
+            if (gets === 1) return json(noteDoc('base', '"v1"'));
+            if (gets === 2) return json({ title: 'Unavailable', status: 503 }, 503);
+            return json(noteDoc('theirs', '"v5"'));
+          }
+          if (method === 'PUT' && path === '/api/v1/notes/itm_md') {
+            return json({ title: 'Precondition Failed', status: 412 }, 412);
+          }
+          return undefined;
+        },
+      });
+      await screen.findByTestId('mock-md-editor');
+      const props = mockEditorProps[mockEditorProps.length - 1]!;
+      await act(async () => (props.onChangeMarkdown as (text: string) => void)('mine'));
+      mockFlushMarkdown.mockResolvedValueOnce('mine');
+      await fireEvent.press(screen.getByTestId('drive-md-preview-close'));
+
+      // The latest version failed to load: no Reload / Overwrite against nothing.
+      expect(await screen.findByTestId('drive-md-conflict-retry')).toBeTruthy();
+      expect(screen.queryByTestId('drive-md-conflict-overwrite')).toBeNull();
+      await fireEvent.press(screen.getByTestId('drive-md-conflict-retry'));
+      await waitFor(() => expect(screen.getByTestId('drive-md-conflict-latest')).toHaveTextContent(/theirs/u));
+
+      const putsBefore = api.calls.filter((call) => call.method === 'PUT').length;
+      await fireEvent.press(screen.getByTestId('drive-md-conflict-discard'));
+      expect(onClose).toHaveBeenCalledTimes(1);
+      screen.unmount();
+      expect(api.calls.filter((call) => call.method === 'PUT')).toHaveLength(putsBefore);
+    });
+
+    it('saves and closes before following an Item Link, so the target isn’t hidden under the preview', async () => {
+      const { api, onClose } = await renderPreview({
+        item: md,
+        route: (method, path) => {
+          if (method === 'GET' && path === '/api/v1/notes/itm_md') return json(noteDoc('base', '"v1"'));
+          if (method === 'PUT' && path === '/api/v1/notes/itm_md') return json(saveResult('"v2"'));
+          return undefined;
+        },
+      });
+      await screen.findByTestId('mock-md-editor');
+      const props = mockEditorProps[mockEditorProps.length - 1]!;
+      await act(async () => (props.onChangeMarkdown as (text: string) => void)('see [[Plan]]'));
+      mockFlushMarkdown.mockResolvedValueOnce('see [[Plan]]');
+
+      await act(async () => (props.onOpenItemLink as (uri: string, label: string) => void)('outpost-item://task/tsk_1', 'Plan'));
+      await waitFor(() => expect(mockOpenInAppLink).toHaveBeenCalledWith('outpost-item://task/tsk_1', { label: 'Plan' }));
+      expect(onClose).toHaveBeenCalledTimes(1);
+      const put = api.calls.find((call) => call.method === 'PUT');
+      expect(JSON.parse(put!.body!)).toEqual({ content: 'see [[Plan]]' });
+      expect(onClose.mock.invocationCallOrder[0]).toBeLessThan(mockOpenInAppLink.mock.invocationCallOrder[0]!);
     });
 
     it('opens read-only from the device when offline', async () => {

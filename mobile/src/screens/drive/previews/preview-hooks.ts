@@ -10,6 +10,7 @@ import {
   ensureLocalDriveFile,
   loadDriveImage,
   loadDriveText,
+  resolveAvailableOfflineUri,
   resolveDriveMediaSource,
   type DriveFileVariant,
   type DriveImageResult,
@@ -36,20 +37,31 @@ export const drivePreviewQueryKeys = {
     ['drive', 'preview', 'text', id, etag ?? '', offline] as const,
 };
 
+class MetadataRequestError extends Error {
+  constructor(readonly status: number) {
+    super(`Couldn’t read this file’s details (HTTP ${status}).`);
+  }
+}
+
 /** `GET /drive/items/{id}/metadata`: handler, ETag, truncation and media details. */
-export function useDrivePreviewMetadata(apiClient: OutpostApiClient | null, itemId: string, isOffline: boolean) {
+export function useDrivePreviewMetadata(
+  apiClient: OutpostApiClient | null,
+  item: Pick<DriveItem, 'id' | 'hidden'>,
+  isOffline: boolean,
+) {
   return useQuery<DrivePreviewMetadata>({
-    queryKey: drivePreviewQueryKeys.metadata(itemId),
+    queryKey: drivePreviewQueryKeys.metadata(item.id),
     enabled: apiClient !== null && !isOffline,
     staleTime: 30_000,
-    retry: 1,
+    // One retry for a dropped connection; a `4xx` answer won't change.
+    retry: (failures, error) => failures < 1 && !(error instanceof MetadataRequestError && error.status < 500),
     queryFn: async ({ signal }) => {
       const res = await apiClient!.GET('/api/v1/drive/items/{id}/metadata', {
-        params: { path: { id: itemId } },
+        params: { path: { id: item.id }, query: item.hidden ? { show_hidden: true } : undefined },
         signal,
       });
       if (!res.data) {
-        throw new Error(`Couldn’t read this file’s details (HTTP ${res.response.status}).`);
+        throw new MetadataRequestError(res.response.status);
       }
       return res.data;
     },
@@ -60,9 +72,18 @@ export function useDrivePreviewMetadata(apiClient: OutpostApiClient | null, item
  * Online, the ETag from `/metadata` keeps cached bytes honest, so downloads wait for it
  * (or for it to fail). Offline there is nothing to wait for.
  */
-export function useMetadataGate(apiClient: OutpostApiClient | null, item: DriveItem, isOffline: boolean) {
-  const metadata = useDrivePreviewMetadata(apiClient, item.id, isOffline);
-  const ready = isOffline || apiClient === null || metadata.isSuccess || metadata.isError;
+export function useMetadataGate(env: DrivePreviewEnv, apiClient: OutpostApiClient | null, item: DriveItem, isOffline: boolean) {
+  const metadata = useDrivePreviewMetadata(apiClient, item, isOffline);
+  // An `Available Offline` copy opens at once; it never waits on the network.
+  const offlineCopy = useQuery<string | null>({
+    queryKey: ['drive', 'preview', 'offline-copy', item.id],
+    queryFn: () => resolveAvailableOfflineUri(env, item.id),
+    networkMode: 'always',
+    retry: false,
+    staleTime: Infinity,
+  });
+  const ready =
+    isOffline || apiClient === null || metadata.isSuccess || metadata.isError || typeof offlineCopy.data === 'string';
   return { metadata, ready, etag: metadata.data?.etag ?? null };
 }
 
@@ -150,23 +171,24 @@ export function useDriveMediaSource(env: DrivePreviewEnv, item: DriveItem, isOff
 /**
  * Hands a local file to the OS preview: Quick Look on iOS (asked at runtime with
  * `File.canPreview`, never an extension list) or `ACTION_VIEW` on Android. Resolves
- * `unsupported` when nothing can show it, so the caller offers "Open in another app".
+ * `unsupported` when nothing can show it, so the caller offers "Open in another app";
+ * `failed` when the viewer exists but didn't open.
  */
 export async function previewLocalFileInOs(
   uri: string,
   item: Pick<DriveItem, 'name'>,
   mimeType?: string | null,
-): Promise<'previewed' | 'unsupported'> {
+): Promise<'previewed' | 'unsupported' | 'failed'> {
   const file = new File(uri);
   const type = mimeTypeForName(item.name, mimeType);
+  const supported = await File.canPreview(file, type ? { mimeType: type } : undefined).catch(() => false);
+  if (!supported) return 'unsupported';
   try {
-    if (!(await File.canPreview(file, type ? { mimeType: type } : undefined))) {
-      return 'unsupported';
-    }
     await File.preview(file, { title: item.name, ...(type ? { mimeType: type } : {}) });
     return 'previewed';
   } catch {
-    return 'unsupported';
+    // The viewer exists but didn't open this time: the caller offers Open again.
+    return 'failed';
   }
 }
 
@@ -196,21 +218,23 @@ export function useDriveShare(
   options: { readonly etag: string | null; readonly isOffline: boolean; readonly mimeType?: string | null },
 ) {
   const [busy, setBusy] = useState(false);
-  const [notice, setNotice] = useState<string | null>(null);
+  // Keyed by item, so a failure on one photo doesn't follow the user to the next one.
+  const [failure, setFailure] = useState<{ readonly itemId: string; readonly message: string } | null>(null);
   const share = useCallback(async () => {
     if (busy) return;
     setBusy(true);
-    setNotice(null);
+    setFailure(null);
     try {
       const local = await ensureLocalDriveFile(env, item, options);
       if (!(await shareLocalFile(local.uri, item, options.mimeType))) {
-        setNotice('Sharing isn’t available on this device.');
+        setFailure({ itemId: item.id, message: 'Sharing isn’t available on this device.' });
       }
     } catch (error) {
-      setNotice(describePreviewError(error));
+      setFailure({ itemId: item.id, message: describePreviewError(error) });
     } finally {
       setBusy(false);
     }
   }, [busy, env, item, options]);
-  return { share, busy, notice, clearNotice: () => setNotice(null) };
+  const notice = failure && failure.itemId === item.id ? failure.message : null;
+  return { share, busy, notice, clearNotice: () => setFailure(null) };
 }

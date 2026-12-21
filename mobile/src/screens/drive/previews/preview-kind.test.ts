@@ -20,8 +20,10 @@ describe('Drive preview kind', () => {
     expect(resolveDrivePreviewKind(driveFile('g', 'Report.docx'))).toBe('native');
   });
 
-  it('always opens .md files in the editor, whatever the handler says', () => {
+  it('opens .md files in the editor, but .markdown and hidden .md files read-only as text', () => {
     expect(resolveDrivePreviewKind(driveFile('m', 'README.md'), { handler: 'text' })).toBe('markdown');
+    expect(resolveDrivePreviewKind(driveFile('n', 'notes.markdown'))).toBe('text');
+    expect(resolveDrivePreviewKind(driveFile('h', '.todo.md', { hidden: true }), { handler: 'text' })).toBe('text');
   });
 
   it('pages only across the images in the folder, keeping on-screen order', () => {

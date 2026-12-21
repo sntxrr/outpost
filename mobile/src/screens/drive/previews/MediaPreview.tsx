@@ -2,7 +2,7 @@ import { useEvent } from 'expo';
 import { setAudioModeAsync, useAudioPlayer, useAudioPlayerStatus, type AudioSource } from 'expo-audio';
 import { useVideoPlayer, VideoView, type VideoSource } from 'expo-video';
 import { FileVideo, Music, Pause, Play, RotateCcw, RotateCw, WifiOff } from 'lucide-react-native';
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Pressable, StyleSheet, Text, View, type GestureResponderEvent, type LayoutChangeEvent } from 'react-native';
 
 import { useTheme } from '@/theme';
@@ -78,7 +78,13 @@ function AudioStage({ source, item, metadata }: { readonly source: DriveMediaSou
   const player = useAudioPlayer(playerSource, { updateInterval: 500 });
   const status = useAudioPlayerStatus(player);
   const lockScreen = useMemo(() => audioLockScreenMetadata(item, metadata), [item, metadata]);
+  // Read when the audio session is ready, so tags that loaded meanwhile aren't lost.
+  const lockScreenRef = useRef(lockScreen);
   const [trackWidth, setTrackWidth] = useState(0);
+
+  useEffect(() => {
+    lockScreenRef.current = lockScreen;
+  }, [lockScreen]);
 
   // Keeps playing with the screen locked or the app in the background, with OS
   // lock-screen controls. One file at a time: no playlists.
@@ -92,7 +98,7 @@ function AudioStage({ source, item, metadata }: { readonly source: DriveMediaSou
       .catch(() => undefined)
       .then(() => {
         if (!active) return;
-        player.setActiveForLockScreen(true, lockScreen, { showSeekBackward: true, showSeekForward: true });
+        player.setActiveForLockScreen(true, lockScreenRef.current, { showSeekBackward: true, showSeekForward: true });
         player.play();
       });
     return () => {
@@ -103,8 +109,6 @@ function AudioStage({ source, item, metadata }: { readonly source: DriveMediaSou
         // The player may already be released.
       }
     };
-    // The lock-screen title is refreshed below; this runs once per player.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [player]);
 
   useEffect(() => {
@@ -114,6 +118,27 @@ function AudioStage({ source, item, metadata }: { readonly source: DriveMediaSou
       // Not active for the lock screen yet.
     }
   }, [lockScreen, player]);
+
+  if (status.error) {
+    return (
+      <PreviewMessage
+        testID="drive-audio-error"
+        icon={<Music size={44} color={colors.textMuted} strokeWidth={1.4} />}
+        title="Couldn’t play this file"
+        detail={`${status.error.trim().replace(/[.!]?$/u, '.')} Share it to another app to play it.`}
+        actions={
+          <PreviewButton
+            label="Try again"
+            onPress={() => {
+              player.replace(playerSource);
+              player.play();
+            }}
+            testID="drive-audio-retry"
+          />
+        }
+      />
+    );
+  }
 
   const duration = status.duration > 0 ? status.duration : 0;
   const progress = duration > 0 ? Math.min(1, status.currentTime / duration) : 0;
@@ -230,7 +255,7 @@ export function MediaPreview({
   const { item } = request;
   const env = useDrivePreviewEnv();
   const { theme } = useTheme();
-  const metadata = useDrivePreviewMetadata(apiClient, item.id, isOffline);
+  const metadata = useDrivePreviewMetadata(apiClient, item, isOffline);
   const media = useDriveMediaSource(env, item, isOffline);
   const share = useDriveShare(env, item, { etag: metadata.data?.etag ?? null, isOffline });
   const tone = kind === 'video' ? 'media' : 'canvas';

@@ -22,7 +22,7 @@ const MediaPreview = React.lazy(async () => ({
  */
 export function DriveNativePreview(props: DrivePreviewRenderProps) {
   const { request, apiClient, isOffline } = props;
-  const metadata = useDrivePreviewMetadata(apiClient, request.item.id, isOffline);
+  const metadata = useDrivePreviewMetadata(apiClient, request.item, isOffline);
   const kind = resolveDrivePreviewKind(request.item, metadata.data);
   switch (kind) {
     case 'image':

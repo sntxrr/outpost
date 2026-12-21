@@ -9,6 +9,8 @@ import {
   parseRetryAfterMs,
   resolveDriveMediaSource,
 } from './drive-file-source';
+import { buildScopedCacheKey } from '@/storage/scoped-cache-file';
+
 import { createFakeEnv, driveFile, fakeResponse, offlineFile } from './preview-test-utils';
 
 jest.mock('expo-file-system', () => ({ File: jest.fn() }));
@@ -34,6 +36,37 @@ describe('Drive preview file source', () => {
     });
     expect(fetchImpl).not.toHaveBeenCalled();
     expect(downloadToCache).not.toHaveBeenCalled();
+  });
+
+  it('uses the Available Offline copy even for thumbnails, whatever form its stored path takes', async () => {
+    const disk = new Map([['file:///durable/available-offline/photos/Beach.jpg', new Uint8Array([9])]]);
+    const fetchImpl = jest.fn();
+    const { env } = createFakeEnv({
+      disk,
+      fetchImpl,
+      offlineFiles: [offlineFile('itm_photo', 'available-offline/photos/Beach.jpg')],
+    });
+
+    await expect(loadDriveImage(env, photo, { variant: 'thumbnail', isOffline: false })).resolves.toEqual({
+      status: 'ready',
+      uri: 'file:///durable/available-offline/photos/Beach.jpg',
+      source: 'offline',
+    });
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it('asks for hidden items with show_hidden, so dot-files open like any other', async () => {
+    const fetchImpl = jest
+      .fn()
+      .mockResolvedValue(fakeResponse({ status: 200, headers: { 'Content-Type': 'image/png' }, body: new Uint8Array([1]) }));
+    const { env } = createFakeEnv({ fetchImpl });
+    const hidden = driveFile('itm_dot', '.cover.png', { hidden: true });
+
+    await loadDriveImage(env, hidden, { variant: 'thumbnail', isOffline: false });
+    expect(String(fetchImpl.mock.calls[0][0])).toMatch(/\/api\/v1\/drive\/items\/itm_dot\/thumbnail\?show_hidden=true$/u);
+
+    await loadDriveImage(env, photo, { variant: 'thumbnail', isOffline: false });
+    expect(String(fetchImpl.mock.calls[1][0])).not.toContain('show_hidden');
   });
 
   it('skips Available Offline rows whose bytes are not on disk yet', async () => {
@@ -139,6 +172,37 @@ describe('Drive preview file source', () => {
     const result = await loadDriveText(env, driveFile('itm_txt', 'a.txt'), { isOffline: true, maxPreviewBytes: 4 });
     expect(result).toEqual({ text: 'abcd', truncated: true, shownBytes: 4 });
     expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it('offline: keeps the truncation notice for a cached prefix of a long file', async () => {
+    const fetchImpl = jest.fn().mockResolvedValue(fakeResponse({ status: 206, body: 'hello wor' }));
+    const { env } = createFakeEnv({ fetchImpl });
+    const log = driveFile('itm_log', 'server.log', { size_bytes: 50_000_000 });
+
+    await loadDriveText(env, log, { isOffline: false, truncated: true, maxPreviewBytes: 9 });
+    await expect(loadDriveText(env, log, { isOffline: true, truncated: true, maxPreviewBytes: 9 })).resolves.toEqual({
+      text: 'hello wor',
+      truncated: true,
+      shownBytes: 9,
+    });
+    // A different cap never reuses that prefix as if it were the whole file.
+    await expect(loadDriveText(env, log, { isOffline: true, truncated: true, maxPreviewBytes: 20 })).rejects.toBeInstanceOf(
+      DrivePreviewNeedsConnectionError,
+    );
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+  });
+
+  it('offline: falls back to a whole copy kept from an earlier open or Share', async () => {
+    const { env, cache } = createFakeEnv();
+    const notes = driveFile('itm_md', 'notes.txt', { size_bytes: 5 });
+    const { subDir, filename } = driveFileCacheLocation(notes);
+    cache.seed(buildScopedCacheKey(subDir, filename), `${subDir}/${filename}`, new TextEncoder().encode('hello'));
+
+    await expect(loadDriveText(env, notes, { isOffline: true })).resolves.toEqual({
+      text: 'hello',
+      truncated: false,
+      shownBytes: 5,
+    });
   });
 
   it('never shows half of a multi-byte character at the cut', () => {

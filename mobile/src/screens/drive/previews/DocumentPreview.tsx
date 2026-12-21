@@ -20,7 +20,7 @@ import { useDrivePreviewEnv } from './preview-env';
 import { mimeTypeForName } from './preview-kind';
 import { PreviewButton, PreviewFrame, PreviewMessage } from './PreviewFrame';
 
-type OsOpenState = 'idle' | 'opening' | 'previewed' | 'unsupported' | 'no-handler';
+type OsOpenState = 'idle' | 'opening' | 'previewed' | 'unsupported' | 'failed' | 'no-handler';
 
 /**
  * Downloads (or finds offline) the whole file, then asks the OS whether it can show it:
@@ -36,8 +36,7 @@ function useOsOpen(item: DriveItem, uri: string | null, mimeType: string | null,
   const open = useCallback(async () => {
     if (!uri) return;
     setState('opening');
-    const outcome = await previewLocalFileInOs(uri, item, mimeType);
-    setState(outcome === 'previewed' ? 'previewed' : 'unsupported');
+    setState(await previewLocalFileInOs(uri, item, mimeType));
   }, [item, mimeType, uri]);
 
   const openElsewhere = useCallback(async () => {
@@ -71,7 +70,7 @@ export function DocumentPreview({ request, apiClient, isOffline, onClose, onOpen
   const env = useDrivePreviewEnv();
   const { theme } = useTheme();
   const { colors } = theme;
-  const gate = useMetadataGate(apiClient, item, isOffline);
+  const gate = useMetadataGate(env, apiClient, item, isOffline);
   const mimeType = mimeTypeForName(item.name, gate.metadata.data?.media_type) ?? null;
   const local = useLocalDriveFile(env, item, { etag: gate.etag, isOffline, enabled: gate.ready, mimeType });
   const share = useDriveShare(env, item, { etag: gate.etag, isOffline, mimeType });
@@ -80,7 +79,10 @@ export function DocumentPreview({ request, apiClient, isOffline, onClose, onOpen
   const inAppPdf = kind === 'pdf' && Platform.OS === 'android' && isOutpostPdfViewerAvailable();
   const [pdfError, setPdfError] = useState<PdfErrorEvent | null>(null);
   const [page, setPage] = useState<{ page: number; pageCount: number } | null>(null);
-  const os = useOsOpen(item, uri, mimeType, !inAppPdf);
+  // Quick Look presents over the top view controller: wait until this Modal has finished
+  // sliding in, or iOS drops the presentation.
+  const [shown, setShown] = useState(false);
+  const os = useOsOpen(item, uri, mimeType, !inAppPdf && shown);
 
   let body: React.ReactNode;
   if (local.isError) {
@@ -118,9 +120,11 @@ export function DocumentPreview({ request, apiClient, isOffline, onClose, onOpen
           ? item.name
           : state === 'unsupported'
             ? 'No preview for this file on this device'
-            : state === 'no-handler'
-              ? 'No app on this device can open this file'
-              : `Opening ${item.name}…`;
+            : state === 'failed'
+              ? 'Couldn’t open the preview'
+              : state === 'no-handler'
+                ? 'No app on this device can open this file'
+                : `Opening ${item.name}…`;
     const detail =
       passwordProtected || pdfError || state === 'unsupported'
         ? 'Open it in another app that can read it.'
@@ -128,17 +132,22 @@ export function DocumentPreview({ request, apiClient, isOffline, onClose, onOpen
     body = (
       <PreviewMessage
         testID="drive-document-card"
-        busy={state === 'opening' || state === 'idle'}
+        busy={!pdfError && (state === 'opening' || state === 'idle')}
         icon={<FileText size={56} color={colors.textMuted} strokeWidth={1.4} />}
         title={title}
         detail={detail}
         actions={
           <>
-            {state === 'previewed' ? (
-              <PreviewButton primary label="Open again" onPress={() => void os.open()} testID="drive-document-open" />
+            {state === 'previewed' || state === 'failed' ? (
+              <PreviewButton
+                primary
+                label={state === 'failed' ? 'Open' : 'Open again'}
+                onPress={() => void os.open()}
+                testID="drive-document-open"
+              />
             ) : null}
             <PreviewButton
-              primary={state !== 'previewed'}
+              primary={state !== 'previewed' && state !== 'failed'}
               label="Open in another app"
               onPress={() => void os.openElsewhere()}
               busy={os.busyShare}
@@ -159,6 +168,7 @@ export function DocumentPreview({ request, apiClient, isOffline, onClose, onOpen
       onShare={share.share}
       shareBusy={share.busy}
       notice={share.notice}
+      onShown={() => setShown(true)}
       testID="drive-document-preview"
     >
       <View style={styles.fill}>{body}</View>

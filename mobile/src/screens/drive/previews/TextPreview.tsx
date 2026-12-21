@@ -38,7 +38,7 @@ export function TextPreview({
   const env = useDrivePreviewEnv();
   const { theme } = useTheme();
   const { colors, spacing, typography } = theme;
-  const gate = useMetadataGate(apiClient, item, isOffline);
+  const gate = useMetadataGate(env, apiClient, item, isOffline);
   const meta = gate.metadata.data;
   const text = useDriveText(env, item, {
     etag: gate.etag,

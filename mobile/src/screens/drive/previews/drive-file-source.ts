@@ -1,4 +1,4 @@
-import { File } from 'expo-file-system';
+import { File, FileMode } from 'expo-file-system';
 
 import { MOBILE_PROTOCOL_HEADER, normalizeInstanceUrl } from '@/core/http';
 import { joinStoragePath, type AutomaticFileCache, type AvailableOfflineFile } from '@/storage';
@@ -51,9 +51,18 @@ export function toFileUri(path: string): string {
   return path.startsWith('/') ? `file://${path}` : path;
 }
 
-export function driveFileUrl(instanceUrl: string, itemId: string, variant: DriveFileVariant): string {
+/**
+ * `show_hidden=true` for hidden items (dotfiles, files in hidden folders): without it
+ * every Drive file endpoint answers `404` for them.
+ */
+export function driveFileUrl(
+  instanceUrl: string,
+  item: Pick<DriveItem, 'id' | 'hidden'>,
+  variant: DriveFileVariant,
+): string {
   const origin = new URL(normalizeInstanceUrl(instanceUrl)).origin;
-  return `${origin}/api/v1/drive/items/${encodeURIComponent(itemId)}/${variant}`;
+  const query = item.hidden ? '?show_hidden=true' : '';
+  return `${origin}/api/v1/drive/items/${encodeURIComponent(item.id)}/${variant}${query}`;
 }
 
 export async function driveAuthHeaders(env: Pick<DrivePreviewEnv, 'getAccessToken'>): Promise<Record<string, string>> {
@@ -83,7 +92,9 @@ export async function resolveAvailableOfflineUri(
     .filter((file) => file.syncStatus === 'synced' || file.syncStatus === 'stale')
     .sort((a, b) => (a.syncStatus === b.syncStatus ? 0 : a.syncStatus === 'synced' ? -1 : 1));
   for (const file of ranked) {
-    const uri = toFileUri(joinStoragePath(env.availableOfflineDir, file.localRelPath));
+    // Paths are relative to `available-offline/`; tolerate one that repeats the folder name.
+    const rel = file.localRelPath.replace(/^\/*available-offline\//u, '');
+    const uri = toFileUri(joinStoragePath(env.availableOfflineDir, rel));
     if (env.fileOps.exists(uri)) {
       return uri;
     }
@@ -119,7 +130,7 @@ export interface LocalDriveFile {
  */
 export async function ensureLocalDriveFile(
   env: DrivePreviewEnv,
-  item: Pick<DriveItem, 'id' | 'name' | 'size_bytes'>,
+  item: Pick<DriveItem, 'id' | 'name' | 'size_bytes' | 'hidden'>,
   options: { readonly etag?: string | null; readonly isOffline: boolean; readonly mimeType?: string | null },
 ): Promise<LocalDriveFile> {
   const offlineUri = await resolveAvailableOfflineUri(env, item.id);
@@ -142,7 +153,7 @@ export async function ensureLocalDriveFile(
     automaticCacheDir: env.automaticCacheDir,
     subDir,
     filename,
-    url: driveFileUrl(env.instanceUrl, item.id, 'content'),
+    url: driveFileUrl(env.instanceUrl, item, 'content'),
     headers: await driveAuthHeaders(env),
     expectedContentEtag: options.etag ?? null,
     streamToDisk: true,
@@ -183,6 +194,23 @@ function extensionFor(name: string): string | undefined {
   return dot > 0 ? name.slice(dot) : undefined;
 }
 
+function extensionForImageType(mimeType: string | null): string | undefined {
+  switch (mimeType) {
+    case 'image/webp':
+      return '.webp';
+    case 'image/jpeg':
+      return '.jpg';
+    case 'image/png':
+      return '.png';
+    case 'image/gif':
+      return '.gif';
+    case 'image/avif':
+      return '.avif';
+    default:
+      return undefined;
+  }
+}
+
 export function drivePreviewCacheKey(itemId: string, variant: DriveFileVariant): string {
   return `drive-preview:${variant}:${itemId}`;
 }
@@ -194,13 +222,12 @@ export function drivePreviewCacheKey(itemId: string, variant: DriveFileVariant):
  */
 export async function loadDriveImage(
   env: DrivePreviewEnv,
-  item: Pick<DriveItem, 'id' | 'name' | 'size_bytes'>,
+  item: Pick<DriveItem, 'id' | 'name' | 'size_bytes' | 'hidden'>,
   options: { readonly variant: DriveFileVariant; readonly etag?: string | null; readonly isOffline: boolean },
 ): Promise<DriveImageResult> {
-  if (options.variant !== 'thumbnail') {
-    const offlineUri = await resolveAvailableOfflineUri(env, item.id);
-    if (offlineUri) return { status: 'ready', uri: offlineUri, source: 'offline' };
-  }
+  // The local original beats any thumbnail: no network at all for Available Offline files.
+  const offlineUri = await resolveAvailableOfflineUri(env, item.id);
+  if (offlineUri) return { status: 'ready', uri: offlineUri, source: 'offline' };
 
   if (options.variant === 'content') {
     try {
@@ -229,7 +256,7 @@ export async function loadDriveImage(
   if (existing?.contentEtag) {
     headers['If-None-Match'] = existing.contentEtag;
   }
-  const response = await env.fetchImpl(driveFileUrl(env.instanceUrl, item.id, options.variant), {
+  const response = await env.fetchImpl(driveFileUrl(env.instanceUrl, item, options.variant), {
     method: 'GET',
     headers,
   });
@@ -253,13 +280,15 @@ export async function loadDriveImage(
   if (!cache) {
     return { status: 'error', httpStatus: 0 };
   }
+  const mimeType = response.headers.get('content-type')?.split(';', 1)[0]?.trim().toLowerCase() || null;
   const stored = await cache.put({
     cacheKey,
     bytes,
     contentEtag: response.headers.get('etag'),
     category: 'drive-previews',
-    extension: options.variant === 'thumbnail' ? '.jpg' : extensionFor(item.name),
-    mimeType: response.headers.get('content-type')?.split(';', 1)[0] ?? null,
+    // Generated previews are WebP/JPEG whatever the original was: name them for their bytes.
+    extension: extensionForImageType(mimeType) ?? extensionFor(item.name),
+    mimeType,
   });
   return { status: 'ready', uri: toFileUri(stored.entry.absolutePath), source: 'download' };
 }
@@ -293,7 +322,7 @@ export function decodeUtf8Prefix(bytes: Uint8Array): string {
  */
 export async function loadDriveText(
   env: DrivePreviewEnv,
-  item: Pick<DriveItem, 'id' | 'name' | 'size_bytes'>,
+  item: Pick<DriveItem, 'id' | 'name' | 'size_bytes' | 'hidden'>,
   options: {
     readonly isOffline: boolean;
     readonly etag?: string | null;
@@ -303,29 +332,36 @@ export async function loadDriveText(
 ): Promise<DriveTextResult> {
   const cap = Math.max(1, options.maxPreviewBytes ?? DEFAULT_TEXT_PREVIEW_BYTES);
 
-  const readLocal = async (uri: string): Promise<DriveTextResult> => {
-    const size = env.fileOps.size(uri) ?? item.size_bytes ?? 0;
+  // A cached prefix is smaller than the file, so the file's own size decides truncation.
+  const readLocal = async (uri: string, wholeFile: boolean): Promise<DriveTextResult> => {
+    const onDisk = env.fileOps.size(uri) ?? 0;
+    const size = wholeFile ? onDisk || (item.size_bytes ?? 0) : Math.max(onDisk, item.size_bytes ?? 0);
     const bytes = await env.fileOps.readPrefix(uri, cap);
     return { text: decodeUtf8Prefix(bytes), truncated: size > bytes.length, shownBytes: bytes.length };
   };
 
   const offlineUri = await resolveAvailableOfflineUri(env, item.id);
-  if (offlineUri) return readLocal(offlineUri);
+  if (offlineUri) return readLocal(offlineUri, true);
 
   const cache = env.automaticFileCache;
-  const cacheKey = `drive-text:${item.id}`;
+  const truncated = options.truncated === true || (item.size_bytes ?? 0) > cap;
+  // A bounded prefix is cached apart from whole files, keyed by its size.
+  const cacheKey = truncated ? `drive-text:${item.id}:prefix:${cap}` : `drive-text:${item.id}`;
   if (options.isOffline || !env.instanceUrl) {
     const cached = cache ? await cache.get(cacheKey).catch(() => null) : null;
-    if (cached) return readLocal(toFileUri(cached.absolutePath));
+    if (cached) return readLocal(toFileUri(cached.absolutePath), !truncated);
+    // A whole copy kept from an earlier open or Share also works.
+    const { subDir, filename } = driveFileCacheLocation(item);
+    const whole = cache ? await cache.get(buildScopedCacheKey(subDir, filename)).catch(() => null) : null;
+    if (whole) return readLocal(toFileUri(whole.absolutePath), true);
     throw new DrivePreviewNeedsConnectionError();
   }
 
-  const truncated = options.truncated === true || (item.size_bytes ?? 0) > cap;
   const headers = await driveAuthHeaders(env);
   if (truncated) {
     headers.Range = `bytes=0-${cap - 1}`;
   }
-  const url = driveFileUrl(env.instanceUrl, item.id, 'content');
+  const url = driveFileUrl(env.instanceUrl, item, 'content');
   if (cache) {
     const result = await cache.fetchOrRevalidate({
       cacheKey,
@@ -360,7 +396,7 @@ export type DriveMediaSource =
  */
 export async function resolveDriveMediaSource(
   env: DrivePreviewEnv,
-  item: Pick<DriveItem, 'id'>,
+  item: Pick<DriveItem, 'id' | 'hidden'>,
   options: { readonly isOffline: boolean },
 ): Promise<DriveMediaSource> {
   const offlineUri = await resolveAvailableOfflineUri(env, item.id);
@@ -369,7 +405,7 @@ export async function resolveDriveMediaSource(
     throw new DrivePreviewNeedsConnectionError();
   }
   return {
-    uri: driveFileUrl(env.instanceUrl, item.id, 'content'),
+    uri: driveFileUrl(env.instanceUrl, item, 'content'),
     local: false,
     headers: await driveAuthHeaders(env),
   };
@@ -445,7 +481,7 @@ export const expoPreviewFileOps: DrivePreviewFileOps = {
   },
   async readPrefix(uri, maxBytes) {
     const file = new File(uri);
-    const handle = file.open();
+    const handle = file.open(FileMode.ReadOnly);
     try {
       const size = typeof handle.size === 'number' ? handle.size : maxBytes;
       return await handle.readBytes(Math.max(0, Math.min(maxBytes, size)));

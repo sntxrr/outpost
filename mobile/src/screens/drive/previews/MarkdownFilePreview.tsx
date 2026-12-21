@@ -10,6 +10,7 @@ import {
   type EditorMode,
   type MarkdownEditorSheetHandle,
 } from '@/markdown-editor';
+import { openInAppLink } from '@/navigation';
 import { chromeMetrics, useTheme } from '@/theme';
 
 import type { DriveItem } from '../drive-logic';
@@ -125,16 +126,25 @@ export function MarkdownFilePreview({ request, apiClient, isOffline, onClose, on
   });
   const loaded = doc.data ?? null;
 
+  // Set when the user chose to throw away unsaved edits: unmount must not save them.
+  const discardedRef = useRef(false);
+
+  const loadLatest = useCallback(() => {
+    if (!apiClient) return;
+    // The compare loads the version now in storage. A failure keeps `latest` empty and
+    // offers Try again, so Reload / Overwrite never act on a version that never loaded.
+    setConflict({ latest: null, etag: null, error: null, busy: false });
+    fetchNoteDocument(apiClient, item.id).then(
+      (latest) => setConflict({ latest: latest.content, etag: latest.etag, error: null, busy: false }),
+      (error: unknown) => setConflict({ latest: null, etag: null, error: describePreviewError(error), busy: false }),
+    );
+  }, [apiClient, item.id]);
+
   const autosave = useMemo<MarkdownAutosave | null>(() => {
     if (!loaded || loaded.readOnly || !loaded.etag || !apiClient) return null;
     const openConflict = () => {
-      // A 412 opens the compare with the version now in storage.
       setConflictHidden(false);
-      setConflict({ latest: null, etag: null, error: null, busy: false });
-      fetchNoteDocument(apiClient, item.id).then(
-        (latest) => setConflict({ latest: latest.content, etag: latest.etag, error: null, busy: false }),
-        (error: unknown) => setConflict({ latest: '', etag: null, error: describePreviewError(error), busy: false }),
-      );
+      loadLatest();
     };
     return createMarkdownAutosave({
       initialContent: loaded.content,
@@ -152,25 +162,40 @@ export function MarkdownFilePreview({ request, apiClient, isOffline, onClose, on
         return { ok: false, conflict: false, message: `Couldn’t save (HTTP ${res.response.status}).` };
       },
     });
-  }, [apiClient, item.id, loaded]);
+  }, [apiClient, item.id, loaded, loadLatest]);
 
   const subscribe = useCallback((listener: () => void) => (autosave ? autosave.subscribe(listener) : () => undefined), [autosave]);
   const getSnapshot = useCallback(() => autosave?.snapshot() ?? null, [autosave]);
   const snapshot = useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
   const conflictOpen = snapshot?.status === 'conflict';
-  const share = useDriveShare(env, item, { etag: snapshot?.etag ?? null, isOffline, mimeType: 'text/markdown' });
+  // No etag: the stored copy changes as autosave runs, so Share always revalidates.
+  const share = useDriveShare(env, item, { etag: null, isOffline, mimeType: 'text/markdown' });
+
+  /** Pulls the editor's latest text into autosave (the WebView debounces its own updates). */
+  const pullEditorText = useCallback(async () => {
+    if (!autosave) return;
+    const latest = await editorRef.current?.flushMarkdown().catch(() => null);
+    if (typeof latest === 'string') autosave.edit(latest);
+  }, [autosave]);
+
+  const saveNow = useCallback(async () => {
+    if (!autosave) return null;
+    await pullEditorText();
+    return autosave.flush();
+  }, [autosave, pullEditorText]);
 
   useEffect(() => {
     if (!autosave) return undefined;
     // Save right away when the app goes to the background.
     const sub = AppState.addEventListener('change', (next) => {
-      if (next !== 'active') void autosave.flush();
+      if (next !== 'active') void saveNow();
     });
     return () => {
       sub.remove();
-      void autosave.flush().finally(() => autosave.dispose());
+      if (discardedRef.current) autosave.dispose();
+      else void autosave.flush().finally(() => autosave.dispose());
     };
-  }, [autosave]);
+  }, [autosave, saveNow]);
 
   const host = useMemo(
     () =>
@@ -185,22 +210,52 @@ export function MarkdownFilePreview({ request, apiClient, isOffline, onClose, on
     [apiClient, env, item.id, item.path, loaded?.inNoteFolder, loaded?.path],
   );
 
-  const close = useCallback(async () => {
-    if (!autosave || closeNotice) {
+  const discardAndClose = useCallback(() => {
+    discardedRef.current = true;
+    onClose();
+  }, [onClose]);
+
+  /** Saves, then closes. Resolves `false` when the preview stayed open (conflict or failure). */
+  const close = useCallback(async (): Promise<boolean> => {
+    if (!autosave) {
       onClose();
-      return;
+      return true;
     }
-    const latest = await editorRef.current?.flushMarkdown().catch(() => null);
-    if (typeof latest === 'string') autosave.edit(latest);
-    const result = await autosave.flush();
-    if (result.status === 'saved') {
+    if (closeNotice) {
+      discardAndClose();
+      return true;
+    }
+    const result = await saveNow();
+    if (!result || result.status === 'saved') {
       onClose();
-    } else if (result.status === 'conflict') {
+      return true;
+    }
+    if (result.status === 'conflict') {
       setConflictHidden(false);
     } else if (result.status === 'failed') {
       setCloseNotice(`Couldn’t save your changes${result.error ? `: ${result.error}` : '.'} Close again to discard them.`);
     }
-  }, [autosave, closeNotice, onClose]);
+    return false;
+  }, [autosave, closeNotice, discardAndClose, onClose, saveNow]);
+
+  // Links leave Drive: save and close the preview first so the target isn't hidden under it.
+  const openLinkOutside = useCallback(
+    (uri: string, label: string) => {
+      void close().then((closed) => {
+        if (closed) openInAppLink(uri, { label });
+      });
+    },
+    [close],
+  );
+  const openAttachmentOutside = useCallback(
+    (id: string, name: string) => openLinkOutside(`outpost-item://file/${encodeURIComponent(id)}`, name),
+    [openLinkOutside],
+  );
+
+  const shareMarkdown = useCallback(() => {
+    // Share what is on screen: save pending edits first.
+    void saveNow().then(() => share.share());
+  }, [saveNow, share]);
 
   const reloadLatest = () => {
     if (!autosave || !conflict?.etag || conflict.latest === null) return;
@@ -292,6 +347,8 @@ export function MarkdownFilePreview({ request, apiClient, isOffline, onClose, on
         onModeChange={setMode}
         host={host}
         onChangeMarkdown={(markdown) => autosave?.edit(markdown)}
+        onOpenItemLink={openLinkOutside}
+        onOpenAttachment={openAttachmentOutside}
       />
     );
   }
@@ -302,11 +359,12 @@ export function MarkdownFilePreview({ request, apiClient, isOffline, onClose, on
       subtitle={loaded ? describeSaveStatus(snapshot, loaded.readOnly) : null}
       onClose={() => void close()}
       onOpenDetails={onOpenDetails}
-      onShare={share.share}
+      onShare={shareMarkdown}
       shareBusy={share.busy}
       notice={closeNotice ?? share.notice ?? (snapshot?.status === 'failed' ? snapshot.error : null)}
       toolbarActions={toolbarActions}
       testID="drive-md-preview"
+      frameBody={false}
     >
       <View style={styles.fill}>{body}</View>
       {conflictOpen && !conflictHidden && conflict && snapshot ? (
@@ -318,6 +376,8 @@ export function MarkdownFilePreview({ request, apiClient, isOffline, onClose, on
           error={conflict.error}
           onReloadLatest={reloadLatest}
           onOverwrite={overwrite}
+          onRetryLatest={loadLatest}
+          onDiscard={discardAndClose}
           onDismiss={() => setConflictHidden(true)}
         />
       ) : null}

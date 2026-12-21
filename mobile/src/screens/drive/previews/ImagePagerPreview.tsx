@@ -177,7 +177,7 @@ interface ImagePageProps {
 
 function ImagePage({ item, width, height, apiClient, isOffline, onZoomChange, onSingleTap }: ImagePageProps) {
   const env = useDrivePreviewEnv();
-  const gate = useMetadataGate(apiClient, item, isOffline);
+  const gate = useMetadataGate(env, apiClient, item, isOffline);
   const variant = pickImageVariant(gate.metadata.data);
   // The thumbnail shows at once while the full image loads (or while `202` is pending).
   const thumb = useDriveImage(env, item, { variant: 'thumbnail', etag: null, isOffline, enabled: true });
@@ -255,7 +255,7 @@ export function ImagePagerPreview({
   const items = useMemo(() => imagePagerItems(request.item, request.siblings), [request.item, request.siblings]);
   const index = Math.max(0, items.findIndex((entry) => entry.id === request.item.id));
   const listRef = useRef<FlatList<DriveItem>>(null);
-  const current = useDrivePreviewMetadata(apiClient, request.item.id, isOffline);
+  const current = useDrivePreviewMetadata(apiClient, request.item, isOffline);
   const share = useDriveShare(env, request.item, { etag: current.data?.etag ?? null, isOffline });
 
   // Keep the list on the open item when it changes from outside (Details, rotation).
@@ -306,6 +306,7 @@ export function ImagePagerPreview({
       shareBusy={share.busy}
       notice={share.notice}
       chromeHidden={chromeHidden}
+      overlayChrome
       testID="drive-image-preview"
     >
       <View style={styles.fill} onLayout={(event) => setBodyHeight(event.nativeEvent.layout.height)}>
