@@ -37,7 +37,7 @@ docs-screenshots:
 oasdiff:
 	scripts/check-api-break --base "$(BASE)" --spec "$(OPENAPI)"
 
-.PHONY: build build-binary build-release test-smoke check-bundle check-licenses
+.PHONY: build build-binary build-release test-smoke check-bundle check-licenses check-licenses-push-relay
 
 build:
 	npm --prefix web ci
@@ -76,8 +76,12 @@ test-smoke: build-binary
 check-bundle:
 	npm --prefix web run check:bundle
 
+# Checks Go third-party licenses for the standalone Push Relay binary (reused by push-relay-release.yml).
+check-licenses-push-relay:
+	CGO_ENABLED=0 go run github.com/google/go-licenses/v2@v2.0.1 check --allowed_licenses=$(GO_LICENSES) $(GO_LICENSES_IGNORE) ./cmd/outpost-push-relay
+
 # Run after build-binary so Go can load the production embed.FS package.
-check-licenses:
+check-licenses: check-licenses-push-relay
 	CGO_ENABLED=0 GOFLAGS=-tags=webui go run github.com/google/go-licenses/v2@v2.0.1 check --allowed_licenses=$(GO_LICENSES) $(GO_LICENSES_IGNORE) ./cmd/outpost
 	npm --prefix web run check:licenses
 	npm --prefix mobile run check:licenses
