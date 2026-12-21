@@ -50,7 +50,7 @@ test('moves Contacts to Trash, previews details and former groups in two-pane Tr
     await page.locator('.contacts-list-scroll').getByRole('button', { name: fullName }).click();
     await page.getByRole('button', { name: 'Actions for this contact' }).click();
     await page.getByRole('menuitem', { name: 'Delete', exact: true }).click();
-    await expect(page.getByTestId('toast').filter({ hasText: `Moved ${fullName} to Trash` })).toBeVisible();
+    await expect(page.getByTestId('toast').filter({ hasText: `Moved "${fullName}" to Trash` })).toBeVisible();
   }
 
   // Normal search hides trashed contacts; in:trash search finds Ada.

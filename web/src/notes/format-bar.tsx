@@ -87,7 +87,7 @@ export interface FormatBarCapabilities {
 export function formatBarCapabilities(surface: FormatBarSurface): FormatBarCapabilities {
   switch (surface) {
     case 'task':
-      return { insertItemLink: false, insertTable: false, insertHorizontalRule: false, compactInsert: false };
+      return { insertItemLink: false, insertTable: true, insertHorizontalRule: true, compactInsert: false };
     case 'workbench':
       return { insertItemLink: true, insertTable: true, insertHorizontalRule: true, compactInsert: true };
     case 'notes':

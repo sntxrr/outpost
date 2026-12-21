@@ -33,6 +33,16 @@ import type { ShortcutDefinition } from '../../shortcuts/registry';
 import { isEditingTarget, useShortcuts } from '../../shortcuts/use-shortcuts';
 import './toast.css';
 
+export {
+  formatBulkTrashToast,
+  formatSeriesTrashToast,
+  formatSingleTrashToast,
+  type TrashToastCopy,
+} from './trash-toast';
+
+export const TOAST_INFO_DURATION_MS = 5000;
+export const TOAST_ACTION_DURATION_MS = 8000;
+
 export interface ToastAction {
   label: string;
   run: () => void;
@@ -88,7 +98,7 @@ export function showToast({ message, titleParts, detail, action, duration, tone 
     id: toastID,
     title: message,
     description: detail,
-    timeout: duration ?? (action ? 8000 : 5000),
+    timeout: duration ?? (action ? TOAST_ACTION_DURATION_MS : TOAST_INFO_DURATION_MS),
     priority: priority ?? (tone === 'error' ? 'high' : 'low'),
     actionProps: action && run ? { children: action.label, onClick: run } : undefined,
     data: { tone, titleParts, undo, sequence: ++sequence },

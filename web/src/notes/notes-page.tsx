@@ -14,6 +14,7 @@ import { Popover } from '../components/ui/popover';
 import { SidebarSettingsLink } from '../components/ui/sidebar-settings-link';
 import { SplitPane } from '../components/ui/split-pane';
 import { showToast } from '../components/ui/toast';
+import { formatBulkTrashToast, formatSingleTrashToast } from '../components/ui/trash-toast';
 import { isIndexing, useListing } from '../drive/listing';
 import { DriveShareDialog, useSharePolicy, type ShareableItem } from '../drive/shares';
 import { canTransferTo } from '../drive/transfer';
@@ -846,7 +847,7 @@ export function NotesPage({ userID, search }: { userID: string; search: NoteSear
       const snapshot = targetNotes.map((note) => ({ id: note.id, title: note.title }));
       const reopenID = includesOpen ? noteID : undefined;
       showToast({
-        message: `Moved ${snapshot.length} notes to Trash`,
+        ...formatBulkTrashToast(snapshot.length, 'note'),
         action: { label: 'Undo', run: () => void restoreNotes(snapshot, reopenID) },
       });
     } finally {
@@ -909,7 +910,10 @@ export function NotesPage({ userID, search }: { userID: string; search: NoteSear
       showToast({ message: 'Delete queued in Activity & Uploads.', detail: 'Restore it from Drive Trash if you need it back.' });
       return;
     }
-    showToast({ message: `Moved “${note.title}” to Trash`, action: { label: 'Undo', run: () => void restoreNote(note, open) } });
+    showToast({
+      ...formatSingleTrashToast(note.title, 'note'),
+      action: { label: 'Undo', run: () => void restoreNote(note, open) },
+    });
   }
 
   async function removeFolder(folder: NoteFolder) {
@@ -946,7 +950,7 @@ export function NotesPage({ userID, search }: { userID: string; search: NoteSear
       return;
     }
     showToast({
-      message: `Moved “${folder.name}” to Trash`,
+      ...formatSingleTrashToast(folder.name, 'folder'),
       action: { label: 'Undo', run: () => void restoreFolder(folder) },
     });
   }

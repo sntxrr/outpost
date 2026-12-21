@@ -46,7 +46,7 @@ test('moves Calendar events and recurring series to Trash, searches in:trash, re
   await page.getByRole('button', { name: 'Dentist Visit', exact: true }).click();
   await page.getByRole('button', { name: 'Delete event' }).click();
   await expect(page.getByRole('button', { name: 'Dentist Visit', exact: true })).toHaveCount(0);
-  await expect(page.getByTestId('toast').filter({ hasText: 'Event moved to Trash' })).toBeVisible();
+  await expect(page.getByTestId('toast').filter({ hasText: 'Moved "Dentist Visit" to Trash' })).toBeVisible();
 
   // Trash second standalone event.
   await page.getByRole('button', { name: 'Design Review', exact: true }).click();

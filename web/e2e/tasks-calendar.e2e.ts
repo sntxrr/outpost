@@ -719,7 +719,7 @@ test('offers plain action buttons on local event and contact deletes with follow
   await page.getByRole('button', { name: 'Delete event' }).click();
   await expect(deleteDialog).toBeVisible();
   await deleteDialog.getByTestId('calendar-delete-event-only').click();
-  const singleToast = page.getByTestId('toast').filter({ hasText: 'Event moved to Trash' });
+  const singleToast = page.getByTestId('toast').filter({ hasText: 'Moved "Dentist appointment" to Trash' });
   await singleToast.getByRole('button', { name: 'Dismiss notice' }).click();
   await expect(singleToast).toHaveCount(0);
 
@@ -736,7 +736,7 @@ test('offers plain action buttons on local event and contact deletes with follow
   await expect(deleteDialog.getByTestId('calendar-delete-event-only')).toHaveText('Delete event only');
   await expect(deleteDialog.getByTestId('calendar-delete-event-and-tasks')).toHaveText('Delete event and 2 tasks');
   await deleteDialog.getByTestId('calendar-delete-event-and-tasks').click();
-  const multiToast = page.getByTestId('toast').filter({ hasText: 'Event moved to Trash' });
+  const multiToast = page.getByTestId('toast').filter({ hasText: 'Moved "Board offsite" to Trash' });
   await multiToast.getByRole('button', { name: 'Dismiss notice' }).click();
   await expect(multiToast).toHaveCount(0);
 
@@ -785,7 +785,7 @@ test('offers plain action buttons on local event and contact deletes with follow
   await page.getByRole('menuitem', { name: 'Delete', exact: true }).click();
   await expect(contactDeleteDialog).toBeVisible();
   await contactDeleteDialog.getByTestId('contact-delete-only').click();
-  const keepContactToast = page.getByTestId('toast').filter({ hasText: 'Moved Sam Patel to Trash' });
+  const keepContactToast = page.getByTestId('toast').filter({ hasText: 'Moved "Sam Patel" to Trash' });
   await keepContactToast.getByRole('button', { name: 'Dismiss notice' }).click();
   await expect(keepContactToast).toHaveCount(0);
   await expect.poll(async () => (await context.request.get(origin + '/api/v1/contacts/' + contactKeep.id)).status()).toBe(404);
@@ -800,7 +800,7 @@ test('offers plain action buttons on local event and contact deletes with follow
   await page.getByRole('menuitem', { name: 'Delete', exact: true }).click();
   await expect(contactDeleteDialog).toBeVisible();
   await contactDeleteDialog.getByTestId('contact-delete-with-tasks').click();
-  const delContactToast = page.getByTestId('toast').filter({ hasText: 'Moved Alex Rivera to Trash' });
+  const delContactToast = page.getByTestId('toast').filter({ hasText: 'Moved "Alex Rivera" to Trash' });
   await delContactToast.getByRole('button', { name: 'Dismiss notice' }).click();
   await expect(delContactToast).toHaveCount(0);
   await expect.poll(async () => Boolean((await readTask(context, origin, birthdayTask.id)).deleted_at)).toBe(true);
@@ -974,7 +974,7 @@ test('shows external deleted-event banner on Board card and dialog with Keep/Del
   // 4. Clicking Delete on the Board card banner moves the task to Trash with an Undo toast and clears Bell.
   await card2Banner.getByTestId(`task-event-deleted-delete-${taskDeleteOnCard.ref}`).click();
   await expect(page.getByTestId(`task-card-${taskDeleteOnCard.ref}`)).toHaveCount(0);
-  const trashToast = page.getByTestId('toast').filter({ hasText: `Moved ${taskDeleteOnCard.ref} to Trash` });
+  const trashToast = page.getByTestId('toast').filter({ hasText: 'Moved "Send launch checklist" to Trash' });
   await expect(trashToast).toBeVisible();
   await expect(bell).toHaveAttribute('data-count', '0');
 

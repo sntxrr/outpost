@@ -3,6 +3,7 @@ import { apiClient } from '../api/client';
 import { APIError, requireData } from '../api/result';
 import type { components } from '../api/schema';
 import type { ToastTitleParts } from '../components/ui/toast';
+import { formatBulkTrashToast, formatSingleTrashToast } from '../components/ui/trash-toast';
 import { mailFoldersKey } from './api';
 import { rowNoun, type ListRow, type UndoPoint } from './mail-list-rows';
 import { clearCachedMoveSuggestions } from './move-suggestions-api';
@@ -163,7 +164,7 @@ export function movedNotice(action: MailMessageAction | 'snooze', count: number,
   const what = plural(count, noun);
   switch (action) {
     case 'archive': return `Archived ${what}`;
-    case 'trash': return `Moved ${what} to Trash`;
+    case 'trash': return formatBulkTrashToast(count, noun).message;
     case 'spam': return `Moved ${what} to Spam`;
     case 'not_spam':
     case 'move_to_inbox': return `Moved ${what} to Inbox`;
@@ -192,20 +193,15 @@ export function formatMailMoveToast(
   const noun = rowNoun(rows);
   const count = noun === 'conversation' ? rows.length : moved.length;
   const fallbackNoun = noun === 'conversation' ? noun : 'message';
-  if (action === 'trash' && count === 1 && moved.length > 0) {
-    const firstMovedID = moved[0]!.message_id;
-    const matchedRow =
-      rows.find((row) => row.id === firstMovedID || row.messageID === firstMovedID)
-      ?? (noun === 'conversation' && rows.length === 1 ? rows[0] : undefined);
-    const subject = matchedRow?.subject.replace(/[\r\n]+/g, ' ').trim() ?? '';
-    if (subject) {
-      const prefix = "Moved '";
-      const suffix = "' to Trash";
-      return {
-        message: `${prefix}${subject}${suffix}`,
-        titleParts: { prefix, truncate: subject, suffix },
-      };
+  if (action === 'trash') {
+    if (count === 1 && moved.length > 0) {
+      const firstMovedID = moved[0]!.message_id;
+      const matchedRow =
+        rows.find((row) => row.id === firstMovedID || row.messageID === firstMovedID)
+        ?? (noun === 'conversation' && rows.length === 1 ? rows[0] : undefined);
+      return formatSingleTrashToast(matchedRow?.subject, fallbackNoun);
     }
+    return formatBulkTrashToast(count, fallbackNoun);
   }
   return { message: movedNotice(action, count, fallbackNoun, destination) };
 }
@@ -222,16 +218,11 @@ export function formatOptimisticMailMoveToast(
   const noun = rowNoun(rows);
   const count = rows.length;
   const fallbackNoun = noun === 'conversation' ? noun : 'message';
-  if (action === 'trash' && count === 1) {
-    const subject = rows[0]?.subject.replace(/[\r\n]+/g, ' ').trim() ?? '';
-    if (subject) {
-      const prefix = "Moved '";
-      const suffix = "' to Trash";
-      return {
-        message: `${prefix}${subject}${suffix}`,
-        titleParts: { prefix, truncate: subject, suffix },
-      };
+  if (action === 'trash') {
+    if (count === 1) {
+      return formatSingleTrashToast(rows[0]?.subject, fallbackNoun);
     }
+    return formatBulkTrashToast(count, fallbackNoun);
   }
   return { message: movedNotice(action, count, fallbackNoun, destination) };
 }
@@ -252,8 +243,8 @@ export function formatMailMoveFailureToast(
   if (action === 'trash' && count === 1) {
     const subject = rows[0]?.subject.replace(/[\r\n]+/g, ' ').trim() ?? '';
     if (subject) {
-      const prefix = "Couldn’t move '";
-      const suffix = "' to Trash";
+      const prefix = 'Couldn’t move "';
+      const suffix = '" to Trash';
       return {
         message: `${prefix}${subject}${suffix}`,
         titleParts: { prefix, truncate: subject, suffix },

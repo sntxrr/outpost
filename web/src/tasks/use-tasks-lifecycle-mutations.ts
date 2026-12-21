@@ -2,6 +2,7 @@ import { useQueryClient } from '@tanstack/react-query';
 import { useCallback } from 'react';
 import type { SelectionController } from '../components/selection';
 import { showToast } from '../components/ui/toast';
+import { formatBulkTrashToast, formatSingleTrashToast } from '../components/ui/trash-toast';
 import type { useArchiveColumnDone } from './api/columns';
 import {
   undoRestoreTask,
@@ -235,7 +236,7 @@ export function useTasksLifecycleMutations({
           selection.deselect(target.id);
           showToast({
             id: 'tasks-trash',
-            message: `Moved ${target.ref} to Trash`,
+            ...formatSingleTrashToast(target.title || target.ref, 'task'),
             action: {
               label: 'Undo',
               run: () => {
@@ -265,7 +266,7 @@ export function useTasksLifecycleMutations({
         const deletedItems = result.tasks ?? eligible;
         showToast({
           id: 'tasks-bulk-trash',
-          message: `Moved ${count} ${count === 1 ? 'task' : 'tasks'} to Trash`,
+          ...formatBulkTrashToast(count, 'task'),
           action: {
             label: 'Undo',
             run: () => {

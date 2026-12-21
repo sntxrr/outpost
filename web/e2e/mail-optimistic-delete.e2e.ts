@@ -212,7 +212,7 @@ test('restores a failed queued delete in place with a named Retry toast, and sup
   await page.keyboard.press('Delete');
 
   // Alpha succeeds; Beta fails, reappears in place, and shows the named error toast with Retry.
-  const retryToast = liveToast(page, "Couldn’t move 'Beta report' to Trash");
+  const retryToast = liveToast(page, 'Couldn’t move "Beta report" to Trash');
   await expect(retryToast).toBeVisible();
   await expect(row('Beta report')).toBeVisible();
   await expect(row('Alpha memo')).toHaveCount(0);
@@ -220,7 +220,7 @@ test('restores a failed queued delete in place with a named Retry toast, and sup
   // Clicking Retry re-enqueues Beta report and lands it in Trash.
   await retryToast.locator('.toast-action', { hasText: 'Retry' }).click();
   await expect(row('Beta report')).toHaveCount(0);
-  await expect(liveToast(page, "Moved 'Beta report' to Trash")).toBeVisible();
+  await expect(liveToast(page, 'Moved "Beta report" to Trash')).toBeVisible();
   await expect(rows).toHaveCount(2);
 
   // Part 2: Hold Gamma's POST so Delta stays strictly queued, Undo Delta while queued
@@ -231,8 +231,8 @@ test('restores a failed queued delete in place with a named Retry toast, and sup
   await page.keyboard.press('Delete');
 
   await expect(rows).toHaveCount(0);
-  const gammaToast = liveToast(page, "Moved 'Gamma invoice' to Trash");
-  const deltaToast = liveToast(page, "Moved 'Delta notes' to Trash");
+  const gammaToast = liveToast(page, 'Moved "Gamma invoice" to Trash');
+  const deltaToast = liveToast(page, 'Moved "Delta notes" to Trash');
   await expect(gammaToast).toBeVisible();
   await expect(deltaToast).toBeVisible();
 

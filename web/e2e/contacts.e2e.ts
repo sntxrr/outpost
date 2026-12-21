@@ -69,7 +69,7 @@ test('creates, reads, edits and deletes a local Contact', async ({ page, context
   await page.getByRole('menuitem', { name: 'Delete' }).click();
   expect((await deleted).ok()).toBe(true);
   await expect(page.getByText('No contacts in this Address Book')).toBeVisible();
-  await page.getByTestId('toast').filter({ hasText: 'Moved Augusta Ada Lovelace to Trash' }).getByRole('button', { name: 'Dismiss notice' }).click();
+  await page.getByTestId('toast').filter({ hasText: 'Moved "Augusta Ada Lovelace" to Trash' }).getByRole('button', { name: 'Dismiss notice' }).click();
   await page.reload();
   await expect(page.getByText('No contacts in this Address Book')).toBeVisible();
 });
@@ -233,7 +233,7 @@ test('reloads a stale Contact before saving or deleting it', async ({ page, cont
   await page.getByRole('button', { name: 'Ada Augusta Byron' }).click();
   await page.getByRole('button', { name: 'Actions for this contact' }).click();
   await page.getByRole('menuitem', { name: 'Delete' }).click();
-  await page.getByTestId('toast').filter({ hasText: 'Moved Ada Augusta Byron to Trash' }).getByRole('button', { name: 'Dismiss notice' }).click();
+  await page.getByTestId('toast').filter({ hasText: 'Moved "Ada Augusta Byron" to Trash' }).getByRole('button', { name: 'Dismiss notice' }).click();
   await expect.poll(async () => (await page.request.get(path)).status()).toBe(404);
 });
 
@@ -392,7 +392,7 @@ test('moves and deletes selected Contacts with conditional writes', async ({ pag
   await deleteSelection.click();
   await confirm.getByRole('button', { name: 'Delete Contacts', exact: true }).click();
   await expect(page.getByText('No contacts in this Address Book')).toBeVisible();
-  await page.getByTestId('toast').filter({ hasText: 'Moved 2 Contacts to Trash' }).getByRole('button', { name: 'Dismiss notice' }).click();
+  await page.getByTestId('toast').filter({ hasText: 'Moved 2 contacts to Trash' }).getByRole('button', { name: 'Dismiss notice' }).click();
   await expect.poll(async () => (await context.request.get(contactURL)).status()).toBe(404);
 });
 
@@ -916,7 +916,7 @@ test('deletes a Contact at once and Undo brings it back untouched', async ({ pag
   await expect(page.getByText('Select a contact')).toBeVisible();
   await expect(bookCount).toHaveAccessibleDescription('1 contact');
   await expect(listCount).toHaveText('1 contact');
-  const toast = page.getByTestId('toast').filter({ hasText: 'Moved Ada Lovelace to Trash' });
+  const toast = page.getByTestId('toast').filter({ hasText: 'Moved "Ada Lovelace" to Trash' });
   await expect(toast).toBeVisible();
   await toast.getByRole('button', { name: 'Undo' }).click();
   await expect(list.getByRole('button', { name: 'Ada Lovelace' })).toBeVisible();
@@ -945,7 +945,7 @@ test('deletes a Contact at once and Undo brings it back untouched', async ({ pag
   await page.getByRole('dialog', { name: 'Delete 2 Contacts from Friends?' }).getByRole('button', { name: 'Delete Contacts', exact: true }).click();
   await discard.getByRole('button', { name: 'Discard changes' }).click();
   await expect(list.getByRole('button', { name: 'Ada Lovelace' })).toHaveCount(0);
-  await page.getByTestId('toast').filter({ hasText: 'Moved 2 Contacts to Trash' }).getByRole('button', { name: 'Undo' }).click();
+  await page.getByTestId('toast').filter({ hasText: 'Moved 2 contacts to Trash' }).getByRole('button', { name: 'Undo' }).click();
   await expect(list.getByRole('button', { name: 'Ada Lovelace' })).toBeVisible();
   await list.getByRole('button', { name: 'Ada Lovelace' }).click();
 

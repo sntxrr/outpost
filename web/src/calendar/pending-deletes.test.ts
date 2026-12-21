@@ -289,14 +289,14 @@ describe('Calendar ETag-chaining delete queue', () => {
     });
 
     deleteWithUndo(
-      { id: 'evt-cancel', etag: '"c1"', sendFrom: 'acc_1', sendTo: ['guest@example.test'] },
+      { id: 'evt-cancel', etag: '"c1"', title: 'Design review', sendFrom: 'acc_1', sendTo: ['guest@example.test'] },
       () => {},
       coordinator,
       queue,
     );
 
     expect(shown).toHaveLength(1);
-    expect(shown[0]!.message).toBe('Event moved to Trash');
+    expect(shown[0]!.message).toBe('Moved "Design review" to Trash');
     expect(shown[0]!.detail).toBe('Cancellation emails send when this closes.');
     expect(deleteEvent).not.toHaveBeenCalled();
 
@@ -304,6 +304,15 @@ describe('Calendar ETag-chaining delete queue', () => {
     shown[0]!.onClose?.({ acted: true });
     await Promise.resolve();
     expect(deleteEvent).not.toHaveBeenCalled();
+
+    deleteWithUndo(
+      { id: 'series-cancel', etag: '"s1"', title: 'Weekly sync', scope: 'series', sendFrom: 'acc_1', sendTo: ['guest@example.test'] },
+      () => {},
+      coordinator,
+      queue,
+    );
+    expect(shown).toHaveLength(2);
+    expect(shown[1]!.message).toBe('Moved "Weekly sync" series to Trash');
 
     coordinator.dispose();
   });
