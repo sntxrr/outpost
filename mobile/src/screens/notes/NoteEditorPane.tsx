@@ -20,7 +20,6 @@ import { KeyboardAvoidingView } from 'react-native-keyboard-controller';
 
 import { useResponsiveLayout } from '@/layout';
 import { HairlineDivider } from '@/surfaces';
-import type { SyntheticNote } from '@/synthetic';
 import { useTheme } from '@/theme';
 
 import {
@@ -36,8 +35,19 @@ import {
 
 type FocusedField = 'title' | 'body' | null;
 
+/** The fields the plain-text editor pane shows and edits. */
+export interface NoteEditorPaneNote {
+  readonly id: string;
+  readonly title: string;
+  readonly content: string;
+  readonly pinned: boolean;
+  readonly folder_name: string;
+  readonly display_updated: string;
+  readonly tags: readonly string[];
+}
+
 export interface NoteEditorPaneProps {
-  readonly note: SyntheticNote;
+  readonly note: NoteEditorPaneNote;
   readonly onChangeTitle: (noteId: string, title: string) => void;
   readonly onChangeContent: (noteId: string, content: string) => void;
   readonly onTogglePin: (noteId: string) => void;

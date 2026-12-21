@@ -2,6 +2,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
+import { MOBILE_CAPABILITIES } from '../auth/capabilities';
 import type { AuthSessionState } from '../core/contracts';
 import { openDurableDatabase, type DurableStore } from '../storage/durable-db';
 import {
@@ -19,6 +20,7 @@ import {
   TASK_PENDING_ACTIONS,
   TASK_QUEUE_ERROR_CODES,
   assertTaskActionQueueable,
+  canUseTaskWaitingOnEmail,
   copyTaskDescriptionConflictText,
   enqueueAddToTaskLink,
   enqueueTaskArchive,
@@ -32,6 +34,7 @@ import {
   enqueueTaskSnooze,
   enqueueTaskUnarchive,
   enqueueTaskUncomplete,
+  getTaskWaitingOnEmailCapabilityNotice,
   isOnlineOnlyTaskAction,
   isTaskSyncIssueNotFound,
   registerTaskReplayRules,
@@ -120,12 +123,14 @@ describe('Wave 2 Tasks Pending Changes replay rules (#1117)', () => {
   let stagingStore: DurableWave2StagingStore;
   let engine: PendingChangesEngine;
   let clock: ReturnType<typeof createManualClock>;
+  let capabilities: string[];
   let requests: RecordedRequest[];
   let responder: (req: RecordedRequest) => Promise<Response> | Response;
 
   beforeEach(async () => {
     tempDir = await mkdtemp(path.join(tmpdir(), 'outpost-task-rules-'));
     clock = createManualClock();
+    capabilities = [MOBILE_CAPABILITIES.TASK_WAITING_ON_EMAIL];
     requests = [];
     responder = () => jsonResponse({ ok: true }, 200);
 
@@ -143,6 +148,7 @@ describe('Wave 2 Tasks Pending Changes replay rules (#1117)', () => {
     registerTaskReplayRules(registry, {
       stagingStore,
       durableStore,
+      getCapabilities: () => capabilities,
     });
 
     const fetchImpl: typeof fetch = async (input, init) => {
@@ -1513,5 +1519,107 @@ describe('Wave 2 Tasks Pending Changes replay rules (#1117)', () => {
     const afterDrain = await engine.flush();
     expect(afterDrain.counts.total).toBe(0);
     expect(deleteSent).toBe(true);
+  });
+
+  it('replays Waiting On email blockers on create and list_ops (including 412 merge) when task_waiting_on_email is advertised, and gates replay when absent', async () => {
+    // 1. Capability absent: helpers and replay gate block without sending network requests.
+    capabilities = [MOBILE_CAPABILITIES.MOBILE_OAUTH];
+    expect(canUseTaskWaitingOnEmail(capabilities)).toBe(false);
+    expect(getTaskWaitingOnEmailCapabilityNotice(capabilities)).toBe(
+      'Needs Outpost server 1.1.0 or later',
+    );
+
+    const gatedListRec = await enqueueTaskListOps(engine, stagingStore, {
+      serverTaskId: 'tsk_wait_email_1',
+      ifMatch: '"e1"',
+      waitingOn: { add: [{ kind: 'email', target_id: 'msg_reply_1' }] },
+      baseWaitingOn: [],
+    });
+
+    await engine.start();
+    const gatedSnap = await engine.flush();
+    expect(requests).toHaveLength(0);
+    const gatedItem = gatedSnap.items.find((i) => i.id === gatedListRec.id);
+    expect(gatedItem?.status).toBe('waiting_user');
+    expect(gatedItem?.lastErrorCode).toBe(
+      TASK_QUEUE_ERROR_CODES.CAPABILITY_REQUIRED_WAITING_ON_EMAIL,
+    );
+    expect(gatedItem?.lastError).toContain('Needs Outpost server 1.1.0 or later');
+
+    await engine.discardItem(gatedListRec.id);
+
+    // 2. Capability advertised: list_ops replays email blocker and merges across 412.
+    capabilities = [MOBILE_CAPABILITIES.TASK_WAITING_ON_EMAIL];
+    expect(canUseTaskWaitingOnEmail(capabilities)).toBe(true);
+    expect(getTaskWaitingOnEmailCapabilityNotice(capabilities)).toBeNull();
+
+    let patchAttempts = 0;
+    const sentWaitingOns: unknown[] = [];
+    responder = (req) => {
+      if (req.method === 'PATCH' && req.url.endsWith('/api/v1/tasks/tsk_wait_email_2')) {
+        patchAttempts += 1;
+        if (patchAttempts === 1) {
+          return jsonResponse({ detail: 'stale' }, 412);
+        }
+        sentWaitingOns.push((req.body as { waiting_on?: unknown })?.waiting_on);
+        return jsonResponse(
+          {
+            id: 'tsk_wait_email_2',
+            etag: '"e3"',
+            waiting_on: (req.body as { waiting_on?: unknown })?.waiting_on,
+          },
+          200,
+          { ETag: '"e3"' },
+        );
+      }
+      if (req.method === 'GET' && req.url.endsWith('/api/v1/tasks/tsk_wait_email_2')) {
+        return jsonResponse(
+          {
+            id: 'tsk_wait_email_2',
+            etag: '"e2"',
+            waiting_on: [{ kind: 'email', target_id: 'msg_other_device', label: 'Other' }],
+          },
+          200,
+          { ETag: '"e2"' },
+        );
+      }
+      if (req.method === 'POST' && req.url.endsWith('/api/v1/tasks')) {
+        sentWaitingOns.push((req.body as { waiting_on?: unknown })?.waiting_on);
+        return jsonResponse(
+          {
+            id: 'tsk_wait_email_created',
+            etag: '"c1"',
+            waiting_on: (req.body as { waiting_on?: unknown })?.waiting_on,
+          },
+          201,
+          { ETag: '"c1"' },
+        );
+      }
+      return jsonResponse({ detail: 'unexpected' }, 500);
+    };
+
+    await enqueueTaskListOps(engine, stagingStore, {
+      serverTaskId: 'tsk_wait_email_2',
+      ifMatch: '"e1"',
+      waitingOn: { add: [{ kind: 'email', target_id: 'msg_local_1' }] },
+      baseWaitingOn: [],
+    });
+    await enqueueTaskCreate(engine, stagingStore, {
+      localTaskId: 'local_tsk_wait_email_create',
+      task: {
+        title: 'Wait on invoice email',
+        waiting_on: [{ kind: 'email', target_id: 'msg_invoice_9' }],
+      },
+    });
+
+    const drained = await engine.flush();
+    expect(drained.counts.total).toBe(0);
+    expect(sentWaitingOns).toEqual([
+      [
+        { kind: 'email', target_id: 'msg_other_device' },
+        { kind: 'email', target_id: 'msg_local_1' },
+      ],
+      [{ kind: 'email', target_id: 'msg_invoice_9' }],
+    ]);
   });
 });

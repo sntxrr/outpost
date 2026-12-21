@@ -4,6 +4,7 @@ import {
   CheckSquare,
   Hash,
   Hourglass,
+  Mail,
   MessageSquareText,
   Plus,
   Search,
@@ -12,24 +13,31 @@ import {
 } from 'lucide-react-native';
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
-  Modal,
   Pressable,
-  ScrollView,
   StyleSheet,
   Text,
-  TextInput,
   View,
 } from 'react-native';
-import { KeyboardAvoidingView } from 'react-native-keyboard-controller';
-import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
+import {
+  MOBILE_CAPABILITIES,
+  hasCapability,
+  type CapabilitySource,
+} from '@/auth/capabilities';
+import { useOptionalCoreRuntime } from '@/core';
 import { useResponsiveLayout } from '@/layout';
+import { openInAppLink } from '@/navigation';
 import type { TaskWaitingOnInputPayload, TaskWaitingOnKind } from '@/queue';
-import { MODAL_SUPPORTED_ORIENTATIONS, PersonAvatar, shadowTokenToStyle } from '@/surfaces';
+import { useMeCapabilitiesQuery } from '@/settings/me-capabilities';
+import {
+  PersonAvatar,
+  SingleLineSearchInput,
+  SwipeDismissSheet,
+  SwipeDismissSheetScrollView,
+} from '@/surfaces';
 import { useSharedTagsQuery } from '@/tags';
 import {
   chromeMetrics as designChromeMetrics,
-  overlayScrim,
   useTheme,
 } from '@/theme';
 
@@ -46,6 +54,14 @@ export interface TaskWaitingContactCandidate {
   readonly photoUrl?: string | null;
 }
 
+export interface TaskWaitingEmailCandidate {
+  readonly id: string;
+  readonly subject: string;
+  readonly subtitle?: string;
+  readonly accountId?: string;
+  readonly threadId?: string;
+}
+
 export interface TaskWaitingOnPickerProps {
   readonly task: TaskResource;
   readonly knownTasks?: readonly TaskResource[];
@@ -54,6 +70,8 @@ export interface TaskWaitingOnPickerProps {
   readonly isOffline?: boolean;
   readonly disabled?: boolean;
   readonly timezone?: string;
+  /** Optional explicit server capabilities override (defaults to `/api/v1/me/capabilities` + session). */
+  readonly capabilities?: CapabilitySource;
   readonly onAddWaitingOn: (
     item: TaskWaitingOnInputPayload,
     optimisticMeta?: Partial<TaskWaitingOnResource>,
@@ -61,6 +79,7 @@ export interface TaskWaitingOnPickerProps {
   readonly onRemoveWaitingOn: (item: TaskWaitingOnResource) => void | Promise<void>;
   readonly onDismissDeletedBlocker?: (targetId: string) => void | Promise<void>;
   readonly onPressTaskBlocker?: (taskIdOrRef: string) => void;
+  readonly onPressEmailBlocker?: (blocker: TaskWaitingOnResource) => void | Promise<void>;
   readonly testID?: string;
 }
 
@@ -70,6 +89,7 @@ const WAITING_TABS: readonly { readonly id: WaitingTab; readonly label: string }
   { id: 'all', label: 'All' },
   { id: 'task', label: 'Task' },
   { id: 'contact', label: 'Contact' },
+  { id: 'email', label: 'Email' },
   { id: 'tag', label: 'Tag' },
   { id: 'text', label: 'Text' },
 ];
@@ -110,16 +130,18 @@ export function TaskWaitingOnPicker({
   isOffline = false,
   disabled = false,
   timezone = 'UTC',
+  capabilities: explicitCapabilities,
   onAddWaitingOn,
   onRemoveWaitingOn,
   onDismissDeletedBlocker,
   onPressTaskBlocker,
+  onPressEmailBlocker,
   testID = 'task-waiting-on-section',
 }: TaskWaitingOnPickerProps) {
   const layout = useResponsiveLayout();
-  const insets = useSafeAreaInsets();
+  const coreRuntime = useOptionalCoreRuntime();
   const { theme, surface } = useTheme();
-  const { colors, colorMode, radii, shadows, spacing, typography } = theme;
+  const { colors, radii, typography } = theme;
   const effectiveSurface = layout.isPhone ? 'phone' : surface;
 
   const [pickerOpen, setPickerOpen] = useState(false);
@@ -130,7 +152,33 @@ export function TaskWaitingOnPicker({
     readonly key: string;
     readonly tasks: readonly TaskResource[];
     readonly contacts: readonly TaskWaitingContactCandidate[];
-  }>({ key: '', tasks: [], contacts: [] });
+    readonly emails: readonly TaskWaitingEmailCandidate[];
+  }>({ key: '', tasks: [], contacts: [], emails: [] });
+
+  const sessionState = coreRuntime?.authSession.state;
+  const sessionCapabilities =
+    sessionState?.status === 'signed_in' ? sessionState.capabilities : undefined;
+  const capabilitiesQuery = useMeCapabilitiesQuery({
+    apiClient,
+    enabled: explicitCapabilities === undefined && !isOffline && Boolean(apiClient),
+  });
+  const effectiveCapabilities =
+    explicitCapabilities !== undefined
+      ? explicitCapabilities
+      : (capabilitiesQuery.data?.capabilities ?? sessionCapabilities);
+  const mailFeatureEnabled = capabilitiesQuery.data?.features?.mail !== false;
+  const emailWaitingSupported =
+    mailFeatureEnabled &&
+    hasCapability(effectiveCapabilities, MOBILE_CAPABILITIES.TASK_WAITING_ON_EMAIL);
+
+  const visibleTabs = useMemo(
+    () =>
+      emailWaitingSupported
+        ? WAITING_TABS
+        : WAITING_TABS.filter((item) => item.id !== 'email'),
+    [emailWaitingSupported],
+  );
+  const activeTab: WaitingTab = tab === 'email' && !emailWaitingSupported ? 'all' : tab;
 
   const blockers = useMemo(() => task.waiting_on ?? [], [task.waiting_on]);
   const existingKeys = useMemo(
@@ -140,11 +188,11 @@ export function TaskWaitingOnPicker({
 
   // Prefix-aware routing in "All" mode: @ -> contact, # -> tag
   const effectiveTab: WaitingTab = useMemo(() => {
-    if (tab !== 'all') return tab;
+    if (activeTab !== 'all') return activeTab;
     if (query.startsWith('@')) return 'contact';
     if (query.startsWith('#')) return 'tag';
     return 'all';
-  }, [query, tab]);
+  }, [activeTab, query]);
 
   const strippedQuery = useMemo(() => {
     const trimmed = query.trim();
@@ -155,7 +203,7 @@ export function TaskWaitingOnPicker({
 
   const remoteSearchKey =
     pickerOpen && !isOffline && apiClient && strippedQuery
-      ? `${effectiveTab}:${strippedQuery}`
+      ? `${effectiveTab}:${emailWaitingSupported ? '1' : '0'}:${strippedQuery}`
       : '';
   const remoteTasks = useMemo(
     () => (remoteSearchKey && remoteResult.key === remoteSearchKey ? remoteResult.tasks : EMPTY_TASKS),
@@ -168,6 +216,13 @@ export function TaskWaitingOnPicker({
         : EMPTY_CONTACTS,
     [remoteResult, remoteSearchKey],
   );
+  const remoteEmails = useMemo(
+    () =>
+      remoteSearchKey && remoteResult.key === remoteSearchKey
+        ? remoteResult.emails
+        : EMPTY_EMAILS,
+    [remoteResult, remoteSearchKey],
+  );
 
   const contactById = useMemo(() => {
     const map = new Map<string, TaskWaitingContactCandidate>();
@@ -175,8 +230,11 @@ export function TaskWaitingOnPicker({
       map.set(c.id, c);
     }
     for (const c of remoteContacts) {
-      if (!map.has(c.id)) {
+      const prev = map.get(c.id);
+      if (!prev) {
         map.set(c.id, c);
+      } else if (!prev.photoUrl && c.photoUrl) {
+        map.set(c.id, { ...prev, photoUrl: c.photoUrl });
       }
     }
     return map;
@@ -187,76 +245,106 @@ export function TaskWaitingOnPicker({
     enabled: pickerOpen && !isOffline && Boolean(apiClient),
   });
 
-  // Live remote search when online & typing inside the picker
+  // Live remote search when online & typing inside the picker (debounced + abortable)
   useEffect(() => {
     if (!remoteSearchKey || !apiClient) {
       return;
     }
     let cancelled = false;
-    const run = async () => {
-      let nextTasks: TaskResource[] = [];
-      let nextContacts: TaskWaitingContactCandidate[] = [];
-      if (effectiveTab === 'all' || effectiveTab === 'task') {
-        try {
-          const res = await apiClient.GET('/api/v1/tasks/search', {
-            params: { query: { q: strippedQuery, timezone, limit: 10 } },
-          });
-          if (res.data?.items) {
-            nextTasks = res.data.items.map((hit) => ({
-              id: hit.id,
-              task_number: hit.task_number,
-              ref: hit.ref,
-              column_id: hit.column_id,
-              parent_id: hit.parent_id,
-              parent_title: hit.parent_title,
-              title: hit.title_highlight?.text ?? hit.title,
-              description: '',
-              priority: hit.priority,
-              position: '0',
-              has_recurrence: hit.has_recurrence,
-              created_at: '',
-              updated_at: '',
-              version: 1,
-              etag: '',
-            }));
+    const controller = new AbortController();
+    const timer = setTimeout(() => {
+      void (async () => {
+        let nextTasks: TaskResource[] = [];
+        let nextContacts: TaskWaitingContactCandidate[] = [];
+        let nextEmails: TaskWaitingEmailCandidate[] = [];
+        if (effectiveTab === 'all' || effectiveTab === 'task') {
+          try {
+            const res = await apiClient.GET('/api/v1/tasks/search', {
+              signal: controller.signal,
+              params: { query: { q: strippedQuery, timezone, limit: 10 } },
+            });
+            if (res.data?.items) {
+              nextTasks = res.data.items.map((hit) => ({
+                id: hit.id,
+                task_number: hit.task_number,
+                ref: hit.ref,
+                column_id: hit.column_id,
+                parent_id: hit.parent_id,
+                parent_title: hit.parent_title,
+                title: hit.title_highlight?.text ?? hit.title,
+                description: '',
+                priority: hit.priority,
+                position: '0',
+                has_recurrence: hit.has_recurrence,
+                created_at: '',
+                updated_at: '',
+                version: 1,
+                etag: '',
+              }));
+            }
+          } catch {
+            // Keep local candidates
           }
-        } catch {
-          // Keep local candidates
         }
-      }
-      if (effectiveTab === 'all' || effectiveTab === 'contact') {
-        try {
-          const res = await apiClient.GET('/api/v1/contacts/search', {
-            params: { query: { q: strippedQuery, limit: 10 } },
-          });
-          if (res.data?.items) {
-            nextContacts = res.data.items.map((item) => ({
-              id: item.id,
-              label:
-                item.name_highlight?.text?.trim() ||
-                item.emails?.[0] ||
-                'Unnamed contact',
-              email: item.emails?.[0] ?? null,
-              photoUrl: null,
-            }));
+        if (effectiveTab === 'all' || effectiveTab === 'contact') {
+          try {
+            const res = await apiClient.GET('/api/v1/contacts/search', {
+              signal: controller.signal,
+              params: { query: { q: strippedQuery, limit: 10 } },
+            });
+            if (res.data?.items) {
+              nextContacts = res.data.items.map((item) => ({
+                id: item.id,
+                label:
+                  item.name_highlight?.text?.trim() ||
+                  item.emails?.[0] ||
+                  'Unnamed contact',
+                email: item.emails?.[0] ?? null,
+                photoUrl: item.photo_url ?? null,
+              }));
+            }
+          } catch {
+            // Keep local candidates
           }
-        } catch {
-          // Keep local candidates
         }
-      }
-      if (!cancelled) {
-        setRemoteResult({
-          key: remoteSearchKey,
-          tasks: nextTasks,
-          contacts: nextContacts,
-        });
-      }
-    };
-    void run();
+        if (emailWaitingSupported && (effectiveTab === 'all' || effectiveTab === 'email')) {
+          try {
+            const res = await apiClient.GET('/api/v1/mail/search', {
+              signal: controller.signal,
+              params: { query: { q: strippedQuery, limit: 10 } },
+            });
+            if (res.data?.items) {
+              nextEmails = res.data.items.map((item) => ({
+                id: item.id,
+                subject: item.subject_highlight?.text || item.subject || '(No subject)',
+                subtitle: item.from?.name || item.from?.address || item.folder_name,
+                accountId: item.account_id,
+                threadId: item.thread_id,
+              }));
+            }
+          } catch {
+            // Keep empty email fallback
+          }
+        }
+        if (!cancelled) {
+          setRemoteResult({
+            key: remoteSearchKey,
+            tasks: nextTasks,
+            contacts: nextContacts,
+            emails: nextEmails,
+          });
+        }
+      })();
+    }, 150);
+    if (typeof timer === 'object' && timer !== null && 'unref' in timer) {
+      (timer as { unref?: () => void }).unref?.();
+    }
     return () => {
       cancelled = true;
+      clearTimeout(timer);
+      controller.abort();
     };
-  }, [apiClient, effectiveTab, remoteSearchKey, strippedQuery, timezone]);
+  }, [apiClient, effectiveTab, emailWaitingSupported, remoteSearchKey, strippedQuery, timezone]);
 
   const allFlatTasks = useMemo(() => {
     const local = flattenKnownTasks(knownTasks);
@@ -299,6 +387,11 @@ export function TaskWaitingOnPicker({
       if (!seen.has(rc.id)) {
         seen.add(rc.id);
         all.push(rc);
+      } else if (rc.photoUrl) {
+        const idx = all.findIndex((c) => c.id === rc.id);
+        if (idx >= 0 && !all[idx]?.photoUrl) {
+          all[idx] = { ...all[idx]!, photoUrl: rc.photoUrl };
+        }
       }
     }
     return all
@@ -312,6 +405,15 @@ export function TaskWaitingOnPicker({
       })
       .slice(0, 10);
   }, [effectiveTab, existingKeys, knownContacts, remoteContacts, strippedQuery]);
+
+  const emailCandidates = useMemo(() => {
+    if (!emailWaitingSupported || (effectiveTab !== 'all' && effectiveTab !== 'email')) {
+      return EMPTY_EMAILS;
+    }
+    return remoteEmails
+      .filter((item) => !existingKeys.has(`email:${item.id}`))
+      .slice(0, 10);
+  }, [effectiveTab, emailWaitingSupported, existingKeys, remoteEmails]);
 
   const tagCandidates = useMemo(() => {
     if (effectiveTab !== 'all' && effectiveTab !== 'tag') return [];
@@ -388,6 +490,44 @@ export function TaskWaitingOnPicker({
     [onAddWaitingOn],
   );
 
+  const handleSelectEmailBlocker = useCallback(
+    async (email: TaskWaitingEmailCandidate) => {
+      setErrorMsg(null);
+      const err = await onAddWaitingOn(
+        { kind: 'email', target_id: email.id },
+        {
+          label: email.subject,
+          status: 'live',
+          ...(email.accountId ? { account_id: email.accountId } : {}),
+          ...(email.threadId ? { thread_id: email.threadId } : {}),
+        },
+      );
+      if (typeof err === 'string' && err) {
+        setErrorMsg(err);
+        return;
+      }
+      setQuery('');
+      setPickerOpen(false);
+    },
+    [onAddWaitingOn],
+  );
+
+  const handlePressEmailBlocker = useCallback(
+    (blocker: TaskWaitingOnResource, safeLabel: string) => {
+      if (blocker.status === 'deleted') {
+        return;
+      }
+      if (onPressEmailBlocker) {
+        void onPressEmailBlocker(blocker);
+        return;
+      }
+      openInAppLink(`outpost-item://email/${encodeURIComponent(blocker.target_id)}`, {
+        label: safeLabel,
+      });
+    },
+    [onPressEmailBlocker],
+  );
+
   const handleSelectTagBlocker = useCallback(
     async (tag: string) => {
       setErrorMsg(null);
@@ -429,10 +569,6 @@ export function TaskWaitingOnPicker({
         ? radii.sm
         : radii.pill;
   const controlRadius = effectiveSurface === 'flat' ? radii.xs : radii.md;
-  const modalShadow =
-    effectiveSurface === 'inset' || effectiveSurface === 'hybrid'
-      ? shadowTokenToStyle(shadows.shadowOverlay)
-      : undefined;
 
   return (
     <View testID={testID} style={styles.section}>
@@ -519,6 +655,12 @@ export function TaskWaitingOnPicker({
                   />
                 ) : blocker.kind === 'task' ? (
                   <CheckSquare size={13} color={colors.textSecondary} strokeWidth={2} />
+                ) : blocker.kind === 'email' ? (
+                  <Mail
+                    size={13}
+                    color={isDeleted ? colors.textMuted : colors.accentText}
+                    strokeWidth={2}
+                  />
                 ) : blocker.kind === 'tag' ? (
                   <Hash size={13} color={colors.accentText} strokeWidth={2} />
                 ) : (
@@ -567,6 +709,21 @@ export function TaskWaitingOnPicker({
                         : safeLabel}
                     </Text>
                   </Pressable>
+                ) : blocker.kind === 'email' && !isDeleted ? (
+                  <Pressable
+                    testID={`task-waiting-open-email-${blocker.target_id}`}
+                    onPress={() => handlePressEmailBlocker(blocker, safeLabel)}
+                    accessibilityRole="link"
+                    accessibilityLabel={`Open email ${safeLabel}`}
+                    style={styles.chipTextPress}
+                  >
+                    <Text
+                      numberOfLines={1}
+                      style={[typography.caption, { color: colors.accentText }]}
+                    >
+                      {safeLabel}
+                    </Text>
+                  </Pressable>
                 ) : (
                   <Text
                     numberOfLines={1}
@@ -613,164 +770,139 @@ export function TaskWaitingOnPicker({
         </Text>
       )}
 
-      {/* Waiting On Picker Modal */}
-      <Modal
+      {/* Waiting On Picker Sheet (SwipeDismissSheet) */}
+      <SwipeDismissSheet
         visible={pickerOpen}
-        transparent
-        animationType="fade"
-        supportedOrientations={MODAL_SUPPORTED_ORIENTATIONS}
-        onRequestClose={() => setPickerOpen(false)}
+        onDismiss={() => setPickerOpen(false)}
+        backdropAccessibilityLabel="Close Waiting On picker"
+        testID="task-waiting-picker"
+        sheetTestID="task-waiting-picker-modal"
       >
-        <KeyboardAvoidingView behavior="padding" style={styles.keyboardRoot}>
-          <Pressable
-            testID="task-waiting-picker-backdrop"
-            onPress={() => setPickerOpen(false)}
+        <View
+          style={[styles.modalHeader, { borderBottomColor: colors.borderHairline }]}
+        >
+          <Hourglass size={16} color={colors.statusWarn} strokeWidth={2} />
+          <Text
             style={[
-              styles.backdrop,
-              layout.isPhone ? styles.backdropPhone : styles.backdropTablet,
-              { backgroundColor: overlayScrim[colorMode] },
+              typography.bodySemibold,
+              { color: colors.textPrimary, flex: 1 },
             ]}
           >
-            <Pressable
-              testID="task-waiting-picker-modal"
-              onPress={(e) => e.stopPropagation()}
-              style={[
-                styles.sheet,
-                layout.isPhone ? styles.sheetPhone : styles.sheetTablet,
-                {
-                  backgroundColor:
-                    effectiveSurface === 'inset' ? colors.bgElevated : colors.bgCanvas,
-                  borderColor:
-                    effectiveSurface === 'flat'
-                      ? colors.borderStrong
-                      : colors.borderHairline,
-                  borderTopLeftRadius: effectiveSurface === 'flat' ? radii.xs : radii.sheet,
-                  borderTopRightRadius: effectiveSurface === 'flat' ? radii.xs : radii.sheet,
-                  borderBottomLeftRadius: layout.isPhone
-                    ? 0
-                    : effectiveSurface === 'flat'
-                      ? radii.xs
-                      : radii.sheet,
-                  borderBottomRightRadius: layout.isPhone
-                    ? 0
-                    : effectiveSurface === 'flat'
-                      ? radii.xs
-                      : radii.sheet,
-                  paddingBottom: layout.isPhone
-                    ? Math.max(spacing.md, insets.bottom)
-                    : spacing.md,
-                },
-                modalShadow,
-              ]}
-            >
-              <View
-                style={[styles.modalHeader, { borderBottomColor: colors.borderHairline }]}
-              >
-                <Hourglass size={16} color={colors.statusWarn} strokeWidth={2} />
-                <Text
-                  style={[
-                    typography.bodySemibold,
-                    { color: colors.textPrimary, flex: 1 },
-                  ]}
-                >
-                  Waiting on
-                </Text>
-                <Pressable
-                  testID="task-waiting-picker-close"
-                  onPress={() => setPickerOpen(false)}
-                  hitSlop={10}
-                  accessibilityRole="button"
-                  accessibilityLabel="Close Waiting On picker"
-                >
-                  <X size={18} color={colors.textMuted} strokeWidth={2} />
-                </Pressable>
-              </View>
+            Waiting on
+          </Text>
+          <Pressable
+            testID="task-waiting-picker-close"
+            onPress={() => setPickerOpen(false)}
+            hitSlop={10}
+            accessibilityRole="button"
+            accessibilityLabel="Close Waiting On picker"
+          >
+            <X size={18} color={colors.textMuted} strokeWidth={2} />
+          </Pressable>
+        </View>
 
-              {/* Kind tabs */}
-              <View style={styles.tabsRow}>
-                {WAITING_TABS.map((t) => {
-                  const active = tab === t.id;
-                  return (
-                    <Pressable
-                      key={t.id}
-                      testID={`task-waiting-tab-${t.id}`}
-                      onPress={() => {
-                        setTab(t.id);
-                        setErrorMsg(null);
-                      }}
-                      accessibilityRole="tab"
-                      accessibilityState={{ selected: active }}
-                      style={[
-                        styles.tabPill,
-                        {
-                          borderRadius: chipRadius,
-                          borderColor: active
-                            ? colors.selectionBorder
-                            : colors.borderHairline,
-                          backgroundColor: active
-                            ? colors.selectionBg
-                            : colors.bgSubtle,
-                        },
-                      ]}
-                    >
-                      <Text
-                        style={[
-                          typography.caption,
-                          { color: active ? colors.accentText : colors.textSecondary },
-                        ]}
-                      >
-                        {t.label}
-                      </Text>
-                    </Pressable>
-                  );
-                })}
-              </View>
-
-              {/* Search input */}
-              <View
+        {/* Kind tabs */}
+        <View style={styles.tabsRow}>
+          {visibleTabs.map((t) => {
+            const active = activeTab === t.id;
+            return (
+              <Pressable
+                key={t.id}
+                testID={`task-waiting-tab-${t.id}`}
+                onPress={() => {
+                  setTab(t.id);
+                  setErrorMsg(null);
+                }}
+                accessibilityRole="tab"
+                accessibilityState={{ selected: active }}
                 style={[
-                  styles.searchBox,
+                  styles.tabPill,
                   {
-                    backgroundColor: colors.bgSubtle,
-                    borderColor: colors.borderHairline,
-                    borderRadius: controlRadius,
+                    borderRadius: chipRadius,
+                    borderColor: active
+                      ? colors.selectionBorder
+                      : colors.borderHairline,
+                    backgroundColor: active
+                      ? colors.selectionBg
+                      : colors.bgSubtle,
                   },
                 ]}
               >
-                <Search size={15} color={colors.textMuted} strokeWidth={2} />
-                <TextInput
-                  testID="task-waiting-search-input"
-                  value={query}
-                  onChangeText={(next) => {
-                    setQuery(next);
-                    if (errorMsg) setErrorMsg(null);
-                  }}
-                  placeholder="Search task, @contact, #tag, or type text…"
-                  placeholderTextColor={colors.textMuted}
-                  autoFocus
-                  style={[typography.body, styles.searchInput, { color: colors.textPrimary }]}
-                />
-              </View>
-
-              {errorMsg ? (
                 <Text
-                  testID="task-waiting-cycle-error"
-                  accessibilityRole="alert"
                   style={[
                     typography.caption,
-                    styles.errorText,
-                    { color: colors.statusErr },
+                    { color: active ? colors.accentText : colors.textSecondary },
                   ]}
                 >
-                  {errorMsg}
+                  {t.label}
                 </Text>
-              ) : null}
+              </Pressable>
+            );
+          })}
+        </View>
 
-              <ScrollView
-                style={styles.resultsList}
-                contentContainerStyle={styles.resultsContent}
-                keyboardShouldPersistTaps="handled"
-              >
+        {/* Centered single-line search input */}
+        <View
+          style={[
+            styles.searchBox,
+            {
+              backgroundColor: colors.bgSubtle,
+              borderColor: colors.borderHairline,
+              borderRadius: controlRadius,
+            },
+          ]}
+        >
+          <Search size={15} color={colors.textMuted} strokeWidth={2} />
+          <SingleLineSearchInput
+            testID="task-waiting-search-input"
+            value={query}
+            onChangeText={(next) => {
+              setQuery(next);
+              if (errorMsg) setErrorMsg(null);
+            }}
+            placeholder={
+              emailWaitingSupported
+                ? 'Search task, @contact, email, #tag, or text…'
+                : 'Search task, @contact, #tag, or type text…'
+            }
+            placeholderTextColor={colors.textMuted}
+            accessibilityLabel="Search Waiting On blocker"
+            returnKeyType="search"
+            autoFocus
+            style={[typography.body, { color: colors.textPrimary }]}
+          />
+          {query.length > 0 ? (
+            <Pressable
+              testID="task-waiting-search-clear"
+              onPress={() => setQuery('')}
+              hitSlop={6}
+              accessibilityRole="button"
+              accessibilityLabel="Clear search"
+            >
+              <X size={14} color={colors.textMuted} strokeWidth={2} />
+            </Pressable>
+          ) : null}
+        </View>
+
+        {errorMsg ? (
+          <Text
+            testID="task-waiting-cycle-error"
+            accessibilityRole="alert"
+            style={[
+              typography.caption,
+              styles.errorText,
+              { color: colors.statusErr },
+            ]}
+          >
+            {errorMsg}
+          </Text>
+        ) : null}
+
+        <SwipeDismissSheetScrollView
+          style={styles.resultsList}
+          contentContainerStyle={styles.resultsContent}
+          keyboardShouldPersistTaps="handled"
+        >
                 {taskCandidates.length > 0 ? (
                   <View style={styles.group}>
                     <Text style={[typography.micro, { color: colors.textMuted }]}>
@@ -877,6 +1009,48 @@ export function TaskWaitingOnPicker({
                   </View>
                 ) : null}
 
+                {emailCandidates.length > 0 ? (
+                  <View style={styles.group}>
+                    <Text style={[typography.micro, { color: colors.textMuted }]}>
+                      EMAILS
+                    </Text>
+                    {emailCandidates.map((email) => (
+                      <Pressable
+                        key={email.id}
+                        testID={`task-waiting-option-email-${email.id}`}
+                        onPress={() => void handleSelectEmailBlocker(email)}
+                        accessibilityRole="button"
+                        accessibilityLabel={`Wait on email ${email.subject}`}
+                        style={({ pressed }) => [
+                          styles.optionRow,
+                          {
+                            borderRadius: controlRadius,
+                            backgroundColor: pressed ? colors.bgHover : 'transparent',
+                          },
+                        ]}
+                      >
+                        <Mail size={15} color={colors.accentText} strokeWidth={2} />
+                        <View style={styles.optionCopy}>
+                          <Text
+                            numberOfLines={1}
+                            style={[typography.body, { color: colors.textPrimary }]}
+                          >
+                            {email.subject}
+                          </Text>
+                          {email.subtitle ? (
+                            <Text
+                              numberOfLines={1}
+                              style={[typography.micro, { color: colors.textMuted }]}
+                            >
+                              {email.subtitle}
+                            </Text>
+                          ) : null}
+                        </View>
+                      </Pressable>
+                    ))}
+                  </View>
+                ) : null}
+
                 {tagCandidates.length > 0 ? (
                   <View style={styles.group}>
                     <Text style={[typography.micro, { color: colors.textMuted }]}>
@@ -952,26 +1126,29 @@ export function TaskWaitingOnPicker({
 
                 {taskCandidates.length === 0 &&
                 contactCandidates.length === 0 &&
+                emailCandidates.length === 0 &&
                 tagCandidates.length === 0 &&
                 !plainTextCandidate ? (
                   <View style={styles.emptyWrap}>
                     <User size={18} color={colors.textMuted} strokeWidth={1.8} />
                     <Text style={[typography.caption, { color: colors.textMuted }]}>
-                      Type to search tasks, @contacts, #tags, or add a note
+                      {effectiveTab === 'email' && !strippedQuery
+                        ? 'Type to search emails'
+                        : emailWaitingSupported
+                          ? 'Type to search tasks, @contacts, emails, #tags, or add a note'
+                          : 'Type to search tasks, @contacts, #tags, or add a note'}
                     </Text>
                   </View>
                 ) : null}
-              </ScrollView>
-            </Pressable>
-          </Pressable>
-        </KeyboardAvoidingView>
-      </Modal>
+        </SwipeDismissSheetScrollView>
+      </SwipeDismissSheet>
     </View>
   );
 }
 
 const EMPTY_TASKS: readonly TaskResource[] = [];
 const EMPTY_CONTACTS: readonly TaskWaitingContactCandidate[] = [];
+const EMPTY_EMAILS: readonly TaskWaitingEmailCandidate[] = [];
 
 const styles = StyleSheet.create({
   section: {
@@ -1030,32 +1207,6 @@ const styles = StyleSheet.create({
   },
   removeBtn: {
     padding: 2,
-  },
-  keyboardRoot: {
-    flex: 1,
-  },
-  backdrop: {
-    flex: 1,
-  },
-  backdropPhone: {
-    justifyContent: 'flex-end',
-  },
-  backdropTablet: {
-    justifyContent: 'center',
-    alignItems: 'center',
-    padding: 24,
-  },
-  sheet: {
-    borderWidth: 1,
-    overflow: 'hidden',
-    maxHeight: '82%',
-  },
-  sheetPhone: {
-    width: '100%',
-  },
-  sheetTablet: {
-    width: '100%',
-    maxWidth: 480,
   },
   modalHeader: {
     flexDirection: 'row',
