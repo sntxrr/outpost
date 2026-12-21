@@ -1,23 +1,45 @@
 import * as Haptics from 'expo-haptics';
 import { ChevronDown, ChevronUp, PanelLeft, PanelLeftClose, X } from 'lucide-react-native';
-import React, { useCallback, useEffect, useState, type ComponentRef } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   BackHandler,
-  PanResponder,
   Pressable,
   StyleSheet,
   Text,
   View,
   type LayoutChangeEvent,
-  type PanResponderInstance,
   type StyleProp,
   type ViewStyle,
 } from 'react-native';
+import { Gesture, GestureDetector } from 'react-native-gesture-handler';
+import Animated, {
+  ReduceMotion,
+  cancelAnimation,
+  useAnimatedStyle,
+  useSharedValue,
+  withSpring,
+  type SharedValue,
+} from 'react-native-reanimated';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { scheduleOnRN } from 'react-native-worklets';
 
 import { useResponsiveLayout } from '../layout';
 import { shadowTokenToStyle } from '../surfaces';
 import { chromeMetrics as designChromeMetrics, useTheme } from '../theme';
+import {
+  DRAWER_CLOSE_SPRING_CONFIG,
+  DRAWER_DOCK_SPRING_CONFIG,
+  DRAWER_OPEN_SPRING_CONFIG,
+  DRAWER_SWIPE_ACTIVE_OFFSET_X,
+  DRAWER_SWIPE_COMMIT_DISTANCE,
+  DRAWER_SWIPE_FAIL_OFFSET_Y,
+  computeDockedDrawerWidth,
+  computeDrawerDragProgress,
+  computeDrawerScrimOpacity,
+  computeDrawerSpringVelocity,
+  computeDrawerTranslateX,
+  resolveDrawerSwipeCommit,
+} from './drawer-motion-math';
 
 export type AppDrawerMode = 'overlay' | 'persistent';
 
@@ -33,8 +55,14 @@ export const APP_DRAWER_PHONE_MAX_WIDTH = 304;
 const EDGE_SWIPE_ACTIVATION_DX = 10;
 const EDGE_SWIPE_HORIZONTAL_RATIO = 1.5;
 const EDGE_SWIPE_BOTTOM_EXCLUSION_PT = 56;
-const SWIPE_COMMIT_DISTANCE_PT = 44;
+const SWIPE_COMMIT_DISTANCE_PT = DRAWER_SWIPE_COMMIT_DISTANCE;
 const SWIPE_COMMIT_VELOCITY = 0.45;
+
+/** Writes a shared value inside a worklet helper so React Compiler treats it as a call. */
+function writeSV<T>(shared: SharedValue<T>, next: T): void {
+  'worklet';
+  shared.value = next;
+}
 
 /**
  * Resolves the responsive App Drawer mode for a given window width:
@@ -257,106 +285,19 @@ export interface AppDrawerProps {
   readonly drawerWidth?: number;
   /** Enables the ~20pt left-edge swipe-to-open gesture when closed (default true). */
   readonly enableEdgeSwipe?: boolean;
+  /** Optional explicit Reduced Motion override; defaults to `ReduceMotion.System`. */
+  readonly reduceMotion?: boolean;
   readonly testID?: string;
 }
 
 /**
- * Shared responsive App Drawer primitive used by Email (#1091) and Contacts (#1094):
- * - Phones (`<768pt`) and medium tablets (`768–1023pt`): overlay drawer with
- *   scrim backdrop and swipe-to-close.
- * - Wide tablets (`>=1024pt`): collapsible persistent sidebar docked beside content.
- * - Opens via `AppDrawerToggleButton` (`PanelLeft`) or a ~20pt left-edge swipe
- *   that coexists cleanly with Android system Back gesture and bottom-bar `useNavScrub`.
+ * Shared responsive App Drawer primitive powered by Reanimated + RNGH:
+ * - Phones (`<768pt`) and medium tablets (`768–1023pt`): interactive overlay drawer with
+ *   left-edge swipe-to-open, pan-to-close, and progress-linked backdrop scrim.
+ * - Wide tablets (`>=1024pt`): collapsible persistent sidebar with smooth docked width animation.
+ * - Keeps primary workspace `children` in a single stable wrapper across open/close/mode transitions
+ *   so phone drawer state and screens never unmount unexpectedly.
  */
-interface DrawerGestureOptions {
-  readonly isOpen: boolean;
-  readonly enableEdgeSwipe: boolean;
-  readonly setOpen: (next: boolean) => void;
-}
-
-class AppDrawerGestureController {
-  containerNode: ComponentRef<typeof View> | null = null;
-  containerLeft = 0;
-  containerBottom: number;
-  options: DrawerGestureOptions;
-  readonly edgePanResponder: PanResponderInstance;
-  readonly closePanResponder: PanResponderInstance;
-
-  constructor(options: DrawerGestureOptions, initialHeight: number) {
-    this.options = options;
-    this.containerBottom = initialHeight;
-
-    this.edgePanResponder = PanResponder.create({
-      onStartShouldSetPanResponder: () => false,
-      onMoveShouldSetPanResponder: (_evt, gestureState) =>
-        shouldStartAppDrawerEdgeSwipe({
-          startX: gestureState.x0,
-          startY: gestureState.y0,
-          containerLeft: this.containerLeft,
-          containerBottom: this.containerBottom,
-          dx: gestureState.dx,
-          dy: gestureState.dy,
-          isOpen: this.options.isOpen,
-          enabled: this.options.enableEdgeSwipe,
-        }),
-      // Yield cleanly if Android's system gesture-navigation Back swipe claims the touch.
-      onPanResponderTerminationRequest: () => true,
-      onPanResponderRelease: (_evt, gestureState) => {
-        if (
-          shouldCommitAppDrawerSwipe({
-            dx: gestureState.dx,
-            vx: gestureState.vx,
-            direction: 'open',
-          })
-        ) {
-          this.options.setOpen(true);
-        }
-      },
-      onPanResponderTerminate: () => undefined,
-    });
-
-    this.closePanResponder = PanResponder.create({
-      onStartShouldSetPanResponder: () => false,
-      onMoveShouldSetPanResponder: (_evt, gestureState) =>
-        this.options.isOpen &&
-        gestureState.dx <= -EDGE_SWIPE_ACTIVATION_DX &&
-        Math.abs(gestureState.dx) > Math.abs(gestureState.dy) * EDGE_SWIPE_HORIZONTAL_RATIO,
-      onPanResponderTerminationRequest: () => true,
-      onPanResponderRelease: (_evt, gestureState) => {
-        if (
-          shouldCommitAppDrawerSwipe({
-            dx: gestureState.dx,
-            vx: gestureState.vx,
-            direction: 'close',
-          })
-        ) {
-          this.options.setOpen(false);
-        }
-      },
-      onPanResponderTerminate: () => undefined,
-    });
-  }
-
-  setOptions(options: DrawerGestureOptions): void {
-    this.options = options;
-  }
-
-  setContainerNode(node: ComponentRef<typeof View> | null): void {
-    this.containerNode = node;
-  }
-
-  refreshBounds(): void {
-    this.containerNode?.measureInWindow?.(
-      (x: number, y: number, _width: number, height: number) => {
-        if (height > 0) {
-          this.containerLeft = x;
-          this.containerBottom = y + height;
-        }
-      },
-    );
-  }
-}
-
 export function AppDrawer({
   open: controlledOpen,
   onOpenChange,
@@ -367,12 +308,14 @@ export function AppDrawer({
   children,
   drawerWidth = APP_DRAWER_DEFAULT_WIDTH,
   enableEdgeSwipe = true,
+  reduceMotion,
   testID = 'app-drawer',
 }: AppDrawerProps) {
   const layout = useResponsiveLayout();
   const insets = useSafeAreaInsets();
   const { theme } = useTheme();
   const { colors, shadows, spacing, radii, typography } = theme;
+  const reduceMotionMode = reduceMotion ? ReduceMotion.Always : ReduceMotion.System;
 
   const mode = resolveAppDrawerMode(layout.windowWidth, layout.isPhone);
   const [uncontrolledByMode, setUncontrolledByMode] = useState<
@@ -395,17 +338,134 @@ export function AppDrawer({
     [controlledOpen, mode, onOpenChange],
   );
 
-  const [gestureController] = useState(
-    () =>
-      new AppDrawerGestureController(
-        { isOpen, enableEdgeSwipe, setOpen },
-        layout.windowHeight,
-      ),
+  const resolvedPanelWidth = layout.isPhone
+    ? Math.min(Math.round(layout.windowWidth * 0.82), APP_DRAWER_PHONE_MAX_WIDTH)
+    : drawerWidth;
+
+  // Keep panel mounted while open, interactively dragged, or animating closed.
+  const [renderedOpen, setRenderedOpen] = useState(isOpen);
+  const [interactiveActive, setInteractiveActive] = useState(false);
+  const [prevTrack, setPrevTrack] = useState<{ readonly isOpen: boolean; readonly mode: AppDrawerMode }>(
+    () => ({ isOpen, mode }),
+  );
+  if (prevTrack.isOpen !== isOpen || prevTrack.mode !== mode) {
+    const modeChanged = prevTrack.mode !== mode;
+    setPrevTrack({ isOpen, mode });
+    if (modeChanged) {
+      setRenderedOpen(isOpen);
+      setInteractiveActive(false);
+    } else if (isOpen) {
+      setRenderedOpen(true);
+    }
+  }
+
+  const progressSV = useSharedValue(isOpen ? 1 : 0);
+  const panelWidthSV = useSharedValue(resolvedPanelWidth);
+  const containerHeightSV = useSharedValue(layout.windowHeight);
+  const isPersistentSV = useSharedValue(mode === 'persistent');
+  const isDraggingSV = useSharedValue(false);
+  const edgeIgnoredSV = useSharedValue(false);
+  const animTokenSV = useSharedValue(0);
+  const isOpenSV = useSharedValue(isOpen);
+  const interactiveActiveSV = useSharedValue(interactiveActive);
+  // -1 = none, 0 = skip close spring, 1 = skip open spring
+  const skipNextSpringSV = useSharedValue(-1);
+
+  const lastSyncedRef = useRef<{ readonly isOpen: boolean; readonly mode: AppDrawerMode }>({
+    isOpen,
+    mode,
+  });
+
+  useEffect(() => {
+    writeSV(isOpenSV, isOpen);
+  }, [isOpen, isOpenSV]);
+
+  useEffect(() => {
+    writeSV(interactiveActiveSV, interactiveActive);
+  }, [interactiveActive, interactiveActiveSV]);
+
+  useEffect(() => {
+    writeSV(panelWidthSV, resolvedPanelWidth);
+  }, [panelWidthSV, resolvedPanelWidth]);
+
+  useEffect(() => {
+    writeSV(containerHeightSV, layout.windowHeight);
+  }, [containerHeightSV, layout.windowHeight]);
+
+  useEffect(() => {
+    writeSV(isPersistentSV, mode === 'persistent');
+  }, [isPersistentSV, mode]);
+
+  const handleCloseSettled = useCallback(
+    (token: number) => {
+      if (animTokenSV.value !== token) {
+        return;
+      }
+      if (!isOpenSV.value && !interactiveActiveSV.value) {
+        setRenderedOpen(false);
+      }
+    },
+    [animTokenSV, interactiveActiveSV, isOpenSV],
   );
 
   useEffect(() => {
-    gestureController.setOptions({ isOpen, enableEdgeSwipe, setOpen });
-  }, [gestureController, isOpen, enableEdgeSwipe, setOpen]);
+    const prev = lastSyncedRef.current;
+    if (prev.mode !== mode) {
+      lastSyncedRef.current = { isOpen, mode };
+      writeSV(skipNextSpringSV, -1);
+      writeSV(animTokenSV, animTokenSV.value + 1);
+      cancelAnimation(progressSV);
+      writeSV(progressSV, isOpen ? 1 : 0);
+      return;
+    }
+    if (prev.isOpen === isOpen) {
+      return;
+    }
+    lastSyncedRef.current = { isOpen, mode };
+
+    const expectedSkip = isOpen ? 1 : 0;
+    // When a pan gesture already launched the spring carrying release velocity, don't clobber it.
+    if (skipNextSpringSV.value === expectedSkip) {
+      writeSV(skipNextSpringSV, -1);
+      return;
+    }
+    writeSV(skipNextSpringSV, -1);
+
+    const token = animTokenSV.value + 1;
+    writeSV(animTokenSV, token);
+
+    if (isOpen) {
+      const springCfg =
+        mode === 'persistent' ? DRAWER_DOCK_SPRING_CONFIG : DRAWER_OPEN_SPRING_CONFIG;
+      writeSV(
+        progressSV,
+        withSpring(1, {
+          ...springCfg,
+          reduceMotion: reduceMotionMode,
+        }),
+      );
+      return;
+    }
+
+    const springCfg =
+      mode === 'persistent' ? DRAWER_DOCK_SPRING_CONFIG : DRAWER_CLOSE_SPRING_CONFIG;
+    writeSV(
+      progressSV,
+      withSpring(
+        0,
+        {
+          ...springCfg,
+          reduceMotion: reduceMotionMode,
+        },
+        (finished) => {
+          'worklet';
+          if (finished) {
+            scheduleOnRN(handleCloseSettled, token);
+          }
+        },
+      ),
+    );
+  }, [animTokenSV, handleCloseSettled, isOpen, mode, progressSV, reduceMotionMode, skipNextSpringSV]);
 
   // Android hardware Back closes an open overlay drawer cleanly.
   useEffect(() => {
@@ -421,23 +481,322 @@ export function AppDrawer({
     };
   }, [isOpen, mode, setOpen]);
 
-  const setContainerNode = useCallback(
-    (node: ComponentRef<typeof View> | null) => {
-      gestureController.setContainerNode(node);
-    },
-    [gestureController],
-  );
-
   const handleContainerLayout = useCallback(
-    (_event: LayoutChangeEvent) => {
-      gestureController.refreshBounds();
+    (event: LayoutChangeEvent) => {
+      const h = event.nativeEvent.layout.height;
+      if (h > 0) {
+        writeSV(containerHeightSV, h);
+      }
     },
-    [gestureController],
+    [containerHeightSV],
   );
 
-  const resolvedPanelWidth = layout.isPhone
-    ? Math.min(Math.round(layout.windowWidth * 0.82), APP_DRAWER_PHONE_MAX_WIDTH)
-    : drawerWidth;
+  const beginInteractiveOpen = useCallback(() => {
+    writeSV(animTokenSV, animTokenSV.value + 1);
+    writeSV(interactiveActiveSV, true);
+    setInteractiveActive(true);
+    setRenderedOpen(true);
+  }, [animTokenSV, interactiveActiveSV]);
+
+  const commitInteractiveOpen = useCallback(() => {
+    writeSV(interactiveActiveSV, false);
+    setInteractiveActive(false);
+    writeSV(skipNextSpringSV, 1);
+    setOpen(true);
+  }, [interactiveActiveSV, setOpen, skipNextSpringSV]);
+
+  const finishInteractiveCancel = useCallback(() => {
+    writeSV(interactiveActiveSV, false);
+    setInteractiveActive(false);
+    if (!isOpenSV.value) {
+      setRenderedOpen(false);
+    }
+  }, [interactiveActiveSV, isOpenSV]);
+
+  const commitInteractiveClose = useCallback(() => {
+    writeSV(interactiveActiveSV, false);
+    setInteractiveActive(false);
+    writeSV(skipNextSpringSV, 0);
+    setOpen(false);
+  }, [interactiveActiveSV, setOpen, skipNextSpringSV]);
+
+  const finishInteractiveCloseSettled = useCallback(
+    (token: number) => {
+      writeSV(interactiveActiveSV, false);
+      setInteractiveActive(false);
+      if (animTokenSV.value === token && !isOpenSV.value) {
+        setRenderedOpen(false);
+      }
+    },
+    [animTokenSV, interactiveActiveSV, isOpenSV],
+  );
+
+  const edgeOpenPan = useMemo(
+    () =>
+      Gesture.Pan()
+        .withTestId(`${testID}-edge-pan`)
+        .enabled(enableEdgeSwipe && !isOpen)
+        .hitSlop({ left: 0, width: APP_DRAWER_EDGE_SWIPE_WIDTH })
+        .activeOffsetX(DRAWER_SWIPE_ACTIVE_OFFSET_X)
+        .failOffsetY([-DRAWER_SWIPE_FAIL_OFFSET_Y, DRAWER_SWIPE_FAIL_OFFSET_Y])
+        .onStart((event) => {
+          'worklet';
+          if (
+            containerHeightSV.value > 0 &&
+            event.y > containerHeightSV.value - EDGE_SWIPE_BOTTOM_EXCLUSION_PT
+          ) {
+            writeSV(edgeIgnoredSV, true);
+            return;
+          }
+          writeSV(edgeIgnoredSV, false);
+          writeSV(isDraggingSV, true);
+          cancelAnimation(progressSV);
+          writeSV(progressSV, 0);
+          scheduleOnRN(beginInteractiveOpen);
+        })
+        .onUpdate((event) => {
+          'worklet';
+          if (edgeIgnoredSV.value || !isDraggingSV.value) {
+            return;
+          }
+          writeSV(
+            progressSV,
+            computeDrawerDragProgress({
+              side: 'left',
+              startProgress: 0,
+              translationX: event.translationX,
+              drawerWidth: panelWidthSV.value,
+            }),
+          );
+        })
+        .onEnd((event) => {
+          'worklet';
+          if (edgeIgnoredSV.value || !isDraggingSV.value) {
+            return;
+          }
+          writeSV(isDraggingSV, false);
+          const shouldOpen = resolveDrawerSwipeCommit({
+            side: 'left',
+            startOpen: false,
+            translationX: event.translationX,
+            velocityX: event.velocityX,
+            drawerWidth: panelWidthSV.value,
+          });
+          const springVel = computeDrawerSpringVelocity(
+            event.velocityX,
+            panelWidthSV.value,
+            'left',
+          );
+          if (shouldOpen) {
+            const springCfg = isPersistentSV.value
+              ? DRAWER_DOCK_SPRING_CONFIG
+              : DRAWER_OPEN_SPRING_CONFIG;
+            writeSV(
+              progressSV,
+              withSpring(1, {
+                ...springCfg,
+                velocity: springVel,
+                reduceMotion: reduceMotionMode,
+              }),
+            );
+            scheduleOnRN(commitInteractiveOpen);
+          } else {
+            const springCfg = isPersistentSV.value
+              ? DRAWER_DOCK_SPRING_CONFIG
+              : DRAWER_CLOSE_SPRING_CONFIG;
+            writeSV(
+              progressSV,
+              withSpring(
+                0,
+                {
+                  ...springCfg,
+                  velocity: springVel,
+                  reduceMotion: reduceMotionMode,
+                },
+                (finished) => {
+                  'worklet';
+                  if (finished) {
+                    scheduleOnRN(finishInteractiveCancel);
+                  }
+                },
+              ),
+            );
+          }
+        })
+        .onFinalize(() => {
+          'worklet';
+          if (isDraggingSV.value) {
+            writeSV(isDraggingSV, false);
+            writeSV(edgeIgnoredSV, false);
+            writeSV(
+              progressSV,
+              withSpring(
+                0,
+                {
+                  ...DRAWER_CLOSE_SPRING_CONFIG,
+                  reduceMotion: reduceMotionMode,
+                },
+                (finished) => {
+                  'worklet';
+                  if (finished) {
+                    scheduleOnRN(finishInteractiveCancel);
+                  }
+                },
+              ),
+            );
+          } else {
+            writeSV(edgeIgnoredSV, false);
+          }
+        }),
+    [
+      beginInteractiveOpen,
+      commitInteractiveOpen,
+      containerHeightSV,
+      edgeIgnoredSV,
+      enableEdgeSwipe,
+      finishInteractiveCancel,
+      isDraggingSV,
+      isOpen,
+      isPersistentSV,
+      panelWidthSV,
+      progressSV,
+      reduceMotionMode,
+      testID,
+    ],
+  );
+
+  const launchInteractiveCloseSpring = useCallback(
+    (springVel: number) => {
+      const token = animTokenSV.value + 1;
+      writeSV(animTokenSV, token);
+      writeSV(isOpenSV, false);
+      commitInteractiveClose();
+      writeSV(
+        progressSV,
+        withSpring(
+          0,
+          {
+            ...DRAWER_CLOSE_SPRING_CONFIG,
+            velocity: springVel,
+            reduceMotion: reduceMotionMode,
+          },
+          (finished) => {
+            'worklet';
+            if (finished) {
+              scheduleOnRN(finishInteractiveCloseSettled, token);
+            }
+          },
+        ),
+      );
+    },
+    [
+      animTokenSV,
+      commitInteractiveClose,
+      finishInteractiveCloseSettled,
+      isOpenSV,
+      progressSV,
+      reduceMotionMode,
+    ],
+  );
+
+  const overlayClosePan = useMemo(
+    () =>
+      Gesture.Pan()
+        .withTestId(`${testID}-close-pan`)
+        .enabled(mode === 'overlay' && isOpen)
+        .activeOffsetX(-DRAWER_SWIPE_ACTIVE_OFFSET_X)
+        .failOffsetY([-DRAWER_SWIPE_FAIL_OFFSET_Y, DRAWER_SWIPE_FAIL_OFFSET_Y])
+        .onStart(() => {
+          'worklet';
+          writeSV(isDraggingSV, true);
+          cancelAnimation(progressSV);
+        })
+        .onUpdate((event) => {
+          'worklet';
+          if (!isDraggingSV.value) {
+            return;
+          }
+          writeSV(
+            progressSV,
+            computeDrawerDragProgress({
+              side: 'left',
+              startProgress: 1,
+              translationX: event.translationX,
+              drawerWidth: panelWidthSV.value,
+            }),
+          );
+        })
+        .onEnd((event) => {
+          'worklet';
+          if (!isDraggingSV.value) {
+            return;
+          }
+          writeSV(isDraggingSV, false);
+          const keepOpen = resolveDrawerSwipeCommit({
+            side: 'left',
+            startOpen: true,
+            translationX: event.translationX,
+            velocityX: event.velocityX,
+            drawerWidth: panelWidthSV.value,
+          });
+          const springVel = computeDrawerSpringVelocity(
+            event.velocityX,
+            panelWidthSV.value,
+            'left',
+          );
+          if (keepOpen) {
+            writeSV(
+              progressSV,
+              withSpring(1, {
+                ...DRAWER_OPEN_SPRING_CONFIG,
+                velocity: springVel,
+                reduceMotion: reduceMotionMode,
+              }),
+            );
+          } else {
+            scheduleOnRN(launchInteractiveCloseSpring, springVel);
+          }
+        })
+        .onFinalize(() => {
+          'worklet';
+          if (isDraggingSV.value) {
+            writeSV(isDraggingSV, false);
+            writeSV(
+              progressSV,
+              withSpring(1, {
+                ...DRAWER_OPEN_SPRING_CONFIG,
+                reduceMotion: reduceMotionMode,
+              }),
+            );
+          }
+        }),
+    [
+      isDraggingSV,
+      isOpen,
+      launchInteractiveCloseSpring,
+      mode,
+      panelWidthSV,
+      progressSV,
+      reduceMotionMode,
+      testID,
+    ],
+  );
+
+  const overlayPanelAnimatedStyle = useAnimatedStyle(() => ({
+    transform: [
+      {
+        translateX: computeDrawerTranslateX(progressSV.value, panelWidthSV.value, 'left'),
+      },
+    ],
+  }));
+
+  const backdropAnimatedStyle = useAnimatedStyle(() => ({
+    opacity: computeDrawerScrimOpacity(progressSV.value),
+  }));
+
+  const dockedContainerAnimatedStyle = useAnimatedStyle(() => ({
+    width: computeDockedDrawerWidth(progressSV.value, panelWidthSV.value),
+  }));
 
   const panelHeaderNode =
     drawerHeader !== undefined ? (
@@ -476,60 +835,83 @@ export function AppDrawer({
       </View>
     ) : null;
 
-  const drawerPanel = (
-    <View
-      testID={`${testID}-panel`}
-      accessibilityLabel={title ?? 'App drawer'}
-      {...(mode === 'overlay' ? gestureController.closePanResponder.panHandlers : {})}
-      style={[
-        styles.panel,
-        {
-          width: resolvedPanelWidth,
-          backgroundColor: colors.bgSidebar,
-          borderRightColor: colors.borderHairline,
-          paddingBottom: layout.navigationMode === 'bottom-tabs' ? 0 : insets.bottom,
-        },
-        mode === 'overlay' && shadowTokenToStyle(shadows.shadowOverlay),
-      ]}
-    >
+  const isDrawerVisible = renderedOpen || interactiveActive;
+
+  const drawerPanelContent = (
+    <>
       {panelHeaderNode}
       <View style={styles.panelBody}>{drawerContent}</View>
-    </View>
+    </>
   );
 
+  const panelBaseStyle = {
+    width: resolvedPanelWidth,
+    backgroundColor: colors.bgSidebar,
+    borderRightColor: colors.borderHairline,
+    paddingBottom: layout.navigationMode === 'bottom-tabs' ? 0 : insets.bottom,
+  };
+
   return (
-    <View
-      ref={setContainerNode}
-      testID={testID}
-      onLayout={handleContainerLayout}
-      style={styles.root}
-    >
-      {mode === 'persistent' && isOpen ? drawerPanel : null}
-
-      <View style={styles.mainContent}>
-        {children}
-
-        {enableEdgeSwipe && !isOpen ? (
+    <View testID={testID} onLayout={handleContainerLayout} style={styles.root}>
+      {mode === 'persistent' && isDrawerVisible ? (
+        <Animated.View
+          testID={`${testID}-docked-container`}
+          style={[styles.dockedContainer, dockedContainerAnimatedStyle]}
+        >
           <View
-            testID={`${testID}-edge-zone`}
-            pointerEvents="box-none"
-            style={styles.edgeZone}
-            {...gestureController.edgePanResponder.panHandlers}
-          />
-        ) : null}
-      </View>
+            testID={`${testID}-panel`}
+            accessibilityLabel={title ?? 'App drawer'}
+            style={[styles.panel, panelBaseStyle]}
+          >
+            {drawerPanelContent}
+          </View>
+        </Animated.View>
+      ) : null}
 
-      {mode === 'overlay' && isOpen ? (
-        <View testID={`${testID}-overlay`} style={styles.overlayRoot}>
-          {drawerPanel}
-          <Pressable
-            testID={`${testID}-backdrop`}
-            onPress={() => setOpen(false)}
-            accessibilityRole="button"
-            accessibilityLabel="Close drawer"
-            style={[styles.backdrop, { backgroundColor: colors.overlayScrim }]}
-          />
+      <GestureDetector gesture={edgeOpenPan}>
+        <View style={styles.mainContent}>
+          {children}
+
+          {enableEdgeSwipe && !isOpen ? (
+            <View
+              testID={`${testID}-edge-zone`}
+              pointerEvents="none"
+              style={styles.edgeZone}
+            />
+          ) : null}
         </View>
+      </GestureDetector>
+
+      {mode === 'overlay' && isDrawerVisible ? (
+        <GestureDetector gesture={overlayClosePan}>
+          <View testID={`${testID}-overlay`} style={styles.overlayRoot}>
+            <Animated.View
+              pointerEvents={isOpen ? 'auto' : 'none'}
+              style={[styles.backdropWrap, backdropAnimatedStyle]}
+            >
+              <Pressable
+                testID={`${testID}-backdrop`}
+                onPress={() => setOpen(false)}
+                accessibilityRole="button"
+                accessibilityLabel="Close drawer"
+                style={[styles.backdrop, { backgroundColor: colors.overlayScrim }]}
+              />
+            </Animated.View>
+            <Animated.View
+              testID={`${testID}-panel`}
+              accessibilityLabel={title ?? 'App drawer'}
+              style={[
+                styles.panel,
+                styles.overlayPanel,
+                panelBaseStyle,
+                shadowTokenToStyle(shadows.shadowOverlay),
+                overlayPanelAnimatedStyle,
+              ]}
+            >
+              {drawerPanelContent}
+            </Animated.View>
+          </View>
+        </GestureDetector>
       ) : null}
     </View>
   );
@@ -557,6 +939,11 @@ const styles = StyleSheet.create({
     width: APP_DRAWER_EDGE_SWIPE_WIDTH,
     zIndex: 10,
   },
+  dockedContainer: {
+    height: '100%',
+    overflow: 'hidden',
+    flexShrink: 0,
+  },
   overlayRoot: {
     position: 'absolute',
     top: 0,
@@ -564,7 +951,14 @@ const styles = StyleSheet.create({
     bottom: 0,
     left: 0,
     zIndex: 30,
-    flexDirection: 'row',
+  },
+  backdropWrap: {
+    position: 'absolute',
+    top: 0,
+    right: 0,
+    bottom: 0,
+    left: 0,
+    zIndex: 30,
   },
   backdrop: {
     flex: 1,
@@ -576,6 +970,12 @@ const styles = StyleSheet.create({
     flexDirection: 'column',
     flexShrink: 0,
     zIndex: 31,
+  },
+  overlayPanel: {
+    position: 'absolute',
+    top: 0,
+    left: 0,
+    bottom: 0,
   },
   drawerHeader: {
     height: 46,
