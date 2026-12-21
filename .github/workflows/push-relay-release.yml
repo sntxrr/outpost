@@ -1,0 +1,359 @@
+name: Push Relay Release
+
+# Builds, verifies, and promotes the standalone Outpost Push Relay container
+# image (Dockerfile.push-relay) and static binaries from a push-relay-v* tag
+# (or a manual dry-run workflow_dispatch). Separate from Outpost server v*
+# and mobile mobile-v* tags.
+#
+# Promoting the verified multi-arch manifest and notifying the private ops
+# repository runs strictly behind the protected `push-relay-deploy` GitHub
+# Environment so deployment requires explicit maintainer approval.
+on:
+  push:
+    tags: ["push-relay-v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Version tag for a dry-run build (for example push-relay-v1.0.0); omit to use push-relay-v0.0.0-dev.<sha>
+        required: false
+        type: string
+      publish:
+        description: Promote the built image tag in GHCR and trigger protected deploy (requires running on the push-relay-v* tag ref)
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: push-relay-release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  prepare:
+    name: Prepare Push Relay release metadata
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+      publish: ${{ steps.meta.outputs.publish }}
+      checkout_ref: ${{ steps.meta.outputs.checkout_ref }}
+      ghcr_repo: ${{ steps.meta.outputs.ghcr_repo }}
+      image: ${{ steps.meta.outputs.image }}
+      candidate_tag: ${{ steps.meta.outputs.candidate_tag }}
+    steps:
+      - name: Resolve and validate tag
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_PUBLISH: ${{ inputs.publish }}
+        run: |
+          if [[ $EVENT_NAME == push ]]; then
+            tag=$REF_NAME
+            publish=true
+            checkout_ref="refs/tags/$tag"
+          else
+            publish=${INPUT_PUBLISH:-false}
+            if [[ $publish == true ]]; then
+              if [[ $REF_TYPE != tag ]]; then
+                echo "Publishing requires running from the tag ref (gh workflow run push-relay-release.yml --ref <tag> -f publish=true)" >&2
+                exit 1
+              fi
+              if [[ -n $INPUT_TAG && $INPUT_TAG != "$REF_NAME" ]]; then
+                echo "Input tag '$INPUT_TAG' does not match checked-out tag ref '$REF_NAME'" >&2
+                exit 1
+              fi
+              tag=$REF_NAME
+              checkout_ref="refs/tags/$tag"
+            else
+              if [[ -n $INPUT_TAG ]]; then
+                tag=$INPUT_TAG
+              elif [[ $REF_TYPE == tag ]]; then
+                tag=$REF_NAME
+              else
+                tag="push-relay-v0.0.0-dev.${GITHUB_SHA:0:7}"
+              fi
+              checkout_ref=$GITHUB_SHA
+            fi
+          fi
+
+          if [[ ! $tag =~ ^push-relay-v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
+            echo "'$tag' is not a Push Relay release tag like push-relay-v1.0.0 or push-relay-v1.0.0-rc.1" >&2
+            exit 1
+          fi
+          if [[ $publish == true && $tag == push-relay-v0.0.0-dev.* ]]; then
+            echo "Refusing to publish development tag '$tag'" >&2
+            exit 1
+          fi
+
+          version=${tag#push-relay-v}
+          prerelease=false
+          if [[ $version == *-* ]]; then
+            prerelease=true
+          fi
+          ghcr_repo="${GITHUB_REPOSITORY,,}-push-relay"
+          image="ghcr.io/$ghcr_repo"
+          candidate_tag="candidate-$tag"
+
+          {
+            echo "tag=$tag"
+            echo "version=$version"
+            echo "prerelease=$prerelease"
+            echo "publish=$publish"
+            echo "checkout_ref=$checkout_ref"
+            echo "ghcr_repo=$ghcr_repo"
+            echo "image=$image"
+            echo "candidate_tag=$candidate_tag"
+          } >>"$GITHUB_OUTPUT"
+          echo "Push Relay tag=$tag version=$version prerelease=$prerelease publish=$publish ref=$checkout_ref image=$image:$candidate_tag"
+
+  verify:
+    name: Test, license check, and build static binaries
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.checkout_ref }}
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - name: Vet and test Push Relay packages
+        run: |
+          go vet ./internal/pushrelay/... ./cmd/outpost-push-relay/...
+          go test -race -count=1 ./internal/pushrelay/... ./cmd/outpost-push-relay/...
+      - name: Check Push Relay third-party Go licenses
+        run: make check-licenses-push-relay
+      - name: Build static Push Relay binaries and SHA256SUMS
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          out="$RUNNER_TEMP/push-relay-release"
+          mkdir -p "$out"
+          for target in linux/amd64 linux/arm64 darwin/arm64; do
+            os=${target%/*}
+            arch=${target#*/}
+            stage=$(mktemp -d)
+            pkg="outpost-push-relay-$TAG-$os-$arch"
+            mkdir -p "$stage/$pkg"
+            CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" go build -trimpath \
+              -o "$stage/$pkg/outpost-push-relay" ./cmd/outpost-push-relay
+            cp LICENSE NOTICE "$stage/$pkg/"
+            cp -R notices "$stage/$pkg/"
+            tar -czf "$out/$pkg.tar.gz" -C "$stage" "$pkg"
+            rm -rf -- "$stage"
+          done
+          (cd "$out" && sha256sum outpost-push-relay-*.tar.gz > SHA256SUMS)
+      - name: Upload Push Relay binary artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: push-relay-artifacts
+          path: ${{ runner.temp }}/push-relay-release/
+          if-no-files-found: error
+          retention-days: 7
+
+  image:
+    name: Build multi-arch Push Relay Docker image
+    needs: [prepare, verify]
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+      ref: ${{ needs.prepare.outputs.image }}@${{ steps.build.outputs.digest }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.checkout_ref }}
+          persist-credentials: false
+      - uses: docker/setup-qemu-action@v4
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and push multi-arch candidate image
+        id: build
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: Dockerfile.push-relay
+          platforms: linux/amd64,linux/arm64
+          push: true
+          provenance: false
+          tags: ${{ needs.prepare.outputs.image }}:${{ needs.prepare.outputs.candidate_tag }}
+          labels: |
+            org.opencontainers.image.title=Outpost Push Relay
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ needs.prepare.outputs.version }}
+            org.opencontainers.image.licenses=Apache-2.0
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Verify pushed multi-arch manifest in GHCR
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GHCR_REPO: ${{ needs.prepare.outputs.ghcr_repo }}
+          IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          scripts/ghcr-manifest verify \
+            --repo "$GHCR_REPO" \
+            --ref "$IMAGE_DIGEST" \
+            --platforms linux/amd64,linux/arm64
+
+  deploy:
+    name: Promote Push Relay image and notify ops
+    needs: [prepare, verify, image]
+    if: needs.prepare.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    environment: push-relay-deploy
+    concurrency:
+      group: push-relay-deploy-${{ needs.prepare.outputs.tag }}
+      cancel-in-progress: false
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.checkout_ref }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: push-relay-artifacts
+          path: ${{ runner.temp }}/push-relay-release
+      - name: Check that the Push Relay release is not already published
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            is_draft=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)
+            if [[ $is_draft != true ]]; then
+              echo "Release '$TAG' is already published; refusing to promote or overwrite it" >&2
+              exit 1
+            fi
+          fi
+      - name: Verify downloaded Push Relay binary artifacts
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          cd "$RUNNER_TEMP/push-relay-release"
+          for file in \
+            "outpost-push-relay-$TAG-linux-amd64.tar.gz" \
+            "outpost-push-relay-$TAG-linux-arm64.tar.gz" \
+            "outpost-push-relay-$TAG-darwin-arm64.tar.gz" \
+            SHA256SUMS; do
+            test -s "$file"
+          done
+          sha256sum --check --strict SHA256SUMS
+      - name: Promote verified multi-arch manifest to release tag
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GHCR_REPO: ${{ needs.prepare.outputs.ghcr_repo }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
+          IMAGE_DIGEST: ${{ needs.image.outputs.digest }}
+        run: |
+          scripts/ghcr-manifest promote \
+            --repo "$GHCR_REPO" \
+            --source "$IMAGE_DIGEST" \
+            --target "$TAG" \
+            --platforms linux/amd64,linux/arm64
+          if [[ $PRERELEASE != true ]]; then
+            scripts/ghcr-manifest promote \
+              --repo "$GHCR_REPO" \
+              --source "$IMAGE_DIGEST" \
+              --target latest \
+              --platforms linux/amd64,linux/arm64
+          fi
+      - name: Create or update draft GitHub Release with static binaries
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
+          IMAGE: ${{ needs.prepare.outputs.image }}
+          IMAGE_DIGEST: ${{ needs.image.outputs.digest }}
+        run: |
+          notes="$RUNNER_TEMP/push-relay-release-notes.md"
+          cat >"$notes" <<EOF
+          Outpost Push Relay $TAG
+
+          ## Container image
+
+          - \`${IMAGE}:${TAG}\` (\`linux/amd64\`, \`linux/arm64\`)
+          - Digest: \`${IMAGE_DIGEST}\`
+
+          ## Standalone static binaries
+
+          Verify checksums with \`sha256sum -c SHA256SUMS\` before unpacking.
+          EOF
+
+          assets=(
+            "$RUNNER_TEMP/push-relay-release/outpost-push-relay-$TAG-linux-amd64.tar.gz"
+            "$RUNNER_TEMP/push-relay-release/outpost-push-relay-$TAG-linux-arm64.tar.gz"
+            "$RUNNER_TEMP/push-relay-release/outpost-push-relay-$TAG-darwin-arm64.tar.gz"
+            "$RUNNER_TEMP/push-relay-release/SHA256SUMS"
+          )
+
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            is_draft=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)
+            if [[ $is_draft != true ]]; then
+              echo "Release '$TAG' is already published; refusing to overwrite its assets" >&2
+              exit 1
+            fi
+            gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber "${assets[@]}"
+            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes-file "$notes"
+          else
+            extra=()
+            if [[ $PRERELEASE == true ]]; then
+              extra+=(--prerelease)
+            fi
+            gh release create "$TAG" \
+              --repo "$GITHUB_REPOSITORY" \
+              --target "$GITHUB_SHA" \
+              --title "Outpost Push Relay $TAG" \
+              --draft \
+              ${extra[@]+"${extra[@]}"} \
+              --notes-file "$notes" \
+              "${assets[@]}"
+          fi
+      - name: Dispatch push-relay-release to private ops repository
+        env:
+          OPS_DISPATCH_TOKEN: ${{ secrets.OPS_DISPATCH_TOKEN }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          IMAGE: ${{ needs.prepare.outputs.image }}
+          IMAGE_DIGEST: ${{ needs.image.outputs.digest }}
+        run: |
+          if [[ -z $OPS_DISPATCH_TOKEN ]]; then
+            echo "OPS_DISPATCH_TOKEN is not configured; skipping private ops dispatch"
+            exit 0
+          fi
+          jq -nc \
+            --arg tag "$TAG" \
+            --arg image "$IMAGE" \
+            --arg digest "$IMAGE_DIGEST" \
+            '{event_type: "push-relay-release", client_payload: {tag: $tag, image: $image, digest: $digest}}' | \
+            GH_TOKEN="$OPS_DISPATCH_TOKEN" gh api \
+              --method POST \
+              --header "Accept: application/vnd.github+json" \
+              --header "X-GitHub-Api-Version: 2022-11-28" \
+              repos/tumbleweedlabs/outpost-ops/dispatches \
+              --input -
+          echo "Dispatched push-relay-release for $TAG ($IMAGE@$IMAGE_DIGEST) to tumbleweedlabs/outpost-ops"
