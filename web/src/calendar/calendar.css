@@ -628,9 +628,6 @@
     padding: 1rem;
     background: var(--overlay-scrim);
   }
-  :root:not([data-surface="phone"]) .workspace:has(.rail[data-expanded="true"]) .calendar-event-dialog-backdrop {
-    inset-inline-start: 11rem;
-  }
   :root:not([data-surface="phone"]) .calendar-event-dialog-backdrop > .calendar-event-dialog[open] {
     position: relative;
     inset: auto;

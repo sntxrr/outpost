@@ -24,7 +24,6 @@ import {
   Keyboard,
   ListFilter,
   PanelLeft,
-  Pin,
   Search,
   Settings,
   Shield,
@@ -133,7 +132,6 @@ export function HeaderSearch({ user, path, pillar: currentPillar }: HeaderSlotPr
   const runAction = useContext(ShellShortcutActions);
 
   const sidebarOpen = useShellState((s) => s.sidebarOpen);
-  const toggleRail = useShellState((s) => s.toggleRail);
   const setShortcutCardOpen = useShellState((s) => s.setShortcutCardOpen);
 
   const { data: capabilities } = useCapabilities(user.id);
@@ -448,24 +446,15 @@ export function HeaderSearch({ user, path, pillar: currentPillar }: HeaderSlotPr
         run: () => runAction('shell.toggleSidebar'),
       });
     }
-    items.push(
-      {
-        id: 'rail',
-        label: 'Toggle navigation rail',
-        icon: Pin,
-        kind: 'command',
-        run: () => toggleRail(),
-      },
-      {
-        id: 'shortcuts',
-        label: 'Keyboard shortcuts',
-        icon: Keyboard,
-        kind: 'command',
-        run: () => setShortcutCardOpen(true),
-      },
-    );
+    items.push({
+      id: 'shortcuts',
+      label: 'Keyboard shortcuts',
+      icon: Keyboard,
+      kind: 'command',
+      run: () => setShortcutCardOpen(true),
+    });
     return items;
-  }, [currentPillar, runAction, setShortcutCardOpen, sidebarOpen, toggleRail]);
+  }, [currentPillar, runAction, setShortcutCardOpen, sidebarOpen]);
 
   const makeSeeAllEntry = useCallback((targetPillar: SearchPillar): SearchEntry => ({
     id: 'all-' + targetPillar,

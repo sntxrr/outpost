@@ -2,32 +2,30 @@
 
 /*
  * The Navigation Rail sits below the Workspace Header and stays in view
- * while the page scrolls. On an upright phone its box dissolves so the Pillars
- * become the bottom app bar; on a sideways phone it becomes a slim icon-only
- * left strip with no bottom bar. The pin foot stays hidden on phones.
+ * while the page scrolls. On tablet and desktop it is a fixed slim icons-only
+ * rail (3.5rem / 56px). On an upright phone its box dissolves so the Pillars
+ * become the bottom app bar with visible labels; on a sideways phone it
+ * becomes a slim icon-only left strip with no bottom bar.
  */
 @layer components.shell {
   .rail {
     grid-area: rail;
     @apply sticky flex flex-col gap-1 p-2;
     inset-block-start: var(--workspace-sticky-top);
-    inline-size: 11rem;
+    inline-size: 3.5rem;
     block-size: calc(100dvh - var(--workspace-sticky-top));
     background: var(--bg-rail);
     border-inline-end: 1px solid var(--border-hairline);
     overflow: auto;
   }
 
-  .rail[data-expanded="false"] { inline-size: 3.5rem; }
-  .rail, .rail-pillars, .rail-foot { scrollbar-width: none; }
+  .rail, .rail-pillars { scrollbar-width: none; }
   .rail::-webkit-scrollbar,
-  .rail-pillars::-webkit-scrollbar,
-  .rail-foot::-webkit-scrollbar { display: none; }
-  .rail-pillars, .rail-foot { @apply grid gap-1; }
-  .rail-foot { margin-block-start: auto; padding-block-start: 1rem; }
+  .rail-pillars::-webkit-scrollbar { display: none; }
+  .rail-pillars { @apply grid gap-1; }
 
   .rail-entry {
-    @apply relative flex min-h-9 min-w-0 items-center gap-2.5 rounded-md px-2.5 text-start font-medium;
+    @apply relative flex min-h-9 min-w-0 items-center justify-center rounded-md px-0 font-medium;
     color: var(--text-secondary);
   }
 
@@ -61,12 +59,9 @@
     border-radius: 1px;
   }
 
-  .rail-toggle { color: var(--text-muted); font-weight: 400; }
-  .rail[data-expanded="false"] .rail-label { display: none; }
-  .rail[data-expanded="false"] .rail-entry { @apply justify-center px-0; }
+  .rail-label { display: none; }
 
   :root[data-surface="phone"] .rail { display: contents; }
-  :root[data-surface="phone"] .rail-foot { display: none; }
   :root[data-surface="phone"] .rail-pillars {
     grid-area: pillars;
     position: sticky;
@@ -91,7 +86,7 @@
     border-inline-start: 0;
     border-block-start: 2px solid currentColor;
   }
-  :root[data-surface="phone"] .rail[data-expanded="false"] .rail-pillars .rail-label { display: inline; }
+  :root[data-surface="phone"] .rail-pillars .rail-label { display: inline; }
   :root[data-surface="phone"] .rail-pillars .rail-draft-dot {
     inset-block-end: -0.0625rem;
     inset-inline-end: -0.1875rem;
@@ -131,8 +126,7 @@
       border-block-start: 0;
       border-inline-start: 2px solid currentColor;
     }
-    :root[data-surface="phone"] .rail .rail-pillars .rail-label,
-    :root[data-surface="phone"] .rail[data-expanded="false"] .rail-pillars .rail-label {
+    :root[data-surface="phone"] .rail .rail-pillars .rail-label {
       display: none;
     }
     :root[data-surface="phone"] .rail-pillars .rail-draft-dot {

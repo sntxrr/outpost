@@ -84,7 +84,6 @@ function WorkspaceChrome({ user }: { user: User }) {
   const toggleShortcutCard = useShellState((s) => s.toggleShortcutCard);
   const focusHeaderSearch = useShellState((s) => s.focusHeaderSearch);
   const setSidebarOpen = useShellState((s) => s.setSidebarOpen);
-  const toggleRail = useShellState((s) => s.toggleRail);
   const titleUnreadCount = useMailShellSlots((s) => s.titleUnreadCount);
   const openPillarSwitcherRef = useRef<((direction?: SwitcherDirection) => void) | null>(null);
 
@@ -126,7 +125,6 @@ function WorkspaceChrome({ user }: { user: User }) {
         break;
       }
       case 'shell.cheatSheet': toggleShortcutCard(); break;
-      case 'shell.toggleRail': toggleRail(); break;
       case 'shell.toggleWorkbench': requestToggleWorkbench(); break;
       case 'shell.toggleSidebar': if (currentPillar) setSidebarOpen(!sidebarOpen); break;
       case 'shell.focusFilter':
@@ -138,7 +136,7 @@ function WorkspaceChrome({ user }: { user: User }) {
       case 'nav.settings': void navigate({ to: '/settings' }); break;
       case 'nav.admin': if (user.is_admin) void navigate({ to: '/admin' }); break;
     }
-  }, [currentPillar, focusHeaderSearch, navigate, path, setSidebarOpen, sidebarOpen, toggleRail, toggleShortcutCard, user.is_admin]);
+  }, [currentPillar, focusHeaderSearch, navigate, path, setSidebarOpen, sidebarOpen, toggleShortcutCard, user.is_admin]);
   const shellShortcuts = useMemo(() => shortcuts.filter(({ scope }) => isSharedShortcutScope(scope)), [shortcuts]);
   // Stay registered on /calendar too so Global/Navigation shortcuts never go
   // dead while LazyCalendarPage loads; globalCoordinator merges Calendar's
