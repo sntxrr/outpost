@@ -1,6 +1,5 @@
 import {
   applyMarkdownFormat,
-  computeFormattingBarOpenedOffset,
   deriveNotePreview,
 } from './formatting';
 
@@ -158,63 +157,5 @@ describe('deriveNotePreview', () => {
 
   it('returns calm fallback text for empty notes', () => {
     expect(deriveNotePreview('   \n  ')).toBe('Empty note — tap to start writing.');
-  });
-});
-
-describe('computeFormattingBarOpenedOffset', () => {
-  it('compensates for bottom tab bar and safe area on upright phones (iOS and Android)', () => {
-    expect(
-      computeFormattingBarOpenedOffset({
-        navigationMode: 'bottom-tabs',
-        bottomSafeAreaInset: 34,
-        workSurfaceMargin: 0,
-        platformOs: 'ios',
-      }),
-    ).toBe(85);
-
-    expect(
-      computeFormattingBarOpenedOffset({
-        navigationMode: 'bottom-tabs',
-        bottomSafeAreaInset: 0,
-        workSurfaceMargin: 0,
-        platformOs: 'ios',
-      }),
-    ).toBe(65);
-
-    // Android 3-button nav (48dp) never subtracts from bottomSafeAreaInset.
-    expect(
-      computeFormattingBarOpenedOffset({
-        navigationMode: 'bottom-tabs',
-        bottomSafeAreaInset: 48,
-        workSurfaceMargin: 0,
-        platformOs: 'android',
-      }),
-    ).toBe(111);
-  });
-
-  it('returns zero on sideways phones and workSurfaceMargin on tablets', () => {
-    expect(
-      computeFormattingBarOpenedOffset({
-        navigationMode: 'sideways-strip',
-        bottomSafeAreaInset: 21,
-        workSurfaceMargin: 0,
-      }),
-    ).toBe(0);
-
-    expect(
-      computeFormattingBarOpenedOffset({
-        navigationMode: 'rail',
-        bottomSafeAreaInset: 20,
-        workSurfaceMargin: 12,
-      }),
-    ).toBe(12);
-
-    expect(
-      computeFormattingBarOpenedOffset({
-        navigationMode: 'rail',
-        bottomSafeAreaInset: 20,
-        workSurfaceMargin: 0,
-      }),
-    ).toBe(0);
   });
 });

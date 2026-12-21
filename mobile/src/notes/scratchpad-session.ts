@@ -1,5 +1,5 @@
 import type { components, OutpostApiClient } from '@outpost/api-client';
-import { frontmatterRange } from '@outpost/notes-editor-core';
+import { frontmatterRange } from '@outpost/notes-editor-core/text';
 import { useEffect, useMemo, useSyncExternalStore } from 'react';
 
 import { useOptionalCoreRuntime, useOptionalMobileRuntime } from '@/core';

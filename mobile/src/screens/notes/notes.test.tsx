@@ -6,7 +6,7 @@ import { createOutpostClient } from '@outpost/api-client';
 import { QueryClient, QueryClientProvider, onlineManager } from '@tanstack/react-query';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react-native';
 import React from 'react';
-import { Dimensions, Keyboard, StyleSheet } from 'react-native';
+import { Dimensions } from 'react-native';
 import * as GestureHandler from 'react-native-gesture-handler';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 
@@ -23,10 +23,55 @@ import {
 import { createNodeSqliteDriver } from '@/storage/node-sqlite-adapter';
 import { ThemeProvider, type SurfaceStyle } from '@/theme';
 
-import { FORMATTING_CONTROLS } from './FormattingBar';
-import { NoteEditorPane, type NoteEditorPaneNote } from './NoteEditorPane';
 import { NotesScreen, type NotesScreenProps } from './NotesScreen';
+import { requestNotesNewFromTemplate, resetNotesCreateRequests } from './notes-create-actions';
 import { NOTES_LAST_NOTE_KEY, NOTES_LAST_SCOPE_KEY, type ListedNote, type NoteFolder } from './notes-queries';
+
+// The Expo "use dom" editor is a WebView on device; here it is a plain view whose
+// document changes the tests drive through `mockNoteDom.type`.
+const mockNoteDom = { type: (_doc: string) => undefined as void };
+
+jest.mock('@/markdown-editor/MarkdownEditorDom', () => {
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  const ReactMod = require('react') as typeof import('react');
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  const { View } = require('react-native') as typeof import('react-native');
+  const MockDom = ReactMod.forwardRef(function MockDom(
+    props: {
+      readonly onDomReady: () => void;
+      readonly onDocChange: (doc: string, localRevision: number) => void;
+      readonly onSnapshot: (requestId: string, doc: string) => void;
+    },
+    ref: React.Ref<unknown>,
+  ) {
+    const docRef = ReactMod.useRef('');
+    const revRef = ReactMod.useRef(0);
+    mockNoteDom.type = (doc: string) => {
+      docRef.current = doc;
+      revRef.current += 1;
+      props.onDocChange(doc, revRef.current);
+    };
+    const readyRef = ReactMod.useRef(false);
+    ReactMod.useEffect(() => {
+      if (!readyRef.current) {
+        readyRef.current = true;
+        props.onDomReady();
+      }
+    }, [props]);
+    ReactMod.useImperativeHandle(ref, () => ({
+      loadDocument: (payloadJson: unknown) => {
+        if (typeof payloadJson !== 'string') return;
+        const parsed = JSON.parse(payloadJson) as { doc?: string };
+        if (typeof parsed.doc === 'string') docRef.current = parsed.doc;
+      },
+      requestSnapshot: (requestId: unknown) => {
+        if (typeof requestId === 'string') props.onSnapshot(requestId, docRef.current);
+      },
+    }));
+    return ReactMod.createElement(View, { testID: 'mock-markdown-editor-dom' });
+  });
+  return { __esModule: true, default: MockDom };
+});
 
 // -----------------------------------------------------------------------------
 // Fake Outpost server
@@ -103,7 +148,11 @@ function seedNotes(): ServerNote[] {
 }
 
 interface FakeServerOptions {
-  readonly preferences?: { readonly notes_sort?: string; readonly notes_layout?: string };
+  readonly preferences?: {
+    readonly notes_sort?: string;
+    readonly notes_layout?: string;
+    readonly notes_templates_folder_id?: string;
+  };
   readonly activeShareCount?: number;
   /** Adjusts the seeded notes for one test. */
   readonly seed?: (notes: ServerNote[]) => ServerNote[];
@@ -203,6 +252,35 @@ function createFakeNotesServer(options: FakeServerOptions = {}) {
       });
       return json({ items: items.map(listed), has_more: false, next_cursor: null });
     }
+    if (method === 'POST' && p === '/api/v1/notes') {
+      const created = body as { parent_id?: string; name?: string; content?: string };
+      const title = (created.name ?? 'Untitled.md').replace(/\.md$/, '');
+      const note = makeNote({
+        id: `nte_created_${notes.length}`,
+        title,
+        parent_id: created.parent_id ?? 'itm_root',
+        content: created.content ?? '',
+      });
+      notes = [...notes, note];
+      return json(
+        {
+          id: note.id,
+          title: note.title,
+          name: note.name,
+          path: note.path,
+          rel_path: note.rel_path,
+          parent_id: note.parent_id,
+          note_folder_id: 'itm_root',
+          in_note_folder: true,
+          content: note.content,
+          etag: `"${note.id}-v1"`,
+          modified_at: note.modified_at,
+          size_bytes: note.size_bytes,
+        },
+        201,
+        { ETag: `"${note.id}-v1"` },
+      );
+    }
     const noteMatch = /^\/api\/v1\/notes\/([^/]+)$/.exec(p);
     if (method === 'GET' && noteMatch) {
       const note = notes.find((n) => n.id === noteMatch[1]);
@@ -227,6 +305,26 @@ function createFakeNotesServer(options: FakeServerOptions = {}) {
         200,
         { ETag: `"${note.id}-v1"` },
       );
+    }
+    if (method === 'PATCH' && noteMatch) {
+      const name = (body as { name: string }).name;
+      notes = notes.map((n) => (n.id === noteMatch[1] ? { ...n, name, title: name.replace(/\.md$/, '') } : n));
+      const note = notes.find((n) => n.id === noteMatch[1])!;
+      return json({
+        id: note.id,
+        title: note.title,
+        name: note.name,
+        path: note.path,
+        rel_path: note.rel_path,
+        parent_id: note.parent_id,
+        note_folder_id: 'itm_root',
+        in_note_folder: true,
+        content: note.content,
+        etag: `"${note.id}-v2"`,
+        modified_at: note.modified_at,
+        size_bytes: note.size_bytes,
+        link_updates: { updated: 0, skipped: 0 },
+      });
     }
     if (method === 'PUT' && noteMatch) {
       const content = (body as { content: string }).content;
@@ -426,6 +524,7 @@ describe('NotesScreen (live Notes App)', () => {
   let cacheStore: CacheStore;
 
   beforeEach(async () => {
+    resetNotesCreateRequests();
     tempDir = await mkdtemp(path.join(tmpdir(), 'outpost-notes-screen-'));
     const { store } = await openCacheDatabase({
       dbPath: path.join(tempDir, 'cache.db'),
@@ -459,7 +558,7 @@ describe('NotesScreen (live Notes App)', () => {
     expect(screen.getByTestId('note-pin-indicator-nte_roadmap')).toBeTruthy();
     expect(screen.getByTestId('note-preview-nte_roadmap').props.children).toBe('Ship the live Notes list');
     // Phones never auto-open a note, even with a remembered one.
-    expect(screen.queryByTestId('notes-detail-read')).toBeNull();
+    expect(screen.queryByTestId('note-editor-pane')).toBeNull();
     const firstList = server.requests.find((r) => r.method === 'GET' && r.path === '/api/v1/notes')!;
     expect(firstList.query.get('sort')).toBe('modified');
     expect(firstList.query.get('preview')).toBe('true');
@@ -507,8 +606,8 @@ describe('NotesScreen (live Notes App)', () => {
     await fireEvent.press(screen.getByTestId('notes-drawer-tags-clear'));
     await waitFor(() => expect(rowOrder()).toEqual(['nte_roadmap', 'nte_groceries', 'nte_pitch']));
     await fireEvent.press(screen.getByTestId('note-row-nte_groceries'));
-    await waitFor(() => expect(screen.getByTestId('notes-detail-markdown')).toBeTruthy());
-    expect(screen.getByTestId('notes-detail-title').props.children).toBe('Groceries');
+    await waitFor(() => expect(screen.getByTestId('note-markdown-editor')).toBeTruthy());
+    expect(screen.getByTestId('note-title-input').props.value).toBe('Groceries');
     await fireEvent.press(screen.getByTestId('notes-screen-back-button'));
     expect(screen.getByTestId('notes-list-pane')).toBeTruthy();
     await view.unmount();
@@ -805,11 +904,11 @@ describe('NotesScreen (live Notes App)', () => {
     await renderNotes({ width: 1024, height: 768, surface, mode }, { apiClient: server.apiClient, isOffline: false });
 
     await waitFor(() => expect(screen.getByTestId('note-row-nte_pitch')).toBeTruthy());
-    await waitFor(() => expect(screen.getByTestId('notes-detail-markdown')).toBeTruthy());
+    await waitFor(() => expect(screen.getByTestId('note-markdown-editor')).toBeTruthy());
+    expect(screen.getByTestId('note-title-input').props.value).toBe('Pitch ideas');
     expect(screen.getByTestId('notes-list-pane')).toBeTruthy();
     expect(screen.getByTestId('notes-screen-list-pane')).toBeTruthy();
     expect(screen.getByTestId('notes-screen-detail-pane')).toBeTruthy();
-    expect(screen.getByTestId('notes-detail-title').props.children).toBe('Pitch ideas');
     expect(server.count('GET', '/api/v1/notes/nte_pitch')).toBe(1);
 
     // The open note is highlighted in the list.
@@ -860,99 +959,67 @@ describe('NotesScreen (live Notes App)', () => {
     await waitFor(() => expect(screen.getByTestId('notes-folder-itm_new')).toBeTruthy());
     expect(within(screen.getByTestId('notes-folder-itm_new')).getByText('Travel')).toBeTruthy();
   });
-});
 
-// -----------------------------------------------------------------------------
-// Plain-text editor pane + keyboard-attached FormattingBar
-// -----------------------------------------------------------------------------
+  it('+ New shows "Untitled Note", creates nothing until the first character, and lands in the open folder', async () => {
+    const server = createFakeNotesServer();
+    await renderNotes({ width: 390, height: 844 }, { apiClient: server.apiClient, isOffline: false });
+    await waitFor(() => expect(screen.getByTestId('note-row-nte_roadmap')).toBeTruthy());
 
-describe('NoteEditorPane & keyboard-attached FormattingBar', () => {
-  const editorNote: NoteEditorPaneNote = {
-    id: 'nte_editor',
-    title: 'Editor note',
-    content: '',
-    pinned: false,
-    folder_name: 'Notes',
-    display_updated: 'Just now',
-    tags: [],
-  };
+    await fireEvent.press(screen.getByTestId('notes-folder-picker'));
+    await fireEvent.press(screen.getByTestId('notes-folder-itm_work'));
+    await fireEvent.press(screen.getByTestId('notes-new-button'));
 
-  function EditorHarness() {
-    const [note, setNote] = React.useState(editorNote);
-    return (
-      <NoteEditorPane
-        note={note}
-        onChangeTitle={(_id, title) => setNote((prev) => ({ ...prev, title }))}
-        onChangeContent={(_id, content) => setNote((prev) => ({ ...prev, content }))}
-        onTogglePin={() => setNote((prev) => ({ ...prev, pinned: !prev.pinned }))}
-      />
+    const title = await screen.findByTestId('note-title-input');
+    expect(title.props.placeholder).toBe('Untitled Note');
+    expect(title.props.value).toBe('');
+    expect(title.props.autoFocus).toBe(true);
+    // Nothing exists on the server until the first character.
+    expect(server.count('POST', '/api/v1/notes')).toBe(0);
+    // Templates are hidden without a synced Templates folder.
+    expect(screen.queryByTestId('note-editor-new-from-template')).toBeNull();
+
+    await fireEvent.changeText(title, 'L');
+    await waitFor(() => expect(server.count('POST', '/api/v1/notes')).toBe(1));
+    expect(server.requests.find((r) => r.method === 'POST' && r.path === '/api/v1/notes')!.body).toEqual(
+      expect.objectContaining({ parent_id: 'itm_work', auto_number: true }),
     );
-  }
-
-  afterEach(() => {
-    jest.restoreAllMocks();
+    // The same editor keeps going; Return renames the new `.md` file to the title.
+    await fireEvent.changeText(screen.getByTestId('note-title-input'), 'Launch');
+    expect(screen.getByTestId('note-title-input').props.value).toBe('Launch');
+    await fireEvent(screen.getByTestId('note-title-input'), 'submitEditing');
+    await waitFor(() => expect(server.requests.some((r) => r.method === 'PATCH')).toBe(true));
+    expect(server.requests.find((r) => r.method === 'PATCH')!.body).toEqual({ name: 'Launch.md' });
+    expect(server.count('POST', '/api/v1/notes')).toBe(1);
+    expect(screen.getByTestId('note-title-input').props.value).toBe('Launch');
   });
 
-  it('applies Markdown formatting from the bar and hides it on Dismiss keyboard', async () => {
-    const dismissSpy = jest.spyOn(Keyboard, 'dismiss').mockImplementation(jest.fn());
-    await renderInShell(<EditorHarness />, { width: 1024, height: 768 }, newQueryClient());
+  it('"New from template" requests open the template sheet only when a Templates folder is set', async () => {
+    const withTemplates = createFakeNotesServer({ preferences: { notes_templates_folder_id: 'itm_templates' } });
+    const first = await renderNotes({ width: 390, height: 844 }, { apiClient: withTemplates.apiClient, isOffline: false });
+    await waitFor(() => expect(screen.getByTestId('note-row-nte_roadmap')).toBeTruthy());
+    await waitFor(() => expect(withTemplates.count('GET', '/api/v1/me/preferences')).toBeGreaterThan(0));
+    await act(async () => requestNotesNewFromTemplate());
+    expect(await screen.findByTestId('note-template-sheet')).toBeTruthy();
+    expect(screen.getByText('New from template')).toBeTruthy();
+    await first.unmount();
 
-    expect(screen.queryByTestId('notes-formatting-bar')).toBeNull();
-    const bodyInput = screen.getByTestId('note-body-input');
-    await fireEvent.changeText(bodyInput, 'Calm daily driver');
-    await fireEvent(bodyInput, 'focus');
-
-    expect(screen.getByTestId('notes-formatting-sticky-view').props.offset).toEqual({ closed: 0, opened: 0 });
-    expect(screen.getByTestId('notes-formatting-scroll').props.keyboardShouldPersistTaps).toBe('always');
-    for (const control of FORMATTING_CONTROLS) {
-      const btn = screen.getByTestId(`format-btn-${control.action}`);
-      expect(btn.props.accessibilityLabel).toBe(control.label);
-    }
-
-    await fireEvent.press(screen.getByTestId('format-btn-more'));
-    expect(screen.getByTestId('format-btn-strikethrough')).toBeTruthy();
-    await fireEvent.press(screen.getByTestId('format-btn-more'));
-    expect(screen.queryByTestId('notes-formatting-more-menu')).toBeNull();
-
-    await fireEvent(bodyInput, 'selectionChange', { nativeEvent: { selection: { start: 5, end: 10 } } });
-    await fireEvent.press(screen.getByTestId('format-btn-bold'));
-    expect(screen.getByTestId('note-body-input').props.value).toBe('Calm **daily** driver');
-    await fireEvent.press(screen.getByTestId('format-btn-heading'));
-    expect(screen.getByTestId('note-body-input').props.value).toBe('## Calm **daily** driver');
-
-    await fireEvent.press(screen.getByTestId('format-btn-dismiss-keyboard'));
-    expect(dismissSpy).toHaveBeenCalledTimes(1);
-    expect(screen.queryByTestId('notes-formatting-bar')).toBeNull();
+    resetNotesCreateRequests();
+    const without = createFakeNotesServer();
+    await renderNotes({ width: 390, height: 844 }, { apiClient: without.apiClient, isOffline: false });
+    await waitFor(() => expect(screen.getByTestId('note-row-nte_roadmap')).toBeTruthy());
+    await act(async () => requestNotesNewFromTemplate());
+    // No Templates folder: a plain `+ New` instead.
+    expect((await screen.findByTestId('note-title-input')).props.placeholder).toBe('Untitled Note');
+    expect(screen.queryByTestId('note-template-sheet')).toBeNull();
   });
 
-  it('anchors the bar above the phone tab bar upright and flush on a sideways phone', async () => {
-    const upright = await renderInShell(<EditorHarness />, { width: 375, height: 667 }, newQueryClient());
-    await fireEvent(screen.getByTestId('note-body-input'), 'focus');
-    const uprightOffset = screen.getByTestId('notes-formatting-sticky-view').props.offset;
-    expect(uprightOffset.closed).toBe(0);
-    expect(uprightOffset.opened).toBeGreaterThan(0);
-    await upright.unmount();
-
-    await renderInShell(<EditorHarness />, { width: 568, height: 320 }, newQueryClient());
-    await fireEvent(screen.getByTestId('note-title-input'), 'focus');
-    expect(screen.getByTestId('notes-formatting-sticky-view').props.offset).toEqual({ closed: 0, opened: 0 });
-  });
-
-  it('hides the bar when the software keyboard hides (Android Back)', async () => {
-    let keyboardDidHide: (() => void) | undefined;
-    jest.spyOn(Keyboard, 'addListener').mockImplementation((eventName, listener) => {
-      if (eventName === 'keyboardDidHide') {
-        keyboardDidHide = listener as () => void;
-      }
-      return { remove: jest.fn() } as unknown as ReturnType<typeof Keyboard.addListener>;
-    });
-    await renderInShell(<EditorHarness />, { width: 375, height: 667 }, newQueryClient());
-    await fireEvent(screen.getByTestId('note-body-input'), 'focus');
-    expect(screen.getByTestId('notes-formatting-bar')).toBeTruthy();
-    await act(async () => {
-      keyboardDidHide?.();
-    });
-    expect(screen.queryByTestId('notes-formatting-bar')).toBeNull();
-    expect(StyleSheet.flatten(screen.getByTestId('note-body-input').props.style)).toBeTruthy();
+  it('a "New from template" request sent before Notes opens waits for synced preferences', async () => {
+    resetNotesCreateRequests();
+    // Universal Create sends the request first; Notes mounts with preferences not yet read.
+    requestNotesNewFromTemplate();
+    const server = createFakeNotesServer({ preferences: { notes_templates_folder_id: 'itm_templates' } });
+    await renderNotes({ width: 390, height: 844 }, { apiClient: server.apiClient, isOffline: false });
+    expect(await screen.findByTestId('note-template-sheet')).toBeTruthy();
+    expect(server.count('POST', '/api/v1/notes')).toBe(0);
   });
 });

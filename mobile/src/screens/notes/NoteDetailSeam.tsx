@@ -1,26 +1,18 @@
 import type { OutpostApiClient } from '@outpost/api-client';
-import { useQuery } from '@tanstack/react-query';
-import { NotebookPen, Pin } from 'lucide-react-native';
 import React from 'react';
-import { ScrollView, StyleSheet, Text, View } from 'react-native';
 
-import { NativeMarkdownView } from '@/markdown-editor';
-import { getOfflineNoteText, type CacheStore } from '@/storage';
-import { useTheme } from '@/theme';
+import type { DriveFolderHref } from '@/navigation';
+import type { PendingChangesEngine } from '@/queue/engine';
+import type { CacheStore, DurableNotesStagingStore } from '@/storage';
 
-import {
-  NOTES_QUERY_KEYS,
-  NotesRequestError,
-  isLikelyNotesNetworkError,
-  notesProblemMessage,
-  type NoteFolder,
-  type NoteListItem,
-} from './notes-queries';
+import { NoteEditorPane, type NotesEditorPreferences } from './NoteEditorPane';
+import { ScratchpadView, type NotesNoticeAction } from './ScratchpadView';
+import type { NoteShareActions } from './note-share';
+import type { NoteFolder, NoteListItem } from './notes-queries';
 
 /**
  * What the detail side of Notes shows. The Notes list and App Drawer only decide
- * the target; the editor, `Scratchpad`, Info, Share and conflict UI plug in through
- * `NotesScreen`'s `renderDetailPane` without touching the list files.
+ * the target; `NotesScreen`'s `renderDetailPane` can still replace the whole detail.
  */
 export type NotesDetailTarget =
   | { readonly kind: 'note'; readonly noteId: string; readonly note: NoteListItem | null }
@@ -29,138 +21,73 @@ export type NotesDetailTarget =
 
 export interface NotesDetailSlotProps {
   readonly target: NotesDetailTarget;
+  /** Changes only when another Note (or `+ New`) is opened, not when `+ New` gets its ID. */
+  readonly editorKey: string;
   readonly apiClient: OutpostApiClient | null;
   readonly cacheStore: CacheStore | null;
+  readonly queueEngine: PendingChangesEngine | null;
+  readonly notesStagingStore: DurableNotesStagingStore | null;
   readonly isOffline: boolean;
   /** `true` on tablets where the list stays beside the detail. */
   readonly isTwoPane: boolean;
+  readonly preferences: NotesEditorPreferences;
+  /** `folders[0]` is the Notes folder. */
+  readonly folders: readonly NoteFolder[];
   /** Return to the list (phones). */
   readonly onBack: () => void;
   /** Open another Note in the detail (e.g. after creating one). */
   readonly onOpenNote: (noteId: string) => void;
+  /** A `+ New` Note now exists; the detail keeps its editor. */
+  readonly onCreated: (noteId: string) => void;
+  readonly onListsChanged: () => void;
+  readonly onTogglePin: (note: NoteListItem) => void;
+  readonly onDelete: (note: NoteListItem) => void;
+  readonly onMove: (note: NoteListItem, folder: NoteFolder) => void | Promise<unknown>;
+  readonly onFilterTag: (tag: string) => void;
+  readonly notify: (message: string, isError?: boolean, action?: NotesNoticeAction) => void;
+  readonly shareActions?: NoteShareActions;
+  readonly navigateToHref?: (href: DriveFolderHref) => void;
 }
 
-interface NoteBody {
-  readonly title: string;
-  readonly content: string;
-  readonly pinned: boolean;
-}
-
-async function loadNoteBody(
-  noteId: string,
-  apiClient: OutpostApiClient | null,
-  cacheStore: CacheStore | null,
-  isOffline: boolean,
-  signal?: AbortSignal,
-): Promise<NoteBody | null> {
-  const offline = async () => {
-    const record = cacheStore ? await getOfflineNoteText(cacheStore, noteId) : null;
-    return record ? { title: record.title, content: record.content, pinned: record.pinned } : null;
-  };
-  if (isOffline || !apiClient) {
-    return offline();
-  }
-  try {
-    const result = await apiClient.GET('/api/v1/notes/{id}', { signal, params: { path: { id: noteId } } });
-    if (!result.response.ok || !result.data) {
-      throw new NotesRequestError(
-        result.response.status,
-        notesProblemMessage(result.error, 'Could not open the note.'),
-      );
-    }
-    // The note document carries no pin; the device copy (or false) supplies it.
-    const pinned = (await offline().catch(() => null))?.pinned ?? false;
-    return { title: result.data.title, content: result.data.content, pinned };
-  } catch (error) {
-    if (isLikelyNotesNetworkError(error)) {
-      return offline();
-    }
-    throw error;
-  }
-}
-
-/**
- * Default detail: a read-only view of the Note's Markdown, from the offline text
- * store when offline. The full editor replaces it through `renderDetailPane`.
- */
-export function DefaultNotesDetailPane({ target, apiClient, cacheStore, isOffline }: NotesDetailSlotProps) {
-  const { theme } = useTheme();
-  const { colors, spacing, typography } = theme;
-  const noteId = target.kind === 'note' ? target.noteId : null;
-
-  const query = useQuery({
-    queryKey: [...NOTES_QUERY_KEYS.root, 'detail', noteId, isOffline ? 'offline' : 'live'],
-    networkMode: 'always',
-    enabled: noteId !== null,
-    queryFn: ({ signal }) => loadNoteBody(noteId!, apiClient, cacheStore, isOffline, signal),
-  });
-
-  if (target.kind !== 'note') {
+/** Live detail: the Note editor for a Note or `+ New`, and the `Scratchpad`. */
+export function NotesDetailPane(props: NotesDetailSlotProps) {
+  const { target } = props;
+  if (target.kind === 'scratchpad') {
     return (
-      <View testID={target.kind === 'new' ? 'notes-detail-new' : 'notes-detail-scratchpad'} style={[styles.center, { padding: spacing.xxl, gap: spacing.sm }]}>
-        <NotebookPen size={22} color={colors.textMuted} strokeWidth={1.8} />
-        <Text style={[typography.bodyMedium, styles.centerText, { color: colors.textPrimary }]}>
-          {target.kind === 'new' ? 'New note' : 'Scratchpad'}
-        </Text>
-        <Text style={[typography.secondary, styles.centerText, { color: colors.textSecondary }]}>
-          Writing on mobile arrives with the Notes editor.
-        </Text>
-      </View>
+      <ScratchpadView
+        apiClient={props.apiClient}
+        queueEngine={props.queueEngine}
+        notesStagingStore={props.notesStagingStore}
+        isOffline={props.isOffline}
+        editorWidth={props.preferences.editorWidth}
+        onOpenNote={props.onOpenNote}
+        onFilterTag={props.onFilterTag}
+        notify={props.notify}
+        copyText={props.shareActions?.copyText}
+      />
     );
   }
-
-  const title = query.data?.title ?? target.note?.title ?? '';
-  const pinned = target.note?.pinned ?? query.data?.pinned ?? false;
-
   return (
-    <ScrollView
-      testID="notes-detail-read"
-      contentContainerStyle={{ padding: spacing.lg, gap: spacing.md, paddingBottom: spacing.xxl }}
-    >
-      <View style={styles.titleRow}>
-        {pinned ? <Pin size={15} color={colors.accentText} strokeWidth={2.1} /> : null}
-        <Text testID="notes-detail-title" style={[typography.title, styles.flex, { color: colors.textPrimary }]}>
-          {title.trim() || 'Untitled Note'}
-        </Text>
-      </View>
-      {query.isPending ? (
-        <Text style={[typography.secondary, { color: colors.textMuted }]}>Loading…</Text>
-      ) : query.isError ? (
-        <Text testID="notes-detail-error" style={[typography.secondary, { color: colors.statusErr }]}>
-          {query.error instanceof Error ? query.error.message : 'Could not open the note.'}
-        </Text>
-      ) : query.data ? (
-        <NativeMarkdownView
-          testID="notes-detail-markdown"
-          markdown={query.data.content}
-          placeholder="Empty note"
-          editableCheckboxes={false}
-        />
-      ) : (
-        <Text testID="notes-detail-unavailable" style={[typography.secondary, { color: colors.textSecondary }]}>
-          This note is not saved on this device yet. Connect to open it.
-        </Text>
-      )}
-    </ScrollView>
+    <NoteEditorPane
+      key={props.editorKey}
+      target={target}
+      apiClient={props.apiClient}
+      cacheStore={props.cacheStore}
+      queueEngine={props.queueEngine}
+      notesStagingStore={props.notesStagingStore}
+      isOffline={props.isOffline}
+      preferences={props.preferences}
+      folders={props.folders}
+      onOpenNote={props.onOpenNote}
+      onCreated={props.onCreated}
+      onListsChanged={props.onListsChanged}
+      onTogglePin={props.onTogglePin}
+      onDelete={props.onDelete}
+      onMove={props.onMove}
+      onFilterTag={props.onFilterTag}
+      notify={props.notify}
+      shareActions={props.shareActions}
+      navigateToHref={props.navigateToHref}
+    />
   );
 }
-
-const styles = StyleSheet.create({
-  center: {
-    flex: 1,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  centerText: {
-    textAlign: 'center',
-  },
-  titleRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
-  },
-  flex: {
-    flex: 1,
-    minWidth: 0,
-  },
-});

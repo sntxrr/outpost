@@ -28,7 +28,11 @@ import type { CacheStore, DurableNotesStagingStore } from '@/storage';
 import { TwoPaneLayout, shadowTokenToStyle } from '@/surfaces';
 import { useTheme } from '@/theme';
 
-import { DefaultNotesDetailPane, type NotesDetailSlotProps, type NotesDetailTarget } from './NoteDetailSeam';
+import { NotesDetailPane, type NotesDetailSlotProps, type NotesDetailTarget } from './NoteDetailSeam';
+import { DEFAULT_NOTES_EDITOR_PREFERENCES, type NotesEditorPreferences } from './NoteEditorPane';
+import { NoteTemplateSheet } from './NoteTemplateSheet';
+import type { NotesNoticeAction } from './ScratchpadView';
+import { subscribeNotesCreateRequests } from './notes-create-actions';
 import { NotesBulkBar } from './NotesBulkBar';
 import { NotesDrawerContent } from './NotesDrawerContent';
 import { NotesListPane } from './NotesListPane';
@@ -76,14 +80,19 @@ export interface NotesScreenProps {
   readonly confirmTrashWarning?: (warning: TrashImpactWarning) => Promise<boolean>;
   /**
    * The editor / `Scratchpad` seam: renders the detail side for a Note, a new Note,
-   * or the `Scratchpad`. Defaults to a read-only Note view.
+   * or the `Scratchpad`. Defaults to the live editor (`NotesDetailPane`).
    */
   readonly renderDetailPane?: (props: NotesDetailSlotProps) => React.ReactNode;
 }
 
 type Banner =
   | { readonly kind: 'undo'; readonly message: string; readonly outcome: NotesTrashOutcome }
-  | { readonly kind: 'notice'; readonly message: string; readonly isError: boolean };
+  | {
+      readonly kind: 'notice';
+      readonly message: string;
+      readonly isError: boolean;
+      readonly action?: NotesNoticeAction;
+    };
 
 const BANNER_MS = 6_000;
 
@@ -163,6 +172,11 @@ function NotesScreenInner({
   const [activeTags, setActiveTags] = useState<readonly string[]>([]);
   const [drawerOpen, setDrawerOpen] = useState<boolean>(() => drawerMode === 'persistent');
   const [target, setTarget] = useState<NotesDetailTarget | null>(null);
+  // Remounts the editor only when another Note (or a fresh `+ New`) opens, so a
+  // `+ New` Note that gets its ID keeps its editor, cursor and keyboard.
+  const [editorKey, setEditorKey] = useState('none');
+  const newNoteCountRef = useRef(0);
+  const [templateCreateParentId, setTemplateCreateParentId] = useState<string | null | undefined>(undefined);
   const [detailOpen, setDetailOpen] = useState(false);
   const [rawSelectedIds, setSelectedIds] = useState<ReadonlySet<string> | null>(null);
   const [banner, setBanner] = useState<Banner | null>(null);
@@ -202,7 +216,11 @@ function NotesScreenInner({
       }
       // Tablets reopen the last Note beside the list; phones never auto-open one.
       if (isTwoPane && savedNote) {
-        setTarget((prev) => prev ?? { kind: 'note', noteId: savedNote, note: null });
+        setTarget((prev) => {
+          if (prev) return prev;
+          setEditorKey(`note:${savedNote}`);
+          return { kind: 'note', noteId: savedNote, note: null };
+        });
       }
     })();
     return () => {
@@ -267,8 +285,8 @@ function NotesScreenInner({
     return kept.length === rawSelectedIds.size ? rawSelectedIds : new Set(kept);
   }, [notes, rawSelectedIds]);
 
-  const notify = useCallback((message: string, isError = false) => {
-    setBanner({ kind: 'notice', message, isError });
+  const notify = useCallback((message: string, isError = false, action?: NotesNoticeAction) => {
+    setBanner({ kind: 'notice', message, isError, ...(action ? { action } : {}) });
   }, []);
 
   // ---------------------------------------------------------------------------
@@ -300,6 +318,7 @@ function NotesScreenInner({
     (note: NoteListItem | string) => {
       const noteId = typeof note === 'string' ? note : note.id;
       setTarget({ kind: 'note', noteId, note: typeof note === 'string' ? null : note });
+      setEditorKey(`note:${noteId}`);
       setDetailOpen(true);
       if (scopeId === SCRATCHPAD_SCOPE) {
         setScopeId(ALL_NOTES_SCOPE);
@@ -357,9 +376,78 @@ function NotesScreenInner({
         ? foldersById.get(scopeId)!
         : (library.notesFolder ?? null);
     setSelectedIds(null);
+    newNoteCountRef.current += 1;
     setTarget({ kind: 'new', parent });
+    setEditorKey(`new:${newNoteCountRef.current}`);
     setDetailOpen(true);
+    if (scopeId === SCRATCHPAD_SCOPE) {
+      setScopeId(ALL_NOTES_SCOPE);
+    }
   }, [foldersById, library.notesFolder, scopeId]);
+
+  /** A `+ New` Note now exists: point the detail at it without remounting the editor. */
+  const handleCreated = useCallback(
+    (noteId: string) => {
+      setTarget({ kind: 'note', noteId, note: null });
+      void cacheStore?.setValue(NOTES_LAST_NOTE_KEY, noteId).catch(() => undefined);
+    },
+    [cacheStore],
+  );
+
+  const syncedPreferences = library.preferences;
+  const editorPreferences = useMemo<NotesEditorPreferences>(
+    () =>
+      syncedPreferences
+        ? {
+            autoUpdateLinks: syncedPreferences.notes_auto_update_links ?? true,
+            editorWidth: syncedPreferences.notes_editor_width ?? 'standard',
+            templatesFolderId: syncedPreferences.notes_templates_folder_id || null,
+          }
+        : DEFAULT_NOTES_EDITOR_PREFERENCES,
+    [syncedPreferences],
+  );
+
+  // "New from template" requests from the long-press `+ New` sheet. Templates are
+  // offered only when the synced Templates folder is set; otherwise it is a plain `+ New`.
+  const createRequestRef = useRef({ handleCreateNote, editorPreferences, scopeId, foldersById, library });
+  useEffect(() => {
+    createRequestRef.current = { handleCreateNote, editorPreferences, scopeId, foldersById, library };
+  });
+  // A request that arrives before synced preferences load (a cold start from the
+  // Universal Create sheet) waits for them instead of falling back to a plain note.
+  const templateRequestWaiting = useRef(false);
+  const resolveTemplateRequest = useCallback(() => {
+    const latest = createRequestRef.current;
+    if (latest.editorPreferences.templatesFolderId) {
+      const parent =
+        isFolderScope(latest.scopeId) && latest.foldersById.get(latest.scopeId)
+          ? latest.foldersById.get(latest.scopeId)!
+          : (latest.library.notesFolder ?? null);
+      setTemplateCreateParentId(parent?.id ?? null);
+      return;
+    }
+    latest.handleCreateNote();
+  }, []);
+  useEffect(
+    () =>
+      subscribeNotesCreateRequests((request) => {
+        const latest = createRequestRef.current;
+        if (request.kind !== 'new-from-template') {
+          latest.handleCreateNote();
+        } else if (latest.library.preferencesPending) {
+          templateRequestWaiting.current = true;
+        } else {
+          resolveTemplateRequest();
+        }
+      }),
+    [resolveTemplateRequest],
+  );
+  const preferencesPending = library.preferencesPending;
+  useEffect(() => {
+    if (!templateRequestWaiting.current || preferencesPending) return;
+    templateRequestWaiting.current = false;
+    resolveTemplateRequest();
+  }, [preferencesPending, resolveTemplateRequest]);
 
   // ---------------------------------------------------------------------------
   // Actions
@@ -715,19 +803,44 @@ function NotesScreenInner({
   const slotProps: NotesDetailSlotProps | null = slotTarget
     ? {
         target: slotTarget,
+        editorKey,
         apiClient,
         cacheStore,
+        queueEngine,
+        notesStagingStore: stagingStore,
         isOffline,
         isTwoPane,
+        preferences: editorPreferences,
+        folders: folders ?? [],
         onBack: handleBack,
         onOpenNote: (noteId) => openNote(noteId),
+        onCreated: handleCreated,
+        onListsChanged: () => void library.refetch(),
+        onTogglePin: (note) => void pinNotes([note], !note.pinned),
+        onDelete: (note) => void deleteNotes([note]),
+        onMove: (note, folder) =>
+          run(async () => {
+            await moveNotes(ctx, [note], folder);
+            notify(`Moved to ${folder.name}`);
+          }, 'Could not move.'),
+        onFilterTag: (tag) => {
+          setSelectedIds(null);
+          if (scopeId === RECENTLY_DELETED_SCOPE || scopeId === SCRATCHPAD_SCOPE) {
+            setScopeId(ALL_NOTES_SCOPE);
+          }
+          setActiveTags([tag]);
+          if (!isTwoPane) {
+            setDetailOpen(false);
+          }
+        },
+        notify,
       }
     : null;
 
   const detailPane = slotProps
     ? renderDetailPane
       ? renderDetailPane(slotProps)
-      : <DefaultNotesDetailPane {...slotProps} />
+      : <NotesDetailPane {...slotProps} />
     : null;
 
   const emptyDetail = (
@@ -787,6 +900,24 @@ function NotesScreenInner({
             >
               {banner.message}
             </Text>
+            {banner.kind === 'notice' && banner.action ? (
+              <Pressable
+                testID="notes-banner-action"
+                onPress={() => {
+                  const { action } = banner;
+                  setBanner(null);
+                  action?.onPress();
+                }}
+                accessibilityRole="button"
+                accessibilityLabel={banner.action.label}
+                style={({ pressed }) => [
+                  styles.undoAction,
+                  { borderRadius: radii.xs, backgroundColor: pressed ? colors.bgHover : colors.selectionBg },
+                ]}
+              >
+                <Text style={[typography.caption, { color: colors.accentText }]}>{banner.action.label}</Text>
+              </Pressable>
+            ) : null}
             {banner.kind === 'undo' ? (
               <Pressable
                 testID="notes-undo-button"
@@ -812,6 +943,21 @@ function NotesScreenInner({
               <X size={15} color={colors.textMuted} strokeWidth={1.8} />
             </Pressable>
           </View>
+        ) : null}
+        {templateCreateParentId !== undefined ? (
+          <NoteTemplateSheet
+            visible
+            mode={{ kind: 'create', parentId: templateCreateParentId }}
+            folderId={editorPreferences.templatesFolderId}
+            apiClient={apiClient}
+            isOffline={isOffline}
+            onCreated={(note) => {
+              setTemplateCreateParentId(undefined);
+              void library.refetch();
+              openNote(note.id);
+            }}
+            onDismiss={() => setTemplateCreateParentId(undefined)}
+          />
         ) : null}
       </View>
     </AppDrawer>

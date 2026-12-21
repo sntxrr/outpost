@@ -4,6 +4,7 @@ import type { QueryClient } from '@tanstack/react-query';
 import {
   enqueueNoteDelete,
   enqueueNotePin,
+  isLocalNoteId,
   enqueueNoteSave,
   type PendingChangesEngine,
   type PendingChangesSnapshot,
@@ -75,12 +76,18 @@ function check(
  * Runs `online` when connected and falls back to `queue` when offline or when the
  * request fails for lack of a connection (and the queue is available).
  */
+/** A Note made on this device (`local_note_…`) is addressed by its local ID until its create lands. */
+function noteTarget(id: string): { readonly localNoteId: string } | { readonly serverNoteId: string } {
+  return isLocalNoteId(id) ? { localNoteId: id } : { serverNoteId: id };
+}
+
 async function onlineOrQueued<T>(
   ctx: NotesMutationContext,
   online: (apiClient: OutpostApiClient) => Promise<T>,
   queue: () => Promise<T>,
+  options: { readonly queueOnly?: boolean } = {},
 ): Promise<T> {
-  if (ctx.isOffline || !ctx.apiClient) {
+  if (ctx.isOffline || !ctx.apiClient || options.queueOnly) {
     if (!canQueue(ctx)) {
       throw new NotesNeedsConnectionError();
     }
@@ -132,13 +139,15 @@ export async function setNotesPinned(
     async () => {
       for (const note of targets) {
         await enqueueNotePin(ctx.queueEngine!, ctx.stagingStore!, {
-          serverNoteId: note.id,
+          ...noteTarget(note.id),
           pinned,
           title: note.title,
         });
       }
       return { queued: true };
     },
+    // The server has no `local_note_…` IDs: those go through the queue, after their create.
+    { queueOnly: targets.some((note) => isLocalNoteId(note.id)) },
   );
   if (ctx.cacheStore) {
     await setOfflineNotePinned(
@@ -207,7 +216,7 @@ export async function trashNotes(
       for (const note of notes) {
         const known = options.confirmedShares ? (options.cachedActiveShareCounts.get(note.id) ?? 0) : 0;
         const record = await enqueueNoteDelete(ctx.queueEngine!, ctx.stagingStore!, {
-          serverNoteId: note.id,
+          ...noteTarget(note.id),
           title: note.title,
           knownActiveShareCount: known,
           confirmRevokeShares: known > 0,
@@ -218,6 +227,8 @@ export async function trashNotes(
       }
       return { kind: 'queued', notes, queued, offlineRecords };
     },
+    // A Note still only on this device is discarded with its queued create, never sent.
+    { queueOnly: notes.some((note) => isLocalNoteId(note.id)) },
   );
   if (ctx.cacheStore) {
     await evictOfflineNotes(ctx.cacheStore, ids).catch(() => 0);
