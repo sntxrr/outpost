@@ -4,10 +4,10 @@ import {
   Pressable,
   StyleSheet,
   Text,
-  TextInput,
   View,
 } from 'react-native';
 
+import { SingleLineSearchInput } from '../../../surfaces';
 import { useTheme } from '../../../theme';
 import type { ComposerRecipientChip, RecipientSuggestion } from './types';
 
@@ -166,7 +166,7 @@ export function RecipientField({
               </View>
             );
           })}
-          <TextInput
+          <SingleLineSearchInput
             testID={`composer-input-${fieldKey}`}
             value={inputText}
             onChangeText={handleChangeText}

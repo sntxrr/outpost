@@ -66,13 +66,34 @@ export interface EmailRowProps {
   readonly swipeRightConfig: MailSwipeAction;
   readonly isOffline?: boolean;
   readonly openSwipeSide: 'left' | 'right' | null;
+  /** Identity/version key passed to `SwipeableRow.resetKey` so Undo/failure restores collapse cleanly. */
+  readonly resetKey?: string | number;
   readonly onOpenSwipeChange: (rowId: string, side: 'left' | 'right' | null) => void;
   readonly onPress: (item: EmailListItem) => void;
   readonly onLongPress: (item: EmailListItem) => void;
   readonly onToggleCheck: (item: EmailListItem) => void;
   readonly onOpenDraft?: (item: EmailListItem) => void;
-  readonly onExecuteSwipeAction: (item: EmailListItem, action: ResolvedSwipeAction) => void;
+  readonly onExecuteSwipeAction: (
+    item: EmailListItem,
+    action: ResolvedSwipeAction,
+  ) => void | boolean | Promise<void | boolean>;
   readonly now?: Date;
+}
+
+const IMMEDIATE_REMOVING_SWIPE_ACTIONS = new Set<MailTriageActionKind>([
+  'archive',
+  'trash',
+  'delete',
+  'spam',
+  'not_spam',
+  'move_to_inbox',
+]);
+
+function swipeKindForAction(action: ResolvedSwipeAction): 'removing' | 'in-place' {
+  if (action.requiresPicker) {
+    return 'in-place';
+  }
+  return IMMEDIATE_REMOVING_SWIPE_ACTIONS.has(action.actionKind) ? 'removing' : 'in-place';
 }
 
 function renderSwipeActionIcon(actionKind: MailTriageActionKind, color: string) {
@@ -145,6 +166,7 @@ export const EmailRow = memo(function EmailRow({
   swipeRightConfig,
   isOffline = false,
   openSwipeSide,
+  resetKey,
   onOpenSwipeChange,
   onPress,
   onLongPress,
@@ -215,6 +237,7 @@ export const EmailRow = memo(function EmailRow({
           label: action.label,
           shortLabel: action.shortLabel,
           tone: action.tone,
+          kind: disabled ? 'in-place' : swipeKindForAction(action),
           disabled,
           accessibilityLabel: disabled
             ? `${action.label} (online only)`
@@ -237,6 +260,7 @@ export const EmailRow = memo(function EmailRow({
           label: action.label,
           shortLabel: action.shortLabel,
           tone: action.tone,
+          kind: disabled ? 'in-place' : swipeKindForAction(action),
           disabled,
           accessibilityLabel: disabled
             ? `${action.label} (online only)`
@@ -363,6 +387,7 @@ export const EmailRow = memo(function EmailRow({
       openSide={openSwipeSide}
       onOpenSideChange={handleOpenSideChange}
       enabled={!selectionMode}
+      resetKey={resetKey ?? item.id}
       containerStyle={outerCardStyle}
       foregroundStyle={{ backgroundColor: colors.bgCanvas }}
     >

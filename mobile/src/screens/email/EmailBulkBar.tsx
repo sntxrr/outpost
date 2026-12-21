@@ -1,24 +1,31 @@
 import {
   Archive,
   ArchiveRestore,
-  CheckSquare,
+  CalendarPlus,
   Clock,
-  Ellipsis,
+  Crown,
   FolderInput,
+  Forward,
   Layers,
+  ListPlus,
   Mail,
   MailOpen,
   Pin,
+  Printer,
+  Reply,
+  ReplyAll,
   ShieldAlert,
   ShieldCheck,
   Star,
   Trash2,
-  X,
 } from 'lucide-react-native';
-import React, { useMemo, useState } from 'react';
-import { Pressable, StyleSheet, Text, View } from 'react-native';
+import React, { useMemo } from 'react';
 
-import { SwipeDismissSheet, SwipeDismissSheetScrollView } from '@/surfaces';
+import {
+  BulkActionBar,
+  type BulkActionIconComponent,
+  type BulkActionItem,
+} from '@/surfaces';
 import { useTheme } from '@/theme';
 
 import { availableActionsForRole, type MailTriageActionKind } from './mail-queries';
@@ -34,11 +41,24 @@ export interface EmailBulkBarProps {
   readonly canEditViews: boolean;
   readonly currentMailViewName?: string;
   readonly currentMailViewSupportsOverrides?: boolean;
+  /** Subject of the selected message/conversation when `selectedCount === 1`. */
+  readonly singleSubject?: string;
+  /** True when the single selected item has a sender address eligible for Mail VIP. */
+  readonly singleHasSender?: boolean;
+  /** True when the single selected item's sender is currently a Mail VIP. */
+  readonly singleSenderIsVip?: boolean;
   readonly onClearSelection: () => void;
   readonly onSelectAll: () => void;
   readonly onAction: (actionKind: MailTriageActionKind) => void;
   readonly onOpenViewsPicker?: () => void;
   readonly onRemoveFromCurrentView?: () => void;
+  readonly onSingleReply?: () => void;
+  readonly onSingleReplyAll?: () => void;
+  readonly onSingleForward?: () => void;
+  readonly onSingleAddToTasks?: () => void;
+  readonly onSingleAddToCalendar?: () => void;
+  readonly onSingleToggleVip?: () => void;
+  readonly onSinglePrint?: () => void;
 }
 
 interface BulkPrimarySlot {
@@ -48,44 +68,43 @@ interface BulkPrimarySlot {
   readonly tone?: 'default' | 'danger';
 }
 
-function renderBulkIcon(actionKind: MailTriageActionKind, color: string) {
-  const size = 18;
-  const strokeWidth = 1.85;
+function iconForTriageAction(actionKind: MailTriageActionKind): BulkActionIconComponent {
   switch (actionKind) {
     case 'archive':
-      return <Archive size={size} color={color} strokeWidth={strokeWidth} />;
+      return Archive;
     case 'move_to_inbox':
-      return <ArchiveRestore size={size} color={color} strokeWidth={strokeWidth} />;
+      return ArchiveRestore;
     case 'not_spam':
-      return <ShieldCheck size={size} color={color} strokeWidth={strokeWidth} />;
+      return ShieldCheck;
     case 'spam':
-      return <ShieldAlert size={size} color={color} strokeWidth={strokeWidth} />;
+      return ShieldAlert;
     case 'trash':
     case 'delete':
-      return <Trash2 size={size} color={color} strokeWidth={strokeWidth} />;
+      return Trash2;
     case 'mark_read':
-      return <MailOpen size={size} color={color} strokeWidth={strokeWidth} />;
+      return MailOpen;
     case 'mark_unread':
-      return <Mail size={size} color={color} strokeWidth={strokeWidth} />;
+      return Mail;
     case 'pin':
     case 'unpin':
-      return <Pin size={size} color={color} strokeWidth={strokeWidth} />;
+      return Pin;
     case 'star':
     case 'unstar':
-      return <Star size={size} color={color} strokeWidth={strokeWidth} />;
+      return Star;
     case 'snooze':
-      return <Clock size={size} color={color} strokeWidth={strokeWidth} />;
+      return Clock;
     case 'move':
-      return <FolderInput size={size} color={color} strokeWidth={strokeWidth} />;
+      return FolderInput;
   }
 }
 
 /**
- * Gmail-style multi-select bulk bar:
- * - Selection counter + Clear (`X`) + Select all toggle
- * - 3 primary contextual icon buttons + `⋯` overflow menu
- * - Explicitly omits web-only `Create rule…`
- * - Enforces online-only gating on `Delete forever`
+ * Bottom-docked Mail multi-select action bar built on shared `BulkActionBar` (ADR-0038):
+ * - Clear (`X`) + selection count + `Select all` + 3 contextual primary icon slots + `⋯` overflow.
+ * - Single selection (`scope: 'single'`) mirrors `EmailThreadView` parity (`Reply`, `Reply all`,
+ *   `Forward`, `Add to Tasks`, `Add to Calendar`, `Mark/Remove VIP`, `Print`) alongside triage actions.
+ * - Batch selection (`scope: 'both'`) narrows cleanly to valid multi-item triage operations.
+ * - Explicitly omits web-only `Create rule…` and enforces online-only gating on `Delete forever`.
  */
 export function EmailBulkBar({
   selectedCount,
@@ -98,15 +117,25 @@ export function EmailBulkBar({
   canEditViews,
   currentMailViewName,
   currentMailViewSupportsOverrides = false,
+  singleSubject,
+  singleHasSender = false,
+  singleSenderIsVip = false,
   onClearSelection,
   onSelectAll,
   onAction,
   onOpenViewsPicker,
   onRemoveFromCurrentView,
+  onSingleReply,
+  onSingleReplyAll,
+  onSingleForward,
+  onSingleAddToTasks,
+  onSingleAddToCalendar,
+  onSingleToggleVip,
+  onSinglePrint,
 }: EmailBulkBarProps) {
   const { theme } = useTheme();
-  const { colors, radii, spacing, typography } = theme;
-  const [overflowOpen, setOverflowOpen] = useState(false);
+  const { colors } = theme;
+  const statusWarnColor = colors.statusWarn;
 
   const allowed = useMemo(() => availableActionsForRole(folderRole), [folderRole]);
   const readAction: MailTriageActionKind = anyUnread ? 'mark_read' : 'mark_unread';
@@ -148,320 +177,260 @@ export function EmailBulkBar({
     [primarySlots],
   );
 
-  const triggerOverflowAction = (actionKind: MailTriageActionKind) => {
-    setOverflowOpen(false);
-    onAction(actionKind);
-  };
+  const actions = useMemo<readonly BulkActionItem[]>(() => {
+    const list: BulkActionItem[] = [];
+
+    // 3 contextual primary icon buttons
+    for (const slot of primarySlots) {
+      const disabled = Boolean(slot.onlineOnly && isOffline);
+      list.push({
+        id: `primary-${slot.actionKind}`,
+        scope: 'both',
+        placement: 'primary',
+        label: slot.label,
+        accessibilityLabel: disabled ? `${slot.label} (online only)` : slot.label,
+        icon: iconForTriageAction(slot.actionKind),
+        tone: slot.tone,
+        destructive: slot.tone === 'danger',
+        disabled,
+        testID: `email-bulk-primary-${slot.actionKind}`,
+        onPress: () => onAction(slot.actionKind),
+      });
+    }
+
+    // Single-selection detail parity (`scope: 'single'`)
+    if (onSingleReply) {
+      list.push({
+        id: 'reply',
+        scope: 'single',
+        placement: 'overflow',
+        label: 'Reply',
+        icon: Reply,
+        testID: 'email-bulk-overflow-reply',
+        onPress: onSingleReply,
+      });
+    }
+    if (onSingleReplyAll) {
+      list.push({
+        id: 'reply-all',
+        scope: 'single',
+        placement: 'overflow',
+        label: 'Reply all',
+        icon: ReplyAll,
+        testID: 'email-bulk-overflow-reply-all',
+        onPress: onSingleReplyAll,
+      });
+    }
+    if (onSingleForward) {
+      list.push({
+        id: 'forward',
+        scope: 'single',
+        placement: 'overflow',
+        label: 'Forward',
+        icon: Forward,
+        testID: 'email-bulk-overflow-forward',
+        onPress: onSingleForward,
+      });
+    }
+    if (onSingleAddToTasks) {
+      list.push({
+        id: 'add-to-tasks',
+        scope: 'single',
+        placement: 'overflow',
+        label: 'Add to Tasks',
+        icon: ListPlus,
+        testID: 'email-bulk-overflow-add-to-tasks',
+        onPress: onSingleAddToTasks,
+      });
+    }
+    if (onSingleAddToCalendar) {
+      list.push({
+        id: 'add-to-calendar',
+        scope: 'single',
+        placement: 'overflow',
+        label: 'Add to Calendar',
+        icon: CalendarPlus,
+        testID: 'email-bulk-overflow-add-to-calendar',
+        onPress: onSingleAddToCalendar,
+      });
+    }
+    if (onSingleToggleVip && singleHasSender) {
+      list.push({
+        id: 'vip',
+        scope: 'single',
+        placement: 'overflow',
+        label: singleSenderIsVip ? 'Remove from VIP' : 'Mark as VIP',
+        disabled: isOffline,
+        detail: isOffline ? 'Needs connection' : undefined,
+        renderIcon: ({ size, color }) => (
+          <Crown
+            size={size}
+            color={!isOffline && singleSenderIsVip ? statusWarnColor : color}
+            strokeWidth={1.85}
+          />
+        ),
+        testID: 'email-bulk-overflow-vip',
+        onPress: onSingleToggleVip,
+      });
+    }
+    if (onSinglePrint) {
+      list.push({
+        id: 'print',
+        scope: 'single',
+        placement: 'overflow',
+        label: 'Print',
+        icon: Printer,
+        testID: 'email-bulk-overflow-print',
+        onPress: onSinglePrint,
+      });
+    }
+
+    // Batch / shared overflow triage actions (`scope: 'both'`)
+    if (!primaryKinds.has(pinAction)) {
+      list.push({
+        id: pinAction,
+        scope: 'both',
+        placement: 'overflow',
+        label: allPinned ? 'Unpin' : 'Pin',
+        icon: Pin,
+        testID: `email-bulk-overflow-${pinAction}`,
+        onPress: () => onAction(pinAction),
+      });
+    }
+    if (!primaryKinds.has(starAction)) {
+      list.push({
+        id: starAction,
+        scope: 'both',
+        placement: 'overflow',
+        label: allFlagged ? 'Unstar' : 'Star',
+        icon: Star,
+        testID: `email-bulk-overflow-${starAction}`,
+        onPress: () => onAction(starAction),
+      });
+    }
+    if (allowed.has('snooze') && !primaryKinds.has('snooze')) {
+      list.push({
+        id: 'snooze',
+        scope: 'both',
+        placement: 'overflow',
+        label: 'Snooze…',
+        icon: Clock,
+        testID: 'email-bulk-overflow-snooze',
+        onPress: () => onAction('snooze'),
+      });
+    }
+    if (allowed.has('move')) {
+      list.push({
+        id: 'move',
+        scope: 'both',
+        placement: 'overflow',
+        label: 'Move to folder…',
+        icon: FolderInput,
+        testID: 'email-bulk-overflow-move',
+        onPress: () => onAction('move'),
+      });
+    }
+    if (canEditViews && onOpenViewsPicker) {
+      list.push({
+        id: 'views',
+        scope: 'both',
+        placement: 'overflow',
+        label: 'Mail Views…',
+        icon: Layers,
+        testID: 'email-bulk-overflow-views',
+        onPress: onOpenViewsPicker,
+      });
+    }
+    if (
+      currentMailViewSupportsOverrides &&
+      currentMailViewName &&
+      onRemoveFromCurrentView
+    ) {
+      list.push({
+        id: 'remove-view',
+        scope: 'both',
+        placement: 'overflow',
+        label: `Remove from ${currentMailViewName}`,
+        renderIcon: ({ size }) => (
+          <Layers size={size} color={statusWarnColor} strokeWidth={1.85} />
+        ),
+        testID: 'email-bulk-overflow-remove-view',
+        onPress: onRemoveFromCurrentView,
+      });
+    }
+    if (allowed.has('spam') && !primaryKinds.has('spam')) {
+      list.push({
+        id: 'spam',
+        scope: 'both',
+        placement: 'overflow',
+        label: 'Report spam',
+        icon: ShieldAlert,
+        tone: 'danger',
+        destructive: true,
+        testID: 'email-bulk-overflow-spam',
+        onPress: () => onAction('spam'),
+      });
+    }
+    if (allowed.has('delete') && !primaryKinds.has('delete')) {
+      list.push({
+        id: 'delete',
+        scope: 'both',
+        placement: 'overflow',
+        label: isOffline ? 'Delete forever (online only)' : 'Delete forever',
+        icon: Trash2,
+        tone: 'danger',
+        destructive: true,
+        disabled: isOffline,
+        testID: 'email-bulk-overflow-delete',
+        onPress: () => onAction('delete'),
+      });
+    }
+
+    return list;
+  }, [
+    allFlagged,
+    allPinned,
+    allowed,
+    canEditViews,
+    currentMailViewName,
+    currentMailViewSupportsOverrides,
+    isOffline,
+    onAction,
+    onOpenViewsPicker,
+    onRemoveFromCurrentView,
+    onSingleAddToCalendar,
+    onSingleAddToTasks,
+    onSingleForward,
+    onSinglePrint,
+    onSingleReply,
+    onSingleReplyAll,
+    onSingleToggleVip,
+    pinAction,
+    primaryKinds,
+    primarySlots,
+    singleHasSender,
+    singleSenderIsVip,
+    starAction,
+    statusWarnColor,
+  ]);
+
+  const overflowTitle =
+    selectedCount === 1 && singleSubject?.trim()
+      ? singleSubject.trim()
+      : `${selectedCount} selected`;
 
   return (
-    <View
+    <BulkActionBar
       testID="email-bulk-bar"
-      accessibilityRole="toolbar"
-      accessibilityLabel={`${selectedCount} messages selected`}
-      style={[
-        styles.bar,
-        {
-          backgroundColor: colors.bgElevated,
-          borderBottomColor: colors.borderHairline,
-          paddingHorizontal: spacing.sm,
-        },
-      ]}
-    >
-      <View style={styles.leftCluster}>
-        <Pressable
-          testID="email-bulk-clear"
-          onPress={onClearSelection}
-          accessibilityRole="button"
-          accessibilityLabel="Clear selection"
-          style={({ pressed }) => [
-            styles.iconButton,
-            { borderRadius: radii.sm },
-            pressed && { backgroundColor: colors.bgHover },
-          ]}
-        >
-          <X size={18} color={colors.textPrimary} strokeWidth={2} />
-        </Pressable>
-
-        <Text
-          testID="email-bulk-count"
-          numberOfLines={1}
-          style={[typography.bodyMedium, styles.countText, { color: colors.textPrimary }]}
-        >
-          {`${selectedCount} selected`}
-        </Text>
-
-        {totalCount > selectedCount ? (
-          <Pressable
-            testID="email-bulk-select-all"
-            onPress={onSelectAll}
-            accessibilityRole="button"
-            accessibilityLabel="Select all visible messages"
-            style={({ pressed }) => [
-              styles.selectAllBtn,
-              { borderRadius: radii.xs },
-              pressed && { backgroundColor: colors.bgHover },
-            ]}
-          >
-            <CheckSquare size={14} color={colors.accentText} strokeWidth={1.9} />
-            <Text style={[typography.caption, { color: colors.accentText, fontWeight: '600' }]}>
-              All
-            </Text>
-          </Pressable>
-        ) : null}
-      </View>
-
-      <View style={styles.actionsCluster}>
-        {primarySlots.map((slot) => {
-          const disabled = Boolean(slot.onlineOnly && isOffline);
-          const tint =
-            slot.tone === 'danger' ? colors.statusErr : colors.textPrimary;
-          return (
-            <Pressable
-              key={slot.actionKind}
-              testID={`email-bulk-primary-${slot.actionKind}`}
-              disabled={disabled}
-              onPress={() => onAction(slot.actionKind)}
-              accessibilityRole="button"
-              accessibilityLabel={
-                disabled ? `${slot.label} (online only)` : slot.label
-              }
-              accessibilityState={{ disabled }}
-              style={({ pressed }) => [
-                styles.iconButton,
-                { borderRadius: radii.sm, opacity: disabled ? 0.4 : 1 },
-                pressed && { backgroundColor: colors.bgHover },
-              ]}
-            >
-              {renderBulkIcon(slot.actionKind, tint)}
-            </Pressable>
-          );
-        })}
-
-        <Pressable
-          testID="email-bulk-overflow-trigger"
-          onPress={() => setOverflowOpen(true)}
-          accessibilityRole="button"
-          accessibilityLabel="More bulk actions"
-          style={({ pressed }) => [
-            styles.iconButton,
-            { borderRadius: radii.sm },
-            pressed && { backgroundColor: colors.bgHover },
-          ]}
-        >
-          <Ellipsis size={18} color={colors.textPrimary} strokeWidth={2} />
-        </Pressable>
-      </View>
-
-      <SwipeDismissSheet
-        visible={overflowOpen}
-        onDismiss={() => setOverflowOpen(false)}
-        testID="email-bulk-overflow"
-        sheetTestID="email-bulk-overflow-menu"
-        backdropAccessibilityLabel="Close bulk actions"
-        tabletMaxWidth={360}
-        sheetStyle={styles.overflowSheet}
-      >
-        <SwipeDismissSheetScrollView>
-          {!primaryKinds.has(pinAction) ? (
-            <Pressable
-              testID={`email-bulk-overflow-${pinAction}`}
-              onPress={() => triggerOverflowAction(pinAction)}
-              accessibilityRole="button"
-              style={({ pressed }) => [
-                styles.menuRow,
-                pressed && { backgroundColor: colors.bgHover },
-              ]}
-            >
-              <Pin size={16} color={colors.textSecondary} strokeWidth={1.85} />
-              <Text style={[typography.body, { color: colors.textPrimary }]}>
-                {allPinned ? 'Unpin' : 'Pin'}
-              </Text>
-            </Pressable>
-          ) : null}
-
-          {!primaryKinds.has(starAction) ? (
-            <Pressable
-              testID={`email-bulk-overflow-${starAction}`}
-              onPress={() => triggerOverflowAction(starAction)}
-              accessibilityRole="button"
-              style={({ pressed }) => [
-                styles.menuRow,
-                pressed && { backgroundColor: colors.bgHover },
-              ]}
-            >
-              <Star size={16} color={colors.textSecondary} strokeWidth={1.85} />
-              <Text style={[typography.body, { color: colors.textPrimary }]}>
-                {allFlagged ? 'Unstar' : 'Star'}
-              </Text>
-            </Pressable>
-          ) : null}
-
-          {allowed.has('snooze') && !primaryKinds.has('snooze') ? (
-            <Pressable
-              testID="email-bulk-overflow-snooze"
-              onPress={() => triggerOverflowAction('snooze')}
-              accessibilityRole="button"
-              style={({ pressed }) => [
-                styles.menuRow,
-                pressed && { backgroundColor: colors.bgHover },
-              ]}
-            >
-              <Clock size={16} color={colors.textSecondary} strokeWidth={1.85} />
-              <Text style={[typography.body, { color: colors.textPrimary }]}>
-                Snooze…
-              </Text>
-            </Pressable>
-          ) : null}
-
-          {allowed.has('move') ? (
-            <Pressable
-              testID="email-bulk-overflow-move"
-              onPress={() => triggerOverflowAction('move')}
-              accessibilityRole="button"
-              style={({ pressed }) => [
-                styles.menuRow,
-                pressed && { backgroundColor: colors.bgHover },
-              ]}
-            >
-              <FolderInput size={16} color={colors.textSecondary} strokeWidth={1.85} />
-              <Text style={[typography.body, { color: colors.textPrimary }]}>
-                Move to folder…
-              </Text>
-            </Pressable>
-          ) : null}
-
-          {canEditViews && onOpenViewsPicker ? (
-            <Pressable
-              testID="email-bulk-overflow-views"
-              onPress={() => {
-                setOverflowOpen(false);
-                onOpenViewsPicker();
-              }}
-              accessibilityRole="button"
-              style={({ pressed }) => [
-                styles.menuRow,
-                pressed && { backgroundColor: colors.bgHover },
-              ]}
-            >
-              <Layers size={16} color={colors.textSecondary} strokeWidth={1.85} />
-              <Text style={[typography.body, { color: colors.textPrimary }]}>
-                Mail Views…
-              </Text>
-            </Pressable>
-          ) : null}
-
-          {currentMailViewSupportsOverrides &&
-          currentMailViewName &&
-          onRemoveFromCurrentView ? (
-            <Pressable
-              testID="email-bulk-overflow-remove-view"
-              onPress={() => {
-                setOverflowOpen(false);
-                onRemoveFromCurrentView();
-              }}
-              accessibilityRole="button"
-              style={({ pressed }) => [
-                styles.menuRow,
-                pressed && { backgroundColor: colors.bgHover },
-              ]}
-            >
-              <Layers size={16} color={colors.statusWarn} strokeWidth={1.85} />
-              <Text style={[typography.body, { color: colors.textPrimary }]}>
-                {`Remove from ${currentMailViewName}`}
-              </Text>
-            </Pressable>
-          ) : null}
-
-          {allowed.has('spam') && !primaryKinds.has('spam') ? (
-            <Pressable
-              testID="email-bulk-overflow-spam"
-              onPress={() => triggerOverflowAction('spam')}
-              accessibilityRole="button"
-              style={({ pressed }) => [
-                styles.menuRow,
-                pressed && { backgroundColor: colors.bgHover },
-              ]}
-            >
-              <ShieldAlert size={16} color={colors.statusErr} strokeWidth={1.85} />
-              <Text style={[typography.body, { color: colors.statusErr }]}>
-                Report spam
-              </Text>
-            </Pressable>
-          ) : null}
-
-          {allowed.has('delete') && !primaryKinds.has('delete') ? (
-            <Pressable
-              testID="email-bulk-overflow-delete"
-              disabled={isOffline}
-              onPress={() => triggerOverflowAction('delete')}
-              accessibilityRole="button"
-              accessibilityState={{ disabled: isOffline }}
-              style={({ pressed }) => [
-                styles.menuRow,
-                { opacity: isOffline ? 0.45 : 1 },
-                pressed && { backgroundColor: colors.bgHover },
-              ]}
-            >
-              <Trash2 size={16} color={colors.statusErr} strokeWidth={1.85} />
-              <Text style={[typography.body, { color: colors.statusErr }]}>
-                {isOffline ? 'Delete forever (online only)' : 'Delete forever'}
-              </Text>
-            </Pressable>
-          ) : null}
-        </SwipeDismissSheetScrollView>
-      </SwipeDismissSheet>
-    </View>
+      selectedCount={selectedCount}
+      totalCount={totalCount}
+      actions={actions}
+      onClear={onClearSelection}
+      onSelectAll={onSelectAll}
+      itemLabel={{ singular: 'message', plural: 'messages' }}
+      selectAllAccessibilityLabel="Select all visible messages"
+      overflowTitle={overflowTitle}
+      overflowAccessibilityLabel="More actions"
+    />
   );
 }
-
-const styles = StyleSheet.create({
-  bar: {
-    minHeight: 48,
-    borderBottomWidth: 1,
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: 8,
-  },
-  leftCluster: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
-    flex: 1,
-    minWidth: 0,
-  },
-  countText: {
-    fontVariant: ['tabular-nums'],
-    flexShrink: 1,
-  },
-  selectAllBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 4,
-    paddingHorizontal: 8,
-    paddingVertical: 4,
-    minHeight: 32,
-  },
-  actionsCluster: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 2,
-    flexShrink: 0,
-  },
-  iconButton: {
-    width: 40,
-    height: 40,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  overflowSheet: {
-    paddingTop: 4,
-  },
-  menuRow: {
-    minHeight: 44,
-    paddingHorizontal: 16,
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 12,
-  },
-});

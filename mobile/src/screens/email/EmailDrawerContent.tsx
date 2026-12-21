@@ -35,7 +35,13 @@ import {
   View,
 } from 'react-native';
 
-import { HairlineDivider, SwipeDismissSheet } from '@/surfaces';
+import {
+  ActionSheet,
+  ConfirmSheet,
+  HairlineDivider,
+  SwipeDismissSheet,
+  type ActionSheetAction,
+} from '@/surfaces';
 import { useTheme } from '@/theme';
 
 import { buildWebMailSettingsUrl } from '../settings/mail-settings-service';
@@ -492,6 +498,75 @@ export function EmailDrawerContent({
     );
   };
 
+  const folderMenuActions = useMemo<readonly ActionSheetAction[]>(() => {
+    if (!menuFolder) {
+      return [];
+    }
+    const target = menuFolder;
+    const actions: ActionSheetAction[] = [
+      {
+        id: 'new-inside',
+        label: 'New folder inside…',
+        icon: FolderPlus,
+        testID: 'email-folder-action-new-inside',
+        dismissOnPress: false,
+        onPress: () => openCreateDialog(target.account_id, target),
+      },
+    ];
+    if (!isProtectedFolder(target)) {
+      actions.push(
+        {
+          id: 'rename',
+          label: 'Rename folder…',
+          icon: Folder,
+          testID: 'email-folder-action-rename',
+          dismissOnPress: false,
+          onPress: () => openRenameDialog(target),
+        },
+        {
+          id: 'delete',
+          label: 'Delete folder',
+          icon: Trash2,
+          tone: 'danger',
+          destructive: true,
+          testID: 'email-folder-action-delete',
+          dismissOnPress: false,
+          onPress: () => {
+            setMenuFolder(null);
+            setDialogError(null);
+            setConfirmDialog({ kind: 'delete', folder: target });
+          },
+        },
+      );
+    }
+    if (target.role === 'trash' || target.role === 'spam') {
+      const emptyDisabled = isOffline || target.total_count === 0;
+      actions.push({
+        id: 'empty',
+        label:
+          target.role === 'spam'
+            ? isOffline
+              ? 'Empty Spam (online only)'
+              : 'Empty Spam'
+            : isOffline
+              ? 'Empty Trash (online only)'
+              : 'Empty Trash',
+        icon: Trash2,
+        tone: 'danger',
+        destructive: true,
+        disabled: emptyDisabled,
+        testID: 'email-folder-action-empty',
+        dismissOnPress: false,
+        onPress: () => {
+          setMenuFolder(null);
+          setDialogError(null);
+          setConfirmDialog({ kind: 'empty', folder: target });
+        },
+      });
+    }
+    return actions;
+  }, [isOffline, menuFolder]);
+
   return (
     <ScrollView
       testID="email-drawer-content"
@@ -935,115 +1010,16 @@ export function EmailDrawerContent({
       })}
 
       {/* Folder action sheet */}
-      <SwipeDismissSheet
+      <ActionSheet
         visible={menuFolder !== null}
+        title={menuFolder ? folderDisplayLabel(menuFolder) : undefined}
+        actions={folderMenuActions}
         onDismiss={() => setMenuFolder(null)}
         testID="email-folder-menu"
         sheetTestID="email-folder-menu-sheet"
         backdropAccessibilityLabel="Close folder actions"
         tabletMaxWidth={360}
-      >
-        {menuFolder ? (
-          <View style={styles.sheetSection}>
-            <Text
-              numberOfLines={1}
-              style={[
-                typography.bodyMedium,
-                styles.dialogTitle,
-                { color: colors.textPrimary },
-              ]}
-            >
-              {folderDisplayLabel(menuFolder)}
-            </Text>
-
-            <Pressable
-              testID="email-folder-action-new-inside"
-              onPress={() => openCreateDialog(menuFolder.account_id, menuFolder)}
-              accessibilityRole="button"
-              style={({ pressed }) => [
-                styles.dialogRow,
-                pressed && { backgroundColor: colors.bgHover },
-              ]}
-            >
-              <FolderPlus size={16} color={colors.textSecondary} strokeWidth={1.8} />
-              <Text style={[typography.body, { color: colors.textPrimary }]}>
-                New folder inside…
-              </Text>
-            </Pressable>
-
-            {!isProtectedFolder(menuFolder) ? (
-              <>
-                <Pressable
-                  testID="email-folder-action-rename"
-                  onPress={() => openRenameDialog(menuFolder)}
-                  accessibilityRole="button"
-                  style={({ pressed }) => [
-                    styles.dialogRow,
-                    pressed && { backgroundColor: colors.bgHover },
-                  ]}
-                >
-                  <Folder size={16} color={colors.textSecondary} strokeWidth={1.8} />
-                  <Text style={[typography.body, { color: colors.textPrimary }]}>
-                    Rename folder…
-                  </Text>
-                </Pressable>
-                <Pressable
-                  testID="email-folder-action-delete"
-                  onPress={() => {
-                    const target = menuFolder;
-                    setMenuFolder(null);
-                    setDialogError(null);
-                    setConfirmDialog({ kind: 'delete', folder: target });
-                  }}
-                  accessibilityRole="button"
-                  style={({ pressed }) => [
-                    styles.dialogRow,
-                    pressed && { backgroundColor: colors.bgHover },
-                  ]}
-                >
-                  <Trash2 size={16} color={colors.statusErr} strokeWidth={1.8} />
-                  <Text style={[typography.body, { color: colors.statusErr }]}>
-                    Delete folder
-                  </Text>
-                </Pressable>
-              </>
-            ) : null}
-
-            {menuFolder.role === 'trash' || menuFolder.role === 'spam' ? (
-              <Pressable
-                testID="email-folder-action-empty"
-                disabled={isOffline || menuFolder.total_count === 0}
-                onPress={() => {
-                  const target = menuFolder;
-                  setMenuFolder(null);
-                  setDialogError(null);
-                  setConfirmDialog({ kind: 'empty', folder: target });
-                }}
-                accessibilityRole="button"
-                accessibilityState={{
-                  disabled: isOffline || menuFolder.total_count === 0,
-                }}
-                style={({ pressed }) => [
-                  styles.dialogRow,
-                  { opacity: isOffline || menuFolder.total_count === 0 ? 0.45 : 1 },
-                  pressed && { backgroundColor: colors.bgHover },
-                ]}
-              >
-                <Trash2 size={16} color={colors.statusErr} strokeWidth={1.8} />
-                <Text style={[typography.body, { color: colors.statusErr }]}>
-                  {menuFolder.role === 'spam'
-                    ? isOffline
-                      ? 'Empty Spam (online only)'
-                      : 'Empty Spam'
-                    : isOffline
-                      ? 'Empty Trash (online only)'
-                      : 'Empty Trash'}
-                </Text>
-              </Pressable>
-            ) : null}
-          </View>
-        ) : null}
-      </SwipeDismissSheet>
+      />
 
       {/* Create / Rename custom folder sheet */}
       <SwipeDismissSheet
@@ -1123,66 +1099,31 @@ export function EmailDrawerContent({
       </SwipeDismissSheet>
 
       {/* Delete folder / Empty Trash / Empty Spam confirmation sheet */}
-      <SwipeDismissSheet
+      <ConfirmSheet
         visible={confirmDialog !== null}
+        title={
+          confirmDialog?.kind === 'delete'
+            ? `Delete "${confirmDialog.folder.display_name}"?`
+            : confirmDialog?.folder.role === 'spam'
+              ? 'Empty Spam?'
+              : 'Empty Trash?'
+        }
+        message={
+          confirmDialog?.kind === 'delete'
+            ? 'This permanently removes the custom folder from the server.'
+            : 'All messages in this folder will be permanently deleted. This cannot be undone.'
+        }
+        confirmLabel={confirmDialog?.kind === 'delete' ? 'Delete' : 'Empty permanently'}
+        destructive
+        busy={busy}
+        error={dialogError}
+        onConfirm={() => void submitConfirmDialog()}
         onDismiss={() => setConfirmDialog(null)}
-        confirmDismiss={() => !busy}
-        swipeEnabled={!busy}
-        dismissOnBackdropPress={!busy}
         testID="email-folder-confirm"
         sheetTestID="email-folder-confirm-dialog"
         backdropAccessibilityLabel="Close confirmation dialog"
         tabletMaxWidth={360}
-      >
-        <View style={[styles.dialogBody, { paddingHorizontal: spacing.lg, paddingTop: spacing.xs }]}>
-          <Text style={[typography.heading, { color: colors.textPrimary }]}>
-            {confirmDialog?.kind === 'delete'
-              ? `Delete "${confirmDialog.folder.display_name}"?`
-              : confirmDialog?.folder.role === 'spam'
-                ? 'Empty Spam?'
-                : 'Empty Trash?'}
-          </Text>
-          <Text style={[typography.secondary, { color: colors.textSecondary }]}>
-            {confirmDialog?.kind === 'delete'
-              ? 'This permanently removes the custom folder from the server.'
-              : 'All messages in this folder will be permanently deleted. This cannot be undone.'}
-          </Text>
-
-          {dialogError ? (
-            <Text style={[typography.caption, { color: colors.statusErr }]}>
-              {dialogError}
-            </Text>
-          ) : null}
-
-          <View style={styles.dialogActions}>
-            <Pressable
-              testID="email-folder-confirm-cancel"
-              disabled={busy}
-              onPress={() => setConfirmDialog(null)}
-              accessibilityRole="button"
-              style={[styles.dialogBtn, { borderRadius: radii.sm }]}
-            >
-              <Text style={[typography.bodyMedium, { color: colors.textSecondary }]}>
-                Cancel
-              </Text>
-            </Pressable>
-            <Pressable
-              testID="email-folder-confirm-submit"
-              disabled={busy}
-              onPress={() => void submitConfirmDialog()}
-              accessibilityRole="button"
-              style={[
-                styles.dialogBtn,
-                { backgroundColor: colors.statusErr, borderRadius: radii.sm },
-              ]}
-            >
-              <Text style={[typography.bodyMedium, { color: colors.accentFg }]}>
-                {confirmDialog?.kind === 'delete' ? 'Delete' : 'Empty permanently'}
-              </Text>
-            </Pressable>
-          </View>
-        </View>
-      </SwipeDismissSheet>
+      />
     </ScrollView>
   );
 }

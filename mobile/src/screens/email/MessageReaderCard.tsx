@@ -31,7 +31,12 @@ import {
 import { openComposer, parseMailtoUrl } from '@/navigation';
 import type { PendingChangesEngine } from '@/queue';
 import type { CacheStore } from '@/storage';
-import { PersonAvatar, SwipeDismissSheet, SwipeDismissSheetScrollView } from '@/surfaces';
+import {
+  PersonAvatar,
+  SwipeDismissSheet,
+  SwipeDismissSheetScrollView,
+  showToast,
+} from '@/surfaces';
 import { chromeMetrics as designChromeMetrics, useTheme } from '@/theme';
 
 import { AttachmentBar } from './AttachmentBar';
@@ -215,13 +220,10 @@ export function MessageReaderCard({
     readonly messageId: string;
     readonly patch: Partial<MailMessageUnsubscribe>;
   } | null>(null);
-  const [pendingUndoMethod, setPendingUndoMethod] = useState<'one_click_post' | 'mailto' | null>(
-    null,
-  );
   const [unsubBusy, setUnsubBusy] = useState(false);
-  const [unsubFeedback, setUnsubFeedback] = useState<string | null>(null);
+  const [pendingUnsubscribe, setPendingUnsubscribe] = useState(false);
   const [dismissTick, setDismissTick] = useState(0);
-  const undoTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const isMountedRef = useRef(true);
 
   // Follow-up state
   const [followUpMenuOpen, setFollowUpMenuOpen] = useState(false);
@@ -233,11 +235,9 @@ export function MessageReaderCard({
   const [followUpError, setFollowUpError] = useState<string | null>(null);
 
   useEffect(() => {
+    isMountedRef.current = true;
     return () => {
-      if (undoTimerRef.current) {
-        clearTimeout(undoTimerRef.current);
-        undoTimerRef.current = null;
-      }
+      isMountedRef.current = false;
     };
   }, []);
 
@@ -436,7 +436,7 @@ export function MessageReaderCard({
       effectiveUnsub.mode !== 'none' &&
       effectiveUnsub.status !== 'completed' &&
       !effectiveUnsub.previously_unsubscribed &&
-      !pendingUndoMethod,
+      !pendingUnsubscribe,
   );
 
   const openExternal = useCallback(
@@ -514,16 +514,39 @@ export function MessageReaderCard({
     }
   }, [allowingSender, apiClient, isOffline, preparedHtml?.senderAddress, queryClient, senderEmail]);
 
+  const handleUndoUnsubscribe = useCallback(async () => {
+    if (isMountedRef.current) {
+      setPendingUnsubscribe(false);
+    }
+    if (!apiClient) {
+      return;
+    }
+    if (isMountedRef.current) {
+      setUnsubBusy(true);
+    }
+    try {
+      await apiClient.DELETE('/api/v1/mail/messages/{id}/unsubscribe', {
+        params: { path: { id: messageId } },
+      });
+      showToast({ message: 'Unsubscribe undone.' });
+    } catch {
+      showToast({ message: 'Could not undo unsubscribe.', tone: 'error' });
+    } finally {
+      if (isMountedRef.current) {
+        setUnsubBusy(false);
+      }
+    }
+  }, [apiClient, messageId]);
+
   const handleTriggerUnsubscribe = useCallback(async () => {
     if (!effectiveUnsub || isOffline || unsubBusy) {
       return;
     }
-    setUnsubFeedback(null);
 
     if (effectiveUnsub.mode === 'external_https') {
       const targetUrl = effectiveUnsub.external_url;
       if (!isValidHttpsUrl(targetUrl)) {
-        setUnsubFeedback('Unsubscribe link is invalid.');
+        showToast({ message: 'Unsubscribe link is invalid.', tone: 'error' });
         return;
       }
       setUnsubBusy(true);
@@ -533,7 +556,7 @@ export function MessageReaderCard({
           const res = await apiClient.POST('/api/v1/mail/unsubscribes', {
             body: { message_id: messageId },
           });
-          if (res.response.ok && res.data) {
+          if (res.response.ok && res.data && isMountedRef.current) {
             setUnsubOverride({
               messageId,
               patch: {
@@ -546,7 +569,9 @@ export function MessageReaderCard({
           }
         }
       } finally {
-        setUnsubBusy(false);
+        if (isMountedRef.current) {
+          setUnsubBusy(false);
+        }
       }
       return;
     }
@@ -563,64 +588,74 @@ export function MessageReaderCard({
         body: { method },
       });
       if (!res.response.ok) {
-        setUnsubFeedback('Could not start unsubscribe.');
+        showToast({ message: 'Could not start unsubscribe.', tone: 'error' });
         return;
       }
-      setPendingUndoMethod(method);
-      if (undoTimerRef.current) {
-        clearTimeout(undoTimerRef.current);
+      const listLabel = effectiveUnsub.display_label || senderName;
+      const pendingUnsubId = res.data?.id;
+      if (isMountedRef.current) {
+        setPendingUnsubscribe(true);
       }
-      undoTimerRef.current = setTimeout(() => {
-        undoTimerRef.current = null;
-        setPendingUndoMethod(null);
-        void apiClient
-          .POST('/api/v1/mail/messages/{id}/unsubscribe/now', {
-            params: { path: { id: messageId } },
-          })
-          .then((nowRes) => {
-            setUnsubOverride({
-              messageId,
-              patch: {
-                status: 'completed',
-                previously_unsubscribed: true,
-                unsubscribe_id: nowRes.data?.id ?? res.data?.id,
-                unsubscribed_at:
-                  nowRes.data?.unsubscribed_at ?? new Date().toISOString(),
-              },
+      showToast({
+        id: `mail-unsubscribe-${messageId}`,
+        message: `Unsubscribing from ${listLabel}…`,
+        duration: UNSUBSCRIBE_UNDO_DELAY_MS,
+        action: {
+          label: 'Undo',
+          undo: true,
+          run: handleUndoUnsubscribe,
+        },
+        onClose: ({ acted }) => {
+          if (isMountedRef.current) {
+            setPendingUnsubscribe(false);
+          }
+          if (acted) {
+            return;
+          }
+          void apiClient
+            .POST('/api/v1/mail/messages/{id}/unsubscribe/now', {
+              params: { path: { id: messageId } },
+            })
+            .then((nowRes) => {
+              if (!isMountedRef.current) {
+                return;
+              }
+              setUnsubOverride({
+                messageId,
+                patch: {
+                  status: 'completed',
+                  previously_unsubscribed: true,
+                  unsubscribe_id: nowRes.data?.id ?? pendingUnsubId,
+                  unsubscribed_at:
+                    nowRes.data?.unsubscribed_at ?? new Date().toISOString(),
+                },
+              });
+            })
+            .catch(() => {
+              showToast({
+                message: 'Unsubscribe finished with an error.',
+                tone: 'error',
+              });
             });
-          })
-          .catch(() => {
-            setUnsubFeedback('Unsubscribe finished with an error.');
-          });
-      }, UNSUBSCRIBE_UNDO_DELAY_MS);
-    } catch {
-      setUnsubFeedback('Could not start unsubscribe.');
-    } finally {
-      setUnsubBusy(false);
-    }
-  }, [apiClient, effectiveUnsub, isOffline, messageId, openExternal, unsubBusy]);
-
-  const handleUndoUnsubscribe = useCallback(async () => {
-    if (undoTimerRef.current) {
-      clearTimeout(undoTimerRef.current);
-      undoTimerRef.current = null;
-    }
-    setPendingUndoMethod(null);
-    if (!apiClient) {
-      return;
-    }
-    setUnsubBusy(true);
-    try {
-      await apiClient.DELETE('/api/v1/mail/messages/{id}/unsubscribe', {
-        params: { path: { id: messageId } },
+        },
       });
-      setUnsubFeedback('Unsubscribe undone.');
     } catch {
-      setUnsubFeedback('Could not undo unsubscribe.');
+      showToast({ message: 'Could not start unsubscribe.', tone: 'error' });
     } finally {
-      setUnsubBusy(false);
+      if (isMountedRef.current) {
+        setUnsubBusy(false);
+      }
     }
-  }, [apiClient, messageId]);
+  }, [
+    apiClient,
+    effectiveUnsub,
+    handleUndoUnsubscribe,
+    isOffline,
+    messageId,
+    openExternal,
+    senderName,
+    unsubBusy,
+  ]);
 
   const activeUnsubscribeId = effectiveUnsub?.unsubscribe_id;
 
@@ -634,21 +669,25 @@ export function MessageReaderCard({
         params: { path: { id: activeUnsubscribeId } },
       });
       if (res.response.ok) {
-        setUnsubOverride({
-          messageId,
-          patch: {
-            previously_unsubscribed: false,
-            status: '',
-            unsubscribe_id: undefined,
-            unsubscribed_at: undefined,
-          },
-        });
-        setUnsubFeedback('Marked as resubscribed.');
+        if (isMountedRef.current) {
+          setUnsubOverride({
+            messageId,
+            patch: {
+              previously_unsubscribed: false,
+              status: '',
+              unsubscribe_id: undefined,
+              unsubscribed_at: undefined,
+            },
+          });
+        }
+        showToast({ message: 'Marked as resubscribed.' });
       }
     } catch {
-      setUnsubFeedback('Could not clear unsubscribe record.');
+      showToast({ message: 'Could not clear unsubscribe record.', tone: 'error' });
     } finally {
-      setUnsubBusy(false);
+      if (isMountedRef.current) {
+        setUnsubBusy(false);
+      }
     }
   }, [activeUnsubscribeId, apiClient, isOffline, messageId, unsubBusy]);
 
@@ -1116,38 +1155,6 @@ export function MessageReaderCard({
         </View>
       ) : null}
 
-      {/* 5-second Undo bar after Unsubscribe POST/mailto */}
-      {pendingUndoMethod ? (
-        <View
-          testID="unsubscribe-undo-bar"
-          style={[
-            styles.inlineBar,
-            {
-              backgroundColor: colors.bgSubtle,
-              borderColor: colors.borderHairline,
-              borderRadius: radii.sm,
-            },
-          ]}
-        >
-          <Text
-            numberOfLines={1}
-            style={[typography.caption, { color: colors.textPrimary, flex: 1 }]}
-          >
-            Unsubscribing from {effectiveUnsub?.display_label || senderName}…
-          </Text>
-          <Pressable
-            testID="unsubscribe-undo-button"
-            onPress={() => void handleUndoUnsubscribe()}
-            accessibilityRole="button"
-            style={styles.inlineBarAction}
-          >
-            <Text style={[typography.caption, { color: colors.accentText, fontWeight: '600' }]}>
-              Undo
-            </Text>
-          </Pressable>
-        </View>
-      ) : null}
-
       {/* Persistent "You unsubscribed from this list on <date>" banner */}
       {showUnsubscribedBanner ? (
         <View
@@ -1189,10 +1196,6 @@ export function MessageReaderCard({
             <X size={14} color={colors.textMuted} strokeWidth={1.85} />
           </Pressable>
         </View>
-      ) : null}
-
-      {unsubFeedback ? (
-        <Text style={[typography.caption, { color: colors.textSecondary }]}>{unsubFeedback}</Text>
       ) : null}
 
       {/* Compact 1-line Remote Images bar (or offline notice) */}
