@@ -231,7 +231,7 @@ test.describe('Notes and standalone Drive Markdown', () => {
     const order = await titles();
     const afterBravo = order[order.indexOf('Bravo') + 1];
     await pane.getByRole('button', { name: 'Delete note' }).click();
-    const toast = page.getByTestId('toast').filter({ hasText: 'Moved “Bravo” to Trash' });
+    const toast = page.getByTestId('toast').filter({ hasText: 'Moved "Bravo" to Trash' });
     await expect(toast).toBeVisible();
     await expect(list.getByRole('link', { name: /^Bravo/ })).toHaveCount(0);
     await expect(page.getByTestId('note-path')).toHaveText(`Notes/Trashy/${afterBravo}.md`);
@@ -251,7 +251,7 @@ test.describe('Notes and standalone Drive Markdown', () => {
     await page.keyboard.press('Delete');
     await expect(list.getByRole('link', { name: new RegExp(`^${victim}`) })).toHaveCount(0);
     await expect(list.getByRole('link', { name: new RegExp(`^${next}`) })).toBeFocused();
-    await expect(page.getByTestId('toast').filter({ hasText: `Moved “${victim}” to Trash` })).toBeVisible();
+    await expect(page.getByTestId('toast').filter({ hasText: `Moved "${victim}" to Trash` })).toBeVisible();
     await page.keyboard.press('ControlOrMeta+z');
     await expect(list.getByRole('link', { name: new RegExp(`^${victim}`) })).toBeFocused();
     await expect.poll(() => readdir(folder)).toContain(`${victim}.md`);
@@ -386,7 +386,7 @@ test.describe('Notes and standalone Drive Markdown', () => {
     const list = page.getByRole('navigation', { name: 'Notes list' });
     await list.getByRole('link', { name: /^Keep/ }).focus();
     await page.keyboard.press('Delete');
-    await expect(page.getByTestId('toast').filter({ hasText: 'Moved “Keep” to Trash' })).toBeVisible();
+    await expect(page.getByTestId('toast').filter({ hasText: 'Moved "Keep" to Trash' })).toBeVisible();
     await page.getByRole('button', { name: 'Folders', exact: true }).click();
     await page.getByTestId('notes-folders-pane').getByRole('button', { name: 'Recently deleted' }).click();
     await expect(deleted.locator('.notes-list-title')).toHaveCount(3);
@@ -550,7 +550,7 @@ test.describe('Notes and standalone Drive Markdown', () => {
     await expect(page.getByTestId('note-path')).toHaveText('Notes/New name/Inside.md');
     await folders.getByRole('button', { name: 'Actions for folder New name' }).click();
     await page.getByRole('menuitem', { name: 'Delete' }).click();
-    const toast = page.getByTestId('toast').filter({ hasText: 'Moved “New name” to Trash' });
+    const toast = page.getByTestId('toast').filter({ hasText: 'Moved "New name" to Trash' });
     await expect(toast).toBeVisible();
     await expect(folders.getByRole('button', { name: 'New name', exact: true })).toHaveCount(0);
     await expect.poll(() => readdir(notes)).not.toContain('New name');
@@ -1868,7 +1868,7 @@ test.describe('Notes and standalone Drive Markdown', () => {
     await renamedBtn.click({ button: 'right' });
     const renamedMenu = page.getByRole('menu', { name: 'Actions for folder RenamedSub' });
     await renamedMenu.getByRole('menuitem', { name: 'Delete' }).click();
-    await expect(page.getByTestId('toast').filter({ hasText: 'Moved “RenamedSub” to Trash' })).toBeVisible();
+    await expect(page.getByTestId('toast').filter({ hasText: 'Moved "RenamedSub" to Trash' })).toBeVisible();
     await expect(renamedBtn).toHaveCount(0);
     await expect(tree.getByRole('button', { name: /^(Expand|Collapse) Leaf$/ })).toHaveCount(0);
   });
@@ -2422,7 +2422,7 @@ test.describe('Notes and standalone Drive Markdown', () => {
     // Plain Backspace on a focused row trashes the note with Undo and moves focus to the next row.
     await linkOf('Alpha').focus();
     await page.keyboard.press('Backspace');
-    const alphaToast = toast.filter({ hasText: 'Moved “Alpha” to Trash' });
+    const alphaToast = toast.filter({ hasText: 'Moved "Alpha" to Trash' });
     await expect(alphaToast).toBeVisible();
     await expect(linkOf('Alpha')).toHaveCount(0);
     await alphaToast.getByRole('button', { name: 'Undo' }).click();

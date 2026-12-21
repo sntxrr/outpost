@@ -1090,7 +1090,7 @@ test.describe('Drive', () => {
     await selectRow('Summary.txt');
     const top = (await reports.boundingBox())!.y;
     await selection.getByRole('button', { name: 'Move to Trash', exact: true }).click();
-    const trashed = toast.filter({ hasText: 'Summary.txt moved to Trash' });
+    const trashed = toast.filter({ hasText: 'Moved "Summary.txt" to Trash' });
     await expect(trashed).toBeVisible();
     await expect(summary).toHaveCount(0);
     expect((await reports.boundingBox())!.y).toBe(top);
@@ -1151,12 +1151,12 @@ test.describe('Drive', () => {
     await expect(toast).toHaveCount(0);
     await budget.focus();
     await page.keyboard.press('Delete');
-    await expect(toast.filter({ hasText: 'Budget [draft].txt moved to Trash' })).toBeVisible();
+    await expect(toast.filter({ hasText: 'Moved "Budget [draft].txt" to Trash' })).toBeVisible();
     await expect(budget).toHaveCount(0);
     // A newer trash replaces the toast, so Undo only ever reverses the newest change.
     await selectRow('Summary.txt');
     await selection.getByRole('button', { name: 'Move to Trash', exact: true }).click();
-    await expect(toast.filter({ hasText: 'Summary.txt moved to Trash' })).toBeVisible();
+    await expect(toast.filter({ hasText: 'Moved "Summary.txt" to Trash' })).toBeVisible();
     await expect(toast).toHaveCount(1);
     // Z is the Undo shortcut for the newest toast.
     await page.keyboard.press('z');
@@ -1222,7 +1222,7 @@ test.describe('Drive', () => {
     // Backspace on the selected row trashes it and Undo restores it.
     await summary.focus();
     await page.keyboard.press('Backspace');
-    const trashed = toast.filter({ hasText: 'Summary.txt moved to Trash' });
+    const trashed = toast.filter({ hasText: 'Moved "Summary.txt" to Trash' });
     await expect(trashed).toBeVisible();
     await expect(summary).toHaveCount(0);
     await trashed.getByRole('button', { name: 'Undo' }).click();
@@ -1253,7 +1253,7 @@ test.describe('Drive', () => {
     await selectRow('Budget [draft].txt');
     await expect(budget).toBeFocused();
     await page.keyboard.press('Backspace');
-    const budgetTrashed = toast.filter({ hasText: 'Budget [draft].txt moved to Trash' });
+    const budgetTrashed = toast.filter({ hasText: 'Moved "Budget [draft].txt" to Trash' });
     await expect(budgetTrashed).toBeVisible();
     await budgetTrashed.getByRole('button', { name: 'Dismiss' }).click();
     await expect(toast).toHaveCount(0);
@@ -1424,7 +1424,7 @@ test.describe('Drive', () => {
     await reports.getByRole('row').filter({ has: page.getByRole('link', { name: 'Budget [draft].txt', exact: true }) }).getByRole('cell').nth(1).click();
     await reports.getByRole('link', { name: 'Summary.txt', exact: true }).click({ modifiers: ['ControlOrMeta'] });
     await page.getByRole('group', { name: 'Selection actions' }).getByRole('button', { name: 'Move to Trash', exact: true }).click();
-    await expect(page.getByTestId('toast').filter({ hasText: '2 items moved to Trash' })).toBeVisible();
+    await expect(page.getByTestId('toast').filter({ hasText: 'Moved 2 items to Trash' })).toBeVisible();
     await expect(reports.getByText('Budget [draft].txt', { exact: true })).toHaveCount(0);
     await expect(reports.getByText('Summary.txt', { exact: true })).toHaveCount(0);
 
@@ -1478,7 +1478,7 @@ test.describe('Drive', () => {
     await page.getByRole('table', { name: 'All files list' }).getByRole('link', { name: 'Files', exact: true }).click();
     await page.getByRole('table', { name: 'Files list' }).getByRole('row').filter({ has: page.getByRole('link', { name: 'Reports', exact: true }) }).getByRole('cell').nth(1).click();
     await page.getByRole('group', { name: 'Selection actions' }).getByRole('button', { name: 'Move to Trash', exact: true }).click();
-    await expect(page.getByTestId('toast').filter({ hasText: 'Reports moved to Trash' })).toBeVisible();
+    await expect(page.getByTestId('toast').filter({ hasText: 'Moved "Reports" to Trash' })).toBeVisible();
     await trash.click();
     await expect(listing.getByRole('rowheader', { name: /Files\/Reports/ })).toHaveCount(1);
     await page.getByRole('button', { name: 'Empty Trash', exact: true }).click();

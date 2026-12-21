@@ -429,7 +429,10 @@ export function DriveBrowser({ userID, folder, view, file, preview, select: sele
       setNotice('');
       const undo = outcome.undo;
       showToast({
-        id: driveUndoToast, message: outcome.message, detail: outcome.detail,
+        id: driveUndoToast,
+        message: outcome.message,
+        titleParts: outcome.titleParts,
+        detail: outcome.detail,
         action: undo && { label: 'Undo', run: () => void runUndo(undo) },
       });
     } else {
