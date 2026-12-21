@@ -269,6 +269,7 @@ const styles = StyleSheet.create({
   },
   chipsWrap: {
     flex: 1,
+    minHeight: 32,
     flexDirection: 'row',
     flexWrap: 'wrap',
     alignItems: 'center',
@@ -293,8 +294,6 @@ const styles = StyleSheet.create({
   input: {
     flex: 1,
     minWidth: 96,
-    minHeight: 32,
-    paddingVertical: 4,
   },
   accessory: {
     flexShrink: 0,

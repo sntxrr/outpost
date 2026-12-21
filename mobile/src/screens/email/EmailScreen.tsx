@@ -23,6 +23,7 @@ import React, {
 } from 'react';
 import {
   Linking,
+  Platform,
   StyleSheet,
   Text,
   View,
@@ -38,6 +39,13 @@ import {
   useOptionalMobileRuntime,
   usePullToRefresh,
 } from '@/core';
+import {
+  createMailHtmlOfflineCache,
+  fetchAndPrepareMailHtml,
+  prepareMailHtmlDocument,
+  type MailMessageHtmlResource,
+  type PreparedMailHtml,
+} from '@/mail';
 import {
   AppDrawer,
   AppDrawerTitleTrigger,
@@ -97,6 +105,7 @@ import {
   createCustomMailFolder,
   defaultMailSelection,
   deleteCustomMailFolder,
+  doesTriageActionRemoveFromSelection,
   emptyTrashOrSpamFolder,
   ensureArchiveFolderForAccount,
   executeMailTriageAction,
@@ -893,18 +902,15 @@ function EmailScreenInner({
         return false;
       }
 
-      // Apply immediate optimistic list update
-      const removingActions = new Set<MailTriageActionKind>([
-        'archive',
-        'trash',
-        'delete',
-        'spam',
-        'not_spam',
-        'move_to_inbox',
-        'move',
-        'snooze',
-      ]);
-      const isRemoving = removingActions.has(actionKind);
+      // Apply immediate optimistic list update strictly when the action removes
+      // the item from the currently viewed folder/view (e.g., Archive in Inbox
+      // removes it, while Archive in All Mail / Starred / Mail Views stays in place).
+      const currentFolderRole = resolveFolderRole(activeSelection, folders);
+      const isRemoving = doesTriageActionRemoveFromSelection(
+        actionKind,
+        activeSelection,
+        currentFolderRole,
+      );
       if (isRemoving) {
         const removedSet = new Set(targetIds);
         setOptimisticRemovedIds((prev) => {
@@ -1123,6 +1129,7 @@ function EmailScreenInner({
       return true;
     },
     [
+      activeSelection,
       apiClient,
       bumpRowResetVersions,
       folders,
@@ -1362,15 +1369,31 @@ function EmailScreenInner({
       const currentlyVip = vipEmails.has(senderEmail);
       const vipId = findVipIdForEmail(senderEmail);
       try {
-        if (currentlyVip && vipId) {
-          await apiClient.DELETE('/api/v1/mail/vips/{id}', {
+        if (currentlyVip) {
+          if (!vipId) {
+            showToast({
+              message: 'Could not find VIP entry to remove.',
+              tone: 'error',
+            });
+            void queryClient.invalidateQueries({ queryKey: MAIL_QUERY_KEYS.vips });
+            return;
+          }
+          const res = await apiClient.DELETE('/api/v1/mail/vips/{id}', {
             params: { path: { id: vipId } },
           });
+          if (!res.response?.ok) {
+            showToast({ message: 'Could not update Mail VIP.', tone: 'error' });
+            return;
+          }
           showToast({ message: 'Removed from Mail VIP.' });
-        } else if (!currentlyVip) {
-          await apiClient.POST('/api/v1/mail/vips', {
+        } else {
+          const res = await apiClient.POST('/api/v1/mail/vips', {
             body: { email_address: senderEmail },
           });
+          if (!res.response?.ok) {
+            showToast({ message: 'Could not update Mail VIP.', tone: 'error' });
+            return;
+          }
           showToast({ message: 'Marked as Mail VIP.' });
         }
         void queryClient.invalidateQueries({ queryKey: MAIL_QUERY_KEYS.vips });
@@ -1384,27 +1407,94 @@ function EmailScreenInner({
   const handleSinglePrint = useCallback(
     async (item: EmailListItem) => {
       setSelectedIds(new Set());
+      const startedAt = Date.now();
+      let bodyHtml: string | null = null;
       let bodyText: string | null = item.snippet || '';
       const messageId = item.latestMessageId || item.id;
-      if (!isOffline && apiClient && messageId) {
-        try {
-          const res = await apiClient.GET('/api/v1/mail/messages/{id}', {
-            params: { path: { id: messageId } },
-          });
-          if (res.response.ok && res.data?.text_body) {
-            bodyText = res.data.text_body;
+      const workspaceId =
+        authState?.status === 'signed_in' && authState.userId ? authState.userId : 'default';
+
+      if (messageId) {
+        let prepared: PreparedMailHtml | null = null;
+        if (cacheStore) {
+          try {
+            const offlineHtmlCache = createMailHtmlOfflineCache(cacheStore);
+            prepared = await offlineHtmlCache.read(workspaceId, messageId);
+          } catch {
+            prepared = null;
           }
-        } catch {
-          // Fall back to snippet when message detail is unreachable.
+        }
+        if (!prepared && !isOffline && instanceUrl && getAccessToken) {
+          try {
+            const token = await getAccessToken();
+            if (token) {
+              prepared = await fetchAndPrepareMailHtml({
+                instanceUrl,
+                messageId,
+                accessToken: token,
+                loadRemote: false,
+              });
+            }
+          } catch {
+            prepared = null;
+          }
+        }
+        if (!prepared && !isOffline && apiClient) {
+          try {
+            const htmlRes = await apiClient.GET('/api/v1/mail/messages/{id}/html', {
+              params: { path: { id: messageId } },
+            });
+            if (htmlRes.response?.ok && htmlRes.data) {
+              const rawDoc = htmlRes.data as unknown as MailMessageHtmlResource;
+              prepared = prepareMailHtmlDocument(
+                {
+                  ...rawDoc,
+                  inline_images: rawDoc.inline_images ?? [],
+                },
+                { instanceUrl: instanceUrl || 'https://outpost.local' },
+              );
+            }
+          } catch {
+            prepared = null;
+          }
+        }
+        if (prepared?.html) {
+          bodyHtml = prepared.html;
+        } else if (!isOffline && apiClient) {
+          try {
+            const res = await apiClient.GET('/api/v1/mail/messages/{id}', {
+              params: { path: { id: messageId } },
+            });
+            if (res.response?.ok && res.data?.text_body) {
+              bodyText = res.data.text_body;
+            }
+          } catch {
+            // Fall back to snippet when message detail is unreachable.
+          }
         }
       }
+
       const html = buildPrintableHtml({
         subject: item.subject,
         from: item.from ?? null,
         receivedAt: item.receivedAt,
-        bodyHtml: null,
+        bodyHtml,
         bodyText,
       });
+
+      // On native iOS, presenting UIPrintInteractionController while the bulk overflow
+      // modal is mid-dismissal can be dropped by UIKit; defer briefly until modal teardown.
+      const isNativeIos =
+        Platform.OS === 'ios' && typeof process?.env?.JEST_WORKER_ID === 'undefined';
+      if (isNativeIos) {
+        const remaining = 340 - (Date.now() - startedAt);
+        if (remaining > 0) {
+          await new Promise<void>((resolve) => {
+            setTimeout(resolve, remaining);
+          });
+        }
+      }
+
       try {
         if (onPrint) {
           await onPrint(html);
@@ -1415,7 +1505,16 @@ function EmailScreenInner({
         showToast({ message: 'Could not start printing.', tone: 'error' });
       }
     },
-    [apiClient, isOffline, onPrint, setSelectedIds],
+    [
+      apiClient,
+      authState,
+      cacheStore,
+      getAccessToken,
+      instanceUrl,
+      isOffline,
+      onPrint,
+      setSelectedIds,
+    ],
   );
 
   const handleApplyViewOverride = useCallback(

@@ -573,6 +573,7 @@ export function EmailListPane({
           fetchImpl={fetchImpl}
           showAccountColorBar={showAccountColorBar}
           accountColor={accountColorMap.get(item.accountId)}
+          selection={selection}
           folderRole={folderRole}
           swipeLeftConfig={swipeLeftConfig}
           swipeRightConfig={swipeRightConfig}
@@ -610,6 +611,7 @@ export function EmailListPane({
       rowResetVersions,
       selectedIds,
       selectedItemId,
+      selection,
       senderPhotos,
       showAccountColorBar,
       showAvatars,
@@ -858,6 +860,7 @@ export function EmailListPane({
   // guarantees newly added/updated Contact photos backfill immediately across already-mounted rows.
   const listExtraData = useMemo(
     () => ({
+      selection,
       senderPhotos,
       resolvedOwnAddresses,
       instanceUrl,
@@ -885,6 +888,7 @@ export function EmailListPane({
       rowResetVersions,
       selectedIds,
       selectedItemId,
+      selection,
       senderPhotos,
       showAccountColorBar,
       showAvatars,
@@ -1440,6 +1444,7 @@ export function EmailListPane({
           currentMailViewSupportsOverrides={
             currentMailView ? canOverrideMailView(currentMailView) : false
           }
+          conversationMode={(selectedItems[0] ?? items[0])?.mode === 'grouped'}
           singleSubject={singleSelectedItem?.subject}
           singleHasSender={Boolean(singleSenderEmail)}
           singleSenderIsVip={singleSenderIsVip}

@@ -997,15 +997,31 @@ export function EmailThreadView({
       return;
     }
     try {
-      if (primarySenderIsVip && primarySenderVipId) {
-        await apiClient.DELETE('/api/v1/mail/vips/{id}', {
+      if (primarySenderIsVip) {
+        if (!primarySenderVipId) {
+          showToast({
+            message: 'Could not find VIP entry to remove.',
+            tone: 'error',
+          });
+          void queryClient.invalidateQueries({ queryKey: MAIL_QUERY_KEYS.vips });
+          return;
+        }
+        const res = await apiClient.DELETE('/api/v1/mail/vips/{id}', {
           params: { path: { id: primarySenderVipId } },
         });
+        if (!res.response?.ok) {
+          showToast({ message: 'Could not update Mail VIP.', tone: 'error' });
+          return;
+        }
         showToast({ message: 'Removed from Mail VIP.' });
-      } else if (!primarySenderIsVip) {
-        await apiClient.POST('/api/v1/mail/vips', {
+      } else {
+        const res = await apiClient.POST('/api/v1/mail/vips', {
           body: { email_address: normalizeSenderEmail(primarySenderEmail) },
         });
+        if (!res.response?.ok) {
+          showToast({ message: 'Could not update Mail VIP.', tone: 'error' });
+          return;
+        }
         showToast({ message: 'Marked as Mail VIP.' });
       }
       void queryClient.invalidateQueries({ queryKey: MAIL_QUERY_KEYS.vips });

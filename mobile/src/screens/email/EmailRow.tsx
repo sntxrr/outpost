@@ -35,11 +35,13 @@ import { useTheme } from '@/theme';
 import type { MailSwipeAction } from '../settings/mail-settings-service';
 import type { MailRowDensity } from './mail-preferences';
 import {
+  doesTriageActionRemoveFromSelection,
   formatEmailTimestamp,
   resolveConfiguredSwipeAction,
   resolveSecondarySwipeActions,
   type EmailListItem,
   type MailAddress,
+  type MailSelection,
   type MailTriageActionKind,
   type ResolvedRowAvatar,
   type ResolvedSwipeAction,
@@ -61,6 +63,7 @@ export interface EmailRowProps {
   readonly fetchImpl?: typeof fetch;
   readonly showAccountColorBar: boolean;
   readonly accountColor?: string;
+  readonly selection?: MailSelection;
   readonly folderRole?: string;
   readonly swipeLeftConfig: MailSwipeAction;
   readonly swipeRightConfig: MailSwipeAction;
@@ -80,20 +83,17 @@ export interface EmailRowProps {
   readonly now?: Date;
 }
 
-const IMMEDIATE_REMOVING_SWIPE_ACTIONS = new Set<MailTriageActionKind>([
-  'archive',
-  'trash',
-  'delete',
-  'spam',
-  'not_spam',
-  'move_to_inbox',
-]);
-
-function swipeKindForAction(action: ResolvedSwipeAction): 'removing' | 'in-place' {
+function swipeKindForAction(
+  action: ResolvedSwipeAction,
+  selection?: MailSelection,
+  folderRole?: string,
+): 'removing' | 'in-place' {
   if (action.requiresPicker) {
     return 'in-place';
   }
-  return IMMEDIATE_REMOVING_SWIPE_ACTIONS.has(action.actionKind) ? 'removing' : 'in-place';
+  return doesTriageActionRemoveFromSelection(action.actionKind, selection, folderRole)
+    ? 'removing'
+    : 'in-place';
 }
 
 function renderSwipeActionIcon(actionKind: MailTriageActionKind, color: string) {
@@ -161,6 +161,7 @@ export const EmailRow = memo(function EmailRow({
   fetchImpl,
   showAccountColorBar,
   accountColor,
+  selection,
   folderRole,
   swipeLeftConfig,
   swipeRightConfig,
@@ -237,7 +238,7 @@ export const EmailRow = memo(function EmailRow({
           label: action.label,
           shortLabel: action.shortLabel,
           tone: action.tone,
-          kind: disabled ? 'in-place' : swipeKindForAction(action),
+          kind: disabled ? 'in-place' : swipeKindForAction(action, selection, folderRole),
           disabled,
           accessibilityLabel: disabled
             ? `${action.label} (online only)`
@@ -248,7 +249,7 @@ export const EmailRow = memo(function EmailRow({
           onPress: () => onExecuteSwipeAction(item, action),
         };
       }),
-    [isOffline, item, leftActions, onExecuteSwipeAction],
+    [folderRole, isOffline, item, leftActions, onExecuteSwipeAction, selection],
   );
 
   const swipeRightActions = useMemo<readonly SwipeableRowAction[]>(
@@ -260,7 +261,7 @@ export const EmailRow = memo(function EmailRow({
           label: action.label,
           shortLabel: action.shortLabel,
           tone: action.tone,
-          kind: disabled ? 'in-place' : swipeKindForAction(action),
+          kind: disabled ? 'in-place' : swipeKindForAction(action, selection, folderRole),
           disabled,
           accessibilityLabel: disabled
             ? `${action.label} (online only)`
@@ -271,7 +272,7 @@ export const EmailRow = memo(function EmailRow({
           onPress: () => onExecuteSwipeAction(item, action),
         };
       }),
-    [isOffline, item, onExecuteSwipeAction, rightActions],
+    [folderRole, isOffline, item, onExecuteSwipeAction, rightActions, selection],
   );
 
   const renderAvatarOrCheckbox = () => {

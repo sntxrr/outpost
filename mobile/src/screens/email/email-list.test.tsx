@@ -69,6 +69,7 @@ import {
   senderPhotoMessageKey,
   shouldStartRowSwipe,
   type EmailListItem,
+  type ResolvedSwipeAction,
   type SenderPhotoRecord,
 } from './mail-queries';
 
@@ -1031,6 +1032,7 @@ describe('EmailBulkBar (bottom-docked shared BulkActionBar with Select all & sin
               allFlagged={false}
               isOffline={false}
               canEditViews
+              conversationMode
               singleSubject="Quarterly review"
               singleHasSender
               singleSenderIsVip={singleSenderIsVip}
@@ -1055,6 +1057,9 @@ describe('EmailBulkBar (bottom-docked shared BulkActionBar with Select all & sin
     const view = await render(renderBar(1, false));
 
     expect(screen.getByTestId('email-bulk-bar')).toBeTruthy();
+    expect(screen.getByTestId('email-bulk-bar').props.accessibilityLabel).toBe(
+      '1 conversation selected',
+    );
     expect(screen.getByTestId('email-bulk-bar-count').props.children).toBe('1 selected');
     expect(screen.getByTestId('email-bulk-bar-select-all')).toBeTruthy();
 
@@ -2942,6 +2947,20 @@ describe('Mail #1221: Bottom BulkActionBar single parity, removing-swipe collaps
             items: [{ id: 'cal_1', name: 'Work', color: '#2563EB', read_only: false, is_primary: true }],
           });
         }
+        if (path === '/api/v1/mail/messages/{id}/html') {
+          return ok({
+            id: 'msg_parity_1',
+            html: '<p><strong>Formatted Q4</strong> milestones</p>',
+            content_security_policy: "default-src 'none'",
+            remote_content_blocked: true,
+            blocked_remote_count: 0,
+            inline_images: [],
+            remote_images_loaded: false,
+            remote_image_count: 0,
+            sender_address: 'maya@example.com',
+            sender_always_loads: false,
+          });
+        }
         if (path === '/api/v1/mail/messages/{id}') {
           return ok({
             id: 'msg_parity_1',
@@ -3034,13 +3053,16 @@ describe('Mail #1221: Bottom BulkActionBar single parity, removing-swipe collaps
         });
       });
 
-      // Re-select and trigger Print -> calls onPrint with HTML containing subject
+      // Re-select and trigger Print -> uses prepared HTML body and passes to onPrint
       await fireEvent.press(screen.getByTestId('email-avatar-thr_parity_1'));
       await fireEvent.press(screen.getByTestId('email-bulk-bar-overflow-trigger'));
       await fireEvent.press(screen.getByTestId('email-bulk-overflow-print'));
       await waitFor(() => {
         expect(onPrint).toHaveBeenCalledWith(expect.stringContaining('Roadmap Q4'));
       });
+      expect(onPrint).toHaveBeenCalledWith(
+        expect.stringContaining('<strong>Formatted Q4</strong> milestones'),
+      );
 
       // Re-select and trigger Add to Calendar -> opens unified CalendarCreateEventSheet
       await fireEvent.press(screen.getByTestId('email-avatar-thr_parity_1'));
@@ -3316,7 +3338,7 @@ describe('Mail #1221: Bottom BulkActionBar single parity, removing-swipe collaps
     }
   });
 
-  it('wires kind="removing" collapse on EmailRow removing swipes and restores cleanly on failure or resetKey bump', async () => {
+  it('collapses removing swipes in Inbox to height 0 on success, restores on false return or resetKey bump, and keeps Archive in-place in All Mail', async () => {
     const item = normalizeConversationSummary(
       makeConversation({
         id: 'thr_collapse_1',
@@ -3324,8 +3346,13 @@ describe('Mail #1221: Bottom BulkActionBar single parity, removing-swipe collaps
         subject: 'Collapsible thread',
       }),
     );
-    const onExecuteSwipeAction = jest.fn(async () => false);
-    const renderRow = (resetKey: string) => (
+
+    // 1. Inbox Archive -> removing swipe collapses height to 0 on success, and resetKey bump restores it
+    const onSuccessArchive = jest.fn(async () => true);
+    const renderInboxRow = (
+      resetKey: string,
+      handler: (i: EmailListItem, a: ResolvedSwipeAction) => Promise<boolean>,
+    ) => (
       <ThemeProvider initialMode="light">
         <EmailRow
           item={item}
@@ -3337,8 +3364,9 @@ describe('Mail #1221: Bottom BulkActionBar single parity, removing-swipe collaps
           showAvatar
           avatar={{ kind: 'initials', initials: 'ML', backgroundColor: '#2563EB', textColor: '#FFF' }}
           showAccountColorBar={false}
+          selection={{ kind: 'unified', id: 'all_inboxes' }}
           folderRole="inbox"
-          swipeLeftConfig="trash"
+          swipeLeftConfig="archive"
           swipeRightConfig="toggle_read"
           openSwipeSide="left"
           resetKey={resetKey}
@@ -3346,29 +3374,193 @@ describe('Mail #1221: Bottom BulkActionBar single parity, removing-swipe collaps
           onPress={jest.fn()}
           onLongPress={jest.fn()}
           onToggleCheck={jest.fn()}
-          onExecuteSwipeAction={onExecuteSwipeAction}
+          onExecuteSwipeAction={handler}
         />
       </ThemeProvider>
     );
 
-    const view = await render(renderRow('thr_collapse_1:0'));
+    const view = await render(renderInboxRow('thr_collapse_1:0', onSuccessArchive));
     try {
-      // Trigger removing Trash swipe -> callback runs and returning `false` restores row without leaving it collapsed
-      await fireEvent.press(screen.getByTestId('email-swipe-action-thr_collapse_1-trash'));
+      await fireEvent(screen.getByTestId('email-swipe-container-thr_collapse_1'), 'layout', {
+        nativeEvent: { layout: { width: 390, height: 72 } },
+      });
+
+      // Trigger removing Archive swipe in Inbox -> collapses row height to 0
+      await fireEvent.press(screen.getByTestId('email-swipe-action-thr_collapse_1-archive'));
       await waitFor(() => {
-        expect(onExecuteSwipeAction).toHaveBeenCalledWith(
+        expect(onSuccessArchive).toHaveBeenCalledWith(
           item,
-          expect.objectContaining({ actionKind: 'trash' }),
+          expect.objectContaining({ actionKind: 'archive' }),
         );
       });
-      // Row remains visible & uncollapsed after returning `false`
-      expect(screen.getByTestId('email-row-thr_collapse_1')).toBeTruthy();
+      expect(
+        StyleSheet.flatten(screen.getByTestId('email-swipe-container-thr_collapse_1').props.style)
+          .height,
+      ).toBe(0);
 
-      // Re-rendering with a bumped resetKey succeeds cleanly
-      await view.rerender(renderRow('thr_collapse_1:1'));
-      expect(screen.getByTestId('email-row-thr_collapse_1')).toBeTruthy();
+      // Bumping resetKey (e.g. after Undo) uncollapses the row back to resting height
+      const onFailArchive = jest.fn(async () => false);
+      await view.rerender(renderInboxRow('thr_collapse_1:1', onFailArchive));
+      expect(
+        StyleSheet.flatten(screen.getByTestId('email-swipe-container-thr_collapse_1').props.style)
+          .height,
+      ).toBeUndefined();
+
+      // Returning `false` on failure restores the row instead of leaving height at 0
+      await fireEvent.press(screen.getByTestId('email-swipe-action-thr_collapse_1-archive'));
+      await waitFor(() => {
+        expect(onFailArchive).toHaveBeenCalledTimes(1);
+      });
+      await waitFor(() => {
+        expect(
+          StyleSheet.flatten(screen.getByTestId('email-swipe-container-thr_collapse_1').props.style)
+            .height,
+        ).toBeUndefined();
+      });
+
+      // 2. All Mail Archive -> stays in-place (never collapses row height to 0)
+      const onAllMailArchive = jest.fn(async () => true);
+      await view.rerender(
+        <ThemeProvider initialMode="light">
+          <EmailRow
+            item={item}
+            selected={false}
+            checked={false}
+            selectionMode={false}
+            isLast={false}
+            rowDensity="comfortable"
+            showAvatar
+            avatar={{ kind: 'initials', initials: 'ML', backgroundColor: '#2563EB', textColor: '#FFF' }}
+            showAccountColorBar={false}
+            selection={{ kind: 'unified', id: 'all_mail' }}
+            swipeLeftConfig="archive"
+            swipeRightConfig="toggle_read"
+            openSwipeSide="left"
+            resetKey="thr_collapse_1:2"
+            onOpenSwipeChange={jest.fn()}
+            onPress={jest.fn()}
+            onLongPress={jest.fn()}
+            onToggleCheck={jest.fn()}
+            onExecuteSwipeAction={onAllMailArchive}
+          />
+        </ThemeProvider>,
+      );
+      await fireEvent(screen.getByTestId('email-swipe-container-thr_collapse_1'), 'layout', {
+        nativeEvent: { layout: { width: 390, height: 72 } },
+      });
+      await fireEvent.press(screen.getByTestId('email-swipe-action-thr_collapse_1-archive'));
+      await waitFor(() => {
+        expect(onAllMailArchive).toHaveBeenCalledTimes(1);
+      });
+      expect(
+        StyleSheet.flatten(screen.getByTestId('email-swipe-container-thr_collapse_1').props.style)
+          .height,
+      ).toBeUndefined();
     } finally {
       await view.unmount();
+    }
+  });
+
+  it('surfaces an error toast instead of false success when Mail VIP toggle returns non-OK', async () => {
+    jest.spyOn(Dimensions, 'get').mockReturnValue({ width: 390, height: 844, scale: 3, fontScale: 1 });
+    const ok = <T,>(data: T) =>
+      Promise.resolve({
+        data,
+        error: undefined,
+        response: new Response(JSON.stringify(data), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      });
+    const conv = makeConversation({
+      id: 'thr_vip_err',
+      latest_message_id: 'msg_vip_err',
+      account_id: 'mac_1',
+      subject: 'VIP Failure Test',
+      from: { name: 'Maya Lin', address: 'maya@example.com' },
+      sort_at: '2026-12-19T16:00:00Z',
+    });
+    const apiClient = {
+      GET: jest.fn((path: string) => {
+        if (path === '/api/v1/me/preferences') return ok({ mail_conversation_grouping: true });
+        if (path === '/api/v1/mail/accounts') {
+          return ok({
+            items: [
+              {
+                id: 'mac_1',
+                name: 'Work',
+                email: 'andrew@outpost.example',
+                state: 'ready',
+                include_in_all_inboxes: true,
+              },
+            ],
+          });
+        }
+        if (path === '/api/v1/mail/folders') {
+          return ok({
+            items: [
+              {
+                id: 'mfl_inbox',
+                account_id: 'mac_1',
+                display_name: 'INBOX',
+                imap_name: 'INBOX',
+                role: 'inbox',
+                selectable: true,
+                total_count: 1,
+                unread_count: 1,
+              },
+            ],
+          });
+        }
+        if (path === '/api/v1/mail/conversations') {
+          return ok({ items: [conv], has_more: false, next_cursor: null, total_count: 1 });
+        }
+        return ok({ items: [], resolved_emails: [], due_count: 0, waiting_count: 0, conversation_count: 0, message_count: 0, total_count: 0 });
+      }),
+      POST: jest.fn((path: string) => {
+        if (path === '/api/v1/mail/sender-photos') return ok({ items: [] });
+        return Promise.resolve({
+          data: undefined,
+          error: { title: 'Server error' },
+          response: new Response(JSON.stringify({ title: 'Server error' }), { status: 500 }),
+        });
+      }),
+    } as unknown as OutpostApiClient;
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
+    const view = await render(
+      <QueryClientProvider client={qc}>
+        <SafeAreaProvider
+          initialMetrics={{
+            frame: { x: 0, y: 0, width: 390, height: 844 },
+            insets: { top: 0, right: 0, bottom: 0, left: 0 },
+          }}
+        >
+          <ThemeProvider initialMode="light">
+            <EmailScreen apiClient={apiClient} queryClient={qc} />
+            <ToastHost reduceMotion />
+          </ThemeProvider>
+        </SafeAreaProvider>
+      </QueryClientProvider>,
+    );
+
+    try {
+      await waitFor(() => {
+        expect(screen.getByTestId('email-avatar-thr_vip_err')).toBeTruthy();
+      });
+      await fireEvent.press(screen.getByTestId('email-avatar-thr_vip_err'));
+      await fireEvent.press(screen.getByTestId('email-bulk-bar-overflow-trigger'));
+      await fireEvent.press(screen.getByTestId('email-bulk-overflow-vip'));
+
+      await waitFor(() => {
+        expect(screen.getByTestId('toast-message').props.children).toBe(
+          'Could not update Mail VIP.',
+        );
+      });
+      expect(screen.queryByText('Marked as Mail VIP.')).toBeNull();
+    } finally {
+      await view.unmount();
+      qc.clear();
     }
   });
 });

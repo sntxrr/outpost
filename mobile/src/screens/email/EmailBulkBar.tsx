@@ -41,6 +41,8 @@ export interface EmailBulkBarProps {
   readonly canEditViews: boolean;
   readonly currentMailViewName?: string;
   readonly currentMailViewSupportsOverrides?: boolean;
+  /** True when the list is grouped by conversation (uses `"conversation"`/`"conversations"` label). */
+  readonly conversationMode?: boolean;
   /** Subject of the selected message/conversation when `selectedCount === 1`. */
   readonly singleSubject?: string;
   /** True when the single selected item has a sender address eligible for Mail VIP. */
@@ -117,6 +119,7 @@ export function EmailBulkBar({
   canEditViews,
   currentMailViewName,
   currentMailViewSupportsOverrides = false,
+  conversationMode = false,
   singleSubject,
   singleHasSender = false,
   singleSenderIsVip = false,
@@ -427,8 +430,16 @@ export function EmailBulkBar({
       actions={actions}
       onClear={onClearSelection}
       onSelectAll={onSelectAll}
-      itemLabel={{ singular: 'message', plural: 'messages' }}
-      selectAllAccessibilityLabel="Select all visible messages"
+      itemLabel={
+        conversationMode
+          ? { singular: 'conversation', plural: 'conversations' }
+          : { singular: 'message', plural: 'messages' }
+      }
+      selectAllAccessibilityLabel={
+        conversationMode
+          ? 'Select all visible conversations'
+          : 'Select all visible messages'
+      }
       overflowTitle={overflowTitle}
       overflowAccessibilityLabel="More actions"
     />
