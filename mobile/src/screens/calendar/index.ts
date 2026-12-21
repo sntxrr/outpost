@@ -211,6 +211,27 @@ export {
 } from './calendar-projection';
 
 export {
+  attendeeKey,
+  canDeleteEventImmediately,
+  collectOwnCalendarEmails,
+  eventHasExternalGuests,
+  extractEmailGuestsRecipients,
+  extractExternalAttendeeEmails,
+  filterExternalAttendees,
+  isReceivedInvitation,
+  isSoloCalendarEvent,
+  mergeAttendeesForPatch,
+  resolveReadOnlyGuestList,
+  selfAttendeeKey,
+  selfEmailSet,
+  splitEditableAttendees,
+  type AttendeeStatusEntry,
+  type EmailGuestRecipient,
+  type EventGuestSummary,
+  type ReadOnlyGuestList,
+} from './calendar-event-guests';
+
+export {
   CALENDAR_QUERY_KEYS,
   CALENDAR_VIEW_PREFERENCES_FILENAME,
   DEFAULT_CALENDAR_VIEW_PREFERENCES,
@@ -223,8 +244,10 @@ export {
   createLocalCalendar,
   deleteCalendarEvent,
   deleteCalendarTrashItem,
+  duplicateCalendarEvent,
   editCalendarEvent,
   emptyCalendarTrash,
+  exportCalendarEventIcs,
   fetchBirthdayOccurrencesRange,
   fetchCalendarAttendeePhotos,
   fetchCalendarEventDetail,
