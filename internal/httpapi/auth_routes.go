@@ -18,6 +18,7 @@ import (
 	"github.com/tumbleweedlabs/outpost/internal/embeddings"
 	"github.com/tumbleweedlabs/outpost/internal/httpx"
 	"github.com/tumbleweedlabs/outpost/internal/logging"
+	"github.com/tumbleweedlabs/outpost/internal/mobilepush"
 	"github.com/tumbleweedlabs/outpost/internal/pagination"
 	"github.com/tumbleweedlabs/outpost/internal/settings"
 )
@@ -1054,6 +1055,10 @@ func mapSettingsError(ctx context.Context, logger *slog.Logger, err error) error
 		p = NewProblem(http.StatusNotFound, "not_found", err.Error())
 	case errors.Is(err, settings.ErrAIEmbeddingsNotConfigured):
 		p = NewProblem(http.StatusUnprocessableEntity, "ai_embeddings_not_configured", err.Error())
+	case errors.Is(err, settings.ErrMobilePushEnrollmentRequired), errors.Is(err, mobilepush.ErrEnrollmentRequired):
+		p = NewProblem(http.StatusUnprocessableEntity, "enrollment_required", err.Error())
+	case errors.Is(err, settings.ErrMobilePushRevoked), errors.Is(err, mobilepush.ErrInstanceRevoked):
+		p = NewProblem(http.StatusConflict, "instance_revoked", err.Error())
 	case errors.Is(err, settings.ErrServiceUnavailable):
 		p = NewProblem(http.StatusServiceUnavailable, "service_unavailable", err.Error())
 	case errors.Is(err, settings.ErrValidation):

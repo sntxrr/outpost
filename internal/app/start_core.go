@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/tumbleweedlabs/outpost/internal/adminstream"
@@ -14,6 +15,7 @@ import (
 	"github.com/tumbleweedlabs/outpost/internal/drive"
 	"github.com/tumbleweedlabs/outpost/internal/logging"
 	"github.com/tumbleweedlabs/outpost/internal/mailer"
+	"github.com/tumbleweedlabs/outpost/internal/mobilepush"
 	"github.com/tumbleweedlabs/outpost/internal/provideroauth"
 	"github.com/tumbleweedlabs/outpost/internal/settings"
 	"github.com/tumbleweedlabs/outpost/internal/sse"
@@ -64,7 +66,27 @@ func (i *Instance) startCoreServices(
 		OnMCPPolicyChanged:        func() { i.MCP().NotifyAllToolsChanged() },
 		OnMCPDisabled:             func() { i.MCP().DisconnectAll() },
 		OnMCPAccessTokensDisabled: func() { i.MCP().DisconnectAccessTokens() },
-		Mailer:                    mailerSvc,
+		ValidateMobilePushEnable: func(vctx context.Context, q *sqlcgen.Queries) error {
+			svc := i.MobilePush()
+			if svc == nil {
+				return settings.ErrMobilePushEnrollmentRequired
+			}
+			err := svc.CheckCanEnableTx(vctx, q)
+			switch {
+			case errors.Is(err, mobilepush.ErrInstanceRevoked):
+				return settings.ErrMobilePushRevoked
+			case errors.Is(err, mobilepush.ErrEnrollmentRequired):
+				return settings.ErrMobilePushEnrollmentRequired
+			default:
+				return err
+			}
+		},
+		OnMobilePushEnabledChanged: func(cbCtx context.Context) {
+			if svc := i.MobilePush(); svc != nil {
+				svc.PublishStatusUpdate(cbCtx)
+			}
+		},
+		Mailer: mailerSvc,
 	})
 	if err != nil {
 		return nil, nil, nil, nil, fmt.Errorf("app: init settings service: %w", err)

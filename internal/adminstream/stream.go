@@ -45,6 +45,9 @@ const (
 	// EventAIStatus carries a privacy-safe Admin AI runtime status update
 	// (helper state, embeddings backfill progress, or model download progress).
 	EventAIStatus = "ai.status"
+	// EventMobilePushUpdated carries a privacy-safe Admin mobile push status
+	// snapshot when enrollment, operator notices, or revocation state changes.
+	EventMobilePushUpdated = "mobile_push.updated"
 	// EventAuthExpired is sent before closing a stream whose credential expired.
 	EventAuthExpired = "auth.expired"
 

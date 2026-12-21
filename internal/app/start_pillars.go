@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 
+	"github.com/tumbleweedlabs/outpost/internal/adminstream"
 	"github.com/tumbleweedlabs/outpost/internal/auth"
 	"github.com/tumbleweedlabs/outpost/internal/calendar"
 	"github.com/tumbleweedlabs/outpost/internal/contacts"
@@ -15,6 +16,7 @@ import (
 	"github.com/tumbleweedlabs/outpost/internal/jobs"
 	"github.com/tumbleweedlabs/outpost/internal/logging"
 	"github.com/tumbleweedlabs/outpost/internal/mail"
+	"github.com/tumbleweedlabs/outpost/internal/mobilepush"
 	"github.com/tumbleweedlabs/outpost/internal/provideroauth"
 	"github.com/tumbleweedlabs/outpost/internal/pushcoord"
 	"github.com/tumbleweedlabs/outpost/internal/settings"
@@ -54,6 +56,38 @@ func (i *Instance) startWebPush(
 		return nil, fmt.Errorf("app: ensure web push VAPID key: %w", err)
 	}
 	return webpushSvc, nil
+}
+
+// startMobilePush initializes the Mobile Push service and registers its weekly
+// Push Relay heartbeat periodic job on PoolMaintenance.
+func (i *Instance) startMobilePush(
+	store *db.Store,
+	cryptoSvc *crypto.Service,
+	jobsMgr *jobs.Manager,
+	settingsSvc *settings.Service,
+	adminStream *adminstream.Hub,
+) (*mobilepush.Service, error) {
+	mobilepushSvc, err := mobilepush.NewService(mobilepush.Options{
+		Store:             store,
+		Crypto:            cryptoSvc,
+		Jobs:              jobsMgr,
+		Config:            i.Config,
+		ApplyConfig:       i.applyConfig,
+		SettingsLock:      settingsSvc,
+		AuthorizeMutation: i.authorizeMutation,
+		AdminStream:       adminStream,
+		Clock:             i.clock,
+		Logger:            logging.WithSubsystem(i.logger, "mobilepush"),
+		ProviderNetwork:   i.opts.ProviderNetwork,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("app: init mobile push service: %w", err)
+	}
+	if err := mobilepushSvc.RegisterJobs(jobsMgr); err != nil {
+		mobilepushSvc.Close()
+		return nil, fmt.Errorf("app: register mobile push jobs: %w", err)
+	}
+	return mobilepushSvc, nil
 }
 
 // startPushCoord initializes the unified push coordinator across pluggable

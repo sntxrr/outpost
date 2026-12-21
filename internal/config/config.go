@@ -147,7 +147,7 @@ func isEmptyValue(v any) bool {
 
 // Schema returns the canonical ordered list of all Outpost configuration fields.
 func Schema() []FieldSpec {
-	return append(append(append(append(append(append(append([]FieldSpec{
+	return append(append(append(append(append(append(append(append([]FieldSpec{
 		{
 			Key:             "server.listen_addr",
 			EnvVar:          "OUTPOST_LISTEN_ADDR",
@@ -541,7 +541,7 @@ func Schema() []FieldSpec {
 			RestartRequired: true,
 			Description:     "Optional headless first-run Admin display name.",
 		},
-	}, oidcFields()...), s3Fields()...), smtpFields()...), backupFields()...), metricsFields()...), aiFields()...), mcpFields()...)
+	}, oidcFields()...), s3Fields()...), smtpFields()...), backupFields()...), metricsFields()...), aiFields()...), mcpFields()...), mobilePushFields()...)
 }
 
 // Input supplies explicit configuration sources so resolution never reads
@@ -597,6 +597,7 @@ type Config struct {
 	Metrics                    MetricsSettings
 	AI                         AISettings
 	MCP                        MCPSettings
+	MobilePush                 MobilePushSettings
 	AuthRegistrationMode       string
 	AuthSessionIdleDays        int
 	AuthSessionMaxDays         int
@@ -1070,7 +1071,7 @@ func assignField(cfg *Config, key string, val any) {
 	case "bootstrap.admin_display_name":
 		cfg.BootstrapAdminDisplayName = strings.TrimSpace(val.(string))
 	default:
-		if !cfg.StorageS3.assign(key, val) && !cfg.SMTP.assign(key, val) && !cfg.Backup.assign(key, val) && !cfg.Metrics.assign(key, val) && !cfg.AI.assign(key, val) && !cfg.MCP.assign(key, val) {
+		if !cfg.StorageS3.assign(key, val) && !cfg.SMTP.assign(key, val) && !cfg.Backup.assign(key, val) && !cfg.Metrics.assign(key, val) && !cfg.AI.assign(key, val) && !cfg.MCP.assign(key, val) && !cfg.MobilePush.assign(key, val) {
 			cfg.OIDC.assign(key, val)
 		}
 	}
@@ -1224,6 +1225,9 @@ func (c *Config) validate() error {
 		return err
 	}
 	if err := c.MCP.validate(); err != nil {
+		return err
+	}
+	if err := c.MobilePush.validate(); err != nil {
 		return err
 	}
 	return c.OIDC.validate()
@@ -1399,6 +1403,9 @@ func (c *Config) EffectiveSettings() []ResolvedSetting {
 		AIEmbeddingsModelFileKey:       c.AI.Embeddings.ModelFile,
 		AIEmbeddingsModelKey:           c.AI.Embeddings.Model,
 		MCPMaxTierKey:                  c.MCP.MaxTier,
+		MobilePushContactEmailKey:      c.MobilePush.ContactEmail,
+		MobilePushRelayURLKey:          c.MobilePush.RelayURL,
+		MobilePushRelayCAFileKey:       c.MobilePush.RelayCAFile,
 	}
 	out := c.AllSettings()
 	for i, s := range out {
