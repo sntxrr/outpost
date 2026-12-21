@@ -70,6 +70,7 @@ func TestMobileProtocolMetaAndCapabilitiesDiscovery(t *testing.T) {
 		"mobile_pairing",
 		"mobile_refresh_retry_72h",
 		"notes_batch_content",
+		"notes_recent_view",
 		"task_waiting_on_email",
 		"unified_contacts",
 		"unified_devices",

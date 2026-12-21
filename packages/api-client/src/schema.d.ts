@@ -44360,6 +44360,8 @@ export interface operations {
     listNotes: {
         parameters: {
             query?: {
+                /** @description Optional note view. Recent lists live, non-trashed notes sorted strictly by modified_at descending without pin boosting. */
+                view?: "all" | "recent";
                 /** @description Repeatable tag filter with OR semantics; matches notes carrying any specified inline or YAML tag or a nested descendant. Case-insensitive. */
                 tag?: string[] | null;
                 /** @description Optional Workspace Notes folder or descendant ID. */
@@ -44370,7 +44372,7 @@ export interface operations {
                 preview?: boolean;
                 /** @description List only notes directly in the selected folder. */
                 direct?: boolean;
-                /** @description Pins always come first. Created sorts by the time Outpost first indexed the file. */
+                /** @description Sort order for the default view (pins come first). Created sorts by the time Outpost first indexed the file. */
                 sort?: "modified" | "name" | "created";
                 /** @description Opaque pagination cursor. */
                 cursor?: string;
