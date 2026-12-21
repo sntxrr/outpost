@@ -340,9 +340,14 @@ export function MarkdownFilePreview({
       ...(itemActions.onTrash
         ? {
             onTrash: async (target: DriveItem) => {
+              // Persist pending edits before trashing so Undo restores the latest content,
+              // and mark discarded BEFORE calling onTrash so unmount never fires a stale
+              // PUT against a trashed file.
+              await saveNow().catch(() => undefined);
+              discardedRef.current = true;
               const result = await itemActions.onTrash?.(target);
-              if (result !== false) {
-                discardedRef.current = true;
+              if (result === false) {
+                discardedRef.current = false;
               }
               return result;
             },

@@ -663,6 +663,41 @@ describe('Drive native previews', () => {
         framed: false,
       });
     });
+
+    it('saves pending edits before Move to Trash and does not fire a stale PUT on unmount', async () => {
+      const callOrder: string[] = [];
+      const onTrash = jest.fn(async () => {
+        callOrder.push('trash');
+        screen.unmount();
+        return true;
+      });
+      const { api } = await renderPreview({
+        item: md,
+        itemActions: { onTrash },
+        route: (method, path) => {
+          if (method === 'GET' && path === '/api/v1/notes/itm_md') return json(noteDoc('base', '"v1"'));
+          if (method === 'PUT' && path === '/api/v1/notes/itm_md') {
+            callOrder.push('put');
+            return json(saveResult('"v2"'));
+          }
+          return undefined;
+        },
+      });
+
+      await screen.findByTestId('mock-md-editor');
+      const props = mockEditorProps[mockEditorProps.length - 1]!;
+      await act(async () => (props.onChangeMarkdown as (text: string) => void)('latest unsaved edits'));
+      mockFlushMarkdown.mockResolvedValueOnce('latest unsaved edits');
+
+      await fireEvent.press(screen.getByTestId('drive-md-preview-more'));
+      await fireEvent.press(await screen.findByTestId('drive-md-preview-more-sheet-action-trash'));
+
+      await waitFor(() => expect(onTrash).toHaveBeenCalledTimes(1));
+      expect(callOrder).toEqual(['put', 'trash']);
+      const puts = api.calls.filter((call) => call.method === 'PUT');
+      expect(puts).toHaveLength(1);
+      expect(JSON.parse(puts[0]!.body!)).toEqual({ content: 'latest unsaved edits' });
+    });
   });
 
   it('still lets a registered renderer take over a file type', async () => {

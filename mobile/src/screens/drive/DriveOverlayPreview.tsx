@@ -5,23 +5,13 @@ import React, { useCallback, useMemo, useState } from 'react';
 import { ActivityIndicator, Pressable, StyleSheet, Text, View } from 'react-native';
 
 import { useOptionalCoreRuntime, useOptionalMobileRuntime } from '@/core';
-import { enqueueDriveItemTrash } from '@/queue';
 import {
   ShareLinkSheet,
-  checkTrashImpact,
-  confirmTrashImpactWarning,
-  formatTrashImpactWarning,
-  getCachedActiveShareCount,
   useShareLinksAvailable,
   type ShareLinkTarget,
 } from '@/shares';
 import type { CacheStore } from '@/storage';
-import {
-  SwipeDismissSheetFlatList,
-  showOfflineDeleteToast,
-  showToast,
-  showTrashToast,
-} from '@/surfaces';
+import { SwipeDismissSheetFlatList, showToast } from '@/surfaces';
 import { TagPicker, tagsQueryKeys } from '@/tags';
 import { chromeMetrics, useTheme } from '@/theme';
 
@@ -49,12 +39,11 @@ import {
   indexDriveItems,
   invalidateDriveQueries,
   renameDriveItem,
-  restoreDriveTrashItem,
   setDriveItemTags,
   setDriveStars,
   transferDriveItems,
-  trashDriveItems,
 } from './drive-queries';
+import { executeDriveMoveToTrash, useLiveDriveConnection } from './drive-trash-actions';
 import { DrivePreviewHost, type DrivePreviewItemActions } from './preview-host';
 
 const LIVE_SHARE_TARGET = {} as const;
@@ -171,7 +160,8 @@ export function DriveOverlayPreview({
   const offlineMarks = useAvailableOfflineMarks(offlineController);
   const queueEngine = mobileRuntime?.queueEngine ?? null;
   const sharingAvailable = useShareLinksAvailable(LIVE_SHARE_TARGET);
-  const fileShare = useDriveFileShare({ isOffline });
+  const fileShare = useDriveFileShare({ apiClient, isOffline });
+  const getLiveConnection = useLiveDriveConnection(apiClient, isOffline);
 
   const [activeFile, setActiveFile] = useState<DriveItem>(item);
   const [detailsItem, setDetailsItem] = useState<DriveItem | null>(null);
@@ -356,84 +346,17 @@ export function DriveOverlayPreview({
   );
 
   const handleOverlayTrash = useCallback(
-    async (target: DriveItem): Promise<boolean> => {
-      const cachedActiveShareCount = getCachedActiveShareCount(queryClient, target.id);
-      if (isOffline || !apiClient) {
-        if (!queueEngine) {
-          showToast({ message: 'Needs connection. Try again when you’re back online.', tone: 'error' });
-          return false;
-        }
-        const check = await checkTrashImpact({
-          apiClient: null,
-          itemIds: [target.id],
-          cachedActiveShareCount,
-        });
-        const warning = formatTrashImpactWarning(check, target.name);
-        if (warning && !(await confirmTrashImpactWarning(warning))) {
-          return false;
-        }
-        const record = await enqueueDriveItemTrash(queueEngine, {
-          itemId: target.id,
-          name: target.name,
-          kind: target.kind,
-          knownActiveShareCount: cachedActiveShareCount ?? 0,
-          confirmRevokeShares: Boolean(warning),
-        });
-        onClose();
-        showOfflineDeleteToast({
-          id: `drive-overlay-trash-${target.id}`,
-          title: target.name,
-          singularLabel: 'item',
-          queueEngine,
-          mutationIds: record.id,
-          onNeedsServerRestore: async () => {
-            if (apiClient) {
-              await restoreDriveTrashItem(apiClient, target.id);
-              void invalidateDriveQueries(queryClient);
-            }
-          },
-          onUndoError: (err) => {
-            showToast({ message: driveErrorMessage(err, 'Could not undo.'), tone: 'error' });
-          },
-        });
-        return true;
-      }
-      try {
-        const check = await checkTrashImpact({
-          apiClient,
-          itemIds: [target.id],
-          cachedActiveShareCount,
-        });
-        if (check.kind === 'gone') {
-          showToast({ message: check.message, tone: 'error' });
+    (target: DriveItem): Promise<boolean> =>
+      executeDriveMoveToTrash([target], {
+        getLiveConnection,
+        queryClient,
+        queueEngine,
+        toastIdPrefix: 'drive-overlay-trash',
+        onCommitted: () => {
           onClose();
-          return false;
-        }
-        const warning = formatTrashImpactWarning(check, target.name);
-        if (warning && !(await confirmTrashImpactWarning(warning))) {
-          return false;
-        }
-        const result = await trashDriveItems(apiClient, [target.id]);
-        onClose();
-        void invalidateDriveQueries(queryClient);
-        if (result.kind !== 'job') {
-          showTrashToast({
-            id: `drive-overlay-trash-${target.id}`,
-            title: target.name,
-            singularLabel: 'item',
-            onUndo: async () => {
-              await restoreDriveTrashItem(apiClient, target.id);
-              void invalidateDriveQueries(queryClient);
-            },
-          });
-        }
-        return true;
-      } catch (err) {
-        showToast({ message: driveErrorMessage(err, 'Could not move to Trash.'), tone: 'error' });
-        return false;
-      }
-    },
-    [apiClient, isOffline, onClose, queryClient, queueEngine],
+        },
+      }),
+    [getLiveConnection, onClose, queryClient, queueEngine],
   );
 
   const overlayItemActions = useMemo<DrivePreviewItemActions>(

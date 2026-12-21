@@ -157,10 +157,27 @@ export interface DownloadScopedCacheFileResult {
   readonly evictedKeys: readonly string[];
 }
 
+let downloadStagingCounter = 0;
+
+function nextStagingFileName(filename: string): string {
+  downloadStagingCounter += 1;
+  return `.${filename}.part-${Date.now()}-${downloadStagingCounter}`;
+}
+
+function makeAbortError(): Error {
+  const abortErr = new Error('Download cancelled.');
+  abortErr.name = 'AbortError';
+  return abortErr;
+}
+
 /**
  * Downloads (or revalidates via `If-None-Match` `304`) a remote resource into
  * the shared `2 GiB` LRU automatic file cache when `automaticCache` is wired,
  * or falls back to `File.downloadFileAsync` into the scoped cache directory.
+ *
+ * Streams into a unique staging file when `File.move` is available so cancelling
+ * or failing one download never deletes or corrupts the live cache file being
+ * read or downloaded concurrently by another surface (e.g. a Preview).
  */
 export async function downloadScopedCacheFile(
   options: DownloadScopedCacheFileOptions,
@@ -192,38 +209,49 @@ export async function downloadScopedCacheFile(
 
     const effectiveDir = options.automaticCache?.automaticCacheDir ?? options.automaticCacheDir;
     const targetFile = resolveScopedCacheTargetFile(effectiveDir, options.subDir, options.filename);
+    const stagedCandidate = resolveScopedCacheTargetFile(
+      effectiveDir,
+      options.subDir,
+      nextStagingFileName(options.filename),
+    );
+    const useStaging = typeof stagedCandidate.move === 'function';
+    const downloadDest = useStaging ? stagedCandidate : targetFile;
+
     if (options.signal?.aborted) {
-      const abortErr = new Error('Download cancelled.');
-      abortErr.name = 'AbortError';
-      throw abortErr;
+      throw makeAbortError();
     }
     let downloaded: File;
     try {
-      downloaded = await File.downloadFileAsync(options.url, targetFile, {
+      downloaded = await File.downloadFileAsync(options.url, downloadDest, {
         headers: options.headers ? { ...options.headers } : undefined,
         idempotent: true,
         ...(options.onProgress ? { onProgress: options.onProgress } : {}),
         ...(options.signal ? { signal: options.signal } : {}),
       });
     } catch (error) {
-      safeDeleteExpoFile(targetFile);
-      if (options.automaticCache) {
-        await options.automaticCache.remove(cacheKey).catch(() => undefined);
-      }
+      safeDeleteExpoFile(downloadDest);
       throw error;
     }
     if (options.signal?.aborted) {
       safeDeleteExpoFile(downloaded);
-      if (options.automaticCache) {
-        await options.automaticCache.remove(cacheKey).catch(() => undefined);
-      }
-      const abortErr = new Error('Download cancelled.');
-      abortErr.name = 'AbortError';
-      throw abortErr;
+      safeDeleteExpoFile(downloadDest);
+      throw makeAbortError();
     }
+
+    let finalFile = downloaded;
+    if (useStaging) {
+      try {
+        await downloaded.move(targetFile, { overwrite: true });
+        finalFile = targetFile;
+      } catch (error) {
+        safeDeleteExpoFile(downloaded);
+        throw error;
+      }
+    }
+
     const sizeBytes =
-      typeof downloaded.size === 'number' && downloaded.size > 0
-        ? downloaded.size
+      typeof finalFile.size === 'number' && finalFile.size > 0
+        ? finalFile.size
         : Math.max(0, Math.floor(options.fallbackSizeBytes ?? 0));
     const registered = await registerScopedCacheFile({
       automaticCache: options.automaticCache,
@@ -235,8 +263,8 @@ export async function downloadScopedCacheFile(
     });
     return {
       status: 'downloaded',
-      uri: downloaded.uri,
-      file: downloaded,
+      uri: finalFile.uri,
+      file: finalFile,
       evictedKeys: registered?.evictedKeys ?? [],
     };
   }
@@ -268,15 +296,14 @@ export async function downloadScopedCacheFile(
     };
   }
 
+  const isolatedSubDir = `${options.subDir}/tmp-${Date.now()}-${++downloadStagingCounter}`;
   const targetFile = resolveScopedCacheTargetFile(
     options.automaticCacheDir,
-    options.subDir,
+    isolatedSubDir,
     options.filename,
   );
   if (options.signal?.aborted) {
-    const abortErr = new Error('Download cancelled.');
-    abortErr.name = 'AbortError';
-    throw abortErr;
+    throw makeAbortError();
   }
   let downloaded: File;
   try {
@@ -292,9 +319,8 @@ export async function downloadScopedCacheFile(
   }
   if (options.signal?.aborted) {
     safeDeleteExpoFile(downloaded);
-    const abortErr = new Error('Download cancelled.');
-    abortErr.name = 'AbortError';
-    throw abortErr;
+    safeDeleteExpoFile(targetFile);
+    throw makeAbortError();
   }
   return {
     status: 'downloaded',

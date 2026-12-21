@@ -1,4 +1,5 @@
 import type { DurableStore, PendingChangeRecord } from '../storage/durable-db';
+import { evictDriveSearchItems } from '../storage/search-index';
 import type { PendingChangesEngine } from './engine';
 import { classifyHttpReplayResponse } from './registry';
 import type {
@@ -265,6 +266,12 @@ export function registerDriveReplayRules(
         return pollJob(jobId);
       }
       return trashed;
+    },
+    onSuccessCache: async (cache, record) => {
+      const itemId = record.payload?.itemId?.trim() || record.entityId;
+      if (itemId) {
+        await evictDriveSearchItems(cache, [itemId]).catch(() => undefined);
+      }
     },
   };
 

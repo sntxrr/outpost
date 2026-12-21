@@ -15,7 +15,7 @@ import {
   Tag,
   Trash2,
 } from 'lucide-react-native';
-import React, { useCallback, useMemo, useState, useSyncExternalStore } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { Alert, StyleSheet, View } from 'react-native';
 
 import { useOptionalCoreRuntime, useOptionalMobileRuntime } from '@/core';
@@ -34,17 +34,13 @@ import {
 } from '@/navigation';
 import {
   DRIVE_PENDING_ACTIONS,
-  enqueueDriveItemTrash,
   type PendingChangesEngine,
   type PendingChangesSnapshot,
 } from '@/queue';
 import {
   ShareLinkSheet,
-  checkTrashImpact,
   confirmTrashImpactWarning,
   flattenShareLinkPages,
-  formatTrashImpactWarning,
-  getCachedActiveShareCount,
   isActiveShareLink,
   shareLinksQueryKeys,
   useShareLinksAvailable,
@@ -54,13 +50,7 @@ import {
   type TrashImpactWarning,
 } from '@/shares';
 import { recordRecentOpenedItem, type CacheStore } from '@/storage';
-import {
-  HairlineDivider,
-  WorkSurface,
-  showOfflineDeleteToast,
-  showToast,
-  showTrashToast,
-} from '@/surfaces';
+import { HairlineDivider, WorkSurface, showToast } from '@/surfaces';
 import { TagPicker, tagsQueryKeys } from '@/tags';
 import { useTheme } from '@/theme';
 
@@ -83,6 +73,7 @@ import { DriveTrashView } from './DriveTrashView';
 import { useDriveExtensions } from './drive-extensions';
 import { DriveShareProgressSheet, useDriveFileShare } from './drive-file-share';
 import { useDriveJobTracker } from './drive-jobs';
+import { executeDriveMoveToTrash, useLiveDriveConnection } from './drive-trash-actions';
 import {
   ALL_FILES_SCOPE,
   NEEDS_CONNECTION,
@@ -128,7 +119,6 @@ import {
   setDriveFolderLayout,
   setDriveStars,
   transferDriveItems,
-  trashDriveItems,
   useDriveListingQuery,
   useDrivePreferencesQuery,
   useDriveTaggedQuery,
@@ -341,6 +331,10 @@ export function DriveScreen({
   const [busy, setBusy] = useState(false);
   const [trashBusyId, setTrashBusyId] = useState<string | null>(null);
   const [rowResetVersions, setRowResetVersions] = useState<Readonly<Record<string, number>>>({});
+  const [settlingOfflineTrashIds, setSettlingOfflineTrashIds] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
+  const getLiveConnection = useLiveDriveConnection(apiClient, isOffline);
 
   const bumpRowResetVersions = useCallback((ids: readonly string[]) => {
     if (ids.length === 0) return;
@@ -350,6 +344,18 @@ export function DriveScreen({
         next[id] = (next[id] ?? 0) + 1;
       }
       return next;
+    });
+  }, []);
+
+  const releaseSettlingIds = useCallback((ids: readonly string[]) => {
+    if (ids.length === 0) return;
+    setSettlingOfflineTrashIds((prev) => {
+      let changed = false;
+      const next = new Set(prev);
+      for (const id of ids) {
+        if (next.delete(id)) changed = true;
+      }
+      return changed ? next : prev;
     });
   }, []);
 
@@ -376,7 +382,10 @@ export function DriveScreen({
     return hidden;
   }, [queueSnapshot.items]);
 
-  const fileShare = useDriveFileShare({ isOffline });
+  const prevPendingTrashIdsRef = useRef<ReadonlySet<string>>(pendingOfflineTrashIds);
+  const prevLastDrainAtRef = useRef<string | null>(queueSnapshot.lastDrainAt);
+
+  const fileShare = useDriveFileShare({ apiClient, isOffline });
   const jobs = useDriveJobTracker({ apiClient, pollIntervalMs: jobPollIntervalMs });
   // The Admin can turn Share Links off (`features.share_links`): then Share Link is never offered.
   const sharingAvailable = useShareLinksAvailable(LIVE_SHARE_TARGET);
@@ -463,10 +472,13 @@ export function DriveScreen({
 
   const items = useMemo(
     () =>
-      pendingOfflineTrashIds.size === 0
+      pendingOfflineTrashIds.size === 0 && settlingOfflineTrashIds.size === 0
         ? rawItems
-        : rawItems.filter((item) => !pendingOfflineTrashIds.has(item.id)),
-    [pendingOfflineTrashIds, rawItems],
+        : rawItems.filter(
+            (item) =>
+              !pendingOfflineTrashIds.has(item.id) && !settlingOfflineTrashIds.has(item.id),
+          ),
+    [pendingOfflineTrashIds, rawItems, settlingOfflineTrashIds],
   );
 
   const itemsById = useMemo(() => new Map(items.map((item) => [item.id, item])), [items]);
@@ -510,6 +522,40 @@ export function DriveScreen({
       queryClient.invalidateQueries({ queryKey: shareLinksQueryKeys.all }),
     ]);
   }, [queryClient]);
+
+  // When a queued offline Trash finishes replaying on the server (leaving the queue
+  // with a new `lastDrainAt` or while online), keep those IDs hidden while Drive
+  // refetches so deleted items never flash back from a stale cached listing.
+  useEffect(() => {
+    const prevIds = prevPendingTrashIdsRef.current;
+    const prevDrainAt = prevLastDrainAtRef.current;
+    prevPendingTrashIdsRef.current = pendingOfflineTrashIds;
+    prevLastDrainAtRef.current = queueSnapshot.lastDrainAt;
+
+    const disappeared: string[] = [];
+    for (const id of prevIds) {
+      if (!pendingOfflineTrashIds.has(id)) {
+        disappeared.push(id);
+      }
+    }
+    if (disappeared.length === 0) {
+      return;
+    }
+    const drainedOnServer = queueSnapshot.lastDrainAt !== prevDrainAt;
+    if (!drainedOnServer && isOffline) {
+      return;
+    }
+    setSettlingOfflineTrashIds((prev) => {
+      const next = new Set(prev);
+      for (const id of disappeared) {
+        next.add(id);
+      }
+      return next;
+    });
+    void refreshDrive().finally(() => {
+      releaseSettlingIds(disappeared);
+    });
+  }, [isOffline, pendingOfflineTrashIds, queueSnapshot.lastDrainAt, refreshDrive, releaseSettlingIds]);
 
   const clearSelection = useCallback(() => {
     setSelectionMode(false);
@@ -693,181 +739,36 @@ export function DriveScreen({
     [clearSelection, offlineMarks, showError],
   );
 
-  const restoreItems = useCallback(
-    async (restored: readonly DriveItem[]) => {
-      const client = requireOnline();
-      if (!client) {
-        return;
-      }
-      bumpRowResetVersions(restored.map((item) => item.id));
-      try {
-        for (const item of restored) {
-          const result = await restoreDriveTrashItem(client, item.id);
-          if (result.kind === 'job') {
-            jobs.track(result.jobId);
-          }
-        }
-      } catch (error) {
-        showError(error, 'Could not undo.');
-      } finally {
-        await refreshDrive();
-      }
-    },
-    [bumpRowResetVersions, jobs, refreshDrive, requireOnline, showError],
-  );
-
   const moveToTrash = useCallback(
-    async (targets: readonly DriveItem[]): Promise<boolean> => {
-      if (targets.length === 0) {
-        return false;
-      }
-      const ids = targets.map((item) => item.id);
-      const cachedCounts = ids.map((id) => getCachedActiveShareCount(queryClient, id));
-      const cachedActiveShareCount = cachedCounts.some((count) => count !== null)
-        ? cachedCounts.reduce<number>((sum, count) => sum + (count ?? 0), 0)
-        : null;
-
-      // Offline path: queue `drive.item.trash` mutations durably with `· Offline` cancel-by-ID Undo.
-      if (isOffline || !apiClient) {
-        if (!queueEngine) {
-          showToast({ message: `${NEEDS_CONNECTION}. Try again when you’re back online.`, tone: 'error' });
-          bumpRowResetVersions(ids);
-          return false;
-        }
-        try {
-          const check = await checkTrashImpact({ apiClient: null, itemIds: ids, cachedActiveShareCount });
-          const warning = formatTrashImpactWarning(check, selectionLabel(targets));
-          if (warning && !(await confirmTrashImpact(warning))) {
-            bumpRowResetVersions(ids);
-            return false;
-          }
-          setBusy(true);
-          const itemByMutationId = new Map<string, DriveItem>();
-          const mutationIds: string[] = [];
-          for (const target of targets) {
-            const perItemShares = getCachedActiveShareCount(queryClient, target.id) ?? 0;
-            const record = await enqueueDriveItemTrash(queueEngine, {
-              itemId: target.id,
-              name: target.name,
-              kind: target.kind,
-              knownActiveShareCount: perItemShares,
-              confirmRevokeShares: Boolean(warning),
-            });
-            mutationIds.push(record.id);
-            itemByMutationId.set(record.id, target);
-          }
+    (targets: readonly DriveItem[]): Promise<boolean> =>
+      executeDriveMoveToTrash(targets, {
+        getLiveConnection,
+        queryClient,
+        queueEngine,
+        toastIdPrefix: 'drive-trash',
+        confirmTrashImpact,
+        onTrackJob: jobs.track,
+        onBusyChange: setBusy,
+        onCommitted: (ids) => {
           clearSelection();
+          // Details, preview, and highlight never point at an item that just left the folder.
           setDetailsId((prev) => (prev && ids.includes(prev) ? null : prev));
           setHighlightId((prev) => (prev && ids.includes(prev) ? null : prev));
           setPreview((prev) => (prev && ids.includes(prev.item.id) ? null : prev));
-
-          const toastId = `drive-trash-offline-${ids.join(',')}`;
-          const commonUndo = {
-            id: toastId,
-            queueEngine,
-            mutationIds,
-            onCancelled: (cancelledResults: readonly { readonly id: string }[]) => {
-              const restoredIds = cancelledResults
-                .map((r) => itemByMutationId.get(r.id)?.id)
-                .filter((id): id is string => Boolean(id));
-              bumpRowResetVersions(restoredIds);
-            },
-            onNeedsServerRestore: async (needsRestore: readonly { readonly id: string }[]) => {
-              const itemsToRestore = needsRestore
-                .map((r) => itemByMutationId.get(r.id))
-                .filter((item): item is DriveItem => Boolean(item));
-              if (itemsToRestore.length > 0) {
-                await restoreItems(itemsToRestore);
-              }
-            },
-            onUndoError: (err: unknown) => {
-              showError(err, 'Could not undo.');
-            },
-          };
-          if (targets.length === 1) {
-            showOfflineDeleteToast({
-              ...commonUndo,
-              title: targets[0]!.name,
-              singularLabel: 'item',
-            });
-          } else {
-            showOfflineDeleteToast({
-              ...commonUndo,
-              count: targets.length,
-              singularLabel: 'item',
-            });
-          }
-          return true;
-        } catch (error) {
-          showError(error, 'Could not queue move to Trash.');
-          bumpRowResetVersions(ids);
-          return false;
-        } finally {
-          setBusy(false);
-        }
-      }
-
-      try {
-        const check = await checkTrashImpact({ apiClient, itemIds: ids, cachedActiveShareCount });
-        if (check.kind === 'gone') {
-          showToast({ message: check.message, tone: 'error' });
-          bumpRowResetVersions(ids);
-          await refreshDrive();
-          return false;
-        }
-        const warning = formatTrashImpactWarning(check, selectionLabel(targets));
-        if (warning && !(await confirmTrashImpact(warning))) {
-          bumpRowResetVersions(ids);
-          return false;
-        }
-        setBusy(true);
-        const result = await trashDriveItems(apiClient, ids);
-        clearSelection();
-        // Details, preview, and highlight never point at an item that just left the folder.
-        setDetailsId((prev) => (prev && ids.includes(prev) ? null : prev));
-        setHighlightId((prev) => (prev && ids.includes(prev) ? null : prev));
-        setPreview((prev) => (prev && ids.includes(prev.item.id) ? null : prev));
-        if (result.kind === 'job') {
-          jobs.track(result.jobId);
-        } else {
-          const toastId = `drive-trash-${ids.join(',')}`;
-          if (targets.length === 1) {
-            showTrashToast({
-              id: toastId,
-              title: targets[0]!.name,
-              singularLabel: 'item',
-              onUndo: () => restoreItems(targets),
-            });
-          } else {
-            showTrashToast({
-              id: toastId,
-              count: targets.length,
-              singularLabel: 'item',
-              onUndo: () => restoreItems(targets),
-            });
-          }
-        }
-        return true;
-      } catch (error) {
-        showError(error, 'Could not move to Trash.');
-        bumpRowResetVersions(ids);
-        return false;
-      } finally {
-        setBusy(false);
-        await refreshDrive();
-      }
-    },
+        },
+        onResetRows: bumpRowResetVersions,
+        onOfflineUndoCancelled: releaseSettlingIds,
+        onError: showError,
+      }),
     [
-      apiClient,
       bumpRowResetVersions,
       clearSelection,
       confirmTrashImpact,
-      isOffline,
-      jobs,
+      getLiveConnection,
+      jobs.track,
       queryClient,
       queueEngine,
-      refreshDrive,
-      restoreItems,
+      releaseSettlingIds,
       showError,
     ],
   );

@@ -1,6 +1,8 @@
+import type { OutpostApiClient } from '@outpost/api-client';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { ActivityIndicator, Pressable, StyleSheet, Text, View } from 'react-native';
 
+import { useOptionalCoreRuntime } from '@/core';
 import { SwipeDismissSheet, showToast } from '@/surfaces';
 import { chromeMetrics, useTheme } from '@/theme';
 
@@ -10,6 +12,7 @@ import {
   ensureLocalDriveFile,
   hasLocalDriveFile,
   isAbortLikeError,
+  resolveAvailableOfflineUri,
   type DriveFileDownloadProgress,
   type LocalDriveFile,
 } from './previews/drive-file-source';
@@ -24,6 +27,8 @@ export interface DriveFileShareProgressState {
 
 export interface UseDriveFileShareOptions {
   readonly isOffline: boolean;
+  /** Optional API client used when online to fetch the latest ETag before serving a cached copy. */
+  readonly apiClient?: OutpostApiClient | null;
   readonly onError?: (message: string) => void;
 }
 
@@ -44,8 +49,11 @@ export interface DriveFileShareController {
  */
 export function useDriveFileShare({
   isOffline,
+  apiClient: apiClientProp,
   onError,
 }: UseDriveFileShareOptions): DriveFileShareController {
+  const coreRuntime = useOptionalCoreRuntime();
+  const apiClient = apiClientProp !== undefined ? apiClientProp : (coreRuntime?.apiClient ?? null);
   const env = useDrivePreviewEnv();
   const [busy, setBusy] = useState(false);
   const [progressState, setProgressState] = useState<DriveFileShareProgressState | null>(null);
@@ -91,8 +99,41 @@ export function useDriveFileShare({
 
       let local: LocalDriveFile | null = null;
       try {
-        const etag = options?.etag ?? null;
-        const mimeType = options?.mimeType ?? null;
+        let etag = options?.etag ?? null;
+        let mimeType = options?.mimeType ?? null;
+
+        // When online without a caller-supplied ETag (e.g. list row ⋯, Details, bulk bar),
+        // revalidate against `/metadata` before serving an LRU cached copy so stale bytes
+        // are never shared. Available Offline copies open immediately without waiting.
+        if (!etag && !isOffline && apiClient) {
+          const offlineUri = await resolveAvailableOfflineUri(env, item.id);
+          if (controller.signal.aborted) {
+            return false;
+          }
+          if (!offlineUri) {
+            try {
+              const metaRes = await apiClient.GET('/api/v1/drive/items/{id}/metadata', {
+                params: {
+                  path: { id: item.id },
+                  query: item.hidden ? { show_hidden: true } : undefined,
+                },
+                signal: controller.signal,
+              });
+              if (metaRes.response.ok && metaRes.data) {
+                etag = metaRes.data.etag ?? null;
+                if (!mimeType && metaRes.data.media_type) {
+                  mimeType = metaRes.data.media_type;
+                }
+              }
+            } catch (metaError) {
+              if (controller.signal.aborted || isAbortLikeError(metaError)) {
+                return false;
+              }
+              // Non-abort metadata errors fall through to `ensureLocalDriveFile`.
+            }
+          }
+        }
+
         const cachedLocally = await hasLocalDriveFile(env, item, { etag });
         if (controller.signal.aborted) {
           return false;
@@ -150,7 +191,7 @@ export function useDriveFileShare({
         setBusy(false);
       }
     },
-    [env, isOffline, reportError],
+    [apiClient, env, isOffline, reportError],
   );
 
   return { busy, progressState, shareFile, cancel };

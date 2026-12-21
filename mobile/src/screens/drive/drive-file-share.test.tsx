@@ -1,12 +1,15 @@
+import { createOutpostClient, type OutpostApiClient } from '@outpost/api-client';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react-native';
 import React from 'react';
 import { Pressable, Text } from 'react-native';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 
+import { buildScopedCacheKey } from '@/storage/scoped-cache-file';
 import { ToastHost, resetToastStore } from '@/surfaces';
 import { ThemeProvider } from '@/theme';
 
 import { DriveShareProgressSheet, useDriveFileShare } from './drive-file-share';
+import { driveFileCacheLocation } from './previews/drive-file-source';
 import { DrivePreviewEnvProvider } from './previews/preview-env';
 import { createFakeEnv, driveFile, offlineFile } from './previews/preview-test-utils';
 
@@ -23,12 +26,14 @@ const SAFE_AREA = { frame: { x: 0, y: 0, width: 390, height: 844 }, insets: { to
 
 function ShareHarness({
   item,
+  apiClient = null,
   isOffline = false,
 }: {
   readonly item: ReturnType<typeof driveFile>;
+  readonly apiClient?: OutpostApiClient | null;
   readonly isOffline?: boolean;
 }) {
-  const fileShare = useDriveFileShare({ isOffline });
+  const fileShare = useDriveFileShare({ apiClient, isOffline });
   return (
     <>
       <Pressable testID="trigger-share" onPress={() => void fileShare.shareFile(item)}>
@@ -176,5 +181,61 @@ describe('useDriveFileShare + DriveShareProgressSheet', () => {
       ),
     );
     expect(downloadToCache).not.toHaveBeenCalled();
+  });
+
+  it('revalidates ETag via /metadata when online so stale LRU cached copies are refreshed before sharing', async () => {
+    const fileItem = driveFile('itm_doc', 'Spec.pdf', { size_bytes: 1024 });
+    const { env, cache, downloadToCache } = createFakeEnv();
+    const { subDir, filename } = driveFileCacheLocation(fileItem);
+    cache.seed(buildScopedCacheKey(subDir, filename), `${subDir}/${filename}`, new Uint8Array([1, 2]), '"v1"');
+
+    let serverEtag = '"v2"';
+    const apiClient = createOutpostClient({
+      baseUrl: 'https://outpost.example.test',
+      auth: { mode: 'bearer', getAccessToken: async () => 'token-123' },
+      fetch: async () =>
+        new Response(
+          JSON.stringify({
+            item_id: fileItem.id,
+            path: fileItem.path,
+            name: fileItem.name,
+            size_bytes: 1024,
+            modified_at: '2026-12-01T10:00:00Z',
+            etag: serverEtag,
+            media_type: 'application/pdf',
+            category: 'pdf',
+            handler: 'pdf',
+            truncated: false,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+    });
+
+    await render(
+      <SafeAreaProvider initialMetrics={SAFE_AREA}>
+        <ThemeProvider initialMode="light">
+          <DrivePreviewEnvProvider value={env}>
+            <ShareHarness item={fileItem} apiClient={apiClient} />
+            <ToastHost />
+          </DrivePreviewEnvProvider>
+        </ThemeProvider>
+      </SafeAreaProvider>,
+    );
+
+    // Server reports a newer ETag ("v2"): stale "v1" cache copy is bypassed and fresh bytes are downloaded.
+    await fireEvent.press(screen.getByTestId('trigger-share'));
+    await waitFor(() => expect(mockSharing.shareAsync).toHaveBeenCalledTimes(1));
+    expect(downloadToCache).toHaveBeenCalledWith(
+      expect.objectContaining({ expectedContentEtag: '"v2"' }),
+    );
+
+    // When the server ETag matches the cached entry ("v1"), downloadToCache still gets '"v1"' so LRU serves hit.
+    downloadToCache.mockClear();
+    serverEtag = '"v1"';
+    await fireEvent.press(screen.getByTestId('trigger-share'));
+    await waitFor(() => expect(mockSharing.shareAsync).toHaveBeenCalledTimes(2));
+    expect(downloadToCache).toHaveBeenCalledWith(
+      expect.objectContaining({ expectedContentEtag: '"v1"' }),
+    );
   });
 });

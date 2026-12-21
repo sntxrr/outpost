@@ -1,3 +1,5 @@
+import { File } from 'expo-file-system';
+
 import {
   decodeUtf8Prefix,
   DrivePreviewNeedsConnectionError,
@@ -11,11 +13,27 @@ import {
   parseRetryAfterMs,
   resolveDriveMediaSource,
 } from './drive-file-source';
-import { buildScopedCacheKey } from '@/storage/scoped-cache-file';
+import { buildScopedCacheKey, downloadScopedCacheFile } from '@/storage/scoped-cache-file';
 
 import { createFakeEnv, driveFile, fakeResponse, offlineFile } from './preview-test-utils';
 
-jest.mock('expo-file-system', () => ({ File: jest.fn() }));
+jest.mock('expo-file-system', () => {
+  const FileMock = jest.fn().mockImplementation((...parts: unknown[]) => {
+    const uri = parts
+      .map((part) => (typeof part === 'string' ? part : (part as { uri?: string })?.uri ?? ''))
+      .join('/');
+    return {
+      uri,
+      size: 12,
+      delete: jest.fn(),
+      move: jest.fn(async () => undefined),
+    };
+  });
+  Object.assign(FileMock, {
+    downloadFileAsync: jest.fn(),
+  });
+  return { File: FileMock, Directory: jest.fn(), Paths: { cache: 'file:///cache' } };
+});
 
 const photo = driveFile('itm_photo', 'Beach.jpg', { size_bytes: 4_000_000 });
 
@@ -301,5 +319,42 @@ describe('Drive preview file source', () => {
     expect(await hasLocalDriveFile(offline.env, fileItem)).toBe(true);
     const localOffline = await ensureLocalDriveFile(offline.env, fileItem, { isOffline: true });
     expect(localOffline.cleanup).toBeUndefined();
+  });
+
+  it('stages streamToDisk downloads into a unique .part file so cancelling never deletes or evicts the live target cache file', async () => {
+    const removeSpy = jest.fn(async () => undefined);
+    const fakeCache = {
+      automaticCacheDir: 'file:///cache/auto',
+      get: jest.fn(async () => null),
+      remove: removeSpy,
+      registerExistingFile: jest.fn(async () => ({ evictedKeys: [] })),
+    };
+    const downloadMock = (File as unknown as { downloadFileAsync: jest.Mock }).downloadFileAsync;
+    let downloadedDest: { uri: string; delete: jest.Mock } | undefined;
+    downloadMock.mockImplementationOnce(async (_url: string, dest: { uri: string; delete: jest.Mock }) => {
+      downloadedDest = dest;
+      const err = new Error('Cancelled');
+      err.name = 'AbortError';
+      throw err;
+    });
+
+    const controller = new AbortController();
+    await expect(
+      downloadScopedCacheFile({
+        automaticCache: fakeCache as unknown as Parameters<typeof downloadScopedCacheFile>[0]['automaticCache'],
+        automaticCacheDir: 'file:///cache/auto',
+        subDir: 'drive-files/itm_1',
+        filename: 'Report.pdf',
+        url: 'https://outpost.example.test/api/v1/drive/items/itm_1/content',
+        streamToDisk: true,
+        signal: controller.signal,
+      }),
+    ).rejects.toThrow('Cancelled');
+
+    // Download targeted a unique .part staging file and only that staging file was deleted.
+    expect(downloadedDest?.uri).toContain('.Report.pdf.part-');
+    expect(downloadedDest?.delete).toHaveBeenCalledTimes(1);
+    // Live cache entry for Report.pdf was NOT evicted.
+    expect(removeSpy).not.toHaveBeenCalled();
   });
 });

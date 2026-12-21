@@ -238,12 +238,12 @@ function createFakeDriveServer(options: FakeDriveOptions = {}) {
     return json({ title: `Not found: ${method} ${p}` }, 404);
   };
 
-  const apiClient = createOutpostClient({
-    baseUrl: 'https://outpost.example.test',
-    fetch: fakeFetch,
-    auth: { mode: 'bearer', getAccessToken: async () => 'test-token' },
-  });
-  return { apiClient, requests, state };
+    const apiClient = createOutpostClient({
+      baseUrl: 'https://outpost.example.test',
+      fetch: fakeFetch,
+      auth: { mode: 'bearer', getAccessToken: async () => 'test-token' },
+    });
+    return { apiClient, fakeFetch, requests, state };
 }
 
 function mockViewport(width: number, height: number) {
@@ -304,7 +304,9 @@ describe('DriveScreen (live Drive browser)', () => {
     await rm(tempDir, { recursive: true, force: true });
   });
 
-  async function createTestQueueEngine(): Promise<PendingChangesEngine> {
+  async function createTestQueueEngine(
+    fetchOverride?: typeof fetch,
+  ): Promise<PendingChangesEngine> {
     const registry = createPendingChangesRegistry();
     registerDriveReplayRules(registry, { durableStore });
     let now = 1_700_000_000_000;
@@ -339,7 +341,7 @@ describe('DriveScreen (live Drive browser)', () => {
         setTimeout: () => ({ id: 1 }) as unknown as ReturnType<typeof setTimeout>,
         clearTimeout: () => undefined,
       },
-      fetchImpl: async () => new Response(null, { status: 503 }),
+      fetchImpl: fetchOverride ?? (async () => new Response(null, { status: 503 })),
     });
     await engine.start();
     return engine;
@@ -911,5 +913,153 @@ describe('DriveScreen (live Drive browser)', () => {
       expect(screen.getByTestId('toast-host')).toHaveTextContent(/Moved "Report\.pdf" to Trash/),
     );
     await view.unmount();
+  });
+
+  it('refreshes Drive without flashing deleted items after offline Trash replays, and restores on server via live connection ref when Undo runs after reconnect', async () => {
+    const server = createFakeDriveServer();
+    let networkUp = false;
+    const queueEngine = await createTestQueueEngine(async (input, init) => {
+      if (!networkUp) {
+        throw new Error('Network offline');
+      }
+      return server.fakeFetch(input, init);
+    });
+    const previewEnv = createFakeEnv().env;
+    const metrics = mockViewport(390, 844);
+    const controller = createDriveAvailableOfflineController(
+      createDurableAvailableOfflineStore({ durableStore }),
+    );
+    try {
+      queryClient.setQueryData(['drive', 'listing', 'folder', 'root', 'name', 'asc', false], {
+        pages: [
+          {
+            items: [
+              file('itm_report', 'Report.pdf', { size_bytes: 1_200_000 }),
+              file('itm_notes', 'notes.md'),
+            ],
+            has_more: false,
+            next_cursor: null,
+            breadcrumbs: [],
+          },
+        ],
+        pageParams: [null],
+      });
+
+      const renderTree = (offline: boolean) => (
+        <SafeAreaProvider initialMetrics={metrics}>
+          <QueryClientProvider client={queryClient}>
+            <ThemeProvider initialMode="light">
+              <DrivePreviewEnvProvider value={previewEnv}>
+                <DriveScreen
+                  apiClient={server.apiClient}
+                  cacheStore={cacheStore}
+                  availableOffline={controller}
+                  queueEngine={queueEngine}
+                  isOffline={offline}
+                  jobPollIntervalMs={10}
+                />
+                <ToastHost />
+              </DrivePreviewEnvProvider>
+            </ThemeProvider>
+          </QueryClientProvider>
+        </SafeAreaProvider>
+      );
+
+      const view = await render(renderTree(true));
+      expect(await screen.findByTestId('drive-row-itm_report')).toBeTruthy();
+
+      // Swipe to Trash while offline: stays queued until network returns.
+      await fullSwipe('drive-row-itm_report-pan', -340);
+      await waitFor(() =>
+        expect(screen.getByTestId('toast-host')).toHaveTextContent(/Moved "Report\.pdf" to Trash · Offline/),
+      );
+      await waitFor(() => expect(screen.queryByTestId('drive-row-itm_report')).toBeNull());
+      expect(queueEngine.getSnapshot().items).toHaveLength(1);
+      expect(server.state.trashed.has('itm_report')).toBe(false);
+
+      // Reconnect and flush the queue so the server trashes itm_report.
+      networkUp = true;
+      const listingCallsBefore = server.requests.filter((r) => r.path === '/api/v1/drive/items').length;
+      await view.rerender(renderTree(false));
+      await act(async () => {
+        await queueEngine.flush({ ignoreBackoff: true });
+      });
+
+      // Listing refetches and Report.pdf stays gone (never flashes back from stale cache).
+      await waitFor(() =>
+        expect(server.requests.filter((r) => r.path === '/api/v1/drive/items').length).toBeGreaterThan(
+          listingCallsBefore,
+        ),
+      );
+      expect(screen.queryByTestId('drive-row-itm_report')).toBeNull();
+      expect(server.state.trashed.has('itm_report')).toBe(true);
+
+      // Tapping Undo now that the mutation already ran on the server calls /restore using live online state.
+      await fireEvent.press(screen.getByLabelText('Undo'));
+      await waitFor(() =>
+        expect(
+          server.requests.some((r) => r.path === '/api/v1/drive/trash/itm_report/restore'),
+        ).toBe(true),
+      );
+      expect(await screen.findByTestId('drive-row-itm_report')).toBeTruthy();
+
+      await view.unmount();
+    } finally {
+      queueEngine.stop();
+    }
+  });
+
+  it('rolls back earlier enqueued mutations if bulk offline Trash fails mid-batch', async () => {
+    const server = createFakeDriveServer();
+    const queueEngine = await createTestQueueEngine();
+    try {
+      queryClient.setQueryData(['drive', 'listing', 'folder', 'root', 'name', 'asc', false], {
+        pages: [
+          {
+            items: [
+              file('itm_report', 'Report.pdf', { size_bytes: 1_200_000 }),
+              file('itm_notes', 'notes.md'),
+            ],
+            has_more: false,
+            next_cursor: null,
+            breadcrumbs: [],
+          },
+        ],
+        pageParams: [null],
+      });
+
+      const originalEnqueue = queueEngine.enqueue.bind(queueEngine);
+      let callCount = 0;
+      jest.spyOn(queueEngine, 'enqueue').mockImplementation((input) => {
+        callCount += 1;
+        if (callCount === 2) {
+          return Promise.reject(new Error('Disk full'));
+        }
+        return originalEnqueue(input);
+      });
+
+      const { view } = await renderDrive({
+        apiClient: server.apiClient,
+        isOffline: true,
+        queueEngine,
+      });
+
+      await screen.findByTestId('drive-row-itm_report');
+      await fireEvent(screen.getByTestId('drive-row-itm_report-press'), 'longPress');
+      await fireEvent.press(screen.getByTestId('drive-row-itm_notes-press'));
+      await fireEvent.press(screen.getByTestId('drive-bulk-trash'));
+
+      await waitFor(() =>
+        expect(screen.getByTestId('toast-host')).toHaveTextContent(/Disk full/),
+      );
+      // The first item's mutation was rolled back so nothing is stranded hidden without Undo.
+      expect(queueEngine.getSnapshot().items).toHaveLength(0);
+      expect(screen.getByTestId('drive-row-itm_report')).toBeTruthy();
+      expect(screen.getByTestId('drive-row-itm_notes')).toBeTruthy();
+
+      await view.unmount();
+    } finally {
+      queueEngine.stop();
+    }
   });
 });
