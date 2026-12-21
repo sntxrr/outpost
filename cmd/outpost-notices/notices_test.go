@@ -554,3 +554,17 @@ func TestCommittedNoticesConsistent(t *testing.T) {
 		t.Fatalf("expected both go and web dependencies in CSV, got go=%d web=%d", goCount, webCount)
 	}
 }
+
+func TestReleaseGoPackagesIncludesPushRelay(t *testing.T) {
+	t.Parallel()
+
+	seen := make(map[string]bool, len(releaseGoPackages))
+	for _, p := range releaseGoPackages {
+		seen[p.Pkg] = true
+	}
+	for _, want := range []string{"./cmd/outpost", "./cmd/outpost-push-relay"} {
+		if !seen[want] {
+			t.Errorf("releaseGoPackages missing %s: %+v", want, releaseGoPackages)
+		}
+	}
+}
