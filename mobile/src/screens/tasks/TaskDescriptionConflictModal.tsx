@@ -217,7 +217,7 @@ export function TaskDescriptionConflictModal({
         : radii.md;
 
   const buttonRadius = effectiveSurface === 'flat' ? radii.xs : radii.md;
-  const sideBySide = !layout.isPhone && layout.windowWidth >= 768;
+  const sideBySide = !layout.isPhone && layout.fullWindowWidth >= 768;
 
   return (
     <SwipeDismissSheet

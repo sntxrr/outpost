@@ -182,6 +182,21 @@ export {
   type ShellHeaderSlotProviderProps,
 } from './ShellHeaderSlot';
 export { ShellUserMenu, type ShellUserMenuProps } from './ShellUserMenu';
+export {
+  requestAppCreate,
+  resetAppCreateRequests,
+  subscribeAppCreateRequests,
+  useAppCreateRequest,
+  type AppCreateTarget,
+} from './universal-create';
+export {
+  UniversalCreateSheet,
+  buildUniversalCreateActions,
+  runUniversalCreateAction,
+  type UniversalCreateActionId,
+  type UniversalCreateRoutes,
+  type UniversalCreateSheetProps,
+} from './UniversalCreateSheet';
 export { SidewaysIconStrip, type SidewaysIconStripProps } from './SidewaysIconStrip';
 export { getUserInitials, UserAvatar, type UserAvatarProps } from './UserAvatar';
 // Export AppShell and WorkbenchDrawer after leaf modules (e.g. bottom-bar-metrics) so

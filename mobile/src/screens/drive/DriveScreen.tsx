@@ -26,6 +26,7 @@ import {
   AppDrawerTitleTrigger,
   ShellHeaderNewButton,
   resolveAppDrawerMode,
+  useAppCreateRequest,
   useIsShellRouteActive,
   useShellHeaderSlot,
   useShellRouteReselect,
@@ -887,6 +888,9 @@ export function DriveScreen({
     [drawerOpen, handleToggleDrawer, newButton, sectionTitle],
   );
   const inShellHeader = useShellHeaderSlot('drive', headerSlot);
+  // Universal Create (long-press `+ New` in any App) → Upload to Drive opens the upload menu.
+  const openNewMenu = useCallback(() => setNewMenuOpen(true), []);
+  useAppCreateRequest('drive', openNewMenu);
 
   const isRouteActive = useIsShellRouteActive('drive');
   const [prevRouteActive, setPrevRouteActive] = useState(isRouteActive);

@@ -24,7 +24,7 @@ import { createNodeSqliteDriver } from '@/storage/node-sqlite-adapter';
 import { ThemeProvider, type SurfaceStyle } from '@/theme';
 
 import { NotesScreen, type NotesScreenProps } from './NotesScreen';
-import { requestNotesNewFromTemplate, resetNotesCreateRequests } from './notes-create-actions';
+import { requestNotesCreate, requestNotesNewFromTemplate, resetNotesCreateRequests } from './notes-create-actions';
 import { NOTES_LAST_NOTE_KEY, NOTES_LAST_SCOPE_KEY, type ListedNote, type NoteFolder } from './notes-queries';
 
 // The Expo "use dom" editor is a WebView on device; here it is a plain view whose
@@ -1011,6 +1011,18 @@ describe('NotesScreen (live Notes App)', () => {
     // No Templates folder: a plain `+ New` instead.
     expect((await screen.findByTestId('note-title-input')).props.placeholder).toBe('Untitled Note');
     expect(screen.queryByTestId('note-template-sheet')).toBeNull();
+  });
+
+  it('an "open Scratchpad" request from Universal Create opens the Scratchpad', async () => {
+    resetNotesCreateRequests();
+    const server = createFakeNotesServer();
+    await renderNotes({ width: 390, height: 844 }, { apiClient: server.apiClient, isOffline: false });
+    await waitFor(() => expect(screen.getByTestId('note-row-nte_roadmap')).toBeTruthy());
+    expect(screen.queryByTestId('scratchpad-view')).toBeNull();
+
+    await act(async () => requestNotesCreate({ kind: 'open-scratchpad' }));
+    expect(await screen.findByTestId('scratchpad-view')).toBeTruthy();
+    expect(server.count('POST', '/api/v1/notes')).toBe(0);
   });
 
   it('a "New from template" request sent before Notes opens waits for synced preferences', async () => {

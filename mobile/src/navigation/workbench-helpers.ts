@@ -126,6 +126,154 @@ export function shouldAutoCloseWorkbenchOnNavigate(windowWidth: number): boolean
   return windowWidth < WORKBENCH_STAY_OPEN_MIN_WIDTH;
 }
 
+/* -------------------------------------------------------------------------- */
+/* Pin-to-Dock, tabs and open/close state (tablet shell)                       */
+/* -------------------------------------------------------------------------- */
+
+/** Minimum tablet window width (pt) where `Workbench` can be pinned beside the App. */
+export const WORKBENCH_DOCK_MIN_WIDTH = 1024;
+/** Width of the `Workbench` drawer, floating or docked. */
+export const WORKBENCH_DRAWER_WIDTH = 320;
+/** `cache.db` key holding this device's Pin-to-Dock choice. */
+export const WORKBENCH_DOCK_PREFS_KEY = 'shell:workbench-dock';
+
+export type WorkbenchTab = 'tasks' | 'scratchpad';
+
+export function canDockWorkbench(input: {
+  readonly windowWidth: number;
+  readonly canShowWorkbench: boolean;
+}): boolean {
+  return input.canShowWorkbench && input.windowWidth >= WORKBENCH_DOCK_MIN_WIDTH;
+}
+
+/** Inside the Tasks App the Tasks tab would repeat the page, so Scratchpad shows instead. */
+export function effectiveWorkbenchTab(tab: WorkbenchTab, activeRoute: string): WorkbenchTab {
+  return activeRoute === 'tasks' ? 'scratchpad' : tab;
+}
+
+/** What this device remembers between launches. */
+export interface WorkbenchDockPrefs {
+  readonly pinned: boolean;
+  /** Workbench was open while pinned, so it comes back docked on the next launch. */
+  readonly dockOpen: boolean;
+}
+
+export function parseWorkbenchDockPrefs(value: unknown): WorkbenchDockPrefs {
+  if (!value || typeof value !== 'object') {
+    return { pinned: false, dockOpen: false };
+  }
+  const record = value as Record<string, unknown>;
+  const pinned = record.pinned === true;
+  return { pinned, dockOpen: pinned && record.dockOpen === true };
+}
+
+export interface WorkbenchShellState extends WorkbenchDockPrefs {
+  /** Opened as a floating drawer (unpinned, or pinned but too narrow to dock). */
+  readonly floatingRequested: boolean;
+  /** Chosen tab, kept while the drawer is hidden by a narrower window. */
+  readonly tab: WorkbenchTab;
+  /** Bumped when something asks for the Scratchpad editor to take focus. */
+  readonly focusScratchpadRequest: number;
+}
+
+export const INITIAL_WORKBENCH_SHELL_STATE: WorkbenchShellState = {
+  pinned: false,
+  dockOpen: false,
+  floatingRequested: false,
+  tab: 'tasks',
+  focusScratchpadRequest: 0,
+};
+
+export interface WorkbenchShellContext {
+  readonly canDock: boolean;
+  readonly canShowWorkbench: boolean;
+}
+
+export type WorkbenchShellAction =
+  | { readonly type: 'toggle' }
+  | { readonly type: 'open'; readonly tab?: WorkbenchTab }
+  | { readonly type: 'close' }
+  | { readonly type: 'toggle-pin' }
+  | { readonly type: 'navigate-auto-close' }
+  | { readonly type: 'set-tab'; readonly tab: WorkbenchTab }
+  | { readonly type: 'hydrate'; readonly prefs: WorkbenchDockPrefs };
+
+/**
+ * Whether `Workbench` shows, and how:
+ * - Docked: pinned, open, and the window is at least 1024pt wide.
+ * - Floating: opened while unpinned (or while pinned but too narrow to dock).
+ * A docked `Workbench` hides when the window narrows and docks again when it widens.
+ */
+export function resolveWorkbenchVisibility(
+  state: WorkbenchShellState,
+  ctx: WorkbenchShellContext,
+): { readonly open: boolean; readonly docked: boolean } {
+  const docked = ctx.canDock && state.pinned && state.dockOpen;
+  const floating = !docked && ctx.canShowWorkbench && state.floatingRequested;
+  return { open: docked || floating, docked };
+}
+
+export function workbenchDockPrefsOf(state: WorkbenchDockPrefs): WorkbenchDockPrefs {
+  return { pinned: state.pinned, dockOpen: state.dockOpen };
+}
+
+function openWorkbenchState(
+  state: WorkbenchShellState,
+  ctx: WorkbenchShellContext,
+  tab?: WorkbenchTab,
+): WorkbenchShellState {
+  const next: WorkbenchShellState =
+    state.pinned && ctx.canDock
+      ? { ...state, dockOpen: true, floatingRequested: false }
+      : { ...state, floatingRequested: true };
+  if (!tab) {
+    return next;
+  }
+  return {
+    ...next,
+    tab,
+    focusScratchpadRequest:
+      tab === 'scratchpad' ? state.focusScratchpadRequest + 1 : state.focusScratchpadRequest,
+  };
+}
+
+export function reduceWorkbenchShellState(
+  state: WorkbenchShellState,
+  action: WorkbenchShellAction,
+  ctx: WorkbenchShellContext,
+): WorkbenchShellState {
+  switch (action.type) {
+    case 'toggle':
+      return resolveWorkbenchVisibility(state, ctx).open
+        ? { ...state, dockOpen: false, floatingRequested: false }
+        : openWorkbenchState(state, ctx);
+    case 'open':
+      return openWorkbenchState(state, ctx, action.tab);
+    case 'close':
+      return { ...state, dockOpen: false, floatingRequested: false };
+    case 'toggle-pin': {
+      const { open, docked } = resolveWorkbenchVisibility(state, ctx);
+      if (state.pinned) {
+        return { ...state, pinned: false, dockOpen: false, floatingRequested: docked || state.floatingRequested };
+      }
+      return {
+        ...state,
+        pinned: true,
+        dockOpen: open && ctx.canDock,
+        floatingRequested: open && !ctx.canDock,
+      };
+    }
+    case 'navigate-auto-close':
+      return state.floatingRequested ? { ...state, floatingRequested: false } : state;
+    case 'set-tab':
+      return state.tab === action.tab ? state : { ...state, tab: action.tab };
+    case 'hydrate':
+      return { ...state, pinned: action.prefs.pinned, dockOpen: action.prefs.pinned && action.prefs.dockOpen };
+    default:
+      return state;
+  }
+}
+
 /** Computes canonical ISO-8601 week number (1..53) for a civil date (`YYYY-MM-DD`). */
 export function getIsoWeekNumber(civilDate: string): number {
   const parts = /^(\d{4})-(\d{2})-(\d{2})$/.exec(civilDate);

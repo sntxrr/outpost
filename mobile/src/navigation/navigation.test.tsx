@@ -337,8 +337,16 @@ describe('Unified six-App AppShell navigator', () => {
       expect(StyleSheet.flatten(drawer.props.style).position).toBe('absolute');
       expect(screen.getByTestId('workbench-micro-calendar')).toBeTruthy();
       expect(screen.getByTestId('workbench-tasks-pane')).toBeTruthy();
-      expect(screen.queryByTestId('workbench-tab-scratchpad')).toBeNull();
-      expect(screen.queryByTestId('workbench-pin-button')).toBeNull();
+      // Tasks | Scratchpad tabs, Tasks first; Pin-to-Dock only from 1024pt.
+      expect(screen.getByTestId('workbench-tab-tasks').props.accessibilityState).toEqual(
+        expect.objectContaining({ selected: true }),
+      );
+      expect(screen.getByTestId('workbench-tab-scratchpad')).toBeTruthy();
+      if (width >= 1024) {
+        expect(screen.getByTestId('workbench-pin-button')).toBeTruthy();
+      } else {
+        expect(screen.queryByTestId('workbench-pin-button')).toBeNull();
+      }
       expect(screen.getByTestId('shell-workbench-toggle').props.accessibilityState).toEqual({
         expanded: true,
       });
@@ -637,7 +645,7 @@ describe('Unified six-App AppShell navigator', () => {
     // Reopen and dismiss via backdrop.
     await fireEvent.press(screen.getByTestId('demo-picker'));
     expect(screen.getByTestId('demo-picker-menu')).toBeTruthy();
-    await fireEvent.press(screen.getByTestId('demo-picker-backdrop'));
+    await fireEvent.press(screen.getByTestId('demo-picker-sheet-backdrop'));
     expect(screen.queryByTestId('demo-picker-menu')).toBeNull();
   });
 

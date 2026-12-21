@@ -44,6 +44,7 @@ import {
   AppDrawerTitleTrigger,
   ShellHeaderNewButton,
   openInAppLink,
+  useAppCreateRequest,
   resolveAppDrawerMode,
   useIsShellRouteActive,
   useOpenInAppTarget,
@@ -1582,6 +1583,8 @@ function TasksScreenInner({
   );
 
   const inShellHeader = useShellHeaderSlot('tasks', headerSlot);
+  // Universal Create (long-press `+ New` in any App) → New Task opens Quick Add here.
+  useAppCreateRequest('tasks', handlePressNew);
 
   /* ------------------------------------------------------------------------ */
   /* Virtualized SectionList renderers                                        */

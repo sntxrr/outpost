@@ -15,9 +15,10 @@ import { StyleSheet, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { subscribeNativeHardwareKeyShortcuts } from '../../modules/outpost-keyboard-shortcuts/src';
-import { useOfflineIndicatorSlot } from '../core';
-import { useResponsiveLayout } from '../layout';
-import { useTheme } from '../theme';
+import { useOfflineIndicatorSlot, useOptionalMobileRuntime } from '../core';
+import { useResponsiveLayout, WorkspaceWidthProvider } from '../layout';
+import type { CacheStore } from '../storage';
+import { surfaceMetrics, useTheme } from '../theme';
 import type { AppId, ShellRouteId } from './apps';
 import {
   EMPTY_SHELL_BADGES,
@@ -38,6 +39,19 @@ import {
   WorkbenchDrawer,
   shouldAutoCloseWorkbenchOnNavigate,
 } from './WorkbenchDrawer';
+import {
+  INITIAL_WORKBENCH_SHELL_STATE,
+  WORKBENCH_DOCK_PREFS_KEY,
+  WORKBENCH_DRAWER_WIDTH,
+  canDockWorkbench,
+  parseWorkbenchDockPrefs,
+  reduceWorkbenchShellState,
+  resolveWorkbenchVisibility,
+  workbenchDockPrefsOf,
+  type WorkbenchShellAction,
+  type WorkbenchShellState,
+  type WorkbenchTab,
+} from './workbench-helpers';
 
 export interface ShellSearchTriggerContext {
   readonly activeRoute: ShellRouteId;
@@ -571,9 +585,13 @@ function ConnectedMinimizeBarSlot() {
  */
 export interface ShellContextValue {
   readonly workbenchOpen: boolean;
+  /** `Workbench` is pinned and docked beside the App (wide tablets, `>=1024pt`). */
+  readonly workbenchDocked: boolean;
   readonly canShowWorkbench: boolean;
   readonly setWorkbenchOpen: (open: boolean) => void;
   readonly toggleWorkbench: () => void;
+  /** Opens `Workbench` (optionally on a tab) over the current App. */
+  readonly openWorkbench: (tab?: WorkbenchTab) => void;
   readonly navigateTo: (route: ShellRouteId) => void;
 }
 
@@ -692,6 +710,11 @@ export interface AppShellProps {
   readonly badges?: ShellBadgeSnapshot;
   /** Optional full-screen overlay host (e.g. #1096 `UnifiedSearchHost`) mounted above shell chrome and below `OverlayDetailHost`. */
   readonly overlayHost?: React.ReactNode;
+  /**
+   * Where this device keeps its `Workbench` Pin-to-Dock choice (defaults to
+   * `MobileRuntime.storage.cache`; `null` keeps it for this session only).
+   */
+  readonly workbenchDockStore?: Pick<CacheStore, 'getValue' | 'setValue'> | null;
   readonly children: React.ReactNode;
 }
 
@@ -699,7 +722,8 @@ export interface AppShellProps {
  * Unified six-App shell host implementing all three ADR-0035 presentations:
  * - Upright phone (`bottom-tabs`): top header + content + persistent minimize slot + 6-App bottom tab bar (or phone bottom-bar override).
  * - Sideways phone (`sideways-strip`): left icon-only strip (safe-area cleared) + header + content + persistent minimize slot.
- * - Tablet (`rail`, from 600pt): left Navigation Rail + header + content + persistent minimize slot + Workbench drawer (>= 768pt).
+ * - Tablet (`rail`, from 600pt): left Navigation Rail + header + content + persistent minimize slot + Workbench drawer (>= 768pt),
+ *   which can be pinned to dock beside the App from 1024pt (the App then lays out in the width left over).
  */
 export function AppShell({
   activeRoute,
@@ -709,16 +733,38 @@ export function AppShell({
   onOpenSearch,
   badges,
   overlayHost,
+  workbenchDockStore: explicitDockStore,
   children,
 }: AppShellProps) {
   const layout = useResponsiveLayout();
   const insets = useSafeAreaInsets();
-  const { theme } = useTheme();
+  const { theme, surface } = useTheme();
+  const mobileRuntime = useOptionalMobileRuntime();
+  const dockStore =
+    explicitDockStore !== undefined ? explicitDockStore : (mobileRuntime?.storage?.cache ?? null);
   const contextOfflineIndicator = useOfflineIndicatorSlot();
   const resolvedOfflineIndicator =
     offlineIndicator !== undefined ? offlineIndicator : contextOfflineIndicator;
 
-  const [workbenchRequested, setWorkbenchRequested] = useState(false);
+  const [workbenchState, setWorkbenchState] = useState<WorkbenchShellState>(
+    INITIAL_WORKBENCH_SHELL_STATE,
+  );
+  const canDock = canDockWorkbench(layout);
+  const workbenchCtx = useMemo(
+    () => ({ canDock, canShowWorkbench: layout.canShowWorkbench }),
+    [canDock, layout.canShowWorkbench],
+  );
+  const workbenchCtxRef = useRef(workbenchCtx);
+  useLayoutEffect(() => {
+    workbenchCtxRef.current = workbenchCtx;
+  }, [workbenchCtx]);
+  const dockTouchedRef = useRef(false);
+  const dispatchWorkbench = useCallback((action: WorkbenchShellAction) => {
+    if (action.type === 'toggle-pin' || action.type === 'toggle' || action.type === 'open' || action.type === 'close') {
+      dockTouchedRef.current = true;
+    }
+    setWorkbenchState((prev) => reduceWorkbenchShellState(prev, action, workbenchCtxRef.current));
+  }, []);
   const [longPressedItem, setLongPressedItem] = useState<LongPressNavItem | null>(null);
   const [isScrubbing, setIsScrubbing] = useState(false);
 
@@ -746,10 +792,71 @@ export function AppShell({
     routeStore.setActiveRoute(activeRoute);
   }, [activeRoute, layout.windowWidth, onNavigate, routeStore]);
 
-  const workbenchOpen = layout.canShowWorkbench && workbenchRequested;
+  const { open: workbenchOpen, docked: workbenchDocked } = resolveWorkbenchVisibility(
+    workbenchState,
+    workbenchCtx,
+  );
+
+  // Pin-to-Dock is remembered per device: restore it once, then save each change.
+  const [dockHydrated, setDockHydrated] = useState(dockStore === null);
+  useEffect(() => {
+    if (!dockStore) return undefined;
+    let cancelled = false;
+    void dockStore
+      .getValue(WORKBENCH_DOCK_PREFS_KEY)
+      .catch(() => null)
+      .then((stored) => {
+        if (cancelled) return;
+        if (!dockTouchedRef.current) {
+          dispatchWorkbench({ type: 'hydrate', prefs: parseWorkbenchDockPrefs(stored) });
+        }
+        setDockHydrated(true);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [dispatchWorkbench, dockStore]);
+  const { pinned: dockPinned, dockOpen } = workbenchDockPrefsOf(workbenchState);
+  useEffect(() => {
+    if (!dockStore || !dockHydrated) return;
+    void dockStore
+      .setValue(WORKBENCH_DOCK_PREFS_KEY, { pinned: dockPinned, dockOpen })
+      .catch(() => undefined);
+  }, [dockHydrated, dockOpen, dockPinned, dockStore]);
 
   const toggleWorkbench = useCallback(() => {
-    setWorkbenchRequested((prev) => !prev);
+    dispatchWorkbench({ type: 'toggle' });
+  }, [dispatchWorkbench]);
+
+  const setWorkbenchOpen = useCallback(
+    (open: boolean) => {
+      dispatchWorkbench(open ? { type: 'open' } : { type: 'close' });
+    },
+    [dispatchWorkbench],
+  );
+
+  const openWorkbench = useCallback(
+    (tab?: WorkbenchTab) => {
+      dispatchWorkbench({ type: 'open', ...(tab ? { tab } : {}) });
+    },
+    [dispatchWorkbench],
+  );
+
+  const handleTogglePin = useCallback(() => {
+    dispatchWorkbench({ type: 'toggle-pin' });
+  }, [dispatchWorkbench]);
+
+  const handleChangeWorkbenchTab = useCallback(
+    (tab: WorkbenchTab) => {
+      dispatchWorkbench({ type: 'set-tab', tab });
+    },
+    [dispatchWorkbench],
+  );
+
+  const handleScratchpadFocusHandled = useCallback(() => {
+    setWorkbenchState((prev) =>
+      prev.focusScratchpadRequest === 0 ? prev : { ...prev, focusScratchpadRequest: 0 },
+    );
   }, []);
 
   const handleNavigate = useCallback(
@@ -760,16 +867,16 @@ export function AppShell({
         reselectBus.emit(route);
       }
       if (shouldAutoCloseWorkbenchRef.current) {
-        setWorkbenchRequested(false);
+        dispatchWorkbench({ type: 'navigate-auto-close' });
       }
       onNavigateRef.current(route);
     },
-    [reselectBus],
+    [dispatchWorkbench, reselectBus],
   );
 
   const handleCloseWorkbench = useCallback(() => {
-    setWorkbenchRequested(false);
-  }, []);
+    dispatchWorkbench({ type: 'close' });
+  }, [dispatchWorkbench]);
 
   const handleNavigateToCalendar = useCallback(() => {
     if (activeRouteRef.current !== 'calendar') {
@@ -813,18 +920,29 @@ export function AppShell({
   const contextValue = useMemo<ShellContextValue>(
     () => ({
       workbenchOpen,
+      workbenchDocked,
       canShowWorkbench: layout.canShowWorkbench,
-      setWorkbenchOpen: setWorkbenchRequested,
+      setWorkbenchOpen,
       toggleWorkbench,
+      openWorkbench,
       navigateTo: handleNavigate,
     }),
     [
       workbenchOpen,
+      workbenchDocked,
       layout.canShowWorkbench,
+      setWorkbenchOpen,
       toggleWorkbench,
+      openWorkbench,
       handleNavigate,
     ],
   );
+
+  // Beside a docked Workbench the App lays out in the width left over, so two-pane Apps
+  // drop to one pane instead of cramping.
+  const dockFootprint =
+    WORKBENCH_DRAWER_WIDTH + (surface === 'flat' ? 0 : surfaceMetrics[surface].workSurfaceMargin);
+  const dockedWorkspaceWidth = workbenchDocked ? layout.windowWidth - dockFootprint : null;
 
   const isSidewaysPhone = layout.navigationMode === 'sideways-strip';
   const isUprightPhone = layout.navigationMode === 'bottom-tabs';
@@ -852,24 +970,33 @@ export function AppShell({
         </View>
       ) : null}
       <View style={styles.workspaceRow}>
-        <View
-          testID="shell-content-slot"
-          style={[
-            styles.contentSlot,
-            isSidewaysPhone && {
-              paddingRight: insets.right,
-              paddingBottom: insets.bottom,
-            },
-          ]}
-        >
-          {children}
-        </View>
+        <WorkspaceWidthProvider width={dockedWorkspaceWidth}>
+          <View
+            testID="shell-content-slot"
+            style={[
+              styles.contentSlot,
+              isSidewaysPhone && {
+                paddingRight: insets.right,
+                paddingBottom: insets.bottom,
+              },
+            ]}
+          >
+            {children}
+          </View>
+        </WorkspaceWidthProvider>
         {workbenchOpen ? (
           <WorkbenchDrawer
             activeRoute={activeRoute}
             autoCloseOnNavigate={shouldAutoCloseWorkbenchOnNavigate(layout.windowWidth)}
             onNavigateToCalendar={handleNavigateToCalendar}
             onClose={handleCloseWorkbench}
+            tab={workbenchState.tab}
+            onChangeTab={handleChangeWorkbenchTab}
+            docked={workbenchDocked}
+            pinned={workbenchState.pinned}
+            onTogglePin={canDock ? handleTogglePin : undefined}
+            focusScratchpadRequest={workbenchState.focusScratchpadRequest}
+            onScratchpadFocusHandled={handleScratchpadFocusHandled}
           />
         ) : null}
       </View>

@@ -1,4 +1,5 @@
 export {
+  applyWorkspaceWidth,
   computeLayout,
   resolveEffectiveSurface,
   type LayoutInput,
@@ -6,4 +7,8 @@ export {
   type NavigationMode,
   type ResponsiveLayout,
 } from './layout';
-export { useResponsiveLayout } from './useResponsiveLayout';
+export {
+  useResponsiveLayout,
+  WorkspaceWidthProvider,
+  type WorkspaceWidthProviderProps,
+} from './useResponsiveLayout';
