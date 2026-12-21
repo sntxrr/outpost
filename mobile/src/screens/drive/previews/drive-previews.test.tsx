@@ -776,8 +776,10 @@ describe('Drive native previews', () => {
       await fireEvent.press(screen.getByTestId('drive-md-preview-close'));
 
       expect(await screen.findByTestId('drive-md-conflict')).toBeTruthy();
-      await waitFor(() => expect(screen.getByTestId('drive-md-conflict-latest')).toHaveTextContent(/theirs/u));
-      expect(screen.getByTestId('drive-md-conflict-draft')).toHaveTextContent(/mine/u);
+      expect(screen.getByTestId('drive-md-conflict-versions')).toBeTruthy();
+      await waitFor(() => expect(screen.getByTestId('drive-md-conflict-remote')).toHaveTextContent(/theirs/u));
+      expect(screen.getByTestId('drive-md-conflict-local')).toHaveTextContent(/mine/u);
+      expect(screen.getByTestId('drive-md-conflict-copy-unsaved')).toBeTruthy();
       expect(onClose).not.toHaveBeenCalled();
 
       await fireEvent.press(screen.getByTestId('drive-md-conflict-overwrite'));
@@ -814,7 +816,7 @@ describe('Drive native previews', () => {
       expect(await screen.findByTestId('drive-md-conflict-retry')).toBeTruthy();
       expect(screen.queryByTestId('drive-md-conflict-overwrite')).toBeNull();
       await fireEvent.press(screen.getByTestId('drive-md-conflict-retry'));
-      await waitFor(() => expect(screen.getByTestId('drive-md-conflict-latest')).toHaveTextContent(/theirs/u));
+      await waitFor(() => expect(screen.getByTestId('drive-md-conflict-remote')).toHaveTextContent(/theirs/u));
 
       const putsBefore = api.calls.filter((call) => call.method === 'PUT').length;
       await fireEvent.press(screen.getByTestId('drive-md-conflict-discard'));

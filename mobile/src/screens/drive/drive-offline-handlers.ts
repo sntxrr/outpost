@@ -1,5 +1,3 @@
-import { Alert } from 'react-native';
-
 import { resetMonotonicProgress } from '@/surfaces';
 
 import { registerDriveExtensions, type DriveAvailableOfflineEvent, type DriveExtensions } from './drive-extensions';
@@ -69,6 +67,79 @@ export function describeOfflineConfirmRequest(request: DriveOfflineConfirmReques
   };
 }
 
+interface PendingOfflineConfirmEntry {
+  readonly request: DriveOfflineConfirmRequest;
+  readonly resolve: (accepted: boolean) => void;
+}
+
+let pendingOfflineConfirm: PendingOfflineConfirmEntry | null = null;
+let offlineConfirmHostCount = 0;
+const offlineConfirmListeners = new Set<() => void>();
+
+function emitOfflineConfirmChange(): void {
+  for (const listener of [...offlineConfirmListeners]) {
+    listener();
+  }
+}
+
+/**
+ * Registers a UI host (such as `DriveOfflineConfirmHost`) capable of presenting
+ * large-folder Available Offline confirmations through shared `ConfirmSheet`.
+ */
+export function registerOfflineConfirmHost(): () => void {
+  offlineConfirmHostCount += 1;
+  return () => {
+    offlineConfirmHostCount = Math.max(0, offlineConfirmHostCount - 1);
+    if (offlineConfirmHostCount === 0 && pendingOfflineConfirm) {
+      const active = pendingOfflineConfirm;
+      pendingOfflineConfirm = null;
+      emitOfflineConfirmChange();
+      active.resolve(false);
+    }
+  };
+}
+
+export function subscribePendingOfflineConfirm(listener: () => void): () => void {
+  offlineConfirmListeners.add(listener);
+  return () => {
+    offlineConfirmListeners.delete(listener);
+  };
+}
+
+export function getPendingOfflineConfirm(): DriveOfflineConfirmRequest | null {
+  return pendingOfflineConfirm?.request ?? null;
+}
+
+export function settlePendingOfflineConfirm(accepted: boolean): void {
+  const active = pendingOfflineConfirm;
+  if (!active) {
+    return;
+  }
+  pendingOfflineConfirm = null;
+  emitOfflineConfirmChange();
+  active.resolve(accepted);
+}
+
+/**
+ * Prompts via the mounted `DriveOfflineConfirmHost` (`ConfirmSheet`), never `Alert.alert`.
+ * Fails closed (`false`) when no UI host is mounted so large downloads never proceed
+ * unconfirmed and callers never hang.
+ */
+export function requestBackgroundOfflineConfirm(
+  request: DriveOfflineConfirmRequest,
+): Promise<boolean> {
+  if (offlineConfirmHostCount <= 0) {
+    return Promise.resolve(false);
+  }
+  return new Promise<boolean>((resolve) => {
+    if (pendingOfflineConfirm) {
+      pendingOfflineConfirm.resolve(false);
+    }
+    pendingOfflineConfirm = { request, resolve };
+    emitOfflineConfirmChange();
+  });
+}
+
 interface AvailableOfflineHandlerOptions {
   readonly getShowHidden: () => boolean;
   /** Asked before a large (or unmeasured) folder downloads. */
@@ -105,26 +176,11 @@ export function availableOfflineHandlers(
   };
 }
 
-function confirmFolderWithAlert(request: DriveOfflineConfirmRequest): Promise<boolean> {
-  const copy = describeOfflineConfirmRequest(request);
-  return new Promise((resolve) => {
-    Alert.alert(
-      copy.title,
-      copy.body,
-      [
-        { text: 'Cancel', style: 'cancel', onPress: () => resolve(false) },
-        { text: copy.confirmLabel, onPress: () => resolve(true) },
-      ],
-      { cancelable: true, onDismiss: () => resolve(false) },
-    );
-  });
-}
-
 /**
  * App-wide Available Offline handling, registered for as long as the transfer manager
  * lives. Marking from anywhere (a Drive overlay opened from a link, Search, Notes)
  * downloads at once and unmarking cleans up, even before the Drive tab has opened.
- * Drive's own `DriveTransfersHost` overrides it with its in-app confirmation sheet.
+ * Drive's own `DriveTransfersHost` overrides it with its in-app `ConfirmSheet`.
  */
 export function registerBackgroundAvailableOffline(
   manager: DriveTransferManager,
@@ -136,7 +192,7 @@ export function registerBackgroundAvailableOffline(
   return registerDriveExtensions(
     availableOfflineHandlers(manager, {
       getShowHidden: options.getShowHidden ?? (() => false),
-      confirmFolder: options.confirmFolder ?? confirmFolderWithAlert,
+      confirmFolder: options.confirmFolder ?? requestBackgroundOfflineConfirm,
     }),
     { fallback: true },
   );

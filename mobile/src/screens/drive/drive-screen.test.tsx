@@ -7,8 +7,13 @@ import { QueryClient, QueryClientProvider, onlineManager } from '@tanstack/react
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react-native';
 import * as GestureHandler from 'react-native-gesture-handler';
 import React from 'react';
-import { Dimensions, StyleSheet, Text } from 'react-native';
+import { Alert, Dimensions, StyleSheet, Text } from 'react-native';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
+
+import {
+  MobileRuntimeProvider,
+  type MobileRuntimeContextValue,
+} from '@/core';
 
 import {
   createPendingChangesEngine,
@@ -351,17 +356,25 @@ describe('DriveScreen (live Drive browser)', () => {
     props: DriveScreenProps,
     viewport: { width: number; height: number; surface?: SurfaceStyle } = { width: 390, height: 844 },
     previewEnv = createFakeEnv().env,
+    mobileRuntime: MobileRuntimeContextValue | null = null,
   ) {
     const metrics = mockViewport(viewport.width, viewport.height);
     const controller = createDriveAvailableOfflineController(createDurableAvailableOfflineStore({ durableStore }));
+    const inner = (
+      <DrivePreviewEnvProvider value={previewEnv}>
+        <DriveScreen cacheStore={cacheStore} availableOffline={controller} jobPollIntervalMs={10} {...props} />
+        <ToastHost />
+      </DrivePreviewEnvProvider>
+    );
     const view = await render(
       <SafeAreaProvider initialMetrics={metrics}>
         <QueryClientProvider client={queryClient}>
           <ThemeProvider initialMode="light">
-            <DrivePreviewEnvProvider value={previewEnv}>
-              <DriveScreen cacheStore={cacheStore} availableOffline={controller} jobPollIntervalMs={10} {...props} />
-              <ToastHost />
-            </DrivePreviewEnvProvider>
+            {mobileRuntime ? (
+              <MobileRuntimeProvider value={mobileRuntime}>{inner}</MobileRuntimeProvider>
+            ) : (
+              inner
+            )}
           </ThemeProvider>
         </QueryClientProvider>
       </SafeAreaProvider>,
@@ -1060,6 +1073,155 @@ describe('DriveScreen (live Drive browser)', () => {
       await view.unmount();
     } finally {
       queueEngine.stop();
+    }
+  });
+
+  it('wires Drive pull-to-refresh through usePullToRefresh: reflects live refreshing state, invokes syncEngine.triggerSyncNow(), flushes queue, and invalidates Drive queries', async () => {
+    const server = createFakeDriveServer();
+    let listeners: ((snapshot: { sseState: string }) => void)[] = [];
+    let currentState = 'connected';
+    const emitSyncState = (next: string) => {
+      currentState = next;
+      for (const listener of [...listeners]) {
+        listener({ sseState: next });
+      }
+    };
+    const syncEngine = {
+      getSnapshot: jest.fn(() => ({ sseState: currentState })),
+      subscribe: jest.fn((listener: (snapshot: { sseState: string }) => void) => {
+        listeners.push(listener);
+        return () => {
+          listeners = listeners.filter((entry) => entry !== listener);
+        };
+      }),
+      triggerSyncNow: jest.fn(() => {
+        emitSyncState('catching_up');
+      }),
+    };
+    const emptyQueueSnapshot = {
+      items: [],
+      counts: { total: 0, pending: 0, inFlight: 0, conflict: 0, failed: 0, waitingUser: 0, stuck: 0 },
+    };
+    const queueEngine = {
+      getSnapshot: jest.fn(() => emptyQueueSnapshot),
+      subscribe: jest.fn(() => () => undefined),
+      flush: jest.fn(async () => emptyQueueSnapshot),
+    };
+    const mobileRuntime = {
+      ready: true,
+      credentialsTemporarilyUnavailable: false,
+      authStore: null,
+      signOutController: null,
+      storage: null,
+      syncEngine: syncEngine as unknown as MobileRuntimeContextValue['syncEngine'],
+      queueEngine: queueEngine as unknown as MobileRuntimeContextValue['queueEngine'],
+      queueRegistry: null,
+      appearanceCache: null,
+      userProfile: null,
+      refreshUserProfile: jest.fn(async () => true),
+      retryCredentialUnlock: jest.fn(async () => undefined),
+    } satisfies MobileRuntimeContextValue;
+
+    const { view } = await renderDrive(
+      { apiClient: server.apiClient },
+      { width: 390, height: 844 },
+      createFakeEnv().env,
+      mobileRuntime,
+    );
+    await screen.findByText('Report.pdf');
+    const listingFetchesBefore = server.requests.filter((r) => r.path === '/api/v1/drive/items').length;
+
+    const list = screen.getByTestId('drive-list');
+    const refreshControl = list.props.refreshControl as React.ReactElement<{
+      refreshing: boolean;
+      onRefresh: () => void;
+    }>;
+    expect(refreshControl.props.refreshing).toBe(false);
+
+    // Pull-to-refresh enters refreshing=true while catch-up is in flight.
+    await act(async () => {
+      refreshControl.props.onRefresh();
+    });
+    expect(syncEngine.triggerSyncNow).toHaveBeenCalledTimes(1);
+    expect(queueEngine.flush).toHaveBeenCalledWith({ ignoreBackoff: true });
+    expect(
+      (screen.getByTestId('drive-list').props.refreshControl as React.ReactElement<{ refreshing: boolean }>).props
+        .refreshing,
+    ).toBe(true);
+
+    // Completing sync catch-up settles refreshing=false and invalidates Drive queries.
+    await act(async () => {
+      emitSyncState('connected');
+    });
+    await waitFor(() =>
+      expect(
+        (screen.getByTestId('drive-list').props.refreshControl as React.ReactElement<{ refreshing: boolean }>).props
+          .refreshing,
+      ).toBe(false),
+    );
+    await waitFor(() =>
+      expect(server.requests.filter((r) => r.path === '/api/v1/drive/items').length).toBeGreaterThan(
+        listingFetchesBefore,
+      ),
+    );
+
+    // Trash view also uses the shared RefreshControl.
+    await fireEvent.press(screen.getByTestId('drive-drawer-toggle'));
+    await fireEvent.press(await screen.findByTestId('drive-drawer-view-trash'));
+    await screen.findByText('Old draft.txt');
+    const trashList = screen.getByTestId('drive-trash-list');
+    expect(trashList.props.refreshControl).toBeTruthy();
+
+    await view.unmount();
+  });
+
+  it('uses shared ConfirmSheet (never Alert.alert) for Delete forever, Empty Trash, and active Share Link warnings', async () => {
+    const alertSpy = jest.spyOn(Alert, 'alert').mockImplementation(() => undefined);
+    try {
+      const server = createFakeDriveServer({ trashImpactShares: 2 });
+      const { view } = await renderDrive({ apiClient: server.apiClient });
+      await screen.findByText('Report.pdf');
+
+      // 1. Trashing Report.pdf (which has active Share Links) opens ConfirmSheet, never Alert.alert.
+      await fireEvent.press(screen.getByTestId('drive-row-itm_report-menu'));
+      await fireEvent.press(await screen.findByTestId('drive-item-menu-trash'));
+      expect(await screen.findByTestId('drive-confirm-sheet')).toBeTruthy();
+      expect(alertSpy).not.toHaveBeenCalled();
+
+      // Cancelling leaves the item untouched.
+      await fireEvent.press(screen.getByTestId('drive-confirm-sheet-cancel'));
+      await waitFor(() => expect(screen.queryByTestId('drive-confirm-sheet')).toBeNull());
+      expect(server.state.trashed.has('itm_report')).toBe(false);
+
+      // 2. Navigate to Trash: Delete forever opens ConfirmSheet, cancelling keeps item.
+      await fireEvent.press(screen.getByTestId('drive-drawer-toggle'));
+      await fireEvent.press(await screen.findByTestId('drive-drawer-view-trash'));
+      await screen.findByText('Old draft.txt');
+
+      await fireEvent.press(screen.getByTestId('drive-trash-row-itm_old-delete'));
+      expect(await screen.findByTestId('drive-confirm-sheet')).toBeTruthy();
+      expect(screen.getByText('Delete “Old draft.txt” forever?')).toBeTruthy();
+      expect(alertSpy).not.toHaveBeenCalled();
+      await fireEvent.press(screen.getByTestId('drive-confirm-sheet-cancel'));
+      await waitFor(() => expect(screen.queryByTestId('drive-confirm-sheet')).toBeNull());
+      expect(server.requests.some((r) => r.method === 'DELETE')).toBe(false);
+
+      // 3. Empty Trash opens ConfirmSheet and executes on confirm, never calling Alert.alert.
+      await fireEvent.press(screen.getByTestId('drive-trash-empty'));
+      expect(await screen.findByTestId('drive-confirm-sheet')).toBeTruthy();
+      expect(screen.getByText('Empty Trash?')).toBeTruthy();
+      expect(alertSpy).not.toHaveBeenCalled();
+
+      await fireEvent.press(screen.getByTestId('drive-confirm-sheet-confirm'));
+      await waitFor(() =>
+        expect(server.requests.some((r) => r.method === 'DELETE' && r.path === '/api/v1/drive/trash')).toBe(true),
+      );
+      expect(await screen.findByTestId('drive-trash-empty-state')).toBeTruthy();
+      expect(alertSpy).not.toHaveBeenCalled();
+
+      await view.unmount();
+    } finally {
+      alertSpy.mockRestore();
     }
   });
 });

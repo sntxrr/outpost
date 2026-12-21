@@ -1,7 +1,7 @@
 import type { OutpostApiClient } from '@outpost/api-client';
 import { useInfiniteQuery, useQueryClient } from '@tanstack/react-query';
 import { ChevronRight, FolderOpen, WifiOff } from 'lucide-react-native';
-import React, { useCallback, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ActivityIndicator, Pressable, StyleSheet, Text, View } from 'react-native';
 
 import { useOptionalCoreRuntime, useOptionalMobileRuntime } from '@/core';
@@ -9,9 +9,10 @@ import {
   ShareLinkSheet,
   useShareLinksAvailable,
   type ShareLinkTarget,
+  type TrashImpactWarning,
 } from '@/shares';
 import type { CacheStore } from '@/storage';
-import { SwipeDismissSheetFlatList, showToast } from '@/surfaces';
+import { ConfirmSheet, SwipeDismissSheetFlatList, showToast } from '@/surfaces';
 import { TagPicker, tagsQueryKeys } from '@/tags';
 import { chromeMetrics, useTheme } from '@/theme';
 
@@ -19,6 +20,7 @@ import { AddToTasksSheet, type AddToTasksTarget } from '../tasks/AddToTasksSheet
 import { DriveDetailsSheet } from './DriveDetails';
 import { DriveItemIcon } from './DriveItemViews';
 import { DriveFolderPickerSheet, DriveNameSheet } from './DriveSheets';
+import { DriveOfflineConfirmHost } from './DriveTransfersSheet';
 import { DriveShareProgressSheet, useDriveFileShare } from './drive-file-share';
 import {
   describeDriveItem,
@@ -177,6 +179,43 @@ export function DriveOverlayPreview({
   } | null>(null);
   const [transferError, setTransferError] = useState<string | null>(null);
   const [mutationBusy, setMutationBusy] = useState(false);
+  const [pendingTrashConfirm, setPendingTrashConfirm] = useState<{
+    readonly warning: TrashImpactWarning;
+    readonly resolve: (accepted: boolean) => void;
+  } | null>(null);
+  const pendingTrashConfirmRef = useRef<{
+    readonly warning: TrashImpactWarning;
+    readonly resolve: (accepted: boolean) => void;
+  } | null>(null);
+
+  useEffect(() => {
+    pendingTrashConfirmRef.current = pendingTrashConfirm;
+  }, [pendingTrashConfirm]);
+
+  useEffect(() => {
+    return () => {
+      pendingTrashConfirmRef.current?.resolve(false);
+      pendingTrashConfirmRef.current = null;
+    };
+  }, []);
+
+  const confirmOverlayTrashImpact = useCallback(
+    (warning: TrashImpactWarning): Promise<boolean> =>
+      new Promise<boolean>((resolve) => {
+        setPendingTrashConfirm((prev) => {
+          prev?.resolve(false);
+          return { warning, resolve };
+        });
+      }),
+    [],
+  );
+
+  const settleOverlayTrashConfirm = useCallback((accepted: boolean) => {
+    setPendingTrashConfirm((current) => {
+      current?.resolve(accepted);
+      return null;
+    });
+  }, []);
 
   // Keep local activeFile in sync when the resolved item prop changes.
   const [prevItemId, setPrevItemId] = useState(item.id);
@@ -352,11 +391,37 @@ export function DriveOverlayPreview({
         queryClient,
         queueEngine,
         toastIdPrefix: 'drive-overlay-trash',
+        confirmTrashImpact: confirmOverlayTrashImpact,
         onCommitted: () => {
           onClose();
         },
       }),
-    [getLiveConnection, onClose, queryClient, queueEngine],
+    [confirmOverlayTrashImpact, getLiveConnection, onClose, queryClient, queueEngine],
+  );
+
+  const handleToggleAvailableOffline = useCallback(
+    async (target: DriveItem) => {
+      try {
+        const next = await offlineMarks.toggle(target);
+        if (next === true) {
+          showToast({
+            id: `drive-offline-${target.id}`,
+            message: `“${target.name}” will be available offline.`,
+          });
+        } else if (next === false) {
+          showToast({
+            id: `drive-offline-${target.id}`,
+            message: `“${target.name}” is no longer available offline.`,
+          });
+        }
+      } catch (err) {
+        showToast({
+          message: driveErrorMessage(err, 'Could not change Available Offline.'),
+          tone: 'error',
+        });
+      }
+    },
+    [offlineMarks],
   );
 
   const overlayItemActions = useMemo<DrivePreviewItemActions>(
@@ -389,21 +454,7 @@ export function DriveOverlayPreview({
           });
         }
       },
-      onToggleAvailableOffline: async (target) => {
-        try {
-          const next = await offlineMarks.toggle(target);
-          if (next === true) {
-            showToast({ message: `“${target.name}” will be available offline.` });
-          } else if (next === false) {
-            showToast({ message: `“${target.name}” is no longer available offline.` });
-          }
-        } catch (err) {
-          showToast({
-            message: driveErrorMessage(err, 'Could not change Available Offline.'),
-            tone: 'error',
-          });
-        }
-      },
+      onToggleAvailableOffline: handleToggleAvailableOffline,
       onShareLink: (target) => setShareTarget({ id: target.id, name: target.name }),
       onAddToTasks: (target) =>
         setAddToTasksTarget({ kind: 'file', id: target.id, title: target.name }),
@@ -414,8 +465,8 @@ export function DriveOverlayPreview({
     [
       apiClient,
       handleOverlayTrash,
+      handleToggleAvailableOffline,
       isOffline,
-      offlineMarks,
       queryClient,
       queueEngine,
       sharingAvailable,
@@ -574,7 +625,7 @@ export function DriveOverlayPreview({
           setAddToTasksTarget({ kind: 'file', id: target.id, title: target.name });
         }}
         onToggleAvailableOffline={(target) => {
-          void offlineMarks.toggle(target).catch(() => undefined);
+          void handleToggleAvailableOffline(target);
         }}
         onTagPress={(tag) => {
           setDetailsItem(null);
@@ -643,6 +694,21 @@ export function DriveOverlayPreview({
         isOffline={isOffline}
         onClose={() => setAddToTasksTarget(null)}
       />
+
+      <ConfirmSheet
+        visible={pendingTrashConfirm !== null}
+        title={pendingTrashConfirm?.warning.title ?? ''}
+        message={pendingTrashConfirm?.warning.message ?? null}
+        confirmLabel={pendingTrashConfirm?.warning.confirmLabel ?? 'Move to Trash'}
+        cancelLabel={pendingTrashConfirm?.warning.cancelLabel ?? 'Cancel'}
+        tone="danger"
+        onConfirm={() => settleOverlayTrashConfirm(true)}
+        onCancel={() => settleOverlayTrashConfirm(false)}
+        onDismiss={() => settleOverlayTrashConfirm(false)}
+        testID="drive-overlay-confirm-sheet"
+      />
+
+      <DriveOfflineConfirmHost />
     </View>
   );
 }
