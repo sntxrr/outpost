@@ -54,6 +54,9 @@ function buildSnapshotFromQuery(
   if (query.state.status !== 'success' || query.state.data === undefined) {
     return null;
   }
+  if (isPhotoRecordKey(query.queryKey) && isEmptyPhotoRecord(query.state.data)) {
+    return null;
+  }
   const latestSeq =
     options?.latestSeq !== undefined
       ? serializeLatestSeq(options.latestSeq)
@@ -81,6 +84,22 @@ function isPhotoRecordKey(queryKey: QueryKey): boolean {
     (domain === 'unified-search' && scope === 'sender-photos') ||
     (domain === 'calendar' && scope === 'attendee-photos')
   );
+}
+
+/**
+ * Returns true when a photo lookup snapshot is an empty plain record (`{}`) or
+ * an empty `Map`. Empty photo lookups have no offline rendering value (missing
+ * entries already fall back to initials) and must never be persisted into
+ * `cache.db` where they could mask freshly uploaded Contact photos.
+ */
+function isEmptyPhotoRecord(data: unknown): boolean {
+  if (data instanceof Map) {
+    return data.size === 0;
+  }
+  if (data !== null && typeof data === 'object' && !Array.isArray(data)) {
+    return Object.keys(data as Record<string, unknown>).length === 0;
+  }
+  return false;
 }
 
 /**
@@ -120,12 +139,13 @@ export async function hydrateQueryClientFromCache(
     }
     let data: unknown = snapshot.data;
     if (isPhotoRecordKey(snapshot.queryKey)) {
-      data = toPhotoRecord(snapshot.data);
-      if (data === null) {
+      const photoRecord = toPhotoRecord(snapshot.data);
+      if (photoRecord === null || Object.keys(photoRecord).length === 0) {
         skippedCount += 1;
         await cacheStore.deleteQuerySnapshot(snapshot.queryHash).catch(() => undefined);
         continue;
       }
+      data = photoRecord;
     }
     queryClient.setQueryData(snapshot.queryKey, data, {
       updatedAt: snapshot.dataUpdatedAt,
@@ -247,6 +267,17 @@ export function attachQueryCachePersistence(
       }
       const snapshot = buildSnapshotFromQuery(queryClient, query, { persistedAt: now() });
       if (!snapshot) {
+        if (
+          query.state.status === 'success' &&
+          isPhotoRecordKey(query.queryKey) &&
+          isEmptyPhotoRecord(query.state.data) &&
+          lastPersistedVersionByHash.has(query.queryHash)
+        ) {
+          lastPersistedVersionByHash.delete(query.queryHash);
+          pendingSnapshotsByHash.delete(query.queryHash);
+          pendingDeletes.add(query.queryHash);
+          scheduleMicrotaskFlush();
+        }
         return;
       }
       const versionKey = snapshotVersionKey(snapshot);

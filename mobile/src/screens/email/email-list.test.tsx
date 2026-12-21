@@ -5,6 +5,11 @@ import { Animated, Dimensions, PanResponder, StyleSheet } from 'react-native';
 import * as GestureHandler from 'react-native-gesture-handler';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 
+import {
+  clearAuthorizedImageCache,
+  RootProviders,
+  type AuthSessionState,
+} from '@/core';
 import { AppShell } from '@/navigation';
 import {
   createPendingChangesEngine,
@@ -40,6 +45,8 @@ import {
 } from './mail-preferences';
 
 import {
+  buildOwnMailAddressSet,
+  buildSenderPhotoTargetsForMailItems,
   chunkSenderPhotoRequests,
   followUpDrawerBadge,
   groupEmailListItems,
@@ -50,8 +57,10 @@ import {
   lookupMailSenderPhotosBatch,
   MAIL_QUERY_KEYS,
   normalizeConversationSummary,
+  normalizeMessageSummary,
   orderMailViews,
   resolveConfiguredSwipeAction,
+  resolveEmailRowCorrespondent,
   resolveRowAvatar,
   resolveSecondarySwipeActions,
   senderPhotoEmailKey,
@@ -522,6 +531,79 @@ describe('Wave 1 Email list domain logic (mail-queries)', () => {
     const merged = await lookupMailSenderPhotosBatch(fakeClient, items);
     expect(merged['email:user000@example.com']?.photo_url).toBe('/api/v1/contacts/cnt_000/photo');
     expect(merged['email:user200@example.com']?.photo_url).toBe('/api/v1/contacts/cnt_200/photo');
+  });
+
+  it('throws instead of returning empty {} when sender-photo lookup fails transiently or offline', async () => {
+    const targetItems = [
+      { from: { name: 'Maya Lin', address: 'maya@example.com' }, latestMessageId: 'msg_1' },
+    ];
+
+    // 1. Network / offline rejection must throw (never resolve to {}).
+    const offlineClient = {
+      POST: jest.fn(async () => {
+        throw new Error('Network request failed');
+      }),
+    } as unknown as OutpostApiClient;
+    await expect(lookupMailSenderPhotosBatch(offlineClient, targetItems)).rejects.toThrow(
+      'Network request failed',
+    );
+
+    // 2. Transient HTTP 503 must throw (and must NOT fire an extra addresses-only fallback).
+    const serverErrClient = {
+      POST: jest.fn(async () => ({
+        data: undefined,
+        error: { title: 'Service Unavailable' },
+        response: new Response(JSON.stringify({ title: 'Service Unavailable' }), { status: 503 }),
+      })),
+    } as unknown as OutpostApiClient;
+    await expect(lookupMailSenderPhotosBatch(serverErrClient, targetItems)).rejects.toThrow(
+      /503/,
+    );
+    expect(serverErrClient.POST).toHaveBeenCalledTimes(1);
+
+    // 3. HTTP 401 must throw (never resolve to {}).
+    const unauthClient = {
+      POST: jest.fn(async () => ({
+        data: undefined,
+        error: { title: 'Unauthorized' },
+        response: new Response(JSON.stringify({ title: 'Unauthorized' }), { status: 401 }),
+      })),
+    } as unknown as OutpostApiClient;
+    await expect(lookupMailSenderPhotosBatch(unauthClient, targetItems)).rejects.toThrow(/401/);
+
+    // 4. Multi-chunk: if chunk 1 succeeds with 0 photos and chunk 2 fails transiently, throw instead of caching {}.
+    const manyItems = Array.from({ length: 120 }, (_, idx) => ({
+      from: { name: `User ${idx}`, address: `u${String(idx).padStart(3, '0')}@example.com` },
+      latestMessageId: `msg_${String(idx).padStart(3, '0')}`,
+    }));
+    const partialEmptyFailClient = {
+      POST: jest.fn(
+        async (_path: string, init?: { body?: { addresses?: string[] } }) => {
+          const addresses = init?.body?.addresses ?? [];
+          if (addresses.includes('u000@example.com')) {
+            return {
+              data: { items: [] },
+              error: undefined,
+              response: new Response(JSON.stringify({ items: [] }), { status: 200 }),
+            };
+          }
+          throw new Error('chunk 2 timed out');
+        },
+      ),
+    } as unknown as OutpostApiClient;
+    await expect(lookupMailSenderPhotosBatch(partialEmptyFailClient, manyItems)).rejects.toThrow(
+      'chunk 2 timed out',
+    );
+
+    // 5. Genuine 200 OK with empty items resolves cleanly to {}.
+    const emptyOkClient = {
+      POST: jest.fn(async () => ({
+        data: { items: [] },
+        error: undefined,
+        response: new Response(JSON.stringify({ items: [] }), { status: 200 }),
+      })),
+    } as unknown as OutpostApiClient;
+    await expect(lookupMailSenderPhotosBatch(emptyOkClient, targetItems)).resolves.toEqual({});
   });
 
   it('invalidates ["mail", "sender-photos"] cache via invalidateMailSenderPhotos', async () => {
@@ -2404,6 +2486,281 @@ describe('EmailScreen live integration (grouped vs flat, Pending Changes swipes,
     } finally {
       await view.unmount();
       queryClient.clear();
+    }
+  });
+
+  it('forwards instanceUrl and Bearer auth from EmailListPane -> EmailRow under app_too_old and degraded compatibility states', async () => {
+    const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47]);
+    const compatStates: readonly { readonly label: string; readonly state: AuthSessionState; readonly token: string }[] = [
+      {
+        label: 'app_too_old',
+        state: {
+          status: 'app_too_old',
+          instanceUrl: 'https://outpost.example.com',
+          minMobileProtocolRevision: 9,
+        },
+        token: 'tok-app-too-old',
+      },
+      {
+        label: 'warn_app_update_soon',
+        state: {
+          status: 'signed_in',
+          instanceUrl: 'https://outpost.example.com',
+          familyId: 'fam_1',
+          protocolStatus: 'warn_app_update_soon',
+          capabilities: [],
+        },
+        token: 'tok-warn-app',
+      },
+      {
+        label: 'warn_server_update_soon',
+        state: {
+          status: 'signed_in',
+          instanceUrl: 'https://outpost.example.com',
+          familyId: 'fam_1',
+          protocolStatus: 'warn_server_update_soon',
+          capabilities: [],
+        },
+        token: 'tok-warn-server',
+      },
+    ];
+
+    const item = normalizeConversationSummary(
+      makeConversation({
+        id: 'thr_compat_photo',
+        latest_message_id: 'msg_compat_1',
+        from: { name: 'Maya Lin', address: 'maya@example.com' },
+        participants: [{ name: 'Maya Lin', address: 'maya@example.com' }],
+      }),
+    );
+
+    const photos: SenderPhotoRecord = {
+      [senderPhotoEmailKey('maya@example.com')]: {
+        email: 'maya@example.com',
+        contact_id: 'cnt_maya',
+        photo_url: '/api/v1/contacts/cnt_maya/photo?v=1',
+        source: 'contact',
+      },
+    };
+
+    for (const scenario of compatStates) {
+      clearAuthorizedImageCache();
+      const fetchCalls: { readonly url: string; readonly auth: string | null }[] = [];
+      const fakeFetch = jest.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const headers = new Headers(
+          typeof input !== 'string' && !(input instanceof URL) ? input.headers : init?.headers,
+        );
+        fetchCalls.push({
+          url: typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url,
+          auth: headers.get('authorization'),
+        });
+        return new Response(pngBytes, {
+          status: 200,
+          headers: { 'Content-Type': 'image/png' },
+        });
+      }) as unknown as typeof fetch;
+
+      const view = await render(
+        <RootProviders
+          authSession={{
+            state: scenario.state,
+            getAccessToken: () => scenario.token,
+            refreshSession: async () => ({ status: 'transient_error', error: new Error('unused') }),
+            signOut: async () => undefined,
+          }}
+        >
+          <EmailListPane
+            selection={{ kind: 'unified', id: 'all_inboxes' }}
+            items={[item]}
+            accounts={[]}
+            folders={[]}
+            views={[]}
+            senderPhotos={photos}
+            instanceUrl="https://outpost.example.com"
+            fetchImpl={fakeFetch}
+            selectedItemId={null}
+            selectedIds={new Set()}
+            rowDensity="comfortable"
+            showAvatars
+            swipeLeftConfig="archive"
+            swipeRightConfig="toggle_read"
+            isOffline={false}
+            isLoading={false}
+            hasMore={false}
+            onSelectItem={jest.fn()}
+            onToggleCheck={jest.fn()}
+            onLongPressItem={jest.fn()}
+            onClearSelection={jest.fn()}
+            onSelectAll={jest.fn()}
+            onExecuteSwipeAction={jest.fn()}
+            onBulkAction={jest.fn()}
+          />
+        </RootProviders>,
+      );
+
+      try {
+        await waitFor(() => {
+          expect(screen.getByTestId('email-avatar-image-thr_compat_photo').props.source).toEqual({
+            uri: 'data:image/png;base64,iVBORw==',
+          });
+        });
+        expect(fetchCalls).toEqual([
+          {
+            url: 'https://outpost.example.com/api/v1/contacts/cnt_maya/photo?v=1',
+            auth: `Bearer ${scenario.token}`,
+          },
+        ]);
+      } finally {
+        await view.unmount();
+      }
+    }
+  });
+
+  it('resolves the external correspondent for grouped conversation rows when the User sent the latest message', async () => {
+    const ownAddresses = buildOwnMailAddressSet(
+      [{ email: 'andrew@outpost.example' }],
+      ['alias@outpost.example'],
+    );
+
+    // 1. User sent the latest message in a 2-person thread -> pick Maya, omit User's sent messageId.
+    const repliedTwoParty = normalizeConversationSummary(
+      makeConversation({
+        id: 'thr_replied_maya',
+        latest_message_id: 'msg_user_reply_1',
+        from: { name: 'Andrew', address: 'andrew@outpost.example' },
+        participants: [
+          { name: 'Maya Lin', address: 'maya@example.com' },
+          { name: 'Andrew', address: 'andrew@outpost.example' },
+        ],
+      }),
+    );
+    expect(resolveEmailRowCorrespondent(repliedTwoParty, ownAddresses)).toEqual({
+      name: 'Maya Lin',
+      address: 'maya@example.com',
+    });
+
+    // 2. Multi-party thread where User sent the latest -> pick the newest external correspondent (Bob).
+    const repliedMultiParty = normalizeConversationSummary(
+      makeConversation({
+        id: 'thr_replied_multi',
+        latest_message_id: 'msg_user_reply_2',
+        from: { name: 'Andrew', address: 'ANDREW@outpost.example' },
+        participants: [
+          { name: 'Maya Lin', address: 'maya@example.com' },
+          { name: 'Bob Ross', address: 'bob@studio.example' },
+          { name: 'Andrew', address: 'andrew@outpost.example' },
+        ],
+      }),
+    );
+    expect(resolveEmailRowCorrespondent(repliedMultiParty, ownAddresses)).toEqual({
+      name: 'Bob Ross',
+      address: 'bob@studio.example',
+    });
+
+    // 3. Self-only thread -> falls back gracefully to User's own address.
+    const selfOnly = normalizeConversationSummary(
+      makeConversation({
+        id: 'thr_self_only',
+        latest_message_id: 'msg_self_1',
+        from: { name: 'Andrew', address: 'andrew@outpost.example' },
+        participants: [{ name: 'Andrew', address: 'andrew@outpost.example' }],
+      }),
+    );
+    expect(resolveEmailRowCorrespondent(selfOnly, ownAddresses)).toEqual({
+      name: 'Andrew',
+      address: 'andrew@outpost.example',
+    });
+
+    // 4. Flat mode keeps item.from as-is.
+    const flatUserMsg = normalizeMessageSummary(
+      makeMessage({
+        id: 'msg_flat_user',
+        from: { name: 'Andrew', address: 'andrew@outpost.example' },
+      }),
+    );
+    expect(resolveEmailRowCorrespondent(flatUserMsg, ownAddresses)).toEqual({
+      name: 'Andrew',
+      address: 'andrew@outpost.example',
+    });
+
+    // 5. Batch photo lookup targets external correspondent email without attaching User's sent latestMessageId.
+    const targets = buildSenderPhotoTargetsForMailItems([repliedTwoParty], ownAddresses);
+    expect(targets).toEqual([{ email: 'maya@example.com', messageId: undefined }]);
+
+    // 6. EmailListPane renders Maya's Contact photo (and Maya's initials when no photo) on a grouped row where User sent latest.
+    const accounts: components['schemas']['MailAccountResource'][] = [
+      {
+        id: 'mac_1',
+        name: 'Work',
+        email: 'andrew@outpost.example',
+        color: '#2563EB',
+        provider: 'generic',
+        protocol: 'imap',
+        auth_kind: 'password',
+        imap_host: 'imap.outpost.example',
+        imap_port: 993,
+        imap_security: 'tls',
+        imap_username: 'andrew@outpost.example',
+        has_smtp: true,
+        has_pinned_cert: false,
+        include_in_all_inboxes: true,
+        plain_text_default: false,
+        saves_sent_mail: true,
+        search_all_mail: false,
+        local_copy_window: '90d',
+        smtp_max_message_bytes: 25_000_000,
+        state: 'ready',
+        created_at: '2026-01-01T00:00:00Z',
+        updated_at: '2026-01-01T00:00:00Z',
+        etag: 'e1',
+      },
+    ];
+    const mayaPhoto = 'data:image/png;base64,iVBORw==';
+    const view = await render(
+      <ThemeProvider initialMode="light">
+        <EmailListPane
+          selection={{ kind: 'unified', id: 'all_inboxes' }}
+          items={[repliedTwoParty, repliedMultiParty]}
+          accounts={accounts}
+          folders={[]}
+          views={[]}
+          senderPhotos={{
+            [senderPhotoEmailKey('maya@example.com')]: {
+              email: 'maya@example.com',
+              contact_id: 'cnt_maya',
+              photo_url: mayaPhoto,
+              source: 'contact',
+            },
+          }}
+          selectedItemId={null}
+          selectedIds={new Set()}
+          rowDensity="comfortable"
+          showAvatars
+          swipeLeftConfig="archive"
+          swipeRightConfig="toggle_read"
+          isOffline={false}
+          isLoading={false}
+          hasMore={false}
+          onSelectItem={jest.fn()}
+          onToggleCheck={jest.fn()}
+          onLongPressItem={jest.fn()}
+          onClearSelection={jest.fn()}
+          onSelectAll={jest.fn()}
+          onExecuteSwipeAction={jest.fn()}
+          onBulkAction={jest.fn()}
+        />
+      </ThemeProvider>,
+    );
+
+    try {
+      // Maya's row gets Maya's Contact photo (not Andrew's initials).
+      expect(screen.getByTestId('email-avatar-image-thr_replied_maya').props.source).toEqual({
+        uri: mayaPhoto,
+      });
+      // Bob's row (no photo yet) gets Bob's initials "BR" (not Andrew's "A").
+      expect(screen.getByTestId('email-avatar-initials-thr_replied_multi').props.children).toBe('BR');
+    } finally {
+      await view.unmount();
     }
   });
 });

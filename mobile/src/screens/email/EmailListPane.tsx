@@ -50,6 +50,7 @@ import { EmailBulkBar } from './EmailBulkBar';
 import { EmailRow } from './EmailRow';
 import type { MailRowDensity } from './mail-preferences';
 import {
+  buildOwnMailAddressSet,
   buildSnoozePresets,
   canOverrideMailView,
   folderDisplayLabel,
@@ -57,6 +58,8 @@ import {
   groupEmailListItems,
   isMultiAccountSelection,
   isPinnedFirstSelection,
+  normalizeSenderEmail,
+  resolveEmailRowCorrespondent,
   resolveFolderRole,
   resolveRowAvatar,
   serializeMailSelection,
@@ -91,8 +94,11 @@ export interface EmailListPaneProps {
   readonly followUpsWaiting?: readonly MailFollowUpResource[];
   readonly waitingToSendItems?: readonly WaitingToSendItemSummary[];
   readonly senderPhotos?: SenderPhotoRecord;
+  readonly ownAddresses?: ReadonlySet<string>;
   readonly remoteImageAllowlist?: ReadonlySet<string>;
   readonly instanceUrl?: string | null;
+  readonly getAccessToken?: () => Promise<string | null>;
+  readonly fetchImpl?: typeof fetch;
   readonly selectedItemId: string | null;
   readonly selectedIds: ReadonlySet<string>;
   readonly sort?: MailListSort;
@@ -281,7 +287,10 @@ export function EmailListPane({
   followUpsWaiting = [],
   waitingToSendItems = [],
   senderPhotos,
+  ownAddresses,
   instanceUrl,
+  getAccessToken,
+  fetchImpl,
   selectedItemId,
   selectedIds,
   sort = 'default',
@@ -503,11 +512,21 @@ export function EmailListPane({
     [onOpenDraft],
   );
 
+  const resolvedOwnAddresses = useMemo(
+    () => ownAddresses ?? buildOwnMailAddressSet(accounts),
+    [accounts, ownAddresses],
+  );
+
   const renderStandardRow = useCallback(
     (item: EmailListItem, isLast: boolean) => {
+      const correspondent = resolveEmailRowCorrespondent(item, resolvedOwnAddresses);
+      const correspondentEmail = normalizeSenderEmail(correspondent?.address);
+      const latestFromEmail = normalizeSenderEmail(item.from?.address);
+      const isLatestFromCorrespondent =
+        !correspondentEmail || !latestFromEmail || correspondentEmail === latestFromEmail;
       const avatar = resolveRowAvatar({
-        sender: item.from,
-        messageId: item.latestMessageId,
+        sender: correspondent,
+        messageId: isLatestFromCorrespondent ? item.latestMessageId : null,
         photos: senderPhotos,
         dmarcPassed: item.dmarcPassed,
         instanceUrl,
@@ -523,6 +542,10 @@ export function EmailListPane({
           rowDensity={rowDensity}
           showAvatar={showAvatars}
           avatar={avatar}
+          avatarSender={correspondent}
+          instanceUrl={instanceUrl}
+          getAccessToken={getAccessToken}
+          fetchImpl={fetchImpl}
           showAccountColorBar={showAccountColorBar}
           accountColor={accountColorMap.get(item.accountId)}
           folderRole={folderRole}
@@ -542,7 +565,9 @@ export function EmailListPane({
     },
     [
       accountColorMap,
+      fetchImpl,
       folderRole,
+      getAccessToken,
       handleOpenDraftFromRow,
       handleOpenSwipeChange,
       handleRowSwipeAction,
@@ -554,6 +579,7 @@ export function EmailListPane({
       onSelectItem,
       onToggleCheck,
       openSwipe,
+      resolvedOwnAddresses,
       rowDensity,
       selectedIds,
       selectedItemId,
@@ -806,6 +832,8 @@ export function EmailListPane({
   const listExtraData = useMemo(
     () => ({
       senderPhotos,
+      resolvedOwnAddresses,
+      instanceUrl,
       selectedItemId,
       selectedIds,
       openSwipe,
@@ -820,9 +848,11 @@ export function EmailListPane({
     }),
     [
       collapsedSections,
+      instanceUrl,
       isDark,
       isOffline,
       openSwipe,
+      resolvedOwnAddresses,
       rowDensity,
       selectedIds,
       selectedItemId,

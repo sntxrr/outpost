@@ -357,6 +357,79 @@ describe('Cache SQLite database and TanStack Query persistence (ADR-0036)', () =
     }
   });
 
+  it('never persists empty {} or empty Map photo lookup snapshots and drops legacy empty photo snapshots on hydration', async () => {
+    const driver = createNodeSqliteDriver();
+    const { store } = await openCacheDatabase({ dbPath: path.join(tempDir, 'empty-photo-cache.db'), driver });
+    const writer = new QueryClient();
+    const reader = new QueryClient();
+    const persistence = attachQueryCachePersistence(writer, store);
+    try {
+      const mailEmptyObjKey = ['mail', 'sender-photos', 'maya@example.com|msg_1'] as const;
+      const searchEmptyMapKey = ['unified-search', 'sender-photos', 'maya@example.com|'] as const;
+      const calEmptyObjKey = ['calendar', 'attendee-photos', 'maya@example.com'] as const;
+      const nonEmptyKey = ['mail', 'sender-photos', 'ada@example.com|msg_2'] as const;
+      const adaEntry = {
+        source: 'contact',
+        email: 'ada@example.com',
+        photo_url: '/api/v1/contacts/cnt_ada/photo?v=1',
+        contact_id: 'cnt_ada',
+      };
+
+      writer.setQueryData(mailEmptyObjKey, {});
+      writer.setQueryData(searchEmptyMapKey, new Map());
+      writer.setQueryData(calEmptyObjKey, {});
+      writer.setQueryData(nonEmptyKey, { 'email:ada@example.com': adaEntry });
+      await persistence.flush();
+
+      // persistQueryToCache and persistAll must also skip empty photo lookups.
+      expect(await persistQueryToCache(writer, store, mailEmptyObjKey)).toBe(false);
+      expect(await persistence.persistAll()).toBe(1);
+
+      const persistedKeys = (await store.listQuerySnapshots()).map((row) => row.queryKey);
+      expect(persistedKeys).toEqual([[...nonEmptyKey]]);
+
+      // Transitioning a previously persisted photo lookup to {} removes the stale snapshot instead of saving {}.
+      writer.setQueryData(nonEmptyKey, {});
+      await persistence.flush();
+      expect(await store.listQuerySnapshots()).toEqual([]);
+
+      await persistence.dispose();
+
+      // Simulate legacy cache.db rows containing empty {} / empty Map photo snapshots from an older build.
+      await store.saveQuerySnapshots([
+        {
+          queryHash: hashKey(mailEmptyObjKey),
+          queryKey: mailEmptyObjKey,
+          data: {},
+          dataUpdatedAt: 1_766_060_010_000,
+          etag: null,
+          latestSeq: null,
+          persistedAt: '2026-12-20T00:00:00.000Z',
+        },
+        {
+          queryHash: hashKey(searchEmptyMapKey),
+          queryKey: searchEmptyMapKey,
+          data: new Map(),
+          dataUpdatedAt: 1_766_060_011_000,
+          etag: null,
+          latestSeq: null,
+          persistedAt: '2026-12-20T00:00:00.000Z',
+        },
+      ]);
+
+      const hydrated = await hydrateQueryClientFromCache(reader, store);
+      expect(hydrated).toEqual({ hydratedCount: 0, skippedCount: 2 });
+      expect(reader.getQueryData(mailEmptyObjKey)).toBeUndefined();
+      expect(reader.getQueryData(searchEmptyMapKey)).toBeUndefined();
+      expect(await store.listQuerySnapshots()).toEqual([]);
+    } finally {
+      await persistence.dispose().catch(() => undefined);
+      writer.clear();
+      reader.clear();
+      await store.close();
+    }
+  });
+
   it('propagates non-corruption errors (e.g. SQLITE_BUSY) on open without deleting cache.db', async () => {
     const cachePath = path.join(tempDir, 'busy-cache.db');
     let deleted = false;

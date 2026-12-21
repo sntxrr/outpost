@@ -961,6 +961,84 @@ export function normalizeSenderEmail(raw?: string | null): string {
   return (raw ?? '').trim().toLowerCase();
 }
 
+/**
+ * Builds the normalized set of the User's own email addresses (connected Mail
+ * Accounts plus optional User profile / Sending Identity emails) for resolving
+ * the external correspondent in grouped conversation rows.
+ */
+export function buildOwnMailAddressSet(
+  accounts: readonly Pick<MailAccountResource, 'email'>[],
+  extraOwnAddresses?: readonly (string | null | undefined)[],
+): ReadonlySet<string> {
+  const own = new Set<string>();
+  for (const account of accounts) {
+    const normalized = normalizeSenderEmail(account.email);
+    if (normalized) {
+      own.add(normalized);
+    }
+  }
+  if (extraOwnAddresses) {
+    for (const raw of extraOwnAddresses) {
+      const normalized = normalizeSenderEmail(raw);
+      if (normalized) {
+        own.add(normalized);
+      }
+    }
+  }
+  return own;
+}
+
+/**
+ * Resolves the primary avatar person for an Email list row.
+ *
+ * In grouped conversation rows where the User sent the latest message (`item.from`
+ * matches `ownAddresses`), selects the most recent external correspondent from
+ * `item.participants` (server-ordered oldest-first) so the row displays the
+ * correspondent's Contact photo / initials rather than the User's own address.
+ * For flat rows, single-sender rows, or self-only threads, returns `item.from`
+ * (or the first participant when `item.from` is absent).
+ */
+export function resolveEmailRowCorrespondent(
+  item: Pick<EmailListItem, 'from'> & Partial<Pick<EmailListItem, 'mode' | 'participants'>>,
+  ownAddresses?: ReadonlySet<string> | null,
+): MailAddress | null {
+  const participants = item.participants ?? [];
+  const latest = item.from ?? participants[0] ?? null;
+  if (item.mode !== 'grouped' || !ownAddresses || ownAddresses.size === 0) {
+    return latest;
+  }
+  const latestEmail = normalizeSenderEmail(latest?.address);
+  if (latestEmail && !ownAddresses.has(latestEmail)) {
+    return latest;
+  }
+  for (let i = participants.length - 1; i >= 0; i -= 1) {
+    const candidate = participants[i];
+    const addr = normalizeSenderEmail(candidate?.address);
+    if (addr && !ownAddresses.has(addr)) {
+      return candidate!;
+    }
+  }
+  return latest;
+}
+
+export function buildSenderPhotoTargetsForMailItems(
+  items: readonly (Pick<EmailListItem, 'from' | 'latestMessageId'> &
+    Partial<Pick<EmailListItem, 'mode' | 'participants'>>)[],
+  ownAddresses?: ReadonlySet<string> | null,
+): SenderPhotoTarget[] {
+  return items.map((item) => {
+    const correspondent = resolveEmailRowCorrespondent(item, ownAddresses);
+    const correspondentEmail = normalizeSenderEmail(correspondent?.address);
+    const latestFromEmail = normalizeSenderEmail(item.from?.address);
+    const isLatestFromCorrespondent =
+      !correspondentEmail || !latestFromEmail || correspondentEmail === latestFromEmail;
+    return {
+      email: correspondent?.address,
+      messageId: isLatestFromCorrespondent ? item.latestMessageId : undefined,
+    };
+  });
+}
+
 export function senderInitials(addr?: MailAddress | null): string {
   const name = addr?.name?.trim();
   if (name) {
@@ -1884,6 +1962,19 @@ export async function applyMailViewManualOverride(
   }
 }
 
+function shouldRetrySenderPhotosAddressesOnly(
+  status: number,
+  batch: SenderPhotoBatch,
+): boolean {
+  if (batch.addresses.length === 0 || batch.messageIds.length === 0) {
+    return false;
+  }
+  // Retry addresses-only for client/missing-message errors (e.g. a deleted
+  // message_id caused 404/400) so Contact photos survive, but never retry
+  // transient auth/rate-limit/timeout/server failures.
+  return status >= 400 && status < 500 && status !== 401 && status !== 408 && status !== 429;
+}
+
 export async function lookupSenderPhotosForTargets(
   apiClient: OutpostApiClient,
   targets: readonly SenderPhotoTarget[],
@@ -1905,9 +1996,7 @@ export async function lookupSenderPhotosForTargets(
       if (res.response.ok && res.data?.items) {
         return res.data.items;
       }
-      // If a combined batch fails (e.g. a deleted message_id caused 404/4xx),
-      // retry with addresses alone so Contact photos still survive.
-      if (batch.addresses.length > 0 && batch.messageIds.length > 0) {
+      if (shouldRetrySenderPhotosAddressesOnly(res.response.status, batch)) {
         const fallbackRes = await apiClient.POST('/api/v1/mail/sender-photos', {
           body: { addresses: [...batch.addresses] },
           signal,
@@ -1915,30 +2004,46 @@ export async function lookupSenderPhotosForTargets(
         if (fallbackRes.response.ok && fallbackRes.data?.items) {
           return fallbackRes.data.items;
         }
+        throw new Error(
+          `Sender photo lookup failed (${fallbackRes.response.status})`,
+        );
       }
-      return [];
+      throw new Error(`Sender photo lookup failed (${res.response.status})`);
     }),
   );
   const merged: SenderPhoto[] = [];
+  let succeededCount = 0;
+  let firstError: unknown;
+  let hasFailure = false;
   for (const outcome of settled) {
     if (outcome.status === 'fulfilled') {
+      succeededCount += 1;
       merged.push(...outcome.value);
+    } else if (!hasFailure) {
+      hasFailure = true;
+      firstError = outcome.reason;
     }
+  }
+  // Never resolve empty `{}` when transient/offline failures occurred so TanStack
+  // Query does not cache `{}` or clobber previously loaded avatars.
+  if (succeededCount === 0 || (hasFailure && merged.length === 0)) {
+    throw firstError instanceof Error
+      ? firstError
+      : new Error(String(firstError ?? 'Sender photo lookup failed'));
   }
   return indexSenderPhotos(merged);
 }
 
 export async function lookupMailSenderPhotosBatch(
   apiClient: OutpostApiClient,
-  items: readonly Pick<EmailListItem, 'from' | 'latestMessageId'>[],
+  items: readonly (Pick<EmailListItem, 'from' | 'latestMessageId'> &
+    Partial<Pick<EmailListItem, 'mode' | 'participants'>>)[],
   signal?: AbortSignal,
+  ownAddresses?: ReadonlySet<string> | null,
 ): Promise<SenderPhotoRecord> {
   return lookupSenderPhotosForTargets(
     apiClient,
-    items.map((item) => ({
-      email: item.from?.address,
-      messageId: item.latestMessageId,
-    })),
+    buildSenderPhotoTargetsForMailItems(items, ownAddresses),
     signal,
   );
 }

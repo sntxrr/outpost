@@ -17,9 +17,15 @@ import {
   AuthorizedImage,
   clearAuthorizedImageCache,
   evictAuthorizedImageCache,
+  notifyAuthorizedImageAuthRefreshed,
   resolveAuthorizedImageTarget,
   sanitizeSvgXml,
 } from './AuthorizedImage';
+import { createHostHttpScheduler, createPrioritizedHostFetch } from './http';
+import { MobileRuntimeProvider, type MobileRuntimeContextValue } from './mobile-runtime-context';
+import { RootProviders, createRuntimeApiFetch } from './root-providers';
+import { createInstanceReachabilityTracker } from '../sync';
+import type { AuthSignOutController } from '../auth';
 
 let mockSvgXmlOverride: ((props: XmlProps) => React.ReactNode) | null = null;
 
@@ -690,5 +696,302 @@ describe('AuthorizedImage (Spec #13 & #1111)', () => {
       await storage.close();
       await rm(tempDir, { recursive: true, force: true });
     }
+  });
+
+  it('retries once on 401 via refreshSession, cancels the 401 body to free HostHttpScheduler slots, and does not loop on repeated 401', async () => {
+    const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47]);
+    const scheduler = createHostHttpScheduler({ maxConcurrentPerHost: 1, reservedCriticalSlotsPerHost: 0 });
+    const receivedAuthHeaders: (string | null)[] = [];
+    let bodyCancelledCount = 0;
+
+    const rawFetch = jest.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const headers = new Headers(
+        typeof input !== 'string' && !(input instanceof URL) ? input.headers : init?.headers,
+      );
+      const auth = headers.get('authorization');
+      receivedAuthHeaders.push(auth);
+      if (auth === 'Bearer expired-token') {
+        const body = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode('{"title":"Unauthorized"}'));
+          },
+          cancel() {
+            bodyCancelledCount += 1;
+          },
+        });
+        return new Response(body, {
+          status: 401,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response(pngBytes, {
+        status: 200,
+        headers: { 'Content-Type': 'image/png' },
+      });
+    }) as unknown as typeof fetch;
+
+    const prioritizedFetch = createPrioritizedHostFetch({
+      scheduler,
+      baseFetch: rawFetch,
+      unreadBodyReleaseMs: 30_000,
+    });
+
+    const refreshSession = jest.fn(async () => ({
+      status: 'ok' as const,
+      accessToken: 'fresh-token',
+      accessExpiresAt: '2026-12-22T00:00:00Z',
+    }));
+
+    const view = await render(
+      <AuthorizedImage
+        testID="retry-401-photo"
+        uri="/api/v1/contacts/cnt_401/photo"
+        instanceUrl="https://outpost.example.test"
+        getAccessToken={async () => 'expired-token'}
+        refreshSession={refreshSession}
+        fetchImpl={prioritizedFetch}
+        fallback={<Text testID="retry-401-fallback">AL</Text>}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('retry-401-photo').props.source).toEqual({
+        uri: 'data:image/png;base64,iVBORw==',
+      });
+    });
+
+    expect(refreshSession).toHaveBeenCalledTimes(1);
+    expect(receivedAuthHeaders).toEqual(['Bearer expired-token', 'Bearer fresh-token']);
+    expect(bodyCancelledCount).toBe(1);
+    expect(scheduler.getHostStats('outpost.example.test')).toEqual({
+      active: 0,
+      activeBackground: 0,
+      queued: 0,
+    });
+    await view.unmount();
+
+    // Repeated 401 after refresh stops after one retry and frees the scheduler slot immediately.
+    clearAuthorizedImageCache();
+    let double401Cancels = 0;
+    const always401Raw = jest.fn(async () => {
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode('{"title":"Still unauthorized"}'));
+        },
+        cancel() {
+          double401Cancels += 1;
+        },
+      });
+      return new Response(body, { status: 401 });
+    }) as unknown as typeof fetch;
+    const always401Prioritized = createPrioritizedHostFetch({
+      scheduler,
+      baseFetch: always401Raw,
+      unreadBodyReleaseMs: 30_000,
+    });
+    const refreshOnce = jest.fn(async () => ({
+      status: 'ok' as const,
+      accessToken: 'still-bad-token',
+      accessExpiresAt: '2026-12-22T00:00:00Z',
+    }));
+
+    const view2 = await render(
+      <AuthorizedImage
+        testID="double-401-photo"
+        uri="/api/v1/contacts/cnt_401_twice/photo"
+        instanceUrl="https://outpost.example.test"
+        getAccessToken={async () => 'expired-token'}
+        refreshSession={refreshOnce}
+        fetchImpl={always401Prioritized}
+        fallback={<Text testID="double-401-fallback">FB</Text>}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('double-401-fallback')).toBeTruthy();
+      expect(always401Raw).toHaveBeenCalledTimes(2);
+    });
+    expect(refreshOnce).toHaveBeenCalledTimes(1);
+    expect(double401Cancels).toBe(2);
+    expect(scheduler.getHostStats('outpost.example.test')).toEqual({
+      active: 0,
+      activeBackground: 0,
+      queued: 0,
+    });
+    await view2.unmount();
+  });
+
+  it('uses mobileRuntime.apiFetch (createRuntimeApiFetch + HostHttpScheduler) for 401 refresh and immediately releases slots on 404 errors', async () => {
+    const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47]);
+    const scheduler = createHostHttpScheduler({ maxConcurrentPerHost: 1, reservedCriticalSlotsPerHost: 0 });
+    const reachability = createInstanceReachabilityTracker();
+    let cancelled404 = 0;
+
+    const rawFetch = jest.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const req = input instanceof Request ? input : new Request(input, init);
+      const url = req.url;
+      if (url.includes('cnt_404_slot')) {
+        const body = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode('{"title":"Not found"}'));
+          },
+          cancel() {
+            cancelled404 += 1;
+          },
+        });
+        return new Response(body, { status: 404, headers: { 'Content-Type': 'application/json' } });
+      }
+      if (req.headers.get('authorization') === 'Bearer stale-tok') {
+        return new Response('{"title":"Unauthorized"}', { status: 401 });
+      }
+      return new Response(pngBytes, { status: 200, headers: { 'Content-Type': 'image/png' } });
+    }) as unknown as typeof fetch;
+
+    const signOutController = {
+      handleApiAuthFailure: jest.fn(async () => ({
+        action: 'retry_with_token' as const,
+        accessToken: 'refreshed-tok',
+        wiped: false,
+      })),
+    } as unknown as AuthSignOutController;
+
+    const apiFetch = createRuntimeApiFetch({
+      baseFetch: rawFetch,
+      protocolRevision: 3,
+      reachability,
+      signOutController,
+      scheduler,
+    });
+
+    const runtimeValue: MobileRuntimeContextValue = {
+      ready: true,
+      credentialsTemporarilyUnavailable: false,
+      authStore: null,
+      signOutController,
+      apiFetch,
+      httpScheduler: scheduler,
+      storage: null,
+      syncEngine: null,
+      queueEngine: null,
+      queueRegistry: null,
+      appearanceCache: null,
+      userProfile: null,
+      refreshUserProfile: async () => true,
+      retryCredentialUnlock: async () => undefined,
+    };
+
+    const view = await render(
+      <RootProviders
+        authSession={{
+          state: {
+            status: 'signed_in',
+            instanceUrl: 'https://outpost.example.test',
+            familyId: 'fam_1',
+            protocolStatus: 'compatible',
+            capabilities: [],
+          },
+          getAccessToken: async () => 'stale-tok',
+          refreshSession: async () => ({ status: 'transient_error', error: new Error('unused') }),
+          signOut: async () => undefined,
+        }}
+      >
+        <MobileRuntimeProvider value={runtimeValue}>
+          <AuthorizedImage
+            testID="runtime-404-photo"
+            uri="/api/v1/contacts/cnt_404_slot/photo"
+            fallback={<Text testID="runtime-404-fallback">NF</Text>}
+          />
+          <AuthorizedImage
+            testID="runtime-401-photo"
+            uri="/api/v1/contacts/cnt_runtime_401/photo"
+            fallback={<Text testID="runtime-401-fallback">RT</Text>}
+          />
+        </MobileRuntimeProvider>
+      </RootProviders>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('runtime-404-fallback')).toBeTruthy();
+      expect(screen.getByTestId('runtime-401-photo').props.source).toEqual({
+        uri: 'data:image/png;base64,iVBORw==',
+      });
+    });
+
+    expect(signOutController.handleApiAuthFailure).toHaveBeenCalledTimes(1);
+    expect(cancelled404).toBe(1);
+    expect(scheduler.getHostStats('outpost.example.test')).toEqual({
+      active: 0,
+      activeBackground: 0,
+      queued: 0,
+    });
+    await view.unmount();
+  });
+
+  it('clears failed state on notifyAuthorizedImageAuthRefreshed without re-fetching already-cached healthy images', async () => {
+    const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47]);
+    let failContactB = true;
+    const callsByUrl: Record<string, number> = {};
+
+    const fetchMock = jest.fn(async (url: RequestInfo | URL) => {
+      const key = String(url);
+      callsByUrl[key] = (callsByUrl[key] ?? 0) + 1;
+      if (key.includes('cnt_auth_b') && failContactB) {
+        return {
+          ok: false,
+          status: 401,
+          headers: { get: () => null },
+          arrayBuffer: async () => new ArrayBuffer(0),
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        headers: {
+          get: (n: string) => (n.toLowerCase() === 'content-type' ? 'image/png' : null),
+        },
+        arrayBuffer: async () => pngBytes.buffer,
+      };
+    }) as unknown as typeof fetch;
+
+    const view = await render(
+      <>
+        <AuthorizedImage
+          testID="auth-refresh-a"
+          uri="/api/v1/contacts/cnt_auth_a/photo"
+          instanceUrl="https://outpost.example.test"
+          getAccessToken={async () => 'tok-1'}
+          fetchImpl={fetchMock}
+          fallback={<Text testID="auth-refresh-fb-a">AA</Text>}
+        />
+        <AuthorizedImage
+          testID="auth-refresh-b"
+          uri="/api/v1/contacts/cnt_auth_b/photo"
+          instanceUrl="https://outpost.example.test"
+          getAccessToken={async () => 'tok-1'}
+          fetchImpl={fetchMock}
+          fallback={<Text testID="auth-refresh-fb-b">BB</Text>}
+        />
+      </>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('auth-refresh-a')).toBeTruthy();
+      expect(screen.getByTestId('auth-refresh-fb-b')).toBeTruthy();
+    });
+
+    failContactB = false;
+    await act(async () => {
+      notifyAuthorizedImageAuthRefreshed();
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId('auth-refresh-b').props.source).toEqual({
+        uri: 'data:image/png;base64,iVBORw==',
+      });
+    });
+    // Contact A stayed cached and was NOT re-fetched; Contact B cleared its failure latch and succeeded.
+    expect(callsByUrl['https://outpost.example.test/api/v1/contacts/cnt_auth_a/photo']).toBe(1);
+    expect(callsByUrl['https://outpost.example.test/api/v1/contacts/cnt_auth_b/photo']).toBe(2);
+    await view.unmount();
   });
 });
