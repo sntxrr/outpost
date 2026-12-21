@@ -4,6 +4,8 @@ import type { MailAccount } from '../mail/api';
 import type { OutboxEntry } from '../mail/outbox/outbox-query';
 import type { MailRuleRun } from '../mail/rule-runs-query';
 import {
+  ADMIN_MOBILE_PUSH_NOTICE_PREFIX,
+  buildAdminMobilePushNotifications,
   buildAdminStorageNotifications,
   buildAdminSystemNotifications,
   buildCalendarReminderNotifications,
@@ -776,5 +778,138 @@ describe('notification filtering, grouping, tone, and dismissal pruning', () => 
         notification_tag: 'outpost-mail-followup-mfu_01',
       },
     ]);
+  });
+
+  it('builds non-dismissible revoked alert and revision-dismissible plain-text operator notices for Admin mobile push', () => {
+    expect(buildAdminMobilePushNotifications(undefined)).toEqual([]);
+    expect(buildAdminMobilePushNotifications({
+      status: 'disabled',
+      managed_by_config: false,
+      locked: false,
+      contact_email: '',
+      contact_email_locked: false,
+      using_custom_relay: false,
+      notices: [],
+    })).toEqual([]);
+
+    const revoked = buildAdminMobilePushNotifications({
+      status: 'revoked',
+      managed_by_config: false,
+      locked: false,
+      contact_email: 'ops@example.test',
+      contact_email_locked: false,
+      using_custom_relay: false,
+      relay_instance_id: 'rly_123',
+      revoked_at: '2026-12-20T18:00:00Z',
+      revoked_reason: 'Repeated rate-limit violations <script>alert(1)</script>.',
+      notices: [],
+    });
+    expect(revoked).toHaveLength(1);
+    expect(revoked[0]).toMatchObject({
+      id: 'admin:mobile-push-revoked',
+      group: 'admin',
+      tone: 'error',
+      title: 'Mobile push access revoked',
+      destination: { to: '/admin/general', hash: 'mobile-push' },
+      testID: 'notification-admin-mobile-push-revoked',
+      dismissible: false,
+    });
+    expect(revoked[0]!.detail).toContain('Repeated rate-limit violations <script>alert(1)</script>.');
+    expect(isNotificationDismissible(revoked[0]!)).toBe(false);
+    expect(buildNotificationDismissalInputs(revoked)).toEqual([]);
+
+    // Generic relay wire text does not repeat itself awkwardly in the Bell detail.
+    const genericRevoked = buildAdminMobilePushNotifications({
+      status: 'revoked',
+      managed_by_config: false,
+      locked: false,
+      contact_email: '',
+      contact_email_locked: false,
+      using_custom_relay: false,
+      relay_instance_id: 'rly_123',
+      revoked_at: '2026-12-20T18:00:00Z',
+      revoked_reason: 'instance has been revoked',
+      notices: [],
+    });
+    expect(genericRevoked[0]!.detail).toBe(
+      'Mobile push access was revoked by the Push Relay. Delivery retries are halted.',
+    );
+
+    // Even if a dismissal map contains the ID, non-dismissible items stay active.
+    const filteredRevoked = filterDismissedNotifications(revoked, {
+      'admin:mobile-push-revoked': revoked[0]!.revision,
+    });
+    expect(filteredRevoked.active).toHaveLength(1);
+    expect(filteredRevoked.dismissedCount).toBe(0);
+
+    // Operator notices are dismissible by revision, capped at 5, skip empty text,
+    // and keep both item_id (<= 256 bytes) and revision (<= 512 bytes) within server limits.
+    const longUnicodeText = '⚠️'.repeat(250); // 500 UTF-16 code units, >1000 UTF-8 bytes
+    const longUnicodeID = '📢'.repeat(80); // 80 emojis = 320 UTF-8 bytes (> 256-byte item_id cap)
+    const noticedV1 = buildAdminMobilePushNotifications({
+      status: 'enabled',
+      managed_by_config: false,
+      locked: false,
+      contact_email: '',
+      contact_email_locked: false,
+      using_custom_relay: false,
+      relay_instance_id: 'rly_123',
+      notices: [
+        { id: 'n-1', text: 'Maintenance <b>window</b> at 03:00 UTC.', published_at: '2026-12-20T01:00:00Z' },
+        { id: longUnicodeID, text: longUnicodeText, published_at: '2026-12-20T01:05:00Z' },
+        { id: 'n-blank', text: '   ', published_at: '2026-12-20T01:06:00Z' },
+        { id: 'n-3', text: 'Notice 3', published_at: '2026-12-20T01:07:00Z' },
+        { id: 'n-4', text: 'Notice 4', published_at: '2026-12-20T01:08:00Z' },
+        { id: 'n-5', text: 'Notice 5', published_at: '2026-12-20T01:09:00Z' },
+        { id: 'n-6', text: 'Notice 6 should be capped', published_at: '2026-12-20T01:10:00Z' },
+      ],
+    });
+    expect(noticedV1).toHaveLength(5);
+    expect(noticedV1[0]!.id).toBe(`${ADMIN_MOBILE_PUSH_NOTICE_PREFIX}n-1`);
+    expect(noticedV1[1]!.id.startsWith(`${ADMIN_MOBILE_PUSH_NOTICE_PREFIX}h:`)).toBe(true);
+    expect(new TextEncoder().encode(noticedV1[1]!.id).length).toBeLessThanOrEqual(256);
+    expect(new TextEncoder().encode(noticedV1[1]!.revision).length).toBeLessThanOrEqual(512);
+    expect(noticedV1.slice(2).map((n) => n.id)).toEqual([
+      `${ADMIN_MOBILE_PUSH_NOTICE_PREFIX}n-3`,
+      `${ADMIN_MOBILE_PUSH_NOTICE_PREFIX}n-4`,
+      `${ADMIN_MOBILE_PUSH_NOTICE_PREFIX}n-5`,
+    ]);
+    expect(noticedV1[0]).toMatchObject({
+      id: `${ADMIN_MOBILE_PUSH_NOTICE_PREFIX}n-1`,
+      group: 'admin',
+      tone: 'info',
+      title: 'Push Relay notice',
+      detail: 'Maintenance <b>window</b> at 03:00 UTC.',
+      destination: { to: '/admin/general', hash: 'mobile-push' },
+      testID: 'notification-admin-mobile-push-notice-n-1',
+    });
+    expect(isNotificationDismissible(noticedV1[0]!)).toBe(true);
+
+    // Dismissing v1 hides it, while a new revision for the same notice ID resurfaces it.
+    const dismissedV1 = { [noticedV1[0]!.id]: noticedV1[0]!.revision };
+    expect(filterDismissedNotifications([noticedV1[0]!], dismissedV1).active).toEqual([]);
+    const noticedV2 = buildAdminMobilePushNotifications({
+      status: 'enabled',
+      managed_by_config: false,
+      locked: false,
+      contact_email: '',
+      contact_email_locked: false,
+      using_custom_relay: false,
+      relay_instance_id: 'rly_123',
+      notices: [
+        { id: 'n-1', text: 'Updated maintenance window at 04:00 UTC.', published_at: '2026-12-20T02:00:00Z' },
+      ],
+    });
+    expect(noticedV2[0]!.revision).not.toBe(noticedV1[0]!.revision);
+    expect(filterDismissedNotifications(noticedV2, dismissedV1).active).toHaveLength(1);
+
+    // Retired operator notices prune stale dismissals using the shared prefix constant.
+    expect(
+      staleDismissedIDsForLoadedSources(
+        [{ item_id: noticedV1[0]!.id, dismissed_at: '2026-12-20T01:05:00Z' }],
+        [{ prefix: ADMIN_MOBILE_PUSH_NOTICE_PREFIX, updatedAt: Date.parse('2026-12-20T03:00:00Z') }],
+        [],
+      ),
+    ).toEqual([noticedV1[0]!.id]);
   });
 });

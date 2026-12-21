@@ -189,6 +189,18 @@ function NotificationRow({
         </Link>
       );
       break;
+    case '/admin/general':
+      link = (
+        <Link
+          to="/admin/general"
+          hash={item.destination.hash}
+          className="notifications-item-link"
+          onClick={handleLinkClick}
+        >
+          {content}
+        </Link>
+      );
+      break;
     case '/admin/storage':
       link = (
         <Link to="/admin/storage" className="notifications-item-link" onClick={handleLinkClick}>

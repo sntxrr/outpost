@@ -1,11 +1,11 @@
 /*
  * Admin -> General: Mobile push notifications section (separate from Web Push).
  *
- * Screen-first prototype built on the real route and components so #1179 can
- * wire GET /api/v1/admin/mobile-push, POST /api/v1/admin/mobile-push/enroll,
- * and PATCH /api/v1/admin/settings without rewriting the UI.
+ * Wired to GET /api/v1/admin/mobile-push, POST /api/v1/admin/mobile-push/enroll
+ * (behind Step-up Re-authentication), PATCH /api/v1/admin/settings
+ * (`mobile_push_enabled`), and live Admin SSE `mobile_push.updated` updates.
  */
-import { useQuery } from '@tanstack/react-query';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   AlertOctagon,
   CheckCircle2,
@@ -15,11 +15,16 @@ import {
   ShieldCheck,
   Smartphone,
 } from 'lucide-react';
-import { useId, useRef, useState, type FormEvent } from 'react';
+import { useEffect, useId, useRef, useState, type FormEvent } from 'react';
 import { ActionError, useAction } from '../account/controls';
+import { useStepUp } from '../account/step-up';
+import { apiClient } from '../api/client';
 import { profileQuery } from '../api/queries';
+import { requireData } from '../api/result';
 import { RelativeTime } from '../components/ui/relative-time';
 import { showToast } from '../components/ui/toast';
+import { subscribeAdminMobilePushUpdated } from './events';
+import { adminMobilePushKey, useAdminMobilePush } from './mobile-push-queries';
 import './mobile-push-section.css';
 
 export type MobilePushStatus = 'disabled' | 'enabled' | 'revoked';
@@ -33,24 +38,49 @@ export interface MobilePushNotice {
 export interface MobilePushState {
   status: MobilePushStatus;
   managed_by_config: boolean;
+  locked?: boolean;
   contact_email: string;
+  contact_email_locked?: boolean;
   relay_instance_id?: string | null;
   using_custom_relay?: boolean;
+  enrolled_at?: string | null;
   last_heartbeat_at?: string | null;
   revoked_at?: string | null;
   revoked_reason?: string | null;
   notices: MobilePushNotice[];
 }
 
-export interface MobilePushSectionProps {
-  /** Controlled state from the live Admin API once wired by #1179. */
-  state?: MobilePushState;
+type MobilePushSectionBaseProps = {
   /** Pre-fills the optional contact email when no contact email is saved yet. */
   defaultContactEmail?: string;
-  /** Called on one-click enrollment with the optional contact email. */
+  /** Optional custom enrollment handler (defaults to POST /api/v1/admin/mobile-push/enroll). */
   onEnroll?: (contactEmail: string) => Promise<void>;
-  /** Called when toggling an already-enrolled Instance on or off. */
+  /** Optional custom toggle handler (defaults to PATCH /api/v1/admin/settings). */
   onToggleEnabled?: (enabled: boolean) => Promise<void>;
+};
+
+export type MobilePushSectionProps = MobilePushSectionBaseProps & (
+  | {
+      /** Signed-in Admin's user ID for live API queries, mutations, and SSE updates. */
+      userID: string;
+      /** Optional controlled state override. */
+      state?: MobilePushState;
+    }
+  | {
+      /** Optional user ID when controlled state is provided directly. */
+      userID?: string;
+      /** Controlled state override for unit tests or isolated rendering. */
+      state: MobilePushState;
+    }
+);
+
+const GENERIC_REVOKED_REASON_PATTERN =
+  /^(?:instance has been revoked|instance access was revoked by the push relay)\.?$/i;
+
+function formatRevokedReason(rawReason?: string | null): string | null {
+  const trimmed = rawReason?.trim() ?? '';
+  if (!trimmed || GENERIC_REVOKED_REASON_PATTERN.test(trimmed)) return null;
+  return trimmed;
 }
 
 export const PUSH_RELAY_TERMS_URL =
@@ -75,9 +105,11 @@ export function validateContactEmail(raw: string): string | null {
 }
 
 /** Plain-language status label for the current mobile push state. */
-export function mobilePushStatusLabel(state: Pick<MobilePushState, 'status' | 'managed_by_config'>): string {
+export function mobilePushStatusLabel(
+  state: Pick<MobilePushState, 'status' | 'managed_by_config' | 'locked'>,
+): string {
   if (state.status === 'revoked') return 'Revoked';
-  if (state.managed_by_config) return 'Managed by config';
+  if (state.managed_by_config || state.locked) return 'Managed by config';
   return state.status === 'enabled' ? 'Enabled' : 'Disabled';
 }
 
@@ -90,88 +122,19 @@ export function mobilePushStatusTone(
   return 'neutral';
 }
 
-type PrototypePreset = 'disabled' | 'enabled' | 'enabled_with_notice' | 'revoked' | 'managed_by_config';
-
-function buildPrototypeState(preset: PrototypePreset, adminEmail: string): MobilePushState {
-  const twoHoursAgo = new Date(Date.now() - 2 * 60 * 60 * 1000).toISOString();
-  const oneDayAgo = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
-  switch (preset) {
-    case 'enabled':
-      return {
-        status: 'enabled',
-        managed_by_config: false,
-        contact_email: adminEmail,
-        relay_instance_id: 'rly_01j9example8instance4id',
-        using_custom_relay: false,
-        last_heartbeat_at: twoHoursAgo,
-        notices: [],
-      };
-    case 'enabled_with_notice':
-      return {
-        status: 'enabled',
-        managed_by_config: false,
-        contact_email: adminEmail,
-        relay_instance_id: 'rly_01j9example8instance4id',
-        using_custom_relay: false,
-        last_heartbeat_at: twoHoursAgo,
-        notices: [
-          {
-            id: 'notice-2026-12-maintenance',
-            text: 'Scheduled maintenance on Sunday 03:00–03:15 UTC. Mobile push notifications may be delayed by a few minutes; no action is required on your server.',
-            published_at: oneDayAgo,
-          },
-        ],
-      };
-    case 'revoked':
-      return {
-        status: 'revoked',
-        managed_by_config: false,
-        contact_email: adminEmail,
-        relay_instance_id: 'rly_01j9example8instance4id',
-        using_custom_relay: false,
-        last_heartbeat_at: oneDayAgo,
-        revoked_at: twoHoursAgo,
-        revoked_reason: 'Repeated rate-limit violations from this Instance ID.',
-        notices: [],
-      };
-    case 'managed_by_config':
-      return {
-        status: 'enabled',
-        managed_by_config: true,
-        contact_email: adminEmail,
-        relay_instance_id: 'rly_01j9example8instance4id',
-        using_custom_relay: false,
-        last_heartbeat_at: twoHoursAgo,
-        notices: [],
-      };
-    case 'disabled':
-    default:
-      return {
-        status: 'disabled',
-        managed_by_config: false,
-        contact_email: adminEmail,
-        relay_instance_id: null,
-        using_custom_relay: false,
-        last_heartbeat_at: null,
-        notices: [],
-      };
-  }
-}
-
 export function MobilePushSection({
+  userID,
   state: controlledState,
   defaultContactEmail,
   onEnroll,
   onToggleEnabled,
 }: MobilePushSectionProps) {
+  const queryClient = useQueryClient();
+  const stepUp = useStepUp();
   const { data: profile } = useQuery(profileQuery);
+  const liveQuery = useAdminMobilePush(userID ?? '', controlledState === undefined && Boolean(userID));
   const prefilledEmail = defaultContactEmail ?? profile?.email ?? '';
-  const isPrototype = controlledState === undefined;
 
-  const [prototypeState, setPrototypeState] = useState<MobilePushState>(() =>
-    buildPrototypeState('disabled', prefilledEmail),
-  );
-  const [preset, setPreset] = useState<PrototypePreset>('disabled');
   const [emailInput, setEmailInput] = useState<string | null>(null);
   const [emailError, setEmailError] = useState<string | null>(null);
   const emailInputRef = useRef<HTMLInputElement>(null);
@@ -183,28 +146,67 @@ export function MobilePushSection({
   const emailErrorID = useId();
   const switchErrorID = useId();
 
-  const currentState = controlledState ?? prototypeState;
-  const effectiveEmail = emailInput ?? (currentState.contact_email || prefilledEmail);
+  useEffect(() => {
+    if (controlledState !== undefined || !userID) return;
+    return subscribeAdminMobilePushUpdated({
+      onReconnected() {
+        void queryClient.invalidateQueries({ queryKey: adminMobilePushKey(userID) });
+      },
+      onUpdated(updated) {
+        const key = adminMobilePushKey(userID);
+        void queryClient.cancelQueries({ queryKey: key });
+        queryClient.setQueryData(key, updated);
+        void queryClient.invalidateQueries({ queryKey: ['admin', 'general', userID] });
+        void queryClient.invalidateQueries({ queryKey: ['capabilities'] });
+      },
+    });
+  }, [controlledState, queryClient, userID]);
+
+  const currentState: MobilePushState | undefined = controlledState ?? liveQuery.data;
+
+  if (!currentState) {
+    return (
+      <section
+        id="mobile-push"
+        className="admin-setting-rows admin-mobile-push"
+        aria-labelledby={headingID}
+        data-testid="admin-mobile-push-section"
+      >
+        <div className="mobile-push-header">
+          <div className="mobile-push-heading-group">
+            <h2 id={headingID}>Mobile push notifications</h2>
+          </div>
+        </div>
+        {liveQuery.error ? (
+          <ActionError error={liveQuery.error} />
+        ) : (
+          <p className="muted mobile-push-lead">Loading mobile push status…</p>
+        )}
+      </section>
+    );
+  }
+
+  const isManaged = Boolean(currentState.managed_by_config || currentState.locked);
+  const isContactEmailLocked = Boolean(currentState.contact_email_locked);
+  const effectiveEmail = isContactEmailLocked
+    ? currentState.contact_email
+    : (emailInput ?? (currentState.contact_email || prefilledEmail));
   const statusLabel = mobilePushStatusLabel(currentState);
   const statusTone = mobilePushStatusTone(currentState);
-  const notices = currentState.notices.slice(0, MAX_OPERATOR_NOTICES);
+  const notices = (currentState.notices ?? []).slice(0, MAX_OPERATOR_NOTICES);
+  const specificRevokedReason = formatRevokedReason(currentState.revoked_reason);
   const isEnrolled = Boolean(currentState.relay_instance_id);
-  const canToggle = !currentState.managed_by_config && currentState.status !== 'revoked' && isEnrolled;
-
-  const applyPreset = (next: PrototypePreset) => {
-    setPreset(next);
-    setEmailError(null);
-    setEmailInput(null);
-    setPrototypeState(buildPrototypeState(next, prefilledEmail));
-  };
+  const canToggle = !isManaged && currentState.status !== 'revoked' && isEnrolled;
 
   const handleEnrollSubmit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    const validationError = validateContactEmail(effectiveEmail);
-    if (validationError) {
-      setEmailError(validationError);
-      emailInputRef.current?.focus();
-      return;
+    if (!isContactEmailLocked) {
+      const validationError = validateContactEmail(effectiveEmail);
+      if (validationError) {
+        setEmailError(validationError);
+        emailInputRef.current?.focus();
+        return;
+      }
     }
     setEmailError(null);
     const trimmedEmail = effectiveEmail.trim();
@@ -212,18 +214,31 @@ export function MobilePushSection({
       if (onEnroll) {
         await onEnroll(trimmedEmail);
       } else {
-        setPreset('enabled');
-        setPrototypeState((prev) => ({
-          ...prev,
-          status: 'enabled',
-          managed_by_config: false,
-          contact_email: trimmedEmail,
-          relay_instance_id: prev.relay_instance_id ?? 'rly_01j9example8instance4id',
-          last_heartbeat_at: new Date().toISOString(),
-          revoked_at: null,
-          revoked_reason: null,
-        }));
+        try {
+          await stepUp(async () => {
+            const updated = requireData(
+              await apiClient.POST('/api/v1/admin/mobile-push/enroll', {
+                body: isContactEmailLocked ? {} : { contact_email: trimmedEmail },
+              }),
+            );
+            if (userID) {
+              const mobilePushKey = adminMobilePushKey(userID);
+              await queryClient.cancelQueries({ queryKey: mobilePushKey });
+              queryClient.setQueryData(mobilePushKey, updated);
+              await Promise.all([
+                queryClient.invalidateQueries({ queryKey: ['admin', 'general', userID] }),
+                queryClient.invalidateQueries({ queryKey: ['capabilities'] }),
+              ]);
+            }
+          });
+        } catch (err) {
+          if (userID) {
+            void queryClient.invalidateQueries({ queryKey: adminMobilePushKey(userID) });
+          }
+          throw err;
+        }
       }
+      setEmailInput(null);
       showToast({ message: 'Mobile push notifications are on' });
     });
   };
@@ -233,12 +248,33 @@ export function MobilePushSection({
       if (onToggleEnabled) {
         await onToggleEnabled(nextEnabled);
       } else {
-        setPreset(nextEnabled ? 'enabled' : 'disabled');
-        setPrototypeState((prev) => ({
-          ...prev,
-          status: nextEnabled ? 'enabled' : 'disabled',
-          last_heartbeat_at: nextEnabled ? new Date().toISOString() : prev.last_heartbeat_at,
-        }));
+        try {
+          await stepUp(async () => {
+            const updatedSettings = requireData(
+              await apiClient.PATCH('/api/v1/admin/settings', {
+                body: { mobile_push_enabled: nextEnabled },
+              }),
+            );
+            if (userID) {
+              const generalKey = ['admin', 'general', userID];
+              const mobilePushKey = adminMobilePushKey(userID);
+              await Promise.all([
+                queryClient.cancelQueries({ queryKey: generalKey }),
+                queryClient.cancelQueries({ queryKey: mobilePushKey }),
+              ]);
+              queryClient.setQueryData(generalKey, updatedSettings);
+              await Promise.all([
+                queryClient.invalidateQueries({ queryKey: mobilePushKey }),
+                queryClient.invalidateQueries({ queryKey: ['capabilities'] }),
+              ]);
+            }
+          });
+        } catch (err) {
+          if (userID) {
+            void queryClient.invalidateQueries({ queryKey: adminMobilePushKey(userID) });
+          }
+          throw err;
+        }
       }
       showToast({
         message: nextEnabled
@@ -258,7 +294,7 @@ export function MobilePushSection({
       className="admin-setting-rows admin-mobile-push"
       aria-labelledby={headingID}
       data-testid="admin-mobile-push-section"
-      data-status={currentState.managed_by_config && currentState.status !== 'revoked' ? 'managed_by_config' : currentState.status}
+      data-status={isManaged && currentState.status !== 'revoked' ? 'managed_by_config' : currentState.status}
     >
       <div className="mobile-push-header">
         <div className="mobile-push-heading-group">
@@ -269,19 +305,19 @@ export function MobilePushSection({
             data-testid="mobile-push-status-badge"
           >
             {currentState.status === 'revoked' && <AlertOctagon size={12} aria-hidden="true" />}
-            {currentState.status !== 'revoked' && currentState.managed_by_config && (
+            {currentState.status !== 'revoked' && isManaged && (
               <Lock size={12} aria-hidden="true" />
             )}
-            {currentState.status === 'enabled' && !currentState.managed_by_config && (
+            {currentState.status === 'enabled' && !isManaged && (
               <CheckCircle2 size={12} aria-hidden="true" />
             )}
-            {currentState.status === 'disabled' && !currentState.managed_by_config && (
+            {currentState.status === 'disabled' && !isManaged && (
               <Smartphone size={12} aria-hidden="true" />
             )}
             {statusLabel}
           </span>
         </div>
-        {currentState.managed_by_config && currentState.status === 'revoked' && (
+        {isManaged && currentState.status === 'revoked' && (
           <span className="admin-setting-badge" data-testid="mobile-push-managed-badge">
             <Lock size={12} aria-hidden="true" />
             Managed by config
@@ -305,7 +341,7 @@ export function MobilePushSection({
             <strong>Mobile push access was revoked by the Push Relay</strong>
             <p>
               This Instance stopped retrying mobile push deliveries and will not automatically re-enroll.
-              {currentState.revoked_reason && <> Reason: {currentState.revoked_reason}</>}
+              {specificRevokedReason && <> Reason: {specificRevokedReason}</>}
             </p>
             <p className="mobile-push-banner-meta">
               {currentState.revoked_at && (
@@ -365,7 +401,7 @@ export function MobilePushSection({
             <span>
               {currentState.status === 'revoked'
                 ? 'Revoked. Mobile push deliveries are halted; mobile apps fall back to local reminder alerts.'
-                : currentState.managed_by_config
+                : isManaged
                   ? currentState.status === 'enabled'
                     ? 'On (managed by server config). Weekly heartbeats stay active while enabled.'
                     : 'Off (managed by server config). Update your server config file or environment variables to enable it.'
@@ -375,13 +411,18 @@ export function MobilePushSection({
                       ? 'Off. Paused on this server; your enrollment stays ready if you turn it back on.'
                       : 'Off. This Instance never contacts the Push Relay until you enable mobile push.'}
             </span>
-            {currentState.status === 'enabled' && currentState.last_heartbeat_at && (
+            {currentState.status === 'enabled' && (currentState.last_heartbeat_at || currentState.using_custom_relay) && (
               <small className="muted">
-                Last relay heartbeat <RelativeTime value={currentState.last_heartbeat_at} midSentence />
-                {currentState.using_custom_relay && ' · Custom relay configured'}
+                {currentState.last_heartbeat_at && (
+                  <>
+                    Last relay heartbeat <RelativeTime value={currentState.last_heartbeat_at} midSentence />
+                    {currentState.using_custom_relay && ' · '}
+                  </>
+                )}
+                {currentState.using_custom_relay && 'Custom relay configured'}
               </small>
             )}
-            {currentState.managed_by_config && (
+            {isManaged && (
               <span className="admin-setting-badges">
                 <span className="admin-setting-badge">
                   <Lock size={12} aria-hidden="true" />
@@ -411,7 +452,7 @@ export function MobilePushSection({
           )}
         </div>
 
-        {(currentState.status === 'enabled' || currentState.managed_by_config || currentState.status === 'revoked') && (
+        {(currentState.status === 'enabled' || isManaged || currentState.status === 'revoked' || isEnrolled) && (
           <div className="admin-setting-row" data-testid="mobile-push-contact-summary-row">
             <dt>Contact email</dt>
             <dd className="admin-setting-value">
@@ -419,12 +460,20 @@ export function MobilePushSection({
               <small className="muted">
                 Optional address shared with the Push Relay operator for outages or policy updates.
               </small>
+              {isContactEmailLocked && (
+                <span className="admin-setting-badges">
+                  <span className="admin-setting-badge">
+                    <Lock size={12} aria-hidden="true" />
+                    Managed by config
+                  </span>
+                </span>
+              )}
             </dd>
           </div>
         )}
       </dl>
 
-      {currentState.status === 'disabled' && !currentState.managed_by_config && !isEnrolled && (
+      {currentState.status === 'disabled' && !isManaged && !isEnrolled && (
         <form
           className="mobile-push-enroll-form"
           method="post"
@@ -435,7 +484,15 @@ export function MobilePushSection({
           onSubmit={handleEnrollSubmit}
         >
           <div className="account-field mobile-push-email-field">
-            <label htmlFor={emailID}>Contact email (optional)</label>
+            <div className="mobile-push-email-label-row">
+              <label htmlFor={emailID}>Contact email (optional)</label>
+              {isContactEmailLocked && (
+                <span className="admin-setting-badge" data-testid="mobile-push-contact-email-managed-badge">
+                  <Lock size={12} aria-hidden="true" />
+                  Managed by config
+                </span>
+              )}
+            </div>
             <input
               ref={emailInputRef}
               id={emailID}
@@ -448,7 +505,7 @@ export function MobilePushSection({
               spellCheck={false}
               enterKeyHint="done"
               value={effectiveEmail}
-              disabled={action.pending}
+              disabled={action.pending || isContactEmailLocked}
               aria-invalid={emailError ? 'true' : undefined}
               aria-describedby={emailDescribedBy}
               data-testid="mobile-push-contact-email-input"
@@ -457,12 +514,15 @@ export function MobilePushSection({
                 if (emailError) setEmailError(null);
               }}
               onBlur={() => {
+                if (isContactEmailLocked) return;
                 const err = validateContactEmail(effectiveEmail);
                 setEmailError(err);
               }}
             />
             <small id={emailHintID} className="muted">
-              Pre-filled from your admin account and completely optional. No verification email is sent; leave blank if you prefer not to share an address.
+              {isContactEmailLocked
+                ? 'Configured by your server config file or environment variables.'
+                : 'Pre-filled from your admin account and completely optional. No verification email is sent; leave blank if you prefer not to share an address.'}
             </small>
             {emailError && (
               <p
@@ -493,35 +553,8 @@ export function MobilePushSection({
         </form>
       )}
 
-      {(currentState.status !== 'disabled' || currentState.managed_by_config || isEnrolled) && (
+      {(currentState.status !== 'disabled' || isManaged || isEnrolled) && (
         <MobilePushPrivacyNotice compact />
-      )}
-
-      {isPrototype && (
-        <details className="mobile-push-preview" data-testid="mobile-push-prototype-preview">
-          <summary>Prototype preview: switch state</summary>
-          <div className="mobile-push-preview-buttons" role="group" aria-label="Preview mobile push states">
-            {(
-              [
-                ['disabled', 'Disabled'],
-                ['enabled', 'Enabled'],
-                ['enabled_with_notice', 'Enabled + notice'],
-                ['revoked', 'Revoked'],
-                ['managed_by_config', 'Managed by config'],
-              ] as const
-            ).map(([key, label]) => (
-              <button
-                key={key}
-                type="button"
-                className="secondary-button mobile-push-preview-button"
-                aria-pressed={preset === key}
-                onClick={() => applyPreset(key)}
-              >
-                {label}
-              </button>
-            ))}
-          </div>
-        </details>
       )}
     </section>
   );

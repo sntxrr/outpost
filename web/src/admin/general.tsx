@@ -15,6 +15,7 @@ import { useStepUp } from '../account/step-up';
 import { ConfirmDialog } from '../components/ui/confirm-dialog';
 import { showToast } from '../components/ui/toast';
 import { HTTPSProxyDiagnosticNotice } from './notices';
+import { adminMobilePushKey } from './mobile-push-queries';
 import { MobilePushSection } from './mobile-push-section';
 import { EditButton, EditSettingDialog, SettingRow, SettingRows } from './setting-rows';
 
@@ -39,6 +40,9 @@ function useGeneralSettings(userID: string) {
     await queryClient.invalidateQueries({ queryKey: instanceQuery.queryKey });
     await queryClient.invalidateQueries({ queryKey: ['capabilities'] });
     await queryClient.invalidateQueries({ queryKey: ['shares'] });
+    if (patch.disable_optional_external_calls !== undefined || patch.mobile_push_enabled !== undefined) {
+      await queryClient.invalidateQueries({ queryKey: adminMobilePushKey(userID) });
+    }
     if (patch.mail_remote_image_proxy !== undefined) {
       // Messages built under the old image setting are fetched again.
       await queryClient.invalidateQueries({ predicate: ({ queryKey: key }) => key[0] === 'mail' && key[2] === 'message-html' });
@@ -61,6 +65,7 @@ const optionalExternalCallLabels: readonly [string, string][] = [
   ['external_lookups.enabled', 'Optional external lookups'],
   ['mail.dkim_dns_verification', 'DKIM sender checks'],
   ['web_push.enabled', 'Web Push notifications'],
+  ['mobile_push.enabled', 'Mobile push notifications'],
 ];
 
 export function formatOptionalExternalCallsError(err: unknown): string {
@@ -84,12 +89,16 @@ export function General({ userID }: { userID: string }) {
   const imageProxy = settings.get('mail.remote_image_proxy');
   const dkimDNS = settings.get('mail.dkim_dns_verification');
   const webPush = settings.get('web_push.enabled');
+  const mobilePush = settings.get('mobile_push.enabled');
   const externalLookups = settings.get('external_lookups.enabled');
   const publicURL = settings.get('server.public_url');
   const docs = settings.get('api.docs_enabled');
   const loginMode = settings.get('auth.login_mode');
   const anyOptionalExternalCallOn =
-    Boolean(externalLookups?.value) || Boolean(dkimDNS?.value) || Boolean(webPush?.value);
+    Boolean(externalLookups?.value)
+    || Boolean(dkimDNS?.value)
+    || Boolean(webPush?.value)
+    || Boolean(mobilePush?.value);
   const lockedOnOptionalCalls = optionalExternalCallLabels
     .filter(([key]) => {
       const s = settings.get(key);
@@ -152,7 +161,7 @@ export function General({ userID }: { userID: string }) {
         </SettingRows>
       )}
 
-      <MobilePushSection />
+      <MobilePushSection userID={userID} />
 
       {externalLookups && (
         <SettingRows title="Privacy" testID="admin-general-privacy">
@@ -164,7 +173,7 @@ export function General({ userID }: { userID: string }) {
             value={lockedOnOptionalCalls.length > 0
               ? `Locked on by server config: ${lockedOnOptionalCalls.join(', ')}.`
               : anyOptionalExternalCallOn
-                ? 'Turns off optional external lookups, DKIM DNS checks, and Web Push together.'
+                ? 'Turns off optional external lookups, DKIM DNS checks, Web Push, and mobile push together.'
                 : 'All optional external calls are off.'}
             hint={lockedOnOptionalCalls.length > 0
               ? 'Update your server config file or environment variables to disable locked settings, or toggle unlocked settings individually.'
