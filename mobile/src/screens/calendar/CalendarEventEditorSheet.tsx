@@ -10,7 +10,6 @@ import {
 } from 'lucide-react-native';
 import React, { useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Modal,
   Pressable,
   StyleSheet,
   Switch,
@@ -63,7 +62,6 @@ import {
 } from '@/storage';
 import {
   HairlineDivider,
-  MODAL_SUPPORTED_ORIENTATIONS,
   PersonAvatar,
   SwipeDismissSheet,
   SwipeDismissSheetScrollView,
@@ -77,6 +75,15 @@ import {
 } from '@/theme';
 
 import { safeHttpsCalendarUrl } from './CalendarEventDetailPane';
+import {
+  attendeeKey,
+  filterExternalAttendees,
+  isReceivedInvitation,
+  mergeAttendeesForPatch,
+  selfAttendeeKey,
+  selfEmailSet,
+  splitEditableAttendees,
+} from './calendar-event-guests';
 import {
   AllWritableCalendarPicker,
   resolveDefaultWritableCalendarId,
@@ -181,21 +188,21 @@ export interface GuestInvitationPlan {
 
 const EMAIL_CANDIDATE_RE = /^[^\s@,;<>"]+@[^\s@,;<>"]+$/;
 
-function attendeeKey(email: string): string {
-  const trimmed = email.trim();
-  const at = trimmed.lastIndexOf('@') + 1;
-  return at > 0 ? trimmed.slice(0, at) + trimmed.slice(at).toLowerCase() : trimmed.toLowerCase();
-}
-
-function addUniqueAttendees(existing: readonly string[], rawInput: string): readonly string[] {
+function addUniqueAttendees(
+  existing: readonly string[],
+  rawInput: string,
+  excludedSelf: readonly string[] = [],
+): readonly string[] {
   const parts = rawInput
     .split(/[,;\n]+/)
     .map((p) => p.trim())
     .filter((p) => EMAIL_CANDIDATE_RE.test(p));
   if (parts.length === 0) return existing;
   const seen = new Set(existing.map(attendeeKey));
+  const excludedKeys = new Set(excludedSelf.map(selfAttendeeKey).filter(Boolean));
   const next = [...existing];
   for (const email of parts) {
+    if (excludedKeys.has(selfAttendeeKey(email))) continue;
     const key = attendeeKey(email);
     if (!seen.has(key)) {
       seen.add(key);
@@ -310,6 +317,7 @@ function buildInitialEditorState(options: {
   if (options.mode === 'edit' && options.eventDocument) {
     const doc = options.eventDocument;
     const timing = normalizeStartEndFromDocument(doc, options.fallbackZone);
+    const { guests } = splitEditableAttendees(doc.attendees, doc.attendee_statuses);
     return {
       summary: doc.summary ?? '',
       calendarId: doc.calendar_id,
@@ -324,7 +332,7 @@ function buildInitialEditorState(options: {
       conferenceUrl: doc.conference_url ?? '',
       url: doc.url ?? '',
       availability: doc.availability ?? 'busy',
-      attendees: doc.attendees ? [...doc.attendees] : [],
+      attendees: guests,
       reminders: (doc.alarm_offsets ?? []).map((alarm, idx) => ({
         key: idx,
         position: alarm.position,
@@ -398,6 +406,7 @@ export function buildCalendarRecurrencePatchField(
 export function buildCalendarEventPatchDelta(
   original: CalendarEventDocument,
   next: CalendarEditorFormState,
+  options?: { readonly hiddenSelfAttendees?: readonly string[] },
 ): CalendarEventPatchFieldsPayload {
   const delta: Record<string, unknown> = {};
   const origTiming = normalizeStartEndFromDocument(original, next.timezone || 'UTC');
@@ -449,10 +458,18 @@ export function buildCalendarEventPatchDelta(
     delta.availability = next.availability;
   }
 
+  const hiddenSelf =
+    options?.hiddenSelfAttendees ??
+    splitEditableAttendees(original.attendees, original.attendee_statuses).hiddenSelf;
+  const mergedNextAttendees = mergeAttendeesForPatch(
+    next.attendees,
+    hiddenSelf,
+    original.attendees,
+  );
   const origAttendees = (original.attendees ?? []).map(attendeeKey).sort().join('|');
-  const nextAttendees = next.attendees.map(attendeeKey).sort().join('|');
+  const nextAttendees = mergedNextAttendees.map(attendeeKey).sort().join('|');
   if (origAttendees !== nextAttendees) {
-    delta.attendees = [...next.attendees];
+    delta.attendees = mergedNextAttendees;
   }
 
   const origAlarms = JSON.stringify(
@@ -501,6 +518,8 @@ export interface CalendarEventEditorSheetProps {
   readonly onFormChange?: (form: CalendarEditorFormState, dirty: boolean) => void;
   /** When true, renders directly inside an enclosing `SwipeDismissSheet`. */
   readonly embeddedInSheet?: boolean;
+  /** Optional known own email addresses (Sending Identities + synced calendar accounts) for Event <-> Invitation classification. */
+  readonly ownEmails?: readonly string[];
   /** Optional cross-app linked items slot inside the Linked Items section. */
   readonly linkedItemsSlot?: React.ReactNode;
   readonly onSaved?: (info: {
@@ -552,6 +571,7 @@ export function CalendarEventEditorSheet({
   externalDirty = false,
   onFormChange,
   embeddedInSheet = false,
+  ownEmails: explicitOwnEmails,
   linkedItemsSlot,
   onSaved,
   onClose,
@@ -706,11 +726,46 @@ export function CalendarEventEditorSheet({
     () => filterSendingIdentitiesForOrganizer(rawSendingIdentities, eventOrganizer),
     [eventOrganizer, rawSendingIdentities],
   );
-  // S1: Match web (`event-dialog.tsx:540`): on a local calendar, only the organizer emails
-  // attendees; if an existing event names an organizer and none of the user's sendable
-  // identities match that organizer (once loaded), skip the guest-email prompt.
+  const ownEmails = useMemo(() => {
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const email of [
+      ...(explicitOwnEmails ?? []),
+      ...rawSendingIdentities.map((identity) => identity.email),
+    ]) {
+      const trimmed = email.trim();
+      if (!trimmed) continue;
+      const key = selfAttendeeKey(trimmed);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(trimmed);
+    }
+    return out;
+  }, [explicitOwnEmails, rawSendingIdentities]);
+  const hiddenSelfAttendees = useMemo(
+    () =>
+      mode === 'edit' && eventDocument
+        ? splitEditableAttendees(eventDocument.attendees, eventDocument.attendee_statuses).hiddenSelf
+        : [],
+    [eventDocument, mode],
+  );
+  const knownSelfKeys = useMemo(
+    () =>
+      selfEmailSet(eventDocument?.attendee_statuses, [
+        ...hiddenSelfAttendees,
+        ...ownEmails,
+      ]),
+    [eventDocument?.attendee_statuses, hiddenSelfAttendees, ownEmails],
+  );
+  const snapshotIsReceived = useMemo(
+    () => (mode === 'edit' && eventDocument ? isReceivedInvitation(eventDocument, ownEmails) : false),
+    [eventDocument, mode, ownEmails],
+  );
+  // S1: Match web (`event-dialog.tsx`): on a local calendar, only the organizer emails
+  // attendees; if an existing event is a received invitation or names another organizer
+  // (once loaded), skip the guest-email prompt.
   const userOrganizesLocalEvent = useMemo(() => {
-    if (isSyncedCalendar) return false;
+    if (isSyncedCalendar || snapshotIsReceived) return false;
     if (!eventOrganizer?.trim()) return true;
     if (isOffline || !apiClient || sendingIdentitiesQuery.isLoading) {
       return true;
@@ -723,6 +778,7 @@ export function CalendarEventEditorSheet({
     isSyncedCalendar,
     sendingIdentities.length,
     sendingIdentitiesQuery.isLoading,
+    snapshotIsReceived,
   ]);
   const effectiveSenderId = useMemo(() => {
     if (selectedSenderId && sendingIdentities.some((s) => s.id === selectedSenderId)) {
@@ -733,22 +789,38 @@ export function CalendarEventEditorSheet({
   const localSendBlocked =
     !isOffline && !isSyncedCalendar && (sendingIdentitiesQuery.isLoading || !effectiveSenderId);
 
+  const beforeExternalGuests = useMemo(() => {
+    if (mode !== 'edit' || !eventDocument) return [];
+    const { guests } = splitEditableAttendees(
+      eventDocument.attendees,
+      eventDocument.attendee_statuses,
+    );
+    return filterExternalAttendees(guests, knownSelfKeys);
+  }, [eventDocument, knownSelfKeys, mode]);
+
+  const afterExternalGuests = useMemo(
+    () => filterExternalAttendees(form.attendees, knownSelfKeys),
+    [form.attendees, knownSelfKeys],
+  );
+
   const guestPlan = useMemo<GuestInvitationPlan>(() => {
-    const before = mode === 'edit' ? (eventDocument?.attendees ?? []) : [];
-    const after = form.attendees;
     const detailsChanged =
       mode === 'create' ||
       !eventDocument ||
-      Object.keys(buildCalendarEventPatchDelta(eventDocument, form)).some((k) =>
+      Object.keys(
+        buildCalendarEventPatchDelta(eventDocument, form, {
+          hiddenSelfAttendees,
+        }),
+      ).some((k) =>
         ['summary', 'start', 'end', 'timezone', 'location', 'conference_url', 'description'].includes(
           k,
         ),
       );
-    return buildGuestInvitationPlan(before, after, detailsChanged);
-  }, [eventDocument, form, mode]);
+    return buildGuestInvitationPlan(beforeExternalGuests, afterExternalGuests, detailsChanged);
+  }, [afterExternalGuests, beforeExternalGuests, eventDocument, form, hiddenSelfAttendees, mode]);
 
   const hasExternalGuestsAffected =
-    (isSyncedCalendar && form.attendees.length > 0) ||
+    (isSyncedCalendar && (afterExternalGuests.length > 0 || isPlanNonEmpty(guestPlan))) ||
     (!isSyncedCalendar && userOrganizesLocalEvent && isPlanNonEmpty(guestPlan));
 
   const handleToggleAllDay = useCallback(
@@ -823,7 +895,14 @@ export function CalendarEventEditorSheet({
   const handleAddAttendee = useCallback(() => {
     const trimmed = attendeeInput.trim();
     if (!trimmed) return;
-    const next = addUniqueAttendees(form.attendees, trimmed);
+    if (
+      hiddenSelfAttendees.some((email) => selfAttendeeKey(email) === selfAttendeeKey(trimmed))
+    ) {
+      setErrorMessage(null);
+      setAttendeeInput('');
+      return;
+    }
+    const next = addUniqueAttendees(form.attendees, trimmed, hiddenSelfAttendees);
     if (next.length === form.attendees.length) {
       setErrorMessage('Enter a valid email address for the guest.');
       return;
@@ -836,7 +915,7 @@ export function CalendarEventEditorSheet({
     setErrorMessage(null);
     updateForm((prev) => ({ ...prev, attendees: next }));
     setAttendeeInput('');
-  }, [attendeeInput, form.attendees, recentAttendeeScope, updateForm]);
+  }, [attendeeInput, form.attendees, hiddenSelfAttendees, recentAttendeeScope, updateForm]);
 
   const trimmedAttendeeQuery = attendeeInput.trim();
   const attendeeSuggestionsQuery = useQuery<readonly CalendarAttendeeSuggestion[]>({
@@ -974,14 +1053,19 @@ export function CalendarEventEditorSheet({
       return EMPTY_ATTENDEE_SUGGESTIONS;
     }
     const existing = new Set(form.attendees.map(attendeeKey));
+    const hiddenKeys = new Set(hiddenSelfAttendees.map(selfAttendeeKey));
     return (attendeeSuggestionsQuery.data ?? EMPTY_ATTENDEE_SUGGESTIONS)
-      .filter((item) => !existing.has(attendeeKey(item.email)))
+      .filter(
+        (item) =>
+          !existing.has(attendeeKey(item.email)) &&
+          !hiddenKeys.has(selfAttendeeKey(item.email)),
+      )
       .slice(0, 6);
-  }, [attendeeSuggestionsQuery.data, form.attendees, trimmedAttendeeQuery]);
+  }, [attendeeSuggestionsQuery.data, form.attendees, hiddenSelfAttendees, trimmedAttendeeQuery]);
 
   const handlePickAttendeeSuggestion = useCallback(
     (suggestion: CalendarAttendeeSuggestion) => {
-      const next = addUniqueAttendees(form.attendees, suggestion.email);
+      const next = addUniqueAttendees(form.attendees, suggestion.email, hiddenSelfAttendees);
       recordRecentAttendeeEmail(suggestion.email, recentAttendeeScope);
       if (suggestion.photoUrl) {
         const key = attendeeKey(suggestion.email);
@@ -993,7 +1077,7 @@ export function CalendarEventEditorSheet({
       }
       setAttendeeInput('');
     },
-    [form.attendees, recentAttendeeScope, updateForm],
+    [form.attendees, hiddenSelfAttendees, recentAttendeeScope, updateForm],
   );
 
   const validateForm = useCallback((): string | null => {
@@ -1119,7 +1203,9 @@ export function CalendarEventEditorSheet({
             setErrorMessage('Event details missing.');
             return;
           }
-          const delta = buildCalendarEventPatchDelta(eventDocument, form);
+          const delta = buildCalendarEventPatchDelta(eventDocument, form, {
+            hiddenSelfAttendees,
+          });
           if (Object.keys(delta).length === 0) {
             setGuestConfirmOpen(false);
             onClose();
@@ -1132,7 +1218,7 @@ export function CalendarEventEditorSheet({
             isRecurring: false,
             isSyncedCalendar,
             hasExternalAttendees:
-              form.attendees.length > 0 || (eventDocument.attendees?.length ?? 0) > 0,
+              afterExternalGuests.length > 0 || beforeExternalGuests.length > 0,
             notifyAttendees: options.notifyAttendees,
             sendInvitationsFrom: options.notifyAttendees ? options.sendFrom : undefined,
             sendInvitationsTo:
@@ -1199,7 +1285,9 @@ export function CalendarEventEditorSheet({
           return;
         }
         const effectiveEditScope = isEditingRecurring ? editScope : undefined;
-        const patchDelta = buildCalendarEventPatchDelta(eventDocument, form);
+        const patchDelta = buildCalendarEventPatchDelta(eventDocument, form, {
+          hiddenSelfAttendees,
+        });
         const recurrencePatch = buildCalendarRecurrencePatchField(
           eventDocument,
           form.recurrence,
@@ -1246,13 +1334,16 @@ export function CalendarEventEditorSheet({
       }
     },
     [
+      afterExternalGuests.length,
       apiClient,
+      beforeExternalGuests.length,
       busy,
       createDraftFingerprint,
       editScope,
       eventDocument,
       form,
       guestPlan,
+      hiddenSelfAttendees,
       initialDraft,
       isEditingRecurring,
       isOffline,
@@ -2067,168 +2158,163 @@ export function CalendarEventEditorSheet({
           onClose={() => setPicker(null)}
         />
 
-        {/* Explicit confirmation modal before emailing external guests (online & offline #1113 hold) */}
-        <Modal
+        {/* Explicit confirmation sheet before emailing external guests (online & offline #1113 hold) */}
+        <SwipeDismissSheet
           visible={guestConfirmOpen}
-          transparent
-          animationType="fade"
-          supportedOrientations={MODAL_SUPPORTED_ORIENTATIONS}
-          onRequestClose={() => setGuestConfirmOpen(false)}
+          useModal={false}
+          onDismiss={() => setGuestConfirmOpen(false)}
+          tabletMaxWidth={420}
+          backdropAccessibilityLabel="Close guest notification confirmation"
+          testID="calendar-guest-confirm"
+          sheetTestID="calendar-guest-confirm-modal"
         >
-          <View testID="calendar-guest-confirm-modal" style={styles.confirmBackdrop}>
-            <Pressable
-              onPress={() => setGuestConfirmOpen(false)}
-              style={[StyleSheet.absoluteFill, { backgroundColor: colors.overlayScrim }]}
-            />
-            <View
-              style={[
-                styles.confirmCard,
-                {
-                  backgroundColor: colors.bgElevated,
-                  borderColor: colors.borderStrong,
-                  borderRadius: radii.md,
-                  padding: spacing.lg,
-                  gap: spacing.md,
-                },
-              ]}
-            >
-              <Text style={[typography.heading, { color: colors.textPrimary }]}>
-                {isOffline
-                  ? 'Confirm offline guest notification'
-                  : 'Email guests about this event?'}
+          <View
+            style={[
+              styles.confirmCard,
+              {
+                paddingHorizontal: spacing.lg,
+                paddingTop: spacing.xs,
+                paddingBottom: spacing.md,
+                gap: spacing.md,
+              },
+            ]}
+          >
+            <Text style={[typography.heading, { color: colors.textPrimary }]}>
+              {isOffline
+                ? 'Confirm offline guest notification'
+                : 'Email guests about this event?'}
+            </Text>
+            <Text style={[typography.secondary, { color: colors.textSecondary }]}>
+              {isOffline
+                ? 'Changes that email external guests are held in Pending Changes until you confirm them in the foreground when back online.'
+                : isSyncedCalendar
+                  ? 'Saving to your synced calendar will email updates to the attendees.'
+                  : 'Outpost can email attendees so this event appears in their calendars.'}
+            </Text>
+
+            {guestPlan.invite.length > 0 ? (
+              <Text style={[typography.caption, { color: colors.textPrimary }]}>
+                Invite: {guestPlan.invite.join(', ')}
               </Text>
-              <Text style={[typography.secondary, { color: colors.textSecondary }]}>
-                {isOffline
-                  ? 'Changes that email external guests are held in Pending Changes until you confirm them in the foreground when back online.'
-                  : isSyncedCalendar
-                    ? 'Saving to your synced calendar will email updates to the attendees.'
-                    : 'Outpost can email attendees so this event appears in their calendars.'}
+            ) : null}
+            {guestPlan.update.length > 0 ? (
+              <Text style={[typography.caption, { color: colors.textPrimary }]}>
+                Update: {guestPlan.update.join(', ')}
               </Text>
+            ) : null}
+            {guestPlan.cancel.length > 0 ? (
+              <Text style={[typography.caption, { color: colors.textPrimary }]}>
+                Cancel: {guestPlan.cancel.join(', ')}
+              </Text>
+            ) : null}
 
-              {guestPlan.invite.length > 0 ? (
-                <Text style={[typography.caption, { color: colors.textPrimary }]}>
-                  Invite: {guestPlan.invite.join(', ')}
+            {!isOffline && !isSyncedCalendar && sendingIdentities.length > 1 ? (
+              <View style={styles.senderGroup}>
+                <Text style={[typography.caption, { color: colors.textSecondary }]}>
+                  Send from
                 </Text>
-              ) : null}
-              {guestPlan.update.length > 0 ? (
-                <Text style={[typography.caption, { color: colors.textPrimary }]}>
-                  Update: {guestPlan.update.join(', ')}
-                </Text>
-              ) : null}
-              {guestPlan.cancel.length > 0 ? (
-                <Text style={[typography.caption, { color: colors.textPrimary }]}>
-                  Cancel: {guestPlan.cancel.join(', ')}
-                </Text>
-              ) : null}
-
-              {!isOffline && !isSyncedCalendar && sendingIdentities.length > 1 ? (
-                <View style={styles.senderGroup}>
-                  <Text style={[typography.caption, { color: colors.textSecondary }]}>
-                    Send from
-                  </Text>
-                  {sendingIdentities.map((sender) => {
-                    const active = sender.id === effectiveSenderId;
-                    return (
-                      <Pressable
-                        key={sender.id}
-                        testID={`calendar-guest-sender-${sender.id}`}
-                        onPress={() => setSelectedSenderId(sender.id)}
-                        style={[
-                          styles.senderRow,
-                          {
-                            borderColor: active ? colors.accent : colors.borderHairline,
-                            backgroundColor: active ? colors.selectionBg : colors.bgCanvas,
-                            borderRadius: radii.sm,
-                          },
-                        ]}
-                      >
-                        <Text style={[typography.caption, { color: colors.textPrimary }]}>
-                          {sender.displayName ? `${sender.displayName} <${sender.email}>` : sender.email}
-                        </Text>
-                      </Pressable>
-                    );
-                  })}
-                </View>
-              ) : null}
-
-              {!isOffline && !isSyncedCalendar && sendingIdentitiesQuery.isLoading ? (
-                <Text style={[typography.caption, { color: colors.textMuted }]}>
-                  Loading your sending addresses…
-                </Text>
-              ) : !isOffline && !isSyncedCalendar && sendingIdentities.length === 0 ? (
-                <Text style={[typography.caption, { color: colors.textMuted }]}>
-                  No Mail Account can send mail, so save without emailing guests or add a Mail Account in Settings.
-                </Text>
-              ) : null}
-
-              <View style={styles.confirmActions}>
-                <Pressable
-                  testID="calendar-guest-confirm-send"
-                  disabled={busy || localSendBlocked}
-                  accessibilityState={{ disabled: busy || localSendBlocked }}
-                  onPress={() =>
-                    void commitSave({
-                      notifyAttendees: true,
-                      sendFrom: effectiveSenderId ?? undefined,
-                    })
-                  }
-                  style={[
-                    styles.confirmBtn,
-                    {
-                      backgroundColor: colors.accent,
-                      borderColor: colors.accent,
-                      borderRadius: radii.sm,
-                      opacity: busy || localSendBlocked ? 0.5 : 1,
-                    },
-                  ]}
-                >
-                  <Text style={[typography.bodySemibold, { color: colors.accentFg }]}>
-                    {isOffline
-                      ? 'Queue & confirm when online'
-                      : isSyncedCalendar
-                        ? 'Save & notify guests'
-                        : 'Send emails & save'}
-                  </Text>
-                </Pressable>
-
-                {!isSyncedCalendar ? (
-                  <Pressable
-                    testID="calendar-guest-confirm-no-email"
-                    disabled={busy}
-                    onPress={() => void commitSave({ notifyAttendees: false })}
-                    style={[
-                      styles.confirmBtn,
-                      {
-                        backgroundColor: colors.bgCanvas,
-                        borderColor: colors.borderStrong,
-                        borderRadius: radii.sm,
-                      },
-                    ]}
-                  >
-                    <Text style={[typography.bodyMedium, { color: colors.textPrimary }]}>
-                      {isOffline ? 'Queue without emailing' : 'Save without emailing'}
-                    </Text>
-                  </Pressable>
-                ) : null}
-
-                <Pressable
-                  testID="calendar-guest-confirm-back"
-                  onPress={() => setGuestConfirmOpen(false)}
-                  style={[
-                    styles.confirmBtn,
-                    {
-                      backgroundColor: 'transparent',
-                      borderColor: colors.borderHairline,
-                      borderRadius: radii.sm,
-                    },
-                  ]}
-                >
-                  <Text style={[typography.bodyMedium, { color: colors.textSecondary }]}>Back</Text>
-                </Pressable>
+                {sendingIdentities.map((sender) => {
+                  const active = sender.id === effectiveSenderId;
+                  return (
+                    <Pressable
+                      key={sender.id}
+                      testID={`calendar-guest-sender-${sender.id}`}
+                      onPress={() => setSelectedSenderId(sender.id)}
+                      style={[
+                        styles.senderRow,
+                        {
+                          borderColor: active ? colors.accent : colors.borderHairline,
+                          backgroundColor: active ? colors.selectionBg : colors.bgCanvas,
+                          borderRadius: radii.sm,
+                        },
+                      ]}
+                    >
+                      <Text style={[typography.caption, { color: colors.textPrimary }]}>
+                        {sender.displayName ? `${sender.displayName} <${sender.email}>` : sender.email}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
               </View>
+            ) : null}
+
+            {!isOffline && !isSyncedCalendar && sendingIdentitiesQuery.isLoading ? (
+              <Text style={[typography.caption, { color: colors.textMuted }]}>
+                Loading your sending addresses…
+              </Text>
+            ) : !isOffline && !isSyncedCalendar && sendingIdentities.length === 0 ? (
+              <Text style={[typography.caption, { color: colors.textMuted }]}>
+                No Mail Account can send mail, so save without emailing guests or add a Mail Account in Settings.
+              </Text>
+            ) : null}
+
+            <View style={styles.confirmActions}>
+              <Pressable
+                testID="calendar-guest-confirm-send"
+                disabled={busy || localSendBlocked}
+                accessibilityState={{ disabled: busy || localSendBlocked }}
+                onPress={() =>
+                  void commitSave({
+                    notifyAttendees: true,
+                    sendFrom: effectiveSenderId ?? undefined,
+                  })
+                }
+                style={[
+                  styles.confirmBtn,
+                  {
+                    backgroundColor: colors.accent,
+                    borderColor: colors.accent,
+                    borderRadius: radii.sm,
+                    opacity: busy || localSendBlocked ? 0.5 : 1,
+                  },
+                ]}
+              >
+                <Text style={[typography.bodySemibold, { color: colors.accentFg }]}>
+                  {isOffline
+                    ? 'Queue & confirm when online'
+                    : isSyncedCalendar
+                      ? 'Save & notify guests'
+                      : 'Send emails & save'}
+                </Text>
+              </Pressable>
+
+              {!isSyncedCalendar ? (
+                <Pressable
+                  testID="calendar-guest-confirm-no-email"
+                  disabled={busy}
+                  onPress={() => void commitSave({ notifyAttendees: false })}
+                  style={[
+                    styles.confirmBtn,
+                    {
+                      backgroundColor: colors.bgCanvas,
+                      borderColor: colors.borderStrong,
+                      borderRadius: radii.sm,
+                    },
+                  ]}
+                >
+                  <Text style={[typography.bodyMedium, { color: colors.textPrimary }]}>
+                    {isOffline ? 'Queue without emailing' : 'Save without emailing'}
+                  </Text>
+                </Pressable>
+              ) : null}
+
+              <Pressable
+                testID="calendar-guest-confirm-back"
+                onPress={() => setGuestConfirmOpen(false)}
+                style={[
+                  styles.confirmBtn,
+                  {
+                    backgroundColor: 'transparent',
+                    borderColor: colors.borderHairline,
+                    borderRadius: radii.sm,
+                  },
+                ]}
+              >
+                <Text style={[typography.bodyMedium, { color: colors.textSecondary }]}>Back</Text>
+              </Pressable>
             </View>
           </View>
-        </Modal>
+        </SwipeDismissSheet>
     </EditorHeaderAndBody>
   );
 
@@ -2479,14 +2565,8 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     gap: 8,
   },
-  confirmBackdrop: {
-    flex: 1,
-    justifyContent: 'center',
-    paddingHorizontal: 20,
-  },
   confirmCard: {
-    borderWidth: 1,
-    overflow: 'hidden',
+    width: '100%',
   },
   senderGroup: {
     gap: 6,
