@@ -207,28 +207,39 @@ export type PendingChangesListener = (snapshot: PendingChangesSnapshot) => void;
 
 /**
  * Outcome of cancelling a queued mutation by its durable mutation ID (ADR-0038).
+ * Every variant carries `id` so bulk cancellation callers can map results back to items.
  * - `cancelled`: Removed before any network dispatch was attempted (guaranteed never sent).
  * - `cancelled_in_flight`: Aborted an active worker and removed the mutation so it will never
- *   retry; a network request had already been initiated before abort.
+ *   retry; a network request had already been initiated before abort (server state unknown).
  * - `already_completed`: The mutation already succeeded on the server (either before cancel ran
  *   or racing with cancellation); callers implementing Undo should fall back to server restore.
  * - `not_found`: No pending or recently completed mutation matched the ID.
+ * - `error`: Cancelling this ID threw unexpectedly (other IDs in a batch still proceed).
  */
 export type CancelPendingChangeResult =
   | {
+      readonly id: string;
       readonly status: 'cancelled';
       readonly record: PendingChangeRecord;
     }
   | {
+      readonly id: string;
       readonly status: 'cancelled_in_flight';
       readonly record: PendingChangeRecord;
     }
   | {
+      readonly id: string;
       readonly status: 'already_completed';
       readonly record?: PendingChangeRecord;
     }
   | {
+      readonly id: string;
       readonly status: 'not_found';
+    }
+  | {
+      readonly id: string;
+      readonly status: 'error';
+      readonly error: unknown;
     };
 
 export interface EnqueuePendingActionInput<TPayload = unknown> {

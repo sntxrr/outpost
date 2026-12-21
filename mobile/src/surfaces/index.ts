@@ -88,17 +88,25 @@ export {
   type TaskCheckMotionProps,
 } from './TaskCheckMotion';
 export {
+  useRegisterBottomChromeInset,
+  type BottomChromeInsetSlot,
+  type RegisterBottomChromeInsetOptions,
+} from '../layout';
+export {
   TOAST_ACTION_DURATION_MS,
   TOAST_DEFAULT_DURATION_MS,
   TOAST_MAX_VISIBLE,
   closeToast,
+  pauseToastTimer,
   resetToastStore,
+  resumeToastTimer,
   showToast,
   type ToastAction,
   type ToastCloseResult,
   type ToastEntry,
   type ToastOptions,
   type ToastPriority,
+  type ToastStoreSnapshot,
   type ToastTitleParts,
   type ToastTone,
 } from './toast-store';
@@ -115,9 +123,12 @@ export {
   formatSingleTrashToast,
   showOfflineDeleteToast,
   showTrashToast,
+  type CancelledPendingChangeResult,
+  type FailedCancelPendingChangeResult,
   type FormatBulkTrashToastOptions,
   type FormatSingleTrashToastOptions,
   type FormattedTrashToast,
+  type NeedsServerRestorePendingChangeResult,
   type ShowOfflineDeleteToastOptions,
   type ShowTrashToastOptions,
 } from './trash-toast';

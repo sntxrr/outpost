@@ -5,8 +5,11 @@
  * - 5s (`5000ms`) default for informational notices.
  * - 8s (`8000ms`) default whenever an inline action (`Undo`, `Open`) is present.
  * - `0` stays persistent until explicitly closed or replaced by `id`.
- * - Reusing an `id` updates that toast in place and resets its timer without stacking.
+ * - Reusing an `id` updates that toast in place and resets its timer without stacking
+ *   (and without firing the superseded `onClose`, matching web's Base UI toast contract).
  * - `onClose({ acted })` fires strictly once per close, reporting whether the action ran.
+ * - Tracks an active `ToastHost` stack so native `<Modal>` sheets (`SwipeDismissSheet`)
+ *   temporarily take over rendering active toasts above the modal window with zero duplicates.
  */
 
 export const TOAST_DEFAULT_DURATION_MS = 5_000;
@@ -18,6 +21,8 @@ export interface ToastAction {
   readonly run: () => void | Promise<void>;
   /** Whether this action represents an Undo operation (defaults to `label === 'Undo'`). */
   readonly undo?: boolean;
+  /** Optional handler invoked if `run()` throws synchronously or returns a rejected promise. */
+  readonly onError?: (error: unknown) => void;
 }
 
 export interface ToastTitleParts {
@@ -47,7 +52,11 @@ export interface ToastOptions {
   readonly tone?: ToastTone;
   /** Announce immediately rather than politely. Errors default to `'high'`. */
   readonly priority?: ToastPriority;
-  /** Reuse an id to update an existing toast in place instead of stacking. */
+  /**
+   * Reuse an id to update an existing toast in place instead of stacking.
+   * Updating in place resets the timer and replaces `onClose` without firing the
+   * previous callback (matching web's in-place toast replacement contract).
+   */
   readonly id?: string;
   /** Called once when the toast closes, reporting whether its action ran. */
   readonly onClose?: (result: ToastCloseResult) => void;
@@ -67,6 +76,11 @@ export interface ToastEntry {
   readonly closing: boolean;
 }
 
+export interface ToastStoreSnapshot {
+  readonly toasts: readonly ToastEntry[];
+  readonly activeHostId: string | null;
+}
+
 interface InternalToastRecord {
   id: string;
   message: string;
@@ -74,6 +88,9 @@ interface InternalToastRecord {
   detail?: string;
   action?: ToastAction;
   duration: number;
+  remainingMs: number;
+  timerStartedAtMs: number | null;
+  paused: boolean;
   tone: ToastTone;
   priority: ToastPriority;
   sequence: number;
@@ -85,13 +102,27 @@ interface InternalToastRecord {
   actionInvoked: boolean;
 }
 
+interface RegisteredToastHost {
+  readonly id: string;
+  readonly modalOverlay: boolean;
+}
+
 type ToastStoreListener = () => void;
 
 let records: InternalToastRecord[] = [];
-let snapshot: readonly ToastEntry[] = [];
+let registeredHosts: RegisteredToastHost[] = [];
+let snapshot: ToastStoreSnapshot = { toasts: [], activeHostId: null };
 let sequenceCounter = 0;
-let mountedHostCount = 0;
 const listeners = new Set<ToastStoreListener>();
+
+function computeActiveHostId(): string | null {
+  for (let i = registeredHosts.length - 1; i >= 0; i -= 1) {
+    if (registeredHosts[i]!.modalOverlay) {
+      return registeredHosts[i]!.id;
+    }
+  }
+  return registeredHosts.length > 0 ? registeredHosts[0]!.id : null;
+}
 
 function toPublicEntry(record: InternalToastRecord): ToastEntry {
   return {
@@ -110,7 +141,10 @@ function toPublicEntry(record: InternalToastRecord): ToastEntry {
 }
 
 function emit(): void {
-  snapshot = records.map(toPublicEntry);
+  snapshot = {
+    toasts: records.map(toPublicEntry),
+    activeHostId: computeActiveHostId(),
+  };
   for (const listener of [...listeners]) {
     if (listeners.has(listener)) {
       listener();
@@ -118,11 +152,21 @@ function emit(): void {
   }
 }
 
+function nextGeneratedToastId(): string {
+  let candidate: string;
+  do {
+    sequenceCounter += 1;
+    candidate = `toast-auto-${sequenceCounter}`;
+  } while (records.some((item) => item.id === candidate));
+  return candidate;
+}
+
 function clearRecordTimer(record: InternalToastRecord): void {
   if (record.timer !== null) {
     clearTimeout(record.timer);
     record.timer = null;
   }
+  record.timerStartedAtMs = null;
 }
 
 function resolveDuration(options: ToastOptions): number {
@@ -134,11 +178,14 @@ function resolveDuration(options: ToastOptions): number {
   return options.action ? TOAST_ACTION_DURATION_MS : TOAST_DEFAULT_DURATION_MS;
 }
 
-function armRecordTimer(record: InternalToastRecord): void {
+function armRecordTimer(record: InternalToastRecord, delayMs = record.duration): void {
   clearRecordTimer(record);
-  if (record.duration <= 0) {
+  if (record.duration <= 0 || record.paused) {
     return;
   }
+  const effectiveDelay = Math.max(0, delayMs);
+  record.remainingMs = effectiveDelay;
+  record.timerStartedAtMs = Date.now();
   const { id, revision } = record;
   record.timer = setTimeout(() => {
     const current = records.find((item) => item.id === id);
@@ -146,8 +193,10 @@ function armRecordTimer(record: InternalToastRecord): void {
       return;
     }
     current.timer = null;
+    current.timerStartedAtMs = null;
+    current.remainingMs = 0;
     beginCloseRecord(current, false);
-  }, record.duration);
+  }, effectiveDelay);
 }
 
 function notifyCloseOnce(record: InternalToastRecord, acted: boolean): void {
@@ -166,7 +215,7 @@ function beginCloseRecord(record: InternalToastRecord, acted: boolean): void {
   if (record.closing) {
     return;
   }
-  if (mountedHostCount <= 0) {
+  if (registeredHosts.length === 0) {
     records = records.filter((item) => item.id !== record.id);
     emit();
     notifyCloseOnce(record, acted);
@@ -204,7 +253,7 @@ export function showToast(options: ToastOptions): string {
   const priority: ToastPriority = options.priority ?? (tone === 'error' ? 'high' : 'low');
   const duration = resolveDuration(options);
   const explicitId = options.id?.trim();
-  const id = explicitId && explicitId.length > 0 ? explicitId : `toast-${sequenceCounter + 1}`;
+  const id = explicitId && explicitId.length > 0 ? explicitId : nextGeneratedToastId();
 
   const existing = records.find((item) => item.id === id);
   if (existing) {
@@ -214,6 +263,8 @@ export function showToast(options: ToastOptions): string {
     existing.detail = options.detail;
     existing.action = options.action;
     existing.duration = duration;
+    existing.remainingMs = duration;
+    existing.paused = false;
     existing.tone = tone;
     existing.priority = priority;
     existing.sequence = ++sequenceCounter;
@@ -222,7 +273,7 @@ export function showToast(options: ToastOptions): string {
     existing.onClose = options.onClose;
     existing.closedNotified = false;
     existing.actionInvoked = false;
-    armRecordTimer(existing);
+    armRecordTimer(existing, duration);
     emit();
     return existing.id;
   }
@@ -234,6 +285,9 @@ export function showToast(options: ToastOptions): string {
     detail: options.detail,
     action: options.action,
     duration,
+    remainingMs: duration,
+    timerStartedAtMs: null,
+    paused: false,
     tone,
     priority,
     sequence: ++sequenceCounter,
@@ -245,7 +299,7 @@ export function showToast(options: ToastOptions): string {
     actionInvoked: false,
   };
   records = [...records, created];
-  armRecordTimer(created);
+  armRecordTimer(created, duration);
   emit();
   enforceStackLimit();
   return created.id;
@@ -270,6 +324,43 @@ export function closeToast(id?: string): void {
 }
 
 /**
+ * Pauses a toast's auto-dismiss countdown (e.g. while touched/pressed).
+ */
+export function pauseToastTimer(id: string): void {
+  const target = records.find((item) => item.id === id);
+  if (!target || target.closing || target.duration <= 0 || target.paused) {
+    return;
+  }
+  const elapsed =
+    target.timerStartedAtMs !== null ? Math.max(0, Date.now() - target.timerStartedAtMs) : 0;
+  target.remainingMs = Math.max(0, target.remainingMs - elapsed);
+  target.paused = true;
+  clearRecordTimer(target);
+}
+
+/**
+ * Resumes a previously paused toast's auto-dismiss countdown for its remaining time.
+ */
+export function resumeToastTimer(id: string): void {
+  const target = records.find((item) => item.id === id);
+  if (!target || target.closing || target.duration <= 0 || !target.paused) {
+    return;
+  }
+  target.paused = false;
+  armRecordTimer(target, target.remainingMs);
+}
+
+function handleActionError(action: ToastAction, error: unknown): void {
+  if (action.onError) {
+    action.onError(error);
+    return;
+  }
+  if (typeof __DEV__ !== 'undefined' && __DEV__) {
+    console.error('[ToastHost] Toast action failed:', error);
+  }
+}
+
+/**
  * Invokes a toast's inline action once, closes the toast immediately, and reports
  * `onClose({ acted: true })`.
  */
@@ -281,9 +372,13 @@ export function triggerToastAction(id: string): void {
   target.actionInvoked = true;
   const action = target.action;
   beginCloseRecord(target, true);
-  const result = action.run();
-  if (result && typeof (result as PromiseLike<unknown>).then === 'function') {
-    void Promise.resolve(result).catch(() => undefined);
+  try {
+    const result = action.run();
+    if (result && typeof (result as PromiseLike<unknown>).then === 'function') {
+      void Promise.resolve(result).catch((error) => handleActionError(action, error));
+    }
+  } catch (error) {
+    handleActionError(action, error);
   }
 }
 
@@ -307,21 +402,55 @@ export function finalizeToastExit(id: string, revision: number): void {
 }
 
 /**
- * Registers an active `ToastHost` mount so exit springs can animate before removal.
+ * Registers an active `ToastHost` mount. Native `<Modal>` sheets register with
+ * `{ modalOverlay: true }` so the topmost modal temporarily renders active toasts
+ * above the modal window while open, returning rendering to the root host on close.
  */
-export function registerToastHost(): () => void {
-  mountedHostCount += 1;
+export function registerToastHost(
+  hostId: string,
+  options?: { readonly modalOverlay?: boolean },
+): () => void {
+  const prevActive = computeActiveHostId();
+  const entry: RegisteredToastHost = {
+    id: hostId,
+    modalOverlay: options?.modalOverlay === true,
+  };
+  registeredHosts = [...registeredHosts.filter((h) => h.id !== hostId), entry];
+  if (computeActiveHostId() !== prevActive && records.length > 0) {
+    emit();
+  } else {
+    snapshot = {
+      ...snapshot,
+      activeHostId: computeActiveHostId(),
+    };
+  }
+
   return () => {
-    mountedHostCount = Math.max(0, mountedHostCount - 1);
-    if (mountedHostCount === 0 && records.some((item) => item.closing)) {
+    const before = computeActiveHostId();
+    registeredHosts = registeredHosts.filter((h) => h.id !== hostId);
+    const prunedClosing =
+      registeredHosts.length === 0 && records.some((item) => item.closing);
+    if (prunedClosing) {
       records = records.filter((item) => !item.closing);
+    }
+    const after = computeActiveHostId();
+    if (prunedClosing || (before !== after && records.length > 0)) {
       emit();
+    } else {
+      snapshot = {
+        ...snapshot,
+        activeHostId: after,
+      };
     }
   };
 }
 
-export function getToastSnapshot(): readonly ToastEntry[] {
+export function getToastStoreSnapshot(): ToastStoreSnapshot {
   return snapshot;
+}
+
+export function getToastSnapshot(): readonly ToastEntry[] {
+  return snapshot.toasts;
 }
 
 export function subscribeToasts(listener: ToastStoreListener): () => void {

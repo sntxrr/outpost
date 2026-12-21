@@ -166,4 +166,59 @@ describe('BottomChromeInsetProvider registry and clearance', () => {
     );
     expect(screen.getByTestId('tablet-probe').props.children).toBe('106');
   });
+
+  it('suppresses hidden shell chrome while a full-screen isOverlayLayer covers it, and restores shell clearance on close', async () => {
+    function ShellTabBar() {
+      useRegisterBottomChromeInset('tab-bar', 88, { consumesBottomSafeArea: true });
+      return null;
+    }
+
+    function OverlayBottomBar() {
+      useRegisterBottomChromeInset('bulk-action-bar', 52);
+      return null;
+    }
+
+    function Probe() {
+      const clearance = resolveBottomChromeClearance({
+        ancestorInset: useBottomChromeInset(),
+        registeredInset: useRegisteredBottomChromeInset(),
+        safeAreaBottom: 34,
+        gap: 12,
+      });
+      return <Text testID="overlay-probe">{String(clearance)}</Text>;
+    }
+
+    let setOverlayOpen!: (open: boolean) => void;
+    function Harness() {
+      const [overlayOpen, setOpen] = useState(false);
+      setOverlayOpen = setOpen;
+      return (
+        <BottomChromeInsetProvider>
+          <ShellTabBar />
+          {overlayOpen ? (
+            <BottomChromeInsetProvider height={34} consumesBottomSafeArea isOverlayLayer>
+              <OverlayBottomBar />
+            </BottomChromeInsetProvider>
+          ) : null}
+          <Probe />
+        </BottomChromeInsetProvider>
+      );
+    }
+
+    await render(<Harness />);
+    // Shell tab bar (88, consumes safe area) + 12 = 100.
+    expect(screen.getByTestId('overlay-probe').props.children).toBe('100');
+
+    await act(async () => {
+      setOverlayOpen(true);
+    });
+    // Full-screen overlay covers hidden 88pt tab bar; only overlay bar (52) + safeArea (34) + gap (12) = 98!
+    expect(screen.getByTestId('overlay-probe').props.children).toBe('98');
+
+    await act(async () => {
+      setOverlayOpen(false);
+    });
+    // Shell tab bar resumes cleanly once overlay closes.
+    expect(screen.getByTestId('overlay-probe').props.children).toBe('100');
+  });
 });

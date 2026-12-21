@@ -1956,6 +1956,7 @@ export function OverlayDetailHost({
         <BottomChromeInsetProvider
           height={insets.bottom}
           consumesBottomSafeArea={insets.bottom > 0}
+          isOverlayLayer
         >
           <View
             testID="overlay-detail-content"

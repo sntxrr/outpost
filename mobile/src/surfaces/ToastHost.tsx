@@ -1,5 +1,12 @@
 import { CircleAlert, X } from 'lucide-react-native';
-import React, { useContext, useEffect, useRef, useSyncExternalStore } from 'react';
+import React, {
+  useContext,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useRef,
+  useSyncExternalStore,
+} from 'react';
 import {
   AccessibilityInfo,
   Platform,
@@ -28,8 +35,10 @@ import { shadowTokenToStyle } from './shadows';
 import {
   closeToast,
   finalizeToastExit,
-  getToastSnapshot,
+  getToastStoreSnapshot,
+  pauseToastTimer,
   registerToastHost,
+  resumeToastTimer,
   subscribeToasts,
   triggerToastAction,
   type ToastEntry,
@@ -61,6 +70,12 @@ export interface ToastHostProps {
   readonly reduceMotion?: boolean;
   /** Gap above bottom chrome / safe area in pt/dp (default `12`). */
   readonly bottomGap?: number;
+  /**
+   * Internal flag used by native `<Modal>` sheet hosts (`SwipeDismissSheet`) so
+   * toasts temporarily render inside the topmost open modal window instead of
+   * behind it.
+   */
+  readonly modalOverlay?: boolean;
   /** Root container testID (default `'toast-host'`). */
   readonly testID?: string;
 }
@@ -73,28 +88,31 @@ interface ToastCardProps {
 function ToastCard({ toast, reduceMotionMode }: ToastCardProps) {
   const { theme } = useTheme();
   const { colors, radii, spacing, typography, shadows } = theme;
+  const { id, closing, revision } = toast;
 
   const progress = useSharedValue(0);
   const lastAnnouncedRevisionRef = useRef(0);
 
   useEffect(() => {
-    if (toast.closing) {
+    if (closing) {
       return;
     }
-    if (Platform.OS !== 'ios' || lastAnnouncedRevisionRef.current === toast.revision) {
+    if (Platform.OS !== 'ios' || lastAnnouncedRevisionRef.current === revision) {
       return;
     }
-    lastAnnouncedRevisionRef.current = toast.revision;
+    lastAnnouncedRevisionRef.current = revision;
     const announcement = [toast.message, toast.detail ?? null]
       .filter(Boolean)
       .join('. ');
     if (typeof AccessibilityInfo.announceForAccessibility === 'function') {
       AccessibilityInfo.announceForAccessibility(announcement);
     }
-  }, [toast.closing, toast.detail, toast.message, toast.revision]);
+  }, [closing, toast.detail, toast.message, revision]);
 
+  // Depend strictly on primitive lifecycle fields so adding/closing a sibling
+  // toast never cancels or restarts this card's spring animation.
   useEffect(() => {
-    if (!toast.closing) {
+    if (!closing) {
       progress.value = withSpring(1, {
         ...TOAST_ENTER_SPRING_CONFIG,
         reduceMotion: reduceMotionMode,
@@ -104,7 +122,6 @@ function ToastCard({ toast, reduceMotionMode }: ToastCardProps) {
       };
     }
 
-    const { id, revision } = toast;
     progress.value = withSpring(
       0,
       {
@@ -120,7 +137,7 @@ function ToastCard({ toast, reduceMotionMode }: ToastCardProps) {
     return () => {
       cancelAnimation(progress);
     };
-  }, [progress, reduceMotionMode, toast]);
+  }, [progress, reduceMotionMode, id, closing, revision]);
 
   const animatedStyle = useAnimatedStyle(() => ({
     opacity: progress.value,
@@ -137,6 +154,9 @@ function ToastCard({ toast, reduceMotionMode }: ToastCardProps) {
     <Animated.View
       testID="toast-item"
       accessibilityLiveRegion={toast.priority === 'high' ? 'assertive' : 'polite'}
+      onTouchStart={() => pauseToastTimer(id)}
+      onTouchEnd={() => resumeToastTimer(id)}
+      onTouchCancel={() => resumeToastTimer(id)}
       style={[
         styles.card,
         elevationStyle,
@@ -235,7 +255,7 @@ function ToastCard({ toast, reduceMotionMode }: ToastCardProps) {
           testID="toast-action"
           accessibilityRole="button"
           accessibilityLabel={toast.action.label}
-          onPress={() => triggerToastAction(toast.id)}
+          onPress={() => triggerToastAction(id)}
           style={({ pressed }) => [
             styles.actionButton,
             {
@@ -262,7 +282,7 @@ function ToastCard({ toast, reduceMotionMode }: ToastCardProps) {
         accessibilityRole="button"
         accessibilityLabel="Dismiss notice"
         hitSlop={8}
-        onPress={() => closeToast(toast.id)}
+        onPress={() => closeToast(id)}
         style={({ pressed }) => [
           styles.dismissButton,
           {
@@ -278,40 +298,51 @@ function ToastCard({ toast, reduceMotionMode }: ToastCardProps) {
 }
 
 /**
- * Single root-mounted global toast host for mobile (ADR-0038).
+ * Single global toast host for mobile (ADR-0038).
  *
  * Mounted once in `RootProviders`, renders imperative `showToast()` notices with
- * critically damped springs (respecting Reduced Motion), and automatically clears
+ * critically damped springs (respecting Reduced Motion), automatically clears
  * `BottomTabBar`, minimized composer bar, and `BulkActionBar` via
- * `BottomChromeInsetProvider`.
+ * `BottomChromeInsetProvider`, and coordinates with `SwipeDismissSheet`'s modal
+ * overlay host so toasts remain visible above native `<Modal>` sheets.
  */
 export function ToastHost({
   reduceMotion,
   bottomGap = TOAST_BOTTOM_GAP,
+  modalOverlay = false,
   testID = 'toast-host',
 }: ToastHostProps) {
+  const hostId = useId();
   const { theme } = useTheme();
   const insets = useContext(SafeAreaInsetsContext);
   const ancestorInset = useBottomChromeInset();
   const registeredInset = useRegisteredBottomChromeInset();
-  const toasts = useSyncExternalStore(
+  const { toasts, activeHostId } = useSyncExternalStore(
     subscribeToasts,
-    getToastSnapshot,
-    getToastSnapshot,
+    getToastStoreSnapshot,
+    getToastStoreSnapshot,
   );
 
-  useEffect(() => registerToastHost(), []);
+  useLayoutEffect(
+    () => registerToastHost(hostId, { modalOverlay }),
+    [hostId, modalOverlay],
+  );
 
-  if (toasts.length === 0) {
+  if (toasts.length === 0 || activeHostId !== hostId) {
     return null;
   }
 
-  const bottomOffset = resolveBottomChromeClearance({
-    ancestorInset,
-    registeredInset,
-    safeAreaBottom: insets?.bottom ?? 0,
-    gap: bottomGap,
-  });
+  // Inside a native <Modal> window, underlying shell tab/bulk bars are covered by
+  // the modal backdrop, so clear only the modal window's own safe area + gap.
+  const safeAreaBottom = insets?.bottom ?? 0;
+  const bottomOffset = modalOverlay
+    ? Math.max(0, safeAreaBottom) + Math.max(0, bottomGap)
+    : resolveBottomChromeClearance({
+        ancestorInset,
+        registeredInset,
+        safeAreaBottom,
+        gap: bottomGap,
+      });
 
   const reduceMotionMode = reduceMotion ? ReduceMotion.Always : ReduceMotion.System;
 

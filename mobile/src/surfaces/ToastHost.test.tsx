@@ -4,7 +4,7 @@ import path from 'node:path';
 
 import { act, fireEvent, render, screen } from '@testing-library/react-native';
 import React, { useState } from 'react';
-import { StyleSheet, View } from 'react-native';
+import { StyleSheet, Text, View } from 'react-native';
 import * as Reanimated from 'react-native-reanimated';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 
@@ -27,6 +27,7 @@ import type { SyncAuthSession } from '@/sync';
 import { ThemeProvider } from '@/theme';
 
 import {
+  SwipeDismissSheet,
   TOAST_ACTION_DURATION_MS,
   TOAST_BOTTOM_GAP,
   TOAST_DEFAULT_DURATION_MS,
@@ -277,6 +278,118 @@ describe('ToastHost and showToast / closeToast', () => {
     });
     expect(screen.queryByTestId('toast-item')).toBeNull();
   });
+
+  it('does not restart enter spring animations on existing toasts when a new toast is added', async () => {
+    await renderWithProviders(<ToastHost />);
+
+    await act(async () => {
+      showToast({ id: 'first', message: 'First notice', duration: 0 });
+    });
+    expect((Reanimated.withSpring as jest.Mock).mock.calls).toHaveLength(1);
+
+    (Reanimated.withSpring as jest.Mock).mockClear();
+    await act(async () => {
+      showToast({ id: 'second', message: 'Second notice', duration: 0 });
+    });
+    // Only the newly added toast runs its enter spring; 'first' does not restart.
+    expect((Reanimated.withSpring as jest.Mock).mock.calls).toHaveLength(1);
+  });
+
+  it('transfers toast rendering into an open modal SwipeDismissSheet and restores root rendering on close', async () => {
+    let setSheetOpen!: (open: boolean) => void;
+    function Harness() {
+      const [sheetOpen, setOpen] = useState(false);
+      setSheetOpen = setOpen;
+      return (
+        <BottomChromeInsetProvider>
+          <SwipeDismissSheet visible={sheetOpen} onDismiss={() => setOpen(false)} testID="detail-sheet">
+            <Text>Sheet body</Text>
+          </SwipeDismissSheet>
+          <ToastHost testID="root-toast-host" />
+        </BottomChromeInsetProvider>
+      );
+    }
+
+    await renderWithProviders(<Harness />);
+
+    await act(async () => {
+      showToast({ id: 'modal-test', message: 'Saved draft', duration: 0 });
+    });
+    // Initially rendered by the root ToastHost.
+    expect(screen.getByTestId('root-toast-host')).toBeTruthy();
+    expect(screen.getAllByTestId('toast-item')).toHaveLength(1);
+
+    // Opening a native <Modal> SwipeDismissSheet transfers rendering to its modal ToastHost (no duplicate).
+    await act(async () => {
+      setSheetOpen(true);
+    });
+    expect(screen.queryByTestId('root-toast-host')).toBeNull();
+    expect(screen.getByTestId('toast-host')).toBeTruthy();
+    expect(screen.getAllByTestId('toast-item')).toHaveLength(1);
+    expect(screen.getByText('Saved draft')).toBeTruthy();
+
+    // Closing the sheet restores rendering to the root ToastHost seamlessly.
+    await act(async () => {
+      setSheetOpen(false);
+    });
+    expect(screen.getByTestId('root-toast-host')).toBeTruthy();
+    expect(screen.getAllByTestId('toast-item')).toHaveLength(1);
+    expect(screen.getByText('Saved draft')).toBeTruthy();
+  });
+
+  it('pauses auto-dismiss while touched and forwards rejected action errors to action.onError', async () => {
+    await renderWithProviders(<ToastHost />);
+
+    const actionError = new Error('restore failed');
+    const onError = jest.fn();
+
+    await act(async () => {
+      showToast({
+        message: 'Hold to read',
+        duration: 5_000,
+      });
+    });
+
+    await act(async () => {
+      jest.advanceTimersByTime(3_000);
+    });
+    // Touch and hold pauses the remaining 2s countdown.
+    await fireEvent(screen.getByTestId('toast-item'), 'touchStart');
+    await act(async () => {
+      jest.advanceTimersByTime(10_000);
+    });
+    expect(screen.getByText('Hold to read')).toBeTruthy();
+
+    // Releasing resumes for the remaining 2s.
+    await fireEvent(screen.getByTestId('toast-item'), 'touchEnd');
+    await act(async () => {
+      jest.advanceTimersByTime(1_999);
+    });
+    expect(screen.getByText('Hold to read')).toBeTruthy();
+
+    await act(async () => {
+      jest.advanceTimersByTime(1);
+    });
+    expect(screen.queryByText('Hold to read')).toBeNull();
+
+    // Rejected async action forwards error cleanly to onError.
+    await act(async () => {
+      showToast({
+        message: 'Moved "Doc" to Trash',
+        action: {
+          label: 'Undo',
+          run: () => Promise.reject(actionError),
+          onError,
+        },
+      });
+    });
+    await act(async () => {
+      fireEvent.press(screen.getByTestId('toast-action'));
+      await Promise.resolve();
+    });
+    expect(onError).toHaveBeenCalledTimes(1);
+    expect(onError).toHaveBeenCalledWith(actionError);
+  });
 });
 
 describe('Unified Trash toast copy helpers', () => {
@@ -473,7 +586,7 @@ describe('Offline delete Undo toast wired to PendingChangesEngine.cancelItem', (
       });
 
       const onCancelled = jest.fn();
-      const onAlreadyCompleted = jest.fn();
+      const onNeedsServerRestore = jest.fn();
 
       await act(async () => {
         showOfflineDeleteToast({
@@ -481,7 +594,7 @@ describe('Offline delete Undo toast wired to PendingChangesEngine.cancelItem', (
           queueEngine: engine,
           mutationIds: queued.id,
           onCancelled,
-          onAlreadyCompleted,
+          onNeedsServerRestore,
         });
       });
 
@@ -497,8 +610,11 @@ describe('Offline delete Undo toast wired to PendingChangesEngine.cancelItem', (
       });
 
       expect(onCancelled).toHaveBeenCalledTimes(1);
-      expect(onCancelled.mock.calls[0]?.[0]?.[0]?.status).toBe('cancelled');
-      expect(onAlreadyCompleted).not.toHaveBeenCalled();
+      expect(onCancelled.mock.calls[0]?.[0]?.[0]).toMatchObject({
+        id: 'chg_offline_del_note_1',
+        status: 'cancelled',
+      });
+      expect(onNeedsServerRestore).not.toHaveBeenCalled();
 
       // Reconnect and drain: the undone delete MUST NOT be sent.
       isOnline = true;
@@ -512,16 +628,33 @@ describe('Offline delete Undo toast wired to PendingChangesEngine.cancelItem', (
     }
   });
 
-  it('routes Undo to onAlreadyCompleted when the queued delete already finished syncing before tap', async () => {
+  it('routes cancelled_in_flight, already_completed, and not_found to onNeedsServerRestore with mutation IDs and handles partial bulk failures', async () => {
     const storage = await openMobileStorage({ roots, scope, driver, filesystem });
     const registry = createPendingChangesRegistry();
 
-    registerTestOnlyAction<{ noteId: string }>(registry, {
-      action: 'test.offline.note_delete_done',
-      description: 'Offline note delete that completes before Undo',
+    let markInFlightStarted!: () => void;
+    const inFlightStarted = new Promise<void>((resolve) => {
+      markInFlightStarted = resolve;
+    });
+
+    registerTestOnlyAction<{ mode: 'done' | 'inflight' | 'pending' }>(registry, {
+      action: 'test.offline.note_delete_edges',
+      description: 'Exercises already_completed, cancelled_in_flight, not_found, and partial bulk failure',
       lateReplayPolicy: 'Idempotent delete',
       conflictPolicy: 'Surface error',
-      execute: async () => ({ kind: 'succeeded' }),
+      execute: async (ctx) => {
+        if (ctx.record.payload.mode === 'inflight') {
+          markInFlightStarted();
+          return new Promise((_, reject) => {
+            ctx.signal.addEventListener('abort', () => {
+              const err = new Error('Aborted');
+              err.name = 'AbortError';
+              reject(err);
+            });
+          });
+        }
+        return { kind: 'succeeded' };
+      },
     });
 
     const engine = createPendingChangesEngine({
@@ -536,39 +669,115 @@ describe('Offline delete Undo toast wired to PendingChangesEngine.cancelItem', (
       await renderWithProviders(<ToastHost />);
       await engine.start();
 
-      const queued = await engine.enqueue({
+      // 1. In-flight delete -> cancelled_in_flight must route to onNeedsServerRestore (NOT onCancelled!).
+      const inFlightRec = await engine.enqueue({
+        id: 'chg_inflight_restore',
+        itemKey: 'note:n_inflight',
+        entityType: 'note',
+        entityId: 'n_inflight',
+        action: 'test.offline.note_delete_edges',
+        payload: { mode: 'inflight' },
+      });
+      await inFlightStarted;
+
+      const onCancelledInFlight = jest.fn();
+      const onNeedsRestoreInFlight = jest.fn();
+      await act(async () => {
+        showOfflineDeleteToast({
+          title: 'In-Flight Note',
+          queueEngine: engine,
+          mutationIds: inFlightRec.id,
+          onCancelled: onCancelledInFlight,
+          onNeedsServerRestore: onNeedsRestoreInFlight,
+        });
+      });
+      await act(async () => {
+        fireEvent.press(screen.getByTestId('toast-action'));
+        await Promise.resolve();
+      });
+
+      expect(onCancelledInFlight).not.toHaveBeenCalled();
+      expect(onNeedsRestoreInFlight).toHaveBeenCalledTimes(1);
+      expect(onNeedsRestoreInFlight.mock.calls[0]?.[0]).toEqual([
+        expect.objectContaining({
+          id: 'chg_inflight_restore',
+          status: 'cancelled_in_flight',
+        }),
+      ]);
+
+      // 2. Bulk Undo with mixed outcomes (cancelled + already_completed + not_found + per-ID error):
+      //    each bucket runs independently with full mutation IDs.
+      const doneRec = await engine.enqueue({
         id: 'chg_already_sent_1',
         itemKey: 'note:n_done',
         entityType: 'note',
         entityId: 'n_done',
-        action: 'test.offline.note_delete_done',
-        payload: { noteId: 'n_done' },
+        action: 'test.offline.note_delete_edges',
+        payload: { mode: 'done' },
       });
       await engine.flush();
+      await engine.stop();
 
-      const onCancelled = jest.fn();
-      const onAlreadyCompleted = jest.fn();
+      const pendingOk = await engine.enqueue({
+        id: 'chg_bulk_ok',
+        itemKey: 'note:n_ok',
+        entityType: 'note',
+        entityId: 'n_ok',
+        action: 'test.offline.note_delete_edges',
+        payload: { mode: 'pending' },
+      });
+      const pendingFail = await engine.enqueue({
+        id: 'chg_bulk_fail',
+        itemKey: 'note:n_fail',
+        entityType: 'note',
+        entityId: 'n_fail',
+        action: 'test.offline.note_delete_edges',
+        payload: { mode: 'pending' },
+      });
+
+      const removeSpy = jest
+        .spyOn(storage.durable, 'removePendingChange')
+        .mockImplementationOnce(async () => {
+          throw new Error('disk busy');
+        });
+
+      const onCancelledBulk = jest.fn();
+      const onNeedsRestoreBulk = jest.fn();
+      const onUndoErrorBulk = jest.fn();
 
       await act(async () => {
         showOfflineDeleteToast({
-          title: 'Synced Note',
+          count: 4,
+          singularLabel: 'note',
           queueEngine: engine,
-          mutationIds: queued.id,
-          onCancelled,
-          onAlreadyCompleted,
+          mutationIds: [pendingFail.id, pendingOk.id, doneRec.id, 'chg_gone'],
+          onCancelled: onCancelledBulk,
+          onNeedsServerRestore: onNeedsRestoreBulk,
+          onUndoError: onUndoErrorBulk,
         });
       });
 
       await act(async () => {
         fireEvent.press(screen.getByTestId('toast-action'));
-      });
-      await act(async () => {
         await Promise.resolve();
       });
+      removeSpy.mockRestore();
 
-      expect(onCancelled).not.toHaveBeenCalled();
-      expect(onAlreadyCompleted).toHaveBeenCalledTimes(1);
-      expect(onAlreadyCompleted.mock.calls[0]?.[0]?.[0]?.status).toBe('already_completed');
+      expect(onCancelledBulk).toHaveBeenCalledTimes(1);
+      expect(onCancelledBulk.mock.calls[0]?.[0]?.map((r: { id: string; status: string }) => ({ id: r.id, status: r.status }))).toEqual([
+        { id: 'chg_bulk_ok', status: 'cancelled' },
+      ]);
+
+      expect(onNeedsRestoreBulk).toHaveBeenCalledTimes(1);
+      expect(onNeedsRestoreBulk.mock.calls[0]?.[0]?.map((r: { id: string; status: string }) => ({ id: r.id, status: r.status }))).toEqual([
+        { id: 'chg_already_sent_1', status: 'already_completed' },
+        { id: 'chg_gone', status: 'not_found' },
+      ]);
+
+      expect(onUndoErrorBulk).toHaveBeenCalledTimes(1);
+      expect(onUndoErrorBulk.mock.calls[0]?.[1]?.map((r: { id: string; status: string }) => ({ id: r.id, status: r.status }))).toEqual([
+        { id: 'chg_bulk_fail', status: 'error' },
+      ]);
     } finally {
       await engine.stop();
       await storage.close();

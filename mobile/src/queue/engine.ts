@@ -126,6 +126,10 @@ export interface PendingChangesEngine {
   /**
    * Removes a queued item from `durable.db` (aborting if currently `in_flight`),
    * invokes any `onDiscardCache` cleanup, and unblocks subsequent items for that `itemKey`.
+   *
+   * Returns `false` if the row does not exist or if an in-flight attempt already
+   * succeeded on the server before abort took effect (in which case `onSuccessCache`
+   * runs rather than `onDiscardCache`).
    */
   discardItem(id: string): Promise<boolean>;
   /**
@@ -668,6 +672,10 @@ export function createPendingChangesEngine(
 
         if (outcome.kind === 'unauthorized') {
           reachability?.recordSuccess(clock.nowIso());
+          // The server explicitly rejected the attempt with 401 without applying the
+          // mutation. Reset `dispatched` before token refresh so a cancel arriving
+          // while parked in `refreshSession` knows no active mutation request is out.
+          worker.dispatched = false;
           if (refreshedOnce) {
             outcome = {
               kind: 'retryable',
@@ -1227,7 +1235,7 @@ export function createPendingChangesEngine(
   ): Promise<CancelPendingChangeResult> {
     const id = rawId.trim();
     if (!id) {
-      return { status: 'not_found' };
+      return { id: rawId, status: 'not_found' };
     }
 
     // Shield the mutation ID synchronously before any await so runPumpOnce()
@@ -1237,9 +1245,9 @@ export function createPendingChangesEngine(
       const existing = await durableStore.getPendingChangeById(id);
       if (!existing) {
         if (completedIds.has(id)) {
-          return { status: 'already_completed' };
+          return { id, status: 'already_completed' };
         }
-        return { status: 'not_found' };
+        return { id, status: 'not_found' };
       }
 
       let wasDispatched = false;
@@ -1261,7 +1269,7 @@ export function createPendingChangesEngine(
             scheduleDrain();
           }
         }
-        return { status: 'already_completed', record: existing };
+        return { id, status: 'already_completed', record: existing };
       }
 
       const removed = await durableStore.removePendingChange(id);
@@ -1273,9 +1281,9 @@ export function createPendingChangesEngine(
               scheduleDrain();
             }
           }
-          return { status: 'already_completed', record: existing };
+          return { id, status: 'already_completed', record: existing };
         }
-        return { status: 'not_found' };
+        return { id, status: 'not_found' };
       }
 
       if (cacheStore) {
@@ -1297,8 +1305,8 @@ export function createPendingChangesEngine(
       }
 
       return wasDispatched
-        ? { status: 'cancelled_in_flight', record: existing }
-        : { status: 'cancelled', record: existing };
+        ? { id, status: 'cancelled_in_flight', record: existing }
+        : { id, status: 'cancelled', record: existing };
     } finally {
       endDiscarding(id);
     }
@@ -1323,9 +1331,13 @@ export function createPendingChangesEngine(
     try {
       const results: CancelPendingChangeResult[] = [];
       for (const id of normalized) {
-        results.push(await cancelItemInternal(id, { refreshAndSchedule: false }));
+        try {
+          results.push(await cancelItemInternal(id, { refreshAndSchedule: false }));
+        } catch (error) {
+          results.push({ id, status: 'error', error });
+        }
       }
-      await refreshSnapshot();
+      await refreshSnapshot().catch(() => undefined);
       if (started && haltedState === null) {
         scheduleDrain();
       }

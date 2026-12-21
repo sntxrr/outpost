@@ -52,6 +52,7 @@ import {
   type SwipeDismissSheetDetent,
 } from './swipe-dismiss-sheet-math';
 import { useKeyboardHeight } from './useKeyboardHeight';
+import { ToastHost } from './ToastHost';
 
 type NativeScrollGesture = ReturnType<typeof Gesture.Native>;
 
@@ -694,6 +695,7 @@ function SwipeDismissSheetHost({
       onRequestClose={dismiss}
     >
       {hostContent}
+      <ToastHost modalOverlay />
     </Modal>
   );
 }
