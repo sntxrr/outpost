@@ -14,6 +14,7 @@ import { useSyncExternalStore } from 'react';
 import { apiClient } from '../api/client';
 import { checkResponse } from '../api/result';
 import { showToast } from '../components/ui/toast';
+import { formatSeriesTrashToast, formatSingleTrashToast } from '../components/ui/trash-toast';
 import { heldDeleteCoordinator, type HeldDeleteCoordinator } from '../shell/held-deletes';
 import type { CalendarEvent } from './dates';
 import type { RecurrenceScope } from './event-mutation';
@@ -21,6 +22,8 @@ import type { RecurrenceScope } from './event-mutation';
 export type PendingDelete = {
   id: string;
   etag: string;
+  /** Event title shown in Trash/Undo toast notices. */
+  title?: string;
   /** Present when only part of a series goes. */
   scope?: RecurrenceScope;
   recurrenceID?: string;
@@ -175,7 +178,9 @@ export function deleteWithUndo(
   const sendsCancellations = Boolean(item.sendFrom && item.sendTo?.length);
   const movesToTrash = !item.scope || item.scope === 'series';
   const message = sendsCancellations && movesToTrash
-    ? (item.scope === 'series' ? 'Series moved to Trash' : 'Event moved to Trash')
+    ? (item.scope === 'series'
+      ? formatSeriesTrashToast(item.title).message
+      : formatSingleTrashToast(item.title, 'event').message)
     : messages[item.scope ?? 'event'];
   const detail = sendsCancellations
     ? (item.followingTasksAction === 'delete'

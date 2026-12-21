@@ -744,7 +744,7 @@ export function EventDialog({ selection, createTime, createDetails, timeChange, 
     setScope(recurrenceID ? 'occurrence' : 'series');
     // A plain event with nobody to tell goes at once; Undo brings it back.
     if (next === 'delete' && canDeleteEventImmediately(event)) {
-      onDelete({ id: event.id, etag: event.etag });
+      onDelete({ id: event.id, etag: event.etag, title: event.summary });
       return;
     }
     if (next === 'edit') {
@@ -1082,7 +1082,7 @@ export function EventDialog({ selection, createTime, createDetails, timeChange, 
       ? { scope: 'series' as const } : { scope, recurrence_id: recurrenceID }), ...invitations };
     if (action === 'delete' && snapshot) {
       onDelete({
-        id: snapshot.id, etag: snapshot.etag,
+        id: snapshot.id, etag: snapshot.etag, title: snapshot.summary,
         ...(!snapshot.recurring ? {} : wholeSeries ? { scope: 'series' as const } : { scope, recurrenceID }),
         ...(sending ? { sendFrom: sending.from, sendTo: sending.to } : {}),
         ...(followingTasksAction && (!snapshot.recurring || wholeSeries) ? { followingTasksAction } : {}),

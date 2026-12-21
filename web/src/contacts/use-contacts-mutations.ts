@@ -4,8 +4,8 @@ import { apiClient } from '../api/client';
 import { APIError, checkResponse, requireData } from '../api/result';
 import type { SelectionController } from '../components/selection';
 import { showToast } from '../components/ui/toast';
+import { formatBulkTrashToast, formatSingleTrashToast } from '../components/ui/trash-toast';
 import type { AddressBook, BulkAction } from './contact-bulk-dialog';
-import { selectionLabel } from './contact-bulk-dialog';
 import type { ContactDraftSession } from './contact-draft-store';
 import { refreshContactGroups, useAddContactsToGroup } from './contact-groups';
 import { displayName } from './contact-list';
@@ -152,7 +152,9 @@ export function useContactsMutations({
       await Promise.all([refreshCounts(), refreshContactGroups(cache, scope)]).catch(() => {});
 
       showToast({
-        message: only ? `Moved ${only.name} to Trash` : `Moved ${selectionLabel(contacts.length)} to Trash`,
+        ...(only
+          ? formatSingleTrashToast(only.name, 'contact')
+          : formatBulkTrashToast(contacts.length, 'contact')),
         detail: followingTasksAction === 'delete'
           ? 'Linked tasks stay in Tasks Trash; Undo restores only the contact.'
           : undefined,

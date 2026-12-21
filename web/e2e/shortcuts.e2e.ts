@@ -777,7 +777,7 @@ test.describe('contextual ? shortcuts card', () => {
       await budgetLink.focus();
       await expect(budgetLink).toBeFocused();
       await page.keyboard.press('#');
-      const driveToast = page.getByTestId('toast').filter({ hasText: 'Budget [draft].txt moved to Trash' });
+      const driveToast = page.getByTestId('toast').filter({ hasText: 'Moved "Budget [draft].txt" to Trash' });
       await expect(driveToast).toBeVisible();
       await expect(budgetLink).toHaveCount(0);
       expect(trashRequests).toBe(1);
@@ -857,7 +857,7 @@ test.describe('contextual ? shortcuts card', () => {
     await noteLink.focus();
     await expect(noteLink).toBeFocused();
     await page.keyboard.press('#');
-    await expect(page.getByTestId('toast').filter({ hasText: 'Moved “Custom Trash Note” to Trash' })).toBeVisible();
+    await expect(page.getByTestId('toast').filter({ hasText: 'Moved "Custom Trash Note" to Trash' })).toBeVisible();
     await expect(noteLink).toHaveCount(0);
     expect(trashRequests).toBe(1);
   });
