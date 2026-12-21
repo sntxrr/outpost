@@ -170,3 +170,44 @@ export {
 } from './trash-toast';
 export { useKeyboardHeight } from './useKeyboardHeight';
 export { WorkSurface, type WorkSurfaceProps } from './WorkSurface';
+export {
+  ActionSheet,
+  type ActionSheetAction,
+  type ActionSheetIconComponent,
+  type ActionSheetIconRenderParams,
+  type ActionSheetProps,
+  type ActionSheetTone,
+} from './ActionSheet';
+export {
+  PROGRESS_BAR_DEFAULT_HEIGHT,
+  PROGRESS_BAR_DURATION_MS,
+  AnimatedProgressBar,
+  clampProgress,
+  clearMonotonicProgressStore,
+  getMonotonicProgress,
+  resetMonotonicProgress,
+  resolveMonotonicProgress,
+  type AnimatedProgressBarProps,
+  type ResolveMonotonicProgressOptions,
+} from './AnimatedProgressBar';
+export {
+  ConfirmSheet,
+  type ConfirmSheetProps,
+  type ConfirmSheetTone,
+} from './ConfirmSheet';
+export {
+  ConflictCompareSheet,
+  type ConflictCompareExtraAction,
+  type ConflictCompareSheetProps,
+} from './ConflictCompareSheet';
+export {
+  EmptyState,
+  type EmptyStateAction,
+  type EmptyStateProps,
+} from './EmptyState';
+export {
+  InlineNoticeBanner,
+  type InlineNoticeAction,
+  type InlineNoticeBannerProps,
+  type InlineNoticeTone,
+} from './InlineNoticeBanner';

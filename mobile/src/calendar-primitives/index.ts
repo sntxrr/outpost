@@ -122,8 +122,12 @@ export {
 
 export {
   WritableCalendarPicker,
+  WritableCalendarPickerSheet,
   safeSwatchColor,
+  type WritableCalendarAutomaticOption,
   type WritableCalendarPickerProps,
+  type WritableCalendarPickerSheetProps,
+  type WritableCalendarScope,
 } from './WritableCalendarPicker';
 
 export {
@@ -135,9 +139,11 @@ export {
   normalizeMapsQuery,
   openLocationInMaps,
   presentIosMapsChooser,
+  registerMapsChooserPresenter,
   useMapsHandoff,
   type MapsAppId,
   type MapsAppOption,
+  type MapsChooserPresenter,
   type MapsHandoffDeps,
   type MapsHandoffResult,
   type UseMapsHandoff,
