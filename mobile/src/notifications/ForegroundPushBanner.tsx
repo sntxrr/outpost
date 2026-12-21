@@ -2,7 +2,6 @@ import {
   Bell,
   CalendarDays,
   Clock,
-  Info,
   Mail,
   SquareCheckBig,
   X,
@@ -17,13 +16,34 @@ import type {
   OutpostPushBridge,
   PushEventType,
 } from '../../modules/outpost-push/src/types';
-import { shadowTokenToStyle } from '../surfaces';
+import { shadowTokenToStyle } from '../surfaces/shadows';
+import { showToast, type ToastCloseResult } from '../surfaces/toast-store';
 import { useTheme } from '../theme';
 import type { PushManager } from './push-manager';
 import type { NotificationTapRouter, NotificationTapToast } from './tap-router';
 
 export const DEFAULT_FOREGROUND_PUSH_BANNER_DISMISS_MS = 6_000;
-export const DEFAULT_NOTIFICATION_TAP_TOAST_DISMISS_MS = 4_000;
+export const NOTIFICATION_TAP_TOAST_ID = 'notification-tap';
+
+export interface ShowNotificationTapToastOptions {
+  readonly onClose?: (result: ToastCloseResult) => void;
+}
+
+/**
+ * Surfaces a notification-tap fallback notice (e.g. deleted or moved target)
+ * through Outpost's global `ToastHost` / `showToast()` contract (ADR-0038),
+ * replacing any prior notification-tap notice in place with the 5s default.
+ */
+export function showNotificationTapToast(
+  toast: NotificationTapToast,
+  options?: ShowNotificationTapToastOptions,
+): string {
+  return showToast({
+    id: NOTIFICATION_TAP_TOAST_ID,
+    message: toast.message,
+    onClose: options?.onClose,
+  });
+}
 
 interface BannerCategoryDisplay {
   readonly kicker: string;
@@ -262,9 +282,6 @@ export interface ForegroundPushBannerHostProps {
   readonly pushManager?: Pick<PushManager, 'recordPushArrived'> | null;
   readonly enabled?: boolean;
   readonly autoDismissMs?: number;
-  readonly toast?: NotificationTapToast | null;
-  readonly onDismissToast?: () => void;
-  readonly toastAutoDismissMs?: number;
 }
 
 /**
@@ -278,12 +295,7 @@ export function ForegroundPushBannerHost({
   pushManager = null,
   enabled = true,
   autoDismissMs = DEFAULT_FOREGROUND_PUSH_BANNER_DISMISS_MS,
-  toast = null,
-  onDismissToast,
-  toastAutoDismissMs = DEFAULT_NOTIFICATION_TAP_TOAST_DISMISS_MS,
 }: ForegroundPushBannerHostProps) {
-  const { theme } = useTheme();
-  const insets = useContext(SafeAreaInsetsContext);
   const [activeEvent, setActiveEvent] = useState<ForegroundPushAlertEvent | null>(null);
 
   useEffect(() => {
@@ -299,18 +311,6 @@ export function ForegroundPushBannerHost({
       setActiveEvent(null);
     };
   }, [enabled, pushBridge, pushManager]);
-
-  useEffect(() => {
-    if (!toast || !onDismissToast || toastAutoDismissMs <= 0) {
-      return;
-    }
-    const timer = setTimeout(() => {
-      onDismissToast();
-    }, toastAutoDismissMs);
-    return () => {
-      clearTimeout(timer);
-    };
-  }, [onDismissToast, toast, toastAutoDismissMs]);
 
   const handleDismiss = useCallback(() => {
     setActiveEvent(null);
@@ -334,67 +334,13 @@ export function ForegroundPushBannerHost({
     [tapRouter],
   );
 
-  const bottomInset = insets?.bottom ?? 0;
-  const { colors, radii, spacing, typography, shadows } = theme;
-
   return (
-    <>
-      <ForegroundPushBanner
-        event={enabled ? activeEvent : null}
-        onPress={handlePress}
-        onDismiss={handleDismiss}
-        autoDismissMs={autoDismissMs}
-      />
-      {toast ? (
-        <View
-          testID="notification-tap-toast-overlay"
-          pointerEvents="box-none"
-          style={[
-            styles.toastOverlay,
-            {
-              bottom: bottomInset + spacing.lg,
-              paddingHorizontal: spacing.md,
-            },
-          ]}
-        >
-          <View
-            testID="notification-tap-toast"
-            accessibilityLiveRegion="polite"
-            style={[
-              styles.toastCard,
-              shadowTokenToStyle(shadows.shadowSheet),
-              {
-                backgroundColor: colors.bgElevated,
-                borderColor: colors.borderStrong,
-                borderRadius: radii.md,
-                paddingHorizontal: spacing.md,
-                paddingVertical: spacing.sm + 2,
-                gap: spacing.sm,
-              },
-            ]}
-          >
-            <Info size={16} color={colors.textSecondary} strokeWidth={1.85} />
-            <Text
-              testID="notification-tap-toast-message"
-              style={[typography.secondary, { color: colors.textPrimary, flex: 1 }]}
-            >
-              {toast.message}
-            </Text>
-            {onDismissToast ? (
-              <Pressable
-                testID="notification-tap-toast-dismiss"
-                accessibilityRole="button"
-                accessibilityLabel="Dismiss notice"
-                hitSlop={8}
-                onPress={onDismissToast}
-              >
-                <X size={15} color={colors.textMuted} strokeWidth={2} />
-              </Pressable>
-            ) : null}
-          </View>
-        </View>
-      ) : null}
-    </>
+    <ForegroundPushBanner
+      event={enabled ? activeEvent : null}
+      onPress={handlePress}
+      onDismiss={handleDismiss}
+      autoDismissMs={autoDismissMs}
+    />
   );
 }
 
@@ -434,19 +380,5 @@ const styles = StyleSheet.create({
     height: 36,
     alignItems: 'center',
     justifyContent: 'center',
-  },
-  toastOverlay: {
-    position: 'absolute',
-    left: 0,
-    right: 0,
-    zIndex: 999,
-    alignItems: 'center',
-  },
-  toastCard: {
-    width: '100%',
-    maxWidth: 420,
-    borderWidth: 1,
-    flexDirection: 'row',
-    alignItems: 'center',
   },
 });

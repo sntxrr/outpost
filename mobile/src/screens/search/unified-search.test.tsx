@@ -1384,7 +1384,9 @@ describe('Wave 2 Unified Search (#1127)', () => {
       </QueryClientProvider>,
     );
 
-    expect(screen.getByTestId('unified-search-offline-banner')).toBeTruthy();
+    const offlineBanner = screen.getByTestId('unified-search-offline-banner');
+    expect(offlineBanner).toBeTruthy();
+    expect(offlineBanner.props.accessibilityLiveRegion).toBe('polite');
     expect(screen.getByText('Offline: results from this device')).toBeTruthy();
 
     await fireEvent.changeText(screen.getByTestId('unified-search-input'), 'budget');
@@ -1412,8 +1414,12 @@ describe('Wave 2 Unified Search (#1127)', () => {
     await fireEvent.changeText(screen.getByTestId('unified-search-input'), '');
     await fireEvent.press(screen.getByTestId('unified-search-filter-calendar'));
     await waitFor(() => {
+      expect(screen.getByTestId('unified-search-picker-modal-grab-handle')).toBeTruthy();
+      expect(screen.getByTestId('unified-search-calendar-picker')).toBeTruthy();
       expect(screen.getByTestId('unified-search-calendar-option-cal_personal')).toBeTruthy();
     });
+    // Header matches WritableCalendarPickerSheet/TagPicker (no redundant X close button).
+    expect(screen.queryByTestId('unified-search-picker-close')).toBeNull();
     await fireEvent.press(screen.getByTestId('unified-search-calendar-option-cal_personal'));
     await waitFor(() => {
       expect(screen.getByTestId('unified-search-calendar-hit-evt_off_2')).toBeTruthy();
@@ -1426,6 +1432,17 @@ describe('Wave 2 Unified Search (#1127)', () => {
       expect(screen.getByTestId('unified-search-calendar-hit-evt_off_1')).toBeTruthy();
       expect(screen.queryByTestId('unified-search-calendar-hit-evt_off_2')).toBeNull();
     });
+
+    // Opening and dismissing Contacts Address Book filter sheet keeps its own title/sheetTestID
+    // while closing (never flashing Calendar).
+    await fireEvent.press(screen.getByTestId('unified-search-scope-contacts'));
+    await fireEvent.press(screen.getByTestId('unified-search-filter-address-book'));
+    expect(screen.getByTestId('unified-search-book-picker')).toBeTruthy();
+    expect(screen.queryByTestId('unified-search-calendar-picker')).toBeNull();
+    expect(screen.queryByTestId('unified-search-picker-close')).toBeNull();
+    await fireEvent.press(screen.getByTestId('unified-search-picker-modal-backdrop'));
+    expect(screen.queryByTestId('unified-search-book-picker')).toBeNull();
+    expect(screen.queryByTestId('unified-search-calendar-picker')).toBeNull();
 
     // Offline chip-only filter search with EMPTY query text in Tasks scope (Archive chip + Blocked chip)
     await fireEvent.press(screen.getByTestId('unified-search-scope-tasks'));

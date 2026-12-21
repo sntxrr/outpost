@@ -1,5 +1,5 @@
 import { getPaletteTokens } from '@outpost/design-tokens';
-import { act, fireEvent, render, screen } from '@testing-library/react-native';
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react-native';
 import React from 'react';
 import { AccessibilityInfo, Platform } from 'react-native';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
@@ -8,10 +8,14 @@ import {
   createMemoryOutpostPushBridge,
   type ForegroundPushAlertEvent,
 } from '../../modules/outpost-push/src';
+import { ToastHost, resetToastStore } from '../surfaces';
+import { getToastSnapshot } from '../surfaces/toast-store';
 import { ThemeProvider } from '../theme';
 import {
   ForegroundPushBanner,
   ForegroundPushBannerHost,
+  NOTIFICATION_TAP_TOAST_ID,
+  showNotificationTapToast,
 } from './ForegroundPushBanner';
 import type {
   NotificationTapEvent,
@@ -40,6 +44,11 @@ function makeAlert(overrides: Partial<ForegroundPushAlertEvent> = {}): Foregroun
 }
 
 describe('ForegroundPushBanner (#1182)', () => {
+  afterEach(async () => {
+    await cleanup();
+    resetToastStore();
+  });
+
   it('renders nothing when event is null', async () => {
     const onPress = jest.fn();
     const onDismiss = jest.fn();
@@ -251,6 +260,101 @@ describe('ForegroundPushBanner (#1182)', () => {
       });
 
       expect(screen.queryByTestId('foreground-push-banner')).toBeNull();
+      await view.unmount();
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('routes notification-tap notices through global ToastHost/showToast() with in-place replacement, manual dismiss, and 5s auto-dismiss', async () => {
+    jest.useFakeTimers();
+    try {
+      const onCloseFirst = jest.fn();
+      const onCloseSecond = jest.fn();
+      const view = await render(
+        <SafeAreaProvider initialMetrics={initialMetrics}>
+          <ThemeProvider initialPaletteId="graphite" initialMode="light">
+            <ForegroundPushBannerHost />
+            <ToastHost />
+          </ThemeProvider>
+        </SafeAreaProvider>,
+      );
+
+      await act(async () => {
+        showNotificationTapToast(
+          {
+            appId: 'email',
+            reason: 'deleted_or_moved',
+            message: 'This message is no longer available.',
+          },
+          { onClose: onCloseFirst },
+        );
+      });
+
+      // Must NOT render Wave 4's hand-rolled notification-tap-toast overlay.
+      expect(screen.queryByTestId('notification-tap-toast-overlay')).toBeNull();
+      expect(screen.queryByTestId('notification-tap-toast')).toBeNull();
+
+      // Must surface via global ToastHost with id="notification-tap".
+      expect(screen.getByTestId('toast-host')).toBeTruthy();
+      expect(screen.getByTestId('toast-message').props.children).toBe(
+        'This message is no longer available.',
+      );
+      expect(getToastSnapshot()).toEqual([
+        expect.objectContaining({
+          id: NOTIFICATION_TAP_TOAST_ID,
+          message: 'This message is no longer available.',
+        }),
+      ]);
+
+      // A second notification-tap toast replaces the first in place without stacking and resets the 5s timer.
+      await act(async () => {
+        jest.advanceTimersByTime(3_000);
+        showNotificationTapToast(
+          {
+            appId: 'tasks',
+            reason: 'deleted_or_moved',
+            message: 'This task is no longer available.',
+          },
+          { onClose: onCloseSecond },
+        );
+      });
+
+      expect(getToastSnapshot()).toHaveLength(1);
+      expect(screen.getByTestId('toast-message').props.children).toBe(
+        'This task is no longer available.',
+      );
+      expect(onCloseFirst).not.toHaveBeenCalled();
+
+      // Still open at 4s after replacement (old Wave 4 duration), closes at ADR-0038 5s default.
+      await act(async () => {
+        jest.advanceTimersByTime(4_000);
+      });
+      expect(onCloseSecond).not.toHaveBeenCalled();
+
+      await act(async () => {
+        jest.advanceTimersByTime(1_000);
+      });
+      expect(onCloseSecond).toHaveBeenCalledTimes(1);
+
+      // Manual dismiss via ToastHost closes immediately.
+      const onManualClose = jest.fn();
+      await act(async () => {
+        showNotificationTapToast(
+          {
+            appId: 'calendar',
+            reason: 'deleted_or_moved',
+            message: 'This event is no longer available.',
+          },
+          { onClose: onManualClose },
+        );
+      });
+      expect(screen.getByTestId('toast-message').props.children).toBe(
+        'This event is no longer available.',
+      );
+      await fireEvent.press(screen.getByTestId('toast-dismiss'));
+      expect(onManualClose).toHaveBeenCalledTimes(1);
+
       await view.unmount();
     } finally {
       jest.useRealTimers();
