@@ -1526,7 +1526,7 @@ describe('Wave 2 Tasks Pending Changes replay rules (#1117)', () => {
     capabilities = [MOBILE_CAPABILITIES.MOBILE_OAUTH];
     expect(canUseTaskWaitingOnEmail(capabilities)).toBe(false);
     expect(getTaskWaitingOnEmailCapabilityNotice(capabilities)).toBe(
-      'Needs Outpost server 1.1.0 or later',
+      'Needs Outpost server 1.0.4 or later',
     );
 
     const gatedListRec = await enqueueTaskListOps(engine, stagingStore, {
@@ -1544,7 +1544,7 @@ describe('Wave 2 Tasks Pending Changes replay rules (#1117)', () => {
     expect(gatedItem?.lastErrorCode).toBe(
       TASK_QUEUE_ERROR_CODES.CAPABILITY_REQUIRED_WAITING_ON_EMAIL,
     );
-    expect(gatedItem?.lastError).toContain('Needs Outpost server 1.1.0 or later');
+    expect(gatedItem?.lastError).toContain('Needs Outpost server 1.0.4 or later');
 
     await engine.discardItem(gatedListRec.id);
 

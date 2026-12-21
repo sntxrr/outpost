@@ -804,7 +804,7 @@ describe('Wave 2 Calendar Pending Changes integration against live outpost + out
     assert.equal(canQueueCalendarEventResponse(activeCapabilities), false);
     assert.equal(
       getCalendarResponseCapabilityNotice(activeCapabilities),
-      'Needs Outpost server 1.1.0 or later',
+      'Needs Outpost server 1.0.4 or later',
     );
     await assert.rejects(
       () =>
@@ -817,7 +817,7 @@ describe('Wave 2 Calendar Pending Changes integration against live outpost + out
         }),
       (err: unknown) =>
         err instanceof CalendarResponseCapabilityRequiredError &&
-        err.notice === 'Needs Outpost server 1.1.0 or later',
+        err.notice === 'Needs Outpost server 1.0.4 or later',
     );
 
     const rsvpRecord = await enqueueCalendarEventResponse(engine, stagingStore, {

@@ -1,28 +1,45 @@
+/** @jest-environment node */
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-import type { AndroidManifest, ExportedConfig } from '@expo/config-plugins';
-import { getConfig } from 'expo/config';
+import { withPlugins, type AndroidManifest, type ExportedConfig } from '@expo/config-plugins';
 import { paletteIds as TOKEN_PALETTE_IDS } from '@outpost/design-tokens';
+
+import appConfig from '../app.config';
 
 import {
   ANDROID_BLOCKED_PERMISSIONS,
+  ANDROID_FIREBASE_MESSAGING_ACTION,
+  ANDROID_GOOGLE_SERVICES_CLASSPATH,
+  ANDROID_GOOGLE_SERVICES_PLUGIN,
   ANDROID_PROGUARD_RULES_MARKER,
+  ANDROID_PUSH_SERVICE_NAME,
+  ANDROID_PUSH_SERVICE_PRIORITY,
   ANDROID_REQUIRED_PERMISSIONS,
+  IOS_ALLOWED_BACKGROUND_MODES,
   IOS_BACKGROUND_MAIL_TASK_IDENTIFIER,
   IOS_MICROPHONE_USAGE_DESCRIPTION,
+  IOS_NOTIFICATION_FILTERING_ENTITLEMENT,
+  IOS_NOTIFICATION_FILTERING_SWIFT_FLAG,
+  IOS_NOTIFICATION_SERVICE_PODFILE_MARKER,
   PALETTE_IDS,
+  addIosNotificationServiceTargetToXcodeProject,
   applyAndroidBackupExclusionManifest,
   applyAndroidNetworkSecurityManifest,
   applyAndroidPermissionHygieneManifest,
   applyAndroidProguardRules,
+  applyAndroidPushMessagingServiceManifest,
+  applyGoogleServicesAppGradle,
+  applyGoogleServicesProjectGradle,
   applyIosBackgroundAndPermissionInfoPlist,
   applyIosBackupExclusionToAppDelegate,
   applyIosHelperPodfileTarget,
   applyIosIdentityEntitlements,
   applyIosIdentityInfoPlist,
+  applyIosNotificationServicePodfileTarget,
   buildIosHelperTargetConfig,
+  buildIosNotificationServiceTargetConfig,
   loadIdentityManifest,
   renderAndroidBackupRules,
   renderAndroidDataExtractionRules,
@@ -32,8 +49,13 @@ import {
   renderIosHelperStubSwift,
   renderIosHelperTargetEntitlementsPlist,
   renderIosHelperTargetInfoPlist,
+  renderIosNotificationServiceEntitlementsPlist,
+  renderIosNotificationServiceInfoPlist,
+  renderIosNotificationServiceStubSwift,
+  resolveGoogleServicesFilePath,
   resolveIdentity,
   resolveVariantName,
+  validateGoogleServicesJson,
   writeOutpostAppIconSets,
 } from './index';
 
@@ -87,6 +109,45 @@ describe('Identity manifest loader and resolver', () => {
     expect(dev.oauth.redirectUri).toBe('com.tumbleweedlabs.outpost.dev:/oauth/callback');
     expect(dev.ios.appGroup).toBe('group.com.tumbleweedlabs.outpost.dev');
     expect(dev.ios.keychainAccessGroup).toBe('$(AppIdentifierPrefix)com.tumbleweedlabs.outpost.dev');
+
+    // Wave 4 identity manifest updates: official Push Relay URL, enabled NSE targets,
+    // hyphenated extension bundle IDs, and Wave 5 extensions still disabled.
+    expect(prod.pushRelayUrl).toBe('https://push.outpost.tumbleweedlabs.com');
+    expect(dev.pushRelayUrl).toBe('https://push.outpost.tumbleweedlabs.com');
+
+    expect(prod.ios.targets.notificationServiceExtension).toMatchObject({
+      name: 'OutpostNotificationService',
+      bundleIdentifier: 'com.tumbleweedlabs.outpost.notification-service',
+      appGroup: 'group.com.tumbleweedlabs.outpost',
+      keychainAccessGroup: '$(AppIdentifierPrefix)com.tumbleweedlabs.outpost',
+      testOnly: false,
+      enabled: true,
+    });
+    expect(dev.ios.targets.notificationServiceExtension).toMatchObject({
+      name: 'OutpostDevNotificationService',
+      bundleIdentifier: 'com.tumbleweedlabs.outpost.dev.notification-service',
+      appGroup: 'group.com.tumbleweedlabs.outpost.dev',
+      keychainAccessGroup: '$(AppIdentifierPrefix)com.tumbleweedlabs.outpost.dev',
+      testOnly: false,
+      enabled: true,
+    });
+
+    expect(prod.ios.targets.shareExtension).toMatchObject({
+      bundleIdentifier: 'com.tumbleweedlabs.outpost.share',
+      enabled: false,
+    });
+    expect(prod.ios.targets.fileProviderExtension).toMatchObject({
+      bundleIdentifier: 'com.tumbleweedlabs.outpost.file-provider',
+      enabled: false,
+    });
+    expect(dev.ios.targets.shareExtension).toMatchObject({
+      bundleIdentifier: 'com.tumbleweedlabs.outpost.dev.share',
+      enabled: false,
+    });
+    expect(dev.ios.targets.fileProviderExtension).toMatchObject({
+      bundleIdentifier: 'com.tumbleweedlabs.outpost.dev.file-provider',
+      enabled: false,
+    });
   });
 
   it('rejects unknown APP_VARIANT values and malformed APPLE_TEAM_ID overrides', () => {
@@ -254,6 +315,152 @@ describe('iOS identity entitlements and test-only helper target plugin', () => {
     expect(podfileOnce).toContain("pod 'OutpostAuthStore/Core'");
     expect(applyIosHelperPodfileTarget(podfileOnce, helper!)).toBe(podfileOnce);
   });
+
+  it('builds the pure-Swift OutpostNotificationService target with shared App Group, Keychain group, OutpostAuthStore/Core pod, and optional filtering entitlement', () => {
+    const manifest = loadIdentityManifest();
+    const prod = resolveIdentity(manifest, 'production', {});
+    const dev = resolveIdentity(manifest, 'development', {});
+
+    const prodNseDefault = buildIosNotificationServiceTargetConfig(prod, {});
+    expect(prodNseDefault).not.toBeNull();
+    expect(prodNseDefault?.targetName).toBe('OutpostNotificationService');
+    expect(prodNseDefault?.bundleIdentifier).toBe(
+      'com.tumbleweedlabs.outpost.notification-service',
+    );
+    expect(prodNseDefault?.enableNotificationFiltering).toBe(false);
+    expect(prodNseDefault?.entitlements['com.apple.security.application-groups']).toEqual([
+      prod.ios.appGroup,
+    ]);
+    expect(prodNseDefault?.entitlements['keychain-access-groups']).toEqual([
+      prod.ios.keychainAccessGroup,
+    ]);
+    expect(
+      prodNseDefault?.entitlements[IOS_NOTIFICATION_FILTERING_ENTITLEMENT],
+    ).toBeUndefined();
+
+    const defaultEntitlementsXml = renderIosNotificationServiceEntitlementsPlist(prodNseDefault!);
+    expect(defaultEntitlementsXml).toContain('<string>group.com.tumbleweedlabs.outpost</string>');
+    expect(defaultEntitlementsXml).toContain(
+      '<string>$(AppIdentifierPrefix)com.tumbleweedlabs.outpost</string>',
+    );
+    expect(defaultEntitlementsXml).not.toContain(IOS_NOTIFICATION_FILTERING_ENTITLEMENT);
+
+    const prodNseFiltered = buildIosNotificationServiceTargetConfig(prod, {
+      OUTPOST_ENABLE_IOS_NOTIFICATION_FILTERING: '1',
+    });
+    expect(prodNseFiltered?.enableNotificationFiltering).toBe(true);
+    expect(prodNseFiltered?.entitlements[IOS_NOTIFICATION_FILTERING_ENTITLEMENT]).toBe(true);
+    const filteredEntitlementsXml = renderIosNotificationServiceEntitlementsPlist(prodNseFiltered!);
+    expect(filteredEntitlementsXml).toContain(
+      `<key>${IOS_NOTIFICATION_FILTERING_ENTITLEMENT}</key>\n  <true/>`,
+    );
+
+    const infoPlistXml = renderIosNotificationServiceInfoPlist(prodNseDefault!);
+    expect(infoPlistXml).toContain('<key>CFBundlePackageType</key>\n  <string>XPC!</string>');
+    expect(infoPlistXml).toContain(
+      '<key>NSExtensionPointIdentifier</key>\n    <string>com.apple.usernotifications.service</string>',
+    );
+    expect(infoPlistXml).toContain(
+      '<key>NSExtensionPrincipalClass</key>\n    <string>$(PRODUCT_MODULE_NAME).NotificationService</string>',
+    );
+    expect(infoPlistXml).toContain('<key>OutpostAppGroup</key>');
+    expect(infoPlistXml).toContain('<key>OutpostKeychainAccessGroup</key>');
+    expect(infoPlistXml).toContain('<key>NSAllowsArbitraryLoads</key>\n    <false/>');
+
+    const swift = renderIosNotificationServiceStubSwift(prodNseDefault!);
+    expect(swift).toContain('import UserNotifications');
+    expect(swift).toContain('UNNotificationServiceExtension');
+
+    const devNse = buildIosNotificationServiceTargetConfig(dev, {});
+    expect(devNse?.targetName).toBe('OutpostDevNotificationService');
+    expect(devNse?.bundleIdentifier).toBe('com.tumbleweedlabs.outpost.dev.notification-service');
+
+    const podfileOnce = applyIosNotificationServicePodfileTarget(
+      "target 'Outpost' do\nend\n",
+      prodNseDefault!,
+    );
+    expect(podfileOnce).toContain(IOS_NOTIFICATION_SERVICE_PODFILE_MARKER);
+    expect(podfileOnce).toContain("target 'OutpostNotificationService' do");
+    expect(podfileOnce).toContain("pod 'OutpostAuthStore/Core'");
+    expect(podfileOnce).not.toContain('use_expo_modules!');
+    expect(applyIosNotificationServicePodfileTarget(podfileOnce, prodNseDefault!)).toBe(
+      podfileOnce,
+    );
+
+    // Exercise Xcode project wiring directly with a minimal mock xcode project object.
+    const addedTargets: { name: string; type: string; bundleId: string }[] = [];
+    const addedSourceFiles: string[] = [];
+    const buildConfigs: Record<string, { name: string; buildSettings: Record<string, string> }> = {
+      cfgDebug: {
+        name: 'Debug',
+        buildSettings: {
+          PRODUCT_BUNDLE_IDENTIFIER: `"${prodNseFiltered!.bundleIdentifier}"`,
+        },
+      },
+      cfgRelease: {
+        name: 'Release',
+        buildSettings: {
+          PRODUCT_BUNDLE_IDENTIFIER: `"${prodNseFiltered!.bundleIdentifier}"`,
+        },
+      },
+    };
+    const buildFiles: Record<string, { fileRef?: string; settings?: unknown }> = {
+      bf1: { fileRef: 'prodRef1' },
+    };
+    const mockProject = {
+      pbxTargetByName: (name: string) =>
+        addedTargets.find((t) => t.name === name) ? { uuid: 'target-1' } : null,
+      addTarget: (name: string, type: string, _subfolder: string, bundleId: string) => {
+        addedTargets.push({ name, type, bundleId });
+        return { uuid: 'target-1', pbxNativeTarget: { productReference: 'prodRef1' } };
+      },
+      pbxBuildFileSection: () => buildFiles,
+      addPbxGroup: () => ({ uuid: 'group-1' }),
+      getFirstProject: () => ({ firstProject: { mainGroup: 'main-group', attributes: {} } }),
+      addToPbxGroup: () => undefined,
+      addFile: () => undefined,
+      addBuildPhase: () => undefined,
+      addSourceFile: (file: string) => {
+        addedSourceFiles.push(file);
+      },
+      pbxXCBuildConfigurationSection: () => buildConfigs,
+    };
+
+    addIosNotificationServiceTargetToXcodeProject(
+      mockProject as never,
+      prodNseFiltered!,
+      'AB12CD34EF',
+      { version: '0.1.0', buildNumber: '42' },
+    );
+    // Second call is idempotent.
+    addIosNotificationServiceTargetToXcodeProject(
+      mockProject as never,
+      prodNseFiltered!,
+      'AB12CD34EF',
+      { version: '0.1.0', buildNumber: '42' },
+    );
+
+    expect(addedTargets).toEqual([
+      {
+        name: 'OutpostNotificationService',
+        type: 'app_extension',
+        bundleId: 'com.tumbleweedlabs.outpost.notification-service',
+      },
+    ]);
+    expect(addedSourceFiles).toEqual(['NotificationService.swift']);
+    expect(buildConfigs.cfgRelease?.buildSettings.CODE_SIGN_ENTITLEMENTS).toBe(
+      '"OutpostNotificationService/OutpostNotificationService.entitlements"',
+    );
+    expect(buildConfigs.cfgRelease?.buildSettings.INFOPLIST_FILE).toBe(
+      '"OutpostNotificationService/Info.plist"',
+    );
+    expect(buildConfigs.cfgRelease?.buildSettings.APPLICATION_EXTENSION_API_ONLY).toBe('YES');
+    expect(buildConfigs.cfgRelease?.buildSettings.SWIFT_ACTIVE_COMPILATION_CONDITIONS).toContain(
+      IOS_NOTIFICATION_FILTERING_SWIFT_FLAG,
+    );
+    expect(buildConfigs.cfgRelease?.buildSettings.DEVELOPMENT_TEAM).toBe('AB12CD34EF');
+    expect(buildFiles.bf1?.settings).toEqual({ ATTRIBUTES: ['RemoveHeadersOnCopy'] });
+  });
 });
 
 describe('Theme-aware iOS AppIcon asset catalog plugin', () => {
@@ -294,7 +501,8 @@ describe('iOS background mode and Android permission hygiene plugin', () => {
       NSMicrophoneUsageDescription: 'stale microphone string',
     });
 
-    expect(infoPlist.UIBackgroundModes).toEqual(['processing', 'audio']);
+    expect(IOS_ALLOWED_BACKGROUND_MODES).toEqual(['processing', 'audio', 'remote-notification']);
+    expect(infoPlist.UIBackgroundModes).toEqual(['processing', 'audio', 'remote-notification']);
     expect(infoPlist.LSApplicationQueriesSchemes).toEqual(['comgooglemaps', 'waze']);
     expect(infoPlist.BGTaskSchedulerPermittedIdentifiers).toEqual([
       IOS_BACKGROUND_MAIL_TASK_IDENTIFIER,
@@ -314,7 +522,7 @@ describe('iOS background mode and Android permission hygiene plugin', () => {
 
     // Idempotent when applied twice (no duplicate entries).
     const appliedAgain = applyIosBackgroundAndPermissionInfoPlist(infoPlist);
-    expect(appliedAgain.UIBackgroundModes).toEqual(['processing', 'audio']);
+    expect(appliedAgain.UIBackgroundModes).toEqual(['processing', 'audio', 'remote-notification']);
     expect(appliedAgain.LSApplicationQueriesSchemes).toEqual(['comgooglemaps', 'waze']);
     expect(appliedAgain.BGTaskSchedulerPermittedIdentifiers).toEqual([
       'com.expo.modules.backgroundtask.processing',
@@ -403,12 +611,24 @@ describe('iOS background mode and Android permission hygiene plugin', () => {
     const prevVariant = process.env.APP_VARIANT;
     try {
       process.env.APP_VARIANT = 'production';
-      const { exp: rawExp } = getConfig(mobileRoot, {
-        skipSDKVersionRequirement: true,
-        isPublicConfig: false,
-        isModdedConfig: true,
-      });
-      const exp = rawExp as ExportedConfig;
+      // Evaluate app.config.ts directly inside Jest's VM so APP_VARIANT is respected
+      // (@expo/require-utils runs getConfig in the host Node context outside Jest's process.env;
+      // check-manifest.js still exercises getConfig end-to-end in Node).
+      const rawConfig = appConfig({
+        config: {},
+        projectRoot: mobileRoot,
+        staticConfigPath: null,
+        packageJsonPath: path.join(mobileRoot, 'package.json'),
+      }) as ExportedConfig;
+      const exp = withPlugins(
+        {
+          ...rawConfig,
+          _internal: { ...rawConfig._internal, projectRoot: mobileRoot },
+        },
+        (rawConfig.plugins ?? []) as Parameters<typeof withPlugins>[1],
+      ) as ExportedConfig;
+
+      expect(exp.ios?.bundleIdentifier).toBe('com.tumbleweedlabs.outpost');
 
       const infoPlistMod = exp.mods?.ios?.infoPlist;
       expect(typeof infoPlistMod).toBe('function');
@@ -427,7 +647,12 @@ describe('iOS background mode and Android permission hygiene plugin', () => {
       });
       // expo-audio/expo-video plugins run too; their microphonePermission:false
       // must not strip Outpost's contextual Drive video-capture string.
-      expect(infoPlistRes.modResults.UIBackgroundModes).toEqual(['processing', 'audio']);
+      expect(infoPlistRes.modResults.UIBackgroundModes).toHaveLength(
+        IOS_ALLOWED_BACKGROUND_MODES.length,
+      );
+      expect(infoPlistRes.modResults.UIBackgroundModes).toEqual(
+        expect.arrayContaining([...IOS_ALLOWED_BACKGROUND_MODES]),
+      );
       expect(infoPlistRes.modResults.LSApplicationQueriesSchemes).toEqual(
         expect.arrayContaining(['comgooglemaps', 'waze']),
       );
@@ -455,7 +680,9 @@ describe('iOS background mode and Android permission hygiene plugin', () => {
         modResults: {},
         modRawConfig: exp,
       });
-      expect(entitlementsRes.modResults['aps-environment']).toBeUndefined();
+      // Default entitlement is 'development'; Xcode switches it to 'production' on
+      // distribution archive export while keeping local Debug device signing valid.
+      expect(entitlementsRes.modResults['aps-environment']).toBe('development');
 
       const manifestMod = exp.mods?.android?.manifest;
       expect(typeof manifestMod).toBe('function');
@@ -502,6 +729,22 @@ describe('iOS background mode and Android permission hygiene plugin', () => {
             service.$['android:foregroundServiceType'] === 'mediaPlayback',
         ),
       ).toBe(true);
+      expect(
+        services.some(
+          (service) =>
+            service.$['android:name'] === ANDROID_PUSH_SERVICE_NAME &&
+            service.$['android:exported'] === 'false' &&
+            service['intent-filter']?.some(
+              (filter) =>
+                (filter.$ as Record<string, string | undefined> | undefined)?.[
+                  'android:priority'
+                ] === String(ANDROID_PUSH_SERVICE_PRIORITY) &&
+                filter.action?.some(
+                  (action) => action.$['android:name'] === ANDROID_FIREBASE_MESSAGING_ACTION,
+                ),
+            ),
+        ),
+      ).toBe(true);
 
       const queryIntents = manifestRes.modResults.manifest.queries?.[0]?.intent ?? [];
       expect(
@@ -531,5 +774,98 @@ describe('Android R8/ProGuard keep rules plugin', () => {
 
     const second = applyAndroidProguardRules(first);
     expect(second).toBe(first);
+  });
+});
+
+describe('Android Firebase push config plugin', () => {
+  it('registers OutpostFirebaseMessagingService at manifest priority 0 idempotently (outranking expo-notifications -1)', () => {
+    const base = createEmptyAndroidManifest();
+    const once = applyAndroidPushMessagingServiceManifest(base);
+    const services = once.manifest.application?.[0]?.service ?? [];
+    const pushServices = services.filter(
+      (svc) => svc.$['android:name'] === ANDROID_PUSH_SERVICE_NAME,
+    );
+    expect(pushServices).toHaveLength(1);
+    expect(pushServices[0]?.$['android:exported']).toBe('false');
+    expect(
+      (
+        pushServices[0]?.['intent-filter']?.[0]?.$ as
+          | Record<string, string | undefined>
+          | undefined
+      )?.['android:priority'],
+    ).toBe('0');
+    expect(
+      pushServices[0]?.['intent-filter']?.[0]?.action?.[0]?.$?.['android:name'],
+    ).toBe(ANDROID_FIREBASE_MESSAGING_ACTION);
+
+    const twice = applyAndroidPushMessagingServiceManifest(once);
+    const servicesAfterSecond = (twice.manifest.application?.[0]?.service ?? []).filter(
+      (svc) => svc.$['android:name'] === ANDROID_PUSH_SERVICE_NAME,
+    );
+    expect(servicesAfterSecond).toHaveLength(1);
+  });
+
+  it('skips missing google-services.json in local dev builds, enforces when OUTPOST_REQUIRE_GOOGLE_SERVICES=1, and wires Gradle when present', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'outpost-android-push-'));
+    try {
+      // Optional by default when absent.
+      expect(
+        resolveGoogleServicesFilePath({
+          projectRoot: tmpDir,
+          variant: 'development',
+          env: {},
+        }),
+      ).toBeNull();
+
+      // Required when OUTPOST_REQUIRE_GOOGLE_SERVICES=1.
+      expect(() =>
+        resolveGoogleServicesFilePath({
+          projectRoot: tmpDir,
+          variant: 'production',
+          env: { OUTPOST_REQUIRE_GOOGLE_SERVICES: '1' },
+        }),
+      ).toThrow(/google-services\.json/i);
+
+      // Present file validates package match and resolves cleanly.
+      const gsPath = path.join(tmpDir, 'google-services.json');
+      const validJson = JSON.stringify({
+        project_info: { project_id: 'outpost-test' },
+        client: [
+          {
+            client_info: {
+              android_client_info: { package_name: 'com.tumbleweedlabs.outpost' },
+            },
+          },
+        ],
+      });
+      fs.writeFileSync(gsPath, validJson, 'utf8');
+
+      expect(
+        resolveGoogleServicesFilePath({
+          projectRoot: tmpDir,
+          variant: 'production',
+          env: { OUTPOST_REQUIRE_GOOGLE_SERVICES: '1' },
+        }),
+      ).toBe(gsPath);
+
+      expect(() =>
+        validateGoogleServicesJson(validJson, 'com.tumbleweedlabs.outpost'),
+      ).not.toThrow();
+      expect(() =>
+        validateGoogleServicesJson(validJson, 'com.tumbleweedlabs.outpost.dev'),
+      ).toThrow(/com\.tumbleweedlabs\.outpost\.dev/);
+
+      const projectGradle = 'buildscript {\n  dependencies {\n    classpath("com.android.tools.build:gradle")\n  }\n}\n';
+      const patchedProject = applyGoogleServicesProjectGradle(projectGradle);
+      expect(patchedProject).toContain(ANDROID_GOOGLE_SERVICES_CLASSPATH);
+      expect(applyGoogleServicesProjectGradle(patchedProject)).toBe(patchedProject);
+
+      const appGradle = 'apply plugin: "com.android.application"\n';
+      const patchedApp = applyGoogleServicesAppGradle(appGradle);
+      expect(patchedApp).toContain(ANDROID_GOOGLE_SERVICES_PLUGIN);
+      expect(applyGoogleServicesAppGradle(patchedApp)).toBe(patchedApp);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

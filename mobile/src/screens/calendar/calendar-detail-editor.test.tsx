@@ -461,7 +461,7 @@ describe('Slice 2: Pinned RSVP & counter-proposal (offline single-event vs capab
     }
   });
 
-  it('shows "Needs Outpost server 1.1.0 or later" and keeps RSVP online-only when calendar_response_idempotency is missing', async () => {
+  it('shows "Needs Outpost server 1.0.4 or later" and keeps RSVP online-only when calendar_response_idempotency is missing', async () => {
     const harness = await createRealQueueHarness({ capabilities: [] });
     try {
       const doc = makeEventDocument({
@@ -482,7 +482,7 @@ describe('Slice 2: Pinned RSVP & counter-proposal (offline single-event vs capab
       );
 
       expect(screen.getByTestId('calendar-rsvp-capability-notice')).toBeTruthy();
-      expect(screen.getByText('Needs Outpost server 1.1.0 or later')).toBeTruthy();
+      expect(screen.getByText('Needs Outpost server 1.0.4 or later')).toBeTruthy();
       expect(
         screen.getByTestId('calendar-rsvp-accepted').props.accessibilityState?.disabled,
       ).toBe(true);
