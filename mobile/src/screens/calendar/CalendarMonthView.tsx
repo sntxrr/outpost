@@ -1,6 +1,6 @@
 import * as Haptics from 'expo-haptics';
 import { ArrowRight, Cake, Check, Lock, Repeat, X } from 'lucide-react-native';
-import React, { useCallback, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   FlatList,
   Modal,
@@ -22,7 +22,7 @@ import {
   type CalendarWeekStart,
 } from '@/calendar-primitives';
 import { useResponsiveLayout } from '@/layout';
-import { MODAL_SUPPORTED_ORIENTATIONS, shadowTokenToStyle } from '@/surfaces';
+import { MODAL_SUPPORTED_ORIENTATIONS, TaskCheckMotion, shadowTokenToStyle } from '@/surfaces';
 import {
   chromeMetrics as designChromeMetrics,
   surfaceMetrics as allSurfaceMetrics,
@@ -66,8 +66,12 @@ export interface CalendarMonthViewProps {
   readonly onDropTaskDay?: (item: ProjectedTaskItem, targetDate: string) => void;
   /** Notifies parent (`CalendarScreen`) to lock horizontal period swipe while dragging. */
   readonly onDragActiveChange?: (active: boolean) => void;
+  /** Monotonic token incremented when Calendar nav re-taps Today to close any open day sheet. */
+  readonly dismissSheetSeq?: number;
   readonly testID?: string;
 }
+
+const HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
 
 interface ActiveMonthDrag {
   readonly title: string;
@@ -173,6 +177,11 @@ const DraggableMonthGridChip = React.memo(function DraggableMonthGridChip({
     weeks,
   ]);
 
+  const isAllDayChip =
+    (item.kind === 'event' && (item.allDay || item.firstDay !== item.lastDay)) ||
+    item.kind === 'birthday';
+  const allDayFillBg = HEX_COLOR_RE.test(chipColor) ? `${chipColor}1F` : colors.bgSubtle;
+
   const chip = (
     <View
       testID={
@@ -180,13 +189,15 @@ const DraggableMonthGridChip = React.memo(function DraggableMonthGridChip({
           ? `calendar-month-task-chip-${item.task.ref}`
           : item.kind === 'event'
             ? `calendar-month-event-chip-${item.event.id}`
-            : undefined
+            : `calendar-month-birthday-chip-${item.contactId}`
       }
       style={[
         styles.eventChip,
         {
-          backgroundColor: chipColor,
+          backgroundColor: isAllDayChip ? allDayFillBg : chipColor,
           borderRadius: radii.xs,
+          borderWidth: isAllDayChip ? 1 : 0,
+          borderColor: isAllDayChip ? chipColor : 'transparent',
           opacity: isDoneTask ? 0.55 : 1,
           height: item.kind === 'task' ? item.fixedChipHeight : 18,
         },
@@ -194,11 +205,11 @@ const DraggableMonthGridChip = React.memo(function DraggableMonthGridChip({
     >
       <Text
         numberOfLines={1}
-        ellipsizeMode="tail"
+        ellipsizeMode="clip"
         style={[
           styles.eventChipText,
           {
-            color: colors.accentFg,
+            color: isAllDayChip ? colors.textPrimary : colors.accentFg,
             textDecorationLine: isDoneTask ? 'line-through' : 'none',
           },
         ]}
@@ -230,6 +241,7 @@ function CalendarMonthViewInner({
   onDropEventDay,
   onDropTaskDay,
   onDragActiveChange,
+  dismissSheetSeq,
   testID = 'calendar-month-view',
 }: CalendarMonthViewProps) {
   const layout = useResponsiveLayout();
@@ -245,6 +257,13 @@ function CalendarMonthViewInner({
   const maxSlots = layout.isCompactLandscape ? 2 : 3;
 
   const [selectedDay, setSelectedDay] = useState<string | null>(null);
+  const lastDismissSheetSeqRef = useRef<number | undefined>(dismissSheetSeq);
+  useEffect(() => {
+    if (dismissSheetSeq !== undefined && dismissSheetSeq !== lastDismissSheetSeqRef.current) {
+      lastDismissSheetSeqRef.current = dismissSheetSeq;
+      setSelectedDay(null);
+    }
+  }, [dismissSheetSeq]);
   const [activeDrag, setActiveDrag] = useState<ActiveMonthDrag | null>(null);
   const [gridSize, setGridSize] = useState<{ readonly width: number; readonly height: number }>({
     width: 0,
@@ -370,6 +389,7 @@ function CalendarMonthViewInner({
             <View style={[styles.sheetColorBar, { backgroundColor: accentColor }]} />
             {onToggleTask ? (
               <Pressable
+                testID={`calendar-month-sheet-task-check-${item.task.ref}`}
                 disabled={!canToggle}
                 onPress={(e) => {
                   e.stopPropagation?.();
@@ -383,19 +403,28 @@ function CalendarMonthViewInner({
                     ? `Mark ${item.title} not done`
                     : `Check off ${item.title}`
                 }
-                style={[
-                  styles.sheetCheckbox,
-                  {
-                    borderColor: item.isCompletedToday ? colors.accent : accentColor,
-                    backgroundColor: item.isCompletedToday ? colors.accent : 'transparent',
-                    borderRadius: radii.xs,
-                    opacity: isTaskPending ? 0.5 : 1,
-                  },
-                ]}
               >
-                {item.isCompletedToday ? (
-                  <Check size={12} color={colors.accentFg} strokeWidth={2.5} />
-                ) : null}
+                <TaskCheckMotion
+                  checked={item.isCompletedToday}
+                  ringColor={colors.accent}
+                  ringSize={26}
+                  testID={`calendar-month-sheet-task-motion-${item.task.ref}`}
+                >
+                  <View
+                    style={[
+                      styles.sheetCheckbox,
+                      {
+                        borderColor: item.isCompletedToday ? colors.accent : accentColor,
+                        backgroundColor: item.isCompletedToday ? colors.accent : 'transparent',
+                        borderRadius: radii.xs,
+                      },
+                    ]}
+                  >
+                    {item.isCompletedToday ? (
+                      <Check size={12} color={colors.accentFg} strokeWidth={2.5} />
+                    ) : null}
+                  </View>
+                </TaskCheckMotion>
               </Pressable>
             ) : (
               <View
@@ -934,9 +963,10 @@ const styles = StyleSheet.create({
     overflow: 'hidden',
   },
   eventChip: {
-    paddingHorizontal: 4,
-    paddingVertical: 1,
+    paddingHorizontal: 3,
+    paddingVertical: 0,
     justifyContent: 'center',
+    overflow: 'hidden',
   },
   eventChipText: {
     fontSize: 10,

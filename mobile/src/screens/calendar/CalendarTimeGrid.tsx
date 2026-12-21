@@ -23,6 +23,7 @@ import {
   type CalendarDateTimePreferences,
 } from '@/calendar-primitives';
 import { useResponsiveLayout } from '@/layout';
+import { TaskCheckMotion } from '@/surfaces';
 import { surfaceMetrics as allSurfaceMetrics, useTheme } from '@/theme';
 
 import {
@@ -616,19 +617,28 @@ const DraggableTimeGridTaskChip = React.memo(function DraggableTimeGridTaskChip(
           ? `Mark ${taskItem.title} not done`
           : `Complete ${taskItem.title}`
       }
-      style={[
-        styles.taskCheckbox,
-        {
-          borderColor: taskItem.isCompletedToday ? colors.accent : taskColor,
-          backgroundColor: taskItem.isCompletedToday ? colors.accent : 'transparent',
-          borderRadius: radii.xs,
-          opacity: taskPending ? 0.5 : 1,
-        },
-      ]}
     >
-      {taskItem.isCompletedToday ? (
-        <Check size={11} color={colors.accentFg} strokeWidth={2.5} />
-      ) : null}
+      <TaskCheckMotion
+        checked={taskItem.isCompletedToday}
+        ringColor={colors.accent}
+        ringSize={22}
+        testID={`calendar-grid-task-motion-${taskItem.task.ref}`}
+      >
+        <View
+          style={[
+            styles.taskCheckbox,
+            {
+              borderColor: taskItem.isCompletedToday ? colors.accent : taskColor,
+              backgroundColor: taskItem.isCompletedToday ? colors.accent : 'transparent',
+              borderRadius: radii.xs,
+            },
+          ]}
+        >
+          {taskItem.isCompletedToday ? (
+            <Check size={11} color={colors.accentFg} strokeWidth={2.5} />
+          ) : null}
+        </View>
+      </TaskCheckMotion>
     </Pressable>
   ) : null;
 
