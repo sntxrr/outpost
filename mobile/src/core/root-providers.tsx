@@ -168,17 +168,22 @@ import {
   type TextFileStore,
 } from '../storage';
 import {
+  DEFAULT_HEALTH_PROBE_INTERVAL_MS,
   classifyReachabilityFailure,
   composeInvalidationRegistries,
+  createInstanceHealthProbe,
   createInstanceReachabilityTracker,
   createMobileSyncEngine,
   createPreferencesInvalidationRegistry,
   invalidateDefaultQueriesForChange,
   runBackgroundReadPrefetch,
   runDeltaCatchUp,
+  type InstanceHealthProbe,
   type InstanceReachabilityTracker,
   type MobileSyncEngine,
   type SyncChangeItem,
+  type SyncClock,
+  type SyncTimerHandle,
 } from '../sync';
 import { ToastHost, closeToast } from '../surfaces';
 import {
@@ -209,8 +214,15 @@ import type {
 } from './contracts';
 import {
   MOBILE_PROTOCOL_HEADER,
+  attachResponseSlotLease,
+  createHostHttpScheduler,
+  extractAndStripPriorityHeader,
   isAbortError,
   parseAppTooOldResponse,
+  type HostHttpScheduler,
+  type HostScheduleMeta,
+  type HostSlotLease,
+  type HttpRequestPriority,
 } from './http';
 import {
   MobileRuntimeProvider,
@@ -568,79 +580,143 @@ function parseBearerTokenFromHeader(headerValue: string | null): string | null {
   return match?.[1]?.trim() || null;
 }
 
-function createRuntimeApiFetch(options: {
+export interface CreateRuntimeApiFetchOptions {
   readonly baseFetch: typeof fetch;
   readonly protocolRevision: number;
   readonly reachability: InstanceReachabilityTracker;
   readonly signOutController: AuthSignOutController;
+  readonly scheduler?: HostHttpScheduler;
+  readonly defaultPriority?: HttpRequestPriority;
+  /**
+   * Lightweight high-priority health probe invoked on foreground request
+   * timeouts so pool-starved or slow-endpoint timeouts verify actual Instance
+   * reachability instead of falsely latching `onlineManager` offline.
+   */
+  readonly probeHealth?: () => void | Promise<unknown>;
   readonly requestTimeoutMs?: number;
-}): typeof fetch {
+  readonly clock?: Pick<SyncClock, 'setTimeout' | 'clearTimeout'>;
+}
+
+export function createRuntimeApiFetch(options: CreateRuntimeApiFetchOptions): typeof fetch {
   const {
     baseFetch,
     protocolRevision,
     reachability,
     signOutController,
+    scheduler,
+    defaultPriority = 'foreground',
+    probeHealth,
     requestTimeoutMs = DEFAULT_API_REQUEST_TIMEOUT_MS,
+    clock,
   } = options;
+
+  const scheduleTimeout = (cb: () => void, ms: number): SyncTimerHandle =>
+    clock ? clock.setTimeout(cb, ms) : (setTimeout(cb, ms) as unknown as SyncTimerHandle);
+  const cancelTimeout = (handle: SyncTimerHandle): void => {
+    if (clock) {
+      clock.clearTimeout(handle);
+    } else {
+      clearTimeout(handle as unknown as ReturnType<typeof setTimeout>);
+    }
+  };
 
   const fetchWithTimeout = async (
     request: Request,
     outerSignal: AbortSignal | null | undefined,
+    priority: HttpRequestPriority,
   ): Promise<Response> => {
-    const reqController = new AbortController();
-    let timedOut = false;
-    const onOuterAbort = () => reqController.abort();
-    if (outerSignal?.aborted) {
-      reqController.abort();
-    } else {
-      outerSignal?.addEventListener('abort', onOuterAbort, { once: true });
-    }
-    const timeoutId =
-      requestTimeoutMs > 0 && !reqController.signal.aborted
-        ? setTimeout(() => {
-            timedOut = true;
-            reqController.abort();
-          }, requestTimeoutMs)
-        : null;
-
-    try {
-      const timedReq = new Request(request, { signal: reqController.signal });
-      return await baseFetch(timedReq);
-    } catch (error) {
+    const executeAttempt = async (
+      meta?: HostScheduleMeta,
+      lease?: HostSlotLease,
+    ): Promise<Response> => {
+      const reqController = new AbortController();
+      let timedOut = false;
+      const onOuterAbort = () => reqController.abort();
       if (outerSignal?.aborted) {
-        throw error;
+        reqController.abort();
+      } else {
+        outerSignal?.addEventListener('abort', onOuterAbort, { once: true });
       }
-      const effectiveError = timedOut ? new Error('Request timed out') : error;
-      if (timedOut || !isAbortError(error)) {
-        const reason =
-          classifyReachabilityFailure({
-            error: effectiveError,
-            osNetworkConnected: reachability.getOsNetworkConnected(),
-          }) ?? 'instance_unreachable';
-        reachability.recordFailure(reason);
+      const timeoutId =
+        requestTimeoutMs > 0 && !reqController.signal.aborted
+          ? scheduleTimeout(() => {
+              timedOut = true;
+              reqController.abort();
+            }, requestTimeoutMs)
+          : null;
+
+      try {
+        const timedReq = new Request(request, { signal: reqController.signal });
+        const response = await baseFetch(timedReq);
+        if (lease) {
+          return attachResponseSlotLease(response, lease, { method: request.method });
+        }
+        return response;
+      } catch (error) {
+        lease?.release();
+        if (outerSignal?.aborted || (!timedOut && isAbortError(error))) {
+          throw error;
+        }
+        const effectiveError = timedOut ? new Error('Request timed out') : error;
+        // Background hydration traffic must never directly flip the app offline.
+        if (priority !== 'background') {
+          if (timedOut) {
+            if (reachability.getOsNetworkConnected() === false) {
+              reachability.recordFailure('network_offline');
+            } else if (probeHealth) {
+              void Promise.resolve(probeHealth()).catch(() => undefined);
+            } else if (!meta || (!meta.waitedInQueue && meta.activeOnHost <= 1)) {
+              const reason =
+                classifyReachabilityFailure({
+                  error: effectiveError,
+                  osNetworkConnected: reachability.getOsNetworkConnected(),
+                }) ?? 'instance_unreachable';
+              reachability.recordFailure(reason);
+            }
+          } else {
+            const reason = classifyReachabilityFailure({
+              error: effectiveError,
+              osNetworkConnected: reachability.getOsNetworkConnected(),
+            });
+            if (reason) {
+              reachability.recordFailure(reason);
+            }
+          }
+        }
+        throw effectiveError;
+      } finally {
+        if (timeoutId !== null) {
+          cancelTimeout(timeoutId);
+        }
+        outerSignal?.removeEventListener('abort', onOuterAbort);
       }
-      throw effectiveError;
-    } finally {
-      if (timeoutId !== null) {
-        clearTimeout(timeoutId);
-      }
-      outerSignal?.removeEventListener('abort', onOuterAbort);
+    };
+
+    if (scheduler) {
+      const lease = await scheduler.acquire(request.url, { priority, signal: outerSignal });
+      return executeAttempt(lease.meta, lease);
     }
+    return executeAttempt();
   };
 
   return async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
-    const baseReq = new Request(input, init);
+    const prepared = extractAndStripPriorityHeader(input, init, defaultPriority);
+    const baseReq = new Request(prepared.input, prepared.init);
     const headers = new Headers(baseReq.headers);
     if (!headers.has(MOBILE_PROTOCOL_HEADER)) {
       headers.set(MOBILE_PROTOCOL_HEADER, String(protocolRevision));
     }
-    const outerSignal = init?.signal ?? baseReq.signal;
+    const outerSignal =
+      prepared.init?.signal ??
+      (typeof prepared.input !== 'string' && !(prepared.input instanceof URL)
+        ? prepared.input.signal
+        : baseReq.signal);
     const firstReq = new Request(baseReq, { headers });
     const retryTemplate = firstReq.clone();
     let retried = false;
 
     try {
-      const response = await fetchWithTimeout(firstReq, outerSignal);
+      const response = await fetchWithTimeout(firstReq, outerSignal, prepared.priority);
 
       if (response.status === 426) {
         reachability.recordSuccess();
@@ -662,11 +738,14 @@ function createRuntimeApiFetch(options: {
           { staleAccessToken },
         );
         if (outcome.action === 'retry_with_token') {
+          // Cancel the discarded 401 response body first so its per-host slot
+          // releases immediately before acquiring a slot for the retry.
+          void response.body?.cancel().catch(() => undefined);
           retried = true;
           const retryHeaders = new Headers(retryTemplate.headers);
           retryHeaders.set('Authorization', `Bearer ${outcome.accessToken}`);
           const retryReq = new Request(retryTemplate, { headers: retryHeaders });
-          const retryResp = await fetchWithTimeout(retryReq, outerSignal);
+          const retryResp = await fetchWithTimeout(retryReq, outerSignal, prepared.priority);
           if (retryResp.status === 426) {
             const details = await parseAppTooOldResponse(retryResp);
             await signOutController.handleApiAuthFailure({
@@ -676,7 +755,9 @@ function createRuntimeApiFetch(options: {
               ...details,
             });
           } else if (retryResp.status >= 500) {
-            reachability.recordFailure('server_error');
+            if (prepared.priority !== 'background') {
+              reachability.recordFailure('server_error');
+            }
           } else {
             reachability.recordSuccess();
           }
@@ -686,7 +767,9 @@ function createRuntimeApiFetch(options: {
       }
 
       if (response.status >= 500) {
-        reachability.recordFailure('server_error');
+        if (prepared.priority !== 'background') {
+          reachability.recordFailure('server_error');
+        }
       } else {
         reachability.recordSuccess();
       }
@@ -1477,6 +1560,27 @@ export function RootProviders({
     () => liveRuntime?.fetchImpl ?? resolveDefaultMobileFetch(),
     [liveRuntime?.fetchImpl],
   );
+  const httpScheduler = useMemo<HostHttpScheduler>(() => createHostHttpScheduler(), []);
+
+  const instanceHealthProbe = useMemo<InstanceHealthProbe | null>(() => {
+    if (!isLiveMode || !signedInInstanceUrl || !reachabilityTracker) {
+      return null;
+    }
+    return createInstanceHealthProbe({
+      instanceUrl: signedInInstanceUrl,
+      reachability: reachabilityTracker,
+      fetchImpl: wiredFetchImpl,
+      scheduler: httpScheduler,
+      protocolRevision: wiredProtocolRevision,
+    });
+  }, [
+    isLiveMode,
+    signedInInstanceUrl,
+    reachabilityTracker,
+    httpScheduler,
+    wiredFetchImpl,
+    wiredProtocolRevision,
+  ]);
 
   const wiredApiClient = useMemo<OutpostApiClient | null>(() => {
     if (
@@ -1510,6 +1614,9 @@ export function RootProviders({
         protocolRevision: wiredProtocolRevision,
         reachability: reachabilityTracker,
         signOutController: liveSignOutController,
+        scheduler: httpScheduler,
+        defaultPriority: 'foreground',
+        probeHealth: instanceHealthProbe ? () => instanceHealthProbe.probe() : undefined,
       }),
     });
   }, [
@@ -1520,6 +1627,47 @@ export function RootProviders({
     reachabilityTracker,
     wiredFetchImpl,
     wiredProtocolRevision,
+    httpScheduler,
+    instanceHealthProbe,
+  ]);
+
+  const backgroundApiClient = useMemo<OutpostApiClient | null>(() => {
+    if (
+      !isLiveMode ||
+      !signedInInstanceUrl ||
+      !liveAuthStore ||
+      !liveSignOutController ||
+      !reachabilityTracker
+    ) {
+      return null;
+    }
+
+    return createOutpostClient({
+      baseUrl: signedInInstanceUrl,
+      auth: {
+        mode: 'bearer',
+        getAccessToken: () => liveAuthStore.getAccessToken(),
+      },
+      fetch: createRuntimeApiFetch({
+        baseFetch: wiredFetchImpl,
+        protocolRevision: wiredProtocolRevision,
+        reachability: reachabilityTracker,
+        signOutController: liveSignOutController,
+        scheduler: httpScheduler,
+        defaultPriority: 'background',
+        probeHealth: instanceHealthProbe ? () => instanceHealthProbe.probe() : undefined,
+      }),
+    });
+  }, [
+    isLiveMode,
+    signedInInstanceUrl,
+    liveAuthStore,
+    liveSignOutController,
+    reachabilityTracker,
+    wiredFetchImpl,
+    wiredProtocolRevision,
+    httpScheduler,
+    instanceHealthProbe,
   ]);
 
   const effectiveApiClient =
@@ -1742,67 +1890,82 @@ export function RootProviders({
         const { etag: photoEtagToFetch, fallbackDataUri, baseProfile } = pendingPhotoDownload;
         const photoCacheStore = liveUserPhotoCacheRef.current;
         void (async () => {
-          const controller = new AbortController();
-          const timeoutId = setTimeout(
-            () => controller.abort(),
-            DEFAULT_API_REQUEST_TIMEOUT_MS,
-          );
           try {
             const accessToken = await liveAuthStore.getAccessToken();
             if (!accessToken || !isSameSession()) {
               return;
             }
             const photoUrl = `${signedInInstanceUrl.replace(/\/+$/, '')}/api/v1/me/photo?v=${encodeURIComponent(photoEtagToFetch)}`;
-            const photoRes = await wiredFetchImpl(photoUrl, {
-              method: 'GET',
-              headers: {
-                Authorization: `Bearer ${accessToken}`,
-                [MOBILE_PROTOCOL_HEADER]: String(wiredProtocolRevision),
+            await httpScheduler.schedule(
+              photoUrl,
+              async () => {
+                if (!isSameSession()) {
+                  return;
+                }
+                const controller = new AbortController();
+                const timeoutId = setTimeout(
+                  () => controller.abort(),
+                  DEFAULT_API_REQUEST_TIMEOUT_MS,
+                );
+                try {
+                  const photoRes = await wiredFetchImpl(photoUrl, {
+                    method: 'GET',
+                    headers: {
+                      Authorization: `Bearer ${accessToken}`,
+                      [MOBILE_PROTOCOL_HEADER]: String(wiredProtocolRevision),
+                    },
+                    cache: 'no-store',
+                    credentials: 'omit',
+                    signal: controller.signal,
+                  });
+                  if (!isSameSession()) {
+                    void photoRes.body?.cancel().catch(() => undefined);
+                    return;
+                  }
+                  if (photoRes.status === 404) {
+                    void photoRes.body?.cancel().catch(() => undefined);
+                    await photoCacheStore?.clear().catch(() => undefined);
+                    if (isSameSession()) {
+                      setLiveUserProfile({ ...baseProfile, photoDataUri: null });
+                    }
+                    return;
+                  }
+                  if (!photoRes.ok) {
+                    void photoRes.body?.cancel().catch(() => undefined);
+                    if (fallbackDataUri !== baseProfile.photoDataUri && isSameSession()) {
+                      setLiveUserProfile({ ...baseProfile, photoDataUri: fallbackDataUri });
+                    }
+                    return;
+                  }
+                  const contentType =
+                    photoRes.headers.get('Content-Type')?.split(';', 1)[0]?.trim() || 'image/png';
+                  if (!contentType.startsWith('image/')) {
+                    void photoRes.body?.cancel().catch(() => undefined);
+                    return;
+                  }
+                  const buf = await photoRes.arrayBuffer();
+                  if (
+                    !isSameSession() ||
+                    buf.byteLength === 0 ||
+                    buf.byteLength > MAX_CACHED_PROFILE_PHOTO_BYTES
+                  ) {
+                    return;
+                  }
+                  const photoDataUri = `data:${contentType};base64,${bytesToBase64(new Uint8Array(buf))}`;
+                  await photoCacheStore
+                    ?.write({ etag: photoEtagToFetch, dataUri: photoDataUri })
+                    .catch(() => undefined);
+                  if (isSameSession()) {
+                    setLiveUserProfile({ ...baseProfile, photoDataUri });
+                  }
+                } finally {
+                  clearTimeout(timeoutId);
+                }
               },
-              cache: 'no-store',
-              credentials: 'omit',
-              signal: controller.signal,
-            });
-            if (!isSameSession()) {
-              return;
-            }
-            if (photoRes.status === 404) {
-              await photoCacheStore?.clear().catch(() => undefined);
-              if (isSameSession()) {
-                setLiveUserProfile({ ...baseProfile, photoDataUri: null });
-              }
-              return;
-            }
-            if (!photoRes.ok) {
-              if (fallbackDataUri !== baseProfile.photoDataUri && isSameSession()) {
-                setLiveUserProfile({ ...baseProfile, photoDataUri: fallbackDataUri });
-              }
-              return;
-            }
-            const contentType =
-              photoRes.headers.get('Content-Type')?.split(';', 1)[0]?.trim() || 'image/png';
-            if (!contentType.startsWith('image/')) {
-              return;
-            }
-            const buf = await photoRes.arrayBuffer();
-            if (
-              !isSameSession() ||
-              buf.byteLength === 0 ||
-              buf.byteLength > MAX_CACHED_PROFILE_PHOTO_BYTES
-            ) {
-              return;
-            }
-            const photoDataUri = `data:${contentType};base64,${bytesToBase64(new Uint8Array(buf))}`;
-            await photoCacheStore
-              ?.write({ etag: photoEtagToFetch, dataUri: photoDataUri })
-              .catch(() => undefined);
-            if (isSameSession()) {
-              setLiveUserProfile({ ...baseProfile, photoDataUri });
-            }
+              { priority: 'background' },
+            );
           } catch {
             // Keep existing cached photo on transient/offline failure.
-          } finally {
-            clearTimeout(timeoutId);
           }
         })();
       }
@@ -1823,6 +1986,7 @@ export function RootProviders({
     liveAuthStore,
     signedInInstanceUrl,
     signedInFamilyId,
+    httpScheduler,
     wiredFetchImpl,
     wiredProtocolRevision,
     syncServerAppearance,
@@ -2135,8 +2299,18 @@ export function RootProviders({
         foregroundLifecycle: foregroundLifecycleSource,
         reachability: reachabilityTracker,
         fetchImpl,
+        scheduler: httpScheduler,
         protocolRevision,
         invalidationRegistry: syncInvalidationRegistry,
+        healthProbe: instanceHealthProbe
+          ? {
+              intervalMs: DEFAULT_HEALTH_PROBE_INTERVAL_MS,
+              probe: (probeSignal) => instanceHealthProbe.probe({ signal: probeSignal }),
+            }
+          : undefined,
+        onCatchUpTimeoutProbe: instanceHealthProbe
+          ? () => instanceHealthProbe.probe()
+          : undefined,
         onRebuildCache: () => storage.rebuildCache(),
         onAppTooOld: (details) => {
           liveAuthStore.markAppTooOld(details);
@@ -2458,10 +2632,14 @@ export function RootProviders({
                 queryClient,
                 authSession: { ...engineAuthSession, refreshSession: authSession.refreshSession },
                 fetchImpl,
+                scheduler: httpScheduler,
                 protocolRevision,
                 signal,
                 reachability: reachabilityTracker,
                 invalidationRegistry: syncInvalidationRegistry,
+                onTimeoutProbe: instanceHealthProbe
+                  ? () => instanceHealthProbe.probe()
+                  : undefined,
                 onRebuildCache: () => storage.rebuildCache(),
                 onAppTooOld: (details) => {
                   liveAuthStore.markAppTooOld(details);
@@ -2680,6 +2858,8 @@ export function RootProviders({
     signedInInstanceUrl,
     signedInUserId,
     wiredApiClient,
+    httpScheduler,
+    instanceHealthProbe,
     liveAuthStore,
     liveSignOutController,
     reachabilityTracker,
@@ -2721,10 +2901,11 @@ export function RootProviders({
       const caps = authState?.status === 'signed_in' ? authState.capabilities : [];
       const hasUnifiedContacts = caps.length === 0 || caps.includes('unified_contacts');
       void prefetchAllContactsToCache({
-        apiClient: wiredApiClient,
+        apiClient: backgroundApiClient ?? wiredApiClient,
         queryClient,
         cacheStore: liveStorage.cache,
         hasUnifiedContacts,
+        concurrency: 2,
         signal: controller.signal,
       })
         .then((res) => {
@@ -2753,6 +2934,7 @@ export function RootProviders({
     liveReady,
     liveStorage,
     wiredApiClient,
+    backgroundApiClient,
     signedInUserId,
     liveAuthStore,
     reachabilityTracker,
@@ -2767,13 +2949,22 @@ export function RootProviders({
     }
     return createOfflineNotesHydrator({
       cacheStore: liveStorage.cache,
-      apiClient: wiredApiClient,
+      apiClient: backgroundApiClient ?? wiredApiClient,
+      fallbackConcurrency: 2,
       getCapabilities: () => {
         const authState = liveAuthStore?.getState();
         return authState?.status === 'signed_in' ? authState.capabilities : [];
       },
     });
-  }, [isLiveMode, liveReady, liveStorage, wiredApiClient, signedInUserId, liveAuthStore]);
+  }, [
+    isLiveMode,
+    liveReady,
+    liveStorage,
+    wiredApiClient,
+    backgroundApiClient,
+    signedInUserId,
+    liveAuthStore,
+  ]);
 
   // Hydrate the 500 MiB offline note text store (`notes_offline_text` + `notes_search_fts`)
   // on sign-in, on reconnect if initial boot happened offline, and automatically after

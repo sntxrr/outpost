@@ -2,6 +2,7 @@ import type { OutpostApiClient, components } from '@outpost/api-client';
 import { useInfiniteQuery, useQuery } from '@tanstack/react-query';
 import { useMemo } from 'react';
 
+import { MOBILE_REQUEST_PRIORITY_HEADER } from '@/core/http';
 import {
   listOfflineNoteSummaries,
   type CacheStore,
@@ -529,7 +530,12 @@ export async function fetchNoteFolders(
 
 /** Most folders the App Drawer loads; deeper trees stop here rather than stall the drawer. */
 export const NOTE_FOLDER_TREE_LIMIT = 2000;
-const FOLDER_LISTING_CONCURRENCY = 6;
+/**
+ * Bounded BFS concurrency for nested Notes subfolders so recursive folder
+ * discovery never saturates Android OkHttp's per-host dispatcher limit (5) or
+ * starves active note/list fetches.
+ */
+export const NOTE_FOLDER_LISTING_CONCURRENCY = 2;
 
 type FolderListingItem = { id: string; name: string; path: string; has_subfolders?: boolean };
 
@@ -543,6 +549,7 @@ async function fetchSubfolders(
   do {
     const result = await apiClient.GET('/api/v1/drive/items', {
       signal,
+      headers: { [MOBILE_REQUEST_PRIORITY_HEADER]: 'background' },
       params: { query: { parent_id: parentId, folders_only: true, ...(cursor ? { cursor } : {}) } },
     });
     if (result.response.status === 404) {
@@ -582,8 +589,8 @@ export async function fetchNoteFolderTree(
   let frontier = roots.map((folder) => folder.id);
   while (frontier.length > 0 && seen.size < NOTE_FOLDER_TREE_LIMIT) {
     const next: string[] = [];
-    for (let i = 0; i < frontier.length; i += FOLDER_LISTING_CONCURRENCY) {
-      const batch = frontier.slice(i, i + FOLDER_LISTING_CONCURRENCY);
+    for (let i = 0; i < frontier.length; i += NOTE_FOLDER_LISTING_CONCURRENCY) {
+      const batch = frontier.slice(i, i + NOTE_FOLDER_LISTING_CONCURRENCY);
       const levels = await Promise.all(batch.map((id) => fetchSubfolders(apiClient, id, signal)));
       for (const child of levels.flat()) {
         if (seen.has(child.id) || seen.size >= NOTE_FOLDER_TREE_LIMIT) {
