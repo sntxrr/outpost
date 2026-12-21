@@ -1,5 +1,5 @@
-import { requireData, type OutpostApiClient } from '@outpost/api-client';
-import { useQuery, useQueryClient } from '@tanstack/react-query';
+import type { OutpostApiClient } from '@outpost/api-client';
+import { useQueryClient } from '@tanstack/react-query';
 import * as Haptics from 'expo-haptics';
 import {
   AlertTriangle,
@@ -28,7 +28,7 @@ import React, {
 } from 'react';
 import {
   ActivityIndicator,
-  Modal,
+  BackHandler,
   Pressable,
   StyleSheet,
   Text,
@@ -36,7 +36,10 @@ import {
   View,
 } from 'react-native';
 import { Gesture, GestureDetector } from 'react-native-gesture-handler';
-import { KeyboardAwareScrollView } from 'react-native-keyboard-controller';
+import {
+  KeyboardAwareScrollView,
+  KeyboardProvider,
+} from 'react-native-keyboard-controller';
 import Animated, {
   useAnimatedStyle,
   useSharedValue,
@@ -54,16 +57,16 @@ import {
   type RecurrenceWeekday,
 } from '@/calendar-primitives';
 import { useOptionalCoreRuntime, useOptionalMobileRuntime } from '@/core';
-import { useResponsiveLayout } from '@/layout';
+import { BottomChromeInsetProvider, useResponsiveLayout } from '@/layout';
 import { openInAppLink, useOptionalShell } from '@/navigation';
 import {
   MarkdownEditorSheet,
   NativeMarkdownView,
+  createMobileMarkdownEditorHost,
   type MarkdownAutocompleteSuggestions,
   type MarkdownEditorSheetHandle,
   type TagSuggestion,
   type TaskWikilinkCandidate,
-  type WikilinkSuggestion,
 } from '@/markdown-editor';
 import type {
   PendingChangesEngine,
@@ -80,17 +83,16 @@ import type {
 } from '@/storage';
 import {
   HairlineDivider,
-  MODAL_SUPPORTED_ORIENTATIONS,
   SwipeDismissSheet,
   TaskCheckMotion,
   useSwipeDismissScrollable,
+  useSwipeDismissSheet,
   shadowTokenToStyle,
 } from '@/surfaces';
 import {
   TagPicker,
   TagPillList,
   normalizeTagList,
-  useSharedTagsQuery,
 } from '@/tags';
 import {
   chromeMetrics as designChromeMetrics,
@@ -108,7 +110,10 @@ import {
   TaskWaitingOnPicker,
   type TaskWaitingContactCandidate,
 } from './TaskWaitingOnPicker';
-import type { TasksQuickAddExpandDraft } from './TasksQuickAddSheet';
+import {
+  buildQuickAddRawInputFromDraft,
+  type TasksQuickAddExpandDraft,
+} from './TasksQuickAddSheet';
 import {
   TASKS_QUERY_KEYS,
   executeTaskArchive,
@@ -490,6 +495,14 @@ export interface TaskDetailPaneProps {
   readonly taskIdOrRef?: string | null;
   /** Optional Quick-Add expanded draft used to pre-fill and materialize a new Task. */
   readonly initialDraft?: TasksQuickAddExpandDraft | null;
+  /**
+   * When `true`, keeps `initialDraft` in local draft mode until the user explicitly taps
+   * `"Add task"` (used by the phone multi-detent create sheet so swiping down can collapse
+   * back to Quick Add or discard without prematurely creating a Task on the server).
+   */
+  readonly deferDraftCreate?: boolean;
+  /** Notifies the host whenever the deferred draft changes. */
+  readonly onDraftChange?: (draft: TasksQuickAddExpandDraft, dirty: boolean) => void;
   /** Available Workspace Stages (`"Stage"` everywhere, never `"Column"`). */
   readonly stages?: readonly TaskColumnResource[];
   /** Known Tasks used for same-sheet subtask/parent lookup, Waiting On cycle guard, and wikilink autocomplete. */
@@ -502,6 +515,10 @@ export interface TaskDetailPaneProps {
   readonly reminderDefaults?: TaskReminderDefaults;
   /** Presentation mode: right-hand tablet `'panel'`, phone full-height `'sheet'`, or `'overlay'`. */
   readonly presentation?: 'panel' | 'sheet' | 'overlay';
+  /** True when hosted directly inside a `SwipeDismissSheet` (which owns safe-area padding & dismissal). */
+  readonly embeddedInSheet?: boolean;
+  /** True when hosted inside a native-modal `SwipeDismissSheet` so the in-tree Markdown editor gets its own `KeyboardProvider`. */
+  readonly embeddedInModalSheet?: boolean;
   readonly apiClient?: OutpostApiClient | null;
   readonly cacheStore?: CacheStore | null;
   readonly queueEngine?: PendingChangesEngine | null;
@@ -528,6 +545,10 @@ export interface TaskDetailPaneProps {
   readonly onTaskDeleted?: (task: TaskResource) => void;
   /** Optional notice toast hook surfaced to parent screen. */
   readonly onNotice?: (message: string, isError?: boolean) => void;
+  /** Called whenever the in-tree Markdown description editor opens or closes. */
+  readonly onMarkdownEditorOpenChange?: (open: boolean) => void;
+  /** Called whenever uncommitted local edits (e.g. unsaved subtask text) change dirty state. */
+  readonly onDirtyChange?: (dirty: boolean) => void;
   readonly testID?: string;
 }
 
@@ -631,12 +652,25 @@ function buildDraftSyntheticTask(
     ref: 'T-NEW',
     column_id: defaultStageId,
     title: draft.title,
-    description: '',
-    priority: 'none',
+    description: draft.description ?? '',
+    priority: draft.priority ?? 'none',
     position: '0',
-    has_recurrence: false,
+    has_recurrence: Boolean(draft.recurrence && draft.recurrence.frequency !== 'none'),
+    ...(draft.recurrence && draft.recurrence.frequency !== 'none'
+      ? {
+          recurrence: {
+            frequency: draft.recurrence.frequency,
+            interval: draft.recurrence.interval ?? 1,
+            ...(draft.recurrence.weekdays ? { weekdays: [...draft.recurrence.weekdays] } : {}),
+            ...(typeof draft.recurrence.show_days_before_due === 'number'
+              ? { show_days_before_due: draft.recurrence.show_days_before_due }
+              : {}),
+          },
+        }
+      : {}),
     ...(draft.dueDate ? { due_date: draft.dueDate } : {}),
     ...(draft.dueDate && draft.dueTime ? { due_time: draft.dueTime } : {}),
+    ...(draft.startDate ? { start_date: draft.startDate } : {}),
     ...(draft.tags.length > 0 ? { tags: [...draft.tags] } : {}),
     ...(draft.resolvedLinks.length > 0
       ? {
@@ -686,6 +720,8 @@ export function TaskDetailPane({
   task: externalTask = null,
   taskIdOrRef = null,
   initialDraft = null,
+  deferDraftCreate = false,
+  onDraftChange,
   stages = EMPTY_STAGES,
   knownTasks = EMPTY_TASKS,
   knownContacts = EMPTY_CONTACTS,
@@ -694,6 +730,8 @@ export function TaskDetailPane({
   dateTimePrefs,
   reminderDefaults = DEFAULT_REMINDER_DEFAULTS,
   presentation = 'panel',
+  embeddedInSheet = false,
+  embeddedInModalSheet = false,
   apiClient: explicitApiClient,
   cacheStore: explicitCacheStore,
   queueEngine: explicitQueueEngine,
@@ -710,6 +748,8 @@ export function TaskDetailPane({
   onRegisterFlush,
   onTaskDeleted,
   onNotice,
+  onMarkdownEditorOpenChange,
+  onDirtyChange,
   testID = 'task-detail-pane',
 }: TaskDetailPaneProps) {
   const timezone = explicitTimezone ?? getDeviceTimeZone();
@@ -722,6 +762,7 @@ export function TaskDetailPane({
   const layout = useResponsiveLayout();
   const insets = useSafeAreaInsets();
   const overlayScroll = useSwipeDismissScrollable(undefined, 'task-detail-scroll-native');
+  const swipeSheet = useSwipeDismissSheet();
   const inAppShell = useOptionalShell() !== null;
   const queryClient = useQueryClient();
   const coreRuntime = useOptionalCoreRuntime();
@@ -760,6 +801,27 @@ export function TaskDetailPane({
   const [draftState, setDraftState] = useState<TasksQuickAddExpandDraft | null>(
     initialDraft,
   );
+  const draftDirtyRef = useRef(false);
+  const [creatingDraft, setCreatingDraft] = useState(false);
+  const updateDraftState = useCallback(
+    (
+      updater: (prev: TasksQuickAddExpandDraft) => TasksQuickAddExpandDraft,
+      markDirty = true,
+    ) => {
+      if (markDirty) {
+        draftDirtyRef.current = true;
+      }
+      setDraftState((prev) => (prev ? updater(prev) : prev));
+    },
+    [],
+  );
+
+  useEffect(() => {
+    if (!deferDraftCreate || !draftState || !onDraftChange || !draftDirtyRef.current) {
+      return;
+    }
+    onDraftChange(draftState, true);
+  }, [deferDraftCreate, draftState, onDraftChange]);
   const draftMaterializingRef = useRef(false);
   const pendingDraftEditsRef = useRef<{
     title?: string;
@@ -798,6 +860,7 @@ export function TaskDetailPane({
   useEffect(() => {
     draftMaterializingRef.current = false;
     pendingDraftEditsRef.current = null;
+    draftDirtyRef.current = false;
   }, [initialDraft]);
 
   const currentNavTargetId =
@@ -899,6 +962,7 @@ export function TaskDetailPane({
 
   // Local editable form state
   const [titleDraft, setTitleDraft] = useState(activeTask?.title ?? '');
+  const titleInputRef = useRef<React.ComponentRef<typeof TextInput> | null>(null);
   const titleDraftRef = useRef(titleDraft);
   const titleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -1215,8 +1279,9 @@ export function TaskDetailPane({
   );
 
   // Materialize a non-empty Quick-Add expanded draft automatically (no Save button!)
+  // unless `deferDraftCreate` holds creation until the user taps "Add task" in the phone create sheet.
   useEffect(() => {
-    if (!draftState || !isDraftMode || draftMaterializingRef.current) {
+    if (deferDraftCreate || !draftState || !isDraftMode || draftMaterializingRef.current) {
       return;
     }
     if (!draftState.title.trim()) {
@@ -1232,9 +1297,15 @@ export function TaskDetailPane({
       stagingStore,
       isOffline,
       title: draftState.title.trim(),
+      description: draftState.description,
       columnId: draftState.stageId,
+      priority: draftState.priority,
       dueDate: draftState.dueDate,
       dueTime: draftState.dueTime,
+      startDate: draftState.startDate,
+      recurrence: draftState.recurrence,
+      reminder: draftState.reminder,
+      follow: draftState.follow,
       tags: draftState.tags,
       links: draftState.resolvedLinks,
       waitingOn: draftState.waitingOn,
@@ -1255,6 +1326,7 @@ export function TaskDetailPane({
     });
   }, [
     apiClient,
+    deferDraftCreate,
     draftState,
     explicitNow,
     flushPendingDraftEditsOnto,
@@ -1275,36 +1347,47 @@ export function TaskDetailPane({
       const finalTitle = (overrideTitle ?? titleDraftRef.current).trim();
       if (!finalTitle) return null;
       draftMaterializingRef.current = true;
-      const outcome = await executeTaskCreate({
-        apiClient,
-        queueEngine,
-        stagingStore,
-        isOffline,
-        title: finalTitle,
-        columnId: draftState.stageId,
-        dueDate: draftState.dueDate,
-        dueTime: draftState.dueTime,
-        tags: draftState.tags,
-        links: draftState.resolvedLinks,
-        waitingOn: draftState.waitingOn,
-        timezone,
-        nowIso: (explicitNow ? explicitNow() : new Date()).toISOString(),
-        queryClient,
-      });
-      if ((outcome.status === 'sent' || outcome.status === 'queued') && outcome.data) {
-        const created = outcome.data;
-        recordLatestTask(created, { notifyParent: false });
-        setDraftState(null);
-        onDraftCreated?.(created);
-        onTaskUpdated?.(created);
-        flushPendingDraftEditsOnto(created);
-        return created;
+      setCreatingDraft(true);
+      try {
+        const outcome = await executeTaskCreate({
+          apiClient,
+          queueEngine,
+          stagingStore,
+          isOffline,
+          title: finalTitle,
+          description: draftState.description,
+          columnId: draftState.stageId,
+          priority: draftState.priority,
+          dueDate: draftState.dueDate,
+          dueTime: draftState.dueTime,
+          startDate: draftState.startDate,
+          recurrence: draftState.recurrence,
+          reminder: draftState.reminder,
+          follow: draftState.follow,
+          tags: draftState.tags,
+          links: draftState.resolvedLinks,
+          waitingOn: draftState.waitingOn,
+          timezone,
+          nowIso: (explicitNow ? explicitNow() : new Date()).toISOString(),
+          queryClient,
+        });
+        if ((outcome.status === 'sent' || outcome.status === 'queued') && outcome.data) {
+          const created = outcome.data;
+          recordLatestTask(created, { notifyParent: false });
+          setDraftState(null);
+          onDraftCreated?.(created);
+          onTaskUpdated?.(created);
+          flushPendingDraftEditsOnto(created);
+          return created;
+        }
+        draftMaterializingRef.current = false;
+        if (outcome.status === 'error') {
+          reportNotice(outcome.message, true);
+        }
+        return null;
+      } finally {
+        setCreatingDraft(false);
       }
-      draftMaterializingRef.current = false;
-      if (outcome.status === 'error') {
-        reportNotice(outcome.message, true);
-      }
-      return null;
     },
     [
       apiClient,
@@ -1344,21 +1427,36 @@ export function TaskDetailPane({
             draft.scalarPatch = { ...draft.scalarPatch, ...patch };
           });
         } else {
-          setDraftState((prev) =>
-            prev
-              ? {
-                  ...prev,
-                  ...(patch.title !== undefined ? { title: patch.title } : {}),
-                  ...(patch.column_id !== undefined ? { stageId: patch.column_id } : {}),
-                  ...(patch.due_date !== undefined
-                    ? { dueDate: patch.due_date || undefined }
-                    : {}),
-                  ...(patch.due_time !== undefined
-                    ? { dueTime: patch.due_time || undefined }
-                    : {}),
-                }
-              : prev,
-          );
+          updateDraftState((prev) => {
+            const nextTitle = patch.title !== undefined ? patch.title : prev.title;
+            const nextDraft: TasksQuickAddExpandDraft = {
+              ...prev,
+              title: nextTitle,
+              ...(patch.column_id !== undefined ? { stageId: patch.column_id } : {}),
+              ...(patch.priority !== undefined ? { priority: patch.priority } : {}),
+              ...(patch.due_date !== undefined
+                ? { dueDate: patch.due_date || undefined }
+                : {}),
+              ...(patch.due_time !== undefined
+                ? { dueTime: patch.due_time || undefined }
+                : {}),
+              ...(patch.start_date !== undefined
+                ? { startDate: patch.start_date || undefined }
+                : {}),
+              ...(patch.recurrence !== undefined
+                ? {
+                    recurrence:
+                      patch.recurrence.frequency === 'none' ? undefined : patch.recurrence,
+                  }
+                : {}),
+              ...(patch.reminder !== undefined ? { reminder: patch.reminder } : {}),
+            };
+            return {
+              ...nextDraft,
+              rawInput:
+                patch.title !== undefined ? buildQuickAddRawInputFromDraft(nextDraft) : prev.rawInput,
+            };
+          });
         }
         return;
       }
@@ -1467,6 +1565,7 @@ export function TaskDetailPane({
       reportNotice,
       stagingStore,
       timezone,
+      updateDraftState,
     ],
   );
 
@@ -1487,6 +1586,9 @@ export function TaskDetailPane({
       ).trim();
 
       if (target.id === '__draft__') {
+        if (deferDraftCreate) {
+          return;
+        }
         if (draftMaterializingRef.current) {
           if (trimmed) {
             recordPendingDraftEdit((d) => {
@@ -1520,7 +1622,7 @@ export function TaskDetailPane({
         target,
       );
     },
-    [activeTask, commitDraftTask, recordPendingDraftEdit, runScalarPatch],
+    [activeTask, commitDraftTask, deferDraftCreate, recordPendingDraftEdit, runScalarPatch],
   );
 
   // Register synchronous flush for host Modal `onRequestClose` (Android Back), task switch, and unmount (S7)
@@ -1573,6 +1675,17 @@ export function TaskDetailPane({
           recordPendingDraftEdit((d) => {
             d.title = next.trim();
           });
+        } else {
+          updateDraftState((prev) => {
+            const nextDraft: TasksQuickAddExpandDraft = {
+              ...prev,
+              title: next,
+            };
+            return {
+              ...nextDraft,
+              rawInput: buildQuickAddRawInputFromDraft(nextDraft),
+            };
+          });
         }
         return;
       }
@@ -1589,7 +1702,7 @@ export function TaskDetailPane({
         (titleTimerRef.current as { unref?: () => void }).unref?.();
       }
     },
-    [activeTask, flushTitleSave, recordPendingDraftEdit],
+    [activeTask, flushTitleSave, recordPendingDraftEdit, updateDraftState],
   );
 
   const saveDescription = useCallback(
@@ -1601,6 +1714,11 @@ export function TaskDetailPane({
           recordPendingDraftEdit((d) => {
             d.description = nextMarkdown;
           });
+        } else {
+          updateDraftState((prev) => ({
+            ...prev,
+            description: nextMarkdown,
+          }));
         }
         return;
       }
@@ -1654,6 +1772,7 @@ export function TaskDetailPane({
       reportNotice,
       stagingStore,
       timezone,
+      updateDraftState,
     ],
   );
 
@@ -1793,7 +1912,7 @@ export function TaskDetailPane({
             d.stageId = stage.id;
           });
         } else {
-          setDraftState((prev) => (prev ? { ...prev, stageId: stage.id } : prev));
+          updateDraftState((prev) => ({ ...prev, stageId: stage.id }));
         }
         return;
       }
@@ -1844,6 +1963,7 @@ export function TaskDetailPane({
       stages,
       stagingStore,
       timezone,
+      updateDraftState,
     ],
   );
 
@@ -1857,7 +1977,16 @@ export function TaskDetailPane({
             d.tags = normalizedNext;
           });
         } else {
-          setDraftState((prev) => (prev ? { ...prev, tags: normalizedNext } : prev));
+          updateDraftState((prev) => {
+            const nextDraft: TasksQuickAddExpandDraft = {
+              ...prev,
+              tags: normalizedNext,
+            };
+            return {
+              ...nextDraft,
+              rawInput: buildQuickAddRawInputFromDraft(nextDraft),
+            };
+          });
         }
         return;
       }
@@ -1903,6 +2032,7 @@ export function TaskDetailPane({
       reportNotice,
       stagingStore,
       timezone,
+      updateDraftState,
     ],
   );
 
@@ -2689,18 +2819,25 @@ export function TaskDetailPane({
 
   const handleCloseSheet = useCallback(() => {
     void flushTitleSave();
+    if (embeddedInSheet && swipeSheet) {
+      swipeSheet.dismiss();
+      return;
+    }
     onClose?.();
-  }, [flushTitleSave, onClose]);
+  }, [embeddedInSheet, flushTitleSave, onClose, swipeSheet]);
 
   const openMarkdownEditor = useCallback(() => {
+    // Release native TextInput focus (e.g. title or subtask input) before focusing the
+    // CodeMirror WebView so iOS transfers focus cleanly in a single tap without hiding the keyboard.
+    titleInputRef.current?.blur();
     liveEditorMarkdownRef.current = descriptionDraft;
     setMarkdownEditorRevision((r) => r + 1);
     setMarkdownEditorOpen(true);
   }, [descriptionDraft]);
 
   /**
-   * Autosaves any edited Markdown whenever the full-screen editor exits via
-   * Done, Close (X), Android Back (`onRequestClose`), or `[[` link taps (B2).
+   * Autosaves any edited Markdown whenever the in-tree editor exits via
+   * Done, Close (X), Android Back, or `[[` link taps (B2).
    */
   const closeMarkdownEditorAndSave = useCallback(
     async (explicitMarkdown?: string, afterClose?: () => void) => {
@@ -2723,91 +2860,63 @@ export function TaskDetailPane({
     [saveDescription],
   );
 
-  // TanStack Query-backed autocomplete suggestions for MarkdownEditorSheet (M1):
-  // - Notes: GET /api/v1/notes (graceful empty fallback offline or on error)
-  // - Tasks: merge knownTasks + cached ['tasks', 'list'] + GET /api/v1/tasks when knownTasks is empty
-  // - Tags: merge GET /api/v1/tags (shared tags with counts) + loaded/active task tags
-  const notesSuggestionsQuery = useQuery<readonly WikilinkSuggestion[]>({
-    queryKey: TASKS_QUERY_KEYS.notesSuggestions,
-    enabled: markdownEditorOpen && !isOffline && Boolean(apiClient),
-    staleTime: 30_000,
-    queryFn: async ({ signal }) => {
-      if (!apiClient) {
-        return [];
-      }
-      try {
-        const data = requireData(
-          await apiClient.GET('/api/v1/notes', {
-            signal,
-            params: { query: { limit: 100, sort: 'modified' } },
-          }),
-        );
-        const out: WikilinkSuggestion[] = [];
-        const seen = new Set<string>();
-        for (const note of data.items ?? []) {
-          const label = (note.title || note.name.replace(/\.md$/i, '')).trim();
-          const relPath = (note.rel_path || note.path || '')
-            .replace(/^\/+/, '')
-            .replace(/\.md$/i, '')
-            .trim();
-          const target = relPath || label;
-          if (!label || !target) continue;
-          const dedupeKey = target.toLowerCase();
-          if (seen.has(dedupeKey)) continue;
-          seen.add(dedupeKey);
-          out.push({
-            target,
-            label,
-            ...(relPath ? { path: relPath } : {}),
-          });
-        }
-        return out;
-      } catch {
-        return [];
-      }
-    },
-  });
+  useEffect(() => {
+    onMarkdownEditorOpenChange?.(markdownEditorOpen);
+    if (markdownEditorOpen) {
+      markdownSheetRef.current?.focus('end');
+    }
+  }, [markdownEditorOpen, onMarkdownEditorOpenChange]);
 
-  const fallbackTasksQuery = useQuery<readonly TaskResource[]>({
-    queryKey: TASKS_QUERY_KEYS.list('all', timezone),
-    enabled:
-      markdownEditorOpen &&
-      knownTasks.length === 0 &&
-      !isOffline &&
-      Boolean(apiClient),
-    staleTime: 30_000,
-    queryFn: async ({ signal }) => {
-      if (!apiClient) {
-        return [];
-      }
-      try {
-        const data = requireData(
-          await apiClient.GET('/api/v1/tasks', {
-            signal,
-            params: { query: { view: 'board', timezone, limit: 60 } },
-          }),
-        );
-        return data.items ?? [];
-      } catch {
-        return [];
-      }
-    },
-  });
+  useEffect(() => {
+    if (!markdownEditorOpen) {
+      return;
+    }
+    const sub = BackHandler.addEventListener('hardwareBackPress', () => {
+      void closeMarkdownEditorAndSave();
+      return true;
+    });
+    return () => {
+      sub.remove();
+    };
+  }, [closeMarkdownEditorAndSave, markdownEditorOpen]);
 
-  const sharedTagsQuery = useSharedTagsQuery({
-    apiClient,
-    enabled: markdownEditorOpen && !isOffline && Boolean(apiClient),
-  });
+  useEffect(() => {
+    if (!onDirtyChange) {
+      return;
+    }
+    const hasUnsavedExistingDraft = !isDraftMode && newSubtaskTitle.trim().length > 0;
+    onDirtyChange(hasUnsavedExistingDraft);
+  }, [isDraftMode, newSubtaskTitle, onDirtyChange]);
 
-  // Autocomplete suggestions for full-screen MarkdownEditorSheet
+  // Shared mobile Markdown editor host (ADR-0038 / #1213): replaces bespoke TanStack
+  // suggestion queries with live on-demand searchNotes, searchTasks, resolveNote, and
+  // resolveItemLink backed by createMobileMarkdownEditorHost.
+  const markdownHost = useMemo(
+    () =>
+      createMobileMarkdownEditorHost({
+        apiClient: isOffline ? null : apiClient,
+        noteId: null,
+        notePath: null,
+        timezone,
+        automaticFileCache: mobileRuntime?.automaticFileCache ?? null,
+        instanceUrl:
+          coreRuntime?.authSession.state.status === 'signed_in'
+            ? coreRuntime.authSession.state.instanceUrl
+            : null,
+        getAccessToken: coreRuntime
+          ? async () => (await coreRuntime.authSession.getAccessToken()) ?? null
+          : null,
+      }),
+    [apiClient, coreRuntime, isOffline, mobileRuntime, timezone],
+  );
+
+  // Purely local synchronous fallback suggestions (zero extra network queries) for
+  // offline `#tag` and cached `[[T-` autocomplete.
   const autocompleteSuggestions = useMemo<MarkdownAutocompleteSuggestions>(() => {
     const cachedLists = queryClient.getQueriesData<readonly TaskResource[]>({
       queryKey: TASKS_QUERY_KEYS.listRoot,
     });
-    const combinedTasks: TaskResource[] = [
-      ...knownTasks,
-      ...(fallbackTasksQuery.data ?? []),
-    ];
+    const combinedTasks: TaskResource[] = [...knownTasks];
     for (const [, list] of cachedLists) {
       if (Array.isArray(list)) {
         combinedTasks.push(...list);
@@ -2833,39 +2942,20 @@ export function TaskDetailPane({
       }
     }
 
-    const tagCounts = new Map<string, number>();
-    for (const shared of sharedTagsQuery.data ?? []) {
-      const normalized = normalizeTagList([shared.path])[0];
-      if (normalized) {
-        tagCounts.set(normalized, Math.max(1, shared.count ?? 1));
-      }
-    }
     const localTags = normalizeTagList([
       ...(activeTask?.tags ?? []),
       ...combinedTasks.flatMap((t) => t.tags ?? []),
     ]);
-    for (const path of localTags) {
-      if (!tagCounts.has(path)) {
-        tagCounts.set(path, 1);
-      }
-    }
-    const tagSuggestions: TagSuggestion[] = Array.from(tagCounts.entries()).map(
-      ([path, count]) => ({ path, count }),
-    );
+    const tagSuggestions: TagSuggestion[] = localTags.map((path) => ({
+      path,
+      count: 1,
+    }));
 
     return {
       tasks: taskCandidates.slice(0, 60),
       tags: tagSuggestions,
-      notes: notesSuggestionsQuery.data ?? [],
     };
-  }, [
-    activeTask?.tags,
-    fallbackTasksQuery.data,
-    knownTasks,
-    notesSuggestionsQuery.data,
-    queryClient,
-    sharedTagsQuery.data,
-  ]);
+  }, [activeTask?.tags, knownTasks, queryClient]);
 
   // Snooze presets
   const snoozePresets = useMemo(
@@ -3030,9 +3120,10 @@ export function TaskDetailPane({
           borderRadius: 0,
         };
 
-  const applyPhoneSafeArea = presentation === 'sheet' && layout.isPhone;
+  const applyPhoneSafeArea = presentation === 'sheet' && layout.isPhone && !embeddedInSheet;
   // When presented as an in-shell phone view inside AppShell, AppShell already consumes
-  // top/bottom insets (and sideways-strip left/right insets). Avoid double-padding.
+  // top/bottom insets (and sideways-strip left/right insets). When hosted inside a
+  // `SwipeDismissSheet` (`embeddedInSheet`), the sheet owns left/right/bottom insets.
   const phoneSheetTopInset = applyPhoneSafeArea && !inAppShell ? insets.top : 0;
   const phoneSheetBottomInset = applyPhoneSafeArea && !inAppShell ? insets.bottom : 0;
   const phoneSheetLeftInset =
@@ -3118,6 +3209,47 @@ export function TaskDetailPane({
           </View>
 
           <View style={styles.topBarRight}>
+            {isDraftMode && deferDraftCreate ? (
+              <Pressable
+                testID="task-detail-draft-create-button"
+                disabled={creatingDraft || !titleDraft.trim()}
+                onPress={() => void commitDraftTask(titleDraft)}
+                accessibilityRole="button"
+                accessibilityLabel="Add task"
+                accessibilityState={{
+                  disabled: creatingDraft || !titleDraft.trim(),
+                }}
+                style={({ pressed }) => [
+                  styles.draftCreateBtn,
+                  {
+                    borderRadius: controlRadius,
+                    backgroundColor: !titleDraft.trim()
+                      ? colors.bgHover
+                      : pressed
+                        ? colors.accentHover
+                        : colors.accent,
+                    opacity: !titleDraft.trim() || creatingDraft ? 0.55 : 1,
+                  },
+                ]}
+              >
+                {creatingDraft ? (
+                  <ActivityIndicator size="small" color={colors.accentFg} />
+                ) : (
+                  <Text
+                    style={[
+                      typography.caption,
+                      {
+                        color: !titleDraft.trim() ? colors.textMuted : colors.accentFg,
+                        fontWeight: '600',
+                      },
+                    ]}
+                  >
+                    Add task
+                  </Text>
+                )}
+              </Pressable>
+            ) : null}
+
             {!activeTask.deleted_at && !isDraftMode ? (
               <Pressable
                 testID="task-detail-archive-button"
@@ -3320,6 +3452,7 @@ export function TaskDetailPane({
                 </Pressable>
               </TaskCheckMotion>
               <TextInput
+                ref={titleInputRef}
                 testID="task-detail-title-input"
                 value={titleDraft}
                 onChangeText={handleTitleChange}
@@ -3367,7 +3500,9 @@ export function TaskDetailPane({
                 onPressNoteLink={onOpenNoteLink}
                 onPressTag={onPressTag}
                 onPressBody={
-                  !readOnlyFields && !isDraftMode ? openMarkdownEditor : undefined
+                  !readOnlyFields && (!isDraftMode || deferDraftCreate)
+                    ? openMarkdownEditor
+                    : undefined
                 }
               />
             </View>,
@@ -4294,45 +4429,70 @@ export function TaskDetailPane({
           );
         })()}
 
-        {/* Full-screen MarkdownEditorSheet Modal (#1116) */}
-        <Modal
-          visible={markdownEditorOpen}
-          animationType="fade"
-          supportedOrientations={MODAL_SUPPORTED_ORIENTATIONS}
-          onRequestClose={() => void closeMarkdownEditorAndSave()}
-        >
-          {markdownEditorOpen ? (
-            <MarkdownEditorSheet
-              ref={markdownSheetRef}
-              testID="task-detail-markdown-editor-sheet"
-              visible={markdownEditorOpen}
-              docKey={`${activeTask.id}:${markdownEditorRevision}`}
-              initialMarkdown={descriptionDraft}
-              revision={markdownEditorRevision}
-              title={titleDraft || activeTask.title || 'Description'}
-              placeholder="Add description…"
-              surface="task"
-              autoFocus={true}
-              autocompleteSuggestions={autocompleteSuggestions}
-              onChangeMarkdown={(doc) => {
-                liveEditorMarkdownRef.current = doc;
-              }}
-              onDone={(markdown) => void closeMarkdownEditorAndSave(markdown)}
-              onClose={() => void closeMarkdownEditorAndSave()}
-              onOpenTask={(ref) =>
-                void closeMarkdownEditorAndSave(undefined, () =>
-                  handleNavigateToTask(ref),
-                )
+        {/* In-tree MarkdownEditorSheet overlay (#1213, ADR-0038): stays inside KeyboardProvider
+            so KeyboardStickyView keeps MarkdownFormattingBar flush above the software keyboard
+            and focuses immediately on 1-tap without a native Modal transition blocking WKWebView. */}
+        {markdownEditorOpen ? (
+          <View
+            testID="task-detail-markdown-editor-overlay"
+            accessibilityViewIsModal
+            style={[styles.markdownEditorOverlay, { backgroundColor: colors.bgCanvas }]}
+          >
+            {(() => {
+              const editorSheetNode = (
+                <MarkdownEditorSheet
+                  ref={markdownSheetRef}
+                  testID="task-detail-markdown-editor-sheet"
+                  visible={markdownEditorOpen}
+                  docKey={`${activeTask.id}:${markdownEditorRevision}`}
+                  initialMarkdown={descriptionDraft}
+                  revision={markdownEditorRevision}
+                  title={titleDraft || activeTask.title || 'Description'}
+                  placeholder="Add description…"
+                  surface="task"
+                  framed={false}
+                  applyTopSafeArea={applyPhoneSafeArea && !inAppShell}
+                  autoFocus={true}
+                  host={markdownHost}
+                  apiClient={apiClient}
+                  cacheStore={cacheStore}
+                  isOffline={isOffline}
+                  autocompleteSuggestions={autocompleteSuggestions}
+                  onChangeMarkdown={(doc) => {
+                    liveEditorMarkdownRef.current = doc;
+                  }}
+                  onDone={(markdown) => void closeMarkdownEditorAndSave(markdown)}
+                  onClose={() => void closeMarkdownEditorAndSave()}
+                  onOpenTask={(ref) =>
+                    void closeMarkdownEditorAndSave(undefined, () =>
+                      handleNavigateToTask(ref),
+                    )
+                  }
+                  onOpenNote={(id) =>
+                    void closeMarkdownEditorAndSave(undefined, () => {
+                      openInAppLink(`outpost-item://note/${encodeURIComponent(id)}`);
+                    })
+                  }
+                  onFilterTag={onPressTag}
+                />
+              );
+              if (embeddedInModalSheet) {
+                return (
+                  <KeyboardProvider>
+                    <BottomChromeInsetProvider
+                      height={0}
+                      consumesBottomSafeArea={false}
+                      isOverlayLayer
+                    >
+                      {editorSheetNode}
+                    </BottomChromeInsetProvider>
+                  </KeyboardProvider>
+                );
               }
-              onOpenNote={(id) =>
-                void closeMarkdownEditorAndSave(undefined, () => {
-                  openInAppLink(`outpost-item://note/${encodeURIComponent(id)}`);
-                })
-              }
-              onFilterTag={onPressTag}
-            />
-          ) : null}
-        </Modal>
+              return editorSheetNode;
+            })()}
+          </View>
+        ) : null}
 
         {/* 412 Description Conflict Compare Modal */}
         <TaskDescriptionConflictModal
@@ -4899,5 +5059,19 @@ const styles = StyleSheet.create({
     justifyContent: 'space-between',
     paddingHorizontal: 16,
     minHeight: designChromeMetrics.touchTargetMin,
+  },
+  markdownEditorOverlay: {
+    position: 'absolute',
+    top: 0,
+    right: 0,
+    bottom: 0,
+    left: 0,
+    zIndex: 40,
+  },
+  draftCreateBtn: {
+    minHeight: 32,
+    paddingHorizontal: 12,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
 });
