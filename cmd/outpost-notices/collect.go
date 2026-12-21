@@ -22,12 +22,24 @@ type goTarget struct {
 	GOARCH string
 }
 
+type goReleasePackage struct {
+	Pkg     string
+	GoFlags string
+}
+
 // Fixed release targets so generated notices are identical on macOS and Linux
 // and include every dependency shipped in any published Outpost binary.
 var releaseTargets = []goTarget{
 	{GOOS: "linux", GOARCH: "amd64"},
 	{GOOS: "linux", GOARCH: "arm64"},
 	{GOOS: "darwin", GOARCH: "arm64"},
+}
+
+// Shipped Go binaries whose third-party dependencies are collected into NOTICE
+// and notices/.
+var releaseGoPackages = []goReleasePackage{
+	{Pkg: "./cmd/outpost", GoFlags: "-tags=webui"},
+	{Pkg: "./cmd/outpost-push-relay", GoFlags: ""},
 }
 
 func collectAll(root string) (Input, error) {
@@ -146,40 +158,49 @@ func collectGoDeps(root string) ([]GoDep, error) {
 		return nil, err
 	}
 
-	reports := make([][]RawGoEntry, len(releaseTargets))
-	errs := make([]error, len(releaseTargets))
+	totalJobs := len(releaseTargets) * len(releaseGoPackages)
+	reports := make([][]RawGoEntry, totalJobs)
+	errs := make([]error, totalJobs)
 	var wg sync.WaitGroup
-	for i, target := range releaseTargets {
-		wg.Add(1)
-		go func(idx int, t goTarget) {
-			defer wg.Done()
-			cmd := exec.Command(goLicensesBin, "report",
-				"--ignore", outpostModule,
-				"--template", tmplPath,
-				"./cmd/outpost",
-			)
-			cmd.Dir = root
-			cmd.Env = append(
-				filterEnv(os.Environ(), "CGO_ENABLED", "GOOS", "GOARCH", "GOFLAGS"),
-				"CGO_ENABLED=0",
-				"GOOS="+t.GOOS,
-				"GOARCH="+t.GOARCH,
-				"GOFLAGS=-tags=webui",
-			)
-			var stdout, stderr bytes.Buffer
-			cmd.Stdout = &stdout
-			cmd.Stderr = &stderr
-			if err := cmd.Run(); err != nil {
-				errs[idx] = fmt.Errorf("go-licenses report (%s/%s): %w\n%s", t.GOOS, t.GOARCH, err, strings.TrimSpace(stderr.String()))
-				return
-			}
-			parsed, err := ParseGoReport(stdout.String())
-			if err != nil {
-				errs[idx] = fmt.Errorf("parsing go-licenses report (%s/%s): %w", t.GOOS, t.GOARCH, err)
-				return
-			}
-			reports[idx] = parsed
-		}(i, target)
+	jobIdx := 0
+	for _, target := range releaseTargets {
+		for _, pkg := range releaseGoPackages {
+			idx := jobIdx
+			jobIdx++
+			wg.Add(1)
+			go func(idx int, t goTarget, p goReleasePackage) {
+				defer wg.Done()
+				cmd := exec.Command(goLicensesBin, "report",
+					"--ignore", outpostModule,
+					"--template", tmplPath,
+					p.Pkg,
+				)
+				cmd.Dir = root
+				env := append(
+					filterEnv(os.Environ(), "CGO_ENABLED", "GOOS", "GOARCH", "GOFLAGS"),
+					"CGO_ENABLED=0",
+					"GOOS="+t.GOOS,
+					"GOARCH="+t.GOARCH,
+				)
+				if p.GoFlags != "" {
+					env = append(env, "GOFLAGS="+p.GoFlags)
+				}
+				cmd.Env = env
+				var stdout, stderr bytes.Buffer
+				cmd.Stdout = &stdout
+				cmd.Stderr = &stderr
+				if err := cmd.Run(); err != nil {
+					errs[idx] = fmt.Errorf("go-licenses report (%s %s/%s): %w\n%s", p.Pkg, t.GOOS, t.GOARCH, err, strings.TrimSpace(stderr.String()))
+					return
+				}
+				parsed, err := ParseGoReport(stdout.String())
+				if err != nil {
+					errs[idx] = fmt.Errorf("parsing go-licenses report (%s %s/%s): %w", p.Pkg, t.GOOS, t.GOARCH, err)
+					return
+				}
+				reports[idx] = parsed
+			}(idx, target, pkg)
+		}
 	}
 	wg.Wait()
 

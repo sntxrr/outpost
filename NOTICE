@@ -134,6 +134,7 @@ SOFTWARE.
 Go Dependencies
 ---------------
 
+- cloud.google.com/go/compute/metadata v0.3.0 (Apache-2.0)
 - github.com/BurntSushi/toml v1.6.0 (MIT)
 - github.com/beorn7/perks/quantile v1.0.1 (MIT)
 - github.com/cabbagekobe/tunetag v0.2.3 (MIT)

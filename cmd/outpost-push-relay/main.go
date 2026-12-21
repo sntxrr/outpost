@@ -36,17 +36,19 @@ import (
 )
 
 const (
-	defaultDeviceMaxAge   = 90 * 24 * time.Hour
-	defaultInstanceMaxAge = 30 * 24 * time.Hour
-	defaultPruneInterval  = time.Hour
+	defaultDeviceMaxAge   = pushrelay.DefaultDeviceMaxAge
+	defaultInstanceMaxAge = pushrelay.DefaultInstanceMaxAge
+	defaultPruneInterval  = pushrelay.DefaultPruneInterval
 )
 
 type listeningEvent struct {
-	Msg    string `json:"msg"`
-	Addr   string `json:"addr"`
-	URL    string `json:"url"`
-	TLS    bool   `json:"tls"`
-	CAFile string `json:"ca_file,omitempty"`
+	Msg       string `json:"msg"`
+	Addr      string `json:"addr"`
+	URL       string `json:"url"`
+	TLS       bool   `json:"tls"`
+	CAFile    string `json:"ca_file,omitempty"`
+	AdminAddr string `json:"admin_addr,omitempty"`
+	AdminURL  string `json:"admin_url,omitempty"`
 }
 
 func main() {
@@ -102,6 +104,34 @@ func envDurationOrDefault(key string, def time.Duration) (time.Duration, error) 
 }
 
 func run(parentCtx context.Context, args []string, stdout, stderr io.Writer) error {
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		switch args[0] {
+		case "serve":
+			return runServe(parentCtx, args[1:], stdout, stderr)
+		case "revoke":
+			return runRevoke(parentCtx, args[1:], stdout, stderr)
+		case "unrevoke":
+			return runUnrevoke(parentCtx, args[1:], stdout, stderr)
+		case "notice":
+			return runNotice(parentCtx, args[1:], stdout, stderr)
+		case "diagnostics":
+			return runDiagnostics(parentCtx, args[1:], stdout, stderr)
+		case "metrics":
+			return runMetrics(parentCtx, args[1:], stdout, stderr)
+		case "prune":
+			return runPrune(parentCtx, args[1:], stdout, stderr)
+		case "help":
+			printUsage(stdout)
+			return nil
+		default:
+			printUsage(stderr)
+			return fmt.Errorf("unknown command %q", args[0])
+		}
+	}
+	return runServe(parentCtx, args, stdout, stderr)
+}
+
+func runServe(parentCtx context.Context, args []string, stdout, stderr io.Writer) error {
 	defaultTLSSelfSigned, err := envBoolOrDefault("OUTPOST_PUSH_RELAY_TLS_SELF_SIGNED", false)
 	if err != nil {
 		return err
@@ -128,6 +158,10 @@ func run(parentCtx context.Context, args []string, stdout, stderr io.Writer) err
 
 	listenAddr := fs.String("listen", envOrDefault("OUTPOST_PUSH_RELAY_LISTEN", "127.0.0.1:8080"), "listen address (host:port)")
 	dbPath := fs.String("db", envOrDefault("OUTPOST_PUSH_RELAY_DB", "./push-relay.db"), "SQLite database path")
+
+	adminListen := fs.String("admin-listen", envOrDefault("OUTPOST_PUSH_RELAY_ADMIN_LISTEN", ""), "optional plaintext HTTP operator admin/metrics listen address (e.g. 127.0.0.1:9090); disabled when empty")
+	adminToken := fs.String("admin-token", envOrDefault("OUTPOST_PUSH_RELAY_ADMIN_TOKEN", ""), "optional bearer token protecting -admin-listen (required if non-loopback)")
+	adminTokenFile := fs.String("admin-token-file", envOrDefault("OUTPOST_PUSH_RELAY_ADMIN_TOKEN_FILE", ""), "optional file containing bearer token protecting -admin-listen")
 
 	tlsCert := fs.String("tls-cert", envOrDefault("OUTPOST_PUSH_RELAY_TLS_CERT", ""), "path to TLS certificate PEM")
 	tlsKey := fs.String("tls-key", envOrDefault("OUTPOST_PUSH_RELAY_TLS_KEY", ""), "path to TLS private key PEM")
@@ -175,6 +209,19 @@ func run(parentCtx context.Context, args []string, stdout, stderr io.Writer) err
 
 	if !useTLS && !*allowInsecureNonLoopback && !isLoopbackListenAddr(*listenAddr) {
 		return fmt.Errorf("-listen %q is non-loopback without TLS; configure -tls-cert/-tls-key or pass -allow-insecure-non-loopback behind a TLS proxy", *listenAddr)
+	}
+
+	// Validate optional admin/metrics listener configuration only when enabled.
+	var resolvedAdminToken string
+	adminAddrCfg := strings.TrimSpace(*adminListen)
+	if adminAddrCfg != "" {
+		resolvedAdminToken, err = resolveAdminToken(*adminToken, *adminTokenFile)
+		if err != nil {
+			return err
+		}
+		if resolvedAdminToken == "" && !isLoopbackListenAddr(adminAddrCfg) {
+			return fmt.Errorf("-admin-listen %q is non-loopback without -admin-token/-admin-token-file", adminAddrCfg)
+		}
 	}
 
 	// Load optional shared upstream CA pool.
@@ -283,6 +330,11 @@ func run(parentCtx context.Context, args []string, stdout, stderr io.Writer) err
 	defer func() { _ = store.Close() }()
 
 	logger := slog.New(slog.NewJSONHandler(stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	metrics := pushrelay.NewMetrics(pushrelay.MetricsConfig{
+		Store:  store,
+		Clock:  clk,
+		Logger: logger,
+	})
 
 	var sender pushrelay.UpstreamSender
 	if iosSender != nil || androidSender != nil {
@@ -294,6 +346,7 @@ func run(parentCtx context.Context, args []string, stdout, stderr io.Writer) err
 		Clock:             clk,
 		Sender:            sender,
 		Logger:            logger,
+		Metrics:           metrics,
 		TrustProxyHeaders: *trustProxyHeaders,
 		TrustedProxyHops:  *trustedProxyHops,
 		AllowedAppIDs:     allowedAppIDs,
@@ -395,7 +448,7 @@ func run(parentCtx context.Context, args []string, stdout, stderr io.Writer) err
 		ErrorLog: log.New(io.Discard, "", 0),
 	}
 
-	serveErrCh := make(chan error, 1)
+	serveErrCh := make(chan error, 2)
 	go func() {
 		err := httpSrv.Serve(serveLn)
 		if errors.Is(err, http.ErrServerClosed) {
@@ -405,63 +458,125 @@ func run(parentCtx context.Context, args []string, stdout, stderr io.Writer) err
 		serveErrCh <- err
 	}()
 
-	// Optional background pruning loop for 90d inactive devices and 30d quiet instances.
-	pruneDone := make(chan struct{})
-	pruneCtx, cancelPrune := context.WithCancel(parentCtx)
-	go func() {
-		defer close(pruneDone)
-		if *pruneInterval <= 0 {
-			return
+	// Optional localhost/bearer-protected admin and Prometheus metrics listener.
+	var (
+		adminSrv  *http.Server
+		adminLn   net.Listener
+		adminAddr string
+		adminURL  string
+	)
+	if adminAddrCfg != "" {
+		adminHandler, err := pushrelay.NewAdminHandler(pushrelay.AdminConfig{
+			Store:          store,
+			Metrics:        metrics,
+			Clock:          clk,
+			Logger:         logger,
+			BearerToken:    resolvedAdminToken,
+			DeviceMaxAge:   defaultDeviceMaxAge,
+			InstanceMaxAge: defaultInstanceMaxAge,
+		})
+		if err != nil {
+			_ = httpSrv.Close()
+			return err
 		}
-		ticker := clk.NewTicker(*pruneInterval)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-pruneCtx.Done():
+		adminLn, err = net.Listen("tcp", adminAddrCfg)
+		if err != nil {
+			_ = httpSrv.Close()
+			return fmt.Errorf("listen admin %s: %w", adminAddrCfg, err)
+		}
+		defer func() { _ = adminLn.Close() }()
+		adminAddr = adminLn.Addr().String()
+		adminURL = "http://" + adminAddr
+		adminSrv = &http.Server{
+			Handler:           adminHandler,
+			ReadHeaderTimeout: 10 * time.Second,
+			ReadTimeout:       30 * time.Second,
+			WriteTimeout:      30 * time.Second,
+			IdleTimeout:       120 * time.Second,
+			ErrorLog:          log.New(io.Discard, "", 0),
+		}
+		go func() {
+			err := adminSrv.Serve(adminLn)
+			if errors.Is(err, http.ErrServerClosed) {
+				serveErrCh <- nil
 				return
-			case <-ticker.C():
-				res, err := store.Prune(pruneCtx, defaultDeviceMaxAge, defaultInstanceMaxAge)
-				if err != nil && pruneCtx.Err() == nil {
-					logger.Warn("periodic prune failed", "error", err.Error())
-					continue
-				}
-				if res.DevicesPruned > 0 || res.InstancesPruned > 0 || res.ChallengesPruned > 0 {
-					logger.Info("periodic prune completed",
-						"devices_pruned", res.DevicesPruned,
-						"instances_pruned", res.InstancesPruned,
-						"challenges_pruned", res.ChallengesPruned,
-					)
-				}
 			}
+			serveErrCh <- err
+		}()
+	}
+
+	// Optional background pruning loop for 90d inactive devices and 30d quiet instances.
+	stopPrune := func() {}
+	if *pruneInterval > 0 {
+		pruner, err := pushrelay.NewPruner(pushrelay.PrunerConfig{
+			Store:          store,
+			Clock:          clk,
+			Interval:       *pruneInterval,
+			DeviceMaxAge:   defaultDeviceMaxAge,
+			InstanceMaxAge: defaultInstanceMaxAge,
+			Logger:         logger,
+			Metrics:        metrics,
+		})
+		if err != nil {
+			_ = httpSrv.Close()
+			if adminSrv != nil {
+				_ = adminSrv.Close()
+			}
+			return err
 		}
-	}()
+		stopPrune = pruner.Start(parentCtx)
+	}
 
 	ev := listeningEvent{
-		Msg:    "listening",
-		Addr:   actualAddr,
-		URL:    scheme + "://" + actualAddr,
-		TLS:    tlsConfig != nil,
-		CAFile: caFilePath,
+		Msg:       "listening",
+		Addr:      actualAddr,
+		URL:       scheme + "://" + actualAddr,
+		TLS:       tlsConfig != nil,
+		CAFile:    caFilePath,
+		AdminAddr: adminAddr,
+		AdminURL:  adminURL,
 	}
 	if err := json.NewEncoder(stdout).Encode(ev); err != nil {
-		cancelPrune()
+		stopPrune()
 		_ = httpSrv.Close()
-		<-pruneDone
+		if adminSrv != nil {
+			_ = adminSrv.Close()
+		}
 		return err
+	}
+
+	serversRunning := 1
+	if adminSrv != nil {
+		serversRunning = 2
+	}
+	shutdownAll := func() {
+		stopPrune()
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = httpSrv.Shutdown(shutdownCtx)
+		if adminSrv != nil {
+			_ = adminSrv.Shutdown(shutdownCtx)
+		}
 	}
 
 	var serveErr error
 	select {
 	case <-parentCtx.Done():
-		cancelPrune()
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_ = httpSrv.Shutdown(shutdownCtx)
-		serveErr = <-serveErrCh
-	case serveErr = <-serveErrCh:
-		cancelPrune()
+		shutdownAll()
+		for range serversRunning {
+			if err := <-serveErrCh; err != nil && serveErr == nil {
+				serveErr = err
+			}
+		}
+	case firstErr := <-serveErrCh:
+		serveErr = firstErr
+		shutdownAll()
+		for range serversRunning - 1 {
+			if err := <-serveErrCh; err != nil && serveErr == nil {
+				serveErr = err
+			}
+		}
 	}
-	<-pruneDone
 	return serveErr
 }
 

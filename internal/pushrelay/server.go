@@ -40,6 +40,7 @@ type ServerConfig struct {
 	// so clients cannot spoof their own rate-limit IP).
 	TrustedProxyHops int
 	AllowedAppIDs    map[string][]string // optional platform -> allowed app_ids
+	Metrics          *Metrics            // optional; defaults to a fresh Metrics instance
 	OnTakeoverSpike  func(TakeoverSpikeEvent)
 }
 
@@ -49,6 +50,7 @@ type Server struct {
 	clock             clock.Clock
 	sender            UpstreamSender
 	logger            *slog.Logger
+	metrics           *Metrics
 	auth              *RequestAuthenticator
 	enrollLimiter     *EnrollRateLimiter
 	pushLimiter       *PushRateLimiter
@@ -92,11 +94,21 @@ func NewServer(cfg ServerConfig) *Server {
 		trustedHops = 1
 	}
 
+	metrics := cfg.Metrics
+	if metrics == nil {
+		metrics = NewMetrics(MetricsConfig{
+			Store:  cfg.Store,
+			Clock:  clk,
+			Logger: logger,
+		})
+	}
+
 	s := &Server{
 		store:             cfg.Store,
 		clock:             clk,
 		sender:            cfg.Sender,
 		logger:            logger,
+		metrics:           metrics,
 		auth:              NewRequestAuthenticator(clk, cfg.Auth),
 		enrollLimiter:     NewEnrollRateLimiter(clk, cfg.EnrollRateLimit),
 		pushLimiter:       NewPushRateLimiter(clk, cfg.PushRateLimit),
@@ -126,6 +138,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.mux.ServeHTTP(w, r)
 }
 
+// Metrics returns the content-free Prometheus metrics and spike-alert collector.
+func (s *Server) Metrics() *Metrics {
+	return s.metrics
+}
+
 func (s *Server) postOnly(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
@@ -142,9 +159,11 @@ func (s *Server) handleEnroll(w http.ResponseWriter, r *http.Request) {
 	if err := s.enrollLimiter.Allow(s.clientRemoteAddr(r)); err != nil {
 		var rlErr *RateLimitError
 		if errors.As(err, &rlErr) {
+			s.metrics.RecordRateLimited(rlErr.Scope)
 			writeRateLimited(w, rlErr)
 			return
 		}
+		s.metrics.RecordRateLimited("enroll_ip")
 		writeError(w, http.StatusTooManyRequests, wire.ErrCodeRateLimited, "rate limit exceeded")
 		return
 	}
@@ -305,6 +324,8 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		}
 		var rlErr *RateLimitError
 		if errors.As(err, &rlErr) {
+			s.metrics.RecordRateLimited(rlErr.Scope)
+			s.metrics.RecordTakeover("rate_limited")
 			s.logger.Warn("takeover rate limit exceeded",
 				"relay_instance_id", inst.RelayInstanceID,
 				"platform", req.Platform,
@@ -328,15 +349,18 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 			_ = s.store.RecordPushOutcome(r.Context(), inst.RelayInstanceID, 0, 0, 1)
 			var rlErr *RateLimitError
 			if errors.As(err, &rlErr) {
+				s.metrics.RecordRateLimited(rlErr.Scope)
 				writeRateLimited(w, rlErr)
 				return
 			}
+			s.metrics.RecordRateLimited("push")
 			writeError(w, http.StatusTooManyRequests, wire.ErrCodeRateLimited, "rate limit exceeded")
 			return
 		}
 
 		if s.sender == nil {
 			_ = s.store.CancelPendingChallenge(r.Context(), inst.RelayInstanceID, tokenHash, regRes.TakeoverEventID)
+			s.metrics.RecordUpstreamError(req.Platform, ErrUpstreamNotConfigured)
 			writeError(w, http.StatusServiceUnavailable, wire.ErrCodeUpstreamError, "upstream push sender unavailable")
 			return
 		}
@@ -356,6 +380,7 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 			// Instance's verified active binding on an unverified caller's
 			// challenge failure (e.g., mismatched apns_environment).
 			_ = s.store.CancelPendingChallenge(r.Context(), inst.RelayInstanceID, tokenHash, regRes.TakeoverEventID)
+			s.metrics.RecordUpstreamError(req.Platform, sendErr)
 			if errors.Is(sendErr, ErrDeviceUnregistered) {
 				writeError(w, http.StatusGone, wire.ErrCodeDeviceUnregistered, "device token unregistered upstream")
 				return
@@ -369,17 +394,14 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		}
 
 		if regRes.IsTakeover {
+			s.metrics.RecordTakeover("attempted")
 			s.logger.Info("device takeover challenge issued",
 				"relay_instance_id", inst.RelayInstanceID,
 				"platform", req.Platform,
 				"takeovers_24h", regRes.TakeoverCount24h,
 			)
 			if regRes.TakeoverCount24h > s.store.TakeoverSpikeThreshold() {
-				s.logger.Warn("device takeover spike detected",
-					"relay_instance_id", inst.RelayInstanceID,
-					"takeovers_24h", regRes.TakeoverCount24h,
-					"threshold", s.store.TakeoverSpikeThreshold(),
-				)
+				s.metrics.RecordTakeoverSpike(inst.RelayInstanceID, regRes.TakeoverCount24h, s.store.TakeoverSpikeThreshold())
 				if s.onTakeoverSpike != nil {
 					s.onTakeoverSpike(TakeoverSpikeEvent{
 						RelayInstanceID: inst.RelayInstanceID,
@@ -437,7 +459,7 @@ func (s *Server) handleVerify(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := s.store.VerifyDeviceChallenge(
+	verifyRes, err := s.store.VerifyDeviceChallengeWithResult(
 		r.Context(),
 		inst.RelayInstanceID,
 		req.Platform,
@@ -445,13 +467,17 @@ func (s *Server) handleVerify(w http.ResponseWriter, r *http.Request) {
 		req.DevicePublicKeyAlg,
 		canonicalPub,
 		req.ChallengeNonce,
-	); err != nil {
+	)
+	if err != nil {
 		if errors.Is(err, ErrChallengeInvalid) {
 			writeError(w, http.StatusForbidden, wire.ErrCodeChallengeInvalid, "invalid or expired challenge")
 			return
 		}
 		writeError(w, http.StatusInternalServerError, wire.ErrCodeInternalError, "failed to verify device challenge")
 		return
+	}
+	if verifyRes.WasTakeover {
+		s.metrics.RecordTakeover("completed")
 	}
 
 	writeJSON(w, http.StatusOK, wire.VerifyDeviceResponse{
@@ -496,21 +522,25 @@ func (s *Server) handleSend(w http.ResponseWriter, r *http.Request) {
 	var req wire.SendPushRequest
 	if err := wire.DecodeStrictJSONBytes(rawBody, &req); err != nil {
 		_ = s.store.RecordPushOutcome(r.Context(), inst.RelayInstanceID, 0, 1, 0)
+		s.metrics.RecordPushRejected(inst.RelayInstanceID, "unknown", wire.ErrCodeBadRequest, true)
 		writeError(w, http.StatusBadRequest, wire.ErrCodeBadRequest, "invalid request body")
 		return
 	}
 	if err := req.Validate(); err != nil {
 		_ = s.store.RecordPushOutcome(r.Context(), inst.RelayInstanceID, 0, 1, 0)
+		s.metrics.RecordPushRejected(inst.RelayInstanceID, req.Platform, wire.ErrCodeBadRequest, true)
 		writeError(w, http.StatusBadRequest, wire.ErrCodeBadRequest, err.Error())
 		return
 	}
 	if req.RelayInstanceID != inst.RelayInstanceID {
 		_ = s.store.RecordPushOutcome(r.Context(), inst.RelayInstanceID, 0, 1, 0)
+		s.metrics.RecordPushRejected(inst.RelayInstanceID, req.Platform, wire.ErrCodeBadRequest, true)
 		writeError(w, http.StatusBadRequest, wire.ErrCodeBadRequest, "relay_instance_id does not match header")
 		return
 	}
 	if !s.isAppIDAllowed(req.Platform, req.AppID) {
 		_ = s.store.RecordPushOutcome(r.Context(), inst.RelayInstanceID, 0, 1, 0)
+		s.metrics.RecordPushRejected(inst.RelayInstanceID, req.Platform, "app_id_not_allowed", true)
 		writeError(w, http.StatusBadRequest, wire.ErrCodeBadRequest, "app_id is not allowed for platform")
 		return
 	}
@@ -524,16 +554,19 @@ func (s *Server) handleSend(w http.ResponseWriter, r *http.Request) {
 	switch state {
 	case SendTargetRebound:
 		_ = s.store.RecordPushOutcome(r.Context(), inst.RelayInstanceID, 0, 1, 0)
+		s.metrics.RecordPushRejected(inst.RelayInstanceID, req.Platform, wire.ErrCodeDeviceRebound, false)
 		writeError(w, http.StatusGone, wire.ErrCodeDeviceRebound, "device token was rebound to another instance")
 		return
 	case SendTargetNotRegistered:
 		_ = s.store.RecordPushOutcome(r.Context(), inst.RelayInstanceID, 0, 1, 0)
+		s.metrics.RecordPushRejected(inst.RelayInstanceID, req.Platform, wire.ErrCodeDeviceNotRegistered, false)
 		writeError(w, http.StatusGone, wire.ErrCodeDeviceNotRegistered, "device token is not registered for this instance")
 		return
 	}
 
 	if binding.AppID != req.AppID {
 		_ = s.store.RecordPushOutcome(r.Context(), inst.RelayInstanceID, 0, 1, 0)
+		s.metrics.RecordPushRejected(inst.RelayInstanceID, req.Platform, wire.ErrCodeBadRequest, true)
 		writeError(w, http.StatusBadRequest, wire.ErrCodeBadRequest, "app_id does not match registered device")
 		return
 	}
@@ -542,6 +575,7 @@ func (s *Server) handleSend(w http.ResponseWriter, r *http.Request) {
 	if req.Platform == wire.PlatformIOS && req.APNsEnvironment != "" {
 		if req.APNsEnvironment != binding.APNsEnvironment {
 			_ = s.store.RecordPushOutcome(r.Context(), inst.RelayInstanceID, 0, 1, 0)
+			s.metrics.RecordPushRejected(inst.RelayInstanceID, req.Platform, wire.ErrCodeBadRequest, true)
 			writeError(w, http.StatusBadRequest, wire.ErrCodeBadRequest, "apns_environment does not match registered device")
 			return
 		}
@@ -552,14 +586,18 @@ func (s *Server) handleSend(w http.ResponseWriter, r *http.Request) {
 		_ = s.store.RecordPushOutcome(r.Context(), inst.RelayInstanceID, 0, 0, 1)
 		var rlErr *RateLimitError
 		if errors.As(err, &rlErr) {
+			s.metrics.RecordRateLimited(rlErr.Scope)
 			writeRateLimited(w, rlErr)
 			return
 		}
+		s.metrics.RecordRateLimited("push")
 		writeError(w, http.StatusTooManyRequests, wire.ErrCodeRateLimited, "rate limit exceeded")
 		return
 	}
 
 	if s.sender == nil {
+		s.metrics.RecordUpstreamError(req.Platform, ErrUpstreamNotConfigured)
+		s.metrics.RecordPushRejected(inst.RelayInstanceID, req.Platform, wire.ErrCodeUpstreamError, true)
 		writeError(w, http.StatusServiceUnavailable, wire.ErrCodeUpstreamError, "upstream push sender unavailable")
 		return
 	}
@@ -577,16 +615,20 @@ func (s *Server) handleSend(w http.ResponseWriter, r *http.Request) {
 		TTLSeconds:      req.TTLSeconds,
 	})
 	if sendErr != nil {
+		s.metrics.RecordUpstreamError(req.Platform, sendErr)
 		if errors.Is(sendErr, ErrDeviceUnregistered) {
 			_ = s.store.DeleteDeadDevice(r.Context(), inst.RelayInstanceID, tokenHash)
+			s.metrics.RecordDeadToken(req.Platform)
 			writeError(w, http.StatusGone, wire.ErrCodeDeviceUnregistered, "device token unregistered upstream")
 			return
 		}
 		_ = s.store.RecordPushOutcome(r.Context(), inst.RelayInstanceID, 0, 1, 0)
 		if errors.Is(sendErr, ErrAppIDNotAllowed) {
+			s.metrics.RecordPushRejected(inst.RelayInstanceID, req.Platform, "app_id_not_allowed", true)
 			writeError(w, http.StatusBadRequest, wire.ErrCodeBadRequest, "app_id is not allowed")
 			return
 		}
+		s.metrics.RecordPushRejected(inst.RelayInstanceID, req.Platform, wire.ErrCodeUpstreamError, true)
 		var upErr *UpstreamError
 		if errors.As(sendErr, &upErr) {
 			s.logger.Warn("upstream push dispatch failed",
@@ -610,6 +652,7 @@ func (s *Server) handleSend(w http.ResponseWriter, r *http.Request) {
 
 	_ = s.store.TouchDeviceActivity(r.Context(), inst.RelayInstanceID, tokenHash)
 	_ = s.store.RecordPushOutcome(r.Context(), inst.RelayInstanceID, 1, 0, 0)
+	s.metrics.RecordPushSent(inst.RelayInstanceID, req.Platform, req.Op)
 	writeJSON(w, http.StatusOK, wire.SendPushResponse{OK: true})
 }
 
