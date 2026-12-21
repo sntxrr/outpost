@@ -57,6 +57,7 @@ import {
   type UserPhotoCacheStore,
   type WipeInProgressMarkerStore,
 } from '../auth';
+import { BottomChromeInsetProvider } from '../layout';
 import { getShellRouteDefinition, type AppId } from '../navigation/apps';
 import { resetComposerBus } from '../navigation/composer-bus';
 import {
@@ -179,6 +180,7 @@ import {
   type MobileSyncEngine,
   type SyncChangeItem,
 } from '../sync';
+import { ToastHost, closeToast } from '../surfaces';
 import {
   ThemeProvider,
   useTheme,
@@ -1267,6 +1269,7 @@ export function RootProviders({
             setLiveUserProfile(null);
             setLiveCredsTemporarilyUnavailable(false);
             setLiveTapToast(null);
+            closeToast();
             liveCapabilitiesRef.current = null;
             resetMailPreferences();
             resetSettingsSectionRequest();
@@ -3072,30 +3075,33 @@ export function RootProviders({
           initialPaletteId={initialPaletteId}
           initialMode={initialMode}
         >
-          {isLiveMode ? (
-            <ThemeControllerBridge
-              bridgeRef={themeBridgeRef}
-              ready={liveReady}
-              isForeground={foregroundState === 'foreground'}
-            />
-          ) : null}
-          {isLiveMode && liveReady && liveRuntime?.enableBadgeSync !== false ? (
-            <OsBadgeSyncBridge
-              pushBridge={pushBridge}
-              enabled={liveAuthState.status === 'signed_in'}
-            />
-          ) : null}
-          {content}
-          {isLiveMode ? (
-            <ForegroundPushBannerHost
-              pushBridge={pushBridge}
-              tapRouter={liveTapRouter}
-              pushManager={livePushManager}
-              enabled={liveAuthState.status === 'signed_in'}
-              toast={liveTapToast}
-              onDismissToast={dismissTapToast}
-            />
-          ) : null}
+          <BottomChromeInsetProvider>
+            {isLiveMode ? (
+              <ThemeControllerBridge
+                bridgeRef={themeBridgeRef}
+                ready={liveReady}
+                isForeground={foregroundState === 'foreground'}
+              />
+            ) : null}
+            {isLiveMode && liveReady && liveRuntime?.enableBadgeSync !== false ? (
+              <OsBadgeSyncBridge
+                pushBridge={pushBridge}
+                enabled={liveAuthState.status === 'signed_in'}
+              />
+            ) : null}
+            {content}
+            {isLiveMode ? (
+              <ForegroundPushBannerHost
+                pushBridge={pushBridge}
+                tapRouter={liveTapRouter}
+                pushManager={livePushManager}
+                enabled={liveAuthState.status === 'signed_in'}
+                toast={liveTapToast}
+                onDismissToast={dismissTapToast}
+              />
+            ) : null}
+            <ToastHost />
+          </BottomChromeInsetProvider>
         </ThemeProvider>
       </CoreRuntimeContext.Provider>
     </QueryClientProvider>

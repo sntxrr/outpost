@@ -205,6 +205,32 @@ export interface PendingChangesSnapshot {
 
 export type PendingChangesListener = (snapshot: PendingChangesSnapshot) => void;
 
+/**
+ * Outcome of cancelling a queued mutation by its durable mutation ID (ADR-0038).
+ * - `cancelled`: Removed before any network dispatch was attempted (guaranteed never sent).
+ * - `cancelled_in_flight`: Aborted an active worker and removed the mutation so it will never
+ *   retry; a network request had already been initiated before abort.
+ * - `already_completed`: The mutation already succeeded on the server (either before cancel ran
+ *   or racing with cancellation); callers implementing Undo should fall back to server restore.
+ * - `not_found`: No pending or recently completed mutation matched the ID.
+ */
+export type CancelPendingChangeResult =
+  | {
+      readonly status: 'cancelled';
+      readonly record: PendingChangeRecord;
+    }
+  | {
+      readonly status: 'cancelled_in_flight';
+      readonly record: PendingChangeRecord;
+    }
+  | {
+      readonly status: 'already_completed';
+      readonly record?: PendingChangeRecord;
+    }
+  | {
+      readonly status: 'not_found';
+    };
+
 export interface EnqueuePendingActionInput<TPayload = unknown> {
   /** Optional explicit durable row ID (defaults to generated `chg_<uuid>`). */
   readonly id?: string;

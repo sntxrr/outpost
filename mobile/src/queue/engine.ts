@@ -20,6 +20,7 @@ import {
   type SyncTimerHandle,
 } from '../sync/types';
 import type {
+  CancelPendingChangeResult,
   EnqueuePendingActionInput,
   PendingActionReplayRule,
   PendingChangesBackoffConfig,
@@ -38,6 +39,7 @@ import type {
 export const DEFAULT_QUEUE_INITIAL_BACKOFF_MS = 1_000;
 export const DEFAULT_QUEUE_MAX_BACKOFF_MS = 60_000;
 export const DEFAULT_QUEUE_MAX_CONCURRENCY = 4;
+const MAX_TRACKED_COMPLETED_IDS = 500;
 
 export interface PendingChangesEngineOptions {
   readonly instanceUrl: string;
@@ -126,6 +128,17 @@ export interface PendingChangesEngine {
    * invokes any `onDiscardCache` cleanup, and unblocks subsequent items for that `itemKey`.
    */
   discardItem(id: string): Promise<boolean>;
+  /**
+   * Cancels a queued mutation by durable mutation ID (e.g. tapping `Undo` on an
+   * offline delete toast), distinguishing clean pre-dispatch cancellation from
+   * in-flight aborts and already-completed mutations.
+   */
+  cancelItem(id: string): Promise<CancelPendingChangeResult>;
+  /**
+   * Cancels a batch of queued mutations by ID, synchronously shielding every ID
+   * from dispatch before awaiting individual cancellations.
+   */
+  cancelItems(ids: readonly string[]): Promise<readonly CancelPendingChangeResult[]>;
   /** Reloads the in-memory snapshot from `durable.db` and notifies subscribers. */
   refreshSnapshot(): Promise<PendingChangesSnapshot>;
   getSnapshot(): PendingChangesSnapshot;
@@ -135,7 +148,9 @@ export interface PendingChangesEngine {
 interface InFlightWorker {
   readonly recordId: string;
   readonly controller: AbortController;
-  readonly promise: Promise<void>;
+  promise: Promise<void>;
+  dispatched: boolean;
+  settledOutcome: PendingReplayOutcome['kind'] | null;
 }
 
 function formatError(error: unknown): string {
@@ -262,9 +277,39 @@ export function createPendingChangesEngine(
   let unsubscribeNetworkHint: (() => void) | null = null;
 
   const inFlightByItemKey = new Map<string, InFlightWorker>();
-  const discardedIds = new Set<string>();
+  const discardingCounts = new Map<string, number>();
+  const completedIds = new Set<string>();
   const listeners = new Set<PendingChangesListener>();
   const idleWaiters = new Set<() => void>();
+
+  function beginDiscarding(id: string): void {
+    discardingCounts.set(id, (discardingCounts.get(id) ?? 0) + 1);
+  }
+
+  function endDiscarding(id: string): void {
+    const next = (discardingCounts.get(id) ?? 0) - 1;
+    if (next <= 0) {
+      discardingCounts.delete(id);
+    } else {
+      discardingCounts.set(id, next);
+    }
+  }
+
+  function isDiscarding(id: string): boolean {
+    return (discardingCounts.get(id) ?? 0) > 0;
+  }
+
+  function recordCompletedId(id: string): void {
+    if (completedIds.has(id)) {
+      completedIds.delete(id);
+    } else if (completedIds.size >= MAX_TRACKED_COMPLETED_IDS) {
+      const oldest = completedIds.values().next().value;
+      if (oldest !== undefined) {
+        completedIds.delete(oldest);
+      }
+    }
+    completedIds.add(id);
+  }
 
   let snapshot: PendingChangesSnapshot = buildSnapshot([]);
 
@@ -450,7 +495,7 @@ export function createPendingChangesEngine(
   }
 
   async function resetRowToPendingSafe(recordId: string): Promise<void> {
-    if (discardedIds.has(recordId) || haltedState === 'revoked') {
+    if (isDiscarding(recordId) || haltedState === 'revoked') {
       return;
     }
     try {
@@ -483,7 +528,7 @@ export function createPendingChangesEngine(
       }
     }
 
-    if (discardedIds.has(record.id) || haltedState === 'revoked') {
+    if (isDiscarding(record.id) || haltedState === 'revoked') {
       return;
     }
 
@@ -526,12 +571,13 @@ export function createPendingChangesEngine(
   async function executeWorker(
     record: PendingChangeRecord,
     rule: PendingActionReplayRule<unknown>,
-    signal: AbortSignal,
+    worker: InFlightWorker,
   ): Promise<void> {
+    const { signal } = worker.controller;
     try {
       let activeToken = (await authSession.getAccessToken())?.trim() || null;
 
-      if (signal.aborted || !started || haltedState !== null || discardedIds.has(record.id)) {
+      if (signal.aborted || !started || haltedState !== null || isDiscarding(record.id)) {
         await resetRowToPendingSafe(record.id);
         return;
       }
@@ -573,23 +619,24 @@ export function createPendingChangesEngine(
       let outcome: PendingReplayOutcome;
 
       for (;;) {
-        if (signal.aborted || !started || haltedState !== null || discardedIds.has(record.id)) {
+        if (signal.aborted || !started || haltedState !== null || isDiscarding(record.id)) {
           await resetRowToPendingSafe(record.id);
           return;
         }
 
         // Re-verify the row still exists in durable.db after async token lookup so a
-        // concurrent discardItem() that completed before this worker launched can never
-        // send a discarded mutation over the network.
+        // concurrent discardItem()/cancelItem() that completed before this worker
+        // launched can never send a cancelled mutation over the network.
         const stillPresent = await durableStore.getPendingChangeById(record.id);
-        if (!stillPresent || signal.aborted || !started || haltedState !== null || discardedIds.has(record.id)) {
-          if (stillPresent && !discardedIds.has(record.id)) {
+        if (!stillPresent || signal.aborted || !started || haltedState !== null || isDiscarding(record.id)) {
+          if (stillPresent && !isDiscarding(record.id)) {
             await resetRowToPendingSafe(record.id);
           }
           return;
         }
 
         const ctx = buildReplayContext(record, activeToken, signal);
+        worker.dispatched = true;
         try {
           outcome = await rule.execute(ctx);
         } catch (error) {
@@ -605,7 +652,16 @@ export function createPendingChangesEngine(
           };
         }
 
-        if (signal.aborted || discardedIds.has(record.id)) {
+        worker.settledOutcome = outcome.kind;
+
+        // If the server already accepted this mutation before an abort/cancel landed,
+        // fall through to the `'succeeded'` commit handler so the durable row is
+        // removed, `completedIds` records it, and `cancelItem` reports `already_completed`.
+        if (outcome.kind === 'succeeded') {
+          break;
+        }
+
+        if (signal.aborted || isDiscarding(record.id)) {
           await resetRowToPendingSafe(record.id);
           return;
         }
@@ -626,7 +682,7 @@ export function createPendingChangesEngine(
             force: true,
             staleAccessToken: activeToken,
           });
-          if (signal.aborted || !started || discardedIds.has(record.id)) {
+          if (signal.aborted || !started || isDiscarding(record.id)) {
             await resetRowToPendingSafe(record.id);
             return;
           }
@@ -659,11 +715,15 @@ export function createPendingChangesEngine(
         break;
       }
 
-      if (discardedIds.has(record.id) || haltedState === 'revoked') {
+      if (haltedState === 'revoked') {
         return;
       }
 
-      if (haltedState === 'paused_app_too_old') {
+      if (outcome.kind !== 'succeeded' && isDiscarding(record.id)) {
+        return;
+      }
+
+      if (outcome.kind !== 'succeeded' && haltedState === 'paused_app_too_old') {
         await resetRowToPendingSafe(record.id);
         return;
       }
@@ -687,6 +747,7 @@ export function createPendingChangesEngine(
 
         case 'succeeded': {
           reachability?.recordSuccess(nowIso);
+          recordCompletedId(record.id);
           const removed = await durableStore.removePendingChange(record.id);
           lastDrainAt = nowIso;
           if (removed && cacheStore && rule.onSuccessCache) {
@@ -829,7 +890,7 @@ export function createPendingChangesEngine(
         break;
       }
       const head = readyHeads.shift()!;
-      if (discardedIds.has(head.id)) {
+      if (isDiscarding(head.id)) {
         continue;
       }
       const rule = registry.get(head.action);
@@ -854,8 +915,8 @@ export function createPendingChangesEngine(
       if (!marked) {
         continue;
       }
-      if (discardedIds.has(marked.id) || !started || haltedState !== null) {
-        if (!discardedIds.has(marked.id) && haltedState !== 'revoked') {
+      if (isDiscarding(marked.id) || !started || haltedState !== null) {
+        if (!isDiscarding(marked.id) && haltedState !== 'revoked') {
           await resetRowToPendingSafe(marked.id);
         }
         continue;
@@ -863,12 +924,15 @@ export function createPendingChangesEngine(
       mutatedRows = true;
 
       const controller = new AbortController();
-      const workerPromise = executeWorker(marked, rule, controller.signal);
-      inFlightByItemKey.set(marked.itemKey, {
+      const worker: InFlightWorker = {
         recordId: marked.id,
         controller,
-        promise: workerPromise,
-      });
+        promise: Promise.resolve(),
+        dispatched: false,
+        settledOutcome: null,
+      };
+      inFlightByItemKey.set(marked.itemKey, worker);
+      worker.promise = executeWorker(marked, rule, worker);
     }
 
     clearRetryTimer();
@@ -1157,39 +1221,127 @@ export function createPendingChangesEngine(
     return count;
   }
 
-  async function discardItem(id: string): Promise<boolean> {
-    const existing = await durableStore.getPendingChangeById(id);
-    if (!existing) {
-      return false;
+  async function cancelItemInternal(
+    rawId: string,
+    options: { readonly refreshAndSchedule: boolean },
+  ): Promise<CancelPendingChangeResult> {
+    const id = rawId.trim();
+    if (!id) {
+      return { status: 'not_found' };
     }
 
-    discardedIds.add(id);
+    // Shield the mutation ID synchronously before any await so runPumpOnce()
+    // cannot dispatch a new worker while we inspect durable.db.
+    beginDiscarding(id);
     try {
+      const existing = await durableStore.getPendingChangeById(id);
+      if (!existing) {
+        if (completedIds.has(id)) {
+          return { status: 'already_completed' };
+        }
+        return { status: 'not_found' };
+      }
+
+      let wasDispatched = false;
+      let workerSucceeded = false;
+
       const worker = inFlightByItemKey.get(existing.itemKey);
       if (worker && worker.recordId === id) {
         worker.controller.abort();
         await worker.promise.catch(() => undefined);
+        wasDispatched = worker.dispatched;
+        workerSucceeded = worker.settledOutcome === 'succeeded';
+      }
+
+      if (workerSucceeded || completedIds.has(id)) {
+        await durableStore.removePendingChange(id).catch(() => false);
+        if (options.refreshAndSchedule) {
+          await refreshSnapshot();
+          if (started && haltedState === null) {
+            scheduleDrain();
+          }
+        }
+        return { status: 'already_completed', record: existing };
       }
 
       const removed = await durableStore.removePendingChange(id);
-      if (removed && cacheStore) {
+      if (!removed) {
+        if (completedIds.has(id)) {
+          if (options.refreshAndSchedule) {
+            await refreshSnapshot();
+            if (started && haltedState === null) {
+              scheduleDrain();
+            }
+          }
+          return { status: 'already_completed', record: existing };
+        }
+        return { status: 'not_found' };
+      }
+
+      if (cacheStore) {
         const rule = registry.get(existing.action);
         if (rule?.onDiscardCache) {
           try {
             await rule.onDiscardCache(cacheStore, existing);
           } catch {
-            // Cache is disposable/rebuildable; never fail discard on cache cleanup error.
+            // Cache is disposable/rebuildable; never fail cancel on cache cleanup error.
           }
         }
+      }
+
+      if (options.refreshAndSchedule) {
+        await refreshSnapshot();
+        if (started && haltedState === null) {
+          scheduleDrain();
+        }
+      }
+
+      return wasDispatched
+        ? { status: 'cancelled_in_flight', record: existing }
+        : { status: 'cancelled', record: existing };
+    } finally {
+      endDiscarding(id);
+    }
+  }
+
+  async function cancelItem(id: string): Promise<CancelPendingChangeResult> {
+    return cancelItemInternal(id, { refreshAndSchedule: true });
+  }
+
+  async function cancelItems(
+    ids: readonly string[],
+  ): Promise<readonly CancelPendingChangeResult[]> {
+    if (ids.length === 0) {
+      return [];
+    }
+    const normalized = ids.map((id) => id.trim());
+    for (const id of normalized) {
+      if (id) {
+        beginDiscarding(id);
+      }
+    }
+    try {
+      const results: CancelPendingChangeResult[] = [];
+      for (const id of normalized) {
+        results.push(await cancelItemInternal(id, { refreshAndSchedule: false }));
       }
       await refreshSnapshot();
       if (started && haltedState === null) {
         scheduleDrain();
       }
-      return removed;
+      return results;
     } finally {
-      discardedIds.delete(id);
+      for (const id of normalized) {
+        if (id) {
+          endDiscarding(id);
+        }
+      }
     }
+  }
+
+  async function discardItem(id: string): Promise<boolean> {
+    const result = await cancelItem(id);
+    return result.status === 'cancelled' || result.status === 'cancelled_in_flight';
   }
 
   return {
@@ -1200,6 +1352,8 @@ export function createPendingChangesEngine(
     retryItem,
     retryAll,
     discardItem,
+    cancelItem,
+    cancelItems,
     refreshSnapshot,
     getSnapshot: () => snapshot,
     subscribe(listener) {

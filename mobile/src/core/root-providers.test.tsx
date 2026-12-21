@@ -6,8 +6,16 @@ import { createOutpostClient } from '@outpost/api-client';
 import { focusManager, onlineManager, QueryClient, useQueryClient } from '@tanstack/react-query';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react-native';
 import React, { useEffect } from 'react';
-import { AppState, Text, View } from 'react-native';
+import { AppState, StyleSheet, Text, View } from 'react-native';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
+
+import { useRegisterBottomChromeInset } from '../layout';
+import {
+  TOAST_BOTTOM_GAP,
+  closeToast,
+  resetToastStore,
+  showToast,
+} from '../surfaces';
 
 import { createMemoryOutpostPushBridge } from '../../modules/outpost-push/src';
 import {
@@ -2148,6 +2156,47 @@ describe('Live RootProviders wiring & AuthGate (#1047)', () => {
     } finally {
       queryClient.clear();
       await rm(tempDir, { recursive: true, force: true, maxRetries: 3 });
+    }
+  });
+
+  it('mounts global ToastHost once in RootProviders and clears descendant bottom chrome heights', async () => {
+    function MockScreenChrome() {
+      useRegisterBottomChromeInset('tab-bar', 84, { consumesBottomSafeArea: true });
+      useRegisterBottomChromeInset('bulk-action-bar', 56);
+      return <View testID="mock-screen-chrome" />;
+    }
+
+    try {
+      const view = await render(
+        <SafeAreaProvider initialMetrics={initialMetrics}>
+          <RootProviders>
+            <MockScreenChrome />
+          </RootProviders>
+        </SafeAreaProvider>,
+      );
+
+      // No toast host rendered while idle.
+      expect(screen.queryByTestId('toast-host')).toBeNull();
+
+      await act(async () => {
+        showToast({ message: 'Moved "Agenda" to Trash', duration: 0 });
+      });
+
+      expect(screen.getAllByTestId('toast-host')).toHaveLength(1);
+      expect(screen.getByText('Moved "Agenda" to Trash')).toBeTruthy();
+      const hostStyle = StyleSheet.flatten(screen.getByTestId('toast-host').props.style);
+      expect(hostStyle.bottom).toBe(84 + 56 + TOAST_BOTTOM_GAP);
+
+      await act(async () => {
+        closeToast();
+      });
+      expect(screen.queryByTestId('toast-host')).toBeNull();
+
+      await view.unmount();
+    } finally {
+      await act(async () => {
+        resetToastStore();
+      });
     }
   });
 });

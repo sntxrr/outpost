@@ -1,4 +1,13 @@
-import React, { createContext, useContext, useMemo, useSyncExternalStore } from 'react';
+import React, {
+  createContext,
+  useContext,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useState,
+  useSyncExternalStore,
+} from 'react';
 
 export interface BottomChromeInset {
   /**
@@ -22,6 +31,180 @@ export interface BottomChromeInsetStore {
   readonly subscribe: (listener: () => void) => () => void;
 }
 
+/**
+ * Semantic slot for a docked bottom-chrome bar registered with the enclosing
+ * `BottomChromeInsetProvider`. Multiple registrations in the same slot take
+ * their `Math.max`; distinct slots stack vertically.
+ */
+export type BottomChromeInsetSlot =
+  | 'tab-bar'
+  | 'minimize-bar'
+  | 'bulk-action-bar'
+  | (string & {});
+
+export interface RegisterBottomChromeInsetOptions {
+  /**
+   * True when the registered chrome bar already includes `insets.bottom` in its
+   * reported height (for example `BottomTabBar` on an upright phone), so root
+   * overlays like `ToastHost` do not add `insets.bottom` a second time.
+   */
+  readonly consumesBottomSafeArea?: boolean;
+}
+
+export interface RegisteredBottomChromeInset {
+  readonly totalHeight: number;
+  readonly tabBarHeight: number;
+  readonly minimizeBarHeight: number;
+  readonly bulkActionBarHeight: number;
+  readonly otherHeight: number;
+  readonly consumesBottomSafeArea: boolean;
+}
+
+interface RegisteredChromeEntry {
+  readonly slot: BottomChromeInsetSlot;
+  readonly height: number;
+  readonly consumesBottomSafeArea: boolean;
+}
+
+interface BottomChromeRegistry {
+  set(id: string, entry: RegisteredChromeEntry | null): void;
+  getSnapshot(): RegisteredBottomChromeInset;
+  subscribe(listener: () => void): () => void;
+}
+
+const EMPTY_REGISTERED_INSET: RegisteredBottomChromeInset = {
+  totalHeight: 0,
+  tabBarHeight: 0,
+  minimizeBarHeight: 0,
+  bulkActionBarHeight: 0,
+  otherHeight: 0,
+  consumesBottomSafeArea: false,
+};
+
+function normalizePositiveHeight(height: number | null | undefined): number {
+  if (typeof height !== 'number' || !Number.isFinite(height) || height <= 0) {
+    return 0;
+  }
+  return height;
+}
+
+function snapshotsEqual(
+  a: RegisteredBottomChromeInset,
+  b: RegisteredBottomChromeInset,
+): boolean {
+  return (
+    a.totalHeight === b.totalHeight &&
+    a.tabBarHeight === b.tabBarHeight &&
+    a.minimizeBarHeight === b.minimizeBarHeight &&
+    a.bulkActionBarHeight === b.bulkActionBarHeight &&
+    a.otherHeight === b.otherHeight &&
+    a.consumesBottomSafeArea === b.consumesBottomSafeArea
+  );
+}
+
+function computeRegisteredSnapshot(
+  entries: ReadonlyMap<string, RegisteredChromeEntry>,
+): RegisteredBottomChromeInset {
+  if (entries.size === 0) {
+    return EMPTY_REGISTERED_INSET;
+  }
+
+  const maxBySlot = new Map<string, number>();
+  let consumesBottomSafeArea = false;
+
+  for (const entry of entries.values()) {
+    if (entry.height <= 0) {
+      continue;
+    }
+    const prev = maxBySlot.get(entry.slot) ?? 0;
+    if (entry.height > prev) {
+      maxBySlot.set(entry.slot, entry.height);
+    }
+    if (entry.consumesBottomSafeArea) {
+      consumesBottomSafeArea = true;
+    }
+  }
+
+  let tabBarHeight = 0;
+  let minimizeBarHeight = 0;
+  let bulkActionBarHeight = 0;
+  let otherHeight = 0;
+
+  for (const [slot, height] of maxBySlot) {
+    if (slot === 'tab-bar') {
+      tabBarHeight = height;
+    } else if (slot === 'minimize-bar') {
+      minimizeBarHeight = height;
+    } else if (slot === 'bulk-action-bar') {
+      bulkActionBarHeight = height;
+    } else {
+      otherHeight += height;
+    }
+  }
+
+  const totalHeight = tabBarHeight + minimizeBarHeight + bulkActionBarHeight + otherHeight;
+  if (totalHeight === 0 && !consumesBottomSafeArea) {
+    return EMPTY_REGISTERED_INSET;
+  }
+
+  return {
+    totalHeight,
+    tabBarHeight,
+    minimizeBarHeight,
+    bulkActionBarHeight,
+    otherHeight,
+    consumesBottomSafeArea,
+  };
+}
+
+function createBottomChromeRegistry(): BottomChromeRegistry {
+  const entries = new Map<string, RegisteredChromeEntry>();
+  const listeners = new Set<() => void>();
+  let snapshot: RegisteredBottomChromeInset = EMPTY_REGISTERED_INSET;
+
+  return {
+    set(id, entry) {
+      if (entry === null || entry.height <= 0) {
+        if (!entries.has(id)) {
+          return;
+        }
+        entries.delete(id);
+      } else {
+        const prev = entries.get(id);
+        if (
+          prev &&
+          prev.slot === entry.slot &&
+          prev.height === entry.height &&
+          prev.consumesBottomSafeArea === entry.consumesBottomSafeArea
+        ) {
+          return;
+        }
+        entries.set(id, entry);
+      }
+
+      const next = computeRegisteredSnapshot(entries);
+      if (snapshotsEqual(snapshot, next)) {
+        return;
+      }
+      snapshot = next;
+      for (const listener of [...listeners]) {
+        if (listeners.has(listener)) {
+          listener();
+        }
+      }
+    },
+    getSnapshot() {
+      return snapshot;
+    },
+    subscribe(listener) {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+  };
+}
+
 interface BottomChromeInsetContextValue {
   readonly baseHeight: number;
   readonly addedOffset: number;
@@ -32,6 +215,7 @@ interface BottomChromeInsetContextValue {
 
 const NOOP_SUBSCRIBE = () => () => {};
 const NULL_SNAPSHOT = () => null;
+const EMPTY_REGISTERED_SNAPSHOT = () => EMPTY_REGISTERED_INSET;
 
 const DEFAULT_CONTEXT: BottomChromeInsetContextValue = {
   baseHeight: 0,
@@ -40,10 +224,91 @@ const DEFAULT_CONTEXT: BottomChromeInsetContextValue = {
 };
 
 const BottomChromeInsetContext = createContext<BottomChromeInsetContextValue>(DEFAULT_CONTEXT);
+const BottomChromeRegistryContext = createContext<BottomChromeRegistry | null>(null);
+
+interface BottomChromeRegistrySyncProps {
+  readonly registry: BottomChromeRegistry;
+  readonly baseHeight: number;
+  readonly consumesBottomSafeArea: boolean;
+  readonly measuredHeightStore?: BottomChromeInsetStore;
+  readonly extraHeightStore?: BottomChromeInsetStore;
+  readonly registerSlot?: BottomChromeInsetSlot;
+}
+
+/**
+ * Mirrors a nested shell `BottomChromeInsetProvider`'s live store measurements up
+ * into the root registry without triggering intermediate shell or tab re-renders.
+ */
+function BottomChromeRegistrySync({
+  registry,
+  baseHeight,
+  consumesBottomSafeArea,
+  measuredHeightStore,
+  extraHeightStore,
+  registerSlot,
+}: BottomChromeRegistrySyncProps) {
+  const primaryId = useId();
+  const extraId = useId();
+
+  useEffect(() => {
+    const sync = () => {
+      const measured = measuredHeightStore?.getHeight() ?? null;
+      const primary = normalizePositiveHeight(measured !== null ? measured : baseHeight);
+      const extra = normalizePositiveHeight(extraHeightStore?.getHeight() ?? 0);
+
+      if (registerSlot) {
+        const combined = primary + extra;
+        registry.set(
+          primaryId,
+          combined > 0
+            ? { slot: registerSlot, height: combined, consumesBottomSafeArea }
+            : null,
+        );
+        registry.set(extraId, null);
+        return;
+      }
+
+      registry.set(
+        primaryId,
+        primary > 0
+          ? { slot: 'tab-bar', height: primary, consumesBottomSafeArea }
+          : null,
+      );
+      registry.set(
+        extraId,
+        extra > 0
+          ? { slot: 'minimize-bar', height: extra, consumesBottomSafeArea: false }
+          : null,
+      );
+    };
+
+    sync();
+    const unsubMeasured = measuredHeightStore?.subscribe(sync);
+    const unsubExtra = extraHeightStore?.subscribe(sync);
+
+    return () => {
+      unsubMeasured?.();
+      unsubExtra?.();
+      registry.set(primaryId, null);
+      registry.set(extraId, null);
+    };
+  }, [
+    registry,
+    primaryId,
+    extraId,
+    baseHeight,
+    consumesBottomSafeArea,
+    measuredHeightStore,
+    extraHeightStore,
+    registerSlot,
+  ]);
+
+  return null;
+}
 
 export interface BottomChromeInsetProviderProps {
-  readonly height: number;
-  readonly consumesBottomSafeArea: boolean;
+  readonly height?: number;
+  readonly consumesBottomSafeArea?: boolean;
   /**
    * Optional store reporting the exact measured height of the primary bottom
    * chrome (for example `BottomTabBar`). When it returns a non-null number,
@@ -57,20 +322,38 @@ export interface BottomChromeInsetProviderProps {
    * base or measured height.
    */
   readonly extraHeightStore?: BottomChromeInsetStore;
+  /**
+   * Optional explicit slot name under which this provider mirrors its height
+   * into the enclosing root registry (used by `ToastHost` to clear bottom chrome
+   * rendered inside descendants).
+   */
+  readonly registerSlot?: BottomChromeInsetSlot;
   readonly children: React.ReactNode;
 }
 
 /**
  * Publishes how far above the window bottom a screen's content sits, and
  * whether an ancestor has already consumed the bottom safe area.
+ *
+ * The outermost `BottomChromeInsetProvider` (mounted in `RootProviders`) also
+ * creates a per-tree bottom-chrome registry so descendants (`BottomTabBar`,
+ * `BulkActionBar`, and shell `BottomChromeInsetProvider`s) can publish their
+ * active heights up to root-mounted overlays like `ToastHost`.
  */
 export function BottomChromeInsetProvider({
-  height,
-  consumesBottomSafeArea,
+  height = 0,
+  consumesBottomSafeArea = false,
   measuredHeightStore,
   extraHeightStore,
+  registerSlot,
   children,
 }: BottomChromeInsetProviderProps) {
+  const parentRegistry = useContext(BottomChromeRegistryContext);
+  const [ownedRegistry] = useState<BottomChromeRegistry | null>(() =>
+    parentRegistry === null ? createBottomChromeRegistry() : null,
+  );
+  const activeRegistry = parentRegistry ?? ownedRegistry!;
+
   const value = useMemo<BottomChromeInsetContextValue>(
     () => ({
       baseHeight: height,
@@ -82,11 +365,37 @@ export function BottomChromeInsetProvider({
     [height, consumesBottomSafeArea, measuredHeightStore, extraHeightStore],
   );
 
-  return (
+  const shouldMirrorToParent =
+    parentRegistry !== null &&
+    (registerSlot !== undefined ||
+      measuredHeightStore !== undefined ||
+      extraHeightStore !== undefined);
+
+  const body = (
     <BottomChromeInsetContext.Provider value={value}>
+      {shouldMirrorToParent ? (
+        <BottomChromeRegistrySync
+          registry={parentRegistry}
+          baseHeight={height}
+          consumesBottomSafeArea={consumesBottomSafeArea}
+          measuredHeightStore={measuredHeightStore}
+          extraHeightStore={extraHeightStore}
+          registerSlot={registerSlot}
+        />
+      ) : null}
       {children}
     </BottomChromeInsetContext.Provider>
   );
+
+  if (parentRegistry === null) {
+    return (
+      <BottomChromeRegistryContext.Provider value={activeRegistry}>
+        {body}
+      </BottomChromeRegistryContext.Provider>
+    );
+  }
+
+  return body;
 }
 
 export interface BottomChromeInsetOffsetProps {
@@ -155,4 +464,81 @@ export function useBottomChromeInset(): BottomChromeInset {
     height: Math.max(0, primary + extra + ctx.addedOffset),
     consumesBottomSafeArea: ctx.consumesBottomSafeArea,
   };
+}
+
+/**
+ * Registers an active docked bottom-chrome element (such as `BottomTabBar` or
+ * `BulkActionBar`) with the enclosing `BottomChromeInsetProvider` registry so
+ * root overlays (`ToastHost`) clear it automatically without re-rendering
+ * intermediate screens. Automatically unregisters on unmount or when `height <= 0`.
+ */
+export function useRegisterBottomChromeInset(
+  slot: BottomChromeInsetSlot,
+  height: number | null | undefined,
+  options?: RegisterBottomChromeInsetOptions,
+): void {
+  const registry = useContext(BottomChromeRegistryContext);
+  const registrationId = useId();
+  const normalizedHeight = normalizePositiveHeight(height);
+  const consumesBottomSafeArea = options?.consumesBottomSafeArea === true;
+
+  useLayoutEffect(() => {
+    if (!registry) {
+      return;
+    }
+    registry.set(
+      registrationId,
+      normalizedHeight > 0
+        ? { slot, height: normalizedHeight, consumesBottomSafeArea }
+        : null,
+    );
+    return () => {
+      registry.set(registrationId, null);
+    };
+  }, [registry, registrationId, slot, normalizedHeight, consumesBottomSafeArea]);
+}
+
+/**
+ * Subscribes to active bottom-chrome heights registered by descendants within
+ * the enclosing `BottomChromeInsetProvider`.
+ */
+export function useRegisteredBottomChromeInset(): RegisteredBottomChromeInset {
+  const registry = useContext(BottomChromeRegistryContext);
+
+  return useSyncExternalStore(
+    registry ? registry.subscribe : NOOP_SUBSCRIBE,
+    registry ? registry.getSnapshot : EMPTY_REGISTERED_SNAPSHOT,
+    registry ? registry.getSnapshot : EMPTY_REGISTERED_SNAPSHOT,
+  );
+}
+
+export interface BottomChromeClearanceInput {
+  readonly ancestorInset: BottomChromeInset;
+  readonly registeredInset: RegisteredBottomChromeInset;
+  readonly safeAreaBottom: number;
+  readonly gap?: number;
+}
+
+/**
+ * Resolves the exact bottom clearance (in pt/dp) for a bottom-anchored overlay
+ * (`ToastHost`), combining ancestor `BottomChromeInsetProvider` heights and
+ * descendant registered bars (`BottomTabBar`, `MinimizeBar`, `BulkActionBar`)
+ * without double-counting either shell chrome or `insets.bottom`.
+ */
+export function resolveBottomChromeClearance({
+  ancestorInset,
+  registeredInset,
+  safeAreaBottom,
+  gap = 12,
+}: BottomChromeClearanceInput): number {
+  const baseChrome = Math.max(
+    normalizePositiveHeight(ancestorInset.height),
+    registeredInset.tabBarHeight + registeredInset.minimizeBarHeight,
+  );
+  const stackedChrome =
+    baseChrome + registeredInset.bulkActionBarHeight + registeredInset.otherHeight;
+  const consumesSafeArea =
+    ancestorInset.consumesBottomSafeArea || registeredInset.consumesBottomSafeArea;
+  const effectiveSafeArea = consumesSafeArea ? 0 : normalizePositiveHeight(safeAreaBottom);
+  return stackedChrome + effectiveSafeArea + normalizePositiveHeight(gap);
 }

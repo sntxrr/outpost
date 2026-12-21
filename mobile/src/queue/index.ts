@@ -272,6 +272,7 @@ export {
   type TaskWaitingOnListOps,
 } from './tasks-replay-rules';
 export type {
+  CancelPendingChangeResult,
   EnqueuePendingActionInput,
   PendingActionReplayRule,
   PendingChangesBackoffConfig,

@@ -212,6 +212,8 @@ describe('DevSyncDiagnosticsScreen', () => {
       retryItem: jest.fn(),
       retryAll: jest.fn(),
       discardItem: jest.fn(),
+      cancelItem: jest.fn(),
+      cancelItems: jest.fn(),
       refreshSnapshot: jest.fn(),
       getSnapshot: () => stableQueueSnapshot,
       subscribe: () => () => undefined,
