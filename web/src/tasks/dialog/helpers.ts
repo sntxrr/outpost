@@ -14,6 +14,13 @@ export const isTypingTarget = (target: EventTarget | null): boolean =>
     ),
   );
 
+export const isOverlayPopupTarget = (target: EventTarget | null): boolean =>
+  target !== null &&
+  typeof target === 'object' &&
+  'closest' in target &&
+  typeof (target as Element).closest === 'function' &&
+  Boolean((target as Element).closest('[role="menu"], .menu-popup, .popover'));
+
 export function orderedBoardTasks(tasks: readonly Task[], columns: readonly TaskColumn[]): Task[] {
   const byCol = new Map<string, Task[]>();
   for (const col of columns) byCol.set(col.id, []);

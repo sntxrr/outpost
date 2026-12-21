@@ -3,7 +3,7 @@ import { ShellShortcuts } from '../../shell/shortcut-actions';
 import { keyboardLayout } from '../../shortcuts/keyboard-layout';
 import { createShortcutMatcher, keyboardStrokes } from '../../shortcuts/registry';
 import type { Task, TaskActionExtensions } from '../api/types';
-import { isTypingTarget } from './helpers';
+import { isOverlayPopupTarget, isTypingTarget } from './helpers';
 import type { TaskDialogAutosave } from './use-task-dialog-autosave';
 
 export function useTaskDialogKeyboard({
@@ -52,7 +52,15 @@ export function useTaskDialogKeyboard({
   // Keyboard stepping (ArrowUp/ArrowDown + customized tasks.next/tasks.previous) and task actions while not typing.
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (paused || menuOpen || hasPendingDetach || event.defaultPrevented || event.isComposing || isTypingTarget(event.target)) return;
+      if (
+        paused ||
+        menuOpen ||
+        hasPendingDetach ||
+        event.defaultPrevented ||
+        event.isComposing ||
+        isTypingTarget(event.target) ||
+        isOverlayPopupTarget(event.target)
+      ) return;
       const openDialogs = document.querySelectorAll('dialog[open]');
       if (openDialogs.length > 0 && dialogEl && openDialogs[openDialogs.length - 1] !== dialogEl) {
         return;

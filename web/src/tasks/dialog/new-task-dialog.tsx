@@ -231,6 +231,7 @@ export function NewTaskDialogBody({
               <DialogMarkdownEditor
                 standalone
                 surface="task"
+                showFormatBar
                 docKey={`draft-${columnID}`}
                 userID={userID}
                 initialContent=""

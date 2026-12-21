@@ -1216,6 +1216,14 @@
     border-block-end: 1px solid var(--border-hairline);
   }
 
+  /* Inline formatting bar rendered inside standalone Markdown editors (e.g. Task descriptions). */
+  .notes-standalone-format-slot {
+    flex: none;
+    padding: 0.25rem 0.375rem;
+    border-block-end: 1px solid var(--border-hairline);
+    scroll-snap-type: x proximity;
+  }
+
   .notes-format-separator {
     flex-shrink: 0;
     inline-size: 1px;
