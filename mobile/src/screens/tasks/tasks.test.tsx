@@ -812,6 +812,18 @@ describe('Tasks Slice 3: TaskListRow (SwipeableRow, TagPillList, waitingSurface,
     });
     await fireEvent.press(screen.getByTestId('task-swipe-delete-tsk_row_1'));
     expect(onDelete).toHaveBeenCalledWith(blockedTask);
+
+    // Full-swipe left past threshold triggers outer-edge Delete directly (haptic full-swipe).
+    onDelete.mockClear();
+    await simulatePan('task-row-pan-tsk_row_1', {
+      beginX: 300,
+      updates: [{ translationX: -280, velocityX: -500 }],
+      end: { translationX: -280, velocityX: -500 },
+    });
+    expect(onDelete).toHaveBeenCalledWith(blockedTask);
+
+    // Checkbox is wrapped in TaskCheckMotion for rewarding check-off animation.
+    expect(screen.getByTestId('task-check-motion-tsk_row_1')).toBeTruthy();
   });
 });
 

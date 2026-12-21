@@ -17,6 +17,7 @@ import { useResponsiveLayout } from '@/layout';
 import {
   shadowTokenToStyle,
   SwipeableRow,
+  TaskCheckMotion,
   type SwipeableExternalGesture,
   type SwipeableRowAction,
   type SwipeSide,
@@ -331,6 +332,7 @@ export const TaskListRow = memo(function TaskListRow({
         tone: 'danger',
         disabled,
         testID: `task-swipe-delete-${task.id}`,
+        commitTestID: `task-swipe-delete-commit-${task.id}`,
         accessibilityLabel: `Delete ${task.title}`,
         icon: (fg) => <Trash2 size={18} color={fg} strokeWidth={2.1} />,
         onPress: () => onDelete(task),
@@ -434,7 +436,13 @@ export const TaskListRow = memo(function TaskListRow({
           disabled={disabled}
           onPress={(event) => {
             event.stopPropagation();
-            void Haptics.selectionAsync().catch(() => undefined);
+            if (isDone) {
+              void Haptics.selectionAsync().catch(() => undefined);
+            } else {
+              void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(
+                () => undefined,
+              );
+            }
             onToggleComplete(task);
           }}
           hitSlop={12}
@@ -443,16 +451,29 @@ export const TaskListRow = memo(function TaskListRow({
             isDone ? `Mark ${task.title} incomplete` : `Complete ${task.title}`
           }
           accessibilityState={{ checked: isDone, disabled }}
-          style={[
-            styles.checkbox,
-            {
-              borderRadius: effectiveSurface === 'flat' ? radii.xs : radii.pill,
-              borderColor: isDone ? colors.accent : colors.borderStrong,
-              backgroundColor: isDone ? colors.accent : 'transparent',
-            },
-          ]}
+          style={styles.checkboxHitTarget}
         >
-          {isDone ? <Check size={12} color={colors.accentFg} strokeWidth={2.6} /> : null}
+          <TaskCheckMotion
+            testID={`task-check-motion-${task.id}`}
+            checked={isDone}
+            ringColor={colors.accent}
+            ringSize={26}
+            haptics={false}
+            enabled={!multiSelectActive}
+          >
+            <View
+              style={[
+                styles.checkbox,
+                {
+                  borderRadius: effectiveSurface === 'flat' ? radii.xs : radii.pill,
+                  borderColor: isDone ? colors.accent : colors.borderStrong,
+                  backgroundColor: isDone ? colors.accent : 'transparent',
+                },
+              ]}
+            >
+              {isDone ? <Check size={12} color={colors.accentFg} strokeWidth={2.6} /> : null}
+            </View>
+          </TaskCheckMotion>
         </Pressable>
 
         <View style={styles.content}>
@@ -631,7 +652,8 @@ export const TaskListRow = memo(function TaskListRow({
       rightActions={rightActions}
       leftActions={leftActions}
       enableFullSwipeRight={true}
-      enableFullSwipeLeft={false}
+      enableFullSwipeLeft={true}
+      fullSwipeLeftTarget="outer-edge"
       enabled={swipeEnabled && !multiSelectActive && !isVisuallyLifted && !disabled}
       dragLifted={isVisuallyLifted}
       openSide={openSwipeSide}
@@ -670,8 +692,8 @@ const styles = StyleSheet.create({
     position: 'absolute',
     left: 12,
     right: 12,
-    height: 2,
-    borderRadius: 1,
+    height: 3,
+    borderRadius: 1.5,
     zIndex: 10,
   },
   dropLineTop: {
@@ -693,10 +715,13 @@ const styles = StyleSheet.create({
     alignItems: 'flex-start',
     gap: 10,
   },
+  checkboxHitTarget: {
+    marginTop: 2,
+    flexShrink: 0,
+  },
   checkbox: {
     width: 20,
     height: 20,
-    marginTop: 2,
     borderWidth: 1.75,
     alignItems: 'center',
     justifyContent: 'center',

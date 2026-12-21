@@ -1905,6 +1905,10 @@ export function RootProviders({
       unregisterTaskRules = registerTaskReplayRules(queueRegistry, {
         stagingStore: wave2StagingStore,
         durableStore: storage.durable,
+        getCapabilities: () => {
+          const authState = liveAuthStore.getState();
+          return authState.status === 'signed_in' ? authState.capabilities : [];
+        },
       });
       notesStagingStore = createDurableNotesStagingStore({
         durableStore: storage.durable,

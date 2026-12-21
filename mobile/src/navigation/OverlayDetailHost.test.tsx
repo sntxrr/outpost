@@ -26,6 +26,7 @@ import {
   subscribeOverlayOpenInApp,
   updateOverlayDetailStatus,
   useOpenInAppTarget,
+  type OverlayTaskResource,
   type WorkspaceLinkTarget,
 } from './link-router';
 import {
@@ -441,7 +442,7 @@ describe('OverlayDetailHost & UnbuiltAppLinkChip', () => {
 
     const loadTaskSpy = jest.fn(async () => ({
       default: function FakeTaskPane(props: {
-        readonly task?: components['schemas']['TaskResource'] | null;
+        readonly task?: OverlayTaskResource | null;
         readonly onPressTag?: (tag: string) => void;
       }) {
         return (
@@ -1293,8 +1294,8 @@ describe('OverlayDetailHost & UnbuiltAppLinkChip', () => {
           onTaskDeleted,
           onClose,
         }: {
-          readonly task?: components['schemas']['TaskResource'] | null;
-          readonly onTaskDeleted?: (t: components['schemas']['TaskResource']) => void;
+          readonly task?: OverlayTaskResource | null;
+          readonly onTaskDeleted?: (t: OverlayTaskResource) => void;
           readonly onClose?: () => void;
         }) {
           React.useEffect(() => {

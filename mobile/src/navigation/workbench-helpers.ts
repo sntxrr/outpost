@@ -16,8 +16,9 @@ import {
 } from '../calendar-primitives/wall-clock';
 import type { TaskLinkInputPayload, TaskLinkKind } from '../queue';
 import { matchSingleTokenContact } from '../screens/tasks/cross-app-helpers';
+import type { TaskResource } from '../screens/tasks/types';
 
-export type WorkbenchTaskResource = components['schemas']['TaskResource'];
+export type WorkbenchTaskResource = TaskResource;
 export type WorkbenchStageResource = components['schemas']['ColumnResource'];
 
 /** Minimum tablet window width (pt) where Workbench stays open across navigating taps. */
