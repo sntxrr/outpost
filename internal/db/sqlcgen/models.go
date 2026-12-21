@@ -1501,6 +1501,20 @@ type OidcSession struct {
 	IDTokenEnvelope    string `json:"id_token_envelope"`
 }
 
+type PushNotificationRef struct {
+	Reference         string         `json:"reference"`
+	WorkspaceID       string         `json:"workspace_id"`
+	UserID            string         `json:"user_id"`
+	EventType         string         `json:"event_type"`
+	ResourceID        string         `json:"resource_id"`
+	Occurrence        string         `json:"occurrence"`
+	Tag               string         `json:"tag"`
+	CollapseID        string         `json:"collapse_id"`
+	CollapseStartedAt string         `json:"collapse_started_at"`
+	CreatedAt         string         `json:"created_at"`
+	ResolvedAt        sql.NullString `json:"resolved_at"`
+}
+
 type PushSubscription struct {
 	ID          string         `json:"id"`
 	UserID      string         `json:"user_id"`

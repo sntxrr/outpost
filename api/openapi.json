@@ -2933,6 +2933,27 @@
         ],
         "type": "object"
       },
+      "CheckPushNotificationStatusInputBody": {
+        "additionalProperties": false,
+        "properties": {
+          "references": {
+            "description": "1 to 200 random push notification references (prf_...) to evaluate.",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 200,
+            "minItems": 1,
+            "type": [
+              "array",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "references"
+        ],
+        "type": "object"
+      },
       "ColumnResource": {
         "additionalProperties": false,
         "properties": {
@@ -17208,11 +17229,23 @@
           "body": {
             "type": "string"
           },
+          "collapse_id": {
+            "description": "Random per-active-item collapse identifier (op_...) when resolved via push_notification_refs.",
+            "type": "string"
+          },
           "event_type": {
             "description": "Specific notification event type when type uses a broader backwards-compatible category (for example, mail_followup).",
             "type": "string"
           },
           "id": {
+            "type": "string"
+          },
+          "occurrence": {
+            "description": "Recurrence identifier for recurring Calendar reminders.",
+            "type": "string"
+          },
+          "reference": {
+            "description": "Random per-notification push reference (prf_...) when resolved via push_notification_refs.",
             "type": "string"
           },
           "resolved": {
@@ -17225,6 +17258,17 @@
           },
           "target_id": {
             "description": "Conversation/message ID, follow-up thread/message ID, event ID, or task ID opened on click.",
+            "type": "string"
+          },
+          "target_kind": {
+            "description": "Normalized resource kind of target_id for client link routing.",
+            "enum": [
+              "mail_message",
+              "mail_thread",
+              "mail_followup",
+              "calendar_event",
+              "task"
+            ],
             "type": "string"
           },
           "title": {
@@ -17255,6 +17299,41 @@
           "body",
           "url",
           "tag"
+        ],
+        "type": "object"
+      },
+      "PushNotificationStatus": {
+        "additionalProperties": false,
+        "properties": {
+          "resolved": {
+            "description": "True when the underlying item is resolved, dismissed, deleted, pruned, or unknown to the caller's Workspace.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "resolved"
+        ],
+        "type": "object"
+      },
+      "PushNotificationStatusResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "badge": {
+            "description": "Current OS app icon badge count computed per Workspace badge_mode and timezone (unread Inbox mail + open due/overdue Tasks when badge_mode is count; 0 when dot or off).",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "statuses": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/PushNotificationStatus"
+            },
+            "description": "Resolution status keyed by each requested reference.",
+            "type": "object"
+          }
+        },
+        "required": [
+          "statuses"
         ],
         "type": "object"
       },
@@ -72485,18 +72564,88 @@
         ]
       }
     },
+    "/api/v1/push/notifications/status": {
+      "post": {
+        "description": "Evaluates 1 to 200 random push notification references (prf_...) for the authenticated Workspace, returning resolved: true for resolved, dismissed, deleted, unknown, pruned, or cross-Workspace references without leaking cross-Workspace existence, plus the current badge count for the Workspace's badge_mode and timezone.",
+        "operationId": "checkPushNotificationStatus",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CheckPushNotificationStatusInputBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PushNotificationStatusResponse"
+                }
+              }
+            },
+            "description": "OK",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          }
+        },
+        "security": [
+          {
+            "hostSessionCookie": []
+          },
+          {
+            "sessionCookie": []
+          },
+          {
+            "oauthBearer": []
+          }
+        ],
+        "summary": "Check resolution status for push notification references",
+        "tags": [
+          "Push"
+        ]
+      }
+    },
     "/api/v1/push/notifications/{id}": {
       "get": {
-        "description": "Called by the service worker with the browser's signed-in session after receiving a zero-content push ping. Returns sender/subject, event title, or task title for the authenticated Workspace, or 404 for unknown or cross-Workspace IDs.",
+        "description": "Called by the service worker or mobile notification extension with the caller's sign-in after receiving a zero-content push ping. Accepts random prf_... references (and legacy msg_/mfu_/evt_/tsk_ IDs during the 6-month sunset window) scoped strictly to the authenticated Workspace, returning 404 for unknown or cross-Workspace identifiers.",
         "operationId": "getPushNotificationDetail",
         "parameters": [
           {
-            "description": "Opaque Outpost resource ID from the push payload (msg_..., mfu_..., evt_..., or tsk_...).",
+            "description": "Random push notification reference (prf_...) from the push payload, or a legacy Outpost resource ID (msg_..., mfu_..., evt_..., or tsk_...) during the 6-month sunset window.",
             "in": "path",
             "name": "id",
             "required": true,
             "schema": {
-              "description": "Opaque Outpost resource ID from the push payload (msg_..., mfu_..., evt_..., or tsk_...).",
+              "description": "Random push notification reference (prf_...) from the push payload, or a legacy Outpost resource ID (msg_..., mfu_..., evt_..., or tsk_...) during the 6-month sunset window.",
               "type": "string"
             }
           },
@@ -72517,12 +72666,12 @@
             }
           },
           {
-            "description": "Optional recurrence identifier for recurring Calendar reminders.",
+            "description": "Optional recurrence identifier for legacy recurring Calendar reminders.",
             "explode": false,
             "in": "query",
             "name": "occurrence",
             "schema": {
-              "description": "Optional recurrence identifier for recurring Calendar reminders.",
+              "description": "Optional recurrence identifier for legacy recurring Calendar reminders.",
               "maxLength": 64,
               "type": "string"
             }

@@ -46,6 +46,10 @@ const (
 	KindPruneNotificationDismissals = "maintenance.prune_notification_dismissals"
 	// KindPruneMailRuleRuns prunes mail_rule_runs older than 30 days.
 	KindPruneMailRuleRuns = "maintenance.prune_mail_rule_runs"
+	// KindPrunePushNotificationRefs prunes both resolved push_notification_refs
+	// older than 30 days post-resolution and unresolved rows older than 30 days
+	// from creation.
+	KindPrunePushNotificationRefs = "maintenance.prune_push_notification_refs"
 
 	DailyPruningInterval               = 24 * time.Hour
 	JobRetentionDays                   = 30
@@ -60,6 +64,8 @@ const (
 	NotificationDismissalRetention     = NotificationDismissalRetentionDays * 24 * time.Hour
 	MailRuleRunRetentionDays           = 30
 	MailRuleRunRetention               = MailRuleRunRetentionDays * 24 * time.Hour
+	PushNotificationRefRetentionDays   = 30
+	PushNotificationRefRetention       = PushNotificationRefRetentionDays * 24 * time.Hour
 )
 
 // SetTaskDAVSyncHook registers a transactional callback used by maintenance
@@ -239,6 +245,29 @@ func RegisterMaintenanceJobs(
 		return err
 	}
 
+	if err := mgr.Register(KindPrunePushNotificationRefs, PoolMaintenance, func(ctx context.Context, _ RunContext) error {
+		cutoffStr := clk.Now().UTC().Add(-PushNotificationRefRetention).Format(TimestampFormat)
+		prunedResolved, err := store.WriteQueries().PruneResolvedPushNotificationRefs(ctx, sql.NullString{String: cutoffStr, Valid: true})
+		if err != nil {
+			return fmt.Errorf("prune resolved push_notification_refs: %w", err)
+		}
+		prunedUnresolved, err := store.WriteQueries().PruneUnresolvedPushNotificationRefs(ctx, cutoffStr)
+		if err != nil {
+			return fmt.Errorf("prune unresolved push_notification_refs: %w", err)
+		}
+		if pruned := prunedResolved + prunedUnresolved; pruned > 0 {
+			logger.InfoContext(ctx, "pruned expired push_notification_refs",
+				"deleted", pruned,
+				"deleted_resolved", prunedResolved,
+				"deleted_unresolved", prunedUnresolved,
+				"retention_days", PushNotificationRefRetentionDays,
+			)
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+
 	for _, kind := range []string{
 		KindPruneWorkspaceChanges,
 		KindPruneIdempotencyKeys,
@@ -250,6 +279,7 @@ func RegisterMaintenanceJobs(
 		KindPurgeTrashedContacts,
 		KindPruneNotificationDismissals,
 		KindPruneMailRuleRuns,
+		KindPrunePushNotificationRefs,
 	} {
 		if err := mgr.SchedulePeriodic(PeriodicSpec{
 			Kind:        kind,

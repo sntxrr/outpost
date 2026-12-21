@@ -50,7 +50,7 @@ type taskReminderPushKey struct {
 type pendingTaskReminder struct {
 	key         taskReminderPushKey
 	taskVersion int64
-	payload     Payload
+	target      NotificationTarget
 	subIDs      map[string]struct{}
 }
 
@@ -136,11 +136,11 @@ func (s *Service) pollWorkspaceTaskReminders(ctx context.Context, workspaceID st
 			if _, alreadySent := sent[key]; alreadySent {
 				continue
 			}
-			payload := Payload{
-				Type: EventTypeTaskReminder,
-				ID:   item.TaskID,
+			target := NotificationTarget{
+				EventType:  EventTypeTaskReminder,
+				ResourceID: item.TaskID,
 			}
-			if err := payload.Validate(); err != nil {
+			if err := target.Validate(); err != nil {
 				continue
 			}
 			// Only consider subscriptions in this group that existed when the
@@ -160,7 +160,7 @@ func (s *Service) pollWorkspaceTaskReminders(ctx context.Context, workspaceID st
 				entry = &pendingTaskReminder{
 					key:         key,
 					taskVersion: item.TaskVersion,
-					payload:     payload,
+					target:      target,
 					subIDs:      make(map[string]struct{}, len(groupEligible)),
 				}
 				byKey[key] = entry
@@ -221,10 +221,15 @@ func (s *Service) pollWorkspaceTaskReminders(ctx context.Context, workspaceID st
 				continue
 			}
 			sent[item.key] = struct{}{}
+			ref, err := AllocateNotificationRefTx(ctx, q, now, workspaceID, eligible[0].UserID, item.target)
+			if err != nil {
+				return fmt.Errorf("allocate task reminder push ref: %w", err)
+			}
+			payload := ref.Payload()
 			for _, sub := range eligible {
 				raw, err := json.Marshal(deliverJobPayload{
 					SubscriptionID: sub.ID,
-					Payload:        item.payload,
+					Payload:        payload,
 				})
 				if err != nil {
 					return fmt.Errorf("marshal deliver job payload: %w", err)
