@@ -200,6 +200,8 @@ export function useDriveFileShare({
   return { busy, progressState, shareFile, cancel };
 }
 
+let nextShareProgressSessionId = 1;
+
 export interface DriveShareProgressSheetProps {
   readonly state: DriveFileShareProgressState | null;
   readonly onCancel: () => void;
@@ -221,12 +223,15 @@ export function DriveShareProgressSheet({
   const activeItemId = state?.item.id ?? null;
   const [sessionState, setSessionState] = useState<{
     readonly itemId: string | null;
-    readonly generation: number;
-  }>({ itemId: activeItemId, generation: 0 });
+    readonly sessionId: number;
+  }>(() => ({
+    itemId: activeItemId,
+    sessionId: activeItemId !== null ? nextShareProgressSessionId++ : 0,
+  }));
   if (sessionState.itemId !== activeItemId) {
     setSessionState({
       itemId: activeItemId,
-      generation: activeItemId !== null ? sessionState.generation + 1 : sessionState.generation,
+      sessionId: activeItemId !== null ? nextShareProgressSessionId++ : sessionState.sessionId,
     });
   }
 
@@ -269,8 +274,7 @@ export function DriveShareProgressSheet({
             <AnimatedProgressBar
               testID="drive-share-progress-bar"
               progress={fraction}
-              progressKey={`drive-share:${state.item.id}`}
-              resetKey={sessionState.generation}
+              resetKey={sessionState.sessionId}
               height={6}
               trackColor={colors.bgSubtle}
               fillColor={colors.accent}

@@ -176,6 +176,8 @@ export interface DriveTransfersSnapshot {
   readonly waitingWifiCount: number;
   readonly totalBytes: number;
   readonly transferredBytes: number;
+  /** Monotonic batch generation counter; increments only when a new active transfer batch begins. */
+  readonly batchId?: number;
 }
 
 /**
@@ -969,11 +971,77 @@ export function createDriveTransferManager(
     string,
     { readonly attemptCount: number; readonly bytes: number }
   >();
+  // Tracks all transfer IDs belonging to the current continuous active batch so
+  // multi-file folder downloads keep completed sibling files in aggregate progress
+  // until the entire active queue drains to zero.
+  const activeBatchJobIds = new Set<string>();
+  let batchId = 0;
 
   // Delta-sync coalescing queue so bursts of changes run one serialized pass.
   let pendingDeltaChanges: SyncChangeItem[] = [];
   let pendingDeltaShowHidden = false;
   let deltaReconcileInFlight: Promise<void> | null = null;
+
+  function buildBatchSnapshot(
+    uploads: readonly UploadJob[],
+    downloads: readonly DownloadJob[],
+  ): DriveTransfersSnapshot {
+    const base = buildSnapshot(uploads, downloads);
+    if (base.activeCount === 0) {
+      activeBatchJobIds.clear();
+      return { ...base, batchId };
+    }
+    if (activeBatchJobIds.size === 0) {
+      batchId += 1;
+    }
+    const activeUploadSet = new Set(ACTIVE_UPLOAD_JOB_STATUSES);
+    const activeDownloadSet = new Set(ACTIVE_DOWNLOAD_JOB_STATUSES);
+
+    for (const job of uploads) {
+      if (activeUploadSet.has(job.status)) {
+        activeBatchJobIds.add(job.id);
+      } else if (job.status === 'cancelled') {
+        activeBatchJobIds.delete(job.id);
+      }
+    }
+    for (const job of downloads) {
+      if (activeDownloadSet.has(job.status)) {
+        activeBatchJobIds.add(job.id);
+      } else if (job.status === 'cancelled') {
+        activeBatchJobIds.delete(job.id);
+      }
+    }
+
+    let totalBytes = 0;
+    let transferredBytes = 0;
+    for (const job of uploads) {
+      if (!activeBatchJobIds.has(job.id)) continue;
+      if (activeUploadSet.has(job.status)) {
+        totalBytes += job.byteSize;
+        transferredBytes += Math.min(job.bytesUploaded, job.byteSize);
+      } else if (job.status === 'completed') {
+        totalBytes += job.byteSize;
+        transferredBytes += job.byteSize;
+      }
+    }
+    for (const job of downloads) {
+      if (!activeBatchJobIds.has(job.id)) continue;
+      if (activeDownloadSet.has(job.status)) {
+        totalBytes += job.byteSize;
+        transferredBytes += Math.min(job.bytesDownloaded, job.byteSize);
+      } else if (job.status === 'completed') {
+        totalBytes += job.byteSize;
+        transferredBytes += job.byteSize;
+      }
+    }
+
+    return {
+      ...base,
+      totalBytes,
+      transferredBytes,
+      batchId,
+    };
+  }
 
   function resolveMonotonicJobBytes(
     jobId: string,
@@ -1044,7 +1112,7 @@ export function createDriveTransferManager(
       }
     }
     const merged = applyMonotonicHighWater(uploads, downloads);
-    snapshot = buildSnapshot(merged.uploads, merged.downloads);
+    snapshot = buildBatchSnapshot(merged.uploads, merged.downloads);
     emit();
     return snapshot;
   }
@@ -1266,12 +1334,12 @@ export function createDriveTransferManager(
 
     // Always reflect monotonic progress in memory immediately so UI advances smoothly.
     if (kind === 'upload') {
-      snapshot = buildSnapshot(
+      snapshot = buildBatchSnapshot(
         snapshot.uploads.map((u) => (u.id === jobId ? { ...u, bytesUploaded: monotonicBytes } : u)),
         snapshot.downloads,
       );
     } else {
-      snapshot = buildSnapshot(
+      snapshot = buildBatchSnapshot(
         snapshot.uploads,
         snapshot.downloads.map((d) =>
           d.id === jobId ? { ...d, bytesDownloaded: monotonicBytes } : d,
@@ -1634,9 +1702,11 @@ export function createDriveTransferManager(
 
     const stagedPath = joinStoragePath(options.tusStagingDir, job.localRelPath);
     try {
+      highWaterBytesByJobId.delete(job.id);
       await options.uploadJobsStore.updateUploadJob(job.id, {
         status: 'uploading',
         attemptCount: job.attemptCount + 1,
+        bytesUploaded: 0,
         lastError: null,
       });
       await refreshSnapshot();
@@ -1780,10 +1850,15 @@ export function createDriveTransferManager(
 
     const stagedPath = joinStoragePath(options.tusStagingDir, job.localRelPath);
     const sourceUri = toFileUri(stagedPath);
+    const freshSession = job.tusUploadUrl === null;
+    if (freshSession) {
+      highWaterBytesByJobId.delete(job.id);
+    }
 
     await options.uploadJobsStore.updateUploadJob(job.id, {
       status: 'uploading',
       attemptCount: job.attemptCount + 1,
+      ...(freshSession ? { bytesUploaded: 0 } : {}),
       lastError: null,
     });
     await refreshSnapshot();
@@ -1818,11 +1893,20 @@ export function createDriveTransferManager(
           onTusSessionUrl: async (uploadUrl, nextIdempotencyKey) => {
             if (uploadUrl === null) {
               highWaterBytesByJobId.delete(job.id);
+              const current = await options.uploadJobsStore.getUploadJob(job.id);
+              const nextAttempt = (current?.attemptCount ?? job.attemptCount) + 1;
+              await options.uploadJobsStore.updateUploadJob(job.id, {
+                tusUploadUrl: null,
+                attemptCount: nextAttempt,
+                bytesUploaded: 0,
+                ...(nextIdempotencyKey ? { idempotencyKey: nextIdempotencyKey } : {}),
+              });
+              await refreshSnapshot();
+              return;
             }
             await options.uploadJobsStore.updateUploadJob(job.id, {
               tusUploadUrl: uploadUrl,
               ...(nextIdempotencyKey ? { idempotencyKey: nextIdempotencyKey } : {}),
-              ...(uploadUrl === null ? { bytesUploaded: 0 } : {}),
             });
           },
           onTerminal: async (outcome) => {
@@ -2553,6 +2637,7 @@ export function createDriveTransferManager(
       downloadMarkByJobId.clear();
       nativeKnownTransferIds.clear();
       highWaterBytesByJobId.clear();
+      activeBatchJobIds.clear();
       await transport.cancelAllTransfers();
       if (hasDistinctFallback) {
         await httpFallbackTransport.cancelAllTransfers();
@@ -2574,6 +2659,7 @@ export function createDriveTransferManager(
       nativeKnownTransferIds.clear();
       lastProgressPersistAt.clear();
       highWaterBytesByJobId.clear();
+      activeBatchJobIds.clear();
       transport.setGlobalEventHandlers?.(null);
       transport.dispose?.();
       if (hasDistinctFallback) {

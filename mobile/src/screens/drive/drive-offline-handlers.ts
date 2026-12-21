@@ -19,11 +19,6 @@ export function driveUploadProgressKey(jobId: string): string {
   return `drive-upload:${jobId}`;
 }
 
-/** Monotonic progress key scoped to an Available Offline mark (file or folder). */
-export function driveOfflineMarkProgressKey(itemId: string): string {
-  return `drive-offline-mark:${itemId}`;
-}
-
 /**
  * Resets cached monotonic high-water progress for an Available Offline item or folder
  * and any associated download jobs, so re-marking or retrying starts cleanly from 0%.
@@ -32,7 +27,6 @@ export function resetDriveOfflineItemProgress(
   manager: DriveTransferManager,
   itemId: string,
 ): void {
-  resetMonotonicProgress(driveOfflineMarkProgressKey(itemId));
   const snapshot = manager.getSnapshot();
   for (const job of snapshot.downloads) {
     if (job.markItemId === itemId || job.itemId === itemId) {

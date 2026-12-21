@@ -386,6 +386,11 @@ export function ImagePagerPreview({
     onClose();
   }, [mountedSV, onClose]);
 
+  const nativePagerGesture = useMemo(
+    () => Gesture.Native().withTestId('drive-image-pager-native'),
+    [],
+  );
+
   const dismissPanGesture = useMemo(() => {
     const settleBack = (velocityY: number) => {
       'worklet';
@@ -405,6 +410,7 @@ export function ImagePagerPreview({
       .maxPointers(1)
       .activeOffsetY(IMAGE_DISMISS_ACTIVE_OFFSET_Y)
       .failOffsetX([-IMAGE_DISMISS_FAIL_OFFSET_X, IMAGE_DISMISS_FAIL_OFFSET_X])
+      .simultaneousWithExternalGesture(nativePagerGesture)
       .onStart(() => {
         'worklet';
         if (isDismissingSV.value || isPinchingSV.value || zoomScaleSV.value > 1.001) {
@@ -484,6 +490,7 @@ export function ImagePagerPreview({
     isDismissingSV,
     isDraggingDismissSV,
     isPinchingSV,
+    nativePagerGesture,
     viewportHeightSV,
     zoomScaleSV,
     zoomed,
@@ -566,24 +573,26 @@ export function ImagePagerPreview({
           style={[styles.fill, stageAnimatedStyle]}
           onLayout={(event) => setBodyHeight(event.nativeEvent.layout.height)}
         >
-          <FlatList
-            removeClippedSubviews={false}
-            ref={listRef}
-            testID="drive-image-pager"
-            data={items}
-            keyExtractor={(entry) => entry.id}
-            renderItem={renderItem}
-            extraData={index}
-            horizontal
-            pagingEnabled
-            scrollEnabled={!zoomed && items.length > 1}
-            showsHorizontalScrollIndicator={false}
-            initialScrollIndex={index}
-            getItemLayout={(_, at) => ({ length: width, offset: width * at, index: at })}
-            initialNumToRender={1}
-            windowSize={3}
-            onMomentumScrollEnd={onMomentumScrollEnd}
-          />
+          <GestureDetector gesture={nativePagerGesture}>
+            <FlatList
+              removeClippedSubviews={false}
+              ref={listRef}
+              testID="drive-image-pager"
+              data={items}
+              keyExtractor={(entry) => entry.id}
+              renderItem={renderItem}
+              extraData={index}
+              horizontal
+              pagingEnabled
+              scrollEnabled={!zoomed && items.length > 1}
+              showsHorizontalScrollIndicator={false}
+              initialScrollIndex={index}
+              getItemLayout={(_, at) => ({ length: width, offset: width * at, index: at })}
+              initialNumToRender={1}
+              windowSize={3}
+              onMomentumScrollEnd={onMomentumScrollEnd}
+            />
+          </GestureDetector>
         </Animated.View>
       </GestureDetector>
     </PreviewFrame>

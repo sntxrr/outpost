@@ -125,6 +125,15 @@ describe('useDriveFileShare + DriveShareProgressSheet', () => {
     );
     expect(deleteSpy).toHaveBeenCalledTimes(1);
     expect(screen.queryByTestId('drive-share-progress-sheet')).toBeNull();
+
+    // Starting a second share of the same file begins cleanly at 0% (no stale 100% collision).
+    await fireEvent.press(screen.getByTestId('trigger-share'));
+    expect(await screen.findByTestId('drive-share-progress-sheet')).toBeTruthy();
+    expect(screen.getByTestId('drive-share-progress-bar').props.accessibilityValue.now).toBe(0);
+    await act(async () => {
+      resolveDownload();
+    });
+    await waitFor(() => expect(screen.queryByTestId('drive-share-progress-sheet')).toBeNull());
   });
 
   it('cancels an in-flight download without opening expo-sharing or showing an error toast', async () => {

@@ -7,7 +7,6 @@ import type { DownloadJob, UploadJob } from '@/storage';
 import {
   clearMonotonicProgressStore,
   getMonotonicProgress,
-  resolveMonotonicProgress,
 } from '@/surfaces';
 import { ThemeProvider } from '@/theme';
 
@@ -22,7 +21,6 @@ import {
   DRIVE_TRANSFERS_INDICATOR_PROGRESS_KEY,
   availableOfflineHandlers,
   driveDownloadProgressKey,
-  driveOfflineMarkProgressKey,
 } from './drive-offline-handlers';
 import type { DriveTransferManager, DriveTransfersSnapshot } from './drive-transfer-manager';
 import { DriveTransfersHost } from './drive-transfers-extension';
@@ -557,7 +555,167 @@ describe('Drive Transfers UI and extensions', () => {
     await view.unmount();
   });
 
-  it('clears stored monotonic progress keys when an offline item or folder is unmarked or freshly re-marked', () => {
+  it('advances DriveTransfersIndicator smoothly from 0% to 100% across a multi-file folder download without snapping back as files complete', async () => {
+    const { manager, setSnapshot } = createFakeTransferManager({
+      downloads: [
+        makeDownload('dl_f1', {
+          markItemId: 'fld_album',
+          status: 'downloading',
+          byteSize: 100,
+          bytesDownloaded: 50,
+          attemptCount: 1,
+        }),
+        makeDownload('dl_f2', {
+          markItemId: 'fld_album',
+          status: 'queued',
+          byteSize: 100,
+          bytesDownloaded: 0,
+          attemptCount: 0,
+        }),
+        makeDownload('dl_f3', {
+          markItemId: 'fld_album',
+          status: 'queued',
+          byteSize: 100,
+          bytesDownloaded: 0,
+          attemptCount: 0,
+        }),
+      ],
+      activeCount: 3,
+      activeUploadCount: 0,
+      activeDownloadCount: 3,
+      totalBytes: 300,
+      transferredBytes: 50,
+    });
+
+    const view = await render(
+      <SafeAreaProvider initialMetrics={SAFE_AREA_METRICS}>
+        <ThemeProvider initialMode="light">
+          <DriveTransfersIndicator manager={manager} onPress={() => undefined} />
+        </ThemeProvider>
+      </SafeAreaProvider>,
+    );
+
+    expect(
+      screen.getByTestId('drive-transfers-indicator-progress').props.accessibilityValue.now,
+    ).toBe(17);
+
+    // File 1 finishes and File 2 starts downloading: progress rises smoothly (17% -> 40%), never snapping back to 10%.
+    await act(async () => {
+      setSnapshot({
+        ...manager.getSnapshot(),
+        downloads: [
+          makeDownload('dl_f1', {
+            markItemId: 'fld_album',
+            status: 'completed',
+            byteSize: 100,
+            bytesDownloaded: 100,
+            attemptCount: 1,
+          }),
+          makeDownload('dl_f2', {
+            markItemId: 'fld_album',
+            status: 'downloading',
+            byteSize: 100,
+            bytesDownloaded: 20,
+            attemptCount: 1,
+          }),
+          makeDownload('dl_f3', {
+            markItemId: 'fld_album',
+            status: 'queued',
+            byteSize: 100,
+            bytesDownloaded: 0,
+            attemptCount: 0,
+          }),
+        ],
+        activeCount: 2,
+        activeDownloadCount: 2,
+        totalBytes: 200,
+        transferredBytes: 20,
+      });
+    });
+    expect(
+      screen.getByTestId('drive-transfers-indicator-progress').props.accessibilityValue.now,
+    ).toBe(40);
+    expect(screen.getByText('2 transfers · 40%')).toBeTruthy();
+
+    // File 2 finishes and File 3 reaches 80%: rises smoothly to 93% (280/300).
+    await act(async () => {
+      setSnapshot({
+        ...manager.getSnapshot(),
+        downloads: [
+          makeDownload('dl_f1', {
+            markItemId: 'fld_album',
+            status: 'completed',
+            byteSize: 100,
+            bytesDownloaded: 100,
+            attemptCount: 1,
+          }),
+          makeDownload('dl_f2', {
+            markItemId: 'fld_album',
+            status: 'completed',
+            byteSize: 100,
+            bytesDownloaded: 100,
+            attemptCount: 1,
+          }),
+          makeDownload('dl_f3', {
+            markItemId: 'fld_album',
+            status: 'downloading',
+            byteSize: 100,
+            bytesDownloaded: 80,
+            attemptCount: 1,
+          }),
+        ],
+        activeCount: 1,
+        activeDownloadCount: 1,
+        totalBytes: 100,
+        transferredBytes: 80,
+      });
+    });
+    expect(
+      screen.getByTestId('drive-transfers-indicator-progress').props.accessibilityValue.now,
+    ).toBe(93);
+
+    // Queue drains completely to 0 active transfers, then a new batch starts cleanly at 10%.
+    await act(async () => {
+      setSnapshot({
+        ...manager.getSnapshot(),
+        downloads: [
+          makeDownload('dl_f1', { markItemId: 'fld_album', status: 'completed', byteSize: 100, bytesDownloaded: 100 }),
+          makeDownload('dl_f2', { markItemId: 'fld_album', status: 'completed', byteSize: 100, bytesDownloaded: 100 }),
+          makeDownload('dl_f3', { markItemId: 'fld_album', status: 'completed', byteSize: 100, bytesDownloaded: 100 }),
+        ],
+        activeCount: 0,
+        activeDownloadCount: 0,
+        totalBytes: 0,
+        transferredBytes: 0,
+      });
+    });
+    expect(screen.queryByTestId('drive-transfers-indicator')).toBeNull();
+
+    await act(async () => {
+      setSnapshot({
+        ...manager.getSnapshot(),
+        downloads: [
+          makeDownload('dl_next', {
+            markItemId: 'fld_other',
+            status: 'downloading',
+            byteSize: 100,
+            bytesDownloaded: 10,
+            attemptCount: 1,
+          }),
+        ],
+        activeCount: 1,
+        activeDownloadCount: 1,
+        totalBytes: 100,
+        transferredBytes: 10,
+      });
+    });
+    expect(
+      screen.getByTestId('drive-transfers-indicator-progress').props.accessibilityValue.now,
+    ).toBe(10);
+    await view.unmount();
+  });
+
+  it('clears stored monotonic progress keys when an offline item or folder is unmarked so re-marking starts cleanly from 0%', async () => {
     const { manager } = createFakeTransferManager({
       downloads: [
         makeDownload('dl_folder_child', {
@@ -566,13 +724,27 @@ describe('Drive Transfers UI and extensions', () => {
           status: 'downloading',
           byteSize: 100,
           bytesDownloaded: 80,
+          attemptCount: 1,
         }),
       ],
+      activeCount: 1,
+      activeUploadCount: 0,
+      activeDownloadCount: 1,
+      totalBytes: 100,
+      transferredBytes: 80,
     });
 
-    resolveMonotonicProgress(driveDownloadProgressKey('dl_folder_child'), 0.8);
-    resolveMonotonicProgress(driveOfflineMarkProgressKey('fld_trip'), 0.8);
-    resolveMonotonicProgress(DRIVE_TRANSFERS_INDICATOR_PROGRESS_KEY, 0.8);
+    // Mount real UI components so AnimatedProgressBar populates the monotonic store for both row and indicator.
+    const view = await render(
+      <SafeAreaProvider initialMetrics={SAFE_AREA_METRICS}>
+        <ThemeProvider initialMode="light">
+          <DriveTransfersIndicator manager={manager} onPress={() => undefined} />
+          <DriveTransfersSheet visible manager={manager} onDismiss={() => undefined} />
+        </ThemeProvider>
+      </SafeAreaProvider>,
+    );
+    expect(getMonotonicProgress(driveDownloadProgressKey('dl_folder_child'))).toBe(0.8);
+    expect(getMonotonicProgress(DRIVE_TRANSFERS_INDICATOR_PROGRESS_KEY)).toBe(0.8);
 
     const handlers = availableOfflineHandlers(manager, {
       getShowHidden: () => false,
@@ -585,22 +757,7 @@ describe('Drive Transfers UI and extensions', () => {
     });
 
     expect(getMonotonicProgress(driveDownloadProgressKey('dl_folder_child'))).toBeUndefined();
-    expect(getMonotonicProgress(driveOfflineMarkProgressKey('fld_trip'))).toBeUndefined();
     expect(getMonotonicProgress(DRIVE_TRANSFERS_INDICATOR_PROGRESS_KEY)).toBeUndefined();
-
-    // Re-marking a previously completed item also clears any stale mark progress.
-    resolveMonotonicProgress(driveOfflineMarkProgressKey('itm_single'), 1);
-    handlers.onAvailableOfflineMarked?.({
-      item: { id: 'itm_single', kind: 'file', name: 'Guide.pdf', path: 'Guide.pdf', size_bytes: 500 },
-      mark: {
-        itemId: 'itm_single',
-        itemKind: 'file',
-        localRelPath: null,
-        etag: null,
-        markedAt: NOW,
-        syncedAt: null,
-      },
-    });
-    expect(getMonotonicProgress(driveOfflineMarkProgressKey('itm_single'))).toBeUndefined();
+    await view.unmount();
   });
 });

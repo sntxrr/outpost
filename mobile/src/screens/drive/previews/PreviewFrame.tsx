@@ -25,7 +25,6 @@ import {
   type ViewStyle,
 } from 'react-native';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
-import { KeyboardProvider } from 'react-native-keyboard-controller';
 import Animated, { type AnimatedStyle } from 'react-native-reanimated';
 import { SafeAreaView, useSafeAreaInsets, type Edge } from 'react-native-safe-area-context';
 
@@ -463,36 +462,35 @@ export function PreviewFrame({
       animationType={transparentBackdrop ? 'fade' : 'slide'}
       presentationStyle={transparentBackdrop ? 'overFullScreen' : 'fullScreen'}
       supportedOrientations={MODAL_SUPPORTED_ORIENTATIONS}
-      statusBarTranslucent={media}
       onRequestClose={onClose}
       onShow={onShown}
     >
-      {/* A Modal is its own native root: gestures and keyboard tracking inside it need their own roots. */}
+      {/* A Modal is its own native root: gestures inside it need their own handler root.
+          Keyboard tracking is inherited from the root KeyboardProvider via ModalAttachedWatcher
+          (nesting a second KeyboardProvider would overwrite the modal dismiss listener on Android). */}
       <GestureHandlerRootView style={styles.root}>
-        <KeyboardProvider statusBarTranslucent={media}>
-          <BottomChromeInsetProvider
-            height={modalBottomChromeHeight}
-            consumesBottomSafeArea={modalConsumesBottomSafeArea}
-            isOverlayLayer
+        <BottomChromeInsetProvider
+          height={modalBottomChromeHeight}
+          consumesBottomSafeArea={modalConsumesBottomSafeArea}
+          isOverlayLayer
+        >
+          {transparentBackdrop ? (
+            <Animated.View
+              testID={`${testID}-backdrop`}
+              pointerEvents="none"
+              style={[StyleSheet.absoluteFill, { backgroundColor: rootBg }, backdropAnimatedStyle]}
+            />
+          ) : null}
+          <SafeAreaView
+            testID={testID}
+            edges={safeAreaEdges}
+            style={[styles.root, { backgroundColor: transparentBackdrop ? 'transparent' : rootBg }]}
           >
-            {transparentBackdrop ? (
-              <Animated.View
-                testID={`${testID}-backdrop`}
-                pointerEvents="none"
-                style={[StyleSheet.absoluteFill, { backgroundColor: rootBg }, backdropAnimatedStyle]}
-              />
-            ) : null}
-            <SafeAreaView
-              testID={testID}
-              edges={safeAreaEdges}
-              style={[styles.root, { backgroundColor: transparentBackdrop ? 'transparent' : rootBg }]}
-            >
-              {frameContent}
-            </SafeAreaView>
-            {sheets}
-            <ToastHost modalOverlay />
-          </BottomChromeInsetProvider>
-        </KeyboardProvider>
+            {frameContent}
+          </SafeAreaView>
+          {sheets}
+          <ToastHost modalOverlay />
+        </BottomChromeInsetProvider>
       </GestureHandlerRootView>
     </Modal>
   );

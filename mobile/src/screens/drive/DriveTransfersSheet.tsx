@@ -53,27 +53,173 @@ function transferFraction(done: number, total: number): number {
 
 const ACTIVE_UPLOAD_SET = new Set(ACTIVE_UPLOAD_JOB_STATUSES);
 const ACTIVE_DOWNLOAD_SET = new Set(ACTIVE_DOWNLOAD_JOB_STATUSES);
+const EMPTY_ID_SET: ReadonlySet<string> = new Set();
+
+interface IndicatorBatchState {
+  readonly generation: number;
+  readonly lastSnapshotBatchId: number | undefined;
+  readonly wasActive: boolean;
+  readonly jobIds: ReadonlySet<string>;
+  readonly maxFraction: number;
+}
 
 /**
- * Stable generation token for the currently active transfer batch. Stays constant
- * while the same transfer attempts run (preventing stale SQLite snapshots from
- * stepping the aggregate bar backward) and changes whenever a retry or new transfer
- * starts so progress resets cleanly.
+ * Computes aggregate batch bytes for `DriveTransfersIndicator`: when the manager
+ * already tracks batch totals (`snap.batchId !== undefined`), trusts those directly;
+ * otherwise (synthetic snapshots in tests), includes completed jobs belonging to the
+ * current active batch so sequential multi-file folder downloads advance smoothly
+ * from 0% -> 100% without snapping back as individual files complete.
  */
-function buildActiveTransfersResetKey(snap: DriveTransfersSnapshot): string {
-  const tokens: string[] = [];
+function computeIndicatorBatchFraction(
+  snap: DriveTransfersSnapshot,
+  batchJobIds: ReadonlySet<string>,
+): { readonly fraction: number; readonly totalBytes: number } {
+  if (snap.batchId !== undefined) {
+    return {
+      fraction: transferFraction(snap.transferredBytes, snap.totalBytes),
+      totalBytes: snap.totalBytes,
+    };
+  }
+  let totalBytes = 0;
+  let transferredBytes = 0;
   for (const job of snap.uploads) {
+    if (!batchJobIds.has(job.id)) continue;
     if (ACTIVE_UPLOAD_SET.has(job.status)) {
-      tokens.push(`u:${job.id}:${job.attemptCount}`);
+      totalBytes += job.byteSize;
+      transferredBytes += Math.min(job.bytesUploaded, job.byteSize);
+    } else if (job.status === 'completed') {
+      totalBytes += job.byteSize;
+      transferredBytes += job.byteSize;
     }
   }
   for (const job of snap.downloads) {
+    if (!batchJobIds.has(job.id)) continue;
     if (ACTIVE_DOWNLOAD_SET.has(job.status)) {
-      tokens.push(`d:${job.id}:${job.attemptCount}`);
+      totalBytes += job.byteSize;
+      transferredBytes += Math.min(job.bytesDownloaded, job.byteSize);
+    } else if (job.status === 'completed') {
+      totalBytes += job.byteSize;
+      transferredBytes += job.byteSize;
     }
   }
-  tokens.sort();
-  return tokens.join('|');
+  if (totalBytes <= 0 && snap.totalBytes > 0) {
+    return {
+      fraction: transferFraction(snap.transferredBytes, snap.totalBytes),
+      totalBytes: snap.totalBytes,
+    };
+  }
+  return {
+    fraction: transferFraction(transferredBytes, totalBytes),
+    totalBytes,
+  };
+}
+
+function advanceIndicatorBatchState(
+  prev: IndicatorBatchState,
+  snap: DriveTransfersSnapshot,
+): { readonly next: IndicatorBatchState; readonly changed: boolean; readonly totalBytes: number } {
+  if (snap.activeCount === 0) {
+    if (!prev.wasActive && prev.jobIds.size === 0 && prev.maxFraction === 0) {
+      return { next: prev, changed: false, totalBytes: snap.totalBytes };
+    }
+    return {
+      next: {
+        generation: prev.generation,
+        lastSnapshotBatchId: snap.batchId,
+        wasActive: false,
+        jobIds: EMPTY_ID_SET,
+        maxFraction: 0,
+      },
+      changed: true,
+      totalBytes: snap.totalBytes,
+    };
+  }
+
+  let overlapsPreviousBatch = false;
+  if (prev.wasActive && prev.jobIds.size > 0) {
+    for (const job of snap.uploads) {
+      if (job.status !== 'cancelled' && prev.jobIds.has(job.id)) {
+        overlapsPreviousBatch = true;
+        break;
+      }
+    }
+    if (!overlapsPreviousBatch) {
+      for (const job of snap.downloads) {
+        if (job.status !== 'cancelled' && prev.jobIds.has(job.id)) {
+          overlapsPreviousBatch = true;
+          break;
+        }
+      }
+    }
+  }
+
+  const batchIdChanged =
+    snap.batchId !== undefined &&
+    prev.lastSnapshotBatchId !== undefined &&
+    snap.batchId !== prev.lastSnapshotBatchId;
+  const startingNewBatch =
+    !prev.wasActive ||
+    batchIdChanged ||
+    (prev.jobIds.size > 0 && !overlapsPreviousBatch);
+
+  let nextJobIds: ReadonlySet<string>;
+  let jobIdsChanged = false;
+  if (startingNewBatch) {
+    const fresh = new Set<string>();
+    for (const job of snap.uploads) {
+      if (ACTIVE_UPLOAD_SET.has(job.status)) fresh.add(job.id);
+    }
+    for (const job of snap.downloads) {
+      if (ACTIVE_DOWNLOAD_SET.has(job.status)) fresh.add(job.id);
+    }
+    nextJobIds = fresh;
+    jobIdsChanged = true;
+  } else {
+    let mutable: Set<string> | null = null;
+    for (const job of snap.uploads) {
+      if (ACTIVE_UPLOAD_SET.has(job.status) && !prev.jobIds.has(job.id)) {
+        mutable ??= new Set(prev.jobIds);
+        mutable.add(job.id);
+      } else if (job.status === 'cancelled' && prev.jobIds.has(job.id)) {
+        mutable ??= new Set(prev.jobIds);
+        mutable.delete(job.id);
+      }
+    }
+    for (const job of snap.downloads) {
+      if (ACTIVE_DOWNLOAD_SET.has(job.status) && !prev.jobIds.has(job.id)) {
+        mutable ??= new Set(prev.jobIds);
+        mutable.add(job.id);
+      } else if (job.status === 'cancelled' && prev.jobIds.has(job.id)) {
+        mutable ??= new Set(prev.jobIds);
+        mutable.delete(job.id);
+      }
+    }
+    nextJobIds = mutable ?? prev.jobIds;
+    jobIdsChanged = mutable !== null;
+  }
+
+  const { fraction, totalBytes } = computeIndicatorBatchFraction(snap, nextJobIds);
+  const nextGeneration = startingNewBatch ? prev.generation + 1 : prev.generation;
+  const nextMaxFraction = startingNewBatch ? fraction : Math.max(prev.maxFraction, fraction);
+  const changed =
+    startingNewBatch ||
+    jobIdsChanged ||
+    nextMaxFraction !== prev.maxFraction ||
+    prev.lastSnapshotBatchId !== snap.batchId;
+
+  return {
+    next: changed
+      ? {
+          generation: nextGeneration,
+          lastSnapshotBatchId: snap.batchId,
+          wasActive: true,
+          jobIds: nextJobIds,
+          maxFraction: nextMaxFraction,
+        }
+      : prev,
+    changed,
+    totalBytes,
+  };
 }
 
 // --- Inline Drive progress indicator ----------------------------------------
@@ -92,25 +238,27 @@ export function DriveTransfersIndicator({ manager, onPress }: DriveTransfersIndi
   const { colors, radii, spacing, typography } = theme;
   const snap = useTransfersSnapshot(manager);
 
-  const rawFraction = transferFraction(snap.transferredBytes, snap.totalBytes);
-  const resetKey = buildActiveTransfersResetKey(snap);
-  const [monotonicState, setMonotonicState] = useState<{
-    readonly resetKey: string;
-    readonly value: number;
-  }>(() => ({ resetKey, value: rawFraction }));
+  const [batchState, setBatchState] = useState<IndicatorBatchState>(() => {
+    const initial: IndicatorBatchState = {
+      generation: 0,
+      lastSnapshotBatchId: undefined,
+      wasActive: false,
+      jobIds: EMPTY_ID_SET,
+      maxFraction: 0,
+    };
+    return advanceIndicatorBatchState(initial, snap).next;
+  });
 
-  const resetChanged = monotonicState.resetKey !== resetKey;
-  const displayFraction = resetChanged
-    ? rawFraction
-    : Math.max(monotonicState.value, rawFraction);
-  if (resetChanged || displayFraction !== monotonicState.value) {
-    setMonotonicState({ resetKey, value: displayFraction });
+  const { next: resolvedBatch, changed, totalBytes } = advanceIndicatorBatchState(batchState, snap);
+  if (changed) {
+    setBatchState(resolvedBatch);
   }
 
   if (snap.activeCount === 0 && snap.attentionCount === 0) {
     return null;
   }
 
+  const displayFraction = resolvedBatch.maxFraction;
   const percent = Math.round(displayFraction * 100);
   const headline =
     snap.attentionCount > 0
@@ -156,12 +304,12 @@ export function DriveTransfersIndicator({ manager, onPress }: DriveTransfersIndi
         </Text>
         <Text style={[typography.caption, { color: accent, fontWeight: '600' }]}>View</Text>
       </View>
-      {snap.totalBytes > 0 && snap.activeCount > 0 ? (
+      {totalBytes > 0 && snap.activeCount > 0 ? (
         <AnimatedProgressBar
           testID="drive-transfers-indicator-progress"
           progress={displayFraction}
           progressKey={DRIVE_TRANSFERS_INDICATOR_PROGRESS_KEY}
-          resetKey={resetKey}
+          resetKey={resolvedBatch.generation}
           height={4}
           trackColor={colors.borderHairline}
           fillColor={accent}

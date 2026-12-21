@@ -378,15 +378,18 @@ describe('Drive native previews', () => {
       await screen.findByTestId('drive-image-page-itm_a-image');
 
       const pan = getMockGesture('drive-image-dismiss-pan');
+      const nativePager = getMockGesture('drive-image-pager-native');
       expect(pan.config.enabled).toBe(true);
       expect(pan.config.maxPointers).toBe(1);
       expect(pan.config.activeOffsetY).toBeGreaterThan(0);
       expect(pan.config.failOffsetX).toEqual([-16, 16]);
+      expect(pan.config.simultaneousWith).toContain(nativePager);
 
       // Modal uses transparent backdrop layer so opacity fade reveals underlying Drive screen.
       const modal = screen.getByTestId('drive-image-preview-modal');
       expect(modal.props.transparent).toBe(true);
       expect(modal.props.presentationStyle).toBe('overFullScreen');
+      expect(modal.props.statusBarTranslucent).toBeUndefined();
       expect(screen.getByTestId('drive-image-preview-backdrop')).toBeTruthy();
 
       const withSpringSpy = Reanimated.withSpring as jest.Mock;
@@ -871,7 +874,7 @@ describe('Drive native previews', () => {
       });
     });
 
-    it('mounts KeyboardProvider inside the full-screen modal, hands bottom safe area to the formatting bar with zero closed gap, and suppresses underlying shell chrome', async () => {
+    it('hands bottom safe area to the formatting bar with zero closed gap, suppresses underlying shell chrome, and avoids nesting a duplicate KeyboardProvider inside the Modal', async () => {
       const keyboardController = jest.requireMock('react-native-keyboard-controller') as {
         useKeyboardState: jest.Mock;
       };
@@ -921,7 +924,7 @@ describe('Drive native previews', () => {
 
         await screen.findByTestId('mock-md-editor');
 
-        // Modal contains KeyboardProvider for reliable KeyboardStickyView tracking inside the native modal window.
+        // Modal must NOT nest a second KeyboardProvider (root KeyboardProvider handles Modals via ModalAttachedWatcher on Android).
         const modal = screen.getByTestId('drive-md-preview-modal');
         const hasDescendantType = (node: unknown, targetType: string): boolean => {
           if (!node || typeof node !== 'object') return false;
@@ -929,7 +932,8 @@ describe('Drive native previews', () => {
           if (el.type === targetType) return true;
           return (el.children ?? []).some((child) => hasDescendantType(child, targetType));
         };
-        expect(hasDescendantType(modal, 'KeyboardProvider')).toBe(true);
+        expect(hasDescendantType(modal, 'KeyboardProvider')).toBe(false);
+        expect(modal.props.statusBarTranslucent).toBeUndefined();
 
         // PreviewFrame SafeAreaView omits the bottom edge so no blank gap renders below the formatting bar.
         const safeArea = screen.getByTestId('drive-md-preview');
