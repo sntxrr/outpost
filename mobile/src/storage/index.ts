@@ -93,6 +93,18 @@ export {
   type UpsertAvailableOfflineMarkInput,
 } from './available-offline-store';
 export {
+  ACTIVE_UPLOAD_JOB_STATUSES,
+  createDurableUploadJobsStore,
+  type CreateDurableUploadJobsStoreOptions,
+  type DurableUploadJobsStore,
+  type EnqueueUploadJobInput,
+  type UpdateUploadJobPatch,
+  type UploadJob,
+  type UploadJobCollisionPolicy,
+  type UploadJobStatus,
+  type UploadJobTier,
+} from './upload-jobs-store';
+export {
   createDurableNotesStagingStore,
   type CreateDurableNotesStagingStoreOptions,
   type DurableNotesStagingStore,

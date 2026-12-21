@@ -370,6 +370,11 @@ export interface RegisterDeviceWipeParticipantsOptions {
   readonly getQueryClient?: () => QueryClient | null | undefined;
   /** Stops live sync and Pending Changes engines before storage files are removed. */
   readonly stopEngines?: () => void | Promise<void>;
+  /**
+   * Cancels active native `outpost-tus` background uploads and downloads on sign-out
+   * or revocation. Defaults to calling `outpost-tus`'s `cancelAllTransfers()`.
+   */
+  readonly cancelNativeTransfers?: () => void | Promise<unknown>;
   /** Unregisters scheduled OS background tasks (e.g. background queued-mail send) on sign-out/wipe. */
   readonly unregisterBackgroundTasks?: () => void | Promise<void>;
   /** Cancels all scheduled & presented local notifications (e.g. ~2h waiting-mail reminders) on sign-out/wipe. */
@@ -386,6 +391,33 @@ export interface RegisterDeviceWipeParticipantsOptions {
   readonly userPhotoCacheStore?: UserPhotoCacheStore | null;
   readonly onResetTheme?: () => void;
   readonly onWipeComplete?: (event: TerminalWipeEvent) => void | Promise<void>;
+}
+
+/**
+ * Lazily invokes `outpost-tus`'s `cancelAllTransfers()` so background uploads and
+ * downloads stop immediately on sign-out/revocation while keeping `wipe.ts` safe
+ * to import in Node.js integration tests where `expo-modules-core` is absent.
+ */
+async function cancelDefaultOutpostTusTransfers(): Promise<void> {
+  let cancelAllTransfers: (() => Promise<unknown>) | undefined;
+  try {
+    if (typeof require === 'function') {
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      const mod = require('../../modules/outpost-tus/src') as {
+        readonly cancelAllTransfers?: () => Promise<unknown>;
+      };
+      cancelAllTransfers = mod.cancelAllTransfers;
+    } else {
+      const mod = await import('../../modules/outpost-tus/src');
+      cancelAllTransfers = mod.cancelAllTransfers;
+    }
+  } catch {
+    // Module cannot load in pure Node.js runtimes without expo-modules-core.
+    return;
+  }
+  if (typeof cancelAllTransfers === 'function') {
+    await cancelAllTransfers();
+  }
 }
 
 /**
@@ -415,6 +447,7 @@ export function registerDeviceWipeParticipants(
     getQueryPersistence,
     getQueryClient,
     stopEngines,
+    cancelNativeTransfers = cancelDefaultOutpostTusTransfers,
     unregisterBackgroundTasks,
     cancelPendingNotifications,
     getTransferStagingDirs,
@@ -432,6 +465,13 @@ export function registerDeviceWipeParticipants(
       if (stopEngines) {
         try {
           await stopEngines();
+        } catch (error) {
+          errors.push(error);
+        }
+      }
+      if (cancelNativeTransfers) {
+        try {
+          await cancelNativeTransfers();
         } catch (error) {
           errors.push(error);
         }

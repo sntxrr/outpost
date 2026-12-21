@@ -67,6 +67,10 @@ export interface StorageFilesystem {
    * with minimal test doubles; implemented by both Node and Expo adapters.
    */
   listFiles?(dirPath: string): Promise<string[]>;
+  /** OS-level file copy without loading bytes into JS memory. */
+  copyFile?(srcPath: string, destPath: string): Promise<void>;
+  /** OS-level file move (or copy+unlink across volumes) without loading bytes into JS memory. */
+  moveFile?(srcPath: string, destPath: string): Promise<void>;
 }
 
 /**
