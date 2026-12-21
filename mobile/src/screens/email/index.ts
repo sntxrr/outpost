@@ -91,6 +91,7 @@ export {
   normalizeConversationSummary,
   normalizeMessageSummary,
   normalizeSenderEmail,
+  normalizeSenderPhotoMap,
   orderMailViews,
   renameCustomMailFolder,
   resolveConfiguredSwipeAction,

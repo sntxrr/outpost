@@ -84,6 +84,7 @@ import {
   fetchMailListPage,
   formatMailActionToastLabel,
   lookupMailSenderPhotosBatch,
+  normalizeSenderPhotoMap,
   MAIL_QUERY_KEYS,
   renameCustomMailFolder,
   resolveFolderRole,
@@ -640,6 +641,11 @@ function EmailScreenInner({
       return lookupMailSenderPhotosBatch(apiClient, visibleItems, signal);
     },
   });
+
+  const safeSenderPhotos = useMemo(
+    () => normalizeSenderPhotoMap(senderPhotosQuery.data),
+    [senderPhotosQuery.data],
+  );
 
   const selectedItem = useMemo(() => {
     if (selectedItemId) {
@@ -1205,7 +1211,7 @@ function EmailScreenInner({
       followUpsDue={followUpsQuery.data?.due ?? []}
       followUpsWaiting={followUpsQuery.data?.waiting ?? []}
       waitingToSendItems={waitingToSendItems}
-      senderPhotos={senderPhotosQuery.data}
+      senderPhotos={safeSenderPhotos}
       instanceUrl={instanceUrl}
       selectedItemId={selectedItem?.id ?? null}
       selectedIds={selectedIds}
@@ -1388,7 +1394,7 @@ function EmailScreenInner({
             threadId={selectedItem.threadId}
             messageId={selectedItem.latestMessageId}
             item={selectedItem}
-            senderPhotos={senderPhotosQuery.data}
+            senderPhotos={safeSenderPhotos}
             folderRole={activeFolderRole}
             accounts={accounts}
             folders={folders}
@@ -1422,7 +1428,7 @@ function EmailScreenInner({
             mode={explicitDetailTarget.mode}
             threadId={explicitDetailTarget.threadId}
             messageId={explicitDetailTarget.messageId}
-            senderPhotos={senderPhotosQuery.data}
+            senderPhotos={safeSenderPhotos}
             folderRole={activeFolderRole}
             accounts={accounts}
             folders={folders}

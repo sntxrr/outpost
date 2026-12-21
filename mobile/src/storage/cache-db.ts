@@ -819,10 +819,45 @@ async function openAndInitializeCacheHandle(
   }
 }
 
+const SERIALIZED_TYPE_KEY = '__outpostSerializedType';
+
+function serializeQuerySnapshotData(data: unknown): string | undefined {
+  return JSON.stringify(data, (_key, value: unknown) => {
+    if (value instanceof Map) {
+      return {
+        [SERIALIZED_TYPE_KEY]: 'Map',
+        entries: Array.from(value.entries()),
+      };
+    }
+    if (value instanceof Set) {
+      return {
+        [SERIALIZED_TYPE_KEY]: 'Set',
+        values: Array.from(value.values()),
+      };
+    }
+    return value;
+  });
+}
+
+function deserializeQuerySnapshotData(rawJson: string): unknown {
+  return JSON.parse(rawJson, (_key, value: unknown) => {
+    if (value && typeof value === 'object' && !Array.isArray(value)) {
+      const tagged = value as Record<string, unknown>;
+      if (tagged[SERIALIZED_TYPE_KEY] === 'Map' && Array.isArray(tagged.entries)) {
+        return new Map(tagged.entries as [unknown, unknown][]);
+      }
+      if (tagged[SERIALIZED_TYPE_KEY] === 'Set' && Array.isArray(tagged.values)) {
+        return new Set(tagged.values);
+      }
+    }
+    return value;
+  });
+}
+
 function decodeSnapshotRow(row: RawQuerySnapshotRow): QuerySnapshotRecord | null {
   try {
     const queryKey = JSON.parse(row.query_key_json) as QueryKey;
-    const data = JSON.parse(row.data_json) as unknown;
+    const data = deserializeQuerySnapshotData(row.data_json);
     return {
       queryHash: row.query_hash,
       queryKey,
@@ -889,7 +924,7 @@ class SqliteCacheStore implements CacheStore {
       await db.transaction(async (tx) => {
         for (const snapshot of snapshots) {
           const queryKeyJson = JSON.stringify(snapshot.queryKey);
-          const dataJson = JSON.stringify(snapshot.data);
+          const dataJson = serializeQuerySnapshotData(snapshot.data);
           if (dataJson === undefined) {
             continue;
           }
