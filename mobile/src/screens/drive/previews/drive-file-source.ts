@@ -2,7 +2,11 @@ import { File, FileMode } from 'expo-file-system';
 
 import { MOBILE_PROTOCOL_HEADER, normalizeInstanceUrl } from '@/core/http';
 import { joinStoragePath, type AutomaticFileCache, type AvailableOfflineFile } from '@/storage';
-import { buildScopedCacheKey, downloadScopedCacheFile } from '@/storage/scoped-cache-file';
+import {
+  buildScopedCacheKey,
+  downloadScopedCacheFile,
+  safeDeleteExpoFile,
+} from '@/storage/scoped-cache-file';
 
 import type { DriveItem } from '../drive-logic';
 
@@ -43,6 +47,28 @@ export class DrivePreviewNeedsConnectionError extends Error {
     super(message);
     this.name = 'DrivePreviewNeedsConnectionError';
   }
+}
+
+export class DriveShareCancelledError extends Error {
+  constructor(message = 'Download cancelled.') {
+    super(message);
+    this.name = 'DriveShareCancelledError';
+  }
+}
+
+export interface DriveFileDownloadProgress {
+  readonly bytesWritten: number;
+  readonly totalBytes: number;
+}
+
+export function isAbortLikeError(error: unknown): boolean {
+  if (error instanceof DriveShareCancelledError) {
+    return true;
+  }
+  if (error && typeof error === 'object' && 'name' in error) {
+    return (error as { name?: unknown }).name === 'AbortError';
+  }
+  return false;
 }
 
 export type DriveFileVariant = 'content' | 'preview' | 'thumbnail';
@@ -122,6 +148,34 @@ export function driveFileCacheLocation(item: Pick<DriveItem, 'id' | 'name'>): { 
 export interface LocalDriveFile {
   readonly uri: string;
   readonly source: 'offline' | 'cache' | 'download';
+  /**
+   * Optional cleanup callback for temporary downloads outside the `2 GiB` LRU cache.
+   * Available Offline and LRU-cached files omit `cleanup` so they are never deleted.
+   */
+  readonly cleanup?: () => void;
+}
+
+/** `true` when the file already has a usable local copy (Available Offline or LRU cache). */
+export async function hasLocalDriveFile(
+  env: Pick<DrivePreviewEnv, 'availableOfflineDir' | 'offlineFiles' | 'fileOps' | 'automaticFileCache'>,
+  item: Pick<DriveItem, 'id' | 'name'>,
+  options: { readonly etag?: string | null } = {},
+): Promise<boolean> {
+  const offlineUri = await resolveAvailableOfflineUri(env, item.id);
+  if (offlineUri) {
+    return true;
+  }
+  if (!env.automaticFileCache) {
+    return false;
+  }
+  const { subDir, filename } = driveFileCacheLocation(item);
+  const cached = await env.automaticFileCache
+    .get(buildScopedCacheKey(subDir, filename), {
+      expectedContentEtag: options.etag ?? null,
+      touch: false,
+    })
+    .catch(() => null);
+  return cached !== null;
 }
 
 /**
@@ -131,8 +185,17 @@ export interface LocalDriveFile {
 export async function ensureLocalDriveFile(
   env: DrivePreviewEnv,
   item: Pick<DriveItem, 'id' | 'name' | 'size_bytes' | 'hidden'>,
-  options: { readonly etag?: string | null; readonly isOffline: boolean; readonly mimeType?: string | null },
+  options: {
+    readonly etag?: string | null;
+    readonly isOffline: boolean;
+    readonly mimeType?: string | null;
+    readonly signal?: AbortSignal;
+    readonly onProgress?: (progress: DriveFileDownloadProgress) => void;
+  },
 ): Promise<LocalDriveFile> {
+  if (options.signal?.aborted) {
+    throw new DriveShareCancelledError();
+  }
   const offlineUri = await resolveAvailableOfflineUri(env, item.id);
   if (offlineUri) {
     return { uri: offlineUri, source: 'offline' };
@@ -148,19 +211,43 @@ export async function ensureLocalDriveFile(
     throw new DrivePreviewNeedsConnectionError();
   }
   const download = env.downloadToCache ?? downloadScopedCacheFile;
-  const result = await download({
-    automaticCache: env.automaticFileCache,
-    automaticCacheDir: env.automaticCacheDir,
-    subDir,
-    filename,
-    url: driveFileUrl(env.instanceUrl, item, 'content'),
-    headers: await driveAuthHeaders(env),
-    expectedContentEtag: options.etag ?? null,
-    streamToDisk: true,
-    fallbackSizeBytes: item.size_bytes,
-    mimeType: options.mimeType ?? null,
-  });
-  return { uri: toFileUri(result.uri), source: result.status === 'downloaded' ? 'download' : 'cache' };
+  let result: Awaited<ReturnType<typeof downloadScopedCacheFile>>;
+  try {
+    result = await download({
+      automaticCache: env.automaticFileCache,
+      automaticCacheDir: env.automaticCacheDir,
+      subDir,
+      filename,
+      url: driveFileUrl(env.instanceUrl, item, 'content'),
+      headers: await driveAuthHeaders(env),
+      expectedContentEtag: options.etag ?? null,
+      streamToDisk: true,
+      fallbackSizeBytes: item.size_bytes,
+      mimeType: options.mimeType ?? null,
+      signal: options.signal,
+      onProgress: options.onProgress,
+    });
+  } catch (error) {
+    if (options.signal?.aborted || isAbortLikeError(error)) {
+      throw new DriveShareCancelledError();
+    }
+    throw error;
+  }
+  if (options.signal?.aborted) {
+    if (result.status === 'downloaded' && !env.automaticFileCache) {
+      safeDeleteExpoFile(result.file);
+    }
+    throw new DriveShareCancelledError();
+  }
+  const cleanup =
+    result.status === 'downloaded' && !env.automaticFileCache
+      ? () => safeDeleteExpoFile(result.file)
+      : undefined;
+  return {
+    uri: toFileUri(result.uri),
+    source: result.status === 'downloaded' ? 'download' : 'cache',
+    ...(cleanup ? { cleanup } : {}),
+  };
 }
 
 export const DEFAULT_PREVIEW_RETRY_MS = 2_000;

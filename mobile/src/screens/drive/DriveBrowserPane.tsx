@@ -41,6 +41,8 @@ export interface DriveBrowserPaneProps {
   readonly detailsOpen: boolean;
   readonly trashDisabled: boolean;
   readonly canSwipeTrash: boolean;
+  /** Per-item reset counter passed to `SwipeableRow.resetKey` on Undo/failure. */
+  readonly rowResetVersions?: Readonly<Record<string, number>>;
   readonly banners?: React.ReactNode;
   /** Replaces the list (Trash). */
   readonly content?: React.ReactNode;
@@ -51,8 +53,8 @@ export interface DriveBrowserPaneProps {
   readonly onOpenItem: (item: DriveItem) => void;
   readonly onLongPressItem: (item: DriveItem) => void;
   readonly onOpenItemMenu: (item: DriveItem) => void;
-  readonly onToggleAvailableOffline: (item: DriveItem) => void;
-  readonly onTrashItem: (item: DriveItem) => void;
+  readonly onToggleAvailableOffline: (item: DriveItem) => void | boolean | Promise<void | boolean>;
+  readonly onTrashItem: (item: DriveItem) => void | boolean | Promise<void | boolean>;
   readonly onSelectCrumb: (folderId: string | null) => void;
   readonly onOpenPathSheet: () => void;
   readonly onOpenFolderMenu: () => void;
@@ -89,6 +91,7 @@ export function DriveBrowserPane(props: DriveBrowserPaneProps) {
     detailsOpen,
     trashDisabled,
     canSwipeTrash,
+    rowResetVersions,
     banners,
     content,
     footer,
@@ -279,7 +282,15 @@ export function DriveBrowserPane(props: DriveBrowserPaneProps) {
           refreshControl={<RefreshControl refreshing={refreshing} onRefresh={onRefresh} />}
           ListEmptyComponent={renderEmpty}
           ListFooterComponent={hasMore && items.length > 0 ? <ActivityIndicator style={{ margin: spacing.md }} color={colors.textMuted} /> : undefined}
-          extraData={{ markedIds, selectedIds, selectionMode, highlightedId, trashDisabled, cellWidth }}
+          extraData={{
+            markedIds,
+            selectedIds,
+            selectionMode,
+            highlightedId,
+            trashDisabled,
+            cellWidth,
+            rowResetVersions,
+          }}
           renderItem={({ item }) => {
             const common = {
               item,
@@ -299,6 +310,8 @@ export function DriveBrowserPane(props: DriveBrowserPaneProps) {
                 onToggleAvailableOffline={onToggleAvailableOffline}
                 onTrash={canSwipeTrash ? onTrashItem : undefined}
                 trashDisabled={trashDisabled}
+                removeOnUnmarkOffline={scope.kind === 'offline'}
+                resetKey={`${item.id}:${rowResetVersions?.[item.id] ?? 0}`}
               />
             );
           }}

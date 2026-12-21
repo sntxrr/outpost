@@ -1,14 +1,40 @@
-import { Info, Share2, X } from 'lucide-react-native';
-import React, { useEffect } from 'react';
+import {
+  ArrowDownToLine,
+  Copy,
+  Ellipsis,
+  FolderInput,
+  Info,
+  Link2,
+  ListPlus,
+  Pencil,
+  Share2,
+  Star,
+  StarOff,
+  Trash2,
+  X,
+} from 'lucide-react-native';
+import React, { useEffect, useMemo, useState } from 'react';
 import { ActivityIndicator, Modal, Pressable, StyleSheet, Text, View } from 'react-native';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { BottomChromeInsetProvider } from '@/layout';
-import { MODAL_SUPPORTED_ORIENTATIONS, shadowTokenToStyle } from '@/surfaces';
+import { useShareLinksAvailable } from '@/shares';
+import {
+  ActionSheet,
+  MODAL_SUPPORTED_ORIENTATIONS,
+  ToastHost,
+  shadowTokenToStyle,
+  type ActionSheetAction,
+} from '@/surfaces';
 import { chromeMetrics, useTheme } from '@/theme';
 
-import type { DriveItem } from '../drive-logic';
+import { DriveShareProgressSheet, type DriveFileShareProgressState } from '../drive-file-share';
+import { NEEDS_CONNECTION, canAddToTasks, type DriveItem } from '../drive-logic';
+import type { DrivePreviewItemActions } from '../preview-host';
+
+const LIVE_SHARE_TARGET = {} as const;
+const NOOP = () => undefined;
 
 export interface PreviewFrameProps {
   readonly item: DriveItem;
@@ -20,6 +46,13 @@ export interface PreviewFrameProps {
   readonly onOpenDetails: (item: DriveItem) => void;
   readonly onShare: () => void;
   readonly shareBusy?: boolean;
+  /** Live on-demand download progress for native `Share file…` (shows cancelable sheet). */
+  readonly shareProgress?: DriveFileShareProgressState | null;
+  readonly onCancelShare?: () => void;
+  readonly isOffline?: boolean;
+  readonly isAvailableOffline?: boolean;
+  /** Full Drive item actions surfaced in toolbar (`Share Link`) and `⋯` `ActionSheet`. */
+  readonly itemActions?: DrivePreviewItemActions;
   /** A short message under the toolbar (share failures, offline notes). */
   readonly notice?: string | null;
   /** Extra toolbar buttons, drawn before Share (e.g. the `.md` Styled/Raw switch). */
@@ -53,8 +86,9 @@ const OVERLAY_BG = 'rgba(0,0,0,0.55)';
 const TOOLBAR_HEIGHT = 52;
 
 /**
- * Full-screen frame every Drive preview shares: Close, the file name, Share / Export and
- * Details. Previews own only their body.
+ * Full-screen frame every Drive preview shares: Close, the file name, Share file…,
+ * Share Link (when enabled), Details, and a full `⋯` `ActionSheet` mirroring Drive's
+ * item actions. Previews own only their body.
  */
 export function PreviewFrame({
   item,
@@ -64,6 +98,11 @@ export function PreviewFrame({
   onOpenDetails,
   onShare,
   shareBusy = false,
+  shareProgress = null,
+  onCancelShare,
+  isOffline = false,
+  isAvailableOffline = false,
+  itemActions,
   notice,
   chromeHidden = false,
   overlayChrome = false,
@@ -77,6 +116,14 @@ export function PreviewFrame({
   const { theme } = useTheme();
   const { colors, radii, shadows, spacing, surfaceMetrics, typography } = theme;
   const media = tone === 'media';
+  const [moreOpen, setMoreOpen] = useState(false);
+  const workspaceShareLinksEnabled = useShareLinksAvailable(LIVE_SHARE_TARGET);
+  const sharingAvailable =
+    itemActions?.sharingAvailable !== undefined
+      ? itemActions.sharingAvailable
+      : workspaceShareLinksEnabled;
+  const offlineDetail = isOffline ? NEEDS_CONNECTION : null;
+
   // Canvas previews follow the Surface style on tablets: inset and hybrid float the body
   // as a card on the chrome, flat runs it edge to edge under a hairline. Phones get margin 0.
   const framed = !media && frameBody && !embedded;
@@ -95,26 +142,147 @@ export function PreviewFrame({
     }
   }, [embedded, onShown]);
 
+  const moreActions = useMemo<ActionSheetAction[]>(() => {
+    if (!itemActions) {
+      return [];
+    }
+    const actions: ActionSheetAction[] = [];
+    if (itemActions.onRename) {
+      const onRename = itemActions.onRename;
+      actions.push({
+        id: 'rename',
+        label: 'Rename',
+        icon: Pencil,
+        disabled: isOffline,
+        detail: offlineDetail,
+        onPress: () => onRename(item),
+      });
+    }
+    if (itemActions.onMove) {
+      const onMove = itemActions.onMove;
+      actions.push({
+        id: 'move',
+        label: 'Move',
+        icon: FolderInput,
+        disabled: isOffline,
+        detail: offlineDetail,
+        onPress: () => onMove(item),
+      });
+    }
+    if (itemActions.onCopy) {
+      const onCopy = itemActions.onCopy;
+      actions.push({
+        id: 'copy',
+        label: 'Copy',
+        icon: Copy,
+        disabled: isOffline,
+        detail: offlineDetail,
+        onPress: () => onCopy(item),
+      });
+    }
+    if (itemActions.onToggleStar) {
+      const onToggleStar = itemActions.onToggleStar;
+      actions.push({
+        id: 'star',
+        label: item.starred ? 'Unstar' : 'Star',
+        icon: item.starred ? StarOff : Star,
+        disabled: isOffline,
+        detail: offlineDetail,
+        onPress: () => void onToggleStar(item),
+      });
+    }
+    if (itemActions.onToggleAvailableOffline) {
+      const onToggleOffline = itemActions.onToggleAvailableOffline;
+      actions.push({
+        id: 'offline',
+        label: isAvailableOffline ? 'Remove from Offline' : 'Make available offline',
+        icon: ArrowDownToLine,
+        onPress: () => void onToggleOffline(item),
+      });
+    }
+    actions.push({
+      id: 'share-file',
+      label: 'Share file…',
+      icon: Share2,
+      disabled: shareBusy,
+      onPress: () => onShare(),
+    });
+    if (sharingAvailable && itemActions.onShareLink) {
+      const onShareLink = itemActions.onShareLink;
+      actions.push({
+        id: 'share-link',
+        label: 'Share Link',
+        icon: Link2,
+        disabled: isOffline,
+        detail: offlineDetail,
+        onPress: () => onShareLink(item),
+      });
+    }
+    if (canAddToTasks(item) && itemActions.onAddToTasks) {
+      const onAddToTasks = itemActions.onAddToTasks;
+      actions.push({
+        id: 'add-to-tasks',
+        label: 'Add to Tasks',
+        icon: ListPlus,
+        onPress: () => onAddToTasks(item),
+      });
+    }
+    if (itemActions.onTrash) {
+      const onTrash = itemActions.onTrash;
+      const trashDisabled = isOffline && !itemActions.canTrashOffline;
+      actions.push({
+        id: 'trash',
+        label: 'Move to Trash',
+        icon: Trash2,
+        tone: 'danger',
+        destructive: true,
+        disabled: trashDisabled,
+        detail: trashDisabled ? offlineDetail : null,
+        onPress: () => void onTrash(item),
+      });
+    }
+    return actions;
+  }, [
+    isAvailableOffline,
+    isOffline,
+    item,
+    itemActions,
+    offlineDetail,
+    onShare,
+    shareBusy,
+    sharingAvailable,
+  ]);
+
   const iconButton = (
     id: string,
     label: string,
     icon: React.ReactNode,
     onPress: () => void,
-    busy = false,
-  ) => (
-    <Pressable
-      testID={`${testID}-${id}`}
-      onPress={onPress}
-      disabled={busy}
-      accessibilityRole="button"
-      accessibilityLabel={label}
-      accessibilityState={{ busy, disabled: busy }}
-      hitSlop={4}
-      style={({ pressed }) => [styles.iconButton, { borderRadius: radii.sm }, pressed && { backgroundColor: pressedBg }]}
-    >
-      {busy ? <ActivityIndicator size="small" color={fg} /> : icon}
-    </Pressable>
-  );
+    options?: { readonly busy?: boolean; readonly disabled?: boolean },
+  ) => {
+    const isBusy = Boolean(options?.busy);
+    const isDisabled = isBusy || Boolean(options?.disabled);
+    return (
+      <Pressable
+        testID={`${testID}-${id}`}
+        onPress={onPress}
+        disabled={isDisabled}
+        accessibilityRole="button"
+        accessibilityLabel={label}
+        accessibilityState={{ busy: isBusy, disabled: isDisabled }}
+        hitSlop={4}
+        style={({ pressed }) => [
+          styles.iconButton,
+          { borderRadius: radii.sm, opacity: isDisabled && !isBusy ? 0.45 : 1 },
+          pressed && !isDisabled && { backgroundColor: pressedBg },
+        ]}
+      >
+        {isBusy ? <ActivityIndicator size="small" color={fg} /> : icon}
+      </Pressable>
+    );
+  };
+
+  const showShareLinkToolbar = sharingAvailable && typeof itemActions?.onShareLink === 'function';
 
   const frameContent = (
     <>
@@ -151,8 +319,20 @@ export function PreviewFrame({
             ) : null}
           </View>
           {toolbarActions}
-          {iconButton('share', 'Share or export', <Share2 size={20} color={fg} />, onShare, shareBusy)}
+          {iconButton('share', 'Share file…', <Share2 size={20} color={fg} />, onShare, { busy: shareBusy })}
+          {showShareLinkToolbar
+            ? iconButton(
+                'share-link',
+                'Share Link',
+                <Link2 size={20} color={fg} />,
+                () => itemActions?.onShareLink?.(item),
+                { disabled: isOffline },
+              )
+            : null}
           {iconButton('details', 'Details', <Info size={20} color={fg} />, () => onOpenDetails(item))}
+          {moreActions.length > 0
+            ? iconButton('more', 'More actions', <Ellipsis size={20} color={fg} />, () => setMoreOpen(true))
+            : null}
         </View>
       )}
       {notice && !chromeHidden ? (
@@ -198,10 +378,31 @@ export function PreviewFrame({
     </>
   );
 
+  const sheets = (
+    <>
+      {moreActions.length > 0 ? (
+        <ActionSheet
+          visible={moreOpen}
+          title={item.name}
+          subtitle={item.path || null}
+          actions={moreActions}
+          onDismiss={() => setMoreOpen(false)}
+          useModal={embedded}
+          testID={`${testID}-more-sheet`}
+        />
+      ) : null}
+      <DriveShareProgressSheet
+        state={shareProgress}
+        onCancel={onCancelShare ?? NOOP}
+      />
+    </>
+  );
+
   if (embedded) {
     return (
       <View testID={testID} style={[styles.root, { backgroundColor: rootBg }]}>
         {frameContent}
+        {sheets}
       </View>
     );
   }
@@ -235,6 +436,8 @@ export function PreviewFrame({
             frameContent
           )}
         </SafeAreaView>
+        {sheets}
+        <ToastHost modalOverlay />
       </GestureHandlerRootView>
     </Modal>
   );

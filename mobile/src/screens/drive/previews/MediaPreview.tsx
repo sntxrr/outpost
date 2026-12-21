@@ -248,6 +248,8 @@ export function MediaPreview({
   request,
   apiClient,
   isOffline,
+  isAvailableOffline,
+  itemActions,
   onClose,
   onOpenDetails,
   embedded = false,
@@ -292,6 +294,11 @@ export function MediaPreview({
       onOpenDetails={onOpenDetails}
       onShare={share.share}
       shareBusy={share.busy}
+      shareProgress={share.progressState}
+      onCancelShare={share.cancel}
+      isOffline={isOffline}
+      isAvailableOffline={isAvailableOffline}
+      itemActions={itemActions}
       notice={share.notice}
       embedded={embedded}
       testID={kind === 'video' ? 'drive-video-preview' : 'drive-audio-preview'}

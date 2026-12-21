@@ -243,6 +243,8 @@ export function ImagePagerPreview({
   request,
   apiClient,
   isOffline,
+  isAvailableOffline,
+  itemActions,
   onClose,
   onOpenDetails,
   onNavigate,
@@ -305,6 +307,11 @@ export function ImagePagerPreview({
       onOpenDetails={onOpenDetails}
       onShare={share.share}
       shareBusy={share.busy}
+      shareProgress={share.progressState}
+      onCancelShare={share.cancel}
+      isOffline={isOffline}
+      isAvailableOffline={isAvailableOffline}
+      itemActions={itemActions}
       notice={share.notice}
       chromeHidden={chromeHidden}
       overlayChrome
