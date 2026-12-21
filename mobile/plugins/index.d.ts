@@ -195,6 +195,11 @@ export function buildIosHelperTargetConfig(
 export function renderIosHelperTargetEntitlementsPlist(helper: IosHelperTargetConfig): string;
 export function renderIosHelperTargetInfoPlist(helper: IosHelperTargetConfig): string;
 export function renderIosHelperStubSwift(helper: IosHelperTargetConfig): string;
+export function addIosHelperTargetToXcodeProject(
+  project: unknown,
+  helper: IosHelperTargetConfig,
+  iosTeamId: string | null,
+): void;
 export function buildIosNotificationServiceTargetConfig(
   identity: ResolvedOutpostIdentity,
   env?: Readonly<Record<string, string | undefined>>,
@@ -220,6 +225,7 @@ export function addIosNotificationServiceTargetToXcodeProject(
     readonly version?: string;
     readonly buildNumber?: string;
     readonly sourceFiles?: readonly string[];
+    readonly helperTargetName?: string;
   },
 ): void;
 export const withOutpostIdentity: ConfigPlugin<OutpostIdentityPluginOptions>;

@@ -24,6 +24,7 @@ import {
   IOS_NOTIFICATION_FILTERING_SWIFT_FLAG,
   IOS_NOTIFICATION_SERVICE_PODFILE_MARKER,
   PALETTE_IDS,
+  addIosHelperTargetToXcodeProject,
   addIosNotificationServiceTargetToXcodeProject,
   applyAndroidBackupExclusionManifest,
   applyAndroidNetworkSecurityManifest,
@@ -460,6 +461,277 @@ describe('iOS identity entitlements and test-only helper target plugin', () => {
     );
     expect(buildConfigs.cfgRelease?.buildSettings.DEVELOPMENT_TEAM).toBe('AB12CD34EF');
     expect(buildFiles.bf1?.settings).toEqual({ ATTRIBUTES: ['RemoveHeadersOnCopy'] });
+  });
+
+  it('adds PBXContainerItemProxy and PBXTargetDependency to the main app target even when fresh pbxproj omits those sections', () => {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const xcode = require('xcode') as {
+      project(filepath: string): {
+        parseSync(): {
+          hash: {
+            project: {
+              rootObject: string;
+              objects: Record<string, Record<string, Record<string, unknown>>>;
+            };
+          };
+          writeSync(): string;
+        };
+      };
+    };
+
+    const findNativeTargetByName = (
+      proj: {
+        hash: {
+          project: {
+            objects: Record<string, Record<string, Record<string, unknown>>>;
+          };
+        };
+      },
+      targetName: string,
+    ): { uuid: string; target: Record<string, unknown> } | null => {
+      const nativeTargets = proj.hash.project.objects.PBXNativeTarget ?? {};
+      for (const [uuid, value] of Object.entries(nativeTargets)) {
+        if (uuid.endsWith('_comment') || typeof value !== 'object' || value === null) continue;
+        const rawName = typeof value.name === 'string' ? value.name.replace(/^"(.*)"$/, '$1') : '';
+        if (rawName === targetName) {
+          return { uuid, target: value };
+        }
+      }
+      return null;
+    };
+
+    const minimalFreshPbxproj = `// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 54;
+	objects = {
+
+/* Begin PBXBuildFile section */
+/* End PBXBuildFile section */
+
+/* Begin PBXFileReference section */
+		13B07F961A680F5B00A75B9A /* OutpostDev.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = OutpostDev.app; sourceTree = BUILT_PRODUCTS_DIR; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		13B07F8C1A680F5B00A75B9A /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		83CBB9F61A601CBA00E9B192 = {
+			isa = PBXGroup;
+			children = (
+				83CBBA001A601CBA00E9B192 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		83CBBA001A601CBA00E9B192 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				13B07F961A680F5B00A75B9A /* OutpostDev.app */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		13B07F861A680F5B00A75B9A /* OutpostDev */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 13B07F931A680F5B00A75B9A /* Build configuration list for PBXNativeTarget "OutpostDev" */;
+			buildPhases = (
+				13B07F8C1A680F5B00A75B9A /* Frameworks */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = OutpostDev;
+			productName = OutpostDev;
+			productReference = 13B07F961A680F5B00A75B9A /* OutpostDev.app */;
+			productType = "com.apple.product-type.application";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		83CBB9F71A601CBA00E9B192 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				LastUpgradeCheck = 1600;
+			};
+			buildConfigurationList = 83CBB9FA1A601CBA00E9B192 /* Build configuration list for PBXProject "OutpostDev" */;
+			compatibilityVersion = "Xcode 12.0";
+			mainGroup = 83CBB9F61A601CBA00E9B192;
+			productRefGroup = 83CBBA001A601CBA00E9B192 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				13B07F861A680F5B00A75B9A /* OutpostDev */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin XCBuildConfiguration section */
+		13B07F941A680F5B00A75B9A /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				PRODUCT_BUNDLE_IDENTIFIER = "com.tumbleweedlabs.outpost.dev";
+			};
+			name = Debug;
+		};
+		83CBBA201A601CBA00E9B192 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+			};
+			name = Debug;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		13B07F931A680F5B00A75B9A /* Build configuration list for PBXNativeTarget "OutpostDev" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				13B07F941A680F5B00A75B9A /* Debug */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		83CBB9FA1A601CBA00E9B192 /* Build configuration list for PBXProject "OutpostDev" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				83CBBA201A601CBA00E9B192 /* Debug */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+/* End XCConfigurationList section */
+	};
+	rootObject = 83CBB9F71A601CBA00E9B192 /* Project object */;
+}
+`;
+
+    const manifest = loadIdentityManifest();
+    const dev = resolveIdentity(manifest, 'development', {});
+    const helper = buildIosHelperTargetConfig(dev)!;
+    const devNse = buildIosNotificationServiceTargetConfig(dev, {})!;
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'outpost-pbxproj-'));
+    try {
+      const pbxprojPath = path.join(tmpDir, 'project.pbxproj');
+      fs.writeFileSync(pbxprojPath, minimalFreshPbxproj, 'utf8');
+
+      const project = xcode.project(pbxprojPath).parseSync();
+      expect(project.hash.project.objects.PBXTargetDependency).toBeUndefined();
+      expect(project.hash.project.objects.PBXContainerItemProxy).toBeUndefined();
+
+      // Add helper first (as withOutpostIdentity does in development builds) to ensure
+      // we never pick the test-only application target as the NSE host target.
+      addIosHelperTargetToXcodeProject(project, helper, 'AB12CD34EF');
+      addIosNotificationServiceTargetToXcodeProject(project, devNse, 'AB12CD34EF', {
+        version: '0.1.0',
+        buildNumber: '1',
+        helperTargetName: helper.targetName,
+      });
+
+      const objs = project.hash.project.objects;
+      const hostTarget = objs.PBXNativeTarget?.['13B07F861A680F5B00A75B9A'];
+      const helperTarget = findNativeTargetByName(project, helper.targetName);
+      const nseTarget = findNativeTargetByName(project, devNse.targetName);
+      expect(hostTarget).toBeDefined();
+      expect(helperTarget).not.toBeNull();
+      expect(nseTarget).not.toBeNull();
+
+      const hostDeps = (hostTarget?.dependencies as { value: string; comment: string }[]) ?? [];
+      expect(hostDeps).toHaveLength(1);
+      expect(hostDeps[0]?.comment).toBe('PBXTargetDependency');
+
+      const depUuid = hostDeps[0]!.value;
+      const depObj = objs.PBXTargetDependency?.[depUuid];
+      expect(depObj).toMatchObject({
+        isa: 'PBXTargetDependency',
+        target: nseTarget!.uuid,
+        targetProxy_comment: 'PBXContainerItemProxy',
+      });
+
+      const proxyUuid = depObj?.targetProxy as string;
+      const proxyObj = objs.PBXContainerItemProxy?.[proxyUuid];
+      expect(proxyObj).toMatchObject({
+        isa: 'PBXContainerItemProxy',
+        containerPortal: '83CBB9F71A601CBA00E9B192',
+        proxyType: 1,
+        remoteGlobalIDString: nseTarget!.uuid,
+        remoteInfo: `"${devNse.targetName}"`,
+      });
+
+      // The test helper target must not receive the NSE dependency.
+      expect(helperTarget?.target.dependencies).toEqual([]);
+
+      // Calling a second time on a real xcode project stays idempotent.
+      addIosNotificationServiceTargetToXcodeProject(project, devNse, 'AB12CD34EF', {
+        version: '0.1.0',
+        buildNumber: '1',
+        helperTargetName: helper.targetName,
+      });
+      expect(hostTarget?.dependencies).toHaveLength(1);
+
+      // Round-trip serialize and re-parse to verify Xcode/CocoaPods pbxproj validity.
+      const serialized = project.writeSync();
+      fs.writeFileSync(pbxprojPath, serialized, 'utf8');
+      const reparsed = xcode.project(pbxprojPath).parseSync();
+      const reparsedHost = reparsed.hash.project.objects.PBXNativeTarget?.['13B07F861A680F5B00A75B9A'];
+      expect(reparsedHost?.dependencies).toHaveLength(1);
+
+      // Verify pre-initialized sections do not produce duplicate dependencies on the host target.
+      const preInitPath = path.join(tmpDir, 'preinit.pbxproj');
+      fs.writeFileSync(preInitPath, minimalFreshPbxproj, 'utf8');
+      const preInitProject = xcode.project(preInitPath).parseSync();
+      preInitProject.hash.project.objects.PBXTargetDependency = {};
+      preInitProject.hash.project.objects.PBXContainerItemProxy = {};
+      addIosNotificationServiceTargetToXcodeProject(preInitProject, devNse, null);
+      const preInitHost =
+        preInitProject.hash.project.objects.PBXNativeTarget?.['13B07F861A680F5B00A75B9A'];
+      const preInitNse = findNativeTargetByName(preInitProject, devNse.targetName);
+      const preInitHostDeps = (preInitHost?.dependencies as { value: string }[]) ?? [];
+      expect(preInitHostDeps).toHaveLength(1);
+      expect(
+        preInitProject.hash.project.objects.PBXTargetDependency?.[preInitHostDeps[0]!.value]?.target,
+      ).toBe(preInitNse!.uuid);
+
+      // Even if the test helper target appears before the main app in project.targets,
+      // ensureHostTargetDependency still wires the main application target.
+      const reversedPath = path.join(tmpDir, 'reversed.pbxproj');
+      fs.writeFileSync(reversedPath, minimalFreshPbxproj, 'utf8');
+      const reversedProject = xcode.project(reversedPath).parseSync();
+      addIosHelperTargetToXcodeProject(reversedProject, helper, null);
+      const rootProject = reversedProject.hash.project.objects.PBXProject?.['83CBB9F71A601CBA00E9B192'];
+      if (rootProject && Array.isArray(rootProject.targets)) {
+        rootProject.targets.reverse();
+      }
+      addIosNotificationServiceTargetToXcodeProject(reversedProject, devNse, null, {
+        helperTargetName: helper.targetName,
+      });
+      const reversedHost =
+        reversedProject.hash.project.objects.PBXNativeTarget?.['13B07F861A680F5B00A75B9A'];
+      const reversedHelper = findNativeTargetByName(reversedProject, helper.targetName);
+      const reversedNse = findNativeTargetByName(reversedProject, devNse.targetName);
+      const reversedHostDeps = (reversedHost?.dependencies as { value: string }[]) ?? [];
+      expect(reversedHostDeps).toHaveLength(1);
+      expect(
+        reversedProject.hash.project.objects.PBXTargetDependency?.[reversedHostDeps[0]!.value]
+          ?.target,
+      ).toBe(reversedNse!.uuid);
+      expect(reversedHelper?.target.dependencies).toEqual([]);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });
 
