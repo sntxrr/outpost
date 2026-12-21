@@ -5,6 +5,7 @@ import React, {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
 } from 'react';
 import {
@@ -26,6 +27,7 @@ import {
 import { Gesture, GestureDetector, GestureHandlerRootView } from 'react-native-gesture-handler';
 import { KeyboardAvoidingView } from 'react-native-keyboard-controller';
 import Animated, {
+  ReduceMotion,
   cancelAnimation,
   useAnimatedStyle,
   useSharedValue,
@@ -44,7 +46,11 @@ import {
   SHEET_FAIL_OFFSET_X,
   SHEET_OFFSCREEN_MARGIN,
   SHEET_OPEN_SPRING_CONFIG,
+  SHEET_RUBBER_BAND_MAX,
   SHEET_SETTLE_SPRING_CONFIG,
+  clampSheetSettleVelocity,
+  computeSheetCloseVelocity,
+  computeSheetDetentVelocity,
   computeSheetDragFrame,
   computeSheetMaxHeight,
   resolveDetentHeights,
@@ -107,6 +113,8 @@ export interface SwipeDismissSheetProps {
   readonly tabletMaxWidth?: number;
   /** Lift the sheet above the software keyboard (default true). */
   readonly avoidKeyboard?: boolean;
+  /** Optional explicit Reduced Motion override; defaults to `ReduceMotion.System`. */
+  readonly reduceMotion?: boolean;
   /**
    * Present inside a native `<Modal>` (default `true`). Pass `false` for in-shell sheets
    * that must allow sibling overlays (such as `OverlayDetailHost`) to render above them.
@@ -172,13 +180,14 @@ export function confirmDiscardChanges(options: ConfirmDiscardChangesOptions = {}
 
 /**
  * Shared gesture-driven sheet (Reanimated + RNGH `Gesture.Pan`):
- * - Bouncy spring open, crisp non-overshooting close.
+ * - Calm critically damped Fluid Interfaces springs for open, detent-snap, settle, and close
+ *   with velocity carry-through and smooth rubber-band drag (honoring system Reduce Motion).
  * - Swipe down anywhere on the sheet to dismiss; inside `SwipeDismissSheetScrollView` /
  *   `SwipeDismissSheetFlatList` the drag starts once the content is scrolled to the top.
  * - Optional detents for hierarchical sheets and `onSwipeUp` past the top detent.
  * - Optional `confirmDismiss` unsaved-changes guard on every user dismissal.
  * - Keyboard-aware: lifts above the keyboard and shrinks its max height so inputs stay visible.
- * - Single phone look on phones; a centered card honoring all three Surface styles on tablets.
+ * - Single phone look on phones; centered Flat Architectural card on tablets.
  */
 export function SwipeDismissSheet({ visible, ...props }: SwipeDismissSheetProps) {
   if (!visible) {
@@ -205,6 +214,7 @@ function SwipeDismissSheetHost({
   maxHeightRatio,
   tabletMaxWidth = 520,
   avoidKeyboard = true,
+  reduceMotion,
   useModal = true,
   backdropAccessibilityLabel = 'Close',
   sheetStyle,
@@ -213,6 +223,9 @@ function SwipeDismissSheetHost({
 }: SwipeDismissSheetHostProps) {
   const { theme } = useTheme();
   const { colors, radii, spacing } = theme;
+  const reduceMotionMode = reduceMotion ? ReduceMotion.Always : ReduceMotion.System;
+  const reduceMotionModeRef = useRef(reduceMotionMode);
+  reduceMotionModeRef.current = reduceMotionMode;
   const layout = useResponsiveLayout();
   const insets = useSafeAreaInsets();
   const rawKeyboardHeight = useKeyboardHeight();
@@ -283,7 +296,10 @@ function SwipeDismissSheetHost({
   // that is gone.
   useEffect(() => {
     writeSV(mountedSV, true);
-    writeSV(translateY, withSpring(0, SHEET_OPEN_SPRING_CONFIG));
+    writeSV(
+      translateY,
+      withSpring(0, { ...SHEET_OPEN_SPRING_CONFIG, reduceMotion: reduceMotionModeRef.current }),
+    );
     return () => {
       writeSV(mountedSV, false);
       cancelAnimation(translateY);
@@ -306,15 +322,32 @@ function SwipeDismissSheetHost({
       return;
     }
     writeSV(settledHeightSV, baseHeight);
-    writeSV(heightSV, withSpring(baseHeight, SHEET_SETTLE_SPRING_CONFIG));
-  }, [baseHeight, detentRequest, heightSV, isDraggingSV, settledHeightSV, sheetHeightSV]);
+    writeSV(
+      heightSV,
+      withSpring(baseHeight, { ...SHEET_SETTLE_SPRING_CONFIG, reduceMotion: reduceMotionMode }),
+    );
+  }, [
+    baseHeight,
+    detentRequest,
+    heightSV,
+    isDraggingSV,
+    reduceMotionMode,
+    settledHeightSV,
+    sheetHeightSV,
+  ]);
 
   const settle = useCallback(() => {
-    writeSV(translateY, withSpring(0, SHEET_SETTLE_SPRING_CONFIG));
+    writeSV(
+      translateY,
+      withSpring(0, { ...SHEET_SETTLE_SPRING_CONFIG, reduceMotion: reduceMotionMode }),
+    );
     if (baseHeight !== null) {
-      writeSV(heightSV, withSpring(baseHeight, SHEET_SETTLE_SPRING_CONFIG));
+      writeSV(
+        heightSV,
+        withSpring(baseHeight, { ...SHEET_SETTLE_SPRING_CONFIG, reduceMotion: reduceMotionMode }),
+      );
     }
-  }, [baseHeight, heightSV, translateY]);
+  }, [baseHeight, heightSV, reduceMotionMode, translateY]);
 
   // Bumped each time a dismissal finishes animating out. If the parent keeps the sheet
   // visible anyway, the effect below springs it back so it never lingers as an invisible
@@ -333,8 +366,11 @@ function SwipeDismissSheetHost({
       return;
     }
     writeSV(dismissingSV, false);
-    writeSV(translateY, withSpring(0, SHEET_OPEN_SPRING_CONFIG));
-  }, [dismissCount, dismissingSV, translateY]);
+    writeSV(
+      translateY,
+      withSpring(0, { ...SHEET_OPEN_SPRING_CONFIG, reduceMotion: reduceMotionMode }),
+    );
+  }, [dismissCount, dismissingSV, reduceMotionMode, translateY]);
 
   const animateOutThenDismiss = useCallback(
     (velocity: number) => {
@@ -342,20 +378,29 @@ function SwipeDismissSheetHost({
         return;
       }
       writeSV(dismissingSV, true);
+      const closeVelocity = computeSheetCloseVelocity(velocity);
       writeSV(
         translateY,
-        withSpring(offscreenFor(sheetHeightSV.value), { ...SHEET_CLOSE_SPRING_CONFIG, velocity }, (finished) => {
-          'worklet';
-          if (finished) {
-            scheduleOnRN(handleDismissFinished);
-          } else {
-            // Something else took over the sheet mid-close: let it be dismissed again.
-            writeSV(dismissingSV, false);
-          }
-        }),
+        withSpring(
+          offscreenFor(sheetHeightSV.value),
+          {
+            ...SHEET_CLOSE_SPRING_CONFIG,
+            velocity: closeVelocity,
+            reduceMotion: reduceMotionMode,
+          },
+          (finished) => {
+            'worklet';
+            if (finished) {
+              scheduleOnRN(handleDismissFinished);
+            } else {
+              // Something else took over the sheet mid-close: let it be dismissed again.
+              writeSV(dismissingSV, false);
+            }
+          },
+        ),
       );
     },
-    [dismissingSV, handleDismissFinished, offscreenFor, sheetHeightSV, translateY],
+    [dismissingSV, handleDismissFinished, offscreenFor, reduceMotionMode, sheetHeightSV, translateY],
   );
 
   const requestDismiss = useCallback(
@@ -426,9 +471,23 @@ function SwipeDismissSheetHost({
 
     const settleWorklet = (velocityY: number) => {
       'worklet';
-      writeSV(translateY, withSpring(0, { ...SHEET_SETTLE_SPRING_CONFIG, velocity: velocityY }));
+      writeSV(
+        translateY,
+        withSpring(0, {
+          ...SHEET_SETTLE_SPRING_CONFIG,
+          velocity: clampSheetSettleVelocity(velocityY),
+          reduceMotion: reduceMotionMode,
+        }),
+      );
       if (baseHeight !== null) {
-        writeSV(heightSV, withSpring(baseHeight, SHEET_SETTLE_SPRING_CONFIG));
+        writeSV(
+          heightSV,
+          withSpring(baseHeight, {
+            ...SHEET_SETTLE_SPRING_CONFIG,
+            velocity: clampSheetSettleVelocity(-velocityY),
+            reduceMotion: reduceMotionMode,
+          }),
+        );
       }
     };
 
@@ -515,11 +574,18 @@ function SwipeDismissSheetHost({
 
         if (release.action === 'collapse' || release.action === 'expand') {
           const target = detentHeights[release.targetIndex];
-          writeSV(translateY, withSpring(0, SHEET_SETTLE_SPRING_CONFIG));
+          writeSV(
+            translateY,
+            withSpring(0, { ...SHEET_SETTLE_SPRING_CONFIG, reduceMotion: reduceMotionMode }),
+          );
           if (target !== undefined) {
             writeSV(
               heightSV,
-              withSpring(target, { ...SHEET_SETTLE_SPRING_CONFIG, velocity: -velocityY }),
+              withSpring(target, {
+                ...SHEET_SETTLE_SPRING_CONFIG,
+                velocity: computeSheetDetentVelocity(release.action, velocityY),
+                reduceMotion: reduceMotionMode,
+              }),
             );
             writeSV(sheetHeightSV, target);
             writeSV(settledHeightSV, target);
@@ -564,6 +630,7 @@ function SwipeDismissSheetHost({
     isDraggingSV,
     nextHeight,
     prevHeight,
+    reduceMotionMode,
     scrollBaselineSV,
     scrollGestures,
     scrollOffsetSV,
@@ -658,7 +725,13 @@ function SwipeDismissSheetHost({
             <Animated.View
               testID={resolvedSheetTestID}
               onLayout={handleSheetLayout}
-              style={[styles.sheet, surfaceStyle, { maxHeight }, sheetStyle, heightStyle]}
+              style={[
+                styles.sheet,
+                surfaceStyle,
+                { maxHeight: hasDetents ? maxHeight + SHEET_RUBBER_BAND_MAX : maxHeight },
+                sheetStyle,
+                heightStyle,
+              ]}
             >
               {showGrabHandle ? (
                 <View style={styles.grabHandleRow}>
