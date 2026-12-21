@@ -40,11 +40,13 @@ func TestCalendarSuggestionDateTimeExtraction(t *testing.T) {
 		body         string
 		zoneName     string
 		zone         *time.Location
+		dateFormat   string
 		anchor       time.Time
 		wantStart    string
 		wantEnd      string
 		wantAllDay   bool
 		wantTimezone string
+		wantLocation string
 		wantInferred bool
 	}{
 		{
@@ -306,6 +308,135 @@ func TestCalendarSuggestionDateTimeExtraction(t *testing.T) {
 			wantAllDay:   true,
 			wantInferred: true,
 		},
+		{
+			name:    "Labeled numeric MM/DD/YYYY date with adjacent Time and Location lines",
+			subject: "Appointment Confirmation",
+			body: "Dear Andrew,\n\n" +
+				"Cowboy's appointment has been scheduled.\n\n" +
+				"Appointment Details:\n" +
+				"Date: 12/22/2026\n" +
+				"Time: 02:45 PM\n" +
+				"Location: Mountainside Animal Hospital, 22035 SE Wax Rd, Suite 3 Maple Valley, WA 98038\n\n" +
+				"If you have any questions, contact us at info@example.com - 4255847749.\n",
+			zoneName:     "America/Los_Angeles",
+			zone:         la,
+			wantStart:    "2026-12-22T14:45:00",
+			wantEnd:      "2026-12-22T15:45:00",
+			wantTimezone: "America/Los_Angeles",
+			wantLocation: "Mountainside Animal Hospital, 22035 SE Wax Rd, Suite 3 Maple Valley, WA 98038",
+			wantInferred: true,
+		},
+		{
+			name:         "Unambiguous DD/MM/YYYY slash date with time",
+			subject:      "Clinic visit",
+			body:         "Your visit is booked for 22/12/2026 at 14:45.",
+			zoneName:     "America/Los_Angeles",
+			zone:         la,
+			wantStart:    "2026-12-22T14:45:00",
+			wantEnd:      "2026-12-22T15:45:00",
+			wantTimezone: "America/Los_Angeles",
+			wantInferred: true,
+		},
+		{
+			name:         "2-digit year slash date MM/DD/YY with sentence period",
+			subject:      "Dentist",
+			body:         "Reminder: cleaning on 12/22/26 at 9:00 AM.",
+			zoneName:     "America/Los_Angeles",
+			zone:         la,
+			wantStart:    "2026-12-22T09:00:00",
+			wantEnd:      "2026-12-22T10:00:00",
+			wantTimezone: "America/Los_Angeles",
+			wantInferred: true,
+		},
+		{
+			name:         "Year-first slash date YYYY/MM/DD with trailing period",
+			subject:      "Release",
+			body:         "Deploy scheduled for 2026/12/22.",
+			zoneName:     "America/Los_Angeles",
+			zone:         la,
+			wantStart:    "2026-12-22",
+			wantEnd:      "2026-12-23",
+			wantAllDay:   true,
+			wantInferred: true,
+		},
+		{
+			name:         "Dot-separated DD.MM.YYYY European date",
+			subject:      "Termin",
+			body:         "Termin am 22.12.2026 um 10:30-11:15.",
+			zoneName:     "Europe/Berlin",
+			zone:         berlin,
+			wantStart:    "2026-12-22T10:30:00",
+			wantEnd:      "2026-12-22T11:15:00",
+			wantTimezone: "Europe/Berlin",
+			wantInferred: true,
+		},
+		{
+			name:         "Dash-separated MM-DD-YYYY date",
+			subject:      "Service",
+			body:         "Date: 12-22-2026\nTime: 8:00 AM",
+			zoneName:     "America/Los_Angeles",
+			zone:         la,
+			wantStart:    "2026-12-22T08:00:00",
+			wantEnd:      "2026-12-22T09:00:00",
+			wantTimezone: "America/Los_Angeles",
+			wantInferred: true,
+		},
+		{
+			name:         "Ambiguous slash date respects explicit dmy Workspace preference",
+			subject:      "Check-in",
+			body:         "Date: 04/05/2026\nTime: 10:00 AM",
+			zoneName:     "America/Los_Angeles",
+			zone:         la,
+			dateFormat:   "dmy",
+			wantStart:    "2026-05-04T10:00:00",
+			wantEnd:      "2026-05-04T11:00:00",
+			wantTimezone: "America/Los_Angeles",
+			wantInferred: true,
+		},
+		{
+			name:         "Ambiguous slash date respects explicit mdy Workspace preference in Europe",
+			subject:      "Check-in",
+			body:         "Date: 04/05/2026\nTime: 10:00",
+			zoneName:     "Europe/Berlin",
+			zone:         berlin,
+			dateFormat:   "mdy",
+			wantStart:    "2026-04-05T10:00:00",
+			wantEnd:      "2026-04-05T11:00:00",
+			wantTimezone: "Europe/Berlin",
+			wantInferred: true,
+		},
+		{
+			name:         "Ambiguous slash date defaults to DMY in Europe/Berlin when auto",
+			subject:      "Check-in",
+			body:         "Date: 04/05/2026",
+			zoneName:     "Europe/Berlin",
+			zone:         berlin,
+			dateFormat:   "auto",
+			wantStart:    "2026-05-04",
+			wantEnd:      "2026-05-05",
+			wantAllDay:   true,
+			wantInferred: true,
+		},
+		{
+			name:         "Ambiguous dot date defaults to DMY even in US zone when auto",
+			subject:      "Check-in",
+			body:         "Date: 04.05.2026",
+			zoneName:     "America/Los_Angeles",
+			zone:         la,
+			dateFormat:   "auto",
+			wantStart:    "2026-05-04",
+			wantEnd:      "2026-05-05",
+			wantAllDay:   true,
+			wantInferred: true,
+		},
+		{
+			name:         "Version numbers, IP-like strings, phone numbers, and mixed separators are not parsed as dates",
+			subject:      "Release notes",
+			body:         "Shipped v1.2.26 on host 10.12.2026.1, mixed 12/22-2026, call 425-584-7749.",
+			zoneName:     "America/Los_Angeles",
+			zone:         la,
+			wantInferred: false,
+		},
 	}
 
 	for _, tc := range tests {
@@ -316,15 +447,19 @@ func TestCalendarSuggestionDateTimeExtraction(t *testing.T) {
 				anc = anchor
 			}
 			got := extractCalendarSuggestion(calendarSuggestionInput{
-				Subject:  tc.subject,
-				TextBody: tc.body,
-				Anchor:   anc,
-				ZoneName: tc.zoneName,
-				Zone:     tc.zone,
+				Subject:    tc.subject,
+				TextBody:   tc.body,
+				Anchor:     anc,
+				ZoneName:   tc.zoneName,
+				Zone:       tc.zone,
+				DateFormat: tc.dateFormat,
 			})
 			if got.Start != tc.wantStart || got.End != tc.wantEnd || got.AllDay != tc.wantAllDay || got.Timezone != tc.wantTimezone || got.Inferred != tc.wantInferred {
 				t.Fatalf("got %+v, want start=%q end=%q allDay=%v tz=%q inferred=%v",
 					got, tc.wantStart, tc.wantEnd, tc.wantAllDay, tc.wantTimezone, tc.wantInferred)
+			}
+			if tc.wantLocation != "" && got.Location != tc.wantLocation {
+				t.Fatalf("location = %q, want %q", got.Location, tc.wantLocation)
 			}
 		})
 	}
