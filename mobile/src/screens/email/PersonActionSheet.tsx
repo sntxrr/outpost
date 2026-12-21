@@ -21,6 +21,7 @@ export interface PersonActionSheetProps {
   readonly photoUrl?: string | null;
   readonly photoSource?: PersonAvatarPhotoSource;
   readonly instanceUrl?: string | null;
+  readonly getAccessToken?: () => Promise<string | null>;
   readonly isVip: boolean;
   readonly vipId?: string | null;
   readonly isOffline?: boolean;
@@ -102,6 +103,7 @@ export function PersonActionSheet({
   photoUrl,
   photoSource = 'contact',
   instanceUrl,
+  getAccessToken,
   isVip,
   vipId,
   isOffline = false,
@@ -285,6 +287,7 @@ export function PersonActionSheet({
             photoUrl={photoUrl}
             photoSource={photoSource}
             instanceUrl={instanceUrl}
+            getAccessToken={getAccessToken}
             size={40}
           />
           <View style={styles.identityCol}>

@@ -1453,6 +1453,7 @@ export const SEARCH_QUERY_KEYS = {
   cachedCalendars: (dbPath: string) => ['unified-search', 'cached-calendars', dbPath] as const,
   taskStages: () => ['unified-search', 'task-stages'] as const,
   preferences: () => ['unified-search', 'preferences'] as const,
+  senderPhotosPrefix: ['unified-search', 'sender-photos'] as const,
   senderPhotos: (batchKey: string) => ['unified-search', 'sender-photos', batchKey] as const,
 } as const;
 

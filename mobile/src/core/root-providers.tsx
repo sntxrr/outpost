@@ -82,7 +82,10 @@ import {
   type PushManager,
 } from '../notifications';
 import { ME_CAPABILITIES_QUERY_KEY, type MeCapabilities } from '../settings/me-capabilities';
-import { clearAuthorizedImageCache } from './AuthorizedImage';
+import {
+  clearAuthorizedImageCache,
+  notifyAuthorizedImageAuthRefreshed,
+} from './authorized-image-cache';
 import { createOfflineIndicatorRenderer } from '../navigation/offline-indicator';
 import { resetSettingsSectionRequest } from '../navigation/settings-section-bus';
 import {
@@ -738,6 +741,7 @@ export function createRuntimeApiFetch(options: CreateRuntimeApiFetchOptions): ty
           { staleAccessToken },
         );
         if (outcome.action === 'retry_with_token') {
+          notifyAuthorizedImageAuthRefreshed();
           // Cancel the discarded 401 response body first so its per-host slot
           // releases immediately before acquiring a slot for the retry.
           void response.body?.cancel().catch(() => undefined);
@@ -1537,7 +1541,13 @@ export function RootProviders({
     return {
       state: liveAuthState,
       getAccessToken: () => liveAuthStore.getAccessToken(),
-      refreshSession: () => liveAuthStore.refreshSession(),
+      refreshSession: async () => {
+        const result = await liveAuthStore.refreshSession();
+        if (result.status === 'ok') {
+          notifyAuthorizedImageAuthRefreshed();
+        }
+        return result;
+      },
       signOut: async () => {
         await liveSignOutController.signOut();
       },
@@ -1582,13 +1592,44 @@ export function RootProviders({
     wiredProtocolRevision,
   ]);
 
+  const wiredApiFetch = useMemo<typeof fetch | null>(() => {
+    if (
+      !isLiveMode ||
+      !signedInInstanceUrl ||
+      !liveSignOutController ||
+      !reachabilityTracker
+    ) {
+      return null;
+    }
+
+    return createRuntimeApiFetch({
+      baseFetch: wiredFetchImpl,
+      protocolRevision: wiredProtocolRevision,
+      reachability: reachabilityTracker,
+      signOutController: liveSignOutController,
+      scheduler: httpScheduler,
+      defaultPriority: 'foreground',
+      probeHealth: instanceHealthProbe ? () => instanceHealthProbe.probe() : undefined,
+    });
+  }, [
+    isLiveMode,
+    signedInInstanceUrl,
+    liveSignOutController,
+    reachabilityTracker,
+    wiredFetchImpl,
+    wiredProtocolRevision,
+    httpScheduler,
+    instanceHealthProbe,
+  ]);
+
   const wiredApiClient = useMemo<OutpostApiClient | null>(() => {
     if (
       !isLiveMode ||
       !signedInInstanceUrl ||
       !liveAuthStore ||
       !liveSignOutController ||
-      !reachabilityTracker
+      !reachabilityTracker ||
+      !wiredApiFetch
     ) {
       return null;
     }
@@ -1609,15 +1650,7 @@ export function RootProviders({
           return token;
         },
       },
-      fetch: createRuntimeApiFetch({
-        baseFetch: wiredFetchImpl,
-        protocolRevision: wiredProtocolRevision,
-        reachability: reachabilityTracker,
-        signOutController: liveSignOutController,
-        scheduler: httpScheduler,
-        defaultPriority: 'foreground',
-        probeHealth: instanceHealthProbe ? () => instanceHealthProbe.probe() : undefined,
-      }),
+      fetch: wiredApiFetch,
     });
   }, [
     isLiveMode,
@@ -1625,10 +1658,7 @@ export function RootProviders({
     liveAuthStore,
     liveSignOutController,
     reachabilityTracker,
-    wiredFetchImpl,
-    wiredProtocolRevision,
-    httpScheduler,
-    instanceHealthProbe,
+    wiredApiFetch,
   ]);
 
   const backgroundApiClient = useMemo<OutpostApiClient | null>(() => {
@@ -3204,6 +3234,8 @@ export function RootProviders({
       credentialsTemporarilyUnavailable: liveCredsTemporarilyUnavailable,
       authStore: liveAuthStore,
       signOutController: liveSignOutController,
+      apiFetch: wiredApiFetch,
+      httpScheduler,
       storage: liveStorage,
       automaticFileCache: liveAutomaticFileCache,
       notesHydrator: liveNotesHydrator,
@@ -3228,6 +3260,8 @@ export function RootProviders({
       liveCredsTemporarilyUnavailable,
       liveAuthStore,
       liveSignOutController,
+      wiredApiFetch,
+      httpScheduler,
       liveStorage,
       liveAutomaticFileCache,
       liveNotesHydrator,

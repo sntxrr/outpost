@@ -2,6 +2,8 @@ export { AuthGate, type AuthGateProps } from './auth-gate';
 export {
   AuthorizedImage,
   clearAuthorizedImageCache,
+  evictAuthorizedImageCache,
+  notifyAuthorizedImageAuthRefreshed,
   resolveAuthorizedImageTarget,
   useAuthorizedImageEvictionEpoch,
   useAuthorizedImageUri,

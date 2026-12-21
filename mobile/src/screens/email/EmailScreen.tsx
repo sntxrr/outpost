@@ -73,7 +73,9 @@ import {
   EMPTY_SENDER_PHOTOS,
   accountHasArchiveFolder,
   applyMailViewManualOverride,
+  buildOwnMailAddressSet,
   buildSenderPhotoBatchKey,
+  buildSenderPhotoTargetsForMailItems,
   createCustomMailFolder,
   defaultMailSelection,
   deleteCustomMailFolder,
@@ -189,12 +191,22 @@ function EmailScreenInner({
       : coreRuntime?.reachability.status === 'offline';
 
   const authState = coreRuntime?.authSession.state;
+  const authSession = coreRuntime?.authSession;
   const instanceUrl =
     explicitInstanceUrl !== undefined
       ? explicitInstanceUrl
       : authState?.status === 'signed_in' || authState?.status === 'app_too_old'
         ? authState.instanceUrl
         : null;
+  const getAccessToken = useMemo(() => {
+    if (!authSession?.getAccessToken) {
+      return undefined;
+    }
+    return async (): Promise<string | null> => {
+      const tok = await authSession.getAccessToken();
+      return tok ?? null;
+    };
+  }, [authSession]);
 
   const { rowDensity, showAvatars } = useMailPreferences();
 
@@ -618,27 +630,29 @@ function EmailScreenInner({
     return out;
   }, [listQuery.data?.pages, optimisticPatches, optimisticRemovedIds]);
 
+  const ownMailAddresses = useMemo(
+    () => buildOwnMailAddressSet(accounts, [mobileRuntime?.userProfile?.email]),
+    [accounts, mobileRuntime?.userProfile?.email],
+  );
+
   const senderPhotoBatchKey = useMemo(
     () =>
       buildSenderPhotoBatchKey(
-        visibleItems.map((i) => ({
-          email: i.from?.address,
-          messageId: i.latestMessageId,
-        })),
+        buildSenderPhotoTargetsForMailItems(visibleItems, ownMailAddresses),
       ),
-    [visibleItems],
+    [ownMailAddresses, visibleItems],
   );
 
   const senderPhotosQuery = useQuery({
     queryKey: MAIL_QUERY_KEYS.senderPhotos(senderPhotoBatchKey),
-    enabled: Boolean(apiClient) && showAvatars && senderPhotoBatchKey.length > 0,
+    enabled: Boolean(apiClient) && !isOffline && showAvatars && senderPhotoBatchKey.length > 0,
     staleTime: 30_000,
     placeholderData: keepPreviousData,
     queryFn: async ({ signal }) => {
       if (!apiClient) {
         return EMPTY_SENDER_PHOTOS;
       }
-      return lookupMailSenderPhotosBatch(apiClient, visibleItems, signal);
+      return lookupMailSenderPhotosBatch(apiClient, visibleItems, signal, ownMailAddresses);
     },
   });
 
@@ -1212,7 +1226,9 @@ function EmailScreenInner({
       followUpsWaiting={followUpsQuery.data?.waiting ?? []}
       waitingToSendItems={waitingToSendItems}
       senderPhotos={safeSenderPhotos}
+      ownAddresses={ownMailAddresses}
       instanceUrl={instanceUrl}
+      getAccessToken={getAccessToken}
       selectedItemId={selectedItem?.id ?? null}
       selectedIds={selectedIds}
       sort={sort}

@@ -1416,6 +1416,7 @@ export function EmailThreadView({
         }
         photoSource={activePersonAvatar?.kind === 'bimi' ? 'bimi' : 'contact'}
         instanceUrl={instanceUrl}
+        getAccessToken={getAccessToken}
         isVip={Boolean(
           activePerson?.address && vipEmails.has(normalizeSenderEmail(activePerson.address)),
         )}
