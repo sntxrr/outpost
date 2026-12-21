@@ -1,5 +1,5 @@
 import { Info, Share2, X } from 'lucide-react-native';
-import React from 'react';
+import React, { useEffect } from 'react';
 import { ActivityIndicator, Modal, Pressable, StyleSheet, Text, View } from 'react-native';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -37,6 +37,11 @@ export interface PreviewFrameProps {
   readonly frameBody?: boolean;
   /** Called once the Modal has finished presenting (before then, native sheets can't stack on it). */
   readonly onShown?: () => void;
+  /**
+   * Renders inline inside a parent overlay container (`OverlayDetailHost`) instead of
+   * mounting a separate native full-screen `<Modal>`.
+   */
+  readonly embedded?: boolean;
   readonly children: React.ReactNode;
   readonly testID?: string;
 }
@@ -63,6 +68,7 @@ export function PreviewFrame({
   overlayChrome = false,
   frameBody = true,
   onShown,
+  embedded = false,
   toolbarActions,
   children,
   testID = 'drive-preview',
@@ -72,7 +78,7 @@ export function PreviewFrame({
   const media = tone === 'media';
   // Canvas previews follow the Surface style on tablets: inset and hybrid float the body
   // as a card on the chrome, flat runs it edge to edge under a hairline. Phones get margin 0.
-  const framed = !media && frameBody;
+  const framed = !media && frameBody && !embedded;
   const floating = framed && surfaceMetrics.workSurfaceMargin > 0;
   const chromeOnCanvas = !media && !floating && (frameBody || surfaceMetrics.workSurfaceMargin === 0);
   const insets = useSafeAreaInsets();
@@ -80,6 +86,13 @@ export function PreviewFrame({
   const fg = media ? MEDIA_FG : colors.textPrimary;
   const muted = media ? 'rgba(255,255,255,0.72)' : colors.textSecondary;
   const pressedBg = media ? 'rgba(255,255,255,0.16)' : colors.bgHover;
+
+  // Embedded previews are already presented inside OverlayDetailHost, so fire onShown on mount.
+  useEffect(() => {
+    if (embedded) {
+      onShown?.();
+    }
+  }, [embedded, onShown]);
 
   const iconButton = (
     id: string,
@@ -102,6 +115,96 @@ export function PreviewFrame({
     </Pressable>
   );
 
+  const frameContent = (
+    <>
+      {chromeHidden ? null : (
+        <View
+          style={[
+            styles.toolbar,
+            {
+              borderBottomWidth: media || floating ? 0 : StyleSheet.hairlineWidth,
+              borderBottomColor: colors.borderHairline,
+              paddingHorizontal: spacing.sm,
+            },
+            overlayChrome && [
+              styles.overlay,
+              { paddingTop: embedded ? 0 : insets.top, backgroundColor: OVERLAY_BG },
+            ],
+          ]}
+        >
+          {embedded ? null : iconButton('close', 'Close preview', <X size={22} color={fg} />, onClose)}
+          <View style={embedded ? styles.embeddedTitleBlock : styles.titleBlock}>
+            {embedded ? null : (
+              <Text numberOfLines={1} style={[typography.bodySemibold, styles.center, { color: fg }]}>
+                {item.name}
+              </Text>
+            )}
+            {subtitle ? (
+              <Text
+                testID={`${testID}-subtitle`}
+                numberOfLines={1}
+                style={[typography.caption, !embedded && styles.center, { color: muted }]}
+              >
+                {subtitle}
+              </Text>
+            ) : null}
+          </View>
+          {toolbarActions}
+          {iconButton('share', 'Share or export', <Share2 size={20} color={fg} />, onShare, shareBusy)}
+          {iconButton('details', 'Details', <Info size={20} color={fg} />, () => onOpenDetails(item))}
+        </View>
+      )}
+      {notice && !chromeHidden ? (
+        <Text
+          testID={`${testID}-notice`}
+          accessibilityLiveRegion="polite"
+          style={[
+            typography.caption,
+            styles.notice,
+            { color: media ? MEDIA_FG : colors.textSecondary, paddingHorizontal: spacing.lg, paddingVertical: spacing.xs },
+            overlayChrome && [
+              styles.overlayNotice,
+              { top: (embedded ? 0 : insets.top) + TOOLBAR_HEIGHT, backgroundColor: OVERLAY_BG },
+            ],
+          ]}
+        >
+          {notice}
+        </Text>
+      ) : null}
+      {framed ? (
+        <View
+          testID={`${testID}-surface-${surfaceMetrics.kind}`}
+          style={[
+            styles.body,
+            {
+              backgroundColor: colors.bgCanvas,
+              margin: surfaceMetrics.workSurfaceMargin,
+              marginTop: floating ? 0 : undefined,
+              borderRadius: surfaceMetrics.workSurfaceRadius,
+              borderWidth: floating ? surfaceMetrics.workSurfaceBorderWidth : 0,
+              borderColor: colors.borderHairline,
+            },
+            floating && surfaceMetrics.workSurfaceUsesShadow ? shadowTokenToStyle(shadows.shadowSheet) : null,
+          ]}
+        >
+          <View style={[styles.body, floating && { borderRadius: surfaceMetrics.workSurfaceRadius, overflow: 'hidden' }]}>
+            {children}
+          </View>
+        </View>
+      ) : (
+        <View style={styles.body}>{children}</View>
+      )}
+    </>
+  );
+
+  if (embedded) {
+    return (
+      <View testID={testID} style={[styles.root, { backgroundColor: rootBg }]}>
+        {frameContent}
+      </View>
+    );
+  }
+
   return (
     <Modal
       testID={`${testID}-modal`}
@@ -115,77 +218,13 @@ export function PreviewFrame({
     >
       {/* A Modal is its own native root: gestures inside it need their own handler root. */}
       <GestureHandlerRootView style={styles.root}>
-      <SafeAreaView
-        testID={testID}
-        edges={overlayChrome ? ['left', 'right'] : media ? ['top', 'left', 'right'] : undefined}
-        style={[styles.root, { backgroundColor: rootBg }]}
-      >
-        {chromeHidden ? null : (
-          <View
-            style={[
-              styles.toolbar,
-              {
-                borderBottomWidth: media || floating ? 0 : StyleSheet.hairlineWidth,
-                borderBottomColor: colors.borderHairline,
-                paddingHorizontal: spacing.sm,
-              },
-              overlayChrome && [styles.overlay, { paddingTop: insets.top, backgroundColor: OVERLAY_BG }],
-            ]}
-          >
-            {iconButton('close', 'Close preview', <X size={22} color={fg} />, onClose)}
-            <View style={styles.titleBlock}>
-              <Text numberOfLines={1} style={[typography.bodySemibold, styles.center, { color: fg }]}>
-                {item.name}
-              </Text>
-              {subtitle ? (
-                <Text testID={`${testID}-subtitle`} numberOfLines={1} style={[typography.caption, styles.center, { color: muted }]}>
-                  {subtitle}
-                </Text>
-              ) : null}
-            </View>
-            {toolbarActions}
-            {iconButton('share', 'Share or export', <Share2 size={20} color={fg} />, onShare, shareBusy)}
-            {iconButton('details', 'Details', <Info size={20} color={fg} />, () => onOpenDetails(item))}
-          </View>
-        )}
-        {notice && !chromeHidden ? (
-          <Text
-            testID={`${testID}-notice`}
-            accessibilityLiveRegion="polite"
-            style={[
-              typography.caption,
-              styles.notice,
-              { color: media ? MEDIA_FG : colors.textSecondary, paddingHorizontal: spacing.lg, paddingVertical: spacing.xs },
-              overlayChrome && [styles.overlayNotice, { top: insets.top + TOOLBAR_HEIGHT, backgroundColor: OVERLAY_BG }],
-            ]}
-          >
-            {notice}
-          </Text>
-        ) : null}
-        {framed ? (
-          <View
-            testID={`${testID}-surface-${surfaceMetrics.kind}`}
-            style={[
-              styles.body,
-              {
-                backgroundColor: colors.bgCanvas,
-                margin: surfaceMetrics.workSurfaceMargin,
-                marginTop: floating ? 0 : undefined,
-                borderRadius: surfaceMetrics.workSurfaceRadius,
-                borderWidth: floating ? surfaceMetrics.workSurfaceBorderWidth : 0,
-                borderColor: colors.borderHairline,
-              },
-              floating && surfaceMetrics.workSurfaceUsesShadow ? shadowTokenToStyle(shadows.shadowSheet) : null,
-            ]}
-          >
-            <View style={[styles.body, floating && { borderRadius: surfaceMetrics.workSurfaceRadius, overflow: 'hidden' }]}>
-              {children}
-            </View>
-          </View>
-        ) : (
-          <View style={styles.body}>{children}</View>
-        )}
-      </SafeAreaView>
+        <SafeAreaView
+          testID={testID}
+          edges={overlayChrome ? ['left', 'right'] : media ? ['top', 'left', 'right'] : undefined}
+          style={[styles.root, { backgroundColor: rootBg }]}
+        >
+          {frameContent}
+        </SafeAreaView>
       </GestureHandlerRootView>
     </Modal>
   );
@@ -290,6 +329,12 @@ const styles = StyleSheet.create({
     flex: 1,
     minWidth: 0,
     alignItems: 'center',
+  },
+  embeddedTitleBlock: {
+    flex: 1,
+    minWidth: 0,
+    alignItems: 'flex-start',
+    paddingLeft: 4,
   },
   center: {
     textAlign: 'center',

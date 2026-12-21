@@ -65,7 +65,7 @@ interface DocumentPreviewProps extends DrivePreviewRenderProps {
   readonly kind: 'pdf' | 'native';
 }
 
-export function DocumentPreview({ request, apiClient, isOffline, onClose, onOpenDetails, kind }: DocumentPreviewProps) {
+export function DocumentPreview({ request, apiClient, isOffline, onClose, onOpenDetails, embedded = false, kind }: DocumentPreviewProps) {
   const { item } = request;
   const env = useDrivePreviewEnv();
   const { theme } = useTheme();
@@ -169,6 +169,7 @@ export function DocumentPreview({ request, apiClient, isOffline, onClose, onOpen
       shareBusy={share.busy}
       notice={share.notice}
       onShown={() => setShown(true)}
+      embedded={embedded}
       testID="drive-document-preview"
     >
       <View style={styles.fill}>{body}</View>

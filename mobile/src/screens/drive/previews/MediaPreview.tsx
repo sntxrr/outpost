@@ -250,6 +250,7 @@ export function MediaPreview({
   isOffline,
   onClose,
   onOpenDetails,
+  embedded = false,
   kind,
 }: DrivePreviewRenderProps & { readonly kind: 'audio' | 'video' }) {
   const { item } = request;
@@ -292,6 +293,7 @@ export function MediaPreview({
       onShare={share.share}
       shareBusy={share.busy}
       notice={share.notice}
+      embedded={embedded}
       testID={kind === 'video' ? 'drive-video-preview' : 'drive-audio-preview'}
     >
       {body}

@@ -40,6 +40,16 @@ export interface DrivePreviewRenderProps {
   readonly onOpenDetails: (item: DriveItem) => void;
   /** Move to another file in `siblings` (image pager). */
   readonly onNavigate: (item: DriveItem) => void;
+  /**
+   * When `true`, renders inline inside a parent container (such as `OverlayDetailHost`)
+   * without wrapping in a separate full-screen `<Modal>` or drawing a duplicate Close button.
+   */
+  readonly embedded?: boolean;
+  /**
+   * Optional close guard registration used when `embedded` is `true`, so Back / swipe-dismiss
+   * runs save & conflict checks before popping the overlay.
+   */
+  readonly onRegisterBeforeClose?: (guard: (() => boolean | Promise<boolean>) | null) => void;
 }
 
 export type DrivePreviewRenderer = (props: DrivePreviewRenderProps) => React.ReactNode | null;

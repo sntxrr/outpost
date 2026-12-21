@@ -12,6 +12,7 @@ import {
   ShellHeaderNewButton,
   resolveAppDrawerMode,
   useIsShellRouteActive,
+  useOpenInAppTarget,
   useShellHeaderSlot,
   useShellRouteReselect,
   type ShellHeaderSlotConfig,
@@ -327,6 +328,17 @@ function NotesScreenInner({
     },
     [cacheStore, scopeId],
   );
+
+  // Listen to "Open in Notes" / "Open Notes Trash" promotions from OverlayDetailHost.
+  useOpenInAppTarget('notes', (promoted) => {
+    if (promoted.view === 'trash') {
+      handleSelectScope(RECENTLY_DELETED_SCOPE);
+      return;
+    }
+    if (promoted.id) {
+      openNote(promoted.id);
+    }
+  });
 
   const toggleSelected = useCallback((note: NoteListItem) => {
     setSelectedIds((prev) => {

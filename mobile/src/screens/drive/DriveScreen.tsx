@@ -28,6 +28,7 @@ import {
   resolveAppDrawerMode,
   useAppCreateRequest,
   useIsShellRouteActive,
+  useOpenInAppTarget,
   useShellHeaderSlot,
   useShellRouteReselect,
   type ShellHeaderSlotConfig,
@@ -515,6 +516,40 @@ export function DriveScreen({
     },
     [isWide],
   );
+
+  // Listen to "Open in Drive" / "Open Drive Trash" promotions from OverlayDetailHost.
+  useOpenInAppTarget('drive', (promoted) => {
+    if (promoted.view === 'trash') {
+      selectScope({ kind: 'trash' });
+      return;
+    }
+    if (promoted.isFolder) {
+      selectScope({ kind: 'folder', folderId: promoted.id });
+      return;
+    }
+    selectScope({ kind: 'folder', folderId: promoted.parentId ?? null });
+    setHighlightId(promoted.id);
+    setScrollToId(promoted.id);
+    const cached =
+      queryClient.getQueryData<DriveItem>(driveQueryKeys.item(promoted.id)) ??
+      items.find((entry) => entry.id === promoted.id);
+    if (cached && cached.kind === 'file') {
+      setPreview({ item: cached, siblings: [cached] });
+      return;
+    }
+    if (!isOffline && apiClient) {
+      void fetchDriveItem(apiClient, promoted.id, { showHidden: Boolean(promoted.hidden) })
+        .then((loaded) => {
+          queryClient.setQueryData(driveQueryKeys.item(loaded.id), loaded);
+          if (loaded.kind === 'folder') {
+            selectScope({ kind: 'folder', folderId: loaded.id });
+          } else {
+            setPreview({ item: loaded, siblings: [loaded] });
+          }
+        })
+        .catch(() => undefined);
+    }
+  });
 
   // --- Writes ---------------------------------------------------------------
   const toggleAvailableOffline = useCallback(

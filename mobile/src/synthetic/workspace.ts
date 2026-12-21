@@ -1,8 +1,6 @@
 import { syntheticMailThreads } from './mail';
-import { syntheticNotes } from './notes';
 import type {
   SyntheticContact,
-  SyntheticDriveItem,
   SyntheticUserProfile,
   SyntheticWorkspaceSummary,
 } from './types';
@@ -81,86 +79,11 @@ export const syntheticContacts: readonly SyntheticContact[] = [
   },
 ];
 
-export const syntheticDriveItems: readonly SyntheticDriveItem[] = [
-  {
-    id: 'drv_0192aa00-0001-7000-8000-000000000001',
-    name: 'Field Guide Q1',
-    path: '/Field Guide Q1',
-    kind: 'folder',
-    mime_type: 'inode/directory',
-    size_bytes: 0,
-    display_size: '14 items',
-    modified_at: '2026-12-18T17:40:00Z',
-    display_updated: 'Today, 9:40 AM',
-    starred: true,
-  },
-  {
-    id: 'drv_0192aa00-0002-7000-8000-000000000002',
-    name: 'Reference',
-    path: '/Reference',
-    kind: 'folder',
-    mime_type: 'inode/directory',
-    size_bytes: 0,
-    display_size: '28 items',
-    modified_at: '2026-12-16T21:45:00Z',
-    display_updated: 'Dec 16',
-    starred: false,
-  },
-  {
-    id: 'drv_0192aa00-0003-7000-8000-000000000003',
-    name: 'northstar-q1-field-guide-v4.pdf',
-    path: '/Field Guide Q1/northstar-q1-field-guide-v4.pdf',
-    kind: 'file',
-    mime_type: 'application/pdf',
-    size_bytes: 4_820_400,
-    display_size: '4.6 MB',
-    modified_at: '2026-12-17T22:15:00Z',
-    display_updated: 'Yesterday',
-    starred: true,
-  },
-  {
-    id: 'drv_0192aa00-0004-7000-8000-000000000004',
-    name: 'atelier-nord-floorplan-rev3.pdf',
-    path: '/Clients/Atelier Nord/atelier-nord-floorplan-rev3.pdf',
-    kind: 'file',
-    mime_type: 'application/pdf',
-    size_bytes: 2_310_000,
-    display_size: '2.2 MB',
-    modified_at: '2026-12-18T15:54:00Z',
-    display_updated: 'Today, 7:54 AM',
-    starred: false,
-  },
-  {
-    id: 'drv_0192aa00-0005-7000-8000-000000000005',
-    name: 'ferry-terminal-layers.svg',
-    path: '/Reference/ferry-terminal-layers.svg',
-    kind: 'file',
-    mime_type: 'image/svg+xml',
-    size_bytes: 348_120,
-    display_size: '340 KB',
-    modified_at: '2026-12-16T21:45:00Z',
-    display_updated: 'Dec 16',
-    starred: false,
-  },
-  {
-    id: 'drv_0192aa00-0006-7000-8000-000000000006',
-    name: 'palette-contrast-matrix.csv',
-    path: '/Product/palette-contrast-matrix.csv',
-    kind: 'file',
-    mime_type: 'text/csv',
-    size_bytes: 18_420,
-    display_size: '18 KB',
-    modified_at: '2026-12-15T18:10:00Z',
-    display_updated: 'Dec 15',
-    starred: false,
-  },
-];
-
 export const syntheticSummary: SyntheticWorkspaceSummary = {
   unreadEmailCount: syntheticMailThreads.reduce((sum, t) => sum + t.unread_count, 0),
   todayEventCount: 0,
   contactCount: syntheticContacts.length,
   openTaskCount: 0,
-  driveItemCount: syntheticDriveItems.length,
-  noteCount: syntheticNotes.length,
+  driveItemCount: 0,
+  noteCount: 0,
 };

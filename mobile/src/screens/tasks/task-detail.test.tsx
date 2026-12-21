@@ -1461,7 +1461,7 @@ describe('Ticket #1124: Full-parity autosaving Task detail sheet', () => {
   /* Slice 8: Cross-App links & Quick-Add expand -> full sheet                */
   /* ------------------------------------------------------------------------ */
 
-  it('adds/removes cross-App links, opens built targets via onOpenLink, keeps Notes/Drive read-only, and expands Quick-Add into the full Task sheet', async () => {
+  it('adds/removes cross-App links, opens built targets (including Notes) via onOpenLink, and expands Quick-Add into the full Task sheet', async () => {
     const taskWithLinks = makeTask({
       id: 'tsk_lnk',
       ref: 'T-40',
@@ -1478,9 +1478,19 @@ describe('Ticket #1124: Full-parity autosaving Task detail sheet', () => {
     let expandedTask: TaskResource | null = null;
     const postMock = jest.fn(async (url: string, opts?: { body?: Record<string, unknown> }) => {
       if (url === '/api/v1/tasks/{id}/resolve-link') {
+        const reqKind = String(opts?.body?.kind ?? 'contact');
+        const reqTargetId = String(opts?.body?.target_id ?? 'cnt_maya');
+        const matched = (taskWithLinks.links ?? []).find(
+          (l) => l.kind === reqKind && l.target_id === reqTargetId,
+        );
         return okResponse({
           healed: false,
-          link: { kind: 'contact', target_id: 'cnt_maya', title: 'Maya Lin', status: 'live' },
+          link: matched ?? {
+            kind: reqKind,
+            target_id: reqTargetId,
+            title: reqTargetId,
+            status: 'live',
+          },
         });
       }
       if (url === '/api/v1/tasks') {
@@ -1551,9 +1561,16 @@ describe('Ticket #1124: Full-parity autosaving Task detail sheet', () => {
     );
     activeQueryClients.push(queryClient);
 
-    // Built Contact link calls onOpenLink; unbuilt Note link stays a plain read-only chip
-    expect(screen.getByTestId('task-link-readonly-note-itm_note_1')).toBeTruthy();
-    expect(screen.queryByTestId('task-link-open-note-itm_note_1')).toBeNull();
+    // Both Contact and Note links are built and interactive (calling onOpenLink)
+    expect(screen.queryByTestId('task-link-readonly-note-itm_note_1')).toBeNull();
+    expect(screen.getByTestId('task-link-open-note-itm_note_1')).toBeTruthy();
+
+    await fireEvent.press(screen.getByTestId('task-link-open-note-itm_note_1'));
+    await waitFor(() => {
+      expect(onOpenLink).toHaveBeenCalledWith(
+        expect.objectContaining({ kind: 'note', target_id: 'itm_note_1' }),
+      );
+    });
 
     await fireEvent.press(screen.getByTestId('task-link-open-contact-cnt_maya'));
     await waitFor(() => {
@@ -2478,8 +2495,22 @@ describe('Ticket #1124: Full-parity autosaving Task detail sheet', () => {
       }
       expect(wrappedInModal).toBe(false);
 
-      // Note chip remains read-only
-      expect(screen.getByTestId('task-link-readonly-note-note_spec')).toBeTruthy();
+      // Note chip is now built and routes through openInAppLink into OverlayDetailHost
+      expect(screen.queryByTestId('task-link-readonly-note-note_spec')).toBeNull();
+      await fireEvent.press(screen.getByTestId('task-link-open-note-note_spec'));
+      await waitFor(() => {
+        expect(screen.getByTestId('overlay-detail-host')).toBeTruthy();
+        expect(getOverlayDetailStack()[0]?.target).toMatchObject({
+          kind: 'note',
+          appId: 'notes',
+          id: 'note_spec',
+        });
+      });
+      await fireEvent.press(screen.getByTestId('overlay-detail-back-button'));
+      await waitFor(() => {
+        expect(screen.queryByTestId('overlay-detail-host')).toBeNull();
+        expect(screen.getByTestId('tasks-detail-phone-modal')).toBeTruthy();
+      });
 
       // W1: Tapping Event, Email, and Contact link chips routes through openInAppLink into OverlayDetailHost
       await fireEvent.press(screen.getByTestId('task-link-open-event-evt_launch'));

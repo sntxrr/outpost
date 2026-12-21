@@ -98,7 +98,15 @@ export function describeSaveStatus(snapshot: MarkdownAutosaveSnapshot | null, re
  * through the Notes API with `If-Match`, a two-version compare on `412`, and no
  * Note-Folder-only `[[` wikilink creation for files outside a Note Folder.
  */
-export function MarkdownFilePreview({ request, apiClient, isOffline, onClose, onOpenDetails }: DrivePreviewRenderProps) {
+export function MarkdownFilePreview({
+  request,
+  apiClient,
+  isOffline,
+  onClose,
+  onOpenDetails,
+  embedded = false,
+  onRegisterBeforeClose,
+}: DrivePreviewRenderProps) {
   const { item } = request;
   const env = useDrivePreviewEnv();
   const { theme } = useTheme();
@@ -215,19 +223,17 @@ export function MarkdownFilePreview({ request, apiClient, isOffline, onClose, on
     onClose();
   }, [onClose]);
 
-  /** Saves, then closes. Resolves `false` when the preview stayed open (conflict or failure). */
-  const close = useCallback(async (): Promise<boolean> => {
+  /** Saves and checks whether closing is safe (conflict or save error keeps the editor open). */
+  const canClose = useCallback(async (): Promise<boolean> => {
     if (!autosave) {
-      onClose();
       return true;
     }
     if (closeNotice) {
-      discardAndClose();
+      discardedRef.current = true;
       return true;
     }
     const result = await saveNow();
     if (!result || result.status === 'saved') {
-      onClose();
       return true;
     }
     if (result.status === 'conflict') {
@@ -236,16 +242,43 @@ export function MarkdownFilePreview({ request, apiClient, isOffline, onClose, on
       setCloseNotice(`Couldn’t save your changes${result.error ? `: ${result.error}` : '.'} Close again to discard them.`);
     }
     return false;
-  }, [autosave, closeNotice, discardAndClose, onClose, saveNow]);
+  }, [autosave, closeNotice, saveNow]);
 
-  // Links leave Drive: save and close the preview first so the target isn't hidden under it.
+  /** Saves, then closes. Resolves `false` when the preview stayed open (conflict or failure). */
+  const close = useCallback(async (): Promise<boolean> => {
+    const allowed = await canClose();
+    if (allowed) {
+      onClose();
+    }
+    return allowed;
+  }, [canClose, onClose]);
+
+  useEffect(() => {
+    if (!embedded || !onRegisterBeforeClose) {
+      return;
+    }
+    onRegisterBeforeClose(canClose);
+    return () => {
+      onRegisterBeforeClose(null);
+    };
+  }, [canClose, embedded, onRegisterBeforeClose]);
+
+  // Links leave Drive when presented in a full-screen Modal (save and close first so the
+  // target isn't hidden under the Modal). When embedded inside OverlayDetailHost, save in
+  // place and push onto the overlay stack so Back unwinds directly back to this file.
   const openLinkOutside = useCallback(
     (uri: string, label: string) => {
+      if (embedded) {
+        void saveNow().finally(() => {
+          openInAppLink(uri, { label });
+        });
+        return;
+      }
       void close().then((closed) => {
         if (closed) openInAppLink(uri, { label });
       });
     },
-    [close],
+    [close, embedded, saveNow],
   );
   const openAttachmentOutside = useCallback(
     (id: string, name: string) => openLinkOutside(`outpost-item://file/${encodeURIComponent(id)}`, name),
@@ -363,6 +396,7 @@ export function MarkdownFilePreview({ request, apiClient, isOffline, onClose, on
       shareBusy={share.busy}
       notice={closeNotice ?? share.notice ?? (snapshot?.status === 'failed' ? snapshot.error : null)}
       toolbarActions={toolbarActions}
+      embedded={embedded}
       testID="drive-md-preview"
       frameBody={false}
     >

@@ -38,13 +38,15 @@ import {
 import type { TaskWaitingContactCandidate } from './TaskWaitingOnPicker';
 import type { TaskLinkResource, TaskResource } from './types';
 
-type LinkPickerTab = 'task' | 'event' | 'contact' | 'email';
+type LinkPickerTab = 'task' | 'event' | 'contact' | 'email' | 'note' | 'file';
 
 const LINK_PICKER_TABS: readonly { readonly id: LinkPickerTab; readonly label: string }[] = [
   { id: 'task', label: 'Tasks' },
   { id: 'event', label: 'Calendar' },
   { id: 'contact', label: 'Contacts' },
   { id: 'email', label: 'Email' },
+  { id: 'note', label: 'Notes' },
+  { id: 'file', label: 'Drive' },
 ];
 
 export interface TaskLinkCandidate {
@@ -77,10 +79,6 @@ export interface TaskLinkPickerProps {
   readonly testID?: string;
 }
 
-function isUnbuiltLinkKind(kind: TaskLinkKind): boolean {
-  return kind === 'note' || kind === 'file';
-}
-
 function renderLinkIcon(kind: TaskLinkKind, color: string, size = 13): React.ReactNode {
   switch (kind) {
     case 'task':
@@ -99,12 +97,13 @@ function renderLinkIcon(kind: TaskLinkKind, color: string, size = 13): React.Rea
 }
 
 /**
- * Cross-`App` links section & `"+ Add link"` picker (#1124):
- * - Renders removable link chips (`task`, `event`, `contact`, `email`, `note`, `file`).
- * - Tapping built targets invokes `onOpenLink` / in-app link router (or navigates tasks
- *   in the same sheet); unbuilt Notes/Drive targets stay plain read-only chips until Wave 3.
- * - `"+ Add link"` searches Tasks, Calendar events, Contacts, and Email and saves via
- *   op-based list ops (`executeTaskListOps`).
+ * Cross-`App` links section & `"+ Add link"` picker (#1124 / #1157):
+ * - Renders removable interactive link chips across all six Apps (`task`, `event`, `contact`,
+ *   `email`, `note`, `file`); only deleted targets stay read-only.
+ * - Tapping any live target invokes `onOpenLink` / in-app link router (or navigates tasks
+ *   in the same sheet).
+ * - `"+ Add link"` searches Tasks, Calendar events, Contacts, Email, Notes, and Drive and saves
+ *   via op-based list ops (`executeTaskListOps`).
  */
 export function TaskLinkPicker({
   task,
@@ -137,7 +136,8 @@ export function TaskLinkPicker({
     readonly queryKey: string;
     readonly items: readonly TaskLinkCandidate[];
     readonly loading: boolean;
-  }>({ queryKey: '', items: [], loading: false });
+    readonly error: string | null;
+  }>({ queryKey: '', items: [], loading: false, error: null });
   const remoteQueryKey = canQueryRemote ? `${activeTab}:${trimmedQuery}` : '';
   const remoteCandidates = useMemo(
     () =>
@@ -146,6 +146,8 @@ export function TaskLinkPicker({
         : EMPTY_LINK_CANDIDATES,
     [remoteQueryKey, remoteState],
   );
+  const remoteError =
+    remoteQueryKey && remoteState.queryKey === remoteQueryKey ? remoteState.error : null;
   const loadingRemote =
     Boolean(remoteQueryKey) &&
     (remoteState.queryKey !== remoteQueryKey || remoteState.loading);
@@ -179,10 +181,31 @@ export function TaskLinkPicker({
     const run = async () => {
       try {
         let items: TaskLinkCandidate[] = [];
+        let errorMessage: string | null = null;
+        const extractSearchError = (
+          res: { readonly response?: { readonly ok?: boolean; readonly status?: number }; readonly error?: unknown },
+          fallback: string,
+        ): string | null => {
+          if (res.response && !res.response.ok) {
+            const errObj =
+              res.error && typeof res.error === 'object'
+                ? (res.error as { readonly detail?: unknown; readonly title?: unknown })
+                : null;
+            if (typeof errObj?.detail === 'string' && errObj.detail.trim()) {
+              return errObj.detail.trim();
+            }
+            if (typeof errObj?.title === 'string' && errObj.title.trim()) {
+              return errObj.title.trim();
+            }
+            return fallback;
+          }
+          return null;
+        };
         if (activeTab === 'task') {
           const res = await apiClient.GET('/api/v1/tasks/search', {
             params: { query: { q, timezone, limit: 15 } },
           });
+          errorMessage = extractSearchError(res, 'Could not search tasks right now.');
           items = (res.data?.items ?? [])
             .filter((item) => item.id !== task.id)
             .map((item) => ({
@@ -196,6 +219,7 @@ export function TaskLinkPicker({
           const res = await apiClient.GET('/api/v1/calendar/search', {
             params: { query: { q, limit: 15 } },
           });
+          errorMessage = extractSearchError(res, 'Could not search calendar right now.');
           items = (res.data?.items ?? []).map((item) => ({
             kind: 'event' as const,
             targetId: item.id,
@@ -207,6 +231,7 @@ export function TaskLinkPicker({
           const res = await apiClient.GET('/api/v1/contacts/search', {
             params: { query: { q, limit: 15 } },
           });
+          errorMessage = extractSearchError(res, 'Could not search contacts right now.');
           items = (res.data?.items ?? []).map((item) => ({
             kind: 'contact' as const,
             targetId: item.id,
@@ -220,6 +245,7 @@ export function TaskLinkPicker({
           const res = await apiClient.GET('/api/v1/mail/search', {
             params: { query: { q, limit: 15 } },
           });
+          errorMessage = extractSearchError(res, 'Could not search emails right now.');
           items = (res.data?.items ?? []).map((item) => ({
             kind: 'email' as const,
             targetId: item.id,
@@ -228,13 +254,40 @@ export function TaskLinkPicker({
             accountId: item.account_id,
             threadId: item.thread_id,
           }));
+        } else if (activeTab === 'note') {
+          const res = await apiClient.GET('/api/v1/notes/search', {
+            params: { query: { q, limit: 15 } },
+          });
+          errorMessage = extractSearchError(res, 'Could not search notes right now.');
+          items = (res.data?.items ?? []).map((item) => ({
+            kind: 'note' as const,
+            targetId: item.id,
+            title: item.title_highlight?.text || item.title || 'Untitled Note',
+            subtitle: item.path,
+          }));
+        } else if (activeTab === 'file') {
+          const res = await apiClient.GET('/api/v1/drive/search', {
+            params: { query: { q, limit: 15 } },
+          });
+          errorMessage = extractSearchError(res, 'Could not search Drive right now.');
+          items = (res.data?.items ?? []).map((item) => ({
+            kind: 'file' as const,
+            targetId: item.id,
+            title: item.name,
+            subtitle: item.path,
+          }));
         }
         if (!cancelled) {
-          setRemoteState({ queryKey: remoteQueryKey, items, loading: false });
+          setRemoteState({ queryKey: remoteQueryKey, items, loading: false, error: errorMessage });
         }
       } catch {
         if (!cancelled) {
-          setRemoteState({ queryKey: remoteQueryKey, items: [], loading: false });
+          setRemoteState({
+            queryKey: remoteQueryKey,
+            items: [],
+            loading: false,
+            error: 'Could not search right now.',
+          });
         }
       }
     };
@@ -318,7 +371,7 @@ export function TaskLinkPicker({
 
   const handlePressLinkChip = useCallback(
     (link: TaskLinkResource) => {
-      if (link.status === 'deleted' || isUnbuiltLinkKind(link.kind)) {
+      if (link.status === 'deleted') {
         return;
       }
       if (link.kind === 'task' && onNavigateTask && !onOpenLink) {
@@ -343,6 +396,14 @@ export function TaskLinkPicker({
         });
       } else if (link.kind === 'task') {
         openInAppLink(`outpost-item://task/${encodeURIComponent(link.target_id)}`, {
+          label: link.title,
+        });
+      } else if (link.kind === 'note') {
+        openInAppLink(`outpost-item://note/${encodeURIComponent(link.target_id)}`, {
+          label: link.title,
+        });
+      } else if (link.kind === 'file') {
+        openInAppLink(`outpost-item://file/${encodeURIComponent(link.target_id)}`, {
           label: link.title,
         });
       }
@@ -397,12 +458,7 @@ export function TaskLinkPicker({
           {links.map((link) => {
             const key = `${link.kind}:${link.target_id}`;
             const isDeleted = link.status === 'deleted';
-            const isReadOnly = isDeleted || isUnbuiltLinkKind(link.kind);
-            const iconColor = isDeleted
-              ? colors.textMuted
-              : isUnbuiltLinkKind(link.kind)
-                ? colors.textSecondary
-                : colors.accentText;
+            const iconColor = isDeleted ? colors.textMuted : colors.accentText;
             const displayLabel =
               link.kind === 'task' && link.task_ref
                 ? `${link.task_ref} · ${link.title}`
@@ -419,14 +475,14 @@ export function TaskLinkPicker({
                     borderColor: isDeleted
                       ? colors.borderHairline
                       : colors.borderStrong,
-                    backgroundColor: isReadOnly
+                    backgroundColor: isDeleted
                       ? colors.bgSubtle
                       : colors.bgElevated,
                     opacity: isDeleted ? 0.65 : 1,
                   },
                 ]}
               >
-                {isReadOnly ? (
+                {isDeleted ? (
                   <View
                     testID={`task-link-readonly-${link.kind}-${link.target_id}`}
                     style={styles.chipBody}
@@ -438,10 +494,8 @@ export function TaskLinkPicker({
                         typography.caption,
                         styles.chipText,
                         {
-                          color: isDeleted
-                            ? colors.textMuted
-                            : colors.textSecondary,
-                          textDecorationLine: isDeleted ? 'line-through' : 'none',
+                          color: colors.textMuted,
+                          textDecorationLine: 'line-through',
                         },
                       ]}
                     >
@@ -649,9 +703,12 @@ export function TaskLinkPicker({
           ) : (
             <View style={styles.emptyWrap}>
               <Text style={[typography.caption, { color: colors.textMuted }]}>
-                {activeTab === 'email' && !query.trim()
-                  ? 'Type to search emails'
-                  : 'No matching items found'}
+                {remoteError
+                  ? remoteError
+                  : (activeTab === 'email' || activeTab === 'note' || activeTab === 'file') &&
+                      !query.trim()
+                    ? `Type to search ${LINK_PICKER_TABS.find((t) => t.id === activeTab)?.label.toLowerCase() ?? 'items'}`
+                    : 'No matching items found'}
               </Text>
             </View>
           )}
