@@ -6,6 +6,7 @@ import (
 
 	"github.com/danielgtaylor/huma/v2"
 
+	"github.com/tumbleweedlabs/outpost/internal/calendar"
 	"github.com/tumbleweedlabs/outpost/internal/httpx"
 )
 
@@ -65,7 +66,18 @@ func registerConflictResolutions(api huma.API, deps Dependencies) {
 		if err != nil {
 			return nil, calendarError(ctx, deps, err)
 		}
-		return eventJSON(created), nil
+		if deps.Calendar != nil {
+			if calSvc := deps.Calendar(); calSvc != nil {
+				detail, err := calSvc.HydrateEventDetailTx(ctx, q, created, "")
+				if err != nil {
+					return nil, calendarError(ctx, deps, err)
+				}
+				return calendarEventResponseOutput(detail), nil
+			}
+		}
+		out := eventJSON(created)
+		out.Body.AttendeeStatuses = calendar.AttendeeStatusesForOccurrence(created.Ical, "")
+		return out, nil
 	})
 
 	keepAll := syncOperation("keepRemoteSyncConflicts", http.MethodPost, syncConnectionsPath+"/{id}/conflicts/keep-remote", "Keep the provider's copy for every conflict the User saw")

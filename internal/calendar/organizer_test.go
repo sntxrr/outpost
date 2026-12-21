@@ -197,6 +197,70 @@ func TestOrganizeNeverMailsTheOrganizer(t *testing.T) {
 	}
 }
 
+func TestOrganizeWithSelfNeverTargetsSelfCaseInsensitiveOrAlternateIdentities(t *testing.T) {
+	t.Parallel()
+	self := NormalizeSelfAddresses([]string{"ada@outpost.test", "ada.alt@outpost.test", "ada.sync@gmail.com"})
+
+	// Solo event with mixed-case self + alternate workspace identity + synced account -> no invites.
+	solo := organizedEvent(t, "Ada@Outpost.Test", "ADA.ALT@outpost.test", "Ada.Sync@Gmail.COM")
+	gotSolo, err := OrganizeWithSelf("", solo, &ada, self, organizerNow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(gotSolo.Invite) != 0 || len(gotSolo.Update) != 0 || len(gotSolo.Cancel) != 0 {
+		t.Fatalf("solo event targeted recipients: invite=%v update=%v cancel=%v", gotSolo.Invite, gotSolo.Update, gotSolo.Cancel)
+	}
+
+	// Promote solo -> Sent Invitation by adding Bob: only Bob is invited, never self.
+	promoted := patchedEvent(t, solo, Fields{Attendees: []string{"Ada@Outpost.Test", "ADA.ALT@outpost.test", "bob@example.test"}})
+	gotPromote, err := OrganizeWithSelf(solo, promoted, &ada, self, organizerNow.Add(time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(gotPromote.Invite, []string{"bob@example.test"}) || len(gotPromote.Update) != 0 || len(gotPromote.Cancel) != 0 {
+		t.Fatalf("promote: invite=%v update=%v cancel=%v", gotPromote.Invite, gotPromote.Update, gotPromote.Cancel)
+	}
+
+	// Update time: only Bob is updated, never self.
+	later, laterEnd := "2026-12-03T14:00:00", "2026-12-03T15:00:00"
+	moved := patchedEvent(t, gotPromote.Raw, Fields{Start: &later, End: &laterEnd})
+	gotUpdate, err := OrganizeWithSelf(gotPromote.Raw, moved, &ada, self, organizerNow.Add(2*time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(gotUpdate.Update, []string{"bob@example.test"}) || len(gotUpdate.Invite) != 0 || len(gotUpdate.Cancel) != 0 {
+		t.Fatalf("update: invite=%v update=%v cancel=%v", gotUpdate.Invite, gotUpdate.Update, gotUpdate.Cancel)
+	}
+
+	// Revert Sent Invitation -> solo Event (removing Bob while keeping self): only Bob is cancelled, never self.
+	reverted := patchedEvent(t, gotUpdate.Raw, Fields{Attendees: []string{"Ada@Outpost.Test", "ADA.ALT@outpost.test"}})
+	gotRevert, err := OrganizeWithSelf(gotUpdate.Raw, reverted, &ada, self, organizerNow.Add(3*time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(gotRevert.Cancel, []string{"bob@example.test"}) || len(gotRevert.Invite) != 0 || len(gotRevert.Update) != 0 {
+		t.Fatalf("revert: invite=%v update=%v cancel=%v", gotRevert.Invite, gotRevert.Update, gotRevert.Cancel)
+	}
+
+	// Delete solo event with self attendees -> nobody cancelled.
+	gotDelSolo, err := OrganizeWithSelf(reverted, "", &ada, self, organizerNow.Add(4*time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(gotDelSolo.Cancel) != 0 || len(gotDelSolo.Invite) != 0 || len(gotDelSolo.Update) != 0 {
+		t.Fatalf("delete solo: invite=%v update=%v cancel=%v", gotDelSolo.Invite, gotDelSolo.Update, gotDelSolo.Cancel)
+	}
+
+	// Delete sent invitation with self + Bob -> only Bob cancelled.
+	gotDelSent, err := OrganizeWithSelf(gotUpdate.Raw, "", &ada, self, organizerNow.Add(5*time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(gotDelSent.Cancel, []string{"bob@example.test"}) || len(gotDelSent.Invite) != 0 || len(gotDelSent.Update) != 0 {
+		t.Fatalf("delete sent: invite=%v update=%v cancel=%v", gotDelSent.Invite, gotDelSent.Update, gotDelSent.Cancel)
+	}
+}
+
 func TestOrganizeWithoutSendingStillVersionsTheChange(t *testing.T) {
 	first, err := Organize("", organizedEvent(t, "bob@example.test"), &ada, organizerNow)
 	if err != nil {

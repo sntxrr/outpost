@@ -33,19 +33,20 @@ const OutboxKeyPrefix = "imip:"
 // slog.Default) are required so callers cannot pass partial dependency structs
 // with nil function fields.
 type Options struct {
-	Store             *db.Store
-	Crypto            *crypto.Service
-	Jobs              *jobs.Manager
-	Clock             clock.Clock
-	Logger            *slog.Logger
-	AuthorizeMutation httpx.AuthorizeMutationFunc
-	ProviderOutbox    ProviderOutbox
-	InvitationMailer  InvitationMailer
-	FeedFetcher       FeedFetcher
-	ProviderNetwork   outbound.Network
-	OnWorkspaceChange func(wsync.Change)
-	OnSyncStatus      func(workspaceID, connectionID, state, detail string)
-	OnSyncActivity    func(items, errs int64)
+	Store               *db.Store
+	Crypto              *crypto.Service
+	Jobs                *jobs.Manager
+	Clock               clock.Clock
+	Logger              *slog.Logger
+	AuthorizeMutation   httpx.AuthorizeMutationFunc
+	ProviderOutbox      ProviderOutbox
+	InvitationMailer    InvitationMailer
+	FeedFetcher         FeedFetcher
+	SelfAddressResolver SelfAddressResolver
+	ProviderNetwork     outbound.Network
+	OnWorkspaceChange   func(wsync.Change)
+	OnSyncStatus        func(workspaceID, connectionID, state, detail string)
+	OnSyncActivity      func(items, errs int64)
 }
 
 // Service owns stateful Calendar persistence, recurrence mutation, FTS5 search,
@@ -60,6 +61,7 @@ type Service struct {
 	outbox            ProviderOutbox
 	mailer            InvitationMailer
 	feedFetcher       FeedFetcher
+	selfResolver      SelfAddressResolver
 	providerNetwork   outbound.Network
 	onWorkspaceChange func(wsync.Change)
 	onSyncStatus      func(workspaceID, connectionID, state, detail string)
@@ -118,6 +120,7 @@ func NewService(opts Options) (*Service, error) {
 		outbox:            opts.ProviderOutbox,
 		mailer:            opts.InvitationMailer,
 		feedFetcher:       opts.FeedFetcher,
+		selfResolver:      opts.SelfAddressResolver,
 		providerNetwork:   opts.ProviderNetwork,
 		onWorkspaceChange: opts.OnWorkspaceChange,
 		onSyncStatus:      opts.OnSyncStatus,

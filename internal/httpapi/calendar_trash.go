@@ -101,9 +101,7 @@ func registerCalendarTrash(api huma.API, deps Dependencies) {
 		if err != nil {
 			return nil, calendarError(ctx, deps, err)
 		}
-		out := eventJSON(detail.Row)
-		out.Body.LinkedEmail = detail.LinkedEmail
-		return out, nil
+		return calendarEventResponseOutput(detail), nil
 	})
 
 	delOp := calendarOperation("deleteCalendarTrashItem", http.MethodDelete, calendarTrashPath+"/{id}", "Permanently delete a trashed Calendar event")

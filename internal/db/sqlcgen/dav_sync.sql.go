@@ -1957,6 +1957,38 @@ func (q *Queries) ListSyncOAuthApplications(ctx context.Context) ([]SyncOauthApp
 	return items, nil
 }
 
+const listSyncedCalendarAccountAddresses = `-- name: ListSyncedCalendarAccountAddresses :many
+SELECT DISTINCT d.account_label
+FROM sync_connections sc
+JOIN dav_connections d ON d.connection_id = sc.id
+WHERE sc.workspace_id = ? AND sc.kind IN ('caldav', 'google') AND trim(d.account_label) <> ''
+`
+
+// Provider account labels for DAV and Google sync connections in a Workspace,
+// used to match the User's own synced Calendar account addresses.
+func (q *Queries) ListSyncedCalendarAccountAddresses(ctx context.Context, workspaceID string) ([]string, error) {
+	rows, err := q.db.QueryContext(ctx, listSyncedCalendarAccountAddresses, workspaceID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []string{}
+	for rows.Next() {
+		var account_label string
+		if err := rows.Scan(&account_label); err != nil {
+			return nil, err
+		}
+		items = append(items, account_label)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const markDAVCollectionUnavailable = `-- name: MarkDAVCollectionUnavailable :exec
 UPDATE dav_collections SET available = FALSE WHERE workspace_id = ? AND id = ?
 `
