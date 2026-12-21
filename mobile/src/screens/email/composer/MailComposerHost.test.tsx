@@ -1,4 +1,4 @@
-import type { OutpostApiClient } from '@outpost/api-client';
+import { createOutpostClient, type components, type OutpostApiClient } from '@outpost/api-client';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react-native';
 import React from 'react';
@@ -581,7 +581,7 @@ describe('MailComposerHost (Wave 1 #1093)', () => {
     expect(screen.getByTestId('composer-send-checks-confirm')).toBeTruthy();
   });
 
-  it('autocompletes To recipients from Contacts/recent correspondents, swaps signatures via Insert signature picker, and shows inline error on oversized attachments (no Drive in Wave 1)', async () => {
+  it('autocompletes To recipients from Contacts/recent correspondents, swaps signatures via SwipeDismissSheet picker, offers Attach from Drive, and shows inline error on oversized local attachments', async () => {
     const searchMock = jest.fn(async () => [
       {
         address: 'sarah.chen@example.com',
@@ -625,17 +625,19 @@ describe('MailComposerHost (Wave 1 #1093)', () => {
     await fireEvent.press(screen.getByTestId('composer-suggestion-to-sarah.chen@example.com'));
     expect(screen.getByTestId('composer-chip-to-sarah.chen@example.com')).toBeTruthy();
 
-    // Insert signature picker -> select No signature
+    // Insert signature picker -> rendered on SwipeDismissSheet -> select No signature
     await fireEvent.press(screen.getByTestId('composer-signature-change'));
     expect(screen.getByTestId('composer-signature-picker')).toBeTruthy();
+    expect(screen.getByTestId('composer-signature-picker-grab-handle')).toBeTruthy();
     await fireEvent.press(screen.getByTestId('composer-signature-option-none'));
     expect(screen.queryByTestId('composer-signature-preview')).toBeNull();
 
-    // Attachment source sheet omits Drive in Wave 1 and surfaces clear inline size error
+    // Attachment source sheet is rendered on SwipeDismissSheet, includes Attach from Drive, and surfaces clear inline size error
     await fireEvent.press(screen.getByTestId('composer-attach-button'));
     const attachPicker = screen.getByTestId('composer-attach-picker');
     expect(attachPicker).toBeTruthy();
-    expect(within(attachPicker).queryByText(/drive/i)).toBeNull();
+    expect(screen.getByTestId('composer-attach-picker-grab-handle')).toBeTruthy();
+    expect(within(attachPicker).getByTestId('composer-attach-drive')).toBeTruthy();
     await fireEvent.press(screen.getByTestId('composer-attach-document'));
 
     await waitFor(() => {
@@ -754,5 +756,214 @@ describe('MailComposerHost (Wave 1 #1093)', () => {
     await fireEvent.press(screen.getByTestId('composer-minimize-bar-close'));
     expect(screen.queryByTestId('composer-minimize-bar')).toBeNull();
     expect(deleteSpy).not.toHaveBeenCalled();
+  });
+
+  it('attaches files from Drive via DriveFilePickerSheet, surfaces over-limit errors cleanly, and disables Attach from Drive offline', async () => {
+    const driveRoot: components['schemas']['Item'][] = [
+      {
+        id: 'fld_docs',
+        kind: 'folder',
+        name: 'Docs',
+        path: 'Docs',
+        hidden: false,
+        starred: false,
+        size_bytes: 0,
+      },
+      {
+        id: 'itm_over_server',
+        kind: 'file',
+        name: 'ServerRejected.pdf',
+        path: 'ServerRejected.pdf',
+        hidden: false,
+        starred: false,
+        size_bytes: 2 * 1024 * 1024,
+      },
+    ];
+    const driveDocs: components['schemas']['Item'][] = [
+      {
+        id: 'itm_brief',
+        kind: 'file',
+        name: 'Brief.pdf',
+        path: 'Docs/Brief.pdf',
+        hidden: false,
+        starred: false,
+        size_bytes: 42_000,
+      },
+    ];
+    const fromDriveCalls: { draftId: string; itemId: string }[] = [];
+    let failTransientOnce = true;
+    const fakeFetch: typeof fetch = async (input, init) => {
+      const req = input instanceof Request ? input : null;
+      const url = new URL(req ? req.url : String(input));
+      const method = (req ? req.method : init?.method ?? 'GET').toUpperCase();
+      const readJsonBody = async <T,>(): Promise<T> => {
+        const raw = req ? await req.text() : init?.body ? String(init.body) : '';
+        return (raw ? JSON.parse(raw) : {}) as T;
+      };
+      if (url.pathname === '/api/v1/drive/items') {
+        const parentId = url.searchParams.get('parent_id');
+        return new Response(
+          JSON.stringify({
+            items:
+              parentId === 'fld_docs'
+                ? [
+                    ...driveDocs,
+                    {
+                      id: 'itm_notes',
+                      kind: 'file',
+                      name: 'Notes.txt',
+                      path: 'Docs/Notes.txt',
+                      hidden: false,
+                      starred: false,
+                      size_bytes: 1_024,
+                    },
+                  ]
+                : driveRoot,
+            has_more: false,
+            next_cursor: null,
+            breadcrumbs: [],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      if (url.pathname === '/api/v1/mail/drafts' && method === 'POST') {
+        return new Response(
+          JSON.stringify({
+            id: 'drf_drive_1',
+            etag: '"drf-1"',
+            account_id: WORK_ACCOUNT.id,
+            identity_id: WORK_IDENTITY.id,
+            to: [],
+            cc: [],
+            bcc: [],
+            subject: '',
+            plain_text: false,
+            body_html: '<p></p>',
+            quote_html: '',
+            attachments: [],
+            created_at: '2026-12-20T00:00:00Z',
+            updated_at: '2026-12-20T00:00:00Z',
+          }),
+          { status: 201, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      if (url.pathname === '/api/v1/mail/drafts/drf_drive_1/attachments/from-drive') {
+        const body = await readJsonBody<{ item_id: string }>();
+        fromDriveCalls.push({ draftId: 'drf_drive_1', itemId: body.item_id });
+        if (body.item_id === 'itm_over_server') {
+          return new Response(
+            JSON.stringify({
+              code: 'message_too_large',
+              detail: 'Message would exceed the 25 MB account limit.',
+              share_link_available: true,
+            }),
+            { status: 422, headers: { 'content-type': 'application/problem+json' } },
+          );
+        }
+        if (body.item_id === 'itm_notes' && failTransientOnce) {
+          failTransientOnce = false;
+          return new Response(
+            JSON.stringify({
+              detail: 'Temporary storage error.',
+            }),
+            { status: 503, headers: { 'content-type': 'application/problem+json' } },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            id: body.item_id === 'itm_notes' ? 'att_drive_2' : 'att_drive_1',
+            filename: body.item_id === 'itm_notes' ? 'Notes.txt' : 'Brief.pdf',
+            content_type: body.item_id === 'itm_notes' ? 'text/plain' : 'application/pdf',
+            size_bytes: body.item_id === 'itm_notes' ? 1_024 : 42_000,
+            inline: false,
+            content_url: `/api/v1/mail/drafts/drf_drive_1/attachments/${body.item_id === 'itm_notes' ? 'att_drive_2' : 'att_drive_1'}`,
+          }),
+          { status: 201, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      return new Response(JSON.stringify({ title: 'Not found' }), { status: 404 });
+    };
+
+    const apiClient = createOutpostClient({
+      baseUrl: 'https://outpost.example.test',
+      fetch: fakeFetch,
+    });
+
+    await renderHost({
+      width: 390,
+      height: 844,
+      hostProps: {
+        apiClient,
+        isOfflineOverride: false,
+      },
+    });
+
+    await act(async () => {
+      openComposer({ mode: 'new', accountId: WORK_ACCOUNT.id, source: 'email' });
+    });
+
+    // 1. Open Attach -> Attach from Drive -> browse Docs -> select Brief.pdf + Notes.txt
+    //    Notes.txt fails once transiently -> reports "Attached 1 of 2" -> retry attaches ONLY Notes.txt (no duplicate Brief.pdf)
+    await fireEvent.press(screen.getByTestId('composer-attach-button'));
+    await fireEvent.press(screen.getByTestId('composer-attach-drive'));
+    await fireEvent.press(await screen.findByTestId('composer-drive-file-picker-item-fld_docs'));
+    await fireEvent.press(await screen.findByTestId('composer-drive-file-picker-item-itm_brief'));
+    await fireEvent.press(screen.getByTestId('composer-drive-file-picker-item-itm_notes'));
+    await fireEvent.press(screen.getByTestId('composer-drive-file-picker-confirm'));
+
+    await waitFor(() => {
+      expect(screen.getByTestId('composer-drive-file-picker-error')).toBeTruthy();
+    });
+    expect(screen.getByTestId('composer-drive-file-picker-error').props.children).toMatch(
+      /Attached 1 of 2 files.*Temporary storage error/i,
+    );
+
+    // Retry confirm -> skips already-attached Brief.pdf and finishes Notes.txt
+    await fireEvent.press(screen.getByTestId('composer-drive-file-picker-confirm'));
+    await waitFor(() => {
+      expect(screen.getByTestId('composer-attachment-att_drive_1')).toBeTruthy();
+      expect(screen.getByTestId('composer-attachment-att_drive_2')).toBeTruthy();
+    });
+    expect(screen.getByText('Brief.pdf')).toBeTruthy();
+    expect(screen.getByText('Notes.txt')).toBeTruthy();
+    expect(fromDriveCalls).toEqual([
+      { draftId: 'drf_drive_1', itemId: 'itm_brief' },
+      { draftId: 'drf_drive_1', itemId: 'itm_notes' },
+      { draftId: 'drf_drive_1', itemId: 'itm_notes' },
+    ]);
+
+    // 2. Server 422 message_too_large shows clean error inside DriveFilePickerSheet without duplicating composer-size-error
+    await fireEvent.press(screen.getByTestId('composer-attach-button'));
+    await fireEvent.press(screen.getByTestId('composer-attach-drive'));
+    await fireEvent.press(
+      await screen.findByTestId('composer-drive-file-picker-item-itm_over_server'),
+    );
+    await fireEvent.press(screen.getByTestId('composer-drive-file-picker-confirm'));
+    await waitFor(() => {
+      expect(screen.getByTestId('composer-drive-file-picker-error')).toBeTruthy();
+    });
+    expect(screen.getByTestId('composer-drive-file-picker-error').props.children).toBe(
+      'Message would exceed the 25 MB account limit.',
+    );
+    expect(screen.queryByTestId('composer-size-error')).toBeNull();
+
+    // 3. Offline disables Attach from Drive option
+    await cleanup();
+    resetComposerBus();
+    await renderHost({
+      width: 390,
+      height: 844,
+      hostProps: {
+        apiClient,
+        isOfflineOverride: true,
+      },
+    });
+    await act(async () => {
+      openComposer({ mode: 'new', accountId: WORK_ACCOUNT.id, source: 'email' });
+    });
+    await fireEvent.press(screen.getByTestId('composer-attach-button'));
+    expect(screen.getByTestId('composer-attach-drive').props.accessibilityState?.disabled).toBe(
+      true,
+    );
   });
 });

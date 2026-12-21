@@ -25,7 +25,6 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   ActivityIndicator,
   Linking,
-  Platform,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -33,6 +32,8 @@ import {
   View,
 } from 'react-native';
 
+import type { CapabilitySource } from '@/auth/capabilities';
+import { useMapsHandoff, type MapsHandoffDeps } from '@/calendar-primitives/maps-handoff';
 import { useOptionalCoreRuntime, useOptionalMobileRuntime } from '@/core';
 import {
   openComposer,
@@ -45,8 +46,8 @@ import { AddToTasksSheet } from '@/screens/tasks/AddToTasksSheet';
 import { LinkedTasksSection } from '@/screens/tasks/LinkedTasksSection';
 import type { CacheStore } from '@/storage';
 import {
-  resolveScopedCacheTargetFile,
-  safeDeleteExpoFile,
+  removeScopedCacheFile,
+  writeScopedCacheFile,
 } from '@/storage/scoped-cache-file';
 import { PersonAvatar } from '@/surfaces';
 import { useTheme } from '@/theme';
@@ -54,7 +55,6 @@ import { useTheme } from '@/theme';
 import {
   OFFLINE_CONTACTS_EDIT_MESSAGE,
   addContactMailVIP,
-  buildMapsAddressUrl,
   buildPhoneSmsUrl,
   buildPhoneTelUrl,
   buildRecentMailSearchQuery,
@@ -134,8 +134,12 @@ export interface ContactDetailPaneProps {
   ) => void | Promise<void>;
   readonly onShowAllInMail?: (searchQuery: string) => void;
   readonly onOpenMailMessage?: (hit: MailSearchHit) => void;
-  /** Injectable URL opener for `tel:`, `sms:`, and Maps links. */
+  /** Injectable URL opener for `tel:` and `sms:` links. */
   readonly openUrl?: (url: string) => Promise<void>;
+  /** Injectable Maps handoff for Address taps (defaults to the system Maps apps). */
+  readonly mapsHandoffDeps?: MapsHandoffDeps;
+  /** Optional server capabilities override (defaults to the signed-in session's). */
+  readonly capabilities?: CapabilitySource;
   /** Injectable browser opener for website / social profile links. */
   readonly openWebBrowser?: (url: string) => Promise<void>;
   /** Injectable clipboard writer (defaults to `expo-clipboard`). */
@@ -222,7 +226,7 @@ function buildChoiceLabel(detail: ContactDetailField, value: string): string {
  * - Tap-to-act + Copy (`expo-clipboard`) on every field
  * - Group membership chips (`+` / `×` when writable) + read-only `"Imported categories"`
  * - Recent Mail (top 5 + `"Show all in Mail"`)
- * - Linked Tasks rendered via `#1085` `UnbuiltAppLinkChip`
+ * - Linked Tasks rendered via `LinkedTasksSection` (routing through `OverlayDetailHost`)
  * - Read-only Address Book lock/banner hiding Edit/Delete/Move/Group-edit while
  *   keeping Copy to writable book, Export `.vcf`, Call/SMS/Email, and `Mail VIP` active
  */
@@ -244,6 +248,8 @@ export function ContactDetailPane({
   onShowAllInMail,
   onOpenMailMessage,
   openUrl = defaultOpenUrl,
+  mapsHandoffDeps,
+  capabilities,
   openWebBrowser = defaultOpenWebBrowser,
   copyToClipboard = defaultCopyToClipboard,
   exportVCard,
@@ -253,9 +259,16 @@ export function ContactDetailPane({
   const coreRuntime = useOptionalCoreRuntime();
   const mobileRuntime = useOptionalMobileRuntime();
   const automaticCacheDir = mobileRuntime?.storage?.layout.automaticCacheDir;
+  const automaticFileCache = mobileRuntime?.automaticFileCache;
   const queryClient = useQueryClient();
   const { theme } = useTheme();
   const { colors, radii, spacing, surfaceMetrics, typography } = theme;
+  // Address → Maps is an optional external call: it follows the User's synced
+  // `external_lookups_enabled` and the Admin ceiling, like Calendar locations and web.
+  const { enabled: mapsEnabled, openLocation: openAddressInMaps } = useMapsHandoff(mapsHandoffDeps, {
+    apiClient,
+    capabilities,
+  });
 
   const isOffline =
     isOfflineProp !== undefined
@@ -320,7 +333,9 @@ export function ContactDetailPane({
   const membershipsQuery = useContactMembershipsQuery(apiClient, contactId, !isOffline);
   const mailAccountsQuery = useMailAccountsQuery(apiClient, !trashed && !isOffline);
   const hasMailAccount = !trashed && (mailAccountsQuery.data?.length ?? 0) > 0;
-  const mailVipsQuery = useMailVIPsQuery(apiClient, hasMailAccount && !isOffline);
+  // Fetch Mail VIPs in parallel with Mail accounts so the VIP toggle does not wait
+  // on a serial two-hop waterfall (`showMailVip` still gates on `hasMailAccount`).
+  const mailVipsQuery = useMailVIPsQuery(apiClient, !trashed && !isOffline);
 
   const rawDetails = useMemo(
     () => resolvedDetail?.details ?? [],
@@ -625,7 +640,8 @@ export function ContactDetailPane({
     }
     setExportBusy(true);
     setActionError(null);
-    let tempFile: ReturnType<typeof resolveScopedCacheTargetFile> | null = null;
+    let tempFilename: string | null = null;
+    let tempFile: Awaited<ReturnType<typeof writeScopedCacheFile>>['file'] = null;
     try {
       if (exportVCard) {
         await exportVCard(contactId, displayName);
@@ -636,16 +652,19 @@ export function ContactDetailPane({
         return;
       }
       const vcardText = await exportContactVCard(apiClient, contactId);
-      const filename = sanitizeVCardFilename(displayName, contactId);
-      tempFile = resolveScopedCacheTargetFile(
+      tempFilename = sanitizeVCardFilename(displayName, contactId);
+      const written = await writeScopedCacheFile({
+        automaticCache: automaticFileCache,
         automaticCacheDir,
-        'exports',
-        filename,
-      );
-      tempFile.write(vcardText);
+        subDir: 'exports',
+        filename: tempFilename,
+        bytes: new TextEncoder().encode(vcardText),
+        mimeType: 'text/vcard',
+      });
+      tempFile = written.file;
       const available = await Sharing.isAvailableAsync();
       if (available) {
-        await Sharing.shareAsync(tempFile.uri, {
+        await Sharing.shareAsync(written.uri, {
           mimeType: 'text/vcard',
           UTI: 'public.vcard',
           dialogTitle: `Export ${displayName}`,
@@ -654,12 +673,20 @@ export function ContactDetailPane({
     } catch (err) {
       setActionError(err instanceof Error ? err.message : 'Could not export vCard.');
     } finally {
-      safeDeleteExpoFile(tempFile);
+      if (tempFilename) {
+        await removeScopedCacheFile({
+          automaticCache: automaticFileCache,
+          subDir: 'exports',
+          filename: tempFilename,
+          file: tempFile,
+        }).catch(() => undefined);
+      }
       setExportBusy(false);
     }
   }, [
     apiClient,
     automaticCacheDir,
+    automaticFileCache,
     contactId,
     displayName,
     exportBusy,
@@ -1379,10 +1406,10 @@ export function ContactDetailPane({
               if (detail.kind === 'ADR' || detail.address) {
                 displayValue = formatAddressLines(detail.address) || detail.value;
                 copyText = displayValue;
-                const mapsUrl = buildMapsAddressUrl(displayValue, Platform.OS);
-                if (mapsUrl) {
+                const addressText = displayValue;
+                if (mapsEnabled && addressText.trim()) {
                   onAct = () => {
-                    void openUrl(mapsUrl).catch(() => undefined);
+                    void openAddressInMaps(addressText).catch(() => undefined);
                   };
                 }
               } else if (detail.kind === 'EMAIL') {

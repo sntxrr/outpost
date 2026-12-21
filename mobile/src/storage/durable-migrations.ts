@@ -196,6 +196,157 @@ export const DURABLE_MIGRATIONS: readonly DurableMigration[] = [
         ON task_description_conflicts (detected_at DESC, task_id ASC);
     `,
   },
+  {
+    version: 5,
+    name: '0005_wave3_notes_drive_offline',
+    sql: `
+      -- 1. Rebuild upload_jobs: SQLite cannot widen a CHECK constraint in place.
+      -- Legacy rows carry no collision choice, so they take the unattended
+      -- keep_both policy, and rows past the 5 MiB simple-upload limit (or with a
+      -- tus session already open) move to the tus tier.
+      CREATE TABLE upload_jobs_v5 (
+        id TEXT PRIMARY KEY,
+        local_rel_path TEXT NOT NULL,
+        target_parent_id TEXT,
+        filename TEXT NOT NULL,
+        mime_type TEXT,
+        byte_size INTEGER NOT NULL,
+        bytes_uploaded INTEGER NOT NULL DEFAULT 0,
+        tus_upload_url TEXT,
+        idempotency_key TEXT NOT NULL UNIQUE,
+        status TEXT NOT NULL CHECK (status IN (
+          'queued', 'uploading', 'paused', 'waiting_wifi', 'collision',
+          'needs_retry', 'cancelled', 'failed', 'completed'
+        )),
+        tier TEXT NOT NULL CHECK (tier IN ('simple', 'tus')),
+        collision_policy TEXT NOT NULL DEFAULT 'create_only'
+          CHECK (collision_policy IN ('create_only', 'keep_both', 'replace')),
+        if_match TEXT,
+        interactive INTEGER NOT NULL DEFAULT 1 CHECK (interactive IN (0, 1)),
+        target_item_id TEXT,
+        attempt_count INTEGER NOT NULL DEFAULT 0,
+        last_error TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      INSERT INTO upload_jobs_v5 (
+        id, local_rel_path, target_parent_id, filename, mime_type, byte_size,
+        bytes_uploaded, tus_upload_url, idempotency_key, status, tier,
+        collision_policy, if_match, interactive, target_item_id, attempt_count,
+        last_error, created_at, updated_at
+      )
+      SELECT
+        id, local_rel_path, target_parent_id, filename, mime_type, byte_size,
+        bytes_uploaded, tus_upload_url, idempotency_key, status,
+        CASE WHEN tus_upload_url IS NOT NULL OR byte_size > 5242880 THEN 'tus' ELSE 'simple' END,
+        'keep_both', NULL, 0, NULL, attempt_count, last_error, created_at, updated_at
+      FROM upload_jobs;
+
+      DROP TABLE upload_jobs;
+      ALTER TABLE upload_jobs_v5 RENAME TO upload_jobs;
+
+      CREATE INDEX IF NOT EXISTS idx_upload_jobs_status_created
+        ON upload_jobs (status, created_at);
+
+      -- 2. Available Offline per-file inventory and the durable download queue.
+      -- A file can sit under several marks at once (its own file mark and one or
+      -- more folder marks), so the inventory is keyed by (mark, item).
+      CREATE TABLE IF NOT EXISTS available_offline_files (
+        mark_item_id TEXT NOT NULL
+          REFERENCES available_offline_marks (item_id) ON DELETE CASCADE,
+        item_id TEXT NOT NULL,
+        local_rel_path TEXT NOT NULL,
+        content_etag TEXT,
+        byte_size INTEGER NOT NULL DEFAULT 0 CHECK (byte_size >= 0),
+        sync_status TEXT NOT NULL DEFAULT 'pending'
+          CHECK (sync_status IN ('pending', 'downloading', 'synced', 'stale', 'failed')),
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (mark_item_id, item_id)
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_available_offline_files_item
+        ON available_offline_files (item_id);
+
+      CREATE TABLE IF NOT EXISTS download_jobs (
+        id TEXT PRIMARY KEY,
+        mark_item_id TEXT NOT NULL
+          REFERENCES available_offline_marks (item_id) ON DELETE CASCADE,
+        item_id TEXT NOT NULL,
+        local_rel_path TEXT NOT NULL,
+        content_etag TEXT,
+        byte_size INTEGER NOT NULL DEFAULT 0 CHECK (byte_size >= 0),
+        bytes_downloaded INTEGER NOT NULL DEFAULT 0 CHECK (bytes_downloaded >= 0),
+        status TEXT NOT NULL CHECK (status IN (
+          'queued', 'downloading', 'paused', 'waiting_wifi', 'needs_retry',
+          'cancelled', 'failed', 'completed'
+        )),
+        native_task_id TEXT,
+        attempt_count INTEGER NOT NULL DEFAULT 0,
+        last_error TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_download_jobs_status_created
+        ON download_jobs (status, created_at);
+
+      -- One live download per Drive item, however many marks cover it.
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_download_jobs_active_item
+        ON download_jobs (item_id)
+        WHERE status IN ('queued', 'downloading', 'paused', 'waiting_wifi', 'needs_retry');
+
+      -- 3. Notes Pending Changes: temporary local Note IDs remapped to server
+      -- itm_ IDs (plus the last known ETag), and two-version 412 snapshots for
+      -- Notes and the Scratchpad.
+      CREATE TABLE IF NOT EXISTS note_pending_links (
+        local_id TEXT PRIMARY KEY,
+        server_id TEXT,
+        etag TEXT,
+        etag_trusted INTEGER NOT NULL DEFAULT 0 CHECK (etag_trusted IN (0, 1)),
+        create_dispatched INTEGER NOT NULL DEFAULT 0 CHECK (create_dispatched IN (0, 1)),
+        create_idempotency_key TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_note_pending_links_server_id
+        ON note_pending_links (server_id)
+        WHERE server_id IS NOT NULL;
+
+      CREATE TABLE IF NOT EXISTS note_conflicts (
+        pending_change_id TEXT PRIMARY KEY,
+        target_kind TEXT NOT NULL CHECK (target_kind IN ('note', 'scratchpad')),
+        note_id TEXT,
+        title TEXT,
+        base_etag TEXT,
+        server_etag TEXT,
+        local_content TEXT NOT NULL,
+        server_content TEXT NOT NULL,
+        base_content TEXT,
+        detected_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        CHECK ((target_kind = 'note') = (note_id IS NOT NULL))
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_note_conflicts_note
+        ON note_conflicts (note_id, detected_at DESC);
+    `,
+  },
+  {
+    version: 6,
+    name: '0006_device_settings',
+    sql: `
+      -- Settings that belong to this device and this signed-in account, such as
+      -- "Allow large transfers over cellular". Clearing the cache never touches
+      -- them; signing out wipes them with the rest of durable.db.
+      CREATE TABLE IF NOT EXISTS device_settings (
+        key TEXT PRIMARY KEY,
+        value_json TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+    `,
+  },
 ] as const;
 
 export const CURRENT_DURABLE_SCHEMA_VERSION =

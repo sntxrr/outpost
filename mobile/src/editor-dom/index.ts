@@ -18,10 +18,16 @@ export {
   type DomEditorThemeTokens,
 } from './theme-tokens';
 export {
+  MAX_WARM_DOM_HOSTS,
   WarmDomEditorHost,
   createSecureDomProps,
+  createWarmDomHostRegistry,
+  useWarmDomHostSlot,
   useWarmDomLifecycle,
+  warmDomHostRegistry,
   type SecureDomPropsOptions,
+  type WarmDomHostRegistry,
+  type WarmDomHostSlot,
   type WarmDomEditorHostProps,
   type WarmDomLifecycleState,
 } from './warm-host';

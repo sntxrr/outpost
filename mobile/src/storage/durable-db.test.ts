@@ -16,6 +16,8 @@ import {
   DurableStagingPathError,
   UnsupportedInlineImageTypeError,
 } from './durable-staging';
+import { createDurableAvailableOfflineStore } from './available-offline-store';
+import { createDurableNotesStagingStore } from './durable-notes-staging';
 import { createDurableWave2StagingStore } from './durable-wave2-staging';
 import {
   createNodeBinaryFileStore,
@@ -427,6 +429,223 @@ INSERT INTO mail_staged_attachments (
 PRAGMA user_version = 3;
 `;
 
+/**
+ * Independent frozen v4 (Wave 2) durable database fixture. Kept as a literal
+ * independent of DURABLE_MIGRATIONS so the v4 -> v5 upgrade test proves real
+ * forward compatibility for devices already running Wave 2 (ADR-0036).
+ */
+const FROZEN_V4_FIXTURE_SQL = `
+PRAGMA journal_mode = WAL;
+PRAGMA synchronous = FULL;
+PRAGMA foreign_keys = ON;
+
+CREATE TABLE schema_migrations (
+  version INTEGER PRIMARY KEY,
+  name TEXT NOT NULL,
+  applied_at TEXT NOT NULL
+);
+
+CREATE TABLE pending_changes (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  id TEXT NOT NULL UNIQUE,
+  item_key TEXT NOT NULL,
+  entity_type TEXT NOT NULL,
+  entity_id TEXT NOT NULL,
+  action TEXT NOT NULL,
+  payload_json TEXT NOT NULL,
+  idempotency_key TEXT NOT NULL UNIQUE,
+  if_match TEXT,
+  status TEXT NOT NULL CHECK (status IN ('pending', 'in_flight', 'failed', 'conflict', 'waiting_user')),
+  attempt_count INTEGER NOT NULL DEFAULT 0,
+  last_error TEXT,
+  last_error_code TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  last_attempt_at TEXT,
+  next_retry_at TEXT,
+  display_label TEXT
+);
+
+CREATE INDEX idx_pending_changes_item_seq ON pending_changes (item_key, seq);
+CREATE INDEX idx_pending_changes_status_seq ON pending_changes (status, seq);
+CREATE INDEX idx_pending_changes_status_retry ON pending_changes (status, next_retry_at, seq);
+
+CREATE TABLE available_offline_marks (
+  item_id TEXT PRIMARY KEY,
+  item_kind TEXT NOT NULL CHECK (item_kind IN ('file', 'folder')),
+  local_rel_path TEXT,
+  etag TEXT,
+  marked_at TEXT NOT NULL,
+  synced_at TEXT
+);
+
+CREATE TABLE upload_jobs (
+  id TEXT PRIMARY KEY,
+  local_rel_path TEXT NOT NULL,
+  target_parent_id TEXT,
+  filename TEXT NOT NULL,
+  mime_type TEXT,
+  byte_size INTEGER NOT NULL,
+  bytes_uploaded INTEGER NOT NULL DEFAULT 0,
+  tus_upload_url TEXT,
+  idempotency_key TEXT NOT NULL UNIQUE,
+  status TEXT NOT NULL CHECK (status IN ('queued', 'uploading', 'paused', 'failed', 'completed')),
+  attempt_count INTEGER NOT NULL DEFAULT 0,
+  last_error TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE INDEX idx_upload_jobs_status_created ON upload_jobs (status, created_at);
+
+CREATE TABLE mail_pending_drafts (
+  local_draft_id TEXT PRIMARY KEY,
+  server_draft_id TEXT,
+  etag TEXT,
+  etag_trusted INTEGER NOT NULL DEFAULT 0 CHECK (etag_trusted IN (0, 1)),
+  create_dispatched INTEGER NOT NULL DEFAULT 0 CHECK (create_dispatched IN (0, 1)),
+  create_idempotency_key TEXT,
+  send_idempotency_key TEXT,
+  has_calendar_invite INTEGER NOT NULL DEFAULT 0 CHECK (has_calendar_invite IN (0, 1)),
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE UNIQUE INDEX idx_mail_pending_drafts_server_id
+  ON mail_pending_drafts (server_draft_id)
+  WHERE server_draft_id IS NOT NULL;
+
+CREATE TABLE mail_staged_attachments (
+  id TEXT PRIMARY KEY,
+  draft_local_key TEXT NOT NULL,
+  pending_change_id TEXT,
+  placeholder_id TEXT,
+  local_rel_path TEXT NOT NULL UNIQUE,
+  filename TEXT NOT NULL,
+  content_type TEXT NOT NULL,
+  byte_size INTEGER NOT NULL CHECK (byte_size >= 0),
+  is_inline INTEGER NOT NULL DEFAULT 0 CHECK (is_inline IN (0, 1)),
+  width INTEGER,
+  height INTEGER,
+  server_draft_id TEXT,
+  server_attachment_id TEXT,
+  server_content_url TEXT,
+  status TEXT NOT NULL DEFAULT 'staged' CHECK (status IN ('staged', 'uploading', 'uploaded', 'failed')),
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE INDEX idx_mail_staged_attachments_draft
+  ON mail_staged_attachments (draft_local_key, created_at);
+CREATE INDEX idx_mail_staged_attachments_pending
+  ON mail_staged_attachments (pending_change_id);
+
+CREATE TABLE wave2_pending_entity_links (
+  entity_type TEXT NOT NULL CHECK (entity_type IN ('calendar_event', 'task')),
+  local_id TEXT NOT NULL,
+  server_id TEXT,
+  etag TEXT,
+  etag_trusted INTEGER NOT NULL DEFAULT 0 CHECK (etag_trusted IN (0, 1)),
+  create_dispatched INTEGER NOT NULL DEFAULT 0 CHECK (create_dispatched IN (0, 1)),
+  create_idempotency_key TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (entity_type, local_id)
+);
+
+CREATE UNIQUE INDEX idx_wave2_pending_entity_links_server_id
+  ON wave2_pending_entity_links (entity_type, server_id)
+  WHERE server_id IS NOT NULL;
+
+CREATE TABLE task_description_conflicts (
+  task_id TEXT PRIMARY KEY,
+  pending_change_id TEXT NOT NULL UNIQUE,
+  base_etag TEXT,
+  server_etag TEXT,
+  local_description TEXT NOT NULL,
+  server_description TEXT NOT NULL,
+  base_description TEXT,
+  detected_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE INDEX idx_task_description_conflicts_detected
+  ON task_description_conflicts (detected_at DESC, task_id ASC);
+
+INSERT INTO schema_migrations (version, name, applied_at) VALUES
+  (1, '0001_initial_pending_changes', '2026-11-01T08:00:00.000Z'),
+  (2, '0002_durable_retry_and_offline_tables', '2026-12-01T09:00:00.000Z'),
+  (3, '0003_wave1_mail_pending_staging', '2026-12-19T12:00:00.000Z'),
+  (4, '0004_wave2_calendar_tasks_pending', '2026-12-20T06:30:00.000Z');
+
+INSERT INTO pending_changes (
+  id, item_key, entity_type, entity_id, action, payload_json,
+  idempotency_key, if_match, status, attempt_count, last_error, last_error_code,
+  last_attempt_at, next_retry_at, display_label, created_at, updated_at
+) VALUES
+  (
+    'chg_v4_task_desc', 'task:local_tsk_v4', 'task', 'local_tsk_v4',
+    'tasks.task.description_update', '{"localTaskId":"local_tsk_v4","description":"offline prose"}',
+    '77777777-7777-4777-8777-777777777777', '"tsk-v4-1"', 'conflict', 1,
+    'Task description changed on another device.', 'task_description_conflict',
+    '2026-12-20T07:00:00.000Z', NULL, 'Update task description',
+    '2026-12-20T06:50:00.000Z', '2026-12-20T07:00:00.000Z'
+  ),
+  (
+    'chg_v4_mail_archive', 'mail_msg:msg_404', 'mail_message', 'msg_404',
+    'mail.triage.archive', '{"messageIds":["msg_404"]}',
+    '88888888-8888-4888-8888-888888888888', NULL, 'pending', 0, NULL, NULL,
+    NULL, NULL, 'Archive message', '2026-12-20T06:55:00.000Z', '2026-12-20T06:55:00.000Z'
+  );
+
+INSERT INTO available_offline_marks (item_id, item_kind, local_rel_path, etag, marked_at, synced_at) VALUES
+  ('itm_v4_file', 'file', 'available-offline/itm_v4_file/report.pdf', '"file-e1"', '2026-12-10T10:00:00.000Z', '2026-12-10T10:05:00.000Z'),
+  ('itm_v4_folder', 'folder', NULL, NULL, '2026-12-11T11:00:00.000Z', NULL);
+
+INSERT INTO upload_jobs (
+  id, local_rel_path, target_parent_id, filename, mime_type, byte_size, bytes_uploaded,
+  tus_upload_url, idempotency_key, status, attempt_count, last_error, created_at, updated_at
+) VALUES
+  (
+    'upl_v4_small', 'pending-uploads/upl_v4_small/photo.jpg', 'itm_parent', 'photo.jpg', 'image/jpeg',
+    1048576, 0, NULL, '99999999-9999-4999-8999-999999999991', 'queued', 0, NULL,
+    '2026-12-20T05:00:00.000Z', '2026-12-20T05:00:00.000Z'
+  ),
+  (
+    'upl_v4_large', 'pending-uploads/upl_v4_large/video.mov', NULL, 'video.mov', 'video/quicktime',
+    52428800, 16777216, 'https://outpost.example.test/api/v1/uploads/upl_srv_1',
+    '99999999-9999-4999-8999-999999999992', 'paused', 2, 'network lost',
+    '2026-12-20T05:10:00.000Z', '2026-12-20T05:20:00.000Z'
+  );
+
+INSERT INTO mail_pending_drafts (
+  local_draft_id, server_draft_id, etag, etag_trusted, create_dispatched,
+  create_idempotency_key, send_idempotency_key, has_calendar_invite, created_at, updated_at
+) VALUES (
+  'local_drf_v4_1', 'drf_srv_v4_1', '"etag-drf-v4"', 1, 1,
+  'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', NULL, 0,
+  '2026-12-20T06:00:00.000Z', '2026-12-20T06:01:00.000Z'
+);
+
+INSERT INTO wave2_pending_entity_links (
+  entity_type, local_id, server_id, etag, etag_trusted, create_dispatched,
+  create_idempotency_key, created_at, updated_at
+) VALUES (
+  'task', 'local_tsk_v4', 'tsk_srv_v4', '"tsk-v4-2"', 0, 1,
+  'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb', '2026-12-20T06:50:00.000Z', '2026-12-20T07:00:00.000Z'
+);
+
+INSERT INTO task_description_conflicts (
+  task_id, pending_change_id, base_etag, server_etag, local_description,
+  server_description, base_description, detected_at, updated_at
+) VALUES (
+  'tsk_srv_v4', 'chg_v4_task_desc', '"tsk-v4-1"', '"tsk-v4-2"', 'offline prose',
+  'desktop prose', 'original prose', '2026-12-20T07:00:00.000Z', '2026-12-20T07:00:00.000Z'
+);
+
+PRAGMA user_version = 4;
+`;
+
 describe('Durable SQLite database and forward-only migrations (ADR-0036)', () => {
   let tempDir: string;
 
@@ -657,15 +876,14 @@ describe('Durable SQLite database and forward-only migrations (ADR-0036)', () =>
     });
 
     try {
-      expect(upgraded.schemaVersion).toBe(4);
-      expect(CURRENT_DURABLE_SCHEMA_VERSION).toBe(4);
+      expect(upgraded.schemaVersion).toBe(CURRENT_DURABLE_SCHEMA_VERSION);
       const userVersion = await upgraded.db.getFirst<{ user_version: number }>(
         'PRAGMA user_version',
       );
-      expect(userVersion?.user_version).toBe(4);
+      expect(userVersion?.user_version).toBe(CURRENT_DURABLE_SCHEMA_VERSION);
 
       const migrations = await upgraded.getAppliedMigrations();
-      expect(migrations).toEqual([
+      expect(migrations.slice(0, 4)).toEqual([
         {
           version: 1,
           name: '0001_initial_pending_changes',
@@ -823,11 +1041,296 @@ describe('Durable SQLite database and forward-only migrations (ADR-0036)', () =>
       await upgraded.close();
     }
 
-    // Re-opening after v3 -> v4 upgrade is idempotent.
+    // Re-opening after the v3 upgrade is idempotent.
     const reopened = await openDurableDatabase({ dbPath: durablePath, driver });
     try {
-      expect(reopened.schemaVersion).toBe(4);
+      expect(reopened.schemaVersion).toBe(CURRENT_DURABLE_SCHEMA_VERSION);
       expect(await reopened.countPendingChanges()).toBe(1);
+    } finally {
+      await reopened.close();
+    }
+  });
+
+  it('upgrades a frozen Wave 2 (v4) fixture durable DB cleanly through v5 and v6 without data loss', async () => {
+    const durablePath = path.join(tempDir, 'durable-v4-fixture.db');
+    const rawFixture = new DatabaseSync(durablePath);
+    try {
+      rawFixture.exec(FROZEN_V4_FIXTURE_SQL);
+    } finally {
+      rawFixture.close();
+    }
+
+    const driver = createNodeSqliteDriver();
+    const upgraded = await openDurableDatabase({
+      dbPath: durablePath,
+      driver,
+      now: () => '2026-12-21T09:00:00.000Z',
+    });
+
+    try {
+      expect(CURRENT_DURABLE_SCHEMA_VERSION).toBe(6);
+      expect(upgraded.schemaVersion).toBe(6);
+      const userVersion = await upgraded.db.getFirst<{ user_version: number }>(
+        'PRAGMA user_version',
+      );
+      expect(userVersion?.user_version).toBe(6);
+      const migrations = await upgraded.getAppliedMigrations();
+      expect(migrations.map((m) => [m.version, m.name, m.appliedAt])).toEqual([
+        [1, '0001_initial_pending_changes', '2026-11-01T08:00:00.000Z'],
+        [2, '0002_durable_retry_and_offline_tables', '2026-12-01T09:00:00.000Z'],
+        [3, '0003_wave1_mail_pending_staging', '2026-12-19T12:00:00.000Z'],
+        [4, '0004_wave2_calendar_tasks_pending', '2026-12-20T06:30:00.000Z'],
+        [5, '0005_wave3_notes_drive_offline', '2026-12-21T09:00:00.000Z'],
+        [6, '0006_device_settings', '2026-12-21T09:00:00.000Z'],
+      ]);
+
+      // Every v4 row survives untouched.
+      const pending = await upgraded.listPendingChanges();
+      expect(pending.map((row) => [row.id, row.status, row.ifMatch])).toEqual([
+        ['chg_v4_task_desc', 'conflict', '"tsk-v4-1"'],
+        ['chg_v4_mail_archive', 'pending', null],
+      ]);
+      const wave2 = createDurableWave2StagingStore({ durableStore: upgraded });
+      expect(await wave2.resolveServerId('task', 'local_tsk_v4')).toBe('tsk_srv_v4');
+      expect(
+        (await wave2.getTaskDescriptionConflictByPendingChangeId('chg_v4_task_desc'))
+          ?.serverDescription,
+      ).toBe('desktop prose');
+      expect(
+        await upgraded.db.getFirst('SELECT server_draft_id FROM mail_pending_drafts'),
+      ).toEqual({ server_draft_id: 'drf_srv_v4_1' });
+
+      // upload_jobs is rebuilt with every row kept and the new columns backfilled.
+      const uploads = await upgraded.db.getAll<Record<string, unknown>>(
+        `SELECT id, status, bytes_uploaded, tus_upload_url, idempotency_key, attempt_count,
+                last_error, tier, collision_policy, if_match, interactive, target_item_id
+         FROM upload_jobs ORDER BY id`,
+      );
+      expect(uploads).toEqual([
+        {
+          id: 'upl_v4_large',
+          status: 'paused',
+          bytes_uploaded: 16777216,
+          tus_upload_url: 'https://outpost.example.test/api/v1/uploads/upl_srv_1',
+          idempotency_key: '99999999-9999-4999-8999-999999999992',
+          attempt_count: 2,
+          last_error: 'network lost',
+          tier: 'tus',
+          collision_policy: 'keep_both',
+          if_match: null,
+          interactive: 0,
+          target_item_id: null,
+        },
+        {
+          id: 'upl_v4_small',
+          status: 'queued',
+          bytes_uploaded: 0,
+          tus_upload_url: null,
+          idempotency_key: '99999999-9999-4999-8999-999999999991',
+          attempt_count: 0,
+          last_error: null,
+          tier: 'simple',
+          collision_policy: 'keep_both',
+          if_match: null,
+          interactive: 0,
+          target_item_id: null,
+        },
+      ]);
+      // The widened status set is accepted; anything else is still refused.
+      for (const status of ['waiting_wifi', 'collision', 'needs_retry', 'cancelled']) {
+        await upgraded.db.run('UPDATE upload_jobs SET status = ? WHERE id = ?', [
+          status,
+          'upl_v4_small',
+        ]);
+      }
+      await expect(
+        upgraded.db.run(`UPDATE upload_jobs SET status = 'exploded' WHERE id = 'upl_v4_small'`),
+      ).rejects.toThrow();
+      await expect(
+        upgraded.db.run(`UPDATE upload_jobs SET tier = 'carrier_pigeon' WHERE id = 'upl_v4_small'`),
+      ).rejects.toThrow();
+      await expect(
+        upgraded.db.run(
+          `INSERT INTO upload_jobs (id, local_rel_path, filename, byte_size, idempotency_key, status, tier, created_at, updated_at)
+           VALUES ('upl_dup', 'p', 'f', 1, '99999999-9999-4999-8999-999999999991', 'queued', 'simple', 'x', 'x')`,
+        ),
+      ).rejects.toThrow();
+      const uploadIndex = await upgraded.db.getFirst<{ name: string }>(
+        `SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_upload_jobs_status_created'`,
+      );
+      expect(uploadIndex?.name).toBe('idx_upload_jobs_status_created');
+
+      // Available Offline: v4 marks stay, and the new inventory + download queue work.
+      const offline = createDurableAvailableOfflineStore({
+        durableStore: upgraded,
+        now: () => '2026-12-21T09:05:00.000Z',
+      });
+      expect((await offline.listMarks()).map((m) => [m.itemId, m.itemKind, m.syncedAt])).toEqual([
+        ['itm_v4_file', 'file', '2026-12-10T10:05:00.000Z'],
+        ['itm_v4_folder', 'folder', null],
+      ]);
+      // The same file is covered by its own file mark and by the marked folder.
+      await offline.upsertFile({
+        markItemId: 'itm_v4_file',
+        itemId: 'itm_v4_file',
+        localRelPath: 'available-offline/itm_v4_file/report.pdf',
+        contentEtag: '"file-e1"',
+        byteSize: 4096,
+        syncStatus: 'synced',
+      });
+      await offline.upsertFile({
+        markItemId: 'itm_v4_folder',
+        itemId: 'itm_v4_file',
+        localRelPath: 'available-offline/itm_v4_file/report.pdf',
+        contentEtag: '"file-e1"',
+        byteSize: 4096,
+        syncStatus: 'synced',
+      });
+      await offline.upsertFile({
+        markItemId: 'itm_v4_folder',
+        itemId: 'itm_child',
+        localRelPath: 'available-offline/itm_child/notes.txt',
+        byteSize: 100,
+      });
+      expect(await offline.totalOfflineBytes()).toBe(4096);
+      expect(await offline.isAvailableOffline('itm_child')).toBe(true);
+      expect(await offline.isAvailableOffline('itm_elsewhere')).toBe(false);
+
+      const job = await offline.enqueueDownloadJob({
+        id: 'dl_1',
+        markItemId: 'itm_v4_folder',
+        itemId: 'itm_child',
+        localRelPath: 'available-offline/itm_child/notes.txt',
+        byteSize: 100,
+        status: 'waiting_wifi',
+      });
+      expect(job).toMatchObject({ id: 'dl_1', status: 'waiting_wifi', bytesDownloaded: 0 });
+      // One live download per item: a second enqueue returns the existing job.
+      const duplicate = await offline.enqueueDownloadJob({
+        id: 'dl_2',
+        markItemId: 'itm_v4_folder',
+        itemId: 'itm_child',
+        localRelPath: 'available-offline/itm_child/notes.txt',
+      });
+      expect(duplicate.id).toBe('dl_1');
+      expect(
+        await offline.updateDownloadJob('dl_1', { status: 'downloading', bytesDownloaded: 50 }),
+      ).toMatchObject({ status: 'downloading', bytesDownloaded: 50 });
+      expect((await offline.listDownloadJobs({ status: 'downloading' })).map((j) => j.id)).toEqual([
+        'dl_1',
+      ]);
+
+      // A refresh started by the folder mark for the file both marks cover.
+      await offline.enqueueDownloadJob({
+        id: 'dl_shared',
+        markItemId: 'itm_v4_folder',
+        itemId: 'itm_v4_file',
+        localRelPath: 'available-offline/itm_v4_file/report.pdf',
+        byteSize: 4096,
+      });
+      // Stale files still hold their old bytes on disk until the refresh lands.
+      await offline.upsertFile({
+        markItemId: 'itm_v4_file',
+        itemId: 'itm_v4_file',
+        localRelPath: 'available-offline/itm_v4_file/report.pdf',
+        byteSize: 4096,
+        syncStatus: 'stale',
+      });
+      await offline.upsertFile({
+        markItemId: 'itm_v4_folder',
+        itemId: 'itm_v4_file',
+        localRelPath: 'available-offline/itm_v4_file/report.pdf',
+        byteSize: 4096,
+        syncStatus: 'stale',
+      });
+      expect(await offline.totalOfflineBytes()).toBe(4096);
+
+      // Removing the folder mark keeps the file the file mark still covers (its live
+      // refresh moves to the file mark), and drops the folder's own inventory and jobs.
+      const removed = await offline.removeMark('itm_v4_folder');
+      expect(removed).toEqual({
+        removed: true,
+        orphanedLocalRelPaths: ['available-offline/itm_child/notes.txt'],
+      });
+      expect(await offline.getDownloadJob('dl_1')).toBeNull();
+      expect(await offline.getDownloadJob('dl_shared')).toMatchObject({
+        markItemId: 'itm_v4_file',
+        status: 'queued',
+      });
+      expect(await offline.isAvailableOffline('itm_child')).toBe(false);
+      expect((await offline.listFilesForItem('itm_v4_file')).map((f) => f.markItemId)).toEqual([
+        'itm_v4_file',
+      ]);
+      expect(await offline.removeMark('itm_v4_file')).toEqual({
+        removed: true,
+        orphanedLocalRelPaths: ['available-offline/itm_v4_file/report.pdf'],
+      });
+      await expect(
+        offline.upsertFile({ markItemId: 'itm_missing', itemId: 'x', localRelPath: 'x' }),
+      ).rejects.toThrow();
+
+      // Notes: temporary local IDs remap to server IDs; 412 snapshots persist.
+      const notes = createDurableNotesStagingStore({
+        durableStore: upgraded,
+        now: () => '2026-12-21T09:10:00.000Z',
+      });
+      await notes.upsertLink({
+        localId: 'local_note_1',
+        createDispatched: true,
+        createIdempotencyKey: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc',
+      });
+      await notes.upsertLink({ localId: 'local_note_1', serverId: 'itm_note_1', etag: '"n1"' });
+      expect(await notes.resolveServerId('local_note_1')).toBe('itm_note_1');
+      expect((await notes.getLinkByServerId('itm_note_1'))?.localId).toBe('local_note_1');
+      await expect(
+        notes.upsertLink({ localId: 'local_note_2', serverId: 'itm_note_1' }),
+      ).rejects.toThrow();
+
+      const noteConflict = await notes.saveConflict({
+        pendingChangeId: 'chg_note_save',
+        targetKind: 'note',
+        noteId: 'itm_note_1',
+        title: 'Trip plan',
+        baseEtag: '"n1"',
+        serverEtag: '"n2"',
+        localContent: '# Trip\nmine',
+        serverContent: '# Trip\ntheirs',
+        baseContent: '# Trip',
+      });
+      const scratchConflict = await notes.saveConflict({
+        pendingChangeId: 'chg_scratch_save',
+        targetKind: 'scratchpad',
+        serverEtag: '"s2"',
+        localContent: 'local scratch',
+        serverContent: 'server scratch',
+      });
+      expect(scratchConflict.noteId).toBeNull();
+      expect(await notes.getConflictByPendingChangeId('chg_note_save')).toEqual(noteConflict);
+      // A note conflict without a note ID is refused.
+      await expect(
+        notes.saveConflict({
+          pendingChangeId: 'chg_bad',
+          targetKind: 'note',
+          localContent: 'a',
+          serverContent: 'b',
+        }),
+      ).rejects.toThrow();
+      expect(await notes.deleteConflictsForNote('itm_note_1')).toBe(1);
+      expect((await notes.listConflicts()).map((c) => c.pendingChangeId)).toEqual([
+        'chg_scratch_save',
+      ]);
+    } finally {
+      await upgraded.close();
+    }
+
+    // Re-opening after v4 -> v5 is idempotent and keeps the queue intact.
+    const reopened = await openDurableDatabase({ dbPath: durablePath, driver });
+    try {
+      expect(reopened.schemaVersion).toBe(CURRENT_DURABLE_SCHEMA_VERSION);
+      expect(await reopened.countPendingChanges()).toBe(2);
+      expect(
+        await reopened.db.getFirst<{ count: number }>('SELECT COUNT(*) AS count FROM upload_jobs'),
+      ).toEqual({ count: 2 });
     } finally {
       await reopened.close();
     }

@@ -1,25 +1,24 @@
 'use dom';
 
 import { startCompletion } from '@codemirror/autocomplete';
-import { Compartment } from '@codemirror/state';
+import { isolateHistory } from '@codemirror/commands';
+import { Compartment, EditorSelection } from '@codemirror/state';
 import { EditorView, type ViewUpdate } from '@codemirror/view';
 import {
+  createEditorPositionController,
   createMarkdownEditorHandle,
-  createStandaloneMarkdownState,
-  filterTaskWikilinkSuggestions,
-  parseTaskWikilinkRef,
+  openItemLinkPicker,
+  resolveItemLinkInsertMarkdown,
+  revealSource,
   sameMarkdownFormatState,
   type EditorMode,
-  type ExternalLinkHostAdapter,
+  type EditorPositionController,
+  type ItemLinkCandidate,
   type MarkdownEditorHandle,
-  type MarkdownEditorLoadPayload,
   type MarkdownFormatCommand,
   type MarkdownFormatState,
-  type StandaloneEditorSurface,
-  type TagAutocompleteAdapter,
   type TagSuggestion,
   type TaskWikilinkCandidate,
-  type WikilinkHostAdapter,
   type WikilinkSuggestion,
 } from '@outpost/notes-editor-core';
 import { loadEmojiDataset } from '@outpost/notes-editor-core/emoji';
@@ -33,6 +32,23 @@ import {
   MIN_AUTOCOMPLETE_ROW_HEIGHT,
   computeAutocompletePlacement,
 } from './autocomplete-position';
+import {
+  buildMarkdownEditorDomState,
+  createDomEditorScope,
+  isDocumentSurface,
+  itemLinkSourceAt,
+  parseAttachmentLinkHref,
+  planOpenPosition,
+  type DomEditorScope,
+} from './dom-adapters';
+import { installLongPress } from './dom-long-press';
+import {
+  createDomHostRequester,
+  parseMarkdownHostFeatures,
+  type DomHostRequester,
+  type MarkdownHostFeatures,
+  type MarkdownHostRequestKind,
+} from './host-bridge';
 // Statically anchor the MIT-licensed emojibase-data JSON modules into the Expo
 // `"use dom"` bundle so `loadEmojiDataset()` resolves strictly from the local
 // bundle without Metro emitting `fetchThenEvalAsync` split chunks (which
@@ -42,6 +58,7 @@ import {
   INITIAL_MARKDOWN_FORMAT_STATE,
   type DomBridgeArg,
   type MarkdownDomDiagnostics,
+  type MarkdownDomLoadPayload,
   type MarkdownDomThemeTokens,
   type MarkdownEditorDomRef,
   type MarkdownEditorSurface,
@@ -58,7 +75,11 @@ export interface MarkdownEditorDomProps {
   readonly taskSuggestionsJson?: string;
   readonly tagSuggestionsJson?: string;
   readonly onDomReady: () => void;
-  readonly onDocChange: (doc: string, localRevision: number) => void;
+  /**
+   * Debounced local edits. `docKey` names the document the edit was made in,
+   * so native can drop an edit that arrives after it switched documents.
+   */
+  readonly onDocChange: (doc: string, localRevision: number, docKey: string | null) => void;
   readonly onSnapshot: (requestId: string, doc: string) => void;
   readonly onDiagnostics?: (requestId: string, diagnosticsJson: string) => void;
   readonly onDocumentLoaded?: (docKey: string, revision: number, elapsedMs: number) => void;
@@ -69,6 +90,24 @@ export interface MarkdownEditorDomProps {
   readonly onOpenTask?: (ref: string) => void;
   readonly onOpenExternalLink?: (href: string) => void;
   readonly onFilterTag?: (tag: string) => void;
+  /** JSON from `markdownHostFeatures()`: which native services exist. */
+  readonly hostFeaturesJson?: string;
+  /** False for Drive `.md` files outside `Notes/` (Notes are linked as `outpost-item://note/<id>`). */
+  readonly supportsNoteWikilinks?: boolean;
+  /** Whether native can attach anything here (toolbar Attach, `![[` Embed, pasted files). */
+  readonly canAttach?: boolean;
+  /** A request for a native service; native answers through `deliverHostResponse`. */
+  readonly onHostRequest?: (requestId: string, kind: MarkdownHostRequestKind, payloadJson: string) => void;
+  /** An Item Link pill was tapped. */
+  readonly onOpenItemLink?: (uri: string, label: string) => void;
+  /** An Item Link pill was long-pressed (native shows Edit / Copy). */
+  readonly onItemLinkLongPress?: (uri: string, label: string, source: string, pos: number) => void;
+  /** The web view needs an attachment for `token` (toolbar Attach, `![[` Browse, or a paste). */
+  readonly onRequestAttach?: (token: string, query: string) => void;
+  /** A non-image attachment link was tapped. */
+  readonly onOpenAttachment?: (id: string, name: string) => void;
+  /** Remembered caret and scroll changed for `itemKey`. */
+  readonly onSavePosition?: (itemKey: string, positionJson: string) => void;
 }
 
 const STYLE_ELEMENT_ID = 'outpost-markdown-editor-dom-style';
@@ -422,6 +461,107 @@ html, body {
   color: var(--text-muted, #9ca3af);
   font-size: 13px;
 }
+
+/* Item Link pills: comfortable touch targets; long-press opens Edit / Copy natively. */
+.notes-editor-host .cm-styled-item-link {
+  -webkit-touch-callout: none;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+.notes-editor-host .cm-styled-item-link-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 28px;
+  padding: 2px 8px;
+  margin: 0 1px;
+  border: 1px solid var(--border-hairline, #e5e7eb);
+  border-radius: 999px;
+  background: var(--bg-subtle, rgba(127, 127, 127, 0.08));
+  color: var(--accent-text, #2563eb);
+  font: inherit;
+  font-size: 0.94em;
+  line-height: 1.3;
+  vertical-align: baseline;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.notes-editor-host .cm-styled-item-link-trigger:active {
+  background: var(--bg-active, rgba(127, 127, 127, 0.16));
+}
+
+/* The desktop hover "edit" button has no hover on touch; long-press → Edit replaces it. */
+.cm-editor[data-editor-profile="mobile"] .cm-styled-item-link-edit {
+  display: none;
+}
+
+.notes-editor-host .cm-styled-tag {
+  -webkit-touch-callout: none;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+/* Interactive tables scroll sideways inside the note instead of widening the page.
+   Borders, padding and Surface looks come from the shared table styles; these
+   rules only add the scroll and finger-sized targets. */
+.notes-editor-host .cm-table-editor {
+  max-width: 100%;
+}
+
+.notes-editor-host .cm-table-editor-scroll {
+  max-width: 100%;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-x: contain;
+}
+
+.notes-editor-host .cm-table-cell-editor {
+  min-block-size: 44px;
+}
+
+.notes-editor-host .cm-table-control-button {
+  min-width: 44px;
+  min-height: 44px;
+}
+
+/* Attachments: images fit the column; file links read as links. */
+.notes-editor-host .cm-note-attachment {
+  display: inline-block;
+  max-width: 100%;
+}
+
+.notes-editor-host .cm-note-attachment-source {
+  display: inline-block;
+  max-width: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text-secondary, #4b5563);
+  font: inherit;
+  text-align: start;
+  -webkit-touch-callout: none;
+}
+
+.notes-editor-host .cm-note-attachment img {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  margin: 4px 0;
+  border-radius: var(--radius-sm, 6px);
+}
+
+.notes-editor-host .cm-note-attachment a {
+  color: var(--accent-text, #2563eb);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.notes-editor-host .cm-note-file-edit {
+  margin-left: 6px;
+  color: var(--text-muted, #9ca3af);
+  font-size: 0.8em;
+}
 `;
 
 function ensureMarkdownStylesheet(doc: Document): void {
@@ -492,9 +632,14 @@ function safeParseArray<T>(json: string | undefined): readonly T[] {
   }
 }
 
-function mapStandaloneSurface(surface: MarkdownEditorSurface): StandaloneEditorSurface {
-  if (surface === 'scratchpad') return 'scratchpad';
-  return 'task';
+function safeParseObject<T>(json: string | undefined): T | null {
+  if (!json) return null;
+  try {
+    const parsed: unknown = JSON.parse(json);
+    return parsed && typeof parsed === 'object' ? (parsed as T) : null;
+  } catch {
+    return null;
+  }
 }
 
 const MarkdownEditorDom = forwardRef<MarkdownEditorDomRef, MarkdownEditorDomProps>(
@@ -520,6 +665,15 @@ const MarkdownEditorDom = forwardRef<MarkdownEditorDomRef, MarkdownEditorDomProp
       onOpenTask,
       onOpenExternalLink,
       onFilterTag,
+      hostFeaturesJson,
+      supportsNoteWikilinks,
+      canAttach,
+      onHostRequest,
+      onOpenItemLink,
+      onItemLinkLongPress,
+      onRequestAttach,
+      onOpenAttachment,
+      onSavePosition,
     },
     ref,
   ) {
@@ -532,6 +686,26 @@ const MarkdownEditorDom = forwardRef<MarkdownEditorDomRef, MarkdownEditorDomProp
     const keyboardInsetRef = useRef(0);
     const lastFormatStateRef = useRef<MarkdownFormatState>(INITIAL_MARKDOWN_FORMAT_STATE);
     const lastFocusedRef = useRef(false);
+    const scopeRef = useRef<DomEditorScope | null>(null);
+    const requesterRef = useRef<DomHostRequester | null>(null);
+    const positionControllerRef = useRef<EditorPositionController | null>(null);
+    const loadedDocKeyRef = useRef<string | null>(null);
+    const currentItemIdRef = useRef<string | undefined>(undefined);
+    const hostFeaturesRef = useRef<MarkdownHostFeatures>(parseMarkdownHostFeatures(hostFeaturesJson));
+    const supportsNoteWikilinksRef = useRef(supportsNoteWikilinks);
+    const canAttachRef = useRef(canAttach ?? false);
+
+    useEffect(() => {
+      hostFeaturesRef.current = parseMarkdownHostFeatures(hostFeaturesJson);
+    }, [hostFeaturesJson]);
+
+    useEffect(() => {
+      supportsNoteWikilinksRef.current = supportsNoteWikilinks;
+    }, [supportsNoteWikilinks]);
+
+    useEffect(() => {
+      canAttachRef.current = canAttach ?? false;
+    }, [canAttach]);
 
     const noteSuggestionsRef = useRef<readonly WikilinkSuggestion[]>(
       safeParseArray<WikilinkSuggestion>(noteSuggestionsJson),
@@ -567,6 +741,21 @@ const MarkdownEditorDom = forwardRef<MarkdownEditorDomRef, MarkdownEditorDomProp
     const onOpenTaskRef = useRef(onOpenTask);
     const onOpenExternalLinkRef = useRef(onOpenExternalLink);
     const onFilterTagRef = useRef(onFilterTag);
+    const onHostRequestRef = useRef(onHostRequest);
+    const onOpenItemLinkRef = useRef(onOpenItemLink);
+    const onItemLinkLongPressRef = useRef(onItemLinkLongPress);
+    const onRequestAttachRef = useRef(onRequestAttach);
+    const onOpenAttachmentRef = useRef(onOpenAttachment);
+    const onSavePositionRef = useRef(onSavePosition);
+
+    useEffect(() => {
+      onHostRequestRef.current = onHostRequest;
+      onOpenItemLinkRef.current = onOpenItemLink;
+      onItemLinkLongPressRef.current = onItemLinkLongPress;
+      onRequestAttachRef.current = onRequestAttach;
+      onOpenAttachmentRef.current = onOpenAttachment;
+      onSavePositionRef.current = onSavePosition;
+    }, [onHostRequest, onOpenItemLink, onItemLinkLongPress, onRequestAttach, onOpenAttachment, onSavePosition]);
 
     useEffect(() => {
       onDomReadyRef.current = onDomReady;
@@ -597,10 +786,10 @@ const MarkdownEditorDom = forwardRef<MarkdownEditorDomRef, MarkdownEditorDomProp
     ]);
 
     const changeFlusherRef = useRef(
-      createDebouncedChangeFlusher<{ doc: string; localRevision: number }>(
+      createDebouncedChangeFlusher<{ doc: string; localRevision: number; docKey: string | null }>(
         180,
-        ({ doc, localRevision }) => {
-          onDocChangeRef.current(doc, localRevision);
+        ({ doc, localRevision, docKey }) => {
+          onDocChangeRef.current(doc, localRevision, docKey);
         },
       ),
     );
@@ -740,99 +929,68 @@ const MarkdownEditorDom = forwardRef<MarkdownEditorDomRef, MarkdownEditorDomProp
       if (!host || typeof document === 'undefined') return;
       const flusher = changeFlusherRef.current;
 
-      const wikilinksAdapter: WikilinkHostAdapter = {
-        allowRelativeTargets: false,
-        enableTaskLinks: true,
-        canCreate: false,
-        suggestNotes: async (query) => {
-          const normalized = query.trim().toLowerCase();
-          return noteSuggestionsRef.current.filter(
-            (item) =>
-              !normalized ||
-              item.label.toLowerCase().includes(normalized) ||
-              item.target.toLowerCase().includes(normalized),
-          );
-        },
-        resolveNote: async (target) => {
-          const clean = target.split('|', 1)[0]?.split('#', 1)[0]?.trim().toLowerCase() ?? '';
-          const match = noteSuggestionsRef.current.find(
-            (item) =>
-              item.target.toLowerCase() === clean ||
-              item.label.toLowerCase() === clean,
-          );
-          if (match) {
-            return {
-              status: 'resolved',
-              target: { id: match.target, name: match.label, in_note_folder: true },
-            };
-          }
-          return { status: 'missing', creatable: false, target: null };
-        },
-        openNote: (id, line) => {
-          onOpenNoteRef.current?.(id, line);
-        },
-        suggestTasks: async (query) =>
-          filterTaskWikilinkSuggestions(taskSuggestionsRef.current, query),
-        resolveTask: async (ref) => {
-          const canonical = parseTaskWikilinkRef(ref);
-          if (!canonical) return null;
-          const match = taskSuggestionsRef.current.find(
-            (task) => task.ref.toUpperCase() === canonical,
-          );
-          return match ? { ref: match.ref, title: match.title } : { ref: canonical, title: canonical };
-        },
-        openTask: (taskRef) => {
-          onOpenTaskRef.current?.(taskRef);
-        },
-      };
+      const requester = createDomHostRequester((requestId, kind, payloadJson) => {
+        const send = onHostRequestRef.current;
+        if (!send) throw new Error('No native host');
+        send(requestId, kind, payloadJson);
+      });
+      requesterRef.current = requester;
 
-      const tagAdapter: TagAutocompleteAdapter = {
-        suggestTags: async (prefix) => {
-          const normalized = prefix.trim().toLowerCase();
-          return tagSuggestionsRef.current.filter(
-            (tag) => !normalized || tag.path.toLowerCase().includes(normalized),
-          );
-        },
-      };
-
-      const externalLinksAdapter: ExternalLinkHostAdapter = {
-        open: (href) => {
-          onOpenExternalLinkRef.current?.(href);
-        },
-      };
+      const scope = createDomEditorScope({
+        surface,
+        requester,
+        features: () => hostFeaturesRef.current,
+        noteSuggestions: () => noteSuggestionsRef.current,
+        taskSuggestions: () => taskSuggestionsRef.current,
+        tagSuggestions: () => tagSuggestionsRef.current,
+        currentItemID: () => currentItemIdRef.current,
+        supportsNoteWikilinks: () => supportsNoteWikilinksRef.current ?? surface !== 'drive',
+        canAttach: () => canAttachRef.current,
+        callbacks: () => ({
+          openNote: (id, line) => onOpenNoteRef.current?.(id, line),
+          openTask: (ref) => onOpenTaskRef.current?.(ref),
+          openExternalLink: (href) => onOpenExternalLinkRef.current?.(href),
+          openItemLink: (uri, label) => onOpenItemLinkRef.current?.(uri, label),
+          filterTag: (tag) => onFilterTagRef.current?.(tag),
+          requestAttach: (token, query) => onRequestAttachRef.current?.(token, query),
+          openAttachment: (id, name) => onOpenAttachmentRef.current?.(id, name),
+          savePosition: (itemKey, json) => onSavePositionRef.current?.(itemKey, json),
+        }),
+      });
+      scopeRef.current = scope;
 
       const modeCompartment = modeCompartmentRef.current;
       const readOnlyCompartment = readOnlyCompartmentRef.current;
       const scopeCompartment = scopeCompartmentRef.current;
-      const standaloneSurface = mapStandaloneSurface(surface);
 
       const buildState = (docText: string, mode: EditorMode, readOnly = false) =>
-        createStandaloneMarkdownState({
+        buildMarkdownEditorDomState({
+          surface,
+          scope,
           doc: docText,
-          surface: standaloneSurface,
-          profile: 'mobile',
           mode,
-          modeCompartment,
           readOnly,
+          placeholder,
+          modeCompartment,
           readOnlyCompartment,
           scopeCompartment,
-          wikilinks: wikilinksAdapter,
-          tagAutocomplete: tagAdapter,
-          externalLinks: externalLinksAdapter,
-          onFilterTag: (tag) => onFilterTagRef.current?.(tag),
-          placeholder,
-          ariaLabel: 'Markdown editor',
           onDocChange: (nextDoc) => {
             const handle = handleRef.current;
             const localRev = handle ? handle.recordLocalEdit() : 0;
-            changeFlusherRef.current.schedule({ doc: nextDoc, localRevision: localRev });
+            changeFlusherRef.current.schedule({
+              doc: nextDoc,
+              localRevision: localRev,
+              docKey: loadedDocKeyRef.current,
+            });
           },
           onBlur: () => {
             changeFlusherRef.current.flush();
+            positionControllerRef.current?.flush();
             emitFormatState(true);
           },
           onViewUpdate: (update: ViewUpdate) => {
             handleRef.current?.onViewUpdate(update);
+            positionControllerRef.current?.onEditorUpdate(update);
             if (update.docChanged || update.selectionSet || update.focusChanged) {
               emitFormatState();
             }
@@ -853,7 +1011,7 @@ const MarkdownEditorDom = forwardRef<MarkdownEditorDomRef, MarkdownEditorDomProp
         initialMode,
         modeCompartment,
         readOnlyCompartment,
-        standalone: true,
+        standalone: !isDocumentSurface(surface),
         rebuildState: (payload) =>
           buildState(
             payload.doc,
@@ -866,6 +1024,53 @@ const MarkdownEditorDom = forwardRef<MarkdownEditorDomRef, MarkdownEditorDomProp
         },
       });
       handleRef.current = handle;
+
+      const disposeLongPress = installLongPress(view.dom, {
+        resolveItemLinkUri: (element) => {
+          try {
+            return itemLinkSourceAt(view.state, view.posAtDOM(element))?.uri ?? null;
+          } catch {
+            return null;
+          }
+        },
+        onLongPress: (target) => {
+          if (target.kind === 'tag') {
+            onFilterTagRef.current?.(target.tag);
+            return;
+          }
+          let pos = -1;
+          try {
+            pos = view.posAtDOM(target.element);
+          } catch {
+            return;
+          }
+          const source = itemLinkSourceAt(view.state, pos);
+          if (!source) return;
+          onItemLinkLongPressRef.current?.(source.uri, source.label || target.label, source.source, source.from);
+        },
+      });
+
+      // Plain anchors the editor renders itself never navigate the web view:
+      // non-image attachment links (`#outpost-attachment:<id>`) and web links
+      // inside interactive table cells both open natively.
+      const onAttachmentClick = (event: MouseEvent) => {
+        const anchor = event.target instanceof Element ? event.target.closest('a') : null;
+        if (!anchor) return;
+        const href = anchor.getAttribute('href');
+        const id = parseAttachmentLinkHref(href);
+        if (id) {
+          event.preventDefault();
+          event.stopPropagation();
+          onOpenAttachmentRef.current?.(id, anchor.textContent?.trim() ?? '');
+          return;
+        }
+        if (anchor.classList.contains('cm-table-cell-link')) {
+          event.preventDefault();
+          event.stopPropagation();
+          if (href) onOpenExternalLinkRef.current?.(href);
+        }
+      };
+      view.dom.addEventListener('click', onAttachmentClick, true);
 
       const observer = new MutationObserver(() => {
         positionActiveAutocomplete();
@@ -898,6 +1103,13 @@ const MarkdownEditorDom = forwardRef<MarkdownEditorDomRef, MarkdownEditorDomProp
 
       return () => {
         clearTimeout(readyTimer);
+        disposeLongPress();
+        view.dom.removeEventListener('click', onAttachmentClick, true);
+        positionControllerRef.current?.dispose();
+        positionControllerRef.current = null;
+        requester.cancelAll();
+        requesterRef.current = null;
+        scopeRef.current = null;
         observer.disconnect();
         editContext?.removeEventListener('compositionstart', onEditContextCompositionStart);
         editContext?.removeEventListener('compositionend', onEditContextCompositionEnd);
@@ -915,16 +1127,71 @@ const MarkdownEditorDom = forwardRef<MarkdownEditorDomRef, MarkdownEditorDomProp
       // eslint-disable-next-line react-hooks/exhaustive-deps
     }, []);
 
+    /**
+     * After a new document loads: with `autoFocus`, focus at the end of the
+     * text so the keyboard comes up ready to keep writing; otherwise restore
+     * the remembered caret and scroll for this document, if any.
+     */
+    const applyOpenPosition = useCallback((view: EditorView, payload: MarkdownDomLoadPayload) => {
+      const positionKey = payload.positionKey;
+      if (positionKey) {
+        // An existing controller already moved to this document's key before it loaded.
+        if (!positionControllerRef.current) {
+          positionControllerRef.current = createEditorPositionController(view, {
+            userID: 'mobile',
+            itemKey: positionKey,
+            positionStore: scopeRef.current?.positionStore,
+            suppressSaveUntilInteraction: Boolean(payload.autoFocus),
+          });
+        }
+      }
+      const plan = planOpenPosition(payload, view.state.doc.length);
+      if (plan.kind === 'focus-end') {
+        handleRef.current?.focus('end');
+      } else if (plan.kind === 'restore') {
+        view.dispatch({ selection: EditorSelection.single(plan.anchor, plan.head) });
+        positionControllerRef.current?.restore(plan.scrollTop, plan.scrollLeft, plan.scrollAnchor);
+      }
+    }, []);
+
     useDOMImperativeHandle(
       ref,
       () => ({
         loadDocument: (payloadJson: DomBridgeArg) => {
           const handle = handleRef.current;
-          if (!handle || typeof payloadJson !== 'string') return;
+          const view = viewRef.current;
+          if (!handle || !view || typeof payloadJson !== 'string') return;
           const startedAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
           try {
-            const payload = JSON.parse(payloadJson) as MarkdownEditorLoadPayload;
+            const payload = JSON.parse(payloadJson) as MarkdownDomLoadPayload;
+            const isDocSwitch = loadedDocKeyRef.current !== payload.docKey;
+            if (payload.positionKey) {
+              scopeRef.current?.seedPosition(payload.positionKey, payload.rememberedPosition);
+            }
+            // While the keyboard is mid-composition the load waits; leave the
+            // old document's state alone until it really changes.
+            const switching = isDocSwitch && !handle.isComposing();
+            if (switching) {
+              // Finish with the old document before the new one replaces it:
+              // hand over its last edits, save its caret and scroll under its
+              // own key, and drop searches and attach requests made for it.
+              changeFlusherRef.current.flush();
+              positionControllerRef.current?.switchTarget(
+                'mobile',
+                payload.positionKey ?? '',
+                Boolean(payload.autoFocus),
+              );
+              requesterRef.current?.cancelAll();
+              scopeRef.current?.attachmentRanges.cancelAll();
+            }
             const applied = handle.loadDocument(payload);
+            if (applied && (isDocSwitch || payload.currentItemId !== undefined)) {
+              currentItemIdRef.current = payload.currentItemId;
+            }
+            if (applied && isDocSwitch) {
+              loadedDocKeyRef.current = payload.docKey;
+              applyOpenPosition(view, payload);
+            }
             emitFormatState(true);
             if (applied) {
               const endedAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
@@ -1099,6 +1366,78 @@ const MarkdownEditorDom = forwardRef<MarkdownEditorDomRef, MarkdownEditorDomProp
           });
         },
 
+        deliverHostResponse: (requestId: DomBridgeArg, responseJson: DomBridgeArg) => {
+          if (typeof requestId !== 'string' || typeof responseJson !== 'string') return;
+          requesterRef.current?.deliver(requestId, responseJson);
+        },
+
+        completeAttachment: (token: DomBridgeArg, source: DomBridgeArg) => {
+          const view = viewRef.current;
+          const scope = scopeRef.current;
+          if (!view || !scope || typeof token !== 'string') return;
+          if (typeof source === 'string' && source.length > 0) {
+            scope.attachmentRanges.complete(view, token, source);
+            view.focus();
+          } else {
+            scope.attachmentRanges.cancel(token);
+          }
+          emitFormatState(true);
+        },
+
+        beginAttachmentAtCursor: () => {
+          const view = viewRef.current;
+          const scope = scopeRef.current;
+          if (!view || !scope) return;
+          const { from, to } = view.state.selection.main;
+          scope.attachmentRanges.begin(view, from, to, '');
+        },
+
+        insertItemLink: (candidateJson: DomBridgeArg, siblingNotesJson?: DomBridgeArg) => {
+          const view = viewRef.current;
+          const autocomplete = scopeRef.current?.itemLinkAutocomplete;
+          if (!view || !autocomplete || typeof candidateJson !== 'string') return;
+          const candidate = safeParseObject<ItemLinkCandidate>(candidateJson);
+          if (!candidate?.kind || !candidate.targetID) return;
+          const siblings = typeof siblingNotesJson === 'string'
+            ? safeParseArray<ItemLinkCandidate>(siblingNotesJson)
+            : [];
+          const startDoc = view.state.doc;
+          const startDocKey = loadedDocKeyRef.current;
+          const { from, to } = view.state.selection.main;
+          void resolveItemLinkInsertMarkdown(autocomplete, candidate, siblings).then((markdown) => {
+            if (!view.dom.isConnected || view.state.readOnly) return;
+            // The editor moved on to another document while the link resolved.
+            if (loadedDocKeyRef.current !== startDocKey) return;
+            // Keep the spot the user picked from unless the text changed meanwhile.
+            const range = view.state.doc.eq(startDoc) ? { from, to } : view.state.selection.main;
+            view.dispatch({
+              changes: { from: range.from, to: range.to, insert: markdown },
+              selection: EditorSelection.cursor(range.from + markdown.length),
+              userEvent: 'input',
+              annotations: isolateHistory.of('full'),
+              scrollIntoView: true,
+            });
+            view.focus();
+            emitFormatState(true);
+          });
+        },
+
+        openItemLinkPicker: () => {
+          const view = viewRef.current;
+          if (!view) return;
+          openItemLinkPicker(view);
+          emitFormatState(true);
+        },
+
+        revealSourceAt: (pos: DomBridgeArg) => {
+          const view = viewRef.current;
+          if (!view || typeof pos !== 'number' || !Number.isFinite(pos)) return;
+          const clamped = Math.max(0, Math.min(view.state.doc.length, Math.round(pos)));
+          view.focus();
+          revealSource(view, clamped);
+          emitFormatState(true);
+        },
+
         requestDiagnostics: (requestId: DomBridgeArg) => {
           if (typeof requestId !== 'string') return;
           void (async () => {
@@ -1200,7 +1539,7 @@ const MarkdownEditorDom = forwardRef<MarkdownEditorDomRef, MarkdownEditorDomProp
           })();
         },
       }),
-      [computeEffectiveViewportMetrics, emitFormatState, initialMode, positionActiveAutocomplete],
+      [applyOpenPosition, computeEffectiveViewportMetrics, emitFormatState, initialMode, positionActiveAutocomplete],
     );
 
     return (

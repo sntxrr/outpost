@@ -129,10 +129,11 @@ describe('Cache SQLite database and TanStack Query persistence (ADR-0036)', () =
       await v2.store.close();
     }
 
-    // Rebuilding from v2 -> v3 (CACHE_SCHEMA_VERSION) clears cache again while preserving durable DB.
+    // Rebuilding from v2 -> v3 -> v4 (CACHE_SCHEMA_VERSION) clears cache cleanly while preserving durable DB.
     const v3 = await openCacheDatabase({
       dbPath: cachePath,
       driver,
+      schemaVersion: 3,
     });
     expect(v3.rebuilt).toBe(true);
     expect(v3.previousSchemaVersion).toBe(2);
@@ -144,6 +145,22 @@ describe('Cache SQLite database and TanStack Query persistence (ADR-0036)', () =
       expect((await v3.store.getSyncCursor())?.lastSeq).toBe('305');
     } finally {
       await v3.store.close();
+    }
+
+    const v4 = await openCacheDatabase({
+      dbPath: cachePath,
+      driver,
+    });
+    expect(v4.rebuilt).toBe(true);
+    expect(v4.previousSchemaVersion).toBe(3);
+    expect(v4.store.schemaVersion).toBe(4);
+    try {
+      expect(await v4.store.getSyncCursor()).toBeNull();
+      expect(await v4.store.listQuerySnapshots()).toEqual([]);
+      await v4.store.setSyncCursor('405');
+      expect((await v4.store.getSyncCursor())?.lastSeq).toBe('405');
+    } finally {
+      await v4.store.close();
     }
 
     // Sibling durable DB is completely intact.
@@ -239,7 +256,7 @@ describe('Cache SQLite database and TanStack Query persistence (ADR-0036)', () =
     }
   });
 
-  it('round-trips Map and Set query snapshots across cold restart and skips legacy corrupted {} photo snapshots', async () => {
+  it('round-trips Map and Set query snapshots across cold restart', async () => {
     const driver = createNodeSqliteDriver();
     const cachePath = path.join(tempDir, 'map-set-cache.db');
 
@@ -248,9 +265,9 @@ describe('Cache SQLite database and TanStack Query persistence (ADR-0036)', () =
       const client1 = new QueryClient();
       const persistence = attachQueryCachePersistence(client1, store);
 
-      const photosKey = ['mail', 'sender-photos', 'addr:ada@example.com'] as const;
+      const customMapKey = ['custom', 'entry-map'] as const;
       const tagsKey = ['custom', 'tag-set'] as const;
-      const photoMap = new Map([
+      const entryMap = new Map([
         [
           'email:ada@example.com',
           {
@@ -263,55 +280,21 @@ describe('Cache SQLite database and TanStack Query persistence (ADR-0036)', () =
       ]);
       const tagSet = new Set(['work', 'urgent']);
 
-      client1.setQueryData(photosKey, photoMap, { updatedAt: 1_766_060_002_000 });
+      client1.setQueryData(customMapKey, entryMap, { updatedAt: 1_766_060_002_000 });
       client1.setQueryData(tagsKey, tagSet, { updatedAt: 1_766_060_003_000 });
 
       await persistence.flush();
       await persistence.dispose();
       client1.clear();
 
-      // Also simulate a legacy pre-fix persisted row where JSON.stringify(new Map()) wrote "{}".
-      const legacyPhotosKey = ['mail', 'sender-photos', 'addr:legacy@example.com'] as const;
-      const legacyAttendeeKey = ['calendar', 'attendee-photos', 'legacy@example.com'] as const;
-      const legacySearchKey = ['unified-search', 'sender-photos', 'addr:legacy@example.com'] as const;
-      await store.saveQuerySnapshots([
-        {
-          queryHash: hashKey(legacyPhotosKey),
-          queryKey: legacyPhotosKey,
-          data: {},
-          dataUpdatedAt: 1_766_060_000_000,
-          etag: null,
-          latestSeq: null,
-          persistedAt: '2026-12-20T00:00:00Z',
-        },
-        {
-          queryHash: hashKey(legacyAttendeeKey),
-          queryKey: legacyAttendeeKey,
-          data: {},
-          dataUpdatedAt: 1_766_060_000_000,
-          etag: null,
-          latestSeq: null,
-          persistedAt: '2026-12-20T00:00:00Z',
-        },
-        {
-          queryHash: hashKey(legacySearchKey),
-          queryKey: legacySearchKey,
-          data: {},
-          dataUpdatedAt: 1_766_060_000_000,
-          etag: null,
-          latestSeq: null,
-          persistedAt: '2026-12-20T00:00:00Z',
-        },
-      ]);
-
       // Cold restart hydration into a brand-new QueryClient
       const client2 = new QueryClient();
       const hydrated = await hydrateQueryClientFromCache(client2, store);
-      expect(hydrated).toEqual({ hydratedCount: 2, skippedCount: 3 });
+      expect(hydrated).toEqual({ hydratedCount: 2, skippedCount: 0 });
 
-      const restoredPhotos = client2.getQueryData<Map<string, unknown>>(photosKey);
-      expect(restoredPhotos).toBeInstanceOf(Map);
-      expect(restoredPhotos?.get('email:ada@example.com')).toEqual({
+      const restoredMap = client2.getQueryData<Map<string, unknown>>(customMapKey);
+      expect(restoredMap).toBeInstanceOf(Map);
+      expect(restoredMap?.get('email:ada@example.com')).toEqual({
         source: 'contact',
         address: 'ada@example.com',
         photo_url: '/api/v1/contacts/cnt_1/photo?v=2',
@@ -321,12 +304,40 @@ describe('Cache SQLite database and TanStack Query persistence (ADR-0036)', () =
       const restoredSet = client2.getQueryData<Set<string>>(tagsKey);
       expect(restoredSet).toBeInstanceOf(Set);
       expect(Array.from(restoredSet ?? [])).toEqual(['work', 'urgent']);
-
-      // Legacy corrupted {} photo snapshots must not hydrate into QueryClient
-      expect(client2.getQueryData(legacyPhotosKey)).toBeUndefined();
-      expect(client2.getQueryData(legacyAttendeeKey)).toBeUndefined();
-      expect(client2.getQueryData(legacySearchKey)).toBeUndefined();
       client2.clear();
+    } finally {
+      await store.close();
+    }
+  });
+
+  it('hydrates photo lookups as plain records: keeps records, converts an older build\'s Map, drops unreadable data', async () => {
+    const driver = createNodeSqliteDriver();
+    const { store } = await openCacheDatabase({ dbPath: path.join(tempDir, 'photo-cache.db'), driver });
+    try {
+      const writer = new QueryClient();
+      const persistence = attachQueryCachePersistence(writer, store);
+      const entry = { source: 'contact', address: 'ada@example.com', photo_url: '/api/v1/contacts/cnt_1/photo' };
+      const recordKey = ['mail', 'sender-photos', 'ada'] as const;
+      const legacyMapKey = ['calendar', 'attendee-photos', 'ada'] as const;
+      const brokenKey = ['unified-search', 'sender-photos', 'ada'] as const;
+      writer.setQueryData(recordKey, { 'email:ada@example.com': entry });
+      writer.setQueryData(legacyMapKey, new Map([['email:ada@example.com', entry]]));
+      writer.setQueryData(brokenKey, ['not', 'a', 'record']);
+      await persistence.flush();
+      await persistence.dispose();
+
+      const reader = new QueryClient();
+      const hydrated = await hydrateQueryClientFromCache(reader, store);
+      expect(hydrated).toEqual({ hydratedCount: 2, skippedCount: 1 });
+      expect(reader.getQueryData(recordKey)).toEqual({ 'email:ada@example.com': entry });
+      const converted = reader.getQueryData(legacyMapKey);
+      expect(converted).not.toBeInstanceOf(Map);
+      expect(converted).toEqual({ 'email:ada@example.com': entry });
+      expect(reader.getQueryData(brokenKey)).toBeUndefined();
+      // The unreadable snapshot is gone, so the next start does not trip on it again.
+      expect((await store.listQuerySnapshots()).map((row) => row.queryKey)).not.toContainEqual([...brokenKey]);
+      writer.clear();
+      reader.clear();
     } finally {
       await store.close();
     }

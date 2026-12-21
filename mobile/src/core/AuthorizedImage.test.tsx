@@ -1,7 +1,18 @@
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+
 import { act, render, screen, waitFor } from '@testing-library/react-native';
 import React from 'react';
 import { Text } from 'react-native';
+import type { XmlProps } from 'react-native-svg';
 
+import { createAutomaticFileCache, openMobileStorage } from '../storage';
+import {
+  createNodeBinaryFileStore,
+  createNodeSqliteDriver,
+  createNodeStorageFilesystem,
+} from '../storage/node-sqlite-adapter';
 import {
   AuthorizedImage,
   clearAuthorizedImageCache,
@@ -9,6 +20,18 @@ import {
   resolveAuthorizedImageTarget,
   sanitizeSvgXml,
 } from './AuthorizedImage';
+
+let mockSvgXmlOverride: ((props: XmlProps) => React.ReactNode) | null = null;
+
+jest.mock('react-native-svg', () => {
+  const actual = jest.requireActual('react-native-svg');
+  return {
+    __esModule: true,
+    ...actual,
+    SvgXml: (props: XmlProps) =>
+      mockSvgXmlOverride ? mockSvgXmlOverride(props) : actual.SvgXml(props),
+  };
+});
 
 describe('AuthorizedImage (Spec #13 & #1111)', () => {
   beforeEach(() => {
@@ -312,5 +335,360 @@ describe('AuthorizedImage (Spec #13 & #1111)', () => {
     });
     expect(screen.queryByTestId('bimi-tiny-ps-fallback')).toBeNull();
     expect(JSON.stringify(view.toJSON())).not.toContain('"type":"Image"');
+  });
+
+  it('stores large raster images in AutomaticFileCache and revalidates with If-None-Match 304 after memory cache clears', async () => {
+    const tempDir = await mkdtemp(path.join(tmpdir(), 'outpost-auth-img-lru-'));
+    const filesystem = createNodeStorageFilesystem();
+    const binaryFiles = createNodeBinaryFileStore();
+    const storage = await openMobileStorage({
+      roots: {
+        persistentBaseDir: path.join(tempDir, 'persistent'),
+        cacheBaseDir: path.join(tempDir, 'caches'),
+        handoffBaseDir: path.join(tempDir, 'handoff'),
+      },
+      scope: { instanceUrl: 'https://outpost.example.test', userId: 'usr_img' },
+      driver: createNodeSqliteDriver(),
+      filesystem,
+    });
+
+    try {
+      const lru = createAutomaticFileCache({
+        cacheStore: storage.cache,
+        automaticCacheDir: storage.layout.automaticCacheDir,
+        filesystem,
+        binaryFiles,
+        maxBytes: 1024 * 1024,
+      });
+
+      // Exceed INLINE_DATA_URI_MAX_BYTES (256 KiB) so AuthorizedImage persists to the LRU disk cache.
+      const largePng = new Uint8Array(260 * 1024).fill(0x42);
+      const receivedIfNoneMatch: (string | null)[] = [];
+      const fetchMock = jest.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
+        const headers = new Headers(init?.headers);
+        const inm = headers.get('if-none-match');
+        receivedIfNoneMatch.push(inm);
+        if (inm === '"photo-v1"') {
+          return {
+            ok: false,
+            status: 304,
+            headers: { get: (n: string) => (n.toLowerCase() === 'etag' ? '"photo-v1"' : null) },
+            arrayBuffer: async () => new ArrayBuffer(0),
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          headers: {
+            get: (n: string) => {
+              const lower = n.toLowerCase();
+              if (lower === 'content-type') return 'image/jpeg';
+              if (lower === 'etag') return '"photo-v1"';
+              return null;
+            },
+          },
+          arrayBuffer: async () => largePng.buffer,
+        };
+      }) as unknown as typeof fetch;
+
+      const first = await render(
+        <AuthorizedImage
+          testID="large-lru-photo"
+          uri="/api/v1/contacts/cnt_large/photo"
+          instanceUrl="https://outpost.example.test"
+          getAccessToken={async () => 'tok-lru'}
+          automaticFileCache={lru}
+          fetchImpl={fetchMock}
+          fallback={<Text testID="large-fallback">LG</Text>}
+        />,
+      );
+
+      let firstUri = '';
+      await waitFor(() => {
+        const src = screen.getByTestId('large-lru-photo').props.source as { uri: string };
+        expect(src.uri).toContain('auth-images/');
+        firstUri = src.uri;
+      });
+      expect(receivedIfNoneMatch).toEqual([null]);
+      await first.unmount();
+
+      // Simulate cold restart by clearing the in-memory URL cache while keeping the LRU disk cache.
+      clearAuthorizedImageCache();
+
+      const second = await render(
+        <AuthorizedImage
+          testID="large-lru-photo-2"
+          uri="/api/v1/contacts/cnt_large/photo"
+          instanceUrl="https://outpost.example.test"
+          getAccessToken={async () => 'tok-lru'}
+          automaticFileCache={lru}
+          fetchImpl={fetchMock}
+          fallback={<Text testID="large-fallback-2">LG</Text>}
+        />,
+      );
+
+      await waitFor(() => {
+        const src = screen.getByTestId('large-lru-photo-2').props.source as { uri: string };
+        expect(src.uri).toBe(firstUri);
+      });
+      expect(receivedIfNoneMatch).toEqual([null, '"photo-v1"']);
+      await second.unmount();
+    } finally {
+      await storage.close();
+      await rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('invokes fallback and onError when SvgXml reports an error or throws during render, and rejects empty SVGs', async () => {
+    expect(sanitizeSvgXml('<svg xmlns="http://www.w3.org/2000/svg"></svg>')).toBeNull();
+    expect(
+      sanitizeSvgXml('<svg xmlns="http://www.w3.org/2000/svg"><title>Only title</title></svg>'),
+    ).toBeNull();
+    expect(
+      sanitizeSvgXml('<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>'),
+    ).toBeNull();
+    expect(
+      sanitizeSvgXml(
+        '<svg xmlns="http://www.w3.org/2000/svg"><linearGradient id="g"><stop offset="0%"/></linearGradient><clipPath id="c"/></svg>',
+      ),
+    ).toBeNull();
+
+    const validSvgBytes = new TextEncoder().encode(
+      '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" fill="#2f4a3c"/></svg>',
+    );
+    const fetchMock = jest.fn(async () => ({
+      ok: true,
+      headers: {
+        get: (n: string) => (n.toLowerCase() === 'content-type' ? 'image/svg+xml' : null),
+      },
+      arrayBuffer: async () => validSvgBytes.buffer,
+    })) as unknown as typeof fetch;
+
+    // 1. SvgXml calls its onError prop during parse/render -> fallback renders AND parent onError fires.
+    const onErrorFromCallback = jest.fn();
+    mockSvgXmlOverride = (props) => {
+      props.onError?.(new Error('Invalid SVG path syntax'));
+      return null;
+    };
+
+    try {
+      const view1 = await render(
+        <AuthorizedImage
+          testID="broken-svg-callback"
+          uri="/api/v1/mail/messages/msg_svg_cb_err/bimi-logo"
+          instanceUrl="https://outpost.example.test"
+          getAccessToken={async () => 'tok-bimi'}
+          fetchImpl={fetchMock}
+          onError={onErrorFromCallback}
+          fallback={<Text testID="broken-svg-callback-fallback">CR</Text>}
+        />,
+      );
+      await waitFor(() => {
+        expect(screen.getByTestId('broken-svg-callback-fallback')).toBeTruthy();
+        expect(onErrorFromCallback).toHaveBeenCalledTimes(1);
+      });
+      expect(screen.queryByTestId('broken-svg-callback')).toBeNull();
+      await view1.unmount();
+
+      // 2. SvgXml throws synchronously during render -> error boundary catches it, renders fallback, fires onError.
+      clearAuthorizedImageCache();
+      const consoleErrorSpy = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+      const onErrorFromThrow = jest.fn();
+      mockSvgXmlOverride = () => {
+        throw new Error('Native SVG gradient crash');
+      };
+
+      try {
+        const view2 = await render(
+          <AuthorizedImage
+            testID="broken-svg-throw"
+            uri="/api/v1/mail/messages/msg_svg_throw_err/bimi-logo"
+            instanceUrl="https://outpost.example.test"
+            getAccessToken={async () => 'tok-bimi'}
+            fetchImpl={fetchMock}
+            onError={onErrorFromThrow}
+            fallback={<Text testID="broken-svg-throw-fallback">CR</Text>}
+          />,
+        );
+        await waitFor(() => {
+          expect(screen.getByTestId('broken-svg-throw-fallback')).toBeTruthy();
+          expect(onErrorFromThrow).toHaveBeenCalledTimes(1);
+        });
+        expect(screen.queryByTestId('broken-svg-throw')).toBeNull();
+        await view2.unmount();
+      } finally {
+        consoleErrorSpy.mockRestore();
+      }
+    } finally {
+      mockSvgXmlOverride = null;
+    }
+  });
+
+  it('persists verified BIMI SVGs in the 2 GiB LRU AutomaticFileCache and serves them on 304 revalidation and offline restarts', async () => {
+    const tempDir = await mkdtemp(path.join(tmpdir(), 'outpost-auth-bimi-lru-'));
+    const filesystem = createNodeStorageFilesystem();
+    const binaryFiles = createNodeBinaryFileStore();
+    const storage = await openMobileStorage({
+      roots: {
+        persistentBaseDir: path.join(tempDir, 'persistent'),
+        cacheBaseDir: path.join(tempDir, 'caches'),
+        handoffBaseDir: path.join(tempDir, 'handoff'),
+      },
+      scope: { instanceUrl: 'https://outpost.example.test', userId: 'usr_bimi' },
+      driver: createNodeSqliteDriver(),
+      filesystem,
+    });
+
+    try {
+      const lru = createAutomaticFileCache({
+        cacheStore: storage.cache,
+        automaticCacheDir: storage.layout.automaticCacheDir,
+        filesystem,
+        binaryFiles,
+        maxBytes: 1024 * 1024,
+      });
+
+      const prefix =
+        '<?xml version="1.0" encoding="iso-8859-1"?>' +
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120"><title>Cedar ';
+      const suffix =
+        ' Roasters</title><script>alert(1)</script><rect width="120" height="120" fill="#2f4a3c"/></svg>';
+      const latin1Svg = new Uint8Array(prefix.length + 1 + suffix.length);
+      for (let i = 0; i < prefix.length; i += 1) latin1Svg[i] = prefix.charCodeAt(i);
+      latin1Svg[prefix.length] = 0xa9;
+      for (let i = 0; i < suffix.length; i += 1) latin1Svg[prefix.length + 1 + i] = suffix.charCodeAt(i);
+
+      let mode: 'online' | 'revalidate304' | 'offline' | 'server503' = 'online';
+      const receivedIfNoneMatch: (string | null)[] = [];
+      const fetchMock = jest.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
+        const headers = new Headers(init?.headers);
+        receivedIfNoneMatch.push(headers.get('if-none-match'));
+        if (mode === 'offline') {
+          throw new Error('Network request failed');
+        }
+        if (mode === 'server503') {
+          return {
+            ok: false,
+            status: 503,
+            headers: { get: () => null },
+            arrayBuffer: async () => new ArrayBuffer(0),
+          };
+        }
+        if (mode === 'revalidate304') {
+          return {
+            ok: false,
+            status: 304,
+            headers: { get: (n: string) => (n.toLowerCase() === 'etag' ? '"bimi-cedar-v1"' : null) },
+            arrayBuffer: async () => new ArrayBuffer(0),
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          headers: {
+            get: (n: string) => {
+              const lower = n.toLowerCase();
+              if (lower === 'content-type') return 'image/svg+xml; charset=iso-8859-1';
+              if (lower === 'etag') return '"bimi-cedar-v1"';
+              return null;
+            },
+          },
+          arrayBuffer: async () => latin1Svg.buffer,
+        };
+      }) as unknown as typeof fetch;
+
+      const bimiUri = '/api/v1/mail/messages/msg_cedar_lru/bimi-logo?v=cedar1';
+
+      // 1. Initial online fetch persists sanitized UTF-8 SVG in LRU cache.
+      const first = await render(
+        <AuthorizedImage
+          testID="bimi-lru-1"
+          uri={bimiUri}
+          instanceUrl="https://outpost.example.test"
+          getAccessToken={async () => 'tok-bimi'}
+          automaticFileCache={lru}
+          fetchImpl={fetchMock}
+          fallback={<Text testID="bimi-lru-fallback-1">CR</Text>}
+        />,
+      );
+      await waitFor(() => {
+        expect(screen.getByTestId('bimi-lru-1').type).toBe('RNSVGSvgView');
+      });
+      const usage = await lru.getUsage();
+      expect(usage.entryCount).toBe(1);
+      expect(usage.totalBytes).toBeGreaterThan(0);
+
+      // Stored disk bytes must be sanitized UTF-8 (no <script>, valid © UTF-8).
+      const files = await filesystem.listFiles?.(storage.layout.automaticCacheDir);
+      expect(files?.length).toBe(1);
+      const diskBytes = await binaryFiles.readBytes(path.join(storage.layout.automaticCacheDir, files![0]!));
+      const diskText = new TextDecoder('utf-8').decode(diskBytes!);
+      expect(diskText).not.toContain('<script');
+      expect(diskText).toContain('Cedar © Roasters');
+      await first.unmount();
+
+      // 2. Cold restart + 304 revalidation serves cached BIMI SVG from LRU disk cache.
+      clearAuthorizedImageCache();
+      mode = 'revalidate304';
+      const second = await render(
+        <AuthorizedImage
+          testID="bimi-lru-2"
+          uri={bimiUri}
+          instanceUrl="https://outpost.example.test"
+          getAccessToken={async () => 'tok-bimi'}
+          automaticFileCache={lru}
+          fetchImpl={fetchMock}
+          fallback={<Text testID="bimi-lru-fallback-2">CR</Text>}
+        />,
+      );
+      await waitFor(() => {
+        expect(screen.getByTestId('bimi-lru-2').type).toBe('RNSVGSvgView');
+      });
+      expect(receivedIfNoneMatch).toEqual([null, '"bimi-cedar-v1"']);
+      await second.unmount();
+
+      // 3. Cold restart while offline serves cached BIMI SVG from LRU disk cache without fallback.
+      clearAuthorizedImageCache();
+      mode = 'offline';
+      const third = await render(
+        <AuthorizedImage
+          testID="bimi-lru-3"
+          uri={bimiUri}
+          instanceUrl="https://outpost.example.test"
+          getAccessToken={async () => 'tok-bimi'}
+          automaticFileCache={lru}
+          fetchImpl={fetchMock}
+          fallback={<Text testID="bimi-lru-fallback-3">CR</Text>}
+        />,
+      );
+      await waitFor(() => {
+        expect(screen.getByTestId('bimi-lru-3').type).toBe('RNSVGSvgView');
+      });
+      expect(screen.queryByTestId('bimi-lru-fallback-3')).toBeNull();
+      await third.unmount();
+
+      // 4. Cold restart hitting a transient 503 serves the verified LRU disk copy instead of blanking.
+      clearAuthorizedImageCache();
+      mode = 'server503';
+      const fourth = await render(
+        <AuthorizedImage
+          testID="bimi-lru-4"
+          uri={bimiUri}
+          instanceUrl="https://outpost.example.test"
+          getAccessToken={async () => 'tok-bimi'}
+          automaticFileCache={lru}
+          fetchImpl={fetchMock}
+          fallback={<Text testID="bimi-lru-fallback-4">CR</Text>}
+        />,
+      );
+      await waitFor(() => {
+        expect(screen.getByTestId('bimi-lru-4').type).toBe('RNSVGSvgView');
+      });
+      expect(screen.queryByTestId('bimi-lru-fallback-4')).toBeNull();
+      await fourth.unmount();
+    } finally {
+      await storage.close();
+      await rm(tempDir, { recursive: true, force: true });
+    }
   });
 });

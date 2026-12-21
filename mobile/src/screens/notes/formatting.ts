@@ -1,9 +1,7 @@
-import { computePhoneBottomBarHeight } from '../../navigation/bottom-bar-metrics';
-
 /**
  * Pure Markdown formatting helpers for the Wave 0 prototype Notes editor.
  * Supports inline wrapping/toggling, line-prefix toggling across single or
- * multi-line selections, link insertion, and keyboard-bar offset calculation.
+ * multi-line selections, link insertion, and the Notes list preview text.
  */
 
 export type MarkdownFormatAction =
@@ -348,32 +346,4 @@ export function deriveNotePreview(content: string): string {
     return 'Empty note — tap to start writing.';
   }
   return cleaned.length > 160 ? `${cleaned.slice(0, 157)}...` : cleaned;
-}
-
-export interface FormattingBarOffsetInput {
-  readonly navigationMode: 'bottom-tabs' | 'sideways-strip' | 'rail';
-  readonly bottomSafeAreaInset: number;
-  readonly workSurfaceMargin: number;
-  readonly platformOs?: string;
-}
-
-/**
- * Computes the `opened` vertical offset for `KeyboardStickyView` so the
- * formatting bar rests flush on top of the software keyboard across:
- * - Upright phone (`bottom-tabs`): compensates for the bottom tab bar height
- * - Sideways phone (`sideways-strip`): sits flush at screen bottom (offset 0)
- * - Tablet (`rail`): compensates for any inset WorkSurface bottom margin
- */
-export function computeFormattingBarOpenedOffset(
-  input: FormattingBarOffsetInput,
-): number {
-  if (input.navigationMode === 'bottom-tabs') {
-    const tabBarHeight = computePhoneBottomBarHeight(
-      input.bottomSafeAreaInset,
-      input.platformOs,
-    );
-    return tabBarHeight + input.workSurfaceMargin;
-  }
-
-  return input.workSurfaceMargin;
 }

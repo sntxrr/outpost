@@ -208,6 +208,7 @@ export function createNativeAuthStoreBridge(): NativeAuthStoreBridge {
         deviceName: options.deviceName ?? null,
         devicePlatform: options.devicePlatform ?? null,
         appVersion: options.appVersion ?? null,
+        lockTimeoutMs: options.lockTimeoutMs ?? null,
       });
       return parseRefreshResult(raw);
     },

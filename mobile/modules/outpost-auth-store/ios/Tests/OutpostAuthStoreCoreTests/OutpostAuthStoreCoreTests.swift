@@ -426,6 +426,90 @@ final class OutpostAuthStoreCoreTests: XCTestCase {
     XCTAssertEqual(resourceValues.isExcludedFromBackup, true)
   }
 
+  func testAppGroupFileLockGivesUpAfterTimeoutWhileAnotherProcessHoldsIt() throws {
+    let lockURL = tempDir.appendingPathComponent("shared/outpost-auth-store.lock")
+    let holder = AppGroupFileLock(lockFileURL: lockURL)
+    let waiter = AppGroupFileLock(lockFileURL: lockURL)
+
+    let holderAcquired = DispatchSemaphore(value: 0)
+    let releaseHolder = DispatchSemaphore(value: 0)
+    let holderDone = DispatchSemaphore(value: 0)
+    DispatchQueue(label: "test.lock.holder").async {
+      try? holder.withLock {
+        holderAcquired.signal()
+        releaseHolder.wait()
+      }
+      holderDone.signal()
+    }
+    holderAcquired.wait()
+
+    var bodyRan = false
+    XCTAssertThrowsError(try waiter.withLock(timeout: 0.2) { bodyRan = true }) { error in
+      guard case AuthStoreError.lockTimedOut = error else {
+        return XCTFail("expected lockTimedOut, got \(error)")
+      }
+    }
+    XCTAssertFalse(bodyRan)
+
+    releaseHolder.signal()
+    holderDone.wait()
+    // Once the other process lets go, the same bounded wait succeeds.
+    let value = try waiter.withLock(timeout: 0.2) { 42 }
+    XCTAssertEqual(value, 42)
+  }
+
+  func testRefreshWithLockTimeoutReturnsTransientLockTimeoutWithoutTouchingCredentials() throws {
+    let baseDate = Date(timeIntervalSince1970: 1_800_000_000)
+    let clock = MutableClock(baseDate.addingTimeInterval(1_200)) // access token expired
+    let storage = InMemoryCredentialStorage()
+    let initial = makeRecord(expiresAt: baseDate.addingTimeInterval(900))
+    try storage.save(initial)
+
+    let lockURL = tempDir.appendingPathComponent("shared/outpost-auth-store.lock")
+    let httpClient = StubHttpClient { _ in
+      XCTFail("a refresh that could not get the lock must not call the server")
+      return AuthHttpResponse(statusCode: 500, body: Data())
+    }
+    let store = OutpostAuthStoreCore(
+      lock: AppGroupFileLock(lockFileURL: lockURL),
+      credentialStorage: storage,
+      signInMarkerStorage: FileSignInMarkerStorage(directoryURL: tempDir.appendingPathComponent("shared")),
+      installMarkerStorage: FileInstallMarkerStorage(directoryURL: tempDir.appendingPathComponent("private")),
+      httpClient: httpClient,
+      clock: { clock.now() },
+      generateAttemptId: { "attempt-lock-timeout" }
+    )
+
+    // The foreground app (another process sharing the App Group) is mid-refresh.
+    let foregroundLock = AppGroupFileLock(lockFileURL: lockURL)
+    let held = DispatchSemaphore(value: 0)
+    let release = DispatchSemaphore(value: 0)
+    let done = DispatchSemaphore(value: 0)
+    DispatchQueue(label: "test.lock.foreground").async {
+      try? foregroundLock.withLock {
+        held.signal()
+        release.wait()
+      }
+      done.signal()
+    }
+    held.wait()
+
+    let options = RefreshOptions.fromDictionary(["force": true, "lockTimeoutMs": 150])
+    XCTAssertEqual(options.lockTimeoutSeconds, 0.15)
+    let result = store.refresh(options: options)
+    release.signal()
+    done.wait()
+
+    guard case .transientError(_, let httpStatus, let errorCode) = result else {
+      return XCTFail("expected transientError, got \(result)")
+    }
+    XCTAssertNil(httpStatus)
+    XCTAssertEqual(errorCode, "lock_timeout")
+    XCTAssertEqual(httpClient.recordedRequests().count, 0)
+    XCTAssertEqual(storage.peek()?.refreshToken, initial.refreshToken)
+    XCTAssertNil(RefreshOptions.fromDictionary(["force": true]).lockTimeoutSeconds)
+  }
+
   func testConcurrentTwoInstanceRefreshSerializesViaFlockAndRotatesOnce() throws {
     let baseDate = Date(timeIntervalSince1970: 1_800_000_000)
     let clock = MutableClock(baseDate.addingTimeInterval(1_200)) // access token expired

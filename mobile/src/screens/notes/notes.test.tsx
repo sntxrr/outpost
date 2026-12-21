@@ -1,283 +1,1040 @@
-import { act, fireEvent, render, screen, within } from '@testing-library/react-native';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+
+import { createOutpostClient } from '@outpost/api-client';
+import { QueryClient, QueryClientProvider, onlineManager } from '@tanstack/react-query';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react-native';
 import React from 'react';
-import { Dimensions, Keyboard, StyleSheet } from 'react-native';
+import { Dimensions } from 'react-native';
+import * as GestureHandler from 'react-native-gesture-handler';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 
 import { AppShell } from '@/navigation';
-import { syntheticNoteFolders, syntheticNotes } from '@/synthetic';
+import { shareLinksQueryKeys } from '@/shares/share-links';
+import { createNotesQueueHarness, type NotesQueueHarness } from '@/queue/notes-queue-test-harness';
+import {
+  getOfflineNoteText,
+  openCacheDatabase,
+  upsertNotesOfflineText,
+  type CacheStore,
+  type NoteSearchItemInput,
+} from '@/storage';
+import { createNodeSqliteDriver } from '@/storage/node-sqlite-adapter';
 import { ThemeProvider, type SurfaceStyle } from '@/theme';
 
-import { FORMATTING_CONTROLS } from './FormattingBar';
-import { NotesScreen } from './NotesScreen';
+import { NotesScreen, type NotesScreenProps } from './NotesScreen';
+import { requestNotesCreate, requestNotesNewFromTemplate, resetNotesCreateRequests } from './notes-create-actions';
+import { NOTES_LAST_NOTE_KEY, NOTES_LAST_SCOPE_KEY, type ListedNote, type NoteFolder } from './notes-queries';
+
+// The Expo "use dom" editor is a WebView on device; here it is a plain view whose
+// document changes the tests drive through `mockNoteDom.type`.
+const mockNoteDom = { type: (_doc: string) => undefined as void };
+
+jest.mock('@/markdown-editor/MarkdownEditorDom', () => {
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  const ReactMod = require('react') as typeof import('react');
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  const { View } = require('react-native') as typeof import('react-native');
+  const MockDom = ReactMod.forwardRef(function MockDom(
+    props: {
+      readonly onDomReady: () => void;
+      readonly onDocChange: (doc: string, localRevision: number) => void;
+      readonly onSnapshot: (requestId: string, doc: string) => void;
+    },
+    ref: React.Ref<unknown>,
+  ) {
+    const docRef = ReactMod.useRef('');
+    const revRef = ReactMod.useRef(0);
+    mockNoteDom.type = (doc: string) => {
+      docRef.current = doc;
+      revRef.current += 1;
+      props.onDocChange(doc, revRef.current);
+    };
+    const readyRef = ReactMod.useRef(false);
+    ReactMod.useEffect(() => {
+      if (!readyRef.current) {
+        readyRef.current = true;
+        props.onDomReady();
+      }
+    }, [props]);
+    ReactMod.useImperativeHandle(ref, () => ({
+      loadDocument: (payloadJson: unknown) => {
+        if (typeof payloadJson !== 'string') return;
+        const parsed = JSON.parse(payloadJson) as { doc?: string };
+        if (typeof parsed.doc === 'string') docRef.current = parsed.doc;
+      },
+      requestSnapshot: (requestId: unknown) => {
+        if (typeof requestId === 'string') props.onSnapshot(requestId, docRef.current);
+      },
+    }));
+    return ReactMod.createElement(View, { testID: 'mock-markdown-editor-dom' });
+  });
+  return { __esModule: true, default: MockDom };
+});
+
+// -----------------------------------------------------------------------------
+// Fake Outpost server
+// -----------------------------------------------------------------------------
+
+interface RecordedRequest {
+  readonly method: string;
+  readonly path: string;
+  readonly query: URLSearchParams;
+  readonly body: unknown;
+  readonly ifMatch: string | null;
+}
+
+interface ServerNote extends ListedNote {
+  readonly tags: readonly string[];
+  readonly content: string;
+}
+
+const FOLDERS: NoteFolder[] = [
+  { id: 'itm_root', name: 'Notes', path: 'Notes' },
+  { id: 'itm_work', name: 'Work', path: 'Notes/Work' },
+  { id: 'itm_ideas', name: 'Ideas', path: 'Notes/Ideas' },
+  { id: 'itm_q4', name: 'Q4', path: 'Notes/Work/Q4' },
+];
+
+function makeNote(overrides: Partial<ServerNote> & { id: string; title: string }): ServerNote {
+  return {
+    name: `${overrides.title}.md`,
+    path: `Notes/${overrides.title}.md`,
+    rel_path: `${overrides.title}.md`,
+    parent_id: 'itm_root',
+    note_folder_id: 'itm_root',
+    pinned: false,
+    size_bytes: 20,
+    modified_at: '2026-12-10T10:00:00Z',
+    preview_markdown: `${overrides.title} body`,
+    tags: [],
+    content: `# ${overrides.title}\n\n${overrides.title} body`,
+    ...overrides,
+  };
+}
+
+function seedNotes(): ServerNote[] {
+  return [
+    makeNote({
+      id: 'nte_roadmap',
+      title: 'Roadmap',
+      parent_id: 'itm_work',
+      path: 'Notes/Work/Roadmap.md',
+      rel_path: 'Work/Roadmap.md',
+      pinned: true,
+      modified_at: '2026-12-08T10:00:00Z',
+      preview_markdown: 'Ship the **live** Notes list',
+      tags: ['work'],
+    }),
+    makeNote({
+      id: 'nte_groceries',
+      title: 'Groceries',
+      modified_at: '2026-12-19T10:00:00Z',
+      preview_markdown: 'Milk, eggs',
+      tags: ['home'],
+    }),
+    makeNote({
+      id: 'nte_pitch',
+      title: 'Pitch ideas',
+      parent_id: 'itm_ideas',
+      path: 'Notes/Ideas/Pitch ideas.md',
+      rel_path: 'Ideas/Pitch ideas.md',
+      modified_at: '2026-12-15T10:00:00Z',
+      preview_markdown: 'A calmer inbox',
+      tags: ['work/q4'],
+    }),
+  ];
+}
+
+interface FakeServerOptions {
+  readonly preferences?: {
+    readonly notes_sort?: string;
+    readonly notes_layout?: string;
+    readonly notes_templates_folder_id?: string;
+  };
+  readonly activeShareCount?: number;
+  /** Adjusts the seeded notes for one test. */
+  readonly seed?: (notes: ServerNote[]) => ServerNote[];
+}
+
+function createFakeNotesServer(options: FakeServerOptions = {}) {
+  const requests: RecordedRequest[] = [];
+  let notes = options.seed ? options.seed(seedNotes()) : seedNotes();
+  let trash: { id: string; kind: 'file' | 'folder'; original_path: string; expires_at: string; size_bytes: number }[] = [
+    {
+      id: 'nte_old',
+      kind: 'file',
+      original_path: 'Notes/Work/Old plan.md',
+      expires_at: '2027-01-10T00:00:00Z',
+      size_bytes: 5,
+    },
+    {
+      id: 'itm_photo',
+      kind: 'file',
+      original_path: 'Notes/Work/photo.png',
+      expires_at: '2027-01-11T00:00:00Z',
+      size_bytes: 5,
+    },
+  ];
+  const trashed = new Map<string, ServerNote>();
+  // Like the real server: /notes/folders lists only the registered Note Folder;
+  // the folders inside it come from the Drive folder listing.
+  let folders = FOLDERS.slice(1).map((folder) => ({
+    ...folder,
+    parent: folder.path.slice(0, folder.path.lastIndexOf('/')),
+  }));
+  const folderPathById = (id: string) =>
+    id === FOLDERS[0]!.id ? FOLDERS[0]!.path : folders.find((f) => f.id === id)?.path;
+
+  const json = (body: unknown, status = 200, headers: Record<string, string> = {}) =>
+    new Response(body === undefined ? null : JSON.stringify(body), {
+      status,
+      headers: { 'Content-Type': status >= 400 ? 'application/problem+json' : 'application/json', ...headers },
+    });
+
+  const listed = (note: ServerNote): ListedNote => {
+    const { tags: _tags, content: _content, ...rest } = note;
+    return rest;
+  };
+
+  const fakeFetch: typeof fetch = async (input, init) => {
+    const request = input instanceof Request ? input : new Request(String(input), init);
+    const url = new URL(request.url);
+    const method = request.method.toUpperCase();
+    const text = await request.clone().text();
+    const body = text ? (JSON.parse(text) as unknown) : undefined;
+    requests.push({ method, path: url.pathname, query: url.searchParams, body, ifMatch: request.headers.get('If-Match') });
+    const p = url.pathname;
+
+    if (method === 'GET' && p === '/api/v1/me/preferences') {
+      return json({ notes_sort: 'modified', notes_layout: 'comfortable', ...options.preferences });
+    }
+    if (method === 'GET' && p === '/api/v1/notes/folders') {
+      const counts = new Map<string, number>();
+      for (const note of notes) {
+        counts.set(note.parent_id!, (counts.get(note.parent_id!) ?? 0) + 1);
+      }
+      return json({
+        items: [FOLDERS[0]],
+        note_counts: [...counts.entries()].map(([folder_id, count]) => ({ folder_id, count })),
+        pinned_count: notes.filter((note) => note.pinned).length,
+      });
+    }
+    if (method === 'GET' && p === '/api/v1/notes/tags') {
+      return json({
+        items: [
+          { path: 'work', count: 2 },
+          { path: 'home', count: 1 },
+          { path: 'work/q4', count: 1 },
+        ],
+        has_more: false,
+        next_cursor: null,
+      });
+    }
+    if (method === 'GET' && p === '/api/v1/notes') {
+      const parent = url.searchParams.get('parent_id');
+      const pinnedOnly = url.searchParams.get('pinned') === 'true';
+      const tags = url.searchParams.getAll('tag').map((tag) => tag.toLowerCase());
+      const sort = url.searchParams.get('sort') ?? 'modified';
+      let items = notes.filter(
+        (note) =>
+          (!parent || note.parent_id === parent) &&
+          (!pinnedOnly || note.pinned) &&
+          (tags.length === 0 ||
+            note.tags.some((tag) => tags.some((want) => tag === want || tag.startsWith(`${want}/`)))),
+      );
+      items = [...items].sort((a, b) => {
+        if (a.pinned !== b.pinned) {
+          return a.pinned ? -1 : 1;
+        }
+        return sort === 'name' ? a.title.localeCompare(b.title) : b.modified_at.localeCompare(a.modified_at);
+      });
+      return json({ items: items.map(listed), has_more: false, next_cursor: null });
+    }
+    if (method === 'POST' && p === '/api/v1/notes') {
+      const created = body as { parent_id?: string; name?: string; content?: string };
+      const title = (created.name ?? 'Untitled.md').replace(/\.md$/, '');
+      const note = makeNote({
+        id: `nte_created_${notes.length}`,
+        title,
+        parent_id: created.parent_id ?? 'itm_root',
+        content: created.content ?? '',
+      });
+      notes = [...notes, note];
+      return json(
+        {
+          id: note.id,
+          title: note.title,
+          name: note.name,
+          path: note.path,
+          rel_path: note.rel_path,
+          parent_id: note.parent_id,
+          note_folder_id: 'itm_root',
+          in_note_folder: true,
+          content: note.content,
+          etag: `"${note.id}-v1"`,
+          modified_at: note.modified_at,
+          size_bytes: note.size_bytes,
+        },
+        201,
+        { ETag: `"${note.id}-v1"` },
+      );
+    }
+    const noteMatch = /^\/api\/v1\/notes\/([^/]+)$/.exec(p);
+    if (method === 'GET' && noteMatch) {
+      const note = notes.find((n) => n.id === noteMatch[1]);
+      if (!note) {
+        return json({ title: 'Not found', status: 404 }, 404);
+      }
+      return json(
+        {
+          id: note.id,
+          title: note.title,
+          name: note.name,
+          path: note.path,
+          rel_path: note.rel_path,
+          parent_id: note.parent_id,
+          note_folder_id: 'itm_root',
+          in_note_folder: true,
+          content: note.content,
+          etag: `"${note.id}-v1"`,
+          modified_at: note.modified_at,
+          size_bytes: note.size_bytes,
+        },
+        200,
+        { ETag: `"${note.id}-v1"` },
+      );
+    }
+    if (method === 'PATCH' && noteMatch) {
+      const name = (body as { name: string }).name;
+      notes = notes.map((n) => (n.id === noteMatch[1] ? { ...n, name, title: name.replace(/\.md$/, '') } : n));
+      const note = notes.find((n) => n.id === noteMatch[1])!;
+      return json({
+        id: note.id,
+        title: note.title,
+        name: note.name,
+        path: note.path,
+        rel_path: note.rel_path,
+        parent_id: note.parent_id,
+        note_folder_id: 'itm_root',
+        in_note_folder: true,
+        content: note.content,
+        etag: `"${note.id}-v2"`,
+        modified_at: note.modified_at,
+        size_bytes: note.size_bytes,
+        link_updates: { updated: 0, skipped: 0 },
+      });
+    }
+    if (method === 'PUT' && noteMatch) {
+      const content = (body as { content: string }).content;
+      notes = notes.map((n) => (n.id === noteMatch[1] ? { ...n, content } : n));
+      return json({ id: noteMatch[1], etag: `"${noteMatch[1]}-v2"` });
+    }
+    const pinMatch = /^\/api\/v1\/notes\/([^/]+)\/pin$/.exec(p);
+    if (method === 'PUT' && pinMatch) {
+      const pinned = (body as { pinned: boolean }).pinned;
+      notes = notes.map((n) => (n.id === pinMatch[1] ? { ...n, pinned } : n));
+      return new Response(null, { status: 204 });
+    }
+    if (method === 'POST' && p === '/api/v1/drive/trash/impact') {
+      return json({ active_share_count: options.activeShareCount ?? 0, affected_item_count: 1 });
+    }
+    if (method === 'POST' && p === '/api/v1/drive/trash') {
+      const ids = (body as { item_ids: string[] }).item_ids;
+      for (const id of ids) {
+        const note = notes.find((n) => n.id === id);
+        if (note) {
+          trashed.set(id, note);
+        }
+      }
+      notes = notes.filter((n) => !ids.includes(n.id));
+      return new Response(null, { status: 204 });
+    }
+    const restoreMatch = /^\/api\/v1\/drive\/trash\/([^/]+)\/restore$/.exec(p);
+    if (method === 'POST' && restoreMatch) {
+      const id = restoreMatch[1]!;
+      const note = trashed.get(id);
+      if (note) {
+        notes = [...notes, note];
+        trashed.delete(id);
+      }
+      trash = trash.filter((item) => item.id !== id);
+      return json({ item: { id, name: `${id}.md`, path: `Notes/${id}.md` }, path: 'Notes' });
+    }
+    const trashItemMatch = /^\/api\/v1\/drive\/trash\/([^/]+)$/.exec(p);
+    if (method === 'DELETE' && trashItemMatch) {
+      trash = trash.filter((item) => item.id !== trashItemMatch[1]);
+      return new Response(null, { status: 204 });
+    }
+    if (method === 'GET' && p === '/api/v1/drive/trash') {
+      return json({ items: trash, has_more: false, next_cursor: null, retention_days: 30 });
+    }
+    if (method === 'POST' && p === '/api/v1/drive/items/transfer') {
+      const { item_ids, destination_id } = body as { item_ids: string[]; destination_id: string };
+      notes = notes.map((n) => (item_ids.includes(n.id) ? { ...n, parent_id: destination_id } : n));
+      return json({ items: [], skipped: 0 });
+    }
+    if (method === 'GET' && p === '/api/v1/drive/items' && url.searchParams.get('folders_only') === 'true') {
+      const parentPath = folderPathById(url.searchParams.get('parent_id') ?? '');
+      if (parentPath === undefined) {
+        return json({ title: 'Not found', status: 404 }, 404);
+      }
+      const items = folders
+        .filter((f) => f.parent === parentPath)
+        .map((f) => ({
+          id: f.id,
+          name: f.name,
+          path: f.path,
+          kind: 'folder',
+          hidden: false,
+          starred: false,
+          size_bytes: 0,
+          has_subfolders: folders.some((child) => child.parent === f.path),
+        }));
+      return json({ items, has_more: false, next_cursor: null, breadcrumbs: [] });
+    }
+    if (method === 'POST' && p === '/api/v1/drive/items/folders') {
+      const { name, parent_id } = body as { name: string; parent_id: string };
+      const parentPath = folderPathById(parent_id) ?? 'Notes';
+      const created = { id: 'itm_new', name, path: `${parentPath}/${name}`, parent: parentPath };
+      folders = [...folders, created];
+      return json({ id: created.id, name, path: created.path }, 201);
+    }
+    return json({ title: `Unhandled ${method} ${p}`, status: 404 }, 404);
+  };
+
+  const apiClient = createOutpostClient({
+    baseUrl: 'https://outpost.example.test',
+    fetch: fakeFetch,
+    auth: { mode: 'bearer', getAccessToken: async () => 'test-token' },
+  });
+
+  return {
+    apiClient,
+    requests,
+    get notes() {
+      return notes;
+    },
+    count: (method: string, pathname: string) =>
+      requests.filter((r) => r.method === method && r.path === pathname).length,
+  };
+}
+
+// -----------------------------------------------------------------------------
+// Render helpers
+// -----------------------------------------------------------------------------
 
 interface ViewportConfig {
   readonly width: number;
   readonly height: number;
-  readonly insets?: { top: number; right: number; bottom: number; left: number };
   readonly surface?: SurfaceStyle;
+  readonly mode?: 'light' | 'dark';
 }
 
-async function renderNotes(viewport: ViewportConfig) {
-  const {
-    width,
-    height,
-    insets = { top: 0, right: 0, bottom: 0, left: 0 },
-    surface = 'inset',
-  } = viewport;
-
-  jest.spyOn(Dimensions, 'get').mockReturnValue({
-    width,
-    height,
-    scale: 2,
-    fontScale: 1,
-  });
-
-  const initialMetrics = {
+function mockViewport(width: number, height: number) {
+  jest.spyOn(Dimensions, 'get').mockReturnValue({ width, height, scale: 2, fontScale: 1 });
+  return {
     frame: { x: 0, y: 0, width, height },
-    insets,
+    insets: { top: 20, right: 0, bottom: 20, left: 0 },
   };
+}
 
+function renderInShell(ui: React.ReactElement, viewport: ViewportConfig, queryClient: QueryClient) {
+  const metrics = mockViewport(viewport.width, viewport.height);
   return render(
-    <SafeAreaProvider initialMetrics={initialMetrics}>
-      <ThemeProvider
-        initialPaletteId="graphite"
-        initialMode="light"
-        initialSurface={surface}
-      >
-        <AppShell activeRoute="notes" onNavigate={jest.fn()}>
-          <NotesScreen />
-        </AppShell>
-      </ThemeProvider>
+    <SafeAreaProvider initialMetrics={metrics}>
+      <QueryClientProvider client={queryClient}>
+        <ThemeProvider
+          initialPaletteId="graphite"
+          initialMode={viewport.mode ?? 'light'}
+          initialSurface={viewport.surface ?? 'inset'}
+        >
+          <AppShell activeRoute="notes" onNavigate={jest.fn()}>
+            {ui}
+          </AppShell>
+        </ThemeProvider>
+      </QueryClientProvider>
     </SafeAreaProvider>,
   );
 }
 
-describe('NotesScreen & keyboard-attached FormattingBar', () => {
-  afterEach(() => {
-    jest.restoreAllMocks();
+function newQueryClient() {
+  return new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
+}
+
+async function simulatePan(
+  testId: string,
+  steps: {
+    readonly beginX?: number;
+    readonly updates?: readonly { readonly translationX: number; readonly velocityX?: number }[];
+    readonly end: { readonly translationX: number; readonly velocityX?: number };
+  },
+) {
+  const mod = GestureHandler as unknown as {
+    readonly __fireMockPanGesture: (id: string, opts: typeof steps) => void;
+  };
+  await act(async () => {
+    mod.__fireMockPanGesture(testId, steps);
+  });
+}
+
+const FULL_SWIPE_RIGHT = {
+  beginX: 120,
+  updates: [{ translationX: 300, velocityX: 400 }],
+  end: { translationX: 300, velocityX: 400 },
+};
+const OPEN_LEFT_TRAY = {
+  beginX: 300,
+  updates: [{ translationX: -90, velocityX: -200 }],
+  end: { translationX: -90, velocityX: -200 },
+};
+
+function offlineInput(note: ServerNote): NoteSearchItemInput {
+  return {
+    noteId: note.id,
+    title: note.title,
+    name: note.name,
+    path: note.path,
+    relPath: note.rel_path ?? '',
+    parentId: note.parent_id ?? null,
+    noteFolderId: 'itm_root',
+    inNoteFolder: true,
+    pinned: note.pinned,
+    tags: note.tags,
+    headings: [],
+    content: note.content,
+    etag: `"${note.id}-v1"`,
+    modifiedAt: note.modified_at,
+  };
+}
+
+function rowOrder(): string[] {
+  return screen
+    .getAllByTestId(/^note-row-nte_/)
+    .map((node) => String(node.props.testID).replace('note-row-', ''));
+}
+
+// -----------------------------------------------------------------------------
+// Live Notes screen
+// -----------------------------------------------------------------------------
+
+describe('NotesScreen (live Notes App)', () => {
+  let tempDir: string;
+  let cacheStore: CacheStore;
+
+  beforeEach(async () => {
+    resetNotesCreateRequests();
+    tempDir = await mkdtemp(path.join(tmpdir(), 'outpost-notes-screen-'));
+    const { store } = await openCacheDatabase({
+      dbPath: path.join(tempDir, 'cache.db'),
+      driver: createNodeSqliteDriver(),
+    });
+    cacheStore = store;
   });
 
-  it('lists synthetic notes, filters by folder, and opens/closes single-pane editor on upright phone', async () => {
-    await renderNotes({
-      width: 375,
-      height: 667,
-      insets: { top: 20, right: 0, bottom: 34, left: 0 },
-    });
+  afterEach(async () => {
+    jest.restoreAllMocks();
+    onlineManager.setOnline(true);
+    await cacheStore.close();
+    await rm(tempDir, { recursive: true, force: true });
+  });
 
-    // Starts on list pane in 1-pane phone mode with folder picker in ShellHeader and no redundant strip.
-    expect(screen.getByTestId('notes-list-pane')).toBeTruthy();
+  function renderNotes(
+    viewport: ViewportConfig,
+    props: NotesScreenProps,
+    queryClient: QueryClient = newQueryClient(),
+  ) {
+    return renderInShell(<NotesScreen cacheStore={cacheStore} {...props} />, viewport, queryClient);
+  }
+
+  it('lists live notes with pins first, never auto-opens one on a phone, and drives the App Drawer', async () => {
+    const server = createFakeNotesServer();
+    await cacheStore.setValue(NOTES_LAST_NOTE_KEY, 'nte_groceries');
+    const view = await renderNotes({ width: 390, height: 844 }, { apiClient: server.apiClient, isOffline: false });
+
+    await waitFor(() => expect(screen.getByTestId('note-row-nte_groceries')).toBeTruthy());
+    expect(rowOrder()).toEqual(['nte_roadmap', 'nte_groceries', 'nte_pitch']);
+    expect(screen.getByTestId('note-pin-indicator-nte_roadmap')).toBeTruthy();
+    expect(screen.getByTestId('note-preview-nte_roadmap').props.children).toBe('Ship the live Notes list');
+    // Phones never auto-open a note, even with a remembered one.
     expect(screen.queryByTestId('note-editor-pane')).toBeNull();
-    expect(screen.queryByTestId('notes-folder-strip-bar')).toBeNull();
+    const firstList = server.requests.find((r) => r.method === 'GET' && r.path === '/api/v1/notes')!;
+    expect(firstList.query.get('sort')).toBe('modified');
+    expect(firstList.query.get('preview')).toBe('true');
 
-    const titleSlot = screen.getByTestId('shell-header-title-slot');
-    const folderPicker = within(titleSlot).getByTestId('notes-folder-picker');
-    expect(StyleSheet.flatten(folderPicker.props.style).minHeight).toBeGreaterThanOrEqual(44);
-
-    // Opening the header title trigger opens the Notes App Drawer with views, folders, tags, and Recently deleted.
-    await fireEvent.press(folderPicker);
-    expect(screen.getByTestId('notes-app-drawer-overlay')).toBeTruthy();
-    expect(screen.getByTestId('notes-folder-all')).toBeTruthy();
-    expect(screen.getByTestId('notes-view-pinned')).toBeTruthy();
+    // App Drawer via the header title caret.
+    const picker = within(screen.getByTestId('shell-header-title-slot')).getByTestId('notes-folder-picker');
+    await fireEvent.press(picker);
+    expect(screen.getByTestId('notes-view-all')).toBeTruthy();
     expect(screen.getByTestId('notes-view-scratchpad')).toBeTruthy();
-    expect(screen.getByTestId('notes-drawer-tags-section')).toBeTruthy();
     expect(screen.getByTestId('notes-view-deleted')).toBeTruthy();
-    for (const folder of syntheticNoteFolders) {
-      expect(screen.getByTestId(`notes-folder-${folder.id}`)).toBeTruthy();
-    }
-
-    // Pinned indicator appears on pinned synthetic notes.
-    const firstNote = syntheticNotes[0]!;
-    expect(screen.getByTestId(`note-pin-indicator-${firstNote.id}`)).toBeTruthy();
-
-    // Filter to Field Notes folder via App Drawer (auto-closes overlay drawer).
-    await fireEvent.press(screen.getByTestId('notes-folder-nfd_field_notes'));
-    expect(screen.queryByTestId('notes-app-drawer-overlay')).toBeNull();
-    const fieldNotes = syntheticNotes.filter(
-      (n) => n.note_folder_id === 'nfd_field_notes',
+    await waitFor(() => expect(screen.getByTestId('notes-view-pinned-badge')).toBeTruthy());
+    expect(within(screen.getByTestId('notes-view-pinned-badge')).getByText('1')).toBeTruthy();
+    expect(screen.getByTestId('notes-view-all-count').props.children).toBe(3);
+    // Folders inside the Notes folder (not the Notes folder itself) with counts.
+    expect(screen.queryByTestId('notes-folder-itm_root')).toBeNull();
+    expect(screen.getByTestId('notes-folder-itm_work-count').props.children).toBe(1);
+    expect(screen.getByTestId('notes-folder-itm_ideas')).toBeTruthy();
+    // Nested folders load level by level from the Drive folder listing.
+    expect(screen.getByTestId('notes-folder-itm_q4')).toBeTruthy();
+    const subfolderListings = server.requests.filter(
+      (r) => r.path === '/api/v1/drive/items' && r.query.get('folders_only') === 'true',
     );
-    expect(screen.getByTestId(`note-row-${fieldNotes[0]!.id}`)).toBeTruthy();
-    expect(screen.queryByTestId(`note-row-${firstNote.id}`)).toBeNull();
+    expect(subfolderListings.map((r) => r.query.get('parent_id')).sort()).toEqual(['itm_root', 'itm_work']);
 
-    // Filter by tag inside the Notes App Drawer.
+    // A folder lists only its direct notes, through parent_id + direct.
+    await fireEvent.press(screen.getByTestId('notes-folder-itm_work'));
+    await waitFor(() => expect(rowOrder()).toEqual(['nte_roadmap']));
+    const folderList = server.requests.filter((r) => r.path === '/api/v1/notes').at(-1)!;
+    expect(folderList.query.get('parent_id')).toBe('itm_work');
+    expect(folderList.query.get('direct')).toBe('true');
+    await waitFor(async () => expect(await cacheStore.getValue(NOTES_LAST_SCOPE_KEY)).toBe('itm_work'));
+
+    // #tag multi-select is an OR filter sent as repeated tag params.
     await fireEvent.press(screen.getByTestId('notes-folder-picker'));
-    await fireEvent.press(screen.getByTestId('notes-folder-all'));
+    await fireEvent.press(screen.getByTestId('notes-view-all'));
     await fireEvent.press(screen.getByTestId('notes-folder-picker'));
-    await fireEvent.press(screen.getByTestId('notes-drawer-tag-print'));
-    const printNote = syntheticNotes.find((n) => n.tags.includes('print'))!;
-    expect(screen.getByTestId(`note-row-${printNote.id}`)).toBeTruthy();
-    expect(screen.queryByTestId(`note-row-${firstNote.id}`)).toBeNull();
+    await waitFor(() => expect(screen.getByTestId('notes-drawer-tag-home')).toBeTruthy());
+    await fireEvent.press(screen.getByTestId('notes-drawer-tag-home'));
+    await fireEvent.press(screen.getByTestId('notes-drawer-tag-work/q4'));
+    await waitFor(() => expect(rowOrder()).toEqual(['nte_groceries', 'nte_pitch']));
+    const tagList = server.requests.filter((r) => r.path === '/api/v1/notes').at(-1)!;
+    expect(tagList.query.getAll('tag')).toEqual(['home', 'work/q4']);
+
+    // Tapping a note opens it on the phone; Back returns to the list.
     await fireEvent.press(screen.getByTestId('notes-drawer-tags-clear'));
-    await fireEvent.press(screen.getByTestId('notes-folder-nfd_field_notes'));
-
-    // Open a note into single-pane editor.
-    await fireEvent.press(screen.getByTestId(`note-row-${fieldNotes[0]!.id}`));
-    expect(screen.getByTestId('note-editor-pane')).toBeTruthy();
-    expect(screen.getByTestId('note-title-input').props.value).toBe(
-      fieldNotes[0]!.title,
-    );
-
-    // Return to list pane via Back button.
+    await waitFor(() => expect(rowOrder()).toEqual(['nte_roadmap', 'nte_groceries', 'nte_pitch']));
+    await fireEvent.press(screen.getByTestId('note-row-nte_groceries'));
+    await waitFor(() => expect(screen.getByTestId('note-markdown-editor')).toBeTruthy());
+    expect(screen.getByTestId('note-title-input').props.value).toBe('Groceries');
     await fireEvent.press(screen.getByTestId('notes-screen-back-button'));
     expect(screen.getByTestId('notes-list-pane')).toBeTruthy();
-    expect(screen.queryByTestId('note-editor-pane')).toBeNull();
+    await view.unmount();
   });
 
-  it('creates a new synthetic draft note in the active folder from ShellHeader without a redundant sub-bar', async () => {
-    await renderNotes({ width: 375, height: 667 });
-
-    // + New Note lives inside ShellHeader's right action slot with >=44pt touch target.
-    const rightActions = screen.getByTestId('shell-header-right-actions');
-    const newButton = within(rightActions).getByTestId('notes-new-button');
-    const newButtonStyle = StyleSheet.flatten(newButton.props.style);
-    expect(newButtonStyle.minHeight).toBeGreaterThanOrEqual(44);
-    expect(newButtonStyle.minWidth).toBeGreaterThanOrEqual(44);
-
-    // Redundant "All Notes" sub-bar and folder pill strip are removed from NotesListPane.
-    expect(screen.queryByTestId('notes-list-header-bar')).toBeNull();
-    expect(screen.queryByTestId('notes-folder-strip-bar')).toBeNull();
+  it('reopens the last list visited on this device', async () => {
+    const server = createFakeNotesServer();
+    await cacheStore.setValue(NOTES_LAST_SCOPE_KEY, 'pinned');
+    await renderNotes({ width: 390, height: 844 }, { apiClient: server.apiClient, isOffline: false });
+    await waitFor(() =>
+      expect(within(screen.getByTestId('notes-folder-picker')).getByText('Pinned')).toBeTruthy(),
+    );
+    await waitFor(() => expect(rowOrder()).toEqual(['nte_roadmap']));
     expect(
-      StyleSheet.flatten(screen.getByTestId('shell-header').props.style).borderBottomWidth,
-    ).toBe(1);
+      server.requests.some((r) => r.path === '/api/v1/notes' && r.query.get('pinned') === 'true'),
+    ).toBe(true);
+  });
+
+  it('honors synced notes_sort and compact notes_layout', async () => {
+    // Pitch ideas is the newest unpinned note, so name order differs from modified order.
+    const server = createFakeNotesServer({
+      preferences: { notes_sort: 'name', notes_layout: 'compact' },
+      seed: (notes) =>
+        notes.map((n) => (n.id === 'nte_pitch' ? { ...n, modified_at: '2026-12-20T10:00:00Z' } : n)),
+    });
+    await renderNotes({ width: 390, height: 844 }, { apiClient: server.apiClient, isOffline: false });
+    await waitFor(() =>
+      expect(server.requests.some((r) => r.path === '/api/v1/notes' && r.query.get('sort') === 'name')).toBe(
+        true,
+      ),
+    );
+    await waitFor(() => expect(rowOrder()).toEqual(['nte_roadmap', 'nte_groceries', 'nte_pitch']));
+    // Compact density drops the preview line.
+    expect(screen.queryByTestId('note-preview-nte_groceries')).toBeNull();
+  });
+
+  it('swipes right to pin and left to delete with Undo, warning first about live Share Links', async () => {
+    const server = createFakeNotesServer({ activeShareCount: 2 });
+    const confirmTrashWarning = jest.fn<Promise<boolean>, [{ message: string }]>();
+    confirmTrashWarning.mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+    await renderNotes(
+      { width: 390, height: 844 },
+      { apiClient: server.apiClient, isOffline: false, confirmTrashWarning },
+    );
+    await waitFor(() => expect(screen.getByTestId('note-row-nte_groceries')).toBeTruthy());
+
+    // Full swipe right pins.
+    await simulatePan('note-row-pan-nte_groceries', FULL_SWIPE_RIGHT);
+    await waitFor(() =>
+      expect(server.requests.some((r) => r.method === 'PUT' && r.path === '/api/v1/notes/nte_groceries/pin')).toBe(
+        true,
+      ),
+    );
+    const pinRequest = server.requests.find((r) => r.path === '/api/v1/notes/nte_groceries/pin')!;
+    expect(pinRequest.body).toEqual({ pinned: true });
+    await waitFor(() => expect(screen.getByTestId('note-pin-indicator-nte_groceries')).toBeTruthy());
+
+    // Swipe left reveals Delete; the Share Link warning can cancel it.
+    await simulatePan('note-row-pan-nte_pitch', OPEN_LEFT_TRAY);
+    await fireEvent.press(screen.getByTestId('note-swipe-delete-nte_pitch'));
+    await waitFor(() => expect(confirmTrashWarning).toHaveBeenCalledTimes(1));
+    expect(confirmTrashWarning.mock.calls[0]![0].message).toContain('2 active Share Links');
+    expect(server.count('POST', '/api/v1/drive/trash')).toBe(0);
+
+    // Accepting the warning moves it to Trash, with Undo.
+    await simulatePan('note-row-pan-nte_pitch', OPEN_LEFT_TRAY);
+    await fireEvent.press(screen.getByTestId('note-swipe-delete-nte_pitch'));
+    await waitFor(() => expect(screen.getByTestId('notes-undo-banner')).toBeTruthy());
+    expect(server.count('POST', '/api/v1/drive/trash')).toBe(1);
+    await waitFor(() => expect(screen.queryByTestId('note-row-nte_pitch')).toBeNull());
+
+    await fireEvent.press(screen.getByTestId('notes-undo-button'));
+    await waitFor(() => expect(screen.getByTestId('note-row-nte_pitch')).toBeTruthy());
+    expect(server.count('POST', '/api/v1/drive/trash/nte_pitch/restore')).toBe(1);
+  });
+
+  it('long-press multi-select runs bulk Pin, Move, Tag and Delete', async () => {
+    const server = createFakeNotesServer();
+    await renderNotes({ width: 390, height: 844 }, { apiClient: server.apiClient, isOffline: false });
+    await waitFor(() => expect(screen.getByTestId('note-row-nte_groceries')).toBeTruthy());
+
+    await fireEvent(screen.getByTestId('note-row-nte_groceries'), 'longPress');
+    await fireEvent.press(screen.getByTestId('note-row-nte_pitch'));
+    const bar = screen.getByTestId('notes-bulk-bar');
+    expect(within(bar).getByText('2 selected')).toBeTruthy();
+    expect(screen.getByTestId('note-select-nte_roadmap')).toBeTruthy();
+
+    // Pin both.
+    await fireEvent.press(screen.getByTestId('notes-bulk-pin'));
+    await waitFor(() => expect(server.notes.filter((n) => n.pinned).length).toBe(3));
+    await waitFor(() => expect(screen.queryByTestId('notes-bulk-bar')).toBeNull());
+
+    // Move one to Ideas.
+    await fireEvent(screen.getByTestId('note-row-nte_groceries'), 'longPress');
+    await fireEvent.press(screen.getByTestId('notes-bulk-move'));
+    await fireEvent.press(screen.getByTestId('notes-bulk-move-folder-itm_ideas'));
+    await waitFor(() => expect(server.count('POST', '/api/v1/drive/items/transfer')).toBe(1));
+    const transfer = server.requests.find((r) => r.path === '/api/v1/drive/items/transfer')!;
+    expect(transfer.body).toEqual({ operation: 'move', destination_id: 'itm_ideas', item_ids: ['nte_groceries'] });
+
+    // Tag adds an inline #tag through an If-Match guarded save.
+    await waitFor(() => expect(screen.queryByTestId('notes-bulk-bar')).toBeNull());
+    await fireEvent(screen.getByTestId('note-row-nte_groceries'), 'longPress');
+    await fireEvent.press(screen.getByTestId('notes-bulk-more'));
+    // The bulk sheet is the shared swipe-to-dismiss sheet (grab handle, no X button).
+    expect(screen.getByTestId('notes-bulk-sheet-grab-handle')).toBeTruthy();
+    expect(screen.queryByTestId('notes-bulk-sheet-close')).toBeNull();
+    await fireEvent.press(screen.getByTestId('notes-bulk-more-tag'));
+    await fireEvent.press(await screen.findByTestId('notes-bulk-tag-picker-option-work'));
+    await waitFor(() => expect(server.count('PUT', '/api/v1/notes/nte_groceries')).toBe(1));
+    const save = server.requests.find((r) => r.method === 'PUT' && r.path === '/api/v1/notes/nte_groceries')!;
+    expect(save.ifMatch).toBe('"nte_groceries-v1"');
+    expect(save.body).toEqual({ content: '# Groceries\n\nGroceries body\n\n#work\n' });
+
+    // Delete the selection (no Share Links).
+    await fireEvent.press(screen.getByTestId('notes-bulk-tag-picker-backdrop'));
+    await fireEvent.press(screen.getByTestId('notes-bulk-delete'));
+    await waitFor(() => expect(server.count('POST', '/api/v1/drive/trash')).toBe(1));
+    expect(server.requests.find((r) => r.path === '/api/v1/drive/trash')!.body).toEqual({
+      item_ids: ['nte_groceries'],
+    });
+    await waitFor(() => expect(screen.getByTestId('notes-undo-banner')).toBeTruthy());
+  });
+
+  it('shows Recently deleted online with Restore and a confirmed Delete forever', async () => {
+    const server = createFakeNotesServer();
+    await renderNotes({ width: 390, height: 844 }, { apiClient: server.apiClient, isOffline: false });
+    await waitFor(() => expect(screen.getByTestId('note-row-nte_groceries')).toBeTruthy());
+    await fireEvent.press(screen.getByTestId('notes-folder-picker'));
+    await fireEvent.press(screen.getByTestId('notes-view-deleted'));
+
+    await waitFor(() => expect(screen.getByTestId('notes-trash-row-nte_old')).toBeTruthy());
+    // Attachments deleted alongside notes are left out, like web.
+    expect(screen.queryByTestId('notes-trash-row-itm_photo')).toBeNull();
+    expect(server.requests.find((r) => r.path === '/api/v1/drive/trash')!.query.get('under')).toBe('Notes');
+
+    await fireEvent.press(screen.getByTestId('notes-trash-delete-nte_old'));
+    expect(server.count('DELETE', '/api/v1/drive/trash/nte_old')).toBe(0);
+    await fireEvent.press(screen.getByTestId('notes-trash-delete-confirm-nte_old'));
+    await waitFor(() => expect(screen.queryByTestId('notes-trash-row-nte_old')).toBeNull());
+    expect(server.count('DELETE', '/api/v1/drive/trash/nte_old')).toBe(1);
+  });
+
+  describe('offline', () => {
+    let harness: NotesQueueHarness;
+
+    beforeEach(async () => {
+      harness = await createNotesQueueHarness();
+    });
+
+    afterEach(async () => {
+      await harness.cleanup();
+    });
+
+    it('reads notes from the offline text store while onlineManager is offline, and queues pin + delete', async () => {
+      onlineManager.setOnline(false);
+      const notes = seedNotes();
+      await upsertNotesOfflineText(cacheStore, notes.map(offlineInput));
+      const server = createFakeNotesServer();
+
+      await renderNotes(
+        { width: 390, height: 844 },
+        {
+          apiClient: server.apiClient,
+          isOffline: true,
+          queueEngine: harness.engine,
+          notesStagingStore: harness.notesStagingStore,
+          confirmTrashWarning: jest.fn(async () => true),
+        },
+      );
+
+      await waitFor(() => expect(rowOrder()).toEqual(['nte_roadmap', 'nte_groceries', 'nte_pitch']));
+      expect(screen.getByTestId('notes-offline-source')).toBeTruthy();
+      expect(screen.getByTestId('note-preview-nte_groceries').props.children).toBe('Groceries body');
+      // Nothing went to the network.
+      expect(server.requests).toEqual([]);
+
+      // Offline counts and tags come from the store too.
+      await fireEvent.press(screen.getByTestId('notes-folder-picker'));
+      expect(within(screen.getByTestId('notes-view-pinned-badge')).getByText('1')).toBeTruthy();
+      await fireEvent.press(screen.getByTestId('notes-drawer-tag-work'));
+      await waitFor(() => expect(rowOrder()).toEqual(['nte_roadmap', 'nte_pitch']));
+      // Folder management needs a connection.
+      expect(screen.getByTestId('notes-folder-create-offline').props.children).toBe('Needs connection');
+      await fireEvent.press(screen.getByTestId('notes-drawer-tags-clear'));
+      await fireEvent.press(screen.getByTestId('notes-folder-picker'));
+      await waitFor(() => expect(rowOrder()).toEqual(['nte_roadmap', 'nte_groceries', 'nte_pitch']));
+
+      // Swipe right queues a pin and shows it at once.
+      await simulatePan('note-row-pan-nte_groceries', FULL_SWIPE_RIGHT);
+      await waitFor(() => expect(screen.getByTestId('note-pin-indicator-nte_groceries')).toBeTruthy());
+      const afterPin = await harness.engine.refreshSnapshot();
+      expect(afterPin.items.map((item) => item.action)).toContain('notes.note.pin');
+      expect((await getOfflineNoteText(cacheStore, 'nte_groceries'))!.pinned).toBe(true);
+
+      // Swipe left queues a delete; Undo discards it and brings the note back.
+      await simulatePan('note-row-pan-nte_pitch', OPEN_LEFT_TRAY);
+      await fireEvent.press(screen.getByTestId('note-swipe-delete-nte_pitch'));
+      await waitFor(() => expect(screen.queryByTestId('note-row-nte_pitch')).toBeNull());
+      const afterDelete = await harness.engine.refreshSnapshot();
+      expect(afterDelete.items.map((item) => item.action)).toContain('notes.note.delete');
+      await fireEvent.press(screen.getByTestId('notes-undo-button'));
+      await waitFor(() => expect(screen.getByTestId('note-row-nte_pitch')).toBeTruthy());
+      const afterUndo = await harness.engine.refreshSnapshot();
+      expect(afterUndo.items.map((item) => item.action)).not.toContain('notes.note.delete');
+
+      // Bulk Move is online-only.
+      await fireEvent(screen.getByTestId('note-row-nte_pitch'), 'longPress');
+      expect(screen.getByTestId('notes-bulk-move').props.accessibilityState).toEqual(
+        expect.objectContaining({ disabled: true }),
+      );
+      expect(screen.getByTestId('notes-bulk-move-offline')).toBeTruthy();
+      await fireEvent.press(screen.getByTestId('notes-bulk-clear'));
+
+      // Recently deleted needs a connection.
+      await fireEvent.press(screen.getByTestId('notes-folder-picker'));
+      await fireEvent.press(screen.getByTestId('notes-view-deleted'));
+      expect(screen.getByTestId('notes-trash-offline').props.children).toBe('Needs connection');
+      expect(server.requests).toEqual([]);
+    });
+
+    it('builds each offline Tag edit on the last one and stamps queued deletes with their own Share Link count', async () => {
+      onlineManager.setOnline(false);
+      await upsertNotesOfflineText(cacheStore, seedNotes().map(offlineInput));
+      const server = createFakeNotesServer();
+      const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      // Roadmap has two cached active Share Links; Groceries has none cached.
+      queryClient.setQueryData(shareLinksQueryKeys.list('nte_roadmap', 'current'), {
+        pages: [
+          {
+            items: [
+              { id: 'shr_1', item_id: 'nte_roadmap', status: 'active', revoked_at: null },
+              { id: 'shr_2', item_id: 'nte_roadmap', status: 'active', revoked_at: null },
+            ],
+            has_more: false,
+            next_cursor: null,
+          },
+        ],
+        pageParams: [undefined],
+      });
+      const confirmTrashWarning = jest.fn(async () => true);
+
+      await renderNotes(
+        { width: 390, height: 844 },
+        {
+          apiClient: server.apiClient,
+          isOffline: true,
+          queueEngine: harness.engine,
+          notesStagingStore: harness.notesStagingStore,
+          confirmTrashWarning,
+        },
+        queryClient,
+      );
+      await waitFor(() => expect(rowOrder()).toEqual(['nte_roadmap', 'nte_groceries', 'nte_pitch']));
+
+      // Two quick tag taps offline: the second builds on the first.
+      await fireEvent(screen.getByTestId('note-row-nte_groceries'), 'longPress');
+      await fireEvent.press(screen.getByTestId('notes-bulk-more'));
+      await fireEvent.press(screen.getByTestId('notes-bulk-more-tag'));
+      await fireEvent.press(await screen.findByTestId('notes-bulk-tag-picker-option-work'));
+      await fireEvent.press(screen.getByTestId('notes-bulk-tag-picker-option-work/q4'));
+      await waitFor(async () =>
+        expect((await getOfflineNoteText(cacheStore, 'nte_groceries'))!.tags).toEqual(['home', 'work', 'work/q4']),
+      );
+      const record = (await getOfflineNoteText(cacheStore, 'nte_groceries'))!;
+      expect(record.content).toContain('#work');
+      expect(record.content).toContain('#work/q4');
+      const saves = (await harness.engine.refreshSnapshot()).items.filter(
+        (item) => item.action === 'notes.note.save',
+      );
+      const lastSave = saves.at(-1)!.payload as { content: string };
+      expect(lastSave.content).toBe(record.content);
+      await fireEvent.press(screen.getByTestId('notes-bulk-tag-picker-backdrop'));
+
+      // Bulk delete warns once, then each queued delete carries only its own count.
+      await fireEvent.press(screen.getByTestId('note-row-nte_roadmap'));
+      await fireEvent.press(screen.getByTestId('notes-bulk-delete'));
+      await waitFor(() => expect(screen.getByTestId('notes-undo-banner')).toBeTruthy());
+      expect(confirmTrashWarning).toHaveBeenCalledTimes(1);
+      const deletes = (await harness.engine.refreshSnapshot()).items
+        .filter((item) => item.action === 'notes.note.delete')
+        .map((item) => item.payload as { serverNoteId: string; confirmedActiveShareCount: number });
+      expect(
+        Object.fromEntries(deletes.map((d) => [d.serverNoteId, d.confirmedActiveShareCount])),
+      ).toEqual({ nte_groceries: 0, nte_roadmap: 2 });
+      expect(server.requests).toEqual([]);
+    });
+  });
+
+  it.each<[SurfaceStyle, 'light' | 'dark']>([
+    ['inset', 'light'],
+    ['hybrid', 'dark'],
+    ['flat', 'light'],
+  ])('shows the list beside the last note on a tablet in %s (%s)', async (surface, mode) => {
+    const server = createFakeNotesServer();
+    await cacheStore.setValue(NOTES_LAST_NOTE_KEY, 'nte_pitch');
+    await renderNotes({ width: 1024, height: 768, surface, mode }, { apiClient: server.apiClient, isOffline: false });
+
+    await waitFor(() => expect(screen.getByTestId('note-row-nte_pitch')).toBeTruthy());
+    await waitFor(() => expect(screen.getByTestId('note-markdown-editor')).toBeTruthy());
+    expect(screen.getByTestId('note-title-input').props.value).toBe('Pitch ideas');
+    expect(screen.getByTestId('notes-list-pane')).toBeTruthy();
+    expect(screen.getByTestId('notes-screen-list-pane')).toBeTruthy();
+    expect(screen.getByTestId('notes-screen-detail-pane')).toBeTruthy();
+    expect(server.count('GET', '/api/v1/notes/nte_pitch')).toBe(1);
+
+    // The open note is highlighted in the list.
+    expect(screen.getByTestId('note-row-nte_pitch').props.accessibilityState).toEqual(
+      expect.objectContaining({ selected: true }),
+    );
+  });
+
+  it('passes the detail target to a custom editor seam', async () => {
+    const server = createFakeNotesServer();
+    const renderDetailPane = jest.fn(() => null);
+    await renderNotes(
+      { width: 390, height: 844 },
+      { apiClient: server.apiClient, isOffline: false, renderDetailPane },
+    );
+    await waitFor(() => expect(screen.getByTestId('note-row-nte_roadmap')).toBeTruthy());
 
     await fireEvent.press(screen.getByTestId('notes-folder-picker'));
-    await fireEvent.press(screen.getByTestId('notes-folder-nfd_reference'));
-    await fireEvent.press(newButton);
+    await fireEvent.press(screen.getByTestId('notes-folder-itm_work'));
+    await fireEvent.press(screen.getByTestId('notes-new-button'));
+    const calls = renderDetailPane.mock.calls as unknown as [{ target: unknown }][];
+    expect(calls.at(-1)![0].target).toEqual({ kind: 'new', parent: FOLDERS[1] });
 
-    expect(screen.getByTestId('note-editor-pane')).toBeTruthy();
-    expect(screen.getByTestId('note-title-input').props.value).toBe(
-      'Untitled Note',
-    );
-    expect(screen.getByTestId('note-body-input').props.value).toBe('');
-
-    // Opening single-pane detail editor restores ShellHeader bottom hairline.
-    expect(
-      StyleSheet.flatten(screen.getByTestId('shell-header').props.style).borderBottomWidth,
-    ).toBe(1);
+    await fireEvent.press(screen.getByTestId('notes-screen-back-button'));
+    await fireEvent.press(screen.getByTestId('notes-folder-picker'));
+    await fireEvent.press(screen.getByTestId('notes-view-scratchpad'));
+    expect(calls.at(-1)![0].target).toEqual({ kind: 'scratchpad' });
   });
 
-  it('renders two-pane layout on 1024x768 tablet and applies Markdown formatting via KeyboardStickyView bar', async () => {
-    const dismissSpy = jest.spyOn(Keyboard, 'dismiss').mockImplementation(jest.fn());
+  it('creates a folder inside the Notes folder and keeps it in the drawer after the refetch', async () => {
+    const server = createFakeNotesServer();
+    await renderNotes({ width: 390, height: 844 }, { apiClient: server.apiClient, isOffline: false });
+    await waitFor(() => expect(screen.getByTestId('note-row-nte_roadmap')).toBeTruthy());
 
-    await renderNotes({
-      width: 1024,
-      height: 768,
-      insets: { top: 24, right: 0, bottom: 20, left: 0 },
-      surface: 'inset',
+    await fireEvent.press(screen.getByTestId('notes-folder-picker'));
+    await waitFor(() => expect(screen.getByTestId('notes-folder-itm_work')).toBeTruthy());
+    await fireEvent.press(screen.getByTestId('notes-folder-create'));
+    await fireEvent.changeText(screen.getByTestId('notes-folder-create-input'), 'Travel');
+    await fireEvent(screen.getByTestId('notes-folder-create-input'), 'submitEditing');
+
+    await waitFor(() => expect(server.count('POST', '/api/v1/drive/items/folders')).toBe(1));
+    expect(server.requests.find((r) => r.path === '/api/v1/drive/items/folders')!.body).toEqual({
+      name: 'Travel',
+      parent_id: 'itm_root',
     });
-
-    // Both panes visible simultaneously on >= 800pt tablet; ShellHeader keeps its hairline and hosts + New Note beside Workbench.
-    expect(screen.getByTestId('notes-list-pane')).toBeTruthy();
-    expect(screen.getByTestId('note-editor-pane')).toBeTruthy();
-    expect(screen.queryByTestId('notes-list-header-bar')).toBeNull();
-    expect(
-      within(screen.getByTestId('shell-header-right-actions')).getByTestId('notes-new-button'),
-    ).toBeTruthy();
-    expect(screen.getByTestId('shell-workbench-toggle')).toBeTruthy();
-    expect(
-      StyleSheet.flatten(screen.getByTestId('shell-header').props.style).borderBottomWidth,
-    ).toBe(1);
-    expect(screen.queryByTestId('notes-formatting-bar')).toBeNull();
-
-    const bodyInput = screen.getByTestId('note-body-input');
-    await fireEvent.changeText(bodyInput, 'Calm daily driver');
-    await fireEvent(bodyInput, 'focus');
-
-    // FormattingBar mounts inside KeyboardStickyView with 0pt Flat Architectural margin offset.
-    const stickyView = screen.getByTestId('notes-formatting-sticky-view');
-    expect(stickyView.props.offset).toEqual({ closed: 0, opened: 0 });
-    expect(screen.getByTestId('notes-formatting-bar')).toBeTruthy();
-    expect(
-      screen.getByTestId('notes-formatting-scroll').props.keyboardShouldPersistTaps,
-    ).toBe('always');
-
-    // Verify every primary formatting control is present and accessible.
-    for (const control of FORMATTING_CONTROLS) {
-      const btn = screen.getByTestId(`format-btn-${control.action}`);
-      expect(btn.props.accessibilityRole).toBe('button');
-      expect(btn.props.accessibilityLabel).toBe(control.label);
-    }
-
-    // More (...) menu toggles secondary actions like strikethrough and numbered list.
-    expect(screen.queryByTestId('notes-formatting-more-menu')).toBeNull();
-    await fireEvent.press(screen.getByTestId('format-btn-more'));
-    expect(screen.getByTestId('notes-formatting-more-menu')).toBeTruthy();
-    expect(screen.getByTestId('format-btn-strikethrough')).toBeTruthy();
-    expect(screen.getByTestId('format-btn-numberedList')).toBeTruthy();
-    await fireEvent.press(screen.getByTestId('format-btn-more'));
-    expect(screen.queryByTestId('notes-formatting-more-menu')).toBeNull();
-
-    // Select "daily" (index 5..10) and apply Bold.
-    await fireEvent(bodyInput, 'selectionChange', {
-      nativeEvent: { selection: { start: 5, end: 10 } },
-    });
-    await fireEvent.press(screen.getByTestId('format-btn-bold'));
-    expect(screen.getByTestId('note-body-input').props.value).toBe(
-      'Calm **daily** driver',
-    );
-
-    // Apply Heading prefix to the line.
-    await fireEvent.press(screen.getByTestId('format-btn-heading'));
-    expect(screen.getByTestId('note-body-input').props.value).toBe(
-      '## Calm **daily** driver',
-    );
-
-    // Dismiss keyboard hides FormattingBar and invokes Keyboard.dismiss().
-    await fireEvent.press(screen.getByTestId('format-btn-dismiss-keyboard'));
-    expect(dismissSpy).toHaveBeenCalledTimes(1);
-    expect(screen.queryByTestId('notes-formatting-bar')).toBeNull();
+    // The Notes endpoint still lists only the Notes folder; the new folder comes
+    // back through the Drive folder listing and stays in the drawer.
+    await waitFor(() => expect(screen.getByTestId('notes-folder-itm_new')).toBeTruthy());
+    expect(within(screen.getByTestId('notes-folder-itm_new')).getByText('Travel')).toBeTruthy();
   });
 
-  it('anchors FormattingBar with upright phone tab-bar offset and compact 568x320 sideways offset', async () => {
-    // 1. Upright phone (375x667, 34pt bottom inset -> 57 + 28 = 85pt offset).
-    const upright = await renderNotes({
-      width: 375,
-      height: 667,
-      insets: { top: 47, right: 0, bottom: 34, left: 0 },
-    });
+  it('+ New shows "Untitled Note", creates nothing until the first character, and lands in the open folder', async () => {
+    const server = createFakeNotesServer();
+    await renderNotes({ width: 390, height: 844 }, { apiClient: server.apiClient, isOffline: false });
+    await waitFor(() => expect(screen.getByTestId('note-row-nte_roadmap')).toBeTruthy());
 
-    await fireEvent.press(screen.getByTestId(`note-row-${syntheticNotes[0]!.id}`));
-    await fireEvent(screen.getByTestId('note-body-input'), 'focus');
-    expect(screen.getByTestId('notes-formatting-sticky-view').props.offset).toEqual({
-      closed: 0,
-      opened: 85,
-    });
-    await upright.unmount();
+    await fireEvent.press(screen.getByTestId('notes-folder-picker'));
+    await fireEvent.press(screen.getByTestId('notes-folder-itm_work'));
+    await fireEvent.press(screen.getByTestId('notes-new-button'));
 
-    // 2. Sideways compact phone (568x320 -> sideways-strip, 0pt opened offset).
-    await renderNotes({
-      width: 568,
-      height: 320,
-      insets: { top: 0, right: 0, bottom: 21, left: 44 },
-    });
+    const title = await screen.findByTestId('note-title-input');
+    expect(title.props.placeholder).toBe('Untitled Note');
+    expect(title.props.value).toBe('');
+    expect(title.props.autoFocus).toBe(true);
+    // Nothing exists on the server until the first character.
+    expect(server.count('POST', '/api/v1/notes')).toBe(0);
+    // Templates are hidden without a synced Templates folder.
+    expect(screen.queryByTestId('note-editor-new-from-template')).toBeNull();
 
-    await fireEvent.press(screen.getByTestId(`note-row-${syntheticNotes[0]!.id}`));
-    await fireEvent(screen.getByTestId('note-title-input'), 'focus');
-
-    expect(screen.getByTestId('notes-formatting-bar')).toBeTruthy();
-    expect(screen.getByTestId('notes-formatting-sticky-view').props.offset).toEqual({
-      closed: 0,
-      opened: 0,
-    });
+    await fireEvent.changeText(title, 'L');
+    await waitFor(() => expect(server.count('POST', '/api/v1/notes')).toBe(1));
+    expect(server.requests.find((r) => r.method === 'POST' && r.path === '/api/v1/notes')!.body).toEqual(
+      expect.objectContaining({ parent_id: 'itm_work', auto_number: true }),
+    );
+    // The same editor keeps going; Return renames the new `.md` file to the title.
+    await fireEvent.changeText(screen.getByTestId('note-title-input'), 'Launch');
+    expect(screen.getByTestId('note-title-input').props.value).toBe('Launch');
+    await fireEvent(screen.getByTestId('note-title-input'), 'submitEditing');
+    await waitFor(() => expect(server.requests.some((r) => r.method === 'PATCH')).toBe(true));
+    expect(server.requests.find((r) => r.method === 'PATCH')!.body).toEqual({ name: 'Launch.md' });
+    expect(server.count('POST', '/api/v1/notes')).toBe(1);
+    expect(screen.getByTestId('note-title-input').props.value).toBe('Launch');
   });
 
-  it('hides FormattingBar when the software keyboard hides (e.g. Android Back button)', async () => {
-    let keyboardDidHideHandler: (() => void) | undefined;
-    jest.spyOn(Keyboard, 'addListener').mockImplementation((eventName, listener) => {
-      if (eventName === 'keyboardDidHide') {
-        keyboardDidHideHandler = listener as () => void;
-      }
-      return { remove: jest.fn() } as unknown as ReturnType<typeof Keyboard.addListener>;
-    });
+  it('"New from template" requests open the template sheet only when a Templates folder is set', async () => {
+    const withTemplates = createFakeNotesServer({ preferences: { notes_templates_folder_id: 'itm_templates' } });
+    const first = await renderNotes({ width: 390, height: 844 }, { apiClient: withTemplates.apiClient, isOffline: false });
+    await waitFor(() => expect(screen.getByTestId('note-row-nte_roadmap')).toBeTruthy());
+    await waitFor(() => expect(withTemplates.count('GET', '/api/v1/me/preferences')).toBeGreaterThan(0));
+    await act(async () => requestNotesNewFromTemplate());
+    expect(await screen.findByTestId('note-template-sheet')).toBeTruthy();
+    expect(screen.getByText('New from template')).toBeTruthy();
+    await first.unmount();
 
-    await renderNotes({ width: 375, height: 667 });
-    await fireEvent.press(screen.getByTestId(`note-row-${syntheticNotes[0]!.id}`));
-    await fireEvent(screen.getByTestId('note-body-input'), 'focus');
-    expect(screen.getByTestId('notes-formatting-bar')).toBeTruthy();
+    resetNotesCreateRequests();
+    const without = createFakeNotesServer();
+    await renderNotes({ width: 390, height: 844 }, { apiClient: without.apiClient, isOffline: false });
+    await waitFor(() => expect(screen.getByTestId('note-row-nte_roadmap')).toBeTruthy());
+    await act(async () => requestNotesNewFromTemplate());
+    // No Templates folder: a plain `+ New` instead.
+    expect((await screen.findByTestId('note-title-input')).props.placeholder).toBe('Untitled Note');
+    expect(screen.queryByTestId('note-template-sheet')).toBeNull();
+  });
 
-    expect(keyboardDidHideHandler).toBeDefined();
-    await act(async () => {
-      keyboardDidHideHandler?.();
-    });
-    expect(screen.queryByTestId('notes-formatting-bar')).toBeNull();
+  it('an "open Scratchpad" request from Universal Create opens the Scratchpad', async () => {
+    resetNotesCreateRequests();
+    const server = createFakeNotesServer();
+    await renderNotes({ width: 390, height: 844 }, { apiClient: server.apiClient, isOffline: false });
+    await waitFor(() => expect(screen.getByTestId('note-row-nte_roadmap')).toBeTruthy());
+    expect(screen.queryByTestId('scratchpad-view')).toBeNull();
+
+    await act(async () => requestNotesCreate({ kind: 'open-scratchpad' }));
+    expect(await screen.findByTestId('scratchpad-view')).toBeTruthy();
+    expect(server.count('POST', '/api/v1/notes')).toBe(0);
+  });
+
+  it('a "New from template" request sent before Notes opens waits for synced preferences', async () => {
+    resetNotesCreateRequests();
+    // Universal Create sends the request first; Notes mounts with preferences not yet read.
+    requestNotesNewFromTemplate();
+    const server = createFakeNotesServer({ preferences: { notes_templates_folder_id: 'itm_templates' } });
+    await renderNotes({ width: 390, height: 844 }, { apiClient: server.apiClient, isOffline: false });
+    expect(await screen.findByTestId('note-template-sheet')).toBeTruthy();
+    expect(server.count('POST', '/api/v1/notes')).toBe(0);
   });
 });

@@ -3,6 +3,7 @@ export {
   AuthorizedImage,
   clearAuthorizedImageCache,
   resolveAuthorizedImageTarget,
+  useAuthorizedImageEvictionEpoch,
   useAuthorizedImageUri,
   type AuthorizedImageProps,
   type ResolvedImageTarget,
@@ -54,6 +55,7 @@ export {
   type MobileUserProfile,
 } from './mobile-runtime-context';
 export {
+  OFFLINE_PERSISTED_QUERY_GC_TIME_MS,
   RootProviders,
   createReactNativeForegroundLifecycleSource,
   useAuthSession,

@@ -57,14 +57,25 @@ export interface SwipeableRowAction {
 
 export interface SwipeableRowProps {
   readonly children: React.ReactNode;
-  /** Actions revealed when swiping left (anchored on the right edge). Index 0 is the full-swipe primary action. */
+  /**
+   * Actions revealed when swiping left (anchored on the right edge), listed inner to outer.
+   * The full-swipe primary is index 0 unless `fullSwipeLeftTarget` is `'outer-edge'`.
+   */
   readonly leftActions?: readonly SwipeableRowAction[];
   /** Actions revealed when swiping right (anchored on the left edge). Index 0 is the full-swipe primary action. */
   readonly rightActions?: readonly SwipeableRowAction[];
   /** Width in points of each tray action button (default 68pt). */
   readonly actionWidth?: number;
-  /** Allow full-swipe commit of `leftActions[0]` (default true). */
+  /** Allow full-swipe commit of the left primary action (default true). */
   readonly enableFullSwipeLeft?: boolean;
+  /**
+   * Which left action a full swipe commits:
+   * - `'first'` (default): `leftActions[0]`, the action next to the row content (Email's primary).
+   * - `'outer-edge'`: the last action, sitting on the row's outer right edge (Tasks' Delete beside
+   *   Snooze). Past the open tray the outer action stretches to fill the gap, so what is shown is
+   *   what commits.
+   */
+  readonly fullSwipeLeftTarget?: 'first' | 'outer-edge';
   /** Allow full-swipe commit of `rightActions[0]` (default true). */
   readonly enableFullSwipeRight?: boolean;
   /** Controlled resting open side (`'left' | 'right' | null`) for list coordination and scroll dismissal. */
@@ -83,6 +94,12 @@ export interface SwipeableRowProps {
   readonly blocksExternalGesture?:
     | SwipeableExternalGesture
     | readonly SwipeableExternalGesture[];
+  /**
+   * True while the row is lifted for long-press drag reordering. Lets the lifted row (its
+   * translate, scale and shadow) draw outside the row bounds instead of being clipped, and
+   * raises it above its neighbors.
+   */
+  readonly dragLifted?: boolean;
   readonly containerStyle?: StyleProp<ViewStyle>;
   readonly foregroundStyle?: StyleProp<ViewStyle>;
   readonly testID?: string;
@@ -121,6 +138,9 @@ function toExternalGestureArray(
  * - Underdamped iOS Mail-style spring physics (`overshootClamping: false`) with release velocity.
  * - Proportional full-swipe commit threshold strictly past open tray width (`max(trayWidth + 72, 62% row)`).
  * - Strict closing-direction guard so dragging an open tray back toward closed can never fire Delete/Archive.
+ * - Left full swipe commits `leftActions[0]` or, with `fullSwipeLeftTarget="outer-edge"`, the outer-edge
+ *   action (Tasks' Delete), with an armed haptic and a light commit haptic.
+ * - `dragLifted` stops the row clipping its own lifted drag-reorder shadow and translation.
  * - Native ~20pt outer-left bezel exclusion via `hitSlop` so `AppDrawer` and Android Back stay intact.
  * - External gesture composition props (`simultaneousWithExternalGesture` / `blocksExternalGesture`)
  *   for long-press-drag coexistence in Tasks and Workbench.
@@ -132,12 +152,14 @@ export const SwipeableRow = memo(function SwipeableRow({
   actionWidth = SWIPE_DEFAULT_ACTION_WIDTH,
   enableFullSwipeLeft = true,
   enableFullSwipeRight = true,
+  fullSwipeLeftTarget = 'first',
   openSide,
   onOpenSideChange,
   enabled = true,
   leftBezelExclusion = SWIPE_LEFT_BEZEL_EXCLUSION,
   simultaneousWithExternalGesture,
   blocksExternalGesture,
+  dragLifted = false,
   containerStyle,
   foregroundStyle,
   testID,
@@ -161,7 +183,9 @@ export const SwipeableRow = memo(function SwipeableRow({
         ? rightTrayWidth
         : 0;
 
-  const leftPrimary = leftActions[0] ?? null;
+  const leftPrimaryIndex = fullSwipeLeftTarget === 'outer-edge' ? leftActions.length - 1 : 0;
+  const leftPrimary = leftActions[leftPrimaryIndex] ?? null;
+  const leftOuterEdgeLayout = fullSwipeLeftTarget === 'outer-edge' && leftActions.length > 1;
   const rightPrimary = rightActions[0] ?? null;
   const canFullSwipeLeft = enableFullSwipeLeft && leftPrimary !== null && !leftPrimary.disabled;
   const canFullSwipeRight =
@@ -580,23 +604,37 @@ export const SwipeableRow = memo(function SwipeableRow({
     [colors.accent, colors.accentFg, colors.bgSubtle, colors.statusErr, colors.statusWarn, colors.textPrimary],
   );
 
+  // In outer-edge mode the left tray hugs the revealed area exactly, so the outer primary
+  // action (flex-grown) stretches to fill any over-drag instead of the inner action.
+  const leftTrayRevealStyle = useAnimatedStyle(() => ({
+    width: Math.max(0, -translateX.value),
+  }));
+
   const visibleActions = activeSide === 'left' ? leftActions : rightActions;
+  const useOuterEdgeTray = activeSide === 'left' && leftOuterEdgeLayout;
   const edgeFillAction =
     activeSide === 'left'
-      ? leftActions[0]
+      ? useOuterEdgeTray
+        ? leftPrimary
+        : leftActions[0]
       : activeSide === 'right'
         ? rightActions[rightActions.length - 1]
         : undefined;
   const backdropFillColor = edgeFillAction ? resolveActionColors(edgeFillAction).bg : undefined;
 
   return (
-    <View testID={testID} onLayout={handleLayout} style={[styles.container, containerStyle]}>
+    <View
+      testID={testID}
+      onLayout={handleLayout}
+      style={[styles.container, containerStyle, dragLifted ? styles.containerLifted : null]}
+    >
       {activeSide !== null && visibleActions.length > 0 ? (
         <Animated.View
           testID={trayTestID}
           style={[
             styles.trayBackdrop,
             activeSide === 'left' ? styles.trayRightAligned : styles.trayLeftAligned,
+            useOuterEdgeTray ? [styles.trayOuterEdge, leftTrayRevealStyle] : null,
             backdropFillColor ? { backgroundColor: backdropFillColor } : null,
             trayAnimatedStyle,
           ]}
@@ -631,8 +669,13 @@ export const SwipeableRow = memo(function SwipeableRow({
               );
             })()
           ) : (
-            visibleActions.map((action) => {
+            visibleActions.map((action, index) => {
               const palette = resolveActionColors(action);
+              const sizing = useOuterEdgeTray
+                ? index === leftPrimaryIndex
+                  ? styles.trayActionOuterPrimary
+                  : styles.trayActionOuterSecondary
+                : { width: actionWidth };
               return (
                 <Pressable
                   key={action.key}
@@ -644,8 +687,9 @@ export const SwipeableRow = memo(function SwipeableRow({
                   accessibilityState={{ disabled: Boolean(action.disabled) }}
                   style={[
                     styles.trayAction,
+                    sizing,
+                    useOuterEdgeTray ? { flexBasis: actionWidth } : null,
                     {
-                      width: actionWidth,
                       backgroundColor: palette.bg,
                       opacity: action.disabled ? 0.45 : 1,
                     },
@@ -691,6 +735,10 @@ const styles = StyleSheet.create({
     position: 'relative',
     overflow: 'hidden',
   },
+  containerLifted: {
+    overflow: 'visible',
+    zIndex: 50,
+  },
   foreground: {
     position: 'relative',
   },
@@ -706,8 +754,22 @@ const styles = StyleSheet.create({
   trayRightAligned: {
     justifyContent: 'flex-end',
   },
+  trayOuterEdge: {
+    left: undefined,
+    overflow: 'hidden',
+  },
   trayLeftAligned: {
     justifyContent: 'flex-start',
+  },
+  trayActionOuterPrimary: {
+    flexGrow: 1,
+    flexShrink: 1,
+    minWidth: 0,
+  },
+  trayActionOuterSecondary: {
+    flexGrow: 0,
+    flexShrink: 1,
+    minWidth: 0,
   },
   trayAction: {
     alignItems: 'center',

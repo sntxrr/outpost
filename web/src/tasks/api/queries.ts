@@ -169,7 +169,7 @@ export function taskListQuery(
 export function taskDetailQuery(userID: string, idOrRef: string, timezone?: string) {
   return queryOptions({
     queryKey: taskDetailKey(userID, idOrRef),
-    queryFn: async ({ signal }) =>
+    queryFn: async ({ signal }): Promise<Task> =>
       requireData(
         await apiClient.GET('/api/v1/tasks/{id}', {
           signal,

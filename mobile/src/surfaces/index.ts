@@ -55,4 +55,37 @@ export {
   type SwipeSide,
 } from './swipeable-row-math';
 export { TwoPaneLayout, type TwoPaneLayoutProps } from './TwoPaneLayout';
+export {
+  SingleLineSearchInput,
+  stripSingleLineTextStyle,
+  type SingleLineSearchInputProps,
+} from './SingleLineSearchInput';
+export {
+  SwipeDismissSheet,
+  SwipeDismissSheetFlatList,
+  SwipeDismissSheetScrollView,
+  confirmDiscardChanges,
+  useSwipeDismissSheet,
+  type ConfirmDiscardChangesOptions,
+  type SwipeDismissSheetFlatListProps,
+  type SwipeDismissSheetProps,
+  type SwipeDismissSheetScrollViewProps,
+} from './SwipeDismissSheet';
+export {
+  SHEET_CLOSE_SPRING_CONFIG,
+  SHEET_OPEN_SPRING_CONFIG,
+  computeSheetDragFrame,
+  computeSheetMaxHeight,
+  resolveDetentHeights,
+  resolveSheetRelease,
+  type SheetReleaseAction,
+  type SheetReleaseResult,
+  type SwipeDismissSheetDetent,
+} from './swipe-dismiss-sheet-math';
+export {
+  TASK_CHECK_POP_SCALE,
+  TaskCheckMotion,
+  type TaskCheckMotionProps,
+} from './TaskCheckMotion';
+export { useKeyboardHeight } from './useKeyboardHeight';
 export { WorkSurface, type WorkSurfaceProps } from './WorkSurface';

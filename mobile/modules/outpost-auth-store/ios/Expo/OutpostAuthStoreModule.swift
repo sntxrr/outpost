@@ -3,9 +3,14 @@ import Foundation
 
 public final class OutpostAuthStoreModule: Module {
   private let store = OutpostAuthStoreCore.fromBundle()
+  // Concurrent: every core call takes the App Group lock itself, so calls never
+  // overlap on the credentials. A serial queue would make a background refresh
+  // with a 3-second lock limit wait behind a foreground refresh's network call
+  // before its timer even started.
   private let workerQueue = DispatchQueue(
     label: "com.tumbleweedlabs.outpost.auth-store.worker",
-    qos: .userInitiated
+    qos: .userInitiated,
+    attributes: .concurrent
   )
 
   public func definition() -> ModuleDefinition {

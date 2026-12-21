@@ -48,6 +48,13 @@ func init() {
 			},
 			allowed: http.StatusOK,
 		},
+		{http.MethodGet, driveItemsPath + "/{id}/summary"}: {
+			target: func(t *testing.T, f isolationFixture) isolationTarget {
+				folder := driveItemNamed(t, listDrive(t, f.ti, f.aliceCookie, "").Items, "Files")
+				return isolationTarget{id: folder.ID}
+			},
+			allowed: http.StatusOK,
+		},
 		{http.MethodPut, driveItemsPath + "/{id}/layout"}: {
 			target: func(t *testing.T, f isolationFixture) isolationTarget {
 				folder := driveItemNamed(t, listDrive(t, f.ti, f.aliceCookie, "").Items, "Files")

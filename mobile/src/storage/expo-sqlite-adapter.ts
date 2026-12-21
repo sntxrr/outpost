@@ -290,6 +290,77 @@ export function createExpoStorageFilesystem(): StorageFilesystem {
       };
       return walk(dir);
     },
+
+    async listFiles(dirPath: string): Promise<string[]> {
+      const { Directory } = await loadExpoFileSystemModule();
+      const rootDir = new Directory(toFileUri(dirPath));
+      if (!rootDir.exists) {
+        return [];
+      }
+      const out: string[] = [];
+      const walk = (current: InstanceType<typeof Directory>, prefix: string): void => {
+        for (const entry of current.list()) {
+          const entryName =
+            typeof (entry as { name?: unknown }).name === 'string' &&
+            (entry as { name: string }).name.length > 0
+              ? (entry as { name: string }).name
+              : entry.uri.replace(/\/+$/u, '').split('/').pop() ?? '';
+          if (!entryName) {
+            continue;
+          }
+          const rel = prefix ? `${prefix}/${entryName}` : entryName;
+          if (entry instanceof Directory) {
+            walk(entry, rel);
+          } else {
+            out.push(rel);
+          }
+        }
+      };
+      walk(rootDir, '');
+      return out;
+    },
+
+    async copyFile(srcPath: string, destPath: string): Promise<void> {
+      const { Directory, File } = await loadExpoFileSystemModule();
+      const trimmed = destPath.replace(/\/+$/, '');
+      const slashIndex = trimmed.lastIndexOf('/');
+      if (slashIndex > 0) {
+        const parentDir = new Directory(toFileUri(trimmed.slice(0, slashIndex)));
+        if (!parentDir.exists) {
+          parentDir.create({ intermediates: true, idempotent: true });
+        }
+      }
+      const dest = new File(toFileUri(destPath));
+      if (dest.exists) {
+        dest.delete();
+      }
+      new File(toFileUri(srcPath)).copy(dest);
+    },
+
+    async moveFile(srcPath: string, destPath: string): Promise<void> {
+      const { Directory, File } = await loadExpoFileSystemModule();
+      const trimmed = destPath.replace(/\/+$/, '');
+      const slashIndex = trimmed.lastIndexOf('/');
+      if (slashIndex > 0) {
+        const parentDir = new Directory(toFileUri(trimmed.slice(0, slashIndex)));
+        if (!parentDir.exists) {
+          parentDir.create({ intermediates: true, idempotent: true });
+        }
+      }
+      const src = new File(toFileUri(srcPath));
+      const dest = new File(toFileUri(destPath));
+      if (dest.exists) {
+        dest.delete();
+      }
+      try {
+        src.move(dest);
+      } catch {
+        src.copy(dest);
+        if (src.exists) {
+          src.delete();
+        }
+      }
+    },
   };
 }
 

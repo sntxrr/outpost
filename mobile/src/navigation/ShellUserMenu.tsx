@@ -17,14 +17,14 @@ import React, {
   useState,
   useSyncExternalStore,
 } from 'react';
-import { Modal, Pressable, StyleSheet, Text, View } from 'react-native';
-import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { Pressable, StyleSheet, Text, View } from 'react-native';
 
 import { useDeferAppIconSync } from '../../modules/outpost-app-icon/src';
 import { useOptionalCoreRuntime, useOptionalMobileRuntime } from '../core';
 import type { ResponsiveLayout } from '../layout';
 import { isDevDiagnosticsEnabled } from '../screens/dev-diagnostics/dev-diagnostics';
 import { patchAppearancePreferences } from '../screens/settings/appearance-sync';
+import { SwipeDismissSheet, SwipeDismissSheetScrollView } from '../surfaces/SwipeDismissSheet';
 import { syntheticUser } from '../synthetic';
 import {
   chromeMetrics as designChromeMetrics,
@@ -50,7 +50,8 @@ export interface ShellUserMenuProps {
 }
 
 /**
- * Top-right User profile avatar button and dropdown menu in `ShellHeader`:
+ * Top-right User profile avatar button in `ShellHeader`, opening a `SwipeDismissSheet`
+ * (bottom sheet on phones, centered card on tablets):
  * - Account summary (profile photo, display name, email, Instance URL)
  * - Light / Dark / System quick appearance toggle (syncs to server & local cache)
  * - Settings
@@ -63,12 +64,11 @@ export function ShellUserMenu({
   onSelectSettings,
   devDiagnosticsEnabled,
 }: ShellUserMenuProps) {
-  const insets = useSafeAreaInsets();
   const coreRuntime = useOptionalCoreRuntime();
   const mobileRuntime = useOptionalMobileRuntime();
   const queryClient: QueryClient | undefined = useContext(QueryClientContext);
   const { theme, mode, paletteId, surface, syncWithAccount, setMode } = useTheme();
-  const { colors, chromeMetrics, radii, spacing, surfaceMetrics, typography } = theme;
+  const { colors, radii, spacing, typography } = theme;
 
   const [open, setOpen] = useState(false);
   const [modalDismissing, setModalDismissing] = useState(false);
@@ -137,13 +137,6 @@ export function ShellUserMenu({
     getQueueTotal,
     getQueueTotal,
   );
-
-  const isCompactHeader = layout.isPhone || layout.isCompactLandscape;
-  const headerHeight = isCompactHeader
-    ? chromeMetrics.compactHeaderHeight
-    : chromeMetrics.headerHeight;
-  const menuTop = insets.top + headerHeight + 4;
-  const menuRight = Math.max(insets.right, surfaceMetrics.contentPaddingHorizontal);
 
   const handleClose = useCallback(() => {
     setOpen(false);
@@ -322,32 +315,17 @@ export function ShellUserMenu({
         />
       </Pressable>
 
-      <Modal
+      <SwipeDismissSheet
         visible={open}
-        transparent
-        animationType="fade"
-        onRequestClose={handleClose}
+        onDismiss={handleClose}
+        testID="shell-user-menu"
+        sheetTestID="shell-user-menu-popover"
+        backdropAccessibilityLabel="Close user menu"
+        tabletMaxWidth={layout.isTablet ? 360 : undefined}
       >
-        <View style={styles.modalRoot}>
-          <Pressable
-            testID="shell-user-menu-backdrop"
-            style={styles.backdrop}
-            onPress={handleClose}
-            accessibilityLabel="Close user menu"
-          />
-          <View
-            testID="shell-user-menu-popover"
-            style={[
-              styles.menuCard,
-              {
-                top: menuTop,
-                right: menuRight,
-                backgroundColor: colors.bgElevated,
-                borderColor: colors.borderStrong,
-                borderRadius: radii.xs,
-              },
-            ]}
-          >
+        {/* Scrolls when the sheet is shorter than the menu (sideways phones, large text). */}
+        <View accessibilityRole="menu" style={styles.menuBody}>
+          <SwipeDismissSheetScrollView bounces={false} showsVerticalScrollIndicator={false}>
             {/* Account summary */}
             <View
               testID="user-menu-account-header"
@@ -580,9 +558,9 @@ export function ShellUserMenu({
                 </Pressable>
               )
             ) : null}
-          </View>
+          </SwipeDismissSheetScrollView>
         </View>
-      </Modal>
+      </SwipeDismissSheet>
     </>
   );
 }
@@ -594,27 +572,10 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
-  modalRoot: {
-    flex: 1,
-  },
-  backdrop: {
-    position: 'absolute',
-    top: 0,
-    right: 0,
-    bottom: 0,
-    left: 0,
-  },
-  menuCard: {
-    position: 'absolute',
-    width: 276,
-    maxWidth: '90%',
-    borderWidth: 1,
+  menuBody: {
     overflow: 'hidden',
-    elevation: 6,
-    shadowColor: '#000000',
-    shadowOpacity: 0.16,
-    shadowRadius: 12,
-    shadowOffset: { width: 0, height: 6 },
+    flexShrink: 1,
+    minHeight: 0,
   },
   accountHeader: {
     flexDirection: 'row',

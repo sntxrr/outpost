@@ -6,7 +6,6 @@ import {
   Link2Off,
   Search,
   Trash2,
-  X,
 } from 'lucide-react-native';
 import React, { useMemo, useState } from 'react';
 import {
@@ -16,11 +15,8 @@ import {
   ScrollView,
   StyleSheet,
   Text,
-  TextInput,
   View,
 } from 'react-native';
-import { KeyboardAvoidingView } from 'react-native-keyboard-controller';
-import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import {
   addCivilDays,
@@ -32,7 +28,13 @@ import {
   useCalendarBirthdaysQuery,
   useCalendarOccurrencesQuery,
 } from '@/screens/calendar';
-import { MODAL_SUPPORTED_ORIENTATIONS, shadowTokenToStyle } from '@/surfaces';
+import {
+  MODAL_SUPPORTED_ORIENTATIONS,
+  shadowTokenToStyle,
+  SingleLineSearchInput,
+  SwipeDismissSheet,
+  SwipeDismissSheetScrollView,
+} from '@/surfaces';
 import {
   chromeMetrics as designChromeMetrics,
   overlayScrim,
@@ -102,9 +104,9 @@ export function FollowDetachConfirmModal({
           { backgroundColor: overlayScrim[colorMode] },
         ]}
       >
-        <Pressable
+        <View
           testID={testID}
-          onPress={(e) => e.stopPropagation()}
+          onStartShouldSetResponder={() => true}
           style={[
             styles.confirmCard,
             {
@@ -167,7 +169,7 @@ export function FollowDetachConfirmModal({
               </Text>
             </Pressable>
           </View>
-        </Pressable>
+        </View>
       </Pressable>
     </Modal>
   );
@@ -217,9 +219,8 @@ export function TaskFollowSection({
   testID = 'task-follow-section',
 }: TaskFollowSectionProps) {
   const layout = useResponsiveLayout();
-  const insets = useSafeAreaInsets();
   const { theme, surface } = useTheme();
-  const { colors, colorMode, radii, shadows, spacing, typography } = theme;
+  const { colors, radii, typography } = theme;
   const effectiveSurface = layout.isPhone ? 'phone' : surface;
 
   const [pickerOpen, setPickerOpen] = useState(false);
@@ -279,11 +280,6 @@ export function TaskFollowSection({
       : effectiveSurface === 'hybrid'
         ? radii.sm
         : radii.pill;
-  const modalShadow =
-    effectiveSurface === 'inset' || effectiveSurface === 'hybrid'
-      ? shadowTokenToStyle(shadows.shadowOverlay)
-      : undefined;
-
   const isDeletedBannerVisible = Boolean(
     task.follow_event_deleted && !task.deleted_at && !task.archived_at,
   );
@@ -516,264 +512,210 @@ export function TaskFollowSection({
         </Pressable>
       ) : null}
 
-      {/* Calendar Event & Birthday Follow Picker Modal */}
-      <Modal
+      {/* Follow picker: swipe down, tap outside, or Back to close. */}
+      <SwipeDismissSheet
         visible={pickerOpen}
-        transparent
-        animationType="fade"
-        supportedOrientations={MODAL_SUPPORTED_ORIENTATIONS}
-        onRequestClose={() => setPickerOpen(false)}
+        onDismiss={() => setPickerOpen(false)}
+        backdropAccessibilityLabel="Close follow picker"
+        testID="task-follow-picker"
+        sheetTestID="task-follow-picker-modal"
       >
-        <KeyboardAvoidingView behavior="padding" style={styles.keyboardRoot}>
-          <Pressable
-            testID="task-follow-picker-backdrop"
-            onPress={() => setPickerOpen(false)}
+        <View
+          style={[styles.modalHeader, { borderBottomColor: colors.borderHairline }]}
+        >
+          <Calendar size={16} color={colors.accentText} strokeWidth={2} />
+          <Text
             style={[
-              styles.backdrop,
-              layout.isPhone ? styles.backdropPhone : styles.backdropTablet,
-              { backgroundColor: overlayScrim[colorMode] },
+              typography.bodySemibold,
+              { color: colors.textPrimary, flex: 1 },
             ]}
           >
-            <Pressable
-              testID="task-follow-picker-modal"
-              onPress={(e) => e.stopPropagation()}
-              style={[
-                styles.sheet,
-                layout.isPhone ? styles.sheetPhone : styles.sheetTablet,
-                {
-                  backgroundColor:
-                    effectiveSurface === 'inset' ? colors.bgElevated : colors.bgCanvas,
-                  borderColor:
-                    effectiveSurface === 'flat'
-                      ? colors.borderStrong
-                      : colors.borderHairline,
-                  borderTopLeftRadius: effectiveSurface === 'flat' ? radii.xs : radii.sheet,
-                  borderTopRightRadius: effectiveSurface === 'flat' ? radii.xs : radii.sheet,
-                  borderBottomLeftRadius: layout.isPhone
-                    ? 0
-                    : effectiveSurface === 'flat'
-                      ? radii.xs
-                      : radii.sheet,
-                  borderBottomRightRadius: layout.isPhone
-                    ? 0
-                    : effectiveSurface === 'flat'
-                      ? radii.xs
-                      : radii.sheet,
-                  paddingBottom: layout.isPhone
-                    ? Math.max(spacing.md, insets.bottom)
-                    : spacing.md,
-                },
-                modalShadow,
-              ]}
-            >
-              <View
-                style={[styles.modalHeader, { borderBottomColor: colors.borderHairline }]}
-              >
-                <Calendar size={16} color={colors.accentText} strokeWidth={2} />
-                <Text
+            Follow event or birthday
+          </Text>
+        </View>
+
+        {/* Lead-time selector */}
+        <View style={styles.modalLeadBar}>
+          <Text style={[typography.micro, { color: colors.textMuted }]}>
+            Show on Board:
+          </Text>
+          <ScrollView
+            horizontal
+            showsHorizontalScrollIndicator={false}
+            contentContainerStyle={styles.leadPills}
+          >
+            {FOLLOW_DIALOG_LEAD_OPTIONS.map((opt) => {
+              const selected = selectedLeadDays === opt.days;
+              return (
+                <Pressable
+                  key={opt.days}
+                  testID={`task-follow-picker-lead-${opt.days}`}
+                  onPress={() => setSelectedLeadDays(opt.days)}
                   style={[
-                    typography.bodySemibold,
-                    { color: colors.textPrimary, flex: 1 },
+                    styles.leadPill,
+                    {
+                      borderRadius: chipRadius,
+                      borderColor: selected
+                        ? colors.selectionBorder
+                        : colors.borderHairline,
+                      backgroundColor: selected
+                        ? colors.selectionBg
+                        : colors.bgSubtle,
+                    },
                   ]}
                 >
-                  Follow event or birthday
-                </Text>
-                <Pressable
-                  testID="task-follow-picker-close"
-                  onPress={() => setPickerOpen(false)}
-                  hitSlop={10}
-                  accessibilityRole="button"
-                  accessibilityLabel="Close follow picker"
-                >
-                  <X size={18} color={colors.textMuted} strokeWidth={2} />
+                  <Text
+                    style={[
+                      typography.caption,
+                      { color: selected ? colors.accentText : colors.textSecondary },
+                    ]}
+                  >
+                    {opt.label}
+                  </Text>
                 </Pressable>
-              </View>
+              );
+            })}
+          </ScrollView>
+        </View>
 
-              {/* Lead-time selector */}
-              <View style={styles.modalLeadBar}>
-                <Text style={[typography.micro, { color: colors.textMuted }]}>
-                  Show on Board:
-                </Text>
-                <ScrollView
-                  horizontal
-                  showsHorizontalScrollIndicator={false}
-                  contentContainerStyle={styles.leadPills}
+        <View
+          style={[
+            styles.searchBox,
+            {
+              backgroundColor: colors.bgSubtle,
+              borderColor: colors.borderHairline,
+              borderRadius: controlRadius,
+            },
+          ]}
+        >
+          <Search size={15} color={colors.textMuted} strokeWidth={2} />
+          <SingleLineSearchInput
+            testID="task-follow-search-input"
+            value={searchText}
+            onChangeText={setSearchText}
+            placeholder="Filter upcoming events or birthdays…"
+            placeholderTextColor={colors.textMuted}
+            style={[typography.body, { color: colors.textPrimary }]}
+          />
+        </View>
+
+        <SwipeDismissSheetScrollView
+          style={styles.resultsList}
+          contentContainerStyle={styles.resultsContent}
+          keyboardShouldPersistTaps="handled"
+        >
+          {occurrencesQuery.isLoading || birthdaysQuery.isLoading ? (
+            <View style={styles.loadingWrap}>
+              <ActivityIndicator size="small" color={colors.accent} />
+              <Text style={[typography.caption, { color: colors.textMuted }]}>
+                Loading Calendar…
+              </Text>
+            </View>
+          ) : null}
+
+          {filteredEvents.length > 0 ? (
+            <View style={styles.group}>
+              <Text style={[typography.micro, { color: colors.textMuted }]}>
+                CALENDAR EVENTS
+              </Text>
+              {filteredEvents.map((ev) => {
+                const day = ev.start.slice(0, 10);
+                return (
+                  <Pressable
+                    key={ev.id}
+                    testID={`task-follow-option-event-${ev.id}`}
+                    onPress={() => {
+                      void onChangeFollow({
+                        kind: 'event',
+                        event_id: ev.id,
+                        show_days_before: selectedLeadDays,
+                      });
+                      setPickerOpen(false);
+                    }}
+                    accessibilityRole="button"
+                    accessibilityLabel={`Follow event ${ev.summary}`}
+                    style={({ pressed }) => [
+                      styles.optionRow,
+                      {
+                        borderRadius: controlRadius,
+                        backgroundColor: pressed ? colors.bgHover : 'transparent',
+                      },
+                    ]}
+                  >
+                    <Calendar size={15} color={colors.accentText} strokeWidth={2} />
+                    <View style={styles.optionCopy}>
+                      <Text
+                        numberOfLines={1}
+                        style={[typography.body, { color: colors.textPrimary }]}
+                      >
+                        {ev.summary || 'Untitled event'}
+                      </Text>
+                      <Text style={[typography.micro, { color: colors.textMuted }]}>
+                        {formatTaskShortDate(day, today, dateTimePrefs)}
+                      </Text>
+                    </View>
+                  </Pressable>
+                );
+              })}
+            </View>
+          ) : null}
+
+          {filteredBirthdays.length > 0 ? (
+            <View style={styles.group}>
+              <Text style={[typography.micro, { color: colors.textMuted }]}>
+                BIRTHDAYS
+              </Text>
+              {filteredBirthdays.map((bday) => (
+                <Pressable
+                  key={bday.contact_id}
+                  testID={`task-follow-option-birthday-${bday.contact_id}`}
+                  onPress={() => {
+                    void onChangeFollow({
+                      kind: 'birthday',
+                      contact_id: bday.contact_id,
+                      show_days_before: selectedLeadDays,
+                    });
+                    setPickerOpen(false);
+                  }}
+                  accessibilityRole="button"
+                  accessibilityLabel={`Follow ${bday.summary}`}
+                  style={({ pressed }) => [
+                    styles.optionRow,
+                    {
+                      borderRadius: controlRadius,
+                      backgroundColor: pressed ? colors.bgHover : 'transparent',
+                    },
+                  ]}
                 >
-                  {FOLLOW_DIALOG_LEAD_OPTIONS.map((opt) => {
-                    const selected = selectedLeadDays === opt.days;
-                    return (
-                      <Pressable
-                        key={opt.days}
-                        testID={`task-follow-picker-lead-${opt.days}`}
-                        onPress={() => setSelectedLeadDays(opt.days)}
-                        style={[
-                          styles.leadPill,
-                          {
-                            borderRadius: chipRadius,
-                            borderColor: selected
-                              ? colors.selectionBorder
-                              : colors.borderHairline,
-                            backgroundColor: selected
-                              ? colors.selectionBg
-                              : colors.bgSubtle,
-                          },
-                        ]}
-                      >
-                        <Text
-                          style={[
-                            typography.caption,
-                            { color: selected ? colors.accentText : colors.textSecondary },
-                          ]}
-                        >
-                          {opt.label}
-                        </Text>
-                      </Pressable>
-                    );
-                  })}
-                </ScrollView>
-              </View>
-
-              <View
-                style={[
-                  styles.searchBox,
-                  {
-                    backgroundColor: colors.bgSubtle,
-                    borderColor: colors.borderHairline,
-                    borderRadius: controlRadius,
-                  },
-                ]}
-              >
-                <Search size={15} color={colors.textMuted} strokeWidth={2} />
-                <TextInput
-                  testID="task-follow-search-input"
-                  value={searchText}
-                  onChangeText={setSearchText}
-                  placeholder="Filter upcoming events or birthdays…"
-                  placeholderTextColor={colors.textMuted}
-                  style={[typography.body, styles.searchInput, { color: colors.textPrimary }]}
-                />
-              </View>
-
-              <ScrollView
-                style={styles.resultsList}
-                contentContainerStyle={styles.resultsContent}
-                keyboardShouldPersistTaps="handled"
-              >
-                {occurrencesQuery.isLoading || birthdaysQuery.isLoading ? (
-                  <View style={styles.loadingWrap}>
-                    <ActivityIndicator size="small" color={colors.accent} />
-                    <Text style={[typography.caption, { color: colors.textMuted }]}>
-                      Loading Calendar…
+                  <Cake size={15} color={colors.accentText} strokeWidth={2} />
+                  <View style={styles.optionCopy}>
+                    <Text
+                      numberOfLines={1}
+                      style={[typography.body, { color: colors.textPrimary }]}
+                    >
+                      {bday.summary}
                     </Text>
-                  </View>
-                ) : null}
-
-                {filteredEvents.length > 0 ? (
-                  <View style={styles.group}>
                     <Text style={[typography.micro, { color: colors.textMuted }]}>
-                      CALENDAR EVENTS
+                      {formatTaskShortDate(bday.date, today, dateTimePrefs)}
                     </Text>
-                    {filteredEvents.map((ev) => {
-                      const day = ev.start.slice(0, 10);
-                      return (
-                        <Pressable
-                          key={ev.id}
-                          testID={`task-follow-option-event-${ev.id}`}
-                          onPress={() => {
-                            void onChangeFollow({
-                              kind: 'event',
-                              event_id: ev.id,
-                              show_days_before: selectedLeadDays,
-                            });
-                            setPickerOpen(false);
-                          }}
-                          accessibilityRole="button"
-                          accessibilityLabel={`Follow event ${ev.summary}`}
-                          style={({ pressed }) => [
-                            styles.optionRow,
-                            {
-                              borderRadius: controlRadius,
-                              backgroundColor: pressed ? colors.bgHover : 'transparent',
-                            },
-                          ]}
-                        >
-                          <Calendar size={15} color={colors.accentText} strokeWidth={2} />
-                          <View style={styles.optionCopy}>
-                            <Text
-                              numberOfLines={1}
-                              style={[typography.body, { color: colors.textPrimary }]}
-                            >
-                              {ev.summary || 'Untitled event'}
-                            </Text>
-                            <Text style={[typography.micro, { color: colors.textMuted }]}>
-                              {formatTaskShortDate(day, today, dateTimePrefs)}
-                            </Text>
-                          </View>
-                        </Pressable>
-                      );
-                    })}
                   </View>
-                ) : null}
+                </Pressable>
+              ))}
+            </View>
+          ) : null}
 
-                {filteredBirthdays.length > 0 ? (
-                  <View style={styles.group}>
-                    <Text style={[typography.micro, { color: colors.textMuted }]}>
-                      BIRTHDAYS
-                    </Text>
-                    {filteredBirthdays.map((bday) => (
-                      <Pressable
-                        key={bday.contact_id}
-                        testID={`task-follow-option-birthday-${bday.contact_id}`}
-                        onPress={() => {
-                          void onChangeFollow({
-                            kind: 'birthday',
-                            contact_id: bday.contact_id,
-                            show_days_before: selectedLeadDays,
-                          });
-                          setPickerOpen(false);
-                        }}
-                        accessibilityRole="button"
-                        accessibilityLabel={`Follow ${bday.summary}`}
-                        style={({ pressed }) => [
-                          styles.optionRow,
-                          {
-                            borderRadius: controlRadius,
-                            backgroundColor: pressed ? colors.bgHover : 'transparent',
-                          },
-                        ]}
-                      >
-                        <Cake size={15} color={colors.accentText} strokeWidth={2} />
-                        <View style={styles.optionCopy}>
-                          <Text
-                            numberOfLines={1}
-                            style={[typography.body, { color: colors.textPrimary }]}
-                          >
-                            {bday.summary}
-                          </Text>
-                          <Text style={[typography.micro, { color: colors.textMuted }]}>
-                            {formatTaskShortDate(bday.date, today, dateTimePrefs)}
-                          </Text>
-                        </View>
-                      </Pressable>
-                    ))}
-                  </View>
-                ) : null}
-
-                {!occurrencesQuery.isLoading &&
-                !birthdaysQuery.isLoading &&
-                filteredEvents.length === 0 &&
-                filteredBirthdays.length === 0 ? (
-                  <View style={styles.loadingWrap}>
-                    <Text style={[typography.caption, { color: colors.textMuted }]}>
-                      No upcoming events or birthdays found.
-                    </Text>
-                  </View>
-                ) : null}
-              </ScrollView>
-            </Pressable>
-          </Pressable>
-        </KeyboardAvoidingView>
-      </Modal>
+          {!occurrencesQuery.isLoading &&
+          !birthdaysQuery.isLoading &&
+          filteredEvents.length === 0 &&
+          filteredBirthdays.length === 0 ? (
+            <View style={styles.loadingWrap}>
+              <Text style={[typography.caption, { color: colors.textMuted }]}>
+                No upcoming events or birthdays found.
+              </Text>
+            </View>
+          ) : null}
+        </SwipeDismissSheetScrollView>
+      </SwipeDismissSheet>
     </View>
   );
 }
@@ -868,32 +810,6 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
-  keyboardRoot: {
-    flex: 1,
-  },
-  backdrop: {
-    flex: 1,
-  },
-  backdropPhone: {
-    justifyContent: 'flex-end',
-  },
-  backdropTablet: {
-    justifyContent: 'center',
-    alignItems: 'center',
-    padding: 24,
-  },
-  sheet: {
-    borderWidth: 1,
-    overflow: 'hidden',
-    maxHeight: '82%',
-  },
-  sheetPhone: {
-    width: '100%',
-  },
-  sheetTablet: {
-    width: '100%',
-    maxWidth: 480,
-  },
   modalHeader: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -916,10 +832,6 @@ const styles = StyleSheet.create({
     paddingHorizontal: 10,
     borderWidth: 1,
     minHeight: designChromeMetrics.touchTargetMin,
-  },
-  searchInput: {
-    flex: 1,
-    paddingVertical: 8,
   },
   resultsList: {
     maxHeight: 320,

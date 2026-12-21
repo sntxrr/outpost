@@ -1,8 +1,10 @@
 import type { OutpostApiClient } from '@outpost/api-client';
-import { fireEvent, render, screen, waitFor } from '@testing-library/react-native';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react-native';
 import React from 'react';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 
+import { MOBILE_CAPABILITIES } from '@/auth/capabilities';
 import type { AuthSessionProvider } from '@/core';
 import { ThemeProvider } from '@/theme';
 
@@ -203,5 +205,177 @@ describe('Settings -> SecurityScreen & security-service', () => {
     await fireEvent.press(screen.getByTestId('security-sign-out-button'));
     await fireEvent.press(screen.getByTestId('security-sign-out-confirm'));
     expect(signOutMock).toHaveBeenCalledTimes(1);
+  });
+
+  describe('Allow optional external lookups', () => {
+    interface FakePrefsServer {
+      readonly apiClient: OutpostApiClient;
+      readonly patches: { body: unknown; ifMatch: string | undefined }[];
+      setServerValue(enabled: boolean, etag: string): void;
+    }
+
+    function createPrefsServer(options: {
+      readonly capabilities: readonly string[];
+      readonly adminAllowed: boolean;
+      readonly userEnabled: boolean;
+    }): FakePrefsServer {
+      let prefs = { external_lookups_enabled: options.userEnabled, etag: '"prefs-1"' };
+      const patches: { body: unknown; ifMatch: string | undefined }[] = [];
+      const ok = (data: unknown) => ({ data, response: new Response(null, { status: 200 }) });
+      const apiClient = {
+        GET: jest.fn(async (path: string) => {
+          if (path === '/api/v1/me/capabilities') {
+            return ok({
+              capabilities: options.capabilities,
+              features: { external_lookups: options.adminAllowed },
+              limits: {},
+              drive: {},
+            });
+          }
+          if (path === '/api/v1/me/preferences') {
+            return ok({ ...prefs });
+          }
+          if (path === '/api/v1/me/devices') {
+            return ok({ items: [], has_more: false, next_cursor: null });
+          }
+          return { response: new Response(null, { status: 404 }) };
+        }),
+        PATCH: jest.fn(
+          async (
+            _path: string,
+            init: { body: { external_lookups_enabled: boolean }; params?: { header?: { 'If-Match'?: string } } },
+          ) => {
+            const ifMatch = init.params?.header?.['If-Match'];
+            patches.push({ body: init.body, ifMatch });
+            if (ifMatch !== prefs.etag) {
+              return { response: new Response(null, { status: 412 }) };
+            }
+            prefs = {
+              external_lookups_enabled: init.body.external_lookups_enabled,
+              etag: `"prefs-${patches.length + 1}"`,
+            };
+            return ok({ ...prefs });
+          },
+        ),
+      } as unknown as OutpostApiClient;
+      return {
+        apiClient,
+        patches,
+        setServerValue(enabled, etag) {
+          prefs = { external_lookups_enabled: enabled, etag };
+        },
+      };
+    }
+
+    async function renderWithQueries(apiClient: OutpostApiClient) {
+      const queryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false, gcTime: Infinity } },
+      });
+      await render(
+        <SafeAreaProvider initialMetrics={initialMetrics}>
+          <QueryClientProvider client={queryClient}>
+            <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+              <SecurityScreen apiClient={apiClient} openWebBrowser={async () => undefined} />
+            </ThemeProvider>
+          </QueryClientProvider>
+        </SafeAreaProvider>,
+      );
+      return queryClient;
+    }
+
+    const switchProps = () => screen.getByTestId('security-external-lookups-switch').props;
+
+    it('turns off with one tap and syncs the choice to the server', async () => {
+      const server = createPrefsServer({
+        capabilities: [MOBILE_CAPABILITIES.EXTERNAL_LOOKUPS_PREFERENCE],
+        adminAllowed: true,
+        userEnabled: true,
+      });
+      const queryClient = await renderWithQueries(server.apiClient);
+      try {
+        await waitFor(() => {
+          expect(switchProps().value).toBe(true);
+          expect(switchProps().disabled).toBe(false);
+        });
+
+        await act(async () => {
+          fireEvent(screen.getByTestId('security-external-lookups-switch'), 'valueChange', false);
+        });
+
+        await waitFor(() => {
+          expect(server.patches).toEqual([
+            { body: { external_lookups_enabled: false }, ifMatch: '"prefs-1"' },
+          ]);
+          expect(switchProps().value).toBe(false);
+          expect(switchProps().disabled).toBe(false);
+        });
+        expect(
+          queryClient.getQueryData<{ external_lookups_enabled: boolean }>(['me', 'preferences'])
+            ?.external_lookups_enabled,
+        ).toBe(false);
+      } finally {
+        queryClient.clear();
+      }
+    });
+
+    it('retries once with the fresh ETag when another device changed preferences first', async () => {
+      const server = createPrefsServer({
+        capabilities: [MOBILE_CAPABILITIES.EXTERNAL_LOOKUPS_PREFERENCE],
+        adminAllowed: true,
+        userEnabled: false,
+      });
+      const queryClient = await renderWithQueries(server.apiClient);
+      try {
+        await waitFor(() => expect(switchProps().disabled).toBe(false));
+        // Another device saved a different preference since this screen loaded.
+        server.setServerValue(false, '"prefs-other-device"');
+
+        await act(async () => {
+          fireEvent(screen.getByTestId('security-external-lookups-switch'), 'valueChange', true);
+        });
+
+        await waitFor(() => expect(switchProps().value).toBe(true));
+        expect(server.patches.map((patch) => patch.ifMatch)).toEqual([
+          '"prefs-1"',
+          '"prefs-other-device"',
+        ]);
+        expect(screen.queryByTestId('security-external-lookups-error')).toBeNull();
+      } finally {
+        queryClient.clear();
+      }
+    });
+
+    it('shows off and locked when the Admin turned lookups off, whatever the User chose', async () => {
+      const server = createPrefsServer({
+        capabilities: [MOBILE_CAPABILITIES.EXTERNAL_LOOKUPS_PREFERENCE],
+        adminAllowed: false,
+        userEnabled: true,
+      });
+      const queryClient = await renderWithQueries(server.apiClient);
+      try {
+        await screen.findByTestId('security-external-lookups-admin-note');
+        expect(switchProps().value).toBe(false);
+        expect(switchProps().disabled).toBe(true);
+        expect(server.patches).toEqual([]);
+      } finally {
+        queryClient.clear();
+      }
+    });
+
+    it('replaces the switch with the server version it needs when an older server has no such setting', async () => {
+      const server = createPrefsServer({
+        capabilities: ['mobile_oauth'],
+        adminAllowed: true,
+        userEnabled: true,
+      });
+      const queryClient = await renderWithQueries(server.apiClient);
+      try {
+        const note = await screen.findByTestId('security-external-lookups-unsupported-note');
+        expect(note).toHaveTextContent(/^Needs Outpost server .+ or later/);
+        expect(screen.queryByTestId('security-external-lookups-switch')).toBeNull();
+      } finally {
+        queryClient.clear();
+      }
+    });
   });
 });

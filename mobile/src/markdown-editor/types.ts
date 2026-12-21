@@ -1,5 +1,6 @@
 import type {
   EditorMode,
+  EditorPosition,
   MarkdownEditorLoadPayload,
   MarkdownFormatCommand,
   MarkdownFormatState,
@@ -17,6 +18,7 @@ import type { ResolvedTheme } from '@/theme';
 
 export type {
   EditorMode,
+  EditorPosition,
   MarkdownEditorLoadPayload,
   MarkdownFormatCommand,
   MarkdownFormatState,
@@ -26,11 +28,17 @@ export type {
 };
 
 /**
- * Editor surface controlling toolbar controls and link capabilities:
- * - `'task'`: Wave 2 Task descriptions (hides @ Item Link, Attach, Table, HR).
- * - `'note'` | `'scratchpad'`: Wave 3 Notes & Scratchpad surfaces.
+ * Editor surface controlling the editor engine, toolbar controls and link capabilities:
+ * - `'task'`: Task descriptions (no `@` Item Links, Attach, Table or divider; `@` stays Contacts-only).
+ * - `'note'` | `'drive'`: a Note or a Drive `.md` file, opened in the full Notes editor
+ *   (YAML frontmatter hidden in Styled and shown as plain text in Raw, attachments, tables).
+ * - `'scratchpad'`: the full-pane `Scratchpad`.
+ * - `'workbench'`: the tablet `Workbench` `Scratchpad` shown over Notes in its own warm web view.
  */
-export type MarkdownEditorSurface = 'task' | 'note' | 'scratchpad';
+export type MarkdownEditorSurface = 'task' | 'note' | 'drive' | 'scratchpad' | 'workbench';
+
+/** Which warm web view a sheet uses. Tablet `Workbench` keeps a second one so both stay instant. */
+export type MarkdownWarmHostSlot = 'primary' | 'workbench';
 
 export type DomBridgeArg = Parameters<DOMImperativeFactory[string]>[number];
 
@@ -131,7 +139,33 @@ export interface MarkdownEditorDomRef extends DOMImperativeFactory {
   requestDiagnostics: (requestId: DomBridgeArg) => void;
   simulateComposition: (phase: DomBridgeArg, text?: DomBridgeArg) => void;
   triggerAutocompleteProbe: (triggerText: DomBridgeArg, keyboardInsetPx?: DomBridgeArg) => void;
+  /** Answers a host request the web view made (`{ ok, value }` JSON). */
+  deliverHostResponse: (requestId: DomBridgeArg, responseJson: DomBridgeArg) => void;
+  /** Inserts Markdown for a pending attach request, or drops it when `source` is empty. */
+  completeAttachment: (token: DomBridgeArg, source: DomBridgeArg) => void;
+  /** Starts an attach request at the cursor (toolbar Attach button). */
+  beginAttachmentAtCursor: () => void;
+  /** Inserts a picked `@` Item Link candidate (JSON) at the cursor. */
+  insertItemLink: (candidateJson: DomBridgeArg, siblingNotesJson?: DomBridgeArg) => void;
+  /** Opens the inline `@` picker at the cursor. */
+  openItemLinkPicker: () => void;
+  /** Shows the Markdown source of the Item Link starting at `pos` for editing. */
+  revealSourceAt: (pos: DomBridgeArg) => void;
 }
+
+/** Extra fields the native sheet sends with `loadDocument`. */
+export interface MarkdownDomLoadExtras {
+  /** Focus with the keyboard up and the cursor at the end of the text once loaded. */
+  readonly autoFocus?: boolean;
+  /** Key under which caret and scroll are remembered (`note:<id>`, `scratchpad:pane`, …). */
+  readonly positionKey?: string;
+  /** Remembered caret and scroll for `positionKey`, restored when `autoFocus` is off. */
+  readonly rememberedPosition?: EditorPosition;
+  /** The Note or File being edited, left out of `@` results. */
+  readonly currentItemId?: string;
+}
+
+export type MarkdownDomLoadPayload = MarkdownEditorLoadPayload & MarkdownDomLoadExtras;
 
 export interface MarkdownEditorSheetHandle {
   readonly loadDocument: (payload: {
@@ -146,6 +180,8 @@ export interface MarkdownEditorSheetHandle {
   readonly setMode: (mode: EditorMode) => void;
   readonly focus: (position?: 'start' | 'end' | 'all') => void;
   readonly blur: () => void;
+  /** Moves the cursor to a character offset in the Markdown and scrolls it into view. */
+  readonly revealSourceAt?: (pos: number) => void;
   readonly flushMarkdown: () => Promise<string>;
   readonly requestDiagnostics: () => Promise<MarkdownDomDiagnostics | null>;
   readonly simulateComposition: (phase: 'start' | 'end', text?: string) => void;

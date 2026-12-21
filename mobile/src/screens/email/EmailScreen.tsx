@@ -21,7 +21,6 @@ import React, {
 } from 'react';
 import {
   Linking,
-  Modal,
   Pressable,
   StyleSheet,
   Text,
@@ -55,7 +54,7 @@ import {
   type PendingChangesSnapshot,
 } from '@/queue';
 import { recordRecentOpenedItem, type CacheStore } from '@/storage';
-import { TwoPaneLayout } from '@/surfaces';
+import { SwipeDismissSheet, TwoPaneLayout } from '@/surfaces';
 import { useTheme } from '@/theme';
 
 import { APPEARANCE_PREFERENCES_QUERY_KEY } from '../settings/appearance-sync';
@@ -71,6 +70,7 @@ import {
 } from './EmailThreadView';
 import { useMailPreferences } from './mail-preferences';
 import {
+  EMPTY_SENDER_PHOTOS,
   accountHasArchiveFolder,
   applyMailViewManualOverride,
   buildSenderPhotoBatchKey,
@@ -84,7 +84,7 @@ import {
   fetchMailListPage,
   formatMailActionToastLabel,
   lookupMailSenderPhotosBatch,
-  normalizeSenderPhotoMap,
+  normalizeSenderPhotoRecord,
   MAIL_QUERY_KEYS,
   renameCustomMailFolder,
   resolveFolderRole,
@@ -636,14 +636,14 @@ function EmailScreenInner({
     placeholderData: keepPreviousData,
     queryFn: async ({ signal }) => {
       if (!apiClient) {
-        return new Map();
+        return EMPTY_SENDER_PHOTOS;
       }
       return lookupMailSenderPhotosBatch(apiClient, visibleItems, signal);
     },
   });
 
   const safeSenderPhotos = useMemo(
-    () => normalizeSenderPhotoMap(senderPhotosQuery.data),
+    () => normalizeSenderPhotoRecord(senderPhotosQuery.data),
     [senderPhotosQuery.data],
   );
 
@@ -1534,74 +1534,64 @@ function EmailScreenInner({
         </View>
       ) : null}
 
-      <Modal
+      <SwipeDismissSheet
         visible={createArchivePrompt !== null}
-        transparent
-        animationType="fade"
-        onRequestClose={() => {
-          if (!createArchiveBusy) {
-            setCreateArchivePrompt(null);
-          }
-        }}
+        onDismiss={() => setCreateArchivePrompt(null)}
+        confirmDismiss={() => !createArchiveBusy}
+        swipeEnabled={!createArchiveBusy}
+        dismissOnBackdropPress={!createArchiveBusy}
+        testID="email-create-archive"
+        sheetTestID="email-create-archive-dialog"
+        backdropAccessibilityLabel="Close create archive prompt"
+        tabletMaxWidth={380}
       >
-        <View style={[styles.dialogBackdrop, { backgroundColor: colors.overlayScrim }]}>
-          <View
-            testID="email-create-archive-dialog"
-            style={[
-              styles.dialogCard,
-              {
-                backgroundColor: colors.bgElevated,
-                borderColor: colors.borderStrong,
-              },
-            ]}
-          >
-            <Text style={[typography.heading, { color: colors.textPrimary }]}>
-              Create Archive folder?
-            </Text>
-            <Text style={[typography.body, { color: colors.textSecondary }]}>
-              {`${archiveAccountNames} doesn’t have an Archive folder yet. Create “Archive” and move ${
-                createArchivePrompt && createArchivePrompt.targets.length > 1
-                  ? `these ${createArchivePrompt.targets.length} messages`
-                  : 'this message'
-              } there now?`}
-            </Text>
-            <View style={styles.dialogActions}>
-              <Pressable
-                testID="email-create-archive-cancel"
-                disabled={createArchiveBusy}
-                onPress={() => setCreateArchivePrompt(null)}
-                accessibilityRole="button"
-                accessibilityLabel="Cancel"
-                style={[
-                  styles.dialogBtn,
-                  { borderColor: colors.borderHairline, backgroundColor: colors.bgSubtle },
-                ]}
-              >
-                <Text style={[typography.caption, { color: colors.textPrimary }]}>Cancel</Text>
-              </Pressable>
-              <Pressable
-                testID="email-create-archive-confirm"
-                disabled={createArchiveBusy}
-                onPress={() => void handleConfirmCreateArchive()}
-                accessibilityRole="button"
-                accessibilityLabel="Create Archive"
-                style={[
-                  styles.dialogBtn,
-                  {
-                    borderColor: colors.accent,
-                    backgroundColor: colors.accent,
-                    opacity: createArchiveBusy ? 0.6 : 1,
-                  },
-                ]}
-              >
-                <Text style={[typography.caption, { color: colors.accentFg, fontWeight: '600' }]}>
-                  {createArchiveBusy ? 'Creating…' : 'Create Archive'}
-                </Text>
-              </Pressable>
-            </View>
+        <View style={styles.dialogSheet}>
+          <Text style={[typography.heading, { color: colors.textPrimary }]}>
+            Create Archive folder?
+          </Text>
+          <Text style={[typography.body, { color: colors.textSecondary }]}>
+            {`${archiveAccountNames} doesn’t have an Archive folder yet. Create “Archive” and move ${
+              createArchivePrompt && createArchivePrompt.targets.length > 1
+                ? `these ${createArchivePrompt.targets.length} messages`
+                : 'this message'
+            } there now?`}
+          </Text>
+          <View style={styles.dialogActions}>
+            <Pressable
+              testID="email-create-archive-cancel"
+              disabled={createArchiveBusy}
+              onPress={() => setCreateArchivePrompt(null)}
+              accessibilityRole="button"
+              accessibilityLabel="Cancel"
+              style={[
+                styles.dialogBtn,
+                { borderColor: colors.borderHairline, backgroundColor: colors.bgSubtle },
+              ]}
+            >
+              <Text style={[typography.caption, { color: colors.textPrimary }]}>Cancel</Text>
+            </Pressable>
+            <Pressable
+              testID="email-create-archive-confirm"
+              disabled={createArchiveBusy}
+              onPress={() => void handleConfirmCreateArchive()}
+              accessibilityRole="button"
+              accessibilityLabel="Create Archive"
+              style={[
+                styles.dialogBtn,
+                {
+                  borderColor: colors.accent,
+                  backgroundColor: colors.accent,
+                  opacity: createArchiveBusy ? 0.6 : 1,
+                },
+              ]}
+            >
+              <Text style={[typography.caption, { color: colors.accentFg, fontWeight: '600' }]}>
+                {createArchiveBusy ? 'Creating…' : 'Create Archive'}
+              </Text>
+            </Pressable>
           </View>
         </View>
-      </Modal>
+      </SwipeDismissSheet>
     </View>
   );
 }
@@ -1682,18 +1672,9 @@ const styles = StyleSheet.create({
     paddingHorizontal: 10,
     paddingVertical: 5,
   },
-  dialogBackdrop: {
-    flex: 1,
-    alignItems: 'center',
-    justifyContent: 'center',
-    padding: 24,
-  },
-  dialogCard: {
-    width: '100%',
-    maxWidth: 360,
-    borderWidth: 1,
-    borderRadius: 12,
-    padding: 18,
+  dialogSheet: {
+    paddingHorizontal: 18,
+    paddingTop: 6,
     gap: 12,
   },
   dialogActions: {

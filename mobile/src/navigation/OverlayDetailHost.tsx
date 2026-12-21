@@ -28,26 +28,39 @@ import {
   type StyleProp,
   type ViewStyle,
 } from 'react-native';
+import { Gesture, GestureDetector } from 'react-native-gesture-handler';
+import Animated, {
+  useAnimatedStyle,
+  useSharedValue,
+  withSpring,
+  withTiming,
+  type SharedValue,
+} from 'react-native-reanimated';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { scheduleOnRN } from 'react-native-worklets';
 
 import { useOptionalCoreRuntime, useOptionalMobileRuntime } from '../core';
 import { useResponsiveLayout } from '../layout';
 import { CALENDAR_QUERY_KEYS } from '../screens/calendar/query-keys';
 import { TASKS_QUERY_KEYS } from '../screens/tasks/query-keys';
-import type { CacheStore } from '../storage';
+import type { CacheStore, DurableNotesStagingStore } from '../storage';
 import { shadowTokenToStyle } from '../surfaces';
 import { chromeMetrics as designChromeMetrics, useTheme } from '../theme';
 import { getShellRouteDefinition, type AppId } from './apps';
 import {
   OFFLINE_UNAVAILABLE_OVERLAY_MESSAGE,
   closeAllOverlayDetails,
+  createNoteWikilinkTarget,
   emitOverlayOpenInApp,
   getOverlayDetailRenderer,
+  getOverlayDetailStack,
   isBuiltLinkTargetKind,
   openInAppLink,
   popOverlayDetail,
   registerOverlayDetailRenderer,
   resolveCalendarEventOverlayTarget,
+  resolveDriveOverlayTarget,
+  resolveNoteOverlayTarget,
   resolveTaskOverlayTarget,
   updateOverlayDetailStatus,
   useOverlayDetailStack,
@@ -57,65 +70,21 @@ import {
   type OverlayDetailEntry,
   type OverlayDetailRenderProps,
   type OverlayDetailRenderer,
+  type OverlayDriveItem,
   type OverlayTaskResource,
+  type OverlayTrashApp,
   type WorkspaceLinkTarget,
 } from './link-router';
 
-export interface UnbuiltAppLinkChipProps {
-  /** Unbuilt Wave 3 App targeted by the link (`notes`, `drive`). */
-  readonly appId: AppId;
-  /** Human-readable item label (e.g. note title, file name). */
-  readonly label: string;
-  readonly style?: StyleProp<ViewStyle>;
-  readonly testID?: string;
+function writeSV<T>(shared: SharedValue<T>, next: T): void {
+  'worklet';
+  shared.value = next;
 }
 
-/**
- * Shared read-only chip helper for links targeting unbuilt Wave 3 Apps
- * (Notes, Drive files).
- *
- * Renders as a plain non-interactive chip (`View`, no `onPress`) so links to
- * future-wave Apps display cleanly without broken taps.
- */
-export function UnbuiltAppLinkChip({
-  appId,
-  label,
-  style,
-  testID,
-}: UnbuiltAppLinkChipProps) {
-  const { theme } = useTheme();
-  const { colors, radii, spacing, typography } = theme;
-  const appDef = getShellRouteDefinition(appId);
-  const Icon = appDef.icon;
-
-  return (
-    <View
-      testID={testID ?? `unbuilt-app-link-chip-${appId}`}
-      accessible
-      accessibilityRole="text"
-      accessibilityLabel={`${label} (${appDef.label})`}
-      style={[
-        styles.unbuiltChip,
-        {
-          backgroundColor: colors.bgSubtle,
-          borderColor: colors.borderHairline,
-          borderRadius: radii.sm,
-          paddingHorizontal: spacing.sm,
-          paddingVertical: spacing.xs,
-        },
-        style,
-      ]}
-    >
-      <Icon size={13} color={colors.textMuted} strokeWidth={1.85} />
-      <Text
-        numberOfLines={1}
-        style={[typography.caption, styles.unbuiltChipLabel, { color: colors.textSecondary }]}
-      >
-        {label}
-      </Text>
-    </View>
-  );
-}
+const PHONE_SWIPE_DISMISS_DISTANCE = 96;
+const PHONE_SWIPE_DISMISS_VELOCITY = 900;
+const PHONE_SWIPE_SPRING_CONFIG = { damping: 24, stiffness: 280, mass: 0.9 } as const;
+const overlayBeforeCloseGuards = new Map<string, () => boolean | Promise<boolean>>();
 
 export interface DeletedAppLinkChipProps {
   readonly appId: AppId;
@@ -145,7 +114,7 @@ export function DeletedAppLinkChip({
       accessibilityRole="text"
       accessibilityLabel={`${label} (Deleted)`}
       style={[
-        styles.unbuiltChip,
+        styles.chipBase,
         styles.deletedChip,
         {
           backgroundColor: colors.bgSubtle,
@@ -162,7 +131,7 @@ export function DeletedAppLinkChip({
         numberOfLines={1}
         style={[
           typography.caption,
-          styles.unbuiltChipLabel,
+          styles.chipLabel,
           styles.deletedChipLabel,
           { color: colors.textMuted },
         ]}
@@ -189,7 +158,7 @@ function getTargetNoun(target: WorkspaceLinkTarget): string {
     case 'note':
       return 'note';
     case 'drive-file':
-      return 'file';
+      return target.isFolder ? 'folder' : 'file';
   }
 }
 
@@ -198,7 +167,7 @@ function OverlayStatusNotice({
   onOpenTrash,
 }: {
   readonly entry: OverlayDetailEntry;
-  readonly onOpenTrash?: (trashApp: 'calendar' | 'tasks') => void;
+  readonly onOpenTrash?: (trashApp: OverlayTrashApp) => void;
 }) {
   const { theme } = useTheme();
   const { colors, radii, spacing, typography } = theme;
@@ -268,7 +237,11 @@ function OverlayStatusNotice({
       ? 'Open Calendar Trash'
       : trashApp === 'tasks'
         ? 'Open Tasks Trash'
-        : null;
+        : trashApp === 'notes'
+          ? 'Open Notes Trash'
+          : trashApp === 'drive'
+            ? 'Open Drive Trash'
+            : null;
 
   return (
     <View
@@ -369,6 +342,7 @@ export interface TaskDetailOverlayComponentProps {
     readonly task_ref?: string;
   }) => void | Promise<void>;
   readonly onPressTag?: (tag: string) => void;
+  readonly onOpenNoteLink?: (target: string, alias?: string) => void;
   readonly onTaskDeleted?: (task: OverlayTaskResource) => void;
 }
 
@@ -755,14 +729,22 @@ function LazyTaskOverlayHost({
       if (link.status === 'deleted') {
         return;
       }
-      if (link.kind === 'note' || link.kind === 'file') {
-        return;
-      }
       const id = link.kind === 'task' ? link.task_ref || link.target_id : link.target_id;
       props.onOpenNestedLink(
         `outpost-item://${encodeURIComponent(link.kind)}/${encodeURIComponent(id)}`,
         { label: link.title },
       );
+    },
+    [props],
+  );
+
+  const handleOpenNestedNoteWikilink = useCallback(
+    (target: string, alias?: string) => {
+      const clean = target.trim();
+      if (!clean) {
+        return;
+      }
+      props.onOpenNestedLink(createNoteWikilinkTarget(clean, alias));
     },
     [props],
   );
@@ -803,11 +785,580 @@ function LazyTaskOverlayHost({
         isOffline={isOffline}
         onClose={props.onClose}
         onOpenLink={handleOpenNestedTaskLink}
+        onOpenNoteLink={handleOpenNestedNoteWikilink}
         onPressTag={handlePressTag}
         onTaskDeleted={handleTaskDeleted}
       />
     </Suspense>
   );
+}
+
+// ---------------------------------------------------------------------------
+// Lazy Wave 3 overlay renderer registration (Notes & Drive files/folders)
+// Zero static imports of NoteOverlayPane, NoteEditorPane, DriveOverlayPreview, or markdown-editor!
+// ---------------------------------------------------------------------------
+
+export interface NoteOverlayComponentProps {
+  readonly noteId: string;
+  readonly initialTitle?: string;
+  readonly apiClient?: OutpostApiClient | null;
+  readonly cacheStore?: CacheStore | null;
+  readonly isOffline?: boolean;
+  readonly onOpenNote: (noteId: string) => void;
+  readonly onPressTag?: (tag: string) => void;
+  readonly onClose: () => void;
+  /** Registers a guard the host awaits before dismissing (the Note saves first). */
+  readonly onRegisterBeforeClose?: (guard: (() => boolean | Promise<boolean>) | null) => void;
+}
+
+export interface DriveOverlayComponentProps {
+  readonly item: OverlayDriveItem;
+  readonly apiClient?: OutpostApiClient | null;
+  readonly cacheStore?: CacheStore | null;
+  readonly isOffline?: boolean;
+  readonly showHidden?: boolean;
+  readonly onClose: () => void;
+  readonly onOpenNestedItem: (item: OverlayDriveItem) => void;
+  readonly onPressTag?: (tag: string) => void;
+  readonly onRegisterBeforeClose?: (guard: (() => boolean | Promise<boolean>) | null) => void;
+}
+
+export interface LazyWave3OverlayRenderersOptions {
+  /** Lazy dynamic loader for `NoteOverlayPane` (invoked only when a Note overlay opens). */
+  readonly loadNoteOverlayPane: () => Promise<{
+    readonly default: React.ComponentType<NoteOverlayComponentProps>;
+  }>;
+  /** Lazy dynamic loader for `DriveOverlayPreview` (invoked only when a Drive overlay opens). */
+  readonly loadDriveOverlayPreview: () => Promise<{
+    readonly default: React.ComponentType<DriveOverlayComponentProps>;
+  }>;
+  readonly apiClient?: OutpostApiClient | null;
+  readonly cacheStore?: CacheStore | null;
+  readonly notesStagingStore?: DurableNotesStagingStore | null;
+  readonly isOffline?: boolean;
+  readonly getIsOffline?: () => boolean;
+  readonly onPressTag?: (tag: string) => void;
+}
+
+function LazyNoteOverlayHost({
+  props,
+  LazyNotePane,
+  LazyDrivePane,
+  options,
+}: {
+  readonly props: OverlayDetailRenderProps;
+  readonly LazyNotePane: React.LazyExoticComponent<React.ComponentType<NoteOverlayComponentProps>>;
+  readonly LazyDrivePane: React.LazyExoticComponent<React.ComponentType<DriveOverlayComponentProps>>;
+  readonly options: LazyWave3OverlayRenderersOptions;
+}) {
+  const coreRuntime = useOptionalCoreRuntime();
+  const mobileRuntime = useOptionalMobileRuntime();
+  const queryClient = useContext(QueryClientContext);
+
+  const apiClient =
+    options.apiClient !== undefined ? options.apiClient : (coreRuntime?.apiClient ?? null);
+  const cacheStore =
+    options.cacheStore !== undefined
+      ? options.cacheStore
+      : (mobileRuntime?.storage?.cache ?? null);
+  const notesStagingStore =
+    options.notesStagingStore !== undefined
+      ? options.notesStagingStore
+      : (mobileRuntime?.notesStagingStore ?? null);
+  const isOffline =
+    options.getIsOffline !== undefined
+      ? options.getIsOffline()
+      : options.isOffline !== undefined
+        ? options.isOffline
+        : coreRuntime?.reachability.status === 'offline';
+
+  const [initialTarget] = useState(props.target);
+  const [resolvedState, setResolvedState] = useState<
+    | { readonly phase: 'loading' | 'offline-blocked' | 'terminal' }
+    | { readonly phase: 'note'; readonly noteId: string; readonly title: string }
+    | { readonly phase: 'drive'; readonly item: OverlayDriveItem; readonly showHidden: boolean }
+  >({ phase: 'loading' });
+
+  const onUpdateStatusRef = useRef(props.onUpdateStatus);
+  useLayoutEffect(() => {
+    onUpdateStatusRef.current = props.onUpdateStatus;
+  }, [props.onUpdateStatus]);
+
+  const shouldFetch =
+    resolvedState.phase === 'loading' ||
+    (resolvedState.phase === 'offline-blocked' && !isOffline);
+
+  useEffect(() => {
+    if (!shouldFetch) {
+      return;
+    }
+    const controller = new AbortController();
+    let active = true;
+
+    void resolveNoteOverlayTarget({
+      target: initialTarget,
+      apiClient,
+      queryClient,
+      cacheStore,
+      notesStagingStore,
+      isOffline,
+      signal: controller.signal,
+    })
+      .then((res) => {
+        if (!active || controller.signal.aborted) {
+          return;
+        }
+        if (res.kind === 'live') {
+          setResolvedState({ phase: 'note', noteId: res.noteId, title: res.title });
+          onUpdateStatusRef.current({
+            status: 'ready',
+            resolvedTarget: res.resolvedTarget,
+          });
+          return;
+        }
+        if (res.kind === 'healed') {
+          setResolvedState({ phase: 'note', noteId: res.noteId, title: res.title });
+          onUpdateStatusRef.current({
+            status: 'moved',
+            resolvedTarget: res.resolvedTarget,
+            message: res.message,
+          });
+          return;
+        }
+        if (res.kind === 'resolved-as-drive') {
+          setResolvedState({
+            phase: 'drive',
+            item: res.item,
+            showHidden: res.hidden,
+          });
+          onUpdateStatusRef.current({
+            status: 'ready',
+            resolvedTarget: res.resolvedTarget,
+          });
+          return;
+        }
+        if (res.kind === 'moved-to-drive') {
+          setResolvedState({
+            phase: 'drive',
+            item: res.item,
+            showHidden: res.hidden,
+          });
+          onUpdateStatusRef.current({
+            status: 'moved',
+            movedToLabel: res.movedToLabel,
+            resolvedTarget: res.resolvedTarget,
+            message: res.message,
+          });
+          return;
+        }
+        if (res.kind === 'cached-offline') {
+          setResolvedState({ phase: 'note', noteId: res.noteId, title: res.title });
+          onUpdateStatusRef.current({
+            status: 'ready',
+            resolvedTarget: res.resolvedTarget,
+            offlineCached: true,
+            message: res.message,
+          });
+          return;
+        }
+        if (res.kind === 'trashed') {
+          setResolvedState({ phase: 'terminal' });
+          onUpdateStatusRef.current({
+            status: 'trashed',
+            resolvedTarget: res.resolvedTarget,
+            trashView: 'notes',
+            toastMessage: res.message,
+            message: 'Open Notes Trash to view or restore it.',
+          });
+          return;
+        }
+        if (res.kind === 'deleted') {
+          setResolvedState({ phase: 'terminal' });
+          onUpdateStatusRef.current({
+            status: 'deleted',
+            message: res.message,
+          });
+          return;
+        }
+        if (res.kind === 'error') {
+          setResolvedState({ phase: 'terminal' });
+          onUpdateStatusRef.current({
+            status: 'error',
+            message: res.message,
+          });
+          return;
+        }
+        setResolvedState({ phase: 'offline-blocked' });
+        onUpdateStatusRef.current({
+          status: 'offline',
+          message: res.message,
+        });
+      })
+      .catch(() => {
+        if (!active || controller.signal.aborted) {
+          return;
+        }
+        setResolvedState({ phase: 'offline-blocked' });
+        onUpdateStatusRef.current({
+          status: 'offline',
+          message: OFFLINE_UNAVAILABLE_OVERLAY_MESSAGE,
+        });
+      });
+
+    return () => {
+      active = false;
+      controller.abort();
+    };
+  }, [apiClient, cacheStore, initialTarget, isOffline, notesStagingStore, queryClient, shouldFetch]);
+
+  const handleOpenNestedNote = useCallback(
+    (nestedNoteId: string) => {
+      props.onOpenNestedLink(`outpost-item://note/${encodeURIComponent(nestedNoteId)}`);
+    },
+    [props],
+  );
+
+  const handleOpenNestedDriveItem = useCallback(
+    (child: OverlayDriveItem) => {
+      const isFolder = child.kind === 'folder';
+      props.onOpenNestedLink({
+        kind: 'drive-file',
+        appId: 'drive',
+        id: child.id,
+        label: child.name,
+        ...(child.parent_id ? { parentId: child.parent_id } : {}),
+        isFolder,
+        hidden: child.hidden,
+        relPath: child.path,
+        canonicalPath: isFolder
+          ? `/drive/folders/${encodeURIComponent(child.id)}`
+          : `/drive/files/${encodeURIComponent(child.id)}`,
+      });
+    },
+    [props],
+  );
+
+  const handlePressTag = useCallback(
+    (tag: string) => {
+      closeAllOverlayDetails();
+      options.onPressTag?.(tag);
+    },
+    [options],
+  );
+
+  if (resolvedState.phase === 'note') {
+    return (
+      <Suspense fallback={<OverlaySuspenseFallback />}>
+        <LazyNotePane
+          noteId={resolvedState.noteId}
+          initialTitle={resolvedState.title}
+          apiClient={apiClient}
+          cacheStore={cacheStore}
+          isOffline={isOffline}
+          onOpenNote={handleOpenNestedNote}
+          onPressTag={handlePressTag}
+          onClose={props.onClose}
+          onRegisterBeforeClose={props.onRegisterBeforeClose}
+        />
+      </Suspense>
+    );
+  }
+
+  if (resolvedState.phase === 'drive') {
+    return (
+      <Suspense fallback={<OverlaySuspenseFallback />}>
+        <LazyDrivePane
+          item={resolvedState.item}
+          apiClient={apiClient}
+          cacheStore={cacheStore}
+          isOffline={isOffline}
+          showHidden={resolvedState.showHidden}
+          onClose={props.onClose}
+          onOpenNestedItem={handleOpenNestedDriveItem}
+          onPressTag={handlePressTag}
+          onRegisterBeforeClose={props.onRegisterBeforeClose}
+        />
+      </Suspense>
+    );
+  }
+
+  return <OverlaySuspenseFallback />;
+}
+
+function LazyDriveOverlayHost({
+  props,
+  LazyDrivePane,
+  LazyNotePane,
+  options,
+}: {
+  readonly props: OverlayDetailRenderProps;
+  readonly LazyDrivePane: React.LazyExoticComponent<React.ComponentType<DriveOverlayComponentProps>>;
+  readonly LazyNotePane: React.LazyExoticComponent<React.ComponentType<NoteOverlayComponentProps>>;
+  readonly options: LazyWave3OverlayRenderersOptions;
+}) {
+  const coreRuntime = useOptionalCoreRuntime();
+  const mobileRuntime = useOptionalMobileRuntime();
+  const queryClient = useContext(QueryClientContext);
+
+  const apiClient =
+    options.apiClient !== undefined ? options.apiClient : (coreRuntime?.apiClient ?? null);
+  const cacheStore =
+    options.cacheStore !== undefined
+      ? options.cacheStore
+      : (mobileRuntime?.storage?.cache ?? null);
+  const isOffline =
+    options.getIsOffline !== undefined
+      ? options.getIsOffline()
+      : options.isOffline !== undefined
+        ? options.isOffline
+        : coreRuntime?.reachability.status === 'offline';
+
+  const [initialTarget] = useState(props.target);
+  const [resolvedState, setResolvedState] = useState<
+    | { readonly phase: 'loading' | 'offline-blocked' | 'terminal' }
+    | { readonly phase: 'drive'; readonly item: OverlayDriveItem; readonly showHidden: boolean }
+    | { readonly phase: 'note'; readonly noteId: string; readonly title: string }
+  >({ phase: 'loading' });
+
+  const onUpdateStatusRef = useRef(props.onUpdateStatus);
+  useLayoutEffect(() => {
+    onUpdateStatusRef.current = props.onUpdateStatus;
+  }, [props.onUpdateStatus]);
+
+  const shouldFetch =
+    resolvedState.phase === 'loading' ||
+    (resolvedState.phase === 'offline-blocked' && !isOffline);
+
+  useEffect(() => {
+    if (!shouldFetch) {
+      return;
+    }
+    const controller = new AbortController();
+    let active = true;
+
+    void resolveDriveOverlayTarget({
+      target: initialTarget,
+      apiClient,
+      queryClient,
+      cacheStore,
+      isOffline,
+      signal: controller.signal,
+    })
+      .then((res) => {
+        if (!active || controller.signal.aborted) {
+          return;
+        }
+        if (res.kind === 'live') {
+          setResolvedState({
+            phase: 'drive',
+            item: res.item,
+            showHidden: res.hidden,
+          });
+          onUpdateStatusRef.current({
+            status: 'ready',
+            resolvedTarget: res.resolvedTarget,
+          });
+          return;
+        }
+        if (res.kind === 'healed') {
+          setResolvedState({
+            phase: 'drive',
+            item: res.item,
+            showHidden: res.hidden,
+          });
+          onUpdateStatusRef.current({
+            status: 'moved',
+            movedToLabel: res.movedToLabel,
+            resolvedTarget: res.resolvedTarget,
+            message: res.message,
+          });
+          return;
+        }
+        if (res.kind === 'resolved-as-note') {
+          setResolvedState({
+            phase: 'note',
+            noteId: res.noteId,
+            title: res.title,
+          });
+          onUpdateStatusRef.current({
+            status: 'ready',
+            resolvedTarget: res.resolvedTarget,
+          });
+          return;
+        }
+        if (res.kind === 'cached-offline') {
+          setResolvedState({
+            phase: 'drive',
+            item: res.item,
+            showHidden: res.item.hidden,
+          });
+          onUpdateStatusRef.current({
+            status: 'ready',
+            resolvedTarget: res.resolvedTarget,
+            offlineCached: true,
+            message: res.message,
+          });
+          return;
+        }
+        if (res.kind === 'trashed') {
+          setResolvedState({ phase: 'terminal' });
+          onUpdateStatusRef.current({
+            status: 'trashed',
+            resolvedTarget: res.resolvedTarget,
+            trashView: 'drive',
+            toastMessage: res.message,
+            message: 'Open Drive Trash to view or restore it.',
+          });
+          return;
+        }
+        if (res.kind === 'deleted') {
+          setResolvedState({ phase: 'terminal' });
+          onUpdateStatusRef.current({
+            status: 'deleted',
+            message: res.message,
+          });
+          return;
+        }
+        if (res.kind === 'error') {
+          setResolvedState({ phase: 'terminal' });
+          onUpdateStatusRef.current({
+            status: 'error',
+            message: res.message,
+          });
+          return;
+        }
+        setResolvedState({ phase: 'offline-blocked' });
+        onUpdateStatusRef.current({
+          status: 'offline',
+          message: res.message,
+        });
+      })
+      .catch(() => {
+        if (!active || controller.signal.aborted) {
+          return;
+        }
+        setResolvedState({ phase: 'offline-blocked' });
+        onUpdateStatusRef.current({
+          status: 'offline',
+          message: OFFLINE_UNAVAILABLE_OVERLAY_MESSAGE,
+        });
+      });
+
+    return () => {
+      active = false;
+      controller.abort();
+    };
+  }, [apiClient, cacheStore, initialTarget, isOffline, queryClient, shouldFetch]);
+
+  const handleOpenNestedNote = useCallback(
+    (nestedNoteId: string) => {
+      props.onOpenNestedLink(`outpost-item://note/${encodeURIComponent(nestedNoteId)}`);
+    },
+    [props],
+  );
+
+  const handleOpenNestedDriveItem = useCallback(
+    (child: OverlayDriveItem) => {
+      const isFolder = child.kind === 'folder';
+      props.onOpenNestedLink({
+        kind: 'drive-file',
+        appId: 'drive',
+        id: child.id,
+        label: child.name,
+        ...(child.parent_id ? { parentId: child.parent_id } : {}),
+        isFolder,
+        hidden: child.hidden,
+        relPath: child.path,
+        canonicalPath: isFolder
+          ? `/drive/folders/${encodeURIComponent(child.id)}`
+          : `/drive/files/${encodeURIComponent(child.id)}`,
+      });
+    },
+    [props],
+  );
+
+  const handlePressTag = useCallback(
+    (tag: string) => {
+      closeAllOverlayDetails();
+      options.onPressTag?.(tag);
+    },
+    [options],
+  );
+
+  if (resolvedState.phase === 'drive') {
+    return (
+      <Suspense fallback={<OverlaySuspenseFallback />}>
+        <LazyDrivePane
+          item={resolvedState.item}
+          apiClient={apiClient}
+          cacheStore={cacheStore}
+          isOffline={isOffline}
+          showHidden={resolvedState.showHidden}
+          onClose={props.onClose}
+          onOpenNestedItem={handleOpenNestedDriveItem}
+          onPressTag={handlePressTag}
+          onRegisterBeforeClose={props.onRegisterBeforeClose}
+        />
+      </Suspense>
+    );
+  }
+
+  if (resolvedState.phase === 'note') {
+    return (
+      <Suspense fallback={<OverlaySuspenseFallback />}>
+        <LazyNotePane
+          noteId={resolvedState.noteId}
+          initialTitle={resolvedState.title}
+          apiClient={apiClient}
+          cacheStore={cacheStore}
+          isOffline={isOffline}
+          onOpenNote={handleOpenNestedNote}
+          onPressTag={handlePressTag}
+          onClose={props.onClose}
+          onRegisterBeforeClose={props.onRegisterBeforeClose}
+        />
+      </Suspense>
+    );
+  }
+
+  return <OverlaySuspenseFallback />;
+}
+
+/**
+ * Eagerly registers lightweight lazy-loaded Note editor and Drive file/folder preview
+ * overlay renderers at `AppShell` level WITHOUT invoking either dynamic loader (or loading
+ * the Markdown editor/parser or Drive preview stack) during cold startup.
+ */
+export function registerLazyWave3OverlayRenderers(
+  options: LazyWave3OverlayRenderersOptions,
+): () => void {
+  const LazyNotePane = React.lazy(options.loadNoteOverlayPane);
+  const LazyDrivePane = React.lazy(options.loadDriveOverlayPreview);
+
+  const unregisterNote = registerOverlayDetailRenderer('note', (props) => (
+    <LazyNoteOverlayHost
+      key={props.entry.entryId}
+      props={props}
+      LazyNotePane={LazyNotePane}
+      LazyDrivePane={LazyDrivePane}
+      options={options}
+    />
+  ));
+
+  const unregisterDrive = registerOverlayDetailRenderer('drive-file', (props) => (
+    <LazyDriveOverlayHost
+      key={props.entry.entryId}
+      props={props}
+      LazyDrivePane={LazyDrivePane}
+      LazyNotePane={LazyNotePane}
+      options={options}
+    />
+  ));
+
+  return () => {
+    unregisterNote();
+    unregisterDrive();
+  };
 }
 
 /**
@@ -853,12 +1404,17 @@ function OverlayStackLayer({
   renderers,
   onOpenTrash,
   onPopOne,
+  onRegisterBeforeClose,
 }: {
   readonly entry: OverlayDetailEntry;
   readonly isTop: boolean;
   readonly renderers?: Partial<Record<BuiltLinkTargetKind, OverlayDetailRenderer>>;
-  readonly onOpenTrash: (trashApp: 'calendar' | 'tasks') => void;
+  readonly onOpenTrash: (trashApp: OverlayTrashApp) => void;
   readonly onPopOne: () => void;
+  readonly onRegisterBeforeClose: (
+    entryId: string,
+    guard: (() => boolean | Promise<boolean>) | null,
+  ) => void;
 }) {
   const { theme } = useTheme();
   const { colors, spacing, typography } = theme;
@@ -887,10 +1443,11 @@ function OverlayStackLayer({
   const appDef = getShellRouteDefinition(entry.target.appId);
   const titleText = entry.target.label ?? appDef.label;
 
+  const rendererKind = entry.rendererKind ?? entry.target.kind;
   const renderer =
-    (isBuiltLinkTargetKind(entry.target.kind)
-      ? renderers?.[entry.target.kind]
-      : undefined) ?? getOverlayDetailRenderer(entry.target.kind);
+    (isBuiltLinkTargetKind(rendererKind)
+      ? renderers?.[rendererKind]
+      : undefined) ?? getOverlayDetailRenderer(rendererKind);
 
   const isBlockingStatus =
     entry.status === 'deleted' ||
@@ -967,6 +1524,7 @@ function OverlayStackLayer({
                 updateOverlayDetailStatus(entry.entryId, resolution),
               onOpenNestedLink: openInAppLink,
               onClose: onPopOne,
+              onRegisterBeforeClose: (guard) => onRegisterBeforeClose(entry.entryId, guard),
             })
           ) : (
             <View
@@ -1016,27 +1574,122 @@ export function OverlayDetailHost({
   const { theme, surface } = useTheme();
   const { colors, radii, shadows, spacing, typography } = theme;
 
-  const handlePopOne = useCallback(() => {
-    popOverlayDetail();
-  }, []);
+  const handleRegisterBeforeClose = useCallback(
+    (entryId: string, guard: (() => boolean | Promise<boolean>) | null) => {
+      if (guard) {
+        overlayBeforeCloseGuards.set(entryId, guard);
+      } else {
+        overlayBeforeCloseGuards.delete(entryId);
+      }
+    },
+    [],
+  );
 
   const topEntry = stack[stack.length - 1] ?? null;
+  const topEntryId = topEntry?.entryId ?? null;
+
+  const phoneDragY = useSharedValue(0);
+  useEffect(() => {
+    writeSV(phoneDragY, 0);
+  }, [phoneDragY, topEntryId]);
+
+  const runTopBeforeClose = useCallback(async (): Promise<boolean> => {
+    const currentTop = getOverlayDetailStack()[getOverlayDetailStack().length - 1];
+    if (!currentTop) {
+      return true;
+    }
+    const guard = overlayBeforeCloseGuards.get(currentTop.entryId);
+    if (!guard) {
+      return true;
+    }
+    try {
+      const allowed = await guard();
+      return allowed !== false;
+    } catch {
+      return false;
+    }
+  }, []);
+
+  const handlePopOne = useCallback(() => {
+    const currentTop = getOverlayDetailStack()[getOverlayDetailStack().length - 1];
+    const guard = currentTop ? overlayBeforeCloseGuards.get(currentTop.entryId) : undefined;
+    if (!guard) {
+      popOverlayDetail();
+      return;
+    }
+    void runTopBeforeClose().then((allowed) => {
+      if (allowed) {
+        popOverlayDetail();
+      } else {
+        writeSV(phoneDragY, withSpring(0, PHONE_SWIPE_SPRING_CONFIG));
+      }
+    });
+  }, [phoneDragY, runTopBeforeClose]);
+
+  const dismissDistance = Math.max(layout.windowHeight, 600);
+  const phoneSwipeGesture = useMemo(
+    () =>
+      Gesture.Pan()
+        .withTestId('overlay-detail-phone-swipe-pan')
+        .activeOffsetY(12)
+        .failOffsetX([-24, 24])
+        .onUpdate((event) => {
+          'worklet';
+          writeSV(phoneDragY, Math.max(0, event.translationY));
+        })
+        .onEnd((event) => {
+          'worklet';
+          if (
+            event.translationY >= PHONE_SWIPE_DISMISS_DISTANCE ||
+            event.velocityY >= PHONE_SWIPE_DISMISS_VELOCITY
+          ) {
+            writeSV(
+              phoneDragY,
+              withTiming(dismissDistance, { duration: 180 }, (finished) => {
+                'worklet';
+                if (finished) {
+                  scheduleOnRN(handlePopOne);
+                }
+              }),
+            );
+            return;
+          }
+          writeSV(phoneDragY, withSpring(0, PHONE_SWIPE_SPRING_CONFIG));
+        }),
+    [dismissDistance, handlePopOne, phoneDragY],
+  );
+
+  const phoneAnimatedStyle = useAnimatedStyle(() => ({
+    transform: [{ translateY: phoneDragY.value }],
+  }));
 
   const handleOpenInApp = useCallback(() => {
     if (!topEntry || topEntry.status === 'deleted') {
       return;
     }
-    const target: WorkspaceLinkTarget =
-      topEntry.status === 'trashed' && topEntry.trashView
-        ? { ...topEntry.target, appId: topEntry.trashView, view: 'trash' }
-        : topEntry.target;
-    closeAllOverlayDetails();
-    onNavigateToApp?.(target.appId);
-    emitOverlayOpenInApp(target);
-  }, [topEntry, onNavigateToApp]);
+    const promote = () => {
+      const target: WorkspaceLinkTarget =
+        topEntry.status === 'trashed' && topEntry.trashView
+          ? { ...topEntry.target, appId: topEntry.trashView, view: 'trash' }
+          : topEntry.target;
+      closeAllOverlayDetails();
+      onNavigateToApp?.(target.appId);
+      emitOverlayOpenInApp(target);
+    };
+    const guard = overlayBeforeCloseGuards.get(topEntry.entryId);
+    if (!guard) {
+      promote();
+      return;
+    }
+    void runTopBeforeClose().then((allowed) => {
+      if (allowed) {
+        promote();
+      }
+    });
+  }, [topEntry, onNavigateToApp, runTopBeforeClose]);
 
   const handleOpenTrash = useCallback(
-    (trashApp: 'calendar' | 'tasks') => {
+    (trashApp: OverlayTrashApp) => {
       if (!topEntry) {
         return;
       }
@@ -1058,13 +1711,13 @@ export function OverlayDetailHost({
       return;
     }
     const sub = BackHandler.addEventListener('hardwareBackPress', () => {
-      popOverlayDetail();
+      handlePopOne();
       return true;
     });
     return () => {
       sub.remove();
     };
-  }, [stack.length]);
+  }, [handlePopOne, stack.length]);
 
   if (!topEntry) {
     return null;
@@ -1087,6 +1740,7 @@ export function OverlayDetailHost({
           renderers={renderers}
           onOpenTrash={handleOpenTrash}
           onPopOne={handlePopOne}
+          onRegisterBeforeClose={handleRegisterBeforeClose}
         />
       ))}
     </View>
@@ -1269,11 +1923,12 @@ export function OverlayDetailHost({
   }
 
   return (
-    <View
+    <Animated.View
       testID="overlay-detail-host"
       accessibilityViewIsModal
       style={[
         styles.phoneOverlayRoot,
+        phoneAnimatedStyle,
         {
           backgroundColor: colors.bgCanvas,
           paddingBottom: insets.bottom,
@@ -1281,7 +1936,11 @@ export function OverlayDetailHost({
       ]}
     >
       <View testID="overlay-detail-phone-screen" style={styles.phoneScreen}>
-        {headerBar}
+        <GestureDetector gesture={phoneSwipeGesture}>
+          <View testID="overlay-detail-phone-swipe-handle">
+            {headerBar}
+          </View>
+        </GestureDetector>
         <View
           testID="overlay-detail-content"
           style={[
@@ -1295,7 +1954,7 @@ export function OverlayDetailHost({
           {bodyContent}
         </View>
       </View>
-    </View>
+    </Animated.View>
   );
 }
 
@@ -1435,7 +2094,7 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     gap: 8,
   },
-  unbuiltChip: {
+  chipBase: {
     flexDirection: 'row',
     alignItems: 'center',
     alignSelf: 'flex-start',
@@ -1443,7 +2102,7 @@ const styles = StyleSheet.create({
     gap: 6,
     maxWidth: '100%',
   },
-  unbuiltChipLabel: {
+  chipLabel: {
     flexShrink: 1,
   },
   deletedChip: {

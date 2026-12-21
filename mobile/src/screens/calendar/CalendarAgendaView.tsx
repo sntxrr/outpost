@@ -6,6 +6,7 @@ import {
   SectionList,
   StyleSheet,
   Text,
+  useWindowDimensions,
   View,
   type NativeScrollEvent,
   type NativeSyntheticEvent,
@@ -19,6 +20,7 @@ import {
   type CalendarDateTimePreferences,
 } from '@/calendar-primitives';
 import { useResponsiveLayout } from '@/layout';
+import { TaskCheckMotion } from '@/surfaces';
 import { surfaceMetrics as allSurfaceMetrics, useTheme } from '@/theme';
 
 import {
@@ -35,10 +37,129 @@ import {
 } from './calendar-projection';
 
 const NEAR_TOP_PAST_EXPAND_THRESHOLD_PT = 120;
-const MAX_SCROLL_TO_INDEX_RETRIES = 3;
-const ESTIMATED_ROW_HEIGHT_PT = 56;
+const VISIBLE_MONTH_THROTTLE_MS = 160;
+const ZONED_SUFFIX_RE = /(Z|[+-]\d{2}:?\d{2})$/i;
 const MAINTAIN_VISIBLE_CONTENT_POSITION = { minIndexForVisible: 0 } as const;
-const AGENDA_VIEWABILITY_CONFIG = { itemVisiblePercentThreshold: 10 } as const;
+const AGENDA_VIEWABILITY_CONFIG = {
+  itemVisiblePercentThreshold: 10,
+  minimumViewTime: 80,
+} as const;
+
+/** Fixed heights used by both rendered rows and `SectionList.getItemLayout` for jitter-free scrolling. */
+export const AGENDA_LIST_HEADER_HEIGHT = 44;
+export const AGENDA_SECTION_HEADER_HEIGHT = 36;
+export const AGENDA_EMPTY_TODAY_ROW_HEIGHT = 48;
+export const AGENDA_TASK_ROW_HEIGHT = 44;
+export const AGENDA_EVENT_ROW_HEIGHT = 56;
+export const AGENDA_DUAL_TZ_EVENT_ROW_HEIGHT = 64;
+
+export interface AgendaItemLayoutMetric {
+  readonly index: number;
+  readonly length: number;
+  readonly offset: number;
+}
+
+export interface ComputeAgendaItemLayoutsOptions {
+  readonly isCard: boolean;
+  readonly isDualTimeZone: boolean;
+  readonly listHeaderHeight: number;
+  readonly cardTopMargin: number;
+  readonly cardBottomMargin: number;
+  readonly cardGap: number;
+  /** Accessibility font scale (defaults to 1). Row and header heights scale proportionally so Large Text never clips. */
+  readonly fontScale?: number;
+}
+
+const MAX_AGENDA_FONT_SCALE = 2.5;
+
+function normalizeAgendaFontScale(fontScale?: number): number {
+  if (typeof fontScale !== 'number' || !Number.isFinite(fontScale) || fontScale <= 1) {
+    return 1;
+  }
+  return Math.min(fontScale, MAX_AGENDA_FONT_SCALE);
+}
+
+function scaledAgendaDimension(basePt: number, fontScale?: number): number {
+  const scale = normalizeAgendaFontScale(fontScale);
+  return scale === 1 ? basePt : Math.ceil(basePt * scale);
+}
+
+function rowShowsSecondaryTime(row: AgendaSectionRow, isDualTimeZone: boolean): boolean {
+  if (!isDualTimeZone || row.kind !== 'item' || row.item.kind !== 'event') {
+    return false;
+  }
+  return !row.item.allDay && ZONED_SUFFIX_RE.test(row.item.rawStart.trim());
+}
+
+function computeAgendaRowContentHeight(
+  row: AgendaSectionRow,
+  isDualTimeZone: boolean,
+  fontScale?: number,
+): number {
+  if (row.kind === 'empty-today') {
+    return scaledAgendaDimension(AGENDA_EMPTY_TODAY_ROW_HEIGHT, fontScale);
+  }
+  if (row.item.kind === 'task') {
+    return scaledAgendaDimension(AGENDA_TASK_ROW_HEIGHT, fontScale);
+  }
+  const base = rowShowsSecondaryTime(row, isDualTimeZone)
+    ? AGENDA_DUAL_TZ_EVENT_ROW_HEIGHT
+    : AGENDA_EVENT_ROW_HEIGHT;
+  return scaledAgendaDimension(base, fontScale);
+}
+
+/**
+ * Precomputes exact `{ index, length, offset }` metrics for every flattened
+ * `SectionList` cell (section header + rows + zero-height section footer) so
+ * fast scrolling and `scrollToLocation` are 100% deterministic without
+ * `onScrollToIndexFailed` multi-step bouncing.
+ */
+export function computeAgendaItemLayouts(
+  sections: readonly AgendaDaySection[],
+  options: ComputeAgendaItemLayoutsOptions,
+): readonly AgendaItemLayoutMetric[] {
+  const metrics: AgendaItemLayoutMetric[] = [];
+  const headerHeight = scaledAgendaDimension(AGENDA_SECTION_HEADER_HEIGHT, options.fontScale);
+  let offset = Math.max(0, options.listHeaderHeight);
+  let flatIndex = 0;
+
+  for (const section of sections) {
+    // 1) Section header
+    metrics.push({
+      index: flatIndex,
+      length: headerHeight,
+      offset,
+    });
+    offset += headerHeight;
+    flatIndex += 1;
+
+    // 2) Section rows
+    const rowCount = section.data.length;
+    for (let i = 0; i < rowCount; i += 1) {
+      const row = section.data[i]!;
+      const contentHeight = computeAgendaRowContentHeight(
+        row,
+        options.isDualTimeZone,
+        options.fontScale,
+      );
+      let length = contentHeight;
+      if (options.isCard && row.kind !== 'empty-today') {
+        const topMargin = i === 0 ? options.cardTopMargin : 0;
+        const bottomMargin = i === rowCount - 1 ? options.cardBottomMargin : options.cardGap;
+        length = contentHeight + topMargin + bottomMargin;
+      }
+      metrics.push({ index: flatIndex, length, offset });
+      offset += length;
+      flatIndex += 1;
+    }
+
+    // 3) Section footer (zero height when no renderSectionFooter is supplied)
+    metrics.push({ index: flatIndex, length: 0, offset });
+    flatIndex += 1;
+  }
+
+  return metrics;
+}
 
 export interface AgendaScrollRequest {
   readonly dateKey: string;
@@ -97,6 +218,7 @@ function CalendarAgendaViewInner({
   testID = 'calendar-agenda-view',
 }: CalendarAgendaViewProps) {
   const layout = useResponsiveLayout();
+  const { fontScale } = useWindowDimensions();
   const { theme, surface } = useTheme();
   const { colors, radii, spacing, typography } = theme;
 
@@ -104,17 +226,19 @@ function CalendarAgendaViewInner({
   const metrics = allSurfaceMetrics[effectiveSurface];
   const isCard = metrics.itemUsesCard;
   const busyFetching = isFetching || isLoading;
+  const textScale = normalizeAgendaFontScale(fontScale);
+  const scaledListHeaderHeight = scaledAgendaDimension(AGENDA_LIST_HEADER_HEIGHT, textScale);
+  const scaledSectionHeaderHeight = scaledAgendaDimension(AGENDA_SECTION_HEADER_HEIGHT, textScale);
+  const scaledEmptyTodayHeight = scaledAgendaDimension(AGENDA_EMPTY_TODAY_ROW_HEIGHT, textScale);
 
   const listRef = useRef<SectionList<AgendaSectionRow, AgendaDaySection>>(null);
   const initialAnchoredRef = useRef(false);
   const hasUserScrolledRef = useRef(false);
+  const isScrollingRef = useRef(false);
   const lastHandledScrollSeqRef = useRef<number>(0);
-  const activeScrollTargetRef = useRef<{
-    readonly sectionIndex: number;
-    readonly seq: number;
-    retriesLeft: number;
-  } | null>(null);
-  const pendingRetryRafRef = useRef<number | null>(null);
+  const lastEmittedMonthRef = useRef<string>(anchorDate.slice(0, 7));
+  const lastEmitTimeRef = useRef<number>(0);
+  const pendingVisibleDayRef = useRef<string | null>(null);
   const lastExpandedPastWindowRef = useRef<string | null>(null);
   const lastExpandedFutureWindowRef = useRef<string | null>(null);
   const onVisibleDateChangeRef = useRef(onVisibleDateChange);
@@ -122,15 +246,6 @@ function CalendarAgendaViewInner({
   useEffect(() => {
     onVisibleDateChangeRef.current = onVisibleDateChange;
   }, [onVisibleDateChange]);
-
-  useEffect(() => {
-    return () => {
-      if (pendingRetryRafRef.current !== null && typeof cancelAnimationFrame === 'function') {
-        cancelAnimationFrame(pendingRetryRafRef.current);
-        pendingRetryRafRef.current = null;
-      }
-    };
-  }, []);
 
   const sections = useMemo(
     () =>
@@ -143,8 +258,46 @@ function CalendarAgendaViewInner({
     [items, today, windowEnd, windowStart],
   );
 
+  const itemLayouts = useMemo(
+    () =>
+      computeAgendaItemLayouts(sections, {
+        isCard,
+        isDualTimeZone: dualTimeZone.isDual,
+        listHeaderHeight: scaledListHeaderHeight,
+        cardTopMargin: spacing.sm,
+        cardBottomMargin: spacing.sm,
+        cardGap: metrics.itemGap,
+        fontScale: textScale,
+      }),
+    [
+      dualTimeZone.isDual,
+      isCard,
+      metrics.itemGap,
+      scaledListHeaderHeight,
+      sections,
+      spacing.sm,
+      textScale,
+    ],
+  );
+
+  const totalContentEndOffset = useMemo(() => {
+    const last = itemLayouts[itemLayouts.length - 1];
+    return last ? last.offset + last.length : scaledListHeaderHeight;
+  }, [itemLayouts, scaledListHeaderHeight]);
+
+  const getItemLayout = useCallback(
+    (_data: SectionListData<AgendaSectionRow, AgendaDaySection>[] | null, index: number) => {
+      const entry = itemLayouts[index];
+      if (entry) {
+        return entry;
+      }
+      return { length: 0, offset: totalContentEndOffset, index };
+    },
+    [itemLayouts, totalContentEndOffset],
+  );
+
   const scrollToDateKey = useCallback(
-    (dateKey: string, seq: number, animated: boolean) => {
+    (dateKey: string, _seq: number, animated: boolean) => {
       if (!dateKey || sections.length === 0) {
         return false;
       }
@@ -152,11 +305,8 @@ function CalendarAgendaViewInner({
       if (targetIdx < 0) {
         targetIdx = sections.length - 1;
       }
-      activeScrollTargetRef.current = {
-        sectionIndex: targetIdx,
-        seq,
-        retriesLeft: MAX_SCROLL_TO_INDEX_RETRIES,
-      };
+      pendingVisibleDayRef.current = null;
+      lastEmittedMonthRef.current = dateKey.slice(0, 7);
       try {
         listRef.current?.scrollToLocation({
           sectionIndex: targetIdx,
@@ -165,7 +315,7 @@ function CalendarAgendaViewInner({
           animated,
         });
       } catch {
-        // Fallback handled by onScrollToIndexFailed if VirtualizedList throws.
+        // Ignore if unmounted mid-scroll.
       }
       return true;
     },
@@ -188,8 +338,8 @@ function CalendarAgendaViewInner({
     }
   }, [anchorDate, isDataReady, scrollRequest?.dateKey, scrollRequest?.seq, scrollToDateKey]);
 
-  // 2) Explicit monotonic scroll requests (Today button, tab re-tap, Mini Calendar jump):
-  //    always scroll even if dateKey hasn't changed since last anchor.
+  // 2) Explicit monotonic scroll requests (Calendar nav re-tap, Mini Calendar jump):
+  //    always scroll smoothly in one deterministic step even if dateKey hasn't changed.
   useEffect(() => {
     if (!scrollRequest || scrollRequest.seq <= lastHandledScrollSeqRef.current) {
       return;
@@ -203,64 +353,49 @@ function CalendarAgendaViewInner({
     }
   }, [isDataReady, scrollRequest, scrollToDateKey]);
 
-  const handleScrollToIndexFailed = useCallback(
-    (info: {
-      readonly index: number;
-      readonly highestMeasuredFrameIndex: number;
-      readonly averageItemLength: number;
-    }) => {
-      const activeTarget = activeScrollTargetRef.current;
-      if (!activeTarget || activeTarget.retriesLeft <= 0) {
-        return;
-      }
-      activeTarget.retriesLeft -= 1;
-
-      const avgHeight =
-        Number.isFinite(info.averageItemLength) && info.averageItemLength > 0
-          ? info.averageItemLength
-          : ESTIMATED_ROW_HEIGHT_PT;
-      const estimatedOffset = Math.max(0, info.index * avgHeight);
-
-      // Access inner scroll responder to pre-scroll near target before retrying scrollToLocation.
-      const listInstance = listRef.current as unknown as {
-        getScrollResponder?: () => {
-          scrollTo?: (opts: { y: number; animated: boolean }) => void;
-        } | null;
-      } | null;
-      listInstance?.getScrollResponder?.()?.scrollTo?.({
-        y: estimatedOffset,
-        animated: false,
-      });
-
-      const retry = () => {
-        pendingRetryRafRef.current = null;
-        if (activeScrollTargetRef.current?.seq !== activeTarget.seq) {
-          return;
-        }
-        try {
-          listRef.current?.scrollToLocation({
-            sectionIndex: activeTarget.sectionIndex,
-            itemIndex: 0,
-            viewOffset: 0,
-            animated: false,
-          });
-        } catch {
-          // Give up quietly after retry budget is exhausted.
-        }
-      };
-
-      if (typeof requestAnimationFrame === 'function') {
-        pendingRetryRafRef.current = requestAnimationFrame(retry);
-      } else {
-        retry();
-      }
-    },
-    [],
-  );
+  const flushPendingVisibleMonth = useCallback(() => {
+    const callback = onVisibleDateChangeRef.current;
+    const pendingDay = pendingVisibleDayRef.current;
+    if (!callback || !pendingDay) {
+      return;
+    }
+    const monthKey = pendingDay.slice(0, 7);
+    if (monthKey === lastEmittedMonthRef.current) {
+      pendingVisibleDayRef.current = null;
+      return;
+    }
+    lastEmittedMonthRef.current = monthKey;
+    lastEmitTimeRef.current = Date.now();
+    pendingVisibleDayRef.current = null;
+    callback(pendingDay);
+  }, []);
 
   const handleScrollBeginDrag = useCallback(() => {
     hasUserScrolledRef.current = true;
+    isScrollingRef.current = true;
+    lastEmitTimeRef.current = Date.now();
   }, []);
+
+  const handleMomentumScrollBegin = useCallback(() => {
+    isScrollingRef.current = true;
+    lastEmitTimeRef.current = Date.now();
+  }, []);
+
+  const handleScrollEndDrag = useCallback(
+    (event: NativeSyntheticEvent<NativeScrollEvent>) => {
+      const vy = Math.abs(event.nativeEvent?.velocity?.y ?? 0);
+      if (vy < 0.05) {
+        isScrollingRef.current = false;
+        flushPendingVisibleMonth();
+      }
+    },
+    [flushPendingVisibleMonth],
+  );
+
+  const handleMomentumScrollEnd = useCallback(() => {
+    isScrollingRef.current = false;
+    flushPendingVisibleMonth();
+  }, [flushPendingVisibleMonth]);
 
   const handleScroll = useCallback(
     (event: NativeSyntheticEvent<NativeScrollEvent>) => {
@@ -274,8 +409,19 @@ function CalendarAgendaViewInner({
         lastExpandedPastWindowRef.current = windowStart;
         onExpandPast();
       }
+      // On Android, flinging into the top/bottom edge can stop without firing
+      // onMomentumScrollEnd; reset scroll state when reported velocity hits zero.
+      const velocity = event.nativeEvent.velocity;
+      if (
+        isScrollingRef.current &&
+        velocity !== undefined &&
+        Math.abs(velocity.y) < 0.01
+      ) {
+        isScrollingRef.current = false;
+        flushPendingVisibleMonth();
+      }
     },
-    [busyFetching, onExpandPast, windowStart],
+    [busyFetching, flushPendingVisibleMonth, onExpandPast, windowStart],
   );
 
   const handleEndReached = useCallback(() => {
@@ -308,13 +454,35 @@ function CalendarAgendaViewInner({
       if (!callback || viewableItems.length === 0) {
         return;
       }
+      let firstDay: string | null = null;
       for (const token of viewableItems) {
         const section = token.section as AgendaDaySection | undefined;
         if (section?.day) {
-          callback(section.day);
+          firstDay = section.day;
+          break;
+        }
+      }
+      if (!firstDay) {
+        return;
+      }
+      const monthKey = firstDay.slice(0, 7);
+      if (monthKey === lastEmittedMonthRef.current) {
+        pendingVisibleDayRef.current = null;
+        return;
+      }
+      pendingVisibleDayRef.current = firstDay;
+      if (isScrollingRef.current) {
+        // Throttle cross-month header updates while actively scrolling so rapid flings
+        // never churn ShellHeader on every frame; final month flushes on scroll settle.
+        const nowMs = Date.now();
+        if (nowMs - lastEmitTimeRef.current < VISIBLE_MONTH_THROTTLE_MS) {
           return;
         }
       }
+      lastEmittedMonthRef.current = monthKey;
+      lastEmitTimeRef.current = Date.now();
+      pendingVisibleDayRef.current = null;
+      callback(firstDay);
     },
     [],
   );
@@ -330,6 +498,7 @@ function CalendarAgendaViewInner({
           style={[
             styles.sectionHeader,
             {
+              height: scaledSectionHeaderHeight,
               backgroundColor: section.isToday ? colors.bgSubtle : colors.bgCanvas,
               borderBottomColor: colors.borderHairline,
               paddingHorizontal: metrics.contentPaddingHorizontal,
@@ -353,7 +522,13 @@ function CalendarAgendaViewInner({
         </View>
       );
     },
-    [colors, dateTimePrefs, metrics.contentPaddingHorizontal, typography.caption],
+    [
+      colors,
+      dateTimePrefs,
+      metrics.contentPaddingHorizontal,
+      scaledSectionHeaderHeight,
+      typography.caption,
+    ],
   );
 
   const renderItem = useCallback(
@@ -367,6 +542,7 @@ function CalendarAgendaViewInner({
             style={[
               styles.emptyTodayRow,
               {
+                height: scaledEmptyTodayHeight,
                 paddingHorizontal: metrics.contentPaddingHorizontal,
                 backgroundColor: colors.bgCanvas,
                 borderBottomColor: colors.borderHairline,
@@ -383,9 +559,11 @@ function CalendarAgendaViewInner({
 
       const scheduleItem = row.item;
       const timeLabel = formatDualEventTime(scheduleItem, dualTimeZone, dateTimePrefs);
+      const rowHeight = computeAgendaRowContentHeight(row, dualTimeZone.isDual, textScale);
 
       const containerSurfaceStyle = isCard
         ? {
+            height: rowHeight,
             marginHorizontal: spacing.md,
             marginTop: index === 0 ? spacing.sm : 0,
             marginBottom: isLast ? spacing.sm : metrics.itemGap,
@@ -396,6 +574,7 @@ function CalendarAgendaViewInner({
             paddingHorizontal: spacing.lg,
           }
         : {
+            height: rowHeight,
             marginHorizontal: 0,
             borderRadius: 0,
             borderBottomWidth: isLast ? 0 : 1,
@@ -432,7 +611,7 @@ function CalendarAgendaViewInner({
               style={[
                 styles.taskChipContainer,
                 {
-                  height: scheduleItem.fixedChipHeight,
+                  height: scaledAgendaDimension(scheduleItem.fixedChipHeight, textScale),
                   borderRadius: radii.sm,
                   borderColor: accentColor,
                   backgroundColor: colors.bgSubtle,
@@ -456,19 +635,28 @@ function CalendarAgendaViewInner({
                       ? `Mark ${scheduleItem.title} not done`
                       : `Check off ${scheduleItem.title}`
                   }
-                  style={[
-                    styles.taskCheckbox,
-                    {
-                      borderColor: scheduleItem.isCompletedToday ? colors.accent : accentColor,
-                      backgroundColor: scheduleItem.isCompletedToday ? colors.accent : 'transparent',
-                      borderRadius: radii.xs,
-                      opacity: isTaskPending ? 0.5 : 1,
-                    },
-                  ]}
                 >
-                  {scheduleItem.isCompletedToday ? (
-                    <Check size={11} color={colors.accentFg} strokeWidth={2.5} />
-                  ) : null}
+                  <TaskCheckMotion
+                    checked={scheduleItem.isCompletedToday}
+                    ringColor={colors.accent}
+                    ringSize={24}
+                    testID={`calendar-agenda-task-motion-${scheduleItem.task.ref}`}
+                  >
+                    <View
+                      style={[
+                        styles.taskCheckbox,
+                        {
+                          borderColor: scheduleItem.isCompletedToday ? colors.accent : accentColor,
+                          backgroundColor: scheduleItem.isCompletedToday ? colors.accent : 'transparent',
+                          borderRadius: radii.xs,
+                        },
+                      ]}
+                    >
+                      {scheduleItem.isCompletedToday ? (
+                        <Check size={11} color={colors.accentFg} strokeWidth={2.5} />
+                      ) : null}
+                    </View>
+                  </TaskCheckMotion>
                 </Pressable>
               ) : (
                 <View
@@ -634,9 +822,11 @@ function CalendarAgendaViewInner({
       pendingTaskIds,
       radii.sm,
       radii.xs,
+      scaledEmptyTodayHeight,
       spacing.lg,
       spacing.md,
       spacing.sm,
+      textScale,
       typography.body,
       typography.caption,
       typography.secondary,
@@ -654,6 +844,7 @@ function CalendarAgendaViewInner({
         style={({ pressed }) => [
           styles.boundaryButton,
           {
+            height: scaledListHeaderHeight,
             borderBottomColor: colors.borderHairline,
             backgroundColor: pressed ? colors.bgHover : colors.bgCanvas,
             opacity: busyFetching ? 0.6 : 1,
@@ -673,6 +864,7 @@ function CalendarAgendaViewInner({
       colors.borderHairline,
       colors.textSecondary,
       handlePressLoadEarlier,
+      scaledListHeaderHeight,
       typography.caption,
     ],
   );
@@ -726,23 +918,28 @@ function CalendarAgendaViewInner({
       keyExtractor={(row) => row.key}
       renderItem={renderItem}
       renderSectionHeader={renderSectionHeader}
-      stickySectionHeadersEnabled
+      getItemLayout={getItemLayout}
+      stickySectionHeadersEnabled={false}
       maintainVisibleContentPosition={MAINTAIN_VISIBLE_CONTENT_POSITION}
+      bounces
+      overScrollMode="always"
       ListHeaderComponent={listHeader}
       ListFooterComponent={listFooter}
       refreshControl={refreshControl as React.ReactElement<RefreshControlProps> | undefined}
       onEndReached={handleEndReached}
       onEndReachedThreshold={0.4}
       onScrollBeginDrag={handleScrollBeginDrag}
+      onScrollEndDrag={handleScrollEndDrag}
+      onMomentumScrollBegin={handleMomentumScrollBegin}
+      onMomentumScrollEnd={handleMomentumScrollEnd}
       onScroll={handleScroll}
-      scrollEventThrottle={32}
-      onScrollToIndexFailed={handleScrollToIndexFailed}
+      scrollEventThrottle={64}
       viewabilityConfig={AGENDA_VIEWABILITY_CONFIG}
       onViewableItemsChanged={handleViewableItemsChanged}
       initialNumToRender={24}
       maxToRenderPerBatch={16}
-      windowSize={7}
-      removeClippedSubviews
+      windowSize={9}
+      removeClippedSubviews={false}
       contentContainerStyle={styles.contentContainer}
       style={[styles.list, { backgroundColor: isCard ? colors.bgSubtle : colors.bgCanvas }]}
     />
@@ -760,11 +957,12 @@ const styles = StyleSheet.create({
     paddingBottom: 24,
   },
   sectionHeader: {
+    height: AGENDA_SECTION_HEADER_HEIGHT,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    paddingVertical: 8,
     borderBottomWidth: 1,
+    overflow: 'hidden',
   },
   sectionHeaderText: {
     fontWeight: '600',
@@ -776,16 +974,14 @@ const styles = StyleSheet.create({
     borderRadius: 999,
   },
   emptyTodayRow: {
-    minHeight: 48,
+    height: AGENDA_EMPTY_TODAY_ROW_HEIGHT,
     justifyContent: 'center',
-    paddingVertical: 12,
   },
   rowBase: {
     flexDirection: 'row',
     alignItems: 'center',
-    minHeight: 44,
-    paddingVertical: 8,
     gap: 10,
+    overflow: 'hidden',
   },
   taskChipContainer: {
     flex: 1,
@@ -825,7 +1021,7 @@ const styles = StyleSheet.create({
     flexShrink: 0,
   },
   timeColumn: {
-    width: 112,
+    width: 122,
     flexShrink: 0,
     gap: 2,
   },
@@ -850,7 +1046,7 @@ const styles = StyleSheet.create({
     fontWeight: '500',
   },
   boundaryButton: {
-    minHeight: 44,
+    height: AGENDA_LIST_HEADER_HEIGHT,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',

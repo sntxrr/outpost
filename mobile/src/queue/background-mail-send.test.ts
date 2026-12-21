@@ -7,6 +7,7 @@ import {
   createMemoryAuthStoreBridge,
   MOBILE_CAPABILITIES,
 } from '../auth';
+import { AUTH_LOCK_TIMEOUT_ERROR_CODE } from '../auth/store';
 import type { AuthCredentialRecord, TerminalWipeEvent } from '../core/contracts';
 import {
   buildStorageLayout,
@@ -513,6 +514,65 @@ describe('Background 24-hour queued email send (ADR-0036 / #1089)', () => {
     expect(await durableStore.listPendingChanges()).toEqual([]);
     expect(notifications.scheduled.size).toBe(0);
     expect(notifications.cancelledIds).toContain(buildWaitingMailReminderId(chain.sendRecord!.id));
+  });
+
+  it('skips the pass cleanly, sending nothing, when another refresh holds the sign-in lock', async () => {
+    const fakeClock = createFakeClock('2026-12-19T12:00:00.000Z');
+    await openTestStores(fakeClock.clock);
+    const fetchImpl = jest.fn(async () => jsonResponse({ error: 'unexpected' }, 500)) as unknown as typeof fetch;
+    const bridge = createMemoryAuthStoreBridge({
+      initialRecord: makeAuthRecord(fakeClock.now()),
+      initialInstallMarker: true,
+      fetchImpl,
+      now: fakeClock.now,
+    });
+    const authStore = createAuthStore({ bridge, fetchImpl, now: fakeClock.now });
+    await authStore.initialize();
+    const registry = createPendingChangesRegistry();
+    registerMailReplayRules(registry, {
+      durableStore,
+      stagingStore,
+      getCapabilities: () => [MOBILE_CAPABILITIES.MAIL_DRAFT_IDEMPOTENCY],
+      getAppState: () => 'foreground',
+    });
+    const offlineEngine = createPendingChangesEngine({
+      instanceUrl: 'https://mail.example.test',
+      durableStore,
+      registry,
+      authSession: authStore,
+      clock: fakeClock.clock,
+      fetchImpl,
+    });
+    await enqueueOfflineDraftChain(offlineEngine, stagingStore, {
+      draft: { account_id: 'mac_1', to: [{ address: 'alex@example.test' }], subject: 'Later', body_html: '<p>x</p>' },
+      send: true,
+    });
+    const before = await durableStore.listPendingChanges();
+    fakeClock.advanceMs(60 * 60 * 1_000);
+
+    const pass = await runBackgroundMailSendPass({
+      instanceUrl: 'https://mail.example.test',
+      durableStore,
+      stagingStore,
+      authSession: {
+        get state() {
+          return authStore.state;
+        },
+        getAccessToken: () => authStore.getAccessToken(),
+        refreshSession: async () => ({
+          status: 'transient_error',
+          error: new Error('Another refresh is in progress; skipped this refresh.'),
+          errorCode: AUTH_LOCK_TIMEOUT_ERROR_CODE,
+        }),
+      },
+      getCapabilities: () => [MOBILE_CAPABILITIES.MAIL_DRAFT_IDEMPOTENCY],
+      fetchImpl,
+      clock: fakeClock.clock,
+    });
+
+    expect(pass).toMatchObject({ taskResult: 'success', haltedReason: 'auth_lock_busy', sentIds: [] });
+    expect(fetchImpl).not.toHaveBeenCalled();
+    expect(await durableStore.listPendingChanges()).toEqual(before);
   });
 
   it('strictly skips calendar_invite drafts (leaving waiting_user) and transitions >=24h emails to waiting_user without sending', async () => {

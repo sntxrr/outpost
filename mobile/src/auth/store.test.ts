@@ -1,6 +1,7 @@
 import { createMemoryAuthStoreBridge } from '../../modules/outpost-auth-store/src/memory-bridge';
 import type { AuthCredentialRecord, TerminalWipeEvent } from '../core/contracts';
 import {
+  AUTH_LOCK_TIMEOUT_ERROR_CODE,
   UNREADABLE_CREDENTIALS_MESSAGE,
   createAuthStore,
   isUnreadableCredentialsState,
@@ -645,5 +646,110 @@ describe('OutpostAuthStore', () => {
         familyId: 'oaf_01FAMILY',
       },
     ]);
+  });
+
+  it('a refresh with lockTimeoutMs skips with lock_timeout while another refresh holds the lock, and never sends a second request', async () => {
+    const clockMs = BASE_TIME_MS + 60 * 60 * 1000; // access token expired
+    const firstRequestStarted = createDeferred<void>();
+    const releaseFirstRequest = createDeferred<void>();
+    let requests = 0;
+    const fetchImpl = (async () => {
+      requests += 1;
+      firstRequestStarted.resolve();
+      await releaseFirstRequest.promise;
+      return new Response(
+        JSON.stringify({
+          token_type: 'Bearer',
+          access_token: 'at_rotated',
+          refresh_token: 'rt_rotated',
+          expires_in: 900,
+          family_id: 'oaf_01FAMILY',
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }) as typeof fetch;
+
+    const bridge = createMemoryAuthStoreBridge({
+      initialInstallMarker: true,
+      initialRecord: makeRecord(),
+      fetchImpl,
+      now: () => clockMs,
+    });
+    const refreshSpy = jest.spyOn(bridge, 'refresh');
+    const store = createAuthStore({ bridge, fetchImpl, now: () => clockMs });
+    await store.initialize();
+
+    // The foreground app is mid-refresh and holds the lock.
+    const foreground = store.refreshSession({ force: true });
+    await firstRequestStarted.promise;
+
+    const background = await store.refreshSession({ force: false, lockTimeoutMs: 20 });
+    expect(background).toMatchObject({
+      status: 'transient_error',
+      errorCode: AUTH_LOCK_TIMEOUT_ERROR_CODE,
+    });
+    expect(refreshSpy).toHaveBeenLastCalledWith(expect.objectContaining({ lockTimeoutMs: 20 }));
+    // Skipping never signs out.
+    expect(store.state.status).toBe('signed_in');
+
+    releaseFirstRequest.resolve();
+    await expect(foreground).resolves.toMatchObject({ status: 'ok', accessToken: 'at_rotated' });
+    expect(requests).toBe(1);
+
+    // Once the lock is free, a bounded refresh goes through normally.
+    await expect(store.refreshSession({ force: false, lockTimeoutMs: 20 })).resolves.toMatchObject({
+      status: 'ok',
+      accessToken: 'at_rotated',
+    });
+    expect(refreshSpy.mock.calls[0]?.[0]).not.toHaveProperty('lockTimeoutMs');
+  });
+  it('a default lock limit bounds refreshes that pass no limit of their own (401 retries), and clearing it waits again', async () => {
+    const clockMs = BASE_TIME_MS + 60 * 60 * 1000; // access token expired
+    const firstRequestStarted = createDeferred<void>();
+    const releaseFirstRequest = createDeferred<void>();
+    const fetchImpl = (async () => {
+      firstRequestStarted.resolve();
+      await releaseFirstRequest.promise;
+      return new Response(
+        JSON.stringify({
+          token_type: 'Bearer',
+          access_token: 'at_rotated',
+          refresh_token: 'rt_rotated',
+          expires_in: 900,
+          family_id: 'oaf_01FAMILY',
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }) as typeof fetch;
+    const bridge = createMemoryAuthStoreBridge({
+      initialInstallMarker: true,
+      initialRecord: makeRecord(),
+      fetchImpl,
+      now: () => clockMs,
+    });
+    const refreshSpy = jest.spyOn(bridge, 'refresh');
+    const store = createAuthStore({ bridge, fetchImpl, now: () => clockMs });
+    await store.initialize();
+
+    const foreground = store.refreshSession({ force: true });
+    await firstRequestStarted.promise;
+
+    // A background wakeup sets the limit; a 401 retry's refresh gives up instead of waiting.
+    store.setDefaultLockTimeout?.(() => 20);
+    await expect(store.refreshSession({ force: true, staleAccessToken: 'at_old' })).resolves.toMatchObject({
+      status: 'transient_error',
+      errorCode: AUTH_LOCK_TIMEOUT_ERROR_CODE,
+    });
+    expect(refreshSpy).toHaveBeenLastCalledWith(expect.objectContaining({ lockTimeoutMs: 20 }));
+    expect(store.state.status).toBe('signed_in');
+
+    store.setDefaultLockTimeout?.(null);
+    releaseFirstRequest.resolve();
+    await expect(foreground).resolves.toMatchObject({ status: 'ok' });
+    await expect(store.refreshSession({ force: false })).resolves.toMatchObject({
+      status: 'ok',
+      accessToken: 'at_rotated',
+    });
+    expect(refreshSpy.mock.calls.at(-1)?.[0]).not.toHaveProperty('lockTimeoutMs');
   });
 });

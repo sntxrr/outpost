@@ -11,10 +11,14 @@ import type {
   WaitingMailReminderController,
 } from '../queue';
 import type {
+  AutomaticFileCache,
   DurableMailStagingStore,
+  DurableNotesStagingStore,
   DurableWave2StagingStore,
   MobileStorage,
+  OfflineNotesHydrator,
 } from '../storage';
+import type { DriveTransferManager } from '../screens/drive/drive-transfer-manager';
 import type { MobileSyncEngine } from '../sync';
 
 export interface MobileUserProfile {
@@ -34,8 +38,12 @@ export interface MobileRuntimeContextValue {
   readonly authStore: OutpostAuthStore | null;
   readonly signOutController: AuthSignOutController | null;
   readonly storage: MobileStorage | null;
+  readonly automaticFileCache?: AutomaticFileCache | null;
+  readonly notesHydrator?: OfflineNotesHydrator | null;
+  readonly driveTransferManager?: DriveTransferManager | null;
   readonly mailStagingStore?: DurableMailStagingStore | null;
   readonly wave2StagingStore?: DurableWave2StagingStore | null;
+  readonly notesStagingStore?: DurableNotesStagingStore | null;
   readonly syncEngine: MobileSyncEngine | null;
   readonly queueEngine: PendingChangesEngine | null;
   readonly queueRegistry: PendingChangesRegistry | null;

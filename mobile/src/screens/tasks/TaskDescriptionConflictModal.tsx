@@ -3,14 +3,11 @@ import { AlertTriangle, Check, Copy, RefreshCw, Upload, X } from 'lucide-react-n
 import React, { useCallback, useState } from 'react';
 import {
   ActivityIndicator,
-  Modal,
   Pressable,
-  ScrollView,
   StyleSheet,
   Text,
   View,
 } from 'react-native';
-import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { useResponsiveLayout } from '@/layout';
 import {
@@ -20,10 +17,9 @@ import {
   type PendingChangesEngine,
 } from '@/queue';
 import type { DurableWave2StagingStore } from '@/storage';
-import { MODAL_SUPPORTED_ORIENTATIONS, shadowTokenToStyle } from '@/surfaces';
+import { SwipeDismissSheet, SwipeDismissSheetScrollView } from '@/surfaces';
 import {
   chromeMetrics as designChromeMetrics,
-  overlayScrim,
   useTheme,
 } from '@/theme';
 
@@ -79,9 +75,8 @@ export function TaskDescriptionConflictModal({
   testID = 'task-desc-conflict-modal',
 }: TaskDescriptionConflictModalProps) {
   const layout = useResponsiveLayout();
-  const insets = useSafeAreaInsets();
   const { theme, surface } = useTheme();
-  const { colors, colorMode, radii, shadows, spacing, typography } = theme;
+  const { colors, radii, typography } = theme;
   const effectiveSurface = layout.isPhone ? 'phone' : surface;
 
   const [busyAction, setBusyAction] = useState<'reload' | 'overwrite' | 'copy' | null>(null);
@@ -214,18 +209,6 @@ export function TaskDescriptionConflictModal({
     taskId,
   ]);
 
-  const sheetShadow =
-    effectiveSurface === 'inset' || effectiveSurface === 'hybrid'
-      ? shadowTokenToStyle(shadows.shadowOverlay)
-      : undefined;
-
-  const containerRadius =
-    effectiveSurface === 'flat'
-      ? radii.xs
-      : effectiveSurface === 'phone'
-        ? radii.sheet
-        : radii.sheet;
-
   const panelRadius =
     effectiveSurface === 'flat'
       ? radii.xs
@@ -234,88 +217,58 @@ export function TaskDescriptionConflictModal({
         : radii.md;
 
   const buttonRadius = effectiveSurface === 'flat' ? radii.xs : radii.md;
-  const sideBySide = !layout.isPhone && layout.windowWidth >= 768;
+  const sideBySide = !layout.isPhone && layout.fullWindowWidth >= 768;
 
   return (
-    <Modal
+    <SwipeDismissSheet
       visible={visible}
-      transparent
-      animationType="fade"
-      supportedOrientations={MODAL_SUPPORTED_ORIENTATIONS}
-      onRequestClose={onClose}
+      onDismiss={onClose}
+      swipeEnabled={busyAction === null}
+      dismissOnBackdropPress={busyAction === null}
+      tabletMaxWidth={720}
+      backdropAccessibilityLabel="Close description conflict"
+      testID={testID}
+      sheetTestID={`${testID}-surface`}
     >
-      <Pressable
-        testID={`${testID}-backdrop`}
-        onPress={onClose}
+      {/* Header */}
+      <View
         style={[
-          styles.backdrop,
-          layout.isPhone ? styles.backdropPhone : styles.backdropTablet,
-          { backgroundColor: overlayScrim[colorMode] },
+          styles.header,
+          { borderBottomColor: colors.borderHairline },
         ]}
       >
+        <AlertTriangle size={18} color={colors.statusWarn} strokeWidth={2} />
+        <View style={styles.headerCopy}>
+          <Text
+            accessibilityRole="header"
+            style={[typography.bodySemibold, { color: colors.textPrimary }]}
+          >
+            Description conflict
+          </Text>
+          <Text
+            numberOfLines={1}
+            style={[typography.caption, { color: colors.textSecondary }]}
+          >
+            {taskRef ? `${taskRef} · ${taskTitle}` : taskTitle}
+          </Text>
+        </View>
         <Pressable
-          testID={testID}
-          onPress={(e) => e.stopPropagation()}
-          style={[
-            styles.card,
-            layout.isPhone ? styles.cardPhone : styles.cardTablet,
-            {
-              backgroundColor:
-                effectiveSurface === 'inset' ? colors.bgElevated : colors.bgCanvas,
-              borderColor:
-                effectiveSurface === 'flat'
-                  ? colors.borderStrong
-                  : colors.borderHairline,
-              borderTopLeftRadius: containerRadius,
-              borderTopRightRadius: containerRadius,
-              borderBottomLeftRadius: layout.isPhone ? 0 : containerRadius,
-              borderBottomRightRadius: layout.isPhone ? 0 : containerRadius,
-              paddingBottom: layout.isPhone
-                ? Math.max(spacing.md, insets.bottom)
-                : spacing.md,
-            },
-            sheetShadow,
-          ]}
+          testID="task-desc-conflict-close"
+          onPress={onClose}
+          hitSlop={10}
+          accessibilityRole="button"
+          accessibilityLabel="Close description conflict"
+          style={styles.closeBtn}
         >
-          {/* Header */}
-          <View
-            style={[
-              styles.header,
-              { borderBottomColor: colors.borderHairline },
-            ]}
-          >
-            <AlertTriangle size={18} color={colors.statusWarn} strokeWidth={2} />
-            <View style={styles.headerCopy}>
-              <Text
-                accessibilityRole="header"
-                style={[typography.bodySemibold, { color: colors.textPrimary }]}
-              >
-                Description conflict
-              </Text>
-              <Text
-                numberOfLines={1}
-                style={[typography.caption, { color: colors.textSecondary }]}
-              >
-                {taskRef ? `${taskRef} · ${taskTitle}` : taskTitle}
-              </Text>
-            </View>
-            <Pressable
-              testID="task-desc-conflict-close"
-              onPress={onClose}
-              hitSlop={10}
-              accessibilityRole="button"
-              accessibilityLabel="Close description conflict"
-              style={styles.closeBtn}
-            >
-              <X size={18} color={colors.textMuted} strokeWidth={2} />
-            </Pressable>
-          </View>
+          <X size={18} color={colors.textMuted} strokeWidth={2} />
+        </Pressable>
+      </View>
 
-          <ScrollView
-            style={styles.scroll}
-            contentContainerStyle={styles.scrollContent}
-            showsVerticalScrollIndicator={false}
-          >
+      <SwipeDismissSheetScrollView
+        style={styles.scroll}
+        contentContainerStyle={styles.scrollContent}
+        showsVerticalScrollIndicator={false}
+      >
             <Text style={[typography.secondary, { color: colors.textSecondary }]}>
               This task’s description was updated on another device while you were
               editing. Compare both versions before choosing how to resolve it.
@@ -413,7 +366,7 @@ export function TaskDescriptionConflictModal({
                 {errorMsg}
               </Text>
             ) : null}
-          </ScrollView>
+          </SwipeDismissSheetScrollView>
 
           {/* Actions */}
           <View
@@ -506,36 +459,11 @@ export function TaskDescriptionConflictModal({
               </Pressable>
             </View>
           </View>
-        </Pressable>
-      </Pressable>
-    </Modal>
+    </SwipeDismissSheet>
   );
 }
 
 const styles = StyleSheet.create({
-  backdrop: {
-    flex: 1,
-  },
-  backdropPhone: {
-    justifyContent: 'flex-end',
-  },
-  backdropTablet: {
-    justifyContent: 'center',
-    alignItems: 'center',
-    padding: 24,
-  },
-  card: {
-    borderWidth: 1,
-    overflow: 'hidden',
-    maxHeight: '88%',
-  },
-  cardPhone: {
-    width: '100%',
-  },
-  cardTablet: {
-    width: '100%',
-    maxWidth: 720,
-  },
   header: {
     flexDirection: 'row',
     alignItems: 'center',

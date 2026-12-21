@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"math"
 	netmail "net/mail"
@@ -38,6 +39,7 @@ type SearchHit struct {
 	Emails        []string
 	Trashed       bool
 	DeletedAt     string
+	PhotoURL      string
 }
 
 // SearchResults is a paginated Contact FTS5 search response.
@@ -155,9 +157,54 @@ func (s *Service) Search(ctx context.Context, workspaceID string, params SearchP
 		for _, row := range page.Items {
 			result.Items = append(result.Items, row.hit)
 		}
-		return nil
+		if inTrash {
+			// The photo endpoint serves live Contacts only.
+			return nil
+		}
+		return fillSearchHitPhotos(ctx, tx, workspaceID, result.Items)
 	})
 	return result, err
+}
+
+// fillSearchHitPhotos sets PhotoURL on hits whose card carries a supported
+// embedded photo, with one query for the whole page.
+func fillSearchHitPhotos(ctx context.Context, tx *sql.Tx, workspaceID string, hits []SearchHit) error {
+	if len(hits) == 0 {
+		return nil
+	}
+	ids := make([]string, len(hits))
+	for i, hit := range hits {
+		ids[i] = hit.ID
+	}
+	raw, err := json.Marshal(ids)
+	if err != nil {
+		return err
+	}
+	rows, err := tx.QueryContext(ctx, `
+SELECT id, CASE WHEN card NOT GLOB '*[Pp][Hh][Oo][Tt][Oo]*' THEN 0
+     WHEN outpost_contact_has_embedded_photo(card) THEN version ELSE 0 END
+FROM contacts
+WHERE workspace_id = ? AND id IN (SELECT value FROM json_each(?))`, workspaceID, string(raw))
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	photos := make(map[string]string, len(hits))
+	for rows.Next() {
+		var contactID string
+		var version int64
+		if err := rows.Scan(&contactID, &version); err != nil {
+			return err
+		}
+		photos[contactID] = PhotoURL(contactID, version)
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for i := range hits {
+		hits[i].PhotoURL = photos[hits[i].ID]
+	}
+	return nil
 }
 
 func buildSearchFromWhere(match, workspaceID, bookID string, hasEmail bool, groupID string, inTrash bool) (string, []any) {

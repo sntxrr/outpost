@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState, useSyncExternalStore } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import {
   Image,
   StyleSheet,
@@ -10,7 +10,8 @@ import {
 } from 'react-native';
 import { parse as parseSvgXml, SvgXml } from 'react-native-svg';
 
-import { resolveScopedCacheTargetFile } from '../storage/scoped-cache-file';
+import type { AutomaticFileCache } from '../storage/automatic-file-cache';
+import { writeScopedCacheFile } from '../storage/scoped-cache-file';
 import { MOBILE_PROTOCOL_HEADER, normalizeInstanceUrl } from './http';
 import { useOptionalMobileRuntime } from './mobile-runtime-context';
 import { useOptionalCoreRuntime } from './root-providers';
@@ -125,6 +126,79 @@ function decodeUtf8Bytes(bytes: Uint8Array): string {
   return decodeLatin1Bytes(bytes);
 }
 
+function encodeUtf8Bytes(text: string): Uint8Array {
+  if (typeof TextEncoder !== 'undefined') {
+    return new TextEncoder().encode(text);
+  }
+  const bytes: number[] = [];
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code < 0x80) {
+      bytes.push(code);
+    } else if (code < 0x800) {
+      bytes.push(0xc0 | (code >> 6), 0x80 | (code & 0x3f));
+    } else if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) {
+      const next = text.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        const cp = 0x10000 + ((code - 0xd800) << 10) + (next - 0xdc00);
+        bytes.push(
+          0xf0 | (cp >> 18),
+          0x80 | ((cp >> 12) & 0x3f),
+          0x80 | ((cp >> 6) & 0x3f),
+          0x80 | (cp & 0x3f),
+        );
+        i += 1;
+        continue;
+      }
+      bytes.push(0xef, 0xbf, 0xbd);
+    } else {
+      bytes.push(0xe0 | (code >> 12), 0x80 | ((code >> 6) & 0x3f), 0x80 | (code & 0x3f));
+    }
+  }
+  return new Uint8Array(bytes);
+}
+
+const SVG_NON_VISUAL_TAGS = new Set([
+  'defs',
+  'title',
+  'desc',
+  'metadata',
+  'style',
+  'lineargradient',
+  'radialgradient',
+  'clippath',
+  'mask',
+  'pattern',
+  'symbol',
+  'filter',
+  'marker',
+]);
+
+function hasDrawableSvgContent(node: {
+  readonly tag?: unknown;
+  readonly children?: readonly unknown[];
+}): boolean {
+  const children = Array.isArray(node.children) ? node.children : [];
+  for (const child of children) {
+    if (!child || typeof child !== 'object') {
+      continue;
+    }
+    const el = child as { readonly tag?: unknown; readonly children?: readonly unknown[] };
+    const tag = typeof el.tag === 'string' ? el.tag.toLowerCase() : '';
+    if (!tag || SVG_NON_VISUAL_TAGS.has(tag)) {
+      continue;
+    }
+    if (tag === 'g' || tag === 'a' || tag === 'switch' || tag === 'svg') {
+      if (hasDrawableSvgContent(el)) {
+        return true;
+      }
+      continue;
+    }
+    return true;
+  }
+  return false;
+}
+
 function isLatin1Declared(bytes: Uint8Array, rawContentType?: string | null): boolean {
   if (rawContentType && /charset\s*=\s*["']?(?:iso-?8859-1|latin-?1|windows-1252)\b/i.test(rawContentType)) {
     return true;
@@ -216,8 +290,12 @@ export function sanitizeSvgXml(rawXml: string): string | null {
   });
 
   try {
-    const ast = parseSvgXml(xml);
-    if (!ast || ast.tag.toLowerCase() !== 'svg') {
+    let hasDrawable = false;
+    const ast = parseSvgXml(xml, (root) => {
+      hasDrawable = hasDrawableSvgContent(root);
+      return root;
+    });
+    if (!ast || ast.tag.toLowerCase() !== 'svg' || !hasDrawable) {
       return null;
     }
     return xml;
@@ -355,6 +433,33 @@ export function evictAuthorizedImageCache(
   return removed;
 }
 
+/**
+ * Subscribes to cache-eviction version ticks for a specific image URL so parent
+ * avatars can clear latched failure state when a Contact photo is updated.
+ */
+export function useAuthorizedImageEvictionEpoch(
+  uri: string | null | undefined,
+  instanceUrl?: string | null,
+): number {
+  const coreRuntime = useOptionalCoreRuntime();
+  const effectiveInstanceUrl =
+    instanceUrl !== undefined
+      ? instanceUrl
+      : coreRuntime?.authSession.state.status === 'signed_in'
+        ? coreRuntime.authSession.state.instanceUrl
+        : null;
+  const target = useMemo(
+    () => resolveAuthorizedImageTarget(uri, effectiveInstanceUrl),
+    [effectiveInstanceUrl, uri],
+  );
+  const targetUrl = target?.url ?? null;
+  return useSyncExternalStore(
+    subscribeCacheEpoch,
+    () => getEvictionVersionForUrl(targetUrl),
+    () => 0,
+  );
+}
+
 /** Clears the in-memory authenticated image URI cache (called on sign-out / terminal wipe). */
 export function clearAuthorizedImageCache(): void {
   const hadEntries =
@@ -425,6 +530,7 @@ export interface UseAuthorizedImageUriOptions {
   readonly instanceUrl?: string | null;
   readonly getAccessToken?: () => Promise<string | null>;
   readonly automaticCacheDir?: string | null;
+  readonly automaticFileCache?: AutomaticFileCache | null;
   readonly fetchImpl?: typeof fetch;
 }
 
@@ -464,6 +570,10 @@ export function useAuthorizedImageUri(options: UseAuthorizedImageUriOptions): {
     options.automaticCacheDir !== undefined
       ? options.automaticCacheDir
       : mobileRuntime?.storage?.layout.automaticCacheDir ?? null;
+  const automaticFileCache =
+    options.automaticFileCache !== undefined
+      ? options.automaticFileCache
+      : mobileRuntime?.automaticFileCache ?? null;
   const fetchFn = options.fetchImpl ?? globalThis.fetch;
 
   const target = useMemo(
@@ -525,6 +635,39 @@ export function useAuthorizedImageUri(options: UseAuthorizedImageUriOptions): {
       }
 
       const promise = (async (): Promise<ResolvedAuthorizedMedia | null> => {
+        const urlHash = sha256Hex(urlToFetch).slice(0, 32);
+        const diskCacheKey = `scoped:auth-images/${urlHash}`;
+        const existingDiskEntry = automaticFileCache
+          ? await automaticFileCache.get(diskCacheKey, { touch: false }).catch(() => null)
+          : null;
+
+        const resolveCachedDiskMedia = async (): Promise<ResolvedAuthorizedMedia | null> => {
+          if (!existingDiskEntry || !automaticFileCache) {
+            return null;
+          }
+          const touched =
+            (await automaticFileCache.get(diskCacheKey, { touch: true }).catch(() => null)) ??
+            existingDiskEntry;
+          if (touched.mimeType && isSvgContentType(touched.mimeType)) {
+            const cachedBytes = await automaticFileCache
+              .readBytes(diskCacheKey, { touch: false })
+              .catch(() => null);
+            if (!cachedBytes || cachedBytes.byteLength === 0 || cachedBytes.byteLength > MAX_SVG_BYTES) {
+              return null;
+            }
+            const sanitized = sanitizeSvgXml(decodeSvgBytes(cachedBytes, touched.mimeType));
+            if (!sanitized) {
+              return null;
+            }
+            const media: ResolvedAuthorizedMedia = { kind: 'svg', xml: sanitized };
+            setBoundedCache(urlToFetch, media);
+            return media;
+          }
+          const media: ResolvedAuthorizedMedia = { kind: 'raster', uri: touched.absolutePath };
+          setBoundedCache(urlToFetch, media);
+          return media;
+        };
+
         try {
           const token = await getAccessToken();
           const headers: Record<string, string> = {
@@ -533,11 +676,23 @@ export function useAuthorizedImageUri(options: UseAuthorizedImageUriOptions): {
           if (token) {
             headers.Authorization = `Bearer ${token}`;
           }
+          if (existingDiskEntry?.contentEtag) {
+            headers['If-None-Match'] = existingDiskEntry.contentEtag;
+          }
           const res = await fetchFn(urlToFetch, {
             method: 'GET',
             headers,
           });
+          if (res.status === 304 && existingDiskEntry) {
+            return resolveCachedDiskMedia();
+          }
           if (!res.ok) {
+            if (res.status === 404 && existingDiskEntry && automaticFileCache) {
+              await automaticFileCache.remove(diskCacheKey).catch(() => undefined);
+            }
+            if (res.status >= 500 && existingDiskEntry) {
+              return resolveCachedDiskMedia();
+            }
             return null;
           }
           const rawContentType = res.headers.get('content-type');
@@ -558,6 +713,19 @@ export function useAuthorizedImageUri(options: UseAuthorizedImageUriOptions): {
             if (!sanitized) {
               return null;
             }
+            if (automaticFileCache) {
+              const sanitizedBytes = encodeUtf8Bytes(sanitized);
+              await writeScopedCacheFile({
+                automaticCache: automaticFileCache,
+                automaticCacheDir,
+                subDir: 'auth-images',
+                filename: `${urlHash}.svg`,
+                cacheKey: diskCacheKey,
+                bytes: sanitizedBytes,
+                contentEtag: res.headers.get('etag'),
+                mimeType: 'image/svg+xml',
+              }).catch(() => undefined);
+            }
             const media: ResolvedAuthorizedMedia = { kind: 'svg', xml: sanitized };
             setBoundedCache(urlToFetch, media);
             return media;
@@ -567,17 +735,26 @@ export function useAuthorizedImageUri(options: UseAuthorizedImageUriOptions): {
           if (bytes.byteLength <= INLINE_DATA_URI_MAX_BYTES) {
             localUri = `data:${contentType};base64,${encodeBytesBase64(bytes)}`;
           } else {
-            const filename = `${sha256Hex(urlToFetch).slice(0, 32)}${extensionForMime(contentType)}`;
-            const file = resolveScopedCacheTargetFile(automaticCacheDir, 'auth-images', filename);
-            file.write(bytes);
-            localUri = file.uri;
+            const filename = `${urlHash}${extensionForMime(contentType)}`;
+            const written = await writeScopedCacheFile({
+              automaticCache: automaticFileCache,
+              automaticCacheDir,
+              subDir: 'auth-images',
+              filename,
+              cacheKey: diskCacheKey,
+              bytes,
+              contentEtag: res.headers.get('etag'),
+              mimeType: contentType,
+            });
+            localUri = written.uri;
           }
 
           const media: ResolvedAuthorizedMedia = { kind: 'raster', uri: localUri };
           setBoundedCache(urlToFetch, media);
           return media;
         } catch {
-          return null;
+          // Offline / transient network error: serve verified LRU disk copy when present.
+          return resolveCachedDiskMedia();
         }
       })();
 
@@ -603,7 +780,7 @@ export function useAuthorizedImageUri(options: UseAuthorizedImageUriOptions): {
     return () => {
       cancelled = true;
     };
-  }, [automaticCacheDir, epoch, fetchFn, getAccessToken, needsAsyncAuthFetch, target]);
+  }, [automaticCacheDir, automaticFileCache, epoch, fetchFn, getAccessToken, needsAsyncAuthFetch, target]);
 
   if (!target) {
     return { resolvedUri: null, svgXml: null, failed: false };
@@ -635,11 +812,59 @@ export function useAuthorizedImageUri(options: UseAuthorizedImageUriOptions): {
   return { resolvedUri: null, svgXml: null, failed: false };
 }
 
+interface SvgXmlErrorBoundaryProps {
+  readonly xml: string;
+  readonly fallback: React.ReactNode;
+  readonly onSvgError: (error: unknown) => void;
+  readonly children: React.ReactNode;
+}
+
+interface SvgXmlErrorBoundaryState {
+  readonly hasError: boolean;
+  readonly xml: string;
+}
+
+class SvgXmlErrorBoundary extends React.Component<
+  SvgXmlErrorBoundaryProps,
+  SvgXmlErrorBoundaryState
+> {
+  override state: SvgXmlErrorBoundaryState = {
+    hasError: false,
+    xml: this.props.xml,
+  };
+
+  static getDerivedStateFromProps(
+    props: SvgXmlErrorBoundaryProps,
+    state: SvgXmlErrorBoundaryState,
+  ): SvgXmlErrorBoundaryState | null {
+    if (props.xml !== state.xml) {
+      return { hasError: false, xml: props.xml };
+    }
+    return null;
+  }
+
+  static getDerivedStateFromError(): Pick<SvgXmlErrorBoundaryState, 'hasError'> {
+    return { hasError: true };
+  }
+
+  override componentDidCatch(error: unknown): void {
+    this.props.onSvgError(error);
+  }
+
+  override render(): React.ReactNode {
+    if (this.state.hasError) {
+      return <>{this.props.fallback}</>;
+    }
+    return this.props.children;
+  }
+}
+
 export interface AuthorizedImageProps extends Omit<ImageProps, 'source'> {
   readonly uri: string | null | undefined;
   readonly instanceUrl?: string | null;
   readonly getAccessToken?: () => Promise<string | null>;
   readonly automaticCacheDir?: string | null;
+  readonly automaticFileCache?: AutomaticFileCache | null;
   readonly fetchImpl?: typeof fetch;
   readonly style?: StyleProp<ImageStyle>;
   readonly fallback?: React.ReactNode;
@@ -650,13 +875,14 @@ export interface AuthorizedImageProps extends Omit<ImageProps, 'source'> {
  * relative `/api/v1/...` Outpost image URLs with the active Bearer token,
  * renders `image/svg+xml` responses (such as verified BIMI logos) natively via
  * `SvgXml` from `react-native-svg`, and renders `fallback` (or `null`) while
- * loading or on fetch/decode failure.
+ * loading or on fetch/decode/render failure.
  */
 export function AuthorizedImage({
   uri,
   instanceUrl,
   getAccessToken,
   automaticCacheDir,
+  automaticFileCache,
   fetchImpl,
   fallback = null,
   onError,
@@ -670,32 +896,78 @@ export function AuthorizedImage({
     instanceUrl,
     getAccessToken,
     automaticCacheDir,
+    automaticFileCache,
     fetchImpl,
   });
   const [imageErrorUri, setImageErrorUri] = useState<string | null>(null);
+  const [svgErrorXml, setSvgErrorXml] = useState<string | null>(null);
+  const reportedSvgErrorRef = useRef<string | null>(null);
+
+  const handleSvgError = useCallback(
+    (failedXml: string, error: unknown) => {
+      if (reportedSvgErrorRef.current === failedXml) {
+        return;
+      }
+      reportedSvgErrorRef.current = failedXml;
+      const notify = () => {
+        setSvgErrorXml(failedXml);
+        onError?.({
+          nativeEvent: {
+            error: error instanceof Error ? error.message : String(error),
+          },
+        } as Parameters<NonNullable<ImageProps['onError']>>[0]);
+      };
+      if (typeof queueMicrotask === 'function') {
+        queueMicrotask(notify);
+      } else {
+        void Promise.resolve().then(notify);
+      }
+    },
+    [onError],
+  );
+
+  useEffect(() => {
+    if (!failed || !uri) {
+      return;
+    }
+    onError?.({
+      nativeEvent: {
+        error: 'AuthorizedImage failed to load media',
+      },
+    } as Parameters<NonNullable<ImageProps['onError']>>[0]);
+  }, [failed, onError, uri]);
 
   if (failed) {
     return <>{fallback}</>;
   }
 
   if (svgXml) {
+    if (svgErrorXml === svgXml) {
+      return <>{fallback}</>;
+    }
     const flattened = StyleSheet.flatten(style) as ViewStyle | undefined;
     const fallbackNode = fallback !== null && fallback !== undefined ? <>{fallback}</> : undefined;
     return (
-      <View style={[styles.svgContainer, flattened]}>
-        <SvgXml
-          xml={svgXml}
-          override={{
-            testID,
-            width: '100%',
-            height: '100%',
-            accessible: Boolean(accessibilityLabel),
-            accessibilityLabel,
-          }}
-          fallback={fallbackNode}
-          onError={() => undefined}
-        />
-      </View>
+      <SvgXmlErrorBoundary
+        xml={svgXml}
+        fallback={fallback}
+        onSvgError={(error) => handleSvgError(svgXml, error)}
+      >
+        <View style={[styles.svgContainer, flattened]}>
+          <SvgXml
+            xml={svgXml}
+            override={{
+              testID,
+              width: '100%',
+              height: '100%',
+              accessible: Boolean(accessibilityLabel),
+              accessibilityLabel,
+            }}
+            fallback={fallbackNode}
+            onError={(error) => handleSvgError(svgXml, error)}
+          />
+        </View>
+      </SvgXmlErrorBoundary>
     );
   }
 

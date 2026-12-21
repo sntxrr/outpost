@@ -2,9 +2,13 @@ export {
   ALL_SHELL_ROUTES,
   OUTPOST_APPS,
   SETTINGS_ROUTE,
+  buildDriveFolderHref,
   getShellRouteDefinition,
+  parseDriveFolderParams,
   resolveShellRouteFromPathname,
   type AppId,
+  type DriveFolderHref,
+  type DriveFolderRouteParams,
   type ShellRouteDefinition,
   type ShellRouteId,
 } from './apps';
@@ -76,22 +80,23 @@ export {
   DEFAULT_OUTPOST_LINK_SCHEME,
   OFFLINE_UNAVAILABLE_OVERLAY_MESSAGE,
   OUTPOST_LINK_SCHEMES,
-  WAVE1_BUILT_APPS,
   buildOutpostOpenUrl,
   clearPendingOpenInAppTargets,
   closeAllOverlayDetails,
+  createNoteWikilinkTarget,
   emitOverlayOpenInApp,
   getOverlayDetailRenderer,
   getOverlayDetailStack,
   isBuiltLinkApp,
   isBuiltLinkTargetKind,
-  isWave1BuiltApp,
   openInAppLink,
   parseOutpostLink,
   popOverlayDetail,
   registerOverlayDetailRenderer,
   resetLinkRouter,
   resolveCalendarEventOverlayTarget,
+  resolveDriveOverlayTarget,
+  resolveNoteOverlayTarget,
   resolveTaskOverlayTarget,
   subscribeOverlayOpenInApp,
   updateOverlayDetailStatus,
@@ -100,6 +105,8 @@ export {
   useOverlayRendererRegistryVersion,
   type BuiltLinkTargetKind,
   type CalendarEventOverlayResolution,
+  type DriveOverlayResolution,
+  type NoteOverlayResolution,
   type OpenInAppLinkOptions,
   type OpenInAppLinkResult,
   type OverlayCalendarEventDocument,
@@ -107,15 +114,18 @@ export {
   type OverlayDetailEntry,
   type OverlayDetailRenderProps,
   type OverlayDetailRenderer,
+  type OverlayDriveItem,
   type OverlayItemLinkResolution,
   type OverlayTargetResolution,
   type OverlayTargetStatus,
   type OverlayTaskResource,
+  type OverlayTrashApp,
   type ParsedOutpostLink,
   type ResolveCalendarEventOverlayParams,
+  type ResolveDriveOverlayParams,
+  type ResolveNoteOverlayParams,
   type ResolveTaskOverlayParams,
   type TaskOverlayResolution,
-  type UnbuiltLinkTargetKind,
   type WorkspaceLinkTarget,
   type WorkspaceLinkTargetKind,
 } from './link-router';
@@ -137,20 +147,17 @@ export { OutpostMark, type OutpostMarkProps } from './OutpostMark';
 export {
   DeletedAppLinkChip,
   OverlayDetailHost,
-  UnbuiltAppLinkChip,
   registerLazyWave2OverlayRenderers,
+  registerLazyWave3OverlayRenderers,
   type CalendarEventDetailOverlayComponentProps,
   type DeletedAppLinkChipProps,
+  type DriveOverlayComponentProps,
   type LazyWave2OverlayRenderersOptions,
+  type LazyWave3OverlayRenderersOptions,
+  type NoteOverlayComponentProps,
   type OverlayDetailHostProps,
   type TaskDetailOverlayComponentProps,
-  type UnbuiltAppLinkChipProps,
 } from './OverlayDetailHost';
-export {
-  PlaceholderAppScreen,
-  type PlaceholderAppScreenProps,
-  type PlaceholderPreviewItem,
-} from './PlaceholderAppScreen';
 export {
   consumeSettingsSectionRequest,
   requestSettingsSection,
@@ -178,6 +185,13 @@ export {
   type ShellHeaderSlotProviderProps,
 } from './ShellHeaderSlot';
 export { ShellUserMenu, type ShellUserMenuProps } from './ShellUserMenu';
+export {
+  requestAppCreate,
+  resetAppCreateRequests,
+  subscribeAppCreateRequests,
+  useAppCreateRequest,
+  type AppCreateTarget,
+} from './universal-create';
 export { SidewaysIconStrip, type SidewaysIconStripProps } from './SidewaysIconStrip';
 export { getUserInitials, UserAvatar, type UserAvatarProps } from './UserAvatar';
 // Export AppShell and WorkbenchDrawer after leaf modules (e.g. bottom-bar-metrics) so
@@ -234,3 +248,12 @@ export {
   type WorkbenchTaskFilterState,
   type WorkbenchTaskScope,
 } from './WorkbenchDrawer';
+// Pulls in Tasks queries, so like AppShell it is exported after the leaf modules.
+export {
+  UniversalCreateSheet,
+  buildUniversalCreateActions,
+  runUniversalCreateAction,
+  type UniversalCreateActionId,
+  type UniversalCreateRoutes,
+  type UniversalCreateSheetProps,
+} from './UniversalCreateSheet';

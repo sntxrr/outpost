@@ -327,6 +327,7 @@ export const TasksArchiveView = memo(function TasksArchiveView({
       refreshControl={refreshControl as React.ReactElement<RefreshControlProps> | undefined}
       onEndReached={hasMore && !isLoadingMore && onLoadMore ? onLoadMore : undefined}
       onEndReachedThreshold={0.4}
+      removeClippedSubviews={false}
       contentContainerStyle={{ paddingBottom: spacing.xxl }}
       ListFooterComponent={
         hasMore ? (
@@ -678,6 +679,7 @@ export const TasksTrashView = memo(function TasksTrashView({
         refreshControl={refreshControl as React.ReactElement<RefreshControlProps> | undefined}
         onEndReached={hasMore && !isLoadingMore && onLoadMore ? onLoadMore : undefined}
         onEndReachedThreshold={0.4}
+        removeClippedSubviews={false}
         contentContainerStyle={{ paddingBottom: spacing.xxl }}
         ListHeaderComponent={
           <View
@@ -767,9 +769,9 @@ export const TasksTrashView = memo(function TasksTrashView({
             { backgroundColor: overlayScrim[colorMode] },
           ]}
         >
-          <Pressable
+          <View
             testID="tasks-trash-confirm-dialog"
-            onPress={(e) => e.stopPropagation()}
+            onStartShouldSetResponder={() => true}
             style={[
               styles.confirmCard,
               {
@@ -828,7 +830,7 @@ export const TasksTrashView = memo(function TasksTrashView({
                 </Text>
               </Pressable>
             </View>
-          </Pressable>
+          </View>
         </Pressable>
       </Modal>
     </View>

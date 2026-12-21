@@ -19,7 +19,16 @@ export type LayoutPresentation =
 export type NavigationMode = 'bottom-tabs' | 'sideways-strip' | 'rail';
 
 export interface ResponsiveLayout {
+  /**
+   * Width the active App lays itself out in. Equals the window width, except beside a
+   * docked tablet `Workbench`, where it is the space left over.
+   */
   readonly windowWidth: number;
+  /**
+   * The whole app window, including a docked `Workbench`. Use it for things drawn over
+   * the entire window (modals, centered sheets), never for in-page layout.
+   */
+  readonly fullWindowWidth: number;
   readonly windowHeight: number;
   readonly shortSide: number;
   readonly isPhone: boolean;
@@ -57,6 +66,7 @@ export function computeLayout(input: LayoutInput): ResponsiveLayout {
 
     return {
       windowWidth,
+      fullWindowWidth: windowWidth,
       windowHeight,
       shortSide,
       isPhone: true,
@@ -86,6 +96,7 @@ export function computeLayout(input: LayoutInput): ResponsiveLayout {
 
   return {
     windowWidth,
+    fullWindowWidth: windowWidth,
     windowHeight,
     shortSide,
     isPhone: false,
@@ -98,6 +109,39 @@ export function computeLayout(input: LayoutInput): ResponsiveLayout {
     canShowTasksBoard,
     isNarrowPhone,
     isCompactLandscape: false,
+  };
+}
+
+/**
+ * Layout for an App sharing the window with a docked tablet `Workbench`: pane count,
+ * presentation and the Tasks `Board` follow the space left beside the dock (as they
+ * would in a narrower window), while chrome decisions (phone vs tablet, Navigation Rail,
+ * `Workbench` availability) keep following the real window.
+ */
+export function applyWorkspaceWidth(
+  layout: ResponsiveLayout,
+  workspaceWidth: number | null,
+): ResponsiveLayout {
+  if (
+    workspaceWidth === null ||
+    !Number.isFinite(workspaceWidth) ||
+    workspaceWidth >= layout.windowWidth ||
+    layout.isPhone
+  ) {
+    return layout;
+  }
+  const narrowed = computeLayout({
+    windowWidth: workspaceWidth,
+    windowHeight: layout.windowHeight,
+    shortSide: layout.shortSide,
+  });
+  return {
+    ...layout,
+    windowWidth: workspaceWidth,
+    fullWindowWidth: layout.fullWindowWidth,
+    paneCount: narrowed.paneCount,
+    presentation: layout.navigationMode === 'rail' && narrowed.paneCount === 1 ? 'rail-one-pane' : narrowed.presentation,
+    canShowTasksBoard: narrowed.canShowTasksBoard,
   };
 }
 

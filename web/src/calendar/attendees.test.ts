@@ -1,9 +1,10 @@
 import { expect, it } from 'vitest';
 import { addAttendees, attendeeOptions, filterMatchingAttendeeHits, splitAddresses } from './attendees';
 
-const hit = (id: string, name: string, emails: string[], organization = '') => ({
+const hit = (id: string, name: string, emails: string[], organization = '', photo_url?: string) => ({
   id, address_book_id: 'book', address_book: 'Personal', organization, emails,
   name_highlight: { text: name, spans: [] },
+  ...(photo_url ? { photo_url } : {}),
 });
 
 it('splits pasted address lists on commas, semicolons and line breaks', () => {
@@ -52,5 +53,30 @@ it('filters carried-over Contact hits against the current text without stale non
   // Email-specific typing narrows a multi-email Contact to only matching addresses.
   expect(filterMatchingAttendeeHits('dan.home', hits)).toEqual([
     hit('c1', 'Daniel Contact', ['dan.home@other.example']),
+  ]);
+});
+
+it('carries contactID and photoURL onto Contact attendee options when photo_url is present', () => {
+  const options = attendeeOptions('ada', [], [
+    hit('c1', 'Ada Lovelace', ['ada@work.test'], '', '/api/v1/contacts/c1/photo?v=1'),
+    hit('c2', 'Alan Turing', ['alan@work.test']),
+  ]);
+  expect(options).toEqual([
+    {
+      key: 'c1:ada@work.test',
+      email: 'ada@work.test',
+      name: 'Ada Lovelace',
+      addressBook: 'Personal',
+      contactID: 'c1',
+      photoURL: '/api/v1/contacts/c1/photo?v=1',
+    },
+    {
+      key: 'c2:alan@work.test',
+      email: 'alan@work.test',
+      name: 'Alan Turing',
+      addressBook: 'Personal',
+      contactID: 'c2',
+      photoURL: undefined,
+    },
   ]);
 });

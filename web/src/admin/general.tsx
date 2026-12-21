@@ -8,7 +8,7 @@ import { useQueryClient, useSuspenseQuery } from '@tanstack/react-query';
 import { useId, useState } from 'react';
 import { apiClient } from '../api/client';
 import { instanceQuery } from '../api/queries';
-import { requireData } from '../api/result';
+import { APIError, requireData } from '../api/result';
 import type { components } from '../api/schema';
 import { ActionError, Field, useAction } from '../account/controls';
 import { useStepUp } from '../account/step-up';
@@ -56,6 +56,24 @@ const loginModes: Record<string, string> = {
   oidc_only: 'Single sign-on only',
 };
 
+const optionalExternalCallLabels: readonly [string, string][] = [
+  ['external_lookups.enabled', 'Optional external lookups'],
+  ['mail.dkim_dns_verification', 'DKIM sender checks'],
+  ['web_push.enabled', 'Web Push notifications'],
+];
+
+export function formatOptionalExternalCallsError(err: unknown): string {
+  if (err instanceof APIError && err.status === 409 && err.code === 'managed_by_config') {
+    const detail = `${err.problem?.detail ?? ''} ${err.message}`.trim();
+    const matchedLabel = optionalExternalCallLabels.find(([key]) => detail.includes(key))?.[1];
+    if (matchedLabel) {
+      return `${matchedLabel} is locked on (managed by config). Update your server config file or environment variables to turn it off.`;
+    }
+    return 'One or more optional external call settings are locked on (managed by config). Update your server config file or environment variables to turn them off.';
+  }
+  return err instanceof Error ? err.message : 'Could not disable optional external calls.';
+}
+
 export function General({ userID }: { userID: string }) {
   const { settings, httpsProxyDiagnostic, save } = useGeneralSettings(userID);
   const [dialog, setDialog] = useState<'name' | 'lifetime'>();
@@ -65,9 +83,18 @@ export function General({ userID }: { userID: string }) {
   const imageProxy = settings.get('mail.remote_image_proxy');
   const dkimDNS = settings.get('mail.dkim_dns_verification');
   const webPush = settings.get('web_push.enabled');
+  const externalLookups = settings.get('external_lookups.enabled');
   const publicURL = settings.get('server.public_url');
   const docs = settings.get('api.docs_enabled');
   const loginMode = settings.get('auth.login_mode');
+  const anyOptionalExternalCallOn =
+    Boolean(externalLookups?.value) || Boolean(dkimDNS?.value) || Boolean(webPush?.value);
+  const lockedOnOptionalCalls = optionalExternalCallLabels
+    .filter(([key]) => {
+      const s = settings.get(key);
+      return Boolean(s?.value) && Boolean(s?.managed_by_config || s?.locked);
+    })
+    .map(([, label]) => label);
 
   return (
     <div className="admin-settings-page" data-testid="admin-general">
@@ -121,6 +148,30 @@ export function General({ userID }: { userID: string }) {
             value={webPush.value ? 'On' : 'Off. Desktop notifications work only while an Outpost tab is open.'}
             hint="Sends wake-up pings through each browser’s push service so notifications arrive with no tab open. Message and event text stays on this server."
             action={editable(webPush) && <WebPushSwitch on={Boolean(webPush.value)} save={save} />} />
+        </SettingRows>
+      )}
+
+      {externalLookups && (
+        <SettingRows title="Privacy" testID="admin-general-privacy">
+          <SettingRow label="Optional external lookups" testID="external-lookups-enabled-row" {...badges(externalLookups)}
+            value={externalLookups.value ? 'On' : 'Off. Clients cannot open optional external lookups such as Maps.'}
+            hint="Allows Maps and other optional external handoffs across clients. Users can also opt out."
+            action={editable(externalLookups) && <ExternalLookupsSwitch on={Boolean(externalLookups.value)} save={save} />} />
+          <SettingRow label="Optional external calls" testID="disable-optional-external-calls-row"
+            value={lockedOnOptionalCalls.length > 0
+              ? `Locked on by server config: ${lockedOnOptionalCalls.join(', ')}.`
+              : anyOptionalExternalCallOn
+                ? 'Turns off optional external lookups, DKIM DNS checks, and Web Push together.'
+                : 'All optional external calls are off.'}
+            hint={lockedOnOptionalCalls.length > 0
+              ? 'Update your server config file or environment variables to disable locked settings, or toggle unlocked settings individually.'
+              : 'Mail Accounts, Sync Connections, and the mail picture proxy keep working.'}
+            action={
+              <DisableOptionalExternalCallsButton
+                disabled={!anyOptionalExternalCallOn || lockedOnOptionalCalls.length > 0}
+                save={save}
+              />
+            } />
         </SettingRows>
       )}
 
@@ -301,6 +352,60 @@ function WebPushSwitch({ on, save }: { on: boolean; save: (patch: Patch) => Prom
       </label>
       <span id={errorID}><ActionError error={action.error} /></span>
     </>
+  );
+}
+
+function ExternalLookupsSwitch({ on, save }: { on: boolean; save: (patch: Patch) => Promise<unknown> }) {
+  const action = useAction();
+  const errorID = useId();
+  return (
+    <>
+      <label className="admin-switch">
+        <input type="checkbox" role="switch" data-testid="external-lookups-switch" checked={on} disabled={action.pending} aria-describedby={errorID}
+          onChange={(event) => {
+            const next = event.currentTarget.checked;
+            void action.run(async () => {
+              await save({ external_lookups_enabled: next });
+              showToast({ message: next ? 'Optional external lookups are on' : 'Optional external lookups are off' });
+            });
+          }} />
+        <span className="sr-only">Optional external lookups</span>
+      </label>
+      <span id={errorID}><ActionError error={action.error} /></span>
+    </>
+  );
+}
+
+function DisableOptionalExternalCallsButton({ disabled, save }: {
+  disabled: boolean;
+  save: (patch: Patch) => Promise<unknown>;
+}) {
+  const action = useAction();
+  const errorID = useId();
+  const errorMessage = action.error ? formatOptionalExternalCallsError(action.error) : null;
+  return (
+    <div className="admin-external-calls-action">
+      <button
+        type="button"
+        className="secondary-button"
+        data-testid="disable-optional-external-calls-button"
+        disabled={disabled || action.pending}
+        aria-describedby={errorMessage ? errorID : undefined}
+        onClick={() => {
+          void action.run(async () => {
+            await save({ disable_optional_external_calls: true });
+            showToast({ message: 'Optional external calls disabled' });
+          });
+        }}
+      >
+        {action.pending ? 'Disabling…' : 'Disable optional external calls'}
+      </button>
+      {errorMessage && (
+        <p id={errorID} role="alert" className="inline-error admin-external-calls-error" data-testid="disable-optional-external-calls-error">
+          {errorMessage}
+        </p>
+      )}
+    </div>
   );
 }
 

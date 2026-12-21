@@ -25,7 +25,7 @@ import {
   X,
 } from 'lucide-react-native';
 import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Modal, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import type { CapabilitySource } from '@/auth/capabilities';
@@ -58,13 +58,19 @@ import {
   type MailCalendarQuickSeed,
 } from '@/screens/tasks/cross-app-helpers';
 import type { CacheStore } from '@/storage';
-import { shadowTokenToStyle } from '@/surfaces';
+import {
+  SwipeDismissSheet,
+  SwipeDismissSheetScrollView,
+  useSwipeDismissSheet,
+} from '@/surfaces';
 import { chromeMetrics as designChromeMetrics, useTheme } from '@/theme';
 
 import type { MailMarkReadDelay } from '../settings/mail-settings-service';
 import { MessageReaderCard } from './MessageReaderCard';
 import { PersonActionSheet } from './PersonActionSheet';
 import {
+  EMPTY_SENDER_PHOTOS,
+  normalizeSenderPhotoRecord,
   buildSenderPhotoBatchKey,
   buildSnoozePresets,
   canOverrideMailView,
@@ -74,7 +80,6 @@ import {
   lookupSenderPhotosForTargets,
   MAIL_QUERY_KEYS,
   normalizeSenderEmail,
-  normalizeSenderPhotoMap,
   resolveRowAvatar,
   type EmailListItem,
   type MailAccountResource,
@@ -86,7 +91,7 @@ import {
   type MailMessageDetail,
   type MailTriageActionKind,
   type MailViewResource,
-  type SenderPhoto,
+  type SenderPhotoRecord,
   type SenderPhotoTarget,
 } from './mail-queries';
 
@@ -147,7 +152,7 @@ export interface EmailThreadViewProps {
   readonly threadId?: string;
   readonly messageId?: string;
   readonly item?: EmailListItem;
-  readonly senderPhotos?: ReadonlyMap<string, SenderPhoto>;
+  readonly senderPhotos?: SenderPhotoRecord;
   readonly folderRole?: string;
   readonly accounts?: readonly MailAccountResource[];
   readonly folders?: readonly MailFolderResource[];
@@ -238,7 +243,7 @@ export function EmailThreadView({
   const layout = useResponsiveLayout();
   const insets = useSafeAreaInsets();
   const { theme, colorScheme, effectiveSurface } = useTheme();
-  const { colors, radii, shadows, spacing, typography } = theme;
+  const { colors, radii, spacing, typography } = theme;
   const isDark = colorScheme === 'dark';
   const queryClient = useQueryClient();
 
@@ -606,33 +611,35 @@ export function EmailThreadView({
     [threadPhotoTargets],
   );
 
-  const threadSenderPhotosQuery = useQuery<ReadonlyMap<string, SenderPhoto>>({
+  const threadSenderPhotosQuery = useQuery<SenderPhotoRecord>({
     queryKey: MAIL_QUERY_KEYS.senderPhotos(threadPhotoKey),
     enabled: Boolean(apiClient) && !isOffline && threadPhotoKey.length > 0,
     staleTime: 30_000,
     placeholderData: keepPreviousData,
     queryFn: async ({ signal }) => {
       if (!apiClient) {
-        return new Map();
+        return EMPTY_SENDER_PHOTOS;
       }
       return lookupSenderPhotosForTargets(apiClient, threadPhotoTargets, signal);
     },
   });
 
-  const mergedSenderPhotos = useMemo<ReadonlyMap<string, SenderPhoto>>(() => {
-    const safeProvided = normalizeSenderPhotoMap(providedSenderPhotos);
-    const safeFetched = normalizeSenderPhotoMap(threadSenderPhotosQuery.data);
-    if (safeProvided.size === 0) {
-      return safeFetched;
+  const mergedSenderPhotos = useMemo<SenderPhotoRecord>(() => {
+    // Older builds cached these lookups as a `Map`; read either shape safely.
+    const fetched = normalizeSenderPhotoRecord(threadSenderPhotosQuery.data);
+    const provided = normalizeSenderPhotoRecord(providedSenderPhotos);
+    const hasProvided = Object.keys(provided).length > 0;
+    const hasFetched = Object.keys(fetched).length > 0;
+    if (!hasProvided) {
+      return hasFetched ? fetched : EMPTY_SENDER_PHOTOS;
     }
-    if (safeFetched.size === 0) {
-      return safeProvided;
+    if (!hasFetched) {
+      return provided;
     }
-    const merged = new Map(safeProvided);
-    for (const [key, photo] of safeFetched) {
-      merged.set(key, photo);
-    }
-    return merged;
+    return {
+      ...provided,
+      ...fetched,
+    };
   }, [providedSenderPhotos, threadSenderPhotosQuery.data]);
 
   const activePersonAvatar = useMemo(() => {
@@ -1426,327 +1433,208 @@ export function EmailThreadView({
       />
 
       {/* More (`⋯`) overflow action sheet */}
-      <Modal
+      <SwipeDismissSheet
         visible={moreOpen}
-        transparent
-        animationType="fade"
-        onRequestClose={() => setMoreOpen(false)}
+        onDismiss={() => setMoreOpen(false)}
+        testID="email-reader-more-sheet"
+        backdropAccessibilityLabel="Close more actions"
+        tabletMaxWidth={400}
       >
-        <View testID="email-reader-more-sheet" style={styles.modalRoot}>
-          <Pressable
-            onPress={() => setMoreOpen(false)}
-            accessibilityRole="button"
-            accessibilityLabel="Close more actions"
-            style={[styles.modalBackdrop, { backgroundColor: colors.overlayScrim }]}
+        <View style={[styles.modalHeader, { paddingHorizontal: spacing.md, paddingTop: spacing.xs }]}>
+          <Text style={[typography.bodyMedium, { color: colors.textPrimary }]}>
+            More actions
+          </Text>
+          <SheetDismissCloseButton
+            onFallbackClose={() => setMoreOpen(false)}
+            iconColor={colors.textMuted}
           />
-          <View
-            style={[
-              styles.modalCard,
-              {
-                backgroundColor: colors.bgElevated,
-                borderColor: colors.borderHairline,
-                borderRadius: radii.lg,
-                padding: spacing.md,
-              },
-              shadowTokenToStyle(shadows.shadowOverlay),
-            ]}
-          >
-            <View style={styles.modalHeader}>
-              <Text style={[typography.bodyMedium, { color: colors.textPrimary }]}>
-                More actions
-              </Text>
-              <Pressable
-                onPress={() => setMoreOpen(false)}
-                accessibilityRole="button"
-                accessibilityLabel="Close"
-                style={styles.modalCloseBtn}
-              >
-                <X size={18} color={colors.textMuted} strokeWidth={1.85} />
-              </Pressable>
-            </View>
-
+        </View>
+        <SwipeDismissSheetScrollView
+          contentContainerStyle={[styles.sheetList, { paddingHorizontal: spacing.md }]}
+        >
+          <OverflowItem
+            testID="email-reader-more-reply-all"
+            icon={<ReplyAll size={16} color={colors.textPrimary} strokeWidth={1.85} />}
+            label="Reply all"
+            onPress={() => {
+              setMoreOpen(false);
+              handleCompose('reply_all');
+            }}
+          />
+          <OverflowItem
+            testID="email-reader-more-forward"
+            icon={<Forward size={16} color={colors.textPrimary} strokeWidth={1.85} />}
+            label="Forward"
+            onPress={() => {
+              setMoreOpen(false);
+              handleCompose('forward');
+            }}
+          />
+          {primaryMessageId ? (
             <OverflowItem
-              testID="email-reader-more-reply-all"
-              icon={<ReplyAll size={16} color={colors.textPrimary} strokeWidth={1.85} />}
-              label="Reply all"
+              testID="email-reader-more-add-to-tasks"
+              icon={<ListPlus size={16} color={colors.textPrimary} strokeWidth={1.85} />}
+              label="Add to Tasks"
               onPress={() => {
                 setMoreOpen(false);
-                handleCompose('reply_all');
+                setAddToTasksOpen(true);
               }}
             />
+          ) : null}
+          {primaryMessageId ? (
             <OverflowItem
-              testID="email-reader-more-forward"
-              icon={<Forward size={16} color={colors.textPrimary} strokeWidth={1.85} />}
-              label="Forward"
+              testID="email-reader-more-add-to-calendar"
+              icon={<CalendarPlus size={16} color={colors.textPrimary} strokeWidth={1.85} />}
+              label="Add to calendar"
+              onPress={() => void handleAddToCalendar()}
+            />
+          ) : null}
+          <OverflowItem
+            testID="email-reader-more-move"
+            icon={<FolderInput size={16} color={colors.textPrimary} strokeWidth={1.85} />}
+            label="Move to folder…"
+            onPress={() => {
+              setMoreOpen(false);
+              setMoveOpen(true);
+            }}
+          />
+          {overrideableViews.length > 0 && onApplyViewOverride ? (
+            <OverflowItem
+              testID="email-reader-more-views"
+              icon={<Layers size={16} color={colors.textPrimary} strokeWidth={1.85} />}
+              label="Mail Views…"
               onPress={() => {
                 setMoreOpen(false);
-                handleCompose('forward');
+                setViewsOpen(true);
               }}
             />
-            {primaryMessageId ? (
-              <OverflowItem
-                testID="email-reader-more-add-to-tasks"
-                icon={<ListPlus size={16} color={colors.textPrimary} strokeWidth={1.85} />}
-                label="Add to Tasks"
-                onPress={() => {
-                  setMoreOpen(false);
-                  setAddToTasksOpen(true);
-                }}
-              />
-            ) : null}
-            {primaryMessageId ? (
-              <OverflowItem
-                testID="email-reader-more-add-to-calendar"
-                icon={<CalendarPlus size={16} color={colors.textPrimary} strokeWidth={1.85} />}
-                label="Add to calendar"
-                onPress={() => void handleAddToCalendar()}
-              />
-            ) : null}
+          ) : null}
+          {primarySenderEmail ? (
             <OverflowItem
-              testID="email-reader-more-move"
-              icon={<FolderInput size={16} color={colors.textPrimary} strokeWidth={1.85} />}
-              label="Move to folder…"
-              onPress={() => {
-                setMoreOpen(false);
-                setMoveOpen(true);
-              }}
-            />
-            {overrideableViews.length > 0 && onApplyViewOverride ? (
-              <OverflowItem
-                testID="email-reader-more-views"
-                icon={<Layers size={16} color={colors.textPrimary} strokeWidth={1.85} />}
-                label="Mail Views…"
-                onPress={() => {
-                  setMoreOpen(false);
-                  setViewsOpen(true);
-                }}
-              />
-            ) : null}
-            {primarySenderEmail ? (
-              <OverflowItem
-                testID="email-reader-more-vip"
-                disabled={isOffline}
-                icon={
-                  <Crown
-                    size={16}
-                    color={primarySenderIsVip ? colors.statusWarn : colors.textPrimary}
-                    strokeWidth={1.85}
-                  />
-                }
-                label={primarySenderIsVip ? 'Remove from VIP' : 'Mark as VIP'}
-                onPress={() => void handleTogglePrimaryVip()}
-              />
-            ) : null}
-            <OverflowItem
-              testID="email-reader-more-pin"
-              icon={<Pin size={16} color={colors.textPrimary} strokeWidth={1.85} />}
-              label={isPinned ? 'Unpin' : 'Pin'}
-              onPress={() => {
-                setMoreOpen(false);
-                void runTriage(isPinned ? 'unpin' : 'pin');
-              }}
-            />
-            <OverflowItem
-              testID="email-reader-more-star"
-              icon={<Star size={16} color={colors.textPrimary} strokeWidth={1.85} />}
-              label={isFlagged ? 'Unstar' : 'Star'}
-              onPress={() => {
-                setMoreOpen(false);
-                void runTriage(isFlagged ? 'unstar' : 'star');
-              }}
-            />
-            <OverflowItem
-              testID="email-reader-more-read"
+              testID="email-reader-more-vip"
+              disabled={isOffline}
               icon={
-                isUnread ? (
-                  <MailOpen size={16} color={colors.textPrimary} strokeWidth={1.85} />
-                ) : (
-                  <Mail size={16} color={colors.textPrimary} strokeWidth={1.85} />
-                )
+                <Crown
+                  size={16}
+                  color={primarySenderIsVip ? colors.statusWarn : colors.textPrimary}
+                  strokeWidth={1.85}
+                />
               }
-              label={isUnread ? 'Mark read' : 'Mark unread'}
-              onPress={() => {
-                setMoreOpen(false);
-                void runTriage(isUnread ? 'mark_read' : 'mark_unread');
-              }}
+              label={primarySenderIsVip ? 'Remove from VIP' : 'Mark as VIP'}
+              onPress={() => void handleTogglePrimaryVip()}
             />
-            <OverflowItem
-              testID="email-reader-more-spam"
-              icon={<ShieldAlert size={16} color={colors.textPrimary} strokeWidth={1.85} />}
-              label={resolvedFolderRole === 'spam' ? 'Not spam' : 'Report spam'}
-              onPress={() => {
-                setMoreOpen(false);
-                void runTriage(resolvedFolderRole === 'spam' ? 'not_spam' : 'spam');
-              }}
-            />
-            <OverflowItem
-              testID="email-reader-more-print"
-              icon={<Printer size={16} color={colors.textPrimary} strokeWidth={1.85} />}
-              label="Print"
-              onPress={() => void handlePrint()}
-            />
-          </View>
-        </View>
-      </Modal>
+          ) : null}
+          <OverflowItem
+            testID="email-reader-more-pin"
+            icon={<Pin size={16} color={colors.textPrimary} strokeWidth={1.85} />}
+            label={isPinned ? 'Unpin' : 'Pin'}
+            onPress={() => {
+              setMoreOpen(false);
+              void runTriage(isPinned ? 'unpin' : 'pin');
+            }}
+          />
+          <OverflowItem
+            testID="email-reader-more-star"
+            icon={<Star size={16} color={colors.textPrimary} strokeWidth={1.85} />}
+            label={isFlagged ? 'Unstar' : 'Star'}
+            onPress={() => {
+              setMoreOpen(false);
+              void runTriage(isFlagged ? 'unstar' : 'star');
+            }}
+          />
+          <OverflowItem
+            testID="email-reader-more-read"
+            icon={
+              isUnread ? (
+                <MailOpen size={16} color={colors.textPrimary} strokeWidth={1.85} />
+              ) : (
+                <Mail size={16} color={colors.textPrimary} strokeWidth={1.85} />
+              )
+            }
+            label={isUnread ? 'Mark read' : 'Mark unread'}
+            onPress={() => {
+              setMoreOpen(false);
+              void runTriage(isUnread ? 'mark_read' : 'mark_unread');
+            }}
+          />
+          <OverflowItem
+            testID="email-reader-more-spam"
+            icon={<ShieldAlert size={16} color={colors.textPrimary} strokeWidth={1.85} />}
+            label={resolvedFolderRole === 'spam' ? 'Not spam' : 'Report spam'}
+            onPress={() => {
+              setMoreOpen(false);
+              void runTriage(resolvedFolderRole === 'spam' ? 'not_spam' : 'spam');
+            }}
+          />
+          <OverflowItem
+            testID="email-reader-more-print"
+            icon={<Printer size={16} color={colors.textPrimary} strokeWidth={1.85} />}
+            label="Print"
+            onPress={() => void handlePrint()}
+          />
+        </SwipeDismissSheetScrollView>
+      </SwipeDismissSheet>
 
-      {/* Snooze preset modal */}
-      <Modal
+      {/* Snooze preset sheet */}
+      <SwipeDismissSheet
         visible={snoozeOpen}
-        transparent
-        animationType="fade"
-        onRequestClose={() => setSnoozeOpen(false)}
+        onDismiss={() => setSnoozeOpen(false)}
+        testID="email-reader-snooze-sheet"
+        backdropAccessibilityLabel="Close snooze picker"
+        tabletMaxWidth={380}
       >
-        <View testID="email-reader-snooze-sheet" style={styles.modalRoot}>
-          <Pressable
-            onPress={() => setSnoozeOpen(false)}
-            accessibilityRole="button"
-            accessibilityLabel="Close snooze picker"
-            style={[styles.modalBackdrop, { backgroundColor: colors.overlayScrim }]}
-          />
-          <View
-            style={[
-              styles.modalCard,
-              {
-                backgroundColor: colors.bgElevated,
-                borderColor: colors.borderHairline,
-                borderRadius: radii.lg,
-                padding: spacing.md,
-              },
-              shadowTokenToStyle(shadows.shadowOverlay),
-            ]}
-          >
-            <Text style={[typography.bodyMedium, { color: colors.textPrimary }]}>
-              Snooze until
-            </Text>
-            {snoozePresets.map((preset) => (
-              <Pressable
-                key={preset.id}
-                testID={`email-reader-snooze-${preset.id}`}
-                onPress={() => {
-                  setSnoozeOpen(false);
-                  void runTriage('snooze', { wakeAt: preset.wakeAt });
-                }}
-                accessibilityRole="button"
-                style={({ pressed }) => [
-                  styles.modalRow,
-                  { borderRadius: radii.sm },
-                  pressed && { backgroundColor: colors.bgHover },
-                ]}
-              >
-                <Text style={[typography.body, { color: colors.textPrimary }]}>
-                  {preset.label}
-                </Text>
-              </Pressable>
-            ))}
-          </View>
-        </View>
-      </Modal>
-
-      {/* Move to folder modal with Suggested & Recent folders */}
-      <Modal
-        visible={moveOpen}
-        transparent
-        animationType="fade"
-        onRequestClose={() => setMoveOpen(false)}
-      >
-        <View testID="email-reader-move-sheet" style={styles.modalRoot}>
-          <Pressable
-            onPress={() => setMoveOpen(false)}
-            accessibilityRole="button"
-            accessibilityLabel="Close move picker"
-            style={[styles.modalBackdrop, { backgroundColor: colors.overlayScrim }]}
-          />
-          <View
-            style={[
-              styles.modalCard,
-              {
-                backgroundColor: colors.bgElevated,
-                borderColor: colors.borderHairline,
-                borderRadius: radii.lg,
-                padding: spacing.md,
-              },
-              shadowTokenToStyle(shadows.shadowOverlay),
-            ]}
-          >
-            <View style={styles.modalHeader}>
-              <Text style={[typography.bodyMedium, { color: colors.textPrimary }]}>
-                Move to folder
+        <View style={[styles.sheetList, { paddingHorizontal: spacing.md, paddingTop: spacing.xs }]}>
+          <Text style={[typography.bodyMedium, { color: colors.textPrimary, paddingHorizontal: 10, paddingBottom: 4 }]}>
+            Snooze until
+          </Text>
+          {snoozePresets.map((preset) => (
+            <Pressable
+              key={preset.id}
+              testID={`email-reader-snooze-${preset.id}`}
+              onPress={() => {
+                setSnoozeOpen(false);
+                void runTriage('snooze', { wakeAt: preset.wakeAt });
+              }}
+              accessibilityRole="button"
+              style={({ pressed }) => [
+                styles.modalRow,
+                { borderRadius: radii.sm },
+                pressed && { backgroundColor: colors.bgHover },
+              ]}
+            >
+              <Text style={[typography.body, { color: colors.textPrimary }]}>
+                {preset.label}
               </Text>
-              <Pressable
-                testID="email-reader-move-close"
-                onPress={() => setMoveOpen(false)}
-                accessibilityRole="button"
-                accessibilityLabel="Close"
-                style={styles.modalCloseBtn}
-              >
-                <X size={18} color={colors.textMuted} strokeWidth={1.85} />
-              </Pressable>
-            </View>
+            </Pressable>
+          ))}
+        </View>
+      </SwipeDismissSheet>
 
-            {suggestedFolderEntries.length > 0 ? (
-              <View style={styles.folderGroup}>
-                <Text style={[typography.caption, { color: colors.textMuted, fontWeight: '600' }]}>
-                  Suggested
-                </Text>
-                {suggestedFolderEntries.map(({ folder }) => (
-                  <Pressable
-                    key={`sug:${folder.id}`}
-                    testID={`email-reader-move-suggested-${folder.id}`}
-                    onPress={() => {
-                      setMoveOpen(false);
-                      void runTriage('move', { destinationFolderId: folder.id });
-                    }}
-                    accessibilityRole="button"
-                    style={({ pressed }) => [
-                      styles.modalRow,
-                      { borderRadius: radii.sm },
-                      pressed && { backgroundColor: colors.bgHover },
-                    ]}
-                  >
-                    <Text style={[typography.body, { color: colors.textPrimary }]}>
-                      {folderDisplayLabel(folder)}
-                    </Text>
-                  </Pressable>
-                ))}
-              </View>
-            ) : null}
-
-            {recentFolderEntries.length > 0 ? (
-              <View style={styles.folderGroup}>
-                <Text style={[typography.caption, { color: colors.textMuted, fontWeight: '600' }]}>
-                  Recent
-                </Text>
-                {recentFolderEntries.map((folder) => (
-                  <Pressable
-                    key={`rec:${folder.id}`}
-                    testID={`email-reader-move-recent-${folder.id}`}
-                    onPress={() => {
-                      setMoveOpen(false);
-                      void runTriage('move', { destinationFolderId: folder.id });
-                    }}
-                    accessibilityRole="button"
-                    style={({ pressed }) => [
-                      styles.modalRow,
-                      { borderRadius: radii.sm },
-                      pressed && { backgroundColor: colors.bgHover },
-                    ]}
-                  >
-                    <Text style={[typography.body, { color: colors.textPrimary }]}>
-                      {folderDisplayLabel(folder)}
-                    </Text>
-                  </Pressable>
-                ))}
-              </View>
-            ) : null}
-
+      {/* Move to folder sheet with Suggested & Recent folders */}
+      <SwipeDismissSheet
+        visible={moveOpen}
+        onDismiss={() => setMoveOpen(false)}
+        testID="email-reader-move-sheet"
+        backdropAccessibilityLabel="Close move picker"
+        tabletMaxWidth={400}
+      >
+        <View style={[styles.modalHeader, { paddingHorizontal: spacing.md, paddingTop: spacing.xs }]}>
+          <Text style={[typography.bodyMedium, { color: colors.textPrimary }]}>
+            Move to folder
+          </Text>
+        </View>
+        <SwipeDismissSheetScrollView
+          contentContainerStyle={[styles.sheetList, { paddingHorizontal: spacing.md }]}
+        >
+          {suggestedFolderEntries.length > 0 ? (
             <View style={styles.folderGroup}>
               <Text style={[typography.caption, { color: colors.textMuted, fontWeight: '600' }]}>
-                All folders
+                Suggested
               </Text>
-              {accountFolders.map((folder) => (
+              {suggestedFolderEntries.map(({ folder }) => (
                 <Pressable
-                  key={folder.id}
-                  testID={`email-reader-move-folder-${folder.id}`}
+                  key={`sug:${folder.id}`}
+                  testID={`email-reader-move-suggested-${folder.id}`}
                   onPress={() => {
                     setMoveOpen(false);
                     void runTriage('move', { destinationFolderId: folder.id });
@@ -1764,77 +1652,120 @@ export function EmailThreadView({
                 </Pressable>
               ))}
             </View>
-          </View>
-        </View>
-      </Modal>
+          ) : null}
 
-      {/* Mail Views manual override modal (excludes VIP, which is sender-managed) */}
-      <Modal
-        visible={viewsOpen}
-        transparent
-        animationType="fade"
-        onRequestClose={() => setViewsOpen(false)}
-      >
-        <View testID="email-reader-views-sheet" style={styles.modalRoot}>
-          <Pressable
-            onPress={() => setViewsOpen(false)}
-            accessibilityRole="button"
-            accessibilityLabel="Close Mail Views"
-            style={[styles.modalBackdrop, { backgroundColor: colors.overlayScrim }]}
-          />
-          <View
-            style={[
-              styles.modalCard,
-              {
-                backgroundColor: colors.bgElevated,
-                borderColor: colors.borderHairline,
-                borderRadius: radii.lg,
-                padding: spacing.md,
-              },
-              shadowTokenToStyle(shadows.shadowOverlay),
-            ]}
-          >
-            <Text style={[typography.bodyMedium, { color: colors.textPrimary }]}>
-              Mail Views
+          {recentFolderEntries.length > 0 ? (
+            <View style={styles.folderGroup}>
+              <Text style={[typography.caption, { color: colors.textMuted, fontWeight: '600' }]}>
+                Recent
+              </Text>
+              {recentFolderEntries.map((folder) => (
+                <Pressable
+                  key={`rec:${folder.id}`}
+                  testID={`email-reader-move-recent-${folder.id}`}
+                  onPress={() => {
+                    setMoveOpen(false);
+                    void runTriage('move', { destinationFolderId: folder.id });
+                  }}
+                  accessibilityRole="button"
+                  style={({ pressed }) => [
+                    styles.modalRow,
+                    { borderRadius: radii.sm },
+                    pressed && { backgroundColor: colors.bgHover },
+                  ]}
+                >
+                  <Text style={[typography.body, { color: colors.textPrimary }]}>
+                    {folderDisplayLabel(folder)}
+                  </Text>
+                </Pressable>
+              ))}
+            </View>
+          ) : null}
+
+          <View style={styles.folderGroup}>
+            <Text style={[typography.caption, { color: colors.textMuted, fontWeight: '600' }]}>
+              All folders
             </Text>
-            {overrideableViews.map((view) => (
-              <View key={view.id} style={styles.viewRow}>
-                <Text style={[typography.body, { color: colors.textPrimary, flex: 1 }]}>
-                  {view.name}
+            {accountFolders.map((folder) => (
+              <Pressable
+                key={folder.id}
+                testID={`email-reader-move-folder-${folder.id}`}
+                onPress={() => {
+                  setMoveOpen(false);
+                  void runTriage('move', { destinationFolderId: folder.id });
+                }}
+                accessibilityRole="button"
+                style={({ pressed }) => [
+                  styles.modalRow,
+                  { borderRadius: radii.sm },
+                  pressed && { backgroundColor: colors.bgHover },
+                ]}
+              >
+                <Text style={[typography.body, { color: colors.textPrimary }]}>
+                  {folderDisplayLabel(folder)}
                 </Text>
-                <Pressable
-                  testID={`email-reader-view-add-${view.id}`}
-                  onPress={() => {
-                    setViewsOpen(false);
-                    void onApplyViewOverride?.(view.id, 'manual_add', activeMessageIds);
-                  }}
-                  accessibilityRole="button"
-                  style={[
-                    styles.viewChip,
-                    { borderColor: colors.borderHairline, borderRadius: radii.sm },
-                  ]}
-                >
-                  <Text style={[typography.caption, { color: colors.accentText }]}>Add</Text>
-                </Pressable>
-                <Pressable
-                  testID={`email-reader-view-remove-${view.id}`}
-                  onPress={() => {
-                    setViewsOpen(false);
-                    void onApplyViewOverride?.(view.id, 'manual_remove', activeMessageIds);
-                  }}
-                  accessibilityRole="button"
-                  style={[
-                    styles.viewChip,
-                    { borderColor: colors.borderHairline, borderRadius: radii.sm },
-                  ]}
-                >
-                  <Text style={[typography.caption, { color: colors.textSecondary }]}>Remove</Text>
-                </Pressable>
-              </View>
+              </Pressable>
             ))}
           </View>
-        </View>
-      </Modal>
+        </SwipeDismissSheetScrollView>
+      </SwipeDismissSheet>
+
+      {/* Mail Views manual override sheet (excludes VIP, which is sender-managed) */}
+      <SwipeDismissSheet
+        visible={viewsOpen}
+        onDismiss={() => setViewsOpen(false)}
+        testID="email-reader-views-sheet"
+        backdropAccessibilityLabel="Close Mail Views"
+        tabletMaxWidth={400}
+      >
+        <Text
+          style={[
+            typography.bodyMedium,
+            { color: colors.textPrimary, marginBottom: 4, paddingHorizontal: spacing.md, paddingTop: spacing.xs },
+          ]}
+        >
+          Mail Views
+        </Text>
+        <SwipeDismissSheetScrollView
+          contentContainerStyle={[styles.sheetList, { paddingHorizontal: spacing.md }]}
+        >
+          {overrideableViews.map((view) => (
+            <View key={view.id} style={styles.viewRow}>
+              <Text style={[typography.body, { color: colors.textPrimary, flex: 1 }]}>
+                {view.name}
+              </Text>
+              <Pressable
+                testID={`email-reader-view-add-${view.id}`}
+                onPress={() => {
+                  setViewsOpen(false);
+                  void onApplyViewOverride?.(view.id, 'manual_add', activeMessageIds);
+                }}
+                accessibilityRole="button"
+                style={[
+                  styles.viewChip,
+                  { borderColor: colors.borderHairline, borderRadius: radii.sm },
+                ]}
+              >
+                <Text style={[typography.caption, { color: colors.accentText }]}>Add</Text>
+              </Pressable>
+              <Pressable
+                testID={`email-reader-view-remove-${view.id}`}
+                onPress={() => {
+                  setViewsOpen(false);
+                  void onApplyViewOverride?.(view.id, 'manual_remove', activeMessageIds);
+                }}
+                accessibilityRole="button"
+                style={[
+                  styles.viewChip,
+                  { borderColor: colors.borderHairline, borderRadius: radii.sm },
+                ]}
+              >
+                <Text style={[typography.caption, { color: colors.textSecondary }]}>Remove</Text>
+              </Pressable>
+            </View>
+          ))}
+        </SwipeDismissSheetScrollView>
+      </SwipeDismissSheet>
 
       {/* Wave 2 "Add to Tasks" sheet (#1126) */}
       {primaryMessageId ? (
@@ -1911,6 +1842,35 @@ export function EmailThreadView({
         </Suspense>
       ) : null}
     </View>
+  );
+}
+
+function SheetDismissCloseButton({
+  testID,
+  onFallbackClose,
+  iconColor,
+}: {
+  readonly testID?: string;
+  readonly onFallbackClose: () => void;
+  readonly iconColor: string;
+}) {
+  const sheet = useSwipeDismissSheet();
+  return (
+    <Pressable
+      testID={testID}
+      onPress={() => {
+        if (sheet) {
+          sheet.dismiss();
+        } else {
+          onFallbackClose();
+        }
+      }}
+      accessibilityRole="button"
+      accessibilityLabel="Close"
+      style={styles.modalCloseBtn}
+    >
+      <X size={18} color={iconColor} strokeWidth={1.85} />
+    </Pressable>
   );
 }
 
@@ -2077,23 +2037,7 @@ const styles = StyleSheet.create({
     paddingVertical: 4,
     paddingHorizontal: 2,
   },
-  modalRoot: {
-    flex: 1,
-    justifyContent: 'center',
-    alignItems: 'center',
-    padding: 20,
-  },
-  modalBackdrop: {
-    position: 'absolute',
-    top: 0,
-    right: 0,
-    bottom: 0,
-    left: 0,
-  },
-  modalCard: {
-    width: '100%',
-    maxWidth: 380,
-    borderWidth: 1,
+  sheetList: {
     gap: 4,
   },
   modalHeader: {

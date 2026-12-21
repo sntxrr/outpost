@@ -16,7 +16,7 @@ import {
   X,
 } from 'lucide-react-native';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Linking, Modal, Pressable, StyleSheet, Text, View } from 'react-native';
+import { Linking, Pressable, StyleSheet, Text, View } from 'react-native';
 
 import type { CapabilitySource } from '@/auth/capabilities';
 import type { CalendarDateTimePreferences, CalendarResource } from '@/calendar-primitives';
@@ -31,7 +31,7 @@ import {
 import { openComposer, parseMailtoUrl } from '@/navigation';
 import type { PendingChangesEngine } from '@/queue';
 import type { CacheStore } from '@/storage';
-import { PersonAvatar, shadowTokenToStyle } from '@/surfaces';
+import { PersonAvatar, SwipeDismissSheet, SwipeDismissSheetScrollView } from '@/surfaces';
 import { chromeMetrics as designChromeMetrics, useTheme } from '@/theme';
 
 import { AttachmentBar } from './AttachmentBar';
@@ -48,7 +48,7 @@ import {
   type MailInvitation,
   type MailMessageDetail,
   type MailMessageUnsubscribe,
-  type SenderPhoto,
+  type SenderPhotoRecord,
 } from './mail-queries';
 
 const UNSUBSCRIBE_UNDO_DELAY_MS = 5000;
@@ -137,7 +137,7 @@ export interface MessageReaderCardProps {
   readonly calendarDefaultId?: string | null;
   readonly dateTimePrefs?: Partial<CalendarDateTimePreferences>;
   readonly vipEmails?: ReadonlySet<string>;
-  readonly senderPhotos?: ReadonlyMap<string, SenderPhoto>;
+  readonly senderPhotos?: SenderPhotoRecord;
   readonly apiClient?: OutpostApiClient | null;
   readonly queueEngine?: PendingChangesEngine | null;
   readonly cacheStore?: CacheStore | null;
@@ -167,7 +167,7 @@ export interface MessageReaderCardProps {
  *   `"You unsubscribed from this list on <date>"` banner (`I resubscribed` / session Dismiss)
  * - Incoming `.ics` `InviteCard` using `#1086` Calendar primitives
  * - Sent-mail `Follow-up Reminder` pill (arm / reschedule / mark done / cancel)
- * - Per-attachment `AttachmentBar` (native Preview / OS Share; no Save to Drive / `.zip`)
+ * - Per-attachment `AttachmentBar` (native Preview / OS Share / Save to Drive / Save all to Drive; no `.zip`)
  */
 export function MessageReaderCard({
   messageId,
@@ -201,7 +201,7 @@ export function MessageReaderCard({
   testID,
 }: MessageReaderCardProps) {
   const { theme, colorScheme, effectiveSurface } = useTheme();
-  const { colors, radii, shadows, spacing, typography } = theme;
+  const { colors, radii, spacing, typography } = theme;
   const isDark = colorScheme === 'dark';
   const queryClient = useQueryClient();
 
@@ -270,6 +270,8 @@ export function MessageReaderCard({
   const effectiveLoadRemote = !isOffline && loadRemote;
   const htmlQuery = useQuery<PreparedMailHtml | null>({
     queryKey: MAIL_QUERY_KEYS.messageHtml(messageId, effectiveLoadRemote),
+    // Offline it reads the on-device HTML cache, so it must run while TanStack is offline.
+    networkMode: 'always',
     enabled: expanded && hasHtml && (Boolean(apiClient) || Boolean(offlineHtmlCache)),
     staleTime: effectiveLoadRemote ? 60_000 : 300_000,
     queryFn: async ({ signal }) => {
@@ -1332,11 +1334,13 @@ export function MessageReaderCard({
         </Text>
       )}
 
-      {/* Attachments bar (native Preview + OS Share; no Save to Drive / .zip) */}
+      {/* Attachments bar (native Preview + OS Share + Save to Drive; no .zip) */}
       {detail?.attachments && detail.attachments.length > 0 ? (
         <AttachmentBar
           messageId={messageId}
           attachments={detail.attachments}
+          apiClient={apiClient}
+          cacheStore={cacheStore}
           instanceUrl={instanceUrl}
           getAccessToken={getAccessToken}
           isOffline={isOffline}
@@ -1403,46 +1407,53 @@ export function MessageReaderCard({
       </View>
 
       {/* Follow-up Reminder sheet (arm / reschedule / mark done / cancel) */}
-      <Modal
+      <SwipeDismissSheet
         visible={followUpMenuOpen}
-        transparent
-        animationType="fade"
-        onRequestClose={() => setFollowUpMenuOpen(false)}
+        onDismiss={() => setFollowUpMenuOpen(false)}
+        testID="followup-sheet"
+        backdropAccessibilityLabel="Close follow-up menu"
+        tabletMaxWidth={400}
       >
-        <View testID="followup-sheet" style={styles.modalRoot}>
-          <Pressable
-            onPress={() => setFollowUpMenuOpen(false)}
-            accessibilityRole="button"
-            accessibilityLabel="Close follow-up menu"
-            style={[styles.modalBackdrop, { backgroundColor: colors.overlayScrim }]}
-          />
-          <View
-            style={[
-              styles.modalCard,
-              {
-                backgroundColor: colors.bgElevated,
-                borderColor: colors.borderHairline,
-                borderRadius: radii.lg,
-                padding: spacing.lg,
-              },
-              shadowTokenToStyle(shadows.shadowOverlay),
-            ]}
-          >
-            <Text style={[typography.heading, { color: colors.textPrimary }]}>
-              {activeFollowUp ? 'Follow-up Reminder' : 'Set Follow-up Reminder'}
-            </Text>
-            <Text style={[typography.caption, { color: colors.textMuted }]}>
-              {activeFollowUp
-                ? `Currently scheduled for ${formatFullDate(activeFollowUp.remind_at)}.`
-                : 'Choose when to follow up if no one replies.'}
-            </Text>
+        <SwipeDismissSheetScrollView
+          contentContainerStyle={[
+            styles.sheetContent,
+            { paddingHorizontal: spacing.lg, paddingTop: spacing.xs },
+          ]}
+        >
+          <Text style={[typography.heading, { color: colors.textPrimary }]}>
+            {activeFollowUp ? 'Follow-up Reminder' : 'Set Follow-up Reminder'}
+          </Text>
+          <Text style={[typography.caption, { color: colors.textMuted }]}>
+            {activeFollowUp
+              ? `Currently scheduled for ${formatFullDate(activeFollowUp.remind_at)}.`
+              : 'Choose when to follow up if no one replies.'}
+          </Text>
 
-            {followUpPresets.map((preset) => (
+          {followUpPresets.map((preset) => (
+            <Pressable
+              key={preset.id}
+              testID={`followup-preset-${preset.id}`}
+              disabled={followUpBusy}
+              onPress={() => void handleArmOrRescheduleFollowUp(preset.remindAtIso)}
+              accessibilityRole="button"
+              style={({ pressed }) => [
+                styles.modalRow,
+                { borderRadius: radii.sm },
+                pressed && { backgroundColor: colors.bgHover },
+              ]}
+            >
+              <Text style={[typography.body, { color: colors.textPrimary }]}>
+                {activeFollowUp ? `Reschedule · ${preset.label}` : preset.label}
+              </Text>
+            </Pressable>
+          ))}
+
+          {activeFollowUp ? (
+            <>
               <Pressable
-                key={preset.id}
-                testID={`followup-preset-${preset.id}`}
+                testID="followup-mark-done"
                 disabled={followUpBusy}
-                onPress={() => void handleArmOrRescheduleFollowUp(preset.remindAtIso)}
+                onPress={() => void handleMarkFollowUpDone()}
                 accessibilityRole="button"
                 style={({ pressed }) => [
                   styles.modalRow,
@@ -1450,53 +1461,33 @@ export function MessageReaderCard({
                   pressed && { backgroundColor: colors.bgHover },
                 ]}
               >
-                <Text style={[typography.body, { color: colors.textPrimary }]}>
-                  {activeFollowUp ? `Reschedule · ${preset.label}` : preset.label}
+                <Text style={[typography.body, { color: colors.accentText, fontWeight: '600' }]}>
+                  Mark done
                 </Text>
               </Pressable>
-            ))}
+              <Pressable
+                testID="followup-cancel"
+                disabled={followUpBusy}
+                onPress={() => void handleCancelFollowUp()}
+                accessibilityRole="button"
+                style={({ pressed }) => [
+                  styles.modalRow,
+                  { borderRadius: radii.sm },
+                  pressed && { backgroundColor: colors.bgHover },
+                ]}
+              >
+                <Text style={[typography.body, { color: colors.statusErr }]}>
+                  Cancel reminder
+                </Text>
+              </Pressable>
+            </>
+          ) : null}
 
-            {activeFollowUp ? (
-              <>
-                <Pressable
-                  testID="followup-mark-done"
-                  disabled={followUpBusy}
-                  onPress={() => void handleMarkFollowUpDone()}
-                  accessibilityRole="button"
-                  style={({ pressed }) => [
-                    styles.modalRow,
-                    { borderRadius: radii.sm },
-                    pressed && { backgroundColor: colors.bgHover },
-                  ]}
-                >
-                  <Text style={[typography.body, { color: colors.accentText, fontWeight: '600' }]}>
-                    Mark done
-                  </Text>
-                </Pressable>
-                <Pressable
-                  testID="followup-cancel"
-                  disabled={followUpBusy}
-                  onPress={() => void handleCancelFollowUp()}
-                  accessibilityRole="button"
-                  style={({ pressed }) => [
-                    styles.modalRow,
-                    { borderRadius: radii.sm },
-                    pressed && { backgroundColor: colors.bgHover },
-                  ]}
-                >
-                  <Text style={[typography.body, { color: colors.statusErr }]}>
-                    Cancel reminder
-                  </Text>
-                </Pressable>
-              </>
-            ) : null}
-
-            {followUpError ? (
-              <Text style={[typography.caption, { color: colors.statusErr }]}>{followUpError}</Text>
-            ) : null}
-          </View>
-        </View>
-      </Modal>
+          {followUpError ? (
+            <Text style={[typography.caption, { color: colors.statusErr }]}>{followUpError}</Text>
+          ) : null}
+        </SwipeDismissSheetScrollView>
+      </SwipeDismissSheet>
     </View>
   );
 }
@@ -1682,23 +1673,7 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     gap: 5,
   },
-  modalRoot: {
-    flex: 1,
-    justifyContent: 'center',
-    alignItems: 'center',
-    padding: 20,
-  },
-  modalBackdrop: {
-    position: 'absolute',
-    top: 0,
-    right: 0,
-    bottom: 0,
-    left: 0,
-  },
-  modalCard: {
-    width: '100%',
-    maxWidth: 360,
-    borderWidth: 1,
+  sheetContent: {
     gap: 8,
   },
   modalRow: {

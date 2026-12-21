@@ -7,7 +7,9 @@ import {
   CheckCircle2,
   Copy,
   FileDiff,
+  FilePlus2,
   Mail,
+  PenLine,
   PlusCircle,
   RefreshCw,
   RotateCcw,
@@ -26,15 +28,12 @@ import React, {
 } from 'react';
 import {
   ActivityIndicator,
-  Modal,
   Pressable,
-  ScrollView,
   StyleSheet,
   Text,
   View,
   type ViewStyle,
 } from 'react-native';
-import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { formatCapabilityGateMessage } from '../auth/capabilities';
 import {
@@ -45,16 +44,23 @@ import {
 import type { CacheStore } from '../storage/cache-db';
 import type { PendingChangeRecord } from '../storage/durable-db';
 import type {
+  DurableNotesStagingStore,
+  NoteConflictSnapshot,
+} from '../storage/durable-notes-staging';
+import type {
   DurableWave2StagingStore,
   TaskDescriptionConflictSnapshot,
 } from '../storage/durable-wave2-staging';
-import { HairlineDivider, MODAL_SUPPORTED_ORIENTATIONS, shadowTokenToStyle } from '../surfaces';
+import {
+  HairlineDivider,
+  SwipeDismissSheet,
+  SwipeDismissSheetScrollView,
+  useSwipeDismissSheet,
+} from '../surfaces';
 import {
   chromeMetrics as designChromeMetrics,
   useTheme,
   type PaletteColors,
-  type PaletteShadows,
-  type SurfaceStyle,
 } from '../theme';
 import {
   CALENDAR_PENDING_ACTIONS,
@@ -67,6 +73,24 @@ import {
 } from './calendar-replay-rules';
 import type { PendingChangesEngine } from './engine';
 import { MAIL_QUEUE_ERROR_CODES } from './mail-replay-rules';
+import {
+  NOTE_PENDING_ACTIONS,
+  NOTE_QUEUE_ERROR_CODES,
+  confirmNoteDeleteRevokesShares,
+  copyNoteConflictText,
+  isHeldNoteDeleteShareItem,
+  isNoteSyncIssueNotFound,
+  resolveNoteConflictOverwrite,
+  resolveNoteConflictReloadLatest,
+  resolveNoteConflictSaveAsCopy,
+  resolveNoteRetitleRenameAnyway,
+  resolveNoteRetitleWithTitle,
+  resolveNoteSyncIssueDiscard,
+  resolveNoteSyncIssueSaveAsNew,
+  suggestAlternateNoteTitle,
+  type NoteRetitlePayload,
+  type NoteSavePayload,
+} from './notes-replay-rules';
 import {
   isHeldAttendeeNotifyCalendarItem,
   isSyncedCalendarPendingItem,
@@ -117,6 +141,12 @@ export type SyncIssueKind =
   | 'task_description_conflict'
   | 'task_recurring_completion_ambiguous'
   | 'calendar_attendee_notify_hold'
+  | 'note_content_conflict'
+  | 'scratchpad_content_conflict'
+  | 'note_404_not_found'
+  | 'note_retitle_conflict'
+  | 'note_name_collision'
+  | 'note_delete_share_hold'
   | 'capability_required'
   | 'generic_conflict'
   | 'generic_waiting_user'
@@ -148,6 +178,36 @@ export function listSyncIssueRecords(
 export function classifySyncIssueKind(record: PendingChangeRecord): SyncIssueKind {
   if (isHeldAttendeeNotifyCalendarItem(record)) {
     return 'calendar_attendee_notify_hold';
+  }
+  if (isHeldNoteDeleteShareItem(record)) {
+    return 'note_delete_share_hold';
+  }
+  if (record.status === 'conflict' && record.entityType === 'scratchpad') {
+    return 'scratchpad_content_conflict';
+  }
+  if (record.status === 'conflict' && record.entityType === 'note') {
+    if (record.lastErrorCode === NOTE_QUEUE_ERROR_CODES.NAME_COLLISION) {
+      return 'note_name_collision';
+    }
+    if (
+      record.lastErrorCode === NOTE_QUEUE_ERROR_CODES.RETITLE_CONFLICT ||
+      record.action === NOTE_PENDING_ACTIONS.NOTE_RETITLE
+    ) {
+      return 'note_retitle_conflict';
+    }
+    if (
+      record.lastErrorCode === NOTE_QUEUE_ERROR_CODES.CONTENT_CONFLICT ||
+      record.action === NOTE_PENDING_ACTIONS.NOTE_SAVE
+    ) {
+      return 'note_content_conflict';
+    }
+  }
+  if (
+    (record.action === NOTE_PENDING_ACTIONS.NOTE_SAVE ||
+      record.action === NOTE_PENDING_ACTIONS.NOTE_RETITLE) &&
+    isNoteSyncIssueNotFound(record)
+  ) {
+    return 'note_404_not_found';
   }
   if (
     record.status === 'conflict' &&
@@ -614,6 +674,17 @@ function resolveStatusBadge(
       return { label: 'Recurring conflict', color: colors.statusWarn };
     case 'calendar_attendee_notify_hold':
       return { label: 'Awaiting confirmation', color: colors.statusWarn };
+    case 'note_404_not_found':
+      return { label: 'Deleted on server', color: colors.statusErr };
+    case 'note_content_conflict':
+    case 'scratchpad_content_conflict':
+      return { label: 'Edited elsewhere', color: colors.statusWarn };
+    case 'note_retitle_conflict':
+      return { label: 'Renamed elsewhere', color: colors.statusWarn };
+    case 'note_name_collision':
+      return { label: 'Title taken', color: colors.statusWarn };
+    case 'note_delete_share_hold':
+      return { label: 'Shared link', color: colors.statusWarn };
     case 'capability_required':
       return { label: 'Server update needed', color: colors.statusWarn };
     case 'generic_conflict':
@@ -647,38 +718,6 @@ function resolveCapabilityNotice(record: PendingChangeRecord): string {
   return 'This action needs a newer Outpost server version.';
 }
 
-function resolveTabletSheetSurfaceStyle(
-  surface: SurfaceStyle,
-  colors: PaletteColors,
-  shadows: PaletteShadows,
-  radii: { readonly none: number; readonly sheet: number; readonly lg: number },
-): ViewStyle {
-  if (surface === 'inset') {
-    return {
-      ...shadowTokenToStyle(shadows.shadowOverlay),
-      backgroundColor: colors.bgSubtle,
-      borderRadius: radii.lg,
-      borderWidth: 1,
-      borderColor: colors.borderHairline,
-    };
-  }
-  if (surface === 'hybrid') {
-    return {
-      ...shadowTokenToStyle(shadows.shadowOverlay),
-      backgroundColor: colors.bgCanvas,
-      borderRadius: radii.sheet,
-      borderWidth: 1,
-      borderColor: colors.borderHairline,
-    };
-  }
-  return {
-    backgroundColor: colors.bgCanvas,
-    borderRadius: radii.none,
-    borderWidth: 1,
-    borderColor: colors.borderStrong,
-  };
-}
-
 function pluralize(count: number, singular: string, plural = `${singular}s`): string {
   return `${count} ${count === 1 ? singular : plural}`;
 }
@@ -692,6 +731,10 @@ export interface SyncIssuesSheetProps {
   readonly engine?: PendingChangesEngine | null;
   /** Live `DurableWave2StagingStore` (defaults to `useOptionalMobileRuntime()?.wave2StagingStore`). */
   readonly stagingStore?: DurableWave2StagingStore | null;
+  /** Live `DurableNotesStagingStore` (defaults to `useOptionalMobileRuntime()?.notesStagingStore`). */
+  readonly notesStagingStore?: DurableNotesStagingStore | null;
+  /** Optional preloaded map of `pendingChangeId -> NoteConflictSnapshot` (Note and Scratchpad). */
+  readonly noteConflicts?: Readonly<Record<string, NoteConflictSnapshot>>;
   /** Optional explicit snapshot override (primarily for tests). */
   readonly snapshot?: PendingChangesSnapshot;
   /** Explicit foreground app state (defaults to `useOptionalCoreRuntime()?.foregroundLifecycle.state ?? 'foreground'`). */
@@ -723,12 +766,6 @@ export interface SyncIssuesSheetProps {
   ) => void;
   /** Optional callback fired after **Reload latest** clears a description conflict so callers can refetch the Task. */
   readonly onTaskDescriptionReloaded?: (result: ReloadLatestTaskDescriptionResult) => void;
-  /**
-   * When `true`, renders the backdrop + sheet content without its own `<Modal>`
-   * wrapper so a parent host (`OfflineIndicator`) can share one `<Modal>` across
-   * `PendingCalendarConfirmPrompt` and `SyncIssuesSheet` cleanly on iOS.
-   */
-  readonly embedded?: boolean;
   readonly testID?: string;
 }
 
@@ -745,6 +782,12 @@ export interface SyncIssuesSheetProps {
  * - Held Calendar attendee-notifying edits: **Send updates**, local-only
  *   **Save without emailing** (strictly disallowed for synced calendars), & **Discard**.
  * - Capability-missing Calendar RSVP notices: version notice, **Retry**, & **Discard**.
+ * - Note `412` edits: both versions with **Reload latest**, **Save as Conflict Copy**,
+ *   **Overwrite**, and **Copy unsaved text** (Scratchpad: **Save local copy as Note**).
+ * - Note `404` edits: **Save as new** & **Discard**; offline renames that lost a race:
+ *   **Rename anyway** / **Use suggested title** & **Discard**; deletes that would break an
+ *   active Share Link: **Delete anyway** & **Keep note**.
+ * - Presented on the shared `SwipeDismissSheet` (swipe down, backdrop, Back, or Close).
  * - Full surface parity across all 3 tablet `Surface style`s (`inset`, `hybrid`, `flat`)
  *   and single `Phone look` in Light & Dark modes.
  */
@@ -753,6 +796,8 @@ export function SyncIssuesSheet({
   onClose,
   engine: explicitEngine,
   stagingStore: explicitStagingStore,
+  notesStagingStore: explicitNotesStagingStore,
+  noteConflicts: providedNoteConflicts,
   snapshot: explicitSnapshot,
   appState: explicitAppState,
   taskDescriptionConflicts: providedConflicts,
@@ -763,15 +808,13 @@ export function SyncIssuesSheet({
   copyToClipboard,
   onOpenDescriptionConflict,
   onTaskDescriptionReloaded,
-  embedded = false,
   testID = 'sync-issues-sheet',
 }: SyncIssuesSheetProps) {
   const coreRuntime = useOptionalCoreRuntime();
   const mobileRuntime = useOptionalMobileRuntime();
   const queryClient = useContext(QueryClientContext);
-  const insets = useSafeAreaInsets();
   const { theme, surface, isPhone } = useTheme();
-  const { colors, shadows, spacing, radii, typography } = theme;
+  const { colors, spacing, radii, typography } = theme;
 
   const engine =
     explicitEngine !== undefined ? explicitEngine : (mobileRuntime?.queueEngine ?? null);
@@ -779,6 +822,10 @@ export function SyncIssuesSheet({
     explicitStagingStore !== undefined
       ? explicitStagingStore
       : (mobileRuntime?.wave2StagingStore ?? null);
+  const notesStagingStore =
+    explicitNotesStagingStore !== undefined
+      ? explicitNotesStagingStore
+      : (mobileRuntime?.notesStagingStore ?? null);
   const cacheStore = mobileRuntime?.storage?.cache ?? null;
 
   const subscribe = useCallback(
@@ -802,6 +849,9 @@ export function SyncIssuesSheet({
   const [loadedConflicts, setLoadedConflicts] = useState<
     Record<string, TaskDescriptionConflictSnapshot>
   >({});
+  const [loadedNoteConflicts, setLoadedNoteConflicts] = useState<
+    Record<string, NoteConflictSnapshot>
+  >({});
   const [loadedCalendarEvents, setLoadedCalendarEvents] = useState<
     Record<string, CachedCalendarEventSnapshot | null>
   >({});
@@ -822,6 +872,18 @@ export function SyncIssuesSheet({
         .filter((item) => {
           const kind = classifySyncIssueKind(item);
           return kind === 'task_description_conflict' || kind === 'task_404_not_found';
+        })
+        .map((item) => `${item.id}:${item.updatedAt}`)
+        .join('|'),
+    [issues],
+  );
+
+  const noteConflictIdsKey = useMemo(
+    () =>
+      issues
+        .filter((item) => {
+          const kind = classifySyncIssueKind(item);
+          return kind === 'note_content_conflict' || kind === 'scratchpad_content_conflict';
         })
         .map((item) => `${item.id}:${item.updatedAt}`)
         .join('|'),
@@ -878,6 +940,40 @@ export function SyncIssuesSheet({
       cancelled = true;
     };
   }, [visible, stagingStore, conflictRelevantIdsKey]);
+
+  // Note and Scratchpad `412` snapshots live in `note_conflicts`; reload only when the
+  // set of conflicted items (or their `updatedAt`) changes.
+  useEffect(() => {
+    if (!visible || !notesStagingStore || !noteConflictIdsKey) {
+      return;
+    }
+    const targetIds = noteConflictIdsKey
+      .split('|')
+      .map((entry) => entry.slice(0, entry.indexOf(':')))
+      .filter(Boolean);
+    let cancelled = false;
+    void (async () => {
+      const next: Record<string, NoteConflictSnapshot> = {};
+      await Promise.all(
+        targetIds.map(async (id) => {
+          try {
+            const snap = await notesStagingStore.getConflictByPendingChangeId(id);
+            if (snap) {
+              next[id] = snap;
+            }
+          } catch {
+            // Keep graceful fallback when durable lookup fails.
+          }
+        }),
+      );
+      if (!cancelled) {
+        setLoadedNoteConflicts(next);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [visible, notesStagingStore, noteConflictIdsKey]);
 
   // B1: Hydrate cached Calendar events (via custom resolver, QueryClient cache, or
   // cache.db `calendar_search_items`) for any Calendar 404 PATCH items so "Save as new"
@@ -937,6 +1033,14 @@ export function SyncIssuesSheet({
     [loadedConflicts, providedConflicts],
   );
 
+  const noteConflictsByPendingId = useMemo(
+    () => ({
+      ...loadedNoteConflicts,
+      ...(providedNoteConflicts ?? {}),
+    }),
+    [loadedNoteConflicts, providedNoteConflicts],
+  );
+
   const runItemAction = useCallback(
     async (recordId: string, actionKey: string, task: () => Promise<void>) => {
       if (busyIdsRef.current.has(recordId)) {
@@ -984,6 +1088,9 @@ export function SyncIssuesSheet({
         void queryClient.invalidateQueries({ queryKey: ['tasks'] });
       } else if (entityType === 'calendar_event' || entityType === 'calendar') {
         void queryClient.invalidateQueries({ queryKey: ['calendar'] });
+      } else if (entityType === 'note' || entityType === 'scratchpad') {
+        void queryClient.invalidateQueries({ queryKey: ['notes'] });
+        void queryClient.invalidateQueries({ queryKey: ['scratchpad'] });
       }
     },
     [queryClient],
@@ -1005,13 +1112,18 @@ export function SyncIssuesSheet({
       void runItemAction(record.id, 'discard', async () => {
         if (record.entityType === 'task' && stagingStore) {
           await resolveTaskSyncIssueDiscard(engine, stagingStore, record.id);
+        } else if (
+          (record.entityType === 'note' || record.entityType === 'scratchpad') &&
+          notesStagingStore
+        ) {
+          await resolveNoteSyncIssueDiscard(engine, notesStagingStore, record.id);
         } else {
           await engine.discardItem(record.id);
         }
         invalidateDomainQueries(record.entityType);
       });
     },
-    [busyIds, engine, invalidateDomainQueries, runItemAction, stagingStore],
+    [busyIds, engine, invalidateDomainQueries, notesStagingStore, runItemAction, stagingStore],
   );
 
   const handleSaveAsNewTask = useCallback(
@@ -1183,6 +1295,49 @@ export function SyncIssuesSheet({
     [busyIds, engine, invalidateDomainQueries, runItemAction],
   );
 
+  /** Runs one Note/Scratchpad resolver against the live engine + `note_conflicts` store. */
+  const runNoteAction = useCallback(
+    (
+      record: PendingChangeRecord,
+      actionKey: string,
+      task: (engine: PendingChangesEngine, store: DurableNotesStagingStore) => Promise<unknown>,
+    ) => {
+      if (!engine || !notesStagingStore || busyIds[record.id]) {
+        return;
+      }
+      void runItemAction(record.id, actionKey, async () => {
+        await task(engine, notesStagingStore);
+        invalidateDomainQueries(record.entityType);
+      });
+    },
+    [busyIds, engine, invalidateDomainQueries, notesStagingStore, runItemAction],
+  );
+
+  const handleCopyUnsavedNote = useCallback(
+    (record: PendingChangeRecord) => {
+      if (busyIds[record.id]) {
+        return;
+      }
+      void runItemAction(record.id, 'copy', async () => {
+        const writeClipboard =
+          copyToClipboard ??
+          (async (text: string) => {
+            await Clipboard.setStringAsync(text);
+          });
+        if (notesStagingStore) {
+          await copyNoteConflictText(notesStagingStore, record.id, writeClipboard);
+        } else {
+          const fallbackText =
+            noteConflictsByPendingId[record.id]?.localContent ??
+            ((record.payload as NoteSavePayload | null)?.content ?? '');
+          await writeClipboard(fallbackText);
+        }
+        setCopiedIds((prev) => ({ ...prev, [record.id]: true }));
+      });
+    },
+    [busyIds, copyToClipboard, noteConflictsByPendingId, notesStagingStore, runItemAction],
+  );
+
   const handleRetryItem = useCallback(
     (record: PendingChangeRecord) => {
       if (!engine || busyIds[record.id]) {
@@ -1196,13 +1351,94 @@ export function SyncIssuesSheet({
     [busyIds, engine, invalidateDomainQueries, runItemAction],
   );
 
-  if (!visible) {
-    return null;
-  }
-
   const isTabletInsetCards = !isPhone && surface === 'inset';
   const buttonRadius = !isPhone && surface === 'flat' ? radii.none : radii.sm;
   const horizontalPad = isPhone ? spacing.md : spacing.lg;
+
+  const renderActionButton = (options: {
+    readonly testID: string;
+    readonly label: string;
+    readonly accessibilityLabel: string;
+    readonly onPress: () => void;
+    readonly variant: 'primary' | 'outline' | 'danger';
+    readonly disabled: boolean;
+    readonly busy?: boolean;
+    readonly icon?: React.ReactNode;
+  }) => {
+    const isPrimary = options.variant === 'primary';
+    const textColor = isPrimary
+      ? colors.accentFg
+      : options.variant === 'danger'
+        ? colors.statusErr
+        : colors.textPrimary;
+    return (
+      <Pressable
+        testID={options.testID}
+        onPress={options.onPress}
+        disabled={options.disabled}
+        accessibilityRole="button"
+        accessibilityLabel={options.accessibilityLabel}
+        accessibilityState={{ disabled: options.disabled, busy: options.busy ?? false }}
+        style={({ pressed }) => [
+          styles.actionBtn,
+          isPrimary ? null : styles.outlineBtn,
+          isPrimary
+            ? {
+                borderRadius: buttonRadius,
+                backgroundColor: pressed ? colors.accentHover : colors.accent,
+                opacity: options.disabled ? 0.6 : 1,
+              }
+            : {
+                borderRadius: buttonRadius,
+                borderColor: colors.borderHairline,
+                backgroundColor: pressed ? colors.bgHover : colors.bgElevated,
+                opacity: options.disabled ? 0.55 : 1,
+              },
+        ]}
+      >
+        {options.busy ? <ActivityIndicator size="small" color={textColor} /> : options.icon}
+        <Text style={[typography.caption, styles.btnTextStrong, { color: textColor }]}>
+          {options.label}
+        </Text>
+      </Pressable>
+    );
+  };
+
+  const renderVersionBox = (options: {
+    readonly testID: string;
+    readonly label: string;
+    readonly text: string | null;
+    readonly emphasized: boolean;
+  }) => (
+    <View
+      style={[
+        styles.versionBox,
+        {
+          borderRadius: buttonRadius,
+          borderColor: colors.borderHairline,
+          backgroundColor: colors.bgSubtle,
+          padding: spacing.sm,
+        },
+      ]}
+    >
+      <Text
+        style={[
+          typography.micro,
+          styles.versionLabel,
+          { color: options.emphasized ? colors.accentText : colors.textSecondary },
+        ]}
+      >
+        {options.label}
+      </Text>
+      <Text
+        testID={options.testID}
+        numberOfLines={8}
+        style={[typography.caption, { color: colors.textPrimary }]}
+      >
+        {options.text === null ? 'Loading latest version…' : options.text || '(Empty)'}
+      </Text>
+    </View>
+  );
 
   const renderIssueItem = (record: PendingChangeRecord, index: number) => {
     const kind = classifySyncIssueKind(record);
@@ -1264,6 +1500,24 @@ export function SyncIssuesSheet({
     const isSnoozeExpired = isSnoozeTimePassedRecord(record);
     const needsDiscardConfirm = requiresDiscardConfirmation(record, kind);
     const isConfirmingDiscard = Boolean(confirmDiscardIds[record.id]);
+    const noteConflict = noteConflictsByPendingId[record.id] ?? null;
+    const noteActionsDisabled = isBusy || !engine || !notesStagingStore;
+    const retitlePayload =
+      kind === 'note_retitle_conflict' || kind === 'note_name_collision'
+        ? (record.payload as NoteRetitlePayload | null)
+        : null;
+    const suggestedTitle =
+      kind === 'note_name_collision' && retitlePayload?.title
+        ? suggestAlternateNoteTitle(retitlePayload.title)
+        : null;
+    const incomingLinksNote = retitlePayload?.updatesIncomingLinks
+      ? ' Links to it from other notes update too.'
+      : '';
+    const deletePayload =
+      kind === 'note_delete_share_hold'
+        ? (record.payload as { observedActiveShareCount?: number } | null)
+        : null;
+    const heldShareCount = Math.max(1, deletePayload?.observedActiveShareCount ?? 1);
 
     return (
       <View
@@ -1277,6 +1531,10 @@ export function SyncIssuesSheet({
               <FileDiff size={16} color={badge.color} strokeWidth={2} />
             ) : kind === 'calendar_attendee_notify_hold' ? (
               <CalendarClock size={16} color={badge.color} strokeWidth={2} />
+            ) : kind === 'note_content_conflict' || kind === 'scratchpad_content_conflict' ? (
+              <FileDiff size={16} color={badge.color} strokeWidth={2} />
+            ) : kind === 'note_retitle_conflict' || kind === 'note_name_collision' ? (
+              <PenLine size={16} color={badge.color} strokeWidth={2} />
             ) : (
               <AlertTriangle size={16} color={badge.color} strokeWidth={2} />
             )}
@@ -1383,6 +1641,54 @@ export function SyncIssuesSheet({
               </View>
             ) : null}
           </View>
+        ) : kind === 'note_content_conflict' || kind === 'scratchpad_content_conflict' ? (
+          <View style={[styles.conflictCompareWrap, { gap: spacing.sm }]}>
+            <Text style={[typography.caption, { color: colors.textSecondary }]}>
+              {kind === 'scratchpad_content_conflict'
+                ? 'Your Scratchpad was edited on another device while you were offline. Keep one version, save yours as a new Note, or copy it first.'
+                : 'This note was edited on another device while you were offline. Keep one version, save yours as a Conflict Copy, or copy it first.'}
+            </Text>
+            {renderVersionBox({
+              testID: `sync-issue-server-content-${record.id}`,
+              label: 'Latest in storage',
+              text: noteConflict ? noteConflict.serverContent : null,
+              emphasized: false,
+            })}
+            {renderVersionBox({
+              testID: `sync-issue-local-content-${record.id}`,
+              label: 'Your draft',
+              text:
+                noteConflict?.localContent ??
+                ((record.payload as NoteSavePayload | null)?.content ?? ''),
+              emphasized: true,
+            })}
+          </View>
+        ) : kind === 'note_404_not_found' ? (
+          <Text style={[typography.caption, { color: colors.textSecondary }]}>
+            {record.action === NOTE_PENDING_ACTIONS.NOTE_SAVE
+              ? 'This note was deleted while you were offline. Save your edits as a new note, or discard them.'
+              : 'This note was deleted while you were offline, so it can’t be renamed.'}
+          </Text>
+        ) : kind === 'note_retitle_conflict' ? (
+          <Text style={[typography.caption, { color: colors.textSecondary }]}>
+            {`This note was renamed on another device while you were offline. Rename it to “${
+              retitlePayload?.title ?? ''
+            }” anyway, or keep the other name.${incomingLinksNote}`}
+          </Text>
+        ) : kind === 'note_name_collision' ? (
+          <Text style={[typography.caption, { color: colors.textSecondary }]}>
+            {`Another note in this folder is already called “${retitlePayload?.title ?? ''}”.${
+              suggestedTitle ? ` Use “${suggestedTitle}” instead, or keep the old name.` : ''
+            }${incomingLinksNote}`}
+          </Text>
+        ) : kind === 'note_delete_share_hold' ? (
+          <Text style={[typography.caption, { color: colors.textSecondary }]}>
+            {`This note has ${
+              heldShareCount === 1 ? 'an active Share Link' : `${heldShareCount} active Share Links`
+            }. Deleting it moves it to Trash and stops ${
+              heldShareCount === 1 ? 'that link' : 'those links'
+            } from working.`}
+          </Text>
         ) : kind === 'capability_required' ? (
           <Text style={[typography.caption, { color: colors.textSecondary }]}>
             {resolveCapabilityNotice(record)}
@@ -1725,6 +2031,173 @@ export function SyncIssuesSheet({
                 </Text>
               </Pressable>
             </>
+          ) : kind === 'note_content_conflict' || kind === 'scratchpad_content_conflict' ? (
+            <>
+              {renderActionButton({
+                testID: `sync-issue-reload-latest-${record.id}`,
+                label: 'Reload latest',
+                accessibilityLabel: `Reload latest for ${title}`,
+                variant: 'primary',
+                disabled: noteActionsDisabled || !noteConflict,
+                busy: busyKey === 'reload_latest',
+                icon: <RotateCcw size={14} color={colors.accentFg} strokeWidth={2} />,
+                onPress: () =>
+                  runNoteAction(record, 'reload_latest', (eng, store) =>
+                    resolveNoteConflictReloadLatest(eng, store, record.id),
+                  ),
+              })}
+              {renderActionButton({
+                testID:
+                  kind === 'scratchpad_content_conflict'
+                    ? `sync-issue-save-as-note-${record.id}`
+                    : `sync-issue-save-conflict-copy-${record.id}`,
+                label:
+                  kind === 'scratchpad_content_conflict' ? 'Save local copy as Note' : 'Save as Conflict Copy',
+                accessibilityLabel:
+                  kind === 'scratchpad_content_conflict'
+                    ? `Save local copy of ${title} as a Note`
+                    : `Save ${title} as a Conflict Copy`,
+                variant: 'outline',
+                disabled: noteActionsDisabled || !noteConflict,
+                busy: busyKey === 'save_copy',
+                icon: <FilePlus2 size={14} color={colors.textPrimary} strokeWidth={2} />,
+                onPress: () =>
+                  runNoteAction(record, 'save_copy', (eng, store) =>
+                    resolveNoteConflictSaveAsCopy(eng, store, record.id),
+                  ),
+              })}
+              {renderActionButton({
+                testID: `sync-issue-overwrite-${record.id}`,
+                label: 'Overwrite',
+                accessibilityLabel: `Overwrite ${title}`,
+                variant: 'outline',
+                disabled: noteActionsDisabled || !noteConflict?.serverEtag?.trim(),
+                busy: busyKey === 'overwrite',
+                onPress: () =>
+                  runNoteAction(record, 'overwrite', (eng, store) =>
+                    resolveNoteConflictOverwrite(eng, store, record.id),
+                  ),
+              })}
+              {renderActionButton({
+                testID: `sync-issue-copy-unsaved-${record.id}`,
+                label: isCopied ? 'Copied' : 'Copy unsaved text',
+                accessibilityLabel: `Copy unsaved text for ${title}`,
+                variant: 'outline',
+                disabled: isBusy,
+                busy: busyKey === 'copy',
+                icon: isCopied ? (
+                  <Check size={14} color={colors.textPrimary} strokeWidth={2} />
+                ) : (
+                  <Copy size={14} color={colors.textPrimary} strokeWidth={2} />
+                ),
+                onPress: () => handleCopyUnsavedNote(record),
+              })}
+            </>
+          ) : kind === 'note_404_not_found' ? (
+            <>
+              {record.action === NOTE_PENDING_ACTIONS.NOTE_SAVE && renderActionButton({
+                testID: `sync-issue-save-as-new-${record.id}`,
+                label: 'Save as new',
+                accessibilityLabel: `Save as new for ${title}`,
+                variant: 'primary',
+                disabled: noteActionsDisabled,
+                busy: busyKey === 'save_as_new',
+                icon: <PlusCircle size={15} color={colors.accentFg} strokeWidth={2} />,
+                onPress: () =>
+                  runNoteAction(record, 'save_as_new', (eng, store) =>
+                    resolveNoteSyncIssueSaveAsNew(eng, store, record.id),
+                  ),
+              })}
+              {renderActionButton({
+                testID: `sync-issue-discard-${record.id}`,
+                label: 'Discard',
+                accessibilityLabel: `Discard ${title}`,
+                variant: 'danger',
+                disabled: isBusy || !engine,
+                icon: <Trash2 size={14} color={colors.statusErr} strokeWidth={2} />,
+                onPress: () => handleDiscard(record),
+              })}
+            </>
+          ) : kind === 'note_retitle_conflict' || kind === 'note_name_collision' ? (
+            <>
+              {kind === 'note_retitle_conflict'
+                ? renderActionButton({
+                    testID: `sync-issue-rename-anyway-${record.id}`,
+                    label: 'Rename anyway',
+                    accessibilityLabel: `Rename anyway for ${title}`,
+                    variant: 'primary',
+                    disabled: isBusy || !engine,
+                    busy: busyKey === 'rename_anyway',
+                    icon: <PenLine size={14} color={colors.accentFg} strokeWidth={2} />,
+                    onPress: () => {
+                      if (!engine || busyIds[record.id]) {
+                        return;
+                      }
+                      void runItemAction(record.id, 'rename_anyway', async () => {
+                        await resolveNoteRetitleRenameAnyway(engine, record.id);
+                        invalidateDomainQueries('note');
+                      });
+                    },
+                  })
+                : suggestedTitle
+                  ? renderActionButton({
+                      testID: `sync-issue-use-suggested-title-${record.id}`,
+                      label: `Use “${suggestedTitle}”`,
+                      accessibilityLabel: `Rename to ${suggestedTitle}`,
+                      variant: 'primary',
+                      disabled: isBusy || !engine,
+                      busy: busyKey === 'use_suggested_title',
+                      icon: <PenLine size={14} color={colors.accentFg} strokeWidth={2} />,
+                      onPress: () => {
+                        if (!engine || busyIds[record.id]) {
+                          return;
+                        }
+                        void runItemAction(record.id, 'use_suggested_title', async () => {
+                          await resolveNoteRetitleWithTitle(engine, record.id, suggestedTitle);
+                          invalidateDomainQueries('note');
+                        });
+                      },
+                    })
+                  : null}
+              {renderActionButton({
+                testID: `sync-issue-discard-${record.id}`,
+                label: 'Keep old name',
+                accessibilityLabel: `Discard rename of ${title}`,
+                variant: 'danger',
+                disabled: isBusy || !engine,
+                icon: <Trash2 size={14} color={colors.statusErr} strokeWidth={2} />,
+                onPress: () => handleDiscard(record),
+              })}
+            </>
+          ) : kind === 'note_delete_share_hold' ? (
+            <>
+              {renderActionButton({
+                testID: `sync-issue-delete-anyway-${record.id}`,
+                label: 'Delete anyway',
+                accessibilityLabel: `Delete ${title} anyway`,
+                variant: 'danger',
+                disabled: isBusy || !engine,
+                busy: busyKey === 'delete_anyway',
+                icon: <Trash2 size={14} color={colors.statusErr} strokeWidth={2} />,
+                onPress: () => {
+                  if (!engine || busyIds[record.id]) {
+                    return;
+                  }
+                  void runItemAction(record.id, 'delete_anyway', async () => {
+                    await confirmNoteDeleteRevokesShares(engine, record.id);
+                    invalidateDomainQueries('note');
+                  });
+                },
+              })}
+              {renderActionButton({
+                testID: `sync-issue-keep-note-${record.id}`,
+                label: 'Keep note',
+                accessibilityLabel: `Keep ${title}`,
+                variant: 'outline',
+                disabled: isBusy || !engine,
+                onPress: () => handleDiscard(record),
+              })}
+            </>
           ) : (
             <>
               {kind !== 'generic_conflict' && !isSnoozeExpired ? (
@@ -1862,9 +2335,9 @@ export function SyncIssuesSheet({
               : 'All queued changes are clear'}
           </Text>
         </View>
-        <Pressable
+        <SheetDismissPressable
           testID="sync-issues-close"
-          onPress={onClose}
+          onFallbackPress={onClose}
           accessibilityRole="button"
           accessibilityLabel="Close Sync issues"
           hitSlop={8}
@@ -1877,7 +2350,7 @@ export function SyncIssuesSheet({
           ]}
         >
           <X size={18} color={colors.textSecondary} strokeWidth={2} />
-        </Pressable>
+        </SheetDismissPressable>
       </View>
       <HairlineDivider />
 
@@ -1918,9 +2391,9 @@ export function SyncIssuesSheet({
           <Text style={[typography.bodyMedium, { color: colors.textPrimary }]}>
             All sync issues resolved
           </Text>
-          <Pressable
+          <SheetDismissPressable
             testID="sync-issues-done"
-            onPress={onClose}
+            onFallbackPress={onClose}
             accessibilityRole="button"
             accessibilityLabel="Done"
             style={({ pressed }) => [
@@ -1935,152 +2408,56 @@ export function SyncIssuesSheet({
             <Text style={[typography.caption, styles.btnTextStrong, { color: colors.accentFg }]}>
               Done
             </Text>
-          </Pressable>
+          </SheetDismissPressable>
         </View>
       ) : (
-        <ScrollView
+        <SwipeDismissSheetScrollView
           testID="sync-issues-list"
           keyboardShouldPersistTaps="handled"
           contentContainerStyle={{
             paddingVertical: isTabletInsetCards ? spacing.md : 0,
-            paddingBottom: isPhone ? Math.max(insets.bottom, spacing.lg) : spacing.lg,
+            paddingBottom: spacing.lg,
           }}
         >
           {issues.map(renderIssueItem)}
-        </ScrollView>
+        </SwipeDismissSheetScrollView>
       )}
     </>
   );
 
-  if (isPhone) {
-    const phoneNode = (
-      <View
-        testID={testID}
-        accessibilityViewIsModal
-        style={styles.phoneBackdropWrap}
-      >
-        <Pressable
-          testID="sync-issues-backdrop"
-          onPress={onClose}
-          accessibilityRole="button"
-          accessibilityLabel="Close Sync issues"
-          style={[StyleSheet.absoluteFill, { backgroundColor: colors.overlayScrim }]}
-        />
-        <View
-          testID="sync-issues-phone-sheet"
-          style={[
-            styles.phoneSheet,
-            {
-              backgroundColor: colors.bgCanvas,
-              borderTopColor: colors.borderHairline,
-              borderTopLeftRadius: radii.xl,
-              borderTopRightRadius: radii.xl,
-              borderBottomLeftRadius: 0,
-              borderBottomRightRadius: 0,
-              marginTop: insets.top + spacing.lg,
-              paddingLeft: insets.left,
-              paddingRight: insets.right,
-            },
-          ]}
-        >
-          {sheetBody}
-        </View>
-      </View>
-    );
-
-    if (embedded) {
-      return phoneNode;
-    }
-
-    return (
-      <Modal
-        visible
-        transparent
-        animationType="fade"
-        supportedOrientations={MODAL_SUPPORTED_ORIENTATIONS}
-        onRequestClose={onClose}
-      >
-        {phoneNode}
-      </Modal>
-    );
-  }
-
-  const tabletSurfaceStyle = resolveTabletSheetSurfaceStyle(
-    surface,
-    colors,
-    shadows,
-    radii,
-  );
-
-  const tabletNode = (
-    <View
-      testID={testID}
-      accessibilityViewIsModal
-      style={[
-        styles.tabletBackdropWrap,
-        {
-          paddingTop: Math.max(insets.top, spacing.lg),
-          paddingBottom: Math.max(insets.bottom, spacing.lg),
-          paddingLeft: Math.max(insets.left, spacing.lg),
-          paddingRight: Math.max(insets.right, spacing.lg),
-        },
-      ]}
-    >
-      <Pressable
-        testID="sync-issues-backdrop"
-        onPress={onClose}
-        accessibilityRole="button"
-        accessibilityLabel="Close Sync issues"
-        style={[StyleSheet.absoluteFill, { backgroundColor: colors.overlayScrim }]}
-      />
-      <View
-        testID="sync-issues-tablet-sheet"
-        style={[styles.tabletSheet, tabletSurfaceStyle]}
-      >
-        {sheetBody}
-      </View>
-    </View>
-  );
-
-  if (embedded) {
-    return tabletNode;
-  }
-
   return (
-    <Modal
-      visible
-      transparent
-      animationType="fade"
-      supportedOrientations={MODAL_SUPPORTED_ORIENTATIONS}
-      onRequestClose={onClose}
+    <SwipeDismissSheet
+      visible={visible}
+      onDismiss={onClose}
+      testID={testID}
+      sheetTestID={isPhone ? 'sync-issues-phone-sheet' : 'sync-issues-tablet-sheet'}
+      backdropAccessibilityLabel="Close Sync issues"
+      tabletMaxWidth={600}
+      maxHeightRatio={isPhone ? 0.88 : 0.85}
+      avoidKeyboard={false}
+      // Inset & Cards keeps item cards (`bgElevated`) lifted off a subtle sheet.
+      sheetStyle={isTabletInsetCards ? { backgroundColor: colors.bgSubtle } : undefined}
     >
-      {tabletNode}
-    </Modal>
+      {sheetBody}
+    </SwipeDismissSheet>
   );
 }
 
+/**
+ * A Pressable that closes the enclosing `SwipeDismissSheet` with its normal close
+ * animation (the sheet then calls `onDismiss`), or calls `onFallbackPress` outside one.
+ */
+function SheetDismissPressable({
+  onFallbackPress,
+  ...props
+}: Omit<React.ComponentProps<typeof Pressable>, 'onPress'> & {
+  readonly onFallbackPress: () => void;
+}) {
+  const sheet = useSwipeDismissSheet();
+  return <Pressable {...props} onPress={() => (sheet ? sheet.dismiss() : onFallbackPress())} />;
+}
+
 const styles = StyleSheet.create({
-  phoneBackdropWrap: {
-    flex: 1,
-    justifyContent: 'flex-end',
-  },
-  phoneSheet: {
-    width: '100%',
-    maxHeight: '88%',
-    borderTopWidth: 1,
-    overflow: 'hidden',
-  },
-  tabletBackdropWrap: {
-    flex: 1,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  tabletSheet: {
-    width: '100%',
-    maxWidth: 600,
-    maxHeight: '85%',
-    overflow: 'hidden',
-  },
   sheetHeader: {
     flexDirection: 'row',
     alignItems: 'center',

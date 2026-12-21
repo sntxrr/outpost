@@ -7,16 +7,48 @@ const { AndroidConfig, withAndroidManifest, withInfoPlist } = require('@expo/con
 const IOS_BACKGROUND_MAIL_TASK_IDENTIFIER = 'com.expo.modules.backgroundtask.processing';
 
 /**
- * Wave 1 declares only `processing` for the 24-hour background queued-mail flush.
- * Remote push (`remote-notification`) arrives in Wave 2.
+ * `processing` runs the background queued-mail flush and periodic refresh.
+ * `audio` keeps Drive audio playing on the lock screen (expo-audio, Wave 3).
+ * Background `tus` uploads and `Available Offline` downloads use background
+ * URLSessions, which need no UIBackgroundModes entry.
  */
-const IOS_ALLOWED_BACKGROUND_MODES = ['processing'];
+const IOS_ALLOWED_BACKGROUND_MODES = ['processing', 'audio'];
 
 const IOS_CAMERA_USAGE_DESCRIPTION =
   'Outpost uses the camera to scan Mobile Pairing QR codes and capture photos for emails and contacts.';
 
 const IOS_PHOTO_LIBRARY_USAGE_DESCRIPTION =
   'Outpost accesses your photo library to attach inline photos to emails and set contact photos.';
+
+/**
+ * Asked only when the user records a video to upload to Drive. Android keeps
+ * RECORD_AUDIO blocked: its system camera app records sound on its own.
+ */
+const IOS_MICROPHONE_USAGE_DESCRIPTION =
+  'Outpost uses the microphone only to record sound when you capture a video to upload to Drive.';
+
+/**
+ * Event location → Maps chooser probes these with `canOpenURL` (Apple Maps
+ * `maps://` is always available and needs no declaration).
+ */
+const IOS_MAPS_QUERY_SCHEMES = ['comgooglemaps', 'waze'];
+
+/**
+ * Permissions Wave 3 needs on Android:
+ * - RUN_USER_INITIATED_JOBS: Android 14+ User-Initiated Data Transfer jobs for
+ *   `tus` uploads and `Available Offline` downloads (outpost-tus).
+ * - FOREGROUND_SERVICE + FOREGROUND_SERVICE_DATA_SYNC: the WorkManager
+ *   foreground-service fallback for those transfers below Android 14.
+ * - FOREGROUND_SERVICE_MEDIA_PLAYBACK: expo-audio lock-screen playback.
+ * - ACCESS_NETWORK_STATE: JobScheduler network constraints (required on API 34+).
+ */
+const ANDROID_REQUIRED_PERMISSIONS = [
+  'android.permission.RUN_USER_INITIATED_JOBS',
+  'android.permission.FOREGROUND_SERVICE',
+  'android.permission.FOREGROUND_SERVICE_DATA_SYNC',
+  'android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK',
+  'android.permission.ACCESS_NETWORK_STATE',
+];
 
 /**
  * Restricted Android permissions that must never be requested by Outpost or
@@ -50,6 +82,8 @@ const ANDROID_LINK_INTENT_QUERIES = [
   { action: 'android.intent.action.SENDTO', scheme: 'smsto' },
   { action: 'android.intent.action.SENDTO', scheme: 'sms' },
   { action: 'android.intent.action.SENDTO', scheme: 'mailto' },
+  // Event location → installed Maps apps (`geo:0,0?q=...`).
+  { action: 'android.intent.action.VIEW', scheme: 'geo' },
 ];
 
 function mergeUniqueStrings(existing, required) {
@@ -61,20 +95,26 @@ function mergeUniqueStrings(existing, required) {
 }
 
 function applyIosBackgroundAndPermissionInfoPlist(infoPlist) {
-  const nextInfoPlist = {
+  let backgroundModes = infoPlist.UIBackgroundModes;
+  for (const mode of IOS_ALLOWED_BACKGROUND_MODES) {
+    backgroundModes = mergeUniqueStrings(backgroundModes, mode);
+  }
+  let querySchemes = infoPlist.LSApplicationQueriesSchemes;
+  for (const scheme of IOS_MAPS_QUERY_SCHEMES) {
+    querySchemes = mergeUniqueStrings(querySchemes, scheme);
+  }
+  return {
     ...infoPlist,
-    UIBackgroundModes: mergeUniqueStrings(infoPlist.UIBackgroundModes, 'processing'),
+    UIBackgroundModes: backgroundModes,
     BGTaskSchedulerPermittedIdentifiers: mergeUniqueStrings(
       infoPlist.BGTaskSchedulerPermittedIdentifiers,
       IOS_BACKGROUND_MAIL_TASK_IDENTIFIER,
     ),
+    LSApplicationQueriesSchemes: querySchemes,
     NSCameraUsageDescription: IOS_CAMERA_USAGE_DESCRIPTION,
     NSPhotoLibraryUsageDescription: IOS_PHOTO_LIBRARY_USAGE_DESCRIPTION,
+    NSMicrophoneUsageDescription: IOS_MICROPHONE_USAGE_DESCRIPTION,
   };
-
-  delete nextInfoPlist.NSMicrophoneUsageDescription;
-
-  return nextInfoPlist;
 }
 
 function ensureIntentQuery(intents, { action, scheme }) {
@@ -129,10 +169,20 @@ function applyAndroidPermissionHygieneManifest(androidManifest) {
       },
     });
   }
+  for (const permission of ANDROID_REQUIRED_PERMISSIONS) {
+    const alreadyActive = keptUses.some(
+      (entry) =>
+        entry?.$?.['android:name'] === permission && entry?.$?.['tools:node'] !== 'remove',
+    );
+    if (!alreadyActive) {
+      keptUses.push({ $: { 'android:name': permission } });
+    }
+  }
   manifestWithTools.manifest['uses-permission'] = keptUses;
   manifestWithTools.manifest['uses-permission-sdk-23'] = keptUsesSdk23;
 
-  // Ensure Android 11+ <queries> declares ACTION_DIAL (tel:) and SENDTO (sms:/smsto:/mailto:).
+  // Ensure Android 11+ <queries> declares ACTION_DIAL (tel:), SENDTO (sms:/smsto:/mailto:),
+  // and VIEW (geo:) for the Maps chooser.
   if (!Array.isArray(manifestWithTools.manifest.queries) || manifestWithTools.manifest.queries.length === 0) {
     manifestWithTools.manifest.queries = [{ intent: [] }];
   }
@@ -164,9 +214,12 @@ function withOutpostPermissions(config) {
 module.exports = {
   ANDROID_BLOCKED_PERMISSIONS,
   ANDROID_LINK_INTENT_QUERIES,
+  ANDROID_REQUIRED_PERMISSIONS,
   IOS_ALLOWED_BACKGROUND_MODES,
   IOS_BACKGROUND_MAIL_TASK_IDENTIFIER,
   IOS_CAMERA_USAGE_DESCRIPTION,
+  IOS_MAPS_QUERY_SCHEMES,
+  IOS_MICROPHONE_USAGE_DESCRIPTION,
   IOS_PHOTO_LIBRARY_USAGE_DESCRIPTION,
   applyAndroidPermissionHygieneManifest,
   applyIosBackgroundAndPermissionInfoPlist,

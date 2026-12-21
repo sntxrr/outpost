@@ -132,17 +132,18 @@ type PillarCounts struct {
 
 // Result summarizes a completed seed run.
 type Result struct {
-	Mode           string       `json:"mode,omitempty"`
-	DataDir        string       `json:"data_dir"`
-	UserID         string       `json:"user_id"`
-	WorkspaceID    string       `json:"workspace_id"`
-	Email          string       `json:"email"`
-	Username       string       `json:"username"`
-	Password       string       `json:"password,omitempty"`
-	Anchor         string       `json:"anchor,omitempty"`
-	MailAccountID  string       `json:"mail_account_id,omitempty"`
-	Counts         PillarCounts `json:"counts"`
-	SQLiteBusyLogs int64        `json:"sqlite_busy_logs"`
+	Mode              string       `json:"mode,omitempty"`
+	DataDir           string       `json:"data_dir"`
+	UserID            string       `json:"user_id"`
+	WorkspaceID       string       `json:"workspace_id"`
+	Email             string       `json:"email"`
+	Username          string       `json:"username"`
+	Password          string       `json:"password,omitempty"`
+	ShareLinkPassword string       `json:"share_link_password,omitempty"`
+	Anchor            string       `json:"anchor,omitempty"`
+	MailAccountID     string       `json:"mail_account_id,omitempty"`
+	Counts            PillarCounts `json:"counts"`
+	SQLiteBusyLogs    int64        `json:"sqlite_busy_logs"`
 	// PeakHeapBytes and PeakSysBytes are the highest Go runtime MemStats values
 	// sampled at stage boundaries (a lower bound; measure OS RSS externally for
 	// true peak resident memory).
@@ -498,10 +499,10 @@ func collectCounts(ctx context.Context, store *db.Store, workspaceID string) (Pi
 		dest  *int64
 		query string
 	}{
-		{&c.DriveFiles, `SELECT COUNT(*) FROM drive_items WHERE workspace_id = ? AND kind = 'file' AND rel_path NOT LIKE 'Notes/%'`},
-		{&c.DriveFolders, `SELECT COUNT(*) FROM drive_items WHERE workspace_id = ? AND kind = 'folder'`},
+		{&c.DriveFiles, `SELECT COUNT(*) FROM drive_items WHERE workspace_id = ? AND kind = 'file' AND rel_path NOT LIKE 'Notes/%' AND rel_path NOT LIKE '.trash/%'`},
+		{&c.DriveFolders, `SELECT COUNT(*) FROM drive_items WHERE workspace_id = ? AND kind = 'folder' AND rel_path <> '.trash' AND rel_path NOT LIKE '.trash/%'`},
 		{&c.DriveFTSRows, `SELECT COUNT(*) FROM drive_fts_entries WHERE workspace_id = ?`},
-		{&c.Notes, `SELECT COUNT(*) FROM note_metadata WHERE workspace_id = ?`},
+		{&c.Notes, `SELECT COUNT(*) FROM indexed_note_metadata WHERE workspace_id = ?`},
 		{&c.NotesFTSRows, `SELECT COUNT(*) FROM notes_fts_entries WHERE workspace_id = ?`},
 		{&c.Calendars, `SELECT COUNT(*) FROM calendars WHERE workspace_id = ?`},
 		{&c.CalendarEvents, `SELECT COUNT(*) FROM calendar_events WHERE workspace_id = ?`},

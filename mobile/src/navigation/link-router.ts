@@ -9,7 +9,8 @@ import type React from 'react';
 import { useEffect, useLayoutEffect, useRef, useSyncExternalStore } from 'react';
 
 import { CALENDAR_QUERY_KEYS } from '../screens/calendar/query-keys';
-import type { CacheStore } from '../storage';
+import type { TaskResource } from '../screens/tasks/types';
+import type { CacheStore, DurableNotesStagingStore } from '../storage';
 import type { AppId } from './apps';
 import { openComposer, parseMailtoUrl, type ComposerSeed } from './composer-bus';
 
@@ -20,15 +21,14 @@ export const OUTPOST_LINK_SCHEMES = [
 
 export const DEFAULT_OUTPOST_LINK_SCHEME = OUTPOST_LINK_SCHEMES[0];
 
-/** Apps built with native mobile screens in Wave 1 (retained for backward compatibility). */
-export const WAVE1_BUILT_APPS: readonly AppId[] = ['email', 'contacts'] as const;
-
-/** Apps built as live in-app link overlay targets (Wave 1 + Wave 2 Calendar & Tasks). */
+/** All six Outpost Apps built as live in-app link overlay targets (Wave 1 + Wave 2 + Wave 3). */
 export const BUILT_LINK_APPS: readonly AppId[] = [
   'email',
   'contacts',
   'calendar',
   'tasks',
+  'notes',
+  'drive',
 ] as const;
 
 export type BuiltLinkTargetKind =
@@ -36,9 +36,10 @@ export type BuiltLinkTargetKind =
   | 'email-message'
   | 'contact'
   | 'calendar-event'
-  | 'task';
-export type UnbuiltLinkTargetKind = 'note' | 'drive-file';
-export type WorkspaceLinkTargetKind = BuiltLinkTargetKind | UnbuiltLinkTargetKind;
+  | 'task'
+  | 'note'
+  | 'drive-file';
+export type WorkspaceLinkTargetKind = BuiltLinkTargetKind;
 
 export interface WorkspaceLinkTarget {
   readonly kind: WorkspaceLinkTargetKind;
@@ -57,6 +58,18 @@ export interface WorkspaceLinkTarget {
   readonly uid?: string;
   readonly occurrence?: string;
   readonly date?: string;
+  /** Optional Drive/Note parent folder ID hint. */
+  readonly parentId?: string;
+  /** True when a Drive link explicitly targets a folder. */
+  readonly isFolder?: boolean;
+  /** True when a Drive link targets a hidden item (dotfile / hidden folder). */
+  readonly hidden?: boolean;
+  /** Optional Workspace-relative path for Note or Drive targets. */
+  readonly relPath?: string;
+  /** True when resolved inside the Workspace Notes tree. */
+  readonly inNoteFolder?: boolean;
+  /** Optional `[[wikilink]]` title/path target to resolve to a Note ID on open. */
+  readonly wikilinkTarget?: string;
   /** Optional destination App sub-view (e.g. `'trash'` or `'archive'`) when promoting via `"Open in <App>"`. */
   readonly view?: 'trash' | 'archive';
   /** Canonical Workspace path (e.g. `/mail/messages/msg_1`). */
@@ -85,30 +98,34 @@ export type OverlayTargetStatus =
   | 'offline'
   | 'error';
 
+export type OverlayTrashApp = 'calendar' | 'tasks' | 'notes' | 'drive';
+
 export interface OverlayTargetResolution {
   readonly status: OverlayTargetStatus;
   /** Optional human-readable destination when `status === 'moved'` (e.g. `"Archive"`). */
   readonly movedToLabel?: string;
-  /** Optional updated target if resolved via Message-ID or Calendar UID healing. */
+  /** Optional updated target if resolved via Message-ID, Calendar UID, or `resolve-item-link` healing. */
   readonly resolvedTarget?: WorkspaceLinkTarget;
   /** Optional custom explanation shown in the status notice. */
   readonly message?: string;
   /** Optional non-blocking toast shown over the overlay (e.g. In Trash toast or UID-healed notice). */
   readonly toastMessage?: string;
   /** Optional Trash App view destination when `status === 'trashed'` so the host can offer a Trash jump. */
-  readonly trashView?: 'calendar' | 'tasks';
+  readonly trashView?: OverlayTrashApp;
   /** True when rendering a cached offline copy while disconnected. */
   readonly offlineCached?: boolean;
 }
 
 export interface OverlayDetailEntry {
   readonly entryId: string;
+  /** Original target kind used to keep the mounted overlay host stable across cross-App healing. */
+  readonly rendererKind: BuiltLinkTargetKind;
   readonly target: WorkspaceLinkTarget;
   readonly status: OverlayTargetStatus;
   readonly movedToLabel?: string;
   readonly statusMessage?: string;
   readonly toastMessage?: string;
-  readonly trashView?: 'calendar' | 'tasks';
+  readonly trashView?: OverlayTrashApp;
   readonly offlineCached?: boolean;
   readonly openedAtSeq: number;
 }
@@ -122,6 +139,12 @@ export interface OverlayDetailRenderProps {
     options?: OpenInAppLinkOptions,
   ) => OpenInAppLinkResult;
   readonly onClose: () => void;
+  /**
+   * Optional close guard invoked before Back, Close, backdrop tap, or phone swipe-dismiss
+   * pops this overlay (e.g. flushing/conflict-checking an edited Markdown file). Return
+   * `false` to keep the overlay open.
+   */
+  readonly onRegisterBeforeClose?: (guard: (() => boolean | Promise<boolean>) | null) => void;
 }
 
 export type OverlayDetailRenderer = (props: OverlayDetailRenderProps) => React.ReactNode;
@@ -146,17 +169,8 @@ export type OpenInAppLinkResult =
     }
   | {
       readonly handled: false;
-      readonly reason: 'unbuilt_app';
-      readonly target: WorkspaceLinkTarget;
-    }
-  | {
-      readonly handled: false;
       readonly reason: 'invalid_link';
     };
-
-export function isWave1BuiltApp(appId: AppId): boolean {
-  return (WAVE1_BUILT_APPS as readonly string[]).includes(appId);
-}
 
 export function isBuiltLinkApp(appId: AppId): boolean {
   return (BUILT_LINK_APPS as readonly string[]).includes(appId);
@@ -168,7 +182,9 @@ export function isBuiltLinkTargetKind(kind: WorkspaceLinkTargetKind): kind is Bu
     kind === 'email-message' ||
     kind === 'contact' ||
     kind === 'calendar-event' ||
-    kind === 'task'
+    kind === 'task' ||
+    kind === 'note' ||
+    kind === 'drive-file'
   );
 }
 
@@ -225,6 +241,7 @@ function buildCanonicalPath(
     readonly uid?: string;
     readonly occurrence?: string;
     readonly date?: string;
+    readonly isFolder?: boolean;
   },
 ): string {
   const safeId = encodeURIComponent(id);
@@ -249,7 +266,7 @@ function buildCanonicalPath(
     case 'note':
       return `/notes/${safeId}`;
     case 'drive-file':
-      return `/drive/files/${safeId}`;
+      return extra.isFolder ? `/drive/folders/${safeId}` : `/drive/files/${safeId}`;
   }
 }
 
@@ -366,7 +383,7 @@ function parseWorkspacePath(
     };
   }
 
-  // Wave 2/3 unbuilt App routes
+  // Wave 2/3 App routes (Tasks, Calendar, Notes, Drive)
   if (head === 'tasks') {
     const id =
       segments.length === 2
@@ -431,21 +448,30 @@ function parseWorkspacePath(
   }
 
   if (head === 'drive') {
+    const isFolderRoute =
+      segments.length === 3 && (second === 'folders' || second === 'folder');
     const id =
       segments.length === 2
         ? segments[1]
-        : segments.length === 3 && (second === 'files' || second === 'file')
+        : segments.length === 3 &&
+            (second === 'files' ||
+              second === 'file' ||
+              second === 'folders' ||
+              second === 'folder')
           ? segments[2]
           : undefined;
     if (!isValidItemId(id)) {
       return null;
     }
+    const parentId = params.get('parent_id') ?? params.get('folder') ?? undefined;
     return {
       kind: 'drive-file',
       appId: 'drive',
       id,
       ...(label ? { label } : {}),
-      canonicalPath: buildCanonicalPath('drive-file', id, {}),
+      ...(parentId ? { parentId } : {}),
+      ...(isFolderRoute ? { isFolder: true } : {}),
+      canonicalPath: buildCanonicalPath('drive-file', id, { isFolder: isFolderRoute }),
     };
   }
 
@@ -553,13 +579,26 @@ function parseItemLinkUri(rawUrl: string, label?: string): WorkspaceLinkTarget |
         canonicalPath: buildCanonicalPath('note', decodedId, {}),
       };
     case 'file':
-    case 'drive':
+    case 'drive': {
+      const parentId = params.get('parent_id') ?? params.get('folder') ?? undefined;
       return {
         kind: 'drive-file',
         appId: 'drive',
         id: decodedId,
         ...(label ? { label } : {}),
+        ...(parentId ? { parentId } : {}),
         canonicalPath: buildCanonicalPath('drive-file', decodedId, {}),
+      };
+    }
+    case 'folder':
+    case 'drive-folder':
+      return {
+        kind: 'drive-file',
+        appId: 'drive',
+        id: decodedId,
+        isFolder: true,
+        ...(label ? { label } : {}),
+        canonicalPath: buildCanonicalPath('drive-file', decodedId, { isFolder: true }),
       };
     default:
       return null;
@@ -658,6 +697,27 @@ export function parseOutpostLink(
 }
 
 /**
+ * Builds a `WorkspaceLinkTarget` for a `[[wikilink]]` title/path target (as emitted by
+ * `NativeMarkdownView.onPressNoteLink`), distinct from resolved Note IDs so titles are
+ * never misclassified by ID prefix heuristics.
+ */
+export function createNoteWikilinkTarget(
+  wikilinkTarget: string,
+  alias?: string,
+): WorkspaceLinkTarget {
+  const clean = wikilinkTarget.trim();
+  const displayLabel = alias?.trim() || clean;
+  return {
+    kind: 'note',
+    appId: 'notes',
+    id: clean,
+    wikilinkTarget: clean,
+    ...(displayLabel ? { label: displayLabel } : {}),
+    canonicalPath: buildCanonicalPath('note', clean, {}),
+  };
+}
+
+/**
  * Builds the canonical `com.tumbleweedlabs.outpost://open?path=...` deep link
  * for a `WorkspaceLinkTarget` or relative Workspace path.
  */
@@ -706,12 +766,11 @@ export function getOverlayDetailStack(): readonly OverlayDetailEntry[] {
 }
 
 /**
- * Parses and dispatches an Outpost link or target:
+ * Parses and dispatches an Outpost link or target across all six Workspace Apps:
  * - `mailto:` -> opens the global Email composer via `composer-bus`.
- * - Wave 1 built item (`email-thread`, `email-message`, `contact`) -> pushes an
- *   entry onto the overlay detail stack on top of the current screen.
- * - Wave 2/3 unbuilt item (`task`, `calendar-event`, `note`, `drive-file`) ->
- *   returns `{ handled: false, reason: 'unbuilt_app', target }` safely.
+ * - Any Workspace item (`email-thread`, `email-message`, `contact`, `calendar-event`,
+ *   `task`, `note`, `drive-file`) -> pushes an entry onto the overlay detail stack on top
+ *   of the current screen.
  */
 export function openInAppLink(
   input: string | WorkspaceLinkTarget,
@@ -726,15 +785,9 @@ export function openInAppLink(
       openComposer(parsed.seed);
       return { handled: true, action: 'composer', seed: parsed.seed };
     }
-    if (!parsed.built) {
-      return { handled: false, reason: 'unbuilt_app', target: parsed.target };
-    }
     return pushOverlayTarget(parsed.target, options);
   }
 
-  if (!isBuiltLinkApp(input.appId)) {
-    return { handled: false, reason: 'unbuilt_app', target: input };
-  }
   const target: WorkspaceLinkTarget =
     options?.label && !input.label ? { ...input, label: options.label } : input;
   return pushOverlayTarget(target, options);
@@ -747,6 +800,7 @@ function pushOverlayTarget(
   const seq = nextOverlaySeq++;
   const entry: OverlayDetailEntry = {
     entryId: `overlay_${seq}_${target.kind}_${target.id}`,
+    rendererKind: target.kind,
     target,
     status: options?.initialStatus ?? 'ready',
     ...(options?.movedToLabel ? { movedToLabel: options.movedToLabel } : {}),
@@ -867,7 +921,8 @@ export function clearPendingOpenInAppTargets(): void {
 
 export type OverlayCalendarEventDocument = components['schemas']['CalendarEventDocument'];
 export type OverlayCalendarTrashItem = components['schemas']['CalendarTrashItemResource'];
-export type OverlayTaskResource = components['schemas']['TaskResource'];
+export type OverlayTaskResource = TaskResource;
+export type OverlayDriveItem = components['schemas']['Item'];
 export type OverlayItemLinkResolution = components['schemas']['ItemLinkResolution'];
 
 export const OFFLINE_UNAVAILABLE_OVERLAY_MESSAGE = "Can't open this offline";
@@ -1849,6 +1904,926 @@ export async function resolveTaskOverlayTarget(
   return {
     kind: 'deleted',
     message: 'This task was deleted.',
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Wave 3 Note & Drive overlay target resolution (web parity + resolve-item-link)
+// ---------------------------------------------------------------------------
+
+export type NoteOverlayResolution =
+  | {
+      readonly kind: 'live';
+      readonly noteId: string;
+      readonly title: string;
+      readonly parentId?: string;
+      readonly relPath?: string;
+      readonly resolvedTarget: WorkspaceLinkTarget;
+    }
+  | {
+      readonly kind: 'healed';
+      readonly previousId: string;
+      readonly noteId: string;
+      readonly title: string;
+      readonly parentId?: string;
+      readonly relPath?: string;
+      readonly resolvedTarget: WorkspaceLinkTarget;
+      readonly message: string;
+    }
+  | {
+      readonly kind: 'moved-to-drive';
+      readonly item: OverlayDriveItem;
+      readonly isFolder: boolean;
+      readonly hidden: boolean;
+      readonly resolvedTarget: WorkspaceLinkTarget;
+      readonly movedToLabel: string;
+      readonly message: string;
+    }
+  | {
+      readonly kind: 'resolved-as-drive';
+      readonly item: OverlayDriveItem;
+      readonly isFolder: boolean;
+      readonly hidden: boolean;
+      readonly resolvedTarget: WorkspaceLinkTarget;
+    }
+  | {
+      readonly kind: 'cached-offline';
+      readonly noteId: string;
+      readonly title: string;
+      readonly parentId?: string;
+      readonly relPath?: string;
+      readonly resolvedTarget: WorkspaceLinkTarget;
+      readonly message: string;
+    }
+  | {
+      readonly kind: 'trashed';
+      readonly trashView: 'notes';
+      readonly trashTitle?: string;
+      readonly resolvedTarget: WorkspaceLinkTarget;
+      readonly message: string;
+    }
+  | {
+      readonly kind: 'deleted';
+      readonly message: string;
+    }
+  | {
+      readonly kind: 'offline-unavailable';
+      readonly message: string;
+    }
+  | {
+      readonly kind: 'error';
+      readonly status?: number;
+      readonly message: string;
+    };
+
+export type DriveOverlayResolution =
+  | {
+      readonly kind: 'live';
+      readonly item: OverlayDriveItem;
+      readonly isFolder: boolean;
+      readonly hidden: boolean;
+      readonly resolvedTarget: WorkspaceLinkTarget;
+    }
+  | {
+      readonly kind: 'healed';
+      readonly previousId: string;
+      readonly item: OverlayDriveItem;
+      readonly isFolder: boolean;
+      readonly hidden: boolean;
+      readonly resolvedTarget: WorkspaceLinkTarget;
+      readonly movedToLabel?: string;
+      readonly message: string;
+    }
+  | {
+      readonly kind: 'resolved-as-note';
+      readonly noteId: string;
+      readonly title: string;
+      readonly parentId?: string;
+      readonly relPath?: string;
+      readonly resolvedTarget: WorkspaceLinkTarget;
+    }
+  | {
+      readonly kind: 'cached-offline';
+      readonly item: OverlayDriveItem;
+      readonly isFolder: boolean;
+      readonly resolvedTarget: WorkspaceLinkTarget;
+      readonly message: string;
+    }
+  | {
+      readonly kind: 'trashed';
+      readonly trashView: 'drive';
+      readonly isFolder: boolean;
+      readonly trashTitle?: string;
+      readonly resolvedTarget: WorkspaceLinkTarget;
+      readonly message: string;
+    }
+  | {
+      readonly kind: 'deleted';
+      readonly message: string;
+    }
+  | {
+      readonly kind: 'offline-unavailable';
+      readonly message: string;
+    }
+  | {
+      readonly kind: 'error';
+      readonly status?: number;
+      readonly message: string;
+    };
+
+export interface ResolveNoteOverlayParams {
+  readonly target: WorkspaceLinkTarget;
+  readonly apiClient?: OutpostApiClient | null;
+  readonly queryClient?: QueryClient | null;
+  readonly cacheStore?: CacheStore | null;
+  readonly notesStagingStore?: DurableNotesStagingStore | null;
+  readonly isOffline?: boolean;
+  readonly signal?: AbortSignal;
+}
+
+export interface ResolveDriveOverlayParams {
+  readonly target: WorkspaceLinkTarget;
+  readonly apiClient?: OutpostApiClient | null;
+  readonly queryClient?: QueryClient | null;
+  readonly cacheStore?: CacheStore | null;
+  readonly isOffline?: boolean;
+  readonly signal?: AbortSignal;
+}
+
+function enrichNoteTarget(
+  target: WorkspaceLinkTarget,
+  fields: {
+    readonly id?: string;
+    readonly label?: string;
+    readonly parentId?: string;
+    readonly relPath?: string;
+    readonly inNoteFolder?: boolean;
+    readonly view?: 'trash' | 'archive';
+  },
+): WorkspaceLinkTarget {
+  const id = fields.id || target.id;
+  const label = fields.label || target.label;
+  const parentId = fields.parentId ?? target.parentId;
+  const relPath = fields.relPath ?? target.relPath;
+  return {
+    ...target,
+    kind: 'note',
+    appId: 'notes',
+    id,
+    wikilinkTarget: undefined,
+    isFolder: undefined,
+    ...(label ? { label } : {}),
+    ...(parentId ? { parentId } : {}),
+    ...(relPath ? { relPath } : {}),
+    ...(fields.inNoteFolder !== undefined ? { inNoteFolder: fields.inNoteFolder } : {}),
+    ...(fields.view ? { view: fields.view } : {}),
+    canonicalPath: buildCanonicalPath('note', id, {}),
+  };
+}
+
+function enrichDriveTarget(
+  target: WorkspaceLinkTarget,
+  fields: {
+    readonly id?: string;
+    readonly label?: string;
+    readonly parentId?: string;
+    readonly isFolder?: boolean;
+    readonly hidden?: boolean;
+    readonly relPath?: string;
+    readonly view?: 'trash' | 'archive';
+  },
+): WorkspaceLinkTarget {
+  const id = fields.id || target.id;
+  const label = fields.label || target.label;
+  const parentId = fields.parentId !== undefined ? fields.parentId : target.parentId;
+  const isFolder = fields.isFolder !== undefined ? fields.isFolder : target.isFolder;
+  const hidden = fields.hidden !== undefined ? fields.hidden : target.hidden;
+  const relPath = fields.relPath ?? target.relPath;
+  return {
+    ...target,
+    kind: 'drive-file',
+    appId: 'drive',
+    id,
+    wikilinkTarget: undefined,
+    ...(label ? { label } : {}),
+    ...(parentId ? { parentId } : {}),
+    ...(isFolder !== undefined ? { isFolder } : {}),
+    ...(hidden !== undefined ? { hidden } : {}),
+    ...(relPath ? { relPath } : {}),
+    ...(fields.view ? { view: fields.view } : {}),
+    canonicalPath: buildCanonicalPath('drive-file', id, { isFolder }),
+  };
+}
+
+function normalizeWikilinkMatchKey(raw: string): string {
+  return raw
+    .trim()
+    .replace(/^\/+/, '')
+    .replace(/\.md$/iu, '')
+    .toLowerCase();
+}
+
+interface RawCachedNoteRow {
+  readonly note_id: string;
+  readonly title: string;
+  readonly name: string;
+  readonly path: string;
+  readonly rel_path: string;
+  readonly parent_id: string | null;
+  readonly in_note_folder: number;
+  readonly [key: string]: unknown;
+}
+
+async function lookupNoteInCacheDb(
+  cacheStore: CacheStore | null | undefined,
+  idOrWikilink: string,
+  isWikilink: boolean,
+): Promise<RawCachedNoteRow | null> {
+  if (!cacheStore) {
+    return null;
+  }
+  const clean = idOrWikilink.trim();
+  if (!clean) {
+    return null;
+  }
+  try {
+    if (!isWikilink) {
+      const byId = await cacheStore.withDatabase((db) =>
+        db.getFirst<RawCachedNoteRow>(
+          `SELECT note_id, title, name, path, rel_path, parent_id, in_note_folder
+           FROM notes_offline_text
+           WHERE note_id = ?
+           LIMIT 1`,
+          [clean],
+        ),
+      );
+      if (byId) {
+        return byId;
+      }
+      return null;
+    }
+
+    const bare = normalizeWikilinkMatchKey(clean);
+    const withMd = `${bare}.md`;
+    const rows = await cacheStore.withDatabase((db) =>
+      db.getAll<RawCachedNoteRow>(
+        `SELECT note_id, title, name, path, rel_path, parent_id, in_note_folder
+         FROM notes_offline_text
+         WHERE LOWER(title) = ?
+            OR LOWER(name) = ?
+            OR LOWER(name) = ?
+            OR LOWER(rel_path) = ?
+            OR LOWER(rel_path) = ?
+         ORDER BY modified_ms DESC
+         LIMIT 5`,
+        [bare, bare, withMd, bare, withMd],
+      ),
+    );
+    return rows[0] ?? null;
+  } catch {
+    return null;
+  }
+}
+
+async function lookupNoteOffline(
+  target: WorkspaceLinkTarget,
+  cacheStore?: CacheStore | null,
+): Promise<NoteOverlayResolution> {
+  const isWikilink = Boolean(target.wikilinkTarget);
+  const lookupKey = target.wikilinkTarget ?? target.id;
+  const cached = await lookupNoteInCacheDb(cacheStore, lookupKey, isWikilink);
+  if (!cached) {
+    return {
+      kind: 'offline-unavailable',
+      message: OFFLINE_UNAVAILABLE_OVERLAY_MESSAGE,
+    };
+  }
+  const title = cached.title || cached.name.replace(/\.md$/iu, '') || target.label || cached.note_id;
+  return {
+    kind: 'cached-offline',
+    noteId: cached.note_id,
+    title,
+    ...(cached.parent_id ? { parentId: cached.parent_id } : {}),
+    ...(cached.rel_path ? { relPath: cached.rel_path } : {}),
+    resolvedTarget: enrichNoteTarget(target, {
+      id: cached.note_id,
+      label: title,
+      parentId: cached.parent_id ?? undefined,
+      relPath: cached.rel_path || undefined,
+      inNoteFolder: Boolean(cached.in_note_folder),
+    }),
+    message: 'Showing cached copy offline',
+  };
+}
+
+function isDriveItemLike(value: unknown): value is OverlayDriveItem {
+  if (!value || typeof value !== 'object') {
+    return false;
+  }
+  const obj = value as Record<string, unknown>;
+  return (
+    typeof obj.id === 'string' &&
+    typeof obj.name === 'string' &&
+    (obj.kind === 'file' || obj.kind === 'folder')
+  );
+}
+
+function lookupDriveItemInQueryCache(
+  queryClient: QueryClient | null | undefined,
+  itemId: string,
+): OverlayDriveItem | null {
+  if (!queryClient) {
+    return null;
+  }
+  const exact = queryClient.getQueryData<OverlayDriveItem>(['drive', 'item', itemId]);
+  if (isDriveItemLike(exact)) {
+    return exact;
+  }
+  const allDriveQueries = queryClient.getQueriesData<unknown>({ queryKey: ['drive'] });
+  for (const [, data] of allDriveQueries) {
+    if (!data) {
+      continue;
+    }
+    if (isDriveItemLike(data) && data.id === itemId) {
+      return data;
+    }
+    if (Array.isArray(data)) {
+      const found = data.find((entry) => isDriveItemLike(entry) && entry.id === itemId);
+      if (found && isDriveItemLike(found)) {
+        return found;
+      }
+    }
+    if (typeof data === 'object') {
+      const obj = data as {
+        readonly items?: readonly unknown[];
+        readonly pages?: readonly { readonly items?: readonly unknown[] }[];
+      };
+      if (Array.isArray(obj.items)) {
+        const found = obj.items.find((entry) => isDriveItemLike(entry) && entry.id === itemId);
+        if (found && isDriveItemLike(found)) {
+          return found;
+        }
+      }
+      if (Array.isArray(obj.pages)) {
+        for (const page of obj.pages) {
+          if (Array.isArray(page?.items)) {
+            const found = page.items.find(
+              (entry: unknown) => isDriveItemLike(entry) && entry.id === itemId,
+            );
+            if (found && isDriveItemLike(found)) {
+              return found;
+            }
+          }
+        }
+      }
+    }
+  }
+  return null;
+}
+
+interface RawCachedDriveRow {
+  readonly item_id: string;
+  readonly parent_id: string | null;
+  readonly kind: string;
+  readonly name: string;
+  readonly path: string;
+  readonly size_bytes: number;
+  readonly starred: number;
+  readonly hidden: number;
+  readonly tags_json: string;
+  readonly modified_at: string;
+  readonly [key: string]: unknown;
+}
+
+async function lookupDriveItemInCacheDb(
+  cacheStore: CacheStore | null | undefined,
+  itemId: string,
+): Promise<OverlayDriveItem | null> {
+  if (!cacheStore) {
+    return null;
+  }
+  try {
+    const row = await cacheStore.withDatabase((db) =>
+      db.getFirst<RawCachedDriveRow>(
+        `SELECT item_id, parent_id, kind, name, path, size_bytes, starred, hidden, tags_json, modified_at
+         FROM drive_search_items
+         WHERE item_id = ?
+         LIMIT 1`,
+        [itemId],
+      ),
+    );
+    if (!row) {
+      return null;
+    }
+    const tags = safeJsonParseArray(row.tags_json);
+    return {
+      id: row.item_id,
+      name: row.name,
+      path: row.path,
+      kind: row.kind === 'folder' ? 'folder' : 'file',
+      size_bytes: Number(row.size_bytes) || 0,
+      starred: Boolean(row.starred),
+      hidden: Boolean(row.hidden),
+      ...(row.parent_id ? { parent_id: row.parent_id } : {}),
+      ...(row.modified_at ? { modified_at: row.modified_at } : {}),
+      ...(tags.length > 0 ? { tags } : {}),
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function lookupDriveItemOffline(
+  target: WorkspaceLinkTarget,
+  queryClient?: QueryClient | null,
+  cacheStore?: CacheStore | null,
+): Promise<DriveOverlayResolution> {
+  const cached =
+    lookupDriveItemInQueryCache(queryClient, target.id) ??
+    (await lookupDriveItemInCacheDb(cacheStore, target.id));
+  if (!cached) {
+    return {
+      kind: 'offline-unavailable',
+      message: OFFLINE_UNAVAILABLE_OVERLAY_MESSAGE,
+    };
+  }
+  const isFolder = cached.kind === 'folder';
+  return {
+    kind: 'cached-offline',
+    item: cached,
+    isFolder,
+    resolvedTarget: enrichDriveTarget(target, {
+      id: cached.id,
+      label: cached.name || target.label,
+      parentId: cached.parent_id,
+      isFolder,
+      hidden: cached.hidden,
+      relPath: cached.path,
+    }),
+    message: 'Showing cached copy offline',
+  };
+}
+
+function buildFallbackDriveItemFromResolution(
+  resolved: OverlayItemLinkResolution,
+  fallbackName: string,
+): OverlayDriveItem {
+  const relPath = resolved.rel_path || '';
+  const nameFromPath = relPath.split('/').filter(Boolean).pop();
+  return {
+    id: resolved.target_id,
+    name: resolved.title || nameFromPath || fallbackName || resolved.target_id,
+    path: relPath ? (relPath.startsWith('/') ? relPath : `/${relPath}`) : `/${resolved.title || resolved.target_id}`,
+    kind: resolved.is_folder ? 'folder' : 'file',
+    size_bytes: 0,
+    starred: false,
+    hidden: Boolean(resolved.hidden),
+    ...(resolved.parent_id ? { parent_id: resolved.parent_id } : {}),
+  };
+}
+
+async function fetchDriveItemForOverlay(
+  apiClient: OutpostApiClient,
+  id: string,
+  options: { readonly showHidden?: boolean; readonly signal?: AbortSignal },
+  queryClient?: QueryClient | null,
+): Promise<OverlayDriveItem> {
+  const res = await apiClient.GET('/api/v1/drive/items/{id}', {
+    signal: options.signal,
+    params: {
+      path: { id },
+      ...(options.showHidden ? { query: { show_hidden: true } } : {}),
+    },
+  });
+  const item = requireData(res);
+  queryClient?.setQueryData(['drive', 'item', item.id], item);
+  return item;
+}
+
+/**
+ * Web-parity Note overlay target resolution:
+ * - Supports `outpost-item://note/{id}`, `/notes/{id}`, locally staged `local_note_...` IDs,
+ *   and `[[wikilink]]` title targets.
+ * - Online: resolves via `POST /api/v1/notes/resolve-item-link` (handling live, moved out of
+ *   Notes folder into Drive, trashed, deleted, and pillar-disabled 503).
+ * - Offline (or network error): serves cached copy from `cache.db` `notes_offline_text`,
+ *   else returns `"Can't open this offline"`.
+ */
+export async function resolveNoteOverlayTarget(
+  params: ResolveNoteOverlayParams,
+): Promise<NoteOverlayResolution> {
+  const {
+    target,
+    apiClient,
+    queryClient,
+    cacheStore,
+    notesStagingStore,
+    isOffline = false,
+    signal,
+  } = params;
+
+  if (isOffline || !apiClient) {
+    return lookupNoteOffline(target, cacheStore);
+  }
+
+  let effectiveId = target.id;
+
+  // Remap locally staged offline Note IDs if the Pending Changes engine has synced them.
+  if (effectiveId.startsWith('local_note_') && notesStagingStore) {
+    const mapped = await notesStagingStore.resolveServerId(effectiveId).catch(() => null);
+    if (mapped) {
+      effectiveId = mapped;
+    } else {
+      const localCached = await lookupNoteInCacheDb(cacheStore, effectiveId, false);
+      if (localCached) {
+        const title = localCached.title || target.label || 'Untitled Note';
+        return {
+          kind: 'live',
+          noteId: localCached.note_id,
+          title,
+          ...(localCached.parent_id ? { parentId: localCached.parent_id } : {}),
+          ...(localCached.rel_path ? { relPath: localCached.rel_path } : {}),
+          resolvedTarget: enrichNoteTarget(target, {
+            id: localCached.note_id,
+            label: title,
+            parentId: localCached.parent_id ?? undefined,
+            relPath: localCached.rel_path || undefined,
+            inNoteFolder: true,
+          }),
+        };
+      }
+    }
+  }
+
+  // Resolve `[[wikilink]]` title/path targets via the server's canonical
+  // `GET /api/v1/notes/{id}/wikilink?target=` endpoint (matching web `link-api.ts`),
+  // anchoring on any existing Note ID in the Workspace.
+  if (target.wikilinkTarget) {
+    try {
+      const anchorRes = await apiClient.GET('/api/v1/notes', {
+        signal,
+        params: { query: { limit: 1 } },
+      });
+      const anchorData = requireData(anchorRes);
+      const anchorId = anchorData.items?.[0]?.id ?? null;
+      if (!anchorId) {
+        return {
+          kind: 'deleted',
+          message: 'This note could not be found.',
+        };
+      }
+      const wikiRes = await apiClient.GET('/api/v1/notes/{id}/wikilink', {
+        signal,
+        params: {
+          path: { id: anchorId },
+          query: { target: target.wikilinkTarget },
+        },
+      });
+      const wikiData = requireData(wikiRes);
+      if (wikiData.status === 'resolved' && wikiData.target?.id) {
+        effectiveId = wikiData.target.id;
+      } else if (wikiData.status === 'ambiguous') {
+        return {
+          kind: 'error',
+          message: 'Multiple notes match this link.',
+        };
+      } else {
+        return {
+          kind: 'deleted',
+          message: 'This note could not be found.',
+        };
+      }
+    } catch (wikiError) {
+      if (isAbortError(wikiError)) {
+        throw wikiError;
+      }
+      const status = getHttpErrorStatus(wikiError);
+      if (status === 503) {
+        return {
+          kind: 'error',
+          status: 503,
+          message: getErrorDisplayMessage(wikiError, 'Notes is turned off in this Workspace.'),
+        };
+      }
+      if (status !== null && status !== 404) {
+        return {
+          kind: 'error',
+          status,
+          message: getErrorDisplayMessage(wikiError, 'Could not load this note.'),
+        };
+      }
+      if (status === null) {
+        return lookupNoteOffline(target, cacheStore);
+      }
+      return {
+        kind: 'deleted',
+        message: 'This note could not be found.',
+      };
+    }
+  }
+
+  let resolved: OverlayItemLinkResolution;
+  try {
+    const resolveRes = await apiClient.POST('/api/v1/notes/resolve-item-link', {
+      signal,
+      body: {
+        kind: 'note',
+        target_id: effectiveId,
+      },
+    });
+    resolved = requireData(resolveRes);
+  } catch (resolveError) {
+    if (isAbortError(resolveError)) {
+      throw resolveError;
+    }
+    const status = getHttpErrorStatus(resolveError);
+    if (status === 503) {
+      return {
+        kind: 'error',
+        status: 503,
+        message: getErrorDisplayMessage(resolveError, 'Notes is turned off in this Workspace.'),
+      };
+    }
+    if (status !== null && status !== 404) {
+      return {
+        kind: 'error',
+        status,
+        message: getErrorDisplayMessage(resolveError, 'Could not load this note.'),
+      };
+    }
+    if (status === null) {
+      return lookupNoteOffline(target, cacheStore);
+    }
+    return {
+      kind: 'deleted',
+      message: 'This note was deleted.',
+    };
+  }
+
+  if (resolved.status === 'deleted') {
+    return {
+      kind: 'deleted',
+      message: 'This note was deleted.',
+    };
+  }
+
+  if (resolved.status === 'trashed') {
+    const title = resolved.title || target.label;
+    return {
+      kind: 'trashed',
+      trashView: 'notes',
+      ...(title ? { trashTitle: title } : {}),
+      resolvedTarget: enrichNoteTarget(target, {
+        id: resolved.target_id || effectiveId,
+        label: title,
+        view: 'trash',
+      }),
+      message: 'This note is in Trash.',
+    };
+  }
+
+  // status === 'live': check whether the item is a folder or left the Notes tree.
+  // Go omits `in_note_folder` (`omitempty`) when false, so falsy means outside Notes.
+  if (resolved.is_folder || !resolved.in_note_folder) {
+    let driveItem: OverlayDriveItem;
+    try {
+      driveItem = await fetchDriveItemForOverlay(
+        apiClient,
+        resolved.target_id || effectiveId,
+        { showHidden: Boolean(resolved.hidden), signal },
+        queryClient,
+      );
+    } catch (itemError) {
+      if (isAbortError(itemError)) {
+        throw itemError;
+      }
+      driveItem = buildFallbackDriveItemFromResolution(resolved, target.label ?? '');
+    }
+    const isFolder = driveItem.kind === 'folder' || Boolean(resolved.is_folder);
+    const resolvedTarget = enrichDriveTarget(target, {
+      id: driveItem.id,
+      label: driveItem.name || resolved.title || target.label,
+      parentId: resolved.parent_id || driveItem.parent_id,
+      isFolder,
+      hidden: Boolean(resolved.hidden || driveItem.hidden),
+      relPath: resolved.rel_path || driveItem.path,
+    });
+    if (isFolder) {
+      return {
+        kind: 'resolved-as-drive',
+        item: driveItem,
+        isFolder: true,
+        hidden: Boolean(resolved.hidden || driveItem.hidden),
+        resolvedTarget,
+      };
+    }
+    return {
+      kind: 'moved-to-drive',
+      item: driveItem,
+      isFolder: false,
+      hidden: Boolean(resolved.hidden || driveItem.hidden),
+      resolvedTarget,
+      movedToLabel: 'Drive',
+      message: 'Moved to Drive',
+    };
+  }
+
+  const resolvedId = resolved.target_id || effectiveId;
+  const title = resolved.title || target.label || resolvedId;
+  const resolvedTarget = enrichNoteTarget(target, {
+    id: resolvedId,
+    label: title,
+    parentId: resolved.parent_id || undefined,
+    relPath: resolved.rel_path || undefined,
+    inNoteFolder: true,
+  });
+
+  if (!target.wikilinkTarget && resolvedId !== target.id) {
+    return {
+      kind: 'healed',
+      previousId: target.id,
+      noteId: resolvedId,
+      title,
+      ...(resolved.parent_id ? { parentId: resolved.parent_id } : {}),
+      ...(resolved.rel_path ? { relPath: resolved.rel_path } : {}),
+      resolvedTarget,
+      message: 'Note moved — opened updated copy.',
+    };
+  }
+
+  return {
+    kind: 'live',
+    noteId: resolvedId,
+    title,
+    ...(resolved.parent_id ? { parentId: resolved.parent_id } : {}),
+    ...(resolved.rel_path ? { relPath: resolved.rel_path } : {}),
+    resolvedTarget,
+  };
+}
+
+/**
+ * Web-parity Drive file & folder overlay target resolution:
+ * - Online: resolves via `POST /api/v1/notes/resolve-item-link` (handling live files &
+ *   folders, hidden items, items moved into the Notes folder, trashed files/folders, deleted
+ *   items, and pillar-disabled 503), then hydrates `GET /api/v1/drive/items/{id}`.
+ * - Offline (or network error): serves cached metadata from TanStack Query or `cache.db`
+ *   `drive_search_items`, else returns `"Can't open this offline"`.
+ */
+export async function resolveDriveOverlayTarget(
+  params: ResolveDriveOverlayParams,
+): Promise<DriveOverlayResolution> {
+  const { target, apiClient, queryClient, cacheStore, isOffline = false, signal } = params;
+
+  if (isOffline || !apiClient) {
+    return lookupDriveItemOffline(target, queryClient, cacheStore);
+  }
+
+  let resolved: OverlayItemLinkResolution;
+  try {
+    const resolveRes = await apiClient.POST('/api/v1/notes/resolve-item-link', {
+      signal,
+      body: {
+        kind: 'file',
+        target_id: target.id,
+      },
+    });
+    resolved = requireData(resolveRes);
+  } catch (resolveError) {
+    if (isAbortError(resolveError)) {
+      throw resolveError;
+    }
+    const status = getHttpErrorStatus(resolveError);
+    if (status === 503) {
+      return {
+        kind: 'error',
+        status: 503,
+        message: getErrorDisplayMessage(resolveError, 'Drive is turned off in this Workspace.'),
+      };
+    }
+    if (status !== null && status !== 404) {
+      return {
+        kind: 'error',
+        status,
+        message: getErrorDisplayMessage(resolveError, 'Could not load this file.'),
+      };
+    }
+    if (status === null) {
+      return lookupDriveItemOffline(target, queryClient, cacheStore);
+    }
+    return {
+      kind: 'deleted',
+      message: target.isFolder ? 'This folder was deleted.' : 'This file was deleted.',
+    };
+  }
+
+  if (resolved.status === 'deleted') {
+    return {
+      kind: 'deleted',
+      message: target.isFolder ? 'This folder was deleted.' : 'This file was deleted.',
+    };
+  }
+
+  if (resolved.status === 'trashed') {
+    const isFolder = Boolean(resolved.is_folder || target.isFolder);
+    const title = resolved.title || target.label;
+    return {
+      kind: 'trashed',
+      trashView: 'drive',
+      isFolder,
+      ...(title ? { trashTitle: title } : {}),
+      resolvedTarget: enrichDriveTarget(target, {
+        id: resolved.target_id || target.id,
+        label: title,
+        isFolder,
+        view: 'trash',
+      }),
+      message: isFolder ? 'This folder is in Trash.' : 'This file is in Trash.',
+    };
+  }
+
+  // status === 'live': eligible Note inside the Workspace Notes folder opens cleanly in Notes
+  // without a bogus "Moved" banner (matching web `planItemLinkNavigation`).
+  if (resolved.in_note_folder && !resolved.is_folder) {
+    const noteId = resolved.target_id || target.id;
+    const title = resolved.title || target.label || noteId;
+    return {
+      kind: 'resolved-as-note',
+      noteId,
+      title,
+      ...(resolved.parent_id ? { parentId: resolved.parent_id } : {}),
+      ...(resolved.rel_path ? { relPath: resolved.rel_path } : {}),
+      resolvedTarget: enrichNoteTarget(target, {
+        id: noteId,
+        label: title,
+        parentId: resolved.parent_id || undefined,
+        relPath: resolved.rel_path || undefined,
+        inNoteFolder: true,
+      }),
+    };
+  }
+
+  const resolvedId = resolved.target_id || target.id;
+  let item: OverlayDriveItem;
+  try {
+    item = await fetchDriveItemForOverlay(
+      apiClient,
+      resolvedId,
+      { showHidden: Boolean(resolved.hidden), signal },
+      queryClient,
+    );
+  } catch (itemError) {
+    if (isAbortError(itemError)) {
+      throw itemError;
+    }
+    const status = getHttpErrorStatus(itemError);
+    if (status === 404) {
+      return {
+        kind: 'deleted',
+        message: resolved.is_folder ? 'This folder was deleted.' : 'This file was deleted.',
+      };
+    }
+    if (status === null) {
+      return lookupDriveItemOffline(target, queryClient, cacheStore);
+    }
+    // Metadata fetch failed with a non-404 HTTP error after resolve-item-link succeeded:
+    // synthesize a minimal DriveItem so the user can still inspect/open it cleanly.
+    item = buildFallbackDriveItemFromResolution(resolved, target.label ?? '');
+  }
+
+  const isFolder = item.kind === 'folder' || Boolean(resolved.is_folder);
+  const hidden = Boolean(resolved.hidden || item.hidden);
+  const parentId = resolved.parent_id || item.parent_id;
+  const resolvedTarget = enrichDriveTarget(target, {
+    id: item.id,
+    label: item.name || resolved.title || target.label,
+    parentId,
+    isFolder,
+    hidden,
+    relPath: resolved.rel_path || item.path,
+  });
+
+  const movedParent =
+    Boolean(target.parentId) && parentId !== undefined && target.parentId !== parentId;
+  if (item.id !== target.id || movedParent) {
+    return {
+      kind: 'healed',
+      previousId: target.id,
+      item,
+      isFolder,
+      hidden,
+      resolvedTarget,
+      message: isFolder
+        ? 'Folder moved — opened updated location.'
+        : 'File moved — opened updated location.',
+    };
+  }
+
+  return {
+    kind: 'live',
+    item,
+    isFolder,
+    hidden,
+    resolvedTarget,
   };
 }
 

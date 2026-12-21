@@ -9,6 +9,7 @@ import {
   ShellTabScene,
   closeAllOverlayDetails,
   registerLazyWave2OverlayRenderers,
+  registerLazyWave3OverlayRenderers,
   resolveShellRouteFromPathname,
   type ShellRouteId,
 } from '../../src/navigation';
@@ -92,10 +93,10 @@ function TabsShellHost({
     latestRef.current = { activeRoute, stateKey, dispatch };
   }, [activeRoute, stateKey, dispatch]);
 
-  // Register Email, Contacts, and lazy Calendar/Tasks overlay detail renderers eagerly
-  // at AppShell level so cross-App links work before the target lazy tab has mounted
-  // WITHOUT pulling CalendarEventDetailPane, TaskDetailPane, or the Markdown parser
-  // into cold startup.
+  // Register Email, Contacts, lazy Calendar/Tasks, and lazy Notes/Drive overlay detail
+  // renderers eagerly at AppShell level so cross-App links work across all six Apps before
+  // any lazy tab has mounted WITHOUT pulling CalendarEventDetailPane, TaskDetailPane,
+  // NoteOverlayPane, DriveOverlayPreview, or the Markdown parser into cold startup.
   useEffect(() => {
     const unregisterEmail = registerEmailOverlayDetailRenderers();
     const unregisterContacts = registerContactsOverlayRenderer({
@@ -104,6 +105,13 @@ function TabsShellHost({
         openUnifiedSearch({ scope: 'email', query });
       },
     });
+    const onPressOverlayTag = (tag: string) => {
+      closeAllOverlayDetails();
+      const normalized = tag.trim().replace(/^#+/, '');
+      if (normalized) {
+        openUnifiedSearch({ scope: 'all', query: `#${normalized}` });
+      }
+    };
     const unregisterWave2 = registerLazyWave2OverlayRenderers({
       loadCalendarEventDetailPane: () =>
         import('../../src/screens/calendar/CalendarEventDetailPane').then((mod) => ({
@@ -113,13 +121,18 @@ function TabsShellHost({
         import('../../src/screens/tasks/TaskDetailPane').then((mod) => ({
           default: mod.TaskDetailPane,
         })),
-      onPressTag: (tag) => {
-        closeAllOverlayDetails();
-        const normalized = tag.trim().replace(/^#+/, '');
-        if (normalized) {
-          openUnifiedSearch({ scope: 'all', query: `#${normalized}` });
-        }
-      },
+      onPressTag: onPressOverlayTag,
+    });
+    const unregisterWave3 = registerLazyWave3OverlayRenderers({
+      loadNoteOverlayPane: () =>
+        import('../../src/screens/notes/NoteOverlayPane').then((mod) => ({
+          default: mod.NoteOverlayPane,
+        })),
+      loadDriveOverlayPreview: () =>
+        import('../../src/screens/drive/DriveOverlayPreview').then((mod) => ({
+          default: mod.DriveOverlayPreview,
+        })),
+      onPressTag: onPressOverlayTag,
     });
 
     // Close any open detail overlays cleanly whenever Unified Search opens
@@ -132,6 +145,7 @@ function TabsShellHost({
       unregisterEmail();
       unregisterContacts();
       unregisterWave2();
+      unregisterWave3();
       unsubSearch();
     };
   }, []);

@@ -15,6 +15,22 @@ import type {
   TaskSearchPriority,
 } from '@/storage';
 
+import {
+  buildOnlineDriveQuery,
+  EMPTY_DRIVE_FILTERS,
+  EMPTY_NOTES_FILTERS,
+  hasActiveDriveFilters,
+  hasActiveNotesFilters,
+  normalizeOnlineDriveHit,
+  normalizeOnlineNoteHit,
+  searchDriveOnline,
+  searchNotesOnline,
+  type DriveFilterState,
+  type NotesFilterState,
+  type UnifiedDriveResultItem,
+  type UnifiedNoteResultItem,
+} from './notes-drive-search';
+
 export type OnlineMailSearchHit = components['schemas']['MailSearchHit'];
 export type OnlineMailSearchResults = components['schemas']['MailSearchResults'];
 export type OnlineContactSearchHit = components['schemas']['ContactSearchHit'];
@@ -30,12 +46,21 @@ export type SearchCalendarEventDocument = components['schemas']['CalendarEventDo
 export type SearchTaskResource = components['schemas']['TaskResource'];
 export type MailRemoteSearchResult = components['schemas']['MailRemoteSearchResult'];
 export type MailRemoteSearchAccount = components['schemas']['MailRemoteSearchAccount'];
+export type SearchSenderPhoto = components['schemas']['SenderPhoto'];
+export type SearchSenderPhotosRecord = Readonly<Record<string, SearchSenderPhoto>>;
 export type HighlightedText = components['schemas']['HighlightedText'];
 
 /**
- * Shipped Wave 2 Apps appearing as Unified Search scopes (`#1127`).
+ * All six Apps appear as Unified Search scopes (Wave 2 `#1127` + Wave 3 Notes & Drive `#1158`).
  */
-export type UnifiedSearchScope = 'all' | 'email' | 'contacts' | 'calendar' | 'tasks';
+export type UnifiedSearchScope =
+  | 'all'
+  | 'email'
+  | 'contacts'
+  | 'calendar'
+  | 'tasks'
+  | 'notes'
+  | 'drive';
 
 export const UNIFIED_SEARCH_SCOPES: readonly UnifiedSearchScope[] = [
   'all',
@@ -43,6 +68,8 @@ export const UNIFIED_SEARCH_SCOPES: readonly UnifiedSearchScope[] = [
   'contacts',
   'calendar',
   'tasks',
+  'notes',
+  'drive',
 ] as const;
 
 export const UNIFIED_SEARCH_SCOPE_LABELS: Readonly<Record<UnifiedSearchScope, string>> = {
@@ -51,6 +78,8 @@ export const UNIFIED_SEARCH_SCOPE_LABELS: Readonly<Record<UnifiedSearchScope, st
   contacts: 'Contacts',
   calendar: 'Calendar',
   tasks: 'Tasks',
+  notes: 'Notes',
+  drive: 'Drive',
 };
 
 /** Maximum hits shown per App group when the active scope is `All`. */
@@ -345,6 +374,8 @@ export interface OnlineUnifiedSearchErrors {
   readonly contacts?: string;
   readonly calendar?: string;
   readonly tasks?: string;
+  readonly notes?: string;
+  readonly drive?: string;
 }
 
 export interface OnlineUnifiedSearchResult {
@@ -352,63 +383,25 @@ export interface OnlineUnifiedSearchResult {
   readonly contacts: OnlineUnifiedScopeSlice<UnifiedContactResultItem>;
   readonly calendar: OnlineUnifiedScopeSlice<UnifiedCalendarResultItem>;
   readonly tasks: OnlineUnifiedScopeSlice<UnifiedTaskResultItem>;
+  readonly notes: OnlineUnifiedScopeSlice<UnifiedNoteResultItem>;
+  readonly drive: OnlineUnifiedScopeSlice<UnifiedDriveResultItem>;
   readonly errors: OnlineUnifiedSearchErrors;
 }
 
 /**
- * Maps the currently active shell route to the default Unified Search scope:
- * - Email -> `email`
- * - Contacts -> `contacts`
- * - Calendar -> `calendar`
- * - Tasks -> `tasks`
- * - Unbuilt Apps (Drive, Notes) & Settings -> `all`
+ * Maps the currently active shell route to the default Unified Search scope: each App
+ * opens search scoped to itself, and Settings opens it scoped to `all`.
  */
 export function resolveDefaultSearchScope(activeRoute: ShellRouteId): UnifiedSearchScope {
-  if (activeRoute === 'email') {
-    return 'email';
-  }
-  if (activeRoute === 'contacts') {
-    return 'contacts';
-  }
-  if (activeRoute === 'calendar') {
-    return 'calendar';
-  }
-  if (activeRoute === 'tasks') {
-    return 'tasks';
-  }
-  return 'all';
+  return activeRoute === 'settings' ? 'all' : activeRoute;
 }
 
 export function toRecentSearchScope(scope: UnifiedSearchScope): RecentSearchScope {
-  if (scope === 'email') {
-    return 'mail';
-  }
-  if (scope === 'contacts') {
-    return 'contacts';
-  }
-  if (scope === 'calendar') {
-    return 'calendar';
-  }
-  if (scope === 'tasks') {
-    return 'tasks';
-  }
-  return 'all';
+  return scope === 'email' ? 'mail' : scope;
 }
 
 export function fromRecentSearchScope(scope: RecentSearchScope): UnifiedSearchScope {
-  if (scope === 'mail') {
-    return 'email';
-  }
-  if (scope === 'contacts') {
-    return 'contacts';
-  }
-  if (scope === 'calendar') {
-    return 'calendar';
-  }
-  if (scope === 'tasks') {
-    return 'tasks';
-  }
-  return 'all';
+  return scope === 'mail' ? 'email' : scope;
 }
 
 function hasOperatorToken(tokens: readonly string[], targets: readonly string[]): boolean {
@@ -826,9 +819,19 @@ export function hasEffectiveSearchQuery(
   calendarFilters: CalendarFilterState = EMPTY_CALENDAR_FILTERS,
   tasksFilters: TasksFilterState = EMPTY_TASKS_FILTERS,
   todayYmd: string = getTodayCivilDate('UTC'),
+  wave3Filters: {
+    readonly notes: NotesFilterState;
+    readonly drive: DriveFilterState;
+  } = { notes: EMPTY_NOTES_FILTERS, drive: EMPTY_DRIVE_FILTERS },
 ): boolean {
   if (rawQuery.trim().length > 0) {
     return true;
+  }
+  if (scope === 'notes') {
+    return hasActiveNotesFilters(wave3Filters.notes);
+  }
+  if (scope === 'drive') {
+    return hasActiveDriveFilters(wave3Filters.drive);
   }
   if (scope === 'email') {
     return mailFilters.unread || mailFilters.starred || mailFilters.hasAttachment;
@@ -1671,6 +1674,8 @@ export async function searchOnlineUnified(
     readonly contactsFilters: ContactsFilterState;
     readonly calendarFilters: CalendarFilterState;
     readonly tasksFilters: TasksFilterState;
+    readonly notesFilters?: NotesFilterState;
+    readonly driveFilters?: DriveFilterState;
   },
   signal?: AbortSignal,
 ): Promise<OnlineUnifiedSearchResult> {
@@ -1699,7 +1704,18 @@ export async function searchOnlineUnified(
   const runTasks = (scope === 'all' || scope === 'tasks') && tasksQ.length > 0;
   const tasksImpliesBlocked = hasBlockedTaskOperator(tasksQ);
 
-  const [mailOutcome, contactsOutcome, calendarOutcome, tasksOutcome] =
+  // Notes and Drive chips apply only inside their own scope, like the other Apps' chips.
+  const notesFilters =
+    scope === 'notes' ? (params.notesFilters ?? EMPTY_NOTES_FILTERS) : EMPTY_NOTES_FILTERS;
+  const runNotes =
+    (scope === 'all' || scope === 'notes') && (trimmed.length > 0 || Boolean(notesFilters.tag));
+  const driveFilters =
+    scope === 'drive' ? (params.driveFilters ?? EMPTY_DRIVE_FILTERS) : EMPTY_DRIVE_FILTERS;
+  const driveQ = buildOnlineDriveQuery(rawQuery, driveFilters);
+  const runDrive =
+    (scope === 'all' || scope === 'drive') && (driveQ.length > 0 || driveFilters.type !== null);
+
+  const [mailOutcome, contactsOutcome, calendarOutcome, tasksOutcome, notesOutcome, driveOutcome] =
     await Promise.allSettled([
       runMail
         ? searchMailOnline(apiClient, { q: mailQ, timezone, limit }, signal)
@@ -1733,6 +1749,16 @@ export async function searchOnlineUnified(
       runTasks
         ? searchTasksOnline(apiClient, { q: tasksQ, timezone, limit }, signal)
         : Promise.resolve(null),
+      runNotes
+        ? searchNotesOnline(
+            apiClient,
+            { q: trimmed, tag: notesFilters.tag, sort: notesFilters.sort, limit },
+            signal,
+          )
+        : Promise.resolve(null),
+      runDrive
+        ? searchDriveOnline(apiClient, { q: driveQ, type: driveFilters.type, limit }, signal)
+        : Promise.resolve(null),
     ]);
 
   const errors: {
@@ -1740,6 +1766,8 @@ export async function searchOnlineUnified(
     contacts?: string;
     calendar?: string;
     tasks?: string;
+    notes?: string;
+    drive?: string;
   } = {};
 
   let mail: OnlineUnifiedScopeSlice<UnifiedMailResultItem> = EMPTY_SLICE;
@@ -1789,7 +1817,29 @@ export async function searchOnlineUnified(
     errors.tasks = formatSearchError(tasksOutcome.reason, 'Could not search Tasks.');
   }
 
-  return { mail, contacts, calendar, tasks, errors };
+  let notes: OnlineUnifiedScopeSlice<UnifiedNoteResultItem> = EMPTY_SLICE;
+  if (notesOutcome.status === 'fulfilled' && notesOutcome.value) {
+    notes = {
+      items: (notesOutcome.value.items ?? []).map(normalizeOnlineNoteHit),
+      hasMore: Boolean(notesOutcome.value.has_more && notesOutcome.value.next_cursor),
+      nextCursor: notesOutcome.value.next_cursor ?? null,
+    };
+  } else if (notesOutcome.status === 'rejected') {
+    errors.notes = formatSearchError(notesOutcome.reason, 'Could not search Notes.');
+  }
+
+  let drive: OnlineUnifiedScopeSlice<UnifiedDriveResultItem> = EMPTY_SLICE;
+  if (driveOutcome.status === 'fulfilled' && driveOutcome.value) {
+    drive = {
+      items: (driveOutcome.value.items ?? []).map(normalizeOnlineDriveHit),
+      hasMore: Boolean(driveOutcome.value.has_more && driveOutcome.value.next_cursor),
+      nextCursor: driveOutcome.value.next_cursor ?? null,
+    };
+  } else if (driveOutcome.status === 'rejected') {
+    errors.drive = formatSearchError(driveOutcome.reason, 'Could not search Drive.');
+  }
+
+  return { mail, contacts, calendar, tasks, notes, drive, errors };
 }
 
 export function hasBlockedTaskOperator(queryText: string): boolean {

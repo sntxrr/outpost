@@ -8,6 +8,7 @@ import { act, fireEvent, render, screen, waitFor } from '@testing-library/react-
 import * as Clipboard from 'expo-clipboard';
 import React from 'react';
 import { BackHandler, Dimensions, StyleSheet } from 'react-native';
+import * as GestureHandler from 'react-native-gesture-handler';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 
 import type { EditorMode, MarkdownEditorDomRef } from '@/markdown-editor';
@@ -17,6 +18,8 @@ import {
   getOverlayDetailStack,
 } from '@/navigation';
 import { UnifiedSearchHost } from '@/screens/search';
+import { MOBILE_CAPABILITIES } from '@/auth/capabilities';
+import { ME_CAPABILITIES_QUERY_KEY } from '@/settings/me-capabilities';
 import {
   TASK_PENDING_ACTIONS,
   createPendingChangesEngine,
@@ -158,6 +161,12 @@ jest.mock('@/markdown-editor/MarkdownEditorDom', () => {
       requestDiagnostics: () => undefined,
       simulateComposition: () => undefined,
       triggerAutocompleteProbe: () => undefined,
+      deliverHostResponse: () => undefined,
+      completeAttachment: () => undefined,
+      beginAttachmentAtCursor: () => undefined,
+      insertItemLink: () => undefined,
+      openItemLinkPicker: () => undefined,
+      revealSourceAt: () => undefined,
     }));
 
     return ReactMod.createElement(View, { testID: 'mock-markdown-editor-dom' });
@@ -876,8 +885,9 @@ describe('Ticket #1124: Full-parity autosaving Task detail sheet', () => {
       );
     });
 
-    // Tapping Edit opens full-screen MarkdownEditorSheet with surface="task"
-    await fireEvent.press(screen.getByTestId('task-detail-description-edit'));
+    // Tapping description body opens full-screen MarkdownEditorSheet with surface="task" (no redundant Edit button)
+    expect(screen.queryByTestId('task-detail-description-edit')).toBeNull();
+    await fireEvent.press(screen.getByTestId('task-detail-description-view-body-pressable'));
     await waitFor(() => {
       expect(screen.getByTestId('task-detail-markdown-editor-sheet')).toBeTruthy();
     });
@@ -1451,7 +1461,7 @@ describe('Ticket #1124: Full-parity autosaving Task detail sheet', () => {
   /* Slice 8: Cross-App links & Quick-Add expand -> full sheet                */
   /* ------------------------------------------------------------------------ */
 
-  it('adds/removes cross-App links, opens built targets via onOpenLink, keeps Notes/Drive read-only, and expands Quick-Add into the full Task sheet', async () => {
+  it('adds/removes cross-App links, opens built targets (including Notes) via onOpenLink, and expands Quick-Add into the full Task sheet', async () => {
     const taskWithLinks = makeTask({
       id: 'tsk_lnk',
       ref: 'T-40',
@@ -1468,9 +1478,19 @@ describe('Ticket #1124: Full-parity autosaving Task detail sheet', () => {
     let expandedTask: TaskResource | null = null;
     const postMock = jest.fn(async (url: string, opts?: { body?: Record<string, unknown> }) => {
       if (url === '/api/v1/tasks/{id}/resolve-link') {
+        const reqKind = String(opts?.body?.kind ?? 'contact');
+        const reqTargetId = String(opts?.body?.target_id ?? 'cnt_maya');
+        const matched = (taskWithLinks.links ?? []).find(
+          (l) => l.kind === reqKind && l.target_id === reqTargetId,
+        );
         return okResponse({
           healed: false,
-          link: { kind: 'contact', target_id: 'cnt_maya', title: 'Maya Lin', status: 'live' },
+          link: matched ?? {
+            kind: reqKind,
+            target_id: reqTargetId,
+            title: reqTargetId,
+            status: 'live',
+          },
         });
       }
       if (url === '/api/v1/tasks') {
@@ -1541,9 +1561,16 @@ describe('Ticket #1124: Full-parity autosaving Task detail sheet', () => {
     );
     activeQueryClients.push(queryClient);
 
-    // Built Contact link calls onOpenLink; unbuilt Note link stays a plain read-only chip
-    expect(screen.getByTestId('task-link-readonly-note-itm_note_1')).toBeTruthy();
-    expect(screen.queryByTestId('task-link-open-note-itm_note_1')).toBeNull();
+    // Both Contact and Note links are built and interactive (calling onOpenLink)
+    expect(screen.queryByTestId('task-link-readonly-note-itm_note_1')).toBeNull();
+    expect(screen.getByTestId('task-link-open-note-itm_note_1')).toBeTruthy();
+
+    await fireEvent.press(screen.getByTestId('task-link-open-note-itm_note_1'));
+    await waitFor(() => {
+      expect(onOpenLink).toHaveBeenCalledWith(
+        expect.objectContaining({ kind: 'note', target_id: 'itm_note_1' }),
+      );
+    });
 
     await fireEvent.press(screen.getByTestId('task-link-open-contact-cnt_maya'));
     await waitFor(() => {
@@ -1909,7 +1936,7 @@ describe('Ticket #1124: Full-parity autosaving Task detail sheet', () => {
     activeQueryClients.push(queryClient);
 
     // 1. Edit in MarkdownEditorSheet and close via X (onClose) -> must autosave!
-    await fireEvent.press(screen.getByTestId('task-detail-description-edit'));
+    await fireEvent.press(screen.getByTestId('task-detail-description-view-body-pressable'));
     await waitFor(() => {
       expect(screen.getByTestId('task-detail-markdown-editor-sheet')).toBeTruthy();
     });
@@ -1925,7 +1952,7 @@ describe('Ticket #1124: Full-parity autosaving Task detail sheet', () => {
     });
 
     // 2. Edit in MarkdownEditorSheet and tap [[T-62]] -> must autosave BEFORE navigating!
-    await fireEvent.press(screen.getByTestId('task-detail-description-edit'));
+    await fireEvent.press(screen.getByTestId('task-detail-description-view-body-pressable'));
     await waitFor(() => {
       expect(screen.getByTestId('task-detail-markdown-editor-sheet')).toBeTruthy();
     });
@@ -2468,8 +2495,22 @@ describe('Ticket #1124: Full-parity autosaving Task detail sheet', () => {
       }
       expect(wrappedInModal).toBe(false);
 
-      // Note chip remains read-only
-      expect(screen.getByTestId('task-link-readonly-note-note_spec')).toBeTruthy();
+      // Note chip is now built and routes through openInAppLink into OverlayDetailHost
+      expect(screen.queryByTestId('task-link-readonly-note-note_spec')).toBeNull();
+      await fireEvent.press(screen.getByTestId('task-link-open-note-note_spec'));
+      await waitFor(() => {
+        expect(screen.getByTestId('overlay-detail-host')).toBeTruthy();
+        expect(getOverlayDetailStack()[0]?.target).toMatchObject({
+          kind: 'note',
+          appId: 'notes',
+          id: 'note_spec',
+        });
+      });
+      await fireEvent.press(screen.getByTestId('overlay-detail-back-button'));
+      await waitFor(() => {
+        expect(screen.queryByTestId('overlay-detail-host')).toBeNull();
+        expect(screen.getByTestId('tasks-detail-phone-modal')).toBeTruthy();
+      });
 
       // W1: Tapping Event, Email, and Contact link chips routes through openInAppLink into OverlayDetailHost
       await fireEvent.press(screen.getByTestId('task-link-open-event-evt_launch'));
@@ -2578,8 +2619,8 @@ describe('Ticket #1124: Full-parity autosaving Task detail sheet', () => {
     );
     activeQueryClients.push(queryClient);
 
-    // Open full-screen Markdown description editor
-    await fireEvent.press(screen.getByTestId('task-detail-description-edit'));
+    // Open full-screen description editor by tapping body
+    await fireEvent.press(screen.getByTestId('task-detail-description-view-body-pressable'));
 
     await waitFor(() => {
       const notes = JSON.parse(mockMarkdownDom.lastNoteSuggestionsJson) as {
@@ -2615,5 +2656,353 @@ describe('Ticket #1124: Full-parity autosaving Task detail sheet', () => {
         ]),
       );
     });
+  });
+
+  it('#1149: tightens due-date clear X onto date pill, shows formatted due time, removes Edit button and markdown copy, and wraps checkboxes in TaskCheckMotion', async () => {
+    const sub1 = makeTask({
+      id: 'sub_ord_1',
+      task_number: 301,
+      ref: 'T-301',
+      parent_id: 'tsk_300',
+      parent_title: 'Ship polish',
+      title: 'First subtask',
+      position: 'a0',
+      etag: '"s1"',
+    });
+    const mainTask = makeTask({
+      id: 'tsk_300',
+      task_number: 300,
+      ref: 'T-300',
+      title: 'Ship polish',
+      description: '',
+      due_date: '2026-12-22',
+      due_time: '15:00',
+      subtasks: [sub1],
+    });
+
+    const { queryClient } = await renderWithProviders(
+      <TaskDetailPane
+        task={mainTask}
+        stages={[
+          makeStage({ id: 'col_inbox', name: 'Inbox', role: 'inbox', position: 'a0' }),
+          makeStage({ id: 'col_done', name: 'Done', role: 'done', position: 'a1' }),
+        ]}
+        knownTasks={[mainTask]}
+        today="2026-12-20"
+        timezone="UTC"
+        isOffline={false}
+      />,
+    );
+    activeQueryClients.push(queryClient);
+
+    expect(screen.queryByTestId('task-detail-description-edit')).toBeNull();
+    expect(screen.getByText('Tap to add description')).toBeTruthy();
+    expect(screen.queryByText(/markdown/i)).toBeNull();
+
+    const datePillGroup = screen.getByTestId('task-detail-due-date-pill-group');
+    expect(datePillGroup).toBeTruthy();
+    const clearX = screen.getByTestId('task-detail-due-date-clear');
+    expect(clearX.parent).toBe(datePillGroup);
+    expect(screen.getByTestId('task-detail-due-time-value').props.children).toBe('3:00 PM');
+
+    expect(screen.getByTestId('task-detail-check-motion')).toBeTruthy();
+    expect(screen.getByTestId('task-detail-subtask-check-motion-sub_ord_1')).toBeTruthy();
+  });
+
+  it('#1149: guards Subtask rows against swipe-to-tap navigation and supports long-press Subtask drag-reordering', async () => {
+    const sub1 = makeTask({
+      id: 'sub_ord_1',
+      task_number: 301,
+      ref: 'T-301',
+      parent_id: 'tsk_300',
+      parent_title: 'Ship polish',
+      title: 'First subtask',
+      position: 'a0',
+      etag: '"s1"',
+    });
+    const sub2 = makeTask({
+      id: 'sub_ord_2',
+      task_number: 302,
+      ref: 'T-302',
+      parent_id: 'tsk_300',
+      parent_title: 'Ship polish',
+      title: 'Second subtask',
+      position: 'a1',
+      etag: '"s2"',
+    });
+    const mainTask = makeTask({
+      id: 'tsk_300',
+      task_number: 300,
+      ref: 'T-300',
+      title: 'Ship polish',
+      subtasks: [sub1, sub2],
+    });
+
+    const movePosts: { pathId: string; body: Record<string, unknown> }[] = [];
+    const apiClient = {
+      POST: jest.fn(
+        async (
+          route: string,
+          opts?: { params?: { path?: { id?: string } }; body?: Record<string, unknown> },
+        ) => {
+          if (route === '/api/v1/tasks/{id}/move') {
+            const pathId = String(opts?.params?.path?.id ?? '');
+            movePosts.push({ pathId, body: opts?.body ?? {} });
+            return okResponse({ ...(pathId === 'sub_ord_1' ? sub1 : sub2), etag: '"moved"' });
+          }
+          return okResponse(mainTask);
+        },
+      ),
+    } as unknown as OutpostApiClient;
+
+    const { queryClient } = await renderWithProviders(
+      <TaskDetailPane
+        task={mainTask}
+        stages={[
+          makeStage({ id: 'col_inbox', name: 'Inbox', role: 'inbox', position: 'a0' }),
+          makeStage({ id: 'col_done', name: 'Done', role: 'done', position: 'a1' }),
+        ]}
+        knownTasks={[mainTask]}
+        today="2026-12-20"
+        timezone="UTC"
+        apiClient={apiClient}
+        isOffline={false}
+      />,
+    );
+    activeQueryClients.push(queryClient);
+
+    // Horizontal swipe (>10pt) suppresses accidental navigation into Subtask ("Make task")
+    const subOpenBtn = screen.getByTestId('task-detail-subtask-open-sub_ord_1');
+    await fireEvent(subOpenBtn, 'pressIn', { nativeEvent: { pageX: 100, pageY: 400 } });
+    await fireEvent(subOpenBtn, 'touchMove', { nativeEvent: { pageX: 145, pageY: 402 } });
+    await fireEvent.press(subOpenBtn);
+    expect(screen.queryByTestId('task-detail-make-task')).toBeNull();
+    expect(screen.getByTestId('task-detail-subtasks-section')).toBeTruthy();
+
+    // Long-press drag-reordering sub_ord_2 above sub_ord_1 shows orange bar and calls move API
+    const gestureModule = GestureHandler as unknown as {
+      __getMockGestureByTestId?: (id: string) => {
+        handlers: Record<string, (...args: unknown[]) => unknown>;
+      };
+    };
+    const subDrag = gestureModule.__getMockGestureByTestId?.('task-detail-subtask-drag-sub_ord_2');
+    expect(subDrag).toBeTruthy();
+    await act(async () => {
+      subDrag!.handlers.onStart?.({ x: 100, y: 100, translationX: 0, translationY: 0 });
+      subDrag!.handlers.onUpdate?.({ x: 100, y: 40, translationX: 0, translationY: -60 });
+    });
+    expect(screen.getByTestId('task-detail-subtask-drop-before-sub_ord_1')).toBeTruthy();
+    await act(async () => {
+      subDrag!.handlers.onEnd?.({ x: 100, y: 40, translationX: 0, translationY: -60 });
+    });
+    await waitFor(() => {
+      expect(movePosts).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            pathId: 'sub_ord_2',
+            body: expect.objectContaining({ before_id: 'sub_ord_1' }),
+          }),
+        ]),
+      );
+    });
+  });
+
+  it('#1149: renders Waiting On email chip with click-through and SwipeDismissSheet picker with Email search, Contact photos, and centered SingleLineSearchInput', async () => {
+    const mainTask = makeTask({
+      id: 'tsk_300',
+      task_number: 300,
+      ref: 'T-300',
+      title: 'Ship polish',
+      waiting_on: [
+        {
+          kind: 'email',
+          target_id: 'msg_wait_1',
+          label: 'Waiting on Q4 invoice reply',
+          status: 'live',
+          account_id: 'acc_1',
+          thread_id: 'thr_1',
+        },
+      ],
+      is_blocked: true,
+    });
+
+    const patchBodies: Record<string, unknown>[] = [];
+    const onOpenLink = jest.fn();
+
+    const apiClient = {
+      GET: jest.fn(async (route: string) => {
+        if (route === '/api/v1/mail/search') {
+          return okResponse({
+            items: [
+              {
+                id: 'msg_wait_2',
+                account_id: 'acc_1',
+                thread_id: 'thr_2',
+                folder_name: 'Inbox',
+                subject: 'Contract signature needed',
+                subject_highlight: { text: 'Contract signature needed', ranges: [] },
+                from: { name: 'Dana Whitfield', address: 'dana@example.test' },
+              },
+            ],
+          });
+        }
+        if (route === '/api/v1/contacts/search') {
+          return okResponse({
+            items: [
+              {
+                id: 'cnt_photo_1',
+                name_highlight: { text: 'Maya Lin', ranges: [] },
+                emails: ['maya@linhome.example'],
+                organization: '',
+                address_book: 'Personal',
+                address_book_id: 'ab_1',
+                photo_url: '/api/v1/contacts/cnt_photo_1/photo',
+              },
+            ],
+          });
+        }
+        if (route === '/api/v1/me/capabilities') {
+          return okResponse({
+            capabilities: [MOBILE_CAPABILITIES.TASK_WAITING_ON_EMAIL],
+            features: { mail: true },
+            limits: {},
+          });
+        }
+        return okResponse({ items: [] });
+      }),
+      PATCH: jest.fn(async (_route: string, opts?: { body?: Record<string, unknown> }) => {
+        patchBodies.push(opts?.body ?? {});
+        return okResponse({
+          ...mainTask,
+          version: mainTask.version + patchBodies.length,
+          etag: `"v${patchBodies.length + 1}"`,
+          ...(opts?.body?.waiting_on
+            ? {
+                waiting_on: (opts.body.waiting_on as { kind: string; target_id: string; label?: string }[]).map((w) => ({
+                  kind: w.kind,
+                  target_id: w.target_id,
+                  label: w.label ?? w.target_id,
+                  status: 'live',
+                })),
+              }
+            : {}),
+        });
+      }),
+    } as unknown as OutpostApiClient;
+
+    const { queryClient } = await renderWithProviders(
+      <TaskDetailPane
+        task={mainTask}
+        stages={[
+          makeStage({ id: 'col_inbox', name: 'Inbox', role: 'inbox', position: 'a0' }),
+          makeStage({ id: 'col_done', name: 'Done', role: 'done', position: 'a1' }),
+        ]}
+        knownTasks={[mainTask]}
+        today="2026-12-20"
+        timezone="UTC"
+        apiClient={apiClient}
+        isOffline={false}
+        onOpenLink={onOpenLink}
+      />,
+    );
+    activeQueryClients.push(queryClient);
+
+    await act(async () => {
+      queryClient.setQueryData(ME_CAPABILITIES_QUERY_KEY, {
+        capabilities: [MOBILE_CAPABILITIES.TASK_WAITING_ON_EMAIL],
+        features: { mail: true },
+        limits: {},
+      });
+    });
+
+    // Email chip click-through opens Email overlay
+    expect(screen.getByTestId('task-waiting-chip-email-msg_wait_1')).toBeTruthy();
+    await fireEvent.press(screen.getByTestId('task-waiting-open-email-msg_wait_1'));
+    expect(onOpenLink).toHaveBeenCalledWith(
+      expect.objectContaining({
+        kind: 'email',
+        target_id: 'msg_wait_1',
+      }),
+    );
+
+    // Waiting On SwipeDismissSheet picker with Email tab, Contact photos, and SingleLineSearchInput
+    await fireEvent.press(screen.getByTestId('task-waiting-add-button'));
+    await waitFor(() => {
+      expect(screen.getByTestId('task-waiting-picker-modal')).toBeTruthy();
+      expect(screen.getByTestId('task-waiting-picker-grab-handle')).toBeTruthy();
+      expect(screen.getByTestId('task-waiting-tab-email')).toBeTruthy();
+    });
+
+    const waitingInputStyle = StyleSheet.flatten(
+      screen.getByTestId('task-waiting-search-input').props.style,
+    );
+    expect(waitingInputStyle.lineHeight).toBeUndefined();
+
+    await fireEvent.press(screen.getByTestId('task-waiting-tab-contact'));
+    await fireEvent.changeText(screen.getByTestId('task-waiting-search-input'), 'Maya');
+    await waitFor(() => {
+      expect(screen.getByTestId('task-waiting-option-contact-cnt_photo_1')).toBeTruthy();
+      expect(screen.getByTestId('task-waiting-option-avatar-cnt_photo_1')).toBeTruthy();
+    });
+
+    await fireEvent.press(screen.getByTestId('task-waiting-tab-email'));
+    await fireEvent.changeText(screen.getByTestId('task-waiting-search-input'), 'Contract');
+    await waitFor(() => {
+      expect(screen.getByTestId('task-waiting-option-email-msg_wait_2')).toBeTruthy();
+    });
+    await fireEvent.press(screen.getByTestId('task-waiting-option-email-msg_wait_2'));
+    await waitFor(() => {
+      expect(patchBodies.some((b) =>
+        Array.isArray(b.waiting_on) &&
+        (b.waiting_on as { kind: string; target_id: string }[]).some(
+          (w) => w.kind === 'email' && w.target_id === 'msg_wait_2',
+        ),
+      )).toBe(true);
+    });
+  });
+
+  it('#1149: hides Waiting On Email tab when task_waiting_on_email capability is absent', async () => {
+    const t = makeTask({ id: 'tsk_no_cap', ref: 'T-310', title: 'Old server task' });
+    const apiClient = {
+      GET: jest.fn(async (route: string) => {
+        if (route === '/api/v1/me/capabilities') {
+          return okResponse({
+            capabilities: [MOBILE_CAPABILITIES.MOBILE_OAUTH],
+            features: { mail: true },
+            limits: {},
+          });
+        }
+        return okResponse({ items: [] });
+      }),
+    } as unknown as OutpostApiClient;
+
+    const { queryClient } = await renderWithProviders(
+      <TaskDetailPane
+        task={t}
+        stages={[
+          makeStage({ id: 'col_inbox', name: 'Inbox', role: 'inbox', position: 'a0' }),
+          makeStage({ id: 'col_done', name: 'Done', role: 'done', position: 'a1' }),
+        ]}
+        today="2026-12-20"
+        timezone="UTC"
+        apiClient={apiClient}
+        isOffline={false}
+      />,
+    );
+    activeQueryClients.push(queryClient);
+
+    await act(async () => {
+      queryClient.setQueryData(ME_CAPABILITIES_QUERY_KEY, {
+        capabilities: [MOBILE_CAPABILITIES.MOBILE_OAUTH],
+        features: { mail: true },
+        limits: {},
+      });
+    });
+
+    await fireEvent.press(screen.getByTestId('task-waiting-add-button'));
+    await waitFor(() => {
+      expect(screen.getByTestId('task-waiting-picker-modal')).toBeTruthy();
+    });
+    expect(screen.queryByTestId('task-waiting-tab-email')).toBeNull();
   });
 });

@@ -44,7 +44,9 @@
   "include": [
     "app/**/*.ts",
     "app/**/*.tsx",
+    "eslint-rules/**/*.ts",
     "modules/**/*.ts",
+    "modules/**/*.tsx",
     "src/**/*.ts",
     "src/**/*.tsx",
     "plugins/**/*.ts",

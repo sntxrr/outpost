@@ -1,24 +1,36 @@
 export {
   applyMarkdownFormat,
-  computeFormattingBarOpenedOffset,
   deriveNotePreview,
-  type FormattingBarOffsetInput,
   type MarkdownFormatAction,
   type MarkdownFormatResult,
   type TextSelection,
 } from './formatting';
 export {
-  FORMATTING_BAR_COMPACT_HEIGHT,
-  FORMATTING_BAR_HEIGHT,
-  FORMATTING_CONTROLS,
-  FormattingBar,
-  type FormattingBarProps,
-  type FormattingControlDefinition,
-} from './FormattingBar';
-export { NoteEditorPane, type NoteEditorPaneProps } from './NoteEditorPane';
+  DEFAULT_NOTES_EDITOR_PREFERENCES,
+  NoteEditorPane,
+  type NoteEditorPaneProps,
+  type NoteEditorPaneTarget,
+  type NotesEditorPreferences,
+  type NotesEditorWidth,
+} from './NoteEditorPane';
 export {
-  ALL_FOLDERS_ID,
-  NotesListPane,
-  type NotesListPaneProps,
-} from './NotesListPane';
-export { NotesScreen } from './NotesScreen';
+  NotesDetailPane,
+  type NotesDetailSlotProps,
+  type NotesDetailTarget,
+} from './NoteDetailSeam';
+export { NoteConflictSheet, type NoteConflictSheetProps } from './NoteConflictSheet';
+export { NoteInfoSheet, NoteInfoSidePanel } from './NoteInfoPanel';
+export { ScratchpadView, type NotesNoticeAction } from './ScratchpadView';
+export {
+  requestNotesCreate,
+  requestNotesNewFromTemplate,
+  subscribeNotesCreateRequests,
+  type NotesCreateRequest,
+} from './notes-create-actions';
+export { NotesBulkBar, type NotesBulkBarProps } from './NotesBulkBar';
+export { NotesDrawerContent, type NotesDrawerContentProps } from './NotesDrawerContent';
+export { NotesListPane, type NotesListPaneProps } from './NotesListPane';
+export { NotesScreen, type NotesScreenProps } from './NotesScreen';
+export { NotesTrashView, type NotesTrashViewProps } from './NotesTrashView';
+export * from './notes-mutations';
+export * from './notes-queries';

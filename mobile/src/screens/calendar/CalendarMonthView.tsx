@@ -1,9 +1,7 @@
 import * as Haptics from 'expo-haptics';
-import { ArrowRight, Cake, Check, Lock, Repeat, X } from 'lucide-react-native';
-import React, { useCallback, useMemo, useState } from 'react';
+import { Cake, Check, Lock, Repeat } from 'lucide-react-native';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  FlatList,
-  Modal,
   Pressable,
   StyleSheet,
   Text,
@@ -13,7 +11,6 @@ import {
   type ListRenderItemInfo,
 } from 'react-native';
 import { Gesture, GestureDetector } from 'react-native-gesture-handler';
-import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import {
   formatWallDate,
@@ -22,9 +19,12 @@ import {
   type CalendarWeekStart,
 } from '@/calendar-primitives';
 import { useResponsiveLayout } from '@/layout';
-import { MODAL_SUPPORTED_ORIENTATIONS, shadowTokenToStyle } from '@/surfaces';
 import {
-  chromeMetrics as designChromeMetrics,
+  SwipeDismissSheet,
+  SwipeDismissSheetFlatList,
+  TaskCheckMotion,
+} from '@/surfaces';
+import {
   surfaceMetrics as allSurfaceMetrics,
   useTheme,
 } from '@/theme';
@@ -66,8 +66,12 @@ export interface CalendarMonthViewProps {
   readonly onDropTaskDay?: (item: ProjectedTaskItem, targetDate: string) => void;
   /** Notifies parent (`CalendarScreen`) to lock horizontal period swipe while dragging. */
   readonly onDragActiveChange?: (active: boolean) => void;
+  /** Monotonic token incremented when Calendar nav re-taps Today to close any open day sheet. */
+  readonly dismissSheetSeq?: number;
   readonly testID?: string;
 }
+
+const HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
 
 interface ActiveMonthDrag {
   readonly title: string;
@@ -173,6 +177,11 @@ const DraggableMonthGridChip = React.memo(function DraggableMonthGridChip({
     weeks,
   ]);
 
+  const isAllDayChip =
+    (item.kind === 'event' && (item.allDay || item.firstDay !== item.lastDay)) ||
+    item.kind === 'birthday';
+  const allDayFillBg = HEX_COLOR_RE.test(chipColor) ? `${chipColor}1F` : colors.bgSubtle;
+
   const chip = (
     <View
       testID={
@@ -180,13 +189,15 @@ const DraggableMonthGridChip = React.memo(function DraggableMonthGridChip({
           ? `calendar-month-task-chip-${item.task.ref}`
           : item.kind === 'event'
             ? `calendar-month-event-chip-${item.event.id}`
-            : undefined
+            : `calendar-month-birthday-chip-${item.contactId}`
       }
       style={[
         styles.eventChip,
         {
-          backgroundColor: chipColor,
+          backgroundColor: isAllDayChip ? allDayFillBg : chipColor,
           borderRadius: radii.xs,
+          borderWidth: isAllDayChip ? 1 : 0,
+          borderColor: isAllDayChip ? chipColor : 'transparent',
           opacity: isDoneTask ? 0.55 : 1,
           height: item.kind === 'task' ? item.fixedChipHeight : 18,
         },
@@ -194,11 +205,11 @@ const DraggableMonthGridChip = React.memo(function DraggableMonthGridChip({
     >
       <Text
         numberOfLines={1}
-        ellipsizeMode="tail"
+        ellipsizeMode="clip"
         style={[
           styles.eventChipText,
           {
-            color: colors.accentFg,
+            color: isAllDayChip ? colors.textPrimary : colors.accentFg,
             textDecorationLine: isDoneTask ? 'line-through' : 'none',
           },
         ]}
@@ -230,13 +241,13 @@ function CalendarMonthViewInner({
   onDropEventDay,
   onDropTaskDay,
   onDragActiveChange,
+  dismissSheetSeq,
   testID = 'calendar-month-view',
 }: CalendarMonthViewProps) {
   const layout = useResponsiveLayout();
   const { fontScale } = useWindowDimensions();
-  const insets = useSafeAreaInsets();
   const { theme, surface } = useTheme();
-  const { colors, radii, shadows, spacing, typography } = theme;
+  const { colors, radii, spacing, typography } = theme;
 
   const effectiveSurface = layout.isPhone ? 'phone' : surface;
   const metrics = allSurfaceMetrics[effectiveSurface];
@@ -245,6 +256,13 @@ function CalendarMonthViewInner({
   const maxSlots = layout.isCompactLandscape ? 2 : 3;
 
   const [selectedDay, setSelectedDay] = useState<string | null>(null);
+  const lastDismissSheetSeqRef = useRef<number | undefined>(dismissSheetSeq);
+  useEffect(() => {
+    if (dismissSheetSeq !== undefined && dismissSheetSeq !== lastDismissSheetSeqRef.current) {
+      lastDismissSheetSeqRef.current = dismissSheetSeq;
+      setSelectedDay(null);
+    }
+  }, [dismissSheetSeq]);
   const [activeDrag, setActiveDrag] = useState<ActiveMonthDrag | null>(null);
   const [gridSize, setGridSize] = useState<{ readonly width: number; readonly height: number }>({
     width: 0,
@@ -370,6 +388,7 @@ function CalendarMonthViewInner({
             <View style={[styles.sheetColorBar, { backgroundColor: accentColor }]} />
             {onToggleTask ? (
               <Pressable
+                testID={`calendar-month-sheet-task-check-${item.task.ref}`}
                 disabled={!canToggle}
                 onPress={(e) => {
                   e.stopPropagation?.();
@@ -383,19 +402,28 @@ function CalendarMonthViewInner({
                     ? `Mark ${item.title} not done`
                     : `Check off ${item.title}`
                 }
-                style={[
-                  styles.sheetCheckbox,
-                  {
-                    borderColor: item.isCompletedToday ? colors.accent : accentColor,
-                    backgroundColor: item.isCompletedToday ? colors.accent : 'transparent',
-                    borderRadius: radii.xs,
-                    opacity: isTaskPending ? 0.5 : 1,
-                  },
-                ]}
               >
-                {item.isCompletedToday ? (
-                  <Check size={12} color={colors.accentFg} strokeWidth={2.5} />
-                ) : null}
+                <TaskCheckMotion
+                  checked={item.isCompletedToday}
+                  ringColor={colors.accent}
+                  ringSize={26}
+                  testID={`calendar-month-sheet-task-motion-${item.task.ref}`}
+                >
+                  <View
+                    style={[
+                      styles.sheetCheckbox,
+                      {
+                        borderColor: item.isCompletedToday ? colors.accent : accentColor,
+                        backgroundColor: item.isCompletedToday ? colors.accent : 'transparent',
+                        borderRadius: radii.xs,
+                      },
+                    ]}
+                  >
+                    {item.isCompletedToday ? (
+                      <Check size={12} color={colors.accentFg} strokeWidth={2.5} />
+                    ) : null}
+                  </View>
+                </TaskCheckMotion>
               </Pressable>
             ) : (
               <View
@@ -738,127 +766,81 @@ function CalendarMonthViewInner({
         ))}
       </View>
 
-      {/* Day detail bottom sheet */}
-      <Modal
+      {/* Day detail bottom sheet (SwipeDismissSheet: swipe up on grip to jump to Day, swipe down to dismiss) */}
+      <SwipeDismissSheet
         visible={selectedCell !== null}
-        transparent
-        animationType="fade"
-        supportedOrientations={MODAL_SUPPORTED_ORIENTATIONS}
-        onRequestClose={handleCloseSheet}
+        onDismiss={handleCloseSheet}
+        onSwipeUp={handleJumpToDay}
+        presentation="sheet"
+        maxHeightRatio={0.55}
+        backdropAccessibilityLabel="Close day events"
+        testID="calendar-month-day-sheet-host"
+        sheetTestID="calendar-month-day-sheet"
+        sheetStyle={{
+          backgroundColor: isCard ? colors.bgSubtle : colors.bgCanvas,
+          borderTopLeftRadius: effectiveSurface === 'flat' ? 0 : radii.xl,
+          borderTopRightRadius: effectiveSurface === 'flat' ? 0 : radii.xl,
+        }}
       >
-        <View style={styles.sheetBackdropWrap}>
-          <Pressable
-            testID="calendar-month-sheet-backdrop"
-            onPress={handleCloseSheet}
-            accessibilityRole="button"
-            accessibilityLabel="Close day events"
-            style={[styles.sheetBackdrop, { backgroundColor: colors.overlayScrim }]}
-          />
-          {selectedCell ? (
+        {selectedCell ? (
+          <View style={styles.sheetInner}>
             <View
-              testID="calendar-month-day-sheet"
               style={[
-                styles.sheetContainer,
+                styles.sheetHeader,
                 {
-                  backgroundColor: isCard ? colors.bgSubtle : colors.bgCanvas,
-                  borderTopColor: colors.borderStrong,
-                  borderTopLeftRadius: effectiveSurface === 'flat' ? 0 : radii.xl,
-                  borderTopRightRadius: effectiveSurface === 'flat' ? 0 : radii.xl,
-                  paddingBottom: Math.max(insets.bottom, spacing.md),
+                  borderBottomColor: colors.borderHairline,
+                  paddingHorizontal: metrics.contentPaddingHorizontal,
                 },
-                effectiveSurface !== 'flat' && shadowTokenToStyle(shadows.shadowOverlay),
               ]}
             >
-              {layout.isPhone ? (
-                <View style={styles.grabHandleWrap}>
-                  <View
-                    style={[styles.grabHandle, { backgroundColor: colors.borderStrong }]}
-                  />
-                </View>
-              ) : null}
-
-              <View
-                style={[
-                  styles.sheetHeader,
-                  {
-                    borderBottomColor: colors.borderHairline,
-                    paddingHorizontal: metrics.contentPaddingHorizontal,
-                  },
-                ]}
+              <Text
+                numberOfLines={1}
+                accessibilityRole="header"
+                style={[typography.heading, styles.sheetTitle, { color: colors.textPrimary }]}
               >
-                <Text
-                  numberOfLines={1}
-                  accessibilityRole="header"
-                  style={[typography.heading, styles.sheetTitle, { color: colors.textPrimary }]}
-                >
-                  {formatWallDate(selectedCell.date, dateTimePrefs, 'full')}
-                </Text>
-
-                <Pressable
-                  testID="calendar-month-sheet-open-day"
-                  onPress={handleJumpToDay}
-                  accessibilityRole="button"
-                  accessibilityLabel="Open in Day view"
-                  style={({ pressed }) => [
-                    styles.openDayButton,
-                    {
-                      borderRadius: radii.sm,
-                      backgroundColor: pressed ? colors.accentHover : colors.accent,
-                    },
-                  ]}
-                >
-                  <Text
-                    style={[
-                      typography.caption,
-                      styles.openDayLabel,
-                      { color: colors.accentFg },
-                    ]}
-                  >
-                    Open in Day
-                  </Text>
-                  <ArrowRight size={13} color={colors.accentFg} strokeWidth={2.2} />
-                </Pressable>
-
-                <Pressable
-                  testID="calendar-month-sheet-close"
-                  onPress={handleCloseSheet}
-                  accessibilityRole="button"
-                  accessibilityLabel="Close day sheet"
-                  style={({ pressed }) => [
-                    styles.closeButton,
-                    { borderRadius: radii.sm },
-                    pressed && { backgroundColor: colors.bgHover },
-                  ]}
-                >
-                  <X size={18} color={colors.textSecondary} strokeWidth={1.9} />
-                </Pressable>
-              </View>
-
-              {selectedCell.items.length === 0 ? (
-                <View
-                  testID="calendar-month-sheet-empty"
-                  style={[styles.sheetEmpty, { paddingHorizontal: metrics.contentPaddingHorizontal }]}
-                >
-                  <Text style={[typography.secondary, { color: colors.textMuted }]}>
-                    No events scheduled on this day.
-                  </Text>
-                </View>
-              ) : (
-                <FlatList
-                  testID="calendar-month-sheet-list"
-                  data={selectedCell.items}
-                  keyExtractor={(item) => item.key}
-                  renderItem={renderSheetItem}
-                  contentContainerStyle={
-                    isCard ? { paddingVertical: spacing.sm } : undefined
+                {formatWallDate(selectedCell.date, dateTimePrefs, 'full')}
+              </Text>
+              <Text
+                testID="calendar-month-sheet-swipe-hint"
+                accessible
+                accessibilityHint="Opens this date in Day view"
+                accessibilityActions={[{ name: 'activate', label: 'Open in Day' }]}
+                onAccessibilityAction={(evt) => {
+                  if (evt.nativeEvent.actionName === 'activate') {
+                    handleJumpToDay();
                   }
-                  style={styles.sheetList}
-                />
-              )}
+                }}
+                style={[typography.micro, { color: colors.textMuted }]}
+              >
+                Swipe up for Day
+              </Text>
             </View>
-          ) : null}
-        </View>
-      </Modal>
+
+            {selectedCell.items.length === 0 ? (
+              <View
+                testID="calendar-month-sheet-empty"
+                style={[styles.sheetEmpty, { paddingHorizontal: metrics.contentPaddingHorizontal }]}
+              >
+                <Text style={[typography.secondary, { color: colors.textMuted }]}>
+                  No events scheduled on this day.
+                </Text>
+              </View>
+            ) : (
+              <SwipeDismissSheetFlatList
+                testID="calendar-month-sheet-list"
+                gestureTestID="calendar-month-sheet-list-native"
+                data={selectedCell.items}
+                keyExtractor={(item) => item.key}
+                renderItem={renderSheetItem}
+                contentContainerStyle={
+                  isCard ? { paddingVertical: spacing.sm } : undefined
+                }
+                style={styles.sheetList}
+              />
+            )}
+          </View>
+        ) : null}
+      </SwipeDismissSheet>
     </View>
   );
 }
@@ -933,9 +915,10 @@ const styles = StyleSheet.create({
     overflow: 'hidden',
   },
   eventChip: {
-    paddingHorizontal: 4,
-    paddingVertical: 1,
+    paddingHorizontal: 3,
+    paddingVertical: 0,
     justifyContent: 'center',
+    overflow: 'hidden',
   },
   eventChipText: {
     fontSize: 10,
@@ -956,32 +939,9 @@ const styles = StyleSheet.create({
     fontWeight: '600',
     paddingHorizontal: 2,
   },
-  sheetBackdropWrap: {
-    flex: 1,
-    justifyContent: 'flex-end',
-  },
-  sheetBackdrop: {
-    position: 'absolute',
-    top: 0,
-    right: 0,
-    bottom: 0,
-    left: 0,
-  },
-  sheetContainer: {
-    maxHeight: '55%',
-    minHeight: 220,
-    borderTopWidth: 1,
-    overflow: 'hidden',
-  },
-  grabHandleWrap: {
-    alignItems: 'center',
-    paddingTop: 8,
-    paddingBottom: 2,
-  },
-  grabHandle: {
-    width: 36,
-    height: 4,
-    borderRadius: 2,
+  sheetInner: {
+    flexShrink: 1,
+    minHeight: 200,
   },
   sheetHeader: {
     flexDirection: 'row',
@@ -993,22 +953,6 @@ const styles = StyleSheet.create({
   sheetTitle: {
     flex: 1,
     minWidth: 0,
-  },
-  openDayButton: {
-    minHeight: 34,
-    paddingHorizontal: 10,
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 4,
-  },
-  openDayLabel: {
-    fontWeight: '600',
-  },
-  closeButton: {
-    minWidth: designChromeMetrics.touchTargetMin,
-    minHeight: designChromeMetrics.touchTargetMin,
-    alignItems: 'center',
-    justifyContent: 'center',
   },
   sheetEmpty: {
     paddingVertical: 28,

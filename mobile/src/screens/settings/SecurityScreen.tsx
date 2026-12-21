@@ -16,6 +16,7 @@ import {
   Pressable,
   ScrollView,
   StyleSheet,
+  Switch,
   Text,
   View,
 } from 'react-native';
@@ -27,6 +28,8 @@ import {
   type AuthSessionProvider,
   type MobileUserProfile,
 } from '@/core';
+import { formatCapabilityGateMessage, MOBILE_CAPABILITIES } from '@/auth/capabilities';
+import { useExternalLookupsSetting } from '@/settings/external-lookups';
 import { SurfaceCard, SurfaceSection, WorkSurface } from '@/surfaces';
 import { useTheme } from '@/theme';
 
@@ -107,6 +110,12 @@ export function SecurityScreen({
     getQueueTotal,
   );
   const pendingChangesCount = explicitPendingChangesCount ?? livePendingChangesCount;
+  const externalLookups = useExternalLookupsSetting(
+    explicitApiClient !== undefined ? { apiClient: explicitApiClient } : {},
+  );
+  // ADR-0037: on a server without the setting, the switch gives way to the version it needs.
+  const externalLookupsNeedsUpdate =
+    !externalLookups.state.preferenceSupported && externalLookups.state.reason !== 'admin_disabled';
 
   const authSession = explicitAuthSession ?? coreRuntime?.authSession;
   const apiClient = explicitApiClient !== undefined ? explicitApiClient : (coreRuntime?.apiClient ?? null);
@@ -631,6 +640,66 @@ export function SecurityScreen({
         </SurfaceSection>
 
         <SurfaceSection
+          title="Privacy"
+          description="Synced across your devices."
+          grouped
+        >
+          <SurfaceCard testID="security-external-lookups-card" isLast>
+            <View style={{ gap: spacing.xs }}>
+              <View style={styles.switchRow}>
+                <View style={styles.switchCopy}>
+                  <Text style={[typography.bodyMedium, { color: colors.textPrimary }]}>
+                    Allow optional external lookups
+                  </Text>
+                  <Text style={[typography.secondary, { color: colors.textSecondary }]}>
+                    Allow optional external lookups and handoffs, such as opening Calendar event
+                    locations in Maps.
+                  </Text>
+                </View>
+{externalLookupsNeedsUpdate ? null : (
+                  <Switch
+                    testID="security-external-lookups-switch"
+                    value={externalLookups.checked}
+                    disabled={!externalLookups.canChange}
+                    onValueChange={(next) => void externalLookups.setEnabled(next)}
+                    accessibilityLabel="Allow optional external lookups"
+                    accessibilityState={{
+                      disabled: !externalLookups.canChange,
+                      busy: externalLookups.saving,
+                    }}
+                    trackColor={{ false: colors.borderHairline, true: colors.accent }}
+                    thumbColor={colors.bgElevated}
+                  />
+                )}
+              </View>
+              {externalLookups.state.reason === 'admin_disabled' ? (
+                <Text
+                  testID="security-external-lookups-admin-note"
+                  style={[typography.caption, { color: colors.textSecondary }]}
+                >
+                  Turned off by your Admin for this Instance.
+                </Text>
+              ) : externalLookupsNeedsUpdate ? (
+                <Text
+                  testID="security-external-lookups-unsupported-note"
+                  style={[typography.caption, { color: colors.textSecondary }]}
+                >
+                  {formatCapabilityGateMessage(MOBILE_CAPABILITIES.EXTERNAL_LOOKUPS_PREFERENCE)}
+                </Text>
+              ) : null}
+              {externalLookups.error ? (
+                <Text
+                  testID="security-external-lookups-error"
+                  style={[typography.caption, { color: colors.statusErr }]}
+                >
+                  {externalLookups.error}
+                </Text>
+              ) : null}
+            </View>
+          </SurfaceCard>
+        </SurfaceSection>
+
+        <SurfaceSection
           title="Password, 2FA & connected accounts"
           description="Changes that require Step-up Re-authentication open in your Instance's web Security settings."
           grouped
@@ -670,6 +739,16 @@ export function SecurityScreen({
 }
 
 const styles = StyleSheet.create({
+  switchRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 12,
+  },
+  switchCopy: {
+    flex: 1,
+    gap: 2,
+  },
   statusHeader: {
     flexDirection: 'row',
     alignItems: 'center',

@@ -8,11 +8,17 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react-native';
 import React from 'react';
 import { BackHandler, Dimensions, Pressable, StyleSheet, Text, View } from 'react-native';
+import * as GestureHandler from 'react-native-gesture-handler';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 
+import { DriveOverlayPreview } from '../screens/drive/DriveOverlayPreview';
 import { CalendarScreen } from '../screens/calendar/CalendarScreen';
 import { TasksScreen } from '../screens/tasks/TasksScreen';
-import { openCacheDatabase, upsertTaskSearchItems } from '../storage';
+import {
+  openCacheDatabase,
+  upsertDriveSearchItems,
+  upsertTaskSearchItems,
+} from '../storage';
 import { createNodeSqliteDriver } from '../storage/node-sqlite-adapter';
 import { ThemeProvider, type ResolvedColorMode, type SurfaceStyle } from '../theme';
 import {
@@ -26,13 +32,16 @@ import {
   subscribeOverlayOpenInApp,
   updateOverlayDetailStatus,
   useOpenInAppTarget,
+  type OverlayTaskResource,
   type WorkspaceLinkTarget,
 } from './link-router';
 import {
   DeletedAppLinkChip,
   OverlayDetailHost,
-  UnbuiltAppLinkChip,
   registerLazyWave2OverlayRenderers,
+  registerLazyWave3OverlayRenderers,
+  type DriveOverlayComponentProps,
+  type NoteOverlayComponentProps,
 } from './OverlayDetailHost';
 
 function mockViewport(
@@ -57,7 +66,7 @@ function mockViewport(
   };
 }
 
-describe('OverlayDetailHost & UnbuiltAppLinkChip', () => {
+describe('OverlayDetailHost & DeletedAppLinkChip', () => {
   afterEach(async () => {
     await cleanup();
     resetLinkRouter();
@@ -252,38 +261,32 @@ describe('OverlayDetailHost & UnbuiltAppLinkChip', () => {
     },
   );
 
-  it('renders unbuilt Wave 3 App links (Notes, Drive) as plain read-only chips and DeletedAppLinkChip as a greyed chip', async () => {
+  it('renders DeletedAppLinkChip as a greyed read-only chip (and unbuilt-App chips are retired)', async () => {
     const initialMetrics = mockViewport(390, 844);
 
     await render(
       <SafeAreaProvider initialMetrics={initialMetrics}>
         <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
           <View>
-            <UnbuiltAppLinkChip appId="notes" label="Release notes" />
-            <UnbuiltAppLinkChip appId="drive" label="Spec.pdf" />
             <DeletedAppLinkChip appId="calendar" label="Cancelled kickoff" />
+            <DeletedAppLinkChip appId="notes" label="Deleted Note" />
+            <DeletedAppLinkChip appId="drive" label="Deleted Spec.pdf" />
           </View>
         </ThemeProvider>
       </SafeAreaProvider>,
     );
 
     for (const [appId, label] of [
-      ['notes', 'Release notes'],
-      ['drive', 'Spec.pdf'],
+      ['calendar', 'Cancelled kickoff'],
+      ['notes', 'Deleted Note'],
+      ['drive', 'Deleted Spec.pdf'],
     ] as const) {
-      const chip = screen.getByTestId(`unbuilt-app-link-chip-${appId}`);
-      expect(chip).toBeTruthy();
-      // Plain read-only chip (never interactive button/link).
-      expect(chip.props.accessibilityRole).toBe('text');
-      expect(chip.props.onPress).toBeUndefined();
+      const deletedChip = screen.getByTestId(`deleted-app-link-chip-${appId}`);
+      expect(deletedChip).toBeTruthy();
+      expect(deletedChip.props.accessibilityRole).toBe('text');
+      expect(deletedChip.props.onPress).toBeUndefined();
       expect(screen.getByText(label)).toBeTruthy();
     }
-
-    const deletedChip = screen.getByTestId('deleted-app-link-chip-calendar');
-    expect(deletedChip).toBeTruthy();
-    expect(deletedChip.props.accessibilityRole).toBe('text');
-    expect(deletedChip.props.onPress).toBeUndefined();
-    expect(screen.getByText('Cancelled kickoff')).toBeTruthy();
   });
 
   it('buffers "Open in <App>" promotions until the lazy destination tab mounts (Spec #11) and keeps sideways phones in phone layout with all four safe-area insets respected', async () => {
@@ -441,7 +444,7 @@ describe('OverlayDetailHost & UnbuiltAppLinkChip', () => {
 
     const loadTaskSpy = jest.fn(async () => ({
       default: function FakeTaskPane(props: {
-        readonly task?: components['schemas']['TaskResource'] | null;
+        readonly task?: OverlayTaskResource | null;
         readonly onPressTag?: (tag: string) => void;
       }) {
         return (
@@ -1293,8 +1296,8 @@ describe('OverlayDetailHost & UnbuiltAppLinkChip', () => {
           onTaskDeleted,
           onClose,
         }: {
-          readonly task?: components['schemas']['TaskResource'] | null;
-          readonly onTaskDeleted?: (t: components['schemas']['TaskResource']) => void;
+          readonly task?: OverlayTaskResource | null;
+          readonly onTaskDeleted?: (t: OverlayTaskResource) => void;
           readonly onClose?: () => void;
         }) {
           React.useEffect(() => {
@@ -1379,15 +1382,640 @@ describe('OverlayDetailHost & UnbuiltAppLinkChip', () => {
     }
   });
 
-  it('keeps mobile/app/(tabs)/_layout.tsx cold startup transitively free of static Markdown parser / TaskDetailPane / CalendarEventDetailPane imports (N9)', async () => {
+  it('lazily loads Wave 3 Note & Drive overlay renderers, handles moved/trashed/deleted/offline targets, and supports "Open in Notes" / "Open in Drive" on phone & tablet', async () => {
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: 0 } },
+    });
+    const onNavigateToApp = jest.fn();
+    const promoted: WorkspaceLinkTarget[] = [];
+    const unsubOpen = subscribeOverlayOpenInApp((t) => promoted.push(t));
+
+    let noteLoaderCalls = 0;
+    let driveLoaderCalls = 0;
+    let offlineState = false;
+
+    const FakeNotePane = ({ noteId, initialTitle, onOpenNote }: NoteOverlayComponentProps) => (
+      <View testID={`fake-note-pane-${noteId}`}>
+        <Text>{`Note:${noteId}:${initialTitle ?? ''}`}</Text>
+        <Pressable
+          testID={`fake-note-open-nested-${noteId}`}
+          onPress={() => onOpenNote('nte_nested')}
+        >
+          <Text>Open Nested Note</Text>
+        </Pressable>
+      </View>
+    );
+
+    const FakeDrivePane = ({ item, onOpenNestedItem }: DriveOverlayComponentProps) => (
+      <View testID={`fake-drive-pane-${item.kind}-${item.id}`}>
+        <Text>{`Drive:${item.kind}:${item.name}`}</Text>
+        {item.kind === 'folder' ? (
+          <Pressable
+            testID={`fake-drive-open-child-${item.id}`}
+            onPress={() =>
+              onOpenNestedItem({
+                id: 'drv_child_pdf',
+                name: 'Roadmap.pdf',
+                path: '/Projects/Roadmap.pdf',
+                kind: 'file',
+                size_bytes: 512,
+                starred: false,
+                hidden: false,
+                parent_id: item.id,
+              })
+            }
+          >
+            <Text>Open Child File</Text>
+          </Pressable>
+        ) : null}
+      </View>
+    );
+
+    const fakeApiClient = {
+      GET: jest.fn(async (routePath: string, init?: { params?: { path?: { id?: string } } }) => {
+        const id = init?.params?.path?.id;
+        if (routePath === '/api/v1/drive/items/{id}' && id === 'fld_proj') {
+          return {
+            response: { status: 200, ok: true },
+            data: {
+              id: 'fld_proj',
+              name: 'Projects',
+              path: '/Projects',
+              kind: 'folder',
+              size_bytes: 0,
+              starred: false,
+              hidden: false,
+            },
+          };
+        }
+        if (routePath === '/api/v1/drive/items/{id}' && id === 'drv_child_pdf') {
+          return {
+            response: { status: 200, ok: true },
+            data: {
+              id: 'drv_child_pdf',
+              name: 'Roadmap.pdf',
+              path: '/Projects/Roadmap.pdf',
+              kind: 'file',
+              size_bytes: 512,
+              starred: false,
+              hidden: false,
+              parent_id: 'fld_proj',
+            },
+          };
+        }
+        if (routePath === '/api/v1/drive/items/{id}' && id === 'itm_moved_to_drive') {
+          return {
+            response: { status: 200, ok: true },
+            data: {
+              id: 'itm_moved_to_drive',
+              name: 'External.md',
+              path: '/Archive/External.md',
+              kind: 'file',
+              size_bytes: 400,
+              starred: false,
+              hidden: false,
+              parent_id: 'fld_archive',
+            },
+          };
+        }
+        return { response: { status: 404, ok: false }, error: { status: 404 } };
+      }),
+      POST: jest.fn(async (routePath: string, init?: { body?: { kind?: string; target_id?: string } }) => {
+        if (routePath === '/api/v1/notes/resolve-item-link') {
+          const { kind, target_id } = init?.body ?? {};
+          if (kind === 'note' && target_id === 'nte_live') {
+            return {
+              response: { status: 200, ok: true },
+              data: {
+                status: 'live',
+                kind: 'note',
+                target_id: 'nte_live',
+                title: 'Wave 3 Plan',
+                canonical_uri: 'outpost-item://note/nte_live',
+                in_note_folder: true,
+              },
+            };
+          }
+          if (kind === 'note' && target_id === 'nte_nested') {
+            return {
+              response: { status: 200, ok: true },
+              data: {
+                status: 'live',
+                kind: 'note',
+                target_id: 'nte_nested',
+                title: 'Nested Spec',
+                canonical_uri: 'outpost-item://note/nte_nested',
+                in_note_folder: true,
+              },
+            };
+          }
+          if (kind === 'note' && target_id === 'itm_moved_to_drive') {
+            // Go omits `in_note_folder` and `is_folder` (`omitempty`) when false.
+            return {
+              response: { status: 200, ok: true },
+              data: {
+                status: 'live',
+                kind: 'note',
+                target_id: 'itm_moved_to_drive',
+                title: 'External.md',
+                canonical_uri: 'outpost-item://note/itm_moved_to_drive',
+                parent_id: 'fld_archive',
+              },
+            };
+          }
+          if (kind === 'note' && target_id === 'nte_trash') {
+            return {
+              response: { status: 200, ok: true },
+              data: {
+                status: 'trashed',
+                kind: 'note',
+                target_id: 'nte_trash',
+                title: 'Trashed Note',
+                canonical_uri: 'outpost-item://note/nte_trash',
+                in_note_folder: true,
+              },
+            };
+          }
+          if (kind === 'file' && target_id === 'fld_proj') {
+            return {
+              response: { status: 200, ok: true },
+              data: {
+                status: 'live',
+                kind: 'file',
+                target_id: 'fld_proj',
+                title: 'Projects',
+                canonical_uri: 'outpost-item://file/fld_proj',
+                is_folder: true,
+              },
+            };
+          }
+          if (kind === 'file' && target_id === 'drv_child_pdf') {
+            return {
+              response: { status: 200, ok: true },
+              data: {
+                status: 'live',
+                kind: 'file',
+                target_id: 'drv_child_pdf',
+                title: 'Roadmap.pdf',
+                canonical_uri: 'outpost-item://file/drv_child_pdf',
+                parent_id: 'fld_proj',
+              },
+            };
+          }
+          if (kind === 'file' && target_id === 'drv_trash') {
+            return {
+              response: { status: 200, ok: true },
+              data: {
+                status: 'trashed',
+                kind: 'file',
+                target_id: 'drv_trash',
+                title: 'Old Deck.pdf',
+                canonical_uri: 'outpost-item://file/drv_trash',
+                is_folder: false,
+              },
+            };
+          }
+          if (kind === 'file' && target_id === 'drv_gone') {
+            return {
+              response: { status: 200, ok: true },
+              data: {
+                status: 'deleted',
+                kind: 'file',
+                target_id: 'drv_gone',
+                title: '',
+                canonical_uri: 'outpost-item://file/drv_gone',
+              },
+            };
+          }
+        }
+        return { response: { status: 404, ok: false }, error: { status: 404 } };
+      }),
+    } as unknown as OutpostApiClient;
+
+    const unregister = registerLazyWave3OverlayRenderers({
+      loadNoteOverlayPane: async () => {
+        noteLoaderCalls += 1;
+        return { default: FakeNotePane };
+      },
+      loadDriveOverlayPreview: async () => {
+        driveLoaderCalls += 1;
+        return { default: FakeDrivePane };
+      },
+      apiClient: fakeApiClient,
+      getIsOffline: () => offlineState,
+    });
+
+    try {
+      // Cold startup: neither Note nor Drive lazy loader has fired yet.
+      expect(noteLoaderCalls).toBe(0);
+      expect(driveLoaderCalls).toBe(0);
+
+      // Tablet centered sheet presentation with "Open in Notes" & "Open in Drive".
+      const tabletMetrics = mockViewport(1024, 768);
+      await render(
+        <QueryClientProvider client={queryClient}>
+          <SafeAreaProvider initialMetrics={tabletMetrics}>
+            <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="inset">
+              <OverlayDetailHost onNavigateToApp={onNavigateToApp} />
+            </ThemeProvider>
+          </SafeAreaProvider>
+        </QueryClientProvider>,
+      );
+
+      // 1. Live Note -> renders NoteOverlayPane in tablet sheet with "Open in Notes"
+      await act(async () => {
+        openInAppLink('outpost-item://note/nte_live', { label: 'Wave 3 Plan' });
+      });
+      await waitFor(() => {
+        expect(screen.getByTestId('fake-note-pane-nte_live')).toBeTruthy();
+      });
+      expect(noteLoaderCalls).toBe(1);
+      expect(driveLoaderCalls).toBe(0);
+      expect(screen.getByTestId('overlay-detail-tablet-sheet')).toBeTruthy();
+      expect(screen.getByText('Open in Notes')).toBeTruthy();
+
+      // 2. Stack a Drive folder on top, then a nested Drive file from inside the folder
+      await act(async () => {
+        openInAppLink('outpost-item://file/fld_proj', { label: 'Projects' });
+      });
+      await waitFor(() => {
+        expect(screen.getByTestId('fake-drive-pane-folder-fld_proj')).toBeTruthy();
+      });
+      expect(driveLoaderCalls).toBe(1);
+      expect(screen.getByText('Open in Drive')).toBeTruthy();
+
+      await fireEvent.press(screen.getByTestId('fake-drive-open-child-fld_proj'));
+      await waitFor(() => {
+        expect(screen.getByTestId('fake-drive-pane-file-drv_child_pdf')).toBeTruthy();
+      });
+      expect(getOverlayDetailStack()).toHaveLength(3);
+
+      // Unwind Back: Drive file -> Drive folder -> Note
+      await fireEvent.press(screen.getByTestId('overlay-detail-back-button'));
+      expect(getOverlayDetailStack()).toHaveLength(2);
+      expect(screen.getByTestId('fake-drive-pane-folder-fld_proj')).toBeTruthy();
+
+      await fireEvent.press(screen.getByTestId('overlay-detail-back-button'));
+      expect(getOverlayDetailStack()).toHaveLength(1);
+      expect(screen.getByTestId('fake-note-pane-nte_live')).toBeTruthy();
+
+      // "Open in Notes" closes stack, navigates to notes, and emits target promotion
+      await fireEvent.press(screen.getByTestId('overlay-detail-open-in-app'));
+      expect(getOverlayDetailStack()).toHaveLength(0);
+      expect(onNavigateToApp).toHaveBeenCalledWith('notes');
+      expect(promoted.at(-1)).toMatchObject({ kind: 'note', appId: 'notes', id: 'nte_live' });
+
+      // 3. Note moved out of Notes into Drive -> shows Moved banner & updates header to "Open in Drive"
+      await act(async () => {
+        openInAppLink('outpost-item://note/itm_moved_to_drive', { label: 'Moved' });
+      });
+      await waitFor(() => {
+        expect(screen.getByTestId('fake-drive-pane-file-itm_moved_to_drive')).toBeTruthy();
+      });
+      expect(screen.getByTestId('overlay-detail-status-moved')).toBeTruthy();
+      expect(screen.getByText('Open in Drive')).toBeTruthy();
+      await act(async () => {
+        closeAllOverlayDetails();
+      });
+
+      // 4. Trashed Note -> shows "Open Notes Trash" button and navigates to notes trash
+      await act(async () => {
+        openInAppLink('outpost-item://note/nte_trash', { label: 'Trashed Note' });
+      });
+      await waitFor(() => {
+        expect(screen.getByTestId('overlay-detail-status-trashed')).toBeTruthy();
+      });
+      expect(screen.getByText('Open Notes Trash')).toBeTruthy();
+      await fireEvent.press(screen.getByTestId('overlay-detail-open-trash-button'));
+      expect(onNavigateToApp).toHaveBeenCalledWith('notes');
+      expect(promoted.at(-1)).toMatchObject({ appId: 'notes', view: 'trash' });
+
+      // 5. Trashed Drive file -> shows "Open Drive Trash" button
+      await act(async () => {
+        openInAppLink('outpost-item://file/drv_trash', { label: 'Old Deck.pdf' });
+      });
+      await waitFor(() => {
+        expect(screen.getByTestId('overlay-detail-status-trashed')).toBeTruthy();
+      });
+      expect(screen.getByText('Open Drive Trash')).toBeTruthy();
+      await fireEvent.press(screen.getByTestId('overlay-detail-open-trash-button'));
+      expect(onNavigateToApp).toHaveBeenCalledWith('drive');
+      expect(promoted.at(-1)).toMatchObject({ appId: 'drive', view: 'trash' });
+
+      // 6. Deleted Drive file -> hides "Open in Drive" and shows deleted chip
+      await act(async () => {
+        openInAppLink('outpost-item://file/drv_gone', { label: 'Gone.pdf' });
+      });
+      await waitFor(() => {
+        expect(screen.getByTestId('overlay-detail-status-deleted')).toBeTruthy();
+      });
+      expect(screen.queryByTestId('overlay-detail-open-in-app')).toBeNull();
+      await act(async () => {
+        closeAllOverlayDetails();
+      });
+
+      // 7. Offline uncached Note -> shows "Can't open this offline"
+      offlineState = true;
+      await act(async () => {
+        openInAppLink('outpost-item://note/nte_offline_miss', { label: 'Uncached Note' });
+      });
+      await waitFor(() => {
+        expect(screen.getByTestId('overlay-detail-status-offline')).toBeTruthy();
+      });
+      expect(screen.getByText("Can't open this offline")).toBeTruthy();
+    } finally {
+      unsubOpen();
+      await cleanup();
+      unregister();
+      queryClient.clear();
+    }
+  });
+
+  it('saves a Note overlay before it closes: the lazy Note pane gets the beforeClose guard and Back waits for its flush', async () => {
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: 0 } },
+    });
+    const flushed: string[] = [];
+    let releaseFlush: (() => void) | null = null;
+
+    const SavingNotePane = ({ noteId, onRegisterBeforeClose }: NoteOverlayComponentProps) => {
+      React.useEffect(() => {
+        onRegisterBeforeClose?.(
+          () =>
+            new Promise<boolean>((resolve) => {
+              releaseFlush = () => {
+                flushed.push(noteId);
+                resolve(true);
+              };
+            }),
+        );
+        return () => onRegisterBeforeClose?.(null);
+      }, [noteId, onRegisterBeforeClose]);
+      return <Text testID={`saving-note-pane-${noteId}`}>{noteId}</Text>;
+    };
+
+    const fakeApiClient = {
+      GET: jest.fn(async () => ({ response: { status: 404, ok: false }, error: { status: 404 } })),
+      POST: jest.fn(async (routePath: string, init?: { body?: { kind?: string; target_id?: string } }) => {
+        if (routePath === '/api/v1/notes/resolve-item-link' && init?.body?.target_id === 'nte_save') {
+          return {
+            response: { status: 200, ok: true },
+            data: {
+              status: 'live',
+              kind: 'note',
+              target_id: 'nte_save',
+              title: 'Draft',
+              canonical_uri: 'outpost-item://note/nte_save',
+              in_note_folder: true,
+            },
+          };
+        }
+        return { response: { status: 404, ok: false }, error: { status: 404 } };
+      }),
+    } as unknown as OutpostApiClient;
+
+    const unregister = registerLazyWave3OverlayRenderers({
+      loadNoteOverlayPane: async () => ({ default: SavingNotePane }),
+      loadDriveOverlayPreview: async () => ({ default: () => null }),
+      apiClient: fakeApiClient,
+      getIsOffline: () => false,
+    });
+
+    try {
+      const phoneMetrics = mockViewport(390, 844);
+      await render(
+        <QueryClientProvider client={queryClient}>
+          <SafeAreaProvider initialMetrics={phoneMetrics}>
+            <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+              <OverlayDetailHost />
+            </ThemeProvider>
+          </SafeAreaProvider>
+        </QueryClientProvider>,
+      );
+      await act(async () => {
+        openInAppLink('outpost-item://note/nte_save', { label: 'Draft' });
+      });
+      await waitFor(() => {
+        expect(screen.getByTestId('saving-note-pane-nte_save')).toBeTruthy();
+      });
+
+      // Back asks the Note to save; the overlay stays until the save finishes.
+      await fireEvent.press(screen.getByTestId('overlay-detail-back-button'));
+      await waitFor(() => expect(releaseFlush).not.toBeNull());
+      expect(getOverlayDetailStack()).toHaveLength(1);
+      expect(flushed).toEqual([]);
+
+      await act(async () => {
+        releaseFlush?.();
+      });
+      await waitFor(() => expect(getOverlayDetailStack()).toHaveLength(0));
+      expect(flushed).toEqual(['nte_save']);
+    } finally {
+      await cleanup();
+      unregister();
+      queryClient.clear();
+    }
+  });
+
+  it('renders DriveOverlayPreview folder children from SQLite offline (networkMode: always) and renders phone swipe-dismiss handle', async () => {
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: 0 } },
+    });
+    const dir = await mkdtemp(path.join(tmpdir(), 'outpost-drive-overlay-folder-'));
+    const opened = await openCacheDatabase({
+      driver: createNodeSqliteDriver(),
+      dbPath: path.join(dir, 'cache.db'),
+    });
+
+    const unregister = registerLazyWave3OverlayRenderers({
+      loadNoteOverlayPane: async () => ({ default: () => null }),
+      loadDriveOverlayPreview: async () => ({ default: DriveOverlayPreview }),
+      cacheStore: opened.store,
+      isOffline: true,
+    });
+
+    try {
+      await upsertDriveSearchItems(opened.store, [
+        {
+          itemId: 'fld_off',
+          parentId: null,
+          kind: 'folder',
+          name: 'Offline Folder',
+          path: '/Offline Folder',
+          mediaType: '',
+          sizeBytes: 0,
+          starred: false,
+          hidden: false,
+          tags: [],
+          modifiedAt: '2026-12-20T10:00:00Z',
+          etag: '"e1"',
+        },
+        {
+          itemId: 'drv_child_1',
+          parentId: 'fld_off',
+          kind: 'file',
+          name: 'Notes.txt',
+          path: '/Offline Folder/Notes.txt',
+          mediaType: 'text/plain',
+          sizeBytes: 128,
+          starred: false,
+          hidden: false,
+          tags: [],
+          modifiedAt: '2026-12-20T10:05:00Z',
+          etag: '"e2"',
+        },
+      ]);
+
+      const phoneMetrics = mockViewport(390, 844);
+      await render(
+        <QueryClientProvider client={queryClient}>
+          <SafeAreaProvider initialMetrics={phoneMetrics}>
+            <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+              <OverlayDetailHost />
+            </ThemeProvider>
+          </SafeAreaProvider>
+        </QueryClientProvider>,
+      );
+
+      await act(async () => {
+        openInAppLink('/drive/folders/fld_off', { label: 'Offline Folder' });
+      });
+
+      await waitFor(() => {
+        expect(screen.getByTestId('drive-folder-overlay-item-drv_child_1')).toBeTruthy();
+      });
+      expect(screen.getByTestId('overlay-detail-phone-swipe-handle')).toBeTruthy();
+      expect(screen.getByTestId('overlay-detail-offline-cached-banner')).toBeTruthy();
+      expect(screen.getByText('Notes.txt')).toBeTruthy();
+
+      // Tapping a child file inside the folder overlay stacks a nested Drive file overlay
+      await fireEvent.press(screen.getByTestId('drive-folder-overlay-item-drv_child_1'));
+      await waitFor(() => {
+        expect(getOverlayDetailStack()).toHaveLength(2);
+      });
+      expect(getOverlayDetailStack()[1]?.target).toMatchObject({
+        kind: 'drive-file',
+        id: 'drv_child_1',
+        label: 'Notes.txt',
+      });
+    } finally {
+      await cleanup();
+      unregister();
+      await opened.store.close();
+      await rm(dir, { recursive: true, force: true });
+      queryClient.clear();
+    }
+  });
+
+  it('dismisses strictly one phone overlay on downward swipe or velocity flick, springs back on short drag, and honors beforeClose guards', async () => {
+    interface MockPanGesture {
+      readonly handlers: {
+        readonly onUpdate?: (event: { translationY: number; velocityY: number }) => void;
+        readonly onEnd?: (event: { translationY: number; velocityY: number }, success?: boolean) => void;
+      };
+    }
+    const getPan = () =>
+      (
+        GestureHandler as unknown as {
+          readonly __getMockGestureByTestId: (id: string) => MockPanGesture | undefined;
+        }
+      ).__getMockGestureByTestId('overlay-detail-phone-swipe-pan');
+
+    let allowClose = false;
+    const guardCalls: number[] = [];
+
+    function GuardedNoteOverlay({
+      onRegisterBeforeClose,
+    }: {
+      readonly onRegisterBeforeClose?: (guard: (() => boolean | Promise<boolean>) | null) => void;
+    }) {
+      React.useEffect(() => {
+        onRegisterBeforeClose?.(() => {
+          guardCalls.push(1);
+          return allowClose;
+        });
+        return () => onRegisterBeforeClose?.(null);
+      }, [onRegisterBeforeClose]);
+      return <Text testID="guarded-note-body">Guarded Body</Text>;
+    }
+
+    registerOverlayDetailRenderer('note', ({ onRegisterBeforeClose }) => (
+      <GuardedNoteOverlay onRegisterBeforeClose={onRegisterBeforeClose} />
+    ));
+    registerOverlayDetailRenderer('drive-file', ({ target }) => (
+      <Text testID={`plain-drive-${target.id}`}>{target.id}</Text>
+    ));
+
+    const phoneMetrics = mockViewport(390, 844);
+    await render(
+      <SafeAreaProvider initialMetrics={phoneMetrics}>
+        <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+          <OverlayDetailHost />
+        </ThemeProvider>
+      </SafeAreaProvider>,
+    );
+
+    await act(async () => {
+      openInAppLink('/notes/nte_guard', { label: 'Guarded Note' });
+      openInAppLink('/drive/files/drv_top', { label: 'Top File' });
+    });
+    expect(getOverlayDetailStack()).toHaveLength(2);
+
+    // 1. Short drag (40pt, low velocity) does NOT pop the top overlay.
+    const pan1 = getPan();
+    expect(pan1).toBeDefined();
+    await act(async () => {
+      pan1!.handlers.onUpdate?.({ translationY: 40, velocityY: 100 });
+      pan1!.handlers.onEnd?.({ translationY: 40, velocityY: 100 }, true);
+    });
+    expect(getOverlayDetailStack()).toHaveLength(2);
+
+    // 2. Long downward drag (>= 96pt) pops strictly ONE overlay (leaving the guarded Note).
+    await act(async () => {
+      const pan2 = getPan()!;
+      pan2.handlers.onUpdate?.({ translationY: 120, velocityY: 200 });
+      pan2.handlers.onEnd?.({ translationY: 120, velocityY: 200 }, true);
+    });
+    await waitFor(() => {
+      expect(getOverlayDetailStack()).toHaveLength(1);
+    });
+    expect(getOverlayDetailStack()[0]?.target.id).toBe('nte_guard');
+
+    // 3. Fast downward flick on the guarded Note invokes beforeClose; when it returns false, overlay stays open!
+    await act(async () => {
+      const pan3 = getPan()!;
+      pan3.handlers.onUpdate?.({ translationY: 30, velocityY: 1200 });
+      pan3.handlers.onEnd?.({ translationY: 30, velocityY: 1200 }, true);
+    });
+    await waitFor(() => {
+      expect(guardCalls.length).toBe(1);
+    });
+    expect(getOverlayDetailStack()).toHaveLength(1);
+
+    // 4. Once guard allows closing, fast flick pops the remaining overlay cleanly.
+    allowClose = true;
+    await act(async () => {
+      const pan4 = getPan()!;
+      pan4.handlers.onUpdate?.({ translationY: 30, velocityY: 1200 });
+      pan4.handlers.onEnd?.({ translationY: 30, velocityY: 1200 }, true);
+    });
+    await waitFor(() => {
+      expect(getOverlayDetailStack()).toHaveLength(0);
+    });
+  });
+
+  it('keeps mobile/app/(tabs)/_layout.tsx cold startup transitively free of static Markdown parser / TaskDetailPane / CalendarEventDetailPane / NoteOverlayPane / DriveOverlayPreview imports (N9)', async () => {
     const mobileRoot = path.resolve(__dirname, '../..');
     const layoutPath = path.resolve(mobileRoot, 'app/(tabs)/_layout.tsx');
     const layoutSource = await readFile(layoutPath, 'utf8');
 
-    // Must eagerly register Wave 2 lazy overlay renderers via dynamic import()
+    // Must eagerly register Wave 2 & Wave 3 lazy overlay renderers via dynamic import()
     expect(layoutSource).toContain('registerLazyWave2OverlayRenderers');
     expect(layoutSource).toContain("import('../../src/screens/calendar/CalendarEventDetailPane')");
     expect(layoutSource).toContain("import('../../src/screens/tasks/TaskDetailPane')");
+    expect(layoutSource).toContain('registerLazyWave3OverlayRenderers');
+    expect(layoutSource).toContain("import('../../src/screens/notes/NoteOverlayPane')");
+    expect(layoutSource).toContain("import('../../src/screens/drive/DriveOverlayPreview')");
 
     const resolveLocalModule = (fromFile: string, specifier: string): string | null => {
       let base: string;
@@ -1435,7 +2063,7 @@ describe('OverlayDetailHost & UnbuiltAppLinkChip', () => {
     const queue: string[] = [layoutPath];
     const forbiddenHits: string[] = [];
     const forbiddenPattern =
-      /(?:markdown-editor|notes-editor-core|TaskDetailPane|CalendarEventDetailPane|@codemirror\/|@lezer\/markdown)/;
+      /(?:markdown-editor|notes-editor-core|TaskDetailPane|CalendarEventDetailPane|NoteOverlayPane|NoteEditorPane|DriveOverlayPreview|DriveNativePreview|@codemirror\/|@lezer\/markdown)/;
 
     while (queue.length > 0) {
       const current = queue.pop()!;

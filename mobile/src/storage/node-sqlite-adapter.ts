@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { lstat, mkdir, readFile, readdir, rename, rm, rmdir, stat, writeFile } from 'node:fs/promises';
+import { copyFile as fsCopyFile, lstat, mkdir, readFile, readdir, rename, rm, rmdir, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
@@ -230,6 +230,30 @@ async function recursiveSizeBytes(fsPath: string): Promise<number> {
   return total;
 }
 
+async function recursiveListFiles(baseDir: string, prefix = ''): Promise<string[]> {
+  let entries;
+  try {
+    entries = await readdir(prefix ? path.join(baseDir, prefix) : baseDir, {
+      withFileTypes: true,
+    });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') {
+      return [];
+    }
+    throw error;
+  }
+  const files: string[] = [];
+  for (const entry of entries) {
+    const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+    if (entry.isDirectory()) {
+      files.push(...(await recursiveListFiles(baseDir, rel)));
+    } else if (entry.isFile()) {
+      files.push(rel);
+    }
+  }
+  return files;
+}
+
 export function createNodeStorageFilesystem(): StorageFilesystem {
   return {
     async ensureDir(dirPath: string): Promise<void> {
@@ -275,6 +299,33 @@ export function createNodeStorageFilesystem(): StorageFilesystem {
 
     async sizeBytes(targetPath: string): Promise<number> {
       return recursiveSizeBytes(toNodePath(targetPath));
+    },
+
+    async listFiles(dirPath: string): Promise<string[]> {
+      return recursiveListFiles(toNodePath(dirPath));
+    },
+
+    async copyFile(srcPath: string, destPath: string): Promise<void> {
+      const src = toNodePath(srcPath);
+      const dest = toNodePath(destPath);
+      await mkdir(path.dirname(dest), { recursive: true });
+      await fsCopyFile(src, dest);
+    },
+
+    async moveFile(srcPath: string, destPath: string): Promise<void> {
+      const src = toNodePath(srcPath);
+      const dest = toNodePath(destPath);
+      await mkdir(path.dirname(dest), { recursive: true });
+      try {
+        await rename(src, dest);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException)?.code === 'EXDEV') {
+          await fsCopyFile(src, dest);
+          await rm(src, { force: true });
+          return;
+        }
+        throw error;
+      }
     },
   };
 }

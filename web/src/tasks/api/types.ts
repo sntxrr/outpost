@@ -1,15 +1,27 @@
 import type { ReactNode } from 'react';
 import type { components } from '../../api/schema';
 
-export type Task = components['schemas']['TaskResource'];
+type SchemaTask = components['schemas']['TaskResource'];
+type SchemaTaskWaitingOn = components['schemas']['TaskWaitingOnResource'];
+type SchemaTasksPage = components['schemas']['PageTaskResource'];
+type SchemaCompleteTask = components['schemas']['CompleteTaskResource'];
+
+// TaskWaitingOnResource.kind keeps the v1.0.0 OpenAPI enum for oasdiff
+// compatibility; servers advertising task_waiting_on_email also emit 'email'.
+export type TaskWaitingOnKind = SchemaTaskWaitingOn['kind'] | 'email';
+export type TaskWaitingOn = Omit<SchemaTaskWaitingOn, 'kind'> & {
+  kind: TaskWaitingOnKind;
+};
+export type Task = Omit<SchemaTask, 'waiting_on' | 'subtasks'> & {
+  waiting_on?: TaskWaitingOn[] | null;
+  subtasks?: Task[] | null;
+};
 export type CreateTaskInput = components['schemas']['CreateTaskInputBody'];
 export type TaskPatch = components['schemas']['UpdateTaskInputBody'];
 export type TaskLink = components['schemas']['TaskLinkResource'];
 export type TaskLinkInput = components['schemas']['TaskLinkInput'];
 export type TaskLinkKind = TaskLink['kind'];
-export type TaskWaitingOn = components['schemas']['TaskWaitingOnResource'];
 export type TaskWaitingOnInput = components['schemas']['TaskWaitingOnInput'];
-export type TaskWaitingOnKind = TaskWaitingOn['kind'];
 export type ResolveTaskLinkResult = components['schemas']['ResolveTaskLinkResult'];
 export type WorkspaceSearchResults = components['schemas']['WorkspaceSearchResults'];
 export type TaskSearchHit = components['schemas']['TaskSearchHit'];
@@ -21,8 +33,13 @@ export type TaskFollowInput = components['schemas']['TaskFollowInput'];
 export type TaskReminder = components['schemas']['TaskReminder'];
 export type TaskReminderInput = components['schemas']['TaskReminderInput'];
 export type TaskReminderItem = components['schemas']['TaskReminderItem'];
-export type TasksPageResult = components['schemas']['PageTaskResource'];
-export type CompleteTaskResult = components['schemas']['CompleteTaskResource'];
+export type TasksPageResult = Omit<SchemaTasksPage, 'items'> & {
+  items?: Task[] | null;
+};
+export type CompleteTaskResult = Omit<SchemaCompleteTask, 'waiting_on' | 'subtasks'> & {
+  waiting_on?: TaskWaitingOn[] | null;
+  subtasks?: Task[] | null;
+};
 export type ArchiveDoneResult = components['schemas']['ArchiveDoneResult'];
 export type EmptyTrashResult = components['schemas']['EmptyTrashResult'];
 export type BulkTasksInput = components['schemas']['BulkTasksInputBody'];

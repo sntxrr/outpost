@@ -427,6 +427,17 @@
     overflow-wrap: anywhere;
   }
 
+  .task-waiting-item-email {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.2rem;
+    vertical-align: baseline;
+  }
+
+  .task-waiting-item-icon {
+    flex: none;
+  }
+
   .task-waiting-more {
     color: var(--text-muted);
     font-variant-numeric: tabular-nums;
@@ -484,6 +495,30 @@
     align-items: center;
     gap: 0.3rem;
     max-inline-size: 100%;
+  }
+
+  .task-waiting-chip-open {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.3rem;
+    min-inline-size: 0;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    cursor: pointer;
+    border-radius: 0.25rem;
+  }
+
+  .task-waiting-chip-open:hover {
+    color: var(--accent-text);
+    text-decoration: underline;
+  }
+
+  .task-waiting-chip-open:focus-visible {
+    outline: 2px solid var(--accent-text);
+    outline-offset: 2px;
   }
 
   .task-waiting-chip-label {

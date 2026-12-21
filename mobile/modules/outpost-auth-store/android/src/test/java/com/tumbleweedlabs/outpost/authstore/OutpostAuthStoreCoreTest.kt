@@ -189,6 +189,59 @@ class OutpostAuthStoreCoreTest {
   }
 
   @Test
+  fun refreshWithLockTimeoutSkipsWhileAnotherRefreshHoldsTheLock() {
+    val clockMs = AtomicLong(baseTimeMs + 1_200_000L) // expired
+    val storage = EncryptedCredentialStorage(tempDir, JvmAesGcmAuthCipher())
+    val firstHttpStarted = CountDownLatch(1)
+    val releaseFirstHttp = CountDownLatch(1)
+    val httpCalls = AtomicInteger(0)
+    val httpClient = StubAuthHttpClient {
+      val n = httpCalls.incrementAndGet()
+      firstHttpStarted.countDown()
+      assertTrue(releaseFirstHttp.await(5, TimeUnit.SECONDS))
+      AuthHttpResponse(
+        statusCode = 200,
+        body = """{"token_type":"Bearer","access_token":"at_rot_$n","refresh_token":"rt_rot_$n","expires_in":900,"family_id":"oaf_01ANDROID"}"""
+      )
+    }
+    val store = OutpostAuthStoreCore(
+      credentialStorage = storage,
+      signInMarkerStorage = FileSignInMarkerStorage(tempDir),
+      installMarkerStorage = FileInstallMarkerStorage(tempDir),
+      httpClient = httpClient,
+      clock = { clockMs.get() },
+      generateAttemptId = { "android-lock-timeout-1" }
+    )
+    store.saveCredentials(makeRecord())
+
+    val executor = Executors.newSingleThreadExecutor()
+    try {
+      val foreground = executor.submit<RefreshResult> {
+        store.refresh(RefreshOptions(force = true, staleAccessToken = "at_android_initial"))
+      }
+      assertTrue(firstHttpStarted.await(5, TimeUnit.SECONDS))
+
+      val options = RefreshOptions.fromMap(mapOf("force" to true, "lockTimeoutMs" to 150))
+      assertEquals(150L, options.lockTimeoutMs)
+      val background = store.refresh(options)
+      assertEquals(
+        RefreshResult.TransientError(
+          message = "Another refresh is in progress; skipped this refresh.",
+          errorCode = "lock_timeout"
+        ),
+        background
+      )
+
+      releaseFirstHttp.countDown()
+      assertTrue(foreground.get(5, TimeUnit.SECONDS) is RefreshResult.Ok)
+      assertEquals(1, httpCalls.get())
+      assertNull(RefreshOptions.fromMap(mapOf("force" to true)).lockTimeoutMs)
+    } finally {
+      executor.shutdownNow()
+    }
+  }
+
+  @Test
   fun concurrentRefreshesSerializeViaReentrantLockAndRotateOnce() {
     val clockMs = AtomicLong(baseTimeMs + 1_200_000L) // expired
     val cipher = JvmAesGcmAuthCipher()

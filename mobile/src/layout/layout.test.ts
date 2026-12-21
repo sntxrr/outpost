@@ -1,4 +1,5 @@
 import {
+  applyWorkspaceWidth,
   computeLayout,
   resolveEffectiveSurface,
   type LayoutInput,
@@ -289,6 +290,7 @@ describe('computeLayout', () => {
     expect(result).toEqual({
       ...input,
       ...expected,
+      fullWindowWidth: input.windowWidth,
     });
   });
 
@@ -304,5 +306,40 @@ describe('computeLayout', () => {
     expect(resolveEffectiveSurface(tablet, 'inset')).toBe('flat');
     expect(resolveEffectiveSurface(tablet, 'hybrid')).toBe('flat');
     expect(resolveEffectiveSurface(tablet, 'flat')).toBe('flat');
+  });
+});
+
+describe('applyWorkspaceWidth (docked Workbench)', () => {
+  it('reflows Apps beside a docked Workbench as if the window were narrower, keeping tablet chrome', () => {
+    const window = computeLayout({ windowWidth: 1024, windowHeight: 768, shortSide: 768 });
+    expect(window.paneCount).toBe(2);
+
+    const workspace = applyWorkspaceWidth(window, 704);
+    expect(workspace).toMatchObject({
+      windowWidth: 704,
+      fullWindowWidth: 1024,
+      paneCount: 1,
+      presentation: 'rail-one-pane',
+      canShowTasksBoard: false,
+      // Chrome decisions still follow the real window.
+      isTablet: true,
+      navigationMode: 'rail',
+      canShowWorkbench: true,
+      effectiveSurface: 'flat',
+    });
+  });
+
+  it('keeps two panes when the space beside the dock still fits them', () => {
+    const window = computeLayout({ windowWidth: 1366, windowHeight: 1024, shortSide: 1024 });
+    const workspace = applyWorkspaceWidth(window, 1046);
+    expect(workspace.paneCount).toBe(2);
+    expect(workspace.canShowTasksBoard).toBe(true);
+    expect(workspace.fullWindowWidth).toBe(1366);
+  });
+
+  it('returns the same layout object when nothing is docked', () => {
+    const window = computeLayout({ windowWidth: 1024, windowHeight: 768, shortSide: 768 });
+    expect(applyWorkspaceWidth(window, 1024)).toBe(window);
+    expect(applyWorkspaceWidth(window, null)).toBe(window);
   });
 });

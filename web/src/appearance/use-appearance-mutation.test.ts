@@ -79,6 +79,7 @@ function makePreferences(overrides: Partial<Preferences> = {}): Preferences {
     workbench_task_columns: [],
     workbench_task_tags: [],
     show_hidden_files: false,
+    external_lookups_enabled: true,
     shortcuts: {},
     etag: '"preferences-1"',
     ...overrides,

@@ -35,6 +35,7 @@ const (
 	MailRemoteImageProxyKey    = "mail.remote_image_proxy"
 	MailDKIMDNSVerificationKey = "mail.dkim_dns_verification"
 	WebPushEnabledKey          = "web_push.enabled"
+	ExternalLookupsEnabledKey  = "external_lookups.enabled"
 	// WebPushVAPIDKeySetting is the instance_settings key holding the Instance's
 	// encrypted Web Push VAPID private key envelope.
 	WebPushVAPIDKeySetting    = "internal.web_push.vapid_key"
@@ -435,6 +436,15 @@ func Schema() []FieldSpec {
 			Description:     "Send desktop notifications through browser push services when no Outpost tab is open. Turn off on Instances with no outbound internet or a policy against browser push services.",
 		},
 		{
+			Key:             ExternalLookupsEnabledKey,
+			EnvVar:          "OUTPOST_EXTERNAL_LOOKUPS_ENABLED",
+			Type:            TypeBool,
+			Default:         true,
+			Scope:           ScopeRuntime,
+			RestartRequired: false,
+			Description:     "Allow optional external lookups and handoffs across clients (such as opening Calendar event locations in Maps). Turn off to enforce an Instance-wide opt-out while keeping core Mail Accounts and Sync Connections working.",
+		},
+		{
 			Key:         SharesMaxLifetimeHoursKey,
 			EnvVar:      "OUTPOST_SHARES_MAX_LIFETIME_HOURS",
 			Type:        TypeInt,
@@ -576,6 +586,7 @@ type Config struct {
 	MailRemoteImageProxy       bool
 	MailDKIMDNSVerification    bool
 	WebPushEnabled             bool
+	ExternalLookupsEnabled     bool
 	StorageThresholdBytes      int64
 	workspaceThresholds        map[string]WorkspaceThreshold
 	SharesMaxLifetimeHours     int
@@ -1032,6 +1043,8 @@ func assignField(cfg *Config, key string, val any) {
 		cfg.MailDKIMDNSVerification = val.(bool)
 	case WebPushEnabledKey:
 		cfg.WebPushEnabled = val.(bool)
+	case ExternalLookupsEnabledKey:
+		cfg.ExternalLookupsEnabled = val.(bool)
 	case StorageDefaultThresholdKey:
 		cfg.StorageThresholdBytes = val.(int64)
 	case SharesMaxLifetimeHoursKey:

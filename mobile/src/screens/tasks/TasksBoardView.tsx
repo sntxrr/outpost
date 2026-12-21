@@ -27,7 +27,7 @@ import { Gesture, GestureDetector } from 'react-native-gesture-handler';
 
 import type { CalendarDateTimePreferences } from '@/calendar-primitives';
 import { useResponsiveLayout } from '@/layout';
-import { shadowTokenToStyle, WorkSurface } from '@/surfaces';
+import { shadowTokenToStyle, TaskCheckMotion, WorkSurface } from '@/surfaces';
 import { TagPillList } from '@/tags';
 import { chromeMetrics as designChromeMetrics, useTheme } from '@/theme';
 
@@ -141,6 +141,7 @@ interface CardDragState {
   readonly offsetY: number;
   readonly targetStageId: string | null;
   readonly dropBeforeTaskId: string | null;
+  readonly dropAfterTaskId: string | null;
   readonly armedSubtaskTargetId: string | null;
 }
 
@@ -154,6 +155,7 @@ interface BoardCardItemProps {
   readonly isLifted: boolean;
   readonly dragOffset: { readonly x: number; readonly y: number } | null;
   readonly isDropBefore: boolean;
+  readonly isDropAfter: boolean;
   readonly isArmedSubtaskTarget: boolean;
   readonly disabled: boolean;
   readonly effectiveSurface: 'inset' | 'hybrid' | 'flat' | 'phone';
@@ -193,6 +195,7 @@ const BoardCardItem = memo(function BoardCardItem({
   isLifted,
   dragOffset,
   isDropBefore,
+  isDropAfter,
   isArmedSubtaskTarget,
   disabled,
   effectiveSurface,
@@ -365,7 +368,13 @@ const BoardCardItem = memo(function BoardCardItem({
               disabled={disabled || multiSelectActive}
               onPress={(event) => {
                 event.stopPropagation();
-                void Haptics.selectionAsync().catch(() => undefined);
+                if (isDone) {
+                  void Haptics.selectionAsync().catch(() => undefined);
+                } else {
+                  void Haptics.notificationAsync(
+                    Haptics.NotificationFeedbackType.Success,
+                  ).catch(() => undefined);
+                }
                 onToggleComplete(task);
               }}
               hitSlop={8}
@@ -374,16 +383,29 @@ const BoardCardItem = memo(function BoardCardItem({
                 isDone ? `Mark ${task.title} incomplete` : `Complete ${task.title}`
               }
               accessibilityState={{ checked: isDone, disabled: disabled || multiSelectActive }}
-              style={[
-                styles.checkbox,
-                {
-                  borderRadius: isFlat ? radii.xs : radii.pill,
-                  borderColor: isDone ? colors.accent : colors.borderStrong,
-                  backgroundColor: isDone ? colors.accent : 'transparent',
-                },
-              ]}
+              style={styles.checkboxHitTarget}
             >
-              {isDone ? <Check size={11} color={colors.accentFg} strokeWidth={2.6} /> : null}
+              <TaskCheckMotion
+                testID={`tasks-board-check-motion-${task.id}`}
+                checked={isDone}
+                ringColor={colors.accent}
+                ringSize={24}
+                haptics={false}
+                enabled={!multiSelectActive}
+              >
+                <View
+                  style={[
+                    styles.checkbox,
+                    {
+                      borderRadius: isFlat ? radii.xs : radii.pill,
+                      borderColor: isDone ? colors.accent : colors.borderStrong,
+                      backgroundColor: isDone ? colors.accent : 'transparent',
+                    },
+                  ]}
+                >
+                  {isDone ? <Check size={11} color={colors.accentFg} strokeWidth={2.6} /> : null}
+                </View>
+              </TaskCheckMotion>
             </Pressable>
 
             <Text
@@ -516,6 +538,18 @@ const BoardCardItem = memo(function BoardCardItem({
           ) : null}
         </View>
       </GestureDetector>
+
+      {isDropAfter ? (
+        <View
+          testID={`tasks-board-drop-after-${task.id}`}
+          pointerEvents="none"
+          style={[
+            styles.cardDropLine,
+            styles.cardDropLineBottom,
+            { backgroundColor: colors.accent },
+          ]}
+        />
+      ) : null}
     </View>
   );
 });
@@ -696,6 +730,15 @@ const BoardStageColumn = memo(function BoardStageColumn({
               cardDrag.dropBeforeTaskId === item.id,
           )
         }
+        isDropAfter={
+          Boolean(
+            cardDrag?.moved &&
+              cardDrag.targetStageId === stage.id &&
+              !cardDrag.armedSubtaskTargetId &&
+              cardDrag.dropBeforeTaskId === null &&
+              cardDrag.dropAfterTaskId === item.id,
+          )
+        }
         isArmedSubtaskTarget={cardDrag?.armedSubtaskTargetId === item.id}
         disabled={pendingTaskIds.has(item.id)}
         effectiveSurface={effectiveSurface}
@@ -727,6 +770,11 @@ const BoardStageColumn = memo(function BoardStageColumn({
       stage,
       today,
     ],
+  );
+
+  const stageListExtraData = useMemo(
+    () => ({ cardDrag, selectedTaskIds, pendingTaskIds }),
+    [cardDrag, pendingTaskIds, selectedTaskIds],
   );
 
   return (
@@ -847,12 +895,14 @@ const BoardStageColumn = memo(function BoardStageColumn({
       <FlatList<TaskResource>
         testID={`tasks-board-stage-list-${stage.id}`}
         data={tasks}
+        extraData={stageListExtraData}
         keyExtractor={(item) => item.id}
         renderItem={renderCard}
         scrollEnabled={cardDrag === null && stageDrag === null}
         onScroll={(event) => onStageListScroll(stage.id, event.nativeEvent.contentOffset.y)}
         scrollEventThrottle={16}
         showsVerticalScrollIndicator={false}
+        removeClippedSubviews={false}
         contentContainerStyle={styles.columnCardsContent}
         refreshControl={
           onRefresh ? (
@@ -866,18 +916,29 @@ const BoardStageColumn = memo(function BoardStageColumn({
           ) : undefined
         }
         ListEmptyComponent={
-          <View
-            style={[
-              styles.emptyColumn,
-              {
-                borderColor: colors.borderHairline,
-                borderRadius: cardRadius,
-              },
-            ]}
-          >
-            <Text style={[typography.secondary, { color: colors.textMuted }]}>
-              No tasks in this Stage
-            </Text>
+          <View style={styles.emptyColumnWrap}>
+            {isDropTargetStage &&
+            cardDrag?.dropBeforeTaskId === null &&
+            cardDrag?.dropAfterTaskId === null ? (
+              <View
+                testID={`tasks-board-stage-drop-empty-${stage.id}`}
+                pointerEvents="none"
+                style={[styles.emptyStageDropLine, { backgroundColor: colors.accent }]}
+              />
+            ) : null}
+            <View
+              style={[
+                styles.emptyColumn,
+                {
+                  borderColor: colors.borderHairline,
+                  borderRadius: cardRadius,
+                },
+              ]}
+            >
+              <Text style={[typography.secondary, { color: colors.textMuted }]}>
+                No tasks in this Stage
+              </Text>
+            </View>
           </View>
         }
       />
@@ -1093,6 +1154,7 @@ export const TasksBoardView = memo(function TasksBoardView({
       absoluteY: number,
     ): {
       readonly dropBeforeTaskId: string | null;
+      readonly dropAfterTaskId: string | null;
       readonly nestTargetTask: TaskResource | null;
     } => {
       const stageTasks = tasksByStage.get(stageId) ?? [];
@@ -1109,6 +1171,7 @@ export const TasksBoardView = memo(function TasksBoardView({
       );
 
       let dropBeforeTaskId: string | null = null;
+      let lastOtherTaskId: string | null = null;
       let nestTargetTask: TaskResource | null = null;
       let cursorY = 8;
 
@@ -1121,6 +1184,7 @@ export const TasksBoardView = memo(function TasksBoardView({
         if (candidate.id === draggedTask.id) {
           continue;
         }
+        lastOtherTaskId = candidate.id;
         const midpoint = top + height / 2;
         if (dropBeforeTaskId === null && localY < midpoint) {
           dropBeforeTaskId = candidate.id;
@@ -1136,7 +1200,8 @@ export const TasksBoardView = memo(function TasksBoardView({
         }
       }
 
-      return { dropBeforeTaskId, nestTargetTask };
+      const dropAfterTaskId = dropBeforeTaskId === null ? lastOtherTaskId : null;
+      return { dropBeforeTaskId, dropAfterTaskId, nestTargetTask };
     },
     [boardPad, tasks, tasksByStage],
   );
@@ -1164,6 +1229,7 @@ export const TasksBoardView = memo(function TasksBoardView({
         offsetY: 0,
         targetStageId: task.column_id,
         dropBeforeTaskId: null,
+        dropAfterTaskId: null,
         armedSubtaskTargetId: null,
       });
     },
@@ -1198,7 +1264,7 @@ export const TasksBoardView = memo(function TasksBoardView({
         return;
       }
 
-      const { dropBeforeTaskId, nestTargetTask } = resolveCardDropInStage(
+      const { dropBeforeTaskId, dropAfterTaskId, nestTargetTask } = resolveCardDropInStage(
         targetStage.id,
         task,
         point.absoluteY,
@@ -1216,6 +1282,7 @@ export const TasksBoardView = memo(function TasksBoardView({
               offsetY: point.translationY,
               targetStageId: targetStage.id,
               dropBeforeTaskId,
+              dropAfterTaskId,
               armedSubtaskTargetId: nestTargetTask.id,
             });
             return;
@@ -1244,6 +1311,7 @@ export const TasksBoardView = memo(function TasksBoardView({
         offsetY: point.translationY,
         targetStageId: targetStage.id,
         dropBeforeTaskId,
+        dropAfterTaskId,
         armedSubtaskTargetId:
           nestTargetTask && current.armedSubtaskTargetId === nestTargetTask.id
             ? current.armedSubtaskTargetId
@@ -1577,6 +1645,11 @@ export const TasksBoardView = memo(function TasksBoardView({
     typography.caption,
   ]);
 
+  const boardListExtraData = useMemo(
+    () => ({ cardDrag, stageDrag, selectedTaskIds, pendingTaskIds }),
+    [cardDrag, pendingTaskIds, selectedTaskIds, stageDrag],
+  );
+
   return (
     <WorkSurface testID="tasks-board-surface" frameless={isInset}>
       <View
@@ -1590,12 +1663,14 @@ export const TasksBoardView = memo(function TasksBoardView({
           testID="tasks-board-view"
           horizontal
           data={stages}
+          extraData={boardListExtraData}
           keyExtractor={(stage) => stage.id}
           renderItem={renderStage}
           scrollEnabled={cardDrag === null && stageDrag === null}
           onScroll={handleBoardScroll}
           scrollEventThrottle={16}
           showsHorizontalScrollIndicator={false}
+          removeClippedSubviews={false}
           contentContainerStyle={[
             styles.boardRow,
             isInset
@@ -1691,6 +1766,15 @@ const styles = StyleSheet.create({
     gap: 8,
     paddingBottom: 32,
   },
+  emptyColumnWrap: {
+    position: 'relative',
+  },
+  emptyStageDropLine: {
+    height: 3,
+    borderRadius: 1.5,
+    marginHorizontal: 4,
+    marginBottom: 6,
+  },
   emptyColumn: {
     borderWidth: 1,
     borderStyle: 'dashed',
@@ -1712,12 +1796,16 @@ const styles = StyleSheet.create({
   },
   cardDropLine: {
     position: 'absolute',
-    top: -4,
+    top: -5,
     left: 4,
     right: 4,
-    height: 2,
-    borderRadius: 1,
+    height: 3,
+    borderRadius: 1.5,
     zIndex: 15,
+  },
+  cardDropLineBottom: {
+    top: undefined,
+    bottom: -5,
   },
   card: {
     padding: 10,
@@ -1740,10 +1828,13 @@ const styles = StyleSheet.create({
     alignItems: 'flex-start',
     gap: 8,
   },
+  checkboxHitTarget: {
+    marginTop: 1,
+    flexShrink: 0,
+  },
   checkbox: {
     width: 18,
     height: 18,
-    marginTop: 1,
     borderWidth: 1.75,
     alignItems: 'center',
     justifyContent: 'center',

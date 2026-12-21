@@ -1,16 +1,14 @@
 import { Check, ChevronDown, Globe, Search, X } from 'lucide-react-native';
 import React, { useCallback, useMemo, useState } from 'react';
 import {
-  FlatList,
-  Modal,
   Pressable,
   StyleSheet,
   Text,
   TextInput,
   View,
 } from 'react-native';
-import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
+import { SwipeDismissSheet, SwipeDismissSheetFlatList } from '../surfaces/SwipeDismissSheet';
 import { chromeMetrics as designChromeMetrics, useTheme } from '../theme';
 import {
   buildTimeZonePickerSections,
@@ -55,7 +53,6 @@ export function TimeZonePicker({
   testID = 'timezone-picker',
 }: TimeZonePickerProps) {
   const { theme } = useTheme();
-  const insets = useSafeAreaInsets();
   const { colors, chromeMetrics, radii, typography } = theme;
 
   const [modalOpen, setModalOpen] = useState(false);
@@ -271,119 +268,92 @@ export function TimeZonePicker({
         <ChevronDown size={16} color={colors.textSecondary} />
       </Pressable>
 
-      <Modal
+      <SwipeDismissSheet
         visible={modalOpen}
-        transparent
-        animationType="fade"
-        onRequestClose={handleClose}
+        onDismiss={handleClose}
+        maxHeightRatio={0.85}
+        sheetStyle={styles.sheet}
+        backdropAccessibilityLabel="Close time zone picker"
+        testID={`${testID}-modal`}
+        sheetTestID={`${testID}-sheet`}
       >
-        <View style={styles.modalBackdrop}>
-          <Pressable
-            testID={`${testID}-backdrop`}
-            accessibilityRole="button"
-            accessibilityLabel="Close time zone picker"
-            onPress={handleClose}
-            style={[StyleSheet.absoluteFill, { backgroundColor: colors.overlayScrim }]}
-          />
+        <View
+          style={[
+            styles.sheetHeader,
+            { borderBottomColor: colors.borderHairline },
+          ]}
+        >
+          <Text accessibilityRole="header" style={[typography.heading, { color: colors.textPrimary }]}>
+            Choose time zone
+          </Text>
+        </View>
 
+        <View
+          style={[
+            styles.searchRow,
+            {
+              borderBottomColor: colors.borderHairline,
+              borderBottomWidth: chromeMetrics.hairlineWidth,
+            },
+          ]}
+        >
           <View
-            testID={`${testID}-sheet`}
             style={[
-              styles.sheet,
+              styles.searchBox,
               {
-                backgroundColor: colors.bgElevated,
+                backgroundColor: colors.bgCanvas,
                 borderColor: colors.borderStrong,
-                borderRadius: radii.md,
-                paddingBottom: Math.max(insets.bottom, 12),
+                borderRadius: radii.sm,
               },
             ]}
           >
-            <View
-              style={[
-                styles.sheetHeader,
-                { borderBottomColor: colors.borderHairline },
-              ]}
-            >
-              <Text style={[typography.heading, { color: colors.textPrimary }]}>
-                Choose time zone
-              </Text>
+            <Search size={15} color={colors.textMuted} />
+            <TextInput
+              testID={`${testID}-search`}
+              value={query}
+              onChangeText={setQuery}
+              placeholder="Search city or time zone"
+              placeholderTextColor={colors.textMuted}
+              autoCapitalize="none"
+              autoCorrect={false}
+              accessibilityLabel="Search time zones"
+              style={[typography.body, styles.searchInput, { color: colors.textPrimary }]}
+            />
+            {query.length > 0 ? (
               <Pressable
-                testID={`${testID}-close`}
+                testID={`${testID}-search-clear`}
                 accessibilityRole="button"
-                accessibilityLabel="Close"
-                onPress={handleClose}
-                style={styles.closeButton}
+                accessibilityLabel="Clear search"
+                onPress={() => setQuery('')}
+                style={styles.clearButton}
               >
-                <X size={18} color={colors.textSecondary} />
+                <X size={15} color={colors.textMuted} />
               </Pressable>
-            </View>
-
-            <View
-              style={[
-                styles.searchRow,
-                {
-                  borderBottomColor: colors.borderHairline,
-                  borderBottomWidth: chromeMetrics.hairlineWidth,
-                },
-              ]}
-            >
-              <View
-                style={[
-                  styles.searchBox,
-                  {
-                    backgroundColor: colors.bgCanvas,
-                    borderColor: colors.borderStrong,
-                    borderRadius: radii.sm,
-                  },
-                ]}
-              >
-                <Search size={15} color={colors.textMuted} />
-                <TextInput
-                  testID={`${testID}-search`}
-                  value={query}
-                  onChangeText={setQuery}
-                  placeholder="Search city or time zone"
-                  placeholderTextColor={colors.textMuted}
-                  autoCapitalize="none"
-                  autoCorrect={false}
-                  accessibilityLabel="Search time zones"
-                  style={[typography.body, styles.searchInput, { color: colors.textPrimary }]}
-                />
-                {query.length > 0 ? (
-                  <Pressable
-                    testID={`${testID}-search-clear`}
-                    accessibilityRole="button"
-                    accessibilityLabel="Clear search"
-                    onPress={() => setQuery('')}
-                    style={styles.clearButton}
-                  >
-                    <X size={15} color={colors.textMuted} />
-                  </Pressable>
-                ) : null}
-              </View>
-            </View>
-
-            {rows.length === 0 ? (
-              <View testID={`${testID}-empty`} style={styles.emptyState}>
-                <Text style={[typography.body, { color: colors.textMuted }]}>
-                  No matching time zones.
-                </Text>
-              </View>
-            ) : (
-              <FlatList
-                testID={`${testID}-list`}
-                data={rows}
-                keyExtractor={(row) => row.key}
-                renderItem={renderRow}
-                keyboardShouldPersistTaps="handled"
-                initialNumToRender={20}
-                maxToRenderPerBatch={20}
-                windowSize={7}
-              />
-            )}
+            ) : null}
           </View>
         </View>
-      </Modal>
+
+        {rows.length === 0 ? (
+          <View testID={`${testID}-empty`} style={styles.emptyState}>
+            <Text style={[typography.body, { color: colors.textMuted }]}>
+              No matching time zones.
+            </Text>
+          </View>
+        ) : (
+          <SwipeDismissSheetFlatList
+            testID={`${testID}-list`}
+            data={rows}
+            keyExtractor={(row) => row.key}
+            renderItem={renderRow}
+            keyboardShouldPersistTaps="handled"
+            initialNumToRender={20}
+            maxToRenderPerBatch={20}
+            windowSize={7}
+            removeClippedSubviews={false}
+            style={styles.list}
+          />
+        )}
+      </SwipeDismissSheet>
     </View>
   );
 }
@@ -409,17 +379,9 @@ const styles = StyleSheet.create({
     minWidth: 0,
     gap: 2,
   },
-  modalBackdrop: {
-    flex: 1,
-    justifyContent: 'center',
-    paddingHorizontal: 16,
-    paddingVertical: 32,
-  },
   sheet: {
-    borderWidth: 1,
-    maxHeight: '85%',
-    minHeight: 320,
-    overflow: 'hidden',
+    // Keeps the sheet from jumping shorter while search narrows the list.
+    minHeight: 360,
   },
   sheetHeader: {
     minHeight: 48,
@@ -428,12 +390,6 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-  },
-  closeButton: {
-    minWidth: designChromeMetrics.touchTargetMin,
-    minHeight: designChromeMetrics.touchTargetMin,
-    alignItems: 'flex-end',
-    justifyContent: 'center',
   },
   searchRow: {
     paddingHorizontal: 16,
@@ -453,6 +409,9 @@ const styles = StyleSheet.create({
   },
   clearButton: {
     padding: 4,
+  },
+  list: {
+    flexGrow: 0,
   },
   sectionHeader: {
     paddingHorizontal: 16,

@@ -1,12 +1,18 @@
 import type { OutpostApiClient } from '@outpost/api-client';
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { QueryClient, QueryClientProvider, onlineManager } from '@tanstack/react-query';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react-native';
+import * as Haptics from 'expo-haptics';
 import React from 'react';
 import { Dimensions, SectionList, StyleSheet } from 'react-native';
+import * as RNGH from 'react-native-gesture-handler';
+import * as Reanimated from 'react-native-reanimated';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 
 import type { CalendarResource } from '@/calendar-primitives';
 import { AppShell } from '@/navigation';
+import { openCacheDatabase } from '@/storage';
+import { createNodeSqliteDriver } from '@/storage/node-sqlite-adapter';
+import { TASK_CHECK_POP_SCALE } from '@/surfaces';
 import {
   ThemeProvider,
   getPaletteTokens,
@@ -14,7 +20,10 @@ import {
   type SurfaceStyle,
 } from '@/theme';
 
-import { CalendarAgendaView } from './CalendarAgendaView';
+import {
+  AGENDA_SECTION_HEADER_HEIGHT,
+  CalendarAgendaView,
+} from './CalendarAgendaView';
 import { CalendarMonthView } from './CalendarMonthView';
 import { CalendarScreen } from './CalendarScreen';
 import { jumpCalendarToDate, resetCalendarNavigationBus } from './calendar-nav-bus';
@@ -193,10 +202,15 @@ describe('CalendarAgendaView', () => {
       { width: 390, height: 844, mode: 'light' },
     );
 
-    // Virtualized SectionList with sticky section headers enabled -> populates stickyHeaderIndices
+    // Virtualized SectionList uses deterministic getItemLayout and disables glitchy sticky headers
+    // while keeping removeClippedSubviews={false} and smooth bouncy scrolling
     const list = screen.getByTestId('calendar-agenda-view');
-    expect(Array.isArray(list.props.stickyHeaderIndices)).toBe(true);
-    expect(list.props.stickyHeaderIndices.length).toBeGreaterThanOrEqual(3);
+    expect(list.props.stickyHeaderIndices ?? []).toEqual([]);
+    expect(typeof list.props.getItemLayout).toBe('function');
+    expect(list.props.removeClippedSubviews).toBe(false);
+    expect(list.props.bounces).toBe(true);
+    const firstHeaderLayout = list.props.getItemLayout([], 0);
+    expect(firstHeaderLayout.length).toBe(AGENDA_SECTION_HEADER_HEIGHT);
 
     // Empty days (2026-12-07, 2026-12-10, 2026-12-12, 2026-12-13) are skipped; today (2026-12-09) is preserved
     expect(screen.getByTestId('calendar-agenda-header-2026-12-08')).toBeTruthy();
@@ -226,6 +240,76 @@ describe('CalendarAgendaView', () => {
 
     await fireEvent(list, 'endReached');
     expect(onExpandFuture).toHaveBeenCalledTimes(1);
+  });
+
+  it('throttles visible-date callbacks during fast scrolling so same-month day crossings never churn ShellHeader', async () => {
+    const dualTz = resolveDualTimeZoneContext({
+      deviceTimeZone: 'UTC',
+      settingsTimeZone: 'UTC',
+      at: new Date('2026-12-09T12:00:00Z'),
+    });
+
+    const items = projectScheduleItems({
+      events: [
+        makeEvent({ id: 'e_d1', summary: 'Dec 9 Event', start: '2026-12-09T10:00:00Z', end: '2026-12-09T11:00:00Z' }),
+        makeEvent({ id: 'e_d2', summary: 'Dec 15 Event', start: '2026-12-15T10:00:00Z', end: '2026-12-15T11:00:00Z' }),
+        makeEvent({ id: 'e_d3', summary: 'Dec 22 Event', start: '2026-12-22T10:00:00Z', end: '2026-12-22T11:00:00Z' }),
+        makeEvent({ id: 'e_j1', summary: 'Jan 5 Event', start: '2027-01-05T10:00:00Z', end: '2027-01-05T11:00:00Z' }),
+      ],
+      calendars: [WORK_CALENDAR],
+      birthdays: [],
+      tasks: [],
+      today: '2026-12-09',
+      displayTimeZone: 'UTC',
+      showBirthdays: true,
+      showTasks: true,
+    });
+
+    const onVisibleDateChange = jest.fn();
+
+    await renderWithProviders(
+      <CalendarAgendaView
+        items={items}
+        today="2026-12-09"
+        anchorDate="2026-12-09"
+        windowStart="2026-12-01"
+        windowEnd="2027-01-31"
+        dualTimeZone={dualTz}
+        dateTimePrefs={{ timeFormat: '12h', weekStart: 'sunday', dateFormat: 'mdy', locale: 'en-US' }}
+        onExpandPast={jest.fn()}
+        onExpandFuture={jest.fn()}
+        onVisibleDateChange={onVisibleDateChange}
+      />,
+      { width: 390, height: 844, mode: 'light' },
+    );
+
+    const list = screen.getByTestId('calendar-agenda-view');
+    await fireEvent(list, 'scrollBeginDrag');
+
+    // Sections are: [0] Dec 9 (3 slots: 0..2), [1] Dec 15 (3 slots: 3..5), [2] Dec 22 (3 slots: 6..8), [3] Jan 5 (3 slots: 9..11)
+    // Rapid same-month crossings during drag must emit ZERO updates
+    await act(async () => {
+      list.props.onViewableItemsChanged?.({
+        viewableItems: [{ index: 4, isViewable: true, key: '1:row', item: { key: 'row_dec_15' } }],
+        changed: [],
+      });
+      list.props.onViewableItemsChanged?.({
+        viewableItems: [{ index: 7, isViewable: true, key: '2:row', item: { key: 'row_dec_22' } }],
+        changed: [],
+      });
+    });
+    expect(onVisibleDateChange).not.toHaveBeenCalled();
+
+    // Crossing into January during fast momentum scroll then settling flushes the new month once
+    await act(async () => {
+      list.props.onViewableItemsChanged?.({
+        viewableItems: [{ index: 10, isViewable: true, key: '3:row', item: { key: 'row_jan_05' } }],
+        changed: [],
+      });
+    });
+    await fireEvent(list, 'momentumScrollEnd');
+    expect(onVisibleDateChange).toHaveBeenCalledTimes(1);
+    expect(onVisibleDateChange).toHaveBeenLastCalledWith('2027-01-05');
   });
 });
 
@@ -295,9 +379,45 @@ describe('CalendarMonthView', () => {
     expect(screen.getByTestId('calendar-month-day-sheet')).toBeTruthy();
     expect(screen.getByText('Architecture Sync')).toBeTruthy();
     expect(screen.getByText('Customer Call')).toBeTruthy();
+    // "Open in Day" button is removed in #1148; swipe up on grip jumps to Day view instead
+    expect(screen.queryByTestId('calendar-month-sheet-open-day')).toBeNull();
 
-    // Tapping "Open in Day" closes sheet and jumps to Day view on 2026-12-09
-    await fireEvent.press(screen.getByTestId('calendar-month-sheet-open-day'));
+    // Swiping down dismisses the sheet without jumping to Day
+    const panDown = (
+      RNGH as unknown as {
+        __getMockGestureByTestId: (id: string) => {
+          handlers: Record<string, (...args: unknown[]) => unknown>;
+        } | undefined;
+      }
+    ).__getMockGestureByTestId('calendar-month-day-sheet-host-pan');
+    expect(panDown).toBeDefined();
+    await act(async () => {
+      panDown?.handlers.onBegin?.({ translationY: 0, velocityY: 0 });
+      panDown?.handlers.onStart?.({ translationY: 0, velocityY: 0 });
+      panDown?.handlers.onUpdate?.({ translationY: 180, velocityY: 0 });
+      panDown?.handlers.onEnd?.({ translationY: 180, velocityY: 0 }, true);
+      panDown?.handlers.onFinalize?.({ translationY: 180, velocityY: 0 }, true);
+    });
+    expect(screen.queryByTestId('calendar-month-day-sheet')).toBeNull();
+    expect(onOpenDay).not.toHaveBeenCalled();
+
+    // Re-open Dec 9 and swipe UP on the grip to jump to Day view on 2026-12-09
+    await fireEvent.press(screen.getByTestId('calendar-month-cell-2026-12-09'));
+    expect(screen.getByTestId('calendar-month-day-sheet')).toBeTruthy();
+    const panUp = (
+      RNGH as unknown as {
+        __getMockGestureByTestId: (id: string) => {
+          handlers: Record<string, (...args: unknown[]) => unknown>;
+        } | undefined;
+      }
+    ).__getMockGestureByTestId('calendar-month-day-sheet-host-pan');
+    await act(async () => {
+      panUp?.handlers.onBegin?.({ translationY: 0, velocityY: 0 });
+      panUp?.handlers.onStart?.({ translationY: 0, velocityY: 0 });
+      panUp?.handlers.onUpdate?.({ translationY: -120, velocityY: -200 });
+      panUp?.handlers.onEnd?.({ translationY: -120, velocityY: -200 }, true);
+      panUp?.handlers.onFinalize?.({ translationY: -120, velocityY: -200 }, true);
+    });
     expect(onOpenDay).toHaveBeenCalledWith('2026-12-09');
     expect(screen.queryByTestId('calendar-month-day-sheet')).toBeNull();
   });
@@ -342,6 +462,67 @@ describe('CalendarMonthView', () => {
     expect(screen.getByTestId('calendar-month-bars-2026-12-09')).toBeTruthy();
     expect(screen.queryByText('Standup Meeting')).toBeNull();
     expect(screen.getByTestId('calendar-month-more-2026-12-09')).toBeTruthy();
+  });
+
+  it('clips Month event titles without ellipsis and draws a 1 px border on all-day events only', async () => {
+    const dualTz = resolveDualTimeZoneContext({
+      deviceTimeZone: 'UTC',
+      settingsTimeZone: 'UTC',
+      at: new Date('2026-12-09T12:00:00Z'),
+    });
+
+    const items = projectScheduleItems({
+      events: [
+        makeEvent({
+          id: 'evt_allday_chip',
+          summary: 'Company All Hands Retreat',
+          start: '2026-12-09',
+          end: '2026-12-10',
+        }),
+        makeEvent({
+          id: 'evt_timed_chip',
+          summary: 'Quarterly Planning Review',
+          start: '2026-12-09T14:00:00Z',
+          end: '2026-12-09T15:00:00Z',
+        }),
+      ],
+      calendars: [WORK_CALENDAR],
+      birthdays: [],
+      tasks: [],
+      today: '2026-12-09',
+      displayTimeZone: 'UTC',
+      showBirthdays: true,
+      showTasks: true,
+    });
+
+    await renderWithProviders(
+      <CalendarMonthView
+        anchorDate="2026-12-09"
+        today="2026-12-09"
+        weekStart="sunday"
+        items={items}
+        dualTimeZone={dualTz}
+        dateTimePrefs={{ timeFormat: '12h', weekStart: 'sunday', dateFormat: 'mdy', locale: 'en-US' }}
+        onOpenDay={jest.fn()}
+      />,
+      { width: 390, height: 844, fontScale: 1.0, mode: 'light' },
+    );
+
+    const allDayText = screen.getByText('Company All Hands Retreat');
+    const timedText = screen.getByText('Quarterly Planning Review');
+    expect(allDayText.props.ellipsizeMode).toBe('clip');
+    expect(timedText.props.ellipsizeMode).toBe('clip');
+
+    const allDayChipStyle = StyleSheet.flatten(
+      screen.getByTestId('calendar-month-event-chip-evt_allday_chip').props.style,
+    );
+    const timedChipStyle = StyleSheet.flatten(
+      screen.getByTestId('calendar-month-event-chip-evt_timed_chip').props.style,
+    );
+
+    expect(allDayChipStyle.borderWidth).toBe(1);
+    expect(allDayChipStyle.borderColor).toBe(WORK_CALENDAR.color);
+    expect(timedChipStyle.borderWidth ?? 0).toBe(0);
   });
 });
 
@@ -463,11 +644,11 @@ describe('CalendarScreen', () => {
       { width: 390, height: 844, mode: 'light' },
     );
 
-    // Unified Workspace Header chrome: watchtower mark, inline title-caret App Drawer trigger, shared + New accent pill, Today button
+    // Unified Workspace Header chrome: watchtower mark, inline title-caret App Drawer trigger, shared + New accent pill; NO header Today button
     expect(screen.getByTestId('header-outpost-mark')).toBeTruthy();
     expect(screen.getByTestId('calendar-drawer-toggle')).toBeTruthy();
     expect(screen.getByTestId('calendar-new-event-button')).toBeTruthy();
-    expect(screen.getByTestId('calendar-today-button')).toBeTruthy();
+    expect(screen.queryByTestId('calendar-today-button')).toBeNull();
 
     // Dual timezone header names both zones when traveling
     const tzBanner = await screen.findByTestId('calendar-dual-timezone-banner');
@@ -516,8 +697,8 @@ describe('CalendarScreen', () => {
     });
     expect(await screen.findByText('January 2027')).toBeTruthy();
 
-    // Tapping Today jumps back to December 2026
-    await fireEvent.press(screen.getByTestId('calendar-today-button'));
+    // Re-tapping Calendar nav tab jumps back to December 2026
+    await fireEvent.press(screen.getByTestId('nav-tab-calendar'));
     expect(await screen.findByText('December 2026')).toBeTruthy();
 
     // Workbench Mini Calendar jump via calendar-nav-bus jumps directly to target date & Day view
@@ -711,11 +892,25 @@ describe('CalendarScreen', () => {
     await fireEvent.press(screen.getByTestId('calendar-drawer-cal-cal_work'));
     expect(await screen.findByText('Sprint Planning')).toBeTruthy();
 
-    // Switch to Month -> tap Dec 9 -> tap "Open in Day" -> jumps straight to Day view
+    // Switch to Month -> tap Dec 9 -> swipe up on grip -> jumps straight to Day view
     await fireEvent.press(screen.getByTestId('calendar-view-tab-month'));
     await fireEvent.press(screen.getByTestId('calendar-month-cell-2026-12-09'));
     expect(screen.getByTestId('calendar-month-day-sheet')).toBeTruthy();
-    await fireEvent.press(screen.getByTestId('calendar-month-sheet-open-day'));
+    expect(screen.queryByTestId('calendar-month-sheet-open-day')).toBeNull();
+    const tabletMonthPan = (
+      RNGH as unknown as {
+        __getMockGestureByTestId: (id: string) => {
+          handlers: Record<string, (...args: unknown[]) => unknown>;
+        } | undefined;
+      }
+    ).__getMockGestureByTestId('calendar-month-day-sheet-host-pan');
+    await act(async () => {
+      tabletMonthPan?.handlers.onBegin?.({ translationY: 0, velocityY: 0 });
+      tabletMonthPan?.handlers.onStart?.({ translationY: 0, velocityY: 0 });
+      tabletMonthPan?.handlers.onUpdate?.({ translationY: -120, velocityY: -200 });
+      tabletMonthPan?.handlers.onEnd?.({ translationY: -120, velocityY: -200 }, true);
+      tabletMonthPan?.handlers.onFinalize?.({ translationY: -120, velocityY: -200 }, true);
+    });
 
     expect(screen.getByTestId('calendar-day-view')).toBeTruthy();
     expect(screen.getByTestId('calendar-view-tab-day').props.accessibilityState?.selected).toBe(true);
@@ -782,11 +977,13 @@ describe('CalendarScreen', () => {
     } as unknown as OutpostApiClient;
 
     await renderWithProviders(
-      <CalendarScreen
-        apiClient={apiClient}
-        now={new Date('2026-12-09T12:00:00Z')}
-        deviceTimeZone="UTC"
-      />,
+      <AppShell activeRoute="calendar" onNavigate={jest.fn()}>
+        <CalendarScreen
+          apiClient={apiClient}
+          now={new Date('2026-12-09T12:00:00Z')}
+          deviceTimeZone="UTC"
+        />
+      </AppShell>,
       { width: 390, height: 844, mode: 'light' },
     );
 
@@ -815,15 +1012,20 @@ describe('CalendarScreen', () => {
       );
     });
 
-    // Simulate user scrolling away, then tapping Today -> must fire a fresh scrollToLocation to sectionIndex 2
-    scrollSpy.mockClear();
+    // Simulate user scrolling away, opening an event card, then re-tapping Calendar nav tab ->
+    // closes open event card AND fires a fresh animated scrollToLocation to sectionIndex 2
     const agendaList = screen.getByTestId('calendar-agenda-view');
     await fireEvent(agendaList, 'scrollBeginDrag');
-    await fireEvent.press(screen.getByTestId('calendar-today-button'));
+    await fireEvent.press(screen.getByTestId('calendar-agenda-event-evt_today'));
+    expect(screen.getByTestId('calendar-event-detail-modal')).toBeTruthy();
 
+    scrollSpy.mockClear();
+    await fireEvent.press(screen.getByTestId('nav-tab-calendar'));
+
+    expect(screen.queryByTestId('calendar-event-detail-modal')).toBeNull();
     await waitFor(() => {
       expect(scrollSpy).toHaveBeenCalledWith(
-        expect.objectContaining({ sectionIndex: 2, itemIndex: 0 }),
+        expect.objectContaining({ sectionIndex: 2, itemIndex: 0, animated: true }),
       );
     });
   });
@@ -1007,5 +1209,236 @@ describe('CalendarScreen', () => {
     );
 
     expect(screen.queryByTestId('calendar-app-drawer-overlay')).toBeNull();
+  });
+
+  it('closes an open birthday card when re-tapping the Calendar nav button', async () => {
+    const apiClient = createMockCalendarApiClient();
+
+    await renderWithProviders(
+      <AppShell activeRoute="calendar" onNavigate={jest.fn()}>
+        <CalendarScreen
+          apiClient={apiClient}
+          now={new Date('2026-12-09T12:00:00Z')}
+          deviceTimeZone="UTC"
+        />
+      </AppShell>,
+      { width: 390, height: 844, mode: 'light' },
+    );
+
+    await fireEvent.press(await screen.findByTestId('calendar-agenda-birthday-cnt_maya'));
+    expect(screen.getByTestId('calendar-birthday-detail-modal')).toBeTruthy();
+
+    await fireEvent.press(screen.getByTestId('nav-tab-calendar'));
+    expect(screen.queryByTestId('calendar-birthday-detail-modal')).toBeNull();
+  });
+
+  it('applies immediate optimistic state and TaskCheckMotion when ticking a Tasks calendar row online, and rolls back on failure', async () => {
+    const hapticSpy = jest.spyOn(Haptics, 'notificationAsync').mockResolvedValue(undefined);
+    jest.mocked(Reanimated.withSpring).mockClear();
+
+    let resolveComplete!: (value: unknown) => void;
+    let rejectComplete!: (error: Error) => void;
+    let attempt = 0;
+    let taskCompletedOnServer = false;
+
+    const baseClient = createMockCalendarApiClient();
+    const apiClient = {
+      GET: jest.fn(async (path: string, opts?: unknown) => {
+        if (path === '/api/v1/tasks' && taskCompletedOnServer) {
+          return {
+            data: {
+              items: [
+                makeTask({
+                  id: 'tsk_due',
+                  ref: 'T-09',
+                  title: 'Publish changelog',
+                  due_date: '2026-12-09',
+                  completed_at: '2026-12-09T12:00:00Z',
+                }),
+              ],
+              has_more: false,
+              next_cursor: null,
+            },
+            response: new Response(null, { status: 200 }),
+          };
+        }
+        return (baseClient.GET as jest.Mock)(path, opts);
+      }),
+      POST: jest.fn((path: string) => {
+        if (path === '/api/v1/tasks/{id}/complete') {
+          attempt += 1;
+          return new Promise((resolve, reject) => {
+            resolveComplete = resolve;
+            rejectComplete = reject;
+          });
+        }
+        return (baseClient.POST as jest.Mock)(path);
+      }),
+    } as unknown as OutpostApiClient;
+
+    await renderWithProviders(
+      <CalendarScreen
+        apiClient={apiClient}
+        now={new Date('2026-12-09T12:00:00Z')}
+        deviceTimeZone="UTC"
+      />,
+      { width: 390, height: 844, mode: 'light' },
+    );
+
+    const taskCheck = await screen.findByTestId('calendar-agenda-task-check-T-09');
+    expect(taskCheck.props.accessibilityState?.checked).toBe(false);
+    expect(screen.getByTestId('calendar-agenda-task-motion-T-09')).toBeTruthy();
+
+    // Ticking online updates immediately BEFORE the network POST resolves and plays TaskCheckMotion
+    await fireEvent.press(taskCheck);
+    expect(screen.getByTestId('calendar-agenda-task-check-T-09').props.accessibilityState?.checked).toBe(true);
+    expect(
+      StyleSheet.flatten(screen.getByText('Publish changelog').props.style).textDecorationLine,
+    ).toBe('line-through');
+    expect(hapticSpy).toHaveBeenCalledWith(Haptics.NotificationFeedbackType.Success);
+    expect(
+      jest.mocked(Reanimated.withSpring).mock.calls.some(([toValue]) => toValue === TASK_CHECK_POP_SCALE),
+    ).toBe(true);
+    expect(attempt).toBe(1);
+
+    // Network failure rolls back the optimistic state cleanly and surfaces an inline notice
+    await act(async () => {
+      rejectComplete(new Error('Server timeout'));
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId('calendar-agenda-task-check-T-09').props.accessibilityState?.checked).toBe(false);
+    });
+    expect(screen.getByTestId('calendar-inline-notice')).toBeTruthy();
+
+    // Ticking again succeeds and keeps checked state seamlessly through refetch
+    await fireEvent.press(screen.getByTestId('calendar-agenda-task-check-T-09'));
+    expect(screen.getByTestId('calendar-agenda-task-check-T-09').props.accessibilityState?.checked).toBe(true);
+    taskCompletedOnServer = true;
+    await act(async () => {
+      resolveComplete({
+        data: {
+          task: makeTask({
+            id: 'tsk_due',
+            ref: 'T-09',
+            title: 'Publish changelog',
+            due_date: '2026-12-09',
+            completed_at: '2026-12-09T12:00:00Z',
+          }),
+        },
+        response: new Response(null, { status: 200 }),
+      });
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId('calendar-agenda-task-check-T-09').props.accessibilityState?.disabled).toBe(false);
+    });
+    expect(screen.getByTestId('calendar-agenda-task-check-T-09').props.accessibilityState?.checked).toBe(true);
+    expect(
+      StyleSheet.flatten(screen.getByText('Publish changelog').props.style).textDecorationLine,
+    ).toBe('line-through');
+  });
+
+  it('preserves Calendar events offline across view switches via overlapping cached ranges and cache.db fallback even when onlineManager is offline', async () => {
+    const { store: cacheStore } = await openCacheDatabase({
+      dbPath: ':memory:',
+      driver: createNodeSqliteDriver(),
+    });
+    const sharedQueryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: 60_000 } },
+    });
+    try {
+      const onlineClient = createMockCalendarApiClient({
+        events: [
+          makeEvent({
+            id: 'evt_offline_keep',
+            summary: 'Offline Safe Sync',
+            start: '2026-12-09T15:00:00Z',
+            end: '2026-12-09T16:00:00Z',
+          }),
+        ],
+      });
+
+      const { view } = await renderWithProviders(
+        <CalendarScreen
+          apiClient={onlineClient}
+          cacheStore={cacheStore}
+          queryClient={sharedQueryClient}
+          isOffline={false}
+          now={new Date('2026-12-09T12:00:00Z')}
+          deviceTimeZone="UTC"
+        />,
+        { width: 390, height: 844, mode: 'light', queryClient: sharedQueryClient },
+      );
+
+      expect(await screen.findByText('Offline Safe Sync')).toBeTruthy();
+
+      // Simulate real airplane mode: both onlineManager.setOnline(false) AND failing network client
+      onlineManager.setOnline(false);
+      const failingOfflineClient = {
+        GET: jest.fn(async () => {
+          throw new Error('Offline');
+        }),
+        POST: jest.fn(async () => {
+          throw new Error('Offline');
+        }),
+      } as unknown as OutpostApiClient;
+
+      await view.rerender(
+        <SafeAreaProvider
+          initialMetrics={{
+            frame: { x: 0, y: 0, width: 390, height: 844 },
+            insets: { top: 20, right: 0, bottom: 20, left: 0 },
+          }}
+        >
+          <QueryClientProvider client={sharedQueryClient}>
+            <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+              <CalendarScreen
+                apiClient={failingOfflineClient}
+                cacheStore={cacheStore}
+                queryClient={sharedQueryClient}
+                isOffline
+                now={new Date('2026-12-09T12:00:00Z')}
+                deviceTimeZone="UTC"
+              />
+            </ThemeProvider>
+          </QueryClientProvider>
+        </SafeAreaProvider>,
+      );
+
+      // Switching Agenda -> Month -> Day while offline keeps the event visible (no vanishing, no error banner!)
+      await fireEvent.press(screen.getByTestId('calendar-view-tab-month'));
+      expect(await screen.findByText('Offline Safe Sync')).toBeTruthy();
+      expect(screen.queryByTestId('calendar-error-banner')).toBeNull();
+
+      await fireEvent.press(screen.getByTestId('calendar-view-tab-day'));
+      expect(await screen.findByText('Offline Safe Sync')).toBeTruthy();
+      expect(screen.queryByTestId('calendar-error-banner')).toBeNull();
+
+      // Cold offline mount with empty QueryClient and onlineManager.setOnline(false)
+      // still hydrates calendars, events, and tasks from cache.db without pausing!
+      await cleanup();
+      const coldOfflineQueryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false, gcTime: 0 } },
+      });
+
+      await renderWithProviders(
+        <CalendarScreen
+          apiClient={failingOfflineClient}
+          cacheStore={cacheStore}
+          queryClient={coldOfflineQueryClient}
+          isOffline
+          initialView="day"
+          now={new Date('2026-12-09T12:00:00Z')}
+          deviceTimeZone="UTC"
+        />,
+        { width: 390, height: 844, mode: 'light', queryClient: coldOfflineQueryClient },
+      );
+
+      expect(await screen.findByText('Offline Safe Sync')).toBeTruthy();
+      expect(screen.queryByTestId('calendar-error-banner')).toBeNull();
+    } finally {
+      onlineManager.setOnline(true);
+      sharedQueryClient.clear();
+      await cacheStore.close();
+    }
   });
 });

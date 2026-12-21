@@ -1,12 +1,11 @@
 import { ArrowUpDown, Check, ChevronDown, Columns3, Layers, List, X } from 'lucide-react-native';
 import React, { memo, useState } from 'react';
-import { Modal, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 
 import { useResponsiveLayout } from '@/layout';
-import { MODAL_SUPPORTED_ORIENTATIONS, shadowTokenToStyle } from '@/surfaces';
+import { SwipeDismissSheet } from '@/surfaces';
 import {
   chromeMetrics as designChromeMetrics,
-  overlayScrim,
   surfaceMetrics as allSurfaceMetrics,
   useTheme,
 } from '@/theme';
@@ -60,7 +59,7 @@ export const TasksToolbar = memo(function TasksToolbar({
 }: TasksToolbarProps) {
   const layout = useResponsiveLayout();
   const { theme, surface } = useTheme();
-  const { colors, colorMode, radii, shadows, spacing, typography } = theme;
+  const { colors, radii, spacing, typography } = theme;
   const effectiveSurface = layout.isPhone ? 'phone' : surface;
   const metrics = allSurfaceMetrics[effectiveSurface];
 
@@ -86,11 +85,6 @@ export const TasksToolbar = memo(function TasksToolbar({
     effectiveSurface === 'inset' || effectiveSurface === 'hybrid'
       ? colors.bgChrome
       : colors.bgCanvas;
-
-  const pickerCardShadow =
-    effectiveSurface === 'inset' || effectiveSurface === 'hybrid'
-      ? shadowTokenToStyle(shadows.shadowOverlay)
-      : undefined;
 
   return (
     <View
@@ -301,128 +295,109 @@ export const TasksToolbar = memo(function TasksToolbar({
         </ScrollView>
       ) : null}
 
-      <Modal
+      <SwipeDismissSheet
         visible={openPicker !== null}
-        transparent
-        animationType="fade"
-        supportedOrientations={MODAL_SUPPORTED_ORIENTATIONS}
-        onRequestClose={() => setOpenPicker(null)}
+        onDismiss={() => setOpenPicker(null)}
+        backdropAccessibilityLabel="Close picker"
+        tabletMaxWidth={360}
+        testID="tasks-toolbar-picker"
       >
-        <Pressable
-          testID="tasks-toolbar-picker-backdrop"
-          onPress={() => setOpenPicker(null)}
-          style={[
-            styles.modalBackdrop,
-            { backgroundColor: overlayScrim[colorMode] },
-          ]}
-        >
-          <Pressable
-            onPress={(e) => e.stopPropagation()}
-            style={[
-              styles.modalSheet,
-              {
-                backgroundColor: colors.bgElevated,
-                borderColor: colors.borderStrong,
-                borderRadius: effectiveSurface === 'flat' ? radii.sm : radii.sheet,
-              },
-              pickerCardShadow,
-            ]}
+        <View style={[styles.modalHeader, { borderBottomColor: colors.borderHairline }]}>
+          <Text
+            accessibilityRole="header"
+            style={[typography.bodySemibold, { color: colors.textPrimary }]}
           >
-            <View style={[styles.modalHeader, { borderBottomColor: colors.borderHairline }]}>
-              <Text style={[typography.bodySemibold, { color: colors.textPrimary }]}>
-                {openPicker === 'group' ? 'Group tasks by' : 'Sort tasks by'}
-              </Text>
-              <Pressable
-                testID="tasks-toolbar-picker-close"
-                onPress={() => setOpenPicker(null)}
-                hitSlop={10}
-                accessibilityRole="button"
-                accessibilityLabel="Close picker"
-              >
-                <X size={18} color={colors.textMuted} strokeWidth={2} />
-              </Pressable>
-            </View>
-
-            {openPicker === 'group'
-              ? TASK_LIST_GROUP_BY_OPTIONS.map((option) => {
-                  const selected = groupBy === option.id;
-                  return (
-                    <Pressable
-                      key={option.id}
-                      testID={`tasks-toolbar-group-option-${option.id}`}
-                      onPress={() => {
-                        onChangeGroupBy(option.id);
-                        setOpenPicker(null);
-                      }}
-                      accessibilityRole="button"
-                      accessibilityLabel={`Group by ${option.label}`}
-                      accessibilityState={{ selected }}
-                      style={({ pressed }) => [
-                        styles.optionRow,
-                        {
-                          backgroundColor: selected
-                            ? colors.selectionBg
-                            : pressed
-                              ? colors.bgHover
-                              : 'transparent',
-                        },
-                      ]}
-                    >
-                      <Text
-                        style={[
-                          selected ? typography.bodySemibold : typography.bodyMedium,
-                          { color: selected ? colors.accentText : colors.textPrimary },
-                        ]}
-                      >
-                        {option.label}
-                      </Text>
-                      {selected ? (
-                        <Check size={16} color={colors.accentText} strokeWidth={2.2} />
-                      ) : null}
-                    </Pressable>
-                  );
-                })
-              : TASK_LIST_SORT_BY_OPTIONS.map((option) => {
-                  const selected = sortBy === option.id;
-                  return (
-                    <Pressable
-                      key={option.id}
-                      testID={`tasks-toolbar-sort-option-${option.id}`}
-                      onPress={() => {
-                        onChangeSortBy(option.id);
-                        setOpenPicker(null);
-                      }}
-                      accessibilityRole="button"
-                      accessibilityLabel={`Sort by ${option.label}`}
-                      accessibilityState={{ selected }}
-                      style={({ pressed }) => [
-                        styles.optionRow,
-                        {
-                          backgroundColor: selected
-                            ? colors.selectionBg
-                            : pressed
-                              ? colors.bgHover
-                              : 'transparent',
-                        },
-                      ]}
-                    >
-                      <Text
-                        style={[
-                          selected ? typography.bodySemibold : typography.bodyMedium,
-                          { color: selected ? colors.accentText : colors.textPrimary },
-                        ]}
-                      >
-                        {option.label}
-                      </Text>
-                      {selected ? (
-                        <Check size={16} color={colors.accentText} strokeWidth={2.2} />
-                      ) : null}
-                    </Pressable>
-                  );
-                })}
+            {openPicker === 'group' ? 'Group tasks by' : 'Sort tasks by'}
+          </Text>
+          <Pressable
+            testID="tasks-toolbar-picker-close"
+            onPress={() => setOpenPicker(null)}
+            hitSlop={10}
+            accessibilityRole="button"
+            accessibilityLabel="Close picker"
+          >
+            <X size={18} color={colors.textMuted} strokeWidth={2} />
           </Pressable>
-        </Pressable>
-      </Modal>
+        </View>
+
+        {openPicker === 'group'
+          ? TASK_LIST_GROUP_BY_OPTIONS.map((option) => {
+              const selected = groupBy === option.id;
+              return (
+                <Pressable
+                  key={option.id}
+                  testID={`tasks-toolbar-group-option-${option.id}`}
+                  onPress={() => {
+                    onChangeGroupBy(option.id);
+                    setOpenPicker(null);
+                  }}
+                  accessibilityRole="button"
+                  accessibilityLabel={`Group by ${option.label}`}
+                  accessibilityState={{ selected }}
+                  style={({ pressed }) => [
+                    styles.optionRow,
+                    {
+                      backgroundColor: selected
+                        ? colors.selectionBg
+                        : pressed
+                          ? colors.bgHover
+                          : 'transparent',
+                    },
+                  ]}
+                >
+                  <Text
+                    style={[
+                      selected ? typography.bodySemibold : typography.bodyMedium,
+                      { color: selected ? colors.accentText : colors.textPrimary },
+                    ]}
+                  >
+                    {option.label}
+                  </Text>
+                  {selected ? (
+                    <Check size={16} color={colors.accentText} strokeWidth={2.2} />
+                  ) : null}
+                </Pressable>
+              );
+            })
+          : TASK_LIST_SORT_BY_OPTIONS.map((option) => {
+              const selected = sortBy === option.id;
+              return (
+                <Pressable
+                  key={option.id}
+                  testID={`tasks-toolbar-sort-option-${option.id}`}
+                  onPress={() => {
+                    onChangeSortBy(option.id);
+                    setOpenPicker(null);
+                  }}
+                  accessibilityRole="button"
+                  accessibilityLabel={`Sort by ${option.label}`}
+                  accessibilityState={{ selected }}
+                  style={({ pressed }) => [
+                    styles.optionRow,
+                    {
+                      backgroundColor: selected
+                        ? colors.selectionBg
+                        : pressed
+                          ? colors.bgHover
+                          : 'transparent',
+                    },
+                  ]}
+                >
+                  <Text
+                    style={[
+                      selected ? typography.bodySemibold : typography.bodyMedium,
+                      { color: selected ? colors.accentText : colors.textPrimary },
+                    ]}
+                  >
+                    {option.label}
+                  </Text>
+                  {selected ? (
+                    <Check size={16} color={colors.accentText} strokeWidth={2.2} />
+                  ) : null}
+                </Pressable>
+              );
+            })}
+      </SwipeDismissSheet>
     </View>
   );
 });
@@ -492,18 +467,6 @@ const styles = StyleSheet.create({
     minHeight: 28,
     paddingHorizontal: 6,
     justifyContent: 'center',
-  },
-  modalBackdrop: {
-    flex: 1,
-    justifyContent: 'center',
-    alignItems: 'center',
-    padding: 24,
-  },
-  modalSheet: {
-    width: '100%',
-    maxWidth: 340,
-    borderWidth: 1,
-    overflow: 'hidden',
   },
   modalHeader: {
     flexDirection: 'row',

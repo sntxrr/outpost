@@ -1,3 +1,7 @@
+import { act, render, waitFor } from '@testing-library/react-native';
+import React from 'react';
+import { Text } from 'react-native';
+
 import { resolveTheme } from '../theme/tokens';
 import {
   EDITOR_DOM_CSP_DEV,
@@ -6,8 +10,12 @@ import {
   createDebouncedChangeFlusher,
   createDomRevisionSyncController,
   createSecureDomProps,
+  createWarmDomHostRegistry,
   domThemeTokensToCssVars,
   resolveDomEditorThemeTokens,
+  useWarmDomHostSlot,
+  useWarmDomLifecycle,
+  type WarmDomHostRegistry,
 } from './index';
 
 describe('editor-dom theme tokens', () => {
@@ -144,7 +152,61 @@ describe('editor-dom security policy & DOMProps defaults', () => {
     expect(props.useExpoDOMWebView).toBe(true);
     expect(props.unstable_useExpoModulesBridge).toBe(false);
     expect(props.hideKeyboardAccessoryView).toBe(true);
+    expect(props.keyboardDisplayRequiresUserAction).toBe(false);
     expect(props.scrollEnabled).toBe(true);
     expect(props.style).toEqual(expect.objectContaining({ backgroundColor: '#16181d', flex: 1 }));
+  });
+});
+
+describe('warm DOM host slots', () => {
+  it('keeps at most one warm editor per slot and two in total (tablet Workbench over Notes)', () => {
+    const registry = createWarmDomHostRegistry();
+    expect(registry.claim('primary', 'notes')).toBe(true);
+    expect(registry.claim('primary', 'notes')).toBe(true);
+    expect(registry.claim('primary', 'task-sheet')).toBe(false);
+    expect(registry.claim('workbench', 'scratchpad')).toBe(true);
+    expect(registry.activeCount()).toBe(2);
+
+    registry.release('primary', 'task-sheet');
+    expect(registry.owner('primary')).toBe('notes');
+    registry.release('primary', 'notes');
+    expect(registry.claim('primary', 'task-sheet')).toBe(true);
+    expect(registry.owner('workbench')).toBe('scratchpad');
+  });
+});
+
+describe('warm DOM host slot hooks', () => {
+  // Mirrors how MarkdownEditorSheet combines the two hooks.
+  function SlotSheet({ id, registry, visible }: { id: string; registry: WarmDomHostRegistry; visible: boolean }) {
+    const owns = useWarmDomHostSlot('primary', registry);
+    const lifecycle = useWarmDomLifecycle({ warmImmediately: owns || visible, deferMount: !owns && !visible });
+    return React.createElement(Text, { testID: `sheet-${id}` }, `${owns ? 'owner' : 'waiting'}:${lifecycle.mounted ? 'mounted' : 'cold'}`);
+  }
+
+  it('keeps a hidden sheet without the slot unmounted, then hands the slot over when the owner leaves', async () => {
+    const registry = createWarmDomHostRegistry();
+    const first = await render(React.createElement(SlotSheet, { id: 'a', registry, visible: false }));
+    await waitFor(() => expect(first.getByTestId('sheet-a')).toHaveTextContent('owner:mounted'));
+
+    const second = await render(React.createElement(SlotSheet, { id: 'b', registry, visible: false }));
+    // Give the lifecycle every chance to mount a web view it should not.
+    await act(async () => {
+      await new Promise<void>((resolve) => requestAnimationFrame(() => setTimeout(resolve, 0)));
+    });
+    expect(second.getByTestId('sheet-b')).toHaveTextContent('waiting:cold');
+    expect(registry.activeCount()).toBe(1);
+
+    await first.unmount();
+    await waitFor(() => expect(second.getByTestId('sheet-b')).toHaveTextContent('owner:mounted'));
+    expect(registry.owner('primary')).not.toBeNull();
+  });
+
+  it('mounts a sheet without the slot as soon as it is shown', async () => {
+    const registry = createWarmDomHostRegistry();
+    registry.claim('primary', 'someone-else');
+    const sheet = await render(React.createElement(SlotSheet, { id: 'c', registry, visible: false }));
+    expect(sheet.getByTestId('sheet-c')).toHaveTextContent('waiting:cold');
+    await sheet.rerender(React.createElement(SlotSheet, { id: 'c', registry, visible: true }));
+    await waitFor(() => expect(sheet.getByTestId('sheet-c')).toHaveTextContent('waiting:mounted'));
   });
 });

@@ -972,4 +972,138 @@ describe('MobileSyncEngine', () => {
       temp.cleanup();
     }
   });
+
+  it('recovers across two consecutive airplane-mode cycles (zombie stream, hung catch-up) and a manual Retry, without waiting on backoff', async () => {
+    const temp = createTempStorage();
+    const storage = await temp.open();
+    const queryClient = new QueryClient();
+    const lifecycle = createFakeForegroundSource('foreground');
+    const { clock } = createManualClock();
+    const sharedReachability = createInstanceReachabilityTracker({
+      clock,
+      offlineDebounceMs: 0,
+    });
+
+    // 'ok' answers normally, 'fail' throws like airplane mode, 'hang' never answers
+    // until the request is aborted (a socket left on a dead network path).
+    let mode: 'ok' | 'fail' | 'hang' = 'ok';
+    const streams: ControllableSseStream[] = [];
+    let catchUpRequests = 0;
+    let hungCatchUps = 0;
+    let onCatchUpHung: (() => void) | null = null;
+
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const isCatchUp = url.includes('/api/v1/sync/changes');
+      if (isCatchUp) {
+        catchUpRequests += 1;
+      }
+      if (mode === 'fail') {
+        throw new TypeError('Network request failed');
+      }
+      if (mode === 'hang' && isCatchUp) {
+        hungCatchUps += 1;
+        onCatchUpHung?.();
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener(
+            'abort',
+            () => reject(new DOMException('Aborted', 'AbortError')),
+            { once: true },
+          );
+        });
+      }
+      if (isCatchUp) {
+        return new Response(JSON.stringify({ items: [], latest_seq: 2, has_more: false }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      const stream = createControllableSseStream({}, init?.signal);
+      streams.push(stream);
+      return stream.response;
+    };
+
+    const engine = createMobileSyncEngine({
+      instanceUrl: 'https://outpost.example.test',
+      cacheStore: storage.cache,
+      queryClient,
+      authSession: createAuthSession(),
+      foregroundLifecycle: lifecycle.source,
+      reachability: sharedReachability,
+      clock,
+      fetchImpl,
+      backoff: { initialDelayMs: 30_000, maxDelayMs: 30_000 },
+    });
+
+    try {
+      sharedReachability.setOsNetworkConnected(true);
+      engine.start();
+      await waitForSnapshot(engine, (s) => s.sseState === 'connected');
+      expect(sharedReachability.getState().status).toBe('online');
+      expect(streams).toHaveLength(1);
+
+      // Cycle 1: airplane mode on. The open event stream goes silent instead of erroring,
+      // so the engine still believes it is connected while the Instance is offline.
+      mode = 'fail';
+      sharedReachability.setOsNetworkConnected(false);
+      expect(sharedReachability.getState().status).toBe('offline');
+      expect(engine.getSnapshot().sseState).toBe('connected');
+
+      // Airplane mode off: the network-online hint must replace the zombie stream at once.
+      mode = 'ok';
+      sharedReachability.setOsNetworkConnected(true);
+      await waitForSnapshot(
+        engine,
+        (s) => s.sseState === 'connected' && s.reachability.status === 'online',
+      );
+      expect(streams).toHaveLength(2);
+      expect(streams[0]!.isClosed()).toBe(true);
+
+      // Cycle 2: airplane mode on again; this time the reconnect catch-up request hangs.
+      mode = 'hang';
+      const catchUpHung = new Promise<void>((resolve) => {
+        onCatchUpHung = resolve;
+      });
+      sharedReachability.setOsNetworkConnected(false);
+      engine.triggerSyncNow();
+      await catchUpHung;
+      expect(engine.getSnapshot().sseState).toBe('catching_up');
+      expect(hungCatchUps).toBe(1);
+
+      // Airplane mode off while that request is still stuck: the hint must abandon it
+      // and probe again immediately instead of waiting for the request to time out.
+      mode = 'ok';
+      sharedReachability.setOsNetworkConnected(true);
+      await waitForSnapshot(
+        engine,
+        (s) => s.sseState === 'connected' && s.reachability.status === 'online',
+      );
+      expect(streams).toHaveLength(3);
+
+      // The Instance then drops while Wi-Fi stays up, and the next probe fails too, so the
+      // engine waits out a 30s backoff. Tapping Retry once the Instance answers again
+      // must reconnect right away, with no clock advance.
+      mode = 'fail';
+      streams[2]!.close();
+      await waitForSnapshot(
+        engine,
+        (s) => s.sseState === 'reconnecting' && s.reachability.status === 'offline',
+      );
+      const catchUpsBeforeRetry = catchUpRequests;
+      mode = 'ok';
+      engine.triggerSyncNow();
+      await waitForSnapshot(
+        engine,
+        (s) => s.sseState === 'connected' && s.reachability.status === 'online',
+      );
+      expect(catchUpRequests).toBe(catchUpsBeforeRetry + 1);
+      expect(streams).toHaveLength(4);
+    } finally {
+      engine.stop();
+      sharedReachability.dispose();
+      queryClient.clear();
+      await storage.close();
+      temp.cleanup();
+    }
+  });
 });

@@ -49,6 +49,7 @@ import {
 } from './contracts';
 import { useOptionalMobileRuntime } from './mobile-runtime-context';
 import {
+  OFFLINE_PERSISTED_QUERY_GC_TIME_MS,
   RootProviders,
   useAuthSession,
   useForegroundEffect,
@@ -1578,5 +1579,30 @@ describe('Live RootProviders wiring & AuthGate (#1047)', () => {
       queryClient.clear();
       await rm(tempDir, { recursive: true, force: true });
     }
+  });
+
+  it('raises default QueryClient gcTime above the 5-minute default so persisted offline Calendar/Workspace queries stay hydrated', async () => {
+    let observedClient: QueryClient | null = null;
+
+    function GcTimeProbe() {
+      observedClient = useQueryClient();
+      return <Text testID="gctime-probe">ready</Text>;
+    }
+
+    const view = await render(
+      <SafeAreaProvider initialMetrics={initialMetrics}>
+        <RootProviders>
+          <GcTimeProbe />
+        </RootProviders>
+      </SafeAreaProvider>,
+    );
+
+    expect(observedClient).not.toBeNull();
+    const defaultGcTime = observedClient!.getDefaultOptions().queries?.gcTime;
+    expect(defaultGcTime).toBe(OFFLINE_PERSISTED_QUERY_GC_TIME_MS);
+    expect(typeof defaultGcTime).toBe('number');
+    expect(defaultGcTime as number).toBeGreaterThanOrEqual(24 * 60 * 60 * 1000);
+
+    await view.unmount();
   });
 });

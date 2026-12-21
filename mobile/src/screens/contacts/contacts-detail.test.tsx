@@ -7,6 +7,7 @@ import * as GestureHandler from 'react-native-gesture-handler';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 
 import { MOBILE_CAPABILITIES } from '@/auth';
+import { PREFERENCES_QUERY_KEY } from '@/calendar-primitives/calendars';
 import * as AuthorizedImageModule from '@/core/AuthorizedImage';
 import {
   OverlayDetailHost,
@@ -23,7 +24,6 @@ import { ContactPhotoCropModal } from './ContactPhotoCropModal';
 import { ContactsScreen } from './ContactsScreen';
 import { ContactsTrashView } from './ContactsTrashView';
 import {
-  buildMapsAddressUrl,
   buildPhoneSmsUrl,
   buildPhoneTelUrl,
   buildRecentMailSearchQuery,
@@ -99,18 +99,11 @@ function makeDetail(overrides: Partial<ContactDetail> = {}): ContactDetail {
 }
 
 describe('Contacts detail & surgical vCard domain helpers', () => {
-  it('builds safe Call (tel:), SMS (sms:), Apple/Google Maps, and web URLs', () => {
+  it('builds safe Call (tel:), SMS (sms:), and web URLs', () => {
     expect(buildPhoneTelUrl('+1 (555) 010-1234')).toBe('tel:+15550101234');
     expect(buildPhoneTelUrl('tel:+44 20 7946 0958')).toBe('tel:+442079460958');
     expect(buildPhoneSmsUrl('+1 (555) 010-1234')).toBe('sms:+15550101234');
     expect(buildPhoneTelUrl('---')).toBeNull();
-
-    expect(buildMapsAddressUrl('10 Downing St, London', 'ios')).toBe(
-      'https://maps.apple.com/?q=10%20Downing%20St%2C%20London',
-    );
-    expect(buildMapsAddressUrl('10 Downing St, London', 'android')).toBe(
-      'https://maps.google.com/?q=10%20Downing%20St%2C%20London',
-    );
 
     expect(buildSafeWebUrl('example.com/ada')).toBe('https://example.com/ada');
     expect(buildSafeWebUrl('https://github.com/ada')).toBe('https://github.com/ada');
@@ -319,6 +312,8 @@ function createFakeDetailServer(options?: {
   vips?: MailVIPResource[];
   recentMail?: MailSearchHit[];
   linkedTasks?: TaskResource[];
+  /** The User's synced `external_lookups_enabled` (Address → Maps gate). Defaults to on. */
+  externalLookupsEnabled?: boolean;
 }) {
   const requests: RecordedRequest[] = [];
   const books: AddressBook[] = options?.books ?? [
@@ -508,6 +503,17 @@ function createFakeDetailServer(options?: {
       return jsonResponse({ items: books, has_more: false, next_cursor: null });
     }
 
+    if (method === 'GET' && url.pathname === '/api/v1/me/capabilities') {
+      return jsonResponse({
+        capabilities: [MOBILE_CAPABILITIES.EXTERNAL_LOOKUPS_PREFERENCE],
+        features: { external_lookups: true },
+      });
+    }
+
+    if (method === 'GET' && url.pathname === '/api/v1/me/preferences') {
+      return jsonResponse({ external_lookups_enabled: options?.externalLookupsEnabled ?? true });
+    }
+
     const detailMatch = /^\/api\/v1\/contacts\/([^/]+)$/.exec(url.pathname);
     if (method === 'GET' && detailMatch) {
       const card = detailsById[detailMatch[1]!];
@@ -682,6 +688,15 @@ describe('ContactDetailPane', () => {
     const openWebBrowser = jest.fn().mockResolvedValue(undefined);
     const copyToClipboard = jest.fn().mockResolvedValue(undefined);
     const onShowAllInMail = jest.fn();
+    const mapsOpened: string[] = [];
+    const mapsHandoffDeps = {
+      platform: 'android' as const,
+      canOpenURL: async () => true,
+      openURL: async (url: string) => {
+        mapsOpened.push(url);
+      },
+      chooseApp: async () => null,
+    };
     const queryClient = new QueryClient({
       defaultOptions: { queries: { retry: false, gcTime: 0 } },
     });
@@ -697,6 +712,7 @@ describe('ContactDetailPane', () => {
               groupsByBook={server.groupsByBook}
               apiClient={server.apiClient}
               openUrl={openUrl}
+              mapsHandoffDeps={mapsHandoffDeps}
               openWebBrowser={openWebBrowser}
               copyToClipboard={copyToClipboard}
               onShowAllInMail={onShowAllInMail}
@@ -743,8 +759,10 @@ describe('ContactDetailPane', () => {
       ]);
 
       // Tap-to-act on Address opens Maps and URL opens system browser; Copy works on every field.
-      await fireEvent.press(screen.getByTestId('contact-field-act-14'));
-      expect(openUrl).toHaveBeenCalledWith(expect.stringContaining('maps.'));
+      await fireEvent.press(await screen.findByTestId('contact-field-act-14'));
+      await waitFor(() => {
+        expect(mapsOpened).toEqual(['geo:0,0?q=10%20Downing%20St%2C%20London%2C%20UK']);
+      });
 
       await fireEvent.press(screen.getByTestId('contact-field-act-15'));
       expect(openWebBrowser).toHaveBeenCalledWith('https://analytical.example.com/');
@@ -857,6 +875,60 @@ describe('ContactDetailPane', () => {
     }
   });
 
+  it('shows a Contact address as plain text with no Maps handoff when optional external lookups are off', async () => {
+    const metrics = mockViewport(390, 844);
+    const server = createFakeDetailServer({ externalLookupsEnabled: false });
+    const mapsOpened: string[] = [];
+    const canOpenURL = jest.fn(async () => true);
+    const mapsHandoffDeps = {
+      platform: 'ios' as const,
+      canOpenURL,
+      openURL: async (url: string) => {
+        mapsOpened.push(url);
+      },
+      chooseApp: async () => 'apple' as const,
+    };
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: 0 } },
+    });
+
+    const view = await render(
+      <SafeAreaProvider initialMetrics={metrics}>
+        <QueryClientProvider client={queryClient}>
+          <ThemeProvider initialMode="light">
+            <ContactDetailPane
+              contactId="cnt_ada"
+              book={server.books[0]}
+              books={server.books}
+              groupsByBook={server.groupsByBook}
+              apiClient={server.apiClient}
+              mapsHandoffDeps={mapsHandoffDeps}
+            />
+          </ThemeProvider>
+        </QueryClientProvider>
+      </SafeAreaProvider>,
+    );
+
+    try {
+      const addressRow = await screen.findByTestId('contact-field-14');
+      // Wait until the opt-out preference has loaded, then the row stays plain text.
+      await waitFor(() => {
+        expect(queryClient.getQueryData(PREFERENCES_QUERY_KEY)).toEqual({
+          external_lookups_enabled: false,
+        });
+      });
+      expect(addressRow).toHaveTextContent(/10 Downing St/);
+      expect(screen.queryByTestId('contact-field-act-14')).toBeNull();
+      // Copy still works on the plain address.
+      expect(screen.getByTestId('contact-field-copy-14')).toBeTruthy();
+      expect(canOpenURL).not.toHaveBeenCalled();
+      expect(mapsOpened).toEqual([]);
+    } finally {
+      await view.unmount();
+      queryClient.clear();
+    }
+  });
+
   it('shows read-only lock banner hiding Edit/Delete/Move/Group-edit while keeping Copy to writable book, Export .vcf, Call/SMS/Email, and Mail VIP active', async () => {
     const metrics = mockViewport(390, 844);
     const server = createFakeDetailServer();
@@ -923,6 +995,131 @@ describe('ContactDetailPane', () => {
         expect.objectContaining({ id: 'cnt_zoe' }),
         '"etag-zoe-v1"',
         'ab_personal',
+      );
+    } finally {
+      await view.unmount();
+      queryClient.clear();
+    }
+  });
+
+  it('fetches Mail VIPs in parallel with Mail accounts without a serial waterfall while still hiding Mail VIP when no account is connected', async () => {
+    const metrics = mockViewport(390, 844);
+    let resolveMailAccounts!: (response: Response) => void;
+    const mailAccountsPending = new Promise<Response>((resolve) => {
+      resolveMailAccounts = resolve;
+    });
+
+    const baseServer = createFakeDetailServer();
+    const requestPaths: string[] = [];
+    const customFetch: typeof fetch = async (input, init) => {
+      const req = input instanceof Request ? input : new Request(String(input), init);
+      const url = new URL(req.url);
+      requestPaths.push(`${req.method.toUpperCase()} ${url.pathname}`);
+      if (req.method.toUpperCase() === 'GET' && url.pathname === '/api/v1/mail/accounts') {
+        return mailAccountsPending;
+      }
+      if (req.method.toUpperCase() === 'GET' && url.pathname === '/api/v1/mail/vips') {
+        return jsonResponse({ items: [], resolved_emails: [] });
+      }
+      if (req.method.toUpperCase() === 'GET' && url.pathname === '/api/v1/contacts/cnt_ada') {
+        const card = baseServer.detailsById.cnt_ada!;
+        return jsonResponse(card, 200, { ETag: card.etag });
+      }
+      if (req.method.toUpperCase() === 'GET' && url.pathname === '/api/v1/contacts/cnt_ada/groups') {
+        return jsonResponse({ items: [], inline_categories: [], has_more: false, next_cursor: null });
+      }
+      if (req.method.toUpperCase() === 'GET' && url.pathname === '/api/v1/tasks/linked') {
+        return jsonResponse({ items: [] });
+      }
+      if (req.method.toUpperCase() === 'GET' && url.pathname === '/api/v1/mail/search') {
+        return jsonResponse({ items: [], total_count: 0, has_more: false, next_cursor: null });
+      }
+      return jsonResponse({ items: [] });
+    };
+
+    const apiClient = createOutpostClient({
+      baseUrl: 'https://outpost.example.test',
+      fetch: customFetch,
+      auth: { mode: 'bearer', getAccessToken: async () => 'test-token' },
+    });
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: 0 } },
+    });
+
+    const view = await render(
+      <SafeAreaProvider initialMetrics={metrics}>
+        <QueryClientProvider client={queryClient}>
+          <ThemeProvider initialMode="light">
+            <ContactDetailPane
+              contactId="cnt_ada"
+              book={baseServer.books[0]}
+              books={baseServer.books}
+              groupsByBook={baseServer.groupsByBook}
+              apiClient={apiClient}
+            />
+          </ThemeProvider>
+        </QueryClientProvider>
+      </SafeAreaProvider>,
+    );
+
+    try {
+      // While /api/v1/mail/accounts is still pending, /api/v1/mail/vips MUST already be requested in parallel.
+      await waitFor(() => {
+        expect(screen.getByTestId('contact-detail-name').props.children).toBe('Ada Lovelace');
+        expect(requestPaths).toContain('GET /api/v1/mail/accounts');
+        expect(requestPaths).toContain('GET /api/v1/mail/vips');
+      });
+
+      // Toggle stays hidden until mail accounts confirm at least one connected account.
+      expect(screen.queryByTestId('contact-mail-vip-toggle')).toBeNull();
+
+      // Resolving mail accounts immediately unlocks the toggle with zero additional VIP request.
+      const vipCountBeforeResolve = requestPaths.filter((p) => p === 'GET /api/v1/mail/vips').length;
+      await act(async () => {
+        resolveMailAccounts(
+          jsonResponse({
+            items: [
+              {
+                id: 'mac_1',
+                name: 'Work Mail',
+                email: 'me@example.com',
+                color: '#3b82f6',
+                auth_kind: 'password',
+                etag: '"mac-1"',
+                has_pinned_cert: false,
+                has_smtp: true,
+                include_in_all_inboxes: true,
+                local_copy_window: '90d',
+                plain_text_default: false,
+                protocol: 'imap',
+                provider: 'generic',
+                saves_sent_mail: false,
+                search_all_mail: false,
+                smtp_max_message_bytes: 26214400,
+                imap_host: 'imap.example.com',
+                imap_port: 993,
+                imap_security: 'tls',
+                imap_username: 'me@example.com',
+                smtp_host: 'smtp.example.com',
+                smtp_port: 465,
+                smtp_security: 'tls',
+                smtp_username: 'me@example.com',
+                state: 'ready',
+                created_at: '2026-01-01T00:00:00Z',
+                updated_at: '2026-01-01T00:00:00Z',
+              },
+            ],
+            has_more: false,
+            next_cursor: null,
+          }),
+        );
+      });
+
+      await waitFor(() => {
+        expect(screen.getByTestId('contact-mail-vip-toggle')).toBeTruthy();
+      });
+      expect(requestPaths.filter((p) => p === 'GET /api/v1/mail/vips').length).toBe(
+        vipCountBeforeResolve,
       );
     } finally {
       await view.unmount();

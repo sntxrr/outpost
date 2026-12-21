@@ -21,6 +21,11 @@ export const MOBILE_CAPABILITIES = {
   ADDRESS_BOOK_COLORS: 'address_book_colors',
   // Wave 2 additive server capabilities
   CALENDAR_RESPONSE_IDEMPOTENCY: 'calendar_response_idempotency',
+  // Wave 3 additive server capabilities
+  DRIVE_FOLDER_SUMMARY: 'drive_folder_summary',
+  EXTERNAL_LOOKUPS_PREFERENCE: 'external_lookups_preference',
+  NOTES_BATCH_CONTENT: 'notes_batch_content',
+  TASK_WAITING_ON_EMAIL: 'task_waiting_on_email',
 } as const;
 
 export type KnownMobileCapability =
@@ -48,6 +53,10 @@ export const CAPABILITY_MIN_SERVER_VERSION: Readonly<Record<KnownMobileCapabilit
   [MOBILE_CAPABILITIES.UNIFIED_CONTACTS]: '1.1.0',
   [MOBILE_CAPABILITIES.ADDRESS_BOOK_COLORS]: '1.1.0',
   [MOBILE_CAPABILITIES.CALENDAR_RESPONSE_IDEMPOTENCY]: '1.1.0',
+  [MOBILE_CAPABILITIES.DRIVE_FOLDER_SUMMARY]: '1.1.0',
+  [MOBILE_CAPABILITIES.EXTERNAL_LOOKUPS_PREFERENCE]: '1.1.0',
+  [MOBILE_CAPABILITIES.NOTES_BATCH_CONTENT]: '1.1.0',
+  [MOBILE_CAPABILITIES.TASK_WAITING_ON_EMAIL]: '1.1.0',
 } as const;
 
 /**

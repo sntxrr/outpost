@@ -88,8 +88,13 @@ export interface MobileStorage {
   writeDurableThenCache<TDurable, TCache>(
     options: DurableThenCacheOptions<TDurable, TCache>,
   ): Promise<DurableThenCacheResult<TDurable, TCache>>;
-  /** Rebuilds ONLY `cache.db` (e.g. on 410 sync cursor expiry); durable DB and files stay untouched. */
+  /**
+   * Rebuilds `cache.db` and clears `automatic-cache/` on disk (e.g. on 410 sync
+   * cursor expiry); `durable.db` and `available-offline/` stay untouched.
+   */
   rebuildCache(): Promise<void>;
+  /** Subscribes to post-rebuild notifications (e.g. to trigger offline note re-hydration). */
+  onCacheRebuild(listener: () => void): () => void;
   /** Rebuilds `cache.db` AND clears the automatic file cache tier without signing out or touching durable storage. */
   clearCache(): Promise<void>;
   /** Computes current on-device byte usage across cache, durable DB, file tiers, and handoff folder. */
@@ -132,6 +137,7 @@ export async function openMobileStorage(
     filesystem.ensureDir(layout.automaticCacheDir),
     filesystem.ensureDir(layout.availableOfflineDir),
     filesystem.ensureDir(layout.pendingUploadsDir),
+    filesystem.ensureDir(layout.tusStagingDir),
     filesystem.ensureDir(layout.handoffDir),
   ]);
 
@@ -149,6 +155,7 @@ export async function openMobileStorage(
       driver,
       schemaVersion: options.cacheSchemaVersion ?? CACHE_SCHEMA_VERSION,
       now: options.now,
+      onBeforeRebuildReopen: () => filesystem.clearDirContents(layout.automaticCacheDir),
     });
   } catch (error) {
     await durable.close().catch(() => undefined);
@@ -194,9 +201,12 @@ export async function openMobileStorage(
       await cache.rebuild();
     },
 
+    onCacheRebuild(listener: () => void): () => void {
+      return cache.onRebuild(listener);
+    },
+
     async clearCache(): Promise<void> {
       await cache.rebuild();
-      await filesystem.clearDirContents(layout.automaticCacheDir);
     },
 
     async getStorageUsage(): Promise<StorageUsageBytes> {

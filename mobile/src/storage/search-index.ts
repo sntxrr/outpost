@@ -432,7 +432,162 @@ export interface SearchTasksOptions {
   readonly tag?: string;
 }
 
-export type OfflineSearchScope = 'all' | 'mail' | 'contacts' | 'calendar' | 'tasks';
+export interface NoteHeadingRecord {
+  readonly level: number;
+  readonly text: string;
+}
+
+export interface NoteSearchItemInput {
+  readonly noteId: string;
+  readonly title: string;
+  readonly name: string;
+  readonly path: string;
+  readonly relPath?: string | null;
+  readonly parentId?: string | null;
+  readonly noteFolderId?: string | null;
+  readonly inNoteFolder?: boolean;
+  readonly pinned?: boolean;
+  readonly tags?: readonly string[];
+  readonly headings?: readonly NoteHeadingRecord[];
+  readonly content: string;
+  readonly contentBytes?: number;
+  readonly etag?: string | null;
+  readonly modifiedAt?: string | null;
+}
+
+export interface NoteOfflineRecord {
+  readonly noteId: string;
+  readonly title: string;
+  readonly name: string;
+  readonly path: string;
+  readonly relPath: string;
+  readonly parentId: string | null;
+  readonly noteFolderId: string | null;
+  readonly inNoteFolder: boolean;
+  readonly pinned: boolean;
+  readonly tags: readonly string[];
+  readonly headings: readonly NoteHeadingRecord[];
+  readonly content: string;
+  readonly contentBytes: number;
+  readonly etag: string;
+  readonly modifiedAt: string;
+}
+
+export interface NoteSearchHit {
+  readonly noteId: string;
+  readonly title: string;
+  readonly name: string;
+  readonly path: string;
+  readonly relPath: string;
+  readonly parentId: string | null;
+  readonly noteFolderId: string | null;
+  readonly inNoteFolder: boolean;
+  readonly pinned: boolean;
+  readonly tags: readonly string[];
+  readonly headings: readonly NoteHeadingRecord[];
+  readonly snippet: string;
+  readonly contentBytes: number;
+  readonly etag: string;
+  readonly modifiedAt: string;
+  readonly rank: number;
+}
+
+export interface UpsertNotesOfflineTextOptions {
+  /** Optional byte ceiling; when provided, evicts oldest-modified notes past `maxBytes`. */
+  readonly maxBytes?: number;
+  readonly now?: string;
+}
+
+export interface ListOfflineNotesOptions {
+  readonly limit?: number;
+  readonly noteFolderId?: string;
+  readonly parentId?: string;
+  readonly pinnedOnly?: boolean;
+}
+
+export interface SearchNotesOptions {
+  readonly limit?: number;
+  readonly noteFolderId?: string;
+  readonly parentId?: string;
+  readonly pinnedOnly?: boolean;
+  readonly tag?: string;
+}
+
+export interface DriveSearchItemInput {
+  readonly itemId: string;
+  readonly parentId?: string | null;
+  readonly kind: 'file' | 'folder';
+  readonly name: string;
+  readonly path: string;
+  readonly extension?: string | null;
+  readonly mediaType?: string | null;
+  readonly sizeBytes?: number;
+  readonly starred?: boolean;
+  readonly hidden?: boolean;
+  readonly tags?: readonly string[];
+  readonly modifiedAt?: string | null;
+  readonly etag?: string | null;
+}
+
+/**
+ * Structural input matching `@outpost/api-client`'s `Item` (from Drive listings).
+ */
+export interface DriveItemIndexSource {
+  readonly id: string;
+  readonly parent_id?: string | null;
+  readonly kind: 'file' | 'folder';
+  readonly name: string;
+  readonly path: string;
+  readonly size_bytes?: number;
+  readonly starred?: boolean;
+  readonly hidden?: boolean;
+  readonly tags?: readonly string[] | null;
+  readonly explicit_tags?: readonly string[] | null;
+  readonly content_tags?: readonly string[] | null;
+  readonly modified_at?: string | null;
+  readonly media_type?: string | null;
+  readonly etag?: string | null;
+}
+
+export interface DriveSearchHit {
+  readonly itemId: string;
+  readonly parentId: string | null;
+  readonly kind: 'file' | 'folder';
+  readonly name: string;
+  readonly path: string;
+  readonly extension: string;
+  readonly mediaType: string;
+  readonly sizeBytes: number;
+  readonly starred: boolean;
+  readonly hidden: boolean;
+  readonly tags: readonly string[];
+  readonly modifiedAt: string;
+  readonly etag: string | null;
+  readonly rank: number;
+}
+
+export interface UpsertDriveSearchOptions {
+  readonly now?: string;
+}
+
+export interface SearchDriveOptions {
+  readonly limit?: number;
+  readonly kind?: 'file' | 'folder';
+  readonly parentId?: string;
+  readonly starredOnly?: boolean;
+  readonly includeHidden?: boolean;
+  readonly extension?: string;
+  readonly tag?: string;
+}
+
+export type OfflineSearchScope =
+  | 'all'
+  | 'mail'
+  | 'contacts'
+  | 'calendar'
+  | 'tasks'
+  | 'notes'
+  | 'drive';
 
 export interface OfflineUnifiedSearchOptions {
   readonly scope?: OfflineSearchScope;
@@ -440,10 +595,14 @@ export interface OfflineUnifiedSearchOptions {
   readonly contactsLimit?: number;
   readonly calendarLimit?: number;
   readonly tasksLimit?: number;
+  readonly notesLimit?: number;
+  readonly driveLimit?: number;
   readonly mail?: SearchMailOptions;
   readonly contacts?: SearchContactsOptions;
   readonly calendar?: SearchCalendarOptions;
   readonly tasks?: SearchTasksOptions;
+  readonly notes?: SearchNotesOptions;
+  readonly drive?: SearchDriveOptions;
 }
 
 export interface OfflineUnifiedSearchResult {
@@ -452,6 +611,8 @@ export interface OfflineUnifiedSearchResult {
   readonly contacts: readonly ContactSearchHit[];
   readonly calendar: readonly CalendarSearchHit[];
   readonly tasks: readonly TaskSearchHit[];
+  readonly notes: readonly NoteSearchHit[];
+  readonly drive: readonly DriveSearchHit[];
 }
 
 /**
@@ -472,6 +633,8 @@ export interface SearchIndexSyncReconcileResult {
   readonly contactsEvicted: number;
   readonly calendarEvicted: number;
   readonly tasksEvicted: number;
+  readonly notesEvicted: number;
+  readonly driveEvicted: number;
   readonly recentItemsRemoved: number;
 }
 
@@ -943,7 +1106,7 @@ export async function searchMailOffline(
           m.is_read,
           m.is_starred,
           m.has_attachments,
-          bm25(mail_search_fts, 4.0, 2.0, 2.0) AS rank
+          bm25(mail_search_fts, 4.0, 2.0, 2.0, 1.5) AS rank
          FROM mail_search_fts
          JOIN mail_search_items m ON m.fts_rowid = mail_search_fts.rowid
          WHERE ${whereClauses.join(' AND ')}
@@ -3316,9 +3479,865 @@ export async function evictTaskSearchItemsByColumn(
   });
 }
 
+interface RawNoteOfflineRow {
+  readonly note_id: string;
+  readonly title: string;
+  readonly name: string;
+  readonly path: string;
+  readonly rel_path: string;
+  readonly parent_id: string | null;
+  readonly note_folder_id: string | null;
+  readonly in_note_folder: number;
+  readonly pinned: number;
+  readonly tags_json: string;
+  readonly headings_json: string;
+  readonly content: string;
+  readonly content_bytes: number;
+  readonly etag: string;
+  readonly modified_at: string;
+  readonly [key: string]: unknown;
+}
+
+interface RawNoteSearchRow {
+  readonly note_id: string;
+  readonly title: string;
+  readonly name: string;
+  readonly path: string;
+  readonly rel_path: string;
+  readonly parent_id: string | null;
+  readonly note_folder_id: string | null;
+  readonly in_note_folder: number;
+  readonly pinned: number;
+  readonly tags_json: string;
+  readonly headings_json: string;
+  readonly snippet: string;
+  readonly content_bytes: number;
+  readonly etag: string;
+  readonly modified_at: string;
+  readonly rank: number;
+  readonly [key: string]: unknown;
+}
+
+interface RawDriveSearchRow {
+  readonly item_id: string;
+  readonly parent_id: string | null;
+  readonly kind: string;
+  readonly name: string;
+  readonly path: string;
+  readonly extension: string;
+  readonly media_type: string;
+  readonly size_bytes: number;
+  readonly starred: number;
+  readonly hidden: number;
+  readonly tags_json: string;
+  readonly modified_at: string;
+  readonly etag: string | null;
+  readonly rank: number;
+  readonly [key: string]: unknown;
+}
+
+const utf8Encoder = new TextEncoder();
+
+export function utf8ByteLength(text: string): number {
+  return utf8Encoder.encode(text).byteLength;
+}
+
+function parseNoteHeadingsJson(raw: string): NoteHeadingRecord[] {
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) {
+      return [];
+    }
+    const out: NoteHeadingRecord[] = [];
+    for (const item of parsed) {
+      if (
+        item &&
+        typeof item === 'object' &&
+        typeof (item as { level?: unknown }).level === 'number' &&
+        typeof (item as { text?: unknown }).text === 'string'
+      ) {
+        out.push({
+          level: (item as { level: number }).level,
+          text: (item as { text: string }).text,
+        });
+      }
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+function buildLeadingNoteSnippet(content: string, maxChars = 160): string {
+  const collapsed = content.replace(/\s+/gu, ' ').trim();
+  if (collapsed.length <= maxChars) {
+    return collapsed;
+  }
+  return `${collapsed.slice(0, maxChars - 1).trimEnd()}…`;
+}
+
+function extractDriveExtension(name: string, kind: 'file' | 'folder'): string {
+  if (kind !== 'file') {
+    return '';
+  }
+  const trimmed = name.trim();
+  const lastDot = trimmed.lastIndexOf('.');
+  if (lastDot <= 0 || lastDot === trimmed.length - 1) {
+    return '';
+  }
+  return trimmed.slice(lastDot + 1).toLowerCase();
+}
+
+function normalizeDriveExtensionFilter(raw: string | null | undefined): string {
+  if (!raw) {
+    return '';
+  }
+  return raw.trim().replace(/^\.+/u, '').toLowerCase();
+}
+
+async function evictOfflineNotesToBudgetTx(
+  tx: SqliteTransaction,
+  maxBytes: number,
+): Promise<{ readonly evictedIds: string[]; readonly remainingBytes: number }> {
+  const cap = Math.max(0, Math.floor(maxBytes));
+  const totalRow = await tx.getFirst<{ total: number }>(
+    'SELECT COALESCE(SUM(content_bytes), 0) AS total FROM notes_offline_text',
+  );
+  let totalBytes = Number(totalRow?.total ?? 0);
+  if (totalBytes <= cap) {
+    return { evictedIds: [], remainingBytes: totalBytes };
+  }
+
+  const candidates = await tx.getAll<{ note_id: string; content_bytes: number }>(
+    `SELECT note_id, content_bytes
+     FROM notes_offline_text
+     ORDER BY modified_ms ASC, note_id DESC`,
+  );
+
+  const evictedIds: string[] = [];
+  for (const candidate of candidates) {
+    if (totalBytes <= cap) {
+      break;
+    }
+    await tx.run('DELETE FROM notes_offline_text WHERE note_id = ?', [candidate.note_id]);
+    totalBytes = Math.max(0, totalBytes - Number(candidate.content_bytes));
+    evictedIds.push(candidate.note_id);
+  }
+
+  return { evictedIds, remainingBytes: totalBytes };
+}
+
+/**
+ * Upserts full Markdown notes into `notes_offline_text` (and `notes_search_fts`
+ * via SQLite triggers), optionally enforcing the `maxBytes` ceiling by evicting
+ * oldest-modified bodies in the same transaction.
+ */
+export async function upsertNotesOfflineText(
+  cache: CacheStore,
+  items: readonly NoteSearchItemInput[],
+  options?: UpsertNotesOfflineTextOptions,
+): Promise<{ readonly evictedIds: readonly string[]; readonly remainingBytes: number }> {
+  if (items.length === 0) {
+    if (options?.maxBytes !== undefined) {
+      return evictOfflineNotesToBudget(cache, options.maxBytes);
+    }
+    const usage = await getOfflineNotesStorageBytes(cache);
+    return { evictedIds: [], remainingBytes: usage.totalBytes };
+  }
+
+  const indexedAt = options?.now ?? new Date().toISOString();
+
+  return cache.withTransaction(async (tx) => {
+    for (const item of items) {
+      const noteId = item.noteId.trim();
+      if (!noteId) {
+        continue;
+      }
+      const tags = normalizeTaskTags(item.tags);
+      const tagsText = tags.join('\n');
+      const headings = (item.headings ?? []).map((h) => ({
+        level: Number(h.level),
+        text: String(h.text ?? ''),
+      }));
+      const content = item.content ?? '';
+      const contentBytes =
+        item.contentBytes !== undefined && Number.isFinite(item.contentBytes)
+          ? Math.max(0, Math.floor(item.contentBytes))
+          : utf8ByteLength(content);
+      const modifiedAt = (item.modifiedAt ?? '').trim();
+      const modifiedMs = parseDateMs(modifiedAt);
+
+      await tx.run(
+        `INSERT INTO notes_offline_text (
+          note_id,
+          title,
+          name,
+          path,
+          rel_path,
+          parent_id,
+          note_folder_id,
+          in_note_folder,
+          pinned,
+          tags_json,
+          tags_text,
+          headings_json,
+          content,
+          content_bytes,
+          etag,
+          modified_at,
+          modified_ms,
+          indexed_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(note_id) DO UPDATE SET
+          title = excluded.title,
+          name = excluded.name,
+          path = excluded.path,
+          rel_path = excluded.rel_path,
+          parent_id = excluded.parent_id,
+          note_folder_id = excluded.note_folder_id,
+          in_note_folder = excluded.in_note_folder,
+          pinned = excluded.pinned,
+          tags_json = excluded.tags_json,
+          tags_text = excluded.tags_text,
+          headings_json = excluded.headings_json,
+          content = excluded.content,
+          content_bytes = excluded.content_bytes,
+          etag = excluded.etag,
+          modified_at = excluded.modified_at,
+          modified_ms = excluded.modified_ms,
+          indexed_at = excluded.indexed_at`,
+        [
+          noteId,
+          (item.title ?? '').trim(),
+          (item.name ?? '').trim(),
+          (item.path ?? '').trim(),
+          (item.relPath ?? '').trim(),
+          item.parentId?.trim() || null,
+          item.noteFolderId?.trim() || null,
+          item.inNoteFolder === false ? 0 : 1,
+          item.pinned ? 1 : 0,
+          JSON.stringify(tags),
+          tagsText,
+          JSON.stringify(headings),
+          content,
+          contentBytes,
+          (item.etag ?? '').trim(),
+          modifiedAt,
+          modifiedMs,
+          indexedAt,
+        ],
+      );
+    }
+
+    if (options?.maxBytes !== undefined) {
+      return evictOfflineNotesToBudgetTx(tx, options.maxBytes);
+    }
+
+    const totalRow = await tx.getFirst<{ total: number }>(
+      'SELECT COALESCE(SUM(content_bytes), 0) AS total FROM notes_offline_text',
+    );
+    return { evictedIds: [], remainingBytes: Number(totalRow?.total ?? 0) };
+  });
+}
+
+export async function getOfflineNoteText(
+  cache: CacheStore,
+  noteId: string,
+): Promise<NoteOfflineRecord | null> {
+  const trimmed = noteId.trim();
+  if (!trimmed) {
+    return null;
+  }
+  return cache.withDatabase(async (db) => {
+    const row = await db.getFirst<RawNoteOfflineRow>(
+      `SELECT note_id, title, name, path, rel_path, parent_id, note_folder_id,
+              in_note_folder, pinned, tags_json, headings_json, content,
+              content_bytes, etag, modified_at
+       FROM notes_offline_text
+       WHERE note_id = ?`,
+      [trimmed],
+    );
+    if (!row) {
+      return null;
+    }
+    return {
+      noteId: row.note_id,
+      title: row.title,
+      name: row.name,
+      path: row.path,
+      relPath: row.rel_path,
+      parentId: row.parent_id ?? null,
+      noteFolderId: row.note_folder_id ?? null,
+      inNoteFolder: row.in_note_folder === 1,
+      pinned: row.pinned === 1,
+      tags: parseJsonStringArray(row.tags_json),
+      headings: parseNoteHeadingsJson(row.headings_json),
+      content: row.content,
+      contentBytes: Number(row.content_bytes),
+      etag: row.etag,
+      modifiedAt: row.modified_at,
+    };
+  });
+}
+
+export async function listOfflineNotes(
+  cache: CacheStore,
+  options?: ListOfflineNotesOptions,
+): Promise<NoteOfflineRecord[]> {
+  const whereClauses: string[] = [];
+  const params: SqliteBindValue[] = [];
+  if (options?.noteFolderId?.trim()) {
+    whereClauses.push('note_folder_id = ?');
+    params.push(options.noteFolderId.trim());
+  }
+  if (options?.parentId?.trim()) {
+    whereClauses.push('parent_id = ?');
+    params.push(options.parentId.trim());
+  }
+  if (options?.pinnedOnly) {
+    whereClauses.push('pinned = 1');
+  }
+  const whereSql = whereClauses.length > 0 ? `WHERE ${whereClauses.join(' AND ')}` : '';
+  const limitSql =
+    options?.limit !== undefined && Number.isFinite(options.limit)
+      ? 'LIMIT ?'
+      : '';
+  if (limitSql) {
+    params.push(Math.max(1, Math.floor(options!.limit!)));
+  }
+
+  return cache.withDatabase(async (db) => {
+    const rows = await db.getAll<RawNoteOfflineRow>(
+      `SELECT note_id, title, name, path, rel_path, parent_id, note_folder_id,
+              in_note_folder, pinned, tags_json, headings_json, content,
+              content_bytes, etag, modified_at
+       FROM notes_offline_text
+       ${whereSql}
+       ORDER BY pinned DESC, modified_ms DESC, note_id ASC
+       ${limitSql}`,
+      params,
+    );
+    return rows.map((row) => ({
+      noteId: row.note_id,
+      title: row.title,
+      name: row.name,
+      path: row.path,
+      relPath: row.rel_path,
+      parentId: row.parent_id ?? null,
+      noteFolderId: row.note_folder_id ?? null,
+      inNoteFolder: row.in_note_folder === 1,
+      pinned: row.pinned === 1,
+      tags: parseJsonStringArray(row.tags_json),
+      headings: parseNoteHeadingsJson(row.headings_json),
+      content: row.content,
+      contentBytes: Number(row.content_bytes),
+      etag: row.etag,
+      modifiedAt: row.modified_at,
+    }));
+  });
+}
+
+export async function getOfflineNotesStorageBytes(
+  cache: CacheStore,
+): Promise<{ readonly totalBytes: number; readonly noteCount: number }> {
+  return cache.withDatabase(async (db) => {
+    const row = await db.getFirst<{ total_bytes: number; note_count: number }>(
+      `SELECT COALESCE(SUM(content_bytes), 0) AS total_bytes,
+              COUNT(*) AS note_count
+       FROM notes_offline_text`,
+    );
+    return {
+      totalBytes: Number(row?.total_bytes ?? 0),
+      noteCount: Number(row?.note_count ?? 0),
+    };
+  });
+}
+
+export async function evictOfflineNotesToBudget(
+  cache: CacheStore,
+  maxBytes: number,
+): Promise<{ readonly evictedIds: readonly string[]; readonly remainingBytes: number }> {
+  return cache.withTransaction((tx) => evictOfflineNotesToBudgetTx(tx, maxBytes));
+}
+
+export async function evictOfflineNotes(
+  cache: CacheStore,
+  noteIds: readonly string[],
+): Promise<number> {
+  const ids = dedupeIds(noteIds);
+  if (ids.length === 0) {
+    return 0;
+  }
+  return cache.withTransaction(async (tx) => {
+    let total = 0;
+    for (const id of ids) {
+      const res = await tx.run('DELETE FROM notes_offline_text WHERE note_id = ?', [id]);
+      total += res.changes;
+    }
+    return total;
+  });
+}
+
+export async function evictOfflineNotesByFolder(
+  cache: CacheStore,
+  folderId: string,
+): Promise<number> {
+  const trimmed = folderId.trim();
+  if (!trimmed) {
+    return 0;
+  }
+  return cache.withDatabase(async (db) => {
+    const res = await db.run(
+      'DELETE FROM notes_offline_text WHERE note_folder_id = ? OR parent_id = ?',
+      [trimmed, trimmed],
+    );
+    return res.changes;
+  });
+}
+
+/**
+ * Searches hydrated offline Notes (titles, tags, paths, and full Markdown text)
+ * using SQLite FTS5 (`unicode61 remove_diacritics 2`).
+ */
+export async function searchNotesOffline(
+  cache: CacheStore,
+  query: string,
+  options?: SearchNotesOptions,
+): Promise<NoteSearchHit[]> {
+  const ftsQuery = buildFts5MatchQuery(query);
+  const normalizedTag = normalizeTaskTag(options?.tag);
+  const hasExplicitFilter = Boolean(
+    options?.noteFolderId?.trim() ||
+      options?.parentId?.trim() ||
+      options?.pinnedOnly ||
+      normalizedTag,
+  );
+  if (!ftsQuery && !hasExplicitFilter) {
+    return [];
+  }
+
+  const limit = clampSearchLimit(options?.limit);
+  const whereClauses: string[] = [];
+  const params: SqliteBindValue[] = [];
+
+  if (ftsQuery) {
+    whereClauses.push('notes_search_fts MATCH ?');
+    params.push(ftsQuery);
+  }
+  if (options?.noteFolderId?.trim()) {
+    whereClauses.push('n.note_folder_id = ?');
+    params.push(options.noteFolderId.trim());
+  }
+  if (options?.parentId?.trim()) {
+    whereClauses.push('n.parent_id = ?');
+    params.push(options.parentId.trim());
+  }
+  if (options?.pinnedOnly) {
+    whereClauses.push('n.pinned = 1');
+  }
+  if (normalizedTag) {
+    whereClauses.push(
+      "(EXISTS (SELECT 1 FROM json_each(n.tags_json) WHERE json_each.value = ? OR json_each.value LIKE ? ESCAPE '\\'))",
+    );
+    params.push(normalizedTag, `${escapeSqlLikePattern(normalizedTag)}/%`);
+  }
+
+  params.push(limit);
+
+  return cache.withDatabase(async (db) => {
+    const sql = ftsQuery
+      ? `SELECT
+          n.note_id,
+          n.title,
+          n.name,
+          n.path,
+          n.rel_path,
+          n.parent_id,
+          n.note_folder_id,
+          n.in_note_folder,
+          n.pinned,
+          n.tags_json,
+          n.headings_json,
+          snippet(notes_search_fts, 3, '', '', '…', 24) AS snippet,
+          n.content_bytes,
+          n.etag,
+          n.modified_at,
+          bm25(notes_search_fts, 10.0, 6.0, 3.0, 1.0) AS rank
+         FROM notes_search_fts
+         JOIN notes_offline_text n ON n.fts_rowid = notes_search_fts.rowid
+         WHERE ${whereClauses.join(' AND ')}
+         ORDER BY rank ASC, n.pinned DESC, n.modified_ms DESC, n.note_id ASC
+         LIMIT ?`
+      : `SELECT
+          n.note_id,
+          n.title,
+          n.name,
+          n.path,
+          n.rel_path,
+          n.parent_id,
+          n.note_folder_id,
+          n.in_note_folder,
+          n.pinned,
+          n.tags_json,
+          n.headings_json,
+          n.content AS snippet,
+          n.content_bytes,
+          n.etag,
+          n.modified_at,
+          0 AS rank
+         FROM notes_offline_text n
+         WHERE ${whereClauses.join(' AND ')}
+         ORDER BY n.pinned DESC, n.modified_ms DESC, n.note_id ASC
+         LIMIT ?`;
+
+    const rows = await db.getAll<RawNoteSearchRow>(sql, params);
+    return rows.map((row) => ({
+      noteId: row.note_id,
+      title: row.title,
+      name: row.name,
+      path: row.path,
+      relPath: row.rel_path,
+      parentId: row.parent_id ?? null,
+      noteFolderId: row.note_folder_id ?? null,
+      inNoteFolder: row.in_note_folder === 1,
+      pinned: row.pinned === 1,
+      tags: parseJsonStringArray(row.tags_json),
+      headings: parseNoteHeadingsJson(row.headings_json),
+      snippet: buildLeadingNoteSnippet(row.snippet ?? ''),
+      contentBytes: Number(row.content_bytes),
+      etag: row.etag,
+      modifiedAt: row.modified_at,
+      rank: Number(row.rank),
+    }));
+  });
+}
+
+/**
+ * Upserts Drive items (files and folders) into `drive_search_items` (and
+ * `drive_search_fts` via SQLite triggers).
+ */
+export async function upsertDriveSearchItems(
+  cache: CacheStore,
+  items: readonly DriveSearchItemInput[],
+  options?: UpsertDriveSearchOptions,
+): Promise<void> {
+  if (items.length === 0) {
+    return;
+  }
+  const indexedAt = options?.now ?? new Date().toISOString();
+
+  await cache.withTransaction(async (tx) => {
+    for (const item of items) {
+      const itemId = item.itemId.trim();
+      if (!itemId) {
+        continue;
+      }
+      const kind = item.kind === 'folder' ? 'folder' : 'file';
+      const name = (item.name ?? '').trim();
+      const itemPath = (item.path ?? '').trim();
+      const extension =
+        item.extension !== undefined && item.extension !== null
+          ? normalizeDriveExtensionFilter(item.extension)
+          : extractDriveExtension(name, kind);
+      const tags = normalizeTaskTags(item.tags);
+      const tagsText = tags.join('\n');
+      const modifiedAt = (item.modifiedAt ?? '').trim();
+      const modifiedMs = parseDateMs(modifiedAt);
+
+      await tx.run(
+        `INSERT INTO drive_search_items (
+          item_id,
+          parent_id,
+          kind,
+          name,
+          path,
+          extension,
+          media_type,
+          size_bytes,
+          starred,
+          hidden,
+          tags_json,
+          tags_text,
+          modified_at,
+          modified_ms,
+          etag,
+          indexed_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(item_id) DO UPDATE SET
+          parent_id = excluded.parent_id,
+          kind = excluded.kind,
+          name = excluded.name,
+          path = excluded.path,
+          extension = excluded.extension,
+          media_type = excluded.media_type,
+          size_bytes = excluded.size_bytes,
+          starred = excluded.starred,
+          hidden = excluded.hidden,
+          tags_json = excluded.tags_json,
+          tags_text = excluded.tags_text,
+          modified_at = excluded.modified_at,
+          modified_ms = excluded.modified_ms,
+          etag = excluded.etag,
+          indexed_at = excluded.indexed_at`,
+        [
+          itemId,
+          item.parentId?.trim() || null,
+          kind,
+          name,
+          itemPath,
+          extension,
+          (item.mediaType ?? '').trim(),
+          Math.max(0, Math.floor(item.sizeBytes ?? 0)),
+          item.starred ? 1 : 0,
+          item.hidden ? 1 : 0,
+          JSON.stringify(tags),
+          tagsText,
+          modifiedAt,
+          modifiedMs,
+          item.etag?.trim() || null,
+          indexedAt,
+        ],
+      );
+    }
+  });
+}
+
+/**
+ * Hydration helper for Drive folder/recent/starred listings (`Item`).
+ */
+export async function upsertDriveItemsFromListing(
+  cache: CacheStore,
+  items: readonly DriveItemIndexSource[],
+  options?: UpsertDriveSearchOptions,
+): Promise<void> {
+  if (items.length === 0) {
+    return;
+  }
+  const mapped: DriveSearchItemInput[] = items.map((item) => {
+    const mergedTags = [
+      ...(item.tags ?? []),
+      ...(item.explicit_tags ?? []),
+      ...(item.content_tags ?? []),
+    ];
+    return {
+      itemId: item.id,
+      parentId: item.parent_id ?? null,
+      kind: item.kind,
+      name: item.name,
+      path: item.path,
+      mediaType: item.media_type ?? '',
+      sizeBytes: item.size_bytes ?? 0,
+      starred: Boolean(item.starred),
+      hidden: Boolean(item.hidden),
+      tags: mergedTags,
+      modifiedAt: item.modified_at ?? '',
+      etag: item.etag ?? null,
+    };
+  });
+  await upsertDriveSearchItems(cache, mapped, options);
+}
+
+/**
+ * Searches cached Drive items offline by name, path, tags, and extension using
+ * SQLite FTS5 (`unicode61 remove_diacritics 2`). Excludes hidden dotfiles unless
+ * `options.includeHidden` is true.
+ */
+export async function searchDriveOffline(
+  cache: CacheStore,
+  query: string,
+  options?: SearchDriveOptions,
+): Promise<DriveSearchHit[]> {
+  const ftsQuery = buildFts5MatchQuery(query);
+  const normalizedTag = normalizeTaskTag(options?.tag);
+  const normalizedExt = normalizeDriveExtensionFilter(options?.extension);
+  const hasExplicitFilter = Boolean(
+    options?.kind ||
+      options?.parentId?.trim() ||
+      options?.starredOnly ||
+      normalizedExt ||
+      normalizedTag,
+  );
+  if (!ftsQuery && !hasExplicitFilter) {
+    return [];
+  }
+
+  const limit = clampSearchLimit(options?.limit);
+  const whereClauses: string[] = [];
+  const params: SqliteBindValue[] = [];
+
+  if (ftsQuery) {
+    whereClauses.push('drive_search_fts MATCH ?');
+    params.push(ftsQuery);
+  }
+  if (!options?.includeHidden) {
+    whereClauses.push('d.hidden = 0');
+  }
+  if (options?.kind) {
+    whereClauses.push('d.kind = ?');
+    params.push(options.kind);
+  }
+  if (options?.parentId?.trim()) {
+    whereClauses.push('d.parent_id = ?');
+    params.push(options.parentId.trim());
+  }
+  if (options?.starredOnly) {
+    whereClauses.push('d.starred = 1');
+  }
+  if (normalizedExt) {
+    whereClauses.push('d.extension = ?');
+    params.push(normalizedExt);
+  }
+  if (normalizedTag) {
+    whereClauses.push(
+      "(EXISTS (SELECT 1 FROM json_each(d.tags_json) WHERE json_each.value = ? OR json_each.value LIKE ? ESCAPE '\\'))",
+    );
+    params.push(normalizedTag, `${escapeSqlLikePattern(normalizedTag)}/%`);
+  }
+
+  params.push(limit);
+
+  return cache.withDatabase(async (db) => {
+    const sql = ftsQuery
+      ? `SELECT
+          d.item_id,
+          d.parent_id,
+          d.kind,
+          d.name,
+          d.path,
+          d.extension,
+          d.media_type,
+          d.size_bytes,
+          d.starred,
+          d.hidden,
+          d.tags_json,
+          d.modified_at,
+          d.etag,
+          bm25(drive_search_fts, 10.0, 4.0, 6.0, 3.0) AS rank
+         FROM drive_search_fts
+         JOIN drive_search_items d ON d.fts_rowid = drive_search_fts.rowid
+         WHERE ${whereClauses.join(' AND ')}
+         ORDER BY rank ASC, d.modified_ms DESC, d.item_id ASC
+         LIMIT ?`
+      : `SELECT
+          d.item_id,
+          d.parent_id,
+          d.kind,
+          d.name,
+          d.path,
+          d.extension,
+          d.media_type,
+          d.size_bytes,
+          d.starred,
+          d.hidden,
+          d.tags_json,
+          d.modified_at,
+          d.etag,
+          0 AS rank
+         FROM drive_search_items d
+         WHERE ${whereClauses.join(' AND ')}
+         ORDER BY CASE WHEN d.kind = 'folder' THEN 0 ELSE 1 END ASC, d.modified_ms DESC, d.item_id ASC
+         LIMIT ?`;
+
+    const rows = await db.getAll<RawDriveSearchRow>(sql, params);
+    return rows.map((row) => ({
+      itemId: row.item_id,
+      parentId: row.parent_id ?? null,
+      kind: row.kind === 'folder' ? 'folder' : 'file',
+      name: row.name,
+      path: row.path,
+      extension: row.extension,
+      mediaType: row.media_type,
+      sizeBytes: Number(row.size_bytes),
+      starred: row.starred === 1,
+      hidden: row.hidden === 1,
+      tags: parseJsonStringArray(row.tags_json),
+      modifiedAt: row.modified_at,
+      etag: row.etag ?? null,
+      rank: Number(row.rank),
+    }));
+  });
+}
+
+export async function evictDriveSearchItems(
+  cache: CacheStore,
+  itemIds: readonly string[],
+): Promise<number> {
+  const ids = dedupeIds(itemIds);
+  if (ids.length === 0) {
+    return 0;
+  }
+  return cache.withTransaction(async (tx) => {
+    let total = 0;
+    for (const id of ids) {
+      const res = await tx.run('DELETE FROM drive_search_items WHERE item_id = ?', [id]);
+      total += res.changes;
+    }
+    return total;
+  });
+}
+
+/**
+ * Cached Drive rows for the given IDs (any order; unknown IDs are skipped), so offline
+ * views such as Drive's **Offline** list can name items without a connection.
+ */
+export async function getDriveSearchItemsByIds(
+  cache: CacheStore,
+  itemIds: readonly string[],
+): Promise<DriveSearchHit[]> {
+  const ids = dedupeIds(itemIds);
+  if (ids.length === 0) {
+    return [];
+  }
+  return cache.withDatabase(async (db) => {
+    const rows: RawDriveSearchRow[] = [];
+    for (let start = 0; start < ids.length; start += 200) {
+      const chunk = ids.slice(start, start + 200);
+      rows.push(
+        ...(await db.getAll<RawDriveSearchRow>(
+          `SELECT item_id, parent_id, kind, name, path, extension, media_type, size_bytes,
+                  starred, hidden, tags_json, modified_at, etag, 0 AS rank
+           FROM drive_search_items
+           WHERE item_id IN (${chunk.map(() => '?').join(', ')})`,
+          chunk,
+        )),
+      );
+    }
+    return rows.map((row) => ({
+      itemId: row.item_id,
+      parentId: row.parent_id ?? null,
+      kind: row.kind === 'folder' ? 'folder' : 'file',
+      name: row.name,
+      path: row.path,
+      extension: row.extension,
+      mediaType: row.media_type,
+      sizeBytes: Number(row.size_bytes),
+      starred: row.starred === 1,
+      hidden: row.hidden === 1,
+      tags: parseJsonStringArray(row.tags_json),
+      modifiedAt: row.modified_at,
+      etag: row.etag ?? null,
+      rank: 0,
+    }));
+  });
+}
+
+export async function evictDriveSearchItemsByParent(
+  cache: CacheStore,
+  parentId: string,
+): Promise<number> {
+  const trimmed = parentId.trim();
+  if (!trimmed) {
+    return 0;
+  }
+  return cache.withDatabase(async (db) => {
+    const res = await db.run('DELETE FROM drive_search_items WHERE parent_id = ?', [trimmed]);
+    return res.changes;
+  });
+}
+
 /**
  * Executes a scoped offline `Unified Search` across cached Email, Contacts,
- * Calendar, and Tasks.
+ * Calendar, Tasks, Notes, and Drive.
  */
 export async function searchOfflineUnified(
   cache: CacheStore,
@@ -3360,13 +4379,31 @@ export async function searchOfflineUnified(
         })
       : Promise.resolve([] as TaskSearchHit[]);
 
-  const [mail, contacts, calendar, tasks] = await Promise.all([
+  const notesPromise =
+    scope === 'all' || scope === 'notes'
+      ? searchNotesOffline(cache, trimmed, {
+          ...options?.notes,
+          ...(options?.notesLimit !== undefined ? { limit: options.notesLimit } : {}),
+        })
+      : Promise.resolve([] as NoteSearchHit[]);
+
+  const drivePromise =
+    scope === 'all' || scope === 'drive'
+      ? searchDriveOffline(cache, trimmed, {
+          ...options?.drive,
+          ...(options?.driveLimit !== undefined ? { limit: options.driveLimit } : {}),
+        })
+      : Promise.resolve([] as DriveSearchHit[]);
+
+  const [mail, contacts, calendar, tasks, notes, drive] = await Promise.all([
     mailPromise,
     contactsPromise,
     calendarPromise,
     tasksPromise,
+    notesPromise,
+    drivePromise,
   ]);
-  return { query: trimmed, mail, contacts, calendar, tasks };
+  return { query: trimmed, mail, contacts, calendar, tasks, notes, drive };
 }
 
 export async function evictMailSearchItems(
@@ -3499,23 +4536,134 @@ function isRelevantSearchIndexChange(change: SearchIndexSyncChange): boolean {
     pillar === 'mail' ||
     pillar === 'contacts' ||
     pillar === 'calendar' ||
-    pillar === 'tasks'
+    pillar === 'tasks' ||
+    pillar === 'notes' ||
+    pillar === 'drive'
   );
+}
+
+async function evictDriveAndNoteSubtreeTx(
+  tx: SqliteTransaction,
+  resourceId: string,
+): Promise<{
+  readonly driveEvicted: number;
+  readonly notesEvicted: number;
+  readonly recentItemsRemoved: number;
+}> {
+  const folderRow = await tx.getFirst<{ kind: string; path: string }>(
+    'SELECT kind, path FROM drive_search_items WHERE item_id = ?',
+    [resourceId],
+  );
+  let folderPath: string | null =
+    folderRow && folderRow.kind === 'folder' && folderRow.path
+      ? folderRow.path.replace(/\/+$/u, '')
+      : null;
+
+  // Fallback when the folder row itself was not cached in `drive_search_items`:
+  // derive its path from any direct child in `notes_offline_text` or `drive_search_items`
+  // so nested subfolder descendants are evicted cleanly too.
+  if (!folderPath) {
+    const childNote = await tx.getFirst<{ path: string }>(
+      'SELECT path FROM notes_offline_text WHERE parent_id = ? LIMIT 1',
+      [resourceId],
+    );
+    const childDrive = !childNote
+      ? await tx.getFirst<{ path: string }>(
+          'SELECT path FROM drive_search_items WHERE parent_id = ? LIMIT 1',
+          [resourceId],
+        )
+      : null;
+    const sampleChildPath = childNote?.path ?? childDrive?.path ?? '';
+    const lastSlash = sampleChildPath.lastIndexOf('/');
+    if (lastSlash > 0) {
+      folderPath = sampleChildPath.slice(0, lastSlash);
+    }
+  }
+
+  const folderPathPrefix = folderPath ? `${escapeSqlLikePattern(folderPath)}/%` : null;
+
+  let recentItemsRemoved = 0;
+  let driveEvicted = 0;
+  let notesEvicted = 0;
+
+  if (folderPathPrefix) {
+    const recDrive = await tx.run(
+      `DELETE FROM recent_opened_items
+       WHERE pillar = 'drive'
+         AND (item_id = ? OR item_id IN (
+           SELECT item_id FROM drive_search_items
+           WHERE parent_id = ? OR path LIKE ? ESCAPE '\\'
+         ))`,
+      [resourceId, resourceId, folderPathPrefix],
+    );
+    recentItemsRemoved += recDrive.changes;
+
+    const recNotes = await tx.run(
+      `DELETE FROM recent_opened_items
+       WHERE pillar = 'notes'
+         AND (item_id = ? OR item_id IN (
+           SELECT note_id FROM notes_offline_text
+           WHERE parent_id = ? OR note_folder_id = ? OR path LIKE ? ESCAPE '\\'
+         ))`,
+      [resourceId, resourceId, resourceId, folderPathPrefix],
+    );
+    recentItemsRemoved += recNotes.changes;
+
+    const delDrive = await tx.run(
+      `DELETE FROM drive_search_items
+       WHERE item_id = ? OR parent_id = ? OR path LIKE ? ESCAPE '\\'`,
+      [resourceId, resourceId, folderPathPrefix],
+    );
+    driveEvicted += delDrive.changes;
+
+    const delNotes = await tx.run(
+      `DELETE FROM notes_offline_text
+       WHERE note_id = ? OR parent_id = ? OR note_folder_id = ? OR path LIKE ? ESCAPE '\\'`,
+      [resourceId, resourceId, resourceId, folderPathPrefix],
+    );
+    notesEvicted += delNotes.changes;
+  } else {
+    const rec = await tx.run(
+      `DELETE FROM recent_opened_items
+       WHERE pillar IN ('drive', 'notes')
+         AND (item_id = ?
+           OR item_id IN (SELECT item_id FROM drive_search_items WHERE parent_id = ?)
+           OR item_id IN (SELECT note_id FROM notes_offline_text WHERE parent_id = ? OR note_folder_id = ?))`,
+      [resourceId, resourceId, resourceId, resourceId],
+    );
+    recentItemsRemoved += rec.changes;
+
+    const delDrive = await tx.run(
+      'DELETE FROM drive_search_items WHERE item_id = ? OR parent_id = ?',
+      [resourceId, resourceId],
+    );
+    driveEvicted += delDrive.changes;
+
+    const delNotes = await tx.run(
+      'DELETE FROM notes_offline_text WHERE note_id = ? OR parent_id = ? OR note_folder_id = ?',
+      [resourceId, resourceId, resourceId],
+    );
+    notesEvicted += delNotes.changes;
+  }
+
+  return { driveEvicted, notesEvicted, recentItemsRemoved };
 }
 
 /**
  * Reconciles `mail_search_items`, `contacts_search_items`, `calendar_search_items`,
- * `tasks_search_items` (plus FTS5 via triggers), and `recent_opened_items` against
- * ordered delta changes from `/api/v1/sync/changes` or live SSE `item.changed` events.
+ * `tasks_search_items`, `notes_offline_text`, `drive_search_items` (plus FTS5 via
+ * triggers), and `recent_opened_items` against ordered delta changes from
+ * `/api/v1/sync/changes` or live SSE `item.changed` events.
  *
  * - Delete tombstones remove rows immediately (including cascading folder,
- *   account, address-book, calendar, Stage/column, and parent-task deletes,
- *   and group deletions).
- * - Folder/address-book/calendar moves (`op: 'upsert'` with a different `parent_id`)
- *   and versioned Calendar/Task mutations (`op: 'upsert'` with a newer `etag`, such
- *   as Task archives, Stage moves, or remote edits) evict stale cached rows immediately
- *   so offline search never returns deleted, trashed, archived, or moved items under
- *   stale state.
+ *   account, address-book, calendar, Stage/column, parent-task, and Drive/Note
+ *   folder deletes, and group deletions).
+ * - Folder/address-book/calendar/Drive moves (`op: 'upsert'` with a different
+ *   `parent_id`), Trash moves (`drive`/`trash_item` `upsert`), and versioned
+ *   Calendar/Task/Drive mutations (`op: 'upsert'` with a newer `etag`) evict
+ *   stale cached rows immediately so offline search never returns deleted,
+ *   trashed, archived, or moved items under stale state.
+ * - `notes`/`note_pin` updates toggle `pinned` in place without evicting the note body.
  */
 export async function reconcileSearchIndexForSyncChanges(
   cache: CacheStore,
@@ -3528,6 +4676,8 @@ export async function reconcileSearchIndexForSyncChanges(
       contactsEvicted: 0,
       calendarEvicted: 0,
       tasksEvicted: 0,
+      notesEvicted: 0,
+      driveEvicted: 0,
       recentItemsRemoved: 0,
     };
   }
@@ -3537,6 +4687,8 @@ export async function reconcileSearchIndexForSyncChanges(
     let contactsEvicted = 0;
     let calendarEvicted = 0;
     let tasksEvicted = 0;
+    let notesEvicted = 0;
+    let driveEvicted = 0;
     let recentItemsRemoved = 0;
 
     for (const change of relevant) {
@@ -3716,6 +4868,77 @@ export async function reconcileSearchIndexForSyncChanges(
           ]);
           tasksEvicted += del.changes;
         }
+      } else if (pillar === 'drive') {
+        if (resourceType === 'item') {
+          if (op === 'delete') {
+            const evicted = await evictDriveAndNoteSubtreeTx(tx, resourceId);
+            driveEvicted += evicted.driveEvicted;
+            notesEvicted += evicted.notesEvicted;
+            recentItemsRemoved += evicted.recentItemsRemoved;
+          } else if (op === 'upsert') {
+            // The Go server omits `parent_id` (`omitempty`) when an item is at
+            // the Workspace root, so moving an item from a subfolder to root
+            // arrives with `parent_id === undefined` (normalized to `""`).
+            // Always compare against `COALESCE(parent_id, '')` to catch both
+            // subfolder-to-subfolder and subfolder-to-root moves cleanly.
+            const delDriveMove = await tx.run(
+              "DELETE FROM drive_search_items WHERE item_id = ? AND COALESCE(parent_id, '') <> ?",
+              [resourceId, parentId],
+            );
+            driveEvicted += delDriveMove.changes;
+            const delNoteMove = await tx.run(
+              "DELETE FROM notes_offline_text WHERE note_id = ? AND COALESCE(parent_id, '') <> ?",
+              [resourceId, parentId],
+            );
+            notesEvicted += delNoteMove.changes;
+            if (etag) {
+              const delDriveStale = await tx.run(
+                "DELETE FROM drive_search_items WHERE item_id = ? AND COALESCE(etag, '') <> ?",
+                [resourceId, etag],
+              );
+              driveEvicted += delDriveStale.changes;
+            }
+          }
+        } else if (resourceType === 'trash_item' && op === 'upsert') {
+          // Moving an item into Trash removes it from active Drive & Notes search immediately.
+          const evicted = await evictDriveAndNoteSubtreeTx(tx, resourceId);
+          driveEvicted += evicted.driveEvicted;
+          notesEvicted += evicted.notesEvicted;
+          recentItemsRemoved += evicted.recentItemsRemoved;
+        }
+      } else if (pillar === 'notes') {
+        if (resourceType === 'note_pin') {
+          // Pin/unpin toggles `pinned` in place; `op: 'delete'` means unpinned, NOT note deleted.
+          await tx.run('UPDATE notes_offline_text SET pinned = ? WHERE note_id = ?', [
+            op === 'delete' ? 0 : 1,
+            resourceId,
+          ]);
+        } else if (resourceType === 'note_folder' && op === 'delete') {
+          const rec = await tx.run(
+            `DELETE FROM recent_opened_items
+             WHERE pillar = 'notes'
+               AND item_id IN (SELECT note_id FROM notes_offline_text WHERE note_folder_id = ?)`,
+            [resourceId],
+          );
+          recentItemsRemoved += rec.changes;
+          const del = await tx.run('DELETE FROM notes_offline_text WHERE note_folder_id = ?', [
+            resourceId,
+          ]);
+          notesEvicted += del.changes;
+        } else if (
+          (resourceType === 'note_metadata' || resourceType === 'note') &&
+          op === 'delete'
+        ) {
+          const rec = await tx.run(
+            `DELETE FROM recent_opened_items WHERE pillar = 'notes' AND item_id = ?`,
+            [resourceId],
+          );
+          recentItemsRemoved += rec.changes;
+          const del = await tx.run('DELETE FROM notes_offline_text WHERE note_id = ?', [
+            resourceId,
+          ]);
+          notesEvicted += del.changes;
+        }
       }
     }
 
@@ -3724,6 +4947,8 @@ export async function reconcileSearchIndexForSyncChanges(
       contactsEvicted,
       calendarEvicted,
       tasksEvicted,
+      notesEvicted,
+      driveEvicted,
       recentItemsRemoved,
     };
   });

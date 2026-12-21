@@ -15,22 +15,17 @@ import {
 import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
-  Modal,
   Pressable,
-  ScrollView,
   StyleSheet,
   Text,
   TextInput,
   View,
 } from 'react-native';
-import { KeyboardAvoidingView } from 'react-native-keyboard-controller';
-import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { useResponsiveLayout } from '@/layout';
-import { MODAL_SUPPORTED_ORIENTATIONS, shadowTokenToStyle } from '@/surfaces';
+import { SwipeDismissSheet, SwipeDismissSheetScrollView } from '@/surfaces';
 import {
   chromeMetrics as designChromeMetrics,
-  overlayScrim,
   useTheme,
 } from '@/theme';
 
@@ -88,10 +83,9 @@ export const TasksStageDialogs = memo(function TasksStageDialogs({
   onClose,
 }: TasksStageDialogsProps) {
   const layout = useResponsiveLayout();
-  const insets = useSafeAreaInsets();
   const queryClient = useQueryClient();
   const { theme, surface } = useTheme();
-  const { colors, colorMode, radii, shadows, spacing, typography } = theme;
+  const { colors, radii, typography } = theme;
   const effectiveSurface = layout.isPhone ? 'phone' : surface;
 
   const [nameInput, setNameInput] = useState('');
@@ -273,42 +267,6 @@ export const TasksStageDialogs = memo(function TasksStageDialogs({
     [apiClient, busy, isOffline, queryClient, stages, timezone],
   );
 
-  const modalShadow =
-    effectiveSurface === 'inset' || effectiveSurface === 'hybrid'
-      ? shadowTokenToStyle(shadows.shadowOverlay)
-      : undefined;
-
-  const dialogRadius =
-    effectiveSurface === 'flat' ? radii.xs : radii.sheet;
-
-  const sheetSurfaceStyle =
-    effectiveSurface === 'inset'
-      ? {
-          backgroundColor: colors.bgElevated,
-          borderColor: colors.borderHairline,
-          borderRadius: dialogRadius,
-        }
-      : effectiveSurface === 'hybrid'
-        ? {
-            backgroundColor: colors.bgCanvas,
-            borderColor: colors.borderHairline,
-            borderRadius: dialogRadius,
-          }
-        : effectiveSurface === 'flat'
-          ? {
-              backgroundColor: colors.bgCanvas,
-              borderColor: colors.borderStrong,
-              borderRadius: dialogRadius,
-            }
-          : {
-              backgroundColor: colors.bgCanvas,
-              borderColor: colors.borderHairline,
-              borderTopLeftRadius: dialogRadius,
-              borderTopRightRadius: dialogRadius,
-              borderBottomLeftRadius: 0,
-              borderBottomRightRadius: 0,
-            };
-
   const renderOfflineIndicator = () => {
     if (!isOffline) {
       return null;
@@ -348,72 +306,45 @@ export const TasksStageDialogs = memo(function TasksStageDialogs({
               : '';
 
   return (
-    <Modal
+    <SwipeDismissSheet
       visible={mode !== null}
-      transparent
-      animationType="fade"
-      supportedOrientations={MODAL_SUPPORTED_ORIENTATIONS}
-      onRequestClose={() => {
-        if (!busy) {
-          onClose();
-        }
-      }}
+      confirmDismiss={() => !busy}
+      onDismiss={onClose}
+      swipeEnabled={!busy}
+      dismissOnBackdropPress={!busy}
+      tabletMaxWidth={420}
+      backdropAccessibilityLabel="Close Stage dialog"
+      testID="tasks-stage-dialog"
+      sheetTestID="tasks-stage-dialog-surface"
     >
-      <KeyboardAvoidingView behavior="padding" style={styles.keyboardRoot}>
-        <Pressable
-          testID="tasks-stage-dialog-backdrop"
-          onPress={() => {
-            if (!busy) {
-              onClose();
-            }
-          }}
-          style={[
-            styles.backdrop,
-            layout.isPhone ? styles.backdropPhone : styles.backdropTablet,
-            { backgroundColor: overlayScrim[colorMode] },
-          ]}
+      {/* Header */}
+      <View
+        style={[
+          styles.header,
+          { borderBottomColor: colors.borderHairline },
+        ]}
+      >
+        <Text
+          accessibilityRole="header"
+          numberOfLines={1}
+          style={[typography.bodySemibold, styles.flexOne, { color: colors.textPrimary }]}
         >
-          <Pressable
-            testID="tasks-stage-dialog"
-            onPress={(e) => e.stopPropagation()}
-            style={[
-              styles.dialog,
-              layout.isPhone ? styles.dialogPhone : styles.dialogTablet,
-              sheetSurfaceStyle,
-              modalShadow,
-              layout.isPhone
-                ? { paddingBottom: Math.max(spacing.md, insets.bottom) }
-                : { paddingBottom: spacing.md },
-            ]}
-          >
-            {/* Header */}
-            <View
-              style={[
-                styles.header,
-                { borderBottomColor: colors.borderHairline },
-              ]}
-            >
-              <Text
-                accessibilityRole="header"
-                numberOfLines={1}
-                style={[typography.bodySemibold, styles.flexOne, { color: colors.textPrimary }]}
-              >
-                {title}
-              </Text>
-              <Pressable
-                testID="tasks-stage-dialog-close"
-                disabled={busy}
-                onPress={onClose}
-                hitSlop={10}
-                accessibilityRole="button"
-                accessibilityLabel="Close Stage dialog"
-              >
-                <X size={18} color={colors.textMuted} strokeWidth={2} />
-              </Pressable>
-            </View>
+          {title}
+        </Text>
+        <Pressable
+          testID="tasks-stage-dialog-close"
+          disabled={busy}
+          onPress={onClose}
+          hitSlop={10}
+          accessibilityRole="button"
+          accessibilityLabel="Close Stage dialog"
+        >
+          <X size={18} color={colors.textMuted} strokeWidth={2} />
+        </Pressable>
+      </View>
 
-            {/* Body */}
-            <View style={styles.body}>
+      {/* Body */}
+      <View style={styles.body}>
               {renderOfflineIndicator()}
 
               {errorMessage ? (
@@ -642,7 +573,7 @@ export const TasksStageDialogs = memo(function TasksStageDialogs({
                     })()}
                   </Text>
 
-                  <ScrollView style={styles.destList} showsVerticalScrollIndicator={false}>
+                  <SwipeDismissSheetScrollView style={styles.destList} showsVerticalScrollIndicator={false}>
                     {deleteDestinations.map((dest) => {
                       const selected = dest.id === transferToStageId;
                       return (
@@ -680,7 +611,7 @@ export const TasksStageDialogs = memo(function TasksStageDialogs({
                         </Pressable>
                       );
                     })}
-                  </ScrollView>
+                  </SwipeDismissSheetScrollView>
 
                   <View style={styles.actionsRow}>
                     <Pressable
@@ -731,7 +662,7 @@ export const TasksStageDialogs = memo(function TasksStageDialogs({
 
               {mode?.kind === 'reorder' ? (
                 <View style={styles.formGap}>
-                  <ScrollView style={styles.destList} showsVerticalScrollIndicator={false}>
+                  <SwipeDismissSheetScrollView style={styles.destList} showsVerticalScrollIndicator={false}>
                     {stages.map((stage, idx) => {
                       const canUp = !isOffline && !busy && idx > 0;
                       const canDown = !isOffline && !busy && idx < stages.length - 1;
@@ -795,7 +726,7 @@ export const TasksStageDialogs = memo(function TasksStageDialogs({
                         </View>
                       );
                     })}
-                  </ScrollView>
+                  </SwipeDismissSheetScrollView>
                   <View style={styles.actionsRow}>
                     <Pressable
                       testID="tasks-stage-reorder-done"
@@ -818,39 +749,11 @@ export const TasksStageDialogs = memo(function TasksStageDialogs({
                 </View>
               ) : null}
             </View>
-          </Pressable>
-        </Pressable>
-      </KeyboardAvoidingView>
-    </Modal>
+    </SwipeDismissSheet>
   );
 });
 
 const styles = StyleSheet.create({
-  keyboardRoot: {
-    flex: 1,
-  },
-  backdrop: {
-    flex: 1,
-  },
-  backdropPhone: {
-    justifyContent: 'flex-end',
-  },
-  backdropTablet: {
-    justifyContent: 'center',
-    alignItems: 'center',
-    padding: 24,
-  },
-  dialog: {
-    borderWidth: 1,
-    overflow: 'hidden',
-  },
-  dialogPhone: {
-    width: '100%',
-  },
-  dialogTablet: {
-    width: '100%',
-    maxWidth: 420,
-  },
   header: {
     flexDirection: 'row',
     alignItems: 'center',

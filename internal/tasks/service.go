@@ -80,7 +80,9 @@ func NewService(opts Options) (*Service, error) {
 		reminderDefaults:      opts.ReminderDefaults,
 		ftsEnabled:            detectTasksSearch(bgCtx, opts.Store, logger),
 		taskTagsEnabled:       detectTableOrView(bgCtx, opts.Store, "table", "task_tag_paths"),
-		taskWaitingEnabled:    detectTableOrView(bgCtx, opts.Store, "table", "task_waiting_on"),
+		taskWaitingEnabled: detectTableOrView(bgCtx, opts.Store, "table", "task_waiting_on") &&
+			detectTableColumn(bgCtx, opts.Store, "task_waiting_on", "mail_message_id_header") &&
+			detectTableColumn(bgCtx, opts.Store, "task_waiting_on", "mail_account_id"),
 		noteTagsEnabled:       detectTableOrView(bgCtx, opts.Store, "view", "indexed_note_metadata"),
 		driveTagsEnabled:      detectTableOrView(bgCtx, opts.Store, "table", "drive_item_tag_paths") && detectTableOrView(bgCtx, opts.Store, "view", "active_note_folders"),
 		reminderPushesEnabled: reminderPushesEnabled,

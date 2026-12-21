@@ -1,0 +1,946 @@
+import type { OutpostApiClient, components } from '@outpost/api-client';
+import { useInfiniteQuery, useQuery } from '@tanstack/react-query';
+import { useMemo } from 'react';
+
+import {
+  listOfflineNoteSummaries,
+  type CacheStore,
+  type NoteOfflineSummary,
+} from '@/storage';
+
+import { deriveNotePreview } from './formatting';
+
+export type NoteFolder = components['schemas']['NoteFolder'];
+export type NoteFolderList = components['schemas']['NoteFolderList'];
+export type ListedNote = components['schemas']['ListedNote'];
+export type NoteTrashItem = components['schemas']['TrashItem'];
+export type NotesSort = 'modified' | 'name' | 'created';
+export type NotesLayout = 'compact' | 'comfortable';
+type ServerPreferences = components['schemas']['Preferences'];
+
+// -----------------------------------------------------------------------------
+// Scopes (what the list shows)
+// -----------------------------------------------------------------------------
+
+/** All notes in the Notes tree, pinned floated to the top. */
+export const ALL_NOTES_SCOPE = 'all';
+/** Only pinned notes. */
+export const PINNED_NOTES_SCOPE = 'pinned';
+/** The Workspace `Scratchpad` (one live document, no list). */
+export const SCRATCHPAD_SCOPE = 'scratchpad';
+/** Recently deleted notes and note folders (online only). */
+export const RECENTLY_DELETED_SCOPE = 'deleted';
+
+const VIRTUAL_SCOPES: ReadonlySet<string> = new Set([
+  ALL_NOTES_SCOPE,
+  PINNED_NOTES_SCOPE,
+  SCRATCHPAD_SCOPE,
+  RECENTLY_DELETED_SCOPE,
+]);
+
+/** `true` for a scope that names a Note folder rather than a built-in view. */
+export function isFolderScope(scopeId: string): boolean {
+  return !VIRTUAL_SCOPES.has(scopeId);
+}
+
+/** Copy shown whenever an online-only Notes action is tried without a connection. */
+export const NEEDS_CONNECTION_LABEL = 'Needs connection';
+
+/** Per-device memory of the last list and Note (kept in `cache.db` `cache_values`). */
+export const NOTES_LAST_SCOPE_KEY = 'notes.last_scope';
+export const NOTES_LAST_NOTE_KEY = 'notes.last_note';
+
+/**
+ * The scope to open on launch: the remembered one, or All notes when nothing is
+ * remembered or the remembered folder has left the Notes tree.
+ */
+export function resolveInitialNotesScope(
+  saved: string | null | undefined,
+  folders: readonly NoteFolder[] | null,
+): string {
+  const value = typeof saved === 'string' ? saved.trim() : '';
+  if (!value) {
+    return ALL_NOTES_SCOPE;
+  }
+  if (!isFolderScope(value)) {
+    return value;
+  }
+  if (!folders) {
+    // Folders not loaded yet: keep the remembered folder until they are.
+    return value;
+  }
+  return folders.slice(1).some((folder) => folder.id === value) ? value : ALL_NOTES_SCOPE;
+}
+
+// -----------------------------------------------------------------------------
+// List rows
+// -----------------------------------------------------------------------------
+
+export interface NoteListItem {
+  readonly id: string;
+  readonly title: string;
+  readonly name: string;
+  readonly path: string;
+  readonly relPath: string;
+  readonly parentId: string | null;
+  /** The Workspace Notes folder this note lives under. */
+  readonly noteFolderId: string | null;
+  readonly pinned: boolean;
+  readonly modifiedAt: string;
+  readonly preview: string;
+  /** Tags known on this device (from the offline text store); empty when unknown. */
+  readonly tags: readonly string[];
+  readonly sizeBytes: number;
+}
+
+function stripFrontmatter(markdown: string): string {
+  if (!markdown.startsWith('---')) {
+    return markdown;
+  }
+  const end = markdown.indexOf('\n---', 3);
+  if (end < 0) {
+    return markdown;
+  }
+  const after = markdown.indexOf('\n', end + 4);
+  return after < 0 ? '' : markdown.slice(after + 1);
+}
+
+/** One calm preview line from a Markdown prefix: no frontmatter, headings or marks. */
+export function noteListPreview(markdown: string | null | undefined): string {
+  if (!markdown) {
+    return '';
+  }
+  const preview = deriveNotePreview(stripFrontmatter(markdown));
+  return preview === 'Empty note — tap to start writing.' ? '' : preview;
+}
+
+export function noteItemFromListed(
+  note: ListedNote,
+  knownTags?: ReadonlyMap<string, readonly string[]>,
+): NoteListItem {
+  return {
+    id: note.id,
+    title: note.title,
+    name: note.name,
+    path: note.path,
+    relPath: note.rel_path ?? '',
+    parentId: note.parent_id ?? null,
+    noteFolderId: note.note_folder_id ?? null,
+    pinned: note.pinned,
+    modifiedAt: note.modified_at,
+    preview: noteListPreview(note.preview_markdown),
+    tags: knownTags?.get(note.id) ?? [],
+    sizeBytes: note.size_bytes,
+  };
+}
+
+export function noteItemFromOffline(summary: NoteOfflineSummary): NoteListItem {
+  return {
+    id: summary.noteId,
+    title: summary.title,
+    name: summary.name,
+    path: summary.path,
+    relPath: summary.relPath,
+    parentId: summary.parentId,
+    noteFolderId: summary.noteFolderId,
+    pinned: summary.pinned,
+    modifiedAt: summary.modifiedAt,
+    preview: noteListPreview(summary.contentPrefix),
+    tags: summary.tags,
+    sizeBytes: summary.contentBytes,
+  };
+}
+
+const nameCollator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
+
+/**
+ * Pinned notes first, then the synced `notes_sort`. The offline store has no
+ * creation time, so `created` falls back to most recently modified offline.
+ */
+export function sortNoteItems(items: readonly NoteListItem[], sort: NotesSort): NoteListItem[] {
+  return [...items].sort((a, b) => {
+    if (a.pinned !== b.pinned) {
+      return a.pinned ? -1 : 1;
+    }
+    if (sort === 'name') {
+      return nameCollator.compare(a.title || a.name, b.title || b.name) || a.id.localeCompare(b.id);
+    }
+    return timeMs(b.modifiedAt) - timeMs(a.modifiedAt) || a.id.localeCompare(b.id);
+  });
+}
+
+/** RFC 3339 time as epoch ms (offsets and fractions compare correctly); 0 when unparsable. */
+function timeMs(value: string | null | undefined): number {
+  const ms = value ? Date.parse(value) : NaN;
+  return Number.isFinite(ms) ? ms : 0;
+}
+
+function normalizeTagPath(tag: string): string {
+  return tag.trim().replace(/^#/, '').toLowerCase();
+}
+
+/**
+ * `#tag` OR filter matching the server: a note matches when it carries any selected
+ * tag or a nested descendant of one (`work` matches `work/q4`). Case-insensitive.
+ */
+export function noteMatchesAnyTag(
+  noteTags: readonly string[],
+  selected: readonly string[],
+): boolean {
+  if (selected.length === 0) {
+    return true;
+  }
+  const wanted = selected.map(normalizeTagPath).filter(Boolean);
+  return noteTags.some((raw) => {
+    const tag = normalizeTagPath(raw);
+    return wanted.some((want) => tag === want || tag.startsWith(`${want}/`));
+  });
+}
+
+/** Offline version of the server's list filters for one scope. */
+export function filterNoteItemsForScope(
+  items: readonly NoteListItem[],
+  scopeId: string,
+  selectedTags: readonly string[],
+): NoteListItem[] {
+  return items.filter((note) => {
+    if (scopeId === PINNED_NOTES_SCOPE && !note.pinned) {
+      return false;
+    }
+    if (isFolderScope(scopeId) && note.parentId !== scopeId) {
+      return false;
+    }
+    return noteMatchesAnyTag(note.tags, selectedTags);
+  });
+}
+
+export interface NoteCounts {
+  readonly total: number;
+  readonly pinned: number;
+  /** Notes directly inside each folder ID. */
+  readonly byFolder: Readonly<Record<string, number>>;
+}
+
+export function countNotesFromFolderList(list: NoteFolderList | null | undefined): NoteCounts {
+  const byFolder: Record<string, number> = {};
+  let total = 0;
+  for (const entry of list?.note_counts ?? []) {
+    byFolder[entry.folder_id] = entry.count;
+    total += entry.count;
+  }
+  return { total, pinned: list?.pinned_count ?? 0, byFolder };
+}
+
+export function countNoteItems(items: readonly NoteListItem[]): NoteCounts {
+  const byFolder: Record<string, number> = {};
+  let pinned = 0;
+  for (const note of items) {
+    if (note.pinned) {
+      pinned += 1;
+    }
+    if (note.parentId) {
+      byFolder[note.parentId] = (byFolder[note.parentId] ?? 0) + 1;
+    }
+  }
+  return { total: items.length, pinned, byFolder };
+}
+
+export interface NotesTagCount {
+  readonly tag: string;
+  readonly count: number;
+}
+
+/** Tag list with counts from offline notes, including parent paths like the server. */
+export function aggregateNoteTags(items: readonly NoteListItem[]): NotesTagCount[] {
+  const counts = new Map<string, number>();
+  for (const note of items) {
+    const paths = new Set<string>();
+    for (const raw of note.tags) {
+      const tag = raw.trim().replace(/^#/, '');
+      if (!tag) {
+        continue;
+      }
+      const parts = tag.split('/');
+      for (let i = 1; i <= parts.length; i += 1) {
+        paths.add(parts.slice(0, i).join('/'));
+      }
+    }
+    for (const path of paths) {
+      counts.set(path, (counts.get(path) ?? 0) + 1);
+    }
+  }
+  return [...counts.entries()]
+    .map(([tag, count]) => ({ tag, count }))
+    .sort((a, b) => b.count - a.count || a.tag.localeCompare(b.tag));
+}
+
+// -----------------------------------------------------------------------------
+// Folders
+// -----------------------------------------------------------------------------
+
+export interface NotesFolderTreeNode {
+  readonly folder: NoteFolder;
+  readonly depth: number;
+  readonly children: readonly NotesFolderTreeNode[];
+}
+
+/**
+ * Folder tree for the App Drawer: the folders inside the Workspace Notes folder
+ * (`folders[0]` is the Notes folder itself), nested by path.
+ */
+export function buildNotesFolderTree(folders: readonly NoteFolder[]): readonly NotesFolderTreeNode[] {
+  const root = folders[0];
+  if (!root) {
+    return [];
+  }
+  const inside = folders.slice(1);
+  const normalize = (p: string) => p.replace(/\/+$/, '');
+  const byPath = new Map(inside.map((folder) => [normalize(folder.path), folder]));
+  const children = new Map<string | null, NoteFolder[]>();
+  for (const folder of inside) {
+    const path = normalize(folder.path);
+    const parentPath = path.slice(0, Math.max(0, path.lastIndexOf('/')));
+    const parent = byPath.get(parentPath);
+    const key = parent ? parent.id : null;
+    const list = children.get(key) ?? [];
+    list.push(folder);
+    children.set(key, list);
+  }
+  const build = (parentId: string | null, depth: number): NotesFolderTreeNode[] =>
+    (children.get(parentId) ?? [])
+      .slice()
+      .sort((a, b) => nameCollator.compare(a.name, b.name))
+      .map((folder) => ({ folder, depth, children: build(folder.id, depth + 1) }));
+  return build(null, 0);
+}
+
+/**
+ * Offline fallback when no folder list has been saved on this device yet: the
+ * Notes folder and the folders that hold notes, rebuilt from each note's path.
+ */
+export function deriveNoteFoldersFromItems(items: readonly NoteListItem[]): NoteFolder[] {
+  const withRoot = items.find(
+    (note) => note.noteFolderId && note.relPath && note.path.endsWith(`/${note.relPath}`),
+  );
+  if (!withRoot?.noteFolderId) {
+    return [];
+  }
+  const rootPath = withRoot.path.slice(0, withRoot.path.length - withRoot.relPath.length - 1);
+  const root: NoteFolder = {
+    id: withRoot.noteFolderId,
+    name: rootPath.slice(rootPath.lastIndexOf('/') + 1) || 'Notes',
+    path: rootPath,
+  };
+  const byId = new Map<string, NoteFolder>();
+  for (const note of items) {
+    if (!note.parentId || note.parentId === root.id || byId.has(note.parentId)) {
+      continue;
+    }
+    const rel = note.relPath.slice(0, Math.max(0, note.relPath.lastIndexOf('/')));
+    if (!rel) {
+      continue;
+    }
+    byId.set(note.parentId, {
+      id: note.parentId,
+      name: rel.slice(rel.lastIndexOf('/') + 1),
+      path: `${rootPath}/${rel}`,
+    });
+  }
+  return [root, ...byId.values()];
+}
+
+/** The folder name shown on a row: the Notes folder's own name for top-level notes. */
+export function noteFolderLabel(
+  note: NoteListItem,
+  foldersById: ReadonlyMap<string, NoteFolder>,
+): string {
+  if (note.parentId) {
+    const folder = foldersById.get(note.parentId);
+    if (folder) {
+      return folder.name;
+    }
+  }
+  const rel = note.relPath || note.path;
+  const parent = rel.slice(0, Math.max(0, rel.lastIndexOf('/')));
+  return parent.slice(parent.lastIndexOf('/') + 1);
+}
+
+// -----------------------------------------------------------------------------
+// Recently deleted
+// -----------------------------------------------------------------------------
+
+/** Notes and note folders, without attachments deleted alongside them (matches web). */
+export function isNoteTrashEntry(item: NoteTrashItem): boolean {
+  return item.kind === 'folder' || /\.md$/i.test(item.original_path);
+}
+
+export function trashEntryName(item: NoteTrashItem): string {
+  const name = item.original_path.slice(item.original_path.lastIndexOf('/') + 1);
+  return item.kind === 'file' ? name.replace(/\.md$/i, '') : name;
+}
+
+/** The folder the entry was in, as Notes shows it. */
+export function trashEntryFolder(item: NoteTrashItem): string {
+  const parent = item.original_path.slice(0, Math.max(0, item.original_path.lastIndexOf('/')));
+  return parent.slice(parent.lastIndexOf('/') + 1);
+}
+
+// -----------------------------------------------------------------------------
+// Bulk Tag (inline `#tag`s)
+// -----------------------------------------------------------------------------
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * Adds and removes inline `#tag`s in a Note body. Added tags go on one trailing
+ * line; removed tags are taken out wherever they appear as a whole inline tag
+ * outside fenced code. YAML frontmatter is never touched, so a tag that lives
+ * only in frontmatter stays.
+ */
+/** Whether `#tag` already appears as a whole inline tag outside frontmatter and code fences. */
+function hasInlineTag(content: string, tag: string): boolean {
+  const fmEnd = content.startsWith('---') ? content.indexOf('\n---', 3) : -1;
+  const fmCut = fmEnd >= 0 ? (content.indexOf('\n', fmEnd + 4) + 1 || content.length) : 0;
+  const pattern = new RegExp(`(^|\\s)#${escapeRegExp(tag)}(?=$|[\\s.,;:!?)\\]])`, 'i');
+  let inFence = false;
+  for (const line of content.slice(fmCut).split('\n')) {
+    if (/^\s*(```|~~~)/.test(line)) {
+      inFence = !inFence;
+      continue;
+    }
+    if (!inFence && pattern.test(line)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function applyInlineNoteTags(
+  content: string,
+  add: readonly string[],
+  remove: readonly string[],
+  existingTags: readonly string[] = [],
+): string {
+  let body = content;
+  const removeSet = remove.map((tag) => tag.trim().replace(/^#/, '')).filter(Boolean);
+  if (removeSet.length > 0) {
+    const fmEnd = content.startsWith('---') ? content.indexOf('\n---', 3) : -1;
+    const fmCut = fmEnd >= 0 ? (content.indexOf('\n', fmEnd + 4) + 1 || content.length) : 0;
+    const head = content.slice(0, fmCut);
+    let inFence = false;
+    const lines = content
+      .slice(fmCut)
+      .split('\n')
+      .map((line) => {
+        if (/^\s*(```|~~~)/.test(line)) {
+          inFence = !inFence;
+          return line;
+        }
+        if (inFence) {
+          return line;
+        }
+        let next = line;
+        for (const tag of removeSet) {
+          const pattern = new RegExp(`(^|\\s)#${escapeRegExp(tag)}(?=$|[\\s.,;:!?)\\]])`, 'gi');
+          next = next.replace(pattern, '$1');
+        }
+        return next === line ? line : next.replace(/[ \t]{2,}/g, ' ').replace(/[ \t]+$/, '');
+      });
+    // Drop lines a removal emptied entirely (e.g. a trailing tag line).
+    const original = content.slice(fmCut).split('\n');
+    body =
+      head +
+      lines.filter((line, index) => line.trim() !== '' || original[index]?.trim() === '').join('\n');
+  }
+  const known = new Set(
+    existingTags.map((tag) => normalizeTagPath(tag)).filter((tag) => !removeSet.some((r) => normalizeTagPath(r) === tag)),
+  );
+  const toAdd = [
+    ...new Set(
+      add
+        .map((tag) => tag.trim().replace(/^#/, ''))
+        .filter((tag) => tag && !known.has(tag.toLowerCase()) && !hasInlineTag(body, tag)),
+    ),
+  ];
+  if (toAdd.length === 0) {
+    return body;
+  }
+  const line = toAdd.map((tag) => `#${tag}`).join(' ');
+  const trimmed = body.replace(/\s+$/, '');
+  return trimmed ? `${trimmed}\n\n${line}\n` : `${line}\n`;
+}
+
+// -----------------------------------------------------------------------------
+// Network
+// -----------------------------------------------------------------------------
+
+export class NotesRequestError extends Error {
+  readonly status: number;
+
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = 'NotesRequestError';
+    this.status = status;
+  }
+}
+
+/** `true` when an error looks like no connection rather than a server answer. */
+export function isLikelyNotesNetworkError(error: unknown): boolean {
+  if (!(error instanceof Error) || error instanceof NotesRequestError) {
+    return false;
+  }
+  const msg = error.message.toLowerCase();
+  return (
+    error.name === 'TypeError' ||
+    msg.includes('network') ||
+    msg.includes('fetch') ||
+    msg.includes('offline') ||
+    msg.includes('timed out') ||
+    msg.includes('connection')
+  );
+}
+
+export function notesProblemMessage(error: unknown, fallback: string): string {
+  const problem = error as { detail?: unknown; title?: unknown } | undefined;
+  if (typeof problem?.detail === 'string' && problem.detail.trim()) {
+    return problem.detail.trim();
+  }
+  if (typeof problem?.title === 'string' && problem.title.trim()) {
+    return problem.title.trim();
+  }
+  return fallback;
+}
+
+export async function fetchNoteFolders(
+  apiClient: OutpostApiClient,
+  signal?: AbortSignal,
+): Promise<NoteFolderList> {
+  const result = await apiClient.GET('/api/v1/notes/folders', { signal });
+  if (!result.response.ok || !result.data) {
+    throw new NotesRequestError(
+      result.response.status,
+      notesProblemMessage(result.error, 'Could not load Note folders.'),
+    );
+  }
+  return result.data;
+}
+
+/** Most folders the App Drawer loads; deeper trees stop here rather than stall the drawer. */
+export const NOTE_FOLDER_TREE_LIMIT = 2000;
+const FOLDER_LISTING_CONCURRENCY = 6;
+
+type FolderListingItem = { id: string; name: string; path: string; has_subfolders?: boolean };
+
+async function fetchSubfolders(
+  apiClient: OutpostApiClient,
+  parentId: string,
+  signal?: AbortSignal,
+): Promise<FolderListingItem[]> {
+  const out: FolderListingItem[] = [];
+  let cursor: string | undefined;
+  do {
+    const result = await apiClient.GET('/api/v1/drive/items', {
+      signal,
+      params: { query: { parent_id: parentId, folders_only: true, ...(cursor ? { cursor } : {}) } },
+    });
+    if (result.response.status === 404) {
+      // The folder went away between levels: skip it, keep the rest of the tree.
+      return out;
+    }
+    if (!result.response.ok || !result.data) {
+      throw new NotesRequestError(
+        result.response.status,
+        notesProblemMessage(result.error, 'Could not load Note folders.'),
+      );
+    }
+    for (const item of result.data.items ?? []) {
+      if (item.kind === 'folder') {
+        out.push({ id: item.id, name: item.name, path: item.path, has_subfolders: item.has_subfolders });
+      }
+    }
+    cursor = result.data.next_cursor ?? undefined;
+  } while (cursor);
+  return out;
+}
+
+/**
+ * The registered Note Folders (from `/api/v1/notes/folders`, with note counts)
+ * followed by every folder inside them. The Notes endpoint lists only the
+ * registered roots, so the folders inside come from the Drive folder listing,
+ * level by level, as the web Notes tree loads them.
+ */
+export async function fetchNoteFolderTree(
+  apiClient: OutpostApiClient,
+  signal?: AbortSignal,
+): Promise<NoteFolderList> {
+  const list = await fetchNoteFolders(apiClient, signal);
+  const roots = list.items ?? [];
+  const seen = new Set(roots.map((folder) => folder.id));
+  const inside: NoteFolder[] = [];
+  let frontier = roots.map((folder) => folder.id);
+  while (frontier.length > 0 && seen.size < NOTE_FOLDER_TREE_LIMIT) {
+    const next: string[] = [];
+    for (let i = 0; i < frontier.length; i += FOLDER_LISTING_CONCURRENCY) {
+      const batch = frontier.slice(i, i + FOLDER_LISTING_CONCURRENCY);
+      const levels = await Promise.all(batch.map((id) => fetchSubfolders(apiClient, id, signal)));
+      for (const child of levels.flat()) {
+        if (seen.has(child.id) || seen.size >= NOTE_FOLDER_TREE_LIMIT) {
+          continue;
+        }
+        seen.add(child.id);
+        inside.push({ id: child.id, name: child.name, path: child.path });
+        if (child.has_subfolders !== false) {
+          next.push(child.id);
+        }
+      }
+    }
+    frontier = next;
+  }
+  return { ...list, items: [...roots, ...inside] };
+}
+
+export interface NotesListRequest {
+  readonly scopeId: string;
+  readonly tags: readonly string[];
+  readonly sort: NotesSort;
+}
+
+export const NOTES_PAGE_LIMIT = 100;
+
+export async function fetchNotesPage(
+  apiClient: OutpostApiClient,
+  request: NotesListRequest,
+  cursor: string | undefined,
+  signal?: AbortSignal,
+): Promise<components['schemas']['NoteList']> {
+  const folder = isFolderScope(request.scopeId) ? request.scopeId : undefined;
+  const result = await apiClient.GET('/api/v1/notes', {
+    signal,
+    params: {
+      query: {
+        sort: request.sort,
+        preview: true,
+        limit: NOTES_PAGE_LIMIT,
+        ...(folder ? { parent_id: folder, direct: true } : {}),
+        ...(request.scopeId === PINNED_NOTES_SCOPE ? { pinned: true } : {}),
+        ...(request.tags.length > 0 ? { tag: [...request.tags] } : {}),
+        ...(cursor ? { cursor } : {}),
+      },
+    },
+  });
+  if (!result.response.ok || !result.data) {
+    throw new NotesRequestError(
+      result.response.status,
+      notesProblemMessage(result.error, 'Could not load notes.'),
+    );
+  }
+  return result.data;
+}
+
+export async function fetchNoteTags(
+  apiClient: OutpostApiClient,
+  signal?: AbortSignal,
+): Promise<NotesTagCount[]> {
+  const result = await apiClient.GET('/api/v1/notes/tags', {
+    signal,
+    params: { query: { sort: 'count', limit: 200 } },
+  });
+  if (!result.response.ok || !result.data) {
+    throw new NotesRequestError(
+      result.response.status,
+      notesProblemMessage(result.error, 'Could not load tags.'),
+    );
+  }
+  return (result.data.items ?? []).map((tag) => ({ tag: tag.path, count: tag.count }));
+}
+
+const TRASH_PAGE_CAP = 10;
+
+/** Recently deleted notes under the Notes folder, newest deletion first. */
+export async function fetchNotesTrash(
+  apiClient: OutpostApiClient,
+  notesPath: string,
+  signal?: AbortSignal,
+): Promise<{ readonly items: NoteTrashItem[]; readonly retentionDays: number }> {
+  const items: NoteTrashItem[] = [];
+  let cursor: string | undefined;
+  let retentionDays = 30;
+  for (let page = 0; page < TRASH_PAGE_CAP; page += 1) {
+    const result = await apiClient.GET('/api/v1/drive/trash', {
+      signal,
+      params: { query: { under: notesPath, limit: 200, ...(cursor ? { cursor } : {}) } },
+    });
+    if (!result.response.ok || !result.data) {
+      throw new NotesRequestError(
+        result.response.status,
+        notesProblemMessage(result.error, 'Could not load Recently deleted.'),
+      );
+    }
+    retentionDays = result.data.retention_days;
+    items.push(...(result.data.items ?? []).filter(isNoteTrashEntry));
+    if (!result.data.has_more || !result.data.next_cursor) {
+      break;
+    }
+    cursor = result.data.next_cursor;
+  }
+  items.sort((a, b) => timeMs(b.expires_at) - timeMs(a.expires_at));
+  return { items, retentionDays };
+}
+
+// -----------------------------------------------------------------------------
+// Query keys
+// -----------------------------------------------------------------------------
+
+export const NOTES_QUERY_KEYS = {
+  root: ['notes'] as const,
+  folders: ['notes', 'folders'] as const,
+  tags: ['notes', 'tags'] as const,
+  offline: ['notes', 'offline-summaries'] as const,
+  list: (request: NotesListRequest) =>
+    ['notes', 'list', request.scopeId, request.sort, [...request.tags].sort()] as const,
+  trash: (notesPath: string) => ['notes', 'deleted', notesPath] as const,
+  /** Shared with the rest of the app (`['me','preferences']`). */
+  preferences: ['me', 'preferences'] as const,
+};
+
+const FOLDERS_SNAPSHOT_KEY = 'notes.folders_snapshot';
+
+// -----------------------------------------------------------------------------
+// Library hook
+// -----------------------------------------------------------------------------
+
+export interface UseNotesLibraryOptions {
+  readonly apiClient: OutpostApiClient | null;
+  readonly cacheStore: CacheStore | null;
+  readonly isOffline: boolean;
+  readonly scopeId: string;
+  readonly tags: readonly string[];
+}
+
+export interface NotesLibrary {
+  /** `folders[0]` is the Workspace Notes folder; the rest are inside it. */
+  readonly folders: readonly NoteFolder[] | null;
+  readonly foldersById: ReadonlyMap<string, NoteFolder>;
+  readonly notesFolder: NoteFolder | null;
+  readonly unavailableReason: string | null;
+  readonly counts: NoteCounts;
+  readonly tags: readonly NotesTagCount[];
+  readonly notes: readonly NoteListItem[];
+  readonly sort: NotesSort;
+  readonly layout: NotesLayout;
+  /** Synced preferences (`null` until loaded, and while offline before any load). */
+  readonly preferences: ServerPreferences | null;
+  /** True while the first online preferences read is still in flight. */
+  readonly preferencesPending: boolean;
+  /** `'offline'` when rows come from the on-device text store. */
+  readonly source: 'live' | 'offline';
+  readonly isLoading: boolean;
+  readonly error: string | null;
+  readonly hasNextPage: boolean;
+  readonly fetchNextPage: () => void;
+  readonly refetch: () => Promise<void>;
+}
+
+/**
+ * Live Notes data with the 500 MiB offline text store behind it.
+ *
+ * Every query here runs with `networkMode: 'always'`: the app tells TanStack Query
+ * it is offline (`onlineManager`) when the Instance is unreachable, and a query in
+ * the default mode would pause instead of reading SQLite. Network reads are turned
+ * off by `enabled` when offline instead.
+ */
+export function useNotesLibrary({
+  apiClient,
+  cacheStore,
+  isOffline,
+  scopeId,
+  tags,
+}: UseNotesLibraryOptions): NotesLibrary {
+  const live = !isOffline && apiClient !== null;
+
+  const preferencesQuery = useQuery<ServerPreferences | null>({
+    queryKey: NOTES_QUERY_KEYS.preferences,
+    networkMode: 'always',
+    enabled: live,
+    staleTime: 30_000,
+    queryFn: async ({ signal }) => {
+      const res = await apiClient!.GET('/api/v1/me/preferences', { signal });
+      if (!res.response.ok) {
+        throw new NotesRequestError(res.response.status, 'Could not load preferences.');
+      }
+      return res.data ?? null;
+    },
+  });
+  const sort: NotesSort = preferencesQuery.data?.notes_sort ?? 'modified';
+  const layout: NotesLayout = preferencesQuery.data?.notes_layout ?? 'comfortable';
+
+  const foldersQuery = useQuery<NoteFolderList | null>({
+    queryKey: [...NOTES_QUERY_KEYS.folders, live ? 'live' : 'offline'],
+    networkMode: 'always',
+    enabled: live || cacheStore !== null,
+    queryFn: async ({ signal }) => {
+      const readSnapshot = async () =>
+        cacheStore ? await cacheStore.getValue<NoteFolderList>(FOLDERS_SNAPSHOT_KEY) : null;
+      if (!live) {
+        return readSnapshot();
+      }
+      try {
+        const list = await fetchNoteFolderTree(apiClient!, signal);
+        await cacheStore?.setValue(FOLDERS_SNAPSHOT_KEY, list).catch(() => undefined);
+        return list;
+      } catch (error) {
+        if (isLikelyNotesNetworkError(error)) {
+          return readSnapshot();
+        }
+        throw error;
+      }
+    },
+  });
+
+  const offlineQuery = useQuery<NoteListItem[]>({
+    queryKey: NOTES_QUERY_KEYS.offline,
+    networkMode: 'always',
+    enabled: cacheStore !== null,
+    queryFn: async () =>
+      cacheStore ? (await listOfflineNoteSummaries(cacheStore)).map(noteItemFromOffline) : [],
+  });
+
+  const request = useMemo<NotesListRequest>(() => ({ scopeId, tags, sort }), [scopeId, tags, sort]);
+  const listEnabled =
+    live && scopeId !== SCRATCHPAD_SCOPE && scopeId !== RECENTLY_DELETED_SCOPE;
+  const liveListQuery = useInfiniteQuery({
+    queryKey: NOTES_QUERY_KEYS.list(request),
+    networkMode: 'always',
+    enabled: listEnabled,
+    initialPageParam: undefined as string | undefined,
+    getNextPageParam: (page: components['schemas']['NoteList']) =>
+      page.has_more && page.next_cursor ? page.next_cursor : undefined,
+    queryFn: ({ pageParam, signal }) => fetchNotesPage(apiClient!, request, pageParam, signal),
+  });
+
+  const tagsQuery = useQuery<NotesTagCount[]>({
+    queryKey: NOTES_QUERY_KEYS.tags,
+    networkMode: 'always',
+    enabled: live,
+    queryFn: ({ signal }) => fetchNoteTags(apiClient!, signal),
+  });
+
+  const offlineItems = offlineQuery.data;
+  const liveFailedOffline =
+    liveListQuery.isError && isLikelyNotesNetworkError(liveListQuery.error);
+  const useOfflineRows = !listEnabled || liveFailedOffline;
+  const source: 'live' | 'offline' = live && !liveFailedOffline ? 'live' : 'offline';
+
+  const notes = useMemo<NoteListItem[]>(() => {
+    if (scopeId === SCRATCHPAD_SCOPE || scopeId === RECENTLY_DELETED_SCOPE) {
+      return [];
+    }
+    if (useOfflineRows) {
+      return sortNoteItems(filterNoteItemsForScope(offlineItems ?? [], scopeId, tags), sort);
+    }
+    const tagsById = new Map((offlineItems ?? []).map((item) => [item.id, item.tags] as const));
+    // A note that moved across a page boundary between fetches shows once.
+    const seen = new Set<string>();
+    const rows = (liveListQuery.data?.pages ?? [])
+      .flatMap((page) => page.items ?? [])
+      .filter((note) => !seen.has(note.id) && Boolean(seen.add(note.id)))
+      .map((note) => noteItemFromListed(note, tagsById));
+    // The server already sorts with pins first; keep them first across pages too.
+    return [...rows.filter((n) => n.pinned), ...rows.filter((n) => !n.pinned)];
+  }, [liveListQuery.data, offlineItems, scopeId, sort, tags, useOfflineRows]);
+
+  const savedFolders = foldersQuery.data?.items ?? null;
+  const foldersSnapshotLoading = foldersQuery.isLoading;
+  const folders = useMemo<readonly NoteFolder[] | null>(() => {
+    if (savedFolders) {
+      return savedFolders;
+    }
+    // Rebuild from note paths only once the saved snapshot has been read and
+    // came back empty; deriving earlier would drop empty folders for a moment.
+    if (!live && !foldersSnapshotLoading && offlineItems && offlineItems.length > 0) {
+      return deriveNoteFoldersFromItems(offlineItems);
+    }
+    return null;
+  }, [foldersSnapshotLoading, live, offlineItems, savedFolders]);
+  const foldersById = useMemo(
+    () => new Map((folders ?? []).map((folder) => [folder.id, folder] as const)),
+    [folders],
+  );
+
+  const counts = useMemo<NoteCounts>(() => {
+    if (live && foldersQuery.data && !liveFailedOffline) {
+      return countNotesFromFolderList(foldersQuery.data);
+    }
+    return countNoteItems(offlineItems ?? []);
+  }, [foldersQuery.data, live, liveFailedOffline, offlineItems]);
+
+  const tagCounts = useMemo<readonly NotesTagCount[]>(() => {
+    if (live && tagsQuery.data) {
+      return tagsQuery.data;
+    }
+    return aggregateNoteTags(offlineItems ?? []);
+  }, [live, offlineItems, tagsQuery.data]);
+
+  const listError =
+    liveListQuery.isError && !liveFailedOffline
+      ? liveListQuery.error instanceof Error
+        ? liveListQuery.error.message
+        : 'Could not load notes.'
+      : null;
+
+  const { fetchNextPage, hasNextPage, isFetchingNextPage, refetch: refetchList } = liveListQuery;
+  const refetchFolders = foldersQuery.refetch;
+  const refetchOffline = offlineQuery.refetch;
+  const refetchTags = tagsQuery.refetch;
+
+  return {
+    folders,
+    foldersById,
+    notesFolder: folders?.[0] ?? null,
+    unavailableReason: foldersQuery.data?.unavailable?.trim() || null,
+    counts,
+    tags: tagCounts,
+    notes,
+    sort,
+    layout,
+    preferences: preferencesQuery.data ?? null,
+    preferencesPending: live && preferencesQuery.isPending,
+    source,
+    isLoading: useOfflineRows
+      ? offlineQuery.isPending && cacheStore !== null
+      : liveListQuery.isPending,
+    error: listError,
+    hasNextPage: !useOfflineRows && Boolean(hasNextPage),
+    fetchNextPage: () => {
+      if (!useOfflineRows && hasNextPage && !isFetchingNextPage) {
+        void fetchNextPage();
+      }
+    },
+    refetch: async () => {
+      await Promise.all([
+        refetchOffline(),
+        live ? refetchFolders() : Promise.resolve(),
+        listEnabled ? refetchList() : Promise.resolve(),
+        live ? refetchTags() : Promise.resolve(),
+      ]);
+    },
+  };
+}
+
+export interface UseNotesTrashOptions {
+  readonly apiClient: OutpostApiClient | null;
+  readonly isOffline: boolean;
+  readonly notesPath: string | null;
+  readonly enabled: boolean;
+}
+
+export function useNotesTrash({ apiClient, isOffline, notesPath, enabled }: UseNotesTrashOptions) {
+  return useQuery({
+    queryKey: NOTES_QUERY_KEYS.trash(notesPath ?? ''),
+    networkMode: 'always',
+    enabled: enabled && !isOffline && apiClient !== null && Boolean(notesPath),
+    queryFn: ({ signal }) => fetchNotesTrash(apiClient!, notesPath!, signal),
+  });
+}

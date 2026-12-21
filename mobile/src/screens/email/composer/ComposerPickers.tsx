@@ -3,16 +3,15 @@ import {
   Check,
   Clock,
   FileText,
+  HardDrive,
   Image as ImageIcon,
   Paperclip,
   X,
 } from 'lucide-react-native';
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
-  Modal,
   Platform,
   Pressable,
-  ScrollView,
   StyleSheet,
   Text,
   TextInput,
@@ -26,6 +25,7 @@ import {
   wallClockToInstant,
   weekdayOfCivilDate,
 } from '../../../calendar-primitives';
+import { SwipeDismissSheet, SwipeDismissSheetScrollView } from '../../../surfaces';
 import { useTheme } from '../../../theme';
 import type {
   MailAccountResource,
@@ -38,62 +38,45 @@ function PickerSheetFrame({
   visible,
   title,
   onClose,
-  onDismiss,
   testID,
   children,
 }: {
   readonly visible: boolean;
   readonly title: string;
   readonly onClose: () => void;
-  readonly onDismiss?: () => void;
   readonly testID: string;
   readonly children: React.ReactNode;
 }) {
   const { theme } = useTheme();
-  const { colors, radii, typography } = theme;
-  if (!visible) return null;
+  const { colors, typography } = theme;
 
   return (
-    <Modal
+    <SwipeDismissSheet
       visible={visible}
-      transparent
-      animationType="fade"
-      onRequestClose={onClose}
-      onDismiss={onDismiss}
+      onDismiss={onClose}
+      backdropAccessibilityLabel={`Close ${title}`}
+      tabletMaxWidth={440}
+      testID={testID}
     >
-      <View testID={testID} style={styles.backdropWrap}>
+      <View style={[styles.sheetHeader, { borderBottomColor: colors.borderHairline }]}>
+        <Text style={[typography.heading, { color: colors.textPrimary }]}>{title}</Text>
         <Pressable
+          testID={`${testID}-close`}
+          onPress={onClose}
           accessibilityRole="button"
           accessibilityLabel={`Close ${title}`}
-          onPress={onClose}
-          style={[styles.backdrop, { backgroundColor: colors.overlayScrim }]}
-        />
-        <View
-          style={[
-            styles.sheet,
-            {
-              backgroundColor: colors.bgElevated,
-              borderColor: colors.borderHairline,
-              borderRadius: radii.lg,
-            },
-          ]}
+          style={styles.closeBtn}
         >
-          <View style={[styles.sheetHeader, { borderBottomColor: colors.borderHairline }]}>
-            <Text style={[typography.heading, { color: colors.textPrimary }]}>{title}</Text>
-            <Pressable
-              testID={`${testID}-close`}
-              onPress={onClose}
-              accessibilityRole="button"
-              accessibilityLabel={`Close ${title}`}
-              style={styles.closeBtn}
-            >
-              <X size={18} color={colors.textSecondary} strokeWidth={2} />
-            </Pressable>
-          </View>
-          <ScrollView style={styles.sheetScroll}>{children}</ScrollView>
-        </View>
+          <X size={18} color={colors.textSecondary} strokeWidth={2} />
+        </Pressable>
       </View>
-    </Modal>
+      <SwipeDismissSheetScrollView
+        style={styles.sheetScroll}
+        keyboardShouldPersistTaps="handled"
+      >
+        {children}
+      </SwipeDismissSheetScrollView>
+    </SwipeDismissSheet>
   );
 }
 
@@ -598,32 +581,46 @@ export function FollowUpPickerModal({
 }
 
 // ---------------------------------------------------------------------------
-// 5. Attachment Source Sheet (Camera / Photo Library / Document — no Drive in Wave 1)
+// 5. Attachment Source Sheet (Camera / Photo Library / Drive / Document)
 // ---------------------------------------------------------------------------
 
 export interface AttachmentSourceModalProps {
   readonly visible: boolean;
   readonly plainText: boolean;
+  readonly isOffline?: boolean;
   readonly onPickCameraInline: () => void;
   readonly onPickLibraryInline: () => void;
   readonly onPickLibraryAttachment: () => void;
   readonly onPickDocument: () => void;
+  readonly onPickDrive?: () => void;
   readonly onClose: () => void;
 }
 
 export function AttachmentSourceModal({
   visible,
   plainText,
+  isOffline = false,
   onPickCameraInline,
   onPickLibraryInline,
   onPickLibraryAttachment,
   onPickDocument,
+  onPickDrive,
   onClose,
 }: AttachmentSourceModalProps) {
   const { theme } = useTheme();
   const { colors, typography } = theme;
   const pendingActionRef = useRef<(() => void) | null>(null);
   const fallbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (fallbackTimerRef.current !== null) {
+        clearTimeout(fallbackTimerRef.current);
+        fallbackTimerRef.current = null;
+      }
+      pendingActionRef.current = null;
+    };
+  }, []);
 
   const flushPendingAction = () => {
     if (fallbackTimerRef.current !== null) {
@@ -635,9 +632,9 @@ export function AttachmentSourceModal({
     action?.();
   };
 
-  // On iOS, presenting PHPickerViewController or UIDocumentPickerViewController in the
-  // same tick that a React Native <Modal> begins dismissing gets silently ignored by UIKit
-  // on the first attempt. Defer until the modal finishes dismissing on native iOS.
+  // On iOS, presenting PHPickerViewController, UIDocumentPickerViewController, or
+  // another native modal in the same tick that a React Native <Modal> begins dismissing
+  // can be ignored by UIKit. Defer briefly until the closing modal tears down.
   const runAfterModalCloses = (action: () => void) => {
     onClose();
     const isNativeIos =
@@ -660,7 +657,6 @@ export function AttachmentSourceModal({
       visible={visible}
       title="Attach or insert photo"
       onClose={onClose}
-      onDismiss={flushPendingAction}
       testID="composer-attach-picker"
     >
       {!plainText ? (
@@ -733,6 +729,37 @@ export function AttachmentSourceModal({
         </View>
       </Pressable>
 
+      {onPickDrive ? (
+        <Pressable
+          testID="composer-attach-drive"
+          disabled={isOffline}
+          onPress={() => runAfterModalCloses(onPickDrive)}
+          accessibilityRole="button"
+          accessibilityState={{ disabled: isOffline }}
+          accessibilityLabel="Attach from Drive"
+          style={({ pressed }) => [
+            styles.optionRow,
+            {
+              borderBottomColor: colors.borderHairline,
+              backgroundColor: pressed && !isOffline ? colors.bgHover : 'transparent',
+              opacity: isOffline ? 0.45 : 1,
+            },
+          ]}
+        >
+          <HardDrive size={18} color={colors.accentText} strokeWidth={1.9} />
+          <View style={styles.optionTextCol}>
+            <Text style={[typography.bodyMedium, { color: colors.textPrimary }]}>
+              Attach from Drive
+            </Text>
+            <Text style={[typography.caption, { color: colors.textMuted }]}>
+              {isOffline
+                ? 'Offline — connect to attach from Drive'
+                : 'Copy files from your Outpost Drive'}
+            </Text>
+          </View>
+        </Pressable>
+      ) : null}
+
       <Pressable
         testID="composer-attach-document"
         onPress={() => runAfterModalCloses(onPickDocument)}
@@ -757,27 +784,6 @@ export function AttachmentSourceModal({
 }
 
 const styles = StyleSheet.create({
-  backdropWrap: {
-    flex: 1,
-    alignItems: 'center',
-    justifyContent: 'center',
-    padding: 20,
-  },
-  backdrop: {
-    position: 'absolute',
-    top: 0,
-    right: 0,
-    bottom: 0,
-    left: 0,
-  },
-  sheet: {
-    width: '100%',
-    maxWidth: 440,
-    maxHeight: '78%',
-    borderWidth: 1,
-    overflow: 'hidden',
-    zIndex: 2,
-  },
   sheetHeader: {
     flexDirection: 'row',
     alignItems: 'center',

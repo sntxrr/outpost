@@ -11,7 +11,6 @@ import {
   Check,
   ChevronRight,
   Clock,
-  Edit3,
   Hash,
   Plus,
   Repeat,
@@ -20,6 +19,7 @@ import {
   X,
 } from 'lucide-react-native';
 import React, {
+  memo,
   useCallback,
   useEffect,
   useMemo,
@@ -30,20 +30,24 @@ import {
   ActivityIndicator,
   Modal,
   Pressable,
-  ScrollView,
   StyleSheet,
   Text,
   TextInput,
   View,
 } from 'react-native';
-import { KeyboardAvoidingView } from 'react-native-keyboard-controller';
+import { Gesture, GestureDetector } from 'react-native-gesture-handler';
+import { KeyboardAwareScrollView } from 'react-native-keyboard-controller';
+import Animated, {
+  useAnimatedStyle,
+  useSharedValue,
+  type SharedValue,
+} from 'react-native-reanimated';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import {
   CalendarDatePickerModal,
   CalendarTimePickerModal,
   RecurrenceEditor,
-  formatWallTime,
   getDeviceTimeZone,
   type CalendarDateTimePreferences,
   type RecurrenceRule,
@@ -51,7 +55,7 @@ import {
 } from '@/calendar-primitives';
 import { useOptionalCoreRuntime, useOptionalMobileRuntime } from '@/core';
 import { useResponsiveLayout } from '@/layout';
-import { useOptionalShell } from '@/navigation';
+import { openInAppLink, useOptionalShell } from '@/navigation';
 import {
   MarkdownEditorSheet,
   NativeMarkdownView,
@@ -77,6 +81,8 @@ import type {
 import {
   HairlineDivider,
   MODAL_SUPPORTED_ORIENTATIONS,
+  SwipeDismissSheet,
+  TaskCheckMotion,
   shadowTokenToStyle,
 } from '@/surfaces';
 import {
@@ -87,7 +93,6 @@ import {
 } from '@/tags';
 import {
   chromeMetrics as designChromeMetrics,
-  overlayScrim,
   surfaceMetrics as allSurfaceMetrics,
   useTheme,
 } from '@/theme';
@@ -98,6 +103,7 @@ import {
   TaskFollowSection,
 } from './TaskFollowSection';
 import { TaskLinkPicker } from './TaskLinkPicker';
+import { TASK_LONG_PRESS_LIFT_MS } from './TaskListRow';
 import {
   TaskWaitingOnPicker,
   type TaskWaitingContactCandidate,
@@ -130,10 +136,12 @@ import {
   formatCustomReminderLabel,
   formatIsoTimestampDay,
   formatRecurrenceHistory,
+  formatTaskClockTime,
   formatTaskDueLabel,
   formatTaskShortDate,
   getSubtaskProgress,
   isTaskEffectivelyDone,
+  optimisticallyMoveTaskInList,
   reminderToSelectValue,
   selectValueToReminderInput,
   todayDateKeyInTimeZone,
@@ -162,6 +170,318 @@ const DEFAULT_REMINDER_DEFAULTS: TaskReminderDefaults = {
 };
 
 const TITLE_AUTOSAVE_DEBOUNCE_MS = 450;
+const SUBTASK_DEFAULT_ROW_HEIGHT = 48;
+const SUBTASK_ROW_GAP = 6;
+const SUBTASK_TAP_SLOP_PX = 10;
+
+function writeSharedValue<T>(shared: SharedValue<T>, next: T): void {
+  'worklet';
+  shared.value = next;
+}
+
+interface SubtaskDropTarget {
+  readonly beforeId?: string;
+  readonly afterId?: string;
+  readonly indicatorTaskId: string;
+  readonly indicatorEdge: 'before' | 'after';
+}
+
+function resolveSubtaskDropTarget(
+  draggedId: string,
+  translationY: number,
+  subtasks: readonly TaskResource[],
+  heights: ReadonlyMap<string, number>,
+): SubtaskDropTarget | null {
+  const fromIdx = subtasks.findIndex((s) => s.id === draggedId);
+  if (fromIdx < 0 || subtasks.length < 2) {
+    return null;
+  }
+  const offsets: { top: number; height: number; mid: number }[] = [];
+  let cursor = 0;
+  for (let i = 0; i < subtasks.length; i += 1) {
+    const h = heights.get(subtasks[i]!.id) ?? SUBTASK_DEFAULT_ROW_HEIGHT;
+    offsets.push({ top: cursor, height: h, mid: cursor + h / 2 });
+    cursor += h + SUBTASK_ROW_GAP;
+  }
+  const draggedMid = offsets[fromIdx]!.mid + translationY;
+
+  if (translationY < 0) {
+    for (let i = 0; i < fromIdx; i += 1) {
+      if (draggedMid <= offsets[i]!.mid) {
+        const target = subtasks[i]!;
+        return {
+          beforeId: target.id,
+          indicatorTaskId: target.id,
+          indicatorEdge: 'before',
+        };
+      }
+    }
+    return null;
+  }
+
+  if (translationY > 0) {
+    for (let i = subtasks.length - 1; i > fromIdx; i -= 1) {
+      if (draggedMid >= offsets[i]!.mid) {
+        const target = subtasks[i]!;
+        return {
+          afterId: target.id,
+          indicatorTaskId: target.id,
+          indicatorEdge: 'after',
+        };
+      }
+    }
+    return null;
+  }
+
+  return null;
+}
+
+interface SubtaskDraggableRowProps {
+  readonly sub: TaskResource;
+  readonly subDone: boolean;
+  readonly total: number;
+  readonly readOnlyFields: boolean;
+  readonly effectiveSurface: string;
+  readonly controlRadius: number;
+  readonly isLifted: boolean;
+  readonly dropIndicator: 'before' | 'after' | null;
+  readonly anyLifted: boolean;
+  readonly onLayoutHeight: (id: string, height: number) => void;
+  readonly onToggleComplete: (sub: TaskResource) => void;
+  readonly onNavigate: (id: string) => void;
+  readonly onDragStart: (id: string) => void;
+  readonly onDragUpdate: (id: string, translationY: number) => void;
+  readonly onDragEnd: (id: string, translationY: number) => void;
+  readonly onDragCancel: (id: string) => void;
+}
+
+const SubtaskDraggableRow = memo(function SubtaskDraggableRow({
+  sub,
+  subDone,
+  total,
+  readOnlyFields,
+  effectiveSurface,
+  controlRadius,
+  isLifted,
+  dropIndicator,
+  anyLifted,
+  onLayoutHeight,
+  onToggleComplete,
+  onNavigate,
+  onDragStart,
+  onDragUpdate,
+  onDragEnd,
+  onDragCancel,
+}: SubtaskDraggableRowProps) {
+  const { theme } = useTheme();
+  const { colors, radii, shadows, typography } = theme;
+  const touchStartRef = useRef<{ x: number; y: number } | null>(null);
+  const suppressOpenRef = useRef(false);
+  const dragTranslateY = useSharedValue(0);
+
+  useEffect(() => {
+    if (isLifted) {
+      suppressOpenRef.current = true;
+    } else {
+      writeSharedValue(dragTranslateY, 0);
+    }
+  }, [dragTranslateY, isLifted]);
+
+  const animatedDragStyle = useAnimatedStyle(() => ({
+    transform: [
+      { translateY: dragTranslateY.value },
+      { scale: isLifted ? 1.015 : 1 },
+    ],
+  }));
+
+  const panGesture = useMemo(
+    () =>
+      Gesture.Pan()
+        .withTestId(`task-detail-subtask-drag-${sub.id}`)
+        .enabled(!readOnlyFields && total > 1)
+        .activateAfterLongPress(TASK_LONG_PRESS_LIFT_MS)
+        .runOnJS(true)
+        .onStart(() => {
+          writeSharedValue(dragTranslateY, 0);
+          onDragStart(sub.id);
+        })
+        .onUpdate((e) => {
+          writeSharedValue(dragTranslateY, e.translationY);
+          onDragUpdate(sub.id, e.translationY);
+        })
+        .onEnd((e) => {
+          writeSharedValue(dragTranslateY, 0);
+          onDragEnd(sub.id, e.translationY);
+        })
+        .onFinalize((_e, success) => {
+          writeSharedValue(dragTranslateY, 0);
+          if (!success) {
+            onDragCancel(sub.id);
+          }
+        }),
+    [
+      dragTranslateY,
+      onDragCancel,
+      onDragEnd,
+      onDragStart,
+      onDragUpdate,
+      readOnlyFields,
+      sub.id,
+      total,
+    ],
+  );
+
+  return (
+    <View
+      style={styles.subtaskRowWrap}
+      onLayout={(e) => {
+        const h = e.nativeEvent.layout.height;
+        if (h > 0) {
+          onLayoutHeight(sub.id, h);
+        }
+      }}
+    >
+      {dropIndicator === 'before' ? (
+        <View
+          pointerEvents="none"
+          testID={`task-detail-subtask-drop-before-${sub.id}`}
+          style={[
+            styles.subtaskDropLine,
+            styles.subtaskDropLineBefore,
+            { backgroundColor: colors.accent },
+          ]}
+        />
+      ) : null}
+
+      <GestureDetector gesture={panGesture}>
+        <Animated.View
+          testID={`task-detail-subtask-row-${sub.id}`}
+          style={[
+            styles.subtaskRow,
+            {
+              borderRadius: controlRadius,
+              borderColor: isLifted ? colors.accent : colors.borderHairline,
+              backgroundColor: isLifted ? colors.bgElevated : colors.bgSubtle,
+              zIndex: isLifted ? 20 : 1,
+            },
+            isLifted ? shadowTokenToStyle(shadows.shadowOverlay) : undefined,
+            animatedDragStyle,
+          ]}
+        >
+          <TaskCheckMotion
+            checked={subDone}
+            haptics={false}
+            testID={`task-detail-subtask-check-motion-${sub.id}`}
+          >
+            <Pressable
+              testID={`task-detail-subtask-check-${sub.id}`}
+              disabled={readOnlyFields}
+              onPress={() => onToggleComplete(sub)}
+              accessibilityRole="checkbox"
+              accessibilityLabel={`Complete subtask ${sub.title}`}
+              accessibilityState={{ checked: subDone }}
+              style={[
+                styles.subtaskCheck,
+                {
+                  borderRadius:
+                    effectiveSurface === 'flat' ? radii.xs : radii.sm,
+                  borderColor: subDone
+                    ? colors.accent
+                    : colors.borderStrong,
+                  backgroundColor: subDone
+                    ? colors.accent
+                    : 'transparent',
+                },
+              ]}
+            >
+              {subDone ? (
+                <Check
+                  size={11}
+                  color={colors.accentFg}
+                  strokeWidth={2.5}
+                />
+              ) : null}
+            </Pressable>
+          </TaskCheckMotion>
+
+          <Pressable
+            testID={`task-detail-subtask-open-${sub.id}`}
+            onPressIn={(e) => {
+              suppressOpenRef.current = false;
+              touchStartRef.current = {
+                x: e.nativeEvent.pageX ?? 0,
+                y: e.nativeEvent.pageY ?? 0,
+              };
+            }}
+            onTouchMove={(e) => {
+              const start = touchStartRef.current;
+              if (!start) return;
+              const dx = Math.abs((e.nativeEvent.pageX ?? start.x) - start.x);
+              const dy = Math.abs((e.nativeEvent.pageY ?? start.y) - start.y);
+              if (dx > SUBTASK_TAP_SLOP_PX || dy > SUBTASK_TAP_SLOP_PX) {
+                suppressOpenRef.current = true;
+              }
+            }}
+            onPress={() => {
+              if (suppressOpenRef.current || anyLifted) {
+                suppressOpenRef.current = false;
+                return;
+              }
+              onNavigate(sub.id);
+            }}
+            accessibilityRole="button"
+            accessibilityLabel={`Open subtask ${sub.title}`}
+            style={styles.subtaskOpenPress}
+          >
+            <Text
+              numberOfLines={1}
+              style={[
+                typography.secondary,
+                {
+                  color: subDone
+                    ? colors.textMuted
+                    : colors.textPrimary,
+                  textDecorationLine: subDone
+                    ? 'line-through'
+                    : 'none',
+                  flex: 1,
+                },
+              ]}
+            >
+              {sub.title}
+            </Text>
+            <Text
+              style={[
+                typography.monoSmall,
+                styles.tabular,
+                { color: colors.textMuted },
+              ]}
+            >
+              {sub.ref}
+            </Text>
+            <ChevronRight
+              size={14}
+              color={colors.textMuted}
+              strokeWidth={2}
+            />
+          </Pressable>
+        </Animated.View>
+      </GestureDetector>
+
+      {dropIndicator === 'after' ? (
+        <View
+          pointerEvents="none"
+          testID={`task-detail-subtask-drop-after-${sub.id}`}
+          style={[
+            styles.subtaskDropLine,
+            styles.subtaskDropLineAfter,
+            { backgroundColor: colors.accent },
+          ]}
+        />
+      ) : null}
+    </View>
+  );
+});
 
 export interface TaskDetailPaneProps {
   /** Task to inspect & autosave. May be omitted when loading via `taskIdOrRef` or `initialDraft`. */
@@ -406,7 +726,7 @@ export function TaskDetailPane({
   const coreRuntime = useOptionalCoreRuntime();
   const mobileRuntime = useOptionalMobileRuntime();
   const { theme, surface } = useTheme();
-  const { colors, colorMode, radii, shadows, spacing, typography } = theme;
+  const { colors, radii, shadows, spacing, typography } = theme;
 
   const apiClient =
     explicitApiClient !== undefined
@@ -612,6 +932,11 @@ export function TaskDetailPane({
   const [pendingDetach, setPendingDetach] = useState<PendingDetachAction | null>(null);
   const [newSubtaskTitle, setNewSubtaskTitle] = useState('');
   const [creatingSubtask, setCreatingSubtask] = useState(false);
+  const [liftedSubtaskId, setLiftedSubtaskId] = useState<string | null>(null);
+  const [subtaskDropTarget, setSubtaskDropTarget] =
+    useState<SubtaskDropTarget | null>(null);
+  const subtaskHeightsRef = useRef<Map<string, number>>(new Map());
+  const subtaskDropTargetRef = useRef<SubtaskDropTarget | null>(null);
   const [returnLeadDaysText, setReturnLeadDaysText] = useState<string>(
     activeTask?.recurrence?.show_days_before_due !== undefined
       ? String(activeTask.recurrence.show_days_before_due)
@@ -1340,7 +1665,47 @@ export function TaskDetailPane({
   const handleToggleComplete = useCallback(
     async (target: TaskResource) => {
       if (target.id === '__draft__') return;
-      void Haptics.selectionAsync().catch(() => undefined);
+      const currentlyDoneInitial = isTaskEffectivelyDone(target, today);
+      if (currentlyDoneInitial) {
+        void Haptics.selectionAsync().catch(() => undefined);
+      } else {
+        void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(
+          () => undefined,
+        );
+      }
+      const nowIso = (explicitNow ? explicitNow() : new Date()).toISOString();
+      const shouldOptimisticallyToggle =
+        isOffline || currentlyDoneInitial || (!target.has_recurrence && !target.follow);
+      const optimisticToggled: TaskResource = currentlyDoneInitial
+        ? { ...target, completed_at: undefined }
+        : { ...target, completed_at: nowIso };
+      const applyLocal = (nextTask: TaskResource) => {
+        if (nextTask.id === activeTask?.id) {
+          setLocalTaskOverride((prev) => ({
+            ...nextTask,
+            subtasks:
+              nextTask.subtasks ??
+              (prev?.id === nextTask.id ? prev.subtasks : activeTask?.subtasks),
+          }));
+        } else {
+          setLocalTaskOverride((prev) => {
+            const base = prev ?? activeTask;
+            if (!base?.subtasks) return prev;
+            return {
+              ...base,
+              subtasks: base.subtasks.map((s) =>
+                s.id === nextTask.id ? nextTask : s,
+              ),
+            };
+          });
+        }
+      };
+
+      // Optimistic immediate toggle so checkbox & TaskCheckMotion animate instantly
+      if (shouldOptimisticallyToggle) {
+        applyLocal(optimisticToggled);
+      }
+
       await enqueueSerialized(target, async (latest) => {
         const currentlyDone = isTaskEffectivelyDone(latest, today);
         if (currentlyDone) {
@@ -1358,16 +1723,7 @@ export function TaskDetailPane({
               applyUpdatedTask(res.data);
             } else {
               latestTaskByIdRef.current.set(latest.id, res.data);
-              setLocalTaskOverride((prev) => {
-                const base = prev ?? activeTask;
-                if (!base?.subtasks) return prev;
-                return {
-                  ...base,
-                  subtasks: base.subtasks.map((s) =>
-                    s.id === latest.id ? res.data! : s,
-                  ),
-                };
-              });
+              applyLocal(res.data);
             }
           } else if (res.status === 'queued') {
             const nextSub: TaskResource = { ...latest, completed_at: undefined };
@@ -1375,22 +1731,13 @@ export function TaskDetailPane({
               applyUpdatedTask(nextSub);
             } else {
               latestTaskByIdRef.current.set(latest.id, nextSub);
-              setLocalTaskOverride((prev) => {
-                const base = prev ?? activeTask;
-                if (!base?.subtasks) return prev;
-                return {
-                  ...base,
-                  subtasks: base.subtasks.map((s) =>
-                    s.id === latest.id ? nextSub : s,
-                  ),
-                };
-              });
+              applyLocal(nextSub);
             }
           } else if (res.status === 'error') {
+            applyLocal(latest);
             reportNotice(res.message, true);
           }
         } else {
-          const nowIso = (explicitNow ? explicitNow() : new Date()).toISOString();
           const res = await executeTaskComplete({
             apiClient,
             queueEngine,
@@ -1407,16 +1754,7 @@ export function TaskDetailPane({
               applyUpdatedTask(clean);
             } else {
               latestTaskByIdRef.current.set(latest.id, clean);
-              setLocalTaskOverride((prev) => {
-                const base = prev ?? activeTask;
-                if (!base?.subtasks) return prev;
-                return {
-                  ...base,
-                  subtasks: base.subtasks.map((s) =>
-                    s.id === latest.id ? clean : s,
-                  ),
-                };
-              });
+              applyLocal(clean);
             }
           } else if (res.status === 'queued') {
             const nextSub: TaskResource = { ...latest, completed_at: nowIso };
@@ -1424,18 +1762,10 @@ export function TaskDetailPane({
               applyUpdatedTask(nextSub);
             } else {
               latestTaskByIdRef.current.set(latest.id, nextSub);
-              setLocalTaskOverride((prev) => {
-                const base = prev ?? activeTask;
-                if (!base?.subtasks) return prev;
-                return {
-                  ...base,
-                  subtasks: base.subtasks.map((s) =>
-                    s.id === latest.id ? nextSub : s,
-                  ),
-                };
-              });
+              applyLocal(nextSub);
             }
           } else if (res.status === 'error') {
+            applyLocal(latest);
             reportNotice(res.message, true);
           }
         }
@@ -1809,6 +2139,152 @@ export function TaskDetailPane({
       activeTask,
       apiClient,
       applyUpdatedTask,
+      enqueueSerialized,
+      isOffline,
+      queryClient,
+      queueEngine,
+      reportNotice,
+      stagingStore,
+      timezone,
+    ],
+  );
+
+  const handlePressEmailBlocker = useCallback(
+    (blocker: TaskWaitingOnResource) => {
+      if (onOpenLink) {
+        const link: TaskLinkResource = {
+          kind: 'email',
+          target_id: blocker.target_id,
+          title: blocker.label || blocker.target_id,
+          status: blocker.status,
+          ...(blocker.account_id ? { account_id: blocker.account_id } : {}),
+          ...(blocker.thread_id ? { thread_id: blocker.thread_id } : {}),
+        };
+        void onOpenLink(link);
+        return;
+      }
+      openInAppLink(`outpost-item://email/${encodeURIComponent(blocker.target_id)}`, {
+        label: blocker.label || blocker.target_id,
+      });
+    },
+    [onOpenLink],
+  );
+
+  const handleSubtaskLayoutHeight = useCallback((id: string, height: number) => {
+    subtaskHeightsRef.current.set(id, height);
+  }, []);
+
+  const handleSubtaskDragStart = useCallback((subId: string) => {
+    void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => undefined);
+    setLiftedSubtaskId(subId);
+    subtaskDropTargetRef.current = null;
+    setSubtaskDropTarget(null);
+  }, []);
+
+  const handleSubtaskDragUpdate = useCallback(
+    (subId: string, translationY: number) => {
+      const list = (activeTask?.subtasks ?? []).filter(
+        (s) => !s.deleted_at && (activeTask?.archived_at ? true : !s.archived_at),
+      );
+      const target = resolveSubtaskDropTarget(
+        subId,
+        translationY,
+        list,
+        subtaskHeightsRef.current,
+      );
+      const prev = subtaskDropTargetRef.current;
+      if (
+        prev?.indicatorTaskId === target?.indicatorTaskId &&
+        prev?.indicatorEdge === target?.indicatorEdge &&
+        prev?.beforeId === target?.beforeId &&
+        prev?.afterId === target?.afterId
+      ) {
+        return;
+      }
+      subtaskDropTargetRef.current = target;
+      setSubtaskDropTarget(target);
+    },
+    [activeTask],
+  );
+
+  const handleSubtaskDragCancel = useCallback(() => {
+    setLiftedSubtaskId(null);
+    subtaskDropTargetRef.current = null;
+    setSubtaskDropTarget(null);
+  }, []);
+
+  const handleSubtaskDragEnd = useCallback(
+    (subId: string, translationY: number) => {
+      const list = (activeTask?.subtasks ?? []).filter(
+        (s) => !s.deleted_at && (activeTask?.archived_at ? true : !s.archived_at),
+      );
+      const drop =
+        subtaskDropTargetRef.current ??
+        resolveSubtaskDropTarget(
+          subId,
+          translationY,
+          list,
+          subtaskHeightsRef.current,
+        );
+      setLiftedSubtaskId(null);
+      subtaskDropTargetRef.current = null;
+      setSubtaskDropTarget(null);
+
+      if (!drop || !activeTask || activeTask.id === '__draft__') {
+        return;
+      }
+      const draggedSub = list.find((s) => s.id === subId);
+      if (!draggedSub) {
+        return;
+      }
+
+      const previousSubtasks = activeTask.subtasks ?? [];
+      const reorderedSubtasks = optimisticallyMoveTaskInList(previousSubtasks, {
+        taskId: subId,
+        beforeId: drop.beforeId,
+        afterId: drop.afterId,
+      });
+      setLocalTaskOverride((prev) => {
+        const base = prev ?? activeTask;
+        return { ...base, subtasks: reorderedSubtasks };
+      });
+      void Haptics.selectionAsync().catch(() => undefined);
+
+      void enqueueSerialized(draggedSub, async (latest) => {
+        const res = await executeTaskMove({
+          apiClient,
+          queueEngine,
+          stagingStore,
+          isOffline,
+          task: latest,
+          beforeId: drop.beforeId,
+          afterId: drop.afterId,
+          timezone,
+          queryClient,
+        });
+        if (res.status === 'sent' && res.data) {
+          const { cascaded_subtask_ids: _ignored, ...clean } = res.data;
+          latestTaskByIdRef.current.set(clean.id, clean);
+          setLocalTaskOverride((prev) => {
+            const base = prev ?? activeTask;
+            if (!base.subtasks) return prev;
+            return {
+              ...base,
+              subtasks: base.subtasks.map((s) => (s.id === clean.id ? clean : s)),
+            };
+          });
+        } else if (res.status === 'error') {
+          setLocalTaskOverride((prev) => {
+            const base = prev ?? activeTask;
+            return { ...base, subtasks: previousSubtasks };
+          });
+          reportNotice(res.message, true);
+        }
+      });
+    },
+    [
+      activeTask,
+      apiClient,
       enqueueSerialized,
       isOffline,
       queryClient,
@@ -2420,11 +2896,6 @@ export function TaskDetailPane({
     ],
   );
 
-  const modalShadow =
-    effectiveSurface === 'inset' || effectiveSurface === 'hybrid'
-      ? shadowTokenToStyle(shadows.shadowOverlay)
-      : undefined;
-
   // Per-Surface-style card wrapper for clear visual distinction across inset / hybrid / flat / phone
   const renderSection = (content: React.ReactNode, key: string, sectionTestID?: string) => {
     if (effectiveSurface === 'inset') {
@@ -2509,7 +2980,7 @@ export function TaskDetailPane({
   const hasDueDate = Boolean(activeTask.due_date);
   const hasDueTime = Boolean(activeTask.due_date && activeTask.due_time);
   const defaultDateHHMM = reminderDefaults.dateTime || '09:00';
-  const defaultDateTimeLabel = formatWallTime(defaultDateHHMM, dateTimePrefs);
+  const defaultDateTimeLabel = formatTaskClockTime(defaultDateHHMM, dateTimePrefs);
   const dateReminderOptions: readonly {
     readonly value: DateReminderPreset;
     readonly label: string;
@@ -2614,10 +3085,7 @@ export function TaskDetailPane({
       : 0;
 
   return (
-    <KeyboardAvoidingView
-      behavior="padding"
-      style={styles.keyboardRoot}
-    >
+    <View style={styles.keyboardRoot}>
       <View
         testID={testID}
         style={[
@@ -2769,9 +3237,12 @@ export function TaskDetailPane({
           </Pressable>
         ) : null}
 
-        <ScrollView
+        <KeyboardAwareScrollView
           testID="task-detail-scroll"
           style={styles.scroll}
+          bottomOffset={48}
+          extraKeyboardSpace={24}
+          scrollEnabled={liftedSubtaskId === null}
           contentContainerStyle={{
             paddingHorizontal: activeMetrics.contentPaddingHorizontal,
             paddingTop: effectiveSurface === 'inset' ? spacing.md : spacing.xs,
@@ -2860,26 +3331,32 @@ export function TaskDetailPane({
           {/* 1. Checkbox + Editable Title */}
           {renderSection(
             <View style={styles.titleRow}>
-              <Pressable
-                testID="task-detail-complete-button"
-                disabled={readOnlyFields || isDraftMode}
-                onPress={() => void handleToggleComplete(activeTask)}
-                accessibilityRole="checkbox"
-                accessibilityLabel={isDone ? 'Mark incomplete' : 'Mark complete'}
-                accessibilityState={{ checked: isDone, disabled: readOnlyFields }}
-                style={[
-                  styles.checkCircle,
-                  {
-                    borderRadius: effectiveSurface === 'flat' ? radii.xs : radii.pill,
-                    borderColor: isDone ? colors.accent : colors.borderStrong,
-                    backgroundColor: isDone ? colors.accent : 'transparent',
-                  },
-                ]}
+              <TaskCheckMotion
+                checked={isDone}
+                haptics={false}
+                testID="task-detail-check-motion"
               >
-                {isDone ? (
-                  <Check size={14} color={colors.accentFg} strokeWidth={2.5} />
-                ) : null}
-              </Pressable>
+                <Pressable
+                  testID="task-detail-complete-button"
+                  disabled={readOnlyFields || isDraftMode}
+                  onPress={() => void handleToggleComplete(activeTask)}
+                  accessibilityRole="checkbox"
+                  accessibilityLabel={isDone ? 'Mark incomplete' : 'Mark complete'}
+                  accessibilityState={{ checked: isDone, disabled: readOnlyFields }}
+                  style={[
+                    styles.checkCircle,
+                    {
+                      borderRadius: effectiveSurface === 'flat' ? radii.xs : radii.pill,
+                      borderColor: isDone ? colors.accent : colors.borderStrong,
+                      backgroundColor: isDone ? colors.accent : 'transparent',
+                    },
+                  ]}
+                >
+                  {isDone ? (
+                    <Check size={14} color={colors.accentFg} strokeWidth={2.5} />
+                  ) : null}
+                </Pressable>
+              </TaskCheckMotion>
               <TextInput
                 testID="task-detail-title-input"
                 value={titleDraft}
@@ -2907,40 +3384,19 @@ export function TaskDetailPane({
 
           {effectiveSurface !== 'inset' ? <HairlineDivider /> : null}
 
-          {/* 2. Native Markdown Description -> Full-screen MarkdownEditorSheet */}
+          {/* 2. Description -> Full-screen MarkdownEditorSheet */}
           {renderSection(
             <View style={styles.sectionBlock}>
               <View style={styles.sectionHeaderRow}>
                 <Text style={[typography.micro, { color: colors.textMuted }]}>
                   DESCRIPTION
                 </Text>
-                {!readOnlyFields && !isDraftMode ? (
-                  <Pressable
-                    testID="task-detail-description-edit"
-                    onPress={openMarkdownEditor}
-                    accessibilityRole="button"
-                    accessibilityLabel="Edit Markdown description"
-                    style={({ pressed }) => [
-                      styles.smallActionBtn,
-                      {
-                        borderRadius: chipRadius,
-                        borderColor: colors.borderHairline,
-                        backgroundColor: pressed ? colors.bgHover : colors.bgSubtle,
-                      },
-                    ]}
-                  >
-                    <Edit3 size={12} color={colors.accentText} strokeWidth={2} />
-                    <Text style={[typography.caption, { color: colors.accentText }]}>
-                      Edit
-                    </Text>
-                  </Pressable>
-                ) : null}
               </View>
 
               <NativeMarkdownView
                 testID="task-detail-description-view"
                 markdown={descriptionDraft}
-                placeholder="Tap to add Markdown description…"
+                placeholder="Tap to add description"
                 editableCheckboxes={!readOnlyFields && !isDraftMode}
                 onChangeMarkdown={(nextMd) => {
                   void saveDescription(nextMd);
@@ -3087,65 +3543,81 @@ export function TaskDetailPane({
                   DUE DATE & TIME
                 </Text>
                 <View style={styles.inlineActionRow}>
-                  <Pressable
-                    testID="task-detail-due-date-button"
-                    disabled={readOnlyFields}
-                    onPress={() => setDueDatePickerOpen(true)}
-                    accessibilityRole="button"
-                    accessibilityLabel="Pick due date"
-                    style={({ pressed }) => [
-                      styles.pickerTrigger,
+                  <View
+                    testID="task-detail-due-date-pill-group"
+                    style={[
+                      styles.dueDatePillGroup,
                       {
                         borderRadius: controlRadius,
                         borderColor: colors.borderHairline,
-                        backgroundColor: pressed ? colors.bgHover : colors.bgSubtle,
+                        backgroundColor: colors.bgSubtle,
                       },
                     ]}
                   >
-                    <Calendar size={14} color={colors.accentText} strokeWidth={2} />
-                    <Text
-                      testID="task-detail-due-date-value"
-                      style={[
-                        typography.bodyMedium,
+                    <Pressable
+                      testID="task-detail-due-date-button"
+                      disabled={readOnlyFields}
+                      onPress={() => setDueDatePickerOpen(true)}
+                      accessibilityRole="button"
+                      accessibilityLabel="Pick due date"
+                      style={({ pressed }) => [
+                        styles.dueDatePillTrigger,
                         {
-                          color: activeTask.due_date
-                            ? colors.textPrimary
-                            : colors.textMuted,
+                          backgroundColor: pressed ? colors.bgHover : 'transparent',
                         },
                       ]}
                     >
-                      {dueLabel ?? 'No due date'}
-                    </Text>
-                  </Pressable>
-
-                  {activeTask.due_date &&
-                  (!activeTask.has_recurrence || Boolean(activeTask.follow)) &&
-                  !readOnlyFields ? (
-                    <Pressable
-                      testID="task-detail-due-date-clear"
-                      onPress={() => {
-                        const apply = () =>
-                          void runScalarPatch({
-                            ...(activeTask.follow
-                              ? { follow: { kind: 'none' } }
-                              : {}),
-                            due_date: '',
-                            due_time: '',
-                          });
-                        if (activeTask.follow) {
-                          setPendingDetach({ follow: activeTask.follow, apply });
-                        } else {
-                          apply();
-                        }
-                      }}
-                      hitSlop={8}
-                      accessibilityRole="button"
-                      accessibilityLabel="Clear due date"
-                      style={styles.clearSmallBtn}
-                    >
-                      <X size={15} color={colors.textMuted} strokeWidth={2} />
+                      <Calendar size={14} color={colors.accentText} strokeWidth={2} />
+                      <Text
+                        testID="task-detail-due-date-value"
+                        style={[
+                          typography.bodyMedium,
+                          {
+                            color: activeTask.due_date
+                              ? colors.textPrimary
+                              : colors.textMuted,
+                          },
+                        ]}
+                      >
+                        {dueLabel ?? 'No due date'}
+                      </Text>
                     </Pressable>
-                  ) : null}
+
+                    {activeTask.due_date &&
+                    (!activeTask.has_recurrence || Boolean(activeTask.follow)) &&
+                    !readOnlyFields ? (
+                      <Pressable
+                        testID="task-detail-due-date-clear"
+                        onPress={() => {
+                          const apply = () =>
+                            void runScalarPatch({
+                              ...(activeTask.follow
+                                ? { follow: { kind: 'none' } }
+                                : {}),
+                              due_date: '',
+                              due_time: '',
+                            });
+                          if (activeTask.follow) {
+                            setPendingDetach({ follow: activeTask.follow, apply });
+                          } else {
+                            apply();
+                          }
+                        }}
+                        hitSlop={6}
+                        accessibilityRole="button"
+                        accessibilityLabel="Clear due date"
+                        style={({ pressed }) => [
+                          styles.dueDateClearBtn,
+                          {
+                            borderLeftColor: colors.borderHairline,
+                            backgroundColor: pressed ? colors.bgHover : 'transparent',
+                          },
+                        ]}
+                      >
+                        <X size={14} color={colors.textMuted} strokeWidth={2.2} />
+                      </Pressable>
+                    ) : null}
+                  </View>
 
                   <Pressable
                     testID="task-detail-due-time-button"
@@ -3176,7 +3648,7 @@ export function TaskDetailPane({
                       ]}
                     >
                       {activeTask.due_time
-                        ? formatWallTime(activeTask.due_time, dateTimePrefs)
+                        ? formatTaskClockTime(activeTask.due_time, dateTimePrefs)
                         : 'Add time'}
                     </Text>
                   </Pressable>
@@ -3642,10 +4114,13 @@ export function TaskDetailPane({
 
           {effectiveSurface !== 'inset' ? <HairlineDivider /> : null}
 
-          {/* 6. Subtasks (1 level deep, inline tick, same-sheet breadcrumb nav, + Add subtask) */}
+          {/* 6. Subtasks (1 level deep, inline tick, long-press drag reorder, swipe-vs-tap guard, + Add subtask) */}
           {!activeTask.parent_id ? (
             renderSection(
-              <View testID="task-detail-subtasks-section" style={styles.sectionBlock}>
+              <View
+                testID="task-detail-subtasks-section"
+                style={styles.sectionBlock}
+              >
                 <View style={styles.sectionHeaderRow}>
                   <Text style={[typography.micro, { color: colors.textMuted }]}>
                     SUBTASKS
@@ -3668,89 +4143,31 @@ export function TaskDetailPane({
                   <View style={styles.subtasksList}>
                     {activeSubtasks.map((sub) => {
                       const subDone = isTaskEffectivelyDone(sub, today);
+                      const isLifted = liftedSubtaskId === sub.id;
+                      const dropIndicator =
+                        subtaskDropTarget?.indicatorTaskId === sub.id
+                          ? subtaskDropTarget.indicatorEdge
+                          : null;
                       return (
-                        <View
+                        <SubtaskDraggableRow
                           key={sub.id}
-                          testID={`task-detail-subtask-row-${sub.id}`}
-                          style={[
-                            styles.subtaskRow,
-                            {
-                              borderRadius: controlRadius,
-                              borderColor: colors.borderHairline,
-                              backgroundColor: colors.bgSubtle,
-                            },
-                          ]}
-                        >
-                          <Pressable
-                            testID={`task-detail-subtask-check-${sub.id}`}
-                            disabled={readOnlyFields}
-                            onPress={() => void handleToggleComplete(sub)}
-                            accessibilityRole="checkbox"
-                            accessibilityLabel={`Complete subtask ${sub.title}`}
-                            accessibilityState={{ checked: subDone }}
-                            style={[
-                              styles.subtaskCheck,
-                              {
-                                borderRadius:
-                                  effectiveSurface === 'flat' ? radii.xs : radii.sm,
-                                borderColor: subDone
-                                  ? colors.accent
-                                  : colors.borderStrong,
-                                backgroundColor: subDone
-                                  ? colors.accent
-                                  : 'transparent',
-                              },
-                            ]}
-                          >
-                            {subDone ? (
-                              <Check
-                                size={11}
-                                color={colors.accentFg}
-                                strokeWidth={2.5}
-                              />
-                            ) : null}
-                          </Pressable>
-
-                          <Pressable
-                            testID={`task-detail-subtask-open-${sub.id}`}
-                            onPress={() => handleNavigateToTask(sub.id)}
-                            accessibilityRole="button"
-                            accessibilityLabel={`Open subtask ${sub.title}`}
-                            style={styles.subtaskOpenPress}
-                          >
-                            <Text
-                              numberOfLines={1}
-                              style={[
-                                typography.secondary,
-                                {
-                                  color: subDone
-                                    ? colors.textMuted
-                                    : colors.textPrimary,
-                                  textDecorationLine: subDone
-                                    ? 'line-through'
-                                    : 'none',
-                                  flex: 1,
-                                },
-                              ]}
-                            >
-                              {sub.title}
-                            </Text>
-                            <Text
-                              style={[
-                                typography.monoSmall,
-                                styles.tabular,
-                                { color: colors.textMuted },
-                              ]}
-                            >
-                              {sub.ref}
-                            </Text>
-                            <ChevronRight
-                              size={14}
-                              color={colors.textMuted}
-                              strokeWidth={2}
-                            />
-                          </Pressable>
-                        </View>
+                          sub={sub}
+                          subDone={subDone}
+                          total={activeSubtasks.length}
+                          readOnlyFields={readOnlyFields}
+                          effectiveSurface={effectiveSurface}
+                          controlRadius={controlRadius}
+                          isLifted={isLifted}
+                          dropIndicator={dropIndicator}
+                          anyLifted={liftedSubtaskId !== null}
+                          onLayoutHeight={handleSubtaskLayoutHeight}
+                          onToggleComplete={(s) => void handleToggleComplete(s)}
+                          onNavigate={handleNavigateToTask}
+                          onDragStart={handleSubtaskDragStart}
+                          onDragUpdate={handleSubtaskDragUpdate}
+                          onDragEnd={handleSubtaskDragEnd}
+                          onDragCancel={handleSubtaskDragCancel}
+                        />
                       );
                     })}
                   </View>
@@ -3857,6 +4274,7 @@ export function TaskDetailPane({
               onRemoveWaitingOn={handleRemoveWaitingOn}
               onDismissDeletedBlocker={handleDismissDeletedBlocker}
               onPressTaskBlocker={handleNavigateToTask}
+              onPressEmailBlocker={handlePressEmailBlocker}
             />,
             'waiting-on',
             'task-detail-section-waiting',
@@ -3905,7 +4323,7 @@ export function TaskDetailPane({
               </Text>
             </View>
           ) : null}
-        </ScrollView>
+        </KeyboardAwareScrollView>
 
         {/* Full-screen MarkdownEditorSheet Modal (#1116) */}
         <Modal
@@ -3923,8 +4341,9 @@ export function TaskDetailPane({
               initialMarkdown={descriptionDraft}
               revision={markdownEditorRevision}
               title={titleDraft || activeTask.title || 'Description'}
-              placeholder="Add description in Markdown…"
+              placeholder="Add description…"
               surface="task"
+              autoFocus={true}
               autocompleteSuggestions={autocompleteSuggestions}
               onChangeMarkdown={(doc) => {
                 liveEditorMarkdownRef.current = doc;
@@ -3937,9 +4356,9 @@ export function TaskDetailPane({
                 )
               }
               onOpenNote={(id) =>
-                void closeMarkdownEditorAndSave(undefined, () =>
-                  onOpenNoteLink?.(id),
-                )
+                void closeMarkdownEditorAndSave(undefined, () => {
+                  openInAppLink(`outpost-item://note/${encodeURIComponent(id)}`);
+                })
               }
               onFilterTag={onPressTag}
             />
@@ -4058,188 +4477,148 @@ export function TaskDetailPane({
           onClose={() => setStartDatePickerOpen(false)}
         />
 
-        {/* Reminder picker modal */}
-        <Modal
+        {/* Reminder picker sheet */}
+        <SwipeDismissSheet
           visible={reminderModalOpen}
-          transparent
-          animationType="fade"
-          supportedOrientations={MODAL_SUPPORTED_ORIENTATIONS}
-          onRequestClose={() => setReminderModalOpen(false)}
+          onDismiss={() => setReminderModalOpen(false)}
+          backdropAccessibilityLabel="Close Reminder picker"
+          tabletMaxWidth={380}
+          testID="task-detail-reminder"
+          sheetTestID="task-detail-reminder-modal"
         >
-          <Pressable
-            testID="task-detail-reminder-backdrop"
-            onPress={() => setReminderModalOpen(false)}
-            style={[
-              styles.modalBackdrop,
-              { backgroundColor: overlayScrim[colorMode] },
-            ]}
+          <View
+            style={[styles.pickerModalHeader, { borderBottomColor: colors.borderHairline }]}
           >
-            <Pressable
-              testID="task-detail-reminder-modal"
-              onPress={(e) => e.stopPropagation()}
+            <Bell size={15} color={colors.accentText} strokeWidth={2} />
+            <Text
+              accessibilityRole="header"
               style={[
-                styles.pickerModalCard,
-                {
-                  backgroundColor: colors.bgElevated,
-                  borderColor: colors.borderStrong,
-                  borderRadius: effectiveSurface === 'flat' ? radii.xs : radii.sheet,
-                },
-                modalShadow,
+                typography.bodySemibold,
+                { color: colors.textPrimary, flex: 1 },
               ]}
             >
-              <View
-                style={[styles.pickerModalHeader, { borderBottomColor: colors.borderHairline }]}
-              >
-                <Bell size={15} color={colors.accentText} strokeWidth={2} />
-                <Text
-                  style={[
-                    typography.bodySemibold,
-                    { color: colors.textPrimary, flex: 1 },
-                  ]}
-                >
-                  Reminder
-                </Text>
-                <Pressable onPress={() => setReminderModalOpen(false)} hitSlop={8}>
-                  <X size={18} color={colors.textMuted} strokeWidth={2} />
-                </Pressable>
-              </View>
-              {activeReminderOptions.map((opt) => {
-                const selected = currentReminderValue === opt.value;
-                return (
-                  <Pressable
-                    key={opt.value}
-                    testID={`task-detail-reminder-option-${opt.value}`}
-                    onPress={() => {
-                      setReminderModalOpen(false);
-                      void runScalarPatch({
-                        reminder: selectValueToReminderInput(
-                          opt.value,
-                          activeTask.reminder,
-                        ),
-                      });
-                    }}
-                    style={({ pressed }) => [
-                      styles.pickerModalRow,
-                      {
-                        backgroundColor: selected
-                          ? colors.selectionBg
-                          : pressed
-                            ? colors.bgHover
-                            : 'transparent',
-                      },
-                    ]}
-                  >
-                    <Text
-                      style={[
-                        typography.body,
-                        { color: selected ? colors.accentText : colors.textPrimary },
-                      ]}
-                    >
-                      {opt.label}
-                    </Text>
-                    {selected ? (
-                      <Check size={15} color={colors.accentText} strokeWidth={2.2} />
-                    ) : null}
-                  </Pressable>
-                );
-              })}
-            </Pressable>
-          </Pressable>
-        </Modal>
-
-        {/* Snooze presets modal */}
-        <Modal
-          visible={snoozeModalOpen && !customSnoozeOpen}
-          transparent
-          animationType="fade"
-          supportedOrientations={MODAL_SUPPORTED_ORIENTATIONS}
-          onRequestClose={() => setSnoozeModalOpen(false)}
-        >
-          <Pressable
-            testID="task-detail-snooze-backdrop"
-            onPress={() => setSnoozeModalOpen(false)}
-            style={[
-              styles.modalBackdrop,
-              { backgroundColor: overlayScrim[colorMode] },
-            ]}
-          >
-            <Pressable
-              testID="task-detail-snooze-modal"
-              onPress={(e) => e.stopPropagation()}
-              style={[
-                styles.pickerModalCard,
-                {
-                  backgroundColor: colors.bgElevated,
-                  borderColor: colors.borderStrong,
-                  borderRadius: effectiveSurface === 'flat' ? radii.xs : radii.sheet,
-                },
-                modalShadow,
-              ]}
-            >
-              <View
-                style={[styles.pickerModalHeader, { borderBottomColor: colors.borderHairline }]}
-              >
-                <Clock size={15} color={colors.statusWarn} strokeWidth={2} />
-                <Text
-                  style={[
-                    typography.bodySemibold,
-                    { color: colors.textPrimary, flex: 1 },
-                  ]}
-                >
-                  Snooze
-                </Text>
-                <Pressable onPress={() => setSnoozeModalOpen(false)} hitSlop={8}>
-                  <X size={18} color={colors.textMuted} strokeWidth={2} />
-                </Pressable>
-              </View>
-              {snoozePresets.map((preset) => (
-                <Pressable
-                  key={preset.id}
-                  testID={`task-detail-snooze-preset-${preset.id}`}
-                  disabled={preset.disabled || !preset.dueDate}
-                  onPress={() => {
-                    if (preset.dueDate) {
-                      void handleApplySnooze(preset.dueDate, preset.dueTime);
-                    }
-                  }}
-                  style={({ pressed }) => [
-                    styles.pickerModalRow,
-                    {
-                      backgroundColor: pressed ? colors.bgHover : 'transparent',
-                      opacity: preset.disabled ? 0.45 : 1,
-                    },
-                  ]}
-                >
-                  <Text style={[typography.body, { color: colors.textPrimary }]}>
-                    {preset.label}
-                  </Text>
-                  <Text style={[typography.caption, { color: colors.textMuted }]}>
-                    {preset.hint}
-                  </Text>
-                </Pressable>
-              ))}
+              Reminder
+            </Text>
+          </View>
+          {activeReminderOptions.map((opt) => {
+            const selected = currentReminderValue === opt.value;
+            return (
               <Pressable
-                testID="task-detail-snooze-custom"
-                onPress={() => setCustomSnoozeOpen(true)}
+                key={opt.value}
+                testID={`task-detail-reminder-option-${opt.value}`}
+                onPress={() => {
+                  setReminderModalOpen(false);
+                  void runScalarPatch({
+                    reminder: selectValueToReminderInput(
+                      opt.value,
+                      activeTask.reminder,
+                    ),
+                  });
+                }}
+                accessibilityRole="button"
+                accessibilityLabel={opt.label}
+                accessibilityState={{ selected }}
                 style={({ pressed }) => [
                   styles.pickerModalRow,
                   {
-                    borderTopWidth: 1,
-                    borderTopColor: colors.borderHairline,
-                    backgroundColor: pressed ? colors.bgHover : 'transparent',
+                    backgroundColor: selected
+                      ? colors.selectionBg
+                      : pressed
+                        ? colors.bgHover
+                        : 'transparent',
                   },
                 ]}
               >
-                <Text style={[typography.bodyMedium, { color: colors.accentText }]}>
-                  Custom…
+                <Text
+                  style={[
+                    typography.body,
+                    { color: selected ? colors.accentText : colors.textPrimary },
+                  ]}
+                >
+                  {opt.label}
                 </Text>
-                <Text style={[typography.caption, { color: colors.textMuted }]}>
-                  Pick a date
-                </Text>
+                {selected ? (
+                  <Check size={15} color={colors.accentText} strokeWidth={2.2} />
+                ) : null}
               </Pressable>
+            );
+          })}
+        </SwipeDismissSheet>
+
+        {/* Snooze presets sheet */}
+        <SwipeDismissSheet
+          visible={snoozeModalOpen && !customSnoozeOpen}
+          onDismiss={() => setSnoozeModalOpen(false)}
+          backdropAccessibilityLabel="Close Snooze picker"
+          tabletMaxWidth={380}
+          testID="task-detail-snooze"
+          sheetTestID="task-detail-snooze-modal"
+        >
+          <View
+            style={[styles.pickerModalHeader, { borderBottomColor: colors.borderHairline }]}
+          >
+            <Clock size={15} color={colors.statusWarn} strokeWidth={2} />
+            <Text
+              accessibilityRole="header"
+              style={[
+                typography.bodySemibold,
+                { color: colors.textPrimary, flex: 1 },
+              ]}
+            >
+              Snooze
+            </Text>
+          </View>
+          {snoozePresets.map((preset) => (
+            <Pressable
+              key={preset.id}
+              testID={`task-detail-snooze-preset-${preset.id}`}
+              disabled={preset.disabled || !preset.dueDate}
+              onPress={() => {
+                if (preset.dueDate) {
+                  void handleApplySnooze(preset.dueDate, preset.dueTime);
+                }
+              }}
+              accessibilityRole="button"
+              accessibilityLabel={`${preset.label}, ${preset.hint}`}
+              accessibilityState={{ disabled: Boolean(preset.disabled) }}
+              style={({ pressed }) => [
+                styles.pickerModalRow,
+                {
+                  backgroundColor: pressed ? colors.bgHover : 'transparent',
+                  opacity: preset.disabled ? 0.45 : 1,
+                },
+              ]}
+            >
+              <Text style={[typography.body, { color: colors.textPrimary }]}>
+                {preset.label}
+              </Text>
+              <Text style={[typography.caption, { color: colors.textMuted }]}>
+                {preset.hint}
+              </Text>
             </Pressable>
+          ))}
+          <Pressable
+            testID="task-detail-snooze-custom"
+            onPress={() => setCustomSnoozeOpen(true)}
+            accessibilityRole="button"
+            accessibilityLabel="Custom snooze date"
+            style={({ pressed }) => [
+              styles.pickerModalRow,
+              {
+                borderTopWidth: 1,
+                borderTopColor: colors.borderHairline,
+                backgroundColor: pressed ? colors.bgHover : 'transparent',
+              },
+            ]}
+          >
+            <Text style={[typography.bodyMedium, { color: colors.accentText }]}>
+              Custom…
+            </Text>
+            <Text style={[typography.caption, { color: colors.textMuted }]}>
+              Pick a date
+            </Text>
           </Pressable>
-        </Modal>
+        </SwipeDismissSheet>
 
         <CalendarDatePickerModal
           visible={customSnoozeOpen}
@@ -4275,7 +4654,7 @@ export function TaskDetailPane({
           }}
         />
       </View>
-    </KeyboardAvoidingView>
+    </View>
   );
 }
 
@@ -4421,6 +4800,28 @@ const styles = StyleSheet.create({
     paddingHorizontal: 10,
     borderWidth: 1,
   },
+  dueDatePillGroup: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    borderWidth: 1,
+    overflow: 'hidden',
+  },
+  dueDatePillTrigger: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    minHeight: 34,
+    paddingLeft: 10,
+    paddingRight: 8,
+  },
+  dueDateClearBtn: {
+    minWidth: 28,
+    minHeight: 34,
+    paddingHorizontal: 6,
+    borderLeftWidth: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
   clearSmallBtn: {
     minWidth: 30,
     minHeight: 30,
@@ -4458,6 +4859,23 @@ const styles = StyleSheet.create({
   },
   subtasksList: {
     gap: 6,
+  },
+  subtaskRowWrap: {
+    position: 'relative',
+  },
+  subtaskDropLine: {
+    position: 'absolute',
+    left: 0,
+    right: 0,
+    height: 3,
+    borderRadius: 2,
+    zIndex: 30,
+  },
+  subtaskDropLineBefore: {
+    top: -4,
+  },
+  subtaskDropLineAfter: {
+    bottom: -4,
   },
   subtaskRow: {
     flexDirection: 'row',
@@ -4497,18 +4915,6 @@ const styles = StyleSheet.create({
   footer: {
     paddingTop: 12,
     alignItems: 'flex-start',
-  },
-  modalBackdrop: {
-    flex: 1,
-    justifyContent: 'center',
-    alignItems: 'center',
-    padding: 24,
-  },
-  pickerModalCard: {
-    width: '100%',
-    maxWidth: 360,
-    borderWidth: 1,
-    overflow: 'hidden',
   },
   pickerModalHeader: {
     flexDirection: 'row',

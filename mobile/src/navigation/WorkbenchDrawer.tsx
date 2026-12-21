@@ -20,6 +20,8 @@ import {
   ChevronRight,
   Clock,
   Hash,
+  Pin,
+  PinOff,
   Plus,
   Repeat,
   RotateCcw,
@@ -29,6 +31,8 @@ import {
   X,
 } from 'lucide-react-native';
 import React, {
+  Suspense,
+  lazy,
   memo,
   useCallback,
   useContext,
@@ -62,6 +66,7 @@ import {
 import { useOptionalCoreRuntime, useOptionalMobileRuntime } from '@/core';
 import type { PendingChangesEngine } from '@/queue';
 import { jumpCalendarToDate } from '@/screens/calendar/calendar-nav-bus';
+import type { ScratchpadViewProps } from '@/screens/notes/ScratchpadView';
 import {
   executeTaskComplete,
   executeTaskCreate,
@@ -94,10 +99,11 @@ import {
   type TaskResource,
   type TaskTagCountResource,
 } from '@/screens/tasks/types';
-import type { CacheStore, DurableWave2StagingStore } from '@/storage';
+import type { CacheStore, DurableNotesStagingStore, DurableWave2StagingStore } from '@/storage';
 import { MODAL_SUPPORTED_ORIENTATIONS } from '@/surfaces/modal-orientations';
 import { shadowTokenToStyle } from '@/surfaces/shadows';
 import { SwipeableRow, type SwipeableRowAction } from '@/surfaces/SwipeableRow';
+import { TaskCheckMotion } from '@/surfaces/TaskCheckMotion';
 import type { SwipeSide } from '@/surfaces/swipeable-row-math';
 import { TagPicker } from '@/tags/TagPicker';
 import { TagPillList } from '@/tags/TagPillList';
@@ -112,10 +118,12 @@ import type { ShellRouteId } from './apps';
 import { openInAppLink } from './link-router';
 import {
   MAX_WORKBENCH_TASK_TAGS,
+  WORKBENCH_DRAWER_WIDTH,
   WORKBENCH_STAY_OPEN_MIN_WIDTH,
   activeWorkbenchStages,
   buildMiniCalendarMonthGrid,
   buildWorkbenchQuickAddExtensions,
+  effectiveWorkbenchTab,
   getIsoWeekNumber,
   hasActiveWorkbenchTaskFilter,
   parseWorkbenchInlineQuickAdd,
@@ -136,6 +144,7 @@ import {
   type WorkbenchTaskFilterPatch,
   type WorkbenchTaskFilterState,
   type WorkbenchTaskScope,
+  type WorkbenchTab,
 } from './workbench-helpers';
 
 export {
@@ -164,6 +173,7 @@ export {
   type WorkbenchTaskFilterPatch,
   type WorkbenchTaskFilterState,
   type WorkbenchTaskScope,
+  type WorkbenchTab,
 };
 
 /* -------------------------------------------------------------------------- */
@@ -174,6 +184,27 @@ export const WORKBENCH_LONG_PRESS_LIFT_MS = 320;
 export const WORKBENCH_DRAG_ACTIVATION_DISTANCE = 10;
 
 const BANNER_AUTO_DISMISS_MS = 6000;
+
+/**
+ * The Scratchpad editor (CodeMirror, Notes editor core) loads when Workbench first opens,
+ * never at app start: the tab shell stays free of editor code for a fast cold launch.
+ */
+const LazyScratchpadView = lazy(async (): Promise<{ default: React.ComponentType<ScratchpadViewProps> }> => {
+  try {
+    const mod = await import('../screens/notes/ScratchpadView');
+    return { default: mod.ScratchpadView };
+  } catch {
+    // Jest runs without dynamic `import()` support; the app bundle never takes this path.
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const mod = require('../screens/notes/ScratchpadView') as typeof import('../screens/notes/ScratchpadView');
+    return { default: mod.ScratchpadView };
+  }
+});
+
+const WORKBENCH_TABS: readonly { readonly id: WorkbenchTab; readonly label: string }[] = [
+  { id: 'tasks', label: 'Tasks' },
+  { id: 'scratchpad', label: 'Scratchpad' },
+];
 
 const SCOPE_OPTIONS: readonly { readonly value: WorkbenchTaskScope; readonly label: string }[] = [
   { value: 'columns', label: 'All' },
@@ -203,6 +234,21 @@ export interface WorkbenchDrawerProps {
   readonly now?: () => Date;
   /** Optional IANA timezone override. */
   readonly timezone?: string;
+  /** Active tab (`Tasks` | `Scratchpad`). Uncontrolled when omitted. */
+  readonly tab?: WorkbenchTab;
+  readonly onChangeTab?: (tab: WorkbenchTab) => void;
+  /** Docked beside the App (in-flow) instead of floating over it. */
+  readonly docked?: boolean;
+  /** Pinned to dock beside the App; shown on the Pin button. */
+  readonly pinned?: boolean;
+  /** Pin/Unpin. The Pin button shows only when this is set (wide tablets, `>=1024pt`). */
+  readonly onTogglePin?: () => void;
+  /** Non-zero when something (Universal Create) asked for the Scratchpad editor to take focus. */
+  readonly focusScratchpadRequest?: number;
+  /** Called once a `focusScratchpadRequest` has been handled. */
+  readonly onScratchpadFocusHandled?: () => void;
+  /** Optional explicit Notes staging store (the shared Scratchpad). */
+  readonly notesStagingStore?: DurableNotesStagingStore | null;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -381,6 +427,7 @@ const WorkbenchTaskRow = memo(function WorkbenchTaskRow({
         tone: 'danger',
         disabled,
         testID: `workbench-swipe-delete-${task.id}`,
+        commitTestID: `workbench-swipe-delete-commit-${task.id}`,
         accessibilityLabel: `Delete ${task.title}`,
         icon: (fg) => <Trash2 size={16} color={fg} strokeWidth={2.1} />,
         onPress: () => onDelete(task),
@@ -470,7 +517,13 @@ const WorkbenchTaskRow = memo(function WorkbenchTaskRow({
             disabled={disabled}
             onPress={(event) => {
               event.stopPropagation();
-              void Haptics.selectionAsync().catch(() => undefined);
+              if (isDone) {
+                void Haptics.selectionAsync().catch(() => undefined);
+              } else {
+                void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(
+                  () => undefined,
+                );
+              }
               onToggleComplete(task);
             }}
             hitSlop={10}
@@ -479,16 +532,28 @@ const WorkbenchTaskRow = memo(function WorkbenchTaskRow({
               isDone ? `Mark ${task.title} incomplete` : `Complete ${task.title}`
             }
             accessibilityState={{ checked: isDone, disabled }}
-            style={[
-              styles.circleCheck,
-              {
-                borderRadius: surface === 'flat' ? radii.xs : radii.pill,
-                borderColor: isDone ? colors.accent : colors.borderStrong,
-                backgroundColor: isDone ? colors.accent : 'transparent',
-              },
-            ]}
+            style={styles.circleCheckHitTarget}
           >
-            {isDone ? <Check size={11} color={colors.accentFg} strokeWidth={2.6} /> : null}
+            <TaskCheckMotion
+              testID={`workbench-check-motion-${task.id}`}
+              checked={isDone}
+              ringColor={colors.accent}
+              ringSize={24}
+              haptics={false}
+            >
+              <View
+                style={[
+                  styles.circleCheck,
+                  {
+                    borderRadius: surface === 'flat' ? radii.xs : radii.pill,
+                    borderColor: isDone ? colors.accent : colors.borderStrong,
+                    backgroundColor: isDone ? colors.accent : 'transparent',
+                  },
+                ]}
+              >
+                {isDone ? <Check size={11} color={colors.accentFg} strokeWidth={2.6} /> : null}
+              </View>
+            </TaskCheckMotion>
           </Pressable>
 
           <View style={styles.taskContent}>
@@ -656,8 +721,10 @@ const WorkbenchTaskRow = memo(function WorkbenchTaskRow({
       rightActions={rightActions}
       leftActions={leftActions}
       enableFullSwipeRight={true}
-      enableFullSwipeLeft={false}
+      enableFullSwipeLeft={true}
+      fullSwipeLeftTarget="outer-edge"
       enabled={!isVisuallyLifted && !disabled}
+      dragLifted={isVisuallyLifted}
       openSide={openSwipeSide}
       onOpenSideChange={onOpenSwipeSideChange}
       simultaneousWithExternalGesture={longPressDragGesture ?? undefined}
@@ -709,6 +776,14 @@ function WorkbenchDrawerInner({
   isOffline: explicitOffline,
   now: explicitNow,
   timezone: explicitTimezone,
+  tab: controlledTab,
+  onChangeTab,
+  docked = false,
+  pinned = false,
+  onTogglePin,
+  focusScratchpadRequest = 0,
+  onScratchpadFocusHandled,
+  notesStagingStore: explicitNotesStagingStore,
 }: WorkbenchDrawerProps) {
   const { theme, surface } = useTheme();
   const { colors, colorMode, shadows, spacing, radii, typography } = theme;
@@ -739,7 +814,73 @@ function WorkbenchDrawerInner({
       : coreRuntime?.reachability.status === 'offline';
 
   const isInTasksApp = activeRoute === 'tasks';
+
+  // Tasks | Scratchpad tabs. Inside the Tasks App the Scratchpad shows directly.
+  const [uncontrolledTab, setUncontrolledTab] = useState<WorkbenchTab>('tasks');
+  const chosenTab = controlledTab ?? uncontrolledTab;
+  const activeTab = effectiveWorkbenchTab(chosenTab, activeRoute);
+  const showTabs = !isInTasksApp;
   const showTasksPanel = !isInTasksApp;
+
+  // The Scratchpad editor takes focus only when asked: a tap on its tab, or Universal
+  // Create. A Workbench restored docked at launch never pops the keyboard by itself.
+  const [scratchpadAutoFocus] = useState(() => focusScratchpadRequest > 0);
+  const [scratchpadFocusTick, setScratchpadFocusTick] = useState(0);
+  const onScratchpadFocusHandledRef = useRef(onScratchpadFocusHandled);
+  useEffect(() => {
+    onScratchpadFocusHandledRef.current = onScratchpadFocusHandled;
+  }, [onScratchpadFocusHandled]);
+  // A new request while open moves the caret to the end (adjusted during render, React's
+  // pattern for state derived from a changed prop); a request present at mount is
+  // covered by `scratchpadAutoFocus`.
+  const [seenFocusRequest, setSeenFocusRequest] = useState(focusScratchpadRequest);
+  if (focusScratchpadRequest !== seenFocusRequest) {
+    setSeenFocusRequest(focusScratchpadRequest);
+    if (focusScratchpadRequest > 0) {
+      setScratchpadFocusTick((tick) => tick + 1);
+    }
+  }
+  useEffect(() => {
+    if (focusScratchpadRequest > 0) {
+      onScratchpadFocusHandledRef.current?.();
+    }
+  }, [focusScratchpadRequest]);
+
+  const handleSelectTab = useCallback(
+    (next: WorkbenchTab) => {
+      void Haptics.selectionAsync().catch(() => undefined);
+      if (next === 'scratchpad' && chosenTab !== 'scratchpad') {
+        setScratchpadFocusTick((tick) => tick + 1);
+      }
+      setUncontrolledTab(next);
+      onChangeTab?.(next);
+    },
+    [chosenTab, onChangeTab],
+  );
+
+  const notesStagingStore =
+    explicitNotesStagingStore !== undefined
+      ? explicitNotesStagingStore
+      : (mobileRuntime?.notesStagingStore ?? null);
+  const [scratchpadNotice, setScratchpadNotice] = useState<{
+    readonly message: string;
+    readonly isError: boolean;
+    readonly action?: { readonly label: string; readonly onPress: () => void };
+  } | null>(null);
+  useEffect(() => {
+    if (!scratchpadNotice) return undefined;
+    const timer = setTimeout(() => setScratchpadNotice(null), BANNER_AUTO_DISMISS_MS);
+    return () => clearTimeout(timer);
+  }, [scratchpadNotice]);
+  const handleOpenScratchpadNote = useCallback(
+    (noteId: string) => {
+      openInAppLink(`outpost-item://note/${noteId}`);
+      if (autoCloseOnNavigate) {
+        onClose();
+      }
+    },
+    [autoCloseOnNavigate, onClose],
+  );
 
   const preferencesQuery = useTaskPreferencesQuery(apiClient, !isOffline);
   const timezone = useMemo(
@@ -1675,8 +1816,30 @@ function WorkbenchDrawerInner({
     [dateTimePrefs.dateFormat, dateTimePrefs.timeFormat, explicitNow, snoozeTarget, timezone, today],
   );
 
-  // Surface-distinct styles across all 3 tablet Surface styles (`inset`, `hybrid`, `flat`)
+  // Surface-distinct styles across all 3 tablet Surface styles (`inset`, `hybrid`, `flat`).
+  // Docked, it sits in the row beside the App: margins instead of offsets, and the same sheet
+  // elevation as the App's work surface instead of the floating overlay shadow.
   const drawerSurfaceStyle = useMemo<ViewStyle>(() => {
+    if (docked) {
+      if (surface === 'flat') {
+        return {
+          backgroundColor: colors.bgSidebar,
+          borderRadius: 0,
+          borderLeftWidth: 1,
+          borderLeftColor: colors.borderStrong,
+        };
+      }
+      return {
+        backgroundColor: surface === 'inset' ? colors.bgSubtle : colors.bgCanvas,
+        marginTop: metrics.workSurfaceMargin,
+        marginRight: metrics.workSurfaceMargin,
+        marginBottom: metrics.workSurfaceMargin,
+        borderRadius: metrics.workSurfaceRadius,
+        borderWidth: 1,
+        borderColor: colors.borderHairline,
+        ...(metrics.workSurfaceUsesShadow ? shadowTokenToStyle(shadows.shadowSheet) : null),
+      };
+    }
     if (surface === 'inset') {
       return {
         backgroundColor: colors.bgSubtle,
@@ -1710,7 +1873,7 @@ function WorkbenchDrawerInner({
       borderLeftWidth: 1,
       borderLeftColor: colors.borderStrong,
     };
-  }, [colors, metrics, shadows.shadowOverlay, surface]);
+  }, [colors, docked, metrics, shadows.shadowOverlay, shadows.shadowSheet, surface]);
 
   const calendarSurfaceStyle = useMemo<ViewStyle>(() => {
     if (surface === 'inset') {
@@ -2096,8 +2259,8 @@ function WorkbenchDrawerInner({
   return (
     <View
       testID="workbench-drawer"
-      accessibilityLabel="Workbench"
-      style={[styles.drawer, drawerSurfaceStyle]}
+      accessibilityLabel={docked ? 'Workbench, docked' : 'Workbench'}
+      style={[docked ? styles.drawerDocked : styles.drawer, drawerSurfaceStyle]}
     >
       <View
         style={[
@@ -2108,7 +2271,7 @@ function WorkbenchDrawerInner({
           },
         ]}
       >
-        {/* Header (No Pin-to-Dock in mobile v1) */}
+        {/* Header: title, Pin-to-Dock (wide tablets), Close */}
         <View
           style={[
             styles.header,
@@ -2124,9 +2287,33 @@ function WorkbenchDrawerInner({
             },
           ]}
         >
-          <Text style={[typography.heading, { color: colors.textPrimary }]}>
+          <Text style={[typography.heading, styles.headerTitle, { color: colors.textPrimary }]}>
             Workbench
           </Text>
+          {onTogglePin ? (
+            <Pressable
+              testID="workbench-pin-button"
+              onPress={() => {
+                void Haptics.selectionAsync().catch(() => undefined);
+                onTogglePin();
+              }}
+              accessibilityRole="button"
+              accessibilityLabel={pinned ? 'Unpin Workbench (float over page)' : 'Pin Workbench (dock beside page)'}
+              accessibilityState={{ selected: pinned }}
+              style={({ pressed }) => [
+                styles.iconButton,
+                { borderRadius: radii.sm },
+                pinned && { backgroundColor: colors.selectionBg },
+                pressed && { backgroundColor: colors.bgHover },
+              ]}
+            >
+              {pinned ? (
+                <PinOff size={16} color={colors.accentText} strokeWidth={1.9} />
+              ) : (
+                <Pin size={16} color={colors.textSecondary} strokeWidth={1.9} />
+              )}
+            </Pressable>
+          ) : null}
           <Pressable
             testID="workbench-close-button"
             onPress={onClose}
@@ -2280,9 +2467,51 @@ function WorkbenchDrawerInner({
           ))}
         </View>
 
-        {/* Live grouped Tasks panel (hidden when opened inside the Tasks App; no Scratchpad tab until Wave 3) */}
+        {/* Tasks | Scratchpad tabs (inside the Tasks App the Scratchpad shows directly) */}
+        {showTabs ? (
+          <View
+            testID="workbench-tabs"
+            accessibilityRole="tablist"
+            style={[
+              styles.tabsRow,
+              { borderBottomColor: colors.borderHairline, paddingHorizontal: spacing.md },
+            ]}
+          >
+            {WORKBENCH_TABS.map((option) => {
+              const selected = activeTab === option.id;
+              return (
+                <Pressable
+                  key={option.id}
+                  testID={`workbench-tab-${option.id}`}
+                  onPress={() => handleSelectTab(option.id)}
+                  accessibilityRole="tab"
+                  accessibilityLabel={option.label}
+                  accessibilityState={{ selected }}
+                  style={[
+                    styles.tabButton,
+                    { borderBottomColor: selected ? colors.accent : 'transparent' },
+                  ]}
+                >
+                  <Text
+                    style={[
+                      selected ? typography.bodySemibold : typography.bodyMedium,
+                      { color: selected ? colors.textPrimary : colors.textSecondary },
+                    ]}
+                  >
+                    {option.label}
+                  </Text>
+                </Pressable>
+              );
+            })}
+          </View>
+        ) : null}
+
+        {/* Live grouped Tasks panel (kept mounted while the Scratchpad tab shows) */}
         {showTasksPanel ? (
-          <View testID="workbench-tasks-pane" style={styles.tasksPane}>
+          <View
+            testID="workbench-tasks-pane"
+            style={[styles.tasksPane, activeTab !== 'tasks' && styles.hiddenPane]}
+          >
             {/* Tasks panel header + Filter trigger */}
             <View
               style={[
@@ -2576,6 +2805,7 @@ function WorkbenchDrawerInner({
                 renderSectionFooter={renderSectionFooter}
                 stickySectionHeadersEnabled={false}
                 keyboardShouldPersistTaps="handled"
+                removeClippedSubviews={false}
                 onScrollBeginDrag={() => setOpenSwipeRow(null)}
                 contentContainerStyle={[
                   styles.sectionListContent,
@@ -2664,16 +2894,86 @@ function WorkbenchDrawerInner({
               </View>
             ) : null}
           </View>
-        ) : (
-          <View
-            testID="workbench-tasks-hidden-in-tasks-app"
-            style={[styles.tasksHiddenHint, { padding: spacing.md }]}
+        ) : null}
+
+        {/* Scratchpad: a second warm editor bound to the same live Scratchpad as Notes */}
+        <View
+          testID="workbench-scratchpad-pane"
+          style={[
+            styles.tasksPane,
+            { borderTopColor: colors.borderHairline },
+            !showTabs && styles.scratchpadPaneDivider,
+            activeTab !== 'scratchpad' && styles.hiddenPane,
+          ]}
+        >
+          <Suspense
+            fallback={
+              <ActivityIndicator
+                testID="workbench-scratchpad-loading"
+                style={{ padding: spacing.lg }}
+                color={colors.textMuted}
+              />
+            }
           >
-            <Text style={[typography.caption, { color: colors.textMuted }]}>
-              Mini Calendar mode — Tasks are already open in the workspace.
-            </Text>
-          </View>
-        )}
+            <LazyScratchpadView
+              testID="workbench-scratchpad-view"
+              surface="workbench"
+              visible={activeTab === 'scratchpad'}
+              showTitle={false}
+              autoFocus={scratchpadAutoFocus}
+              focusRequest={scratchpadFocusTick}
+              apiClient={apiClient}
+              queueEngine={queueEngine}
+              notesStagingStore={notesStagingStore}
+              isOffline={isOffline}
+              onOpenNote={handleOpenScratchpadNote}
+              notify={(message, isError, action) =>
+                setScratchpadNotice({ message, isError: Boolean(isError), action })
+              }
+            />
+          </Suspense>
+          {scratchpadNotice ? (
+            <View
+              testID="workbench-scratchpad-notice"
+              accessibilityLiveRegion="polite"
+              style={[
+                styles.scratchpadNotice,
+                {
+                  backgroundColor: colors.bgElevated,
+                  borderTopColor: colors.borderHairline,
+                  paddingHorizontal: spacing.md,
+                },
+              ]}
+            >
+              <Text
+                numberOfLines={2}
+                style={[
+                  typography.caption,
+                  styles.scratchpadNoticeText,
+                  { color: scratchpadNotice.isError ? colors.statusErr : colors.textPrimary },
+                ]}
+              >
+                {scratchpadNotice.message}
+              </Text>
+              {scratchpadNotice.action ? (
+                <Pressable
+                  testID="workbench-scratchpad-notice-action"
+                  onPress={() => {
+                    const action = scratchpadNotice.action;
+                    setScratchpadNotice(null);
+                    action?.onPress();
+                  }}
+                  accessibilityRole="button"
+                  hitSlop={8}
+                >
+                  <Text style={[typography.caption, { color: colors.accentText, fontWeight: '600' }]}>
+                    {scratchpadNotice.action.label}
+                  </Text>
+                </Pressable>
+              ) : null}
+            </View>
+          ) : null}
+        </View>
       </View>
 
       {/* Shared #tag picker popover for Workbench tag filters */}
@@ -2795,14 +3095,16 @@ function WorkbenchDrawerInner({
 
 /**
  * Live tablet-only Workbench side drawer (`>= 768pt` with `shortSide >= 600pt`,
- * never on phones, no Pin-to-Dock in mobile v1):
+ * never on phones; floats over the App, or docks beside it when pinned at `>= 1024pt`):
  * - Mini Calendar at top (ISO week numbers, today highlight, Today jump button,
  *   prev/next month nav, tap any day -> jumps Calendar via `calendar-nav-bus`, no event dots)
  * - Live grouped Tasks panel below (synced `workbench_task_*` filters via
  *   `/api/v1/me/preferences`, collapsible non-Done Stage sections, virtualized `SectionList`,
  *   inline `+ Add task` per Stage, shared `SwipeableRow`, long-press drag between Stages
  *   with no multi-select, single tap opening the Task sheet over the current App)
- * - Mini Calendar only inside the Tasks App (no Scratchpad tab until Wave 3)
+ * - `Tasks` | `Scratchpad` tabs below the Mini Calendar; inside the Tasks App the
+ *   Scratchpad shows directly. The Scratchpad is a second warm editor bound to the
+ *   same live `ScratchpadSession` as Notes, so it can open over an open Note.
  * - Full 3 tablet Surface style (`inset`, `hybrid`, `flat`) parity in Light & Dark modes.
  */
 export function WorkbenchDrawer(props: WorkbenchDrawerProps) {
@@ -2827,9 +3129,45 @@ export function WorkbenchDrawer(props: WorkbenchDrawerProps) {
 const styles = StyleSheet.create({
   drawer: {
     position: 'absolute',
-    width: 320,
+    width: WORKBENCH_DRAWER_WIDTH,
     minHeight: 0,
     zIndex: 25,
+  },
+  drawerDocked: {
+    position: 'relative',
+    width: WORKBENCH_DRAWER_WIDTH,
+    flexShrink: 0,
+    alignSelf: 'stretch',
+    minHeight: 0,
+  },
+  headerTitle: {
+    flex: 1,
+  },
+  tabsRow: {
+    flexDirection: 'row',
+    gap: 16,
+    borderBottomWidth: 1,
+  },
+  tabButton: {
+    minHeight: 40,
+    justifyContent: 'center',
+    borderBottomWidth: 2,
+  },
+  hiddenPane: {
+    display: 'none',
+  },
+  scratchpadPaneDivider: {
+    borderTopWidth: 1,
+  },
+  scratchpadNotice: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    minHeight: 40,
+    borderTopWidth: 1,
+  },
+  scratchpadNoticeText: {
+    flex: 1,
   },
   drawerInner: {
     flex: 1,
@@ -3030,13 +3368,16 @@ const styles = StyleSheet.create({
     alignItems: 'flex-start',
     gap: 8,
   },
+  circleCheckHitTarget: {
+    marginTop: 1,
+    flexShrink: 0,
+  },
   circleCheck: {
     width: 18,
     height: 18,
     borderWidth: 1.6,
     alignItems: 'center',
     justifyContent: 'center',
-    marginTop: 1,
     flexShrink: 0,
   },
   taskContent: {
@@ -3132,11 +3473,6 @@ const styles = StyleSheet.create({
     paddingHorizontal: 16,
     alignItems: 'center',
     justifyContent: 'center',
-  },
-  tasksHiddenHint: {
-    flex: 1,
-    alignItems: 'center',
-    justifyContent: 'flex-start',
   },
   undoBanner: {
     flexDirection: 'row',

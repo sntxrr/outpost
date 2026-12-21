@@ -1,17 +1,10 @@
 import * as Haptics from 'expo-haptics';
 import { Check, ChevronDown, ChevronUp } from 'lucide-react-native';
 import React, { useState } from 'react';
-import {
-  Modal,
-  Pressable,
-  ScrollView,
-  StyleSheet,
-  Text,
-  View,
-} from 'react-native';
-import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { Pressable, StyleSheet, Text, View } from 'react-native';
 
 import { useResponsiveLayout } from '../layout';
+import { SwipeDismissSheet, SwipeDismissSheetScrollView } from '../surfaces/SwipeDismissSheet';
 import { chromeMetrics as designChromeMetrics, useTheme } from '../theme';
 
 export interface ShellHeaderPickerOption<T extends string = string> {
@@ -35,8 +28,8 @@ export interface ShellHeaderPickerProps<T extends string = string> {
 
 /**
  * Interactive title picker rendered inside ShellHeader's title slot (e.g. Email
- * `Inbox 9 ▾` or Tasks `All Tasks 14 ▾`). Opens a crisp Flat Architectural dropdown
- * menu positioned cleanly below the header and clear of rail/strip chrome.
+ * `Inbox 9 ▾` or Tasks `All Tasks 14 ▾`). Opens a `SwipeDismissSheet`: a bottom sheet on
+ * phones (swipe down or tap outside to close) and a centered card on tablets.
  */
 export function ShellHeaderPicker<T extends string = string>({
   testID,
@@ -50,29 +43,11 @@ export function ShellHeaderPicker<T extends string = string>({
 }: ShellHeaderPickerProps<T>) {
   const [open, setOpen] = useState(false);
   const layout = useResponsiveLayout();
-  const insets = useSafeAreaInsets();
   const { theme } = useTheme();
-  const { colors, chromeMetrics, radii, surfaceMetrics, typography } = theme;
+  const { colors, chromeMetrics, radii, typography } = theme;
 
   const selectedOption =
     options.find((opt) => opt.id === selectedId) ?? options[0];
-
-  const isCompactHeader = layout.isPhone || layout.isCompactLandscape;
-  const headerHeight = isCompactHeader
-    ? chromeMetrics.compactHeaderHeight
-    : chromeMetrics.headerHeight;
-
-  const leftChromeWidth =
-    layout.navigationMode === 'rail'
-      ? chromeMetrics.navigationRailWidth + insets.left
-      : layout.navigationMode === 'sideways-strip'
-        ? chromeMetrics.sidewaysStripWidth + insets.left
-        : insets.left;
-
-  const menuTop = insets.top + headerHeight + 4;
-  const menuLeft = leftChromeWidth + surfaceMetrics.contentPaddingHorizontal;
-  const maxMenuHeight = Math.max(160, layout.windowHeight - menuTop - Math.max(insets.bottom, 16));
-  const menuWidth = Math.min(280, Math.max(210, layout.windowWidth - menuLeft - 16));
 
   const ChevronIcon = open ? ChevronUp : ChevronDown;
   const activeCount = selectedOption?.count;
@@ -137,137 +112,111 @@ export function ShellHeaderPicker<T extends string = string>({
         />
       </Pressable>
 
-      <Modal
+      <SwipeDismissSheet
         visible={open}
-        transparent
-        animationType="fade"
-        onRequestClose={() => setOpen(false)}
+        onDismiss={() => setOpen(false)}
+        testID={`${testID}-sheet`}
+        sheetTestID={`${testID}-menu`}
+        backdropAccessibilityLabel={`Close ${accessibilityPrefix.toLowerCase()} menu`}
+        tabletMaxWidth={360}
       >
-        <View style={styles.modalRoot}>
-          <Pressable
-            testID={`${testID}-backdrop`}
-            accessibilityRole="button"
-            accessibilityLabel={`Close ${accessibilityPrefix.toLowerCase()} menu`}
-            onPress={() => setOpen(false)}
-            style={[
-              StyleSheet.absoluteFill,
-              { backgroundColor: colors.overlayScrim },
-            ]}
-          />
-
-          <View
-            testID={`${testID}-menu`}
-            accessibilityRole="menu"
-            style={[
-              styles.menu,
-              {
-                top: menuTop,
-                left: menuLeft,
-                width: menuWidth,
-                maxHeight: maxMenuHeight,
-                backgroundColor: colors.bgElevated,
-                borderColor: colors.borderStrong,
-                borderRadius: radii.sm,
-              },
-            ]}
-          >
-            {menuTitle ? (
-              <View
+        <View accessibilityRole="menu" style={styles.menu}>
+          {menuTitle ? (
+            <View
+              style={[
+                styles.menuHeader,
+                { borderBottomColor: colors.borderHairline },
+              ]}
+            >
+              <Text
                 style={[
-                  styles.menuHeader,
-                  { borderBottomColor: colors.borderHairline },
+                  typography.micro,
+                  styles.menuTitle,
+                  { color: colors.textMuted },
                 ]}
               >
-                <Text
-                  style={[
-                    typography.micro,
-                    styles.menuTitle,
-                    { color: colors.textMuted },
+                {menuTitle}
+              </Text>
+            </View>
+          ) : null}
+
+          <SwipeDismissSheetScrollView bounces={false} showsVerticalScrollIndicator={false}>
+            {options.map((option, idx) => {
+              const isSelected = option.id === selectedId;
+              const isLast = idx === options.length - 1;
+              return (
+                <Pressable
+                  key={option.id}
+                  testID={option.testID ?? `${testID}-option-${option.id}`}
+                  onPress={() => handleSelectOption(option.id)}
+                  accessibilityRole="menuitem"
+                  accessibilityLabel={
+                    option.count !== undefined
+                      ? `${option.label}, ${option.count}`
+                      : option.label
+                  }
+                  accessibilityState={{ selected: isSelected }}
+                  style={({ pressed }) => [
+                    styles.optionRow,
+                    !isLast && {
+                      borderBottomWidth: chromeMetrics.hairlineWidth,
+                      borderBottomColor: colors.borderHairline,
+                    },
+                    {
+                      backgroundColor: isSelected
+                        ? colors.selectionBg
+                        : pressed
+                          ? colors.bgHover
+                          : 'transparent',
+                    },
                   ]}
                 >
-                  {menuTitle}
-                </Text>
-              </View>
-            ) : null}
-
-            <ScrollView bounces={false} showsVerticalScrollIndicator={false}>
-              {options.map((option, idx) => {
-                const isSelected = option.id === selectedId;
-                const isLast = idx === options.length - 1;
-                return (
-                  <Pressable
-                    key={option.id}
-                    testID={option.testID ?? `${testID}-option-${option.id}`}
-                    onPress={() => handleSelectOption(option.id)}
-                    accessibilityRole="menuitem"
-                    accessibilityLabel={
-                      option.count !== undefined
-                        ? `${option.label}, ${option.count}`
-                        : option.label
-                    }
-                    accessibilityState={{ selected: isSelected }}
-                    style={({ pressed }) => [
-                      styles.optionRow,
-                      !isLast && {
-                        borderBottomWidth: chromeMetrics.hairlineWidth,
-                        borderBottomColor: colors.borderHairline,
-                      },
+                  <Text
+                    numberOfLines={1}
+                    style={[
+                      isSelected ? typography.bodySemibold : typography.bodyMedium,
+                      styles.optionLabel,
                       {
-                        backgroundColor: isSelected
-                          ? colors.selectionBg
-                          : pressed
-                            ? colors.bgHover
-                            : 'transparent',
+                        color: isSelected
+                          ? colors.accentText
+                          : colors.textPrimary,
                       },
                     ]}
                   >
-                    <Text
-                      numberOfLines={1}
-                      style={[
-                        isSelected ? typography.bodySemibold : typography.bodyMedium,
-                        styles.optionLabel,
-                        {
-                          color: isSelected
-                            ? colors.accentText
-                            : colors.textPrimary,
-                        },
-                      ]}
-                    >
-                      {option.label}
-                    </Text>
+                    {option.label}
+                  </Text>
 
-                    <View style={styles.optionMeta}>
-                      {option.count !== undefined ? (
-                        <Text
-                          testID={option.countTestID}
-                          style={[
-                            typography.monoSmall,
-                            styles.tabular,
-                            {
-                              color: isSelected
-                                ? colors.accentText
-                                : colors.textMuted,
-                            },
-                          ]}
-                        >
-                          {option.count}
-                        </Text>
-                      ) : null}
-                      {isSelected ? (
-                        <Check
-                          size={15}
-                          color={colors.accentText}
-                          strokeWidth={2.2}
-                        />
-                      ) : null}
-                    </View>
-                  </Pressable>
-                );
-              })}
-            </ScrollView>
-          </View>
+                  <View style={styles.optionMeta}>
+                    {option.count !== undefined ? (
+                      <Text
+                        testID={option.countTestID}
+                        style={[
+                          typography.monoSmall,
+                          styles.tabular,
+                          {
+                            color: isSelected
+                              ? colors.accentText
+                              : colors.textMuted,
+                          },
+                        ]}
+                      >
+                        {option.count}
+                      </Text>
+                    ) : null}
+                    {isSelected ? (
+                      <Check
+                        size={15}
+                        color={colors.accentText}
+                        strokeWidth={2.2}
+                      />
+                    ) : null}
+                  </View>
+                </Pressable>
+              );
+            })}
+          </SwipeDismissSheetScrollView>
         </View>
-      </Modal>
+      </SwipeDismissSheet>
     </>
   );
 }
@@ -289,13 +238,9 @@ const styles = StyleSheet.create({
   tabular: {
     fontVariant: ['tabular-nums'],
   },
-  modalRoot: {
-    flex: 1,
-  },
   menu: {
-    position: 'absolute',
-    borderWidth: 1,
-    overflow: 'hidden',
+    flexShrink: 1,
+    minHeight: 0,
   },
   menuHeader: {
     paddingHorizontal: 14,

@@ -3,6 +3,7 @@ import type { ConfigContext, ExpoConfig } from 'expo/config';
 import {
   ANDROID_BLOCKED_PERMISSIONS,
   IOS_CAMERA_USAGE_DESCRIPTION,
+  IOS_MICROPHONE_USAGE_DESCRIPTION,
   IOS_PHOTO_LIBRARY_USAGE_DESCRIPTION,
   loadIdentityManifest,
   resolveIdentity,
@@ -68,9 +69,23 @@ export default ({ config }: ConfigContext): ExpoConfig => {
         {
           cameraPermission: IOS_CAMERA_USAGE_DESCRIPTION,
           photosPermission: IOS_PHOTO_LIBRARY_USAGE_DESCRIPTION,
-          microphonePermission: false,
+          // iOS only: Drive "Take photo or video" records sound with the video.
+          // Android RECORD_AUDIO stays blocked by withOutpostPermissions.
+          microphonePermission: IOS_MICROPHONE_USAGE_DESCRIPTION,
         },
       ],
+      [
+        'expo-audio',
+        {
+          // Playback only: Drive audio previews with lock-screen controls.
+          microphonePermission: false,
+          recordAudioAndroid: false,
+          enableBackgroundPlayback: true,
+          enableBackgroundRecording: false,
+        },
+      ],
+      // Defaults: no background video playback or Picture in Picture.
+      'expo-video',
       [
         'expo-notifications',
         {

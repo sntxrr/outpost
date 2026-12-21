@@ -1,0 +1,500 @@
+import type { OutpostApiClient } from '@outpost/api-client';
+import { useInfiniteQuery, useQueryClient } from '@tanstack/react-query';
+import { ChevronRight, FolderOpen, WifiOff } from 'lucide-react-native';
+import React, { useCallback, useMemo, useState } from 'react';
+import { ActivityIndicator, FlatList, Pressable, StyleSheet, Text, View } from 'react-native';
+
+import { useOptionalCoreRuntime, useOptionalMobileRuntime } from '@/core';
+import { ShareLinkSheet, type ShareLinkTarget } from '@/shares';
+import type { CacheStore } from '@/storage';
+import { TagPicker, tagsQueryKeys } from '@/tags';
+import { chromeMetrics, useTheme } from '@/theme';
+
+import { AddToTasksSheet, type AddToTasksTarget } from '../tasks/AddToTasksSheet';
+import { DriveDetailsSheet } from './DriveDetails';
+import { DriveItemIcon } from './DriveItemViews';
+import { describeDriveItem, sortDriveItems, type DriveItem, type DriveListing } from './drive-logic';
+import {
+  useAvailableOfflineMarks,
+  useDefaultAvailableOfflineController,
+} from './drive-offline';
+import {
+  driveQueryKeys,
+  fetchDriveListing,
+  flattenDrivePages,
+  indexDriveItems,
+  invalidateDriveQueries,
+  setDriveItemTags,
+} from './drive-queries';
+import { DrivePreviewHost } from './preview-host';
+
+export interface DriveOverlayPreviewProps {
+  readonly item: DriveItem;
+  readonly apiClient?: OutpostApiClient | null;
+  readonly cacheStore?: CacheStore | null;
+  readonly isOffline?: boolean;
+  readonly showHidden?: boolean;
+  readonly onClose: () => void;
+  readonly onOpenNestedItem: (item: DriveItem) => void;
+  readonly onPressTag?: (tag: string) => void;
+  readonly onRegisterBeforeClose?: (guard: (() => boolean | Promise<boolean>) | null) => void;
+}
+
+interface CachedChildRow {
+  readonly item_id: string;
+  readonly parent_id: string | null;
+  readonly kind: string;
+  readonly name: string;
+  readonly path: string;
+  readonly size_bytes: number;
+  readonly starred: number;
+  readonly hidden: number;
+  readonly tags_json: string;
+  readonly modified_at: string;
+  readonly [key: string]: unknown;
+}
+
+async function listCachedFolderChildren(
+  cacheStore: CacheStore | null | undefined,
+  folderId: string,
+  showHidden: boolean,
+): Promise<DriveItem[]> {
+  if (!cacheStore) {
+    return [];
+  }
+  try {
+    const rows = await cacheStore.withDatabase((db) =>
+      db.getAll<CachedChildRow>(
+        `SELECT item_id, parent_id, kind, name, path, size_bytes, starred, hidden, tags_json, modified_at
+         FROM drive_search_items
+         WHERE parent_id = ?
+           ${showHidden ? '' : 'AND hidden = 0'}
+         ORDER BY CASE WHEN kind = 'folder' THEN 0 ELSE 1 END, LOWER(name) ASC`,
+        [folderId],
+      ),
+    );
+    return rows.map((row) => {
+      let tags: string[] = [];
+      try {
+        const parsed: unknown = JSON.parse(row.tags_json);
+        if (Array.isArray(parsed)) {
+          tags = parsed.filter((t): t is string => typeof t === 'string');
+        }
+      } catch {
+        // ignore malformed tags JSON
+      }
+      return {
+        id: row.item_id,
+        name: row.name,
+        path: row.path,
+        kind: row.kind === 'folder' ? 'folder' : 'file',
+        size_bytes: Number(row.size_bytes) || 0,
+        starred: Boolean(row.starred),
+        hidden: Boolean(row.hidden),
+        ...(row.parent_id ? { parent_id: row.parent_id } : {}),
+        ...(row.modified_at ? { modified_at: row.modified_at } : {}),
+        ...(tags.length > 0 ? { tags } : {}),
+      };
+    });
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Embedded Drive file and folder preview rendered inside `OverlayDetailHost`.
+ * - Files render inline through `DrivePreviewHost` (`embedded: true`) so they stay inside
+ *   the phone full-screen overlay or tablet centered sheet with `"Open in Drive"`.
+ * - Folders render a paginated scrollable child list (backed by `GET /api/v1/drive/items`
+ *   online and `cache.db` `drive_search_items` offline with `networkMode: 'always'`) where
+ *   tapping any child stacks a nested overlay.
+ */
+export function DriveOverlayPreview({
+  item,
+  apiClient: apiClientProp,
+  cacheStore: cacheStoreProp,
+  isOffline: isOfflineProp,
+  showHidden = false,
+  onClose,
+  onOpenNestedItem,
+  onPressTag,
+  onRegisterBeforeClose,
+}: DriveOverlayPreviewProps) {
+  const coreRuntime = useOptionalCoreRuntime();
+  const mobileRuntime = useOptionalMobileRuntime();
+  const queryClient = useQueryClient();
+  const { theme } = useTheme();
+  const { colors, radii, spacing, typography } = theme;
+
+  const apiClient = apiClientProp !== undefined ? apiClientProp : (coreRuntime?.apiClient ?? null);
+  const cacheStore =
+    cacheStoreProp !== undefined ? cacheStoreProp : (mobileRuntime?.storage?.cache ?? null);
+  const isOffline =
+    isOfflineProp !== undefined
+      ? isOfflineProp
+      : coreRuntime?.reachability.status === 'offline';
+
+  const offlineController = useDefaultAvailableOfflineController(
+    mobileRuntime?.storage?.durable ?? null,
+  );
+  const offlineMarks = useAvailableOfflineMarks(offlineController);
+
+  const [activeFile, setActiveFile] = useState<DriveItem>(item);
+  const [detailsItem, setDetailsItem] = useState<DriveItem | null>(null);
+  const [tagTarget, setTagTarget] = useState<DriveItem | null>(null);
+  const [tagDraft, setTagDraft] = useState<readonly string[]>([]);
+  const [shareTarget, setShareTarget] = useState<ShareLinkTarget | null>(null);
+  const [addToTasksTarget, setAddToTasksTarget] = useState<AddToTasksTarget | null>(null);
+
+  // Keep local activeFile in sync when the resolved item prop changes.
+  const [prevItemId, setPrevItemId] = useState(item.id);
+  if (prevItemId !== item.id) {
+    setPrevItemId(item.id);
+    setActiveFile(item);
+  }
+
+  const isFolder = item.kind === 'folder';
+
+  // Local SQLite fallback requires `networkMode: 'always'` so offline folder views resolve
+  // immediately instead of pausing in React Query's online-only queue.
+  const folderChildrenQuery = useInfiniteQuery<
+    DriveListing,
+    Error,
+    { readonly pages: readonly DriveListing[]; readonly pageParams: readonly (string | null)[] },
+    readonly ['drive', 'overlay-folder', string, boolean, boolean],
+    string | null
+  >({
+    queryKey: ['drive', 'overlay-folder', item.id, showHidden, isOffline],
+    enabled: isFolder,
+    initialPageParam: null,
+    networkMode: 'always',
+    staleTime: 15_000,
+    queryFn: async ({ signal, pageParam }) => {
+      if (!isOffline && apiClient) {
+        try {
+          const listing = await fetchDriveListing(apiClient, {
+            view: 'folder',
+            parentId: item.id,
+            sort: 'name',
+            order: 'asc',
+            showHidden,
+            cursor: pageParam,
+            limit: 100,
+            signal,
+          });
+          const loaded = listing.items ?? [];
+          indexDriveItems(cacheStore, loaded);
+          for (const child of loaded) {
+            queryClient.setQueryData(driveQueryKeys.item(child.id), child);
+          }
+          return listing;
+        } catch (err) {
+          if (
+            err &&
+            typeof err === 'object' &&
+            'name' in err &&
+            (err as { name?: unknown }).name === 'AbortError'
+          ) {
+            throw err;
+          }
+          if (!pageParam) {
+            const fallback = await listCachedFolderChildren(cacheStore, item.id, showHidden);
+            if (fallback.length > 0) {
+              return {
+                items: fallback,
+                has_more: false,
+                next_cursor: null,
+              } as DriveListing;
+            }
+          }
+          throw err;
+        }
+      }
+      const cached = await listCachedFolderChildren(cacheStore, item.id, showHidden);
+      return {
+        items: cached,
+        has_more: false,
+        next_cursor: null,
+      } as DriveListing;
+    },
+    getNextPageParam: (page) => (page.has_more && page.next_cursor ? page.next_cursor : undefined),
+  });
+
+  const folderItems = useMemo(
+    () =>
+      sortDriveItems(
+        flattenDrivePages(folderChildrenQuery.data as Parameters<typeof flattenDrivePages<DriveListing>>[0]),
+        'name',
+        'asc',
+      ),
+    [folderChildrenQuery.data],
+  );
+
+  const handleOpenDetails = useCallback((target: DriveItem) => {
+    setDetailsItem(target);
+  }, []);
+
+  const handleOpenTagPicker = useCallback((target: DriveItem) => {
+    setDetailsItem(null);
+    setTagTarget(target);
+    setTagDraft(target.explicit_tags ?? target.tags ?? []);
+  }, []);
+
+  const handleToggleTag = useCallback(
+    async (tag: string, nextSelected: boolean) => {
+      if (!tagTarget || isOffline || !apiClient) {
+        return;
+      }
+      const current = new Set(tagDraft);
+      if (nextSelected) {
+        current.add(tag);
+      } else {
+        current.delete(tag);
+      }
+      const nextTags = [...current];
+      setTagDraft(nextTags);
+      try {
+        const saved = await setDriveItemTags(apiClient, tagTarget.id, nextTags, showHidden);
+        const updatedTags = saved.tags ?? nextTags;
+        setActiveFile((prev) =>
+          prev.id === tagTarget.id
+            ? { ...prev, tags: updatedTags, explicit_tags: updatedTags }
+            : prev,
+        );
+        queryClient.setQueryData<DriveItem>(driveQueryKeys.item(tagTarget.id), (prev) =>
+          prev ? { ...prev, tags: updatedTags, explicit_tags: updatedTags } : prev,
+        );
+        void queryClient.invalidateQueries({ queryKey: tagsQueryKeys.all });
+        void invalidateDriveQueries(queryClient);
+      } catch {
+        // Keep user in TagPicker if save fails
+      }
+    },
+    [apiClient, isOffline, queryClient, showHidden, tagDraft, tagTarget],
+  );
+
+  if (isFolder) {
+    return (
+      <View testID="drive-folder-overlay-preview" style={[styles.root, { backgroundColor: colors.bgCanvas }]}>
+        {item.path ? (
+          <View
+            style={[
+              styles.pathBar,
+              {
+                borderBottomColor: colors.borderHairline,
+                paddingHorizontal: spacing.md,
+                paddingVertical: spacing.xs,
+              },
+            ]}
+          >
+            <FolderOpen size={14} color={colors.textMuted} strokeWidth={1.85} />
+            <Text
+              numberOfLines={1}
+              style={[typography.caption, { color: colors.textMuted, flex: 1 }]}
+            >
+              {item.path}
+            </Text>
+          </View>
+        ) : null}
+
+        {folderChildrenQuery.isLoading ? (
+          <View testID="drive-folder-overlay-loading" style={[styles.centerState, { padding: spacing.xl }]}>
+            <ActivityIndicator size="small" color={colors.accent} />
+            <Text style={[typography.secondary, { color: colors.textMuted }]}>Loading folder…</Text>
+          </View>
+        ) : folderChildrenQuery.isError ? (
+          <View testID="drive-folder-overlay-error" style={[styles.centerState, { padding: spacing.xl }]}>
+            {isOffline ? (
+              <WifiOff size={24} color={colors.textMuted} strokeWidth={1.7} />
+            ) : (
+              <FolderOpen size={24} color={colors.textMuted} strokeWidth={1.7} />
+            )}
+            <Text style={[typography.secondary, styles.centerText, { color: colors.textSecondary }]}>
+              {isOffline ? 'Folder contents are not cached offline.' : 'Could not load this folder.'}
+            </Text>
+          </View>
+        ) : folderItems.length === 0 ? (
+          <View testID="drive-folder-overlay-empty" style={[styles.centerState, { padding: spacing.xl }]}>
+            <FolderOpen size={28} color={colors.textMuted} strokeWidth={1.6} />
+            <Text style={[typography.secondary, styles.centerText, { color: colors.textMuted }]}>
+              {isOffline ? 'No cached items in this folder.' : 'This folder is empty.'}
+            </Text>
+          </View>
+        ) : (
+          <FlatList
+            testID="drive-folder-overlay-list"
+            removeClippedSubviews={false}
+            data={folderItems}
+            keyExtractor={(child) => child.id}
+            contentContainerStyle={{ paddingVertical: spacing.xs }}
+            onEndReachedThreshold={0.4}
+            onEndReached={() => {
+              if (folderChildrenQuery.hasNextPage && !folderChildrenQuery.isFetchingNextPage) {
+                void folderChildrenQuery.fetchNextPage();
+              }
+            }}
+            ListFooterComponent={
+              folderChildrenQuery.isFetchingNextPage ? (
+                <View style={{ padding: spacing.md, alignItems: 'center' }}>
+                  <ActivityIndicator size="small" color={colors.accent} />
+                </View>
+              ) : undefined
+            }
+            renderItem={({ item: child }) => (
+              <Pressable
+                testID={`drive-folder-overlay-item-${child.id}`}
+                onPress={() => onOpenNestedItem(child)}
+                accessibilityRole="button"
+                accessibilityLabel={`Open ${child.name}`}
+                style={({ pressed }) => [
+                  styles.folderRow,
+                  {
+                    paddingHorizontal: spacing.md,
+                    borderBottomColor: colors.borderHairline,
+                    backgroundColor: pressed ? colors.bgHover : 'transparent',
+                  },
+                ]}
+              >
+                <View
+                  style={[
+                    styles.itemIconWrap,
+                    { backgroundColor: colors.bgSubtle, borderRadius: radii.sm },
+                  ]}
+                >
+                  <DriveItemIcon item={child} size={18} />
+                </View>
+                <View style={styles.itemMeta}>
+                  <Text
+                    numberOfLines={1}
+                    style={[typography.bodyMedium, { color: colors.textPrimary }]}
+                  >
+                    {child.name}
+                  </Text>
+                  <Text
+                    numberOfLines={1}
+                    style={[typography.caption, { color: colors.textMuted }]}
+                  >
+                    {describeDriveItem(child)}
+                  </Text>
+                </View>
+                <ChevronRight size={16} color={colors.textMuted} strokeWidth={1.85} />
+              </Pressable>
+            )}
+          />
+        )}
+      </View>
+    );
+  }
+
+  return (
+    <View testID="drive-file-overlay-preview" style={styles.root}>
+      <DrivePreviewHost
+        request={{ item: activeFile, siblings: [activeFile] }}
+        apiClient={apiClient}
+        isOffline={isOffline}
+        isAvailableOffline={offlineMarks.markedIds.has(activeFile.id)}
+        onClose={onClose}
+        onOpenDetails={handleOpenDetails}
+        onNavigate={setActiveFile}
+        embedded
+        onRegisterBeforeClose={onRegisterBeforeClose}
+      />
+
+      <DriveDetailsSheet
+        visible={detailsItem !== null}
+        item={detailsItem}
+        apiClient={apiClient}
+        isOffline={isOffline}
+        isAvailableOffline={detailsItem ? offlineMarks.markedIds.has(detailsItem.id) : false}
+        onDismiss={() => setDetailsItem(null)}
+        onEditTags={handleOpenTagPicker}
+        onShare={(target) => {
+          setDetailsItem(null);
+          setShareTarget({ id: target.id, name: target.name });
+        }}
+        onAddToTasks={(target) => {
+          setDetailsItem(null);
+          setAddToTasksTarget({ kind: 'file', id: target.id, title: target.name });
+        }}
+        onToggleAvailableOffline={(target) => {
+          void offlineMarks.toggle(target).catch(() => undefined);
+        }}
+        onTagPress={(tag) => {
+          setDetailsItem(null);
+          onPressTag?.(tag);
+        }}
+      />
+
+      <TagPicker
+        visible={tagTarget !== null}
+        selectedTags={tagDraft}
+        title="Tags"
+        apiClient={apiClient}
+        isOffline={isOffline}
+        maxTags={50}
+        onChange={setTagDraft}
+        onToggleTag={(tag, nextSelected) => void handleToggleTag(tag, nextSelected)}
+        onClose={() => setTagTarget(null)}
+        testID="drive-overlay-tag-picker"
+      />
+
+      <ShareLinkSheet
+        visible={shareTarget !== null}
+        target={shareTarget}
+        apiClient={apiClient}
+        onDismiss={() => setShareTarget(null)}
+      />
+
+      <AddToTasksSheet
+        visible={addToTasksTarget !== null}
+        target={addToTasksTarget}
+        apiClient={apiClient}
+        cacheStore={cacheStore}
+        isOffline={isOffline}
+        onClose={() => setAddToTasksTarget(null)}
+      />
+    </View>
+  );
+}
+
+const styles = StyleSheet.create({
+  root: {
+    flex: 1,
+    minHeight: 0,
+  },
+  pathBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  centerState: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 8,
+  },
+  centerText: {
+    textAlign: 'center',
+    maxWidth: 300,
+  },
+  folderRow: {
+    minHeight: chromeMetrics.touchTargetMin + 8,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+    paddingVertical: 10,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  itemIconWrap: {
+    width: 34,
+    height: 34,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  itemMeta: {
+    flex: 1,
+    minWidth: 0,
+    gap: 2,
+  },
+});

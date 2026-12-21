@@ -329,12 +329,16 @@ func instanceCapabilities() []string {
 	return []string{
 		"address_book_colors",
 		"calendar_response_idempotency",
+		"drive_folder_summary",
+		"external_lookups_preference",
 		"mail_draft_idempotency",
 		"mail_invitation_idempotency",
 		"mail_swipe_preferences",
 		"mobile_oauth",
 		"mobile_pairing",
 		"mobile_refresh_retry_72h",
+		"notes_batch_content",
+		"task_waiting_on_email",
 		"unified_contacts",
 		"unified_devices",
 	}

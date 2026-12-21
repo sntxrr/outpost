@@ -336,6 +336,46 @@ function requiresAttendeeForegroundConfirmation(
   return payload.notifyAttendees !== false;
 }
 
+/**
+ * `true` for an offline create, edit or delete of a personal, single (non-recurring)
+ * Calendar event: no attendees and nothing that could email anyone. Background refresh only replays these;
+ * anything that may notify attendees, or any recurring change, waits for the
+ * foreground (ADR-0036).
+ */
+export function isPersonalSingleCalendarChange(action: string, payload: unknown): boolean {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    return false;
+  }
+  switch (action) {
+    case CALENDAR_PENDING_ACTIONS.EVENT_CREATE: {
+      const create = payload as CalendarEventCreatePayload;
+      return (
+        !hasRecurringGuardViolation(create, create.event) &&
+        !createHasAttendees(create) &&
+        !requiresAttendeeForegroundConfirmation(create, false)
+      );
+    }
+    case CALENDAR_PENDING_ACTIONS.EVENT_PATCH: {
+      const patch = payload as CalendarEventPatchPayload;
+      return (
+        !hasRecurringGuardViolation(patch, patch.patch) &&
+        !patchTouchesOrHasAttendees(patch) &&
+        !requiresAttendeeForegroundConfirmation(patch, false)
+      );
+    }
+    case CALENDAR_PENDING_ACTIONS.EVENT_DELETE: {
+      const del = payload as CalendarEventDeletePayload;
+      return (
+        !hasRecurringGuardViolation(del) &&
+        !deleteHasAttendees(del) &&
+        !requiresAttendeeForegroundConfirmation(del, false)
+      );
+    }
+    default:
+      return false;
+  }
+}
+
 function checkForegroundAttendeeHold(
   payload: CalendarAttendeeNotificationFields,
   hasAttendees: boolean,

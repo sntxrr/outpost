@@ -14,39 +14,39 @@ import {
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   ActivityIndicator,
-  Modal,
   Pressable,
-  ScrollView,
   StyleSheet,
   Text,
-  TextInput,
   View,
 } from 'react-native';
-import { KeyboardAvoidingView } from 'react-native-keyboard-controller';
-import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { addCivilDays } from '@/calendar-primitives';
 import { useResponsiveLayout } from '@/layout';
 import { openInAppLink } from '@/navigation';
 import type { TaskLinkInputPayload, TaskLinkKind } from '@/queue';
 import { useCalendarOccurrencesQuery } from '@/screens/calendar';
-import { MODAL_SUPPORTED_ORIENTATIONS, shadowTokenToStyle } from '@/surfaces';
+import {
+  SingleLineSearchInput,
+  SwipeDismissSheet,
+  SwipeDismissSheetScrollView,
+} from '@/surfaces';
 import {
   chromeMetrics as designChromeMetrics,
-  overlayScrim,
   useTheme,
 } from '@/theme';
 
 import type { TaskWaitingContactCandidate } from './TaskWaitingOnPicker';
 import type { TaskLinkResource, TaskResource } from './types';
 
-type LinkPickerTab = 'task' | 'event' | 'contact' | 'email';
+type LinkPickerTab = 'task' | 'event' | 'contact' | 'email' | 'note' | 'file';
 
 const LINK_PICKER_TABS: readonly { readonly id: LinkPickerTab; readonly label: string }[] = [
   { id: 'task', label: 'Tasks' },
   { id: 'event', label: 'Calendar' },
   { id: 'contact', label: 'Contacts' },
   { id: 'email', label: 'Email' },
+  { id: 'note', label: 'Notes' },
+  { id: 'file', label: 'Drive' },
 ];
 
 export interface TaskLinkCandidate {
@@ -79,10 +79,6 @@ export interface TaskLinkPickerProps {
   readonly testID?: string;
 }
 
-function isUnbuiltLinkKind(kind: TaskLinkKind): boolean {
-  return kind === 'note' || kind === 'file';
-}
-
 function renderLinkIcon(kind: TaskLinkKind, color: string, size = 13): React.ReactNode {
   switch (kind) {
     case 'task':
@@ -101,12 +97,13 @@ function renderLinkIcon(kind: TaskLinkKind, color: string, size = 13): React.Rea
 }
 
 /**
- * Cross-`App` links section & `"+ Add link"` picker (#1124):
- * - Renders removable link chips (`task`, `event`, `contact`, `email`, `note`, `file`).
- * - Tapping built targets invokes `onOpenLink` / in-app link router (or navigates tasks
- *   in the same sheet); unbuilt Notes/Drive targets stay plain read-only chips until Wave 3.
- * - `"+ Add link"` searches Tasks, Calendar events, Contacts, and Email and saves via
- *   op-based list ops (`executeTaskListOps`).
+ * Cross-`App` links section & `"+ Add link"` picker (#1124 / #1157):
+ * - Renders removable interactive link chips across all six Apps (`task`, `event`, `contact`,
+ *   `email`, `note`, `file`); only deleted targets stay read-only.
+ * - Tapping any live target invokes `onOpenLink` / in-app link router (or navigates tasks
+ *   in the same sheet).
+ * - `"+ Add link"` searches Tasks, Calendar events, Contacts, Email, Notes, and Drive and saves
+ *   via op-based list ops (`executeTaskListOps`).
  */
 export function TaskLinkPicker({
   task,
@@ -124,9 +121,8 @@ export function TaskLinkPicker({
   testID = 'task-links-section',
 }: TaskLinkPickerProps) {
   const layout = useResponsiveLayout();
-  const insets = useSafeAreaInsets();
   const { theme, surface } = useTheme();
-  const { colors, colorMode, radii, shadows, spacing, typography } = theme;
+  const { colors, radii, typography } = theme;
   const effectiveSurface = layout.isPhone ? 'phone' : surface;
 
   const [pickerOpen, setPickerOpen] = useState(false);
@@ -140,7 +136,8 @@ export function TaskLinkPicker({
     readonly queryKey: string;
     readonly items: readonly TaskLinkCandidate[];
     readonly loading: boolean;
-  }>({ queryKey: '', items: [], loading: false });
+    readonly error: string | null;
+  }>({ queryKey: '', items: [], loading: false, error: null });
   const remoteQueryKey = canQueryRemote ? `${activeTab}:${trimmedQuery}` : '';
   const remoteCandidates = useMemo(
     () =>
@@ -149,6 +146,8 @@ export function TaskLinkPicker({
         : EMPTY_LINK_CANDIDATES,
     [remoteQueryKey, remoteState],
   );
+  const remoteError =
+    remoteQueryKey && remoteState.queryKey === remoteQueryKey ? remoteState.error : null;
   const loadingRemote =
     Boolean(remoteQueryKey) &&
     (remoteState.queryKey !== remoteQueryKey || remoteState.loading);
@@ -182,10 +181,31 @@ export function TaskLinkPicker({
     const run = async () => {
       try {
         let items: TaskLinkCandidate[] = [];
+        let errorMessage: string | null = null;
+        const extractSearchError = (
+          res: { readonly response?: { readonly ok?: boolean; readonly status?: number }; readonly error?: unknown },
+          fallback: string,
+        ): string | null => {
+          if (res.response && !res.response.ok) {
+            const errObj =
+              res.error && typeof res.error === 'object'
+                ? (res.error as { readonly detail?: unknown; readonly title?: unknown })
+                : null;
+            if (typeof errObj?.detail === 'string' && errObj.detail.trim()) {
+              return errObj.detail.trim();
+            }
+            if (typeof errObj?.title === 'string' && errObj.title.trim()) {
+              return errObj.title.trim();
+            }
+            return fallback;
+          }
+          return null;
+        };
         if (activeTab === 'task') {
           const res = await apiClient.GET('/api/v1/tasks/search', {
             params: { query: { q, timezone, limit: 15 } },
           });
+          errorMessage = extractSearchError(res, 'Could not search tasks right now.');
           items = (res.data?.items ?? [])
             .filter((item) => item.id !== task.id)
             .map((item) => ({
@@ -199,6 +219,7 @@ export function TaskLinkPicker({
           const res = await apiClient.GET('/api/v1/calendar/search', {
             params: { query: { q, limit: 15 } },
           });
+          errorMessage = extractSearchError(res, 'Could not search calendar right now.');
           items = (res.data?.items ?? []).map((item) => ({
             kind: 'event' as const,
             targetId: item.id,
@@ -210,6 +231,7 @@ export function TaskLinkPicker({
           const res = await apiClient.GET('/api/v1/contacts/search', {
             params: { query: { q, limit: 15 } },
           });
+          errorMessage = extractSearchError(res, 'Could not search contacts right now.');
           items = (res.data?.items ?? []).map((item) => ({
             kind: 'contact' as const,
             targetId: item.id,
@@ -223,6 +245,7 @@ export function TaskLinkPicker({
           const res = await apiClient.GET('/api/v1/mail/search', {
             params: { query: { q, limit: 15 } },
           });
+          errorMessage = extractSearchError(res, 'Could not search emails right now.');
           items = (res.data?.items ?? []).map((item) => ({
             kind: 'email' as const,
             targetId: item.id,
@@ -231,13 +254,40 @@ export function TaskLinkPicker({
             accountId: item.account_id,
             threadId: item.thread_id,
           }));
+        } else if (activeTab === 'note') {
+          const res = await apiClient.GET('/api/v1/notes/search', {
+            params: { query: { q, limit: 15 } },
+          });
+          errorMessage = extractSearchError(res, 'Could not search notes right now.');
+          items = (res.data?.items ?? []).map((item) => ({
+            kind: 'note' as const,
+            targetId: item.id,
+            title: item.title_highlight?.text || item.title || 'Untitled Note',
+            subtitle: item.path,
+          }));
+        } else if (activeTab === 'file') {
+          const res = await apiClient.GET('/api/v1/drive/search', {
+            params: { query: { q, limit: 15 } },
+          });
+          errorMessage = extractSearchError(res, 'Could not search Drive right now.');
+          items = (res.data?.items ?? []).map((item) => ({
+            kind: 'file' as const,
+            targetId: item.id,
+            title: item.name,
+            subtitle: item.path,
+          }));
         }
         if (!cancelled) {
-          setRemoteState({ queryKey: remoteQueryKey, items, loading: false });
+          setRemoteState({ queryKey: remoteQueryKey, items, loading: false, error: errorMessage });
         }
       } catch {
         if (!cancelled) {
-          setRemoteState({ queryKey: remoteQueryKey, items: [], loading: false });
+          setRemoteState({
+            queryKey: remoteQueryKey,
+            items: [],
+            loading: false,
+            error: 'Could not search right now.',
+          });
         }
       }
     };
@@ -321,7 +371,7 @@ export function TaskLinkPicker({
 
   const handlePressLinkChip = useCallback(
     (link: TaskLinkResource) => {
-      if (link.status === 'deleted' || isUnbuiltLinkKind(link.kind)) {
+      if (link.status === 'deleted') {
         return;
       }
       if (link.kind === 'task' && onNavigateTask && !onOpenLink) {
@@ -348,6 +398,14 @@ export function TaskLinkPicker({
         openInAppLink(`outpost-item://task/${encodeURIComponent(link.target_id)}`, {
           label: link.title,
         });
+      } else if (link.kind === 'note') {
+        openInAppLink(`outpost-item://note/${encodeURIComponent(link.target_id)}`, {
+          label: link.title,
+        });
+      } else if (link.kind === 'file') {
+        openInAppLink(`outpost-item://file/${encodeURIComponent(link.target_id)}`, {
+          label: link.title,
+        });
       }
     },
     [onNavigateTask, onOpenLink],
@@ -360,10 +418,6 @@ export function TaskLinkPicker({
         ? radii.sm
         : radii.pill;
   const controlRadius = effectiveSurface === 'flat' ? radii.xs : radii.md;
-  const modalShadow =
-    effectiveSurface === 'inset' || effectiveSurface === 'hybrid'
-      ? shadowTokenToStyle(shadows.shadowOverlay)
-      : undefined;
 
   return (
     <View testID={testID} style={styles.section}>
@@ -404,12 +458,7 @@ export function TaskLinkPicker({
           {links.map((link) => {
             const key = `${link.kind}:${link.target_id}`;
             const isDeleted = link.status === 'deleted';
-            const isReadOnly = isDeleted || isUnbuiltLinkKind(link.kind);
-            const iconColor = isDeleted
-              ? colors.textMuted
-              : isUnbuiltLinkKind(link.kind)
-                ? colors.textSecondary
-                : colors.accentText;
+            const iconColor = isDeleted ? colors.textMuted : colors.accentText;
             const displayLabel =
               link.kind === 'task' && link.task_ref
                 ? `${link.task_ref} · ${link.title}`
@@ -426,14 +475,14 @@ export function TaskLinkPicker({
                     borderColor: isDeleted
                       ? colors.borderHairline
                       : colors.borderStrong,
-                    backgroundColor: isReadOnly
+                    backgroundColor: isDeleted
                       ? colors.bgSubtle
                       : colors.bgElevated,
                     opacity: isDeleted ? 0.65 : 1,
                   },
                 ]}
               >
-                {isReadOnly ? (
+                {isDeleted ? (
                   <View
                     testID={`task-link-readonly-${link.kind}-${link.target_id}`}
                     style={styles.chipBody}
@@ -445,10 +494,8 @@ export function TaskLinkPicker({
                         typography.caption,
                         styles.chipText,
                         {
-                          color: isDeleted
-                            ? colors.textMuted
-                            : colors.textSecondary,
-                          textDecorationLine: isDeleted ? 'line-through' : 'none',
+                          color: colors.textMuted,
+                          textDecorationLine: 'line-through',
                         },
                       ]}
                     >
@@ -502,208 +549,171 @@ export function TaskLinkPicker({
         </Text>
       )}
 
-      {/* + Add Link Picker Modal */}
-      <Modal
+      {/* + Add Link picker: swipe down, tap outside, or Back to close. */}
+      <SwipeDismissSheet
         visible={pickerOpen}
-        transparent
-        animationType="fade"
-        supportedOrientations={MODAL_SUPPORTED_ORIENTATIONS}
-        onRequestClose={() => setPickerOpen(false)}
+        onDismiss={() => setPickerOpen(false)}
+        backdropAccessibilityLabel="Close Add link picker"
+        testID="task-link-picker"
+        sheetTestID="task-link-picker-modal"
       >
-        <KeyboardAvoidingView behavior="padding" style={styles.keyboardRoot}>
-          <Pressable
-            testID="task-link-picker-backdrop"
-            onPress={() => setPickerOpen(false)}
+        <View
+          style={[styles.modalHeader, { borderBottomColor: colors.borderHairline }]}
+        >
+          <Link2 size={16} color={colors.accentText} strokeWidth={2} />
+          <Text
             style={[
-              styles.backdrop,
-              layout.isPhone ? styles.backdropPhone : styles.backdropTablet,
-              { backgroundColor: overlayScrim[colorMode] },
+              typography.bodySemibold,
+              { color: colors.textPrimary, flex: 1 },
             ]}
           >
-            <Pressable
-              testID="task-link-picker-modal"
-              onPress={(e) => e.stopPropagation()}
-              style={[
-                styles.sheet,
-                layout.isPhone ? styles.sheetPhone : styles.sheetTablet,
-                {
-                  backgroundColor:
-                    effectiveSurface === 'inset' ? colors.bgElevated : colors.bgCanvas,
-                  borderColor:
-                    effectiveSurface === 'flat'
-                      ? colors.borderStrong
-                      : colors.borderHairline,
-                  borderTopLeftRadius: effectiveSurface === 'flat' ? radii.xs : radii.sheet,
-                  borderTopRightRadius: effectiveSurface === 'flat' ? radii.xs : radii.sheet,
-                  borderBottomLeftRadius: layout.isPhone
-                    ? 0
-                    : effectiveSurface === 'flat'
-                      ? radii.xs
-                      : radii.sheet,
-                  borderBottomRightRadius: layout.isPhone
-                    ? 0
-                    : effectiveSurface === 'flat'
-                      ? radii.xs
-                      : radii.sheet,
-                  paddingBottom: layout.isPhone
-                    ? Math.max(spacing.md, insets.bottom)
-                    : spacing.md,
-                },
-                modalShadow,
-              ]}
-            >
-              <View
-                style={[styles.modalHeader, { borderBottomColor: colors.borderHairline }]}
-              >
-                <Link2 size={16} color={colors.accentText} strokeWidth={2} />
-                <Text
-                  style={[
-                    typography.bodySemibold,
-                    { color: colors.textPrimary, flex: 1 },
-                  ]}
-                >
-                  Add link
-                </Text>
-                <Pressable
-                  testID="task-link-picker-close"
-                  onPress={() => setPickerOpen(false)}
-                  hitSlop={10}
-                  accessibilityRole="button"
-                  accessibilityLabel="Close Add link picker"
-                >
-                  <X size={18} color={colors.textMuted} strokeWidth={2} />
-                </Pressable>
-              </View>
+            Add link
+          </Text>
+        </View>
 
-              <View style={styles.tabsRow}>
-                {LINK_PICKER_TABS.map((tab) => {
-                  const active = activeTab === tab.id;
-                  return (
-                    <Pressable
-                      key={tab.id}
-                      testID={`task-link-tab-${tab.id}`}
-                      onPress={() => setActiveTab(tab.id)}
-                      accessibilityRole="tab"
-                      accessibilityState={{ selected: active }}
-                      style={[
-                        styles.tabPill,
-                        {
-                          borderRadius: chipRadius,
-                          borderColor: active
-                            ? colors.selectionBorder
-                            : colors.borderHairline,
-                          backgroundColor: active
-                            ? colors.selectionBg
-                            : colors.bgSubtle,
-                        },
-                      ]}
-                    >
-                      <Text
-                        style={[
-                          typography.caption,
-                          { color: active ? colors.accentText : colors.textSecondary },
-                        ]}
-                      >
-                        {tab.label}
-                      </Text>
-                    </Pressable>
-                  );
-                })}
-              </View>
-
-              <View
+        <View style={styles.tabsRow}>
+          {LINK_PICKER_TABS.map((tab) => {
+            const active = activeTab === tab.id;
+            return (
+              <Pressable
+                key={tab.id}
+                testID={`task-link-tab-${tab.id}`}
+                onPress={() => setActiveTab(tab.id)}
+                accessibilityRole="tab"
+                accessibilityLabel={tab.label}
+                accessibilityState={{ selected: active }}
                 style={[
-                  styles.searchBox,
+                  styles.tabPill,
                   {
-                    backgroundColor: colors.bgSubtle,
-                    borderColor: colors.borderHairline,
-                    borderRadius: controlRadius,
+                    borderRadius: chipRadius,
+                    borderColor: active
+                      ? colors.selectionBorder
+                      : colors.borderHairline,
+                    backgroundColor: active
+                      ? colors.selectionBg
+                      : colors.bgSubtle,
                   },
                 ]}
               >
-                <Search size={15} color={colors.textMuted} strokeWidth={2} />
-                <TextInput
-                  testID="task-link-search-input"
-                  value={query}
-                  onChangeText={setQuery}
-                  placeholder={`Search ${LINK_PICKER_TABS.find((t) => t.id === activeTab)?.label ?? 'items'}…`}
-                  placeholderTextColor={colors.textMuted}
-                  autoFocus
-                  style={[typography.body, styles.searchInput, { color: colors.textPrimary }]}
-                />
-              </View>
+                <Text
+                  style={[
+                    typography.caption,
+                    { color: active ? colors.accentText : colors.textSecondary },
+                  ]}
+                >
+                  {tab.label}
+                </Text>
+              </Pressable>
+            );
+          })}
+        </View>
 
-              <ScrollView
-                style={styles.resultsList}
-                contentContainerStyle={styles.resultsContent}
-                keyboardShouldPersistTaps="handled"
-              >
-                {loadingRemote || occurrencesQuery.isLoading ? (
-                  <View style={styles.emptyWrap}>
-                    <ActivityIndicator size="small" color={colors.accent} />
-                  </View>
-                ) : candidates.length > 0 ? (
-                  candidates.map((cand) => (
-                    <Pressable
-                      key={`${cand.kind}:${cand.targetId}`}
-                      testID={`task-link-option-${cand.kind}-${cand.targetId}`}
-                      onPress={() => {
-                        void onAddLink(
-                          { kind: cand.kind, target_id: cand.targetId },
-                          {
-                            title: cand.title,
-                            status: 'live',
-                            ...(cand.taskRef ? { task_ref: cand.taskRef } : {}),
-                            ...(cand.accountId ? { account_id: cand.accountId } : {}),
-                            ...(cand.threadId ? { thread_id: cand.threadId } : {}),
-                            ...(cand.calendarId ? { calendar_id: cand.calendarId } : {}),
-                          },
-                        );
-                        setPickerOpen(false);
-                      }}
-                      accessibilityRole="button"
-                      accessibilityLabel={`Link ${cand.title}`}
-                      style={({ pressed }) => [
-                        styles.optionRow,
-                        {
-                          borderRadius: controlRadius,
-                          backgroundColor: pressed ? colors.bgHover : 'transparent',
-                        },
-                      ]}
-                    >
-                      {renderLinkIcon(cand.kind, colors.accentText, 15)}
-                      <View style={styles.optionCopy}>
-                        <Text
-                          numberOfLines={1}
-                          style={[typography.body, { color: colors.textPrimary }]}
-                        >
-                          {cand.taskRef ? `${cand.taskRef} · ${cand.title}` : cand.title}
-                        </Text>
-                        {cand.subtitle ? (
-                          <Text
-                            numberOfLines={1}
-                            style={[typography.micro, { color: colors.textMuted }]}
-                          >
-                            {cand.subtitle}
-                          </Text>
-                        ) : null}
-                      </View>
-                    </Pressable>
-                  ))
-                ) : (
-                  <View style={styles.emptyWrap}>
-                    <Text style={[typography.caption, { color: colors.textMuted }]}>
-                      {activeTab === 'email' && !query.trim()
-                        ? 'Type to search emails'
-                        : 'No matching items found'}
-                    </Text>
-                  </View>
-                )}
-              </ScrollView>
+        <View
+          style={[
+            styles.searchBox,
+            {
+              backgroundColor: colors.bgSubtle,
+              borderColor: colors.borderHairline,
+              borderRadius: controlRadius,
+            },
+          ]}
+        >
+          <Search size={15} color={colors.textMuted} strokeWidth={2} />
+          <SingleLineSearchInput
+            testID="task-link-search-input"
+            value={query}
+            onChangeText={setQuery}
+            placeholder={`Search ${LINK_PICKER_TABS.find((t) => t.id === activeTab)?.label ?? 'items'}…`}
+            placeholderTextColor={colors.textMuted}
+            accessibilityLabel={`Search ${LINK_PICKER_TABS.find((t) => t.id === activeTab)?.label ?? 'items'}`}
+            returnKeyType="search"
+            autoFocus
+            style={[typography.body, { color: colors.textPrimary }]}
+          />
+          {query.length > 0 ? (
+            <Pressable
+              testID="task-link-search-clear"
+              onPress={() => setQuery('')}
+              hitSlop={6}
+              accessibilityRole="button"
+              accessibilityLabel="Clear search"
+            >
+              <X size={14} color={colors.textMuted} strokeWidth={2} />
             </Pressable>
-          </Pressable>
-        </KeyboardAvoidingView>
-      </Modal>
+          ) : null}
+        </View>
+
+        <SwipeDismissSheetScrollView
+          style={styles.resultsList}
+          contentContainerStyle={styles.resultsContent}
+          keyboardShouldPersistTaps="handled"
+        >
+          {loadingRemote || occurrencesQuery.isLoading ? (
+            <View style={styles.emptyWrap}>
+              <ActivityIndicator size="small" color={colors.accent} />
+            </View>
+          ) : candidates.length > 0 ? (
+            candidates.map((cand) => (
+              <Pressable
+                key={`${cand.kind}:${cand.targetId}`}
+                testID={`task-link-option-${cand.kind}-${cand.targetId}`}
+                onPress={() => {
+                  void onAddLink(
+                    { kind: cand.kind, target_id: cand.targetId },
+                    {
+                      title: cand.title,
+                      status: 'live',
+                      ...(cand.taskRef ? { task_ref: cand.taskRef } : {}),
+                      ...(cand.accountId ? { account_id: cand.accountId } : {}),
+                      ...(cand.threadId ? { thread_id: cand.threadId } : {}),
+                      ...(cand.calendarId ? { calendar_id: cand.calendarId } : {}),
+                    },
+                  );
+                  setPickerOpen(false);
+                }}
+                accessibilityRole="button"
+                accessibilityLabel={`Link ${cand.title}`}
+                style={({ pressed }) => [
+                  styles.optionRow,
+                  {
+                    borderRadius: controlRadius,
+                    backgroundColor: pressed ? colors.bgHover : 'transparent',
+                  },
+                ]}
+              >
+                {renderLinkIcon(cand.kind, colors.accentText, 15)}
+                <View style={styles.optionCopy}>
+                  <Text
+                    numberOfLines={1}
+                    style={[typography.body, { color: colors.textPrimary }]}
+                  >
+                    {cand.taskRef ? `${cand.taskRef} · ${cand.title}` : cand.title}
+                  </Text>
+                  {cand.subtitle ? (
+                    <Text
+                      numberOfLines={1}
+                      style={[typography.micro, { color: colors.textMuted }]}
+                    >
+                      {cand.subtitle}
+                    </Text>
+                  ) : null}
+                </View>
+              </Pressable>
+            ))
+          ) : (
+            <View style={styles.emptyWrap}>
+              <Text style={[typography.caption, { color: colors.textMuted }]}>
+                {remoteError
+                  ? remoteError
+                  : (activeTab === 'email' || activeTab === 'note' || activeTab === 'file') &&
+                      !query.trim()
+                    ? `Type to search ${LINK_PICKER_TABS.find((t) => t.id === activeTab)?.label.toLowerCase() ?? 'items'}`
+                    : 'No matching items found'}
+              </Text>
+            </View>
+          )}
+        </SwipeDismissSheetScrollView>
+      </SwipeDismissSheet>
     </View>
   );
 }
@@ -762,32 +772,6 @@ const styles = StyleSheet.create({
   removeBtn: {
     padding: 2,
   },
-  keyboardRoot: {
-    flex: 1,
-  },
-  backdrop: {
-    flex: 1,
-  },
-  backdropPhone: {
-    justifyContent: 'flex-end',
-  },
-  backdropTablet: {
-    justifyContent: 'center',
-    alignItems: 'center',
-    padding: 24,
-  },
-  sheet: {
-    borderWidth: 1,
-    overflow: 'hidden',
-    maxHeight: '82%',
-  },
-  sheetPhone: {
-    width: '100%',
-  },
-  sheetTablet: {
-    width: '100%',
-    maxWidth: 480,
-  },
   modalHeader: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -819,10 +803,6 @@ const styles = StyleSheet.create({
     paddingHorizontal: 10,
     borderWidth: 1,
     minHeight: designChromeMetrics.touchTargetMin,
-  },
-  searchInput: {
-    flex: 1,
-    paddingVertical: 8,
   },
   resultsList: {
     maxHeight: 320,

@@ -1,8 +1,16 @@
 export {
   AttachmentBar,
+  MAIL_SAVE_TO_DRIVE_MEMORY_KEY,
   formatAttachmentSize,
   type AttachmentBarProps,
 } from './AttachmentBar';
+export {
+  attachDriveFileToDraft,
+  extractMailDriveProblemDetail,
+  saveAllMailAttachmentsToDrive,
+  saveMailPartToDrive,
+  type DriveAttachOutcome,
+} from './mail-drive-api';
 export { EmailBulkBar, type EmailBulkBarProps } from './EmailBulkBar';
 export { EmailDrawerContent, type EmailDrawerContentProps } from './EmailDrawerContent';
 export { EmailListPane, type EmailListPaneProps } from './EmailListPane';
@@ -46,6 +54,7 @@ export {
   type UseMailPreferencesOptions,
 } from './mail-preferences';
 export {
+  EMPTY_SENDER_PHOTOS,
   MAIL_QUERY_KEYS,
   MAX_SENDER_PHOTO_BATCH,
   UNIFIED_VIEW_ITEMS,
@@ -67,6 +76,7 @@ export {
   folderDisplayLabel,
   followUpDrawerBadge,
   formatEmailTimestamp,
+  getSenderPhotoEntry,
   groupEmailListItems,
   hydrateMailListIntoSearchIndex,
   indexSenderPhotos,
@@ -81,7 +91,7 @@ export {
   normalizeConversationSummary,
   normalizeMessageSummary,
   normalizeSenderEmail,
-  normalizeSenderPhotoMap,
+  normalizeSenderPhotoRecord,
   orderMailViews,
   renameCustomMailFolder,
   resolveConfiguredSwipeAction,
@@ -130,6 +140,7 @@ export {
   type ResolvedSwipeAction,
   type SenderPhoto,
   type SenderPhotoBatch,
+  type SenderPhotoRecord,
   type SenderPhotoTarget,
   type ShouldStartRowSwipeInput,
   type SnoozePreset,

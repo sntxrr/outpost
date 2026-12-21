@@ -73,6 +73,20 @@ import {
   createLiveAppearanceSyncController,
   type LiveAppearanceSyncController,
 } from '../screens/settings/appearance-sync';
+import { clearDrivePickerMemory } from '../screens/drive/drive-picker-memory';
+import {
+  createDriveTransferManager,
+  createNativeOutpostTusTransportIfAvailable,
+  isAvailableOfflineSyncChange,
+  type DriveTransferManager,
+} from '../screens/drive/drive-transfer-manager';
+import type { DriveUploadLimits, NetworkKind } from '../screens/drive/drive-transfer-policy';
+import {
+  DRIVE_PREFERENCES_QUERY_KEY,
+  invalidateDriveQueries,
+  type DrivePreferences,
+} from '../screens/drive/drive-queries';
+import { registerBackgroundAvailableOffline } from '../screens/drive/drive-offline-handlers';
 import {
   cancelAllWaitingMailReminders,
   createExpoBackgroundMailTaskAdapter,
@@ -84,8 +98,12 @@ import {
   registerBackgroundMailSendTask,
   registerCalendarReplayRules,
   registerMailReplayRules,
+  registerNoteReplayRules,
   registerTaskReplayRules,
+  BACKGROUND_REFRESH_LOCK_TIMEOUT_MS,
+  createBackgroundReplayGate,
   setActiveBackgroundMailSendProvider,
+  setActiveBackgroundRefreshProvider,
   unregisterBackgroundMailSendTask,
   type BackgroundMailSendTaskAdapter,
   type PendingChangesEngine,
@@ -95,19 +113,30 @@ import {
 } from '../queue';
 import {
   attachQueryCachePersistence,
+  createAutomaticFileCache,
+  createDeviceSettingsStore,
+  createDurableAvailableOfflineStore,
+  DEVICE_SETTING_KEYS,
   createDurableMailStagingStore,
+  createDurableNotesStagingStore,
+  createDurableUploadJobsStore,
   createDurableWave2StagingStore,
   createExpoBinaryFileStore,
   createExpoSqliteDriver,
   createExpoStorageFilesystem,
   createExpoTextFileStore,
+  createOfflineNotesHydrator,
   getDefaultExpoStorageRoots,
   hydrateQueryClientFromCache,
+  joinStoragePath,
   openMobileStorage,
+  type AutomaticFileCache,
   type BinaryFileStore,
   type DurableMailStagingStore,
+  type DurableNotesStagingStore,
   type DurableWave2StagingStore,
   type MobileStorage,
+  type OfflineNotesHydrator,
   type QueryCachePersistenceHandle,
   type SqliteDatabaseDriver,
   type StorageFilesystem,
@@ -116,11 +145,16 @@ import {
 } from '../storage';
 import {
   classifyReachabilityFailure,
+  composeInvalidationRegistries,
   createInstanceReachabilityTracker,
   createMobileSyncEngine,
   createPreferencesInvalidationRegistry,
+  invalidateDefaultQueriesForChange,
+  runBackgroundReadPrefetch,
+  runDeltaCatchUp,
   type InstanceReachabilityTracker,
   type MobileSyncEngine,
+  type SyncChangeItem,
 } from '../sync';
 import {
   ThemeProvider,
@@ -158,6 +192,28 @@ import {
   type MobileRuntimeContextValue,
   type MobileUserProfile,
 } from './mobile-runtime-context';
+
+function resolveNativeTransferStorageDirs(roots: StorageRootPaths): string[] {
+  const base = roots.persistentBaseDir.replace(/\/+$/, '');
+  const slashIdx = base.lastIndexOf('/');
+  const parent = slashIdx > 0 ? base.slice(0, slashIdx) : null;
+  const dirs = new Set<string>();
+  // Android fallback (filesDir) + generic persistent root
+  dirs.add(joinStoragePath(base, 'outpost-transfers'));
+  dirs.add(joinStoragePath(base, 'outpost-offline'));
+  if (parent) {
+    if (Platform.OS === 'ios') {
+      // iOS TransferPaths.swift uses Library/Application Support/{outpost-transfers,outpost-offline}
+      dirs.add(joinStoragePath(parent, 'Library', 'Application Support', 'outpost-transfers'));
+      dirs.add(joinStoragePath(parent, 'Library', 'Application Support', 'outpost-offline'));
+    } else if (Platform.OS === 'android') {
+      // Android TransferPaths.kt uses noBackupFilesDir/{outpost-transfers,outpost-offline}
+      dirs.add(joinStoragePath(parent, 'no_backup', 'outpost-transfers'));
+      dirs.add(joinStoragePath(parent, 'no_backup', 'outpost-offline'));
+    }
+  }
+  return [...dirs];
+}
 
 const DEFAULT_AUTH_SESSION: AuthSessionProvider = {
   state: { status: 'signed_out', reason: 'initial' },
@@ -304,6 +360,8 @@ export interface LiveMobileRuntimeConfig {
   readonly enableBackgroundMailTask?: boolean;
   /** Eagerly pre-cache all Contacts (list + full detail records) on sign-in (default `true`). */
   readonly enableContactsPrefetch?: boolean;
+  /** Eagerly hydrate offline Markdown note text (`500 MiB` store) on sign-in & cache rebuilds (default `true`). */
+  readonly enableNotesPrefetch?: boolean;
   /** Injectable `expo-background-task` / `expo-task-manager` adapter for tests. */
   readonly backgroundTaskAdapter?: BackgroundMailSendTaskAdapter;
   /** Injectable `expo-notifications` adapter for contextual ~2h waiting-mail reminders. */
@@ -588,6 +646,14 @@ function createRuntimeApiFetch(options: {
 }
 
 /**
+ * Raised `gcTime` for the default mobile `QueryClient` so persisted Calendar,
+ * Tasks, Notes, Drive, Mail, and Contacts snapshots stay hydrated in memory
+ * offline instead of being garbage-collected after TanStack Query's 5-minute
+ * default (Spec #1132 / Ticket #1141).
+ */
+export const OFFLINE_PERSISTED_QUERY_GC_TIME_MS = 24 * 60 * 60 * 1000;
+
+/**
  * Root composition boundary for Stage B mobile adapters.
  * Keeps auth (#1042/#1043), storage & TanStack Query (#1044), sync & offline
  * reachability (#1045), Pending Changes (#1046), and final Settings/wipe wiring (#1047)
@@ -609,8 +675,28 @@ export function RootProviders({
   liveRuntime,
 }: RootProvidersProps) {
   const isLiveMode = enableLiveRuntime || liveRuntime !== undefined;
-  const [defaultQueryClient] = useState(() => new QueryClient());
+  const [defaultQueryClient] = useState(
+    () =>
+      new QueryClient({
+        defaultOptions: {
+          queries: {
+            gcTime: OFFLINE_PERSISTED_QUERY_GC_TIME_MS,
+          },
+        },
+      }),
+  );
   const queryClient = providedQueryClient ?? defaultQueryClient;
+
+  // Release any pending TanStack Query GC timers owned by the internal default
+  // QueryClient when RootProviders unmounts.
+  useEffect(() => {
+    if (providedQueryClient) {
+      return;
+    }
+    return () => {
+      defaultQueryClient.clear();
+    };
+  }, [defaultQueryClient, providedQueryClient]);
 
   // Terminal-wipe coordinator:
   // - Orders participants by stage (credentials -> storage -> cache -> cleanup) so
@@ -738,10 +824,14 @@ export function RootProviders({
   );
   const [liveAuthState, setLiveAuthState] = useState<AuthSessionState>({ status: 'loading' });
   const [liveStorage, setLiveStorage] = useState<MobileStorage | null>(null);
+  const [liveAutomaticFileCache, setLiveAutomaticFileCache] =
+    useState<AutomaticFileCache | null>(null);
   const [liveMailStagingStore, setLiveMailStagingStore] =
     useState<DurableMailStagingStore | null>(null);
   const [liveWave2StagingStore, setLiveWave2StagingStore] =
     useState<DurableWave2StagingStore | null>(null);
+  const [liveNotesStagingStore, setLiveNotesStagingStore] =
+    useState<DurableNotesStagingStore | null>(null);
   const [liveSyncEngine, setLiveSyncEngine] = useState<MobileSyncEngine | null>(null);
   const [liveQueueEngine, setLiveQueueEngine] = useState<PendingChangesEngine | null>(null);
   const [liveWaitingMailReminder, setLiveWaitingMailReminder] =
@@ -752,8 +842,27 @@ export function RootProviders({
 
   const liveAuthStoreRef = useRef<OutpostAuthStore | null>(null);
   const liveStorageRef = useRef<MobileStorage | null>(null);
+  const liveAutomaticFileCacheRef = useRef<AutomaticFileCache | null>(null);
+  const liveNotesHydratorRef = useRef<OfflineNotesHydrator | null>(null);
+  // The signed-in API client for background refresh steps (set once it exists).
+  const wiredApiClientRef = useRef<OutpostApiClient | null>(null);
+  const liveDriveTransferManagerRef = useRef<DriveTransferManager | null>(null);
+  const [liveDriveTransferManager, setLiveDriveTransferManager] =
+    useState<DriveTransferManager | null>(null);
+  // Available Offline marks made outside the Drive tab (a Drive overlay from a link,
+  // Search, Notes) still download, and unmarks still clean up, before Drive ever opens.
+  useEffect(() => {
+    if (!liveDriveTransferManager) return undefined;
+    return registerBackgroundAvailableOffline(liveDriveTransferManager, {
+      getShowHidden: () =>
+        queryClient.getQueryData<DrivePreferences | null>(DRIVE_PREFERENCES_QUERY_KEY)?.show_hidden_files ?? false,
+    });
+  }, [liveDriveTransferManager, queryClient]);
+  const liveDriveLimitsRef = useRef<DriveUploadLimits | null>(null);
+  const liveNetworkKindRef = useRef<NetworkKind>('unknown');
   const liveMailStagingStoreRef = useRef<DurableMailStagingStore | null>(null);
   const liveWave2StagingStoreRef = useRef<DurableWave2StagingStore | null>(null);
+  const liveNotesStagingStoreRef = useRef<DurableNotesStagingStore | null>(null);
   const livePersistenceRef = useRef<QueryCachePersistenceHandle | null>(null);
   const liveSyncEngineRef = useRef<MobileSyncEngine | null>(null);
   const liveQueueEngineRef = useRef<PendingChangesEngine | null>(null);
@@ -815,6 +924,17 @@ export function RootProviders({
         }
         try {
           const initial = await Network.getNetworkStateAsync();
+          if (!cancelled) {
+            const netType = String(initial.type ?? '').toLowerCase();
+            liveNetworkKindRef.current =
+              netType === 'wifi'
+                ? 'wifi'
+                : netType === 'ethernet'
+                  ? 'ethernet'
+                  : netType === 'cellular'
+                    ? 'cellular'
+                    : 'unknown';
+          }
           if (!cancelled && typeof initial.isConnected === 'boolean') {
             reachabilityTracker.setOsNetworkConnected(
               initial.isConnected && initial.isInternetReachable !== false,
@@ -828,6 +948,22 @@ export function RootProviders({
         }
         if (typeof Network.addNetworkStateListener === 'function') {
           subscription = Network.addNetworkStateListener((state) => {
+            const netType = String(state.type ?? '').toLowerCase();
+            const nextKind: NetworkKind =
+              netType === 'wifi'
+                ? 'wifi'
+                : netType === 'ethernet'
+                  ? 'ethernet'
+                  : netType === 'cellular'
+                    ? 'cellular'
+                    : 'unknown';
+            const prevKind = liveNetworkKindRef.current;
+            liveNetworkKindRef.current = nextKind;
+            if (nextKind !== prevKind && (nextKind === 'wifi' || nextKind === 'ethernet')) {
+              void liveDriveTransferManagerRef.current
+                ?.onNetworkKindChange(nextKind)
+                .catch(() => undefined);
+            }
             if (typeof state.isConnected === 'boolean') {
               const prevOsConnected = reachabilityTracker.getOsNetworkConnected();
               const osConnected = state.isConnected && state.isInternetReachable !== false;
@@ -982,9 +1118,19 @@ export function RootProviders({
             if (queue) {
               await queue.stop();
             }
+
+            const driveTransfers = liveDriveTransferManagerRef.current;
+            liveDriveTransferManagerRef.current = null;
+            setLiveDriveTransferManager(null);
+            if (driveTransfers) {
+              await driveTransfers.cancelAll().catch(() => undefined);
+              await driveTransfers.dispose().catch(() => undefined);
+            }
           },
+          getTransferStagingDirs: () => resolveNativeTransferStorageDirs(roots),
           unregisterBackgroundTasks: async () => {
             setActiveBackgroundMailSendProvider(null);
+            setActiveBackgroundRefreshProvider(null);
             const activeCfg = liveRuntimeConfigRef.current;
             const bgAdapter =
               activeCfg?.backgroundTaskAdapter ?? createExpoBackgroundMailTaskAdapter();
@@ -1018,6 +1164,8 @@ export function RootProviders({
             clearDraftImagePreviewCache();
             resetComposerBus();
             resetSessionDismissedUnsubscribes();
+            clearDrivePickerMemory();
+            liveDriveLimitsRef.current = null;
             reachabilityTracker?.reset();
           },
         });
@@ -1262,6 +1410,10 @@ export function RootProviders({
   const effectiveApiClient =
     providedApiClient !== undefined ? providedApiClient : wiredApiClient;
 
+  useEffect(() => {
+    wiredApiClientRef.current = wiredApiClient;
+  }, [wiredApiClient]);
+
   // L2: Retry credential unlock when phone booted before first unlock
   // (`temporarily_unavailable`), both on manual tap and automatically on foreground resume.
   const retryCredentialUnlock = useCallback(async () => {
@@ -1366,6 +1518,12 @@ export function RootProviders({
         capsRes?.response.ok && Array.isArray(capsRes.data?.capabilities)
           ? capsRes.data.capabilities
           : [];
+      if (capsRes?.response.ok && capsRes.data?.limits) {
+        liveDriveLimitsRef.current = {
+          maxSimpleUploadBytes: capsRes.data.limits.max_simple_upload_bytes,
+          tusChunkBytes: capsRes.data.limits.tus_chunk_bytes,
+        };
+      }
       const mergedCaps = mergeCapabilities(metaCaps, userCaps);
 
       const isSameSession = () => {
@@ -1696,16 +1854,22 @@ export function RootProviders({
 
     let cancelled = false;
     let openedStorage: MobileStorage | null = null;
+    let automaticFileCache: AutomaticFileCache | null = null;
+    let detachAuthImageRebuild: (() => void) | null = null;
+    let detachHeldBackResume: (() => void) | null = null;
     let mailStagingStore: DurableMailStagingStore | null = null;
     let wave2StagingStore: DurableWave2StagingStore | null = null;
+    let notesStagingStore: DurableNotesStagingStore | null = null;
     let unregisterMailRules: (() => void) | null = null;
     let unregisterCalendarRules: (() => void) | null = null;
     let unregisterTaskRules: (() => void) | null = null;
+    let unregisterNoteRules: (() => void) | null = null;
     let detachWaitingReminder: (() => void) | null = null;
     let waitingReminder: WaitingMailReminderController | null = null;
     let persistenceHandle: QueryCachePersistenceHandle | null = null;
     let syncEngine: MobileSyncEngine | null = null;
     let queueEngine: PendingChangesEngine | null = null;
+    let driveTransferManager: DriveTransferManager | null = null;
     let startPromise: Promise<void> | null = null;
     let teardownPromise: Promise<void> | null = null;
 
@@ -1737,6 +1901,24 @@ export function RootProviders({
 
       openedStorage = storage;
       liveStorageRef.current = storage;
+
+      automaticFileCache = createAutomaticFileCache({
+        cacheStore: storage.cache,
+        automaticCacheDir: storage.layout.automaticCacheDir,
+        filesystem,
+        binaryFiles: binaryFileStore,
+        onEvict: (evictedKeys) => {
+          if (evictedKeys.some((key) => key.startsWith('scoped:auth-images/'))) {
+            clearAuthorizedImageCache();
+          }
+        },
+      });
+      liveAutomaticFileCacheRef.current = automaticFileCache;
+      detachAuthImageRebuild = storage.onCacheRebuild(() => {
+        clearAuthorizedImageCache();
+      });
+      // Reconcile any pre-mount fallback writes or crash-leftover orphans on startup.
+      void automaticFileCache.reconcile().catch(() => undefined);
 
       // Instant cached startup BEFORE network fetch (ADR-0036).
       await hydrateQueryClientFromCache(queryClient, storage.cache).catch(() => undefined);
@@ -1776,6 +1958,26 @@ export function RootProviders({
         },
       };
 
+      const prefsRegistry = createPreferencesInvalidationRegistry((change) => {
+        void liveAppearanceSyncRef.current?.sync({ syncChange: change });
+      });
+      const handleNotesOrDriveDelta = (qc: QueryClient, change: SyncChangeItem) => {
+        invalidateDefaultQueriesForChange(qc, change);
+        liveNotesHydratorRef.current?.queueSyncChanges([change]);
+        // A Note edited elsewhere inside an Available Offline folder refreshes too.
+        if (isAvailableOfflineSyncChange(change)) {
+          void liveDriveTransferManagerRef.current?.syncFromDriveChanges([change]).catch(() => undefined);
+        }
+      };
+      const notesDeltaRegistry = {
+        notes: handleNotesOrDriveDelta,
+        drive: handleNotesOrDriveDelta,
+      };
+      const syncInvalidationRegistry = composeInvalidationRegistries(
+        prefsRegistry,
+        notesDeltaRegistry,
+      );
+
       syncEngine = createMobileSyncEngine({
         instanceUrl: signedInInstanceUrl,
         cacheStore: storage.cache,
@@ -1785,9 +1987,7 @@ export function RootProviders({
         reachability: reachabilityTracker,
         fetchImpl,
         protocolRevision,
-        invalidationRegistry: createPreferencesInvalidationRegistry((change) => {
-          void liveAppearanceSyncRef.current?.sync({ syncChange: change });
-        }),
+        invalidationRegistry: syncInvalidationRegistry,
         onRebuildCache: () => storage.rebuildCache(),
         onAppTooOld: (details) => {
           liveAuthStore.markAppTooOld(details);
@@ -1826,6 +2026,17 @@ export function RootProviders({
       unregisterTaskRules = registerTaskReplayRules(queueRegistry, {
         stagingStore: wave2StagingStore,
         durableStore: storage.durable,
+        getCapabilities: () => {
+          const authState = liveAuthStore.getState();
+          return authState.status === 'signed_in' ? authState.capabilities : [];
+        },
+      });
+      notesStagingStore = createDurableNotesStagingStore({
+        durableStore: storage.durable,
+      });
+      unregisterNoteRules = registerNoteReplayRules(queueRegistry, {
+        stagingStore: notesStagingStore,
+        durableStore: storage.durable,
       });
 
       const notificationsAdapter =
@@ -1834,11 +2045,21 @@ export function RootProviders({
         adapter: notificationsAdapter,
       });
 
+      // While a background wakeup runs (and until its flush settles), this queue
+      // replays only safe, non-sending changes; the rest replays once the app is
+      // in front again. Queued mail goes through the send pass.
+      const backgroundGate = createBackgroundReplayGate({
+        isForeground: () => foregroundLifecycleSource.getState() === 'foreground',
+        resume: () => {
+          void queueEngine?.flush().catch(() => undefined);
+        },
+      });
       queueEngine = createPendingChangesEngine({
         instanceUrl: signedInInstanceUrl,
         durableStore: storage.durable,
         cacheStore: storage.cache,
         registry: queueRegistry,
+        replayFilter: backgroundGate.filter,
         authSession: engineAuthSession,
         reachability: reachabilityTracker,
         fetchImpl,
@@ -1851,12 +2072,59 @@ export function RootProviders({
 
       liveMailStagingStoreRef.current = mailStagingStore;
       liveWave2StagingStoreRef.current = wave2StagingStore;
+      liveNotesStagingStoreRef.current = notesStagingStore;
       liveWaitingMailReminderRef.current = waitingReminder;
       liveSyncEngineRef.current = syncEngine;
       liveQueueEngineRef.current = queueEngine;
+      if (wiredApiClient) {
+        const nativeTransport = await createNativeOutpostTusTransportIfAvailable();
+        // "Allow large transfers over cellular" is saved per device and account
+        // (Settings -> Storage); it is off until the User turns it on.
+        const allowCellularLargeTransfers = await createDeviceSettingsStore({
+          durableStore: storage.durable,
+        })
+          .getBoolean(DEVICE_SETTING_KEYS.allowCellularLargeTransfers, false)
+          .catch(() => false);
+        if (!cancelled) {
+          driveTransferManager = createDriveTransferManager({
+            instanceUrl: signedInInstanceUrl,
+            apiClient: wiredApiClient,
+            durableStore: storage.durable,
+            availableOfflineStore: createDurableAvailableOfflineStore({
+              durableStore: storage.durable,
+            }),
+            uploadJobsStore: createDurableUploadJobsStore({
+              durableStore: storage.durable,
+            }),
+            availableOfflineDir: storage.layout.availableOfflineDir,
+            tusStagingDir: storage.layout.tusStagingDir,
+            filesystem,
+            binaryFiles: binaryFileStore,
+            getAccessToken: () => engineAuthSession.getAccessToken(),
+            getCapabilities: () => {
+              const authState = liveAuthStore.getState();
+              return authState.status === 'signed_in' ? authState.capabilities : [];
+            },
+            getDriveLimits: () => liveDriveLimitsRef.current,
+            getNetworkKind: () => liveNetworkKindRef.current,
+            allowCellularLargeTransfers,
+            protocolRevision,
+            fetchImpl,
+            ...(nativeTransport ? { transport: nativeTransport } : {}),
+            onDriveMutated: () => invalidateDriveQueries(queryClient),
+          });
+          liveDriveTransferManagerRef.current = driveTransferManager;
+          setLiveDriveTransferManager(driveTransferManager);
+          void driveTransferManager.reconcileNativeTransfers().catch(() => undefined);
+        } else {
+          nativeTransport?.dispose?.();
+        }
+      }
       setLiveStorage(storage);
+      setLiveAutomaticFileCache(automaticFileCache);
       setLiveMailStagingStore(mailStagingStore);
       setLiveWave2StagingStore(wave2StagingStore);
+      setLiveNotesStagingStore(notesStagingStore);
       setLiveWaitingMailReminder(waitingReminder);
       setLiveSyncEngine(syncEngine);
       setLiveQueueEngine(queueEngine);
@@ -1911,6 +2179,112 @@ export function RootProviders({
         };
       });
 
+      detachHeldBackResume = foregroundLifecycleSource.subscribe((next) => {
+        if (next === 'foreground') {
+          backgroundGate.onForeground();
+        }
+      });
+
+      // Unified background refresh (#1158): while this runtime is in memory, each
+      // wakeup also catches up on server changes, refreshes the text the User sees
+      // first, and flushes Pending Changes before the queued-mail send pass.
+      setActiveBackgroundRefreshProvider(() => {
+        if (cancelled || liveStorageRef.current !== storage) {
+          return null;
+        }
+        return {
+          begin: () => {
+            backgroundGate.begin();
+            // Sign-in refreshes started by this wakeup's requests (token reads,
+            // 401 retries) give up after 3 seconds; the app in front waits as usual.
+            liveAuthStore.setDefaultLockTimeout?.(() =>
+              backgroundGate.isActive() ? BACKGROUND_REFRESH_LOCK_TIMEOUT_MS : undefined,
+            );
+          },
+          end: () => {
+            backgroundGate.end();
+            liveAuthStore.setDefaultLockTimeout?.(null);
+          },
+          steps: {
+            delta_catch_up: async ({ signal, authSession }) => {
+              const result = await runDeltaCatchUp({
+                instanceUrl: signedInInstanceUrl,
+                cacheStore: storage.cache,
+                queryClient,
+                authSession: { ...engineAuthSession, refreshSession: authSession.refreshSession },
+                fetchImpl,
+                protocolRevision,
+                signal,
+                reachability: reachabilityTracker,
+                invalidationRegistry: syncInvalidationRegistry,
+                onRebuildCache: () => storage.rebuildCache(),
+                onAppTooOld: (details) => {
+                  liveAuthStore.markAppTooOld(details);
+                },
+                onTerminalAuthRejection: handleTerminalRejection,
+              });
+              if (result.status === 'error') {
+                throw new Error('Background catch-up failed');
+              }
+            },
+            read_prefetch: async ({ signal }) => {
+              const apiClient = wiredApiClientRef.current;
+              const stagingStore = notesStagingStore;
+              const [{ createBackgroundPrefetchFetchers }, scratchpad] = await Promise.all([
+                import('../sync/background-prefetch-fetchers'),
+                import('../notes/scratchpad-session'),
+              ]);
+              const result = await runBackgroundReadPrefetch({
+                queryClient,
+                signal,
+                fetcherFor: apiClient
+                  ? createBackgroundPrefetchFetchers({ apiClient, cacheStore: storage.cache, queryClient })
+                  : undefined,
+                refreshScratchpad:
+                  apiClient && stagingStore
+                    ? async () => {
+                        // The same shared session the Scratchpad and Workbench use.
+                        await scratchpad
+                          .getSharedScratchpadSession({
+                            engine: activeQueue,
+                            stagingStore,
+                            transport: scratchpad.createApiScratchpadTransport(apiClient),
+                            cache: scratchpad.createCacheScratchpadOfflineCache(storage.cache),
+                          })
+                          .refresh();
+                      }
+                    : undefined,
+                waitForNotesText: async () => {
+                  await liveNotesHydratorRef.current?.waitForIdle();
+                },
+              });
+              if (result.failedKeys.length > 0) {
+                throw new Error(`Background prefetch could not refresh ${result.failedKeys.length} item(s).`);
+              }
+            },
+            pending_flush: async ({ signal }) => {
+              // The gate stays closed until this flush has really settled, even
+              // if the OS ends the wakeup first.
+              const flushing = backgroundGate.track(activeQueue.flush());
+              await new Promise<void>((resolve, reject) => {
+                const onAbort = () => resolve();
+                signal.addEventListener('abort', onAbort, { once: true });
+                flushing.then(
+                  () => {
+                    signal.removeEventListener('abort', onAbort);
+                    resolve();
+                  },
+                  (error: unknown) => {
+                    signal.removeEventListener('abort', onAbort);
+                    reject(error instanceof Error ? error : new Error(String(error)));
+                  },
+                );
+              });
+            },
+          },
+        };
+      });
+
       if (cfg?.enableBackgroundMailTask !== false) {
         const bgAdapter =
           cfg?.backgroundTaskAdapter ?? createExpoBackgroundMailTaskAdapter();
@@ -1932,10 +2306,17 @@ export function RootProviders({
         await startPromise?.catch(() => undefined);
 
         setActiveBackgroundMailSendProvider(null);
+        setActiveBackgroundRefreshProvider(null);
+        detachHeldBackResume?.();
+        detachHeldBackResume = null;
+        detachAuthImageRebuild?.();
+        detachAuthImageRebuild = null;
         detachWaitingReminder?.();
         detachWaitingReminder = null;
         unregisterTaskRules?.();
         unregisterTaskRules = null;
+        unregisterNoteRules?.();
+        unregisterNoteRules = null;
         unregisterCalendarRules?.();
         unregisterCalendarRules = null;
         unregisterMailRules?.();
@@ -1943,10 +2324,13 @@ export function RootProviders({
 
         const syncToStop = syncEngine;
         const queueToStop = queueEngine;
+        const driveTransfersToStop = driveTransferManager;
         const persistenceToDispose = persistenceHandle;
         const storageToClose = openedStorage;
+        const autoCacheToClear = automaticFileCache;
         const stagingToClear = mailStagingStore;
         const wave2StagingToClear = wave2StagingStore;
+        const notesStagingToClear = notesStagingStore;
         const reminderToClear = waitingReminder;
 
         if (liveSyncEngineRef.current === syncToStop) {
@@ -1957,6 +2341,10 @@ export function RootProviders({
           liveQueueEngineRef.current = null;
           setLiveQueueEngine(null);
         }
+        if (liveDriveTransferManagerRef.current === driveTransfersToStop) {
+          liveDriveTransferManagerRef.current = null;
+          setLiveDriveTransferManager(null);
+        }
         if (liveMailStagingStoreRef.current === stagingToClear) {
           liveMailStagingStoreRef.current = null;
           setLiveMailStagingStore(null);
@@ -1965,6 +2353,10 @@ export function RootProviders({
           liveWave2StagingStoreRef.current = null;
           setLiveWave2StagingStore(null);
         }
+        if (liveNotesStagingStoreRef.current === notesStagingToClear) {
+          liveNotesStagingStoreRef.current = null;
+          setLiveNotesStagingStore(null);
+        }
         if (liveWaitingMailReminderRef.current === reminderToClear) {
           liveWaitingMailReminderRef.current = null;
           setLiveWaitingMailReminder(null);
@@ -1972,12 +2364,19 @@ export function RootProviders({
         if (livePersistenceRef.current === persistenceToDispose) {
           livePersistenceRef.current = null;
         }
+        if (liveAutomaticFileCacheRef.current === autoCacheToClear) {
+          liveAutomaticFileCacheRef.current = null;
+          setLiveAutomaticFileCache(null);
+        }
         if (liveStorageRef.current === storageToClose) {
           liveStorageRef.current = null;
           setLiveStorage(null);
         }
 
         syncToStop?.stop();
+        if (driveTransfersToStop) {
+          await driveTransfersToStop.dispose().catch(() => undefined);
+        }
         if (queueToStop) {
           await queueToStop.stop().catch(() => undefined);
         }
@@ -2012,6 +2411,7 @@ export function RootProviders({
     liveReady,
     signedInInstanceUrl,
     signedInUserId,
+    wiredApiClient,
     liveAuthStore,
     liveSignOutController,
     reachabilityTracker,
@@ -2091,6 +2491,111 @@ export function RootProviders({
     queryClient,
   ]);
 
+  // Memoize the 500 MiB offline note text hydrator bound to the active storage
+  // and signed-in API client so no synchronous setState happens in effects.
+  const liveNotesHydrator = useMemo<OfflineNotesHydrator | null>(() => {
+    if (!isLiveMode || !liveReady || !liveStorage || !wiredApiClient || !signedInUserId) {
+      return null;
+    }
+    return createOfflineNotesHydrator({
+      cacheStore: liveStorage.cache,
+      apiClient: wiredApiClient,
+      getCapabilities: () => {
+        const authState = liveAuthStore?.getState();
+        return authState?.status === 'signed_in' ? authState.capabilities : [];
+      },
+    });
+  }, [isLiveMode, liveReady, liveStorage, wiredApiClient, signedInUserId, liveAuthStore]);
+
+  // Hydrate the 500 MiB offline note text store (`notes_offline_text` + `notes_search_fts`)
+  // on sign-in, on reconnect if initial boot happened offline, and automatically after
+  // every `cache.db` rebuild (`410` resync or schema bump 3->4).
+  useEffect(() => {
+    liveNotesHydratorRef.current = liveNotesHydrator;
+    if (!liveNotesHydrator || !liveStorage) {
+      return () => {
+        if (liveNotesHydratorRef.current === liveNotesHydrator) {
+          liveNotesHydratorRef.current = null;
+        }
+      };
+    }
+
+    if (liveRuntimeConfigRef.current?.enableNotesPrefetch === false) {
+      return () => {
+        if (liveNotesHydratorRef.current === liveNotesHydrator) {
+          liveNotesHydratorRef.current = null;
+        }
+      };
+    }
+
+    const controller = new AbortController();
+    let completed = false;
+    let inFlight = false;
+    let pendingForcedRerun = false;
+    let rebuildEpoch = 0;
+
+    const runNotesHydration = (force = false) => {
+      if (controller.signal.aborted) {
+        return;
+      }
+      if (inFlight) {
+        if (force) {
+          pendingForcedRerun = true;
+        }
+        return;
+      }
+      if (!force && completed) {
+        return;
+      }
+      if (reachabilityTracker?.getState().status === 'offline') {
+        if (force) {
+          pendingForcedRerun = true;
+        }
+        return;
+      }
+      inFlight = true;
+      pendingForcedRerun = false;
+      const runEpoch = rebuildEpoch;
+      void liveNotesHydrator
+        .hydrateAll({ signal: controller.signal })
+        .then((res) => {
+          // Only mark completed if no cache rebuild invalidated this run and it wasn't aborted.
+          if (runEpoch === rebuildEpoch && !res.aborted) {
+            completed = true;
+          }
+        })
+        .catch(() => undefined)
+        .finally(() => {
+          inFlight = false;
+          if (pendingForcedRerun && !controller.signal.aborted) {
+            pendingForcedRerun = false;
+            runNotesHydration(true);
+          }
+        });
+    };
+
+    const detachRebuild = liveStorage.onCacheRebuild(() => {
+      rebuildEpoch += 1;
+      completed = false;
+      runNotesHydration(true);
+    });
+
+    runNotesHydration(liveStorage.cacheRebuiltOnOpen);
+
+    const unsubNetwork = reachabilityTracker?.subscribeNetworkHintOnline(() => {
+      runNotesHydration(pendingForcedRerun);
+    });
+
+    return () => {
+      controller.abort();
+      detachRebuild();
+      unsubNetwork?.();
+      if (liveNotesHydratorRef.current === liveNotesHydrator) {
+        liveNotesHydratorRef.current = null;
+      }
+    };
+  }, [liveNotesHydrator, liveStorage, reachabilityTracker]);
+
   const wiredOfflineIndicatorRenderer = useMemo<OfflineIndicatorRenderer>(() => {
     if (!isLiveMode) {
       return DEFAULT_RENDER_OFFLINE_INDICATOR;
@@ -2099,8 +2604,9 @@ export function RootProviders({
       onRetry: liveSyncEngine ? () => liveSyncEngine.triggerSyncNow() : undefined,
       queueEngine: liveQueueEngine,
       stagingStore: liveWave2StagingStore,
+      notesStagingStore: liveNotesStagingStore,
     });
-  }, [isLiveMode, liveSyncEngine, liveQueueEngine, liveWave2StagingStore]);
+  }, [isLiveMode, liveSyncEngine, liveQueueEngine, liveWave2StagingStore, liveNotesStagingStore]);
 
   const effectiveRenderOfflineIndicator =
     providedRenderOfflineIndicator ?? wiredOfflineIndicatorRenderer;
@@ -2150,8 +2656,12 @@ export function RootProviders({
       authStore: liveAuthStore,
       signOutController: liveSignOutController,
       storage: liveStorage,
+      automaticFileCache: liveAutomaticFileCache,
+      notesHydrator: liveNotesHydrator,
+      driveTransferManager: liveDriveTransferManager,
       mailStagingStore: liveMailStagingStore,
       wave2StagingStore: liveWave2StagingStore,
+      notesStagingStore: liveNotesStagingStore,
       syncEngine: liveSyncEngine,
       queueEngine: liveQueueEngine,
       queueRegistry,
@@ -2167,8 +2677,12 @@ export function RootProviders({
       liveAuthStore,
       liveSignOutController,
       liveStorage,
+      liveAutomaticFileCache,
+      liveNotesHydrator,
+      liveDriveTransferManager,
       liveMailStagingStore,
       liveWave2StagingStore,
+      liveNotesStagingStore,
       liveSyncEngine,
       liveQueueEngine,
       queueRegistry,

@@ -1341,3 +1341,180 @@ export async function assertSingleSmtpDelivery(
   }
   return delivered;
 }
+
+let cachedBuiltFakeS3BinaryPromise: Promise<string> | null = null;
+
+/**
+ * Locates the pre-built `outpost-fakes3` binary from `OUTPOST_FAKES3_BIN` (set
+ * by CI) or builds `./cmd/outpost-fakes3` once per Node test process.
+ */
+export async function resolveFakeS3Binary(): Promise<string> {
+  const fromEnv = process.env.OUTPOST_FAKES3_BIN?.trim();
+  if (fromEnv) {
+    if (!(await isExecutable(fromEnv))) {
+      throw new Error(`OUTPOST_FAKES3_BIN is not executable: ${fromEnv}`);
+    }
+    return fromEnv;
+  }
+  if (!cachedBuiltFakeS3BinaryPromise) {
+    cachedBuiltFakeS3BinaryPromise = (async () => {
+      const buildDir = await mkdtemp(path.join(tmpdir(), 'outpost-mobile-fakes3-bin-'));
+      process.once('exit', () => {
+        try {
+          rmSync(buildDir, { recursive: true, force: true });
+        } catch {
+          // Best-effort cleanup on process exit.
+        }
+      });
+      const outPath = path.join(buildDir, 'outpost-fakes3');
+      await execFileAsync('go', ['build', '-o', outPath, './cmd/outpost-fakes3'], {
+        cwd: REPO_ROOT,
+      });
+      return outPath;
+    })().catch((error) => {
+      cachedBuiltFakeS3BinaryPromise = null;
+      throw error;
+    });
+  }
+  return cachedBuiltFakeS3BinaryPromise;
+}
+
+export interface TestFakeS3Server {
+  readonly url: string;
+  readonly region: string;
+  readonly accessKeyId: string;
+  readonly secretAccessKey: string;
+  readonly buckets: readonly string[];
+  stop(): Promise<void>;
+}
+
+interface FakeS3ListeningEvent {
+  readonly msg?: string;
+  readonly url?: string;
+  readonly region?: string;
+  readonly access_key_id?: string;
+  readonly secret_access_key?: string;
+  readonly buckets?: string[];
+}
+
+/**
+ * Starts a compiled `./cmd/outpost-fakes3` loopback SigV4-verifying fake S3
+ * server and resolves once it prints its `listening` event.
+ */
+export async function startTestFakeS3Server(
+  options: { readonly buckets?: readonly string[] } = {},
+): Promise<TestFakeS3Server> {
+  const binaryPath = await resolveFakeS3Binary();
+  const buckets = options.buckets ?? ['outpost-test'];
+  let logs = '';
+  const spawned = spawn(binaryPath, ['-buckets', buckets.join(',')], {
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  const closedPromise = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(
+    (resolve) => {
+      spawned.once('close', (code, sig) => resolve({ code, signal: sig }));
+    },
+  );
+  const errorPromise = new Promise<never>((_resolve, reject) => {
+    spawned.once('error', (error) => {
+      logs += `${error.message}\n`;
+      reject(error);
+    });
+  });
+  spawned.stderr.on('data', (chunk) => {
+    logs += String(chunk);
+  });
+  const stdoutLines = createInterface({ input: spawned.stdout });
+  const listeningPromise = new Promise<Required<FakeS3ListeningEvent>>((resolve) => {
+    stdoutLines.on('line', (line) => {
+      logs += `${line}\n`;
+      try {
+        const entry = JSON.parse(line) as FakeS3ListeningEvent;
+        if (entry.msg === 'listening' && typeof entry.url === 'string') {
+          resolve(entry as Required<FakeS3ListeningEvent>);
+        }
+      } catch {
+        // Ignore non-JSON lines.
+      }
+    });
+  });
+  const cleanupOnProcessExit = () => {
+    if (spawned.exitCode === null && spawned.signalCode === null) {
+      spawned.kill('SIGKILL');
+    }
+  };
+  process.once('exit', cleanupOnProcessExit);
+  const stop = async () => {
+    process.off('exit', cleanupOnProcessExit);
+    if (spawned.exitCode === null && spawned.signalCode === null) {
+      spawned.kill('SIGTERM');
+    }
+    await closedPromise;
+    stdoutLines.close();
+  };
+  try {
+    const info = await Promise.race([
+      listeningPromise,
+      errorPromise,
+      closedPromise.then(({ code, signal: sig }) => {
+        throw new Error(
+          `outpost-fakes3 exited before listening (code=${String(code)}, signal=${String(sig)}):\n${logs}`,
+        );
+      }),
+    ]);
+    return {
+      url: info.url,
+      region: info.region,
+      accessKeyId: info.access_key_id,
+      secretAccessKey: info.secret_access_key,
+      buckets: info.buckets,
+      stop,
+    };
+  } catch (error) {
+    await stop().catch(() => undefined);
+    throw error;
+  }
+}
+
+/**
+ * Points `session`'s Workspace at `fakeS3` through the Admin storage API (the
+ * bootstrapped session is the Instance's first Admin), so Drive mutations queue
+ * durable S3 jobs and answer `202`.
+ */
+export async function attachWorkspaceS3(
+  server: TestOutpostServer,
+  session: TestMobileSession,
+  fakeS3: TestFakeS3Server,
+  options: { readonly bucket?: string; readonly prefix?: string } = {},
+): Promise<void> {
+  const response = await fetch(
+    `${server.baseUrl}/api/v1/admin/users/${encodeURIComponent(session.userId)}/storage`,
+    {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        Cookie: session.sessionCookie,
+        Origin: server.baseUrl,
+      },
+      body: JSON.stringify({
+        backend: 's3',
+        s3: {
+          endpoint: fakeS3.url,
+          region: fakeS3.region,
+          bucket: options.bucket ?? fakeS3.buckets[0],
+          prefix: options.prefix ?? `ws-${randomUUID()}`,
+          write: true,
+          delete: true,
+          path_style: true,
+          access_key_id: fakeS3.accessKeyId,
+          secret_access_key: fakeS3.secretAccessKey,
+        },
+      }),
+    },
+  );
+  if (response.status !== 200) {
+    throw new Error(
+      `PUT /api/v1/admin/users/{id}/storage failed (${response.status}): ${await response.text()}`,
+    );
+  }
+}

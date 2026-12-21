@@ -41,16 +41,16 @@ import {
 } from './search-query';
 
 describe('Unified Search pure query & highlight engine', () => {
-  it('exposes Wave 2 shipped scopes (All, Email, Contacts, Calendar, Tasks) and maps active App routes cleanly', () => {
-    expect(UNIFIED_SEARCH_SCOPES).toEqual(['all', 'email', 'contacts', 'calendar', 'tasks']);
+  it('exposes all six App scopes and maps every App route to its own scope', () => {
+    expect(UNIFIED_SEARCH_SCOPES).toEqual(['all', 'email', 'contacts', 'calendar', 'tasks', 'notes', 'drive']);
     expect(ALL_SCOPE_PREVIEW_LIMIT).toBe(5);
 
     expect(resolveDefaultSearchScope('email')).toBe('email');
     expect(resolveDefaultSearchScope('contacts')).toBe('contacts');
     expect(resolveDefaultSearchScope('calendar')).toBe('calendar');
     expect(resolveDefaultSearchScope('tasks')).toBe('tasks');
-    expect(resolveDefaultSearchScope('drive')).toBe('all');
-    expect(resolveDefaultSearchScope('notes')).toBe('all');
+    expect(resolveDefaultSearchScope('drive')).toBe('drive');
+    expect(resolveDefaultSearchScope('notes')).toBe('notes');
     expect(resolveDefaultSearchScope('settings')).toBe('all');
 
     expect(toRecentSearchScope('email')).toBe('mail');
@@ -64,8 +64,8 @@ describe('Unified Search pure query & highlight engine', () => {
     expect(fromRecentSearchScope('calendar')).toBe('calendar');
     expect(fromRecentSearchScope('tasks')).toBe('tasks');
     expect(fromRecentSearchScope('all')).toBe('all');
-    expect(fromRecentSearchScope('notes')).toBe('all');
-    expect(fromRecentSearchScope('drive')).toBe('all');
+    expect(fromRecentSearchScope('notes')).toBe('notes');
+    expect(fromRecentSearchScope('drive')).toBe('drive');
   });
 
   it('composes online Email queries with typed operators and filter chips without duplicating operators', () => {
@@ -497,7 +497,9 @@ describe('Unified Search pure query & highlight engine', () => {
     expect(calledUrls.sort()).toEqual([
       '/api/v1/calendar/search',
       '/api/v1/contacts/search',
+      '/api/v1/drive/search',
       '/api/v1/mail/search',
+      '/api/v1/notes/search',
       '/api/v1/tasks/search',
     ]);
     expect(result.mail.items).toHaveLength(1);

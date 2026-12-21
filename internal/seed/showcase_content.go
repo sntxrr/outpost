@@ -51,6 +51,21 @@ const showcaseEmergencyContactsCard = "Lin Household Emergency Contacts\n\n" +
 	"Plumber: Owen Murphy (Cascadia Plumbing) — (503) 555-0162\n" +
 	"Neighbor: Elena Rostova — (503) 555-0129\n"
 
+const showcaseTrashedShedSketch = "Cedar Shed Sketch v1 (superseded by 8x10 dimensions)\n\n" +
+	"Early 6x8 layout before moving to the north fence setback.\n"
+
+const showcaseTrashedOldShedNote = `---
+title: Old Shed Notes
+tags:
+  - projects
+status: archived
+---
+
+# Old Shed Notes
+
+Superseded rough notes from the initial 6×8 shed idea before finalizing [[Garden Shed Plans]].
+`
+
 // Clean 1200x800 static SVG depicting Yasaka Pagoda at Higashiyama sunset in Kyoto.
 const showcaseHigashiyamaSVG = `<?xml version="1.0" encoding="UTF-8"?>
 <svg xmlns="http://www.w3.org/2000/svg" width="1200" height="800" viewBox="0 0 1200 800" role="img" aria-label="Higashiyama Sunset — Kyoto, November">
@@ -344,6 +359,60 @@ Kombu dashi, roasted kabocha squash, shiitake mushrooms, and white miso finished
 - Steep kombu in cold water for 30 minutes, bring just below a simmer, remove kombu
 - Simmer sliced shiitake and roasted kabocha cubes for 6 minutes
 - Whisk in 3 tbsp shiro miso off the heat and top with thinly sliced scallions
+`,
+		},
+		{
+			folder:   "Templates",
+			filename: "Meeting Notes.md",
+			content: `---
+tags:
+  - templates
+---
+
+# {{title}}
+
+Date: {{date}} at {{time}}
+
+## Attendees
+
+- 
+
+## Agenda
+
+- 
+
+## Action Items
+
+- [ ] 
+`,
+		},
+		{
+			folder:   "Templates",
+			filename: "Trip Plan.md",
+			content: `---
+tags:
+  - templates
+  - travel
+---
+
+# {{title}}
+
+Planned: {{date}}
+
+## Flights & Lodging
+
+- 
+
+## Daily Itinerary
+
+| Day | Neighborhood | Notes |
+| --- | --- | --- |
+| Day 1 |  |  |
+
+## Packing Checklist
+
+- [ ] Passports & travel insurance
+- [ ] Chargers & adapters
 `,
 		},
 	}
