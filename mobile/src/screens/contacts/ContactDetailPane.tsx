@@ -5,6 +5,7 @@ import * as Sharing from 'expo-sharing';
 import * as WebBrowser from 'expo-web-browser';
 import {
   ArrowRightLeft,
+  CalendarPlus,
   Check,
   Copy,
   Crown,
@@ -48,8 +49,15 @@ import {
   removeScopedCacheFile,
   writeScopedCacheFile,
 } from '@/storage/scoped-cache-file';
-import { PersonAvatar, SwipeDismissSheetScrollView } from '@/surfaces';
+import {
+  ActionSheet,
+  PersonAvatar,
+  SwipeDismissSheetScrollView,
+  type ActionSheetAction,
+} from '@/surfaces';
 import { useTheme } from '@/theme';
+
+import { ContactCalendarHandoffSheet } from './ContactCalendarHandoffSheet';
 
 import {
   OFFLINE_CONTACTS_EDIT_MESSAGE,
@@ -115,7 +123,10 @@ export interface ContactDetailPaneProps {
   /** True when rendered for a trashed contact (hides Mail VIP). */
   readonly trashed?: boolean;
   readonly busy?: boolean;
+  /** Enables offline Delete (queued with `· Offline` cancel-by-ID Undo). */
+  readonly canDeleteOffline?: boolean;
   readonly onEdit?: (detail: ContactDetail, etag: string) => void;
+  readonly onAddToCalendar?: (detail: ContactDetail, primaryEmail: string | null) => void;
   readonly onDelete?: (
     detail: ContactDetail,
     etag: string,
@@ -240,7 +251,9 @@ export function ContactDetailPane({
   isOffline: isOfflineProp,
   trashed = false,
   busy = false,
+  canDeleteOffline = false,
   onEdit,
+  onAddToCalendar,
   onDelete,
   onCopyToBook,
   onMoveToBook,
@@ -287,6 +300,7 @@ export function ContactDetailPane({
   const [exportBusy, setExportBusy] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const [addToTasksOpen, setAddToTasksOpen] = useState(false);
+  const [calendarHandoffOpen, setCalendarHandoffOpen] = useState(false);
 
   const detailQuery = useContactDetailQuery(apiClient, contactId, cacheStore, !isOffline);
 
@@ -713,6 +727,18 @@ export function ContactDetailPane({
     [onCopyToBook, onMoveToBook, resolvedDetail, resolvedEtag, transferMode],
   );
 
+  const handleOpenCalendarHandoff = useCallback(() => {
+    if (!resolvedDetail) {
+      return;
+    }
+    const primaryEmail = emailChoices[0]?.value ?? null;
+    if (onAddToCalendar) {
+      onAddToCalendar(resolvedDetail, primaryEmail);
+      return;
+    }
+    setCalendarHandoffOpen(true);
+  }, [emailChoices, onAddToCalendar, resolvedDetail]);
+
   const handleOpenMailHit = useCallback(
     (hit: MailSearchHit) => {
       if (onOpenMailMessage) {
@@ -1110,6 +1136,28 @@ export function ContactDetailPane({
             </Pressable>
           ) : null}
 
+          {!trashed ? (
+            <Pressable
+              testID="contact-action-add-to-calendar"
+              onPress={handleOpenCalendarHandoff}
+              accessibilityRole="button"
+              accessibilityLabel="Add to Calendar"
+              style={({ pressed }) => [
+                styles.actionPill,
+                {
+                  borderRadius: radii.pill,
+                  borderColor: colors.borderHairline,
+                  backgroundColor: pressed ? colors.bgHover : colors.bgSubtle,
+                },
+              ]}
+            >
+              <CalendarPlus size={13} color={colors.textPrimary} strokeWidth={1.9} />
+              <Text style={[typography.caption, { color: colors.textPrimary }]}>
+                Add to Calendar
+              </Text>
+            </Pressable>
+          ) : null}
+
           <Pressable
             testID="contact-action-export-vcf"
             disabled={exportBusy || (isOffline && !exportVCard)}
@@ -1134,18 +1182,18 @@ export function ContactDetailPane({
           {isWritableBook && !overlayMode && onDelete ? (
             <Pressable
               testID="contact-action-delete"
-              disabled={isOffline || busy}
+              disabled={(isOffline && !canDeleteOffline) || busy}
               onPress={() => onDelete(resolvedDetail, resolvedEtag, resolvedBook)}
               accessibilityRole="button"
               accessibilityLabel="Delete contact"
-              accessibilityState={{ disabled: isOffline || busy }}
+              accessibilityState={{ disabled: (isOffline && !canDeleteOffline) || busy }}
               style={({ pressed }) => [
                 styles.actionPill,
                 {
                   borderRadius: radii.pill,
                   borderColor: colors.borderHairline,
                   backgroundColor: pressed ? colors.bgHover : colors.bgSubtle,
-                  opacity: isOffline || busy ? 0.45 : 1,
+                  opacity: (isOffline && !canDeleteOffline) || busy ? 0.45 : 1,
                 },
               ]}
             >
@@ -1154,111 +1202,6 @@ export function ContactDetailPane({
             </Pressable>
           ) : null}
         </View>
-
-        {/* Inline multi-value quick picker sheet */}
-        {quickPicker ? (
-          <View
-            testID="contact-quick-picker"
-            style={[
-              styles.inlineSheet,
-              {
-                backgroundColor: colors.bgElevated,
-                borderColor: colors.borderStrong,
-                borderRadius: radii.md,
-                padding: spacing.md,
-                gap: spacing.xs,
-              },
-            ]}
-          >
-            <View style={styles.inlineSheetHeader}>
-              <Text style={[typography.bodyMedium, { color: colors.textPrimary }]}>
-                {quickPicker.title}
-              </Text>
-              <Pressable
-                testID="contact-quick-picker-close"
-                onPress={() => setQuickPicker(null)}
-                accessibilityRole="button"
-                accessibilityLabel="Close picker"
-              >
-                <X size={16} color={colors.textMuted} />
-              </Pressable>
-            </View>
-            {quickPicker.choices.map((choice, idx) => (
-              <Pressable
-                key={`${choice.value}-${idx}`}
-                testID={`contact-quick-picker-choice-${idx}`}
-                onPress={() => handlePickQuickChoice(choice)}
-                accessibilityRole="button"
-                accessibilityLabel={choice.label}
-                style={({ pressed }) => [
-                  styles.pickerOption,
-                  {
-                    borderRadius: radii.sm,
-                    backgroundColor: pressed ? colors.bgHover : colors.bgSubtle,
-                  },
-                ]}
-              >
-                <Text style={[typography.secondary, { color: colors.textPrimary }]}>
-                  {choice.label}
-                </Text>
-              </Pressable>
-            ))}
-          </View>
-        ) : null}
-
-        {/* Inline Copy / Move destination Address Book picker */}
-        {transferMode ? (
-          <View
-            testID="contact-book-transfer-picker"
-            style={[
-              styles.inlineSheet,
-              {
-                backgroundColor: colors.bgElevated,
-                borderColor: colors.borderStrong,
-                borderRadius: radii.md,
-                padding: spacing.md,
-                gap: spacing.xs,
-              },
-            ]}
-          >
-            <View style={styles.inlineSheetHeader}>
-              <Text style={[typography.bodyMedium, { color: colors.textPrimary }]}>
-                {transferMode === 'copy'
-                  ? 'Copy to writable Address Book'
-                  : 'Move to Address Book'}
-              </Text>
-              <Pressable
-                testID="contact-book-transfer-close"
-                onPress={() => setTransferMode(null)}
-                accessibilityRole="button"
-                accessibilityLabel="Cancel"
-              >
-                <X size={16} color={colors.textMuted} />
-              </Pressable>
-            </View>
-            {transferChoices.map((dest) => (
-              <Pressable
-                key={dest.id}
-                testID={`contact-book-transfer-option-${dest.id}`}
-                onPress={() => void handleTransferSelect(dest.id)}
-                accessibilityRole="button"
-                accessibilityLabel={dest.name}
-                style={({ pressed }) => [
-                  styles.pickerOption,
-                  {
-                    borderRadius: radii.sm,
-                    backgroundColor: pressed ? colors.bgHover : colors.bgSubtle,
-                  },
-                ]}
-              >
-                <View style={[styles.bookDot, { backgroundColor: dest.color }]} />
-                <Text style={[typography.secondary, { color: colors.textPrimary }]}>
-                  {dest.name}
-                </Text>
-              </Pressable>
-            ))}
-          </View>
-        ) : null}
 
         {/* Contact Groups chips (+ / x when writable) & Read-only "Imported categories" */}
         {assignedGroups.length > 0 || (isWritableBook && availableGroupsToAdd.length > 0) || importedCategories.length > 0 ? (
@@ -1326,43 +1269,6 @@ export function ContactDetailPane({
                     </Pressable>
                   ) : null}
                 </View>
-
-                {groupPickerOpen && isWritableBook ? (
-                  <View
-                    testID="contact-group-picker"
-                    style={[
-                      styles.inlineSheet,
-                      {
-                        backgroundColor: colors.bgElevated,
-                        borderColor: colors.borderHairline,
-                        borderRadius: radii.sm,
-                        padding: spacing.sm,
-                        gap: 4,
-                      },
-                    ]}
-                  >
-                    {availableGroupsToAdd.map((grp) => (
-                      <Pressable
-                        key={grp.id}
-                        testID={`contact-group-picker-${grp.id}`}
-                        onPress={() => void handleAddGroup(grp)}
-                        accessibilityRole="button"
-                        accessibilityLabel={`Add to ${grp.name}`}
-                        style={({ pressed }) => [
-                          styles.pickerOption,
-                          {
-                            borderRadius: radii.xs,
-                            backgroundColor: pressed ? colors.bgHover : 'transparent',
-                          },
-                        ]}
-                      >
-                        <Text style={[typography.secondary, { color: colors.textPrimary }]}>
-                          {grp.name}
-                        </Text>
-                      </Pressable>
-                    ))}
-                  </View>
-                ) : null}
               </View>
             ) : null}
 
@@ -1621,6 +1527,63 @@ export function ContactDetailPane({
         ) : null}
       </SwipeDismissSheetScrollView>
 
+      <ActionSheet
+        visible={quickPicker !== null}
+        title={quickPicker?.title}
+        showCancel
+        onDismiss={() => setQuickPicker(null)}
+        testID="contact-quick-picker-sheet"
+        sheetTestID="contact-quick-picker"
+        actions={(quickPicker?.choices ?? []).map<ActionSheetAction>((choice, idx) => ({
+          id: `${choice.value}-${idx}`,
+          testID: `contact-quick-picker-choice-${idx}`,
+          label: choice.label,
+          accessibilityLabel: choice.label,
+          onPress: () => handlePickQuickChoice(choice),
+        }))}
+      />
+
+      <ActionSheet
+        visible={transferMode !== null}
+        title={
+          transferMode === 'copy'
+            ? 'Copy to writable Address Book'
+            : 'Move to Address Book'
+        }
+        showCancel
+        onDismiss={() => setTransferMode(null)}
+        testID="contact-book-transfer-sheet"
+        sheetTestID="contact-book-transfer-picker"
+        actions={transferChoices.map<ActionSheetAction>((dest) => ({
+          id: dest.id,
+          testID: `contact-book-transfer-option-${dest.id}`,
+          label: dest.name,
+          accessibilityLabel: dest.name,
+          renderIcon: () => <View style={[styles.bookDot, { backgroundColor: dest.color }]} />,
+          onPress: () => {
+            void handleTransferSelect(dest.id);
+          },
+        }))}
+      />
+
+      <ActionSheet
+        visible={groupPickerOpen && isWritableBook}
+        title="Add to group"
+        showCancel
+        onDismiss={() => setGroupPickerOpen(false)}
+        testID="contact-group-picker-sheet"
+        sheetTestID="contact-group-picker"
+        actions={availableGroupsToAdd.map<ActionSheetAction>((grp) => ({
+          id: grp.id,
+          testID: `contact-group-picker-${grp.id}`,
+          label: grp.name,
+          accessibilityLabel: `Add to ${grp.name}`,
+          onPress: () => {
+            void handleAddGroup(grp);
+          },
+        }))}
+      />
+
       {!trashed ? (
         <AddToTasksSheet
           visible={addToTasksOpen}
@@ -1629,6 +1592,20 @@ export function ContactDetailPane({
           cacheStore={cacheStore}
           isOffline={isOffline}
           onClose={() => setAddToTasksOpen(false)}
+        />
+      ) : null}
+
+      {!trashed && !onAddToCalendar ? (
+        <ContactCalendarHandoffSheet
+          contact={
+            calendarHandoffOpen
+              ? { displayName, email: emailChoices[0]?.value ?? null }
+              : null
+          }
+          apiClient={apiClient}
+          cacheStore={cacheStore}
+          isOffline={isOffline}
+          onClose={() => setCalendarHandoffOpen(false)}
         />
       ) : null}
 
@@ -1790,22 +1767,6 @@ const styles = StyleSheet.create({
     paddingHorizontal: 10,
     paddingVertical: 6,
     minHeight: 32,
-  },
-  inlineSheet: {
-    borderWidth: 1,
-  },
-  inlineSheetHeader: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    marginBottom: 4,
-  },
-  pickerOption: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
-    paddingHorizontal: 10,
-    paddingVertical: 9,
   },
   chipWrap: {
     flexDirection: 'row',

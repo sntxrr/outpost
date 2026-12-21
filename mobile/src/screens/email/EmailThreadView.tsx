@@ -22,9 +22,8 @@ import {
   ShieldCheck,
   Star,
   Trash2,
-  X,
 } from 'lucide-react-native';
-import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
@@ -36,7 +35,7 @@ import {
   type CalendarResource,
 } from '@/calendar-primitives';
 import { useOptionalCoreRuntime, useOptionalMobileRuntime } from '@/core';
-import { useResponsiveLayout } from '@/layout';
+import { useBottomChromeInset, useResponsiveLayout } from '@/layout';
 import {
   PHONE_BOTTOM_BAR_PADDING_TOP,
   PHONE_BOTTOM_BAR_SLOT_MIN_HEIGHT,
@@ -47,10 +46,7 @@ import {
   type OverlayTargetResolution,
 } from '@/navigation';
 import type { PendingChangesEngine } from '@/queue';
-import {
-  CalendarQuickCreateSheet,
-  type CalendarEventEditorDraft,
-} from '@/screens/calendar/CalendarQuickCreateSheet';
+import { CalendarCreateEventSheet } from '@/screens/calendar';
 import { AddToTasksSheet } from '@/screens/tasks/AddToTasksSheet';
 import { LinkedTasksSection } from '@/screens/tasks/LinkedTasksSection';
 import {
@@ -59,9 +55,13 @@ import {
 } from '@/screens/tasks/cross-app-helpers';
 import type { CacheStore } from '@/storage';
 import {
+  ActionSheet,
   SwipeDismissSheet,
   SwipeDismissSheetScrollView,
-  useSwipeDismissSheet,
+  showOfflineDeleteToast,
+  showToast,
+  showTrashToast,
+  type ActionSheetAction,
 } from '@/surfaces';
 import { chromeMetrics as designChromeMetrics, useTheme } from '@/theme';
 
@@ -76,11 +76,13 @@ import {
   canOverrideMailView,
   executeMailTriageAction,
   folderDisplayLabel,
+  formatMailActionToastLabel,
   invalidateMailSenderPhotos,
   lookupSenderPhotosForTargets,
   MAIL_QUERY_KEYS,
   normalizeSenderEmail,
   resolveRowAvatar,
+  undoKindForMailAction,
   type EmailListItem,
   type MailAccountResource,
   type MailAddress,
@@ -98,17 +100,6 @@ import {
 /** Tablet dwell delay before auto-marking an unread selection read when `mail_mark_read_delay === 'short_pause'`. */
 export const SHORT_PAUSE_READ_DELAY_MS = 1500;
 
-const LazyCalendarEventEditorSheet = React.lazy(async () => {
-  try {
-    const mod = await import('@/screens/calendar/CalendarEventEditorSheet');
-    return { default: mod.CalendarEventEditorSheet };
-  } catch {
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
-    const mod = require('@/screens/calendar/CalendarEventEditorSheet') as typeof import('@/screens/calendar/CalendarEventEditorSheet');
-    return { default: mod.CalendarEventEditorSheet };
-  }
-});
-
 function escapeHtml(text: string): string {
   return text
     .replaceAll('&', '&amp;')
@@ -117,7 +108,7 @@ function escapeHtml(text: string): string {
     .replaceAll('"', '&quot;');
 }
 
-function buildPrintableHtml(params: {
+export function buildPrintableHtml(params: {
   readonly subject: string;
   readonly from: MailAddress | null;
   readonly receivedAt: string;
@@ -242,6 +233,7 @@ export function EmailThreadView({
   const mobileRuntime = useOptionalMobileRuntime();
   const layout = useResponsiveLayout();
   const insets = useSafeAreaInsets();
+  const bottomChromeInset = useBottomChromeInset();
   const { theme, colorScheme, effectiveSurface } = useTheme();
   const { colors, radii, spacing, typography } = theme;
   const isDark = colorScheme === 'dark';
@@ -576,10 +568,20 @@ export function EmailThreadView({
   const [viewsOpen, setViewsOpen] = useState(false);
   const [addToTasksOpen, setAddToTasksOpen] = useState(false);
   const [calendarQuickSeed, setCalendarQuickSeed] = useState<MailCalendarQuickSeed | null>(null);
-  const [calendarEditorDraft, setCalendarEditorDraft] = useState<CalendarEventEditorDraft | null>(
-    null,
-  );
-  const [actionFeedback, setActionFeedback] = useState<string | null>(null);
+
+  const ownCalendarEmails = useMemo(() => {
+    const out: string[] = [];
+    for (const acc of accounts) {
+      if (acc.email) {
+        out.push(acc.email);
+      }
+    }
+    const profileEmail = mobileRuntime?.userProfile?.email;
+    if (profileEmail) {
+      out.push(profileEmail);
+    }
+    return out;
+  }, [accounts, mobileRuntime?.userProfile?.email]);
 
   // Fetch Contact photos & verified BIMI logos for all messages and people in this thread
   const threadPhotoTargets = useMemo<readonly SenderPhotoTarget[]>(() => {
@@ -684,6 +686,14 @@ export function EmailThreadView({
   // Triage execution helper (delegates to parent `onTriageAction` if provided, else executes directly)
   const manualUnreadScopeRef = useRef<string | null>(null);
   const autoMarkedScopeRef = useRef<string | null>(null);
+  const liveConnectionRef = useRef<{
+    readonly apiClient: OutpostApiClient | null;
+    readonly isOffline: boolean;
+  }>({ apiClient, isOffline });
+  useLayoutEffect(() => {
+    liveConnectionRef.current = { apiClient, isOffline };
+  }, [apiClient, isOffline]);
+  const getLiveConnection = useCallback(() => liveConnectionRef.current, []);
 
   const runTriage = useCallback(
     async (
@@ -704,9 +714,10 @@ export function EmailThreadView({
         });
         return;
       }
+      const messageIdsSnapshot = [...activeMessageIds];
       const res = await executeMailTriageAction({
         actionKind,
-        messageIds: activeMessageIds,
+        messageIds: messageIdsSnapshot,
         destinationFolderId: extra?.destinationFolderId,
         wakeAt: extra?.wakeAt,
         displayLabel: subject,
@@ -715,16 +726,143 @@ export function EmailThreadView({
         apiClient,
       });
       if (res.status === 'error' || res.status === 'offline_blocked') {
-        setActionFeedback(res.message);
-      } else if (res.status === 'queued' && isOffline) {
-        setActionFeedback('Saved offline — will sync when connected.');
+        showToast({ message: res.message, tone: 'error' });
+        return;
+      }
+
+      const removingActions = new Set<MailTriageActionKind>([
+        'archive',
+        'trash',
+        'delete',
+        'spam',
+        'not_spam',
+        'move_to_inbox',
+        'move',
+        'snooze',
+      ]);
+      if (removingActions.has(actionKind)) {
+        onClose?.();
+      }
+
+      const undoKind = undoKindForMailAction(actionKind);
+      const runLiveRestore = async () => {
+        if (!undoKind) {
+          return;
+        }
+        const { apiClient: liveClient, isOffline: liveOffline } = getLiveConnection();
+        if (!liveClient || liveOffline) {
+          showToast({
+            message: 'Connect to undo — this change is already syncing.',
+            tone: 'error',
+          });
+          return;
+        }
+        const undoRes = await executeMailTriageAction({
+          actionKind: undoKind,
+          messageIds: messageIdsSnapshot,
+          displayLabel: subject,
+          isOffline: false,
+          queueEngine: null,
+          apiClient: liveClient,
+        });
+        if (undoRes.status === 'error' || undoRes.status === 'offline_blocked') {
+          showToast({ message: undoRes.message, tone: 'error' });
+          return;
+        }
+        void queryClient.invalidateQueries({ queryKey: MAIL_QUERY_KEYS.root });
+      };
+
+      if (!extra?.suppressToast) {
+        const singularLabel = mode === 'grouped' ? 'conversation' : 'message';
+        const toastId = `mail-reader-${actionKind}-${messageIdsSnapshot.join(',')}`;
+        if (actionKind === 'trash') {
+          if (isOffline && res.status === 'queued' && queueEngine) {
+            showOfflineDeleteToast({
+              id: toastId,
+              title: subject,
+              singularLabel,
+              queueEngine,
+              mutationIds: res.record.id,
+              onCancelled: () => {
+                void queryClient.invalidateQueries({ queryKey: MAIL_QUERY_KEYS.root });
+              },
+              onNeedsServerRestore: async () => {
+                await runLiveRestore();
+              },
+              onUndoError: () => {
+                showToast({ message: 'Could not undo.', tone: 'error' });
+              },
+            });
+          } else {
+            showTrashToast({
+              id: toastId,
+              title: subject,
+              singularLabel,
+              onUndo: async () => {
+                if (res.status === 'queued' && queueEngine) {
+                  const cancelRes = await queueEngine.cancelItem(res.record.id);
+                  if (cancelRes.status === 'cancelled') {
+                    void queryClient.invalidateQueries({ queryKey: MAIL_QUERY_KEYS.root });
+                    return;
+                  }
+                }
+                await runLiveRestore();
+              },
+            });
+          }
+        } else if (res.status === 'queued' && isOffline && queueEngine) {
+          showToast({
+            id: toastId,
+            message: `${formatMailActionToastLabel(actionKind, 1)} · Offline`,
+            action: {
+              label: 'Undo',
+              undo: true,
+              run: async () => {
+                const cancelRes = await queueEngine.cancelItem(res.record.id);
+                if (cancelRes.status === 'cancelled') {
+                  void queryClient.invalidateQueries({ queryKey: MAIL_QUERY_KEYS.root });
+                  return;
+                }
+                if (cancelRes.status === 'error') {
+                  showToast({ message: 'Could not undo.', tone: 'error' });
+                  return;
+                }
+                await runLiveRestore();
+              },
+            },
+          });
+        } else {
+          showToast({
+            id: toastId,
+            message: formatMailActionToastLabel(actionKind, 1),
+            action: undoKind
+              ? {
+                  label: 'Undo',
+                  undo: true,
+                  run: async () => {
+                    if (res.status === 'queued' && queueEngine) {
+                      const cancelRes = await queueEngine.cancelItem(res.record.id);
+                      if (cancelRes.status === 'cancelled') {
+                        void queryClient.invalidateQueries({ queryKey: MAIL_QUERY_KEYS.root });
+                        return;
+                      }
+                    }
+                    await runLiveRestore();
+                  },
+                }
+              : undefined,
+          });
+        }
       }
       void queryClient.invalidateQueries({ queryKey: MAIL_QUERY_KEYS.root });
     },
     [
       activeMessageIds,
       apiClient,
+      getLiveConnection,
       isOffline,
+      mode,
+      onClose,
       onTriageAction,
       queryClient,
       queueEngine,
@@ -843,7 +981,7 @@ export function EmailThreadView({
         await Print.printAsync({ html });
       }
     } catch {
-      setActionFeedback('Could not start printing.');
+      showToast({ message: 'Could not start printing.', tone: 'error' });
     }
   }, [item?.receivedAt, item?.snippet, newestMessage, onPrint, primaryMessageId, primarySender, subject]);
 
@@ -859,18 +997,36 @@ export function EmailThreadView({
       return;
     }
     try {
-      if (primarySenderIsVip && primarySenderVipId) {
-        await apiClient.DELETE('/api/v1/mail/vips/{id}', {
+      if (primarySenderIsVip) {
+        if (!primarySenderVipId) {
+          showToast({
+            message: 'Could not find VIP entry to remove.',
+            tone: 'error',
+          });
+          void queryClient.invalidateQueries({ queryKey: MAIL_QUERY_KEYS.vips });
+          return;
+        }
+        const res = await apiClient.DELETE('/api/v1/mail/vips/{id}', {
           params: { path: { id: primarySenderVipId } },
         });
-      } else if (!primarySenderIsVip) {
-        await apiClient.POST('/api/v1/mail/vips', {
+        if (!res.response?.ok) {
+          showToast({ message: 'Could not update Mail VIP.', tone: 'error' });
+          return;
+        }
+        showToast({ message: 'Removed from Mail VIP.' });
+      } else {
+        const res = await apiClient.POST('/api/v1/mail/vips', {
           body: { email_address: normalizeSenderEmail(primarySenderEmail) },
         });
+        if (!res.response?.ok) {
+          showToast({ message: 'Could not update Mail VIP.', tone: 'error' });
+          return;
+        }
+        showToast({ message: 'Marked as Mail VIP.' });
       }
       void queryClient.invalidateQueries({ queryKey: MAIL_QUERY_KEYS.vips });
     } catch {
-      setActionFeedback('Could not update Mail VIP.');
+      showToast({ message: 'Could not update Mail VIP.', tone: 'error' });
     }
   }, [apiClient, isOffline, primarySenderEmail, primarySenderIsVip, primarySenderVipId, queryClient]);
 
@@ -908,150 +1064,161 @@ export function EmailThreadView({
   );
 
   // Build Phone 5-slot thumb bar (Archive/contextual · Trash/Delete forever · Snooze · Reply · More)
-  // Styled to match BottomTabBar's calm neutral palette with full safe-area bottom & corner clearance.
-  const phoneThumbBar = useMemo(() => {
-    const deleteDisabled = primaryTrashAction.onlineOnly && isOffline;
-    return (
-      <View
-        testID="email-reader-phone-bar"
-        style={[
-          styles.phoneBar,
-          {
-            backgroundColor: colors.bgRail,
-            borderTopColor: colors.borderHairline,
-            paddingBottom: computePhoneBottomBarPaddingBottom(insets.bottom),
-            paddingHorizontal: 14,
-          },
-        ]}
-      >
-        <Pressable
-          testID="email-reader-slot-archive"
-          onPress={() => void runTriage(primaryArchiveAction.kind)}
-          accessibilityRole="button"
-          accessibilityLabel={primaryArchiveAction.label}
-          style={({ pressed }) => [
-            styles.phoneSlot,
+  // Styled to match BottomTabBar's calm neutral palette with safe-area clearance.
+  // When rendered inline inside an enclosing host that already consumes `insets.bottom`
+  // (e.g. `OverlayDetailHost`), omit `insets.bottom` so bottom padding is never doubled.
+  const renderPhoneThumbBar = useCallback(
+    (bottomSafeArea: number) => {
+      const deleteDisabled = primaryTrashAction.onlineOnly && isOffline;
+      return (
+        <View
+          testID="email-reader-phone-bar"
+          style={[
+            styles.phoneBar,
             {
-              borderRadius: radii.sm,
-              backgroundColor: pressed ? colors.bgHover : 'transparent',
+              backgroundColor: colors.bgRail,
+              borderTopColor: colors.borderHairline,
+              paddingBottom: computePhoneBottomBarPaddingBottom(bottomSafeArea),
+              paddingHorizontal: 14,
             },
           ]}
         >
-          {primaryArchiveAction.kind === 'not_spam' ? (
-            <ShieldCheck size={19} color={colors.textSecondary} strokeWidth={1.8} />
-          ) : primaryArchiveAction.kind === 'move_to_inbox' ? (
-            <ArchiveRestore size={19} color={colors.textSecondary} strokeWidth={1.8} />
-          ) : (
-            <Archive size={19} color={colors.textSecondary} strokeWidth={1.8} />
-          )}
-          <Text numberOfLines={1} style={[typography.caption, { color: colors.textSecondary }]}>
-            {primaryArchiveAction.label}
-          </Text>
-        </Pressable>
+          <Pressable
+            testID="email-reader-slot-archive"
+            onPress={() => void runTriage(primaryArchiveAction.kind)}
+            accessibilityRole="button"
+            accessibilityLabel={primaryArchiveAction.label}
+            style={({ pressed }) => [
+              styles.phoneSlot,
+              {
+                borderRadius: radii.sm,
+                backgroundColor: pressed ? colors.bgHover : 'transparent',
+              },
+            ]}
+          >
+            {primaryArchiveAction.kind === 'not_spam' ? (
+              <ShieldCheck size={19} color={colors.textSecondary} strokeWidth={1.8} />
+            ) : primaryArchiveAction.kind === 'move_to_inbox' ? (
+              <ArchiveRestore size={19} color={colors.textSecondary} strokeWidth={1.8} />
+            ) : (
+              <Archive size={19} color={colors.textSecondary} strokeWidth={1.8} />
+            )}
+            <Text numberOfLines={1} style={[typography.caption, { color: colors.textSecondary }]}>
+              {primaryArchiveAction.label}
+            </Text>
+          </Pressable>
 
-        <Pressable
-          testID="email-reader-slot-trash"
-          disabled={deleteDisabled}
-          onPress={() => void runTriage(primaryTrashAction.kind)}
-          accessibilityRole="button"
-          accessibilityState={{ disabled: deleteDisabled }}
-          accessibilityLabel={primaryTrashAction.label}
-          style={({ pressed }) => [
-            styles.phoneSlot,
-            {
-              borderRadius: radii.sm,
-              opacity: deleteDisabled ? 0.4 : 1,
-              backgroundColor: pressed && !deleteDisabled ? colors.bgHover : 'transparent',
-            },
-          ]}
-        >
-          <Trash2 size={19} color={colors.textSecondary} strokeWidth={1.8} />
-          <Text numberOfLines={1} style={[typography.caption, { color: colors.textSecondary }]}>
-            {primaryTrashAction.kind === 'delete' ? 'Delete' : 'Trash'}
-          </Text>
-        </Pressable>
+          <Pressable
+            testID="email-reader-slot-trash"
+            disabled={deleteDisabled}
+            onPress={() => void runTriage(primaryTrashAction.kind)}
+            accessibilityRole="button"
+            accessibilityState={{ disabled: deleteDisabled }}
+            accessibilityLabel={primaryTrashAction.label}
+            style={({ pressed }) => [
+              styles.phoneSlot,
+              {
+                borderRadius: radii.sm,
+                opacity: deleteDisabled ? 0.4 : 1,
+                backgroundColor: pressed && !deleteDisabled ? colors.bgHover : 'transparent',
+              },
+            ]}
+          >
+            <Trash2 size={19} color={colors.textSecondary} strokeWidth={1.8} />
+            <Text numberOfLines={1} style={[typography.caption, { color: colors.textSecondary }]}>
+              {primaryTrashAction.kind === 'delete' ? 'Delete' : 'Trash'}
+            </Text>
+          </Pressable>
 
-        <Pressable
-          testID="email-reader-slot-snooze"
-          onPress={() => setSnoozeOpen(true)}
-          accessibilityRole="button"
-          accessibilityLabel="Snooze"
-          style={({ pressed }) => [
-            styles.phoneSlot,
-            {
-              borderRadius: radii.sm,
-              backgroundColor: pressed ? colors.bgHover : 'transparent',
-            },
-          ]}
-        >
-          <Clock size={19} color={colors.textSecondary} strokeWidth={1.8} />
-          <Text numberOfLines={1} style={[typography.caption, { color: colors.textSecondary }]}>
-            Snooze
-          </Text>
-        </Pressable>
+          <Pressable
+            testID="email-reader-slot-snooze"
+            onPress={() => setSnoozeOpen(true)}
+            accessibilityRole="button"
+            accessibilityLabel="Snooze"
+            style={({ pressed }) => [
+              styles.phoneSlot,
+              {
+                borderRadius: radii.sm,
+                backgroundColor: pressed ? colors.bgHover : 'transparent',
+              },
+            ]}
+          >
+            <Clock size={19} color={colors.textSecondary} strokeWidth={1.8} />
+            <Text numberOfLines={1} style={[typography.caption, { color: colors.textSecondary }]}>
+              Snooze
+            </Text>
+          </Pressable>
 
-        <Pressable
-          testID="email-reader-slot-reply"
-          onPress={() => handleCompose('reply')}
-          accessibilityRole="button"
-          accessibilityLabel="Reply"
-          style={({ pressed }) => [
-            styles.phoneSlot,
-            {
-              borderRadius: radii.sm,
-              backgroundColor: pressed ? colors.bgHover : 'transparent',
-            },
-          ]}
-        >
-          <Reply size={19} color={colors.textSecondary} strokeWidth={1.8} />
-          <Text numberOfLines={1} style={[typography.caption, { color: colors.textSecondary }]}>
-            Reply
-          </Text>
-        </Pressable>
+          <Pressable
+            testID="email-reader-slot-reply"
+            onPress={() => handleCompose('reply')}
+            accessibilityRole="button"
+            accessibilityLabel="Reply"
+            style={({ pressed }) => [
+              styles.phoneSlot,
+              {
+                borderRadius: radii.sm,
+                backgroundColor: pressed ? colors.bgHover : 'transparent',
+              },
+            ]}
+          >
+            <Reply size={19} color={colors.textSecondary} strokeWidth={1.8} />
+            <Text numberOfLines={1} style={[typography.caption, { color: colors.textSecondary }]}>
+              Reply
+            </Text>
+          </Pressable>
 
-        <Pressable
-          testID="email-reader-slot-more"
-          onPress={() => setMoreOpen(true)}
-          accessibilityRole="button"
-          accessibilityLabel="More actions"
-          style={({ pressed }) => [
-            styles.phoneSlot,
-            {
-              borderRadius: radii.sm,
-              backgroundColor: pressed ? colors.bgHover : 'transparent',
-            },
-          ]}
-        >
-          <Ellipsis size={19} color={colors.textSecondary} strokeWidth={1.8} />
-          <Text numberOfLines={1} style={[typography.caption, { color: colors.textSecondary }]}>
-            More
-          </Text>
-        </Pressable>
-      </View>
-    );
-  }, [
-    colors.bgHover,
-    colors.bgRail,
-    colors.borderHairline,
-    colors.textSecondary,
-    handleCompose,
-    insets.bottom,
-    isOffline,
-    primaryArchiveAction.kind,
-    primaryArchiveAction.label,
-    primaryTrashAction.kind,
-    primaryTrashAction.label,
-    primaryTrashAction.onlineOnly,
-    radii.sm,
-    runTriage,
-    typography.caption,
-  ]);
-
-  const inAppShell = useShellPhoneBottomBar(
-    'email',
-    isPhone && registerPhoneBottomBar ? phoneThumbBar : null,
+          <Pressable
+            testID="email-reader-slot-more"
+            onPress={() => setMoreOpen(true)}
+            accessibilityRole="button"
+            accessibilityLabel="More actions"
+            style={({ pressed }) => [
+              styles.phoneSlot,
+              {
+                borderRadius: radii.sm,
+                backgroundColor: pressed ? colors.bgHover : 'transparent',
+              },
+            ]}
+          >
+            <Ellipsis size={19} color={colors.textSecondary} strokeWidth={1.8} />
+            <Text numberOfLines={1} style={[typography.caption, { color: colors.textSecondary }]}>
+              More
+            </Text>
+          </Pressable>
+        </View>
+      );
+    },
+    [
+      colors.bgHover,
+      colors.bgRail,
+      colors.borderHairline,
+      colors.textSecondary,
+      handleCompose,
+      isOffline,
+      primaryArchiveAction.kind,
+      primaryArchiveAction.label,
+      primaryTrashAction.kind,
+      primaryTrashAction.label,
+      primaryTrashAction.onlineOnly,
+      radii.sm,
+      runTriage,
+      typography.caption,
+    ],
   );
+
+  const shellPhoneThumbBar = useMemo(
+    () => (isPhone && registerPhoneBottomBar ? renderPhoneThumbBar(insets.bottom) : null),
+    [insets.bottom, isPhone, registerPhoneBottomBar, renderPhoneThumbBar],
+  );
+
+  const inAppShell = useShellPhoneBottomBar('email', shellPhoneThumbBar);
   const showInlinePhoneBar = isPhone && (!registerPhoneBottomBar || !inAppShell);
+  const inlineBottomSafeArea = bottomChromeInset.consumesBottomSafeArea ? 0 : insets.bottom;
+  const inlinePhoneThumbBar = useMemo(
+    () => (showInlinePhoneBar ? renderPhoneThumbBar(inlineBottomSafeArea) : null),
+    [inlineBottomSafeArea, renderPhoneThumbBar, showInlinePhoneBar],
+  );
 
   // Tablet top reading-pane adaptive action toolbar
   const tabletToolbar = !isPhone ? (
@@ -1267,6 +1434,122 @@ export function EmailThreadView({
       .filter((f): f is MailFolderResource => Boolean(f));
   }, [folderSuggestionsQuery.data?.recent, folders, suggestedFolderEntries]);
 
+  const moreSheetActions: readonly ActionSheetAction[] = [
+    {
+      id: 'reply-all',
+      label: 'Reply all',
+      icon: ReplyAll,
+      testID: 'email-reader-more-reply-all',
+      onPress: () => handleCompose('reply_all'),
+    },
+    {
+      id: 'forward',
+      label: 'Forward',
+      icon: Forward,
+      testID: 'email-reader-more-forward',
+      onPress: () => handleCompose('forward'),
+    },
+    ...(primaryMessageId
+      ? [
+          {
+            id: 'add-to-tasks',
+            label: 'Add to Tasks',
+            icon: ListPlus,
+            testID: 'email-reader-more-add-to-tasks',
+            onPress: () => setAddToTasksOpen(true),
+          },
+          {
+            id: 'add-to-calendar',
+            label: 'Add to calendar',
+            icon: CalendarPlus,
+            testID: 'email-reader-more-add-to-calendar',
+            onPress: () => void handleAddToCalendar(),
+          },
+        ]
+      : []),
+    {
+      id: 'move',
+      label: 'Move to folder…',
+      icon: FolderInput,
+      testID: 'email-reader-more-move',
+      onPress: () => setMoveOpen(true),
+    },
+    ...(overrideableViews.length > 0 && onApplyViewOverride
+      ? [
+          {
+            id: 'views',
+            label: 'Mail Views…',
+            icon: Layers,
+            testID: 'email-reader-more-views',
+            onPress: () => setViewsOpen(true),
+          },
+        ]
+      : []),
+    ...(primarySenderEmail
+      ? [
+          {
+            id: 'vip',
+            label: primarySenderIsVip ? 'Remove from VIP' : 'Mark as VIP',
+            disabled: isOffline,
+            detail: isOffline ? 'Needs connection' : undefined,
+            renderIcon: ({ size }: { readonly size: number }) => (
+              <Crown
+                size={size}
+                color={primarySenderIsVip ? colors.statusWarn : colors.textSecondary}
+                strokeWidth={1.85}
+              />
+            ),
+            testID: 'email-reader-more-vip',
+            onPress: () => void handleTogglePrimaryVip(),
+          },
+        ]
+      : []),
+    {
+      id: 'pin',
+      label: isPinned ? 'Unpin' : 'Pin',
+      icon: Pin,
+      testID: 'email-reader-more-pin',
+      onPress: () => void runTriage(isPinned ? 'unpin' : 'pin'),
+    },
+    {
+      id: 'star',
+      label: isFlagged ? 'Unstar' : 'Star',
+      icon: Star,
+      testID: 'email-reader-more-star',
+      onPress: () => void runTriage(isFlagged ? 'unstar' : 'star'),
+    },
+    {
+      id: 'read',
+      label: isUnread ? 'Mark read' : 'Mark unread',
+      icon: isUnread ? MailOpen : Mail,
+      testID: 'email-reader-more-read',
+      onPress: () => void runTriage(isUnread ? 'mark_read' : 'mark_unread'),
+    },
+    {
+      id: 'spam',
+      label: resolvedFolderRole === 'spam' ? 'Not spam' : 'Report spam',
+      icon: ShieldAlert,
+      testID: 'email-reader-more-spam',
+      onPress: () => void runTriage(resolvedFolderRole === 'spam' ? 'not_spam' : 'spam'),
+    },
+    {
+      id: 'print',
+      label: 'Print',
+      icon: Printer,
+      testID: 'email-reader-more-print',
+      onPress: () => void handlePrint(),
+    },
+  ];
+
+  const snoozeSheetActions: readonly ActionSheetAction[] = snoozePresets.map((preset) => ({
+    id: preset.id,
+    label: preset.label,
+    detail: preset.subtitle,
+    icon: Clock,
+    testID: `email-reader-snooze-${preset.id}`,
+    onPress: () => void runTriage('snooze', { wakeAt: preset.wakeAt }),
+  }));
+
   return (
     <View
       testID={testID}
@@ -1313,15 +1596,6 @@ export function EmailThreadView({
             </View>
           ) : null}
         </View>
-
-        {actionFeedback ? (
-          <Text
-            testID="email-reader-feedback"
-            style={[typography.caption, { color: colors.textSecondary }]}
-          >
-            {actionFeedback}
-          </Text>
-        ) : null}
 
         {/* Wave 2 interactive inline-checkbox Linked Tasks (#1126) */}
         {activeMessageIds.length > 0 ? (
@@ -1402,7 +1676,7 @@ export function EmailThreadView({
         ) : null}
       </ScrollView>
 
-      {showInlinePhoneBar ? phoneThumbBar : null}
+      {inlinePhoneThumbBar}
 
       {/* PersonActionSheet (Email via #1085 composer bus, Copy, Add to Contacts, Mail VIP) */}
       <PersonActionSheet
@@ -1433,182 +1707,26 @@ export function EmailThreadView({
       />
 
       {/* More (`⋯`) overflow action sheet */}
-      <SwipeDismissSheet
+      <ActionSheet
         visible={moreOpen}
+        title="More actions"
+        actions={moreSheetActions}
         onDismiss={() => setMoreOpen(false)}
-        testID="email-reader-more-sheet"
         backdropAccessibilityLabel="Close more actions"
         tabletMaxWidth={400}
-      >
-        <View style={[styles.modalHeader, { paddingHorizontal: spacing.md, paddingTop: spacing.xs }]}>
-          <Text style={[typography.bodyMedium, { color: colors.textPrimary }]}>
-            More actions
-          </Text>
-          <SheetDismissCloseButton
-            onFallbackClose={() => setMoreOpen(false)}
-            iconColor={colors.textMuted}
-          />
-        </View>
-        <SwipeDismissSheetScrollView
-          contentContainerStyle={[styles.sheetList, { paddingHorizontal: spacing.md }]}
-        >
-          <OverflowItem
-            testID="email-reader-more-reply-all"
-            icon={<ReplyAll size={16} color={colors.textPrimary} strokeWidth={1.85} />}
-            label="Reply all"
-            onPress={() => {
-              setMoreOpen(false);
-              handleCompose('reply_all');
-            }}
-          />
-          <OverflowItem
-            testID="email-reader-more-forward"
-            icon={<Forward size={16} color={colors.textPrimary} strokeWidth={1.85} />}
-            label="Forward"
-            onPress={() => {
-              setMoreOpen(false);
-              handleCompose('forward');
-            }}
-          />
-          {primaryMessageId ? (
-            <OverflowItem
-              testID="email-reader-more-add-to-tasks"
-              icon={<ListPlus size={16} color={colors.textPrimary} strokeWidth={1.85} />}
-              label="Add to Tasks"
-              onPress={() => {
-                setMoreOpen(false);
-                setAddToTasksOpen(true);
-              }}
-            />
-          ) : null}
-          {primaryMessageId ? (
-            <OverflowItem
-              testID="email-reader-more-add-to-calendar"
-              icon={<CalendarPlus size={16} color={colors.textPrimary} strokeWidth={1.85} />}
-              label="Add to calendar"
-              onPress={() => void handleAddToCalendar()}
-            />
-          ) : null}
-          <OverflowItem
-            testID="email-reader-more-move"
-            icon={<FolderInput size={16} color={colors.textPrimary} strokeWidth={1.85} />}
-            label="Move to folder…"
-            onPress={() => {
-              setMoreOpen(false);
-              setMoveOpen(true);
-            }}
-          />
-          {overrideableViews.length > 0 && onApplyViewOverride ? (
-            <OverflowItem
-              testID="email-reader-more-views"
-              icon={<Layers size={16} color={colors.textPrimary} strokeWidth={1.85} />}
-              label="Mail Views…"
-              onPress={() => {
-                setMoreOpen(false);
-                setViewsOpen(true);
-              }}
-            />
-          ) : null}
-          {primarySenderEmail ? (
-            <OverflowItem
-              testID="email-reader-more-vip"
-              disabled={isOffline}
-              icon={
-                <Crown
-                  size={16}
-                  color={primarySenderIsVip ? colors.statusWarn : colors.textPrimary}
-                  strokeWidth={1.85}
-                />
-              }
-              label={primarySenderIsVip ? 'Remove from VIP' : 'Mark as VIP'}
-              onPress={() => void handleTogglePrimaryVip()}
-            />
-          ) : null}
-          <OverflowItem
-            testID="email-reader-more-pin"
-            icon={<Pin size={16} color={colors.textPrimary} strokeWidth={1.85} />}
-            label={isPinned ? 'Unpin' : 'Pin'}
-            onPress={() => {
-              setMoreOpen(false);
-              void runTriage(isPinned ? 'unpin' : 'pin');
-            }}
-          />
-          <OverflowItem
-            testID="email-reader-more-star"
-            icon={<Star size={16} color={colors.textPrimary} strokeWidth={1.85} />}
-            label={isFlagged ? 'Unstar' : 'Star'}
-            onPress={() => {
-              setMoreOpen(false);
-              void runTriage(isFlagged ? 'unstar' : 'star');
-            }}
-          />
-          <OverflowItem
-            testID="email-reader-more-read"
-            icon={
-              isUnread ? (
-                <MailOpen size={16} color={colors.textPrimary} strokeWidth={1.85} />
-              ) : (
-                <Mail size={16} color={colors.textPrimary} strokeWidth={1.85} />
-              )
-            }
-            label={isUnread ? 'Mark read' : 'Mark unread'}
-            onPress={() => {
-              setMoreOpen(false);
-              void runTriage(isUnread ? 'mark_read' : 'mark_unread');
-            }}
-          />
-          <OverflowItem
-            testID="email-reader-more-spam"
-            icon={<ShieldAlert size={16} color={colors.textPrimary} strokeWidth={1.85} />}
-            label={resolvedFolderRole === 'spam' ? 'Not spam' : 'Report spam'}
-            onPress={() => {
-              setMoreOpen(false);
-              void runTriage(resolvedFolderRole === 'spam' ? 'not_spam' : 'spam');
-            }}
-          />
-          <OverflowItem
-            testID="email-reader-more-print"
-            icon={<Printer size={16} color={colors.textPrimary} strokeWidth={1.85} />}
-            label="Print"
-            onPress={() => void handlePrint()}
-          />
-        </SwipeDismissSheetScrollView>
-      </SwipeDismissSheet>
+        testID="email-reader-more-sheet"
+      />
 
       {/* Snooze preset sheet */}
-      <SwipeDismissSheet
+      <ActionSheet
         visible={snoozeOpen}
+        title="Snooze until"
+        actions={snoozeSheetActions}
         onDismiss={() => setSnoozeOpen(false)}
-        testID="email-reader-snooze-sheet"
         backdropAccessibilityLabel="Close snooze picker"
         tabletMaxWidth={380}
-      >
-        <View style={[styles.sheetList, { paddingHorizontal: spacing.md, paddingTop: spacing.xs }]}>
-          <Text style={[typography.bodyMedium, { color: colors.textPrimary, paddingHorizontal: 10, paddingBottom: 4 }]}>
-            Snooze until
-          </Text>
-          {snoozePresets.map((preset) => (
-            <Pressable
-              key={preset.id}
-              testID={`email-reader-snooze-${preset.id}`}
-              onPress={() => {
-                setSnoozeOpen(false);
-                void runTriage('snooze', { wakeAt: preset.wakeAt });
-              }}
-              accessibilityRole="button"
-              style={({ pressed }) => [
-                styles.modalRow,
-                { borderRadius: radii.sm },
-                pressed && { backgroundColor: colors.bgHover },
-              ]}
-            >
-              <Text style={[typography.body, { color: colors.textPrimary }]}>
-                {preset.label}
-              </Text>
-            </Pressable>
-          ))}
-        </View>
-      </SwipeDismissSheet>
+        testID="email-reader-snooze-sheet"
+      />
 
       {/* Move to folder sheet with Suggested & Recent folders */}
       <SwipeDismissSheet
@@ -1782,8 +1900,8 @@ export function EmailThreadView({
         />
       ) : null}
 
-      {/* Wave 2 "Add to calendar" Quick-Create & Full Editor sheets (#1126) */}
-      <CalendarQuickCreateSheet
+      {/* Unified multi-detent Calendar Quick-Create <-> Full Editor sheet (shared with Calendar) */}
+      <CalendarCreateEventSheet
         visible={calendarQuickSeed !== null}
         initialSummary={calendarQuickSeed?.summary}
         initialAllDay={calendarQuickSeed?.allDay}
@@ -1799,113 +1917,22 @@ export function EmailThreadView({
         dateTimePrefs={dateTimePrefs}
         deviceTimeZone={calendarQuickSeed?.timezone}
         apiClient={apiClient}
+        cacheStore={cacheStore}
+        instanceUrl={instanceUrl}
         queueEngine={queueEngine}
         wave2StagingStore={mobileRuntime?.wave2StagingStore ?? null}
         isOffline={isOffline}
-        onMoreOptions={(draft) => {
-          setCalendarQuickSeed(null);
-          setCalendarEditorDraft(draft);
-        }}
+        ownEmails={ownCalendarEmails}
         onSaved={({ queuedOffline }) => {
-          setActionFeedback(
-            queuedOffline
+          showToast({
+            message: queuedOffline
               ? 'Event saved offline — will sync when connected.'
               : 'Added to Calendar.',
-          );
+          });
         }}
         onClose={() => setCalendarQuickSeed(null)}
       />
-
-      {calendarEditorDraft !== null ? (
-        <Suspense fallback={null}>
-          <LazyCalendarEventEditorSheet
-            visible
-            mode="create"
-            initialDraft={calendarEditorDraft}
-            calendars={effectiveCalendars}
-            defaultCalendarId={calendarDefaultId}
-            dateTimePrefs={dateTimePrefs}
-            deviceTimeZone={calendarEditorDraft.timezone}
-            apiClient={apiClient}
-            queueEngine={queueEngine}
-            wave2StagingStore={mobileRuntime?.wave2StagingStore ?? null}
-            isOffline={isOffline}
-            onSaved={({ queuedOffline }) => {
-              setActionFeedback(
-                queuedOffline
-                  ? 'Event saved offline — will sync when connected.'
-                  : 'Added to Calendar.',
-              );
-            }}
-            onClose={() => setCalendarEditorDraft(null)}
-          />
-        </Suspense>
-      ) : null}
     </View>
-  );
-}
-
-function SheetDismissCloseButton({
-  testID,
-  onFallbackClose,
-  iconColor,
-}: {
-  readonly testID?: string;
-  readonly onFallbackClose: () => void;
-  readonly iconColor: string;
-}) {
-  const sheet = useSwipeDismissSheet();
-  return (
-    <Pressable
-      testID={testID}
-      onPress={() => {
-        if (sheet) {
-          sheet.dismiss();
-        } else {
-          onFallbackClose();
-        }
-      }}
-      accessibilityRole="button"
-      accessibilityLabel="Close"
-      style={styles.modalCloseBtn}
-    >
-      <X size={18} color={iconColor} strokeWidth={1.85} />
-    </Pressable>
-  );
-}
-
-function OverflowItem({
-  testID,
-  icon,
-  label,
-  disabled = false,
-  onPress,
-}: {
-  readonly testID: string;
-  readonly icon: React.ReactNode;
-  readonly label: string;
-  readonly disabled?: boolean;
-  readonly onPress: () => void;
-}) {
-  const { theme } = useTheme();
-  const { colors, radii, typography } = theme;
-  return (
-    <Pressable
-      testID={testID}
-      disabled={disabled}
-      onPress={onPress}
-      accessibilityRole="button"
-      accessibilityState={{ disabled }}
-      style={({ pressed }) => [
-        styles.modalRow,
-        styles.overflowRow,
-        { borderRadius: radii.sm, opacity: disabled ? 0.45 : 1 },
-        pressed && !disabled && { backgroundColor: colors.bgHover },
-      ]}
-    >
-      {icon}
-      <Text style={[typography.body, { color: colors.textPrimary }]}>{label}</Text>
-    </Pressable>
   );
 }
 
@@ -2046,22 +2073,10 @@ const styles = StyleSheet.create({
     justifyContent: 'space-between',
     marginBottom: 4,
   },
-  modalCloseBtn: {
-    minWidth: 36,
-    minHeight: 36,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
   modalRow: {
     minHeight: designChromeMetrics.touchTargetMin,
     paddingHorizontal: 10,
     justifyContent: 'center',
-  },
-  overflowRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'flex-start',
-    gap: 10,
   },
   folderGroup: {
     gap: 2,

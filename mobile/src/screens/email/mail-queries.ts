@@ -2222,3 +2222,116 @@ export function undoKindForMailAction(
       return null;
   }
 }
+
+/**
+ * Returns true strictly when executing `actionKind` removes the item from the
+ * currently displayed `selection` / `folderRole` (so `SwipeableRow` only uses
+ * `kind: 'removing'` and `EmailScreen` only hides rows that actually leave the view).
+ *
+ * For example:
+ * - Archiving in Inbox / All Inboxes removes the row.
+ * - Archiving or Move-to-Inbox in All Mail, Starred (`flagged`), or Mail Views keeps
+ *   the row in place (`false`).
+ */
+export function doesTriageActionRemoveFromSelection(
+  actionKind: MailTriageActionKind,
+  selection?: MailSelection | null,
+  folderRole?: string,
+): boolean {
+  if (actionKind === 'trash' || actionKind === 'delete' || actionKind === 'spam') {
+    return true;
+  }
+
+  if (selection) {
+    switch (selection.kind) {
+      case 'unified':
+        switch (selection.id) {
+          case 'all_inboxes':
+            return (
+              actionKind === 'archive' ||
+              actionKind === 'snooze' ||
+              actionKind === 'move'
+            );
+          case 'all_mail':
+            return false;
+          case 'flagged':
+            return actionKind === 'unstar';
+          case 'snoozed':
+            return (
+              actionKind === 'archive' ||
+              actionKind === 'move_to_inbox' ||
+              actionKind === 'move'
+            );
+          case 'sent':
+            return actionKind === 'move';
+          case 'drafts':
+            return false;
+        }
+        break;
+      case 'mail_view':
+        return actionKind === 'snooze';
+      case 'folder':
+        if (folderRole === 'trash') {
+          return actionKind === 'move_to_inbox' || actionKind === 'move';
+        }
+        if (folderRole === 'spam') {
+          return (
+            actionKind === 'not_spam' ||
+            actionKind === 'move_to_inbox' ||
+            actionKind === 'move'
+          );
+        }
+        if (folderRole === 'archive') {
+          return actionKind === 'move_to_inbox' || actionKind === 'move';
+        }
+        if (folderRole === 'sent') {
+          return actionKind === 'move';
+        }
+        if (folderRole === 'snoozed') {
+          return (
+            actionKind === 'archive' ||
+            actionKind === 'move_to_inbox' ||
+            actionKind === 'move'
+          );
+        }
+        // Inbox and custom folders
+        return (
+          actionKind === 'archive' ||
+          actionKind === 'move' ||
+          actionKind === 'snooze'
+        );
+      default:
+        return false;
+    }
+  }
+
+  // Fallback when standalone EmailRow is rendered with only `folderRole`.
+  if (folderRole === 'trash') {
+    return actionKind === 'move_to_inbox' || actionKind === 'move';
+  }
+  if (folderRole === 'spam') {
+    return (
+      actionKind === 'not_spam' ||
+      actionKind === 'move_to_inbox' ||
+      actionKind === 'move'
+    );
+  }
+  if (folderRole === 'archive') {
+    return actionKind === 'move_to_inbox' || actionKind === 'move';
+  }
+  if (folderRole === 'sent') {
+    return actionKind === 'move';
+  }
+  if (folderRole === 'snoozed') {
+    return (
+      actionKind === 'archive' ||
+      actionKind === 'move_to_inbox' ||
+      actionKind === 'move'
+    );
+  }
+  return (
+    actionKind === 'archive' ||
+    actionKind === 'move' ||
+    actionKind === 'snooze'
+  );
+}

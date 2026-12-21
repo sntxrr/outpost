@@ -210,12 +210,14 @@ export interface ContactsListPaneProps {
   readonly onToggleSelectionMode: () => void;
   readonly onToggleSelectContact: (contact: ContactSummary) => void;
   readonly onEnterSelectionWithContact: (contact: ContactSummary) => void;
+  readonly onSelectAllContacts?: () => void;
   readonly onClearSelection: () => void;
   readonly activeLetter: string | null;
   readonly isJumped: boolean;
   readonly onJumpToLetter: (letter: string, section: ContactIndexSection) => void;
   readonly onJumpToTop: () => void;
   readonly onEndReached?: () => void;
+  readonly hasMoreContacts?: boolean;
   readonly isLoading?: boolean;
   readonly isFetchingNextPage?: boolean;
   readonly refreshControl?: React.ReactElement;
@@ -223,6 +225,19 @@ export interface ContactsListPaneProps {
   readonly showInlineSyncBanner?: boolean;
   readonly onOpenSyncSettings: () => void;
   readonly bulkBusy: boolean;
+  readonly isOffline?: boolean;
+  readonly canDeleteOffline?: boolean;
+  readonly showMailVip?: boolean;
+  readonly singleSelectedIsVip?: boolean;
+  readonly onCallSingle?: (contact: ContactSummary) => void | Promise<void>;
+  readonly onMessageSingle?: (contact: ContactSummary) => void | Promise<void>;
+  readonly onEmailSingle?: (contact: ContactSummary) => void | Promise<void>;
+  readonly onEditSingle?: (contact: ContactSummary) => void | Promise<void>;
+  readonly onAddToTasksSingle?: (contact: ContactSummary) => void | Promise<void>;
+  readonly onAddToCalendarSingle?: (contact: ContactSummary) => void | Promise<void>;
+  readonly onToggleMailVipSingle?: (contact: ContactSummary) => void | Promise<void>;
+  readonly onEmailSelected?: (contacts: readonly ContactSummary[]) => void | Promise<void>;
+  readonly onExportVCard?: (contacts: readonly ContactSummary[]) => void | Promise<void>;
   readonly onBulkCopyToBook: (destinationBookId: string) => void | Promise<void>;
   readonly onBulkMoveToBook: (destinationBookId: string) => void | Promise<void>;
   readonly onBulkAddToGroup: (group: GroupSummary) => void | Promise<void>;
@@ -254,12 +269,14 @@ export function ContactsListPane({
   onToggleSelectionMode,
   onToggleSelectContact,
   onEnterSelectionWithContact,
+  onSelectAllContacts,
   onClearSelection,
   activeLetter,
   isJumped,
   onJumpToLetter,
   onJumpToTop,
   onEndReached,
+  hasMoreContacts = false,
   isLoading = false,
   isFetchingNextPage = false,
   refreshControl,
@@ -267,6 +284,19 @@ export function ContactsListPane({
   showInlineSyncBanner = false,
   onOpenSyncSettings,
   bulkBusy,
+  isOffline = false,
+  canDeleteOffline = false,
+  showMailVip = false,
+  singleSelectedIsVip = false,
+  onCallSingle,
+  onMessageSingle,
+  onEmailSingle,
+  onEditSingle,
+  onAddToTasksSingle,
+  onAddToCalendarSingle,
+  onToggleMailVipSingle,
+  onEmailSelected,
+  onExportVCard,
   onBulkCopyToBook,
   onBulkMoveToBook,
   onBulkAddToGroup,
@@ -548,9 +578,35 @@ export function ContactsListPane({
       {selectionMode && selectedContacts.length > 0 ? (
         <ContactsBulkBar
           selectedContacts={selectedContacts}
+          totalCount={contacts.length}
+          selectAllLabel={
+            hasMoreContacts || totalCount > contacts.length
+              ? `Select ${contacts.length} loaded`
+              : 'Select all'
+          }
+          countLabel={
+            (hasMoreContacts || totalCount > contacts.length) &&
+            selectedContacts.length === contacts.length
+              ? `${selectedContacts.length} of ${Math.max(totalCount, contacts.length)} selected`
+              : undefined
+          }
           books={books}
           groupsByBook={groupsByBook}
           busy={bulkBusy}
+          isOffline={isOffline}
+          canDeleteOffline={canDeleteOffline}
+          showMailVip={showMailVip}
+          singleIsVip={singleSelectedIsVip}
+          onSelectAll={onSelectAllContacts}
+          onCallSingle={onCallSingle}
+          onMessageSingle={onMessageSingle}
+          onEmailSingle={onEmailSingle}
+          onEditSingle={onEditSingle}
+          onAddToTasksSingle={onAddToTasksSingle}
+          onAddToCalendarSingle={onAddToCalendarSingle}
+          onToggleMailVipSingle={onToggleMailVipSingle}
+          onEmailSelected={onEmailSelected}
+          onExportVCard={onExportVCard}
           onCopyToBook={onBulkCopyToBook}
           onMoveToBook={onBulkMoveToBook}
           onAddToGroup={onBulkAddToGroup}

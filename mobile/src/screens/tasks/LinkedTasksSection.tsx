@@ -1,7 +1,7 @@
 import type { OutpostApiClient } from '@outpost/api-client';
 import { useQueryClient } from '@tanstack/react-query';
 import { Check, Hourglass, ListTodo, Repeat } from 'lucide-react-native';
-import React, { Suspense, memo, useCallback, useMemo, useRef, useState } from 'react';
+import React, { Suspense, memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Pressable,
@@ -22,7 +22,7 @@ import {
 } from '@/navigation';
 import type { PendingChangesEngine, TaskLinkKind } from '@/queue';
 import type { CacheStore, DurableWave2StagingStore } from '@/storage';
-import { SwipeDismissSheet, confirmDiscardChanges } from '@/surfaces';
+import { SwipeDismissSheet, confirmDiscardChanges, showToast } from '@/surfaces';
 import {
   chromeMetrics as designChromeMetrics,
   useTheme,
@@ -273,8 +273,8 @@ export const LinkedTasksSection = memo(function LinkedTasksSection({
   const mobileRuntime = useOptionalMobileRuntime();
   const queryClient = useQueryClient();
   const layout = useResponsiveLayout();
-  const { theme, effectiveSurface } = useTheme();
-  const { colors, radii, spacing, typography } = theme;
+  const { theme } = useTheme();
+  const { colors, spacing, typography } = theme;
 
   const apiClient =
     explicitApiClient !== undefined ? explicitApiClient : (coreRuntime?.apiClient ?? null);
@@ -308,12 +308,15 @@ export const LinkedTasksSection = memo(function LinkedTasksSection({
   });
 
   const [pendingTaskIds, setPendingTaskIds] = useState<ReadonlySet<string>>(() => new Set());
-  const [inlineNotice, setInlineNotice] = useState<LinkedTaskNotice | null>(null);
   const [activeSheetTask, setActiveSheetTask] = useState<TaskResource | null>(null);
   const [detailMarkdownOpen, setDetailMarkdownOpen] = useState(false);
   const [detailDirty, setDetailDirty] = useState(false);
   const flushDetailRef = useRef<(() => void) | null>(null);
   const closeDetailMarkdownRef = useRef<(() => Promise<void>) | null>(null);
+  const liveRuntimeRef = useRef({ apiClient, queueEngine, stagingStore, isOffline });
+  useEffect(() => {
+    liveRuntimeRef.current = { apiClient, queueEngine, stagingStore, isOffline };
+  }, [apiClient, isOffline, queueEngine, stagingStore]);
 
   const stagesQuery = useTaskStagesQuery(
     apiClient,
@@ -333,7 +336,18 @@ export const LinkedTasksSection = memo(function LinkedTasksSection({
       if (onNotice) {
         onNotice(notice);
       } else {
-        setInlineNotice(notice);
+        showToast({
+          id: 'linked-tasks-notice',
+          message: notice.message,
+          detail: notice.detail,
+          action: notice.undo
+            ? {
+                label: 'Undo',
+                undo: true,
+                run: notice.undo,
+              }
+            : undefined,
+        });
       }
     },
     [onNotice],
@@ -371,19 +385,38 @@ export const LinkedTasksSection = memo(function LinkedTasksSection({
           emitNotice({
             message:
               outcome.status === 'queued'
-                ? `Checked off ${task.ref} (offline)`
+                ? `Checked off ${task.ref} · Offline`
                 : `Checked off ${task.ref}`,
             undo: () => {
+              const live = liveRuntimeRef.current;
               void executeTaskUncomplete({
-                apiClient,
-                queueEngine,
-                stagingStore,
-                isOffline,
+                apiClient: live.apiClient,
+                queueEngine: live.queueEngine,
+                stagingStore: live.stagingStore,
+                isOffline: live.isOffline,
                 task: completedTask,
                 restoreSubtaskIds: cascadedIds && cascadedIds.length > 0 ? cascadedIds : undefined,
                 timezone,
                 queryClient,
-              }).then(() => setInlineNotice(null));
+              })
+                .then((undoOutcome) => {
+                  if (
+                    undoOutcome.status === 'error' ||
+                    undoOutcome.status === 'offline_blocked'
+                  ) {
+                    showToast({
+                      message: undoOutcome.message,
+                      tone: 'error',
+                    });
+                  }
+                })
+                .catch((err) => {
+                  showToast({
+                    message:
+                      err instanceof Error ? err.message : 'Could not reopen task.',
+                    tone: 'error',
+                  });
+                });
             },
           });
         } else {
@@ -398,8 +431,6 @@ export const LinkedTasksSection = memo(function LinkedTasksSection({
           });
           if (outcome.status === 'error' || outcome.status === 'offline_blocked') {
             emitNotice({ message: outcome.message });
-          } else {
-            setInlineNotice(null);
           }
         }
       } finally {
@@ -440,7 +471,7 @@ export const LinkedTasksSection = memo(function LinkedTasksSection({
   }, []);
 
   const totalCount = waitingTasks.length + linkedTasks.length;
-  if (totalCount === 0 && hideWhenEmpty && !headerAction && !inlineNotice) {
+  if (totalCount === 0 && hideWhenEmpty && !headerAction) {
     return null;
   }
 
@@ -524,40 +555,6 @@ export const LinkedTasksSection = memo(function LinkedTasksSection({
             </View>
           ) : !hideWhenEmpty ? (
             <Text style={[typography.caption, { color: colors.textMuted }]}>{emptyText}</Text>
-          ) : null}
-        </View>
-      ) : null}
-
-      {inlineNotice ? (
-        <View
-          testID="linked-tasks-inline-notice"
-          style={[
-            styles.noticeBanner,
-            {
-              backgroundColor: colors.bgSubtle,
-              borderColor: colors.borderHairline,
-              borderRadius: effectiveSurface === 'flat' ? radii.none : radii.sm,
-            },
-          ]}
-        >
-          <Text
-            numberOfLines={1}
-            style={[typography.caption, { color: colors.textPrimary, flex: 1 }]}
-          >
-            {inlineNotice.message}
-          </Text>
-          {inlineNotice.undo ? (
-            <Pressable
-              testID="linked-tasks-inline-notice-undo"
-              onPress={() => inlineNotice.undo?.()}
-              hitSlop={6}
-              accessibilityRole="button"
-              accessibilityLabel="Undo"
-            >
-              <Text style={[typography.caption, { color: colors.accentText, fontWeight: '600' }]}>
-                Undo
-              </Text>
-            </Pressable>
           ) : null}
         </View>
       ) : null}
@@ -695,14 +692,5 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     gap: 6,
     paddingVertical: 4,
-  },
-  noticeBanner: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: 8,
-    borderWidth: 1,
-    paddingHorizontal: 10,
-    paddingVertical: 7,
   },
 });

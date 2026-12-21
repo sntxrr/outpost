@@ -35,11 +35,13 @@ import { useTheme } from '@/theme';
 import type { MailSwipeAction } from '../settings/mail-settings-service';
 import type { MailRowDensity } from './mail-preferences';
 import {
+  doesTriageActionRemoveFromSelection,
   formatEmailTimestamp,
   resolveConfiguredSwipeAction,
   resolveSecondarySwipeActions,
   type EmailListItem,
   type MailAddress,
+  type MailSelection,
   type MailTriageActionKind,
   type ResolvedRowAvatar,
   type ResolvedSwipeAction,
@@ -61,18 +63,37 @@ export interface EmailRowProps {
   readonly fetchImpl?: typeof fetch;
   readonly showAccountColorBar: boolean;
   readonly accountColor?: string;
+  readonly selection?: MailSelection;
   readonly folderRole?: string;
   readonly swipeLeftConfig: MailSwipeAction;
   readonly swipeRightConfig: MailSwipeAction;
   readonly isOffline?: boolean;
   readonly openSwipeSide: 'left' | 'right' | null;
+  /** Identity/version key passed to `SwipeableRow.resetKey` so Undo/failure restores collapse cleanly. */
+  readonly resetKey?: string | number;
   readonly onOpenSwipeChange: (rowId: string, side: 'left' | 'right' | null) => void;
   readonly onPress: (item: EmailListItem) => void;
   readonly onLongPress: (item: EmailListItem) => void;
   readonly onToggleCheck: (item: EmailListItem) => void;
   readonly onOpenDraft?: (item: EmailListItem) => void;
-  readonly onExecuteSwipeAction: (item: EmailListItem, action: ResolvedSwipeAction) => void;
+  readonly onExecuteSwipeAction: (
+    item: EmailListItem,
+    action: ResolvedSwipeAction,
+  ) => void | boolean | Promise<void | boolean>;
   readonly now?: Date;
+}
+
+function swipeKindForAction(
+  action: ResolvedSwipeAction,
+  selection?: MailSelection,
+  folderRole?: string,
+): 'removing' | 'in-place' {
+  if (action.requiresPicker) {
+    return 'in-place';
+  }
+  return doesTriageActionRemoveFromSelection(action.actionKind, selection, folderRole)
+    ? 'removing'
+    : 'in-place';
 }
 
 function renderSwipeActionIcon(actionKind: MailTriageActionKind, color: string) {
@@ -140,11 +161,13 @@ export const EmailRow = memo(function EmailRow({
   fetchImpl,
   showAccountColorBar,
   accountColor,
+  selection,
   folderRole,
   swipeLeftConfig,
   swipeRightConfig,
   isOffline = false,
   openSwipeSide,
+  resetKey,
   onOpenSwipeChange,
   onPress,
   onLongPress,
@@ -215,6 +238,7 @@ export const EmailRow = memo(function EmailRow({
           label: action.label,
           shortLabel: action.shortLabel,
           tone: action.tone,
+          kind: disabled ? 'in-place' : swipeKindForAction(action, selection, folderRole),
           disabled,
           accessibilityLabel: disabled
             ? `${action.label} (online only)`
@@ -225,7 +249,7 @@ export const EmailRow = memo(function EmailRow({
           onPress: () => onExecuteSwipeAction(item, action),
         };
       }),
-    [isOffline, item, leftActions, onExecuteSwipeAction],
+    [folderRole, isOffline, item, leftActions, onExecuteSwipeAction, selection],
   );
 
   const swipeRightActions = useMemo<readonly SwipeableRowAction[]>(
@@ -237,6 +261,7 @@ export const EmailRow = memo(function EmailRow({
           label: action.label,
           shortLabel: action.shortLabel,
           tone: action.tone,
+          kind: disabled ? 'in-place' : swipeKindForAction(action, selection, folderRole),
           disabled,
           accessibilityLabel: disabled
             ? `${action.label} (online only)`
@@ -247,7 +272,7 @@ export const EmailRow = memo(function EmailRow({
           onPress: () => onExecuteSwipeAction(item, action),
         };
       }),
-    [isOffline, item, onExecuteSwipeAction, rightActions],
+    [folderRole, isOffline, item, onExecuteSwipeAction, rightActions, selection],
   );
 
   const renderAvatarOrCheckbox = () => {
@@ -363,6 +388,7 @@ export const EmailRow = memo(function EmailRow({
       openSide={openSwipeSide}
       onOpenSideChange={handleOpenSideChange}
       enabled={!selectionMode}
+      resetKey={resetKey ?? item.id}
       containerStyle={outerCardStyle}
       foregroundStyle={{ backgroundColor: colors.bgCanvas }}
     >

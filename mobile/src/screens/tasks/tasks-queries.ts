@@ -32,7 +32,6 @@ import {
   enqueueTaskUnarchive,
   normalizeCanonicalTagKey,
   waitingOnKey,
-  type PendingChangesEngine,
   type TaskLinkInputPayload,
   type TaskLinkKind,
   type TaskLinkListOps,
@@ -1545,42 +1544,30 @@ export async function executeTaskShowNow(
 }
 
 /**
- * Cancels a queued offline Task delete (`PendingChangesEngine.discardItem`)
- * when the user taps Undo before replay begins, and re-inserts the task into
- * cached list queries so it reappears immediately.
+ * Re-inserts cancelled offline-deleted tasks back into cached list queries
+ * without duplicating already-present task IDs.
  */
-export async function executeUndoOfflineTaskDelete(input: {
-  readonly queueEngine: PendingChangesEngine | null | undefined;
-  readonly recordId: string;
-  readonly task: TaskResource;
-  readonly queryClient: QueryClient;
-}): Promise<TaskMutationOutcome<void>> {
-  const { queueEngine, recordId, task, queryClient } = input;
-  if (!queueEngine) {
-    return { status: 'error', message: 'Offline queue is unavailable.' };
+export function restoreTasksIntoListCaches(
+  queryClient: QueryClient,
+  tasks: readonly TaskResource[],
+): void {
+  if (tasks.length === 0) {
+    return;
   }
-  const snap = await queueEngine.refreshSnapshot();
-  const pending = snap.items.find((item) => item.id === recordId);
-  if (!pending) {
-    return { status: 'error', message: 'Delete was already synced.' };
-  }
-  if (pending.status === 'in_flight') {
-    return { status: 'error', message: 'Delete is currently syncing.' };
-  }
-  await queueEngine.discardItem(recordId);
   queryClient.setQueriesData<readonly TaskResource[]>(
     { queryKey: ['tasks', 'list'] },
     (prev) => {
       if (!prev) {
         return prev;
       }
-      if (prev.some((item) => item.id === task.id)) {
+      const existingIds = new Set(prev.map((item) => item.id));
+      const toRestore = tasks.filter((task) => !existingIds.has(task.id));
+      if (toRestore.length === 0) {
         return prev;
       }
-      return [task, ...prev];
+      return [...toRestore, ...prev];
     },
   );
-  return { status: 'sent' };
 }
 
 export async function executeTaskPermanentDelete(
@@ -1952,9 +1939,12 @@ export async function executeBulkTasks(
       return { status: 'error', message: 'Offline queue is unavailable.' };
     }
     let lastRecord: PendingChangeRecord | null = null;
+    const queuedRecords: PendingChangeRecord[] = [];
+    const recordsByTaskId: Record<string, PendingChangeRecord> = {};
     for (const task of tasks) {
+      let record: PendingChangeRecord | null = null;
       if (action === 'move' && columnId) {
-        lastRecord = await enqueueTaskMove(queueEngine, stagingStore, {
+        record = await enqueueTaskMove(queueEngine, stagingStore, {
           ...buildTaskQueueTargetId(task.id),
           ifMatch: task.etag ?? null,
           columnId,
@@ -1975,7 +1965,7 @@ export async function executeBulkTasks(
             : {}),
         }));
       } else if (action === 'priority' && priority !== undefined) {
-        lastRecord = await enqueueTaskScalarPatch(queueEngine, stagingStore, {
+        record = await enqueueTaskScalarPatch(queueEngine, stagingStore, {
           ...buildTaskQueueTargetId(task.id),
           ifMatch: task.etag ?? null,
           patch: { priority },
@@ -1987,7 +1977,7 @@ export async function executeBulkTasks(
           priority,
         }));
       } else if (action === 'due_date' && dueDate !== undefined) {
-        lastRecord = await enqueueTaskScalarPatch(queueEngine, stagingStore, {
+        record = await enqueueTaskScalarPatch(queueEngine, stagingStore, {
           ...buildTaskQueueTargetId(task.id),
           ifMatch: task.etag ?? null,
           patch: {
@@ -2005,7 +1995,7 @@ export async function executeBulkTasks(
           ...(dueTime !== undefined ? { due_time: dueTime || undefined } : {}),
         }));
       } else if (action === 'tag' && (normalizedAdd.length > 0 || normalizedRemove.length > 0)) {
-        lastRecord = await enqueueTaskListOps(queueEngine, stagingStore, {
+        record = await enqueueTaskListOps(queueEngine, stagingStore, {
           ...buildTaskQueueTargetId(task.id),
           ifMatch: task.etag ?? null,
           tags: {
@@ -2023,22 +2013,32 @@ export async function executeBulkTasks(
           return { ...prev, tags: [...current].sort() };
         });
       } else if (action === 'archive') {
-        lastRecord = await enqueueTaskArchive(queueEngine, stagingStore, {
+        record = await enqueueTaskArchive(queueEngine, stagingStore, {
           ...buildTaskQueueTargetId(task.id),
           ifMatch: task.etag ?? null,
           displayLabel: `Archive "${task.title}"`,
         });
         patchTaskAcrossListCaches(queryClient, task.id, () => null);
       } else if (action === 'delete') {
-        lastRecord = await enqueueTaskDelete(queueEngine, stagingStore, {
+        record = await enqueueTaskDelete(queueEngine, stagingStore, {
           ...buildTaskQueueTargetId(task.id),
           ifMatch: task.etag ?? null,
           displayLabel: `Delete "${task.title}"`,
         });
         patchTaskAcrossListCaches(queryClient, task.id, () => null);
       }
+      if (record) {
+        lastRecord = record;
+        queuedRecords.push(record);
+        recordsByTaskId[task.id] = record;
+      }
     }
-    return { status: 'queued', record: lastRecord };
+    return {
+      status: 'queued',
+      record: lastRecord,
+      records: queuedRecords,
+      recordsByTaskId,
+    };
   };
 
   if (isOffline) {

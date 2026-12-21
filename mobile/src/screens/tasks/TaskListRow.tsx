@@ -95,10 +95,16 @@ export interface TaskListRowProps extends TaskListRowExtensionProps {
   readonly disabled?: boolean;
   readonly openSwipeSide?: SwipeSide | null;
   readonly onOpenSwipeSideChange?: (side: SwipeSide | null) => void;
+  /** Identity/version key forwarded to `SwipeableRow` so undone/restored rows reset collapse state. */
+  readonly resetKey?: string | number;
+  /** When `true`, swiping to complete uses removing-swipe collapse (`kind: 'removing'`). */
+  readonly completeRemovesRow?: boolean;
+  /** When `true` (default), swiping to delete uses removing-swipe collapse (`kind: 'removing'`). */
+  readonly deleteRemovesRow?: boolean;
   readonly onSelect?: (task: TaskResource) => void;
-  readonly onToggleComplete: (task: TaskResource) => void;
+  readonly onToggleComplete: (task: TaskResource) => void | boolean | Promise<void | boolean>;
   readonly onSnooze?: (task: TaskResource) => void;
-  readonly onDelete?: (task: TaskResource) => void;
+  readonly onDelete?: (task: TaskResource) => void | boolean | Promise<void | boolean>;
   /** Optional custom tag press handler; omits to let TagPillList open Unified Search for #tag. */
   readonly onTagPress?: (tag: string) => void;
   /** Optional right-side control (e.g. `"Show now"` button in Upcoming view). */
@@ -131,6 +137,9 @@ export const TaskListRow = memo(function TaskListRow({
   dragEnabled = false,
   openSwipeSide,
   onOpenSwipeSideChange,
+  resetKey,
+  completeRemovesRow = false,
+  deleteRemovesRow = true,
   onSelect,
   onLongPress,
   onLongPressLift,
@@ -287,6 +296,7 @@ export const TaskListRow = memo(function TaskListRow({
         label: isDone ? 'Reopen' : 'Complete',
         shortLabel: isDone ? 'Reopen' : 'Done',
         tone: 'accent',
+        kind: completeRemovesRow && !isDone ? 'removing' : 'in-place',
         disabled,
         testID: `task-swipe-complete-${task.id}`,
         commitTestID: `task-swipe-complete-commit-${task.id}`,
@@ -302,7 +312,7 @@ export const TaskListRow = memo(function TaskListRow({
         onPress: () => onToggleComplete(task),
       },
     ],
-    [disabled, isDone, onToggleComplete, task],
+    [completeRemovesRow, disabled, isDone, onToggleComplete, task],
   );
 
   const leftActions = useMemo<readonly SwipeableRowAction[]>(() => {
@@ -313,6 +323,7 @@ export const TaskListRow = memo(function TaskListRow({
         label: 'Snooze',
         shortLabel: 'Snooze',
         tone: 'warn',
+        kind: 'in-place',
         disabled,
         testID: `task-swipe-snooze-${task.id}`,
         accessibilityLabel: `Snooze ${task.title}`,
@@ -326,6 +337,7 @@ export const TaskListRow = memo(function TaskListRow({
         label: 'Delete',
         shortLabel: 'Delete',
         tone: 'danger',
+        kind: deleteRemovesRow ? 'removing' : 'in-place',
         disabled,
         testID: `task-swipe-delete-${task.id}`,
         commitTestID: `task-swipe-delete-commit-${task.id}`,
@@ -335,7 +347,7 @@ export const TaskListRow = memo(function TaskListRow({
       });
     }
     return actions;
-  }, [disabled, onDelete, onSnooze, task]);
+  }, [deleteRemovesRow, disabled, onDelete, onSnooze, task]);
 
   const baseBackgroundColor = isHighlighted
     ? colors.selectionBg
@@ -652,11 +664,13 @@ export const TaskListRow = memo(function TaskListRow({
       fullSwipeLeftTarget="outer-edge"
       enabled={swipeEnabled && !multiSelectActive && !isVisuallyLifted && !disabled}
       dragLifted={isVisuallyLifted}
+      resetKey={resetKey}
       openSide={openSwipeSide}
       onOpenSideChange={onOpenSwipeSideChange}
       simultaneousWithExternalGesture={combinedSimultaneousGestures}
       blocksExternalGesture={blocksExternalGesture}
       containerStyle={rowOuterStyle}
+      foregroundStyle={{ backgroundColor: baseBackgroundColor }}
     >
       {rowContent}
     </SwipeableRow>

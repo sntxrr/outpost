@@ -124,6 +124,7 @@ import {
   defineBackgroundMailSendTask,
   registerBackgroundMailSendTask,
   registerCalendarReplayRules,
+  registerContactsReplayRules,
   registerDriveReplayRules,
   registerMailReplayRules,
   registerNoteReplayRules,
@@ -2180,6 +2181,7 @@ export function RootProviders({
     let unregisterTaskRules: (() => void) | null = null;
     let unregisterNoteRules: (() => void) | null = null;
     let unregisterDriveRules: (() => void) | null = null;
+    let unregisterContactsRules: (() => void) | null = null;
     let detachWaitingReminder: (() => void) | null = null;
     let detachPushForeground: (() => void) | null = null;
     let detachPushReachability: (() => void) | null = null;
@@ -2396,6 +2398,7 @@ export function RootProviders({
       unregisterDriveRules = registerDriveReplayRules(queueRegistry, {
         durableStore: storage.durable,
       });
+      unregisterContactsRules = registerContactsReplayRules(queueRegistry);
 
       const notificationsAdapter =
         cfg?.notificationsAdapter ?? createExpoNotificationsAdapter();
@@ -2786,6 +2789,8 @@ export function RootProviders({
         unregisterNoteRules = null;
         unregisterDriveRules?.();
         unregisterDriveRules = null;
+        unregisterContactsRules?.();
+        unregisterContactsRules = null;
         unregisterCalendarRules?.();
         unregisterCalendarRules = null;
         unregisterMailRules?.();
