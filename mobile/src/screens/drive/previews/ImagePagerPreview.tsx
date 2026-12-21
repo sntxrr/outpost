@@ -246,6 +246,7 @@ export function ImagePagerPreview({
   onClose,
   onOpenDetails,
   onNavigate,
+  embedded = false,
 }: DrivePreviewRenderProps) {
   const env = useDrivePreviewEnv();
   const { width, height: windowHeight } = useWindowDimensions();
@@ -307,6 +308,7 @@ export function ImagePagerPreview({
       notice={share.notice}
       chromeHidden={chromeHidden}
       overlayChrome
+      embedded={embedded}
       testID="drive-image-preview"
     >
       <View style={styles.fill} onLayout={(event) => setBodyHeight(event.nativeEvent.layout.height)}>

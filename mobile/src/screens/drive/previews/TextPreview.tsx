@@ -32,6 +32,7 @@ export function TextPreview({
   isOffline,
   onClose,
   onOpenDetails,
+  embedded = false,
   kind,
 }: DrivePreviewRenderProps & { readonly kind: 'text' | 'table' }) {
   const { item } = request;
@@ -146,6 +147,7 @@ export function TextPreview({
       onShare={share.share}
       shareBusy={share.busy}
       notice={share.notice ?? notice}
+      embedded={embedded}
       testID="drive-text-preview"
     >
       {body}

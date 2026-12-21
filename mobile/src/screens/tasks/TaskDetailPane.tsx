@@ -4356,9 +4356,9 @@ export function TaskDetailPane({
                 )
               }
               onOpenNote={(id) =>
-                void closeMarkdownEditorAndSave(undefined, () =>
-                  onOpenNoteLink?.(id),
-                )
+                void closeMarkdownEditorAndSave(undefined, () => {
+                  openInAppLink(`outpost-item://note/${encodeURIComponent(id)}`);
+                })
               }
               onFilterTag={onPressTag}
             />

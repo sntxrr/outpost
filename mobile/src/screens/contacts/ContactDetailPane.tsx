@@ -222,7 +222,7 @@ function buildChoiceLabel(detail: ContactDetailField, value: string): string {
  * - Tap-to-act + Copy (`expo-clipboard`) on every field
  * - Group membership chips (`+` / `×` when writable) + read-only `"Imported categories"`
  * - Recent Mail (top 5 + `"Show all in Mail"`)
- * - Linked Tasks rendered via `#1085` `UnbuiltAppLinkChip`
+ * - Linked Tasks rendered via `LinkedTasksSection` (routing through `OverlayDetailHost`)
  * - Read-only Address Book lock/banner hiding Edit/Delete/Move/Group-edit while
  *   keeping Copy to writable book, Export `.vcf`, Call/SMS/Email, and `Mail VIP` active
  */

@@ -116,29 +116,6 @@ export interface SyntheticTask {
   readonly subtasks: readonly SyntheticTaskSubtask[];
 }
 
-export interface SyntheticNoteFolder {
-  readonly id: string;
-  readonly name: string;
-  readonly path: string;
-}
-
-export interface SyntheticNote {
-  readonly id: string;
-  readonly title: string;
-  readonly name: string;
-  readonly path: string;
-  readonly rel_path: string;
-  readonly note_folder_id: string;
-  readonly folder_name: string;
-  readonly pinned: boolean;
-  readonly tags: readonly string[];
-  readonly modified_at: string;
-  readonly display_updated: string;
-  readonly size_bytes: number;
-  readonly preview_markdown: string;
-  readonly content: string;
-}
-
 export interface SyntheticContact {
   readonly id: string;
   readonly display_name: string;
@@ -148,19 +125,6 @@ export interface SyntheticContact {
   readonly phone: string | null;
   readonly organization: string | null;
   readonly department: string | null;
-}
-
-export interface SyntheticDriveItem {
-  readonly id: string;
-  readonly name: string;
-  readonly path: string;
-  readonly kind: 'folder' | 'file';
-  readonly mime_type: string;
-  readonly size_bytes: number;
-  readonly display_size: string;
-  readonly modified_at: string;
-  readonly display_updated: string;
-  readonly starred: boolean;
 }
 
 export interface SyntheticWorkspaceSummary {

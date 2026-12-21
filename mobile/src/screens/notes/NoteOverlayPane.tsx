@@ -1,0 +1,379 @@
+import type { components, OutpostApiClient } from '@outpost/api-client';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { StyleSheet, Text, View } from 'react-native';
+
+import { useOptionalCoreRuntime, useOptionalMobileRuntime } from '@/core';
+import type { PendingChangesEngine } from '@/queue/engine';
+import {
+  checkTrashImpact,
+  confirmTrashImpactWarning,
+  formatTrashImpactWarning,
+  getCachedActiveShareCount,
+} from '@/shares';
+import {
+  getOfflineNoteText,
+  type CacheStore,
+  type DurableNotesStagingStore,
+} from '@/storage';
+import { useTheme } from '@/theme';
+
+import {
+  DEFAULT_NOTES_EDITOR_PREFERENCES,
+  NoteEditorPane,
+  type NotesEditorPreferences,
+} from './NoteEditorPane';
+import {
+  invalidateNotesQueries,
+  moveNotes,
+  setNotesPinned,
+  trashNotes,
+  type NotesMutationContext,
+} from './notes-mutations';
+import {
+  NOTES_QUERY_KEYS,
+  NotesRequestError,
+  fetchNoteFolderTree,
+  type NoteFolder,
+  type NoteListItem,
+} from './notes-queries';
+
+type ServerPreferences = components['schemas']['Preferences'];
+
+export interface NoteOverlayPaneProps {
+  readonly noteId: string;
+  readonly initialTitle?: string;
+  readonly apiClient?: OutpostApiClient | null;
+  readonly cacheStore?: CacheStore | null;
+  readonly queueEngine?: PendingChangesEngine | null;
+  readonly notesStagingStore?: DurableNotesStagingStore | null;
+  readonly isOffline?: boolean;
+  readonly onOpenNote: (noteId: string) => void;
+  readonly onPressTag?: (tag: string) => void;
+  readonly onClose: () => void;
+}
+
+const NOTICE_TIMEOUT_MS = 3_500;
+const FOLDERS_SNAPSHOT_KEY = 'notes.folders.snapshot';
+
+function findPinnedInNotesQueryCache(
+  queryClient: ReturnType<typeof useQueryClient>,
+  noteId: string,
+): boolean | undefined {
+  const entries = queryClient.getQueriesData<unknown>({ queryKey: NOTES_QUERY_KEYS.root });
+  for (const [, data] of entries) {
+    if (!data || typeof data !== 'object') {
+      continue;
+    }
+    const obj = data as {
+      readonly pages?: readonly { readonly items?: readonly { readonly id?: string; readonly pinned?: boolean }[] | null }[];
+      readonly items?: readonly { readonly id?: string; readonly pinned?: boolean }[] | null;
+    };
+    if (Array.isArray(obj.items)) {
+      const hit = obj.items.find((item) => item?.id === noteId);
+      if (hit && typeof hit.pinned === 'boolean') {
+        return hit.pinned;
+      }
+    }
+    if (Array.isArray(obj.pages)) {
+      for (const page of obj.pages) {
+        const hit = page?.items?.find(
+          (item: { readonly id?: string; readonly pinned?: boolean }) => item?.id === noteId,
+        );
+        if (hit && typeof hit.pinned === 'boolean') {
+          return hit.pinned;
+        }
+      }
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Full Notes editor wired for `OverlayDetailHost` (phone full-screen overlay and tablet
+ * centered sheet). Loaded lazily on first Note link tap so cold startup never pulls in
+ * the Markdown editor or parser.
+ */
+export function NoteOverlayPane({
+  noteId,
+  apiClient: apiClientProp,
+  cacheStore: cacheStoreProp,
+  queueEngine: queueEngineProp,
+  notesStagingStore: stagingProp,
+  isOffline: isOfflineProp,
+  onOpenNote,
+  onPressTag,
+  onClose,
+}: NoteOverlayPaneProps) {
+  const coreRuntime = useOptionalCoreRuntime();
+  const mobileRuntime = useOptionalMobileRuntime();
+  const queryClient = useQueryClient();
+  const { theme } = useTheme();
+  const { colors, spacing, typography } = theme;
+
+  const apiClient = apiClientProp !== undefined ? apiClientProp : (coreRuntime?.apiClient ?? null);
+  const cacheStore =
+    cacheStoreProp !== undefined ? cacheStoreProp : (mobileRuntime?.storage?.cache ?? null);
+  const queueEngine =
+    queueEngineProp !== undefined ? queueEngineProp : (mobileRuntime?.queueEngine ?? null);
+  const stagingStore =
+    stagingProp !== undefined ? stagingProp : (mobileRuntime?.notesStagingStore ?? null);
+  const isOffline =
+    isOfflineProp !== undefined
+      ? isOfflineProp
+      : coreRuntime?.reachability.status === 'offline';
+  const live = !isOffline && apiClient !== null;
+
+  const [notice, setNotice] = useState<{ readonly message: string; readonly isError: boolean } | null>(
+    null,
+  );
+  const [localPinnedOverride, setLocalPinnedOverride] = useState<boolean | undefined>(undefined);
+
+  useEffect(() => {
+    if (!notice) {
+      return;
+    }
+    const timer = setTimeout(() => setNotice(null), NOTICE_TIMEOUT_MS);
+    if (typeof timer === 'object' && timer !== null && 'unref' in timer) {
+      (timer as { unref?: () => void }).unref?.();
+    }
+    return () => clearTimeout(timer);
+  }, [notice]);
+
+  const notify = useCallback((message: string, isError = false) => {
+    setNotice({ message, isError });
+  }, []);
+
+  // Throws on non-ok response to match `useNotesLibrary` so an error never overwrites the
+  // shared `NOTES_QUERY_KEYS.preferences` cache entry with `null`.
+  const prefsQuery = useQuery<ServerPreferences | null>({
+    queryKey: NOTES_QUERY_KEYS.preferences,
+    networkMode: 'always',
+    enabled: live,
+    staleTime: 30_000,
+    queryFn: async ({ signal }) => {
+      const res = await apiClient!.GET('/api/v1/me/preferences', { signal });
+      if (!res.response.ok) {
+        throw new NotesRequestError(res.response.status, 'Could not load preferences.');
+      }
+      return res.data ?? null;
+    },
+  });
+
+  const foldersQuery = useQuery<readonly NoteFolder[]>({
+    queryKey: [...NOTES_QUERY_KEYS.folders, 'overlay', live ? 'live' : 'offline'],
+    networkMode: 'always',
+    enabled: live || cacheStore !== null,
+    staleTime: 30_000,
+    queryFn: async ({ signal }) => {
+      if (live && apiClient) {
+        try {
+          const tree = await fetchNoteFolderTree(apiClient, signal);
+          return tree.items ?? [];
+        } catch {
+          // Fall through to cached snapshot
+        }
+      }
+      if (cacheStore) {
+        const snap = await cacheStore
+          .getValue<{ readonly items?: readonly NoteFolder[] | null }>(FOLDERS_SNAPSHOT_KEY)
+          .catch(() => null);
+        return snap?.items ?? [];
+      }
+      return [];
+    },
+  });
+
+  // Hydrate the real pinned flag from query cache or local SQLite (`notes_offline_text`)
+  // instead of passing a fake placeholder `NoteListItem` stub to `NoteEditorPane`.
+  const pinnedQuery = useQuery<boolean>({
+    queryKey: ['notes', 'overlay-pinned', noteId],
+    networkMode: 'always',
+    staleTime: 15_000,
+    queryFn: async ({ signal }) => {
+      const fromCache = findPinnedInNotesQueryCache(queryClient, noteId);
+      if (fromCache !== undefined) {
+        return fromCache;
+      }
+      if (cacheStore) {
+        const offline = await getOfflineNoteText(cacheStore, noteId).catch(() => null);
+        if (offline) {
+          return offline.pinned;
+        }
+      }
+      if (live && apiClient) {
+        const res = await apiClient.GET('/api/v1/notes', {
+          signal,
+          params: { query: { pinned: true, limit: 100 } },
+        });
+        if (res.response.ok && res.data?.items) {
+          return res.data.items.some((item) => item.id === noteId);
+        }
+      }
+      return false;
+    },
+  });
+
+  const resolvedPinned =
+    localPinnedOverride !== undefined ? localPinnedOverride : (pinnedQuery.data ?? false);
+
+  const preferences = useMemo<NotesEditorPreferences>(() => {
+    const raw = prefsQuery.data;
+    if (!raw) {
+      return DEFAULT_NOTES_EDITOR_PREFERENCES;
+    }
+    const width =
+      raw.notes_editor_width === 'wide' || raw.notes_editor_width === 'full'
+        ? raw.notes_editor_width
+        : 'standard';
+    return {
+      autoUpdateLinks: raw.notes_auto_update_links !== false,
+      editorWidth: width,
+      templatesFolderId: raw.notes_templates_folder_id ?? null,
+    };
+  }, [prefsQuery.data]);
+
+  const folders = useMemo<readonly NoteFolder[]>(
+    () => foldersQuery.data ?? [],
+    [foldersQuery.data],
+  );
+
+  const mutationCtx = useMemo<NotesMutationContext>(
+    () => ({
+      apiClient,
+      isOffline,
+      queueEngine,
+      stagingStore,
+      cacheStore,
+      queryClient,
+    }),
+    [apiClient, cacheStore, isOffline, queryClient, queueEngine, stagingStore],
+  );
+
+  const handleTogglePin = useCallback(
+    (note: NoteListItem) => {
+      const nextPinned = !note.pinned;
+      setLocalPinnedOverride(nextPinned);
+      void setNotesPinned(mutationCtx, [note], nextPinned).catch((err: unknown) => {
+        setLocalPinnedOverride(note.pinned);
+        notify(err instanceof Error ? err.message : 'Could not update pin.', true);
+      });
+    },
+    [mutationCtx, notify],
+  );
+
+  const handleMove = useCallback(
+    async (note: NoteListItem, folder: NoteFolder) => {
+      try {
+        await moveNotes(mutationCtx, [note], folder);
+        notify(`Moved to ${folder.name}`);
+      } catch (err: unknown) {
+        notify(err instanceof Error ? err.message : 'Could not move note.', true);
+      }
+    },
+    [mutationCtx, notify],
+  );
+
+  const handleDelete = useCallback(
+    (note: NoteListItem) => {
+      void (async () => {
+        try {
+          const cachedCount = getCachedActiveShareCount(queryClient, note.id);
+          let confirmedShares = true;
+          if (!isOffline && apiClient) {
+            const check = await checkTrashImpact({
+              apiClient,
+              itemIds: [note.id],
+              cachedActiveShareCount: cachedCount,
+            });
+            const warning = formatTrashImpactWarning(check, note.title || note.name);
+            if (warning) {
+              confirmedShares = await confirmTrashImpactWarning(warning);
+              if (!confirmedShares) {
+                return;
+              }
+            }
+          }
+          await trashNotes(mutationCtx, [note], {
+            confirmedShares,
+            cachedActiveShareCounts: new Map([[note.id, cachedCount]]),
+          });
+          onClose();
+        } catch (err: unknown) {
+          notify(err instanceof Error ? err.message : 'Could not delete note.', true);
+        }
+      })();
+    },
+    [apiClient, isOffline, mutationCtx, notify, onClose, queryClient],
+  );
+
+  // Pass `note: null` so `NoteEditorPane` builds `listItem` from the live loaded `NoteDocument`
+  // (real `parent_id`, `path`, `rel_path`, `title`, `name`, `note_folder_id`), while
+  // `pinnedOverride` supplies the real pinned state.
+  const target = useMemo(
+    () => ({
+      kind: 'note' as const,
+      noteId,
+      note: null,
+    }),
+    [noteId],
+  );
+
+  return (
+    <View testID="note-overlay-pane" style={styles.root}>
+      {notice ? (
+        <View
+          testID="note-overlay-notice"
+          style={[
+            styles.noticeBanner,
+            {
+              backgroundColor: notice.isError ? colors.statusErr : colors.bgSubtle,
+              borderBottomColor: colors.borderHairline,
+              paddingHorizontal: spacing.md,
+              paddingVertical: spacing.xs,
+            },
+          ]}
+        >
+          <Text
+            style={[
+              typography.caption,
+              { color: notice.isError ? colors.bgCanvas : colors.textPrimary },
+            ]}
+          >
+            {notice.message}
+          </Text>
+        </View>
+      ) : null}
+
+      <NoteEditorPane
+        key={`overlay-note:${noteId}`}
+        target={target}
+        pinnedOverride={resolvedPinned}
+        apiClient={apiClient}
+        cacheStore={cacheStore}
+        queueEngine={queueEngine}
+        notesStagingStore={stagingStore}
+        isOffline={isOffline}
+        preferences={preferences}
+        folders={folders}
+        onOpenNote={onOpenNote}
+        onListsChanged={() => invalidateNotesQueries(queryClient)}
+        onTogglePin={handleTogglePin}
+        onDelete={handleDelete}
+        onMove={handleMove}
+        onFilterTag={onPressTag}
+        notify={notify}
+      />
+    </View>
+  );
+}
+
+const styles = StyleSheet.create({
+  root: {
+    flex: 1,
+    minHeight: 0,
+  },
+  noticeBanner: {
+    borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+});

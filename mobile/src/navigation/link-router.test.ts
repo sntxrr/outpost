@@ -8,6 +8,8 @@ import { QueryClient } from '@tanstack/react-query';
 import {
   openCacheDatabase,
   upsertCalendarSearchItems,
+  upsertDriveSearchItems,
+  upsertNotesOfflineText,
   upsertTaskSearchItems,
 } from '../storage';
 import { createNodeSqliteDriver } from '../storage/node-sqlite-adapter';
@@ -25,6 +27,8 @@ import {
   popOverlayDetail,
   resetLinkRouter,
   resolveCalendarEventOverlayTarget,
+  resolveDriveOverlayTarget,
+  resolveNoteOverlayTarget,
   resolveTaskOverlayTarget,
   updateOverlayDetailStatus,
   type WorkspaceLinkTarget,
@@ -92,14 +96,14 @@ describe('in-app link-router parser & dispatcher', () => {
     });
   });
 
-  it('promotes Calendar events (event / calendar_event) and Tasks (task / T-n) to built targets while keeping Notes and Drive unbuilt', () => {
-    expect(BUILT_LINK_APPS).toEqual(['email', 'contacts', 'calendar', 'tasks']);
+  it('promotes all six Apps (including Notes and Drive) into BUILT_LINK_APPS and parses Note, Drive file, and Drive folder links', () => {
+    expect(BUILT_LINK_APPS).toEqual(['email', 'contacts', 'calendar', 'tasks', 'notes', 'drive']);
     expect(isBuiltLinkApp('email')).toBe(true);
     expect(isBuiltLinkApp('contacts')).toBe(true);
     expect(isBuiltLinkApp('calendar')).toBe(true);
     expect(isBuiltLinkApp('tasks')).toBe(true);
-    expect(isBuiltLinkApp('notes')).toBe(false);
-    expect(isBuiltLinkApp('drive')).toBe(false);
+    expect(isBuiltLinkApp('notes')).toBe(true);
+    expect(isBuiltLinkApp('drive')).toBe(true);
 
     // Legacy Wave 1 helper remains exported for backward compatibility.
     expect(isWave1BuiltApp('email')).toBe(true);
@@ -110,8 +114,8 @@ describe('in-app link-router parser & dispatcher', () => {
     expect(isBuiltLinkTargetKind('contact')).toBe(true);
     expect(isBuiltLinkTargetKind('calendar-event')).toBe(true);
     expect(isBuiltLinkTargetKind('task')).toBe(true);
-    expect(isBuiltLinkTargetKind('note')).toBe(false);
-    expect(isBuiltLinkTargetKind('drive-file')).toBe(false);
+    expect(isBuiltLinkTargetKind('note')).toBe(true);
+    expect(isBuiltLinkTargetKind('drive-file')).toBe(true);
 
     const contactItem = parseOutpostLink('outpost-item://contact/cnt_42', { label: 'Alice Chen' });
     expect(contactItem).toMatchObject({
@@ -125,7 +129,7 @@ describe('in-app link-router parser & dispatcher', () => {
       },
     });
 
-    const builtWave2Cases = [
+    const builtCases = [
       { uri: 'outpost-item://task/T-01', kind: 'task', appId: 'tasks', id: 'T-01' },
       { uri: 'outpost-item://task/tsk_42', kind: 'task', appId: 'tasks', id: 'tsk_42' },
       {
@@ -160,9 +164,27 @@ describe('in-app link-router parser & dispatcher', () => {
         occurrence: '2026-12-21T14:00:00Z',
         date: '2026-12-21',
       },
+      { uri: 'outpost-item://note/note_8', kind: 'note', appId: 'notes', id: 'note_8' },
+      { uri: 'outpost-item://file/drv_5', kind: 'drive-file', appId: 'drive', id: 'drv_5' },
+      {
+        uri: 'outpost-item://folder/fld_9',
+        kind: 'drive-file',
+        appId: 'drive',
+        id: 'fld_9',
+        isFolder: true,
+      },
+      { uri: '/notes/note_19', kind: 'note', appId: 'notes', id: 'note_19' },
+      { uri: '/drive/files/file_33', kind: 'drive-file', appId: 'drive', id: 'file_33' },
+      {
+        uri: '/drive/folders/fld_44',
+        kind: 'drive-file',
+        appId: 'drive',
+        id: 'fld_44',
+        isFolder: true,
+      },
     ] as const;
 
-    for (const tc of builtWave2Cases) {
+    for (const tc of builtCases) {
       const parsed = parseOutpostLink(tc.uri);
       expect(parsed).toMatchObject({
         type: 'workspace-item',
@@ -174,23 +196,8 @@ describe('in-app link-router parser & dispatcher', () => {
           ...('uid' in tc ? { uid: tc.uid } : {}),
           ...('occurrence' in tc ? { occurrence: tc.occurrence } : {}),
           ...('date' in tc ? { date: tc.date } : {}),
+          ...('isFolder' in tc ? { isFolder: tc.isFolder } : {}),
         },
-      });
-    }
-
-    const unbuiltWave3Cases = [
-      { uri: 'outpost-item://note/note_8', kind: 'note', appId: 'notes', id: 'note_8' },
-      { uri: 'outpost-item://file/drv_5', kind: 'drive-file', appId: 'drive', id: 'drv_5' },
-      { uri: '/notes/note_19', kind: 'note', appId: 'notes', id: 'note_19' },
-      { uri: '/drive/files/file_33', kind: 'drive-file', appId: 'drive', id: 'file_33' },
-    ] as const;
-
-    for (const tc of unbuiltWave3Cases) {
-      const parsed = parseOutpostLink(tc.uri);
-      expect(parsed).toMatchObject({
-        type: 'workspace-item',
-        built: false,
-        target: { kind: tc.kind, appId: tc.appId, id: tc.id },
       });
     }
   });
@@ -234,7 +241,7 @@ describe('in-app link-router parser & dispatcher', () => {
     unsubscribe();
   });
 
-  it('stacks nested built item links (Email, Contact, Calendar event, Task), supports graceful status updates, unwinds one at a time, and refuses unbuilt Wave 3 targets', () => {
+  it('stacks nested built item links across all six Apps (Email, Contact, Calendar, Task, Note, Drive), supports graceful status updates, and unwinds one at a time', () => {
     const first = openInAppLink('com.tumbleweedlabs.outpost://open?path=%2Fmail%2Fthreads%2Fthr_1');
     expect(first.handled).toBe(true);
     expect(getOverlayDetailStack()).toHaveLength(1);
@@ -249,39 +256,41 @@ describe('in-app link-router parser & dispatcher', () => {
     expect(third.handled).toBe(true);
     expect(getOverlayDetailStack()).toHaveLength(3);
 
-    const fourth = openInAppLink('outpost-item://task/T-05', { label: 'Ship Wave 2' });
+    const fourth = openInAppLink('outpost-item://task/T-05', { label: 'Ship Wave 3' });
     expect(fourth.handled).toBe(true);
     expect(getOverlayDetailStack()).toHaveLength(4);
 
-    // Unbuilt Wave 3 links (Notes and Drive) do NOT push a broken overlay.
-    const unbuiltNote = openInAppLink('outpost-item://note/note_8', { label: 'Release notes' });
-    expect(unbuiltNote).toMatchObject({
-      handled: false,
-      reason: 'unbuilt_app',
-      target: { kind: 'note', appId: 'notes', id: 'note_8' },
+    const fifth = openInAppLink('outpost-item://note/note_8', { label: 'Release notes' });
+    expect(fifth).toMatchObject({
+      handled: true,
+      action: 'overlay',
+      entry: { target: { kind: 'note', appId: 'notes', id: 'note_8', label: 'Release notes' } },
     });
-    const unbuiltDrive = openInAppLink('outpost-item://file/drv_5', { label: 'Spec.pdf' });
-    expect(unbuiltDrive).toMatchObject({
-      handled: false,
-      reason: 'unbuilt_app',
-      target: { kind: 'drive-file', appId: 'drive', id: 'drv_5' },
+
+    const sixth = openInAppLink('outpost-item://file/drv_5', { label: 'Spec.pdf' });
+    expect(sixth).toMatchObject({
+      handled: true,
+      action: 'overlay',
+      entry: { target: { kind: 'drive-file', appId: 'drive', id: 'drv_5', label: 'Spec.pdf' } },
     });
-    expect(getOverlayDetailStack()).toHaveLength(4);
+    expect(getOverlayDetailStack()).toHaveLength(6);
 
     // Update top entry status gracefully (e.g. moved / trashed / deleted / offline).
-    const topId = getOverlayDetailStack()[3]!.entryId;
+    const topId = getOverlayDetailStack()[5]!.entryId;
     updateOverlayDetailStatus(topId, {
       status: 'trashed',
-      message: 'This task is in Trash.',
-      toastMessage: 'This task is in Trash.',
-      trashView: 'tasks',
+      message: 'This file is in Trash.',
+      toastMessage: 'This file is in Trash.',
+      trashView: 'drive',
     });
-    expect(getOverlayDetailStack()[3]?.status).toBe('trashed');
-    expect(getOverlayDetailStack()[3]?.statusMessage).toBe('This task is in Trash.');
-    expect(getOverlayDetailStack()[3]?.toastMessage).toBe('This task is in Trash.');
-    expect(getOverlayDetailStack()[3]?.trashView).toBe('tasks');
+    expect(getOverlayDetailStack()[5]?.status).toBe('trashed');
+    expect(getOverlayDetailStack()[5]?.statusMessage).toBe('This file is in Trash.');
+    expect(getOverlayDetailStack()[5]?.toastMessage).toBe('This file is in Trash.');
+    expect(getOverlayDetailStack()[5]?.trashView).toBe('drive');
 
-    // Unwind one at a time: Task -> Calendar event -> Contact -> Email.
+    // Unwind one at a time: Drive -> Note -> Task -> Calendar event -> Contact -> Email.
+    expect(popOverlayDetail()?.target.id).toBe('drv_5');
+    expect(popOverlayDetail()?.target.id).toBe('note_8');
     expect(popOverlayDetail()?.target.id).toBe('T-05');
     expect(popOverlayDetail()?.target.id).toBe('evt_7');
     expect(popOverlayDetail()?.target.id).toBe('cnt_2');
@@ -293,8 +302,8 @@ describe('in-app link-router parser & dispatcher', () => {
     expect(getOverlayDetailStack()).toHaveLength(0);
 
     // closeAll clears multi-item stack cleanly.
-    openInAppLink('/calendar/events/evt_a');
-    openInAppLink('/tasks/T-12');
+    openInAppLink('/notes/note_a');
+    openInAppLink('/drive/files/drv_b');
     expect(getOverlayDetailStack()).toHaveLength(2);
     closeAllOverlayDetails();
     expect(getOverlayDetailStack()).toHaveLength(0);
@@ -871,6 +880,593 @@ describe('web-parity Calendar event & Task overlay target resolution', () => {
         ref: 'T-12',
       });
     } finally {
+      queryClient.clear();
+    }
+  });
+
+  it('resolves live, moved-to-Drive, trashed, deleted, wikilink, and offline-cached Note targets with web parity via resolve-item-link', async () => {
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: 0 } },
+    });
+    const dir = await mkdtemp(path.join(tmpdir(), 'outpost-link-note-'));
+    const opened = await openCacheDatabase({
+      driver: createNodeSqliteDriver(),
+      dbPath: path.join(dir, 'cache.db'),
+    });
+
+    const apiClient = createFakeApiClient({
+      get: async (routePath, init) => {
+        const id = (init as { params?: { path?: { id?: string } } })?.params?.path?.id;
+        const query = (init as { params?: { query?: Record<string, unknown> } })?.params?.query;
+        if (routePath === '/api/v1/drive/items/{id}' && id === 'itm_moved_out') {
+          return {
+            response: { status: 200, ok: true },
+            data: {
+              id: 'itm_moved_out',
+              name: 'Moved.md',
+              path: '/Archive/Moved.md',
+              kind: 'file',
+              size_bytes: 120,
+              modified_at: '2026-12-20T12:00:00Z',
+              starred: false,
+              etag: '"e1"',
+              parent_id: 'fld_archive',
+            },
+          };
+        }
+        if (routePath === '/api/v1/notes') {
+          return {
+            response: { status: 200, ok: true },
+            data: { items: [{ id: 'nte_anchor', title: 'Anchor' }], has_more: false, next_cursor: null },
+          };
+        }
+        if (routePath === '/api/v1/notes/{id}/wikilink' && id === 'nte_anchor') {
+          if (query?.target === 'Project Spec') {
+            return {
+              response: { status: 200, ok: true },
+              data: {
+                status: 'resolved',
+                creatable: false,
+                target: { id: 'nte_spec_1', title: 'Project Spec', path: '/Notes/Project Spec.md' },
+              },
+            };
+          }
+          return {
+            response: { status: 200, ok: true },
+            data: { status: 'missing', creatable: true },
+          };
+        }
+        return { response: { status: 404, ok: false }, error: { status: 404 } };
+      },
+      post: async (routePath, init) => {
+        const body = (init as { body?: { kind?: string; target_id?: string } })?.body;
+        if (routePath === '/api/v1/notes/resolve-item-link' && body?.kind === 'note') {
+          if (body.target_id === 'nte_live') {
+            return {
+              response: { status: 200, ok: true },
+              data: {
+                status: 'live',
+                kind: 'note',
+                target_id: 'nte_live',
+                title: 'Launch Checklist',
+                canonical_uri: 'outpost-item://note/nte_live',
+                parent_id: 'fld_notes',
+                in_note_folder: true,
+                rel_path: 'Notes/Launch Checklist.md',
+              },
+            };
+          }
+          if (body.target_id === 'nte_spec_1') {
+            return {
+              response: { status: 200, ok: true },
+              data: {
+                status: 'live',
+                kind: 'note',
+                target_id: 'nte_spec_1',
+                title: 'Project Spec',
+                canonical_uri: 'outpost-item://note/nte_spec_1',
+                parent_id: 'fld_notes',
+                in_note_folder: true,
+                rel_path: 'Notes/Project Spec.md',
+              },
+            };
+          }
+          if (body.target_id === 'itm_moved_out') {
+            // Go omits `in_note_folder` (`omitempty`) when false.
+            return {
+              response: { status: 200, ok: true },
+              data: {
+                status: 'live',
+                kind: 'note',
+                target_id: 'itm_moved_out',
+                title: 'Moved.md',
+                canonical_uri: 'outpost-item://note/itm_moved_out',
+                parent_id: 'fld_archive',
+                rel_path: 'Archive/Moved.md',
+              },
+            };
+          }
+          if (body.target_id === 'nte_trashed') {
+            return {
+              response: { status: 200, ok: true },
+              data: {
+                status: 'trashed',
+                kind: 'note',
+                target_id: 'nte_trashed',
+                title: 'Old Retro',
+                canonical_uri: 'outpost-item://note/nte_trashed',
+                in_note_folder: true,
+              },
+            };
+          }
+          if (body.target_id === 'nte_deleted') {
+            return {
+              response: { status: 200, ok: true },
+              data: {
+                status: 'deleted',
+                kind: 'note',
+                target_id: 'nte_deleted',
+                title: '',
+                canonical_uri: 'outpost-item://note/nte_deleted',
+              },
+            };
+          }
+        }
+        return { response: { status: 404, ok: false }, error: { status: 404 } };
+      },
+    });
+
+    try {
+      await upsertNotesOfflineText(opened.store, [
+        {
+          noteId: 'nte_cached',
+          title: 'Offline Handbook',
+          name: 'Offline Handbook.md',
+          path: '/Notes/Offline Handbook.md',
+          relPath: 'Notes/Offline Handbook.md',
+          parentId: 'fld_notes',
+          noteFolderId: 'fld_notes',
+          inNoteFolder: true,
+          pinned: false,
+          tags: ['ops'],
+          content: '# Offline Handbook\nAlways available.',
+          etag: '"etag-off"',
+          modifiedAt: '2026-12-20T10:00:00Z',
+        },
+      ]);
+
+      const live = await resolveNoteOverlayTarget({
+        target: { kind: 'note', appId: 'notes', id: 'nte_live', canonicalPath: '/notes/nte_live' },
+        apiClient,
+        queryClient,
+        cacheStore: opened.store,
+        isOffline: false,
+      });
+      expect(live).toMatchObject({
+        kind: 'live',
+        noteId: 'nte_live',
+        title: 'Launch Checklist',
+        resolvedTarget: { kind: 'note', appId: 'notes', id: 'nte_live', label: 'Launch Checklist' },
+      });
+
+      const wikilink = await resolveNoteOverlayTarget({
+        target: {
+          kind: 'note',
+          appId: 'notes',
+          id: 'Project Spec',
+          wikilinkTarget: 'Project Spec',
+          label: 'Project Spec',
+          canonicalPath: '/notes/Project%20Spec',
+        },
+        apiClient,
+        queryClient,
+        cacheStore: opened.store,
+        isOffline: false,
+      });
+      expect(wikilink).toMatchObject({
+        kind: 'live',
+        noteId: 'nte_spec_1',
+        title: 'Project Spec',
+        resolvedTarget: { kind: 'note', appId: 'notes', id: 'nte_spec_1' },
+      });
+
+      const missingWikilink = await resolveNoteOverlayTarget({
+        target: {
+          kind: 'note',
+          appId: 'notes',
+          id: 'Nonexistent Note',
+          wikilinkTarget: 'Nonexistent Note',
+          label: 'Nonexistent Note',
+          canonicalPath: '/notes/Nonexistent%20Note',
+        },
+        apiClient,
+        queryClient,
+        cacheStore: opened.store,
+        isOffline: false,
+      });
+      expect(missingWikilink).toEqual({
+        kind: 'deleted',
+        message: 'This note could not be found.',
+      });
+
+      const movedToDrive = await resolveNoteOverlayTarget({
+        target: {
+          kind: 'note',
+          appId: 'notes',
+          id: 'itm_moved_out',
+          canonicalPath: '/notes/itm_moved_out',
+        },
+        apiClient,
+        queryClient,
+        cacheStore: opened.store,
+        isOffline: false,
+      });
+      expect(movedToDrive).toMatchObject({
+        kind: 'moved-to-drive',
+        item: { id: 'itm_moved_out', name: 'Moved.md', kind: 'file' },
+        resolvedTarget: { kind: 'drive-file', appId: 'drive', id: 'itm_moved_out' },
+      });
+
+      const trashed = await resolveNoteOverlayTarget({
+        target: {
+          kind: 'note',
+          appId: 'notes',
+          id: 'nte_trashed',
+          canonicalPath: '/notes/nte_trashed',
+        },
+        apiClient,
+        queryClient,
+        cacheStore: opened.store,
+        isOffline: false,
+      });
+      expect(trashed).toMatchObject({
+        kind: 'trashed',
+        trashView: 'notes',
+        trashTitle: 'Old Retro',
+        resolvedTarget: { view: 'trash' },
+      });
+
+      const deleted = await resolveNoteOverlayTarget({
+        target: {
+          kind: 'note',
+          appId: 'notes',
+          id: 'nte_deleted',
+          canonicalPath: '/notes/nte_deleted',
+        },
+        apiClient,
+        queryClient,
+        cacheStore: opened.store,
+        isOffline: false,
+      });
+      expect(deleted).toEqual({
+        kind: 'deleted',
+        message: 'This note was deleted.',
+      });
+
+      const offlineHit = await resolveNoteOverlayTarget({
+        target: {
+          kind: 'note',
+          appId: 'notes',
+          id: 'nte_cached',
+          canonicalPath: '/notes/nte_cached',
+        },
+        cacheStore: opened.store,
+        isOffline: true,
+      });
+      expect(offlineHit).toMatchObject({
+        kind: 'cached-offline',
+        noteId: 'nte_cached',
+        title: 'Offline Handbook',
+      });
+
+      const offlineWikilink = await resolveNoteOverlayTarget({
+        target: {
+          kind: 'note',
+          appId: 'notes',
+          id: 'Offline Handbook',
+          wikilinkTarget: 'Offline Handbook',
+          canonicalPath: '/notes/Offline%20Handbook',
+        },
+        cacheStore: opened.store,
+        isOffline: true,
+      });
+      expect(offlineWikilink).toMatchObject({
+        kind: 'cached-offline',
+        noteId: 'nte_cached',
+        title: 'Offline Handbook',
+      });
+
+      const offlineMiss = await resolveNoteOverlayTarget({
+        target: {
+          kind: 'note',
+          appId: 'notes',
+          id: 'nte_uncached',
+          canonicalPath: '/notes/nte_uncached',
+        },
+        cacheStore: opened.store,
+        isOffline: true,
+      });
+      expect(offlineMiss).toEqual({
+        kind: 'offline-unavailable',
+        message: "Can't open this offline",
+      });
+    } finally {
+      await opened.store.close();
+      await rm(dir, { recursive: true, force: true });
+      queryClient.clear();
+    }
+  });
+
+  it('resolves live Drive files & folders, moved-to-Notes, trashed, deleted, and offline-cached Drive targets via resolve-item-link', async () => {
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: 0 } },
+    });
+    const dir = await mkdtemp(path.join(tmpdir(), 'outpost-link-drive-'));
+    const opened = await openCacheDatabase({
+      driver: createNodeSqliteDriver(),
+      dbPath: path.join(dir, 'cache.db'),
+    });
+
+    const apiClient = createFakeApiClient({
+      get: async (routePath, init) => {
+        const id = (init as { params?: { path?: { id?: string } } })?.params?.path?.id;
+        if (routePath === '/api/v1/drive/items/{id}' && id === 'drv_pdf') {
+          return {
+            response: { status: 200, ok: true },
+            data: {
+              id: 'drv_pdf',
+              name: 'Spec.pdf',
+              path: '/Docs/Spec.pdf',
+              kind: 'file',
+              media_type: 'application/pdf',
+              size_bytes: 2048,
+              modified_at: '2026-12-20T12:00:00Z',
+              starred: false,
+              etag: '"e-pdf"',
+              parent_id: 'fld_docs',
+            },
+          };
+        }
+        if (routePath === '/api/v1/drive/items/{id}' && id === 'fld_design') {
+          return {
+            response: { status: 200, ok: true },
+            data: {
+              id: 'fld_design',
+              name: 'Design Assets',
+              path: '/Design Assets',
+              kind: 'folder',
+              size_bytes: 0,
+              modified_at: '2026-12-20T12:00:00Z',
+              starred: true,
+              etag: '"e-fld"',
+              parent_id: null,
+            },
+          };
+        }
+        return { response: { status: 404, ok: false }, error: { status: 404 } };
+      },
+      post: async (routePath, init) => {
+        const body = (init as { body?: { kind?: string; target_id?: string } })?.body;
+        if (routePath === '/api/v1/notes/resolve-item-link' && body?.kind === 'file') {
+          if (body.target_id === 'drv_pdf') {
+            // Go omits `is_folder` and `in_note_folder` (`omitempty`) when false.
+            return {
+              response: { status: 200, ok: true },
+              data: {
+                status: 'live',
+                kind: 'file',
+                target_id: 'drv_pdf',
+                title: 'Spec.pdf',
+                canonical_uri: 'outpost-item://file/drv_pdf',
+                parent_id: 'fld_docs',
+                rel_path: 'Docs/Spec.pdf',
+              },
+            };
+          }
+          if (body.target_id === 'fld_design') {
+            return {
+              response: { status: 200, ok: true },
+              data: {
+                status: 'live',
+                kind: 'file',
+                target_id: 'fld_design',
+                title: 'Design Assets',
+                canonical_uri: 'outpost-item://file/fld_design',
+                is_folder: true,
+                rel_path: 'Design Assets',
+              },
+            };
+          }
+          if (body.target_id === 'drv_now_note') {
+            return {
+              response: { status: 200, ok: true },
+              data: {
+                status: 'live',
+                kind: 'file',
+                target_id: 'drv_now_note',
+                title: 'Architecture Notes',
+                canonical_uri: 'outpost-item://file/drv_now_note',
+                parent_id: 'fld_notes',
+                in_note_folder: true,
+                rel_path: 'Notes/Architecture Notes.md',
+              },
+            };
+          }
+          if (body.target_id === 'fld_trashed') {
+            return {
+              response: { status: 200, ok: true },
+              data: {
+                status: 'trashed',
+                kind: 'file',
+                target_id: 'fld_trashed',
+                title: 'Old Folder',
+                canonical_uri: 'outpost-item://file/fld_trashed',
+                is_folder: true,
+              },
+            };
+          }
+          if (body.target_id === 'drv_gone') {
+            return {
+              response: { status: 200, ok: true },
+              data: {
+                status: 'deleted',
+                kind: 'file',
+                target_id: 'drv_gone',
+                title: '',
+                canonical_uri: 'outpost-item://file/drv_gone',
+              },
+            };
+          }
+        }
+        return { response: { status: 404, ok: false }, error: { status: 404 } };
+      },
+    });
+
+    try {
+      await upsertDriveSearchItems(opened.store, [
+        {
+          itemId: 'drv_offline_file',
+          parentId: 'fld_docs',
+          kind: 'file',
+          name: 'Offline.txt',
+          path: '/Docs/Offline.txt',
+          mediaType: 'text/plain',
+          sizeBytes: 64,
+          starred: false,
+          hidden: false,
+          tags: [],
+          modifiedAt: '2026-12-20T09:00:00Z',
+          etag: '"e-off"',
+        },
+      ]);
+
+      const liveFile = await resolveDriveOverlayTarget({
+        target: {
+          kind: 'drive-file',
+          appId: 'drive',
+          id: 'drv_pdf',
+          canonicalPath: '/drive/files/drv_pdf',
+        },
+        apiClient,
+        queryClient,
+        cacheStore: opened.store,
+        isOffline: false,
+      });
+      expect(liveFile).toMatchObject({
+        kind: 'live',
+        isFolder: false,
+        item: { id: 'drv_pdf', name: 'Spec.pdf' },
+        resolvedTarget: { kind: 'drive-file', appId: 'drive', id: 'drv_pdf', parentId: 'fld_docs' },
+      });
+
+      const liveFolder = await resolveDriveOverlayTarget({
+        target: {
+          kind: 'drive-file',
+          appId: 'drive',
+          id: 'fld_design',
+          canonicalPath: '/drive/files/fld_design',
+        },
+        apiClient,
+        queryClient,
+        cacheStore: opened.store,
+        isOffline: false,
+      });
+      expect(liveFolder).toMatchObject({
+        kind: 'live',
+        isFolder: true,
+        item: { id: 'fld_design', kind: 'folder', name: 'Design Assets' },
+        resolvedTarget: { kind: 'drive-file', appId: 'drive', id: 'fld_design', isFolder: true },
+      });
+
+      const resolvedAsNote = await resolveDriveOverlayTarget({
+        target: {
+          kind: 'drive-file',
+          appId: 'drive',
+          id: 'drv_now_note',
+          canonicalPath: '/drive/files/drv_now_note',
+        },
+        apiClient,
+        queryClient,
+        cacheStore: opened.store,
+        isOffline: false,
+      });
+      expect(resolvedAsNote).toMatchObject({
+        kind: 'resolved-as-note',
+        noteId: 'drv_now_note',
+        title: 'Architecture Notes',
+        resolvedTarget: { kind: 'note', appId: 'notes', id: 'drv_now_note' },
+      });
+
+      const trashedFolder = await resolveDriveOverlayTarget({
+        target: {
+          kind: 'drive-file',
+          appId: 'drive',
+          id: 'fld_trashed',
+          canonicalPath: '/drive/files/fld_trashed',
+        },
+        apiClient,
+        queryClient,
+        cacheStore: opened.store,
+        isOffline: false,
+      });
+      expect(trashedFolder).toMatchObject({
+        kind: 'trashed',
+        trashView: 'drive',
+        isFolder: true,
+        message: 'This folder is in Trash.',
+        resolvedTarget: { view: 'trash', isFolder: true },
+      });
+
+      const deletedFile = await resolveDriveOverlayTarget({
+        target: {
+          kind: 'drive-file',
+          appId: 'drive',
+          id: 'drv_gone',
+          canonicalPath: '/drive/files/drv_gone',
+        },
+        apiClient,
+        queryClient,
+        cacheStore: opened.store,
+        isOffline: false,
+      });
+      expect(deletedFile).toEqual({
+        kind: 'deleted',
+        message: 'This file was deleted.',
+      });
+
+      const offlineHit = await resolveDriveOverlayTarget({
+        target: {
+          kind: 'drive-file',
+          appId: 'drive',
+          id: 'drv_offline_file',
+          canonicalPath: '/drive/files/drv_offline_file',
+        },
+        cacheStore: opened.store,
+        isOffline: true,
+      });
+      expect(offlineHit).toMatchObject({
+        kind: 'cached-offline',
+        isFolder: false,
+        item: { id: 'drv_offline_file', name: 'Offline.txt', parent_id: 'fld_docs' },
+      });
+
+      const offlineMiss = await resolveDriveOverlayTarget({
+        target: {
+          kind: 'drive-file',
+          appId: 'drive',
+          id: 'drv_uncached',
+          canonicalPath: '/drive/files/drv_uncached',
+        },
+        cacheStore: opened.store,
+        isOffline: true,
+      });
+      expect(offlineMiss).toEqual({
+        kind: 'offline-unavailable',
+        message: "Can't open this offline",
+      });
+    } finally {
+      await opened.store.close();
+      await rm(dir, { recursive: true, force: true });
       queryClient.clear();
     }
   });

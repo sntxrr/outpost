@@ -120,6 +120,8 @@ export interface NoteEditorPaneProps {
   /** Overrides for tests. */
   readonly shareActions?: NoteShareActions;
   readonly navigateToHref?: (href: DriveFolderHref) => void;
+  /** Optional known pinned flag when `target.note` is `null` (e.g. inside `OverlayDetailHost`). */
+  readonly pinnedOverride?: boolean;
 }
 
 function defaultNavigate(href: DriveFolderHref) {
@@ -214,6 +216,7 @@ export function NoteEditorPane({
   notify,
   shareActions: shareActionsProp,
   navigateToHref = defaultNavigate,
+  pinnedOverride,
 }: NoteEditorPaneProps) {
   const coreRuntime = useOptionalCoreRuntime();
   const mobileRuntime = useOptionalMobileRuntime();
@@ -273,7 +276,12 @@ export function NoteEditorPane({
   const [docKey] = useState(() =>
     target.kind === 'note' ? `note:${target.noteId}` : `note:new:${Date.now().toString(36)}`,
   );
-  const pinned = target.kind === 'note' ? (target.note?.pinned ?? false) : false;
+  const pinned =
+    pinnedOverride !== undefined
+      ? pinnedOverride
+      : target.kind === 'note'
+        ? (target.note?.pinned ?? false)
+        : false;
   const listItem =
     target.kind === 'note' && target.note && target.note.id === noteId
       ? target.note

@@ -43,6 +43,7 @@ import {
   AppDrawer,
   AppDrawerTitleTrigger,
   ShellHeaderNewButton,
+  createNoteWikilinkTarget,
   openInAppLink,
   useAppCreateRequest,
   resolveAppDrawerMode,
@@ -1984,16 +1985,6 @@ function TasksScreenInner({
         });
         return;
       }
-      if (link.kind === 'note' || link.kind === 'file') {
-        setBanner({
-          kind: 'notice',
-          message:
-            link.kind === 'note'
-              ? 'Notes opens on the web app for now.'
-              : 'Drive files open on the web app for now.',
-        });
-        return;
-      }
       const id =
         link.kind === 'task' ? link.task_ref || link.target_id : link.target_id;
       if (!id.trim()) {
@@ -2006,10 +1997,7 @@ function TasksScreenInner({
       if (!result.handled) {
         setBanner({
           kind: 'notice',
-          message:
-            result.reason === 'unbuilt_app'
-              ? 'This item opens on the web app for now.'
-              : 'Could not open this linked item.',
+          message: 'Could not open this linked item.',
         });
       }
     },
@@ -2018,11 +2006,18 @@ function TasksScreenInner({
 
   const resolvedOnOpenLink = onOpenLink ?? handleDefaultOpenTaskLink;
 
-  const handleOpenNoteLink = useCallback(() => {
-    setBanner({
-      kind: 'notice',
-      message: 'Notes opens on the web app for now.',
-    });
+  const handleOpenNoteLink = useCallback((target: string, alias?: string) => {
+    const clean = target.trim();
+    if (!clean) {
+      return;
+    }
+    const result = openInAppLink(createNoteWikilinkTarget(clean, alias));
+    if (!result.handled) {
+      setBanner({
+        kind: 'notice',
+        message: 'Could not open this note link.',
+      });
+    }
   }, []);
 
   const reminderDefaults = useMemo<TaskReminderDefaults>(
