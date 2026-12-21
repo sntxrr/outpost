@@ -784,3 +784,222 @@ test('Task dialog keeps Task intact on Enter in title followed by Backspace, whi
   await expect(card).toHaveCount(0);
 });
 
+test('Task dialog and New task dialog expose shared Styled Markdown formatting bar with full toolset minus Attach and @ item link', async ({ page, context, origin }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await post(context, origin, '/auth/setup', admin);
+
+  const task = (await post(context, origin, '/tasks', {
+    title: 'Format bar task',
+  })) as { id: string; ref: string };
+
+  await page.goto(`/tasks/${task.ref}`);
+  const dialog = page.getByTestId('task-dialog');
+  await expect(dialog).toBeVisible();
+
+  const bar = dialog.getByTestId('notes-format-bar');
+  await expect(bar).toBeVisible();
+  await expect(bar).toHaveAttribute('data-format-surface', 'task');
+  await expect(bar).toHaveAttribute('data-overflow', 'expanded');
+
+  // Exposes Notes' formatting tools minus Attach and @ Link Outpost item (per ADR-0012 / ADR-0030 / ADR-0038).
+  await expect(bar.getByRole('button', { name: 'Text style' })).toBeVisible();
+  await expect(bar.getByRole('button', { name: 'Bold' })).toBeVisible();
+  await expect(bar.getByRole('button', { name: 'Italic' })).toBeVisible();
+  await expect(bar.getByRole('button', { name: 'Checklist' })).toBeVisible();
+  await expect(bar.getByRole('button', { name: 'Link' })).toBeVisible();
+  await expect(bar.getByRole('button', { name: 'Insert emoji' })).toBeVisible();
+  await expect(bar.getByRole('button', { name: 'Table' })).toBeVisible();
+  await expect(bar.getByRole('button', { name: 'Horizontal rule' })).toBeVisible();
+  await expect(bar.getByRole('button', { name: 'Link Outpost item' })).toHaveCount(0);
+  await expect(bar.getByRole('button', { name: /Attach/i })).toHaveCount(0);
+
+  const editor = dialog.getByRole('textbox', { name: 'Description' });
+  await editor.click();
+
+  // Opening Text style (Aa) menu: pressing x does not trigger task check-off, and Escape closes only the menu.
+  await bar.getByRole('button', { name: 'Text style' }).click();
+  const styleMenu = page.getByRole('menu', { name: 'Text style' });
+  await expect(styleMenu).toBeVisible();
+  await page.keyboard.press('x');
+  await expect(dialog.getByTestId(`task-check-${task.ref}`)).not.toHaveAttribute('data-done', 'true');
+  await page.keyboard.press('Escape');
+  await expect(styleMenu).toHaveCount(0);
+  await expect(dialog).toBeVisible();
+
+  // Apply Heading via Text style menu, then Checklist + Bold inline formatting.
+  await bar.getByRole('button', { name: 'Text style' }).click();
+  await page.getByRole('menuitemradio', { name: 'Heading', exact: true }).click();
+  await editor.pressSequentially('Plan');
+  await editor.press('Enter');
+
+  const checklistBtn = bar.getByRole('button', { name: 'Checklist' });
+  await checklistBtn.click();
+  await expect(checklistBtn).toHaveAttribute('aria-pressed', 'true');
+  await editor.pressSequentially('Ship ');
+
+  const boldBtn = bar.getByRole('button', { name: 'Bold' });
+  await boldBtn.click();
+  await expect(boldBtn).toHaveAttribute('aria-pressed', 'true');
+  await editor.pressSequentially('toolbar');
+  await boldBtn.click();
+  await expect(boldBtn).toHaveAttribute('aria-pressed', 'false');
+
+  // Emoji picker opens inside the modal top layer; Escape closes only the picker; selecting inserts UTF-8 emoji.
+  await bar.getByRole('button', { name: 'Insert emoji' }).click();
+  const emojiPicker = page.getByTestId('emoji-picker');
+  await expect(emojiPicker).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(emojiPicker).toHaveCount(0);
+  await expect(dialog).toBeVisible();
+
+  await bar.getByRole('button', { name: 'Insert emoji' }).click();
+  await expect(emojiPicker).toBeVisible();
+  const emojiSearch = emojiPicker.getByRole('searchbox', { name: 'Search emojis' });
+  await emojiSearch.fill('rocket');
+  const rocketCell = emojiPicker.locator('button[data-emoji="🚀"]').first();
+  await expect(rocketCell).toBeVisible();
+  await rocketCell.click();
+  await expect(emojiPicker).toHaveCount(0);
+
+  // Insert Table and Horizontal rule from the shared formatting bar.
+  await editor.press('Enter');
+  await editor.press('Enter');
+  await bar.getByRole('button', { name: 'Table' }).click();
+  await editor.press('ControlOrMeta+End');
+  await bar.getByRole('button', { name: 'Horizontal rule' }).click();
+
+  // Blur editor to flush autosave and render idle TableWidget preview.
+  await dialog.getByTestId('task-dialog-title').focus();
+  await dialog.getByTestId('task-dialog-title').blur();
+
+  await expect.poll(async () => {
+    const res = await context.request.get(`${origin}/api/v1/tasks/${task.ref}`);
+    return ((await res.json()) as { description: string }).description;
+  }).toContain('## Plan');
+
+  const saved = (await (await context.request.get(`${origin}/api/v1/tasks/${task.ref}`)).json()) as { description: string };
+  expect(saved.description).toContain('- [ ] Ship **toolbar**🚀');
+  expect(saved.description).toContain('| Column A | Column B |');
+  expect(saved.description).toContain('---');
+  await expect(dialog.locator('[data-testid="task-dialog-description"] table')).toBeVisible();
+});
+
+test('Task dialog formatting bar adapts to compact Insert menu on phone look and renders cleanly across Surface styles', async ({ page, context, origin }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await post(context, origin, '/auth/setup', admin);
+  const task = (await post(context, origin, '/tasks', {
+    title: 'Surface formatting check',
+    description: 'Check toolbar styling',
+  })) as { id: string; ref: string };
+
+  await page.goto(`/tasks/${task.ref}`);
+  const dialog = page.getByTestId('task-dialog');
+  await expect(dialog).toBeVisible();
+  await expect(dialog.getByTestId('notes-format-bar')).toBeVisible();
+
+  // Verify visual framing across all three desktop Surface styles (inset, hybrid, flat) in light and dark modes.
+  const readings: Record<string, { radius: string; barVisible: boolean; overflowX: boolean }> = {};
+  for (const mode of ['light', 'dark'] as const) {
+    for (const surface of ['inset', 'hybrid', 'flat'] as const) {
+      await page.evaluate(({ nextSurface, nextMode }) => {
+        document.documentElement.dataset.surface = nextSurface;
+        document.documentElement.dataset.mode = nextMode;
+      }, { nextSurface: surface, nextMode: mode });
+
+      const metrics = await dialog.evaluate((el) => {
+        const desc = el.querySelector<HTMLElement>('.task-dialog-description');
+        const bar = el.querySelector<HTMLElement>('[data-testid="notes-format-bar"]');
+        const slot = el.querySelector<HTMLElement>('.notes-standalone-format-slot');
+        const descRect = desc?.getBoundingClientRect();
+        const barRect = bar?.getBoundingClientRect();
+        return {
+          radius: desc ? getComputedStyle(desc).borderRadius : '',
+          barVisible: Boolean(barRect && barRect.width > 0 && barRect.height >= 32),
+          overflowX: Boolean(slot && descRect && barRect && barRect.right > descRect.right + 1),
+        };
+      });
+      readings[`${surface}-${mode}`] = metrics;
+      expect(metrics.barVisible, `${surface} ${mode} bar visible`).toBe(true);
+      expect(metrics.overflowX, `${surface} ${mode} bar fits container`).toBe(false);
+    }
+  }
+  // Flat Architectural tightens the description box radius relative to Inset & Cards / Inset & Flat.
+  expect(readings['flat-light']!.radius).not.toBe(readings['inset-light']!.radius);
+  expect(readings['flat-dark']!.radius).not.toBe(readings['inset-dark']!.radius);
+
+  // Switch to phone look: formatting bar collapses Table & Horizontal rule into the compact Insert (+) menu with edge-to-edge hairline framing.
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.reload();
+  await expect(dialog).toBeVisible();
+
+  const phoneBar = dialog.getByTestId('notes-format-bar');
+  await expect(phoneBar).toBeVisible();
+  await expect(phoneBar).toHaveAttribute('data-format-surface', 'task');
+  await expect(phoneBar).toHaveAttribute('data-overflow', 'compact');
+
+  const insertTrigger = phoneBar.getByTestId('notes-format-insert-trigger');
+  await expect(insertTrigger).toBeVisible();
+  await expect(phoneBar.getByRole('button', { name: 'Table' })).toHaveCount(0);
+  await expect(phoneBar.getByRole('button', { name: 'Horizontal rule' })).toHaveCount(0);
+
+  const phoneLayout = await dialog.evaluate((el) => {
+    const desc = el.querySelector<HTMLElement>('.task-dialog-description');
+    const main = el.querySelector<HTMLElement>('[data-testid="task-dialog-main"]');
+    const fields = el.querySelector<HTMLElement>('[data-testid="task-dialog-fields"]');
+    const descRect = desc?.getBoundingClientRect();
+    const fieldsRect = fields?.getBoundingClientRect();
+    return {
+      descRadius: desc ? getComputedStyle(desc).borderRadius : '',
+      mainOverflowX: main ? main.scrollWidth > main.clientWidth + 1 : true,
+      descOverlapsFields: Boolean(descRect && fieldsRect && descRect.bottom > fieldsRect.top + 1),
+    };
+  });
+  expect(phoneLayout.descRadius).toBe('0px');
+  expect(phoneLayout.mainOverflowX).toBe(false);
+  expect(phoneLayout.descOverlapsFields).toBe(false);
+
+  // Open compact Insert menu on phone and insert a Horizontal rule.
+  await dialog.getByRole('textbox', { name: 'Description' }).click();
+  await insertTrigger.click();
+  const insertMenu = page.getByTestId('notes-format-insert-menu');
+  await expect(insertMenu).toBeVisible();
+  await expect(insertMenu.getByRole('menuitem', { name: 'Table' })).toBeVisible();
+  await insertMenu.getByRole('menuitem', { name: 'Horizontal rule' }).click();
+  await expect(insertMenu).toHaveCount(0);
+  await expect(dialog).toBeVisible();
+
+  await dialog.getByTestId('task-dialog-title').focus();
+  await dialog.getByTestId('task-dialog-title').blur();
+  await expect.poll(async () => {
+    const res = await context.request.get(`${origin}/api/v1/tasks/${task.ref}`);
+    return ((await res.json()) as { description: string }).description;
+  }).toContain('---');
+
+  // Verify New task dialog (NewTaskDialogBody) also renders the shared formatting bar and saves formatted drafts.
+  await dialog.getByTestId('task-dialog-close').click();
+  await expect(dialog).toBeHidden();
+
+  await page.getByTestId('header-new-primary').click();
+  await expect(dialog).toBeVisible();
+  const draftBar = dialog.getByTestId('notes-format-bar');
+  await expect(draftBar).toBeVisible();
+  await expect(draftBar).toHaveAttribute('data-format-surface', 'task');
+  await expect(draftBar).toHaveAttribute('data-overflow', 'compact');
+
+  await dialog.getByTestId('task-dialog-title').fill('Draft formatted task');
+  const draftEditor = dialog.getByRole('textbox', { name: 'Description' });
+  await draftEditor.click();
+  await draftBar.getByRole('button', { name: 'Italic' }).click();
+  await draftEditor.pressSequentially('Draft note');
+  await draftBar.getByRole('button', { name: 'Italic' }).click();
+  await dialog.getByTestId('task-dialog-save').click();
+  await expect(dialog).toBeHidden();
+
+  await expect.poll(async () => {
+    const res = await context.request.get(`${origin}/api/v1/tasks/T-02`);
+    if (!res.ok()) return '';
+    const body = (await res.json()) as { title: string; description: string };
+    return `${body.title}|${body.description}`;
+  }).toBe('Draft formatted task|*Draft note*');
+});
+

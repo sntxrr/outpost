@@ -6,6 +6,7 @@ import type { Task, TaskColumn } from './api/types';
 import {
   dialogSiblings,
   formatFooterDate,
+  isOverlayPopupTarget,
   orderedBoardTasks,
   resolveTitleForSave,
   shouldDropNewTaskDraft,
@@ -101,6 +102,18 @@ describe('autosave title restoration and empty new-task dropping', () => {
     expect(shouldDropNewTaskDraft('   ', '\n  ')).toBe(true);
     expect(shouldDropNewTaskDraft('Buy milk', '')).toBe(false);
     expect(shouldDropNewTaskDraft('', 'Some notes')).toBe(false);
+  });
+
+  it('detects open menu and popover targets so dialog shortcuts do not fire while formatting popups are active', () => {
+    const fakeEl = (matched: string | null) => ({
+      closest: (selector: string) => (matched && selector.includes(matched) ? {} : null),
+    }) as unknown as HTMLElement;
+
+    expect(isOverlayPopupTarget(null)).toBe(false);
+    expect(isOverlayPopupTarget(fakeEl(null))).toBe(false);
+    expect(isOverlayPopupTarget(fakeEl('[role="menu"]'))).toBe(true);
+    expect(isOverlayPopupTarget(fakeEl('.menu-popup'))).toBe(true);
+    expect(isOverlayPopupTarget(fakeEl('.popover'))).toBe(true);
   });
 });
 

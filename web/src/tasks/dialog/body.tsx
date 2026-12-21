@@ -222,6 +222,8 @@ export function TaskDialogBody({
               <DialogMarkdownEditor
                 standalone
                 surface="task"
+                showFormatBar
+                readOnly={autosave.conflict}
                 docKey={`${task.id}:${autosave.reloadSeq}`}
                 userID={userID}
                 initialContent={task.description}
