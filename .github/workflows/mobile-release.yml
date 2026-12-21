@@ -1,0 +1,401 @@
+name: Mobile Release
+
+# Builds, verifies, signs, and uploads Outpost mobile internal releases (iOS,
+# iPadOS, and Android) from a `mobile-v*` tag or manual `workflow_dispatch`
+# (dry-run by default), with zero Expo EAS dependency.
+#
+# Pre-signing gates run with no signing secrets exposed:
+#   - `make ci-mobile-checks` and `make check-vulns`
+#   - Swift native unit tests (`swift test`) and iOS post-prebuild manifest guard
+#   - Android post-prebuild manifest guard and Gradle JVM unit tests
+#   - Live TLS Node integration suite (`outpost`, `outpost-fakemail`,
+#     `outpost-push-relay`, `outpost-fakepush`)
+#
+# Signing and upload jobs run strictly behind the protected `mobile-release`
+# GitHub Environment (manual maintainer approval), using only revocable CI keys
+# (ephemeral per-run macOS Keychain for Apple Distribution .p12 + ASC .p8;
+# Google Play upload keystore only — PEPK master keystore stays strictly
+# offline). Uploads target TestFlight Internal and Google Play Internal Testing
+# only and NEVER create GitHub Releases.
+on:
+  push:
+    tags: ["mobile-v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Version tag for a dry-run build (for example mobile-v1.0.0); omit to use mobile-v0.0.0-dev.<sha>
+        required: false
+        type: string
+      publish:
+        description: Sign and upload to TestFlight Internal and Google Play Internal Testing (requires running on a mobile-v* tag ref and approving mobile-release)
+        required: false
+        default: false
+        type: boolean
+      sign_only:
+        description: Verify iOS/Android signing in --dry-run mode without uploading to TestFlight or Google Play (requires approving mobile-release)
+        required: false
+        default: false
+        type: boolean
+      build_number:
+        description: Optional OUTPOST_MOBILE_BUILD_NUMBER override (positive integer <= 2147483647)
+        required: false
+        type: string
+      enable_ios_notification_filtering:
+        description: Set OUTPOST_ENABLE_IOS_NOTIFICATION_FILTERING=1 (enable only after Apple approves the filtering entitlement)
+        required: false
+        default: false
+        type: boolean
+      android_release_status:
+        description: Google Play Internal release status (use "draft" only for the very first upload of a brand-new Play app)
+        required: false
+        default: completed
+        type: choice
+        options:
+          - completed
+          - draft
+
+concurrency:
+  group: mobile-release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  prepare:
+    name: Prepare mobile release metadata
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      build_number: ${{ steps.meta.outputs.build_number }}
+      publish: ${{ steps.meta.outputs.publish }}
+      sign_only: ${{ steps.meta.outputs.sign_only }}
+      checkout_ref: ${{ steps.meta.outputs.checkout_ref }}
+      enable_ios_notification_filtering: ${{ steps.meta.outputs.enable_ios_notification_filtering }}
+      android_release_status: ${{ steps.meta.outputs.android_release_status }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version-file: .node-version
+      - name: Resolve tag, version, and monotonic build number
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_PUBLISH: ${{ inputs.publish }}
+          INPUT_SIGN_ONLY: ${{ inputs.sign_only }}
+          INPUT_BUILD_NUMBER: ${{ inputs.build_number }}
+          INPUT_ENABLE_FILTERING: ${{ inputs.enable_ios_notification_filtering }}
+          INPUT_ANDROID_RELEASE_STATUS: ${{ inputs.android_release_status }}
+        run: |
+          if [[ $EVENT_NAME == push ]]; then
+            tag=$REF_NAME
+            publish=true
+            sign_only=false
+            checkout_ref="refs/tags/$tag"
+          else
+            publish=${INPUT_PUBLISH:-false}
+            sign_only=${INPUT_SIGN_ONLY:-false}
+            if [[ $publish == true && $sign_only == true ]]; then
+              echo "Cannot set both publish=true and sign_only=true" >&2
+              exit 1
+            fi
+            if [[ $publish == true ]]; then
+              if [[ $REF_TYPE != tag ]]; then
+                echo "Publishing requires running from the tag ref (gh workflow run mobile-release.yml --ref <tag> -f publish=true)" >&2
+                exit 1
+              fi
+              if [[ -n $INPUT_TAG && $INPUT_TAG != "$REF_NAME" ]]; then
+                echo "Input tag '$INPUT_TAG' does not match checked-out tag ref '$REF_NAME'" >&2
+                exit 1
+              fi
+              tag=$REF_NAME
+              checkout_ref="refs/tags/$tag"
+            else
+              if [[ -n $INPUT_TAG ]]; then
+                tag=$INPUT_TAG
+              elif [[ $REF_TYPE == tag ]]; then
+                tag=$REF_NAME
+              else
+                tag="mobile-v0.0.0-dev.${GITHUB_SHA:0:7}"
+              fi
+              checkout_ref=$GITHUB_SHA
+            fi
+          fi
+
+          if [[ ! $tag =~ ^mobile-v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
+            echo "'$tag' is not a mobile release tag like mobile-v1.0.0 or mobile-v1.0.0-rc.1" >&2
+            exit 1
+          fi
+          if [[ $publish == true && $tag == mobile-v0.0.0-dev.* ]]; then
+            echo "Refusing to publish development tag '$tag'" >&2
+            exit 1
+          fi
+
+          version=${tag#mobile-v}
+          pkg_version=$(node -e 'const fs=require("node:fs"); console.log(JSON.parse(fs.readFileSync("mobile/package.json","utf8")).version);')
+          if [[ $publish == true && $version != "$pkg_version" && ${version%%-*} != "$pkg_version" ]]; then
+            echo "Tag version '$version' does not match mobile/package.json version '$pkg_version'" >&2
+            exit 1
+          fi
+
+          if [[ -n $INPUT_BUILD_NUMBER ]]; then
+            build_number=$(OUTPOST_MOBILE_BUILD_NUMBER="$INPUT_BUILD_NUMBER" node mobile/scripts/compute-build-number.mjs)
+          else
+            build_number=$(node mobile/scripts/compute-build-number.mjs)
+          fi
+
+          enable_filtering=0
+          if [[ $INPUT_ENABLE_FILTERING == true ]]; then
+            enable_filtering=1
+          fi
+
+          android_release_status=${INPUT_ANDROID_RELEASE_STATUS:-completed}
+          if [[ $android_release_status != completed && $android_release_status != draft ]]; then
+            echo "Invalid android_release_status '$android_release_status'" >&2
+            exit 1
+          fi
+
+          {
+            echo "tag=$tag"
+            echo "version=$version"
+            echo "build_number=$build_number"
+            echo "publish=$publish"
+            echo "sign_only=$sign_only"
+            echo "checkout_ref=$checkout_ref"
+            echo "enable_ios_notification_filtering=$enable_filtering"
+            echo "android_release_status=$android_release_status"
+          } >>"$GITHUB_OUTPUT"
+
+          echo "Mobile release tag=$tag version=$version build_number=$build_number publish=$publish sign_only=$sign_only ref=$checkout_ref"
+
+  mobile-checks:
+    name: Mobile JS checks and vulnerability scan
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.checkout_ref }}
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-node@v6
+        with:
+          node-version-file: .node-version
+          cache: npm
+          cache-dependency-path: mobile/package-lock.json
+      - name: Install mobile dependencies
+        run: npm --prefix mobile ci
+      - name: Run mobile TypeScript, ESLint, Jest, manifest, and license checks
+        run: make ci-mobile-checks
+      - name: Scan Go, web, and mobile production dependencies for vulnerabilities
+        run: make check-vulns
+
+  ios-native-checks:
+    name: iOS native Swift tests and prebuilt manifest guard
+    needs: prepare
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.checkout_ref }}
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version-file: .node-version
+          cache: npm
+          cache-dependency-path: mobile/package-lock.json
+      - name: Install mobile dependencies
+        run: npm --prefix mobile ci
+      - name: Run Swift native unit tests (outpost-push and outpost-auth-store)
+        run: |
+          swift test --package-path mobile/modules/outpost-push/ios
+          swift test --package-path mobile/modules/outpost-auth-store/ios
+      - name: Prebuild iOS native project and verify generated Info.plist and entitlements
+        env:
+          APP_VARIANT: production
+          APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+          OUTPOST_REQUIRE_TEAM_ID: "1"
+          OUTPOST_ENABLE_IOS_NOTIFICATION_FILTERING: ${{ needs.prepare.outputs.enable_ios_notification_filtering }}
+        run: |
+          (cd mobile && npx expo prebuild --platform ios --clean --no-install)
+          node mobile/scripts/check-prebuilt-manifest.mjs --platform ios --variant production
+
+  android-native-checks:
+    name: Android prebuilt manifest guard and Gradle JVM unit tests
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.checkout_ref }}
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version-file: .node-version
+          cache: npm
+          cache-dependency-path: mobile/package-lock.json
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: gradle
+      - name: Install mobile dependencies
+        run: npm --prefix mobile ci
+      - name: Prebuild Android native project and verify generated AndroidManifest.xml
+        env:
+          APP_VARIANT: production
+        run: |
+          (cd mobile && npx expo prebuild --platform android --clean)
+          node mobile/scripts/check-prebuilt-manifest.mjs --platform android --variant production
+      - name: Run Android Gradle JVM unit tests (:outpost-push and :outpost-auth-store)
+        run: |
+          cd mobile/android
+          ./gradlew --no-daemon :outpost-push:testDebugUnitTest :outpost-auth-store:testDebugUnitTest
+
+  mobile-integration:
+    name: Mobile live TLS integration suite
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.checkout_ref }}
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-node@v6
+        with:
+          node-version-file: .node-version
+          cache: npm
+          cache-dependency-path: mobile/package-lock.json
+      - name: Install mobile dependencies
+        run: npm --prefix mobile ci
+      - name: Build Outpost server, fakemail, push relay, fakepush, and fakes3 binaries
+        run: |
+          go build -o "${RUNNER_TEMP}/outpost" ./cmd/outpost
+          go build -o "${RUNNER_TEMP}/outpost-fakemail" ./cmd/outpost-fakemail
+          go build -o "${RUNNER_TEMP}/outpost-push-relay" ./cmd/outpost-push-relay
+          go build -o "${RUNNER_TEMP}/outpost-fakepush" ./cmd/outpost-fakepush
+          go build -o "${RUNNER_TEMP}/outpost-fakes3" ./cmd/outpost-fakes3
+      - name: Run mobile integration tests against live TLS Outpost and Push Relay
+        env:
+          OUTPOST_BIN: ${{ runner.temp }}/outpost
+          OUTPOST_FAKEMAIL_BIN: ${{ runner.temp }}/outpost-fakemail
+          OUTPOST_PUSH_RELAY_BIN: ${{ runner.temp }}/outpost-push-relay
+          OUTPOST_FAKEPUSH_BIN: ${{ runner.temp }}/outpost-fakepush
+          OUTPOST_FAKES3_BIN: ${{ runner.temp }}/outpost-fakes3
+        run: npm --prefix mobile run test:integration
+
+  release-ios:
+    name: Sign and upload iOS build to TestFlight Internal
+    needs: [prepare, mobile-checks, ios-native-checks, android-native-checks, mobile-integration]
+    if: needs.prepare.outputs.publish == 'true' || needs.prepare.outputs.sign_only == 'true'
+    runs-on: macos-15
+    environment: mobile-release
+    concurrency:
+      group: mobile-release-ios-${{ needs.prepare.outputs.tag }}
+      cancel-in-progress: false
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.checkout_ref }}
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version-file: .node-version
+          cache: npm
+          cache-dependency-path: mobile/package-lock.json
+      - name: Install mobile dependencies
+        run: npm --prefix mobile ci
+      - name: Build, sign, and upload iOS build via mobile/scripts/release-ios.sh
+        env:
+          APP_VARIANT: production
+          OUTPOST_MOBILE_VERSION: ${{ needs.prepare.outputs.version }}
+          OUTPOST_MOBILE_BUILD_NUMBER: ${{ needs.prepare.outputs.build_number }}
+          OUTPOST_REQUIRE_TEAM_ID: "1"
+          OUTPOST_ENABLE_IOS_NOTIFICATION_FILTERING: ${{ needs.prepare.outputs.enable_ios_notification_filtering }}
+          APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+          APPLE_DIST_CERT_P12_BASE64: ${{ secrets.APPLE_DIST_CERT_P12_BASE64 }}
+          APPLE_DIST_CERT_P12_PASSWORD: ${{ secrets.APPLE_DIST_CERT_P12_PASSWORD }}
+          APP_STORE_CONNECT_API_KEY_BASE64: ${{ secrets.APP_STORE_CONNECT_API_KEY_BASE64 }}
+          APP_STORE_CONNECT_API_KEY_ID: ${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}
+          APP_STORE_CONNECT_API_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_API_ISSUER_ID }}
+          SIGN_ONLY: ${{ needs.prepare.outputs.sign_only }}
+        run: |
+          args=()
+          if [[ $SIGN_ONLY == true ]]; then
+            args+=(--dry-run)
+          fi
+          mobile/scripts/release-ios.sh ${args[@]+"${args[@]}"}
+
+  release-android:
+    name: Sign and upload Android .aab to Google Play Internal Testing
+    needs: [prepare, mobile-checks, ios-native-checks, android-native-checks, mobile-integration]
+    if: needs.prepare.outputs.publish == 'true' || needs.prepare.outputs.sign_only == 'true'
+    runs-on: ubuntu-latest
+    environment: mobile-release
+    concurrency:
+      group: mobile-release-android-${{ needs.prepare.outputs.tag }}
+      cancel-in-progress: false
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.checkout_ref }}
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version-file: .node-version
+          cache: npm
+          cache-dependency-path: mobile/package-lock.json
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: gradle
+      - name: Install mobile dependencies
+        run: npm --prefix mobile ci
+      - name: Build, sign with upload key, and upload Android .aab via mobile/scripts/release-android.sh
+        env:
+          APP_VARIANT: production
+          OUTPOST_MOBILE_VERSION: ${{ needs.prepare.outputs.version }}
+          OUTPOST_MOBILE_BUILD_NUMBER: ${{ needs.prepare.outputs.build_number }}
+          OUTPOST_REQUIRE_GOOGLE_SERVICES: "1"
+          ANDROID_GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.ANDROID_GOOGLE_SERVICES_JSON_BASE64 }}
+          ANDROID_UPLOAD_KEYSTORE_BASE64: ${{ secrets.ANDROID_UPLOAD_KEYSTORE_BASE64 }}
+          ANDROID_UPLOAD_KEY_ALIAS: ${{ secrets.ANDROID_UPLOAD_KEY_ALIAS }}
+          ANDROID_UPLOAD_STORE_PASSWORD: ${{ secrets.ANDROID_UPLOAD_STORE_PASSWORD }}
+          ANDROID_UPLOAD_KEY_PASSWORD: ${{ secrets.ANDROID_UPLOAD_KEY_PASSWORD }}
+          GOOGLE_PLAY_SERVICE_ACCOUNT_JSON_BASE64: ${{ secrets.GOOGLE_PLAY_SERVICE_ACCOUNT_JSON_BASE64 }}
+          GOOGLE_PLAY_RELEASE_STATUS: ${{ needs.prepare.outputs.android_release_status }}
+          SIGN_ONLY: ${{ needs.prepare.outputs.sign_only }}
+        run: |
+          args=(--skip-unit-tests)
+          if [[ $SIGN_ONLY == true ]]; then
+            args+=(--dry-run)
+          fi
+          mobile/scripts/release-android.sh "${args[@]}"
