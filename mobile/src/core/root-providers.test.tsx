@@ -9,6 +9,7 @@ import React, { useEffect } from 'react';
 import { AppState, Text, View } from 'react-native';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 
+import { createMemoryOutpostPushBridge } from '../../modules/outpost-push/src';
 import {
   createFileWipeInProgressMarkerStore,
   createMemoryAuthStoreBridge,
@@ -16,7 +17,8 @@ import {
   createSessionMetadataStore,
   useOptionalAuthStore,
 } from '../auth';
-import { AppShell } from '../navigation';
+import { AppShell, resetLinkRouter, subscribeOverlayOpenInApp, type AppId, type WorkspaceLinkTarget } from '../navigation';
+import { registerLocalRemindersFactory, type LocalRemindersRefreshReason } from '../notifications';
 import { SignedInCompatibilityBanner } from '../screens/auth';
 import { DEV_DIAGNOSTICS_TEST_ACTION } from '../screens/dev-diagnostics/dev-diagnostics';
 import { patchAppearancePreferences } from '../screens/settings/appearance-sync';
@@ -1604,5 +1606,544 @@ describe('Live RootProviders wiring & AuthGate (#1047)', () => {
     expect(defaultGcTime as number).toBeGreaterThanOrEqual(24 * 60 * 60 * 1000);
 
     await view.unmount();
+  });
+
+  it('wires push-manager, cold/warm tap-router, ForegroundPushBanner, OS badge sync, local-reminders seam, and full push sign-out wipe (#1182)', async () => {
+    const tempDir = await mkdtemp(path.join(tmpdir(), 'outpost-push-wire-'));
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: 0 } },
+    });
+    const fakeLifecycle = createFakeForegroundSource('foreground');
+    const navigated: AppId[] = [];
+    const openedTargets: WorkspaceLinkTarget[] = [];
+    const unsubOpen = subscribeOverlayOpenInApp((target) => openedTargets.push(target));
+
+    const localReminderRefreshes: LocalRemindersRefreshReason[] = [];
+    let localRemindersCancelled = 0;
+    let localRemindersDisposed = 0;
+    const unregisterLocalReminders = registerLocalRemindersFactory(() => ({
+      refresh: async (opts) => {
+        localReminderRefreshes.push(opts?.reason ?? 'manual');
+      },
+      cancelAllLocalReminders: async () => {
+        localRemindersCancelled += 1;
+      },
+      dispose: () => {
+        localRemindersDisposed += 1;
+      },
+    }));
+
+    try {
+      const roots = {
+        persistentBaseDir: path.join(tempDir, 'persistent'),
+        cacheBaseDir: path.join(tempDir, 'cache'),
+        handoffBaseDir: path.join(tempDir, 'handoff'),
+      };
+      const driver = createNodeSqliteDriver();
+      const filesystem = createNodeStorageFilesystem();
+      const textFileStore = createNodeTextFileStore();
+      const binaryFileStore = createNodeBinaryFileStore();
+
+      const sessionMetaStore = createSessionMetadataStore(roots, textFileStore);
+      await sessionMetaStore.write({
+        instanceUrl: 'https://outpost.example.test',
+        familyId: 'oaf_push_1',
+        userId: 'usr_push_1',
+        email: 'maya@example.test',
+        displayName: 'Maya Lin',
+        isAdmin: false,
+      });
+
+      const record: AuthCredentialRecord = {
+        instanceUrl: 'https://outpost.example.test',
+        clientId: 'outpost-mobile',
+        familyId: 'oaf_push_1',
+        refreshToken: 'ref_push_1',
+        accessToken: 'acc_push_1',
+        accessExpiresAt: new Date(Date.now() + 60 * 60_000).toISOString(),
+        pendingAttemptId: null,
+      };
+      const bridge = createMemoryAuthStoreBridge({
+        initialRecord: record,
+        initialInstallMarker: true,
+      });
+
+      const sweepSpy = jest.fn(() => ({
+        status: 'ok' as const,
+        checkedCount: 1,
+        removedCount: 0,
+        badge: 5,
+      }));
+      const pushBridge = createMemoryOutpostPushBridge({
+        initialTokenInfo: {
+          platform: 'ios',
+          token: 'apns-token-1182',
+          apnsEnvironment: 'production',
+        },
+        initialColdLaunchTap: {
+          notificationId: 'notif-cold-1',
+          launchMode: 'cold_launch',
+          tappedAt: '2026-12-20T12:00:00Z',
+          eventType: 'task_reminder',
+          url: '/tasks/tsk_cold_1',
+          targetKind: 'task',
+          targetId: 'tsk_cold_1',
+          title: 'Cold launch task',
+        },
+        onSweepDelivered: sweepSpy,
+      });
+      const clearNotifSpy = jest.spyOn(pushBridge, 'clearAllNotificationsAndBadge');
+      const wipeKeySpy = jest.spyOn(pushBridge, 'wipeDevicePushKey');
+
+      let registerPosts = 0;
+      let patchCheckIns = 0;
+      let serverRegistered = false;
+
+      const fetchImpl = jest.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url =
+          typeof input === 'string'
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        const method =
+          init?.method ??
+          (typeof input === 'object' && 'method' in input ? input.method : 'GET');
+
+        if (url.endsWith('/api/v1/meta')) {
+          return new Response(
+            JSON.stringify({
+              server_version: '1.0.4',
+              mobile_protocol_revision: 1,
+              min_mobile_protocol_revision: 1,
+              capabilities: ['mobile_oauth', 'mobile_push'],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (url.endsWith('/api/v1/me')) {
+          return new Response(
+            JSON.stringify({
+              id: 'usr_push_1',
+              email: 'maya@example.test',
+              username: 'maya',
+              display_name: 'Maya Lin',
+              is_admin: false,
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (url.endsWith('/api/v1/me/capabilities')) {
+          return new Response(
+            JSON.stringify({
+              capabilities: ['mobile_oauth', 'mobile_push'],
+              features: { mobile_push: true },
+              limits: { max_simple_upload_bytes: 10_000_000, tus_chunk_bytes: 5_000_000 },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (url.endsWith('/api/v1/me/preferences')) {
+          return new Response(
+            JSON.stringify({
+              badge_mode: 'count',
+              calendar_timezone: 'UTC',
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (url.endsWith('/api/v1/mail/accounts')) {
+          return new Response(
+            JSON.stringify({
+              items: [{ id: 'acc_1', include_in_all_inboxes: true }],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (url.endsWith('/api/v1/mail/folders')) {
+          return new Response(
+            JSON.stringify({
+              items: [{ account_id: 'acc_1', role: 'inbox', unread_count: 3 }],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (url.includes('/api/v1/tasks/counts')) {
+          return new Response(
+            JSON.stringify({ today_count: 2, due_today_count: 2, overdue_count: 0 }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (url.endsWith('/api/v1/push/devices')) {
+          return new Response(
+            JSON.stringify({
+              items: serverRegistered
+                ? [
+                    {
+                      id: 'mpd_wire_1',
+                      kind: 'ios',
+                      device_label: 'iPhone',
+                      current: true,
+                      enabled: true,
+                      os_notifications_enabled: true,
+                      registration_state: 'active',
+                      timezone: 'UTC',
+                      created_at: '2026-12-20T12:00:00Z',
+                    },
+                  ]
+                : [],
+              mobile_push_enabled: true,
+              mobile_push_revoked: false,
+              web_push_enabled: false,
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (url.endsWith('/api/v1/push/mobile/devices') && method === 'POST') {
+          registerPosts += 1;
+          serverRegistered = true;
+          return new Response(
+            JSON.stringify({
+              challenge_pending: false,
+              relay_instance_id_hash: 'aa'.repeat(32),
+              device: {
+                id: 'mpd_wire_1',
+                platform: 'ios',
+                app_id: 'com.tumbleweedlabs.outpost',
+                device_label: 'iPhone',
+                enabled: true,
+                os_notifications_enabled: true,
+                registration_state: 'active',
+                timezone: 'UTC',
+                created_at: '2026-12-20T12:00:00Z',
+                current: true,
+              },
+            }),
+            { status: 201, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (url.endsWith('/api/v1/push/mobile/devices/mpd_wire_1') && method === 'PATCH') {
+          patchCheckIns += 1;
+          return new Response(
+            JSON.stringify({
+              id: 'mpd_wire_1',
+              platform: 'ios',
+              app_id: 'com.tumbleweedlabs.outpost',
+              device_label: 'iPhone',
+              enabled: true,
+              os_notifications_enabled: true,
+              registration_state: 'active',
+              timezone: 'UTC',
+              created_at: '2026-12-20T12:00:00Z',
+              current: true,
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (url.endsWith('/api/v1/tasks/tsk_cold_1')) {
+          return new Response(JSON.stringify({ id: 'tsk_cold_1', ref: 'T-1' }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        if (url.endsWith('/api/v1/mail/conversations/thr_fg_1')) {
+          return new Response(JSON.stringify({ id: 'thr_fg_1' }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        if (url.includes('/api/v1/sync/changes')) {
+          return new Response(JSON.stringify({ changes: [], next_cursor: '1', has_more: false }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        return new Response(JSON.stringify({}), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }) as unknown as typeof fetch;
+
+      let cancelAllLocalNotifs = 0;
+      const notificationsAdapter: WaitingReminderNotificationsAdapter = {
+        async getPermissionsAsync() {
+          return { granted: true, status: 'granted', canAskAgain: false };
+        },
+        async requestPermissionsAsync() {
+          return { granted: true, status: 'granted', canAskAgain: false };
+        },
+        async scheduleNotificationAsync(req) {
+          return req.identifier;
+        },
+        async cancelScheduledNotificationAsync() {
+          return undefined;
+        },
+        async cancelAllScheduledNotificationsAsync() {
+          cancelAllLocalNotifs += 1;
+        },
+        async dismissAllNotificationsAsync() {
+          return undefined;
+        },
+      };
+
+      const captured: {
+        runtime: ReturnType<typeof useOptionalMobileRuntime>;
+        authSession: AuthSessionProvider | null;
+      } = {
+        runtime: null,
+        authSession: null,
+      };
+      function PushWiringProbe() {
+        captured.runtime = useOptionalMobileRuntime();
+        captured.authSession = useAuthSession();
+        return (
+          <Text testID="push-wiring-ready">
+            {captured.runtime?.pushManager && captured.runtime?.tapRouter ? 'ready' : 'loading'}
+          </Text>
+        );
+      }
+
+      const view = await render(
+        <SafeAreaProvider initialMetrics={initialMetrics}>
+          <RootProviders
+            queryClient={queryClient}
+            foregroundLifecycleSource={fakeLifecycle.source}
+            liveRuntime={{
+              authBridge: bridge,
+              storageRoots: roots,
+              sqliteDriver: driver,
+              filesystem,
+              textFileStore,
+              binaryFileStore,
+              fetchImpl,
+              pushBridge,
+              localNotificationTapSource: null,
+              notificationsAdapter,
+              enableNetworkListener: false,
+              enableBackgroundMailTask: false,
+              enableContactsPrefetch: false,
+              enableNotesPrefetch: false,
+              navigateToApp: (appId) => {
+                navigated.push(appId);
+              },
+            }}
+          >
+            <AuthGate>
+              <PushWiringProbe />
+            </AuthGate>
+          </RootProviders>
+        </SafeAreaProvider>,
+      );
+
+      // 1. Push manager registers automatically, sweeps delivered, badge sync applies 3 + 2 = 5,
+      //    cold-launch tap flushes once signed in, and local-reminders seam activates on launch.
+      await waitFor(
+        () => {
+          expect(screen.getByTestId('push-wiring-ready').props.children).toBe('ready');
+          expect(registerPosts).toBe(1);
+          expect(sweepSpy).toHaveBeenCalledTimes(1);
+          expect(pushBridge.getBadgeCountSnapshot()).toBe(5);
+          expect(openedTargets.some((t) => t.kind === 'task' && t.id === 'tsk_cold_1')).toBe(true);
+          expect(localReminderRefreshes).toContain('launch');
+        },
+        { timeout: 5000 },
+      );
+
+      // 2. Foreground push arrives -> non-blocking banner renders; tapping routes via tap-router.
+      await act(async () => {
+        pushBridge.emitForegroundPushAlert({
+          eventType: 'mail',
+          title: 'Sam Rivera',
+          body: 'Are we good for tomorrow?',
+          url: '/mail?message=thr_fg_1',
+          targetKind: 'mail',
+          targetId: 'thr_fg_1',
+          receivedAt: '2026-12-20T12:15:00Z',
+        });
+      });
+
+      expect(screen.getByTestId('foreground-push-banner-title').props.children).toBe('Sam Rivera');
+      await fireEvent.press(screen.getByTestId('foreground-push-banner-pressable'));
+
+      await waitFor(() => {
+        expect(
+          openedTargets.some((t) => t.kind === 'email-thread' && t.id === 'thr_fg_1'),
+        ).toBe(true);
+      });
+      expect(navigated).toContain('email');
+
+      // 3. Background -> Foreground resume triggers sweepDelivered, PATCH check-in, and local-reminders refresh.
+      await act(async () => {
+        fakeLifecycle.emit('background');
+        fakeLifecycle.emit('foreground');
+      });
+
+      await waitFor(() => {
+        expect(sweepSpy).toHaveBeenCalledTimes(2);
+        expect(patchCheckIns).toBeGreaterThanOrEqual(1);
+        expect(localReminderRefreshes).toContain('foreground');
+      });
+
+      // 4. Sign-out runs full push wipe: cancels local reminders & pending notifications,
+      //    clears delivered notifications & badge (reset to 0), and wipes device push key.
+      await act(async () => {
+        await captured.authSession!.signOut();
+      });
+
+      expect(localRemindersCancelled).toBeGreaterThanOrEqual(1);
+      expect(localRemindersDisposed).toBeGreaterThanOrEqual(1);
+      expect(cancelAllLocalNotifs).toBeGreaterThanOrEqual(1);
+      expect(clearNotifSpy).toHaveBeenCalledTimes(1);
+      expect(wipeKeySpy).toHaveBeenCalledTimes(1);
+      expect(pushBridge.getBadgeCountSnapshot()).toBe(0);
+
+      await view.unmount();
+    } finally {
+      unregisterLocalReminders();
+      unsubOpen();
+      resetLinkRouter();
+      queryClient.clear();
+      await rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('preserves the durable wipe marker when wipeDevicePushKey fails and tolerates a throwing local-reminders factory (M4/M5)', async () => {
+    const tempDir = await mkdtemp(path.join(tmpdir(), 'outpost-push-fault-'));
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: 0 } },
+    });
+    const fakeLifecycle = createFakeForegroundSource('foreground');
+
+    try {
+      const roots = {
+        persistentBaseDir: path.join(tempDir, 'persistent'),
+        cacheBaseDir: path.join(tempDir, 'cache'),
+        handoffBaseDir: path.join(tempDir, 'handoff'),
+      };
+      const driver = createNodeSqliteDriver();
+      const filesystem = createNodeStorageFilesystem();
+      const textFileStore = createNodeTextFileStore();
+      const binaryFileStore = createNodeBinaryFileStore();
+      const markerStore = createFileWipeInProgressMarkerStore(roots, textFileStore);
+
+      const sessionMetaStore = createSessionMetadataStore(roots, textFileStore);
+      await sessionMetaStore.write({
+        instanceUrl: 'https://outpost.example.test',
+        familyId: 'oaf_fault_1',
+        userId: 'usr_fault_1',
+        email: 'maya@example.test',
+        displayName: 'Maya Lin',
+      });
+
+      const bridge = createMemoryAuthStoreBridge({
+        initialRecord: {
+          instanceUrl: 'https://outpost.example.test',
+          clientId: 'outpost-mobile',
+          familyId: 'oaf_fault_1',
+          refreshToken: 'ref_fault_1',
+          accessToken: 'acc_fault_1',
+          accessExpiresAt: new Date(Date.now() + 60 * 60_000).toISOString(),
+          pendingAttemptId: null,
+        },
+        initialInstallMarker: true,
+      });
+
+      const pushBridge = createMemoryOutpostPushBridge();
+      const writeSpy = jest.spyOn(textFileStore, 'writeText');
+      const deleteSpy = jest.spyOn(textFileStore, 'deleteFile');
+      const wipeKeySpy = jest
+        .spyOn(pushBridge, 'wipeDevicePushKey')
+        .mockRejectedValueOnce(new Error('Keychain locked during background wipe'));
+
+      const fetchImpl = jest.fn(async () =>
+        new Response(JSON.stringify({}), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      ) as unknown as typeof fetch;
+
+      const captured: {
+        runtime: ReturnType<typeof useOptionalMobileRuntime>;
+        authSession: AuthSessionProvider | null;
+      } = { runtime: null, authSession: null };
+
+      function FaultProbe() {
+        captured.runtime = useOptionalMobileRuntime();
+        captured.authSession = useAuthSession();
+        return (
+          <Text testID="fault-probe-ready">
+            {captured.runtime?.queueEngine ? 'ready' : 'loading'}
+          </Text>
+        );
+      }
+
+      const view = await render(
+        <SafeAreaProvider initialMetrics={initialMetrics}>
+          <RootProviders
+            queryClient={queryClient}
+            foregroundLifecycleSource={fakeLifecycle.source}
+            liveRuntime={{
+              authBridge: bridge,
+              storageRoots: roots,
+              sqliteDriver: driver,
+              filesystem,
+              textFileStore,
+              binaryFileStore,
+              fetchImpl,
+              pushBridge,
+              localNotificationTapSource: null,
+              localRemindersFactory: () => {
+                throw new Error('local reminders init failed');
+              },
+              enableNetworkListener: false,
+              enableBackgroundMailTask: false,
+              enableContactsPrefetch: false,
+              enableNotesPrefetch: false,
+              enableBadgeSync: false,
+            }}
+          >
+            <AuthGate>
+              <FaultProbe />
+            </AuthGate>
+          </RootProviders>
+        </SafeAreaProvider>,
+      );
+
+      // Even though localRemindersFactory threw, session wiring still completes cleanly.
+      await waitFor(
+        () => {
+          expect(screen.getByTestId('fault-probe-ready').props.children).toBe('ready');
+          expect(captured.runtime?.pushManager?.getSnapshot().initialized).toBe(true);
+        },
+        { timeout: 5000 },
+      );
+
+      // Failing wipeDevicePushKey must propagate so the durable wipe-in-progress marker
+      // stays on disk and retries on the next launch.
+      let signOutError: unknown = null;
+      await act(async () => {
+        try {
+          await captured.authSession!.signOut();
+        } catch (error) {
+          signOutError = error;
+        }
+      });
+
+      expect(signOutError).toBeInstanceOf(Error);
+      expect((signOutError as Error).message).toMatch(/Keychain locked during background wipe/);
+      expect(wipeKeySpy).toHaveBeenCalledTimes(1);
+      expect(
+        deleteSpy.mock.calls.filter(([filePath]) => filePath === markerStore.filePath),
+      ).toEqual([]);
+      expect(
+        writeSpy.mock.calls.some(([filePath]) => filePath === markerStore.filePath),
+      ).toBe(true);
+      expect(await markerStore.read()).not.toBeNull();
+
+      await view.unmount();
+    } finally {
+      queryClient.clear();
+      await rm(tempDir, { recursive: true, force: true, maxRetries: 3 });
+    }
   });
 });
