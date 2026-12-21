@@ -30,6 +30,7 @@ export const MOBILE_CAPABILITIES = {
   MOBILE_PUSH: 'mobile_push',
   // Spec #1191 additive server capabilities
   CALENDAR_GUEST_STATUS: 'calendar_guest_status',
+  NOTES_RECENT_VIEW: 'notes_recent_view',
 } as const;
 
 export type KnownMobileCapability =
@@ -63,6 +64,7 @@ export const CAPABILITY_MIN_SERVER_VERSION: Readonly<Record<KnownMobileCapabilit
   [MOBILE_CAPABILITIES.TASK_WAITING_ON_EMAIL]: '1.0.4',
   [MOBILE_CAPABILITIES.MOBILE_PUSH]: '1.0.4',
   [MOBILE_CAPABILITIES.CALENDAR_GUEST_STATUS]: '1.0.4',
+  [MOBILE_CAPABILITIES.NOTES_RECENT_VIEW]: '1.0.4',
 } as const;
 
 /**

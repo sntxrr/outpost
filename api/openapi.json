@@ -67011,6 +67011,20 @@
         "operationId": "listNotes",
         "parameters": [
           {
+            "description": "Optional note view. Recent lists live, non-trashed notes sorted strictly by modified_at descending without pin boosting.",
+            "explode": false,
+            "in": "query",
+            "name": "view",
+            "schema": {
+              "description": "Optional note view. Recent lists live, non-trashed notes sorted strictly by modified_at descending without pin boosting.",
+              "enum": [
+                "all",
+                "recent"
+              ],
+              "type": "string"
+            }
+          },
+          {
             "description": "Repeatable tag filter with OR semantics; matches notes carrying any specified inline or YAML tag or a nested descendant. Case-insensitive.",
             "explode": true,
             "in": "query",
@@ -67068,13 +67082,13 @@
             }
           },
           {
-            "description": "Pins always come first. Created sorts by the time Outpost first indexed the file.",
+            "description": "Sort order for the default view (pins come first). Created sorts by the time Outpost first indexed the file.",
             "explode": false,
             "in": "query",
             "name": "sort",
             "schema": {
               "default": "modified",
-              "description": "Pins always come first. Created sorts by the time Outpost first indexed the file.",
+              "description": "Sort order for the default view (pins come first). Created sorts by the time Outpost first indexed the file.",
               "enum": [
                 "modified",
                 "name",

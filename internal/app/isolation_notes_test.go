@@ -433,3 +433,84 @@ func TestNotesResolveItemLinkCrossWorkspaceIsolation(t *testing.T) {
 		t.Fatalf("Alice event fallback leaked Bob's copy: %+v", healedEvt)
 	}
 }
+
+func TestNotesRecentViewWorkspaceIsolation(t *testing.T) {
+	t.Parallel()
+	f := newIsolationFixture(t)
+
+	// Unauthenticated requests to view=recent are rejected.
+	resp, body := doJSONReq(t, f.ti, http.MethodGet, notesBasePath+"?view=recent", nil, nil, nil)
+	assertAccountStatus(t, resp, body, http.StatusUnauthorized, "unauthenticated")
+
+	// Alice seeds a pinned note (older) and an unpinned note (newer); Bob seeds his own note.
+	aliceFolder := defaultNoteFolder(t, f.ti, f.aliceCookie)
+	alicePinned := createNoteHTTP(t, f, map[string]any{"name": "Alice Pinned Secret.md", "content": "# Alice Pinned\n"}, nil)
+	aliceUnpinned := createNoteHTTP(t, f, map[string]any{"name": "Alice Recent Secret.md", "content": "# Alice Recent\n"}, nil)
+	resp, body = doJSONReq(t, f.ti, http.MethodPut, notesBasePath+"/"+alicePinned.ID+"/pin",
+		map[string]bool{"pinned": true}, f.aliceCookie, sameOriginHeaders(f.ti))
+	assertAccountStatus(t, resp, body, http.StatusNoContent, "")
+
+	aliceStorage := f.ti.WorkspaceStoragePath(t, f.alice.WorkspaceID)
+	base := time.Date(2026, 8, 1, 10, 0, 0, 0, time.UTC)
+	for relPath, mtime := range map[string]time.Time{
+		alicePinned.Path:   base.Add(1 * time.Hour),
+		aliceUnpinned.Path: base.Add(2 * time.Hour),
+	} {
+		if err := os.Chtimes(filepath.Join(aliceStorage, filepath.FromSlash(relPath)), mtime, mtime); err != nil {
+			t.Fatalf("chtimes %s: %v", relPath, err)
+		}
+	}
+	if err := f.ti.Instance.Drive().ScanExisting(t.Context()); err != nil {
+		t.Fatalf("ScanExisting: %v", err)
+	}
+
+	resp, body = doJSONReq(t, f.ti, http.MethodPost, notesBasePath,
+		map[string]any{"name": "Bob Own Note.md", "content": "# Bob\n"}, f.bobCookie, sameOriginHeaders(f.ti))
+	assertAccountStatus(t, resp, body, http.StatusCreated, "")
+	bobNote := decodeIsolation[drive.NoteDocument](t, body)
+
+	// Alice paginates view=recent and gets a scoped cursor for her Workspace only.
+	resp, body = doJSONReq(t, f.ti, http.MethodGet, notesBasePath+"?view=recent&limit=1", nil, f.aliceCookie, nil)
+	assertAccountStatus(t, resp, body, http.StatusOK, "")
+	alicePage := decodeIsolation[drive.NoteList](t, body)
+	if len(alicePage.Items) != 1 || alicePage.Items[0].ID != aliceUnpinned.ID || !alicePage.HasMore || alicePage.NextCursor == nil {
+		t.Fatalf("unexpected Alice recent page 1: %+v", alicePage)
+	}
+	if strings.Contains(string(body), bobNote.ID) || strings.Contains(string(body), "Bob Own Note") {
+		t.Fatalf("Alice recent view leaked Bob's note: %s", body)
+	}
+
+	// Bob and Admin never see Alice's notes in view=recent (cookie or OAuth Bearer),
+	// cannot replay Alice's view=recent pagination cursor, and cannot probe Alice's
+	// folder ID via view=recent&parent_id=.
+	status, bobTokens := oauthPost(t, f.ti, "token", oauthCode(t, f.ti, f.bobCookie, "workspace:read"))
+	if status != http.StatusOK || bobTokens.Access == "" {
+		t.Fatalf("OAuth exchange for Bob returned %d", status)
+	}
+
+	checkIsolated := func(label string, cookie *http.Cookie, headers map[string]string, wantCount int, wantID string) {
+		t.Helper()
+		resp, body := doJSONReq(t, f.ti, http.MethodGet, notesBasePath+"?view=recent&preview=true", nil, cookie, headers)
+		assertAccountStatus(t, resp, body, http.StatusOK, "")
+		got := decodeIsolation[drive.NoteList](t, body)
+		if len(got.Items) != wantCount || (wantID != "" && got.Items[0].ID != wantID) {
+			t.Fatalf("%s view=recent returned unexpected items: %+v", label, got.Items)
+		}
+		if strings.Contains(string(body), alicePinned.ID) || strings.Contains(string(body), aliceUnpinned.ID) || strings.Contains(string(body), "Alice") {
+			t.Fatalf("%s view=recent leaked Alice's notes: %s", label, body)
+		}
+
+		// Replaying Alice's view=recent cursor must fail with 422 invalid_cursor.
+		resp, body = doJSONReq(t, f.ti, http.MethodGet, notesBasePath+"?view=recent&limit=1&cursor="+url.QueryEscape(*alicePage.NextCursor), nil, cookie, headers)
+		assertAccountStatus(t, resp, body, http.StatusUnprocessableEntity, "invalid_cursor")
+
+		// Passing Alice's folder ID on view=recent returns the same 422 invalid_note_view
+		// as a nonexistent ID, revealing nothing about another Workspace's folder IDs.
+		resp, body = doJSONReq(t, f.ti, http.MethodGet, notesBasePath+"?view=recent&parent_id="+url.QueryEscape(aliceFolder.ID), nil, cookie, headers)
+		assertAccountStatus(t, resp, body, http.StatusUnprocessableEntity, "invalid_note_view")
+	}
+
+	checkIsolated("Bob cookie", f.bobCookie, nil, 1, bobNote.ID)
+	checkIsolated("Bob OAuth workspace:read", nil, bearer(bobTokens.Access), 1, bobNote.ID)
+	checkIsolated("Admin cookie", f.adminCookie, nil, 0, "")
+}

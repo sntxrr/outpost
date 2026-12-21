@@ -234,12 +234,17 @@ func (q *Queries) ListFormerNoteFolders(ctx context.Context, workspaceID string)
 const listNotesInRegisteredFolders = `-- name: ListNotesInRegisteredFolders :many
 WITH ranked_notes AS (
     SELECT i.id,
-           CAST(EXISTS(SELECT 1 FROM note_pins AS p WHERE p.workspace_id = i.workspace_id AND p.item_id = i.id) AS INTEGER) AS pinned,
+           CAST(CASE WHEN p.item_id IS NOT NULL THEN 1 ELSE 0 END AS INTEGER) AS pinned,
+           CAST(CASE WHEN CAST(?9 AS INTEGER) = 0 THEN 0
+                     WHEN p.item_id IS NOT NULL THEN 1
+                     ELSE 0
+                END AS INTEGER) AS sort_pinned,
            -- UUIDv7 item IDs sort by first indexing time and retain their order through edits and moves.
-           CAST(CASE WHEN CAST(?9 AS TEXT) = 'created' THEN i.id ELSE '' END AS TEXT) AS sort_created,
-           CAST(CASE WHEN CAST(?9 AS TEXT) = 'modified' THEN i.modified_ns ELSE 0 END AS INTEGER) AS sort_modified,
+           CAST(CASE WHEN CAST(?10 AS TEXT) = 'created' THEN i.id ELSE '' END AS TEXT) AS sort_created,
+           CAST(CASE WHEN CAST(?10 AS TEXT) = 'modified' THEN i.modified_ns ELSE 0 END AS INTEGER) AS sort_modified,
            lower(substr(i.name, 1, length(i.name) - 3)) AS sort_name
     FROM drive_items AS i
+    LEFT JOIN note_pins AS p ON p.workspace_id = i.workspace_id AND p.item_id = i.id
     WHERE i.workspace_id = ?1
       AND i.kind = 'file' AND i.classification = 'visible' AND i.missing_since = 0
       AND (i.rel_path < '.trash/' OR i.rel_path >= '.trash0')
@@ -249,40 +254,37 @@ WITH ranked_notes AS (
           WHERE folder.workspace_id = i.workspace_id
             AND i.rel_path >= folder.rel_path || '/' AND i.rel_path < folder.rel_path || '0'
       )
-      AND (CAST(?10 AS INTEGER) = 0 OR EXISTS (
-          SELECT 1 FROM note_pins AS p
-          WHERE p.workspace_id = i.workspace_id AND p.item_id = i.id
-      ))
-      AND (CAST(?11 AS INTEGER) = 0 OR EXISTS (
+      AND (CAST(?11 AS INTEGER) = 0 OR p.item_id IS NOT NULL)
+      AND (CAST(?12 AS INTEGER) = 0 OR EXISTS (
           SELECT 1 FROM note_tag_paths AS tag
           JOIN indexed_note_metadata AS meta ON meta.workspace_id = tag.workspace_id AND meta.item_id = tag.item_id
           WHERE tag.workspace_id = i.workspace_id AND tag.item_id = i.id
-            AND tag.path IN (SELECT value FROM json_each(CAST(?12 AS TEXT)))
+            AND tag.path IN (SELECT value FROM json_each(CAST(?13 AS TEXT)))
       ))
       AND (
           CASE
-              WHEN CAST(?13 AS INTEGER) = 1 THEN i.parent_id = ?14
-              WHEN CAST(?15 AS TEXT) = '' THEN 1
-              ELSE i.rel_path >= CAST(?15 AS TEXT)
-                   AND i.rel_path < CAST(?16 AS TEXT)
+              WHEN CAST(?14 AS INTEGER) = 1 THEN i.parent_id = ?15
+              WHEN CAST(?16 AS TEXT) = '' THEN 1
+              ELSE i.rel_path >= CAST(?16 AS TEXT)
+                   AND i.rel_path < CAST(?17 AS TEXT)
           END
       )
 
 )
-SELECT drive_items.id, drive_items.workspace_id, drive_items.rel_path, drive_items.parent_id, drive_items.name, drive_items.kind, drive_items.size_bytes, drive_items.modified_ns, drive_items.classification, drive_items.scan_generation, drive_items.self_write, drive_items.sort_key, drive_items.local_identity, drive_items.local_version, drive_items.content_hash, drive_items.missing_since, r.pinned, r.sort_modified, r.sort_name
+SELECT drive_items.id, drive_items.workspace_id, drive_items.rel_path, drive_items.parent_id, drive_items.name, drive_items.kind, drive_items.size_bytes, drive_items.modified_ns, drive_items.classification, drive_items.scan_generation, drive_items.self_write, drive_items.sort_key, drive_items.local_identity, drive_items.local_version, drive_items.content_hash, drive_items.missing_since, r.pinned, r.sort_pinned, r.sort_modified, r.sort_name
 FROM ranked_notes AS r
 JOIN drive_items ON drive_items.id = r.id AND drive_items.workspace_id = ?1
 WHERE CAST(?2 AS INTEGER) = 0
-   OR (r.pinned, r.sort_created, r.sort_modified) < (
+   OR (r.sort_pinned, r.sort_created, r.sort_modified) < (
        CAST(?3 AS INTEGER), CAST(?4 AS TEXT), CAST(?5 AS INTEGER)
    )
    OR (
-       (r.pinned, r.sort_created, r.sort_modified) = (
+       (r.sort_pinned, r.sort_created, r.sort_modified) = (
            CAST(?3 AS INTEGER), CAST(?4 AS TEXT), CAST(?5 AS INTEGER)
        )
        AND (r.sort_name, r.id) > (CAST(?6 AS TEXT), CAST(?7 AS TEXT))
    )
-ORDER BY r.pinned DESC, r.sort_created DESC, r.sort_modified DESC, r.sort_name ASC, r.id ASC
+ORDER BY r.sort_pinned DESC, r.sort_created DESC, r.sort_modified DESC, r.sort_name ASC, r.id ASC
 LIMIT ?8
 `
 
@@ -295,6 +297,7 @@ type ListNotesInRegisteredFoldersParams struct {
 	AfterName         string `json:"after_name"`
 	AfterID           string `json:"after_id"`
 	PageSize          int64  `json:"page_size"`
+	PinFirst          int64  `json:"pin_first"`
 	SortBy            string `json:"sort_by"`
 	PinnedOnly        int64  `json:"pinned_only"`
 	HasTagFilter      int64  `json:"has_tag_filter"`
@@ -308,6 +311,7 @@ type ListNotesInRegisteredFoldersParams struct {
 type ListNotesInRegisteredFoldersRow struct {
 	DriveItem    DriveItem `json:"drive_item"`
 	Pinned       int64     `json:"pinned"`
+	SortPinned   int64     `json:"sort_pinned"`
 	SortModified int64     `json:"sort_modified"`
 	SortName     string    `json:"sort_name"`
 }
@@ -322,6 +326,7 @@ func (q *Queries) ListNotesInRegisteredFolders(ctx context.Context, arg ListNote
 		arg.AfterName,
 		arg.AfterID,
 		arg.PageSize,
+		arg.PinFirst,
 		arg.SortBy,
 		arg.PinnedOnly,
 		arg.HasTagFilter,
@@ -356,6 +361,7 @@ func (q *Queries) ListNotesInRegisteredFolders(ctx context.Context, arg ListNote
 			&i.DriveItem.ContentHash,
 			&i.DriveItem.MissingSince,
 			&i.Pinned,
+			&i.SortPinned,
 			&i.SortModified,
 			&i.SortName,
 		); err != nil {

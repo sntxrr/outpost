@@ -33,10 +33,11 @@ const (
 )
 
 var (
-	ErrNoteTooLarge = errors.New("drive: Markdown file exceeds editable size limit")
-	ErrNotMarkdown  = errors.New("drive: item is not a Markdown file")
-	ErrInvalidUTF8  = errors.New("drive: Markdown file is not valid UTF-8")
-	ErrNoNoteFolder = errors.New("drive: no registered Note Folder")
+	ErrNoteTooLarge    = errors.New("drive: Markdown file exceeds editable size limit")
+	ErrNotMarkdown     = errors.New("drive: item is not a Markdown file")
+	ErrInvalidUTF8     = errors.New("drive: Markdown file is not valid UTF-8")
+	ErrNoNoteFolder    = errors.New("drive: no registered Note Folder")
+	ErrInvalidNoteView = errors.New("drive: invalid note listing view")
 )
 
 type NoteFolder struct {
@@ -226,6 +227,7 @@ func (s *Service) ListNoteFolders(ctx context.Context, workspaceID string) (Note
 }
 
 type NoteListOptions struct {
+	View     string
 	ParentID string
 	Tags     []string
 	Pinned   bool
@@ -244,7 +246,16 @@ func (s *Service) ListNotes(ctx context.Context, workspaceID string, opts NoteLi
 	if err != nil {
 		return NoteList{}, err
 	}
-	if opts.Sort == "" {
+	if opts.View != "" && opts.View != "all" && opts.View != "recent" {
+		return NoteList{}, ErrInvalidNoteView
+	}
+	recentView := opts.View == "recent"
+	if recentView {
+		if opts.ParentID != "" || opts.Direct || opts.Pinned || len(opts.Tags) > 0 || (opts.Sort != "" && opts.Sort != "modified") {
+			return NoteList{}, ErrInvalidNoteView
+		}
+		opts.Sort = "modified"
+	} else if opts.Sort == "" {
 		opts.Sort = "modified"
 	}
 	tags, err := noteTagFilters(opts.Tags)
@@ -261,11 +272,16 @@ func (s *Service) ListNotes(ctx context.Context, workspaceID string, opts NoteLi
 		tagPathsJSON = string(raw)
 		hasTagFilter = 1
 	}
+	pinFirst := int64(1)
+	if recentView {
+		pinFirst = 0
+	}
 	params := sqlcgen.ListNotesInRegisteredFoldersParams{
 		HasTagFilter: hasTagFilter,
 		TagPathsJson: tagPathsJSON,
 		WorkspaceID:  workspaceID,
 		ParentID:     opts.ParentID,
+		PinFirst:     pinFirst,
 		SortBy:       opts.Sort,
 		PageSize:     int64(limit + 1),
 	}
@@ -276,6 +292,9 @@ func (s *Service) ListNotes(ctx context.Context, workspaceID string, opts NoteLi
 		params.PinnedOnly = 1
 	}
 	scope := workspaceID + ":" + opts.ParentID + ":" + opts.Sort + ":" + strconv.FormatBool(opts.Direct) + ":"
+	if recentView {
+		scope += "view=recent:"
+	}
 	if opts.Pinned {
 		scope += "pinned:"
 	}
@@ -298,7 +317,7 @@ func (s *Service) ListNotes(ctx context.Context, workspaceID string, opts NoteLi
 		pinned, pinErr := strconv.ParseInt(parts[0], 10, 64)
 		modified, modErr := strconv.ParseInt(parts[1], 10, 64)
 		_, idErr := id.Parse(id.PrefixItem, cursor.ID)
-		if pinErr != nil || pinned < 0 || pinned > 1 || modErr != nil || idErr != nil {
+		if pinErr != nil || pinned < 0 || pinned > 1 || (recentView && pinned != 0) || modErr != nil || idErr != nil {
 			return NoteList{}, pagination.ErrInvalidCursor
 		}
 		params.HasCursor = 1
@@ -348,7 +367,7 @@ func (s *Service) ListNotes(ctx context.Context, workspaceID string, opts NoteLi
 		}
 		page, err := pagination.BuildPage(rows, limit, func(row sqlcgen.ListNotesInRegisteredFoldersRow) pagination.Cursor {
 			return pagination.Cursor{
-				Timestamp: scope + strconv.FormatInt(row.Pinned, 10) + "\x00" + strconv.FormatInt(row.SortModified, 10) + "\x00" + row.SortName,
+				Timestamp: scope + strconv.FormatInt(row.SortPinned, 10) + "\x00" + strconv.FormatInt(row.SortModified, 10) + "\x00" + row.SortName,
 				ID:        row.DriveItem.ID,
 			}
 		})
