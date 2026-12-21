@@ -7,7 +7,7 @@ import {
   X,
   type LucideIcon,
 } from 'lucide-react-native';
-import React, { useCallback, useContext, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useContext, useEffect, useState } from 'react';
 import { AccessibilityInfo, Platform, Pressable, StyleSheet, Text, View } from 'react-native';
 import { SafeAreaInsetsContext } from 'react-native-safe-area-context';
 
@@ -17,18 +17,33 @@ import type {
   PushEventType,
 } from '../../modules/outpost-push/src/types';
 import { shadowTokenToStyle } from '../surfaces/shadows';
-import {
-  TOAST_DEFAULT_DURATION_MS,
-  closeToast,
-  showToast,
-} from '../surfaces/toast-store';
+import { showToast, type ToastCloseResult } from '../surfaces/toast-store';
 import { useTheme } from '../theme';
 import type { PushManager } from './push-manager';
 import type { NotificationTapRouter, NotificationTapToast } from './tap-router';
 
 export const DEFAULT_FOREGROUND_PUSH_BANNER_DISMISS_MS = 6_000;
-export const DEFAULT_NOTIFICATION_TAP_TOAST_DISMISS_MS = TOAST_DEFAULT_DURATION_MS;
 export const NOTIFICATION_TAP_TOAST_ID = 'notification-tap';
+
+export interface ShowNotificationTapToastOptions {
+  readonly onClose?: (result: ToastCloseResult) => void;
+}
+
+/**
+ * Surfaces a notification-tap fallback notice (e.g. deleted or moved target)
+ * through Outpost's global `ToastHost` / `showToast()` contract (ADR-0038),
+ * replacing any prior notification-tap notice in place with the 5s default.
+ */
+export function showNotificationTapToast(
+  toast: NotificationTapToast,
+  options?: ShowNotificationTapToastOptions,
+): string {
+  return showToast({
+    id: NOTIFICATION_TAP_TOAST_ID,
+    message: toast.message,
+    onClose: options?.onClose,
+  });
+}
 
 interface BannerCategoryDisplay {
   readonly kicker: string;
@@ -267,9 +282,6 @@ export interface ForegroundPushBannerHostProps {
   readonly pushManager?: Pick<PushManager, 'recordPushArrived'> | null;
   readonly enabled?: boolean;
   readonly autoDismissMs?: number;
-  readonly toast?: NotificationTapToast | null;
-  readonly onDismissToast?: () => void;
-  readonly toastAutoDismissMs?: number;
 }
 
 /**
@@ -283,18 +295,8 @@ export function ForegroundPushBannerHost({
   pushManager = null,
   enabled = true,
   autoDismissMs = DEFAULT_FOREGROUND_PUSH_BANNER_DISMISS_MS,
-  toast = null,
-  onDismissToast,
-  toastAutoDismissMs = DEFAULT_NOTIFICATION_TAP_TOAST_DISMISS_MS,
 }: ForegroundPushBannerHostProps) {
   const [activeEvent, setActiveEvent] = useState<ForegroundPushAlertEvent | null>(null);
-  const onDismissToastRef = useRef(onDismissToast);
-  const hasShownPropToastRef = useRef(false);
-  const closingFromPropRef = useRef(false);
-
-  useEffect(() => {
-    onDismissToastRef.current = onDismissToast;
-  }, [onDismissToast]);
 
   useEffect(() => {
     if (!enabled || !pushBridge) {
@@ -309,41 +311,6 @@ export function ForegroundPushBannerHost({
       setActiveEvent(null);
     };
   }, [enabled, pushBridge, pushManager]);
-
-  useEffect(() => {
-    if (!toast) {
-      if (hasShownPropToastRef.current) {
-        hasShownPropToastRef.current = false;
-        closingFromPropRef.current = true;
-        closeToast(NOTIFICATION_TAP_TOAST_ID);
-        closingFromPropRef.current = false;
-      }
-      return;
-    }
-    hasShownPropToastRef.current = true;
-    showToast({
-      id: NOTIFICATION_TAP_TOAST_ID,
-      message: toast.message,
-      duration: toastAutoDismissMs,
-      onClose: () => {
-        hasShownPropToastRef.current = false;
-        if (!closingFromPropRef.current) {
-          onDismissToastRef.current?.();
-        }
-      },
-    });
-  }, [toast, toastAutoDismissMs]);
-
-  useEffect(() => {
-    return () => {
-      if (hasShownPropToastRef.current) {
-        hasShownPropToastRef.current = false;
-        closingFromPropRef.current = true;
-        closeToast(NOTIFICATION_TAP_TOAST_ID);
-        closingFromPropRef.current = false;
-      }
-    };
-  }, []);
 
   const handleDismiss = useCallback(() => {
     setActiveEvent(null);

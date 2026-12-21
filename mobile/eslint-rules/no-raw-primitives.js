@@ -1,7 +1,5 @@
 'use strict';
 
-const path = require('node:path');
-
 /**
  * Explicit ADR-0038 file allowlist for direct `Modal` imports from `react-native`.
  * Every other screen/component MUST compose `SwipeDismissSheet`, `ActionSheet`,
@@ -23,12 +21,19 @@ const MODAL_ALLOWLIST = new Set([
 const ACTION_SHEET_IOS_ALLOWLIST = new Set();
 
 /**
- * Explicit ADR-0038 file allowlist for raw `Alert.alert` calls.
+ * Explicit ADR-0038 file-wide allowlist for raw `Alert.alert` calls.
  * Screens must use shared `ConfirmSheet` or `confirmDiscardChanges`.
  */
-const ALERT_ALLOWLIST = new Set([
-  'src/surfaces/SwipeDismissSheet.tsx', // confirmDiscardChanges()
+const ALERT_FILE_ALLOWLIST = new Set([
   'src/shares/trash-impact.ts', // headless/legacy confirmTrashImpactWarning() fallback
+]);
+
+/**
+ * Explicit ADR-0038 function-scoped allowlist for raw `Alert.alert` calls.
+ * Inside `SwipeDismissSheet.tsx`, ONLY `confirmDiscardChanges` may call `Alert.alert`.
+ */
+const ALERT_FUNCTION_ALLOWLIST = new Map([
+  ['src/surfaces/SwipeDismissSheet.tsx', new Set(['confirmDiscardChanges'])],
 ]);
 
 /**
@@ -46,41 +51,62 @@ const DESKTOP_SURFACE_ALLOWLIST = new Set([
   'src/auth/wipe.ts',
 ]);
 
+/**
+ * Non-desktop-surface `MarkdownEditorSurface` destructuring sites inside
+ * `src/markdown-editor/dom-adapters.ts` (`const { surface } = deps` / `config`).
+ */
+const MARKDOWN_SURFACE_DESTRUCTURE_ALLOWLIST = new Map([
+  ['src/markdown-editor/dom-adapters.ts', new Set(['deps', 'config'])],
+]);
+
 const DESKTOP_SURFACE_SYNC_EXPORTS = new Set([
   'useDesktopSurfaceSync',
   'DesktopSurfaceSyncProvider',
 ]);
 
 const DESKTOP_SURFACE_SYNC_PATH_RE = /(?:^|\/)desktop-surface-sync(?:\.[cm]?[jt]sx?)?$/;
+const RN_DEEP_LIBRARY_RE = /^react-native\/Libraries\/(Modal|ActionSheetIOS|Alert)(?:\/|$)/;
+
+function stripLeadingMobile(rel) {
+  if (rel.startsWith('mobile/src/') || rel.startsWith('mobile/app/')) {
+    return rel.slice('mobile/'.length);
+  }
+  return rel;
+}
 
 function normalizeMobileRelativePath(filename, cwd) {
   if (!filename || typeof filename !== 'string') {
     return '';
   }
-  const slashNormalized = filename.replace(/\\/g, '/');
+  const slashFilename = filename.replace(/\\/g, '/');
 
-  const mobileMatch = slashNormalized.match(/(?:^|\/)mobile\/((?:src|app)\/.+)$/);
-  if (mobileMatch) {
-    return mobileMatch[1];
-  }
-
-  if (cwd && path.isAbsolute(filename)) {
-    const rel = path.relative(cwd, filename).replace(/\\/g, '/');
-    if (rel.startsWith('src/') || rel.startsWith('app/')) {
-      return rel;
-    }
-    if (rel.startsWith('mobile/src/') || rel.startsWith('mobile/app/')) {
-      return rel.slice('mobile/'.length);
+  // Prefer resolving against ESLint's cwd first so nested checkouts under a
+  // directory whose path happens to contain `mobile/src/` stay accurate.
+  if (cwd && typeof cwd === 'string') {
+    const slashCwd = cwd.replace(/\\/g, '/').replace(/\/+$/, '');
+    if (slashCwd && slashFilename.startsWith(`${slashCwd}/`)) {
+      const rel = stripLeadingMobile(slashFilename.slice(slashCwd.length + 1));
+      if (rel.startsWith('src/') || rel.startsWith('app/')) {
+        return rel;
+      }
     }
   }
 
-  const directMatch = slashNormalized.match(/^(?:\.\/)?((?:src|app)\/.+)$/);
-  if (directMatch) {
-    return directMatch[1];
+  // Direct relative path (`src/...` or `./src/...` or `mobile/src/...`).
+  const directRel = stripLeadingMobile(slashFilename.replace(/^\.\//, ''));
+  if (directRel.startsWith('src/') || directRel.startsWith('app/')) {
+    return directRel;
   }
 
-  const fallbackMatch = slashNormalized.match(/\/((?:src|app)\/.+)$/);
-  return fallbackMatch ? fallbackMatch[1] : slashNormalized;
+  // Fallback: match the LAST `/mobile/(src|app)/...` segment.
+  const lastMobileMatch = slashFilename.match(/^(?:.*\/)?mobile\/((?:src|app)\/.+)$/);
+  if (lastMobileMatch) {
+    return lastMobileMatch[1];
+  }
+
+  // Final fallback: match the LAST `/(src|app)/...` segment.
+  const lastSrcMatch = slashFilename.match(/^(?:.*\/)?((?:src|app)\/.+)$/);
+  return lastSrcMatch ? lastSrcMatch[1] : slashFilename;
 }
 
 function unwrapChain(node) {
@@ -135,7 +161,7 @@ function getStringLiteralValue(node) {
   return null;
 }
 
-function isRequireCall(node, expectedSource) {
+function getRequireSource(node) {
   const expr = unwrapChain(node);
   if (
     !expr ||
@@ -144,37 +170,68 @@ function isRequireCall(node, expectedSource) {
     expr.callee.name !== 'require' ||
     expr.arguments.length !== 1
   ) {
+    return null;
+  }
+  return getStringLiteralValue(expr.arguments[0]);
+}
+
+function isRequireCall(node, expectedSource) {
+  const source = getRequireSource(node);
+  if (source === null) {
     return false;
   }
-  const source = getStringLiteralValue(expr.arguments[0]);
   if (typeof expectedSource === 'string') {
     return source === expectedSource;
   }
   if (expectedSource instanceof RegExp) {
-    return source !== null && expectedSource.test(source);
+    return expectedSource.test(source);
   }
   return false;
 }
 
-function isUseThemeCall(node) {
-  const expr = unwrapChain(node);
-  return (
-    Boolean(expr) &&
-    expr.type === 'CallExpression' &&
-    expr.callee.type === 'Identifier' &&
-    expr.callee.name === 'useTheme'
-  );
+function isDatasetSurfaceWriteTarget(memberNode) {
+  const parent = memberNode.parent;
+  if (!parent || parent.type !== 'AssignmentExpression' || parent.left !== memberNode) {
+    return false;
+  }
+  const obj = unwrapChain(memberNode.object);
+  return Boolean(obj && obj.type === 'MemberExpression' && getMemberPropertyName(obj) === 'dataset');
+}
+
+function isInsideNamedFunction(node, allowedNames) {
+  let cur = node ? node.parent : null;
+  while (cur) {
+    if (cur.type === 'FunctionDeclaration' && cur.id && allowedNames.has(cur.id.name)) {
+      return true;
+    }
+    if (cur.type === 'FunctionExpression' || cur.type === 'ArrowFunctionExpression') {
+      if (cur.id && allowedNames.has(cur.id.name)) {
+        return true;
+      }
+      if (
+        cur.parent &&
+        cur.parent.type === 'VariableDeclarator' &&
+        cur.parent.id.type === 'Identifier' &&
+        allowedNames.has(cur.parent.id.name)
+      ) {
+        return true;
+      }
+    }
+    cur = cur.parent;
+  }
+  return false;
 }
 
 /**
  * Enforces ADR-0038 (Single Shared Primitive Rule) and ADR-0035 (Native Tablet
  * Flat Architectural lock) across `mobile/src/` and `mobile/app/`:
- * - Bans direct `Modal` and `ActionSheetIOS` imports/access from `react-native`
- *   outside the documented host allowlist.
- * - Bans raw `Alert.alert` calls (direct, aliased, optional-chained, namespace,
- *   or destructured) outside `confirmDiscardChanges` and `trash-impact.ts`.
- * - Bans raw desktop `surface` / `desktopSurface` / `useDesktopSurfaceSync`
- *   access outside the Settings sync boundary.
+ * - Bans direct `Modal` and `ActionSheetIOS` imports/access/deep-imports from
+ *   `react-native` outside the documented host allowlist.
+ * - Bans raw `Alert.alert` calls/references/destructuring/deep-imports outside
+ *   `SwipeDismissSheet.tsx#confirmDiscardChanges` and `shares/trash-impact.ts`.
+ * - Bans raw desktop `surface` / `desktopSurface` reads (including from server
+ *   preferences objects like `preferences?.surface`) and `useDesktopSurfaceSync`
+ *   imports/calls outside the Settings sync boundary.
  */
 const noRawPrimitivesRule = {
   meta: {
@@ -206,13 +263,24 @@ const noRawPrimitivesRule = {
 
     const allowModal = MODAL_ALLOWLIST.has(relPath);
     const allowActionSheetIOS = ACTION_SHEET_IOS_ALLOWLIST.has(relPath);
-    const allowAlert = ALERT_ALLOWLIST.has(relPath);
+    const allowAlertFile = ALERT_FILE_ALLOWLIST.has(relPath);
+    const allowAlertFns = ALERT_FUNCTION_ALLOWLIST.get(relPath) ?? null;
     const allowDesktopSurface = DESKTOP_SURFACE_ALLOWLIST.has(relPath);
+    const allowedMarkdownSurfaceInits =
+      MARKDOWN_SURFACE_DESTRUCTURE_ALLOWLIST.get(relPath) ?? null;
 
     const rnNamespaceNames = new Set();
     const rnAlertNames = new Set(['Alert']);
-    const themeContextVars = new Set();
-    const themeObjectVars = new Set();
+
+    function isAlertAllowedAt(node) {
+      if (allowAlertFile) {
+        return true;
+      }
+      if (allowAlertFns) {
+        return isInsideNamedFunction(node, allowAlertFns);
+      }
+      return false;
+    }
 
     function isAlertObject(node) {
       const expr = unwrapChain(node);
@@ -256,6 +324,75 @@ const noRawPrimitivesRule = {
       }
     }
 
+    function checkDeepReactNativeLibrary(source, reportNode) {
+      const match = RN_DEEP_LIBRARY_RE.exec(source);
+      if (!match) {
+        return false;
+      }
+      const kind = match[1];
+      if (kind === 'Modal' && !allowModal) {
+        context.report({ node: reportNode, messageId: 'disallowModal' });
+      } else if (kind === 'ActionSheetIOS' && !allowActionSheetIOS) {
+        context.report({ node: reportNode, messageId: 'disallowActionSheetIOS' });
+      } else if (kind === 'Alert' && !isAlertAllowedAt(reportNode)) {
+        context.report({ node: reportNode, messageId: 'disallowAlert' });
+      }
+      return true;
+    }
+
+    function inspectReactNativeObjectPattern(pattern) {
+      for (const prop of pattern.properties) {
+        if (prop.type !== 'Property') {
+          continue;
+        }
+        const keyName = getObjectPropertyKeyName(prop);
+        if (!keyName) {
+          continue;
+        }
+        checkReactNativeSpecifierName(keyName, prop);
+        if (keyName === 'Alert') {
+          const target =
+            prop.value.type === 'AssignmentPattern' ? prop.value.left : prop.value;
+          if (target.type === 'Identifier') {
+            rnAlertNames.add(target.name);
+          } else if (target.type === 'ObjectPattern') {
+            inspectAlertObjectPattern(target);
+          }
+        }
+      }
+    }
+
+    function inspectAlertObjectPattern(pattern) {
+      for (const prop of pattern.properties) {
+        if (
+          prop.type === 'Property' &&
+          getObjectPropertyKeyName(prop) === 'alert' &&
+          !isAlertAllowedAt(prop)
+        ) {
+          context.report({ node: prop, messageId: 'disallowAlert' });
+        }
+      }
+    }
+
+    function inspectSurfaceDestructuring(pattern, allowMarkdownSurface) {
+      for (const prop of pattern.properties) {
+        if (prop.type !== 'Property') {
+          continue;
+        }
+        const keyName = getObjectPropertyKeyName(prop);
+        if (keyName === 'desktopSurface') {
+          context.report({ node: prop, messageId: 'disallowRawDesktopSurface' });
+        } else if (keyName === 'surface' && !allowMarkdownSurface) {
+          context.report({ node: prop, messageId: 'disallowRawDesktopSurface' });
+        }
+        const nested =
+          prop.value.type === 'AssignmentPattern' ? prop.value.left : prop.value;
+        if (nested.type === 'ObjectPattern') {
+          inspectSurfaceDestructuring(nested, false);
+        }
+      }
+    }
+
     return {
       ImportDeclaration(node) {
         const source = getStringLiteralValue(node.source);
@@ -282,7 +419,15 @@ const noRawPrimitivesRule = {
           }
         }
 
-        if (source !== 'react-native' || isTypeOnlyImport) {
+        if (isTypeOnlyImport) {
+          return;
+        }
+
+        if (checkDeepReactNativeLibrary(source, node)) {
+          return;
+        }
+
+        if (source !== 'react-native') {
           return;
         }
 
@@ -319,6 +464,9 @@ const noRawPrimitivesRule = {
           context.report({ node, messageId: 'disallowDesktopSurfaceSync' });
           return;
         }
+        if (checkDeepReactNativeLibrary(source, node)) {
+          return;
+        }
         if (source === 'react-native') {
           for (const spec of node.specifiers) {
             if (spec.exportKind === 'type') {
@@ -340,16 +488,26 @@ const noRawPrimitivesRule = {
           return;
         }
         const source = getStringLiteralValue(node.source);
-        if (source && !allowDesktopSurface && DESKTOP_SURFACE_SYNC_PATH_RE.test(source)) {
-          context.report({ node, messageId: 'disallowDesktopSurfaceSync' });
+        if (!source) {
+          return;
         }
+        if (!allowDesktopSurface && DESKTOP_SURFACE_SYNC_PATH_RE.test(source)) {
+          context.report({ node, messageId: 'disallowDesktopSurfaceSync' });
+          return;
+        }
+        checkDeepReactNativeLibrary(source, node);
       },
 
       ImportExpression(node) {
         const source = getStringLiteralValue(node.source);
-        if (source && !allowDesktopSurface && DESKTOP_SURFACE_SYNC_PATH_RE.test(source)) {
-          context.report({ node, messageId: 'disallowDesktopSurfaceSync' });
+        if (!source) {
+          return;
         }
+        if (!allowDesktopSurface && DESKTOP_SURFACE_SYNC_PATH_RE.test(source)) {
+          context.report({ node, messageId: 'disallowDesktopSurfaceSync' });
+          return;
+        }
+        checkDeepReactNativeLibrary(source, node);
       },
 
       VariableDeclarator(node) {
@@ -363,88 +521,32 @@ const noRawPrimitivesRule = {
           if (node.id.type === 'Identifier') {
             rnNamespaceNames.add(node.id.name);
           } else if (node.id.type === 'ObjectPattern') {
-            for (const prop of node.id.properties) {
-              if (prop.type !== 'Property') {
-                continue;
-              }
-              const keyName = getObjectPropertyKeyName(prop);
-              if (!keyName) {
-                continue;
-              }
-              checkReactNativeSpecifierName(keyName, prop);
-              if (keyName === 'Alert' && prop.value.type === 'Identifier') {
-                rnAlertNames.add(prop.value.name);
-              }
-            }
+            inspectReactNativeObjectPattern(node.id);
           }
           return;
         }
 
-        // CommonJS: require('.../desktop-surface-sync')
-        if (!allowDesktopSurface && isRequireCall(init, DESKTOP_SURFACE_SYNC_PATH_RE)) {
-          context.report({ node: init, messageId: 'disallowDesktopSurfaceSync' });
+        // Destructuring from `import * as RN from 'react-native'` / `const RN = require('react-native')`
+        if (init.type === 'Identifier' && rnNamespaceNames.has(init.name)) {
+          if (node.id.type === 'ObjectPattern') {
+            inspectReactNativeObjectPattern(node.id);
+          }
           return;
         }
 
         // Destructuring Alert.alert
-        if (!allowAlert && isAlertObject(init) && node.id.type === 'ObjectPattern') {
-          for (const prop of node.id.properties) {
-            if (prop.type === 'Property' && getObjectPropertyKeyName(prop) === 'alert') {
-              context.report({ node: prop, messageId: 'disallowAlert' });
-            }
-          }
+        if (isAlertObject(init) && node.id.type === 'ObjectPattern') {
+          inspectAlertObjectPattern(node.id);
         }
 
-        // Destructuring or binding useTheme()
-        if (!allowDesktopSurface && isUseThemeCall(init)) {
-          if (node.id.type === 'Identifier') {
-            themeContextVars.add(node.id.name);
-          } else if (node.id.type === 'ObjectPattern') {
-            for (const prop of node.id.properties) {
-              if (prop.type !== 'Property') {
-                continue;
-              }
-              const keyName = getObjectPropertyKeyName(prop);
-              if (keyName === 'surface' || keyName === 'desktopSurface') {
-                context.report({ node: prop, messageId: 'disallowRawDesktopSurface' });
-              } else if (keyName === 'theme') {
-                if (prop.value.type === 'Identifier') {
-                  themeObjectVars.add(prop.value.name);
-                } else if (prop.value.type === 'ObjectPattern') {
-                  for (const nested of prop.value.properties) {
-                    if (nested.type === 'Property' && getObjectPropertyKeyName(nested) === 'surface') {
-                      context.report({ node: nested, messageId: 'disallowRawDesktopSurface' });
-                    }
-                  }
-                }
-              }
-            }
-          }
-        }
-
-        // Destructuring `surface` from a bound theme/context variable
-        if (
-          !allowDesktopSurface &&
-          init.type === 'Identifier' &&
-          (themeContextVars.has(init.name) || themeObjectVars.has(init.name)) &&
-          node.id.type === 'ObjectPattern'
-        ) {
-          for (const prop of node.id.properties) {
-            if (prop.type === 'Property' && getObjectPropertyKeyName(prop) === 'surface') {
-              context.report({ node: prop, messageId: 'disallowRawDesktopSurface' });
-            }
-          }
-        }
-
-        // Destructuring `desktopSurface` from any object outside Settings sync
+        // Raw desktop `surface` / `desktopSurface` destructuring outside Settings sync
         if (!allowDesktopSurface && node.id.type === 'ObjectPattern') {
-          for (const prop of node.id.properties) {
-            if (prop.type === 'Property' && getObjectPropertyKeyName(prop) === 'desktopSurface') {
-              if (!isUseThemeCall(init)) {
-                context.report({ node: prop, messageId: 'disallowRawDesktopSurface' });
-              }
-            }
-          }
+          const allowMarkdownSurface = Boolean(
+            allowedMarkdownSurfaceInits &&
+              init.type === 'Identifier' &&
+              allowedMarkdownSurfaceInits.has(init.name),
+          );
+          inspectSurfaceDestructuring(node.id, allowMarkdownSurface);
         }
       },
 
@@ -468,29 +570,19 @@ const noRawPrimitivesRule = {
         }
 
         // Raw Alert.alert reference or call (direct, optional-chained, aliased, namespace, callback, .call/.bind)
-        if (!allowAlert && isAlertMethodMember(node)) {
+        if (isAlertMethodMember(node) && !isAlertAllowedAt(node)) {
           context.report({ node, messageId: 'disallowAlert' });
           return;
         }
 
-        // Raw desktop surface reads outside Settings sync
+        // Raw desktop `surface` / `desktopSurface` reads outside Settings sync
         if (!allowDesktopSurface) {
           if (propName === 'desktopSurface') {
             context.report({ node, messageId: 'disallowRawDesktopSurface' });
             return;
           }
-          if (propName === 'surface') {
-            if (
-              isUseThemeCall(obj) ||
-              (obj.type === 'Identifier' &&
-                (themeContextVars.has(obj.name) || themeObjectVars.has(obj.name))) ||
-              (obj.type === 'MemberExpression' &&
-                getMemberPropertyName(obj) === 'theme' &&
-                obj.object.type === 'Identifier' &&
-                themeContextVars.has(obj.object.name))
-            ) {
-              context.report({ node, messageId: 'disallowRawDesktopSurface' });
-            }
+          if (propName === 'surface' && !isDatasetSurfaceWriteTarget(node)) {
+            context.report({ node, messageId: 'disallowRawDesktopSurface' });
           }
         }
       },
@@ -508,6 +600,16 @@ const noRawPrimitivesRule = {
       CallExpression(node) {
         const callee = unwrapChain(node.callee);
         if (!callee) {
+          return;
+        }
+
+        const reqSource = getRequireSource(node);
+        if (reqSource !== null) {
+          if (!allowDesktopSurface && DESKTOP_SURFACE_SYNC_PATH_RE.test(reqSource)) {
+            context.report({ node, messageId: 'disallowDesktopSurfaceSync' });
+            return;
+          }
+          checkDeepReactNativeLibrary(reqSource, node);
           return;
         }
 

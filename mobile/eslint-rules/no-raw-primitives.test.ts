@@ -35,7 +35,7 @@ function lintCode(code: string, filename: string, cwd = '/repo/mobile') {
 
 describe('outpost/no-raw-primitives ESLint rule (ADR-0038 / #1223)', () => {
   describe('direct Modal imports from react-native', () => {
-    it('rejects Modal imports, aliased imports, re-exports, namespace reads, and require() outside the allowlist', () => {
+    it('rejects Modal imports, aliased imports, re-exports, namespace reads/destructuring, deep imports, and require() outside the allowlist', () => {
       const filename = '/repo/mobile/src/screens/example/ExampleScreen.tsx';
 
       const directImport = lintCode(
@@ -60,6 +60,27 @@ describe('outpost/no-raw-primitives ESLint rule (ADR-0038 / #1223)', () => {
       expect(namespaceUse).toHaveLength(1);
       expect(namespaceUse[0]?.messageId).toBe('disallowModal');
 
+      const namespaceDestructure = lintCode(
+        `import * as RN from 'react-native'; const { Modal } = RN; export const X = () => <Modal />;`,
+        filename,
+      );
+      expect(namespaceDestructure).toHaveLength(1);
+      expect(namespaceDestructure[0]?.messageId).toBe('disallowModal');
+
+      const deepImport = lintCode(
+        `import Modal from 'react-native/Libraries/Modal/Modal'; export const X = () => <Modal />;`,
+        filename,
+      );
+      expect(deepImport).toHaveLength(1);
+      expect(deepImport[0]?.messageId).toBe('disallowModal');
+
+      const deepRequire = lintCode(
+        `const Modal = require('react-native/Libraries/Modal/Modal'); export const X = Modal;`,
+        filename,
+      );
+      expect(deepRequire).toHaveLength(1);
+      expect(deepRequire[0]?.messageId).toBe('disallowModal');
+
       const requireUse = lintCode(
         `const { Modal } = require('react-native'); export const X = Modal;`,
         filename,
@@ -83,7 +104,7 @@ describe('outpost/no-raw-primitives ESLint rule (ADR-0038 / #1223)', () => {
       expect(windowsDisallowed[0]?.messageId).toBe('disallowModal');
     });
 
-    it('allows Modal in every explicitly documented ADR-0038 allowlisted host file', () => {
+    it('allows Modal in every explicitly documented ADR-0038 allowlisted host file and resolves nested cwd paths accurately', () => {
       const allowlistedFiles = [
         '/repo/mobile/src/surfaces/SwipeDismissSheet.tsx',
         '/repo/mobile/src/screens/contacts/ContactPhotoCropModal.tsx',
@@ -102,6 +123,22 @@ describe('outpost/no-raw-primitives ESLint rule (ADR-0038 / #1223)', () => {
         );
         expect(messages).toEqual([]);
       }
+
+      // Checkout nested inside a parent directory containing `mobile/src/` resolves against cwd cleanly.
+      const nestedAllowed = lintCode(
+        `import { Modal } from 'react-native'; export const X = () => <Modal />;`,
+        '/work/mobile/src/checkouts/outpost/mobile/src/surfaces/SwipeDismissSheet.tsx',
+        '/work/mobile/src/checkouts/outpost/mobile',
+      );
+      expect(nestedAllowed).toEqual([]);
+
+      const nestedDisallowed = lintCode(
+        `import { Modal } from 'react-native'; export const X = () => <Modal />;`,
+        '/work/mobile/src/checkouts/outpost/mobile/src/screens/foo/FooScreen.tsx',
+        '/work/mobile/src/checkouts/outpost/mobile',
+      );
+      expect(nestedDisallowed).toHaveLength(1);
+      expect(nestedDisallowed[0]?.messageId).toBe('disallowModal');
     });
 
     it('does not flag unrelated Modal imports from third-party or local modules', () => {
@@ -114,7 +151,7 @@ describe('outpost/no-raw-primitives ESLint rule (ADR-0038 / #1223)', () => {
   });
 
   describe('ActionSheetIOS from react-native', () => {
-    it('bans ActionSheetIOS everywhere (imports, namespace access, and require)', () => {
+    it('bans ActionSheetIOS everywhere (imports, namespace access/destructuring, deep imports, and require)', () => {
       const files = [
         '/repo/mobile/src/screens/example/ExampleScreen.tsx',
         '/repo/mobile/src/surfaces/SwipeDismissSheet.tsx',
@@ -134,6 +171,20 @@ describe('outpost/no-raw-primitives ESLint rule (ADR-0038 / #1223)', () => {
         expect(ns).toHaveLength(1);
         expect(ns[0]?.messageId).toBe('disallowActionSheetIOS');
 
+        const nsDestructure = lintCode(
+          `import * as RN from 'react-native'; const { ActionSheetIOS } = RN; export const f = ActionSheetIOS;`,
+          filename,
+        );
+        expect(nsDestructure).toHaveLength(1);
+        expect(nsDestructure[0]?.messageId).toBe('disallowActionSheetIOS');
+
+        const deep = lintCode(
+          `import ActionSheetIOS from 'react-native/Libraries/ActionSheetIOS/ActionSheetIOS'; export const f = ActionSheetIOS;`,
+          filename,
+        );
+        expect(deep).toHaveLength(1);
+        expect(deep[0]?.messageId).toBe('disallowActionSheetIOS');
+
         const cjs = lintCode(
           `const { ActionSheetIOS } = require('react-native'); export const f = ActionSheetIOS;`,
           filename,
@@ -145,7 +196,7 @@ describe('outpost/no-raw-primitives ESLint rule (ADR-0038 / #1223)', () => {
   });
 
   describe('raw Alert.alert calls', () => {
-    it('rejects direct, aliased, optional-chained, namespace, and destructured Alert.alert calls outside the allowlist', () => {
+    it('rejects direct, aliased, optional-chained, namespace, destructured, callback-passed, and deep-imported Alert.alert outside the allowlist', () => {
       const filename = '/repo/mobile/src/screens/settings/StorageScreen.tsx';
 
       const direct = lintCode(
@@ -190,6 +241,20 @@ describe('outpost/no-raw-primitives ESLint rule (ADR-0038 / #1223)', () => {
       expect(namespace).toHaveLength(1);
       expect(namespace[0]?.messageId).toBe('disallowAlert');
 
+      const namespaceDestructure = lintCode(
+        `import * as RN from 'react-native'; const { Alert: RNAlert } = RN; export function confirm() { RNAlert.alert('Delete?'); }`,
+        filename,
+      );
+      expect(namespaceDestructure).toHaveLength(1);
+      expect(namespaceDestructure[0]?.messageId).toBe('disallowAlert');
+
+      const deepImport = lintCode(
+        `import Alert from 'react-native/Libraries/Alert/Alert'; export const f = Alert;`,
+        filename,
+      );
+      expect(deepImport).toHaveLength(1);
+      expect(deepImport[0]?.messageId).toBe('disallowAlert');
+
       const cjs = lintCode(
         `const { Alert } = require('react-native'); export function confirm() { Alert.alert('Delete?'); }`,
         filename,
@@ -205,18 +270,26 @@ describe('outpost/no-raw-primitives ESLint rule (ADR-0038 / #1223)', () => {
       expect(callbackPass[0]?.messageId).toBe('disallowAlert');
     });
 
-    it('allows Alert.alert ONLY in SwipeDismissSheet.tsx (confirmDiscardChanges) and shares/trash-impact.ts', () => {
-      const allowed = [
-        '/repo/mobile/src/surfaces/SwipeDismissSheet.tsx',
+    it('allows Alert.alert ONLY inside confirmDiscardChanges in SwipeDismissSheet.tsx and in shares/trash-impact.ts', () => {
+      const allowedTrashImpact = lintCode(
+        `import { Alert } from 'react-native'; export function ask() { Alert.alert('Title', 'Body'); }`,
         '/repo/mobile/src/shares/trash-impact.ts',
-      ];
-      for (const file of allowed) {
-        const messages = lintCode(
-          `import { Alert } from 'react-native'; export function ask() { Alert.alert('Title', 'Body'); }`,
-          file,
-        );
-        expect(messages).toEqual([]);
-      }
+      );
+      expect(allowedTrashImpact).toEqual([]);
+
+      const allowedConfirmDiscard = lintCode(
+        `import { Alert } from 'react-native'; export function confirmDiscardChanges() { return new Promise((resolve) => { Alert.alert('Discard?'); resolve(false); }); }`,
+        '/repo/mobile/src/surfaces/SwipeDismissSheet.tsx',
+      );
+      expect(allowedConfirmDiscard).toEqual([]);
+
+      // Alert.alert in SwipeDismissSheet.tsx OUTSIDE confirmDiscardChanges must fail!
+      const disallowedElsewhereInSheet = lintCode(
+        `import { Alert } from 'react-native'; export function SwipeDismissSheet() { Alert.alert('Oops'); return null; }`,
+        '/repo/mobile/src/surfaces/SwipeDismissSheet.tsx',
+      );
+      expect(disallowedElsewhereInSheet).toHaveLength(1);
+      expect(disallowedElsewhereInSheet[0]?.messageId).toBe('disallowAlert');
 
       // Other Modal-allowlisted files are NOT automatically allowlisted for Alert.alert.
       const disallowedInModalHost = lintCode(
@@ -229,7 +302,7 @@ describe('outpost/no-raw-primitives ESLint rule (ADR-0038 / #1223)', () => {
   });
 
   describe('raw desktop surface / useDesktopSurfaceSync boundary (ADR-0035 / ADR-0038)', () => {
-    it('rejects desktop-surface-sync imports, useDesktopSurfaceSync calls, theme.surface, and desktopSurface reads outside Settings sync', () => {
+    it('rejects desktop-surface-sync imports, useDesktopSurfaceSync calls, theme.surface, desktopSurface, and server preferences .surface reads outside Settings sync', () => {
       const filename = '/repo/mobile/src/screens/notes/NotesScreen.tsx';
 
       const syncImport = lintCode(
@@ -266,6 +339,35 @@ describe('outpost/no-raw-primitives ESLint rule (ADR-0038 / #1223)', () => {
       expect(directCallSurface).toHaveLength(1);
       expect(directCallSurface[0]?.messageId).toBe('disallowRawDesktopSurface');
 
+      // Real runtime escape hatch: reading ServerPreferences.surface from preferences queries / hooks
+      const optionalPrefsSurface = lintCode(
+        `export function S(preferences) { return preferences?.surface; }`,
+        filename,
+      );
+      expect(optionalPrefsSurface).toHaveLength(1);
+      expect(optionalPrefsSurface[0]?.messageId).toBe('disallowRawDesktopSurface');
+
+      const externalLookupsPrefsSurface = lintCode(
+        `export function S() { return useExternalLookupsState().preferences?.surface; }`,
+        filename,
+      );
+      expect(externalLookupsPrefsSurface).toHaveLength(1);
+      expect(externalLookupsPrefsSurface[0]?.messageId).toBe('disallowRawDesktopSurface');
+
+      const destructuredPrefsSurface = lintCode(
+        `export function S(prefs) { const { surface } = prefs; return surface; }`,
+        filename,
+      );
+      expect(destructuredPrefsSurface).toHaveLength(1);
+      expect(destructuredPrefsSurface[0]?.messageId).toBe('disallowRawDesktopSurface');
+
+      const destructuredWithFallback = lintCode(
+        `export function S(preferences) { const { surface = 'flat' } = preferences ?? {}; return surface; }`,
+        filename,
+      );
+      expect(destructuredWithFallback).toHaveLength(1);
+      expect(destructuredWithFallback[0]?.messageId).toBe('disallowRawDesktopSurface');
+
       const desktopSurfaceProp = lintCode(
         `export function S(prefs) { return prefs.desktopSurface; }`,
         filename,
@@ -288,12 +390,32 @@ describe('outpost/no-raw-primitives ESLint rule (ADR-0038 / #1223)', () => {
       expect(exportAllSync[0]?.messageId).toBe('disallowDesktopSurfaceSync');
     });
 
-    it('allows effectiveSurface everywhere and allows desktop-surface-sync only inside the documented Settings sync boundary', () => {
+    it('allows effectiveSurface everywhere, dataset.surface DOM writes, MarkdownEditorSurface adapters, and desktop-surface-sync inside the Settings sync boundary', () => {
       const normalScreen = lintCode(
         `import { useTheme } from '@/theme'; export function S() { const { theme, effectiveSurface } = useTheme(); return effectiveSurface === 'flat' ? theme.colors.bgCanvas : theme.colors.bgSubtle; }`,
         '/repo/mobile/src/screens/notes/NotesScreen.tsx',
       );
       expect(normalScreen).toEqual([]);
+
+      const domDatasetWrite = lintCode(
+        `export function applyTokens(root, tokens) { root.dataset.surface = tokens.surfaceStyle; }`,
+        '/repo/mobile/src/markdown-editor/MarkdownEditorDom.tsx',
+      );
+      expect(domDatasetWrite).toEqual([]);
+
+      const markdownAdapter = lintCode(
+        `export function make(deps, config) { const { surface } = deps; const { surface: cfgSurface } = config; return [surface, cfgSurface]; }`,
+        '/repo/mobile/src/markdown-editor/dom-adapters.ts',
+      );
+      expect(markdownAdapter).toEqual([]);
+
+      // Even inside dom-adapters.ts, reading prefs.surface is still disallowed!
+      const prefsLeakInAdapter = lintCode(
+        `export function leak(prefs) { return prefs.surface; }`,
+        '/repo/mobile/src/markdown-editor/dom-adapters.ts',
+      );
+      expect(prefsLeakInAdapter).toHaveLength(1);
+      expect(prefsLeakInAdapter[0]?.messageId).toBe('disallowRawDesktopSurface');
 
       const allowlistedSyncFiles = [
         '/repo/mobile/src/theme/desktop-surface-sync.tsx',
@@ -306,7 +428,7 @@ describe('outpost/no-raw-primitives ESLint rule (ADR-0038 / #1223)', () => {
       ];
       for (const file of allowlistedSyncFiles) {
         const messages = lintCode(
-          `import { useDesktopSurfaceSync } from '../theme/desktop-surface-sync'; export function Sync() { const { desktopSurface } = useDesktopSurfaceSync(); return desktopSurface; }`,
+          `import { useDesktopSurfaceSync } from '../theme/desktop-surface-sync'; export function Sync(prefs) { const { desktopSurface } = useDesktopSurfaceSync(); return prefs.surface ?? desktopSurface; }`,
           file,
         );
         expect(messages).toEqual([]);

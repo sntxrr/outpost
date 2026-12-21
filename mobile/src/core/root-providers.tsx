@@ -66,8 +66,8 @@ import {
 } from '../navigation/link-router';
 import {
   ForegroundPushBannerHost,
-  NOTIFICATION_TAP_TOAST_ID,
   OsBadgeSyncBridge,
+  showNotificationTapToast,
   createDurablePushManagerPersistence,
   createExpoLocalNotificationTapSource,
   createNotificationTapRouter,
@@ -191,7 +191,7 @@ import {
   type SyncClock,
   type SyncTimerHandle,
 } from '../sync';
-import { ToastHost, closeToast, showToast } from '../surfaces';
+import { ToastHost, closeToast } from '../surfaces';
 import {
   ThemeProvider,
   useTheme,
@@ -3203,10 +3203,7 @@ export function RootProviders({
           customToast(toast);
           return;
         }
-        showToast({
-          id: NOTIFICATION_TAP_TOAST_ID,
-          message: toast.message,
-        });
+        showNotificationTapToast(toast);
       },
     });
 

@@ -1108,8 +1108,7 @@ describe('SyncIssuesSheet', () => {
         expect(tabletSheetStyle.borderRadius).toBe(0);
         expect(tabletSheetStyle.backgroundColor).toBe(tokens.bgCanvas);
         expect(tabletSheetStyle.borderColor).toBe(tokens.borderStrong);
-        expect(typeof tabletSheetStyle.height).toBe('number');
-        expect(tabletSheetStyle.height).toBeGreaterThan(0);
+        expect(tabletSheetStyle.height).toBe(460);
         expect(itemRowStyle.backgroundColor).toBe(tokens.bgCanvas);
         expect(itemRowStyle.borderRadius).toBe(0);
         expect(itemRowStyle.borderBottomWidth).toBe(1);
@@ -1136,8 +1135,7 @@ describe('SyncIssuesSheet', () => {
         expect(phoneSheetStyle.borderTopLeftRadius).toBe(16);
         expect(phoneSheetStyle.borderTopRightRadius).toBe(16);
         expect(phoneSheetStyle.backgroundColor).toBe(tokens.bgCanvas);
-        expect(typeof phoneSheetStyle.height).toBe('number');
-        expect(phoneSheetStyle.height).toBeGreaterThan(0);
+        expect(phoneSheetStyle.height).toBe(460);
         expect(phoneItemStyle.borderRadius).toBe(0);
         expect(phoneItemStyle.backgroundColor).toBe(tokens.bgCanvas);
         await phoneView.unmount();

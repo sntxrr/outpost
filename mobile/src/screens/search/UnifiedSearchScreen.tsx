@@ -534,7 +534,16 @@ export function UnifiedSearchScreen({
   const [notesFilters, setNotesFilters] = useState<NotesFilterState>(EMPTY_NOTES_FILTERS);
   const [driveFilters, setDriveFilters] = useState<DriveFilterState>(EMPTY_DRIVE_FILTERS);
 
-  const [pickerModal, setPickerModal] = useState<'book' | 'group' | 'calendar' | null>(null);
+  const [pickerSheet, setPickerSheet] = useState<{
+    readonly open: boolean;
+    readonly kind: 'book' | 'group' | 'calendar';
+  }>({ open: false, kind: 'calendar' });
+  const openPickerSheet = useCallback((kind: 'book' | 'group' | 'calendar') => {
+    setPickerSheet({ open: true, kind });
+  }, []);
+  const closePickerSheet = useCallback(() => {
+    setPickerSheet((prev) => (prev.open ? { ...prev, open: false } : prev));
+  }, []);
   const [customDatePickerTarget, setCustomDatePickerTarget] = useState<'start' | 'end' | null>(
     null,
   );
@@ -2234,26 +2243,32 @@ export function UnifiedSearchScreen({
           groupId: keepsGroup ? prev.groupId : null,
         };
       });
-      setPickerModal(null);
+      closePickerSheet();
     },
-    [groupsByBook],
+    [closePickerSheet, groupsByBook],
   );
 
-  const handleSelectGroupFilter = useCallback((groupId: string | null) => {
-    setContactsFilters((prev) => ({
-      ...prev,
-      groupId,
-    }));
-    setPickerModal(null);
-  }, []);
+  const handleSelectGroupFilter = useCallback(
+    (groupId: string | null) => {
+      setContactsFilters((prev) => ({
+        ...prev,
+        groupId,
+      }));
+      closePickerSheet();
+    },
+    [closePickerSheet],
+  );
 
-  const handleSelectCalendarFilter = useCallback((calendarId: string | null) => {
-    setCalendarFilters((prev) => ({
-      ...prev,
-      calendarId,
-    }));
-    setPickerModal(null);
-  }, []);
+  const handleSelectCalendarFilter = useCallback(
+    (calendarId: string | null) => {
+      setCalendarFilters((prev) => ({
+        ...prev,
+        calendarId,
+      }));
+      closePickerSheet();
+    },
+    [closePickerSheet],
+  );
 
   const handleBackFromDetail = useCallback(() => {
     setIsDetailOpen(false);
@@ -4019,7 +4034,7 @@ export function UnifiedSearchScreen({
           >
             <Pressable
               testID="unified-search-filter-address-book"
-              onPress={() => setPickerModal('book')}
+              onPress={() => openPickerSheet('book')}
               accessibilityRole="button"
               accessibilityLabel={
                 selectedBook ? `Address Book: ${selectedBook.name}` : 'Address Book'
@@ -4059,7 +4074,7 @@ export function UnifiedSearchScreen({
 
             <Pressable
               testID="unified-search-filter-contact-group"
-              onPress={() => setPickerModal('group')}
+              onPress={() => openPickerSheet('group')}
               accessibilityRole="button"
               accessibilityLabel={
                 selectedGroup ? `Contact Group: ${selectedGroup.name}` : 'Contact Group'
@@ -4110,7 +4125,7 @@ export function UnifiedSearchScreen({
             >
               <Pressable
                 testID="unified-search-filter-calendar"
-                onPress={() => setPickerModal('calendar')}
+                onPress={() => openPickerSheet('calendar')}
                 accessibilityRole="button"
                 accessibilityLabel={
                   selectedCalendar ? `Calendar: ${selectedCalendar.name}` : 'Calendar'
@@ -4456,16 +4471,16 @@ export function UnifiedSearchScreen({
 
       {/* Address Book / Contact Group / Calendar filter picker sheet */}
       <SwipeDismissSheet
-        visible={pickerModal !== null}
-        onDismiss={() => setPickerModal(null)}
+        visible={pickerSheet.open}
+        onDismiss={closePickerSheet}
         maxHeightRatio={0.7}
         tabletMaxWidth={380}
         backdropAccessibilityLabel="Close picker"
         testID="unified-search-picker-modal"
         sheetTestID={
-          pickerModal === 'book'
+          pickerSheet.kind === 'book'
             ? 'unified-search-book-picker'
-            : pickerModal === 'group'
+            : pickerSheet.kind === 'group'
               ? 'unified-search-group-picker'
               : 'unified-search-calendar-picker'
         }
@@ -4476,26 +4491,20 @@ export function UnifiedSearchScreen({
             { borderBottomColor: colors.borderHairline },
           ]}
         >
-          <Text style={[typography.heading, { color: colors.textPrimary }]}>
-            {pickerModal === 'book'
+          <Text
+            accessibilityRole="header"
+            style={[typography.heading, { color: colors.textPrimary }]}
+          >
+            {pickerSheet.kind === 'book'
               ? 'Address Book'
-              : pickerModal === 'group'
+              : pickerSheet.kind === 'group'
                 ? 'Contact Group'
                 : 'Calendar'}
           </Text>
-          <Pressable
-            testID="unified-search-picker-close"
-            onPress={() => setPickerModal(null)}
-            accessibilityRole="button"
-            accessibilityLabel="Close picker"
-            style={styles.iconButton}
-          >
-            <X size={18} color={colors.textPrimary} />
-          </Pressable>
         </View>
 
         <SwipeDismissSheetScrollView style={styles.pickerList}>
-          {pickerModal === 'book' ? (
+          {pickerSheet.kind === 'book' ? (
             <>
               <Pressable
                 testID="unified-search-book-option-all"
@@ -4540,7 +4549,7 @@ export function UnifiedSearchScreen({
                 </Pressable>
               ))}
             </>
-          ) : pickerModal === 'group' ? (
+          ) : pickerSheet.kind === 'group' ? (
             <>
               <Pressable
                 testID="unified-search-group-option-all"
