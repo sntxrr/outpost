@@ -68,7 +68,7 @@ test.describe('Unified Workspace Header search on desktop', () => {
     const initialCommandOptions = initialCommandsGroup.getByRole('option');
     await expect(initialCommandOptions.first()).toBeVisible();
     const initialCommandCount = await initialCommandOptions.count();
-    expect(initialCommandCount).toBeGreaterThanOrEqual(3);
+    expect(initialCommandCount).toBeGreaterThanOrEqual(2);
     for (let i = 0; i < initialCommandCount; i += 1) {
       await expect(initialCommandOptions.nth(i).locator('svg')).toHaveCount(1);
       await expect(initialCommandOptions.nth(i).locator('svg.lucide-command')).toHaveCount(0);
@@ -97,11 +97,11 @@ test.describe('Unified Workspace Header search on desktop', () => {
     await searchInput.fill('>');
     const commandModeGroup = dropdown.getByRole('group', { name: 'Commands', exact: true });
     await expect(commandModeGroup.getByRole('option', { name: 'Hide App Drawer' })).toBeVisible();
-    await expect(commandModeGroup.getByRole('option', { name: 'Toggle navigation rail' })).toBeVisible();
+    await expect(commandModeGroup.getByRole('option', { name: 'Toggle navigation rail' })).toHaveCount(0);
     await expect(commandModeGroup.getByRole('option', { name: 'Keyboard shortcuts' })).toBeVisible();
     const commandModeOptions = commandModeGroup.getByRole('option');
     const commandModeCount = await commandModeOptions.count();
-    expect(commandModeCount).toBeGreaterThanOrEqual(3);
+    expect(commandModeCount).toBeGreaterThanOrEqual(2);
     for (let i = 0; i < commandModeCount; i += 1) {
       await expect(commandModeOptions.nth(i).locator('svg')).toHaveCount(1);
       await expect(commandModeOptions.nth(i).locator('svg.lucide-command')).toHaveCount(0);
