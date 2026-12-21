@@ -32,7 +32,7 @@ import {
   useWarmDomHostSlot,
   useWarmDomLifecycle,
 } from '@/editor-dom';
-import { useResponsiveLayout } from '@/layout';
+import { useBottomChromeInset, useResponsiveLayout } from '@/layout';
 import { openInAppLink } from '@/navigation';
 import { DriveFilePickerSheet } from '@/screens/drive/DriveFilePickerSheet';
 import type { DriveUploadPickers } from '@/screens/drive/device-upload-pickers';
@@ -130,7 +130,37 @@ export interface MarkdownEditorSheetProps {
   readonly initialMode?: EditorMode;
   readonly readOnly?: boolean;
   readonly showHeader?: boolean;
+  /**
+   * Whether to wrap the editor in its own tablet Work Surface card (`bgChrome`
+   * surround, outer margin, rounded border, and shadow). Defaults to `showHeader`:
+   * `true` for standalone full-screen sheets (such as the Task description modal)
+   * and `false` when embedded inside an existing Work Surface (`NoteEditorPane`,
+   * `ScratchpadView`, `NoteOverlayPane`, `WorkbenchDrawer`, `MarkdownFilePreview`).
+   */
+  readonly framed?: boolean;
+  /**
+   * Optional maximum reading width (in px/pt) applied to the prose column inside
+   * CodeMirror while keeping the editor canvas and formatting bar full-bleed.
+   */
+  readonly contentMaxWidth?: number;
   readonly applyTopSafeArea?: boolean;
+  /**
+   * Overrides whether `MarkdownFormattingBar` pads its resting bottom edge with
+   * `insets.bottom` when the keyboard is closed. Defaults to the inverse of the
+   * enclosing `BottomChromeInsetProvider`'s `consumesBottomSafeArea`.
+   */
+  readonly applyBottomSafeArea?: boolean;
+  /**
+   * Explicit override for `<KeyboardStickyView>`'s `opened` offset. When
+   * omitted, computed from `BottomChromeInsetProvider` + any tablet inset
+   * margin + `extraBottomOffset`.
+   */
+  readonly toolbarOpenedOffset?: number;
+  /**
+   * Additional distance (in pt/dp) reserved by sibling UI rendered below this
+   * editor inside the same column (e.g. a bottom template chip).
+   */
+  readonly extraBottomOffset?: number;
   readonly showFormattingBar?: boolean;
   readonly autocompleteSuggestions?: MarkdownAutocompleteSuggestions;
   readonly onChangeMarkdown?: (markdown: string) => void;
@@ -229,7 +259,12 @@ export const MarkdownEditorSheet = forwardRef<
     initialMode = 'styled',
     readOnly = false,
     showHeader = true,
+    framed,
+    contentMaxWidth,
     applyTopSafeArea = true,
+    applyBottomSafeArea,
+    toolbarOpenedOffset,
+    extraBottomOffset = 0,
     showFormattingBar = true,
     autocompleteSuggestions,
     onChangeMarkdown,
@@ -287,6 +322,7 @@ export const MarkdownEditorSheet = forwardRef<
     isOfflineProp !== undefined ? isOfflineProp : coreRuntime?.reachability.status === 'offline';
   const layout = useResponsiveLayout();
   const insets = useSafeAreaInsets();
+  const bottomChromeInset = useBottomChromeInset();
   const keyboardHeight = useKeyboardState((state) => (state.isVisible ? state.height : 0));
 
   const domRef = useRef<MarkdownEditorDomRef | null>(null);
@@ -321,6 +357,21 @@ export const MarkdownEditorSheet = forwardRef<
 
   const resolvedSurface = layout.isPhone ? 'phone' : theme.savedSurface;
   const activeSurfaceMetrics = surfaceMetrics[resolvedSurface];
+  const resolvedFramed = framed ?? showHeader;
+  const isInsetTablet = resolvedFramed && !layout.isPhone && activeSurfaceMetrics.workSurfaceMargin > 0;
+  const insetTabletBottomMargin = isInsetTablet ? activeSurfaceMetrics.workSurfaceMargin : 0;
+  const resolvedToolbarOpenedOffset =
+    toolbarOpenedOffset ??
+    bottomChromeInset.height + insetTabletBottomMargin + extraBottomOffset;
+  const resolvedApplyBottomSafeArea =
+    applyBottomSafeArea ??
+    (!bottomChromeInset.consumesBottomSafeArea &&
+      bottomChromeInset.height === 0 &&
+      insetTabletBottomMargin === 0);
+  const domKeyboardInset =
+    keyboardHeight > 0
+      ? Math.max(0, Math.round(keyboardHeight - resolvedToolbarOpenedOffset))
+      : 0;
 
   const themeTokens = useMemo(
     () => resolveMarkdownDomThemeTokens(theme, layout.isPhone),
@@ -408,11 +459,11 @@ export const MarkdownEditorSheet = forwardRef<
     if (!recovered) {
       pushDocumentToDom(latestPayloadRef.current);
     }
-    const inset = keyboardHeight > 0 ? Math.round(keyboardHeight) : 0;
+    const inset = domKeyboardInset;
     if (inset > 0) {
       safeDomCall((target) => target.setKeyboardInset?.(inset));
     }
-  }, [keyboardHeight, lifecycle, pushDocumentToDom, safeDomCall]);
+  }, [domKeyboardInset, lifecycle, pushDocumentToDom, safeDomCall]);
 
   // Sync incoming prop changes for docKey / external revision cleanly into DOM
   // without clobbering imperative `loadDocument()` calls when mode toggles.
@@ -937,12 +988,11 @@ export const MarkdownEditorSheet = forwardRef<
 
   // Forward native keyboard overlap into DOM so autocomplete flips cleanly above keyboard.
   // `editorFill` already reserves `paddingBottom: 46` for `MarkdownFormattingBar`, so the
-  // remaining overlap covered by keyboard + bar equals `keyboardHeight`.
+  // remaining overlap inside the editor equals `keyboardHeight` minus bottom chrome offset.
   useEffect(() => {
     if (!lifecycle.domReady) return;
-    const totalInset = keyboardHeight > 0 ? Math.round(keyboardHeight) : 0;
-    safeDomCall((target) => target.setKeyboardInset?.(totalInset));
-  }, [keyboardHeight, lifecycle.domReady, safeDomCall]);
+    safeDomCall((target) => target.setKeyboardInset?.(domKeyboardInset));
+  }, [domKeyboardInset, lifecycle.domReady, safeDomCall]);
 
   useEffect(() => {
     onMetricsChange?.({
@@ -1180,11 +1230,11 @@ export const MarkdownEditorSheet = forwardRef<
   );
 
   const { colors, radii, spacing, typography, shadows } = theme;
-  const sheetShadow = activeSurfaceMetrics.workSurfaceUsesShadow
-    ? shadowTokenToStyle(shadows.shadowSheet)
-    : undefined;
-  const isInsetTablet = !layout.isPhone && activeSurfaceMetrics.workSurfaceMargin > 0;
-  const isCardedInset = resolvedSurface === 'inset';
+  const sheetShadow =
+    resolvedFramed && activeSurfaceMetrics.workSurfaceUsesShadow
+      ? shadowTokenToStyle(shadows.shadowSheet)
+      : undefined;
+  const isCardedInset = resolvedFramed && resolvedSurface === 'inset';
 
   const headerNode = showHeader ? (
     <View
@@ -1337,7 +1387,7 @@ export const MarkdownEditorSheet = forwardRef<
             backgroundColor: colors.bgCanvas,
             margin: isInsetTablet ? activeSurfaceMetrics.workSurfaceMargin : 0,
             borderRadius: isInsetTablet ? activeSurfaceMetrics.workSurfaceRadius : 0,
-            borderWidth: activeSurfaceMetrics.workSurfaceBorderWidth,
+            borderWidth: resolvedFramed ? activeSurfaceMetrics.workSurfaceBorderWidth : 0,
             borderColor: colors.borderHairline,
           },
           sheetShadow,
@@ -1393,6 +1443,7 @@ export const MarkdownEditorSheet = forwardRef<
                   onItemLinkLongPress={handleItemLinkLongPress}
                   onRequestAttach={handleRequestAttach}
                   onOpenAttachment={handleOpenAttachment}
+                  contentMaxWidth={contentMaxWidth}
                   onSavePosition={handleSavePosition}
                 />
               ) : null}
@@ -1427,6 +1478,8 @@ export const MarkdownEditorSheet = forwardRef<
                 onOpenItemLink={handleToolbarItemLink}
                 onAttach={canAttach ? handleToolbarAttach : undefined}
                 onDismissKeyboard={handleDismissKeyboard}
+                openedOffset={resolvedToolbarOpenedOffset}
+                applyBottomSafeArea={resolvedApplyBottomSafeArea}
               />
             ) : null}
           </View>

@@ -352,6 +352,7 @@ export function NoteEditorPane({
   const [shareLinkOpen, setShareLinkOpen] = useState(false);
   const [addToTasksOpen, setAddToTasksOpen] = useState(false);
   const [templateMode, setTemplateMode] = useState<NoteTemplateSheetMode | null>(null);
+  const [templateChipHeight, setTemplateChipHeight] = useState(0);
   const [conflictDismissed, setConflictDismissed] = useState(false);
   const templateFromCommandRef = useRef(false);
   const hadTemplateCommandRef = useRef(false);
@@ -627,8 +628,10 @@ export function NoteEditorPane({
     onJumpToHeading: (heading: NoteOutlineHeading) => editorRef.current?.revealSourceAt?.(heading.from),
   };
 
+  const centeredContentStyle = maxWidth ? { maxWidth, width: '100%' as const, alignSelf: 'center' as const } : null;
+
   const editorColumn = (
-    <View style={[styles.column, maxWidth ? { maxWidth, width: '100%', alignSelf: 'center' } : null]}>
+    <View style={styles.column}>
       <View style={[styles.toolbar, { paddingHorizontal: horizontalPadding, paddingTop: spacing.xs }]}>
         <View style={styles.statusRow}>
           {snapshot.offline && exists ? <CloudOff size={13} color={colors.textMuted} strokeWidth={2} /> : null}
@@ -668,49 +671,51 @@ export function NoteEditorPane({
           radius={toolbarRadius}
         />
       </View>
-
-      <TextInput
-        ref={titleInputRef}
-        testID="note-title-input"
-        value={titleText}
-        onChangeText={(text) => {
-          setTitleText(text);
-          controller?.setTitleDraft(text);
-        }}
-        onFocus={() => setTitleFocused(true)}
-        onBlur={() => {
-          setTitleFocused(false);
-          void commitTitle(titleText);
-        }}
-        onSubmitEditing={() => {
-          void commitTitle(titleText);
-          editorRef.current?.focus('end');
-        }}
-        autoFocus={target.kind === 'new'}
-        editable={editable}
-        returnKeyType="next"
-        submitBehavior="submit"
-        autoCapitalize="sentences"
-        placeholder={UNTITLED_NOTE_PLACEHOLDER}
-        placeholderTextColor={colors.textMuted}
-        accessibilityLabel="Note title"
-        selectionColor={colors.accent}
-        style={[
-          layout.isCompactLandscape ? typography.title : typography.display,
-          styles.titleInput,
-          { color: colors.textPrimary, paddingHorizontal: horizontalPadding },
-        ]}
-      />
-      {snapshot.error ? (
-        <Text
-          testID="note-editor-error"
-          accessibilityRole="alert"
-          style={[typography.secondary, { color: colors.statusErr, paddingHorizontal: horizontalPadding }]}
-        >
-          {snapshot.error}
-        </Text>
-      ) : null}
       <HairlineDivider />
+
+      <View style={centeredContentStyle}>
+        <TextInput
+          ref={titleInputRef}
+          testID="note-title-input"
+          value={titleText}
+          onChangeText={(text) => {
+            setTitleText(text);
+            controller?.setTitleDraft(text);
+          }}
+          onFocus={() => setTitleFocused(true)}
+          onBlur={() => {
+            setTitleFocused(false);
+            void commitTitle(titleText);
+          }}
+          onSubmitEditing={() => {
+            void commitTitle(titleText);
+            editorRef.current?.focus('end');
+          }}
+          autoFocus={target.kind === 'new'}
+          editable={editable}
+          returnKeyType="next"
+          submitBehavior="submit"
+          autoCapitalize="sentences"
+          placeholder={UNTITLED_NOTE_PLACEHOLDER}
+          placeholderTextColor={colors.textMuted}
+          accessibilityLabel="Note title"
+          selectionColor={colors.accent}
+          style={[
+            layout.isCompactLandscape ? typography.title : typography.display,
+            styles.titleInput,
+            { color: colors.textPrimary, paddingHorizontal: horizontalPadding },
+          ]}
+        />
+        {snapshot.error ? (
+          <Text
+            testID="note-editor-error"
+            accessibilityRole="alert"
+            style={[typography.secondary, { color: colors.statusErr, paddingHorizontal: horizontalPadding }]}
+          >
+            {snapshot.error}
+          </Text>
+        ) : null}
+      </View>
 
       {snapshot.phase === 'missing' ? (
         <View testID="note-editor-missing" style={[styles.notice, { padding: spacing.lg, gap: spacing.sm }]}>
@@ -754,7 +759,14 @@ export function NoteEditorPane({
           initialMode={mode}
           readOnly={!editable}
           showHeader={false}
+          framed={false}
+          contentMaxWidth={maxWidth}
           applyTopSafeArea={false}
+          extraBottomOffset={
+            target.kind === 'new' && snapshot.phase === 'blank' && templatesEnabled && !isOffline
+              ? templateChipHeight
+              : 0
+          }
           autoFocus={target.kind === 'note'}
           host={host}
           apiClient={apiClient}
@@ -781,28 +793,35 @@ export function NoteEditorPane({
       )}
 
       {target.kind === 'new' && snapshot.phase === 'blank' && templatesEnabled && !isOffline ? (
-        <Pressable
-          testID="note-editor-new-from-template"
-          onPress={() =>
-            setTemplateMode({
-              kind: 'create',
-              parentId: target.parent?.id ?? null,
-            })
-          }
-          accessibilityRole="button"
-          style={({ pressed }) => [
-            styles.templateChip,
-            {
-              margin: horizontalPadding,
-              borderRadius: radii.pill,
-              borderColor: colors.borderStrong,
-              backgroundColor: pressed ? colors.bgHover : colors.bgElevated,
-            },
-          ]}
+        <View
+          onLayout={(event) => {
+            const next = Math.round(event.nativeEvent.layout.height);
+            setTemplateChipHeight((prev) => (prev === next ? prev : next));
+          }}
         >
-          <LayoutTemplate size={15} color={colors.textSecondary} strokeWidth={1.9} />
-          <Text style={[typography.caption, { color: colors.textPrimary }]}>New from template</Text>
-        </Pressable>
+          <Pressable
+            testID="note-editor-new-from-template"
+            onPress={() =>
+              setTemplateMode({
+                kind: 'create',
+                parentId: target.parent?.id ?? null,
+              })
+            }
+            accessibilityRole="button"
+            style={({ pressed }) => [
+              styles.templateChip,
+              {
+                margin: horizontalPadding,
+                borderRadius: radii.pill,
+                borderColor: colors.borderStrong,
+                backgroundColor: pressed ? colors.bgHover : colors.bgElevated,
+              },
+            ]}
+          >
+            <LayoutTemplate size={15} color={colors.textSecondary} strokeWidth={1.9} />
+            <Text style={[typography.caption, { color: colors.textPrimary }]}>New from template</Text>
+          </Pressable>
+        </View>
       ) : null}
     </View>
   );
@@ -1015,8 +1034,8 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
   },
   titleInput: {
-    paddingTop: 4,
-    paddingBottom: 8,
+    paddingTop: 12,
+    paddingBottom: 6,
   },
   editor: {
     flex: 1,

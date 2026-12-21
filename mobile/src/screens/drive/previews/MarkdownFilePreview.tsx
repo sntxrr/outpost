@@ -406,6 +406,7 @@ export function MarkdownFilePreview({
         readOnly={loaded.readOnly}
         autoFocus={!loaded.readOnly}
         showHeader={false}
+        framed={!embedded}
         initialMode={mode}
         onModeChange={setMode}
         host={host}

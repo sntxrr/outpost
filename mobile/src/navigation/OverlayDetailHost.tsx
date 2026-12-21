@@ -40,7 +40,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { scheduleOnRN } from 'react-native-worklets';
 
 import { useOptionalCoreRuntime, useOptionalMobileRuntime } from '../core';
-import { useResponsiveLayout } from '../layout';
+import { BottomChromeInsetProvider, useResponsiveLayout } from '../layout';
 import { CALENDAR_QUERY_KEYS } from '../screens/calendar/query-keys';
 import { TASKS_QUERY_KEYS } from '../screens/tasks/query-keys';
 import type { CacheStore, DurableNotesStagingStore } from '../storage';
@@ -1705,6 +1705,19 @@ export function OverlayDetailHost({
     [topEntry, onNavigateToApp],
   );
 
+  const [tabletBottomGap, setTabletBottomGap] = useState(0);
+  const tabletRootHeightRef = useRef(0);
+  const tabletSheetBottomRef = useRef(0);
+
+  const recomputeTabletBottomGap = useCallback(() => {
+    const rootH = tabletRootHeightRef.current;
+    const sheetBottom = tabletSheetBottomRef.current;
+    if (rootH > 0 && sheetBottom > 0) {
+      const next = Math.max(0, Math.round(rootH - sheetBottom));
+      setTabletBottomGap((prev) => (prev === next ? prev : next));
+    }
+  }, []);
+
   // Android hardware Back unwinds one overlay detail at a time.
   useEffect(() => {
     if (stack.length === 0) {
@@ -1876,6 +1889,10 @@ export function OverlayDetailHost({
       <View
         testID="overlay-detail-host"
         accessibilityViewIsModal
+        onLayout={(event) => {
+          tabletRootHeightRef.current = event.nativeEvent.layout.height;
+          recomputeTabletBottomGap();
+        }}
         style={[
           styles.tabletOverlayRoot,
           {
@@ -1895,6 +1912,11 @@ export function OverlayDetailHost({
         />
         <View
           testID="overlay-detail-tablet-sheet"
+          onLayout={(event) => {
+            tabletSheetBottomRef.current =
+              event.nativeEvent.layout.y + event.nativeEvent.layout.height;
+            recomputeTabletBottomGap();
+          }}
           style={[
             styles.tabletSheet,
             tabletSurfaceStyle,
@@ -1910,12 +1932,17 @@ export function OverlayDetailHost({
             ]}
           >
             {headerBar}
-            <View
-              testID="overlay-detail-content"
-              style={[styles.contentArea, { backgroundColor: colors.bgCanvas }]}
+            <BottomChromeInsetProvider
+              height={tabletBottomGap > 0 ? tabletBottomGap : Math.max(24, insets.bottom)}
+              consumesBottomSafeArea
             >
-              {bodyContent}
-            </View>
+              <View
+                testID="overlay-detail-content"
+                style={[styles.contentArea, { backgroundColor: colors.bgCanvas }]}
+              >
+                {bodyContent}
+              </View>
+            </BottomChromeInsetProvider>
           </View>
         </View>
       </View>
@@ -1941,18 +1968,23 @@ export function OverlayDetailHost({
             {headerBar}
           </View>
         </GestureDetector>
-        <View
-          testID="overlay-detail-content"
-          style={[
-            styles.contentArea,
-            {
-              paddingLeft: insets.left,
-              paddingRight: insets.right,
-            },
-          ]}
+        <BottomChromeInsetProvider
+          height={insets.bottom}
+          consumesBottomSafeArea={insets.bottom > 0}
         >
-          {bodyContent}
-        </View>
+          <View
+            testID="overlay-detail-content"
+            style={[
+              styles.contentArea,
+              {
+                paddingLeft: insets.left,
+                paddingRight: insets.right,
+              },
+            ]}
+          >
+            {bodyContent}
+          </View>
+        </BottomChromeInsetProvider>
       </View>
     </Animated.View>
   );

@@ -17,6 +17,7 @@ import {
 } from 'lucide-react-native';
 import React, { useState } from 'react';
 import {
+  Platform,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -67,6 +68,13 @@ export interface MarkdownFormattingBarProps {
   readonly onAttach?: () => void;
   readonly onDismissKeyboard: () => void;
   readonly openedOffset?: number;
+  /**
+   * Whether to pad the bottom of the resting bar with `insets.bottom` when the
+   * keyboard is closed. Set `false` when an ancestor (such as `BottomTabBar`,
+   * `OverlayDetailHost`, or `SafeAreaView`) already accounts for the bottom
+   * safe area so the bar does not render double-height.
+   */
+  readonly applyBottomSafeArea?: boolean;
   readonly testID?: string;
 }
 
@@ -92,11 +100,13 @@ export function MarkdownFormattingBar({
   onAttach,
   onDismissKeyboard,
   openedOffset = 0,
+  applyBottomSafeArea = true,
   testID = 'markdown-formatting-bar',
 }: MarkdownFormattingBarProps) {
   const layout = useResponsiveLayout();
   const insets = useSafeAreaInsets();
   const keyboardVisible = useKeyboardState((state) => state.isVisible);
+  const keyboardHeight = useKeyboardState((state) => state.height);
   const { theme } = useTheme();
   const { colors, radii, spacing, typography } = theme;
 
@@ -105,7 +115,18 @@ export function MarkdownFormattingBar({
   const barHeight = isCompact ? MARKDOWN_BAR_COMPACT_HEIGHT : MARKDOWN_BAR_HEIGHT;
   const buttonSize = isCompact ? 34 : 36;
   const iconSize = isCompact ? 16 : 18;
-  const closedBottomPadding = keyboardVisible ? 0 : insets.bottom;
+  const closedBottomPadding = keyboardVisible || !applyBottomSafeArea ? 0 : insets.bottom;
+  const effectiveOpenedOffset =
+    keyboardVisible && keyboardHeight > 0
+      ? Math.min(openedOffset, keyboardHeight)
+      : openedOffset;
+  // Seals the bottom seam behind the software keyboard whenever the bar is
+  // riding on top of a keyboard taller than the bottom chrome: 40pt on iOS
+  // tucks behind iOS 26's rounded top corners, and 8dp on Android prevents
+  // sub-pixel text slivers from peeking between the bar and the keyboard.
+  const showKeyboardSkirt =
+    keyboardVisible && (keyboardHeight === 0 || keyboardHeight > openedOffset);
+  const keyboardSkirtHeight = Platform.OS === 'ios' ? 40 : 8;
   const showWave3Tools = surface !== 'task';
 
   const runCommand = (
@@ -128,7 +149,7 @@ export function MarkdownFormattingBar({
   return (
     <KeyboardStickyView
       testID="markdown-formatting-sticky-view"
-      offset={{ closed: 0, opened: openedOffset }}
+      offset={{ closed: 0, opened: effectiveOpenedOffset }}
       style={styles.stickyHost}
     >
       {textStyleOpen ? (
@@ -606,11 +627,14 @@ export function MarkdownFormattingBar({
         </View>
       </View>
 
-      {keyboardVisible ? (
+      {showKeyboardSkirt ? (
         <View
           testID="markdown-formatting-keyboard-skirt"
           pointerEvents="none"
-          style={[styles.keyboardSkirt, { backgroundColor: colors.bgElevated }]}
+          style={[
+            styles.keyboardSkirt,
+            { backgroundColor: colors.bgElevated, height: keyboardSkirtHeight },
+          ]}
         />
       ) : null}
     </KeyboardStickyView>

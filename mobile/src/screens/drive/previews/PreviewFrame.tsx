@@ -4,6 +4,7 @@ import { ActivityIndicator, Modal, Pressable, StyleSheet, Text, View } from 'rea
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
 
+import { BottomChromeInsetProvider } from '@/layout';
 import { MODAL_SUPPORTED_ORIENTATIONS, shadowTokenToStyle } from '@/surfaces';
 import { chromeMetrics, useTheme } from '@/theme';
 
@@ -223,7 +224,16 @@ export function PreviewFrame({
           edges={overlayChrome ? ['left', 'right'] : media ? ['top', 'left', 'right'] : undefined}
           style={[styles.root, { backgroundColor: rootBg }]}
         >
-          {frameContent}
+          {!overlayChrome && !media ? (
+            <BottomChromeInsetProvider
+              height={insets.bottom}
+              consumesBottomSafeArea={insets.bottom > 0}
+            >
+              {frameContent}
+            </BottomChromeInsetProvider>
+          ) : (
+            frameContent
+          )}
         </SafeAreaView>
       </GestureHandlerRootView>
     </Modal>

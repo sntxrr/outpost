@@ -16,7 +16,12 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { subscribeNativeHardwareKeyShortcuts } from '../../modules/outpost-keyboard-shortcuts/src';
 import { useOfflineIndicatorSlot, useOptionalMobileRuntime } from '../core';
-import { useResponsiveLayout, WorkspaceWidthProvider } from '../layout';
+import {
+  BottomChromeInsetProvider,
+  useResponsiveLayout,
+  WorkspaceWidthProvider,
+  type BottomChromeInsetStore,
+} from '../layout';
 import type { CacheStore } from '../storage';
 import { surfaceMetrics, useTheme } from '../theme';
 import type { AppId, ShellRouteId } from './apps';
@@ -26,6 +31,7 @@ import {
   type ShellBadgeSnapshot,
 } from './badge-counts';
 import { BottomTabBar, type BottomTabBarProps } from './BottomTabBar';
+import { computePhoneBottomBarHeight } from './bottom-bar-metrics';
 import { NavLabelOverlay, type LongPressNavItem } from './NavLabelOverlay';
 import { NavigationRail, type NavigationRailProps } from './NavigationRail';
 import { OverlayDetailHost } from './OverlayDetailHost';
@@ -195,10 +201,17 @@ interface ShellChromeSlotsStore {
   readonly getPhoneBottomBar: (route: ShellRouteId) => React.ReactNode | null;
   readonly subscribePhoneBottomBar: (listener: () => void) => () => void;
 
+  readonly setPhoneBottomBarHeight: (height: number | null) => void;
+  readonly getPhoneBottomBarHeight: () => number | null;
+  readonly subscribePhoneBottomBarHeight: (listener: () => void) => () => void;
+
   readonly setMinimizeBar: (ownerId: string, node: React.ReactNode | null) => void;
   readonly clearMinimizeBar: (ownerId: string) => void;
   readonly getMinimizeBar: () => React.ReactNode | null;
   readonly subscribeMinimizeBar: (listener: () => void) => () => void;
+  readonly setMinimizeBarHeight: (height: number) => void;
+  readonly getMinimizeBarHeight: () => number;
+  readonly subscribeMinimizeBarHeight: (listener: () => void) => () => void;
 
   readonly setSearchTrigger: (
     ownerId: string,
@@ -213,9 +226,13 @@ interface ShellChromeSlotsStore {
 function createShellChromeSlotsStore(): ShellChromeSlotsStore {
   const bottomBarByRoute = new Map<ShellRouteId, OwnedNodeEntry>();
   const bottomBarListeners = new Set<() => void>();
+  let phoneBottomBarHeight: number | null = null;
+  const phoneBottomBarHeightListeners = new Set<() => void>();
 
   const minimizeStack: OwnedNodeEntry[] = [];
   const minimizeListeners = new Set<() => void>();
+  let minimizeBarHeight = 0;
+  const minimizeBarHeightListeners = new Set<() => void>();
 
   const searchStack: OwnedSearchEntry[] = [];
   const searchListeners = new Set<() => void>();
@@ -260,6 +277,21 @@ function createShellChromeSlotsStore(): ShellChromeSlotsStore {
         bottomBarListeners.delete(listener);
       };
     },
+    setPhoneBottomBarHeight: (next) => {
+      const normalized = next !== null && next > 0 ? Math.round(next) : null;
+      if (phoneBottomBarHeight === normalized) {
+        return;
+      }
+      phoneBottomBarHeight = normalized;
+      notify(phoneBottomBarHeightListeners);
+    },
+    getPhoneBottomBarHeight: () => phoneBottomBarHeight,
+    subscribePhoneBottomBarHeight: (listener) => {
+      phoneBottomBarHeightListeners.add(listener);
+      return () => {
+        phoneBottomBarHeightListeners.delete(listener);
+      };
+    },
 
     setMinimizeBar: (ownerId, node) => {
       const idx = minimizeStack.findIndex((entry) => entry.ownerId === ownerId);
@@ -295,6 +327,21 @@ function createShellChromeSlotsStore(): ShellChromeSlotsStore {
       minimizeListeners.add(listener);
       return () => {
         minimizeListeners.delete(listener);
+      };
+    },
+    setMinimizeBarHeight: (next) => {
+      const normalized = next > 0 ? Math.round(next) : 0;
+      if (minimizeBarHeight === normalized) {
+        return;
+      }
+      minimizeBarHeight = normalized;
+      notify(minimizeBarHeightListeners);
+    },
+    getMinimizeBarHeight: () => minimizeBarHeight,
+    subscribeMinimizeBarHeight: (listener) => {
+      minimizeBarHeightListeners.add(listener);
+      return () => {
+        minimizeBarHeightListeners.delete(listener);
       };
     },
 
@@ -545,15 +592,32 @@ function ConnectedPhoneBottomBar(props: Omit<BottomTabBarProps, 'badges'>) {
   );
   const overrideNode = useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
 
+  useEffect(() => {
+    return () => {
+      chromeSlots?.setPhoneBottomBarHeight(null);
+    };
+  }, [chromeSlots]);
+
+  const handleHeight = useCallback(
+    (height: number) => {
+      chromeSlots?.setPhoneBottomBarHeight(height);
+    },
+    [chromeSlots],
+  );
+
   if (overrideNode !== null) {
     return (
-      <View testID="shell-bottom-bar-override-slot" style={styles.bottomBarOverrideSlot}>
+      <View
+        testID="shell-bottom-bar-override-slot"
+        onLayout={(event) => handleHeight(event.nativeEvent.layout.height)}
+        style={styles.bottomBarOverrideSlot}
+      >
         {overrideNode}
       </View>
     );
   }
 
-  return <BottomTabBar {...props} badges={badges} />;
+  return <BottomTabBar {...props} badges={badges} onLayoutHeight={handleHeight} />;
 }
 
 function ConnectedNavigationRail(props: Omit<NavigationRailProps, 'badges'>) {
@@ -575,12 +639,35 @@ function ConnectedMinimizeBarSlot() {
   );
   const minimizeNode = useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
 
+  useEffect(() => {
+    if (minimizeNode === null) {
+      chromeSlots?.setMinimizeBarHeight(0);
+    }
+  }, [chromeSlots, minimizeNode]);
+
+  useEffect(() => {
+    return () => {
+      chromeSlots?.setMinimizeBarHeight(0);
+    };
+  }, [chromeSlots]);
+
+  const handleLayout = useCallback(
+    (event: { nativeEvent: { layout: { height: number } } }) => {
+      chromeSlots?.setMinimizeBarHeight(event.nativeEvent.layout.height);
+    },
+    [chromeSlots],
+  );
+
   if (minimizeNode === null) {
     return null;
   }
 
   return (
-    <View testID="shell-minimize-bar-slot" style={styles.minimizeBarSlot}>
+    <View
+      testID="shell-minimize-bar-slot"
+      onLayout={handleLayout}
+      style={styles.minimizeBarSlot}
+    >
       {minimizeNode}
     </View>
   );
@@ -966,6 +1053,28 @@ export function AppShell({
   const isUprightPhone = layout.navigationMode === 'bottom-tabs';
   const hasTopBanner = Boolean(resolvedOfflineIndicator || topBanner);
 
+  const phoneBottomBarHeightStore = useMemo<BottomChromeInsetStore>(
+    () => ({
+      getHeight: chromeSlotsStore.getPhoneBottomBarHeight,
+      subscribe: chromeSlotsStore.subscribePhoneBottomBarHeight,
+    }),
+    [chromeSlotsStore],
+  );
+  const minimizeBarHeightStore = useMemo<BottomChromeInsetStore>(
+    () => ({
+      getHeight: chromeSlotsStore.getMinimizeBarHeight,
+      subscribe: chromeSlotsStore.subscribeMinimizeBarHeight,
+    }),
+    [chromeSlotsStore],
+  );
+  const baseContentBottomHeight = isUprightPhone
+    ? computePhoneBottomBarHeight(insets.bottom)
+    : isSidewaysPhone
+      ? insets.bottom
+      : 0;
+  const contentConsumesBottomSafeArea =
+    isUprightPhone || (isSidewaysPhone && insets.bottom > 0);
+
   const contentColumn = (
     <View style={styles.mainColumn}>
       <ConnectedShellHeader
@@ -989,18 +1098,25 @@ export function AppShell({
       ) : null}
       <View style={styles.workspaceRow}>
         <WorkspaceWidthProvider width={dockedWorkspaceWidth}>
-          <View
-            testID="shell-content-slot"
-            style={[
-              styles.contentSlot,
-              isSidewaysPhone && {
-                paddingRight: insets.right,
-                paddingBottom: insets.bottom,
-              },
-            ]}
+          <BottomChromeInsetProvider
+            height={baseContentBottomHeight}
+            consumesBottomSafeArea={contentConsumesBottomSafeArea}
+            measuredHeightStore={isUprightPhone ? phoneBottomBarHeightStore : undefined}
+            extraHeightStore={minimizeBarHeightStore}
           >
-            {children}
-          </View>
+            <View
+              testID="shell-content-slot"
+              style={[
+                styles.contentSlot,
+                isSidewaysPhone && {
+                  paddingRight: insets.right,
+                  paddingBottom: insets.bottom,
+                },
+              ]}
+            >
+              {children}
+            </View>
+          </BottomChromeInsetProvider>
         </WorkspaceWidthProvider>
         {workbenchOpen ? (
           <WorkbenchDrawer

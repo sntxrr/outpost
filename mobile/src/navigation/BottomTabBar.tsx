@@ -27,6 +27,7 @@ export interface BottomTabBarProps {
     item: LongPressNavItem | null,
     options?: { readonly scrubbing: boolean },
   ) => void;
+  readonly onLayoutHeight?: (height: number) => void;
 }
 
 /**
@@ -40,6 +41,7 @@ export function BottomTabBar({
   badges = EMPTY_SHELL_BADGES,
   onSelectApp,
   onScrubPreview,
+  onLayoutHeight,
 }: BottomTabBarProps) {
   const insets = useSafeAreaInsets();
   const { theme } = useTheme();
@@ -66,7 +68,10 @@ export function BottomTabBar({
       ref={setContainerNode}
       testID="shell-bottom-tab-bar"
       accessibilityRole="tablist"
-      onLayout={handleContainerLayout}
+      onLayout={(event) => {
+        handleContainerLayout(event);
+        onLayoutHeight?.(event.nativeEvent.layout.height);
+      }}
       {...panHandlers}
       style={[
         styles.bar,

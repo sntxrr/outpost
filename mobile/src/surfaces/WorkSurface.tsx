@@ -1,6 +1,7 @@
 import React from 'react';
 import { StyleSheet, View, type StyleProp, type ViewStyle } from 'react-native';
 
+import { BottomChromeInsetOffset } from '../layout';
 import { useTheme } from '../theme';
 import { shadowTokenToStyle } from './shadows';
 
@@ -78,7 +79,9 @@ export function WorkSurface({
           style,
         ]}
       >
-        {children}
+        <BottomChromeInsetOffset amount={surfaceMetrics.workSurfaceMargin}>
+          {children}
+        </BottomChromeInsetOffset>
       </View>
     </View>
   );

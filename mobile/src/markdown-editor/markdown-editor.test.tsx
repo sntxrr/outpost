@@ -2,9 +2,15 @@ import { createOutpostClient, type components } from '@outpost/api-client';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react-native';
 import React from 'react';
-import { Dimensions } from 'react-native';
+import { Dimensions, Platform, StyleSheet } from 'react-native';
+import * as KeyboardController from 'react-native-keyboard-controller';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 
+import {
+  BottomChromeInsetOffset,
+  BottomChromeInsetProvider,
+  type BottomChromeInsetStore,
+} from '@/layout';
 import { closeAllOverlayDetails, getOverlayDetailStack } from '@/navigation';
 
 import {
@@ -561,6 +567,309 @@ describe('MarkdownFormattingBar (<KeyboardStickyView> formatting bar)', () => {
     expect(onOpenItemLink).toHaveBeenCalledTimes(1);
     expect(onAttach).toHaveBeenCalledTimes(1);
     expect(onCommand.mock.calls.map(([cmd]) => cmd)).toEqual(['table', 'horizontalRule']);
+  });
+
+  it('omits duplicate closed bottom safe-area padding when applyBottomSafeArea is false', async () => {
+    const keyboardStateSpy = jest
+      .spyOn(KeyboardController, 'useKeyboardState')
+      .mockImplementation((selector) =>
+        selector
+          ? selector({
+              isVisible: false,
+              height: 0,
+              duration: 0,
+              timestamp: 0,
+              target: -1,
+              type: 'default',
+              appearance: 'dark',
+            })
+          : ({
+              isVisible: false,
+              height: 0,
+              duration: 0,
+              timestamp: 0,
+              target: -1,
+              type: 'default',
+              appearance: 'dark',
+            } as never),
+      );
+
+    try {
+      const { rerender } = await render(
+        <SafeAreaProvider
+          initialMetrics={{
+            frame: { x: 0, y: 0, width: 390, height: 844 },
+            insets: { top: 47, right: 0, bottom: 34, left: 0 },
+          }}
+        >
+          <ThemeProvider>
+            <MarkdownFormattingBar
+              surface="note"
+              formatState={INITIAL_MARKDOWN_FORMAT_STATE}
+              onCommand={jest.fn()}
+              onDismissKeyboard={jest.fn()}
+              applyBottomSafeArea={false}
+            />
+          </ThemeProvider>
+        </SafeAreaProvider>,
+      );
+
+      const embeddedStyle = StyleSheet.flatten(
+        screen.getByTestId('markdown-formatting-bar').props.style,
+      );
+      expect(embeddedStyle.paddingBottom).toBe(0);
+
+      await rerender(
+        <SafeAreaProvider
+          initialMetrics={{
+            frame: { x: 0, y: 0, width: 390, height: 844 },
+            insets: { top: 47, right: 0, bottom: 34, left: 0 },
+          }}
+        >
+          <ThemeProvider>
+            <MarkdownFormattingBar
+              surface="task"
+              formatState={INITIAL_MARKDOWN_FORMAT_STATE}
+              onCommand={jest.fn()}
+              onDismissKeyboard={jest.fn()}
+              applyBottomSafeArea={true}
+            />
+          </ThemeProvider>
+        </SafeAreaProvider>,
+      );
+
+      const modalStyle = StyleSheet.flatten(
+        screen.getByTestId('markdown-formatting-bar').props.style,
+      );
+      expect(modalStyle.paddingBottom).toBe(34);
+    } finally {
+      keyboardStateSpy.mockRestore();
+    }
+  });
+
+  it('clamps openedOffset to short hardware keyboards and gates keyboardSkirt to iOS software keyboards', async () => {
+    const originalOs = Platform.OS;
+    let kbState = {
+      isVisible: true,
+      height: 336,
+      duration: 250,
+      timestamp: 1,
+      target: 1,
+      type: 'default',
+      appearance: 'dark',
+    };
+    const keyboardStateSpy = jest
+      .spyOn(KeyboardController, 'useKeyboardState')
+      .mockImplementation((selector) => (selector ? selector(kbState as never) : (kbState as never)));
+
+    try {
+      Object.defineProperty(Platform, 'OS', { value: 'ios', configurable: true });
+      const { rerender } = await render(
+        <TestProviders>
+          <MarkdownFormattingBar
+            surface="note"
+            formatState={INITIAL_MARKDOWN_FORMAT_STATE}
+            onCommand={jest.fn()}
+            onDismissKeyboard={jest.fn()}
+            openedOffset={85}
+            applyBottomSafeArea={false}
+          />
+        </TestProviders>,
+      );
+
+      expect(screen.getByTestId('markdown-formatting-sticky-view').props.offset).toEqual({
+        closed: 0,
+        opened: 85,
+      });
+      expect(screen.getByTestId('markdown-formatting-keyboard-skirt')).toBeTruthy();
+
+      // Short hardware keyboard accessory bar (55pt < 85pt bottom chrome): clamp offset and hide skirt.
+      kbState = { ...kbState, height: 55 };
+      await rerender(
+        <TestProviders>
+          <MarkdownFormattingBar
+            surface="note"
+            formatState={INITIAL_MARKDOWN_FORMAT_STATE}
+            onCommand={jest.fn()}
+            onDismissKeyboard={jest.fn()}
+            openedOffset={85}
+            applyBottomSafeArea={false}
+          />
+        </TestProviders>,
+      );
+      expect(screen.getByTestId('markdown-formatting-sticky-view').props.offset).toEqual({
+        closed: 0,
+        opened: 55,
+      });
+      expect(screen.queryByTestId('markdown-formatting-keyboard-skirt')).toBeNull();
+
+      // Android renders a compact 8dp seam skirt behind the opaque software keyboard
+      // (vs 40pt on iOS for iOS 26's rounded corners) so sub-pixel text never peeks under the bar.
+      kbState = { ...kbState, height: 320 };
+      Object.defineProperty(Platform, 'OS', { value: 'android', configurable: true });
+      await rerender(
+        <TestProviders>
+          <MarkdownFormattingBar
+            surface="note"
+            formatState={INITIAL_MARKDOWN_FORMAT_STATE}
+            onCommand={jest.fn()}
+            onDismissKeyboard={jest.fn()}
+            openedOffset={85}
+            applyBottomSafeArea={false}
+          />
+        </TestProviders>,
+      );
+      expect(screen.getByTestId('markdown-formatting-sticky-view').props.offset).toEqual({
+        closed: 0,
+        opened: 85,
+      });
+      const androidSkirtStyle = StyleSheet.flatten(
+        screen.getByTestId('markdown-formatting-keyboard-skirt').props.style,
+      );
+      expect(androidSkirtStyle.height).toBe(8);
+    } finally {
+      Object.defineProperty(Platform, 'OS', { value: originalOs, configurable: true });
+      keyboardStateSpy.mockRestore();
+    }
+  });
+
+  it('renders embedded tablet MarkdownEditorSheet frameless on one uniform canvas and composes BottomChromeInsetOffset', async () => {
+    const dimSpy = jest
+      .spyOn(Dimensions, 'get')
+      .mockReturnValue({ width: 1280, height: 800, scale: 2, fontScale: 1 });
+    const keyboardStateSpy = jest
+      .spyOn(KeyboardController, 'useKeyboardState')
+      .mockImplementation((selector) => {
+        const state = {
+          isVisible: true,
+          height: 360,
+          duration: 250,
+          timestamp: 1,
+          target: 1,
+          type: 'default',
+          appearance: 'dark',
+        };
+        return selector ? selector(state as never) : (state as never);
+      });
+
+    try {
+      await render(
+        <TestProviders surface="inset">
+          <BottomChromeInsetProvider height={0} consumesBottomSafeArea={false}>
+            <BottomChromeInsetOffset amount={12}>
+              <MarkdownEditorSheet
+                visible
+                warmImmediately
+                docKey="nte_tablet"
+                initialMarkdown="Hello"
+                surface="note"
+                showHeader={false}
+                framed={false}
+                contentMaxWidth={760}
+                applyTopSafeArea={false}
+              />
+            </BottomChromeInsetOffset>
+          </BottomChromeInsetProvider>
+        </TestProviders>,
+      );
+
+      const frameStyle = StyleSheet.flatten(
+        screen.getByTestId('md-sheet-surface-inset').props.style,
+      );
+      expect(frameStyle.margin).toBe(0);
+      expect(frameStyle.borderRadius).toBe(0);
+      expect(frameStyle.borderWidth).toBe(0);
+      expect(screen.getByTestId('markdown-formatting-sticky-view').props.offset).toEqual({
+        closed: 0,
+        opened: 12,
+      });
+      expect(mockDomHarness.lastProps?.contentMaxWidth).toBe(760);
+    } finally {
+      dimSpy.mockRestore();
+      keyboardStateSpy.mockRestore();
+    }
+  });
+
+  it('consumes BottomChromeInsetProvider in MarkdownEditorSheet for openedOffset, closed padding, and net DOM keyboard inset', async () => {
+    const keyboardStateSpy = jest
+      .spyOn(KeyboardController, 'useKeyboardState')
+      .mockImplementation((selector) => {
+        const state = {
+          isVisible: true,
+          height: 336,
+          duration: 250,
+          timestamp: 1,
+          target: 1,
+          type: 'default',
+          appearance: 'dark',
+        };
+        return selector ? selector(state as never) : (state as never);
+      });
+
+    let extraHeight = 0;
+    const listeners = new Set<() => void>();
+    const extraHeightStore: BottomChromeInsetStore = {
+      getHeight: () => extraHeight,
+      subscribe: (listener) => {
+        listeners.add(listener);
+        return () => {
+          listeners.delete(listener);
+        };
+      },
+    };
+
+    try {
+      await render(
+        <SafeAreaProvider
+          initialMetrics={{
+            frame: { x: 0, y: 0, width: 390, height: 844 },
+            insets: { top: 47, right: 0, bottom: 34, left: 0 },
+          }}
+        >
+          <ThemeProvider>
+            <BottomChromeInsetProvider
+              height={85}
+              consumesBottomSafeArea
+              extraHeightStore={extraHeightStore}
+            >
+              <MarkdownEditorSheet
+                visible
+                warmImmediately
+                docKey="nte_inset"
+                initialMarkdown="Hello"
+                surface="note"
+                showHeader={false}
+                applyTopSafeArea={false}
+              />
+            </BottomChromeInsetProvider>
+          </ThemeProvider>
+        </SafeAreaProvider>,
+      );
+
+      await act(async () => {
+        mockDomHarness.triggerDomReady();
+      });
+
+      expect(screen.getByTestId('markdown-formatting-sticky-view').props.offset).toEqual({
+        closed: 0,
+        opened: 85,
+      });
+      expect(mockDomHarness.calls.setKeyboardInset).toContain(251);
+
+      // Minimize bar appears dynamically: offset grows to 133 and net DOM inset shrinks to 203.
+      await act(async () => {
+        extraHeight = 48;
+        listeners.forEach((l) => l());
+      });
+
+      expect(screen.getByTestId('markdown-formatting-sticky-view').props.offset).toEqual({
+        closed: 0,
+        opened: 133,
+      });
+      expect(mockDomHarness.calls.setKeyboardInset).toContain(203);
+    } finally {
+      keyboardStateSpy.mockRestore();
+    }
   });
 });
 
