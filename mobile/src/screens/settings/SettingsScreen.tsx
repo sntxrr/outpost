@@ -1,5 +1,6 @@
 import {
   Activity,
+  Bell,
   CalendarDays,
   HardDrive,
   Mail,
@@ -36,12 +37,14 @@ import { useTheme } from '@/theme';
 import { AppearanceScreen } from './AppearanceScreen';
 import { CalendarSettingsScreen } from './CalendarSettingsScreen';
 import { MailSettingsScreen } from './MailSettingsScreen';
+import { NotificationsSettingsScreen } from './NotificationsSettingsScreen';
 import { SecurityScreen } from './SecurityScreen';
 import { StorageScreen } from './StorageScreen';
 import { TasksSettingsScreen } from './TasksSettingsScreen';
 
 export type SettingsSectionId =
   | 'appearance'
+  | 'notifications'
   | 'mail'
   | 'calendar'
   | 'tasks'
@@ -63,8 +66,9 @@ export interface SettingsScreenProps {
 }
 
 /**
- * Unified User Settings host (#1047, #1090, #1109):
+ * Unified User Settings host (#1047, #1090, #1109, #1167):
  * - Appearance (Light/Dark/System + 14 palettes synced with `If-Match`, no mobile Surface picker)
+ * - Notifications (diagnostic status checklist, badge style, 4 category switches, per-device toggle, unified devices)
  * - Mail (local display prefs, connected accounts, synced swipe actions & triage, web handoff)
  * - Calendar (time zone, week start, time/date format, default calendar, Birthdays & Tasks calendar, web handoff)
  * - Tasks (auto-archive delay & default timed/date reminders)
@@ -91,6 +95,12 @@ export function SettingsScreen({
         label: 'Appearance',
         subtitle: 'Mode and 14 palettes',
         icon: Palette,
+      },
+      {
+        id: 'notifications',
+        label: 'Notifications',
+        subtitle: 'Alerts, badges & devices',
+        icon: Bell,
       },
       {
         id: 'mail',
@@ -226,6 +236,8 @@ export function SettingsScreen({
 
   const renderActiveDetail = () => {
     switch (activeSection) {
+      case 'notifications':
+        return <NotificationsSettingsScreen />;
       case 'mail':
         return <MailSettingsScreen />;
       case 'calendar':
