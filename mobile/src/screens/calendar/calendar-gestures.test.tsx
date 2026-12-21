@@ -6,7 +6,7 @@ import type { components, OutpostApiClient } from '@outpost/api-client';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react-native';
 import React from 'react';
-import { Dimensions } from 'react-native';
+import { Dimensions, StyleSheet } from 'react-native';
 import * as RNGH from 'react-native-gesture-handler';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 
@@ -29,12 +29,13 @@ import {
   type DurableWave2StagingStore,
 } from '@/storage';
 import { createNodeSqliteDriver } from '@/storage/node-sqlite-adapter';
-import { ThemeProvider } from '@/theme';
+import { ThemeProvider, getPaletteTokens } from '@/theme';
 
 import { CalendarScreen } from './CalendarScreen';
 import {
   CALENDAR_LONG_PRESS_MAX_DISTANCE_PT,
   CALENDAR_LONG_PRESS_MIN_DURATION_MS,
+  CALENDAR_RESIZE_PROXIMITY_PT,
   MIN_EVENT_DURATION_MINUTES,
   buildTaskSnoozeUndoTarget,
   calendarDragReducer,
@@ -42,6 +43,7 @@ import {
   canEditRecurringSeriesOnDrag,
   canResizeScheduleItem,
   computeDayToDayEventMove,
+  computeEmptySlotDragRange,
   computeEventGesturePatch,
   computeTaskSnoozeTarget,
   computeTimedEventDragTarget,
@@ -51,6 +53,7 @@ import {
   formatMinutesHHMM,
   formatWallClockAtMinutes,
   isCalendarScrollDisabled,
+  isNearExistingEventResizeEdge,
   resolveAllDayTaskDropMinutes,
   resolveLongPressCreateSlot,
   resolveMonthGridDropDate,
@@ -653,11 +656,22 @@ describe('Slice 1: CalendarTouchGestures pure math & scroll-vs-drag state machin
     ).toBe('2026-12-18');
   });
 
-  it('enforces read-only, Birthday, and Task guards for drag and resize', () => {
+  it('enforces read-only, unresolved-zone, Birthday, and Task guards for drag and resize', () => {
     const writableEvent = makeProjectedEvent();
+    const timedServerEvent = makeProjectedEvent({ editable_start: false });
+    const recurringOccurrence = makeProjectedEvent({
+      editable_start: false,
+      recurring: true,
+      recurrence_id: '2026-12-09T17:00:00Z',
+    });
+    const recurringWithoutId = makeProjectedEvent({
+      editable_start: false,
+      recurring: true,
+      recurrence_id: undefined,
+    });
+    const unresolvedZoneEvent = makeProjectedEvent({ start_zone: 'Custom/Mars' });
     const allDayEvent = makeProjectedEvent({ start: '2026-12-09', end: '2026-12-10' });
     const readOnlyEvent = makeProjectedEvent({}, READONLY_CAL);
-    const nonEditableStart = makeProjectedEvent({ editable_start: false });
     const birthday = makeProjectedBirthday();
     const openTask = makeProjectedTask();
     const doneTask = makeProjectedTask({ completed_at: '2026-12-09T09:00:00Z' });
@@ -665,14 +679,25 @@ describe('Slice 1: CalendarTouchGestures pure math & scroll-vs-drag state machin
     expect(canDragScheduleItem(writableEvent)).toBe(true);
     expect(canResizeScheduleItem(writableEvent)).toBe(true);
 
+    // Backend sets editable_start=false on normal events with DTEND/TZID/RRULE;
+    // drag & resize must still be allowed (matching web schedule.tsx).
+    expect(canDragScheduleItem(timedServerEvent)).toBe(true);
+    expect(canResizeScheduleItem(timedServerEvent)).toBe(true);
+
+    expect(canDragScheduleItem(recurringOccurrence)).toBe(true);
+    expect(canResizeScheduleItem(recurringOccurrence)).toBe(true);
+
+    expect(canDragScheduleItem(recurringWithoutId)).toBe(false);
+    expect(canResizeScheduleItem(recurringWithoutId)).toBe(false);
+
+    expect(canDragScheduleItem(unresolvedZoneEvent)).toBe(false);
+    expect(canResizeScheduleItem(unresolvedZoneEvent)).toBe(false);
+
     expect(canDragScheduleItem(allDayEvent)).toBe(true);
     expect(canResizeScheduleItem(allDayEvent)).toBe(false);
 
     expect(canDragScheduleItem(readOnlyEvent)).toBe(false);
     expect(canResizeScheduleItem(readOnlyEvent)).toBe(false);
-
-    expect(canDragScheduleItem(nonEditableStart)).toBe(false);
-    expect(canResizeScheduleItem(nonEditableStart)).toBe(false);
 
     expect(canDragScheduleItem(birthday)).toBe(false);
     expect(canResizeScheduleItem(birthday)).toBe(false);
@@ -2323,5 +2348,345 @@ describe('Slice 5: Interactive Tasks calendar chips — tick in Agenda/Day (onli
       timezone: 'UTC',
     });
     expect(await screen.findByTestId('calendar-undo-button')).toBeTruthy();
+  });
+});
+
+describe('Slice 7 (#1148): Day grid opaque elevated drag, resize proximity, day-to-day drag with Undo, and empty-slot dashed drag', () => {
+  afterEach(() => {
+    clearMockGestures();
+    jest.restoreAllMocks();
+  });
+
+  it('computes single-day horizontal cross-day drag targets and empty-slot dashed drag ranges', () => {
+    // Day view (days.length === 1): small horizontal jitter stays on the same day
+    const sameDay = computeTimedEventDragTarget({
+      days: ['2026-12-09'],
+      originDayIndex: 0,
+      originStartMinutes: 10 * 60,
+      durationMinutes: 60,
+      translationX: 40,
+      translationY: 60,
+      columnWidth: 320,
+      hourHeight: 60,
+    });
+    expect(sameDay.date).toBe('2026-12-09');
+    expect(sameDay.startMinutes).toBe(11 * 60);
+
+    // Dragging past right edge in Day view moves to next day; left edge moves to previous day
+    const nextDay = computeTimedEventDragTarget({
+      days: ['2026-12-09'],
+      originDayIndex: 0,
+      originStartMinutes: 10 * 60,
+      durationMinutes: 60,
+      translationX: 160,
+      translationY: 0,
+      columnWidth: 320,
+      hourHeight: 60,
+    });
+    expect(nextDay.date).toBe('2026-12-10');
+    expect(nextDay.startWall).toBe('2026-12-10T10:00:00');
+    expect(nextDay.changed).toBe(true);
+
+    const prevDay = computeTimedEventDragTarget({
+      days: ['2026-12-09'],
+      originDayIndex: 0,
+      originStartMinutes: 10 * 60,
+      durationMinutes: 60,
+      translationX: -160,
+      translationY: 30,
+      columnWidth: 320,
+      hourHeight: 60,
+    });
+    expect(prevDay.date).toBe('2026-12-08');
+    expect(prevDay.startWall).toBe('2026-12-08T10:30:00');
+
+    // Empty-slot drag down: 14:00 + 105pt -> 14:00..15:45
+    const dragDown = computeEmptySlotDragRange({
+      date: '2026-12-09',
+      anchorY: 14 * 60,
+      translationY: 105,
+      hourHeight: 60,
+    });
+    expect(dragDown).toEqual({
+      date: '2026-12-09',
+      startMinutes: 14 * 60,
+      endMinutes: 15 * 60 + 45,
+    });
+
+    // Empty-slot drag up: 14:00 - 90pt -> 12:30..14:00
+    const dragUp = computeEmptySlotDragRange({
+      date: '2026-12-09',
+      anchorY: 14 * 60,
+      translationY: -90,
+      hourHeight: 60,
+    });
+    expect(dragUp).toEqual({
+      date: '2026-12-09',
+      startMinutes: 12 * 60 + 30,
+      endMinutes: 14 * 60,
+    });
+
+    // Zero-distance long-press falls back to 60-min slot
+    const tapHold = computeEmptySlotDragRange({
+      date: '2026-12-09',
+      anchorY: 14 * 60 + 15,
+      translationY: 0,
+      hourHeight: 60,
+    });
+    expect(tapHold).toEqual({
+      date: '2026-12-09',
+      startMinutes: 14 * 60 + 15,
+      endMinutes: 15 * 60 + 15,
+    });
+  });
+
+  it('detects proximity to existing resizable event bottom edge so empty-slot creation never collides with resize', () => {
+    const blocks = [{ startMinutes: 9 * 60, endMinutes: 10 * 60, resizable: true }];
+    // Bottom edge is at 600pt (10:00). Touch at 606pt (within proximity) collides!
+    expect(
+      isNearExistingEventResizeEdge({
+        y: 10 * 60 + 6,
+        blocks,
+        hourHeight: 60,
+      }),
+    ).toBe(true);
+    // Inside the existing event (9:30 = 570pt) also collides
+    expect(
+      isNearExistingEventResizeEdge({
+        y: 9 * 60 + 30,
+        blocks,
+        hourHeight: 60,
+      }),
+    ).toBe(true);
+    // Far below (11:00 = 660pt) is free for empty-slot creation
+    expect(
+      isNearExistingEventResizeEdge({
+        y: 11 * 60,
+        blocks,
+        hourHeight: 60,
+      }),
+    ).toBe(false);
+    // Just beyond the 6pt overhanging resize grip (10:15 = 615pt, back-to-back slot) is free!
+    expect(
+      isNearExistingEventResizeEdge({
+        y: 10 * 60 + 15,
+        blocks,
+        hourHeight: 60,
+      }),
+    ).toBe(false);
+    // Just beyond proximity band (bottom + CALENDAR_RESIZE_PROXIMITY_PT + 4) is free
+    expect(
+      isNearExistingEventResizeEdge({
+        y: 10 * 60 + CALENDAR_RESIZE_PROXIMITY_PT + 4,
+        blocks,
+        hourHeight: 60,
+      }),
+    ).toBe(false);
+  });
+
+  it('renders opaque elevated drag preview (not transparent bgHover), coordinates RNGH scroll/resize, and supports Day-view day-to-day drag with Undo', async () => {
+    const ev: CalendarEventResource = {
+      id: 'evt_day_drag',
+      calendar_id: WORK_CAL.id,
+      summary: 'Design Crit',
+      start: '2026-12-09T09:00:00Z',
+      end: '2026-12-09T10:00:00Z',
+      editable_start: true,
+      recurring: false,
+      etag: '"evt-day-drag-1"',
+    };
+    const doc: CalendarEventDocument = {
+      id: 'evt_day_drag',
+      calendar_id: WORK_CAL.id,
+      summary: 'Design Crit',
+      start: '2026-12-09T09:00:00Z',
+      end: '2026-12-09T10:00:00Z',
+      wall_start: '2026-12-09T09:00:00',
+      wall_end: '2026-12-09T10:00:00',
+      timezone: 'UTC',
+      availability: 'busy',
+      editable_start: true,
+      recurring: false,
+      etag: '"evt-day-drag-1"',
+      icalendar: '',
+      alarm_offsets: null,
+      other_alarms: 0,
+      attendees: [],
+      can_counter: false,
+    };
+    const api = createMockCalendarApi({
+      events: [ev],
+      eventDocs: { evt_day_drag: doc },
+    });
+
+    await renderCalendarScreen(
+      <CalendarScreen
+        apiClient={api.client}
+        initialView="day"
+        initialDate="2026-12-09"
+        now={new Date('2026-12-09T08:00:00Z')}
+        deviceTimeZone="UTC"
+      />,
+    );
+
+    await screen.findByTestId('calendar-grid-event-evt_day_drag');
+    const lightTokens = getPaletteTokens('graphite', 'light');
+    // Resize gesture blocks scroll native gesture; move drag requires resize gesture to fail
+    const scrollNative = getMockGesture('calendar-time-grid-scroll-native');
+    const resizeGesture = getMockGesture('calendar-grid-resize-drag-evt_day_drag');
+    const dragGesture = getMockGesture('calendar-grid-event-drag-evt_day_drag');
+    expect(scrollNative).toBeDefined();
+    expect(resizeGesture?.config.blocksHandlers).toContain(scrollNative);
+    expect(dragGesture?.config.blocksHandlers).toContain(scrollNative);
+    expect(dragGesture?.config.requireToFail).toContain(resizeGesture);
+
+    // Drag horizontally in Day view to next day (2026-12-10) + down 60pt (10:00..11:00)
+    await firePan2D('calendar-grid-event-drag-evt_day_drag', {
+      updates: [{ translationX: 180, translationY: 60 }],
+      end: { translationX: 180, translationY: 60 },
+      onDuringDrag: () => {
+        const activeBlockStyle = StyleSheet.flatten(
+          screen.getByTestId('calendar-grid-event-evt_day_drag').props.style,
+        );
+        expect(activeBlockStyle.backgroundColor).toBe(lightTokens.colors.bgElevated);
+        expect(activeBlockStyle.backgroundColor).not.toBe(lightTokens.colors.bgHover);
+
+        const preview = screen.getByTestId('calendar-grid-drag-preview');
+        const previewStyle = StyleSheet.flatten(preview.props.style);
+        expect(previewStyle.backgroundColor).toBe(lightTokens.colors.bgElevated);
+        expect(previewStyle.opacity).toBe(1);
+        expect(previewStyle.borderStyle).not.toBe('dashed');
+      },
+    });
+
+    await waitFor(() => {
+      expect(api.patchCalls).toHaveLength(1);
+    });
+    expect(api.patchCalls[0]?.body).toMatchObject({
+      start: '2026-12-10T10:00:00',
+      end: '2026-12-10T11:00:00',
+    });
+
+    // Undo toast reverts day-to-day move
+    const undoBtn = await screen.findByTestId('calendar-undo-button');
+    await fireEvent.press(undoBtn);
+    await waitFor(() => {
+      expect(api.patchCalls).toHaveLength(2);
+    });
+    expect(api.patchCalls[1]?.body).toMatchObject({
+      start: '2026-12-09T09:00:00',
+      end: '2026-12-09T10:00:00',
+    });
+  });
+
+  it('shows dashed time-range preview on empty-slot long-press-and-drag and opens Quick Create with dragged times (ignoring touches near resize edge)', async () => {
+    const ev: CalendarEventResource = {
+      id: 'evt_near_edge',
+      calendar_id: WORK_CAL.id,
+      summary: 'Morning Sync',
+      start: '2026-12-09T09:00:00Z',
+      end: '2026-12-09T10:00:00Z',
+      editable_start: true,
+      recurring: false,
+      etag: '"evt-near-edge-1"',
+    };
+    const doc: CalendarEventDocument = {
+      id: 'evt_near_edge',
+      calendar_id: WORK_CAL.id,
+      summary: 'Morning Sync',
+      start: '2026-12-09T09:00:00Z',
+      end: '2026-12-09T10:00:00Z',
+      wall_start: '2026-12-09T09:00:00',
+      wall_end: '2026-12-09T10:00:00',
+      timezone: 'UTC',
+      availability: 'busy',
+      editable_start: true,
+      recurring: false,
+      etag: '"evt-near-edge-1"',
+      icalendar: '',
+      alarm_offsets: null,
+      other_alarms: 0,
+      attendees: [],
+      can_counter: false,
+    };
+    const api = createMockCalendarApi({
+      events: [ev],
+      eventDocs: { evt_near_edge: doc },
+    });
+
+    await renderCalendarScreen(
+      <CalendarScreen
+        apiClient={api.client}
+        initialView="day"
+        initialDate="2026-12-09"
+        now={new Date('2026-12-09T08:00:00Z')}
+        deviceTimeZone="UTC"
+      />,
+    );
+
+    await screen.findByTestId('calendar-grid-event-evt_near_edge');
+    const emptySlotGesture = getMockGesture('calendar-grid-empty-slot-drag-2026-12-09');
+    expect(emptySlotGesture).toBeDefined();
+    expect(emptySlotGesture?.config.activateAfterLongPress).toBe(
+      CALENDAR_LONG_PRESS_MIN_DURATION_MS,
+    );
+
+    // 1) Long-press near bottom edge of 09:00..10:00 event (y = 605pt) must NOT start empty-slot create
+    await act(async () => {
+      emptySlotGesture?.handlers.onBegin?.({ x: 80, y: 605, absoluteX: 120, absoluteY: 605 });
+      emptySlotGesture?.handlers.onStart?.({
+        x: 80,
+        y: 605,
+        translationX: 0,
+        translationY: 0,
+      });
+      emptySlotGesture?.handlers.onUpdate?.({
+        x: 80,
+        y: 665,
+        translationX: 0,
+        translationY: 60,
+      });
+    });
+    expect(screen.queryByTestId('calendar-grid-create-preview')).toBeNull();
+    await act(async () => {
+      emptySlotGesture?.handlers.onEnd?.({ x: 80, y: 665, translationX: 0, translationY: 60 }, true);
+      emptySlotGesture?.handlers.onFinalize?.({ x: 80, y: 665, translationX: 0, translationY: 60 }, true);
+    });
+    expect(screen.queryByTestId('calendar-quick-create-sheet')).toBeNull();
+
+    // 2) Long-press on empty 13:00 slot (y = 780pt) and drag +105pt -> dashed preview 13:00..14:45 -> Quick Create!
+    await act(async () => {
+      emptySlotGesture?.handlers.onBegin?.({ x: 80, y: 13 * 60, absoluteX: 120, absoluteY: 13 * 60 });
+      emptySlotGesture?.handlers.onStart?.({
+        x: 80,
+        y: 13 * 60,
+        translationX: 0,
+        translationY: 0,
+      });
+      emptySlotGesture?.handlers.onUpdate?.({
+        x: 80,
+        y: 13 * 60 + 105,
+        translationX: 0,
+        translationY: 105,
+      });
+    });
+
+    const createPreview = screen.getByTestId('calendar-grid-create-preview');
+    expect(StyleSheet.flatten(createPreview.props.style).borderStyle).toBe('dashed');
+
+    await act(async () => {
+      emptySlotGesture?.handlers.onEnd?.(
+        { x: 80, y: 13 * 60 + 105, translationX: 0, translationY: 105 },
+        true,
+      );
+      emptySlotGesture?.handlers.onFinalize?.(
+        { x: 80, y: 13 * 60 + 105, translationX: 0, translationY: 105 },
+        true,
+      );
+    });
+
+    expect(await screen.findByTestId('calendar-quick-create-sheet')).toBeTruthy();
+    expect(screen.getByTestId('calendar-quick-create-start-time')).toHaveTextContent('13:00');
+    expect(screen.getByTestId('calendar-quick-create-end-time')).toHaveTextContent('14:45');
   });
 });

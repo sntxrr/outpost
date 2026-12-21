@@ -1,3 +1,4 @@
+import type { OutpostApiClient } from '@outpost/api-client';
 import type { ItemLinkCandidate, ItemLinkKind } from '@outpost/notes-editor-core';
 import { KIND_BADGE_LABELS, parseItemLinkURI } from '@outpost/notes-editor-core';
 import * as Clipboard from 'expo-clipboard';
@@ -23,6 +24,7 @@ import {
 import { useKeyboardState } from 'react-native-keyboard-controller';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
+import { useOptionalCoreRuntime, useOptionalMobileRuntime } from '@/core';
 import {
   WarmDomEditorHost,
   createSecureDomProps,
@@ -31,10 +33,18 @@ import {
 } from '@/editor-dom';
 import { useResponsiveLayout } from '@/layout';
 import { openInAppLink } from '@/navigation';
+import { DriveFilePickerSheet } from '@/screens/drive/DriveFilePickerSheet';
+import type { DriveItem } from '@/screens/drive/drive-logic';
+import type { CacheStore } from '@/storage';
 import { HairlineDivider, shadowTokenToStyle } from '@/surfaces';
 import { surfaceMetrics, useTheme } from '@/theme';
 
 import { isDocumentSurface, mobilePositionKey } from './dom-adapters';
+import {
+  attachmentMarkdownSource,
+  isMarkdownInlineImageName,
+  type AttachmentSyntax,
+} from './editor-host';
 import {
   createNativeHostResponder,
   markdownHostFeatures,
@@ -137,6 +147,20 @@ export interface MarkdownEditorSheetProps {
   readonly host?: MarkdownEditorHost;
   /** Extra Attach options from the screen (photo library, camera, the Drive browser). */
   readonly attachSources?: readonly MarkdownAttachSource[];
+  /** Optional API client for Attach -> Browse Drive (defaults to CoreRuntime `apiClient`). */
+  readonly apiClient?: OutpostApiClient | null;
+  /** Optional cache store for offline Attach -> Browse Drive (defaults to MobileRuntime `storage.cache`). */
+  readonly cacheStore?: CacheStore | null;
+  /** Optional offline override for Attach -> Browse Drive (defaults to CoreRuntime reachability). */
+  readonly isOffline?: boolean;
+  /** Path of the current Note or Drive Markdown file (used to format relative attachment links). */
+  readonly notePath?: string;
+  /**
+   * Preferred attachment link syntax (`notes_attachment_syntax`). Callers that also pass
+   * `host` from `createMobileMarkdownEditorHost` should pass the same `attachmentSyntax`
+   * to both so online and offline/fallback formatting stay identical.
+   */
+  readonly attachmentSyntax?: AttachmentSyntax;
   /**
    * Focus the editor when it opens, with the cursor at the end of the text and
    * the keyboard up (default true). When false, the remembered caret and
@@ -199,6 +223,11 @@ export const MarkdownEditorSheet = forwardRef<
     onOpenAttachment,
     host,
     attachSources,
+    apiClient: apiClientProp,
+    cacheStore: cacheStoreProp,
+    isOffline: isOfflineProp,
+    notePath,
+    attachmentSyntax,
     autoFocus = true,
     currentItemId,
     supportsNoteWikilinks,
@@ -221,6 +250,14 @@ export const MarkdownEditorSheet = forwardRef<
     [autoFocus, currentItemId, positionStore, readOnly, visible],
   );
   const { theme } = useTheme();
+  const coreRuntime = useOptionalCoreRuntime();
+  const mobileRuntime = useOptionalMobileRuntime();
+  const resolvedApiClient =
+    apiClientProp !== undefined ? apiClientProp : (coreRuntime?.apiClient ?? null);
+  const resolvedCacheStore =
+    cacheStoreProp !== undefined ? cacheStoreProp : (mobileRuntime?.storage?.cache ?? null);
+  const resolvedIsOffline =
+    isOfflineProp !== undefined ? isOfflineProp : coreRuntime?.reachability.status === 'offline';
   const layout = useResponsiveLayout();
   const insets = useSafeAreaInsets();
   const keyboardHeight = useKeyboardState((state) => (state.isVisible ? state.height : 0));
@@ -571,8 +608,12 @@ export const MarkdownEditorSheet = forwardRef<
   // ---- Attach (toolbar, `![[` Browse, pasted files) ----
   const [attachRequest, setAttachRequest] = useState<{ token: string; query: string } | null>(null);
   const [imageSearchOpen, setImageSearchOpen] = useState(false);
+  const [driveBrowseOpen, setDriveBrowseOpen] = useState(false);
+  const [driveBrowseBusy, setDriveBrowseBusy] = useState(false);
+  const [driveBrowseError, setDriveBrowseError] = useState<string | null>(null);
   const attachTokenRef = useRef<string | null>(null);
   const attachAbortRef = useRef<AbortController | null>(null);
+  const fetchedSyntaxRef = useRef<AttachmentSyntax | null>(null);
 
   /** Answers one attach request. A request that was already replaced or cancelled is ignored. */
   const finishAttachment = useCallback(
@@ -583,6 +624,9 @@ export const MarkdownEditorSheet = forwardRef<
       attachAbortRef.current = null;
       setAttachRequest(null);
       setImageSearchOpen(false);
+      setDriveBrowseOpen(false);
+      setDriveBrowseBusy(false);
+      setDriveBrowseError(null);
       safeDomCall((target) => target.completeAttachment?.(token, source ?? ''));
     },
     [safeDomCall],
@@ -592,18 +636,30 @@ export const MarkdownEditorSheet = forwardRef<
     finishAttachment(attachTokenRef.current, null);
   }, [finishAttachment]);
 
+  const canBrowseDrive = Boolean(
+    host?.attachmentSourceForItem || resolvedApiClient || resolvedCacheStore,
+  );
+
   const canAttach =
     isDocumentSurface(surface) &&
     !readOnly &&
-    (Boolean(host?.searchImages && host.attachmentSourceForItem) || (attachSources?.length ?? 0) > 0);
+    (Boolean(host?.searchImages && host.attachmentSourceForItem) ||
+      canBrowseDrive ||
+      (attachSources?.length ?? 0) > 0);
 
-  const attachActions = useMemo(
-    () => [
-      ...(host?.searchImages && host.attachmentSourceForItem ? [{ id: 'drive-image', label: 'Image from Drive' }] : []),
-      ...(attachSources ?? []).map((source) => ({ id: `source:${source.id}`, label: source.label })),
-    ],
-    [attachSources, host],
-  );
+  const attachActions = useMemo(() => {
+    const customSources = attachSources ?? [];
+    const hasCustomDriveSource = customSources.some((source) => source.id === 'browse-drive');
+    return [
+      ...(host?.searchImages && host.attachmentSourceForItem
+        ? [{ id: 'drive-image', label: 'Image from Drive' }]
+        : []),
+      ...(canBrowseDrive && !hasCustomDriveSource
+        ? [{ id: 'browse-drive', label: 'Browse Drive' }]
+        : []),
+      ...customSources.map((source) => ({ id: `source:${source.id}`, label: source.label })),
+    ];
+  }, [attachSources, canBrowseDrive, host]);
 
   const handleRequestAttach = useCallback(
     (token: string, query: string) => {
@@ -634,6 +690,11 @@ export const MarkdownEditorSheet = forwardRef<
         setImageSearchOpen(true);
         return;
       }
+      if (id === 'browse-drive') {
+        setDriveBrowseError(null);
+        setDriveBrowseOpen(true);
+        return;
+      }
       const source = attachSources?.find((entry) => `source:${entry.id}` === id);
       if (!source) {
         finishAttachment(request.token, null);
@@ -646,6 +707,96 @@ export const MarkdownEditorSheet = forwardRef<
         .catch(() => finishAttachment(request.token, null));
     },
     [attachRequest, attachSources, finishAttachment],
+  );
+
+  const resolveNotesAttachmentSyntax = useCallback(
+    async (signal: AbortSignal): Promise<AttachmentSyntax> => {
+      if (attachmentSyntax) {
+        return attachmentSyntax;
+      }
+      if (resolvedApiClient && !resolvedIsOffline) {
+        try {
+          const res = await resolvedApiClient.GET('/api/v1/me/preferences', { signal });
+          const syntax = res.data?.notes_attachment_syntax;
+          if (syntax === 'wiki' || syntax === 'markdown') {
+            fetchedSyntaxRef.current = syntax;
+            return syntax;
+          }
+        } catch {
+          // Fall back to the last fetched preference or default wiki syntax.
+        }
+      }
+      return fetchedSyntaxRef.current ?? 'wiki';
+    },
+    [attachmentSyntax, resolvedApiClient, resolvedIsOffline],
+  );
+
+  const handlePickDriveFiles = useCallback(
+    async (files: readonly DriveItem[]) => {
+      const token = attachTokenRef.current;
+      if (!token || files.length === 0) {
+        cancelPendingAttachment();
+        return;
+      }
+      attachAbortRef.current?.abort();
+      const controller = new AbortController();
+      attachAbortRef.current = controller;
+      setDriveBrowseBusy(true);
+      setDriveBrowseError(null);
+      try {
+        const sourceFor = !resolvedIsOffline ? hostRef.current?.attachmentSourceForItem : undefined;
+        let cachedSyntax: AttachmentSyntax | null = null;
+        const getSyntax = async (): Promise<AttachmentSyntax> => {
+          if (cachedSyntax === null) {
+            cachedSyntax = await resolveNotesAttachmentSyntax(controller.signal);
+          }
+          return cachedSyntax;
+        };
+
+        const snippets: string[] = [];
+        for (const file of files) {
+          if (controller.signal.aborted) {
+            return;
+          }
+          let markdown: string | null = null;
+          if (sourceFor) {
+            markdown = await sourceFor(file.id, controller.signal);
+          }
+          if (!markdown) {
+            const syntax = await getSyntax();
+            const isImage = isMarkdownInlineImageName(file.name);
+            const fullPath = file.path || file.name;
+            markdown = attachmentMarkdownSource(
+              notePath ?? '',
+              {
+                name: file.name,
+                path: fullPath,
+                // Without server-side disambiguation, use the full Workspace path so
+                // duplicate filenames in different folders never resolve to the wrong file.
+                wiki_target: fullPath,
+              },
+              isImage,
+              syntax,
+            );
+          }
+          if (markdown) {
+            snippets.push(markdown);
+          }
+        }
+        if (controller.signal.aborted) {
+          return;
+        }
+        finishAttachment(token, snippets.length > 0 ? snippets.join('\n') : null);
+      } catch (err) {
+        if (!controller.signal.aborted) {
+          setDriveBrowseError(
+            err instanceof Error ? err.message : 'Could not attach from Drive.',
+          );
+          setDriveBrowseBusy(false);
+        }
+      }
+    },
+    [cancelPendingAttachment, finishAttachment, notePath, resolveNotesAttachmentSyntax, resolvedIsOffline],
   );
 
   const searchDriveImages = useCallback(
@@ -1221,12 +1372,30 @@ export const MarkdownEditorSheet = forwardRef<
           />
 
           <MarkdownActionSheet
-            visible={attachRequest !== null && !imageSearchOpen}
+            visible={attachRequest !== null && !imageSearchOpen && !driveBrowseOpen}
             title="Attach"
             actions={attachActions}
             onSelect={handleAttachAction}
             onDismiss={cancelPendingAttachment}
             testID="md-attach-menu"
+          />
+
+          <DriveFilePickerSheet
+            visible={driveBrowseOpen}
+            title="Browse Drive"
+            confirmLabel="Insert"
+            apiClient={resolvedApiClient}
+            cacheStore={resolvedCacheStore}
+            isOffline={resolvedIsOffline}
+            busy={driveBrowseBusy}
+            errorMessage={driveBrowseError}
+            onConfirm={(files) => void handlePickDriveFiles(files)}
+            onDismiss={() => {
+              if (!driveBrowseBusy) {
+                cancelPendingAttachment();
+              }
+            }}
+            testID="md-drive-file-picker"
           />
 
           <MarkdownSearchSheet<ImageSearchItem>

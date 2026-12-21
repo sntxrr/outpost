@@ -82,7 +82,13 @@ import {
 } from '@/queue';
 import { LinkedTasksSection } from '@/screens/tasks';
 import type { CacheStore, DurableWave2StagingStore } from '@/storage';
-import { MODAL_SUPPORTED_ORIENTATIONS, TaskCheckMotion, shadowTokenToStyle } from '@/surfaces';
+import {
+  MODAL_SUPPORTED_ORIENTATIONS,
+  SwipeDismissSheet,
+  TaskCheckMotion,
+  confirmDiscardChanges,
+  shadowTokenToStyle,
+} from '@/surfaces';
 import {
   chromeMetrics as designChromeMetrics,
   surfaceMetrics as allSurfaceMetrics,
@@ -97,6 +103,7 @@ import { CalendarDrawerContent } from './CalendarDrawerContent';
 import { CalendarEventDetailPane } from './CalendarEventDetailPane';
 import {
   CalendarEventEditorSheet,
+  type CalendarEditorFormState,
   type CalendarEventEditorDraft,
 } from './CalendarEventEditorSheet';
 import { CalendarMonthView } from './CalendarMonthView';
@@ -669,11 +676,19 @@ function CalendarScreenInner({
     readonly eventId: string;
     readonly recurrenceId: string | null;
   } | null>(null);
-  const [quickCreateOpen, setQuickCreateOpen] = useState(false);
-  const [quickCreateSlot, setQuickCreateSlot] = useState<{
-    readonly date: string;
-    readonly startTime: string;
-    readonly endTime: string;
+  const [createSheetState, setCreateSheetState] = useState<{
+    readonly stage: 'quick' | 'full';
+    readonly slot: {
+      readonly date: string;
+      readonly startTime: string;
+      readonly endTime: string;
+    } | null;
+    readonly draft: CalendarEventEditorDraft | null;
+    readonly quickSeedDraft: CalendarEventEditorDraft | null;
+    readonly fullSeedDraft: CalendarEventEditorDraft | null;
+    readonly extras: Partial<CalendarEditorFormState> | null;
+    readonly quickDirty: boolean;
+    readonly fullDirty: boolean;
   } | null>(null);
   const [undoToast, setUndoToast] = useState<CalendarUndoState | null>(null);
   const [undoBusy, setUndoBusy] = useState(false);
@@ -704,15 +719,10 @@ function CalendarScreenInner({
       clearTimeout(timer);
     };
   }, [undoToast]);
-  const [editorState, setEditorState] = useState<
-    | { readonly mode: 'create'; readonly initialDraft: CalendarEventEditorDraft }
-    | {
-        readonly mode: 'edit';
-        readonly eventDocument: CalendarEventDocument;
-        readonly recurrenceId?: string | null;
-      }
-    | null
-  >(null);
+  const [editEventState, setEditEventState] = useState<{
+    readonly eventDocument: CalendarEventDocument;
+    readonly recurrenceId?: string | null;
+  } | null>(null);
   const [drawerBusy, setDrawerBusy] = useState(false);
   const [drawerError, setDrawerError] = useState<string | null>(null);
   const [pendingCalendarIds, setPendingCalendarIds] = useState<ReadonlySet<string>>(
@@ -980,9 +990,8 @@ function CalendarScreenInner({
     setSelectedItemKey(null);
     setPhoneDetailEvent(null);
     setPhoneDetailBirthday(null);
-    setQuickCreateOpen(false);
-    setQuickCreateSlot(null);
-    setEditorState(null);
+    setCreateSheetState(null);
+    setEditEventState(null);
     setRecurringPrompt(null);
     setGuestConfirmPlan(null);
     if (drawerMode === 'overlay') {
@@ -1492,8 +1501,16 @@ function CalendarScreenInner({
       onPressNewEvent({ date: anchorDate, view: activeView });
       return;
     }
-    setQuickCreateSlot(null);
-    setQuickCreateOpen(true);
+    setCreateSheetState({
+      stage: 'quick',
+      slot: null,
+      draft: null,
+      quickSeedDraft: null,
+      fullSeedDraft: null,
+      extras: null,
+      quickDirty: false,
+      fullDirty: false,
+    });
   }, [activeView, anchorDate, onPressNewEvent]);
 
   const handleLongPressSlotInternal = useCallback(
@@ -1502,12 +1519,20 @@ function CalendarScreenInner({
         onLongPressSlot(slot);
         return;
       }
-      setQuickCreateSlot({
-        date: slot.date,
-        startTime: formatMinutesHHMM(slot.startMinutes),
-        endTime: formatMinutesHHMM(Math.min(24 * 60 - 1, slot.endMinutes)),
+      setCreateSheetState({
+        stage: 'quick',
+        slot: {
+          date: slot.date,
+          startTime: formatMinutesHHMM(slot.startMinutes),
+          endTime: formatMinutesHHMM(Math.min(24 * 60 - 1, slot.endMinutes)),
+        },
+        draft: null,
+        quickSeedDraft: null,
+        fullSeedDraft: null,
+        extras: null,
+        quickDirty: false,
+        fullDirty: false,
       });
-      setQuickCreateOpen(true);
     },
     [onLongPressSlot],
   );
@@ -2069,28 +2094,104 @@ function CalendarScreenInner({
 
   const handleOpenEditEvent = useCallback((doc: CalendarEventDocument) => {
     setPhoneDetailEvent(null);
-    setEditorState({
-      mode: 'edit',
+    setEditEventState({
       eventDocument: doc,
       recurrenceId: doc.recurrence_id ?? null,
     });
   }, []);
 
   const handleEventDeleted = useCallback(
-    (info: { readonly eventId: string; readonly queuedOffline: boolean }) => {
+    (info: {
+      readonly eventId: string;
+      readonly queuedOffline: boolean;
+      readonly movedToTrash?: boolean;
+    }) => {
       setSelectedItemKey(null);
       setPhoneDetailEvent(null);
       if (info.queuedOffline) {
         setInlineNotice('Event delete queued in Pending Changes.');
+        return;
       }
+      if (info.movedToTrash && apiClient) {
+        setUndoToast({
+          message: 'Moved to Trash',
+          undo: async () => {
+            await restoreCalendarTrashItem(apiClient, info.eventId);
+            await Promise.all([
+              queryClient.invalidateQueries({ queryKey: CALENDAR_QUERY_KEYS.root }),
+              queryClient.invalidateQueries({ queryKey: CALENDAR_QUERY_KEYS.tasksRoot }),
+            ]);
+          },
+        });
+      }
+    },
+    [apiClient, queryClient],
+  );
+
+  const handleQuickCreateMoreOptions = useCallback((draft: CalendarEventEditorDraft) => {
+    setCreateSheetState((prev) =>
+      prev
+        ? { ...prev, stage: 'full', draft, fullSeedDraft: draft }
+        : {
+            stage: 'full',
+            slot: null,
+            draft,
+            quickSeedDraft: draft,
+            fullSeedDraft: draft,
+            extras: null,
+            quickDirty: false,
+            fullDirty: false,
+          },
+    );
+  }, []);
+
+  const handleQuickCreateDraftChange = useCallback(
+    (draft: CalendarEventEditorDraft, dirty: boolean) => {
+      setCreateSheetState((prev) =>
+        prev ? { ...prev, draft, quickDirty: dirty } : prev,
+      );
     },
     [],
   );
 
-  const handleQuickCreateMoreOptions = useCallback((draft: CalendarEventEditorDraft) => {
-    setQuickCreateOpen(false);
-    setEditorState({ mode: 'create', initialDraft: draft });
-  }, []);
+  const handleFullCreateFormChange = useCallback(
+    (form: CalendarEditorFormState, dirty: boolean) => {
+      setCreateSheetState((prev) => {
+        if (!prev) return prev;
+        const nextDraft: CalendarEventEditorDraft = {
+          summary: form.summary,
+          calendarId: form.calendarId,
+          allDay: form.allDay,
+          startDate: form.startDate,
+          startTime: form.startTime,
+          endDate: form.endDate,
+          endTime: form.endTime,
+          timezone: form.timezone,
+          ...(form.location ? { location: form.location } : {}),
+          ...(form.url ? { url: form.url } : {}),
+          ...(prev.draft?.linkedEmail && !form.unlinkEmail
+            ? { linkedEmail: prev.draft.linkedEmail }
+            : {}),
+        };
+        const extras: Partial<CalendarEditorFormState> = {
+          recurrence: form.recurrence,
+          conferenceUrl: form.conferenceUrl,
+          availability: form.availability,
+          attendees: form.attendees,
+          reminders: form.reminders,
+          description: form.description,
+          unlinkEmail: form.unlinkEmail,
+        };
+        return {
+          ...prev,
+          draft: nextDraft,
+          extras,
+          fullDirty: dirty,
+        };
+      });
+    },
+    [],
+  );
 
   const handleEditorOrQuickSaved = useCallback(
     (info: { readonly queuedOffline: boolean }) => {
@@ -2214,7 +2315,7 @@ function CalendarScreenInner({
       const endTime = evt.nativeEvent?.timestamp ?? swipeLastRef.current?.time ?? 0;
       swipeStartRef.current = null;
       swipeLastRef.current = null;
-      if (!start || inTrash) {
+      if (!start || inTrash || activeGestureLockRef.current) {
         return;
       }
       const dx = endX - start.x;
@@ -3168,82 +3269,169 @@ function CalendarScreenInner({
         </View>
       </AppDrawer>
 
-      {/* Phone full-screen in-shell Event / Birthday Detail view (#1120 + #1126, W2) */}
-      {showPhoneDetailView ? (
-        phoneDetailEvent ? (
-          <View
-            testID="calendar-event-detail-modal"
-            accessibilityViewIsModal
-            style={[styles.phoneDetailOverlay, { backgroundColor: colors.bgCanvas }]}
-          >
-            <CalendarEventDetailPane
-              item={phoneDetailEvent}
-              calendars={effectiveCalendars}
-              dualTimeZone={dualTimeZone}
-              dateTimePrefs={dateTimePrefs}
-              apiClient={apiClient}
-              queueEngine={explicitQueueEngine}
-              wave2StagingStore={explicitStagingStore}
-              capabilities={explicitCapabilities}
-              isOffline={isOffline}
-              instanceUrl={instanceUrl}
-              openWebBrowser={openWebBrowser}
-              linkedTasksSlot={renderEventLinkedTasks?.(phoneDetailEvent)}
-              presentation="sheet"
-              onEdit={handleOpenEditEvent}
-              onDeleted={handleEventDeleted}
-              onClose={() => setPhoneDetailEvent(null)}
-              closeButtonTestID="calendar-event-detail-modal-close"
-            />
-          </View>
-        ) : phoneDetailBirthday ? (
-          <View
-            testID="calendar-birthday-detail-modal"
-            accessibilityViewIsModal
-            style={[styles.phoneDetailOverlay, { backgroundColor: colors.bgCanvas }]}
-          >
-            <CalendarEventDetailPane
-              birthday={phoneDetailBirthday}
-              calendars={effectiveCalendars}
-              dualTimeZone={dualTimeZone}
-              dateTimePrefs={dateTimePrefs}
-              apiClient={apiClient}
-              queueEngine={explicitQueueEngine}
-              wave2StagingStore={explicitStagingStore}
-              capabilities={explicitCapabilities}
-              isOffline={isOffline}
-              instanceUrl={instanceUrl}
-              openWebBrowser={openWebBrowser}
-              presentation="sheet"
-              onClose={() => setPhoneDetailBirthday(null)}
-              closeButtonTestID="calendar-event-detail-modal-close"
-            />
-          </View>
-        ) : null
-      ) : null}
-
-      {/* + New Quick-Create sheet (#1120 + #1122 long-press slot pre-fill) */}
-      <CalendarQuickCreateSheet
-        visible={quickCreateOpen}
-        initialDate={quickCreateSlot?.date ?? anchorDate}
-        initialStartTime={quickCreateSlot?.startTime}
-        initialEndTime={quickCreateSlot?.endTime}
-        defaultCalendarId={serverPrefs?.calendar_default_id}
-        calendars={effectiveCalendars}
-        dateTimePrefs={dateTimePrefs}
-        deviceTimeZone={dualTimeZone.deviceZone}
-        now={referenceInstant}
-        apiClient={apiClient}
-        queueEngine={explicitQueueEngine}
-        wave2StagingStore={explicitStagingStore}
-        isOffline={isOffline}
-        onMoreOptions={handleQuickCreateMoreOptions}
-        onSaved={handleEditorOrQuickSaved}
-        onClose={() => {
-          setQuickCreateOpen(false);
-          setQuickCreateSlot(null);
+      {/* Phone in-shell Event / Birthday Detail sheet (#1120, #1126, #1148 scroll-at-top-then-swipe-down, W2 no native Modal) */}
+      <SwipeDismissSheet
+        visible={showPhoneDetailView}
+        useModal={false}
+        presentation="sheet"
+        detents={['max']}
+        maxHeightRatio={0.76}
+        onDismiss={() => {
+          setPhoneDetailEvent(null);
+          setPhoneDetailBirthday(null);
         }}
-      />
+        backdropAccessibilityLabel="Close details"
+        testID={phoneDetailEvent ? 'calendar-event-detail-sheet' : 'calendar-birthday-detail-sheet'}
+        sheetTestID={phoneDetailEvent ? 'calendar-event-detail-modal' : 'calendar-birthday-detail-modal'}
+      >
+        {phoneDetailEvent ? (
+          <CalendarEventDetailPane
+            item={phoneDetailEvent}
+            calendars={effectiveCalendars}
+            dualTimeZone={dualTimeZone}
+            dateTimePrefs={dateTimePrefs}
+            apiClient={apiClient}
+            queueEngine={explicitQueueEngine}
+            wave2StagingStore={explicitStagingStore}
+            capabilities={explicitCapabilities}
+            isOffline={isOffline}
+            instanceUrl={instanceUrl}
+            openWebBrowser={openWebBrowser}
+            linkedTasksSlot={renderEventLinkedTasks?.(phoneDetailEvent)}
+            presentation="sheet"
+            onEdit={handleOpenEditEvent}
+            onDeleted={handleEventDeleted}
+            onClose={() => setPhoneDetailEvent(null)}
+            closeButtonTestID="calendar-event-detail-modal-close"
+          />
+        ) : phoneDetailBirthday ? (
+          <CalendarEventDetailPane
+            birthday={phoneDetailBirthday}
+            calendars={effectiveCalendars}
+            dualTimeZone={dualTimeZone}
+            dateTimePrefs={dateTimePrefs}
+            apiClient={apiClient}
+            queueEngine={explicitQueueEngine}
+            wave2StagingStore={explicitStagingStore}
+            capabilities={explicitCapabilities}
+            isOffline={isOffline}
+            instanceUrl={instanceUrl}
+            openWebBrowser={openWebBrowser}
+            presentation="sheet"
+            onClose={() => setPhoneDetailBirthday(null)}
+            closeButtonTestID="calendar-event-detail-modal-close"
+          />
+        ) : null}
+      </SwipeDismissSheet>
+
+      {/* Hierarchical Quick Create <-> Full Event Editor <-> Dismiss sheet (#1148) */}
+      <SwipeDismissSheet
+        visible={createSheetState !== null}
+        detents={[460, 'max']}
+        detentIndex={createSheetState?.stage === 'full' ? 1 : 0}
+        onDetentIndexChange={(nextIdx) =>
+          setCreateSheetState((prev) => {
+            if (!prev) return prev;
+            const nextStage = nextIdx === 1 ? 'full' : 'quick';
+            if (nextStage === prev.stage) return prev;
+            return {
+              ...prev,
+              stage: nextStage,
+              ...(nextStage === 'full'
+                ? { fullSeedDraft: prev.draft }
+                : { quickSeedDraft: prev.draft }),
+            };
+          })
+        }
+        confirmDismiss={
+          createSheetState && (createSheetState.quickDirty || createSheetState.fullDirty)
+            ? () => confirmDiscardChanges()
+            : undefined
+        }
+        onDismiss={() => setCreateSheetState(null)}
+        maxHeightRatio={0.92}
+        tabletMaxWidth={560}
+        backdropAccessibilityLabel="Close new event"
+        testID="calendar-create-sheet"
+        sheetTestID={
+          createSheetState?.stage === 'full'
+            ? 'calendar-event-editor-sheet'
+            : 'calendar-quick-create-sheet'
+        }
+        sheetStyle={
+          !layout.isPhone
+            ? {
+                backgroundColor:
+                  effectiveSurface === 'inset' ? colors.bgElevated : colors.bgCanvas,
+                borderRadius:
+                  effectiveSurface === 'inset'
+                    ? radii.lg
+                    : effectiveSurface === 'hybrid'
+                      ? radii.md
+                      : radii.none,
+              }
+            : undefined
+        }
+      >
+        {createSheetState?.stage === 'full' ? (
+          <CalendarEventEditorSheet
+            visible
+            embeddedInSheet
+            mode="create"
+            initialDraft={
+              createSheetState.fullSeedDraft ?? {
+                summary: '',
+                calendarId: serverPrefs?.calendar_default_id ?? '',
+                allDay: false,
+                startDate: createSheetState.slot?.date ?? anchorDate,
+                startTime: createSheetState.slot?.startTime ?? '09:00',
+                endDate: createSheetState.slot?.date ?? anchorDate,
+                endTime: createSheetState.slot?.endTime ?? '10:00',
+                timezone: dualTimeZone.deviceZone,
+              }
+            }
+            initialFormExtras={createSheetState.extras}
+            externalDirty={createSheetState.quickDirty || createSheetState.fullDirty}
+            onFormChange={handleFullCreateFormChange}
+            calendars={effectiveCalendars}
+            defaultCalendarId={serverPrefs?.calendar_default_id}
+            dateTimePrefs={dateTimePrefs}
+            deviceTimeZone={dualTimeZone.deviceZone}
+            apiClient={apiClient}
+            cacheStore={cacheStore}
+            instanceUrl={instanceUrl}
+            queueEngine={explicitQueueEngine}
+            wave2StagingStore={explicitStagingStore}
+            isOffline={isOffline}
+            onSaved={handleEditorOrQuickSaved}
+            onClose={() => setCreateSheetState(null)}
+          />
+        ) : createSheetState ? (
+          <CalendarQuickCreateSheet
+            visible
+            embeddedInSheet
+            initialDate={createSheetState.slot?.date ?? anchorDate}
+            initialStartTime={createSheetState.slot?.startTime}
+            initialEndTime={createSheetState.slot?.endTime}
+            initialDraftOverride={createSheetState.quickSeedDraft}
+            fullExtras={createSheetState.extras}
+            externalDirty={createSheetState.quickDirty || createSheetState.fullDirty}
+            onDraftChange={handleQuickCreateDraftChange}
+            defaultCalendarId={serverPrefs?.calendar_default_id}
+            calendars={effectiveCalendars}
+            dateTimePrefs={dateTimePrefs}
+            deviceTimeZone={dualTimeZone.deviceZone}
+            now={referenceInstant}
+            apiClient={apiClient}
+            queueEngine={explicitQueueEngine}
+            wave2StagingStore={explicitStagingStore}
+            isOffline={isOffline}
+            onMoreOptions={handleQuickCreateMoreOptions}
+            onSaved={handleEditorOrQuickSaved}
+            onClose={() => setCreateSheetState(null)}
+          />
+        ) : null}
+      </SwipeDismissSheet>
 
       {/* Undo toast on Calendar drag / resize / Task Snooze (#1122) */}
       {undoToast ? (
@@ -3575,27 +3763,28 @@ function CalendarScreenInner({
         </View>
       </Modal>
 
-      {/* Full web-parity Event Editor sheet (#1120) */}
+      {/* Full web-parity Event Editor sheet (edit mode, #1120 + #1148) */}
       <CalendarEventEditorSheet
-        visible={editorState !== null}
-        mode={editorState?.mode ?? 'create'}
-        eventDocument={editorState?.mode === 'edit' ? editorState.eventDocument : null}
-        recurrenceId={editorState?.mode === 'edit' ? editorState.recurrenceId : null}
-        initialDraft={editorState?.mode === 'create' ? editorState.initialDraft : null}
+        visible={editEventState !== null}
+        mode="edit"
+        eventDocument={editEventState?.eventDocument ?? null}
+        recurrenceId={editEventState?.recurrenceId ?? null}
         calendars={effectiveCalendars}
         defaultCalendarId={serverPrefs?.calendar_default_id}
         dateTimePrefs={dateTimePrefs}
         deviceTimeZone={dualTimeZone.deviceZone}
         apiClient={apiClient}
+        cacheStore={cacheStore}
+        instanceUrl={instanceUrl}
         queueEngine={explicitQueueEngine}
         wave2StagingStore={explicitStagingStore}
         isOffline={isOffline}
         linkedItemsSlot={
-          editorState?.mode === 'edit' && editorState.eventDocument.id ? (
+          editEventState?.eventDocument.id ? (
             <LinkedTasksSection
               testID="calendar-editor-linked-tasks"
               kind="event"
-              targetId={editorState.eventDocument.id}
+              targetId={editEventState.eventDocument.id}
               dateTimePrefs={dateTimePrefs}
               apiClient={apiClient}
               cacheStore={cacheStore}
@@ -3606,7 +3795,7 @@ function CalendarScreenInner({
           ) : undefined
         }
         onSaved={handleEditorOrQuickSaved}
-        onClose={() => setEditorState(null)}
+        onClose={() => setEditEventState(null)}
       />
     </View>
   );

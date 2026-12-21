@@ -8,15 +8,17 @@ import { MODAL_SUPPORTED_ORIENTATIONS } from '@/surfaces';
 import { chromeMetrics, useTheme } from '@/theme';
 
 import { describeDriveItem, formatDriveDate, type DriveItem } from './drive-logic';
+import { DriveNativePreview } from './previews/DriveNativePreview';
 
 /**
- * The seam between the Drive browser (T20) and native file previews (T21).
+ * The seam between the Drive browser and native file previews.
  *
  * The browser only ever calls `<DrivePreviewHost request={…} />` when a file is opened.
- * T21 registers renderers (image pager, PDF, audio, video, text, Office, `.md` editor) with
- * `registerDrivePreviewRenderer` from its own files, so previews never edit browser code.
- * A renderer returns `null` for files it does not handle; the first non-null result wins,
- * and the calm fallback card below covers everything else.
+ * Every file gets a native full-screen preview from `previews/` (image pager, PDF, audio,
+ * video, text/code/CSV, the OS preview for Office and unknown formats, and the `.md`
+ * editor), each with Share / Export. Renderers added with `registerDrivePreviewRenderer`
+ * are asked first (the first non-null result wins), so another feature can take over a
+ * file type without editing browser code.
  */
 
 export interface DrivePreviewRequest {
@@ -114,10 +116,10 @@ export function DrivePreviewHost({ request, testID = 'drive-preview-host', ...re
       return <>{rendered}</>;
     }
   }
-  return <DrivePreviewFallback {...props} testID={testID} />;
+  return <DriveNativePreview {...props} />;
 }
 
-/** Shown when no native preview handles the file yet. */
+/** A plain details card, for renderers that want a calm placeholder. */
 export function DrivePreviewFallback({
   request,
   onClose,

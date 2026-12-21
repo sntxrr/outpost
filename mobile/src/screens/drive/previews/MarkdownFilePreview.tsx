@@ -1,0 +1,398 @@
+import type { components, OutpostApiClient } from '@outpost/api-client';
+import { AlertTriangle, Code2, FileText, WifiOff } from 'lucide-react-native';
+import { useQuery } from '@tanstack/react-query';
+import React, { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { AppState, Pressable, StyleSheet, View } from 'react-native';
+
+import {
+  createMobileMarkdownEditorHost,
+  MarkdownEditorSheet,
+  type EditorMode,
+  type MarkdownEditorSheetHandle,
+} from '@/markdown-editor';
+import { openInAppLink } from '@/navigation';
+import { chromeMetrics, useTheme } from '@/theme';
+
+import type { DriveItem } from '../drive-logic';
+import type { DrivePreviewRenderProps } from '../preview-host';
+import { DrivePreviewNeedsConnectionError, loadDriveText, type DrivePreviewEnv } from './drive-file-source';
+import {
+  createMarkdownAutosave,
+  type MarkdownAutosave,
+  type MarkdownAutosaveSnapshot,
+  type MarkdownSaveResult,
+} from './markdown-autosave';
+import { MarkdownConflictSheet } from './MarkdownConflictSheet';
+import { describePreviewError, useDriveShare } from './preview-hooks';
+import { useDrivePreviewEnv } from './preview-env';
+import { PreviewButton, PreviewFrame, PreviewMessage } from './PreviewFrame';
+
+type NoteDocument = components['schemas']['NoteDocument'];
+
+interface ConflictState {
+  /** `null` while the version in storage loads. */
+  readonly latest: string | null;
+  readonly etag: string | null;
+  readonly error: string | null;
+  readonly busy: boolean;
+}
+
+/** Largest `.md` file opened read-only from the device while offline (matches `MaxNoteBytes`). */
+const OFFLINE_MARKDOWN_MAX_BYTES = 10 * 1024 * 1024;
+
+interface LoadedMarkdown {
+  readonly content: string;
+  readonly etag: string | null;
+  readonly inNoteFolder: boolean;
+  readonly path: string;
+  /** `true` when opened from the device with no connection: read-only. */
+  readonly readOnly: boolean;
+}
+
+async function fetchNoteDocument(apiClient: OutpostApiClient, id: string): Promise<NoteDocument> {
+  const res = await apiClient.GET('/api/v1/notes/{id}', { params: { path: { id } } });
+  if (!res.data) {
+    if (res.response.status === 413) {
+      throw new Error('This file is too large to edit on a phone. Share it to another app to open it.');
+    }
+    throw new Error(`Couldn’t open this file (HTTP ${res.response.status}).`);
+  }
+  return res.data;
+}
+
+async function loadMarkdown(
+  env: DrivePreviewEnv,
+  apiClient: OutpostApiClient | null,
+  item: DriveItem,
+  isOffline: boolean,
+): Promise<LoadedMarkdown> {
+  if (!isOffline && apiClient) {
+    const doc = await fetchNoteDocument(apiClient, item.id);
+    return { content: doc.content, etag: doc.etag, inNoteFolder: doc.in_note_folder, path: doc.path, readOnly: false };
+  }
+  // Offline: read the `Available Offline` (or cached) copy. Edits need a connection.
+  const text = await loadDriveText(env, item, { isOffline: true, maxPreviewBytes: OFFLINE_MARKDOWN_MAX_BYTES });
+  return { content: text.text, etag: null, inNoteFolder: false, path: item.path, readOnly: true };
+}
+
+export function describeSaveStatus(snapshot: MarkdownAutosaveSnapshot | null, readOnly: boolean): string | null {
+  if (readOnly) return 'Offline · read only';
+  switch (snapshot?.status) {
+    case 'saving':
+      return 'Saving…';
+    case 'dirty':
+      return 'Edited';
+    case 'saved':
+      return 'Saved';
+    case 'conflict':
+      return 'Changed somewhere else';
+    case 'failed':
+      return 'Not saved';
+    default:
+      return null;
+  }
+}
+
+/**
+ * Standalone `.md` files open in the full Markdown editor (`surface="drive"`): autosave
+ * through the Notes API with `If-Match`, a two-version compare on `412`, and no
+ * Note-Folder-only `[[` wikilink creation for files outside a Note Folder.
+ */
+export function MarkdownFilePreview({ request, apiClient, isOffline, onClose, onOpenDetails }: DrivePreviewRenderProps) {
+  const { item } = request;
+  const env = useDrivePreviewEnv();
+  const { theme } = useTheme();
+  const { colors, radii } = theme;
+  const editorRef = useRef<MarkdownEditorSheetHandle>(null);
+  const [mode, setMode] = useState<EditorMode>('styled');
+  // After Reload latest, the editor shows the stored version (bumping `revision` reloads it).
+  const [editorDoc, setEditorDoc] = useState<{ readonly content: string; readonly revision: number } | null>(null);
+  const [conflict, setConflict] = useState<ConflictState | null>(null);
+  const [conflictHidden, setConflictHidden] = useState(false);
+  const [closeNotice, setCloseNotice] = useState<string | null>(null);
+  // The connection when the file opened (or on Try again): a flicker never reloads the editor.
+  const [openedOffline, setOpenedOffline] = useState(isOffline);
+
+  // Keyed outside `['drive']`, so a Drive invalidation never reloads the open editor.
+  const doc = useQuery<LoadedMarkdown>({
+    queryKey: ['drive-preview-markdown', item.id, openedOffline],
+    queryFn: () => loadMarkdown(env, apiClient, item, openedOffline),
+    networkMode: 'always',
+    retry: false,
+    staleTime: Infinity,
+    gcTime: 0,
+    refetchOnWindowFocus: false,
+    refetchOnReconnect: false,
+  });
+  const loaded = doc.data ?? null;
+
+  // Set when the user chose to throw away unsaved edits: unmount must not save them.
+  const discardedRef = useRef(false);
+
+  const loadLatest = useCallback(() => {
+    if (!apiClient) return;
+    // The compare loads the version now in storage. A failure keeps `latest` empty and
+    // offers Try again, so Reload / Overwrite never act on a version that never loaded.
+    setConflict({ latest: null, etag: null, error: null, busy: false });
+    fetchNoteDocument(apiClient, item.id).then(
+      (latest) => setConflict({ latest: latest.content, etag: latest.etag, error: null, busy: false }),
+      (error: unknown) => setConflict({ latest: null, etag: null, error: describePreviewError(error), busy: false }),
+    );
+  }, [apiClient, item.id]);
+
+  const autosave = useMemo<MarkdownAutosave | null>(() => {
+    if (!loaded || loaded.readOnly || !loaded.etag || !apiClient) return null;
+    const openConflict = () => {
+      setConflictHidden(false);
+      loadLatest();
+    };
+    return createMarkdownAutosave({
+      initialContent: loaded.content,
+      initialEtag: loaded.etag,
+      save: async (content, etag): Promise<MarkdownSaveResult> => {
+        const res = await apiClient.PUT('/api/v1/notes/{id}', {
+          params: { path: { id: item.id }, header: { 'If-Match': etag } },
+          body: { content },
+        });
+        if (res.data) return { ok: true, etag: res.data.etag };
+        if (res.response.status === 412) {
+          openConflict();
+          return { ok: false, conflict: true };
+        }
+        return { ok: false, conflict: false, message: `Couldn’t save (HTTP ${res.response.status}).` };
+      },
+    });
+  }, [apiClient, item.id, loaded, loadLatest]);
+
+  const subscribe = useCallback((listener: () => void) => (autosave ? autosave.subscribe(listener) : () => undefined), [autosave]);
+  const getSnapshot = useCallback(() => autosave?.snapshot() ?? null, [autosave]);
+  const snapshot = useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+  const conflictOpen = snapshot?.status === 'conflict';
+  // No etag: the stored copy changes as autosave runs, so Share always revalidates.
+  const share = useDriveShare(env, item, { etag: null, isOffline, mimeType: 'text/markdown' });
+
+  /** Pulls the editor's latest text into autosave (the WebView debounces its own updates). */
+  const pullEditorText = useCallback(async () => {
+    if (!autosave) return;
+    const latest = await editorRef.current?.flushMarkdown().catch(() => null);
+    if (typeof latest === 'string') autosave.edit(latest);
+  }, [autosave]);
+
+  const saveNow = useCallback(async () => {
+    if (!autosave) return null;
+    await pullEditorText();
+    return autosave.flush();
+  }, [autosave, pullEditorText]);
+
+  useEffect(() => {
+    if (!autosave) return undefined;
+    // Save right away when the app goes to the background.
+    const sub = AppState.addEventListener('change', (next) => {
+      if (next !== 'active') void saveNow();
+    });
+    return () => {
+      sub.remove();
+      if (discardedRef.current) autosave.dispose();
+      else void autosave.flush().finally(() => autosave.dispose());
+    };
+  }, [autosave, saveNow]);
+
+  const host = useMemo(
+    () =>
+      createMobileMarkdownEditorHost({
+        apiClient,
+        noteId: loaded?.inNoteFolder ? item.id : null,
+        notePath: loaded?.path ?? item.path,
+        automaticFileCache: env.automaticFileCache,
+        instanceUrl: env.instanceUrl,
+        getAccessToken: env.getAccessToken,
+      }),
+    [apiClient, env, item.id, item.path, loaded?.inNoteFolder, loaded?.path],
+  );
+
+  const discardAndClose = useCallback(() => {
+    discardedRef.current = true;
+    onClose();
+  }, [onClose]);
+
+  /** Saves, then closes. Resolves `false` when the preview stayed open (conflict or failure). */
+  const close = useCallback(async (): Promise<boolean> => {
+    if (!autosave) {
+      onClose();
+      return true;
+    }
+    if (closeNotice) {
+      discardAndClose();
+      return true;
+    }
+    const result = await saveNow();
+    if (!result || result.status === 'saved') {
+      onClose();
+      return true;
+    }
+    if (result.status === 'conflict') {
+      setConflictHidden(false);
+    } else if (result.status === 'failed') {
+      setCloseNotice(`Couldn’t save your changes${result.error ? `: ${result.error}` : '.'} Close again to discard them.`);
+    }
+    return false;
+  }, [autosave, closeNotice, discardAndClose, onClose, saveNow]);
+
+  // Links leave Drive: save and close the preview first so the target isn't hidden under it.
+  const openLinkOutside = useCallback(
+    (uri: string, label: string) => {
+      void close().then((closed) => {
+        if (closed) openInAppLink(uri, { label });
+      });
+    },
+    [close],
+  );
+  const openAttachmentOutside = useCallback(
+    (id: string, name: string) => openLinkOutside(`outpost-item://file/${encodeURIComponent(id)}`, name),
+    [openLinkOutside],
+  );
+
+  const shareMarkdown = useCallback(() => {
+    // Share what is on screen: save pending edits first.
+    void saveNow().then(() => share.share());
+  }, [saveNow, share]);
+
+  const reloadLatest = () => {
+    if (!autosave || !conflict?.etag || conflict.latest === null) return;
+    autosave.reloadLatest(conflict.latest, conflict.etag);
+    setEditorDoc((prev) => ({ content: conflict.latest ?? '', revision: (prev?.revision ?? 0) + 1 }));
+    setConflict(null);
+  };
+
+  const overwrite = () => {
+    if (!autosave || !conflict?.etag || conflict.latest === null) return;
+    setConflict({ ...conflict, busy: true });
+    void autosave.overwrite(conflict.latest, conflict.etag).then((result) => {
+      if (result.status === 'saved') {
+        setConflict(null);
+      } else if (result.status === 'failed') {
+        setConflict((prev) => (prev ? { ...prev, busy: false, error: result.error } : prev));
+      }
+    });
+  };
+
+  const toolbarActions = loaded ? (
+    <>
+      {conflictOpen && conflictHidden ? (
+        <Pressable
+          testID="drive-md-compare"
+          onPress={() => setConflictHidden(false)}
+          accessibilityRole="button"
+          accessibilityLabel="Compare versions"
+          style={({ pressed }) => [styles.iconButton, { borderRadius: radii.sm }, pressed && { backgroundColor: colors.bgHover }]}
+        >
+          <AlertTriangle size={20} color={colors.statusWarn} />
+        </Pressable>
+      ) : null}
+      <Pressable
+        testID="drive-md-mode"
+        onPress={() => {
+          const next: EditorMode = mode === 'styled' ? 'raw' : 'styled';
+          editorRef.current?.setMode(next);
+          setMode(next);
+        }}
+        accessibilityRole="button"
+        accessibilityLabel={mode === 'styled' ? 'Show Markdown source' : 'Show formatted text'}
+        style={({ pressed }) => [styles.iconButton, { borderRadius: radii.sm }, pressed && { backgroundColor: colors.bgHover }]}
+      >
+        {mode === 'styled' ? <Code2 size={20} color={colors.textPrimary} /> : <FileText size={20} color={colors.textPrimary} />}
+      </Pressable>
+    </>
+  ) : null;
+
+  let body: React.ReactNode;
+  if (doc.isError) {
+    const offline = doc.error instanceof DrivePreviewNeedsConnectionError;
+    body = (
+      <PreviewMessage
+        testID="drive-md-error"
+        icon={offline ? <WifiOff size={44} color={colors.textMuted} strokeWidth={1.4} /> : undefined}
+        title={offline ? 'Not saved on this device' : 'Couldn’t open this file'}
+        detail={describePreviewError(doc.error)}
+        actions={
+          <PreviewButton
+            label="Try again"
+            onPress={() => {
+              if (openedOffline !== isOffline) setOpenedOffline(isOffline);
+              else void doc.refetch();
+            }}
+            testID="drive-md-retry"
+          />
+        }
+      />
+    );
+  } else if (!loaded) {
+    body = <PreviewMessage testID="drive-md-loading" busy title="Loading…" />;
+  } else {
+    body = (
+      <MarkdownEditorSheet
+        ref={editorRef}
+        testID="drive-md-editor"
+        docKey={`drive:${item.id}`}
+        revision={editorDoc?.revision ?? 0}
+        initialMarkdown={editorDoc?.content ?? loaded.content}
+        title={item.name}
+        surface={loaded.inNoteFolder ? 'note' : 'drive'}
+        supportsNoteWikilinks={loaded.inNoteFolder}
+        currentItemId={item.id}
+        readOnly={loaded.readOnly}
+        autoFocus={!loaded.readOnly}
+        showHeader={false}
+        initialMode={mode}
+        onModeChange={setMode}
+        host={host}
+        onChangeMarkdown={(markdown) => autosave?.edit(markdown)}
+        onOpenItemLink={openLinkOutside}
+        onOpenAttachment={openAttachmentOutside}
+      />
+    );
+  }
+
+  return (
+    <PreviewFrame
+      item={item}
+      subtitle={loaded ? describeSaveStatus(snapshot, loaded.readOnly) : null}
+      onClose={() => void close()}
+      onOpenDetails={onOpenDetails}
+      onShare={shareMarkdown}
+      shareBusy={share.busy}
+      notice={closeNotice ?? share.notice ?? (snapshot?.status === 'failed' ? snapshot.error : null)}
+      toolbarActions={toolbarActions}
+      testID="drive-md-preview"
+      frameBody={false}
+    >
+      <View style={styles.fill}>{body}</View>
+      {conflictOpen && !conflictHidden && conflict && snapshot ? (
+        <MarkdownConflictSheet
+          fileName={item.name}
+          latest={conflict.latest}
+          draft={snapshot.draft}
+          busy={conflict.busy}
+          error={conflict.error}
+          onReloadLatest={reloadLatest}
+          onOverwrite={overwrite}
+          onRetryLatest={loadLatest}
+          onDiscard={discardAndClose}
+          onDismiss={() => setConflictHidden(true)}
+        />
+      ) : null}
+    </PreviewFrame>
+  );
+}
+
+const styles = StyleSheet.create({
+  fill: {
+    flex: 1,
+  },
+  iconButton: {
+    width: chromeMetrics.touchTargetMin,
+    height: chromeMetrics.touchTargetMin,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+});

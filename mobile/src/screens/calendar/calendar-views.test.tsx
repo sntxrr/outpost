@@ -4,6 +4,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 import * as Haptics from 'expo-haptics';
 import React from 'react';
 import { Dimensions, SectionList, StyleSheet } from 'react-native';
+import * as RNGH from 'react-native-gesture-handler';
 import * as Reanimated from 'react-native-reanimated';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 
@@ -378,9 +379,45 @@ describe('CalendarMonthView', () => {
     expect(screen.getByTestId('calendar-month-day-sheet')).toBeTruthy();
     expect(screen.getByText('Architecture Sync')).toBeTruthy();
     expect(screen.getByText('Customer Call')).toBeTruthy();
+    // "Open in Day" button is removed in #1148; swipe up on grip jumps to Day view instead
+    expect(screen.queryByTestId('calendar-month-sheet-open-day')).toBeNull();
 
-    // Tapping "Open in Day" closes sheet and jumps to Day view on 2026-12-09
-    await fireEvent.press(screen.getByTestId('calendar-month-sheet-open-day'));
+    // Swiping down dismisses the sheet without jumping to Day
+    const panDown = (
+      RNGH as unknown as {
+        __getMockGestureByTestId: (id: string) => {
+          handlers: Record<string, (...args: unknown[]) => unknown>;
+        } | undefined;
+      }
+    ).__getMockGestureByTestId('calendar-month-day-sheet-host-pan');
+    expect(panDown).toBeDefined();
+    await act(async () => {
+      panDown?.handlers.onBegin?.({ translationY: 0, velocityY: 0 });
+      panDown?.handlers.onStart?.({ translationY: 0, velocityY: 0 });
+      panDown?.handlers.onUpdate?.({ translationY: 180, velocityY: 0 });
+      panDown?.handlers.onEnd?.({ translationY: 180, velocityY: 0 }, true);
+      panDown?.handlers.onFinalize?.({ translationY: 180, velocityY: 0 }, true);
+    });
+    expect(screen.queryByTestId('calendar-month-day-sheet')).toBeNull();
+    expect(onOpenDay).not.toHaveBeenCalled();
+
+    // Re-open Dec 9 and swipe UP on the grip to jump to Day view on 2026-12-09
+    await fireEvent.press(screen.getByTestId('calendar-month-cell-2026-12-09'));
+    expect(screen.getByTestId('calendar-month-day-sheet')).toBeTruthy();
+    const panUp = (
+      RNGH as unknown as {
+        __getMockGestureByTestId: (id: string) => {
+          handlers: Record<string, (...args: unknown[]) => unknown>;
+        } | undefined;
+      }
+    ).__getMockGestureByTestId('calendar-month-day-sheet-host-pan');
+    await act(async () => {
+      panUp?.handlers.onBegin?.({ translationY: 0, velocityY: 0 });
+      panUp?.handlers.onStart?.({ translationY: 0, velocityY: 0 });
+      panUp?.handlers.onUpdate?.({ translationY: -120, velocityY: -200 });
+      panUp?.handlers.onEnd?.({ translationY: -120, velocityY: -200 }, true);
+      panUp?.handlers.onFinalize?.({ translationY: -120, velocityY: -200 }, true);
+    });
     expect(onOpenDay).toHaveBeenCalledWith('2026-12-09');
     expect(screen.queryByTestId('calendar-month-day-sheet')).toBeNull();
   });
@@ -855,11 +892,25 @@ describe('CalendarScreen', () => {
     await fireEvent.press(screen.getByTestId('calendar-drawer-cal-cal_work'));
     expect(await screen.findByText('Sprint Planning')).toBeTruthy();
 
-    // Switch to Month -> tap Dec 9 -> tap "Open in Day" -> jumps straight to Day view
+    // Switch to Month -> tap Dec 9 -> swipe up on grip -> jumps straight to Day view
     await fireEvent.press(screen.getByTestId('calendar-view-tab-month'));
     await fireEvent.press(screen.getByTestId('calendar-month-cell-2026-12-09'));
     expect(screen.getByTestId('calendar-month-day-sheet')).toBeTruthy();
-    await fireEvent.press(screen.getByTestId('calendar-month-sheet-open-day'));
+    expect(screen.queryByTestId('calendar-month-sheet-open-day')).toBeNull();
+    const tabletMonthPan = (
+      RNGH as unknown as {
+        __getMockGestureByTestId: (id: string) => {
+          handlers: Record<string, (...args: unknown[]) => unknown>;
+        } | undefined;
+      }
+    ).__getMockGestureByTestId('calendar-month-day-sheet-host-pan');
+    await act(async () => {
+      tabletMonthPan?.handlers.onBegin?.({ translationY: 0, velocityY: 0 });
+      tabletMonthPan?.handlers.onStart?.({ translationY: 0, velocityY: 0 });
+      tabletMonthPan?.handlers.onUpdate?.({ translationY: -120, velocityY: -200 });
+      tabletMonthPan?.handlers.onEnd?.({ translationY: -120, velocityY: -200 }, true);
+      tabletMonthPan?.handlers.onFinalize?.({ translationY: -120, velocityY: -200 }, true);
+    });
 
     expect(screen.getByTestId('calendar-day-view')).toBeTruthy();
     expect(screen.getByTestId('calendar-view-tab-day').props.accessibilityState?.selected).toBe(true);

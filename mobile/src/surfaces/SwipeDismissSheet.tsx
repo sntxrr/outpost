@@ -107,6 +107,11 @@ export interface SwipeDismissSheetProps {
   readonly tabletMaxWidth?: number;
   /** Lift the sheet above the software keyboard (default true). */
   readonly avoidKeyboard?: boolean;
+  /**
+   * Present inside a native `<Modal>` (default `true`). Pass `false` for in-shell sheets
+   * that must allow sibling overlays (such as `OverlayDetailHost`) to render above them.
+   */
+  readonly useModal?: boolean;
   /** Accessibility label for the backdrop (default `"Close"`). */
   readonly backdropAccessibilityLabel?: string;
   /** Extra styles merged onto the sheet surface. */
@@ -200,6 +205,7 @@ function SwipeDismissSheetHost({
   maxHeightRatio,
   tabletMaxWidth = 520,
   avoidKeyboard = true,
+  useModal = true,
   backdropAccessibilityLabel = 'Close',
   sheetStyle,
   testID = 'swipe-dismiss-sheet',
@@ -619,6 +625,67 @@ function SwipeDismissSheetHost({
 
   const resolvedSheetTestID = sheetTestID ?? `${testID}-sheet`;
 
+  const hostContent = (
+    <GestureHandlerRootView style={styles.fill}>
+      <KeyboardAvoidingView
+        testID={testID}
+        behavior="padding"
+        enabled={avoidKeyboard}
+        accessibilityViewIsModal
+        onAccessibilityEscape={dismiss}
+        style={[styles.fill, isBottomSheet ? styles.rootBottom : styles.rootCentered]}
+      >
+        <Animated.View
+          pointerEvents="box-none"
+          style={[StyleSheet.absoluteFill, { backgroundColor: colors.overlayScrim }, backdropStyle]}
+        >
+          <Pressable
+            testID={`${testID}-backdrop`}
+            accessibilityRole="button"
+            accessibilityLabel={backdropAccessibilityLabel}
+            onPress={dismissOnBackdropPress ? dismiss : undefined}
+            style={StyleSheet.absoluteFill}
+          />
+        </Animated.View>
+
+        <GestureDetector gesture={panGesture}>
+          <Animated.View
+            style={[
+              isBottomSheet ? styles.wrapperBottom : [styles.wrapperCentered, { maxWidth: tabletMaxWidth }],
+              translateStyle,
+            ]}
+          >
+            <Animated.View
+              testID={resolvedSheetTestID}
+              onLayout={handleSheetLayout}
+              style={[styles.sheet, surfaceStyle, { maxHeight }, sheetStyle, heightStyle]}
+            >
+              {showGrabHandle ? (
+                <View style={styles.grabHandleRow}>
+                  <View
+                    testID={`${testID}-grab-handle`}
+                    style={[styles.grabHandle, { backgroundColor: colors.borderStrong }]}
+                  />
+                </View>
+              ) : null}
+              <SwipeDismissSheetContext.Provider value={contextValue}>
+                <View style={styles.content}>{children}</View>
+              </SwipeDismissSheetContext.Provider>
+            </Animated.View>
+          </Animated.View>
+        </GestureDetector>
+      </KeyboardAvoidingView>
+    </GestureHandlerRootView>
+  );
+
+  if (!useModal) {
+    return (
+      <View pointerEvents="box-none" style={styles.inlineOverlay}>
+        {hostContent}
+      </View>
+    );
+  }
+
   return (
     <Modal
       visible
@@ -627,56 +694,7 @@ function SwipeDismissSheetHost({
       supportedOrientations={MODAL_SUPPORTED_ORIENTATIONS}
       onRequestClose={dismiss}
     >
-      <GestureHandlerRootView style={styles.fill}>
-        <KeyboardAvoidingView
-          testID={testID}
-          behavior="padding"
-          enabled={avoidKeyboard}
-          accessibilityViewIsModal
-          onAccessibilityEscape={dismiss}
-          style={[styles.fill, isBottomSheet ? styles.rootBottom : styles.rootCentered]}
-        >
-          <Animated.View
-            pointerEvents="box-none"
-            style={[StyleSheet.absoluteFill, { backgroundColor: colors.overlayScrim }, backdropStyle]}
-          >
-            <Pressable
-              testID={`${testID}-backdrop`}
-              accessibilityRole="button"
-              accessibilityLabel={backdropAccessibilityLabel}
-              onPress={dismissOnBackdropPress ? dismiss : undefined}
-              style={StyleSheet.absoluteFill}
-            />
-          </Animated.View>
-
-          <GestureDetector gesture={panGesture}>
-            <Animated.View
-              style={[
-                isBottomSheet ? styles.wrapperBottom : [styles.wrapperCentered, { maxWidth: tabletMaxWidth }],
-                translateStyle,
-              ]}
-            >
-              <Animated.View
-                testID={resolvedSheetTestID}
-                onLayout={handleSheetLayout}
-                style={[styles.sheet, surfaceStyle, { maxHeight }, sheetStyle, heightStyle]}
-              >
-                {showGrabHandle ? (
-                  <View style={styles.grabHandleRow}>
-                    <View
-                      testID={`${testID}-grab-handle`}
-                      style={[styles.grabHandle, { backgroundColor: colors.borderStrong }]}
-                    />
-                  </View>
-                ) : null}
-                <SwipeDismissSheetContext.Provider value={contextValue}>
-                  <View style={styles.content}>{children}</View>
-                </SwipeDismissSheetContext.Provider>
-              </Animated.View>
-            </Animated.View>
-          </GestureDetector>
-        </KeyboardAvoidingView>
-      </GestureHandlerRootView>
+      {hostContent}
     </Modal>
   );
 }
@@ -845,6 +863,14 @@ export function SwipeDismissSheetFlatList<T>({
 }
 
 const styles = StyleSheet.create({
+  inlineOverlay: {
+    position: 'absolute',
+    top: 0,
+    right: 0,
+    bottom: 0,
+    left: 0,
+    zIndex: 25,
+  },
   fill: {
     flex: 1,
   },

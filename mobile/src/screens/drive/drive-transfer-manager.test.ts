@@ -1,0 +1,754 @@
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+
+import { createOutpostClient } from '@outpost/api-client';
+
+import { MOBILE_CAPABILITIES } from '@/auth/capabilities';
+import {
+  createDurableAvailableOfflineStore,
+  createDurableUploadJobsStore,
+  openMobileStorage,
+  type MobileStorage,
+} from '@/storage';
+import {
+  createNodeBinaryFileStore,
+  createNodeSqliteDriver,
+  createNodeStorageFilesystem,
+} from '@/storage/node-sqlite-adapter';
+
+import {
+  createDriveTransferManager,
+  createHttpDriveTransferTransport,
+  type DriveTransferTransport,
+  type GlobalTransportEventHandlers,
+  type TransportTransferSnapshot,
+} from './drive-transfer-manager';
+import { registerDriveExtensions, resetDriveExtensions } from './drive-extensions';
+import type { DriveItem } from './drive-logic';
+import { createDriveAvailableOfflineController } from './drive-offline';
+import type { NetworkKind } from './drive-transfer-policy';
+
+const INSTANCE_URL = 'https://outpost.example.test';
+const MiB = 1024 * 1024;
+const GiB = 1024 * MiB;
+
+function makeItem(id: string, name: string, overrides: Partial<DriveItem> = {}): DriveItem {
+  return {
+    id,
+    kind: 'file',
+    name,
+    path: name,
+    hidden: false,
+    starred: false,
+    size_bytes: 12,
+    ...overrides,
+  };
+}
+
+describe('DriveTransferManager', () => {
+  let dir: string;
+  let storage: MobileStorage;
+
+  beforeEach(async () => {
+    dir = await mkdtemp(path.join(tmpdir(), 'outpost-transfer-mgr-'));
+    storage = await openMobileStorage({
+      roots: {
+        persistentBaseDir: path.join(dir, 'persistent'),
+        cacheBaseDir: path.join(dir, 'cache'),
+      },
+      scope: { instanceUrl: INSTANCE_URL, userId: 'usr_1' },
+      driver: createNodeSqliteDriver(),
+      filesystem: createNodeStorageFilesystem(),
+    });
+  });
+
+  afterEach(async () => {
+    await storage.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  it('checks folder summary against 1 GiB threshold and degrades gracefully when drive_folder_summary capability is absent', async () => {
+    let summaryCalls = 0;
+    const fakeFetch: typeof fetch = async (input) => {
+      const url = new URL(input instanceof Request ? input.url : String(input));
+      if (url.pathname === '/api/v1/drive/items/fld_big/summary') {
+        summaryCalls += 1;
+        return new Response(
+          JSON.stringify({ file_count: 14, folder_count: 3, total_bytes: GiB + 500 }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      return new Response(JSON.stringify({ title: 'Not found' }), { status: 404 });
+    };
+
+    const apiClient = createOutpostClient({ baseUrl: INSTANCE_URL, fetch: fakeFetch });
+    const filesystem = createNodeStorageFilesystem();
+    const binaryFiles = createNodeBinaryFileStore();
+    let capabilities: string[] = [];
+
+    const manager = createDriveTransferManager({
+      instanceUrl: INSTANCE_URL,
+      apiClient,
+      durableStore: storage.durable,
+      availableOfflineStore: createDurableAvailableOfflineStore({ durableStore: storage.durable }),
+      uploadJobsStore: createDurableUploadJobsStore({ durableStore: storage.durable }),
+      availableOfflineDir: storage.layout.availableOfflineDir,
+      tusStagingDir: storage.layout.tusStagingDir,
+      filesystem,
+      binaryFiles,
+      getAccessToken: async () => 'tok_1',
+      getCapabilities: () => capabilities,
+      transport: createHttpDriveTransferTransport({
+        fetchImpl: fakeFetch,
+        availableOfflineDir: storage.layout.availableOfflineDir,
+        binaryFiles,
+        filesystem,
+        getAccessToken: async () => 'tok_1',
+      }),
+      fetchImpl: fakeFetch,
+    });
+
+    // Without drive_folder_summary capability: never calls summary endpoint, reports canonical notice.
+    const missing = await manager.checkFolderOfflineSummary('fld_big');
+    expect(missing.kind).toBe('capability_missing');
+    if (missing.kind === 'capability_missing') {
+      expect(missing.message).toMatch(/Needs Outpost server .+ or later/);
+    }
+    expect(summaryCalls).toBe(0);
+
+    // With capability: calls summary endpoint and flags >= 1 GiB.
+    capabilities = [MOBILE_CAPABILITIES.DRIVE_FOLDER_SUMMARY];
+    const big = await manager.checkFolderOfflineSummary('fld_big');
+    expect(big).toEqual({
+      kind: 'summary',
+      summary: { file_count: 14, folder_count: 3, total_bytes: GiB + 500 },
+      requiresConfirmation: true,
+    });
+    expect(summaryCalls).toBe(1);
+    await manager.dispose();
+  });
+
+  it('handles overlapping marks, delta ETag refresh, move-out cleanup, and 100 MiB cellular pause + Download now override', async () => {
+    const contents = new Map<string, { bytes: Uint8Array; etag: string; parentId: string | null; name: string }>([
+      ['itm_shared', { bytes: new TextEncoder().encode('v1-shared'), etag: '"e-shared-1"', parentId: 'fld_a', name: 'Shared.txt' }],
+      ['itm_only_a', { bytes: new TextEncoder().encode('v1-only-a'), etag: '"e-only-a-1"', parentId: 'fld_a', name: 'OnlyA.txt' }],
+    ]);
+
+    let network: NetworkKind = 'wifi';
+    const downloadCalls: string[] = [];
+
+    const fakeFetch: typeof fetch = async (input, init) => {
+      const req = input instanceof Request ? input : new Request(String(input), init);
+      const url = new URL(req.url);
+      if (url.pathname === '/api/v1/drive/items' && req.method === 'GET') {
+        const parentId = url.searchParams.get('parent_id');
+        const items: DriveItem[] = [];
+        for (const [id, entry] of contents.entries()) {
+          if (entry.parentId === parentId) {
+            items.push(makeItem(id, entry.name, { parent_id: parentId ?? undefined, size_bytes: entry.bytes.byteLength }));
+          }
+        }
+        return new Response(
+          JSON.stringify({ items, has_more: false, next_cursor: null, breadcrumbs: [] }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      const itemMatch = url.pathname.match(/^\/api\/v1\/drive\/items\/([^/]+)$/);
+      if (itemMatch && req.method === 'GET') {
+        const id = itemMatch[1]!;
+        if (id === 'fld_a') {
+          return new Response(
+            JSON.stringify(makeItem('fld_a', 'Folder A', { kind: 'folder', size_bytes: 0 })),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        const entry = contents.get(id);
+        if (!entry) return new Response(JSON.stringify({ title: 'Not found' }), { status: 404 });
+        return new Response(
+          JSON.stringify(makeItem(id, entry.name, { parent_id: entry.parentId ?? undefined, size_bytes: entry.bytes.byteLength })),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      const dlMatch = url.pathname.match(/^\/api\/v1\/drive\/items\/([^/]+)\/download$/);
+      if (dlMatch) {
+        const id = dlMatch[1]!;
+        const entry = contents.get(id);
+        if (!entry) return new Response(null, { status: 404 });
+        if (req.method === 'HEAD') {
+          return new Response(null, {
+            status: 200,
+            headers: { ETag: entry.etag, 'Content-Length': String(entry.bytes.byteLength) },
+          });
+        }
+        if (req.headers.get('if-none-match') === entry.etag) {
+          return new Response(null, { status: 304, headers: { ETag: entry.etag } });
+        }
+        downloadCalls.push(id);
+        return new Response(Buffer.from(entry.bytes), {
+          status: 200,
+          headers: { ETag: entry.etag, 'Content-Length': String(entry.bytes.byteLength) },
+        });
+      }
+      return new Response(JSON.stringify({ title: 'Not found' }), { status: 404 });
+    };
+
+    const apiClient = createOutpostClient({ baseUrl: INSTANCE_URL, fetch: fakeFetch });
+    const filesystem = createNodeStorageFilesystem();
+    const binaryFiles = createNodeBinaryFileStore();
+    const offlineStore = createDurableAvailableOfflineStore({ durableStore: storage.durable });
+
+    const manager = createDriveTransferManager({
+      instanceUrl: INSTANCE_URL,
+      apiClient,
+      durableStore: storage.durable,
+      availableOfflineStore: offlineStore,
+      uploadJobsStore: createDurableUploadJobsStore({ durableStore: storage.durable }),
+      availableOfflineDir: storage.layout.availableOfflineDir,
+      tusStagingDir: storage.layout.tusStagingDir,
+      filesystem,
+      binaryFiles,
+      getAccessToken: async () => 'tok_1',
+      getNetworkKind: () => network,
+      getCapabilities: () => [MOBILE_CAPABILITIES.DRIVE_FOLDER_SUMMARY],
+      transport: createHttpDriveTransferTransport({
+        fetchImpl: fakeFetch,
+        availableOfflineDir: storage.layout.availableOfflineDir,
+        binaryFiles,
+        filesystem,
+        getAccessToken: async () => 'tok_1',
+      }),
+      fetchImpl: fakeFetch,
+    });
+
+    // Mark both Folder A and the file Shared.txt directly (overlapping marks).
+    await manager.markAvailableOffline(makeItem('fld_a', 'Folder A', { kind: 'folder', size_bytes: 0 }));
+    await manager.markAvailableOffline(makeItem('itm_shared', 'Shared.txt', { parent_id: 'fld_a', size_bytes: 9 }));
+
+    const sharedPath = path.join(storage.layout.availableOfflineDir, 'itm_shared', 'Shared.txt');
+    const onlyAPath = path.join(storage.layout.availableOfflineDir, 'itm_only_a', 'OnlyA.txt');
+    expect(await readFile(sharedPath, 'utf8')).toBe('v1-shared');
+    expect(await readFile(onlyAPath, 'utf8')).toBe('v1-only-a');
+
+    // Delta sync when Shared.txt updates on server (v2) AND OnlyA.txt moves out of Folder A.
+    contents.set('itm_shared', {
+      bytes: new TextEncoder().encode('v2-shared'),
+      etag: '"e-shared-2"',
+      parentId: 'fld_a',
+      name: 'Shared.txt',
+    });
+    contents.set('itm_only_a', {
+      bytes: new TextEncoder().encode('v1-only-a'),
+      etag: '"e-only-a-1"',
+      parentId: 'fld_other',
+      name: 'OnlyA.txt',
+    });
+
+    await manager.syncFromDriveChanges([
+      { seq: 10, pillar: 'drive', resource_type: 'item', resource_id: 'itm_shared', parent_id: 'fld_a', op: 'upsert', etag: '"e-shared-2"' },
+      { seq: 11, pillar: 'drive', resource_type: 'item', resource_id: 'itm_only_a', parent_id: 'fld_other', op: 'upsert', etag: '"e-only-a-1"' },
+    ]);
+
+    expect(await readFile(sharedPath, 'utf8')).toBe('v2-shared');
+    expect(await filesystem.exists(onlyAPath)).toBe(false);
+
+    // Unmarking Folder A keeps Shared.txt on disk because its own file mark still covers it.
+    await manager.unmarkAvailableOffline('fld_a');
+    expect(await filesystem.exists(sharedPath)).toBe(true);
+
+    // On cellular, an automatic refresh >100 MiB pauses in waiting_wifi until Download now overrides it.
+    network = 'cellular';
+    contents.set('itm_shared', {
+      bytes: new TextEncoder().encode('v3-big'),
+      etag: '"e-shared-3"',
+      parentId: 'fld_a',
+      name: 'Shared.txt',
+    });
+    // Report >100 MiB size on metadata/HEAD for the cellular threshold test.
+    const origGet = fakeFetch;
+    const bigHeadFetch: typeof fetch = async (input, init) => {
+      const req = input instanceof Request ? input : new Request(String(input), init);
+      const url = new URL(req.url);
+      if (url.pathname === '/api/v1/drive/items/itm_shared' && req.method === 'GET') {
+        return new Response(
+          JSON.stringify(makeItem('itm_shared', 'Shared.txt', { size_bytes: 120 * MiB })),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      if (url.pathname === '/api/v1/drive/items/itm_shared/download' && req.method === 'HEAD') {
+        return new Response(null, {
+          status: 200,
+          headers: { ETag: '"e-shared-3"', 'Content-Length': String(120 * MiB) },
+        });
+      }
+      return origGet(input, init);
+    };
+
+    const managerCellular = createDriveTransferManager({
+      instanceUrl: INSTANCE_URL,
+      apiClient: createOutpostClient({ baseUrl: INSTANCE_URL, fetch: bigHeadFetch }),
+      durableStore: storage.durable,
+      availableOfflineStore: offlineStore,
+      uploadJobsStore: createDurableUploadJobsStore({ durableStore: storage.durable }),
+      availableOfflineDir: storage.layout.availableOfflineDir,
+      tusStagingDir: storage.layout.tusStagingDir,
+      filesystem,
+      binaryFiles,
+      getAccessToken: async () => 'tok_1',
+      getNetworkKind: () => 'cellular',
+      transport: createHttpDriveTransferTransport({
+        fetchImpl: bigHeadFetch,
+        availableOfflineDir: storage.layout.availableOfflineDir,
+        binaryFiles,
+        filesystem,
+        getAccessToken: async () => 'tok_1',
+      }),
+      fetchImpl: bigHeadFetch,
+    });
+
+    await managerCellular.syncFromDriveChanges([
+      { seq: 12, pillar: 'drive', resource_type: 'item', resource_id: 'itm_shared', op: 'upsert', etag: '"e-shared-3"' },
+    ]);
+
+    const heldJob = managerCellular.getSnapshot().downloads.find((j) => j.itemId === 'itm_shared');
+    expect(heldJob?.status).toBe('waiting_wifi');
+    expect(await readFile(sharedPath, 'utf8')).toBe('v2-shared');
+
+    // Manual override: Download now runs immediately on cellular.
+    await managerCellular.downloadNow(heldJob!.id);
+    expect(await readFile(sharedPath, 'utf8')).toBe('v3-big');
+
+    // Unmarking the last mark removes the file from disk.
+    await managerCellular.unmarkAvailableOffline('itm_shared');
+    expect(await filesystem.exists(sharedPath)).toBe(false);
+
+    await manager.dispose();
+    await managerCellular.dispose();
+  });
+
+  it('handles simple upload 409 WriteETag Replace & Keep both, plus tus 24h 404/410 recreate and cancel DELETE', async () => {
+    const sourceSmall = path.join(dir, 'small.txt');
+    const sourceLarge = path.join(dir, 'large.bin');
+    await writeFile(sourceSmall, 'small-v2');
+    await writeFile(sourceLarge, Buffer.alloc(6 * MiB, 0x41));
+
+    const requests: { method: string; path: string; headers: Headers; query: URLSearchParams }[] = [];
+    let tusSessionCounter = 0;
+    let expiredFirstSession = false;
+
+    const fakeFetch: typeof fetch = async (input, init) => {
+      const req = input instanceof Request ? input : new Request(String(input), init);
+      const url = new URL(req.url);
+      requests.push({ method: req.method, path: url.pathname, headers: req.headers, query: url.searchParams });
+
+      if (url.pathname === '/api/v1/drive/items/upload' && req.method === 'POST') {
+        const collision = url.searchParams.get('collision');
+        if (!collision) {
+          return new Response(
+            JSON.stringify({
+              type: 'about:blank',
+              title: 'Conflict',
+              status: 409,
+              code: 'name_conflict',
+              etag: '"write-etag-1"',
+              existing_name: 'small.txt',
+            }),
+            { status: 409, headers: { 'content-type': 'application/problem+json', ETag: '"write-etag-1"' } },
+          );
+        }
+        if (collision === 'replace') {
+          expect(req.headers.get('if-match')).toBe('"write-etag-1"');
+          return new Response(
+            JSON.stringify({ ...makeItem('itm_small', 'small.txt'), etag: '"write-etag-2"' }),
+            { status: 200, headers: { 'content-type': 'application/json', ETag: '"write-etag-2"' } },
+          );
+        }
+        return new Response(
+          JSON.stringify({ ...makeItem('itm_small_copy', 'small (1).txt'), etag: '"write-etag-3"' }),
+          { status: 201, headers: { 'content-type': 'application/json', ETag: '"write-etag-3"' } },
+        );
+      }
+
+      if (url.pathname === '/api/v1/uploads' && req.method === 'POST') {
+        tusSessionCounter += 1;
+        return new Response(null, {
+          status: 201,
+          headers: {
+            Location: `/api/v1/uploads/tus_${tusSessionCounter}`,
+            'Upload-Offset': '0',
+            'Tus-Resumable': '1.0.0',
+          },
+        });
+      }
+
+      if (url.pathname === '/api/v1/uploads/tus_1' && req.method === 'PATCH') {
+        if (!expiredFirstSession) {
+          expiredFirstSession = true;
+          return new Response(JSON.stringify({ code: 'upload_expired' }), {
+            status: 410,
+            headers: { 'content-type': 'application/problem+json', 'Tus-Resumable': '1.0.0' },
+          });
+        }
+      }
+
+      if (url.pathname === '/api/v1/uploads/tus_2' && req.method === 'PATCH') {
+        const body = await req.arrayBuffer();
+        const offset = Number(req.headers.get('upload-offset') ?? '0') + body.byteLength;
+        const done = offset >= 6 * MiB;
+        return new Response(null, {
+          status: 204,
+          headers: {
+            'Tus-Resumable': '1.0.0',
+            'Upload-Offset': String(offset),
+            ...(done ? { 'X-Outpost-Item-Id': 'itm_large_1', ETag: '"etag-large-1"' } : {}),
+          },
+        });
+      }
+
+      if (url.pathname === '/api/v1/uploads/tus_3' && req.method === 'DELETE') {
+        return new Response(null, { status: 204, headers: { 'Tus-Resumable': '1.0.0' } });
+      }
+
+      return new Response(null, { status: 404 });
+    };
+
+    const filesystem = createNodeStorageFilesystem();
+    const binaryFiles = createNodeBinaryFileStore();
+    const uploadStore = createDurableUploadJobsStore({ durableStore: storage.durable });
+
+    const manager = createDriveTransferManager({
+      instanceUrl: INSTANCE_URL,
+      apiClient: createOutpostClient({ baseUrl: INSTANCE_URL, fetch: fakeFetch }),
+      durableStore: storage.durable,
+      availableOfflineStore: createDurableAvailableOfflineStore({ durableStore: storage.durable }),
+      uploadJobsStore: uploadStore,
+      availableOfflineDir: storage.layout.availableOfflineDir,
+      tusStagingDir: storage.layout.tusStagingDir,
+      filesystem,
+      binaryFiles,
+      getAccessToken: async () => 'tok_1',
+      getNetworkKind: () => 'cellular', // 4 MiB chunks -> 2 PATCHes for 6 MiB file
+      transport: createHttpDriveTransferTransport({
+        fetchImpl: fakeFetch,
+        availableOfflineDir: storage.layout.availableOfflineDir,
+        binaryFiles,
+        filesystem,
+        getAccessToken: async () => 'tok_1',
+      }),
+      fetchImpl: fakeFetch,
+    });
+
+    // 1. Simple upload hits 409 -> interactive collision -> Replace uses WriteETag.
+    const smallJob = await manager.enqueueUpload({
+      sourceUri: `file://${sourceSmall}`,
+      fileName: 'small.txt',
+      byteSize: 8,
+      parentId: null,
+      interactive: true,
+    });
+    expect(smallJob.status).toBe('collision');
+    expect(smallJob.ifMatch).toBe('"write-etag-1"');
+
+    const replaced = await manager.resolveUploadCollision(smallJob.id, 'replace');
+    expect(replaced?.status).toBe('completed');
+    expect(replaced?.targetItemId).toBe('itm_small');
+
+    // 2. Simple upload -> Keep both.
+    const smallJob2 = await manager.enqueueUpload({
+      sourceUri: `file://${sourceSmall}`,
+      fileName: 'small.txt',
+      byteSize: 8,
+      parentId: null,
+      interactive: true,
+    });
+    expect(smallJob2.status).toBe('collision');
+    const kept = await manager.resolveUploadCollision(smallJob2.id, 'keep_both');
+    expect(kept?.status).toBe('completed');
+    expect(kept?.targetItemId).toBe('itm_small_copy');
+
+    // 3. Large >5 MiB tus upload hits 410 on session 1 -> recreates session 2 with fresh Idempotency-Key -> completes!
+    const largeJob = await manager.enqueueUpload({
+      sourceUri: `file://${sourceLarge}`,
+      fileName: 'large.bin',
+      byteSize: 6 * MiB,
+      parentId: null,
+      interactive: false,
+    });
+    expect(largeJob.status).toBe('completed');
+    expect(largeJob.targetItemId).toBe('itm_large_1');
+    const tusCreates = requests.filter((r) => r.method === 'POST' && r.path === '/api/v1/uploads');
+    expect(tusCreates).toHaveLength(2);
+    expect(tusCreates[0]!.headers.get('idempotency-key')).not.toBe(tusCreates[1]!.headers.get('idempotency-key'));
+
+    // 4. Cancel an active/paused tus upload sends DELETE /api/v1/uploads/{id}.
+    const stagedCancel = await uploadStore.enqueueUploadJob({
+      id: 'upl_cancel_1',
+      localRelPath: 'upl_cancel_1',
+      filename: 'cancel.bin',
+      byteSize: 6 * MiB,
+      idempotencyKey: '44444444-4444-4444-8444-444444444444',
+      tier: 'tus',
+      status: 'paused',
+    });
+    await uploadStore.updateUploadJob(stagedCancel.id, {
+      tusUploadUrl: `${INSTANCE_URL}/api/v1/uploads/tus_3`,
+    });
+    await writeFile(path.join(storage.layout.tusStagingDir, 'upl_cancel_1'), 'partial');
+    await manager.refreshSnapshot();
+    await manager.cancelUpload(stagedCancel.id);
+    expect(requests.some((r) => r.method === 'DELETE' && r.path === '/api/v1/uploads/tus_3')).toBe(true);
+    expect(await filesystem.exists(path.join(storage.layout.tusStagingDir, 'upl_cancel_1'))).toBe(false);
+
+    await manager.dispose();
+  });
+
+  it('handles native outpost-tus contract: offline file relocation, UI unmark cleanup, relaunch reconcile, Wi-Fi auto-release, native 409 WriteETag probe, start error handling, and small-cap HTTP fallback', async () => {
+    const nativeOfflineRoot = path.join(dir, 'native-outpost-offline');
+    const filesystem = createNodeStorageFilesystem();
+    const binaryFiles = createNodeBinaryFileStore();
+    const offlineStore = createDurableAvailableOfflineStore({ durableStore: storage.durable });
+    const uploadStore = createDurableUploadJobsStore({ durableStore: storage.durable });
+    await filesystem.ensureDir(nativeOfflineRoot);
+
+    let globalHandlers: GlobalTransportEventHandlers | null = null;
+    const cancelledNativeIds: string[] = [];
+    const startedNativeUploads: { id: string; sourceUri: string; byteSize: number; collision: string | null; ifMatch: string | null }[] = [];
+    const startedNativeDownloads: string[] = [];
+    let throwOnNextNativeStart = false;
+    let nativeSnapshots: TransportTransferSnapshot[] = [];
+
+    const fakeNativeTransport: DriveTransferTransport = {
+      isAsyncNative: true,
+      setGlobalEventHandlers(handlers) {
+        globalHandlers = handlers;
+      },
+      async listTransfers() {
+        return nativeSnapshots;
+      },
+      async startTusUpload(req, cb) {
+        if (throwOnNextNativeStart) {
+          throwOnNextNativeStart = false;
+          throw new Error('duplicate_transfer');
+        }
+        startedNativeUploads.push({
+          id: req.transferId,
+          sourceUri: req.sourceUri,
+          byteSize: req.byteSize,
+          collision: req.collision,
+          ifMatch: req.ifMatch,
+        });
+        if (!req.collision) {
+          // Mimics real native outpost-tus 409 error (httpStatus 409, NO etag field).
+          await cb?.onTerminal?.({
+            status: 'collision',
+            errorMessage: 'Name conflict',
+          });
+          return;
+        }
+        await cb?.onTerminal?.({
+          status: 'completed',
+          itemId: 'itm_native_replaced',
+          etag: '"etag-replaced-2"',
+        });
+      },
+      async startDownload(req, cb) {
+        startedNativeDownloads.push(req.transferId);
+        // Native writes to its own separate outpost-offline folder and returns fileUri.
+        const nativeFile = path.join(nativeOfflineRoot, req.relativePath);
+        await filesystem.ensureDir(path.dirname(nativeFile));
+        await writeFile(nativeFile, 'native-offline-bytes');
+        await cb?.onTerminal?.({
+          status: 'completed',
+          fileUri: `file://${nativeFile}`,
+          etag: '"native-etag-1"',
+          byteSize: 20,
+        });
+      },
+      async pauseTransfer() {
+        return true;
+      },
+      async resumeTransfer() {
+        return true;
+      },
+      async cancelTransfer(id) {
+        cancelledNativeIds.push(id);
+        return true;
+      },
+      async cancelAllTransfers() {
+        return [];
+      },
+    };
+
+    let network: NetworkKind = 'cellular';
+    let httpTusCreates = 0;
+    const fakeFetch: typeof fetch = async (input, init) => {
+      const req = input instanceof Request ? input : new Request(String(input), init);
+      const url = new URL(req.url);
+      if (url.pathname === '/api/v1/uploads' && req.method === 'POST') {
+        httpTusCreates += 1;
+        const length = Number(req.headers.get('upload-length') ?? '0');
+        // Probe for native 409 WriteETag (large >5 MiB file).
+        if (length > 5 * MiB) {
+          return new Response(
+            JSON.stringify({ code: 'name_conflict', etag: '"probed-write-etag-1"', existing_name: 'video.mov' }),
+            { status: 409, headers: { 'content-type': 'application/problem+json', ETag: '"probed-write-etag-1"' } },
+          );
+        }
+        // Small-cap HTTP tus fallback (3 MiB when max_simple_upload_bytes = 2 MiB).
+        return new Response(null, {
+          status: 201,
+          headers: { Location: '/api/v1/uploads/http_fb_1', 'Tus-Resumable': '1.0.0' },
+        });
+      }
+      if (url.pathname === '/api/v1/uploads/http_fb_1' && req.method === 'PATCH') {
+        const body = await req.arrayBuffer();
+        return new Response(null, {
+          status: 204,
+          headers: {
+            'Tus-Resumable': '1.0.0',
+            'Upload-Offset': String(body.byteLength),
+            'X-Outpost-Item-Id': 'itm_fb_3m',
+          },
+        });
+      }
+      if (url.pathname.endsWith('/download') && req.method === 'HEAD') {
+        return new Response(null, { status: 200, headers: { ETag: '"native-etag-1"', 'Content-Length': '20' } });
+      }
+      return new Response(JSON.stringify({ title: 'Not found' }), { status: 404 });
+    };
+
+    const manager = createDriveTransferManager({
+      instanceUrl: INSTANCE_URL,
+      apiClient: createOutpostClient({ baseUrl: INSTANCE_URL, fetch: fakeFetch }),
+      durableStore: storage.durable,
+      availableOfflineStore: offlineStore,
+      uploadJobsStore: uploadStore,
+      availableOfflineDir: storage.layout.availableOfflineDir,
+      tusStagingDir: storage.layout.tusStagingDir,
+      filesystem,
+      binaryFiles,
+      getAccessToken: async () => 'tok_1',
+      getNetworkKind: () => network,
+      getDriveLimits: () => ({ maxSimpleUploadBytes: 2 * MiB, tusChunkBytes: 16 * MiB }),
+      transport: fakeNativeTransport,
+      fetchImpl: fakeFetch,
+    });
+
+    // 1. Native download relocates file from native outpost-offline into user-scoped availableOfflineDir.
+    await manager.markAvailableOffline(makeItem('itm_nat_1', 'Doc.pdf', { size_bytes: 20 }));
+    const scopedOfflinePath = path.join(storage.layout.availableOfflineDir, 'itm_nat_1', 'Doc.pdf');
+    expect(await readFile(scopedOfflinePath, 'utf8')).toBe('native-offline-bytes');
+    expect(await filesystem.exists(path.join(nativeOfflineRoot, 'itm_nat_1', 'Doc.pdf'))).toBe(false);
+
+    // 2. Drive UI unmark path (`createDriveAvailableOfflineController.unmark` -> `cleanupUnmarkedOfflineItem`)
+    //    deletes orphaned bytes AND cancels any active transfer cleanly.
+    const unregisterExt = registerDriveExtensions({
+      onAvailableOfflineUnmarked: ({ itemId, orphanedLocalRelPaths }) => {
+        void manager.cleanupUnmarkedOfflineItem(itemId, orphanedLocalRelPaths);
+      },
+    });
+    const controller = createDriveAvailableOfflineController(offlineStore);
+    await controller.unmark('itm_nat_1');
+    await manager.cleanupUnmarkedOfflineItem('itm_nat_1', ['itm_nat_1/Doc.pdf']);
+    expect(await filesystem.exists(scopedOfflinePath)).toBe(false);
+    unregisterExt();
+    resetDriveExtensions();
+
+    // 3. Native 409 without etag probes server for WriteETag so Replace works on >5 MiB device uploads,
+    //    AND missing picker byteSize measures real disk size!
+    const videoPath = path.join(dir, 'video.mov');
+    await writeFile(videoPath, Buffer.alloc(6 * MiB, 0x55));
+    const colJob = await manager.enqueueUpload({
+      sourceUri: `file://${videoPath}`,
+      fileName: 'video.mov',
+      // Intentionally omit byteSize (missing picker metadata) to prove disk size is measured!
+      interactive: true,
+    });
+    expect(colJob.byteSize).toBe(6 * MiB);
+    expect(colJob.tier).toBe('tus');
+    expect(colJob.status).toBe('collision');
+    expect(colJob.ifMatch).toBe('"probed-write-etag-1"');
+
+    // Resolve with Replace -> native receives strong WriteETag in ifMatch!
+    const replaced = await manager.resolveUploadCollision(colJob.id, 'replace');
+    expect(replaced?.status).toBe('completed');
+    expect(replaced?.targetItemId).toBe('itm_native_replaced');
+    expect(startedNativeUploads.at(-1)?.ifMatch).toBe('"probed-write-etag-1"');
+
+    // 4. Server max_simple_upload_bytes (2 MiB) < 5 MiB: a 3 MiB file routes via HTTP tus fallback
+    //    so native never rejects with `use_simple_upload`.
+    const midPath = path.join(dir, 'mid.bin');
+    await writeFile(midPath, Buffer.alloc(3 * MiB, 0x22));
+    const nativeCountBeforeMid = startedNativeUploads.length;
+    const midJob = await manager.enqueueUpload({
+      sourceUri: `file://${midPath}`,
+      fileName: 'mid.bin',
+      interactive: true,
+    });
+    expect(midJob.tier).toBe('tus');
+    expect(midJob.status).toBe('completed');
+    expect(midJob.targetItemId).toBe('itm_fb_3m');
+    expect(startedNativeUploads.length).toBe(nativeCountBeforeMid);
+    expect(httpTusCreates).toBeGreaterThanOrEqual(2);
+
+    // 5. Failed native start transitions job to `failed` instead of sticking in `uploading`.
+    throwOnNextNativeStart = true;
+    const failStartJob = await manager.enqueueUpload({
+      sourceUri: `file://${videoPath}`,
+      fileName: 'fail-start.mov',
+      interactive: true,
+    });
+    expect(failStartJob.status).toBe('failed');
+    expect(failStartJob.lastError).toMatch(/duplicate_transfer/);
+
+    // 6. 100 MiB cellular hold auto-releases when network switches to Wi-Fi!
+    const waitingJob = await uploadStore.enqueueUploadJob({
+      id: 'upl_wifi_wait_1',
+      localRelPath: 'upl_wifi_wait_1.upload',
+      filename: 'huge.mov',
+      byteSize: 120 * MiB,
+      idempotencyKey: '55555555-5555-4555-8555-555555555555',
+      tier: 'tus',
+      status: 'waiting_wifi',
+      collisionPolicy: 'keep_both',
+      interactive: false,
+    });
+    await writeFile(path.join(storage.layout.tusStagingDir, 'upl_wifi_wait_1.upload'), 'x');
+    network = 'wifi';
+    await manager.onNetworkKindChange('wifi');
+    expect((await uploadStore.getUploadJob(waitingJob.id))?.status).toBe('completed');
+
+    // 7. Relaunch reconciliation (`reconcileNativeTransfers`) records background completions from native `listTransfers()`.
+    const bgJobId = 'upl_bg_relaunch_1';
+    await uploadStore.enqueueUploadJob({
+      id: bgJobId,
+      localRelPath: `${bgJobId}.upload`,
+      filename: 'bg.mov',
+      byteSize: 8 * MiB,
+      idempotencyKey: '66666666-6666-4666-8666-666666666666',
+      tier: 'tus',
+      status: 'uploading',
+      collisionPolicy: 'keep_both',
+      interactive: false,
+    });
+    nativeSnapshots = [
+      {
+        transferId: bgJobId,
+        kind: 'upload',
+        state: 'completed',
+        bytesTransferred: 8 * MiB,
+        totalBytes: 8 * MiB,
+        result: { itemId: 'itm_bg_committed', etag: '"bg-e1"' },
+      },
+    ];
+    await manager.reconcileNativeTransfers();
+    const reconciled = await uploadStore.getUploadJob(bgJobId);
+    expect(reconciled?.status).toBe('completed');
+    expect(reconciled?.targetItemId).toBe('itm_bg_committed');
+    expect(globalHandlers).not.toBeNull();
+    expect(startedNativeDownloads.length).toBeGreaterThanOrEqual(1);
+    expect(cancelledNativeIds).toEqual([]);
+
+    await manager.dispose();
+  });
+});

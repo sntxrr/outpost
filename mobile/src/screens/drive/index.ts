@@ -1,5 +1,67 @@
 export { DriveScreen, type DriveConfirmOptions, type DriveScreenProps } from './DriveScreen';
+export { DriveFilePickerSheet, type DriveFilePickerSheetProps } from './DriveFilePickerSheet';
 export { DriveFolderPickerSheet, type DriveFolderPickerSheetProps } from './DriveSheets';
+export {
+  DriveCollisionPromptSheet,
+  DriveOfflineConfirmSheet,
+  DriveTransfersIndicator,
+  DriveTransfersSheet,
+  type DriveCollisionPromptSheetProps,
+  type DriveOfflineConfirmRequest,
+  type DriveOfflineConfirmSheetProps,
+  type DriveTransfersIndicatorProps,
+  type DriveTransfersSheetProps,
+} from './DriveTransfersSheet';
+export {
+  DriveTransfersHost,
+  type DriveTransfersHostProps,
+  type DriveUploadPickers,
+  type PickedDriveUploadAsset,
+} from './drive-transfers-extension';
+export {
+  clearDrivePickerMemory,
+  getRememberedDriveFolder,
+  loadRememberedDriveFolder,
+  setRememberedDriveFolder,
+  type RememberedDriveFolder,
+} from './drive-picker-memory';
+export {
+  AVAILABLE_OFFLINE_CONFIRM_BYTES,
+  CELLULAR_HOLD_BYTES,
+  DEFAULT_SIMPLE_UPLOAD_MAX_BYTES,
+  DEFAULT_TUS_CHUNK_BYTES_WIFI,
+  TUS_CHUNK_BYTES_CELLULAR,
+  buildOfflineLocalRelPath,
+  planDriveUpload,
+  planOfflineDownload,
+  shouldConfirmFolderOffline,
+  type DriveFolderSummary,
+  type DriveUploadLimits,
+  type DriveUploadPlan,
+  type DriveUploadTier,
+  type NetworkKind,
+  type OfflineDownloadPlan,
+  type PlanDriveUploadInput,
+  type PlanOfflineDownloadInput,
+} from './drive-transfer-policy';
+export {
+  createDriveTransferManager,
+  createHttpDriveTransferTransport,
+  createNativeOutpostTusTransportIfAvailable,
+  type CreateDriveTransferManagerOptions,
+  type CreateHttpDriveTransferTransportOptions,
+  type DriveTransferManager,
+  type DriveTransferTransport,
+  type DriveTransferTransportCallbacks,
+  type DriveTransfersSnapshot,
+  type EnqueueDriveUploadInput,
+  type FolderOfflineSummaryCheck,
+  type GlobalTransportEventHandlers,
+  type TransportDownloadRequest,
+  type TransportTransferOutcome,
+  type TransportTransferSnapshot,
+  type TransportTusUploadRequest,
+} from './drive-transfer-manager';
 export {
   DrivePreviewFallback,
   DrivePreviewHost,

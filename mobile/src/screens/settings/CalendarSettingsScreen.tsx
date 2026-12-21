@@ -2,7 +2,7 @@ import type { OutpostApiClient } from '@outpost/api-client';
 import { useQueryClient } from '@tanstack/react-query';
 import * as Haptics from 'expo-haptics';
 import * as WebBrowser from 'expo-web-browser';
-import { Check, ChevronDown, CircleAlert, ExternalLink, X } from 'lucide-react-native';
+import { Check, ChevronDown, CircleAlert, ExternalLink, MapPin, X } from 'lucide-react-native';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
@@ -32,6 +32,7 @@ import {
   type CalendarWeekStart,
 } from '@/calendar-primitives';
 import { useOptionalCoreRuntime, type AuthSessionProvider } from '@/core';
+import { useExternalLookupsState } from '@/settings/external-lookups';
 import {
   MODAL_SUPPORTED_ORIENTATIONS,
   shadowTokenToStyle,
@@ -117,6 +118,7 @@ export function CalendarSettingsScreen({
 
   const apiClient =
     explicitApiClient !== undefined ? explicitApiClient : (coreRuntime?.apiClient ?? null);
+  const externalLookups = useExternalLookupsState({ apiClient });
   const authSession = explicitAuthSession ?? coreRuntime?.authSession;
   const sessionState = authSession?.state;
 
@@ -1007,7 +1009,52 @@ export function CalendarSettingsScreen({
           </SurfaceRow>
         </SurfaceSection>
 
-        {/* 6. Web handoff for Sync Connections & .ics imports */}
+        {/* 6. Event locations -> Maps privacy preference note (#1148) */}
+        <SurfaceSection title="Event locations">
+          <SurfaceCard isLast>
+            <View style={styles.row}>
+              <View style={styles.pickerTriggerLeft}>
+                <MapPin size={16} color={colors.textSecondary} strokeWidth={1.9} />
+                <Text style={[typography.bodyMedium, { color: colors.textPrimary }]}>
+                  Open locations in Maps
+                </Text>
+              </View>
+              <Text
+                testID="calendar-settings-maps-status"
+                style={[
+                  typography.caption,
+                  {
+                    color: externalLookups.enabled ? colors.accentText : colors.textMuted,
+                    fontWeight: '600',
+                  },
+                ]}
+              >
+                {externalLookups.enabled
+                  ? 'On'
+                  : externalLookups.reason === 'admin_disabled'
+                    ? 'Disabled by Admin'
+                    : 'Off'}
+              </Text>
+            </View>
+            <Text
+              testID="calendar-settings-maps-note"
+              style={[
+                typography.caption,
+                { color: colors.textSecondary, marginTop: spacing.xs },
+              ]}
+            >
+              {externalLookups.enabled
+                ? 'Tapping an event address or venue opens Maps (or a maps app chooser when more than one is installed). Controlled by Allow optional external lookups in Security settings.'
+                : externalLookups.reason === 'admin_disabled'
+                  ? 'Disabled by your Admin. Event addresses and venues stay plain text. Controlled by Allow optional external lookups.'
+                  : externalLookups.reason === 'user_opted_out'
+                    ? 'Off because Allow optional external lookups is turned off in Security settings. Event addresses and venues stay plain text.'
+                    : 'Off while server settings are unavailable. Event addresses and venues stay plain text. Controlled by Allow optional external lookups in Security settings.'}
+            </Text>
+          </SurfaceCard>
+        </SurfaceSection>
+
+        {/* 7. Web handoff for Sync Connections & .ics imports */}
         <SurfaceSection
           title="Sync Connections & import"
           description="Manage Sync Connections, calendar subscriptions, CalDAV, and .ics file imports on the web."
