@@ -217,7 +217,7 @@ describe('mailMessageContextActions', () => {
 });
 
 describe('formatMailMoveToast', () => {
-  it('names a single moved message on Trash using straight single quotes and structured title parts', () => {
+  it('names a single moved message on Trash using straight double quotes and structured title parts', () => {
     expect(
       formatMailMoveToast(
         'trash',
@@ -225,8 +225,8 @@ describe('formatMailMoveToast', () => {
         [{ message_id: 'msg_1' }],
       ),
     ).toEqual({
-      message: "Moved 'Alder report' to Trash",
-      titleParts: { prefix: "Moved '", truncate: 'Alder report', suffix: "' to Trash" },
+      message: 'Moved "Alder report" to Trash',
+      titleParts: { prefix: 'Moved "', truncate: 'Alder report', suffix: '" to Trash' },
     });
   });
 
@@ -241,8 +241,8 @@ describe('formatMailMoveToast', () => {
         [{ message_id: 'msg_moved' }],
       ),
     ).toEqual({
-      message: "Moved 'Actually moved email' to Trash",
-      titleParts: { prefix: "Moved '", truncate: 'Actually moved email', suffix: "' to Trash" },
+      message: 'Moved "Actually moved email" to Trash',
+      titleParts: { prefix: 'Moved "', truncate: 'Actually moved email', suffix: '" to Trash' },
     });
 
     // When moved[0] does not match any selected message row, fall back rather than picking rows[0].
@@ -268,8 +268,8 @@ describe('formatMailMoveToast', () => {
         [{ message_id: 'msg_latest' }, { message_id: 'msg_earlier' }],
       ),
     ).toEqual({
-      message: "Moved 'Quarterly budget review' to Trash",
-      titleParts: { prefix: "Moved '", truncate: 'Quarterly budget review', suffix: "' to Trash" },
+      message: 'Moved "Quarterly budget review" to Trash',
+      titleParts: { prefix: 'Moved "', truncate: 'Quarterly budget review', suffix: '" to Trash' },
     });
 
     expect(
@@ -279,8 +279,8 @@ describe('formatMailMoveToast', () => {
         [{ message_id: 'msg_earlier' }],
       ),
     ).toEqual({
-      message: "Moved 'Quarterly budget review' to Trash",
-      titleParts: { prefix: "Moved '", truncate: 'Quarterly budget review', suffix: "' to Trash" },
+      message: 'Moved "Quarterly budget review" to Trash',
+      titleParts: { prefix: 'Moved "', truncate: 'Quarterly budget review', suffix: '" to Trash' },
     });
   });
 
@@ -360,8 +360,8 @@ describe('formatOptimisticMailMoveToast', () => {
     expect(
       formatOptimisticMailMoveToast('trash', [{ id: 'msg_1', messageID: 'msg_1', subject: '  Alder report  ' }]),
     ).toEqual({
-      message: "Moved 'Alder report' to Trash",
-      titleParts: { prefix: "Moved '", truncate: 'Alder report', suffix: "' to Trash" },
+      message: 'Moved "Alder report" to Trash',
+      titleParts: { prefix: 'Moved "', truncate: 'Alder report', suffix: '" to Trash' },
     });
 
     expect(
@@ -390,8 +390,8 @@ describe('formatMailMoveFailureToast', () => {
     expect(
       formatMailMoveFailureToast('trash', [{ id: 'msg_1', messageID: 'msg_1', subject: 'Quarterly budget' }]),
     ).toEqual({
-      message: "Couldn’t move 'Quarterly budget' to Trash",
-      titleParts: { prefix: "Couldn’t move '", truncate: 'Quarterly budget', suffix: "' to Trash" },
+      message: 'Couldn’t move "Quarterly budget" to Trash',
+      titleParts: { prefix: 'Couldn’t move "', truncate: 'Quarterly budget', suffix: '" to Trash' },
     });
 
     expect(

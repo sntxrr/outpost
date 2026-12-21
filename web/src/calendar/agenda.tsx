@@ -49,6 +49,7 @@ import { AgendaList, calendarColor, CalendarScheduleContextMenu, MonthGrid, Time
 import { QuickCreate, type CreateDraft } from './quick-create';
 import { ConfirmDialog } from '../components/ui/confirm-dialog';
 import { showToast } from '../components/ui/toast';
+import { formatSeriesTrashToast, formatSingleTrashToast } from '../components/ui/trash-toast';
 import { findShellCreateMenuAnchor, findShellPrimaryCreateTrigger } from '../shell/chrome';
 import { calendarDeleteQuery, deletePending, deleteWithUndo, usePendingDeletes, type PendingDelete } from './pending-deletes';
 import { nextWholeHourRange, wallTime } from './quick-time';
@@ -1246,8 +1247,11 @@ export function CalendarPage({ pillar, userID, search, onNavigate }: {
         client.invalidateQueries({ queryKey: ['tasks', userID] }),
       ]).catch(() => {});
       const deletedTasks = item.followingTasksAction === 'delete';
+      const trashCopy = item.scope === 'series'
+        ? formatSeriesTrashToast(item.title)
+        : formatSingleTrashToast(item.title, 'event');
       showToast({
-        message: item.scope === 'series' ? 'Series moved to Trash' : 'Event moved to Trash',
+        ...trashCopy,
         detail: deletedTasks
           ? 'Linked tasks stay in Tasks Trash; Undo restores only the event.'
           : undefined,

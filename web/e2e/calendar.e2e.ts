@@ -249,7 +249,7 @@ test('creates, renames and uses a local Calendar in Agenda', async ({ page, cont
   await page.getByRole('button', { name: 'Delete event' }).click();
   await expect(page.getByText('No events in this period.')).toBeVisible();
   await expect(page.locator('dialog[open]')).toHaveCount(0);
-  await page.getByTestId('toast').filter({ hasText: 'Event moved to Trash' }).getByRole('button', { name: 'Undo' }).click();
+  await page.getByTestId('toast').filter({ hasText: 'Moved "Plant seedlings" to Trash' }).getByRole('button', { name: 'Undo' }).click();
   await expect(page.getByRole('button', { name: 'Plant seedlings' })).toBeVisible();
   await page.getByRole('button', { name: 'Plant seedlings' }).click();
   await page.getByRole('button', { name: 'Delete event' }).click();
@@ -509,9 +509,9 @@ test('deletes at once with Undo that brings back the same event, and never asks 
   await page.keyboard.press('Delete');
   await expect(event).toHaveCount(0);
   await expect(page.locator('dialog[open]')).toHaveCount(0);
-  await toast('Event moved to Trash').getByRole('button', { name: 'Undo' }).click();
+  await toast('Moved "Dentist" to Trash').getByRole('button', { name: 'Undo' }).click();
   await expect(event).toBeVisible();
-  await expect(toast('Event moved to Trash')).toHaveCount(0);
+  await expect(toast('Moved "Dentist" to Trash')).toHaveCount(0);
   expect(deletes).toHaveLength(1);
   const restored = await context.request.get(origin + '/api/v1/calendar/events/' + dentist.id);
   expect(await restored.json()).toMatchObject({ id: dentist.id, icalendar: original.icalendar });
@@ -522,7 +522,7 @@ test('deletes at once with Undo that brings back the same event, and never asks 
   await expect(event).toBeFocused();
   await page.keyboard.press('Backspace');
   await expect(event).toHaveCount(0);
-  await toast('Event moved to Trash').getByRole('button', { name: 'Dismiss notice' }).click();
+  await toast('Moved "Dentist" to Trash').getByRole('button', { name: 'Dismiss notice' }).click();
   await expect.poll(() => eventStatus(dentist.id)).toBe(404);
   expect(deletes).toHaveLength(2);
 
@@ -537,11 +537,11 @@ test('deletes at once with Undo that brings back the same event, and never asks 
   await expect(remove).toHaveAttribute('data-tone', 'danger');
   await remove.click();
   await expect(workout).toHaveCount(0);
-  await expect(toast('Series moved to Trash')).toBeVisible();
+  await expect(toast('Moved "Workout" series to Trash')).toBeVisible();
   // The Z key is Undo too.
   await page.keyboard.press('z');
   await expect(workout).toHaveCount(3);
-  await expect(toast('Series moved to Trash')).toHaveCount(0);
+  await expect(toast('Moved "Workout" series to Trash')).toHaveCount(0);
   await expect.poll(() => eventStatus(series.id)).toBe(200);
   expect(deletes).toHaveLength(3);
 
@@ -2150,7 +2150,7 @@ test('supports right-click actions on Calendar events across views with read-onl
   await timed.getByRole('button', { name: 'Docs polish' }).first().click({ button: 'right' });
   await page.getByRole('menuitem', { name: 'Delete', exact: true }).click();
   await expect(timed.getByRole('button', { name: 'Docs polish' })).toHaveCount(1);
-  const undoToast = page.getByTestId('toast').filter({ hasText: /moved to Trash/i });
+  const undoToast = page.getByTestId('toast').filter({ hasText: 'Moved "Docs polish" to Trash' });
   await expect(undoToast).toBeVisible();
   await undoToast.getByRole('button', { name: 'Undo', exact: true }).click();
   await expect(timed.getByRole('button', { name: 'Docs polish' })).toHaveCount(2);

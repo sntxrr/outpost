@@ -73,7 +73,7 @@ test('E then Z puts the message back in the Inbox, unread and open; Ctrl+Z and t
   await expect(item('Alder report').getByLabel('Starred')).toBeVisible();
   await page.keyboard.press('#');
   await expect(row('Alder report')).toHaveCount(0);
-  await expect(toast("Moved 'Alder report' to Trash")).toBeVisible();
+  await expect(toast('Moved "Alder report" to Trash')).toBeVisible();
   await page.keyboard.press('Control+z');
   await expect(openRow).toContainText('Alder report');
   await expect(rows).toHaveCount(3);
@@ -389,10 +389,10 @@ test('names single Trash toasts with fixed-width subject ellipsis, subjectless f
   await row('Short note').click();
   await page.keyboard.press('#');
   await expect(row('Short note')).toHaveCount(0);
-  const shortToast = liveToast(page, "Moved 'Short note' to Trash");
+  const shortToast = liveToast(page, 'Moved "Short note" to Trash');
   await expect(shortToast).toBeVisible();
   await expect(shortToast).toHaveCSS('opacity', '1');
-  await expect(shortToast).toHaveAccessibleName("Moved 'Short note' to Trash");
+  await expect(shortToast).toHaveAccessibleName('Moved "Short note" to Trash');
   const shortBox = (await shortToast.boundingBox())!;
   const initialVpBox = (await toastViewport.boundingBox())!;
   expect(Math.abs(shortBox.width - initialVpBox.width)).toBeLessThanOrEqual(1);
@@ -400,14 +400,14 @@ test('names single Trash toasts with fixed-width subject ellipsis, subjectless f
   await expect(row('Short note')).toBeVisible();
 
   // 2. Very long subject stays the exact same fixed width and single-line height,
-  //    truncating only the subject span while keeping "Moved '", "' to Trash", and Undo visible.
+  //    truncating only the subject span while keeping 'Moved "', '" to Trash', and Undo visible.
   await row(longSubject).click();
   await page.keyboard.press('#');
   await expect(row(longSubject)).toHaveCount(0);
-  const longToast = liveToast(page, `Moved '${longSubject}' to Trash`);
+  const longToast = liveToast(page, `Moved "${longSubject}" to Trash`);
   await expect(longToast).toBeVisible();
   await expect(longToast).toHaveCSS('opacity', '1');
-  await expect(longToast).toHaveAccessibleName(`Moved '${longSubject}' to Trash`);
+  await expect(longToast).toHaveAccessibleName(`Moved "${longSubject}" to Trash`);
   await longToast.hover();
   await expect.poll(() => expectSingleLineTruncatedToast(longToast, shortBox.width)).toBe(true);
   const longBox = (await longToast.boundingBox())!;
@@ -474,11 +474,11 @@ test('names single Trash toasts with fixed-width subject ellipsis, subjectless f
   // 4. Rapid sequential deletes stack so each keeps its own Undo button.
   await row('Rapid alpha').click();
   await page.keyboard.press('#');
-  const alphaToast = liveToast(page, "Moved 'Rapid alpha' to Trash");
+  const alphaToast = liveToast(page, 'Moved "Rapid alpha" to Trash');
   await expect(alphaToast).toBeVisible();
   await row('Rapid beta').click();
   await page.keyboard.press('#');
-  const betaToast = liveToast(page, "Moved 'Rapid beta' to Trash");
+  const betaToast = liveToast(page, 'Moved "Rapid beta" to Trash');
   await expect(betaToast).toBeVisible();
   await expect(alphaToast).toBeVisible();
   await expect(alphaToast.getByRole('button', { name: 'Undo' })).toBeVisible();
@@ -509,7 +509,7 @@ test('names single Trash toasts with fixed-width subject ellipsis, subjectless f
 
   await row('Short note').click();
   await page.keyboard.press('#');
-  const convNamedToast = liveToast(page, "Moved 'Short note' to Trash");
+  const convNamedToast = liveToast(page, 'Moved "Short note" to Trash');
   await expect(convNamedToast).toBeVisible();
   await convNamedToast.getByRole('button', { name: 'Undo' }).click();
   await expect(row('Short note')).toBeVisible();
@@ -613,7 +613,7 @@ test('Delete and Backspace move Inbox mail to Trash with Undo, stay no-ops in Tr
   await row('Alder report').click();
   await page.keyboard.press('Delete');
   await expect(row('Alder report')).toHaveCount(0);
-  const deleteToast = liveToast(page, "Moved 'Alder report' to Trash");
+  const deleteToast = liveToast(page, 'Moved "Alder report" to Trash');
   await expect(deleteToast).toBeVisible();
   await deleteToast.getByRole('button', { name: 'Undo' }).click();
   await expect(row('Alder report')).toBeVisible();
@@ -622,7 +622,7 @@ test('Delete and Backspace move Inbox mail to Trash with Undo, stay no-ops in Tr
   await row('Beech notes').click();
   await page.keyboard.press('Backspace');
   await expect(row('Beech notes')).toHaveCount(0);
-  const backspaceToast = liveToast(page, "Moved 'Beech notes' to Trash");
+  const backspaceToast = liveToast(page, 'Moved "Beech notes" to Trash');
   await expect(backspaceToast).toBeVisible();
   await backspaceToast.getByRole('button', { name: 'Undo' }).click();
   await expect(row('Beech notes')).toBeVisible();
