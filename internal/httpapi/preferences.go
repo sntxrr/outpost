@@ -51,6 +51,7 @@ type capabilityOutput struct {
 			CalendarSubscriptions bool `json:"calendar_subscriptions"`
 			Mail                  bool `json:"mail" doc:"True when Email, including Email search, is available."`
 			WebPush               bool `json:"web_push" doc:"True when background desktop notifications (Web Push) are enabled on this Instance."`
+			MobilePush            bool `json:"mobile_push" doc:"True when mobile push notifications are enabled, enrolled with the Push Relay, and not revoked on this Instance."`
 			ExternalLookups       bool `json:"external_lookups" doc:"True when optional external lookups and handoffs (such as opening Calendar event locations in Maps) are allowed on this Instance."`
 		} `json:"features"`
 		Drive struct {
@@ -135,6 +136,7 @@ func registerPreferences(api huma.API, deps Dependencies) {
 		}
 		out.Body.Features.ShareLinks = out.Body.Features.Drive && deps.Shares != nil && deps.Shares() != nil && sharesEnabled
 		out.Body.Features.WebPush = deps.WebPush != nil && deps.WebPush() != nil && webPushEnabled
+		out.Body.Features.MobilePush = deps.MobilePush != nil && deps.MobilePush() != nil && deps.MobilePush().IsActive(ctx)
 		out.Body.Features.ExternalLookups = externalLookupsEnabled
 		out.Body.Capabilities = instanceCapabilities()
 		return out, nil

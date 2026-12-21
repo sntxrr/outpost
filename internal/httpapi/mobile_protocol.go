@@ -336,6 +336,7 @@ func instanceCapabilities() []string {
 		"mail_swipe_preferences",
 		"mobile_oauth",
 		"mobile_pairing",
+		"mobile_push",
 		"mobile_refresh_retry_72h",
 		"notes_batch_content",
 		"task_waiting_on_email",

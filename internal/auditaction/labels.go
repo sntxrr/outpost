@@ -33,6 +33,8 @@ var labels = map[string]string{
 	"admin.mcp_enabled":                         "Turned on AI assistants (MCP)",
 	"admin.mcp_permissions_updated":             "Changed AI assistant permission limits",
 	"admin.mcp_settings_updated":                "Changed AI assistant settings",
+	"admin.mobile_push_disabled":                "Turned off mobile push notifications",
+	"admin.mobile_push_enabled":                 "Turned on mobile push notifications",
 	"admin.oidc_settings_updated":               "Changed single sign-on settings",
 	"admin.oidc_tested":                         "Passed a single sign-on test sign-in",
 	"admin.password_reset_email_failed":         "Could not email a password reset link",

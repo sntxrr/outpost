@@ -4,7 +4,7 @@ import { useContext } from 'react';
 
 import { useOptionalCoreRuntime } from '@/core';
 
-export type InstanceFeatures = components['schemas']['FeaturesStruct'] & {
+export type InstanceFeatures = Omit<components['schemas']['FeaturesStruct'], 'mobile_push'> & {
   /**
    * True when this Instance has mobile push enabled and enrolled with a Push Relay.
    * Absent on servers predating Wave 4 (`mobile_push` capability).

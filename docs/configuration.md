@@ -124,6 +124,21 @@ Both commands read the database without changing it, and run while Outpost is ru
 | `shares.enabled` | `OUTPOST_SHARES_ENABLED` | `bool` | `true` | `runtime` | No | Allow creating and serving Share Links Instance-wide. Pausing blocks new links and serves unavailable responses on existing routes. |
 | `shares.max_lifetime_hours` | `OUTPOST_SHARES_MAX_LIFETIME_HOURS` | `int` | `0` | `runtime` | No | Maximum lifetime in hours from Share Link creation or edit. Zero disables the cap. |
 
+## Web Push
+
+| Key | Environment variable | Type | Default | Scope | Restart | Description |
+| --- | --- | --- | --- | --- | --- | --- |
+| `web_push.enabled` | `OUTPOST_WEB_PUSH_ENABLED` | `bool` | `true` | `runtime` | No | Send desktop notifications through browser push services when no Outpost tab is open. Turn off on Instances with no outbound internet or a policy against browser push services. |
+
+## Mobile Push
+
+| Key | Environment variable | Type | Default | Scope | Restart | Description |
+| --- | --- | --- | --- | --- | --- | --- |
+| `mobile_push.enabled` | `OUTPOST_MOBILE_PUSH_ENABLED` | `bool` | `false` | `runtime` | No | Deliver zero-content wake-up pings to the Outpost iOS and Android apps through the Push Relay. Off by default; setting true via environment or outpost.toml counts as explicit Admin consent and enrolls automatically on startup. |
+| `mobile_push.contact_email` | `OUTPOST_MOBILE_PUSH_CONTACT_EMAIL` | `string` | `""` | `runtime` | No | Optional contact email shared with the Push Relay operator for outage or policy updates (max 254 characters, no verification loop). |
+| `mobile_push.relay_url` | `OUTPOST_MOBILE_PUSH_RELAY_URL` | `string` | `https://push.outpost.tumbleweedlabs.com` | `infra` | Yes | HTTPS base URL of the Push Relay service. Config/env only (omitted from Admin UI); accepts public, LAN/Tailscale, and loopback HTTPS addresses for self-hosted relays. |
+| `mobile_push.relay_ca_file` | `OUTPOST_MOBILE_PUSH_RELAY_CA_FILE` | `string` | `""` | `infra` | Yes | Optional path to a PEM CA certificate bundle trusted when connecting to mobile_push.relay_url (for self-hosted or test Push Relays). |
+
 ## External Lookups
 
 | Key | Environment variable | Type | Default | Scope | Restart | Description |
@@ -229,9 +244,3 @@ Both commands read the database without changing it, and run while Outpost is ru
 | `bootstrap.admin_username` | `OUTPOST_BOOTSTRAP_ADMIN_USERNAME` | `string` | `""` | `infra` | Yes | Optional headless first-run Admin username (defaults to email local-part when omitted). |
 | `bootstrap.admin_password` | `OUTPOST_BOOTSTRAP_ADMIN_PASSWORD` | `string` | `""` | `infra` | Yes | Optional headless first-run Admin password (requires bootstrap.admin_email; ignored once initialized). *(Secret)* |
 | `bootstrap.admin_display_name` | `OUTPOST_BOOTSTRAP_ADMIN_DISPLAY_NAME` | `string` | `""` | `infra` | Yes | Optional headless first-run Admin display name. |
-
-## Web_push
-
-| Key | Environment variable | Type | Default | Scope | Restart | Description |
-| --- | --- | --- | --- | --- | --- | --- |
-| `web_push.enabled` | `OUTPOST_WEB_PUSH_ENABLED` | `bool` | `true` | `runtime` | No | Send desktop notifications through browser push services when no Outpost tab is open. Turn off on Instances with no outbound internet or a policy against browser push services. |

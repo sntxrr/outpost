@@ -15,6 +15,11 @@ import (
 	"github.com/tumbleweedlabs/outpost/internal/db/sqlcgen"
 )
 
+var (
+	ErrMobilePushEnrollmentRequired = errors.New("mobile push requires enrollment before it can be enabled")
+	ErrMobilePushRevoked            = errors.New("mobile push access has been revoked by the Push Relay")
+)
+
 // optionalExternalCallSettingKeys lists the runtime Instance settings disabled
 // together by a one-click "Disable optional external calls" action. Core
 // configured Mail Accounts, Sync Connections, and mail remote-image proxying
@@ -23,6 +28,7 @@ var optionalExternalCallSettingKeys = []string{
 	config.ExternalLookupsEnabledKey,
 	config.MailDKIMDNSVerificationKey,
 	config.WebPushEnabledKey,
+	config.MobilePushEnabledKey,
 }
 
 type GeneralSettingsPatch struct {
@@ -33,8 +39,9 @@ type GeneralSettingsPatch struct {
 	MailRemoteImageProxy         *bool   `json:"mail_remote_image_proxy,omitempty" doc:"Load the remote images of HTML mail through the Instance's image proxy. When false, images a User chooses to load come straight from the sender's servers, with no referrer."`
 	MailDKIMDNSVerification      *bool   `json:"mail_dkim_dns_verification,omitempty" doc:"Verify DKIM signatures directly via DNS when a Mail Account's receiving server does not write a recognized Authentication-Results header, and use those checks to learn the account's inbound mail filter."`
 	WebPushEnabled               *bool   `json:"web_push_enabled,omitempty" doc:"Send desktop notifications through browser push services when no Outpost tab is open."`
+	MobilePushEnabled            *bool   `json:"mobile_push_enabled,omitempty" doc:"Enable or pause mobile push notifications for an already-enrolled Instance. Turning off pauses weekly Push Relay heartbeats; turning back on requires an existing non-revoked enrollment."`
 	ExternalLookupsEnabled       *bool   `json:"external_lookups_enabled,omitempty" doc:"Allow optional external lookups and handoffs across clients (such as opening Calendar event locations in Maps)."`
-	DisableOptionalExternalCalls *bool   `json:"disable_optional_external_calls,omitempty" doc:"One-click opt-out: when true, disables optional external calls Instance-wide (external_lookups_enabled, mail_dkim_dns_verification, and web_push_enabled) in one atomic update. False is ignored; use the individual settings to turn them back on."`
+	DisableOptionalExternalCalls *bool   `json:"disable_optional_external_calls,omitempty" doc:"One-click opt-out: when true, disables optional external calls Instance-wide (external_lookups_enabled, mail_dkim_dns_verification, web_push_enabled, and mobile_push_enabled) in one atomic update. False is ignored; use the individual settings to turn them back on."`
 	RegistrationMode             *string `json:"registration_mode,omitempty" enum:"invite_only,open"`
 	SessionIdleDays              *int    `json:"session_idle_days,omitempty" minimum:"1"`
 	SessionMaxDays               *int    `json:"session_max_days,omitempty" minimum:"1"`
@@ -53,7 +60,7 @@ type GeneralSetting struct {
 
 func GeneralSettings(cfg *config.Config) []GeneralSetting {
 	keys := []string{
-		"instance.name", "shares.enabled", config.SharesMaxLifetimeHoursKey, config.MailRemoteImageProxyKey, config.MailDKIMDNSVerificationKey, config.WebPushEnabledKey, config.ExternalLookupsEnabledKey, "server.public_url", "auth.login_mode", "auth.registration_mode",
+		"instance.name", "shares.enabled", config.SharesMaxLifetimeHoursKey, config.MailRemoteImageProxyKey, config.MailDKIMDNSVerificationKey, config.WebPushEnabledKey, config.MobilePushEnabledKey, config.ExternalLookupsEnabledKey, "server.public_url", "auth.login_mode", "auth.registration_mode",
 		"auth.session_idle_days", "auth.session_max_days", "auth.refresh_idle_days", "auth.refresh_max_days", "api.docs_enabled", "storage.local_root",
 	}
 	settings := make([]GeneralSetting, 0, len(keys))
@@ -77,7 +84,8 @@ func (s *Service) UpdateGeneralSettings(ctx context.Context, p *authctx.Principa
 	if disableOptionalCalls {
 		if (patch.ExternalLookupsEnabled != nil && *patch.ExternalLookupsEnabled) ||
 			(patch.MailDKIMDNSVerification != nil && *patch.MailDKIMDNSVerification) ||
-			(patch.WebPushEnabled != nil && *patch.WebPushEnabled) {
+			(patch.WebPushEnabled != nil && *patch.WebPushEnabled) ||
+			(patch.MobilePushEnabled != nil && *patch.MobilePushEnabled) {
 			return nil, fmt.Errorf("%w: disable_optional_external_calls cannot be combined with enabling an optional external-call setting", ErrValidation)
 		}
 	}
@@ -107,6 +115,9 @@ func (s *Service) UpdateGeneralSettings(ctx context.Context, p *authctx.Principa
 	if patch.WebPushEnabled != nil {
 		baseChanges[config.WebPushEnabledKey] = strconv.FormatBool(*patch.WebPushEnabled)
 	}
+	if patch.MobilePushEnabled != nil {
+		baseChanges[config.MobilePushEnabledKey] = strconv.FormatBool(*patch.MobilePushEnabled)
+	}
 	if patch.ExternalLookupsEnabled != nil {
 		baseChanges[config.ExternalLookupsEnabledKey] = strconv.FormatBool(*patch.ExternalLookupsEnabled)
 	}
@@ -128,7 +139,10 @@ func (s *Service) UpdateGeneralSettings(ctx context.Context, p *authctx.Principa
 
 	s.settingsMu.Lock()
 	defer s.settingsMu.Unlock()
-	var resolved *config.Config
+	var (
+		resolved          *config.Config
+		mobilePushChanged bool
+	)
 	err := s.store.WriteTx(ctx, func(ctx context.Context, q *sqlcgen.Queries) error {
 		if err := s.authorizeMutation(ctx, q, p, true, true); err != nil {
 			return err
@@ -156,6 +170,14 @@ func (s *Service) UpdateGeneralSettings(ctx context.Context, p *authctx.Principa
 		}
 		if err != nil {
 			return fmt.Errorf("%w: %v", ErrValidation, err)
+		}
+		if patch.MobilePushEnabled != nil && *patch.MobilePushEnabled {
+			if s.validateMobilePushEnable == nil {
+				return ErrMobilePushEnrollmentRequired
+			}
+			if err := s.validateMobilePushEnable(ctx, q); err != nil {
+				return err
+			}
 		}
 		if s.drive != nil && patch.StorageLocalRoot != nil && resolved.LocalStorageRoot() != previous.LocalStorageRoot() {
 			if err := s.drive.ValidateRoot(ctx, q, resolved.LocalStorageRoot()); err != nil {
@@ -206,6 +228,20 @@ func (s *Service) UpdateGeneralSettings(ctx context.Context, p *authctx.Principa
 				return err
 			}
 		}
+		if resolved.MobilePush.Enabled != previous.MobilePush.Enabled {
+			mobilePushChanged = true
+			action := "admin.mobile_push_disabled"
+			if resolved.MobilePush.Enabled {
+				action = "admin.mobile_push_enabled"
+			}
+			if err := insertAuditLog(ctx, q, now, auditEntry{
+				WorkspaceID: p.WorkspaceID, ActorType: "user", ActorID: p.UserID,
+				Action: action, TargetType: "instance", ClientIP: clientIP,
+				Metadata: map[string]any{"mobile_push_enabled": resolved.MobilePush.Enabled},
+			}); err != nil {
+				return err
+			}
+		}
 		if resolved.ExternalLookupsEnabled != previous.ExternalLookupsEnabled {
 			action := "admin.external_lookups_disabled"
 			if resolved.ExternalLookupsEnabled {
@@ -236,5 +272,8 @@ func (s *Service) UpdateGeneralSettings(ctx context.Context, p *authctx.Principa
 		return nil, err
 	}
 	s.applyConfig(resolved)
+	if mobilePushChanged && s.onMobilePushEnabledChanged != nil {
+		s.onMobilePushEnabledChanged(ctx)
+	}
 	return GeneralSettings(resolved), nil
 }

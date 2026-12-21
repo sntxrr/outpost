@@ -18,6 +18,9 @@ const (
 	// NonDismissibleInsecureHTTPID is the Admin-only insecure HTTP alert ID
 	// that must remain visible in the Notification Bell and cannot be dismissed.
 	NonDismissibleInsecureHTTPID = "admin:insecure-http"
+	// NonDismissibleMobilePushRevokedID is the Admin-only mobile push revocation
+	// alert ID that must remain visible while the Instance is revoked.
+	NonDismissibleMobilePushRevokedID = "admin:mobile-push-revoked"
 
 	NotificationPillar                = "notifications"
 	NotificationDismissalResourceType = "notification_dismissal"
@@ -92,6 +95,9 @@ func (s *Service) UpsertNotificationDismissals(
 		}
 		if strings.EqualFold(itemID, NonDismissibleInsecureHTTPID) {
 			return nil, fmt.Errorf("%w: %s cannot be dismissed", ErrValidation, NonDismissibleInsecureHTTPID)
+		}
+		if strings.EqualFold(itemID, NonDismissibleMobilePushRevokedID) {
+			return nil, fmt.Errorf("%w: %s cannot be dismissed", ErrValidation, NonDismissibleMobilePushRevokedID)
 		}
 		if strings.TrimSpace(raw.Revision) == "" || len(raw.Revision) > maxNotificationDismissalRevLen {
 			return nil, fmt.Errorf("%w: revision must be 1..%d characters", ErrValidation, maxNotificationDismissalRevLen)

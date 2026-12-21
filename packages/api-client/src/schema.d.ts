@@ -694,6 +694,43 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/admin/mobile-push": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get mobile push enrollment status, config locks, revocation state, and operator notices */
+        get: operations["getAdminMobilePush"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/mobile-push/enroll": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Enroll Instance with the Push Relay and enable mobile push
+         * @description Requires recent Step-up Re-authentication. Signs an enrollment request with the Instance's encrypted Ed25519 key, stores the opaque relay Instance ID, enables mobile_push.enabled, and records admin.mobile_push_enabled in the audit log.
+         */
+        post: operations["enrollAdminMobilePush"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/admin/settings": {
         parameters: {
             query?: never;
@@ -6992,6 +7029,44 @@ export interface components {
             https_proxy_diagnostic?: components["schemas"]["HTTPSProxyDiagnostic"];
             settings: components["schemas"]["GeneralSetting"][] | null;
         };
+        AdminStatus: {
+            /** @description Optional contact email shared with the Push Relay operator. */
+            contact_email: string;
+            /** @description True when mobile_push.contact_email is locked by environment variable or outpost.toml. */
+            contact_email_locked: boolean;
+            /**
+             * Format: date-time
+             * @description Timestamp when the Instance enrolled with the Push Relay (UTC RFC 3339).
+             */
+            enrolled_at?: string;
+            /**
+             * Format: date-time
+             * @description Timestamp of the last successful weekly Push Relay heartbeat (UTC RFC 3339).
+             */
+            last_heartbeat_at?: string;
+            /** @description True when mobile_push.enabled is locked against live Admin UI edits. */
+            locked: boolean;
+            /** @description True when mobile_push.enabled is supplied by environment variable or outpost.toml. */
+            managed_by_config: boolean;
+            /** @description Active plain-text Push Relay operator notices (at most 5). */
+            notices: components["schemas"]["Notice"][];
+            /** @description Opaque Push Relay Instance ID once enrolled. */
+            relay_instance_id?: string;
+            /**
+             * Format: date-time
+             * @description Timestamp when the Push Relay revoked this Instance (UTC RFC 3339).
+             */
+            revoked_at?: string;
+            /** @description Plain-text revocation reason reported by the Push Relay. */
+            revoked_reason?: string;
+            /**
+             * @description Current mobile push lifecycle state on this Instance.
+             * @enum {string}
+             */
+            status: "disabled" | "enabled" | "revoked";
+            /** @description True when mobile_push.relay_url overrides the official Push Relay URL. */
+            using_custom_relay: boolean;
+        };
         AdminStorageUsage: {
             categories: components["schemas"]["StorageCategory"][] | null;
             /**
@@ -8749,6 +8824,10 @@ export interface components {
              */
             deleted_count: number;
         };
+        EnrollAdminMobilePushInputBody: {
+            /** @description Optional contact email shared with the Push Relay operator for outage or policy notices (no verification loop). Omit or leave blank to share no email. */
+            contact_email?: string;
+        };
         ExportContactSelectionInputBody: {
             contact_ids: string[] | null;
         };
@@ -8764,6 +8843,8 @@ export interface components {
             external_lookups: boolean;
             /** @description True when Email, including Email search, is available. */
             mail: boolean;
+            /** @description True when mobile push notifications are enabled, enrolled with the Push Relay, and not revoked on this Instance. */
+            mobile_push: boolean;
             previews: boolean;
             share_links: boolean;
             soft_quota: boolean;
@@ -8830,7 +8911,7 @@ export interface components {
             value: unknown;
         };
         GeneralSettingsPatch: {
-            /** @description One-click opt-out: when true, disables optional external calls Instance-wide (external_lookups_enabled, mail_dkim_dns_verification, and web_push_enabled) in one atomic update. False is ignored; use the individual settings to turn them back on. */
+            /** @description One-click opt-out: when true, disables optional external calls Instance-wide (external_lookups_enabled, mail_dkim_dns_verification, web_push_enabled, and mobile_push_enabled) in one atomic update. False is ignored; use the individual settings to turn them back on. */
             disable_optional_external_calls?: boolean;
             /** @description Allow optional external lookups and handoffs across clients (such as opening Calendar event locations in Maps). */
             external_lookups_enabled?: boolean;
@@ -8839,6 +8920,8 @@ export interface components {
             mail_dkim_dns_verification?: boolean;
             /** @description Load the remote images of HTML mail through the Instance's image proxy. When false, images a User chooses to load come straight from the sender's servers, with no referrer. */
             mail_remote_image_proxy?: boolean;
+            /** @description Enable or pause mobile push notifications for an already-enrolled Instance. Turning off pauses weekly Push Relay heartbeats; turning back on requires an existing non-revoked enrollment. */
+            mobile_push_enabled?: boolean;
             /** Format: int64 */
             refresh_idle_days?: number;
             /** Format: int64 */
@@ -11570,6 +11653,14 @@ export interface components {
             /** @enum {string} */
             location: "note_folder" | "same_folder" | "custom";
         };
+        Notice: {
+            /** @description Stable operator notice identifier. */
+            id: string;
+            /** @description UTC RFC 3339 timestamp when the notice was published. */
+            published_at: string;
+            /** @description Plain-text operator notice body (capped to 500 characters). */
+            text: string;
+        };
         NotificationDismissal: {
             /**
              * Format: date-time
@@ -12098,7 +12189,7 @@ export interface components {
             calendar_birthdays_visible: boolean;
             /** @description Default Calendar ID for new events and email invitations. Empty uses the first writable Calendar. */
             calendar_default_id?: string;
-            /** @description Allow desktop Calendar reminders while an Outpost tab is open and browser permission is granted. */
+            /** @description Allow Calendar reminder notifications across browsers, phones, and tablets. */
             calendar_desktop_notifications: boolean;
             /** @description Expose the read-only Tasks Calendar over CalDAV when enabled. */
             calendar_tasks_dav_exposed: boolean;
@@ -12142,9 +12233,9 @@ export interface components {
              * @enum {string}
              */
             mail_density: "compact" | "comfortable";
-            /** @description Allow desktop Email notifications while an Outpost tab is open and browser permission is granted. */
+            /** @description Allow new Email notifications across browsers, phones, and tablets. */
             mail_desktop_notifications: boolean;
-            /** @description Allow desktop notifications when a Mail Follow-up Reminder becomes due. */
+            /** @description Allow notifications across browsers, phones, and tablets when a Mail Follow-up Reminder becomes due. */
             mail_followup_desktop_notifications: boolean;
             /** @description Built-in Mail View slugs hidden from the Views sidebar (vip, invites, notifications, newsletters, purchases). */
             mail_hidden_views: string[];
@@ -12241,7 +12332,7 @@ export interface components {
              * @enum {string}
              */
             tasks_default_timed_reminder: "none" | "at_time" | "5m" | "15m" | "30m" | "60m" | "1d";
-            /** @description Allow desktop Task reminders while an Outpost tab is open and browser permission is granted. */
+            /** @description Allow Task reminder notifications across browsers, phones, and tablets. */
             tasks_desktop_notifications: boolean;
             /** @description Legacy (replaced by workbench_task_*); kept for backward compatibility. */
             tasks_float_shown: boolean;
@@ -18298,6 +18389,115 @@ export interface operations {
             };
             /** @description Internal Server Error */
             500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    getAdminMobilePush: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    "Cache-Control"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminStatus"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    enrollAdminMobilePush: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["EnrollAdminMobilePushInputBody"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    "Cache-Control"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminStatus"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Bad Gateway */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };
