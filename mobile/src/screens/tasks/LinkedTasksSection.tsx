@@ -22,7 +22,7 @@ import {
 } from '@/navigation';
 import type { PendingChangesEngine, TaskLinkKind } from '@/queue';
 import type { CacheStore, DurableWave2StagingStore } from '@/storage';
-import { SwipeDismissSheet } from '@/surfaces';
+import { SwipeDismissSheet, confirmDiscardChanges } from '@/surfaces';
 import {
   chromeMetrics as designChromeMetrics,
   useTheme,
@@ -310,7 +310,10 @@ export const LinkedTasksSection = memo(function LinkedTasksSection({
   const [pendingTaskIds, setPendingTaskIds] = useState<ReadonlySet<string>>(() => new Set());
   const [inlineNotice, setInlineNotice] = useState<LinkedTaskNotice | null>(null);
   const [activeSheetTask, setActiveSheetTask] = useState<TaskResource | null>(null);
+  const [detailMarkdownOpen, setDetailMarkdownOpen] = useState(false);
+  const [detailDirty, setDetailDirty] = useState(false);
   const flushDetailRef = useRef<(() => void) | null>(null);
+  const closeDetailMarkdownRef = useRef<(() => Promise<void>) | null>(null);
 
   const stagesQuery = useTaskStagesQuery(
     apiClient,
@@ -431,6 +434,8 @@ export const LinkedTasksSection = memo(function LinkedTasksSection({
 
   const handleCloseSheet = useCallback(() => {
     flushDetailRef.current?.();
+    setDetailMarkdownOpen(false);
+    setDetailDirty(false);
     setActiveSheetTask(null);
   }, []);
 
@@ -561,11 +566,25 @@ export const LinkedTasksSection = memo(function LinkedTasksSection({
       <SwipeDismissSheet
         visible={Boolean(activeSheetTask)}
         detents={['max']}
+        avoidKeyboard={!detailMarkdownOpen}
+        swipeEnabled={!detailMarkdownOpen}
+        dismissOnBackdropPress={!detailMarkdownOpen}
+        confirmDismiss={
+          detailMarkdownOpen
+            ? async () => {
+                await closeDetailMarkdownRef.current?.();
+                return false;
+              }
+            : detailDirty
+              ? () => confirmDiscardChanges()
+              : undefined
+        }
         onDismiss={handleCloseSheet}
         tabletMaxWidth={620}
         backdropAccessibilityLabel="Close task sheet"
         testID="linked-task-detail-sheet"
         sheetTestID="linked-task-detail-modal"
+        sheetStyle={detailMarkdownOpen ? { paddingBottom: 0 } : undefined}
       >
         {activeSheetTask ? (
           <Suspense
@@ -582,6 +601,8 @@ export const LinkedTasksSection = memo(function LinkedTasksSection({
               timezone={timezone}
               dateTimePrefs={dateTimePrefs}
               presentation={layout.isPhone ? 'sheet' : 'overlay'}
+              embeddedInSheet
+              embeddedInModalSheet
               apiClient={apiClient}
               cacheStore={cacheStore}
               queueEngine={queueEngine}
@@ -590,6 +611,11 @@ export const LinkedTasksSection = memo(function LinkedTasksSection({
               onRegisterFlush={(fn) => {
                 flushDetailRef.current = fn;
               }}
+              onRegisterCloseMarkdownEditor={(fn) => {
+                closeDetailMarkdownRef.current = fn;
+              }}
+              onDirtyChange={setDetailDirty}
+              onMarkdownEditorOpenChange={setDetailMarkdownOpen}
               onClose={handleCloseSheet}
               onTaskDeleted={handleCloseSheet}
             />

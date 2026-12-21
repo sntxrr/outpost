@@ -1957,4 +1957,74 @@ describe('CalendarEventDetailPane cross-App flows (#1126)', () => {
       alertSpy.mockRestore();
     }
   });
+
+  it('#1213 critic #4: LinkedTasksSection fallback SwipeDismissSheet guards backdrop and closes+saves in-tree Markdown editor on requestClose', async () => {
+    const linkedTask = makeTask({
+      id: 'tsk_linked_md',
+      ref: 'T-77',
+      title: 'Linked spec review',
+      description: 'Initial linked description',
+      etag: '"etag-lnk-1"',
+    });
+    const apiClient = {
+      GET: jest.fn(async (url: string) => {
+        if (url === '/api/v1/tasks/columns') {
+          return { data: { items: TEST_STAGES }, response: { ok: true, status: 200 } };
+        }
+        if (url === '/api/v1/tasks/linked') {
+          return { data: { items: [linkedTask] }, response: { ok: true, status: 200 } };
+        }
+        return { data: { items: [] }, response: { ok: true, status: 200 } };
+      }),
+      PATCH: jest.fn(async () => ({
+        data: { ...linkedTask, etag: '"etag-lnk-2"', version: 2 },
+        response: { ok: true, status: 200 },
+      })),
+    } as unknown as OutpostApiClient;
+
+    const view = await renderWithProviders(
+      <LinkedTasksSection
+        kind="email"
+        targetId="msg_lnk_md"
+        today="2026-12-20"
+        timezone="UTC"
+        stages={TEST_STAGES}
+        apiClient={apiClient}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('linked-task-open-T-77')).toBeTruthy();
+    });
+    await fireEvent.press(screen.getByTestId('linked-task-open-T-77'));
+    await waitFor(() => {
+      expect(screen.getByTestId('linked-task-detail-modal')).toBeTruthy();
+      expect(screen.getByTestId('task-detail-description-view-body-pressable')).toBeTruthy();
+    });
+
+    // Open in-tree Markdown editor inside LinkedTasksSection's SwipeDismissSheet
+    await fireEvent.press(screen.getByTestId('task-detail-description-view-body-pressable'));
+    await waitFor(() => {
+      expect(screen.getByTestId('task-detail-markdown-editor-sheet')).toBeTruthy();
+    });
+
+    // Backdrop press MUST NOT dismiss while Markdown editor is open
+    await fireEvent.press(screen.getByTestId('linked-task-detail-sheet-backdrop'));
+    expect(screen.getByTestId('task-detail-markdown-editor-sheet')).toBeTruthy();
+    expect(screen.getByTestId('linked-task-detail-modal')).toBeTruthy();
+
+    // Android Back (Modal requestClose) closes ONLY the Markdown editor, keeping the Task sheet open
+    await fireEvent(screen.getByTestId('linked-task-detail-sheet'), 'requestClose');
+    await waitFor(() => {
+      expect(screen.queryByTestId('task-detail-markdown-editor-sheet')).toBeNull();
+      expect(screen.getByTestId('linked-task-detail-modal')).toBeTruthy();
+    });
+
+    // Subsequent backdrop press dismisses the Task sheet cleanly
+    await fireEvent.press(screen.getByTestId('linked-task-detail-sheet-backdrop'));
+    await waitFor(() => {
+      expect(screen.queryByTestId('linked-task-detail-modal')).toBeNull();
+    });
+    await view.unmount();
+  });
 });

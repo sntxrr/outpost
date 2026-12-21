@@ -41,6 +41,7 @@ import {
   type ResolvedColorMode,
   type SurfaceStyle,
 } from '@/theme';
+import { tagsQueryKeys } from '@/tags';
 
 import { TaskDescriptionConflictModal } from './TaskDescriptionConflictModal';
 import { TaskDetailPane } from './TaskDetailPane';
@@ -2602,6 +2603,11 @@ describe('Ticket #1124: Full-parity autosaving Task detail sheet', () => {
         />,
       );
       activeQueryClients.push(queryClient);
+      await act(async () => {
+        queryClient.setQueryData(tagsQueryKeys.shared('', 8), [
+          { path: 'workspace-tag', count: 9, note_count: 5, task_count: 4, drive_count: 0 },
+        ]);
+      });
 
       // 1-tap on "Tap to add description" opens MarkdownEditorSheet in-tree (zero raw <Modal>!)
       await fireEvent.press(screen.getByTestId('task-detail-description-view-body-pressable'));
@@ -2638,6 +2644,18 @@ describe('Ticket #1124: Full-parity autosaving Task detail sheet', () => {
       // No bespoke eager TanStack suggestion queries fired on editor open
       expect(getMock).not.toHaveBeenCalledWith('/api/v1/tasks', expect.anything());
       expect(getMock).not.toHaveBeenCalledWith('/api/v1/tags', expect.anything());
+
+      // Cached Workspace tags merge into #tag suggestions with zero bespoke network queries
+      const cachedTags = JSON.parse(mockMarkdownDom.lastTagSuggestionsJson) as {
+        path: string;
+        count: number;
+      }[];
+      expect(cachedTags).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ path: 'workspace-tag', count: 9 }),
+          expect.objectContaining({ path: 'rfc', count: 1 }),
+        ]),
+      );
 
       // createMobileMarkdownEditorHost services are advertised and respond on demand
       const hostFeatures = JSON.parse(mockMarkdownDom.lastHostFeaturesJson) as Record<
@@ -3393,5 +3411,284 @@ describe('Ticket #1124: Full-parity autosaving Task detail sheet', () => {
     } finally {
       alertSpy.mockRestore();
     }
+  });
+
+  it('#1213 critic #1, #6, #7: preserves Full due-date clear and @contact links across Full -> Quick Add collapse, steps Android Back Full -> Quick Add -> Dismiss, and resets dirtiness when cleared', async () => {
+    const stages: TaskColumnResource[] = [
+      makeStage({ id: 'col_inbox', name: 'Inbox', role: 'inbox', position: 'a0' }),
+    ];
+    const postBodies: Record<string, unknown>[] = [];
+    const apiClient = {
+      GET: jest.fn(async (url: string) => {
+        if (url === '/api/v1/tasks/columns') return okResponse({ items: stages });
+        if (url === '/api/v1/tasks') return okResponse({ items: [], has_more: false, next_cursor: null });
+        if (url === '/api/v1/tasks/counts') {
+          return okResponse({ all: 0, today: 0, upcoming: 0, archive: 0, trash: 0 });
+        }
+        if (url === '/api/v1/contacts') {
+          return okResponse({
+            items: [{ id: 'cnt_maya', display_name: 'Maya', email: 'maya@example.com' }],
+          });
+        }
+        return okResponse({ items: [] });
+      }),
+      POST: jest.fn(async (url: string, opts?: { body?: Record<string, unknown> }) => {
+        if (url === '/api/v1/tasks') {
+          postBodies.push(opts?.body ?? {});
+          return okResponse(
+            makeTask({
+              id: `tsk_c1_${postBodies.length}`,
+              ref: `T-60${postBodies.length}`,
+              title: String(opts?.body?.title ?? ''),
+            }),
+          );
+        }
+        return okResponse({});
+      }),
+    } as unknown as OutpostApiClient;
+
+    const alertSpy = jest.spyOn(Alert, 'alert');
+    try {
+      const { queryClient } = await renderWithProviders(
+        <AppShell activeRoute="tasks" onNavigate={jest.fn()}>
+          <TasksScreen
+            apiClient={apiClient}
+            timezone="UTC"
+            now={() => new Date('2026-12-20T10:00:00Z')}
+          />
+        </AppShell>,
+        { width: 390, height: 844 },
+      );
+      activeQueryClients.push(queryClient);
+
+      await waitFor(() => {
+        expect(screen.getByTestId('tasks-header-new-button')).toBeTruthy();
+      });
+
+      // 1. Open + New, type @Maya + #work + tomorrow, expand to Full
+      await fireEvent.press(screen.getByTestId('tasks-header-new-button'));
+      await waitFor(() => {
+        expect(screen.getByTestId('tasks-quick-add-input')).toBeTruthy();
+      });
+      await fireEvent.changeText(
+        screen.getByTestId('tasks-quick-add-input'),
+        'Sync with @Maya #work tomorrow',
+      );
+      await waitFor(() => {
+        expect(screen.getByTestId('tasks-quick-add-chip-contact-cnt_maya')).toBeTruthy();
+        expect(screen.getByTestId('tasks-quick-add-chip-due')).toBeTruthy();
+      });
+      await fireEvent.press(screen.getByTestId('tasks-quick-add-expand'));
+      await waitFor(() => {
+        expect(screen.getByTestId('tasks-create-full-sheet')).toBeTruthy();
+      });
+
+      // Edit title and clear due date in Full View
+      await fireEvent.changeText(
+        screen.getByTestId('task-detail-title-input'),
+        'Sync with Maya Lin',
+      );
+      await fireEvent.press(screen.getByTestId('task-detail-due-date-clear'));
+
+      // Critic #6: Android Back (requestClose on Modal) in Full stage steps down to Quick Add first!
+      await fireEvent(screen.getByTestId('tasks-create-sheet'), 'requestClose');
+      await waitFor(() => {
+        expect(screen.getByTestId('tasks-quick-add-sheet-surface')).toBeTruthy();
+      });
+      // Critic #1: Full title edit & cleared due date are preserved (old "tomorrow" NOT re-parsed!)
+      expect(screen.getByTestId('tasks-quick-add-input').props.value).toBe(
+        'Sync with Maya Lin #work',
+      );
+      expect(screen.queryByTestId('tasks-quick-add-chip-due')).toBeNull();
+      expect(screen.queryByTestId('tasks-quick-add-chip-prefilled-due')).toBeNull();
+
+      // Submitting from Quick Add preserves @Maya contact link AND omits cleared due_date
+      await fireEvent.press(screen.getByTestId('tasks-quick-add-submit'));
+      await waitFor(() => {
+        expect(postBodies).toHaveLength(1);
+      });
+      expect(postBodies[0]).toMatchObject({
+        title: 'Sync with Maya Lin',
+        tags: ['work'],
+        links: [{ kind: 'contact', target_id: 'cnt_maya' }],
+      });
+      expect(postBodies[0]?.due_date).toBeUndefined();
+
+      // Critic #7: Typing then clearing back to empty in Full resets dirtiness (no false discard prompt)
+      await fireEvent.press(screen.getByTestId('tasks-header-new-button'));
+      await fireEvent.press(screen.getByTestId('tasks-quick-add-expand'));
+      await waitFor(() => {
+        expect(screen.getByTestId('tasks-create-full-sheet')).toBeTruthy();
+      });
+      await fireEvent.changeText(screen.getByTestId('task-detail-title-input'), 'Temporary');
+      await fireEvent.changeText(screen.getByTestId('task-detail-title-input'), '');
+      // Step Full -> Quick Add, then dismiss -> zero discard alert!
+      await fireEvent.press(screen.getByTestId('task-detail-back-button'));
+      await waitFor(() => {
+        expect(screen.getByTestId('tasks-quick-add-sheet-surface')).toBeTruthy();
+      });
+      await fireEvent.press(screen.getByTestId('tasks-create-sheet-backdrop'));
+      await waitFor(() => {
+        expect(screen.queryByTestId('tasks-create-sheet')).toBeNull();
+      });
+      expect(alertSpy).not.toHaveBeenCalled();
+    } finally {
+      alertSpy.mockRestore();
+    }
+  });
+
+  it('#1213 critic #2: tablet non-deferred empty draft does not POST on first keystroke and commits once on blur', async () => {
+    const postBodies: Record<string, unknown>[] = [];
+    const apiClient = {
+      POST: jest.fn(async (url: string, opts?: { body?: Record<string, unknown> }) => {
+        if (url === '/api/v1/tasks') {
+          postBodies.push(opts?.body ?? {});
+          return okResponse(
+            makeTask({
+              id: 'tsk_tablet_draft',
+              ref: 'T-701',
+              title: String(opts?.body?.title ?? ''),
+            }),
+          );
+        }
+        return okResponse({});
+      }),
+    } as unknown as OutpostApiClient;
+
+    const { queryClient } = await renderWithProviders(
+      <TaskDetailPane
+        initialDraft={{
+          rawInput: '',
+          title: '',
+          stageId: 'col_inbox',
+          tags: [],
+          contacts: [],
+          links: [],
+          resolvedLinks: [],
+          chips: [],
+        }}
+        stages={[makeStage({ id: 'col_inbox', name: 'Inbox', role: 'inbox' })]}
+        presentation="panel"
+        today="2026-12-20"
+        timezone="UTC"
+        apiClient={apiClient}
+        isOffline={false}
+      />,
+      { width: 1024, height: 768 },
+    );
+    activeQueryClients.push(queryClient);
+
+    const input = screen.getByTestId('task-detail-title-input');
+    await fireEvent.changeText(input, 'A');
+    await fireEvent.changeText(input, 'Ab');
+    await fireEvent.changeText(input, 'Abc');
+    expect(postBodies).toHaveLength(0);
+
+    await fireEvent(input, 'blur');
+    await waitFor(() => {
+      expect(postBodies).toHaveLength(1);
+    });
+    expect(postBodies[0]).toMatchObject({ title: 'Abc' });
+  });
+
+  it('#1213 critic #3: blocks backdrop dismiss and saves+closes in-tree Markdown editor first on Back without losing edits', async () => {
+    const task = makeTask({
+      id: 'tsk_md_guard',
+      ref: 'T-801',
+      title: 'Guard markdown edits',
+      description: 'Old copy',
+      etag: '"etag-mdg-1"',
+    });
+    const patchMock = jest.fn(async (_url: string, opts?: { body?: Record<string, unknown> }) =>
+      okResponse({
+        ...task,
+        description: String(opts?.body?.description ?? task.description),
+        etag: '"etag-mdg-2"',
+        version: 2,
+      }),
+    );
+    const apiClient = {
+      GET: jest.fn(async (url: string) => {
+        if (url === '/api/v1/tasks/columns') {
+          return okResponse({ items: [makeStage({ id: 'col_inbox', name: 'Inbox', role: 'inbox' })] });
+        }
+        if (url === '/api/v1/tasks') {
+          return okResponse({ items: [task], has_more: false, next_cursor: null });
+        }
+        if (url === '/api/v1/tasks/counts') {
+          return okResponse({ all: 1, today: 0, upcoming: 0, archive: 0, trash: 0 });
+        }
+        return okResponse({ items: [] });
+      }),
+      PATCH: patchMock,
+    } as unknown as OutpostApiClient;
+
+    const { queryClient } = await renderWithProviders(
+      <AppShell activeRoute="tasks" onNavigate={jest.fn()}>
+        <TasksScreen
+          apiClient={apiClient}
+          timezone="UTC"
+          now={() => new Date('2026-12-20T10:00:00Z')}
+        />
+      </AppShell>,
+      { width: 390, height: 844 },
+    );
+    activeQueryClients.push(queryClient);
+
+    // 1. Existing phone Task sheet: open Markdown editor -> backdrop press MUST NOT dismiss
+    await waitFor(() => {
+      expect(screen.getByTestId('task-list-row-tsk_md_guard')).toBeTruthy();
+    });
+    await fireEvent.press(screen.getByTestId('task-list-row-tsk_md_guard'));
+    await waitFor(() => {
+      expect(screen.getByTestId('tasks-detail-phone-modal')).toBeTruthy();
+    });
+    await fireEvent.press(screen.getByTestId('task-detail-description-view-body-pressable'));
+    await waitFor(() => {
+      expect(screen.getByTestId('task-detail-markdown-editor-sheet')).toBeTruthy();
+    });
+    await act(async () => {
+      mockMarkdownDom.triggerDocChange('Preserved prose', 2);
+    });
+    await fireEvent.press(screen.getByTestId('tasks-detail-phone-sheet-backdrop'));
+    expect(screen.getByTestId('task-detail-markdown-editor-sheet')).toBeTruthy();
+    expect(screen.getByTestId('tasks-detail-phone-modal')).toBeTruthy();
+
+    // Close via Done -> saves prose cleanly
+    await fireEvent.press(screen.getByTestId('md-sheet-done'));
+    await waitFor(() => {
+      expect(patchMock).toHaveBeenCalledWith(
+        '/api/v1/tasks/{id}',
+        expect.objectContaining({ body: { description: 'Preserved prose' } }),
+      );
+      expect(screen.queryByTestId('task-detail-markdown-editor-sheet')).toBeNull();
+    });
+
+    // Dismiss phone existing task sheet cleanly now that editor is closed
+    await fireEvent.press(screen.getByTestId('tasks-detail-phone-sheet-backdrop'));
+    await waitFor(() => {
+      expect(screen.queryByTestId('tasks-detail-phone-modal')).toBeNull();
+    });
+
+    // 2. Phone + New Full sheet: Modal requestClose while Markdown editor is open saves & closes ONLY editor
+    await fireEvent.press(screen.getByTestId('tasks-header-new-button'));
+    await fireEvent.changeText(screen.getByTestId('tasks-quick-add-input'), 'New task');
+    await fireEvent.press(screen.getByTestId('tasks-quick-add-expand'));
+    await waitFor(() => {
+      expect(screen.getByTestId('tasks-create-full-sheet')).toBeTruthy();
+    });
+    await fireEvent.press(screen.getByTestId('task-detail-description-view-body-pressable'));
+    await waitFor(() => {
+      expect(screen.getByTestId('task-detail-markdown-editor-sheet')).toBeTruthy();
+    });
+    await act(async () => {
+      mockMarkdownDom.triggerDocChange('Draft body saved on Back', 3);
+    });
+    await fireEvent(screen.getByTestId('tasks-create-sheet'), 'requestClose');
+    await waitFor(() => {
+      expect(screen.queryByTestId('task-detail-markdown-editor-sheet')).toBeNull();
+      expect(screen.getByTestId('tasks-create-full-sheet')).toBeTruthy();
+      expect(screen.getByText('Draft body saved on Back')).toBeTruthy();
+    });
   });
 });

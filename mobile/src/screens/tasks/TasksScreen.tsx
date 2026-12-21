@@ -325,17 +325,17 @@ function TasksScreenInner({
     readonly draft: TasksQuickAddExpandDraft;
     readonly quickSeedDraft: TasksQuickAddExpandDraft | null;
     readonly fullSeedDraft: TasksQuickAddExpandDraft | null;
-    readonly quickDirty: boolean;
-    readonly fullDirty: boolean;
     readonly submitting: boolean;
   } | null>(null);
   const [createMarkdownEditorOpen, setCreateMarkdownEditorOpen] = useState(false);
+  const createCloseMarkdownRef = useRef<(() => Promise<void>) | null>(null);
   // #1124 / #1213 Full-parity autosaving Task detail sheet / tablet panel state
   const [activeDetailTaskId, setActiveDetailTaskId] = useState<string | null>(null);
   const [expandedQuickAddDraft, setExpandedQuickAddDraft] =
     useState<TasksQuickAddExpandDraft | null>(null);
   const [phoneDetailDirty, setPhoneDetailDirty] = useState(false);
   const [phoneDetailMarkdownOpen, setPhoneDetailMarkdownOpen] = useState(false);
+  const phoneDetailCloseMarkdownRef = useRef<(() => Promise<void>) | null>(null);
   const detailFlushRef = useRef<(() => void) | null>(null);
   const handleRegisterDetailFlush = useCallback((fn: (() => void) | null) => {
     detailFlushRef.current = fn;
@@ -966,8 +966,6 @@ function TasksScreenInner({
           draft: emptyDraft,
           quickSeedDraft: null,
           fullSeedDraft: null,
-          quickDirty: false,
-          fullDirty: false,
           submitting: false,
         });
         return;
@@ -2016,8 +2014,6 @@ function TasksScreenInner({
                 draft,
                 quickSeedDraft: null,
                 fullSeedDraft: draft,
-                quickDirty: Boolean(draft.title.trim() || draft.rawInput.trim()),
-                fullDirty: false,
                 submitting: false,
               },
         );
@@ -2031,13 +2027,12 @@ function TasksScreenInner({
   );
 
   const handleQuickCreateDraftChange = useCallback(
-    (draft: TasksQuickAddExpandDraft, dirty: boolean) => {
+    (draft: TasksQuickAddExpandDraft) => {
       setCreateSheetState((prev) =>
         prev
           ? {
               ...prev,
               draft,
-              quickDirty: dirty,
             }
           : prev,
       );
@@ -2046,19 +2041,62 @@ function TasksScreenInner({
   );
 
   const handleFullCreateDraftChange = useCallback(
-    (draft: TasksQuickAddExpandDraft, dirty: boolean) => {
+    (draft: TasksQuickAddExpandDraft) => {
       setCreateSheetState((prev) =>
         prev
           ? {
               ...prev,
               draft,
-              fullDirty: prev.fullDirty || dirty,
             }
           : prev,
       );
     },
     [],
   );
+
+  const defaultCreateStageId = useMemo(
+    () => stages.find((s) => s.role === 'inbox')?.id ?? stages[0]?.id,
+    [stages],
+  );
+
+  const isCreateSheetDirty = useMemo(() => {
+    if (!createSheetState) return false;
+    return isCreateTaskDraftDirty(
+      createSheetState.draft,
+      createSheetState.initialStageId,
+      defaultCreateStageId,
+    );
+  }, [createSheetState, defaultCreateStageId]);
+
+  const handleCollapseCreateToQuickAdd = useCallback(() => {
+    setCreateSheetState((prev) =>
+      prev
+        ? {
+            ...prev,
+            stage: 'quick',
+            quickSeedDraft: prev.draft,
+          }
+        : prev,
+    );
+  }, []);
+
+  const handleCloseCreateSheetExplicit = useCallback(() => {
+    if (createMarkdownEditorOpen) {
+      void createCloseMarkdownRef.current?.();
+      return;
+    }
+    if (isCreateSheetDirty) {
+      void confirmDiscardChanges().then((ok) => {
+        if (ok) {
+          setCreateMarkdownEditorOpen(false);
+          setCreateSheetState(null);
+        }
+      });
+      return;
+    }
+    setCreateMarkdownEditorOpen(false);
+    setCreateSheetState(null);
+  }, [createMarkdownEditorOpen, isCreateSheetDirty]);
 
   const handleCreateSubmittingChange = useCallback((submitting: boolean) => {
     setCreateSheetState((prev) =>
@@ -2571,8 +2609,16 @@ function TasksScreenInner({
         maxHeightRatio={0.94}
         avoidKeyboard={!phoneDetailMarkdownOpen}
         swipeEnabled={!phoneDetailMarkdownOpen}
+        dismissOnBackdropPress={!phoneDetailMarkdownOpen}
         confirmDismiss={
-          phoneDetailDirty ? () => confirmDiscardChanges() : undefined
+          phoneDetailMarkdownOpen
+            ? async () => {
+                await phoneDetailCloseMarkdownRef.current?.();
+                return false;
+              }
+            : phoneDetailDirty
+              ? () => confirmDiscardChanges()
+              : undefined
         }
         onDismiss={handleCloseDetailPane}
         backdropAccessibilityLabel="Close task"
@@ -2606,6 +2652,9 @@ function TasksScreenInner({
             setActiveDetailTaskId(created.id);
           }}
           onRegisterFlush={handleRegisterDetailFlush}
+          onRegisterCloseMarkdownEditor={(fn) => {
+            phoneDetailCloseMarkdownRef.current = fn;
+          }}
           onDirtyChange={setPhoneDetailDirty}
           onMarkdownEditorOpenChange={setPhoneDetailMarkdownOpen}
           onTaskDeleted={() => {
@@ -2741,9 +2790,19 @@ function TasksScreenInner({
           });
         }}
         confirmDismiss={
-          createSheetState && (createSheetState.quickDirty || createSheetState.fullDirty)
-            ? () => confirmDiscardChanges()
-            : undefined
+          createMarkdownEditorOpen
+            ? async () => {
+                await createCloseMarkdownRef.current?.();
+                return false;
+              }
+            : createSheetState?.stage === 'full'
+              ? () => {
+                  handleCollapseCreateToQuickAdd();
+                  return false;
+                }
+              : isCreateSheetDirty
+                ? () => confirmDiscardChanges()
+                : undefined
         }
         swipeEnabled={!createSheetState?.submitting && !createMarkdownEditorOpen}
         dismissOnBackdropPress={!createSheetState?.submitting && !createMarkdownEditorOpen}
@@ -2798,14 +2857,15 @@ function TasksScreenInner({
                 message: upcomingMsg ?? `Added · ${created.title}`,
               });
             }}
+            onCollapseToQuickAdd={handleCollapseCreateToQuickAdd}
+            onRegisterCloseMarkdownEditor={(fn) => {
+              createCloseMarkdownRef.current = fn;
+            }}
             onMarkdownEditorOpenChange={setCreateMarkdownEditorOpen}
             onNotice={(message, isError) =>
               setBanner({ kind: 'notice', message, isError })
             }
-            onClose={() => {
-              setCreateMarkdownEditorOpen(false);
-              setCreateSheetState(null);
-            }}
+            onClose={handleCloseCreateSheetExplicit}
           />
         ) : createSheetState ? (
           <TasksQuickAddSheet
@@ -2900,6 +2960,30 @@ export function TasksScreen(props: TasksScreenProps = {}) {
     <QueryClientProvider client={fallbackQueryClient}>
       <TasksScreenInner {...props} />
     </QueryClientProvider>
+  );
+}
+
+function isCreateTaskDraftDirty(
+  draft: TasksQuickAddExpandDraft,
+  initialStageId: string | undefined,
+  defaultStageId: string | undefined,
+): boolean {
+  const baselineStageId = initialStageId ?? defaultStageId;
+  return Boolean(
+    draft.rawInput.trim() ||
+      draft.title.trim() ||
+      draft.description?.trim() ||
+      (draft.priority && draft.priority !== 'none') ||
+      draft.dueDate ||
+      draft.dueTime ||
+      draft.startDate ||
+      (draft.recurrence && draft.recurrence.frequency !== 'none') ||
+      (draft.reminder && draft.reminder.kind !== 'none') ||
+      draft.tags.length > 0 ||
+      draft.resolvedLinks.length > 0 ||
+      (draft.waitingOn && draft.waitingOn.length > 0) ||
+      draft.follow ||
+      (draft.stageId && baselineStageId && draft.stageId !== baselineStageId),
   );
 }
 

@@ -8,7 +8,7 @@ import {
   Search,
   X,
 } from 'lucide-react-native';
-import React, { memo, useCallback, useEffect, useMemo, useState } from 'react';
+import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Pressable,
@@ -246,10 +246,12 @@ export const AddToTasksSheet = memo(function AddToTasksSheet({
   const [pickerError, setPickerError] = useState<string | null>(null);
   const [quickAddDirty, setQuickAddDirty] = useState(false);
   const [quickAddSubmitting, setQuickAddSubmitting] = useState(false);
+  const latestQuickAddDraftRef = useRef<TasksQuickAddExpandDraft | null>(null);
   const [localToast, setLocalToast] = useState<AddToTasksNotice | null>(null);
 
   const handleQuickAddDraftChange = useCallback(
-    (_draft: TasksQuickAddExpandDraft, dirty: boolean) => {
+    (draft: TasksQuickAddExpandDraft, dirty: boolean) => {
+      latestQuickAddDraftRef.current = draft;
       setQuickAddDirty((prev) => (prev === dirty ? prev : dirty));
     },
     [],
@@ -669,6 +671,15 @@ export const AddToTasksSheet = memo(function AddToTasksSheet({
         confirmDismiss={
           mode === 'quick_add' && quickAddDirty
             ? () => confirmDiscardChanges()
+            : undefined
+        }
+        onSwipeUp={
+          mode === 'quick_add' && onExpandToFullSheet
+            ? () => {
+                if (latestQuickAddDraftRef.current) {
+                  onExpandToFullSheet(latestQuickAddDraftRef.current);
+                }
+              }
             : undefined
         }
         swipeEnabled={!sheetBusy}

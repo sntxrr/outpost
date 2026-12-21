@@ -353,7 +353,7 @@ export const TasksQuickAddSheet = memo(function TasksQuickAddSheet({
 
   const seededRawInput = useMemo(() => {
     if (!draftSeed) return initialText;
-    return draftSeed.rawInput || buildQuickAddRawInputFromDraft(draftSeed);
+    return buildQuickAddRawInputFromDraft(draftSeed);
   }, [draftSeed, initialText]);
 
   const seededStageId = useMemo(() => {
@@ -375,6 +375,14 @@ export const TasksQuickAddSheet = memo(function TasksQuickAddSheet({
   const seededFollow = useMemo(
     () => (draftSeed ? (draftSeed.follow ?? null) : (initialFollow ?? null)),
     [draftSeed, initialFollow],
+  );
+
+  const seededLinks = useMemo(
+    () =>
+      draftSeed && draftSeed.resolvedLinks.length > 0
+        ? dedupeTaskLinks([...initialLinks, ...draftSeed.resolvedLinks])
+        : initialLinks,
+    [draftSeed, initialLinks],
   );
 
   const [inputText, setInputText] = useState(seededRawInput);
@@ -413,7 +421,10 @@ export const TasksQuickAddSheet = memo(function TasksQuickAddSheet({
     onSubmittingChange?.(submitting);
   }, [onSubmittingChange, submitting]);
 
-  const waitingOnList = initialWaitingOn ?? EMPTY_WAITING_ON;
+  const waitingOnList =
+    draftSeed?.waitingOn && draftSeed.waitingOn.length > 0
+      ? draftSeed.waitingOn
+      : (initialWaitingOn ?? EMPTY_WAITING_ON);
 
   const allKnownContacts = useMemo<readonly QuickAddContactCandidate[]>(() => {
     if (pickedContacts.length === 0) {
@@ -645,7 +656,7 @@ export const TasksQuickAddSheet = memo(function TasksQuickAddSheet({
         : {}),
       contacts: parsed.contacts,
       links: parsed.links,
-      resolvedLinks: collectResolvedLinksFromChips(parsed.chips, initialLinks),
+      resolvedLinks: collectResolvedLinksFromChips(parsed.chips, seededLinks),
       waitingOn: sanitizeWaitingOnForApi(waitingOnList),
       follow: effectiveFollow ?? undefined,
       chips: parsed.chips,
@@ -659,9 +670,9 @@ export const TasksQuickAddSheet = memo(function TasksQuickAddSheet({
     extraDraftFields?.recurrence,
     extraDraftFields?.reminder,
     extraDraftFields?.startDate,
-    initialLinks,
     inputText,
     parsed,
+    seededLinks,
     selectedStageId,
     waitingOnList,
   ]);
@@ -673,6 +684,9 @@ export const TasksQuickAddSheet = memo(function TasksQuickAddSheet({
       extraDraftFields?.recurrence ||
       extraDraftFields?.reminder,
   );
+  const hasSeededOnlyLinks =
+    Boolean(draftSeed?.resolvedLinks.length) &&
+    seededLinks.length > initialLinks.length;
   const isDirty =
     inputText !== initialText ||
     selectedStageId !== defaultStageId ||
@@ -680,19 +694,23 @@ export const TasksQuickAddSheet = memo(function TasksQuickAddSheet({
     (prefilledDue?.dueTime ?? undefined) !== initialDueTime ||
     (activeFollow?.show_days_before ?? null) !== (initialFollow?.show_days_before ?? null) ||
     Boolean(activeFollow) !== Boolean(initialFollow) ||
+    hasSeededOnlyLinks ||
     hasExtraDraftFields;
 
-  const lastReportedDraftKeyRef = useRef<string | null>(null);
+  const lastReportedRef = useRef<{
+    readonly draft: TasksQuickAddExpandDraft;
+    readonly isDirty: boolean;
+  } | null>(null);
   useEffect(() => {
     if (!visible || !onDraftChange) {
-      lastReportedDraftKeyRef.current = null;
+      lastReportedRef.current = null;
       return;
     }
-    const key = JSON.stringify({ draft: currentDraft, isDirty });
-    if (lastReportedDraftKeyRef.current === key) {
+    const prev = lastReportedRef.current;
+    if (prev && isSameQuickAddDraftReport(prev.draft, prev.isDirty, currentDraft, isDirty)) {
       return;
     }
-    lastReportedDraftKeyRef.current = key;
+    lastReportedRef.current = { draft: currentDraft, isDirty };
     onDraftChange(currentDraft, isDirty);
   }, [currentDraft, isDirty, onDraftChange, visible]);
 
@@ -792,7 +810,7 @@ export const TasksQuickAddSheet = memo(function TasksQuickAddSheet({
         .map((t) => normalizeTag(t))
         .filter((t): t is string => Boolean(t));
 
-      const resolvedLinks = collectResolvedLinksFromChips(finalParsed.chips, initialLinks);
+      const resolvedLinks = collectResolvedLinksFromChips(finalParsed.chips, seededLinks);
       const submitDueDate = finalParsed.dueDate ?? prefilledDue?.dueDate;
       const submitDueTime = finalParsed.dueDate ? finalParsed.dueTime : prefilledDue?.dueTime;
       const submitFollow = finalParsed.dueDate ? undefined : (activeFollow ?? undefined);
@@ -839,7 +857,6 @@ export const TasksQuickAddSheet = memo(function TasksQuickAddSheet({
     extraDraftFields?.recurrence,
     extraDraftFields?.reminder,
     extraDraftFields?.startDate,
-    initialLinks,
     inputText,
     isOffline,
     isTokenOnly,
@@ -850,6 +867,7 @@ export const TasksQuickAddSheet = memo(function TasksQuickAddSheet({
     prefilledDue,
     queryClient,
     queueEngine,
+    seededLinks,
     selectedStageId,
     stagingStore,
     submitting,
@@ -1447,6 +1465,51 @@ export const TasksQuickAddSheet = memo(function TasksQuickAddSheet({
     </SwipeDismissSheet>
   );
 });
+
+function sameStringArray(a: readonly string[], b: readonly string[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+function sameResolvedLinks(
+  a: readonly TaskLinkInputPayload[],
+  b: readonly TaskLinkInputPayload[],
+): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i]?.kind !== b[i]?.kind || a[i]?.target_id !== b[i]?.target_id) return false;
+  }
+  return true;
+}
+
+function isSameQuickAddDraftReport(
+  a: TasksQuickAddExpandDraft,
+  aDirty: boolean,
+  b: TasksQuickAddExpandDraft,
+  bDirty: boolean,
+): boolean {
+  return (
+    aDirty === bDirty &&
+    a.rawInput === b.rawInput &&
+    a.title === b.title &&
+    a.description === b.description &&
+    a.stageId === b.stageId &&
+    a.priority === b.priority &&
+    a.dueDate === b.dueDate &&
+    a.dueTime === b.dueTime &&
+    a.startDate === b.startDate &&
+    a.recurrence === b.recurrence &&
+    a.reminder === b.reminder &&
+    a.follow?.kind === b.follow?.kind &&
+    a.follow?.show_days_before === b.follow?.show_days_before &&
+    sameStringArray(a.tags, b.tags) &&
+    sameResolvedLinks(a.resolvedLinks, b.resolvedLinks) &&
+    (a.waitingOn?.length ?? 0) === (b.waitingOn?.length ?? 0)
+  );
+}
 
 const EMPTY_CONTACTS: readonly QuickAddContactCandidate[] = [];
 const EMPTY_TASKS: readonly TaskResource[] = [];

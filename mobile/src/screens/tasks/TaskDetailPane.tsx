@@ -36,10 +36,7 @@ import {
   View,
 } from 'react-native';
 import { Gesture, GestureDetector } from 'react-native-gesture-handler';
-import {
-  KeyboardAwareScrollView,
-  KeyboardProvider,
-} from 'react-native-keyboard-controller';
+import { KeyboardAwareScrollView } from 'react-native-keyboard-controller';
 import Animated, {
   useAnimatedStyle,
   useSharedValue,
@@ -93,6 +90,8 @@ import {
   TagPicker,
   TagPillList,
   normalizeTagList,
+  tagsQueryKeys,
+  type SharedTag,
 } from '@/tags';
 import {
   chromeMetrics as designChromeMetrics,
@@ -547,6 +546,10 @@ export interface TaskDetailPaneProps {
   readonly onNotice?: (message: string, isError?: boolean) => void;
   /** Called whenever the in-tree Markdown description editor opens or closes. */
   readonly onMarkdownEditorOpenChange?: (open: boolean) => void;
+  /** Registers an async handler to flush, save, and close an open in-tree Markdown editor. */
+  readonly onRegisterCloseMarkdownEditor?: (fn: (() => Promise<void>) | null) => void;
+  /** Called when tapping the top-left Back arrow in a deferred multi-detent create draft to collapse back to Quick Add. */
+  readonly onCollapseToQuickAdd?: () => void;
   /** Called whenever uncommitted local edits (e.g. unsaved subtask text) change dirty state. */
   readonly onDirtyChange?: (dirty: boolean) => void;
   readonly testID?: string;
@@ -749,6 +752,8 @@ export function TaskDetailPane({
   onTaskDeleted,
   onNotice,
   onMarkdownEditorOpenChange,
+  onRegisterCloseMarkdownEditor,
+  onCollapseToQuickAdd,
   onDirtyChange,
   testID = 'task-detail-pane',
 }: TaskDetailPaneProps) {
@@ -1454,7 +1459,11 @@ export function TaskDetailPane({
             return {
               ...nextDraft,
               rawInput:
-                patch.title !== undefined ? buildQuickAddRawInputFromDraft(nextDraft) : prev.rawInput,
+                patch.title !== undefined ||
+                patch.due_date !== undefined ||
+                patch.due_time !== undefined
+                  ? buildQuickAddRawInputFromDraft(nextDraft)
+                  : prev.rawInput,
             };
           });
         }
@@ -1675,7 +1684,7 @@ export function TaskDetailPane({
           recordPendingDraftEdit((d) => {
             d.title = next.trim();
           });
-        } else {
+        } else if (deferDraftCreate) {
           updateDraftState((prev) => {
             const nextDraft: TasksQuickAddExpandDraft = {
               ...prev,
@@ -1702,7 +1711,7 @@ export function TaskDetailPane({
         (titleTimerRef.current as { unref?: () => void }).unref?.();
       }
     },
-    [activeTask, flushTitleSave, recordPendingDraftEdit, updateDraftState],
+    [activeTask, deferDraftCreate, flushTitleSave, recordPendingDraftEdit, updateDraftState],
   );
 
   const saveDescription = useCallback(
@@ -2819,12 +2828,20 @@ export function TaskDetailPane({
 
   const handleCloseSheet = useCallback(() => {
     void flushTitleSave();
-    if (embeddedInSheet && swipeSheet) {
+    if (embeddedInSheet && swipeSheet && !(isDraftMode && deferDraftCreate)) {
       swipeSheet.dismiss();
       return;
     }
     onClose?.();
-  }, [embeddedInSheet, flushTitleSave, onClose, swipeSheet]);
+  }, [deferDraftCreate, embeddedInSheet, flushTitleSave, isDraftMode, onClose, swipeSheet]);
+
+  const handleBackButtonPress = useCallback(() => {
+    if (isDraftMode && deferDraftCreate && onCollapseToQuickAdd) {
+      onCollapseToQuickAdd();
+      return;
+    }
+    handleCloseSheet();
+  }, [deferDraftCreate, handleCloseSheet, isDraftMode, onCollapseToQuickAdd]);
 
   const openMarkdownEditor = useCallback(() => {
     // Release native TextInput focus (e.g. title or subtask input) before focusing the
@@ -2859,6 +2876,23 @@ export function TaskDetailPane({
     },
     [saveDescription],
   );
+
+  const closeMarkdownEditorRef = useRef(closeMarkdownEditorAndSave);
+  useEffect(() => {
+    closeMarkdownEditorRef.current = closeMarkdownEditorAndSave;
+  }, [closeMarkdownEditorAndSave]);
+
+  useEffect(() => {
+    if (!onRegisterCloseMarkdownEditor) {
+      return;
+    }
+    onRegisterCloseMarkdownEditor(async () => {
+      await closeMarkdownEditorRef.current();
+    });
+    return () => {
+      onRegisterCloseMarkdownEditor(null);
+    };
+  }, [onRegisterCloseMarkdownEditor]);
 
   useEffect(() => {
     onMarkdownEditorOpenChange?.(markdownEditorOpen);
@@ -2911,8 +2945,11 @@ export function TaskDetailPane({
   );
 
   // Purely local synchronous fallback suggestions (zero extra network queries) for
-  // offline `#tag` and cached `[[T-` autocomplete.
+  // offline `#tag` (including any already-cached Workspace tags) and cached `[[T-` autocomplete.
   const autocompleteSuggestions = useMemo<MarkdownAutocompleteSuggestions>(() => {
+    if (!markdownEditorOpen) {
+      return { tasks: [], tags: [] };
+    }
     const cachedLists = queryClient.getQueriesData<readonly TaskResource[]>({
       queryKey: TASKS_QUERY_KEYS.listRoot,
     });
@@ -2942,20 +2979,40 @@ export function TaskDetailPane({
       }
     }
 
+    const tagCounts = new Map<string, number>();
+    const cachedSharedTagQueries = queryClient.getQueriesData<readonly SharedTag[]>({
+      queryKey: tagsQueryKeys.all,
+    });
+    for (const [, sharedList] of cachedSharedTagQueries) {
+      if (!Array.isArray(sharedList)) continue;
+      for (const shared of sharedList) {
+        const normalized = normalizeTagList([shared.path])[0];
+        if (normalized) {
+          tagCounts.set(
+            normalized,
+            Math.max(tagCounts.get(normalized) ?? 0, shared.count ?? 1),
+          );
+        }
+      }
+    }
     const localTags = normalizeTagList([
       ...(activeTask?.tags ?? []),
       ...combinedTasks.flatMap((t) => t.tags ?? []),
     ]);
-    const tagSuggestions: TagSuggestion[] = localTags.map((path) => ({
-      path,
-      count: 1,
-    }));
+    for (const path of localTags) {
+      if (!tagCounts.has(path)) {
+        tagCounts.set(path, 1);
+      }
+    }
+    const tagSuggestions: TagSuggestion[] = Array.from(tagCounts.entries()).map(
+      ([path, count]) => ({ path, count }),
+    );
 
     return {
       tasks: taskCandidates.slice(0, 60),
       tags: tagSuggestions,
     };
-  }, [activeTask?.tags, knownTasks, queryClient]);
+  }, [activeTask?.tags, knownTasks, markdownEditorOpen, queryClient]);
 
   // Snooze presets
   const snoozePresets = useMemo(
@@ -3171,13 +3228,17 @@ export function TaskDetailPane({
           ]}
         >
           <View style={styles.topBarLeft}>
-            {presentation === 'sheet' && onClose ? (
+            {presentation === 'sheet' && (onClose || onCollapseToQuickAdd) ? (
               <Pressable
                 testID="task-detail-back-button"
-                onPress={handleCloseSheet}
+                onPress={handleBackButtonPress}
                 hitSlop={10}
                 accessibilityRole="button"
-                accessibilityLabel="Close task"
+                accessibilityLabel={
+                  isDraftMode && deferDraftCreate && onCollapseToQuickAdd
+                    ? 'Back to quick add'
+                    : 'Close task'
+                }
                 style={styles.iconBtn}
               >
                 <ArrowLeft size={19} color={colors.textPrimary} strokeWidth={2} />
@@ -4478,15 +4539,13 @@ export function TaskDetailPane({
               );
               if (embeddedInModalSheet) {
                 return (
-                  <KeyboardProvider>
-                    <BottomChromeInsetProvider
-                      height={0}
-                      consumesBottomSafeArea={false}
-                      isOverlayLayer
-                    >
-                      {editorSheetNode}
-                    </BottomChromeInsetProvider>
-                  </KeyboardProvider>
+                  <BottomChromeInsetProvider
+                    height={0}
+                    consumesBottomSafeArea={false}
+                    isOverlayLayer
+                  >
+                    {editorSheetNode}
+                  </BottomChromeInsetProvider>
                 );
               }
               return editorSheetNode;
