@@ -2,6 +2,7 @@ package drive_test
 
 import (
 	"cmp"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -272,9 +273,16 @@ func TestNotesRecentViewValidationAndCursorScope(t *testing.T) {
 		apiclient.AssertStatus(t, resp, raw, http.StatusUnprocessableEntity, "invalid_note_view")
 	}
 
-	// Unknown view value is rejected by OpenAPI enum validation.
+	// Unknown view value is rejected by OpenAPI enum validation, and internal Go
+	// callers receive distinct sentinel errors for unknown views vs. invalid filters.
 	resp, raw := apiclient.DoJSON(t, f.TI, http.MethodGet, notesBasePath+"?view=bogus", nil, f.AliceCookie, nil)
 	apiclient.AssertStatus(t, resp, raw, http.StatusUnprocessableEntity, "")
+	if _, err := f.TI.Instance.Drive().ListNotes(t.Context(), f.Alice.WorkspaceID, drive.NoteListOptions{View: "bogus"}); !errors.Is(err, drive.ErrUnknownNoteView) {
+		t.Fatalf("ListNotes(View=bogus) err = %v, want ErrUnknownNoteView", err)
+	}
+	if _, err := f.TI.Instance.Drive().ListNotes(t.Context(), f.Alice.WorkspaceID, drive.NoteListOptions{View: "recent", Pinned: true}); !errors.Is(err, drive.ErrInvalidNoteView) {
+		t.Fatalf("ListNotes(View=recent, Pinned=true) err = %v, want ErrInvalidNoteView", err)
+	}
 
 	// Cursor from view=recent cannot be reused on default/all view and vice versa.
 	resp, raw = apiclient.DoJSON(t, f.TI, http.MethodGet, notesBasePath+"?view=recent&limit=1", nil, f.AliceCookie, nil)

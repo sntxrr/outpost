@@ -461,6 +461,10 @@ func mapNoteError(ctx context.Context, deps Dependencies, err error) error {
 		p := NewProblem(http.StatusConflict, "wikilink_unavailable", "This link already resolves, is ambiguous, or cannot create a Note at its destination.")
 		p.RequestID = logging.RequestIDFromContext(ctx)
 		return p
+	case errors.Is(err, drive.ErrUnknownNoteView):
+		p := NewProblem(http.StatusUnprocessableEntity, "invalid_note_view", "Choose a valid note view (all or recent).")
+		p.RequestID = logging.RequestIDFromContext(ctx)
+		return p
 	case errors.Is(err, drive.ErrInvalidNoteView):
 		p := NewProblem(http.StatusUnprocessableEntity, "invalid_note_view", "Recent view cannot be combined with folder, pinned, tag, or non-modified sort filters.")
 		p.RequestID = logging.RequestIDFromContext(ctx)

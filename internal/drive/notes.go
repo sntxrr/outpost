@@ -37,7 +37,8 @@ var (
 	ErrNotMarkdown     = errors.New("drive: item is not a Markdown file")
 	ErrInvalidUTF8     = errors.New("drive: Markdown file is not valid UTF-8")
 	ErrNoNoteFolder    = errors.New("drive: no registered Note Folder")
-	ErrInvalidNoteView = errors.New("drive: invalid note listing view")
+	ErrUnknownNoteView = errors.New("drive: unknown note listing view")
+	ErrInvalidNoteView = errors.New("drive: recent view cannot be combined with folder, pinned, tag, or non-modified sort filters")
 )
 
 type NoteFolder struct {
@@ -247,7 +248,7 @@ func (s *Service) ListNotes(ctx context.Context, workspaceID string, opts NoteLi
 		return NoteList{}, err
 	}
 	if opts.View != "" && opts.View != "all" && opts.View != "recent" {
-		return NoteList{}, ErrInvalidNoteView
+		return NoteList{}, ErrUnknownNoteView
 	}
 	recentView := opts.View == "recent"
 	if recentView {
