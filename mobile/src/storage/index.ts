@@ -34,6 +34,12 @@ export {
   type OfflineNotesUsage,
 } from './notes-offline-hydrator';
 export {
+  OFFLINE_NOTE_PREVIEW_CHARS,
+  listOfflineNoteSummaries,
+  setOfflineNotePinned,
+  type NoteOfflineSummary,
+} from './notes-offline-list';
+export {
   CACHE_SCHEMA_VERSION,
   openCacheDatabase,
   type CacheStore,

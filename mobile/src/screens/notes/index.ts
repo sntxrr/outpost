@@ -15,10 +15,20 @@ export {
   type FormattingBarProps,
   type FormattingControlDefinition,
 } from './FormattingBar';
-export { NoteEditorPane, type NoteEditorPaneProps } from './NoteEditorPane';
 export {
-  ALL_FOLDERS_ID,
-  NotesListPane,
-  type NotesListPaneProps,
-} from './NotesListPane';
-export { NotesScreen } from './NotesScreen';
+  NoteEditorPane,
+  type NoteEditorPaneNote,
+  type NoteEditorPaneProps,
+} from './NoteEditorPane';
+export {
+  DefaultNotesDetailPane,
+  type NotesDetailSlotProps,
+  type NotesDetailTarget,
+} from './NoteDetailSeam';
+export { NotesBulkBar, type NotesBulkBarProps } from './NotesBulkBar';
+export { NotesDrawerContent, type NotesDrawerContentProps } from './NotesDrawerContent';
+export { NotesListPane, type NotesListPaneProps } from './NotesListPane';
+export { NotesScreen, type NotesScreenProps } from './NotesScreen';
+export { NotesTrashView, type NotesTrashViewProps } from './NotesTrashView';
+export * from './notes-mutations';
+export * from './notes-queries';
