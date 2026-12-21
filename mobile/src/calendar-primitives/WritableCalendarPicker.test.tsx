@@ -6,7 +6,10 @@ import { SafeAreaProvider } from 'react-native-safe-area-context';
 import { ThemeProvider } from '../theme';
 import { createMemoryInviteCalendarStore } from './calendars';
 import type { CalendarResource } from './types';
-import { WritableCalendarPicker } from './WritableCalendarPicker';
+import {
+  WritableCalendarPicker,
+  WritableCalendarPickerSheet,
+} from './WritableCalendarPicker';
 
 const INITIAL_METRICS = {
   frame: { x: 0, y: 0, width: 390, height: 844 },
@@ -173,5 +176,120 @@ describe('calendar-primitives/WritableCalendarPicker', () => {
     await waitFor(() => {
       expect(screen.getByTestId('writable-calendar-picker-trigger')).toHaveTextContent('Recovered');
     });
+  });
+
+  it('supports scope="all" for Calendar Quick Create with both local and synced writable calendars, Synced badge, and no invite persistence by default', async () => {
+    const calendars: CalendarResource[] = [
+      makeCalendar({ id: 'cal_synced', name: 'Google Work', color: '#ef4444', sync_connection_id: 'scn_google', order: 0 }),
+      makeCalendar({ id: 'cal_ro', name: 'US Holidays', color: '#a855f7', read_only: true, order: 1 }),
+      makeCalendar({ id: 'cal_local', name: 'Personal', color: '#3b82f6', order: 2 }),
+    ];
+    const patchMock = jest.fn();
+    const apiClient = { PATCH: patchMock } as unknown as OutpostApiClient;
+    const onChange = jest.fn();
+
+    await renderWithProviders(
+      <WritableCalendarPicker
+        scope="all"
+        apiClient={apiClient}
+        calendars={calendars}
+        value="cal_local"
+        onChange={onChange}
+        testID="quick-create-calendar"
+      />,
+    );
+
+    const trigger = screen.getByTestId('quick-create-calendar-trigger');
+    expect(trigger).toHaveTextContent('Personal');
+
+    await fireEvent.press(trigger);
+    expect(screen.getByTestId('quick-create-calendar-modal-grab-handle')).toBeTruthy();
+
+    // Synced writable calendar is included with a Synced badge; read-only is excluded.
+    const syncedOption = screen.getByTestId('quick-create-calendar-option-cal_synced');
+    expect(syncedOption).toHaveTextContent(/Google Work/);
+    expect(syncedOption).toHaveTextContent(/Synced/);
+    expect(screen.getByTestId('quick-create-calendar-option-cal_local')).toBeTruthy();
+    expect(screen.queryByTestId('quick-create-calendar-option-cal_ro')).toBeNull();
+
+    await fireEvent.press(syncedOption);
+    expect(onChange).toHaveBeenCalledWith(
+      'cal_synced',
+      expect.objectContaining({ id: 'cal_synced', name: 'Google Work' }),
+    );
+    expect(patchMock).not.toHaveBeenCalled();
+  });
+
+  it('supports automaticOption and standalone WritableCalendarPickerSheet for Settings default calendar reuse', async () => {
+    const calendars: CalendarResource[] = [
+      makeCalendar({ id: 'cal_personal', name: 'Personal', color: '#3b82f6', order: 0 }),
+      makeCalendar({ id: 'cal_synced', name: 'iCloud', color: '#10b981', sync_connection_id: 'scn_icloud', order: 1 }),
+      makeCalendar({ id: 'cal_ro', name: 'Birthdays', read_only: true, order: 2 }),
+    ];
+    const onChange = jest.fn();
+    const onSelectAutomatic = jest.fn();
+
+    const view = await renderWithProviders(
+      <WritableCalendarPicker
+        scope="all"
+        calendars={calendars}
+        value=""
+        automaticOption={{
+          label: 'Automatic',
+          description: 'Uses Personal (first visible writable calendar)',
+        }}
+        onChange={onChange}
+        onSelectAutomatic={onSelectAutomatic}
+        sheetTitle="Choose default calendar"
+        testID="settings-default-cal"
+      />,
+    );
+
+    // Automatic mode never auto-overrides an empty value with a concrete calendar.
+    expect(onChange).not.toHaveBeenCalled();
+    expect(screen.getByTestId('settings-default-cal-trigger')).toHaveTextContent('Automatic');
+
+    await fireEvent.press(screen.getByTestId('settings-default-cal-trigger'));
+    expect(screen.getByText('Choose default calendar')).toBeTruthy();
+    expect(screen.getByTestId('settings-default-cal-option-automatic')).toHaveTextContent(
+      /Uses Personal/,
+    );
+
+    await fireEvent.press(screen.getByTestId('settings-default-cal-option-cal_synced'));
+    expect(onChange).toHaveBeenCalledWith(
+      'cal_synced',
+      expect.objectContaining({ id: 'cal_synced' }),
+    );
+
+    await fireEvent.press(screen.getByTestId('settings-default-cal-trigger'));
+    await fireEvent.press(screen.getByTestId('settings-default-cal-option-automatic'));
+    expect(onSelectAutomatic).toHaveBeenCalledTimes(1);
+
+    await view.unmount();
+
+    // Standalone sheet works directly for custom triggers (e.g. Settings SurfaceRow).
+    const onDismiss = jest.fn();
+    const onSheetSelect = jest.fn();
+    const onSheetAuto = jest.fn();
+    await renderWithProviders(
+      <WritableCalendarPickerSheet
+        visible
+        scope="all"
+        calendars={calendars}
+        selectedId="cal_personal"
+        title="Choose default calendar"
+        automaticOption={{ label: 'Automatic' }}
+        onSelect={onSheetSelect}
+        onSelectAutomatic={onSheetAuto}
+        onDismiss={onDismiss}
+        testID="standalone-cal-sheet"
+      />,
+    );
+
+    expect(screen.getByTestId('standalone-cal-sheet-modal-grab-handle')).toBeTruthy();
+    expect(screen.queryByTestId('standalone-cal-sheet-option-cal_ro')).toBeNull();
+    await fireEvent.press(screen.getByTestId('standalone-cal-sheet-option-automatic'));
+    expect(onSheetAuto).toHaveBeenCalledTimes(1);
+    expect(onDismiss).toHaveBeenCalledTimes(1);
   });
 });

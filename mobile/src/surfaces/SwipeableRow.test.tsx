@@ -7,7 +7,7 @@ import * as Reanimated from 'react-native-reanimated';
 
 import { ThemeProvider } from '@/theme';
 
-import { SwipeableRow, type SwipeableRowAction } from './SwipeableRow';
+import { SwipeableRow, type SwipeableRowAction, type SwipeableRowHandle } from './SwipeableRow';
 import {
   SWIPE_ACTIVE_OFFSET_X,
   SWIPE_DEFAULT_ACTION_WIDTH,
@@ -348,7 +348,7 @@ describe('swipeable-row-math (pure UI-thread swipe physics & guards)', () => {
     expect(disabledRelease.targetOffset).toBe(-204);
   });
 
-  it('excludes the ~20pt outer-left bezel natively and configures direction-aware pan activation and bouncy spring', () => {
+  it('excludes the ~20pt outer-left bezel natively and configures direction-aware pan activation and critically damped spring', () => {
     expect(SWIPE_LEFT_BEZEL_EXCLUSION).toBe(20);
     expect(isTouchInLeftBezel(0)).toBe(true);
     expect(isTouchInLeftBezel(12)).toBe(true);
@@ -371,8 +371,8 @@ describe('swipeable-row-math (pure UI-thread swipe physics & guards)', () => {
       SWIPE_ACTIVE_OFFSET_X,
     ]);
 
-    // Underdamped bouncy spring config (overshootClamping must be false)
-    expect(SWIPE_SPRING_CONFIG.overshootClamping).toBe(false);
+    // Critically damped Fluid Interfaces spring config (overshootClamping: true)
+    expect(SWIPE_SPRING_CONFIG.overshootClamping).toBe(true);
     expect(SWIPE_SPRING_CONFIG.damping).toBeGreaterThan(0);
     expect(SWIPE_SPRING_CONFIG.stiffness).toBeGreaterThan(0);
   });
@@ -481,7 +481,7 @@ describe('SwipeableRow (UI-thread Reanimated + Gesture.Pan primitive)', () => {
       nativeEvent: { layout: { width: 390, height: 72 } },
     });
 
-    // 1. Halfway swipe open (-140pt) -> snaps open to -204pt using bouncy spring + release velocity
+    // 1. Halfway swipe open (-140pt) -> snaps open to -204pt using critically damped spring + release velocity
     await simulatePan('swipe-pan-2', {
       updates: [{ translationX: -140, velocityX: -320 }],
       end: { translationX: -140, velocityX: -320 },
@@ -495,7 +495,7 @@ describe('SwipeableRow (UI-thread Reanimated + Gesture.Pan primitive)', () => {
     expect(withSpringMock).toHaveBeenCalledWith(
       -204,
       expect.objectContaining({
-        overshootClamping: false,
+        overshootClamping: true,
         velocity: -320,
       }),
       expect.any(Function),
@@ -513,7 +513,7 @@ describe('SwipeableRow (UI-thread Reanimated + Gesture.Pan primitive)', () => {
     expect(withSpringMock).toHaveBeenCalledWith(
       0,
       expect.objectContaining({
-        overshootClamping: false,
+        overshootClamping: true,
         velocity: 180,
       }),
       expect.any(Function),
@@ -654,7 +654,7 @@ describe('SwipeableRow (UI-thread Reanimated + Gesture.Pan primitive)', () => {
     expect(screen.queryByTestId('commit-delete')).toBeNull();
     expect(withSpringMock).toHaveBeenCalledWith(
       0,
-      expect.objectContaining({ overshootClamping: false }),
+      expect.objectContaining({ overshootClamping: true }),
       expect.any(Function),
     );
     await closedView.unmount();
@@ -688,7 +688,7 @@ describe('SwipeableRow (UI-thread Reanimated + Gesture.Pan primitive)', () => {
     expect(screen.queryByTestId('commit-delete')).toBeNull();
     expect(withSpringMock).toHaveBeenCalledWith(
       -204,
-      expect.objectContaining({ overshootClamping: false }),
+      expect.objectContaining({ overshootClamping: true }),
       expect.any(Function),
     );
     await openView.unmount();
@@ -945,5 +945,666 @@ describe('SwipeableRow (UI-thread Reanimated + Gesture.Pan primitive)', () => {
     expect(lifted.borderRadius).toBe(10);
 
     await view.unmount();
+  });
+
+  describe('removing vs in-place action lifecycle (Fluid Interfaces)', () => {
+    interface HeldSpring {
+      readonly toValue: number;
+      readonly config: Record<string, unknown> | undefined;
+      readonly finish: (finished: boolean) => void;
+    }
+
+    function interceptSprings() {
+      const mocked = Reanimated as unknown as {
+        readonly withSpring: jest.Mock;
+        readonly cancelAnimation: jest.Mock;
+      };
+      const original = mocked.withSpring.getMockImplementation();
+      const held: HeldSpring[] = [];
+      mocked.withSpring.mockImplementation(
+        (
+          toValue: number,
+          config?: Record<string, unknown>,
+          callback?: (finished?: boolean, current?: number) => void,
+        ) => {
+          held.push({
+            toValue,
+            config,
+            finish: (finished: boolean) => callback?.(finished, toValue),
+          });
+          return toValue;
+        },
+      );
+      return {
+        held,
+        cancelAnimation: mocked.cancelAnimation,
+        restore: () => mocked.withSpring.mockImplementation(original),
+      };
+    }
+
+    it('animates removing full-swipe off-screen with release velocity and collapses height to 0 BEFORE invoking onPress, preventing double-triggers', async () => {
+      const onDelete = jest.fn();
+      const interceptor = interceptSprings();
+      try {
+        const view = await render(
+          <ThemeProvider initialPaletteId="graphite" initialMode="light">
+            <SwipeableRow
+              testID="removing-row"
+              panTestID="removing-pan"
+              leftActions={[
+                {
+                  key: 'delete',
+                  label: 'Delete',
+                  tone: 'danger',
+                  kind: 'removing',
+                  icon: () => <Text>DelIcon</Text>,
+                  testID: 'removing-delete',
+                  commitTestID: 'removing-commit-delete',
+                  onPress: onDelete,
+                },
+              ]}
+            >
+              <Text>Removable Email</Text>
+            </SwipeableRow>
+          </ThemeProvider>,
+        );
+
+        await fireEvent(screen.getByTestId('removing-row'), 'layout', {
+          nativeEvent: { layout: { width: 390, height: 72 } },
+        });
+
+        // Full swipe past threshold with release velocity -780 pt/s
+        await simulatePan('removing-pan', {
+          beginX: 340,
+          updates: [{ translationX: -270, velocityX: -780 }],
+          end: { translationX: -270, velocityX: -780 },
+        });
+
+        // Phase 1: off-screen exit spring carrying release velocity; onPress NOT called yet
+        expect(onDelete).not.toHaveBeenCalled();
+        expect(interceptor.held).toHaveLength(1);
+        expect(interceptor.held[0]?.toValue).toBeLessThan(-390);
+        expect(interceptor.held[0]?.config).toEqual(
+          expect.objectContaining({
+            velocity: -780,
+            overshootClamping: true,
+            reduceMotion: Reanimated.ReduceMotion.System,
+          }),
+        );
+
+        // Attempting a second swipe while removing is in flight is ignored
+        await simulatePan('removing-pan', {
+          beginX: 340,
+          updates: [{ translationX: -270, velocityX: -600 }],
+          end: { translationX: -270, velocityX: -600 },
+        });
+        expect(interceptor.held).toHaveLength(1);
+        expect(onDelete).not.toHaveBeenCalled();
+
+        // Finish Phase 1 -> starts Phase 2 height collapse to 0; onPress STILL not called
+        await act(async () => {
+          interceptor.held[0]?.finish(true);
+        });
+        expect(onDelete).not.toHaveBeenCalled();
+        expect(interceptor.held).toHaveLength(2);
+        expect(interceptor.held[1]?.toValue).toBe(0);
+        expect(interceptor.held[1]?.config).toEqual(
+          expect.objectContaining({
+            overshootClamping: true,
+            reduceMotion: Reanimated.ReduceMotion.System,
+          }),
+        );
+
+        // Finish Phase 2 -> invokes removal callback ONCE and row stays collapsed at height 0
+        await act(async () => {
+          interceptor.held[1]?.finish(true);
+        });
+        expect(onDelete).toHaveBeenCalledTimes(1);
+
+        const collapsedStyle = StyleSheet.flatten(screen.getByTestId('removing-row').props.style);
+        expect(collapsedStyle.height).toBe(0);
+
+        // Extra stale callback or second gesture never double-triggers onPress
+        await act(async () => {
+          interceptor.held[1]?.finish(true);
+        });
+        await simulatePan('removing-pan', {
+          beginX: 340,
+          updates: [{ translationX: -270, velocityX: -600 }],
+          end: { translationX: -270, velocityX: -600 },
+        });
+        expect(onDelete).toHaveBeenCalledTimes(1);
+
+        await view.unmount();
+      } finally {
+        interceptor.restore();
+      }
+    });
+
+    it('animates removing tray-button tap off-screen and collapses even when controlled openSide resets to null', async () => {
+      const onDelete = jest.fn();
+      const interceptor = interceptSprings();
+      try {
+        function ControlledRow() {
+          const [openSide, setOpenSide] = React.useState<'left' | 'right' | null>('left');
+          return (
+            <ThemeProvider initialPaletteId="graphite" initialMode="light">
+              <SwipeableRow
+                testID="tray-removing-row"
+                panTestID="tray-removing-pan"
+                openSide={openSide}
+                onOpenSideChange={setOpenSide}
+                leftActions={[
+                  {
+                    key: 'delete',
+                    label: 'Delete',
+                    tone: 'danger',
+                    kind: 'removing',
+                    icon: () => <Text>DelIcon</Text>,
+                    testID: 'tray-removing-delete',
+                    onPress: onDelete,
+                  },
+                ]}
+              >
+                <Text>Row with Open Tray</Text>
+              </SwipeableRow>
+            </ThemeProvider>
+          );
+        }
+
+        const view = await render(<ControlledRow />);
+        await fireEvent(screen.getByTestId('tray-removing-row'), 'layout', {
+          nativeEvent: { layout: { width: 390, height: 68 } },
+        });
+        interceptor.held.length = 0;
+
+        // Tapping the Delete button twice triggers only one off-screen exit + collapse
+        await fireEvent.press(screen.getByTestId('tray-removing-delete'));
+        expect(onDelete).not.toHaveBeenCalled();
+        expect(interceptor.held).toHaveLength(1);
+        expect(interceptor.held[0]?.toValue).toBeLessThan(-390);
+
+        // Complete exit -> collapse -> callback fires once
+        await act(async () => {
+          interceptor.held[0]?.finish(true);
+        });
+        expect(onDelete).not.toHaveBeenCalled();
+        expect(interceptor.held).toHaveLength(2);
+        expect(interceptor.held[1]?.toValue).toBe(0);
+
+        await act(async () => {
+          interceptor.held[1]?.finish(true);
+        });
+        expect(onDelete).toHaveBeenCalledTimes(1);
+
+        await view.unmount();
+      } finally {
+        interceptor.restore();
+      }
+    });
+
+    it('cancels animations and never invokes onPress if unmounted mid-collapse', async () => {
+      const onDelete = jest.fn();
+      const interceptor = interceptSprings();
+      try {
+        const view = await render(
+          <ThemeProvider initialPaletteId="graphite" initialMode="light">
+            <SwipeableRow
+              testID="unmount-row"
+              panTestID="unmount-pan"
+              leftActions={[
+                {
+                  key: 'archive',
+                  label: 'Archive',
+                  tone: 'accent',
+                  kind: 'removing',
+                  icon: () => <Text>Arch</Text>,
+                  onPress: onDelete,
+                },
+              ]}
+            >
+              <Text>Unmounting Row</Text>
+            </SwipeableRow>
+          </ThemeProvider>,
+        );
+        await fireEvent(screen.getByTestId('unmount-row'), 'layout', {
+          nativeEvent: { layout: { width: 390, height: 72 } },
+        });
+
+        await simulatePan('unmount-pan', {
+          beginX: 340,
+          updates: [{ translationX: -270, velocityX: -500 }],
+          end: { translationX: -270, velocityX: -500 },
+        });
+        await act(async () => {
+          interceptor.held[0]?.finish(true);
+        });
+        expect(interceptor.held).toHaveLength(2);
+
+        interceptor.cancelAnimation.mockClear();
+        await view.unmount();
+        expect(interceptor.cancelAnimation).toHaveBeenCalled();
+
+        // Late spring callback after unmount is a safe no-op
+        await act(async () => {
+          interceptor.held[1]?.finish(true);
+        });
+        expect(onDelete).not.toHaveBeenCalled();
+      } finally {
+        interceptor.restore();
+      }
+    });
+
+    it('restores the row cleanly without leaving it collapsed when removal is cancelled or animation is interrupted', async () => {
+      // 1. Async removal returns false (e.g. user cancelled confirmation) -> row restores and can be swiped again
+      const onDelete = jest.fn().mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+      const view = await render(
+        <ThemeProvider initialPaletteId="graphite" initialMode="light">
+          <SwipeableRow
+            testID="restore-row"
+            panTestID="restore-pan"
+            leftActions={[
+              {
+                key: 'delete',
+                label: 'Delete',
+                tone: 'danger',
+                kind: 'removing',
+                icon: () => <Text>Del</Text>,
+                onPress: onDelete,
+              },
+            ]}
+          >
+            <Text>Restorable Row</Text>
+          </SwipeableRow>
+        </ThemeProvider>,
+      );
+      await fireEvent(screen.getByTestId('restore-row'), 'layout', {
+        nativeEvent: { layout: { width: 390, height: 72 } },
+      });
+
+      await simulatePan('restore-pan', {
+        beginX: 340,
+        updates: [{ translationX: -270, velocityX: -500 }],
+        end: { translationX: -270, velocityX: -500 },
+      });
+      await act(async () => {
+        await Promise.resolve();
+      });
+
+      expect(onDelete).toHaveBeenCalledTimes(1);
+      // Height constraint released back to auto after restore
+      const restoredStyle = StyleSheet.flatten(screen.getByTestId('restore-row').props.style);
+      expect(restoredStyle.height).toBeUndefined();
+
+      // Row can be swiped and removed again after restoration
+      await simulatePan('restore-pan', {
+        beginX: 340,
+        updates: [{ translationX: -270, velocityX: -500 }],
+        end: { translationX: -270, velocityX: -500 },
+      });
+      expect(onDelete).toHaveBeenCalledTimes(2);
+      await view.unmount();
+
+      // 2. Interrupted off-screen exit (finished = false) never calls onPress and unlocks row
+      const onInterruptedDelete = jest.fn();
+      const interceptor = interceptSprings();
+      try {
+        const interruptedView = await render(
+          <ThemeProvider initialPaletteId="graphite" initialMode="light">
+            <SwipeableRow
+              testID="interrupted-row"
+              panTestID="interrupted-pan"
+              leftActions={[
+                {
+                  key: 'delete',
+                  label: 'Delete',
+                  tone: 'danger',
+                  kind: 'removing',
+                  icon: () => <Text>Del</Text>,
+                  onPress: onInterruptedDelete,
+                },
+              ]}
+            >
+              <Text>Interrupted Row</Text>
+            </SwipeableRow>
+          </ThemeProvider>,
+        );
+        await fireEvent(screen.getByTestId('interrupted-row'), 'layout', {
+          nativeEvent: { layout: { width: 390, height: 72 } },
+        });
+
+        await simulatePan('interrupted-pan', {
+          beginX: 340,
+          updates: [{ translationX: -270, velocityX: -500 }],
+          end: { translationX: -270, velocityX: -500 },
+        });
+        await act(async () => {
+          interceptor.held[0]?.finish(false);
+        });
+        expect(onInterruptedDelete).not.toHaveBeenCalled();
+
+        // Finish restore spring -> row is usable again
+        const restoreSpring = interceptor.held[interceptor.held.length - 1];
+        await act(async () => {
+          restoreSpring?.finish(true);
+        });
+        const styleAfterInterrupt = StyleSheet.flatten(
+          screen.getByTestId('interrupted-row').props.style,
+        );
+        expect(styleAfterInterrupt.height).toBeUndefined();
+
+        await interruptedView.unmount();
+      } finally {
+        interceptor.restore();
+      }
+    });
+
+    it('keeps in-place actions uncollapsed with threshold detent haptic and calm spring return, and honors reduceMotion', async () => {
+      const onPin = jest.fn();
+      const hapticSpy = jest.spyOn(Haptics, 'impactAsync').mockResolvedValue(undefined);
+      const withSpringMock = Reanimated.withSpring as unknown as jest.Mock;
+      withSpringMock.mockClear();
+
+      const view = await render(
+        <ThemeProvider initialPaletteId="graphite" initialMode="light">
+          <SwipeableRow
+            testID="inplace-row"
+            panTestID="inplace-pan"
+            reduceMotion
+            rightActions={[
+              {
+                key: 'pin',
+                label: 'Pin',
+                tone: 'accent',
+                kind: 'in-place',
+                icon: () => <Text>Pin</Text>,
+                onPress: onPin,
+              },
+            ]}
+          >
+            <Text>Pinnable Note</Text>
+          </SwipeableRow>
+        </ThemeProvider>,
+      );
+      await fireEvent(screen.getByTestId('inplace-row'), 'layout', {
+        nativeEvent: { layout: { width: 390, height: 64 } },
+      });
+
+      await simulatePan('inplace-pan', {
+        beginX: 40,
+        updates: [{ translationX: 260, velocityX: 300 }],
+        end: { translationX: 260, velocityX: 300 },
+      });
+
+      expect(onPin).toHaveBeenCalledTimes(1);
+      expect(hapticSpy).toHaveBeenCalledWith(Haptics.ImpactFeedbackStyle.Medium);
+      expect(hapticSpy).toHaveBeenCalledWith(Haptics.ImpactFeedbackStyle.Light);
+      expect(StyleSheet.flatten(screen.getByTestId('inplace-row').props.style).height).toBeUndefined();
+      expect(withSpringMock).toHaveBeenCalledWith(
+        0,
+        expect.objectContaining({
+          overshootClamping: true,
+          reduceMotion: Reanimated.ReduceMotion.Always,
+        }),
+        expect.any(Function),
+      );
+
+      hapticSpy.mockRestore();
+      await view.unmount();
+    });
+
+    it('animates right-side removing actions (Complete-and-remove) off-screen to the right and invokes onPress even without prior height measurement', async () => {
+      const onComplete = jest.fn();
+      const interceptor = interceptSprings();
+      try {
+        const view = await render(
+          <ThemeProvider initialPaletteId="graphite" initialMode="light">
+            <SwipeableRow
+              testID="right-removing-row"
+              panTestID="right-removing-pan"
+              rightActions={[
+                {
+                  key: 'complete',
+                  label: 'Complete',
+                  tone: 'accent',
+                  kind: 'removing',
+                  icon: () => <Text>Check</Text>,
+                  onPress: onComplete,
+                },
+              ]}
+            >
+              <Text>Task to Complete</Text>
+            </SwipeableRow>
+          </ThemeProvider>,
+        );
+
+        // Intentionally skip onLayout so rowHeight stays 0: must still exit right and invoke onPress once
+        await simulatePan('right-removing-pan', {
+          beginX: 40,
+          updates: [{ translationX: 270, velocityX: 640 }],
+          end: { translationX: 270, velocityX: 640 },
+        });
+
+        expect(onComplete).not.toHaveBeenCalled();
+        expect(interceptor.held).toHaveLength(1);
+        expect(interceptor.held[0]?.toValue).toBeGreaterThan(390);
+        expect(interceptor.held[0]?.config).toEqual(
+          expect.objectContaining({
+            velocity: 640,
+            overshootClamping: true,
+          }),
+        );
+
+        await act(async () => {
+          interceptor.held[0]?.finish(true);
+        });
+        expect(onComplete).toHaveBeenCalledTimes(1);
+
+        await view.unmount();
+      } finally {
+        interceptor.restore();
+      }
+    });
+
+    it('restores height and horizontal position cleanly when Phase 2 height collapse is interrupted or removal rejects', async () => {
+      // 1. Phase 2 height collapse interrupted (finished = false): restores height back to auto, never calls onPress
+      const onInterrupted = jest.fn();
+      const interceptor = interceptSprings();
+      try {
+        const view = await render(
+          <ThemeProvider initialPaletteId="graphite" initialMode="light">
+            <SwipeableRow
+              testID="collapse-interrupt-row"
+              panTestID="collapse-interrupt-pan"
+              leftActions={[
+                {
+                  key: 'delete',
+                  label: 'Delete',
+                  tone: 'danger',
+                  kind: 'removing',
+                  icon: () => <Text>Del</Text>,
+                  onPress: onInterrupted,
+                },
+              ]}
+            >
+              <Text>Phase 2 Interrupted</Text>
+            </SwipeableRow>
+          </ThemeProvider>,
+        );
+        await fireEvent(screen.getByTestId('collapse-interrupt-row'), 'layout', {
+          nativeEvent: { layout: { width: 390, height: 72 } },
+        });
+
+        await simulatePan('collapse-interrupt-pan', {
+          beginX: 340,
+          updates: [{ translationX: -270, velocityX: -600 }],
+          end: { translationX: -270, velocityX: -600 },
+        });
+        // Complete Phase 1 (off-screen exit) -> starts Phase 2 (height collapse)
+        await act(async () => {
+          interceptor.held[0]?.finish(true);
+        });
+        expect(interceptor.held).toHaveLength(2);
+        // Interrupt Phase 2 -> starts restore height spring (72) and restore translateX spring (0)
+        await act(async () => {
+          interceptor.held[1]?.finish(false);
+        });
+        expect(onInterrupted).not.toHaveBeenCalled();
+        expect(interceptor.held).toHaveLength(4);
+        expect(interceptor.held[2]?.toValue).toBe(72);
+        expect(interceptor.held[3]?.toValue).toBe(0);
+
+        await act(async () => {
+          interceptor.held[2]?.finish(true);
+          interceptor.held[3]?.finish(true);
+        });
+        expect(
+          StyleSheet.flatten(screen.getByTestId('collapse-interrupt-row').props.style).height,
+        ).toBeUndefined();
+
+        await view.unmount();
+      } finally {
+        interceptor.restore();
+      }
+
+      // 2. Rejected async onPress restores row so it never stays stuck collapsed
+      const onReject = jest.fn().mockRejectedValueOnce(new Error('network error'));
+      const rejectedView = await render(
+        <ThemeProvider initialPaletteId="graphite" initialMode="light">
+          <SwipeableRow
+            testID="reject-row"
+            panTestID="reject-pan"
+            leftActions={[
+              {
+                key: 'delete',
+                label: 'Delete',
+                tone: 'danger',
+                kind: 'removing',
+                icon: () => <Text>Del</Text>,
+                onPress: onReject,
+              },
+            ]}
+          >
+            <Text>Rejected Removal</Text>
+          </SwipeableRow>
+        </ThemeProvider>,
+      );
+      await fireEvent(screen.getByTestId('reject-row'), 'layout', {
+        nativeEvent: { layout: { width: 390, height: 72 } },
+      });
+
+      await simulatePan('reject-pan', {
+        beginX: 340,
+        updates: [{ translationX: -270, velocityX: -500 }],
+        end: { translationX: -270, velocityX: -500 },
+      });
+      await act(async () => {
+        await Promise.resolve();
+      });
+
+      expect(onReject).toHaveBeenCalledTimes(1);
+      expect(StyleSheet.flatten(screen.getByTestId('reject-row').props.style).height).toBeUndefined();
+      expect(StyleSheet.flatten(screen.getByTestId('reject-row').props.style).opacity).toBeUndefined();
+
+      // Re-lifting after a cancelled removal must keep overflow: 'visible' (collapse style detached)
+      await rejectedView.rerender(
+        <ThemeProvider initialPaletteId="graphite" initialMode="light">
+          <SwipeableRow
+            testID="reject-row"
+            panTestID="reject-pan"
+            dragLifted
+            leftActions={[
+              {
+                key: 'delete',
+                label: 'Delete',
+                tone: 'danger',
+                kind: 'removing',
+                icon: () => <Text>Del</Text>,
+                onPress: onReject,
+              },
+            ]}
+          >
+            <Text>Rejected Removal</Text>
+          </SwipeableRow>
+        </ThemeProvider>,
+      );
+      const liftedAfterCancel = StyleSheet.flatten(screen.getByTestId('reject-row').props.style);
+      expect(liftedAfterCancel.height).toBeUndefined();
+      expect(liftedAfterCancel.overflow).toBe('visible');
+      await rejectedView.unmount();
+    });
+
+    it('recovers a mounted collapsed row via imperative restore() and resetKey changes (Undo / cell reuse)', async () => {
+      const onDelete = jest.fn();
+      const rowRef = React.createRef<SwipeableRowHandle>();
+
+      const renderRow = (resetKey: string) => (
+        <ThemeProvider initialPaletteId="graphite" initialMode="light">
+          <SwipeableRow
+            ref={rowRef}
+            testID="recoverable-row"
+            panTestID="recoverable-pan"
+            resetKey={resetKey}
+            leftActions={[
+              {
+                key: 'delete',
+                label: 'Delete',
+                tone: 'danger',
+                kind: 'removing',
+                icon: () => <Text>Del</Text>,
+                onPress: onDelete,
+              },
+            ]}
+          >
+            <Text>Recoverable Row</Text>
+          </SwipeableRow>
+        </ThemeProvider>
+      );
+
+      const view = await render(renderRow('item-1'));
+      await fireEvent(screen.getByTestId('recoverable-row'), 'layout', {
+        nativeEvent: { layout: { width: 390, height: 72 } },
+      });
+
+      // 1. Complete a void removing action -> row stays collapsed at height 0
+      await simulatePan('recoverable-pan', {
+        beginX: 340,
+        updates: [{ translationX: -270, velocityX: -600 }],
+        end: { translationX: -270, velocityX: -600 },
+      });
+      expect(onDelete).toHaveBeenCalledTimes(1);
+      expect(StyleSheet.flatten(screen.getByTestId('recoverable-row').props.style).height).toBe(0);
+
+      // 2. Imperative restore() brings the mounted row back to auto height and re-enables swipe
+      await act(async () => {
+        rowRef.current?.restore();
+      });
+      expect(
+        StyleSheet.flatten(screen.getByTestId('recoverable-row').props.style).height,
+      ).toBeUndefined();
+
+      await simulatePan('recoverable-pan', {
+        beginX: 340,
+        updates: [{ translationX: -270, velocityX: -600 }],
+        end: { translationX: -270, velocityX: -600 },
+      });
+      expect(onDelete).toHaveBeenCalledTimes(2);
+      expect(StyleSheet.flatten(screen.getByTestId('recoverable-row').props.style).height).toBe(0);
+
+      // 3. Changing resetKey (e.g. recycled cell for item-2) immediately resets collapse & swipe state
+      await view.rerender(renderRow('item-2'));
+      expect(
+        StyleSheet.flatten(screen.getByTestId('recoverable-row').props.style).height,
+      ).toBeUndefined();
+
+      await simulatePan('recoverable-pan', {
+        beginX: 340,
+        updates: [{ translationX: -270, velocityX: -600 }],
+        end: { translationX: -270, velocityX: -600 },
+      });
+      expect(onDelete).toHaveBeenCalledTimes(3);
+
+      await view.unmount();
+    });
   });
 });

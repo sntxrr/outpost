@@ -265,7 +265,11 @@ export function ContactDetailPane({
   const { colors, radii, spacing, surfaceMetrics, typography } = theme;
   // Address → Maps is an optional external call: it follows the User's synced
   // `external_lookups_enabled` and the Admin ceiling, like Calendar locations and web.
-  const { enabled: mapsEnabled, openLocation: openAddressInMaps } = useMapsHandoff(mapsHandoffDeps, {
+  const {
+    enabled: mapsEnabled,
+    openLocation: openAddressInMaps,
+    chooserElement: mapsChooser,
+  } = useMapsHandoff(mapsHandoffDeps, {
     apiClient,
     capabilities,
   });
@@ -1627,6 +1631,8 @@ export function ContactDetailPane({
           onClose={() => setAddToTasksOpen(false)}
         />
       ) : null}
+
+      {mapsChooser}
     </View>
   );
 }
