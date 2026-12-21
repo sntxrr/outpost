@@ -132,7 +132,7 @@ dev-logs:
 dev-address:
 	@go run ./cmd/outpost-dev address
 
-.PHONY: preflight-setup ci-go ci-go-vet ci-go-rest ci-go-app ci-go-drive ci-contract ci-contract-checks ci-mobile-checks check-node-version test-check-node-version ci-e2e test-go-test-shard test-interop interop-setup check-interop-scripts check-new-tests check-new-tests-fast test-check-new-tests pre-pr test-pre-pr test-report-flakes test-loaded test-build-release test-ghcr-manifest test-check-vulns test-check-api-break test-release-upgrade lint-workflows preflight
+.PHONY: preflight-setup ci-go ci-go-vet ci-go-rest ci-go-app ci-go-drive ci-contract ci-contract-checks ci-mobile-checks check-node-version test-check-node-version ci-e2e test-go-test-shard test-interop interop-setup check-interop-scripts check-new-tests check-new-tests-fast test-check-new-tests pre-pr test-pre-pr test-report-flakes test-loaded test-build-release test-ghcr-manifest test-check-vulns test-check-api-break test-release-upgrade test-mobile-compat lint-workflows preflight
 
 # Set PLAYWRIGHT_INSTALL_FLAGS=--with-deps on Linux hosts that need Chromium system libraries.
 preflight-setup:
@@ -263,6 +263,10 @@ test-check-api-break:
 test-release-upgrade:
 	python3 -I scripts/test-release-upgrade.test.py
 
+# Lints scripts/test-mobile-compat.sh and exercises ADR-0037 two-edge compat & workflow guards.
+test-mobile-compat:
+	scripts/test-mobile-compat.test.sh
+
 .PHONY: check-deploy test-check-deploy test-check-binary check-packaging
 
 # Validates deploy/docker-compose.yml and the systemd units, skipping a
@@ -319,7 +323,8 @@ ci-contract-checks:
 	$(MAKE) -j$(CONTRACT_JOBS) check-interop-scripts \
 		test-go-test-shard test-build-release test-ghcr-manifest \
 		test-check-vulns test-check-api-break test-release-upgrade test-check-deploy \
-		test-check-binary test-check-new-tests test-pre-pr test-report-flakes
+		test-check-binary test-check-new-tests test-pre-pr test-report-flakes \
+		test-mobile-compat
 	$(MAKE) check-openapi
 	$(MAKE) check-config-docs
 	npm --prefix web test
