@@ -122,6 +122,8 @@ import {
   useDriveTrashQuery,
 } from './drive-queries';
 import { DrivePreviewHost, type DrivePreviewRequest } from './preview-host';
+import type { DriveTransferManager } from './drive-transfer-manager';
+import { DriveTransfersHost, type DriveUploadPickers } from './drive-transfers-extension';
 
 const DETAILS_PANEL_WIDTH = 340;
 const EMPTY_ITEMS: readonly DriveItem[] = [];
@@ -154,6 +156,10 @@ export interface DriveScreenProps {
   readonly confirmDestructive?: (options: DriveConfirmOptions) => Promise<boolean>;
   /** Device actions for the Share Link sheet (tests). */
   readonly shareLinkActions?: ShareLinkSheetActions;
+  /** Transfer manager override for tests (defaults to `MobileRuntime.driveTransferManager`). */
+  readonly transferManager?: DriveTransferManager | null;
+  /** Upload picker overrides for tests (Take photo or video, Photo library, Browse files). */
+  readonly uploadPickers?: DriveUploadPickers;
 }
 
 function defaultConfirmDestructive(options: DriveConfirmOptions): Promise<boolean> {
@@ -218,6 +224,8 @@ export function DriveScreen({
   confirmTrashImpact = confirmTrashImpactWarning,
   confirmDestructive = defaultConfirmDestructive,
   shareLinkActions,
+  transferManager: transferManagerProp,
+  uploadPickers,
 }: DriveScreenProps = {}) {
   const coreRuntime = useOptionalCoreRuntime();
   const mobileRuntime = useOptionalMobileRuntime();
@@ -234,6 +242,8 @@ export function DriveScreen({
     availableOfflineProp === undefined ? (mobileRuntime?.storage?.durable ?? null) : null,
   );
   const offlineController = availableOfflineProp !== undefined ? availableOfflineProp : defaultOfflineController;
+  const transferManager =
+    transferManagerProp !== undefined ? transferManagerProp : (mobileRuntime?.driveTransferManager ?? null);
   const isWide = layout.paneCount === 2;
 
   // --- Drawer ---------------------------------------------------------------
@@ -1430,6 +1440,14 @@ export function DriveScreen({
         }}
         onNavigate={(item) => setPreview((prev) => (prev ? { ...prev, item } : prev))}
       />
+      {transferManager ? (
+        <DriveTransfersHost
+          manager={transferManager}
+          showHidden={showHidden}
+          pickers={uploadPickers}
+          onError={showError}
+        />
+      ) : null}
     </View>
   );
 }
