@@ -454,13 +454,14 @@ export function NoteEditorPane({
   const editable = snapshot.phase !== 'unavailable' && snapshot.phase !== 'error' && snapshot.phase !== 'missing';
   const shownTitle = titleText.trim() || snapshot.title || UNTITLED_NOTE_PLACEHOLDER;
 
+  const bodyLoaded =
+    snapshot.phase !== 'loading' || snapshot.source.revision > 0 || snapshot.draft.length > 0;
   const noteTags = useMemo(() => {
-    const fromDoc = extractNoteTagsFromMarkdown(snapshot.draft);
-    if (fromDoc.length > 0) {
-      return fromDoc;
+    if (bodyLoaded) {
+      return extractNoteTagsFromMarkdown(snapshot.draft);
     }
     return listItem?.tags ?? [];
-  }, [listItem?.tags, snapshot.draft]);
+  }, [bodyLoaded, listItem?.tags, snapshot.draft]);
 
   /** Takes the editor's latest text (its change events are debounced), then saves it. */
   const flushEditor = useCallback(async () => {

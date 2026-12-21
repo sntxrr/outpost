@@ -394,20 +394,25 @@ export function showNotesTrashOutcomeToast(options: {
   const single = targets.length === 1;
   const singleTitle = targets[0]?.title.trim() || 'Untitled Note';
   const toastId = single ? `notes-delete-${targets[0]!.id}` : 'notes-delete-bulk';
-  const formatError = (error: unknown) =>
-    error instanceof NotesNeedsConnectionError
-      ? NEEDS_CONNECTION_LABEL
-      : error instanceof Error && error.message.trim()
-        ? error.message.trim()
-        : 'Could not undo.';
+  const formatError = (error: unknown, failedResults?: readonly unknown[]) => {
+    if (error instanceof NotesNeedsConnectionError) {
+      return NEEDS_CONNECTION_LABEL;
+    }
+    if (failedResults && failedResults.length > 0) {
+      return 'Could not undo delete.';
+    }
+    return error instanceof Error && error.message.trim()
+      ? error.message.trim()
+      : 'Could not undo delete.';
+  };
 
   if (outcome.kind === 'trashed') {
     const onUndo = async () => {
       onBeforeUndo?.(targets.map((n) => n.id));
       await undoTrashNotes(currentCtx(), outcome);
     };
-    const onUndoError = (err: unknown) => {
-      showToast({ message: formatError(err), tone: 'error' });
+    const onUndoError = (err: unknown, failed?: readonly unknown[]) => {
+      showToast({ message: formatError(err, failed), tone: 'error' });
     };
     if (single) {
       showTrashToast({
@@ -450,8 +455,8 @@ export function showNotesTrashOutcomeToast(options: {
       onBeforeUndo?.(noteIds);
       await restoreTrashedNoteIds(currentCtx(), noteIds, outcome.offlineRecords);
     };
-    const onUndoError = (err: unknown) => {
-      showToast({ message: formatError(err), tone: 'error' });
+    const onUndoError = (err: unknown, failed?: readonly unknown[]) => {
+      showToast({ message: formatError(err, failed), tone: 'error' });
     };
     if (single) {
       showOfflineDeleteToast({
@@ -480,13 +485,15 @@ export function showNotesTrashOutcomeToast(options: {
     return;
   }
 
-  // Fallback for locally discarded `local_note_` or missing queueEngine.
+  // Fallback for locally discarded `local_note_` or missing queueEngine:
+  // only show `· Offline` when the device is actually offline.
+  const offlineSuffix = currentCtx().isOffline;
   if (single) {
     showTrashToast({
       id: toastId,
       title: singleTitle,
       singularLabel: 'note',
-      offline: true,
+      offline: offlineSuffix,
     });
   } else {
     showTrashToast({
@@ -494,7 +501,7 @@ export function showNotesTrashOutcomeToast(options: {
       count: targets.length,
       singularLabel: 'note',
       pluralLabel: 'notes',
-      offline: true,
+      offline: offlineSuffix,
     });
   }
 }
@@ -504,6 +511,7 @@ export function showNotesTrashOutcomeToast(options: {
 // -----------------------------------------------------------------------------
 
 export interface NotesRenameOutcome {
+  readonly changed: boolean;
   readonly queued: boolean;
   readonly title: string;
 }
@@ -518,7 +526,7 @@ export async function renameNote(
     throw new Error('Enter a note title.');
   }
   if (title === note.title.trim()) {
-    return { queued: false, title: note.title };
+    return { changed: false, queued: false, title: note.title };
   }
   const fileName = noteFileNameFromTitle(title);
   const outcome = await onlineOrQueued<NotesRenameOutcome>(
@@ -532,7 +540,7 @@ export async function renameNote(
         throw new NotesRequestError(409, `A note named “${title}” already exists here.`);
       }
       check(result, 'Could not rename the note.');
-      return { queued: false, title: result.data?.title ?? title };
+      return { changed: true, queued: false, title: result.data?.title ?? title };
     },
     async () => {
       await enqueueNoteRetitle(ctx.queueEngine!, ctx.stagingStore!, {
@@ -542,7 +550,7 @@ export async function renameNote(
         ifMatch: null,
         updatesIncomingLinks: true,
       });
-      return { queued: true, title };
+      return { changed: true, queued: true, title };
     },
     { queueOnly: isLocalNoteId(note.id) },
   );
@@ -773,11 +781,15 @@ export async function renameNoteFolder(
   invalidateNotesQueries(ctx.queryClient);
 }
 
-export async function trashNoteFolder(ctx: NotesMutationContext, folder: NoteFolder): Promise<void> {
+export async function trashNoteFolder(
+  ctx: NotesMutationContext,
+  folder: NoteFolder,
+): Promise<{ readonly queuedJob: boolean }> {
   const apiClient = assertOnline(ctx);
   const result = await apiClient.POST('/api/v1/drive/trash', { body: { item_ids: [folder.id] } });
   check(result, 'Could not delete the folder.');
   invalidateNotesQueries(ctx.queryClient);
+  return { queuedJob: result.response.status === 202 };
 }
 
 // -----------------------------------------------------------------------------

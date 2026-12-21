@@ -238,7 +238,7 @@ function NotesScreenInner({
     tags: activeTags,
     capabilities,
   });
-  const { folders, foldersById, notes } = library;
+  const { folders, foldersById, notes, refetch: refetchLibrary } = library;
 
   useEffect(() => {
     if (restoredRef.current || !cacheStore) {
@@ -566,7 +566,7 @@ function NotesScreenInner({
         });
         if (check.kind === 'gone') {
           notify(check.message, true);
-          void library.refetch();
+          void refetchLibrary();
           removed = true;
           return;
         }
@@ -586,8 +586,21 @@ function NotesScreenInner({
           confirmedShares: confirmed,
           cachedActiveShareCounts: cachedByNote,
         });
-        removed = true;
         setSelectedIds(null);
+        // On a 202 S3 background job, the note remains in the list until the job completes
+        // (or if it fails); return false so SwipeableRow restores instead of staying collapsed at height 0.
+        if (outcome.kind === 'job') {
+          bumpRowResetVersions(targets.map((note) => note.id));
+          showNotesTrashOutcomeToast({
+            ctx,
+            getCtx: () => liveNotesMutationContexts.get(ctxKey) ?? ctx,
+            targets,
+            outcome,
+            onBeforeUndo: bumpRowResetVersions,
+          });
+          return;
+        }
+        removed = true;
         if (target?.kind === 'note' && targets.some((note) => note.id === target.noteId)) {
           setTarget(null);
           setDetailOpen(false);
@@ -609,9 +622,9 @@ function NotesScreenInner({
       ctx,
       ctxKey,
       isOffline,
-      library,
       notify,
       queryClient,
+      refetchLibrary,
       run,
       target,
     ],
@@ -669,6 +682,9 @@ function NotesScreenInner({
     async (note: NoteListItem, nextTitle: string) => {
       const outcome = await renameNote(ctx, note, nextTitle);
       setSelectedIds(null);
+      if (!outcome.changed) {
+        return;
+      }
       if (outcome.queued) {
         notify('Rename queued · syncs when you’re back online');
       } else {
@@ -716,24 +732,28 @@ function NotesScreenInner({
         if (warning && !(await confirmTrashWarning(warning))) {
           return;
         }
-        await trashNoteFolder(ctx, folder);
+        const { queuedJob } = await trashNoteFolder(ctx, folder);
         if (scopeId === folder.id) {
           setScopeId(ALL_NOTES_SCOPE);
           rememberScope(ALL_NOTES_SCOPE);
+        }
+        if (queuedJob) {
+          notify('Delete queued in Activity & Uploads.');
+          return;
         }
         showTrashToast({
           id: `notes-folder-delete-${folder.id}`,
           title: folder.name,
           singularLabel: 'folder',
           onUndo: async () => {
-            await restoreTrashedNoteIds(ctx, [folder.id]);
+            await restoreTrashedNoteIds(liveNotesMutationContexts.get(ctxKey) ?? ctx, [folder.id]);
           },
           onUndoError: (err) => {
             notify(errorMessage(err, 'Could not undo.'), true);
           },
         });
       }, 'Could not delete the folder.'),
-    [apiClient, confirmTrashWarning, ctx, isOffline, notify, rememberScope, run, scopeId],
+    [apiClient, confirmTrashWarning, ctx, ctxKey, isOffline, notify, rememberScope, run, scopeId],
   );
 
   const trashQuery = useNotesTrash({
@@ -958,7 +978,7 @@ function NotesScreenInner({
         onBack: handleBack,
         onOpenNote: (noteId) => openNote(noteId),
         onCreated: handleCreated,
-        onListsChanged: () => void library.refetch(),
+        onListsChanged: () => void refetchLibrary(),
         onTogglePin: handleTogglePinSingle,
         onDelete: (note) => void deleteNotes([note]),
         onMove: (note, folder) =>

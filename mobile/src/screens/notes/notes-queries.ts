@@ -1,4 +1,9 @@
 import type { OutpostApiClient, components } from '@outpost/api-client';
+import {
+  frontmatterRange,
+  normalizeCanonicalTag,
+  tokenizeInlineTags,
+} from '@outpost/notes-editor-core/text';
 import { useInfiniteQuery, useQuery } from '@tanstack/react-query';
 import { useCallback, useMemo } from 'react';
 
@@ -437,37 +442,192 @@ export function trashEntryFolder(item: NoteTrashItem): string {
 }
 
 // -----------------------------------------------------------------------------
-// Bulk Tag (inline `#tag`s)
+// Bulk Tag (inline `#tag`s & YAML frontmatter `tags:`)
 // -----------------------------------------------------------------------------
 
-function escapeRegExp(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+interface CodeSpanSegment {
+  readonly text: string;
+  readonly isCode: boolean;
 }
 
 /**
- * Adds and removes inline `#tag`s in a Note body. Added tags go on one trailing
- * line; removed tags are taken out wherever they appear as a whole inline tag
- * outside fenced code. YAML frontmatter is never touched, so a tag that lives
- * only in frontmatter stays.
+ * Splits one Markdown line into alternating literal text and CommonMark inline
+ * backtick-code spans (supporting multi-backtick fences like `` ``#tag`` ``) so
+ * tag extraction and removal never match `#tag` inside inline code.
  */
-/** Whether `#tag` already appears as a whole inline tag outside frontmatter and code fences. */
-function hasInlineTag(content: string, tag: string): boolean {
-  const fmEnd = content.startsWith('---') ? content.indexOf('\n---', 3) : -1;
-  const fmCut = fmEnd >= 0 ? (content.indexOf('\n', fmEnd + 4) + 1 || content.length) : 0;
-  const pattern = new RegExp(`(^|\\s)#${escapeRegExp(tag)}(?=$|[\\s.,;:!?)\\]])`, 'i');
-  let inFence = false;
-  for (const line of content.slice(fmCut).split('\n')) {
-    if (/^\s*(```|~~~)/.test(line)) {
-      inFence = !inFence;
+function splitLineOutsideInlineCode(line: string): CodeSpanSegment[] {
+  const out: CodeSpanSegment[] = [];
+  let cursor = 0;
+  let i = 0;
+  while (i < line.length) {
+    if (line[i] !== '`') {
+      i += 1;
       continue;
     }
-    if (!inFence && pattern.test(line)) {
-      return true;
+    let tickCount = 1;
+    while (i + tickCount < line.length && line[i + tickCount] === '`') {
+      tickCount += 1;
+    }
+    // Find matching closing run of exact length `tickCount`.
+    let j = i + tickCount;
+    let closeStart = -1;
+    while (j < line.length) {
+      if (line[j] !== '`') {
+        j += 1;
+        continue;
+      }
+      let run = 1;
+      while (j + run < line.length && line[j + run] === '`') {
+        run += 1;
+      }
+      if (run === tickCount) {
+        closeStart = j;
+        break;
+      }
+      j += run;
+    }
+    if (closeStart >= 0) {
+      if (i > cursor) {
+        out.push({ text: line.slice(cursor, i), isCode: false });
+      }
+      const closeEnd = closeStart + tickCount;
+      out.push({ text: line.slice(i, closeEnd), isCode: true });
+      cursor = closeEnd;
+      i = closeEnd;
+    } else {
+      i += tickCount;
     }
   }
-  return false;
+  if (cursor < line.length) {
+    out.push({ text: line.slice(cursor), isCode: false });
+  }
+  return out;
 }
 
+function cleanFrontmatterTagEntry(raw: string): { readonly display: string; readonly canonical: string } | null {
+  const unquoted = raw
+    .trim()
+    .replace(/^["']|["']$/g, '')
+    .trim()
+    .replace(/^#/, '');
+  if (!unquoted) {
+    return null;
+  }
+  const canonical = normalizeCanonicalTag(unquoted);
+  if (!canonical) {
+    return null;
+  }
+  return { display: unquoted, canonical };
+}
+
+function removeTagsFromFrontmatterYaml(
+  yamlInterior: string,
+  removeCanonical: ReadonlySet<string>,
+): string {
+  if (removeCanonical.size === 0 || !yamlInterior) {
+    return yamlInterior;
+  }
+  const eol = yamlInterior.includes('\r\n') ? '\r\n' : '\n';
+  const hasTrailingEol = /\r?\n$/.test(yamlInterior);
+  const rawLines = hasTrailingEol
+    ? yamlInterior.slice(0, yamlInterior.length - eol.length).split(/\r?\n/)
+    : yamlInterior.split(/\r?\n/);
+  const out: string[] = [];
+  let inTagsBlock = false;
+  let tagsBlockHeaderIndex = -1;
+  let keptBlockItems = 0;
+
+  const flushEmptyTagsBlock = () => {
+    if (inTagsBlock && tagsBlockHeaderIndex >= 0 && keptBlockItems === 0) {
+      out.splice(tagsBlockHeaderIndex, 1);
+    }
+    inTagsBlock = false;
+    tagsBlockHeaderIndex = -1;
+    keptBlockItems = 0;
+  };
+
+  for (const line of rawLines) {
+    const keyMatch = /^(\s*tags\s*:\s*)(.*)$/i.exec(line);
+    if (keyMatch) {
+      flushEmptyTagsBlock();
+      const prefix = keyMatch[1]!;
+      const rest = keyMatch[2]!.trim();
+      if (!rest) {
+        inTagsBlock = true;
+        tagsBlockHeaderIndex = out.length;
+        keptBlockItems = 0;
+        out.push(line);
+        continue;
+      }
+      if (rest.startsWith('[') && rest.endsWith(']')) {
+        const inner = rest.slice(1, -1);
+        const kept = inner
+          .split(',')
+          .map((part) => part.trim())
+          .filter((part) => {
+            if (!part) return false;
+            const parsed = cleanFrontmatterTagEntry(part);
+            return !parsed || !removeCanonical.has(parsed.canonical);
+          });
+        if (kept.length > 0) {
+          out.push(`${prefix}[${kept.join(', ')}]`);
+        }
+        continue;
+      }
+      const sep = rest.includes(',') ? ',' : /\s+/;
+      const joiner = rest.includes(',') ? ', ' : ' ';
+      const kept = rest
+        .split(sep)
+        .map((part) => part.trim())
+        .filter((part) => {
+          if (!part) return false;
+          const parsed = cleanFrontmatterTagEntry(part);
+          return !parsed || !removeCanonical.has(parsed.canonical);
+        });
+      if (kept.length > 0) {
+        out.push(`${prefix}${kept.join(joiner)}`);
+      }
+      continue;
+    }
+    if (inTagsBlock) {
+      const itemMatch = /^\s*-\s+(.+)$/.exec(line);
+      if (itemMatch) {
+        const parsed = cleanFrontmatterTagEntry(itemMatch[1]!);
+        if (parsed && removeCanonical.has(parsed.canonical)) {
+          continue;
+        }
+        keptBlockItems += 1;
+        out.push(line);
+        continue;
+      }
+      if (/^\s*$/.test(line)) {
+        out.push(line);
+        continue;
+      }
+      flushEmptyTagsBlock();
+    }
+    out.push(line);
+  }
+  flushEmptyTagsBlock();
+  if (out.length === 0) {
+    return '';
+  }
+  return out.join(eol) + (hasTrailingEol ? eol : '');
+}
+
+/** Whether `#tag` already appears as a canonical tag in frontmatter or outside code spans/fences. */
+function hasCanonicalNoteTag(content: string, canonicalTarget: string): boolean {
+  return extractNoteTagsFromMarkdown(content).some(
+    (existing) => (normalizeCanonicalTag(existing) ?? normalizeTagPath(existing)) === canonicalTarget,
+  );
+}
+
+/**
+ * Adds and removes Note tags across both inline `#tag`s (using `@outpost/notes-editor-core`'s
+ * canonical tokenizer, skipping fenced and inline code, URLs, and wikilink anchors) and YAML
+ * frontmatter `tags:` entries. Added tags go on one trailing line; untouched frontmatter keys
+ * and tags remain intact.
+ */
 export function applyInlineNoteTags(
   content: string,
   add: readonly string[],
@@ -475,46 +635,82 @@ export function applyInlineNoteTags(
   existingTags: readonly string[] = [],
 ): string {
   let body = content;
-  const removeSet = remove.map((tag) => tag.trim().replace(/^#/, '')).filter(Boolean);
-  if (removeSet.length > 0) {
-    const fmEnd = content.startsWith('---') ? content.indexOf('\n---', 3) : -1;
-    const fmCut = fmEnd >= 0 ? (content.indexOf('\n', fmEnd + 4) + 1 || content.length) : 0;
-    const head = content.slice(0, fmCut);
+  const removeCanonical = new Set(
+    remove
+      .map((tag) => normalizeCanonicalTag(tag) ?? normalizeTagPath(tag))
+      .filter(Boolean),
+  );
+  if (removeCanonical.size > 0) {
+    const fm = frontmatterRange(content);
+    const fmCut = fm ? fm.bodyFrom : 0;
+    const head = fm
+      ? content.slice(0, fm.from) +
+        removeTagsFromFrontmatterYaml(content.slice(fm.from, fm.to), removeCanonical) +
+        content.slice(fm.to, fm.bodyFrom)
+      : '';
+    const rest = content.slice(fmCut);
+    const originalLines = rest.split('\n');
     let inFence = false;
-    const lines = content
-      .slice(fmCut)
-      .split('\n')
-      .map((line) => {
-        if (/^\s*(```|~~~)/.test(line)) {
-          inFence = !inFence;
-          return line;
-        }
-        if (inFence) {
-          return line;
-        }
-        let next = line;
-        for (const tag of removeSet) {
-          const pattern = new RegExp(`(^|\\s)#${escapeRegExp(tag)}(?=$|[\\s.,;:!?)\\]])`, 'gi');
-          next = next.replace(pattern, '$1');
-        }
-        return next === line ? line : next.replace(/[ \t]{2,}/g, ' ').replace(/[ \t]+$/, '');
-      });
+    const nextLines = originalLines.map((line) => {
+      if (/^\s*(```|~~~)/.test(line)) {
+        inFence = !inFence;
+        return line;
+      }
+      if (inFence) {
+        return line;
+      }
+      let lineChanged = false;
+      const rebuilt = splitLineOutsideInlineCode(line)
+        .map((segment) => {
+          if (segment.isCode) {
+            return segment.text;
+          }
+          const tokens = tokenizeInlineTags(segment.text);
+          let out = '';
+          for (const token of tokens) {
+            if (token.kind === 'tag' && removeCanonical.has(token.tag)) {
+              lineChanged = true;
+              continue;
+            }
+            out += token.kind === 'tag' ? token.raw : token.text;
+          }
+          return out;
+        })
+        .join('');
+      if (!lineChanged) {
+        return line;
+      }
+      return rebuilt
+        .replace(/\(\s*\)/g, '')
+        .replace(/\[\s*\]/g, '')
+        .replace(/[ \t]{2,}/g, ' ')
+        .replace(/^[ \t]+/, '')
+        .replace(/[ \t]+$/, '');
+    });
     // Drop lines a removal emptied entirely (e.g. a trailing tag line).
-    const original = content.slice(fmCut).split('\n');
     body =
       head +
-      lines.filter((line, index) => line.trim() !== '' || original[index]?.trim() === '').join('\n');
+      nextLines
+        .filter((line, index) => line.trim() !== '' || originalLines[index]?.trim() === '')
+        .join('\n');
   }
+
   const known = new Set(
-    existingTags.map((tag) => normalizeTagPath(tag)).filter((tag) => !removeSet.some((r) => normalizeTagPath(r) === tag)),
+    existingTags
+      .map((tag) => normalizeCanonicalTag(tag) ?? normalizeTagPath(tag))
+      .filter((tag) => tag && !removeCanonical.has(tag)),
   );
-  const toAdd = [
-    ...new Set(
-      add
-        .map((tag) => tag.trim().replace(/^#/, ''))
-        .filter((tag) => tag && !known.has(tag.toLowerCase()) && !hasInlineTag(body, tag)),
-    ),
-  ];
+  const toAdd: string[] = [];
+  const addedCanonical = new Set<string>();
+  for (const raw of add) {
+    const display = raw.trim().replace(/^#/, '');
+    if (!display) continue;
+    const canonical = normalizeCanonicalTag(display) ?? normalizeTagPath(display);
+    if (!canonical || addedCanonical.has(canonical) || known.has(canonical)) continue;
+    if (hasCanonicalNoteTag(body, canonical)) continue;
+    addedCanonical.add(canonical);
+    toAdd.push(display);
+  }
   if (toAdd.length === 0) {
     return body;
   }
@@ -523,66 +719,56 @@ export function applyInlineNoteTags(
   return trimmed ? `${trimmed}\n\n${line}\n` : `${line}\n`;
 }
 
-const INLINE_TAG_RE = /(?:^|[\s([{-])#([A-Za-z0-9_][A-Za-z0-9_/-]*)/g;
-
 /**
- * Extracts deduplicated YAML frontmatter `tags:` and inline `#tag`s from Markdown,
- * ignoring fenced code blocks. Preserves first-seen casing.
+ * Extracts deduplicated YAML frontmatter `tags:` and canonical inline `#tag`s from
+ * Markdown using `@outpost/notes-editor-core`'s `frontmatterRange` and
+ * `tokenizeInlineTags` (matching server Go rules: Unicode letters, rejects numeric-only
+ * `#123` and `-#tag`, skips fenced & inline code, URLs, and wikilink anchors).
  */
 export function extractNoteTagsFromMarkdown(markdown: string): string[] {
   const seen = new Set<string>();
   const out: string[] = [];
-  const push = (raw: string) => {
-    const clean = raw
-      .trim()
-      .replace(/^["']|["']$/g, '')
-      .trim()
-      .replace(/^#/, '')
-      .replace(/\/+$/, '');
-    if (!clean) return;
-    const key = clean.toLowerCase();
-    if (seen.has(key)) return;
-    seen.add(key);
-    out.push(clean);
+  const push = (display: string, canonical: string) => {
+    if (!display || !canonical || seen.has(canonical)) return;
+    seen.add(canonical);
+    out.push(display);
   };
 
-  let bodyStart = 0;
-  if (markdown.startsWith('---')) {
-    const fmEnd = markdown.indexOf('\n---', 3);
-    if (fmEnd >= 0) {
-      const fmBlock = markdown.slice(3, fmEnd);
-      const lines = fmBlock.split(/\r?\n/);
-      let inTagsList = false;
-      for (const line of lines) {
-        const keyMatch = /^tags\s*:\s*(.*)$/i.exec(line);
-        if (keyMatch) {
-          const rest = keyMatch[1]!.trim();
-          if (rest.startsWith('[') && rest.endsWith(']')) {
-            for (const entry of rest.slice(1, -1).split(',')) {
-              push(entry);
-            }
-            inTagsList = false;
-          } else if (rest.length > 0) {
-            for (const entry of rest.split(/[,\s]+/)) {
-              push(entry);
-            }
-            inTagsList = false;
-          } else {
-            inTagsList = true;
+  const fm = frontmatterRange(markdown);
+  const bodyStart = fm ? fm.bodyFrom : 0;
+  if (fm) {
+    const fmLines = markdown.slice(fm.from, fm.to).split(/\r?\n/);
+    let inTagsList = false;
+    for (const line of fmLines) {
+      const keyMatch = /^\s*tags\s*:\s*(.*)$/i.exec(line);
+      if (keyMatch) {
+        const rest = keyMatch[1]!.trim();
+        if (rest.startsWith('[') && rest.endsWith(']')) {
+          for (const entry of rest.slice(1, -1).split(',')) {
+            const parsed = cleanFrontmatterTagEntry(entry);
+            if (parsed) push(parsed.display, parsed.canonical);
           }
-          continue;
+          inTagsList = false;
+        } else if (rest.length > 0) {
+          for (const entry of rest.split(/[,\s]+/)) {
+            const parsed = cleanFrontmatterTagEntry(entry);
+            if (parsed) push(parsed.display, parsed.canonical);
+          }
+          inTagsList = false;
+        } else {
+          inTagsList = true;
         }
-        if (inTagsList) {
-          const itemMatch = /^\s*-\s+(.+)$/.exec(line);
-          if (itemMatch) {
-            push(itemMatch[1]!);
-          } else if (/^\S/.test(line)) {
-            inTagsList = false;
-          }
+        continue;
+      }
+      if (inTagsList) {
+        const itemMatch = /^\s*-\s+(.+)$/.exec(line);
+        if (itemMatch) {
+          const parsed = cleanFrontmatterTagEntry(itemMatch[1]!);
+          if (parsed) push(parsed.display, parsed.canonical);
+        } else if (/^\S/.test(line)) {
+          inTagsList = false;
         }
       }
-      const after = markdown.indexOf('\n', fmEnd + 4);
-      bodyStart = after < 0 ? markdown.length : after + 1;
     }
   }
 
@@ -593,10 +779,13 @@ export function extractNoteTagsFromMarkdown(markdown: string): string[] {
       continue;
     }
     if (inFence) continue;
-    INLINE_TAG_RE.lastIndex = 0;
-    let match: RegExpExecArray | null;
-    while ((match = INLINE_TAG_RE.exec(line)) !== null) {
-      push(match[1]!);
+    for (const segment of splitLineOutsideInlineCode(line)) {
+      if (segment.isCode) continue;
+      for (const token of tokenizeInlineTags(segment.text)) {
+        if (token.kind === 'tag') {
+          push(token.raw.slice(1), token.tag);
+        }
+      }
     }
   }
   return out;
@@ -958,13 +1147,16 @@ export function useNotesLibrary({
       ? explicitCapabilities
       : (capabilitiesQuery.data?.capabilities ?? sessionCapabilities);
   const serverRecent = hasCapability(effectiveCapabilities, MOBILE_CAPABILITIES.NOTES_RECENT_VIEW);
+  // Use TanStack Query v5 `isLoading` (`isPending && fetchStatus !== 'idle'`) so a
+  // disabled capabilities query (e.g. standalone render without QueryClient/auth)
+  // never leaves Recent stuck pending forever.
   const recentCapabilitiesPending =
     scopeId === RECENT_NOTES_SCOPE &&
     explicitCapabilities === undefined &&
     live &&
     capabilitiesQuery.data === undefined &&
     !(sessionCapabilities && sessionCapabilities.length > 0) &&
-    capabilitiesQuery.isPending;
+    capabilitiesQuery.isLoading;
 
   const preferencesQuery = useQuery<ServerPreferences | null>({
     queryKey: NOTES_QUERY_KEYS.preferences,

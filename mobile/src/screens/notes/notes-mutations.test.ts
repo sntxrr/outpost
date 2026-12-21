@@ -173,15 +173,19 @@ describe('Notes list actions on a Note still only on this device', () => {
     };
 
     const onlineRes = await renameNote(onlineCtx, listItem('nte_plan', 'Launch plan'), 'Q1 Roadmap');
-    expect(onlineRes).toEqual({ queued: false, title: 'Q1 Roadmap' });
+    expect(onlineRes).toEqual({ changed: true, queued: false, title: 'Q1 Roadmap' });
     expect(patched).toEqual([{ path: '/api/v1/notes/nte_plan', body: { name: 'Q1 Roadmap.md' } }]);
+
+    const unchangedRes = await renameNote(onlineCtx, listItem('nte_plan', 'Launch plan'), 'Launch plan');
+    expect(unchangedRes).toEqual({ changed: false, queued: false, title: 'Launch plan' });
+    expect(patched).toHaveLength(1);
 
     const offlineRes = await renameNote(
       { ...ctx, isOffline: true },
       listItem('nte_plan', 'Launch plan'),
       'Offline Name',
     );
-    expect(offlineRes).toEqual({ queued: true, title: 'Offline Name' });
+    expect(offlineRes).toEqual({ changed: true, queued: true, title: 'Offline Name' });
     const retitles = (await harness.engine.refreshSnapshot()).items.filter(
       (item) => item.action === NOTE_PENDING_ACTIONS.NOTE_RETITLE,
     );

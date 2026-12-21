@@ -197,12 +197,13 @@ describe('applyInlineNoteTags', () => {
     expect(applyInlineNoteTags('```\n#work\n```', ['work'], [], [])).toBe('```\n#work\n```\n\n#work\n');
   });
 
-  it('removes whole inline tags outside code and leaves frontmatter untouched', () => {
+  it('removes whole inline tags and YAML frontmatter tags while preserving inline/fenced code and other keys', () => {
     const source = [
       '---',
-      'tags: [work]',
+      'title: Plan',
+      'tags: [work, keep]',
       '---',
-      'Plan #work and #workshop.',
+      'Plan #work, (#work), [#work], `#work`, and #workshop.',
       '```',
       '#work stays in code',
       '```',
@@ -210,7 +211,29 @@ describe('applyInlineNoteTags', () => {
       '#work',
     ].join('\n');
     expect(applyInlineNoteTags(source, [], ['work'])).toBe(
-      ['---', 'tags: [work]', '---', 'Plan and #workshop.', '```', '#work stays in code', '```', ''].join('\n'),
+      [
+        '---',
+        'title: Plan',
+        'tags: [keep]',
+        '---',
+        'Plan , , , `#work`, and #workshop.',
+        '```',
+        '#work stays in code',
+        '```',
+        '',
+      ].join('\n'),
+    );
+
+    const blockFm = [
+      '---',
+      'title: Block',
+      'tags:',
+      '  - launch',
+      '---',
+      'Body text',
+    ].join('\n');
+    expect(applyInlineNoteTags(blockFm, [], ['launch'])).toBe(
+      ['---', 'title: Block', '---', 'Body text'].join('\n'),
     );
   });
 
@@ -402,19 +425,28 @@ describe('Recent notes scope & ADR-0037 capability fallback', () => {
     ]);
   });
 
-  it('extracts inline and YAML frontmatter tags while ignoring fenced code blocks', () => {
+  it('extracts canonical Unicode inline and frontmatter tags while rejecting #123, -#tag, inline code, URLs, and wikilinks', () => {
     const md = [
       '---',
       'tags:',
       '  - project/alpha',
       '  - "#Planning"',
+      '  - "123"',
       '---',
-      'Body with #work and #work/q4.',
+      'Body with #work, #café, (#work/q4), -#not-a-tag, #123, `#inline-code`, ``#multi-code``.',
+      'See https://example.com/#url-anchor and [[Other#heading-anchor]].',
       '```',
       '#ignored-in-code',
       '```',
       'Inline #home, and duplicate #WORK.',
     ].join('\n');
-    expect(extractNoteTagsFromMarkdown(md)).toEqual(['project/alpha', 'Planning', 'work', 'work/q4', 'home']);
+    expect(extractNoteTagsFromMarkdown(md)).toEqual([
+      'project/alpha',
+      'Planning',
+      'work',
+      'café',
+      'work/q4',
+      'home',
+    ]);
   });
 });

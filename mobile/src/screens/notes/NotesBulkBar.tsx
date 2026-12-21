@@ -198,8 +198,16 @@ export function NotesBulkBar({
         scope: 'both',
         placement: 'primary',
         label: 'Move',
-        accessibilityLabel: isOffline ? `Move, ${NEEDS_CONNECTION_LABEL}` : 'Move selected notes',
-        detail: isOffline ? NEEDS_CONNECTION_LABEL : undefined,
+        accessibilityLabel: isOffline
+          ? `Move, ${NEEDS_CONNECTION_LABEL}`
+          : hasLocalOnly
+            ? 'Move, Available once this note syncs'
+            : 'Move selected notes',
+        detail: isOffline
+          ? NEEDS_CONNECTION_LABEL
+          : hasLocalOnly
+            ? 'Available once this note syncs'
+            : undefined,
         icon: FolderInput,
         disabled: moveDisabled,
         onPress: () => setActiveSheet('move'),

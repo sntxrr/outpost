@@ -163,6 +163,8 @@ interface FakeServerOptions {
   readonly pageSize?: number;
   /** Fail `POST /api/v1/drive/trash` with 500 when true. */
   readonly failTrash?: boolean;
+  /** Return `202 Accepted` S3 background job from `POST /api/v1/drive/trash` when true. */
+  readonly trashAsJob?: boolean;
   /** Adjusts the seeded notes for one test. */
   readonly seed?: (notes: ServerNote[]) => ServerNote[];
 }
@@ -403,6 +405,9 @@ function createFakeNotesServer(options: FakeServerOptions = {}) {
     if (method === 'POST' && p === '/api/v1/drive/trash') {
       if (options.failTrash) {
         return json({ title: 'Trash failed', detail: 'Trash failed', status: 500 }, 500);
+      }
+      if (options.trashAsJob) {
+        return json({ job_id: 'job_trash_1' }, 202);
       }
       const ids = (body as { item_ids: string[] }).item_ids;
       for (const id of ids) {
@@ -995,6 +1000,81 @@ describe('NotesScreen (live Notes App)', () => {
         Object.fromEntries(deletes.map((d) => [d.serverNoteId, d.confirmedActiveShareCount])),
       ).toEqual({ nte_groceries: 0, nte_roadmap: 2 });
       expect(server.requests).toEqual([]);
+
+      // Tapping Undo on bulk offline delete cancels BOTH queued delete mutations via cancelItems
+      // and restores both notes from cacheStore back into the list.
+      await fireEvent.press(screen.getByTestId('toast-action'));
+      await waitFor(() => expect(screen.getByTestId('note-row-nte_groceries')).toBeTruthy());
+      await waitFor(() => expect(screen.getByTestId('note-row-nte_roadmap')).toBeTruthy());
+      const afterBulkUndo = await harness.engine.refreshSnapshot();
+      expect(afterBulkUndo.items.filter((item) => item.action === 'notes.note.delete')).toHaveLength(0);
+    });
+
+    it('restores via server Trash (onNeedsServerRestore) when an offline delete already landed after reconnect', async () => {
+      onlineManager.setOnline(false);
+      await upsertNotesOfflineText(cacheStore, seedNotes().map(offlineInput));
+      const server = createFakeNotesServer();
+      const queryClient = newQueryClient();
+
+      // Custom queueEngine wrapper that simulates the queued delete having already completed
+      // on the server by the time the user taps Undo after reconnecting.
+      const cancelItemSpy = jest.fn(async (id: string) => ({
+        status: 'already_completed' as const,
+        id,
+      }));
+      const proxyQueueEngine = {
+        ...harness.engine,
+        cancelItem: cancelItemSpy,
+      } as typeof harness.engine;
+
+      const view = await renderNotes(
+        { width: 390, height: 844 },
+        {
+          apiClient: server.apiClient,
+          isOffline: true,
+          queueEngine: proxyQueueEngine,
+          notesStagingStore: harness.notesStagingStore,
+          confirmTrashWarning: jest.fn(async () => true),
+        },
+        queryClient,
+      );
+      await waitFor(() => expect(screen.getByTestId('note-row-nte_pitch')).toBeTruthy());
+
+      // Delete offline -> queued + shows `· Offline` toast with Undo.
+      await simulatePan('note-row-pan-nte_pitch', OPEN_LEFT_TRAY);
+      await fireEvent.press(screen.getByTestId('note-swipe-delete-nte_pitch'));
+      await waitFor(() =>
+        expect(screen.getByLabelText('Moved "Pitch ideas" to Trash · Offline')).toBeTruthy(),
+      );
+
+      // Reconnect: NotesScreen transitions to online (live ctx has isOffline=false).
+      onlineManager.setOnline(true);
+      await view.rerender(
+        <SafeAreaProvider initialMetrics={mockViewport(390, 844)}>
+          <QueryClientProvider client={queryClient}>
+            <ThemeProvider initialPaletteId="graphite" initialMode="light">
+              <AppShell activeRoute="notes" onNavigate={jest.fn()}>
+                <NotesScreen
+                  cacheStore={cacheStore}
+                  apiClient={server.apiClient}
+                  isOffline={false}
+                  queueEngine={proxyQueueEngine}
+                  notesStagingStore={harness.notesStagingStore}
+                  confirmTrashWarning={jest.fn(async () => true)}
+                />
+              </AppShell>
+              <ToastHost />
+            </ThemeProvider>
+          </QueryClientProvider>
+        </SafeAreaProvider>,
+      );
+
+      // Tap Undo -> cancelItem returns already_completed -> onNeedsServerRestore uses live
+      // online ctx and calls POST /api/v1/drive/trash/nte_pitch/restore!
+      await fireEvent.press(screen.getByTestId('toast-action'));
+      await waitFor(() => expect(cancelItemSpy).toHaveBeenCalledTimes(1));
+      await waitFor(() => expect(server.count('POST', '/api/v1/drive/trash/nte_pitch/restore')).toBe(1));
+      await waitFor(() => expect(screen.getByTestId('note-row-nte_pitch')).toBeTruthy());
     });
   });
 
@@ -1337,6 +1417,39 @@ describe('NotesScreen (live Notes App)', () => {
     expect(screen.getByTestId('note-row-nte_pitch')).toBeTruthy();
     const afterFailStyle = StyleSheet.flatten(screen.getByTestId('note-swipe-row-nte_pitch').props.style);
     expect(afterFailStyle.height).not.toBe(0);
+  });
+
+  it('restores a swipe-deleted row on 202 S3 job and omits Undo on 202 folder deletes', async () => {
+    const jobServer = createFakeNotesServer({ trashAsJob: true });
+    await renderNotes({ width: 390, height: 844 }, { apiClient: jobServer.apiClient, isOffline: false });
+    await waitFor(() => expect(screen.getByTestId('note-row-nte_pitch')).toBeTruthy());
+
+    await fireEvent(screen.getByTestId('note-swipe-row-nte_pitch'), 'layout', {
+      nativeEvent: { layout: { width: 390, height: 64 } },
+    });
+    await simulatePan('note-row-pan-nte_pitch', {
+      beginX: 300,
+      updates: [{ translationX: -280, velocityX: -500 }],
+      end: { translationX: -280, velocityX: -500 },
+    });
+
+    await waitFor(() =>
+      expect(screen.getByText('Delete queued in Activity & Uploads.')).toBeTruthy(),
+    );
+    expect(screen.queryByTestId('toast-action')).toBeNull();
+    // Row is restored (not left collapsed at height 0 while the S3 job runs).
+    const afterJobStyle = StyleSheet.flatten(screen.getByTestId('note-swipe-row-nte_pitch').props.style);
+    expect(afterJobStyle.height).not.toBe(0);
+
+    // Folder delete returning 202 also shows Activity & Uploads notice with NO Undo.
+    await act(async () => resetToastStore());
+    await fireEvent.press(screen.getByTestId('notes-folder-picker'));
+    await fireEvent(screen.getByTestId('notes-folder-itm_ideas'), 'longPress');
+    await fireEvent.press(screen.getByTestId('notes-folder-delete-itm_ideas'));
+    await waitFor(() =>
+      expect(screen.getByText('Delete queued in Activity & Uploads.')).toBeTruthy(),
+    );
+    expect(screen.queryByTestId('toast-action')).toBeNull();
   });
 
   it('wires Notes pull-to-refresh through shared usePullToRefresh to trigger live syncEngine catch-up and queue flush', async () => {

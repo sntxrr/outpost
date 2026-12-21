@@ -446,14 +446,55 @@ describe('NoteEditorPane ⋯ menu', () => {
     const onOpenNote = jest.fn();
     const onListsChanged = jest.fn();
     const notify = jest.fn();
-    const props = editorProps(server.apiClient, { onOpenNote, onListsChanged, notify });
+    const props = editorProps(server.apiClient, {
+      target: {
+        kind: 'note',
+        noteId: 'nte_plan',
+        note: {
+          id: 'nte_plan',
+          title: 'Launch plan',
+          name: 'Launch plan.md',
+          path: 'Notes/Work/Launch plan.md',
+          relPath: 'Work/Launch plan.md',
+          parentId: 'itm_work',
+          noteFolderId: 'itm_root',
+          pinned: false,
+          modifiedAt: '2026-12-10T10:00:00Z',
+          preview: '',
+          tags: ['launch'],
+          sizeBytes: PLAN_CONTENT.length,
+        },
+      },
+      onOpenNote,
+      onListsChanged,
+      notify,
+    });
     await openLoadedNote(props, { width: 390, height: 844 });
 
-    // Tag… opens TagPicker and appends inline #work into the live note draft.
+    // Tag… opens TagPicker, removes a frontmatter tag (even when it is the last tag, never
+    // falling back to stale listItem.tags), and appends inline #work into the live note draft.
+    await fireEvent.press(screen.getByTestId('note-editor-menu'));
+    await fireEvent.press(screen.getByTestId('note-actions-sheet-tag'));
+    await fireEvent.press(await screen.findByTestId('note-editor-tag-picker-option-launch'));
+    await waitFor(() => expect(mockDom.doc).not.toContain('tags: [launch]'));
+    await fireEvent.press(screen.getByTestId('note-editor-tag-picker-option-work'));
+    await waitFor(() => expect(mockDom.doc).toContain('#work'));
+    await fireEvent.press(screen.getByTestId('note-editor-tag-picker-backdrop'));
+
+    // Reopening Tag… after removing the last tag reflects 0 stale tags from listItem.
     await fireEvent.press(screen.getByTestId('note-editor-menu'));
     await fireEvent.press(screen.getByTestId('note-actions-sheet-tag'));
     await fireEvent.press(await screen.findByTestId('note-editor-tag-picker-option-work'));
-    await waitFor(() => expect(mockDom.doc).toContain('#work'));
+    await waitFor(() => expect(mockDom.doc).not.toContain('#work'));
+    await fireEvent.press(screen.getByTestId('note-editor-tag-picker-backdrop'));
+    await fireEvent.press(screen.getByTestId('note-editor-menu'));
+    await fireEvent.press(screen.getByTestId('note-actions-sheet-tag'));
+    expect(
+      (await screen.findByTestId('note-editor-tag-picker-option-launch')).props.accessibilityState,
+    ).toEqual(expect.objectContaining({ checked: false }));
+    expect(
+      screen.getByTestId('note-editor-tag-picker-option-work').props.accessibilityState,
+    ).toEqual(expect.objectContaining({ checked: false }));
     await fireEvent.press(screen.getByTestId('note-editor-tag-picker-backdrop'));
 
     // Duplicate flushes, copies the note with auto_number, refreshes lists, and opens the copy.
