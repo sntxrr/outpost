@@ -2069,9 +2069,11 @@ export function createDriveTransferManager(
       const wasAllowed = allowCellularLargeTransfers;
       allowCellularLargeTransfers = allow;
       // Turning the switch on starts the transfers that were holding for Wi-Fi
-      // right away, so the User sees the change without leaving Settings.
+      // right away, so the User sees the change without leaving Settings. They
+      // run on their own (Transfers shows progress); the switch never waits on
+      // them, so it can be turned back off at once.
       if (allow && !wasAllowed && !disposed) {
-        await releaseWaitingWifiJobs();
+        void releaseWaitingWifiJobs().catch(() => undefined);
       }
     },
 

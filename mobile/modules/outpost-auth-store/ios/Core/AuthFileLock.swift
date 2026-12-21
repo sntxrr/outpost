@@ -41,6 +41,9 @@ public final class AppGroupFileLock: AuthLock, @unchecked Sendable {
   /// until iOS ends the task.
   public func withLock<T>(timeout: TimeInterval?, _ body: () throws -> T) throws -> T {
     let deadline = timeout.map { Date().addingTimeInterval(max(0, $0)) }
+    // The flock poll below uses the monotonic clock, so a wall-clock change
+    // while waiting cannot stretch (or cut short) the wait.
+    let monotonicDeadline = timeout.map { DispatchTime.now() + max(0, $0) }
 
     if let deadline {
       guard inProcessLock.lock(before: deadline) else {
@@ -71,7 +74,7 @@ public final class AppGroupFileLock: AuthLock, @unchecked Sendable {
       _ = close(fd)
     }
 
-    if let deadline {
+    if let monotonicDeadline {
       // Non-blocking attempts until the deadline: `flock` itself has no timeout.
       while true {
         if flock(fd, LOCK_EX | LOCK_NB) == 0 {
@@ -84,7 +87,7 @@ public final class AppGroupFileLock: AuthLock, @unchecked Sendable {
         guard code == EWOULDBLOCK else {
           throw AuthStoreError.lockFailed("flock(LOCK_EX|LOCK_NB) failed with errno \(code)")
         }
-        if Date() >= deadline {
+        if DispatchTime.now() >= monotonicDeadline {
           throw AuthStoreError.lockTimedOut
         }
         usleep(25_000)

@@ -734,8 +734,20 @@ describe('DriveTransferManager', () => {
     await writeFile(path.join(storage.layout.tusStagingDir, 'upl_cell_wait_1.upload'), 'x');
     await manager.onNetworkKindChange('cellular');
     expect((await uploadStore.getUploadJob(cellularHeld.id))?.status).toBe('waiting_wifi');
+    // The switch returns at once; the released upload then runs on its own.
+    const cellularDone = new Promise<void>((resolve) => {
+      const unsubscribe = manager.subscribe(() => {
+        void uploadStore.getUploadJob(cellularHeld.id).then((job) => {
+          if (job?.status === 'completed') {
+            unsubscribe();
+            resolve();
+          }
+        });
+      });
+    });
     await manager.setAllowCellularLargeTransfers(true);
     expect(manager.getAllowCellularLargeTransfers()).toBe(true);
+    await cellularDone;
     expect((await uploadStore.getUploadJob(cellularHeld.id))?.status).toBe('completed');
     await manager.setAllowCellularLargeTransfers(false);
     network = 'wifi';

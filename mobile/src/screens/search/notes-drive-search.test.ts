@@ -10,6 +10,9 @@ import {
   EMPTY_NOTES_FILTERS,
   filterOfflineDriveResults,
   normalizeOfflineDriveHit,
+  parseOfflineDriveQuery,
+  parseOfflineNotesQuery,
+  pickNoteTagChips,
   sortNoteResults,
   type UnifiedNoteResultItem,
 } from './notes-drive-search';
@@ -147,6 +150,32 @@ describe('Notes & Drive search helpers', () => {
     });
     const folderLink = parseOutpostLink(buildDriveResultLink({ itemId: 'itm_dir1', kind: 'folder', parentId: null }));
     expect(folderLink).toMatchObject({ type: 'workspace-item', built: true, target: { kind: 'drive-file', id: 'itm_dir1', isFolder: true } });
+  });
+});
+
+describe('Notes tag chips and typed operators offline', () => {
+  it('offers the Workspace tags before anything is typed, active tag first, and result tags once there are results', () => {
+    expect(pickNoteTagChips([], ['travel', 'Work', 'travel', '#home'], null)).toEqual(['travel', 'work', 'home']);
+    expect(pickNoteTagChips([], ['travel', 'work'], 'work')).toEqual(['work', 'travel']);
+    const withTags = { tags: ['ferry'] } as unknown as UnifiedNoteResultItem;
+    expect(pickNoteTagChips([withTags], ['travel'], null)).toEqual(['ferry']);
+  });
+
+  it.each([
+    ['harbor #travel', { text: 'harbor', tag: 'travel' }],
+    ['#Travel/Boats', { text: '', tag: 'travel/boats' }],
+    ['ferry times', { text: 'ferry times', tag: null }],
+    ['issue#12 notes', { text: 'issue#12 notes', tag: null }],
+  ])('reads %j as text plus tag', (raw, expected) => {
+    expect(parseOfflineNotesQuery(raw)).toEqual(expected);
+  });
+
+  it.each([
+    ['invoice is:starred', { text: 'invoice', starred: true }],
+    ['IS:STARRED', { text: '', starred: true }],
+    ['is:starredish plans', { text: 'is:starredish plans', starred: false }],
+  ])('reads %j for Drive', (raw, expected) => {
+    expect(parseOfflineDriveQuery(raw)).toEqual(expected);
   });
 });
 

@@ -46,7 +46,9 @@ import {
   createDurableWave2StagingStore,
   createOfflineNotesHydrator,
   DEVICE_SETTING_KEYS,
+  hydrateQueryClientFromCache,
   openMobileStorage,
+  persistQueryToCache,
   type MobileStorage,
 } from '../../src/storage';
 import {
@@ -248,7 +250,7 @@ describe('Wave 3 cross-App smoke against a live outpost (#1158)', () => {
     assert.equal(filtered.drive.items.some((item) => item.itemId === driveFile.id), false);
   });
 
-  it('one background refresh catches up, refreshes changed Note text, flushes a safe change and runs the send pass', async () => {
+  it('one background refresh catches up, refreshes a restored Tasks list and changed Note text, flushes a safe change and runs the send pass', async () => {
     const authSession = createAuthSession(server.baseUrl, session);
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     const hydrator = createOfflineNotesHydrator({
@@ -270,6 +272,18 @@ describe('Wave 3 cross-App smoke against a live outpost (#1158)', () => {
         params: { path: { id: note.id }, header: { 'If-Match': current.etag } },
         body: { content: 'Take the harbor ferry at 7:40 instead. #travel' },
       }),
+    );
+
+    // A Tasks list an earlier session saved to cache.db, restored at launch with
+    // no screen open (no fetch function), then a Task added on "another device".
+    const tasksKey = ['tasks', 'list', 'all', 'UTC'] as const;
+    const earlier = new QueryClient();
+    earlier.setQueryData(tasksKey, []);
+    assert.ok(await persistQueryToCache(earlier, storage.cache, tasksKey));
+    earlier.clear();
+    await hydrateQueryClientFromCache(queryClient, storage.cache);
+    requireData(
+      await session.apiClient.POST('/api/v1/tasks', { body: { title: 'Check the ferry timetable' } }),
     );
 
     const wave2Staging = createDurableWave2StagingStore({ durableStore: storage.durable });
@@ -333,11 +347,28 @@ describe('Wave 3 cross-App smoke against a live outpost (#1158)', () => {
           },
           read_prefetch: async ({ signal }) => {
             ran.push('read_prefetch');
-            await runBackgroundReadPrefetch({
+            // The app's fetch code imports React Native, so this reads the same
+            // endpoint the Tasks screen does (GET /api/v1/tasks, view=board for All).
+            const prefetched = await runBackgroundReadPrefetch({
               queryClient,
               signal,
+              fetcherFor: (key) =>
+                key[0] === 'tasks'
+                  ? async (fetchSignal) =>
+                      requireData(
+                        await session.apiClient.GET('/api/v1/tasks', {
+                          signal: fetchSignal,
+                          params: { query: { view: 'board', timezone: 'UTC', limit: 200 } },
+                        }),
+                      ).items ?? []
+                  : null,
+              onRefreshed: async (key) => {
+                await persistQueryToCache(queryClient, storage.cache, key);
+              },
               waitForNotesText: () => hydrator.waitForIdle(),
             });
+            assert.deepEqual(prefetched.failedKeys, []);
+            assert.deepEqual(prefetched.refreshedKeys, [tasksKey]);
           },
           pending_flush: async () => {
             ran.push('pending_flush');
@@ -359,6 +390,17 @@ describe('Wave 3 cross-App smoke against a live outpost (#1158)', () => {
         ],
       );
       assert.equal(result.taskResult, 'success');
+
+      // The restored Tasks list was refreshed and saved back to cache.db, so the
+      // next cold start shows the new Task offline.
+      const reopened = new QueryClient();
+      try {
+        await hydrateQueryClientFromCache(reopened, storage.cache);
+        const savedTasks = reopened.getQueryData<readonly { title: string }[]>(tasksKey) ?? [];
+        assert.ok(savedTasks.some((t) => t.title === 'Check the ferry timetable'));
+      } finally {
+        reopened.clear();
+      }
 
       // Changed Note text is on the device for offline reading and search.
       const offline = await storage.cache.withDatabase((db) =>

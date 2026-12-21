@@ -131,6 +131,19 @@ function createWave3ApiClient() {
           response: new Response(null, { status: 200 }),
         };
       }
+      if (url === '/api/v1/notes/tags') {
+        return {
+          data: {
+            items: [
+              { path: 'travel', count: 4 },
+              { path: 'home', count: 2 },
+            ],
+            has_more: false,
+            next_cursor: null,
+          },
+          response: new Response(null, { status: 200 }),
+        };
+      }
       if (url === '/api/v1/drive/search') {
         let items = DRIVE_HITS;
         if (String(query.q ?? '').includes('is:starred')) {
@@ -294,6 +307,30 @@ describe('Wave 3 Unified Search: Notes & Drive (#1158)', () => {
     ).toBe(true);
   });
 
+  it('offers the Workspace tags in the Notes scope before anything is typed, and a tag alone searches', async () => {
+    const { client, getCalls } = createWave3ApiClient();
+    await renderSearch({ apiClient: client, cacheStore });
+
+    await fireEvent.press(screen.getByTestId('unified-search-scope-notes'));
+    await waitFor(() => {
+      expect(screen.getByTestId('unified-search-filter-note-tag-travel')).toBeTruthy();
+      expect(screen.getByTestId('unified-search-filter-note-tag-home')).toBeTruthy();
+    });
+    await fireEvent.press(screen.getByTestId('unified-search-filter-note-tag-travel'));
+    await waitFor(() => {
+      expect(screen.getByTestId('unified-search-note-hit-itm_note_kyoto')).toBeTruthy();
+    });
+    expect(
+      getCalls.some(
+        (c) =>
+          c.url === '/api/v1/notes/search' &&
+          c.query.q === undefined &&
+          Array.isArray(c.query.tag) &&
+          c.query.tag[0] === 'travel',
+      ),
+    ).toBe(true);
+  });
+
   it('opens Note and Drive results through the in-app overlay stack and records them as recently opened', async () => {
     const { client } = createWave3ApiClient();
     const onClose = jest.fn();
@@ -397,6 +434,20 @@ describe('Wave 3 Unified Search: Notes & Drive (#1158)', () => {
     await waitFor(() => {
       expect(screen.getByTestId('unified-search-mail-hit-msg_ferry')).toBeTruthy();
       expect(screen.queryByTestId('unified-search-note-hit-itm_note_offline')).toBeNull();
+    });
+
+    // Typed operators work offline too: `#travel` filters Notes by tag, `is:starred` Drive by star.
+    await fireEvent.changeText(screen.getByTestId('unified-search-input'), '#travel');
+    await waitFor(() => {
+      expect(screen.getByTestId('unified-search-note-hit-itm_note_offline')).toBeTruthy();
+    });
+    // The note's text matches "rope", but it is not tagged #home.
+    await fireEvent.changeText(screen.getByTestId('unified-search-input'), 'rope #home');
+    await screen.findByText('No matching results');
+    expect(screen.queryByTestId('unified-search-note-hit-itm_note_offline')).toBeNull();
+    await fireEvent.changeText(screen.getByTestId('unified-search-input'), 'tickets is:starred');
+    await waitFor(() => {
+      expect(screen.getByTestId('unified-search-drive-hit-itm_drive_offline')).toBeTruthy();
     });
 
     // Offline Drive chips filter cached items the same way.

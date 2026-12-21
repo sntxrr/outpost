@@ -9,6 +9,7 @@ import { createNodeSqliteDriver, createNodeStorageFilesystem } from '../storage/
 import type { BackgroundAuthSession } from './background-mail-send';
 import {
   BACKGROUND_REFRESH_LOCK_TIMEOUT_MS,
+  createBackgroundReplayGate,
   isSafeBackgroundReplay,
   runBackgroundRefresh,
   type BackgroundRefreshConditions,
@@ -282,6 +283,69 @@ describe('isSafeBackgroundReplay', () => {
     [CALENDAR_PENDING_ACTIONS.EVENT_DELETE, { serverEventId: 'evt_2', hasExternalAttendees: true }, false],
   ])('%s %j -> %s', (action, payload, expected) => {
     expect(isSafeBackgroundReplay({ action, payload })).toBe(expected);
+  });
+});
+
+describe('createBackgroundReplayGate', () => {
+  const send = { action: MAIL_PENDING_ACTIONS.DRAFT_SEND, payload: {} };
+  const noteSave = { action: NOTE_PENDING_ACTIONS.NOTE_SAVE, payload: {} };
+
+  function gateWith(foreground: { value: boolean }) {
+    const resume = jest.fn();
+    const gate = createBackgroundReplayGate({ isForeground: () => foreground.value, resume });
+    return { gate, resume };
+  }
+
+  it('replays everything when no wakeup is running', () => {
+    const { gate } = gateWith({ value: false });
+    expect(gate.filter(send)).toBe(true);
+    expect(gate.isActive()).toBe(false);
+  });
+
+  it('holds back sends during a wakeup and replays them once the app is in front', () => {
+    const foreground = { value: false };
+    const { gate, resume } = gateWith(foreground);
+    gate.begin();
+    expect(gate.filter(noteSave)).toBe(true);
+    expect(gate.filter(send)).toBe(false);
+    gate.end();
+    // Still in the background: nothing resumes yet.
+    expect(resume).not.toHaveBeenCalled();
+    foreground.value = true;
+    gate.onForeground();
+    expect(resume).toHaveBeenCalledTimes(1);
+    expect(gate.filter(send)).toBe(true);
+    gate.onForeground();
+    expect(resume).toHaveBeenCalledTimes(1);
+  });
+
+  it('lets everything through while the app is in front, even mid-wakeup', () => {
+    const { gate, resume } = gateWith({ value: true });
+    gate.begin();
+    expect(gate.filter(send)).toBe(true);
+    gate.end();
+    expect(resume).not.toHaveBeenCalled();
+  });
+
+  it('stays closed until a flush the wakeup started has settled, even after the wakeup ends', async () => {
+    const foreground = { value: false };
+    const { gate, resume } = gateWith(foreground);
+    let finishFlush: () => void = () => undefined;
+    gate.begin();
+    const flushing = gate.track(
+      new Promise<void>((resolve) => {
+        finishFlush = resolve;
+      }),
+    );
+    gate.end();
+    expect(gate.filter(send)).toBe(false);
+    foreground.value = true;
+    gate.onForeground();
+    // In front, sends pass again; the held row resumes once the flush settles.
+    expect(resume).not.toHaveBeenCalled();
+    finishFlush();
+    await flushing;
+    expect(resume).toHaveBeenCalledTimes(1);
   });
 });
 

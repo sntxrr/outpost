@@ -71,7 +71,18 @@ class OutpostAuthStoreCore(
   fun refresh(options: RefreshOptions = RefreshOptions()): RefreshResult {
     val timeoutMs = options.lockTimeoutMs ?: return lock.withLock { performLockedRefresh(options) }
     // A background refresh that finds another refresh in progress skips instead of queueing.
-    if (!lock.tryLock(timeoutMs, TimeUnit.MILLISECONDS)) {
+    val acquired = try {
+      lock.tryLock(timeoutMs, TimeUnit.MILLISECONDS)
+    } catch (_: InterruptedException) {
+      // The OS cancelled the background work while it waited. Keep the interrupt
+      // for the caller and report a skip, never a failed refresh.
+      Thread.currentThread().interrupt()
+      return RefreshResult.TransientError(
+        message = "Background refresh was cancelled while waiting for another refresh.",
+        errorCode = "lock_timeout"
+      )
+    }
+    if (!acquired) {
       return RefreshResult.TransientError(
         message = "Another refresh is in progress; skipped this refresh.",
         errorCode = "lock_timeout"

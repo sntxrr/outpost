@@ -96,6 +96,8 @@ export function StorageScreen({
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [allowCellular, setAllowCellular] = useState(false);
   const [savingCellular, setSavingCellular] = useState(false);
+  // The switch waits for the saved choice, so an early tap cannot be overwritten by it.
+  const [cellularLoaded, setCellularLoaded] = useState(false);
 
   const loadUsage = useCallback(async () => {
     if (!storage) {
@@ -152,7 +154,12 @@ export function StorageScreen({
           setAllowCellular(saved);
         }
       })
-      .catch(() => undefined);
+      .catch(() => undefined)
+      .finally(() => {
+        if (!cancelled) {
+          setCellularLoaded(true);
+        }
+      });
     return () => {
       cancelled = true;
     };
@@ -170,7 +177,7 @@ export function StorageScreen({
       await clearRebuildableCache({ storage, queryClient });
       setBreakdown(await loadStorageBreakdown(storage));
       setClearStatus(
-        'Cache cleared. Your sign-in, offline changes and Available Offline files were kept.',
+        'Cache cleared. Your sign-in, offline changes and Available Offline files were kept. Note text for offline reading downloads again.',
       );
     } catch (error) {
       setErrorMessage(errorText(error, 'Could not clear the cache.'));
@@ -208,7 +215,7 @@ export function StorageScreen({
 
   const handleToggleCellular = useCallback(
     async (next: boolean) => {
-      if (!deviceSettings || savingCellular) {
+      if (!deviceSettings || savingCellular || !cellularLoaded) {
         return;
       }
       const previous = allowCellular;
@@ -216,16 +223,19 @@ export function StorageScreen({
       setSavingCellular(true);
       setErrorMessage(null);
       try {
+        // Saved first: if this fails, nothing changed anywhere and the switch flips back.
         await deviceSettings.setBoolean(DEVICE_SETTING_KEYS.allowCellularLargeTransfers, next);
-        await transferManager?.setAllowCellularLargeTransfers(next);
       } catch (error) {
         setAllowCellular(previous);
         setErrorMessage(errorText(error, 'Could not save this setting.'));
-      } finally {
         setSavingCellular(false);
+        return;
       }
+      // Only flips the policy and starts held transfers; never waits for them.
+      await transferManager?.setAllowCellularLargeTransfers(next).catch(() => undefined);
+      setSavingCellular(false);
     },
-    [deviceSettings, savingCellular, allowCellular, transferManager],
+    [deviceSettings, savingCellular, cellularLoaded, allowCellular, transferManager],
   );
 
   const offlineItemCount = breakdown?.availableOfflineItemCount ?? 0;
@@ -530,7 +540,7 @@ export function StorageScreen({
                 <Switch
                   testID="storage-cellular-switch"
                   value={allowCellular}
-                  disabled={savingCellular || !deviceSettings}
+                  disabled={savingCellular || !deviceSettings || !cellularLoaded}
                   onValueChange={(next) => void handleToggleCellular(next)}
                   accessibilityLabel="Allow large transfers over cellular"
                   trackColor={{ false: colors.borderHairline, true: colors.accent }}

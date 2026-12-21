@@ -74,7 +74,7 @@ Run Checks 1–8 on all three devices unless a check says otherwise, then post t
 
 **Goal:** after the phone has been locked for a while, opening the app shows fresh Inbox, Calendar, Tasks, `Scratchpad` and changed Note text right away, even before the network answers, and edits made offline have been sent.
 
-Leave the app in the background rather than force-quitting it. If the OS has fully closed the app, a background run only sends changes and queued mail; the reads wait until the app opens, because refreshing them without the open screens would skip over updates those screens need. The OS decides when background work runs. On iOS, you can force a run from Xcode: pause the app in the debugger and run `e -l objc -- (void)[[BGTaskScheduler sharedScheduler] _simulateLaunchForTaskWithIdentifier:@"com.expo.modules.backgroundtask.processing"]`, then resume ([Apple: Starting and Terminating Tasks During Development](https://developer.apple.com/documentation/backgroundtasks/starting-and-terminating-tasks-during-development)). Otherwise leave the phone locked and charging for at least an hour. On Android, leave it locked for at least an hour.
+Leave the app in the background rather than force-quitting it. If the OS has closed the app on its own, a background run still refreshes the saved lists, `Scratchpad` and changed Note text and sends changes; only the sync catch-up waits for the app to open. Run this check both ways if you can: once soon after locking, and once the next morning. The OS decides when background work runs. On iOS, you can force a run from Xcode: pause the app in the debugger and run `e -l objc -- (void)[[BGTaskScheduler sharedScheduler] _simulateLaunchForTaskWithIdentifier:@"com.expo.modules.backgroundtask.processing"]`, then resume ([Apple: Starting and Terminating Tasks During Development](https://developer.apple.com/documentation/backgroundtasks/starting-and-terminating-tasks-during-development)). Otherwise leave the phone locked and charging for at least an hour. On Android, leave it locked for at least an hour.
 
 ### Procedure
 
@@ -142,7 +142,7 @@ Leave the app in the background rather than force-quitting it. If the OS has ful
 1. Open `Unified Search` and search for a word that appears in a Note, a Drive file name, an email, an event and a Task. Switch between all six scopes (`All`, `Email`, `Contacts`, `Calendar`, `Tasks`, `Notes`, `Drive`). Use the Notes tag and sort chips and the Drive file type and Starred chips. Tap results from each App.
 2. Turn on airplane mode and search again. A **"Offline: results from this device"** section should show matches from Notes text, Drive and Mail snippets, with no error banner.
 3. **Reconnect after airplane cycles:** turn airplane mode on and off five times in a row, waiting a few seconds each time. After the last cycle the offline banner should clear and new mail from the web app should arrive without restarting the app.
-4. **Storage:** open `Settings → Storage`. Check that the lines for Automatic cache, Notes offline text, Available Offline and Total storage show sizes that make sense. Tap **Clear cache**: the cache size drops, offline Notes text and Available Offline files stay. Tap **Remove offline copies**, cancel once, then confirm: Available Offline goes to zero and those files no longer open in airplane mode.
+4. **Storage:** open `Settings → Storage`. Check that the lines for Automatic cache, Notes offline text, Available Offline and Total storage show sizes that make sense. Tap **Clear cache**: the cache size drops, Available Offline files stay, and Notes offline text drops then refills as the app downloads it again (stay online for this). Tap **Remove offline copies**, cancel once, then confirm: Available Offline goes to zero and those files no longer open in airplane mode.
 5. **Security:** open `Settings → Security` and turn **Allow optional external lookups** off. Reload the web app's privacy settings: it should be off there too. Turn it back on. Ask the Admin to turn external lookups off for the Instance: the switch should be locked off with "Turned off by your Admin for this Instance."
 6. **Move to folder sheet:** in an email, open **Move to folder**. The sheet should close by swiping down or tapping outside, with no extra X button.
 
@@ -151,7 +151,7 @@ Leave the app in the background rather than force-quitting it. If the OS has ful
 - [ ] All seven scopes return results, and every result opens in the right App.
 - [ ] Offline search returns local Notes, Drive and Mail results without an error.
 - [ ] The app reconnects on its own after repeated airplane mode cycles.
-- [ ] Storage lines add up, Clear cache keeps offline Notes and files, and Remove offline copies asks first.
+- [ ] Storage lines add up, Clear cache keeps Available Offline files and Note text comes back, and Remove offline copies asks first.
 - [ ] External lookups sync to the web, and the Admin's setting locks it off.
 
 ---

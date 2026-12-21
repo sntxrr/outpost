@@ -362,7 +362,7 @@ describe('Settings -> SecurityScreen & security-service', () => {
       }
     });
 
-    it('explains that lookups stay on when an older server has no such setting', async () => {
+    it('replaces the switch with the server version it needs when an older server has no such setting', async () => {
       const server = createPrefsServer({
         capabilities: ['mobile_oauth'],
         adminAllowed: true,
@@ -370,9 +370,9 @@ describe('Settings -> SecurityScreen & security-service', () => {
       });
       const queryClient = await renderWithQueries(server.apiClient);
       try {
-        await screen.findByTestId('security-external-lookups-unsupported-note');
-        expect(switchProps().value).toBe(true);
-        expect(switchProps().disabled).toBe(true);
+        const note = await screen.findByTestId('security-external-lookups-unsupported-note');
+        expect(note).toHaveTextContent(/^Needs Outpost server .+ or later/);
+        expect(screen.queryByTestId('security-external-lookups-switch')).toBeNull();
       } finally {
         queryClient.clear();
       }

@@ -104,7 +104,6 @@ import {
 import {
   buildDriveResultLink,
   buildNoteResultLink,
-  collectNoteTagChips,
   DRIVE_TYPE_FILTER_OPTIONS,
   EMPTY_DRIVE_FILTERS,
   EMPTY_NOTES_FILTERS,
@@ -115,6 +114,9 @@ import {
   normalizeOnlineNoteHit,
   NOTES_SORT_OPTIONS,
   buildOnlineDriveQuery,
+  parseOfflineDriveQuery,
+  parseOfflineNotesQuery,
+  pickNoteTagChips,
   searchDriveOnline,
   searchNotesOnline,
   sortNoteResults,
@@ -123,6 +125,7 @@ import {
   type UnifiedDriveResultItem,
   type UnifiedNoteResultItem,
 } from './notes-drive-search';
+import { fetchNoteTags, NOTES_QUERY_KEYS } from '../notes/notes-queries';
 import {
   ALL_SCOPE_PREVIEW_LIMIT,
   buildCalendarEventOverlayTarget,
@@ -1012,6 +1015,10 @@ export function UnifiedSearchScreen({
       const offlineNotesFilters = scope === 'notes' ? notesFilters : EMPTY_NOTES_FILTERS;
       const offlineDriveFilters = scope === 'drive' ? driveFilters : EMPTY_DRIVE_FILTERS;
       const driveTypeFilter = offlineDriveFilters.type;
+      // Typed operators work offline too, like the server reads them online.
+      const offlineNotesQuery = parseOfflineNotesQuery(settledQuery);
+      const offlineNoteTag = offlineNotesFilters.tag ?? offlineNotesQuery.tag;
+      const offlineDriveQuery = parseOfflineDriveQuery(settledQuery);
 
       const [mailRes, contactsRes, calendarRes, tasksRes, notesRes, driveRes] = await Promise.all([
         unifiedScope === 'all' || unifiedScope === 'mail'
@@ -1076,14 +1083,14 @@ export function UnifiedSearchScreen({
             }).then((r) => r.tasks)
           : Promise.resolve([]),
         unifiedScope === 'all' || unifiedScope === 'notes'
-          ? searchOfflineUnified(cacheStore, settledQuery.trim(), {
+          ? searchOfflineUnified(cacheStore, offlineNotesQuery.text, {
               scope: 'notes',
               notesLimit: limit,
-              notes: offlineNotesFilters.tag ? { tag: offlineNotesFilters.tag } : undefined,
+              notes: offlineNoteTag ? { tag: offlineNoteTag } : undefined,
             }).then((r) => r.notes)
           : Promise.resolve([]),
         unifiedScope === 'all' || unifiedScope === 'drive'
-          ? searchOfflineUnified(cacheStore, settledQuery.trim(), {
+          ? searchOfflineUnified(cacheStore, offlineDriveQuery.text, {
               scope: 'drive',
               // Folders have their own `kind`; other file types are matched after FTS5.
               driveLimit:
@@ -1091,7 +1098,7 @@ export function UnifiedSearchScreen({
                   ? limit * OFFLINE_DRIVE_TYPE_OVERFETCH
                   : limit,
               drive: {
-                ...(offlineDriveFilters.starred ? { starredOnly: true } : {}),
+                ...(offlineDriveFilters.starred || offlineDriveQuery.starred ? { starredOnly: true } : {}),
                 ...(driveTypeFilter === 'folder' ? { kind: 'folder' as const } : {}),
                 ...(driveTypeFilter && driveTypeFilter !== 'folder' ? { kind: 'file' as const } : {}),
               },
@@ -1324,9 +1331,22 @@ export function UnifiedSearchScreen({
     [activeExtraDrive, isOffline, offlineDriveHits, onlineDriveHits],
   );
 
+  // The Workspace's tags (same query as the Notes screen), so the Notes scope
+  // offers tag chips before anything is typed.
+  const noteTagsQuery = useQuery({
+    queryKey: NOTES_QUERY_KEYS.tags,
+    enabled: scope === 'notes' && Boolean(apiClient) && !isOffline,
+    queryFn: ({ signal }) => fetchNoteTags(apiClient!, signal),
+  });
+  const workspaceNoteTags = noteTagsQuery.data;
   const noteTagChips = useMemo(
-    () => collectNoteTagChips(noteItems, notesFilters.tag),
-    [noteItems, notesFilters.tag],
+    () =>
+      pickNoteTagChips(
+        noteItems,
+        (workspaceNoteTags ?? []).map((t) => t.tag),
+        notesFilters.tag,
+      ),
+    [noteItems, workspaceNoteTags, notesFilters.tag],
   );
 
   const onlineErrors = onlineUnifiedQuery.data?.errors;

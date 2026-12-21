@@ -94,7 +94,8 @@ import {
   registerMailReplayRules,
   registerNoteReplayRules,
   registerTaskReplayRules,
-  isSafeBackgroundReplay,
+  BACKGROUND_REFRESH_LOCK_TIMEOUT_MS,
+  createBackgroundReplayGate,
   setActiveBackgroundMailSendProvider,
   setActiveBackgroundRefreshProvider,
   unregisterBackgroundMailSendTask,
@@ -127,7 +128,6 @@ import {
   type BinaryFileStore,
   type DurableMailStagingStore,
   type DurableNotesStagingStore,
-  type PendingChangeRecord,
   type DurableWave2StagingStore,
   type MobileStorage,
   type OfflineNotesHydrator,
@@ -838,6 +838,8 @@ export function RootProviders({
   const liveStorageRef = useRef<MobileStorage | null>(null);
   const liveAutomaticFileCacheRef = useRef<AutomaticFileCache | null>(null);
   const liveNotesHydratorRef = useRef<OfflineNotesHydrator | null>(null);
+  // The signed-in API client for background refresh steps (set once it exists).
+  const wiredApiClientRef = useRef<OutpostApiClient | null>(null);
   const liveDriveTransferManagerRef = useRef<DriveTransferManager | null>(null);
   const [liveDriveTransferManager, setLiveDriveTransferManager] =
     useState<DriveTransferManager | null>(null);
@@ -1393,6 +1395,10 @@ export function RootProviders({
   const effectiveApiClient =
     providedApiClient !== undefined ? providedApiClient : wiredApiClient;
 
+  useEffect(() => {
+    wiredApiClientRef.current = wiredApiClient;
+  }, [wiredApiClient]);
+
   // L2: Retry credential unlock when phone booted before first unlock
   // (`temporarily_unavailable`), both on manual tap and automatically on foreground resume.
   const retryCredentialUnlock = useCallback(async () => {
@@ -1835,6 +1841,7 @@ export function RootProviders({
     let openedStorage: MobileStorage | null = null;
     let automaticFileCache: AutomaticFileCache | null = null;
     let detachAuthImageRebuild: (() => void) | null = null;
+    let detachHeldBackResume: (() => void) | null = null;
     let mailStagingStore: DurableMailStagingStore | null = null;
     let wave2StagingStore: DurableWave2StagingStore | null = null;
     let notesStagingStore: DurableNotesStagingStore | null = null;
@@ -2022,15 +2029,21 @@ export function RootProviders({
         adapter: notificationsAdapter,
       });
 
-      // Set only while a background wakeup flushes, so that pass replays safe,
-      // non-sending changes alone; queued mail goes through the send pass.
-      let backgroundReplayFilter: ((record: PendingChangeRecord) => boolean) | null = null;
+      // While a background wakeup runs (and until its flush settles), this queue
+      // replays only safe, non-sending changes; the rest replays once the app is
+      // in front again. Queued mail goes through the send pass.
+      const backgroundGate = createBackgroundReplayGate({
+        isForeground: () => foregroundLifecycleSource.getState() === 'foreground',
+        resume: () => {
+          void queueEngine?.flush().catch(() => undefined);
+        },
+      });
       queueEngine = createPendingChangesEngine({
         instanceUrl: signedInInstanceUrl,
         durableStore: storage.durable,
         cacheStore: storage.cache,
         registry: queueRegistry,
-        replayFilter: (record) => (backgroundReplayFilter ? backgroundReplayFilter(record) : true),
+        replayFilter: backgroundGate.filter,
         authSession: engineAuthSession,
         reachability: reachabilityTracker,
         fetchImpl,
@@ -2150,6 +2163,12 @@ export function RootProviders({
         };
       });
 
+      detachHeldBackResume = foregroundLifecycleSource.subscribe((next) => {
+        if (next === 'foreground') {
+          backgroundGate.onForeground();
+        }
+      });
+
       // Unified background refresh (#1158): while this runtime is in memory, each
       // wakeup also catches up on server changes, refreshes the text the User sees
       // first, and flushes Pending Changes before the queued-mail send pass.
@@ -2158,6 +2177,18 @@ export function RootProviders({
           return null;
         }
         return {
+          begin: () => {
+            backgroundGate.begin();
+            // Sign-in refreshes started by this wakeup's requests (token reads,
+            // 401 retries) give up after 3 seconds; the app in front waits as usual.
+            liveAuthStore.setDefaultLockTimeout?.(() =>
+              backgroundGate.isActive() ? BACKGROUND_REFRESH_LOCK_TIMEOUT_MS : undefined,
+            );
+          },
+          end: () => {
+            backgroundGate.end();
+            liveAuthStore.setDefaultLockTimeout?.(null);
+          },
           steps: {
             delta_catch_up: async ({ signal, authSession }) => {
               const result = await runDeltaCatchUp({
@@ -2181,21 +2212,58 @@ export function RootProviders({
               }
             },
             read_prefetch: async ({ signal }) => {
-              await runBackgroundReadPrefetch({
+              const apiClient = wiredApiClientRef.current;
+              const stagingStore = notesStagingStore;
+              const [{ createBackgroundPrefetchFetchers }, scratchpad] = await Promise.all([
+                import('../sync/background-prefetch-fetchers'),
+                import('../notes/scratchpad-session'),
+              ]);
+              const result = await runBackgroundReadPrefetch({
                 queryClient,
                 signal,
+                fetcherFor: apiClient
+                  ? createBackgroundPrefetchFetchers({ apiClient, cacheStore: storage.cache, queryClient })
+                  : undefined,
+                refreshScratchpad:
+                  apiClient && stagingStore
+                    ? async () => {
+                        // The same shared session the Scratchpad and Workbench use.
+                        await scratchpad
+                          .getSharedScratchpadSession({
+                            engine: activeQueue,
+                            stagingStore,
+                            transport: scratchpad.createApiScratchpadTransport(apiClient),
+                            cache: scratchpad.createCacheScratchpadOfflineCache(storage.cache),
+                          })
+                          .refresh();
+                      }
+                    : undefined,
                 waitForNotesText: async () => {
                   await liveNotesHydratorRef.current?.waitForIdle();
                 },
               });
-            },
-            pending_flush: async () => {
-              backgroundReplayFilter = isSafeBackgroundReplay;
-              try {
-                await activeQueue.flush();
-              } finally {
-                backgroundReplayFilter = null;
+              if (result.failedKeys.length > 0) {
+                throw new Error(`Background prefetch could not refresh ${result.failedKeys.length} item(s).`);
               }
+            },
+            pending_flush: async ({ signal }) => {
+              // The gate stays closed until this flush has really settled, even
+              // if the OS ends the wakeup first.
+              const flushing = backgroundGate.track(activeQueue.flush());
+              await new Promise<void>((resolve, reject) => {
+                const onAbort = () => resolve();
+                signal.addEventListener('abort', onAbort, { once: true });
+                flushing.then(
+                  () => {
+                    signal.removeEventListener('abort', onAbort);
+                    resolve();
+                  },
+                  (error: unknown) => {
+                    signal.removeEventListener('abort', onAbort);
+                    reject(error instanceof Error ? error : new Error(String(error)));
+                  },
+                );
+              });
             },
           },
         };
@@ -2223,6 +2291,8 @@ export function RootProviders({
 
         setActiveBackgroundMailSendProvider(null);
         setActiveBackgroundRefreshProvider(null);
+        detachHeldBackResume?.();
+        detachHeldBackResume = null;
         detachAuthImageRebuild?.();
         detachAuthImageRebuild = null;
         detachWaitingReminder?.();

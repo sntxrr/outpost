@@ -326,3 +326,68 @@ export async function readDeviceBackgroundConditions(): Promise<BackgroundRefres
     lowPowerMode: battery?.lowPowerMode ?? false,
   };
 }
+
+export interface BackgroundReplayGate {
+  /** The live queue's `replayFilter`. */
+  readonly filter: (record: Pick<PendingChangeRecord, 'action' | 'payload'>) => boolean;
+  /** `true` while a wakeup runs (or its flush settles) and the app is not in front. */
+  readonly isActive: () => boolean;
+  readonly begin: () => void;
+  readonly end: () => void;
+  /** Keeps the gate closed until `work` settles, even past `end()`. */
+  readonly track: <T>(work: Promise<T>) => Promise<T>;
+  /** Call when the app comes to the front. */
+  readonly onForeground: () => void;
+}
+
+/**
+ * Gate for the live queue during a background wakeup. While the wakeup runs, and
+ * until any flush it started has settled, only safe, non-sending changes replay,
+ * even when catch-up brings the connection back and wakes the queue mid-run.
+ * Rows it holds back replay (`resume`) as soon as the app is in front again with
+ * no wakeup running.
+ */
+export function createBackgroundReplayGate(options: {
+  readonly isForeground: () => boolean;
+  readonly resume: () => void;
+}): BackgroundReplayGate {
+  let windowOpen = false;
+  let tracked = 0;
+  let heldBack = false;
+
+  const isActive = () => (windowOpen || tracked > 0) && !options.isForeground();
+  const maybeResume = () => {
+    if (!heldBack || windowOpen || tracked > 0 || !options.isForeground()) {
+      return;
+    }
+    heldBack = false;
+    options.resume();
+  };
+
+  return {
+    filter: (record) => {
+      if (!isActive() || isSafeBackgroundReplay(record)) {
+        return true;
+      }
+      heldBack = true;
+      return false;
+    },
+    isActive,
+    begin: () => {
+      windowOpen = true;
+    },
+    end: () => {
+      windowOpen = false;
+      maybeResume();
+    },
+    track: (work) => {
+      tracked += 1;
+      return work.finally(() => {
+        tracked -= 1;
+        maybeResume();
+      });
+    },
+    onForeground: maybeResume,
+  };
+}
+

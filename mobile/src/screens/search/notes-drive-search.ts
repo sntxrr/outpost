@@ -293,12 +293,51 @@ export function sortNoteResults(
   return copy;
 }
 
-export function noteMatchesTag(item: Pick<UnifiedNoteResultItem, 'tags'>, tag: string): boolean {
-  const wanted = tag.trim().replace(/^#+/, '').toLowerCase();
-  return item.tags.some((raw) => {
-    const t = raw.trim().replace(/^#+/, '').toLowerCase();
-    return t === wanted || t.startsWith(`${wanted}/`);
-  });
+/**
+ * Tag chips for the Notes scope. With results, the tags they carry; before any
+ * search, the Workspace's most used tags, so a tag alone can start a search.
+ */
+export function pickNoteTagChips(
+  items: readonly UnifiedNoteResultItem[],
+  workspaceTags: readonly string[],
+  activeTag: string | null,
+  max: number = MAX_NOTE_TAG_CHIPS,
+): readonly string[] {
+  if (items.length > 0) {
+    return collectNoteTagChips(items, activeTag, max);
+  }
+  const active = activeTag?.trim().replace(/^#+/, '').toLowerCase() || null;
+  const ranked = workspaceTags
+    .map((tag) => tag.trim().replace(/^#+/, '').toLowerCase())
+    .filter((tag, index, all) => tag.length > 0 && all.indexOf(tag) === index && tag !== active);
+  return (active ? [active, ...ranked] : ranked).slice(0, Math.max(active ? 1 : 0, max));
+}
+
+const TYPED_TAG = /(^|\s)#([^\s#]+)/u;
+const TYPED_STARRED = /(^|\s)is:starred(?=\s|$)/giu;
+
+function collapseSpaces(text: string): string {
+  return text.replace(/\s+/g, ' ').trim();
+}
+
+/**
+ * Offline Notes search reads a typed `#tag` the way the server does: the tag
+ * filters, the rest is the text to match. Only the first tag is used.
+ */
+export function parseOfflineNotesQuery(rawQuery: string): { readonly text: string; readonly tag: string | null } {
+  const match = TYPED_TAG.exec(rawQuery);
+  if (!match) {
+    return { text: collapseSpaces(rawQuery), tag: null };
+  }
+  const tag = match[2]!.toLowerCase();
+  const text = collapseSpaces(rawQuery.slice(0, match.index) + ' ' + rawQuery.slice(match.index + match[0].length));
+  return { text, tag };
+}
+
+/** Offline Drive search reads a typed `is:starred` like the Starred chip. */
+export function parseOfflineDriveQuery(rawQuery: string): { readonly text: string; readonly starred: boolean } {
+  const starred = new RegExp(TYPED_STARRED.source, 'iu').test(rawQuery);
+  return { text: collapseSpaces(rawQuery.replace(TYPED_STARRED, ' ')), starred };
 }
 
 export function filterOfflineDriveResults(

@@ -19,7 +19,8 @@ describe('isBackgroundPrefetchTarget', () => {
     [['calendar', 'event', 'evt_1', ''], false],
     [['tasks', 'list', 'today', 'UTC'], true],
     [['tasks', 'paged', 'archive', 'UTC', 50], false],
-    [['scratchpad'], true],
+    // The Scratchpad has no query; it refreshes through its own session.
+    [['scratchpad'], false],
     [['drive', 'list', 'root'], false],
   ])('%j -> %s', (key, expected) => {
     expect(isBackgroundPrefetchTarget(key, NOW)).toBe(expected);
@@ -27,33 +28,22 @@ describe('isBackgroundPrefetchTarget', () => {
 });
 
 describe('runBackgroundReadPrefetch', () => {
-  it('refetches only text targets, Inbox as a single first page, and then waits for Note text', async () => {
+  it('refreshes text targets (restored ones through fetch code), Inbox as one fresh page, then Scratchpad and Note text', async () => {
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: Infinity } } });
     const calls: string[] = [];
     const inboxKey = ['mail', 'list', DEFAULT_INBOX_SELECTION_KEY, 'grouped', 'newest'];
+    const calendarKey = ['calendar', 'occurrences', '2026-12-14', '2026-12-21', 'UTC'];
     try {
-      await queryClient.fetchInfiniteQuery({
-        queryKey: inboxKey,
-        initialPageParam: 'p0',
-        getNextPageParam: (last: { next: string | null }) => last.next ?? undefined,
-        queryFn: async ({ pageParam }) => {
-          calls.push(`inbox:${String(pageParam)}`);
-          return { id: pageParam, next: pageParam === 'p0' ? 'p1' : null };
-        },
-      });
-      // The User scrolled to a second page.
+      // The User scrolled the Inbox to a second page.
       queryClient.setQueryData(inboxKey, {
-        pages: [
-          { id: 'p0', next: 'p1' },
-          { id: 'p1', next: null },
-        ],
-        pageParams: ['p0', 'p1'],
+        pages: [{ id: 'p0' }, { id: 'p1' }],
+        pageParams: [undefined, 'p1'],
       });
       await queryClient.fetchQuery({
         queryKey: ['tasks', 'list', 'today', 'UTC'],
         queryFn: async () => {
-          calls.push('tasks');
-          return [];
+          calls.push('tasks:screen');
+          return ['fresh task'];
         },
       });
       await queryClient.fetchQuery({
@@ -63,25 +53,107 @@ describe('runBackgroundReadPrefetch', () => {
           return [];
         },
       });
-      // A snapshot restored from cache.db has no fetch function yet and is skipped.
-      queryClient.setQueryData(['calendar', 'occurrences', '2026-12-14T00:00:00Z', '2026-12-21T00:00:00Z', 'UTC'], []);
+      // Restored from cache.db at launch: no screen has opened it in this run.
+      queryClient.setQueryData(calendarKey, { items: ['old event'], incomplete: false });
       calls.length = 0;
 
       const order: string[] = [];
+      const saved: unknown[] = [];
       const result = await runBackgroundReadPrefetch({
         queryClient,
         now: () => NOW,
+        fetcherFor: (key) => {
+          if (key[0] === 'mail') {
+            return async () => {
+              calls.push('inbox:fetcher');
+              return { pages: [{ id: 'fresh' }], pageParams: [undefined] };
+            };
+          }
+          if (key[0] === 'calendar') {
+            return async () => {
+              calls.push('calendar:fetcher');
+              return { items: ['fresh event'], incomplete: false };
+            };
+          }
+          if (key[0] === 'tasks') {
+            return async () => {
+              calls.push('tasks:fetcher');
+              return [];
+            };
+          }
+          return null;
+        },
+        onRefreshed: async (key) => {
+          saved.push(key);
+        },
+        refreshScratchpad: async () => {
+          order.push('scratchpad');
+        },
         waitForNotesText: async () => {
-          order.push(`notes-after:${calls.length}`);
+          order.push('notes');
         },
       });
 
-      expect(calls.sort()).toEqual(['inbox:p0', 'tasks']);
-      expect(result.refreshedKeys).toHaveLength(2);
-      const inbox = queryClient.getQueryData<{ pages: unknown[]; pageParams: unknown[] }>(inboxKey);
-      expect(inbox?.pages).toHaveLength(1);
-      expect(inbox?.pageParams).toEqual(['p0']);
-      expect(order).toEqual(['notes-after:2']);
+      // A screen that is wired up keeps using its own fetch; restored ones use the fetch code.
+      expect(calls.sort()).toEqual(['calendar:fetcher', 'inbox:fetcher', 'tasks:screen']);
+      expect(result.failedKeys).toEqual([]);
+      expect(saved).toHaveLength(3);
+      expect(queryClient.getQueryData(inboxKey)).toEqual({ pages: [{ id: 'fresh' }], pageParams: [undefined] });
+      expect(queryClient.getQueryData(calendarKey)).toEqual({ items: ['fresh event'], incomplete: false });
+      expect(queryClient.getQueryData(['tasks', 'list', 'today', 'UTC'])).toEqual(['fresh task']);
+      expect(order).toEqual(['scratchpad', 'notes']);
+    } finally {
+      queryClient.clear();
+    }
+  });
+
+  it('keeps every Inbox page when the fresh first page fails, reports it, and still refreshes the rest', async () => {
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: Infinity } } });
+    const inboxKey = ['mail', 'list', DEFAULT_INBOX_SELECTION_KEY, 'flat', 'default'];
+    const tasksKey = ['tasks', 'list', 'upcoming', 'UTC'];
+    const scrolled = { pages: [{ id: 'p0' }, { id: 'p1' }], pageParams: [undefined, 'p1'] };
+    try {
+      queryClient.setQueryData(inboxKey, scrolled);
+      queryClient.setQueryData(tasksKey, ['old']);
+      const result = await runBackgroundReadPrefetch({
+        queryClient,
+        now: () => NOW,
+        fetcherFor: (key) =>
+          key[0] === 'mail'
+            ? async () => {
+                throw new Error('503');
+              }
+            : async () => ['new'],
+        refreshScratchpad: async () => {
+          throw new Error('offline');
+        },
+      });
+
+      expect(queryClient.getQueryData(inboxKey)).toEqual(scrolled);
+      expect(queryClient.getQueryData(tasksKey)).toEqual(['new']);
+      expect(result.failedKeys).toEqual([inboxKey, ['scratchpad']]);
+      expect(result.refreshedKeys).toEqual([tasksKey]);
+    } finally {
+      queryClient.clear();
+    }
+  });
+
+  it('reports a failing screen fetch instead of calling it refreshed', async () => {
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: Infinity } } });
+    let fail = false;
+    const key = ['tasks', 'list', 'all', 'UTC'];
+    try {
+      await queryClient.fetchQuery({
+        queryKey: key,
+        queryFn: async () => {
+          if (fail) throw new Error('500');
+          return ['kept'];
+        },
+      });
+      fail = true;
+      const result = await runBackgroundReadPrefetch({ queryClient, now: () => NOW });
+      expect(result.failedKeys).toEqual([key]);
+      expect(queryClient.getQueryData(key)).toEqual(['kept']);
     } finally {
       queryClient.clear();
     }

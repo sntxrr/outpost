@@ -6,7 +6,11 @@ import {
   normalizeCapabilities,
   type CapabilitySource,
 } from '../auth/capabilities';
-import { createAuthStore, type RefreshSessionOptions } from '../auth/store';
+import {
+  AUTH_LOCK_TIMEOUT_ERROR_CODE,
+  createAuthStore,
+  type RefreshSessionOptions,
+} from '../auth/store';
 import {
   createFileWipeInProgressMarkerStore,
   createSessionMetadataStore,
@@ -34,7 +38,9 @@ import {
   createExpoStorageFilesystem,
   createExpoTextFileStore,
   getDefaultExpoStorageRoots,
+  openCacheDatabase,
   openDurableDatabase,
+  type CacheStore,
   type DurableMailStagingStore,
   type DurableStore,
   type PendingChangeRecord,
@@ -50,6 +56,7 @@ import {
   type MailDraftUpdatePayload,
 } from './mail-replay-rules';
 import {
+  BACKGROUND_REFRESH_LOCK_TIMEOUT_MS,
   isSafeBackgroundReplay,
   readDeviceBackgroundConditions,
   runBackgroundRefresh,
@@ -137,6 +144,7 @@ export type BackgroundMailSendHaltReason =
   | 'app_too_old'
   | 'terminal_rejected'
   | 'transient_auth_error'
+  | 'auth_lock_busy'
   | 'aborted'
   | null;
 
@@ -182,6 +190,14 @@ interface ExpoBackgroundTaskLike {
 export interface ActiveBackgroundRefreshSteps {
   readonly steps: Omit<BackgroundRefreshStepHandlers, 'mail_send'>;
   readonly readConditions?: () => Promise<BackgroundRefreshConditions>;
+  /**
+   * Called before the first step and after the last, around the whole wakeup, so
+   * the live runtime can hold back anything unsafe (sends, invitations, guest
+   * notices) its own queue might start while the wakeup runs, and bound sign-in
+   * refreshes to the 3-second lock limit.
+   */
+  readonly begin?: () => void;
+  readonly end?: () => void;
 }
 
 export type ActiveBackgroundRefreshProvider = () => ActiveBackgroundRefreshSteps | null;
@@ -688,8 +704,10 @@ export async function runBackgroundMailSendPass(
       if (mutated) {
         await onQueueMutated?.();
       }
+      // Another refresh holds the sign-in lock: skip this pass, the next wakeup sends.
+      const lockBusy = refreshResult.errorCode === AUTH_LOCK_TIMEOUT_ERROR_CODE;
       return {
-        taskResult: 'failed',
+        taskResult: lockBusy ? 'success' : 'failed',
         refreshedToken: false,
         sentIds,
         expiredIds,
@@ -698,7 +716,7 @@ export async function runBackgroundMailSendPass(
         conflictIds,
         failedIds,
         retryableIds,
-        haltedReason: 'transient_auth_error',
+        haltedReason: lockBusy ? 'auth_lock_busy' : 'transient_auth_error',
       };
     }
 
@@ -1234,11 +1252,15 @@ async function runHeadlessBackgroundMailSend(
         },
       });
       await authStore.initialize();
+      // Every refresh in this wakeup, including token reads and retries, gives up
+      // after 3 seconds if another process holds the sign-in lock.
+      authStore.setDefaultLockTimeout?.(() => BACKGROUND_REFRESH_LOCK_TIMEOUT_MS);
 
-      // Headless wakeups run only the User's own writes (safe flush + mail send).
-      // Catch-up and prefetch need the live query cache, so they run when the app
-      // process is in memory; a headless catch-up would advance the saved sync
-      // position without refreshing what the screens show.
+      // Headless wakeups refresh saved text and run the User's own writes. They
+      // skip the delta catch-up: changed Note text, offline files and search
+      // indexes all follow from it through the live runtime's handlers, so a
+      // headless catch-up would move the saved sync position past changes those
+      // handlers never saw. The prefetch below reads without moving it.
       const pass = await runUnifiedBackgroundRefresh({
         mailSendOptions: {
           instanceUrl: creds.record.instanceUrl,
@@ -1254,6 +1276,26 @@ async function runHeadlessBackgroundMailSend(
           },
         },
         extraSteps: {
+          read_prefetch: async (ctx) => {
+            const cacheDbPath = layout.cacheDbPath;
+            if (!(await filesystem.exists(cacheDbPath))) {
+              return;
+            }
+            await prefetchSavedTextHeadless({
+              instanceUrl: creds.record.instanceUrl,
+              openCache: async () =>
+                (
+                  await openCacheDatabase({
+                    dbPath: cacheDbPath,
+                    driver,
+                    onBeforeRebuildReopen: () => filesystem.clearDirContents(layout.automaticCacheDir),
+                  })
+                ).store,
+              authSession: ctx.authSession,
+              fetchImpl,
+              signal: ctx.signal,
+            });
+          },
           pending_flush: async (ctx) => {
             await flushSafePendingChangesHeadless({
               instanceUrl: creds.record.instanceUrl,
@@ -1262,6 +1304,11 @@ async function runHeadlessBackgroundMailSend(
               authSession: ctx.authSession,
               fetchImpl,
               signal: ctx.signal,
+              onTerminalAuthRejection: async (event) => {
+                await markerStore.write(event);
+                await cancelAllWaitingMailReminders(notificationsAdapter);
+                await unregisterBackgroundMailSendTask({ adapter: taskAdapter }).catch(() => undefined);
+              },
             });
           },
         },
@@ -1327,6 +1374,8 @@ async function flushSafePendingChangesHeadless(options: {
   readonly authSession: BackgroundAuthSession & { readonly signOut?: () => Promise<void> };
   readonly fetchImpl: typeof fetch;
   readonly signal: AbortSignal;
+  /** Same wipe handling as the send pass when the server revokes this device mid-flush. */
+  readonly onTerminalAuthRejection?: (event: TerminalWipeEvent) => void | Promise<void>;
 }): Promise<void> {
   const accessToken = await options.authSession.getAccessToken();
   if (!accessToken || options.signal.aborted) {
@@ -1386,6 +1435,7 @@ async function flushSafePendingChangesHeadless(options: {
     },
     fetchImpl: options.fetchImpl,
     replayFilter: isSafeBackgroundReplay,
+    onTerminalAuthRejection: options.onTerminalAuthRejection,
   });
   const onAbort = () => {
     void engine.stop();
@@ -1402,6 +1452,103 @@ async function flushSafePendingChangesHeadless(options: {
     for (const off of unregister) {
       off();
     }
+  }
+}
+
+/**
+ * Text-only read prefetch for a headless wakeup: restores the saved query
+ * snapshots from `cache.db`, refetches the Inbox first page, Today ±7 days of
+ * Calendar and the open Task lists the User has opened before, and saves them
+ * back; re-reads the Scratchpad into its `cache.db` copy; and fetches Note text
+ * that changed since it was saved (500 MiB cap). The sync position never moves.
+ */
+async function prefetchSavedTextHeadless(options: {
+  readonly instanceUrl: string;
+  readonly openCache: () => Promise<CacheStore>;
+  readonly authSession: BackgroundAuthSession;
+  readonly fetchImpl: typeof fetch;
+  readonly signal: AbortSignal;
+}): Promise<void> {
+  const baseUrl = normalizeInstanceUrl(options.instanceUrl);
+  const accessToken = await options.authSession.getAccessToken();
+  if (!accessToken || options.signal.aborted) {
+    return;
+  }
+  const fetched = await fetchHeadlessCapabilities({
+    baseUrl,
+    accessToken,
+    protocolRevision: DEFAULT_MOBILE_PROTOCOL_REVISION,
+    fetchImpl: options.fetchImpl,
+    signal: options.signal,
+  });
+  if (fetched.kind !== 'ok' || options.signal.aborted) {
+    return;
+  }
+  const capabilities = fetched.capabilities;
+
+  const [
+    { createOutpostClient },
+    { QueryClient },
+    persistence,
+    { createBackgroundPrefetchFetchers },
+    { runBackgroundReadPrefetch },
+    { createCacheScratchpadOfflineCache },
+    { createOfflineNotesHydrator },
+  ] = await Promise.all([
+    import('@outpost/api-client'),
+    import('@tanstack/react-query'),
+    import('../storage/query-persistence'),
+    import('../sync/background-prefetch-fetchers'),
+    import('../sync/background-prefetch'),
+    import('../notes/scratchpad-session'),
+    import('../storage/notes-offline-hydrator'),
+  ]);
+
+  const cacheStore = await options.openCache();
+  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: Infinity } } });
+  try {
+    const apiClient = createOutpostClient({
+      baseUrl,
+      auth: { mode: 'bearer', getAccessToken: () => options.authSession.getAccessToken() },
+      fetch: async (input: RequestInfo | URL, init?: RequestInit) => {
+        const request = new Request(input, init);
+        const headers = new Headers(request.headers);
+        headers.set(MOBILE_PROTOCOL_HEADER, String(DEFAULT_MOBILE_PROTOCOL_REVISION));
+        return options.fetchImpl(new Request(request, { headers }));
+      },
+    });
+    await persistence.hydrateQueryClientFromCache(queryClient, cacheStore);
+    const scratchpadCache = createCacheScratchpadOfflineCache(cacheStore);
+    const hydrator = createOfflineNotesHydrator({
+      cacheStore,
+      apiClient,
+      getCapabilities: () => capabilities,
+    });
+
+    const result = await runBackgroundReadPrefetch({
+      queryClient,
+      signal: options.signal,
+      fetcherFor: createBackgroundPrefetchFetchers({ apiClient, cacheStore, queryClient }),
+      onRefreshed: async (queryKey) => {
+        await persistence.persistQueryToCache(queryClient, cacheStore, queryKey);
+      },
+      refreshScratchpad: async (signal) => {
+        const res = await apiClient.GET('/api/v1/notes/scratchpad', { signal });
+        if (!res.response.ok || !res.data) {
+          throw new Error(`Could not read the Scratchpad (${res.response.status}).`);
+        }
+        await scratchpadCache.write(res.data);
+      },
+      waitForNotesText: async () => {
+        await hydrator.hydrateAll({ signal: options.signal });
+      },
+    });
+    if (result.failedKeys.length > 0) {
+      throw new Error(`Background prefetch could not refresh ${result.failedKeys.length} item(s).`);
+    }
+  } finally {
+    queryClient.clear();
+    await cacheStore.close().catch(() => undefined);
   }
 }
 
@@ -1423,15 +1570,20 @@ async function executeBackgroundMailSendTask(
       const activeOptions = activeRuntimeProvider ? await activeRuntimeProvider() : null;
       if (activeOptions) {
         const extra = activeRefreshProvider ? activeRefreshProvider() : null;
-        const refresh = await runUnifiedBackgroundRefresh({
-          mailSendOptions: activeOptions,
-          extraSteps: extra?.steps,
-          readConditions: extra?.readConditions ?? readDeviceBackgroundConditions,
-          signal: activeOptions.signal ?? controller.signal,
-        });
-        return refresh.taskResult === 'success'
-          ? BACKGROUND_TASK_RESULT.Success
-          : BACKGROUND_TASK_RESULT.Failed;
+        extra?.begin?.();
+        try {
+          const refresh = await runUnifiedBackgroundRefresh({
+            mailSendOptions: activeOptions,
+            extraSteps: extra?.steps,
+            readConditions: extra?.readConditions ?? readDeviceBackgroundConditions,
+            signal: activeOptions.signal ?? controller.signal,
+          });
+          return refresh.taskResult === 'success'
+            ? BACKGROUND_TASK_RESULT.Success
+            : BACKGROUND_TASK_RESULT.Failed;
+        } finally {
+          extra?.end?.();
+        }
       }
 
       return await runHeadlessBackgroundMailSend(

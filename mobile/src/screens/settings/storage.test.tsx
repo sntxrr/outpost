@@ -225,9 +225,11 @@ describe('Settings -> Storage', () => {
     await screen.findByTestId('storage-usage-card');
 
     const toggle = await screen.findByTestId('storage-cellular-switch');
+    // Disabled until the saved choice has been read, then off by default.
     await waitFor(() => {
-      expect(screen.getByTestId('storage-cellular-switch').props.value).toBe(false);
+      expect(screen.getByTestId('storage-cellular-switch').props.disabled).toBe(false);
     });
+    expect(screen.getByTestId('storage-cellular-switch').props.value).toBe(false);
 
     await act(async () => {
       fireEvent(toggle, 'valueChange', true);

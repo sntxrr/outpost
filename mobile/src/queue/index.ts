@@ -40,11 +40,13 @@ export {
   BACKGROUND_REFRESH_LOCK_TIMEOUT_MS,
   BACKGROUND_REFRESH_LOW_BATTERY_LEVEL,
   BACKGROUND_REFRESH_STEP_ORDER,
+  createBackgroundReplayGate,
   isSafeBackgroundReplay,
   readDeviceBackgroundConditions,
   runBackgroundRefresh,
   type BackgroundRefreshConditions,
   type BackgroundRefreshResult,
+  type BackgroundReplayGate,
   type BackgroundRefreshStepHandlers,
   type BackgroundRefreshStepName,
 } from './background-refresh';

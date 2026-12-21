@@ -28,6 +28,7 @@ import {
   type AuthSessionProvider,
   type MobileUserProfile,
 } from '@/core';
+import { formatCapabilityGateMessage, MOBILE_CAPABILITIES } from '@/auth/capabilities';
 import { useExternalLookupsSetting } from '@/settings/external-lookups';
 import { SurfaceCard, SurfaceSection, WorkSurface } from '@/surfaces';
 import { useTheme } from '@/theme';
@@ -112,6 +113,9 @@ export function SecurityScreen({
   const externalLookups = useExternalLookupsSetting(
     explicitApiClient !== undefined ? { apiClient: explicitApiClient } : {},
   );
+  // ADR-0037: on a server without the setting, the switch gives way to the version it needs.
+  const externalLookupsNeedsUpdate =
+    !externalLookups.state.preferenceSupported && externalLookups.state.reason !== 'admin_disabled';
 
   const authSession = explicitAuthSession ?? coreRuntime?.authSession;
   const apiClient = explicitApiClient !== undefined ? explicitApiClient : (coreRuntime?.apiClient ?? null);
@@ -652,19 +656,21 @@ export function SecurityScreen({
                     locations in Maps.
                   </Text>
                 </View>
-                <Switch
-                  testID="security-external-lookups-switch"
-                  value={externalLookups.checked}
-                  disabled={!externalLookups.canChange}
-                  onValueChange={(next) => void externalLookups.setEnabled(next)}
-                  accessibilityLabel="Allow optional external lookups"
-                  accessibilityState={{
-                    disabled: !externalLookups.canChange,
-                    busy: externalLookups.saving,
-                  }}
-                  trackColor={{ false: colors.borderHairline, true: colors.accent }}
-                  thumbColor={colors.bgElevated}
-                />
+{externalLookupsNeedsUpdate ? null : (
+                  <Switch
+                    testID="security-external-lookups-switch"
+                    value={externalLookups.checked}
+                    disabled={!externalLookups.canChange}
+                    onValueChange={(next) => void externalLookups.setEnabled(next)}
+                    accessibilityLabel="Allow optional external lookups"
+                    accessibilityState={{
+                      disabled: !externalLookups.canChange,
+                      busy: externalLookups.saving,
+                    }}
+                    trackColor={{ false: colors.borderHairline, true: colors.accent }}
+                    thumbColor={colors.bgElevated}
+                  />
+                )}
               </View>
               {externalLookups.state.reason === 'admin_disabled' ? (
                 <Text
@@ -673,13 +679,12 @@ export function SecurityScreen({
                 >
                   Turned off by your Admin for this Instance.
                 </Text>
-              ) : !externalLookups.state.preferenceSupported &&
-                externalLookups.state.reason === 'enabled' ? (
+              ) : externalLookupsNeedsUpdate ? (
                 <Text
                   testID="security-external-lookups-unsupported-note"
                   style={[typography.caption, { color: colors.textSecondary }]}
                 >
-                  Your Instance does not offer this setting yet, so lookups stay on.
+                  {formatCapabilityGateMessage(MOBILE_CAPABILITIES.EXTERNAL_LOOKUPS_PREFERENCE)}
                 </Text>
               ) : null}
               {externalLookups.error ? (
