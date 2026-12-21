@@ -82,10 +82,11 @@ test('edits Calendar alarms and links recurring toasts and desktop notifications
   await scope.getByRole('button', { name: 'Continue' }).click();
   const editor = page.getByRole('dialog', { name: 'Edit series' });
   await editor.getByRole('button', { name: 'Add reminder' }).click();
-  await editor.getByLabel('Minutes before start').fill('10');
+  await editor.getByLabel('Before start (reminder 1)').fill('10');
   await editor.getByRole('button', { name: 'Add reminder' }).click();
   await editor.getByRole('button', { name: 'Remove reminder 1' }).click();
-  await expect(editor.getByLabel('Minutes before start')).toHaveValue('15');
+  await expect(editor.getByLabel('Before start (reminder 1)')).toHaveValue('15');
+  await expect(editor.getByLabel('Unit (reminder 1)')).toHaveValue('minutes');
   await editor.getByRole('button', { name: 'Save series' }).click();
   await expect(editor).toBeHidden();
   const saved = await page.request.get('/api/v1/calendar/events/' + series.id);
@@ -644,4 +645,116 @@ test.describe('Calendar reminder Web Push', () => {
       }),
     ]);
   });
+});
+
+test('authors Calendar reminders in minutes, hours, days, and weeks with per-unit caps and cleanest-unit reload', async ({
+  page,
+  context,
+  origin,
+}) => {
+  await post(context, origin, '/auth/setup', admin);
+  const calendar = await post<{ id: string }>(context, origin, '/calendars', { name: 'Personal' });
+  const event = await post<components['schemas']['CalendarEventDocument']>(context, origin, '/calendar/events', {
+    calendar_id: calendar.id,
+    summary: 'Quarterly summit',
+    start: '2027-03-20T10:00:00',
+    end: '2027-03-20T11:00:00',
+    timezone: 'UTC',
+    alarm_offsets: [
+      { minutes_before: 43200 },
+      { minutes_before: 10080 },
+      { minutes_before: 1440 },
+      { minutes_before: 60 },
+    ],
+  });
+
+  await page.goto('/calendar?view=agenda&date=2027-03-20');
+  await page.getByRole('button', { name: event.summary, exact: true }).click();
+  const details = page.getByRole('dialog', { name: event.summary });
+  await expect(details).toContainText('30 days before start, 1 week before start, 1 day before start, 1 hour before start');
+
+  // Open full editor: cleanest units and exact per-unit max caps load automatically.
+  await details.getByRole('button', { name: 'Edit event' }).click();
+  const editor = page.getByRole('dialog', { name: 'Edit event' });
+  await editor.getByRole('button', { name: 'More options' }).click();
+
+  await expect(editor.getByLabel('Before start (reminder 1)')).toHaveValue('30');
+  await expect(editor.getByLabel('Before start (reminder 1)')).toHaveAttribute('max', '30');
+  await expect(editor.getByLabel('Unit (reminder 1)')).toHaveValue('days');
+
+  await expect(editor.getByLabel('Before start (reminder 2)')).toHaveValue('1');
+  await expect(editor.getByLabel('Before start (reminder 2)')).toHaveAttribute('max', '4');
+  await expect(editor.getByLabel('Unit (reminder 2)')).toHaveValue('weeks');
+
+  await expect(editor.getByLabel('Before start (reminder 3)')).toHaveValue('1');
+  await expect(editor.getByLabel('Before start (reminder 3)')).toHaveAttribute('max', '30');
+  await expect(editor.getByLabel('Unit (reminder 3)')).toHaveValue('days');
+
+  await expect(editor.getByLabel('Before start (reminder 4)')).toHaveValue('1');
+  await expect(editor.getByLabel('Before start (reminder 4)')).toHaveAttribute('max', '720');
+  await expect(editor.getByLabel('Unit (reminder 4)')).toHaveValue('hours');
+
+  // Adding a 5th reminder defaults to 15 minutes (max 43200); switching to weeks clamps 15 -> 4 (max 4).
+  await editor.getByRole('button', { name: 'Add reminder' }).click();
+  const amount5 = editor.getByLabel('Before start (reminder 5)');
+  const unit5 = editor.getByLabel('Unit (reminder 5)');
+  await expect(amount5).toHaveValue('15');
+  await expect(amount5).toHaveAttribute('max', '43200');
+  await expect(unit5).toHaveValue('minutes');
+
+  await unit5.selectOption('weeks');
+  await expect(amount5).toHaveValue('4');
+  await expect(amount5).toHaveAttribute('max', '4');
+
+  // Entering 5 weeks exceeds the 4-week cap and blocks form submission.
+  await amount5.fill('5');
+  await editor.getByRole('button', { name: 'Save event' }).click();
+  await expect(editor).toBeVisible();
+  expect(await amount5.evaluate((el: HTMLInputElement) => el.validity.rangeOverflow)).toBe(true);
+
+  // Set valid 2 weeks (20160m) and save.
+  await amount5.fill('2');
+  await editor.getByRole('button', { name: 'Save event' }).click();
+  await expect(editor).toBeHidden();
+
+  const saved = await context.request.get(`${origin}/api/v1/calendar/events/${event.id}`);
+  await expect(saved).toBeOK();
+  expect(await saved.json()).toMatchObject({
+    alarm_offsets: [
+      { position: 1, minutes_before: 43200 },
+      { position: 2, minutes_before: 10080 },
+      { position: 3, minutes_before: 1440 },
+      { position: 4, minutes_before: 60 },
+      { position: 5, minutes_before: 20160 },
+    ],
+  });
+
+  // Verify the upgraded reminder editor stays usable and overflow-free across desktop Surface styles (light/dark) and phone look.
+  await page.getByRole('button', { name: event.summary, exact: true }).click();
+  await details.getByRole('button', { name: 'Edit event' }).click();
+  await editor.getByRole('button', { name: 'More options' }).click();
+  const fieldset = editor.locator('.calendar-alarm-fields');
+  await expect(fieldset).toBeVisible();
+  for (const surface of ['inset', 'hybrid', 'flat'] as const) {
+    for (const theme of ['light', 'dark'] as const) {
+      await page.evaluate(({ s, t }) => {
+        document.documentElement.dataset.surface = s;
+        document.documentElement.dataset.theme = t;
+      }, { s: surface, t: theme });
+      const overflow = await fieldset.evaluate((el) => el.scrollWidth > el.clientWidth + 1);
+      expect(overflow, `desktop ${surface}/${theme} alarm fieldset overflow`).toBe(false);
+    }
+  }
+  await editor.getByRole('button', { name: 'Cancel' }).click();
+  await expect(editor).toBeHidden();
+
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.getByRole('button', { name: event.summary, exact: true }).click();
+  await details.getByRole('button', { name: 'Edit event' }).click();
+  await page.getByRole('dialog', { name: 'Edit event' }).getByRole('button', { name: 'More options' }).click();
+  const phoneEditor = page.getByRole('dialog', { name: 'Edit event' });
+  await expect(phoneEditor.getByLabel('Before start (reminder 1)')).toHaveValue('30');
+  await expect(phoneEditor.getByLabel('Unit (reminder 1)')).toHaveValue('days');
+  const phoneOverflow = await phoneEditor.locator('.calendar-alarm-fields').evaluate((el) => el.scrollWidth > el.clientWidth + 1);
+  expect(phoneOverflow).toBe(false);
 });

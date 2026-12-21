@@ -11,7 +11,8 @@
  */
 import { create } from 'zustand';
 import type { components } from '../api/schema';
-import type { AlarmDraft } from './alarm-editor';
+import { minutesToAlarmValue, type AlarmDraft } from './alarm-units';
+import { splitEditableAttendees } from './event-guests';
 import type { CalendarEvent } from './dates';
 import type { RecurrenceScope } from './event-mutation';
 import type { GridCreateTime } from './event-timing';
@@ -22,6 +23,7 @@ export type CalendarEventDocument = components['schemas']['CalendarEventDocument
 export type CalendarEventLinkedEmail = components['schemas']['LinkedEmailResource'];
 export type CalendarEventEditSource = Pick<CalendarEvent, 'start' | 'summary' | 'calendar_id'> &
   components['schemas']['Details'] & {
+    attendee_statuses?: components['schemas']['AttendeeStatus'][] | null;
     linked_email?: CalendarEventLinkedEmail;
   };
 
@@ -52,6 +54,7 @@ export type CalendarEventDraftFields = {
   description: string;
   availability: 'busy' | 'free';
   attendees: string[];
+  hiddenSelfAttendees: string[];
   attendeeText: string;
   recurrence?: RecurrenceRule;
   alarms: AlarmDraft[];
@@ -97,9 +100,11 @@ export function createCalendarDraftFields(
   event?: CalendarEventEditSource,
   alarmSource = event,
   linkedEmailSource?: CalendarEventLinkedEmail,
+  attendeeStatuses = event?.attendee_statuses,
 ): CalendarEventDraftFields {
   const allDay = event?.start.length === 10;
   const linked = linkedEmailSource ?? event?.linked_email ?? alarmSource?.linked_email;
+  const { guests, hiddenSelf } = splitEditableAttendees(event?.attendees, attendeeStatuses);
   return {
     summary: event?.summary ?? '',
     calendar_id: event?.calendar_id ?? calendarID,
@@ -112,12 +117,13 @@ export function createCalendarDraftFields(
     url: event?.url ?? '',
     description: event?.description ?? '',
     availability: event?.availability ?? 'busy',
-    attendees: event?.attendees ?? [],
+    attendees: guests,
+    hiddenSelfAttendees: hiddenSelf,
     attendeeText: '',
     alarms: (alarmSource?.alarm_offsets ?? []).map((alarm, index) => ({
       key: index + 1,
       position: alarm.position,
-      minutes: String(alarm.minutes_before),
+      ...minutesToAlarmValue(alarm.minutes_before),
     })),
     ...(linked ? {
       linkedEmail: {

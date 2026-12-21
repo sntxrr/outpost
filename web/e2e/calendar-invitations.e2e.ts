@@ -576,3 +576,194 @@ test('proposes a new time for a recurring occurrence from Calendar and shows blo
   await expect(blockedDetails.getByTestId('calendar-event-counter-blocked'))
     .toContainText(`Set up sending for ${me} in Mail settings to propose a new time.`);
 });
+
+test('treats solo events with self ATTENDEE as Events, promotes/reverts cleanly preserving stored self RSVP, and keeps 1-on-1 received invitations interactive', async ({
+  page,
+  context,
+  origin,
+  fakeMail,
+}) => {
+  const me = fakeMail.username;
+  await post(context, origin, '/auth/setup', admin);
+  const prefsURL = origin + '/api/v1/me/preferences';
+  const curPrefs = await context.request.get(prefsURL);
+  await expect(curPrefs).toBeOK();
+  await expect(await context.request.patch(prefsURL, {
+    headers: { Origin: origin, 'If-Match': curPrefs.headers().etag ?? '*' },
+    data: { calendar_timezone: 'UTC' },
+  })).toBeOK();
+
+  const account = await connectLocalBridgeMailAccount(context, origin, fakeMail, {
+    name: 'Personal',
+    smtp_host: fakeMail.smtpHost,
+    smtp_port: fakeMail.smtpPort,
+    smtp_security: 'local_bridge',
+  });
+  const calendar = await post<{ id: string }>(context, origin, '/calendars', { name: 'Personal' });
+
+  // 1. Seed a solo event whose stored iCal lists self as an accepted ATTENDEE (like Google Calendar).
+  const selfMixedCase = me.replace(/^./, (ch) => ch.toUpperCase());
+  const soloIcal = [
+    'BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//Test//EN',
+    'BEGIN:VEVENT',
+    'UID:solo-self-attendee@example.test',
+    'DTSTAMP:20270301T090000Z',
+    'DTSTART:20270316T100000Z',
+    'DTEND:20270316T110000Z',
+    'SUMMARY:Solo focus block',
+    `ORGANIZER;CN=Alice:mailto:${me}`,
+    `ATTENDEE;CN=Alice;PARTSTAT=ACCEPTED:mailto:${selfMixedCase}`,
+    'END:VEVENT', 'END:VCALENDAR', '',
+  ].join('\r\n');
+  const solo = await post<{ id: string }>(context, origin, '/calendar/events', {
+    calendar_id: calendar.id,
+    icalendar: soloIcal,
+  });
+
+  await page.goto('/calendar?view=week&date=2027-03-15');
+  await page.getByRole('button', { name: 'Solo focus block', exact: true }).click();
+  const details = page.getByRole('dialog', { name: 'Solo focus block' });
+  await expect(details).toBeVisible();
+  // Solo Event hides self in read-only guest list.
+  await expect(details.getByTestId('calendar-attendee-statuses')).toHaveCount(0);
+  await expect(details.getByRole('list', { name: 'Attendees' })).toHaveCount(0);
+
+  // Editing location on a solo Event never prompts to email attendees and preserves self ATTENDEE.
+  await details.getByRole('button', { name: 'Edit event' }).click();
+  const editor = page.getByRole('dialog', { name: 'Edit event' });
+  await editor.getByRole('button', { name: 'More options' }).click();
+  await expect(editor.getByRole('list', { name: 'Attendees' })).toHaveCount(0);
+  await editor.getByLabel('Location').fill('Quiet room');
+  await editor.getByRole('button', { name: 'Save event' }).click();
+  await expect(editor).toBeHidden();
+  await expect(page.getByRole('dialog', { name: 'Email the attendees?' })).toHaveCount(0);
+  expect(await fakeMail.smtpMessages()).toEqual([]);
+
+  // Promote Event -> Sent Invitation by adding Bob: prompts ONLY for Bob and preserves hidden self RSVP.
+  await page.getByRole('button', { name: 'Solo focus block', exact: true }).click();
+  await details.getByRole('button', { name: 'Edit event' }).click();
+  await editor.getByRole('button', { name: 'More options' }).click();
+  await editor.getByRole('combobox', { name: 'Add attendee' }).fill('bob@example.test');
+  await editor.getByRole('button', { name: 'Save event' }).click();
+  const ask = page.getByRole('dialog', { name: 'Email the attendees?' });
+  await expect(ask).toBeVisible();
+  const recipients = ask.locator('.calendar-invitation-recipients');
+  await expect(recipients).toContainText('bob@example.test');
+  await expect(recipients).not.toContainText(selfMixedCase);
+  await expect(recipients).not.toContainText(me);
+  await ask.getByRole('button', { name: 'Send', exact: true }).click();
+  await expect(ask).toBeHidden();
+  await expect.poll(() => calendarMessages(fakeMail)).toEqual([{
+    from: me, to: ['bob@example.test'], method: 'REQUEST', subject: 'Invitation: Solo focus block',
+  }]);
+
+  const promotedDoc = await (await context.request.get(`${origin}/api/v1/calendar/events/${solo.id}`)).json() as {
+    has_guests?: boolean;
+    icalendar: string;
+  };
+  expect(promotedDoc.has_guests).toBe(true);
+  expect(promotedDoc.icalendar).toContain(`ATTENDEE;CN=Alice;PARTSTAT=ACCEPTED:mailto:${selfMixedCase}`);
+
+  // Read-only details on Sent Invitation show Bob and hide self.
+  await page.getByRole('button', { name: 'Solo focus block', exact: true }).click();
+  const sentStatuses = details.getByTestId('calendar-attendee-statuses');
+  await expect(sentStatuses.getByRole('listitem')).toHaveCount(1);
+  await expect(sentStatuses).toContainText('bob@example.test');
+  await expect(sentStatuses).not.toContainText(me);
+
+  // Revert Sent Invitation -> solo Event by removing Bob: cancels ONLY Bob and preserves hidden self RSVP.
+  await details.getByRole('button', { name: 'Edit event' }).click();
+  await editor.getByRole('button', { name: 'More options' }).click();
+  await editor.getByRole('list', { name: 'Attendees' }).getByRole('button', { name: 'Remove bob@example.test' }).click();
+  await editor.getByRole('button', { name: 'Save event' }).click();
+  await expect(ask).toBeVisible();
+  await expect(ask.getByText('Cancellation')).toBeVisible();
+  await expect(ask.getByText('bob@example.test')).toBeVisible();
+  await ask.getByRole('button', { name: 'Send', exact: true }).click();
+  await expect(ask).toBeHidden();
+  await expect.poll(async () => (await calendarMessages(fakeMail)).length).toBe(2);
+  expect((await calendarMessages(fakeMail))[1]).toEqual({
+    from: me, to: ['bob@example.test'], method: 'CANCEL', subject: 'Canceled: Solo focus block',
+  });
+
+  const revertedDoc = await (await context.request.get(`${origin}/api/v1/calendar/events/${solo.id}`)).json() as {
+    has_guests?: boolean;
+    icalendar: string;
+  };
+  expect(revertedDoc.has_guests).toBe(false);
+  expect(revertedDoc.icalendar).toContain(`ATTENDEE;CN=Alice;PARTSTAT=ACCEPTED:mailto:${selfMixedCase}`);
+
+  // Deleting the reverted solo Event deletes straight to Trash with Undo — no confirmation or email prompt.
+  await page.getByRole('button', { name: 'Solo focus block', exact: true }).click();
+  await expect(details.getByTestId('calendar-attendee-statuses')).toHaveCount(0);
+  await details.getByRole('button', { name: 'Delete event' }).click();
+  await expect(page.getByRole('dialog', { name: 'Delete event?' })).toHaveCount(0);
+  await expect(page.getByRole('dialog', { name: 'Email the attendees?' })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Solo focus block', exact: true })).toHaveCount(0);
+  await expect(page.getByText('Moved "Solo focus block" to Trash')).toBeVisible();
+  expect(await calendarMessages(fakeMail)).toHaveLength(2);
+
+  // 2. 1-on-1 received invitation whose organizer is NOT listed as an ATTENDEE:
+  //    has_guests is false while participation is non-empty -> still shows RSVP and confirms before delete.
+  const oneOnOneInvite = [
+    'BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//Test//EN', 'METHOD:REQUEST',
+    'BEGIN:VEVENT',
+    'UID:one-on-one-received@example.com',
+    'SEQUENCE:0',
+    'DTSTAMP:20270101T120000Z',
+    'DTSTART:20270317T140000Z',
+    'DTEND:20270317T150000Z',
+    'SUMMARY:One-on-one check-in',
+    'ORGANIZER;CN=Ada Organizer:mailto:ada@example.com',
+    `ATTENDEE;CN=Alice;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:${me}`,
+    'END:VEVENT', 'END:VCALENDAR', '',
+  ].join('\r\n');
+  const rawInviteMail = [
+    'From: Ada Organizer <ada@example.com>',
+    `To: ${me}`,
+    'Subject: Invitation: One-on-one check-in',
+    'Message-ID: <one-on-one-1@example.com>',
+    'Date: Fri, 01 Jan 2027 12:00:00 +0000',
+    'MIME-Version: 1.0',
+    'Content-Type: multipart/alternative; boundary="alt"',
+    '',
+    '--alt',
+    'Content-Type: text/plain; charset=utf-8',
+    '',
+    '1-on-1 sync.',
+    '--alt',
+    'Content-Type: text/calendar; charset=utf-8; method=REQUEST',
+    '',
+    oneOnOneInvite,
+    '--alt--',
+    '',
+  ].join('\r\n');
+
+  await fakeMail.deliverMessage({ subject: 'Invitation: One-on-one check-in', body: '', raw: rawInviteMail });
+  await post(context, origin, `/mail/accounts/${account.id}/sync`);
+  let inviteMsgID = '';
+  await expect.poll(async () => {
+    const resp = await context.request.get(origin + '/api/v1/mail/messages');
+    const body = (await resp.json()) as { items?: { id: string; subject: string }[] };
+    inviteMsgID = body.items?.find((m) => m.subject === 'Invitation: One-on-one check-in')?.id ?? '';
+    return inviteMsgID;
+  }).not.toBe('');
+
+  await post(context, origin, `/mail/messages/${inviteMsgID}/invitation/response`, {
+    status: 'accepted',
+    calendar_id: calendar.id,
+  });
+
+  await page.goto('/calendar?view=week&date=2027-03-15');
+  await page.getByRole('button', { name: 'One-on-one check-in', exact: true }).click();
+  const receivedDetails = page.getByRole('dialog', { name: 'One-on-one check-in' });
+  await expect(receivedDetails.getByRole('group', { name: 'Your answer' }).getByRole('button', { name: 'Accept' }))
+    .toHaveAttribute('aria-pressed', 'true');
+  await expect(receivedDetails.getByTestId('calendar-attendee-statuses')).toContainText(me);
+
+  // Deleting a 1-on-1 received invitation opens confirmation instead of deleting silently.
+  await receivedDetails.getByRole('button', { name: 'Delete event' }).click();
+  const confirmDelete = page.getByRole('dialog', { name: 'Delete event?' });
+  await expect(confirmDelete).toBeVisible();
+  await confirmDelete.getByRole('button', { name: 'Cancel' }).click();
+});

@@ -1,5 +1,17 @@
-import { expect, it } from 'vitest';
-import { addAttendees, attendeeOptions, filterMatchingAttendeeHits, splitAddresses } from './attendees';
+import { describe, expect, it } from 'vitest';
+import {
+  addAttendees,
+  attendeeOptions,
+  eventHasExternalGuests,
+  filterExternalAttendees,
+  filterMatchingAttendeeHits,
+  isReceivedInvitation,
+  isSoloCalendarEvent,
+  mergeAttendeesForPatch,
+  resolveReadOnlyGuestList,
+  splitAddresses,
+  splitEditableAttendees,
+} from './attendees';
 
 const hit = (id: string, name: string, emails: string[], organization = '', photo_url?: string) => ({
   id, address_book_id: 'book', address_book: 'Personal', organization, emails,
@@ -79,4 +91,170 @@ it('carries contactID and photoURL onto Contact attendee options when photo_url 
       photoURL: undefined,
     },
   ]);
+});
+
+describe('Event vs Invitation classification and hidden self ATTENDEE handling', () => {
+  it('classifies solo Events, Sent Invitations, Received Invitations (including 1-on-1), and older-server payloads', () => {
+    // Solo event with self attendee: has_guests=false and no participation.
+    const soloSynced = {
+      has_guests: false,
+      attendees: ['Alice.Sync@Gmail.COM'],
+      attendee_statuses: [{ email: 'Alice.Sync@Gmail.COM', is_self: true, status: 'accepted' as const }],
+    };
+    expect(eventHasExternalGuests(soloSynced)).toBe(false);
+    expect(isReceivedInvitation(soloSynced)).toBe(false);
+    expect(isSoloCalendarEvent(soloSynced)).toBe(true);
+
+    // 1-on-1 received invitation where organizer is not listed as an attendee:
+    // has_guests is false while participation is non-empty -> NOT a solo Event.
+    const oneOnOneReceived = {
+      has_guests: false,
+      participation: 'accepted' as const,
+      attendees: ['alice@example.test'],
+      attendee_statuses: [{ email: 'alice@example.test', is_self: true, status: 'accepted' as const }],
+    };
+    expect(eventHasExternalGuests(oneOnOneReceived)).toBe(false);
+    expect(isReceivedInvitation(oneOnOneReceived)).toBe(true);
+    expect(isSoloCalendarEvent(oneOnOneReceived)).toBe(false);
+
+    // Sent Invitation: has_guests=true, no participation.
+    const sentInvite = {
+      has_guests: true,
+      attendees: ['alice@example.test', 'bob@example.org'],
+      attendee_statuses: [
+        { email: 'alice@example.test', is_self: true, status: 'accepted' as const },
+        { email: 'bob@example.org', is_self: false, status: 'needs_action' as const },
+      ],
+    };
+    expect(eventHasExternalGuests(sentInvite)).toBe(true);
+    expect(isReceivedInvitation(sentInvite)).toBe(false);
+    expect(isSoloCalendarEvent(sentInvite)).toBe(false);
+
+    // Older server fallback (has_guests undefined, no is_self): falls back to raw attendees.
+    expect(eventHasExternalGuests({ attendees: [] })).toBe(false);
+    expect(isSoloCalendarEvent({ attendees: [] })).toBe(true);
+    expect(eventHasExternalGuests({ attendees: ['bob@example.org'] })).toBe(true);
+    expect(isSoloCalendarEvent({ attendees: ['bob@example.org'] })).toBe(false);
+    expect(isSoloCalendarEvent({ attendees: [], participation: 'tentative' })).toBe(false);
+
+    // Partial older server with is_self on attendee_statuses but has_guests omitted.
+    expect(eventHasExternalGuests({
+      attendees: ['alice@example.test'],
+      attendee_statuses: [{ email: 'alice@example.test', is_self: true, status: 'accepted' }],
+    })).toBe(false);
+    expect(eventHasExternalGuests({
+      attendees: ['alice@example.test', 'bob@example.org'],
+      attendee_statuses: [
+        { email: 'alice@example.test', is_self: true, status: 'accepted' },
+        { email: 'bob@example.org', is_self: false, status: 'needs_action' },
+      ],
+    })).toBe(true);
+  });
+
+  it('hides self in read-only guest lists on solo Events and Sent Invitations, while preserving self on Received Invitations', () => {
+    // Solo event hides self and does NOT fall through to fallback attendees.
+    expect(resolveReadOnlyGuestList({
+      has_guests: false,
+      attendees: ['Alice.Sync@Gmail.COM'],
+      attendee_statuses: [{ email: 'Alice.Sync@Gmail.COM', is_self: true, status: 'accepted' }],
+    }, ['Alice.Sync@Gmail.COM'])).toEqual({ kind: 'none' });
+
+    // Loading solo event (selection has has_guests=false, statuses not loaded yet) never flashes fallback attendees.
+    expect(resolveReadOnlyGuestList({
+      has_guests: false,
+    }, ['Alice.Sync@Gmail.COM'])).toEqual({ kind: 'none' });
+
+    // Sent Invitation hides self and shows only external guests.
+    expect(resolveReadOnlyGuestList({
+      has_guests: true,
+      attendees: ['Alice.Sync@Gmail.COM', 'bob@example.org'],
+      attendee_statuses: [
+        { email: 'Alice.Sync@Gmail.COM', is_self: true, status: 'accepted' },
+        { email: 'bob@example.org', is_self: false, status: 'tentative' },
+      ],
+    }, ['Alice.Sync@Gmail.COM', 'bob@example.org'])).toEqual({
+      kind: 'statuses',
+      items: [{ email: 'bob@example.org', is_self: false, status: 'tentative' }],
+    });
+
+    // Received Invitation (group) keeps self so the User's RSVP status stays visible.
+    expect(resolveReadOnlyGuestList({
+      has_guests: true,
+      participation: 'accepted',
+      attendee_statuses: [
+        { email: 'ada@example.org', is_self: false, status: 'accepted' },
+        { email: 'alice@example.test', is_self: true, status: 'accepted' },
+      ],
+    })).toEqual({
+      kind: 'statuses',
+      items: [
+        { email: 'ada@example.org', is_self: false, status: 'accepted' },
+        { email: 'alice@example.test', is_self: true, status: 'accepted' },
+      ],
+    });
+
+    // 1-on-1 Received Invitation (has_guests=false, participation non-empty) keeps self.
+    expect(resolveReadOnlyGuestList({
+      has_guests: false,
+      participation: 'declined',
+      attendee_statuses: [{ email: 'alice@example.test', is_self: true, status: 'declined' }],
+    })).toEqual({
+      kind: 'statuses',
+      items: [{ email: 'alice@example.test', is_self: true, status: 'declined' }],
+    });
+
+    // Older server fallback without attendee_statuses or has_guests still shows raw attendees.
+    expect(resolveReadOnlyGuestList({}, ['bob@example.org'])).toEqual({
+      kind: 'addresses',
+      items: ['bob@example.org'],
+    });
+  });
+
+  it('splits hidden self attendees for editing and preserves exact self ATTENDEE lines on PATCH promote and revert', () => {
+    const statuses = [
+      { email: 'Alice.Sync@Gmail.COM', is_self: true, status: 'accepted' as const },
+      { email: 'bob@example.org', is_self: false, status: 'needs_action' as const },
+    ];
+
+    // Solo event: editable guests empty, hiddenSelf preserved.
+    const soloSplit = splitEditableAttendees(['Alice.Sync@Gmail.COM'], [statuses[0]!]);
+    expect(soloSplit).toEqual({ guests: [], hiddenSelf: ['Alice.Sync@Gmail.COM'] });
+
+    // Promote Event -> Sent Invitation: adds Bob while preserving hidden self verbatim.
+    expect(mergeAttendeesForPatch(['bob@example.org'], soloSplit.hiddenSelf)).toEqual([
+      'Alice.Sync@Gmail.COM',
+      'bob@example.org',
+    ]);
+
+    // Sent Invitation: editable guests has Bob only, hiddenSelf has Alice.
+    const inviteSplit = splitEditableAttendees(['Alice.Sync@Gmail.COM', 'bob@example.org'], statuses);
+    expect(inviteSplit).toEqual({ guests: ['bob@example.org'], hiddenSelf: ['Alice.Sync@Gmail.COM'] });
+
+    // Revert Sent Invitation -> Event: removing Bob keeps hidden self so stored RSVP is never dropped.
+    expect(mergeAttendeesForPatch([], inviteSplit.hiddenSelf)).toEqual(['Alice.Sync@Gmail.COM']);
+
+    // Typing a different-cased copy of hidden self does not create duplicate ATTENDEE entries.
+    expect(mergeAttendeesForPatch(['alice.sync@gmail.com', 'cy@example.org'], ['Alice.Sync@Gmail.COM'])).toEqual([
+      'Alice.Sync@Gmail.COM',
+      'cy@example.org',
+    ]);
+
+    // Older server without is_self keeps all attendees editable.
+    expect(splitEditableAttendees(['bob@example.org'], [{ email: 'bob@example.org', status: 'needs_action' }])).toEqual({
+      guests: ['bob@example.org'],
+      hiddenSelf: [],
+    });
+  });
+
+  it('excludes hidden self addresses case-insensitively from attendeeOptions and filterExternalAttendees', () => {
+    const options = attendeeOptions('alice.sync@gmail.com', [], [
+      hit('c1', 'Alice Sync', ['Alice.Sync@Gmail.COM', 'alice.work@example.org']),
+    ], ['Alice.Sync@Gmail.COM']);
+    expect(options.map((option) => option.email)).toEqual(['alice.work@example.org']);
+
+    expect(filterExternalAttendees(
+      ['Alice.Sync@Gmail.COM', 'bob@example.org', 'ALICE@example.test'],
+      ['alice.sync@gmail.com', 'alice@example.test'],
+    )).toEqual(['bob@example.org']);
+  });
 });
