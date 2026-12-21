@@ -17,6 +17,7 @@ import React, {
   useSyncExternalStore,
 } from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import {
   useOptionalCoreRuntime,
@@ -47,6 +48,37 @@ import type {
 import { HairlineDivider } from '../surfaces';
 import { useTheme } from '../theme';
 import { openInAppLink } from './link-router';
+
+/**
+ * Hysteresis settle window before switching an already-visible offline banner
+ * between transient offline sub-reasons (e.g. `instance_unreachable` <->
+ * `server_error`). Prevents rapid visual oscillation when concurrent requests
+ * alternate between timeouts and HTTP 5xx responses while offline.
+ */
+export const OFFLINE_REASON_STABILIZE_MS = 4_000;
+
+interface DisplayedOfflineBannerState {
+  readonly status: 'offline' | 'reconnecting';
+  readonly reason: InstanceReachabilityReason;
+}
+
+function shouldCommitOfflineVariantImmediately(
+  current: DisplayedOfflineBannerState | null,
+  next: DisplayedOfflineBannerState,
+): boolean {
+  if (!current) {
+    return true;
+  }
+  if (current.status !== next.status) {
+    return true;
+  }
+  // OS-level offline and TLS certificate errors are concrete signals, not
+  // timeout-vs-5xx retry races.
+  if (next.reason === 'network_offline' || next.reason === 'tls_error') {
+    return true;
+  }
+  return false;
+}
 
 const EMPTY_QUEUE_SNAPSHOT: PendingChangesSnapshot = {
   engineState: 'idle',
@@ -226,6 +258,7 @@ export function OfflineIndicator({
   const coreRuntime = useOptionalCoreRuntime();
   const mobileRuntime = useOptionalMobileRuntime();
   const queryClient = useContext(QueryClientContext);
+  const insets = useSafeAreaInsets();
   const { theme } = useTheme();
   const { colors, spacing, typography, radii, surfaceMetrics } = theme;
 
@@ -373,6 +406,59 @@ export function OfflineIndicator({
   const showOfflineBanner = Boolean(
     state && shouldShowOfflineIndicator(state, showWhileReconnecting),
   );
+  const incomingOfflineVariant: DisplayedOfflineBannerState | null =
+    showOfflineBanner && state
+      ? {
+          status: state.status === 'reconnecting' ? 'reconnecting' : 'offline',
+          reason: state.reason,
+        }
+      : null;
+
+  const [stabilizedOffline, setStabilizedOffline] =
+    useState<DisplayedOfflineBannerState | null>(incomingOfflineVariant);
+
+  if (incomingOfflineVariant === null) {
+    if (stabilizedOffline !== null) {
+      setStabilizedOffline(null);
+    }
+  } else if (
+    stabilizedOffline === null ||
+    ((stabilizedOffline.status !== incomingOfflineVariant.status ||
+      stabilizedOffline.reason !== incomingOfflineVariant.reason) &&
+      shouldCommitOfflineVariantImmediately(stabilizedOffline, incomingOfflineVariant))
+  ) {
+    setStabilizedOffline(incomingOfflineVariant);
+  }
+
+  const incomingStatus = incomingOfflineVariant?.status ?? null;
+  const incomingReason = incomingOfflineVariant?.reason ?? null;
+  const needsDeferredCommit =
+    incomingStatus !== null &&
+    stabilizedOffline !== null &&
+    (stabilizedOffline.status !== incomingStatus ||
+      stabilizedOffline.reason !== incomingReason);
+
+  useEffect(() => {
+    if (!needsDeferredCommit || incomingStatus === null) {
+      return;
+    }
+    const nextVariant: DisplayedOfflineBannerState = {
+      status: incomingStatus,
+      reason: incomingReason,
+    };
+    const timer = setTimeout(() => {
+      setStabilizedOffline(nextVariant);
+    }, OFFLINE_REASON_STABILIZE_MS);
+    return () => {
+      clearTimeout(timer);
+    };
+  }, [needsDeferredCommit, incomingStatus, incomingReason]);
+
+  const displayedOffline =
+    incomingOfflineVariant === null
+      ? null
+      : stabilizedOffline ?? incomingOfflineVariant;
+
   const showSyncIssuesBanner = syncIssues.length > 0;
   const hasUnreviewedHeldCalendar =
     isOnline &&
@@ -388,11 +474,14 @@ export function OfflineIndicator({
     return null;
   }
 
+  const paddingLeft = surfaceMetrics.contentPaddingHorizontal;
+  const paddingRight = Math.max(insets.right, surfaceMetrics.contentPaddingHorizontal);
+
   let offlineBanner: React.ReactNode = null;
-  if (showOfflineBanner && state) {
-    const visibleStatus: 'offline' | 'reconnecting' =
-      state.status === 'reconnecting' ? 'reconnecting' : 'offline';
-    const copy = resolveOfflineCopy(visibleStatus, state.reason);
+  if (showOfflineBanner && displayedOffline) {
+    const visibleStatus = displayedOffline.status;
+    const visibleReason = displayedOffline.reason;
+    const copy = resolveOfflineCopy(visibleStatus, visibleReason);
 
     const toneColor =
       copy.tone === 'danger'
@@ -404,9 +493,9 @@ export function OfflineIndicator({
     const Icon =
       visibleStatus === 'reconnecting'
         ? RefreshCw
-        : state.reason === 'network_offline'
+        : visibleReason === 'network_offline'
           ? WifiOff
-          : state.reason === 'tls_error'
+          : visibleReason === 'tls_error'
             ? ShieldAlert
             : CloudOff;
 
@@ -424,10 +513,12 @@ export function OfflineIndicator({
         ]}
       >
         <View
+          testID="offline-indicator-inner"
           style={[
             styles.inner,
             {
-              paddingHorizontal: surfaceMetrics.contentPaddingHorizontal,
+              paddingLeft,
+              paddingRight,
               paddingVertical: spacing.sm,
               gap: spacing.sm,
             },
@@ -491,7 +582,8 @@ export function OfflineIndicator({
             styles.inner,
             styles.syncBannerRow,
             {
-              paddingHorizontal: surfaceMetrics.contentPaddingHorizontal,
+              paddingLeft,
+              paddingRight,
               paddingVertical: spacing.sm,
               gap: spacing.sm,
               backgroundColor: pressed ? colors.bgHover : colors.bgSubtle,
@@ -613,8 +705,12 @@ export function createOfflineIndicatorRenderer(
 const styles = StyleSheet.create({
   container: {
     width: '100%',
+    minWidth: 0,
+    overflow: 'hidden',
   },
   inner: {
+    width: '100%',
+    minWidth: 0,
     flexDirection: 'row',
     alignItems: 'center',
     minHeight: 40,

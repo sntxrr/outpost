@@ -1,10 +1,9 @@
-import { PanelRight, PanelRightClose } from 'lucide-react-native';
 import React from 'react';
 import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { useTheme } from '../theme';
-import { OUTPOST_APPS, SETTINGS_ROUTE, type AppId, type ShellRouteId } from './apps';
+import { OUTPOST_APPS, type AppId, type ShellRouteId } from './apps';
 import {
   EMPTY_SHELL_BADGES,
   formatShellBadge,
@@ -17,13 +16,8 @@ import { useNavScrub } from './useNavScrub';
 
 export interface NavigationRailProps {
   readonly activeRoute: ShellRouteId;
-  readonly canShowWorkbench: boolean;
-  readonly workbenchOpen: boolean;
   readonly badges?: ShellBadgeSnapshot;
   readonly onSelectApp: (appId: AppId) => void;
-  readonly onSelectSettings: () => void;
-  readonly onToggleWorkbench: () => void;
-  readonly onLongPressItem: (item: LongPressNavItem) => void;
   readonly onScrubPreview: (
     item: LongPressNavItem | null,
     options?: { readonly scrubbing: boolean },
@@ -33,35 +27,20 @@ export interface NavigationRailProps {
 /**
  * Tablet presentation of Outpost's unified six-App navigator (from 600pt width).
  * Fixed slim icons-only rail (~56pt + left safe area): anchors Outpost's fire-lookout
- * tower mark at top, the 6 Apps in the primary column (with active accent indicator,
- * badges, accessibility labels, and hold-to-scrub floating label HUD), and
- * Workbench (from 768pt) + Settings in the footer.
+ * tower mark at top and the 6 Apps in the primary column (with active accent indicator,
+ * badges, accessibility labels, and hold-to-scrub floating label HUD), matching the Web
+ * shell rail. Workbench lives in `ShellHeader` (from 768pt) and Settings lives in
+ * `ShellUserMenu`.
  */
 export function NavigationRail({
   activeRoute,
-  canShowWorkbench,
-  workbenchOpen,
   badges = EMPTY_SHELL_BADGES,
   onSelectApp,
-  onSelectSettings,
-  onToggleWorkbench,
-  onLongPressItem,
   onScrubPreview,
 }: NavigationRailProps) {
   const insets = useSafeAreaInsets();
   const { theme } = useTheme();
   const { colors, chromeMetrics, radii, spacing, fontFamilies } = theme;
-  const SettingsIcon = SETTINGS_ROUTE.icon;
-  const settingsSelected = activeRoute === 'settings';
-  const WorkbenchIcon = workbenchOpen ? PanelRightClose : PanelRight;
-  const workbenchBadge = formatShellBadge(badges.tasksDue, badges.mode);
-  const workbenchAccessibilityLabel = formatShellBadgeAccessibilityLabel(
-    'Workbench',
-    'workbench',
-    badges.tasksDue,
-    badges.mode,
-  );
-  const workbenchBadgeRingColor = colors.bgRail;
 
   const {
     setContainerNode,
@@ -213,117 +192,6 @@ export function NavigationRail({
           })}
         </View>
       </ScrollView>
-
-      <View style={[styles.footer, { borderTopColor: colors.borderHairline }]}>
-        {canShowWorkbench ? (
-          <Pressable
-            testID="rail-workbench-toggle"
-            onPress={onToggleWorkbench}
-            onLongPress={() =>
-              onLongPressItem({ label: 'Workbench', icon: WorkbenchIcon })
-            }
-            accessibilityRole="button"
-            accessibilityLabel={workbenchAccessibilityLabel}
-            accessibilityState={{ expanded: workbenchOpen }}
-            style={({ pressed }) => [
-              styles.railItem,
-              {
-                borderRadius: radii.md,
-                backgroundColor: workbenchOpen
-                  ? colors.selectionBg
-                  : pressed
-                    ? colors.bgHover
-                    : 'transparent',
-              },
-            ]}
-          >
-            <View style={styles.iconWrap}>
-              <WorkbenchIcon
-                size={20}
-                color={workbenchOpen ? colors.accentText : colors.textSecondary}
-                strokeWidth={workbenchOpen ? 2.1 : 1.85}
-              />
-              {workbenchBadge.kind === 'dot' ? (
-                <View
-                  pointerEvents="none"
-                  testID="rail-workbench-badge-dot"
-                  style={[
-                    styles.badgeDot,
-                    {
-                      backgroundColor: colors.accent,
-                      borderColor: workbenchBadgeRingColor,
-                    },
-                  ]}
-                />
-              ) : workbenchBadge.kind === 'count' ? (
-                <View
-                  pointerEvents="none"
-                  testID="rail-workbench-badge-count"
-                  style={[
-                    styles.badgeCount,
-                    {
-                      backgroundColor: colors.accent,
-                      borderColor: workbenchBadgeRingColor,
-                    },
-                  ]}
-                >
-                  <Text
-                    numberOfLines={1}
-                    maxFontSizeMultiplier={1.1}
-                    style={[
-                      styles.badgeCountText,
-                      {
-                        color: colors.accentFg,
-                        fontFamily: fontFamilies.sans.bold,
-                      },
-                    ]}
-                  >
-                    {workbenchBadge.label}
-                  </Text>
-                </View>
-              ) : null}
-            </View>
-          </Pressable>
-        ) : null}
-
-        <Pressable
-          testID="rail-settings-button"
-          onPress={onSelectSettings}
-          onLongPress={() =>
-            onLongPressItem({
-              label: SETTINGS_ROUTE.label,
-              icon: SETTINGS_ROUTE.icon,
-            })
-          }
-          accessibilityRole="tab"
-          accessibilityLabel={SETTINGS_ROUTE.label}
-          accessibilityState={{ selected: settingsSelected }}
-          style={({ pressed }) => [
-            styles.railItem,
-            {
-              borderRadius: radii.md,
-              backgroundColor: settingsSelected
-                ? colors.selectionBg
-                : pressed
-                  ? colors.bgHover
-                  : 'transparent',
-            },
-          ]}
-        >
-          {settingsSelected ? (
-            <View
-              pointerEvents="none"
-              testID="rail-settings-active-indicator"
-              style={[styles.activeEdge, { backgroundColor: colors.accentText }]}
-            />
-          ) : null}
-          <SettingsIcon
-            size={20}
-            color={settingsSelected ? colors.accentText : colors.textSecondary}
-            strokeWidth={settingsSelected ? 2.15 : 1.75}
-          />
-        </Pressable>
-      </View>
     </View>
   );
 }
@@ -390,10 +258,5 @@ const styles = StyleSheet.create({
     lineHeight: 11,
     fontVariant: ['tabular-nums'],
     includeFontPadding: false,
-  },
-  footer: {
-    borderTopWidth: 1,
-    paddingTop: 8,
-    gap: 4,
   },
 });

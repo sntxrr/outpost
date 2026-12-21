@@ -91,6 +91,7 @@ describe('MobilePushSection rendering', () => {
   it('renders Disabled state with pre-filled optional contact email, full verbatim privacy notice, terms link, and one-click Enable button', () => {
     const html = renderSection({ state: baseDisabled }, 'maya@example.com');
 
+    expect(html).toContain('id="mobile-push"');
     expect(html).toContain('data-testid="admin-mobile-push-section"');
     expect(html).toContain('data-status="disabled"');
     expect(html).toContain('Mobile push notifications');
@@ -265,6 +266,18 @@ describe('MobilePushSection rendering', () => {
     expect(html).not.toContain('value="maya@example.com"');
     expect(html).toContain('Managed by config');
     expect(html).toMatch(/disabled=""[^>]*data-testid="mobile-push-contact-email-input"|data-testid="mobile-push-contact-email-input"[^>]*disabled=""/);
+  });
+
+  it('includes the #mobile-push section anchor even while loading live state', () => {
+    const client = new QueryClient();
+    const html = renderToStaticMarkup(
+      <QueryClientProvider client={client}>
+        <MobilePushSection userID="admin-loading" />
+      </QueryClientProvider>,
+    );
+
+    expect(html).toContain('id="mobile-push"');
+    expect(html).toContain('data-testid="admin-mobile-push-section"');
   });
 });
 

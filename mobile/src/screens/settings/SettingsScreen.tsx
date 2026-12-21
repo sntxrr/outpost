@@ -9,12 +9,14 @@ import {
   SquareCheckBig,
   type LucideIcon,
 } from 'lucide-react-native';
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 
 import { useOptionalCoreRuntime, useOptionalMobileRuntime } from '@/core';
 import { useResponsiveLayout } from '@/layout';
 import {
+  getLastSelectedSettingsSection,
+  setLastSelectedSettingsSection,
   subscribeSettingsSectionRequests,
   takePendingSettingsSectionRequest,
   UserAvatar,
@@ -77,7 +79,7 @@ export interface SettingsScreenProps {
  * - Dev Diagnostics (visible ONLY when `isDevDiagnosticsEnabled()` is true)
  */
 export function SettingsScreen({
-  initialSection = 'appearance',
+  initialSection,
   devDiagnosticsEnabled,
 }: SettingsScreenProps = {}) {
   const layout = useResponsiveLayout();
@@ -144,12 +146,26 @@ export function SettingsScreen({
     return base;
   }, [showDevDiagnostics]);
 
-  const [selectedSection, setSelectedSection] = useState<SettingsSectionId>(
-    () => takePendingSettingsSectionRequest() ?? initialSection,
-  );
+  const [selectedSection, setSelectedSection] = useState<SettingsSectionId>(() => {
+    const pending = takePendingSettingsSectionRequest();
+    if (pending) {
+      setLastSelectedSettingsSection(pending);
+      return pending;
+    }
+    if (initialSection !== undefined) {
+      return initialSection;
+    }
+    return getLastSelectedSettingsSection() ?? 'appearance';
+  });
+
+  const handleSelectSection = useCallback((section: SettingsSectionId) => {
+    setLastSelectedSettingsSection(section);
+    setSelectedSection(section);
+  }, []);
 
   useEffect(() => {
     return subscribeSettingsSectionRequests((nextSection) => {
+      setLastSelectedSettingsSection(nextSection);
       setSelectedSection(nextSection);
     });
   }, []);
@@ -280,7 +296,7 @@ export function SettingsScreen({
                 testID={`settings-nav-${section.id}`}
                 selected={selected}
                 isLast={idx === sections.length - 1}
-                onPress={() => setSelectedSection(section.id)}
+                onPress={() => handleSelectSection(section.id)}
                 accessibilityLabel={section.label}
               >
                 <View style={styles.navRow}>
@@ -340,7 +356,7 @@ export function SettingsScreen({
               <Pressable
                 key={section.id}
                 testID={`settings-nav-${section.id}`}
-                onPress={() => setSelectedSection(section.id)}
+                onPress={() => handleSelectSection(section.id)}
                 accessibilityRole="tab"
                 accessibilityLabel={section.label}
                 accessibilityState={{ selected }}

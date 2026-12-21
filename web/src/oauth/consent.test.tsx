@@ -372,13 +372,19 @@ describe('OAuthConsentView distinct rendering edge cases', () => {
     expect(html).not.toContain('type="checkbox"');
     expect(html).toContain('Sign in to Outpost Mobile');
     expect(html).toContain('data-testid="oauth-mobile-device-name"');
+    expect(html).toContain('data-device-form-factor="phone"');
     expect(html).toContain('Maya&#x27;s iPhone 16');
     expect(html).toContain('Only allow this if you just started signing in from the Outpost app on this device.');
     expect(html).toContain('>Allow</button>');
     expect(html).toContain('>Cancel</button>');
 
+    const tabletHTML = renderConsentView({ ...mobileConsent, device_name: 'Android Tablet' });
+    expect(tabletHTML).toContain('data-device-form-factor="tablet"');
+    expect(tabletHTML).toContain('Android Tablet');
+
     const fallbackHTML = renderConsentView({ ...mobileConsent, device_name: '   ' });
     expect(fallbackHTML).toContain('Mobile device');
+    expect(fallbackHTML).toContain('data-device-form-factor="phone"');
   });
 
   it('renders expired state when approval query parameter is missing', () => {

@@ -278,8 +278,14 @@ function applyIosHelperPodfileTarget(podfileContents, helper) {
   return `${podfileContents.trimEnd()}\n${block}`;
 }
 
+function hasTargetByName(project, targetName) {
+  return Boolean(
+    project.pbxTargetByName(targetName) || project.pbxTargetByName(`"${targetName}"`),
+  );
+}
+
 function addIosHelperTargetToXcodeProject(project, helper, iosTeamId) {
-  if (project.pbxTargetByName(helper.targetName)) {
+  if (hasTargetByName(project, helper.targetName)) {
     return;
   }
 
@@ -291,8 +297,11 @@ function addIosHelperTargetToXcodeProject(project, helper, iosTeamId) {
   );
 
   // xcode's addTarget creates a PBXBuildFile for productFile in "Copy Files" even for
-  // standalone 'application' targets where no Copy Files build phase exists. Remove
-  // that orphan build file so the generated project stays clean.
+  // standalone 'application' targets where no Copy Files build phase exists, and when
+  // PBXTargetDependency already exists (for example after NSE runs first in Expo's
+  // LIFO mod order) it also attaches the standalone helper as a build dependency of
+  // the main app target. Strip both so device builds of the main app never try to
+  // compile or code-sign the simulator-only helper target.
   const productRef = target.pbxNativeTarget.productReference;
   const buildFileSection = project.pbxBuildFileSection();
   for (const key of Object.keys(buildFileSection)) {
@@ -301,6 +310,36 @@ function addIosHelperTargetToXcodeProject(project, helper, iosTeamId) {
     if (entry && entry.fileRef === productRef) {
       delete buildFileSection[key];
       delete buildFileSection[`${key}_comment`];
+    }
+  }
+
+  const objects = project.hash?.project?.objects || {};
+  const depSection = objects.PBXTargetDependency || {};
+  const proxySection = objects.PBXContainerItemProxy || {};
+  const removedDepUuids = new Set();
+  for (const depUuid of Object.keys(depSection)) {
+    if (depUuid.endsWith('_comment')) continue;
+    const dep = depSection[depUuid];
+    if (dep && dep.target === target.uuid) {
+      removedDepUuids.add(depUuid);
+      if (dep.targetProxy) {
+        delete proxySection[dep.targetProxy];
+        delete proxySection[`${dep.targetProxy}_comment`];
+      }
+      delete depSection[depUuid];
+      delete depSection[`${depUuid}_comment`];
+    }
+  }
+  if (removedDepUuids.size > 0) {
+    const nativeTargets = objects.PBXNativeTarget || {};
+    for (const nativeUuid of Object.keys(nativeTargets)) {
+      if (nativeUuid.endsWith('_comment')) continue;
+      const nativeTarget = nativeTargets[nativeUuid];
+      if (nativeTarget && Array.isArray(nativeTarget.dependencies)) {
+        nativeTarget.dependencies = nativeTarget.dependencies.filter(
+          (entry) => !removedDepUuids.has(entry?.value),
+        );
+      }
     }
   }
 
@@ -547,13 +586,105 @@ function applyIosNotificationServicePodfileTarget(podfileContents, nse) {
   return `${podfileContents.trimEnd()}\n${block}`;
 }
 
+function unquotePbxValue(value) {
+  return typeof value === 'string' ? value.replace(/^"(.*)"$/, '$1') : '';
+}
+
+function findMainApplicationTarget(project, excludedTargetNames) {
+  const objs = project.hash?.project?.objects;
+  const nativeTargets = objs?.PBXNativeTarget;
+  if (!nativeTargets || typeof nativeTargets !== 'object') {
+    return null;
+  }
+
+  const firstProject = project.getFirstProject()?.firstProject;
+  const orderedUuids = Array.isArray(firstProject?.targets)
+    ? firstProject.targets
+        .map((entry) => (typeof entry === 'string' ? entry : entry?.value))
+        .filter(Boolean)
+    : Object.keys(nativeTargets).filter((key) => !key.endsWith('_comment'));
+
+  for (const uuid of orderedUuids) {
+    const candidate = nativeTargets[uuid];
+    if (!candidate || typeof candidate !== 'object') continue;
+    const productType = unquotePbxValue(candidate.productType);
+    if (productType !== 'com.apple.product-type.application') continue;
+    const name = unquotePbxValue(candidate.name);
+    if (excludedTargetNames.has(name)) continue;
+    return { uuid, target: candidate };
+  }
+
+  return null;
+}
+
+function ensureHostTargetDependency(project, nse, extensionTargetUuid, excludedTargetNames) {
+  const objs = project.hash?.project?.objects;
+  if (!objs || typeof objs !== 'object') {
+    return;
+  }
+
+  const host = findMainApplicationTarget(project, excludedTargetNames);
+  if (!host) {
+    return;
+  }
+
+  if (!objs.PBXContainerItemProxy || typeof objs.PBXContainerItemProxy !== 'object') {
+    objs.PBXContainerItemProxy = {};
+  }
+  if (!objs.PBXTargetDependency || typeof objs.PBXTargetDependency !== 'object') {
+    objs.PBXTargetDependency = {};
+  }
+  if (!Array.isArray(host.target.dependencies)) {
+    host.target.dependencies = [];
+  }
+
+  const alreadyLinked = host.target.dependencies.some((entry) => {
+    const depUuid = typeof entry === 'string' ? entry : entry?.value;
+    if (!depUuid) return false;
+    const dep = objs.PBXTargetDependency[depUuid];
+    return Boolean(dep && dep.target === extensionTargetUuid);
+  });
+  if (alreadyLinked) {
+    return;
+  }
+
+  const firstProjectEntry = project.getFirstProject();
+  const firstProjectUuid = firstProjectEntry?.uuid || project.hash.project.rootObject;
+  const proxyUuid = project.generateUuid();
+
+  objs.PBXContainerItemProxy[proxyUuid] = {
+    isa: 'PBXContainerItemProxy',
+    containerPortal: firstProjectUuid,
+    containerPortal_comment: project.hash.project.rootObject_comment || 'Project object',
+    proxyType: 1,
+    remoteGlobalIDString: extensionTargetUuid,
+    remoteInfo: `"${nse.targetName}"`,
+  };
+  objs.PBXContainerItemProxy[`${proxyUuid}_comment`] = 'PBXContainerItemProxy';
+
+  const depUuid = project.generateUuid();
+  objs.PBXTargetDependency[depUuid] = {
+    isa: 'PBXTargetDependency',
+    target: extensionTargetUuid,
+    target_comment: nse.targetName,
+    targetProxy: proxyUuid,
+    targetProxy_comment: 'PBXContainerItemProxy',
+  };
+  objs.PBXTargetDependency[`${depUuid}_comment`] = 'PBXTargetDependency';
+
+  host.target.dependencies.push({
+    value: depUuid,
+    comment: 'PBXTargetDependency',
+  });
+}
+
 function addIosNotificationServiceTargetToXcodeProject(
   project,
   nse,
   iosTeamId,
   options = {},
 ) {
-  if (project.pbxTargetByName(nse.targetName)) {
+  if (hasTargetByName(project, nse.targetName)) {
     return;
   }
 
@@ -563,6 +694,16 @@ function addIosNotificationServiceTargetToXcodeProject(
     nse.targetName,
     nse.bundleIdentifier,
   );
+
+  // node-xcode's addTargetDependency silently no-ops on clean Expo prebuilds
+  // where PBXTargetDependency / PBXContainerItemProxy sections are not yet
+  // initialized, causing CocoaPods to abort with "Unable to find host target(s)".
+  // Explicitly wire the host app target dependency here.
+  const excludedTargetNames = new Set(['OutpostAuthRefreshHelper', nse.targetName]);
+  if (typeof options.helperTargetName === 'string' && options.helperTargetName.length > 0) {
+    excludedTargetNames.add(options.helperTargetName);
+  }
+  ensureHostTargetDependency(project, nse, target.uuid, excludedTargetNames);
 
   // Mark the embedded .appex Copy Files build entry with RemoveHeadersOnCopy so
   // Xcode archiving cleanly embeds the extension in PlugIns/.
@@ -765,6 +906,7 @@ function withOutpostIdentity(config, { identity, env = process.env }) {
         version: modConfig.version || '0.1.0',
         buildNumber: modConfig.ios?.buildNumber || '1',
         sourceFiles: customSwiftFiles.length > 0 ? customSwiftFiles : ['NotificationService.swift'],
+        ...(helper ? { helperTargetName: helper.targetName } : {}),
       });
       return modConfig;
     });

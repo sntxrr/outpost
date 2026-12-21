@@ -4,6 +4,7 @@ import {
   type OutpostApiClient,
 } from '@outpost/api-client';
 import type { QueryClient, QueryKey } from '@tanstack/react-query';
+import { Linking } from 'react-native';
 
 import {
   hasCapability,
@@ -18,6 +19,10 @@ import {
   type MeCapabilities,
 } from '@/settings/me-capabilities';
 
+import {
+  createNativeOutpostPushBridge,
+  type OutpostPushBridge,
+} from '../../../modules/outpost-push/src';
 import {
   APPEARANCE_PREFERENCES_QUERY_KEY,
   type ServerPreferencePatch,
@@ -36,7 +41,8 @@ export type InstanceMobilePushStatus =
   | 'enabled'
   | 'disabled'
   | 'revoked'
-  | 'server_unsupported';
+  | 'server_unsupported'
+  | 'unavailable';
 
 export type NotificationBadgeMode = 'dot' | 'count' | 'off';
 
@@ -532,6 +538,48 @@ export async function fetchPushDevices(
   }
 }
 
+export interface BrowserPushSubscriptionsFallbackResult {
+  readonly ok: boolean;
+  readonly devices: readonly NotificationDeviceItem[];
+}
+
+/**
+ * Best-effort fallback for older Outpost servers without `GET /api/v1/push/devices`
+ * (`mobile_push` capability missing): lists existing browser Web Push sign-ups from
+ * `GET /api/v1/push/subscriptions` and reports whether the server actually responded
+ * cleanly (used to distinguish a real pre-Wave-4 server from a proxy/upstream 404).
+ */
+export async function fetchBrowserPushSubscriptionsFallbackWithStatus(
+  apiClient: OutpostApiClient,
+  options?: {
+    readonly signal?: AbortSignal;
+  },
+): Promise<BrowserPushSubscriptionsFallbackResult> {
+  try {
+    const result = await apiClient.GET('/api/v1/push/subscriptions', {
+      signal: options?.signal,
+    });
+    if (!result.response.ok || !result.data || !Array.isArray(result.data.items)) {
+      return { ok: false, devices: [] };
+    }
+    return {
+      ok: true,
+      devices: result.data.items.map((sub) => ({
+        id: sub.id,
+        kind: 'browser' as const,
+        label: sub.device_label?.trim() || 'Web browser',
+        current: false,
+        enabled: true,
+        createdAt: sub.created_at,
+        lastSeenAt: sub.last_used_at ?? null,
+        lastPushAt: sub.last_used_at ?? null,
+      })),
+    };
+  } catch {
+    return { ok: false, devices: [] };
+  }
+}
+
 /**
  * Best-effort fallback for older Outpost servers without `GET /api/v1/push/devices`
  * (`mobile_push` capability missing): lists existing browser Web Push sign-ups from
@@ -543,26 +591,8 @@ export async function fetchBrowserPushSubscriptionsFallback(
     readonly signal?: AbortSignal;
   },
 ): Promise<readonly NotificationDeviceItem[]> {
-  try {
-    const result = await apiClient.GET('/api/v1/push/subscriptions', {
-      signal: options?.signal,
-    });
-    if (!result.response.ok || !result.data || !Array.isArray(result.data.items)) {
-      return [];
-    }
-    return result.data.items.map((sub) => ({
-      id: sub.id,
-      kind: 'browser' as const,
-      label: sub.device_label?.trim() || 'Web browser',
-      current: false,
-      enabled: true,
-      createdAt: sub.created_at,
-      lastSeenAt: sub.last_used_at ?? null,
-      lastPushAt: sub.last_used_at ?? null,
-    }));
-  } catch {
-    return [];
-  }
+  const result = await fetchBrowserPushSubscriptionsFallbackWithStatus(apiClient, options);
+  return result.devices;
 }
 
 export async function updateMobilePushDeviceEnabled(
@@ -744,6 +774,10 @@ export function deriveInstancePushStatus(
     return input.meCapabilities.features.mobile_push ? 'enabled' : 'disabled';
   }
 
+  if (input.devicesStatus === 'error') {
+    return 'unavailable';
+  }
+
   return 'disabled';
 }
 
@@ -761,13 +795,59 @@ export function classifyNotificationPermissionSnapshot(
     return 'granted';
   }
   const normalized = snapshot.status?.trim().toLowerCase();
-  if (normalized === 'denied' || snapshot.canAskAgain === false) {
-    return 'denied';
-  }
   if (normalized === 'unavailable') {
     return null;
   }
+  if (snapshot.canAskAgain === false) {
+    return 'denied';
+  }
+  if (normalized === 'denied') {
+    if (snapshot.canAskAgain === true) {
+      return 'undetermined';
+    }
+    return 'denied';
+  }
   return 'undetermined';
+}
+
+type OutpostPushNotificationSettingsCapable = Partial<OutpostPushBridge> & {
+  readonly openNotificationSettings?: () => Promise<boolean>;
+};
+
+export interface OpenOsNotificationSettingsOptions {
+  readonly pushBridge?: OutpostPushNotificationSettingsCapable | null;
+  readonly openFallbackSettings?: () => Promise<void>;
+}
+
+/**
+ * Opens the OS app notification settings screen directly when supported by the
+ * native `outpost-push` bridge (Android notification settings intent), falling
+ * back to `Linking.openSettings()` when unavailable or unsuccessful.
+ */
+export async function openOsNotificationSettings(
+  options?: OpenOsNotificationSettingsOptions,
+): Promise<void> {
+  const bridge: OutpostPushNotificationSettingsCapable | null =
+    options?.pushBridge !== undefined
+      ? options.pushBridge
+      : (createNativeOutpostPushBridge() as OutpostPushNotificationSettingsCapable);
+
+  if (bridge && typeof bridge.openNotificationSettings === 'function') {
+    try {
+      const opened = await bridge.openNotificationSettings();
+      if (opened) {
+        return;
+      }
+    } catch {
+      // Fall back to Linking.openSettings() below.
+    }
+  }
+
+  if (options?.openFallbackSettings) {
+    await options.openFallbackSettings();
+    return;
+  }
+  await Linking.openSettings();
 }
 
 export function createDefaultNotificationsPermissionsAdapter(): PushPermissionsAdapter {

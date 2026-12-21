@@ -19,6 +19,7 @@ export interface MemoryOutpostPushBridgeOptions {
   readonly initialColdLaunchTap?: PushNotificationTapEvent | null;
   readonly initialBadgeCount?: number;
   readonly onSweepDelivered?: () => SweepDeliveredResult | Promise<SweepDeliveredResult>;
+  readonly onOpenNotificationSettings?: () => boolean | Promise<boolean>;
 }
 
 export interface MemoryOutpostPushBridge extends OutpostPushBridge {
@@ -134,6 +135,13 @@ export function createMemoryOutpostPushBridge(
       const next = coldLaunchTap;
       coldLaunchTap = null;
       return next ? { ...next } : null;
+    },
+
+    async openNotificationSettings(): Promise<boolean> {
+      if (options.onOpenNotificationSettings) {
+        return Boolean(await options.onOpenNotificationSettings());
+      }
+      return available;
     },
 
     addForegroundPushAlertListener(

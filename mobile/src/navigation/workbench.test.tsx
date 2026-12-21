@@ -1901,7 +1901,9 @@ describe('Live tablet Workbench — Slice 3: AppShell responsive rules & 3 table
     expect(onNavigate).not.toHaveBeenCalled();
     expect(screen.queryByTestId('workbench-drawer')).toBeNull();
 
-    // S6 at 834pt (768–1023pt): reopen Workbench, then tap another App in NavigationRail -> auto-closes Workbench!
+    // S6 at 834pt (768–1023pt): reopen Workbench via ShellHeader (never NavigationRail), then tap another App in NavigationRail -> auto-closes Workbench!
+    expect(screen.queryByTestId('rail-workbench-toggle')).toBeNull();
+    expect(screen.queryByTestId('rail-settings-button')).toBeNull();
     await fireEvent.press(screen.getByTestId('shell-workbench-toggle'));
     expect(screen.getByTestId('workbench-drawer')).toBeTruthy();
 
@@ -1909,10 +1911,12 @@ describe('Live tablet Workbench — Slice 3: AppShell responsive rules & 3 table
     expect(onNavigate).toHaveBeenCalledWith('email');
     expect(screen.queryByTestId('workbench-drawer')).toBeNull();
 
-    // S6 at 1024pt (>= 1024pt): open Workbench, then tap another App in NavigationRail -> Workbench STAYS open!
+    // S6 at 1024pt (>= 1024pt): open Workbench via ShellHeader (never NavigationRail), then tap another App in NavigationRail -> Workbench STAYS open!
     await setViewport(1024, 768);
     await view.rerender(renderShell('email'));
 
+    expect(screen.queryByTestId('rail-workbench-toggle')).toBeNull();
+    expect(screen.queryByTestId('rail-settings-button')).toBeNull();
     await fireEvent.press(screen.getByTestId('shell-workbench-toggle'));
     expect(screen.getByTestId('workbench-drawer')).toBeTruthy();
 

@@ -16,7 +16,7 @@ import React, {
   useState,
   useSyncExternalStore,
 } from 'react';
-import { AppState, Platform, type AppStateStatus } from 'react-native';
+import { Appearance, AppState, Platform, type AppStateStatus } from 'react-native';
 
 import {
   syncAppIconForTheme,
@@ -473,6 +473,21 @@ interface ThemeBridgeHandle {
   reset(): void;
 }
 
+function NativeAppearanceSyncBridge() {
+  const { mode } = useTheme();
+  useEffect(() => {
+    if (typeof Appearance?.setColorScheme !== 'function') {
+      return;
+    }
+    try {
+      Appearance.setColorScheme(mode === 'system' ? 'auto' : mode);
+    } catch {
+      // Ignore in test/web environments where native Appearance overrides are unavailable.
+    }
+  }, [mode]);
+  return null;
+}
+
 function ThemeControllerBridge({
   bridgeRef,
   ready,
@@ -482,13 +497,22 @@ function ThemeControllerBridge({
   readonly ready: boolean;
   readonly isForeground: boolean;
 }) {
-  const { paletteId, mode, setPaletteId, setMode, setSyncWithAccount } = useTheme();
+  const { paletteId, setPaletteId, setMode, setSyncWithAccount } = useTheme();
   const { setDesktopSurface } = useDesktopSurfaceSync();
   const isAppIconSyncDeferred = useIsAppIconSyncDeferred();
+  // Track the baseline palette from boot hydration, remote preference sync,
+  // sign-out reset, or the last explicit icon sync. Only an explicit local
+  // palette pick triggers iOS setAlternateIconName (always using the adaptive
+  // `'system'` icon set so Light/Dark mode toggles, remote syncs, and sign-out
+  // never trigger iOS's modal "You have changed the icon" alert).
+  const baselinePaletteRef = useRef<PaletteId>(paletteId);
+  const initializedRef = useRef(false);
+
   useEffect(() => {
     bridgeRef.current = {
       apply(patch) {
         if (patch.paletteId !== undefined) {
+          baselinePaletteRef.current = patch.paletteId;
           setPaletteId(patch.paletteId);
         }
         if (patch.mode !== undefined) {
@@ -502,6 +526,7 @@ function ThemeControllerBridge({
         }
       },
       reset() {
+        baselinePaletteRef.current = 'graphite';
         setPaletteId('graphite');
         setMode('system');
         setDesktopSurface('flat');
@@ -514,11 +539,24 @@ function ThemeControllerBridge({
   }, [bridgeRef, setDesktopSurface, setMode, setPaletteId, setSyncWithAccount]);
 
   useEffect(() => {
-    if (!ready || !isForeground || isAppIconSyncDeferred) {
+    if (!ready) {
+      baselinePaletteRef.current = paletteId;
       return;
     }
-    void syncAppIconForTheme(paletteId, mode);
-  }, [ready, isForeground, isAppIconSyncDeferred, paletteId, mode]);
+    if (!initializedRef.current) {
+      initializedRef.current = true;
+      baselinePaletteRef.current = paletteId;
+      return;
+    }
+    if (!isForeground || isAppIconSyncDeferred) {
+      return;
+    }
+    if (paletteId === baselinePaletteRef.current) {
+      return;
+    }
+    baselinePaletteRef.current = paletteId;
+    void syncAppIconForTheme(paletteId, 'system');
+  }, [ready, isForeground, isAppIconSyncDeferred, paletteId]);
 
   return null;
 }
@@ -3308,6 +3346,7 @@ export function RootProviders({
           initialMode={initialMode}
         >
           <BottomChromeInsetProvider>
+            <NativeAppearanceSyncBridge />
             {isLiveMode ? (
               <ThemeControllerBridge
                 bridgeRef={themeBridgeRef}

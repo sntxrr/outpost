@@ -14,6 +14,7 @@ import type { MeCapabilities } from '../settings/me-capabilities';
 import type { DurableStore } from '../storage/durable-db';
 import type { SyncClock } from '../sync/types';
 import {
+  classifyPermissionSnapshot,
   createDurablePushManagerPersistence,
   createPushManager,
   EXPLICIT_REMOVE_WINDOW_MS,
@@ -1984,6 +1985,132 @@ describe('mobile push-manager (#1182)', () => {
 
       expect(rows.has(PUSH_MANAGER_PERSISTENCE_KEY)).toBe(true);
       expect(await persistence.read()).toEqual(record);
+    });
+
+    it('classifies Android 13+ never-asked denied+canAskAgain=true as undetermined while preserving denied for canAskAgain=false or undefined', async () => {
+      expect(
+        classifyPermissionSnapshot({ granted: false, status: 'denied', canAskAgain: true }),
+      ).toBe('undetermined');
+      expect(
+        classifyPermissionSnapshot({ granted: false, status: 'denied', canAskAgain: false }),
+      ).toBe('denied');
+      expect(
+        classifyPermissionSnapshot({ granted: false, status: 'denied', canAskAgain: undefined }),
+      ).toBe('denied');
+      expect(
+        classifyPermissionSnapshot({ granted: false, status: 'undetermined', canAskAgain: false }),
+      ).toBe('denied');
+      expect(
+        classifyPermissionSnapshot({ granted: false, status: 'undetermined', canAskAgain: true }),
+      ).toBe('undetermined');
+      expect(
+        classifyPermissionSnapshot({ granted: false, status: 'unavailable', canAskAgain: false }),
+      ).toBe('unknown');
+      expect(classifyPermissionSnapshot({ granted: true, status: 'granted' })).toBe('granted');
+
+      // Fresh Android 13+ install: getPermissionsAsync returns denied + canAskAgain: true,
+      // so start() treats it as undetermined and prompts once post-sign-in when mobile push is on.
+      const pushBridge = createMemoryOutpostPushBridge({
+        initialTokenInfo: { platform: 'android', token: 'fcm-token-1', apnsEnvironment: null },
+      });
+      const perms = makePermissionsAdapter({
+        granted: false,
+        status: 'denied',
+        canAskAgain: true,
+      });
+      perms.requestPermissionsAsync.mockImplementation(async () => {
+        const next = { granted: true, status: 'granted', canAskAgain: false };
+        perms.setCurrent(next);
+        return next;
+      });
+      const apiClient = {
+        GET: jest.fn(async (routePath: string) => {
+          if (routePath === '/api/v1/push/devices') {
+            return {
+              response: { ok: true, status: 200 },
+              data: {
+                items: [],
+                mobile_push_enabled: true,
+                mobile_push_revoked: false,
+                web_push_enabled: false,
+              },
+            };
+          }
+          throw new Error(`Unexpected GET ${routePath}`);
+        }),
+        POST: jest.fn(async () => ({
+          response: { ok: true, status: 201 },
+          data: {
+            challenge_pending: false,
+            relay_instance_id_hash: 'bb'.repeat(32),
+            device: {
+              id: 'mpd_android_1',
+              platform: 'android',
+              app_id: 'com.tumbleweedlabs.outpost',
+              device_label: 'Pixel 9',
+              enabled: true,
+              os_notifications_enabled: true,
+              registration_state: 'active',
+              timezone: 'UTC',
+              created_at: '2026-12-20T10:00:00Z',
+              current: true,
+            },
+          },
+        })),
+        PATCH: jest.fn(),
+      } as unknown as OutpostApiClient;
+
+      const manager = createPushManager({
+        getApiClient: () => apiClient,
+        pushBridge,
+        permissionsAdapter: perms.adapter,
+        getCapabilities: () => makeCapabilities({ mobilePush: true }),
+        getAppId: () => 'com.tumbleweedlabs.outpost',
+        getDeviceLabel: () => 'Pixel 9',
+        getTimeZone: () => 'UTC',
+      });
+
+      await manager.start();
+      expect(perms.requestPermissionsAsync).toHaveBeenCalledTimes(1);
+      expect(manager.getSnapshot().osPermission).toBe('granted');
+      expect(manager.getSnapshot().registrationState).toBe('active');
+      manager.dispose();
+    });
+
+    it('does not treat a proxy/unreachable 404 on /api/v1/push/devices as server_unsupported unless capabilities or /api/v1/push/subscriptions confirm pre-Wave-4', async () => {
+      const pushBridge = createMemoryOutpostPushBridge({ initialTokenInfo: IOS_TOKEN });
+      const perms = makePermissionsAdapter({ granted: true, status: 'granted' });
+
+      const unreachable404Api = {
+        GET: jest.fn(async (routePath: string) => {
+          if (routePath === '/api/v1/me/capabilities') {
+            return { response: { ok: false, status: 502 }, error: { title: 'Bad Gateway' } };
+          }
+          if (routePath === '/api/v1/push/devices') {
+            return { response: { ok: false, status: 404 }, error: { title: 'Not Found' } };
+          }
+          if (routePath === '/api/v1/push/subscriptions') {
+            return { response: { ok: false, status: 502 }, error: { title: 'Bad Gateway' } };
+          }
+          throw new Error(`Unexpected GET ${routePath}`);
+        }),
+        POST: jest.fn(),
+        PATCH: jest.fn(),
+      } as unknown as OutpostApiClient;
+
+      const manager = createPushManager({
+        getApiClient: () => unreachable404Api,
+        pushBridge,
+        permissionsAdapter: perms.adapter,
+        getAppId: () => 'com.tumbleweedlabs.outpost',
+        getDeviceLabel: () => 'Maya iPhone',
+        getTimeZone: () => 'UTC',
+      });
+
+      await manager.start();
+      expect(manager.getSnapshot().instancePushStatus).toBe('unknown');
+      expect(manager.getSnapshot().lastError).toMatch(/404|devices/i);
+      manager.dispose();
     });
   });
 });

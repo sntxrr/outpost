@@ -6,9 +6,10 @@ import { createOutpostClient } from '@outpost/api-client';
 import { focusManager, onlineManager, QueryClient, useQueryClient } from '@tanstack/react-query';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react-native';
 import React, { useEffect } from 'react';
-import { AppState, StyleSheet, Text, View } from 'react-native';
+import { Appearance, AppState, StyleSheet, Text, View } from 'react-native';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 
+import * as OutpostAppIcon from '../../modules/outpost-app-icon/src';
 import { useRegisterBottomChromeInset } from '../layout';
 import {
   TOAST_BOTTOM_GAP,
@@ -16,7 +17,6 @@ import {
   resetToastStore,
   showToast,
 } from '../surfaces';
-
 import { createMemoryOutpostPushBridge } from '../../modules/outpost-push/src';
 import {
   createFileWipeInProgressMarkerStore,
@@ -2197,6 +2197,212 @@ describe('Live RootProviders wiring & AuthGate (#1047)', () => {
       await act(async () => {
         resetToastStore();
       });
+    }
+  });
+
+  it('syncs native Appearance.setColorScheme on mount and Light/Dark/System switches', async () => {
+    const setColorSchemeSpy = jest.spyOn(Appearance, 'setColorScheme').mockImplementation(() => {});
+    try {
+      function ModeToggleProbe() {
+        const { mode, setMode } = useTheme();
+        return (
+          <View>
+            <Text testID="appearance-probe-mode">{mode}</Text>
+            <Text testID="appearance-set-dark" onPress={() => setMode('dark')}>
+              dark
+            </Text>
+            <Text testID="appearance-set-light" onPress={() => setMode('light')}>
+              light
+            </Text>
+            <Text testID="appearance-set-system" onPress={() => setMode('system')}>
+              system
+            </Text>
+          </View>
+        );
+      }
+
+      const view = await render(
+        <SafeAreaProvider initialMetrics={initialMetrics}>
+          <RootProviders initialMode="dark">
+            <ModeToggleProbe />
+          </RootProviders>
+        </SafeAreaProvider>,
+      );
+
+      expect(setColorSchemeSpy).toHaveBeenLastCalledWith('dark');
+
+      await fireEvent.press(screen.getByTestId('appearance-set-light'));
+      expect(setColorSchemeSpy).toHaveBeenLastCalledWith('light');
+
+      await fireEvent.press(screen.getByTestId('appearance-set-system'));
+      expect(setColorSchemeSpy).toHaveBeenLastCalledWith('auto');
+
+      await fireEvent.press(screen.getByTestId('appearance-set-dark'));
+      expect(setColorSchemeSpy).toHaveBeenLastCalledWith('dark');
+
+      await view.unmount();
+    } finally {
+      setColorSchemeSpy.mockRestore();
+    }
+  });
+
+  it('never triggers iOS app icon changes on boot, Light/Dark mode toggles, remote sync, or sign-out, and uses adaptive system icon on explicit palette pick', async () => {
+    const tempDir = await mkdtemp(path.join(tmpdir(), 'outpost-app-icon-root-'));
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: 0 } },
+    });
+    const syncIconSpy = jest
+      .spyOn(OutpostAppIcon, 'syncAppIconForTheme')
+      .mockResolvedValue(true);
+
+    try {
+      OutpostAppIcon.resetAppIconSyncDeferralsForTests();
+      const storageRoots = {
+        persistentBaseDir: path.join(tempDir, 'persistent'),
+        cacheBaseDir: path.join(tempDir, 'cache'),
+      };
+      const filesystem = createNodeStorageFilesystem();
+      const textFileStore = createNodeTextFileStore();
+      const binaryFileStore = createNodeBinaryFileStore();
+      const sqliteDriver = createNodeSqliteDriver();
+      const authBridge = createMemoryAuthStoreBridge({
+        initialInstallMarker: true,
+        initialRecord: {
+          instanceUrl: 'https://outpost.example.test',
+          clientId: 'outpost-mobile',
+          familyId: 'oaf_icon_1',
+          refreshToken: 'rt_icon_1',
+          accessToken: 'at_icon_1',
+          accessExpiresAt: new Date(Date.now() + 900_000).toISOString(),
+          pendingAttemptId: null,
+        },
+      });
+
+      const fakeLifecycle = createFakeForegroundSource('foreground');
+      const fetchImpl = (async (input: RequestInfo | URL) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+        if (url.endsWith('/api/v1/me/preferences')) {
+          return new Response(
+            JSON.stringify({ theme: 'evergreen', mode: 'dark', surface: 'flat', etag: '"p-1"' }),
+            { status: 200, headers: { 'Content-Type': 'application/json', ETag: '"p-1"' } },
+          );
+        }
+        if (url.endsWith('/api/v1/me')) {
+          return new Response(
+            JSON.stringify({ id: 'usr_1', email: 'maya@example.test', display_name: 'Maya' }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (url.endsWith('/api/v1/me/capabilities')) {
+          return new Response(
+            JSON.stringify({ capabilities: [], features: {}, limits: {}, drive: {} }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (url.includes('/api/v1/sync/changes')) {
+          return new Response(
+            JSON.stringify({ changes: [], next_cursor: '1', has_more: false }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return new Response(JSON.stringify({}), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }) as unknown as typeof fetch;
+
+      let authSessionRef: AuthSessionProvider | null = null;
+      function IconProbe() {
+        const { paletteId, mode, setMode, setPaletteId } = useTheme();
+        authSessionRef = useAuthSession();
+        const runtime = useOptionalMobileRuntime();
+        return (
+          <View>
+            <Text testID="icon-probe-ready">{runtime?.ready ? 'ready' : 'booting'}</Text>
+            <Text testID="icon-probe-theme">{`${paletteId}:${mode}`}</Text>
+            <Text testID="icon-probe-dark" onPress={() => setMode('dark')}>
+              dark
+            </Text>
+            <Text testID="icon-probe-light" onPress={() => setMode('light')}>
+              light
+            </Text>
+            <Text testID="icon-probe-system" onPress={() => setMode('system')}>
+              system
+            </Text>
+            <Text testID="icon-probe-cobalt" onPress={() => setPaletteId('cobalt')}>
+              cobalt
+            </Text>
+          </View>
+        );
+      }
+
+      const view = await render(
+        <SafeAreaProvider initialMetrics={initialMetrics}>
+          <RootProviders
+            queryClient={queryClient}
+            foregroundLifecycleSource={fakeLifecycle.source}
+            enableLiveRuntime
+            liveRuntime={{
+              authBridge,
+              storageRoots,
+              sqliteDriver,
+              filesystem,
+              textFileStore,
+              binaryFileStore,
+              fetchImpl,
+              pushBridge: createMemoryOutpostPushBridge(),
+              localNotificationTapSource: null,
+              enableNetworkListener: false,
+              enableBackgroundMailTask: false,
+              enableContactsPrefetch: false,
+              enableNotesPrefetch: false,
+              enablePushManager: false,
+              enableBadgeSync: false,
+            }}
+          >
+            <IconProbe />
+          </RootProviders>
+        </SafeAreaProvider>,
+      );
+
+      // Boot + remote preference hydration (evergreen:dark) must NEVER pop an icon alert.
+      await waitFor(
+        () => {
+          expect(screen.getByTestId('icon-probe-ready').props.children).toBe('ready');
+          expect(screen.getByTestId('icon-probe-theme').props.children).toBe('evergreen:dark');
+        },
+        { timeout: 5000 },
+      );
+      expect(syncIconSpy).not.toHaveBeenCalled();
+
+      // Light / Dark / System mode toggles must NEVER pop an icon alert.
+      await fireEvent.press(screen.getByTestId('icon-probe-light'));
+      await fireEvent.press(screen.getByTestId('icon-probe-system'));
+      await fireEvent.press(screen.getByTestId('icon-probe-dark'));
+      expect(syncIconSpy).not.toHaveBeenCalled();
+
+      // Explicit user palette pick syncs once using the adaptive 'system' icon set.
+      await fireEvent.press(screen.getByTestId('icon-probe-cobalt'));
+      expect(syncIconSpy).toHaveBeenCalledTimes(1);
+      expect(syncIconSpy).toHaveBeenCalledWith('cobalt', 'system');
+
+      // Subsequent mode switches after palette pick still do NOT trigger another icon alert.
+      syncIconSpy.mockClear();
+      await fireEvent.press(screen.getByTestId('icon-probe-light'));
+      expect(syncIconSpy).not.toHaveBeenCalled();
+
+      // Sign-out resets theme to graphite:system WITHOUT triggering an icon alert.
+      await act(async () => {
+        await authSessionRef!.signOut();
+      });
+      expect(syncIconSpy).not.toHaveBeenCalled();
+
+      await view.unmount();
+    } finally {
+      syncIconSpy.mockRestore();
+      OutpostAppIcon.resetAppIconSyncDeferralsForTests();
+      queryClient.clear();
+      await rm(tempDir, { recursive: true, force: true, maxRetries: 3 });
     }
   });
 });

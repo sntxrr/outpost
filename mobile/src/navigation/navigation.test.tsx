@@ -315,7 +315,7 @@ describe('Unified six-App AppShell navigator', () => {
     const railStyle = StyleSheet.flatten(rail.props.style);
     expect(railStyle.width).toBe(56 + leftSafeArea);
 
-    // Icons-only: no visible App, Workbench, or Settings text labels inside the rail.
+    // Icons-only: no visible App text labels inside the rail, and no Workbench/Settings footer.
     for (const app of OUTPOST_APPS) {
       const item = screen.getByTestId(`nav-rail-${app.id}`);
       expect(item.props.accessibilityRole).toBe('tab');
@@ -329,15 +329,8 @@ describe('Unified six-App AppShell navigator', () => {
     // Active accent indicator renders only on the active route.
     expect(screen.getByTestId('nav-rail-calendar-active-indicator')).toBeTruthy();
     expect(screen.queryByTestId('nav-rail-email-active-indicator')).toBeNull();
-
-    // Footer Workbench and Settings buttons are also icons-only with accessible labels.
-    const railWorkbench = screen.getByTestId('rail-workbench-toggle');
-    expect(railWorkbench.props.accessibilityLabel).toBe('Workbench');
-    expect(within(railWorkbench).queryByText('Workbench')).toBeNull();
-
-    const railSettings = screen.getByTestId('rail-settings-button');
-    expect(railSettings.props.accessibilityLabel).toBe('Settings');
-    expect(within(railSettings).queryByText('Settings')).toBeNull();
+    expect(screen.queryByTestId('rail-workbench-toggle')).toBeNull();
+    expect(screen.queryByTestId('rail-settings-button')).toBeNull();
 
     // Long-press useNavScrub floating label HUD works on the icons-only rail.
     const originalOS = Platform.OS;
@@ -360,14 +353,16 @@ describe('Unified six-App AppShell navigator', () => {
     }
   });
 
-  it('renders Navigation Rail without Workbench toggle on 600pt tablet', async () => {
-    await renderShell({ width: 600, height: 800 }, { activeRoute: 'calendar' });
+  it('renders Navigation Rail with Outpost mark + 6 Apps only (no Workbench or Settings footer) on 600pt tablet', async () => {
+    const { onNavigate } = await renderShell({ width: 600, height: 800 }, { activeRoute: 'calendar' });
 
     expect(screen.getByTestId('shell-navigation-rail')).toBeTruthy();
+    expect(screen.getByTestId('rail-outpost-mark')).toBeTruthy();
     expect(screen.queryByTestId('shell-bottom-tab-bar')).toBeNull();
     expect(screen.queryByTestId('shell-sideways-strip')).toBeNull();
     expect(screen.queryByTestId('shell-workbench-toggle')).toBeNull();
     expect(screen.queryByTestId('rail-workbench-toggle')).toBeNull();
+    expect(screen.queryByTestId('rail-settings-button')).toBeNull();
 
     for (const app of OUTPOST_APPS) {
       const item = screen.getByTestId(`nav-rail-${app.id}`);
@@ -375,17 +370,26 @@ describe('Unified six-App AppShell navigator', () => {
       expect(item.props.accessibilityLabel).toBe(app.label);
       expect(item.props.accessibilityState).toEqual({ selected: app.id === 'calendar' });
     }
+
+    // Settings remains reachable via the top-right ShellUserMenu.
+    await fireEvent.press(screen.getByTestId('shell-user-menu-button'));
+    await fireEvent.press(screen.getByTestId('user-menu-settings'));
+    expect(onNavigate).toHaveBeenCalledWith('settings');
   });
 
   it.each([
     { label: '768pt portrait tablet', width: 768, height: 1024 },
     { label: '1024pt landscape tablet', width: 1024, height: 768 },
   ])(
-    'renders Navigation Rail and interactive Workbench drawer on $label',
+    'renders Navigation Rail (6 Apps only) and interactive header Workbench drawer + User Menu Settings on $label',
     async ({ width, height }) => {
-      await renderShell({ width, height }, { activeRoute: 'email' });
+      const { onNavigate } = await renderShell({ width, height }, { activeRoute: 'email' });
 
       expect(screen.getByTestId('shell-navigation-rail')).toBeTruthy();
+      expect(screen.getByTestId('rail-outpost-mark')).toBeTruthy();
+      expect(screen.queryByTestId('rail-workbench-toggle')).toBeNull();
+      expect(screen.queryByTestId('rail-settings-button')).toBeNull();
+
       const toggle = screen.getByTestId('shell-workbench-toggle');
       expect(toggle.props.accessibilityState).toEqual({ expanded: false });
       expect(screen.queryByTestId('workbench-drawer')).toBeNull();
@@ -412,6 +416,11 @@ describe('Unified six-App AppShell navigator', () => {
 
       await fireEvent.press(screen.getByTestId('workbench-close-button'));
       expect(screen.queryByTestId('workbench-drawer')).toBeNull();
+
+      // Settings remains reachable via ShellUserMenu.
+      await fireEvent.press(screen.getByTestId('shell-user-menu-button'));
+      await fireEvent.press(screen.getByTestId('user-menu-settings'));
+      expect(onNavigate).toHaveBeenCalledWith('settings');
     },
   );
 
@@ -1718,7 +1727,7 @@ describe('Live shell badges across BottomTabBar, NavigationRail, SidewaysIconStr
   );
 
   it.each(badgeModeMatrix)(
-    'renders NavigationRail (Mail, Tasks, Workbench) and ShellHeader Workbench badges on tablet in $colorMode mode with badge_mode=$badgeMode',
+    'renders NavigationRail (Mail, Tasks only — no Workbench/Settings footer) and ShellHeader Workbench badges on tablet in $colorMode mode with badge_mode=$badgeMode',
     async ({ colorMode, badgeMode }) => {
       const expectedColors = getPaletteTokens('graphite', colorMode).colors;
 
@@ -1730,14 +1739,15 @@ describe('Live shell badges across BottomTabBar, NavigationRail, SidewaysIconStr
 
       const railEmail = screen.getByTestId('nav-rail-email');
       const railTasks = screen.getByTestId('nav-rail-tasks');
-      const railWorkbench = screen.getByTestId('rail-workbench-toggle');
       const headerWorkbench = screen.getByTestId('shell-workbench-toggle');
+
+      expect(screen.queryByTestId('rail-workbench-toggle')).toBeNull();
+      expect(screen.queryByTestId('rail-settings-button')).toBeNull();
 
       if (badgeMode === 'dot') {
         for (const id of [
           'nav-rail-email-badge-dot',
           'nav-rail-tasks-badge-dot',
-          'rail-workbench-badge-dot',
         ] as const) {
           expect(StyleSheet.flatten(screen.getByTestId(id).props.style)).toMatchObject({
             backgroundColor: expectedColors.accent,
@@ -1751,13 +1761,11 @@ describe('Live shell badges across BottomTabBar, NavigationRail, SidewaysIconStr
         });
         expect(railEmail.props.accessibilityLabel).toBe('Email, unread mail');
         expect(railTasks.props.accessibilityLabel).toBe('Tasks, tasks due today');
-        expect(railWorkbench.props.accessibilityLabel).toBe('Workbench, tasks due today');
         expect(headerWorkbench.props.accessibilityLabel).toBe('Workbench, tasks due today');
       } else if (badgeMode === 'count') {
         for (const id of [
           'nav-rail-email-badge-count',
           'nav-rail-tasks-badge-count',
-          'rail-workbench-badge-count',
         ] as const) {
           expect(StyleSheet.flatten(screen.getByTestId(id).props.style)).toMatchObject({
             backgroundColor: expectedColors.accent,
@@ -1773,26 +1781,22 @@ describe('Live shell badges across BottomTabBar, NavigationRail, SidewaysIconStr
           expectedColors.accentFg,
         );
         const fiveNodes = screen.getAllByText('5');
-        expect(fiveNodes.length).toBe(3);
+        expect(fiveNodes.length).toBe(2);
         for (const node of fiveNodes) {
           expect(StyleSheet.flatten(node.props.style).color).toBe(expectedColors.accentFg);
         }
         expect(railEmail.props.accessibilityLabel).toBe('Email, 9 unread');
         expect(railTasks.props.accessibilityLabel).toBe('Tasks, 5 due today');
-        expect(railWorkbench.props.accessibilityLabel).toBe('Workbench, 5 tasks due today');
         expect(headerWorkbench.props.accessibilityLabel).toBe('Workbench, 5 tasks due today');
       } else {
         expect(screen.queryByTestId('nav-rail-email-badge-dot')).toBeNull();
         expect(screen.queryByTestId('nav-rail-email-badge-count')).toBeNull();
         expect(screen.queryByTestId('nav-rail-tasks-badge-dot')).toBeNull();
         expect(screen.queryByTestId('nav-rail-tasks-badge-count')).toBeNull();
-        expect(screen.queryByTestId('rail-workbench-badge-dot')).toBeNull();
-        expect(screen.queryByTestId('rail-workbench-badge-count')).toBeNull();
         expect(screen.queryByTestId('shell-workbench-badge-dot')).toBeNull();
         expect(screen.queryByTestId('shell-workbench-badge-count')).toBeNull();
         expect(railEmail.props.accessibilityLabel).toBe('Email');
         expect(railTasks.props.accessibilityLabel).toBe('Tasks');
-        expect(railWorkbench.props.accessibilityLabel).toBe('Workbench');
         expect(headerWorkbench.props.accessibilityLabel).toBe('Workbench');
       }
     },

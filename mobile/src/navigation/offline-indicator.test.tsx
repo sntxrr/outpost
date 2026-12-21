@@ -5,7 +5,7 @@ import path from 'node:path';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react-native';
 import React from 'react';
-import { Text } from 'react-native';
+import { Dimensions, StyleSheet, Text } from 'react-native';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 
 import { MOBILE_CAPABILITIES } from '../auth/capabilities';
@@ -39,6 +39,7 @@ import {
   getOverlayDetailStack,
 } from './link-router';
 import {
+  OFFLINE_REASON_STABILIZE_MS,
   OfflineIndicator,
   createOfflineIndicatorRenderer,
 } from './offline-indicator';
@@ -677,6 +678,135 @@ describe('OfflineIndicator', () => {
       await engine.stop();
       await durableStore.close();
       await rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('stabilizes rapid oscillation between instance_unreachable and server_error without flapping, then transitions after a sustained change', async () => {
+    jest.useFakeTimers();
+    try {
+      const renderBanner = (state: InstanceReachabilityState) => (
+        <SafeAreaProvider initialMetrics={initialMetrics}>
+          <ThemeProvider initialPaletteId="graphite" initialMode="light">
+            <OfflineIndicator reachability={state} />
+          </ThemeProvider>
+        </SafeAreaProvider>
+      );
+
+      const view = await render(
+        renderBanner({
+          status: 'offline',
+          lastReachableAt: '2026-12-20T09:00:00Z',
+          reason: 'instance_unreachable',
+        }),
+      );
+      expect(screen.getByText('Cannot reach Outpost')).toBeTruthy();
+
+      // Rapid back-and-forth retries between server_error and instance_unreachable stay steady.
+      await view.rerender(
+        renderBanner({
+          status: 'offline',
+          lastReachableAt: '2026-12-20T09:00:00Z',
+          reason: 'server_error',
+        }),
+      );
+      await act(async () => {
+        jest.advanceTimersByTime(OFFLINE_REASON_STABILIZE_MS / 2);
+      });
+      expect(screen.getByText('Cannot reach Outpost')).toBeTruthy();
+      expect(screen.queryByText('Outpost unavailable')).toBeNull();
+
+      await view.rerender(
+        renderBanner({
+          status: 'offline',
+          lastReachableAt: '2026-12-20T09:00:00Z',
+          reason: 'instance_unreachable',
+        }),
+      );
+      await act(async () => {
+        jest.advanceTimersByTime(OFFLINE_REASON_STABILIZE_MS);
+      });
+      expect(screen.getByText('Cannot reach Outpost')).toBeTruthy();
+
+      // Sustained server_error lasting the full settle window commits cleanly.
+      await view.rerender(
+        renderBanner({
+          status: 'offline',
+          lastReachableAt: '2026-12-20T09:00:00Z',
+          reason: 'server_error',
+        }),
+      );
+      await act(async () => {
+        jest.advanceTimersByTime(OFFLINE_REASON_STABILIZE_MS);
+      });
+      expect(screen.getByText('Outpost unavailable')).toBeTruthy();
+
+      // Definitive OS network_offline and returning online both apply immediately.
+      await view.rerender(
+        renderBanner({
+          status: 'offline',
+          lastReachableAt: '2026-12-20T09:00:00Z',
+          reason: 'network_offline',
+        }),
+      );
+      expect(screen.getByText('Offline')).toBeTruthy();
+
+      await view.rerender(
+        renderBanner({
+          status: 'online',
+          lastReachableAt: '2026-12-20T09:05:00Z',
+          reason: null,
+        }),
+      );
+      expect(screen.queryByTestId('offline-indicator')).toBeNull();
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('aligns offline banner right safe-area padding with ShellHeader on landscape phones without overflowing', async () => {
+    const dimSpy = jest.spyOn(Dimensions, 'get').mockReturnValue({
+      width: 844,
+      height: 390,
+      scale: 3,
+      fontScale: 1,
+    });
+    const landscapeMetrics = {
+      frame: { x: 0, y: 0, width: 844, height: 390 },
+      insets: { top: 0, left: 47, right: 47, bottom: 21 },
+    };
+
+    try {
+      await render(
+        <SafeAreaProvider initialMetrics={landscapeMetrics}>
+          <RootProviders
+            reachability={{
+              status: 'offline',
+              lastReachableAt: '2026-12-20T09:00:00Z',
+              reason: 'instance_unreachable',
+            }}
+            renderOfflineIndicator={createOfflineIndicatorRenderer({ onRetry: jest.fn() })}
+          >
+            <AppShell activeRoute="email" onNavigate={jest.fn()}>
+              <Text testID="landscape-body">Inbox</Text>
+            </AppShell>
+          </RootProviders>
+        </SafeAreaProvider>,
+      );
+
+      const headerStyle = StyleSheet.flatten(screen.getByTestId('shell-header').props.style);
+      const bannerInnerStyle = StyleSheet.flatten(
+        screen.getByTestId('offline-indicator-inner').props.style,
+      );
+      const bannerSlotStyle = StyleSheet.flatten(
+        screen.getByTestId('shell-offline-indicator-slot').props.style,
+      );
+
+      expect(bannerInnerStyle.paddingRight).toBe(headerStyle.paddingRight);
+      expect(bannerInnerStyle.paddingRight).toBeGreaterThanOrEqual(47);
+      expect(bannerSlotStyle.overflow).toBe('hidden');
+      expect(bannerSlotStyle.width).toBe('100%');
+    } finally {
+      dimSpy.mockRestore();
     }
   });
 });

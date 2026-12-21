@@ -8,6 +8,7 @@ import {
   RefreshCw,
   Shield,
   Smartphone,
+  Tablet,
 } from 'lucide-react-native';
 import React, { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from 'react';
 import {
@@ -29,6 +30,7 @@ import {
   type MobileUserProfile,
 } from '@/core';
 import { formatCapabilityGateMessage, MOBILE_CAPABILITIES } from '@/auth/capabilities';
+import { useResponsiveLayout } from '@/layout';
 import { useExternalLookupsSetting } from '@/settings/external-lookups';
 import { SurfaceCard, SurfaceSection, WorkSurface } from '@/surfaces';
 import { useTheme } from '@/theme';
@@ -41,6 +43,7 @@ import {
   formatDeviceName,
   formatDevicePlatform,
   isCurrentDevice,
+  isTabletDeviceName,
   revokeSignedInDevice,
   sortDevicesWithCurrentFirst,
   type SignedInDevice,
@@ -92,6 +95,7 @@ export function SecurityScreen({
 }: SecurityScreenProps) {
   const coreRuntime = useOptionalCoreRuntime();
   const mobileRuntime = useOptionalMobileRuntime();
+  const layout = useResponsiveLayout();
   const { theme } = useTheme();
   const { colors, radii, spacing, surfaceMetrics, typography } = theme;
 
@@ -529,7 +533,21 @@ export function SecurityScreen({
               {sortedDevices.map((device, index) => {
                 const current = isCurrentDevice(device, currentFamilyId);
                 const isLast = index === sortedDevices.length - 1 && !hasMore;
-                const Icon = device.kind === 'mobile' ? Smartphone : Globe;
+                const isTabletMobile =
+                  device.kind === 'mobile' &&
+                  (isTabletDeviceName(device.name) || (current && layout.isTablet));
+                const Icon =
+                  device.kind === 'mobile'
+                    ? isTabletMobile
+                      ? Tablet
+                      : Smartphone
+                    : Globe;
+                const iconTestId =
+                  device.kind === 'mobile'
+                    ? isTabletMobile
+                      ? `security-device-icon-tablet-${device.id}`
+                      : `security-device-icon-phone-${device.id}`
+                    : `security-device-icon-browser-${device.id}`;
                 const platform = formatDevicePlatform(device.platform);
                 const location = formatDeviceLocation(device.client_ip);
                 const subtitleParts = [
@@ -546,12 +564,13 @@ export function SecurityScreen({
                     isLast={isLast}
                   >
                     <View style={styles.deviceRow}>
-                      <Icon
-                        size={17}
-                        color={current ? colors.accentText : colors.textSecondary}
-                        strokeWidth={1.85}
-                        style={styles.deviceIcon}
-                      />
+                      <View testID={iconTestId} style={styles.deviceIcon}>
+                        <Icon
+                          size={17}
+                          color={current ? colors.accentText : colors.textSecondary}
+                          strokeWidth={1.85}
+                        />
+                      </View>
                       <View style={styles.deviceCopy}>
                         <View style={styles.nameRow}>
                           <Text

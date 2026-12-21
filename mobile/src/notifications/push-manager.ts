@@ -289,7 +289,7 @@ function computeRemotePushCoverage(fields: {
   return 'unknown';
 }
 
-function classifyPermissionSnapshot(
+export function classifyPermissionSnapshot(
   snapshot: NotificationPermissionSnapshot | null | undefined,
 ): PushOsPermissionState {
   if (!snapshot) {
@@ -303,11 +303,17 @@ function classifyPermissionSnapshot(
     return 'granted';
   }
   const normalized = snapshot.status?.trim().toLowerCase();
-  if (normalized === 'denied' || snapshot.canAskAgain === false) {
-    return 'denied';
-  }
   if (normalized === 'unavailable') {
     return 'unknown';
+  }
+  if (snapshot.canAskAgain === false) {
+    return 'denied';
+  }
+  if (normalized === 'denied') {
+    if (snapshot.canAskAgain === true) {
+      return 'undetermined';
+    }
+    return 'denied';
   }
   return 'undetermined';
 }
@@ -1083,18 +1089,32 @@ export function createPushManager(options: CreatePushManagerOptions): PushManage
       }
 
       if (devicesRes.response.status === 404) {
-        await clearPendingChallengeQuietly();
-        const next = updateState({
+        const subsRes = await apiClient
+          .GET('/api/v1/push/subscriptions', { signal: controller.signal })
+          .catch(() => null);
+        if (disposed || controller.signal.aborted) {
+          return state;
+        }
+        if (subsRes?.response?.ok) {
+          await clearPendingChallengeQuietly();
+          const next = updateState({
+            initialized: true,
+            busy: false,
+            instancePushStatus: 'server_unsupported',
+            registrationState: 'unregistered',
+            deviceId: null,
+            lastCheckInAt: clock.nowIso(),
+            lastError: null,
+          });
+          persistMetadataQuietly();
+          return next;
+        }
+        return updateState({
           initialized: true,
           busy: false,
-          instancePushStatus: 'server_unsupported',
-          registrationState: 'unregistered',
-          deviceId: null,
           lastCheckInAt: clock.nowIso(),
-          lastError: null,
+          lastError: 'Could not check push devices (404)',
         });
-        persistMetadataQuietly();
-        return next;
       }
 
       if (!devicesRes.response.ok || !devicesRes.data) {

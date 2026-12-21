@@ -1,6 +1,9 @@
 package com.tumbleweedlabs.outpost.push
 
+import android.content.ActivityNotFoundException
 import android.content.Context
+import android.content.Intent
+import android.provider.Settings
 import expo.modules.kotlin.Promise
 import expo.modules.kotlin.exception.Exceptions
 import expo.modules.kotlin.modules.Module
@@ -214,6 +217,25 @@ class OutpostPushModule : Module() {
         promise.resolve(tap?.toMap())
       } catch (t: Throwable) {
         promise.reject("GET_INITIAL_TAP_FAILED", t.message ?: "Failed to read initial tap", t)
+      }
+    }
+
+    AsyncFunction("openNotificationSettings") { promise: Promise ->
+      val launcherContext = appContext.currentActivity ?: appContext.reactContext
+      if (launcherContext == null) {
+        promise.resolve(false)
+        return@AsyncFunction
+      }
+      try {
+        val intent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+          .putExtra(Settings.EXTRA_APP_PACKAGE, launcherContext.packageName)
+          .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        launcherContext.startActivity(intent)
+        promise.resolve(true)
+      } catch (_: ActivityNotFoundException) {
+        promise.resolve(false)
+      } catch (_: SecurityException) {
+        promise.resolve(false)
       }
     }
   }
