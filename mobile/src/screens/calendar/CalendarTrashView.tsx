@@ -27,8 +27,7 @@ import {
   projectToViewerWallClock,
   type CalendarDateTimePreferences,
 } from '@/calendar-primitives';
-import { useResponsiveLayout } from '@/layout';
-import { surfaceMetrics as allSurfaceMetrics, useTheme } from '@/theme';
+import { useTheme } from '@/theme';
 
 import {
   DEFAULT_CALENDAR_COLOR,
@@ -59,11 +58,9 @@ export function CalendarSyncConflictBanner({
   onOpenWebSettings,
   testID = 'calendar-sync-conflict-banner',
 }: CalendarSyncConflictBannerProps) {
-  const layout = useResponsiveLayout();
-  const { theme, surface } = useTheme();
+  const { theme } = useTheme();
   const { colors, radii, typography } = theme;
-  const effectiveSurface = layout.isPhone ? 'phone' : surface;
-  const metrics = allSurfaceMetrics[effectiveSurface];
+  const metrics = theme.surfaceMetrics;
 
   const targetUrl = useMemo(
     () => buildCalendarSyncSettingsUrl(instanceUrl, banner.connectionId),
@@ -221,12 +218,10 @@ export function CalendarTrashView({
   onEmptyTrash,
   testID = 'calendar-trash-view',
 }: CalendarTrashViewProps) {
-  const layout = useResponsiveLayout();
-  const { theme, surface } = useTheme();
+  const { theme } = useTheme();
   const { colors, radii, spacing, typography } = theme;
 
-  const effectiveSurface = layout.isPhone ? 'phone' : surface;
-  const metrics = allSurfaceMetrics[effectiveSurface];
+  const metrics = theme.surfaceMetrics;
   const isCardSurface = metrics.itemUsesCard;
   const actionsDisabled = isOffline || busy;
 

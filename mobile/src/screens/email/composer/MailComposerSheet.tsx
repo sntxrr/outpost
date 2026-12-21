@@ -178,7 +178,7 @@ export function MailComposerSheet({
 }: MailComposerSheetProps) {
   const layout = useResponsiveLayout();
   const insets = useSafeAreaInsets();
-  const { theme, surface } = useTheme();
+  const { theme } = useTheme();
   const { colors, radii, shadows, typography } = theme;
 
   const [showCcBcc, setShowCcBcc] = useState(
@@ -253,27 +253,12 @@ export function MailComposerSheet({
     [draft.signatureHtml],
   );
 
-  const tabletSurfaceStyle: ViewStyle =
-    surface === 'inset'
-      ? {
-          backgroundColor: colors.bgElevated,
-          borderRadius: radii.lg,
-          borderWidth: 1,
-          borderColor: colors.borderHairline,
-        }
-      : surface === 'hybrid'
-        ? {
-            backgroundColor: colors.bgCanvas,
-            borderRadius: radii.sheet,
-            borderWidth: 1,
-            borderColor: colors.borderHairline,
-          }
-        : {
-            backgroundColor: colors.bgCanvas,
-            borderRadius: radii.none,
-            borderWidth: 1,
-            borderColor: colors.borderStrong,
-          };
+  const tabletSurfaceStyle: ViewStyle = {
+    backgroundColor: colors.bgCanvas,
+    borderRadius: radii.none,
+    borderWidth: 1,
+    borderColor: colors.borderStrong,
+  };
 
   const canSend = !sending && (draft.to.length > 0 || draft.cc.length > 0 || draft.bcc.length > 0);
   const ccBccVisible = showCcBcc || draft.cc.length > 0 || draft.bcc.length > 0;

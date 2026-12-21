@@ -64,7 +64,6 @@ import {
 import { normalizeTag } from '@/tags';
 import {
   chromeMetrics as designChromeMetrics,
-  surfaceMetrics as allSurfaceMetrics,
   useTheme,
 } from '@/theme';
 
@@ -239,7 +238,7 @@ function TasksScreenInner({
 }: TasksScreenProps) {
   const layout = useResponsiveLayout();
   const insets = useSafeAreaInsets();
-  const { theme, surface } = useTheme();
+  const { theme, effectiveSurface } = useTheme();
   const { colors, radii, shadows, spacing, typography } = theme;
   const queryClient = useQueryClient();
   const coreRuntime = useOptionalCoreRuntime();
@@ -266,8 +265,7 @@ function TasksScreenInner({
       ? explicitOffline
       : coreRuntime?.reachability.status === 'offline';
 
-  const effectiveSurface = layout.isPhone ? 'phone' : surface;
-  const surfaceMetrics = allSurfaceMetrics[effectiveSurface];
+  const surfaceMetrics = theme.surfaceMetrics;
   const drawerMode = resolveAppDrawerMode(layout.windowWidth, layout.isPhone);
   const isRouteActive = useIsShellRouteActive('tasks');
 
@@ -1599,8 +1597,7 @@ function TasksScreenInner({
       const totalCount = sectionTotalCountByKey.get(section.key) ?? section.data.length;
       const isOverdue = section.tone === 'overdue';
       const isCollapsible = Boolean(section.collapsible);
-      const headerBg =
-        effectiveSurface === 'inset' ? colors.bgChrome : colors.bgSubtle;
+      const headerBg = colors.bgSubtle;
 
       if (isCollapsible) {
         return (
@@ -1717,14 +1714,12 @@ function TasksScreenInner({
       );
     },
     [
-      colors.bgChrome,
       colors.bgSubtle,
       colors.borderHairline,
       colors.statusErr,
       colors.textMuted,
       colors.textSecondary,
       doneExpanded,
-      effectiveSurface,
       sectionTotalCountByKey,
       surfaceMetrics.contentPaddingHorizontal,
       typography.caption,
@@ -1919,10 +1914,7 @@ function TasksScreenInner({
   const sheetShadow = surfaceMetrics.workSurfaceUsesShadow
     ? shadowTokenToStyle(shadows.shadowSheet)
     : undefined;
-  const modalShadow =
-    effectiveSurface === 'inset' || effectiveSurface === 'hybrid'
-      ? shadowTokenToStyle(shadows.shadowOverlay)
-      : undefined;
+  const modalShadow = undefined;
 
   const listExtraData = useMemo(
     () => ({
@@ -2106,26 +2098,14 @@ function TasksScreenInner({
         onOpenChange={setDrawerOpen}
         drawerContent={drawerContent}
       >
-        <View
-          style={[
-            styles.tabletSplitRow,
-            showTabletDetailPanel && effectiveSurface === 'inset'
-              ? { gap: spacing.md }
-              : undefined,
-          ]}
-        >
+        <View style={styles.tabletSplitRow}>
           <View
             testID="tasks-work-surface"
             style={[
               styles.workSurface,
               {
-                backgroundColor:
-                  effectiveSurface === 'inset' ? colors.bgChrome : colors.bgCanvas,
+                backgroundColor: colors.bgCanvas,
                 margin: surfaceMetrics.workSurfaceMargin,
-                marginRight:
-                  showTabletDetailPanel && effectiveSurface === 'inset'
-                    ? 0
-                    : surfaceMetrics.workSurfaceMargin,
                 borderRadius: surfaceMetrics.workSurfaceRadius,
                 borderWidth: surfaceMetrics.workSurfaceBorderWidth,
                 borderColor:
@@ -2291,7 +2271,7 @@ function TasksScreenInner({
                   }
                 }}
                 contentContainerStyle={{
-                  paddingTop: effectiveSurface === 'inset' ? spacing.xs : 0,
+                  paddingTop: 0,
                   paddingBottom: spacing.xxxl + insets.bottom,
                 }}
               />

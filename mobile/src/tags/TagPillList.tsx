@@ -12,7 +12,7 @@ import {
 } from 'react-native';
 
 import { openUnifiedSearch } from '@/screens/search';
-import { useTheme, type PaletteColors, type SurfaceStyle } from '@/theme';
+import { useTheme, type MobileEffectiveSurface, type PaletteColors } from '@/theme';
 
 import { normalizeTagList } from './tags-queries';
 
@@ -50,30 +50,13 @@ interface PillSurfaceTokens {
 }
 
 function resolvePillSurfaceTokens(
-  isPhone: boolean,
-  surface: SurfaceStyle,
+  effectiveSurface: MobileEffectiveSurface,
   colors: PaletteColors,
-  radii: { readonly xs: number; readonly sm: number; readonly pill: number },
+  radii: { readonly xs: number; readonly pill: number },
 ): PillSurfaceTokens {
-  if (isPhone) {
+  if (effectiveSurface === 'phone') {
     return {
       borderRadius: radii.pill,
-      backgroundColor: colors.badgeBg,
-      borderColor: colors.borderHairline,
-      textColor: colors.badgeText,
-    };
-  }
-  if (surface === 'inset') {
-    return {
-      borderRadius: radii.pill,
-      backgroundColor: colors.bgElevated,
-      borderColor: colors.borderHairline,
-      textColor: colors.textSecondary,
-    };
-  }
-  if (surface === 'hybrid') {
-    return {
-      borderRadius: radii.sm,
       backgroundColor: colors.badgeBg,
       borderColor: colors.borderHairline,
       textColor: colors.badgeText,
@@ -102,7 +85,7 @@ export function TagPillList({
   testID = 'tag-pill-list',
   pillTestIDPrefix,
 }: TagPillListProps) {
-  const { theme, surface, isPhone } = useTheme();
+  const { theme, effectiveSurface } = useTheme();
   const { colors, radii, typography } = theme;
 
   const uniqueTags = useMemo(() => normalizeTagList(tags), [tags]);
@@ -136,7 +119,7 @@ export function TagPillList({
   const visible = uniqueTags.slice(0, limit);
   const hidden = uniqueTags.slice(limit);
 
-  const pillTokens = resolvePillSurfaceTokens(isPhone, surface, colors, radii);
+  const pillTokens = resolvePillSurfaceTokens(effectiveSurface, colors, radii);
   const prefix = pillTestIDPrefix ?? `${testID}-pill-`;
   const isRegular = size === 'regular';
   const labelStyle = isRegular ? typography.caption : typography.micro;

@@ -137,7 +137,7 @@ describe('Settings -> SecurityScreen & security-service', () => {
 
     await render(
       <SafeAreaProvider initialMetrics={initialMetrics}>
-        <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+        <ThemeProvider initialPaletteId="graphite" initialMode="light">
           <SecurityScreen
             authSession={authSession}
             apiClient={mockApiClient}
@@ -274,7 +274,7 @@ describe('Settings -> SecurityScreen & security-service', () => {
       await render(
         <SafeAreaProvider initialMetrics={initialMetrics}>
           <QueryClientProvider client={queryClient}>
-            <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+            <ThemeProvider initialPaletteId="graphite" initialMode="light">
               <SecurityScreen apiClient={apiClient} openWebBrowser={async () => undefined} />
             </ThemeProvider>
           </QueryClientProvider>

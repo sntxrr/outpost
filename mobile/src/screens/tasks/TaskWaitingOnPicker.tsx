@@ -25,7 +25,6 @@ import {
   type CapabilitySource,
 } from '@/auth/capabilities';
 import { useOptionalCoreRuntime } from '@/core';
-import { useResponsiveLayout } from '@/layout';
 import { openInAppLink } from '@/navigation';
 import type { TaskWaitingOnInputPayload, TaskWaitingOnKind } from '@/queue';
 import { useMeCapabilitiesQuery } from '@/settings/me-capabilities';
@@ -138,11 +137,9 @@ export function TaskWaitingOnPicker({
   onPressEmailBlocker,
   testID = 'task-waiting-on-section',
 }: TaskWaitingOnPickerProps) {
-  const layout = useResponsiveLayout();
   const coreRuntime = useOptionalCoreRuntime();
-  const { theme, surface } = useTheme();
+  const { theme, effectiveSurface } = useTheme();
   const { colors, radii, typography } = theme;
-  const effectiveSurface = layout.isPhone ? 'phone' : surface;
 
   const [pickerOpen, setPickerOpen] = useState(false);
   const [tab, setTab] = useState<WaitingTab>('all');
@@ -562,12 +559,7 @@ export function TaskWaitingOnPicker({
     [onAddWaitingOn],
   );
 
-  const chipRadius =
-    effectiveSurface === 'flat'
-      ? radii.xs
-      : effectiveSurface === 'hybrid'
-        ? radii.sm
-        : radii.pill;
+  const chipRadius = effectiveSurface === 'flat' ? radii.xs : radii.pill;
   const controlRadius = effectiveSurface === 'flat' ? radii.xs : radii.md;
 
   return (

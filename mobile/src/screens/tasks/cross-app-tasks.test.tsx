@@ -137,7 +137,6 @@ async function renderWithProviders(
   const view = await render(
     <SafeAreaProvider initialMetrics={INITIAL_METRICS}>
       <ThemeProvider
-        initialSurface={options?.surface ?? 'inset'}
         initialMode={options?.colorMode ?? 'light'}
       >
         <QueryClientProvider client={queryClient}>{ui}</QueryClientProvider>

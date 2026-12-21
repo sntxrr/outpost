@@ -115,7 +115,7 @@ const styles = StyleSheet.create({
   androidRailBackdrop: {
     alignItems: 'flex-start',
     justifyContent: 'center',
-    paddingLeft: 84,
+    paddingLeft: 72,
   },
   iosHudCard: {
     minWidth: 156,

@@ -355,7 +355,7 @@ export const MarkdownEditorSheet = forwardRef<
   });
   const [lastLoadLatencyMs, setLastLoadLatencyMs] = useState<number | null>(null);
 
-  const resolvedSurface = layout.isPhone ? 'phone' : theme.savedSurface;
+  const resolvedSurface = theme.effectiveSurface;
   const activeSurfaceMetrics = surfaceMetrics[resolvedSurface];
   const resolvedFramed = framed ?? showHeader;
   const isInsetTablet = resolvedFramed && !layout.isPhone && activeSurfaceMetrics.workSurfaceMargin > 0;
@@ -1234,7 +1234,6 @@ export const MarkdownEditorSheet = forwardRef<
     resolvedFramed && activeSurfaceMetrics.workSurfaceUsesShadow
       ? shadowTokenToStyle(shadows.shadowSheet)
       : undefined;
-  const isCardedInset = resolvedFramed && resolvedSurface === 'inset';
 
   const headerNode = showHeader ? (
     <View
@@ -1242,7 +1241,7 @@ export const MarkdownEditorSheet = forwardRef<
       style={[
         styles.header,
         {
-          backgroundColor: isCardedInset ? colors.bgElevated : colors.bgCanvas,
+          backgroundColor: colors.bgCanvas,
           paddingHorizontal: activeSurfaceMetrics.contentPaddingHorizontal,
           paddingTop:
             layout.isPhone && applyTopSafeArea

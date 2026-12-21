@@ -1571,7 +1571,7 @@ export function OverlayDetailHost({
   useOverlayRendererRegistryVersion();
   const layout = useResponsiveLayout();
   const insets = useSafeAreaInsets();
-  const { theme, surface } = useTheme();
+  const { theme } = useTheme();
   const { colors, radii, shadows, spacing, typography } = theme;
 
   const handleRegisterBeforeClose = useCallback(
@@ -1863,27 +1863,12 @@ export function OverlayDetailHost({
   );
 
   if (isTabletSheet) {
-    const tabletSurfaceStyle: ViewStyle =
-      surface === 'inset'
-        ? {
-            backgroundColor: colors.bgElevated,
-            borderRadius: radii.lg,
-            borderWidth: 1,
-            borderColor: colors.borderHairline,
-          }
-        : surface === 'hybrid'
-          ? {
-              backgroundColor: colors.bgCanvas,
-              borderRadius: radii.sheet,
-              borderWidth: 1,
-              borderColor: colors.borderHairline,
-            }
-          : {
-              backgroundColor: colors.bgCanvas,
-              borderRadius: radii.none,
-              borderWidth: 1,
-              borderColor: colors.borderStrong,
-            };
+    const tabletSurfaceStyle: ViewStyle = {
+      backgroundColor: colors.bgCanvas,
+      borderRadius: radii.none,
+      borderWidth: 1,
+      borderColor: colors.borderStrong,
+    };
 
     return (
       <View

@@ -1794,7 +1794,7 @@ describe('EmailThreadView & EmailScreen integration (grouped vs flat, phone 5-sl
     const groupedView = await render(
       <QueryClientProvider client={groupedQC}>
         <SafeAreaProvider initialMetrics={{ frame: { x: 0, y: 0, width: 1024, height: 768 }, insets: { top: 0, right: 0, bottom: 0, left: 0 } }}>
-          <ThemeProvider initialMode="light" initialSurface="inset">
+          <ThemeProvider initialMode="light">
             <EmailThreadView
               mode="grouped"
               threadId="thr_100"
@@ -1885,7 +1885,7 @@ describe('EmailThreadView & EmailScreen integration (grouped vs flat, phone 5-sl
     const flatView = await render(
       <QueryClientProvider client={flatQC}>
         <SafeAreaProvider initialMetrics={{ frame: { x: 0, y: 0, width: 1024, height: 768 }, insets: { top: 0, right: 0, bottom: 0, left: 0 } }}>
-          <ThemeProvider initialMode="light" initialSurface="inset">
+          <ThemeProvider initialMode="light">
             <EmailThreadView
               mode="flat"
               messageId="msg_latest"
@@ -1929,7 +1929,7 @@ describe('EmailThreadView & EmailScreen integration (grouped vs flat, phone 5-sl
     const view = await render(
       <QueryClientProvider client={queryClient}>
         <SafeAreaProvider initialMetrics={SAFE_AREA_METRICS}>
-          <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+          <ThemeProvider initialPaletteId="graphite" initialMode="light">
             <AppShell activeRoute="email" onNavigate={jest.fn()}>
               <EmailScreen apiClient={apiClient} queryClient={queryClient} instanceUrl="https://mail.outpost.test" />
             </AppShell>
@@ -2006,7 +2006,7 @@ describe('EmailThreadView & EmailScreen integration (grouped vs flat, phone 5-sl
     const manualView = await render(
       <QueryClientProvider client={manualQC}>
         <SafeAreaProvider initialMetrics={SAFE_AREA_METRICS}>
-          <ThemeProvider initialMode="light" initialSurface="flat">
+          <ThemeProvider initialMode="light">
             <AppShell activeRoute="email" onNavigate={jest.fn()}>
               <EmailScreen apiClient={manualApi} queryClient={manualQC} instanceUrl="https://mail.outpost.test" />
             </AppShell>
@@ -2046,7 +2046,7 @@ describe('EmailThreadView & EmailScreen integration (grouped vs flat, phone 5-sl
     const dwellView = await render(
       <QueryClientProvider client={qc}>
         <SafeAreaProvider initialMetrics={{ frame: { x: 0, y: 0, width: 1024, height: 768 }, insets: { top: 0, right: 0, bottom: 0, left: 0 } }}>
-          <ThemeProvider initialMode="light" initialSurface="inset">
+          <ThemeProvider initialMode="light">
             <EmailScreen apiClient={apiClient} queryClient={qc} instanceUrl="https://mail.outpost.test" />
           </ThemeProvider>
         </SafeAreaProvider>
@@ -2097,7 +2097,7 @@ describe('EmailThreadView & EmailScreen integration (grouped vs flat, phone 5-sl
       const view = await render(
         <QueryClientProvider client={surfaceQC}>
           <SafeAreaProvider initialMetrics={{ frame: { x: 0, y: 0, width: 1024, height: 768 }, insets: { top: 0, right: 0, bottom: 0, left: 0 } }}>
-            <ThemeProvider initialPaletteId="graphite" initialMode={combo.mode} initialSurface={combo.surface}>
+            <ThemeProvider initialPaletteId="graphite" initialMode={combo.mode}>
               <EmailScreen apiClient={surfaceApi} queryClient={surfaceQC} instanceUrl="https://mail.outpost.test" />
             </ThemeProvider>
           </SafeAreaProvider>
@@ -2128,7 +2128,7 @@ describe('EmailThreadView & EmailScreen integration (grouped vs flat, phone 5-sl
     const view = await render(
       <QueryClientProvider client={qc}>
         <SafeAreaProvider initialMetrics={SAFE_AREA_METRICS}>
-          <ThemeProvider initialMode="light" initialSurface="flat">
+          <ThemeProvider initialMode="light">
             <View style={{ flex: 1 }}>
               <OverlayDetailHost />
             </View>
@@ -2213,7 +2213,7 @@ describe('EmailThreadView & EmailScreen integration (grouped vs flat, phone 5-sl
             insets: { top: 0, right: 0, bottom: 0, left: 0 },
           }}
         >
-          <ThemeProvider initialMode="light" initialSurface="inset">
+          <ThemeProvider initialMode="light">
             <EmailThreadView
               mode="grouped"
               threadId="thr_100"
@@ -2299,7 +2299,7 @@ describe('EmailThreadView & EmailScreen integration (grouped vs flat, phone 5-sl
             insets: { top: 0, right: 0, bottom: 0, left: 0 },
           }}
         >
-          <ThemeProvider initialMode="light" initialSurface="inset">
+          <ThemeProvider initialMode="light">
             <EmailThreadView
               mode="grouped"
               threadId="thr_100"

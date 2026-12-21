@@ -98,7 +98,7 @@ describe('OverlayDetailHost & DeletedAppLinkChip', () => {
 
     await render(
       <SafeAreaProvider initialMetrics={initialMetrics}>
-        <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+        <ThemeProvider initialPaletteId="graphite" initialMode="light">
           <View style={{ flex: 1 }}>
             <UnderlyingScreen />
             <OverlayDetailHost onNavigateToApp={onNavigateToApp} />
@@ -158,7 +158,7 @@ describe('OverlayDetailHost & DeletedAppLinkChip', () => {
 
     await render(
       <SafeAreaProvider initialMetrics={initialMetrics}>
-        <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+        <ThemeProvider initialPaletteId="graphite" initialMode="light">
           <OverlayDetailHost onNavigateToApp={onNavigateToApp} />
         </ThemeProvider>
       </SafeAreaProvider>,
@@ -179,21 +179,17 @@ describe('OverlayDetailHost & DeletedAppLinkChip', () => {
     unsubscribe();
   });
 
-  it.each<{ surface: SurfaceStyle; mode: ResolvedColorMode }>([
-    { surface: 'inset', mode: 'light' },
-    { surface: 'inset', mode: 'dark' },
-    { surface: 'hybrid', mode: 'light' },
-    { surface: 'hybrid', mode: 'dark' },
-    { surface: 'flat', mode: 'light' },
-    { surface: 'flat', mode: 'dark' },
+  it.each<{ mode: ResolvedColorMode }>([
+    { mode: 'light' },
+    { mode: 'dark' },
   ])(
-    'renders large centered tablet modal sheet with Close + "Open in <App>" honoring $surface surface in $mode mode',
-    async ({ surface, mode }) => {
+    'renders large centered Flat Architectural tablet modal sheet with Close + "Open in <App>" in $mode mode',
+    async ({ mode }) => {
       const initialMetrics = mockViewport(1024, 768);
 
       await render(
         <SafeAreaProvider initialMetrics={initialMetrics}>
-          <ThemeProvider initialPaletteId="graphite" initialMode={mode} initialSurface={surface}>
+          <ThemeProvider initialPaletteId="graphite" initialMode={mode}>
             <OverlayDetailHost onNavigateToApp={jest.fn()} />
           </ThemeProvider>
         </SafeAreaProvider>,
@@ -212,13 +208,7 @@ describe('OverlayDetailHost & DeletedAppLinkChip', () => {
 
       const sheetStyle = StyleSheet.flatten(sheet.props.style);
       expect(sheetStyle.borderWidth).toBe(1);
-      if (surface === 'inset') {
-        expect(sheetStyle.borderRadius).toBe(12);
-      } else if (surface === 'hybrid') {
-        expect(sheetStyle.borderRadius).toBe(10);
-      } else {
-        expect(sheetStyle.borderRadius).toBe(0);
-      }
+      expect(sheetStyle.borderRadius).toBe(0);
 
       // Close unwinds one sheet at a time on tablet too.
       await fireEvent.press(screen.getByTestId('overlay-detail-close-button'));
@@ -241,7 +231,7 @@ describe('OverlayDetailHost & DeletedAppLinkChip', () => {
 
       await render(
         <SafeAreaProvider initialMetrics={initialMetrics}>
-          <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+          <ThemeProvider initialPaletteId="graphite" initialMode="light">
             <OverlayDetailHost />
           </ThemeProvider>
         </SafeAreaProvider>,
@@ -266,7 +256,7 @@ describe('OverlayDetailHost & DeletedAppLinkChip', () => {
 
     await render(
       <SafeAreaProvider initialMetrics={initialMetrics}>
-        <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+        <ThemeProvider initialPaletteId="graphite" initialMode="light">
           <View>
             <DeletedAppLinkChip appId="calendar" label="Cancelled kickoff" />
             <DeletedAppLinkChip appId="notes" label="Deleted Note" />
@@ -310,7 +300,7 @@ describe('OverlayDetailHost & DeletedAppLinkChip', () => {
     const metrics = mockViewport(844, 390, { top: 0, right: 47, bottom: 21, left: 47 });
     await render(
       <SafeAreaProvider initialMetrics={metrics}>
-        <ThemeProvider initialPaletteId="graphite" initialMode="dark" initialSurface="inset">
+        <ThemeProvider initialPaletteId="graphite" initialMode="dark">
           <LazyContactsTab />
           <OverlayDetailHost />
         </ThemeProvider>
@@ -361,7 +351,7 @@ describe('OverlayDetailHost & DeletedAppLinkChip', () => {
 
     await render(
       <SafeAreaProvider initialMetrics={initialMetrics}>
-        <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+        <ThemeProvider initialPaletteId="graphite" initialMode="light">
           <OverlayDetailHost onNavigateToApp={onNavigateToApp} />
         </ThemeProvider>
       </SafeAreaProvider>,
@@ -585,7 +575,7 @@ describe('OverlayDetailHost & DeletedAppLinkChip', () => {
       await render(
         <QueryClientProvider client={queryClient}>
           <SafeAreaProvider initialMetrics={initialMetrics}>
-            <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="hybrid">
+            <ThemeProvider initialPaletteId="graphite" initialMode="light">
               <OverlayDetailHost onNavigateToApp={onNavigateToApp} />
             </ThemeProvider>
           </SafeAreaProvider>
@@ -827,7 +817,7 @@ describe('OverlayDetailHost & DeletedAppLinkChip', () => {
       await render(
         <QueryClientProvider client={queryClient}>
           <SafeAreaProvider initialMetrics={initialMetrics}>
-            <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="inset">
+            <ThemeProvider initialPaletteId="graphite" initialMode="light">
               <View style={{ flex: 1 }}>
                 <CalendarScreen
                   apiClient={apiClient}
@@ -946,7 +936,7 @@ describe('OverlayDetailHost & DeletedAppLinkChip', () => {
       await render(
         <QueryClientProvider client={queryClient}>
           <SafeAreaProvider initialMetrics={initialMetrics}>
-            <ThemeProvider initialPaletteId="graphite" initialMode="dark" initialSurface="inset">
+            <ThemeProvider initialPaletteId="graphite" initialMode="dark">
               <OverlayDetailHost onNavigateToApp={onNavigateToApp} />
             </ThemeProvider>
           </SafeAreaProvider>
@@ -1026,7 +1016,7 @@ describe('OverlayDetailHost & DeletedAppLinkChip', () => {
 
       await render(
         <SafeAreaProvider initialMetrics={initialMetrics}>
-          <ThemeProvider initialPaletteId="graphite" initialMode={mode} initialSurface={surface}>
+          <ThemeProvider initialPaletteId="graphite" initialMode={mode}>
             <OverlayDetailHost />
           </ThemeProvider>
         </SafeAreaProvider>,
@@ -1155,7 +1145,7 @@ describe('OverlayDetailHost & DeletedAppLinkChip', () => {
       await render(
         <QueryClientProvider client={queryClient}>
           <SafeAreaProvider initialMetrics={initialMetrics}>
-            <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="inset">
+            <ThemeProvider initialPaletteId="graphite" initialMode="light">
               <TasksScreen
                 apiClient={apiClient}
                 timezone="UTC"
@@ -1331,7 +1321,7 @@ describe('OverlayDetailHost & DeletedAppLinkChip', () => {
     const renderHost = () => (
       <QueryClientProvider client={queryClient}>
         <SafeAreaProvider initialMetrics={initialMetrics}>
-          <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+          <ThemeProvider initialPaletteId="graphite" initialMode="light">
             <OverlayDetailHost />
           </ThemeProvider>
         </SafeAreaProvider>
@@ -1615,7 +1605,7 @@ describe('OverlayDetailHost & DeletedAppLinkChip', () => {
       await render(
         <QueryClientProvider client={queryClient}>
           <SafeAreaProvider initialMetrics={tabletMetrics}>
-            <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="inset">
+            <ThemeProvider initialPaletteId="graphite" initialMode="light">
               <OverlayDetailHost onNavigateToApp={onNavigateToApp} />
             </ThemeProvider>
           </SafeAreaProvider>
@@ -1786,7 +1776,7 @@ describe('OverlayDetailHost & DeletedAppLinkChip', () => {
       await render(
         <QueryClientProvider client={queryClient}>
           <SafeAreaProvider initialMetrics={phoneMetrics}>
-            <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+            <ThemeProvider initialPaletteId="graphite" initialMode="light">
               <OverlayDetailHost />
             </ThemeProvider>
           </SafeAreaProvider>
@@ -1870,7 +1860,7 @@ describe('OverlayDetailHost & DeletedAppLinkChip', () => {
       await render(
         <QueryClientProvider client={queryClient}>
           <SafeAreaProvider initialMetrics={phoneMetrics}>
-            <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+            <ThemeProvider initialPaletteId="graphite" initialMode="light">
               <OverlayDetailHost />
             </ThemeProvider>
           </SafeAreaProvider>
@@ -1949,7 +1939,7 @@ describe('OverlayDetailHost & DeletedAppLinkChip', () => {
     const phoneMetrics = mockViewport(390, 844);
     await render(
       <SafeAreaProvider initialMetrics={phoneMetrics}>
-        <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+        <ThemeProvider initialPaletteId="graphite" initialMode="light">
           <OverlayDetailHost />
         </ThemeProvider>
       </SafeAreaProvider>,

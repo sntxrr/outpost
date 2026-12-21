@@ -5,7 +5,7 @@ import { Dimensions, StyleSheet, Text } from 'react-native';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 
 import { useResponsiveLayout } from '@/layout';
-import { ThemeProvider, type SurfaceStyle } from '@/theme';
+import { ThemeProvider } from '@/theme';
 
 import { AppShell } from './AppShell';
 import { WORKBENCH_DOCK_PREFS_KEY } from './workbench-helpers';
@@ -41,7 +41,6 @@ async function setViewport(width: number, height: number) {
 function shellTree(
   dockStore: ReturnType<typeof createDockStore> | null,
   queryClient: QueryClient,
-  surface: SurfaceStyle = 'flat',
   activeRoute: 'email' | 'tasks' = 'email',
 ) {
   return (
@@ -52,7 +51,7 @@ function shellTree(
           insets: { top: 20, right: 0, bottom: 20, left: 0 },
         }}
       >
-        <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface={surface}>
+        <ThemeProvider initialPaletteId="graphite" initialMode="light">
           <AppShell activeRoute={activeRoute} onNavigate={jest.fn()} workbenchDockStore={dockStore}>
             <LayoutProbe />
           </AppShell>
@@ -143,16 +142,18 @@ describe('Workbench Pin-to-Dock (tablets >= 1024pt)', () => {
   it('comes back docked on the next launch when it was left pinned open', async () => {
     await setViewport(1194, 834);
     const dockStore = createDockStore({ pinned: true, dockOpen: true });
-    await render(shellTree(dockStore, queryClient, 'inset'));
+    await render(shellTree(dockStore, queryClient));
 
     await waitFor(() => expect(screen.getByTestId('workbench-drawer')).toBeTruthy());
     const style = StyleSheet.flatten(screen.getByTestId('workbench-drawer').props.style);
-    // Inset & Cards docks as a card with margins, not a floating overlay.
+    // Flat Architectural tablet lock: docked Workbench sits flush with 0 margin and 1px left divider.
     expect(style.position).toBe('relative');
-    expect(style.marginRight).toBe(12);
+    expect(style.marginRight).toBeUndefined();
+    expect(style.borderRadius).toBe(0);
+    expect(style.borderLeftWidth).toBe(1);
     expect(style.top).toBeUndefined();
-    // 1194 − (320 + 12) = 862pt: still room for two panes.
-    expect(probe()).toBe('862|2|1194');
+    // 1194 − 320 = 874pt: still room for two panes.
+    expect(probe()).toBe('874|2|1194');
 
     // Closing keeps the pin, so the next launch starts closed but still pinned.
     await fireEvent.press(screen.getByTestId('workbench-close-button'));

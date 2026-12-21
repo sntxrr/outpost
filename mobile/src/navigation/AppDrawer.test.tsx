@@ -177,7 +177,7 @@ describe('AppDrawer component responsive modes', () => {
 
       await render(
         <SafeAreaProvider initialMetrics={initialMetrics}>
-          <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+          <ThemeProvider initialPaletteId="graphite" initialMode="light">
             <ControlledDrawerHarness />
           </ThemeProvider>
         </SafeAreaProvider>,
@@ -240,7 +240,7 @@ describe('AppDrawer component responsive modes', () => {
 
     await render(
       <SafeAreaProvider initialMetrics={initialMetrics}>
-        <ThemeProvider initialPaletteId="graphite" initialMode="dark" initialSurface="inset">
+        <ThemeProvider initialPaletteId="graphite" initialMode="dark">
           <WideTabletHarness />
         </ThemeProvider>
       </SafeAreaProvider>,
@@ -293,7 +293,7 @@ describe('AppDrawer component responsive modes', () => {
 
     await render(
       <SafeAreaProvider initialMetrics={initialMetrics}>
-        <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+        <ThemeProvider initialPaletteId="graphite" initialMode="light">
           <TitleTriggerHarness />
         </ThemeProvider>
       </SafeAreaProvider>,
@@ -318,7 +318,7 @@ describe('AppDrawer component responsive modes', () => {
     const wideMetrics = mockViewport(1200, 800);
     const wideView = await render(
       <SafeAreaProvider initialMetrics={wideMetrics}>
-        <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+        <ThemeProvider initialPaletteId="graphite" initialMode="light">
           <AppDrawer drawerContent={<Text testID="uncontrolled-drawer">Sidebar</Text>}>
             <Text>Content</Text>
           </AppDrawer>
@@ -332,7 +332,7 @@ describe('AppDrawer component responsive modes', () => {
     const phoneMetrics = mockViewport(390, 844);
     await render(
       <SafeAreaProvider initialMetrics={phoneMetrics}>
-        <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+        <ThemeProvider initialPaletteId="graphite" initialMode="light">
           <AppDrawer drawerContent={<Text testID="uncontrolled-drawer">Sidebar</Text>}>
             <Text>Content</Text>
           </AppDrawer>

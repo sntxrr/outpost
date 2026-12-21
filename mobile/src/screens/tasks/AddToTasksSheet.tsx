@@ -23,7 +23,6 @@ import {
   type CalendarDateTimePreferences,
 } from '@/calendar-primitives';
 import { useOptionalCoreRuntime, useOptionalMobileRuntime } from '@/core';
-import { useResponsiveLayout } from '@/layout';
 import type { PendingChangesEngine } from '@/queue';
 import {
   listRecentOpenedItems,
@@ -213,11 +212,9 @@ export const AddToTasksSheet = memo(function AddToTasksSheet({
   const coreRuntime = useOptionalCoreRuntime();
   const mobileRuntime = useOptionalMobileRuntime();
   const queryClient = useQueryClient();
-  const layout = useResponsiveLayout();
   const insets = useSafeAreaInsets();
-  const { theme, surface } = useTheme();
+  const { theme, effectiveSurface } = useTheme();
   const { colors, radii, shadows, spacing, typography } = theme;
-  const effectiveSurface = layout.isPhone ? 'phone' : surface;
 
   const apiClient =
     explicitApiClient !== undefined ? explicitApiClient : (coreRuntime?.apiClient ?? null);
@@ -824,8 +821,7 @@ export const AddToTasksSheet = memo(function AddToTasksSheet({
             style={[
               styles.searchWrap,
               {
-                backgroundColor:
-                  effectiveSurface === 'inset' ? colors.bgSubtle : colors.bgElevated,
+                backgroundColor: colors.bgElevated,
                 borderColor: colors.borderHairline,
                 borderRadius: effectiveSurface === 'flat' ? radii.none : radii.md,
               },

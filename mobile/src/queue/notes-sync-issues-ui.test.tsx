@@ -37,7 +37,7 @@ async function renderSheet(harness: NotesQueueHarness) {
   const metrics = phoneViewport();
   return render(
     <SafeAreaProvider initialMetrics={metrics}>
-      <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="inset">
+      <ThemeProvider initialPaletteId="graphite" initialMode="light">
         <SyncIssuesSheet
           visible
           onClose={jest.fn()}
@@ -347,7 +347,7 @@ describe('PendingCalendarConfirmPrompt — held Note delete with an active Share
     const metrics = phoneViewport();
     return render(
       <SafeAreaProvider initialMetrics={metrics}>
-        <ThemeProvider initialPaletteId="graphite" initialMode="dark" initialSurface="flat">
+        <ThemeProvider initialPaletteId="graphite" initialMode="dark">
           <PendingCalendarConfirmPrompt engine={harness.engine} isOnline appState="foreground" />
         </ThemeProvider>
       </SafeAreaProvider>,

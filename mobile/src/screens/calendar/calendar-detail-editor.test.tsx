@@ -196,7 +196,6 @@ async function renderWithProviders(
         <ThemeProvider
           initialPaletteId="graphite"
           initialMode={options.mode ?? 'light'}
-          initialSurface={options.surface ?? 'inset'}
         >
           {ui}
         </ThemeProvider>
@@ -1147,54 +1146,6 @@ describe('Slice 5: CalendarScreen end-to-end wiring + 3 tablet Surface styles & 
     readonly expectedEditorPadLeft: number;
   }>([
     {
-      label: 'tablet Inset & Cards (light)',
-      surface: 'inset',
-      mode: 'light',
-      width: 1024,
-      height: 768,
-      insets: { top: 20, right: 0, bottom: 20, left: 0 },
-      expectedDetailSectionRadius: 8,
-      expectedDetailSectionBg: 'bgElevated',
-      expectedEditorSheetRadius: 12,
-      expectedEditorPadLeft: 0,
-    },
-    {
-      label: 'tablet Inset & Cards (dark)',
-      surface: 'inset',
-      mode: 'dark',
-      width: 1024,
-      height: 768,
-      insets: { top: 20, right: 0, bottom: 20, left: 0 },
-      expectedDetailSectionRadius: 8,
-      expectedDetailSectionBg: 'bgElevated',
-      expectedEditorSheetRadius: 12,
-      expectedEditorPadLeft: 0,
-    },
-    {
-      label: 'tablet Inset & Flat / hybrid (light)',
-      surface: 'hybrid',
-      mode: 'light',
-      width: 1024,
-      height: 768,
-      insets: { top: 20, right: 0, bottom: 20, left: 0 },
-      expectedDetailSectionRadius: 6,
-      expectedDetailSectionBg: 'bgSubtle',
-      expectedEditorSheetRadius: 12,
-      expectedEditorPadLeft: 0,
-    },
-    {
-      label: 'tablet Inset & Flat / hybrid (dark)',
-      surface: 'hybrid',
-      mode: 'dark',
-      width: 1024,
-      height: 768,
-      insets: { top: 20, right: 0, bottom: 20, left: 0 },
-      expectedDetailSectionRadius: 6,
-      expectedDetailSectionBg: 'bgSubtle',
-      expectedEditorSheetRadius: 12,
-      expectedEditorPadLeft: 0,
-    },
-    {
       label: 'tablet Flat Architectural (light)',
       surface: 'flat',
       mode: 'light',
@@ -1270,7 +1221,7 @@ describe('Slice 5: CalendarScreen end-to-end wiring + 3 tablet Surface styles & 
           }}
         >
           <QueryClientProvider client={queryClient}>
-            <ThemeProvider initialPaletteId="graphite" initialMode={mode} initialSurface={surface}>
+            <ThemeProvider initialPaletteId="graphite" initialMode={mode}>
               <CalendarEventDetailPane
                 eventDocument={doc}
                 calendars={[WORK_CAL]}

@@ -239,7 +239,7 @@ function TestProviders({
 }) {
   return (
     <SafeAreaProvider initialMetrics={metrics}>
-      <ThemeProvider initialPaletteId="graphite" initialMode={mode} initialSurface={surface}>
+      <ThemeProvider initialPaletteId="graphite" initialMode={mode}>
         {children}
       </ThemeProvider>
     </SafeAreaProvider>
@@ -754,7 +754,7 @@ describe('MarkdownFormattingBar (<KeyboardStickyView> formatting bar)', () => {
 
     try {
       await render(
-        <TestProviders surface="inset">
+        <TestProviders>
           <BottomChromeInsetProvider height={0} consumesBottomSafeArea={false}>
             <BottomChromeInsetOffset amount={12}>
               <MarkdownEditorSheet
@@ -774,7 +774,7 @@ describe('MarkdownFormattingBar (<KeyboardStickyView> formatting bar)', () => {
       );
 
       const frameStyle = StyleSheet.flatten(
-        screen.getByTestId('md-sheet-surface-inset').props.style,
+        screen.getByTestId('md-sheet-surface-flat').props.style,
       );
       expect(frameStyle.margin).toBe(0);
       expect(frameStyle.borderRadius).toBe(0);
@@ -886,12 +886,11 @@ describe('production barrel & flat resolved DOM palette tokens', () => {
         paletteId: 'graphite',
         mode,
         systemColorScheme: mode,
-        surface: 'inset',
         isPhone: false,
       });
       const tokens = resolveMarkdownDomThemeTokens(theme, false);
       expect(tokens.colorMode).toBe(mode);
-      expect(tokens.surfaceStyle).toBe('inset');
+      expect(tokens.surfaceStyle).toBe('flat');
       expect(tokens.bgCanvas).toBe(theme.colors.bgCanvas);
       expect(tokens.accentSoft).toBe(theme.colors.accentSoft);
       for (const value of Object.values(tokens)) {
@@ -1691,7 +1690,7 @@ describe('MarkdownEditorSheet (warm DOM host, Styled/Raw toggle, readOnly sync, 
     expect(JSON.parse(mockDomHarness.calls.loadDocument[2]!).doc).toBe('');
   });
 
-  it('renders tablet surface styles (Inset & Cards, Inset & Flat, Flat Architectural) distinctly and uses single Phone look on phones', async () => {
+  it('renders Flat Architectural on tablets and single Phone look on phones across Light and Dark modes', async () => {
     const originalWindow = Dimensions.get('window');
     const originalScreen = Dimensions.get('screen');
     const tabletMetrics = {
@@ -1707,24 +1706,23 @@ describe('MarkdownEditorSheet (warm DOM host, Styled/Raw toggle, readOnly sync, 
         });
       });
 
-      for (const surface of ['inset', 'hybrid', 'flat'] as const) {
+      for (const mode of ['light', 'dark'] as const) {
         const view = await render(
-          <TestProviders mode="light" surface={surface} metrics={tabletMetrics}>
+          <TestProviders mode={mode} metrics={tabletMetrics}>
             <MarkdownEditorSheet
               visible
               warmImmediately
-              docKey={`tablet-${surface}`}
+              docKey={`tablet-${mode}`}
               initialMarkdown="Surface check"
             />
           </TestProviders>,
         );
 
         expect(screen.getByTestId('md-editor-sheet')).toBeTruthy();
-        expect(screen.getByTestId(`md-sheet-surface-${surface}`)).toBeTruthy();
+        expect(screen.getByTestId('md-sheet-surface-flat')).toBeTruthy();
         await view.unmount();
       }
 
-      // Phone look ignores saved Surface style ('inset') and always renders 'phone'.
       await act(async () => {
         Dimensions.set({
           window: { width: 390, height: 844, scale: 3, fontScale: 1 },
@@ -1732,11 +1730,11 @@ describe('MarkdownEditorSheet (warm DOM host, Styled/Raw toggle, readOnly sync, 
         });
       });
       const phoneView = await render(
-        <TestProviders mode="dark" surface="inset">
+        <TestProviders mode="dark">
           <MarkdownEditorSheet
             visible
             warmImmediately
-            docKey="phone-inset-ignored"
+            docKey="phone-surface-check"
             initialMarkdown="Phone look check"
           />
         </TestProviders>,

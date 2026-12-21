@@ -22,6 +22,7 @@ import {
   type PaletteId,
   type SurfaceStyle,
 } from '@/theme';
+import { useDesktopSurfaceSync } from '@/theme/desktop-surface-sync';
 
 import {
   fetchAppearancePreferences,
@@ -84,21 +85,20 @@ export function AppearanceScreen({
     theme,
     mode,
     paletteId,
-    surface,
     colorScheme,
     syncWithAccount,
     setMode,
     setPaletteId,
-    setSurface,
     setSyncWithAccount,
   } = useTheme();
+  const { desktopSurface, setDesktopSurface } = useDesktopSurfaceSync();
   const { colors, radii, shadows, spacing, surfaceMetrics, typography } = theme;
 
   const [syncNotice, setSyncNotice] = useState<string | null>(null);
   const [hasPendingSync, setHasPendingSync] = useState(false);
 
   const etagRef = useRef<string | null>(null);
-  const desktopSurfaceRef = useRef<SurfaceStyle>(surface);
+  const desktopSurfaceRef = useRef<SurfaceStyle>(desktopSurface);
   const syncWithAccountRef = useRef(syncWithAccount);
   const cacheWriteRef = useRef<Promise<void>>(Promise.resolve());
   const mutationSeqRef = useRef(0);
@@ -114,8 +114,8 @@ export function AppearanceScreen({
   }, []);
 
   useEffect(() => {
-    desktopSurfaceRef.current = surface;
-  }, [surface]);
+    desktopSurfaceRef.current = desktopSurface;
+  }, [desktopSurface]);
 
   useEffect(() => {
     syncWithAccountRef.current = syncWithAccount;
@@ -184,7 +184,7 @@ export function AppearanceScreen({
           if (result.status === 'ok') {
             etagRef.current = result.etag;
             desktopSurfaceRef.current = result.appearance.desktopSurface;
-            setSurface(result.appearance.desktopSurface);
+            setDesktopSurface(result.appearance.desktopSurface);
             setSyncNotice(null);
             const hasMorePending =
               pendingPatchRef.current.mode !== undefined ||
@@ -207,7 +207,7 @@ export function AppearanceScreen({
             setHasPendingSync(false);
             if (result.latest) {
               desktopSurfaceRef.current = result.latest.desktopSurface;
-              setSurface(result.latest.desktopSurface);
+              setDesktopSurface(result.latest.desktopSurface);
               setPaletteId(result.latest.paletteId);
               setMode(result.latest.mode);
               persistLocalAppearance(
@@ -240,9 +240,9 @@ export function AppearanceScreen({
       appearanceCacheStore,
       persistLocalAppearance,
       queryClient,
+      setDesktopSurface,
       setMode,
       setPaletteId,
-      setSurface,
     ],
   );
 
@@ -302,7 +302,7 @@ export function AppearanceScreen({
       }
       etagRef.current = result.etag;
       desktopSurfaceRef.current = result.appearance.desktopSurface;
-      setSurface(result.appearance.desktopSurface);
+      setDesktopSurface(result.appearance.desktopSurface);
       setPaletteId(result.appearance.paletteId);
       setMode(result.appearance.mode);
       persistLocalAppearance(
@@ -322,9 +322,9 @@ export function AppearanceScreen({
     flushPendingPatch,
     persistLocalAppearance,
     queryClient,
+    setDesktopSurface,
     setMode,
     setPaletteId,
-    setSurface,
     setSyncWithAccount,
     syncWithAccount,
   ]);

@@ -168,7 +168,7 @@ function ShareLinkSheetBody({
   readonly maxHours: number;
   readonly testID: string;
 }) {
-  const { theme, surface, isPhone } = useTheme();
+  const { theme, effectiveSurface, isPhone } = useTheme();
   const { colors, spacing, typography } = theme;
   const queryClient = useQueryClient();
   const linksQuery = useShareLinksQuery({ itemId: target.id, apiClient });
@@ -256,7 +256,7 @@ function ShareLinkSheetBody({
       setNotice(`Revoked “${shareLinkDisplayName(link)}”.`);
     });
 
-  const buttonRadius = !isPhone && surface === 'flat' ? theme.radii.none : theme.radii.sm;
+  const buttonRadius = effectiveSurface === 'flat' ? theme.radii.none : theme.radii.sm;
 
   const renderButton = (options: {
     readonly id: string;
@@ -613,10 +613,10 @@ function ShareLinkForm({
   readonly onError: (message: string | null) => void;
   readonly onSubmit: (values: ShareLinkFormValues) => void;
 }) {
-  const { theme, surface, isPhone } = useTheme();
+  const { theme, effectiveSurface } = useTheme();
   const { colors, spacing, typography, radii } = theme;
   // Square corners on tablet Flat Architectural, like the sheet's buttons.
-  const controlRadius = !isPhone && surface === 'flat' ? radii.none : radii.sm;
+  const controlRadius = effectiveSurface === 'flat' ? radii.none : radii.sm;
   const [label, setLabel] = useState(editing?.label ?? '');
   const choices = useMemo(() => availableShareExpiryChoices(maxHours), [maxHours]);
   const [choice, setChoice] = useState<ShareExpiryChoice | 'keep'>(editing ? 'keep' : 'longest');
@@ -811,10 +811,10 @@ function PasswordForm({
   readonly onError: (message: string | null) => void;
   readonly onSubmit: (password: string) => void;
 }) {
-  const { theme, surface, isPhone } = useTheme();
+  const { theme, effectiveSurface } = useTheme();
   const { colors, spacing, typography, radii } = theme;
   // Square corners on tablet Flat Architectural, like the sheet's buttons.
-  const controlRadius = !isPhone && surface === 'flat' ? radii.none : radii.sm;
+  const controlRadius = effectiveSurface === 'flat' ? radii.none : radii.sm;
   const [password, setPassword] = useState('');
   return (
     <SwipeDismissSheetScrollView

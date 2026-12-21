@@ -173,7 +173,6 @@ async function renderWithProviders(ui: React.ReactElement, viewport: Viewport, q
         <ThemeProvider
           initialPaletteId="graphite"
           initialMode={viewport.mode ?? 'light'}
-          initialSurface={viewport.surface ?? 'inset'}
         >
           {ui}
         </ThemeProvider>

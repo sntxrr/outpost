@@ -1,6 +1,6 @@
 import type { OutpostApiClient } from '@outpost/api-client';
 import { QueryClient } from '@tanstack/react-query';
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react-native';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react-native';
 import React, { useMemo } from 'react';
 import { Dimensions, Platform, Pressable, StyleSheet, Text, View } from 'react-native';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
@@ -207,7 +207,6 @@ async function renderShell(
       <ThemeProvider
         initialPaletteId="graphite"
         initialMode="light"
-        initialSurface={options.surface ?? 'inset'}
       >
         <AppShell activeRoute={activeRoute} onNavigate={onNavigate}>
           <Text testID="active-screen-body">{`Screen:${activeRoute}`}</Text>
@@ -299,6 +298,56 @@ describe('Unified six-App AppShell navigator', () => {
 
     await fireEvent.press(screen.getByTestId('nav-strip-drive'));
     expect(onNavigate).toHaveBeenCalledWith('drive');
+  });
+
+  it('renders slim 56pt icons-only Navigation Rail with active indicator, safe-area clearance, and hold-to-scrub HUD on tablet', async () => {
+    const leftSafeArea = 18;
+    const { onNavigate } = await renderShell(
+      { width: 768, height: 1024, insets: { top: 24, right: 0, bottom: 20, left: leftSafeArea } },
+      { activeRoute: 'calendar' },
+    );
+
+    const rail = screen.getByTestId('shell-navigation-rail');
+    expect(rail).toBeTruthy();
+    expect(screen.queryByTestId('shell-bottom-tab-bar')).toBeNull();
+    expect(screen.queryByTestId('shell-sideways-strip')).toBeNull();
+
+    const railStyle = StyleSheet.flatten(rail.props.style);
+    expect(railStyle.width).toBe(56 + leftSafeArea);
+
+    // Icons-only: no visible App, Workbench, or Settings text labels inside the rail.
+    for (const app of OUTPOST_APPS) {
+      const item = screen.getByTestId(`nav-rail-${app.id}`);
+      expect(item.props.accessibilityRole).toBe('tab');
+      expect(item.props.accessibilityLabel).toBe(app.label);
+      expect(item.props.accessibilityState).toEqual({ selected: app.id === 'calendar' });
+      const itemStyle = StyleSheet.flatten(item.props.style);
+      expect(itemStyle.minHeight).toBeGreaterThanOrEqual(44);
+      expect(within(item).queryByText(app.label)).toBeNull();
+    }
+
+    // Active accent indicator renders only on the active route.
+    expect(screen.getByTestId('nav-rail-calendar-active-indicator')).toBeTruthy();
+    expect(screen.queryByTestId('nav-rail-email-active-indicator')).toBeNull();
+
+    // Footer Workbench and Settings buttons are also icons-only with accessible labels.
+    const railWorkbench = screen.getByTestId('rail-workbench-toggle');
+    expect(railWorkbench.props.accessibilityLabel).toBe('Workbench');
+    expect(within(railWorkbench).queryByText('Workbench')).toBeNull();
+
+    const railSettings = screen.getByTestId('rail-settings-button');
+    expect(railSettings.props.accessibilityLabel).toBe('Settings');
+    expect(within(railSettings).queryByText('Settings')).toBeNull();
+
+    // Long-press useNavScrub floating label HUD works on the icons-only rail.
+    expect(screen.queryByTestId('nav-long-press-label')).toBeNull();
+    await fireEvent(screen.getByTestId('nav-rail-notes'), 'longPress');
+    const hud = screen.getByTestId('nav-long-press-label');
+    expect(hud.props.accessibilityRole).toBe('alert');
+    expect(screen.getByText('Notes')).toBeTruthy();
+    await fireEvent(screen.getByTestId('nav-rail-notes'), 'pressOut');
+    expect(screen.queryByTestId('nav-long-press-label')).toBeNull();
+    expect(onNavigate).toHaveBeenCalledWith('notes');
   });
 
   it('renders Navigation Rail without Workbench toggle on 600pt tablet', async () => {
@@ -496,7 +545,7 @@ describe('Unified six-App AppShell navigator', () => {
       options: { offlineIndicator?: React.ReactNode; mountEmail?: boolean } = {},
     ) => (
       <SafeAreaProvider initialMetrics={initialMetrics}>
-        <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+        <ThemeProvider initialPaletteId="graphite" initialMode="light">
           <AppShell
             activeRoute={activeRoute}
             onNavigate={jest.fn()}
@@ -612,7 +661,7 @@ describe('Unified six-App AppShell navigator', () => {
           insets: { top: 47, right: 0, bottom: 34, left: 0 },
         }}
       >
-        <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+        <ThemeProvider initialPaletteId="graphite" initialMode="light">
           <AppShell activeRoute="email" onNavigate={jest.fn()}>
             <PickerHost />
           </AppShell>
@@ -681,7 +730,7 @@ describe('Unified six-App AppShell navigator', () => {
           !dismissed && resolveSignedInCompatibilityNotice(sessionState) !== null;
         return (
           <SafeAreaProvider initialMetrics={initialMetrics}>
-            <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+            <ThemeProvider initialPaletteId="graphite" initialMode="light">
               <AppShell
                 activeRoute={route}
                 onNavigate={jest.fn()}
@@ -812,7 +861,7 @@ describe('Unified six-App AppShell navigator', () => {
 
     await render(
       <SafeAreaProvider initialMetrics={initialMetrics}>
-        <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+        <ThemeProvider initialPaletteId="graphite" initialMode="light">
           <MultiTabPerfHarness />
         </ThemeProvider>
       </SafeAreaProvider>,
@@ -947,7 +996,7 @@ describe('TabsLayout Android performance & direct tab switching', () => {
     Object.defineProperty(Platform, 'OS', { configurable: true, value: 'android' });
     const androidView = await render(
       <SafeAreaProvider initialMetrics={initialMetrics}>
-        <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+        <ThemeProvider initialPaletteId="graphite" initialMode="light">
           <TabsLayout />
         </ThemeProvider>
       </SafeAreaProvider>,
@@ -959,7 +1008,7 @@ describe('TabsLayout Android performance & direct tab switching', () => {
     Object.defineProperty(Platform, 'OS', { configurable: true, value: 'ios' });
     await render(
       <SafeAreaProvider initialMetrics={initialMetrics}>
-        <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+        <ThemeProvider initialPaletteId="graphite" initialMode="light">
           <TabsLayout />
         </ThemeProvider>
       </SafeAreaProvider>,
@@ -1008,7 +1057,7 @@ describe('TabsLayout Android performance & direct tab switching', () => {
 
     const renderTree = () => (
       <SafeAreaProvider initialMetrics={initialMetrics}>
-        <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+        <ThemeProvider initialPaletteId="graphite" initialMode="light">
           <TabsLayout />
         </ThemeProvider>
       </SafeAreaProvider>
@@ -1076,7 +1125,7 @@ describe('TabsLayout Android performance & direct tab switching', () => {
             insets: { top: 0, right: 0, bottom: 0, left: 0 },
           }}
         >
-          <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+          <ThemeProvider initialPaletteId="graphite" initialMode="light">
             <TabsLayout />
           </ThemeProvider>
         </SafeAreaProvider>,
@@ -1126,7 +1175,7 @@ describe('Wave 1 AppShell & ShellHeader extension slots (#1085)', () => {
 
     const renderTree = (activeRoute: ShellRouteId, reading: boolean) => (
       <SafeAreaProvider initialMetrics={initialMetrics}>
-        <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+        <ThemeProvider initialPaletteId="graphite" initialMode="light">
           <AppShell activeRoute={activeRoute} onNavigate={jest.fn()}>
             <EmailReaderOverride reading={reading} />
           </AppShell>
@@ -1170,7 +1219,7 @@ describe('Wave 1 AppShell & ShellHeader extension slots (#1085)', () => {
 
     await render(
       <SafeAreaProvider initialMetrics={initialMetrics}>
-        <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+        <ThemeProvider initialPaletteId="graphite" initialMode="light">
           <AppShell activeRoute="email" onNavigate={jest.fn()}>
             <ReaderProbe />
           </AppShell>
@@ -1221,7 +1270,7 @@ describe('Wave 1 AppShell & ShellHeader extension slots (#1085)', () => {
 
     const view = await render(
       <SafeAreaProvider initialMetrics={initialMetrics}>
-        <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+        <ThemeProvider initialPaletteId="graphite" initialMode="light">
           <SwitchableShell minimized />
         </ThemeProvider>
       </SafeAreaProvider>,
@@ -1247,7 +1296,7 @@ describe('Wave 1 AppShell & ShellHeader extension slots (#1085)', () => {
     // Clearing the minimized draft removes the bar cleanly.
     await view.rerender(
       <SafeAreaProvider initialMetrics={initialMetrics}>
-        <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+        <ThemeProvider initialPaletteId="graphite" initialMode="light">
           <SwitchableShell minimized={false} />
         </ThemeProvider>
       </SafeAreaProvider>,
@@ -1279,7 +1328,7 @@ describe('Wave 1 AppShell & ShellHeader extension slots (#1085)', () => {
           insets: { top: 47, right: 0, bottom: 34, left: 0 },
         }}
       >
-        <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+        <ThemeProvider initialPaletteId="graphite" initialMode="light">
           <AppShell activeRoute="email" onNavigate={jest.fn()}>
             <SearchRegistrar />
           </AppShell>
@@ -1321,7 +1370,7 @@ describe('Wave 1 AppShell & ShellHeader extension slots (#1085)', () => {
           insets: { top: 24, right: 0, bottom: 0, left: 0 },
         }}
       >
-        <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+        <ThemeProvider initialPaletteId="graphite" initialMode="light">
           <AppShell activeRoute="contacts" onNavigate={jest.fn()}>
             <SearchRegistrar />
           </AppShell>
@@ -1436,7 +1485,7 @@ describe('Wave 1 AppShell & ShellHeader extension slots (#1085)', () => {
 
     await render(
       <SafeAreaProvider initialMetrics={initialMetrics}>
-        <ThemeProvider initialPaletteId="graphite" initialMode="light" initialSurface="flat">
+        <ThemeProvider initialPaletteId="graphite" initialMode="light">
           <SlotPerfHarness />
         </ThemeProvider>
       </SafeAreaProvider>,
@@ -1525,7 +1574,7 @@ describe('Live shell badges across BottomTabBar, NavigationRail, SidewaysIconStr
           insets,
         }}
       >
-        <ThemeProvider initialPaletteId="graphite" initialMode={colorMode} initialSurface="inset">
+        <ThemeProvider initialPaletteId="graphite" initialMode={colorMode}>
           <AppShell activeRoute={activeRoute} onNavigate={jest.fn()} badges={badges}>
             <Text testID="badged-shell-body">Body</Text>
           </AppShell>
@@ -1834,7 +1883,6 @@ describe('Live shell badges across BottomTabBar, NavigationRail, SidewaysIconStr
             apiClient={apiClient}
             initialPaletteId="graphite"
             initialMode="dark"
-            initialSurface="inset"
           >
             <AppShell activeRoute="email" onNavigate={jest.fn()}>
               <ShellTabScene isActive>

@@ -1,6 +1,5 @@
 import {
   breakpoints,
-  type EffectiveSurface,
   type SurfaceStyle,
 } from '@outpost/design-tokens';
 
@@ -153,6 +152,6 @@ export function applyWorkspaceWidth(
 export function resolveEffectiveSurface(
   layout: Pick<ResponsiveLayout, 'isPhone'>,
   _savedSurface: SurfaceStyle,
-): EffectiveSurface {
+): 'phone' | 'flat' {
   return layout.isPhone ? 'phone' : 'flat';
 }

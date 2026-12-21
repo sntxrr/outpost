@@ -1003,7 +1003,7 @@ async function renderCalendarScreen(
     <SafeAreaProvider
       initialMetrics={{ ...TEST_SAFE_AREA_METRICS, frame: { x: 0, y: 0, width, height } }}
     >
-      <ThemeProvider initialMode="light" initialSurface="inset">
+      <ThemeProvider initialMode="light">
         <QueryClientProvider client={queryClient}>{ui}</QueryClientProvider>
       </ThemeProvider>
     </SafeAreaProvider>,
