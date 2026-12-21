@@ -150,6 +150,10 @@ export function buildNotesListQuery(
         cursor,
       };
     }
+    // Best-effort ADR-0037 fallback for older servers lacking `notes_recent_view`:
+    // omit `view=recent` (which older servers reject or ignore) and page `sort=modified`.
+    // Older servers still float pinned notes first per page; `orderNotesForView` re-sorts
+    // all loaded pages strictly by `modified_at DESC` on the client as pages arrive.
     return {
       sort: 'modified',
       direct: false,
@@ -167,6 +171,27 @@ export function buildNotesListQuery(
   };
 }
 
+/**
+ * Gates the Notes list query on root availability and, for Recent view only, waits while
+ * `/api/v1/me/capabilities` is still pending so an older server never receives an
+ * unsupported `view=recent` request (422) before capabilities resolve. If the capabilities
+ * query fails, `capabilitiesPending` becomes false and Recent falls back cleanly without blocking.
+ */
+export function isNotesListQueryEnabled(options: {
+  hasRoot: boolean;
+  deletedView: boolean;
+  viewKind: 'all' | 'recent' | 'pinned' | 'folder';
+  capabilitiesPending: boolean;
+}): boolean {
+  if (!options.hasRoot || options.deletedView) return false;
+  if (options.viewKind === 'recent' && options.capabilitiesPending) return false;
+  return true;
+}
+
+/**
+ * Matches server `ListNotesInRegisteredFolders` (`internal/db/queries/notes.sql`) recent
+ * ordering (`modified_at DESC, lower(title) ASC, id ASC`) without pin boosting.
+ */
 export function compareNotesByRecent(
   a: Pick<ListedNote, 'id' | 'title' | 'modified_at'>,
   b: Pick<ListedNote, 'id' | 'title' | 'modified_at'>,
@@ -192,6 +217,8 @@ export function orderNotesForView(
   serverRecent: boolean,
 ): { ordered: ListedNote[]; pinned: ListedNote[]; others: ListedNote[] } {
   if (viewKind === 'recent') {
+    // When `serverRecent` is true, each page is already strictly ordered by recency on the server.
+    // On older servers (`serverRecent === false`), re-sort all loaded pages best-effort by recency.
     const ordered = serverRecent ? [...rawNotes] : [...rawNotes].sort(compareNotesByRecent);
     return { ordered, pinned: [], others: ordered };
   }

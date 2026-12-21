@@ -8,6 +8,7 @@ import { TooltipProvider } from '../components/ui/icon-button';
 import {
   buildNotesListQuery,
   compareNotesByRecent,
+  isNotesListQueryEnabled,
   isPinnedNotesListQueryKey,
   NOTES_RECENT_VIEW_CAPABILITY,
   notesListInfiniteQueryOptions,
@@ -94,6 +95,30 @@ describe('serverSupportsNotesRecentView (ADR-0037 capability gate)', () => {
     expect(serverSupportsNotesRecentView({})).toBe(false);
     expect(serverSupportsNotesRecentView({ capabilities: ['drive_folder_summary', 'mobile_push'] })).toBe(false);
     expect(serverSupportsNotesRecentView({ capabilities: ['drive_folder_summary', 'notes_recent_view'] })).toBe(true);
+  });
+
+  it('defers only Recent list queries while capabilities are pending, and unblocks once settled', () => {
+    expect(
+      isNotesListQueryEnabled({ hasRoot: true, deletedView: false, viewKind: 'recent', capabilitiesPending: true }),
+    ).toBe(false);
+    expect(
+      isNotesListQueryEnabled({ hasRoot: true, deletedView: false, viewKind: 'recent', capabilitiesPending: false }),
+    ).toBe(true);
+    expect(
+      isNotesListQueryEnabled({ hasRoot: true, deletedView: false, viewKind: 'all', capabilitiesPending: true }),
+    ).toBe(true);
+    expect(
+      isNotesListQueryEnabled({ hasRoot: true, deletedView: false, viewKind: 'pinned', capabilitiesPending: true }),
+    ).toBe(true);
+    expect(
+      isNotesListQueryEnabled({ hasRoot: true, deletedView: false, viewKind: 'folder', capabilitiesPending: true }),
+    ).toBe(true);
+    expect(
+      isNotesListQueryEnabled({ hasRoot: false, deletedView: false, viewKind: 'recent', capabilitiesPending: false }),
+    ).toBe(false);
+    expect(
+      isNotesListQueryEnabled({ hasRoot: true, deletedView: true, viewKind: 'recent', capabilitiesPending: false }),
+    ).toBe(false);
   });
 });
 

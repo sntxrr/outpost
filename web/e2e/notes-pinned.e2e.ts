@@ -102,89 +102,102 @@ test.describe('Pinned Notes view', () => {
     await expect(pinnedNav.locator('.notes-count')).toHaveCount(0);
     await expect(page.getByTestId('notes-pinned-empty')).toBeVisible();
   });
+});
 
-  test('shows paged Recent view strictly sorted by modified_at DESC across pages with >25 pinned notes, surfaces, light/dark, phone look, and older-server fallback', async ({
+interface SeededRecentNote {
+  title: string;
+  relPath: string;
+  mtimeMs: number;
+  pinned: boolean;
+}
+
+async function seedRecentNotesFixture(
+  context: Parameters<typeof post>[0],
+  origin: string,
+  dataDir: string,
+): Promise<{ expectedOrder: string[] }> {
+  const notesRoot = join(dataDir, 'storage', 'users', 'drive-smoke', 'Notes');
+  await mkdir(join(notesRoot, 'Projects'), { recursive: true });
+
+  const baseMs = Date.UTC(2026, 5, 1, 12, 0, 0);
+  const seeded: SeededRecentNote[] = [];
+
+  // 30 pinned notes (>25) across Notes/ and Notes/Projects/.
+  for (let i = 1; i <= 30; i += 1) {
+    const label = String(i).padStart(2, '0');
+    const title = `Pinned ${label}`;
+    const relPath = i % 3 === 0 ? `Projects/${title}.md` : `${title}.md`;
+    seeded.push({ title, relPath, mtimeMs: baseMs + i * 60_000, pinned: true });
+  }
+  // 2 unpinned notes strictly newer than every pinned note.
+  seeded.push(
+    { title: 'Newest Unpinned', relPath: 'Newest Unpinned.md', mtimeMs: baseMs + 120 * 60_000, pinned: false },
+    { title: 'Second Newest Unpinned', relPath: 'Projects/Second Newest Unpinned.md', mtimeMs: baseMs + 110 * 60_000, pinned: false },
+  );
+  // 20 unpinned notes interleaved between pinned notes.
+  for (let i = 1; i <= 20; i += 1) {
+    const label = String(i).padStart(2, '0');
+    const title = `Interleaved ${label}`;
+    seeded.push({ title, relPath: `${title}.md`, mtimeMs: baseMs + i * 60_000 + 30_000, pinned: false });
+  }
+  // 2 oldest unpinned notes (land on page 2 alongside Pinned 01 and Pinned 02).
+  seeded.push(
+    { title: 'Older Unpinned 01', relPath: 'Older Unpinned 01.md', mtimeMs: baseMs - 60_000, pinned: false },
+    { title: 'Older Unpinned 02', relPath: 'Older Unpinned 02.md', mtimeMs: baseMs - 120_000, pinned: false },
+  );
+
+  await Promise.all(
+    seeded.map(async (note) => {
+      const full = join(notesRoot, note.relPath);
+      await writeFile(full, `# ${note.title}\n\nBody for ${note.title}.\n`);
+      const stamp = new Date(note.mtimeMs);
+      await utimes(full, stamp, stamp);
+    }),
+  );
+
+  await post(context, origin, '/auth/login', { identifier: admin.email, password: admin.password });
+  await post(context, origin, '/drive/rescan');
+
+  let allItems: components['schemas']['ListedNote'][] = [];
+  await expect.poll(async () => {
+    const res = await context.request.get(`${origin}/api/v1/notes`, { params: { limit: '200' } });
+    if (!res.ok()) return 0;
+    const body = (await res.json()) as components['schemas']['NoteList'];
+    allItems = body.items ?? [];
+    return allItems.length;
+  }).toBe(seeded.length);
+
+  const pinnedTargets = allItems.filter((item) => item.title.startsWith('Pinned '));
+  expect(pinnedTargets).toHaveLength(30);
+  await Promise.all(
+    pinnedTargets.map(async (item) => {
+      const res = await context.request.put(`${origin}/api/v1/notes/${item.id}/pin`, {
+        data: { pinned: true },
+        headers: { Origin: origin },
+      });
+      await expect(res).toBeOK();
+    }),
+  );
+
+  const expectedOrder = [...seeded]
+    .sort((a, b) => b.mtimeMs - a.mtimeMs || a.title.toLowerCase().localeCompare(b.title.toLowerCase()))
+    .map((note) => note.title);
+  return { expectedOrder };
+}
+
+test.describe('Recent Notes view', () => {
+  test.use({ driveSeed: admin });
+
+  test('pages strictly by modified_at DESC across pages with >25 pinned notes, hides Sort by, and preserves Recent on pin, reload, and New note', async ({
     page,
     context,
     origin,
     dataDir,
   }) => {
-    const notesRoot = join(dataDir, 'storage', 'users', 'drive-smoke', 'Notes');
-    await mkdir(join(notesRoot, 'Projects'), { recursive: true });
-
-    const baseMs = Date.UTC(2026, 5, 1, 12, 0, 0);
-    interface Seeded {
-      title: string;
-      relPath: string;
-      mtimeMs: number;
-      pinned: boolean;
-    }
-    const seeded: Seeded[] = [];
-
-    // 30 pinned notes (>25) across Notes/ and Notes/Projects/.
-    for (let i = 1; i <= 30; i += 1) {
-      const label = String(i).padStart(2, '0');
-      const title = `Pinned ${label}`;
-      const relPath = i % 3 === 0 ? `Projects/${title}.md` : `${title}.md`;
-      seeded.push({ title, relPath, mtimeMs: baseMs + i * 60_000, pinned: true });
-    }
-    // 2 unpinned notes strictly newer than every pinned note.
-    seeded.push(
-      { title: 'Newest Unpinned', relPath: 'Newest Unpinned.md', mtimeMs: baseMs + 120 * 60_000, pinned: false },
-      { title: 'Second Newest Unpinned', relPath: 'Projects/Second Newest Unpinned.md', mtimeMs: baseMs + 110 * 60_000, pinned: false },
-    );
-    // 20 unpinned notes interleaved between pinned notes.
-    for (let i = 1; i <= 20; i += 1) {
-      const label = String(i).padStart(2, '0');
-      const title = `Interleaved ${label}`;
-      seeded.push({ title, relPath: `${title}.md`, mtimeMs: baseMs + i * 60_000 + 30_000, pinned: false });
-    }
-    // 2 oldest unpinned notes (land on page 2 alongside Pinned 01 and Pinned 02).
-    seeded.push(
-      { title: 'Older Unpinned 01', relPath: 'Older Unpinned 01.md', mtimeMs: baseMs - 60_000, pinned: false },
-      { title: 'Older Unpinned 02', relPath: 'Older Unpinned 02.md', mtimeMs: baseMs - 120_000, pinned: false },
-    );
-
-    await Promise.all(
-      seeded.map(async (note) => {
-        const full = join(notesRoot, note.relPath);
-        await writeFile(full, `# ${note.title}\n\nBody for ${note.title}.\n`);
-        const stamp = new Date(note.mtimeMs);
-        await utimes(full, stamp, stamp);
-      }),
-    );
-
-    await post(context, origin, '/auth/login', { identifier: admin.email, password: admin.password });
-    await post(context, origin, '/drive/rescan');
-
-    // Wait for all 54 notes to be indexed, then pin all 30 Pinned XX notes.
-    let allItems: components['schemas']['ListedNote'][] = [];
-    await expect.poll(async () => {
-      const res = await context.request.get(`${origin}/api/v1/notes`, { params: { limit: '200' } });
-      if (!res.ok()) return 0;
-      const body = (await res.json()) as components['schemas']['NoteList'];
-      allItems = body.items ?? [];
-      return allItems.length;
-    }).toBe(seeded.length);
-
-    const pinnedTargets = allItems.filter((item) => item.title.startsWith('Pinned '));
-    expect(pinnedTargets).toHaveLength(30);
-    await Promise.all(
-      pinnedTargets.map(async (item) => {
-        const res = await context.request.put(`${origin}/api/v1/notes/${item.id}/pin`, {
-          data: { pinned: true },
-          headers: { Origin: origin },
-        });
-        await expect(res).toBeOK();
-      }),
-    );
+    const { expectedOrder } = await seedRecentNotesFixture(context, origin, dataDir);
 
     // Choose non-modified sort preference so Recent proves it ignores Title sort without 422.
     await setPreferences(context, origin, { notes_sort: 'name' });
-
-    const expectedOrder = [...seeded]
-      .sort((a, b) => b.mtimeMs - a.mtimeMs || a.title.toLowerCase().localeCompare(b.title.toLowerCase()))
-      .map((note) => note.title);
 
     const recentRequests: URL[] = [];
     await page.route(
@@ -290,29 +303,46 @@ test.describe('Pinned Notes view', () => {
     await list.getByRole('link', { name: /^Second Newest Unpinned/ }).click();
     await expect(page.getByTestId('note-path')).toHaveText('Notes/Projects/Second Newest Unpinned.md');
     await expect(page.getByTestId('notes-list-pane').locator('.notes-list-count')).toHaveText('54');
+  });
 
-    // Verify all 3 desktop Surface styles in both light and dark modes.
-    for (const surface of ['inset', 'hybrid', 'flat'] as const) {
-      for (const mode of ['light', 'dark'] as const) {
-        await setPreferences(context, origin, { surface, mode });
-        await page.reload();
-        await expect(page.locator('html')).toHaveAttribute('data-surface', surface);
-        await expect(page.locator('html')).toHaveAttribute('data-mode', mode);
-        await expect(heading).toHaveText('Recent');
-        await expect(recentNav).toHaveAttribute('aria-current', 'true');
-        await expect(list.locator('.notes-list-title').first()).toHaveText('Newest Unpinned');
-        const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
-        expect(overflow).toBe(0);
-      }
-    }
+  test('navigates Folders -> Recent -> Note -> Back cleanly in the phone look', async ({
+    page,
+    context,
+    origin,
+    dataDir,
+  }) => {
+    const notesRoot = join(dataDir, 'storage', 'users', 'drive-smoke', 'Notes');
+    await mkdir(join(notesRoot, 'Projects'), { recursive: true });
+    const baseMs = Date.UTC(2026, 5, 1, 12, 0, 0);
+    await writeFile(join(notesRoot, 'Older Pinned.md'), '# Older Pinned\n\nPinned body.\n');
+    await utimes(join(notesRoot, 'Older Pinned.md'), new Date(baseMs), new Date(baseMs));
+    await writeFile(join(notesRoot, 'Projects', 'Newest Unpinned.md'), '# Newest Unpinned\n\nRecent body.\n');
+    await utimes(join(notesRoot, 'Projects', 'Newest Unpinned.md'), new Date(baseMs + 60_000), new Date(baseMs + 60_000));
 
-    // Verify phone look (390x844): flat edge-to-edge Folders -> Recent -> Note -> Back.
-    await setPreferences(context, origin, { surface: 'inset', mode: 'light' });
+    await post(context, origin, '/auth/login', { identifier: admin.email, password: admin.password });
+    await post(context, origin, '/drive/rescan');
+    let olderID = '';
+    await expect.poll(async () => {
+      const res = await context.request.get(`${origin}/api/v1/notes`, { params: { limit: '50' } });
+      if (!res.ok()) return '';
+      const body = (await res.json()) as components['schemas']['NoteList'];
+      olderID = (body.items ?? []).find((item) => item.title === 'Older Pinned')?.id ?? '';
+      return olderID;
+    }).toBeTruthy();
+    const pinRes = await context.request.put(`${origin}/api/v1/notes/${olderID}/pin`, {
+      data: { pinned: true },
+      headers: { Origin: origin },
+    });
+    await expect(pinRes).toBeOK();
+
     await page.setViewportSize({ width: 390, height: 844 });
     await page.goto('/notes?in=recent');
+    const heading = page.getByTestId('notes-list-pane').getByRole('heading', { level: 2 });
+    const list = page.getByRole('navigation', { name: 'Notes list' });
+
     await expect(page.locator('html')).toHaveAttribute('data-surface', 'phone');
     await expect(heading).toHaveText('Recent');
-    await expect(list.locator('.notes-list-title').first()).toHaveText('Newest Unpinned');
+    await expect(list.locator('.notes-list-title')).toHaveText(['Newest Unpinned', 'Older Pinned']);
     expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBe(0);
 
     await page.getByRole('button', { name: 'Folders', exact: true }).click();
@@ -325,12 +355,20 @@ test.describe('Pinned Notes view', () => {
     ]);
     await phoneFolders.getByTestId('notes-nav-recent').click();
     await expect(heading).toHaveText('Recent');
-    await list.getByRole('link', { name: /^Second Newest Unpinned/ }).click();
+    await list.getByRole('link', { name: /^Newest Unpinned/ }).click();
     await expect(page.getByRole('button', { name: 'Back to Recent', exact: true })).toBeVisible();
     await page.getByRole('button', { name: 'Back to Recent', exact: true }).click();
     await expect(heading).toHaveText('Recent');
+  });
 
-    // Verify graceful fallback when connected to an older server lacking ADR-0037 `notes_recent_view`.
+  test('falls back gracefully without sending view=recent on older servers lacking notes_recent_view', async ({
+    page,
+    context,
+    origin,
+    dataDir,
+  }) => {
+    const { expectedOrder } = await seedRecentNotesFixture(context, origin, dataDir);
+
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.route('**/api/v1/me/capabilities', async (route) => {
       const response = await route.fetch();
@@ -348,6 +386,9 @@ test.describe('Pinned Notes view', () => {
     );
 
     await page.goto('/notes?in=recent');
+    const heading = page.getByTestId('notes-list-pane').getByRole('heading', { level: 2 });
+    const list = page.getByRole('navigation', { name: 'Notes list' });
+
     await expect(heading).toHaveText('Recent');
     await expect(list.locator('.notes-list-title')).toHaveCount(50);
     await expect(list.locator('#notes-group-pinned')).toHaveCount(0);

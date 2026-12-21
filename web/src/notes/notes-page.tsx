@@ -29,7 +29,7 @@ import { configuredShortcuts, shortcutBinding } from '../shortcuts/registry';
 import { useShortcuts } from '../shortcuts/use-shortcuts';
 import { useAddToTasksController } from '../tasks/add-to-tasks';
 import {
-  createNoteRequest, getNoteRequest, isPinnedNotesListQueryKey, orderNotesForView,
+  createNoteRequest, getNoteRequest, isNotesListQueryEnabled, isPinnedNotesListQueryKey, orderNotesForView,
   serverSupportsNotesRecentView, toMarkdownFilename, useNoteFolderStatus, useNotesList,
   type ListedNote, type NoteDocument, type NoteFolder, type NoteList,
 } from './api';
@@ -218,7 +218,12 @@ export function NotesPage({ userID, search }: { userID: string; search: NoteSear
     parentID: listParentID,
     direct: Boolean(listParentID),
     preview: true,
-    enabled: Boolean(root) && !deletedView && (view.kind !== 'recent' || !capabilitiesQuery.isPending),
+    enabled: isNotesListQueryEnabled({
+      hasRoot: Boolean(root),
+      deletedView,
+      viewKind: view.kind,
+      capabilitiesPending: capabilitiesQuery.isPending,
+    }),
     pinned: view.kind === 'pinned',
     serverRecent: serverSupportsRecent,
   });
