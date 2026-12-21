@@ -103,7 +103,6 @@ import {
   ActionSheet,
   SwipeDismissSheet,
   TaskCheckMotion,
-  confirmDiscardChanges,
   shadowTokenToStyle,
   showOfflineDeleteToast,
   showToast,
@@ -119,15 +118,11 @@ import {
   CalendarAgendaView,
   type AgendaScrollRequest,
 } from './CalendarAgendaView';
+import { CalendarCreateEventSheet } from './CalendarCreateEventSheet';
 import { CalendarDrawerContent } from './CalendarDrawerContent';
 import { CalendarEventDetailPane } from './CalendarEventDetailPane';
-import {
-  CalendarEventEditorSheet,
-  type CalendarEditorFormState,
-  type CalendarEventEditorDraft,
-} from './CalendarEventEditorSheet';
+import { CalendarEventEditorSheet } from './CalendarEventEditorSheet';
 import { CalendarMonthView } from './CalendarMonthView';
-import { CalendarQuickCreateSheet } from './CalendarQuickCreateSheet';
 import {
   CalendarTimeGrid,
   type TimeGridDragPreview,
@@ -746,19 +741,10 @@ function CalendarScreenInner({
     readonly eventId: string;
     readonly recurrenceId: string | null;
   } | null>(null);
-  const [createSheetState, setCreateSheetState] = useState<{
-    readonly stage: 'quick' | 'full';
-    readonly slot: {
-      readonly date: string;
-      readonly startTime: string;
-      readonly endTime: string;
-    } | null;
-    readonly draft: CalendarEventEditorDraft | null;
-    readonly quickSeedDraft: CalendarEventEditorDraft | null;
-    readonly fullSeedDraft: CalendarEventEditorDraft | null;
-    readonly extras: Partial<CalendarEditorFormState> | null;
-    readonly quickDirty: boolean;
-    readonly fullDirty: boolean;
+  const [createSheetSlot, setCreateSheetSlot] = useState<{
+    readonly date?: string;
+    readonly startTime?: string;
+    readonly endTime?: string;
   } | null>(null);
   const [gestureBusy, setGestureBusy] = useState(false);
   const gestureBusyRef = useRef(false);
@@ -1045,7 +1031,7 @@ function CalendarScreenInner({
     setSelectedItemKey(null);
     setPhoneDetailEvent(null);
     setPhoneDetailBirthday(null);
-    setCreateSheetState(null);
+    setCreateSheetSlot(null);
     setEditEventState(null);
     setRecurringPrompt(null);
     setGuestConfirmPlan(null);
@@ -1576,16 +1562,7 @@ function CalendarScreenInner({
       onPressNewEvent({ date: anchorDate, view: activeView });
       return;
     }
-    setCreateSheetState({
-      stage: 'quick',
-      slot: null,
-      draft: null,
-      quickSeedDraft: null,
-      fullSeedDraft: null,
-      extras: null,
-      quickDirty: false,
-      fullDirty: false,
-    });
+    setCreateSheetSlot({});
   }, [activeView, anchorDate, onPressNewEvent]);
 
   const handleLongPressSlotInternal = useCallback(
@@ -1594,19 +1571,10 @@ function CalendarScreenInner({
         onLongPressSlot(slot);
         return;
       }
-      setCreateSheetState({
-        stage: 'quick',
-        slot: {
-          date: slot.date,
-          startTime: formatMinutesHHMM(slot.startMinutes),
-          endTime: formatMinutesHHMM(Math.min(24 * 60 - 1, slot.endMinutes)),
-        },
-        draft: null,
-        quickSeedDraft: null,
-        fullSeedDraft: null,
-        extras: null,
-        quickDirty: false,
-        fullDirty: false,
+      setCreateSheetSlot({
+        date: slot.date,
+        startTime: formatMinutesHHMM(slot.startMinutes),
+        endTime: formatMinutesHHMM(Math.min(24 * 60 - 1, slot.endMinutes)),
       });
     },
     [onLongPressSlot],
@@ -2712,71 +2680,6 @@ function CalendarScreenInner({
         onPress: () => void handleAgendaMoveEvent(agendaMoveEvent, cal),
       }));
   }, [agendaMoveEvent, handleAgendaMoveEvent, writableCalendars]);
-
-  const handleQuickCreateMoreOptions = useCallback((draft: CalendarEventEditorDraft) => {
-    setCreateSheetState((prev) =>
-      prev
-        ? { ...prev, stage: 'full', draft, fullSeedDraft: draft }
-        : {
-            stage: 'full',
-            slot: null,
-            draft,
-            quickSeedDraft: draft,
-            fullSeedDraft: draft,
-            extras: null,
-            quickDirty: false,
-            fullDirty: false,
-          },
-    );
-  }, []);
-
-  const handleQuickCreateDraftChange = useCallback(
-    (draft: CalendarEventEditorDraft, dirty: boolean) => {
-      setCreateSheetState((prev) =>
-        prev ? { ...prev, draft, quickDirty: dirty } : prev,
-      );
-    },
-    [],
-  );
-
-  const handleFullCreateFormChange = useCallback(
-    (form: CalendarEditorFormState, dirty: boolean) => {
-      setCreateSheetState((prev) => {
-        if (!prev) return prev;
-        const nextDraft: CalendarEventEditorDraft = {
-          summary: form.summary,
-          calendarId: form.calendarId,
-          allDay: form.allDay,
-          startDate: form.startDate,
-          startTime: form.startTime,
-          endDate: form.endDate,
-          endTime: form.endTime,
-          timezone: form.timezone,
-          ...(form.location ? { location: form.location } : {}),
-          ...(form.url ? { url: form.url } : {}),
-          ...(prev.draft?.linkedEmail && !form.unlinkEmail
-            ? { linkedEmail: prev.draft.linkedEmail }
-            : {}),
-        };
-        const extras: Partial<CalendarEditorFormState> = {
-          recurrence: form.recurrence,
-          conferenceUrl: form.conferenceUrl,
-          availability: form.availability,
-          attendees: form.attendees,
-          reminders: form.reminders,
-          description: form.description,
-          unlinkEmail: form.unlinkEmail,
-        };
-        return {
-          ...prev,
-          draft: nextDraft,
-          extras,
-          fullDirty: dirty,
-        };
-      });
-    },
-    [],
-  );
 
   const handleEditorOrQuickSaved = useCallback(
     (info: { readonly queuedOffline: boolean }) => {
@@ -3887,109 +3790,27 @@ function CalendarScreenInner({
         ) : null}
       </SwipeDismissSheet>
 
-      {/* Hierarchical Quick Create <-> Full Event Editor <-> Dismiss sheet (#1148) */}
-      <SwipeDismissSheet
-        visible={createSheetState !== null}
-        detents={[460, 'max']}
-        detentIndex={createSheetState?.stage === 'full' ? 1 : 0}
-        onDetentIndexChange={(nextIdx) =>
-          setCreateSheetState((prev) => {
-            if (!prev) return prev;
-            const nextStage = nextIdx === 1 ? 'full' : 'quick';
-            if (nextStage === prev.stage) return prev;
-            return {
-              ...prev,
-              stage: nextStage,
-              ...(nextStage === 'full'
-                ? { fullSeedDraft: prev.draft }
-                : { quickSeedDraft: prev.draft }),
-            };
-          })
-        }
-        confirmDismiss={
-          createSheetState && (createSheetState.quickDirty || createSheetState.fullDirty)
-            ? () => confirmDiscardChanges()
-            : undefined
-        }
-        onDismiss={() => setCreateSheetState(null)}
-        maxHeightRatio={0.92}
-        tabletMaxWidth={560}
-        backdropAccessibilityLabel="Close new event"
-        testID="calendar-create-sheet"
-        sheetTestID={
-          createSheetState?.stage === 'full'
-            ? 'calendar-event-editor-sheet'
-            : 'calendar-quick-create-sheet'
-        }
-        sheetStyle={
-          !layout.isPhone
-            ? {
-                backgroundColor: colors.bgCanvas,
-                borderRadius: radii.none,
-              }
-            : undefined
-        }
-      >
-        {createSheetState?.stage === 'full' ? (
-          <CalendarEventEditorSheet
-            visible
-            embeddedInSheet
-            mode="create"
-            initialDraft={
-              createSheetState.fullSeedDraft ?? {
-                summary: '',
-                calendarId: serverPrefs?.calendar_default_id ?? '',
-                allDay: false,
-                startDate: createSheetState.slot?.date ?? anchorDate,
-                startTime: createSheetState.slot?.startTime ?? '09:00',
-                endDate: createSheetState.slot?.date ?? anchorDate,
-                endTime: createSheetState.slot?.endTime ?? '10:00',
-                timezone: dualTimeZone.deviceZone,
-              }
-            }
-            initialFormExtras={createSheetState.extras}
-            externalDirty={createSheetState.quickDirty || createSheetState.fullDirty}
-            onFormChange={handleFullCreateFormChange}
-            calendars={effectiveCalendars}
-            defaultCalendarId={serverPrefs?.calendar_default_id}
-            dateTimePrefs={dateTimePrefs}
-            deviceTimeZone={dualTimeZone.deviceZone}
-            apiClient={apiClient}
-            cacheStore={cacheStore}
-            instanceUrl={instanceUrl}
-            queueEngine={explicitQueueEngine}
-            wave2StagingStore={explicitStagingStore}
-            isOffline={isOffline}
-            ownEmails={ownCalendarEmails}
-            onSaved={handleEditorOrQuickSaved}
-            onClose={() => setCreateSheetState(null)}
-          />
-        ) : createSheetState ? (
-          <CalendarQuickCreateSheet
-            visible
-            embeddedInSheet
-            initialDate={createSheetState.slot?.date ?? anchorDate}
-            initialStartTime={createSheetState.slot?.startTime}
-            initialEndTime={createSheetState.slot?.endTime}
-            initialDraftOverride={createSheetState.quickSeedDraft}
-            fullExtras={createSheetState.extras}
-            externalDirty={createSheetState.quickDirty || createSheetState.fullDirty}
-            onDraftChange={handleQuickCreateDraftChange}
-            defaultCalendarId={serverPrefs?.calendar_default_id}
-            calendars={effectiveCalendars}
-            dateTimePrefs={dateTimePrefs}
-            deviceTimeZone={dualTimeZone.deviceZone}
-            now={referenceInstant}
-            apiClient={apiClient}
-            queueEngine={explicitQueueEngine}
-            wave2StagingStore={explicitStagingStore}
-            isOffline={isOffline}
-            onMoreOptions={handleQuickCreateMoreOptions}
-            onSaved={handleEditorOrQuickSaved}
-            onClose={() => setCreateSheetState(null)}
-          />
-        ) : null}
-      </SwipeDismissSheet>
+      {/* Unified multi-detent Quick Create <-> Full Event Editor sheet (#1148, #1216) */}
+      <CalendarCreateEventSheet
+        visible={createSheetSlot !== null}
+        initialDate={createSheetSlot?.date ?? anchorDate}
+        initialStartTime={createSheetSlot?.startTime}
+        initialEndTime={createSheetSlot?.endTime}
+        defaultCalendarId={serverPrefs?.calendar_default_id}
+        calendars={effectiveCalendars}
+        dateTimePrefs={dateTimePrefs}
+        deviceTimeZone={dualTimeZone.deviceZone}
+        now={referenceInstant}
+        apiClient={apiClient}
+        cacheStore={cacheStore}
+        instanceUrl={instanceUrl}
+        queueEngine={explicitQueueEngine}
+        wave2StagingStore={explicitStagingStore}
+        isOffline={isOffline}
+        ownEmails={ownCalendarEmails}
+        onSaved={handleEditorOrQuickSaved}
+        onClose={() => setCreateSheetSlot(null)}
+      />
 
       {/* Online-only "This event / All events" prompt for repeating event drags & resizes via ActionSheet */}
       <ActionSheet

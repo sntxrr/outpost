@@ -55,6 +55,7 @@ import {
   allDayInclusiveEndToExclusive,
   combineWallDateTime,
   filterWritableCalendars,
+  formatAlarmOffset,
   formatRecurrenceSummary,
   formatWallDate,
   formatWallTime,
@@ -251,17 +252,7 @@ function attendeeStatusLabel(status: CalendarAttendeeStatus['status']): string {
 }
 
 function formatReminderMinutes(minutes: number): string {
-  if (minutes <= 0) return 'At time of event';
-  if (minutes < 60) return `${minutes} min before`;
-  if (minutes % 1440 === 0) {
-    const days = minutes / 1440;
-    return days === 1 ? '1 day before' : `${days} days before`;
-  }
-  if (minutes % 60 === 0) {
-    const hours = minutes / 60;
-    return hours === 1 ? '1 hour before' : `${hours} hours before`;
-  }
-  return `${minutes} min before`;
+  return formatAlarmOffset(minutes);
 }
 
 async function defaultOpenWebBrowser(url: string): Promise<void> {

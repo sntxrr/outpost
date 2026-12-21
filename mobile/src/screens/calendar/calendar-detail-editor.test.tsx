@@ -924,7 +924,7 @@ describe('Slice 4: CalendarQuickCreateSheet -> "More options" handoff & Calendar
           conferenceUrl: 'https://video.example.com/j/123456',
           url: 'https://docs.example.com/rfc-42',
           attendees: ['maya@outpost.example', 'kenji@partner.example'],
-          reminders: [{ key: 0, position: 0, minutes: '15' }],
+          reminders: [{ key: 0, position: 0, value: '15', unit: 'minutes' }],
           unlinkEmail: false,
         },
       ),
@@ -2495,5 +2495,145 @@ describe('Slice 7 (#1148): Hierarchical Quick Create <-> Full Editor <-> Dismiss
       location: 'Oak Studio',
       description: 'Bring laser measure and sample boards',
     });
+  });
+});
+
+describe('Ticket #1216: Standalone full-height editor, reminder unit selector, SingleLineSearchInput & WritableCalendarPicker', () => {
+  it('gives standalone CalendarEventEditorSheet an explicit max detent height and flexShrink/flexGrow root so it never collapses to 52pt', async () => {
+    await renderWithProviders(
+      <CalendarEventEditorSheet
+        visible
+        mode="edit"
+        eventDocument={makeEventDocument({ id: 'evt_full_height', summary: 'Standup' })}
+        calendars={[WORK_CAL]}
+        onClose={jest.fn()}
+      />,
+      { width: 390, height: 844 },
+    );
+
+    const sheetStyle = StyleSheet.flatten(
+      screen.getByTestId('calendar-event-editor-sheet').props.style,
+    );
+    // Standalone editor uses detents={['max']} -> explicit height far above the 52pt header
+    expect(typeof sheetStyle.height).toBe('number');
+    expect(sheetStyle.height as number).toBeGreaterThan(500);
+
+    const rootStyle = StyleSheet.flatten(
+      screen.getByTestId('calendar-editor-root').props.style,
+    );
+    expect(rootStyle.flexShrink).toBe(1);
+    expect(rootStyle.flexGrow).toBe(1);
+    expect(rootStyle.flex).toBeUndefined();
+  });
+
+  it('loads reminders in cleanest exact units, clamps oversized values on unit switch, blocks over-cap saves, and serializes exact minutes_before', async () => {
+    const patchCalls: { path: string; opts: unknown }[] = [];
+    const apiClient = {
+      PATCH: jest.fn(async (reqPath: string, opts: unknown) => {
+        patchCalls.push({ path: reqPath, opts });
+        return {
+          data: makeEventDocument({ id: 'evt_rem_1', summary: 'Release Cut' }),
+          response: { ok: true, status: 200, headers: new Headers() },
+        };
+      }),
+    } as unknown as OutpostApiClient;
+
+    const doc = makeEventDocument({
+      id: 'evt_rem_1',
+      summary: 'Release Cut',
+      attendees: [],
+      attendee_statuses: [],
+      alarm_offsets: [
+        { minutes_before: 43200, position: 0 }, // -> 30 days
+        { minutes_before: 10080, position: 1 }, // -> 1 week
+        { minutes_before: 1440, position: 2 },  // -> 1 day
+        { minutes_before: 60, position: 3 },    // -> 1 hour
+      ],
+    });
+
+    await renderWithProviders(
+      <CalendarEventEditorSheet
+        visible
+        mode="edit"
+        eventDocument={doc}
+        calendars={[WORK_CAL]}
+        apiClient={apiClient}
+        isOffline={false}
+        onClose={jest.fn()}
+      />,
+    );
+
+    // Cleanest-unit display on load
+    expect(screen.getByTestId('calendar-editor-reminder-input-0').props.value).toBe('30');
+    expect(within(screen.getByTestId('calendar-editor-reminder-unit-0')).getByText('days')).toBeTruthy();
+
+    expect(screen.getByTestId('calendar-editor-reminder-input-1').props.value).toBe('1');
+    expect(within(screen.getByTestId('calendar-editor-reminder-unit-1')).getByText('week')).toBeTruthy();
+
+    expect(screen.getByTestId('calendar-editor-reminder-input-2').props.value).toBe('1');
+    expect(within(screen.getByTestId('calendar-editor-reminder-unit-2')).getByText('day')).toBeTruthy();
+
+    expect(screen.getByTestId('calendar-editor-reminder-input-3').props.value).toBe('1');
+    expect(within(screen.getByTestId('calendar-editor-reminder-unit-3')).getByText('hour')).toBeTruthy();
+
+    // Switching row 0 (30 days) to weeks clamps oversized 30 -> 4 weeks
+    await fireEvent.press(screen.getByTestId('calendar-editor-reminder-unit-0'));
+    expect(screen.getByTestId('calendar-editor-reminder-unit-sheet')).toBeTruthy();
+    await fireEvent.press(screen.getByTestId('calendar-editor-reminder-unit-option-weeks'));
+    expect(screen.getByTestId('calendar-editor-reminder-input-0').props.value).toBe('4');
+    expect(within(screen.getByTestId('calendar-editor-reminder-unit-0')).getByText('weeks')).toBeTruthy();
+
+    // Entering an over-cap value (5 weeks) displays validation error and blocks Save
+    await fireEvent.changeText(screen.getByTestId('calendar-editor-reminder-input-0'), '5');
+    expect(screen.getByTestId('calendar-editor-reminder-error-0')).toHaveTextContent(/4 weeks/);
+    await fireEvent.press(screen.getByTestId('calendar-editor-save'));
+    expect(screen.getByTestId('calendar-editor-error')).toHaveTextContent(/4 weeks/);
+    expect(patchCalls).toHaveLength(0);
+
+    // Fix row 0 back to 2 weeks (20160 min) and save -> verifies exact minutes_before payload
+    await fireEvent.changeText(screen.getByTestId('calendar-editor-reminder-input-0'), '2');
+    await fireEvent.press(screen.getByTestId('calendar-editor-save'));
+
+    await waitFor(() => {
+      expect(patchCalls).toHaveLength(1);
+    });
+    expect(patchCalls[0]!.opts).toMatchObject({
+      body: {
+        alarm_offsets: [
+          { minutes_before: 20160, position: 0 },
+          { minutes_before: 10080, position: 1 },
+          { minutes_before: 1440, position: 2 },
+          { minutes_before: 60, position: 3 },
+        ],
+      },
+    });
+  });
+
+  it('uses SingleLineSearchInput for attendee search and unified WritableCalendarPicker without raw Modal', async () => {
+    await renderWithProviders(
+      <CalendarEventEditorSheet
+        visible
+        mode="create"
+        calendars={[WORK_CAL]}
+        onClose={jest.fn()}
+      />,
+    );
+
+    const attendeeInput = screen.getByTestId('calendar-editor-attendee-input');
+    const flattened = StyleSheet.flatten(attendeeInput.props.style);
+    // SingleLineSearchInput strips lineHeight & vertical padding for crisp iOS/Android alignment
+    expect(flattened.lineHeight).toBeUndefined();
+    expect(flattened.paddingTop).toBe(0);
+    expect(flattened.paddingBottom).toBe(0);
+
+    await fireEvent.changeText(attendeeInput, 'maya');
+    expect(screen.getByTestId('calendar-editor-attendee-input-clear')).toBeTruthy();
+    await fireEvent.press(screen.getByTestId('calendar-editor-attendee-input-clear'));
+    expect(screen.getByTestId('calendar-editor-attendee-input').props.value).toBe('');
+
+    // Unified WritableCalendarPicker opens SwipeDismissSheet (with grab handle) instead of raw Modal
+    await fireEvent.press(screen.getByTestId('calendar-editor-calendar-trigger'));
+    expect(screen.getByTestId('calendar-editor-calendar-modal-grab-handle')).toBeTruthy();
+    expect(screen.getByTestId('calendar-editor-calendar-option-cal_work')).toBeTruthy();
   });
 });

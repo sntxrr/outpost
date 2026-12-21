@@ -28,6 +28,11 @@ export {
 } from './CalendarEventDetailPane';
 
 export {
+  CalendarCreateEventSheet,
+  type CalendarCreateEventSheetProps,
+} from './CalendarCreateEventSheet';
+
+export {
   CalendarEventEditorSheet,
   buildCalendarEventPatchDelta,
   buildCalendarRecurrencePatchField,
@@ -39,11 +44,10 @@ export {
 } from './CalendarEventEditorSheet';
 
 export {
-  AllWritableCalendarPicker,
   CalendarQuickCreateSheet,
   resolveDefaultWritableCalendarId,
-  type AllWritableCalendarPickerProps,
   type CalendarLinkedEmailSeed,
+  type CalendarQuickCreateExtras,
   type CalendarQuickCreateSheetProps,
 } from './CalendarQuickCreateSheet';
 

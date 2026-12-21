@@ -1,10 +1,8 @@
 import { newIdempotencyKey, type OutpostApiClient } from '@outpost/api-client';
 import { QueryClientContext } from '@tanstack/react-query';
-import { Check, ChevronDown, Link2, Mail, MapPin, SlidersHorizontal, X } from 'lucide-react-native';
+import { Link2, Mail, MapPin, SlidersHorizontal, Users, X } from 'lucide-react-native';
 import React, { useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  FlatList,
-  Modal,
   Pressable,
   StyleSheet,
   Switch,
@@ -12,11 +10,11 @@ import {
   TextInput,
   View,
 } from 'react-native';
-import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import {
   CalendarDatePickerModal,
   CalendarTimePickerModal,
+  WritableCalendarPicker,
   allDayInclusiveEndToExclusive,
   combineWallDateTime,
   filterWritableCalendars,
@@ -25,12 +23,14 @@ import {
   getDeviceTimeZone,
   isValidCivilDate,
   nextWholeHourWallRange,
-  safeSwatchColor,
+  serializeAlarmDrafts,
   serializeRecurrenceRuleToApi,
   shiftEndForStartChange,
   splitWallDateTime,
+  validateAlarmDrafts,
   validateAllDayRange,
   validateTimedRange,
+  type AlarmDraft,
   type CalendarDateTimePreferences,
   type CalendarResource,
   type RecurrenceRule,
@@ -44,7 +44,6 @@ import {
 import type { DurableWave2StagingStore } from '@/storage';
 import {
   HairlineDivider,
-  MODAL_SUPPORTED_ORIENTATIONS,
   SwipeDismissSheet,
   SwipeDismissSheetScrollView,
   confirmDiscardChanges,
@@ -81,6 +80,8 @@ export interface CalendarEventEditorDraft {
   readonly timezone: string;
   readonly location?: string;
   readonly url?: string;
+  readonly description?: string;
+  readonly attendees?: readonly string[];
   readonly linkedEmail?: CalendarLinkedEmailSeed | null;
 }
 
@@ -96,221 +97,12 @@ export function resolveDefaultWritableCalendarId(
   return writable.find((cal) => !cal.hidden)?.id ?? writable[0]?.id ?? '';
 }
 
-export interface AllWritableCalendarPickerProps {
-  readonly value: string;
-  readonly calendars: readonly CalendarResource[];
-  readonly onChange: (calendarId: string, calendar: CalendarResource) => void;
-  readonly label?: string;
-  readonly disabled?: boolean;
-  readonly testID?: string;
-}
-
-/**
- * Writable calendar selector supporting BOTH local Outpost calendars and synced
- * writable calendars via `filterWritableCalendars` (excluding read-only calendars).
- */
-export function AllWritableCalendarPicker({
-  value,
-  calendars,
-  onChange,
-  label = 'Calendar',
-  disabled = false,
-  testID = 'calendar-writable-picker',
-}: AllWritableCalendarPickerProps) {
-  const { theme } = useTheme();
-  const insets = useSafeAreaInsets();
-  const { colors, chromeMetrics, radii, typography } = theme;
-  const [open, setOpen] = useState(false);
-
-  const writable = useMemo(() => filterWritableCalendars(calendars), [calendars]);
-  const selected = useMemo(
-    () => writable.find((cal) => cal.id === value) ?? writable[0] ?? null,
-    [value, writable],
-  );
-
-  return (
-    <View testID={testID} style={pickerStyles.container}>
-      {label ? (
-        <Text style={[typography.caption, { color: colors.textSecondary }]}>{label}</Text>
-      ) : null}
-
-      {writable.length === 0 ? (
-        <View
-          testID={`${testID}-empty`}
-          style={[
-            pickerStyles.trigger,
-            {
-              backgroundColor: colors.bgSubtle,
-              borderColor: colors.borderHairline,
-              borderRadius: radii.sm,
-            },
-          ]}
-        >
-          <Text style={[typography.secondary, { color: colors.textMuted }]}>
-            No writable calendar available
-          </Text>
-        </View>
-      ) : (
-        <Pressable
-          testID={`${testID}-trigger`}
-          disabled={disabled}
-          accessibilityRole="button"
-          accessibilityLabel={
-            selected ? `${label}: ${selected.name}` : `${label}: Choose calendar`
-          }
-          accessibilityState={{ disabled, expanded: open }}
-          onPress={() => setOpen(true)}
-          style={({ pressed }) => [
-            pickerStyles.trigger,
-            {
-              backgroundColor: pressed ? colors.bgHover : colors.bgCanvas,
-              borderColor: colors.borderStrong,
-              borderRadius: radii.sm,
-              opacity: disabled ? 0.55 : 1,
-            },
-          ]}
-        >
-          <View style={pickerStyles.triggerLeft}>
-            {selected ? (
-              <View
-                style={[
-                  pickerStyles.swatch,
-                  { backgroundColor: safeSwatchColor(selected.color) },
-                ]}
-              />
-            ) : null}
-            <Text
-              numberOfLines={1}
-              style={[typography.bodyMedium, { color: colors.textPrimary, flex: 1 }]}
-            >
-              {selected?.name ?? 'Choose calendar'}
-            </Text>
-            {selected?.sync_connection_id ? (
-              <Text style={[typography.micro, { color: colors.textMuted }]}>Synced</Text>
-            ) : null}
-          </View>
-          <ChevronDown size={16} color={colors.textSecondary} />
-        </Pressable>
-      )}
-
-      <Modal
-        visible={open}
-        transparent
-        animationType="fade"
-        supportedOrientations={MODAL_SUPPORTED_ORIENTATIONS}
-        onRequestClose={() => setOpen(false)}
-      >
-        <View style={pickerStyles.backdrop}>
-          <Pressable
-            onPress={() => setOpen(false)}
-            style={[StyleSheet.absoluteFill, { backgroundColor: colors.overlayScrim }]}
-          />
-          <View
-            testID={`${testID}-sheet`}
-            style={[
-              pickerStyles.sheet,
-              {
-                backgroundColor: colors.bgElevated,
-                borderColor: colors.borderStrong,
-                borderRadius: radii.md,
-                paddingBottom: Math.max(insets.bottom, 12),
-              },
-            ]}
-          >
-            <View
-              style={[
-                pickerStyles.sheetHeader,
-                { borderBottomColor: colors.borderHairline },
-              ]}
-            >
-              <Text style={[typography.heading, { color: colors.textPrimary }]}>
-                Choose calendar
-              </Text>
-              <Pressable
-                testID={`${testID}-close`}
-                onPress={() => setOpen(false)}
-                accessibilityRole="button"
-                accessibilityLabel="Close calendar picker"
-                style={pickerStyles.closeBtn}
-              >
-                <X size={18} color={colors.textSecondary} />
-              </Pressable>
-            </View>
-            <FlatList
-              data={writable}
-              keyExtractor={(cal) => cal.id}
-              bounces={false}
-              removeClippedSubviews={false}
-              renderItem={({ item, index }) => {
-                const isSelected = item.id === selected?.id;
-                const isLast = index === writable.length - 1;
-                return (
-                  <Pressable
-                    testID={`${testID}-option-${item.id}`}
-                    accessibilityRole="radio"
-                    accessibilityLabel={item.name}
-                    accessibilityState={{ selected: isSelected }}
-                    onPress={() => {
-                      setOpen(false);
-                      onChange(item.id, item);
-                    }}
-                    style={({ pressed }) => [
-                      pickerStyles.optionRow,
-                      !isLast && {
-                        borderBottomWidth: chromeMetrics.hairlineWidth,
-                        borderBottomColor: colors.borderHairline,
-                      },
-                      {
-                        backgroundColor: isSelected
-                          ? colors.selectionBg
-                          : pressed
-                            ? colors.bgHover
-                            : 'transparent',
-                      },
-                    ]}
-                  >
-                    <View
-                      style={[
-                        pickerStyles.swatch,
-                        { backgroundColor: safeSwatchColor(item.color) },
-                      ]}
-                    />
-                    <View style={pickerStyles.optionCopy}>
-                      <Text
-                        numberOfLines={1}
-                        style={[
-                          isSelected ? typography.bodySemibold : typography.body,
-                          { color: isSelected ? colors.accentText : colors.textPrimary },
-                        ]}
-                      >
-                        {item.name}
-                      </Text>
-                      {item.sync_connection_id ? (
-                        <Text style={[typography.micro, { color: colors.textMuted }]}>
-                          Synced calendar
-                        </Text>
-                      ) : null}
-                    </View>
-                    {isSelected ? (
-                      <Check size={16} color={colors.accentText} strokeWidth={2.2} />
-                    ) : null}
-                  </Pressable>
-                );
-              }}
-            />
-          </View>
-        </View>
-      </Modal>
-    </View>
-  );
-}
-
 export interface CalendarQuickCreateExtras {
   readonly recurrence?: RecurrenceRule;
   readonly conferenceUrl?: string;
   readonly availability?: 'busy' | 'free';
   readonly attendees?: readonly string[];
-  readonly reminders?: readonly { readonly minutes: string; readonly position?: number }[];
+  readonly reminders?: readonly AlarmDraft[];
   readonly description?: string;
   readonly unlinkEmail?: boolean;
 }
@@ -333,6 +125,10 @@ export interface CalendarQuickCreateSheetProps {
   readonly initialLocation?: string;
   /** Optional pre-filled URL from Email calendar suggestion (#1126). */
   readonly initialUrl?: string;
+  /** Optional pre-filled plain-text notes/description (e.g. from Mail or Contacts). */
+  readonly initialDescription?: string;
+  /** Optional pre-filled guest emails (e.g. from Contacts or Mail). */
+  readonly initialAttendees?: readonly string[];
   /** Optional private Outpost-only Linked Email seeded from Mail "Add to calendar" (#1126). */
   readonly initialLinkedEmail?: CalendarLinkedEmailSeed | null;
   /** Optional default calendar ID (`calendar_default_id`). */
@@ -384,6 +180,8 @@ function buildInitialQuickDraft(options: {
   readonly initialEndTime?: string;
   readonly initialLocation?: string;
   readonly initialUrl?: string;
+  readonly initialDescription?: string;
+  readonly initialAttendees?: readonly string[];
   readonly initialLinkedEmail?: CalendarLinkedEmailSeed | null;
   readonly defaultCalendarId?: string | null;
   readonly calendars: readonly CalendarResource[];
@@ -420,6 +218,10 @@ function buildInitialQuickDraft(options: {
     timezone: options.timezone,
     ...(options.initialLocation ? { location: options.initialLocation } : {}),
     ...(options.initialUrl ? { url: options.initialUrl } : {}),
+    ...(options.initialDescription ? { description: options.initialDescription } : {}),
+    ...(options.initialAttendees && options.initialAttendees.length > 0
+      ? { attendees: [...options.initialAttendees] }
+      : {}),
     ...(options.initialLinkedEmail ? { linkedEmail: options.initialLinkedEmail } : {}),
   };
 }
@@ -438,6 +240,8 @@ function quickDraftsEqual(
     a.endTime === b.endTime &&
     (a.location ?? '') === (b.location ?? '') &&
     (a.url ?? '') === (b.url ?? '') &&
+    (a.description ?? '') === (b.description ?? '') &&
+    (a.attendees ?? []).join('\n') === (b.attendees ?? []).join('\n') &&
     (a.linkedEmail?.messageId ?? '') === (b.linkedEmail?.messageId ?? '')
   );
 }
@@ -460,6 +264,8 @@ export function CalendarQuickCreateSheet({
   initialEndTime,
   initialLocation,
   initialUrl,
+  initialDescription,
+  initialAttendees,
   initialLinkedEmail,
   defaultCalendarId,
   calendars,
@@ -514,6 +320,8 @@ export function CalendarQuickCreateSheet({
       initialEndTime,
       initialLocation,
       initialUrl,
+      initialDescription,
+      initialAttendees,
       initialLinkedEmail,
       defaultCalendarId,
       calendars,
@@ -529,7 +337,7 @@ export function CalendarQuickCreateSheet({
   );
   const [openKey, setOpenKey] = useState('');
   const nextOpenKey = visible
-    ? `${initialSummary ?? ''}:${initialAllDay ? '1' : '0'}:${initialDate ?? ''}:${initialEndDate ?? ''}:${initialStartTime ?? ''}:${initialEndTime ?? ''}:${initialLinkedEmail?.messageId ?? ''}:${defaultCalendarId ?? ''}`
+    ? `${initialSummary ?? ''}:${initialAllDay ? '1' : '0'}:${initialDate ?? ''}:${initialEndDate ?? ''}:${initialStartTime ?? ''}:${initialEndTime ?? ''}:${initialDescription ?? ''}:${(initialAttendees ?? []).join(',')}:${initialLinkedEmail?.messageId ?? ''}:${defaultCalendarId ?? ''}`
     : '';
   if (visible && openKey !== nextOpenKey) {
     setOpenKey(nextOpenKey);
@@ -563,7 +371,7 @@ export function CalendarQuickCreateSheet({
   const idempotencyKeyRef = useRef<{ readonly fingerprint: string; readonly key: string } | null>(
     null,
   );
-  const draftFingerprint = `${openKey}|${draft.summary.trim()}|${draft.calendarId}|${draft.allDay}|${draft.startDate}|${draft.startTime}|${draft.endDate}|${draft.endTime}|${draft.timezone}|${draft.location ?? ''}|${draft.url ?? ''}|${draft.linkedEmail?.messageId ?? ''}|${fullExtras?.description ?? ''}|${fullExtras?.conferenceUrl ?? ''}|${fullExtras?.availability ?? ''}|${fullExtras?.recurrence?.frequency ?? ''}|${fullExtras?.reminders?.map((r) => r.minutes).join(',') ?? ''}`;
+  const draftFingerprint = `${openKey}|${draft.summary.trim()}|${draft.calendarId}|${draft.allDay}|${draft.startDate}|${draft.startTime}|${draft.endDate}|${draft.endTime}|${draft.timezone}|${draft.location ?? ''}|${draft.url ?? ''}|${draft.description ?? ''}|${(draft.attendees ?? []).join(',')}|${draft.linkedEmail?.messageId ?? ''}|${fullExtras?.description ?? ''}|${fullExtras?.conferenceUrl ?? ''}|${fullExtras?.availability ?? ''}|${fullExtras?.recurrence?.frequency ?? ''}|${fullExtras?.reminders?.map((r) => `${r.value}:${r.unit}`).join(',') ?? ''}`;
 
   const writableCalendars = useMemo(() => filterWritableCalendars(calendars), [calendars]);
   const effectiveCalendarId = useMemo(() => {
@@ -604,11 +412,18 @@ export function CalendarQuickCreateSheet({
 
   const handleSave = useCallback(async () => {
     if (busy) return;
-    // If Full Editor extras require guest confirmation or offline recurrence validation,
+    const effectiveAttendees =
+      fullExtras?.attendees !== undefined ? fullExtras.attendees : (draft.attendees ?? []);
+    const effectiveDescription =
+      fullExtras?.description !== undefined ? fullExtras.description : (draft.description ?? '');
+    // If Full Editor extras require guest confirmation, reminder validation, or offline recurrence validation,
     // expand back to Full Editor so the user completes Save with full context.
     if (
-      (fullExtras?.attendees && fullExtras.attendees.length > 0) ||
-      (isOffline && fullExtras?.recurrence && fullExtras.recurrence.frequency !== 'none')
+      effectiveAttendees.length > 0 ||
+      (isOffline && fullExtras?.recurrence && fullExtras.recurrence.frequency !== 'none') ||
+      (fullExtras?.reminders &&
+        fullExtras.reminders.length > 0 &&
+        validateAlarmDrafts(fullExtras.reminders) !== null)
     ) {
       setErrorMessage(null);
       onMoreOptions({
@@ -649,18 +464,7 @@ export function CalendarQuickCreateSheet({
       end = endWall.length === 16 ? `${endWall}:00` : endWall;
     }
 
-    const extraAlarmOffsets = (fullExtras?.reminders ?? []).flatMap((r) => {
-      const n = Number(r.minutes.trim());
-      if (!Number.isFinite(n) || n < 0 || Math.floor(n) !== n) {
-        return [];
-      }
-      return [
-        {
-          minutes_before: n,
-          ...(typeof r.position === 'number' ? { position: r.position } : {}),
-        },
-      ];
-    });
+    const extraAlarmOffsets = serializeAlarmDrafts(fullExtras?.reminders ?? []);
     const extraRecurrence =
       fullExtras?.recurrence && fullExtras.recurrence.frequency !== 'none'
         ? serializeRecurrenceRuleToApi(fullExtras.recurrence)
@@ -702,7 +506,7 @@ export function CalendarQuickCreateSheet({
               ? { conference_url: fullExtras.conferenceUrl.trim() }
               : {}),
             ...(draft.url?.trim() ? { url: draft.url.trim() } : {}),
-            ...(fullExtras?.description ? { description: fullExtras.description } : {}),
+            ...(effectiveDescription ? { description: effectiveDescription } : {}),
             ...(createLinkedEmailId ? { linked_email_id: createLinkedEmailId } : {}),
             ...(fullExtras?.availability ? { availability: fullExtras.availability } : {}),
             ...(extraAlarmOffsets.length > 0 ? { alarm_offsets: extraAlarmOffsets } : {}),
@@ -734,7 +538,7 @@ export function CalendarQuickCreateSheet({
             ? { conference_url: fullExtras.conferenceUrl.trim() }
             : {}),
           ...(draft.url?.trim() ? { url: draft.url.trim() } : {}),
-          ...(fullExtras?.description ? { description: fullExtras.description } : {}),
+          ...(effectiveDescription ? { description: effectiveDescription } : {}),
           ...(createLinkedEmailId ? { linked_email_id: createLinkedEmailId } : {}),
           ...(fullExtras?.availability ? { availability: fullExtras.availability } : {}),
           ...(extraAlarmOffsets.length > 0 ? { alarm_offsets: extraAlarmOffsets } : {}),
@@ -791,10 +595,14 @@ export function CalendarQuickCreateSheet({
 
   const confirmDiscard = () => confirmDiscardChanges();
 
+  const effectiveQuickAttendees =
+    fullExtras?.attendees !== undefined ? fullExtras.attendees : (draft.attendees ?? []);
+
   const innerContent = (
     <QuickCreateSheetContent
       draft={draft}
       effectiveCalendarId={effectiveCalendarId}
+      effectiveAttendees={effectiveQuickAttendees}
       calendars={calendars}
       dateTimePrefs={dateTimePrefs}
       metrics={metrics}
@@ -838,6 +646,7 @@ export function CalendarQuickCreateSheet({
 interface QuickCreateSheetContentProps {
   readonly draft: CalendarEventEditorDraft;
   readonly effectiveCalendarId: string;
+  readonly effectiveAttendees: readonly string[];
   readonly calendars: readonly CalendarResource[];
   readonly dateTimePrefs: Partial<CalendarDateTimePreferences>;
   readonly metrics: SurfaceMetrics;
@@ -858,6 +667,7 @@ interface QuickCreateSheetContentProps {
 function QuickCreateSheetContent({
   draft,
   effectiveCalendarId,
+  effectiveAttendees,
   calendars,
   dateTimePrefs,
   metrics,
@@ -964,7 +774,9 @@ function QuickCreateSheetContent({
             ]}
           >
             <Text style={[typography.bodyMedium, { color: colors.textPrimary }]}>
-              {formatWallDate(draft.startDate, dateTimePrefs, 'medium') || draft.startDate}
+              {draft.allDay && draft.endDate && draft.endDate !== draft.startDate
+                ? `${formatWallDate(draft.startDate, dateTimePrefs, 'medium') || draft.startDate} – ${formatWallDate(draft.endDate, dateTimePrefs, 'medium') || draft.endDate}`
+                : formatWallDate(draft.startDate, dateTimePrefs, 'medium') || draft.startDate}
             </Text>
           </Pressable>
         </View>
@@ -1034,12 +846,41 @@ function QuickCreateSheetContent({
           </View>
         ) : null}
 
-        <AllWritableCalendarPicker
+        <WritableCalendarPicker
           testID="calendar-quick-create-calendar"
+          scope="all"
+          autoSelectDefault={false}
           value={effectiveCalendarId}
           calendars={calendars}
           onChange={(calId) => updateDraft((prev) => ({ ...prev, calendarId: calId }))}
         />
+
+        {effectiveAttendees.length > 0 ? (
+          <View
+            testID="calendar-quick-attendees"
+            style={[
+              styles.linkedEmailRow,
+              {
+                backgroundColor: colors.bgSubtle,
+                borderColor: colors.borderHairline,
+                borderRadius: radii.sm,
+              },
+            ]}
+          >
+            <Users size={14} color={colors.textSecondary} strokeWidth={1.9} />
+            <View style={styles.linkedEmailTextCol}>
+              <Text style={[typography.micro, { color: colors.textMuted }]}>
+                {effectiveAttendees.length === 1 ? 'Guest' : `${effectiveAttendees.length} guests`}
+              </Text>
+              <Text
+                numberOfLines={1}
+                style={[typography.caption, { color: colors.textPrimary }]}
+              >
+                {effectiveAttendees.join(', ')}
+              </Text>
+            </View>
+          </View>
+        ) : null}
 
         {draft.location?.trim() ? (
           <View
@@ -1235,69 +1076,6 @@ function QuickCreateSheetContent({
     </View>
   );
 }
-
-const pickerStyles = StyleSheet.create({
-  container: {
-    gap: 6,
-  },
-  trigger: {
-    minHeight: designChromeMetrics.touchTargetMin,
-    paddingHorizontal: 12,
-    borderWidth: 1,
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: 10,
-  },
-  triggerLeft: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 10,
-    flex: 1,
-    minWidth: 0,
-  },
-  swatch: {
-    width: 12,
-    height: 12,
-    borderRadius: 6,
-    flexShrink: 0,
-  },
-  backdrop: {
-    flex: 1,
-    justifyContent: 'center',
-    paddingHorizontal: 20,
-  },
-  sheet: {
-    borderWidth: 1,
-    maxHeight: '70%',
-    overflow: 'hidden',
-  },
-  sheetHeader: {
-    minHeight: 48,
-    paddingHorizontal: 16,
-    borderBottomWidth: StyleSheet.hairlineWidth,
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-  },
-  closeBtn: {
-    minWidth: designChromeMetrics.touchTargetMin,
-    minHeight: designChromeMetrics.touchTargetMin,
-    alignItems: 'flex-end',
-    justifyContent: 'center',
-  },
-  optionRow: {
-    minHeight: designChromeMetrics.touchTargetMin,
-    paddingHorizontal: 16,
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 12,
-  },
-  optionCopy: {
-    flex: 1,
-    minWidth: 0,
-  },
-});
 
 const styles = StyleSheet.create({
   contentRoot: {
