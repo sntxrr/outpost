@@ -24,6 +24,7 @@ import (
 	"github.com/tumbleweedlabs/outpost/internal/config"
 	"github.com/tumbleweedlabs/outpost/internal/id"
 	"github.com/tumbleweedlabs/outpost/internal/jobs"
+	"github.com/tumbleweedlabs/outpost/internal/pushrelay/wire"
 )
 
 func TestValidateEndpointAllowlist(t *testing.T) {
@@ -207,7 +208,7 @@ func TestEncryptPayloadRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	plaintext := []byte(`{"type":"mail","id":"` + id.MustNew(id.PrefixMessage) + `"}`)
+	plaintext := []byte(`{"type":"mail","reference":"` + wire.MustNewReference() + `","collapse_id":"` + wire.MustNewCollapseID() + `"}`)
 	ciphertext, err := EncryptPayload(uaPriv.PublicKey(), authSecret, plaintext)
 	if err != nil {
 		t.Fatalf("EncryptPayload: %v", err)
@@ -281,30 +282,65 @@ func decryptRFC8291ForTest(uaPriv *ecdh.PrivateKey, authSecret, body []byte) ([]
 func TestPayloadValidation(t *testing.T) {
 	t.Parallel()
 
+	ref := wire.MustNewReference()
+	cid := wire.MustNewCollapseID()
 	msgID := id.MustNew(id.PrefixMessage)
+	mfuID := id.MustNew(id.PrefixMailFollowUp)
 	evtID := id.MustNew(id.PrefixEvent)
 	tskID := id.MustNew(id.PrefixTask)
 
-	if err := (Payload{Type: EventTypeMail, ID: msgID}).Validate(); err != nil {
-		t.Fatalf("valid mail payload failed: %v", err)
-	}
-	if err := (Payload{Type: EventTypeCalendarReminder, ID: evtID, Occurrence: "20270310T100000Z"}).Validate(); err != nil {
-		t.Fatalf("valid calendar payload failed: %v", err)
-	}
-	if err := (Payload{Type: EventTypeTaskReminder, ID: tskID}).Validate(); err != nil {
-		t.Fatalf("valid task payload failed: %v", err)
+	for _, eventType := range []string{
+		EventTypeMail,
+		EventTypeMailFollowUp,
+		EventTypeCalendarReminder,
+		EventTypeTaskReminder,
+	} {
+		if err := (Payload{Type: eventType, Reference: ref, CollapseID: cid}).Validate(); err != nil {
+			t.Fatalf("valid %s payload failed: %v", eventType, err)
+		}
 	}
 	for _, bad := range []Payload{
-		{Type: EventTypeMail, ID: evtID},
-		{Type: EventTypeMail, ID: msgID, Occurrence: "x"},
-		{Type: EventTypeCalendarReminder, ID: msgID},
-		{Type: EventTypeTaskReminder, ID: evtID},
-		{Type: EventTypeTaskReminder, ID: tskID, Occurrence: "x"},
-		{Type: "other", ID: msgID},
-		{Type: EventTypeMail, ID: "not-a-valid-id"},
+		{Type: EventTypeMail, Reference: msgID, CollapseID: cid},
+		{Type: EventTypeMailFollowUp, Reference: mfuID, CollapseID: cid},
+		{Type: EventTypeCalendarReminder, Reference: evtID, CollapseID: cid},
+		{Type: EventTypeTaskReminder, Reference: tskID, CollapseID: cid},
+		{Type: EventTypeMail, Reference: "", CollapseID: cid},
+		{Type: EventTypeMail, Reference: "prf_short", CollapseID: cid},
+		{Type: EventTypeMail, Reference: ref, CollapseID: ""},
+		{Type: EventTypeMail, Reference: ref, CollapseID: "op_short"},
+		{Type: EventTypeMail, Reference: ref, CollapseID: "outpost-mail-" + msgID},
+		{Type: "other", Reference: ref, CollapseID: cid},
 	} {
 		if err := bad.Validate(); !errors.Is(err, ErrInvalidPayload) {
 			t.Errorf("Payload(%+v).Validate() = %v, want ErrInvalidPayload", bad, err)
+		}
+	}
+
+	// Internal target validation covers all four event types cleanly.
+	if err := (NotificationTarget{EventType: EventTypeMail, ResourceID: msgID}).Validate(); err != nil {
+		t.Fatalf("valid mail target failed: %v", err)
+	}
+	if err := (NotificationTarget{EventType: EventTypeMailFollowUp, ResourceID: mfuID}).Validate(); err != nil {
+		t.Fatalf("valid mail_followup target failed: %v", err)
+	}
+	if err := (NotificationTarget{EventType: EventTypeCalendarReminder, ResourceID: evtID, Occurrence: "20270310T100000Z"}).Validate(); err != nil {
+		t.Fatalf("valid calendar target failed: %v", err)
+	}
+	if err := (NotificationTarget{EventType: EventTypeTaskReminder, ResourceID: tskID}).Validate(); err != nil {
+		t.Fatalf("valid task target failed: %v", err)
+	}
+	for _, bad := range []NotificationTarget{
+		{EventType: EventTypeMail, ResourceID: evtID},
+		{EventType: EventTypeMail, ResourceID: msgID, Occurrence: "x"},
+		{EventType: EventTypeMailFollowUp, ResourceID: mfuID, Occurrence: "x"},
+		{EventType: EventTypeCalendarReminder, ResourceID: msgID},
+		{EventType: EventTypeTaskReminder, ResourceID: evtID},
+		{EventType: EventTypeTaskReminder, ResourceID: tskID, Occurrence: "x"},
+		{EventType: "other", ResourceID: msgID},
+		{EventType: EventTypeMail, ResourceID: "not-a-valid-id"},
+	} {
+		if err := bad.Validate(); !errors.Is(err, ErrInvalidPayload) {
+			t.Errorf("NotificationTarget(%+v).Validate() = %v, want ErrInvalidPayload", bad, err)
 		}
 	}
 }
@@ -357,10 +393,10 @@ func TestNotifyMailFollowUpValidationAndGuards(t *testing.T) {
 	t.Parallel()
 
 	mfuID := id.MustNew(id.PrefixMailFollowUp)
-	if err := (Payload{Type: EventTypeMailFollowUp, ID: mfuID}).Validate(); err != nil {
-		t.Fatalf("valid mail_followup payload rejected: %v", err)
+	if err := (NotificationTarget{EventType: EventTypeMailFollowUp, ResourceID: mfuID}).Validate(); err != nil {
+		t.Fatalf("valid mail_followup target rejected: %v", err)
 	}
-	if err := (Payload{Type: EventTypeMailFollowUp, ID: mfuID, Occurrence: "2026-12-20"}).Validate(); !errors.Is(err, ErrInvalidPayload) {
+	if err := (NotificationTarget{EventType: EventTypeMailFollowUp, ResourceID: mfuID, Occurrence: "2026-12-20"}).Validate(); !errors.Is(err, ErrInvalidPayload) {
 		t.Fatalf("mail_followup with occurrence err = %v, want ErrInvalidPayload", err)
 	}
 

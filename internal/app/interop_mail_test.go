@@ -1336,7 +1336,7 @@ func TestInteropMailNewMailPushDovecot(t *testing.T) {
 		t.Fatalf("Dovecot IMAP webpush.deliver jobs = %d, want 1", imapPushJobs)
 	}
 	payload := decodeMailPushPayload(t, alicePriv, aliceAuth, reqs[0], "Alerts", "Dovecot live push")
-	resp, body := doJSONReq(t, f.ti, http.MethodGet, pushNotificationsPath+"/"+payload.ID+"?type=mail", nil, f.aliceCookie, nil)
+	resp, body := doJSONReq(t, f.ti, http.MethodGet, pushNotificationsPath+"/"+payload.Reference+"?type=mail", nil, f.aliceCookie, nil)
 	assertAccountStatus(t, resp, body, http.StatusOK, "")
 	detail := decodeIsolation[httpapi.PushNotificationDetail](t, body)
 	if detail.Type != webpush.EventTypeMail || detail.Title != "Alerts" || detail.Body != "Dovecot live push" || !strings.HasPrefix(detail.URL, "/mail?message=") {
@@ -1399,7 +1399,7 @@ func TestInteropMailNewMailPushPOP3(t *testing.T) {
 		t.Fatalf("Dovecot POP3 webpush.deliver jobs = %d, want 1", pop3PushJobs)
 	}
 	payload := decodeMailPushPayload(t, alicePriv, aliceAuth, reqs[0], "Ada", "Dovecot POP3 arrival")
-	resp, body := doJSONReq(t, f.ti, http.MethodGet, pushNotificationsPath+"/"+payload.ID+"?type=mail", nil, f.aliceCookie, nil)
+	resp, body := doJSONReq(t, f.ti, http.MethodGet, pushNotificationsPath+"/"+payload.Reference+"?type=mail", nil, f.aliceCookie, nil)
 	assertAccountStatus(t, resp, body, http.StatusOK, "")
 	detail := decodeIsolation[httpapi.PushNotificationDetail](t, body)
 	if detail.Type != webpush.EventTypeMail || detail.Title != "Ada" || detail.Body != "Dovecot POP3 arrival" || !strings.HasPrefix(detail.URL, "/mail?message=") {
@@ -1635,7 +1635,7 @@ func TestInteropMailRulesAutoExecAndPushSuppressionDovecot(t *testing.T) {
 	pushedSubjects := make([]string, 0, len(reqs))
 	for _, req := range reqs {
 		p := decodeMailPushPayload(t, alicePriv, aliceAuth, req, "Automated Dovecot alert")
-		resp, raw := doJSONReq(t, f.ti, http.MethodGet, pushNotificationsPath+"/"+p.ID+"?type=mail", nil, f.aliceCookie, nil)
+		resp, raw := doJSONReq(t, f.ti, http.MethodGet, pushNotificationsPath+"/"+p.Reference+"?type=mail", nil, f.aliceCookie, nil)
 		assertAccountStatus(t, resp, raw, http.StatusOK, "")
 		detail := decodeIsolation[httpapi.PushNotificationDetail](t, raw)
 		pushedSubjects = append(pushedSubjects, detail.Body)

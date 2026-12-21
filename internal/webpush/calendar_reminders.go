@@ -45,9 +45,9 @@ type reminderPushKey struct {
 }
 
 type pendingCalendarReminder struct {
-	key     reminderPushKey
-	payload Payload
-	subIDs  map[string]struct{}
+	key    reminderPushKey
+	target NotificationTarget
+	subIDs map[string]struct{}
 }
 
 type timezoneSubGroup struct {
@@ -185,12 +185,12 @@ func (s *Service) pollWorkspaceCalendarReminders(ctx context.Context, workspaceI
 				if _, alreadySent := sent[key]; alreadySent {
 					continue
 				}
-				payload := Payload{
-					Type:       EventTypeCalendarReminder,
-					ID:         item.EventID,
+				target := NotificationTarget{
+					EventType:  EventTypeCalendarReminder,
+					ResourceID: item.EventID,
 					Occurrence: item.RecurrenceID,
 				}
-				if err := payload.Validate(); err != nil {
+				if err := target.Validate(); err != nil {
 					continue
 				}
 				// Only consider subscriptions in this group that existed when the
@@ -208,9 +208,9 @@ func (s *Service) pollWorkspaceCalendarReminders(ctx context.Context, workspaceI
 				entry, ok := byKey[key]
 				if !ok {
 					entry = &pendingCalendarReminder{
-						key:     key,
-						payload: payload,
-						subIDs:  make(map[string]struct{}, len(groupEligible)),
+						key:    key,
+						target: target,
+						subIDs: make(map[string]struct{}, len(groupEligible)),
 					}
 					byKey[key] = entry
 				}
@@ -274,10 +274,15 @@ func (s *Service) pollWorkspaceCalendarReminders(ctx context.Context, workspaceI
 				continue
 			}
 			sent[item.key] = struct{}{}
+			ref, err := AllocateNotificationRefTx(ctx, q, now, workspaceID, eligible[0].UserID, item.target)
+			if err != nil {
+				return fmt.Errorf("allocate calendar reminder push ref: %w", err)
+			}
+			payload := ref.Payload()
 			for _, sub := range eligible {
 				raw, err := json.Marshal(deliverJobPayload{
 					SubscriptionID: sub.ID,
-					Payload:        item.payload,
+					Payload:        payload,
 				})
 				if err != nil {
 					return fmt.Errorf("marshal deliver job payload: %w", err)

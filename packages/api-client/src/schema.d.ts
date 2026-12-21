@@ -5293,6 +5293,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/push/notifications/status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Check resolution status for push notification references
+         * @description Evaluates 1 to 200 random push notification references (prf_...) for the authenticated Workspace, returning resolved: true for resolved, dismissed, deleted, unknown, pruned, or cross-Workspace references without leaking cross-Workspace existence, plus the current badge count for the Workspace's badge_mode and timezone.
+         */
+        post: operations["checkPushNotificationStatus"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/push/notifications/{id}": {
         parameters: {
             query?: never;
@@ -5302,7 +5322,7 @@ export interface paths {
         };
         /**
          * Fetch notification details for a zero-content push
-         * @description Called by the service worker with the browser's signed-in session after receiving a zero-content push ping. Returns sender/subject, event title, or task title for the authenticated Workspace, or 404 for unknown or cross-Workspace IDs.
+         * @description Called by the service worker or mobile notification extension with the caller's sign-in after receiving a zero-content push ping. Accepts random prf_... references (and legacy msg_/mfu_/evt_/tsk_ IDs during the 6-month sunset window) scoped strictly to the authenticated Workspace, returning 404 for unknown or cross-Workspace identifiers.
          */
         get: operations["getPushNotificationDetail"];
         put?: never;
@@ -7536,6 +7556,10 @@ export interface components {
             revoke_mcp_connections?: boolean;
             /** @description When true, revokes all other active web sessions for this User. */
             revoke_other_sessions?: boolean;
+        };
+        CheckPushNotificationStatusInputBody: {
+            /** @description 1 to 200 random push notification references (prf_...) to evaluate. */
+            references: string[] | null;
         };
         ColumnResource: {
             /** Format: date-time */
@@ -12466,15 +12490,26 @@ export interface components {
         };
         PushNotificationDetail: {
             body: string;
+            /** @description Random per-active-item collapse identifier (op_...) when resolved via push_notification_refs. */
+            collapse_id?: string;
             /** @description Specific notification event type when type uses a broader backwards-compatible category (for example, mail_followup). */
             event_type?: string;
             id: string;
+            /** @description Recurrence identifier for recurring Calendar reminders. */
+            occurrence?: string;
+            /** @description Random per-notification push reference (prf_...) when resolved via push_notification_refs. */
+            reference?: string;
             /** @description True when the underlying mail, follow-up reminder, event reminder, or task reminder has already been read, moved out of Inbox, completed, cancelled, rescheduled, archived, or cleared. */
             resolved?: boolean;
             /** @description Stable notification tag for deduplication. */
             tag: string;
             /** @description Conversation/message ID, follow-up thread/message ID, event ID, or task ID opened on click. */
             target_id: string;
+            /**
+             * @description Normalized resource kind of target_id for client link routing.
+             * @enum {string}
+             */
+            target_kind?: "mail_message" | "mail_thread" | "mail_followup" | "calendar_event" | "task";
             title: string;
             /** @enum {string} */
             type: "mail" | "calendar_reminder" | "task_reminder";
@@ -12482,6 +12517,21 @@ export interface components {
             url: string;
             /** @description Authenticated User identifier owning this notification. */
             user_id?: string;
+        };
+        PushNotificationStatus: {
+            /** @description True when the underlying item is resolved, dismissed, deleted, pruned, or unknown to the caller's Workspace. */
+            resolved: boolean;
+        };
+        PushNotificationStatusResponse: {
+            /**
+             * Format: int64
+             * @description Current OS app icon badge count computed per Workspace badge_mode and timezone (unread Inbox mail + open due/overdue Tasks when badge_mode is count; 0 when dot or off).
+             */
+            badge?: number;
+            /** @description Resolution status keyed by each requested reference. */
+            statuses: {
+                [key: string]: components["schemas"]["PushNotificationStatus"];
+            };
         };
         ReauthorizeSyncConnectionRequest: {
             password: string;
@@ -47441,17 +47491,60 @@ export interface operations {
             };
         };
     };
+    checkPushNotificationStatus: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CheckPushNotificationStatusInputBody"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    "Cache-Control"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PushNotificationStatusResponse"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     getPushNotificationDetail: {
         parameters: {
             query?: {
                 /** @description Optional event type hint from the push payload. */
                 type?: "mail" | "mail_followup" | "calendar_reminder" | "task_reminder";
-                /** @description Optional recurrence identifier for recurring Calendar reminders. */
+                /** @description Optional recurrence identifier for legacy recurring Calendar reminders. */
                 occurrence?: string;
             };
             header?: never;
             path: {
-                /** @description Opaque Outpost resource ID from the push payload (msg_..., mfu_..., evt_..., or tsk_...). */
+                /** @description Random push notification reference (prf_...) from the push payload, or a legacy Outpost resource ID (msg_..., mfu_..., evt_..., or tsk_...) during the 6-month sunset window. */
                 id: string;
             };
             cookie?: never;

@@ -14,6 +14,7 @@ import (
 	"github.com/tumbleweedlabs/outpost/internal/httpapi"
 	"github.com/tumbleweedlabs/outpost/internal/mail"
 	"github.com/tumbleweedlabs/outpost/internal/mail/fakemail"
+	"github.com/tumbleweedlabs/outpost/internal/pushrelay/wire"
 	"github.com/tumbleweedlabs/outpost/internal/testutil"
 	"github.com/tumbleweedlabs/outpost/internal/webpush"
 )
@@ -48,8 +49,13 @@ func decodeMailPushPayload(t *testing.T, priv *ecdh.PrivateKey, auth []byte, req
 	if err := json.Unmarshal(plain, &got); err != nil {
 		t.Fatalf("decode decrypted push payload %q: %v", plain, err)
 	}
-	if got.Type != webpush.EventTypeMail || got.ID == "" {
+	if got.Type != webpush.EventTypeMail ||
+		wire.ValidateReference(got.Reference) != nil ||
+		wire.ValidateCollapseID(got.CollapseID) != nil {
 		t.Fatalf("unexpected mail push payload: %+v", got)
+	}
+	if strings.Contains(string(plain), "msg_") {
+		t.Fatalf("mail push payload leaked legacy message ID: %q", plain)
 	}
 	return got
 }
@@ -178,13 +184,19 @@ func TestWebPushNewMailIMAPHTTP(t *testing.T) {
 	p1 := decodeMailPushPayload(t, alicePriv, aliceAuth, reqs[0], "Ada Lovelace", "Confidential Q4 Numbers", "Private body")
 
 	// Service worker fetches notification details with Alice's session; Bob gets 404.
-	resp, body = doJSONReq(t, f.ti, http.MethodGet, pushNotificationsPath+"/"+p1.ID+"?type=mail", nil, f.aliceCookie, nil)
+	resp, body = doJSONReq(t, f.ti, http.MethodGet, pushNotificationsPath+"/"+p1.Reference+"?type=mail", nil, f.aliceCookie, nil)
 	assertAccountStatus(t, resp, body, http.StatusOK, "")
 	detail1 := decodeIsolation[httpapi.PushNotificationDetail](t, body)
-	if detail1.Type != webpush.EventTypeMail || detail1.Title != "Ada Lovelace" || detail1.Body != "Confidential Q4 Numbers" || !strings.HasPrefix(detail1.URL, "/mail?message=") {
+	if detail1.Type != webpush.EventTypeMail ||
+		detail1.Reference != p1.Reference ||
+		detail1.CollapseID != p1.CollapseID ||
+		detail1.TargetKind != "mail_thread" ||
+		detail1.Title != "Ada Lovelace" ||
+		detail1.Body != "Confidential Q4 Numbers" ||
+		!strings.HasPrefix(detail1.URL, "/mail?message=") {
 		t.Fatalf("unexpected mail push detail: %+v", detail1)
 	}
-	resp, body = doJSONReq(t, f.ti, http.MethodGet, pushNotificationsPath+"/"+p1.ID+"?type=mail", nil, f.bobCookie, nil)
+	resp, body = doJSONReq(t, f.ti, http.MethodGet, pushNotificationsPath+"/"+p1.Reference+"?type=mail", nil, f.bobCookie, nil)
 	assertAccountStatus(t, resp, body, http.StatusNotFound, "not_found")
 
 	// 3. Ordinary count changes and non-qualifying events must NOT send pushes:
@@ -296,7 +308,7 @@ func TestWebPushNewMailIMAPHTTP(t *testing.T) {
 		t.Fatalf("expected exactly 2 pushes (initial live + sentinel), got %d", len(reqs))
 	}
 	p2 := decodeMailPushPayload(t, alicePriv, aliceAuth, reqs[1], "Grace Hopper", "Sentinel arrival")
-	resp, body = doJSONReq(t, f.ti, http.MethodGet, pushNotificationsPath+"/"+p2.ID+"?type=mail", nil, f.aliceCookie, nil)
+	resp, body = doJSONReq(t, f.ti, http.MethodGet, pushNotificationsPath+"/"+p2.Reference+"?type=mail", nil, f.aliceCookie, nil)
 	assertAccountStatus(t, resp, body, http.StatusOK, "")
 	detail2 := decodeIsolation[httpapi.PushNotificationDetail](t, body)
 	if detail2.Title != "Grace Hopper" || detail2.Body != "Sentinel arrival" {
@@ -336,7 +348,7 @@ func TestWebPushNewMailIMAPHTTP(t *testing.T) {
 		t.Fatalf("expected exactly 3 pushes total after restart + 1 new mail, got path=%d total=%d", len(reqs), fakePush.count())
 	}
 	p3 := decodeMailPushPayload(t, alicePriv, aliceAuth, reqs[2], "Linus", "Post-restart arrival")
-	resp, body = doJSONReq(t, restarted, http.MethodGet, pushNotificationsPath+"/"+p3.ID+"?type=mail", nil, f.aliceCookie, nil)
+	resp, body = doJSONReq(t, restarted, http.MethodGet, pushNotificationsPath+"/"+p3.Reference+"?type=mail", nil, f.aliceCookie, nil)
 	assertAccountStatus(t, resp, body, http.StatusOK, "")
 	detail3 := decodeIsolation[httpapi.PushNotificationDetail](t, body)
 	if detail3.Title != "Linus" || detail3.Body != "Post-restart arrival" {
@@ -362,7 +374,7 @@ func TestWebPushNewMailIMAPHTTP(t *testing.T) {
 	burstSubjects := make([]string, 0, webpush.MaxMailPushesPerBatch)
 	for _, r := range reqs[3:] {
 		p := decodeMailPushPayload(t, alicePriv, aliceAuth, r, "Burst message", "Burst Sender")
-		resp, body = doJSONReq(t, restarted, http.MethodGet, pushNotificationsPath+"/"+p.ID+"?type=mail", nil, f.aliceCookie, nil)
+		resp, body = doJSONReq(t, restarted, http.MethodGet, pushNotificationsPath+"/"+p.Reference+"?type=mail", nil, f.aliceCookie, nil)
 		assertAccountStatus(t, resp, body, http.StatusOK, "")
 		burstSubjects = append(burstSubjects, decodeIsolation[httpapi.PushNotificationDetail](t, body).Body)
 	}
@@ -476,7 +488,7 @@ func TestWebPushNewMailPOP3HTTP(t *testing.T) {
 		t.Fatalf("total webpush.deliver jobs = %d, want 1", pushJobCount)
 	}
 	payload := decodeMailPushPayload(t, alicePriv, aliceAuth, reqs[0], "Ada Lovelace", "POP3 fresh arrival")
-	resp, body := doJSONReq(t, f.ti, http.MethodGet, pushNotificationsPath+"/"+payload.ID+"?type=mail", nil, f.aliceCookie, nil)
+	resp, body := doJSONReq(t, f.ti, http.MethodGet, pushNotificationsPath+"/"+payload.Reference+"?type=mail", nil, f.aliceCookie, nil)
 	assertAccountStatus(t, resp, body, http.StatusOK, "")
 	detail := decodeIsolation[httpapi.PushNotificationDetail](t, body)
 	if detail.Type != webpush.EventTypeMail || detail.Title != "Ada Lovelace" || detail.Body != "POP3 fresh arrival" || !strings.HasPrefix(detail.URL, "/mail?message=") {

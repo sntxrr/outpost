@@ -466,7 +466,7 @@ func TestMailRulesAutoExecAndPushSuppressionIMAPHTTP(t *testing.T) {
 	pushedSubjects := make([]string, 0, len(reqs))
 	for _, req := range reqs {
 		p := decodeMailPushPayload(t, alicePriv, aliceAuth, req, "Weekly vendor issue", "Big offer")
-		resp, raw := doJSONReq(t, f.ti, http.MethodGet, pushNotificationsPath+"/"+p.ID+"?type=mail", nil, f.aliceCookie, nil)
+		resp, raw := doJSONReq(t, f.ti, http.MethodGet, pushNotificationsPath+"/"+p.Reference+"?type=mail", nil, f.aliceCookie, nil)
 		assertAccountStatus(t, resp, raw, http.StatusOK, "")
 		detail := decodeIsolation[httpapi.PushNotificationDetail](t, raw)
 		pushedSubjects = append(pushedSubjects, detail.Body)
@@ -679,7 +679,7 @@ func TestMailRulesAutoExecAndPushSuppressionPOP3HTTP(t *testing.T) {
 	pushedSubjects := make([]string, 0, len(reqs))
 	for _, req := range reqs {
 		p := decodeMailPushPayload(t, alicePriv, aliceAuth, req, "POP3 weekly digest", "POP3 deal")
-		resp, raw := doJSONReq(t, f.ti, http.MethodGet, pushNotificationsPath+"/"+p.ID+"?type=mail", nil, f.aliceCookie, nil)
+		resp, raw := doJSONReq(t, f.ti, http.MethodGet, pushNotificationsPath+"/"+p.Reference+"?type=mail", nil, f.aliceCookie, nil)
 		assertAccountStatus(t, resp, raw, http.StatusOK, "")
 		detail := decodeIsolation[httpapi.PushNotificationDetail](t, raw)
 		pushedSubjects = append(pushedSubjects, detail.Body)

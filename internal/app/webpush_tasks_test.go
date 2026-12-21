@@ -14,6 +14,7 @@ import (
 	"github.com/tumbleweedlabs/outpost/internal/adminstream"
 	"github.com/tumbleweedlabs/outpost/internal/httpapi"
 	"github.com/tumbleweedlabs/outpost/internal/pagination"
+	"github.com/tumbleweedlabs/outpost/internal/pushrelay/wire"
 	"github.com/tumbleweedlabs/outpost/internal/tasks"
 	"github.com/tumbleweedlabs/outpost/internal/testutil"
 	"github.com/tumbleweedlabs/outpost/internal/webpush"
@@ -65,8 +66,13 @@ func decodeTaskPushPayload(t *testing.T, priv *ecdh.PrivateKey, auth []byte, req
 	if err := json.Unmarshal(plain, &got); err != nil {
 		t.Fatalf("decode decrypted push payload %q: %v", plain, err)
 	}
-	if got.Type != webpush.EventTypeTaskReminder || got.ID == "" || got.Occurrence != "" {
+	if got.Type != webpush.EventTypeTaskReminder ||
+		wire.ValidateReference(got.Reference) != nil ||
+		wire.ValidateCollapseID(got.CollapseID) != nil {
 		t.Fatalf("unexpected task reminder push payload: %+v", got)
+	}
+	if strings.Contains(string(plain), "tsk_") {
+		t.Fatalf("task push payload leaked legacy task ID: %q", plain)
 	}
 	return got
 }
@@ -280,17 +286,17 @@ func TestWebPushTaskRemindersHTTP(t *testing.T) {
 		t.Fatalf("expected exactly 1 push at 12:30:00Z, got path=%d total=%d", len(reqs), fakePush.count())
 	}
 	verifyVAPIDHeaderForTest(t, reqs[0].Authorization, vapidPub, "https://fcm.googleapis.com")
-	p1 := decodeTaskPushPayload(t, alicePriv, aliceAuth, reqs[0], "Confidential Tax Filing")
-	if p1.ID != timedTask.ID {
-		t.Fatalf("first push task ID = %q, want %q", p1.ID, timedTask.ID)
-	}
+	p1 := decodeTaskPushPayload(t, alicePriv, aliceAuth, reqs[0], "Confidential Tax Filing", timedTask.ID)
 
 	// Service worker fetches notification detail with Alice's session; Bob gets 404.
-	resp, body = doJSONReq(t, f.ti, http.MethodGet, pushNotificationsPath+"/"+p1.ID+"?type=task_reminder", nil, f.aliceCookie, nil)
+	resp, body = doJSONReq(t, f.ti, http.MethodGet, pushNotificationsPath+"/"+p1.Reference+"?type=task_reminder", nil, f.aliceCookie, nil)
 	assertAccountStatus(t, resp, body, http.StatusOK, "")
 	detail1 := decodeIsolation[httpapi.PushNotificationDetail](t, body)
 	if detail1.Type != webpush.EventTypeTaskReminder ||
 		detail1.ID != timedTask.ID ||
+		detail1.Reference != p1.Reference ||
+		detail1.CollapseID != p1.CollapseID ||
+		detail1.TargetKind != "task" ||
 		detail1.TargetID != timedTask.ID ||
 		detail1.Title != "Confidential Tax Filing" ||
 		detail1.Body != "Task reminder" ||
@@ -298,7 +304,7 @@ func TestWebPushTaskRemindersHTTP(t *testing.T) {
 		detail1.Tag != "outpost-task-"+timedTask.ID {
 		t.Fatalf("unexpected task notification detail: %+v", detail1)
 	}
-	resp, body = doJSONReq(t, f.ti, http.MethodGet, pushNotificationsPath+"/"+p1.ID+"?type=task_reminder", nil, f.bobCookie, nil)
+	resp, body = doJSONReq(t, f.ti, http.MethodGet, pushNotificationsPath+"/"+p1.Reference+"?type=task_reminder", nil, f.bobCookie, nil)
 	assertAccountStatus(t, resp, body, http.StatusNotFound, "not_found")
 
 	// Second tick at 12:30:30Z (inside 15m lookback): NO duplicate push or job.
@@ -341,9 +347,11 @@ func TestWebPushTaskRemindersHTTP(t *testing.T) {
 	waitTaskReminderPollCycle(t, restartAdminReader)
 	assertTaskPushQueueState(t, restarted, 2, 2)
 	reqs = fakePush.waitForPath(t, "/fcm/send/alice-tasks", 2)
-	p2 := decodeTaskPushPayload(t, alicePriv, aliceAuth, reqs[1], "Passport Renewal Secret")
-	if p2.ID != dateReminderTask.ID {
-		t.Fatalf("second push task ID = %q, want %q", p2.ID, dateReminderTask.ID)
+	p2 := decodeTaskPushPayload(t, alicePriv, aliceAuth, reqs[1], "Passport Renewal Secret", dateReminderTask.ID)
+	resp, body = doJSONReq(t, restarted, http.MethodGet, pushNotificationsPath+"/"+p2.Reference+"?type=task_reminder", nil, f.aliceCookie, nil)
+	assertAccountStatus(t, resp, body, http.StatusOK, "")
+	if gotID := decodeIsolation[httpapi.PushNotificationDetail](t, body).ID; gotID != dateReminderTask.ID {
+		t.Fatalf("second push hydrated task ID = %q, want %q", gotID, dateReminderTask.ID)
 	}
 
 	// Disabling Alice's tasks_desktop_notifications suppresses due pushes.
@@ -399,9 +407,11 @@ func TestWebPushTaskRemindersHTTP(t *testing.T) {
 	waitTaskReminderPollCycle(t, restartAdminReader)
 	assertTaskPushQueueState(t, restarted, 3, 3)
 	reqs = fakePush.waitForPath(t, "/fcm/send/alice-tasks", 3)
-	p3 := decodeTaskPushPayload(t, alicePriv, aliceAuth, reqs[2], "Sentinel After Re-Enable")
-	if p3.ID != sentinel.ID {
-		t.Fatalf("sentinel payload task ID = %q, want %q", p3.ID, sentinel.ID)
+	p3 := decodeTaskPushPayload(t, alicePriv, aliceAuth, reqs[2], "Sentinel After Re-Enable", sentinel.ID)
+	resp, body = doJSONReq(t, restarted, http.MethodGet, pushNotificationsPath+"/"+p3.Reference+"?type=task_reminder", nil, f.aliceCookie, nil)
+	assertAccountStatus(t, resp, body, http.StatusOK, "")
+	if gotID := decodeIsolation[httpapi.PushNotificationDetail](t, body).ID; gotID != sentinel.ID {
+		t.Fatalf("sentinel push hydrated task ID = %q, want %q", gotID, sentinel.ID)
 	}
 
 	// Advance past 24h retention (25h) and verify old task_reminder_pushes rows are pruned.
@@ -524,7 +534,9 @@ func TestWebPushTaskRemindersClearingOnMutationsHTTP(t *testing.T) {
 	gotIDs := map[string]bool{}
 	for _, r := range reqs[5:] {
 		p := decodeTaskPushPayload(t, alicePriv, aliceAuth, r, "Snooze Me", "Edit Me")
-		gotIDs[p.ID] = true
+		resp, body = doJSONReq(t, f.ti, http.MethodGet, pushNotificationsPath+"/"+p.Reference+"?type=task_reminder", nil, f.aliceCookie, nil)
+		assertAccountStatus(t, resp, body, http.StatusOK, "")
+		gotIDs[decodeIsolation[httpapi.PushNotificationDetail](t, body).ID] = true
 	}
 	if !gotIDs[snoozeTask.ID] || !gotIDs[editTask.ID] {
 		t.Fatalf("expected rescheduled snoozeTask and editTask to fire at 10:05:00Z, got %v", gotIDs)
@@ -591,9 +603,11 @@ func TestWebPushTaskRemindersDefaultTimezoneAndPreSignupHTTP(t *testing.T) {
 	waitTaskReminderPollCycle(t, adminReader)
 	assertTaskPushQueueState(t, f.ti, 1, 1)
 	reqs := fakePush.waitForPath(t, "/fcm/send/alice-la-tasks", 1)
-	payload := decodeTaskPushPayload(t, priv, authSecret, reqs[0], "LA Coffee Standup")
-	if payload.ID != floatingTask.ID {
-		t.Fatalf("floating push task ID = %q, want %q", payload.ID, floatingTask.ID)
+	payload := decodeTaskPushPayload(t, priv, authSecret, reqs[0], "LA Coffee Standup", floatingTask.ID)
+	resp, body := doJSONReq(t, f.ti, http.MethodGet, pushNotificationsPath+"/"+payload.Reference+"?type=task_reminder", nil, f.aliceCookie, nil)
+	assertAccountStatus(t, resp, body, http.StatusOK, "")
+	if gotID := decodeIsolation[httpapi.PushNotificationDetail](t, body).ID; gotID != floatingTask.ID {
+		t.Fatalf("floating push hydrated task ID = %q, want %q", gotID, floatingTask.ID)
 	}
 }
 
@@ -748,7 +762,13 @@ func TestWebPushTaskRemindersReturnedRecurringHTTP(t *testing.T) {
 	fired := map[string]bool{}
 	for _, r := range reqs {
 		p := decodeTaskPushPayload(t, alicePriv, aliceAuth, r, "Daily Backup Check", "Verify Offsite Snapshot")
-		fired[p.ID] = true
+		resp, body = doJSONReq(t, f.ti, http.MethodGet, pushNotificationsPath+"/"+p.Reference+"?type=task_reminder", nil, f.aliceCookie, nil)
+		assertAccountStatus(t, resp, body, http.StatusOK, "")
+		detail := decodeIsolation[httpapi.PushNotificationDetail](t, body)
+		if detail.Resolved {
+			t.Fatalf("returned recurring task %s reported resolved=true before write materialization: %+v", detail.ID, detail)
+		}
+		fired[detail.ID] = true
 	}
 	if !fired[parent.ID] || !fired[sub.ID] {
 		t.Fatalf("expected both returned recurring parent and subtask to fire, got %v", fired)

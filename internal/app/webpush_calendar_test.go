@@ -13,6 +13,7 @@ import (
 
 	"github.com/tumbleweedlabs/outpost/internal/adminstream"
 	"github.com/tumbleweedlabs/outpost/internal/httpapi"
+	"github.com/tumbleweedlabs/outpost/internal/pushrelay/wire"
 	"github.com/tumbleweedlabs/outpost/internal/testutil"
 	"github.com/tumbleweedlabs/outpost/internal/webpush"
 )
@@ -54,8 +55,13 @@ func decodeCalendarPushPayload(t *testing.T, priv *ecdh.PrivateKey, auth []byte,
 	if err := json.Unmarshal(plain, &got); err != nil {
 		t.Fatalf("decode decrypted push payload %q: %v", plain, err)
 	}
-	if got.Type != webpush.EventTypeCalendarReminder || got.ID == "" {
+	if got.Type != webpush.EventTypeCalendarReminder ||
+		wire.ValidateReference(got.Reference) != nil ||
+		wire.ValidateCollapseID(got.CollapseID) != nil {
 		t.Fatalf("unexpected calendar reminder push payload: %+v", got)
+	}
+	if strings.Contains(string(plain), "evt_") {
+		t.Fatalf("calendar push payload leaked legacy event ID: %q", plain)
 	}
 	return got
 }
@@ -257,20 +263,22 @@ func TestWebPushCalendarRemindersHTTP(t *testing.T) {
 		t.Fatalf("expected exactly 1 push at 05:00:00Z, got path=%d total=%d", len(reqs), fakePush.count())
 	}
 	verifyVAPIDHeaderForTest(t, reqs[0].Authorization, vapidPub, "https://fcm.googleapis.com")
-	p1 := decodeCalendarPushPayload(t, alicePriv, aliceAuth, reqs[0], "Secret Garden Planning", "All-day secret details")
-	if p1.ID != allDayEvent.ID || p1.Occurrence != "" {
-		t.Fatalf("unexpected first push payload: %+v, want event %s", p1, allDayEvent.ID)
-	}
+	p1 := decodeCalendarPushPayload(t, alicePriv, aliceAuth, reqs[0], "Secret Garden Planning", "All-day secret details", allDayEvent.ID)
 
 	// Service worker fetches notification details with Alice's session; Bob gets 404.
-	resp, body = doJSONReq(t, f.ti, http.MethodGet, pushNotificationsPath+"/"+p1.ID+"?type=calendar_reminder", nil, f.aliceCookie, nil)
+	resp, body = doJSONReq(t, f.ti, http.MethodGet, pushNotificationsPath+"/"+p1.Reference+"?type=calendar_reminder", nil, f.aliceCookie, nil)
 	assertAccountStatus(t, resp, body, http.StatusOK, "")
 	detail1 := decodeIsolation[httpapi.PushNotificationDetail](t, body)
-	if detail1.Title != "Secret Garden Planning" || detail1.Body != "Calendar reminder" ||
+	if detail1.ID != allDayEvent.ID ||
+		detail1.Reference != p1.Reference ||
+		detail1.CollapseID != p1.CollapseID ||
+		detail1.TargetKind != "calendar_event" ||
+		detail1.Occurrence != "" ||
+		detail1.Title != "Secret Garden Planning" || detail1.Body != "Calendar reminder" ||
 		!strings.Contains(detail1.URL, "date=2027-03-15") || !strings.Contains(detail1.URL, "event="+allDayEvent.ID) {
 		t.Fatalf("unexpected all-day notification detail: %+v", detail1)
 	}
-	resp, body = doJSONReq(t, f.ti, http.MethodGet, pushNotificationsPath+"/"+p1.ID+"?type=calendar_reminder", nil, f.bobCookie, nil)
+	resp, body = doJSONReq(t, f.ti, http.MethodGet, pushNotificationsPath+"/"+p1.Reference+"?type=calendar_reminder", nil, f.bobCookie, nil)
 	assertAccountStatus(t, resp, body, http.StatusNotFound, "not_found")
 
 	// Second tick at 05:00:30Z (still inside the 15-minute lookback): NO duplicate push or job.
@@ -317,19 +325,22 @@ func TestWebPushCalendarRemindersHTTP(t *testing.T) {
 	if len(reqs) != 2 || fakePush.count() != 2 {
 		t.Fatalf("expected 2 pushes after moved exception due time, got path=%d total=%d", len(reqs), fakePush.count())
 	}
-	p2 := decodeCalendarPushPayload(t, alicePriv, aliceAuth, reqs[1], "Moved Confidential Standup", "Daily Standup")
-	if p2.ID != seriesEvent.ID || p2.Occurrence != "2027-03-14T06:00:00Z" {
-		t.Fatalf("unexpected recurring exception payload: %+v", p2)
-	}
+	p2 := decodeCalendarPushPayload(t, alicePriv, aliceAuth, reqs[1], "Moved Confidential Standup", "Daily Standup", seriesEvent.ID)
 
-	// Service worker fetches the recurring exception's overridden title & deep link.
-	detailPath := pushNotificationsPath + "/" + p2.ID + "?type=calendar_reminder&occurrence=" + url.QueryEscape(p2.Occurrence)
+	// Service worker fetches the recurring exception's overridden title & deep link purely via prf_ reference.
+	const wantOccurrence = "2027-03-14T06:00:00Z"
+	detailPath := pushNotificationsPath + "/" + p2.Reference + "?type=calendar_reminder"
 	resp, body = doJSONReq(t, restarted, http.MethodGet, detailPath, nil, f.aliceCookie, nil)
 	assertAccountStatus(t, resp, body, http.StatusOK, "")
 	detail2 := decodeIsolation[httpapi.PushNotificationDetail](t, body)
-	if detail2.Title != "Moved Confidential Standup" ||
+	if detail2.ID != seriesEvent.ID ||
+		detail2.Reference != p2.Reference ||
+		detail2.CollapseID != p2.CollapseID ||
+		detail2.TargetKind != "calendar_event" ||
+		detail2.Occurrence != wantOccurrence ||
+		detail2.Title != "Moved Confidential Standup" ||
 		!strings.Contains(detail2.URL, "event="+seriesEvent.ID) ||
-		!strings.Contains(detail2.URL, "occurrence="+url.QueryEscape(p2.Occurrence)) ||
+		!strings.Contains(detail2.URL, "occurrence="+url.QueryEscape(wantOccurrence)) ||
 		!strings.Contains(detail2.URL, "date=2027-03-14") {
 		t.Fatalf("unexpected recurring exception detail: %+v", detail2)
 	}
@@ -394,9 +405,11 @@ func TestWebPushCalendarRemindersHTTP(t *testing.T) {
 	if len(reqs) != 3 || fakePush.count() != 3 {
 		t.Fatalf("expected 3 pushes total (including sentinel), got path=%d total=%d", len(reqs), fakePush.count())
 	}
-	p3 := decodeCalendarPushPayload(t, alicePriv, aliceAuth, reqs[2], "Sentinel after re-enable")
-	if p3.ID != sentinel.ID {
-		t.Fatalf("sentinel payload event ID = %q, want %q", p3.ID, sentinel.ID)
+	p3 := decodeCalendarPushPayload(t, alicePriv, aliceAuth, reqs[2], "Sentinel after re-enable", sentinel.ID)
+	resp, body = doJSONReq(t, restarted, http.MethodGet, pushNotificationsPath+"/"+p3.Reference+"?type=calendar_reminder", nil, f.aliceCookie, nil)
+	assertAccountStatus(t, resp, body, http.StatusOK, "")
+	if gotID := decodeIsolation[httpapi.PushNotificationDetail](t, body).ID; gotID != sentinel.ID {
+		t.Fatalf("sentinel payload hydrated event ID = %q, want %q", gotID, sentinel.ID)
 	}
 
 	// Verify old records in calendar_reminder_pushes are pruned once past retention.
@@ -510,9 +523,11 @@ func TestWebPushCalendarRemindersDefaultTimezoneAndPreSignupHTTP(t *testing.T) {
 	waitCalendarReminderPollCycle(t, adminReader)
 	assertCalendarPushQueueState(t, f.ti, 1, 1)
 	reqs := fakePush.waitForPath(t, "/fcm/send/alice-la-default-tz", 1)
-	payload := decodeCalendarPushPayload(t, priv, authSecret, reqs[0], "Floating LA Coffee")
-	if payload.ID != floatingEvent.ID {
-		t.Fatalf("floating push event ID = %q, want %q", payload.ID, floatingEvent.ID)
+	payload := decodeCalendarPushPayload(t, priv, authSecret, reqs[0], "Floating LA Coffee", floatingEvent.ID)
+	resp, body := doJSONReq(t, f.ti, http.MethodGet, pushNotificationsPath+"/"+payload.Reference+"?type=calendar_reminder", nil, f.aliceCookie, nil)
+	assertAccountStatus(t, resp, body, http.StatusOK, "")
+	if gotID := decodeIsolation[httpapi.PushNotificationDetail](t, body).ID; gotID != floatingEvent.ID {
+		t.Fatalf("floating push hydrated event ID = %q, want %q", gotID, floatingEvent.ID)
 	}
 
 	// Verify /api/v1/push/notifications/{id} uses the browser's stored timezone
@@ -524,7 +539,7 @@ func TestWebPushCalendarRemindersDefaultTimezoneAndPreSignupHTTP(t *testing.T) {
 		"start":       "2027-03-16T02:00:00",
 		"timezone":    "UTC",
 	}, "")
-	resp, body := doJSONReq(t, f.ti, http.MethodGet, pushNotificationsPath+"/"+lateUTCEvent.ID+"?type=calendar_reminder", nil, f.aliceCookie, nil)
+	resp, body = doJSONReq(t, f.ti, http.MethodGet, pushNotificationsPath+"/"+lateUTCEvent.ID+"?type=calendar_reminder", nil, f.aliceCookie, nil)
 	assertAccountStatus(t, resp, body, http.StatusOK, "")
 	detail := decodeIsolation[httpapi.PushNotificationDetail](t, body)
 	if !strings.Contains(detail.URL, "date=2027-03-15") {
@@ -609,11 +624,15 @@ func TestWebPushCalendarRemindersMultiTimezoneDevicesHTTP(t *testing.T) {
 
 	laReqs := fakePush.waitForPath(t, "/fcm/send/alice-multi-tz-la", 1)
 	ldnReqs := fakePush.waitForPath(t, "/fcm/send/alice-multi-tz-london", 1)
-	if got := decodeCalendarPushPayload(t, laPriv, laAuth, laReqs[0], "Cross-Timezone Sync"); got.ID != ev.ID {
-		t.Fatalf("LA device payload ID = %q, want %q", got.ID, ev.ID)
+	laPayload := decodeCalendarPushPayload(t, laPriv, laAuth, laReqs[0], "Cross-Timezone Sync", ev.ID)
+	ldnPayload := decodeCalendarPushPayload(t, ldnPriv, ldnAuth, ldnReqs[0], "Cross-Timezone Sync", ev.ID)
+	if laPayload.Reference != ldnPayload.Reference || laPayload.CollapseID != ldnPayload.CollapseID {
+		t.Fatalf("multi-device payloads diverged: la=%+v ldn=%+v", laPayload, ldnPayload)
 	}
-	if got := decodeCalendarPushPayload(t, ldnPriv, ldnAuth, ldnReqs[0], "Cross-Timezone Sync"); got.ID != ev.ID {
-		t.Fatalf("London device payload ID = %q, want %q", got.ID, ev.ID)
+	resp, body = doJSONReq(t, f.ti, http.MethodGet, pushNotificationsPath+"/"+laPayload.Reference+"?type=calendar_reminder", nil, f.aliceCookie, nil)
+	assertAccountStatus(t, resp, body, http.StatusOK, "")
+	if gotID := decodeIsolation[httpapi.PushNotificationDetail](t, body).ID; gotID != ev.ID {
+		t.Fatalf("multi-tz hydrated event ID = %q, want %q", gotID, ev.ID)
 	}
 
 	// Next poll tick must not enqueue duplicate pushes for either device.
