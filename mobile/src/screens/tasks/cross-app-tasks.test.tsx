@@ -27,6 +27,7 @@ import {
   type DurableWave2StagingStore,
 } from '@/storage';
 import { createNodeSqliteDriver } from '@/storage/node-sqlite-adapter';
+import { ToastHost, resetToastStore } from '@/surfaces';
 import { ThemeProvider, type ResolvedColorMode, type SurfaceStyle } from '@/theme';
 
 import { CalendarEventDetailPane, CalendarScreen } from '@/screens/calendar';
@@ -134,12 +135,16 @@ async function renderWithProviders(
         mutations: { retry: false },
       },
     });
+  resetToastStore();
   const view = await render(
     <SafeAreaProvider initialMetrics={INITIAL_METRICS}>
       <ThemeProvider
         initialMode={options?.colorMode ?? 'light'}
       >
-        <QueryClientProvider client={queryClient}>{ui}</QueryClientProvider>
+        <QueryClientProvider client={queryClient}>
+          {ui}
+          <ToastHost />
+        </QueryClientProvider>
       </ThemeProvider>
     </SafeAreaProvider>,
   );
@@ -1148,13 +1153,10 @@ describe('CalendarEventDetailPane cross-App flows (#1126)', () => {
     });
     await fireEvent.press(screen.getByTestId('add-to-task-option-T-12'));
     await waitFor(() => {
-      expect(screen.getByTestId('add-to-tasks-toast')).toBeTruthy();
-      expect(screen.getByTestId('add-to-tasks-toast-message').props.children).toBe(
-        'Linked to T-12',
-      );
-      expect(screen.getByTestId('add-to-tasks-toast-undo')).toBeTruthy();
+      expect(screen.getByText('Linked to T-12')).toBeTruthy();
+      expect(screen.getByLabelText('Undo')).toBeTruthy();
     });
-    await fireEvent.press(screen.getByTestId('add-to-tasks-toast-undo'));
+    await fireEvent.press(screen.getByLabelText('Undo'));
     await waitFor(() => {
       expect(patchBodies).toHaveLength(2);
       expect(patchBodies[1]).toEqual({ links: [] });
@@ -1197,16 +1199,11 @@ describe('CalendarEventDetailPane cross-App flows (#1126)', () => {
     });
     await fireEvent.press(screen.getByTestId('add-to-task-option-T-12'));
     await waitFor(() => {
-      expect(screen.getByTestId('add-to-tasks-toast-message').props.children).toBe(
-        'Linked to T-12',
-      );
+      expect(screen.getByText('Linked to T-12')).toBeTruthy();
     });
-    await fireEvent.press(screen.getByTestId('add-to-tasks-toast-undo'));
+    await fireEvent.press(screen.getByLabelText('Undo'));
     await waitFor(() => {
-      expect(screen.getByTestId('add-to-tasks-toast')).toBeTruthy();
-      expect(screen.getByTestId('add-to-tasks-toast-message').props.children).toBe(
-        'Server rejected undo',
-      );
+      expect(screen.getByText('Server rejected undo')).toBeTruthy();
     });
     await failToastView.unmount();
 

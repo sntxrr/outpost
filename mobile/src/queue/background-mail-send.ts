@@ -65,6 +65,7 @@ import {
   type BackgroundRefreshStepHandlers,
 } from './background-refresh';
 import { registerCalendarReplayRules } from './calendar-replay-rules';
+import { registerContactsReplayRules } from './contacts-replay-rules';
 import { registerDriveReplayRules } from './drive-replay-rules';
 import { createPendingChangesEngine } from './engine';
 import { registerNoteReplayRules } from './notes-replay-rules';
@@ -1424,6 +1425,7 @@ async function flushSafePendingChangesHeadless(options: {
     registerDriveReplayRules(registry, {
       durableStore: options.durableStore,
     }),
+    registerContactsReplayRules(registry),
   ];
   const engine = createPendingChangesEngine({
     instanceUrl: options.instanceUrl,

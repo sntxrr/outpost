@@ -19,20 +19,23 @@ import {
   ActivityIndicator,
   Image,
   Pressable,
-  ScrollView,
   StyleSheet,
   Text,
   TextInput,
   View,
-  type ViewStyle,
 } from 'react-native';
-import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { useOptionalCoreRuntime } from '@/core';
 import { evictAuthorizedImageCache } from '@/core/AuthorizedImage';
 import { useResponsiveLayout } from '@/layout';
 import type { CacheStore } from '@/storage';
-import { PersonAvatar, shadowTokenToStyle } from '@/surfaces';
+import {
+  PersonAvatar,
+  SwipeDismissSheet,
+  SwipeDismissSheetScrollView,
+  confirmDiscardChanges,
+  useSwipeDismissSheet,
+} from '@/surfaces';
 import { useTheme } from '@/theme';
 
 import {
@@ -211,7 +214,12 @@ function supportsCustomLabel(row: ContactDraftRow): boolean {
   );
 }
 
+const CREATE_EDITOR_DETENTS = [480, 'max'] as const;
+const EDIT_EDITOR_DETENTS = ['max'] as const;
+
 export interface ContactEditorSheetProps {
+  /** Whether the sheet is visible (defaults to `true` for conditionally mounted callers). */
+  readonly visible?: boolean;
   readonly mode: 'create' | 'edit';
   readonly contact?: ContactDetail;
   readonly etag?: string;
@@ -231,16 +239,56 @@ export interface ContactEditorSheetProps {
   readonly onClose: () => void;
 }
 
+function ContactEditorCancelButton({
+  disabled,
+  onFallbackClose,
+}: {
+  readonly disabled: boolean;
+  readonly onFallbackClose: () => void;
+}) {
+  const { theme } = useTheme();
+  const { colors, typography } = theme;
+  const sheet = useSwipeDismissSheet();
+
+  return (
+    <Pressable
+      testID="contact-editor-cancel"
+      disabled={disabled}
+      onPress={() => {
+        if (sheet) {
+          sheet.dismiss();
+        } else {
+          onFallbackClose();
+        }
+      }}
+      accessibilityRole="button"
+      accessibilityLabel="Cancel"
+      accessibilityState={{ disabled }}
+      style={[styles.headerBtn, { opacity: disabled ? 0.45 : 1 }]}
+    >
+      <X size={18} color={colors.textPrimary} strokeWidth={1.9} />
+      <Text style={[typography.body, { color: colors.textPrimary }]}>Cancel</Text>
+    </Pressable>
+  );
+}
+
 /**
- * Online-only lossless surgical vCard Create / Edit modal sheet (#1095):
- * - Create: writable Address Book picker + `POST /api/v1/address-books/{id}/contacts`
- * - Edit: surgical `PATCH /api/v1/contacts/{id}` with required `If-Match` + `428`/`412` recovery
+ * Online-only lossless surgical vCard Create / Edit sheet on `SwipeDismissSheet` (#1095, #1222):
+ * - Create: multi-detent (`[480, 'max']`) Quick Create <-> Full vCard Editor + writable Address Book picker
+ * - Edit: full-height (`['max']`) surgical `PATCH /api/v1/contacts/{id}` with `If-Match` + `428`/`412` recovery
+ * - Keyboard avoidance, `SwipeDismissSheetScrollView` coordination, and `confirmDiscardChanges()` when dirty
  * - Inline square photo cropper (`<=512×512`) disabled with inline note when `photos_writable: false`
  * - Collapsible More name fields & More fields with custom `X-ABLABEL` labels
  * - Offline `"Connect to edit contacts"` guard
- * - Tablet 3-Surface-style parity in Light & Dark modes
  */
-export function ContactEditorSheet({
+export function ContactEditorSheet(props: ContactEditorSheetProps) {
+  if (props.visible === false) {
+    return null;
+  }
+  return <ContactEditorSheetHost {...props} />;
+}
+
+function ContactEditorSheetHost({
   mode,
   contact,
   etag: etagProp,
@@ -258,9 +306,8 @@ export function ContactEditorSheet({
   const coreRuntime = useOptionalCoreRuntime();
   const queryClient = useContext(QueryClientContext);
   const layout = useResponsiveLayout();
-  const insets = useSafeAreaInsets();
   const { theme } = useTheme();
-  const { colors, radii, shadows, spacing, typography } = theme;
+  const { colors, radii, spacing, typography } = theme;
   const instanceUrl =
     coreRuntime?.authSession.state.status === 'signed_in'
       ? coreRuntime.authSession.state.instanceUrl
@@ -302,6 +349,7 @@ export function ContactEditorSheet({
     MORE_NAME_FIELDS.some(([key]) => Boolean(baseline?.[key]?.trim())),
   );
   const [moreFieldsOpen, setMoreFieldsOpen] = useState<boolean>(false);
+  const [createDetentIndex, setCreateDetentIndex] = useState<number>(0);
 
   const [saving, setSaving] = useState(false);
   const [photoBusy, setPhotoBusy] = useState(false);
@@ -618,13 +666,14 @@ export function ContactEditorSheet({
     await executeSave(freshEtag);
   }, [apiClient, baseline, cacheStore, conflictEtag, executeSave, isOffline, saving]);
 
-  const isTabletModal = !layout.isPhone && layout.fullWindowWidth >= 768;
-  const tabletSurfaceStyle: ViewStyle = {
-    backgroundColor: colors.bgCanvas,
-    borderRadius: radii.none,
-    borderWidth: 1,
-    borderColor: colors.borderStrong,
-  };
+  const effectivePhoto = photosWritable
+    ? (pendingCrop ? pendingCrop.dataUri : photo)
+    : undefined;
+  const dirtyPayload = useMemo(
+    () => buildSurgicalContactEdit(baseline, { names, rows, photo: effectivePhoto }),
+    [baseline, effectivePhoto, names, rows],
+  );
+  const isDirty = Object.keys(dirtyPayload).length > 0 || pendingCrop !== null;
 
   const canSave = !isOffline && !saving && (mode === 'edit' || Boolean(selectedBookId));
   const titleText = mode === 'create' ? 'New contact' : 'Edit contact';
@@ -635,81 +684,104 @@ export function ContactEditorSheet({
     organization: names.organization,
   });
 
-  const sheetBody = (
-    <View style={[styles.sheetInner, { backgroundColor: colors.bgCanvas }]}>
-      {/* Sheet header */}
-      <View
-        style={[
-          styles.header,
-          {
-            backgroundColor: colors.bgChrome,
-            borderBottomColor: colors.borderHairline,
-            paddingTop: isTabletModal ? 0 : insets.top,
-            paddingHorizontal: spacing.md,
-          },
-        ]}
-      >
-        <View style={styles.headerRow}>
-          <Pressable
-            testID="contact-editor-cancel"
-            onPress={onClose}
-            accessibilityRole="button"
-            accessibilityLabel="Cancel"
-            style={styles.headerBtn}
-          >
-            <X size={18} color={colors.textPrimary} strokeWidth={1.9} />
-            <Text style={[typography.body, { color: colors.textPrimary }]}>Cancel</Text>
-          </Pressable>
+  const confirmDismiss = saving
+    ? () => false
+    : isDirty
+      ? () => confirmDiscardChanges()
+      : undefined;
 
-          <Text style={[typography.heading, { color: colors.textPrimary }]}>{titleText}</Text>
+  return (
+    <SwipeDismissSheet
+      visible
+      detents={mode === 'create' ? CREATE_EDITOR_DETENTS : EDIT_EDITOR_DETENTS}
+      detentIndex={mode === 'create' ? createDetentIndex : 0}
+      onDetentIndexChange={mode === 'create' ? setCreateDetentIndex : undefined}
+      confirmDismiss={confirmDismiss}
+      swipeEnabled={!saving}
+      dismissOnBackdropPress={!saving}
+      avoidKeyboard
+      maxHeightRatio={0.92}
+      tabletMaxWidth={640}
+      backdropAccessibilityLabel="Close editor"
+      testID="contact-editor-sheet"
+      sheetTestID={
+        !layout.isPhone ? 'contact-editor-tablet-sheet' : 'contact-editor-sheet-surface'
+      }
+      sheetStyle={
+        !layout.isPhone
+          ? {
+              backgroundColor: colors.bgCanvas,
+              borderRadius: radii.none,
+            }
+          : undefined
+      }
+      onDismiss={onClose}
+    >
+      <View style={[styles.sheetInner, { backgroundColor: colors.bgCanvas }]}>
+        {/* Sheet header */}
+        <View
+          style={[
+            styles.header,
+            {
+              backgroundColor: colors.bgChrome,
+              borderBottomColor: colors.borderHairline,
+              paddingHorizontal: spacing.md,
+            },
+          ]}
+        >
+          <View style={styles.headerRow}>
+            <ContactEditorCancelButton disabled={saving} onFallbackClose={onClose} />
 
-          <Pressable
-            testID="contact-editor-save"
-            disabled={!canSave}
-            onPress={() => void executeSave()}
-            accessibilityRole="button"
-            accessibilityLabel="Save contact"
-            accessibilityState={{ disabled: !canSave }}
-            style={({ pressed }) => [
-              styles.saveBtn,
-              {
-                borderRadius: radii.sm,
-                backgroundColor: canSave
-                  ? pressed
-                    ? colors.bgHover
-                    : colors.accent
-                  : colors.bgSubtle,
-                opacity: canSave ? 1 : 0.5,
-              },
-            ]}
-          >
-            {saving ? (
-              <ActivityIndicator size="small" color={colors.accentFg} />
-            ) : (
-              <>
-                <Check
-                  size={15}
-                  color={canSave ? colors.accentFg : colors.textMuted}
-                  strokeWidth={2.2}
-                />
-                <Text
-                  style={[
-                    typography.caption,
-                    { color: canSave ? colors.accentFg : colors.textMuted, fontWeight: '600' },
-                  ]}
-                >
-                  Save
-                </Text>
-              </>
-            )}
-          </Pressable>
+            <Text style={[typography.heading, { color: colors.textPrimary }]}>{titleText}</Text>
+
+            <Pressable
+              testID="contact-editor-save"
+              disabled={!canSave}
+              onPress={() => void executeSave()}
+              accessibilityRole="button"
+              accessibilityLabel="Save contact"
+              accessibilityState={{ disabled: !canSave }}
+              style={({ pressed }) => [
+                styles.saveBtn,
+                {
+                  borderRadius: radii.sm,
+                  backgroundColor: canSave
+                    ? pressed
+                      ? colors.bgHover
+                      : colors.accent
+                    : colors.bgSubtle,
+                  opacity: canSave ? 1 : 0.5,
+                },
+              ]}
+            >
+              {saving ? (
+                <ActivityIndicator size="small" color={colors.accentFg} />
+              ) : (
+                <>
+                  <Check
+                    size={15}
+                    color={canSave ? colors.accentFg : colors.textMuted}
+                    strokeWidth={2.2}
+                  />
+                  <Text
+                    style={[
+                      typography.caption,
+                      { color: canSave ? colors.accentFg : colors.textMuted, fontWeight: '600' },
+                    ]}
+                  >
+                    Save
+                  </Text>
+                </>
+              )}
+            </Pressable>
+          </View>
         </View>
-      </View>
 
-      <ScrollView
-        keyboardShouldPersistTaps="handled"
-        contentContainerStyle={[styles.scrollBody, { padding: spacing.lg, gap: spacing.md }]}
-      >
+        <SwipeDismissSheetScrollView
+          gestureTestID="contact-editor-scroll-native"
+          keyboardShouldPersistTaps="handled"
+          contentContainerStyle={[styles.scrollBody, { padding: spacing.lg, gap: spacing.md }]}
+        >
         {/* Offline guard */}
         {isOffline ? (
           <View
@@ -1044,7 +1116,13 @@ export function ContactEditorSheet({
           {/* Collapsible More name fields */}
           <Pressable
             testID="contact-editor-more-names-toggle"
-            onPress={() => setMoreNamesOpen((prev) => !prev)}
+            onPress={() => {
+              const next = !moreNamesOpen;
+              setMoreNamesOpen(next);
+              if (next && mode === 'create') {
+                setCreateDetentIndex(1);
+              }
+            }}
             accessibilityRole="button"
             accessibilityLabel="More name fields"
             accessibilityState={{ expanded: moreNamesOpen }}
@@ -1283,7 +1361,13 @@ export function ContactEditorSheet({
         {/* Collapsible More fields (Nickname, Job title, Anniversary, Other date, IM, Social) */}
         <Pressable
           testID="contact-editor-more-fields-toggle"
-          onPress={() => setMoreFieldsOpen((prev) => !prev)}
+          onPress={() => {
+            const next = !moreFieldsOpen;
+            setMoreFieldsOpen(next);
+            if (next && mode === 'create') {
+              setCreateDetentIndex(1);
+            }
+          }}
           accessibilityRole="button"
           accessibilityLabel="More fields"
           accessibilityState={{ expanded: moreFieldsOpen }}
@@ -1326,103 +1410,24 @@ export function ContactEditorSheet({
             ))}
           </View>
         ) : null}
-      </ScrollView>
+        </SwipeDismissSheetScrollView>
 
-      <ContactPhotoCropModal
-        visible={cropAsset !== null}
-        asset={cropAsset}
-        manipulator={photoManipulator}
-        onCancel={() => setCropAsset(null)}
-        onConfirm={handleConfirmInteractiveCrop}
-      />
-    </View>
-  );
-
-  if (isTabletModal) {
-    return (
-      <View
-        testID="contact-editor-sheet"
-        accessibilityViewIsModal
-        style={styles.tabletOverlayRoot}
-      >
-        <Pressable
-          testID="contact-editor-backdrop"
-          onPress={onClose}
-          accessibilityRole="button"
-          accessibilityLabel="Close editor"
-          style={[styles.backdrop, { backgroundColor: colors.overlayScrim }]}
+        <ContactPhotoCropModal
+          visible={cropAsset !== null}
+          asset={cropAsset}
+          manipulator={photoManipulator}
+          onCancel={() => setCropAsset(null)}
+          onConfirm={handleConfirmInteractiveCrop}
         />
-        <View
-          testID="contact-editor-tablet-sheet"
-          style={[
-            styles.tabletSheet,
-            tabletSurfaceStyle,
-            shadowTokenToStyle(shadows.shadowOverlay),
-          ]}
-        >
-          <View
-            style={[
-              styles.sheetInner,
-              tabletSurfaceStyle.borderRadius
-                ? { borderRadius: tabletSurfaceStyle.borderRadius, overflow: 'hidden' }
-                : null,
-            ]}
-          >
-            {sheetBody}
-          </View>
-        </View>
       </View>
-    );
-  }
-
-  return (
-    <View
-      testID="contact-editor-sheet"
-      accessibilityViewIsModal
-      style={[styles.phoneOverlayRoot, { paddingBottom: insets.bottom }]}
-    >
-      {sheetBody}
-    </View>
+    </SwipeDismissSheet>
   );
 }
 
 const styles = StyleSheet.create({
-  phoneOverlayRoot: {
-    position: 'absolute',
-    top: 0,
-    right: 0,
-    bottom: 0,
-    left: 0,
-    zIndex: 50,
-  },
-  tabletOverlayRoot: {
-    position: 'absolute',
-    top: 0,
-    right: 0,
-    bottom: 0,
-    left: 0,
-    zIndex: 50,
-    alignItems: 'center',
-    justifyContent: 'center',
-    padding: 24,
-  },
-  backdrop: {
-    position: 'absolute',
-    top: 0,
-    right: 0,
-    bottom: 0,
-    left: 0,
-  },
-  tabletSheet: {
-    width: '86%',
-    maxWidth: 640,
-    height: '86%',
-    maxHeight: 820,
-    minHeight: 420,
-    zIndex: 51,
-  },
   sheetInner: {
-    flex: 1,
+    flexShrink: 1,
+    flexGrow: 1,
     minHeight: 0,
     flexDirection: 'column',
   },

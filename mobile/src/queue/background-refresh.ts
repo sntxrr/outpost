@@ -2,6 +2,7 @@ import { AUTH_LOCK_TIMEOUT_ERROR_CODE, type RefreshSessionOptions } from '../aut
 import type { AppTooOldDetails, TerminalWipeReason } from '../core/contracts';
 import type { PendingChangeRecord } from '../storage';
 import { isPersonalSingleCalendarChange } from './calendar-replay-rules';
+import { CONTACTS_PENDING_ACTIONS } from './contacts-replay-rules';
 import { DRIVE_PENDING_ACTIONS } from './drive-replay-rules';
 import { MAIL_PENDING_ACTIONS } from './mail-replay-rules';
 import { NOTE_PENDING_ACTIONS } from './notes-replay-rules';
@@ -253,6 +254,7 @@ export async function runBackgroundRefresh(
 const SAFE_NOTE_ACTIONS: ReadonlySet<string> = new Set(Object.values(NOTE_PENDING_ACTIONS));
 const SAFE_TASK_ACTIONS: ReadonlySet<string> = new Set(Object.values(TASK_PENDING_ACTIONS));
 const SAFE_DRIVE_ACTIONS: ReadonlySet<string> = new Set(Object.values(DRIVE_PENDING_ACTIONS));
+const SAFE_CONTACTS_ACTIONS: ReadonlySet<string> = new Set(Object.values(CONTACTS_PENDING_ACTIONS));
 const MAIL_TRIAGE_PREFIX = 'mail.triage.';
 const SENDING_MAIL_ACTIONS: ReadonlySet<string> = new Set([
   MAIL_PENDING_ACTIONS.DRAFT_CREATE,
@@ -272,7 +274,8 @@ export function isSafeBackgroundReplay(record: Pick<PendingChangeRecord, 'action
   if (
     SAFE_NOTE_ACTIONS.has(action) ||
     SAFE_TASK_ACTIONS.has(action) ||
-    SAFE_DRIVE_ACTIONS.has(action)
+    SAFE_DRIVE_ACTIONS.has(action) ||
+    SAFE_CONTACTS_ACTIONS.has(action)
   ) {
     return true;
   }

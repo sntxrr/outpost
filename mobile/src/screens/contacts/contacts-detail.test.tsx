@@ -1,8 +1,8 @@
 import { APIError, createOutpostClient } from '@outpost/api-client';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react-native';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react-native';
 import React from 'react';
-import { Dimensions } from 'react-native';
+import { Alert, Dimensions } from 'react-native';
 import * as GestureHandler from 'react-native-gesture-handler';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 
@@ -16,6 +16,7 @@ import {
   resetLinkRouter,
   takePendingComposerRequest,
 } from '@/navigation';
+import { ToastHost, resetToastStore } from '@/surfaces';
 import { ThemeProvider, type ModePreference, type SurfaceStyle } from '@/theme';
 
 import { ContactDetailPane, registerContactsOverlayRenderer } from './ContactDetailPane';
@@ -1933,6 +1934,99 @@ describe('ContactEditorSheet', () => {
       height: 512,
     });
   });
+
+  it('hosts ContactEditorSheet in multi-detent SwipeDismissSheet with scroll coordination and confirmDiscardChanges guard when dirty', async () => {
+    const metrics = mockViewport(390, 844);
+    const books = [makeBook({ id: 'ab_personal', writable: true, photos_writable: true })];
+    const alertSpy = jest.spyOn(Alert, 'alert').mockImplementation(() => {});
+    const onClose = jest.fn();
+
+    const getMockGesture = (id: string) =>
+      (
+        GestureHandler as unknown as {
+          __getMockGestureByTestId: (testId: string) => {
+            handlers: Record<string, (...args: unknown[]) => unknown>;
+          } | undefined;
+        }
+      ).__getMockGestureByTestId(id);
+
+    const view = await render(
+      <SafeAreaProvider initialMetrics={metrics}>
+        <ThemeProvider initialMode="light">
+          <ContactEditorSheet
+            mode="create"
+            books={books}
+            defaultBookId="ab_personal"
+            apiClient={null}
+            onSaved={jest.fn()}
+            onClose={onClose}
+          />
+        </ThemeProvider>
+      </SafeAreaProvider>,
+    );
+
+    try {
+      // Create mode mounts on SwipeDismissSheet with native scroll coordination.
+      expect(screen.getByTestId('contact-editor-sheet-surface')).toBeTruthy();
+      expect(getMockGesture('contact-editor-sheet-pan')).toBeDefined();
+      expect(getMockGesture('contact-editor-scroll-native')).toBeDefined();
+
+      // Clean cancel dismisses immediately without discard prompt.
+      await fireEvent.press(screen.getByTestId('contact-editor-cancel'));
+      expect(alertSpy).not.toHaveBeenCalled();
+      expect(onClose).toHaveBeenCalledTimes(1);
+
+      // Re-open dirty and swipe down -> triggers confirmDiscardChanges().
+      onClose.mockClear();
+      await view.rerender(
+        <SafeAreaProvider initialMetrics={metrics}>
+          <ThemeProvider initialMode="light">
+            <ContactEditorSheet
+              mode="create"
+              books={books}
+              defaultBookId="ab_personal"
+              apiClient={null}
+              onSaved={jest.fn()}
+              onClose={onClose}
+            />
+          </ThemeProvider>
+        </SafeAreaProvider>,
+      );
+
+      await fireEvent.changeText(screen.getByTestId('contact-editor-first_name'), 'Grace');
+
+      // Keep editing keeps the sheet open.
+      alertSpy.mockImplementationOnce((_title, _msg, buttons) => {
+        buttons?.find((b) => b.style === 'cancel')?.onPress?.();
+      });
+      const pan = getMockGesture('contact-editor-sheet-pan');
+      await act(async () => {
+        pan?.handlers.onBegin?.({ translationY: 0, velocityY: 0 });
+        pan?.handlers.onStart?.({ translationY: 0, velocityY: 0 });
+        pan?.handlers.onUpdate?.({ translationY: 220, velocityY: 900 });
+        pan?.handlers.onEnd?.({ translationY: 220, velocityY: 900 }, true);
+        pan?.handlers.onFinalize?.({ translationY: 220, velocityY: 900 }, true);
+      });
+      expect(alertSpy).toHaveBeenCalledWith(
+        'Discard changes?',
+        expect.any(String),
+        expect.any(Array),
+        expect.any(Object),
+      );
+      expect(onClose).not.toHaveBeenCalled();
+
+      // Choosing Discard dismisses and invokes onClose.
+      alertSpy.mockImplementationOnce((_title, _msg, buttons) => {
+        buttons?.find((b) => b.style === 'destructive')?.onPress?.();
+      });
+      await fireEvent.press(screen.getByTestId('contact-editor-cancel'));
+      await waitFor(() => {
+        expect(onClose).toHaveBeenCalledTimes(1);
+      });
+    } finally {
+      await view.unmount();
+    }
+  });
 });
 
 describe('ContactsTrashView', () => {
@@ -1988,16 +2082,16 @@ describe('ContactsTrashView', () => {
       await fireEvent.press(screen.getByTestId('contacts-trash-restore-tr_1'));
       expect(onRestore).toHaveBeenCalledWith('tr_1');
 
-      // Delete permanently item 2 with confirmation.
+      // Delete permanently item 2 with confirmation via shared ConfirmSheet.
       await fireEvent.press(screen.getByTestId('contacts-trash-delete-tr_2'));
       expect(screen.getByTestId('contacts-trash-confirm-delete')).toBeTruthy();
-      await fireEvent.press(screen.getByTestId('contacts-trash-confirm-delete-ok'));
+      await fireEvent.press(screen.getByTestId('contacts-trash-confirm-delete-confirm'));
       expect(onDeletePermanent).toHaveBeenCalledWith('tr_2');
 
-      // Empty Trash with confirmation.
+      // Empty Trash with confirmation via shared ConfirmSheet.
       await fireEvent.press(screen.getByTestId('contacts-trash-empty-button'));
       expect(screen.getByTestId('contacts-trash-confirm-empty')).toBeTruthy();
-      await fireEvent.press(screen.getByTestId('contacts-trash-confirm-empty-ok'));
+      await fireEvent.press(screen.getByTestId('contacts-trash-confirm-empty-confirm'));
       expect(onEmptyTrash).toHaveBeenCalledTimes(1);
     } finally {
       await view.unmount();
@@ -2220,15 +2314,17 @@ describe('ContactsScreen detail CRUD, delete confirmations, Undo toast, Trash, a
   beforeEach(() => {
     resetComposerBus();
     resetLinkRouter();
+    resetToastStore();
   });
 
   afterEach(() => {
     jest.restoreAllMocks();
     resetComposerBus();
     resetLinkRouter();
+    resetToastStore();
   });
 
-  it('shows 3-way birthday-task delete confirmation, synced-book upstream warning, single-delete Undo toast, and Workspace Trash actions', async () => {
+  it('shows 3-way birthday-task delete ActionSheet, synced-book ConfirmSheet warning, global ToastHost Undo toast, Contacts -> Calendar handoff, and Workspace Trash actions', async () => {
     const metrics = mockViewport(1180, 820);
     const server = createFullContactsScreenServer();
     const queryClient = new QueryClient({
@@ -2244,6 +2340,7 @@ describe('ContactsScreen detail CRUD, delete confirmations, Undo toast, Trash, a
               capabilities={[MOBILE_CAPABILITIES.UNIFIED_CONTACTS]}
               instanceUrl="https://outpost.example.test"
             />
+            <ToastHost reduceMotion />
           </ThemeProvider>
         </QueryClientProvider>
       </SafeAreaProvider>,
@@ -2255,14 +2352,33 @@ describe('ContactsScreen detail CRUD, delete confirmations, Undo toast, Trash, a
         expect(screen.getByTestId('contact-detail-name').props.children).toBe('Ada Lovelace');
       });
 
-      // Contact with following_task_count = 2 triggers 3-way confirmation (keep / delete / cancel).
+      // Contacts -> Calendar handoff from ContactDetailPane opens unified CalendarCreateEventSheet pre-filled with name & email.
+      await fireEvent.press(screen.getByTestId('contact-action-add-to-calendar'));
+      await waitFor(() => {
+        expect(screen.getByTestId('contact-calendar-create-sheet')).toBeTruthy();
+        expect(screen.getByTestId('calendar-quick-create-title').props.value).toBe(
+          'Meeting with Ada Lovelace',
+        );
+      });
+      await fireEvent.press(screen.getByTestId('calendar-quick-create-more-options'));
+      await waitFor(() => {
+        const editor = screen.getByTestId('calendar-event-editor-sheet');
+        expect(editor).toBeTruthy();
+        expect(within(editor).getByText('ada@example.com')).toBeTruthy();
+      });
+      await fireEvent.press(screen.getByTestId('calendar-editor-cancel'));
+      await waitFor(() => {
+        expect(screen.queryByTestId('contact-calendar-create-sheet')).toBeNull();
+      });
+
+      // Contact with following_task_count = 2 triggers 3-way ActionSheet (keep / delete / cancel).
       await fireEvent.press(screen.getByTestId('contact-action-delete'));
       expect(screen.getByTestId('contact-delete-following-dialog')).toBeTruthy();
       expect(screen.getByTestId('contact-delete-following-keep')).toBeTruthy();
       expect(screen.getByTestId('contact-delete-following-delete')).toBeTruthy();
       expect(screen.getByTestId('contact-delete-following-cancel')).toBeTruthy();
 
-      // Choose "Delete contact only" (keep) first via cancel -> re-open -> verify keep & delete paths.
+      // Choose "Delete contact only" (keep) first via cancel -> re-open -> verify keep path.
       await fireEvent.press(screen.getByTestId('contact-delete-following-cancel'));
       expect(screen.queryByTestId('contact-delete-following-dialog')).toBeNull();
 
@@ -2279,11 +2395,11 @@ describe('ContactsScreen detail CRUD, delete confirmations, Undo toast, Trash, a
         expect(delReq?.headers['if-match']).toBe('"etag-ada-v1"');
       });
 
-      // Single-delete Undo toast appears and restores the contact via POST /api/v1/contacts/trash/{id}/restore.
+      // Unified global ToastHost Undo toast appears and restores the contact via POST /api/v1/contacts/trash/{id}/restore.
       await waitFor(() => {
-        expect(screen.getByTestId('contact-delete-undo-toast')).toBeTruthy();
+        expect(screen.getByText('Undo')).toBeTruthy();
       });
-      await fireEvent.press(screen.getByTestId('contact-delete-undo-button'));
+      await fireEvent.press(screen.getByText('Undo'));
       await waitFor(() => {
         expect(
           server.requests.some(
@@ -2292,7 +2408,7 @@ describe('ContactsScreen detail CRUD, delete confirmations, Undo toast, Trash, a
         ).toBe(true);
       });
 
-      // Synced-book contact delete shows upstream-sync warning dialog.
+      // Synced-book contact delete shows upstream-sync warning ConfirmSheet.
       await fireEvent.press(screen.getByTestId('contact-row-cnt_icloud'));
       await waitFor(() => {
         expect(screen.getByTestId('contact-detail-name').props.children).toBe('Alan Turing');
@@ -2309,7 +2425,7 @@ describe('ContactsScreen detail CRUD, delete confirmations, Undo toast, Trash, a
         expect(screen.getByText('Charles Babbage')).toBeTruthy();
       });
       await fireEvent.press(screen.getByTestId('contacts-trash-empty-button'));
-      await fireEvent.press(screen.getByTestId('contacts-trash-confirm-empty-ok'));
+      await fireEvent.press(screen.getByTestId('contacts-trash-confirm-empty-confirm'));
       await waitFor(() => {
         expect(
           server.requests.some(

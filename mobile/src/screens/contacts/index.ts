@@ -1,5 +1,10 @@
 export { AlphabetRail, resolveRailLetterAtY, type AlphabetRailProps } from './AlphabetRail';
 export {
+  ContactCalendarHandoffSheet,
+  type ContactCalendarHandoffSeed,
+  type ContactCalendarHandoffSheetProps,
+} from './ContactCalendarHandoffSheet';
+export {
   ContactDetailPane,
   registerContactsOverlayRenderer,
   type ContactDetailPaneProps,
@@ -80,6 +85,7 @@ export {
   emptyContactsTrash,
   evaluateBulkSelectionGuards,
   exportContactVCard,
+  exportContactsVCard,
   fetchAddressBookGroups,
   fetchAddressBooks,
   fetchAllContactGroups,
@@ -165,3 +171,12 @@ export {
   type SyncConnectionResource,
   type TaskResource,
 } from './contacts-queries';
+export {
+  executeContactsDelete,
+  executeContactsRestore,
+  useLiveContactsConnection,
+  type ContactDeleteTarget,
+  type ExecuteContactsDeleteOptions,
+  type ExecuteContactsRestoreOptions,
+  type LiveContactsConnection,
+} from './contacts-trash-actions';

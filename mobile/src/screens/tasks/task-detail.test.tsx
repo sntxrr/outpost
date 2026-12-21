@@ -3691,4 +3691,162 @@ describe('Ticket #1124: Full-parity autosaving Task detail sheet', () => {
       expect(screen.getByText('Draft body saved on Back')).toBeTruthy();
     });
   });
+
+  it('#1214 AC2: keeps subtask input editable with submitBehavior="submit" so rapid Return presses chain cleanly mid-mutation', async () => {
+    const parent = makeTask({
+      id: 'tsk_sub_chain',
+      ref: 'T-77',
+      title: 'Prepare release notes',
+      subtasks: [],
+    });
+    const stages = [makeStage({ id: 'col_inbox', name: 'Inbox', role: 'inbox' })];
+
+    const resolvers: ((value: unknown) => void)[] = [];
+    const createdTitles: string[] = [];
+    const postMock = jest.fn(async (route: string, opts?: { body?: Record<string, unknown> }) => {
+      if (route === '/api/v1/tasks') {
+        const title = String(opts?.body?.title ?? '');
+        createdTitles.push(title);
+        const index = createdTitles.length;
+        return new Promise((resolve) => {
+          resolvers.push(() =>
+            resolve(
+              okResponse(
+                makeTask({
+                  id: `sub_chain_${index}`,
+                  ref: `T-77${index}`,
+                  parent_id: parent.id,
+                  parent_title: parent.title,
+                  title,
+                }),
+              ),
+            ),
+          );
+        });
+      }
+      return okResponse({});
+    });
+    const apiClient = {
+      GET: jest.fn(async () => okResponse(parent)),
+      POST: postMock,
+      PATCH: jest.fn(async () => okResponse(parent)),
+      DELETE: jest.fn(async () => okResponse({}, 204)),
+    } as unknown as OutpostApiClient;
+
+    const { queryClient } = await renderWithProviders(
+      <TaskDetailPane
+        task={parent}
+        stages={stages}
+        today="2026-12-20"
+        timezone="UTC"
+        apiClient={apiClient}
+      />,
+    );
+    activeQueryClients.push(queryClient);
+
+    const input = screen.getByTestId('task-detail-add-subtask-input');
+    expect(input.props.editable).toBe(true);
+    expect(input.props.submitBehavior).toBe('submit');
+
+    // Type Subtask 1 and hit Return -> input clears immediately and stays editable while POST #1 is still in flight!
+    await fireEvent.changeText(input, 'Draft changelog');
+    await fireEvent(input, 'submitEditing');
+
+    expect(screen.getByTestId('task-detail-add-subtask-input').props.value).toBe('');
+    expect(screen.getByTestId('task-detail-add-subtask-input').props.editable).toBe(true);
+    expect(screen.getByTestId('task-detail-add-subtask-input').props.submitBehavior).toBe('submit');
+
+    // Immediately type Subtask 2 and hit Return BEFORE POST #1 finishes!
+    await fireEvent.changeText(screen.getByTestId('task-detail-add-subtask-input'), 'Tag build');
+    await fireEvent(screen.getByTestId('task-detail-add-subtask-input'), 'submitEditing');
+    expect(screen.getByTestId('task-detail-add-subtask-input').props.value).toBe('');
+
+    // Resolve POST #1 -> POST #2 fires in order -> resolve POST #2 -> both subtasks appear!
+    await waitFor(() => {
+      expect(resolvers).toHaveLength(1);
+    });
+    await act(async () => {
+      resolvers[0]?.(undefined);
+    });
+    await waitFor(() => {
+      expect(resolvers).toHaveLength(2);
+    });
+    await act(async () => {
+      resolvers[1]?.(undefined);
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText('Draft changelog')).toBeTruthy();
+      expect(screen.getByText('Tag build')).toBeTruthy();
+    });
+    expect(createdTitles).toEqual(['Draft changelog', 'Tag build']);
+  });
+
+  it('#1214 critic #2, #3 & #10: a thrown subtask create does not poison subsequent Return presses and reports the failed subtask title', async () => {
+    const parent = makeTask({
+      id: 'tsk_sub_err',
+      ref: 'T-78',
+      title: 'Resilient subtasks',
+      subtasks: [],
+    });
+    const stages = [makeStage({ id: 'col_inbox', name: 'Inbox', role: 'inbox' })];
+    const onNotice = jest.fn();
+
+    let enqueueCount = 0;
+    const throwingQueueEngine = {
+      enqueue: jest.fn(async () => {
+        enqueueCount += 1;
+        if (enqueueCount === 1) {
+          throw new Error('Disk full');
+        }
+        return {
+          id: `chg_${enqueueCount}`,
+          action: 'task.create',
+          status: 'pending',
+        };
+      }),
+    } as unknown as PendingChangesEngine;
+    const minimalStaging = {
+      upsertEntityLink: jest.fn(async () => undefined),
+      getEntityLink: jest.fn(async () => null),
+      getTaskDescriptionConflict: jest.fn(async () => null),
+    } as unknown as DurableWave2StagingStore;
+
+    const { queryClient } = await renderWithProviders(
+      <TaskDetailPane
+        task={parent}
+        stages={stages}
+        today="2026-12-20"
+        timezone="UTC"
+        apiClient={null}
+        queueEngine={throwingQueueEngine}
+        stagingStore={minimalStaging}
+        isOffline={true}
+        onNotice={onNotice}
+      />,
+    );
+    activeQueryClients.push(queryClient);
+
+    const input = screen.getByTestId('task-detail-add-subtask-input');
+    expect(input.props.returnKeyType).toBe('default');
+
+    // First subtask throws inside enqueueTaskCreate -> reports error naming the failed subtask title.
+    await fireEvent.changeText(input, 'First failing step');
+    await fireEvent(input, 'submitEditing');
+
+    await waitFor(() => {
+      expect(onNotice).toHaveBeenCalledWith(
+        'Could not add "First failing step": Disk full',
+        true,
+      );
+    });
+
+    // Second subtask submitted right after the throw MUST still run (chain is NOT poisoned)!
+    await fireEvent.changeText(screen.getByTestId('task-detail-add-subtask-input'), 'Second working step');
+    await fireEvent(screen.getByTestId('task-detail-add-subtask-input'), 'submitEditing');
+
+    await waitFor(() => {
+      expect(screen.getByText('Second working step')).toBeTruthy();
+    });
+  });
 });

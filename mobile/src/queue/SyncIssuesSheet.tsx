@@ -1097,6 +1097,8 @@ export function SyncIssuesSheet({
         void queryClient.invalidateQueries({ queryKey: ['scratchpad'] });
       } else if (entityType === 'drive') {
         void queryClient.invalidateQueries({ queryKey: ['drive'] });
+      } else if (entityType === 'contact') {
+        void queryClient.invalidateQueries({ queryKey: ['contacts'] });
       }
     },
     [queryClient],

@@ -1,9 +1,8 @@
-import { Archive, ArchiveRestore, RotateCcw, Trash2, WifiOff } from 'lucide-react-native';
+import { Archive, ArchiveRestore, RotateCcw, Trash2 } from 'lucide-react-native';
 import React, { memo, useCallback, useMemo, useState } from 'react';
 import {
   ActivityIndicator,
   FlatList,
-  Modal,
   Pressable,
   SectionList,
   StyleSheet,
@@ -15,10 +14,9 @@ import {
 } from 'react-native';
 
 import type { CalendarDateTimePreferences } from '@/calendar-primitives';
-import { MODAL_SUPPORTED_ORIENTATIONS } from '@/surfaces';
+import { ConfirmSheet, InlineNoticeBanner } from '@/surfaces';
 import {
   chromeMetrics as designChromeMetrics,
-  overlayScrim,
   useTheme,
 } from '@/theme';
 
@@ -415,12 +413,17 @@ export const TasksTrashView = memo(function TasksTrashView({
   testID = 'tasks-trash-view',
 }: TasksTrashViewProps) {
   const { theme, effectiveSurface } = useTheme();
-  const { colors, colorMode, radii, spacing, typography } = theme;
+  const { colors, radii, spacing, typography } = theme;
   const metrics = theme.surfaceMetrics;
   const isCardSurface = metrics.itemUsesCard;
   const actionsDisabled = isOffline || busy;
 
   const [confirmState, setConfirmState] = useState<TrashConfirmState | null>(null);
+  const [lastConfirmState, setLastConfirmState] = useState<TrashConfirmState | null>(null);
+  if (confirmState !== null && confirmState !== lastConfirmState) {
+    setLastConfirmState(confirmState);
+  }
+  const displayedConfirm = confirmState ?? lastConfirmState;
 
   const handleConfirmAccept = useCallback(async () => {
     if (!confirmState) {
@@ -639,27 +642,22 @@ export const TasksTrashView = memo(function TasksTrashView({
     );
   }
 
-  const dialogShadow = undefined;
-
   return (
     <View style={styles.flex}>
       {isOffline ? (
-        <View
+        <InlineNoticeBanner
           testID="tasks-trash-offline-banner"
-          style={[
-            styles.offlineBanner,
-            {
-              backgroundColor: colors.waitingSurface,
-              borderBottomColor: colors.borderHairline,
-              paddingHorizontal: metrics.contentPaddingHorizontal,
-            },
-          ]}
-        >
-          <WifiOff size={14} color={colors.statusWarn} strokeWidth={2} />
-          <Text style={[typography.caption, { color: colors.textSecondary }]}>
-            Offline — Restore, Delete permanently, and Empty Trash require a connection.
-          </Text>
-        </View>
+          tone="offline"
+          compact
+          message="Offline — Restore, Delete permanently, and Empty Trash require a connection."
+          style={{
+            borderRadius: 0,
+            borderLeftWidth: 0,
+            borderRightWidth: 0,
+            borderTopWidth: 0,
+            paddingHorizontal: metrics.contentPaddingHorizontal,
+          }}
+        />
       ) : null}
 
       <FlatList<TaskResource>
@@ -746,84 +744,26 @@ export const TasksTrashView = memo(function TasksTrashView({
         }
       />
 
-      <Modal
+      <ConfirmSheet
         visible={confirmState !== null}
-        transparent
-        animationType="fade"
-        supportedOrientations={MODAL_SUPPORTED_ORIENTATIONS}
-        onRequestClose={() => setConfirmState(null)}
-      >
-        <Pressable
-          onPress={() => setConfirmState(null)}
-          style={[
-            styles.modalBackdrop,
-            { backgroundColor: overlayScrim[colorMode] },
-          ]}
-        >
-          <View
-            testID="tasks-trash-confirm-dialog"
-            onStartShouldSetResponder={() => true}
-            style={[
-              styles.confirmCard,
-              {
-                backgroundColor: colors.bgElevated,
-                borderColor: colors.borderStrong,
-                borderRadius: effectiveSurface === 'flat' ? radii.sm : radii.sheet,
-              },
-              dialogShadow,
-            ]}
-          >
-            <Text style={[typography.bodySemibold, { color: colors.textPrimary }]}>
-              {confirmState?.kind === 'all' ? 'Empty Trash?' : 'Delete permanently?'}
-            </Text>
-            <Text style={[typography.secondary, { color: colors.textSecondary }]}>
-              {confirmState?.kind === 'all'
-                ? 'Permanently delete everything in Trash? This cannot be undone.'
-                : confirmState?.task.subtasks && confirmState.task.subtasks.length > 0
-                  ? `Permanently delete “${confirmState.task.title}” and its ${confirmState.task.subtasks.length} ${confirmState.task.subtasks.length === 1 ? 'subtask' : 'subtasks'}? This cannot be undone.`
-                  : `Permanently delete “${confirmState?.task.title ?? ''}”? This cannot be undone.`}
-            </Text>
-            <View style={styles.confirmActions}>
-              <Pressable
-                testID="tasks-trash-confirm-cancel"
-                onPress={() => setConfirmState(null)}
-                accessibilityRole="button"
-                accessibilityLabel="Cancel"
-                style={[
-                  styles.confirmBtn,
-                  {
-                    borderRadius: effectiveSurface === 'flat' ? radii.xs : radii.sm,
-                    borderColor: colors.borderHairline,
-                    backgroundColor: colors.bgSubtle,
-                  },
-                ]}
-              >
-                <Text style={[typography.caption, { color: colors.textPrimary }]}>Cancel</Text>
-              </Pressable>
-              <Pressable
-                testID="tasks-trash-confirm-accept"
-                onPress={() => void handleConfirmAccept()}
-                accessibilityRole="button"
-                accessibilityLabel={
-                  confirmState?.kind === 'all' ? 'Empty Trash' : 'Delete permanently'
-                }
-                style={[
-                  styles.confirmBtn,
-                  {
-                    borderRadius: effectiveSurface === 'flat' ? radii.xs : radii.sm,
-                    borderColor: colors.statusErr,
-                    backgroundColor: colors.statusErr,
-                  },
-                ]}
-              >
-                <Text style={[typography.caption, { color: colors.accentFg }]}>
-                  {confirmState?.kind === 'all' ? 'Empty Trash' : 'Delete permanently'}
-                </Text>
-              </Pressable>
-            </View>
-          </View>
-        </Pressable>
-      </Modal>
+        title={displayedConfirm?.kind === 'all' ? 'Empty Trash?' : 'Delete permanently?'}
+        message={
+          displayedConfirm?.kind === 'all'
+            ? 'Permanently delete everything in Trash? This cannot be undone.'
+            : displayedConfirm?.task.subtasks && displayedConfirm.task.subtasks.length > 0
+              ? `Permanently delete “${displayedConfirm.task.title}” and its ${displayedConfirm.task.subtasks.length} ${displayedConfirm.task.subtasks.length === 1 ? 'subtask' : 'subtasks'}? This cannot be undone.`
+              : `Permanently delete “${displayedConfirm?.task.title ?? ''}”? This cannot be undone.`
+        }
+        confirmLabel={displayedConfirm?.kind === 'all' ? 'Empty Trash' : 'Delete permanently'}
+        cancelLabel="Cancel"
+        destructive
+        busy={busy}
+        onConfirm={handleConfirmAccept}
+        onDismiss={() => setConfirmState(null)}
+        backdropAccessibilityLabel="Cancel permanent delete"
+        testID="tasks-trash-confirm"
+        sheetTestID="tasks-trash-confirm-dialog"
+      />
     </View>
   );
 });
@@ -896,13 +836,6 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     gap: 5,
   },
-  offlineBanner: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
-    paddingVertical: 8,
-    borderBottomWidth: 1,
-  },
   centerState: {
     flex: 1,
     alignItems: 'center',
@@ -927,31 +860,6 @@ const styles = StyleSheet.create({
   loadMoreButton: {
     minHeight: 38,
     paddingHorizontal: 16,
-    justifyContent: 'center',
-    borderWidth: 1,
-  },
-  modalBackdrop: {
-    flex: 1,
-    justifyContent: 'center',
-    alignItems: 'center',
-    padding: 24,
-  },
-  confirmCard: {
-    width: '100%',
-    maxWidth: 360,
-    padding: 18,
-    borderWidth: 1,
-    gap: 12,
-  },
-  confirmActions: {
-    flexDirection: 'row',
-    justifyContent: 'flex-end',
-    gap: 8,
-    marginTop: 4,
-  },
-  confirmBtn: {
-    minHeight: 38,
-    paddingHorizontal: 14,
     justifyContent: 'center',
     borderWidth: 1,
   },
