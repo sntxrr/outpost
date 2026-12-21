@@ -88,6 +88,37 @@ final class OutpostTusCoreTests: XCTestCase {
     XCTAssertNil(TransferHTTP.downloadEndpoint(instanceUrl: "https://outpost.example.com", itemId: "../admin"))
   }
 
+  func testUploadLocationMustStayOnTheInstanceOrigin() {
+    let instance = "https://outpost.example.com/"
+    let same: [String] = [
+      "https://outpost.example.com/api/v1/uploads/abc",
+      "https://OUTPOST.example.com:443/api/v1/uploads/abc",
+      "HTTPS://outpost.example.com/elsewhere?x=1",
+    ]
+    for url in same {
+      XCTAssertTrue(TransferHTTP.isSameOrigin(URL(string: url)!, instanceUrl: instance), url)
+    }
+    let foreign: [String] = [
+      "https://evil.example.com/api/v1/uploads/abc",
+      "https://outpost.example.com.evil.example/api/v1/uploads/abc",
+      "https://outpost.example.com:8443/api/v1/uploads/abc",
+      "http://outpost.example.com/api/v1/uploads/abc",
+      "https://user@outpost.example.com/api/v1/uploads/abc",
+      "ftp://outpost.example.com/api/v1/uploads/abc",
+    ]
+    for url in foreign {
+      XCTAssertFalse(TransferHTTP.isSameOrigin(URL(string: url)!, instanceUrl: instance), url)
+    }
+    // A relative Location resolves against the creation endpoint and stays on the Instance.
+    let endpoint = TransferHTTP.uploadsEndpoint(instanceUrl: "https://host.ts.net:5200")!
+    XCTAssertTrue(TransferHTTP.isSameOrigin(URL(string: "/api/v1/uploads/abc", relativeTo: endpoint)!, instanceUrl: "https://host.ts.net:5200"))
+    XCTAssertFalse(TransferHTTP.isSameOrigin(URL(string: "//evil.example.com/x", relativeTo: endpoint)!, instanceUrl: "https://host.ts.net:5200"))
+    XCTAssertFalse(TransferHTTP.isSameOrigin(URL(string: "https://host.ts.net/api/v1/uploads/abc")!, instanceUrl: "https://host.ts.net:5200"))
+    XCTAssertTrue(TransferHTTP.isSameOrigin(URL(string: "http://localhost:8080/api/v1/uploads/abc")!, instanceUrl: "http://localhost:8080"))
+    // An instanceUrl that is not a valid Instance origin trusts nothing.
+    XCTAssertFalse(TransferHTTP.isSameOrigin(URL(string: "http://outpost.example.com/x")!, instanceUrl: "http://outpost.example.com"))
+  }
+
   func testErrorInfoPrefersProblemCodeAndFlagsUnauthorized() {
     let conflict = TransferHTTP.errorInfo(
       status: 409,

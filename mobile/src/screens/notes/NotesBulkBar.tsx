@@ -1,13 +1,13 @@
 import type { OutpostApiClient } from '@outpost/api-client';
 import { FolderInput, MoreHorizontal, Pin, PinOff, Tag, Trash2, X } from 'lucide-react-native';
 import React, { useMemo, useRef, useState } from 'react';
-import { Modal, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { Pressable, StyleSheet, Text, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { useResponsiveLayout } from '@/layout';
-import { MODAL_SUPPORTED_ORIENTATIONS, shadowTokenToStyle } from '@/surfaces';
+import { shadowTokenToStyle, SwipeDismissSheet, SwipeDismissSheetScrollView } from '@/surfaces';
 import { TagPicker, type SharedTag } from '@/tags';
-import { chromeMetrics as designChromeMetrics, overlayScrim, useTheme } from '@/theme';
+import { chromeMetrics as designChromeMetrics, useTheme } from '@/theme';
 
 import {
   NEEDS_CONNECTION_LABEL,
@@ -71,7 +71,7 @@ export function NotesBulkBar({
   const layout = useResponsiveLayout();
   const insets = useSafeAreaInsets();
   const { theme, surface } = useTheme();
-  const { colors, colorMode, radii, shadows, spacing, typography } = theme;
+  const { colors, radii, shadows, spacing, typography } = theme;
   const effectiveSurface = layout.isPhone ? 'phone' : surface;
   const [sheet, setSheet] = useState<Sheet>(null);
   const [tagging, setTagging] = useState(false);
@@ -95,7 +95,6 @@ export function NotesBulkBar({
       ? shadowTokenToStyle(shadows.shadowOverlay)
       : undefined;
   const buttonRadius = effectiveSurface === 'flat' ? radii.xs : radii.sm;
-  const sheetRadius = effectiveSurface === 'flat' ? radii.xs : radii.sheet;
 
   const iconButton = (
     key: string,
@@ -231,78 +230,52 @@ export function NotesBulkBar({
         </View>
       </View>
 
-      <Modal
+      <SwipeDismissSheet
         visible={sheet !== null}
-        transparent
-        animationType="fade"
-        supportedOrientations={MODAL_SUPPORTED_ORIENTATIONS}
-        onRequestClose={() => setSheet(null)}
+        onDismiss={() => setSheet(null)}
+        backdropAccessibilityLabel={sheet === 'move' ? 'Close Move to folder' : 'Close More actions'}
+        testID="notes-bulk-sheet"
       >
-        <Pressable
-          testID="notes-bulk-sheet-backdrop"
-          onPress={() => setSheet(null)}
-          style={[styles.backdrop, { backgroundColor: overlayScrim[colorMode] }]}
-        >
-          <Pressable
-            testID="notes-bulk-sheet"
-            onPress={(event) => event.stopPropagation()}
-            style={[
-              styles.sheet,
-              { backgroundColor: colors.bgElevated, borderColor: colors.borderStrong, borderRadius: sheetRadius },
-              barShadow,
-            ]}
-          >
-            <View style={[styles.sheetHeader, { borderBottomColor: colors.borderHairline }]}>
-              <Text accessibilityRole="header" style={[typography.bodySemibold, styles.flex, { color: colors.textPrimary }]}>
-                {sheet === 'move' ? 'Move to folder' : 'More actions'}
-              </Text>
+        <View style={[styles.sheetHeader, { borderBottomColor: colors.borderHairline }]}>
+          <Text accessibilityRole="header" style={[typography.bodySemibold, styles.flex, { color: colors.textPrimary }]}>
+            {sheet === 'move' ? 'Move to folder' : 'More actions'}
+          </Text>
+        </View>
+        {sheet === 'move' ? (
+          <SwipeDismissSheetScrollView>
+            {root ? (
               <Pressable
-                testID="notes-bulk-sheet-close"
-                onPress={() => setSheet(null)}
-                hitSlop={10}
-                accessibilityRole="button"
-                accessibilityLabel="Close"
-              >
-                <X size={18} color={colors.textMuted} strokeWidth={2} />
-              </Pressable>
-            </View>
-            {sheet === 'move' ? (
-              <ScrollView style={styles.sheetList}>
-                {root ? (
-                  <Pressable
-                    testID={`notes-bulk-move-folder-${root.id}`}
-                    onPress={() => {
-                      setSheet(null);
-                      void onMove(root);
-                    }}
-                    accessibilityRole="button"
-                    accessibilityLabel={`Move to ${root.name}`}
-                    style={({ pressed }) => [styles.sheetRow, { backgroundColor: pressed ? colors.bgHover : 'transparent' }]}
-                  >
-                    <Text style={[typography.bodyMedium, { color: colors.textPrimary }]}>{root.name}</Text>
-                  </Pressable>
-                ) : null}
-                {renderMoveTargets(tree)}
-              </ScrollView>
-            ) : (
-              <Pressable
-                testID="notes-bulk-more-tag"
+                testID={`notes-bulk-move-folder-${root.id}`}
                 onPress={() => {
                   setSheet(null);
-                  setPickerTags(null);
-                  setTagging(true);
+                  void onMove(root);
                 }}
                 accessibilityRole="button"
-                accessibilityLabel="Tag selected notes"
+                accessibilityLabel={`Move to ${root.name}`}
                 style={({ pressed }) => [styles.sheetRow, { backgroundColor: pressed ? colors.bgHover : 'transparent' }]}
               >
-                <Tag size={16} color={colors.textSecondary} strokeWidth={2} />
-                <Text style={[typography.bodyMedium, { color: colors.textPrimary }]}>Tag…</Text>
+                <Text style={[typography.bodyMedium, { color: colors.textPrimary }]}>{root.name}</Text>
               </Pressable>
-            )}
+            ) : null}
+            {renderMoveTargets(tree)}
+          </SwipeDismissSheetScrollView>
+        ) : (
+          <Pressable
+            testID="notes-bulk-more-tag"
+            onPress={() => {
+              setSheet(null);
+              setPickerTags(null);
+              setTagging(true);
+            }}
+            accessibilityRole="button"
+            accessibilityLabel="Tag selected notes"
+            style={({ pressed }) => [styles.sheetRow, { backgroundColor: pressed ? colors.bgHover : 'transparent' }]}
+          >
+            <Tag size={16} color={colors.textSecondary} strokeWidth={2} />
+            <Text style={[typography.bodyMedium, { color: colors.textPrimary }]}>Tag…</Text>
           </Pressable>
-        </Pressable>
-      </Modal>
+        )}
+      </SwipeDismissSheet>
 
       <TagPicker
         testID="notes-bulk-tag-picker"
@@ -370,31 +343,16 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
-  backdrop: {
-    flex: 1,
-    justifyContent: 'center',
-    alignItems: 'center',
-    padding: 24,
-  },
-  sheet: {
-    width: '100%',
-    maxWidth: 340,
-    borderWidth: 1,
-    overflow: 'hidden',
-  },
   sheetHeader: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 8,
     paddingHorizontal: 16,
     paddingVertical: 12,
-    borderBottomWidth: 1,
+    borderBottomWidth: StyleSheet.hairlineWidth,
   },
   flex: {
     flex: 1,
-  },
-  sheetList: {
-    maxHeight: 320,
   },
   sheetRow: {
     minHeight: designChromeMetrics.touchTargetMin,

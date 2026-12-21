@@ -1,0 +1,206 @@
+import type { OutpostApiClient, components } from '@outpost/api-client';
+
+import {
+  defaultCaptureCamera,
+  defaultPickDocuments,
+  defaultPickLibrary,
+  type DriveUploadPickers,
+  type PickedDriveUploadAsset,
+} from '@/screens/drive/device-upload-pickers';
+import type { DriveTransferManager } from '@/screens/drive/drive-transfer-manager';
+
+import { attachmentMarkdownSource, isMarkdownInlineImageName, type AttachmentSyntax } from './editor-host';
+
+export type NotesAttachmentDestination = components['schemas']['NotesAttachmentDestination'];
+
+/** Where the document being edited lives, so attachments land next to it. */
+export interface MarkdownAttachTarget {
+  /** Folder holding the Note or Drive `.md` file (`parent_id`); `null` for the Workspace root. */
+  readonly parentId: string | null;
+  /** The Note folder the document belongs to (`note_folder_id`), when there is one. */
+  readonly noteFolderId: string | null;
+  /**
+   * The Scratchpad has no folder of its own: its attachments go under `Notes/`, so a
+   * "Note folder" or "Same folder" destination never fills the Workspace root.
+   */
+  readonly standalone?: boolean;
+}
+
+export interface AttachmentUploadPlan {
+  /** Folder to start from (`undefined`/`null` is the Workspace root). */
+  readonly baseId: string | null;
+  /** Subfolders to find or create under `baseId`, in order. */
+  readonly folders: readonly string[];
+}
+
+/**
+ * Mirrors web `useAttachments`: the synced `notes_attachment_destination` picks the
+ * folder an uploaded attachment goes to.
+ * - `custom`: the chosen folder (Workspace root when none is set).
+ * - `same_folder`: the document's own folder.
+ * - `note_folder` (default): `attachments/` inside the Note folder, or the document's
+ *   own folder when it is not in one.
+ */
+export function resolveAttachmentUploadPlan(
+  destination: NotesAttachmentDestination | null | undefined,
+  target: MarkdownAttachTarget,
+): AttachmentUploadPlan {
+  const location = destination?.location ?? 'note_folder';
+  if (location === 'custom') {
+    return { baseId: destination?.folder_id ?? null, folders: [] };
+  }
+  if (target.standalone) {
+    return { baseId: null, folders: location === 'note_folder' ? ['Notes', 'attachments'] : ['Notes'] };
+  }
+  if (location === 'same_folder') {
+    return { baseId: target.parentId, folders: [] };
+  }
+  return { baseId: target.noteFolderId ?? target.parentId, folders: ['attachments'] };
+}
+
+/** Finds or creates the plan's subfolders (`reuse_existing`) and returns the final folder ID. */
+export async function ensureAttachmentUploadFolder(
+  apiClient: OutpostApiClient,
+  plan: AttachmentUploadPlan,
+  signal?: AbortSignal,
+): Promise<string | null> {
+  let parent = plan.baseId;
+  for (const name of plan.folders) {
+    const res = await apiClient.POST('/api/v1/drive/items/folders', {
+      body: { name, ...(parent ? { parent_id: parent } : {}), reuse_existing: true },
+      ...(signal ? { signal } : {}),
+    });
+    if (!res.data) {
+      throw new Error(`Could not prepare the “${name}” folder for attachments.`);
+    }
+    parent = res.data.id;
+  }
+  return parent;
+}
+
+/** Upload states that end an attach: done, or needing the User in the Transfers sheet. */
+const SETTLED_UPLOAD_STATUSES: ReadonlySet<string> = new Set(['completed', 'failed', 'cancelled', 'needs_retry']);
+
+/** Uploads one picked file into `parentId` and resolves the new Drive item ID. */
+export type MarkdownAttachUploader = (
+  asset: PickedDriveUploadAsset,
+  parentId: string | null,
+) => Promise<{ readonly id: string }>;
+
+/**
+ * Uploads through the shared Drive transfer manager (simple upload or resumable `tus`,
+ * Wi-Fi policy and the Transfers sheet included). A name clash keeps both files, so
+ * attaching never overwrites an existing Drive file.
+ */
+export function createTransferManagerAttachUploader(manager: DriveTransferManager): MarkdownAttachUploader {
+  return async (asset, parentId) => {
+    const job = await manager.enqueueUpload({
+      sourceUri: asset.uri,
+      fileName: asset.name,
+      ...(asset.size ? { byteSize: asset.size } : {}),
+      mimeType: asset.mimeType ?? null,
+      parentId,
+      interactive: false,
+    });
+    const settled = await new Promise<typeof job>((resolve) => {
+      let unsubscribe: (() => void) | null = null;
+      let done = false;
+      const check = () => {
+        if (done) return;
+        const current = manager.getSnapshot().uploads.find((entry) => entry.id === job.id) ?? job;
+        if (!SETTLED_UPLOAD_STATUSES.has(current.status)) return;
+        done = true;
+        unsubscribe?.();
+        resolve(current);
+      };
+      unsubscribe = manager.subscribe(check);
+      if (SETTLED_UPLOAD_STATUSES.has(job.status)) {
+        done = true;
+        unsubscribe();
+        resolve(job);
+        return;
+      }
+      check();
+    });
+    if (settled.status !== 'completed' || !settled.targetItemId) {
+      throw new Error(settled.lastError || `Could not upload “${asset.name}”.`);
+    }
+    return { id: settled.targetItemId };
+  };
+}
+
+export interface DeviceAttachSourcesOptions {
+  readonly apiClient: OutpostApiClient;
+  readonly upload: MarkdownAttachUploader;
+  readonly target: MarkdownAttachTarget;
+  readonly destination: NotesAttachmentDestination | null | undefined;
+  /** Path of the document, for relative Markdown links. */
+  readonly notePath: string;
+  readonly resolveSyntax: () => Promise<AttachmentSyntax>;
+  /** Server formatting for a Note (`GET /notes/{id}/attachment?item_id=`), when available. */
+  readonly attachmentSourceForItem?: (itemId: string, signal: AbortSignal) => Promise<string | null>;
+  readonly pickers?: DriveUploadPickers;
+  /** Shown when an upload fails. */
+  readonly onError?: (message: string) => void;
+}
+
+export interface DeviceAttachSource {
+  readonly id: 'photo-library' | 'camera' | 'browse-files';
+  readonly label: string;
+  readonly run: (context: { readonly query: string }) => Promise<string | null>;
+}
+
+/**
+ * Photo library, Camera and Browse files for the Markdown editor's Attach tray. Each
+ * one uploads the picked files to the User's attachment folder and returns the
+ * Markdown to insert, in the User's synced link syntax.
+ */
+export function createDeviceAttachSources(options: DeviceAttachSourcesOptions): DeviceAttachSource[] {
+  const markdownFor = async (itemId: string, fallbackName: string, syntax: AttachmentSyntax): Promise<string> => {
+    const controller = new AbortController();
+    if (options.attachmentSourceForItem) {
+      const fromServer = await options.attachmentSourceForItem(itemId, controller.signal).catch(() => null);
+      if (fromServer) return fromServer;
+    }
+    const res = await options.apiClient
+      .GET('/api/v1/drive/items/{id}', { params: { path: { id: itemId } }, signal: controller.signal })
+      .catch(() => null);
+    const name = res?.data?.name ?? fallbackName;
+    const fullPath = res?.data?.path || name;
+    return attachmentMarkdownSource(
+      options.notePath,
+      // Without server-side disambiguation, use the full Workspace path so duplicate
+      // filenames in different folders never resolve to the wrong file.
+      { name, path: fullPath, wiki_target: fullPath },
+      isMarkdownInlineImageName(name),
+      syntax,
+    );
+  };
+
+  const run = (pick: () => Promise<readonly PickedDriveUploadAsset[]>) => async (): Promise<string | null> => {
+    const assets = await pick();
+    if (assets.length === 0) return null;
+    try {
+      const folderId = await ensureAttachmentUploadFolder(
+        options.apiClient,
+        resolveAttachmentUploadPlan(options.destination, options.target),
+      );
+      const syntax = await options.resolveSyntax();
+      const snippets: string[] = [];
+      for (const asset of assets) {
+        const uploaded = await options.upload(asset, folderId);
+        snippets.push(await markdownFor(uploaded.id, asset.name, syntax));
+      }
+      return snippets.length > 0 ? snippets.join('\n') : null;
+    } catch (error) {
+      options.onError?.(error instanceof Error ? error.message : 'Could not attach the file.');
+      return null;
+    }
+  };
+
+  return [
+    { id: 'photo-library', label: 'Photo library', run: run(options.pickers?.pickLibrary ?? defaultPickLibrary) },
+    { id: 'camera', label: 'Camera', run: run(options.pickers?.captureCamera ?? defaultCaptureCamera) },
+    { id: 'browse-files', label: 'Browse files', run: run(options.pickers?.pickDocuments ?? defaultPickDocuments) },
+  ];
+}

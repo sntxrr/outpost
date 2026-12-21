@@ -1013,6 +1013,27 @@ export function getSenderPhotoEntry(
   return photos[key];
 }
 
+/**
+ * Coerces a cached sender-photo lookup into a `SenderPhotoRecord`. A snapshot persisted
+ * by an older build as a `Map` (revived as a `Map`, or as a plain `{}`) still reads safely
+ * instead of crashing the thread view; anything else becomes an empty record.
+ */
+export function normalizeSenderPhotoRecord(photos: unknown): SenderPhotoRecord {
+  if (photos instanceof Map) {
+    const record: Record<string, SenderPhoto> = {};
+    for (const [key, value] of photos as Map<unknown, unknown>) {
+      if (typeof key === 'string' && value && typeof value === 'object') {
+        record[key] = value as SenderPhoto;
+      }
+    }
+    return record;
+  }
+  if (photos && typeof photos === 'object' && !Array.isArray(photos)) {
+    return photos as SenderPhotoRecord;
+  }
+  return EMPTY_SENDER_PHOTOS;
+}
+
 export function indexSenderPhotos(items: readonly SenderPhoto[]): SenderPhotoRecord {
   const record: Record<string, SenderPhoto> = {};
   for (const item of items) {

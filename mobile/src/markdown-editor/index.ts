@@ -38,6 +38,18 @@ export {
   type NativeMarkdownInlineNode,
 } from './markdown-parser';
 export {
+  createDeviceAttachSources,
+  createTransferManagerAttachUploader,
+  resolveAttachmentUploadPlan,
+  type MarkdownAttachTarget,
+  type MarkdownAttachUploader,
+  type NotesAttachmentDestination,
+} from './device-attach';
+export {
+  useNotesAttachmentPreferences,
+  type NotesAttachmentPreferences,
+} from './use-attachment-preferences';
+export {
   MarkdownEditorSheet,
   type MarkdownAttachSource,
   type MarkdownEditorSheetProps,

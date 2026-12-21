@@ -31,6 +31,32 @@ object TransferHttp {
     return "$scheme://${uri.rawAuthority}$fullPath"
   }
 
+  /**
+   * True when [url] has the same scheme, host and effective port as [instanceUrl]. A `tus`
+   * `Location` (and every later `HEAD`, `PATCH` or `DELETE` sent to it with the bearer
+   * token) must stay on the Instance that issued it.
+   */
+  fun isSameOrigin(url: String, instanceUrl: String): Boolean {
+    val expected = endpoint(instanceUrl, "/")?.let { runCatching { URI(it) }.getOrNull() } ?: return false
+    val candidate = try {
+      URI(url.trim())
+    } catch (_: Exception) {
+      return false
+    }
+    if (candidate.userInfo != null) return false
+    val scheme = candidate.scheme?.lowercase() ?: return false
+    val host = candidate.host?.lowercase()?.takeIf { it.isNotEmpty() } ?: return false
+    if (scheme != expected.scheme?.lowercase() || host != expected.host?.lowercase()) return false
+    return effectivePort(candidate) == effectivePort(expected)
+  }
+
+  private fun effectivePort(uri: URI): Int = when {
+    uri.port != -1 -> uri.port
+    uri.scheme.equals("https", ignoreCase = true) -> 443
+    uri.scheme.equals("http", ignoreCase = true) -> 80
+    else -> -1
+  }
+
   /** Prefers the RFC 9457 problem `code` (e.g. `name_conflict`) over [fallbackCode]. */
   fun errorInfo(status: Int, body: String?, fallbackCode: String): TransferErrorInfo {
     var code = fallbackCode

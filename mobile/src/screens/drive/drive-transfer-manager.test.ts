@@ -24,7 +24,8 @@ import {
   type GlobalTransportEventHandlers,
   type TransportTransferSnapshot,
 } from './drive-transfer-manager';
-import { registerDriveExtensions, resetDriveExtensions } from './drive-extensions';
+import { getDriveExtensions, registerDriveExtensions, resetDriveExtensions } from './drive-extensions';
+import { registerBackgroundAvailableOffline } from './drive-offline-handlers';
 import type { DriveItem } from './drive-logic';
 import { createDriveAvailableOfflineController } from './drive-offline';
 import type { NetworkKind } from './drive-transfer-policy';
@@ -252,6 +253,25 @@ describe('DriveTransferManager', () => {
     expect(await readFile(sharedPath, 'utf8')).toBe('v2-shared');
     expect(await filesystem.exists(onlyAPath)).toBe(false);
 
+    // A Note edited elsewhere arrives as a Notes change (`note_metadata`), not a Drive one:
+    // its offline copy still refreshes. A Scratchpad save never touches offline copies.
+    contents.set('itm_shared', {
+      bytes: new TextEncoder().encode('v2b-note-edit'),
+      etag: '"e-shared-2b"',
+      parentId: 'fld_a',
+      name: 'Shared.txt',
+    });
+    const downloadsBeforeScratchpad = downloadCalls.length;
+    await manager.syncFromDriveChanges([
+      { seq: 12, pillar: 'notes', resource_type: 'scratchpad', resource_id: 'scratchpad', op: 'upsert' },
+    ]);
+    expect(downloadCalls.length).toBe(downloadsBeforeScratchpad);
+    expect(await readFile(sharedPath, 'utf8')).toBe('v2-shared');
+    await manager.syncFromDriveChanges([
+      { seq: 13, pillar: 'notes', resource_type: 'note_metadata', resource_id: 'itm_shared', op: 'upsert' },
+    ]);
+    expect(await readFile(sharedPath, 'utf8')).toBe('v2b-note-edit');
+
     // Unmarking Folder A keeps Shared.txt on disk because its own file mark still covers it.
     await manager.unmarkAvailableOffline('fld_a');
     expect(await filesystem.exists(sharedPath)).toBe(true);
@@ -312,7 +332,7 @@ describe('DriveTransferManager', () => {
 
     const heldJob = managerCellular.getSnapshot().downloads.find((j) => j.itemId === 'itm_shared');
     expect(heldJob?.status).toBe('waiting_wifi');
-    expect(await readFile(sharedPath, 'utf8')).toBe('v2-shared');
+    expect(await readFile(sharedPath, 'utf8')).toBe('v2b-note-edit');
 
     // Manual override: Download now runs immediately on cellular.
     await managerCellular.downloadNow(heldJob!.id);
@@ -498,6 +518,215 @@ describe('DriveTransferManager', () => {
     await manager.cancelUpload(stagedCancel.id);
     expect(requests.some((r) => r.method === 'DELETE' && r.path === '/api/v1/uploads/tus_3')).toBe(true);
     expect(await filesystem.exists(path.join(storage.layout.tusStagingDir, 'upl_cancel_1'))).toBe(false);
+
+    await manager.dispose();
+  });
+
+  it('downloads and cleans up Available Offline marks made outside the Drive tab (e.g. a Drive overlay) through the app-wide handler', async () => {
+    resetDriveExtensions();
+    const nativeOfflineRoot = path.join(dir, 'native-outpost-offline-bg');
+    const filesystem = createNodeStorageFilesystem();
+    const offlineStore = createDurableAvailableOfflineStore({ durableStore: storage.durable });
+    const startedDownloads: string[] = [];
+    const fakeNativeTransport: DriveTransferTransport = {
+      isAsyncNative: true,
+      async listTransfers() {
+        return [];
+      },
+      async startTusUpload() {},
+      async startDownload(req, cb) {
+        startedDownloads.push(req.transferId);
+        const nativeFile = path.join(nativeOfflineRoot, req.relativePath);
+        await filesystem.ensureDir(path.dirname(nativeFile));
+        await writeFile(nativeFile, 'overlay-offline-bytes');
+        await cb?.onTerminal?.({ status: 'completed', fileUri: `file://${nativeFile}`, etag: '"e1"', byteSize: 21 });
+      },
+      async pauseTransfer() {
+        return true;
+      },
+      async resumeTransfer() {
+        return true;
+      },
+      async cancelTransfer() {
+        return true;
+      },
+      async cancelAllTransfers() {
+        return [];
+      },
+    };
+    const fakeFetch: typeof fetch = async (input, init) => {
+      const req = input instanceof Request ? input : new Request(String(input), init);
+      if (new URL(req.url).pathname.endsWith('/download') && req.method === 'HEAD') {
+        return new Response(null, { status: 200, headers: { ETag: '"e1"', 'Content-Length': '21' } });
+      }
+      return new Response(JSON.stringify({ title: 'Not found' }), { status: 404 });
+    };
+    const realManager = createDriveTransferManager({
+      instanceUrl: INSTANCE_URL,
+      apiClient: createOutpostClient({ baseUrl: INSTANCE_URL, fetch: fakeFetch }),
+      durableStore: storage.durable,
+      availableOfflineStore: offlineStore,
+      uploadJobsStore: createDurableUploadJobsStore({ durableStore: storage.durable }),
+      availableOfflineDir: storage.layout.availableOfflineDir,
+      tusStagingDir: storage.layout.tusStagingDir,
+      filesystem,
+      binaryFiles: createNodeBinaryFileStore(),
+      getAccessToken: async () => 'tok_1',
+      getNetworkKind: () => 'wifi',
+      transport: fakeNativeTransport,
+      fetchImpl: fakeFetch,
+    });
+    // Capture the work the handler starts so the test waits on it, not on a clock.
+    let markWork: Promise<void> | null = null;
+    let cleanupWork: Promise<void> | null = null;
+    const manager = {
+      ...realManager,
+      markAvailableOffline: (...args: Parameters<typeof realManager.markAvailableOffline>) =>
+        (markWork = realManager.markAvailableOffline(...args)),
+      cleanupUnmarkedOfflineItem: (...args: Parameters<typeof realManager.cleanupUnmarkedOfflineItem>) =>
+        (cleanupWork = realManager.cleanupUnmarkedOfflineItem(...args)),
+    };
+
+    // What RootProviders registers once the transfer manager exists; the Drive tab never mounts.
+    const unregister = registerBackgroundAvailableOffline(manager);
+    // The controller DriveOverlayPreview uses for its Details "Available Offline" toggle.
+    const controller = createDriveAvailableOfflineController(offlineStore);
+    const offlinePath = path.join(storage.layout.availableOfflineDir, 'itm_doc', 'Spec.pdf');
+
+    expect(await controller.mark(makeItem('itm_doc', 'Spec.pdf', { size_bytes: 21 }))).toBe(true);
+    expect(markWork).not.toBeNull();
+    await markWork;
+    expect(startedDownloads).toHaveLength(1);
+    expect(await readFile(offlinePath, 'utf8')).toBe('overlay-offline-bytes');
+
+    await controller.unmark('itm_doc');
+    expect(cleanupWork).not.toBeNull();
+    await cleanupWork;
+    expect(await filesystem.exists(offlinePath)).toBe(false);
+
+    // Drive's own screen handler (its in-app sheet) wins over the app-wide one whatever
+    // order they registered in, and the app-wide one comes back when Drive unmounts.
+    const screenConfirm = jest.fn(async () => false);
+    const unregisterScreen = registerDriveExtensions({ confirmAvailableOffline: screenConfirm });
+    const lateFallback = registerBackgroundAvailableOffline(manager, { confirmFolder: async () => true });
+    expect(getDriveExtensions().confirmAvailableOffline).toBe(screenConfirm);
+    unregisterScreen();
+    expect(getDriveExtensions().confirmAvailableOffline).toBeDefined();
+    expect(getDriveExtensions().confirmAvailableOffline).not.toBe(screenConfirm);
+    lateFallback();
+    unregister();
+    expect(getDriveExtensions().onAvailableOfflineMarked).toBeUndefined();
+    await realManager.dispose();
+  });
+
+  it('stages >5 MiB native tus sources so Keep both, Replace and Retry run after the picker file is gone', async () => {
+    const filesystem = createNodeStorageFilesystem();
+    const binaryFiles = createNodeBinaryFileStore();
+    const offlineStore = createDurableAvailableOfflineStore({ durableStore: storage.durable });
+    const uploadStore = createDurableUploadJobsStore({ durableStore: storage.durable });
+
+    const nativeStarts: { id: string; collision: string | null; sourceUri: string }[] = [];
+    let failNextStartTransiently = false;
+    const fakeNativeTransport: DriveTransferTransport = {
+      isAsyncNative: true,
+      async listTransfers() {
+        return [];
+      },
+      async startTusUpload(req, cb) {
+        nativeStarts.push({ id: req.transferId, collision: req.collision, sourceUri: req.sourceUri });
+        // Real native outpost-tus refuses a source it cannot open with `invalid_source`.
+        const sourcePath = req.sourceUri.replace(/^file:\/\//, '');
+        if (!(await filesystem.exists(sourcePath)) || (await filesystem.sizeBytes(sourcePath)) !== req.byteSize) {
+          await cb?.onTerminal?.({ status: 'failed', errorMessage: 'invalid_source' });
+          return;
+        }
+        if (failNextStartTransiently) {
+          failNextStartTransiently = false;
+          await cb?.onTerminal?.({ status: 'failed', errorMessage: 'network_lost' });
+          return;
+        }
+        if (!req.collision && req.fileName.startsWith('clash')) {
+          await cb?.onTerminal?.({ status: 'collision', errorMessage: 'Name conflict', etag: '"write-etag-1"' });
+          return;
+        }
+        await cb?.onTerminal?.({ status: 'completed', itemId: `itm_${req.transferId}`, etag: '"e1"' });
+      },
+      async startDownload() {},
+      async pauseTransfer() {
+        return true;
+      },
+      async resumeTransfer() {
+        return false;
+      },
+      async cancelTransfer() {
+        return true;
+      },
+      async cancelAllTransfers() {
+        return [];
+      },
+    };
+    const fakeFetch: typeof fetch = async () => new Response(JSON.stringify({ title: 'Not found' }), { status: 404 });
+
+    const manager = createDriveTransferManager({
+      instanceUrl: INSTANCE_URL,
+      apiClient: createOutpostClient({ baseUrl: INSTANCE_URL, fetch: fakeFetch }),
+      durableStore: storage.durable,
+      availableOfflineStore: offlineStore,
+      uploadJobsStore: uploadStore,
+      availableOfflineDir: storage.layout.availableOfflineDir,
+      tusStagingDir: storage.layout.tusStagingDir,
+      filesystem,
+      binaryFiles,
+      getAccessToken: async () => 'tok_1',
+      getNetworkKind: () => 'wifi',
+      transport: fakeNativeTransport,
+      fetchImpl: fakeFetch,
+    });
+
+    async function pickVideo(name: string): Promise<string> {
+      const pickerPath = path.join(dir, 'picker-cache', name);
+      await filesystem.ensureDir(path.dirname(pickerPath));
+      await writeFile(pickerPath, Buffer.alloc(6 * MiB, 0x41));
+      return pickerPath;
+    }
+
+    // Keep both: the first attempt collides, then the picker's temp file is cleared before the user answers.
+    const keepPath = await pickVideo('clash-keep.mov');
+    const keepJob = await manager.enqueueUpload({ sourceUri: `file://${keepPath}`, fileName: 'clash-keep.mov' });
+    expect(keepJob.status).toBe('collision');
+    await rm(keepPath);
+    const kept = await manager.resolveUploadCollision(keepJob.id, 'keep_both');
+    expect(kept?.status).toBe('completed');
+    expect(nativeStarts.filter((s) => s.id === keepJob.id).map((s) => s.collision)).toEqual([null, 'keep_both']);
+    // Staged copy is removed once the upload lands.
+    expect(await filesystem.exists(path.join(storage.layout.tusStagingDir, keepJob.localRelPath))).toBe(false);
+
+    // Replace: same, answered with Replace.
+    const replacePath = await pickVideo('clash-replace.mov');
+    const replaceJob = await manager.enqueueUpload({ sourceUri: `file://${replacePath}`, fileName: 'clash-replace.mov' });
+    expect(replaceJob.status).toBe('collision');
+    await rm(replacePath);
+    const replaced = await manager.resolveUploadCollision(replaceJob.id, 'replace');
+    expect(replaced?.status).toBe('completed');
+    expect(replaced?.lastError).toBeNull();
+
+    // Retry: a transient failure keeps the staged copy so Retry can run it again.
+    const retryPath = await pickVideo('retry.mov');
+    failNextStartTransiently = true;
+    const retryJob = await manager.enqueueUpload({ sourceUri: `file://${retryPath}`, fileName: 'retry.mov' });
+    expect(retryJob.status).toBe('failed');
+    expect(retryJob.lastError).toBe('network_lost');
+    await rm(retryPath);
+    expect(await filesystem.exists(path.join(storage.layout.tusStagingDir, retryJob.localRelPath))).toBe(true);
+    await manager.retryUpload(retryJob.id);
+    const retried = await uploadStore.getUploadJob(retryJob.id);
+    expect(retried?.status).toBe('completed');
+    expect(retried?.lastError).toBeNull();
+
+    // Native never ran from the picker path, only from app-owned staging.
+    for (const start of nativeStarts) {
+      expect(start.sourceUri).toContain(storage.layout.tusStagingDir);
+    }
 
     await manager.dispose();
   });

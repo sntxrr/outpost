@@ -270,6 +270,8 @@ export function MessageReaderCard({
   const effectiveLoadRemote = !isOffline && loadRemote;
   const htmlQuery = useQuery<PreparedMailHtml | null>({
     queryKey: MAIL_QUERY_KEYS.messageHtml(messageId, effectiveLoadRemote),
+    // Offline it reads the on-device HTML cache, so it must run while TanStack is offline.
+    networkMode: 'always',
     enabled: expanded && hasHtml && (Boolean(apiClient) || Boolean(offlineHtmlCache)),
     staleTime: effectiveLoadRemote ? 60_000 : 300_000,
     queryFn: async ({ signal }) => {

@@ -178,6 +178,19 @@ export interface DriveTransfersSnapshot {
   readonly transferredBytes: number;
 }
 
+/**
+ * Sync changes that can change an Available Offline file's bytes: Drive changes, and
+ * Notes changes to a Note (`.md` in Drive) such as `note_metadata` after a Note edit.
+ * The Scratchpad and Note pins never touch an offline copy.
+ */
+export function isAvailableOfflineSyncChange(change: Pick<SyncChangeItem, 'pillar' | 'resource_type'>): boolean {
+  const pillar = change.pillar.trim().toLowerCase();
+  if (pillar === 'drive') return true;
+  if (pillar !== 'notes') return false;
+  const type = change.resource_type.trim().toLowerCase();
+  return type !== 'scratchpad' && type !== 'note_pin';
+}
+
 export interface DriveTransferManager {
   getSnapshot(): DriveTransfersSnapshot;
   subscribe(listener: () => void): () => void;
@@ -1659,7 +1672,7 @@ export function createDriveTransferManager(
 
   async function runTusUpload(
     job: UploadJob,
-    runOptions: { readonly forceCellular?: boolean; readonly directSourceUri?: string } = {},
+    runOptions: { readonly forceCellular?: boolean } = {},
   ): Promise<UploadJob> {
     const plan = planDriveUpload({
       byteSize: job.byteSize,
@@ -1685,10 +1698,7 @@ export function createDriveTransferManager(
     const activeTransport = useHttpFallback ? httpFallbackTransport : transport;
 
     const stagedPath = joinStoragePath(options.tusStagingDir, job.localRelPath);
-    const sourceUri =
-      !useHttpFallback && activeTransport.isAsyncNative && runOptions.directSourceUri
-        ? toFileUri(stripFileScheme(runOptions.directSourceUri))
-        : toFileUri(stagedPath);
+    const sourceUri = toFileUri(stagedPath);
 
     await options.uploadJobsStore.updateUploadJob(job.id, {
       status: 'uploading',
@@ -1757,7 +1767,7 @@ export function createDriveTransferManager(
 
   async function runUploadJob(
     job: UploadJob,
-    runOptions: { readonly forceCellular?: boolean; readonly directSourceUri?: string } = {},
+    runOptions: { readonly forceCellular?: boolean } = {},
   ): Promise<UploadJob> {
     if (job.tier === 'simple') {
       return runSimpleUpload(job);
@@ -2188,9 +2198,7 @@ export function createDriveTransferManager(
     },
 
     async syncFromDriveChanges(changes, syncOptions = {}) {
-      const driveChanges = changes.filter(
-        (change) => change.pillar.trim().toLowerCase() === 'drive',
-      );
+      const driveChanges = changes.filter(isAvailableOfflineSyncChange);
       if (driveChanges.length === 0) {
         return;
       }
@@ -2240,18 +2248,13 @@ export function createDriveTransferManager(
         forceCellular: input.forceCellular,
       });
 
-      const willRunNativeTusImmediately =
-        plan.tier === 'tus' &&
-        plan.initialStatus !== 'waiting_wifi' &&
-        Boolean(transport.isAsyncNative) &&
-        actualSize > DEFAULT_SIMPLE_UPLOAD_MAX_BYTES &&
-        plan.chunkSizeBytes >= TUS_CHUNK_BYTES_CELLULAR &&
-        Boolean(input.sourceUri) &&
-        !input.bytes;
-
+      // Always stage the source into app storage before any upload runs. A `Keep both` /
+      // `Replace` collision answer, a Retry, or a relaunch re-runs the job from `stagedPath`
+      // long after the picker's temporary file may be gone, so native `outpost-tus` must
+      // never be handed a path that only existed for the first attempt.
       if (input.bytes) {
         await options.binaryFiles.writeBytes(stagedPath, input.bytes);
-      } else if (input.sourceUri && !willRunNativeTusImmediately) {
+      } else if (input.sourceUri) {
         // Stream-copy via OS file copy without buffering multi-GB videos into JS memory.
         await copyOrWriteFile(stripFileScheme(input.sourceUri), stagedPath);
       }
@@ -2276,10 +2279,7 @@ export function createDriveTransferManager(
       if (job.status === 'waiting_wifi') {
         return job;
       }
-      return runUploadJob(job, {
-        forceCellular: input.forceCellular,
-        directSourceUri: willRunNativeTusImmediately ? input.sourceUri : undefined,
-      });
+      return runUploadJob(job, { forceCellular: input.forceCellular });
     },
 
     async resolveUploadCollision(jobId, choice) {

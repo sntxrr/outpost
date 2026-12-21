@@ -1,5 +1,3 @@
-import * as DocumentPicker from 'expo-document-picker';
-import * as ImagePicker from 'expo-image-picker';
 import { Camera, FileUp, Image as ImageIcon } from 'lucide-react-native';
 import React, { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 
@@ -10,81 +8,20 @@ import {
   DriveTransfersSheet,
   type DriveOfflineConfirmRequest,
 } from './DriveTransfersSheet';
+import {
+  defaultCaptureCamera,
+  defaultPickDocuments,
+  defaultPickLibrary,
+  type DriveUploadPickers,
+  type PickedDriveUploadAsset,
+} from './device-upload-pickers';
 import { registerDriveExtensions } from './drive-extensions';
+import { availableOfflineHandlers } from './drive-offline-handlers';
 import { NEEDS_CONNECTION } from './drive-logic';
 import type { DriveTransferManager } from './drive-transfer-manager';
 
-export interface PickedDriveUploadAsset {
-  readonly uri: string;
-  readonly name: string;
-  readonly size?: number;
-  readonly mimeType?: string | null;
-}
-
-export interface DriveUploadPickers {
-  readonly captureCamera?: () => Promise<readonly PickedDriveUploadAsset[]>;
-  readonly pickLibrary?: () => Promise<readonly PickedDriveUploadAsset[]>;
-  readonly pickDocuments?: () => Promise<readonly PickedDriveUploadAsset[]>;
-}
-
-function assetNameFromUri(uri: string, fallback: string): string {
-  const clean = uri.split('?')[0]?.split('#')[0] ?? '';
-  const seg = clean.split('/').filter(Boolean).at(-1);
-  return seg && seg.trim() ? decodeURIComponent(seg.trim()) : fallback;
-}
-
-async function defaultCaptureCamera(): Promise<readonly PickedDriveUploadAsset[]> {
-  const perm = await ImagePicker.requestCameraPermissionsAsync();
-  if (!perm.granted) {
-    return [];
-  }
-  const result = await ImagePicker.launchCameraAsync({
-    mediaTypes: ['images', 'videos'],
-    quality: 1,
-  });
-  if (result.canceled || !result.assets?.length) {
-    return [];
-  }
-  return result.assets.map((asset, index) => ({
-    uri: asset.uri,
-    name: asset.fileName?.trim() || assetNameFromUri(asset.uri, `Capture-${index + 1}.jpg`),
-    ...(typeof asset.fileSize === 'number' && asset.fileSize > 0 ? { size: asset.fileSize } : {}),
-    mimeType: asset.mimeType ?? null,
-  }));
-}
-
-async function defaultPickLibrary(): Promise<readonly PickedDriveUploadAsset[]> {
-  const result = await ImagePicker.launchImageLibraryAsync({
-    mediaTypes: ['images', 'videos'],
-    allowsMultipleSelection: true,
-    quality: 1,
-  });
-  if (result.canceled || !result.assets?.length) {
-    return [];
-  }
-  return result.assets.map((asset, index) => ({
-    uri: asset.uri,
-    name: asset.fileName?.trim() || assetNameFromUri(asset.uri, `Photo-${index + 1}.jpg`),
-    ...(typeof asset.fileSize === 'number' && asset.fileSize > 0 ? { size: asset.fileSize } : {}),
-    mimeType: asset.mimeType ?? null,
-  }));
-}
-
-async function defaultPickDocuments(): Promise<readonly PickedDriveUploadAsset[]> {
-  const result = await DocumentPicker.getDocumentAsync({
-    multiple: true,
-    copyToCacheDirectory: true,
-  });
-  if (result.canceled || !result.assets?.length) {
-    return [];
-  }
-  return result.assets.map((asset, index) => ({
-    uri: asset.uri,
-    name: asset.name?.trim() || assetNameFromUri(asset.uri, `File-${index + 1}`),
-    ...(typeof asset.size === 'number' && asset.size > 0 ? { size: asset.size } : {}),
-    mimeType: asset.mimeType ?? null,
-  }));
-}
+export type { DriveUploadPickers, PickedDriveUploadAsset } from './device-upload-pickers';
+export { registerBackgroundAvailableOffline } from './drive-offline-handlers';
 
 export interface DriveTransfersHostProps {
   readonly manager: DriveTransferManager;
@@ -204,32 +141,16 @@ export function DriveTransfersHost({
           },
         },
       ],
-      confirmAvailableOffline: async ({ item }) => {
-        if (item.kind !== 'folder') {
-          return true;
-        }
-        const check = await manager.checkFolderOfflineSummary(item.id, {
-          showHidden: showHiddenRef.current,
-        });
-        if (check.kind === 'summary' && !check.requiresConfirmation) {
-          return true;
-        }
-        return new Promise<boolean>((resolve) => {
-          confirmResolverRef.current?.(false);
-          confirmResolverRef.current = resolve;
-          setConfirmRequest({ folderName: item.name, check });
-        });
-      },
-      onAvailableOfflineMarked: ({ item }) => {
-        void manager
-          .markAvailableOffline(item, { showHidden: showHiddenRef.current })
-          .catch((error) => onErrorRef.current?.(error, 'Could not download for offline use.'));
-      },
-      onAvailableOfflineUnmarked: ({ itemId, orphanedLocalRelPaths }) => {
-        void manager
-          .cleanupUnmarkedOfflineItem(itemId, orphanedLocalRelPaths)
-          .catch(() => undefined);
-      },
+      ...availableOfflineHandlers(manager, {
+        getShowHidden: () => showHiddenRef.current,
+        confirmFolder: (request) =>
+          new Promise<boolean>((resolve) => {
+            confirmResolverRef.current?.(false);
+            confirmResolverRef.current = resolve;
+            setConfirmRequest(request);
+          }),
+        onError: (error, fallback) => onErrorRef.current?.(error, fallback),
+      }),
     });
 
     return () => {

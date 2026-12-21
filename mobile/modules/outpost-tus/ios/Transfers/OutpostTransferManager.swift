@@ -111,6 +111,8 @@ public final class OutpostTransferManager: NSObject, @unchecked Sendable {
   private let tokenLock = NSLock()
   private var lastUploadTokens: [UUID: String] = [:]
   private var forceRefreshUploads: Set<UUID> = []
+  /// Uploads whose `tus` session URL was checked against their Instance origin.
+  private var trustedUploadDestinations: Set<UUID> = []
 
   private let sinkLock = NSLock()
   private var sink: ((String, [String: Any]) -> Void)?
@@ -175,6 +177,7 @@ public final class OutpostTransferManager: NSObject, @unchecked Sendable {
         config.sessionSendsLaunchEvents = true
         config.allowsExpensiveNetworkAccess = !bucket.unmetered
         config.allowsConstrainedNetworkAccess = !bucket.unmetered
+        let clientRef = WeakClientRef()
         let client = try TUSClient(
           server: URL(string: "https://localhost/api/v1/uploads")!,
           sessionIdentifier: "\(sessionPrefix).upload-\(bucket.name)",
@@ -183,9 +186,14 @@ public final class OutpostTransferManager: NSObject, @unchecked Sendable {
           chunkSize: bucket.chunkSize,
           reportingQueue: queue,
           generateHeaders: { [weak self] id, headers, completion in
-            self?.generateHeaders(uploadId: id, headers: headers, completion: completion) ?? completion(headers)
+            guard let self else {
+              completion(headers)
+              return
+            }
+            self.generateHeaders(uploadId: id, headers: headers, client: clientRef.client, completion: completion)
           }
         )
+        clientRef.client = client
         client.delegate = self
         clients[bucket] = client
         let identifier = "\(sessionPrefix).upload-\(bucket.name)"
@@ -529,7 +537,8 @@ public final class OutpostTransferManager: NSObject, @unchecked Sendable {
         if let stored = try? client.getStoredUploads() {
           for upload in stored {
             guard let remote = upload.remoteDestination else { continue }
-            if let record = records.first(where: { $0.tusUploadId == upload.id.uuidString }) {
+            if let record = records.first(where: { $0.tusUploadId == upload.id.uuidString }),
+               TransferHTTP.isSameOrigin(remote, instanceUrl: record.instanceUrl) {
               remoteUploads.append((remote, record))
             }
           }
@@ -677,7 +686,8 @@ public final class OutpostTransferManager: NSObject, @unchecked Sendable {
 
   /// `HEAD` on the session tells an expired session (404/410) from a rejected token (401).
   private func probeUploadSession(record: TransferRecord, id: UUID, client: TUSClient, fallback: TransferErrorInfo) {
-    guard let remote = (try? client.getStoredUploads())?.first(where: { $0.id == id })?.remoteDestination else {
+    guard let remote = (try? client.getStoredUploads())?.first(where: { $0.id == id })?.remoteDestination,
+          TransferHTTP.isSameOrigin(remote, instanceUrl: record.instanceUrl) else {
       failLocked(record.transferId, fallback)
       return
     }
@@ -783,6 +793,7 @@ public final class OutpostTransferManager: NSObject, @unchecked Sendable {
         TusParking.unpark(id: id, storage: paths.tusStorage(bucket: bucket.name))
       }
       let remote = (try? client.getStoredUploads())?.first(where: { $0.id == id })?.remoteDestination
+        .flatMap { TransferHTTP.isSameOrigin($0, instanceUrl: record.instanceUrl) ? $0 : nil }
       _ = try? client.cancelAndDelete(id: id)
       if let remote {
         sendTusDelete(remote, protocolRevision: record.protocolRevision)
@@ -800,13 +811,25 @@ public final class OutpostTransferManager: NSObject, @unchecked Sendable {
     try? FileManager.default.removeItem(at: paths.resumeDataFile(transferId: record.transferId))
   }
 
-  private func generateHeaders(uploadId: UUID, headers: [String: String], completion: @escaping ([String: String]) -> Void) {
+  private func generateHeaders(
+    uploadId: UUID,
+    headers: [String: String],
+    client: TUSClient?,
+    completion: @escaping ([String: String]) -> Void
+  ) {
     tokenQueue.async { [weak self] in
       guard let self else {
         completion(headers)
         return
       }
-      let revision = self.record(forUpload: uploadId)?.protocolRevision
+      let record = self.record(forUpload: uploadId)
+      if let record, let client, !self.uploadDestinationIsTrusted(uploadId, record: record, client: client) {
+        // Never answer: TUSKit sends nothing (no token, no file bytes) to a `Location`
+        // off the Instance. Fail the transfer and drop the TUSKit upload instead.
+        self.queue.async { self.refuseForeignUploadLocked(record.transferId, id: uploadId, client: client) }
+        return
+      }
+      let revision = record?.protocolRevision
         ?? Int(headers["X-Outpost-Mobile-Protocol"] ?? "") ?? 1
       self.tokenLock.lock()
       let stale = self.forceRefreshUploads.remove(uploadId) != nil ? self.lastUploadTokens[uploadId] : nil
@@ -825,6 +848,38 @@ public final class OutpostTransferManager: NSObject, @unchecked Sendable {
       completion(next)
     }
   }
+
+  /// The creation `POST` has no session URL yet and goes to the Instance's own endpoint.
+  /// Every later request goes to the `Location` the Instance answered with, which must
+  /// share its origin. Checked once per upload id, since TUSKit never changes it.
+  private func uploadDestinationIsTrusted(_ id: UUID, record: TransferRecord, client: TUSClient) -> Bool {
+    tokenLock.lock()
+    let known = trustedUploadDestinations.contains(id)
+    tokenLock.unlock()
+    if known { return true }
+    guard let remote = (try? client.getStoredUploads())?.first(where: { $0.id == id })?.remoteDestination else {
+      return true
+    }
+    guard TransferHTTP.isSameOrigin(remote, instanceUrl: record.instanceUrl) else { return false }
+    tokenLock.lock()
+    trustedUploadDestinations.insert(id)
+    tokenLock.unlock()
+    return true
+  }
+
+  private func refuseForeignUploadLocked(_ transferId: String, id: UUID, client: TUSClient) {
+    _ = try? client.cancelAndDelete(id: id)
+    tokenLock.lock()
+    lastUploadTokens.removeValue(forKey: id)
+    tokenLock.unlock()
+    guard let current = store.get(transferId), !current.state.isTerminal else { return }
+    failLocked(transferId, Self.foreignUploadLocationError)
+  }
+
+  static let foreignUploadLocationError = TransferErrorInfo(
+    code: "invalid_upload_location",
+    message: "The Instance sent an upload address on another server."
+  )
 
   private func sendTusDelete(_ url: URL, protocolRevision: Int) {
     tokenQueue.async { [apiSession, tokenProvider] in
@@ -999,7 +1054,12 @@ extension OutpostTransferManager: TUSClientDelegate {
     recreatedSessions.remove(record.transferId)
     tokenLock.lock()
     lastUploadTokens.removeValue(forKey: id)
+    trustedUploadDestinations.remove(id)
     tokenLock.unlock()
+    guard TransferHTTP.isSameOrigin(url, instanceUrl: record.instanceUrl) else {
+      failLocked(record.transferId, Self.foreignUploadLocationError)
+      return
+    }
     fetchCommittedItem(uploadURL: url, transferId: record.transferId, protocolRevision: record.protocolRevision)
   }
 
@@ -1129,4 +1189,9 @@ extension OutpostTransferManager: URLSessionDownloadDelegate {
     guard let identifier = session.configuration.identifier else { return }
     finishBackgroundEvents(identifier: identifier)
   }
+}
+
+/// Lets TUSKit's header generator reach the client it was built for without a retain cycle.
+private final class WeakClientRef: @unchecked Sendable {
+  weak var client: TUSClient?
 }

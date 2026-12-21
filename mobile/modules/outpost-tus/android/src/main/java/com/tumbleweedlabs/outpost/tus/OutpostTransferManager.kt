@@ -218,7 +218,10 @@ class OutpostTransferManager private constructor(context: Context) {
     stopFlags[transferId]?.set(true)
     TransferScheduler.cancel(appContext, transferId)
     deleteLocalBytes(record)
-    if (record.kind == TransferKind.UPLOAD) record.uploadUrl?.let { url -> background.execute { sendTusDelete(url, record.protocolRevision) } }
+    if (record.kind == TransferKind.UPLOAD) {
+      record.uploadUrl?.takeIf { TransferHttp.isSameOrigin(it, record.instanceUrl) }
+        ?.let { url -> background.execute { sendTusDelete(url, record.protocolRevision) } }
+    }
     val cancelled = store.update(transferId) { it.copy(state = TransferState.CANCELLED, updatedAtMs = now()) }
     emitState(cancelled)
     return true
@@ -240,7 +243,8 @@ class OutpostTransferManager private constructor(context: Context) {
     paths.stagingDir.mkdirs()
     paths.partialDir.mkdirs()
     val remote = records.filter {
-      it.kind == TransferKind.UPLOAD && !it.state.isTerminal && it.uploadUrl != null
+      it.kind == TransferKind.UPLOAD && !it.state.isTerminal && it.uploadUrl != null &&
+        TransferHttp.isSameOrigin(it.uploadUrl, it.instanceUrl)
     }
     if (remote.isNotEmpty()) {
       background.execute { remote.forEach { sendTusDelete(it.uploadUrl!!, it.protocolRevision) } }
@@ -313,6 +317,12 @@ class OutpostTransferManager private constructor(context: Context) {
       val current = store.get(transferId) ?: return RunOutcome.DONE
       if (current.state != TransferState.RUNNING) return RunOutcome.DONE
 
+      // A session URL saved by an older build is checked before the token is sent to it.
+      if (current.uploadUrl != null && !TransferHttp.isSameOrigin(current.uploadUrl, current.instanceUrl)) {
+        fail(transferId, foreignUploadLocationError())
+        return RunOutcome.DONE
+      }
+
       // 1. Creation POST (only when there is no live session yet).
       val uploadUrl = current.uploadUrl ?: run {
         val created = try {
@@ -321,6 +331,10 @@ class OutpostTransferManager private constructor(context: Context) {
           return retryOrStop(transferId, e)
         }
         staleToken = null
+        if (created.foreignLocation) {
+          fail(transferId, foreignUploadLocationError())
+          return RunOutcome.DONE
+        }
         if (created.location != null) {
           store.update(transferId) { it.copy(uploadUrl = created.location) }
           return@run created.location
@@ -415,7 +429,13 @@ class OutpostTransferManager private constructor(context: Context) {
     }
   }
 
-  private class CreatedSession(val status: Int, val location: String?, val body: String?, val token: String)
+  private class CreatedSession(
+    val status: Int,
+    val location: String?,
+    val body: String?,
+    val token: String,
+    val foreignLocation: Boolean = false
+  )
 
   /**
    * Sends the `tus` creation `POST` directly (not through tus-java-client) so a refusal's
@@ -447,7 +467,13 @@ class OutpostTransferManager private constructor(context: Context) {
       val status = conn.responseCode
       if (status in 200..299) {
         val location = conn.getHeaderField("Location")?.let { URL(endpoint, it).toString() }
-        if (location != null) return CreatedSession(status, location, null, token)
+        if (location != null) {
+          // The token goes to this URL on every HEAD/PATCH/DELETE: never follow it off the Instance.
+          if (!TransferHttp.isSameOrigin(location, record.instanceUrl)) {
+            return CreatedSession(status, null, null, token, foreignLocation = true)
+          }
+          return CreatedSession(status, location, null, token)
+        }
       }
       val body = runCatching { conn.errorStream?.bufferedReader()?.use { it.readText() } }.getOrNull()
       return CreatedSession(status, null, body, token)
@@ -635,6 +661,9 @@ class OutpostTransferManager private constructor(context: Context) {
     Log.w(TAG, "could not read committed item for $uploadUrl: ${e.message}")
     null to null
   }
+
+  private fun foreignUploadLocationError() =
+    TransferErrorInfo("invalid_upload_location", "The Instance sent an upload address on another server.")
 
   private fun sendTusDelete(uploadUrl: String, protocolRevision: Int) {
     try {

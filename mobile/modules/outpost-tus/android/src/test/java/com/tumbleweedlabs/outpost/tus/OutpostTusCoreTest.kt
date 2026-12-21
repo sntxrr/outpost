@@ -33,6 +33,30 @@ class OutpostTusCoreTest {
   )
 
   @Test
+  fun uploadLocationMustStayOnTheInstanceOrigin() {
+    val instance = "https://outpost.example.com/"
+    listOf(
+      "https://outpost.example.com/api/v1/uploads/abc",
+      "https://OUTPOST.example.com:443/api/v1/uploads/abc",
+      "HTTPS://outpost.example.com/elsewhere?x=1"
+    ).forEach { assertTrue(it, TransferHttp.isSameOrigin(it, instance)) }
+    listOf(
+      "https://evil.example.com/api/v1/uploads/abc",
+      "https://outpost.example.com.evil.example/api/v1/uploads/abc",
+      "https://outpost.example.com:8443/api/v1/uploads/abc",
+      "http://outpost.example.com/api/v1/uploads/abc",
+      "https://user@outpost.example.com/api/v1/uploads/abc",
+      "ftp://outpost.example.com/api/v1/uploads/abc",
+      "/api/v1/uploads/abc",
+      "not a url"
+    ).forEach { assertFalse(it, TransferHttp.isSameOrigin(it, instance)) }
+    assertFalse(TransferHttp.isSameOrigin("https://host.ts.net/api/v1/uploads/abc", "https://host.ts.net:5200"))
+    assertTrue(TransferHttp.isSameOrigin("http://localhost:8080/api/v1/uploads/abc", "http://localhost:8080"))
+    // An instanceUrl that is not a valid Instance origin trusts nothing.
+    assertFalse(TransferHttp.isSameOrigin("http://outpost.example.com/x", "http://outpost.example.com"))
+  }
+
+  @Test
   fun recordJsonRoundTripKeepsEveryField() {
     val original = record("a", TransferState.PAUSED)
     assertEquals(original, TransferRecord.fromJson(original.toJson()))

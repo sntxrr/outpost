@@ -25,7 +25,9 @@ import { useResponsiveLayout } from '@/layout';
 import {
   MarkdownEditorSheet,
   createMobileMarkdownEditorHost,
+  useNotesAttachmentPreferences,
   type EditorMode,
+  type MarkdownAttachTarget,
   type MarkdownEditorSheetHandle,
 } from '@/markdown-editor';
 import { buildDriveFolderHref, type DriveFolderHref } from '@/navigation';
@@ -122,9 +124,15 @@ export interface NoteEditorPaneProps {
   readonly navigateToHref?: (href: DriveFolderHref) => void;
   /** Optional known pinned flag when `target.note` is `null` (e.g. inside `OverlayDetailHost`). */
   readonly pinnedOverride?: boolean;
+  /**
+   * Receives a function that takes the editor's latest text and saves it (or queues it
+   * offline), so a host can save before it dismisses the editor. `null` on unmount.
+   */
+  readonly onRegisterFlush?: (flush: (() => Promise<void>) | null) => void;
 }
 
-function defaultNavigate(href: DriveFolderHref) {
+/** Opens a Drive folder link in the app (the default for "Show in Drive"). */
+export function navigateToDriveFolderHref(href: DriveFolderHref) {
   // Loaded lazily so screens and tests that never navigate don't pull in the router.
   // eslint-disable-next-line @typescript-eslint/no-require-imports
   const { router } = require('expo-router') as typeof import('expo-router');
@@ -215,8 +223,9 @@ export function NoteEditorPane({
   onFilterTag,
   notify,
   shareActions: shareActionsProp,
-  navigateToHref = defaultNavigate,
+  navigateToHref = navigateToDriveFolderHref,
   pinnedOverride,
+  onRegisterFlush,
 }: NoteEditorPaneProps) {
   const coreRuntime = useOptionalCoreRuntime();
   const mobileRuntime = useOptionalMobileRuntime();
@@ -359,18 +368,27 @@ export function NoteEditorPane({
     [mobileRuntime, shareActionsProp],
   );
 
+  const { attachmentSyntax, attachmentDestination } = useNotesAttachmentPreferences(apiClient);
   const host = useMemo(
     () =>
       createMobileMarkdownEditorHost({
         apiClient: isOffline ? null : apiClient,
         noteId: snapshot.serverNoteId,
         notePath: snapshot.doc?.path ?? null,
+        ...(attachmentSyntax ? { attachmentSyntax } : {}),
         automaticFileCache: mobileRuntime?.automaticFileCache ?? null,
         instanceUrl:
           coreRuntime?.authSession.state.status === 'signed_in' ? coreRuntime.authSession.state.instanceUrl : null,
         getAccessToken: coreRuntime ? async () => (await coreRuntime.authSession.getAccessToken()) ?? null : null,
       }),
-    [apiClient, coreRuntime, isOffline, mobileRuntime, snapshot.doc?.path, snapshot.serverNoteId],
+    [apiClient, attachmentSyntax, coreRuntime, isOffline, mobileRuntime, snapshot.doc?.path, snapshot.serverNoteId],
+  );
+  // Photo library / Camera / Browse files upload next to this Note (per the synced destination).
+  const noteParentId = snapshot.doc?.parent_id ?? (target.kind === 'new' ? (target.parent?.id ?? null) : null);
+  const noteFolderId = snapshot.doc?.note_folder_id ?? null;
+  const attachTarget = useMemo<MarkdownAttachTarget | undefined>(
+    () => (snapshot.serverNoteId ? { parentId: noteParentId, noteFolderId } : undefined),
+    [noteFolderId, noteParentId, snapshot.serverNoteId],
   );
 
   const templatesEnabled = preferences.templatesFolderId !== null;
@@ -506,6 +524,16 @@ export function NoteEditorPane({
     await controller?.flush();
   };
 
+  const flushEditorRef = useRef(flushEditor);
+  useEffect(() => {
+    flushEditorRef.current = flushEditor;
+  });
+  useEffect(() => {
+    if (!onRegisterFlush) return undefined;
+    onRegisterFlush(() => flushEditorRef.current());
+    return () => onRegisterFlush(null);
+  }, [onRegisterFlush]);
+
   const runShare = async (work: () => Promise<void>, fallback: string) => {
     try {
       await flushEditor();
@@ -534,12 +562,14 @@ export function NoteEditorPane({
         return;
       case 'show-in-drive':
         if (snapshot.serverNoteId) {
-          navigateToHref(
-            buildDriveFolderHref({
-              folderId: snapshot.doc?.parent_id ?? null,
-              selectItemId: snapshot.serverNoteId,
-            }),
-          );
+          const href = buildDriveFolderHref({
+            folderId: snapshot.doc?.parent_id ?? null,
+            selectItemId: snapshot.serverNoteId,
+          });
+          // Save first: leaving for Drive may close this editor (inside an overlay).
+          void flushEditor()
+            .catch(() => undefined)
+            .finally(() => navigateToHref(href));
         }
         return;
       case 'insert-template':
@@ -727,6 +757,12 @@ export function NoteEditorPane({
           applyTopSafeArea={false}
           autoFocus={target.kind === 'note'}
           host={host}
+          apiClient={apiClient}
+          isOffline={isOffline}
+          notePath={snapshot.doc?.path ?? undefined}
+          {...(attachmentSyntax ? { attachmentSyntax } : {})}
+          attachTarget={attachTarget}
+          attachDestination={attachmentDestination}
           currentItemId={snapshot.serverNoteId ?? undefined}
           supportsNoteWikilinks
           onChangeMarkdown={handleChangeMarkdown}

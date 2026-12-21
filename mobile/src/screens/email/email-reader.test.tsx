@@ -2,7 +2,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { onlineManager, QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react-native';
 import * as Clipboard from 'expo-clipboard';
 import * as Print from 'expo-print';
@@ -33,6 +33,7 @@ import {
   createDurableMailStagingStore,
   openCacheDatabase,
   openDurableDatabase,
+  type CacheStore,
 } from '@/storage';
 import {
   createNodeBinaryFileStore,
@@ -61,6 +62,7 @@ import type {
   MailInvitation,
   MailMessageDetail,
   SenderPhoto,
+  SenderPhotoRecord,
 } from './mail-queries';
 
 jest.mock('expo-clipboard', () => ({
@@ -1127,6 +1129,71 @@ describe('MessageReaderCard (HTML, remote images, offline notice, details, Unsub
       expect(screen.getByText('Loading message…')).toBeTruthy();
     });
     queryClient.clear();
+  });
+
+  it('reads the on-device HTML copy while TanStack Query is offline', async () => {
+    const queryClient = createTestQueryClient();
+    const cachedHtml = '<!DOCTYPE html><html><body><p>Saved for offline</p></body></html>';
+    const stored = new Map<string, unknown>([
+      [
+        'mail:html:default:msg_read_1',
+        {
+          messageId: 'msg_read_1',
+          html: cachedHtml,
+          contentSecurityPolicy: "default-src 'none'",
+          securityPolicy: { mode: 'blocked' },
+          remoteContentBlocked: true,
+          blockedRemoteCount: 0,
+          remoteImagesLoaded: false,
+          remoteImageCount: 0,
+          senderAddress: 'digest@news.example',
+          senderAlwaysLoads: false,
+          inlineImagesEmbedded: 0,
+          inlineImageBytesUsed: 0,
+        },
+      ],
+    ]);
+    const getValue = jest.fn(async (key: string) => stored.get(key) ?? null);
+    const cacheStore = {
+      getValue,
+      setValue: jest.fn(async () => undefined),
+      deleteValue: jest.fn(async () => undefined),
+    } as unknown as CacheStore;
+    const onPreparedHtmlChange = jest.fn();
+
+    // The app marks TanStack Query offline whenever the Instance is unreachable; the
+    // on-device copy must still load.
+    await act(async () => {
+      onlineManager.setOnline(false);
+    });
+    try {
+      await render(
+        <QueryClientProvider client={queryClient}>
+          <SafeAreaProvider initialMetrics={SAFE_AREA_METRICS}>
+            <ThemeProvider initialMode="light">
+              <MessageReaderCard
+                messageId="msg_read_1"
+                expanded
+                initialDetail={makeMessageDetail({ has_html: true })}
+                cacheStore={cacheStore}
+                isOffline
+                onPreparedHtmlChange={onPreparedHtmlChange}
+              />
+            </ThemeProvider>
+          </SafeAreaProvider>
+        </QueryClientProvider>,
+      );
+
+      await waitFor(() => {
+        expect(onPreparedHtmlChange).toHaveBeenLastCalledWith('msg_read_1', cachedHtml);
+      });
+      expect(screen.getByTestId('mail-html-webview')).toBeTruthy();
+    } finally {
+      await act(async () => {
+        onlineManager.setOnline(true);
+      });
+      queryClient.clear();
+    }
   });
 
   it('supports Unsubscribe POST with 5s Undo, and "You unsubscribed from this list on <date>" banner with I resubscribed / session Dismiss', async () => {
@@ -2196,31 +2263,33 @@ describe('EmailThreadView & EmailScreen integration (grouped vs flat, phone 5-sl
     }
   });
 
-  it('survives legacy non-Map {} senderPhotos hydrated from pre-fix persisted cache without throwing TypeError', async () => {
+  it('reads a Map-shaped senderPhotos snapshot cached by an older build without throwing', async () => {
     jest.spyOn(Dimensions, 'get').mockReturnValue({ width: 1024, height: 768, scale: 2, fontScale: 1 });
     const baseClient = createReaderApiClient({ grouping: true });
     const apiClient = {
       ...baseClient,
       POST: jest.fn(async (path: string, init?: { body?: unknown }) => {
         if (path === '/api/v1/mail/sender-photos') {
-          return okResponse({
-            items: [
-              {
-                email: 'digest@news.example',
-                source: 'contact',
-                photo_url: 'data:image/png;base64,iVBORw0KGgo=',
-                contact_id: 'cnt_digest',
-              },
-            ],
-          });
+          // The live lookup finds nothing, so the avatar can only come from the cached snapshot.
+          return okResponse({ items: [] });
         }
         return (baseClient.POST as jest.Mock)(path, init);
       }),
     } as unknown as OutpostApiClient;
     const qc = createTestQueryClient();
 
-    // Legacy pre-fix plain `{}` object (what JSON.stringify(new Map()) produced in cache.db).
-    const corruptedLegacyObj = {} as unknown as ReadonlyMap<string, SenderPhoto>;
+    // An older build cached sender photos as a `Map` (revived from cache.db as a `Map`).
+    const legacyMapSnapshot = new Map<string, SenderPhoto>([
+      [
+        'email:digest@news.example',
+        {
+          email: 'digest@news.example',
+          source: 'contact',
+          photo_url: 'data:image/png;base64,iVBORw0KGgo=',
+          contact_id: 'cnt_digest',
+        },
+      ],
+    ]) as unknown as SenderPhotoRecord;
 
     const view = await render(
       <QueryClientProvider client={qc}>
@@ -2238,7 +2307,7 @@ describe('EmailThreadView & EmailScreen integration (grouped vs flat, phone 5-sl
               apiClient={apiClient}
               instanceUrl="https://mail.outpost.test"
               calendars={[makeCalendar()]}
-              senderPhotos={corruptedLegacyObj}
+              senderPhotos={legacyMapSnapshot}
             />
           </ThemeProvider>
         </SafeAreaProvider>
