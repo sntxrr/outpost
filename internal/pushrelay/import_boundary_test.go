@@ -59,6 +59,36 @@ func TestPushRelayImportBoundaries(t *testing.T) {
 		}
 	})
 
+	t.Run("cmd/outpost-push-relay only imports allowed outpost packages", func(t *testing.T) {
+		t.Parallel()
+		allowed := map[string]bool{
+			outpostModulePrefix + "cmd/outpost-push-relay":  true,
+			outpostModulePrefix + "internal/pushrelay":      true,
+			outpostModulePrefix + "internal/pushrelay/wire": true,
+			outpostModulePrefix + "internal/clock":          true,
+		}
+		deps := goListDeps(t, outpostModulePrefix+"cmd/outpost-push-relay")
+		for _, dep := range deps {
+			if strings.HasPrefix(dep, outpostModulePrefix) && !allowed[dep] {
+				t.Errorf("forbidden cmd/outpost-push-relay dependency: %s (allowed: cmd/outpost-push-relay, internal/pushrelay, internal/pushrelay/wire, internal/clock)", dep)
+			}
+		}
+	})
+
+	t.Run("relay packages never import Firebase Admin SDK", func(t *testing.T) {
+		t.Parallel()
+		for _, pkg := range []string{
+			outpostModulePrefix + "internal/pushrelay",
+			outpostModulePrefix + "cmd/outpost-push-relay",
+		} {
+			for _, dep := range goListDeps(t, pkg) {
+				if strings.HasPrefix(dep, "firebase.google.com/") {
+					t.Errorf("%s must never import Firebase Admin SDK (%s)", pkg, dep)
+				}
+			}
+		}
+	})
+
 	t.Run("cmd/outpost never imports internal/pushrelay server package", func(t *testing.T) {
 		t.Parallel()
 		deps := goListDeps(t, outpostModulePrefix+"cmd/outpost")

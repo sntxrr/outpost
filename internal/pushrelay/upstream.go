@@ -2,11 +2,65 @@ package pushrelay
 
 import (
 	"context"
+	"crypto/x509"
 	"errors"
 	"fmt"
+	"net/url"
+	"os"
 
 	"github.com/tumbleweedlabs/outpost/internal/pushrelay/wire"
 )
+
+// UpstreamError represents a non-2xx upstream push service response without
+// exposing any raw device token or user content.
+type UpstreamError struct {
+	Service    string // "apns" | "fcm" | "oauth"
+	StatusCode int
+	Reason     string
+}
+
+func (e *UpstreamError) Error() string {
+	if e.Reason != "" {
+		return fmt.Sprintf("pushrelay: %s upstream error (status %d: %s)", e.Service, e.StatusCode, e.Reason)
+	}
+	return fmt.Sprintf("pushrelay: %s upstream error (status %d)", e.Service, e.StatusCode)
+}
+
+// LoadRootCAsFromFile parses a PEM-encoded CA certificate bundle into an
+// x509.CertPool for TLS verification of custom or local test upstream endpoints.
+func LoadRootCAsFromFile(path string) (*x509.CertPool, error) {
+	pemBytes, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read CA file: %w", err)
+	}
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(pemBytes) {
+		return nil, errors.New("no valid PEM certificates found in CA file")
+	}
+	return pool, nil
+}
+
+func resolveTTLSeconds(msg UpstreamMessage) int {
+	if msg.TTLSeconds != nil && *msg.TTLSeconds > 0 {
+		return *msg.TTLSeconds
+	}
+	switch msg.EventType {
+	case wire.EventTypeCalendarReminder, wire.EventTypeTaskReminder:
+		return wire.DefaultReminderTTLSeconds
+	default:
+		return wire.DefaultMailTTLSeconds
+	}
+}
+
+// sanitizeTransportError strips request URLs (which carry raw APNs device tokens
+// in the path) before surfacing an HTTP client error.
+func sanitizeTransportError(service string, err error) error {
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) && urlErr.Err != nil {
+		return fmt.Errorf("pushrelay: %s request failed: %w", service, urlErr.Err)
+	}
+	return fmt.Errorf("pushrelay: %s request failed", service)
+}
 
 var (
 	// ErrDeviceUnregistered is returned by an UpstreamSender when APNs (410
