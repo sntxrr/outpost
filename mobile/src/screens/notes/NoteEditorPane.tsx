@@ -694,7 +694,10 @@ export function NoteEditorPane({
             setTitleText(text);
             controller?.setTitleDraft(text);
           }}
-          onFocus={() => setTitleFocused(true)}
+          onFocus={() => {
+            pendingBodyFocusRef.current = false;
+            setTitleFocused(true);
+          }}
           onBlur={() => {
             setTitleFocused(false);
             void commitTitle(titleText);

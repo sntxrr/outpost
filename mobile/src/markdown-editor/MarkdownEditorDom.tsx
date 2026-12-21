@@ -267,15 +267,18 @@ html, body {
   padding-inline: 8px;
 }
 
+.cm-editor[data-editor-profile="mobile"] .cm-line:has(> .cm-styled-task-box) {
+  padding-block: 4px;
+}
+
 .cm-editor[data-editor-profile="mobile"] .cm-styled-task-box {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   box-sizing: border-box;
-  inline-size: var(--cm-list-marker, 40px);
+  inline-size: var(--cm-list-marker, 2.5em);
   min-inline-size: 40px;
-  block-size: 40px;
-  min-block-size: 40px;
+  block-size: 1.65em;
   padding: 0;
   margin: 0;
   vertical-align: middle;
@@ -291,7 +294,7 @@ html, body {
   -webkit-appearance: none;
   inline-size: 40px;
   block-size: 40px;
-  margin: 0;
+  margin: -7px 0;
   padding: 0;
   border: 0;
   background: transparent;
@@ -662,7 +665,6 @@ function applyExtendedMarkdownTokens(doc: Document, tokens: MarkdownDomThemeToke
   root.style.setProperty('--bg-active', tokens.bgActive);
   root.style.setProperty('--accent-hover', tokens.accentHover);
   root.style.setProperty('--accent-soft', tokens.accentSoft);
-  root.style.setProperty('--accent-fg', tokens.accentFg);
   root.style.setProperty('--selection-border', tokens.selectionBorder);
   root.style.setProperty('--status-ok', tokens.statusOk);
   root.style.setProperty('--status-warn', tokens.statusWarn);

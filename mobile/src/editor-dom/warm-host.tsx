@@ -155,7 +155,7 @@ export type WarmDomHostSlot = 'primary' | 'workbench' | 'overlay';
 export const MAX_WARM_DOM_HOSTS = 3;
 
 export interface WarmDomHostRegistry {
-  /** Claims `slot` for `owner`. Returns false when another owner holds it or both slots are taken. */
+  /** Claims `slot` for `owner`. Returns false when another owner already holds `slot`. */
   claim(slot: WarmDomHostSlot, owner: string): boolean;
   release(slot: WarmDomHostSlot, owner: string): void;
   owner(slot: WarmDomHostSlot): string | null;
@@ -176,7 +176,7 @@ export function createWarmDomHostRegistry(): WarmDomHostRegistry {
     claim(slot, owner) {
       const current = owners.get(slot);
       if (current === owner) return true;
-      if (current !== undefined || owners.size >= MAX_WARM_DOM_HOSTS) return false;
+      if (current !== undefined) return false;
       owners.set(slot, owner);
       notify();
       return true;

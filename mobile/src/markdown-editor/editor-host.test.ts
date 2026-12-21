@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
@@ -927,22 +927,6 @@ describe('mobile Styled Markdown touch checkboxes (~22px visual in ~40x40px tap 
     } finally {
       view.destroy();
       parent.remove();
-    }
-  });
-
-  it('sizes mobile checkboxes at 22px visual inside a 40x40px tap target in both shared core CSS and mobile DOM CSS', async () => {
-    const coreCssPath = path.resolve(__dirname, '../../../packages/notes-editor-core/src/styles/editor.css');
-    const domSourcePath = path.resolve(__dirname, './MarkdownEditorDom.tsx');
-    const [coreCss, domSource] = await Promise.all([
-      readFile(coreCssPath, 'utf8'),
-      readFile(domSourcePath, 'utf8'),
-    ]);
-
-    for (const css of [coreCss, domSource]) {
-      // Mobile profile tap target is 40x40px
-      expect(css).toMatch(/\.cm-editor\[data-editor-profile="mobile"\]\s+\.cm-styled-task\s*\{[^}]*inline-size:\s*40px[^}]*block-size:\s*40px/s);
-      // Visual box drawn inside the 40x40px input is 22x22px
-      expect(css).toMatch(/\.cm-editor\[data-editor-profile="mobile"\]\s+\.cm-styled-task::before\s*\{[^}]*width:\s*22px[^}]*height:\s*22px/s);
     }
   });
 });

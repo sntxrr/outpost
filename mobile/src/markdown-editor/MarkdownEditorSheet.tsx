@@ -52,7 +52,7 @@ import {
   type MarkdownAttachUploader,
   type NotesAttachmentDestination,
 } from './device-attach';
-import { isDocumentSurface, mobilePositionKey } from './dom-adapters';
+import { mobilePositionKey } from './dom-adapters';
 import {
   attachmentMarkdownSource,
   isMarkdownInlineImageName,
@@ -787,7 +787,6 @@ export const MarkdownEditorSheet = forwardRef<
 
   const canAttach =
     surfaceCapabilities.attach &&
-    isDocumentSurface(surface) &&
     !readOnly &&
     (Boolean(host?.searchImages && host.attachmentSourceForItem) ||
       canBrowseDrive ||

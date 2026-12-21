@@ -53,7 +53,6 @@ export interface MarkdownDomThemeTokens extends DomEditorThemeTokens {
   readonly bgActive: string;
   readonly accentHover: string;
   readonly accentSoft: string;
-  readonly accentFg: string;
   readonly selectionBorder: string;
   readonly statusOk: string;
   readonly statusWarn: string;
@@ -76,7 +75,6 @@ export function resolveMarkdownDomThemeTokens(
     bgActive: theme.colors.bgActive,
     accentHover: theme.colors.accentHover,
     accentSoft: theme.colors.accentSoft,
-    accentFg: theme.colors.accentFg,
     selectionBorder: theme.colors.selectionBorder,
     statusOk: theme.colors.statusOk,
     statusWarn: theme.colors.statusWarn,

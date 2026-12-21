@@ -40,11 +40,14 @@ describe('editor-dom theme tokens', () => {
     expect(darkTokens.colorMode).toBe('dark');
     expect(lightTokens.bgCanvas).toBe(lightTheme.colors.bgCanvas);
     expect(darkTokens.bgCanvas).toBe(darkTheme.colors.bgCanvas);
+    expect(lightTokens.accentFg).toBe(lightTheme.colors.accentFg);
+    expect(darkTokens.accentFg).toBe(darkTheme.colors.accentFg);
     expect(lightTokens.bgCanvas).not.toBe(darkTokens.bgCanvas);
 
     const vars = domThemeTokensToCssVars(darkTokens);
     expect(vars['--bg-canvas']).toBe(darkTheme.colors.bgCanvas);
     expect(vars['--text-primary']).toBe(darkTheme.colors.textPrimary);
+    expect(vars['--accent-fg']).toBe(darkTheme.colors.accentFg);
     expect(vars['--accent-text']).toBe(darkTheme.colors.accentText);
     for (const value of Object.values(vars)) {
       expect(value).not.toContain('light-dark(');
